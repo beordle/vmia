@@ -90,22 +90,50 @@ const mockDevice = {
     log.push({op: 'createShaderModule', hasVertex: desc.code.includes('@vertex'), hasFragment: desc.code.includes('@fragment')});
     return {code: desc.code};
   },
+  createBuffer(desc) {
+    return {desc, destroy() {}};
+  },
+  createBindGroup(desc) {
+    log.push({op: 'createBindGroup', entries: desc.entries.length});
+    return {desc};
+  },
   createRenderPipeline(desc) {
-    log.push({op: 'createRenderPipeline', topology: desc.primitive.topology, colorFormat: desc.fragment.targets[0].format});
+    log.push({
+      op: 'createRenderPipeline',
+      topology: desc.primitive.topology,
+      cullMode: desc.primitive.cullMode,
+      frontFace: desc.primitive.frontFace,
+      targetCount: desc.fragment.targets.length,
+      colorFormat: desc.fragment.targets[0].format,
+      blend0: desc.fragment.targets[0].blend || null,
+      writeMask0: desc.fragment.targets[0].writeMask,
+      depthStencil: desc.depthStencil || null,
+    });
     return {desc, getBindGroupLayout() { return {}; }};
   },
   createCommandEncoder() {
+    log.push({op: 'createCommandEncoder'});
     return {
       beginRenderPass(desc) {
-        log.push({op: 'beginRenderPass', loadOp: desc.colorAttachments[0].loadOp});
+        log.push({
+          op: 'beginRenderPass',
+          loadOp: desc.colorAttachments[0].loadOp,
+          colorCount: desc.colorAttachments.length,
+          stencilLoadOp: desc.depthStencilAttachment?.stencilLoadOp || null,
+          stencilClearValue: desc.depthStencilAttachment?.stencilClearValue ?? null,
+        });
         return {
           setPipeline() { log.push({op: 'setPipeline'}); },
           setBindGroup() {},
           setVertexBuffer() {},
+          setViewport(x, y, w, h, minD, maxD) { log.push({op: 'setViewport', x, y, w, h, minD, maxD}); },
+          setScissorRect(x, y, w, h) { log.push({op: 'setScissorRect', x, y, w, h}); },
+          setStencilReference(ref) { log.push({op: 'setStencilReference', ref}); },
           draw(vc, ic, fv, fi) { log.push({op: 'draw', vc, ic, fv, fi}); },
           end() { log.push({op: 'endPass'}); },
         };
       },
+      copyBufferToBuffer() { log.push({op: 'copyBufferToBuffer'}); },
       finish() { return {cmdBuf: true}; },
     };
   },
@@ -142,8 +170,68 @@ const tex = vk.exportedTexture(99);
 assert.ok(tex, 'exportedTexture returned null');
 assert.deepEqual(
   log.map(e => e.op),
-  ['createTexture', 'createShaderModule', 'createShaderModule', 'createRenderPipeline', 'beginRenderPass', 'setPipeline', 'draw', 'endPass', 'submit'],
+  ['createTexture', 'createShaderModule', 'createShaderModule', 'createRenderPipeline', 'createCommandEncoder', 'beginRenderPass', 'setPipeline', 'draw', 'endPass', 'submit'],
 );
 assert.equal(log.find(e => e.op === 'draw').vc, 3);
 
-console.log('vk: naga spv-in (vertex+fragment) + WebGPUVk graphics RenderPass + triangle draw + exportedTexture ok');
+// 3. Exercise MRT (2 color targets + D24S8), full Blend/Cull/FrontFace/Stencil,
+//    Dynamic Viewport (incl. negative-height Y-flip) & Scissor clamping,
+//    CommandEncoder batching (multi-pass + copyBuffer -> 1 submit), and BindGroup cache hits.
+log.length = 0;
+assert.equal(vk.createImage(2, 128, 128, 37), 0);   // MRT color 0 (RGBA8)
+assert.equal(vk.createImage(3, 128, 128, 97), 0);   // MRT color 1 (RGBA16F)
+assert.equal(vk.createImage(4, 128, 128, 129), 0);  // Depth24PlusStencil8
+assert.equal(vk.createBuffer(50, 256), 0);
+assert.equal(vk.createBuffer(51, 256), 0);
+assert.equal(vk.createGraphicsPipeline(21, {
+  vsShaderId: 10, fsShaderId: 11,
+  colorCount: 2, colorFormats: [37, 97],
+  depthFormat: 129, depthTest: true, depthWrite: true, depthCompareOp: 1, // less
+  topology: 3, cullMode: 2, frontFace: 1, // back + cw
+  blendStates: [
+    {blendEnable: true, srcColorFactor: 6, dstColorFactor: 7, colorBlendOp: 0, srcAlphaFactor: 1, dstAlphaFactor: 7, alphaBlendOp: 0, writeMask: 0x7},
+    {blendEnable: false, srcColorFactor: 1, dstColorFactor: 0, colorBlendOp: 0, srcAlphaFactor: 1, dstAlphaFactor: 0, alphaBlendOp: 0, writeMask: 0xF},
+  ],
+  stencilEnable: true, stencilReadMask: 0xFF, stencilWriteMask: 0x0F,
+  stencilFront: {failOp: 0, passOp: 2, depthFailOp: 0, compareOp: 7},
+  stencilBack: {failOp: 0, passOp: 0, depthFailOp: 0, compareOp: 7},
+}), 0);
+const pipeEv = log.find(e => e.op === 'createRenderPipeline');
+assert.equal(pipeEv.targetCount, 2);
+assert.equal(pipeEv.cullMode, 'back');
+assert.equal(pipeEv.frontFace, 'cw');
+assert.equal(pipeEv.writeMask0, 0x7);
+assert.equal(pipeEv.blend0.color.srcFactor, 'src-alpha');
+assert.equal(pipeEv.depthStencil.depthCompare, 'less');
+assert.equal(pipeEv.depthStencil.stencilFront.passOp, 'replace');
+assert.equal(pipeEv.depthStencil.stencilWriteMask, 0x0F);
+
+// Batch 2 render passes + copyBuffer into ONE CommandEncoder and ONE queue.submit()
+assert.equal(vk.beginRenderPass(2, 4, {r: 0.1, g: 0.2, b: 0.3, a: 1}, 1.0, [{imgId: 3, clearColor: {r: 0, g: 0, b: 0, a: 0}}], 5), 0);
+vk.setViewport(0, 128, 128, -128, 0, 1);   // Vulkan Y-flip negative height -> normalized (0, 0, 128, 128)
+vk.setScissor(-10, -5, 500, 500);          // Clamped to (0, 0, 128, 128)
+vk.setStencilRef(7);
+const uboBind = [{binding: 0, bufId: 50, offset: 0, range: 64}];
+assert.equal(vk.draw(21, 6, 1, 0, 0, [], uboBind), 0);
+assert.equal(vk.draw(21, 6, 1, 0, 0, [], uboBind), 0); // Must hit BindGroup cache!
+vk.endRenderPass();
+assert.equal(vk.copyBuffer(50, 51, 0, 0, 64), 0);     // Batched into same CommandEncoder!
+assert.equal(vk.beginRenderPass(2, 4, null, null, [{imgId: 3, clearColor: null}], null), 0);
+assert.equal(vk.draw(21, 3, 1, 0, 0, [], uboBind), 0);
+vk.flushFrame();
+
+const rpEv = log.find(e => e.op === 'beginRenderPass');
+assert.equal(rpEv.colorCount, 2);
+assert.equal(rpEv.stencilLoadOp, 'clear');
+assert.equal(rpEv.stencilClearValue, 5);
+const vpEv = log.find(e => e.op === 'setViewport');
+assert.deepEqual({x: vpEv.x, y: vpEv.y, w: vpEv.w, h: vpEv.h}, {x: 0, y: 0, w: 128, h: 128});
+const scEv = log.find(e => e.op === 'setScissorRect');
+assert.deepEqual({x: scEv.x, y: scEv.y, w: scEv.w, h: scEv.h}, {x: 0, y: 0, w: 128, h: 128});
+assert.equal(log.find(e => e.op === 'setStencilReference').ref, 7);
+assert.equal(log.filter(e => e.op === 'createCommandEncoder').length, 1, 'Expected single batched CommandEncoder');
+assert.equal(log.filter(e => e.op === 'submit').length, 1, 'Expected single batched queue.submit');
+assert.equal(log.filter(e => e.op === 'copyBufferToBuffer').length, 1);
+assert.equal(log.filter(e => e.op === 'createBindGroup').length, 1, 'Expected BindGroup cache hit across 3 draws');
+
+console.log('vk: naga spv-in + WebGPUVk graphics (Blend/Cull/Stencil + MRT + Viewport/Scissor + CommandEncoder batching + BindGroup cache) ok');

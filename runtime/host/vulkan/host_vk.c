@@ -317,6 +317,27 @@ static int exec_one(HostVk *vk, VkContext *vc, uint32_t op, const unsigned char 
         if (plen < 8) return -LINUX_EINVAL;
         return vk->api.export_image ? vk->api.export_image(vk->api.ctx, r32(p), r32(p + 4)) : 0;
     }
+    case VK_OP_SET_VIEWPORT: {
+        if (plen < 24) return -LINUX_EINVAL;
+        if (vk->api.set_viewport) {
+            float vp[6];
+            memcpy(vp, p, 24);
+            vk->api.set_viewport(vk->api.ctx, vp[0], vp[1], vp[2], vp[3], vp[4], vp[5]);
+        }
+        return 0;
+    }
+    case VK_OP_SET_SCISSOR: {
+        if (plen < 16) return -LINUX_EINVAL;
+        if (vk->api.set_scissor) {
+            vk->api.set_scissor(vk->api.ctx, (int32_t)r32(p), (int32_t)r32(p + 4), r32(p + 8), r32(p + 12));
+        }
+        return 0;
+    }
+    case VK_OP_SET_STENCIL_REF: {
+        if (plen < 4) return -LINUX_EINVAL;
+        if (vk->api.set_stencil_ref) vk->api.set_stencil_ref(vk->api.ctx, r32(p));
+        return 0;
+    }
     default:
         return -LINUX_EINVAL;
     }

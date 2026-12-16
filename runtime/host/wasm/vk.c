@@ -36,6 +36,9 @@ VK_IMPORT(vk_draw_indexed) int js_vk_draw_indexed(uint32_t pid, uint32_t ic, uin
                                                   uint32_t finst, uint32_t ibuf, uint32_t itype,
                                                   const uint32_t *vbufs, uint32_t nvbuf, const VkWireBinding *bindings, uint32_t nbind);
 VK_IMPORT(vk_export_image) int js_vk_export_image(uint32_t img_id, uint32_t res_id);
+VK_IMPORT(vk_set_viewport) void js_vk_set_viewport(float x, float y, float w, float h, float min_d, float max_d);
+VK_IMPORT(vk_set_scissor) void js_vk_set_scissor(int32_t x, int32_t y, uint32_t w, uint32_t h);
+VK_IMPORT(vk_set_stencil_ref) void js_vk_set_stencil_ref(uint32_t ref);
 
 static void w_get_device_info(void *ctx, VkWireDeviceInfo *out) {
     (void)ctx;
@@ -154,6 +157,18 @@ static int w_export_image(void *ctx, uint32_t iid, uint32_t rid) {
     (void)ctx;
     return js_vk_export_image(iid, rid);
 }
+static void w_set_viewport(void *ctx, float x, float y, float w, float h, float min_d, float max_d) {
+    (void)ctx;
+    js_vk_set_viewport(x, y, w, h, min_d, max_d);
+}
+static void w_set_scissor(void *ctx, int32_t x, int32_t y, uint32_t w, uint32_t h) {
+    (void)ctx;
+    js_vk_set_scissor(x, y, w, h);
+}
+static void w_set_stencil_ref(void *ctx, uint32_t ref) {
+    (void)ctx;
+    js_vk_set_stencil_ref(ref);
+}
 
 const HostVkApi *wasm_vk_api(void) {
     static const HostVkApi api = {
@@ -180,6 +195,9 @@ const HostVkApi *wasm_vk_api(void) {
         .draw = w_draw,
         .draw_indexed = w_draw_indexed,
         .export_image = w_export_image,
+        .set_viewport = w_set_viewport,
+        .set_scissor = w_set_scissor,
+        .set_stencil_ref = w_set_stencil_ref,
     };
     return &api;
 }

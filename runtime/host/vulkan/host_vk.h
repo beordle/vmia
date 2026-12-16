@@ -41,6 +41,9 @@ typedef struct HostVkApi {
                         uint32_t first_i, uint32_t ibuf_id, uint32_t idx_type,
                         const uint32_t *vbufs, uint32_t nvbuf, const VkWireBinding *bindings, uint32_t nbind);
     int (*export_image)(void *ctx, uint32_t img_id, uint32_t gpu_res_id);
+    void (*set_viewport)(void *ctx, float x, float y, float w, float h, float min_d, float max_d);
+    void (*set_scissor)(void *ctx, int32_t x, int32_t y, uint32_t w, uint32_t h);
+    void (*set_stencil_ref)(void *ctx, uint32_t ref);
     void (*destroy)(void *ctx);
 } HostVkApi;
 
