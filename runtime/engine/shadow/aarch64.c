@@ -112,6 +112,9 @@ struct AArch64ShadowSpace {
     // return_gen counts those drops: a thread's stack is of the one in its ret_gen.
     uint64_t return_gen;
     int returns_stale;
+    // Non-zero while retired banks await collection or a rendezvous is in flight;
+    // forces threads entering/leaving syscalls onto the locked leave/enter path.
+    _Atomic(uint32_t) slow_park;
     // The write watches on pages the guest can write (engine/shadow/watch.h), shared code by object
     // (with AArch64ShadowHost.protect_shared), and the host write scopes, in which nothing is watched.
     ShadowWatch watch;
@@ -216,10 +219,12 @@ void aarch64_shadow_thread_attach(AArch64ShadowSpace *engine, AArch64ThreadState
 static void drop_return_stacks(AArch64ShadowSpace *engine) {
     if (!engine->returns_stale) return;
     engine->returns_stale = 0;
-    ++engine->return_gen;
+    uint64_t gen = engine->return_gen + 1;
+    __atomic_store_n(&engine->return_gen, gen, __ATOMIC_SEQ_CST);
     for (AArch64ThreadState *thread = engine->active; thread; thread = thread->shadow_next) {
+        if (atomic_load_explicit(&thread->shadow_parked, memory_order_seq_cst)) continue;
         aarch64_return_stack_clear(thread);
-        thread->ret_gen = engine->return_gen;
+        thread->ret_gen = gen;
     }
 }
 
@@ -371,6 +376,7 @@ static void retire_bank(AArch64ShadowSpace *engine, CodeBank *bank) {
     __atomic_store_n(&engine->epoch, engine->epoch + 1, __ATOMIC_RELEASE);
     bank->retired_at = engine->epoch;
     ++engine->retired_count;
+    atomic_fetch_add_explicit(&engine->slow_park, 1, memory_order_seq_cst);
     engine->returns_stale = 1;
 }
 
@@ -412,6 +418,7 @@ static void request_reentry(AArch64ShadowSpace *engine, uint64_t oldest) {
     if (now < engine->next_kick_ns) return;
     engine->next_kick_ns = now + REENTRY_INTERVAL_NS;
     for (AArch64ThreadState *thread = engine->active; thread; thread = thread->shadow_next) {
+        if (atomic_load_explicit(&thread->shadow_parked, memory_order_seq_cst)) continue;
         if (__atomic_load_n(&thread->shadow_epoch, __ATOMIC_RELAXED) == engine->epoch) continue;
         atomic_store_explicit(&thread->shadow_reentry, 1, memory_order_relaxed);
         engine->host->request_reentry(thread);
@@ -427,6 +434,7 @@ static void collect_banks(AArch64ShadowSpace *engine) {
     atomic_thread_fence(memory_order_seq_cst);
     uint64_t oldest = engine->epoch;
     for (AArch64ThreadState *thread = engine->active; thread; thread = thread->shadow_next) {
+        if (atomic_load_explicit(&thread->shadow_parked, memory_order_seq_cst)) continue;
         uint64_t epoch = __atomic_load_n(&thread->shadow_epoch, __ATOMIC_RELAXED);
         if (epoch < oldest) oldest = epoch;
     }
@@ -452,6 +460,7 @@ static void collect_banks(AArch64ShadowSpace *engine) {
         engine->detached = bank->detached_next;
         free_bank(engine, bank);
         --engine->retired_count;
+        atomic_fetch_sub_explicit(&engine->slow_park, 1, memory_order_release);
     }
 }
 
@@ -463,6 +472,7 @@ static void pin_entry(AArch64ShadowSpace *engine, AArch64ThreadState *state) {
     }
     __atomic_store_n(&state->shadow_epoch, engine->epoch, __ATOMIC_RELAXED);
     atomic_store_explicit(&state->shadow_reentry, 0, memory_order_relaxed);
+    atomic_store_explicit(&state->shadow_parked, 0, memory_order_relaxed);
     if (state->shadow_link) return;
     state->shadow_next = engine->active;
     state->shadow_link = &engine->active;
@@ -481,6 +491,7 @@ void aarch64_shadow_leave_locked(AArch64ThreadState *state) {
         state->counts[kind] = 0;
     }
 #endif
+    atomic_store_explicit(&state->shadow_parked, 0, memory_order_relaxed);
     if (!state->shadow_link) {
         drop_return_stacks(engine);
         return;
@@ -496,6 +507,41 @@ void aarch64_shadow_leave_locked(AArch64ThreadState *state) {
     drop_return_stacks(engine);
 }
 
+void aarch64_shadow_slow_park_begin(AArch64ShadowSpace *engine) {
+    if (engine) atomic_fetch_add_explicit(&engine->slow_park, 1, memory_order_seq_cst);
+}
+
+void aarch64_shadow_slow_park_end(AArch64ShadowSpace *engine) {
+    if (engine) atomic_fetch_sub_explicit(&engine->slow_park, 1, memory_order_release);
+}
+
+int aarch64_shadow_park_fast(AArch64ShadowSpace *engine, AArch64ThreadState *state) {
+    if (!engine || !state || !state->shadow_link || state->sync_hi || engine->threaded) return 0;
+    if (atomic_load_explicit(&engine->slow_park, memory_order_relaxed) != 0 ||
+        atomic_load_explicit(&state->shadow_reentry, memory_order_relaxed) != 0)
+        return 0;
+    atomic_store_explicit(&state->shadow_parked, 1, memory_order_seq_cst);
+    if (atomic_load_explicit(&engine->slow_park, memory_order_seq_cst) != 0 ||
+        atomic_load_explicit(&state->shadow_reentry, memory_order_seq_cst) != 0) {
+        atomic_store_explicit(&state->shadow_parked, 0, memory_order_release);
+        return 0;
+    }
+    return 1;
+}
+
+uintptr_t aarch64_shadow_unpark_fast(AArch64ShadowSpace *engine, AArch64ThreadState *state, uint64_t next_pc) {
+    uint64_t ep = __atomic_load_n(&engine->epoch, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&state->shadow_epoch, ep, __ATOMIC_RELAXED);
+    atomic_store_explicit(&state->shadow_parked, 0, memory_order_seq_cst);
+    if (atomic_load_explicit(&engine->slow_park, memory_order_seq_cst) == 0 &&
+        atomic_load_explicit(&state->shadow_reentry, memory_order_seq_cst) == 0 &&
+        state->ret_gen == __atomic_load_n(&engine->return_gen, __ATOMIC_ACQUIRE)) {
+        uintptr_t shadow = aarch64_shadow_lookup_pinned(engine, state, next_pc);
+        if (shadow) return shadow;
+    }
+    return 0;
+}
+
 size_t aarch64_shadow_rendezvous_kick_locked(AArch64ShadowSpace *engine,
                                              const AArch64ThreadState *caller,
                                              int (*predicate)(const AArch64ThreadState *)) {
@@ -503,6 +549,7 @@ size_t aarch64_shadow_rendezvous_kick_locked(AArch64ShadowSpace *engine,
     size_t waiting = 0;
     for (AArch64ThreadState *thread = engine->active; thread; thread = thread->shadow_next) {
         if (thread == caller) continue;
+        if (atomic_load_explicit(&thread->shadow_parked, memory_order_seq_cst)) continue;
         if (predicate && !predicate(thread)) continue;
         atomic_store_explicit(&thread->shadow_reentry, 1, memory_order_relaxed);
         if (engine->host->request_reentry) engine->host->request_reentry(thread);
@@ -1853,6 +1900,7 @@ void aarch64_shadow_forked(AArch64ShadowSpace *engine, int host_writes) {
     atomic_store(&engine->bank_readers, 0);
     engine->static_bank = engine->jit_bank = engine->detached = NULL;
     engine->retired_count = 0;
+    atomic_store_explicit(&engine->slow_park, 0, memory_order_relaxed);
     engine->sparse_pending = 0;
     engine->next_kick_ns = 0;
     engine->active = NULL;
@@ -1869,7 +1917,7 @@ void aarch64_shadow_forked(AArch64ShadowSpace *engine, int host_writes) {
     shadow_share_records_clear(&engine->share);
     // The forking thread's return stack holds the parent's banks: it starts over when the thread
     // enters translated code again.
-    ++engine->return_gen;
+    __atomic_store_n(&engine->return_gen, engine->return_gen + 1, __ATOMIC_RELEASE);
     engine->returns_stale = 0;
 }
 

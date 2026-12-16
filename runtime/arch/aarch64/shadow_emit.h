@@ -152,6 +152,7 @@ typedef struct AArch64ThreadState {
     // thread leaves translated code.
     uint64_t shadow_epoch;
     _Atomic(int) shadow_reentry;
+    _Atomic(uint32_t) shadow_parked;
     struct AArch64ThreadState *shadow_next;
     struct AArch64ThreadState **shadow_link;
     // The engine of the guest address space the thread runs in (engine/shadow/aarch64.h,

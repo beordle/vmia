@@ -2391,18 +2391,25 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
     AArch64ThreadState *arch = &state->arch;
     KernelTask *task = &state->thread.task;
     int64_t number = (int64_t)arch->saved_x[16];
+    FixedProcess *self = process_of(task->process);
     int stayed_pinned = darwin_syscall_can_stay_pinned(number) &&
                         !engine.threaded && !engine.trace && !arch->sync_hi &&
                         !gdb_rsp_active() &&
                         !__atomic_load_n(&task->exiting, __ATOMIC_ACQUIRE) &&
                         !atomic_load_explicit(&arch->shadow_reentry, memory_order_relaxed) &&
                         arch->shadow_link != NULL;
+    int parked_fast = 0;
     if (!stayed_pinned) {
-        lock_engine();
-        aarch64_shadow_leave_locked(arch);
-        unlock_engine();
+        if (number != 2 && number != 59 && number != 184 && number != 361 &&
+            !engine.trace && !gdb_rsp_active() &&
+            !__atomic_load_n(&task->exiting, __ATOMIC_ACQUIRE))
+            parked_fast = aarch64_shadow_park_fast(self->shadow, arch);
+        if (!parked_fast) {
+            lock_engine();
+            aarch64_shadow_leave_locked(arch);
+            unlock_engine();
+        }
     }
-    FixedProcess *self = process_of(task->process);
     const GuestMemory *memory = &self->space->memory;
     kernel_current = task;
     __atomic_add_fetch(&engine.syscalls, 1, __ATOMIC_RELAXED);
@@ -2671,7 +2678,7 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
                 task->tid, (unsigned)task->darwin.self_port,
                 (unsigned long long)(next_pc - 4), (long long)result.value, getpid());
     if (state->exec_pending) {
-        if (stayed_pinned) {
+        if (stayed_pinned || parked_fast) {
             lock_engine();
             aarch64_shadow_leave_locked(arch);
             unlock_engine();
@@ -2679,7 +2686,7 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
         return enter_exec(self, state);
     }
     if (result.exited == GUEST_EXIT_THREAD) {
-        if (stayed_pinned) {
+        if (stayed_pinned || parked_fast) {
             lock_engine();
             aarch64_shadow_leave_locked(arch);
             unlock_engine();
@@ -2688,7 +2695,7 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
         exit_thread(state, (int)result.value);
     }
     if (result.exited) {
-        if (stayed_pinned) {
+        if (stayed_pinned || parked_fast) {
             lock_engine();
             aarch64_shadow_leave_locked(arch);
             unlock_engine();
@@ -2740,11 +2747,12 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
     // A sibling may have taken a shared signal since a masked wait returned.
     // Delivery also restores the saved mask when no handler runs.
     if (task->has_saved_mask || kernel_signal_deliverable(task)) {
-        if (stayed_pinned) {
+        if (stayed_pinned || parked_fast) {
             lock_engine();
             aarch64_shadow_leave_locked(arch);
             unlock_engine();
             stayed_pinned = 0;
+            parked_fast = 0;
         }
         GuestContext regs = {.v = arch->saved_v};
         aarch64_shadow_save_context(&regs, arch, next_pc);
@@ -2762,6 +2770,16 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
         lock_engine();
         aarch64_shadow_leave_locked(arch);
         uintptr_t shadow = aarch64_shadow_enter_locked(self->shadow, arch, next_pc);
+        unlock_engine();
+        if (!shadow) fatal_guest_stop(next_pc, next_pc, SIGSEGV, "invalid Darwin syscall continuation PC");
+        return shadow;
+    }
+    if (parked_fast) {
+        uintptr_t shadow = aarch64_shadow_unpark_fast(self->shadow, arch, next_pc);
+        if (shadow) return shadow;
+        lock_engine();
+        aarch64_shadow_leave_locked(arch);
+        shadow = aarch64_shadow_enter_locked(self->shadow, arch, next_pc);
         unlock_engine();
         if (!shadow) fatal_guest_stop(next_pc, next_pc, SIGSEGV, "invalid Darwin syscall continuation PC");
         return shadow;
@@ -3243,6 +3261,7 @@ int fixed_native_darwin_rendezvous(KernelTask *caller) {
     // Enumerate `self->shadow->active` (maintained under `engine.lock`) rather than `process->tasks`.
     lock_engine_state();
     ++engine.rendezvous_waiters;
+    aarch64_shadow_slow_park_begin(self->shadow);
     for (;;) {
         size_t waiting = aarch64_shadow_rendezvous_kick_locked(self->shadow,
                                                                caller_thread ? &caller_thread->arch : NULL,
@@ -3254,6 +3273,7 @@ int fixed_native_darwin_rendezvous(KernelTask *caller) {
         }
         pthread_cond_timedwait_relative_np(&engine.rendezvous, &engine.lock, &retry);
     }
+    aarch64_shadow_slow_park_end(self->shadow);
     --engine.rendezvous_waiters;
     unlock_engine_state();
     return status;
