@@ -238,6 +238,20 @@ static int ir_a64_tlb_v128_store_miss(const IrBlock *b, void *state, const IrMem
     return 0;
 }
 
+static int ir_a64_tlb_store_state_miss(const IrBlock *b, void *state, const IrMemory *mem,
+                                       IrJitFastCtx *fast, uint64_t addr, uint32_t op_idx) {
+    const IrOp *op = &b->ops[op_idx];
+    uint32_t off = ir_state_span_offset(op->imm);
+    uint32_t bytes = ir_state_span_bytes(op->imm);
+    int fault = mem_write_slow(mem, fast, addr, (const unsigned char *)state + off, bytes);
+    if (fault != 0) {
+        fill_fault(b, op, state, fast->values, fault, addr, 1, fast->exit);
+        return 1;
+    }
+    ir_jit_tlb_try_fill_extent(mem, fast, addr, ir_jit_op_is_stack(b, op_idx));
+    return 0;
+}
+
 static void ir_a64_helper_term(const IrBlock *b, void *state, IrExit *exit, uint64_t aux_val) {
     const IrTerm *t = &b->term;
     memset(exit, 0, sizeof(*exit));
@@ -584,6 +598,7 @@ typedef struct {
     int8_t *reg_of;          // host GPR for scalar SSA value i, or -1 if memory/const
     int8_t *vreg_of;         // host AdvSIMD Q reg (16..31) for IR_V128 SSA value i, or -1 if memory
     uint8_t *need_mem;       // 1 if value i is read from values[] by a C helper or IR_OP_COLD recovery
+    uint8_t *dead;           // 1 if pure hot op i has no remaining hot/cold consumers (e.g. FOLLOWER addr)
     uint32_t *last_use;      // last op index (or nops for terminator) consuming value i
     uint16_t *vreg_live_mask;// bitmask of v16..v31 live across op i (for out-of-line mem slow stubs)
     uint8_t caller_busy[A64_CALLER_POOL_CAP];
@@ -640,6 +655,8 @@ static int a64_op_uses_val_helper(const IrOp *op, int with_fast) {
     case IR_STORE:
         if (!with_fast) return 1;
         return sty != IR_V128 && (op->aux & IR_MEM_ALIGNED) != 0;
+    case IR_STORE_STATE:
+        return !ir_jit_is_fast_store_state(op, with_fast);
     default:
         return 1;
     }
@@ -662,24 +679,27 @@ static int a64_op_may_clobber_vregs(const IrOp *op, int with_fast) {
     return op->op == IR_CALL || op->op == IR_CALL_IF;
 }
 
-static int a64_ra_init(A64RegAlloc *ra, const IrBlock *block, int with_fast, unsigned npinned, int has_self_loop) {
+static int a64_ra_init(A64RegAlloc *ra, const IrBlock *block, int with_fast, unsigned npinned,
+                       int has_self_loop, const IrJitMemEnv *env) {
     memset(ra, 0, sizeof(*ra));
     uint32_t n = block->nops;
     size_t alloc_n = n ? n : 1u;
     ra->reg_of = (int8_t *)malloc(alloc_n * sizeof(int8_t));
     ra->vreg_of = (int8_t *)malloc(alloc_n * sizeof(int8_t));
     ra->need_mem = (uint8_t *)calloc(alloc_n, sizeof(uint8_t));
+    ra->dead = (uint8_t *)calloc(alloc_n, sizeof(uint8_t));
     ra->last_use = (uint32_t *)calloc(alloc_n, sizeof(uint32_t));
     ra->vreg_live_mask = (uint16_t *)calloc(alloc_n, sizeof(uint16_t));
     uint32_t *call_pfx = (uint32_t *)calloc(alloc_n + 2u, sizeof(uint32_t));
     uint32_t *vcall_pfx = (uint32_t *)calloc(alloc_n + 2u, sizeof(uint32_t));
-    if (!ra->reg_of || !ra->vreg_of || !ra->need_mem || !ra->last_use || !ra->vreg_live_mask ||
-        !call_pfx || !vcall_pfx) {
+    if (!ra->reg_of || !ra->vreg_of || !ra->need_mem || !ra->dead || !ra->last_use ||
+        !ra->vreg_live_mask || !call_pfx || !vcall_pfx) {
         free(vcall_pfx);
         free(call_pfx);
         free(ra->reg_of);
         free(ra->vreg_of);
         free(ra->need_mem);
+        free(ra->dead);
         free(ra->last_use);
         free(ra->vreg_live_mask);
         memset(ra, 0, sizeof(*ra));
@@ -687,6 +707,7 @@ static int a64_ra_init(A64RegAlloc *ra, const IrBlock *block, int with_fast, uns
     }
     memset(ra->reg_of, -1, alloc_n);
     memset(ra->vreg_of, -1, alloc_n);
+    ir_jit_mark_dead_ops(block, env, ra->dead);
 
     ra->caller_regs[0] = 14;
     ra->caller_regs[1] = 15;
@@ -721,8 +742,16 @@ static int a64_ra_init(A64RegAlloc *ra, const IrBlock *block, int with_fast, uns
             vcall_pfx[i + 1u] = vcall_pfx[i];
             continue;
         }
+        if (ra->dead[i]) {
+            call_pfx[i + 1u] = call_pfx[i];
+            vcall_pfx[i + 1u] = vcall_pfx[i];
+            continue;
+        }
         int uses_h = a64_op_uses_val_helper(op, with_fast);
+        int skip_a = (env && env[i].role == IR_JIT_ENV_FOLLOWER &&
+                      (op->op == IR_LOAD || op->op == IR_STORE || op->op == IR_STORE_STATE));
         for (int k = 0; k < 3; ++k) {
+            if (k == 0 && skip_a) continue;
             IrValue u = args[k];
             if (u < n) {
                 if (i > ra->last_use[u]) ra->last_use[u] = i;
@@ -740,10 +769,10 @@ static int a64_ra_init(A64RegAlloc *ra, const IrBlock *block, int with_fast, uns
         ra->last_use[block->term.target] = n;
     }
 
-    // Linear-scan forward pass (skipping IR_OP_COLD operations).
+    // Linear-scan forward pass (skipping IR_OP_COLD and dead pure operations).
     for (uint32_t i = 0; i < n; ++i) {
         const IrOp *op = &block->ops[i];
-        if (op->flags & IR_OP_COLD) continue;
+        if ((op->flags & IR_OP_COLD) || ra->dead[i]) continue;
         uint16_t vmask = 0;
         for (unsigned r = 0; r < A64_VEC_POOL_CAP; ++r) {
             if (ra->vreg_busy[r]) vmask |= (uint16_t)(1u << r);
@@ -787,8 +816,11 @@ static int a64_ra_init(A64RegAlloc *ra, const IrBlock *block, int with_fast, uns
             ra->reg_of[i] = (int8_t)picked;
         }
         // Expire operands whose last use is op `i`.
+        int skip_a = (env && env[i].role == IR_JIT_ENV_FOLLOWER &&
+                      (op->op == IR_LOAD || op->op == IR_STORE || op->op == IR_STORE_STATE));
         IrValue args[3] = {op->a, op->b, op->c};
         for (int k = 0; k < 3; ++k) {
+            if (k == 0 && skip_a) continue;
             IrValue u = args[k];
             if (u < i && ra->last_use[u] == i) {
                 if (ra->reg_of[u] >= 0) {
@@ -814,6 +846,7 @@ static void a64_ra_destroy(A64RegAlloc *ra) {
     free(ra->reg_of);
     free(ra->vreg_of);
     free(ra->need_mem);
+    free(ra->dead);
     free(ra->last_use);
     free(ra->vreg_live_mask);
 }
@@ -822,9 +855,12 @@ typedef struct {
     uint32_t op_idx;
     uint8_t is_store;
     uint8_t is_v128;
+    uint8_t is_store_state;
+    uint8_t state_bytes;
     uint8_t is_aligned;
     uint8_t sz;
     uint8_t has_entry2;
+    uint32_t state_off;
     IrJitMemEnv env;
     A64Fixup f_entry;
     A64Fixup f_entry2;
@@ -1805,6 +1841,16 @@ static void emit_a64_env_mem_q(A64Buf *b, int is_store, unsigned qreg, unsigned 
     }
 }
 
+static void emit_a64_store_state_body(A64Buf *b, unsigned base, uint16_t env_off,
+                                      uint32_t state_off, uint8_t state_bytes) {
+    emit_a64_state_load_q(b, 0, state_off);
+    emit_a64_env_mem_q(b, 1, 0, base, env_off);
+    if (state_bytes == 32u) {
+        emit_a64_state_load_q(b, 1, state_off + 16u);
+        emit_a64_env_mem_q(b, 1, 1, base, (uint16_t)(env_off + 16u));
+    }
+}
+
 static void emit_a64_mem_stubs(EmitState *st, const IrBlock *block, size_t epilogue_restore) {
     A64Buf *b = &st->buf;
     for (size_t si = 0; si < st->stub_len; ++si) {
@@ -1817,12 +1863,13 @@ static void emit_a64_mem_stubs(EmitState *st, const IrBlock *block, size_t epilo
         a64_patch_fixup(b, s->f_entry, stub_start);
         if (s->has_entry2) a64_patch_fixup(b, s->f_entry2, stub_start);
 
-        // 1. Pre-C fallback: FOLLOWER reloads op->a (and op->b for scalar store);
+        // 1. Pre-C fallback: FOLLOWER reconstructs guest addr from LEADER's saved `env_guest_base + env.off`;
         //    LEADER / STANDALONE try the inline 4 KiB TLB before calling C.
         if (!s->is_aligned) {
             if (env.role == IR_JIT_ENV_FOLLOWER) {
-                emit_load_val_st(st, 9, op->a);
-                if (s->is_store && !s->is_v128) emit_load_val_st(st, 13, op->b);
+                a64_ldr_uimm(b, 3, 9, R_FAST, (uint32_t)offsetof(IrJitFastCtx, env_guest_base));
+                if (env.off) a64_add_imm(b, 1, 9, 9, env.off, 0);
+                if (s->is_store && !s->is_v128 && !s->is_store_state) emit_load_val_st(st, 13, op->b);
             } else if (env.role == IR_JIT_ENV_LEADER) {
                 A64Fixup f_cross = {0};
                 if (env.span > 1u) {
@@ -1839,7 +1886,9 @@ static void emit_a64_mem_stubs(EmitState *st, const IrBlock *block, size_t epilo
                 a64_cmp_reg(b, 1, 12, 10);
                 A64Fixup f_miss = a64_b_cond_placeholder(b, A64_NE);
                 a64_add_reg(b, 1, R_ENV, 16, R_ENV);
-                if (s->is_v128) {
+                if (s->is_store_state) {
+                    emit_a64_store_state_body(b, R_ENV, env.off, s->state_off, s->state_bytes);
+                } else if (s->is_v128) {
                     if (s->is_store) {
                         unsigned vb = emit_a64_get_v128(st, 0, op->b);
                         emit_a64_env_mem_q(b, 1, vb, R_ENV, env.off);
@@ -1862,8 +1911,10 @@ static void emit_a64_mem_stubs(EmitState *st, const IrBlock *block, size_t epilo
                 size_t slow = a64_pos(b);
                 if (env.span > 1u) a64_patch_fixup(b, f_cross, slow);
                 a64_patch_fixup(b, f_miss, slow);
+                // Save guest env_start before BLR clobbers R_ENV (x17) so FOLLOWER stubs need not read op->a.
+                a64_str_uimm(b, 3, R_ENV, R_FAST, (uint32_t)offsetof(IrJitFastCtx, env_guest_base));
             } else {
-                uint32_t bytes = s->is_v128 ? 16u : (1u << s->sz);
+                uint32_t bytes = s->is_store_state ? s->state_bytes : (s->is_v128 ? 16u : (1u << s->sz));
                 A64Fixup f_cross = {0};
                 if (bytes > 1u) {
                     a64_ubfm(b, 0, 10, 9, 0, 11);
@@ -1878,7 +1929,10 @@ static void emit_a64_mem_stubs(EmitState *st, const IrBlock *block, size_t epilo
                 a64_ldp(b, 12, 16, 11, tlb_off);
                 a64_cmp_reg(b, 1, 12, 10);
                 A64Fixup f_miss = a64_b_cond_placeholder(b, A64_NE);
-                if (s->is_v128) {
+                if (s->is_store_state) {
+                    a64_add_reg(b, 1, 10, 16, 9);
+                    emit_a64_store_state_body(b, 10, 0, s->state_off, s->state_bytes);
+                } else if (s->is_v128) {
                     if (s->is_store) {
                         unsigned vb = emit_a64_get_v128(st, 0, op->b);
                         a64_str_q_reg(b, vb, 16, 9);
@@ -1927,8 +1981,11 @@ static void emit_a64_mem_stubs(EmitState *st, const IrBlock *block, size_t epilo
             }
         }
         emit_pins_spill(st);
-        uint32_t bytes = s->is_v128 ? 16u : (1u << s->sz);
-        if (s->is_store && !s->is_v128) {
+        uint32_t bytes = s->is_store_state ? s->state_bytes : (s->is_v128 ? 16u : (1u << s->sz));
+        if (s->is_store_state) {
+            a64_mov_reg(b, 1, 4, 9);
+            a64_mov_imm32(b, 5, i);
+        } else if (s->is_store && !s->is_v128) {
             a64_mov_imm32(b, 10, (i & 0xffffffu) | (bytes << 24));
             a64_str_uimm(b, 2, 10, R_FAST, (uint32_t)offsetof(IrJitFastCtx, cur_op_info));
             a64_mov_reg(b, 1, 4, 9);
@@ -1944,9 +2001,11 @@ static void emit_a64_mem_stubs(EmitState *st, const IrBlock *block, size_t epilo
         a64_mov_reg(b, 1, 1, R_STATE);
         a64_mov_reg(b, 1, 2, R_MEM);
         a64_mov_reg(b, 1, 3, R_FAST);
-        uintptr_t fn_ptr = s->is_v128
-            ? (s->is_store ? (uintptr_t)&ir_a64_tlb_v128_store_miss : (uintptr_t)&ir_a64_tlb_v128_load_miss)
-            : (s->is_store ? (uintptr_t)&ir_a64_tlb_store_miss : (uintptr_t)&ir_a64_tlb_load_miss);
+        uintptr_t fn_ptr = s->is_store_state
+            ? (uintptr_t)&ir_a64_tlb_store_state_miss
+            : (s->is_v128
+                   ? (s->is_store ? (uintptr_t)&ir_a64_tlb_v128_store_miss : (uintptr_t)&ir_a64_tlb_v128_load_miss)
+                   : (s->is_store ? (uintptr_t)&ir_a64_tlb_store_miss : (uintptr_t)&ir_a64_tlb_load_miss));
         emit_a64_ptr(st, 16, (uint64_t)fn_ptr, IR_JIT_RELOC_EXE_A64);
         a64_blr(b, 16);
 
@@ -2044,13 +2103,14 @@ static int ir_a64_emit_impl(const IrBlock *block, uint32_t *out, size_t cap_word
                        ((t->kind == IR_TERM_JUMP && t->pc == block->pc && t->hint != IR_HINT_CALL) ||
                         (t->kind == IR_TERM_BRANCH && (t->pc == block->pc || t->pc_false == block->pc)));
 
-    if (a64_ra_init(&st.ra, block, with_fast, st.npinned, st.has_self_loop) != 0) return -1;
-    st.env = (IrJitMemEnv *)calloc(block->nops ? block->nops : 1u, sizeof(*st.env));
-    if (!st.env) {
-        a64_ra_destroy(&st.ra);
+    IrJitMemEnv *env_buf = (IrJitMemEnv *)calloc(block->nops ? block->nops : 1u, sizeof(*env_buf));
+    if (!env_buf) return -1;
+    ir_jit_analyze_mem_envelopes(block, with_fast, a64_op_uses_val_helper, env_buf);
+    if (a64_ra_init(&st.ra, block, with_fast, st.npinned, st.has_self_loop, env_buf) != 0) {
+        free(env_buf);
         return -1;
     }
-    ir_jit_analyze_mem_envelopes(block, with_fast, a64_op_uses_val_helper, st.env);
+    st.env = env_buf;
     a64_buf_init(&st.buf, out, cap_words);
     A64Buf *b = &st.buf;
 
@@ -2108,7 +2168,7 @@ static int ir_a64_emit_impl(const IrBlock *block, uint32_t *out, size_t cap_word
 
     for (uint32_t i = 0; i < block->nops; ++i) {
         const IrOp *op = &block->ops[i];
-        if (op->flags & IR_OP_COLD) continue;
+        if ((op->flags & IR_OP_COLD) || st.ra.dead[i]) continue;
         IrType ty = (IrType)op->ty;
         IrType sty = (IrType)op->sty;
         int is64 = (ty == IR_I64);
@@ -3163,6 +3223,50 @@ static int ir_a64_emit_impl(const IrBlock *block, uint32_t *out, size_t cap_word
                 push_exit_no_spill(&st, a64_b_placeholder(b));
             }
             a64_patch_fixup(b, f_not_taken, a64_pos(b));
+            break;
+        }
+
+        case IR_STORE_STATE: {
+            if (!ir_jit_is_fast_store_state(op, with_fast)) {
+                emit_call_op_helper(&st, block, i, 1);
+                break;
+            }
+            uint32_t soff = ir_state_span_offset(op->imm);
+            uint8_t sbytes = (uint8_t)ir_state_span_bytes(op->imm);
+            if (has_partial_pin_overlap(&st, soff, sbytes)) emit_gpins_spill(&st);
+            if (has_any_vpin_overlap(&st, soff, sbytes)) emit_vpins_spill(&st);
+            IrJitMemEnv env = st.env[i];
+            int32_t ext_off = env.is_stack ? (int32_t)offsetof(IrJitFastCtx, stk_ext)
+                                           : (int32_t)offsetof(IrJitFastCtx, rw_ext);
+            A64Fixup f_entry = {0};
+            if (env.role == IR_JIT_ENV_FOLLOWER) {
+                f_entry = a64_cbz_placeholder(b, 1, R_ENV);
+                emit_a64_store_state_body(b, R_ENV, env.off, soff, sbytes);
+            } else if (env.role == IR_JIT_ENV_LEADER) {
+                emit_load_val(b, 9, op->a);
+                if (env.off) a64_sub_imm(b, 1, R_ENV, 9, env.off, 0);
+                else a64_mov_reg(b, 1, R_ENV, 9);
+                a64_ldp(b, 11, 12, R_FAST, ext_off);
+                a64_sub_reg(b, 1, 10, R_ENV, 11);
+                a64_cmp_reg(b, 1, 10, 12);
+                f_entry = a64_b_cond_placeholder(b, A64_CS);
+                a64_ldr_uimm(b, 3, 16, R_FAST, (uint32_t)(ext_off + 16));
+                a64_add_reg(b, 1, R_ENV, 16, R_ENV);
+                emit_a64_store_state_body(b, R_ENV, env.off, soff, sbytes);
+            } else {
+                emit_load_val(b, 9, op->a);
+                a64_ldp(b, 11, 12, R_FAST, ext_off);
+                a64_sub_reg(b, 1, 10, 9, 11);
+                a64_cmp_reg(b, 1, 10, 12);
+                f_entry = a64_b_cond_placeholder(b, A64_CS);
+                a64_ldr_uimm(b, 3, 16, R_FAST, (uint32_t)(ext_off + 16));
+                a64_add_reg(b, 1, 10, 16, 9);
+                emit_a64_store_state_body(b, 10, 0, soff, sbytes);
+            }
+            push_mem_stub(&st, (A64MemStub){
+                .op_idx = i, .is_store = 1, .is_store_state = 1, .state_bytes = sbytes,
+                .state_off = soff, .env = env, .f_entry = f_entry, .resume_pos = a64_pos(b),
+            });
             break;
         }
 
