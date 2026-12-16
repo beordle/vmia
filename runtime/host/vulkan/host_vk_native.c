@@ -1424,15 +1424,19 @@ static int native_create_image(void *ctx, uint32_t img_id, uint32_t width, uint3
     uint32_t fmt = vk_format ? vk_format : 37u;
     int depth = is_depth_format(fmt);
     uint32_t samples = ((usage >> 28) & 0xFu) > 1u ? 4u : 1u;
-    VkFlags full_usage = (usage & 0x0FFFFFFFu) | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+    int is_cube = ((usage >> 26) & 1u) && samples == 1u;
+    uint32_t array_layers = is_cube ? 6u : (samples > 1u ? 1u : (((usage >> 12) & 0xFFu) + 1u));
+    uint32_t mip_levels = samples > 1u ? 1u : (((usage >> 20) & 0xFu) + 1u);
+    VkFlags full_usage = (usage & 0x0FFFu) | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                          (depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
     VkImageCreateInfo ici = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .flags = is_cube ? 0x10u : 0u, // VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT
         .imageType = VK_IMAGE_TYPE_2D,
         .format = fmt,
         .extent = { width ? width : 1u, height ? height : 1u, 1u },
-        .mipLevels = 1,
-        .arrayLayers = 1,
+        .mipLevels = mip_levels,
+        .arrayLayers = array_layers,
         .samples = samples,
         .tiling = VK_IMAGE_TILING_OPTIMAL,
         .usage = full_usage,
@@ -1465,12 +1469,12 @@ static int native_create_image(void *ctx, uint32_t img_id, uint32_t width, uint3
     VkImageViewCreateInfo ivci = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
         .image = img,
-        .viewType = VK_IMAGE_VIEW_TYPE_2D,
+        .viewType = is_cube ? 3u : (array_layers > 1u ? 5u : VK_IMAGE_VIEW_TYPE_2D), // CUBE=3, 2D_ARRAY=5
         .format = fmt,
         .subresourceRange = {
             .aspectMask = depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT,
-            .levelCount = 1,
-            .layerCount = 1,
+            .levelCount = mip_levels,
+            .layerCount = array_layers,
         },
     };
     VkImageView view = 0;
