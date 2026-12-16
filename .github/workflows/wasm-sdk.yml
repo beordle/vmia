@@ -32,7 +32,8 @@ jobs:
       - uses: ./.github/actions/setup-moon-zig
       - name: Build both WebAssembly modules and pack the SDK
         run: sh tests/release/build_wasm_sdk.sh "$VERSION" dist/out
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-wasm
           retention-days: 7
@@ -40,9 +41,13 @@ jobs:
             dist/out/vmia-wasm.tar.gz
             dist/out/vmia-runtime.tar.gz
           if-no-files-found: error
+      # The archive just uploaded, by the id the upload returned: a lookup by name can miss an
+      # artifact of the same job that the listing does not show yet.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: release-wasm
+          artifact-ids: ${{ steps.upload.outputs.artifact-id }}
+          # By id the archive's files would land in dist/test/release-wasm/; they belong in dist/test.
+          merge-multiple: true
           path: dist/test
       - name: Verify archived modules and execute both SDK variants offline
         run: |
