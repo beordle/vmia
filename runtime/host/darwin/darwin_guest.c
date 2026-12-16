@@ -2003,7 +2003,10 @@ static int64_t map_guest_backing(void *context, const uint64_t args[6], const Mm
         if (mapping.fd < 0) return -LINUX_ENODEV;
         struct stat info;
         if (fstat(mapping.fd, &info)) return -darwin_linux_errno(errno);
-        if (!S_ISREG(info.st_mode)) return -LINUX_ENODEV;
+        // macOS POSIX shared memory descriptors (shm_open / DTYPE_PSXSHM) report st_mode == 0
+        // (S_IFMT == 0) rather than S_IFREG. Allow them for internal MmSource shared mappings.
+        if (!S_ISREG(info.st_mode) && !(source && (info.st_mode & S_IFMT) == 0))
+            return -LINUX_ENODEV;
         int acc = fcntl(mapping.fd, F_GETFL);
         if (acc < 0) return -darwin_linux_errno(errno);
         acc &= O_ACCMODE;
