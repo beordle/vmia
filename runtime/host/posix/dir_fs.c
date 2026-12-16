@@ -26,6 +26,8 @@
 // host can.
 #ifdef O_PATH
 #define DIRECTORY_FLAGS (O_PATH | O_DIRECTORY | O_CLOEXEC)
+#elif defined(O_SEARCH)
+#define DIRECTORY_FLAGS (O_SEARCH | O_DIRECTORY | O_CLOEXEC)
 #else
 #define DIRECTORY_FLAGS (O_RDONLY | O_DIRECTORY | O_CLOEXEC)
 #endif
@@ -465,21 +467,46 @@ static void apply_dir_flags_at(int parent, const char *name, int nofollow, Kerne
 }
 #endif
 
+static uid_t cached_host_uid(void) {
+    static _Atomic int ready;
+    static uid_t uid;
+    if (!atomic_load_explicit(&ready, memory_order_acquire)) {
+        uid = getuid();
+        atomic_store_explicit(&ready, 1, memory_order_release);
+    }
+    return uid;
+}
+
 static int fs_lookup_identity(void *opaque, KernelFsNode dir, const char *name, KernelStat *out, KernelFsNode *child) {
     (void)opaque;
     int parent = (int)dir.handle;
     struct stat status;
-    if (sys_fstatat(parent, name, &status, AT_SYMLINK_NOFOLLOW)) return failure();
-    host_stat_to_kernel(&status, out);
-    if (child && S_ISDIR(status.st_mode)) {
+    if (child) {
         // One name below a directory of the file system, not a link: still inside the root.
         int fd = sys_openat(parent, name, DIRECTORY_FLAGS | O_NOFOLLOW, 0);
-        if (fd < 0) return failure();
-        if (status.st_uid == getuid()) host_owner_apply_at(fd, ".", 1, out);
-        *child = (KernelFsNode){.handle = (uintptr_t)fd};
+        if (fd >= 0) {
+            if (fstat(fd, &status)) {
+                int error = failure();
+                close(fd);
+                return error;
+            }
+            host_stat_to_kernel(&status, out);
+            if (status.st_uid == cached_host_uid()) host_owner_apply_at(fd, ".", 1, out);
+            *child = (KernelFsNode){.handle = (uintptr_t)fd};
+            return 0;
+        }
+        int open_err = errno;
+        if (open_err == ENOENT || open_err == ENAMETOOLONG || open_err == EBADF)
+            return -linux_errno_from_posix(open_err);
+        if (sys_fstatat(parent, name, &status, AT_SYMLINK_NOFOLLOW)) return failure();
+        if (S_ISDIR(status.st_mode)) return -linux_errno_from_posix(open_err);
+        host_stat_to_kernel(&status, out);
+        if (status.st_uid == cached_host_uid()) host_owner_apply_at(parent, name, 1, out);
         return 0;
     }
-    if (status.st_uid == getuid()) host_owner_apply_at(parent, name, 1, out);
+    if (sys_fstatat(parent, name, &status, AT_SYMLINK_NOFOLLOW)) return failure();
+    host_stat_to_kernel(&status, out);
+    if (status.st_uid == cached_host_uid()) host_owner_apply_at(parent, name, 1, out);
     return 0;
 }
 

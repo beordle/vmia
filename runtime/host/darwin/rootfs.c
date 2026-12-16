@@ -1078,7 +1078,7 @@ static void probe_release(void *opaque, KernelFsNode node) {
 static int probe_descend(void *opaque, KernelFsNode dir, const char *path, KernelFsNode *child) {
     const ProbeLayer *layer = opaque;
     if (layer->mount != ROOT_MOUNT || strstr(path, "launchd.plist")) return KERNEL_FS_WALK;
-    int fd = openat((int)dir.handle, path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC);
+    int fd = openat((int)dir.handle, path, O_SEARCH | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC);
     if (fd < 0) return KERNEL_FS_WALK;
     *child = (KernelFsNode){.handle = (uintptr_t)fd};
     return 0;
