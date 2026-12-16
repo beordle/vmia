@@ -1408,9 +1408,10 @@ static void check_exit_drain(void) {
     CHECK_EQ(pthread_create(&th_holder, NULL, exit_drain_holder, &holder), 0);
     while (!atomic_load(&holder.entered)) sched_yield();
 
-    // Start exit drain: must NOT finish while holder is still inside lock1.
+    // Start exit drain: must NOT finish while holder is still inside lock1. Wait for the gate
+    // itself, not a number of yields: the probe below must run once it is closed.
     CHECK_EQ(pthread_create(&th_drainer, NULL, exit_drain_waiter, &drainer), 0);
-    for (int i = 0; i < 200; ++i) sched_yield();
+    while (!kernel_ptable_exit_begun()) sched_yield();
     CHECK_EQ(atomic_load(&drainer.done), 0);
 
     // While exiting, another thread must not acquire a brand-new outermost shared lock via try_lock.

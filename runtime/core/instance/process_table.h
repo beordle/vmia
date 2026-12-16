@@ -590,6 +590,8 @@ void kernel_ptable_unlock_word(_Atomic uint32_t *word);
 // Drains every other thread in this host process out of any shared instance lock word before
 // terminating the host process (_exit / fatal signal), and blocks new outermost acquisitions.
 void kernel_ptable_exit_begin(KernelProcessTable *table);
+// Whether kernel_ptable_exit_begin has closed this host process's gate to new outermost locks.
+int kernel_ptable_exit_begun(void);
 // Resets process-local lock-drain tracking in the child immediately after host fork().
 void kernel_ptable_after_fork(void);
 
