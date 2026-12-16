@@ -428,7 +428,7 @@ static int step(KernelOverlayFs *fs, const View *dir, const char *name, unsigned
         KernelStat status;
         KernelFsNode child = {0};
         const KernelFsLayer *at = layer_of(fs, layer);
-        int need_node = (flags & WANT_NODES) && (more || !(flags & LEAF));
+        int need_node = (flags & WANT_NODES) && (!(flags & LEAF) || (more && !at->ops->stat));
         int error = (flags & IDENTITY) && at->ops->lookup_identity
                         ? at->ops->lookup_identity(at->fs, dir->layers[layer], name, &status, NULL)
                         : ask(fs, layer, dir->layers[layer], name, &status, need_node ? &child : NULL);
@@ -554,8 +554,9 @@ static int probe_tree(KernelFsLayer above, KernelFsLayer below, uint32_t device,
     Found held = {0};
     const char *start = path;
     int search_all = (flags & KERNEL_TREE_SEARCH_ALL) != 0;
-    // A lower-only shortcut would skip the device of an intermediate directory.
-    int can_descend = !volume && search_all && below.ops->descend && below.ops->node_release;
+    // A single-layer shortcut would skip the device of an intermediate directory.
+    int can_descend_lower = !volume && search_all && below.ops->descend && below.ops->node_release;
+    int can_descend_upper = !volume && search_all && above.ops->descend && above.ops->node_release;
     uint64_t previous = 0;
     int result = KERNEL_FS_WALK;
     while (*path) {
@@ -566,7 +567,8 @@ static int probe_tree(KernelFsLayer above, KernelFsLayer below, uint32_t device,
         memcpy(name, path, len);
         name[len] = 0;
         Found next;
-        if (step(&fs, &parent, name, WANT_NODES | (path[len] || open_dir ? 0 : LEAF), &next)) break;
+        unsigned leaf_flag = (!path[len] && (!open_dir || (flags & KERNEL_TREE_OPEN_FILE))) ? LEAF : 0;
+        if (step(&fs, &parent, name, WANT_NODES | leaf_flag, &next)) break;
         if (next.layer >= 0 && is_type(&next.status, MODE_LINK)) {
             if (!path[len] && (flags & KERNEL_TREE_NOFOLLOW)) {
                 if (!open_dir) {
@@ -626,9 +628,12 @@ static int probe_tree(KernelFsLayer above, KernelFsLayer below, uint32_t device,
         // Otherwise the worker needs to check search permission per directory.
         if (!is_directory(&held.status) || (!search_all && (held.status.mode & 0111) != 0111)) break;
         path += len + 1;
-        if (can_descend && held.merge == bit(1) && (held.owned & bit(1))) {
-            can_descend = 0;
+        if (can_descend_lower && held.merge == bit(1) && (held.owned & bit(1))) {
+            can_descend_lower = 0;
             path = descend_lower(below, &held.child[1], path);
+        } else if (can_descend_upper && held.merge == bit(0) && (held.owned & bit(0))) {
+            can_descend_upper = 0;
+            path = descend_lower(above, &held.child[0], path);
         }
         parent.merge = held.merge;
         memcpy(parent.layers, held.child, sizeof(parent.layers));

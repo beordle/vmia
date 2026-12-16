@@ -1002,7 +1002,8 @@ static int list_entries(const Rootfs *fs, RootfsNode node, int *file, RootfsRepl
     return error;
 }
 
-static int lookup_entry(const Rootfs *fs, RootfsNode node, const char *path, int want_node, KernelStat *out, int *file) {
+static int lookup_entry_ex(const Rootfs *fs, RootfsNode node, const char *path, int want_node, int skip_dir_flags,
+                           KernelStat *out, int *file) {
     void *dir = mount_fs(fs, node);
     KernelFsNode at = fs_node(fs, node);
     // One name of the directory, which cannot leave the mount.
@@ -1026,13 +1027,13 @@ static int lookup_entry(const Rootfs *fs, RootfsNode node, const char *path, int
     if (!error && S_ISDIR(out->mode)) {
         if (want_node && (intptr_t)child.handle >= 0) {
             int fd = (int)(intptr_t)child.handle;
-            if (fs->mounts[node.mount].flags & ROOTFS_UPPER) {
+            if (!skip_dir_flags && (fs->mounts[node.mount].flags & ROOTFS_UPPER)) {
                 RootfsDirFlagsCtx ctx = {.fd = fd};
                 error = kernel_dir_flags_resolve(out, rootfs_read_dir_flags_fd_cb, &ctx, &out->file_flags);
             }
             if (error) close(fd);
             else *file = fd;
-        } else if (fs->mounts[node.mount].flags & ROOTFS_UPPER) {
+        } else if (!skip_dir_flags && (fs->mounts[node.mount].flags & ROOTFS_UPPER)) {
             RootfsDirFlagsCtx ctx = {.fs = fs, .node = node, .path = path};
             error = kernel_dir_flags_resolve(out, rootfs_read_dir_flags_at_cb, &ctx, &out->file_flags);
         }
@@ -1040,6 +1041,10 @@ static int lookup_entry(const Rootfs *fs, RootfsNode node, const char *path, int
         *file = (int)(intptr_t)child.handle;
     }
     return error;
+}
+
+static int lookup_entry(const Rootfs *fs, RootfsNode node, const char *path, int want_node, KernelStat *out, int *file) {
+    return lookup_entry_ex(fs, node, path, want_node, 0, out, file);
 }
 
 // Use exactly the same single-name lookup as the worker. Intermediate
@@ -1053,13 +1058,20 @@ static int probe_lookup(void *opaque, KernelFsNode dir, const char *name, Kernel
     const ProbeLayer *layer = opaque;
     RootfsNode node = {(int)(intptr_t)dir.handle, layer->mount};
     int fd = -1;
-    int error = lookup_entry(layer->fs, node, name, child != NULL, out, &fd);
+    // Intermediate directory lookups (child != NULL) in probe_tree never expose file_flags.
+    int error = lookup_entry_ex(layer->fs, node, name, child != NULL, child != NULL, out, &fd);
     if (error) return error;
     if (child && S_ISDIR(out->mode)) {
         if (fd < 0) return -LINUX_EIO;
         *child = (KernelFsNode){.handle = (uintptr_t)fd};
     } else if (fd >= 0) close(fd);
     return 0;
+}
+
+static int probe_stat(void *opaque, KernelFsNode dir, const char *path, int nofollow, KernelStat *out) {
+    const ProbeLayer *layer = opaque;
+    RootfsNode node = {(int)(intptr_t)dir.handle, layer->mount};
+    return dir_fs_ops.stat(mount_fs(layer->fs, node), fs_node(layer->fs, node), path, nofollow, out);
 }
 
 static int64_t probe_readlink(void *opaque, KernelFsNode dir, const char *name, char *out, size_t cap) {
@@ -1077,7 +1089,8 @@ static void probe_release(void *opaque, KernelFsNode node) {
 // Refuse links in every position. Leave virtual entries to lookup_entry.
 static int probe_descend(void *opaque, KernelFsNode dir, const char *path, KernelFsNode *child) {
     const ProbeLayer *layer = opaque;
-    if (layer->mount != ROOT_MOUNT || strstr(path, "launchd.plist")) return KERNEL_FS_WALK;
+    int is_upper = (layer->fs->mounts[layer->mount].flags & ROOTFS_UPPER) != 0;
+    if ((layer->mount != ROOT_MOUNT && !is_upper) || strstr(path, "launchd.plist")) return KERNEL_FS_WALK;
     int fd = openat((int)dir.handle, path, O_SEARCH | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC);
     if (fd < 0) return KERNEL_FS_WALK;
     *child = (KernelFsNode){.handle = (uintptr_t)fd};
@@ -1085,7 +1098,8 @@ static int probe_descend(void *opaque, KernelFsNode dir, const char *path, Kerne
 }
 
 static const KernelFsOps probe_ops = {
-    .lookup = probe_lookup, .readlink = probe_readlink, .node_release = probe_release, .descend = probe_descend,
+    .lookup = probe_lookup, .stat = probe_stat, .readlink = probe_readlink,
+    .node_release = probe_release, .descend = probe_descend,
 };
 
 static int reply_xattr_payload(RootfsReply *reply, int *file, const void *buffer, size_t size, size_t capacity) {
@@ -1235,6 +1249,7 @@ static int answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *r
         int opening = request->query != ROOTFS_OVERLAY_STAT;
         unsigned flags = request->mode & (KERNEL_TREE_SEARCH_ALL | KERNEL_TREE_NOFOLLOW);
         if (!opening) flags |= request->mode & KERNEL_TREE_READLINK;
+        else if (request->query == ROOTFS_OVERLAY_OPEN_READ) flags |= KERNEL_TREE_OPEN_FILE;
         if (!opening && (request->mode & ROOTFS_TREE_VOLUME)) {
             reply->outcome = kernel_overlayfs_volume_tree(above, below, path, flags, &reply->volume.device,
                                                           &reply->volume.prefix);

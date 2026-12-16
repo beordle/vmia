@@ -73,7 +73,7 @@ typedef struct {
 enum { KERNEL_FS_WALK = 2, KERNEL_FS_LINK = 3, KERNEL_FS_RAW_LINK = 4 };
 // A tree probe can return the final link's own metadata (NOFOLLOW) or its
 // unmodified contents (READLINK). Intermediate links always need core/.
-enum { KERNEL_TREE_SEARCH_ALL = 1, KERNEL_TREE_NOFOLLOW = 2, KERNEL_TREE_READLINK = 4 };
+enum { KERNEL_TREE_SEARCH_ALL = 1, KERNEL_TREE_NOFOLLOW = 2, KERNEL_TREE_READLINK = 4, KERNEL_TREE_OPEN_FILE = 8 };
 typedef struct KernelFsLink {
     char target[KERNEL_PATH_MAX]; // `length` bytes and a NUL
     size_t length;
