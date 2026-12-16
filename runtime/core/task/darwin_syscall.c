@@ -2660,7 +2660,7 @@ typedef struct DarwinMachPacket {
     unsigned char body[];
 } DarwinMachPacket;
 
-enum { DARWIN_MACH_PKT_POOL_BODY = 256, DARWIN_MACH_PKT_POOL_MAX = 32 };
+enum { DARWIN_MACH_PKT_POOL_BODY = 512, DARWIN_MACH_PKT_POOL_MAX = 32 };
 
 static DarwinMachPacket *darwin_mach_packet_alloc(DarwinAbiState *state, size_t body_bytes) {
     if (body_bytes <= DARWIN_MACH_PKT_POOL_BODY) {
@@ -7049,7 +7049,7 @@ static int darwin_dnssd_send(KernelTask *task, const DarwinHost *darwin, DarwinP
     if (!xpc_len) return DARWIN_KERN_SUCCESS;
 
     size_t padded = (xpc_len + 3u) & ~(size_t)3u;
-    DarwinMachPacket *packet = calloc(1, sizeof(*packet) + padded);
+    DarwinMachPacket *packet = darwin_mach_packet_alloc(state, padded);
     if (!packet) return DARWIN_KERN_NO_SPACE;
     packet->header = (DarwinMachHeader){
         .bits = MACH_MOVE_SEND << 8,
@@ -7059,6 +7059,7 @@ static int darwin_dnssd_send(KernelTask *task, const DarwinHost *darwin, DarwinP
         .id = 0x10000000,
     };
     memcpy(packet->body, xpc_out, xpc_len);
+    if (padded > xpc_len) memset(packet->body + xpc_len, 0, padded - xpc_len);
     darwin_audit_token(task, packet->audit);
     darwin_mach_enqueue(task, darwin, reply_port, packet);
     return DARWIN_KERN_SUCCESS;
@@ -7078,10 +7079,12 @@ static int darwin_builtin_xpc_rpc(KernelTask *task, const DarwinHost *darwin, Da
     const GuestMemory *memory = task->process->memory;
     DarwinAbiState *state = &task->process->darwin;
     if (sent < sizeof(DarwinMachHeader) || sent > MACH_MESSAGE_MAX) return MACH_SEND_INVALID_DATA;
-    unsigned char *buf = malloc(sent);
-    if (!buf) return DARWIN_KERN_NO_SPACE;
+    unsigned char stack_buf[4096];
+    unsigned char *heap_buf = sent <= sizeof(stack_buf) ? NULL : malloc(sent);
+    if (sent > sizeof(stack_buf) && !heap_buf) return DARWIN_KERN_NO_SPACE;
+    unsigned char *buf = heap_buf ? heap_buf : stack_buf;
     if (guest_copy_in(memory, send_address, buf, sent)) {
-        free(buf);
+        free(heap_buf);
         return MACH_SEND_INVALID_DATA;
     }
 
@@ -7093,7 +7096,7 @@ static int darwin_builtin_xpc_rpc(KernelTask *task, const DarwinHost *darwin, Da
     int derr = darwin_xpc_parse_descriptors_ex(buf, sent, bits, &pos, desc_ports, &desc_port_count,
                                                &ool_addr, &ool_size);
     if (derr) {
-        free(buf);
+        free(heap_buf);
         return derr;
     }
 
@@ -7107,7 +7110,7 @@ static int darwin_builtin_xpc_rpc(KernelTask *task, const DarwinHost *darwin, Da
                 conn_port->cfprefsd_daemon = server->cfprefsd_daemon;
             }
         }
-        free(buf);
+        free(heap_buf);
         return DARWIN_KERN_SUCCESS;
     }
 
@@ -7117,12 +7120,12 @@ static int darwin_builtin_xpc_rpc(KernelTask *task, const DarwinHost *darwin, Da
     if (xpc_in_len < 20 && ool_addr && ool_size >= 20 && ool_size <= 512u * 1024u) {
         ool_buf = malloc(ool_size);
         if (!ool_buf) {
-            free(buf);
+            free(heap_buf);
             return DARWIN_KERN_NO_SPACE;
         }
         if (guest_copy_in(memory, ool_addr, ool_buf, ool_size)) {
             free(ool_buf);
-            free(buf);
+            free(heap_buf);
             return MACH_SEND_INVALID_DATA;
         }
         xpc_in_ptr = ool_buf;
@@ -7130,7 +7133,7 @@ static int darwin_builtin_xpc_rpc(KernelTask *task, const DarwinHost *darwin, Da
     }
     if (!xpc_in_ptr || xpc_in_len == 0) {
         free(ool_buf);
-        free(buf);
+        free(heap_buf);
         return DARWIN_KERN_SUCCESS;
     }
 
@@ -7138,21 +7141,27 @@ static int darwin_builtin_xpc_rpc(KernelTask *task, const DarwinHost *darwin, Da
     uint32_t reply_name = local ? local : (server->kind == DARWIN_PORT_PASTEBOARD ? 0u : server->dnssd_reply_port);
     if (!reply_name && server->kind != DARWIN_PORT_PASTEBOARD) {
         free(ool_buf);
-        free(buf);
+        free(heap_buf);
         return DARWIN_KERN_SUCCESS;
     }
 
     char home[256];
     memcpy(home, state->home, sizeof(home));
 
-    unsigned char *xpc_out = malloc(MACH_MESSAGE_MAX - sizeof(DarwinMachHeader));
+    int relock = task->darwin.abi_lock_held && state->abi_lock_ready;
+    unsigned char *xpc_out = NULL;
+    if (relock && state->xpc_out_buf) {
+        xpc_out = state->xpc_out_buf;
+        state->xpc_out_buf = NULL;
+    } else {
+        xpc_out = malloc(MACH_MESSAGE_MAX - sizeof(DarwinMachHeader));
+    }
     if (!xpc_out) {
         free(ool_buf);
-        free(buf);
+        free(heap_buf);
         return DARWIN_KERN_NO_SPACE;
     }
 
-    int relock = task->darwin.abi_lock_held && state->abi_lock_ready;
     if (relock) kernel_darwin_abi_unlock(task->process);
     unsigned held = task->locks_held;
     kernel_lock_acquire(task, KSYS_LOCK_FD);
@@ -7161,7 +7170,7 @@ static int darwin_builtin_xpc_rpc(KernelTask *task, const DarwinHost *darwin, Da
     kernel_lock_narrow(task, held);
     if (relock) kernel_darwin_abi_lock(task->process);
     free(ool_buf);
-    free(buf);
+    free(heap_buf);
 
     if (darwin && darwin->trace_stderr && darwin->service_trace_enabled &&
         darwin->service_trace_enabled()) {
@@ -7173,22 +7182,25 @@ static int darwin_builtin_xpc_rpc(KernelTask *task, const DarwinHost *darwin, Da
     }
 
     if (!xpc_len || !reply_name) {
-        free(xpc_out);
+        if (relock && !state->xpc_out_buf) state->xpc_out_buf = xpc_out;
+        else free(xpc_out);
         return DARWIN_KERN_SUCCESS;
     }
 
     DarwinPort *reply_port = kernel_darwin_receive_port(state, reply_name);
     if (!reply_port) {
-        free(xpc_out);
+        if (relock && !state->xpc_out_buf) state->xpc_out_buf = xpc_out;
+        else free(xpc_out);
         return DARWIN_KERN_SUCCESS;
     }
 
     unsigned reply_disp = (bits >> 8) & 255u;
     int sync_reply = local && (reply_disp == MACH_MAKE_SEND_ONCE || reply_disp == MACH_MOVE_SEND_ONCE);
     size_t padded = (xpc_len + 3u) & ~(size_t)3u;
-    DarwinMachPacket *packet = calloc(1, sizeof(*packet) + padded);
+    DarwinMachPacket *packet = darwin_mach_packet_alloc(state, padded);
     if (!packet) {
-        free(xpc_out);
+        if (relock && !state->xpc_out_buf) state->xpc_out_buf = xpc_out;
+        else free(xpc_out);
         return DARWIN_KERN_NO_SPACE;
     }
     packet->header = (DarwinMachHeader){
@@ -7199,7 +7211,9 @@ static int darwin_builtin_xpc_rpc(KernelTask *task, const DarwinHost *darwin, Da
         .id = sync_reply ? 0x20000000 : 0x10000000,
     };
     memcpy(packet->body, xpc_out, xpc_len);
-    free(xpc_out);
+    if (padded > xpc_len) memset(packet->body + xpc_len, 0, padded - xpc_len);
+    if (relock && !state->xpc_out_buf) state->xpc_out_buf = xpc_out;
+    else free(xpc_out);
     if (server->kind == DARWIN_PORT_LIBINFO || server->kind == DARWIN_PORT_LSD ||
         ((server->kind == DARWIN_PORT_CFPREFSD || server->kind == DARWIN_PORT_TRUSTD) && variant)) {
         // System daemons run as root (uid=0, euid=0, pid=1), checked by privileged XPC pipes.
@@ -7544,7 +7558,7 @@ static int darwin_bootstrap_deliver_reply(KernelTask *task, const DarwinHost *da
     memcpy(&header, message, sizeof(header));
     if (header.size < sizeof(header)) return DARWIN_KERN_INVALID_ARGUMENT;
     size_t body = header.size - sizeof(header);
-    DarwinMachPacket *packet = calloc(1, sizeof(*packet) + body);
+    DarwinMachPacket *packet = darwin_mach_packet_alloc(&task->process->darwin, body);
     if (!packet) return DARWIN_KERN_NO_SPACE;
     packet->header = header;
     memcpy(packet->body, message + sizeof(header), body);
@@ -10509,7 +10523,7 @@ static void darwin_iokit_send_async_complete(KernelTask *task, const DarwinHost 
     uint32_t content_sz = 4u + async_arg_count * (uint32_t)sizeof(uint64_t);
     uint32_t body_bytes = 72u + content_sz;
     uint32_t aligned_body = (body_bytes + 3u) & ~3u;
-    DarwinMachPacket *pkt = calloc(1, sizeof(*pkt) + aligned_body);
+    DarwinMachPacket *pkt = darwin_mach_packet_alloc(&task->process->darwin, aligned_body);
     if (!pkt) return;
     pkt->header = (DarwinMachHeader){
         .bits = MACH_MOVE_SEND << 8,
@@ -11469,7 +11483,7 @@ static void darwin_hid_queue_push(KernelTask *task, const DarwinHost *darwin, in
     if (!wake_name) return;
     DarwinPort *target = kernel_darwin_receive_port(state, wake_name);
     if (!target) return;
-    DarwinMachPacket *packet = calloc(1, sizeof(*packet));
+    DarwinMachPacket *packet = darwin_mach_packet_alloc(state, 0);
     if (!packet) return;
     packet->header = (DarwinMachHeader){
         .bits = MACH_COPY_SEND << 8,
@@ -18059,6 +18073,7 @@ void kernel_darwin_fork(DarwinAbiState *state) {
     state->active_channel_ports = NULL;
     state->active_channel_count = state->active_channel_cap = 0;
     state->poll_mach_buf = NULL;
+    state->xpc_out_buf = NULL;
     state->pkt_pool = NULL;
     state->pkt_pool_count = 0;
     if (kernel_current) kernel_current->darwin.wait_blocker = NULL;
@@ -18179,6 +18194,8 @@ void kernel_darwin_reset(DarwinAbiState *state, const DarwinHost *darwin, int pr
     state->active_channel_count = state->active_channel_cap = 0;
     free(state->poll_mach_buf);
     state->poll_mach_buf = NULL;
+    free(state->xpc_out_buf);
+    state->xpc_out_buf = NULL;
     for (size_t p = 0; p < DARWIN_PORT_PAGES; ++p) {
         free(state->port_pages[p]);
         state->port_pages[p] = NULL;
