@@ -119,7 +119,8 @@ typedef struct {
     int stage;         // ROOTFS_CREATE (KERNEL_HOSTFS_STAGE_*)
 } RootfsRequest;
 
-enum { ROOTFS_TREE_REDIRECT = 8, ROOTFS_TREE_VOLUME = 16, ROOTFS_TREE_PARENT = 32 };
+enum { ROOTFS_TREE_REDIRECT = 8, ROOTFS_TREE_VOLUME = 16, ROOTFS_TREE_PARENT = 32, ROOTFS_TREE_OPEN_DIRECT = 64 };
+enum { ROOTFS_LAYER_OPENED = 1u << 16 };
 
 typedef struct {
     // A Linux errno, as a positive number; 0 on success.

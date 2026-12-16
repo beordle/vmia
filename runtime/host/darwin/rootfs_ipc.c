@@ -46,8 +46,60 @@ typedef struct {
     RootfsMessage message;
 } RootfsFrame;
 
+typedef struct {
+    uint32_t pad, length;
+    RootfsReply reply;
+} RootfsReplyFrame;
+
 _Static_assert(offsetof(RootfsFrame, message) == offsetof(RootfsFrame, length) + sizeof(uint32_t),
                "direct frame length must immediately precede the packet");
+_Static_assert(offsetof(RootfsReplyFrame, reply) == offsetof(RootfsReplyFrame, length) + sizeof(uint32_t),
+               "direct reply length must immediately precede the reply");
+
+static size_t rootfs_reply_size(uint32_t query, uint32_t mode, const RootfsReply *r) {
+    const size_t hdr = offsetof(RootfsReply, stat);
+    if (r->error) return hdr;
+    if (query == ROOTFS_LIST_SMALL || query == ROOTFS_GETXATTR ||
+        query == ROOTFS_GETXATTR_FD || query == ROOTFS_LISTXATTR) {
+        if (r->outcome > 0 && (size_t)r->outcome <= sizeof(r->records))
+            return offsetof(RootfsReply, records) + (size_t)r->outcome;
+        return offsetof(RootfsReply, xattr_size) + sizeof(r->xattr_size);
+    }
+    if (r->outcome == KERNEL_FS_LINK || r->outcome == KERNEL_FS_RAW_LINK)
+        return offsetof(RootfsReply, path) + strnlen(r->path, sizeof(r->path) - 1) + 1;
+    if (r->outcome) return hdr;
+    switch (query) {
+    case ROOTFS_STAT:
+    case ROOTFS_STAT_WHOLE:
+    case ROOTFS_LOOKUP:
+    case ROOTFS_OVERLAY_OPEN_DIR:
+        return offsetof(RootfsReply, stat) + sizeof(r->stat);
+    case ROOTFS_OVERLAY_OPEN_READ:
+        return (r->layer & ROOTFS_LAYER_OPENED) ? hdr : offsetof(RootfsReply, stat) + sizeof(r->stat);
+    case ROOTFS_OVERLAY_STAT:
+        return (mode & ROOTFS_TREE_VOLUME) ? offsetof(RootfsReply, volume) + sizeof(r->volume)
+                                           : offsetof(RootfsReply, stat) + sizeof(r->stat);
+    case ROOTFS_STATFS:
+        return offsetof(RootfsReply, statfs) + sizeof(r->statfs);
+    case ROOTFS_READLINK:
+    case ROOTFS_DESCRIBE:
+        return offsetof(RootfsReply, path) + strnlen(r->path, sizeof(r->path) - 1) + 1;
+    case ROOTFS_RECORD_READ:
+    case ROOTFS_RECORD_FD:
+        return offsetof(RootfsReply, record) + sizeof(r->record);
+    case ROOTFS_ROOT_DEVICE_STATUS:
+        return offsetof(RootfsReply, root_device_status) + sizeof(r->root_device_status);
+    case ROOTFS_MEASURE_PLATFORM_CODE:
+        return offsetof(RootfsReply, code_digest) + sizeof(r->code_digest);
+    case ROOTFS_MOUNTS:
+    case ROOTFS_GETXATTR:
+    case ROOTFS_GETXATTR_FD:
+    case ROOTFS_LISTXATTR:
+        return sizeof(*r);
+    default:
+        return hdr;
+    }
+}
 
 int rootfs_host_error(int error) {
     error = -error;
@@ -198,14 +250,15 @@ int rootfs_call(int channel, const RootfsRequest *request, RootfsReply *reply, i
     const char *other = request->paths[1] ? request->paths[1] : "";
     size_t first_length = strlen(path) + 1, next_length = strlen(other) + 1;
     if (first_length > ROOTFS_PATH_MAX || next_length > ROOTFS_PATH_MAX) return linux_errno_from_posix(ENAMETOOLONG);
-    RootfsFrame frame = {.message.header = {
+    RootfsFrame frame;
+    frame.message.header = (RootfsPacket){
         .magic = ROOTFS_REQUEST_MAGIC, .query = query,
         .mounts = {request->nodes[0].mount, request->nodes[1].mount},
         .lengths = {(uint32_t)first_length, (uint32_t)next_length},
         .flags = request->flags, .mode = request->mode, .uid = request->uid, .gid = request->gid,
         .times = {request->times[0], request->times[1]},
         .owner = request->owner, .stage = request->stage,
-    }};
+    };
     int fds[4];
     size_t count = 0;
     for (int i = 0; i < 2; ++i)
@@ -232,8 +285,32 @@ int rootfs_call(int channel, const RootfsRequest *request, RootfsReply *reply, i
         frame.length = (uint32_t)bytes;
         const unsigned char *start = (const unsigned char *)&frame + offsetof(RootfsFrame, length);
         if (stream_write_all(direct, start, sizeof(frame.length) + bytes, fds, count) == 0) {
+            RootfsReplyFrame rframe;
+            unsigned char *rstart = (unsigned char *)&rframe + offsetof(RootfsReplyFrame, length);
             size_t rcount = 0;
-            if (stream_read_all(direct, reply, sizeof(*reply), file, 1, &rcount) == 0) {
+            ssize_t head = ipc_receive(direct, rstart, sizeof(rframe.length) + sizeof(rframe.reply), file, 1, &rcount, 0);
+            int rok = 0;
+            if (head > 0) {
+                size_t got = (size_t)head;
+                if (got < sizeof(rframe.length)) {
+                    if (stream_read_all(direct, rstart + got, sizeof(rframe.length) - got, NULL, 0, NULL) == 0)
+                        got = sizeof(rframe.length);
+                    else
+                        got = 0;
+                }
+                if (got >= sizeof(rframe.length)) {
+                    size_t rlen = rframe.length;
+                    size_t have = got - sizeof(rframe.length);
+                    if (rlen >= offsetof(RootfsReply, stat) && rlen <= sizeof(rframe.reply) && have <= rlen) {
+                        if (have == rlen ||
+                            stream_read_all(direct, rstart + got, rlen - have, NULL, 0, NULL) == 0) {
+                            memcpy(reply, &rframe.reply, rlen);
+                            rok = 1;
+                        }
+                    }
+                }
+            }
+            if (rok) {
                 result = 0;
             } else {
                 error = EIO;
@@ -357,11 +434,18 @@ int rootfs_serve_direct(const Rootfs *fs, int channel) {
     int all_fds[5];
     all_fds[0] = channel;
     for (size_t i = 0; i < count; ++i) all_fds[1 + i] = fds[i];
-    RootfsReply reply = {0};
+    RootfsReplyFrame rframe;
+    rframe.reply.error = 0;
+    rframe.reply.outcome = 0;
+    rframe.reply.layer = 0;
+    if (frame.message.header.query == ROOTFS_MOUNTS) memset(&rframe.reply.mounts, 0, sizeof(rframe.reply.mounts));
     int file = -1;
-    reply.error = frame.message.header.magic == ROOTFS_REQUEST_MAGIC
-        ? received(fs, &frame.message, frame.length, all_fds, 1 + count, &reply, &file) : EINVAL;
-    stream_write_all(channel, &reply, sizeof(reply), &file, file >= 0 ? 1 : 0);
+    rframe.reply.error = frame.message.header.magic == ROOTFS_REQUEST_MAGIC
+        ? received(fs, &frame.message, frame.length, all_fds, 1 + count, &rframe.reply, &file) : EINVAL;
+    size_t rlen = rootfs_reply_size(frame.message.header.query, frame.message.header.mode, &rframe.reply);
+    rframe.length = (uint32_t)rlen;
+    const unsigned char *rstart = (const unsigned char *)&rframe + offsetof(RootfsReplyFrame, length);
+    stream_write_all(channel, rstart, sizeof(rframe.length) + rlen, &file, file >= 0 ? 1 : 0);
     if (file >= 0) close(file);
     for (size_t i = 0; i < count; ++i) close(fds[i]);
     return 1;

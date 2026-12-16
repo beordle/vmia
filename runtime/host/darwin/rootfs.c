@@ -1251,6 +1251,38 @@ static int answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *r
             if (request->query == ROOTFS_OVERLAY_OPEN_DIR && !S_ISDIR(reply->stat.mode)) {
                 probe_release(layer ? &lower : &upper, child);
                 reply->outcome = -LINUX_ENOTDIR;
+            } else if (request->query == ROOTFS_OVERLAY_OPEN_READ && (request->mode & ROOTFS_TREE_OPEN_DIRECT) &&
+                       S_ISREG(reply->stat.mode)) {
+                const char *slash = strrchr(path, '/');
+                uint64_t okflags = request->uid;
+                int acc = (int)(okflags & KOPEN_ACCMODE);
+                int writing = acc != KOPEN_RDONLY;
+                if (slash && slash[1] && strcmp(slash + 1, "launchd.plist") != 0 &&
+                    (!writing || (layer == 0 && (fs->mounts[1].flags & ROOTFS_WRITABLE)))) {
+                    int oflags = (acc == KOPEN_WRONLY ? O_WRONLY : acc == KOPEN_RDWR ? O_RDWR : O_RDONLY) |
+                                 O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK;
+                    if (okflags & KOPEN_APPEND) oflags |= O_APPEND;
+                    if (okflags & KOPEN_SYNC) oflags |= O_SYNC;
+                    if (okflags & KOPEN_DSYNC) oflags |= O_DSYNC;
+                    int opened_fd = openat((int)child.handle, slash + 1, oflags);
+                    probe_release(layer ? &lower : &upper, child);
+                    if (opened_fd < 0) {
+                        int oerr = failure();
+                        reply->outcome = (oerr == -LINUX_ELOOP || oerr == -LINUX_ENOENT) ? KERNEL_FS_WALK : oerr;
+                    } else {
+                        struct stat st;
+                        if (fstat(opened_fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+                            close(opened_fd);
+                            reply->outcome = KERNEL_FS_WALK;
+                        } else {
+                            reply->layer = layer | ROOTFS_LAYER_OPENED;
+                            *file = opened_fd;
+                        }
+                    }
+                } else {
+                    reply->layer = layer;
+                    *file = (int)child.handle;
+                }
             } else {
                 reply->layer = layer;
                 *file = (int)child.handle;

@@ -124,5 +124,7 @@ int kernel_hostfs_markers_possible(KernelHostfs *hostfs);
 int kernel_hostfs_nonliteral_possible(KernelHostfs *hostfs);
 // The lower file system of a mount that is hostfs's over `lower`, or NULL for any other mount.
 void *kernel_hostfs_lower_of(const KernelFsOps *ops, void *fs, const KernelHostfsLower *lower);
+// Converts an already-opened lower regular file into a FIFO/socket if it is a hostfs marker.
+int kernel_hostfs_open_marker(KernelHostfs *hostfs, uint64_t kflags, KernelOpened *opened);
 
 #endif
