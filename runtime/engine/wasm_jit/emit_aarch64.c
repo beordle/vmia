@@ -31,6 +31,7 @@ static int helper_call_func(WasmJitInstance *inst, uint32_t func_idx, uint64_t *
 }
 
 static int helper_call_indirect(WasmJitInstance *inst, uint32_t type_idx, uint32_t elem_idx, uint64_t *args_res) {
+    if (inst->ext_call_indirect) return inst->ext_call_indirect(inst, type_idx, elem_idx, args_res, inst->import_ctx);
     if (elem_idx >= inst->table_len) {
         inst->last_trap = WASM_TRAP_CALL_INDIRECT_OOB;
         return WASM_TRAP_CALL_INDIRECT_OOB;
@@ -887,21 +888,37 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
                 fc.err = 1;
                 break;
             }
-            a64_ldr_uimm(b, 3, 10, R_INST, (uint32_t)offsetof(WasmJitInstance, globals));
             uint64_t off = (uint64_t)idx * 8u;
-            if (op == 0x23) {
-                if (off <= 0xfffu * 8u) a64_ldr_uimm(b, 3, 9, 10, (uint32_t)off);
+            if (mod->use_global_ptrs) {
+                a64_ldr_uimm(b, 3, 10, R_INST, (uint32_t)offsetof(WasmJitInstance, global_ptrs));
+                if (off <= 0xfffu * 8u) a64_ldr_uimm(b, 3, 10, 10, (uint32_t)off);
                 else {
                     a64_mov_imm64(b, 16, off);
-                    a64_ldr_reg(b, 3, 9, 10, 16);
+                    a64_ldr_reg(b, 3, 10, 10, 16);
                 }
-                emit_push(&fc, 9);
+                if (op == 0x23) {
+                    a64_ldr_uimm(b, 3, 9, 10, 0);
+                    emit_push(&fc, 9);
+                } else {
+                    emit_pop(&fc, 9);
+                    a64_str_uimm(b, 3, 9, 10, 0);
+                }
             } else {
-                emit_pop(&fc, 9);
-                if (off <= 0xfffu * 8u) a64_str_uimm(b, 3, 9, 10, (uint32_t)off);
-                else {
-                    a64_mov_imm64(b, 16, off);
-                    a64_str_reg(b, 3, 9, 10, 16);
+                a64_ldr_uimm(b, 3, 10, R_INST, (uint32_t)offsetof(WasmJitInstance, globals));
+                if (op == 0x23) {
+                    if (off <= 0xfffu * 8u) a64_ldr_uimm(b, 3, 9, 10, (uint32_t)off);
+                    else {
+                        a64_mov_imm64(b, 16, off);
+                        a64_ldr_reg(b, 3, 9, 10, 16);
+                    }
+                    emit_push(&fc, 9);
+                } else {
+                    emit_pop(&fc, 9);
+                    if (off <= 0xfffu * 8u) a64_str_uimm(b, 3, 9, 10, (uint32_t)off);
+                    else {
+                        a64_mov_imm64(b, 16, off);
+                        a64_str_reg(b, 3, 9, 10, 16);
+                    }
                 }
             }
             break;
@@ -1414,5 +1431,43 @@ int wasm_jit_compile_a64(const WasmJitModule *mod, uint32_t *code_buf, size_t ca
     }
 
     out->code_bytes = a64_bytes(&b);
+    return 0;
+}
+
+int wasm_jit_compile_a64_partial(const WasmJitModule *mod, uint32_t *code_buf, size_t cap_words, WasmJitCompiled *out,
+                                 uint32_t *out_compiled_count) {
+    memset(out, 0, sizeof(*out));
+    if (out_compiled_count) *out_compiled_count = 0;
+    if (!mod || !code_buf || cap_words == 0) return -1;
+
+    out->module = mod;
+    out->code_base = (uintptr_t)code_buf;
+    out->func_count = mod->func_count;
+    if (mod->func_count > 0) {
+        out->func_offsets = (size_t *)malloc(mod->func_count * sizeof(size_t));
+        if (!out->func_offsets) return -1;
+        for (uint32_t i = 0; i < mod->func_count; ++i) out->func_offsets[i] = SIZE_MAX;
+    }
+
+    A64Buf b;
+    a64_buf_init(&b, code_buf, cap_words);
+    uint32_t compiled = 0;
+    for (uint32_t i = 0; i < mod->func_count; ++i) {
+        size_t saved_len = b.len;
+        size_t off = a64_bytes(&b);
+        if (compile_function(mod, i, &b) == 0 && a64_ok(&b)) {
+            out->func_offsets[i] = off;
+            ++compiled;
+        } else {
+            int full = b.overflow;
+            b.len = saved_len;
+            b.overflow = 0;
+            b.error = 0;
+            out->func_offsets[i] = SIZE_MAX;
+            if (full) break;
+        }
+    }
+    out->code_bytes = a64_bytes(&b);
+    if (out_compiled_count) *out_compiled_count = compiled;
     return 0;
 }

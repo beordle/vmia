@@ -47,6 +47,12 @@ typedef struct Wasm32HostOps {
     int (*check_snapshot)(void *ctx, int *exit_after_snap);
     // Optional: called with encoded VMIAWASM v3 snapshot bytes once captured.
     void (*on_snapshot)(void *ctx, const uint8_t *snap_bytes, size_t snap_size);
+    // Optional: host-supplied executable JIT code arena (MAP_JIT on macOS, RWX mmap on Linux).
+    // When NULL, the engine runs purely in the portable interpreter.
+    uint8_t *jit_code_base;
+    size_t jit_code_cap;
+    void (*jit_write_begin)(void *ctx);
+    void (*jit_write_end)(void *ctx, void *ptr, size_t len);
 } Wasm32HostOps;
 
 // Create a VM instance bound to host callbacks.
@@ -72,18 +78,5 @@ int wasm32_vm_run(Wasm32Vm *vm, const uint8_t *raw_wasm, size_t raw_size,
 // and resume execution to completion. Returns process exit status (0..255), or 125 on error.
 int wasm32_vm_restore_and_run(Wasm32Vm *vm, const uint8_t *snap_bytes, size_t snap_size,
                               char *err_buf, size_t err_cap);
-
-// Streaming Asyncify instrumentor (bit-exact match with runtime/embed/js/wasm_stream_instrument.mjs).
-typedef struct Wasm32AsyncifyResult {
-    uint8_t *bytes;
-    size_t size;
-    int dynamic_async_base;
-    uint32_t async_base;
-    int instrumented;
-} Wasm32AsyncifyResult;
-
-// Instrument raw Wasm32 bytes with VMIA streaming Asyncify. Caller frees result->bytes.
-// Returns 0 on success, -1 on error.
-int wasm32_asyncify_instrument(const uint8_t *raw, size_t raw_size, Wasm32AsyncifyResult *out);
 
 #endif

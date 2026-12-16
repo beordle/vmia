@@ -31,6 +31,7 @@ static int x64_helper_call_func(WasmJitInstance *inst, uint32_t func_idx, uint64
 }
 
 static int x64_helper_call_indirect(WasmJitInstance *inst, uint32_t type_idx, uint32_t elem_idx, uint64_t *args_res) {
+    if (inst->ext_call_indirect) return inst->ext_call_indirect(inst, type_idx, elem_idx, args_res, inst->import_ctx);
     if (elem_idx >= inst->table_len) {
         inst->last_trap = WASM_TRAP_CALL_INDIRECT_OOB;
         return WASM_TRAP_CALL_INDIRECT_OOB;
@@ -633,13 +634,25 @@ static int xcompile_function(const WasmJitModule *mod, uint32_t def_idx, X64Buf 
         case 0x23: case 0x24: {
             uint32_t idx;
             if (xbc_u32(&r, &idx) != 0 || idx >= mod->global_count) { fc.err = 1; break; }
-            x64_load_disp(b, 3, X64_RCX, WX_INST, (int32_t)offsetof(WasmJitInstance, globals));
-            if (op == 0x23) {
-                x64_load_disp(b, 3, X64_RAX, X64_RCX, (int32_t)(idx * 8u));
-                xemit_push(&fc, X64_RAX);
+            if (mod->use_global_ptrs) {
+                x64_load_disp(b, 3, X64_RCX, WX_INST, (int32_t)offsetof(WasmJitInstance, global_ptrs));
+                x64_load_disp(b, 3, X64_RCX, X64_RCX, (int32_t)(idx * 8u));
+                if (op == 0x23) {
+                    x64_load_disp(b, 3, X64_RAX, X64_RCX, 0);
+                    xemit_push(&fc, X64_RAX);
+                } else {
+                    xemit_pop(&fc, X64_RAX);
+                    x64_store_disp(b, 3, X64_RCX, 0, X64_RAX);
+                }
             } else {
-                xemit_pop(&fc, X64_RAX);
-                x64_store_disp(b, 3, X64_RCX, (int32_t)(idx * 8u), X64_RAX);
+                x64_load_disp(b, 3, X64_RCX, WX_INST, (int32_t)offsetof(WasmJitInstance, globals));
+                if (op == 0x23) {
+                    x64_load_disp(b, 3, X64_RAX, X64_RCX, (int32_t)(idx * 8u));
+                    xemit_push(&fc, X64_RAX);
+                } else {
+                    xemit_pop(&fc, X64_RAX);
+                    x64_store_disp(b, 3, X64_RCX, (int32_t)(idx * 8u), X64_RAX);
+                }
             }
             break;
         }
@@ -1024,5 +1037,43 @@ int wasm_jit_compile_x64(const WasmJitModule *mod, uint8_t *code_buf, size_t cap
         }
     }
     out->code_bytes = x64_pos(&b);
+    return 0;
+}
+
+int wasm_jit_compile_x64_partial(const WasmJitModule *mod, uint8_t *code_buf, size_t cap_bytes, WasmJitCompiled *out,
+                                 uint32_t *out_compiled_count) {
+    memset(out, 0, sizeof(*out));
+    if (out_compiled_count) *out_compiled_count = 0;
+    if (!mod || !code_buf || cap_bytes == 0) return -1;
+
+    out->module = mod;
+    out->code_base = (uintptr_t)code_buf;
+    out->func_count = mod->func_count;
+    if (mod->func_count > 0) {
+        out->func_offsets = (size_t *)malloc(mod->func_count * sizeof(size_t));
+        if (!out->func_offsets) return -1;
+        for (uint32_t i = 0; i < mod->func_count; ++i) out->func_offsets[i] = SIZE_MAX;
+    }
+
+    X64Buf b;
+    x64_buf_init(&b, code_buf, cap_bytes);
+    uint32_t compiled = 0;
+    for (uint32_t i = 0; i < mod->func_count; ++i) {
+        size_t saved_len = b.len;
+        size_t off = x64_pos(&b);
+        if (xcompile_function(mod, i, &b) == 0 && x64_ok(&b)) {
+            out->func_offsets[i] = off;
+            ++compiled;
+        } else {
+            int full = b.overflow;
+            b.len = saved_len;
+            b.overflow = 0;
+            b.error = 0;
+            out->func_offsets[i] = SIZE_MAX;
+            if (full) break;
+        }
+    }
+    out->code_bytes = x64_pos(&b);
+    if (out_compiled_count) *out_compiled_count = compiled;
     return 0;
 }

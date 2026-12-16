@@ -6,10 +6,19 @@
 #include "core/linux_errno.h"
 #include "core/task/sys_process.h"
 #include "core/task/sys_signal.h"
+#include "core/util/debug_options.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if (defined(__APPLE__) || defined(__linux__)) && !defined(_WIN32)
+#include <sys/mman.h>
+#if defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
+#include <libkern/OSCacheControl.h>
+#include <pthread.h>
+#endif
+#endif
 
 typedef struct Wasm32GuestCtx {
     KernelTask *task;
@@ -187,6 +196,65 @@ static void guest_on_snapshot_cb(void *ctx, const uint8_t *snap_bytes, size_t sn
     free(tmp);
 }
 
+#define WASM32_JIT_ARENA_BYTES (16u * 1024u * 1024u)
+
+#if defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
+static void wasm32_jit_write_begin_cb(void *ctx) {
+    (void)ctx;
+    pthread_jit_write_protect_np(0);
+}
+static void wasm32_jit_write_end_cb(void *ctx, void *ptr, size_t len) {
+    (void)ctx;
+    pthread_jit_write_protect_np(1);
+    if (ptr && len > 0) sys_icache_invalidate(ptr, len);
+}
+#elif defined(__linux__) && defined(__aarch64__)
+static void wasm32_jit_write_begin_cb(void *ctx) {
+    (void)ctx;
+}
+static void wasm32_jit_write_end_cb(void *ctx, void *ptr, size_t len) {
+    (void)ctx;
+    if (ptr && len > 0) __builtin___clear_cache((char *)ptr, (char *)ptr + len);
+}
+#endif
+
+static uint8_t *wasm32_jit_arena_alloc(Wasm32HostOps *ops) {
+    if (debug_option("wasm-interp")) return NULL;
+#if (defined(__APPLE__) || defined(__linux__)) && !defined(_WIN32)
+    int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+#if defined(__APPLE__) && defined(MAP_JIT)
+    flags |= MAP_JIT;
+#endif
+    void *p = mmap(NULL, WASM32_JIT_ARENA_BYTES, PROT_READ | PROT_WRITE | PROT_EXEC, flags, -1, 0);
+#if defined(__APPLE__) && defined(MAP_JIT)
+    if (p == MAP_FAILED) {
+        p = mmap(NULL, WASM32_JIT_ARENA_BYTES, PROT_READ | PROT_WRITE | PROT_EXEC,
+                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    }
+#endif
+    if (p == MAP_FAILED) return NULL;
+    ops->jit_code_base = (uint8_t *)p;
+    ops->jit_code_cap = WASM32_JIT_ARENA_BYTES;
+#if (defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))) || \
+    (defined(__linux__) && defined(__aarch64__))
+    ops->jit_write_begin = wasm32_jit_write_begin_cb;
+    ops->jit_write_end = wasm32_jit_write_end_cb;
+#endif
+    return (uint8_t *)p;
+#else
+    (void)ops;
+    return NULL;
+#endif
+}
+
+static void wasm32_jit_arena_free(uint8_t *arena) {
+#if (defined(__APPLE__) || defined(__linux__)) && !defined(_WIN32)
+    if (arena) (void)munmap(arena, WASM32_JIT_ARENA_BYTES);
+#else
+    (void)arena;
+#endif
+}
+
 int wasm32_guest_run(KernelTask *task, const uint8_t *raw_wasm, size_t raw_size,
                      const char *prog_path, size_t argc, char *const argv[],
                      size_t envc, char *const envp[],
@@ -208,8 +276,10 @@ int wasm32_guest_run(KernelTask *task, const uint8_t *raw_wasm, size_t raw_size,
         .check_snapshot = snap_out_path ? guest_check_snapshot_cb : NULL,
         .on_snapshot = snap_out_path ? guest_on_snapshot_cb : NULL,
     };
+    uint8_t *jit_arena = wasm32_jit_arena_alloc(&ops);
     Wasm32Vm *vm = wasm32_vm_create(&ops);
     if (!vm) {
+        wasm32_jit_arena_free(jit_arena);
         if (err_buf && err_cap) snprintf(err_buf, err_cap, "cannot allocate wasm32 vm");
         return 125;
     }
@@ -221,6 +291,7 @@ int wasm32_guest_run(KernelTask *task, const uint8_t *raw_wasm, size_t raw_size,
     }
     int rc = wasm32_vm_run(vm, raw_wasm, raw_size, enable_asyncify || (snap_out_path != NULL), err_buf, err_cap);
     wasm32_vm_destroy(vm);
+    wasm32_jit_arena_free(jit_arena);
     return rc;
 }
 
@@ -232,12 +303,15 @@ int wasm32_guest_restore(KernelTask *task, const uint8_t *snap_bytes, size_t sna
         .syscall = guest_syscall_cb,
         .read_vfs_file = guest_read_vfs_cb,
     };
+    uint8_t *jit_arena = wasm32_jit_arena_alloc(&ops);
     Wasm32Vm *vm = wasm32_vm_create(&ops);
     if (!vm) {
+        wasm32_jit_arena_free(jit_arena);
         if (err_buf && err_cap) snprintf(err_buf, err_cap, "cannot allocate wasm32 vm");
         return 125;
     }
     int rc = wasm32_vm_restore_and_run(vm, snap_bytes, snap_size, err_buf, err_cap);
     wasm32_vm_destroy(vm);
+    wasm32_jit_arena_free(jit_arena);
     return rc;
 }

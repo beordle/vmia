@@ -1,4 +1,6 @@
 #include "wasm32_internal.h"
+#include "wasm32_jit_bridge.h"
+#include "engine/wasm_jit/instrument.h"
 
 #include <limits.h>
 
@@ -102,6 +104,12 @@ struct Wasm32Vm {
     uint32_t fsp;
     WasmEhEntry *eh_stack;
     uint32_t ehsp;
+
+    // Unified native Wasm32 JIT state (shared operand stack & code arena cursor)
+    uint64_t *jit_stack;
+    uint64_t *jit_sp;
+    size_t jit_stack_slots;
+    size_t jit_code_used;
 
     // Control / trap / exception / snapshot state
     int exited;
@@ -314,6 +322,8 @@ static WasmSymEntry *inst_find_export(WasmInstance *inst, const char *name) {
 static int vm_call_func(Wasm32Vm *vm, WasmFuncRef ref, const WasmVal *args, uint32_t nargs,
                         WasmVal *results, uint32_t max_results);
 static WasmGlobalSlot *inst_find_global_export(WasmInstance *inst, const char *export_name);
+static void vm_jit_compile_instance(Wasm32Vm *vm, WasmInstance *inst, const uint8_t *wasm_bytes,
+                                    size_t wasm_len);
 
 static WasmInstance *vm_instantiate(Wasm32Vm *vm, WasmModule *mod, uint32_t handle,
                                     const char *name, const char *path,
@@ -322,6 +332,7 @@ static WasmInstance *vm_instantiate(Wasm32Vm *vm, WasmModule *mod, uint32_t hand
                                     int apply_active_data, char *err, size_t err_cap) {
     WasmInstance *inst = (WasmInstance *)calloc(1, sizeof(WasmInstance));
     if (!inst) return NULL;
+    inst->vm = vm;
     inst->handle = handle;
     inst->name = wasm_strdup(name ? name : "");
     inst->path = wasm_strdup(path ? path : "");
@@ -600,23 +611,27 @@ static uint32_t vm_dlopen_impl(Wasm32Vm *vm, const char *name, int flags, int ru
         }
     }
 
-    Wasm32AsyncifyResult ares = {0};
+    WasmJitInstrumentResult ares = {0};
     const uint8_t *use_bytes = raw;
     size_t use_size = raw_size;
     int dyn_async = 0;
-    if (vm->instrumented && wasm32_asyncify_instrument(raw, raw_size, &ares) == 0) {
+    if (vm->instrumented && wasm_jit_instrument_ex(raw, raw_size, WASM_JIT_INST_DYLINK, &ares) == 0) {
         use_bytes = ares.bytes;
-        use_size = ares.size;
+        use_size = ares.len;
         dyn_async = ares.dynamic_async_base;
     }
     WasmModule *mod = wasm32_module_decode(use_bytes, use_size, err_buf, err_cap);
-    free(ares.bytes);
-    free(raw);
-    if (!mod) return 0;
+    if (!mod) {
+        wasm_jit_instrument_destroy(&ares);
+        free(raw);
+        return 0;
+    }
 
     // Load transitive NEEDED dependencies first
     for (uint32_t i = 0; i < mod->dylink.nneeded; ++i) {
         if (!vm_dlopen_impl(vm, mod->dylink.needed[i], flags | 0x100, 0, err_buf, err_cap)) {
+            wasm_jit_instrument_destroy(&ares);
+            free(raw);
             wasm32_module_free(mod);
             return 0;
         }
@@ -628,9 +643,14 @@ static uint32_t vm_dlopen_impl(Wasm32Vm *vm, const char *name, int flags, int ru
     WasmInstance *lib = vm_instantiate(vm, mod, handle, name, resolved, mem_base, table_base,
                                        dyn_async, is_global, 1, err_buf, err_cap);
     if (!lib) {
+        wasm_jit_instrument_destroy(&ares);
+        free(raw);
         wasm32_module_free(mod);
         return 0;
     }
+    vm_jit_compile_instance(vm, lib, use_bytes, use_size);
+    wasm_jit_instrument_destroy(&ares);
+    free(raw);
     if (vm->nlibs >= vm->libs_cap) {
         uint32_t ncap = vm->libs_cap ? vm->libs_cap * 2 : 16;
         WasmInstance **nl = (WasmInstance **)realloc(vm->libs, sizeof(WasmInstance *) * ncap);
@@ -893,6 +913,185 @@ static int vm_trap(Wasm32Vm *vm, const char *msg) {
     return -1;
 }
 
+// ---- Unified Native Wasm32 JIT Callbacks ----
+
+static int jit_ext_call_cb(void *ctx, uint32_t func_idx, uint64_t *args_res, uint64_t *caller_sp) {
+    WasmInstance *inst = (WasmInstance *)ctx;
+    Wasm32Vm *vm = inst->vm;
+    const WasmModule *mod = inst->mod;
+
+    // Fast path: intra-module JIT -> JIT direct call
+    if (func_idx >= mod->num_imp_funcs) {
+        uint32_t df = func_idx - mod->num_imp_funcs;
+        if (inst->jit && wasm32_jit_can_call(inst->jit, df)) {
+            int trap = wasm32_jit_call_def(inst->jit, df, vm->mem, vm->mem_bytes, caller_sp, args_res);
+            wasm32_jit_sync_mem(inst->jit, vm->mem, vm->mem_bytes);
+            return trap;
+        }
+    }
+
+    WasmFuncRef target;
+    uint32_t nparams = 0, nresults = 0;
+    if (func_idx < mod->num_imp_funcs) {
+        target = inst->func_imports[func_idx];
+        uint32_t seen = 0, tidx = 0;
+        for (uint32_t i = 0; i < mod->nimports; ++i) {
+            if (mod->imports[i].kind == 0) {
+                if (seen == func_idx) { tidx = mod->imports[i].type_idx; break; }
+                seen++;
+            }
+        }
+        nparams = mod->types[tidx].nparams;
+        nresults = mod->types[tidx].nresults;
+    } else {
+        uint32_t df = func_idx - mod->num_imp_funcs;
+        target = (WasmFuncRef){.inst = inst, .func_idx = df};
+        uint32_t tidx = mod->funcs[df].type_idx;
+        nparams = mod->types[tidx].nparams;
+        nresults = mod->types[tidx].nresults;
+    }
+
+    // Fast path: cross-module JIT -> JIT direct call (e.g. .so <-> main)
+    if (target.is_host == 0 && target.inst && target.inst->jit &&
+        wasm32_jit_can_call(target.inst->jit, target.func_idx)) {
+        int trap = wasm32_jit_call_def(target.inst->jit, target.func_idx, vm->mem, vm->mem_bytes,
+                                       caller_sp, args_res);
+        wasm32_jit_sync_mem(inst->jit, vm->mem, vm->mem_bytes);
+        return trap;
+    }
+
+    // General path: host import (vmia.syscall / dlsym / deferred) or interpreter function (EH/SIMD)
+    WasmVal args_buf[64], res_buf[16];
+    WasmVal *av = nparams <= 64 ? args_buf : (WasmVal *)malloc(sizeof(WasmVal) * nparams);
+    WasmVal *rv = nresults <= 16 ? res_buf : (WasmVal *)malloc(sizeof(WasmVal) * (nresults ? nresults : 1));
+    if (!av || !rv) {
+        if (av && av != args_buf) free(av);
+        if (rv && rv != res_buf) free(rv);
+        return WASM32_JIT_TRAP_ABORT;
+    }
+    for (uint32_t i = 0; i < nparams; ++i) av[i].u64 = args_res[i];
+
+    uint64_t *prev_sp = vm->jit_sp;
+    vm->jit_sp = caller_sp;
+    int rc = vm_call_func(vm, target, av, nparams, rv, nresults);
+    vm->jit_sp = prev_sp;
+    wasm32_jit_sync_mem(inst->jit, vm->mem, vm->mem_bytes);
+
+    if (rc == 0 && !vm->exited && !vm->trapped && !vm->thrown) {
+        for (uint32_t i = 0; i < nresults; ++i) args_res[i] = rv[i].u64;
+    }
+    if (av != args_buf) free(av);
+    if (rv != res_buf) free(rv);
+
+    if (vm->thrown || rc > 0) return WASM32_JIT_TRAP_EXCEPTION;
+    if (vm->exited || vm->trapped || rc < 0) return WASM32_JIT_TRAP_ABORT;
+    return 0;
+}
+
+static int jit_ext_indirect_cb(void *ctx, uint32_t type_idx, uint32_t elem_idx,
+                               uint64_t *args_res, uint64_t *caller_sp) {
+    WasmInstance *inst = (WasmInstance *)ctx;
+    Wasm32Vm *vm = inst->vm;
+    if (elem_idx >= vm->table_len || (!vm->table[elem_idx].inst && !vm->table[elem_idx].is_host)) {
+        (void)vm_trap(vm, "indirect call to null/oob table slot");
+        return WASM32_JIT_TRAP_ABORT;
+    }
+    WasmFuncRef target = vm->table[elem_idx];
+
+    // Fast path: indirect call directly to any JIT-compiled function (same or cross .so)
+    if (target.is_host == 0 && target.inst && target.inst->jit &&
+        wasm32_jit_can_call(target.inst->jit, target.func_idx)) {
+        int trap = wasm32_jit_call_def(target.inst->jit, target.func_idx, vm->mem, vm->mem_bytes,
+                                       caller_sp, args_res);
+        wasm32_jit_sync_mem(inst->jit, vm->mem, vm->mem_bytes);
+        return trap;
+    }
+
+    uint32_t nparams = inst->mod->types[type_idx].nparams;
+    uint32_t nresults = inst->mod->types[type_idx].nresults;
+    WasmVal args_buf[64], res_buf[16];
+    WasmVal *av = nparams <= 64 ? args_buf : (WasmVal *)malloc(sizeof(WasmVal) * nparams);
+    WasmVal *rv = nresults <= 16 ? res_buf : (WasmVal *)malloc(sizeof(WasmVal) * (nresults ? nresults : 1));
+    if (!av || !rv) {
+        if (av && av != args_buf) free(av);
+        if (rv && rv != res_buf) free(rv);
+        return WASM32_JIT_TRAP_ABORT;
+    }
+    for (uint32_t i = 0; i < nparams; ++i) av[i].u64 = args_res[i];
+
+    uint64_t *prev_sp = vm->jit_sp;
+    vm->jit_sp = caller_sp;
+    int rc = vm_call_func(vm, target, av, nparams, rv, nresults);
+    vm->jit_sp = prev_sp;
+    wasm32_jit_sync_mem(inst->jit, vm->mem, vm->mem_bytes);
+
+    if (rc == 0 && !vm->exited && !vm->trapped && !vm->thrown) {
+        for (uint32_t i = 0; i < nresults; ++i) args_res[i] = rv[i].u64;
+    }
+    if (av != args_buf) free(av);
+    if (rv != res_buf) free(rv);
+
+    if (vm->thrown || rc > 0) return WASM32_JIT_TRAP_EXCEPTION;
+    if (vm->exited || vm->trapped || rc < 0) return WASM32_JIT_TRAP_ABORT;
+    return 0;
+}
+
+static uint32_t jit_ext_mem_grow_cb(void *ctx, uint32_t delta_pages) {
+    WasmInstance *inst = (WasmInstance *)ctx;
+    Wasm32Vm *vm = inst->vm;
+    int prev = vm_mem_grow(vm, delta_pages);
+    wasm32_jit_sync_mem(inst->jit, vm->mem, vm->mem_bytes);
+    return prev < 0 ? UINT32_MAX : (uint32_t)prev;
+}
+
+static void vm_jit_compile_instance(Wasm32Vm *vm, WasmInstance *inst, const uint8_t *wasm_bytes,
+                                    size_t wasm_len) {
+    if (!vm || !inst || !wasm_bytes || !wasm_len) return;
+    if (!vm->ops.jit_code_base || vm->ops.jit_code_cap < 4096 || !vm->jit_stack) return;
+    if (!wasm32_jit_host_supported()) return;
+
+    size_t aligned = (vm->jit_code_used + 15u) & ~(size_t)15u;
+    if (aligned >= vm->ops.jit_code_cap) return;
+    size_t remain = vm->ops.jit_code_cap - aligned;
+
+    uint32_t total_globals = inst->mod->num_imp_globals + inst->mod->nglobals;
+    uint64_t **gptrs = NULL;
+    if (total_globals > 0) {
+        gptrs = (uint64_t **)malloc(sizeof(uint64_t *) * total_globals);
+        if (!gptrs) return;
+        for (uint32_t i = 0; i < total_globals; ++i) {
+            gptrs[i] = inst->global_ptrs[i] ? &inst->global_ptrs[i]->val.u64 : NULL;
+        }
+    }
+
+    Wasm32JitCompileArgs cargs = {
+        .wasm_bytes = wasm_bytes,
+        .wasm_len = wasm_len,
+        .code_buf = vm->ops.jit_code_base + aligned,
+        .code_cap = remain,
+        .write_begin = vm->ops.jit_write_begin,
+        .write_end = vm->ops.jit_write_end,
+        .host_ctx = vm->ops.ctx,
+        .global_ptrs = gptrs,
+        .global_count = total_globals,
+        .stack_base = vm->jit_stack,
+        .stack_end = vm->jit_stack + vm->jit_stack_slots,
+        .ext_call = jit_ext_call_cb,
+        .ext_call_indirect = jit_ext_indirect_cb,
+        .ext_mem_grow = jit_ext_mem_grow_cb,
+        .user_ctx = inst,
+    };
+    size_t used = 0;
+    uint32_t compiled = 0;
+    inst->jit = wasm32_jit_compile(&cargs, &used, &compiled);
+    free(gptrs);
+    if (inst->jit) {
+        inst->jit_compiled_funcs = compiled;
+        vm->jit_code_used = aligned + used;
+        wasm32_jit_sync_mem(inst->jit, vm->mem, vm->mem_bytes);
+    }
+}
+
 static void vm_branch(Wasm32Vm *vm, uint32_t depth, WasmFrame **cur_f) {
     WasmFrame *f = *cur_f;
     uint32_t avail = vm->lsp - f->label_base;
@@ -1005,6 +1204,39 @@ static int vm_push_call(Wasm32Vm *vm, WasmFuncRef ref, uint32_t arg_base, uint32
     if (!ref.inst || ref.func_idx >= ref.inst->mod->nfuncs) {
         return vm_trap(vm, "invalid function call");
     }
+
+    // Unified Wasm32 JIT fast path: run natively when compiled; seamlessly fall back to
+    // interpreter for functions containing Wasm EH (try_table/throw) or unsupported opcodes.
+    if (ref.inst->jit && wasm32_jit_can_call(ref.inst->jit, ref.func_idx)) {
+        const WasmCodeFunc *fn = &ref.inst->mod->funcs[ref.func_idx];
+        const WasmFuncType *ft = &ref.inst->mod->types[fn->type_idx];
+        uint32_t np = ft->nparams;
+        uint32_t nr = ft->nresults;
+        uint32_t slots = np > nr ? np : nr;
+        uint64_t ar_buf[64];
+        uint64_t *ar = slots <= 64 ? ar_buf : (uint64_t *)malloc(sizeof(uint64_t) * (slots ? slots : 1));
+        if (!ar) return vm_trap(vm, "out of memory in jit call");
+        for (uint32_t i = 0; i < np; ++i) ar[i] = vm->vstack[arg_base + i].u64;
+
+        uint32_t prev_caller = vm->current_dlsym_caller;
+        if (caller_override) vm->current_dlsym_caller = caller_override;
+        int trap = wasm32_jit_call_def(ref.inst->jit, ref.func_idx, vm->mem, vm->mem_bytes,
+                                       vm->jit_sp, ar);
+        vm->current_dlsym_caller = prev_caller;
+
+        if (trap == 0) {
+            vm->vsp = arg_base;
+            for (uint32_t i = 0; i < nr; ++i) vm->vstack[vm->vsp++].u64 = ar[i];
+            if (ar != ar_buf) free(ar);
+            return 0;
+        }
+        if (ar != ar_buf) free(ar);
+        if (vm->exited) return 0;
+        if (vm->thrown || trap == WASM32_JIT_TRAP_EXCEPTION) return 1;
+        if (vm->trapped) return -1;
+        return vm_trap(vm, wasm32_jit_trap_name(trap));
+    }
+
     if (vm->fsp >= WASM_FSTACK_CAP) return vm_trap(vm, "call stack overflow");
     const WasmCodeFunc *fn = &ref.inst->mod->funcs[ref.func_idx];
     const WasmFuncType *ft = &ref.inst->mod->types[fn->type_idx];
@@ -1038,12 +1270,31 @@ static int vm_push_call(Wasm32Vm *vm, WasmFuncRef ref, uint32_t arg_base, uint32
     } \
 } while (0)
 
+static int vm_unwind_or_propagate(Wasm32Vm *vm, uint32_t base_fsp, uint32_t arg_base, WasmFrame **cur_f) {
+    if (vm_unwind_exception(vm, base_fsp, cur_f) == 0) return 0;
+    if (base_fsp > 0) {
+        while (vm->fsp > base_fsp) {
+            vm->current_dlsym_caller = vm->frames[vm->fsp - 1].prev_dlsym_caller;
+            vm->lsp = vm->frames[vm->fsp - 1].label_base;
+            vm->ehsp = vm->frames[vm->fsp - 1].eh_base;
+            vm->fsp--;
+        }
+        vm->vsp = arg_base;
+        return 1;
+    }
+    return vm_trap(vm, "uncaught wasm exception");
+}
+
 static int vm_call_func(Wasm32Vm *vm, WasmFuncRef ref, const WasmVal *args, uint32_t nargs,
                         WasmVal *results, uint32_t max_results) {
     uint32_t base_fsp = vm->fsp;
     uint32_t arg_base = vm->vsp;
     for (uint32_t i = 0; i < nargs; ++i) vm->vstack[vm->vsp++] = args[i];
-    if (vm_push_call(vm, ref, arg_base, 0) != 0) return -1;
+    int init_rc = vm_push_call(vm, ref, arg_base, 0);
+    if (init_rc != 0) {
+        if (init_rc > 0) vm->vsp = arg_base;
+        return init_rc;
+    }
 
     while (vm->fsp > base_fsp && !vm->exited && !vm->trapped) {
         WasmFrame *f = &vm->frames[vm->fsp - 1];
@@ -1148,7 +1399,8 @@ static int vm_call_func(Wasm32Vm *vm, WasmFuncRef ref, const WasmVal *args, uint
         case 0x09: { // rethrow depth
             (void)wasm_read_uleb32(code, len, &pos);
             vm->thrown = 1;
-            if (vm_unwind_exception(vm, base_fsp, &f) != 0) return vm_trap(vm, "uncaught rethrown wasm exception");
+            int u = vm_unwind_or_propagate(vm, base_fsp, arg_base, &f);
+            if (u != 0) return u;
             break;
         }
         case 0x1f: { // try_table
@@ -1192,14 +1444,16 @@ static int vm_call_func(Wasm32Vm *vm, WasmFuncRef ref, const WasmVal *args, uint
             vm->thrown = 1;
             vm->thrown_tag = tid;
             vm->thrown_val = vm->vsp > f->stack_base ? vm->vstack[--vm->vsp] : (WasmVal){0};
-            if (vm_unwind_exception(vm, base_fsp, &f) != 0) return vm_trap(vm, "uncaught wasm exception");
+            int u = vm_unwind_or_propagate(vm, base_fsp, arg_base, &f);
+            if (u != 0) return u;
             break;
         }
         case 0x0a: { // throw_ref
             WasmVal exn = vm->vstack[--vm->vsp];
             vm->thrown = 1;
             vm->thrown_tag = exn.u32;
-            if (vm_unwind_exception(vm, base_fsp, &f) != 0) return vm_trap(vm, "uncaught wasm exception");
+            int u = vm_unwind_or_propagate(vm, base_fsp, arg_base, &f);
+            if (u != 0) return u;
             break;
         }
         case 0x0b: { // end
@@ -1259,7 +1513,12 @@ static int vm_call_func(Wasm32Vm *vm, WasmFuncRef ref, const WasmVal *args, uint
                 target = (WasmFuncRef){.inst = inst, .func_idx = df};
                 nparams = inst->mod->types[inst->mod->funcs[df].type_idx].nparams;
             }
-            if (vm_push_call(vm, target, vm->vsp - nparams, 0) != 0) return -1;
+            int pc_rc = vm_push_call(vm, target, vm->vsp - nparams, 0);
+            if (pc_rc < 0) return -1;
+            if (pc_rc > 0) {
+                int u = vm_unwind_or_propagate(vm, base_fsp, arg_base, &f);
+                if (u != 0) return u;
+            }
             break;
         }
         case 0x11: { // call_indirect
@@ -1271,7 +1530,12 @@ static int vm_call_func(Wasm32Vm *vm, WasmFuncRef ref, const WasmVal *args, uint
                 return vm_trap(vm, "indirect call to null/oob table slot");
             }
             uint32_t nparams = f->inst->mod->types[tidx].nparams;
-            if (vm_push_call(vm, vm->table[elem_idx], vm->vsp - nparams, 0) != 0) return -1;
+            int pc_rc = vm_push_call(vm, vm->table[elem_idx], vm->vsp - nparams, 0);
+            if (pc_rc < 0) return -1;
+            if (pc_rc > 0) {
+                int u = vm_unwind_or_propagate(vm, base_fsp, arg_base, &f);
+                if (u != 0) return u;
+            }
             break;
         }
         case 0x1a: vm->vsp--; f->pc = (uint32_t)pos; break; // drop
@@ -1832,7 +2096,10 @@ Wasm32Vm *wasm32_vm_create(const Wasm32HostOps *ops) {
     vm->labels = (WasmLabel *)calloc(WASM_LSTACK_CAP, sizeof(WasmLabel));
     vm->frames = (WasmFrame *)calloc(WASM_FSTACK_CAP, sizeof(WasmFrame));
     vm->eh_stack = (WasmEhEntry *)calloc(WASM_EHSTACK_CAP, sizeof(WasmEhEntry));
-    if (!vm->vstack || !vm->labels || !vm->frames || !vm->eh_stack) {
+    vm->jit_stack_slots = 65536u;
+    vm->jit_stack = (uint64_t *)calloc(vm->jit_stack_slots, sizeof(uint64_t));
+    vm->jit_sp = vm->jit_stack;
+    if (!vm->vstack || !vm->labels || !vm->frames || !vm->eh_stack || !vm->jit_stack) {
         wasm32_vm_destroy(vm);
         return NULL;
     }
@@ -1841,6 +2108,7 @@ Wasm32Vm *wasm32_vm_create(const Wasm32HostOps *ops) {
 
 static void free_instance(WasmInstance *inst) {
     if (!inst) return;
+    wasm32_jit_destroy(inst->jit);
     free(inst->name);
     free(inst->path);
     for (uint32_t i = 0; i < inst->mod->num_imp_funcs; ++i) free(inst->func_imports[i].deferred_name);
@@ -1876,6 +2144,7 @@ void wasm32_vm_destroy(Wasm32Vm *vm) {
     free(vm->labels);
     free(vm->frames);
     free(vm->eh_stack);
+    free(vm->jit_stack);
     free(vm);
 }
 
@@ -1940,20 +2209,22 @@ int wasm32_vm_run(Wasm32Vm *vm, const uint8_t *raw_wasm, size_t raw_size,
     memcpy(vm->raw_main, raw_wasm, raw_size);
     vm->raw_main_size = raw_size;
 
-    Wasm32AsyncifyResult ares = {0};
+    WasmJitInstrumentResult ares = {0};
     const uint8_t *use_bytes = raw_wasm;
     size_t use_size = raw_size;
-    if (enable_asyncify && wasm32_asyncify_instrument(raw_wasm, raw_size, &ares) == 0) {
+    if (enable_asyncify && wasm_jit_instrument_ex(raw_wasm, raw_size, WASM_JIT_INST_DYLINK, &ares) == 0) {
         use_bytes = ares.bytes;
-        use_size = ares.size;
+        use_size = ares.len;
         vm->dynamic_async_base = ares.dynamic_async_base;
         vm->async_base = ares.async_base;
         vm->instrumented = ares.instrumented;
     }
 
     WasmModule *mod = wasm32_module_decode(use_bytes, use_size, err_buf, err_cap);
-    free(ares.bytes);
-    if (!mod) return 125;
+    if (!mod) {
+        wasm_jit_instrument_destroy(&ares);
+        return 125;
+    }
 
     if (mod->dylink.present) {
         vm->is_pic_main = 1;
@@ -1978,6 +2249,7 @@ int wasm32_vm_run(Wasm32Vm *vm, const uint8_t *raw_wasm, size_t raw_size,
         // Load NEEDED .so dependencies before instantiating PIC main
         for (uint32_t i = 0; i < mod->dylink.nneeded; ++i) {
             if (!vm_dlopen_impl(vm, mod->dylink.needed[i], 0x102, 0, err_buf, err_cap)) {
+                wasm_jit_instrument_destroy(&ares);
                 wasm32_module_free(mod);
                 return 125;
             }
@@ -1986,7 +2258,13 @@ int wasm32_vm_run(Wasm32Vm *vm, const uint8_t *raw_wasm, size_t raw_size,
         uint32_t main_tbl_base = vm_alloc_table(vm, mod->dylink.table_size);
         vm->main_inst = vm_instantiate(vm, mod, 1u, "main", vm->main_path ? vm->main_path : "/proc/self/exe",
                                        main_mem_base, main_tbl_base, vm->dynamic_async_base, 1, 1, err_buf, err_cap);
-        if (!vm->main_inst) { wasm32_module_free(mod); return 125; }
+        if (!vm->main_inst) {
+            wasm_jit_instrument_destroy(&ares);
+            wasm32_module_free(mod);
+            return 125;
+        }
+        vm_jit_compile_instance(vm, vm->main_inst, use_bytes, use_size);
+        wasm_jit_instrument_destroy(&ares);
 
         // Pass 1: data relocs across all libs & main
         for (uint32_t i = 0; i < vm->nlibs; ++i) inst_call_void_export(vm, vm->libs[i], "__wasm_apply_data_relocs");
@@ -2000,7 +2278,13 @@ int wasm32_vm_run(Wasm32Vm *vm, const uint8_t *raw_wasm, size_t raw_size,
         vm->is_pic_main = 0;
         vm->main_inst = vm_instantiate(vm, mod, 1u, "main", vm->main_path ? vm->main_path : "/proc/self/exe",
                                        0u, 0u, vm->dynamic_async_base, 1, 1, err_buf, err_cap);
-        if (!vm->main_inst) { wasm32_module_free(mod); return 125; }
+        if (!vm->main_inst) {
+            wasm_jit_instrument_destroy(&ares);
+            wasm32_module_free(mod);
+            return 125;
+        }
+        vm_jit_compile_instance(vm, vm->main_inst, use_bytes, use_size);
+        wasm_jit_instrument_destroy(&ares);
         if (vm->dynamic_async_base) {
             int prev = vm_mem_grow(vm, 1);
             vm->async_base = (uint32_t)prev * WASM_PAGE_SIZE;
@@ -2050,16 +2334,18 @@ int wasm32_vm_restore_and_run(Wasm32Vm *vm, const uint8_t *snap_bytes, size_t sn
     memcpy(vm->raw_main, snap_bytes + hdr_size, raw_len);
     vm->raw_main_size = raw_len;
 
-    Wasm32AsyncifyResult ares = {0};
-    if (wasm32_asyncify_instrument(vm->raw_main, raw_len, &ares) != 0) {
+    WasmJitInstrumentResult ares = {0};
+    if (wasm_jit_instrument_ex(vm->raw_main, raw_len, WASM_JIT_INST_DYLINK, &ares) != 0) {
         if (err_buf && err_cap) snprintf(err_buf, err_cap, "asyncify instrument failed on restore");
         return 125;
     }
     vm->dynamic_async_base = ares.dynamic_async_base;
     vm->instrumented = ares.instrumented;
-    WasmModule *main_mod = wasm32_module_decode(ares.bytes, ares.size, err_buf, err_cap);
-    free(ares.bytes);
-    if (!main_mod) return 125;
+    WasmModule *main_mod = wasm32_module_decode(ares.bytes, ares.len, err_buf, err_cap);
+    if (!main_mod) {
+        wasm_jit_instrument_destroy(&ares);
+        return 125;
+    }
 
     vm->is_pic_main = (flags & 1u) != 0 || main_mod->dylink.present;
     uint32_t target_pages = mem_bytes / WASM_PAGE_SIZE;
@@ -2083,7 +2369,13 @@ int wasm32_vm_restore_and_run(Wasm32Vm *vm, const uint8_t *snap_bytes, size_t sn
     // Instantiate main WITHOUT applying active data (snapshot pages will restore exact memory)
     vm->main_inst = vm_instantiate(vm, main_mod, 1u, "main", vm->main_path ? vm->main_path : "/proc/self/exe",
                                    main_mem_base, main_tbl_base, vm->dynamic_async_base, 1, 0, err_buf, err_cap);
-    if (!vm->main_inst) { wasm32_module_free(main_mod); return 125; }
+    if (!vm->main_inst) {
+        wasm_jit_instrument_destroy(&ares);
+        wasm32_module_free(main_mod);
+        return 125;
+    }
+    vm_jit_compile_instance(vm, vm->main_inst, ares.bytes, ares.len);
+    wasm_jit_instrument_destroy(&ares);
 
     // Restore loaded .so libraries from dylinkMeta JSON
     if (mstart) {
@@ -2118,20 +2410,30 @@ int wasm32_vm_restore_and_run(Wasm32Vm *vm, const uint8_t *snap_bytes, size_t sn
                         return 125;
                     }
                 }
-                Wasm32AsyncifyResult la = {0};
+                WasmJitInstrumentResult la = {0};
                 const uint8_t *lu = lraw;
                 size_t lusz = lraw_sz;
                 int ldyn = 0;
-                if (wasm32_asyncify_instrument(lraw, lraw_sz, &la) == 0) {
-                    lu = la.bytes; lusz = la.size; ldyn = la.dynamic_async_base;
+                if (wasm_jit_instrument_ex(lraw, lraw_sz, WASM_JIT_INST_DYLINK, &la) == 0) {
+                    lu = la.bytes; lusz = la.len; ldyn = la.dynamic_async_base;
                 }
                 WasmModule *lmod = wasm32_module_decode(lu, lusz, err_buf, err_cap);
-                free(la.bytes);
-                free(lraw);
-                if (!lmod) return 125;
+                if (!lmod) {
+                    wasm_jit_instrument_destroy(&la);
+                    free(lraw);
+                    return 125;
+                }
                 WasmInstance *lib = vm_instantiate(vm, lmod, lhandle, lname, lpath, lmem, ltbl,
                                                    ldyn, 1, 0, err_buf, err_cap);
-                if (!lib) { wasm32_module_free(lmod); return 125; }
+                if (!lib) {
+                    wasm_jit_instrument_destroy(&la);
+                    free(lraw);
+                    wasm32_module_free(lmod);
+                    return 125;
+                }
+                vm_jit_compile_instance(vm, lib, lu, lusz);
+                wasm_jit_instrument_destroy(&la);
+                free(lraw);
                 json_restore_sym_slots(vm, lib, obj_start, obj_end, "symTableSlots");
                 if (vm->nlibs >= vm->libs_cap) {
                     uint32_t ncap = vm->libs_cap ? vm->libs_cap * 2 : 16;

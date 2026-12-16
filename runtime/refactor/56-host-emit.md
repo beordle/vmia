@@ -46,6 +46,10 @@ VMIA 在原生宿主（macOS Apple Silicon、Linux x86-64/ARM64、Windows x64/AR
 - `runtime/engine/wasm_jit/module.c`：补齐导入可变全局变量（`kind == 3`，如 `vmia.__async_base`）解析与 `wasm_jit_module_find_import_func` / `wasm_jit_module_find_import_global`，全局索引空间与规范一致（导入全局在前、定义全局在后）。
 - `runtime/engine/wasm_jit/instrument.{h,c}`：纯 C 零 AST 流式插桩器，与 `runtime/embed/js/wasm_stream_instrument.mjs` 1:1 逐字节等价（支持 `vmia.meta` 零毫秒旁路、未染色函数零解码透传、`-O2` 跨调用操作数栈 spill、`br`/`br_if`/`br_table` 深度修正及动态 `vmia.__async_base` 注入）。
 - `runtime/engine/wasm_jit/snapshot.{h,c}`：平台无关 `VMIAWASM` v1 快照编解码与严格边界校验（与 `vmia.mjs` 字节兼容），支持 `wasm_jit_snapshot_apply_mem` 直接恢复非零 64 KiB 线性内存页。
+- **桌面端统一 Wasm32 JIT 运行时（`engine/wasm_jit/` + `engine/wasm32/` 彻底合流）**：
+  - 删除重复的 `engine/wasm32/wasm32_asyncify.c`，将 `engine/wasm_jit/instrument.{h,c}` 扩展为唯一 C 侧流式插桩器（`wasm_jit_instrument_ex(..., WASM_JIT_INST_DYLINK)` 支持 `dylink.0`、Wasm EH Tag、Atomics 与 `__vmia_thread_entry` 循环染色对齐；默认 `wasm_jit_instrument()` 保持与 JS A1 逐字节一致，同时修复 `rd_sleb` 5 字节负数 SLEB128 解码边界）。
+  - 为 `emit_aarch64.c` / `emit_x86_64.c` 增加按函数部分编译（`wasm_jit_compile_{a64,x64}_partial`）、`dylink.0` 共享全局指针间接读写（`use_global_ptrs`）、外部调用/间接调用/内存扩容回调（`ext_call`/`ext_call_indirect`/`ext_mem_grow`）以及 `WASM_TRAP_EXCEPTION` 异常跨栈穿透，经 `engine/wasm32/wasm32_jit_bridge.{h,c}` 无缝接入 `Wasm32Vm`。
+  - `worker/wasm32_guest.c` 在宿主侧提供 16 MiB 可执行代码区（macOS arm64 `MAP_JIT` + `pthread_jit_write_protect_np` + `sys_icache_invalidate`，Linux `mmap` RWX + `__builtin___clear_cache`，Windows/无 JIT 宿主与 `--debug wasm-interp` 透明回退解释器），`engine/` 继续严格保持零 OS 头文件；实测 Apple Silicon 上通过完整 `native_wasm_desktop_interop.mjs`（含 `dladdr`/`RTLD_NEXT`、浏览器↔桌面双向 `VMIAWASM v3` 含 `.so` 热迁移）与 8 层 JIT 栈帧 `setjmp`/`longjmp`（Wasm EH）穿透恢复，20M 迭代计算基准达 **6.00×** 端到端加速（`280.6 ms` vs `1683.3 ms`）。
 
 ## 7. 路径 B 已实现内容（跨架构原生 IR JIT：`ir_jit` + 三大基本功 + B2/B4 双向接入）
 
