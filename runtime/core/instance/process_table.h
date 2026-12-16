@@ -587,6 +587,11 @@ void kernel_ptable_attach(KernelProcessTable *table, KernelPidTable *records, co
 void kernel_ptable_lock_word(KernelProcessTable *table, _Atomic uint32_t *word);
 int kernel_ptable_try_lock_word(KernelProcessTable *table, _Atomic uint32_t *word);
 void kernel_ptable_unlock_word(_Atomic uint32_t *word);
+// Drains every other thread in this host process out of any shared instance lock word before
+// terminating the host process (_exit / fatal signal), and blocks new outermost acquisitions.
+void kernel_ptable_exit_begin(KernelProcessTable *table);
+// Resets process-local lock-drain tracking in the child immediately after host fork().
+void kernel_ptable_after_fork(void);
 
 // ---- Processes and threads ----------------------------------------------------------------------
 
