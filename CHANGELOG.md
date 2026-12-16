@@ -92,6 +92,9 @@ The first public development line. Everything below is new to users of this repo
 - After `vmia restore`, every process of the instance reads the restored monotonic clock: a
   `vmia exec` process and a program the restored guest started with `posix_spawn` read the host's
   before, which could be seconds to days apart from (and behind) the rest of the instance.
+- `vmia snapshot` of an instance whose child process is part-way through exiting waits for it to
+  become a zombie and keeps it, instead of refusing with "the instance has another process" (seen
+  with a shell loop that runs short-lived commands).
 
 ### Known limitations
 
