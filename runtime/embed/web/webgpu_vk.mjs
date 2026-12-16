@@ -471,6 +471,10 @@ export class WebGPUVk {
   #blitUbo = null;
   #fanIb = null;
   #fanIbMaxVerts = 0;             // 16B GPUBuffer for UV rect
+  #passPipeline = null;
+  #passBindGroups = [];           // group index -> last bound GPUBindGroup in active pass
+  #bgGroupPool = [];              // reusable per-group scratch buckets for #bindGraphicsResources
+  #bgActiveGroups = [];
 
   constructor(device, adapterInfo = null) {
     this.#device = device;
@@ -1160,6 +1164,8 @@ export class WebGPUVk {
     if (this.#activePass) {
       this.#activePass.end();
       this.#activePass = null;
+      this.#passPipeline = null;
+      this.#passBindGroups.length = 0;
       this.#pendingViewport = null;
       this.#pendingScissor = null;
     }
@@ -1178,14 +1184,23 @@ export class WebGPUVk {
     const used = pipeObj.usedBindings;
     const strict = Boolean(pipeObj.strictBindings || (used && used.size > 0));
     if (strict && used && used.size === 0) return;
-    const byGroup = new Map();
+    const activeGroups = this.#bgActiveGroups;
+    activeGroups.length = 0;
     const addEntry = (g, slot, resource, tag) => {
-      let grp = byGroup.get(g);
-      if (!grp) { grp = {entries: [], key: `${pipeObj.id}:${g}`}; byGroup.set(g, grp); }
-      if (!grp.entries.some(e => e.binding === slot)) {
-        grp.entries.push({binding: slot, resource});
-        grp.key += `|${slot}:${tag}`;
+      let grp = this.#bgGroupPool[g];
+      if (!grp) { grp = {entries: [], key: '', active: false}; this.#bgGroupPool[g] = grp; }
+      if (!grp.active) {
+        grp.active = true;
+        grp.entries.length = 0;
+        grp.key = `${pipeObj.id}:${g}`;
+        activeGroups.push(g);
       }
+      const entries = grp.entries;
+      for (let i = 0; i < entries.length; ++i) {
+        if (entries[i].binding === slot) return;
+      }
+      entries.push({binding: slot, resource});
+      grp.key += `|${slot}:${tag}`;
     };
     for (const b of bindings) {
       const rawB = b.binding >>> 0;
@@ -1230,7 +1245,10 @@ export class WebGPUVk {
         if (samp) addEntry(g, slot, samp, `S${b.samplerId}`);
       }
     }
-    for (const [g, grp] of byGroup) {
+    for (let i = 0; i < activeGroups.length; ++i) {
+      const g = activeGroups[i];
+      const grp = this.#bgGroupPool[g];
+      grp.active = false;
       if (grp.entries.length === 0) continue;
       let bg = this.#bindGroupCache.get(grp.key);
       if (!bg) {
@@ -1242,7 +1260,10 @@ export class WebGPUVk {
           continue;
         }
       }
-      pass.setBindGroup(g, bg);
+      if (this.#passBindGroups[g] !== bg) {
+        pass.setBindGroup(g, bg);
+        this.#passBindGroups[g] = bg;
+      }
     }
   }
 
@@ -1269,7 +1290,11 @@ export class WebGPUVk {
   draw(pipeId, vertexCount, instanceCount = 1, firstVertex = 0, firstInstance = 0, vertexBufIds = [], bindings = []) {
     const p = this.#pipelines.get(pipeId);
     if (!p || !this.#activePass) return -22;
-    this.#activePass.setPipeline(p.pipeline);
+    if (this.#passPipeline !== p.pipeline) {
+      this.#activePass.setPipeline(p.pipeline);
+      this.#passPipeline = p.pipeline;
+      this.#passBindGroups.length = 0;
+    }
     this.#bindGraphicsResources(this.#activePass, p, bindings);
     for (let i = 0; i < vertexBufIds.length; ++i) {
       const vb = vertexBufIds[i];
@@ -1292,19 +1317,24 @@ export class WebGPUVk {
     const p = this.#pipelines.get(pipeId);
     const ib = this.#buffers.get(indexBufId);
     if (!p || !ib || !this.#activePass) return -22;
-    let activePipe = p.pipeline;
+    let pipeObj = p;
     if (p.isStrip && p.pipeDesc) {
-      activePipe = p.stripPipelines.get(indexFormat);
-      if (!activePipe) {
-        activePipe = this.#device.createRenderPipeline({
+      pipeObj = p.stripPipelines.get(indexFormat);
+      if (!pipeObj) {
+        const activePipe = this.#device.createRenderPipeline({
           ...p.pipeDesc,
           primitive: {...p.pipeDesc.primitive, stripIndexFormat: indexFormat},
         });
-        p.stripPipelines.set(indexFormat, activePipe);
+        pipeObj = {...p, id: `${p.id}:${indexFormat}`, pipeline: activePipe};
+        p.stripPipelines.set(indexFormat, pipeObj);
       }
     }
-    this.#activePass.setPipeline(activePipe);
-    this.#bindGraphicsResources(this.#activePass, activePipe === p.pipeline ? p : {...p, pipeline: activePipe}, bindings);
+    if (this.#passPipeline !== pipeObj.pipeline) {
+      this.#activePass.setPipeline(pipeObj.pipeline);
+      this.#passPipeline = pipeObj.pipeline;
+      this.#passBindGroups.length = 0;
+    }
+    this.#bindGraphicsResources(this.#activePass, pipeObj, bindings);
     for (let i = 0; i < vertexBufIds.length; ++i) {
       const vb = vertexBufIds[i];
       const id = typeof vb === 'object' && vb !== null ? vb.id : vb;
@@ -1377,8 +1407,47 @@ export class WebGPUVk {
 
   // Wasm import module "vk" consumed by runtime/host/wasm/vk.c.
   imports(getMemory, wake) {
-    const u8 = () => new Uint8Array(getMemory().buffer);
-    const dv = () => new DataView(getMemory().buffer);
+    let cachedBuf = null;
+    let cachedU8 = null;
+    let cachedDv = null;
+    const syncMem = () => {
+      const buf = getMemory().buffer;
+      if (buf !== cachedBuf) {
+        cachedBuf = buf;
+        cachedU8 = new Uint8Array(buf);
+        cachedDv = new DataView(buf);
+      }
+    };
+    const u8 = () => { syncMem(); return cachedU8; };
+    const dv = () => { syncMem(); return cachedDv; };
+    const scratchVbufs = [];
+    const scratchVbufPool = [];
+    const scratchBindings = [];
+    const scratchBindPool = [];
+    const decodeDrawArgs = (view, vbPtr, nvbuf, bindPtr, nbind) => {
+      const nv = nvbuf >>> 0;
+      scratchVbufs.length = nv;
+      for (let i = 0; i < nv; ++i) {
+        const base = (vbPtr >>> 0) + i * 8;
+        let vb = scratchVbufPool[i];
+        if (!vb) { vb = {id: 0, offset: 0}; scratchVbufPool[i] = vb; }
+        vb.id = view.getUint32(base + 0, true);
+        vb.offset = view.getUint32(base + 4, true);
+        scratchVbufs[i] = vb;
+      }
+      const nb = nbind >>> 0;
+      scratchBindings.length = nb;
+      for (let i = 0; i < nb; ++i) {
+        const base = (bindPtr >>> 0) + i * 24;
+        let b = scratchBindPool[i];
+        if (!b) { b = {binding: 0, bufId: 0, offset: 0, range: 0}; scratchBindPool[i] = b; }
+        b.binding = view.getUint32(base + 0, true);
+        b.bufId = view.getUint32(base + 4, true);
+        b.offset = view.getUint32(base + 8, true) + view.getUint32(base + 12, true) * 0x100000000;
+        b.range = view.getUint32(base + 16, true) + view.getUint32(base + 20, true) * 0x100000000;
+        scratchBindings[i] = b;
+      }
+    };
     return {
       vk_available: () => 1,
       vk_get_device_info: outPtr => {
@@ -1586,42 +1655,12 @@ export class WebGPUVk {
       },
       vk_end_render_pass: () => { this.endRenderPass(); },
       vk_draw: (pid, vcnt, icnt, fv, fi, vbPtr, nvbuf, bindPtr, nbind) => {
-        const view = dv();
-        const vbufs = [];
-        for (let i = 0; i < (nvbuf >>> 0); ++i) {
-          const base = (vbPtr >>> 0) + i * 8;
-          vbufs.push({id: view.getUint32(base + 0, true), offset: view.getUint32(base + 4, true)});
-        }
-        const bindings = [];
-        for (let i = 0; i < (nbind >>> 0); ++i) {
-          const base = (bindPtr >>> 0) + i * 24;
-          bindings.push({
-            binding: view.getUint32(base + 0, true),
-            bufId: view.getUint32(base + 4, true),
-            offset: Number(view.getBigUint64(base + 8, true)),
-            range: Number(view.getBigUint64(base + 16, true)),
-          });
-        }
-        return this.draw(pid >>> 0, vcnt >>> 0, icnt >>> 0, fv >>> 0, fi >>> 0, vbufs, bindings);
+        decodeDrawArgs(dv(), vbPtr, nvbuf, bindPtr, nbind);
+        return this.draw(pid >>> 0, vcnt >>> 0, icnt >>> 0, fv >>> 0, fi >>> 0, scratchVbufs, scratchBindings);
       },
       vk_draw_indexed: (pid, ic, inst, fi, voff, finst, ibuf, itype, vbPtr, nvbuf, bindPtr, nbind) => {
-        const view = dv();
-        const vbufs = [];
-        for (let i = 0; i < (nvbuf >>> 0); ++i) {
-          const base = (vbPtr >>> 0) + i * 8;
-          vbufs.push({id: view.getUint32(base + 0, true), offset: view.getUint32(base + 4, true)});
-        }
-        const bindings = [];
-        for (let i = 0; i < (nbind >>> 0); ++i) {
-          const base = (bindPtr >>> 0) + i * 24;
-          bindings.push({
-            binding: view.getUint32(base + 0, true),
-            bufId: view.getUint32(base + 4, true),
-            offset: Number(view.getBigUint64(base + 8, true)),
-            range: Number(view.getBigUint64(base + 16, true)),
-          });
-        }
-        return this.drawIndexed(pid >>> 0, ic >>> 0, inst >>> 0, fi >>> 0, voff | 0, finst >>> 0, ibuf >>> 0, itype === 0 ? 'uint16' : 'uint32', vbufs, bindings);
+        decodeDrawArgs(dv(), vbPtr, nvbuf, bindPtr, nbind);
+        return this.drawIndexed(pid >>> 0, ic >>> 0, inst >>> 0, fi >>> 0, voff | 0, finst >>> 0, ibuf >>> 0, itype === 0 ? 'uint16' : 'uint32', scratchVbufs, scratchBindings);
       },
       vk_export_image: (iid, rid) => this.exportImage(iid >>> 0, rid >>> 0),
       vk_set_viewport: (x, y, w, h, minD, maxD) => this.setViewport(x, y, w, h, minD, maxD),
