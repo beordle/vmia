@@ -207,14 +207,56 @@ static void *gpu_server_thread(void *arg) {
         }
     }
 
-    uint8_t *scratch_payload = NULL;
-    size_t scratch_cap = 0;
+    size_t scratch_cap = 65536u;
+    uint8_t *scratch_payload = malloc(scratch_cap);
+    if (!scratch_payload) scratch_cap = 0;
 
     for (;;) {
         GpuIpcReq req;
         int in_fd = -1;
-        if (recv_all_fd(sock, &req, sizeof(req), &in_fd) != 0) break;
-        if (req.magic != GPU_IPC_MAGIC || req.payload_len > GPU_IPC_MAX_PAYLOAD) {
+        size_t pre_got = 0;
+        if (scratch_payload && scratch_cap > 0) {
+            struct iovec iov[2] = {
+                {.iov_base = &req, .iov_len = sizeof(req)},
+                {.iov_base = scratch_payload, .iov_len = scratch_cap},
+            };
+            union {
+                char buf[CMSG_SPACE(sizeof(int))];
+                struct cmsghdr align;
+            } cbuf;
+            struct msghdr msg = {0};
+            msg.msg_iov = iov;
+            msg.msg_iovlen = 2;
+            msg.msg_control = cbuf.buf;
+            msg.msg_controllen = sizeof(cbuf.buf);
+            ssize_t n;
+            do {
+                n = recvmsg(sock, &msg, 0);
+            } while (n < 0 && errno == EINTR);
+            if (n <= 0) break;
+            if (msg.msg_controllen > 0) {
+                for (struct cmsghdr *c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
+                    if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS &&
+                        c->cmsg_len >= CMSG_LEN(sizeof(int))) {
+                        int fd = -1;
+                        memcpy(&fd, CMSG_DATA(c), sizeof(int));
+                        in_fd = fd;
+                    }
+                }
+            }
+            if ((size_t)n < sizeof(req)) {
+                if (recv_all_fd(sock, (uint8_t *)&req + n, sizeof(req) - (size_t)n,
+                                in_fd < 0 ? &in_fd : NULL) != 0) {
+                    if (in_fd >= 0) close(in_fd);
+                    break;
+                }
+            } else {
+                pre_got = (size_t)n - sizeof(req);
+            }
+        } else {
+            if (recv_all_fd(sock, &req, sizeof(req), &in_fd) != 0) break;
+        }
+        if (req.magic != GPU_IPC_MAGIC || req.payload_len > GPU_IPC_MAX_PAYLOAD || pre_got > req.payload_len) {
             if (in_fd >= 0) close(in_fd);
             break;
         }
@@ -223,7 +265,7 @@ static void *gpu_server_thread(void *arg) {
         if (req.payload_len > 0) {
             if (req.payload_len <= 1024u * 1024u) {
                 if (req.payload_len > scratch_cap) {
-                    size_t cap = req.payload_len < 16384u ? 16384u : req.payload_len;
+                    size_t cap = req.payload_len < 65536u ? 65536u : req.payload_len;
                     uint8_t *nb = realloc(scratch_payload, cap);
                     if (!nb) {
                         if (in_fd >= 0) close(in_fd);
@@ -235,9 +277,15 @@ static void *gpu_server_thread(void *arg) {
                 payload = scratch_payload;
             } else {
                 payload = malloc(req.payload_len);
+                if (!payload) {
+                    if (in_fd >= 0) close(in_fd);
+                    break;
+                }
+                if (pre_got > 0) memcpy(payload, scratch_payload, pre_got);
                 payload_owned = 1;
             }
-            if (!payload || recv_all_fd(sock, payload, req.payload_len, NULL) != 0) {
+            if (pre_got < req.payload_len &&
+                recv_all_fd(sock, payload + pre_got, req.payload_len - pre_got, NULL) != 0) {
                 if (payload_owned) free(payload);
                 if (in_fd >= 0) close(in_fd);
                 break;

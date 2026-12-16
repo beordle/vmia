@@ -39,14 +39,30 @@ typedef struct {
     size_t submit_scratch_cap;
 } GpuProxyCtx;
 
-static int send_all_fd(int sock, const void *buf, size_t len, int fd) {
-    const uint8_t *p = (const uint8_t *)buf;
+static int send_all_fd2(int sock, const void *buf1, size_t len1, const void *buf2, size_t len2, int fd) {
+    size_t total = len1 + len2;
     size_t sent = 0;
-    while (sent < len) {
-        struct iovec iov = {.iov_base = (void *)(p + sent), .iov_len = len - sent};
+    while (sent < total) {
+        struct iovec iov[2];
+        int iovcnt = 0;
+        if (sent < len1) {
+            iov[iovcnt].iov_base = (void *)((const uint8_t *)buf1 + sent);
+            iov[iovcnt].iov_len = len1 - sent;
+            ++iovcnt;
+            if (len2 > 0) {
+                iov[iovcnt].iov_base = (void *)buf2;
+                iov[iovcnt].iov_len = len2;
+                ++iovcnt;
+            }
+        } else {
+            size_t off2 = sent - len1;
+            iov[iovcnt].iov_base = (void *)((const uint8_t *)buf2 + off2);
+            iov[iovcnt].iov_len = len2 - off2;
+            ++iovcnt;
+        }
         struct msghdr msg = {0};
-        msg.msg_iov = &iov;
-        msg.msg_iovlen = 1;
+        msg.msg_iov = iov;
+        msg.msg_iovlen = iovcnt;
         union {
             char buf[CMSG_SPACE(sizeof(int))];
             struct cmsghdr align;
@@ -115,9 +131,9 @@ static int proxy_rpc(GpuProxyCtx *pctx, const GpuIpcReq *req, const void *payloa
     if (out_fd) *out_fd = -1;
     if (req->payload_len > 0 && !payload) return -1;
     pthread_mutex_lock(&pctx->lock);
-    int err = send_all_fd(pctx->sock, req, sizeof(*req), send_fd);
-    if (!err && payload && req->payload_len > 0)
-        err = send_all_fd(pctx->sock, payload, req->payload_len, -1);
+    int err = send_all_fd2(pctx->sock, req, sizeof(*req),
+                           (payload && req->payload_len > 0) ? payload : NULL,
+                           (payload && req->payload_len > 0) ? req->payload_len : 0, send_fd);
     if (!err) err = recv_all_fd(pctx->sock, resp, sizeof(*resp), out_fd);
     if (!err && resp->magic != GPU_IPC_MAGIC) err = -1;
     if (!err && resp->payload_len > 0) {

@@ -373,9 +373,15 @@ __attribute__((noreturn)) static void enter_guest(WindowsEngineThread *thread, u
 // the dispatcher takes the ones the call's class names.
 uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t next_pc) {
     WindowsEngineThread *thread = (WindowsEngineThread *)arch_state;
-    lock_engine();
-    aarch64_shadow_leave_locked(arch_state);
-    unlock_engine();
+    uint64_t nr = arch_state->saved_x[8];
+    int parked_fast = 0;
+    if (nr != 220 && nr != 435 && nr != 221 && nr != 139 && nr != 93 && nr != 94)
+        parked_fast = aarch64_shadow_park_fast(arm.space.shadow, arch_state);
+    if (!parked_fast) {
+        lock_engine();
+        aarch64_shadow_leave_locked(arch_state);
+        unlock_engine();
+    }
     GuestContext regs;
     aarch64_shadow_save_context(&regs, arch_state, next_pc);
     GuestSyscall call = {
@@ -386,9 +392,19 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
     __atomic_add_fetch(&arm.syscalls, 1, __ATOMIC_RELAXED);
     windows_guest_syscall(thread->owner, &call, next_pc - 4);
     uint64_t pc = aarch64_shadow_load_context(arch_state, &regs);
-    lock_engine();
-    uintptr_t shadow = aarch64_shadow_enter_locked(arm.space.shadow, arch_state, pc);
-    unlock_engine();
+    uintptr_t shadow;
+    if (parked_fast) {
+        shadow = aarch64_shadow_unpark_fast(arm.space.shadow, arch_state, pc);
+        if (shadow) return shadow;
+        lock_engine();
+        aarch64_shadow_leave_locked(arch_state);
+        shadow = aarch64_shadow_enter_locked(arm.space.shadow, arch_state, pc);
+        unlock_engine();
+    } else {
+        lock_engine();
+        shadow = aarch64_shadow_enter_locked(arm.space.shadow, arch_state, pc);
+        unlock_engine();
+    }
     if (!shadow) fatal_stop(pc, pc, 139, "invalid continuation PC");
     return shadow;
 }
