@@ -120,6 +120,9 @@ typedef struct WasmJitModule {
 
     // When non-zero, global.get/set dereference inst->global_ptrs[idx] (shared dylink.0 GOT slots).
     int use_global_ptrs;
+    // When non-zero, linear memory sits in an 8 GiB (4 GiB + 4 GiB) guard-page reservation;
+    // loads/stores omit explicit bounds checks and rely on host fault-trapping -> WASM_TRAP_MEM_OOB.
+    int use_guard_pages;
 } WasmJitModule;
 
 struct WasmJitInstance;

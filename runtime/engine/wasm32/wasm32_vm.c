@@ -51,6 +51,8 @@ struct Wasm32Vm {
     uint8_t *mem;
     size_t mem_bytes;
     size_t mem_cap;
+    size_t mem_guard_reserved; // >= 8 GiB when host provides guard-page linear memory
+    int in_jit_guard;
 
     WasmFuncRef *table;
     uint32_t table_len;
@@ -133,7 +135,10 @@ static int vm_mem_grow(Wasm32Vm *vm, uint32_t add_pages) {
     if (add_pages == 0) return (int)cur_pages;
     if (cur_pages + add_pages > 65536u) return -1;
     size_t new_bytes = (size_t)(cur_pages + add_pages) * WASM_PAGE_SIZE;
-    if (new_bytes > vm->mem_cap) {
+    if (vm->mem_guard_reserved > 0) {
+        if (new_bytes > vm->mem_guard_reserved) return -1;
+        if (vm->ops.mem_commit(vm->ops.ctx, vm->mem, vm->mem_bytes, new_bytes) != 0) return -1;
+    } else if (new_bytes > vm->mem_cap) {
         size_t new_cap = vm->mem_cap ? vm->mem_cap * 2 : (size_t)32 * WASM_PAGE_SIZE;
         while (new_cap < new_bytes) new_cap *= 2;
         uint8_t *nm = (uint8_t *)realloc(vm->mem, new_cap);
@@ -1084,6 +1089,7 @@ static void vm_jit_compile_instance(Wasm32Vm *vm, WasmInstance *inst, const uint
         .ext_call_indirect = jit_ext_indirect_cb,
         .ext_mem_grow = jit_ext_mem_grow_cb,
         .user_ctx = inst,
+        .use_guard_pages = (vm->mem_guard_reserved > 0) ? 1 : 0,
     };
     size_t used = 0;
     uint32_t compiled = 0;
@@ -1179,6 +1185,20 @@ static int vm_unwind_exception(Wasm32Vm *vm, uint32_t base_fsp, WasmFrame **cur_
     return -1; // uncaught exception
 }
 
+typedef struct {
+    Wasm32JitUnit *jit;
+    uint32_t func_idx;
+    uint8_t *mem;
+    size_t mem_bytes;
+    uint64_t *sp;
+    uint64_t *ar;
+} JitGuardedCall;
+
+static int jit_guarded_trampoline(void *arg) {
+    JitGuardedCall *c = (JitGuardedCall *)arg;
+    return wasm32_jit_call_def(c->jit, c->func_idx, c->mem, c->mem_bytes, c->sp, c->ar);
+}
+
 static int vm_push_call(Wasm32Vm *vm, WasmFuncRef ref, uint32_t arg_base, uint32_t caller_override) {
     if (ref.is_host == 3) {
         WasmSymEntry *sym = vm_find_symbol(vm, ref.deferred_name);
@@ -1224,8 +1244,21 @@ static int vm_push_call(Wasm32Vm *vm, WasmFuncRef ref, uint32_t arg_base, uint32
 
         uint32_t prev_caller = vm->current_dlsym_caller;
         if (caller_override) vm->current_dlsym_caller = caller_override;
-        int trap = wasm32_jit_call_def(ref.inst->jit, ref.func_idx, vm->mem, vm->mem_bytes,
+        int trap;
+        if (vm->mem_guard_reserved > 0 && vm->ops.jit_call_guarded && !vm->in_jit_guard) {
+            JitGuardedCall gc = {
+                .jit = ref.inst->jit, .func_idx = ref.func_idx,
+                .mem = vm->mem, .mem_bytes = vm->mem_bytes,
+                .sp = vm->jit_sp, .ar = ar,
+            };
+            vm->in_jit_guard = 1;
+            trap = vm->ops.jit_call_guarded(vm->ops.ctx, jit_guarded_trampoline, &gc,
+                                            vm->mem, vm->mem_guard_reserved);
+            vm->in_jit_guard = 0;
+        } else {
+            trap = wasm32_jit_call_def(ref.inst->jit, ref.func_idx, vm->mem, vm->mem_bytes,
                                        vm->jit_sp, ar);
+        }
         vm->current_dlsym_caller = prev_caller;
 
         if (trap == 0) {
@@ -2107,6 +2140,17 @@ Wasm32Vm *wasm32_vm_create(const Wasm32HostOps *ops) {
         wasm32_vm_destroy(vm);
         return NULL;
     }
+    if (vm->ops.mem_reserve && vm->ops.mem_commit && vm->ops.mem_release && vm->ops.jit_call_guarded) {
+        size_t res = 0;
+        uint8_t *base = vm->ops.mem_reserve(vm->ops.ctx, &res);
+        if (base && res >= ((size_t)1u << 33)) {
+            vm->mem = base;
+            vm->mem_guard_reserved = res;
+            vm->mem_cap = res;
+        } else if (base && res > 0) {
+            vm->ops.mem_release(vm->ops.ctx, base, res);
+        }
+    }
     return vm;
 }
 
@@ -2148,7 +2192,11 @@ void wasm32_vm_destroy(Wasm32Vm *vm) {
     free(vm->search_paths);
     free(vm->raw_main);
     free(vm->main_path);
-    free(vm->mem);
+    if (vm->mem_guard_reserved > 0 && vm->ops.mem_release) {
+        vm->ops.mem_release(vm->ops.ctx, vm->mem, vm->mem_guard_reserved);
+    } else {
+        free(vm->mem);
+    }
     free(vm->table);
     free(vm->vstack);
     free(vm->labels);

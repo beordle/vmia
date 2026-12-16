@@ -364,6 +364,7 @@ static void xemit_mem_ea(XFnComp *fc, uint32_t offset, uint32_t width) {
         x64_mov_ri64(fc->b, X64_RCX, offset);
         x64_add_rr(fc->b, 1, X64_RAX, X64_RCX);
     }
+    if (fc->mod->use_guard_pages) return;
     x64_lea_disp(fc->b, X64_RCX, X64_RAX, (int32_t)width);
     x64_cmp_rr(fc->b, 1, X64_RCX, WX_MSZ);
     X64Fixup ok = x64_jcc_placeholder(fc->b, X64_BE);

@@ -210,6 +210,7 @@ Wasm32JitUnit *wasm32_jit_compile(const Wasm32JitCompileArgs *args, size_t *out_
     if (parse_for_jit(&mod, args->wasm_bytes, args->wasm_len, args->global_count) != 0) {
         return NULL;
     }
+    mod.use_guard_pages = args->use_guard_pages;
 
     Wasm32JitUnit *u = (Wasm32JitUnit *)calloc(1, sizeof(*u));
     if (!u) {

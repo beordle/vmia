@@ -53,6 +53,13 @@ typedef struct Wasm32HostOps {
     size_t jit_code_cap;
     void (*jit_write_begin)(void *ctx);
     void (*jit_write_end)(void *ctx, void *ptr, size_t len);
+    // Optional: 8 GiB (4 GiB address space + 4 GiB guard) virtual memory reservation for
+    // zero-bounds-check JIT loads/stores with host SIGSEGV/SIGBUS/VEH OOB fault trapping.
+    uint8_t *(*mem_reserve)(void *ctx, size_t *out_reserved_bytes);
+    int (*mem_commit)(void *ctx, uint8_t *base, size_t old_bytes, size_t new_bytes);
+    void (*mem_release)(void *ctx, uint8_t *base, size_t reserved_bytes);
+    int (*jit_call_guarded)(void *ctx, int (*fn)(void *), void *arg,
+                            uint8_t *mem_base, size_t mem_reserved);
 } Wasm32HostOps;
 
 // Create a VM instance bound to host callbacks.

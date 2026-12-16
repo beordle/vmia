@@ -34,6 +34,7 @@ typedef struct Wasm32JitCompileArgs {
     Wasm32JitExtIndirectFn ext_call_indirect;
     Wasm32JitExtMemGrowFn ext_mem_grow;
     void *user_ctx;
+    int use_guard_pages;
 } Wasm32JitCompileArgs;
 
 // Returns 1 if the current host architecture supports the unified Wasm32 baseline JIT.

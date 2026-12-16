@@ -14,7 +14,10 @@
 
 #if defined(_WIN32)
 #include <windows.h>
+#include <setjmp.h>
 #elif defined(__APPLE__) || defined(__linux__)
+#include <setjmp.h>
+#include <signal.h>
 #include <sys/mman.h>
 #if defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
 #include <libkern/OSCacheControl.h>
@@ -199,6 +202,144 @@ static void guest_on_snapshot_cb(void *ctx, const uint8_t *snap_bytes, size_t sn
 }
 
 #define WASM32_JIT_ARENA_BYTES (16u * 1024u * 1024u)
+#define WASM32_GUARD_MEM_BYTES ((size_t)8u * 1024u * 1024u * 1024u) // 4 GiB addr space + 4 GiB guard
+#define WASM32_TRAP_MEM_OOB    4
+
+#if defined(_WIN32)
+static __thread jmp_buf g_w32_oob_jmp;
+static __thread uint8_t *g_w32_guard_base = NULL;
+static __thread size_t g_w32_guard_len = 0;
+static __thread int g_w32_guard_active = 0;
+
+static LONG CALLBACK wasm32_veh_handler(PEXCEPTION_POINTERS ep) {
+    if (g_w32_guard_active && ep && ep->ExceptionRecord &&
+        ep->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION &&
+        ep->ExceptionRecord->NumberParameters >= 2) {
+        uintptr_t fault = (uintptr_t)ep->ExceptionRecord->ExceptionInformation[1];
+        uintptr_t base = (uintptr_t)g_w32_guard_base;
+        if (fault >= base && fault < base + g_w32_guard_len) {
+            g_w32_guard_active = 0;
+            longjmp(g_w32_oob_jmp, 1);
+        }
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static uint8_t *wasm32_guard_mem_reserve(void *ctx, size_t *out_bytes) {
+    (void)ctx;
+    void *p = VirtualAlloc(NULL, WASM32_GUARD_MEM_BYTES, MEM_RESERVE, PAGE_NOACCESS);
+    if (!p) return NULL;
+    if (out_bytes) *out_bytes = WASM32_GUARD_MEM_BYTES;
+    return (uint8_t *)p;
+}
+static int wasm32_guard_mem_commit(void *ctx, uint8_t *base, size_t old_bytes, size_t new_bytes) {
+    (void)ctx;
+    if (new_bytes <= old_bytes) return 0;
+    return VirtualAlloc(base + old_bytes, new_bytes - old_bytes, MEM_COMMIT, PAGE_READWRITE) ? 0 : -1;
+}
+static void wasm32_guard_mem_release(void *ctx, uint8_t *base, size_t reserved_bytes) {
+    (void)ctx;
+    (void)reserved_bytes;
+    if (base) (void)VirtualFree(base, 0, MEM_RELEASE);
+}
+static int wasm32_jit_call_guarded_cb(void *ctx, int (*fn)(void *), void *arg,
+                                      uint8_t *mem_base, size_t mem_reserved) {
+    (void)ctx;
+    PVOID veh = AddVectoredExceptionHandler(1, wasm32_veh_handler);
+    g_w32_guard_base = mem_base;
+    g_w32_guard_len = mem_reserved;
+    g_w32_guard_active = 1;
+    int rc;
+    if (setjmp(g_w32_oob_jmp) == 0) {
+        rc = fn(arg);
+    } else {
+        rc = WASM32_TRAP_MEM_OOB;
+    }
+    g_w32_guard_active = 0;
+    g_w32_guard_base = NULL;
+    g_w32_guard_len = 0;
+    if (veh) (void)RemoveVectoredExceptionHandler(veh);
+    return rc;
+}
+#elif defined(__APPLE__) || defined(__linux__)
+static __thread sigjmp_buf g_posix_oob_jmp;
+static __thread uint8_t *g_posix_guard_base = NULL;
+static __thread size_t g_posix_guard_len = 0;
+static __thread int g_posix_guard_active = 0;
+
+static void wasm32_posix_sig_handler(int sig, siginfo_t *info, void *ucontext) {
+    (void)ucontext;
+    if (g_posix_guard_active && info) {
+        uintptr_t fault = (uintptr_t)info->si_addr;
+        uintptr_t base = (uintptr_t)g_posix_guard_base;
+        if (fault >= base && fault < base + g_posix_guard_len) {
+            g_posix_guard_active = 0;
+            siglongjmp(g_posix_oob_jmp, 1);
+        }
+    }
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+static uint8_t *wasm32_guard_mem_reserve(void *ctx, size_t *out_bytes) {
+    (void)ctx;
+    int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+#ifdef MAP_NORESERVE
+    flags |= MAP_NORESERVE;
+#endif
+    void *p = mmap(NULL, WASM32_GUARD_MEM_BYTES, PROT_NONE, flags, -1, 0);
+    if (p == MAP_FAILED) return NULL;
+    if (out_bytes) *out_bytes = WASM32_GUARD_MEM_BYTES;
+    return (uint8_t *)p;
+}
+static int wasm32_guard_mem_commit(void *ctx, uint8_t *base, size_t old_bytes, size_t new_bytes) {
+    (void)ctx;
+    if (new_bytes <= old_bytes) return 0;
+    return mprotect(base + old_bytes, new_bytes - old_bytes, PROT_READ | PROT_WRITE) == 0 ? 0 : -1;
+}
+static void wasm32_guard_mem_release(void *ctx, uint8_t *base, size_t reserved_bytes) {
+    (void)ctx;
+    if (base && reserved_bytes) (void)munmap(base, reserved_bytes);
+}
+static int wasm32_jit_call_guarded_cb(void *ctx, int (*fn)(void *), void *arg,
+                                      uint8_t *mem_base, size_t mem_reserved) {
+    (void)ctx;
+    struct sigaction sa = {0}, old_segv = {0}, old_bus = {0};
+    sa.sa_sigaction = wasm32_posix_sig_handler;
+    sa.sa_flags = SA_SIGINFO;
+    sigemptyset(&sa.sa_mask);
+    (void)sigaction(SIGSEGV, &sa, &old_segv);
+    (void)sigaction(SIGBUS, &sa, &old_bus);
+    g_posix_guard_base = mem_base;
+    g_posix_guard_len = mem_reserved;
+    g_posix_guard_active = 1;
+    int rc;
+    if (sigsetjmp(g_posix_oob_jmp, 1) == 0) {
+        rc = fn(arg);
+    } else {
+        rc = WASM32_TRAP_MEM_OOB;
+    }
+    g_posix_guard_active = 0;
+    g_posix_guard_base = NULL;
+    g_posix_guard_len = 0;
+    (void)sigaction(SIGSEGV, &old_segv, NULL);
+    (void)sigaction(SIGBUS, &old_bus, NULL);
+    return rc;
+}
+#endif
+
+static void wasm32_attach_guard_ops(Wasm32HostOps *ops) {
+#if defined(_WIN32) || defined(__APPLE__) || defined(__linux__)
+    if (ops->jit_code_base) {
+        ops->mem_reserve = wasm32_guard_mem_reserve;
+        ops->mem_commit = wasm32_guard_mem_commit;
+        ops->mem_release = wasm32_guard_mem_release;
+        ops->jit_call_guarded = wasm32_jit_call_guarded_cb;
+    }
+#else
+    (void)ops;
+#endif
+}
 
 #if defined(_WIN32)
 static void wasm32_jit_write_begin_cb(void *ctx) {
@@ -297,6 +438,7 @@ int wasm32_guest_run(KernelTask *task, const uint8_t *raw_wasm, size_t raw_size,
         .on_snapshot = snap_out_path ? guest_on_snapshot_cb : NULL,
     };
     uint8_t *jit_arena = wasm32_jit_arena_alloc(&ops);
+    wasm32_attach_guard_ops(&ops);
     Wasm32Vm *vm = wasm32_vm_create(&ops);
     if (!vm) {
         wasm32_jit_arena_free(jit_arena);
@@ -324,6 +466,7 @@ int wasm32_guest_restore(KernelTask *task, const uint8_t *snap_bytes, size_t sna
         .read_vfs_file = guest_read_vfs_cb,
     };
     uint8_t *jit_arena = wasm32_jit_arena_alloc(&ops);
+    wasm32_attach_guard_ops(&ops);
     Wasm32Vm *vm = wasm32_vm_create(&ops);
     if (!vm) {
         wasm32_jit_arena_free(jit_arena);
