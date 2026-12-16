@@ -26,6 +26,7 @@
 #include "core/net/identity.h"
 #include "core/net/socket.h"
 
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -35,11 +36,14 @@ enum { LOCAL_PORT_BASE = 40000 };
 // the embedder forgets it at net_close, and may meet it again for another socket after that.
 #if defined(__wasm__)
 #define NET_IMPORT(name) __attribute__((import_module("vmia"), import_name(name)))
-// Opens a stream of the relay at url[0..url_size) to host[0..host_size) (a name, or an address as
-// text) and `port`: 0, or a negative Linux errno (-ENETUNREACH when the embedder has no relay).
+// Opens a TCP stream of the relay at url[0..url_size) to host[0..host_size) and `port`: 0, or -errno.
 NET_IMPORT("net_open")
 int32_t net_import_open(uint32_t id, const char *url, uint32_t url_size, const char *host, uint32_t host_size,
                         uint32_t port);
+// Opens a UDP datagram stream (Wisp stream type 0x02) to host:port: 0, or -errno.
+NET_IMPORT("net_open_udp")
+int32_t net_import_open_udp(uint32_t id, const char *url, uint32_t url_size, const char *host, uint32_t host_size,
+                            uint32_t port);
 // Sends: how many bytes the stream took (fewer when its buffer is full), -EAGAIN when none, or
 // the error the stream failed with (-EPIPE once it is closed).
 NET_IMPORT("net_send") int32_t net_import_send(uint32_t id, const void *data, uint32_t size);
@@ -58,6 +62,11 @@ NET_IMPORT("net_close") void net_import_close(uint32_t id);
 // Built natively (a check that compiles it), there is no embedder: no relay.
 static int32_t net_import_open(uint32_t id, const char *url, uint32_t url_size, const char *host, uint32_t host_size,
                                uint32_t port) {
+    (void)id, (void)url, (void)url_size, (void)host, (void)host_size, (void)port;
+    return -LINUX_ENETUNREACH;
+}
+static int32_t net_import_open_udp(uint32_t id, const char *url, uint32_t url_size, const char *host, uint32_t host_size,
+                                   uint32_t port) {
     (void)id, (void)url, (void)url_size, (void)host, (void)host_size, (void)port;
     return -LINUX_ENETUNREACH;
 }
@@ -85,11 +94,19 @@ enum {
 // and shutdown's, which a Wisp stream cannot tell the relay.
 typedef struct {
     int relayed;
+    int is_udp;
     int read_shut, write_shut;
+    char udp_host[300];
+    uint16_t udp_port;
+    KernelSockaddr peer_addr;
+    uint32_t peer_len;
 } WasmRelay;
 
 static HostOfflineNet net; // base 0: a number is its index
 static WasmRelay relays[HOST_OFFLINE_SOCKETS];
+static _Atomic int relayed_count;
+
+int wasm_net_has_relayed(void) { return atomic_load_explicit(&relayed_count, memory_order_acquire) > 0; }
 
 // The relay state of the open socket `socket`, or NULL.
 static WasmRelay *socket_of(KernelHostSocket socket) {
@@ -113,7 +130,10 @@ static int net_configure(KernelHostSocket socket) { return host_offline_net_conf
 static void net_close(KernelHostSocket socket) {
     WasmRelay *r = socket_of(socket);
     if (!r) return;
-    if (r->relayed) net_import_close((uint32_t)socket);
+    if (r->relayed) {
+        net_import_close((uint32_t)socket);
+        atomic_fetch_sub_explicit(&relayed_count, 1, memory_order_acq_rel);
+    }
     *r = (WasmRelay){0};
     host_offline_net_close(&net, socket);
 }
@@ -155,20 +175,57 @@ static size_t destination_text(const KernelNetEndpoint *destination, char *out, 
     return length;
 }
 
+// Rejects broadcast/multicast UDP targets that Wisp unicast relays cannot carry.
+static int is_unsupported_udp_destination(const KernelNetEndpoint *d) {
+    if (d->family == KERNEL_NET_INET) {
+        const uint8_t *a = d->address;
+        if (a[0] == 255 && a[1] == 255 && a[2] == 255 && a[3] == 255) return 1; // limited broadcast
+        if ((a[0] & 0xf0u) == 0xe0u) return 1;                                   // 224.0.0.0/4 multicast
+    } else if (d->family == KERNEL_NET_INET6) {
+        if (d->address[0] == 0xffu) return 1; // ff00::/8 multicast
+    }
+    return 0;
+}
+
 static int net_connect_relay(KernelHostSocket socket, const KernelEgressProxy *proxy,
                              const KernelNetEndpoint *destination) {
     HostOfflineSocket *s = host_offline_net_socket(&net, socket);
     if (!s) return -LINUX_EBADF;
-    if (s->type != LINUX_STREAM) return -LINUX_ENETUNREACH; // UDP streams are not opened (40-wisp.md)
     WasmRelay *r = socket_of(socket);
-    if (r->relayed) return -LINUX_EISCONN;
     char host[300];
     size_t length = destination_text(destination, host, sizeof(host));
-    if (!length) return -LINUX_EINVAL;
+    if (!length || length >= sizeof(host)) return -LINUX_EINVAL;
+    host[length] = '\0';
+
+    if (s->type == LINUX_DGRAM) {
+        if (is_unsupported_udp_destination(destination)) return -LINUX_ENETUNREACH;
+        if (r->relayed && r->is_udp && r->udp_port == destination->port && strcmp(r->udp_host, host) == 0)
+            return 0;
+        if (r->relayed) {
+            net_import_close((uint32_t)socket);
+            atomic_fetch_sub_explicit(&relayed_count, 1, memory_order_acq_rel);
+            r->relayed = 0;
+            r->is_udp = 0;
+        }
+        int32_t error = net_import_open_udp((uint32_t)socket, proxy->relay, (uint32_t)strlen(proxy->relay), host,
+                                            (uint32_t)length, destination->port);
+        if (error) return error;
+        r->relayed = 1;
+        r->is_udp = 1;
+        memcpy(r->udp_host, host, length + 1);
+        r->udp_port = destination->port;
+        atomic_fetch_add_explicit(&relayed_count, 1, memory_order_release);
+        return 0;
+    }
+
+    if (s->type != LINUX_STREAM) return -LINUX_ENETUNREACH;
+    if (r->relayed) return -LINUX_EISCONN;
     int32_t error = net_import_open((uint32_t)socket, proxy->relay, (uint32_t)strlen(proxy->relay), host,
                                     (uint32_t)length, destination->port);
     if (error) return error;
     r->relayed = 1;
+    r->is_udp = 0;
+    atomic_fetch_add_explicit(&relayed_count, 1, memory_order_release);
     return -LINUX_EINPROGRESS;
 }
 
@@ -216,7 +273,11 @@ static int64_t net_send(KernelHostSocket socket, const void *data, size_t size, 
     if (!r) return host_offline_net_send(&net, socket, data, size, flags, to, to_size);
     if (flags & LINUX_MSG_OOB) return -LINUX_EOPNOTSUPP;
     if (r->write_shut) return -LINUX_EPIPE;
-    if (!size) return 0;
+    if (r->is_udp && to && to_size > 0 && to_size <= sizeof(r->peer_addr)) {
+        r->peer_addr = *to;
+        r->peer_len = to_size;
+    }
+    if (!size && !r->is_udp) return 0;
     return net_import_send((uint32_t)socket, data, size > INT32_MAX ? INT32_MAX : (uint32_t)size);
 }
 
@@ -226,8 +287,13 @@ static int64_t net_receive(KernelHostSocket socket, void *data, size_t size, uns
     if (!r) return host_offline_net_receive(&net, socket, data, size, flags, from, from_size, timestamp);
     if (flags & LINUX_MSG_OOB) return -LINUX_EINVAL;
     if (r->read_shut && !(net_import_state((uint32_t)socket) & NET_DATA)) return 0;
-    return net_import_receive((uint32_t)socket, data, size > INT32_MAX ? INT32_MAX : (uint32_t)size,
-                              (flags & LINUX_MSG_PEEK) != 0);
+    int32_t n = net_import_receive((uint32_t)socket, data, size > INT32_MAX ? INT32_MAX : (uint32_t)size,
+                                   (flags & LINUX_MSG_PEEK) != 0);
+    if (n >= 0 && r->is_udp && from && from_size && r->peer_len > 0) {
+        *from = r->peer_addr;
+        *from_size = r->peer_len;
+    }
+    return n;
 }
 
 static int net_get_option(KernelHostSocket socket, int level, int name, int *value) {
@@ -298,7 +364,11 @@ static int64_t net_stream_queued(KernelHostSocket socket) {
     return relay_of(socket) ? (int64_t)net_import_queued((uint32_t)socket) : host_offline_net_stream_queued(&net, socket);
 }
 
-static int64_t net_datagram_queued(KernelHostSocket socket) { return host_offline_net_datagram_queued(&net, socket); }
+static int64_t net_datagram_queued(KernelHostSocket socket) {
+    WasmRelay *r = relay_of(socket);
+    if (r && r->is_udp) return (int64_t)net_import_queued((uint32_t)socket);
+    return host_offline_net_datagram_queued(&net, socket);
+}
 
 static int net_stream_fin(KernelHostSocket socket) {
     return relay_of(socket) && (net_import_state((uint32_t)socket) & NET_END) != 0;

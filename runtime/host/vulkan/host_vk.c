@@ -338,6 +338,21 @@ static int exec_one(HostVk *vk, VkContext *vc, uint32_t op, const unsigned char 
         if (vk->api.set_stencil_ref) vk->api.set_stencil_ref(vk->api.ctx, r32(p));
         return 0;
     }
+    case VK_OP_BLIT_IMAGE: {
+        if (plen < 44) return -LINUX_EINVAL;
+        return vk->api.blit_image
+            ? vk->api.blit_image(vk->api.ctx, r32(p + 0), r32(p + 4),
+                                 (int32_t)r32(p + 8), (int32_t)r32(p + 12), (int32_t)r32(p + 16), (int32_t)r32(p + 20),
+                                 (int32_t)r32(p + 24), (int32_t)r32(p + 28), (int32_t)r32(p + 32), (int32_t)r32(p + 36),
+                                 r32(p + 40))
+            : 0;
+    }
+    case VK_OP_RESOLVE_IMAGE: {
+        if (plen < 16) return -LINUX_EINVAL;
+        return vk->api.resolve_image
+            ? vk->api.resolve_image(vk->api.ctx, r32(p + 0), r32(p + 4), r32(p + 8), r32(p + 12))
+            : 0;
+    }
     default:
         return -LINUX_EINVAL;
     }

@@ -64,18 +64,28 @@ export class Desktop {
 
   // The window's frame, kept while the screen can be lost or there is none: one buffer a window,
   // made again only when its size changes.
-  #keep(window, pixels, width, height, stride, alpha) {
+  #keep(window, pixels, width, height, stride, alpha, damage) {
     if (this.#screen && !this.#screen.lost) {
       window.frame = null;
       return;
     }
     const row = width * 4;
     let frame = window.frame;
-    if (!frame || frame.width !== width || frame.height !== height)
-      frame = window.frame = {pixels: new Uint8Array(row * height), width, height, alpha};
+    const same = frame && frame.width === width && frame.height === height;
+    if (!same) frame = window.frame = {pixels: new Uint8Array(row * height), width, height, alpha};
     frame.alpha = alpha;
-    if (stride === row) frame.pixels.set(pixels.subarray(0, row * height));
-    else for (let y = 0; y < height; ++y) frame.pixels.set(pixels.subarray(y * stride, y * stride + row), y * row);
+    if (same && damage) {
+      const {x: dx, y: dy, width: dw, height: dh} = damage;
+      const drow = dw * 4;
+      for (let y = dy; y < dy + dh; ++y) {
+        const srcOff = y * stride + dx * 4;
+        frame.pixels.set(pixels.subarray(srcOff, srcOff + drow), y * row + dx * 4);
+      }
+    } else if (stride === row) {
+      frame.pixels.set(pixels.subarray(0, row * height));
+    } else {
+      for (let y = 0; y < height; ++y) frame.pixels.set(pixels.subarray(y * stride, y * stride + row), y * row);
+    }
   }
 
   // ---- What the guest's compositor shows (vmia.mjs's `display`) -----------------------------------
@@ -165,11 +175,31 @@ export class Desktop {
 
   clipboard() {}
 
-  present(id, pixels, {width, height, stride, scale, alpha}) {
+  imeCursor(id, rect) {
+    const window = this.#windows.get(id);
+    if (!window || !rect) return null;
+    return {
+      x: window.x + (rect.x || 0),
+      y: window.y + (rect.y || 0),
+      width: Math.max(1, rect.width || 2),
+      height: Math.max(12, rect.height || 20),
+    };
+  }
+
+  policy(id, limits) {
+    const window = this.#windows.get(id);
+    if (!window || !limits) return;
+    window.minWidth = Math.max(0, limits.minWidth || 0);
+    window.minHeight = Math.max(0, limits.minHeight || 0);
+    window.maxWidth = Math.max(0, limits.maxWidth || 0);
+    window.maxHeight = Math.max(0, limits.maxHeight || 0);
+  }
+
+  present(id, pixels, {width, height, stride, scale, alpha, damage = null}) {
     const window = this.#windows.get(id);
     if (!window) return;
-    this.#keep(window, pixels, width, height, stride, alpha);
-    this.#screen?.upload(id, pixels, width, height, stride, alpha);
+    this.#keep(window, pixels, width, height, stride, alpha, damage);
+    this.#screen?.upload(id, pixels, width, height, stride, alpha, damage);
     window.scale = scale || 1;
     window.width = width / window.scale, window.height = height / window.scale;
     window.shown = true;
@@ -211,15 +241,31 @@ export class Desktop {
       break;
     }
     case 'pointer': this.#motion(message.x, message.y); break;
+    case 'relative_pointer': {
+      const target = this.#grab || this.#focus || this.#hover;
+      if (target && typeof this.#vmia.relativePointer === 'function')
+        this.#vmia.relativePointer(target, message.dx || 0, message.dy || 0);
+      break;
+    }
     case 'leave':
       if (this.#hover && !this.#pressed) this.#vmia.leave(this.#hover), this.#hover = 0;
       break;
     case 'button': this.#button(message.button, message.pressed); break;
     case 'wheel': {
-      const target = this.#grab || this.#hover;
+      const target = this.#grab || this.#hover || this.#focus;
       if (!target) break;
-      if (message.dy) this.#vmia.axis(target, 0, message.dy);
-      if (message.dx) this.#vmia.axis(target, 1, message.dx);
+      if (message.precise && typeof this.#vmia.scrollPrecise === 'function') {
+        this.#vmia.scrollPrecise(target, message.dx || 0, message.dy || 0, message.phase || 0, message.momentum || 0, true);
+      } else {
+        if (message.dy) this.#vmia.axis(target, 0, message.dy);
+        if (message.dx) this.#vmia.axis(target, 1, message.dx);
+      }
+      break;
+    }
+    case 'gesture': {
+      const target = this.#grab || this.#hover || this.#focus;
+      if (!target || typeof this.#vmia.gesture !== 'function') break;
+      this.#vmia.gesture(target, message.kind || 1, message.value || 0, message.mask || 0, message.phase || 2);
       break;
     }
     case 'key': {
@@ -230,6 +276,19 @@ export class Desktop {
       this.#vmia.key(this.#focus, code, message.pressed, modifiers, message.capsLock ? MOD_LOCK : 0);
       break;
     }
+    case 'ime_preedit':
+      if (this.#focus && typeof this.#vmia.imePreedit === 'function') {
+        const text = String(message.text || '');
+        const len = new TextEncoder().encode(text).length;
+        this.#vmia.imePreedit(this.#focus, text, message.cursorBegin ?? len, message.cursorEnd ?? len);
+      }
+      break;
+    case 'ime_commit':
+      if (this.#focus && typeof this.#vmia.imeCommit === 'function') {
+        const text = String(message.text || '');
+        if (text) this.#vmia.imeCommit(this.#focus, text);
+      }
+      break;
     }
   }
 
@@ -351,9 +410,11 @@ export class Desktop {
     // A timer, not requestAnimationFrame: in a worker that the guest keeps busy (vmia.mjs runs it
     // in turns of the event loop, back to back), Chromium gives a worker's animation frames once.
     const wait = Math.max(0, this.#drawn + 16 - performance.now());
-    setTimeout(() => {
+    const run = () => {
       this.#drawn = performance.now();
       draw();
-    }, wait);
+    };
+    if (wait === 0) queueMicrotask(run);
+    else setTimeout(run, wait);
   }
 }

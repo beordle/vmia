@@ -350,6 +350,7 @@ host/nommu/paged_space.c
 include host/wasm
 host/wasm/memory.c
 host/wasm/host_net.c
+host/wasm/hostfs.c
 host/common/offline_net.c
 host/wasm/audio.c
 

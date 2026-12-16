@@ -242,6 +242,8 @@ export class WasmDylinkContext {
     const vmiaImports = {
       syscall: (nr, a0, a1, a2, a3, a4, a5) =>
         this.syscallFn(nr, a0, a1, a2, a3, a4, a5),
+      syscall_noblock: (nr, a0, a1, a2, a3, a4, a5) =>
+        this.syscallFn(nr, a0, a1, a2, a3, a4, a5),
     };
     if (dynamicAsyncBase && this.asyncGlobal) {
       vmiaImports.__async_base = this.asyncGlobal;
@@ -670,6 +672,7 @@ export class WasmDylinkContext {
       // Static main module defines and exports its own memory and __indirect_function_table.
       const vmiaImports = {
         syscall: (nr, a0, a1, a2, a3, a4, a5) => childSyscallFn(nr, a0, a1, a2, a3, a4, a5),
+        syscall_noblock: (nr, a0, a1, a2, a3, a4, a5) => childSyscallFn(nr, a0, a1, a2, a3, a4, a5),
       };
       if (this.mainDynamicAsyncBase && childAsyncGlobal) {
         vmiaImports.__async_base = childAsyncGlobal;

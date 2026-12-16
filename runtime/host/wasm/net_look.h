@@ -13,4 +13,7 @@
 // Returns how many it signalled.
 size_t wasm_net_look(const KernelSchedNative *natives, size_t count);
 
+// Nonzero while at least one Wisp-relayed socket is open (Worker 0 owns the JS WispNetwork).
+int wasm_net_has_relayed(void);
+
 #endif

@@ -122,6 +122,10 @@ enum {
     GLOBAL_POINTER_CONSTRAINTS = 11,
     GLOBAL_RELATIVE_POINTER = 12,
     GLOBAL_DMABUF = 13,
+    GLOBAL_FRACTIONAL_SCALE = 14,
+    GLOBAL_CURSOR_SHAPE = 15,
+    GLOBAL_POINTER_GESTURES = 16,
+    GLOBAL_LAYER_SHELL = 17,
 };
 
 #ifdef OBJ_REGION
@@ -158,6 +162,8 @@ typedef enum {
     OBJ_DECORATION,
     OBJ_VIEWPORTER,
     OBJ_VIEWPORT,
+    OBJ_FRACTIONAL_SCALE_MGR,
+    OBJ_FRACTIONAL_SCALE,
     OBJ_TEXT_INPUT_MGR_V3,
     OBJ_TEXT_INPUT_V3,
     OBJ_POINTER_CONSTRAINTS,
@@ -166,6 +172,13 @@ typedef enum {
     OBJ_RELATIVE_POINTER,
     OBJ_DMABUF,
     OBJ_DMABUF_PARAMS,
+    OBJ_CURSOR_SHAPE_MGR,
+    OBJ_CURSOR_SHAPE_DEV,
+    OBJ_POINTER_GESTURES,
+    OBJ_PINCH_GESTURE,
+    OBJ_SWIPE_GESTURE,
+    OBJ_LAYER_SHELL,
+    OBJ_LAYER_SURFACE,
 } WlObjKind;
 
 typedef struct WlClient WlClient;
@@ -229,6 +242,9 @@ typedef struct {
     uint32_t xdg_surface_id;
     uint32_t xdg_toplevel_id;
     uint32_t toplevel_parent_id;
+    uint32_t layer_surface_id;
+    uint32_t layer_w, layer_h;
+    int layer_configured;
     uint32_t resize_serial;
     uint32_t pending_ack;
     uint32_t xdg_popup_id;
@@ -236,6 +252,10 @@ typedef struct {
     WlRect popup_rect;
     uint32_t pending_buffer_id;
     int has_pending_buffer;
+    int has_buf_damage;
+    int32_t buf_dmg_x1, buf_dmg_y1, buf_dmg_x2, buf_dmg_y2;
+    int has_surf_damage;
+    int32_t surf_dmg_x1, surf_dmg_y1, surf_dmg_x2, surf_dmg_y2;
     uint32_t pending_frame_cb;
     uint32_t last_frame_ms;
     int32_t buffer_scale;
@@ -328,8 +348,11 @@ struct WlClient {
 
 typedef enum {
     EV_POINTER_MOTION,
+    EV_POINTER_RELATIVE,
     EV_POINTER_BUTTON,
     EV_POINTER_AXIS,
+    EV_SCROLL_PRECISE,
+    EV_GESTURE,
     EV_POINTER_LEAVE,
     EV_KEY,
     EV_IME_PREEDIT,
@@ -739,10 +762,14 @@ static void send_registry_globals(WlClient *c, uint32_t reg_id) {
         {GLOBAL_DATA_MGR,      "wl_data_device_manager",        3},
         {GLOBAL_DECORATION,    "zxdg_decoration_manager_v1",    1},
         {GLOBAL_VIEWPORTER,    "wp_viewporter",                 1},
+        {GLOBAL_FRACTIONAL_SCALE, "wp_fractional_scale_manager_v1", 1},
         {GLOBAL_TEXT_INPUT_V3, "zwp_text_input_manager_v3",     1},
         {GLOBAL_POINTER_CONSTRAINTS, "zwp_pointer_constraints_v1", 1},
         {GLOBAL_RELATIVE_POINTER, "zwp_relative_pointer_manager_v1", 1},
         {GLOBAL_DMABUF,        "zwp_linux_dmabuf_v1",           3},
+        {GLOBAL_CURSOR_SHAPE,  "wp_cursor_shape_manager_v1",    1},
+        {GLOBAL_POINTER_GESTURES, "zwp_pointer_gestures_v1",    1},
+        {GLOBAL_LAYER_SHELL,   "zwlr_layer_shell_v1",           4},
     };
     for (size_t i = 0; i < sizeof(globals) / sizeof(globals[0]); ++i) {
         WlMsg m;
@@ -892,6 +919,20 @@ static void surface_commit(WlClient *c, WlSurface *s) {
         }
         send_xdg_configure(c, s, 0, 0, s->activated, s->maximized, 0);
     }
+    if (s->layer_surface_id && !s->layer_configured) {
+        for (size_t i = 0; i < c->output_count; ++i) {
+            WlMsg ent;
+            msg_begin(&ent, s->obj_id, 0); // wl_surface.enter(output)
+            msg_u32(&ent, c->output_ids[i]);
+            client_send(c, &ent);
+        }
+        WlMsg cfg;
+        msg_begin(&cfg, s->layer_surface_id, 0); // zwlr_layer_surface_v1.configure(serial, width, height)
+        msg_u32(&cfg, ++c->comp->next_serial);
+        msg_u32(&cfg, s->layer_w);
+        msg_u32(&cfg, s->layer_h);
+        client_send(c, &cfg);
+    }
 
     // 2. Present newly attached wl_shm buffer
     if (s->has_pending_buffer) {
@@ -929,7 +970,7 @@ static void surface_commit(WlClient *c, WlSurface *s) {
                 buf->offset >= 0 && (size_t)buf->offset <= pool->size &&
                 (size_t)buf->height <= (pool->size - (size_t)buf->offset) / (size_t)buf->stride;
             // A client may commit a cursor buffer before assigning its cursor role.
-            if (target && root && !root->minimized && (child_window || target->xdg_toplevel_id || target->xdg_popup_id) &&
+            if (target && root && !root->minimized && (child_window || target->xdg_toplevel_id || target->xdg_popup_id || target->layer_surface_id) &&
                 (!(child_window || target->is_popup) || popup.parent_id) &&
                 !s->is_cursor && !target->is_cursor &&
                 buf->width > 0 && buf->height > 0 && (is_gpu_buf || valid_shm) &&
@@ -986,31 +1027,81 @@ static void surface_commit(WlClient *c, WlSurface *s) {
                         c->comp->hal.win_present_gpu(c->comp->hal.ctx, target->win_id, buf->gpu_resource,
                                                      region.width, region.height, scale, has_alpha);
                     }
-                } else if (target->has_window && !is_gpu_buf && c->comp->hal.win_present_argb) {
+                } else if (target->has_window && !is_gpu_buf &&
+                           (c->comp->hal.win_present_argb_damage || c->comp->hal.win_present_argb)) {
                     if (target == s || (logical_w >= target->width / 2 && logical_h >= target->height / 2)) {
+                        // Compute clamped buffer-space damage bounding box (union of damage_buffer + scaled damage)
+                        int32_t dx = 0, dy = 0, dw = region.width, dh = region.height;
+                        int same_size = (!mapped && target->last_pixels &&
+                                         target->last_w == region.width && target->last_h == region.height);
+                        if (same_size && (s->has_buf_damage || s->has_surf_damage)) {
+                            int64_t x1 = region.width, y1 = region.height, x2 = 0, y2 = 0;
+                            if (s->has_buf_damage) {
+                                int64_t bx1 = (int64_t)s->buf_dmg_x1 - region.x;
+                                int64_t by1 = (int64_t)s->buf_dmg_y1 - region.y;
+                                int64_t bx2 = (int64_t)s->buf_dmg_x2 - region.x;
+                                int64_t by2 = (int64_t)s->buf_dmg_y2 - region.y;
+                                if (bx1 < x1) x1 = bx1; if (by1 < y1) y1 = by1;
+                                if (bx2 > x2) x2 = bx2; if (by2 > y2) y2 = by2;
+                            }
+                            if (s->has_surf_damage) {
+                                int64_t sx1 = (int64_t)s->surf_dmg_x1 * scale - region.x;
+                                int64_t sy1 = (int64_t)s->surf_dmg_y1 * scale - region.y;
+                                int64_t sx2 = (int64_t)s->surf_dmg_x2 * scale - region.x;
+                                int64_t sy2 = (int64_t)s->surf_dmg_y2 * scale - region.y;
+                                if (sx1 < x1) x1 = sx1; if (sy1 < y1) y1 = sy1;
+                                if (sx2 > x2) x2 = sx2; if (sy2 > y2) y2 = sy2;
+                            }
+                            if (x1 < 0) x1 = 0; if (y1 < 0) y1 = 0;
+                            if (x2 > region.width) x2 = region.width;
+                            if (y2 > region.height) y2 = region.height;
+                            if (x2 > x1 && y2 > y1) {
+                                dx = (int32_t)x1; dy = (int32_t)y1;
+                                dw = (int32_t)(x2 - x1); dh = (int32_t)(y2 - y1);
+                            }
+                        }
                         size_t first = (size_t)buf->offset + (size_t)region.y * (size_t)buf->stride;
                         const WaylandIo *io = &c->comp->io;
                         if (io->fetch)
-                            io->fetch(io->ctx, pool->file, first, (size_t)region.height * (size_t)buf->stride);
+                            io->fetch(io->ctx, pool->file, first + (size_t)dy * (size_t)buf->stride,
+                                      (size_t)dh * (size_t)buf->stride);
                         const uint8_t *pixels = (const uint8_t *)pool->mapped + first + (size_t)region.x * 4;
                         int has_alpha = (buf->format == 0); // ARGB8888=0, XRGB8888=1
-                        c->comp->hal.win_present_argb(c->comp->hal.ctx, target->win_id, pixels,
-                                                      region.width, region.height, buf->stride, scale, has_alpha);
+                        if (c->comp->hal.win_present_argb_damage) {
+                            c->comp->hal.win_present_argb_damage(c->comp->hal.ctx, target->win_id, pixels,
+                                                                 region.width, region.height, buf->stride, scale,
+                                                                 has_alpha, dx, dy, dw, dh);
+                        } else {
+                            c->comp->hal.win_present_argb(c->comp->hal.ctx, target->win_id, pixels,
+                                                          region.width, region.height, buf->stride, scale, has_alpha);
+                        }
                         size_t row_bytes = (size_t)region.width * 4u;
-                        size_t frame_bytes = row_bytes * (size_t)region.height;
-                        uint8_t *copy = realloc(target->last_pixels, frame_bytes ? frame_bytes : 1);
-                        if (copy) {
-                            for (int32_t row = 0; row < region.height; ++row)
-                                memcpy(copy + (size_t)row * row_bytes, pixels + (size_t)row * (size_t)buf->stride, row_bytes);
-                            target->last_pixels = copy;
-                            target->last_w = region.width;
-                            target->last_h = region.height;
-                            target->last_stride = (int32_t)row_bytes;
+                        if (same_size) {
+                            size_t dmg_bytes = (size_t)dw * 4u;
+                            for (int32_t row = dy; row < dy + dh; ++row) {
+                                memcpy(target->last_pixels + (size_t)row * row_bytes + (size_t)dx * 4u,
+                                       pixels + (size_t)row * (size_t)buf->stride + (size_t)dx * 4u, dmg_bytes);
+                            }
                             target->last_scale = scale;
                             target->last_alpha = has_alpha;
+                        } else {
+                            size_t frame_bytes = row_bytes * (size_t)region.height;
+                            uint8_t *copy = realloc(target->last_pixels, frame_bytes ? frame_bytes : 1);
+                            if (copy) {
+                                for (int32_t row = 0; row < region.height; ++row)
+                                    memcpy(copy + (size_t)row * row_bytes, pixels + (size_t)row * (size_t)buf->stride, row_bytes);
+                                target->last_pixels = copy;
+                                target->last_w = region.width;
+                                target->last_h = region.height;
+                                target->last_stride = (int32_t)row_bytes;
+                                target->last_scale = scale;
+                                target->last_alpha = has_alpha;
+                            }
                         }
                     }
                 }
+                s->has_buf_damage = 0;
+                s->has_surf_damage = 0;
                 if (mapped && target->fullscreen && c->comp->hal.win_set_fullscreen)
                     c->comp->hal.win_set_fullscreen(c->comp->hal.ctx, target->win_id, 1);
                 if (mapped && target->maximized && c->comp->hal.win_set_maximized)
@@ -1162,10 +1253,17 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
                 int32_t sw, sh;
                 screen_size(c->comp, &sw, &sh);
                 int32_t scale = c->comp->hal.get_scale ? c->comp->hal.get_scale(c->comp->hal.ctx) : 1;
+                if (scale < 1) scale = 1;
+                // Report physical dimensions matching exact 96 * scale DPI so both scale-aware
+                // and physical-DPI-aware clients (e.g. foot dpi-aware=yes) render at true Retina size.
+                int32_t phys_w = (sw * 254 + 480) / 960;
+                int32_t phys_h = (sh * 254 + 480) / 960;
+                if (phys_w < 1) phys_w = 1;
+                if (phys_h < 1) phys_h = 1;
                 WlMsg m;
                 msg_begin(&m, new_id, 0); // geometry
                 msg_i32(&m, 0); msg_i32(&m, 0);
-                msg_i32(&m, 340); msg_i32(&m, 210);
+                msg_i32(&m, phys_w); msg_i32(&m, phys_h);
                 msg_i32(&m, 0); msg_str(&m, "VMIA"); msg_str(&m, "Native Display"); msg_i32(&m, 0);
                 client_send(c, &m);
                 msg_begin(&m, new_id, 1); // mode
@@ -1183,6 +1281,8 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
                 obj_add(c, new_id, OBJ_DECORATION_MGR, ver, NULL);
             } else if (!strcmp(iface, "wp_viewporter")) {
                 obj_add(c, new_id, OBJ_VIEWPORTER, ver, NULL);
+            } else if (!strcmp(iface, "wp_fractional_scale_manager_v1")) {
+                obj_add(c, new_id, OBJ_FRACTIONAL_SCALE_MGR, ver, NULL);
             } else if (!strcmp(iface, "zwp_text_input_manager_v3")) {
                 obj_add(c, new_id, OBJ_TEXT_INPUT_MGR_V3, ver, NULL);
             } else if (!strcmp(iface, "zwp_linux_dmabuf_v1")) {
@@ -1202,6 +1302,14 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
             } else if (name == GLOBAL_RELATIVE_POINTER && ver == 1 &&
                        !strcmp(iface, "zwp_relative_pointer_manager_v1")) {
                 obj_add(c, new_id, OBJ_RELATIVE_POINTER_MGR, 1, NULL);
+            } else if (name == GLOBAL_CURSOR_SHAPE && ver == 1 &&
+                       !strcmp(iface, "wp_cursor_shape_manager_v1")) {
+                obj_add(c, new_id, OBJ_CURSOR_SHAPE_MGR, 1, NULL);
+            } else if (name == GLOBAL_POINTER_GESTURES && ver == 1 &&
+                       !strcmp(iface, "zwp_pointer_gestures_v1")) {
+                obj_add(c, new_id, OBJ_POINTER_GESTURES, 1, NULL);
+            } else if (name == GLOBAL_LAYER_SHELL && !strcmp(iface, "zwlr_layer_shell_v1")) {
+                obj_add(c, new_id, OBJ_LAYER_SHELL, ver > 4 ? 4 : ver, NULL);
             }
             if (wl_debug_enabled())
                 fprintf(stderr, "[wl] bind %s v%u -> id=%u\n", iface, ver, new_id);
@@ -1356,6 +1464,40 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
             if (rd_u32(&r, &bid) == 0 && rd_i32(&r, &x) == 0 && rd_i32(&r, &y) == 0) {
                 s->pending_buffer_id = bid;
                 s->has_pending_buffer = 1;
+            }
+        } else if (opcode == 2) { // damage(x, y, width, height) in surface coordinates
+            int32_t x, y, w, h;
+            if (rd_i32(&r, &x) == 0 && rd_i32(&r, &y) == 0 && rd_i32(&r, &w) == 0 && rd_i32(&r, &h) == 0 && w > 0 && h > 0) {
+                int64_t x2 = (int64_t)x + (int64_t)w;
+                int64_t y2 = (int64_t)y + (int64_t)h;
+                int32_t cx2 = x2 > 0x3fffffff ? 0x3fffffff : (int32_t)x2;
+                int32_t cy2 = y2 > 0x3fffffff ? 0x3fffffff : (int32_t)y2;
+                if (!s->has_surf_damage) {
+                    s->surf_dmg_x1 = x; s->surf_dmg_y1 = y; s->surf_dmg_x2 = cx2; s->surf_dmg_y2 = cy2;
+                    s->has_surf_damage = 1;
+                } else {
+                    if (x < s->surf_dmg_x1) s->surf_dmg_x1 = x;
+                    if (y < s->surf_dmg_y1) s->surf_dmg_y1 = y;
+                    if (cx2 > s->surf_dmg_x2) s->surf_dmg_x2 = cx2;
+                    if (cy2 > s->surf_dmg_y2) s->surf_dmg_y2 = cy2;
+                }
+            }
+        } else if (opcode == 9) { // damage_buffer(x, y, width, height) in buffer coordinates
+            int32_t x, y, w, h;
+            if (rd_i32(&r, &x) == 0 && rd_i32(&r, &y) == 0 && rd_i32(&r, &w) == 0 && rd_i32(&r, &h) == 0 && w > 0 && h > 0) {
+                int64_t x2 = (int64_t)x + (int64_t)w;
+                int64_t y2 = (int64_t)y + (int64_t)h;
+                int32_t cx2 = x2 > 0x3fffffff ? 0x3fffffff : (int32_t)x2;
+                int32_t cy2 = y2 > 0x3fffffff ? 0x3fffffff : (int32_t)y2;
+                if (!s->has_buf_damage) {
+                    s->buf_dmg_x1 = x; s->buf_dmg_y1 = y; s->buf_dmg_x2 = cx2; s->buf_dmg_y2 = cy2;
+                    s->has_buf_damage = 1;
+                } else {
+                    if (x < s->buf_dmg_x1) s->buf_dmg_x1 = x;
+                    if (y < s->buf_dmg_y1) s->buf_dmg_y1 = y;
+                    if (cx2 > s->buf_dmg_x2) s->buf_dmg_x2 = cx2;
+                    if (cy2 > s->buf_dmg_y2) s->buf_dmg_y2 = cy2;
+                }
             }
         } else if (opcode == 3) { // frame(new_id callback)
             uint32_t cb;
@@ -1620,10 +1762,17 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
             uint32_t serial, sid;
             int32_t hx, hy;
             if (rd_u32(&r, &serial) == 0 && rd_u32(&r, &sid) == 0 &&
-                rd_i32(&r, &hx) == 0 && rd_i32(&r, &hy) == 0 && sid) {
-                WlObject *so = obj_find(c, sid);
-                if (so && so->kind == OBJ_SURFACE && so->data)
-                    ((WlSurface *)so->data)->is_cursor = 1;
+                rd_i32(&r, &hx) == 0 && rd_i32(&r, &hy) == 0) {
+                if (sid) {
+                    WlObject *so = obj_find(c, sid);
+                    if (so && so->kind == OBJ_SURFACE && so->data)
+                        ((WlSurface *)so->data)->is_cursor = 1;
+                } else if (c->comp->hal.win_set_cursor_shape && c->pointer_focus_surface) {
+                    WlObject *fo = obj_find(c, c->pointer_focus_surface);
+                    WlSurface *fs = (fo && fo->kind == OBJ_SURFACE) ? fo->data : NULL;
+                    if (fs && fs->has_window)
+                        c->comp->hal.win_set_cursor_shape(c->comp->hal.ctx, fs->win_id, 0); // 0 = hide cursor
+                }
             }
         } else if (opcode == 1) { // release
             obj_remove(c, obj_id, 1);
@@ -1658,9 +1807,17 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
                 client_send(c, &error);
                 return;
             }
-            // Constraints remain pending because the host does not grab the system cursor.
             WlObject *constraint = obj_add(c, id, OBJ_POINTER_CONSTRAINT, 1, NULL);
-            if (constraint) constraint->aux_id = surface;
+            if (constraint) {
+                constraint->aux_id = surface;
+                WlSurface *surf = s->data;
+                if (surf && surf->has_window && c->comp->hal.win_set_pointer_lock) {
+                    c->comp->hal.win_set_pointer_lock(c->comp->hal.ctx, surf->win_id, 1);
+                    WlMsg lk;
+                    msg_begin(&lk, id, 0); // zwp_locked_pointer_v1.locked / zwp_confined_pointer_v1.confined
+                    client_send(c, &lk);
+                }
+            }
         }
         break;
 
@@ -1679,9 +1836,115 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
         break;
 
     case OBJ_POINTER_CONSTRAINT:
+        if (opcode == 0) {
+            if (o->aux_id && c->comp->hal.win_set_pointer_lock) {
+                WlObject *so = obj_find(c, o->aux_id);
+                WlSurface *surf = (so && so->kind == OBJ_SURFACE) ? so->data : NULL;
+                if (surf && surf->has_window)
+                    c->comp->hal.win_set_pointer_lock(c->comp->hal.ctx, surf->win_id, 0);
+            }
+            obj_remove(c, obj_id, 1);
+        }
+        break;
+
     case OBJ_RELATIVE_POINTER:
         if (opcode == 0) obj_remove(c, obj_id, 1);
         break;
+
+    case OBJ_CURSOR_SHAPE_MGR:
+        if (opcode == 0) obj_remove(c, obj_id, 1);
+        else if (opcode == 1) { // get_pointer(new_id, pointer)
+            uint32_t id, pointer;
+            if (!rd_u32(&r, &id) && !rd_u32(&r, &pointer)) {
+                WlObject *p = obj_find(c, pointer);
+                if (p && p->kind == OBJ_POINTER && !obj_find(c, id)) {
+                    WlObject *dev = obj_add(c, id, OBJ_CURSOR_SHAPE_DEV, 1, NULL);
+                    if (dev) dev->aux_id = pointer;
+                }
+            }
+        }
+        break;
+
+    case OBJ_CURSOR_SHAPE_DEV:
+        if (opcode == 0) obj_remove(c, obj_id, 1);
+        else if (opcode == 1) { // set_shape(serial, shape)
+            uint32_t serial, shape;
+            if (!rd_u32(&r, &serial) && !rd_u32(&r, &shape) && c->comp->hal.win_set_cursor_shape) {
+                uint32_t sid = c->pointer_focus_surface ? c->pointer_focus_surface : c->keyboard_focus_surface;
+                WlObject *so = sid ? obj_find(c, sid) : NULL;
+                WlSurface *surf = (so && so->kind == OBJ_SURFACE) ? so->data : NULL;
+                if (surf && surf->has_window)
+                    c->comp->hal.win_set_cursor_shape(c->comp->hal.ctx, surf->win_id, shape);
+            }
+        }
+        break;
+
+    case OBJ_POINTER_GESTURES:
+        if (opcode == 0) { // get_swipe_gesture(id, pointer)
+            uint32_t id, pointer;
+            if (!rd_u32(&r, &id) && !rd_u32(&r, &pointer) && !obj_find(c, id)) {
+                WlObject *g = obj_add(c, id, OBJ_SWIPE_GESTURE, 1, NULL);
+                if (g) g->aux_id = pointer;
+            }
+        } else if (opcode == 1) { // get_pinch_gesture(id, pointer)
+            uint32_t id, pointer;
+            if (!rd_u32(&r, &id) && !rd_u32(&r, &pointer) && !obj_find(c, id)) {
+                WlObject *g = obj_add(c, id, OBJ_PINCH_GESTURE, 1, NULL);
+                if (g) g->aux_id = pointer;
+            }
+        } else if (opcode == 2) { // release
+            obj_remove(c, obj_id, 1);
+        }
+        break;
+
+    case OBJ_PINCH_GESTURE:
+    case OBJ_SWIPE_GESTURE:
+        if (opcode == 0) obj_remove(c, obj_id, 1);
+        break;
+
+    case OBJ_LAYER_SHELL:
+        if (opcode == 0) { // get_layer_surface(id, surface, output, layer, namespace)
+            uint32_t lid, sid, out_id, layer;
+            char ns[128] = {0};
+            if (!rd_u32(&r, &lid) && !rd_u32(&r, &sid) && !rd_u32(&r, &out_id) &&
+                !rd_u32(&r, &layer) && !rd_str(&r, ns, sizeof(ns)) && !obj_find(c, lid)) {
+                WlObject *lo = obj_add(c, lid, OBJ_LAYER_SURFACE, o->version, NULL);
+                if (lo) lo->aux_id = sid;
+                WlObject *so = obj_find(c, sid);
+                WlSurface *surf = (so && so->kind == OBJ_SURFACE) ? so->data : NULL;
+                if (surf) {
+                    surf->layer_surface_id = lid;
+                    surf->is_csd = 1;
+                    if (ns[0]) snprintf(surf->title, sizeof(surf->title), "%s", ns);
+                }
+            }
+        } else if (opcode == 1) { // destroy
+            obj_remove(c, obj_id, 1);
+        }
+        break;
+
+    case OBJ_LAYER_SURFACE: {
+        WlObject *so = o->aux_id ? obj_find(c, o->aux_id) : NULL;
+        WlSurface *surf = (so && so->kind == OBJ_SURFACE) ? so->data : NULL;
+        if (opcode == 0 && surf) { // set_size(width, height)
+            uint32_t w = 0, h = 0;
+            if (!rd_u32(&r, &w) && !rd_u32(&r, &h)) {
+                surf->layer_w = w;
+                surf->layer_h = h;
+            }
+        } else if (opcode == 6 && surf) { // ack_configure(serial)
+            uint32_t serial = 0;
+            if (!rd_u32(&r, &serial)) surf->layer_configured = 1;
+        } else if (opcode == 7) { // destroy
+            if (surf) {
+                surface_hide_window(c, surf);
+                surf->layer_surface_id = 0;
+                surf->layer_configured = 0;
+            }
+            obj_remove(c, obj_id, 1);
+        }
+        break;
+    }
 
     case OBJ_SUBCOMPOSITOR:
         if (opcode == 0) {
@@ -1759,6 +2022,28 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
         }
         break;
     }
+
+    case OBJ_FRACTIONAL_SCALE_MGR:
+        if (opcode == 0) {
+            obj_remove(c, obj_id, 1);
+        } else if (opcode == 1) { // get_fractional_scale(new_id, surface)
+            uint32_t fsid, sid;
+            if (rd_u32(&r, &fsid) == 0 && rd_u32(&r, &sid) == 0) {
+                WlObject *fo = obj_add(c, fsid, OBJ_FRACTIONAL_SCALE, 1, NULL);
+                if (fo) fo->aux_id = sid;
+                int32_t scale = c->comp->hal.get_scale ? c->comp->hal.get_scale(c->comp->hal.ctx) : 1;
+                if (scale < 1) scale = 1;
+                WlMsg m;
+                msg_begin(&m, fsid, 0); // preferred_scale(scale * 120)
+                msg_u32(&m, (uint32_t)(scale * 120));
+                client_send(c, &m);
+            }
+        }
+        break;
+
+    case OBJ_FRACTIONAL_SCALE:
+        if (opcode == 0) obj_remove(c, obj_id, 1);
+        break;
 
     case OBJ_VIEWPORTER:
         if (opcode == 0) {
@@ -2186,6 +2471,95 @@ static void dispatch_host_event(WaylandCompositor *comp, const HostEvent *ev) {
         }
         break;
 
+    case EV_POINTER_RELATIVE: {
+        uint64_t utime = (uint64_t)ev->time_ms * 1000ULL;
+        for (size_t i = 0; i < c->object_count; ++i) {
+            WlObject *ro = &c->objects[i];
+            if (ro->kind != OBJ_RELATIVE_POINTER) continue;
+            WlMsg m;
+            msg_begin(&m, ro->id, 0); // relative_motion(utime_hi, utime_lo, dx, dy, dx_unaccel, dy_unaccel)
+            msg_u32(&m, (uint32_t)(utime >> 32));
+            msg_u32(&m, (uint32_t)(utime & 0xFFFFFFFFu));
+            msg_i32(&m, wl_fixed(ev->x));
+            msg_i32(&m, wl_fixed(ev->y));
+            msg_i32(&m, wl_fixed(ev->x));
+            msg_i32(&m, wl_fixed(ev->y));
+            client_send(c, &m);
+        }
+        break;
+    }
+
+    case EV_SCROLL_PRECISE: {
+        // ev->x = dx, ev->y = dy (Wayland positive down/right), u1 = phase, u2 = momentum, u3 = is_precise
+        uint32_t src = ev->u3 ? 1u : 0u; // WL_POINTER_AXIS_SOURCE_FINGER (1) vs WHEEL (0)
+        for (size_t i = 0; i < c->pointer_count; ++i) {
+            uint32_t pid = c->pointer_ids[i];
+            WlMsg ms;
+            msg_begin(&ms, pid, 6); // wl_pointer.axis_source
+            msg_u32(&ms, src);
+            client_send(c, &ms);
+            if (ev->y != 0.0) {
+                WlMsg m;
+                msg_begin(&m, pid, 4); // vertical axis
+                msg_u32(&m, ev->time_ms);
+                msg_u32(&m, DISPLAY_AXIS_VERTICAL);
+                msg_i32(&m, wl_fixed(ev->y));
+                client_send(c, &m);
+            }
+            if (ev->x != 0.0) {
+                WlMsg m;
+                msg_begin(&m, pid, 4); // horizontal axis
+                msg_u32(&m, ev->time_ms);
+                msg_u32(&m, DISPLAY_AXIS_HORIZONTAL);
+                msg_i32(&m, wl_fixed(ev->x));
+                client_send(c, &m);
+            }
+            if (ev->u1 == DISPLAY_PHASE_ENDED || ev->u1 == DISPLAY_PHASE_CANCELLED) {
+                WlMsg st;
+                msg_begin(&st, pid, 7); // wl_pointer.axis_stop
+                msg_u32(&st, ev->time_ms);
+                msg_u32(&st, DISPLAY_AXIS_VERTICAL);
+                client_send(c, &st);
+            }
+            send_pointer_frame(c, pid);
+        }
+        break;
+    }
+
+    case EV_GESTURE: {
+        // ev->u1 = kind (DISPLAY_GESTURE_*), ev->x = value (scale or angle), ev->u2 = mask, ev->u3 = phase
+        for (size_t i = 0; i < c->object_count; ++i) {
+            WlObject *go = &c->objects[i];
+            if (go->kind == OBJ_PINCH_GESTURE &&
+                (ev->u1 == DISPLAY_GESTURE_MAGNIFY || ev->u1 == DISPLAY_GESTURE_ROTATE)) {
+                WlMsg m;
+                if (ev->u3 == DISPLAY_PHASE_BEGAN) {
+                    msg_begin(&m, go->id, 0); // pinch.begin(serial, time, surface, fingers)
+                    msg_u32(&m, ++comp->next_serial);
+                    msg_u32(&m, ev->time_ms);
+                    msg_u32(&m, s->obj_id);
+                    msg_u32(&m, 2);
+                } else if (ev->u3 == DISPLAY_PHASE_ENDED || ev->u3 == DISPLAY_PHASE_CANCELLED) {
+                    msg_begin(&m, go->id, 2); // pinch.end(serial, time, cancelled)
+                    msg_u32(&m, ++comp->next_serial);
+                    msg_u32(&m, ev->time_ms);
+                    msg_u32(&m, ev->u3 == DISPLAY_PHASE_CANCELLED ? 1u : 0u);
+                } else {
+                    double scale = (ev->u1 == DISPLAY_GESTURE_MAGNIFY) ? (ev->x > 0.0 ? ev->x : 1.0) : 1.0;
+                    double rot = (ev->u1 == DISPLAY_GESTURE_ROTATE) ? ev->x : 0.0;
+                    msg_begin(&m, go->id, 1); // pinch.update(time, dx, dy, scale, rotation)
+                    msg_u32(&m, ev->time_ms);
+                    msg_i32(&m, 0);
+                    msg_i32(&m, 0);
+                    msg_i32(&m, wl_fixed(scale));
+                    msg_i32(&m, wl_fixed(rot));
+                }
+                client_send(c, &m);
+            }
+        }
+        break;
+    }
+
     case EV_FOCUS:
         if (!ev->u1 && c->popup_press.win_id == s->win_id) c->popup_press.surface_id = 0;
         if (!ev->u1 && c->resize_press_window == s->win_id) c->resize_press_window = 0;
@@ -2430,6 +2804,25 @@ static void cb_pointer_leave(void *ctx, uint32_t win_id) {
     push_event(ctx, &ev);
 }
 
+static void cb_pointer_relative(void *ctx, uint32_t win_id, double dx, double dy, uint32_t time_ms) {
+    HostEvent ev = {.kind = EV_POINTER_RELATIVE, .win_id = win_id, .x = dx, .y = dy, .time_ms = time_ms};
+    push_event(ctx, &ev);
+}
+
+static void cb_scroll_precise(void *ctx, uint32_t win_id, double dx, double dy, uint32_t phase,
+                              uint32_t momentum, int is_precise, uint32_t time_ms) {
+    HostEvent ev = {.kind = EV_SCROLL_PRECISE, .win_id = win_id, .x = dx, .y = dy,
+                    .u1 = phase, .u2 = momentum, .u3 = (uint32_t)(is_precise != 0), .time_ms = time_ms};
+    push_event(ctx, &ev);
+}
+
+static void cb_gesture(void *ctx, uint32_t win_id, uint32_t kind, double value, uint32_t mask,
+                       uint32_t phase, uint32_t time_ms) {
+    HostEvent ev = {.kind = EV_GESTURE, .win_id = win_id, .x = value,
+                    .u1 = kind, .u2 = mask, .u3 = phase, .time_ms = time_ms};
+    push_event(ctx, &ev);
+}
+
 static void cb_key(void *ctx, uint32_t win_id, uint32_t keycode, uint32_t pressed,
                    uint32_t dep, uint32_t lat, uint32_t lck, uint32_t time_ms) {
     HostEvent ev = {.kind = EV_KEY, .win_id = win_id, .u1 = keycode, .u2 = pressed,
@@ -2497,10 +2890,13 @@ WaylandCompositor *wayland_compositor_new(const HostDisplayHal *hal, const Wayla
 void wayland_compositor_callbacks(WaylandCompositor *comp, HostDisplayCallbacks *out) {
     *out = (HostDisplayCallbacks){
         .ctx = comp,
-        .on_pointer_motion = cb_pointer_motion,
-        .on_pointer_button = cb_pointer_button,
-        .on_pointer_axis   = cb_pointer_axis,
-        .on_pointer_leave  = cb_pointer_leave,
+        .on_pointer_motion   = cb_pointer_motion,
+        .on_pointer_relative = cb_pointer_relative,
+        .on_pointer_button   = cb_pointer_button,
+        .on_pointer_axis     = cb_pointer_axis,
+        .on_scroll_precise   = cb_scroll_precise,
+        .on_gesture          = cb_gesture,
+        .on_pointer_leave    = cb_pointer_leave,
         .on_key            = cb_key,
         .on_ime_preedit    = cb_ime_preedit,
         .on_ime_commit     = cb_ime_commit,
@@ -2722,6 +3118,8 @@ static const WlObjIfaceSpec kWlObjIfaces[] = {
     {OBJ_DECORATION,           "zxdg_toplevel_decoration_v1",     1},
     {OBJ_VIEWPORTER,           "wp_viewporter",                   1},
     {OBJ_VIEWPORT,             "wp_viewport",                     1},
+    {OBJ_FRACTIONAL_SCALE_MGR, "wp_fractional_scale_manager_v1",  1},
+    {OBJ_FRACTIONAL_SCALE,     "wp_fractional_scale_v1",          1},
     {OBJ_TEXT_INPUT_MGR_V3,    "zwp_text_input_manager_v3",       1},
     {OBJ_TEXT_INPUT_V3,        "zwp_text_input_v3",               1},
     {OBJ_POINTER_CONSTRAINTS,  "zwp_pointer_constraints_v1",      1},
@@ -2730,6 +3128,13 @@ static const WlObjIfaceSpec kWlObjIfaces[] = {
     {OBJ_RELATIVE_POINTER,     "zwp_relative_pointer_v1",         1},
     {OBJ_DMABUF,               "zwp_linux_dmabuf_v1",             3},
     {OBJ_DMABUF_PARAMS,        "zwp_linux_buffer_params_v1",      3},
+    {OBJ_CURSOR_SHAPE_MGR,     "wp_cursor_shape_manager_v1",      1},
+    {OBJ_CURSOR_SHAPE_DEV,     "wp_cursor_shape_device_v1",       1},
+    {OBJ_POINTER_GESTURES,     "zwp_pointer_gestures_v1",         1},
+    {OBJ_PINCH_GESTURE,        "zwp_pointer_gesture_pinch_v1",    1},
+    {OBJ_SWIPE_GESTURE,        "zwp_pointer_gesture_swipe_v1",    1},
+    {OBJ_LAYER_SHELL,          "zwlr_layer_shell_v1",             4},
+    {OBJ_LAYER_SURFACE,        "zwlr_layer_surface_v1",           4},
 };
 
 static const WlObjIfaceSpec *wl_iface_by_kind(WlObjKind kind) {

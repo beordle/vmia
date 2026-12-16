@@ -23,6 +23,9 @@
 __attribute__((import_module("vmia"), import_name("syscall")))
 extern int64_t vmia_syscall(int64_t nr, int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5);
 
+__attribute__((import_module("vmia"), import_name("syscall_noblock")))
+extern int64_t vmia_syscall_noblock(int64_t nr, int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5);
+
 /* Thread pointer set by musl's __init_tp() via __set_thread_area(). */
 uintptr_t __vmia_tp = 0;
 
@@ -157,6 +160,103 @@ static uintptr_t g_brk_start = 0;
 static uintptr_t g_brk_cur = 0;
 static uintptr_t g_brk_end = 0;
 
+/* 64 KiB page reuse pool for vmia_sys_mmap / vmia_sys_munmap.
+ * Wasm linear memory cannot shrink, so recycling unmapped 64 KiB extents keeps
+ * linear memory flat across repeated large allocations (e.g. slicing / CSG runs). */
+#define VMIA_FREE_EXTENTS_MAX 256
+#define VMIA_MMAP_TRACK_MAX   256
+
+typedef struct {
+    uintptr_t base;
+    size_t pages;
+} vmia_free_extent_t;
+
+typedef struct {
+    uintptr_t base;
+    size_t orig_len;
+    size_t pages;
+    int recyclable;
+} vmia_mmap_track_t;
+
+static vmia_free_extent_t g_free_extents[VMIA_FREE_EXTENTS_MAX];
+static size_t g_free_extents_len = 0;
+static vmia_mmap_track_t g_mmap_track[VMIA_MMAP_TRACK_MAX];
+
+static void vmia_free_pages_put(uintptr_t base, size_t pages) {
+    if (pages == 0 || (base & 65535u) != 0) return;
+    /* Never recycle pages overlapping the brk heap. */
+    uintptr_t end = base + (pages << 16);
+    if (g_brk_start && base < g_brk_end && end > g_brk_start) return;
+
+    /* Find sorted insertion index by base. */
+    size_t idx = 0;
+    while (idx < g_free_extents_len && g_free_extents[idx].base < base) idx++;
+
+    /* Reject duplicates / overlaps with neighbors. */
+    if (idx > 0) {
+        uintptr_t prev_end = g_free_extents[idx - 1].base + (g_free_extents[idx - 1].pages << 16);
+        if (prev_end > base) return;
+    }
+    if (idx < g_free_extents_len && end > g_free_extents[idx].base) return;
+
+    int merge_prev = (idx > 0 &&
+                      g_free_extents[idx - 1].base + (g_free_extents[idx - 1].pages << 16) == base);
+    int merge_next = (idx < g_free_extents_len && end == g_free_extents[idx].base);
+
+    if (merge_prev && merge_next) {
+        g_free_extents[idx - 1].pages += pages + g_free_extents[idx].pages;
+        for (size_t j = idx; j + 1 < g_free_extents_len; ++j)
+            g_free_extents[j] = g_free_extents[j + 1];
+        g_free_extents_len--;
+    } else if (merge_prev) {
+        g_free_extents[idx - 1].pages += pages;
+    } else if (merge_next) {
+        g_free_extents[idx].base = base;
+        g_free_extents[idx].pages += pages;
+    } else if (g_free_extents_len < VMIA_FREE_EXTENTS_MAX) {
+        for (size_t j = g_free_extents_len; j > idx; --j)
+            g_free_extents[j] = g_free_extents[j - 1];
+        g_free_extents[idx].base = base;
+        g_free_extents[idx].pages = pages;
+        g_free_extents_len++;
+    }
+}
+
+static void *vmia_free_pages_get(size_t pages) {
+    size_t best = VMIA_FREE_EXTENTS_MAX;
+    size_t best_pages = (size_t)-1;
+    for (size_t i = 0; i < g_free_extents_len; ++i) {
+        if (g_free_extents[i].pages >= pages && g_free_extents[i].pages < best_pages) {
+            best = i;
+            best_pages = g_free_extents[i].pages;
+            if (best_pages == pages) break;
+        }
+    }
+    if (best == VMIA_FREE_EXTENTS_MAX) return NULL;
+    uintptr_t base = g_free_extents[best].base;
+    if (g_free_extents[best].pages == pages) {
+        for (size_t j = best; j + 1 < g_free_extents_len; ++j)
+            g_free_extents[j] = g_free_extents[j + 1];
+        g_free_extents_len--;
+    } else {
+        g_free_extents[best].base += pages << 16;
+        g_free_extents[best].pages -= pages;
+    }
+    return (void *)base;
+}
+
+static void vmia_mmap_track_add(uintptr_t base, size_t orig_len, size_t pages, int recyclable) {
+    for (size_t i = 0; i < VMIA_MMAP_TRACK_MAX; ++i) {
+        if (g_mmap_track[i].base == 0) {
+            g_mmap_track[i].base = base;
+            g_mmap_track[i].orig_len = orig_len;
+            g_mmap_track[i].pages = pages;
+            g_mmap_track[i].recyclable = recyclable;
+            return;
+        }
+    }
+}
+
 static void vmia_flush_shm(void) {
     for (size_t i = 0; i < 32; ++i) {
         if (g_shm[i].addr && g_shm[i].fd >= 0) {
@@ -203,11 +303,19 @@ static long vmia_sys_mmap(size_t length, int prot, int flags, int fd, int64_t of
     if (flags & MAP_FIXED) return -ENOMEM;
     if (length > 0x7fff0000u) return -ENOMEM;
     size_t pages = (length + 65535u) >> 16;
-    long prev = __builtin_wasm_memory_grow(0, pages);
-    if (prev < 0) return -ENOMEM;
-    void *buf = (void *)((uintptr_t)prev << 16);
+    int reused = 0;
+    void *buf = vmia_free_pages_get(pages);
+    if (buf) {
+        reused = 1;
+    } else {
+        long prev = __builtin_wasm_memory_grow(0, pages);
+        if (prev < 0) return -ENOMEM;
+        buf = (void *)((uintptr_t)prev << 16);
+    }
     if (flags & MAP_ANONYMOUS) {
-        /* Fresh wasm pages are guaranteed zero-initialized. */
+        /* Fresh wasm pages are zero-initialized; reused pages must be cleared. */
+        if (reused) memset(buf, 0, pages << 16);
+        vmia_mmap_track_add((uintptr_t)buf, length, pages, 1);
         return (long)(uintptr_t)buf;
     }
     size_t got = 0;
@@ -219,13 +327,21 @@ static long vmia_sys_mmap(size_t length, int prot, int flags, int fd, int64_t of
                 /* Non-seekable / device fd (e.g. /dev/dri/renderD128): map directly in kernel WasmSpace. */
                 int64_t r = vmia_syscall(222 /* VNR_MMAP */, (int64_t)(uintptr_t)buf, (int64_t)length,
                                          prot, flags | MAP_FIXED, fd, offset);
-                if (r >= 0) return (long)(uintptr_t)buf;
+                if (r >= 0) {
+                    vmia_mmap_track_add((uintptr_t)buf, length, pages, 0);
+                    return (long)(uintptr_t)buf;
+                }
             }
+            vmia_free_pages_put((uintptr_t)buf, pages);
             return (long)n;
         }
         if (n == 0) break;
         got += (size_t)n;
     }
+    if (reused && got < (pages << 16)) {
+        memset((unsigned char *)buf + got, 0, (pages << 16) - got);
+    }
+    vmia_mmap_track_add((uintptr_t)buf, length, pages, 1);
     if ((flags & MAP_SHARED) && (prot & PROT_WRITE)) {
         for (size_t i = 0; i < 32; ++i) {
             if (!g_shm[i].addr) {
@@ -270,6 +386,30 @@ static long vmia_sys_munmap(void *addr, size_t length) {
             g_shm[i].fd = -1;
             break;
         }
+    }
+    uintptr_t uaddr = (uintptr_t)addr;
+    /* Check tracked allocations first so full unmaps of non-64K-multiple lengths
+     * reclaim all allocated 64 KiB pages, while device-fd mappings stay unrecycled. */
+    for (size_t i = 0; i < VMIA_MMAP_TRACK_MAX; ++i) {
+        if (g_mmap_track[i].base == uaddr) {
+            size_t tpages = g_mmap_track[i].pages;
+            size_t tlen = g_mmap_track[i].orig_len;
+            int rec = g_mmap_track[i].recyclable;
+            if (length >= tlen || ((length + 65535u) >> 16) >= tpages) {
+                g_mmap_track[i].base = 0;
+                if (rec) vmia_free_pages_put(uaddr, tpages);
+                return 0;
+            }
+            if (!rec) return 0;
+            break;
+        }
+    }
+    /* Conservative fallback for untracked or partial unmaps: only recycle whole
+     * 64 KiB pages strictly inside [addr, addr + length). */
+    uintptr_t pstart = (uaddr + 65535u) & ~((uintptr_t)65535u);
+    uintptr_t pend = (uaddr + length) & ~((uintptr_t)65535u);
+    if (pend > pstart) {
+        vmia_free_pages_put(pstart, (pend - pstart) >> 16);
     }
     return 0;
 }
@@ -518,6 +658,35 @@ off_t __lseek(int fd, off_t offset, int whence) {
     return (off_t)r;
 }
 __attribute__((__weak__, __alias__("__lseek"))) off_t lseek(int fd, off_t offset, int whence);
+
+long __vmia_musl_syscall_noblock(long n, long a0, long a1, long a2, long a3, long a4, long a5) {
+    switch (n) {
+        case VNR_BRK:
+            return vmia_sys_brk((uintptr_t)a0);
+        case VNR_MMAP:
+            return vmia_sys_mmap((size_t)(uint32_t)a1, (int)a2, (int)a3, (int)a4, (int64_t)(uint32_t)a5);
+        case VNR_MUNMAP:
+            return vmia_sys_munmap((void *)(uintptr_t)a0, (size_t)(uint32_t)a1);
+        case VNR_MSYNC:
+            vmia_flush_shm();
+            return 0;
+        case VNR_MREMAP:
+            return -ENOSYS;
+        case VNR_MPROTECT:
+        case VNR_MADVISE:
+            return 0;
+        case VNR_SET_TID_ADDRESS:
+            return (long)vmia_syscall_noblock(VNR_GETPID, 0, 0, 0, 0, 0, 0);
+        case VNR_RT_SIGPROCMASK:
+            return (long)vmia_syscall_noblock(VNR_RT_SIGPROCMASK, a0, vmia_arg(a1), vmia_arg(a2), (int64_t)(uint32_t)a3, 0, 0);
+        case VNR_TRUNCATE:
+            return (long)vmia_syscall_noblock(VNR_TRUNCATE, vmia_arg(a0), vmia_ll(a1, a2), 0, 0, 0, 0);
+        case VNR_FTRUNCATE:
+            return (long)vmia_syscall_noblock(VNR_FTRUNCATE, a0, vmia_ll(a1, a2), 0, 0, 0, 0);
+        default:
+            return (long)vmia_syscall_noblock(n, vmia_arg(a0), vmia_arg(a1), vmia_arg(a2), vmia_arg(a3), vmia_arg(a4), vmia_arg(a5));
+    }
+}
 
 long __vmia_musl_syscall(long n, long a0, long a1, long a2, long a3, long a4, long a5) {
     switch (n) {

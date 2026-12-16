@@ -131,8 +131,9 @@ static const Entry entries[] = {
     {3, 0x22, P, K_GPR_IN, 4, E_IMM | E_W_SIZE, O(PINSRD), 0},
     {1, 0xc4, P, K_GPR_IN, 2, E_IMM, O(PINSRW), 0},
     RM(3, 0x40, P, DPPS, 16, A | E_IMM), RM(3, 0x41, P, DPPD, 16, A | E_IMM), RM(3, 0x42, P, MPSADBW, 16, A | E_IMM),
-    {3, 0x60, P, K_FLAGS, 16, A | E_IMM, O(PCMPESTRM), 0}, {3, 0x61, P, K_FLAGS, 16, A | E_IMM, O(PCMPESTRI), 0},
-    {3, 0x62, P, K_FLAGS, 16, A | E_IMM, O(PCMPISTRM), 0}, {3, 0x63, P, K_FLAGS, 16, A | E_IMM, O(PCMPISTRI), 0},
+    // SSE4.2 packed string instructions explicitly allow unaligned memory operands (no #GP on unaligned m128).
+    {3, 0x60, P, K_FLAGS, 16, E_IMM, O(PCMPESTRM), 0}, {3, 0x61, P, K_FLAGS, 16, E_IMM, O(PCMPESTRI), 0},
+    {3, 0x62, P, K_FLAGS, 16, E_IMM, O(PCMPISTRM), 0}, {3, 0x63, P, K_FLAGS, 16, E_IMM, O(PCMPISTRI), 0},
     // AES-NI, PCLMULQDQ
     I2(0xdb, AESIMC), I2(0xdc, AESENC), I2(0xdd, AESENCLAST), I2(0xde, AESDEC), I2(0xdf, AESDECLAST),
     RM(3, 0x44, P, PCLMULQDQ, 16, A | E_IMM), RM(3, 0xdf, P, AESKEYGENASSIST, 16, A | E_IMM),

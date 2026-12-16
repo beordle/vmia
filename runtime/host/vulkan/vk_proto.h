@@ -45,6 +45,8 @@ typedef enum VkWireOpcode {
     VK_OP_SET_VIEWPORT = 51,           // f32 x, y, w, h, min_depth, max_depth
     VK_OP_SET_SCISSOR = 52,            // i32 x, y, u32 w, h
     VK_OP_SET_STENCIL_REF = 53,        // u32 ref
+    VK_OP_BLIT_IMAGE = 54,             // u32 src, dst; i32 sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1; u32 filter
+    VK_OP_RESOLVE_IMAGE = 55,          // u32 src, dst, width, height
 } VkWireOpcode;
 
 typedef struct {

@@ -21,7 +21,10 @@ static int poll_other(GuestFdResource resource, uint32_t requested, uint32_t *ou
     return 1;
 }
 
-static KernelEpollRegistry registry = {.host_poll = {.poll_other = poll_other, .wait_native = wait_native}};
+static int can_epoll(GuestFdResource resource) { return guest_socket_resource(resource); }
+
+static KernelEpollRegistry registry = {
+    .host_poll = {.poll_other = poll_other, .can_epoll = can_epoll, .wait_native = wait_native}};
 
 static KernelEpollRegistry *reg_of(GuestFdTable *files) {
     return files && files->epolls ? files->epolls : &registry;

@@ -36,8 +36,6 @@ ALIASES = [
     ("vkCreatePipelineCache", "vkCreateDummy_impl"),
     ("vkDestroyPipelineCache", "vkDestroyDummy_impl"),
     ("vkCreateRenderPass2KHR", "vkCreateRenderPass2_impl"),
-    ("vkCreateBufferView", "vkCreateDummy_impl"),
-    ("vkDestroyBufferView", "vkDestroyDummy_impl"),
     ("vkCreateDescriptorUpdateTemplateKHR", "vkCreateDescriptorUpdateTemplate_impl"),
     ("vkDestroyDescriptorUpdateTemplateKHR", "vkDestroyDescriptorUpdateTemplate_impl"),
     ("vkUpdateDescriptorSetWithTemplateKHR", "vkUpdateDescriptorSetWithTemplate_impl"),

@@ -61,6 +61,7 @@
 #include "core/fd/sys_file.h"
 #include "core/fs/imagefs.h"
 #include "core/fs/mount_plan.h"
+#include "host/wasm/hostfs.h"
 #include "core/host.h"
 #include "core/instance/instance.h"
 #include "core/linux_errno.h"
@@ -192,6 +193,11 @@ typedef struct WasmThread {
     uint8_t native_wasm_sig_top;
     int native_wasm_restart;
     int64_t native_wasm_ret;
+    uint32_t native_wasm_fn;
+    uint32_t native_wasm_arg;
+    uint32_t native_wasm_sp;
+    uint32_t native_wasm_tp;
+    uint32_t native_wasm_async_base;
     struct WasmThread *next_gone;
 } WasmThread;
 
@@ -239,6 +245,7 @@ struct WasmProcess {
     WasmSnapshotLazyHost fork_lazy_host;
     SnapshotLazyOps fork_lazy_ops;
     int native_wasm;
+    int native_wasm_shared;
     uint64_t native_wasm_mem_bytes;
     struct WasmProcess *native_wasm_fork_child;
     uint32_t native_wasm_exec_gen;
@@ -257,6 +264,9 @@ static struct {
     KernelInstanceShared *shared;
     KernelLocalInstance instance;
     KernelMountTable mounts; // the guest's mount table, core's (core/fs/mount_plan.h)
+    WasmHostFs hostfs;       // optional native hostfs mount at /workspace (VmiaSandboxKit)
+    WasmHostFs upper_hostfs; // optional persistent upper overlay backed by hostfs (__upper__/)
+    KernelTmpFs run_tmpfs;   // in-memory /run tmpfs (Wayland sockets, PID/lock files) when upper is hostfs
     KernelImageFs image;
     MuslEntries musl;
     KernelImageBlockCache image_cache;
@@ -294,6 +304,7 @@ static struct {
     KernelMutex aot_lock;
     KernelCond mt_start_cond;
     _Atomic int mt_ready;
+    _Atomic int mt_wake_w0;
     _Atomic uint32_t mt_aot_sync_gen;
     _Atomic uint32_t preempt[MAX_WASM_WORKERS];
     uint64_t processes_made; // for WasmProcess.serial
@@ -2913,6 +2924,35 @@ WASM_IMPORT("native_wasm_run") int32_t native_wasm_run_import(uint32_t proc, uin
 WASM_IMPORT("native_wasm_resume") void native_wasm_resume_import(uint32_t proc, uint32_t tid, int64_t ret_value);
 WASM_IMPORT("native_wasm_drop") void native_wasm_drop_import(uint32_t proc);
 
+// Worker 0 owns the browser/Node JS WispNetwork (host/wasm/host_net.c). Helper workers
+// stub net_* imports to 0, so any syscall that may open or touch a relayed Wisp socket
+// must execute on Worker 0.
+static int syscall_may_use_wisp(uint64_t nr, int a64) {
+    if (a64) {
+        if (nr == 203) return 1; // connect
+        if (!wasm_net_has_relayed()) return 0;
+        switch (nr) {
+        case 21: case 22: case 29: case 57: case 63: case 64: case 65: case 66: case 72: case 73:
+        case 93: case 94: case 204: case 205: case 206: case 207: case 209: case 210: case 211:
+        case 212: case 243: case 269: case 441:
+            return 1;
+        default:
+            return 0;
+        }
+    }
+    if (nr == 42) return 1; // connect
+    if (!wasm_net_has_relayed()) return 0;
+    switch (nr) {
+    case 0: case 1: case 3: case 7: case 16: case 19: case 20: case 23:
+    case 44: case 45: case 46: case 47: case 48: case 51: case 52: case 55:
+    case 60: case 231: case 232: case 233: case 270: case 271: case 281:
+    case 299: case 307: case 441:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
 static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
     (void)context;
     WasmThread *t = (WasmThread *)thread;
@@ -2988,8 +3028,15 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
     if (t->lazy_retry) {
         t->lazy_retry = 0;
         end = system_call(t);
-    } else if (t->parked) end = system_call(t);
-    else if (t->held || wasm_host_kicked(&t->host) || t->task.exiting) end = safe_point(t, NULL, 0);
+    } else if (t->parked) {
+        if (tls_worker_id != 0 && syscall_may_use_wisp(t->call.number, is_aarch64(self))) {
+            t->sched.pin_worker0 = 1;
+            atomic_store_explicit(&worker.mt_wake_w0, 1, memory_order_release);
+            end = KERNEL_SLICE_YIELD;
+        } else {
+            end = system_call(t);
+        }
+    } else if (t->held || wasm_host_kicked(&t->host) || t->task.exiting) end = safe_point(t, NULL, 0);
     // GuestPaged marks unmaterialized lazy chunks with GUEST_WINDOW_PAGE_LAZY (load[c]=store[c]=0),
     // so hot/filled chunks stay on the direct-table & AOT fast path even while cold chunks remain on COS.
     const IrMemory memory = {self, 0, 0, memory_read, memory_write, &self->space.paged.view};
@@ -3144,15 +3191,18 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
                 save_regs(t);
                 call_from_regs(t);
                 uint64_t nr = t->call.number;
-                if (tls_worker_id != 0 && worker.instance.instance.gpu &&
-                    (nr == 16 || nr == 3 || nr == 60 || nr == 231)) {
-                    // Worker 0 owns the browser's WebGPU/WebGL2 handles; migrate this thread to
-                    // Worker 0 and re-execute the syscall there so GPU ioctl/close/exit hit real GL/VK.
+                if (tls_worker_id != 0 &&
+                    ((worker.instance.instance.gpu && (nr == 16 || nr == 3 || nr == 60 || nr == 231)) ||
+                     syscall_may_use_wisp(nr, 0))) {
+                    // Worker 0 owns the browser's WebGPU/WebGL2 handles and JS WispNetwork;
+                    // migrate this thread to Worker 0 and re-execute the syscall there.
                     t->s.rip -= 2;
                     t->sched.pin_worker0 = 1;
+                    atomic_store_explicit(&worker.mt_wake_w0, 1, memory_order_release);
                     end = KERNEL_SLICE_YIELD;
                 } else {
                     end = system_call(t);
+                    if (nr == 42 && wasm_net_has_relayed()) t->sched.pin_worker0 = 1;
                     if (nr == 9 || nr == 10 || nr == 11 || nr == 12 || nr == 25 || nr == 28 || nr == 30 || nr == 56 ||
                         nr == 57 || nr == 58 || nr == 59 || nr == 67 || nr == 322)
                         invalidate(self, 0, 0);
@@ -3283,6 +3333,18 @@ static int native_wasm_ensure_mapped(WasmProcess *self, uint64_t need_bytes) {
     return 0;
 }
 
+WASM_EXPORT("vmia_native_wasm_map")
+uint32_t vmia_native_wasm_map(uint32_t proc, uint32_t bytes) {
+    WasmProcess *self = (WasmProcess *)(uintptr_t)proc;
+    if (!self || !self->native_wasm || bytes == 0) return 0;
+    uint64_t need = ((uint64_t)bytes + WASM_CHUNK_BYTES - 1u) & ~((uint64_t)WASM_CHUNK_BYTES - 1u);
+    if (need > WASM_SPACE_BYTES) need = WASM_SPACE_BYTES;
+    if (need > self->native_wasm_mem_bytes) {
+        if (native_wasm_ensure_mapped(self, need) < 0) return 0;
+    }
+    return 1;
+}
+
 WASM_EXPORT("vmia_native_wasm_chunk")
 uint32_t vmia_native_wasm_chunk(uint32_t proc, uint32_t chunk) {
     WasmProcess *self = (WasmProcess *)(uintptr_t)proc;
@@ -3400,8 +3462,32 @@ int32_t vmia_native_wasm_pop_signal(uint32_t proc, NativeWasmSignal *out) {
     return 1;
 }
 
-WASM_EXPORT("vmia_native_wasm_spawn_thread")
-int32_t vmia_native_wasm_spawn_thread(uint32_t proc, uint32_t clear_child_tid) {
+WASM_EXPORT("vmia_native_wasm_set_shared")
+void vmia_native_wasm_set_shared(uint32_t proc, int32_t shared) {
+    WasmProcess *self = (WasmProcess *)(uintptr_t)proc;
+    if (self && self->native_wasm) self->native_wasm_shared = shared ? 1 : 0;
+}
+
+WASM_EXPORT("vmia_native_wasm_get_thread_ctx")
+int32_t vmia_native_wasm_get_thread_ctx(uint32_t proc, uint32_t tid, uint32_t *out6) {
+    WasmProcess *self = (WasmProcess *)(uintptr_t)proc;
+    if (!self || !self->native_wasm || !out6) return -1;
+    WasmThread *t = (kernel_current && kernel_current->process == &self->process &&
+                     (uint32_t)kernel_current->tid == tid)
+                        ? thread_of(kernel_current) : NULL;
+    if (!t) return -1;
+    out6[0] = t->native_wasm_fn;
+    out6[1] = t->native_wasm_arg;
+    out6[2] = t->native_wasm_sp;
+    out6[3] = t->native_wasm_tp;
+    out6[4] = t->native_wasm_async_base;
+    out6[5] = (uint32_t)t->clear_child_tid;
+    return 0;
+}
+
+static int32_t native_wasm_spawn_thread_impl(uint32_t proc, uint32_t clear_child_tid,
+                                             uint32_t fn, uint32_t arg, uint32_t sp,
+                                             uint32_t tp, uint32_t async_base) {
     WasmProcess *self = (WasmProcess *)(uintptr_t)proc;
     if (!self || !self->native_wasm) return -LINUX_ENOSYS;
     WasmThread *parent = (kernel_current && kernel_current->process == &self->process)
@@ -3441,8 +3527,13 @@ int32_t vmia_native_wasm_spawn_thread(uint32_t proc, uint32_t clear_child_tid) {
     }
     child->task.tid = id;
     child->clear_child_tid = clear_child_tid;
+    child->native_wasm_fn = fn;
+    child->native_wasm_arg = arg;
+    child->native_wasm_sp = sp;
+    child->native_wasm_tp = tp;
+    child->native_wasm_async_base = async_base;
 #ifdef __wasm_atomics__
-    child->sched.pin_worker0 = 1;
+    if (!self->native_wasm_shared) child->sched.pin_worker0 = 1;
 #endif
     ++self->live_threads;
     kernel_task_link(&child->task);
@@ -3450,6 +3541,18 @@ int32_t vmia_native_wasm_spawn_thread(uint32_t proc, uint32_t clear_child_tid) {
     kernel_sched_add(&worker.sched, &child->sched, &child->task);
     kernel_lock_release(task);
     return id;
+}
+
+WASM_EXPORT("vmia_native_wasm_spawn_thread")
+int32_t vmia_native_wasm_spawn_thread(uint32_t proc, uint32_t clear_child_tid) {
+    return native_wasm_spawn_thread_impl(proc, clear_child_tid, 0, 0, 0, 0, 0);
+}
+
+WASM_EXPORT("vmia_native_wasm_spawn_thread_mt")
+int32_t vmia_native_wasm_spawn_thread_mt(uint32_t proc, uint32_t clear_child_tid,
+                                         uint32_t fn, uint32_t arg, uint32_t sp,
+                                         uint32_t tp, uint32_t async_base) {
+    return native_wasm_spawn_thread_impl(proc, clear_child_tid, fn, arg, sp, tp, async_base);
 }
 
 WASM_EXPORT("vmia_native_wasm_sigreturn")
@@ -4008,13 +4111,42 @@ WASM_EXPORT("vmia_tmp_read") int64_t vmia_tmp_read(const char *name, void *out, 
     return n;
 }
 
-// Host/JS-to-guest loopback TCP bridge (reaches 127.0.0.1:<port> listeners inside the instance, e.g. MCP HTTP).
+// Host/JS-to-guest loopback TCP bridge (reaches 127.0.0.1:<port> or [::1]:<port> listeners inside the instance).
+WASM_EXPORT("vmia_loopback_ports") int32_t vmia_loopback_ports(uint16_t *out, uint32_t cap) {
+    if (!out || !cap || !worker.instance.instance.loopback) return 0;
+    KernelLoopbackName cursor = {0}, next = {0};
+    uint32_t count = 0;
+    while (worker.instance.instance.loopback(&worker.instance.instance, KERNEL_LOOPBACK_NEXT, &cursor, &next) == 0) {
+        cursor.id = next.id;
+        if (next.protocol != KERNEL_LOOPBACK_TCP || !(next.flags & KERNEL_LOOPBACK_LISTENING) || !next.endpoint)
+            continue;
+        uint16_t port = next.guest.port;
+        if (!port) continue;
+        int dup = 0;
+        for (uint32_t i = 0; i < count; ++i) {
+            if (out[i] == port) { dup = 1; break; }
+        }
+        if (!dup && count < cap) out[count++] = port;
+    }
+    return (int32_t)count;
+}
+
 WASM_EXPORT("vmia_loopback_connect") int64_t vmia_loopback_connect(uint32_t port) {
     if (!port || port > 65535u || !worker.instance.instance.loopback) return -LINUX_EINVAL;
     KernelNetSockaddr dst = {.address = kernel_net_ipv4((const uint8_t[4]){127, 0, 0, 1}), .port = (uint16_t)port};
     KernelLoopbackName target = {0}, query = {.protocol = KERNEL_LOOPBACK_TCP, .guest = dst};
     int64_t err = worker.instance.instance.loopback(&worker.instance.instance, KERNEL_LOOPBACK_CONNECT, &query, &target);
-    if (err < 0 || !target.endpoint) return err < 0 ? err : -LINUX_ECONNREFUSED;
+    if (err < 0 || !target.endpoint) {
+        // Fallback to IPv6 loopback [::1]:port for IPv6-only listeners
+        static const uint8_t lo6[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+        KernelNetSockaddr dst6 = {.port = (uint16_t)port};
+        memcpy(dst6.address.bytes, lo6, 16);
+        KernelLoopbackName query6 = {.protocol = KERNEL_LOOPBACK_TCP, .guest = dst6};
+        memset(&target, 0, sizeof(target));
+        int64_t err6 = worker.instance.instance.loopback(&worker.instance.instance, KERNEL_LOOPBACK_CONNECT, &query6, &target);
+        if (err6 < 0 || !target.endpoint) return err < 0 ? err : -LINUX_ECONNREFUSED;
+        dst = dst6;
+    }
     uint32_t ref = 0;
     int open_err = kernel_inet_local_open(&worker.instance.unix_sockets, NULL, &ref);
     if (open_err < 0) return open_err;
@@ -4083,8 +4215,14 @@ static const char *mount_file_systems(WasmProcess *self) {
         worker.image.hash_pack = wasm_image_sha256;
     } else {
         KernelImageSource src;
-        kernel_image_block_cache_init(&worker.image_cache, (uint64_t)image->size, 1024u * 1024u,
+        // When backed by native local hostfs/VmiaLocalServer (127.0.0.1 iOS Clean Page Cache),
+        // use 64 KiB blocks with a 1 MiB LRU cap (99.4% smaller than 176 MiB, zero thrashing).
+        size_t blk_sz = wasm_hostfs_is_available() ? (64u * 1024u) : (1024u * 1024u);
+        kernel_image_block_cache_init(&worker.image_cache, (uint64_t)image->size, blk_sz,
                                       wasm_image_range_read_cb, NULL, &src);
+        if (wasm_hostfs_is_available()) {
+            kernel_image_block_cache_set_limit(&worker.image_cache, 1024u * 1024u);
+        }
         worker.image_lazy = 1;
         if (kernel_imagefs_open(&worker.image, &src)) return "the lazy image is not an ELFROOT pack";
     }
@@ -4099,9 +4237,33 @@ static const char *mount_file_systems(WasmProcess *self) {
         .vulkan_icd_bytes = vmia_guest_vulkan_icd_so,
         .vulkan_icd_size = vmia_guest_vulkan_icd_so_size,
     };
+    KernelMountPlanDir hostfs_dirs[2];
+    size_t hostfs_dir_count = 0;
+    if (wasm_hostfs_is_available()) {
+        wasm_hostfs_init(&worker.hostfs);
+        hostfs_dirs[hostfs_dir_count++] = (KernelMountPlanDir){
+            .path = "/workspace",
+            .layer = {&wasm_hostfs_ops, &worker.hostfs, {0}},
+            .flags = 0,
+        };
+    }
+    int use_host_upper = (worker.spec->upper && worker.spec->upper[0] && wasm_hostfs_is_available());
+    if (use_host_upper) {
+        wasm_hostfs_init_prefix(&worker.upper_hostfs, "__upper__");
+        if (kernel_tmpfs_init(&worker.run_tmpfs) == 0) {
+            hostfs_dirs[hostfs_dir_count++] = (KernelMountPlanDir){
+                .path = "/run",
+                .layer = {&kernel_tmpfs_ops, &worker.run_tmpfs, {0, 0}},
+                .flags = 0,
+            };
+        }
+    }
     const KernelMountPlan plan = {
         .root = {kernel_indexfs_ops_of(&worker.image.index), &worker.image.index, kernel_imagefs_root(&worker.image)},
-        .upper = KERNEL_MOUNT_UPPER_TMPFS,
+        .upper = use_host_upper ? KERNEL_MOUNT_UPPER_DIR : KERNEL_MOUNT_UPPER_TMPFS,
+        .upper_dir = use_host_upper ? (KernelFsLayer){&wasm_hostfs_ops, &worker.upper_hostfs, {0}} : (KernelFsLayer){0},
+        .dirs = hostfs_dir_count ? hostfs_dirs : NULL,
+        .dir_count = hostfs_dir_count,
         .gpu_driver = worker.instance.instance.gpu ? &gpu_blobs : NULL,
     };
     const KernelMountProcess process = {GUEST_X86_64, &self->space.memory, &self->files, process_id, parent_process_id};
@@ -5011,9 +5173,9 @@ int vmia_mt_worker_step(uint32_t worker_id) {
         int64_t deadline = -1;
         int ran = kernel_sched_step_worker(&worker.sched, worker_id, &deadline);
         if (ran < 0) return 1;
-        if (ran == 0) return 2;
+        if (ran == 0) return atomic_exchange_explicit(&worker.mt_wake_w0, 0, memory_order_acq_rel) ? 6 : 2;
     }
-    return 0;
+    return atomic_exchange_explicit(&worker.mt_wake_w0, 0, memory_order_acq_rel) ? 4 : 0;
 #else
     (void)worker_id;
     return 1;

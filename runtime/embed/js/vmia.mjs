@@ -292,7 +292,8 @@ export class Vmia {
       }
     }
     if (needsSharedMem) {
-      vmia.#memory = new WebAssembly.Memory({initial: 256, maximum: 65535, shared: true});
+      const maxPages = Math.max(256, Math.min(65535, output.maxMemoryPages ?? 65535));
+      vmia.#memory = new WebAssembly.Memory({initial: 256, maximum: maxPages, shared: true});
     }
     const getMemory = () => vmia.#memory ?? vmia.#exports.memory;
     // The blocks' table: slot 0 is no block (arch/ir/wasm.h, IrWasmJump).
@@ -351,6 +352,7 @@ export class Vmia {
   #exports;
   #memory = null; // SharedArrayBuffer-backed WebAssembly.Memory for vmia-mt.wasm
   #workers = [];  // M:N helper workers (Node worker_threads or browser Web Workers)
+  #mtWakeWord = null; // Int32Array on a tiny SharedArrayBuffer for sub-ms Atomics.notify wakeups
   #workerAotAcks = new Map(); // module number -> {remaining, resolve}
   #output;
   #table; // the blocks of the modules made ahead of time
@@ -371,6 +373,7 @@ export class Vmia {
   #asyncSnapshot = null; // cooperative async range cache for pages without COOP/COEP / SharedArrayBuffer
   #capture = null; // keep the guest between slices while Web Crypto prepares a snapshot
   #snapshotError = ''; // why the last snapshot() gave null (snapshotError)
+  #activeSteps = 0; // count of runnable CPU slices (next === 0n), for host idle/active detection
   #packs = new Map(); // name -> registered Wasm address and length, never the caller's mutable buffer
   #imageRead = null;    // (offset: bigint, length: number, dst: Uint8Array) => number (0 or -errno)
   #nativeWasm = new Map(); // proc -> { rawBytes, mod, instance, memory, actionPtr, childPtr, asyncGlobal, asyncBase, dynamicAsyncBase, mappedBytes, instrumented, stats, pendingFork, parked, parkedCall, snapCaptured }
@@ -378,24 +381,72 @@ export class Vmia {
   #nativeSnapReq = null;   // { exit: boolean, resolve: fn }
   #nativeSnapRestore = null; // { rawBytes, asyncBase, memBytes, pages: [{idx, data}] }
 
-  #nativeWasmMakeInstance(proc, mod, dynamicAsyncBase, initialAsyncBase = 0) {
+  static #parseSharedMemoryImport(buf) {
+    if (!buf || buf.length < 8 || buf[0] !== 0 || buf[1] !== 0x61 || buf[2] !== 0x73 || buf[3] !== 0x6d) return null;
+    const uleb = (p) => {
+      let v = 0, s = 0;
+      while (p < buf.length) { const b = buf[p++]; v |= (b & 0x7f) << s; if (!(b & 0x80)) return [v >>> 0, p]; s += 7; }
+      return [v >>> 0, p];
+    };
+    const str = (p) => { const [n, q] = uleb(p); return [new TextDecoder().decode(buf.subarray(q, q + n)), q + n]; };
+    let pos = 8;
+    while (pos < buf.length) {
+      const id = buf[pos++];
+      let sz; [sz, pos] = uleb(pos);
+      const end = Math.min(pos + sz, buf.length);
+      if (id === 2) {
+        let cnt, p = pos; [cnt, p] = uleb(p);
+        for (let i = 0; i < cnt && p < end; ++i) {
+          let mod, name; [mod, p] = str(p); [name, p] = str(p);
+          const kind = buf[p++];
+          if (kind === 0) { [, p] = uleb(p); }
+          else if (kind === 1) { p++; const fl = buf[p++]; [, p] = uleb(p); if (fl & 1) [, p] = uleb(p); }
+          else if (kind === 2) {
+            const fl = buf[p++];
+            let initial; [initial, p] = uleb(p);
+            let maximum = initial;
+            if (fl & 1) [maximum, p] = uleb(p);
+            if (fl & 2) return {module: mod, name, initial, maximum: Math.max(maximum, initial + 16)};
+          }
+          else if (kind === 3) { p += 2; }
+          else if (kind === 4) { p++; [, p] = uleb(p); }
+        }
+        return null;
+      }
+      pos = end;
+    }
+    return null;
+  }
+
+  #nativeWasmMakeInstance(proc, mod, dynamicAsyncBase, initialAsyncBase = 0, sharedMem = null, sharedMemSpec = null) {
     const asyncGlobal = dynamicAsyncBase
       ? new WebAssembly.Global({value: 'i32', mutable: true}, initialAsyncBase)
       : null;
     const vmiaImports = {
       syscall: (nr, a0, a1, a2, a3, a4, a5) =>
         this.#nativeWasmSyscall(proc, nr, a0, a1, a2, a3, a4, a5),
+      syscall_noblock: (nr, a0, a1, a2, a3, a4, a5) =>
+        this.#nativeWasmSyscall(proc, nr, a0, a1, a2, a3, a4, a5, true),
     };
     if (asyncGlobal) vmiaImports.__async_base = asyncGlobal;
-    const instance = new WebAssembly.Instance(mod, {vmia: vmiaImports});
+    const imports = {vmia: vmiaImports};
+    if (sharedMem && sharedMemSpec) {
+      imports[sharedMemSpec.module] = {[sharedMemSpec.name]: sharedMem};
+    }
+    const instance = new WebAssembly.Instance(mod, imports);
     return {instance, asyncGlobal};
   }
 
   #nativeWasmSyncMapped(proc, entry) {
     const curBytes = entry.memory.buffer.byteLength >>> 0;
     if (curBytes > entry.mappedBytes) {
-      for (let c = entry.mappedBytes >>> 16; c < (curBytes >>> 16); c++) {
-        this.#exports.vmia_native_wasm_chunk(proc, c);
+      if (this.#exports.vmia_native_wasm_map) {
+        // Demand-paged virtual mapping: 0 physical shadow bytes allocated until a syscall touches a chunk.
+        this.#exports.vmia_native_wasm_map(proc, curBytes);
+      } else {
+        for (let c = entry.mappedBytes >>> 16; c < (curBytes >>> 16); c++) {
+          this.#exports.vmia_native_wasm_chunk(proc, c);
+        }
       }
       entry.mappedBytes = curBytes;
     }
@@ -772,11 +823,20 @@ export class Vmia {
       const rawBytes = this.#bytes().slice(ptr, ptr + size);
       const preMeta = readVmiaMeta(rawBytes);
       const isPreInstrumented = !!(preMeta && (preMeta.flags & VMIA_META_PRE_INSTRUMENTED));
-      const fpBytes = isPreInstrumented ? rawBytes : emulateFpCasts(rawBytes);
+      const fpBytes = (isPreInstrumented || this.#output.fpCastEmu === false)
+        ? rawBytes
+        : emulateFpCasts(rawBytes, {
+            skipFloatSigs: this.#output.fpCastSkipFloat !== false,
+          });
       const fpCastEmu = isPreInstrumented
         ? !!(preMeta.flags & VMIA_META_HAS_FPCAST_EMU)
         : (fpBytes !== rawBytes);
-      const res = instrumentNativeWasm(fpBytes, {extended: true});
+      const sharedSpec = Vmia.#parseSharedMemoryImport(rawBytes);
+      const isShared = !!(sharedSpec && typeof SharedArrayBuffer !== 'undefined');
+      const res = instrumentNativeWasm(fpBytes, {
+        extended: true,
+        loopFuel: isShared ? false : this.#output.loopFuel,
+      });
       this.#output.nativeWasmStats?.(res.stats, rawBytes.length, res.bytes.length);
       const mod = new WebAssembly.Module(res.bytes);
       const dylinkInfo = parseDylinkSection(mod);
@@ -820,14 +880,36 @@ export class Vmia {
         });
         dylink.isPicMain = true;
       } else {
-        const made = this.#nativeWasmMakeInstance(proc, mod, res.dynamicAsyncBase, 0);
+        let sharedMem = null;
+        if (isShared) {
+          sharedMem = new WebAssembly.Memory({
+            initial: sharedSpec.initial,
+            maximum: sharedSpec.maximum,
+            shared: true,
+          });
+        }
+        const made = this.#nativeWasmMakeInstance(proc, mod, res.dynamicAsyncBase, 0, sharedMem, sharedSpec);
         inst = made.instance;
         asyncGlobal = made.asyncGlobal;
-        mem = inst.exports.memory;
+        mem = sharedMem || inst.exports.memory;
         if (!mem) {
           this.#exports.vmia_free(actionPtr);
           this.#exports.vmia_free(childPtr);
           return 0;
+        }
+        if (isShared && this.#workers.length > 0) {
+          this.#exports.vmia_native_wasm_set_shared?.(proc, 1);
+          for (const w of this.#workers) {
+            w.postMessage({
+              type: 'native_wasm_load',
+              proc,
+              mod,
+              memory: sharedMem,
+              sharedSpec,
+              dynamicAsyncBase: res.dynamicAsyncBase,
+              instrumented: res.instrumented,
+            });
+          }
         }
         const table = inst.exports.__indirect_function_table instanceof WebAssembly.Table
           ? inst.exports.__indirect_function_table
@@ -907,7 +989,7 @@ export class Vmia {
         rawBytes, mod, instance: inst, memory: mem, actionPtr, childPtr,
         asyncGlobal, asyncBase, dynamicAsyncBase: res.dynamicAsyncBase,
         mappedBytes: mem.buffer.byteLength >>> 0,
-        instrumented: res.instrumented, fpCastEmu, stats: res.stats,
+        instrumented: res.instrumented, fpCastEmu, stats: res.stats, isShared,
         pendingFork: null, parked: false, parkedCall: null, snapCaptured: false, yielded: false,
         dylink, dylinkInfo, isPicMain, pendingDylinkInit, dlScratchBase: 0,
         mainThread, threads: new Map(), curTid: 0,
@@ -1429,7 +1511,7 @@ export class Vmia {
     }
   }
 
-  #nativeWasmSyscall(proc, nr, a0, a1, a2, a3, a4, a5) {
+  #nativeWasmSyscall(proc, nr, a0, a1, a2, a3, a4, a5, noblock = false) {
     const entry = this.#nativeWasm.get(proc);
     if (!entry) return -38n; // -ENOSYS
     // If guest called memory.grow (e.g. malloc), extend VMIA WasmSpace mapping before core/ accesses it!
@@ -1474,7 +1556,9 @@ export class Vmia {
         const newTls = Number(b5) >>> 0;
         const dv = new DataView(entry.memory.buffer);
         const ctid = tAsyncBase + 24 <= dv.byteLength ? dv.getUint32(tAsyncBase + 20, true) : 0;
-        const newTid = this.#exports.vmia_native_wasm_spawn_thread(proc, ctid);
+        const newTid = (entry.isShared && this.#exports.vmia_native_wasm_spawn_thread_mt)
+          ? this.#exports.vmia_native_wasm_spawn_thread_mt(proc, ctid, fnPtr, argPtr, stackTop, newTls, tAsyncBase)
+          : this.#exports.vmia_native_wasm_spawn_thread(proc, ctid);
         if (newTid < 0) return BigInt(newTid);
         const tidU32 = newTid >>> 0;
         entry.threads.set(tidU32, {
@@ -1614,7 +1698,7 @@ export class Vmia {
       this.#nativeWasmSyncAll(proc, entry.memory, false);
     }
     this.#nativeWasmDeliverSignals(proc, entry, cur);
-    if (this.#nativeSnapReq && entry.instrumented && !entry.sigDepth && !cur.parked && !entry.pendingFork) {
+    if (!noblock && this.#nativeSnapReq && entry.instrumented && !entry.sigDepth && !cur.parked && !entry.pendingFork) {
       // Freeze guest at this syscall boundary: unwind call stack into linear memory and save ret!
       entry.snapCaptured = true;
       const dv = new DataView(entry.memory.buffer);
@@ -1623,7 +1707,7 @@ export class Vmia {
       dv.setBigInt64(cur.asyncBase + 8, ret, true); // resume_ret
       return 0n;
     }
-    if (action === 4 && entry.instrumented && !entry.sigDepth && !cur.parked && !entry.pendingFork) {
+    if (!noblock && action === 4 && entry.instrumented && !entry.sigDepth && !cur.parked && !entry.pendingFork) {
       // The slice is over (sched_yield, or its time): unwind to the scheduler, and return `ret`
       // when it runs again. A guest that cannot unwind runs on, as it would have.
       cur.yielded = true;
@@ -1634,7 +1718,7 @@ export class Vmia {
       dv.setBigInt64(cur.asyncBase + 8, ret, true); // resume_ret
       return 0n;
     }
-    if (entry.threads.size > 1 && entry.instrumented && !entry.sigDepth && !cur.parked && !entry.pendingFork) {
+    if (!noblock && entry.threads.size > 1 && entry.instrumented && !entry.sigDepth && !cur.parked && !entry.pendingFork) {
       cur._sliceSc = (cur._sliceSc || 0) + 1;
       if ((cur._sliceSc & 63) === 0 && (cur._sliceSc >= 512 || performance.now() - cur._sliceStart >= 10)) {
         // Preemptively yield after 10ms or 512 syscalls so spin-wait loops (e.g. clock_gettime) never starve other WasmThreads.
@@ -1959,6 +2043,9 @@ export class Vmia {
   #nativeWasmDrop(proc) {
     const entry = this.#nativeWasm.get(proc);
     if (!entry) return;
+    if (entry.isShared && this.#workers.length > 0) {
+      for (const w of this.#workers) w.postMessage({type: 'native_wasm_drop', proc});
+    }
     if (entry.actionPtr) { this.#exports.vmia_free(entry.actionPtr); entry.actionPtr = 0; }
     if (entry.childPtr) { this.#exports.vmia_free(entry.childPtr); entry.childPtr = 0; }
     if (entry.sigBufPtr) { this.#exports.vmia_free(entry.sigBufPtr); entry.sigBufPtr = 0; }
@@ -2095,11 +2182,16 @@ export class Vmia {
       }
       this.#poke();
     };
+    const hostfsConfig = this.#output.hostfs?.baseUrl
+      ? {baseUrl: this.#output.hostfs.baseUrl, token: this.#output.hostfs.token ?? ''}
+      : null;
+    this.#mtWakeWord = typeof SharedArrayBuffer === 'function' ? new Int32Array(new SharedArrayBuffer(16)) : null;
+    const wakeBuffer = this.#mtWakeWord?.buffer ?? null;
     for (let id = 1; id < count; ++id) {
       const stackBase = this.#exports.vmia_mt_alloc(stackSize);
       const stackTop = (stackBase + stackSize) & ~15;
       const tlsBase = this.#exports.vmia_mt_alloc(tlsSize);
-      const payload = {module: compiled, memory: this.#memory, workerId: id, stackTop, tlsBase};
+      const payload = {module: compiled, memory: this.#memory, workerId: id, stackTop, tlsBase, hostfsConfig, wakeBuffer};
       if (isNode) {
         const w = new NodeWorker(workerUrl, {workerData: payload, execArgv: []});
         w.on('message', onWorkerMsg);
@@ -2526,6 +2618,11 @@ export class Vmia {
   // Why the last snapshot() returned null: core's reason, or '' after one that was taken.
   get snapshotError() {
     return this.#snapshotError;
+  }
+
+  // Monotonic count of runnable CPU slices (increments when a guest thread uses a slice without parking).
+  get activeSteps() {
+    return this.#activeSteps;
   }
 
   #takeSnapshotError() {
@@ -3209,9 +3306,16 @@ export class Vmia {
       display_move: (id, x, y) => to('move', id, x, y),
       display_request: (id, what, argument) => to('request', id, requests[what] ?? '', argument),
       display_clipboard: (at, length) => to('clipboard', text(at, length)),
-      display_present: (id, pixels, width, height, stride, scale, alpha) =>
-        to('present', id, new Uint8Array((this.#memory ?? this.#exports.memory).buffer, pixels >>> 0, stride * (height - 1) + width * 4),
-           {width, height, stride, scale, alpha: alpha !== 0}),
+      display_ime_cursor: (id, x, y, w, h) => to('imeCursor', id, {x, y, width: w, height: h}),
+      display_cursor_shape: (id, shape) => to('cursorShape', id, shape >>> 0),
+      display_pointer_lock: (id, locked) => to('pointerLock', id, locked !== 0),
+      display_policy: (id, minW, minH, maxW, maxH) => to('policy', id, {minWidth: minW, minHeight: minH, maxWidth: maxW, maxHeight: maxH}),
+      display_present: (id, pixels, width, height, stride, scale, alpha, dx = 0, dy = 0, dw = width, dh = height) => {
+        const partial = dw > 0 && dh > 0 && (dx > 0 || dy > 0 || dw < width || dh < height);
+        return to('present', id,
+          new Uint8Array((this.#memory ?? this.#exports.memory).buffer, pixels >>> 0, stride * (height - 1) + width * 4),
+          {width, height, stride, scale, alpha: alpha !== 0, damage: partial ? {x: dx, y: dy, width: dw, height: dh} : null});
+      },
       display_present_gpu: (id, resource, width, height, scale, alpha) =>
         to('presentGpu', id, resource, {width, height, scale, alpha: alpha !== 0}),
       audio_open: (rate, channels, bits) => this.#output.audio?.open?.(rate, channels, bits) ?? -1,
@@ -3231,8 +3335,15 @@ export class Vmia {
   }
   screen(width, height, scale = 1) { this.#exports.vmia_display_screen(width, height, scale); }
   pointer(id, x, y) { this.#display('motion', id, x, y); }
+  relativePointer(id, dx, dy) { this.#display('relative', id, dx, dy); }
   button(id, code, pressed) { this.#display('button', id, code, pressed ? 1 : 0); }
   axis(id, axis, value) { this.#display('axis', id, axis, value); }
+  scrollPrecise(id, dx, dy, phase = 0, momentum = 0, precise = true) {
+    this.#display('scroll_precise', id, dx, dy, phase, momentum, precise ? 1 : 0);
+  }
+  gesture(id, kind, value, mask = 0, phase = 2) {
+    this.#display('gesture', id, kind, value, mask, phase);
+  }
   leave(id) { this.#display('leave', id); }
   key(id, code, pressed, modifiers = 0, locked = 0) { this.#display('key', id, code, pressed ? 1 : 0, modifiers, locked); }
   focus(id, focused) { this.#display('focus', id, focused ? 1 : 0); }
@@ -3243,6 +3354,14 @@ export class Vmia {
   clipboard(text) {
     const bytes = new TextEncoder().encode(text);
     this.#display('clipboard', this.#copyIn(bytes), bytes.length);
+  }
+  imePreedit(id, text, cursorBegin = 0, cursorEnd = 0) {
+    const bytes = new TextEncoder().encode(text);
+    this.#display('ime_preedit', id, this.#copyIn(bytes), bytes.length, cursorBegin, cursorEnd);
+  }
+  imeCommit(id, text) {
+    const bytes = new TextEncoder().encode(text);
+    this.#display('ime_commit', id, this.#copyIn(bytes), bytes.length);
   }
 
   // Standard input for the guest; taken as the guest reads it.
@@ -3293,6 +3412,71 @@ export class Vmia {
       this.#exports.vmia_free(bufPtr);
       this.#exports.vmia_free(namePtr);
     }
+  }
+
+  // Lists all currently listening TCP ports on the guest's loopback network.
+  localPorts() {
+    if (!this.#exports?.vmia_loopback_ports) return [];
+    const cap = 64;
+    const ptr = this.#exports.vmia_alloc(cap * 2);
+    if (!ptr) return [];
+    try {
+      const n = this.#exports.vmia_loopback_ports(ptr, cap) | 0;
+      if (n <= 0) return [];
+      const view = new DataView(this.#bytes().buffer, ptr >>> 0, n * 2);
+      const out = [];
+      for (let i = 0; i < n; ++i) out.push(view.getUint16(i * 2, true));
+      out.sort((a, b) => a - b);
+      return out;
+    } finally {
+      this.#exports.vmia_free(ptr);
+    }
+  }
+
+  // Opens a full-duplex non-blocking stream to a guest loopback TCP listener (127.0.0.1:<port> or [::1]:<port>).
+  // Returns { ref, send(bytes), recv(maxBytes), close() } or throws on connect error.
+  dialLocal(port) {
+    if (!this.#exports?.vmia_loopback_connect) throw new Error('vmia_loopback_connect not exported');
+    const ref = Number(this.#exports.vmia_loopback_connect(port >>> 0));
+    if (ref <= 0) throw new Error(`dialLocal(${port}) failed: ${ref}`);
+    this.#poke();
+    let closed = false;
+    const bufCap = 65536;
+    const ioPtr = this.#exports.vmia_alloc(bufCap);
+    const exports = this.#exports;
+    const poke = () => this.#poke();
+    const bytes = () => this.#bytes();
+    return {
+      ref,
+      send(chunk) {
+        if (closed || !ioPtr) return -32; // -EPIPE
+        if (!chunk || !chunk.length) return 0;
+        const take = Math.min(chunk.length, bufCap);
+        bytes().set(chunk.subarray(0, take), ioPtr >>> 0);
+        const n = Number(exports.vmia_loopback_send(ref >>> 0, ioPtr, take));
+        if (n > 0) poke();
+        return n;
+      },
+      recv(maxBytes = 32768) {
+        if (closed || !ioPtr) return 0;
+        const cap = Math.min(maxBytes, bufCap);
+        const n = Number(exports.vmia_loopback_recv(ref >>> 0, ioPtr, cap));
+        if (n > 0) {
+          const copy = new Uint8Array(n);
+          copy.set(bytes().subarray(ioPtr >>> 0, (ioPtr >>> 0) + n));
+          return copy;
+        }
+        if (n === -11) return null; // EAGAIN
+        return n; // 0 = EOF, <0 = errno
+      },
+      close() {
+        if (closed) return;
+        closed = true;
+        exports.vmia_loopback_close(ref >>> 0);
+        if (ioPtr) exports.vmia_free(ioPtr);
+        poke();
+      },
+    };
   }
 
   // Send an HTTP/1.1 request to a guest loopback listener (127.0.0.1:<port>) inside the instance.
@@ -3457,6 +3641,10 @@ export class Vmia {
   }
 
   #poke() {
+    if (this.#mtWakeWord) {
+      Atomics.add(this.#mtWakeWord, 0, 1);
+      Atomics.notify(this.#mtWakeWord, 0);
+    }
     const wake = this.#wake;
     this.#wake = null;
     wake?.();
@@ -3559,6 +3747,7 @@ export class Vmia {
         }
         if (options.onStep?.()) return 0;
         if (next === 0n) {
+          this.#activeSteps++;
           await nextTurn();
           continue;
         }
@@ -3763,6 +3952,7 @@ export class AotTier2Scheduler {
 
 
 // Synchronous hostfs imports for VmiaSandboxKit (/workspace & native /tmp offload).
+// Defaults to disabled (hostfs_available -> 0) when the embedder does not pass `options.hostfs`.
 function hostfsImports(hostfs, getMem) {
   if (!hostfs) {
     return {
@@ -3775,6 +3965,10 @@ function hostfsImports(hostfs, getMem) {
       hostfs_unlink: () => -1,
       hostfs_mkdir: () => -1,
       hostfs_readdir: () => -1,
+      hostfs_symlink: () => -1,
+      hostfs_readlink: () => -1,
+      hostfs_rename: () => -1,
+      hostfs_chmod: () => -1,
     };
   }
   const dec = new TextDecoder();
@@ -3782,7 +3976,7 @@ function hostfsImports(hostfs, getMem) {
   const readStr = (ptr, len) => {
     const p = ptr >>> 0, n = len >>> 0;
     if (!n) return '';
-    return dec.decode(new Uint8Array(getMem().buffer, p, n));
+    return dec.decode(new Uint8Array(getMem().buffer, p, n).slice());
   };
   return {
     hostfs_available: () => 1,
@@ -3791,7 +3985,11 @@ function hostfsImports(hostfs, getMem) {
       if (!info) return -1;
       const dv = new DataView(getMem().buffer);
       if (sizeOut) dv.setBigUint64(sizeOut >>> 0, BigInt(info.size || 0), true);
-      if (isDirOut) dv.setInt32(isDirOut >>> 0, info.isDir ? 1 : 0, true);
+      if (isDirOut) {
+        const kind = info.isSymlink ? 2 : (info.isDir ? 1 : 0);
+        const mode = (info.mode ? (info.mode & 0o7777) : 0);
+        dv.setInt32(isDirOut >>> 0, kind | (mode << 8), true);
+      }
       if (mtimeOut) dv.setBigInt64(mtimeOut >>> 0, BigInt(info.mtime || 0), true);
       return 0;
     },
@@ -3826,5 +4024,20 @@ function hostfsImports(hostfs, getMem) {
       }
       return pos;
     },
+    hostfs_symlink: (tPtr, tLen, pPtr, pLen) =>
+      hostfs.symlink ? hostfs.symlink(readStr(tPtr, tLen), readStr(pPtr, pLen)) : -1,
+    hostfs_readlink: (pPtr, pLen, outPtr, cap) => {
+      if (!hostfs.readlink) return -1;
+      const target = hostfs.readlink(readStr(pPtr, pLen));
+      if (target == null) return -1;
+      const tb = enc.encode(String(target));
+      const n = Math.min(tb.length, cap >>> 0);
+      if (n > 0) new Uint8Array(getMem().buffer, outPtr >>> 0, n).set(tb.subarray(0, n));
+      return n;
+    },
+    hostfs_rename: (fPtr, fLen, tPtr, tLen) =>
+      hostfs.rename ? hostfs.rename(readStr(fPtr, fLen), readStr(tPtr, tLen)) : -1,
+    hostfs_chmod: (pPtr, pLen, mode) =>
+      hostfs.chmod ? hostfs.chmod(readStr(pPtr, pLen), mode >>> 0) : 0,
   };
 }

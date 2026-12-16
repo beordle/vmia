@@ -22,7 +22,7 @@ const nextTurn = typeof setImmediate === 'function'
   ? () => new Promise(resolve => setImmediate(resolve))
   : () => new Promise(resolve => setTimeout(resolve, 0));
 
-function makeSyncRangeReader(url, totalSize, blockBytes = 1048576, maxBlocks = 128) {
+function makeSyncRangeReader(url, totalSize, blockBytes = 65536, maxBlocks = 256) {
   const cache = new Map();
   const fetchBlock = (idx) => {
     if (cache.has(idx)) {
@@ -64,7 +64,127 @@ function makeSyncRangeReader(url, totalSize, blockBytes = 1048576, maxBlocks = 1
   };
 }
 
-function makeStubs(compiled, memory, aotCall, getImageRead) {
+function makeSyncHostFS(config, memory) {
+  if (!config || !config.baseUrl || typeof XMLHttpRequest === 'undefined') {
+    return {
+      hostfs_available: () => 0,
+      hostfs_stat: () => -1,
+      hostfs_open: () => -1,
+      hostfs_pread: () => -1,
+      hostfs_pwrite: () => -1,
+      hostfs_ftruncate: () => -1,
+      hostfs_unlink: () => -1,
+      hostfs_mkdir: () => -1,
+      hostfs_readdir: () => -1,
+      hostfs_symlink: () => -1,
+      hostfs_readlink: () => -1,
+      hostfs_rename: () => -1,
+      hostfs_chmod: () => -1,
+    };
+  }
+  const baseUrl = String(config.baseUrl).replace(/\/+$/, '');
+  const token = config.token ? String(config.token) : '';
+  const dec = new TextDecoder();
+  const enc = new TextEncoder();
+  const readStr = (ptr, len) => {
+    const p = ptr >>> 0, n = len >>> 0;
+    if (!n) return '';
+    // Copy out of SharedArrayBuffer before TextDecoder.decode (V8/JSC reject shared views).
+    return dec.decode(new Uint8Array(memory.buffer, p, n).slice());
+  };
+  const syncReq = (op, queryObj, bodyBytes) => {
+    const params = token ? {token, ...queryObj} : queryObj;
+    const qs = new URLSearchParams(params).toString();
+    const xhr = new XMLHttpRequest();
+    xhr.open(bodyBytes ? 'POST' : 'GET', `${baseUrl}/${op}?${qs}`, false);
+    if (op === 'pread') xhr.responseType = 'arraybuffer';
+    xhr.send(bodyBytes || null);
+    return xhr;
+  };
+  return {
+    hostfs_available: () => 1,
+    hostfs_stat: (pathPtr, pathLen, sizeOut, isDirOut, mtimeOut) => {
+      const x = syncReq('fstat', {path: readStr(pathPtr, pathLen)});
+      if (x.status !== 200) return -1;
+      const info = JSON.parse(x.responseText);
+      const dv = new DataView(memory.buffer);
+      if (sizeOut) dv.setBigUint64(sizeOut >>> 0, BigInt(info.size || 0), true);
+      if (isDirOut) {
+        const kind = info.isSymlink ? 2 : (info.isDir ? 1 : 0);
+        const mode = info.mode ? (info.mode & 0o7777) : 0;
+        dv.setInt32(isDirOut >>> 0, kind | (mode << 8), true);
+      }
+      if (mtimeOut) dv.setBigInt64(mtimeOut >>> 0, BigInt(info.mtime || 0), true);
+      return 0;
+    },
+    hostfs_open: (pathPtr, pathLen, create, truncate) =>
+      syncReq('open', {
+        path: readStr(pathPtr, pathLen),
+        create: create ? '1' : '0',
+        truncate: truncate ? '1' : '0',
+      }).status === 200 ? 0 : -1,
+    hostfs_pread: (pathPtr, pathLen, offset, dstPtr, len) => {
+      const x = syncReq('pread', {
+        path: readStr(pathPtr, pathLen),
+        offset: String(Number(offset)),
+        length: String(len >>> 0),
+      });
+      if (x.status !== 200) return -1;
+      const src = new Uint8Array(x.response);
+      const n = Math.min(src.byteLength, len >>> 0);
+      if (n > 0) new Uint8Array(memory.buffer, dstPtr >>> 0, n).set(src.subarray(0, n));
+      return n;
+    },
+    hostfs_pwrite: (pathPtr, pathLen, offset, srcPtr, len) => {
+      const n = len >>> 0;
+      const slice = new Uint8Array(memory.buffer, srcPtr >>> 0, n).slice();
+      const x = syncReq('pwrite', {
+        path: readStr(pathPtr, pathLen),
+        offset: String(Number(offset)),
+      }, slice);
+      return x.status === 200 ? n : -1;
+    },
+    hostfs_ftruncate: (pathPtr, pathLen, size) =>
+      syncReq('ftruncate', {path: readStr(pathPtr, pathLen), size: String(Number(size))}).status === 200 ? 0 : -1,
+    hostfs_unlink: (pathPtr, pathLen) =>
+      syncReq('unlink', {path: readStr(pathPtr, pathLen)}).status === 200 ? 0 : -1,
+    hostfs_mkdir: (pathPtr, pathLen) =>
+      syncReq('mkdir', {path: readStr(pathPtr, pathLen)}).status === 200 ? 0 : -1,
+    hostfs_readdir: (pathPtr, pathLen, dstPtr, cap) => {
+      const x = syncReq('readdir', {path: readStr(pathPtr, pathLen)});
+      if (x.status !== 200) return -1;
+      const entries = (JSON.parse(x.responseText).entries) || [];
+      const out = new Uint8Array(memory.buffer, dstPtr >>> 0, cap >>> 0);
+      let pos = 0;
+      for (const e of entries) {
+        const nb = enc.encode(String(e.name || ''));
+        if (pos + nb.length + 2 > out.length) break;
+        out.set(nb, pos);
+        pos += nb.length;
+        out[pos++] = 0;
+        out[pos++] = e.isDir ? 1 : 0;
+      }
+      return pos;
+    },
+    hostfs_symlink: (tPtr, tLen, pPtr, pLen) =>
+      syncReq('symlink', {target: readStr(tPtr, tLen), path: readStr(pPtr, pLen)}).status === 200 ? 0 : -1,
+    hostfs_readlink: (pPtr, pLen, outPtr, cap) => {
+      const x = syncReq('readlink', {path: readStr(pPtr, pLen)});
+      if (x.status !== 200) return -1;
+      const target = JSON.parse(x.responseText).target ?? '';
+      const tb = enc.encode(String(target));
+      const n = Math.min(tb.length, cap >>> 0);
+      if (n > 0) new Uint8Array(memory.buffer, outPtr >>> 0, n).set(tb.subarray(0, n));
+      return n;
+    },
+    hostfs_rename: (fPtr, fLen, tPtr, tLen) =>
+      syncReq('rename', {from: readStr(fPtr, fLen), to: readStr(tPtr, tLen)}).status === 200 ? 0 : -1,
+    hostfs_chmod: (pPtr, pLen, mode) =>
+      syncReq('chmod', {path: readStr(pPtr, pLen), mode: String(mode >>> 0)}).status === 200 ? 0 : -1,
+  };
+}
+
+function makeStubs(compiled, memory, aotCall, getImageRead, hostfsConfig, nativeWasmHooks) {
   const bytes = () => new Uint8Array(memory.buffer);
   const view = () => new DataView(memory.buffer);
   const wasi = {
@@ -106,6 +226,9 @@ function makeStubs(compiled, memory, aotCall, getImageRead) {
       const dst = bytes().subarray(dstPtr >>> 0, (dstPtr >>> 0) + (length >>> 0));
       return reader(offset, length >>> 0, dst) | 0;
     },
+    ...makeSyncHostFS(hostfsConfig, memory),
+    native_wasm_run: (proc, tid) => nativeWasmHooks.run(proc >>> 0, tid >>> 0),
+    native_wasm_resume: (proc, tid, ret) => nativeWasmHooks.resume(proc >>> 0, tid >>> 0, ret),
   };
   const gl = {};
   const vk = {};
@@ -118,14 +241,193 @@ function makeStubs(compiled, memory, aotCall, getImageRead) {
   return {env: {memory}, wasi_snapshot_preview1: wasi, vmia, gl, vk};
 }
 
-async function runHelper({module, memory, workerId, stackTop, tlsBase}, postMsg, onMsg) {
+async function runHelper({module, memory, workerId, stackTop, tlsBase, hostfsConfig, wakeBuffer}, postMsg, onMsg) {
+  const wakeWord = wakeBuffer ? new Int32Array(wakeBuffer) : null;
+  const hasWaitAsync = !!(wakeWord && typeof Atomics.waitAsync === 'function');
   let imageRead = null;
   const table = new WebAssembly.Table({element: 'anyfunc', initial: 1});
   // Synchronously, as Vmia.load makes it (vmia.mjs): WebKit may never settle an asynchronous
   // instantiate of bytes made as a worker starts.
   const trampoline = {instance: new WebAssembly.Instance(new WebAssembly.Module(AOT_TRAMPOLINE), {vmia: {table}})};
-  const instance = await WebAssembly.instantiate(module, makeStubs(module, memory, trampoline.instance.exports.call, () => imageRead));
-  const exports = instance.exports;
+  let exports = null;
+  const nativeWasmProcs = new Map();
+  const pendingNativeWasm = [];
+
+  class MtThreadExit { constructor(code) { this.code = code | 0; } }
+
+  const syncGuestRange = (proc, guestMem, addr, len, toHost) => {
+    const a = addr >>> 0, n = len >>> 0;
+    if (!n || !exports?.vmia_native_wasm_chunk) return;
+    const gBuf = new Uint8Array(guestMem.buffer);
+    if (a + n > gBuf.byteLength) return;
+    const hBuf = new Uint8Array(memory.buffer);
+    let pos = a, rem = n;
+    while (rem > 0) {
+      const cIdx = pos >>> 16;
+      const cOff = pos & 0xffff;
+      const take = Math.min(rem, 65536 - cOff);
+      const hPtr = exports.vmia_native_wasm_chunk(proc, cIdx) >>> 0;
+      if (hPtr) {
+        if (toHost) hBuf.set(gBuf.subarray(pos, pos + take), hPtr + cOff);
+        else gBuf.set(hBuf.subarray(hPtr + cOff, hPtr + cOff + take), pos);
+      }
+      pos += take;
+      rem -= take;
+    }
+  };
+
+  const nativeWasmHooks = {
+    run(proc, tid) {
+      drainNativeWasm();
+      const entry = nativeWasmProcs.get(proc);
+      if (!entry) return -2; // KERNEL_SLICE_YIELD until native_wasm_load arrives
+      let cur = entry.threads.get(tid);
+      if (!cur) {
+        if (!exports?.vmia_native_wasm_get_thread_ctx) return 125;
+        if (exports.vmia_native_wasm_get_thread_ctx(proc, tid, entry.ctxPtr) !== 0) return 0;
+        const dv = new DataView(memory.buffer);
+        cur = {
+          tid,
+          fn: dv.getUint32(entry.ctxPtr + 0, true),
+          arg: dv.getUint32(entry.ctxPtr + 4, true),
+          sp: dv.getUint32(entry.ctxPtr + 8, true),
+          tp: dv.getUint32(entry.ctxPtr + 12, true),
+          asyncBase: dv.getUint32(entry.ctxPtr + 16, true),
+          ctid: dv.getUint32(entry.ctxPtr + 20, true),
+          state: 'NEW',
+          parked: false,
+          yielded: false,
+          exited: null,
+        };
+        entry.threads.set(tid, cur);
+      }
+      entry.curThread = cur;
+      const spGlobal = entry.instance.exports.__stack_pointer instanceof WebAssembly.Global
+        ? entry.instance.exports.__stack_pointer : null;
+      const threadEntry = entry.instance.exports.__vmia_thread_entry || null;
+      const setTp = entry.instance.exports.__vmia_set_tp || null;
+      const initTls = entry.instance.exports.__wasm_init_tls || null;
+      if (!threadEntry) return 125;
+      if (entry.asyncGlobal) entry.asyncGlobal.value = cur.asyncBase;
+      if (spGlobal && cur.sp) spGlobal.value = cur.sp;
+      if (cur.state === 'NEW') {
+        cur.state = 'RUNNABLE';
+        if (cur.asyncBase) new DataView(entry.memory.buffer).setInt32(cur.asyncBase, 0, true);
+        if (initTls && cur.tp) initTls(cur.tp);
+      }
+      if (setTp && cur.tp) setTp(cur.tp);
+      try {
+        threadEntry(cur.fn, cur.arg, cur.tp || 0);
+      } catch (e) {
+        if (e instanceof MtThreadExit) cur.exited = e.code & 0xff;
+        else return 125;
+      } finally {
+        if (spGlobal) cur.sp = spGlobal.value;
+      }
+      if (cur.parked) { cur.parked = false; return -1; }
+      if (cur.yielded) { cur.yielded = false; return -2; }
+      const code = cur.exited !== null ? cur.exited : 0;
+      if (cur.ctid && cur.ctid + 4 <= entry.memory.buffer.byteLength) {
+        Atomics.store(new Int32Array(entry.memory.buffer), cur.ctid >>> 2, 0);
+      }
+      entry.threads.delete(tid);
+      return code & 0xff;
+    },
+    resume(proc, tid, retVal) {
+      const entry = nativeWasmProcs.get(proc);
+      const cur = entry?.threads.get(tid);
+      if (!cur || !cur.asyncBase) return;
+      const dv = new DataView(entry.memory.buffer);
+      dv.setInt32(cur.asyncBase, 2, true); // REWINDING
+      dv.setBigInt64(cur.asyncBase + 8, BigInt(retVal), true);
+    },
+  };
+
+  const makeHelperSyscall = (proc, entry) => (nr, a0, a1, a2, a3, a4, a5) => {
+    const cur = entry.curThread;
+    const nrN = Number(nr);
+    const b0 = BigInt(a0 ?? 0), b1 = BigInt(a1 ?? 0), b2 = BigInt(a2 ?? 0);
+    const b3 = BigInt(a3 ?? 0), b4 = BigInt(a4 ?? 0), b5 = BigInt(a5 ?? 0);
+    if (nrN === 93) throw new MtThreadExit(Number(b0) & 0xff); // NR_EXIT
+    if (nrN === 220 && (Number(b0) & 0x00010000) !== 0 && exports.vmia_native_wasm_spawn_thread_mt) {
+      const stackTop = Number(b1) >>> 0, fnPtr = Number(b2) >>> 0, argPtr = Number(b3) >>> 0;
+      const tAsyncBase = Number(b4) >>> 0, newTls = Number(b5) >>> 0;
+      const gdv = new DataView(entry.memory.buffer);
+      const ctid = tAsyncBase + 24 <= gdv.byteLength ? gdv.getUint32(tAsyncBase + 20, true) : 0;
+      return BigInt(exports.vmia_native_wasm_spawn_thread_mt(proc, ctid, fnPtr, argPtr, stackTop, newTls, tAsyncBase));
+    }
+    if (nrN === 64) syncGuestRange(proc, entry.memory, Number(b1), Number(b2), true); // write
+    else if (nrN === 98) syncGuestRange(proc, entry.memory, Number(b0), 4, true);     // futex
+    else if (nrN === 115) syncGuestRange(proc, entry.memory, Number(b0), 16, true);   // clock_nanosleep
+    const ret = exports.vmia_native_wasm_syscall(proc, BigInt(nrN), b0, b1, b2, b3, b4, b5, entry.actionPtr, entry.childPtr);
+    const action = new DataView(memory.buffer).getInt32(entry.actionPtr, true);
+    if (nrN === 63 && ret > 0n) syncGuestRange(proc, entry.memory, Number(b1), Number(ret), false); // read
+    else if (nrN === 113 && ret === 0n) syncGuestRange(proc, entry.memory, Number(b1), 16, false);  // clock_gettime
+    else if (nrN === 278 && ret > 0n) syncGuestRange(proc, entry.memory, Number(b0), Number(ret), false); // getrandom
+    if (action === 1 && cur && cur.asyncBase && entry.instrumented) {
+      cur.parked = true;
+      const gdv = new DataView(entry.memory.buffer);
+      gdv.setInt32(cur.asyncBase, 1, true);
+      gdv.setInt32(cur.asyncBase + 4, cur.asyncBase + 24, true);
+      return 0n;
+    }
+    if (action === 4 && cur && cur.asyncBase && entry.instrumented) {
+      cur.yielded = true;
+      const gdv = new DataView(entry.memory.buffer);
+      gdv.setInt32(cur.asyncBase, 1, true);
+      gdv.setInt32(cur.asyncBase + 4, cur.asyncBase + 24, true);
+      gdv.setBigInt64(cur.asyncBase + 8, ret, true);
+      return 0n;
+    }
+    return ret;
+  };
+
+  const drainNativeWasm = () => {
+    while (pendingNativeWasm.length) {
+      const msg = pendingNativeWasm.shift();
+      if (msg.type === 'native_wasm_drop') {
+        const old = nativeWasmProcs.get(msg.proc);
+        if (old) {
+          if (old.actionPtr) exports.vmia_free(old.actionPtr);
+          if (old.childPtr) exports.vmia_free(old.childPtr);
+          if (old.ctxPtr) exports.vmia_free(old.ctxPtr);
+          nativeWasmProcs.delete(msg.proc);
+        }
+        continue;
+      }
+      if (msg.type === 'native_wasm_load' && !nativeWasmProcs.has(msg.proc)) {
+        const asyncGlobal = msg.dynamicAsyncBase
+          ? new WebAssembly.Global({value: 'i32', mutable: true}, 0) : null;
+        const entry = {
+          proc: msg.proc, mod: msg.mod, memory: msg.memory, asyncGlobal,
+          instrumented: !!msg.instrumented,
+          actionPtr: exports.vmia_alloc(4),
+          childPtr: exports.vmia_alloc(4),
+          ctxPtr: exports.vmia_alloc(24),
+          threads: new Map(), curThread: null, instance: null,
+        };
+        const sc = makeHelperSyscall(msg.proc, entry);
+        const vmiaImp = {syscall: sc, syscall_noblock: sc};
+        if (asyncGlobal) vmiaImp.__async_base = asyncGlobal;
+        const imports = {vmia: vmiaImp};
+        if (msg.sharedSpec) imports[msg.sharedSpec.module] = {[msg.sharedSpec.name]: msg.memory};
+        try {
+          entry.instance = new WebAssembly.Instance(msg.mod, imports);
+          nativeWasmProcs.set(msg.proc, entry);
+        } catch {
+          exports.vmia_free(entry.actionPtr);
+          exports.vmia_free(entry.childPtr);
+          exports.vmia_free(entry.ctxPtr);
+        }
+      }
+    }
+  };
+
+  const instance = await WebAssembly.instantiate(
+    module,
+    makeStubs(module, memory, trampoline.instance.exports.call, () => imageRead, hostfsConfig, nativeWasmHooks),
+  );
+  exports = instance.exports;
   if (exports.__stack_pointer) exports.__stack_pointer.value = stackTop;
   if (exports.__wasm_init_tls && tlsBase) exports.__wasm_init_tls(tlsBase);
 
@@ -159,20 +461,39 @@ async function runHelper({module, memory, workerId, stackTop, tlsBase}, postMsg,
       poke();
     } else if (msg && msg.type === 'image_source' && msg.url && msg.size) {
       imageRead = makeSyncRangeReader(msg.url, msg.size);
+    } else if (msg && (msg.type === 'native_wasm_load' || msg.type === 'native_wasm_drop')) {
+      pendingNativeWasm.push(msg);
+      poke();
     }
   });
 
   if (exports.vmia_mt_worker_step) {
     for (;;) {
       drainAot();
-      const st = exports.vmia_mt_worker_step(workerId);
+      drainNativeWasm();
+      const raw = exports.vmia_mt_worker_step(workerId);
+      const st = raw & 3;
+      if (raw & 4) postMsg({type: 'wake', workerId});
       drainAot();
+      drainNativeWasm();
       if (st === 1) break;
       if (st === 2) {
-        await new Promise(resolve => {
-          wake = resolve;
-          setTimeout(() => { if (wake === resolve) { wake = null; resolve(); } }, 1);
-        });
+        if (hasWaitAsync) {
+          const seq = Atomics.load(wakeWord, 0);
+          const waited = Atomics.waitAsync(wakeWord, 0, seq, 4);
+          if (waited.async) {
+            await Promise.race([
+              waited.value,
+              new Promise(resolve => { wake = resolve; }),
+            ]);
+            wake = null;
+          }
+        } else {
+          await new Promise(resolve => {
+            wake = resolve;
+            setTimeout(() => { if (wake === resolve) { wake = null; resolve(); } }, 1);
+          });
+        }
       } else {
         await nextTurn();
       }
