@@ -490,6 +490,13 @@ static void shadow_close(LinuxEngineSpace *space) {
 static void shadow_resume(LinuxGuestThread *thread) {
     ShadowThread *st = shadow_of(thread);
     uint64_t pc = st->start_pc;
+    if (atomic_exchange(&thread->interrupted, 0)) {
+        GuestContext regs;
+        aarch64_shadow_save_context(&regs, &st->arch, pc);
+        engine.safe_point(thread, &regs, NULL);
+        pc = aarch64_shadow_load_context(&st->arch, &regs);
+        st->start_pc = pc;
+    }
     lock_engine();
     if (engine.gdb_first_stop) {
         engine.gdb_first_stop = 0;
