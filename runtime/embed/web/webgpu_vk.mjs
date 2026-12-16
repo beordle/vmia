@@ -458,6 +458,8 @@ export class WebGPUVk {
   #exported = new Map();  // virtio-gpu resId -> imgId
   #activeEnc = null;
   #activePass = null;
+  #activeDepthImg = null;
+  #depthCopyPipe = null;
   #activePassWidth = 0;
   #activePassHeight = 0;
   #pendingViewport = null;
@@ -760,6 +762,7 @@ export class WebGPUVk {
       } else {
         old.destroy();
       }
+      if (img.depthColorTex) img.depthColorTex.destroy();
       this.#images.delete(id);
     }
   }
@@ -1103,6 +1106,7 @@ export class WebGPUVk {
         } : {}),
       };
     }
+    this.#activeDepthImg = depthImg;
     this.#activePass = this.#activeEnc.beginRenderPass(passDesc);
     if (this.#pendingViewport) this.#applyViewport(this.#pendingViewport);
     if (this.#pendingScissor) this.#applyScissor(this.#pendingScissor);
@@ -1258,14 +1262,67 @@ export class WebGPUVk {
     return 0;
   }
 
+  #getFilterableDepthView(img) {
+    if (!img.depthColorView) {
+      img.depthColorTex = this.#device.createTexture({
+        size: [img.width, img.height],
+        format: 'rgba16float',
+        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+      });
+      img.depthColorView = img.depthColorTex.createView();
+    }
+    return img.depthColorView;
+  }
+
+  #copyDepthToColor(img) {
+    if (!this.#activeEnc || !img || !img.depthColorView || !img.sampleView) return;
+    if (!this.#depthCopyPipe) {
+      const mod = this.#device.createShaderModule({code: `
+        @vertex fn vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
+          let p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+          return vec4<f32>(p[vi], 0.0, 1.0);
+        }
+        @group(0) @binding(0) var dtex: texture_depth_2d;
+        @fragment fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+          let d = textureLoad(dtex, vec2<i32>(pos.xy), 0);
+          return vec4<f32>(d, d, d, 1.0);
+        }
+      `});
+      this.#depthCopyPipe = this.#device.createRenderPipeline({
+        layout: 'auto',
+        vertex: {module: mod, entryPoint: 'vs'},
+        fragment: {module: mod, entryPoint: 'fs', targets: [{format: 'rgba16float'}]},
+        primitive: {topology: 'triangle-list'},
+      });
+    }
+    try {
+      const bg = this.#device.createBindGroup({
+        layout: this.#depthCopyPipe.getBindGroupLayout(0),
+        entries: [{binding: 0, resource: img.sampleView}],
+      });
+      const pass = this.#activeEnc.beginRenderPass({
+        colorAttachments: [{view: img.depthColorView, loadOp: 'clear', storeOp: 'store', clearValue: {r: 1, g: 1, b: 1, a: 1}}],
+      });
+      pass.setPipeline(this.#depthCopyPipe);
+      pass.setBindGroup(0, bg);
+      pass.draw(3, 1, 0, 0);
+      pass.end();
+    } catch {}
+  }
+
   endRenderPass() {
     if (this.#activePass) {
       this.#activePass.end();
       this.#activePass = null;
+      const dImg = this.#activeDepthImg;
+      this.#activeDepthImg = null;
       this.#passPipeline = null;
       this.#passBindGroups.length = 0;
       this.#pendingViewport = null;
       this.#pendingScissor = null;
+      if (dImg && dImg.depthColorView && dImg.sampleCount === 1) {
+        this.#copyDepthToColor(dImg);
+      }
     }
   }
 
@@ -1311,7 +1368,13 @@ export class WebGPUVk {
         const img = imgId ? this.#images.get(imgId) : null;
         const samp = sampId ? this.#samplers.get(sampId) : null;
         const k = used?.get(`${g}:${slot}`);
-        if (img && (!strict || k === 'texture')) { img.boundInBg = true; addEntry(g, slot, img.sampleView || img.view, `I${imgId}`); }
+        if (img && (!strict || k === 'texture')) {
+          img.boundInBg = true;
+          const view = (img.format && img.format.startsWith('depth') && img.sampleCount === 1)
+            ? this.#getFilterableDepthView(img)
+            : (img.sampleView || img.view);
+          addEntry(g, slot, view, `I${imgId}`);
+        }
         if (samp && (!strict || k === 'sampler')) addEntry(g, slot, samp, `S${sampId}`);
         if (samp && (!img || img.sampleCount === 1) && used) {
           if (used.get(`${g}:${slot + 256}`) === 'sampler') addEntry(g, slot + 256, samp, `S${sampId}`);
