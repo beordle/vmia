@@ -587,6 +587,13 @@ void kernel_ptable_attach(KernelProcessTable *table, KernelPidTable *records, co
 void kernel_ptable_lock_word(KernelProcessTable *table, _Atomic uint32_t *word);
 int kernel_ptable_try_lock_word(KernelProcessTable *table, _Atomic uint32_t *word);
 void kernel_ptable_unlock_word(_Atomic uint32_t *word);
+// Drains every other thread in this host process out of any shared instance lock word before
+// terminating the host process (_exit / fatal signal), and blocks new outermost acquisitions.
+void kernel_ptable_exit_begin(KernelProcessTable *table);
+// Whether kernel_ptable_exit_begin has closed this host process's gate to new outermost locks.
+int kernel_ptable_exit_begun(void);
+// Resets process-local lock-drain tracking in the child immediately after host fork().
+void kernel_ptable_after_fork(void);
 
 // ---- Processes and threads ----------------------------------------------------------------------
 
@@ -789,6 +796,16 @@ void kernel_ptable_begin_exit(KernelProcessTable *table, int32_t pid);
 // it (a caged Linux worker on a kernel without PIDFD_SELF_THREAD cannot signal itself, and exits).
 // Takes no lock (it may run in a host signal handler).
 void kernel_ptable_dying(KernelProcessTable *table, int32_t pid, int signal);
+// Where process `pid` is between running and its zombie: KERNEL_PID_SETTLED when there is no such
+// process or it is a zombie already (a record a snapshot keeps whole), KERNEL_PID_ENDING when it is
+// on its way to one and does no more: it began to exit (kernel_ptable_begin_exit), a signal ends it
+// (kernel_ptable_dying), its host process is gone (kernel_ptable_host_exited, under way), or its
+// first thread ended with no other thread left (kernel_ptable_remove_thread): its host process
+// ends next; KERNEL_PID_LIVE otherwise, a process whose first thread ended while others run
+// included. An ending process becomes a zombie (or a freed record) by itself, and both
+// kernel_process_exit and kernel_instance_process_gone then notify Instance.task_exits.
+typedef enum { KERNEL_PID_LIVE = 0, KERNEL_PID_ENDING = 1, KERNEL_PID_SETTLED = 2 } KernelPidEnding;
+KernelPidEnding kernel_ptable_ending(KernelProcessTable *table, int32_t pid);
 // Save a host CPU sample before the worker exits, without publishing its wait status.
 void kernel_ptable_exit_usage(KernelProcessTable *table, int32_t pid, uint64_t user_ns, uint64_t system_ns);
 // The host process `host` ended with `status` (its host wait status, which is Linux's): what the

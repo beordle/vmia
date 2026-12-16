@@ -1088,14 +1088,14 @@ static void fixed_native_host_leave(FixedProcess *self) {
 }
 
 static void fixed_native_host_block(void *backend) {
-    if (!engine.active) return;
+    if (!engine.active || !aarch64_shadow_host_has_scope()) return;
     lock_engine();
     aarch64_shadow_host_block(backend);
     unlock_engine();
 }
 
 static void fixed_native_host_unblock(void *backend) {
-    if (!engine.active) return;
+    if (!engine.active || !aarch64_shadow_host_has_scope()) return;
     lock_engine();
     aarch64_shadow_host_unblock(backend);
     unlock_engine();
@@ -2119,7 +2119,8 @@ void fixed_native_poll_mach_locked(void) {
         return;
     KernelProcess *proc = darwin_guest_process();
     if (!proc->darwin.abi_lock_ready ||
-        atomic_load_explicit(&proc->freezing, memory_order_acquire))
+        atomic_load_explicit(&proc->freezing, memory_order_acquire) ||
+        !kernel_darwin_needs_mach_poll(proc))
         return;
     kernel_darwin_abi_lock(proc);
     if (!atomic_load_explicit(&relay_quiesce, memory_order_acquire) &&
@@ -2442,13 +2443,51 @@ static uintptr_t enter_exec(FixedProcess *self, DarwinThread *state) {
     return shadow;
 }
 
+// Non-blocking, non-VM-mutating Darwin syscalls that do not take abi_lock (so they cannot
+// deadlock with fixed_native_darwin_rendezvous) and never exit/fork/exec/deliver signals.
+// Keeping the thread pinned across these calls avoids two engine.lock acquisitions per syscall.
+static int darwin_syscall_can_stay_pinned(int64_t number) {
+    switch (number) {
+    case -28: // mach_task_self
+    case -89: // mach_timebase_info
+    case 20:  // getpid
+    case 24:  // getuid
+    case 25:  // geteuid
+    case 39:  // getppid
+    case 43:  // getegid
+    case 47:  // getgid
+    case 116: // gettimeofday
+    case 169: case 170: // csops, csops_audittoken
+    case 178: case 179: case 180: // kdebug_trace*
+    case 199: // lseek
+    case 234: case 235: // getxattr, fgetxattr
+    case 302: case 303: case 304: // psynch_mutexdrop, psynch_cvbroad, psynch_cvsignal
+    case 308: case 309: case 312: // psynch_rw_unlock, psynch_rw_unlock2, psynch_cvclrprepost
+    case 327: // issetugid
+    case 338: case 339: case 340: // stat64, fstat64, lstat64
+    case 372: // thread_selfid
+    case 516: // ulock_wake
+        return 1;
+    default:
+        return 0;
+    }
+}
+
 static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
     AArch64ThreadState *arch = &state->arch;
     KernelTask *task = &state->thread.task;
     int64_t number = (int64_t)arch->saved_x[16];
-    lock_engine();
-    aarch64_shadow_leave_locked(arch);
-    unlock_engine();
+    int stayed_pinned = darwin_syscall_can_stay_pinned(number) &&
+                        !engine.threaded && !engine.trace && !arch->sync_hi &&
+                        !gdb_rsp_active() &&
+                        !__atomic_load_n(&task->exiting, __ATOMIC_ACQUIRE) &&
+                        !atomic_load_explicit(&arch->shadow_reentry, memory_order_relaxed) &&
+                        arch->shadow_link != NULL;
+    if (!stayed_pinned) {
+        lock_engine();
+        aarch64_shadow_leave_locked(arch);
+        unlock_engine();
+    }
     FixedProcess *self = process_of(task->process);
     const GuestMemory *memory = &self->space->memory;
     kernel_current = task;
@@ -2718,12 +2757,29 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
                 (unsigned long long)arch->saved_x[4], (unsigned long long)arch->saved_x[5],
                 task->tid, (unsigned)task->darwin.self_port,
                 (unsigned long long)(next_pc - 4), (long long)result.value, getpid());
-    if (state->exec_pending) return enter_exec(self, state);
+    if (state->exec_pending) {
+        if (stayed_pinned) {
+            lock_engine();
+            aarch64_shadow_leave_locked(arch);
+            unlock_engine();
+        }
+        return enter_exec(self, state);
+    }
     if (result.exited == GUEST_EXIT_THREAD) {
+        if (stayed_pinned) {
+            lock_engine();
+            aarch64_shadow_leave_locked(arch);
+            unlock_engine();
+        }
         kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
         exit_thread(state, (int)result.value);
     }
     if (result.exited) {
+        if (stayed_pinned) {
+            lock_engine();
+            aarch64_shadow_leave_locked(arch);
+            unlock_engine();
+        }
         int status = (int)result.value;
         if (ends_alone(task->process)) {
             kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
@@ -2771,6 +2827,12 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
     // A sibling may have taken a shared signal since a masked wait returned.
     // Delivery also restores the saved mask when no handler runs.
     if (task->has_saved_mask || kernel_signal_deliverable(task)) {
+        if (stayed_pinned) {
+            lock_engine();
+            aarch64_shadow_leave_locked(arch);
+            unlock_engine();
+            stayed_pinned = 0;
+        }
         GuestContext regs = {.v = arch->saved_v};
         aarch64_shadow_save_context(&regs, arch, next_pc);
         kernel_thread_safe_point(&thread_host, task, &regs, NULL);
@@ -2778,6 +2840,18 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
     } else if (task->locks_held) {
         // A local kill may take SIGNAL even when the target blocks the signal.
         kernel_lock_release(task);
+    }
+    if (stayed_pinned) {
+        if (!atomic_load_explicit(&arch->shadow_reentry, memory_order_relaxed)) {
+            uintptr_t shadow = aarch64_shadow_lookup_pinned(self->shadow, arch, next_pc);
+            if (shadow) return shadow;
+        }
+        lock_engine();
+        aarch64_shadow_leave_locked(arch);
+        uintptr_t shadow = aarch64_shadow_enter_locked(self->shadow, arch, next_pc);
+        unlock_engine();
+        if (!shadow) fatal_guest_stop(next_pc, next_pc, SIGSEGV, "invalid Darwin syscall continuation PC");
+        return shadow;
     }
     uintptr_t shadow = enter_guest(self, arch, next_pc);
     if (!shadow) fatal_guest_stop(next_pc, next_pc, SIGSEGV, "invalid Darwin syscall continuation PC");

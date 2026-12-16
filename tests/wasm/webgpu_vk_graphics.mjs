@@ -189,8 +189,9 @@ assert.equal(vk.createImage(3, 128, 128, 97), 0);   // MRT color 1 (RGBA16F)
 assert.equal(vk.createImage(4, 128, 128, 129), 0);  // Depth24PlusStencil8
 assert.equal(vk.createBuffer(50, 256), 0);
 assert.equal(vk.createBuffer(51, 256), 0);
+assert.equal(vk.createShaderWGSL(12, '@group(0) @binding(0) var<uniform> u: vec4<f32>; @fragment fn main() -> @location(0) vec4<f32> { return u; }'), 0);
 assert.equal(vk.createGraphicsPipeline(21, {
-  vsShaderId: 10, fsShaderId: 11,
+  vsShaderId: 10, fsShaderId: 12,
   colorCount: 2, colorFormats: [37, 97],
   depthFormat: 129, depthTest: true, depthWrite: true, depthCompareOp: 1, // less
   topology: 3, cullMode: 2, frontFace: 1, // back + cw

@@ -23,21 +23,28 @@
 __attribute__((import_module("vmia"), import_name("syscall")))
 extern int64_t vmia_syscall(int64_t nr, int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5);
 
-__attribute__((import_module("vmia"), import_name("syscall_noblock")))
-extern int64_t vmia_syscall_noblock(int64_t nr, int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5);
+/* Thread pointer set by musl's __init_tp() via __set_thread_area().
+ * Uses _Thread_local ONLY in vmia_mt_bridge.o (-DVMIA_MT_TLS=1, linked for -pthread --shared-memory)
+ * because non-shared --experimental-pic emits an immutable __tls_base = 0. */
+#ifdef VMIA_MT_TLS
+static _Thread_local uintptr_t g_vmia_tp = 0;
+#else
+static uintptr_t g_vmia_tp = 0;
+#endif
 
-/* Thread pointer set by musl's __init_tp() via __set_thread_area(). */
-uintptr_t __vmia_tp = 0;
+uintptr_t __vmia_get_tp(void) {
+    return g_vmia_tp;
+}
 
 /* Zig strips these 5 core string/mem units from its bundled musl/src/string/ (replacing them
- * with zig_c builtins when targeting linux-musl); marked weak so full upstream musl-1.2.5 wins. */
-__attribute__((__weak__)) void *memcpy(void *restrict dst, const void *restrict src, size_t n) {
+ * with zig_c builtins when targeting linux-musl); provide clean freestanding C implementations. */
+void *memcpy(void *restrict dst, const void *restrict src, size_t n) {
     unsigned char *d = (unsigned char *)dst;
     const unsigned char *s = (const unsigned char *)src;
     for (size_t i = 0; i < n; ++i) d[i] = s[i];
     return dst;
 }
-__attribute__((__weak__)) void *memmove(void *dst, const void *src, size_t n) {
+void *memmove(void *dst, const void *src, size_t n) {
     unsigned char *d = (unsigned char *)dst;
     const unsigned char *s = (const unsigned char *)src;
     if (d < s) {
@@ -47,16 +54,16 @@ __attribute__((__weak__)) void *memmove(void *dst, const void *src, size_t n) {
     }
     return dst;
 }
-__attribute__((__weak__)) size_t strlen(const char *s) {
+size_t strlen(const char *s) {
     size_t n = 0;
     while (s[n]) ++n;
     return n;
 }
-__attribute__((__weak__)) int strcmp(const char *a, const char *b) {
+int strcmp(const char *a, const char *b) {
     while (*a && *a == *b) { ++a; ++b; }
     return (unsigned char)*a - (unsigned char)*b;
 }
-__attribute__((__weak__)) int strncmp(const char *a, const char *b, size_t n) {
+int strncmp(const char *a, const char *b, size_t n) {
     for (size_t i = 0; i < n; ++i) {
         if (a[i] != b[i] || !a[i]) return (unsigned char)a[i] - (unsigned char)b[i];
     }
@@ -65,6 +72,7 @@ __attribute__((__weak__)) int strncmp(const char *a, const char *b, size_t n) {
 
 /* ---- Syscall numbers (Linux AArch64 / asm-generic) ---- */
 enum {
+    VNR_IOCTL = 29,
     VNR_STATFS = 43,
     VNR_FSTATFS = 44,
     VNR_TRUNCATE = 45,
@@ -83,6 +91,7 @@ enum {
     VNR_PWRITEV = 70,
     VNR_PSELECT6 = 72,
     VNR_PPOLL = 73,
+    VNR_FSTAT = 80,
     VNR_TIMERFD_SETTIME = 86,
     VNR_TIMERFD_GETTIME = 87,
     VNR_UTIMENSAT = 88,
@@ -91,6 +100,8 @@ enum {
     VNR_WAITID = 95,
     VNR_SET_TID_ADDRESS = 96,
     VNR_FUTEX = 98,
+    VNR_SET_ROBUST_LIST = 99,
+    VNR_GET_ROBUST_LIST = 100,
     VNR_NANOSLEEP = 101,
     VNR_GETITIMER = 102,
     VNR_SETITIMER = 103,
@@ -108,8 +119,17 @@ enum {
     VNR_RT_SIGQUEUEINFO = 138,
     VNR_TIMES = 153,
     VNR_GETRUSAGE = 165,
+    VNR_PRCTL = 167,
     VNR_GETPID = 172,
     VNR_SYSINFO = 179,
+    VNR_MSGCTL = 187,
+    VNR_MSGRCV = 188,
+    VNR_MSGSND = 189,
+    VNR_SEMCTL = 191,
+    VNR_SEMTIMEDOP = 192,
+    VNR_SHMCTL = 195,
+    VNR_SHMAT = 196,
+    VNR_SHMDT = 197,
     VNR_SETSOCKOPT = 208,
     VNR_GETSOCKOPT = 209,
     VNR_SENDMSG = 211,
@@ -127,12 +147,19 @@ enum {
     VNR_RECVMMSG = 243,
     VNR_WAIT4 = 260,
     VNR_SENDMMSG = 269,
+    VNR_PROCESS_VM_READV = 270,
+    VNR_PROCESS_VM_WRITEV = 271,
+    VNR_SECCOMP = 277,
     VNR_PREADV2 = 286,
     VNR_PWRITEV2 = 287,
+    VNR_PIDFD_SEND_SIGNAL = 424,
     VNR_EPOLL_PWAIT2 = 441,
     VNR_VMIA_DLOPEN = 0x564d0001,
     VNR_VMIA_DLSYM = 0x564d0002,
     VNR_VMIA_DLCLOSE = 0x564d0003,
+    VNR_VMIA_GET_ARGS = 0x564d0005,
+    VNR_VMIA_THREAD_SPAWN = 0x564d0006,
+    VNR_VMIA_DLADDR = 0x564d0007,
 };
 
 static inline int64_t vmia_arg(long x) {
@@ -153,120 +180,71 @@ typedef struct {
     size_t len;
     int fd;
     int64_t offset;
+    uint64_t last_hash;
+    size_t last_len;
 } vmia_shm_t;
 
 static vmia_shm_t g_shm[32];
 static uintptr_t g_brk_start = 0;
 static uintptr_t g_brk_cur = 0;
 static uintptr_t g_brk_end = 0;
+static volatile int g_vmia_mm_lock = 0;
 
-/* 64 KiB page reuse pool for vmia_sys_mmap / vmia_sys_munmap.
- * Wasm linear memory cannot shrink, so recycling unmapped 64 KiB extents keeps
- * linear memory flat across repeated large allocations (e.g. slicing / CSG runs). */
-#define VMIA_FREE_EXTENTS_MAX 256
-#define VMIA_MMAP_TRACK_MAX   256
-
-typedef struct {
-    uintptr_t base;
-    size_t pages;
-} vmia_free_extent_t;
-
-typedef struct {
-    uintptr_t base;
-    size_t orig_len;
-    size_t pages;
-    int recyclable;
-} vmia_mmap_track_t;
-
-static vmia_free_extent_t g_free_extents[VMIA_FREE_EXTENTS_MAX];
-static size_t g_free_extents_len = 0;
-static vmia_mmap_track_t g_mmap_track[VMIA_MMAP_TRACK_MAX];
-
-static void vmia_free_pages_put(uintptr_t base, size_t pages) {
-    if (pages == 0 || (base & 65535u) != 0) return;
-    /* Never recycle pages overlapping the brk heap. */
-    uintptr_t end = base + (pages << 16);
-    if (g_brk_start && base < g_brk_end && end > g_brk_start) return;
-
-    /* Find sorted insertion index by base. */
-    size_t idx = 0;
-    while (idx < g_free_extents_len && g_free_extents[idx].base < base) idx++;
-
-    /* Reject duplicates / overlaps with neighbors. */
-    if (idx > 0) {
-        uintptr_t prev_end = g_free_extents[idx - 1].base + (g_free_extents[idx - 1].pages << 16);
-        if (prev_end > base) return;
+static inline void vmia_mm_lock(void) {
+#ifdef __wasm_atomics__
+    int expected = 0;
+    while (!__atomic_compare_exchange_n(&g_vmia_mm_lock, &expected, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        expected = 0;
     }
-    if (idx < g_free_extents_len && end > g_free_extents[idx].base) return;
-
-    int merge_prev = (idx > 0 &&
-                      g_free_extents[idx - 1].base + (g_free_extents[idx - 1].pages << 16) == base);
-    int merge_next = (idx < g_free_extents_len && end == g_free_extents[idx].base);
-
-    if (merge_prev && merge_next) {
-        g_free_extents[idx - 1].pages += pages + g_free_extents[idx].pages;
-        for (size_t j = idx; j + 1 < g_free_extents_len; ++j)
-            g_free_extents[j] = g_free_extents[j + 1];
-        g_free_extents_len--;
-    } else if (merge_prev) {
-        g_free_extents[idx - 1].pages += pages;
-    } else if (merge_next) {
-        g_free_extents[idx].base = base;
-        g_free_extents[idx].pages += pages;
-    } else if (g_free_extents_len < VMIA_FREE_EXTENTS_MAX) {
-        for (size_t j = g_free_extents_len; j > idx; --j)
-            g_free_extents[j] = g_free_extents[j - 1];
-        g_free_extents[idx].base = base;
-        g_free_extents[idx].pages = pages;
-        g_free_extents_len++;
-    }
+#endif
 }
 
-static void *vmia_free_pages_get(size_t pages) {
-    size_t best = VMIA_FREE_EXTENTS_MAX;
-    size_t best_pages = (size_t)-1;
-    for (size_t i = 0; i < g_free_extents_len; ++i) {
-        if (g_free_extents[i].pages >= pages && g_free_extents[i].pages < best_pages) {
-            best = i;
-            best_pages = g_free_extents[i].pages;
-            if (best_pages == pages) break;
-        }
-    }
-    if (best == VMIA_FREE_EXTENTS_MAX) return NULL;
-    uintptr_t base = g_free_extents[best].base;
-    if (g_free_extents[best].pages == pages) {
-        for (size_t j = best; j + 1 < g_free_extents_len; ++j)
-            g_free_extents[j] = g_free_extents[j + 1];
-        g_free_extents_len--;
-    } else {
-        g_free_extents[best].base += pages << 16;
-        g_free_extents[best].pages -= pages;
-    }
-    return (void *)base;
+static inline void vmia_mm_unlock(void) {
+#ifdef __wasm_atomics__
+    __atomic_store_n(&g_vmia_mm_lock, 0, __ATOMIC_RELEASE);
+#endif
 }
 
-static void vmia_mmap_track_add(uintptr_t base, size_t orig_len, size_t pages, int recyclable) {
-    for (size_t i = 0; i < VMIA_MMAP_TRACK_MAX; ++i) {
-        if (g_mmap_track[i].base == 0) {
-            g_mmap_track[i].base = base;
-            g_mmap_track[i].orig_len = orig_len;
-            g_mmap_track[i].pages = pages;
-            g_mmap_track[i].recyclable = recyclable;
-            return;
+static uint64_t vmia_shm_hash(const void *p, size_t n) {
+    const unsigned char *b = (const unsigned char *)p;
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < n; ++i) {
+        h ^= (uint64_t)b[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static void vmia_flush_one_shm(vmia_shm_t *s) {
+    if (!s->addr || s->fd < 0) return;
+    /* Clamp flush size to current file size (handles ftruncate grow/shrink without re-extending). */
+    unsigned char st_buf[128];
+    size_t flen = s->len;
+    if (vmia_syscall(VNR_FSTAT, s->fd, (int64_t)(uintptr_t)st_buf, 0, 0, 0, 0) == 0) {
+        int64_t fsz = 0;
+        memcpy(&fsz, st_buf + 48 /* offsetof(aarch64 struct stat, st_size) */, sizeof(fsz));
+        if (fsz <= s->offset) return;
+        uint64_t avail = (uint64_t)(fsz - s->offset);
+        if (avail < flen) flen = (size_t)avail;
+    }
+    if (flen > 0) {
+        uint64_t cur_hash = vmia_shm_hash(s->addr, flen);
+        if (cur_hash != s->last_hash || flen != s->last_len) {
+            (void)vmia_syscall(VNR_PWRITE64, s->fd, (int64_t)(uintptr_t)s->addr,
+                               (int64_t)flen, s->offset, 0, 0);
+            s->last_hash = cur_hash;
+            s->last_len = flen;
         }
     }
 }
 
 static void vmia_flush_shm(void) {
     for (size_t i = 0; i < 32; ++i) {
-        if (g_shm[i].addr && g_shm[i].fd >= 0) {
-            (void)vmia_syscall(VNR_PWRITE64, g_shm[i].fd, (int64_t)(uintptr_t)g_shm[i].addr,
-                               (int64_t)g_shm[i].len, g_shm[i].offset, 0, 0);
-        }
+        vmia_flush_one_shm(&g_shm[i]);
     }
 }
 
-static long vmia_sys_brk(uintptr_t req) {
+static long vmia_sys_brk_locked(uintptr_t req) {
     if (!g_brk_cur) {
         long prev = __builtin_wasm_memory_grow(0, 4);
         if (prev < 0) return 0;
@@ -297,58 +275,48 @@ static long vmia_sys_brk(uintptr_t req) {
     return (long)g_brk_cur;
 }
 
+static long vmia_sys_brk(uintptr_t req) {
+    vmia_mm_lock();
+    long r = vmia_sys_brk_locked(req);
+    vmia_mm_unlock();
+    return r;
+}
+
 static long vmia_sys_mmap(size_t length, int prot, int flags, int fd, int64_t offset) {
     if (length == 0) return -EINVAL;
     if (!(flags & MAP_ANONYMOUS) && fd < 0) return -EBADF;
     if (flags & MAP_FIXED) return -ENOMEM;
     if (length > 0x7fff0000u) return -ENOMEM;
     size_t pages = (length + 65535u) >> 16;
-    int reused = 0;
-    void *buf = vmia_free_pages_get(pages);
-    if (buf) {
-        reused = 1;
-    } else {
-        long prev = __builtin_wasm_memory_grow(0, pages);
-        if (prev < 0) return -ENOMEM;
-        buf = (void *)((uintptr_t)prev << 16);
-    }
+    long prev = __builtin_wasm_memory_grow(0, pages);
+    if (prev < 0) return -ENOMEM;
+    void *buf = (void *)((uintptr_t)prev << 16);
     if (flags & MAP_ANONYMOUS) {
-        /* Fresh wasm pages are zero-initialized; reused pages must be cleared. */
-        if (reused) memset(buf, 0, pages << 16);
-        vmia_mmap_track_add((uintptr_t)buf, length, pages, 1);
+        /* Fresh wasm pages are guaranteed zero-initialized. */
         return (long)(uintptr_t)buf;
     }
     size_t got = 0;
     while (got < length) {
         int64_t n = vmia_syscall(VNR_PREAD64, fd, (int64_t)(uintptr_t)((unsigned char *)buf + got),
                                  (int64_t)(length - got), offset + (int64_t)got, 0, 0);
-        if (n < 0) {
-            if (got == 0) {
-                /* Non-seekable / device fd (e.g. /dev/dri/renderD128): map directly in kernel WasmSpace. */
-                int64_t r = vmia_syscall(222 /* VNR_MMAP */, (int64_t)(uintptr_t)buf, (int64_t)length,
-                                         prot, flags | MAP_FIXED, fd, offset);
-                if (r >= 0) {
-                    vmia_mmap_track_add((uintptr_t)buf, length, pages, 0);
-                    return (long)(uintptr_t)buf;
-                }
-            }
-            vmia_free_pages_put((uintptr_t)buf, pages);
-            return (long)n;
-        }
+        if (n < 0) return (long)n;
         if (n == 0) break;
         got += (size_t)n;
     }
-    if (reused && got < (pages << 16)) {
-        memset((unsigned char *)buf + got, 0, (pages << 16) - got);
-    }
-    vmia_mmap_track_add((uintptr_t)buf, length, pages, 1);
     if ((flags & MAP_SHARED) && (prot & PROT_WRITE)) {
         for (size_t i = 0; i < 32; ++i) {
             if (!g_shm[i].addr) {
-                g_shm[i].addr = buf;
-                g_shm[i].len = got;
-                g_shm[i].fd = (int)vmia_syscall(25 /* NR_FCNTL */, fd, 1030 /* F_DUPFD_CLOEXEC */, 0, 0, 0, 0);
-                g_shm[i].offset = offset;
+                /* Prefer a high fd (>= 512) so we never steal low sequential fds from the app. */
+                int dup_fd = (int)vmia_syscall(25 /* NR_FCNTL */, fd, 1030 /* F_DUPFD_CLOEXEC */, 512, 0, 0, 0);
+                if (dup_fd < 0) dup_fd = (int)vmia_syscall(25 /* NR_FCNTL */, fd, 1030 /* F_DUPFD_CLOEXEC */, 0, 0, 0, 0);
+                if (dup_fd >= 0) {
+                    g_shm[i].addr = buf;
+                    g_shm[i].len = length;
+                    g_shm[i].fd = dup_fd;
+                    g_shm[i].offset = offset;
+                    g_shm[i].last_hash = vmia_shm_hash(buf, got);
+                    g_shm[i].last_len = got;
+                }
                 break;
             }
         }
@@ -356,60 +324,19 @@ static long vmia_sys_mmap(size_t length, int prot, int flags, int fd, int64_t of
     return (long)(uintptr_t)buf;
 }
 
-/* Override musl's weak mmap alias so 64-bit off_t (e.g. DRM MAP_SHIFT=32 offsets) is never
- * truncated to 32-bit long by __syscall(SYS_mmap, ...). */
-void *mmap(void *start, size_t len, int prot, int flags, int fd, off_t off) {
-    (void)start;
-    if ((uint64_t)off & 4095ULL) {
-        errno = EINVAL;
-        return (void *)-1;
-    }
-    long r = vmia_sys_mmap(len, prot, flags, fd, (int64_t)off);
-    if (r < 0 && r > -4096) {
-        errno = (int)-r;
-        return (void *)-1;
-    }
-    return (void *)(uintptr_t)r;
-}
-
 static long vmia_sys_munmap(void *addr, size_t length) {
     if (length == 0 || ((uintptr_t)addr & 4095u) != 0) return -EINVAL;
     if (!addr) return 0;
     for (size_t i = 0; i < 32; ++i) {
         if (g_shm[i].addr == addr) {
+            vmia_flush_one_shm(&g_shm[i]);
             if (g_shm[i].fd >= 0) {
-                (void)vmia_syscall(VNR_PWRITE64, g_shm[i].fd, (int64_t)(uintptr_t)g_shm[i].addr,
-                                   (int64_t)g_shm[i].len, g_shm[i].offset, 0, 0);
                 (void)vmia_syscall(VNR_CLOSE, g_shm[i].fd, 0, 0, 0, 0, 0);
             }
             g_shm[i].addr = NULL;
             g_shm[i].fd = -1;
             break;
         }
-    }
-    uintptr_t uaddr = (uintptr_t)addr;
-    /* Check tracked allocations first so full unmaps of non-64K-multiple lengths
-     * reclaim all allocated 64 KiB pages, while device-fd mappings stay unrecycled. */
-    for (size_t i = 0; i < VMIA_MMAP_TRACK_MAX; ++i) {
-        if (g_mmap_track[i].base == uaddr) {
-            size_t tpages = g_mmap_track[i].pages;
-            size_t tlen = g_mmap_track[i].orig_len;
-            int rec = g_mmap_track[i].recyclable;
-            if (length >= tlen || ((length + 65535u) >> 16) >= tpages) {
-                g_mmap_track[i].base = 0;
-                if (rec) vmia_free_pages_put(uaddr, tpages);
-                return 0;
-            }
-            if (!rec) return 0;
-            break;
-        }
-    }
-    /* Conservative fallback for untracked or partial unmaps: only recycle whole
-     * 64 KiB pages strictly inside [addr, addr + length). */
-    uintptr_t pstart = (uaddr + 65535u) & ~((uintptr_t)65535u);
-    uintptr_t pend = (uaddr + length) & ~((uintptr_t)65535u);
-    if (pend > pstart) {
-        vmia_free_pages_put(pstart, (pend - pstart) >> 16);
     }
     return 0;
 }
@@ -441,7 +368,6 @@ static long vmia_sys_rwv(long nr, int fd, const struct iovec *iov, int iovcnt) {
     if (iovcnt < 0 || iovcnt > 1024) return -EINVAL;
     if (iovcnt == 0) return 0;
     if (!iov) return -EFAULT;
-    if (nr == VNR_WRITEV) vmia_flush_shm();
     vmia_iov64_t iov64_stk[64];
     vmia_iov64_t *iov64 = (iovcnt <= 64) ? iov64_stk : (vmia_iov64_t *)malloc((size_t)iovcnt * sizeof(vmia_iov64_t));
     if (!iov64) return -ENOMEM;
@@ -641,6 +567,7 @@ static long vmia_sys_execve(const char *path, char *const argv[], char *const en
     argv64[ac] = 0;
     for (size_t i = 0; i < ec; ++i) envp64[i] = (uint64_t)(uintptr_t)envp[i];
     envp64[ec] = 0;
+    vmia_flush_shm();
     int64_t r = vmia_syscall(VNR_EXECVE, (int64_t)(uintptr_t)path,
                              (int64_t)(uintptr_t)argv64, (int64_t)(uintptr_t)envp64, 0, 0, 0);
     if (argv64 != argv_stk) free(argv64);
@@ -659,35 +586,6 @@ off_t __lseek(int fd, off_t offset, int whence) {
 }
 __attribute__((__weak__, __alias__("__lseek"))) off_t lseek(int fd, off_t offset, int whence);
 
-long __vmia_musl_syscall_noblock(long n, long a0, long a1, long a2, long a3, long a4, long a5) {
-    switch (n) {
-        case VNR_BRK:
-            return vmia_sys_brk((uintptr_t)a0);
-        case VNR_MMAP:
-            return vmia_sys_mmap((size_t)(uint32_t)a1, (int)a2, (int)a3, (int)a4, (int64_t)(uint32_t)a5);
-        case VNR_MUNMAP:
-            return vmia_sys_munmap((void *)(uintptr_t)a0, (size_t)(uint32_t)a1);
-        case VNR_MSYNC:
-            vmia_flush_shm();
-            return 0;
-        case VNR_MREMAP:
-            return -ENOSYS;
-        case VNR_MPROTECT:
-        case VNR_MADVISE:
-            return 0;
-        case VNR_SET_TID_ADDRESS:
-            return (long)vmia_syscall_noblock(VNR_GETPID, 0, 0, 0, 0, 0, 0);
-        case VNR_RT_SIGPROCMASK:
-            return (long)vmia_syscall_noblock(VNR_RT_SIGPROCMASK, a0, vmia_arg(a1), vmia_arg(a2), (int64_t)(uint32_t)a3, 0, 0);
-        case VNR_TRUNCATE:
-            return (long)vmia_syscall_noblock(VNR_TRUNCATE, vmia_arg(a0), vmia_ll(a1, a2), 0, 0, 0, 0);
-        case VNR_FTRUNCATE:
-            return (long)vmia_syscall_noblock(VNR_FTRUNCATE, a0, vmia_ll(a1, a2), 0, 0, 0, 0);
-        default:
-            return (long)vmia_syscall_noblock(n, vmia_arg(a0), vmia_arg(a1), vmia_arg(a2), vmia_arg(a3), vmia_arg(a4), vmia_arg(a5));
-    }
-}
-
 long __vmia_musl_syscall(long n, long a0, long a1, long a2, long a3, long a4, long a5) {
     switch (n) {
         case VNR_BRK:
@@ -700,7 +598,7 @@ long __vmia_musl_syscall(long n, long a0, long a1, long a2, long a3, long a4, lo
             vmia_flush_shm();
             return 0;
         case VNR_MREMAP:
-            return -ENOSYS;
+            return -ENOMEM;
         case VNR_MPROTECT:
         case VNR_MADVISE:
             return 0;
@@ -708,12 +606,155 @@ long __vmia_musl_syscall(long n, long a0, long a1, long a2, long a3, long a4, lo
         case VNR_EXIT_GROUP:
             vmia_flush_shm();
             return (long)vmia_syscall(n, a0, 0, 0, 0, 0, 0);
-        case VNR_WRITE:
-            vmia_flush_shm();
-            return (long)vmia_syscall(VNR_WRITE, a0, vmia_arg(a1), vmia_arg(a2), 0, 0, 0);
         case VNR_RECVMMSG:
         case VNR_SENDMMSG:
+        case VNR_SET_ROBUST_LIST:
+        case VNR_GET_ROBUST_LIST:
+        case VNR_MSGCTL:
+        case VNR_SEMCTL:
+        case VNR_SHMCTL:
+        case VNR_SHMAT:
+        case VNR_SHMDT:
             return -ENOSYS;
+        case VNR_IOCTL: {
+            unsigned long req = (unsigned long)(uint32_t)a1;
+            if (req == 0x8912UL /* SIOCGIFCONF */ && a2) {
+                typedef struct { int32_t ifc_len; uint32_t ifc_buf; } ifc32_t;
+                typedef struct { int32_t ifc_len; uint32_t _pad; uint64_t ifc_buf; } ifc64_t;
+                ifc32_t *u = (ifc32_t *)(uintptr_t)a2;
+                if (u->ifc_buf == 0) {
+                    ifc64_t k = { u->ifc_len, 0, 0 };
+                    int64_t r = vmia_syscall(VNR_IOCTL, a0, (int64_t)req, (int64_t)(uintptr_t)&k, 0, 0, 0);
+                    if (r == 0) u->ifc_len = (k.ifc_len / 40) * 32;
+                    return (long)r;
+                }
+                int max_n = u->ifc_len > 0 ? (u->ifc_len / 32) : 0;
+                if (max_n <= 0) return 0;
+                unsigned char *kbuf = (unsigned char *)malloc((size_t)max_n * 40u);
+                if (!kbuf) return -ENOMEM;
+                ifc64_t k = { max_n * 40, 0, (uint64_t)(uintptr_t)kbuf };
+                int64_t r = vmia_syscall(VNR_IOCTL, a0, (int64_t)req, (int64_t)(uintptr_t)&k, 0, 0, 0);
+                if (r == 0) {
+                    int got_n = k.ifc_len / 40;
+                    if (got_n > max_n) got_n = max_n;
+                    unsigned char *ubuf = (unsigned char *)(uintptr_t)u->ifc_buf;
+                    for (int i = 0; i < got_n; ++i) {
+                        memcpy(ubuf + (size_t)i * 32u, kbuf + (size_t)i * 40u, 32u);
+                    }
+                    u->ifc_len = got_n * 32;
+                }
+                free(kbuf);
+                return (long)r;
+            }
+            if (((req >= 0x8910UL && req <= 0x8927UL) || req == 0x8933UL) && a2) {
+                /* SIOC{G,S}IF*: 64-bit struct ifreq is 40 bytes vs wasm32 32 bytes. */
+                unsigned char kifr[40];
+                memset(kifr, 0, sizeof(kifr));
+                memcpy(kifr, (const void *)(uintptr_t)a2, 32);
+                int64_t r = vmia_syscall(VNR_IOCTL, a0, (int64_t)req, (int64_t)(uintptr_t)kifr, 0, 0, 0);
+                if (r == 0) memcpy((void *)(uintptr_t)a2, kifr, 32);
+                return (long)r;
+            }
+            return (long)vmia_syscall(VNR_IOCTL, a0, (int64_t)req, vmia_arg(a2), 0, 0, 0);
+        }
+        case VNR_SEMTIMEDOP: {
+            const struct timespec *ts = (const struct timespec *)(uintptr_t)a3;
+            vmia_ts64_t kts;
+            if (ts) { kts.tv_sec = ts->tv_sec; kts.tv_nsec = (int64_t)ts->tv_nsec; }
+            return (long)vmia_syscall(VNR_SEMTIMEDOP, a0, vmia_arg(a1), (int64_t)(uint32_t)a2,
+                                      ts ? (int64_t)(uintptr_t)&kts : 0, 0, 0);
+        }
+        case VNR_MSGSND: {
+            size_t sz = (size_t)(uint32_t)a2;
+            if (!a1) return -EFAULT;
+            if (sz > 1048576u) return -EINVAL;
+            unsigned char stk[264];
+            unsigned char *kbuf = (sz + 8 <= sizeof(stk)) ? stk : (unsigned char *)malloc(sz + 8);
+            if (!kbuf) return -ENOMEM;
+            long mtype32 = 0;
+            memcpy(&mtype32, (const void *)(uintptr_t)a1, 4);
+            int64_t mtype64 = (int64_t)mtype32;
+            memcpy(kbuf, &mtype64, 8);
+            if (sz > 0) memcpy(kbuf + 8, (const unsigned char *)(uintptr_t)a1 + 4, sz);
+            int64_t r = vmia_syscall(VNR_MSGSND, a0, (int64_t)(uintptr_t)kbuf, (int64_t)sz, a3, 0, 0);
+            if (kbuf != stk) free(kbuf);
+            return (long)r;
+        }
+        case VNR_MSGRCV: {
+            size_t sz = (size_t)(uint32_t)a2;
+            if (!a1) return -EFAULT;
+            if (sz > 1048576u) return -EINVAL;
+            unsigned char stk[264];
+            unsigned char *kbuf = (sz + 8 <= sizeof(stk)) ? stk : (unsigned char *)malloc(sz + 8);
+            if (!kbuf) return -ENOMEM;
+            int64_t r = vmia_syscall(VNR_MSGRCV, a0, (int64_t)(uintptr_t)kbuf, (int64_t)sz, (int64_t)a3, a4, 0);
+            if (r >= 0) {
+                int64_t mtype64 = 0;
+                memcpy(&mtype64, kbuf, 8);
+                long mtype32 = (long)mtype64;
+                memcpy((void *)(uintptr_t)a1, &mtype32, 4);
+                size_t copy_n = (size_t)r <= sz ? (size_t)r : sz;
+                if (copy_n > 0) memcpy((unsigned char *)(uintptr_t)a1 + 4, kbuf + 8, copy_n);
+            }
+            if (kbuf != stk) free(kbuf);
+            return (long)r;
+        }
+        case VNR_PROCESS_VM_READV:
+        case VNR_PROCESS_VM_WRITEV: {
+            int lcnt = (int)a2, rcnt = (int)a4;
+            if (lcnt < 0 || lcnt > 1024 || rcnt < 0 || rcnt > 1024) return -EINVAL;
+            const struct iovec *liov = (const struct iovec *)(uintptr_t)a1;
+            const struct iovec *riov = (const struct iovec *)(uintptr_t)a3;
+            if ((lcnt > 0 && !liov) || (rcnt > 0 && !riov)) return -EFAULT;
+            vmia_iov64_t lstk[32], rstk[32];
+            vmia_iov64_t *l64 = (lcnt <= 32) ? lstk : (vmia_iov64_t *)malloc((size_t)lcnt * sizeof(vmia_iov64_t));
+            vmia_iov64_t *r64 = (rcnt <= 32) ? rstk : (vmia_iov64_t *)malloc((size_t)rcnt * sizeof(vmia_iov64_t));
+            if (!l64 || !r64) {
+                if (l64 && l64 != lstk) free(l64);
+                if (r64 && r64 != rstk) free(r64);
+                return -ENOMEM;
+            }
+            for (int i = 0; i < lcnt; ++i) { l64[i].iov_base = (uint64_t)(uintptr_t)liov[i].iov_base; l64[i].iov_len = (uint64_t)liov[i].iov_len; }
+            for (int i = 0; i < rcnt; ++i) { r64[i].iov_base = (uint64_t)(uintptr_t)riov[i].iov_base; r64[i].iov_len = (uint64_t)riov[i].iov_len; }
+            int64_t r = vmia_syscall(n, a0, (int64_t)(uintptr_t)l64, lcnt, (int64_t)(uintptr_t)r64, rcnt, a5);
+            if (l64 != lstk) free(l64);
+            if (r64 != rstk) free(r64);
+            return (long)r;
+        }
+        case VNR_PIDFD_SEND_SIGNAL: {
+            const siginfo_t *si = (const siginfo_t *)(uintptr_t)a2;
+            uint32_t ksi64[32] = {0};
+            if (si) {
+                ksi64[0] = (uint32_t)si->si_signo;
+                ksi64[1] = (uint32_t)si->si_errno;
+                ksi64[2] = (uint32_t)si->si_code;
+                ksi64[4] = (uint32_t)si->si_pid;
+                ksi64[5] = (uint32_t)si->si_uid;
+                ksi64[6] = (uint32_t)si->si_value.sival_int;
+            }
+            return (long)vmia_syscall(VNR_PIDFD_SEND_SIGNAL, a0, a1,
+                                      si ? (int64_t)(uintptr_t)ksi64 : 0, (int64_t)(uint32_t)a3, 0, 0);
+        }
+        case VNR_SECCOMP: {
+            if (a0 == 1 /* SECCOMP_SET_MODE_FILTER */ && a2) {
+                typedef struct { uint16_t len; uint16_t _pad; uint32_t filter; } fprog32_t;
+                typedef struct { uint16_t len; uint16_t _pad[3]; uint64_t filter; } fprog64_t;
+                const fprog32_t *u = (const fprog32_t *)(uintptr_t)a2;
+                fprog64_t k = { u->len, {0, 0, 0}, (uint64_t)u->filter };
+                return (long)vmia_syscall(VNR_SECCOMP, a0, (int64_t)(uint32_t)a1, (int64_t)(uintptr_t)&k, 0, 0, 0);
+            }
+            return (long)vmia_syscall(VNR_SECCOMP, a0, (int64_t)(uint32_t)a1, vmia_arg(a2), 0, 0, 0);
+        }
+        case VNR_PRCTL: {
+            if (a0 == 22 /* PR_SET_SECCOMP */ && a1 == 2 /* SECCOMP_MODE_FILTER */ && a2) {
+                typedef struct { uint16_t len; uint16_t _pad; uint32_t filter; } fprog32_t;
+                typedef struct { uint16_t len; uint16_t _pad[3]; uint64_t filter; } fprog64_t;
+                const fprog32_t *u = (const fprog32_t *)(uintptr_t)a2;
+                fprog64_t k = { u->len, {0, 0, 0}, (uint64_t)u->filter };
+                return (long)vmia_syscall(VNR_PRCTL, a0, a1, (int64_t)(uintptr_t)&k, vmia_arg(a3), vmia_arg(a4), 0);
+            }
+            return (long)vmia_syscall(VNR_PRCTL, a0, vmia_arg(a1), vmia_arg(a2), vmia_arg(a3), vmia_arg(a4), 0);
+        }
         case VNR_SET_TID_ADDRESS:
             return (long)vmia_syscall(VNR_GETPID, 0, 0, 0, 0, 0, 0);
         case VNR_RT_SIGACTION:
@@ -732,7 +773,6 @@ long __vmia_musl_syscall(long n, long a0, long a1, long a2, long a3, long a4, lo
         case VNR_PREAD64:
             return (long)vmia_syscall(VNR_PREAD64, a0, vmia_arg(a1), vmia_arg(a2), vmia_ll(a3, a4), 0, 0);
         case VNR_PWRITE64:
-            vmia_flush_shm();
             return (long)vmia_syscall(VNR_PWRITE64, a0, vmia_arg(a1), vmia_arg(a2), vmia_ll(a3, a4), 0, 0);
         case VNR_LSEEK:
             return (long)vmia_syscall(VNR_LSEEK, a0, (int64_t)a1, a2, 0, 0, 0);
@@ -743,7 +783,6 @@ long __vmia_musl_syscall(long n, long a0, long a1, long a2, long a3, long a4, lo
         case VNR_PWRITEV:
         case VNR_PREADV2:
         case VNR_PWRITEV2: {
-            if (n == VNR_PWRITEV || n == VNR_PWRITEV2) vmia_flush_shm();
             const struct iovec *iov = (const struct iovec *)(uintptr_t)a1;
             int cnt = (int)a2;
             if (cnt < 0 || cnt > 1024) return -EINVAL;
@@ -923,7 +962,9 @@ long __vmia_musl_syscall(long n, long a0, long a1, long a2, long a3, long a4, lo
         }
         case VNR_FUTEX: {
             int cmd = (int)a1 & 0x7f;
-            if ((cmd == 0 /* FUTEX_WAIT */ || cmd == 9 /* FUTEX_WAIT_BITSET */) && a3) {
+            if ((cmd == 0 /* FUTEX_WAIT */ || cmd == 6 /* FUTEX_LOCK_PI */ ||
+                 cmd == 9 /* FUTEX_WAIT_BITSET */ || cmd == 11 /* FUTEX_WAIT_REQUEUE_PI */ ||
+                 cmd == 13 /* FUTEX_LOCK_PI2 */) && a3) {
                 const struct timespec *ts = (const struct timespec *)(uintptr_t)a3;
                 vmia_ts64_t kts = { ts->tv_sec, (int64_t)ts->tv_nsec };
                 return (long)vmia_syscall(VNR_FUTEX, vmia_arg(a0), a1, a2, (int64_t)(uintptr_t)&kts,
@@ -1180,33 +1221,51 @@ char *dlerror(void) {
     return g_dlerror_buf;
 }
 
+static char g_dladdr_fname[4][512];
+static char g_dladdr_sname[4][256];
+static unsigned g_dladdr_slot = 0;
+
 int dladdr(const void *addr, Dl_info *info) {
-    (void)addr; (void)info;
-    return 0;
+    if (!addr || !info) return 0;
+    unsigned slot = __atomic_fetch_add(&g_dladdr_slot, 1, __ATOMIC_RELAXED) & 3u;
+    char *fbuf = g_dladdr_fname[slot];
+    char *sbuf = g_dladdr_sname[slot];
+    fbuf[0] = '\0';
+    sbuf[0] = '\0';
+    uint32_t out_ptrs[2] = {0, 0};
+    int64_t r = vmia_syscall(VNR_VMIA_DLADDR,
+                             (int64_t)(uintptr_t)addr,
+                             (int64_t)(uintptr_t)out_ptrs,
+                             (int64_t)(uintptr_t)fbuf, (int64_t)sizeof(g_dladdr_fname[0]),
+                             (int64_t)(uintptr_t)sbuf, (int64_t)sizeof(g_dladdr_sname[0]));
+    if (r <= 0) return 0;
+    info->dli_fname = fbuf[0] ? fbuf : NULL;
+    info->dli_fbase = (void *)(uintptr_t)out_ptrs[0];
+    info->dli_sname = ((r & 2) && sbuf[0]) ? sbuf : NULL;
+    info->dli_saddr = (r & 2) ? (void *)(uintptr_t)out_ptrs[1] : NULL;
+    return 1;
 }
 
 /* ---- musl thread-area & entry point (_start -> __libc_start_main) ---- */
 int __set_thread_area(void *p) {
-    __vmia_tp = (uintptr_t)p;
+    g_vmia_tp = (uintptr_t)p;
     return 0;
 }
 
-__attribute__((export_name("__vmia_get_tp")))
-uint32_t __vmia_get_tp(void) {
-    return (uint32_t)__vmia_tp;
-}
-
-__attribute__((export_name("__vmia_set_tp")))
-void __vmia_set_tp(uint32_t tp) {
-    __vmia_tp = (uintptr_t)tp;
-}
-
-__attribute__((export_name("__vmia_thread_entry")))
-void __vmia_thread_entry(uint32_t fn_ptr, uint32_t arg_ptr, uint32_t newtls) {
-    __vmia_tp = (uintptr_t)newtls;
-    int (*fn)(void *) = (int (*)(void *))(uintptr_t)fn_ptr;
-    int rc = fn ? fn((void *)(uintptr_t)arg_ptr) : 0;
-    __vmia_musl_syscall(93 /* NR_EXIT */, rc, 0, 0, 0, 0, 0);
+__attribute__((__export_name__("__vmia_thread_entry")))
+int __vmia_thread_entry(uint32_t fn_idx, uint32_t arg, uint32_t tls_tp, uint32_t ctid) {
+    g_vmia_tp = (uintptr_t)tls_tp;
+    int (*fn)(void *) = (int (*)(void *))(uintptr_t)fn_idx;
+    int rc = fn((void *)(uintptr_t)arg);
+    if (ctid) {
+#ifdef __wasm_atomics__
+        __atomic_store_n((volatile int *)(uintptr_t)ctid, 0, __ATOMIC_RELEASE);
+#else
+        *(volatile int *)(uintptr_t)ctid = 0;
+#endif
+        (void)vmia_syscall(VNR_FUTEX, (int64_t)(uintptr_t)ctid, 1 /* FUTEX_WAKE */, 1, 0, 0, 0);
+    }
+    return rc;
 }
 
 int __clone(int (*func)(void *), void *stack, int flags, void *arg, ...) {
@@ -1214,9 +1273,20 @@ int __clone(int (*func)(void *), void *stack, int flags, void *arg, ...) {
         va_list ap;
         va_start(ap, arg);
         int *ptid = va_arg(ap, int *);
-        void *newtls = va_arg(ap, void *);
+        void *tls = va_arg(ap, void *);
         int *ctid = va_arg(ap, int *);
         va_end(ap);
+        int64_t r = vmia_syscall(
+            VNR_VMIA_THREAD_SPAWN,
+            (int64_t)(uintptr_t)func,
+            (int64_t)(uintptr_t)stack,
+            (int64_t)(uintptr_t)arg,
+            (int64_t)(uintptr_t)tls,
+            (int64_t)(uintptr_t)ptid,
+            (int64_t)(uintptr_t)ctid
+        );
+        if (r != -ENOSYS) return (int)r;
+        /* Single-threaded vmia.wasm M:1 cooperative thread fallback via SYS_clone(CLONE_THREAD) */
         long mbuf = __vmia_musl_syscall(VNR_MMAP, 0, 65536, 3 /* PROT_READ|PROT_WRITE */,
                                         0x22 /* MAP_PRIVATE|MAP_ANONYMOUS */, -1, 0);
         if (mbuf < 0 && mbuf > -4096) return (int)mbuf;
@@ -1226,13 +1296,14 @@ int __clone(int (*func)(void *), void *stack, int flags, void *arg, ...) {
         uintptr_t stack_top = ((uintptr_t)stack) & ~(uintptr_t)15;
         long tid = __vmia_musl_syscall(220 /* NR_CLONE */, (long)flags, (long)stack_top,
                                        (long)(uintptr_t)func, (long)(uintptr_t)arg,
-                                       mbuf, (long)(uintptr_t)newtls);
+                                       mbuf, (long)(uintptr_t)tls);
         if (tid > 0) {
             if ((flags & 0x00100000 /* CLONE_PARENT_SETTID */) && ptid) *ptid = (int)tid;
             if ((flags & 0x01000000 /* CLONE_CHILD_SETTID */) && ctid) *ctid = (int)tid;
         }
         return (int)tid;
     }
+    (void)stack;
     if ((flags & 0x00000100 /* CLONE_VM */) && !(flags & 0x00004000 /* CLONE_VFORK */)) {
         return -ENOSYS;
     }
@@ -1243,14 +1314,6 @@ int __clone(int (*func)(void *), void *stack, int flags, void *arg, ...) {
         __builtin_unreachable();
     }
     return (int)pid;
-}
-
-void __unmapself(void *base, size_t size) {
-    if (base && size) {
-        __vmia_musl_syscall(VNR_MUNMAP, (long)(uintptr_t)base, (long)size, 0, 0, 0, 0);
-    }
-    __vmia_musl_syscall(93 /* NR_EXIT */, 0, 0, 0, 0, 0, 0);
-    __builtin_unreachable();
 }
 
 void __restore(void) {}
@@ -1273,7 +1336,11 @@ typedef struct {
     int val;
 } vmia_wasm_longjmp_args_t;
 
+#ifdef VMIA_MT_TLS
+static _Thread_local vmia_wasm_longjmp_args_t g_vmia_lj_args;
+#else
 static vmia_wasm_longjmp_args_t g_vmia_lj_args;
+#endif
 
 void __wasm_setjmp(void *env, uint32_t label, void *func_invocation_id) {
     vmia_wasm_jmp_buf_t *b = (vmia_wasm_jmp_buf_t *)env;
@@ -1347,11 +1414,16 @@ static size_t vmia_read_proc_file(const char *path, char *buf, size_t cap) {
     return total;
 }
 
-static void __vmia_init_libc_once(void) {
+__attribute__((__visibility__("default")))
+void __vmia_init_libc_once(void) {
     if (g_vmia_libc_inited) return;
     g_vmia_libc_inited = 1;
     size_t sp = 1; /* g_start_stack[0] = argc */
-    size_t alen = vmia_read_proc_file("/proc/self/cmdline", g_start_argv_buf, sizeof(g_start_argv_buf));
+    int64_t ar = vmia_syscall(VNR_VMIA_GET_ARGS, 0, (int64_t)(uintptr_t)g_start_argv_buf,
+                              (int64_t)(sizeof(g_start_argv_buf) - 1), 0, 0, 0);
+    size_t alen = ar > 0 ? (size_t)ar
+                         : vmia_read_proc_file("/proc/self/cmdline", g_start_argv_buf, sizeof(g_start_argv_buf));
+    g_start_argv_buf[alen] = '\0';
     size_t argc = 0;
     if (alen == 0) {
         g_start_stack[sp++] = (uintptr_t)"guest.wasm";
@@ -1368,28 +1440,19 @@ static void __vmia_init_libc_once(void) {
     g_start_stack[0] = argc;
     g_start_stack[sp++] = 0; /* argv[argc] = NULL */
 
-    size_t elen = vmia_read_proc_file("/proc/self/environ", g_start_env_buf, sizeof(g_start_env_buf));
-    size_t env_count = 0;
+    int64_t er = vmia_syscall(VNR_VMIA_GET_ARGS, 1, (int64_t)(uintptr_t)g_start_env_buf,
+                              (int64_t)(sizeof(g_start_env_buf) - 1), 0, 0, 0);
+    size_t elen = er > 0 ? (size_t)er
+                         : vmia_read_proc_file("/proc/self/environ", g_start_env_buf, sizeof(g_start_env_buf));
+    g_start_env_buf[elen] = '\0';
     if (elen > 0) {
         size_t i = 0;
         while (i < elen && sp < 980) {
             if (g_start_env_buf[i] != '\0') {
                 g_start_stack[sp++] = (uintptr_t)&g_start_env_buf[i];
-                ++env_count;
                 while (i < elen && g_start_env_buf[i] != '\0') ++i;
             }
             ++i;
-        }
-    }
-    if (env_count == 0) {
-        g_start_stack[sp++] = (uintptr_t)"HOME=/root";
-        g_start_stack[sp++] = (uintptr_t)"PATH=/usr/local/bin:/usr/bin:/bin";
-        g_start_stack[sp++] = (uintptr_t)"TERM=xterm-256color";
-        if (vmia_syscall(48 /* SYS_faccessat */, -100 /* AT_FDCWD */, (int64_t)(uintptr_t)"/run/vmia/wayland-0", 0, 0, 0, 0) == 0) {
-            g_start_stack[sp++] = (uintptr_t)"XDG_RUNTIME_DIR=/run/vmia";
-            g_start_stack[sp++] = (uintptr_t)"WAYLAND_DISPLAY=wayland-0";
-            if (vmia_syscall(48 /* SYS_faccessat */, -100, (int64_t)(uintptr_t)"/etc/fonts/fonts.conf", 0, 0, 0, 0) == 0)
-                g_start_stack[sp++] = (uintptr_t)"FONTCONFIG_FILE=/etc/fonts/fonts.conf";
         }
     }
     g_start_stack[sp++] = 0; /* envp[envc] = NULL */
@@ -1417,46 +1480,3 @@ void _start(void) {
            : main ? main((int)g_start_argc, g_start_argv) : 0;
     exit(rc);
 }
-
-/* ---- Standard C/POSIX functions moved out of Zig's musl/src into Zig lib/c ---- */
-/* Marked weak so full upstream musl-1.2.5 strong definitions win when present. */
-__attribute__((__weak__)) int abs(int a) { return a > 0 ? a : -a; }
-__attribute__((__weak__)) long labs(long a) { return a > 0 ? a : -a; }
-__attribute__((__weak__)) long long llabs(long long a) { return a > 0 ? a : -a; }
-__attribute__((__weak__)) intmax_t imaxabs(intmax_t a) { return a > 0 ? a : -a; }
-
-__attribute__((__weak__)) void bzero(void *s, size_t n) {
-    memset(s, 0, n);
-}
-
-static inline int vmia_tolower_ascii(int c) {
-    return (c >= 'A' && c <= 'Z') ? (c | 32) : c;
-}
-
-__attribute__((__weak__)) int strcasecmp(const char *_l, const char *_r) {
-    const unsigned char *l = (const unsigned char *)_l;
-    const unsigned char *r = (const unsigned char *)_r;
-    for (; *l && *r && (*l == *r || vmia_tolower_ascii(*l) == vmia_tolower_ascii(*r)); l++, r++) {}
-    return vmia_tolower_ascii(*l) - vmia_tolower_ascii(*r);
-}
-
-__attribute__((__weak__)) int strncasecmp(const char *_l, const char *_r, size_t n) {
-    const unsigned char *l = (const unsigned char *)_l;
-    const unsigned char *r = (const unsigned char *)_r;
-    if (!n--) return 0;
-    for (; *l && *r && n && (*l == *r || vmia_tolower_ascii(*l) == vmia_tolower_ascii(*r)); l++, r++, n--) {}
-    return vmia_tolower_ascii(*l) - vmia_tolower_ascii(*r);
-}
-
-__attribute__((__weak__)) int __strcasecmp_l(const char *l, const char *r, locale_t loc) {
-    (void)loc;
-    return strcasecmp(l, r);
-}
-
-__attribute__((__weak__)) int __strncasecmp_l(const char *l, const char *r, size_t n, locale_t loc) {
-    (void)loc;
-    return strncasecmp(l, r, n);
-}
-
-weak_alias(__strcasecmp_l, strcasecmp_l);
-weak_alias(__strncasecmp_l, strncasecmp_l);

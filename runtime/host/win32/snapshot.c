@@ -232,6 +232,32 @@ static int members(int checking) {
     return error;
 }
 
+// Waits until no process of the instance is ending (kernel_ptable_ending): one that has begun to
+// exit (exit_process's kernel_ptable_begin_exit) is no longer a worker that freezes, nor yet the
+// zombie the snapshot keeps in the process table; listed as a member it would never freeze, and the
+// capture time out. It becomes a zombie once the broker sees its host process end
+// (kernel_instance_process_gone). As wait_member, by looking again, 15 seconds at most
+// (refactor/11-snapshot.md, "成员是冻结之后的进程").
+static int settle_members(void) {
+    KernelProcessTable *table = kernel_process_table(served->process);
+    ULONGLONG start = GetTickCount64();
+    for (;;) {
+        int ending = 0;
+        int32_t ids[64];
+        int32_t after = 0;
+        for (;;) {
+            int count = kernel_ptable_list(table, after, 0, ids, 64);
+            for (int i = 0; i < count && !ending; ++i)
+                ending = ids[i] != served->process->pid && kernel_ptable_ending(table, ids[i]) == KERNEL_PID_ENDING;
+            if (ending || count < 64) break;
+            after = ids[count - 1];
+        }
+        if (!ending) return 0;
+        if (GetTickCount64() - start > 15000) return -LINUX_ETIMEDOUT;
+        Sleep(1);
+    }
+}
+
 // All threads in the only guest process can park on the existing control
 // task. Recheck membership under the freeze before using the single-process
 // format. The control stream already frames large writes.
@@ -282,7 +308,9 @@ static int take_members(int same_cpu, int (*emit)(void *, const void *, size_t),
         return kernel_snapshot_fail(message, capacity, -LINUX_EBUSY, "the previous capture has not thawed");
     memset(windows_checkpoint->member, 0, sizeof(windows_checkpoint->member));
     windows_checkpoint->same_cpu = same_cpu;
-    int error = members(0);
+    int error = settle_members();
+    if (error) return kernel_snapshot_fail(message, capacity, error, "a process of the instance did not finish exiting");
+    error = members(0);
     if (error) return kernel_snapshot_fail(message, capacity, error, "cannot enumerate the session's live workers");
     unsigned count = windows_checkpoint->count;
     if (count == 1) {

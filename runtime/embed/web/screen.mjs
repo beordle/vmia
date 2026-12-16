@@ -58,7 +58,8 @@ async function webgpuScreen(canvas) {
   if (!globalThis.navigator?.gpu) return null;
   const adapter = await navigator.gpu.requestAdapter();
   if (!adapter) return null;
-  const device = await adapter.requestDevice();
+  const requiredFeatures = adapter.features.has('float32-filterable') ? ['float32-filterable'] : [];
+  const device = await adapter.requestDevice({requiredFeatures});
   device.addEventListener('uncapturederror', event => console.error(`screen (WebGPU): ${event.error.message}`));
   const context = canvas.getContext('webgpu');
   if (!context) return null;

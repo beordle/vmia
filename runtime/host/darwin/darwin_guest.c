@@ -10,6 +10,7 @@
 // (darwin_file.h).
 
 #include "darwin_guest.h"
+#include "engine/wasm32/wasm32_vm.h"
 #include "display/display_cocoa.h"
 #include "gui_qos.h"
 #include "core/task/darwin_cfprefsd.h"
@@ -72,6 +73,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
@@ -866,8 +868,16 @@ typedef struct DarwinExec {
     int ready;
 } DarwinExec;
 
+static DarwinWasm32Runner wasm32_runner;
+
+void darwin_guest_set_wasm32_runner(DarwinWasm32Runner runner) { wasm32_runner = runner; }
+
 static int exec_prepare(void *context, KernelFiles *files, KernelProgram *program) {
     (void)context;
+    if (wasm32_runner && wasm32_is_magic(program->exec.contents.data, program->exec.contents.size)) {
+        program->machine = GUEST_AARCH64;
+        return 0;
+    }
     return root.process.machine == GUEST_AARCH64
                ? prepare_program(files, program)
                : kernel_program_prepare(files, root.process.machine, program);
@@ -875,6 +885,7 @@ static int exec_prepare(void *context, KernelFiles *files, KernelProgram *progra
 
 static int exec_check(void *context, const KernelProgram *program) {
     (void)context;
+    if (wasm32_runner && wasm32_is_magic(program->exec.contents.data, program->exec.contents.size)) return 0;
     return task.engine->check && task.engine->check(program) ? -LINUX_ENOEXEC : 0;
 }
 
@@ -902,11 +913,28 @@ static int exec_elsewhere(void *context, KernelTask *caller, KernelProgram *prog
 
 static int exec_build(void *context, KernelTask *caller, KernelProgram *program) {
     (void)context, (void)caller;
+    if (wasm32_runner && wasm32_is_magic(program->exec.contents.data, program->exec.contents.size)) return 0;
     return task.engine->build ? task.engine->build(program) : 0;
 }
 
 static int exec_replace(void *context, KernelTask *caller, KernelProgram *program) {
-    (void)context, (void)caller;
+    DarwinExec *exec = context;
+    if (wasm32_runner && wasm32_is_magic(program->exec.contents.data, program->exec.contents.size)) {
+        darwin_guest_show_program(program);
+        if (exec && exec->ready >= 0) {
+            char installed = 1;
+            send(exec->ready, &installed, sizeof(installed), MSG_NOSIGNAL);
+            close(exec->ready);
+            exec->ready = -1;
+        }
+        char werr[256] = {0};
+        int rc = wasm32_runner(caller, program->exec.contents.data, program->exec.contents.size,
+                               program->exec.program[0] ? program->exec.program : program->exec.path,
+                               program->exec.argc, program->exec.argv, program->exec.envc, program->exec.envp,
+                               0, NULL, 0, werr, sizeof(werr));
+        if (rc == 125 && werr[0]) fprintf(stderr, "vmia: %s\n", werr);
+        _exit(rc & 0xff);
+    }
     int error = task.engine->replace(program);
     if (!error) darwin_guest_show_program(program);
     return error;
@@ -1266,9 +1294,21 @@ int darwin_guest_checkpoint_restored(void) {
         int in_dup = fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 3);
         int out_dup = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 3);
         if (in_dup >= 0 && out_dup >= 0) {
+            GuestFileDescription *notify = guest_file_retain(master);
             if (posix_pty_bridge_attach(master, in_dup, out_dup, -1)) {
                 close(in_dup);
                 close(out_dup);
+                guest_file_release(notify);
+            } else {
+                struct winsize ws = {.ws_col = 80, .ws_row = 24};
+                if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) && ioctl(STDIN_FILENO, TIOCGWINSZ, &ws)) {
+                    ws.ws_col = 80;
+                    ws.ws_row = 24;
+                }
+                unsigned cols = ws.ws_col ? ws.ws_col : 80;
+                unsigned rows = ws.ws_row ? ws.ws_row : 24;
+                (void)kernel_pty_console_attached(guest_file_resource(notify), cols, rows);
+                guest_file_release(notify);
             }
         } else {
             if (in_dup >= 0) close(in_dup);
@@ -1643,6 +1683,7 @@ static pid_t fork_host_child(sigset_t *mask) {
     kernel_file_locks_before_fork();
     kernel_epoll_before_fork(host_events_registry());
     pid_t pid = fork();
+    if (!pid) kernel_ptable_after_fork();
     int error = errno;
     // fork copies descriptors, but not the thread blocked on the lifetime socket.
     if (!pid && task.lifetime && start_lifetime_watch()) _exit(125);
@@ -2695,9 +2736,10 @@ static void darwin_guest_on_exit_locked(int status, int signal_lock_held) {
         if (!getrusage(RUSAGE_SELF, &own))
             kernel_ptable_exit_usage(&shared_instance.processes, root.process.pid, usage_ns(own.ru_utime),
                                      usage_ns(own.ru_stime));
-        return;
+    } else {
+        darwin_instance_shared_exited(&shared_instance, getpid(), (status & 255) << 8);
     }
-    darwin_instance_shared_exited(&shared_instance, getpid(), (status & 255) << 8);
+    kernel_ptable_exit_begin(&shared_instance.processes);
 }
 
 void darwin_guest_on_exit(int status) { darwin_guest_on_exit_locked(status, 0); }

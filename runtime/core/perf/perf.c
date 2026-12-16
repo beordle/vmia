@@ -1213,7 +1213,8 @@ static int ring_create(PerfFile *file, KernelPerfEvent *event, uint64_t length, 
 // page of metadata and a power of two of data pages, the same length every time.
 static int file_memory_object(void *object, uint64_t end, uint64_t *offset, int64_t *handle, uint64_t *capacity,
                               uint64_t *inode) {
-    (void)offset; // the ring is mapped from offset 0, as the file
+    // As Linux's perf_mmap: the ring may only be mapped from offset 0.
+    if (offset && *offset != 0) return -LINUX_EINVAL;
     PerfFile *file = object;
     KernelPerf *perf = file->perf;
     KernelPerfEvent *event = file_event(file);

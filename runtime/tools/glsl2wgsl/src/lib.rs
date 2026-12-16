@@ -1009,7 +1009,7 @@ fn split_combined_image_samplers(spv_bytes: &[u8]) -> Option<Vec<u8>> {
             let set = var_set.get(&inst[1]).copied().unwrap_or(0);
             let bind = inst[3];
             out.extend_from_slice(&[(4 << 16) | 71, samp_var, 34, set]);
-            out.extend_from_slice(&[(4 << 16) | 71, samp_var, 33, bind + 1]);
+            out.extend_from_slice(&[(4 << 16) | 71, samp_var, 33, bind + 256]);
         } else if op == 27 && len >= 3 {
             out.extend_from_slice(inst);
             if !emitted_samp_ty {
@@ -1180,28 +1180,24 @@ fn lower_texel_buffers(spv_bytes: &[u8]) -> Option<Vec<u8>> {
             }
         }
 
-        // Emit storage buffer types & constant 0 right before the first OpVariable / OpFunction
-        if !emitted_types && (op == 59 || op == 54) {
-            emitted_types = true;
-            if need_u32_ty {
-                out.extend_from_slice(&[(4 << 16) | 21, u32_ty, 32, 0]);
-            }
-            out.extend_from_slice(&[(4 << 16) | 43, u32_ty, const_0, 0]); // OpConstant u32 0
-            let mut ks: Vec<u32> = tbo_plan.keys().copied().collect();
-            ks.sort_unstable();
-            for var_id in ks {
-                let &(vec4_ty, rta_ty, struct_ty, struct_ptr_ty, elem_ptr_ty, sampled_ty) = &tbo_plan[&var_id];
-                out.extend_from_slice(&[(4 << 16) | 23, vec4_ty, sampled_ty, 4]);       // OpTypeVector
-                out.extend_from_slice(&[(3 << 16) | 29, rta_ty, vec4_ty]);              // OpTypeRuntimeArray
-                out.extend_from_slice(&[(3 << 16) | 30, struct_ty, rta_ty]);            // OpTypeStruct
-                out.extend_from_slice(&[(4 << 16) | 32, struct_ptr_ty, 2, struct_ty]);  // OpTypePointer Uniform
-                out.extend_from_slice(&[(4 << 16) | 32, elem_ptr_ty, 2, vec4_ty]);      // OpTypePointer Uniform
-            }
-        }
-
+        // Emit u32_ty / const_0 once and each TBO's storage buffer types right before that TBO's
+        // own OpVariable, where `sampled_ty` (from OpTypeImage) is guaranteed already defined
+        // (Mesa Zink often places vertex-input OpVariables before OpTypeFloat).
         if op == 59 && len >= 4 && tbo_plan.contains_key(&inst[2]) {
+            if !emitted_types {
+                emitted_types = true;
+                if need_u32_ty {
+                    out.extend_from_slice(&[(4 << 16) | 21, u32_ty, 32, 0]);
+                }
+                out.extend_from_slice(&[(4 << 16) | 43, u32_ty, const_0, 0]); // OpConstant u32 0
+            }
             let var_id = inst[2];
-            let &(_, _, _, struct_ptr_ty, _, _) = &tbo_plan[&var_id];
+            let &(vec4_ty, rta_ty, struct_ty, struct_ptr_ty, elem_ptr_ty, sampled_ty) = &tbo_plan[&var_id];
+            out.extend_from_slice(&[(4 << 16) | 23, vec4_ty, sampled_ty, 4]);       // OpTypeVector
+            out.extend_from_slice(&[(3 << 16) | 29, rta_ty, vec4_ty]);              // OpTypeRuntimeArray
+            out.extend_from_slice(&[(3 << 16) | 30, struct_ty, rta_ty]);            // OpTypeStruct
+            out.extend_from_slice(&[(4 << 16) | 32, struct_ptr_ty, 2, struct_ty]);  // OpTypePointer Uniform
+            out.extend_from_slice(&[(4 << 16) | 32, elem_ptr_ty, 2, vec4_ty]);      // OpTypePointer Uniform
             out.extend_from_slice(&[(4 << 16) | 59, struct_ptr_ty, var_id, 2]); // Uniform (BufferBlock -> storage read)
         } else if op == 61 && len >= 4 && tbo_plan.contains_key(&inst[3]) {
             // OpLoad of TBO variable -> record alias and omit
@@ -1217,11 +1213,17 @@ fn lower_texel_buffers(spv_bytes: &[u8]) -> Option<Vec<u8>> {
             out.extend_from_slice(&[(6 << 16) | 65, elem_ptr_ty, ptr_id, var_id, const_0, coord]); // OpAccessChain
             out.extend_from_slice(&[(4 << 16) | 61, res_ty, res_id, ptr_id]);                       // OpLoad
         } else if op == 104 && len >= 4 && loaded_tbo.contains_key(&inst[3]) {
-            // OpImageQuerySize [res_ty, res_id, img_val] -> OpArrayLength [res_ty, res_id, var_id, 0]
+            // OpImageQuerySize [res_ty, res_id, img_val] -> OpArrayLength (u32) + OpBitcast to res_ty if needed
             let res_ty = inst[1];
             let res_id = inst[2];
             let var_id = loaded_tbo[&inst[3]];
-            out.extend_from_slice(&[(5 << 16) | 68, res_ty, res_id, var_id, 0]); // OpArrayLength
+            if res_ty == u32_ty {
+                out.extend_from_slice(&[(5 << 16) | 68, u32_ty, res_id, var_id, 0]); // OpArrayLength
+            } else {
+                let raw_len = alloc();
+                out.extend_from_slice(&[(5 << 16) | 68, u32_ty, raw_len, var_id, 0]); // OpArrayLength -> u32
+                out.extend_from_slice(&[(4 << 16) | 124, res_ty, res_id, raw_len]);   // OpBitcast -> i32
+            }
         } else {
             out.extend_from_slice(inst);
         }
@@ -1342,11 +1344,41 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
         }
     }
     // WebGPU WGSL has no @builtin(point_size); redirect any BuiltIn::PointSize output member to an unused @location(14).
+    // Also normalize Interpolation::Linear (NoPerspective) to Perspective on inter-stage locations so
+    // Mesa Zink's u_blitter / st_mesa fragment shaders (which decorate NoPerspective on FS only) match
+    // WebGPU's strict VS-output == FS-input interpolation validation.
     let mut patched_types = Vec::new();
     for (th, ty) in module.types.iter() {
         if let TypeInner::Struct { ref members, span } = ty.inner {
-            if members.iter().any(|m| matches!(m.binding, Some(naga::Binding::BuiltIn(naga::BuiltIn::PointSize)))) {
+            let mut has_dup_loc = false;
+            let mut loc_check: Vec<u32> = Vec::new();
+            for m in members {
+                if let Some(naga::Binding::Location { location, .. }) = m.binding {
+                    if loc_check.contains(&location) {
+                        has_dup_loc = true;
+                        break;
+                    }
+                    loc_check.push(location);
+                }
+            }
+            let needs_patch = has_dup_loc || members.iter().any(|m| {
+                matches!(
+                    m.binding,
+                    Some(naga::Binding::BuiltIn(naga::BuiltIn::PointSize))
+                        | Some(naga::Binding::Location { interpolation: Some(naga::Interpolation::Linear), .. })
+                )
+            });
+            if needs_patch {
                 let mut new_members = members.clone();
+                let mut seen_locs: Vec<u32> = Vec::new();
+                for m in &new_members {
+                    if let Some(naga::Binding::Location { location, .. }) = m.binding {
+                        if !seen_locs.contains(&location) {
+                            seen_locs.push(location);
+                        }
+                    }
+                }
+                let mut used_locs: Vec<u32> = Vec::new();
                 for m in &mut new_members {
                     if matches!(m.binding, Some(naga::Binding::BuiltIn(naga::BuiltIn::PointSize))) {
                         m.binding = Some(naga::Binding::Location {
@@ -1355,6 +1387,19 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                             sampling: None,
                             second_blend_source: false,
                         });
+                    } else if let Some(naga::Binding::Location { ref mut location, ref mut interpolation, .. }) = m.binding {
+                        if *interpolation == Some(naga::Interpolation::Linear) {
+                            *interpolation = Some(naga::Interpolation::Perspective);
+                        }
+                        if used_locs.contains(location) {
+                            let mut next = 13u32;
+                            while next > 0 && (seen_locs.contains(&next) || used_locs.contains(&next)) {
+                                next -= 1;
+                            }
+                            *location = next;
+                            seen_locs.push(next);
+                        }
+                        used_locs.push(*location);
                     }
                 }
                 patched_types.push((th, naga::Type { name: ty.name.clone(), inner: TypeInner::Struct { members: new_members, span } }));
@@ -1363,6 +1408,40 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
     }
     for (th, new_ty) in patched_types {
         module.types.replace(th, new_ty);
+    }
+    for ep in module.entry_points.iter_mut() {
+        let mut seen_arg_locs: Vec<u32> = Vec::new();
+        for arg in ep.function.arguments.iter() {
+            if let Some(naga::Binding::Location { location, .. }) = arg.binding {
+                if !seen_arg_locs.contains(&location) {
+                    seen_arg_locs.push(location);
+                }
+            }
+        }
+        let mut used_arg_locs: Vec<u32> = Vec::new();
+        for arg in ep.function.arguments.iter_mut() {
+            if let Some(naga::Binding::Location { ref mut location, ref mut interpolation, .. }) = arg.binding {
+                if *interpolation == Some(naga::Interpolation::Linear) {
+                    *interpolation = Some(naga::Interpolation::Perspective);
+                }
+                if used_arg_locs.contains(location) {
+                    let mut next = 13u32;
+                    while next > 0 && (seen_arg_locs.contains(&next) || used_arg_locs.contains(&next)) {
+                        next -= 1;
+                    }
+                    *location = next;
+                    seen_arg_locs.push(next);
+                }
+                used_arg_locs.push(*location);
+            }
+        }
+        if let Some(ref mut res) = ep.function.result {
+            if let Some(naga::Binding::Location { ref mut interpolation, .. }) = res.binding {
+                if *interpolation == Some(naga::Interpolation::Linear) {
+                    *interpolation = Some(naga::Interpolation::Perspective);
+                }
+            }
+        }
     }
     // WebGPU WGSL has no @builtin(base_instance) or @builtin(base_vertex); Mesa Zink emits
     // (InstanceIndex - BaseInstance) for GLSL gl_InstanceID and (VertexIndex - BaseVertex) for

@@ -1,10 +1,10 @@
 #ifndef _VMIA_MUSL_PTHREAD_ARCH_H
 #define _VMIA_MUSL_PTHREAD_ARCH_H
 
-extern uintptr_t __vmia_tp;
+extern uintptr_t __vmia_get_tp(void);
 
 static inline uintptr_t __get_tp(void) {
-    return __vmia_tp;
+    return __vmia_get_tp();
 }
 
 #define TLS_ABOVE_TP

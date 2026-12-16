@@ -667,7 +667,7 @@ static const _Atomic uint64_t *read_epoch(void *context, uint64_t addr, unsigned
     AArch64ShadowSpace *engine = context;
     const GuestMemory *memory = engine->host->memory;
     if (memory->lazy || memory->swap || !guest_memory_region_near(memory, addr, &engine->read_region)) return NULL;
-    const GuestRegion *r = &memory->regions[engine->read_region];
+    const GuestRegion *r = guest_region_at(memory, engine->read_region);
     unsigned access = GUEST_READ | GUEST_WRITE | GUEST_SHARED | GUEST_SYSV_SHARED | GUEST_NO_ACCESS;
     if ((r->permissions & access) != GUEST_READ || r->file || width > r->size - (addr - r->start.value))
         return NULL;
@@ -805,6 +805,10 @@ void aarch64_shadow_host_leave(AArch64ShadowSpace *engine) {
     if (!engine->watch.host_writers || !host_scopes) abort();
     --host_scopes;
     shadow_watch_host_leave(&engine->watch);
+}
+
+int aarch64_shadow_host_has_scope(void) {
+    return host_scopes != 0 || blocked_scopes != 0;
 }
 
 void aarch64_shadow_host_block(AArch64ShadowSpace *engine) {
@@ -1281,7 +1285,11 @@ retry:
     if (guest_pc & 3) return 0;
     uint64_t unit = guest_pc & ~(uint64_t)(FN_CODE_SIZE - 1);
     size_t need = SPACE_MIN_CODE;
-    AArch64ShadowPage *page;
+    // Fast path: any mapping removal or loss of GUEST_EXEC evicts the unit from engine->table
+    // under engine->lock, so a published page here is guaranteed mapped and executable without
+    // walking the VMA tree on every syscall return.
+    AArch64ShadowPage *page = published_page(engine, unit);
+    if (page) goto found;
     // Each time again: the lock may have been let go, and guest memory changed meanwhile.
     while (guest_memory_piece_prefix(engine->host->memory, (GuestAddress){unit}, FN_CODE_SIZE, GUEST_EXEC) == FN_CODE_SIZE) {
         page = published_page(engine, unit);
@@ -1354,6 +1362,11 @@ static uintptr_t lookup_unlocked(AArch64ShadowSpace *engine, AArch64ThreadState 
     __atomic_add_fetch(&engine->stats.unlocked_hits, 1, __ATOMIC_RELAXED);
     *found = page;
     return translation_of(page, guest_pc);
+}
+
+uintptr_t aarch64_shadow_lookup_pinned(AArch64ShadowSpace *engine, AArch64ThreadState *state, uint64_t guest_pc) {
+    AArch64ShadowPage *page;
+    return lookup_unlocked(engine, state, guest_pc, 1, &page);
 }
 
 // SIGSEGV, SIGILL and SIGTRAP, as the guest knows them.

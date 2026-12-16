@@ -946,6 +946,7 @@ static void check_dead_holder(void) {
     kernel_ptable_unlock_word(&object_lock);
     seen.dead = 0;
     alarm(0);
+    kernel_ptable_after_fork(); // synthetic dead-holder locks above intentionally omitted unlock
     free(records);
 }
 
@@ -1356,6 +1357,83 @@ static void check_watch_ready(void) {
     free(records);
 }
 
+typedef struct {
+    KernelProcessTable *table;
+    _Atomic uint32_t *lock1;
+    _Atomic uint32_t *lock2;
+    _Atomic int entered;
+    _Atomic int release;
+    _Atomic int done;
+} ExitDrainCtx;
+
+static void *exit_drain_holder(void *arg) {
+    ExitDrainCtx *ctx = arg;
+    kernel_ptable_lock_word(ctx->table, ctx->lock1);
+    atomic_store(&ctx->entered, 1);
+    while (!atomic_load(&ctx->release)) sched_yield();
+    // Nested shared lock while local_exiting is already 1 must still succeed so this thread can
+    // complete its critical section and release both locks cleanly.
+    kernel_ptable_lock_word(ctx->table, ctx->lock2);
+    kernel_ptable_unlock_word(ctx->lock2);
+    kernel_ptable_unlock_word(ctx->lock1);
+    atomic_store(&ctx->done, 1);
+    return NULL;
+}
+
+static void *exit_drain_waiter(void *arg) {
+    ExitDrainCtx *ctx = arg;
+    kernel_ptable_exit_begin(ctx->table);
+    atomic_store(&ctx->done, 1);
+    return NULL;
+}
+
+static void *exit_drain_trylock_probe(void *arg) {
+    ExitDrainCtx *ctx = arg;
+    int got = kernel_ptable_try_lock_word(ctx->table, ctx->lock2);
+    atomic_store(&ctx->done, got ? 2 : 1);
+    if (got) kernel_ptable_unlock_word(ctx->lock2);
+    return NULL;
+}
+
+static void check_exit_drain(void) {
+    KernelProcessTable table;
+    KernelPidTable *records = new_table(&table, &shared_host);
+    table.lock_host = getpid();
+    _Atomic uint32_t lock1 = 0, lock2 = 0;
+    ExitDrainCtx holder = {.table = &table, .lock1 = &lock1, .lock2 = &lock2};
+    ExitDrainCtx drainer = {.table = &table};
+    ExitDrainCtx probe = {.table = &table, .lock2 = &lock2};
+
+    pthread_t th_holder, th_drainer, th_probe;
+    CHECK_EQ(pthread_create(&th_holder, NULL, exit_drain_holder, &holder), 0);
+    while (!atomic_load(&holder.entered)) sched_yield();
+
+    // Start exit drain: must NOT finish while holder is still inside lock1. Wait for the gate
+    // itself, not a number of yields: the probe below must run once it is closed.
+    CHECK_EQ(pthread_create(&th_drainer, NULL, exit_drain_waiter, &drainer), 0);
+    while (!kernel_ptable_exit_begun()) sched_yield();
+    CHECK_EQ(atomic_load(&drainer.done), 0);
+
+    // While exiting, another thread must not acquire a brand-new outermost shared lock via try_lock.
+    CHECK_EQ(pthread_create(&th_probe, NULL, exit_drain_trylock_probe, &probe), 0);
+    CHECK_EQ(pthread_join(th_probe, NULL), 0);
+    CHECK_EQ(atomic_load(&probe.done), 1);
+
+    // Let holder finish (including nested lock2) and release lock1: drainer now returns cleanly,
+    // and both shared lock words are guaranteed unlocked (0).
+    atomic_store(&holder.release, 1);
+    CHECK_EQ(pthread_join(th_holder, NULL), 0);
+    CHECK_EQ(pthread_join(th_drainer, NULL), 0);
+    CHECK_EQ(atomic_load(&holder.done), 1);
+    CHECK_EQ(atomic_load(&drainer.done), 1);
+    CHECK_EQ(atomic_load(&lock1), 0u);
+    CHECK_EQ(atomic_load(&lock2), 0u);
+
+    // Reset process-local exit flag for subsequent tests in this process.
+    kernel_ptable_after_fork();
+    free(records);
+}
+
 int main(void) {
     check_watch_ready();
     check_allocation();
@@ -1387,5 +1465,6 @@ int main(void) {
     check_kernel_verdict();
     check_darwin_first_program();
     check_darwin_coalitions();
+    check_exit_drain();
     return check_result();
 }

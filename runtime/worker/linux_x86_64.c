@@ -91,6 +91,7 @@
 #include "core/host_sandbox.h"
 #include "core/instance/run_spec.h"
 #include "core/util/debug_options.h"
+#include "wasm32_guest.h"
 #include "core/instance/window_setting.h"
 #include "../host/linux/engine.h"
 #include "../host/linux/snapshot_lazy.h"
@@ -919,6 +920,7 @@ static _Noreturn void exit_process(WorkerProcess *self, int status) {
     kernel_tmpfs_rights_exit(&worker.instance.instance);
     posix_pty_bridge_flush();
     host_leak_check(); // a leak-checking build's report (host/linux/leak_check.h)
+    kernel_ptable_exit_begin(processes());
     _exit(status);
 }
 
@@ -931,6 +933,8 @@ static _Noreturn void exit_thread(LinuxGuestThread *thread, int status) {
     if (self->live_threads == 1) {
         if (!ends_alone(self)) {
             kernel_lock_release(task);
+            // The process table has the process ending now (kernel_ptable_ending); a test holds it so.
+            posix_snapshot_debug_exit_hold(self->process.instance, self->process.pid);
             exit_process(self, status);
         }
         // The host process goes on: run_thread ends the guest process once the thread is let go of.
@@ -1179,6 +1183,7 @@ __attribute__((noreturn)) static void thread_exit(KernelTask *task, int status) 
 __attribute__((noreturn)) static void process_exit(KernelTask *task, int status) { exit_process(worker_process(task->process), status); }
 __attribute__((noreturn)) static void process_dies(KernelTask *task, int signal) {
     (void)task;
+    kernel_ptable_exit_begin(processes());
     linux_signals_die(signal);
 }
 
@@ -1366,8 +1371,30 @@ static int exec_elsewhere(void *context, KernelTask *task, KernelProgram *progra
 
 // KernelExecHost.replace: the engine forgets the old program's code, the address space its
 // mappings, and the new program is installed in it.
+static int exec_prepare(void *context, KernelFiles *files, KernelProgram *program) {
+    KernelProcess *proc = (KernelProcess *)context;
+    if (wasm32_is_magic(program->exec.contents.data, program->exec.contents.size)) {
+        program->machine = proc ? proc->machine : LINUX_GUEST_MACHINE;
+        return 0;
+    }
+    GuestMachine target = proc ? (proc->dual_isa ? GUEST_ANY : proc->machine) : LINUX_GUEST_MACHINE;
+    return kernel_program_prepare(files, target, program);
+}
+
 static int exec_replace(void *context, KernelTask *task, KernelProgram *program) {
     (void)context;
+    if (wasm32_is_magic(program->exec.contents.data, program->exec.contents.size)) {
+        WorkerProcess *self = worker_process(task->process);
+        kernel_process_show(&self->process, &program->exec);
+        kernel_task_name_after(task, &program->exec);
+        char werr[256] = {0};
+        int rc = wasm32_guest_run(task, program->exec.contents.data, program->exec.contents.size,
+                                  program->exec.program[0] ? program->exec.program : program->exec.path,
+                                  program->exec.argc, program->exec.argv, program->exec.envc, program->exec.envp,
+                                  0, NULL, 0, werr, sizeof(werr));
+        if (rc == 125 && werr[0]) fprintf(stderr, "vmia: %s\n", werr);
+        _exit(rc & 0xff);
+    }
     LinuxGuestThread *thread = &task_thread(task)->guest;
     WorkerProcess *self = worker_process(task->process);
     if (self->space.memory.lazy) {
@@ -1392,12 +1419,12 @@ static int exec_replace(void *context, KernelTask *task, KernelProgram *program)
     return 0;
 }
 
-static const KernelExecHost exec_host = {.start_elsewhere = exec_elsewhere, .replace = exec_replace};
+static const KernelExecHost exec_host = {.prepare = exec_prepare, .start_elsewhere = exec_elsewhere, .replace = exec_replace};
 
 static int64_t exec_program(KernelTask *task, const uint64_t args[6]) {
     int gate_err = posix_snapshot_freeze_gate(task);
     if (gate_err) return gate_err;
-    return kernel_execve(task, task->process->files, task->process->memory, args, &exec_host, NULL);
+    return kernel_execve(task, task->process->files, task->process->memory, args, &exec_host, task->process);
 }
 
 // Ports the host may reach the guest's sockets at (-p):
@@ -2890,6 +2917,15 @@ static void restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineC
             fprintf(stderr, "vmia: cannot read the snapshot %s: %s\n", path, why);
             _exit(EXIT_WORKER_FAILURE);
         }
+        if ((size_t)status.st_size >= 8 && wasm32_is_snapshot_magic((const uint8_t *)data, (size_t)status.st_size)) {
+            char werr[256] = {0};
+            int rc = wasm32_guest_restore(&self->main_thread.task, (const uint8_t *)data, (size_t)status.st_size,
+                                          werr, sizeof(werr));
+            munmap(data, (size_t)status.st_size);
+            close(fd);
+            if (rc == 125 && werr[0]) fprintf(stderr, "vmia: %s\n", werr);
+            _exit(rc & 0xff);
+        }
     }
     char *remap;
     if (run_spec_remap(worker.spec, &remap)) fail("cannot allocate the remapped mounts");
@@ -3285,6 +3321,8 @@ const DebugOptionInfo linux_worker_debug_options[] = {
     {"aarch64-4k", NULL, "use 4 KiB guest pages for AArch64 Linux binaries"},
 #endif
     {"test-hooks", NULL, "for tests: the guest may ask for a descriptor's host handle"},
+    {"wasm-snap-out", "PATH", "write a VMIAWASM v3 snapshot of a native wasm32 guest to PATH"},
+    {"wasm-snap-after", "N", "capture native wasm32 snapshot after N stdout writes"},
     {NULL, NULL, NULL},
 };
 
@@ -3582,13 +3620,17 @@ int instance_run(const RunSpec *spec) {
         // Snapshot file is now closed: lock restored worker into the same seccomp-bpf cage.
         enter_worker_cage(spec, 0);
         GuestFileDescription *restored_pty = NULL;
+        GuestFileDescription *restored_pty_notify = NULL;
         if (!kernel_pty_attach_console(&worker.instance.instance, &self->files, &restored_pty) && restored_pty) {
             int in_dup = fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 3);
             int out_dup = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 3);
             if (in_dup >= 0 && out_dup >= 0) {
+                restored_pty_notify = guest_file_retain(restored_pty);
                 if (posix_pty_bridge_attach(restored_pty, in_dup, out_dup, -1)) {
                     close(in_dup);
                     close(out_dup);
+                    guest_file_release(restored_pty_notify);
+                    restored_pty_notify = NULL;
                 }
             } else {
                 if (in_dup >= 0) close(in_dup);
@@ -3604,6 +3646,23 @@ int instance_run(const RunSpec *spec) {
 #endif
         worker.engine = start_engine(self, &config);
         start_restored_threads(self);
+        if (restored_pty_notify) {
+            // Now that start_restored_threads has registered host PID/TID and armed signal delivery,
+            // update the console size and send SIGWINCH so a restored shell redraws its prompt.
+            unsigned cols = spec->tty_cols > 0 ? (unsigned)spec->tty_cols : 0;
+            unsigned rows = spec->tty_rows > 0 ? (unsigned)spec->tty_rows : 0;
+            if (!cols || !rows) {
+                struct winsize ws = {.ws_col = 80, .ws_row = 24};
+                if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) && ioctl(STDIN_FILENO, TIOCGWINSZ, &ws)) {
+                    ws.ws_col = 80;
+                    ws.ws_row = 24;
+                }
+                if (!cols) cols = ws.ws_col ? ws.ws_col : 80;
+                if (!rows) rows = ws.ws_row ? ws.ws_row : 24;
+            }
+            (void)kernel_pty_console_attached(guest_file_resource(restored_pty_notify), cols, rows);
+            guest_file_release(restored_pty_notify);
+        }
         start_control(self);
         posix_detach_ready();
         run_thread(&self->main_thread, NULL, NULL);
@@ -3647,6 +3706,22 @@ int instance_run(const RunSpec *spec) {
         int error = kernel_exec_search(&self->kernel_files, path, spec->argv.count, (char *const *)spec->argv.items,
                                      environment.count, (char *const *)environment.items, &prepared->program.exec);
         free(environment.items);
+        if (!error && wasm32_is_magic(prepared->program.exec.contents.data, prepared->program.exec.contents.size)) {
+            kernel_process_show(&self->process, &prepared->program.exec);
+            kernel_task_name_after(&self->main_thread.task, &prepared->program.exec);
+            const char *snap_out = debug_option("wasm-snap-out");
+            const char *snap_after_s = debug_option("wasm-snap-after");
+            uint64_t snap_after = snap_after_s ? (uint64_t)strtoull(snap_after_s, NULL, 10) : 0;
+            char werr[256] = {0};
+            int rc = wasm32_guest_run(&self->main_thread.task, prepared->program.exec.contents.data,
+                                      prepared->program.exec.contents.size,
+                                      prepared->program.exec.program[0] ? prepared->program.exec.program : path,
+                                      prepared->program.exec.argc, prepared->program.exec.argv,
+                                      prepared->program.exec.envc, prepared->program.exec.envp,
+                                      snap_out != NULL, snap_out, snap_after, werr, sizeof(werr));
+            if (rc == 125 && werr[0]) fprintf(stderr, "vmia: %s\n", werr);
+            _exit(rc & 0xff);
+        }
         GuestMachine target_machine = LINUX_GUEST_MACHINE;
 #if !defined(__aarch64__)
         if (!error) target_machine = detect_and_configure_guest_arch(self, &prepared->program.exec);

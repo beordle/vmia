@@ -250,6 +250,11 @@ static void test_cpuid(void) {
     guest_cpu_x86_cpuid(&v3, 0x80000001u, 0, r);
     CHECK_EQ(r[2], (1u << 0 | 1u << 5));
 
+    // 0x80000008: named baselines clamp linear address bits (15:8) to 48 even on 5-level (57-bit) hosts.
+    r[0] = (57u << 8) | 46u; r[1] = r[2] = r[3] = 0;
+    guest_cpu_x86_cpuid(&v3, 0x80000008u, 0, r);
+    CHECK_EQ(r[0], (48u << 8) | 46u);
+
     // Hypervisor leaves are hidden; other leaves (vendor, caches) are the host's.
     host_cpuid(0x40000000u, 0, r);
     guest_cpu_x86_cpuid(&v3, 0x40000000u, 0, r);

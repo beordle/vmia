@@ -248,6 +248,10 @@ struct WasmProcess {
     int native_wasm_shared;
     uint64_t native_wasm_mem_bytes;
     struct WasmProcess *native_wasm_fork_child;
+    NativeWasmSignal native_wasm_sigs[32];
+    uint8_t native_wasm_sig_top;
+    int native_wasm_restart;
+    int64_t native_wasm_ret;
     uint32_t native_wasm_exec_gen;
     // When the native wasm guest's current slice began (NATIVE_WASM_SLICE_NS), when its calls last
     // read the clock, every how many calls they do (NATIVE_WASM_CLOCK_NS) and how many are left.
@@ -2998,6 +3002,12 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
             t->native_wasm_restart = 0;
             native_wasm_resume_import((uint32_t)(uintptr_t)self, (uint32_t)t->task.tid, resume_val);
         }
+#ifdef __wasm_atomics__
+        // Its frames, unwound or parked, and what the JavaScript keeps of it (vmia.mjs on worker 0,
+        // mt_worker.mjs on the others) are in the instance of the worker that first ran it: it
+        // runs on there. Its process's other threads still run on any.
+        if (!t->sched.pinned) kernel_sched_pin(&t->sched, tls_worker_id);
+#endif
         int32_t code = native_wasm_run_import((uint32_t)(uintptr_t)self, (uint32_t)t->task.tid);
         if (code == -1) {
             kernel_current = NULL;
@@ -3030,7 +3040,7 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
         end = system_call(t);
     } else if (t->parked) {
         if (tls_worker_id != 0 && syscall_may_use_wisp(t->call.number, is_aarch64(self))) {
-            t->sched.pin_worker0 = 1;
+            kernel_sched_pin(&t->sched, 0);
             atomic_store_explicit(&worker.mt_wake_w0, 1, memory_order_release);
             end = KERNEL_SLICE_YIELD;
         } else {
@@ -3193,16 +3203,16 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
                 uint64_t nr = t->call.number;
                 if (tls_worker_id != 0 &&
                     ((worker.instance.instance.gpu && (nr == 16 || nr == 3 || nr == 60 || nr == 231)) ||
-                     syscall_may_use_wisp(nr, 0))) {
-                    // Worker 0 owns the browser's WebGPU/WebGL2 handles and JS WispNetwork;
+                     nr == 59 || nr == 322 || syscall_may_use_wisp(nr, 0))) {
+                    // Worker 0 owns WebGPU/WebGL2 handles, native_wasm_load, and JS WispNetwork;
                     // migrate this thread to Worker 0 and re-execute the syscall there.
                     t->s.rip -= 2;
-                    t->sched.pin_worker0 = 1;
+                    kernel_sched_pin(&t->sched, 0);
                     atomic_store_explicit(&worker.mt_wake_w0, 1, memory_order_release);
                     end = KERNEL_SLICE_YIELD;
                 } else {
                     end = system_call(t);
-                    if (nr == 42 && wasm_net_has_relayed()) t->sched.pin_worker0 = 1;
+                    if (nr == 42 && wasm_net_has_relayed()) kernel_sched_pin(&t->sched, 0);
                     if (nr == 9 || nr == 10 || nr == 11 || nr == 12 || nr == 25 || nr == 28 || nr == 30 || nr == 56 ||
                         nr == 57 || nr == 58 || nr == 59 || nr == 67 || nr == 322)
                         invalidate(self, 0, 0);
@@ -3450,6 +3460,25 @@ static const GuestAbi *native_wasm_abi_get(void) {
     return &native_wasm_abi_storage;
 }
 
+WASM_EXPORT("vmia_native_wasm_arg_pack")
+int32_t vmia_native_wasm_arg_pack(uint32_t proc, uint32_t which, uint8_t *buf, uint32_t cap) {
+    WasmProcess *self = (WasmProcess *)(uintptr_t)proc;
+    if (!self || !self->native_wasm || !buf || cap == 0) return -1;
+    char *const *vec = (which == 0) ? self->program.exec.argv : self->program.exec.envp;
+    size_t count = (which == 0) ? self->program.exec.argc : self->program.exec.envc;
+    if (!vec || count == 0) return 0;
+    uint32_t pos = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const char *s = vec[i];
+        if (!s) continue;
+        size_t len = strlen(s) + 1;
+        if (pos + len > cap) break;
+        memcpy(buf + pos, s, len);
+        pos += (uint32_t)len;
+    }
+    return (int32_t)pos;
+}
+
 WASM_EXPORT("vmia_native_wasm_pop_signal")
 int32_t vmia_native_wasm_pop_signal(uint32_t proc, NativeWasmSignal *out) {
     WasmProcess *self = (WasmProcess *)(uintptr_t)proc;
@@ -3533,7 +3562,7 @@ static int32_t native_wasm_spawn_thread_impl(uint32_t proc, uint32_t clear_child
     child->native_wasm_tp = tp;
     child->native_wasm_async_base = async_base;
 #ifdef __wasm_atomics__
-    if (!self->native_wasm_shared) child->sched.pin_worker0 = 1;
+    if (!self->native_wasm_shared) kernel_sched_pin(&child->sched, 0);
 #endif
     ++self->live_threads;
     kernel_task_link(&child->task);
@@ -3631,10 +3660,11 @@ int64_t vmia_native_wasm_syscall(uint32_t proc, uint64_t nr, uint64_t a0, uint64
     if (result.exited || task->exiting || worker.finished) {
         if (fork_child && result.value > 0 && !worker.finished) {
             /* Parent died on fork() return before JS could clone the child instance; terminate orphan cleanly. */
-            kernel_lock_acquire(&fork_child->main_thread.task, KSYS_LOCK_SIGNAL);
+            KernelTask holder = {.process = &fork_child->process};
+            kernel_lock_acquire(&holder, KSYS_LOCK_SIGNAL);
             kernel_process_end_request(&fork_child->process, 9 /* SIGKILL */);
             kernel_process_end_apply(&fork_child->process);
-            kernel_lock_release(&fork_child->main_thread.task);
+            kernel_lock_release(&holder);
         }
         if (action_out) *action_out = 1; // exited
         if (!result.exited) return worker.finished ? (worker.status & 0xff) : 128;
@@ -3645,6 +3675,69 @@ int64_t vmia_native_wasm_syscall(uint32_t proc, uint64_t nr, uint64_t a0, uint64
         if (action_out) *action_out = 4; // the slice is over: yield at the return
     }
     return out_val;
+}
+
+static _Atomic int32_t native_wasm_tid_seq = 10000;
+
+WASM_EXPORT("vmia_native_wasm_thread_new")
+uint32_t vmia_native_wasm_thread_new(uint32_t proc, uint32_t *tid_out) {
+    WasmProcess *self = (WasmProcess *)(uintptr_t)proc;
+    if (!self || !self->native_wasm) return 0;
+    WasmThread *child = aligned_alloc(64, (sizeof(WasmThread) + 63) & ~(size_t)63);
+    if (!child) return 0;
+    memset(child, 0, sizeof(*child));
+    child->process = self;
+    kernel_task_clone(&child->task, &self->main_thread.task, 1);
+    int32_t tid = atomic_fetch_add_explicit(&native_wasm_tid_seq, 1, memory_order_relaxed);
+    child->task.tid = tid;
+    KernelTask holder = {.process = &self->process};
+    kernel_lock_acquire(&holder, KSYS_LOCK_ALL);
+    ++self->live_threads;
+    kernel_task_link(&child->task);
+    kernel_lock_release(&holder);
+    if (tid_out) *tid_out = (uint32_t)tid;
+    return (uint32_t)(uintptr_t)child;
+}
+
+WASM_EXPORT("vmia_native_wasm_syscall_on")
+int64_t vmia_native_wasm_syscall_on(uint32_t proc, uint32_t thread_ptr, uint64_t nr, uint64_t a0, uint64_t a1,
+                                    uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, int32_t *action_out) {
+    WasmProcess *self = (WasmProcess *)(uintptr_t)proc;
+    WasmThread *t = (WasmThread *)(uintptr_t)thread_ptr;
+    if (action_out) *action_out = 0;
+    if (!self || !self->native_wasm || !t || t->process != self) return -LINUX_ENOSYS;
+    KernelTask *task = &t->task;
+    KernelTask *prev_cur = kernel_current;
+    kernel_current = task;
+    task->regs = &t->regs;
+    t->call = (GuestSyscall){.number = nr, .args = {a0, a1, a2, a3, a4, a5}, .regs = &t->regs};
+    GuestSyscallResult result = linux_aarch64_syscall(task, &t->call);
+    task->regs = NULL;
+    kernel_lock_release(task);
+    kernel_current = prev_cur;
+    if (result.exited || task->exiting || atomic_load_explicit(&worker.finished, memory_order_acquire)) {
+        if (action_out) *action_out = 1;
+        if (!result.exited) return atomic_load_explicit(&worker.finished, memory_order_acquire) ? (worker.status & 0xff) : 128;
+    }
+    return result.value;
+}
+
+WASM_EXPORT("vmia_native_wasm_thread_exit")
+void vmia_native_wasm_thread_exit(uint32_t proc, uint32_t thread_ptr) {
+    WasmProcess *self = (WasmProcess *)(uintptr_t)proc;
+    WasmThread *t = (WasmThread *)(uintptr_t)thread_ptr;
+    if (!self || !t || t->process != self || t == &self->main_thread) return;
+    KernelTask *task = &t->task;
+    KernelTask *prev_cur = kernel_current;
+    kernel_current = task;
+    kernel_lock_acquire(task, KSYS_LOCK_ALL);
+    kernel_task_exit(task);
+    if (self->live_threads > 1) --self->live_threads;
+    kernel_task_unlink(task);
+    kernel_lock_release(task);
+    kernel_current = prev_cur;
+    kernel_task_release(task);
+    free(t);
 }
 
 // ---- Programs -------------------------------------------------------------------------------------
@@ -3658,7 +3751,7 @@ static int install_program(WasmProcess *self, WasmThread *t) {
         t->native_wasm_ret = 0;
         self->native_wasm_fork_child = NULL;
 #ifdef __wasm_atomics__
-        t->sched.pin_worker0 = 1;
+        kernel_sched_pin(&t->sched, 0);
 #endif
         self->process.machine = GUEST_AARCH64;
         self->process.abi = native_wasm_abi_get();
@@ -3721,7 +3814,7 @@ static int exec_replace(void *context, KernelTask *task, KernelProgram *program)
         t->native_wasm_ret = 0;
         self->native_wasm_fork_child = NULL;
 #ifdef __wasm_atomics__
-        t->sched.pin_worker0 = 0;
+        kernel_sched_unpin(&t->sched);
 #endif
     }
     if (self == worker.first && worker.deferred) vmia_jit_plan(0, 0);
@@ -3833,7 +3926,7 @@ static int process_new(void *context, KernelTask *creator, KernelInprocessChild 
             child->main_thread.native_wasm_ret = 0;
             parent->native_wasm_fork_child = child;
 #ifdef __wasm_atomics__
-            child->main_thread.sched.pin_worker0 = 1;
+            kernel_sched_pin(&child->main_thread.sched, 0);
 #endif
         }
         if (parent->space.full_64bit) wasm_space_enable_64bit(&child->space);
@@ -3912,6 +4005,9 @@ static int64_t thread_start(void *context, KernelInprocessChild *child, int at_p
     self->live_threads = 1;
     kernel_task_link(&self->main_thread.task);
     kernel_sched_add(&worker.sched, &self->main_thread.sched, &self->main_thread.task);
+#ifdef __wasm_atomics__
+    if (self->native_wasm) kernel_sched_pin(&self->main_thread.sched, 0);
+#endif
     return HOST_PROCESS;
 }
 
@@ -5118,8 +5214,8 @@ int instance_start(const RunSpec *spec) {
     // Only worker 0 can compile and run live translations. Keep the initial
     // thread there before publishing the runnable queue to helpers. Forked
     // processes and additional guest threads remain eligible for any worker.
-    if (!aot.off && !aot.profiling && !aot.image_count && !self->main_thread.s.compat)
-        self->main_thread.sched.pin_worker0 = 1;
+    if (self->native_wasm || (!aot.off && !aot.profiling && !aot.image_count && !self->main_thread.s.compat))
+        kernel_sched_pin(&self->main_thread.sched, 0);
 #endif
     kernel_mutex_lock(&worker.mt_lock);
     atomic_store_explicit(&worker.mt_ready, 1, memory_order_release);

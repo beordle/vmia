@@ -63,6 +63,10 @@
 //                           then forks a child that waits for GO_FILE and exits 7, and waits for
 //                           it: prints "child 7" and "PASSED". run.sh makes FORK_FILE while a
 //                           snapshot waits before the freeze (`--debug snapshot-hold`)
+//   snapshot exit-held      forks a child that ends at once with exit (SYS_exit, its only thread:
+//                           not exit_group), and waits for it: prints "child 7" and "PASSED". Under
+//                           `--debug snapshot-exit-hold` the child's worker holds it mid-exit
+//                           (first thread gone, not yet a zombie) until a snapshot has listed it
 //
 // Output goes straight to descriptor 1 (dprintf), so that no stdio buffer is in a snapshot.
 
@@ -719,6 +723,18 @@ static int fork_later(const char *fork_file, const char *go) {
     return !ok;
 }
 
+static int exit_held(void) {
+    pid_t child = fork();
+    if (child < 0) return 1;
+    if (!child) syscall(SYS_exit, 7);
+    int status = 0;
+    if (waitpid(child, &status, 0) != child) return 3;
+    dprintf(1, "child %d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+    int ok = WIFEXITED(status) && WEXITSTATUS(status) == 7;
+    dprintf(1, ok ? "PASSED\n" : "FAILED\n");
+    return !ok;
+}
+
 int main(int argc, char **argv) {
     last_ns = monotonic_ns();
     if (argc == 2 && !strcmp(argv[1], "lazy-readers")) return lazy_readers();
@@ -736,6 +752,7 @@ int main(int argc, char **argv) {
     if (argc == 4 && !strcmp(argv[1], "pipe-capacity")) return pipe_capacity(argv[2], atoi(argv[3]));
     if (argc == 3 && !strcmp(argv[1], "pipe-slots")) return pipe_slots(argv[2]);
     if (argc == 4 && !strcmp(argv[1], "fork-later")) return fork_later(argv[2], argv[3]);
+    if (argc == 2 && !strcmp(argv[1], "exit-held")) return exit_held();
     dprintf(2, "usage: snapshot counter N | snapshot lazy-readers | snapshot state GO_FILE | snapshot signal GO_FILE | snapshot names N |"
                " snapshot mapped FILE | snapshot shm GO_FILE | snapshot pipe-capacity GO_FILE SIZE |"
                " snapshot pipe-slots GO_FILE\n");

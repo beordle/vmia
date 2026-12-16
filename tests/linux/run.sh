@@ -2254,6 +2254,28 @@ fi
 expect "$test_name" 0 $restore --root / "$out/$test_name.snap"
 expect_line "$test_name" stdout 'child 7'
 expect_line "$test_name" stdout PASSED
+# A member that is part-way through its exit (its only thread gone, not yet a zombie) when the
+# snapshot lists the processes is neither dropped as if it had ended, which left the taker alone to be
+# refused as "the instance has another process", nor a refusal: the snapshot waits for its zombie
+# and keeps it, and the restored parent's wait reaps it (refactor/11-snapshot.md, "成员是冻结之后的
+# 进程"). --debug snapshot-exit-hold holds the child there until the snapshot has listed it.
+test_name=snapshot-member-exiting
+if selected "$test_name"; then
+    for kind in .snap -run.out -run.err -snapshot.out -snapshot.err; do rm -f "$out/$test_name$kind"; done
+    $run --name "$test_name" --debug snapshot-exit-hold --cpu x86-64-v2 --root / "$out/snapshot" exit-held \
+        >"$out/$test_name-run.out" 2>"$out/$test_name-run.err" </dev/null &
+    guest=$!
+    if wait_line "$out/$test_name-run.err" 'snapshot-exit-hold: waiting'; then
+        timeout 30 "$vmia" snapshot "$test_name" "$out/$test_name.snap" \
+            >"$out/$test_name-snapshot.out" 2>"$out/$test_name-snapshot.err" </dev/null || :
+    fi
+    kill -9 "$guest" 2>/dev/null || :
+    wait "$guest" 2>/dev/null || :
+    [ -s "$out/$test_name.snap" ] || sed "s/^/    $test_name-snapshot: /" "$out/$test_name-snapshot.err" 2>/dev/null || :
+fi
+expect "$test_name" 0 $restore --root / "$out/$test_name.snap"
+expect_line "$test_name" stdout 'child 7'
+expect_line "$test_name" stdout PASSED
 # What a snapshot cannot hold is refused, and the guest goes on: a shared file mapping, and the
 # host's own CPU unless the snapshot may restore only on this CPU.
 test_name=snapshot-host-cpu

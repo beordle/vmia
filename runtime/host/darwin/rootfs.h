@@ -132,6 +132,8 @@ typedef struct {
     // KERNEL_FS_WALK or KERNEL_FS_LINK (the link's target in `path`). ROOTFS_CREATE: 0, or
     // KERNEL_HOSTFS_STAGES.
     int outcome;
+    // ROOTFS_OVERLAY_OPEN_*: 0 for upper layer, 1 for lower layer.
+    uint32_t layer;
     union {
         KernelStat stat;
         struct { uint64_t device; size_t prefix; } volume;

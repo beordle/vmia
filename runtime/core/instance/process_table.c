@@ -95,12 +95,61 @@ static int holder_gone(KernelProcessTable *table, uint32_t holder) {
     return host && !table->host->alive(table->context, host);
 }
 
+// Process-local tracking of threads currently holding any shared instance lock word.
+// Before a host process exits, kernel_ptable_exit_begin() closes the gate to new outermost lock
+// acquisitions and waits for all sibling threads currently inside a critical section to unlock.
+static _Atomic uint32_t local_locks_held;
+static _Atomic uint32_t local_exiting;
+static _Thread_local uint32_t thread_locks_held;
+
+static int enter_shared_lock(KernelProcessTable *table, int blocking) {
+    if (thread_locks_held > 0) {
+        // Already inside an outermost critical section: allow nested lock acquisition so this
+        // thread can finish and release all held locks.
+        atomic_fetch_add_explicit(&local_locks_held, 1, memory_order_acquire);
+        ++thread_locks_held;
+        return 1;
+    }
+    for (;;) {
+        if (atomic_load_explicit(&local_exiting, memory_order_acquire)) {
+            if (!blocking) return 0;
+            if (table && table->host && table->host->yield) table->host->yield();
+            continue;
+        }
+        atomic_fetch_add_explicit(&local_locks_held, 1, memory_order_seq_cst);
+        if (!atomic_load_explicit(&local_exiting, memory_order_seq_cst)) {
+            ++thread_locks_held;
+            return 1;
+        }
+        // Lost the race with kernel_ptable_exit_begin(): back out cleanly without touching *word.
+        atomic_fetch_sub_explicit(&local_locks_held, 1, memory_order_release);
+        if (!blocking) return 0;
+        if (table && table->host && table->host->yield) table->host->yield();
+    }
+}
+
+static void leave_shared_lock(void) {
+    if (thread_locks_held > 0) {
+        --thread_locks_held;
+        atomic_fetch_sub_explicit(&local_locks_held, 1, memory_order_release);
+    }
+}
+
 void kernel_ptable_lock_word(KernelProcessTable *table, _Atomic uint32_t *word) {
+    (void)enter_shared_lock(table, 1);
     uint32_t token = holder_token(table);
     for (unsigned spins = 0;; ++spins) {
         uint32_t holder = 0;
         if (atomic_compare_exchange_weak_explicit(word, &holder, token, memory_order_acquire, memory_order_relaxed))
             return;
+        // If this host process started exiting while we were still waiting for our outermost lock,
+        // drop our reservation and park so exit does not wait on another host process's lock.
+        if (thread_locks_held == 1 && atomic_load_explicit(&local_exiting, memory_order_acquire)) {
+            leave_shared_lock();
+            for (;;) {
+                if (table && table->host && table->host->yield) table->host->yield();
+            }
+        }
         if (spins < SPINS_BEFORE_YIELD) continue;
         if (table->host && table->host->yield) table->host->yield();
         if ((spins - SPINS_BEFORE_YIELD) % YIELDS_BEFORE_CHECK != YIELDS_BEFORE_CHECK - 1 || !holder) continue;
@@ -112,12 +161,35 @@ void kernel_ptable_lock_word(KernelProcessTable *table, _Atomic uint32_t *word) 
 }
 
 int kernel_ptable_try_lock_word(KernelProcessTable *table, _Atomic uint32_t *word) {
+    if (!enter_shared_lock(table, 0)) return 0;
     uint32_t holder = 0;
-    return atomic_compare_exchange_strong_explicit(word, &holder, holder_token(table), memory_order_acquire,
-                                                    memory_order_relaxed);
+    if (atomic_compare_exchange_strong_explicit(word, &holder, holder_token(table), memory_order_acquire,
+                                                memory_order_relaxed))
+        return 1;
+    leave_shared_lock();
+    return 0;
 }
 
-void kernel_ptable_unlock_word(_Atomic uint32_t *word) { atomic_store_explicit(word, 0, memory_order_release); }
+void kernel_ptable_unlock_word(_Atomic uint32_t *word) {
+    atomic_store_explicit(word, 0, memory_order_release);
+    leave_shared_lock();
+}
+
+void kernel_ptable_exit_begin(KernelProcessTable *table) {
+    atomic_store_explicit(&local_exiting, 1, memory_order_seq_cst);
+    for (unsigned spins = 0; spins < 1000000u; ++spins) {
+        if (atomic_load_explicit(&local_locks_held, memory_order_seq_cst) <= thread_locks_held) break;
+        if (spins >= SPINS_BEFORE_YIELD && table && table->host && table->host->yield) table->host->yield();
+    }
+}
+
+int kernel_ptable_exit_begun(void) { return atomic_load_explicit(&local_exiting, memory_order_acquire) != 0; }
+
+void kernel_ptable_after_fork(void) {
+    thread_locks_held = 0;
+    atomic_store_explicit(&local_locks_held, 0, memory_order_relaxed);
+    atomic_store_explicit(&local_exiting, 0, memory_order_relaxed);
+}
 
 static void lock(KernelProcessTable *table) { kernel_ptable_lock_word(table, &table->records->lock); }
 static void unlock(KernelProcessTable *table) { kernel_ptable_unlock_word(&table->records->lock); }
@@ -2687,6 +2759,21 @@ void kernel_ptable_begin_exit(KernelProcessTable *table, int32_t pid) {
     KernelPidRecord *record = live_process(table->records, pid);
     if (record) record->exiting = 1;
     unlock(table);
+}
+
+KernelPidEnding kernel_ptable_ending(KernelProcessTable *table, int32_t pid) {
+    lock(table);
+    KernelPidTable *records = table->records;
+    const KernelPidRecord *process = live_process(records, pid);
+    KernelPidEnding ending = KERNEL_PID_SETTLED;
+    if (process) {
+        ending = process->exiting || (process->flags & KERNEL_PID_HOST_GONE) ||
+                 __atomic_load_n(&process->fatal_signal, __ATOMIC_ACQUIRE) ||
+                 (process->leader_exited && surviving_thread(records, pid) == pid)
+                     ? KERNEL_PID_ENDING : KERNEL_PID_LIVE;
+    }
+    unlock(table);
+    return ending;
 }
 
 void kernel_ptable_dying(KernelProcessTable *table, int32_t pid, int signal) {

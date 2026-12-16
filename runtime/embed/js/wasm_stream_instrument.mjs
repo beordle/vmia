@@ -1239,62 +1239,6 @@ function makeFuelOnlyGlobalSection() {
   return new Uint8Array([...hdr, ...out]);
 }
 
-function collectAddressTakenFuncs(buf, sections) {
-  const elemSec = sections.find(s => s.id === 9);
-  if (!elemSec) return new Set();
-  const taken = new Set();
-  let p = elemSec.dataStart;
-  let n; [n, p] = readUleb(buf, p);
-  const skipConstExpr = () => {
-    while (p < elemSec.end) {
-      const op = buf[p++];
-      if (op === 0x0b) return;
-      if (op === 0x41 || op === 0x23) { [, p] = readSleb(buf, p); }
-      else if (op === 0x42) { p = readSleb64Skip(buf, p); }
-      else if (op === 0x43) p += 4;
-      else if (op === 0x44) p += 8;
-      else if (op === 0xd2) { let f; [f, p] = readUleb(buf, p); taken.add(f); }
-      else if (op === 0xd0) { [, p] = readSleb(buf, p); }
-      else return;
-    }
-  };
-  for (let i = 0; i < n; ++i) {
-    let flags; [flags, p] = readUleb(buf, p);
-    if (flags === 0) {
-      skipConstExpr();
-      let cnt; [cnt, p] = readUleb(buf, p);
-      for (let k = 0; k < cnt; ++k) { let f; [f, p] = readUleb(buf, p); taken.add(f); }
-    } else if (flags === 1 || flags === 3) {
-      p++; // elemkind
-      let cnt; [cnt, p] = readUleb(buf, p);
-      for (let k = 0; k < cnt; ++k) { let f; [f, p] = readUleb(buf, p); taken.add(f); }
-    } else if (flags === 2) {
-      [, p] = readUleb(buf, p); // tableidx
-      skipConstExpr();
-      p++; // elemkind
-      let cnt; [cnt, p] = readUleb(buf, p);
-      for (let k = 0; k < cnt; ++k) { let f; [f, p] = readUleb(buf, p); taken.add(f); }
-    } else if (flags === 4) {
-      skipConstExpr();
-      let cnt; [cnt, p] = readUleb(buf, p);
-      for (let k = 0; k < cnt; ++k) skipConstExpr();
-    } else if (flags === 5 || flags === 7) {
-      p++; // reftype
-      let cnt; [cnt, p] = readUleb(buf, p);
-      for (let k = 0; k < cnt; ++k) skipConstExpr();
-    } else if (flags === 6) {
-      [, p] = readUleb(buf, p); // tableidx
-      skipConstExpr();
-      p++; // reftype
-      let cnt; [cnt, p] = readUleb(buf, p);
-      for (let k = 0; k < cnt; ++k) skipConstExpr();
-    } else {
-      return null; // unknown segment flag: fall back to conservative all-functions
-    }
-  }
-  return taken;
-}
-
 function shiftGlobalRefsInElement(buf, elemSec, minIdx) {
   let p = elemSec.dataStart;
   let n; [n, p] = readUleb(buf, p);
@@ -1422,6 +1366,7 @@ export function instrumentNativeWasm(bytes, options = {}) {
   const definedGlobalTypes = [];
   const definedFuncTypeIdxs = [];
   let meta = null;
+  let hasDylink = false;
 
   for (const sec of sections) {
     let p = sec.dataStart;
@@ -1483,6 +1428,7 @@ export function instrumentNativeWasm(bytes, options = {}) {
       let nlen; [nlen, p] = readUleb(buf, p);
       const name = new TextDecoder().decode(buf.subarray(p, p + nlen));
       p += nlen;
+      if (name === 'dylink.0' || name === 'dylink') hasDylink = true;
       if (name === 'vmia.meta' && sec.dataEnd - p >= 12) {
         const dv = new DataView(buf.buffer, buf.byteOffset + p, sec.dataEnd - p);
         if (buf[p] === 0x56 && buf[p + 1] === 0x4d && buf[p + 2] === 0x49 && buf[p + 3] === 0x41) {
@@ -1495,7 +1441,7 @@ export function instrumentNativeWasm(bytes, options = {}) {
     }
   }
 
-  if (syscallFuncIdx < 0 || (meta && (meta.flags & 1) === 0)) {
+  if ((syscallFuncIdx < 0 && (!hasDylink || numImportedFuncs === 0)) || (meta && (meta.flags & 1) === 0)) {
     return {
       bytes: buf,
       dynamicAsyncBase: false,
@@ -1526,9 +1472,9 @@ export function instrumentNativeWasm(bytes, options = {}) {
   }
 
   // Only enable loop-header fuel preemption for multithreaded guests (modules exporting __vmia_thread_entry),
-  // unless explicitly overridden by options.loopFuel === false, options.singleThreaded, or vmia.meta SINGLE_THREADED flag.
+  // unless explicitly overridden by options.singleThreaded or vmia.meta SINGLE_THREADED flag.
   let enableLoopFuel = false;
-  if (options.loopFuel === false || options.singleThreaded === true || (meta && (meta.flags & VMIA_META_SINGLE_THREADED) !== 0)) {
+  if (options.singleThreaded === true || (meta && (meta.flags & VMIA_META_SINGLE_THREADED) !== 0)) {
     enableLoopFuel = false;
   } else if (options.singleThreaded === false) {
     enableLoopFuel = true;
@@ -1549,9 +1495,22 @@ export function instrumentNativeWasm(bytes, options = {}) {
   }
 
   // Taint analysis: bitset from vmia.meta or fast call + call_indirect opcode scan
-  const tainted = new Set([syscallFuncIdx]);
+  const tainted = new Set();
   const taintedSigs = new Set();
-  if (options.loopFuel !== false && meta && (meta.flags & 2) && meta.bitset.length > 0) {
+  const seedQueue = [];
+  if (syscallFuncIdx >= 0) {
+    tainted.add(syscallFuncIdx);
+    seedQueue.push(syscallFuncIdx);
+  }
+  if (hasDylink) {
+    for (let i = 0; i < numImportedFuncs; ++i) {
+      if (!tainted.has(i)) {
+        tainted.add(i);
+        seedQueue.push(i);
+      }
+    }
+  }
+  if (meta && (meta.flags & 2) && meta.bitset.length > 0) {
     for (let i = 0; i < numDefined; ++i) {
       if ((meta.bitset[i >> 3] >> (i & 7)) & 1) {
         const fidx = numImportedFuncs + i;
@@ -1588,8 +1547,7 @@ export function instrumentNativeWasm(bytes, options = {}) {
       }
       if (enableLoopFuel && sawLoop) loopSeeds.push(fidx);
     }
-    const addressTaken = collectAddressTakenFuncs(buf, sections);
-    const queue = [syscallFuncIdx];
+    const queue = seedQueue;
     for (const fidx of loopSeeds) {
       if (!tainted.has(fidx)) {
         tainted.add(fidx);
@@ -1607,17 +1565,15 @@ export function instrumentNativeWasm(bytes, options = {}) {
           }
         }
       }
-      if (!addressTaken || addressTaken.has(cal)) {
-        const sig = typeSig(allFuncTypes[cal]);
-        if (!taintedSigs.has(sig)) {
-          taintedSigs.add(sig);
-          const icallers = indirectCallersBySig.get(sig);
-          if (icallers) {
-            for (const caller of icallers) {
-              if (!tainted.has(caller)) {
-                tainted.add(caller);
-                queue.push(caller);
-              }
+      const sig = typeSig(allFuncTypes[cal]);
+      if (!taintedSigs.has(sig)) {
+        taintedSigs.add(sig);
+        const icallers = indirectCallersBySig.get(sig);
+        if (icallers) {
+          for (const caller of icallers) {
+            if (!tainted.has(caller)) {
+              tainted.add(caller);
+              queue.push(caller);
             }
           }
         }
@@ -2679,6 +2635,7 @@ function instrumentNativeWasm(bytes) {
   const definedGlobalTypes = [];
   const definedFuncTypeIdxs = [];
   let meta = null;
+  let hasDylink = false;
   // Whether functions this module cannot see may enter its table (an imported table, or a dynamic
   // library's): then any call_indirect may reach one that suspends.
   let tableImported = false;
@@ -2758,7 +2715,7 @@ function instrumentNativeWasm(bytes) {
     }
   }
 
-  if (syscallFuncIdx < 0 || (meta && (meta.flags & 1) === 0)) {
+  if ((syscallFuncIdx < 0 && (!hasDylink || numImportedFuncs === 0)) || (meta && (meta.flags & 1) === 0)) {
     return {
       bytes: buf,
       dynamicAsyncBase: false,

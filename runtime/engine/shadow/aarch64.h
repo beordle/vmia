@@ -260,6 +260,11 @@ void aarch64_shadow_thread_attach(AArch64ShadowSpace *engine, AArch64ThreadState
 // the lock"): what the caller found out under the lock before the call is to be found out again
 // after it.
 uintptr_t aarch64_shadow_enter_locked(AArch64ShadowSpace *engine, AArch64ThreadState *state, uint64_t guest_pc);
+// Lock-free translation lookup for a thread that stayed pinned (did not call
+// aarch64_shadow_leave_locked) across a non-blocking host call. Advances the thread's epoch
+// and returns the translated host PC, or 0 if the page is not published (caller must unpin and
+// fall back to aarch64_shadow_enter_locked).
+uintptr_t aarch64_shadow_lookup_pinned(AArch64ShadowSpace *engine, AArch64ThreadState *state, uint64_t guest_pc);
 // The thread exits, with the host's lock held: the engine takes back what it kept for it (its code
 // spaces). It must not enter translated code again.
 void aarch64_shadow_thread_exit(AArch64ThreadState *state);
@@ -304,6 +309,7 @@ int aarch64_shadow_write_fault(AArch64ShadowSpace *engine, uint64_t guest_addr, 
 // guest memory itself, no page is watched.
 void aarch64_shadow_host_enter(AArch64ShadowSpace *engine);
 void aarch64_shadow_host_leave(AArch64ShadowSpace *engine);
+int aarch64_shadow_host_has_scope(void);
 void aarch64_shadow_host_block(AArch64ShadowSpace *engine);
 void aarch64_shadow_host_unblock(AArch64ShadowSpace *engine);
 // The guest pc whose translation starts at `host_pc`, if one does (a safe point may interrupt

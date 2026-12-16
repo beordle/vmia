@@ -353,6 +353,11 @@ static int snapshot_pid(int fd, int start_fd, pid_t *pid) {
     size_t size = (size_t)status.st_size;
     void *data = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
     if (data == MAP_FAILED) return errno;
+    if (size >= 8 && memcmp(data, "VMIAWASM", 8) == 0) {
+        *pid = 1;
+        munmap(data, size);
+        return 0;
+    }
     SnapshotSession *session = calloc(1, sizeof(*session));
     int is_session = session ? snapshot_session_read(data, size, session) : -ENOMEM;
     int error = EINVAL;
@@ -785,6 +790,12 @@ static int probe_session_file(int fd, uint32_t *out_count, uint32_t out_pids[SNA
     size_t size = (size_t)st.st_size;
     void *data = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
     if (data == MAP_FAILED) return errno;
+    if (size >= 8 && memcmp(data, "VMIAWASM", 8) == 0) {
+        *out_count = 1;
+        out_pids[0] = 1;
+        munmap(data, size);
+        return 0;
+    }
     SnapshotSession *session = calloc(1, sizeof(*session));
     if (!session) {
         munmap(data, size);

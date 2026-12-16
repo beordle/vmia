@@ -671,18 +671,36 @@ static unsigned char *vfs_read_plist(KernelFiles *files, const char *path, size_
     *len_out = 0;
     if (!files || !path || !path[0]) return NULL;
     KernelPath kp;
-    if (kernel_path_resolve(files, KERNEL_AT_FDCWD, path, KERNEL_PATH_FOLLOW, &kp))
-        return NULL;
-    unsigned char *buf = NULL;
-    const KernelMount *m = kp.mount;
     KernelOpened opened = {0};
-    int err = (m && m->ops && m->ops->open)
-                  ? m->ops->open(m->fs, kp.node, kp.rest, KOPEN_RDONLY, 0, NULL, &opened)
-                  : -LINUX_ENOENT;
-    if (err == -LINUX_ENOENT && m && m->fallback && m->fallback->ops && m->fallback->ops->open) {
-        const char *rel = kernel_mount_relative_path(m->fallback, path);
-        if (rel) err = m->fallback->ops->open(m->fallback->fs, m->fallback->root, rel, KOPEN_RDONLY, 0, NULL, &opened);
+    int err = -LINUX_ENOENT;
+    if (!kernel_path_resolve(files, KERNEL_AT_FDCWD, path, KERNEL_PATH_FOLLOW | KERNEL_PATH_OPEN_READ, &kp)) {
+        const KernelMount *m = kp.mount;
+        if (kp.whole == KERNEL_PATH_OPEN_READ && m && m->open_tree) {
+            err = m->open_tree(m->fs, kp.rest, KOPEN_RDONLY, &opened, NULL);
+            if (err == KERNEL_FS_WALK || err == KERNEL_FS_LINK) {
+                kernel_path_release(&kp);
+                if (!kernel_path_resolve(files, KERNEL_AT_FDCWD, path, KERNEL_PATH_FOLLOW, &kp)) {
+                    m = kp.mount;
+                    err = (m && m->ops && m->ops->open)
+                              ? m->ops->open(m->fs, kp.node, kp.rest, KOPEN_RDONLY, 0, NULL, &opened)
+                              : -LINUX_ENOENT;
+                } else {
+                    return NULL;
+                }
+            }
+        } else {
+            err = (m && m->ops && m->ops->open)
+                      ? m->ops->open(m->fs, kp.node, kp.rest, KOPEN_RDONLY, 0, NULL, &opened)
+                      : -LINUX_ENOENT;
+        }
+        if (err == -LINUX_ENOENT && m && m->fallback && m->fallback->ops && m->fallback->ops->open) {
+            const char *rel = kernel_mount_relative_path(m->fallback, path);
+            if (rel) err = m->fallback->ops->open(m->fallback->fs, m->fallback->root, rel, KOPEN_RDONLY, 0, NULL, &opened);
+        }
+    } else {
+        return NULL;
     }
+    unsigned char *buf = NULL;
     if (!err) {
         GuestFdResource res = opened.resource;
         buf = malloc(CFPREFS_PLIST_MAX);
