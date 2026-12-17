@@ -22,6 +22,7 @@
 #include <signal.h>
 #include <sys/mman.h>
 #include <time.h>
+#include <unistd.h>
 #if defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
 #include <libkern/OSCacheControl.h>
 #endif
@@ -157,8 +158,112 @@ static int guest_read_vfs_cb(void *ctx, const char *path, uint8_t **out_bytes, s
     return 0;
 }
 
+#if defined(__APPLE__) || defined(__linux__)
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    int active;
+    int req;             // 1 when control thread requests a live VMIAWASM v4 snapshot
+    int ready;           // 1 when guest delivered snap_bytes and is paused awaiting resume
+    int resume_decision; // 0 = waiting, 1 = continue, 2 = exit
+    const uint8_t *snap_bytes;
+    size_t snap_size;
+} Wasm32CtlSnap;
+
+static Wasm32CtlSnap g_wasm32_ctl_snap = {
+    .mu = PTHREAD_MUTEX_INITIALIZER,
+    .cv = PTHREAD_COND_INITIALIZER,
+};
+
+static void wasm32_ctl_set_active(int on) {
+    pthread_mutex_lock(&g_wasm32_ctl_snap.mu);
+    g_wasm32_ctl_snap.active = on;
+    if (!on) {
+        g_wasm32_ctl_snap.req = 0;
+        g_wasm32_ctl_snap.ready = 0;
+        g_wasm32_ctl_snap.resume_decision = 0;
+        g_wasm32_ctl_snap.snap_bytes = NULL;
+        g_wasm32_ctl_snap.snap_size = 0;
+        pthread_cond_broadcast(&g_wasm32_ctl_snap.cv);
+    }
+    pthread_mutex_unlock(&g_wasm32_ctl_snap.mu);
+}
+
+int wasm32_guest_is_active(void) {
+    pthread_mutex_lock(&g_wasm32_ctl_snap.mu);
+    int a = g_wasm32_ctl_snap.active;
+    pthread_mutex_unlock(&g_wasm32_ctl_snap.mu);
+    return a;
+}
+
+int wasm32_guest_take_snapshot(int (*emit)(void *context, const void *data, size_t size),
+                               void *context, char *message, size_t capacity) {
+    pthread_mutex_lock(&g_wasm32_ctl_snap.mu);
+    if (!g_wasm32_ctl_snap.active) {
+        pthread_mutex_unlock(&g_wasm32_ctl_snap.mu);
+        if (message && capacity) snprintf(message, capacity, "wasm32 guest is not active");
+        return -3; // -ESRCH
+    }
+    g_wasm32_ctl_snap.req = 1;
+    g_wasm32_ctl_snap.ready = 0;
+    g_wasm32_ctl_snap.resume_decision = 0;
+    g_wasm32_ctl_snap.snap_bytes = NULL;
+    g_wasm32_ctl_snap.snap_size = 0;
+    while (g_wasm32_ctl_snap.active && !g_wasm32_ctl_snap.ready) {
+        pthread_cond_wait(&g_wasm32_ctl_snap.cv, &g_wasm32_ctl_snap.mu);
+    }
+    if (!g_wasm32_ctl_snap.ready || !g_wasm32_ctl_snap.snap_bytes || g_wasm32_ctl_snap.snap_size == 0) {
+        g_wasm32_ctl_snap.req = 0;
+        pthread_mutex_unlock(&g_wasm32_ctl_snap.mu);
+        if (message && capacity) snprintf(message, capacity, "wasm32 guest exited before snapshot completed");
+        return -3; // -ESRCH
+    }
+    const uint8_t *bytes = g_wasm32_ctl_snap.snap_bytes;
+    size_t sz = g_wasm32_ctl_snap.snap_size;
+    pthread_mutex_unlock(&g_wasm32_ctl_snap.mu);
+
+    // Stream the VMIAWASM v4 snapshot while the guest remains paused until resume_snapshot().
+    int err = 0;
+    size_t off = 0;
+    while (off < sz && err == 0) {
+        size_t chunk = (sz - off) > 65536u ? 65536u : (sz - off);
+        err = emit(context, bytes + off, chunk);
+        off += chunk;
+    }
+    if (err != 0) {
+        if (message && capacity) snprintf(message, capacity, "failed to stream VMIAWASM snapshot");
+        wasm32_guest_resume_snapshot(0);
+    }
+    return err;
+}
+
+void wasm32_guest_resume_snapshot(int end) {
+    pthread_mutex_lock(&g_wasm32_ctl_snap.mu);
+    g_wasm32_ctl_snap.req = 0;
+    g_wasm32_ctl_snap.resume_decision = end ? 2 : 1;
+    pthread_cond_broadcast(&g_wasm32_ctl_snap.cv);
+    pthread_mutex_unlock(&g_wasm32_ctl_snap.mu);
+}
+#else
+static void wasm32_ctl_set_active(int on) { (void)on; }
+int wasm32_guest_is_active(void) { return 0; }
+int wasm32_guest_take_snapshot(int (*emit)(void *context, const void *data, size_t size),
+                               void *context, char *message, size_t capacity) {
+    (void)emit; (void)context;
+    if (message && capacity) snprintf(message, capacity, "live wasm32 control snapshot unsupported on this host");
+    return -38;
+}
+void wasm32_guest_resume_snapshot(int end) { (void)end; }
+#endif
+
 static int guest_check_snapshot_cb(void *ctx, int *exit_after_snap) {
     Wasm32GuestCtx *g = (Wasm32GuestCtx *)ctx;
+#if defined(__APPLE__) || defined(__linux__)
+    if (__atomic_load_n(&g_wasm32_ctl_snap.req, __ATOMIC_ACQUIRE)) {
+        *exit_after_snap = 0;
+        return 1;
+    }
+#endif
     if (g->snap_out_path && !g->snap_taken && g->snap_after_writes > 0 &&
         g->stdout_writes >= g->snap_after_writes) {
         g->snap_taken = 1;
@@ -170,6 +275,27 @@ static int guest_check_snapshot_cb(void *ctx, int *exit_after_snap) {
 
 static void guest_on_snapshot_cb(void *ctx, const uint8_t *snap_bytes, size_t snap_size) {
     Wasm32GuestCtx *g = (Wasm32GuestCtx *)ctx;
+#if defined(__APPLE__) || defined(__linux__)
+    pthread_mutex_lock(&g_wasm32_ctl_snap.mu);
+    if (g_wasm32_ctl_snap.req) {
+        g_wasm32_ctl_snap.snap_bytes = snap_bytes;
+        g_wasm32_ctl_snap.snap_size = snap_size;
+        g_wasm32_ctl_snap.ready = 1;
+        pthread_cond_broadcast(&g_wasm32_ctl_snap.cv);
+        while (g_wasm32_ctl_snap.resume_decision == 0 && g_wasm32_ctl_snap.active) {
+            pthread_cond_wait(&g_wasm32_ctl_snap.cv, &g_wasm32_ctl_snap.mu);
+        }
+        int dec = g_wasm32_ctl_snap.resume_decision;
+        g_wasm32_ctl_snap.ready = 0;
+        g_wasm32_ctl_snap.resume_decision = 0;
+        g_wasm32_ctl_snap.snap_bytes = NULL;
+        g_wasm32_ctl_snap.snap_size = 0;
+        pthread_mutex_unlock(&g_wasm32_ctl_snap.mu);
+        if (dec == 2) _exit(0);
+        return;
+    }
+    pthread_mutex_unlock(&g_wasm32_ctl_snap.mu);
+#endif
     if (!g->snap_out_path) return;
     FILE *f = fopen(g->snap_out_path, "wb");
     if (f) {
@@ -725,8 +851,8 @@ int wasm32_guest_run(KernelTask *task, const uint8_t *raw_wasm, size_t raw_size,
         .ctx = &g,
         .syscall = guest_syscall_cb,
         .read_vfs_file = guest_read_vfs_cb,
-        .check_snapshot = snap_out_path ? guest_check_snapshot_cb : NULL,
-        .on_snapshot = snap_out_path ? guest_on_snapshot_cb : NULL,
+        .check_snapshot = guest_check_snapshot_cb,
+        .on_snapshot = guest_on_snapshot_cb,
     };
     uint8_t *jit_arena = wasm32_jit_arena_alloc(&g, &ops);
     wasm32_attach_guard_ops(&ops);
@@ -746,7 +872,9 @@ int wasm32_guest_run(KernelTask *task, const uint8_t *raw_wasm, size_t raw_size,
             wasm32_vm_set_ld_library_path(vm, envp[i] + 16);
         }
     }
+    wasm32_ctl_set_active(1);
     int rc = wasm32_vm_run(vm, raw_wasm, raw_size, enable_asyncify || (snap_out_path != NULL), err_buf, err_cap);
+    wasm32_ctl_set_active(0);
     wasm32_vm_destroy(vm);
     wasm32_jit_arena_free(jit_arena);
 #if defined(_WIN32) || defined(__APPLE__) || defined(__linux__)
@@ -765,6 +893,8 @@ int wasm32_guest_restore(KernelTask *task, const uint8_t *snap_bytes, size_t sna
         .ctx = &g,
         .syscall = guest_syscall_cb,
         .read_vfs_file = guest_read_vfs_cb,
+        .check_snapshot = guest_check_snapshot_cb,
+        .on_snapshot = guest_on_snapshot_cb,
     };
     uint8_t *jit_arena = wasm32_jit_arena_alloc(&g, &ops);
     wasm32_attach_guard_ops(&ops);
@@ -778,7 +908,9 @@ int wasm32_guest_restore(KernelTask *task, const uint8_t *snap_bytes, size_t sna
         if (err_buf && err_cap) snprintf(err_buf, err_cap, "cannot allocate wasm32 vm");
         return 125;
     }
+    wasm32_ctl_set_active(1);
     int rc = wasm32_vm_restore_and_run(vm, snap_bytes, snap_size, err_buf, err_cap);
+    wasm32_ctl_set_active(0);
     wasm32_vm_destroy(vm);
     wasm32_jit_arena_free(jit_arena);
 #if defined(_WIN32) || defined(__APPLE__) || defined(__linux__)

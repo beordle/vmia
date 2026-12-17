@@ -137,5 +137,7 @@ worker/linux_x86_64.c host_words host  futex words of host memory
 worker/linux_x86_64.c serving host  the in-process control channel carries out one command at a time
 worker/linux_x86_64.c worker instance  what the worker's guest processes share
 worker/wasm32_guest.c g_posix_sig_installed host  set once this host process has installed the SIGSEGV/SIGBUS handler that turns a wasm32 guest's out-of-bounds access into a trap
+worker/wasm32_guest.c g_wasm32_ctl_snap     host  synchronizes live control-channel VMIAWASM snapshot requests between the worker's control thread and the running wasm32 guest
+host/darwin/snapshot_gate.c gate_wasm32     host  function-pointer hooks registered by darwin workers so the snapshot gate can capture a running wasm32 guest
 
 display/wayland.c wl_debug host  the trace switch (WaylandOptions.debug) of the compositor this host process made last

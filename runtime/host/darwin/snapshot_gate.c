@@ -26,6 +26,12 @@
 
 static const DarwinSnapshotEngine *gate_engine; // set once the gate is served
 static int gate_is_leader;                      // 1 in the leader worker, 0 in forked/restored peers
+static DarwinWasm32SnapshotHooks gate_wasm32;
+
+void darwin_snapshot_gate_set_wasm32_hooks(const DarwinWasm32SnapshotHooks *hooks) {
+    if (hooks) gate_wasm32 = *hooks;
+    else memset(&gate_wasm32, 0, sizeof(gate_wasm32));
+}
 
 static int write_image(void *opaque, const void *data, size_t size) {
     (void)opaque;
@@ -99,6 +105,33 @@ static int darwin_capture_member_cb(void *host, unsigned index, uint32_t pid, Sn
 }
 
 static void take(int same_cpu) {
+    if (gate_wasm32.is_active && gate_wasm32.is_active() && gate_wasm32.take && gate_wasm32.resume) {
+        char err_msg[256] = {0};
+        int error = gate_wasm32.take(write_image, NULL, err_msg, sizeof(err_msg));
+        if (error) {
+            refuse(err_msg[0] ? err_msg : "wasm32 snapshot failed");
+            return;
+        }
+        const uint32_t end = 0;
+        uint32_t status = 0;
+        int stream_error = checkpoint_channel_send(WORKER_CHECKPOINT_FD, &end, sizeof(end));
+        if (!stream_error) stream_error = checkpoint_channel_read(WORKER_CHECKPOINT_FD, &status, sizeof(status));
+        if (!stream_error && !status) {
+            char answer = published();
+            if (answer == CHECKPOINT_COMMIT) {
+                gate_wasm32.resume(1);
+                darwin_host_end(0);
+            }
+            if (answer == CHECKPOINT_ABORT) {
+                gate_wasm32.resume(0);
+                return;
+            }
+            dprintf(gate_engine ? gate_engine->diagnostic_fd : STDERR_FILENO,
+                    "vmia: wasm32 snapshot publication was not confirmed, guest resumed\n");
+        }
+        gate_wasm32.resume(0);
+        return;
+    }
     KernelSnapshotSave save = {.same_cpu_only = same_cpu};
     darwin_guest_checkpoint_save(&save);
     MmSpace memory;

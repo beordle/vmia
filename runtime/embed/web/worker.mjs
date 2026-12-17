@@ -288,7 +288,7 @@ async function saveSnapshot(stop) {
   if (!vmia) return;
   try {
     const began = performance.now();
-    const blob = await vmia.snapshotAsync('rootfs', {blob: true});
+    const blob = await vmia.snapshotAsync('rootfs', {blob: true, stop});
     if (!blob || !blob.size) {
       postMessage({type: 'error', text: `vmia: no snapshot: ${vmia.snapshotError}`, save: true});
       return;
@@ -324,8 +324,26 @@ function fileSource(file) {
 async function loadSnapshot(data, wasm, output, settings) {
   const file = data.load;
   const head = new Uint8Array(await file.slice(0, 8).arrayBuffer());
-  if (new TextDecoder().decode(head.subarray(0, 4)) !== 'VMIA')
+  const magic8 = new TextDecoder().decode(head);
+  if (magic8.slice(0, 4) !== 'VMIA')
     throw new Error(`${data.loadName || 'the file'} is not a vmia snapshot`);
+  if (magic8 === 'VMIAWASM') {
+    postMessage({type: 'status', text: `Loading VMIAWASM snapshot ${data.loadName} (${(file.size / 1024).toFixed(1)} KiB)…`});
+    const response = await fetch(new URL(data.rootfsUrl || 'rootfs.pack', import.meta.url));
+    if (!response.ok) throw new Error(`rootfs.pack: ${response.status} ${response.statusText}`);
+    const pack = new Uint8Array(await response.arrayBuffer());
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const began = performance.now();
+    const instance = await Vmia.load(wasm, output);
+    instance.image('rootfs', pack);
+    vmia = instance;
+    for (const message of early.splice(0)) if (message.type !== 'resize') apply(message);
+    postMessage({type: 'ready', restored: true, terminal: true, text: `Loaded ${data.loadName} ` +
+      `(${(file.size / 1024).toFixed(1)} KiB VMIAWASM, restored in ${(performance.now() - began).toFixed(0)} ms)`});
+    const status = await instance.restoreNativeWasm(bytes, 'rootfs', null, {terminal: data.size});
+    if (!stopped) postMessage({type: 'exit', status});
+    return;
+  }
   postMessage({type: 'status', text: `Loading ${data.loadName} (${(file.size / 1048576).toFixed(1)} MiB)…`});
   const response = await fetch(new URL(data.rootfsUrl || 'rootfs.pack', import.meta.url));
   if (!response.ok) throw new Error(`rootfs.pack: ${response.status} ${response.statusText}`);
@@ -838,11 +856,12 @@ function apply(message) {
       return;
     }
     const isElf = bytes.length >= 4 && bytes[0] === 0x7f && bytes[1] === 0x45 && bytes[2] === 0x4c && bytes[3] === 0x46;
+    const isWasm = bytes.length >= 4 && bytes[0] === 0x00 && bytes[1] === 0x61 && bytes[2] === 0x73 && bytes[3] === 0x6d;
     const isExe = bytes.length >= 2 && bytes[0] === 0x4d && bytes[1] === 0x5a;
     const isScript = bytes.length >= 2 && bytes[0] === 0x23 && bytes[1] === 0x21;
-    const kind = isElf ? 'ELF' : isExe ? 'EXE' : isScript ? 'SCRIPT' : 'FILE';
+    const kind = isElf ? 'ELF' : isWasm ? 'WASM' : isExe ? 'EXE' : isScript ? 'SCRIPT' : 'FILE';
     postMessage({type: 'dropped', name: safeName, path: `/tmp/${safeName}`, kind, size: bytes.byteLength});
-    if (message.autoRun !== false && (isElf || isExe || isScript)) {
+    if (message.autoRun !== false && (isElf || isWasm || isExe || isScript)) {
       // With binfmt_misc registered (:DOSWin:M::MZ::/usr/bin/wine:), both ELF and EXE execute
       // uniformly via execve("/tmp/<name>").
       const cmd = isExe
