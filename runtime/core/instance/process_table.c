@@ -2894,6 +2894,10 @@ KernelPidEnding kernel_ptable_ending(KernelProcessTable *table, int32_t pid) {
     return ending;
 }
 
+void kernel_ptable_collect(KernelProcessTable *table) {
+    if (table && table->host && table->host->collect) table->host->collect(table->context);
+}
+
 void kernel_ptable_dying(KernelProcessTable *table, int32_t pid, int signal) {
     // No lock, as kernel_ptable_work: the record stays in its slot while its process lives, and
     // this may run in a host signal handler that interrupted the lock's holder.

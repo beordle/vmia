@@ -805,10 +805,18 @@ void kernel_ptable_dying(KernelProcessTable *table, int32_t pid, int signal);
 // (kernel_ptable_dying), its host process is gone (kernel_ptable_host_exited, under way), or its
 // first thread ended with no other thread left (kernel_ptable_remove_thread): its host process
 // ends next; KERNEL_PID_LIVE otherwise, a process whose first thread ended while others run
-// included. An ending process becomes a zombie (or a freed record) by itself, and both
+// included. An ending process becomes a zombie (or a freed record) by itself, or once its parent's
+// worker takes in the end of its host process (kernel_ptable_collect), and both
 // kernel_process_exit and kernel_instance_process_gone then notify Instance.task_exits.
 typedef enum { KERNEL_PID_LIVE = 0, KERNEL_PID_ENDING = 1, KERNEL_PID_SETTLED = 2 } KernelPidEnding;
 KernelPidEnding kernel_ptable_ending(KernelProcessTable *table, int32_t pid);
+// Tells the table what this host process knows of the ends of its children and has not told it yet
+// (KernelProcessTableHost.collect), as a wait does before it looks. A host takes them in on a
+// thread of its own as well (Linux: the reaper; macOS: the relay, darwin_guest_service_children),
+// but a snapshot's freeze holds macOS's relay back in every member, and an ending child whose end
+// only its parent's worker takes in becomes a zombie only through this meanwhile
+// (refactor/11-snapshot.md, "正在退出的成员等它成为僵尸").
+void kernel_ptable_collect(KernelProcessTable *table);
 // Save a host CPU sample before the worker exits, without publishing its wait status.
 void kernel_ptable_exit_usage(KernelProcessTable *table, int32_t pid, uint64_t user_ns, uint64_t system_ns);
 // The host process `host` ended with `status` (its host wait status, which is Linux's): what the
