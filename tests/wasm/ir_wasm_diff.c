@@ -1129,6 +1129,101 @@ static int check_chain_size(IrBlock *blocks, const IrBlock *const *list, IrInter
         memcpy(lstate + 16, &init_acc, 8);
         if (check_fixed(list, 1, lstate, interp, 20) || check_fixed(list, 1, lstate, interp, 4)) return 1;
     }
+    // Aggressive AOT v2: If-Then-Join loop (B0 -> [B1] -> B2 -> B0) + XMM v128 register promotion.
+    {
+        IrBlock *b0 = &blocks[0], *b1 = &blocks[1], *b2 = &blocks[2];
+        ir_block_reset(b0, 0x3000);
+        ir_begin_insn(b0, 0x3000);
+        IrValue cnt0 = ir_get(b0, IR_I64, 8);
+        IrValue bit = ir_cmp(b0, IR_NE, ir_bin(b0, IR_AND, cnt0, ir_const(b0, IR_I64, 1)), ir_const(b0, IR_I64, 0));
+        ir_term_branch(b0, bit, 0x3040, 0x3080);
+
+        ir_block_reset(b1, 0x3040);
+        ir_begin_insn(b1, 0x3040);
+        IrValue acc1 = ir_get(b1, IR_I64, 16);
+        IrValue cnt1 = ir_get(b1, IR_I64, 8);
+        ir_put(b1, 16, ir_bin(b1, IR_ADD, acc1, cnt1));
+        IrValue vx = ir_get(b1, IR_V128, 64);
+        IrValue vy = ir_get(b1, IR_V128, 80);
+        ir_put(b1, 64, ir_bin(b1, IR_XOR, vx, vy));
+        ir_term_jump(b1, 0x3080);
+
+        ir_block_reset(b2, 0x3080);
+        ir_begin_insn(b2, 0x3080);
+        IrValue cnt2 = ir_get(b2, IR_I64, 8);
+        IrValue ncnt = ir_bin(b2, IR_SUB, cnt2, ir_const(b2, IR_I64, 1));
+        ir_put(b2, 8, ncnt);
+        IrValue more = ir_cmp(b2, IR_NE, ncnt, ir_const(b2, IR_I64, 0));
+        ir_term_branch(b2, more, 0x3000, 0x30c0);
+
+        unsigned char s[STATE] = {0};
+        uint64_t icnt = 9, iacc = 3, x0 = 0x1122334455667788ULL, y0 = 0x0102030405060708ULL;
+        memcpy(s + 8, &icnt, 8);
+        memcpy(s + 16, &iacc, 8);
+        memcpy(s + 64, &x0, 8);
+        memcpy(s + 80, &y0, 8);
+        const int fuels[] = {1, 2, 3, 5, 7, 40};
+        for (size_t fi = 0; fi < sizeof fuels / sizeof fuels[0]; ++fi)
+            if (check_fixed(list, 3, s, interp, fuels[fi])) return 1;
+    }
+    // Aggressive AOT v2: Full Diamond If-Then-Else-Join loop (B0 -> B1|B2 -> B3 -> B0, inverted latch).
+    {
+        IrBlock *b0 = &blocks[0], *b1 = &blocks[1], *b2 = &blocks[2], *b3 = &blocks[3];
+        ir_block_reset(b0, 0x4000);
+        ir_begin_insn(b0, 0x4000);
+        IrValue cnt0 = ir_get(b0, IR_I64, 8);
+        IrValue odd = ir_cmp(b0, IR_NE, ir_bin(b0, IR_AND, cnt0, ir_const(b0, IR_I64, 1)), ir_const(b0, IR_I64, 0));
+        ir_term_branch(b0, odd, 0x4040, 0x4080);
+
+        ir_block_reset(b1, 0x4040);
+        ir_begin_insn(b1, 0x4040);
+        ir_put(b1, 16, ir_bin(b1, IR_ADD, ir_get(b1, IR_I64, 16), ir_get(b1, IR_I64, 8)));
+        ir_term_jump(b1, 0x40c0);
+
+        ir_block_reset(b2, 0x4080);
+        ir_begin_insn(b2, 0x4080);
+        ir_put(b2, 16, ir_bin(b2, IR_XOR, ir_get(b2, IR_I64, 16), ir_get(b2, IR_I64, 8)));
+        ir_term_jump(b2, 0x40c0);
+
+        ir_block_reset(b3, 0x40c0);
+        ir_begin_insn(b3, 0x40c0);
+        IrValue ncnt = ir_bin(b3, IR_SUB, ir_get(b3, IR_I64, 8), ir_const(b3, IR_I64, 1));
+        ir_put(b3, 8, ncnt);
+        IrValue done = ir_cmp(b3, IR_EQ, ncnt, ir_const(b3, IR_I64, 0));
+        ir_term_branch(b3, done, 0x4100, 0x4000); // inverted latch
+
+        unsigned char s[STATE] = {0};
+        uint64_t icnt = 8, iacc = 11;
+        memcpy(s + 8, &icnt, 8);
+        memcpy(s + 16, &iacc, 8);
+        const int fuels[] = {1, 2, 3, 5, 8, 40};
+        for (size_t fi = 0; fi < sizeof fuels / sizeof fuels[0]; ++fi)
+            if (check_fixed(list, 4, s, interp, fuels[fi])) return 1;
+    }
+    // Aggressive AOT v2: Early-Continue loop (B0 -> B0 | B1 -> B0).
+    {
+        IrBlock *b0 = &blocks[0], *b1 = &blocks[1];
+        ir_block_reset(b0, 0x5000);
+        ir_begin_insn(b0, 0x5000);
+        IrValue cnt0 = ir_bin(b0, IR_SUB, ir_get(b0, IR_I64, 8), ir_const(b0, IR_I64, 1));
+        ir_put(b0, 8, cnt0);
+        IrValue skip = ir_cmp(b0, IR_NE, ir_bin(b0, IR_AND, cnt0, ir_const(b0, IR_I64, 1)), ir_const(b0, IR_I64, 0));
+        ir_term_branch(b0, skip, 0x5000, 0x5040);
+
+        ir_block_reset(b1, 0x5040);
+        ir_begin_insn(b1, 0x5040);
+        ir_put(b1, 16, ir_bin(b1, IR_ADD, ir_get(b1, IR_I64, 16), ir_get(b1, IR_I64, 8)));
+        IrValue more = ir_cmp(b1, IR_NE, ir_get(b1, IR_I64, 8), ir_const(b1, IR_I64, 0));
+        ir_term_branch(b1, more, 0x5000, 0x5080);
+
+        unsigned char s[STATE] = {0};
+        uint64_t icnt = 10, iacc = 5;
+        memcpy(s + 8, &icnt, 8);
+        memcpy(s + 16, &iacc, 8);
+        const int fuels[] = {1, 2, 3, 5, 30};
+        for (size_t fi = 0; fi < sizeof fuels / sizeof fuels[0]; ++fi)
+            if (check_fixed(list, 2, s, interp, fuels[fi])) return 1;
+    }
     return 0;
 }
 
