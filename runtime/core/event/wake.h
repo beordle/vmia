@@ -99,6 +99,7 @@ typedef struct {
     // the threads of a process do beside each other (a send on one socket, a receive on another).
     KernelRwLock lock;
     KernelWakeWatch *watches[KERNEL_WAKE_BUCKETS]; // watches of the same point are adjacent
+    _Atomic uint32_t bucket_counts[KERNEL_WAKE_BUCKETS]; // lock-free empty-bucket check for notify_local
     // An optional process-local service on the same relay. The callback returns the delay until
     // its next check, or -1 when it only needs to run on the next notification.
     KernelWakePoint *service_point;
