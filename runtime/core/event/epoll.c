@@ -1996,12 +1996,18 @@ static void shared_epoll_scan_init(SharedEpollScan *scan, Instance *instance, in
     scan->instance = instance;
     scan->deadline = deadline;
     scan->state_limit = used;
-    if (used < sizeof(scan->inline_state)) {
-        memset(scan->inline_state, 0, used + 1u);
+    scan->nested_state = NULL;
+}
+
+static uint8_t *shared_epoll_scan_nested_state(SharedEpollScan *scan) {
+    if (scan->nested_state) return scan->nested_state;
+    if (scan->state_limit < sizeof(scan->inline_state)) {
+        memset(scan->inline_state, 0, scan->state_limit + 1u);
         scan->nested_state = scan->inline_state;
     } else {
-        scan->nested_state = calloc(used + 1u, sizeof(*scan->nested_state));
+        scan->nested_state = calloc(scan->state_limit + 1u, sizeof(*scan->nested_state));
     }
+    return scan->nested_state;
 }
 
 static void shared_epoll_scan_destroy(SharedEpollScan *scan) {
@@ -2110,8 +2116,10 @@ static int local_epoll_readable(KernelEpoll *ep, int64_t *deadline, int *changed
 }
 
 static int shared_epoll_readable(SharedEpollScan *scan, uint32_t slot, KernelObjectId id, int observe) {
-    if (!slot || slot > scan->state_limit || !scan->nested_state) return 0;
-    uint8_t *state = &scan->nested_state[slot];
+    if (!slot || slot > scan->state_limit) return 0;
+    uint8_t *states = shared_epoll_scan_nested_state(scan);
+    if (!states) return 0;
+    uint8_t *state = &states[slot];
     if (*state && (!observe || (*state & EPOLL_SCAN_OBSERVED))) return (*state & EPOLL_SCAN_READY) != 0;
     *state = EPOLL_SCAN_VISITED | (observe ? EPOLL_SCAN_OBSERVED : 0);
     KernelSharedEvents *events = scan->instance->events;

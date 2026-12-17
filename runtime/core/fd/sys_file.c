@@ -24,6 +24,7 @@
 #include "core/task/task.h"
 #include "core/task/call_memory.h"
 #include "core/task/clock.h"
+#include "core/util/spare_pool.h"
 #include "abi/darwin/sandbox.h"
 
 #include <stdatomic.h>
@@ -296,27 +297,7 @@ enum { NO_PARENT = 1 };
 // The stat of the directory that holds the last component of `path`: 0, an error, or NO_PARENT
 // for a path that names its start directory itself (a mount's root), whose parent core/ does not
 // know here.
-enum { PATH_SPARES = 4 };
-static _Atomic(KernelPath *) path_spares[PATH_SPARES];
-
-static KernelPath *path_spare_take(void) {
-    for (unsigned i = 0; i < PATH_SPARES; ++i) {
-        if (!atomic_load_explicit(&path_spares[i], memory_order_relaxed)) continue;
-        KernelPath *p = atomic_exchange_explicit(&path_spares[i], NULL, memory_order_acquire);
-        if (p) return p;
-    }
-    return malloc(sizeof(KernelPath));
-}
-
-static void path_spare_give(KernelPath *p) {
-    for (unsigned i = 0; i < PATH_SPARES; ++i) {
-        KernelPath *empty = NULL;
-        if (atomic_compare_exchange_strong_explicit(&path_spares[i], &empty, p,
-                                                    memory_order_release, memory_order_relaxed))
-            return;
-    }
-    free(p);
-}
+KERNEL_SPARE_POOL(path_spare, KernelPath, 4, sizeof(KernelPath))
 
 static int stat_parent(const KernelPath *path, KernelStat *out) {
     if (!*path->rest) return NO_PARENT;

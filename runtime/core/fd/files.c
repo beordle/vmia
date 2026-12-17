@@ -1,6 +1,7 @@
 // A process's file state, mount view and path resolution (core/fd/files.h).
 
 #include "files.h"
+#include "core/util/spare_pool.h"
 #include "core/fd/file_lock.h"
 #include "core/fs/dcache.h"
 #include "core/linux_errno.h"
@@ -984,43 +985,8 @@ static int walk_path(Resolve *at, const char *path, unsigned flags, int *trailin
 }
 
 // A walk's state is large (tens of KiB: a stack of levels, several paths), too large for the
-// stacks it runs on, and resolving a path is frequent: a few are kept for reuse, in slots any
-// thread takes one from with an exchange, instead of a malloc and free per resolution. Each slot
-// is a cache line of its own, and each thread starts at a slot of its own, so that the threads of
-// a process that resolve paths beside each other (KSYS_LOCK_PATH) do not pass one line around.
-enum { RESOLVE_SPARES = 8 };
-static struct {
-    _Atomic(Resolve *) spare;
-} __attribute__((aligned(64))) resolve_spares[RESOLVE_SPARES];
-
-static unsigned resolve_first(void) {
-    static _Atomic unsigned threads;
-    static _Thread_local unsigned first; // 1 + the slot, 0 until the thread's first walk
-    if (!first) first = 1 + atomic_fetch_add_explicit(&threads, 1, memory_order_relaxed) % RESOLVE_SPARES;
-    return first - 1;
-}
-
-static Resolve *resolve_take(void) {
-    unsigned first = resolve_first();
-    for (unsigned n = 0; n < RESOLVE_SPARES; ++n) {
-        _Atomic(Resolve *) *slot = &resolve_spares[(first + n) % RESOLVE_SPARES].spare;
-        if (!atomic_load_explicit(slot, memory_order_relaxed)) continue;
-        Resolve *spare = atomic_exchange_explicit(slot, NULL, memory_order_acquire);
-        if (spare) return spare;
-    }
-    return malloc(sizeof(Resolve));
-}
-
-static void resolve_give(Resolve *at) {
-    unsigned first = resolve_first();
-    for (unsigned n = 0; n < RESOLVE_SPARES; ++n) {
-        Resolve *empty = NULL;
-        if (atomic_compare_exchange_strong_explicit(&resolve_spares[(first + n) % RESOLVE_SPARES].spare, &empty, at,
-                                                    memory_order_release, memory_order_relaxed))
-            return;
-    }
-    free(at);
-}
+// stacks it runs on, and resolving a path is frequent: keep a cache-line-isolated spare pool.
+KERNEL_SPARE_POOL(resolve, Resolve, 8, sizeof(Resolve))
 
 // Optional results of a path walk. The link budget is also an input on a retry.
 typedef struct {
