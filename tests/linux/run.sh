@@ -2627,6 +2627,8 @@ expect worker-usage 2 "$vmia" run
 expect worker-missing-program 125 $run --root / "$out/does-not-exist"
 expect irjit-aarch64-closure 0 $run --root / "$out/cross_aarch64" "$out"
 expect_line irjit-aarch64-closure stdout 'AARCH64_ON_X86_64_LINUX_OK'
+expect wasm32-cli-parity 0 sh "$here/../cli/wasm32_cli_parity.sh" "$vmia"
+expect_line wasm32-cli-parity stdout 'WASM32_CLI_PARITY_OK'
 
 flaky_done
 if [ -n "$failed" ]; then

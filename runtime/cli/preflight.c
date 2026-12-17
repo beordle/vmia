@@ -15,6 +15,17 @@ static void name(const char *s) {
     }
 }
 
+static int wasm32_header(const SnapshotSource *source, void *out) {
+    unsigned char head[12];
+    if (source->size < sizeof(head)) return -1;
+    if (source->read(source->context, 0, sizeof(head), head) != 0) return -1;
+    if (memcmp(head, "VMIAWASM", 8) != 0) return -1;
+    uint32_t ver = (uint32_t)head[8] | ((uint32_t)head[9] << 8) | ((uint32_t)head[10] << 16) | ((uint32_t)head[11] << 24);
+    if (ver < 1u || ver > 4u) return -1;
+    *(uint32_t *)out = ver;
+    return 0;
+}
+
 static int inventory(const SnapshotSource *source, void *out) {
     SnapshotInventory **result = out;
     *result = snapshot_inventory(source);
@@ -117,6 +128,12 @@ int vmia_preflight(const char *path, const RunSpec *spec) {
             }
         }
         targets[count++] = v;
+    }
+    uint32_t wasm_ver = 0;
+    if (preflight_read_file(path, wasm32_header, &wasm_ver) == 0) {
+        printf("Mount preflight: VMIAWASM v%u portable wasm32 snapshot (architecture-independent)\n", wasm_ver);
+        puts("Mount preflight passed. Mounts only, no restore attempted.");
+        return 0;
     }
     SnapshotInventory *inv = NULL;
     if (preflight_read_file(path, inventory, &inv)) {

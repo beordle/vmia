@@ -2614,6 +2614,9 @@ static void start_linux_peer_checkpoint_watcher(WorkerProcess *self) {
 // writes its standalone or SNAPSHOT_SESSION image through `emit`.
 static int take_snapshot(void *host, int same_cpu, int (*emit)(void *context, const void *data, size_t size),
                          void *context, char *message, size_t capacity) {
+    if (wasm32_guest_is_active()) {
+        return wasm32_guest_take_snapshot(emit, context, message, capacity);
+    }
     WorkerProcess *self = host;
     KernelTask *control_task = &self->control_task;
     if (kernel_camera_generation(self->process.instance)) {
@@ -2687,6 +2690,15 @@ static int take_snapshot(void *host, int same_cpu, int (*emit)(void *context, co
 
 // ControlHost.resume: lets the stopped process(es) go on, or ends them once published.
 static void resume_snapshot(void *host, int end) {
+    if (wasm32_guest_is_active()) {
+        if (end) {
+            posix_control_release(&worker.control_name);
+            wasm32_guest_resume_snapshot(1);
+            _exit(0);
+        }
+        wasm32_guest_resume_snapshot(0);
+        return;
+    }
     WorkerProcess *self = host;
     Instance *inst = self->process.instance;
     KernelSnapshotCoord *coord = inst ? inst->snapshot_coord : NULL;
@@ -2924,6 +2936,10 @@ static void restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineC
             _exit(EXIT_WORKER_FAILURE);
         }
         if ((size_t)status.st_size >= 8 && wasm32_is_snapshot_magic((const uint8_t *)data, (size_t)status.st_size)) {
+            install_standard_streams(self);
+            if (kernel_process_start(&self->main_thread.task, getpid(), gettid(), NULL))
+                fail("cannot enter the process table");
+            start_control(self);
             char werr[256] = {0};
             int rc = wasm32_guest_restore(&self->main_thread.task, (const uint8_t *)data, (size_t)status.st_size,
                                           werr, sizeof(werr));
@@ -3718,16 +3734,18 @@ int instance_run(const RunSpec *spec) {
         if (!error && wasm32_is_magic(prepared->program.exec.contents.data, prepared->program.exec.contents.size)) {
             kernel_process_show(&self->process, &prepared->program.exec);
             kernel_task_name_after(&self->main_thread.task, &prepared->program.exec);
+            if (!started) start_control(self);
             const char *snap_out = debug_option("wasm-snap-out");
             const char *snap_after_s = debug_option("wasm-snap-after");
             uint64_t snap_after = snap_after_s ? (uint64_t)strtoull(snap_after_s, NULL, 10) : 0;
+            int enable_asyncify = (spec->name && spec->name[0]) || (snap_out != NULL);
             char werr[256] = {0};
             int rc = wasm32_guest_run(&self->main_thread.task, prepared->program.exec.contents.data,
                                       prepared->program.exec.contents.size,
                                       prepared->program.exec.program[0] ? prepared->program.exec.program : path,
                                       prepared->program.exec.argc, prepared->program.exec.argv,
                                       prepared->program.exec.envc, prepared->program.exec.envp,
-                                      snap_out != NULL, snap_out, snap_after, werr, sizeof(werr));
+                                      enable_asyncify, snap_out, snap_after, werr, sizeof(werr));
             if (rc == 125 && werr[0]) fprintf(stderr, "vmia: %s\n", werr);
             _exit(rc & 0xff);
         }

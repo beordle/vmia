@@ -2627,10 +2627,100 @@ export class Vmia {
     });
   }
 
+  static #insertFileIntoPack(baseBytes, guestPath, dataBytes) {
+    const enc = new TextEncoder();
+    const dec = new TextDecoder();
+    const pathBytes = enc.encode(guestPath);
+    const pathLen = pathBytes.length + 1;
+    // Detect existing ELFROOT1/2/3 pack so we preserve every file/dir/symlink in the target rootfs.
+    let recSz = 0;
+    if (baseBytes && baseBytes.length >= 24) {
+      const m = dec.decode(baseBytes.subarray(0, 8));
+      if (m === 'ELFROOT3') recSz = 40;
+      else if (m === 'ELFROOT2') recSz = 32;
+      else if (m === 'ELFROOT1') recSz = 24;
+    }
+    if (!recSz) {
+      const poolStart = 24 + 40;
+      const poolEnd = poolStart + pathLen;
+      const out = new Uint8Array(poolEnd + dataBytes.length);
+      const dv = new DataView(out.buffer);
+      out.set([0x45, 0x4c, 0x46, 0x52, 0x4f, 0x4f, 0x54, 0x33], 0);
+      dv.setBigUint64(8, 1n, true);
+      dv.setBigUint64(16, BigInt(poolEnd), true);
+      dv.setBigUint64(24, BigInt(poolStart), true);
+      dv.setBigUint64(32, BigInt(poolEnd), true);
+      dv.setBigUint64(40, BigInt(dataBytes.length), true);
+      dv.setUint32(48, 0o100755, true);
+      out.set(pathBytes, poolStart);
+      out[poolStart + pathBytes.length] = 0;
+      out.set(dataBytes, poolEnd);
+      return out;
+    }
+    const bdv = new DataView(baseBytes.buffer, baseBytes.byteOffset, baseBytes.byteLength);
+    const oldCount = Number(bdv.getBigUint64(8, true));
+    const oldPoolEnd = Number(bdv.getBigUint64(16, true));
+    const oldRecEnd = 24 + oldCount * recSz;
+    const oldPoolLen = oldPoolEnd - oldRecEnd;
+    const oldDataLen = baseBytes.length - oldPoolEnd;
+    // Find sorted insertion index (imagefs uses binary search over record paths).
+    let ins = oldCount;
+    for (let i = 0; i < oldCount; ++i) {
+      const pOff = Number(bdv.getBigUint64(24 + i * recSz, true));
+      let pEnd = pOff;
+      while (pEnd < oldPoolEnd && baseBytes[pEnd] !== 0) pEnd++;
+      const existing = dec.decode(baseBytes.subarray(pOff, pEnd));
+      if (guestPath <= existing) { ins = i; break; }
+    }
+    const newPoolStart = oldRecEnd + recSz;
+    const newPoolEnd = oldPoolEnd + recSz + pathLen;
+    const out = new Uint8Array(newPoolEnd + oldDataLen + dataBytes.length);
+    const dv = new DataView(out.buffer);
+    out.set(baseBytes.subarray(0, 8), 0);
+    dv.setBigUint64(8, BigInt(oldCount + 1), true);
+    dv.setBigUint64(16, BigInt(newPoolEnd), true);
+    // Copy records before `ins`, insert new record, then records from `ins`..oldCount-1
+    const shiftRec = (srcIdx, dstIdx) => {
+      const sOff = 24 + srcIdx * recSz;
+      const dOff = 24 + dstIdx * recSz;
+      out.set(baseBytes.subarray(sOff, sOff + recSz), dOff);
+      const oldP = bdv.getBigUint64(sOff, true);
+      const oldD = bdv.getBigUint64(sOff + 8, true);
+      dv.setBigUint64(dOff, oldP + BigInt(recSz), true);
+      // Symlinks store target inside string pool (< oldPoolEnd), regular files in data (>= oldPoolEnd)
+      const shiftD = Number(oldD) < oldPoolEnd ? BigInt(recSz) : BigInt(recSz + pathLen);
+      dv.setBigUint64(dOff + 8, oldD + shiftD, true);
+    };
+    for (let i = 0; i < ins; ++i) shiftRec(i, i);
+    const insOff = 24 + ins * recSz;
+    dv.setBigUint64(insOff, BigInt(newPoolStart + oldPoolLen), true);
+    dv.setBigUint64(insOff + 8, BigInt(newPoolEnd + oldDataLen), true);
+    dv.setBigUint64(insOff + 16, BigInt(dataBytes.length), true);
+    if (recSz >= 32) dv.setUint32(insOff + 24, 0o100755, true);
+    for (let i = ins; i < oldCount; ++i) shiftRec(i, i + 1);
+    // String pool + appended path
+    out.set(baseBytes.subarray(oldRecEnd, oldPoolEnd), newPoolStart);
+    out.set(pathBytes, newPoolStart + oldPoolLen);
+    out[newPoolStart + oldPoolLen + pathBytes.length] = 0;
+    // Original file data + appended wasm binary
+    out.set(baseBytes.subarray(oldPoolEnd), newPoolEnd);
+    out.set(dataBytes, newPoolEnd + oldDataLen);
+    return out;
+  }
+
   // Restore a portable VMIAWASM snapshot in a fresh Vmia instance and resume execution!
+  // If `progPath` is null/empty, injects snap.rawBytes into the mounted rootfs pack at
+  // /.vmia_snap.wasm so snapshots from any host restore cleanly even on a bare rootfs.
   async restoreNativeWasm(snapBytes, rootName, progPath, options = {}) {
     const snap = Vmia.decodeNativeWasmSnapshot(snapBytes);
     this.#nativeSnapRestore = snap;
+    if (!progPath) {
+      const packInfo = this.#packs.get(rootName);
+      const basePack = packInfo ? this.#bytes().slice(packInfo.at, packInfo.at + packInfo.size) : null;
+      const merged = Vmia.#insertFileIntoPack(basePack, '/.vmia_snap.wasm', snap.rawBytes);
+      this.image('__vmia_snap_root', merged);
+      return this.run(['run', '--root', '__vmia_snap_root', '/.vmia_snap.wasm'], options);
+    }
     return this.run(['run', '--root', rootName, progPath], options);
   }
 
@@ -3147,6 +3237,10 @@ export class Vmia {
   // prepare only for a snapshot/restore, never during ordinary startup or for a range-backed root.
   // `options.blob`: the snapshot as snapshotBlob gives it.
   async snapshotAsync(name, options = {}) {
+    if (this.#nativeWasm.size > 0) {
+      const snap = await this.snapshotNativeWasm({exit: Boolean(options.stop)});
+      return options.blob ? new Blob([snap]) : snap;
+    }
     while (this.#capture) await this.#capture;
     this.#capture = this.#prepareImageDigest(name);
     try {
