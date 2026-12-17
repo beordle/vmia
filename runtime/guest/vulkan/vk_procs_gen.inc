@@ -210,3 +210,6 @@
         {"vkCmdBeginRenderPass2KHR", (void *)vkCmdBeginRenderPass2_impl},
         {"vkCmdEndRenderPass2KHR", (void *)vkCmdEndRenderPass2_impl},
         {"vkCmdNextSubpass2KHR", (void *)vkCmdNextSubpass2_impl},
+        {"vkGetMemoryFdKHR", (void *)vkGetMemoryFdKHR_impl},
+        {"vkGetMemoryFdPropertiesKHR", (void *)vkGetMemoryFdPropertiesKHR_impl},
+        {"vkGetPhysicalDeviceExternalBufferPropertiesKHR", (void *)vkGetPhysicalDeviceExternalBufferProperties_impl},

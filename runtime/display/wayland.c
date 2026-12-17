@@ -363,6 +363,8 @@ struct WaylandCompositor {
     uint32_t next_server_id;
     int64_t keymap_fd; // WaylandIo's file of kUsQwertyKeymap, -1 for none
     uint32_t keymap_size;
+    int64_t dmabuf_table_fd; // WaylandIo's file of zwp_linux_dmabuf_feedback_v1 format_table
+    uint32_t dmabuf_table_size;
     WlClipRead clip_read;
 
     HostEvent ev_queue[WL_EVENT_QUEUE];
@@ -1257,8 +1259,25 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
                 if (obj_add(c, fid, OBJ_DMABUF_FEEDBACK, o->version, NULL)) {
                     uint64_t dev_id = (226ull << 8) | 128ull; // Linux dev_t for /dev/dri/renderD128
                     WlMsg m;
+                    if (c->comp->dmabuf_table_fd >= 0) {
+                        msg_begin(&m, fid, 1); // zwp_linux_dmabuf_feedback_v1.format_table(fd, size)
+                        msg_u32(&m, c->comp->dmabuf_table_size);
+                        client_send_with_fd(c, &m, c->comp->dmabuf_table_fd);
+                    }
                     msg_begin(&m, fid, 2); // zwp_linux_dmabuf_feedback_v1.main_device
                     msg_array(&m, &dev_id, sizeof(dev_id));
+                    client_send(c, &m);
+                    msg_begin(&m, fid, 4); // zwp_linux_dmabuf_feedback_v1.tranche_target_device
+                    msg_array(&m, &dev_id, sizeof(dev_id));
+                    client_send(c, &m);
+                    static const uint16_t idxs[4] = {0, 1, 2, 3};
+                    msg_begin(&m, fid, 5); // zwp_linux_dmabuf_feedback_v1.tranche_formats
+                    msg_array(&m, idxs, sizeof(idxs));
+                    client_send(c, &m);
+                    msg_begin(&m, fid, 6); // zwp_linux_dmabuf_feedback_v1.tranche_flags
+                    msg_u32(&m, 0u);
+                    client_send(c, &m);
+                    msg_begin(&m, fid, 3); // zwp_linux_dmabuf_feedback_v1.tranche_done
                     client_send(c, &m);
                     msg_begin(&m, fid, 0); // zwp_linux_dmabuf_feedback_v1.done
                     client_send(c, &m);
@@ -2532,6 +2551,16 @@ WaylandCompositor *wayland_compositor_new(const HostDisplayHal *hal, const Wayla
     comp->legacy_wine_popups = options && options->legacy_wine_popups;
     wl_debug = options && options->debug;
     comp->keymap_fd = create_keymap_fd(&comp->io, &comp->keymap_size);
+    {
+        static const struct { uint32_t fmt, pad; uint64_t mod; } tbl[4] = {
+            {0x34325241u, 0, 0}, // ARGB8888, LINEAR
+            {0x34325841u, 0, 0}, // XRGB8888, LINEAR
+            {0x34324241u, 0, 0}, // ABGR8888, LINEAR
+            {0x34324258u, 0, 0}, // XBGR8888, LINEAR
+        };
+        comp->dmabuf_table_fd = comp->io.memory_file ? comp->io.memory_file(comp->io.ctx, tbl, sizeof(tbl)) : -1;
+        comp->dmabuf_table_size = (uint32_t)sizeof(tbl);
+    }
     return comp;
 }
 
@@ -2682,6 +2711,7 @@ void wayland_compositor_free(WaylandCompositor *comp) {
         }
     }
     if (comp->keymap_fd >= 0) comp->io.close(comp->io.ctx, comp->keymap_fd);
+    if (comp->dmabuf_table_fd >= 0) comp->io.close(comp->io.ctx, comp->dmabuf_table_fd);
     free(comp);
 }
 

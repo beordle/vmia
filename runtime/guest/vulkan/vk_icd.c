@@ -2074,6 +2074,12 @@ static VkResult vkEnumerateDeviceExtensionProperties_impl(VmiaPhysDev *pd, const
         "VK_KHR_imageless_framebuffer",
         "VK_KHR_descriptor_update_template",
         "VK_KHR_timeline_semaphore",
+        "VK_KHR_external_memory",
+        "VK_KHR_external_memory_fd",
+        "VK_EXT_external_memory_dma_buf",
+        "VK_KHR_bind_memory2",
+        "VK_KHR_get_memory_requirements2",
+        "VK_KHR_dedicated_allocation",
         "VK_EXT_scalar_block_layout",
         "VK_EXT_transform_feedback",
         "VK_EXT_conditional_rendering",
@@ -2103,6 +2109,7 @@ static VkResult vkEnumerateInstanceExtensionProperties_impl(const char *layer, u
         "VK_KHR_surface",
         "VK_KHR_wayland_surface",
         "VK_KHR_get_physical_device_properties2",
+        "VK_KHR_external_memory_capabilities",
     };
     uint32_t n = (uint32_t)(sizeof(exts) / sizeof(exts[0]));
     if (!pCount) return VK_SUCCESS;
@@ -2157,7 +2164,25 @@ static VkResult vkGetPhysicalDeviceImageFormatProperties2_impl(VmiaPhysDev *pd, 
     (void)info;
     if (!out) return VK_SUCCESS;
     size_t hdr = sizeof(void *) == 4 ? 8 : 16;
-    return vkGetPhysicalDeviceImageFormatProperties_impl(pd, 0, 0, 0, 0, 0, (unsigned char *)out + hdr);
+    VkResult r = vkGetPhysicalDeviceImageFormatProperties_impl(pd, 0, 0, 0, 0, 0, (unsigned char *)out + hdr);
+    size_t off_pnext = sizeof(void *) == 4 ? 4 : 8;
+    unsigned char *pn = NULL;
+    vk_memcpy(&pn, (unsigned char *)out + off_pnext, sizeof(pn));
+    while (pn) {
+        uint32_t st = 0;
+        vk_memcpy(&st, pn, 4);
+        if (st == 1000071003u) { // VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES
+            uint32_t feats = 0x6u;   // EXPORTABLE | IMPORTABLE
+            uint32_t types = 0x201u; // OPAQUE_FD | DMA_BUF_EXT
+            vk_memcpy(pn + hdr + 0, &feats, 4);
+            vk_memcpy(pn + hdr + 4, &types, 4);
+            vk_memcpy(pn + hdr + 8, &types, 4);
+        }
+        unsigned char *next = NULL;
+        vk_memcpy(&next, pn + off_pnext, sizeof(next));
+        pn = next;
+    }
+    return r;
 }
 
 static void vkGetPhysicalDeviceProperties2_impl(VmiaPhysDev *pd, void *out) {
@@ -3275,7 +3300,13 @@ static VkResult vkEnumerateDeviceLayerProperties_impl(VmiaPhysDev *pd, uint32_t 
 static void vkGetDeviceMemoryCommitment_impl(VmiaDevice *d, VkHandle64 mem, VkDeviceSize *out) { (void)d; (void)mem; if (out) *out = 0; }
 static void vkGetPhysicalDeviceExternalBufferProperties_impl(VmiaPhysDev *pd, const void *info, void *out) {
     (void)pd; (void)info;
-    if (out) { size_t off = sizeof(void *) == 4 ? 8 : 16; vk_memset((unsigned char *)out + off, 0, 12); }
+    if (out) {
+        size_t off = sizeof(void *) == 4 ? 8 : 16;
+        uint32_t feats = 0x6u, types = 0x201u;
+        vk_memcpy((unsigned char *)out + off + 0, &feats, 4);
+        vk_memcpy((unsigned char *)out + off + 4, &types, 4);
+        vk_memcpy((unsigned char *)out + off + 8, &types, 4);
+    }
 }
 static void vkGetPhysicalDeviceExternalFenceProperties_impl(VmiaPhysDev *pd, const void *info, void *out) {
     (void)pd; (void)info;
@@ -3469,6 +3500,54 @@ static int vk_wsi_export_image_dmabuf(VkTransport *t, uint32_t img_id) {
     struct { uint32_t handle, flags; int32_t fd; } prime = {blob.bo_handle, 02000000 /* CLOEXEC */, -1};
     if (sys_ioctl(t->fd, 0xc00c642du /* DRM_IOCTL_PRIME_HANDLE_TO_FD */, &prime) < 0) return -1;
     return prime.fd;
+}
+
+static VkResult vkGetMemoryFdKHR_impl(VmiaDevice *d, const void *info_raw, int *pFd) {
+    if (!d || !d->inst || !info_raw || !pFd) return VK_ERROR_INITIALIZATION_FAILED;
+    size_t off_mem = sizeof(void *) == 4 ? 8 : 16;
+    VkHandle64 mh = 0;
+    vk_memcpy(&mh, (const unsigned char *)info_raw + off_mem, 8);
+    VmiaMemory *m = h64_to_ptr(mh);
+    if (!m) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    VmiaImage *img = m->bound_img;
+    if (!img) {
+        for (VmiaImage *it = d->img_list; it; it = it->next) {
+            if (it->bound_mem == m) { img = it; break; }
+        }
+    }
+    int fd = -1;
+    if (img) {
+        fd = vk_wsi_export_image_dmabuf(&d->inst->transport, img->id);
+    } else {
+        VkTransport *t = &d->inst->transport;
+        struct {
+            uint32_t blob_mem, blob_flags, bo_handle, res_handle;
+            uint64_t size;
+            uint32_t pad, cmd_size;
+            uint64_t cmd, blob_id;
+        } blob;
+        vk_memset(&blob, 0, sizeof(blob));
+        blob.blob_mem = 1;
+        blob.blob_flags = 2;
+        blob.size = m->size ? m->size : 4096;
+        if (sys_ioctl(t->fd, IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB, &blob) == 0) {
+            struct { uint32_t handle, flags; int32_t fd; } prime = {blob.bo_handle, 02000000, -1};
+            if (sys_ioctl(t->fd, 0xc00c642du, &prime) == 0) fd = prime.fd;
+        }
+    }
+    if (fd < 0) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    *pFd = fd;
+    return VK_SUCCESS;
+}
+
+static VkResult vkGetMemoryFdPropertiesKHR_impl(VmiaDevice *d, uint32_t handleType, int fd, void *out) {
+    (void)d; (void)handleType; (void)fd;
+    if (out) {
+        size_t hdr = sizeof(void *) == 4 ? 8 : 16;
+        uint32_t bits = 1u;
+        vk_memcpy((unsigned char *)out + hdr, &bits, 4);
+    }
+    return VK_SUCCESS;
 }
 
 static VkResult vkCreateWaylandSurfaceKHR_impl(VmiaInstance *inst, const void *ci_raw, const void *alloc, VkHandle64 *out) {
