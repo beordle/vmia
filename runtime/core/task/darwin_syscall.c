@@ -3509,7 +3509,8 @@ static void darwin_kevent_wake_machport(DarwinAbiState *state, const DarwinPort 
         }
         return;
     }
-    for (size_t s = 0; s < state->kevent_high; ++s) {
+    for (uint16_t cur = state->kevent_virtual_head; cur; cur = state->kevents[cur - 1].virt_next) {
+        size_t s = (size_t)(cur - 1);
         if (!state->kevents[s].active || state->kevents[s].filter != -8 /* EVFILT_MACHPORT */ ||
             (state->kevents[s].flags & 0x0008 /* EV_DISABLE */))
             continue;
@@ -15049,7 +15050,8 @@ static void kevent_remove(KernelProcess *process, size_t slot) {
 void kernel_darwin_kevent_proc_ready(KernelProcess *process) {
     DarwinAbiState *state = &process->darwin;
     if (!state->kevent_waiters && !__atomic_load_n(&state->kevent_epoll_waiters, __ATOMIC_ACQUIRE)) return;
-    for (size_t s = 0; s < state->kevent_high; ++s) {
+    for (uint16_t cur = state->kevent_virtual_head; cur; cur = state->kevents[cur - 1].virt_next) {
+        size_t s = (size_t)(cur - 1);
         if (state->kevents[s].active && state->kevents[s].filter == DARWIN_EVFILT_PROC &&
             kernel_ptable_watch_ready(kernel_cred_table(process), state->kevents[s].process_watch))
             darwin_kevent_wake_process(process, state->kevents[s].kq);
@@ -15058,9 +15060,12 @@ void kernel_darwin_kevent_proc_ready(KernelProcess *process) {
 
 void kernel_darwin_kevent_proc_reset(KernelProcess *process) {
     DarwinAbiState *state = &process->darwin;
-    for (size_t s = 0; s < state->kevent_high; ++s)
+    for (uint16_t cur = state->kevent_virtual_head; cur;) {
+        size_t s = (size_t)(cur - 1);
+        cur = state->kevents[s].virt_next;
         if (state->kevents[s].active && state->kevents[s].filter == DARWIN_EVFILT_PROC)
             kevent_remove(process, s);
+    }
 }
 
 // A kqueue registration belongs to the descriptor. The underlying epoll watch

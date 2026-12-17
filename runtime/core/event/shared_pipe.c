@@ -7,6 +7,7 @@
 #include "core/event/park.h"
 #include "core/task/sys_signal.h"
 #include "core/task/task.h"
+#include "core/util/spare_pool.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -23,6 +24,14 @@ typedef struct {
     KernelWakeWatch watch;
     GuestFileDescription *wrapper;
 } FifoFile;
+
+KERNEL_SPARE_POOL(fifo_file_spare, FifoFile, 32, sizeof(FifoFile))
+
+static FifoFile *fifo_file_alloc(void) {
+    FifoFile *file = fifo_file_spare_take();
+    if (file) memset(file, 0, sizeof(*file));
+    return file;
+}
 
 enum { PIPE_SNAPSHOT_MODE = 1, PIPE_SNAPSHOT_REOPEN = 2, PIPE_SNAPSHOT_ASYNC = 3, PIPE_SNAPSHOT_ASYNC_ID = 4 };
 
@@ -192,6 +201,24 @@ void kernel_shared_fifo_reap(Instance *instance) {
         if (!more) break;
     }
     if (notify) kernel_wake_notify(instance->wake, &instance->events->changed, GUEST_EVENT_HUP | GUEST_EVENT_ERR);
+}
+
+static void reap_end(Instance *instance, uint32_t slot, KernelObjectId id) {
+    if (!instance || !instance->fifos || !slot) return;
+    KernelSharedFifos *store = instance->fifos;
+    KernelObjectId source = {0};
+    int retired = 0;
+    lock(instance);
+    KernelSharedFifoEnd *end = &store->ends[slot - 1u];
+    if (end->pipe && kernel_object_same(end->id, id) && !kernel_object_live(instance->objects, end->id)) {
+        source = retire_end(store, slot);
+        retired = 1;
+    }
+    unlock(instance);
+    if (retired) {
+        if (kernel_object_valid(source)) notify_peer_closed(instance, source);
+        kernel_wake_notify(instance->wake, &instance->events->changed, GUEST_EVENT_HUP | GUEST_EVENT_ERR);
+    }
 }
 
 static int64_t file_read(void *object, void *out, size_t size, unsigned flags) {
@@ -421,11 +448,15 @@ static int file_lock_description(void *object, KernelObjectId *id) {
 static void file_close(void *object) {
     FifoFile *file = object;
     Instance *instance = file->instance;
+    KernelObjectId id = file->id;
+    uint32_t end_slot = file->end_slot;
     kernel_wake_unwatch(instance->wake, &file->watch);
-    guest_description_put(instance->description_files, instance->objects, file->id, file->wrapper);
-    kernel_shared_fifo_reap(instance);
-    if (!kernel_object_live(instance->objects, file->id)) kernel_instance_file_locks_reap(instance, 0);
-    free(file);
+    guest_description_put(instance->description_files, instance->objects, id, file->wrapper);
+    if (!kernel_object_live(instance->objects, id)) {
+        reap_end(instance, end_slot, id);
+        kernel_instance_file_locks_reap(instance, 0);
+    }
+    fifo_file_spare_give(file);
 }
 
 static int64_t file_capacity(void *object, uint32_t size) {
@@ -544,7 +575,7 @@ int kernel_shared_fifo_adopt(Instance *instance, KernelObjectId id, GuestFdResou
     uint32_t end_slot = lookup_end_slot(instance, id);
     unlock(instance);
     if (!end_slot) return -LINUX_ESTALE;
-    FifoFile *file = calloc(1, sizeof(*file));
+    FifoFile *file = fifo_file_alloc();
     if (!file) return -LINUX_ENOMEM;
     *out = bind_file(file, instance, id, end_slot, named);
     return 0;
@@ -582,7 +613,7 @@ static int reopen_pipe(void *object, uint64_t flags, GuestFdResource *out) {
     if (flags & KOPEN_DIRECTORY) return -LINUX_ENOTDIR;
     unsigned access = (unsigned)flags & KOPEN_ACCMODE;
     if (access == KOPEN_ACCMODE) return -LINUX_EINVAL;
-    FifoFile *file = calloc(1, sizeof(*file));
+    FifoFile *file = fifo_file_alloc();
     if (!file) return -LINUX_ENOMEM;
     const KernelObjectKey key = {.kind = KERNEL_OBJECT_FIFO_END};
     KernelObjectId id;
@@ -642,10 +673,10 @@ static int create_pipe_pair(Instance *instance, uint32_t capacity, int allow_shr
     if (capacity < KERNEL_PIPE_BUF || capacity > KERNEL_PIPE_MAX_CAPACITY ||
         (capacity & (capacity - 1)))
         return -LINUX_EINVAL;
-    FifoFile *read_end = calloc(1, sizeof(*read_end)), *write_end = calloc(1, sizeof(*write_end));
+    FifoFile *read_end = fifo_file_alloc(), *write_end = fifo_file_alloc();
     if (!read_end || !write_end) {
-        free(read_end);
-        free(write_end);
+        fifo_file_spare_give(read_end);
+        fifo_file_spare_give(write_end);
         return -LINUX_ENOMEM;
     }
     const KernelObjectKey key = {.kind = KERNEL_OBJECT_FIFO_END};
@@ -696,8 +727,8 @@ static int create_pipe_pair(Instance *instance, uint32_t capacity, int allow_shr
     if (error) {
         if (kernel_object_valid(reader)) kernel_object_put(instance->objects, reader);
         if (kernel_object_valid(writer)) kernel_object_put(instance->objects, writer);
-        free(read_end);
-        free(write_end);
+        fifo_file_spare_give(read_end);
+        fifo_file_spare_give(write_end);
         return error;
     }
     ends[0] = bind_file(read_end, instance, reader, read_slot, 0);
@@ -811,7 +842,7 @@ static int shared_pipe_restore(KernelSnapshotRestore *restore, uint32_t version,
             }
             unlock(instance);
             if (found_slot) {
-                FifoFile *file = calloc(1, sizeof(*file));
+                FifoFile *file = fifo_file_alloc();
                 if (!file) return -LINUX_ENOMEM;
                 const KernelObjectKey okey = {.kind = KERNEL_OBJECT_FIFO_END};
                 KernelObjectId id;
@@ -1033,7 +1064,7 @@ static int open_named(Instance *instance, KernelObjectId id, uint64_t device, ui
         if (!error) *out = (GuestFdResource){.metadata = again, .ops = &fifo_ops, .kind = GUEST_FILE_KERNEL};
         return error;
     }
-    FifoFile *file = access == KOPEN_ACCMODE ? NULL : calloc(1, sizeof(*file));
+    FifoFile *file = access == KOPEN_ACCMODE ? NULL : fifo_file_alloc();
     if (!file) {
         kernel_object_put(instance->objects, id);
         return access == KOPEN_ACCMODE ? -LINUX_EINVAL : -LINUX_ENOMEM;
