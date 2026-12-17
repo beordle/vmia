@@ -9,6 +9,7 @@
 
 enum { KERNEL_EVENT_COUNTER = 1, KERNEL_EVENT_TIMER, KERNEL_EVENT_EPOLL };
 enum { KERNEL_EPOLL_EVENT, KERNEL_EPOLL_HOST, KERNEL_EPOLL_FIFO, KERNEL_EPOLL_UNIX };
+enum { KERNEL_EPOLL_HASH_BUCKETS = 1024 };
 
 // The epoll watches of one source (an eventfd or timerfd, a FIFO, a unix endpoint, a host file),
 // across every epoll of the instance, chained through KernelSharedEpollWatch.source_prev and
@@ -37,6 +38,7 @@ typedef struct {
     unsigned kind;
     unsigned flags;
     uint32_t watch_head;
+    uint32_t watch_tail;
     KernelEpollSourceList watchers; // the watches of this event as a source
     uint32_t wait_head; // Blocking epoll_wait calls on this epoll description.
     union {
@@ -53,6 +55,8 @@ typedef struct {
 
 typedef struct {
     uint32_t next;
+    uint32_t prev;
+    uint32_t hash_next;
     int fd;
     KernelObjectId target;
     GuestFdEvent event;
@@ -105,6 +109,7 @@ typedef struct {
     KernelEpollTargetSource unix_sources[KERNEL_UNIX_ENDPOINTS]; // by endpoint
     KernelEpollTargetSource host_sources[KERNEL_OBJECTS];        // by host_ready index
     KernelSharedEpollWatch watches[KERNEL_INSTANCE_EPOLL_WATCHES];
+    uint32_t watch_hash[KERNEL_EPOLL_HASH_BUCKETS];
     KernelSharedEpollWait waits[KERNEL_INSTANCE_EPOLL_WAITERS];
 } KernelSharedEvents;
 

@@ -133,10 +133,48 @@ static void unlink_source(KernelSharedEvents *events, KernelSharedEpollWatch *wa
     watch->linked = 0;
 }
 
-static void free_shared_watch(KernelSharedEvents *events, uint32_t *link) {
-    uint32_t index = *link;
+static inline uint32_t shared_watch_bucket(uint32_t epoll_slot, int fd, uint32_t target_index) {
+    uint64_t h = ((uint64_t)epoll_slot * UINT64_C(0x9e3779b97f4a7c15)) ^
+                 ((uint64_t)(uint32_t)fd * UINT64_C(0xbf58476d1ce4e5b9)) ^
+                 ((uint64_t)target_index * UINT64_C(0x94d049bb133111eb));
+    return (uint32_t)((h >> 32) ^ h) & (KERNEL_EPOLL_HASH_BUCKETS - 1u);
+}
+
+static void shared_watch_hash_link(KernelSharedEvents *events, uint32_t index) {
+    KernelSharedEpollWatch *w = &events->watches[index - 1];
+    uint32_t b = shared_watch_bucket(w->epoll_slot, w->fd, w->target.index);
+    w->hash_next = events->watch_hash[b];
+    events->watch_hash[b] = index;
+}
+
+static void shared_watch_hash_unlink(KernelSharedEvents *events, uint32_t index) {
+    KernelSharedEpollWatch *w = &events->watches[index - 1];
+    if (!w->epoll_slot) return;
+    uint32_t b = shared_watch_bucket(w->epoll_slot, w->fd, w->target.index);
+    uint32_t *hp = &events->watch_hash[b];
+    while (*hp) {
+        if (*hp == index) {
+            *hp = w->hash_next;
+            w->hash_next = 0;
+            return;
+        }
+        hp = &events->watches[*hp - 1].hash_next;
+    }
+}
+
+static void shared_watch_list_insert(KernelSharedEvents *events, KernelEventRecord *record, uint32_t index) {
+    KernelSharedEpollWatch *w = &events->watches[index - 1];
+    w->prev = record->watch_tail;
+    w->next = 0;
+    if (record->watch_tail) events->watches[record->watch_tail - 1].next = index;
+    else record->watch_head = index;
+    record->watch_tail = index;
+}
+
+static void free_shared_watch_index(KernelSharedEvents *events, uint32_t index) {
     KernelSharedEpollWatch *watch = &events->watches[index - 1];
     unlink_source(events, watch);
+    shared_watch_hash_unlink(events, index);
     if (watch->target_kind == KERNEL_EPOLL_HOST) {
         KernelHostReady *ready = &events->host_ready[watch->target.index];
         if (ready->generation == watch->target.generation && ready->watchers && !--ready->watchers) {
@@ -144,9 +182,21 @@ static void free_shared_watch(KernelSharedEvents *events, uint32_t *link) {
             ready->sampled = ++events->host_poll_epoch;
         }
     }
-    *link = watch->next;
+    if (watch->epoll_slot) {
+        KernelEventRecord *record = &events->records[watch->epoll_slot - 1u];
+        if (watch->prev) events->watches[watch->prev - 1].next = watch->next;
+        else record->watch_head = watch->next;
+        if (watch->next) events->watches[watch->next - 1].prev = watch->prev;
+        else record->watch_tail = watch->prev;
+    }
+    watch->prev = 0;
+    watch->epoll_slot = 0;
     watch->next = events->watches_free;
     events->watches_free = index;
+}
+
+static void free_shared_watch(KernelSharedEvents *events, uint32_t *link) {
+    free_shared_watch_index(events, *link);
 }
 
 static void free_shared_wait(KernelSharedEvents *events, uint32_t *link) {
@@ -891,6 +941,8 @@ int64_t kernel_timerfd_gettime_guest(GuestFdTable *files, const GuestMemory *mem
 
 typedef struct EpollWatch {
     struct EpollWatch *next;
+    struct EpollWatch *prev;
+    struct EpollWatch *file_next;
     GuestFileDescription *file;
     int fd;
     GuestFdEvent event;
@@ -908,14 +960,73 @@ typedef struct EpollWatch {
     int exclusive; // added with EPOLLEXCLUSIVE, which no EPOLL_CTL_MOD may change
 } EpollWatch;
 
+enum { EPOLL_BUCKETS_INIT = 64 };
+
 struct KernelEpoll {
     KernelEpoll *next;
     KernelEpollRegistry *reg;
     KernelWaiterQueue ctrl_wq; // Notified on epoll_ctl / watched file destroy
     EpollWatch *watches;
+    EpollWatch **file_buckets;
+    size_t file_bucket_mask;
     size_t watch_count;
     KernelEvent *shared;
 };
+
+static inline size_t epoll_file_hash(const GuestFileDescription *file) {
+    uintptr_t v = (uintptr_t)file;
+    return (size_t)((v >> 4) ^ (v >> 13) ^ (v >> 22));
+}
+
+static EpollWatch *epoll_watch_find(const KernelEpoll *ep, int fd, const GuestFileDescription *file) {
+    if (!ep->file_buckets) return NULL;
+    size_t b = epoll_file_hash(file) & ep->file_bucket_mask;
+    for (EpollWatch *w = ep->file_buckets[b]; w; w = w->file_next)
+        if (w->file == file && w->fd == fd) return w;
+    return NULL;
+}
+
+static void epoll_watch_unlink(KernelEpoll *ep, EpollWatch *w) {
+    if (w->prev) w->prev->next = w->next;
+    else ep->watches = w->next;
+    if (w->next) w->next->prev = w->prev;
+    if (ep->file_buckets) {
+        size_t b = epoll_file_hash(w->file) & ep->file_bucket_mask;
+        EpollWatch **link = &ep->file_buckets[b];
+        while (*link) {
+            if (*link == w) {
+                *link = w->file_next;
+                break;
+            }
+            link = &(*link)->file_next;
+        }
+    }
+    --ep->watch_count;
+}
+
+static void epoll_watch_insert(KernelEpoll *ep, EpollWatch *w) {
+    w->prev = NULL;
+    w->next = ep->watches;
+    if (ep->watches) ep->watches->prev = w;
+    ep->watches = w;
+    if (ep->file_buckets) {
+        size_t b = epoll_file_hash(w->file) & ep->file_bucket_mask;
+        w->file_next = ep->file_buckets[b];
+        ep->file_buckets[b] = w;
+    }
+    ++ep->watch_count;
+}
+
+static void epoll_buckets_rehash(KernelEpoll *ep, EpollWatch **new_buckets, size_t new_cap) {
+    size_t mask = new_cap - 1;
+    for (EpollWatch *w = ep->watches; w; w = w->next) {
+        size_t b = epoll_file_hash(w->file) & mask;
+        w->file_next = new_buckets[b];
+        new_buckets[b] = w;
+    }
+    ep->file_buckets = new_buckets;
+    ep->file_bucket_mask = mask;
+}
 
 static const KernelFileOps epoll_ops;
 static uint32_t epoll_poll_mask(void *obj);
@@ -958,6 +1069,7 @@ static void epoll_close(void *obj) {
         free(w);
         w = next;
     }
+    free(ep->file_buckets);
     kernel_wq_destroy(&ep->ctrl_wq);
     event_close(ep->shared);
     free(ep);
@@ -1017,23 +1129,40 @@ static int watch_target(const GuestFdResource *resource, int create, KernelObjec
            resource->ops->poll_description(resource->metadata, create, id) : 0;
 }
 
-static uint32_t *shared_watch_link(KernelEvent *ep, KernelObjectId target, int fd) {
+static void shared_watch_sweep(KernelEvent *ep) {
     KernelSharedEvents *events = ep->instance->events;
-    uint32_t *link = &ep->record->watch_head;
-    while (*link) {
-        KernelSharedEpollWatch *watch = &events->watches[*link - 1];
+    uint32_t cur = ep->record->watch_head;
+    while (cur) {
+        KernelSharedEpollWatch *watch = &events->watches[cur - 1];
+        uint32_t next = watch->next;
         uint32_t ready;
         int live = watch->target_kind == KERNEL_EPOLL_UNIX ?
                    kernel_unix_poll_state(ep->instance->unix_sockets, watch->target.index, &ready, NULL, NULL) :
                    kernel_object_live(ep->instance->objects, watch->target);
-        if (!live) {
-            free_shared_watch(events, link);
-            continue;
-        }
-        if (watch->fd == fd && kernel_object_same(watch->target, target)) break;
-        link = &watch->next;
+        if (!live) free_shared_watch_index(events, cur);
+        cur = next;
     }
-    return link;
+}
+
+static uint32_t shared_watch_find(KernelEvent *ep, KernelObjectId target, int fd) {
+    KernelSharedEvents *events = ep->instance->events;
+    uint32_t b = shared_watch_bucket(ep->event_slot, fd, target.index);
+    uint32_t cur = events->watch_hash[b];
+    while (cur) {
+        KernelSharedEpollWatch *watch = &events->watches[cur - 1];
+        uint32_t hnext = watch->hash_next;
+        if (watch->epoll_slot == ep->event_slot && watch->fd == fd &&
+            kernel_object_same(watch->target, target)) {
+            uint32_t ready;
+            int live = watch->target_kind == KERNEL_EPOLL_UNIX ?
+                       kernel_unix_poll_state(ep->instance->unix_sockets, watch->target.index, &ready, NULL, NULL) :
+                       kernel_object_live(ep->instance->objects, watch->target);
+            if (live) return cur;
+            free_shared_watch_index(events, cur);
+        }
+        cur = hnext;
+    }
+    return 0;
 }
 
 // Check the new edge and any ancestors of its parent while holding the events
@@ -1109,7 +1238,7 @@ static int shared_snapshot(KernelEpoll *ep, SnapshotWriter *out) {
     KernelEvent *shared = ep->shared;
     KernelSharedEvents *events = shared->instance->events;
     event_lock(shared);
-    shared_watch_link(shared, (KernelObjectId){0}, -1); // remove departed targets before counting
+    shared_watch_sweep(shared); // remove departed targets before counting
     uint32_t count = 0;
     for (const EpollWatch *w = ep->watches; w; w = w->next)
         if (resolve_local_watch_fd(ep->reg->files, w->fd, w->file) >= 0) ++count;
@@ -1177,17 +1306,22 @@ void kernel_epoll_registry_init(KernelEpollRegistry *reg, GuestFdTable *files,
 void kernel_epoll_on_file_destroy(KernelEpollRegistry *reg, const GuestFileDescription *file) {
     destroy_lock(reg);
     for (KernelEpoll *ep = reg->epolls; ep; ep = ep->next) {
+        if (!ep->watch_count || !ep->file_buckets) continue;
         int removed = 0;
-        EpollWatch **link = &ep->watches;
+        size_t b = epoll_file_hash(file) & ep->file_bucket_mask;
+        EpollWatch **link = &ep->file_buckets[b];
         while (*link) {
             if ((*link)->file == file) {
                 EpollWatch *dead = *link;
-                *link = dead->next;
+                *link = dead->file_next;
+                if (dead->prev) dead->prev->next = dead->next;
+                else ep->watches = dead->next;
+                if (dead->next) dead->next->prev = dead->prev;
                 free(dead);
                 --ep->watch_count;
                 removed = 1;
             } else {
-                link = &(*link)->next;
+                link = &(*link)->file_next;
             }
         }
         if (removed) {
@@ -1381,15 +1515,16 @@ static int shared_epoll_ctl(KernelEvent *ep, int op, int fd, GuestFdResource res
                             KernelObjectId target, int kind, GuestFdEvent event, int exclusive) {
     KernelSharedEvents *events = ep->instance->events;
     event_lock(ep);
-    uint32_t *link = shared_watch_link(ep, target, fd);
+    uint32_t found = shared_watch_find(ep, target, fd);
     int result = 0;
-    if (op == GUEST_EVENT_ADD && *link) result = -LINUX_EEXIST;
-    else if (op != GUEST_EVENT_ADD && !*link) result = -LINUX_ENOENT;
-    else if (op == GUEST_EVENT_DEL) free_shared_watch(events, link);
-    else if (op == GUEST_EVENT_MOD && events->watches[*link - 1].exclusive) result = -LINUX_EINVAL;
+    if (op == GUEST_EVENT_ADD && found) result = -LINUX_EEXIST;
+    else if (op != GUEST_EVENT_ADD && !found) result = -LINUX_ENOENT;
+    else if (op == GUEST_EVENT_DEL) free_shared_watch_index(events, found);
+    else if (op == GUEST_EVENT_MOD && events->watches[found - 1].exclusive) result = -LINUX_EINVAL;
     else {
-        if (!*link && resource.ops == &epoll_ops && !shared_epoll_can_nest(ep, target)) result = -LINUX_ELOOP;
-        if (!*link && !result) {
+        if (!found && resource.ops == &epoll_ops && !shared_epoll_can_nest(ep, target)) result = -LINUX_ELOOP;
+        uint32_t index = found;
+        if (!index && !result) {
             if (!events->watches_free && events->watches_used == KERNEL_INSTANCE_EPOLL_WATCHES) {
                 KERNEL_SLOT_POOL_FOR_EACH(events, record_pool, slot) {
                     KernelEventRecord *record = &events->records[slot - 1u];
@@ -1398,23 +1533,30 @@ static int shared_epoll_ctl(KernelEvent *ep, int op, int fd, GuestFdResource res
                 }
             }
             if (events->watches_free) {
-                *link = events->watches_free;
-                events->watches_free = events->watches[*link - 1].next;
-                events->watches[*link - 1].next = 0;
+                index = events->watches_free;
+                events->watches_free = events->watches[index - 1].next;
             } else if (events->watches_used < KERNEL_INSTANCE_EPOLL_WATCHES) {
-                *link = ++events->watches_used;
+                index = ++events->watches_used;
             } else {
                 result = -LINUX_ENOSPC;
             }
         }
         if (!result) {
-            KernelSharedEpollWatch *watch = &events->watches[*link - 1];
-            uint32_t next = watch->next;
+            KernelSharedEpollWatch *watch = &events->watches[index - 1];
+            uint32_t next = op == GUEST_EVENT_MOD ? watch->next : 0;
+            uint32_t prev = op == GUEST_EVENT_MOD ? watch->prev : 0;
+            uint32_t hash_next = op == GUEST_EVENT_MOD ? watch->hash_next : 0;
             if (op == GUEST_EVENT_MOD) unlink_source(events, watch); // linked again below
-            *watch = (KernelSharedEpollWatch){.next = next, .target = target, .fd = fd, .event = event,
+            *watch = (KernelSharedEpollWatch){.next = next, .prev = prev, .hash_next = hash_next,
+                                             .target = target, .fd = fd, .event = event,
+                                             .epoll_slot = ep->event_slot,
                                              .armed = 1, .initial_edge = 1, .exclusive = (uint8_t)exclusive,
                                              .target_kind = (uint8_t)kind};
-            link_shared_source(ep, *link);
+            if (op == GUEST_EVENT_ADD) {
+                shared_watch_list_insert(events, ep->record, index);
+                shared_watch_hash_link(events, index);
+            }
+            link_shared_source(ep, index);
             if (kind == KERNEL_EPOLL_HOST && op == GUEST_EVENT_ADD) {
                 KernelHostReady *ready = &events->host_ready[target.index];
                 if (events->host_ready_used <= target.index) events->host_ready_used = target.index + 1u;
@@ -1455,11 +1597,11 @@ int64_t kernel_epoll_ctl(KernelEpollRegistry *reg, GuestFdTable *files, int epfd
         int error = validate_epoll_event(op, target_res, &event, &exclusive);
         if (error) return error;
     }
-    EpollWatch **link = &ep->watches;
-    while (*link && ((*link)->fd != fd || (*link)->file != target_file))
-        link = &(*link)->next;
+    destroy_lock(reg);
+    EpollWatch *found = epoll_watch_find(ep, fd, target_file);
+    destroy_unlock(reg);
     // A socket may have acquired a shared description after this local watch was registered.
-    if (!*link && ep->shared) {
+    if (!found && ep->shared) {
         KernelObjectId target;
         int host;
         int shared = watch_target(&target_res, op == GUEST_EVENT_ADD, &target, &host);
@@ -1467,18 +1609,20 @@ int64_t kernel_epoll_ctl(KernelEpollRegistry *reg, GuestFdTable *files, int epfd
         if (shared) return shared_epoll_ctl(ep->shared, op, fd, target_res, target, host, event, exclusive);
     }
     if (op == GUEST_EVENT_DEL) {
-        if (!*link) return -LINUX_ENOENT;
-        EpollWatch *dead = *link;
-        *link = dead->next;
-        free(dead);
-        --ep->watch_count;
+        if (!found) return -LINUX_ENOENT;
+        destroy_lock(reg);
+        found = epoll_watch_find(ep, fd, target_file);
+        if (found) epoll_watch_unlink(ep, found);
+        destroy_unlock(reg);
+        if (!found) return -LINUX_ENOENT;
+        free(found);
         epoll_local_queue_empty(ep);
         kernel_wq_notify(&ep->ctrl_wq, GUEST_EVENT_HUP);
         return 0;
     }
-    if (op == GUEST_EVENT_ADD && *link) return -LINUX_EEXIST;
-    if (op == GUEST_EVENT_MOD && !*link) return -LINUX_ENOENT;
-    if (op == GUEST_EVENT_MOD && (*link)->exclusive) return -LINUX_EINVAL;
+    if (op == GUEST_EVENT_ADD && found) return -LINUX_EEXIST;
+    if (op == GUEST_EVENT_MOD && !found) return -LINUX_ENOENT;
+    if (op == GUEST_EVENT_MOD && found->exclusive) return -LINUX_EINVAL;
 
     // Nested epoll requires the shared interest table's graph.
     if (target_res.ops == &epoll_ops) return -LINUX_EINVAL;
@@ -1487,12 +1631,21 @@ int64_t kernel_epoll_ctl(KernelEpollRegistry *reg, GuestFdTable *files, int epfd
     if (op == GUEST_EVENT_ADD) {
         w = calloc(1, sizeof(*w));
         if (!w) return -LINUX_ENOMEM;
+        size_t need_cap = 0;
+        if (!ep->file_buckets) need_cap = EPOLL_BUCKETS_INIT;
+        else if (ep->watch_count + 1 > (ep->file_bucket_mask + 1) * 2) need_cap = (ep->file_bucket_mask + 1) * 2;
+        EpollWatch **new_buckets = need_cap ? calloc(need_cap, sizeof(*new_buckets)) : NULL;
+        if (!ep->file_buckets && !new_buckets) {
+            free(w);
+            return -LINUX_ENOMEM;
+        }
         if (!ep->watch_count) {
             KernelEvent *shared = ep->shared;
             assert(shared); // every epoll has its description (epoll_new's callers)
             Instance *instance = shared->instance;
             int error = kernel_object_local_only(instance->objects, shared->id, instance->processes->self, 1);
             if (error) {
+                free(new_buckets);
                 free(w);
                 return error;
             }
@@ -1500,18 +1653,30 @@ int64_t kernel_epoll_ctl(KernelEpollRegistry *reg, GuestFdTable *files, int epfd
         w->file = target_file;
         w->fd = fd;
         w->exclusive = exclusive;
-        w->next = ep->watches;
-        ep->watches = w;
-        ++ep->watch_count;
+        w->event = event;
+        w->armed = 1;
+        w->initial_edge = 1;
+        w->last_delivered_mask = 0;
+        w->nested = (KernelEpollObservation){0};
+        snapshot_edge_gens(target_file, &w->seen_gen_rd, &w->seen_gen_wr);
+        EpollWatch **old_buckets = NULL;
+        destroy_lock(reg);
+        if (new_buckets) {
+            old_buckets = ep->file_buckets;
+            epoll_buckets_rehash(ep, new_buckets, need_cap);
+        }
+        epoll_watch_insert(ep, w);
+        destroy_unlock(reg);
+        free(old_buckets);
     } else {
-        w = *link;
+        w = found;
+        w->event = event;
+        w->armed = 1;
+        w->initial_edge = 1;
+        w->last_delivered_mask = 0;
+        w->nested = (KernelEpollObservation){0};
+        snapshot_edge_gens(target_file, &w->seen_gen_rd, &w->seen_gen_wr);
     }
-    w->event = event;
-    w->armed = 1;
-    w->initial_edge = 1;
-    w->last_delivered_mask = 0;
-    w->nested = (KernelEpollObservation){0};
-    snapshot_edge_gens(target_file, &w->seen_gen_rd, &w->seen_gen_wr);
     kernel_wq_notify(&ep->ctrl_wq, GUEST_EVENT_IN);
     return 0;
 }
@@ -1550,7 +1715,7 @@ static int epoll_link(KernelSnapshotRestore *restore, uint32_t version, Snapshot
         int host;
         if (watch_target(guest_fd_get(restore->epolls->files, fd), 0, &target, &host) > 0) {
             event_lock(ep->shared);
-            uint32_t link = *shared_watch_link(ep->shared, target, fd);
+            uint32_t link = shared_watch_find(ep->shared, target, fd);
             if (link) ep->shared->instance->events->watches[link - 1].armed = (uint8_t)armed;
             event_unlock(ep->shared);
         } else {
@@ -2007,15 +2172,16 @@ static size_t shared_epoll_collect(KernelEpoll *epoll, GuestFdEvent *out, size_t
     size_t count = 0;
     event_lock(ep);
     shared_epoll_scan_init(&scan, ep->instance, deadline, events->record_pool.used);
-    uint32_t *link = &ep->record->watch_head;
-    while (*link && count < capacity) {
-        KernelSharedEpollWatch *watch = &events->watches[*link - 1];
+    uint32_t cur = ep->record->watch_head;
+    while (cur && count < capacity) {
+        KernelSharedEpollWatch *watch = &events->watches[cur - 1];
+        uint32_t next = watch->next;
         uint32_t ready;
         if (!shared_watch_ready(&scan, watch, 1, &ready, NULL)) {
-            free_shared_watch(events, link);
+            free_shared_watch_index(events, cur);
+            cur = next;
             continue;
         }
-        link = &watch->next;
         *wait_sources |= (watch->linked ? EPOLL_WAIT_PRECISE : EPOLL_WAIT_BROADCAST) |
                          (watch->selective ? EPOLL_WAIT_SELECTIVE : 0);
         if (ready) {
@@ -2023,14 +2189,18 @@ static size_t shared_epoll_collect(KernelEpoll *epoll, GuestFdEvent *out, size_t
             watch->initial_edge = 0;
             if (watch->event.flags & GUEST_EVENT_ONESHOT) watch->armed = 0;
         }
+        cur = next;
     }
-    if (count == capacity && *link && link != &ep->record->watch_head) {
+    if (count == capacity && cur && cur != ep->record->watch_head) {
         uint32_t first = ep->record->watch_head;
-        ep->record->watch_head = *link;
-        *link = 0;
-        uint32_t *tail = &ep->record->watch_head;
-        while (*tail) tail = &events->watches[*tail - 1].next;
-        *tail = first;
+        uint32_t last = ep->record->watch_tail;
+        uint32_t new_tail = events->watches[cur - 1].prev;
+        events->watches[new_tail - 1].next = 0;
+        events->watches[cur - 1].prev = 0;
+        events->watches[last - 1].next = first;
+        events->watches[first - 1].prev = last;
+        ep->record->watch_head = cur;
+        ep->record->watch_tail = new_tail;
     }
     event_unlock(ep);
     shared_epoll_scan_destroy(&scan);
