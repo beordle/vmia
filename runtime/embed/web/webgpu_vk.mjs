@@ -652,17 +652,31 @@ export class WebGPUVk {
     return copy;
   }
 
-  copyBuffer(srcId, dstId, srcOff, dstOff, size) {
+  copyBuffer(srcId, dstId, srcOff, dstOff, size, wake = null) {
     const s = this.#buffers.get(srcId), d = this.#buffers.get(dstId);
     if (!s || !d) return -22;
     const len = Number(size);
-    if (srcOff + len <= s.shadow.byteLength && dstOff + len <= d.shadow.byteLength) {
+    if (!s.gpuWritten && srcOff + len <= s.shadow.byteLength && dstOff + len <= d.shadow.byteLength) {
       d.shadow.set(s.shadow.subarray(srcOff, srcOff + len), dstOff);
     }
     // Batch buffer copy directly into the active CommandEncoder to avoid extra queue.submit() calls.
     this.endRenderPass();
     if (!this.#activeEnc) this.#activeEnc = this.#device.createCommandEncoder();
     this.#activeEnc.copyBufferToBuffer(s.gpu, Number(srcOff), d.gpu, Number(dstOff), len);
+    if (s.gpuWritten && len > 0) {
+      d.gpuWritten = true;
+      const off = Number(dstOff) & ~3;
+      const rlen = Math.min(len, Math.max(0, d.size - off), 4 * 1024 * 1024);
+      if (rlen > 0) {
+        this.#pendingReads++;
+        this.readBuffer(dstId, off, rlen).then(data => {
+          if (data && off + data.byteLength <= d.shadow.byteLength) d.shadow.set(data, off);
+        }).catch(() => {}).finally(() => {
+          this.#pendingReads--;
+          if (this.#pendingReads === 0 && wake) wake();
+        });
+      }
+    }
     return 0;
   }
 
@@ -1755,14 +1769,23 @@ export class WebGPUVk {
     pass.end();
     this.#device.queue.submit([enc.finish()]);
 
-    // Refresh shadow copies asynchronously so subsequent host readbacks observe GPU output.
+    // Refresh shadow copies asynchronously for bound storage subranges (supports >4 MiB Zink slabs).
     for (const b of bindings) {
       if ((b.binding & 0x80000000) !== 0 || !b.bufId) continue;
+      const g = (b.binding >>> 16) & 3;
+      const slot = b.binding & 0xffff;
+      if (p.strictBindings && p.usedBindings?.get(`${g}:${slot}`) !== 'storage') continue;
       const buf = this.#buffers.get(b.bufId);
-      if (!buf || buf.size > 4 * 1024 * 1024) continue;
+      if (!buf) continue;
+      buf.gpuWritten = true;
+      const off = Number(b.offset || 0) & ~3;
+      const avail = Math.max(0, buf.size - off);
+      const req = Number(b.range || 0);
+      const len = Math.min(req > 0 ? req : avail, avail, 4 * 1024 * 1024);
+      if (len <= 0) continue;
       this.#pendingReads++;
-      this.readBuffer(b.bufId, 0, buf.size).then(data => {
-        if (data && buf.shadow.byteLength >= data.byteLength) buf.shadow.set(data, 0);
+      this.readBuffer(b.bufId, off, len).then(data => {
+        if (data && off + data.byteLength <= buf.shadow.byteLength) buf.shadow.set(data, off);
       }).catch(() => {}).finally(() => {
         this.#pendingReads--;
         if (this.#pendingReads === 0 && wake) wake();
@@ -1855,7 +1878,7 @@ export class WebGPUVk {
         return 0;
       },
       vk_copy_buffer: (srcId, dstId, srcOff, dstOff, size) =>
-        this.copyBuffer(srcId >>> 0, dstId >>> 0, srcOff >>> 0, dstOff >>> 0, size >>> 0),
+        this.copyBuffer(srcId >>> 0, dstId >>> 0, srcOff >>> 0, dstOff >>> 0, size >>> 0, wake),
       vk_create_shader: (id, codePtr, codeBytes) => {
         const view = u8().subarray(codePtr >>> 0, (codePtr >>> 0) + (codeBytes >>> 0));
         return this.createShaderSPIRV(id >>> 0, view);

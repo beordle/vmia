@@ -259,6 +259,9 @@ struct VmiaBuffer {
     uint64_t *page_hashes;
     uint32_t page_count;
     int has_hashes;
+    int gpu_dirty;
+    uint64_t dirty_lo;
+    uint64_t dirty_hi;
     struct VmiaBuffer *next;
 };
 
@@ -828,6 +831,95 @@ static VkResult vkBindBufferMemory2_impl(VmiaDevice *dev, uint32_t cnt, const vo
     return VK_SUCCESS;
 }
 
+static uint64_t vk_hash_page(const unsigned char *p, size_t len, int *non_zero);
+
+static void rehash_buffer_range(VmiaBuffer *b, VmiaMemory *m, uint64_t boff, uint64_t len) {
+    if (!b || !m || !m->host_shadow || !b->has_hashes || !b->page_hashes || len == 0) return;
+    if (b->bound_offset >= m->size) return;
+    uint64_t total = b->size;
+    if (b->bound_offset + total > m->size) total = m->size - b->bound_offset;
+    if (boff >= total) return;
+    uint64_t end = boff + len;
+    if (end > total) end = total;
+    const unsigned char *src = m->host_shadow + b->bound_offset;
+    uint32_t pg_lo = (uint32_t)(boff / 4096u);
+    uint32_t pg_hi = (uint32_t)((end + 4095u) / 4096u);
+    if (pg_hi > b->page_count) pg_hi = b->page_count;
+    for (uint32_t pg = pg_lo; pg < pg_hi; ++pg) {
+        uint64_t off = (uint64_t)pg * 4096u;
+        size_t plen = (total - off > 4096u) ? 4096u : (size_t)(total - off);
+        int nz = 0;
+        b->page_hashes[pg] = vk_hash_page(src + off, plen, &nz);
+    }
+}
+
+static void mark_buf_gpu_dirty(VmiaDevice *dev, uint32_t buf_id, uint64_t off, uint64_t len) {
+    if (!dev || !buf_id) return;
+    for (VmiaBuffer *b = dev->buf_list; b; b = b->next) {
+        if (b->id != buf_id) continue;
+        uint64_t lo = off < b->size ? off : b->size;
+        uint64_t hi = (len == 0 || len == ~(uint64_t)0 || lo + len > b->size || lo + len < lo) ? b->size : (lo + len);
+        if (hi <= lo) return;
+        if (!b->gpu_dirty) {
+            b->gpu_dirty = 1;
+            b->dirty_lo = lo;
+            b->dirty_hi = hi;
+        } else {
+            if (lo < b->dirty_lo) b->dirty_lo = lo;
+            if (hi > b->dirty_hi) b->dirty_hi = hi;
+        }
+        return;
+    }
+}
+
+static VkResult sync_gpu_dirty_buffers(VmiaDevice *dev, VmiaMemory *only_mem) {
+    if (!dev || !dev->inst || dev->inst->transport.lost) return VK_SUCCESS;
+    int any = 0;
+    for (VmiaBuffer *b = dev->buf_list; b; b = b->next) {
+        if (!b->gpu_dirty || !b->bound_mem || !b->bound_mem->host_shadow) continue;
+        if (only_mem ? (b->bound_mem != only_mem) : !b->bound_mem->is_mapped) continue;
+        any = 1;
+        break;
+    }
+    if (!any) return VK_SUCCESS;
+    VkTransport *t = &dev->inst->transport;
+    {
+        struct { uint32_t handle, flags; } w = {t->reply_bo, 0};
+        sys_ioctl(t->fd, IOCTL_VIRTGPU_WAIT, &w);
+    }
+    uint64_t max_chunk = t->reply_size > 4 ? (t->reply_size - 4) : 0;
+    for (VmiaBuffer *b = dev->buf_list; b; b = b->next) {
+        VmiaMemory *m = b->bound_mem;
+        if (!b->gpu_dirty || !m || !m->host_shadow || b->bound_offset >= m->size) continue;
+        if (only_mem ? (m != only_mem) : !m->is_mapped) continue;
+        uint64_t max_b = m->size - b->bound_offset;
+        if (max_b > b->size) max_b = b->size;
+        uint64_t lo = b->dirty_lo < max_b ? b->dirty_lo : max_b;
+        uint64_t hi = b->dirty_hi < max_b ? b->dirty_hi : max_b;
+        uint64_t rem = hi > lo ? (hi - lo) : 0;
+        uint64_t boff = lo;
+        uint64_t moff = b->bound_offset + lo;
+        while (rem > 0 && max_chunk > 0) {
+            uint32_t ulen = (uint32_t)(rem > max_chunk ? max_chunk : rem);
+            unsigned char *p = transport_begin(t, VK_OP_READ_BUFFER, 16);
+            if (!p) break;
+            vk_memcpy(p + 0, &b->id, 4);
+            vk_memcpy(p + 4, &ulen, 4);
+            vk_memcpy(p + 8, &boff, 8);
+            if (transport_submit(t, 1) < 0) return VK_ERROR_DEVICE_LOST;
+            uint32_t got = 0;
+            vk_memcpy(&got, t->reply_map, 4);
+            if (got > 0 && got <= ulen) vk_memcpy(m->host_shadow + moff, t->reply_map + 4, got);
+            rem -= ulen;
+            boff += ulen;
+            moff += ulen;
+        }
+        if (hi > lo) rehash_buffer_range(b, m, lo, hi - lo);
+        b->gpu_dirty = 0;
+    }
+    return VK_SUCCESS;
+}
+
 static VkResult vkMapMemory_impl(VmiaDevice *dev, VkHandle64 mh, VkDeviceSize off, VkDeviceSize size, VkFlags flags, void **out) {
     (void)flags;
     VmiaMemory *m = h64_to_ptr(mh);
@@ -865,6 +957,8 @@ static VkResult vkMapMemory_impl(VmiaDevice *dev, VkHandle64 mh, VkDeviceSize of
             boff += ulen;
             moff += ulen;
         }
+        rehash_buffer_range(b, m, lo - b_start, hi - lo);
+        b->gpu_dirty = 0;
     }
     m->is_mapped = 1;
     *out = m->host_shadow + off;
@@ -1534,6 +1628,11 @@ static VkResult vkQueueSubmit_impl(VmiaQueue *q, uint32_t count, const void *sub
                     if (bbytes) vk_memcpy(p + 24, op->bindings, bbytes);
                     if (has_push) vk_memcpy(p + 24 + bbytes, &push_wb, pbytes);
                     if (op->push_len) vk_memcpy(p + 24 + bbytes + pbytes, op->push, op->push_len);
+                    for (uint32_t bi = 0; bi < op->nbind; ++bi) {
+                        if ((op->bindings[bi].binding & 0x80000000u) == 0 && op->bindings[bi].buf_id) {
+                            mark_buf_gpu_dirty(q->dev, op->bindings[bi].buf_id, op->bindings[bi].offset, op->bindings[bi].range);
+                        }
+                    }
                 } else if (op->kind == 2) {
                     unsigned char *p = transport_begin(t, VK_OP_COPY_BUFFER, 32);
                     if (!p) return VK_ERROR_DEVICE_LOST;
@@ -1542,6 +1641,7 @@ static VkResult vkQueueSubmit_impl(VmiaQueue *q, uint32_t count, const void *sub
                     vk_memcpy(p + 8, &op->src_off, 8);
                     vk_memcpy(p + 16, &op->dst_off, 8);
                     vk_memcpy(p + 24, &op->copy_size, 8);
+                    mark_buf_gpu_dirty(q->dev, op->dst_id, op->dst_off, op->copy_size);
                 } else if (op->kind == 3) {
                     unsigned char *p = transport_begin(t, VK_OP_BEGIN_RENDER_PASS, sizeof(VkWireRenderPassBegin));
                     if (!p) return VK_ERROR_DEVICE_LOST;
@@ -1756,6 +1856,37 @@ static VkResult vkQueueSubmit_impl(VmiaQueue *q, uint32_t count, const void *sub
                     if (vbytes) vk_memcpy(p + 40, op->vbufs, vbytes);
                     if (bbytes) vk_memcpy(p + 40 + vbytes, op->bindings, bbytes);
                     if (has_push) vk_memcpy(p + 40 + vbytes + bbytes, &push_wb, pbytes);
+                } else if (op->kind == 16) {
+                    // vkCmdFillBuffer: fill with repeated 32-bit pattern in <=64 KiB chunks.
+                    static uint32_t fill_scratch[16384];
+                    uint64_t rem = op->copy_size & ~3ull;
+                    uint64_t cur = op->dst_off;
+                    uint32_t fill_words = rem > sizeof(fill_scratch) ? 16384u : (uint32_t)(rem / 4u);
+                    for (uint32_t fi = 0; fi < fill_words; ++fi) fill_scratch[fi] = op->gx;
+                    while (rem > 0) {
+                        uint32_t chunk = rem > sizeof(fill_scratch) ? (uint32_t)sizeof(fill_scratch) : (uint32_t)rem;
+                        unsigned char *p = transport_begin(t, VK_OP_WRITE_BUFFER, 16u + chunk);
+                        if (!p) return VK_ERROR_DEVICE_LOST;
+                        vk_memcpy(p + 0, &op->dst_id, 4);
+                        vk_memcpy(p + 4, &chunk, 4);
+                        vk_memcpy(p + 8, &cur, 8);
+                        vk_memcpy(p + 16, fill_scratch, chunk);
+                        cur += chunk;
+                        rem -= chunk;
+                    }
+                    for (VmiaBuffer *db = q->dev->buf_list; db; db = db->next) {
+                        if (db->id != op->dst_id) continue;
+                        VmiaMemory *dm = db->bound_mem;
+                        if (dm && dm->host_shadow && db->bound_offset + op->dst_off < dm->size) {
+                            uint64_t avail = dm->size - (db->bound_offset + op->dst_off);
+                            uint64_t mlen = (op->copy_size & ~3ull);
+                            if (mlen > avail) mlen = avail & ~3ull;
+                            unsigned char *dstp = dm->host_shadow + db->bound_offset + op->dst_off;
+                            for (uint64_t mi = 0; mi < mlen; mi += 4u) vk_memcpy(dstp + mi, &op->gx, 4);
+                            rehash_buffer_range(db, dm, op->dst_off, mlen);
+                        }
+                        break;
+                    }
                 }
             }
         }
@@ -1772,6 +1903,10 @@ static VkResult vkWaitIdle_impl(VmiaDevice *dev) {
     if (transport_submit(t, 1) < 0) return VK_ERROR_DEVICE_LOST;
     int32_t res = 0;
     vk_memcpy(&res, t->reply_map, 4);
+    if (res == VK_SUCCESS) {
+        VkResult sr = sync_gpu_dirty_buffers(dev, NULL);
+        if (sr != VK_SUCCESS) return sr;
+    }
     return res;
 }
 
@@ -2909,9 +3044,25 @@ static void vkCmdUpdateBuffer_impl(VmiaCmdBuf *cb, VkHandle64 dst_h, VkDeviceSiz
     vk_memcpy(p + 8, &off64, 8);
     vk_memcpy(p + 16, data, (size_t)sz);
     transport_submit(&cb->dev->inst->transport, 0);
+    VmiaMemory *m = dst->bound_mem;
+    if (m && m->host_shadow && dst->bound_offset + off + sz <= m->size) {
+        vk_memcpy(m->host_shadow + dst->bound_offset + off, data, (size_t)sz);
+        rehash_buffer_range(dst, m, off, sz);
+    }
 }
 static void vkCmdFillBuffer_impl(VmiaCmdBuf *cb, VkHandle64 dst_h, VkDeviceSize off, VkDeviceSize sz, uint32_t data) {
-    (void)cb; (void)dst_h; (void)off; (void)sz; (void)data;
+    VmiaBuffer *dst = h64_to_ptr(dst_h);
+    if (!cb || !dst || off >= dst->size) return;
+    uint64_t len = (sz == ~(uint64_t)0 || off + sz > dst->size || off + sz < off) ? (dst->size - off) : (uint64_t)sz;
+    len &= ~3ull;
+    if (len == 0) return;
+    VmiaRecordedOp *op = cb_push_op(cb);
+    if (!op) return;
+    op->kind = 16;
+    op->dst_id = dst->id;
+    op->dst_off = off;
+    op->copy_size = len;
+    op->gx = data;
 }
 static void vkCmdBeginRenderPass2_impl(VmiaCmdBuf *cb, const void *begin_info, const void *subpass_begin) {
     (void)subpass_begin;
