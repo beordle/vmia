@@ -266,8 +266,8 @@ typedef struct KernelTransport {
     int (*release_hold)(void *context, int64_t hold);
     void *context;
     // AF_UNIX's guest side's process-local state (core/net/unix_socket.c): one entry for each
-    // endpoint this process has open files of, under its own lock.
-    struct KernelUnixLocal *locals;
+    // endpoint this process has open files of, under its own lock, hashed by ref.
+    struct KernelUnixLocal *local_buckets[64];
     KernelMutex locals_lock;
 } KernelTransport;
 
@@ -326,11 +326,15 @@ typedef struct {
     int urgent;
 } KernelTransportSignal;
 
-enum { KERNEL_TRANSPORT_SIGNALS = 8 };
+enum { KERNEL_TRANSPORT_SIGNALS = 8, KERNEL_TRANSPORT_FAST_WAKES = 8 };
 
 typedef struct {
     KernelTransport *view;
     KernelTransportArea *area;
+    uint16_t fast_wake_idx[KERNEL_TRANSPORT_FAST_WAKES];
+    uint8_t fast_wake_ev[KERNEL_TRANSPORT_FAST_WAKES];
+    uint8_t fast_wake_count;
+    uint8_t bitmap_dirty;
     uint64_t in[KERNEL_UNIX_ENDPOINTS / 64], out[KERNEL_UNIX_ENDPOINTS / 64];
     KernelTransportSignal signals[KERNEL_TRANSPORT_SIGNALS];
     unsigned signal_count;
@@ -359,14 +363,34 @@ static inline KernelTransportEndpoint *kernel_transport_open(KernelTransportOp *
     KernelTransportEndpoint *endpoint = kernel_transport_lookup(op->area, ref);
     return endpoint && endpoint->state != KERNEL_TRANSPORT_CLOSED ? endpoint : NULL;
 }
+void kernel_transport_wake_spill(KernelTransportOp *op, unsigned index, uint8_t ev);
+
 // The endpoint's readers (`in`) or writers (`out`) are woken at the operation's end.
+static inline void kernel_transport_wake_add(KernelTransportOp *op, unsigned index, uint8_t ev) {
+    if (!op->bitmap_dirty) {
+        for (unsigned i = 0; i < op->fast_wake_count; ++i) {
+            if (op->fast_wake_idx[i] == (uint16_t)index) {
+                op->fast_wake_ev[i] |= ev;
+                return;
+            }
+        }
+        if (op->fast_wake_count < KERNEL_TRANSPORT_FAST_WAKES) {
+            op->fast_wake_idx[op->fast_wake_count] = (uint16_t)index;
+            op->fast_wake_ev[op->fast_wake_count] = ev;
+            ++op->fast_wake_count;
+            return;
+        }
+        kernel_transport_wake_spill(op, index, ev);
+        return;
+    }
+    if (ev & 1u) op->in[index / 64] |= (uint64_t)1 << (index % 64);
+    if (ev & 2u) op->out[index / 64] |= (uint64_t)1 << (index % 64);
+}
 static inline void kernel_transport_wake_in(KernelTransportOp *op, const KernelTransportEndpoint *endpoint) {
-    unsigned index = kernel_transport_index(op, endpoint);
-    op->in[index / 64] |= (uint64_t)1 << (index % 64);
+    kernel_transport_wake_add(op, kernel_transport_index(op, endpoint), 1u);
 }
 static inline void kernel_transport_wake_out(KernelTransportOp *op, const KernelTransportEndpoint *endpoint) {
-    unsigned index = kernel_transport_index(op, endpoint);
-    op->out[index / 64] |= (uint64_t)1 << (index % 64);
+    kernel_transport_wake_add(op, kernel_transport_index(op, endpoint), 2u);
 }
 
 // The owner of `endpoint`'s open file description gets a signal once the operation ends (for an

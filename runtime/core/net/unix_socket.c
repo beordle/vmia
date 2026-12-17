@@ -26,6 +26,7 @@
 #include "core/task/task.h"
 #include "core/task/call_memory.h"
 #include "core/types.h"
+#include "core/util/spare_pool.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -53,6 +54,7 @@ enum {
 
 struct KernelUnixLocal {
     struct KernelUnixLocal *next;
+    struct KernelUnixLocal *prev;
     uint32_t ref;
     unsigned count; // open files of it in this process
     KernelWakeWatch watch;
@@ -67,6 +69,11 @@ typedef struct {
     _Atomic unsigned flags; // KOPEN_ status flags: KOPEN_RDWR, KOPEN_NONBLOCK
 } UnixFile;
 
+KERNEL_SPARE_POOL(unix_local_spare, UnixLocal, 32, sizeof(UnixLocal))
+KERNEL_SPARE_POOL(unix_file_spare, UnixFile, 32, sizeof(UnixFile))
+
+static inline unsigned local_bucket(uint32_t ref) { return (ref ^ (ref >> 16)) & 63u; }
+
 static const KernelFileOps unix_file_ops;
 
 static size_t cmsg_align(size_t length) { return (length + 7) & ~(size_t)7; }
@@ -79,44 +86,49 @@ static size_t cmsg_space_used(size_t length, uint64_t available) {
 // ---- The process's entries ----------------------------------------------------------------------
 
 static UnixLocal *local_get(KernelUnix *view, uint32_t ref) {
+    unsigned bucket = local_bucket(ref);
     kernel_mutex_lock(&view->locals_lock);
-    UnixLocal *local = view->locals;
+    UnixLocal *local = view->local_buckets[bucket];
     while (local && local->ref != ref) local = local->next;
     if (local) {
         ++local->count;
-    } else if ((local = calloc(1, sizeof(*local)))) {
+    } else if ((local = unix_local_spare_take())) {
+        memset(local, 0, sizeof(*local));
         local->ref = ref;
         local->count = 1;
         kernel_wake_watch(view->wake, &local->watch, kernel_unix_point(view, ref));
-        local->next = view->locals;
-        view->locals = local;
+        local->next = view->local_buckets[bucket];
+        if (local->next) local->next->prev = local;
+        view->local_buckets[bucket] = local;
     }
     kernel_mutex_unlock(&view->locals_lock);
     return local;
 }
 
 static void local_put(KernelUnix *view, UnixLocal *local) {
+    unsigned bucket = local_bucket(local->ref);
     kernel_mutex_lock(&view->locals_lock);
     int last = !--local->count;
     if (last) {
-        UnixLocal **link = &view->locals;
-        while (*link != local) link = &(*link)->next;
-        *link = local->next;
+        if (local->prev) local->prev->next = local->next;
+        else view->local_buckets[bucket] = local->next;
+        if (local->next) local->next->prev = local->prev;
+        local->prev = local->next = NULL;
     }
     kernel_mutex_unlock(&view->locals_lock);
     if (!last) return;
     kernel_wake_unwatch(view->wake, &local->watch);
-    free(local);
+    unix_local_spare_give(local);
 }
 
 void kernel_unix_forked(KernelUnix *view) { kernel_mutex_init(&view->locals_lock); }
 
 // An open file of `ref`, which this process holds once more for it.
 static int make_file(KernelUnix *view, uint32_t ref, unsigned open_flags, GuestFdResource *out) {
-    UnixFile *file = calloc(1, sizeof(*file));
+    UnixFile *file = unix_file_spare_take();
     UnixLocal *local = file ? local_get(view, ref) : NULL;
     if (!local) {
-        free(file);
+        unix_file_spare_give(file);
         return -LINUX_ENOMEM;
     }
     *file = (UnixFile){.view = view, .local = local, .ref = ref, .type = kernel_unix_type(view, ref)};
@@ -808,7 +820,7 @@ static void unix_close(void *obj) {
     UnixFile *file = obj;
     kernel_unix_drop(file->view, file->ref, file->view->table->self);
     local_put(file->view, file->local);
-    free(file);
+    unix_file_spare_give(file);
 }
 
 static int64_t unix_socket_call(void *obj, const struct GuestSockets *sockets, unsigned operation,
