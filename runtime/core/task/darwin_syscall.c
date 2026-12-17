@@ -2549,21 +2549,68 @@ static inline void darwin_port_unlink_set(DarwinAbiState *state, DarwinPort *set
     }
 }
 
-static inline void darwin_port_link_object(DarwinAbiState *state, DarwinPort *port) {
-    port->obj_next = state->object_port_head;
-    state->object_port_head = (uint16_t)(port->slot + 1u);
+static inline size_t darwin_channel_bucket(const DarwinAbiState *state, uint32_t channel) {
+    return (size_t)((channel * 0x9e3779b1u) >> 24) &
+           ((sizeof(state->channel_head) / sizeof(state->channel_head[0])) - 1);
 }
 
-static inline void darwin_port_unlink_object(DarwinAbiState *state, DarwinPort *port) {
+static inline void darwin_port_link_channel(DarwinAbiState *state, DarwinPort *port) {
+    if (!port->channel) return;
+    size_t bucket = darwin_channel_bucket(state, port->channel);
+    port->channel_next = state->channel_head[bucket];
+    state->channel_head[bucket] = (uint16_t)(port->slot + 1u);
+}
+
+static inline void darwin_port_unlink_channel(DarwinAbiState *state, DarwinPort *port) {
+    if (!port->channel) return;
+    size_t bucket = darwin_channel_bucket(state, port->channel);
     uint16_t target = (uint16_t)(port->slot + 1u);
-    uint16_t *link = &state->object_port_head;
+    uint16_t *link = &state->channel_head[bucket];
     while (*link) {
         if (*link == target) {
-            *link = port->obj_next;
-            port->obj_next = 0;
+            *link = port->channel_next;
+            port->channel_next = 0;
             return;
         }
-        link = &darwin_port_at(state, *link - 1u)->obj_next;
+        link = &darwin_port_at(state, *link - 1u)->channel_next;
+    }
+}
+
+static inline uint16_t *darwin_port_kind_head(DarwinAbiState *state, uint32_t kind) {
+    switch (kind) {
+    case DARWIN_PORT_SURFACE:
+    case DARWIN_PORT_MEMORY_ENTRY:
+    case DARWIN_PORT_FILEPORT: return &state->object_port_head;
+    case DARWIN_PORT_SERVICE: return &state->service_port_head;
+    case DARWIN_PORT_IOKIT: return &state->iokit_port_head;
+    case DARWIN_PORT_TASK_NAME: return &state->task_port_head;
+    default: return NULL;
+    }
+}
+
+static inline void darwin_port_unlink_kind(DarwinAbiState *state, DarwinPort *port) {
+    uint16_t *head = darwin_port_kind_head(state, port->kind);
+    if (!head) return;
+    uint16_t target = (uint16_t)(port->slot + 1u);
+    uint16_t *link = head;
+    while (*link) {
+        if (*link == target) {
+            *link = port->kind_next;
+            port->kind_next = 0;
+            return;
+        }
+        link = &darwin_port_at(state, *link - 1u)->kind_next;
+    }
+}
+
+static inline void darwin_port_set_kind(DarwinAbiState *state, DarwinPort *port, uint32_t kind) {
+    if (port->kind == kind) return;
+    darwin_port_unlink_kind(state, port);
+    port->kind = kind;
+    uint16_t *head = darwin_port_kind_head(state, kind);
+    if (head) {
+        port->kind_next = *head;
+        *head = (uint16_t)(port->slot + 1u);
     }
 }
 
@@ -2571,41 +2618,55 @@ static void darwin_port_clear(DarwinAbiState *state, DarwinPort *port) {
     if (!port || !port->name) return;
     uint32_t slot = port->slot;
     darwin_port_unlink_name(state, port);
+    darwin_port_unlink_channel(state, port);
     if (port->members) darwin_port_unlink_set(state, port);
-    if (port->kind == DARWIN_PORT_SURFACE || port->kind == DARWIN_PORT_MEMORY_ENTRY ||
-        port->kind == DARWIN_PORT_FILEPORT)
-        darwin_port_unlink_object(state, port);
+    darwin_port_unlink_kind(state, port);
     *port = (DarwinPort){0};
     port->name_next = state->free_port_head;
     state->free_port_head = (uint16_t)(slot + 1u);
 }
 
 static void darwin_port_replace_keep_name(DarwinAbiState *state, DarwinPort *port, DarwinPort replacement) {
-    uint16_t saved_next = port->name_next;
+    uint16_t saved_name_next = port->name_next;
+    uint32_t old_channel = port->channel;
+    uint16_t saved_channel_next = port->channel_next;
     if (port->members) darwin_port_unlink_set(state, port);
-    if (port->kind == DARWIN_PORT_SURFACE || port->kind == DARWIN_PORT_MEMORY_ENTRY ||
-        port->kind == DARWIN_PORT_FILEPORT)
-        darwin_port_unlink_object(state, port);
-    replacement.name_next = saved_next;
+    darwin_port_unlink_kind(state, port);
+    if (old_channel && replacement.channel != old_channel) darwin_port_unlink_channel(state, port);
+    replacement.name_next = saved_name_next;
+    if (old_channel && replacement.channel == old_channel) replacement.channel_next = saved_channel_next;
     *port = replacement;
+    if (replacement.channel && replacement.channel != old_channel) darwin_port_link_channel(state, port);
+    uint16_t *head = darwin_port_kind_head(state, port->kind);
+    if (head) {
+        port->kind_next = *head;
+        *head = (uint16_t)(port->slot + 1u);
+    }
 }
 
 static void darwin_rebuild_port_indices(DarwinAbiState *state) {
     memset(state->port_name_head, 0, sizeof(state->port_name_head));
+    memset(state->channel_head, 0, sizeof(state->channel_head));
     state->free_port_head = 0;
     state->port_set_head = 0;
     state->object_port_head = 0;
+    state->service_port_head = 0;
+    state->iokit_port_head = 0;
+    state->task_port_head = 0;
     for (uint32_t i = state->port_slots; i > 0; --i) {
         uint32_t slot = i - 1u;
         DarwinPort *port = darwin_port_at(state, slot);
-        port->name_next = port->set_next = port->obj_next = 0;
+        port->name_next = port->channel_next = port->set_next = port->kind_next = 0;
         if (port->name) {
             port->slot = slot;
             darwin_port_link_name(state, port);
+            darwin_port_link_channel(state, port);
             if (port->members) darwin_port_link_set(state, port);
-            if (port->kind == DARWIN_PORT_SURFACE || port->kind == DARWIN_PORT_MEMORY_ENTRY ||
-                port->kind == DARWIN_PORT_FILEPORT)
-                darwin_port_link_object(state, port);
+            uint16_t *head = darwin_port_kind_head(state, port->kind);
+            if (head) {
+                port->kind_next = *head;
+                *head = (uint16_t)(slot + 1u);
+            }
         } else {
             port->name_next = state->free_port_head;
             state->free_port_head = (uint16_t)(slot + 1u);
@@ -2660,7 +2721,7 @@ static int darwin_receive_port_create(const GuestMemory *memory, DarwinAbiState 
         darwin_port_clear(state, port);
         return DARWIN_KERN_INVALID_ADDRESS;
     }
-    port->kind = kind;
+    darwin_port_set_kind(state, port, kind);
     return DARWIN_KERN_SUCCESS;
 }
 
@@ -3654,6 +3715,7 @@ static int darwin_mach_export(KernelTask *task, DarwinPort *port) {
     task->process->darwin.memory_instance = instance;
     port->channel = (uint32_t)channel;
     port->channel_owner = pid;
+    darwin_port_link_channel(&task->process->darwin, port);
     task->process->darwin.mach_poll_dirty = 1;
     return DARWIN_KERN_SUCCESS;
 }
@@ -3665,6 +3727,7 @@ static uint32_t darwin_mach_import(DarwinAbiState *state, uint32_t channel, int 
         port->kind = DARWIN_PORT_REMOTE;
         port->channel = channel;
         port->send_once_refs = once;
+        darwin_port_link_channel(state, port);
     }
     return name;
 }
@@ -3687,30 +3750,11 @@ static int darwin_mach_descriptor_count(const void *body, size_t size, uint32_t 
 
 static DarwinPort *darwin_mach_send_alias(DarwinAbiState *state, uint32_t channel) {
     if (!channel) return NULL;
-    size_t bucket = (size_t)((channel * 0x9e3779b1u) >> 24) &
-                    ((sizeof(state->channel_hints) / sizeof(state->channel_hints[0])) - 1);
-    uint16_t *ways = state->channel_hints[bucket];
-    size_t s0 = ways[0];
-    if (s0 < state->port_slots) {
-        DarwinPort *port = darwin_port_at(state, s0);
+    uint16_t cur = state->channel_head[darwin_channel_bucket(state, channel)];
+    while (cur) {
+        DarwinPort *port = darwin_port_at(state, (size_t)(cur - 1u));
         if (port->channel == channel && !port->send_once_refs) return port;
-    }
-    size_t s1 = ways[1];
-    if (s1 < state->port_slots && s1 != s0) {
-        DarwinPort *port = darwin_port_at(state, s1);
-        if (port->channel == channel && !port->send_once_refs) {
-            ways[1] = (uint16_t)s0;
-            ways[0] = (uint16_t)s1;
-            return port;
-        }
-    }
-    for (size_t i = 0; i < state->port_slots; ++i) {
-        DarwinPort *port = darwin_port_at(state, i);
-        if (port->channel == channel && !port->send_once_refs) {
-            ways[1] = ways[0];
-            ways[0] = (uint16_t)i;
-            return port;
-        }
+        cur = port->channel_next;
     }
     return NULL;
 }
@@ -3746,7 +3790,7 @@ static uint32_t darwin_import_object_port(DarwinAbiState *state, Instance *insta
          key.kind != KERNEL_OBJECT_DARWIN_FILEPORT)) return 0;
     for (uint16_t cur = state->object_port_head; cur;) {
         DarwinPort *port = darwin_port_at(state, (size_t)(cur - 1u));
-        cur = port->obj_next;
+        cur = port->kind_next;
         if (darwin_object_port(port) && kernel_object_same(port->object, object)) {
             if (port->send_refs == UINT16_MAX) return 0;
             ++port->send_refs;
@@ -3760,11 +3804,11 @@ static uint32_t darwin_import_object_port(DarwinAbiState *state, Instance *insta
         return 0;
     }
     DarwinPort *port = darwin_port(state, name);
-    port->kind = key.kind == KERNEL_OBJECT_DARWIN_SURFACE ? DARWIN_PORT_SURFACE :
-                 key.kind == KERNEL_OBJECT_DARWIN_MEMORY ? DARWIN_PORT_MEMORY_ENTRY : DARWIN_PORT_FILEPORT;
+    darwin_port_set_kind(state, port,
+                         key.kind == KERNEL_OBJECT_DARWIN_SURFACE ? DARWIN_PORT_SURFACE :
+                         key.kind == KERNEL_OBJECT_DARWIN_MEMORY  ? DARWIN_PORT_MEMORY_ENTRY : DARWIN_PORT_FILEPORT);
     port->object = object;
     port->send_refs = 1;
-    darwin_port_link_object(state, port);
     state->memory_instance = instance;
     return name;
 }
@@ -4059,8 +4103,9 @@ static int darwin_port_request_notification(KernelTask *task, const DarwinHost *
 // nor distinct identity tokens may collapse into an existing send right.
 static DarwinPort *darwin_task_send_right(DarwinAbiState *state, uint32_t kind, int32_t pid, uint64_t identity) {
     if (kind == DARWIN_PORT_TASK_NAME && identity) {
-        for (size_t i = 0; i < state->port_slots; ++i) {
-            DarwinPort *port = darwin_port_at(state, i);
+        for (uint16_t cur = state->task_port_head; cur;) {
+            DarwinPort *port = darwin_port_at(state, (size_t)(cur - 1u));
+            cur = port->kind_next;
             if (port->kind != kind || !port->send_refs || port->watch_pid != pid ||
                 port->watch_identity != identity) continue;
             if (port->send_refs == UINT16_MAX) return NULL;
@@ -4071,7 +4116,7 @@ static DarwinPort *darwin_task_send_right(DarwinAbiState *state, uint32_t kind, 
     uint32_t name = darwin_receive_port(state, 0, 0, 0);
     if (!name) return NULL;
     DarwinPort *port = darwin_port(state, name);
-    port->kind = kind;
+    darwin_port_set_kind(state, port, kind);
     port->watch_pid = pid;
     port->watch_identity = identity;
     port->send_refs = 1;
@@ -4290,7 +4335,7 @@ static int darwin_mach_copyout_channel(KernelTask *task, const DarwinHost *darwi
                 break;
             }
             DarwinPort *sp = darwin_port(state, name);
-            sp->kind = DARWIN_PORT_SERVICE;
+            darwin_port_set_kind(state, sp, DARWIN_PORT_SERVICE);
             sp->service_flags = descriptor.name;
             sp->endpoint = 0;
             sp->send_refs = 1;
@@ -5777,8 +5822,9 @@ static int darwin_port_move_member(DarwinAbiState *state, const uint64_t args[8]
     }
     size_t slot = port->slot;
     uint64_t member = UINT64_C(1) << (slot % 64);
-    for (size_t i = 0; i < state->port_slots; ++i) {
-        DarwinPort *set = darwin_port_at(state, i);
+    for (uint16_t cur = state->port_set_head; cur;) {
+        DarwinPort *set = darwin_port_at(state, (size_t)(cur - 1u));
+        cur = set->set_next;
         if (set->kind == DARWIN_PORT_SET && set->members && (set->members[slot / 64] & member)) {
             set->members[slot / 64] &= ~member;
             if (port->sets) --port->sets;
@@ -6947,8 +6993,9 @@ static int64_t darwin_proc_info(KernelTask *task, const uint64_t args[6]) {
 // Give the VMIA port table ownership of an external service send right. Guest references share it.
 static DarwinPort *darwin_import_service(DarwinAbiState *state, const DarwinHost *darwin,
                                          uint32_t service_flags, uint32_t endpoint) {
-    for (size_t i = 0; i < state->port_slots; ++i) {
-        DarwinPort *port = darwin_port_at(state, i);
+    for (uint16_t cur = state->service_port_head; cur;) {
+        DarwinPort *port = darwin_port_at(state, (size_t)(cur - 1u));
+        cur = port->kind_next;
         if (port->kind != DARWIN_PORT_SERVICE || port->endpoint != endpoint || port->service_flags != service_flags)
             continue;
         darwin->service_release(endpoint);
@@ -6960,7 +7007,7 @@ static DarwinPort *darwin_import_service(DarwinAbiState *state, const DarwinHost
         return NULL;
     }
     DarwinPort *port = darwin_port(state, name);
-    port->kind = DARWIN_PORT_SERVICE;
+    darwin_port_set_kind(state, port, DARWIN_PORT_SERVICE);
     port->service_flags = service_flags;
     port->endpoint = endpoint;
     return port;
@@ -7132,7 +7179,7 @@ static uint32_t darwin_xpc_service_port(DarwinAbiState *state, uint32_t kind, ui
     uint32_t name = darwin_receive_port(state, 0, 0, 0);
     DarwinPort *port = darwin_port(state, name);
     if (!port) return 0;
-    port->kind = kind;
+    darwin_port_set_kind(state, port, kind);
     port->send_refs = 1;
     port->cfprefsd_daemon = variant;
     return name;
@@ -9564,7 +9611,7 @@ static int darwin_service_rpc(KernelTask *task, const DarwinHost *darwin,
                     DarwinPort *port = kernel_darwin_receive_port(&task->process->darwin, copies[i].move_name);
                     if (port && port->send_refs) {
                         darwin_mach_clear(&task->process->darwin, darwin, port);
-                        port->kind = DARWIN_PORT_SERVICE;
+                        darwin_port_set_kind(&task->process->darwin, port, DARWIN_PORT_SERVICE);
                         port->endpoint = copies[i].connection;
                         port->service_flags = (service_flags & ~DARWIN_SERVICE_FLAG_CONNECTIONS) |
                                               DARWIN_SERVICE_FLAG_IMMOVABLE_SEND;
@@ -10337,7 +10384,7 @@ static int darwin_iokit_port_reply(KernelTask *task, const DarwinHost *darwin, u
             return DARWIN_KERN_NO_SPACE;
         }
         DarwinPort *port = darwin_port(state, name);
-        port->kind = DARWIN_PORT_SERVICE;
+        darwin_port_set_kind(state, port, DARWIN_PORT_SERVICE);
         port->endpoint = endpoint;
         port->service_flags = DARWIN_SERVICE_FLAG_NONE;
         port->iokit_object = IO_ACCELERATOR;
@@ -10351,8 +10398,9 @@ static int darwin_iokit_port_reply(KernelTask *task, const DarwinHost *darwin, u
     }
     DarwinPort *port = NULL;
     if (object != IO_ITERATOR && object != IO_REGISTRY_ITERATOR) {
-        for (size_t i = 0; i < state->port_slots; ++i) {
-            DarwinPort *candidate = darwin_port_at(state, i);
+        for (uint16_t cur = state->iokit_port_head; cur;) {
+            DarwinPort *candidate = darwin_port_at(state, (size_t)(cur - 1u));
+            cur = candidate->kind_next;
             if (candidate->kind == DARWIN_PORT_IOKIT && candidate->iokit_object == object) {
                 port = candidate;
                 break;
@@ -10364,7 +10412,7 @@ static int darwin_iokit_port_reply(KernelTask *task, const DarwinHost *darwin, u
         uint32_t name = darwin_receive_port(state, 0, 0, 0);
         if (!name) return DARWIN_KERN_NO_SPACE;
         port = darwin_port(state, name);
-        port->kind = DARWIN_PORT_IOKIT;
+        darwin_port_set_kind(state, port, DARWIN_PORT_IOKIT);
         port->iokit_object = (uint16_t)object;
         port->iokit_matches = matches;
         port->iokit_remaining = object == IO_REGISTRY_ITERATOR ? UINT64_MAX : matches;
@@ -10387,7 +10435,7 @@ static uint32_t darwin_iokit_import_port(DarwinAbiState *state, const DarwinHost
             return 0;
         }
         DarwinPort *port = darwin_port(state, name);
-        port->kind = DARWIN_PORT_SERVICE;
+        darwin_port_set_kind(state, port, DARWIN_PORT_SERVICE);
         port->endpoint = endpoint;
         port->service_flags = DARWIN_SERVICE_FLAG_NONE;
         port->iokit_object = IO_ACCELERATOR;
@@ -10396,8 +10444,9 @@ static uint32_t darwin_iokit_import_port(DarwinAbiState *state, const DarwinHost
     }
     DarwinPort *port = NULL;
     if (object != IO_ITERATOR && object != IO_REGISTRY_ITERATOR) {
-        for (size_t i = 0; i < state->port_slots; ++i) {
-            DarwinPort *candidate = darwin_port_at(state, i);
+        for (uint16_t cur = state->iokit_port_head; cur;) {
+            DarwinPort *candidate = darwin_port_at(state, (size_t)(cur - 1u));
+            cur = candidate->kind_next;
             if (candidate->kind == DARWIN_PORT_IOKIT && candidate->iokit_object == object) {
                 port = candidate;
                 break;
@@ -10408,7 +10457,7 @@ static uint32_t darwin_iokit_import_port(DarwinAbiState *state, const DarwinHost
         uint32_t name = darwin_receive_port(state, 0, 0, 0);
         if (!name) return 0;
         port = darwin_port(state, name);
-        port->kind = DARWIN_PORT_IOKIT;
+        darwin_port_set_kind(state, port, DARWIN_PORT_IOKIT);
         port->iokit_object = object;
     }
     if (port->send_refs == UINT16_MAX) return 0;
@@ -10583,7 +10632,7 @@ static int darwin_iokit_open(KernelTask *task, const DarwinHost *darwin, uint64_
     uint32_t name = darwin_receive_port(state, 0, 0, 0);
     if (!name) return DARWIN_KERN_NO_SPACE;
     DarwinPort *port = darwin_port(state, name);
-    port->kind = DARWIN_PORT_IOKIT;
+    darwin_port_set_kind(state, port, DARWIN_PORT_IOKIT);
     port->iokit_object = IO_SURFACE_CLIENT;
     if (object == IO_FRAMEBUFFER) port->iokit_object = IO_FRAMEBUFFER_CLIENT;
     if (object == IO_POINTER)
@@ -16634,10 +16683,9 @@ static int64_t darwin_fileport_makeport(KernelTask *task, const uint64_t args[8]
         return -LINUX_ENOMEM;
     }
     DarwinPort *port = darwin_port(state, name);
-    port->kind = DARWIN_PORT_FILEPORT;
+    darwin_port_set_kind(state, port, DARWIN_PORT_FILEPORT);
     port->object = id;
     port->send_refs = 1;
-    darwin_port_link_object(state, port);
     state->memory_instance = instance;
     if (guest_copy_out(task->process->memory, out_addr, &name, sizeof(name))) {
         darwin_object_port_drop(state, port);

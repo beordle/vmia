@@ -312,8 +312,9 @@ typedef struct {
     uint32_t dnssd_reply_port; // client receive port for built-in com.apple.dnssd.service XPC events
     uint8_t cfprefsd_daemon;   // 1 for com.apple.cfprefsd.daemon, 0 for com.apple.cfprefsd.agent
     uint16_t name_next;        // 1-based next slot in port_name_head (or free_port_head when name == 0)
+    uint16_t channel_next;     // 1-based next slot in channel_head (when channel != 0)
     uint16_t set_next;         // 1-based next slot in port_set_head (when members != NULL)
-    uint16_t obj_next;         // 1-based next slot in object_port_head (surface/memory/fileport)
+    uint16_t kind_next;        // 1-based next slot in object/service/iokit/task port list
 } DarwinPort;
 
 typedef struct {
@@ -447,9 +448,12 @@ typedef struct {
     uint64_t scratch_pages[4];
     uint32_t scratch_count;
     unsigned polling_mach, poll_mach_again, mach_poll_dirty, mach_refill;
-    uint16_t free_port_head;   // 1-based head of free port slot list (0 = empty)
-    uint16_t port_set_head;    // 1-based head of active port sets with members != NULL (0 = empty)
-    uint16_t object_port_head; // 1-based head of active surface/memory/fileport slots (0 = empty)
+    uint16_t free_port_head;    // 1-based head of free port slot list (0 = empty)
+    uint16_t port_set_head;     // 1-based head of active port sets with members != NULL (0 = empty)
+    uint16_t object_port_head;  // 1-based head of active surface/memory/fileport slots (0 = empty)
+    uint16_t service_port_head; // 1-based head of active DARWIN_PORT_SERVICE slots (0 = empty)
+    uint16_t iokit_port_head;   // 1-based head of active DARWIN_PORT_IOKIT slots (0 = empty)
+    uint16_t task_port_head;    // 1-based head of active DARWIN_PORT_TASK_NAME slots (0 = empty)
     uint64_t last_mach_poll_seq;
     uint64_t last_mach_notify_seq;
     uint32_t notify_watch_count;
@@ -524,7 +528,7 @@ typedef struct {
     struct DarwinMachPacket *pkt_pool;
     uint32_t pkt_pool_count;
     uint16_t port_name_head[2048]; // 1-based head slot per port name hash bucket (0 = empty)
-    uint16_t channel_hints[256][2]; // 2-way slot hints for darwin_mach_send_alias(channel).
+    uint16_t channel_head[256];    // 1-based head slot per channel hash bucket (0 = empty)
     DarwinPort *port_pages[DARWIN_PORT_PAGES]; // Stable slots while files, messages and waiters refer to them.
     KernelDarwinTaskPolicy local_policy; // standalone tasks without a process table
     DarwinWorkqueue workqueue;
