@@ -313,6 +313,42 @@ typedef intptr_t GLsizeiptr;
 #ifndef GL_LINE_STRIP
 #define GL_LINE_STRIP 0x0003
 #endif
+#ifndef GL_COMPRESSED_RGBA_S3TC_DXT3_EXT
+#define GL_COMPRESSED_RGBA_S3TC_DXT3_EXT 0x83F2
+#endif
+#ifndef GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT
+#define GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT 0x8C4D
+#endif
+#ifndef GL_COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT
+#define GL_COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT 0x8E8F
+#endif
+#ifndef GL_R8UI
+#define GL_R8UI 0x8232
+#endif
+#ifndef GL_RG8UI
+#define GL_RG8UI 0x8238
+#endif
+#ifndef GL_R16UI
+#define GL_R16UI 0x8234
+#endif
+#ifndef GL_RG16I
+#define GL_RG16I 0x8239
+#endif
+#ifndef GL_RGBA8I
+#define GL_RGBA8I 0x8D8E
+#endif
+#ifndef GL_RG_INTEGER
+#define GL_RG_INTEGER 0x8228
+#endif
+#ifndef GL_NEVER
+#define GL_NEVER 0x0200
+#endif
+#ifndef GL_FRONT
+#define GL_FRONT 0x0404
+#endif
+#ifndef GL_BACK
+#define GL_BACK 0x0405
+#endif
 
 /* ---- Dynamic GL function table ---- */
 #define GL_FUNCS(X) \
@@ -440,6 +476,7 @@ typedef intptr_t GLsizeiptr;
     X(void, DrawElements, (GLenum, GLsizei, GLenum, const void *)) \
     X(void, DrawElementsInstanced, (GLenum, GLsizei, GLenum, const void *, GLsizei)) \
     X(void, DrawElementsInstancedBaseVertexBaseInstance, (GLenum, GLsizei, GLenum, const void *, GLsizei, GLint, GLuint)) \
+    X(void, MultiDrawElementsBaseVertex, (GLenum, const GLsizei *, GLenum, const void *const *, GLsizei, const GLint *)) \
     X(void, DrawElementsIndirect, (GLenum, GLenum, const void *)) \
     X(void, MultiDrawElementsIndirect, (GLenum, GLenum, const void *, GLsizei, GLsizei)) \
     X(void, DispatchCompute, (GLuint, GLuint, GLuint)) \
@@ -5949,6 +5986,719 @@ int main(void) {
                near_rgba(p2,0,0,255,255,6) && near_rgba(p3,255,255,0,255,6), msg);
         p_glDeleteProgram(p_draw); p_glDeleteProgram(p_comp);
         p_glDeleteTextures(4, t); p_glDeleteFramebuffers(1, &tfbo);
+    }
+
+    /* 181. Render directly into slices 0 and 1 of a 3D texture via glFramebufferTextureLayer */
+    {
+        GLuint tfbo, t3d;
+        p_glGenTextures(1, &t3d); p_glBindTexture(GL_TEXTURE_3D, t3d);
+        p_glTexImage3D(GL_TEXTURE_3D, 0, GL_RGBA8, 8, 8, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        p_glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        p_glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        p_glGenFramebuffers(1, &tfbo); p_glBindFramebuffer(GL_FRAMEBUFFER, tfbo);
+        GLuint p_col = make_program(FS_QUAD_VS, "#version 430 core\nuniform vec4 u_c; out vec4 o; void main() { o = u_c; }\n");
+        GLint lc = p_glGetUniformLocation(p_col, "u_c");
+        reset_state(8, 8); p_glUseProgram(p_col);
+        p_glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, t3d, 0, 0);
+        p_glUniform4f(lc, 1, 0, 0, 1); p_glDrawArrays(GL_TRIANGLES, 0, 3);
+        p_glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, t3d, 0, 1);
+        p_glUniform4f(lc, 0, 1, 0, 1); p_glDrawArrays(GL_TRIANGLES, 0, 3);
+        p_glBindFramebuffer(GL_FRAMEBUFFER, fbo.fbo); reset_state(W, H);
+        GLuint p_samp = make_program(FS_QUAD_VS,
+            "#version 430 core\nuniform sampler3D u_t; in vec2 v_uv; out vec4 o;\n"
+            "void main() { o = texture(u_t, vec3(0.5, 0.5, v_uv.x < 0.5 ? 0.25 : 0.75)); }\n");
+        p_glActiveTexture(GL_TEXTURE0); p_glBindTexture(GL_TEXTURE_3D, t3d);
+        p_glClearColor(0, 0, 0, 1); p_glClear(GL_COLOR_BUFFER_BIT);
+        p_glUseProgram(p_samp); p_glUniform1i(p_glGetUniformLocation(p_samp, "u_t"), 0);
+        p_glDrawArrays(GL_TRIANGLES, 0, 3);
+        read_px(16, 32, px); read_px(48, 32, px2);
+        snprintf(msg, sizeof(msg), "s0=(%u,%u,%u) s1=(%u,%u,%u) want red & green",
+                 px[0],px[1],px[2], px2[0],px2[1],px2[2]);
+        report("181_render_to_3d_texture_slices",
+               near_rgba(px, 255, 0, 0, 255, 4) && near_rgba(px2, 0, 255, 0, 255, 4), msg);
+        p_glDeleteProgram(p_col); p_glDeleteProgram(p_samp);
+        p_glDeleteTextures(1, &t3d); p_glDeleteFramebuffers(1, &tfbo);
+    }
+
+    /* 182. BC2 / DXT3 compressed texture (16B block: 4-bit explicit alpha=0x8 -> 136, RGB=blue) */
+    {
+        reset_state(W, H);
+        uint8_t bc2[16] = {
+            0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, /* 16 x 4-bit alpha = 8/15 = 136 */
+            0x1F, 0x00, 0x00, 0x00, 0, 0, 0, 0              /* RGB565 blue (0x001F), indices=0 */
+        };
+        GLuint tex;
+        p_glGenTextures(1, &tex); p_glActiveTexture(GL_TEXTURE0); p_glBindTexture(GL_TEXTURE_2D, tex);
+        p_glCompressedTexImage2D(GL_TEXTURE_2D, 0, GL_COMPRESSED_RGBA_S3TC_DXT3_EXT, 4, 4, 0, sizeof(bc2), bc2);
+        p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        GLuint prog = make_program(FS_QUAD_VS,
+            "#version 430 core\nuniform sampler2D u_t; in vec2 v_uv; out vec4 o; void main() { o = texture(u_t, v_uv); }\n");
+        p_glClearColor(0, 0, 0, 1); p_glClear(GL_COLOR_BUFFER_BIT);
+        p_glUseProgram(prog); p_glUniform1i(p_glGetUniformLocation(prog, "u_t"), 0);
+        p_glDrawArrays(GL_TRIANGLES, 0, 3);
+        read_px(32, 32, px);
+        snprintf(msg, sizeof(msg), "got=(%u,%u,%u,%u) want=(0,0,255,136)", px[0],px[1],px[2],px[3]);
+        report("182_compressed_bc2_dxt3_alpha", near_rgba(px, 0, 0, 255, 136, 8), msg);
+        p_glDeleteTextures(1, &tex); p_glDeleteProgram(prog);
+    }
+
+    /* 183. BC1 sRGB compressed texture hardware sRGB->linear decode */
+    {
+        reset_state(W, H);
+        /* RGB565 gray: R=23/31 (~189), G=46/63 (~186), B=23/31 (~189) -> sRGB ~0.735 -> linear ~0.50 -> 128! */
+        uint16_t c0 = (uint16_t)((23u << 11) | (46u << 5) | 23u);
+        uint8_t bc1s[8] = {(uint8_t)(c0 & 0xFF), (uint8_t)(c0 >> 8), 0, 0, 0, 0, 0, 0};
+        GLuint tex;
+        p_glGenTextures(1, &tex); p_glActiveTexture(GL_TEXTURE0); p_glBindTexture(GL_TEXTURE_2D, tex);
+        p_glCompressedTexImage2D(GL_TEXTURE_2D, 0, GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT, 4, 4, 0, sizeof(bc1s), bc1s);
+        p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        GLuint prog = make_program(FS_QUAD_VS,
+            "#version 430 core\nuniform sampler2D u_t; in vec2 v_uv; out vec4 o; void main() { o = texture(u_t, v_uv); }\n");
+        p_glClearColor(0, 0, 0, 1); p_glClear(GL_COLOR_BUFFER_BIT);
+        p_glUseProgram(prog); p_glUniform1i(p_glGetUniformLocation(prog, "u_t"), 0);
+        p_glDrawArrays(GL_TRIANGLES, 0, 3);
+        read_px(32, 32, px);
+        snprintf(msg, sizeof(msg), "got=(%u,%u,%u) want=(128,128,128) [188 means no sRGB decode]", px[0],px[1],px[2]);
+        report("183_compressed_bc1_srgb_decode", near_rgba(px, 128, 128, 128, 255, 12), msg);
+        p_glDeleteTextures(1, &tex); p_glDeleteProgram(prog);
+    }
+
+    /* 184. BC6H unsigned float HDR compressed texture */
+    {
+        reset_state(W, H);
+        /* BC6H Mode 11 (1-region, 10-bit unquantized endpoints: mode bits[0..4] = 0x03):
+         * bits 5..14 = rw(10b)=0x1E0 (half ~0.5), bits 15..24 = gw(10b)=0x3C0 (half ~1.0), bits 25..34 = bw(10b)=0 */
+        uint8_t bc6[16]; memset(bc6, 0, sizeof(bc6));
+        /* Mode 11 (5 bits = 0b00011 = 0x03):
+         * rw = 10-bit 0x1E0 (480) -> unquantize(480,10) = (480<<6)+32 = 0x7820 -> half(0x3800..0x3C00)
+         * Even simpler: Mode 11 with rw=0x3C0 (10-bit max? No: 0x1E0=480, 0x3C0=960 -> half ~0.5/1.0):
+         * Let's set rw=0x1E0 (bits 5..14), gw=0x3C0 (bits 15..24), bw=0 (bits 25..34), rx/gx/bx=same, indices=0 */
+        uint64_t lo = 0x03ull | (0x1E0ull << 5) | (0x3C0ull << 15) | (0x1E0ull << 35) | (0x3C0ull << 45);
+        memcpy(bc6, &lo, 8);
+        GLuint tex;
+        p_glGenTextures(1, &tex); p_glActiveTexture(GL_TEXTURE0); p_glBindTexture(GL_TEXTURE_2D, tex);
+        p_glCompressedTexImage2D(GL_TEXTURE_2D, 0, GL_COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT, 4, 4, 0, sizeof(bc6), bc6);
+        p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        GLuint prog = make_program(FS_QUAD_VS,
+            "#version 430 core\nuniform sampler2D u_t; in vec2 v_uv; out vec4 o;\n"
+            "void main() { vec3 c = texture(u_t, v_uv).rgb; o = vec4(c.g > c.r && c.r > 0.0 ? 1.0 : 0.0, c.b == 0.0 ? 1.0 : 0.0, 0.5, 1.0); }\n");
+        p_glClearColor(0, 0, 0, 1); p_glClear(GL_COLOR_BUFFER_BIT);
+        p_glUseProgram(prog); p_glUniform1i(p_glGetUniformLocation(prog, "u_t"), 0);
+        p_glDrawArrays(GL_TRIANGLES, 0, 3);
+        read_px(32, 32, px);
+        snprintf(msg, sizeof(msg), "got=(%u,%u,%u) want=(255,255,128)", px[0],px[1],px[2]);
+        report("184_compressed_bc6h_uf16_hdr", near_rgba(px, 255, 255, 128, 255, 4), msg);
+        p_glDeleteTextures(1, &tex); p_glDeleteProgram(prog);
+    }
+
+    /* 185. 8-bit unsigned integer textures GL_R8UI & GL_RG8UI */
+    {
+        reset_state(W, H);
+        uint8_t d1[4] = {123, 123, 123, 123};
+        uint8_t d2[8] = {45, 210, 45, 210, 45, 210, 45, 210};
+        GLuint t1, t2;
+        p_glGenTextures(1, &t1); p_glActiveTexture(GL_TEXTURE0); p_glBindTexture(GL_TEXTURE_2D, t1);
+        p_glTexImage2D(GL_TEXTURE_2D, 0, GL_R8UI, 2, 2, 0, GL_RED_INTEGER, GL_UNSIGNED_BYTE, d1);
+        p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        p_glGenTextures(1, &t2); p_glActiveTexture(GL_TEXTURE1); p_glBindTexture(GL_TEXTURE_2D, t2);
+        p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RG8UI, 2, 2, 0, GL_RG_INTEGER, GL_UNSIGNED_BYTE, d2);
+        p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        GLuint prog = make_program(FS_QUAD_VS,
+            "#version 430 core\nuniform usampler2D u_t1; uniform usampler2D u_t2; out vec4 o;\n"
+            "void main() {\n"
+            "  uint r = texelFetch(u_t1, ivec2(0,0), 0).r;\n"
+            "  uvec2 gb = texelFetch(u_t2, ivec2(1,1), 0).rg;\n"
+            "  o = vec4(float(r)/255.0, float(gb.x)/255.0, float(gb.y)/255.0, 1.0);\n"
+            "}\n");
+        p_glClearColor(0, 0, 0, 1); p_glClear(GL_COLOR_BUFFER_BIT);
+        p_glUseProgram(prog);
+        p_glUniform1i(p_glGetUniformLocation(prog, "u_t1"), 0);
+        p_glUniform1i(p_glGetUniformLocation(prog, "u_t2"), 1);
+        p_glDrawArrays(GL_TRIANGLES, 0, 3);
+        read_px(32, 32, px);
+        snprintf(msg, sizeof(msg), "got=(%u,%u,%u) want=(123,45,210)", px[0],px[1],px[2]);
+        report("185_texture_r8ui_rg8ui_integer", near_rgba(px, 123, 45, 210, 255, 2), msg);
+        p_glDeleteTextures(1, &t1); p_glDeleteTextures(1, &t2); p_glDeleteProgram(prog);
+    }
+
+    /* 186. Render to GL_R16UI & GL_RG16I integer FBO attachments + sample */
+    {
+        GLuint ifbo, t_u, t_i;
+        p_glGenTextures(1, &t_u); p_glBindTexture(GL_TEXTURE_2D, t_u);
+        p_glTexImage2D(GL_TEXTURE_2D, 0, GL_R16UI, 8, 8, 0, GL_RED_INTEGER, GL_UNSIGNED_SHORT, NULL);
+        p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        p_glGenTextures(1, &t_i); p_glBindTexture(GL_TEXTURE_2D, t_i);
+        p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RG16I, 8, 8, 0, GL_RG_INTEGER, GL_SHORT, NULL);
+        p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        p_glGenFramebuffers(1, &ifbo); p_glBindFramebuffer(GL_FRAMEBUFFER, ifbo);
+        p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t_u, 0);
+        p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, t_i, 0);
+        GLenum bufs[2] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
+        p_glDrawBuffers(2, bufs);
+        reset_state(8, 8);
+        GLuint p_wr = make_program(FS_QUAD_VS,
+            "#version 430 core\nlayout(location=0) out uint o0; layout(location=1) out ivec2 o1;\n"
+            "void main() { o0 = 50000u; o1 = ivec2(-12000, 24000); }\n");
+        p_glUseProgram(p_wr); p_glDrawArrays(GL_TRIANGLES, 0, 3);
+        p_glBindFramebuffer(GL_FRAMEBUFFER, fbo.fbo); reset_state(W, H);
+        GLuint p_rd = make_program(FS_QUAD_VS,
+            "#version 430 core\nuniform usampler2D u_u; uniform isampler2D u_i; out vec4 o;\n"
+            "void main() {\n"
+            "  uint a = texelFetch(u_u, ivec2(4,4), 0).r;\n"
+            "  ivec2 b = texelFetch(u_i, ivec2(4,4), 0).rg;\n"
+            "  o = vec4(a == 50000u ? 1.0 : 0.0, b.x == -12000 ? 1.0 : 0.0, b.y == 24000 ? 1.0 : 0.0, 1.0);\n"
+            "}\n");
+        p_glActiveTexture(GL_TEXTURE0); p_glBindTexture(GL_TEXTURE_2D, t_u);
+        p_glActiveTexture(GL_TEXTURE1); p_glBindTexture(GL_TEXTURE_2D, t_i);
+        p_glClearColor(0, 0, 0, 1); p_glClear(GL_COLOR_BUFFER_BIT);
+        p_glUseProgram(p_rd);
+        p_glUniform1i(p_glGetUniformLocation(p_rd, "u_u"), 0);
+        p_glUniform1i(p_glGetUniformLocation(p_rd, "u_i"), 1);
+        p_glDrawArrays(GL_TRIANGLES, 0, 3);
+        read_px(32, 32, px);
+        snprintf(msg, sizeof(msg), "got=(%u,%u,%u) want=(255,255,255)", px[0],px[1],px[2]);
+        report("186_render_r16ui_rg16i_mrt", near_rgba(px, 255, 255, 255, 255, 2), msg);
+        p_glDeleteProgram(p_wr); p_glDeleteProgram(p_rd);
+        p_glDeleteTextures(1, &t_u); p_glDeleteTextures(1, &t_i); p_glDeleteFramebuffers(1, &ifbo);
+    }
+
+    /* 187. Render negative signed integers to GL_RGBA8I FBO + sample */
+    {
+        GLuint ifbo, itex;
+        p_glGenTextures(1, &itex); p_glBindTexture(GL_TEXTURE_2D, itex);
+        p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8I, 8, 8, 0, GL_RGBA_INTEGER, GL_BYTE, NULL);
+        p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        p_glGenFramebuffers(1, &ifbo); p_glBindFramebuffer(GL_FRAMEBUFFER, ifbo);
+        p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, itex, 0);
+        reset_state(8, 8);
+        GLuint p_wr = make_program(FS_QUAD_VS,
+            "#version 430 core\nout ivec4 o; void main() { o = ivec4(-100, 50, -25, 127); }\n");
+        p_glUseProgram(p_wr); p_glDrawArrays(GL_TRIANGLES, 0, 3);
+        p_glBindFramebuffer(GL_FRAMEBUFFER, fbo.fbo); reset_state(W, H);
+        GLuint p_rd = make_program(FS_QUAD_VS,
+            "#version 430 core\nuniform isampler2D u_i; out vec4 o;\n"
+            "void main() {\n"
+            "  ivec4 v = texelFetch(u_i, ivec2(4,4), 0);\n"
+            "  o = vec4(float(v.r + 128)/255.0, float(v.g + 128)/255.0, float(v.b + 128)/255.0, 1.0);\n" /* (28, 178, 103) */
+            "}\n");
+        p_glActiveTexture(GL_TEXTURE0); p_glBindTexture(GL_TEXTURE_2D, itex);
+        p_glClearColor(0, 0, 0, 1); p_glClear(GL_COLOR_BUFFER_BIT);
+        p_glUseProgram(p_rd); p_glUniform1i(p_glGetUniformLocation(p_rd, "u_i"), 0);
+        p_glDrawArrays(GL_TRIANGLES, 0, 3);
+        read_px(32, 32, px);
+        snprintf(msg, sizeof(msg), "got=(%u,%u,%u) want=(28,178,103)", px[0],px[1],px[2]);
+        report("187_render_rgba8i_signed_negative", near_rgba(px, 28, 178, 103, 255, 2), msg);
+        p_glDeleteProgram(p_wr); p_glDeleteProgram(p_rd);
+        p_glDeleteTextures(1, &itex); p_glDeleteFramebuffers(1, &ifbo);
+    }
+
+    /* 188. Vertex attributes: snorm16x2 (GL_SHORT normalized) + uint16x2 (GL_UNSIGNED_SHORT integer) */
+    {
+        reset_state(W, H);
+        GLuint prog = make_program(
+            "#version 430 core\nlayout(location=0) in vec2 pos; layout(location=1) in vec2 sn; layout(location=2) in uvec2 u16;\n"
+            "flat out vec4 v_c;\n"
+            "void main() { gl_Position = vec4(pos, 0.0, 1.0); v_c = vec4(sn.x + 1.0, sn.y, float(u16.x + u16.y) / 1000.0, 1.0); }\n",
+            "#version 430 core\nflat in vec4 v_c; out vec4 o; void main() { o = v_c; }\n");
+        struct { float x, y; int16_t s0, s1; uint16_t u0, u1; } verts[3] = {
+            {-1, -1, -16384, 16384, 300, 500}, /* sn=(-0.5, 0.5) -> r=0.5(128), g=0.5(128), b=0.8(204) */
+            { 3, -1, -16384, 16384, 300, 500},
+            {-1,  3, -16384, 16384, 300, 500},
+        };
+        GLuint vao, vbo;
+        p_glGenVertexArrays(1, &vao); p_glBindVertexArray(vao);
+        p_glGenBuffers(1, &vbo); p_glBindBuffer(GL_ARRAY_BUFFER, vbo);
+        p_glBufferData(GL_ARRAY_BUFFER, sizeof(verts), verts, GL_STATIC_DRAW);
+        p_glEnableVertexAttribArray(0); p_glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(verts[0]), (void *)0);
+        p_glEnableVertexAttribArray(1); p_glVertexAttribPointer(1, 2, GL_SHORT, GL_TRUE, sizeof(verts[0]), (void *)8);
+        p_glEnableVertexAttribArray(2); p_glVertexAttribIPointer(2, 2, GL_UNSIGNED_SHORT, sizeof(verts[0]), (void *)12);
+        p_glClearColor(0, 0, 0, 1); p_glClear(GL_COLOR_BUFFER_BIT);
+        p_glUseProgram(prog); p_glDrawArrays(GL_TRIANGLES, 0, 3);
+        read_px(32, 32, px);
+        snprintf(msg, sizeof(msg), "got=(%u,%u,%u) want=(128,128,204)", px[0],px[1],px[2]);
+        report("188_vertex_attrib_snorm16_and_uint16", near_rgba(px, 128, 128, 204, 255, 6), msg);
+        p_glDeleteBuffers(1, &vbo); p_glDeleteVertexArrays(1, &vao); p_glDeleteProgram(prog);
+        p_glBindVertexArray(empty_vao);
+    }
+
+    /* 189. glDrawElements with 8-bit GL_UNSIGNED_BYTE index buffer */
+    {
+        reset_state(W, H);
+        GLuint prog = make_program(
+            "#version 430 core\nlayout(location=0) in vec2 pos; void main() { gl_Position = vec4(pos, 0.0, 1.0); }\n",
+            "#version 430 core\nout vec4 o; void main() { o = vec4(0.9, 0.4, 0.1, 1.0); }\n");
+        float verts[8] = {-1,-1, 1,-1, 1,1, -1,1};
+        uint8_t idx[6] = {0, 1, 2, 0, 2, 3};
+        GLuint vao, vbo, ebo;
+        p_glGenVertexArrays(1, &vao); p_glBindVertexArray(vao);
+        p_glGenBuffers(1, &vbo); p_glBindBuffer(GL_ARRAY_BUFFER, vbo);
+        p_glBufferData(GL_ARRAY_BUFFER, sizeof(verts), verts, GL_STATIC_DRAW);
+        p_glEnableVertexAttribArray(0); p_glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 8, (void *)0);
+        p_glGenBuffers(1, &ebo); p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo);
+        p_glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(idx), idx, GL_STATIC_DRAW);
+        p_glClearColor(0, 0, 0, 1); p_glClear(GL_COLOR_BUFFER_BIT);
+        p_glUseProgram(prog); p_glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_BYTE, (void *)0);
+        read_px(32, 32, px);
+        snprintf(msg, sizeof(msg), "got=(%u,%u,%u) want=(230,102,26)", px[0],px[1],px[2]);
+        report("189_draw_elements_u8_indices", near_rgba(px, 230, 102, 26, 255, 6), msg);
+        p_glDeleteBuffers(1, &vbo); p_glDeleteBuffers(1, &ebo);
+        p_glDeleteVertexArrays(1, &vao); p_glDeleteProgram(prog);
+        p_glBindVertexArray(empty_vao);
+    }
+
+    /* 190. glMultiDrawElementsBaseVertex (3 quads with distinct basevertex & index offsets) */
+    {
+        reset_state(W, H);
+        GLuint prog = make_program(
+            "#version 430 core\nlayout(location=0) in vec2 pos; layout(location=1) in vec3 col;\n"
+            "out vec3 v_c; void main() { gl_Position = vec4(pos, 0.0, 1.0); v_c = col; }\n",
+            "#version 430 core\nin vec3 v_c; out vec4 o; void main() { o = vec4(v_c, 1.0); }\n");
+        float verts[12 * 5] = {
+            /* quad 0 (base 0): left strip red */
+            -1.0f,-1, 1,0,0,  -0.34f,-1, 1,0,0,  -0.34f,1, 1,0,0,  -1.0f,1, 1,0,0,
+            /* quad 1 (base 4): mid strip green */
+            -0.33f,-1, 0,1,0,  0.33f,-1, 0,1,0,   0.33f,1, 0,1,0,  -0.33f,1, 0,1,0,
+            /* quad 2 (base 8): right strip blue */
+             0.34f,-1, 0,0,1,  1.0f,-1, 0,0,1,    1.0f,1, 0,0,1,    0.34f,1, 0,0,1,
+        };
+        uint16_t idx[6] = {0, 1, 2, 0, 2, 3};
+        GLuint vao, vbo, ebo;
+        p_glGenVertexArrays(1, &vao); p_glBindVertexArray(vao);
+        p_glGenBuffers(1, &vbo); p_glBindBuffer(GL_ARRAY_BUFFER, vbo);
+        p_glBufferData(GL_ARRAY_BUFFER, sizeof(verts), verts, GL_STATIC_DRAW);
+        p_glEnableVertexAttribArray(0); p_glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 20, (void *)0);
+        p_glEnableVertexAttribArray(1); p_glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 20, (void *)8);
+        p_glGenBuffers(1, &ebo); p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo);
+        p_glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(idx), idx, GL_STATIC_DRAW);
+        GLsizei cnts[3] = {6, 6, 6};
+        const void *offs[3] = {(void *)0, (void *)0, (void *)0};
+        GLint bases[3] = {0, 4, 8};
+        p_glClearColor(0, 0, 0, 1); p_glClear(GL_COLOR_BUFFER_BIT);
+        p_glUseProgram(prog);
+        p_glMultiDrawElementsBaseVertex(GL_TRIANGLES, cnts, GL_UNSIGNED_SHORT, offs, 3, bases);
+        uint8_t pA[4], pB[4], pC[4];
+        read_px(10, 32, pA); read_px(32, 32, pB); read_px(54, 32, pC);
+        snprintf(msg, sizeof(msg), "A=(%u,%u,%u) B=(%u,%u,%u) C=(%u,%u,%u)",
+                 pA[0],pA[1],pA[2], pB[0],pB[1],pB[2], pC[0],pC[1],pC[2]);
+        report("190_multi_draw_elements_base_vertex",
+               near_rgba(pA,255,0,0,255,4) && near_rgba(pB,0,255,0,255,4) && near_rgba(pC,0,0,255,255,4), msg);
+        p_glDeleteBuffers(1, &vbo); p_glDeleteBuffers(1, &ebo);
+        p_glDeleteVertexArrays(1, &vao); p_glDeleteProgram(prog);
+        p_glBindVertexArray(empty_vao);
+    }
+
+    /* 191. Compute imageSize() on image2D, image2DArray, and image3D */
+    {
+        GLuint cprog = make_compute(
+            "#version 430 core\n"
+            "layout(local_size_x = 1) in;\n"
+            "layout(rgba8, binding = 0) readonly uniform image2D u_i2;\n"
+            "layout(rgba8, binding = 1) readonly uniform image2DArray u_ia;\n"
+            "layout(rgba8, binding = 2) readonly uniform image3D u_i3;\n"
+            "layout(std430, binding = 0) writeonly buffer Out { ivec4 r0; ivec4 r1; };\n"
+            "void main() {\n"
+            "  ivec2 s2 = imageSize(u_i2);\n"
+            "  ivec3 sa = imageSize(u_ia);\n"
+            "  ivec3 s3 = imageSize(u_i3);\n"
+            "  r0 = ivec4(s2.x, s2.y, sa.x, sa.z);\n" /* 16, 8, 12, 3 */
+            "  r1 = ivec4(s3.x, s3.y, s3.z, sa.y);\n" /* 4, 6, 2, 10 */
+            "}\n");
+        if (cprog) {
+            GLuint t2, ta, t3, buf;
+            int32_t out[8] = {0};
+            p_glGenTextures(1, &t2); p_glBindTexture(GL_TEXTURE_2D, t2);
+            p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 16, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+            p_glGenTextures(1, &ta); p_glBindTexture(GL_TEXTURE_2D_ARRAY, ta);
+            p_glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, 12, 10, 3, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+            p_glGenTextures(1, &t3); p_glBindTexture(GL_TEXTURE_3D, t3);
+            p_glTexImage3D(GL_TEXTURE_3D, 0, GL_RGBA8, 4, 6, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+            p_glBindImageTexture(0, t2, 0, GL_FALSE, 0, GL_READ_WRITE, GL_RGBA8);
+            p_glBindImageTexture(1, ta, 0, GL_TRUE,  0, GL_READ_WRITE, GL_RGBA8);
+            p_glBindImageTexture(2, t3, 0, GL_TRUE,  0, GL_READ_WRITE, GL_RGBA8);
+            p_glGenBuffers(1, &buf); p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, buf);
+            p_glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(out), out, GL_DYNAMIC_DRAW);
+            p_glUseProgram(cprog); p_glDispatchCompute(1, 1, 1);
+            p_glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT); p_glFinish();
+            p_glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof(out), out);
+            snprintf(msg, sizeof(msg), "got=(%d,%d,%d,%d | %d,%d,%d,%d) want=(16,8,12,3 | 4,6,2,10)",
+                     out[0],out[1],out[2],out[3], out[4],out[5],out[6],out[7]);
+            report("191_compute_image_size_2d_array_3d",
+                   out[0]==16 && out[1]==8 && out[2]==12 && out[3]==3 &&
+                   out[4]==4  && out[5]==6 && out[6]==2  && out[7]==10, msg);
+            p_glDeleteBuffers(1, &buf); p_glDeleteTextures(1, &t2); p_glDeleteTextures(1, &ta);
+            p_glDeleteTextures(1, &t3); p_glDeleteProgram(cprog);
+        } else {
+            report("191_compute_image_size_2d_array_3d", 0, "compute link failed");
+        }
+    }
+
+    /* 192. GPU-only chain: Compute pass 1 -> glCopyBufferSubData -> Compute pass 2 -> readback */
+    {
+        GLuint c1 = make_compute(
+            "#version 430 core\nlayout(local_size_x = 16) in;\n"
+            "layout(std430, binding = 0) writeonly buffer A { uint a[32]; };\n"
+            "void main() { uint i = gl_LocalInvocationID.x; a[16u + i] = (i + 1u) * 3u; }\n");
+        GLuint c2 = make_compute(
+            "#version 430 core\nlayout(local_size_x = 16) in;\n"
+            "layout(std430, binding = 0) buffer B { uint b[64]; };\n"
+            "void main() { uint i = gl_LocalInvocationID.x; b[32u + i] *= 2u; }\n");
+        if (c1 && c2) {
+            uint32_t zeroA[32] = {0}, zeroB[64] = {0}, outB[16] = {0};
+            GLuint bA, bB;
+            p_glGenBuffers(1, &bA); p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, bA);
+            p_glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(zeroA), zeroA, GL_DYNAMIC_DRAW);
+            p_glGenBuffers(1, &bB); p_glBindBuffer(GL_COPY_WRITE_BUFFER, bB);
+            p_glBufferData(GL_COPY_WRITE_BUFFER, sizeof(zeroB), zeroB, GL_DYNAMIC_DRAW);
+            p_glUseProgram(c1); p_glDispatchCompute(1, 1, 1);
+            p_glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_COMMAND_BARRIER_BIT);
+            p_glBindBuffer(GL_COPY_READ_BUFFER, bA);
+            p_glBindBuffer(GL_COPY_WRITE_BUFFER, bB);
+            p_glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 64, 128, 64);
+            p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, bB);
+            p_glUseProgram(c2); p_glDispatchCompute(1, 1, 1);
+            p_glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT); p_glFinish();
+            p_glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 128, sizeof(outB), outB);
+            int bad = 0;
+            for (uint32_t i = 0; i < 16; ++i) if (outB[i] != (i + 1u) * 6u) bad++;
+            snprintf(msg, sizeof(msg), "bad=%d/16 b0=%u b15=%u (want 6, 96)", bad, outB[0], outB[15]);
+            report("192_compute_copy_buffer_compute_chain", bad == 0, msg);
+            p_glDeleteBuffers(1, &bA); p_glDeleteBuffers(1, &bB);
+            p_glDeleteProgram(c1); p_glDeleteProgram(c2);
+        } else {
+            report("192_compute_copy_buffer_compute_chain", 0, "compute link failed");
+        }
+    }
+
+    /* 193. GLSL texture(u_t, uv, bias) explicit LOD bias selecting mip 0 vs mip 1 */
+    {
+        reset_state(W, H);
+        uint8_t m0[4*4*4], m1[2*2*4];
+        for (int i = 0; i < 16; ++i) { m0[i*4]=255; m0[i*4+1]=0;   m0[i*4+2]=0; m0[i*4+3]=255; }
+        for (int i = 0; i < 4; ++i)  { m1[i*4]=0;   m1[i*4+1]=255; m1[i*4+2]=0; m1[i*4+3]=255; }
+        GLuint tex;
+        p_glGenTextures(1, &tex); p_glActiveTexture(GL_TEXTURE0); p_glBindTexture(GL_TEXTURE_2D, tex);
+        p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, m0);
+        p_glTexImage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, m1);
+        p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 1);
+        p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+        p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        GLuint prog = make_program(FS_QUAD_VS,
+            "#version 430 core\nuniform sampler2D u_t; in vec2 v_uv; out vec4 o;\n"
+            "void main() { o = texture(u_t, v_uv, v_uv.x < 0.5 ? -4.0 : 6.0); }\n");
+        p_glClearColor(0, 0, 0, 1); p_glClear(GL_COLOR_BUFFER_BIT);
+        p_glUseProgram(prog); p_glUniform1i(p_glGetUniformLocation(prog, "u_t"), 0);
+        p_glDrawArrays(GL_TRIANGLES, 0, 3);
+        read_px(16, 32, px); read_px(48, 32, px2);
+        snprintf(msg, sizeof(msg), "neg=(%u,%u,%u) pos=(%u,%u,%u) want red & green",
+                 px[0],px[1],px[2], px2[0],px2[1],px2[2]);
+        report("193_texture_explicit_lod_bias",
+               near_rgba(px, 255, 0, 0, 255, 4) && near_rgba(px2, 0, 255, 0, 255, 4), msg);
+        p_glDeleteTextures(1, &tex); p_glDeleteProgram(prog);
+    }
+
+    /* 194. textureOffset + textureLodOffset on 4x4 grid */
+    {
+        reset_state(W, H);
+        uint8_t g4[4*4*4]; memset(g4, 0, sizeof(g4));
+        /* Center texel (1,1): (+1,-1)->(2,0)=cyan; (-1,+1)->(0,2)=magenta */
+        g4[(0*4 + 2)*4 + 1] = 255; g4[(0*4 + 2)*4 + 2] = 255; g4[(0*4 + 2)*4 + 3] = 255;
+        g4[(2*4 + 0)*4 + 0] = 255; g4[(2*4 + 0)*4 + 2] = 255; g4[(2*4 + 0)*4 + 3] = 255;
+        GLuint tex;
+        p_glGenTextures(1, &tex); p_glActiveTexture(GL_TEXTURE0); p_glBindTexture(GL_TEXTURE_2D, tex);
+        p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, g4);
+        p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        GLuint prog = make_program(FS_QUAD_VS,
+            "#version 430 core\nuniform sampler2D u_t; in vec2 v_uv; out vec4 o;\n"
+            "void main() {\n"
+            "  if (v_uv.x < 0.5) o = textureOffset(u_t, vec2(0.375, 0.375), ivec2(1, -1));\n"
+            "  else              o = textureLodOffset(u_t, vec2(0.375, 0.375), 0.0, ivec2(-1, 1));\n"
+            "}\n");
+        p_glClearColor(0, 0, 0, 1); p_glClear(GL_COLOR_BUFFER_BIT);
+        p_glUseProgram(prog); p_glUniform1i(p_glGetUniformLocation(prog, "u_t"), 0);
+        p_glDrawArrays(GL_TRIANGLES, 0, 3);
+        read_px(16, 32, px); read_px(48, 32, px2);
+        snprintf(msg, sizeof(msg), "L=(%u,%u,%u) R=(%u,%u,%u) want cyan & magenta",
+                 px[0],px[1],px[2], px2[0],px2[1],px2[2]);
+        report("194_texture_offset_and_lod_offset",
+               near_rgba(px, 0, 255, 255, 255, 4) && near_rgba(px2, 255, 0, 255, 255, 4), msg);
+        p_glDeleteTextures(1, &tex); p_glDeleteProgram(prog);
+    }
+
+    /* 195. Fragment discard must NOT modify stencil buffer */
+    {
+        reset_state(W, H);
+        p_glClearColor(0, 0, 0, 1); p_glClearStencil(1);
+        p_glClear(GL_COLOR_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+        p_glEnable(GL_STENCIL_TEST);
+        p_glStencilFunc(GL_ALWAYS, 9, 0xFF); p_glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+        /* Left half discards -> stencil must stay 1; right half keeps -> stencil becomes 9 */
+        GLuint p_disc = make_program(FS_QUAD_VS,
+            "#version 430 core\nin vec2 v_uv; out vec4 o;\n"
+            "void main() { if (v_uv.x < 0.5) discard; o = vec4(1,0,0,1); }\n");
+        p_glUseProgram(p_disc); p_glDrawArrays(GL_TRIANGLES, 0, 3);
+        /* Now draw green where stencil == 1 (left only!) */
+        p_glStencilFunc(GL_EQUAL, 1, 0xFF); p_glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+        GLuint p_grn = make_program(FS_QUAD_VS, "#version 430 core\nout vec4 o; void main() { o = vec4(0,1,0,1); }\n");
+        p_glUseProgram(p_grn); p_glDrawArrays(GL_TRIANGLES, 0, 3);
+        read_px(16, 32, px); read_px(48, 32, px2);
+        snprintf(msg, sizeof(msg), "L=(%u,%u,%u) R=(%u,%u,%u) want green & red",
+                 px[0],px[1],px[2], px2[0],px2[1],px2[2]);
+        report("195_discard_preserves_stencil",
+               near_rgba(px, 0, 255, 0, 255, 4) && near_rgba(px2, 255, 0, 0, 255, 4), msg);
+        p_glDeleteProgram(p_disc); p_glDeleteProgram(p_grn);
+    }
+
+    /* 196. Independent ColorMaski + BlendFunci across 2 MRTs */
+    {
+        GLuint mfbo, t0, t1;
+        p_glGenTextures(1, &t0); p_glBindTexture(GL_TEXTURE_2D, t0);
+        p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 16, 16, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        p_glGenTextures(1, &t1); p_glBindTexture(GL_TEXTURE_2D, t1);
+        p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 16, 16, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        p_glGenFramebuffers(1, &mfbo); p_glBindFramebuffer(GL_FRAMEBUFFER, mfbo);
+        p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t0, 0);
+        p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, t1, 0);
+        GLenum bufs[2] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
+        p_glDrawBuffers(2, bufs);
+        reset_state(16, 16);
+        p_glClearColor(0.2f, 0.4f, 0.2f, 1.0f); p_glClear(GL_COLOR_BUFFER_BIT);
+        /* MRT0: blend ON (ONE, ONE), mask (R, _, B, A) -> (0.2+0.5, 0.4, 0.2+0.6) = (179, 102, 204)
+         * MRT1: blend OFF,           mask (_, G, _, A) -> (0.2, 0.8, 0.2)         = (51, 204, 51) */
+        p_glEnablei(GL_BLEND, 0); p_glBlendFunci(0, GL_ONE, GL_ONE);
+        p_glDisablei(GL_BLEND, 1);
+        p_glColorMaski(0, GL_TRUE, GL_FALSE, GL_TRUE, GL_TRUE);
+        p_glColorMaski(1, GL_FALSE, GL_TRUE, GL_FALSE, GL_TRUE);
+        GLuint prog = make_program(FS_QUAD_VS,
+            "#version 430 core\nlayout(location=0) out vec4 o0; layout(location=1) out vec4 o1;\n"
+            "void main() { o0 = vec4(0.5, 0.9, 0.6, 1.0); o1 = vec4(0.9, 0.8, 0.9, 1.0); }\n");
+        p_glUseProgram(prog); p_glDrawArrays(GL_TRIANGLES, 0, 3);
+        p_glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        p_glDisablei(GL_BLEND, 0);
+        p_glReadBuffer(GL_COLOR_ATTACHMENT0); read_px(8, 8, px);
+        p_glReadBuffer(GL_COLOR_ATTACHMENT1); read_px(8, 8, px2);
+        p_glReadBuffer(GL_COLOR_ATTACHMENT0);
+        snprintf(msg, sizeof(msg), "m0=(%u,%u,%u) m1=(%u,%u,%u) want (179,102,204) & (51,204,51)",
+                 px[0],px[1],px[2], px2[0],px2[1],px2[2]);
+        report("196_mrt_independent_colormaski_and_blendi",
+               near_rgba(px, 179, 102, 204, 255, 6) && near_rgba(px2, 51, 204, 51, 255, 6), msg);
+        p_glDeleteProgram(prog); p_glDeleteTextures(1, &t0); p_glDeleteTextures(1, &t1);
+        p_glDeleteFramebuffers(1, &mfbo); p_glBindFramebuffer(GL_FRAMEBUFFER, fbo.fbo);
+    }
+
+    /* 197. All 8 glDepthFunc modes across 8 vertical strips (bg depth=0.5, draw depth=0.5) */
+    {
+        reset_state(W, H);
+        p_glClearColor(0, 0, 0, 1); p_glClearDepth(0.5);
+        p_glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        p_glEnable(GL_DEPTH_TEST); p_glDepthMask(GL_FALSE); p_glEnable(GL_SCISSOR_TEST);
+        /* Draw at z=0.0 (window depth = 0.5 == bg depth 0.5):
+         * NEVER=0, LESS=0, EQUAL=1, LEQUAL=1, GREATER=0, NOTEQUAL=0, GEQUAL=1, ALWAYS=1 */
+        static const GLenum funcs[8] = {
+            GL_NEVER, GL_LESS, GL_EQUAL, GL_LEQUAL, GL_GREATER, GL_NOTEQUAL, GL_GEQUAL, GL_ALWAYS
+        };
+        static const int expect[8] = {0, 0, 1, 1, 0, 0, 1, 1};
+        GLuint prog = make_program(
+            "#version 430 core\nconst vec2 P[3] = vec2[3](vec2(-1,-1), vec2(3,-1), vec2(-1,3));\n"
+            "void main() { gl_Position = vec4(P[gl_VertexID], 0.0, 1.0); }\n",
+            "#version 430 core\nout vec4 o; void main() { o = vec4(0, 1, 0, 1); }\n");
+        p_glUseProgram(prog);
+        for (int i = 0; i < 8; ++i) {
+            p_glScissor(i * 8, 0, 8, 64);
+            p_glDepthFunc(funcs[i]);
+            p_glDrawArrays(GL_TRIANGLES, 0, 3);
+        }
+        p_glDisable(GL_SCISSOR_TEST); p_glDepthMask(GL_TRUE);
+        int bad = 0;
+        for (int i = 0; i < 8; ++i) {
+            read_px(i * 8 + 4, 32, px);
+            int got = px[1] > 200 ? 1 : 0;
+            if (got != expect[i]) bad++;
+        }
+        snprintf(msg, sizeof(msg), "bad=%d/8", bad);
+        report("197_depth_func_all_8_modes", bad == 0, msg);
+        p_glDeleteProgram(prog);
+    }
+
+    /* 198. Two-sided stencil with CULL_FACE disabled: CCW front -> INCR (0x11), CW back -> DECR (0x0F) */
+    {
+        reset_state(W, H);
+        p_glDisable(GL_CULL_FACE);
+        p_glClearColor(0, 0, 0, 1); p_glClearStencil(0x10);
+        p_glClear(GL_COLOR_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+        p_glEnable(GL_STENCIL_TEST);
+        p_glStencilFuncSeparate(GL_FRONT, GL_ALWAYS, 0x10, 0xFF);
+        p_glStencilFuncSeparate(GL_BACK,  GL_ALWAYS, 0x10, 0xFF);
+        p_glStencilOpSeparate(GL_FRONT, GL_KEEP, GL_KEEP, GL_INCR);
+        p_glStencilOpSeparate(GL_BACK,  GL_KEEP, GL_KEEP, GL_DECR);
+        /* Left triangle CCW (front), right triangle CW (back) */
+        GLuint p_tri = make_program(
+            "#version 430 core\n"
+            "const vec2 P[6] = vec2[6](vec2(-1,-1),vec2(0,-1),vec2(-0.5,1),  vec2(0,-1),vec2(0.5,1),vec2(1,-1));\n"
+            "void main() { gl_Position = vec4(P[gl_VertexID], 0.0, 1.0); }\n",
+            "#version 430 core\nout vec4 o; void main() { o = vec4(0,0,0,1); }\n");
+        p_glUseProgram(p_tri); p_glDrawArrays(GL_TRIANGLES, 0, 6);
+        /* Verify stencil values with color passes */
+        GLuint p_col = make_program(FS_QUAD_VS, "#version 430 core\nuniform vec4 u_c; out vec4 o; void main() { o = u_c; }\n");
+        GLint lc = p_glGetUniformLocation(p_col, "u_c");
+        p_glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+        p_glUseProgram(p_col);
+        p_glStencilFunc(GL_EQUAL, 0x11, 0xFF); p_glUniform4f(lc, 1, 0, 0, 1); p_glDrawArrays(GL_TRIANGLES, 0, 3);
+        p_glStencilFunc(GL_EQUAL, 0x0F, 0xFF); p_glUniform4f(lc, 0, 0, 1, 1); p_glDrawArrays(GL_TRIANGLES, 0, 3);
+        read_px(16, 16, px); read_px(48, 16, px2);
+        snprintf(msg, sizeof(msg), "front=(%u,%u,%u) back=(%u,%u,%u) want red & blue",
+                 px[0],px[1],px[2], px2[0],px2[1],px2[2]);
+        report("198_two_sided_stencil_front_back_winding",
+               near_rgba(px, 255, 0, 0, 255, 4) && near_rgba(px2, 0, 0, 255, 255, 4), msg);
+        p_glDeleteProgram(p_tri); p_glDeleteProgram(p_col);
+    }
+
+    /* 199. 1,024 Compute-generated instanced particles in one glDrawArraysInstanced call */
+    {
+        GLuint cprog = make_compute(
+            "#version 430 core\nlayout(local_size_x = 64) in;\n"
+            "struct P { vec2 pos; vec2 col; };\n"
+            "layout(std430, binding = 0) writeonly buffer Pts { P pts[1024]; };\n"
+            "void main() {\n"
+            "  uint id = gl_GlobalInvocationID.x;\n"
+            "  float x = (float(id % 32u) + 0.5) / 32.0 * 2.0 - 1.0;\n"
+            "  float y = (float(id / 32u) + 0.5) / 32.0 * 2.0 - 1.0;\n"
+            "  pts[id].pos = vec2(x, y);\n"
+            "  pts[id].col = vec2(float(id % 32u) / 31.0, float(id / 32u) / 31.0);\n"
+            "}\n");
+        if (cprog) {
+            GLuint buf;
+            p_glGenBuffers(1, &buf); p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, buf);
+            p_glBufferData(GL_SHADER_STORAGE_BUFFER, 1024 * 16, NULL, GL_DYNAMIC_DRAW);
+            p_glUseProgram(cprog); p_glDispatchCompute(16, 1, 1);
+            p_glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+            reset_state(W, H);
+            GLuint gprog = make_program(
+                "#version 430 core\n"
+                "struct P { vec2 pos; vec2 col; };\n"
+                "layout(std430, binding = 0) readonly buffer Pts { P pts[1024]; };\n"
+                "const vec2 Q[6] = vec2[6](vec2(-1,-1),vec2(1,-1),vec2(1,1), vec2(-1,-1),vec2(1,1),vec2(-1,1));\n"
+                "out vec2 v_c;\n"
+                "void main() {\n"
+                "  P pt = pts[gl_InstanceID];\n"
+                "  gl_Position = vec4(pt.pos + Q[gl_VertexID] * (1.0 / 32.0), 0.0, 1.0);\n"
+                "  v_c = pt.col;\n"
+                "}\n",
+                "#version 430 core\nin vec2 v_c; out vec4 o; void main() { o = vec4(v_c.x, v_c.y, 0.5, 1.0); }\n");
+            p_glClearColor(0, 0, 0, 1); p_glClear(GL_COLOR_BUFFER_BIT);
+            p_glUseProgram(gprog); p_glDrawArraysInstanced(GL_TRIANGLES, 0, 6, 1024);
+            read_px(2, 2, px);    /* ~ (0, 0, 128) */
+            read_px(62, 62, px2); /* ~ (255, 255, 128) */
+            snprintf(msg, sizeof(msg), "BL=(%u,%u,%u) TR=(%u,%u,%u)", px[0],px[1],px[2], px2[0],px2[1],px2[2]);
+            report("199_compute_1024_instanced_particles",
+                   near_rgba(px, 0, 0, 128, 255, 14) && near_rgba(px2, 255, 255, 128, 255, 14), msg);
+            p_glDeleteBuffers(1, &buf); p_glDeleteProgram(gprog); p_glDeleteProgram(cprog);
+        } else {
+            report("199_compute_1024_instanced_particles", 0, "compute link failed");
+        }
+    }
+
+    /* 200. Grand Finale: Compute SSBO + UBO + 2DArray texture + Depth + Blend + MRT(float+uint) + MSAA4x resolve */
+    {
+        GLuint cprog = make_compute(
+            "#version 430 core\nlayout(local_size_x = 1) in;\n"
+            "layout(std430, binding = 0) writeonly buffer S { vec4 tint; uint tag; };\n"
+            "void main() { tint = vec4(0.5, 1.0, 0.5, 0.5); tag = 200u; }\n");
+        if (cprog) {
+            GLuint sbuf, ubuf, atex, mfbo, mcol, mid, mdep, rfbo, rcol, rid;
+            uint8_t zero[32] = {0};
+            p_glGenBuffers(1, &sbuf); p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, sbuf);
+            p_glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(zero), zero, GL_DYNAMIC_DRAW);
+            p_glUseProgram(cprog); p_glDispatchCompute(1, 1, 1);
+            p_glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+
+            float uval[4] = {1.0f, 0.5f, 0.0f, 1.0f};
+            p_glGenBuffers(1, &ubuf); p_glBindBufferBase(GL_UNIFORM_BUFFER, 0, ubuf);
+            p_glBufferData(GL_UNIFORM_BUFFER, sizeof(uval), uval, GL_STATIC_DRAW);
+
+            uint8_t arr[2*4] = {255,0,0,255,  255,255,255,255}; /* layer 1 = white */
+            p_glGenTextures(1, &atex); p_glActiveTexture(GL_TEXTURE0); p_glBindTexture(GL_TEXTURE_2D_ARRAY, atex);
+            p_glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, 1, 1, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, arr);
+            p_glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            p_glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+
+            p_glGenTextures(1, &mcol); p_glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, mcol);
+            p_glTexImage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, 4, GL_RGBA8, 16, 16, GL_TRUE);
+            p_glGenTextures(1, &mid); p_glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, mid);
+            p_glTexImage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, 4, GL_R16UI, 16, 16, GL_TRUE);
+            p_glGenTextures(1, &mdep); p_glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, mdep);
+            p_glTexImage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, 4, GL_DEPTH_COMPONENT32F, 16, 16, GL_TRUE);
+            p_glGenFramebuffers(1, &mfbo); p_glBindFramebuffer(GL_FRAMEBUFFER, mfbo);
+            p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D_MULTISAMPLE, mcol, 0);
+            p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D_MULTISAMPLE, mid, 0);
+            p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,  GL_TEXTURE_2D_MULTISAMPLE, mdep, 0);
+            GLenum bufs[2] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
+            p_glDrawBuffers(2, bufs);
+            reset_state(16, 16);
+            float bg[4] = {0.0f, 0.0f, 1.0f, 1.0f}; uint32_t bg_id[4] = {0, 0, 0, 0};
+            p_glClearBufferfv(GL_COLOR, 0, bg);
+            p_glClearBufferuiv(GL_COLOR, 1, bg_id);
+            p_glClearDepth(1.0); p_glClear(GL_DEPTH_BUFFER_BIT);
+            p_glEnable(GL_DEPTH_TEST); p_glDepthFunc(GL_LESS);
+            p_glEnablei(GL_BLEND, 0); p_glBlendFunci(0, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            p_glDisablei(GL_BLEND, 1);
+
+            GLuint gprog = make_program(FS_QUAD_VS,
+                "#version 430 core\n"
+                "layout(std140, binding = 0) uniform U { vec4 u; };\n"
+                "layout(std430, binding = 0) readonly buffer S { vec4 tint; uint tag; };\n"
+                "uniform sampler2DArray u_a;\n"
+                "layout(location=0) out vec4 o_col; layout(location=1) out uint o_id;\n"
+                "void main() {\n"
+                "  vec4 t = texture(u_a, vec3(0.5, 0.5, 1.0));\n"
+                "  o_col = vec4(t.rgb * u.rgb * tint.rgb, tint.a);\n" /* (0.5, 0.5, 0.0, 0.5) blended over (0,0,1) -> (0.25, 0.25, 0.5) = (64, 64, 128) */
+                "  o_id = tag;\n"                                     /* 200u */
+                "}\n");
+            p_glActiveTexture(GL_TEXTURE0); p_glBindTexture(GL_TEXTURE_2D_ARRAY, atex);
+            p_glUseProgram(gprog); p_glUniform1i(p_glGetUniformLocation(gprog, "u_a"), 0);
+            p_glDrawArrays(GL_TRIANGLES, 0, 3);
+            p_glDisablei(GL_BLEND, 0);
+
+            /* Resolve MSAA color target to single-sample rcol */
+            p_glGenTextures(1, &rcol); p_glBindTexture(GL_TEXTURE_2D, rcol);
+            p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 16, 16, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+            p_glGenFramebuffers(1, &rfbo); p_glBindFramebuffer(GL_FRAMEBUFFER, rfbo);
+            p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, rcol, 0);
+            p_glBindFramebuffer(GL_READ_FRAMEBUFFER, mfbo); p_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, rfbo);
+            p_glBlitFramebuffer(0, 0, 16, 16, 0, 0, 16, 16, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+            p_glBindFramebuffer(GL_FRAMEBUFFER, rfbo);
+            read_px(8, 8, px);
+
+            /* Sample MSAA uint ID target via texelFetch(usampler2DMS, ..., 0) */
+            p_glBindFramebuffer(GL_FRAMEBUFFER, fbo.fbo); reset_state(W, H);
+            GLuint p_id = make_program(FS_QUAD_VS,
+                "#version 430 core\nuniform usampler2DMS u_id; out vec4 o;\n"
+                "void main() { uint v = texelFetch(u_id, ivec2(8,8), 0).r; o = vec4(float(v)/255.0, 0, 0, 1); }\n");
+            p_glActiveTexture(GL_TEXTURE0); p_glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, mid);
+            p_glClearColor(0, 0, 0, 1); p_glClear(GL_COLOR_BUFFER_BIT);
+            p_glUseProgram(p_id); p_glUniform1i(p_glGetUniformLocation(p_id, "u_id"), 0);
+            p_glDrawArrays(GL_TRIANGLES, 0, 3);
+            read_px(32, 32, px2);
+            (void)rid;
+            snprintf(msg, sizeof(msg), "col=(%u,%u,%u) id=%u want=(64,64,128) & 200", px[0],px[1],px[2], px2[0]);
+            report("200_grand_finale_kitchen_sink",
+                   near_rgba(px, 64, 64, 128, 192, 10) && abs((int)px2[0] - 200) <= 2, msg);
+            p_glDeleteProgram(cprog); p_glDeleteProgram(gprog); p_glDeleteProgram(p_id);
+            p_glDeleteBuffers(1, &sbuf); p_glDeleteBuffers(1, &ubuf);
+            p_glDeleteTextures(1, &atex); p_glDeleteTextures(1, &mcol); p_glDeleteTextures(1, &mid);
+            p_glDeleteTextures(1, &mdep); p_glDeleteTextures(1, &rcol);
+            p_glDeleteFramebuffers(1, &mfbo); p_glDeleteFramebuffers(1, &rfbo);
+        } else {
+            report("200_grand_finale_kitchen_sink", 0, "compute link failed");
+        }
     }
 
     free_fbo(&fbo);

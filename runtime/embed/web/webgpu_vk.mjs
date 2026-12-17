@@ -1522,6 +1522,7 @@ export class WebGPUVk {
       } else {
         colorAttachments.push({
           view: this.#getRtView(rc.img, rc.mip, rc.layer),
+          ...(rc.img.is3D ? {depthSlice: Math.min(rc.layer, Math.max(0, ((rc.img.arrayLayers || 1) >>> rc.mip) - 1))} : {}),
           loadOp: rc.clear ? 'clear' : 'load',
           storeOp: 'store',
           clearValue: safeColor(rc.clear, rc.img.format),
