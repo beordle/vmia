@@ -3,6 +3,7 @@
 #include "host/linux/leak_check.h"
 #include "host/linux/signals.h"
 #include "host/posix/errno_map.h"
+#include "host/posix/snapshot_session.h"
 #include "core/event/kernel_lock.h"
 #include "core/fd/files.h"
 #include "core/instance/instance.h"
@@ -99,6 +100,8 @@ static void *reaper_main(void *argument) {
     for (;;) {
         siginfo_t info;
         if (!waitid(P_ALL, 0, &info, WEXITED | WSTOPPED | WCONTINUED | WNOWAIT | __WALL)) {
+            const LinuxProcessHost *host = argument;
+            posix_snapshot_debug_hold_ends(host ? host->instance : NULL);
             reap_host_children(argument);
             continue;
         }

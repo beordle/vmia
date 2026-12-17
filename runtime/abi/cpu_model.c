@@ -700,6 +700,11 @@ void guest_cpu_x86_cpuid(const GuestCpuModel *model, uint32_t leaf, uint32_t sub
         regs[2] &= (uint32_t)(w[GUEST_CPU_X86_EXT1] >> 32);
         regs[3] &= (uint32_t)w[GUEST_CPU_X86_EXT1];
         break;
+    case 0x80000008u:
+        // Guest virtual address space is always 4-level (48-bit linear address); clamp bits 15:8
+        // so 5-level paging hosts (la57 -> 57) do not advertise a wider linear address space.
+        regs[0] = (regs[0] & ~0xff00u) | (48u << 8);
+        break;
     default:
         // A hypervisor's leaves describe the host's machine.
         if (leaf >= 0x40000000u && leaf < 0x40000100u) memset(regs, 0, 4 * sizeof(regs[0]));

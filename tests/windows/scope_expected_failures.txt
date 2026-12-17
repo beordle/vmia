@@ -7,10 +7,5 @@
 fifo-fork-host
 # G7: no POSIX message queues (ENOSYS). (SysV IPC is the instance's: runtime/refactor/28-sysv-ipc.md.)
 mqueue
-# G9: as on the Linux worker.
-prlimit-other
-priority-other
-rlimit-fork
-proc-other-fd
 # G10: inotify is an eventfd that never fires.
 inotify-other-process
