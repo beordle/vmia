@@ -108,11 +108,12 @@ struct Wasm32Vm {
     WasmEhEntry *eh_stack;
     uint32_t ehsp;
 
-    // Unified native Wasm32 JIT state (shared operand stack & code arena cursor)
+    // Unified native Wasm32 JIT / AOT state (shared operand stack & code arena cursor)
     uint64_t *jit_stack;
     uint64_t *jit_sp;
     size_t jit_stack_slots;
     size_t jit_code_used;
+    const Wasm32AotModule *aot_mod;
 
     // Control / trap / exception / snapshot state
     int exited;
@@ -1522,8 +1523,51 @@ static void jit_get_mem_cb(void *ctx, uint8_t **out_mem, size_t *out_bytes) {
 
 static void vm_jit_compile_instance(Wasm32Vm *vm, WasmInstance *inst, const uint8_t *wasm_bytes,
                                     size_t wasm_len) {
-    if (!vm || !inst || !wasm_bytes || !wasm_len) return;
-    if (!vm->ops.jit_code_base || vm->ops.jit_code_cap < 4096 || !vm->jit_stack) return;
+    if (!vm || !inst || !vm->jit_stack) return;
+
+    // Fast path: attach pre-compiled AArch64 AOT code (requires zero JIT permissions).
+    if (vm->aot_mod && inst == vm->main_inst &&
+        inst->mod->nfuncs == vm->aot_mod->func_count &&
+        inst->mod->num_imp_funcs == vm->aot_mod->import_func_count) {
+        uint32_t total_globals = inst->mod->num_imp_globals + inst->mod->nglobals;
+        uint64_t **gptrs = NULL;
+        if (total_globals > 0) {
+            gptrs = (uint64_t **)malloc(sizeof(uint64_t *) * total_globals);
+            if (!gptrs) return;
+            for (uint32_t i = 0; i < total_globals; ++i) {
+                gptrs[i] = inst->global_ptrs[i] ? &inst->global_ptrs[i]->val.u64 : NULL;
+            }
+        }
+        Wasm32JitAotArgs aargs = {
+            .code_base = vm->aot_mod->code_base,
+            .code_bytes = vm->aot_mod->code_bytes,
+            .func_offsets = vm->aot_mod->func_offsets,
+            .import_func_count = vm->aot_mod->import_func_count,
+            .func_count = vm->aot_mod->func_count,
+            .global_ptrs = gptrs,
+            .global_count = total_globals,
+            .stack_base = vm->jit_stack,
+            .stack_end = vm->jit_stack + vm->jit_stack_slots,
+            .ext_call = jit_ext_call_cb,
+            .ext_call_indirect = jit_ext_indirect_cb,
+            .ext_mem_grow = jit_ext_mem_grow_cb,
+            .ext_atomic_notify = jit_ext_atomic_notify_cb,
+            .ext_atomic_wait = jit_ext_atomic_wait_cb,
+            .get_mem = jit_get_mem_cb,
+            .user_ctx = inst,
+        };
+        uint32_t compiled = 0;
+        inst->jit = wasm32_jit_attach_aot(&aargs, &compiled);
+        free(gptrs);
+        if (inst->jit) {
+            inst->jit_compiled_funcs = compiled;
+            wasm32_jit_sync_mem(inst->jit, vm->mem, vm->mem_bytes);
+            return;
+        }
+    }
+
+    if (!wasm_bytes || !wasm_len) return;
+    if (!vm->ops.jit_code_base || vm->ops.jit_code_cap < 4096) return;
     if (!wasm32_jit_host_supported()) return;
 
     size_t aligned = (vm->jit_code_used + 15u) & ~(size_t)15u;
@@ -2827,17 +2871,29 @@ static int vm_run_start_loop(Wasm32Vm *vm, char *err_buf, size_t err_cap) {
     }
 }
 
+void wasm32_vm_register_aot(Wasm32Vm *vm, const Wasm32AotModule *aot) {
+    if (vm) vm->aot_mod = aot;
+}
+
 int wasm32_vm_run(Wasm32Vm *vm, const uint8_t *raw_wasm, size_t raw_size,
                   int enable_asyncify, char *err_buf, size_t err_cap) {
-    vm->raw_main = (uint8_t *)malloc(raw_size);
-    if (!vm->raw_main) return 125;
-    memcpy(vm->raw_main, raw_wasm, raw_size);
-    vm->raw_main_size = raw_size;
+    if (raw_wasm && raw_size > 0) {
+        vm->raw_main = (uint8_t *)malloc(raw_size);
+        if (!vm->raw_main) return 125;
+        memcpy(vm->raw_main, raw_wasm, raw_size);
+        vm->raw_main_size = raw_size;
+    }
 
     WasmJitInstrumentResult ares = {0};
     const uint8_t *use_bytes = raw_wasm;
     size_t use_size = raw_size;
-    if (enable_asyncify && wasm_jit_instrument_ex(raw_wasm, raw_size, WASM_JIT_INST_DYLINK, &ares) == 0) {
+    if (vm->aot_mod && vm->aot_mod->inst_wasm && vm->aot_mod->inst_wasm_size > 0) {
+        use_bytes = vm->aot_mod->inst_wasm;
+        use_size = vm->aot_mod->inst_wasm_size;
+        vm->dynamic_async_base = vm->aot_mod->dynamic_async_base;
+        vm->instrumented = vm->aot_mod->instrumented;
+    } else if (enable_asyncify && raw_wasm && raw_size > 0 &&
+               wasm_jit_instrument_ex(raw_wasm, raw_size, WASM_JIT_INST_DYLINK, &ares) == 0) {
         use_bytes = ares.bytes;
         use_size = ares.len;
         vm->dynamic_async_base = ares.dynamic_async_base;

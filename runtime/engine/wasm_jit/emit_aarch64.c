@@ -333,6 +333,52 @@ typedef struct {
     int err;
 } FnComp;
 
+enum {
+    HLP_CALL_FUNC = 0,
+    HLP_CALL_INDIRECT = 1,
+    HLP_MEM_GROW = 2,
+    HLP_POPCNT32 = 3,
+    HLP_POPCNT64 = 4,
+    HLP_FP_UNOP = 5,
+    HLP_FP_BINOP = 6,
+    HLP_TRUNC_TRAP = 7,
+    HLP_TRUNC_SAT = 8,
+    HLP_MEM_COPY = 9,
+    HLP_MEM_FILL = 10,
+    HLP_ATOMIC_OP = 11,
+};
+
+const uintptr_t *wasm_jit_a64_helpers(void) {
+    static uintptr_t tbl[12];
+    static int init = 0;
+    if (!init) {
+        tbl[HLP_CALL_FUNC] = (uintptr_t)&helper_call_func;
+        tbl[HLP_CALL_INDIRECT] = (uintptr_t)&helper_call_indirect;
+        tbl[HLP_MEM_GROW] = (uintptr_t)&helper_mem_grow;
+        tbl[HLP_POPCNT32] = (uintptr_t)&helper_popcnt32;
+        tbl[HLP_POPCNT64] = (uintptr_t)&helper_popcnt64;
+        tbl[HLP_FP_UNOP] = (uintptr_t)&helper_fp_unop;
+        tbl[HLP_FP_BINOP] = (uintptr_t)&helper_fp_binop;
+        tbl[HLP_TRUNC_TRAP] = (uintptr_t)&helper_trunc_trap;
+        tbl[HLP_TRUNC_SAT] = (uintptr_t)&helper_trunc_sat;
+        tbl[HLP_MEM_COPY] = (uintptr_t)&helper_mem_copy;
+        tbl[HLP_MEM_FILL] = (uintptr_t)&helper_mem_fill;
+        tbl[HLP_ATOMIC_OP] = (uintptr_t)&helper_atomic_op;
+        init = 1;
+    }
+    return tbl;
+}
+
+static void emit_call_helper(FnComp *fc, unsigned slot, uintptr_t fn_ptr) {
+    if (fc->mod->aot_pic) {
+        a64_ldr_uimm(fc->b, 3, 16, R_INST, (uint32_t)offsetof(WasmJitInstance, helpers));
+        a64_ldr_uimm(fc->b, 3, 16, 16, slot * 8u);
+    } else {
+        a64_mov_imm64(fc->b, 16, (uint64_t)fn_ptr);
+    }
+    a64_blr(fc->b, 16);
+}
+
 static void fx_push(A64Fixup **arr, size_t *len, size_t *cap, A64Fixup fx, int *err) {
     if (*err) return;
     if (*len == *cap) {
@@ -1109,14 +1155,12 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
                 a64_patch_fixup(b, no_fn, slow_pos);
                 a64_mov_reg(b, 1, 0, R_INST);
                 a64_mov_imm32(b, 1, fidx);
-                a64_mov_imm64(b, 16, (uint64_t)(uintptr_t)&helper_call_func);
-                a64_blr(b, 16);
+                emit_call_helper(&fc, HLP_CALL_FUNC, (uintptr_t)&helper_call_func);
                 a64_patch_fixup(b, done_fast, a64_pos(b));
             } else {
                 a64_mov_reg(b, 1, 0, R_INST);
                 a64_mov_imm32(b, 1, fidx);
-                a64_mov_imm64(b, 16, (uint64_t)(uintptr_t)&helper_call_func);
-                a64_blr(b, 16);
+                emit_call_helper(&fc, HLP_CALL_FUNC, (uintptr_t)&helper_call_func);
             }
             // Propagate trap if return != 0
             fx_push(&fc.trap_fxs, &fc.trap_len, &fc.trap_cap, a64_cbnz_placeholder(b, 0, 0), &fc.err);
@@ -1160,8 +1204,7 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
             }
             a64_mov_reg(b, 1, 0, R_INST);
             a64_mov_imm32(b, 1, tidx);
-            a64_mov_imm64(b, 16, (uint64_t)(uintptr_t)&helper_call_indirect);
-            a64_blr(b, 16);
+            emit_call_helper(&fc, HLP_CALL_INDIRECT, (uintptr_t)&helper_call_indirect);
             fx_push(&fc.trap_fxs, &fc.trap_len, &fc.trap_cap, a64_cbnz_placeholder(b, 0, 0), &fc.err);
             int64_t delta_slots = (int64_t)nr - (int64_t)np;
             if (delta_slots > 0) {
@@ -1376,8 +1419,7 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
             vflush_all(&fc);
             emit_pop(&fc, 1);
             a64_mov_reg(b, 1, 0, R_INST);
-            a64_mov_imm64(b, 16, (uint64_t)(uintptr_t)&helper_mem_grow);
-            a64_blr(b, 16);
+            emit_call_helper(&fc, HLP_MEM_GROW, (uintptr_t)&helper_mem_grow);
             emit_reload_mem(&fc);
             emit_push(&fc, 0);
             break;
@@ -1558,8 +1600,8 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
         case 0x69: case 0x7b: // popcnt
             vflush_all(&fc);
             emit_pop(&fc, 0);
-            a64_mov_imm64(b, 16, (uint64_t)(uintptr_t)(op == 0x7b ? &helper_popcnt64 : &helper_popcnt32));
-            a64_blr(b, 16);
+            emit_call_helper(&fc, op == 0x7b ? HLP_POPCNT64 : HLP_POPCNT32,
+                             (uintptr_t)(op == 0x7b ? &helper_popcnt64 : &helper_popcnt32));
             emit_push(&fc, 0);
             break;
 
@@ -1684,8 +1726,7 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
             vflush_all(&fc);
             emit_pop(&fc, 1);
             a64_mov_imm32(b, 0, op);
-            a64_mov_imm64(b, 16, (uint64_t)(uintptr_t)&helper_fp_unop);
-            a64_blr(b, 16);
+            emit_call_helper(&fc, HLP_FP_UNOP, (uintptr_t)&helper_fp_unop);
             emit_push(&fc, 0);
             break;
         }
@@ -1711,8 +1752,7 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
             emit_pop(&fc, 2);
             emit_pop(&fc, 1);
             a64_mov_imm32(b, 0, op);
-            a64_mov_imm64(b, 16, (uint64_t)(uintptr_t)&helper_fp_binop);
-            a64_blr(b, 16);
+            emit_call_helper(&fc, HLP_FP_BINOP, (uintptr_t)&helper_fp_binop);
             emit_push(&fc, 0);
             break;
         }
@@ -1739,8 +1779,7 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
             emit_pop(&fc, 1);
             a64_mov_imm32(b, 0, op);
             a64_mov_reg(b, 1, 2, R_VSP); // write result directly to [R_VSP]
-            a64_mov_imm64(b, 16, (uint64_t)(uintptr_t)&helper_trunc_trap);
-            a64_blr(b, 16);
+            emit_call_helper(&fc, HLP_TRUNC_TRAP, (uintptr_t)&helper_trunc_trap);
             A64Fixup ok_fx = a64_cbz_placeholder(b, 0, 0);
             a64_str_uimm(b, 2, 0, R_INST, (uint32_t)offsetof(WasmJitInstance, last_trap));
             fx_push(&fc.trap_fxs, &fc.trap_len, &fc.trap_cap, a64_b_placeholder(b), &fc.err);
@@ -1814,8 +1853,7 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
                 vflush_all(&fc);
                 emit_pop(&fc, 1);
                 a64_mov_imm32(b, 0, sub);
-                a64_mov_imm64(b, 16, (uint64_t)(uintptr_t)&helper_trunc_sat);
-                a64_blr(b, 16);
+                emit_call_helper(&fc, HLP_TRUNC_SAT, (uintptr_t)&helper_trunc_sat);
                 emit_push(&fc, 0);
             } else if (sub == 10) { // memory.copy
                 uint8_t m1, m2;
@@ -1828,8 +1866,7 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
                 emit_pop(&fc, 2); // src
                 emit_pop(&fc, 1); // dst
                 a64_mov_reg(b, 1, 0, R_INST);
-                a64_mov_imm64(b, 16, (uint64_t)(uintptr_t)&helper_mem_copy);
-                a64_blr(b, 16);
+                emit_call_helper(&fc, HLP_MEM_COPY, (uintptr_t)&helper_mem_copy);
                 fx_push(&fc.trap_fxs, &fc.trap_len, &fc.trap_cap, a64_cbnz_placeholder(b, 0, 0), &fc.err);
             } else if (sub == 11) { // memory.fill
                 uint8_t m1;
@@ -1842,8 +1879,7 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
                 emit_pop(&fc, 2); // val
                 emit_pop(&fc, 1); // dst
                 a64_mov_reg(b, 1, 0, R_INST);
-                a64_mov_imm64(b, 16, (uint64_t)(uintptr_t)&helper_mem_fill);
-                a64_blr(b, 16);
+                emit_call_helper(&fc, HLP_MEM_FILL, (uintptr_t)&helper_mem_fill);
                 fx_push(&fc.trap_fxs, &fc.trap_len, &fc.trap_cap, a64_cbnz_placeholder(b, 0, 0), &fc.err);
             } else {
                 fc.err = 1;
@@ -2086,8 +2122,7 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
                 a64_mov_imm32(b, 1, sub);
                 a64_mov_reg(b, 1, 2, 9);
                 a64_mov_reg(b, 1, 3, R_VSP);
-                a64_mov_imm64(b, 16, (uint64_t)(uintptr_t)&helper_atomic_op);
-                a64_blr(b, 16);
+                emit_call_helper(&fc, HLP_ATOMIC_OP, (uintptr_t)&helper_atomic_op);
                 a64_add_imm(b, 1, R_VSP, R_VSP, 8, 0);
                 fc.depth++;
                 break;
