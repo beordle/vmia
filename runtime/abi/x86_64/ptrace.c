@@ -63,3 +63,36 @@ int guest_x86_ptrace_fpregs_set(GuestContext *regs, const void *in) {
     }
     return 0;
 }
+
+int guest_x86_ptrace_single_step(GuestContext *regs, int enable) {
+    enum { RFLAGS_TF = 0x100 };
+    int was = (regs->rflags & RFLAGS_TF) != 0;
+    if (enable) regs->rflags |= RFLAGS_TF;
+    else regs->rflags &= ~(uint64_t)RFLAGS_TF;
+    return was;
+}
+
+int guest_x86_ptrace_debugreg_set(uint64_t debugreg[8], unsigned index, uint64_t value) {
+    if (index == 4 || index == 5 || index >= 8) return -LINUX_EIO;
+    if (index <= 3) {
+        if (value >= (uint64_t)TASK_SIZE_MAX) return -LINUX_EIO;
+        debugreg[index] = value;
+        return 0;
+    }
+    if (index == 6) {
+        debugreg[6] = value;
+        return 0;
+    }
+    // DR7: reject upper 32 bits, GD (bit 13), I/O breakpoints (rw == 2), non-1-byte exec breakpoints,
+    // and any enabled slot whose address is not below TASK_SIZE_MAX.
+    if ((value >> 32) || (value & (1u << 13))) return -LINUX_EIO;
+    for (unsigned i = 0; i < 4; ++i) {
+        if (!((value >> (i * 2)) & 3u)) continue;
+        unsigned rw = (unsigned)((value >> (16 + i * 4)) & 3u);
+        unsigned len = (unsigned)((value >> (18 + i * 4)) & 3u);
+        if (rw == 2u || (rw == 0u && len != 0u)) return -LINUX_EIO;
+        if (debugreg[i] >= (uint64_t)TASK_SIZE_MAX) return -LINUX_EIO;
+    }
+    debugreg[7] = value & UINT64_C(0xffffffff);
+    return 0;
+}

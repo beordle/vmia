@@ -20,14 +20,14 @@
 enum {
     LINUX_PTRACE_TRACEME = 0, LINUX_PTRACE_PEEKTEXT = 1, LINUX_PTRACE_PEEKDATA = 2, LINUX_PTRACE_PEEKUSER = 3,
     LINUX_PTRACE_POKETEXT = 4, LINUX_PTRACE_POKEDATA = 5, LINUX_PTRACE_POKEUSER = 6, LINUX_PTRACE_CONT = 7,
-    LINUX_PTRACE_KILL = 8, LINUX_PTRACE_GETREGS = 12, LINUX_PTRACE_SETREGS = 13, LINUX_PTRACE_GETFPREGS = 14,
-    LINUX_PTRACE_SETFPREGS = 15, LINUX_PTRACE_ATTACH = 16,
+    LINUX_PTRACE_KILL = 8, LINUX_PTRACE_SINGLESTEP = 9, LINUX_PTRACE_GETREGS = 12, LINUX_PTRACE_SETREGS = 13,
+    LINUX_PTRACE_GETFPREGS = 14, LINUX_PTRACE_SETFPREGS = 15, LINUX_PTRACE_ATTACH = 16,
     LINUX_PTRACE_DETACH = 17, LINUX_PTRACE_SETOPTIONS = 0x4200, LINUX_PTRACE_GETEVENTMSG = 0x4201,
     LINUX_PTRACE_GETSIGINFO = 0x4202, LINUX_PTRACE_SETSIGINFO = 0x4203, LINUX_PTRACE_GETREGSET = 0x4204,
     LINUX_PTRACE_SETREGSET = 0x4205, LINUX_PTRACE_SEIZE = 0x4206, LINUX_PTRACE_GETSIGMASK = 0x420a,
     LINUX_PTRACE_SETSIGMASK = 0x420b, LINUX_PTRACE_SYSCALL = 24, LINUX_PTRACE_GET_SYSCALL_INFO = 0x420e,
     LINUX_PTRACE_INTERRUPT = 0x4207, LINUX_PTRACE_LISTEN = 0x4208,
-    LINUX_NT_PRSTATUS = 1, LINUX_NT_PRFPREG = 2,
+    LINUX_NT_PRSTATUS = 1, LINUX_NT_PRFPREG = 2, LINUX_NT_X86_XSTATE = 0x202,
     O_TRACESYSGOOD = 1, O_TRACEEXEC = 1 << KERNEL_PTRACE_EVENT_EXEC, O_TRACEVFORKDONE = 1 << KERNEL_PTRACE_EVENT_VFORK_DONE,
     O_TRACEEXIT = 1 << KERNEL_PTRACE_EVENT_EXIT, O_TRACESECCOMP = 1 << KERNEL_PTRACE_EVENT_SECCOMP,
     // PTRACE_GET_SYSCALL_INFO's op, and the message of a system call stop (PTRACE_EVENTMSG_SYSCALL_*).
@@ -41,11 +41,13 @@ enum {
 // What a tracer asks of its stopped tracee, which the tracee does itself (KernelRemoteRequest.op,
 // KERNEL_REMOTE_THREAD); its memory is its process relay's (core/task/remote.h).
 enum {
-    ASK_GET_REGS = KERNEL_REMOTE_THREAD_OPS, // register set `address` (NT_PRSTATUS, NT_PRFPREG) out
+    ASK_GET_REGS = KERNEL_REMOTE_THREAD_OPS, // register set `address` (NT_PRSTATUS, NT_PRFPREG, NT_X86_XSTATE) out
     ASK_SET_REGS, // register set `address` from the input
     ASK_GET_MASK, // its blocked signals
     ASK_SET_MASK,
     ASK_SYSCALL_INFO, // PTRACE_GET_SYSCALL_INFO's struct out
+    ASK_GET_DEBUGREG, // u_debugreg[address] out
+    ASK_SET_DEBUGREG, // u_debugreg[address] from input
 };
 
 // Linux's struct ptrace_syscall_info, and how much of it each op fills.
@@ -62,8 +64,8 @@ typedef struct {
 } LinuxSyscallInfo;
 enum { INFO_NONE_BYTES = 24, INFO_ENTRY_BYTES = 24 + 7 * 8, INFO_EXIT_BYTES = 24 + 8 + 1, INFO_SECCOMP_BYTES = 24 + 7 * 8 + 4 };
 _Static_assert(offsetof(LinuxSyscallInfo, entry) == INFO_NONE_BYTES, "struct ptrace_syscall_info");
-// The largest register set of a guest ABI (AArch64's FP/SIMD: 528 bytes).
-enum { REGS_CAPACITY = 576 };
+// The largest register set of a guest ABI (x86-64 NT_X86_XSTATE, up to GUEST_CONTEXT_RECORD_MAX).
+enum { REGS_CAPACITY = GUEST_CONTEXT_RECORD_MAX };
 
 KernelPtraceCredentials kernel_ptrace_credentials(const KernelCredentials *cred) {
     return (KernelPtraceCredentials){
@@ -119,6 +121,12 @@ static int thread_bases(KernelTask *task, int set, uint64_t bases[2]) {
     return 0;
 }
 
+static const GuestSignalLayout *process_signal_layout(KernelProcess *process) {
+    if (!process->signal_layout.machine)
+        guest_signal_layout(&(GuestCpuModel){.machine = (uint16_t)process->machine}, &process->signal_layout);
+    return &process->signal_layout;
+}
+
 static int get_regs(Stop *stop, uint64_t set, unsigned char *out, uint64_t *size) {
     const GuestAbi *abi = stop->task->process->abi;
     if (set == LINUX_NT_PRSTATUS) {
@@ -133,12 +141,24 @@ static int get_regs(Stop *stop, uint64_t set, unsigned char *out, uint64_t *size
         *size = abi->ptrace_fpregs_bytes;
         return 0;
     }
+    if (set == LINUX_NT_X86_XSTATE) {
+        if (!abi->ptrace_xstate_get) return -LINUX_EINVAL;
+        size_t bytes = abi->ptrace_xstate_get(stop->regs, process_signal_layout(stop->task->process), out,
+                                              REGS_CAPACITY);
+        if (!bytes) return -LINUX_ENODEV;
+        *size = bytes;
+        return 0;
+    }
     return -LINUX_EINVAL;
 }
 
-static int set_regs(Stop *stop, uint64_t set, const unsigned char *in) {
+static int set_regs(Stop *stop, uint64_t set, const unsigned char *in, size_t size) {
     const GuestAbi *abi = stop->task->process->abi;
     if (set == LINUX_NT_PRFPREG) return abi->ptrace_fpregs_set(stop->regs, in);
+    if (set == LINUX_NT_X86_XSTATE) {
+        if (!abi->ptrace_xstate_set) return -LINUX_EINVAL;
+        return abi->ptrace_xstate_set(stop->regs, process_signal_layout(stop->task->process), in, size);
+    }
     if (set != LINUX_NT_PRSTATUS) return -LINUX_EINVAL;
     uint64_t bases[2] = {0, 0};
     thread_bases(stop->task, 0, bases);
@@ -162,7 +182,22 @@ static int64_t answer(Stop *stop, const KernelRemoteRequest *request, unsigned c
         *size = (size_t)bytes;
         return error;
     }
-    case ASK_SET_REGS: return set_regs(stop, request->address, data);
+    case ASK_SET_REGS: return set_regs(stop, request->address, data, (size_t)request->size);
+    case ASK_GET_DEBUGREG: {
+        uint64_t index = request->address;
+        if (index >= 8) return -LINUX_EIO;
+        uint64_t val = (index == 4 || index == 5) ? 0 : task->trace_stop.debugreg[index];
+        memcpy(data, &val, sizeof(val));
+        *size = sizeof(val);
+        return 0;
+    }
+    case ASK_SET_DEBUGREG: {
+        const GuestAbi *abi = task->process->abi;
+        if (!abi->ptrace_debugreg_set || request->address >= 8) return -LINUX_EIO;
+        uint64_t val;
+        memcpy(&val, data, sizeof(val));
+        return abi->ptrace_debugreg_set(task->trace_stop.debugreg, (unsigned)request->address, val);
+    }
     case ASK_GET_MASK:
         mask = atomic_load_explicit(&task->signal_mask, memory_order_relaxed);
         memcpy(data, &mask, sizeof(mask));
@@ -271,6 +306,12 @@ int kernel_ptrace_stop_signal(KernelTask *task, int64_t syscall, const LinuxSign
 
 int kernel_ptrace_hold(KernelTask *task, struct GuestContext *regs, KernelHoldWait *wait) {
     if (!task->trace_stop.stopped) return 0;
+    // Clear synthetic TF forced by PTRACE_SINGLESTEP before the tracer inspects registers.
+    if (task->trace_stop.forced_tf) {
+        if (task->process->abi && task->process->abi->ptrace_single_step)
+            task->process->abi->ptrace_single_step(regs, 0);
+        task->trace_stop.forced_tf = 0;
+    }
     KernelProcessTable *table;
     KernelPtraceRecord *trace = trace_of(task, &table);
     if (!trace) return 0;
@@ -286,6 +327,7 @@ int kernel_ptrace_resume(KernelTask *task, LinuxSignalfdSiginfo *info) {
     KernelProcessTable *table;
     KernelPtraceRecord *trace = trace_of(task, &table);
     if (!trace) return 0;
+    task->trace_stop.step_pending = __atomic_load_n(&trace->step, __ATOMIC_ACQUIRE) != 0;
     int resume = __atomic_load_n(&trace->resume, __ATOMIC_ACQUIRE);
     if (resume <= 0 || resume > MAX_SIGNAL) return 0;
     // An event's restart passes nothing on; a system call stop's sends the signal (Linux's
@@ -307,6 +349,14 @@ int kernel_ptrace_resume(KernelTask *task, LinuxSignalfdSiginfo *info) {
                                        .ssi_pid = (uint32_t)(tracer > 0 ? tracer : 0)};
     }
     return resume;
+}
+
+void kernel_ptrace_apply_step(KernelTask *task, struct GuestContext *regs) {
+    if (!task->trace_stop.step_pending) return;
+    task->trace_stop.step_pending = 0;
+    const GuestAbi *abi = task->process ? task->process->abi : NULL;
+    if (!abi || !abi->ptrace_single_step) return;
+    if (!abi->ptrace_single_step(regs, 1)) task->trace_stop.forced_tf = 1;
 }
 
 // ---- System call stops and events ---------------------------------------------------------------
@@ -490,7 +540,22 @@ int kernel_ptrace_after_call(KernelTask *task, GuestContext *regs) {
     uint64_t message;
     int32_t carried;
     int32_t event = take_event(task, table, trace, &message, &carried);
-    return after(task, table, trace, event, message, carried);
+    if (after(task, table, trace, event, message, carried)) return 1;
+    // Single-stepping across a syscall stops with SIGTRAP (TRAP_TRACE) right after it returns.
+    if (stop->forced_tf) {
+        const GuestAbi *abi = task->process->abi;
+        if (abi && abi->ptrace_single_step) abi->ptrace_single_step(regs, 0);
+        stop->forced_tf = 0;
+        const LinuxSignalfdSiginfo trap_info = {
+            .ssi_signo = LINUX_SIGTRAP, .ssi_code = 2, // TRAP_TRACE
+            .ssi_addr = abi ? abi->program_counter(regs) : 0,
+        };
+        if (kernel_ptrace_stop_signal(task, (int64_t)call, &trap_info)) {
+            stop->forced = 1;
+            return 1;
+        }
+    }
+    return 0;
 }
 
 int kernel_ptrace_outside(KernelTask *task, GuestContext *regs) {
@@ -757,8 +822,18 @@ static int user_word(KernelTask *task, int32_t target, uint64_t offset, uint64_t
     if (!abi->ptrace_user_bytes || (offset & 7) || offset >= abi->ptrace_user_bytes) return -LINUX_EIO;
     if (offset >= abi->ptrace_regs_bytes) {
         int debug = offset >= abi->ptrace_user_debug && offset < abi->ptrace_user_debug + 8 * 8;
-        if (!write) *word = 0;
-        return !write || (debug && !*word) ? 0 : -LINUX_EIO;
+        if (!debug) {
+            if (!write) *word = 0;
+            return !write ? 0 : -LINUX_EIO;
+        }
+        uint64_t index = (offset - abi->ptrace_user_debug) / 8;
+        if (!write) {
+            Answer reg;
+            int error = ask(task, target, ASK_GET_DEBUGREG, index, NULL, 0, &reg);
+            if (!error) memcpy(word, reg.data, sizeof(*word));
+            return error;
+        }
+        return ask(task, target, ASK_SET_DEBUGREG, index, word, sizeof(*word), NULL);
     }
     Answer regs;
     int error = ask(task, target, ASK_GET_REGS, LINUX_NT_PRSTATUS, NULL, 0, &regs);
@@ -810,7 +885,8 @@ static int64_t inspect(KernelTask *task, KernelProcessTable *table, int32_t targ
         // `data` is a struct iovec; GETREGSET shortens its length to what it wrote.
         uint64_t iov[2];
         if (guest_copy_in(memory, data, iov, sizeof(iov))) return -LINUX_EFAULT;
-        if (address != LINUX_NT_PRSTATUS && address != LINUX_NT_PRFPREG) return -LINUX_EINVAL;
+        if (address != LINUX_NT_PRSTATUS && address != LINUX_NT_PRFPREG && address != LINUX_NT_X86_XSTATE)
+            return -LINUX_EINVAL;
         if (request_number == LINUX_PTRACE_SETREGSET) return write_regs(task, target, address, iov[0], iov[1]);
         error = read_regs(task, target, address, iov[0], iov[1], &written);
         if (error) return error;
@@ -869,12 +945,15 @@ int64_t kernel_sys_ptrace(KernelTask *task, const uint64_t args[6]) {
         kernel_ptable_queue_signal(table, thread.tgid, 0, &kill);
         return 0;
     }
-    case LINUX_PTRACE_CONT: case LINUX_PTRACE_DETACH: case LINUX_PTRACE_SYSCALL: case LINUX_PTRACE_LISTEN: {
+    case LINUX_PTRACE_CONT: case LINUX_PTRACE_DETACH: case LINUX_PTRACE_SYSCALL: case LINUX_PTRACE_SINGLESTEP:
+    case LINUX_PTRACE_LISTEN: {
+        if (request == LINUX_PTRACE_SINGLESTEP && !task->process->abi->ptrace_single_step) return -LINUX_EIO;
         if (data > MAX_SIGNAL) return -LINUX_EIO;
-        int how = request == LINUX_PTRACE_DETACH    ? KERNEL_PTRACE_DETACH
-                  : request == LINUX_PTRACE_SYSCALL ? KERNEL_PTRACE_SYSCALLS
-                  : request == LINUX_PTRACE_LISTEN  ? KERNEL_PTRACE_LISTEN
-                                                    : KERNEL_PTRACE_CONT;
+        int how = request == LINUX_PTRACE_DETACH       ? KERNEL_PTRACE_DETACH
+                  : request == LINUX_PTRACE_SYSCALL    ? KERNEL_PTRACE_SYSCALLS
+                  : request == LINUX_PTRACE_SINGLESTEP ? KERNEL_PTRACE_SINGLESTEP
+                  : request == LINUX_PTRACE_LISTEN     ? KERNEL_PTRACE_LISTEN
+                                                       : KERNEL_PTRACE_CONT;
         return kernel_ptable_ptrace_resume(table, task->tid, target, how, (int)data);
     }
     case LINUX_PTRACE_INTERRUPT:

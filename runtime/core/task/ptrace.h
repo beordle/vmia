@@ -94,6 +94,9 @@ int kernel_ptrace_hold(struct KernelTask *task, struct GuestContext *regs, Kerne
 // Once kernel_ptrace_hold returned 0: the stop is over. Returns the signal to deliver now (0:
 // none), with *info as the tracer left it.
 int kernel_ptrace_resume(struct KernelTask *task, LinuxSignalfdSiginfo *info);
+// Called as the thread leaves kernel_signal_hold back to guest code: arms the trap flag when its
+// tracer restarted it with PTRACE_SINGLESTEP.
+void kernel_ptrace_apply_step(struct KernelTask *task, struct GuestContext *regs);
 // The thread is to end (KernelTask.exiting, set before): a stop for its tracer it is held in ends
 // (kernel_process_end_apply, a process that ends alone in its host process).
 void kernel_ptrace_end(struct KernelTask *task);

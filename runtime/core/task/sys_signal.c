@@ -1285,7 +1285,10 @@ again:
     if (!task->parked) {
         if (!delivers(process)) return 0;
         if (parks_stops(process)) report_continued(process);
-        if (!held(process) || task->exiting || (traced && runs_through(task))) return 0;
+        if (!held(process) || task->exiting || (traced && runs_through(task))) {
+            kernel_ptrace_apply_step(task, regs);
+            return 0;
+        }
         // The freezer reads the thread under the process's locks; the wait lets them go.
         kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
         task->regs = regs;
@@ -1304,6 +1307,7 @@ again:
         task->parked = 0;
         task->regs = NULL;
         if (parks_stops(process)) report_continued(process);
+        kernel_ptrace_apply_step(task, regs);
         return 0;
     }
     *wait = (KernelHoldWait){
