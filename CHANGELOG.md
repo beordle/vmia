@@ -89,12 +89,20 @@ The first public development line. Everything below is new to users of this repo
 
 ### Fixed
 
+- A multithreaded native WebAssembly guest on `vmia-mt.wasm` no longer hangs after
+  `pthread_cond_broadcast` wakes several waiters: `FUTEX_REQUEUE`, `FUTEX_CMP_REQUEUE` and
+  `FUTEX_WAKE_OP` now reach threads that wait in their own worker.
+- A multithreaded native WebAssembly guest on `vmia-mt.wasm` no longer hangs or runs a thread's
+  start twice: a thread stays on the worker that first ran it, which holds its unwound frames.
 - After `vmia restore`, every process of the instance reads the restored monotonic clock: a
   `vmia exec` process and a program the restored guest started with `posix_spawn` read the host's
   before, which could be seconds to days apart from (and behind) the rest of the instance.
 - `vmia snapshot` of an instance whose child process is part-way through exiting waits for it to
   become a zombie and keeps it, instead of refusing with "the instance has another process" (seen
   with a shell loop that runs short-lived commands).
+- On a Linux host without Landlock, or with `--root /`, a guest process no longer hangs for ever,
+  now and then, in a file system call (`mkdir`, `stat`, ...) when several processes make such calls
+  at once: the broker's answer could miss waking the process that waited for it.
 
 ### Known limitations
 

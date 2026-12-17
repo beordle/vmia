@@ -52,12 +52,23 @@ function makeVmiaStubs(compiled, memory) {
   return {env: {memory}, wasi_snapshot_preview1: wasi, vmia, gl, vk};
 }
 
-export function handleSharedFutex(guestMemory, a0, a1, a2, a3) {
+// The futex of a guest whose threads run in workers of their own: they wait in Atomics.wait on the
+// guest's memory, where the kernel (core/event/futex.c) sees no waiter. So every operation that wakes
+// or moves those waiters is answered here; one sent on to the kernel would find nobody, and the
+// waiter it was for would sleep for good (musl's pthread_cond_broadcast hands each woken waiter's
+// successor to the mutex with FUTEX_REQUEUE). Atomics cannot move a waiter to another word: a
+// requeued waiter is woken instead, the spurious wakeup every futex waiter allows for. The
+// priority-inheritance operations, whose state is the kernel's, still go to it (null).
+export function handleSharedFutex(guestMemory, a0, a1, a2, a3, a4 = 0n, a5 = 0n) {
   const addr = Number(a0) >>> 0;
   if ((addr & 3) !== 0 || addr + 4 > guestMemory.buffer.byteLength) return -14n; // -EFAULT
   const op = Number(a1) | 0;
   const cmd = op & 0x7f;
   const i32 = new Int32Array(guestMemory.buffer);
+  const secondWord = () => {
+    const addr2 = Number(a4) >>> 0;
+    return (addr2 & 3) !== 0 || addr2 + 4 > guestMemory.buffer.byteLength ? -1 : addr2 >>> 2;
+  };
   if (cmd === 0 /* FUTEX_WAIT */ || cmd === 9 /* FUTEX_WAIT_BITSET */) {
     let timeoutMs = Infinity;
     if (a3 !== 0n) {
@@ -83,6 +94,37 @@ export function handleSharedFutex(guestMemory, a0, a1, a2, a3) {
   if (cmd === 1 /* FUTEX_WAKE */ || cmd === 10 /* FUTEX_WAKE_BITSET */) {
     const count = Math.max(0, Number(a2) | 0);
     return BigInt(Atomics.notify(i32, addr >>> 2, count));
+  }
+  if (cmd === 3 /* FUTEX_REQUEUE */ || cmd === 4 /* FUTEX_CMP_REQUEUE */) {
+    const nrWake = Number(a2) | 0, nrRequeue = Number(a3) | 0;
+    if (nrWake < 0 || nrRequeue < 0) return -22n; // -EINVAL
+    if (secondWord() < 0) return -14n;
+    if (cmd === 4 && Atomics.load(i32, addr >>> 2) !== (Number(a5) | 0)) return -11n; // -EAGAIN
+    const woken = Atomics.notify(i32, addr >>> 2, nrWake + nrRequeue);
+    // FUTEX_REQUEUE counts the waiters it woke, FUTEX_CMP_REQUEUE those it requeued as well.
+    return BigInt(cmd === 3 ? Math.min(woken, nrWake) : woken);
+  }
+  if (cmd === 5 /* FUTEX_WAKE_OP */) {
+    const word2 = secondWord();
+    if (word2 < 0) return -14n;
+    const enc = Number(a5) | 0;
+    const kind = (enc >>> 28) & 7, cmp = (enc >>> 24) & 15;
+    let oparg = (enc << 8) >> 20;
+    const cmparg = (enc << 20) >> 20;
+    if (enc & (8 << 28) /* FUTEX_OP_OPARG_SHIFT */) oparg = 1 << (oparg & 31); // Linux masks a shift past 31
+    if (kind > 4 || cmp > 5) return -38n; // -ENOSYS, as Linux answers an unknown one
+    let old;
+    switch (kind) {
+      case 0: old = Atomics.exchange(i32, word2, oparg); break; // FUTEX_OP_SET
+      case 1: old = Atomics.add(i32, word2, oparg); break; // FUTEX_OP_ADD
+      case 2: old = Atomics.or(i32, word2, oparg); break; // FUTEX_OP_OR
+      case 3: old = Atomics.and(i32, word2, ~oparg); break; // FUTEX_OP_ANDN
+      default: old = Atomics.xor(i32, word2, oparg); break; // FUTEX_OP_XOR
+    }
+    let woken = Atomics.notify(i32, addr >>> 2, Math.max(0, Number(a2) | 0));
+    const hit = [old === cmparg, old !== cmparg, old < cmparg, old <= cmparg, old > cmparg, old >= cmparg][cmp];
+    if (hit) woken += Atomics.notify(i32, word2, Math.max(0, Number(a3) | 0));
+    return BigInt(woken);
   }
   return null; // fall through to kernel
 }
@@ -185,7 +227,7 @@ async function runGuestThread(msg, postMsg) {
     const bNr = BigInt(nr), b0 = BigInt(a0), b1 = BigInt(a1), b2 = BigInt(a2),
       b3 = BigInt(a3), b4 = BigInt(a4), b5 = BigInt(a5);
     if (bNr === 98n) {
-      const fr = handleSharedFutex(guestMemory, b0, b1, b2, b3);
+      const fr = handleSharedFutex(guestMemory, b0, b1, b2, b3, b4, b5);
       if (fr !== null) return fr;
     }
     if (bNr === 101n) { // nanosleep on worker thread: sleep directly via Atomics.wait!

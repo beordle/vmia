@@ -47,6 +47,11 @@ typedef enum VkWireOpcode {
     VK_OP_SET_STENCIL_REF = 53,        // u32 ref
     VK_OP_BLIT_IMAGE = 54,             // u32 src, dst; i32 sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1; u32 filter
     VK_OP_RESOLVE_IMAGE = 55,          // u32 src, dst, width, height
+    VK_OP_COPY_IMAGE_TO_BUFFER = 56,   // u32 img_id, buf_id, x, y, w, h, bytes_per_row, dst_off
+    VK_OP_DRAW_INDIRECT = 57,          // u32 pipe_id, ind_buf_id, u64 ind_off, u32 draw_cnt, stride, nvbuf, nbind, u32 vbufs[nvbuf*2], VkWireBinding[nbind]
+    VK_OP_DRAW_INDEXED_INDIRECT = 58,  // u32 pipe_id, ind_buf_id, u64 ind_off, u32 draw_cnt, stride, ibuf_id, idx_type, nvbuf, nbind, u32 vbufs[nvbuf*2], VkWireBinding[nbind]
+    VK_OP_SET_BLEND_CONSTANTS = 59,    // f32 r, g, b, a
+    VK_OP_SET_DEPTH_BIAS = 60,         // f32 constant_factor, clamp, slope_factor
 } VkWireOpcode;
 
 typedef struct {
