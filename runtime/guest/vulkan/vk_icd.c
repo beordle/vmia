@@ -3237,11 +3237,50 @@ __attribute__((weak)) extern void wl_proxy_destroy(struct vk_wl_proxy *proxy);
 __attribute__((weak)) extern int wl_display_flush(struct vk_wl_display *display);
 __attribute__((weak)) extern const struct vk_wl_interface wl_registry_interface;
 __attribute__((weak)) extern const struct vk_wl_interface wl_buffer_interface;
+__attribute__((weak)) extern void *dlopen(const char *filename, int flags);
+__attribute__((weak)) extern void *dlsym(void *handle, const char *symbol);
+
+typedef struct vk_wl_proxy *(*vk_wl_marshal_fn)(
+    struct vk_wl_proxy *, uint32_t, const struct vk_wl_interface *,
+    uint32_t, uint32_t, union vk_wl_argument *);
+typedef void (*vk_wl_destroy_fn)(struct vk_wl_proxy *);
+typedef int (*vk_wl_flush_fn)(struct vk_wl_display *);
+
+static vk_wl_marshal_fn g_wl_marshal;
+static vk_wl_destroy_fn g_wl_destroy;
+static vk_wl_flush_fn g_wl_flush;
+static const struct vk_wl_interface *g_wl_registry_iface;
+static const struct vk_wl_interface *g_wl_buffer_iface;
+static int g_wl_resolved;
 
 static const struct vk_wl_interface vk_dmabuf_params_iface;
 static const struct vk_wl_interface *vk_dmabuf_create_params_types[] = {&vk_dmabuf_params_iface};
 static const struct vk_wl_interface *vk_dmabuf_null_types[] = {NULL, NULL, NULL, NULL, NULL, NULL};
-static const struct vk_wl_interface *vk_dmabuf_create_immed_types[] = {&wl_buffer_interface, NULL, NULL, NULL, NULL};
+static const struct vk_wl_interface *vk_dmabuf_create_immed_types[] = {NULL, NULL, NULL, NULL, NULL};
+
+static int vk_wsi_resolve_wl(void) {
+    if (!g_wl_resolved) {
+        g_wl_resolved = 1;
+        g_wl_marshal = wl_proxy_marshal_array_flags;
+        g_wl_destroy = wl_proxy_destroy;
+        g_wl_flush = wl_display_flush;
+        g_wl_registry_iface = &wl_registry_interface;
+        g_wl_buffer_iface = &wl_buffer_interface;
+        if (!g_wl_marshal && dlopen && dlsym) {
+            void *h = dlopen("libwayland-client.so.0", 1 /* RTLD_LAZY */);
+            if (!h) h = dlopen("libwayland-client.so", 1 /* RTLD_LAZY */);
+            if (h) {
+                g_wl_marshal = (vk_wl_marshal_fn)dlsym(h, "wl_proxy_marshal_array_flags");
+                g_wl_destroy = (vk_wl_destroy_fn)dlsym(h, "wl_proxy_destroy");
+                g_wl_flush = (vk_wl_flush_fn)dlsym(h, "wl_display_flush");
+                g_wl_registry_iface = (const struct vk_wl_interface *)dlsym(h, "wl_registry_interface");
+                g_wl_buffer_iface = (const struct vk_wl_interface *)dlsym(h, "wl_buffer_interface");
+            }
+        }
+        vk_dmabuf_create_immed_types[0] = g_wl_buffer_iface;
+    }
+    return g_wl_marshal && g_wl_registry_iface && g_wl_buffer_iface;
+}
 static const struct vk_wl_message vk_dmabuf_requests[] = {
     {"destroy", "", vk_dmabuf_null_types},
     {"create_params", "n", vk_dmabuf_create_params_types},
@@ -3291,20 +3330,20 @@ typedef struct {
 static struct vk_wl_proxy *vk_wsi_ensure_dmabuf(VmiaSwapchain *sc) {
     if (!sc || !sc->surf || !sc->surf->display) return NULL;
     if (sc->dmabuf) return sc->dmabuf;
-    if (!wl_proxy_marshal_array_flags || !&wl_registry_interface) return NULL;
+    if (!vk_wsi_resolve_wl()) return NULL;
     union vk_wl_argument reg_args[1];
     reg_args[0].n = 0;
-    struct vk_wl_proxy *reg = wl_proxy_marshal_array_flags(
+    struct vk_wl_proxy *reg = g_wl_marshal(
         (struct vk_wl_proxy *)sc->surf->display, 1 /* wl_display.get_registry */,
-        &wl_registry_interface, 1, 0, reg_args);
+        g_wl_registry_iface, 1, 0, reg_args);
     if (!reg) return NULL;
     union vk_wl_argument bind_args[4];
     bind_args[0].u = 13u; /* VMIA fixed GLOBAL_DMABUF = 13 */
     bind_args[1].s = vk_dmabuf_iface.name;
     bind_args[2].u = 3u;
     bind_args[3].n = 0;
-    sc->dmabuf = wl_proxy_marshal_array_flags(reg, 0 /* wl_registry.bind */, &vk_dmabuf_iface, 3, 0, bind_args);
-    if (wl_proxy_destroy) wl_proxy_destroy(reg);
+    sc->dmabuf = g_wl_marshal(reg, 0 /* wl_registry.bind */, &vk_dmabuf_iface, 3, 0, bind_args);
+    if (g_wl_destroy) g_wl_destroy(reg);
     return sc->dmabuf;
 }
 
@@ -3490,9 +3529,9 @@ static void vkDestroySwapchainKHR_impl(VmiaDevice *d, VkHandle64 sc_h, const voi
     VmiaSwapchain *sc = h64_to_ptr(sc_h);
     if (!d || !sc) return;
     for (uint32_t i = 0; i < sc->image_count; ++i) {
-        if (sc->wl_bufs[i] && wl_proxy_marshal_array_flags) {
+        if (sc->wl_bufs[i] && vk_wsi_resolve_wl()) {
             union vk_wl_argument args[1];
-            wl_proxy_marshal_array_flags(sc->wl_bufs[i], 0 /* wl_buffer.destroy */, NULL, 1, 1 /* DESTROY */, args);
+            g_wl_marshal(sc->wl_bufs[i], 0 /* wl_buffer.destroy */, NULL, 1, 1 /* DESTROY */, args);
         }
         if (sc->images[i]) vkDestroyImage_impl(d, ptr_to_h64(sc->images[i]), NULL);
     }
@@ -3551,14 +3590,14 @@ static VkResult vkQueuePresentKHR_impl(VmiaQueue *q, const void *pi_raw) {
         VmiaImage *img = sc->images[idx];
         g_last_color_img_id = img->id;
         VmiaSurface *s = sc->surf;
-        if (!s || !s->surface || !wl_proxy_marshal_array_flags) continue;
+        if (!s || !s->surface || !vk_wsi_resolve_wl()) continue;
         if (!sc->wl_bufs[idx]) {
             struct vk_wl_proxy *dmabuf = vk_wsi_ensure_dmabuf(sc);
             int fd = dmabuf ? vk_wsi_export_image_dmabuf(&q->dev->inst->transport, img->id) : -1;
             if (fd >= 0) {
                 union vk_wl_argument cp_args[1];
                 cp_args[0].n = 0;
-                struct vk_wl_proxy *params = wl_proxy_marshal_array_flags(
+                struct vk_wl_proxy *params = g_wl_marshal(
                     dmabuf, 1 /* create_params */, &vk_dmabuf_params_iface, 3, 0, cp_args);
                 if (params) {
                     union vk_wl_argument add_args[6];
@@ -3568,7 +3607,7 @@ static VkResult vkQueuePresentKHR_impl(VmiaQueue *q, const void *pi_raw) {
                     add_args[3].u = sc->width * 4u;
                     add_args[4].u = 0;
                     add_args[5].u = 0;
-                    wl_proxy_marshal_array_flags(params, 1 /* add */, NULL, 3, 0, add_args);
+                    g_wl_marshal(params, 1 /* add */, NULL, 3, 0, add_args);
 
                     union vk_wl_argument ci_args[5];
                     ci_args[0].n = 0;
@@ -3576,11 +3615,11 @@ static VkResult vkQueuePresentKHR_impl(VmiaQueue *q, const void *pi_raw) {
                     ci_args[2].i = (int32_t)sc->height;
                     ci_args[3].u = (sc->format == 44u) ? 0x34325241u /* ARGB8888 */ : 0x34324241u /* ABGR8888 */;
                     ci_args[4].u = 0;
-                    sc->wl_bufs[idx] = wl_proxy_marshal_array_flags(
-                        params, 3 /* create_immed */, &wl_buffer_interface, 3, 0, ci_args);
+                    sc->wl_bufs[idx] = g_wl_marshal(
+                        params, 3 /* create_immed */, g_wl_buffer_iface, 3, 0, ci_args);
 
                     union vk_wl_argument d_args[1];
-                    wl_proxy_marshal_array_flags(params, 0 /* destroy */, NULL, 3, 1 /* DESTROY */, d_args);
+                    g_wl_marshal(params, 0 /* destroy */, NULL, 3, 1 /* DESTROY */, d_args);
                 }
                 sys_close(fd);
             }
@@ -3590,18 +3629,18 @@ static VkResult vkQueuePresentKHR_impl(VmiaQueue *q, const void *pi_raw) {
             att_args[0].o = sc->wl_bufs[idx];
             att_args[1].i = 0;
             att_args[2].i = 0;
-            wl_proxy_marshal_array_flags(s->surface, 1 /* wl_surface.attach */, NULL, 1, 0, att_args);
+            g_wl_marshal(s->surface, 1 /* wl_surface.attach */, NULL, 1, 0, att_args);
 
             union vk_wl_argument dmg_args[4];
             dmg_args[0].i = 0;
             dmg_args[1].i = 0;
             dmg_args[2].i = (int32_t)sc->width;
             dmg_args[3].i = (int32_t)sc->height;
-            wl_proxy_marshal_array_flags(s->surface, 2 /* wl_surface.damage */, NULL, 1, 0, dmg_args);
+            g_wl_marshal(s->surface, 2 /* wl_surface.damage */, NULL, 1, 0, dmg_args);
 
             union vk_wl_argument cmt_args[1];
-            wl_proxy_marshal_array_flags(s->surface, 6 /* wl_surface.commit */, NULL, 1, 0, cmt_args);
-            if (wl_display_flush && s->display) wl_display_flush(s->display);
+            g_wl_marshal(s->surface, 6 /* wl_surface.commit */, NULL, 1, 0, cmt_args);
+            if (g_wl_flush && s->display) g_wl_flush(s->display);
         }
     }
     return VK_SUCCESS;
