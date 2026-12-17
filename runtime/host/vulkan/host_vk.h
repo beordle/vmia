@@ -46,6 +46,8 @@ typedef struct HostVkApi {
     void (*set_viewport)(void *ctx, float x, float y, float w, float h, float min_d, float max_d);
     void (*set_scissor)(void *ctx, int32_t x, int32_t y, uint32_t w, uint32_t h);
     void (*set_stencil_ref)(void *ctx, uint32_t ref);
+    void (*set_blend_constants)(void *ctx, float r, float g, float b, float a);
+    void (*set_depth_bias)(void *ctx, float constant_factor, float clamp, float slope_factor);
     int (*blit_image)(void *ctx, uint32_t src_id, uint32_t dst_id,
                       int32_t sx0, int32_t sy0, int32_t sx1, int32_t sy1,
                       int32_t dx0, int32_t dy0, int32_t dx1, int32_t dy1, uint32_t filter);

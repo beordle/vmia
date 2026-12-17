@@ -513,4 +513,28 @@ assert.equal(vk.blitImage(93, 94, 4, 6, 12, 14, 8, 10, 16, 18, 0), 0);
 vk.flushFrame();
 assert.equal(log.filter(e => e.op === 'draw').length, 0, '1:1 same-format sub-rect blit should use copyTextureToTexture, not shader draw');
 
+// 14. Exercise dynamic setBlendConstants, setDepthBias, and point-list quad expansion
+log.length = 0;
+vk.setBlendConstants(0.25, 0.5, 0.75, 1.0);
+vk.setDepthBias(-2.0, 0.0, -2.0);
+assert.equal(vk.createShaderWGSL(95, `
+struct VsOut { @builtin(position) pos: vec4<f32>, @location(14) psize: f32, }
+@vertex fn main() -> VsOut { return VsOut(vec4<f32>(0.0, 0.0, 0.0, 1.0), 16.0); }
+`, ['main'], [], true), 0);
+assert.equal(vk.createShaderWGSL(96, `
+@fragment fn main(@location(15) pc: vec2<f32>) -> @location(0) vec4<f32> { return vec4<f32>(pc, 1.0, 1.0); }
+`, ['main'], [], true), 0);
+assert.equal(vk.createGraphicsPipeline(97, {vsShaderId: 95, fsShaderId: 96, colorFormat: 37, depthFormat: 126, topology: 0, depthTest: true, depthWrite: true}), 0);
+log.length = 0;
+assert.equal(vk.beginRenderPass(2, 4, null, null), 0);
+assert.equal(vk.draw(97, 2, 1, 0, 0, [], []), 0);
+vk.flushFrame();
+const ptPipe = log.find(e => e.op === 'createRenderPipeline');
+assert.equal(ptPipe?.topology, 'triangle-list', 'Point-sprite pipeline must expand point-list to triangle-list quads');
+assert.equal(ptPipe?.depthStencil?.depthBias, -2, 'Dynamic depthBias must be applied to pipeline variant');
+const ptDraw = log.find(e => e.op === 'draw');
+assert.equal(ptDraw?.vc, 6, 'Expanded point-sprite draw must emit 6 vertices per point');
+assert.equal(ptDraw?.ic, 2, 'Expanded point-sprite draw must instance over point count');
+vk.setDepthBias(0, 0, 0);
+
 console.log('vk: naga spv-in (incl. UNIFORM_TEXEL_BUFFER + PushConstant) + WebGPUVk graphics (Blend/Cull/Stencil + MRT + MSAA/Resolve + Mipmap Blit + CopyImageToBuffer + GL4.3 compat + CubeMap/2DArray + Integer color target + Viewport/Scissor + CommandEncoder batching + BindGroup cache + cached memory views) ok');

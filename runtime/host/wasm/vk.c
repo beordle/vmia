@@ -39,6 +39,8 @@ VK_IMPORT(vk_export_image) int js_vk_export_image(uint32_t img_id, uint32_t res_
 VK_IMPORT(vk_set_viewport) void js_vk_set_viewport(float x, float y, float w, float h, float min_d, float max_d);
 VK_IMPORT(vk_set_scissor) void js_vk_set_scissor(int32_t x, int32_t y, uint32_t w, uint32_t h);
 VK_IMPORT(vk_set_stencil_ref) void js_vk_set_stencil_ref(uint32_t ref);
+VK_IMPORT(vk_set_blend_constants) void js_vk_set_blend_constants(float r, float g, float b, float a);
+VK_IMPORT(vk_set_depth_bias) void js_vk_set_depth_bias(float c, float clamp, float slope);
 VK_IMPORT(vk_blit_image) int js_vk_blit_image(uint32_t src_id, uint32_t dst_id,
                                               int32_t sx0, int32_t sy0, int32_t sx1, int32_t sy1,
                                               int32_t dx0, int32_t dy0, int32_t dx1, int32_t dy1, uint32_t filter);
@@ -184,6 +186,14 @@ static void w_set_stencil_ref(void *ctx, uint32_t ref) {
     (void)ctx;
     js_vk_set_stencil_ref(ref);
 }
+static void w_set_blend_constants(void *ctx, float r, float g, float b, float a) {
+    (void)ctx;
+    js_vk_set_blend_constants(r, g, b, a);
+}
+static void w_set_depth_bias(void *ctx, float c, float clamp, float slope) {
+    (void)ctx;
+    js_vk_set_depth_bias(c, clamp, slope);
+}
 static int w_blit_image(void *ctx, uint32_t src_id, uint32_t dst_id,
                         int32_t sx0, int32_t sy0, int32_t sx1, int32_t sy1,
                         int32_t dx0, int32_t dy0, int32_t dx1, int32_t dy1, uint32_t filter) {
@@ -244,6 +254,8 @@ const HostVkApi *wasm_vk_api(void) {
         .set_viewport = w_set_viewport,
         .set_scissor = w_set_scissor,
         .set_stencil_ref = w_set_stencil_ref,
+        .set_blend_constants = w_set_blend_constants,
+        .set_depth_bias = w_set_depth_bias,
         .blit_image = w_blit_image,
         .resolve_image = w_resolve_image,
         .copy_image_to_buffer = w_copy_image_to_buffer,

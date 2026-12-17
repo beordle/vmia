@@ -1864,6 +1864,14 @@ static VkResult vkQueueSubmit_impl(VmiaQueue *q, uint32_t count, const void *sub
                     unsigned char *p = transport_begin(t, VK_OP_SET_STENCIL_REF, 4);
                     if (!p) return VK_ERROR_DEVICE_LOST;
                     vk_memcpy(p, &op->gx, 4);
+                } else if (op->kind == 17) {
+                    unsigned char *p = transport_begin(t, VK_OP_SET_BLEND_CONSTANTS, 16);
+                    if (!p) return VK_ERROR_DEVICE_LOST;
+                    vk_memcpy(p, op->viewport, 16);
+                } else if (op->kind == 18) {
+                    unsigned char *p = transport_begin(t, VK_OP_SET_DEPTH_BIAS, 12);
+                    if (!p) return VK_ERROR_DEVICE_LOST;
+                    vk_memcpy(p, op->viewport, 12);
                 } else if (op->kind == 11) {
                     unsigned char *p = transport_begin(t, VK_OP_BLIT_IMAGE, 44);
                     if (!p) return VK_ERROR_DEVICE_LOST;
@@ -3028,8 +3036,22 @@ static void vkCmdSetScissor_impl(VmiaCmdBuf *cb, uint32_t first, uint32_t cnt, c
     vk_memcpy(op->scissor, sc, 16);
 }
 static void vkCmdSetLineWidth_impl(VmiaCmdBuf *cb, float w) { (void)cb; (void)w; }
-static void vkCmdSetDepthBias_impl(VmiaCmdBuf *cb, float c, float cl, float s) { (void)cb; (void)c; (void)cl; (void)s; }
-static void vkCmdSetBlendConstants_impl(VmiaCmdBuf *cb, const float bc[4]) { (void)cb; (void)bc; }
+static void vkCmdSetDepthBias_impl(VmiaCmdBuf *cb, float c, float cl, float s) {
+    if (!cb) return;
+    VmiaRecordedOp *op = cb_push_op(cb);
+    if (!op) return;
+    op->kind = 18;
+    op->viewport[0] = c;
+    op->viewport[1] = cl;
+    op->viewport[2] = s;
+}
+static void vkCmdSetBlendConstants_impl(VmiaCmdBuf *cb, const float bc[4]) {
+    if (!cb || !bc) return;
+    VmiaRecordedOp *op = cb_push_op(cb);
+    if (!op) return;
+    op->kind = 17;
+    vk_memcpy(op->viewport, bc, 16);
+}
 static void vkCmdSetDepthBounds_impl(VmiaCmdBuf *cb, float min_d, float max_d) { (void)cb; (void)min_d; (void)max_d; }
 static void vkCmdSetStencilCompareMask_impl(VmiaCmdBuf *cb, uint32_t face, uint32_t mask) { (void)cb; (void)face; (void)mask; }
 static void vkCmdSetStencilWriteMask_impl(VmiaCmdBuf *cb, uint32_t face, uint32_t mask) { (void)cb; (void)face; (void)mask; }
