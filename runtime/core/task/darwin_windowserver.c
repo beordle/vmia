@@ -19,13 +19,25 @@
 enum {
     WS_MIG_CONNECT = 0x7152,           // 29010 -> 29110
     WS_MIG_SESSION = 0x7148,           // 29000 -> 29100
+    WS_MIG_GET_PORT_A = 0x714c,        // 29004 -> 29104
+    WS_MIG_GET_PORT_B = 0x7728,        // 30504 -> 30604
+    WS_MIG_NEW_CONNECTION = 0x7d00,    // 32000 -> 32100
+    WS_MIG_NEW_WINDOW = 0x7637,        // 30263 -> 30363
     WS_MIG_DISPLAY_SHMEM = 0x7d06,     // 32006 -> 32106
     WS_MIG_GLOBAL_SHMEM = 0x84d6,      // 34006 -> 34106
     WS_MIG_DISPLAY_LIST = 0x84d3,      // 34003 -> 34103
+    CA_MIG_REGISTER_CLIENT = 0x9d0a,   // 40202 -> 40302
+    CA_MIG_CREATE_CONTEXT = 0x9d10,    // 40208 -> 40308
+    CA_MIG_GET_CLIENT_INFO = 0x9d11,   // 40209 -> 40309
+    CA_MIG_QUERY_LIMITS_A = 0x9d3d,    // 40253 -> 40353
+    CA_MIG_QUERY_LIMITS_B = 0x9d50,    // 40272 -> 40372
     WS_VIRTUAL_DISPLAY_GEN = 1,
     WS_VIRTUAL_CID = 0x258,
     MACH_PORT_SEND_DISP = 17,          // MACH_MSG_TYPE_PORT_SEND
 };
+
+static uint32_t ws_next_wid = 1000;
+static uint32_t ca_next_ctx_id = 0x1001;
 
 static uint32_t ws_alloc_port(DarwinAbiState *state, uint8_t kind) {
     uint32_t name = darwin_receive_port(state, 0, 0, 0);
@@ -189,6 +201,74 @@ int darwin_windowserver_rpc(KernelTask *task, uint64_t send_address,
         memcpy(reply + 24, &desc_count, sizeof(desc_count));
         memcpy(reply + 28, &pd, sizeof(pd));
         msg_size = 40;
+    } else if (id == WS_MIG_GET_PORT_A || id == WS_MIG_GET_PORT_B) {
+        // Returns 1 memory-entry port descriptor (e.g. SLSPackagesSessionShmem).
+        uint32_t mp = ws_alloc_shmem_port(task, 262144);
+        if (!mp) return DARWIN_KERN_NO_SPACE;
+        DarwinMachHeader hdr = {
+            .bits = 0x80000000u | (18u << 8),
+            .size = 40,
+            .local_port = local,
+            .id = (int32_t)(id + 100),
+        };
+        uint32_t desc_count = 1;
+        DarwinMachPortDescriptor pd = {
+            .name = mp,
+            .disposition = MACH_PORT_SEND_DISP,
+            .type = 0,
+        };
+        memcpy(reply, &hdr, sizeof(hdr));
+        memcpy(reply + 24, &desc_count, sizeof(desc_count));
+        memcpy(reply + 28, &pd, sizeof(pd));
+        msg_size = 40;
+    } else if (id == WS_MIG_NEW_CONNECTION) {
+        // SLSNewConnection (32000 -> 32100, 64 bytes): 1 conn port + 1 shmem port + NDR + cid.
+        uint32_t p0 = ws_alloc_port(state, DARWIN_PORT_WINDOWSERVER);
+        uint32_t p1 = ws_alloc_shmem_port(task, 262144);
+        if (!p0 || !p1) return DARWIN_KERN_NO_SPACE;
+        DarwinMachHeader hdr = {
+            .bits = 0x80000000u | (18u << 8),
+            .size = 64,
+            .local_port = local,
+            .id = (int32_t)(id + 100),
+        };
+        uint32_t desc_count = 2;
+        DarwinMachPortDescriptor pd0 = {.name = p0, .disposition = MACH_PORT_SEND_DISP, .type = 0};
+        DarwinMachPortDescriptor pd1 = {.name = p1, .disposition = MACH_PORT_SEND_DISP, .type = 0};
+        uint32_t cid = WS_VIRTUAL_CID;
+        memcpy(reply, &hdr, sizeof(hdr));
+        memcpy(reply + 24, &desc_count, sizeof(desc_count));
+        memcpy(reply + 28, &pd0, sizeof(pd0));
+        memcpy(reply + 40, &pd1, sizeof(pd1));
+        put_ndr(reply + 52);
+        memcpy(reply + 60, &cid, sizeof(cid));
+        msg_size = 64;
+    } else if (id == WS_MIG_NEW_WINDOW) {
+        // SLSNewWindowWithOpaqueShapeAndContext (30263 -> 30363, 68 bytes):
+        // 1 window shmem port + NDR + wid + cid + flags(0x00030007, 1, token).
+        uint32_t win_port = ws_alloc_shmem_port(task, 65536);
+        if (!win_port) return DARWIN_KERN_NO_SPACE;
+        uint32_t wid = ws_next_wid++;
+        DarwinMachHeader hdr = {
+            .bits = 0x80000000u | (18u << 8),
+            .size = 68,
+            .local_port = local,
+            .id = (int32_t)(id + 100),
+        };
+        uint32_t desc_count = 1;
+        DarwinMachPortDescriptor pd = {.name = win_port, .disposition = MACH_PORT_SEND_DISP, .type = 0};
+        uint32_t cid = WS_VIRTUAL_CID;
+        uint32_t f0 = 0x00030007u, f1 = 1u, token = 0xdf7d28d9u ^ wid;
+        memcpy(reply, &hdr, sizeof(hdr));
+        memcpy(reply + 24, &desc_count, sizeof(desc_count));
+        memcpy(reply + 28, &pd, sizeof(pd));
+        put_ndr(reply + 40);
+        memcpy(reply + 48, &wid, sizeof(wid));
+        memcpy(reply + 52, &cid, sizeof(cid));
+        memcpy(reply + 56, &f0, sizeof(f0));
+        memcpy(reply + 60, &f1, sizeof(f1));
+        memcpy(reply + 64, &token, sizeof(token));
+        msg_size = 68;
     } else if (id == WS_MIG_SESSION) {
         // Returns 1 port descriptor (session port) + NDR + cid + pad + flag(1).
         uint32_t sess_port = ws_alloc_port(state, DARWIN_PORT_WINDOWSERVER);
@@ -283,6 +363,71 @@ int darwin_windowserver_rpc(KernelTask *task, uint64_t send_address,
         put_ndr(reply + 44);
         memcpy(reply + 52, &ool_size, sizeof(ool_size));
         msg_size = 56;
+    } else if (id == 0x76f8 || id == 0x7d36 || id == 0x7158 || id == 0x75e6 ||
+               id == 0x7675 || id == 0x75a5 || id == 0x7758) {
+        // Complex replies returning an empty OOL buffer (56 bytes, or 64 bytes for 30552).
+        msg_size = (id == 0x7758) ? 64u : 56u;
+        DarwinMachHeader hdr = {
+            .bits = 0x80000000u | (18u << 8),
+            .size = (uint32_t)msg_size,
+            .local_port = local,
+            .id = (int32_t)(id + 100),
+        };
+        uint32_t desc_count = 1;
+        DarwinMachOolDescriptor ool = {.copy = 1, .type = 1};
+        memcpy(reply, &hdr, sizeof(hdr));
+        memcpy(reply + 24, &desc_count, sizeof(desc_count));
+        memcpy(reply + 28, &ool, sizeof(ool));
+        put_ndr(reply + 44);
+    } else if (id == 0x7627) {
+        // 30247 -> 30347 (60 bytes): menu bar height (24.0f) + virtual screen dims.
+        DarwinMachHeader hdr = {
+            .bits = 18u << 8, .size = 60, .local_port = local, .id = (int32_t)(id + 100),
+        };
+        float f0 = 24.0f, f1 = 1080.0f, f2 = 1920.0f;
+        uint32_t u0 = 0, u1 = 1, u2 = 2;
+        memcpy(reply, &hdr, sizeof(hdr));
+        put_ndr(reply + 24);
+        memcpy(reply + 36, &f0, 4);
+        memcpy(reply + 40, &f1, 4);
+        memcpy(reply + 44, &f2, 4);
+        memcpy(reply + 48, &u0, 4);
+        memcpy(reply + 52, &u1, 4);
+        memcpy(reply + 56, &u2, 4);
+        msg_size = 60;
+    } else if (id == 0x76a2) {
+        // 30370 -> 30470 (52 bytes): 16-byte virtual display UUID.
+        DarwinMachHeader hdr = {
+            .bits = 18u << 8, .size = 52, .local_port = local, .id = (int32_t)(id + 100),
+        };
+        static const unsigned char kUuid[16] = {
+            0x56, 0x4d, 0x49, 0x41, 0x00, 0x01, 0x40, 0x00,
+            0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+        };
+        memcpy(reply, &hdr, sizeof(hdr));
+        put_ndr(reply + 24);
+        memcpy(reply + 36, kUuid, 16);
+        msg_size = 52;
+    } else if (id == 0x7640 || id == 0x76a5 || id == 0x75a7 || id == 0x763e ||
+               id == 0x75e0 || id == 0x76e9 || id == 0x7759 || id == 0x776d ||
+               id == 0x7667 || id == 0x7d03) {
+        // 40-byte simple MIG replies (NDR + rc=0 + uint32_t value).
+        DarwinMachHeader hdr = {
+            .bits = 18u << 8, .size = 40, .local_port = local, .id = (int32_t)(id + 100),
+        };
+        uint32_t val = (id == 0x7640 || id == 0x76a5) ? 1u : 0u;
+        memcpy(reply, &hdr, sizeof(hdr));
+        put_ndr(reply + 24);
+        memcpy(reply + 36, &val, 4);
+        msg_size = 40;
+    } else if (id == 0x76ed || id == 0x7d3f) {
+        // 44-byte simple MIG replies.
+        DarwinMachHeader hdr = {
+            .bits = 18u << 8, .size = 44, .local_port = local, .id = (int32_t)(id + 100),
+        };
+        memcpy(reply, &hdr, sizeof(hdr));
+        put_ndr(reply + 24);
+        msg_size = 44;
     } else {
         // Generic MIG status reply (KERN_SUCCESS = 0) so unknown SkyLight queries degrade cleanly.
         DarwinMachHeader hdr = {
@@ -309,21 +454,122 @@ int darwin_carenderserver_rpc(KernelTask *task, uint64_t send_address,
                               uint32_t sent, uint32_t capacity) {
     (void)send_address;
     (void)sent;
+    DarwinAbiState *state = &task->process->darwin;
     const GuestMemory *memory = task->process->memory;
-    unsigned char reply[64];
+    unsigned char reply[160];
     memset(reply, 0, sizeof(reply));
-    DarwinMachHeader hdr = {
-        .bits = 18u << 8,
-        .size = 36,
-        .local_port = local,
-        .id = (int32_t)(id + 100),
-    };
-    memcpy(reply, &hdr, sizeof(hdr));
-    put_ndr(reply + 24);
+    size_t msg_size = 0;
+
+    if (id == CA_MIG_REGISTER_CLIENT) {
+        // _XRegisterClientV2 (40202 -> 40302, 120 bytes):
+        // 2 port descriptors (client port + shmem port) + NDR + client_id + flags + 0 + uuid_len(37) + UUID.
+        uint32_t p0 = ws_alloc_port(state, DARWIN_PORT_CARENDERSERVER);
+        uint32_t p1 = ws_alloc_shmem_port(task, 65536);
+        if (!p0 || !p1) return DARWIN_KERN_NO_SPACE;
+        DarwinMachHeader hdr = {
+            .bits = 0x80000000u | (18u << 8),
+            .size = 120,
+            .local_port = local,
+            .id = (int32_t)(id + 100),
+        };
+        uint32_t desc_count = 2;
+        DarwinMachPortDescriptor pd0 = {.name = p0, .disposition = MACH_PORT_SEND_DISP, .type = 0};
+        DarwinMachPortDescriptor pd1 = {.name = p1, .disposition = MACH_PORT_SEND_DISP, .type = 0};
+        uint32_t client_id = 0x20ec1d97u;
+        uint32_t flags = 0x019du;
+        uint32_t zero = 0;
+        uint32_t uuid_len = 37;
+        static const char kUuid[37] = "564D4941-0001-4000-8000-000000000001";
+        memcpy(reply, &hdr, sizeof(hdr));
+        memcpy(reply + 24, &desc_count, sizeof(desc_count));
+        memcpy(reply + 28, &pd0, sizeof(pd0));
+        memcpy(reply + 40, &pd1, sizeof(pd1));
+        put_ndr(reply + 52);
+        memcpy(reply + 60, &client_id, 4);
+        memcpy(reply + 64, &flags, 4);
+        memcpy(reply + 68, &zero, 4);
+        memcpy(reply + 72, &uuid_len, 4);
+        memcpy(reply + 76, kUuid, sizeof(kUuid));
+        msg_size = 120;
+    } else if (id == CA_MIG_CREATE_CONTEXT) {
+        // _XCreateContext (40208 -> 40308, 56 bytes): 1 context port + NDR + context_id + flags.
+        uint32_t ctx_port = ws_alloc_port(state, DARWIN_PORT_CARENDERSERVER);
+        if (!ctx_port) return DARWIN_KERN_NO_SPACE;
+        uint32_t ctx_id = ca_next_ctx_id++;
+        uint32_t flags = 0x019du;
+        DarwinMachHeader hdr = {
+            .bits = 0x80000000u | (18u << 8),
+            .size = 56,
+            .local_port = local,
+            .id = (int32_t)(id + 100),
+        };
+        uint32_t desc_count = 1;
+        DarwinMachPortDescriptor pd = {.name = ctx_port, .disposition = MACH_PORT_SEND_DISP, .type = 0};
+        memcpy(reply, &hdr, sizeof(hdr));
+        memcpy(reply + 24, &desc_count, sizeof(desc_count));
+        memcpy(reply + 28, &pd, sizeof(pd));
+        put_ndr(reply + 40);
+        memcpy(reply + 48, &ctx_id, 4);
+        memcpy(reply + 52, &flags, 4);
+        msg_size = 56;
+    } else if (id == CA_MIG_GET_CLIENT_INFO) {
+        // 40209 -> 40309 (112 bytes): 4 descriptors (2 empty OOL + 2 ports) + NDR + counts.
+        uint32_t p0 = ws_alloc_port(state, DARWIN_PORT_CARENDERSERVER);
+        if (!p0) return DARWIN_KERN_NO_SPACE;
+        DarwinMachHeader hdr = {
+            .bits = 0x80000000u | (18u << 8),
+            .size = 112,
+            .local_port = local,
+            .id = (int32_t)(id + 100),
+        };
+        uint32_t desc_count = 4;
+        DarwinMachOolDescriptor ool = {.copy = 1, .type = 1};
+        DarwinMachPortDescriptor pd0 = {.name = p0, .disposition = MACH_PORT_SEND_DISP, .type = 0};
+        DarwinMachPortDescriptor pd1 = {.name = 0, .disposition = MACH_PORT_SEND_DISP, .type = 0};
+        memcpy(reply, &hdr, sizeof(hdr));
+        memcpy(reply + 24, &desc_count, 4);
+        memcpy(reply + 28, &ool, sizeof(ool));
+        memcpy(reply + 44, &ool, sizeof(ool));
+        memcpy(reply + 60, &pd0, sizeof(pd0));
+        memcpy(reply + 72, &pd1, sizeof(pd1));
+        put_ndr(reply + 84);
+        msg_size = 112;
+    } else if (id == CA_MIG_QUERY_LIMITS_A) {
+        DarwinMachHeader hdr = {
+            .bits = 18u << 8, .size = 40, .local_port = local, .id = (int32_t)(id + 100),
+        };
+        uint32_t v = 16;
+        memcpy(reply, &hdr, sizeof(hdr));
+        put_ndr(reply + 24);
+        memcpy(reply + 36, &v, 4);
+        msg_size = 40;
+    } else if (id == CA_MIG_QUERY_LIMITS_B) {
+        DarwinMachHeader hdr = {
+            .bits = 18u << 8, .size = 48, .local_port = local, .id = (int32_t)(id + 100),
+        };
+        uint32_t v0 = 0x4000, v1 = 0x4000, v2 = 0x8000;
+        memcpy(reply, &hdr, sizeof(hdr));
+        put_ndr(reply + 24);
+        memcpy(reply + 36, &v0, 4);
+        memcpy(reply + 40, &v1, 4);
+        memcpy(reply + 44, &v2, 4);
+        msg_size = 48;
+    } else {
+        DarwinMachHeader hdr = {
+            .bits = 18u << 8,
+            .size = 36,
+            .local_port = local,
+            .id = (int32_t)(id + 100),
+        };
+        memcpy(reply, &hdr, sizeof(hdr));
+        put_ndr(reply + 24);
+        msg_size = 36;
+    }
+
     uint32_t trailer[2] = {0, 8};
-    memcpy(reply + 36, trailer, sizeof(trailer));
-    if (capacity < 44) return 0x10004004;
-    return guest_copy_out(memory, receive_address, reply, 44)
+    memcpy(reply + msg_size, trailer, sizeof(trailer));
+    if (capacity < msg_size + sizeof(trailer)) return 0x10004004;
+    return guest_copy_out(memory, receive_address, reply, msg_size + sizeof(trailer))
                ? DARWIN_KERN_INVALID_ADDRESS
                : DARWIN_KERN_SUCCESS;
 }
