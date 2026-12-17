@@ -489,6 +489,12 @@ expect_line shadow-fault-trace stderr 'vmia-x86-shadow: guest fault tid=[0-9][0-
 # threads, fork, exec, signals and faults included, with no translator.
 expect shadow-interp-smoke 0 timeout 120 $run --debug interp --cpu x86-64-v2 -e SMOKE_ENV=yes --root / "$out/smoke"
 expect_line shadow-interp-smoke stdout PASSED
+# A kick that comes before a thread has its registers, between its attach to the engine and its
+# start (worker/linux_x86_64.c, run_on_dispatch_stack): --debug attach-kick sends one to every
+# thread, and each goes on, its safe point answering it. The engine once took the state for one in
+# translated code and ended the worker with SIGSEGV (refactor/05-engine.md, "附着之后的踢").
+expect shadow-attach-kick-smoke 0 $run --debug attach-kick -e SMOKE_ENV=yes --root / "$out/smoke"
+expect_line shadow-attach-kick-smoke stdout PASSED
 # The x87 (x87.c): natively, as the shadow engine runs it (natively too), and through the IR's
 # helpers (arch/x86_64/x87.h): arithmetic, the transcendental functions, #MF and its frame.
 expect x87-host 0 "$out/x87"
@@ -2031,6 +2037,13 @@ for program in snapshot snapshot_dynamic; do
         failed="$failed $test_name-continued"
     fi
 done
+# The same, kicked between its attach to the engine and the restore of its registers, as a busy host
+# now and then delivers the SIGWINCH a restored terminal sends (vmia restore of the browser page's
+# Save, check H): it once ended the worker with SIGSEGV before the guest ran.
+test_name=shadow-snapshot-counter-attach-kick
+expect "$test_name" 0 $restore --debug attach-kick --root / "$out/shadow-snapshot-counter.snap"
+expect_line "$test_name" stdout 'count 59'
+expect_line "$test_name" stdout done
 # One instance has one monotonic clock, which the restore sets (core/task/clock.h): a process that
 # joins the restored instance by itself (`vmia exec`, which a worker of the zygote's runs) and a
 # program the restored process starts with posix_spawn (also a worker of the zygote's, forked before

@@ -357,6 +357,7 @@ static struct {
     char cpu_features[1024];
     PosixControlName control_name; // --name, until the broker has it (take_name)
     int test_hooks;        // --debug test-hooks: the test-only operation (HostTask.test_handle) answers
+    int attach_kick;       // --debug attach-kick: each guest thread is kicked once attached (run_on_dispatch_stack)
     // The host's controlling terminal as the table knows it (kernel_terminal_inherit), whose
     // signals reach only its guest foreground group (linux_signals_catch); 0 when the guest does not have it.
     uint32_t host_terminal;
@@ -1552,6 +1553,10 @@ static __attribute__((noinline)) _Noreturn void run_on_dispatch_stack(WorkerThre
     thread->guest.task = &thread->task;
     int error = worker.engine->attach(&thread->guest, worker_process(thread->task.process)->engine,
                                       dispatch + sizeof(dispatch));
+    // A kick can come from here on, before the thread has its registers (restore, start below):
+    // another thread's signal for it, or a restored terminal's SIGWINCH (kernel_pty_console_attached).
+    // --debug attach-kick sends one here, where a busy host delivers one now and then.
+    if (!error && worker.attach_kick) linux_thread_kick(&thread->guest);
     if (!error && thread->restored) {
         error = worker.engine->restore(&thread->guest, thread->restored, thread->restored_size);
         uint64_t bases[2] = {thread->guest.guest_fs, thread->restored_gs};
@@ -3322,6 +3327,7 @@ const DebugOptionInfo linux_worker_debug_options[] = {
     {"aarch64-4k", NULL, "use 4 KiB guest pages for AArch64 Linux binaries"},
 #endif
     {"test-hooks", NULL, "for tests: the guest may ask for a descriptor's host handle"},
+    {"attach-kick", NULL, "for tests: kick each guest thread once it is attached to the engine, before it has its registers"},
     {"wasm-snap-out", "PATH", "write a VMIAWASM v3 snapshot of a native wasm32 guest to PATH"},
     {"wasm-snap-after", "N", "capture native wasm32 snapshot after N stdout writes"},
     {"wasm-interp", NULL, "force interpreter for native wasm32 guests (disable JIT)"},
@@ -3550,6 +3556,7 @@ int instance_run(const RunSpec *spec) {
     // The instance's first process publishes its ports, before any fork.
     publish_ports(&spec->publish);
     worker.test_hooks = debug_option("test-hooks") != NULL;
+    worker.attach_kick = debug_option("attach-kick") != NULL;
 
     // Setting up the process takes no lock: no other thread runs yet, and without a current task
     // (kernel_current) the block hooks have nothing to let go of.
