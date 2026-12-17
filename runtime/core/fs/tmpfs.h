@@ -89,6 +89,7 @@ typedef struct {
     uint32_t generation;     // moves when the record is freed: a directory handle of the old node is stale
     uint32_t first, last;    // a directory's entries, in the order of their cookies
     uint32_t entry_count;    // number of linked entries in this directory
+    uint32_t dir_version;    // bumped on entry_append/entry_remove to validate getdents64 cursors
     uint32_t entry;          // a directory's entry, or a memfd's detached label
     uint32_t subdirectories;
     uint32_t next_free;      // free list, or the list of memfds held only by a mapping
@@ -146,6 +147,9 @@ typedef struct {
 
 typedef struct {
     int64_t offset;
+    int64_t dir_cursor_offset; // offset when dir_cursor was saved
+    uint32_t dir_cursor;       // cached entry index for getdents64 (UINT32_MAX = EOF, 0 = none)
+    uint32_t dir_version;      // node->dir_version when dir_cursor was saved
     unsigned flags;
 } KernelTmpFileState;
 

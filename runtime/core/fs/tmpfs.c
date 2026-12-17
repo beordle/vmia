@@ -836,6 +836,7 @@ static void entry_append(KernelTmpFs *fs, uint32_t index) {
     else dir->first = index;
     dir->last = index;
     ++dir->entry_count;
+    ++dir->dir_version;
     uint32_t h = entry_name_hash(entry->dir, entry->name);
     uint32_t bucket = h & (KERNEL_TMPFS_HASH_BUCKETS - 1u);
     entry->name_hash = h;
@@ -855,6 +856,7 @@ static void entry_remove(KernelTmpFs *fs, uint32_t index) {
     entry->prev = 0;
     entry->next = 0;
     if (dir->entry_count) --dir->entry_count;
+    ++dir->dir_version;
     uint32_t bucket = entry->name_hash & (KERNEL_TMPFS_HASH_BUCKETS - 1u);
     uint32_t *link = &fs->store->entry_hash[bucket];
     while (*link) {
@@ -1334,13 +1336,30 @@ static int64_t file_getdents(void *object, void *buffer, size_t capacity) {
                                  KERNEL_DT_DIR, "..");
         if (record) written += record, state->offset = 2;
     }
-    for (uint32_t at = node->first; record && at; at = entry_at(fs, at)->next) {
+    uint32_t at = node->first;
+    if (state->offset >= 2 && state->dir_cursor &&
+        state->dir_version == node->dir_version &&
+        state->dir_cursor_offset == state->offset) {
+        at = state->dir_cursor == UINT32_MAX ? 0 : state->dir_cursor;
+    }
+    while (record && at) {
         const Entry *entry = entry_at(fs, at);
-        if (entry->cookie < state->offset) continue;
+        if (entry->cookie < state->offset) {
+            at = entry->next;
+            continue;
+        }
         const Node *named = node_at(fs, entry->node);
         record = kernel_dirent64((uint8_t *)buffer + written, capacity - written, named->ino, entry->cookie + 1,
                                  kernel_dirent_type(named->mode), entry->name);
-        if (record) written += record, state->offset = entry->cookie + 1;
+        if (!record) break;
+        written += record;
+        state->offset = entry->cookie + 1;
+        at = entry->next;
+    }
+    if (state->offset >= 2) {
+        state->dir_cursor = at ? at : UINT32_MAX;
+        state->dir_version = node->dir_version;
+        state->dir_cursor_offset = state->offset;
     }
     touch_atime(node);
     unlock(fs);
