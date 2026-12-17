@@ -177,9 +177,13 @@ static void free_shared_watch_index(KernelSharedEvents *events, uint32_t index) 
     shared_watch_hash_unlink(events, index);
     if (watch->target_kind == KERNEL_EPOLL_HOST) {
         KernelHostReady *ready = &events->host_ready[watch->target.index];
-        if (ready->generation == watch->target.generation && ready->watchers && !--ready->watchers) {
-            ready->mask = 0;
-            ready->sampled = ++events->host_poll_epoch;
+        uint32_t w = atomic_load_explicit(&ready->watchers, memory_order_relaxed);
+        if (ready->generation == watch->target.generation && w) {
+            atomic_store_explicit(&ready->watchers, w - 1u, memory_order_release);
+            if (w == 1u) {
+                ready->mask = 0;
+                ready->sampled = ++events->host_poll_epoch;
+            }
         }
     }
     if (watch->epoll_slot) {
@@ -244,16 +248,27 @@ void kernel_shared_epoll_reap(Instance *instance) {
 }
 
 void kernel_shared_epoll_host_closed(Instance *instance, KernelObjectId target) {
-    if (!instance || !instance->events || kernel_object_live(instance->objects, target)) return;
+    if (!instance || !instance->events || !kernel_object_valid(target) ||
+        kernel_object_live(instance->objects, target))
+        return;
     KernelSharedEvents *events = instance->events;
+    if (!atomic_load_explicit(&events->host_ready[target.index].watchers, memory_order_acquire)) return;
+    int removed = 0;
     events_lock(instance);
-    int watched = events->host_ready[target.index].generation == target.generation &&
-                  events->host_ready[target.index].watchers;
-    events_unlock(instance);
-    if (watched) {
-        kernel_shared_epoll_reap(instance);
-        kernel_wake_notify(instance->wake, &events->changed, GUEST_EVENT_IN);
+    KernelHostReady *ready = &events->host_ready[target.index];
+    if (ready->generation == target.generation &&
+        atomic_load_explicit(&ready->watchers, memory_order_relaxed)) {
+        KernelEpollTargetSource *src = &events->host_sources[target.index];
+        if (src->generation == target.generation) {
+            uint32_t head;
+            while ((head = atomic_load_explicit(&src->watchers.head, memory_order_relaxed)) != 0) {
+                free_shared_watch_index(events, head);
+                removed = 1;
+            }
+        }
     }
+    events_unlock(instance);
+    if (removed) kernel_wake_notify(instance->wake, &events->changed, GUEST_EVENT_IN);
 }
 
 static KernelEvent *event_new(Instance *instance, unsigned kind, unsigned flags) {
@@ -1562,9 +1577,9 @@ static int shared_epoll_ctl(KernelEvent *ep, int op, int fd, GuestFdResource res
             if (kind == KERNEL_EPOLL_HOST && op == GUEST_EVENT_ADD) {
                 KernelHostReady *ready = &events->host_ready[target.index];
                 if (events->host_ready_used <= target.index) events->host_ready_used = target.index + 1u;
-                if (ready->generation != target.generation)
-                    *ready = (KernelHostReady){.generation = target.generation};
-                ++ready->watchers;
+                if (ready->generation != target.generation) kernel_host_ready_reset(ready, target.generation);
+                uint32_t w = atomic_load_explicit(&ready->watchers, memory_order_relaxed);
+                atomic_store_explicit(&ready->watchers, w + 1u, memory_order_release);
             }
         }
     }

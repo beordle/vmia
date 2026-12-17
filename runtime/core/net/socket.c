@@ -220,7 +220,7 @@ static void close_socket_description(GuestFdResource resource, int explicit_clos
             time_wait = kernel_inet_local_close(instance->unix_sockets, lo);
         if (time_wait) loopback_time_wait(socket, &names);
         else loopback_release(socket, &names);
-        if (instance && socket->type == LINUX_DGRAM) kernel_udp_reap(instance);
+        if (instance && socket->state) kernel_socket_state_reap_one(instance, socket->description);
     }
     free(socket);
 }
@@ -1417,6 +1417,7 @@ static int kernel_dial(const GuestSockets *sockets, SocketObject *socket, unsign
     }
     kernel_wake_unwatch(instance->wake, &watch);
     kernel_object_put(instance->objects, id); // the broker lets its connection go with it
+    kernel_socket_state_reap_one(instance, id);
     if (instance->reap_sockets) instance->reap_sockets(instance);
     return error == -LINUX_ENOSYS ? CONNECT_IN_PROCESS : error;
 }
