@@ -259,6 +259,12 @@ static WorkerThread *task_thread(KernelTask *task) {
 
 struct WorkerVfork;
 
+typedef struct LinuxSnapshotMapping {
+    struct LinuxSnapshotMapping *next;
+    KernelObjectId object;
+    char path[];
+} LinuxSnapshotMapping;
+
 // One guest process the worker runs, and what is its own: its kernel process, its memory, its
 // descriptors and file state, its threads, its part in the host's signals. Everything else of the
 // worker (`worker`, below) is the instance's, which all of its guest processes share. A worker
@@ -313,6 +319,7 @@ typedef struct WorkerProcess {
     // thread's exit call gave it, unless an end with a status was asked for (kernel_process_ending).
     int ended;
     int exit_code;
+    LinuxSnapshotMapping *snapshot_mappings; // read-only shared host file mappings by object id
 } WorkerProcess;
 
 // The guest process whose memory `process` runs in: its own, or a vfork child's parent's, which the
@@ -358,6 +365,7 @@ static struct {
     PosixControlName control_name; // --name, until the broker has it (take_name)
     int test_hooks;        // --debug test-hooks: the test-only operation (HostTask.test_handle) answers
     int attach_kick;       // --debug attach-kick: each guest thread is kicked once attached (run_on_dispatch_stack)
+    WorkerProcess *restoring_process; // active target during kernel_snapshot_restore for mapped_file_handle
     // The host's controlling terminal as the table knows it (kernel_terminal_inherit), whose
     // signals reach only its guest foreground group (linux_signals_catch); 0 when the guest does not have it.
     uint32_t host_terminal;
@@ -484,6 +492,37 @@ static void mapped_code(WorkerProcess *self, const GuestFdResource *host, uint64
 #endif
 }
 
+static void free_snapshot_mappings(WorkerProcess *self) {
+    while (self->snapshot_mappings) {
+        LinuxSnapshotMapping *next = self->snapshot_mappings->next;
+        free(self->snapshot_mappings);
+        self->snapshot_mappings = next;
+    }
+}
+
+static void remember_snapshot_mapping(WorkerProcess *self, const GuestFdResource *file, KernelObjectId object) {
+    if (!self || !kernel_object_valid(object) || !self->space.memory.objects) return;
+    LinuxSnapshotMapping **entry = &self->snapshot_mappings;
+    while (*entry) {
+        LinuxSnapshotMapping *mapping = *entry;
+        if (kernel_object_same(mapping->object, object)) return;
+        if (!kernel_object_live(self->space.memory.objects, mapping->object)) {
+            *entry = mapping->next;
+            free(mapping);
+        } else {
+            entry = &mapping->next;
+        }
+    }
+    char path[KERNEL_PATH_MAX];
+    if (kernel_files_describe_file(&self->kernel_files, file, path, sizeof(path))) return;
+    size_t length = strlen(path) + 1;
+    LinuxSnapshotMapping *mapping = malloc(sizeof(*mapping) + length);
+    if (!mapping) return;
+    *mapping = (LinuxSnapshotMapping){.next = self->snapshot_mappings, .object = object};
+    memcpy(mapping->path, path, length);
+    self->snapshot_mappings = mapping;
+}
+
 // mmap of open file `file` (args[4], its descriptor, unused here).
 static int64_t map_open_file(WorkerProcess *self, const GuestFdResource *file, const uint64_t given[6],
                              GuestMapping mapping) {
@@ -526,11 +565,20 @@ static int64_t map_open_file(WorkerProcess *self, const GuestFdResource *file, c
         source.host_file = handle;
         source.object = kernel_object_tmpfs_key(identity);
     } else if (source.host_file >= 0 && shared && host->ops->stat && !host->ops->stat(host->metadata, &status)) {
+        int acc = fcntl((int)source.host_file, F_GETFL);
+        if (acc >= 0 && (acc & O_ACCMODE) == O_RDONLY) {
+            if (args[2] & PROT_WRITE) return -LINUX_EACCES;
+            source.shared_no_write = 1;
+        } else {
+            source.writable = 1;
+        }
         source.object = kernel_object_host_file_key(&status);
     }
     if (source.host_file < 0) return -LINUX_ENODEV;
     int64_t address = mm_map_backing(&call, args, &source);
     if (address >= 0 && !shared && host_backed) mapped_code(self, host, (uint64_t)address, args);
+    if (address >= 0 && shared && host_backed && source.shared_no_write && self->space.memory.objects)
+        remember_snapshot_mapping(self, file, kernel_object_lookup(self->space.memory.objects, &source.object));
     return address;
 }
 
@@ -1297,6 +1345,7 @@ static void process_release(void *context, KernelInprocessChild *child) {
     if (self->engine) worker.engine->close(self->engine);
     linux_memory_destroy(&self->space);
     linux_program_release(&self->current_program);
+    free_snapshot_mappings(self);
     free(self); // no signalfd names it now (kernel_signalfd_process_end)
 }
 
@@ -2528,6 +2577,38 @@ static int linux_restore_devices(WorkerProcess *self, KernelSnapshotRestore *res
     return err;
 }
 
+static int linux_mapped_file(void *host, const GuestRegion *region, char *path, size_t cap, KernelStat *status) {
+    WorkerProcess *self = host;
+    if (!(region->permissions & GUEST_SHARED_NO_WRITE) || (region->permissions & GUEST_WRITE)) return -LINUX_ENOTSUP;
+    const LinuxSnapshotMapping *mapping = self->snapshot_mappings;
+    while (mapping && !kernel_object_same(mapping->object, region->object)) mapping = mapping->next;
+    if (!mapping) return -LINUX_ENOTSUP;
+    size_t length = strlen(mapping->path) + 1;
+    if (length > cap) return -LINUX_ENAMETOOLONG;
+    GuestFileDescription *description;
+    int error = kernel_files_open(&self->kernel_files, mapping->path, KOPEN_RDONLY | KOPEN_NONBLOCK, &description);
+    if (error) return error;
+    const GuestFdResource *file = guest_file_resource(description);
+    KernelObjectKey key;
+    error = self->space.memory.objects ? kernel_object_key(self->space.memory.objects, region->object, &key)
+                                       : -LINUX_ENOTSUP;
+    if (!error) error = file->ops->stat ? file->ops->stat(file->metadata, status) : -LINUX_ENOTSUP;
+    guest_file_release(description);
+    if (error) return error;
+    if (key.kind != KERNEL_OBJECT_HOST_FILE || key.key[0] != status->dev || key.key[1] != status->ino)
+        return -LINUX_ESTALE;
+    memcpy(path, mapping->path, length);
+    return 0;
+}
+
+static int64_t linux_mapped_file_handle(const GuestFdResource *file, KernelObjectId object) {
+    const GuestFdResource *host = guest_resource_host_file(file);
+    int fd = host_file_fd(host);
+    if (fd < 0) return -LINUX_ENODEV;
+    remember_snapshot_mapping(worker.restoring_process, file, object);
+    return fd;
+}
+
 static int linux_capture_process(LinuxSessionSaveCtx *ctx, unsigned index, SnapshotMemberRole role,
                                  int (*emit)(void *, const void *, size_t), void *context,
                                  char *err_msg, size_t err_cap) {
@@ -2539,7 +2620,7 @@ static int linux_capture_process(LinuxSessionSaveCtx *ctx, unsigned index, Snaps
         .brk_start = self->space.brk_start, .brk = self->space.brk, .cpu = &worker.cpu,
         .isa = &guest_isa, .same_cpu_only = ctx->same_cpu,
         .proc = &worker.mounts.vfs.proc, .untouched = untouched_pages, .host = self,
-        .thread_state = thread_state, .session_member = role,
+        .thread_state = thread_state, .mapped_file = linux_mapped_file, .session_member = role,
         .description_key = role == SNAPSHOT_STANDALONE ? NULL : linux_description_key,
         .extra_save = (role != SNAPSHOT_SESSION_PEER && worker.gui) ? linux_extra_save_cb : NULL,
         .compress_blocks = 1};
@@ -2589,6 +2670,7 @@ static const char *linux_peer_prepare(void *opaque, KernelSnapshotSave *save, Mm
     save->untouched = untouched_pages;
     save->host = self;
     save->thread_state = thread_state;
+    save->mapped_file = linux_mapped_file;
     save->description_key = linux_description_key;
     save->compress_blocks = 1;
     return NULL;
@@ -3000,8 +3082,10 @@ static void restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineC
         .host_kinds = host_file_snapshot_kinds,
         .host_kind_count = sizeof(host_file_snapshot_kinds) / sizeof(host_file_snapshot_kinds[0]),
         .remap = remap, .thread = restore_thread, .host = self,
+        .mapped_file_handle = linux_mapped_file_handle,
         .extra_section = linux_extra_section_cb,
         .open_base_source = snapshot_http_open_base_source};
+    worker.restoring_process = self;
     int error = 0;
 
     if (is_session == 1 && sess_src->session.members > 1) {
@@ -3131,6 +3215,7 @@ static void restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineC
                                      "cannot start lazy snapshot pager");
     if (!error && !self->restoring.count) error = kernel_snapshot_fail(restore.message, sizeof(restore.message), -LINUX_EINVAL,
                                                                  "the snapshot has no thread");
+    worker.restoring_process = NULL;
     if (!error) error = linux_restore_devices(self, &restore);
     if (!error && self->restoring.count && worker.spec && worker.spec->standby)
         error = handoff_exchange("READY\n", 6, 'G');

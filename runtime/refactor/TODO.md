@@ -20,8 +20,6 @@
 
 - **WebAssembly 内存冷块换出**（本机；34-wasm.md 4.0 节）：块池满时把冷块换出到 OPFS 或 IndexedDB，`slot` 置 0，访问时读回（私有文件 `MADV_DONTNEED` 重载与 `imagefs`/`tmpfs` 共享文件映射已在 `host/nommu/map_file.c` 为 WASM 和 ESP32 统一补齐）。
 
-- 宿主文件的只读共享映射进快照：glibc 程序（`/bin/sh` 为 dash 时）把 `gconv-modules.cache` 以 `MAP_SHARED`、`PROT_READ` 映射，于是 `--root /` 下这类进程一概不能拍快照（"a shared file mapping at 0x...: only shared mappings of tmpfs files are saved"）。文件只读打开时映射永远不会可写，可以像 CRIU 那样按"路径 + 偏移 + 文件身份"保存，恢复时重新共享映射，文件变了则拒绝恢复。设计放进 11-snapshot.md"内存"，测试是检查 L 的 `snapshot-shared-file` 的只读变体。
-
 ## 3. 要查的
 
 - **Wine 下 `wine_share` 的四个失败**（有 Wine 环境即可）。`patch`、`rejoin` 及其 `-unshared` 报 `"the thread never ran the patched code"`（`runtime/tools/wine_share.sh` 与 `tests/linux/share.c`）。
