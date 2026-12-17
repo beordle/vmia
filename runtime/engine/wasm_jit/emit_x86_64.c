@@ -620,15 +620,20 @@ static int xcompile_function(const WasmJitModule *mod, uint32_t def_idx, X64Buf 
         if (cnt > 65536 || extra > 65536 - cnt) return -1;
         extra += cnt;
     }
+    if (ftype->param_count > 65536) return -1; // with extra's bound, nlocals cannot wrap
     uint32_t nlocals = ftype->param_count + extra;
-    uint8_t *local_types = (uint8_t *)calloc(nlocals ? nlocals : 1u, 1);
-    uint32_t *local_slots = (uint32_t *)calloc(nlocals ? nlocals : 1u, sizeof(uint32_t));
+    uint8_t *local_types = (uint8_t *)calloc((size_t)nlocals + 1u, 1); // one more: never a zero-size allocation
+    uint32_t *local_slots = (uint32_t *)calloc((size_t)nlocals + 1u, sizeof(uint32_t));
     if (!local_types || !local_slots) { free(local_types); free(local_slots); return -1; }
     for (uint32_t p = 0; p < ftype->param_count; ++p) local_types[p] = ftype->params[p];
     uint32_t li = ftype->param_count;
     for (uint32_t g = 0; g < decl_groups; ++g) {
-        uint32_t cnt; uint8_t vt;
-        (void)xbc_u32(&r, &cnt); (void)xbc_u8(&r, &vt);
+        uint32_t cnt = 0; uint8_t vt = 0;
+        // The same declarations the scan above read and bounded: checked again so that this pass
+        // never writes past the locals it counted, whatever it is given.
+        if (xbc_u32(&r, &cnt) != 0 || xbc_u8(&r, &vt) != 0 || cnt > nlocals - li) {
+            free(local_types); free(local_slots); return -1;
+        }
         for (uint32_t k = 0; k < cnt; ++k) local_types[li++] = vt;
     }
     uint32_t total_local_slots = 0;
