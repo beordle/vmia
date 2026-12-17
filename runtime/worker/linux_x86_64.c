@@ -2930,6 +2930,7 @@ static void restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineC
             _exit(EXIT_WORKER_FAILURE);
         }
         if ((size_t)status.st_size >= 8 && wasm32_is_snapshot_magic((const uint8_t *)data, (size_t)status.st_size)) {
+            install_standard_streams(self);
             if (kernel_process_start(&self->main_thread.task, getpid(), gettid(), NULL))
                 fail("cannot enter the process table");
             start_control(self);

@@ -20,7 +20,7 @@ cleanup() {
         printf 'wasm32_cli_parity: FAILED at step=%s rc=%d\n' "$step" "$rc" >&2
         for f in part1.err part1.out part2.err part2.out live_resumed.err; do
             if [ -s "$out/$f" ]; then
-                printf '--- %s ---\n' "$f" >&2
+                printf -- '--- %s ---\n' "$f" >&2
                 cat "$out/$f" >&2
             fi
         done
