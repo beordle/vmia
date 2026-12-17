@@ -457,14 +457,21 @@ uint32_t kernel_darwin_surface_lookup(KernelTask *task, const DarwinHost *darwin
 static uint32_t reclaim(KernelTask *task, const DarwinSurface *surface) {
     const GuestMemory *memory = task->process->memory;
     const uint64_t end = surface->mapping + surface->length;
-    for (size_t i = 0; i < memory->region_count;) {
-        const GuestRegion *region = guest_region_at(memory, i++);
-        uint64_t start = region->start.value;
-        if (start < surface->mapping || start >= end || region->offset != memory->page_size + start - surface->mapping ||
-            !kernel_object_same(region->object, surface->object)) continue;
-        uint64_t size = region->size < end - start ? region->size : end - start;
-        if (unmap_surface_range(task, start, size)) return DARWIN_IO_RETURN_VM_ERROR;
-        i = 0; // The MM may have compacted or reallocated the region list.
+    uint64_t cursor = surface->mapping;
+    GuestRegion region;
+    while (cursor < end && mm_region_at_or_after(memory, cursor, &region)) {
+        uint64_t start = region.start.value;
+        if (start >= end) break;
+        if (start >= surface->mapping && region.offset == memory->page_size + start - surface->mapping &&
+            kernel_object_same(region.object, surface->object)) {
+            uint64_t size = region.size < end - start ? region.size : end - start;
+            if (unmap_surface_range(task, start, size)) return DARWIN_IO_RETURN_VM_ERROR;
+            cursor = start + size;
+        } else {
+            uint64_t next = start + region.size;
+            if (next <= cursor) break;
+            cursor = next;
+        }
     }
     return 0;
 }

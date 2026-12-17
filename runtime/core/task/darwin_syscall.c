@@ -15031,24 +15031,45 @@ static void darwin_kevent_detach(KernelTask *task, int fd, const uint64_t *guard
     DarwinAbiState *state = &process->darwin;
     GuestFdTable *files = kernel_process_fds(process);
     if (!files || !state->abi_lock_ready) return;
+    // Fast-exit without taking the global Darwin ABI lock for the 99% of fds never involved in kqueue.
+    const GuestFileDescription *probe = guest_fd_file(files, fd);
+    unsigned obs = guest_file_observer_flags(probe);
+    if (!obs) return;
     const GuestFdEventOps *events = process->host ? process->host->events : NULL;
     kernel_darwin_abi_lock(process);
     const GuestFileDescription *file = guest_fd_file(files, fd);
     unsigned flags = guest_file_guard_flags(file);
     if (file && (guard ? flags && guest_file_guard(file) == *guard : !(flags & GUEST_FD_GUARD_CLOSE))) {
         int cleared = 0;
-        for (size_t s = 0; s < state->kevent_high; ++s) {
-            if (!state->kevents[s].active) continue;
-            int kq = state->kevents[s].kq;
-            int filter = state->kevents[s].filter;
-            if (kq == fd) {
-                kevent_remove(process, s);
-                cleared = 1;
-            } else if ((filter == DARWIN_EVFILT_READ || filter == DARWIN_EVFILT_WRITE || filter == DARWIN_EVFILT_SOCK) &&
-                       state->kevents[s].ident == (uint64_t)fd) {
-                if (events && events->control)
-                    (void)events->control(files, kq, GUEST_EVENT_DEL, fd, (GuestFdEvent){0});
-                kevent_deactivate(state, s);
+        if (obs & GUEST_FILE_OBSERVER_OWNER) {
+            for (size_t s = 0; s < state->kevent_high; ++s) {
+                if (!state->kevents[s].active) continue;
+                int kq = state->kevents[s].kq;
+                int filter = state->kevents[s].filter;
+                if (kq == fd) {
+                    kevent_remove(process, s);
+                    cleared = 1;
+                } else if ((filter == DARWIN_EVFILT_READ || filter == DARWIN_EVFILT_WRITE || filter == DARWIN_EVFILT_SOCK) &&
+                           state->kevents[s].ident == (uint64_t)fd) {
+                    if (events && events->control)
+                        (void)events->control(files, kq, GUEST_EVENT_DEL, fd, (GuestFdEvent){0});
+                    kevent_deactivate(state, s);
+                }
+            }
+        } else {
+            // Watched target fd (not a kqueue fd): O(1) lookup via kevent_ident_head hash chain.
+            uint64_t fd_ident = (uint64_t)(uint32_t)fd;
+            uint16_t cur = state->kevent_ident_head[kevent_ident_bucket(fd_ident)];
+            while (cur) {
+                size_t s = (size_t)(cur - 1);
+                cur = state->kevents[s].ident_next;
+                if (!state->kevents[s].active || state->kevents[s].ident != fd_ident) continue;
+                int filter = state->kevents[s].filter;
+                if (filter == DARWIN_EVFILT_READ || filter == DARWIN_EVFILT_WRITE || filter == DARWIN_EVFILT_SOCK) {
+                    if (events && events->control)
+                        (void)events->control(files, state->kevents[s].kq, GUEST_EVENT_DEL, fd, (GuestFdEvent){0});
+                    kevent_deactivate(state, s);
+                }
             }
         }
         if (cleared) darwin_kevent_wake_process(process, fd);
@@ -15275,6 +15296,8 @@ static int64_t darwin_kevent(KernelTask *task, const DarwinHost *darwin, const u
                         state->kevents[slot].filter = ev.filter;
                         state->kevents[slot].ident = ev.ident;
                         kevent_mark_active(state, slot);
+                        guest_file_mark_observer(guest_fd_file(files, kq), GUEST_FILE_OBSERVER_OWNER);
+                        guest_file_mark_observer(guest_fd_file(files, (int)ev.ident), GUEST_FILE_OBSERVER_TARGET);
                         state->kevents[slot].flags = (uint16_t)(ev.flags & (EV_CLEAR | EV_ONESHOT | EV_DISPATCH));
                         state->kevents[slot].fflags = ev.filter == EVFILT_SOCK ? ev.fflags : 0;
                         state->kevents[slot].udata = ev.udata;
@@ -15331,6 +15354,7 @@ static int64_t darwin_kevent(KernelTask *task, const DarwinHost *darwin, const u
                             state->kevents[slot].filter = ev.filter;
                             state->kevents[slot].ident = ev.ident;
                             kevent_mark_active(state, slot);
+                            guest_file_mark_observer(guest_fd_file(files, kq), GUEST_FILE_OBSERVER_OWNER);
                             state->kevents[slot].flags = (uint16_t)(ev.flags & ~(EV_ADD | EV_DELETE | EV_ENABLE));
                             state->kevents[slot].fflags = ev.fflags;
                             state->kevents[slot].udata = ev.udata;

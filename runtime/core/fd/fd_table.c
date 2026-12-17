@@ -34,6 +34,7 @@ enum {
     POSITION_KNOWN = 0x80,
     GUEST_FILE_EPOLL_WATCHED = 1u << 0,
     GUEST_FILE_HAS_LOCK = 1u << 1,
+    GUEST_FILE_OBS_SHIFT = 2,
 };
 
 KERNEL_SPARE_POOL(guest_file_spare, GuestFileDescription, 32, sizeof(GuestFileDescription))
@@ -174,6 +175,13 @@ int guest_file_epoll_watched(const GuestFileDescription *file) {
 }
 void guest_file_mark_locked(GuestFileDescription *file) {
     if (file) __atomic_fetch_or(&file->tracked, (uint8_t)GUEST_FILE_HAS_LOCK, __ATOMIC_RELEASE);
+}
+void guest_file_mark_observer(GuestFileDescription *file, unsigned bits) {
+    if (file && bits)
+        __atomic_fetch_or(&file->tracked, (uint8_t)((bits & 3u) << GUEST_FILE_OBS_SHIFT), __ATOMIC_RELEASE);
+}
+unsigned guest_file_observer_flags(const GuestFileDescription *file) {
+    return file ? ((__atomic_load_n(&file->tracked, __ATOMIC_ACQUIRE) >> GUEST_FILE_OBS_SHIFT) & 3u) : 0;
 }
 
 GuestFileAsync *guest_file_async(GuestFileDescription *file) { return &file->async; }
