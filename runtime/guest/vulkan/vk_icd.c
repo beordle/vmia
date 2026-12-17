@@ -2077,6 +2077,11 @@ static VkResult vkEnumerateDeviceExtensionProperties_impl(VmiaPhysDev *pd, const
         "VK_KHR_external_memory",
         "VK_KHR_external_memory_fd",
         "VK_EXT_external_memory_dma_buf",
+        "VK_EXT_image_drm_format_modifier",
+        "VK_EXT_physical_device_drm",
+        "VK_KHR_external_semaphore",
+        "VK_KHR_external_semaphore_fd",
+        "VK_KHR_driver_properties",
         "VK_KHR_bind_memory2",
         "VK_KHR_get_memory_requirements2",
         "VK_KHR_dedicated_allocation",
@@ -2110,6 +2115,7 @@ static VkResult vkEnumerateInstanceExtensionProperties_impl(const char *layer, u
         "VK_KHR_wayland_surface",
         "VK_KHR_get_physical_device_properties2",
         "VK_KHR_external_memory_capabilities",
+        "VK_KHR_external_semaphore_capabilities",
     };
     uint32_t n = (uint32_t)(sizeof(exts) / sizeof(exts[0]));
     if (!pCount) return VK_SUCCESS;
@@ -2141,6 +2147,37 @@ static void vkGetPhysicalDeviceFormatProperties2_impl(VmiaPhysDev *pd, uint32_t 
     if (!out) return;
     size_t hdr = sizeof(void *) == 4 ? 8 : 16;
     vkGetPhysicalDeviceFormatProperties_impl(pd, fmt, (unsigned char *)out + hdr);
+    size_t off_pnext = sizeof(void *) == 4 ? 4 : 8;
+    unsigned char *pn = NULL;
+    vk_memcpy(&pn, (unsigned char *)out + off_pnext, sizeof(pn));
+    while (pn) {
+        uint32_t st = 0;
+        vk_memcpy(&st, pn, 4);
+        if (st == 1000158000u) { // VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT
+            // 64-bit: sType(0), pNext(8), drmFormatModifierCount(16), pDrmFormatModifierProperties(24)
+            // 32-bit: sType(0), pNext(4), drmFormatModifierCount(8), pDrmFormatModifierProperties(12)
+            size_t off_cnt = hdr;
+            size_t off_ptr = sizeof(void *) == 4 ? 12 : 24;
+            uint32_t cnt = 0;
+            unsigned char *arr = NULL;
+            vk_memcpy(&cnt, pn + off_cnt, 4);
+            vk_memcpy(&arr, pn + off_ptr, sizeof(arr));
+            if (!arr) {
+                uint32_t one = 1u;
+                vk_memcpy(pn + off_cnt, &one, 4);
+            } else if (cnt >= 1u) {
+                uint32_t one = 1u, all = 0x0001ffffu;
+                uint64_t mod = 0; // DRM_FORMAT_MOD_LINEAR
+                vk_memcpy(pn + off_cnt, &one, 4);
+                vk_memcpy(arr + 0, &mod, 8);
+                vk_memcpy(arr + 8, &one, 4);
+                vk_memcpy(arr + 12, &all, 4);
+            }
+        }
+        unsigned char *next = NULL;
+        vk_memcpy(&next, pn + off_pnext, sizeof(next));
+        pn = next;
+    }
 }
 
 static VkResult vkGetPhysicalDeviceImageFormatProperties_impl(VmiaPhysDev *pd, uint32_t fmt, uint32_t type,
@@ -2210,6 +2247,25 @@ static void vkGetPhysicalDeviceProperties2_impl(VmiaPhysDev *pd, void *out) {
         } else if (st == 1000190000u) { // VkPhysicalDeviceVertexAttributeDivisorPropertiesEXT
             uint32_t m = 65535;
             vk_memcpy(pn + hdr, &m, 4);
+        } else if (st == 1000353000u) { // VkPhysicalDeviceDrmPropertiesEXT (ext 354)
+            uint32_t zero32 = 0, one32 = 1;
+            int64_t zero64 = 0, maj = 226, min = 128;
+            vk_memcpy(pn + hdr + 0, &zero32, 4);  // hasPrimary = VK_FALSE
+            vk_memcpy(pn + hdr + 4, &one32, 4);   // hasRender = VK_TRUE
+            vk_memcpy(pn + hdr + 8, &zero64, 8);  // primaryMajor
+            vk_memcpy(pn + hdr + 16, &zero64, 8); // primaryMinor
+            vk_memcpy(pn + hdr + 24, &maj, 8);    // renderMajor = 226
+            vk_memcpy(pn + hdr + 32, &min, 8);    // renderMinor = 128
+        } else if (st == 1000196000u) { // VkPhysicalDeviceDriverProperties
+            uint32_t drv_id = 0; // unknown/custom
+            vk_memcpy(pn + hdr + 0, &drv_id, 4);
+            vk_memset(pn + hdr + 4, 0, 512);
+            const char *dn = "VMIA WebGPU";
+            const char *di = "VMIA capset 26 Vulkan 1.1";
+            vk_memcpy(pn + hdr + 4, dn, vk_strlen(dn));
+            vk_memcpy(pn + hdr + 260, di, vk_strlen(di));
+            unsigned char cv[4] = {1, 1, 0, 0};
+            vk_memcpy(pn + hdr + 516, cv, 4);
         }
         unsigned char *next = NULL;
         vk_memcpy(&next, pn + off_pnext, sizeof(next));
@@ -3548,6 +3604,27 @@ static VkResult vkGetMemoryFdPropertiesKHR_impl(VmiaDevice *d, uint32_t handleTy
         vk_memcpy((unsigned char *)out + hdr, &bits, 4);
     }
     return VK_SUCCESS;
+}
+
+static VkResult vkGetImageDrmFormatModifierPropertiesEXT_impl(VmiaDevice *d, VkHandle64 img_h, void *out) {
+    (void)d; (void)img_h;
+    if (out) {
+        size_t hdr = sizeof(void *) == 4 ? 8 : 16;
+        uint64_t linear = 0; // DRM_FORMAT_MOD_LINEAR
+        vk_memcpy((unsigned char *)out + hdr, &linear, 8);
+    }
+    return VK_SUCCESS;
+}
+
+static VkResult vkImportSemaphoreFdKHR_impl(VmiaDevice *d, const void *info) {
+    (void)d; (void)info;
+    return VK_SUCCESS;
+}
+
+static VkResult vkGetSemaphoreFdKHR_impl(VmiaDevice *d, const void *info, int *pFd) {
+    (void)d; (void)info;
+    if (pFd) *pFd = -1;
+    return -8; // VK_ERROR_FEATURE_NOT_PRESENT
 }
 
 static VkResult vkCreateWaylandSurfaceKHR_impl(VmiaInstance *inst, const void *ci_raw, const void *alloc, VkHandle64 *out) {
