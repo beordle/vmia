@@ -30,7 +30,10 @@
 #define HOST_DNS_MAP_SLOTS 4096
 #endif
 
-enum { KERNEL_DNS_MAP_SLOTS = HOST_DNS_MAP_SLOTS };
+enum {
+    KERNEL_DNS_MAP_SLOTS = HOST_DNS_MAP_SLOTS,
+    KERNEL_DNS_MAP_BUCKETS = HOST_DNS_MAP_SLOTS,
+};
 
 // An address pool: base/prefix, the base's host bits zero. bits == 0: none.
 typedef struct {
@@ -42,16 +45,23 @@ typedef struct {
 } KernelDnsPool;
 
 typedef struct {
-    uint32_t index; // 0: a free slot
-    uint32_t used;  // the table's clock when the name was last given out or looked up
+    uint32_t index;     // 0: a free slot
+    uint16_t name_next; // 1-based next slot in name_buckets chain
+    uint16_t idx_next;  // 1-based next slot in idx_buckets chain
+    uint16_t lru_prev;  // 1-based older slot in LRU list
+    uint16_t lru_next;  // 1-based newer slot in LRU list
     char name[KERNEL_DNS_TEXT_MAX + 1]; // lower case
     uint8_t reserved[2];
 } KernelDnsMapSlot;
 
 typedef struct {
-    uint32_t clock;
     uint32_t next; // the index a new name tries first
+    uint32_t held; // count of live slots (also high-water mark: slots[0..held-1] are live)
+    uint16_t lru_head; // 1-based oldest live slot
+    uint16_t lru_tail; // 1-based newest live slot
     KernelDnsPool pools[2]; // [0] IPv4, [1] IPv6
+    uint16_t name_buckets[KERNEL_DNS_MAP_BUCKETS]; // 1-based slot index
+    uint16_t idx_buckets[KERNEL_DNS_MAP_BUCKETS];  // 1-based slot index
     KernelDnsMapSlot slots[KERNEL_DNS_MAP_SLOTS];
 } KernelDnsMap;
 
