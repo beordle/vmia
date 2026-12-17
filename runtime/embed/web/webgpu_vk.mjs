@@ -457,6 +457,7 @@ export class WebGPUVk {
   #pipelines = new Map(); // id -> { pipeline: GPUComputePipeline | GPURenderPipeline, kind }
   #exported = new Map();  // virtio-gpu resId -> imgId
   #activeEnc = null;
+  #encGen = 1;
   #activePass = null;
   #activeDepthImg = null;
   #depthCopyPipe = null;
@@ -596,7 +597,7 @@ export class WebGPUVk {
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.UNIFORM | GPUBufferUsage.VERTEX |
              GPUBufferUsage.INDEX | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
     });
-    this.#buffers.set(id, {gpu, size: aligned, gpuSize, shadow: new Uint8Array(aligned), boundInBg: false});
+    this.#buffers.set(id, {gpu, size: aligned, gpuSize, shadow: new Uint8Array(aligned), boundInBg: false, encGen: 0});
     return 0;
   }
 
@@ -619,6 +620,11 @@ export class WebGPUVk {
   writeBuffer(id, offset, bytes) {
     const b = this.#buffers.get(id);
     if (!b) return -22;
+    // Preserve command-stream ordering: queue.writeBuffer executes before queue.submit, so
+    // flush any open CommandEncoder that already referenced this buffer outside a render pass.
+    if (!this.#activePass && this.#activeEnc && b.encGen === this.#encGen) {
+      this.flushFrame();
+    }
     const off = Number(offset);
     if (off + bytes.byteLength <= b.shadow.byteLength) {
       b.shadow.set(bytes, off);
@@ -656,14 +662,29 @@ export class WebGPUVk {
   copyBuffer(srcId, dstId, srcOff, dstOff, size, wake = null) {
     const s = this.#buffers.get(srcId), d = this.#buffers.get(dstId);
     if (!s || !d) return -22;
-    const len = Number(size);
-    if (!s.gpuWritten && srcOff + len <= s.shadow.byteLength && dstOff + len <= d.shadow.byteLength) {
-      d.shadow.set(s.shadow.subarray(srcOff, srcOff + len), dstOff);
+    const sOff = Number(srcOff), dOff = Number(dstOff), len = Number(size);
+    const shadowCopied = !s.gpuWritten && sOff + len <= s.shadow.byteLength && dOff + len <= d.shadow.byteLength;
+    if (shadowCopied) {
+      d.shadow.set(s.shadow.subarray(sOff, sOff + len), dOff);
+    }
+    // WebGPU copyBufferToBuffer requires 4-byte-aligned offsets and size; for unaligned
+    // CPU-staged copies (e.g. R8 glyph sub-rect uploads), upload via aligned writeBuffer.
+    if ((sOff & 3) !== 0 || (dOff & 3) !== 0 || (len & 3) !== 0) {
+      if (shadowCopied) {
+        const aOff = dOff & ~3;
+        const end = Math.min(d.size, (dOff + len + 3) & ~3);
+        if (end > aOff) this.#device.queue.writeBuffer(d.gpu, aOff, d.shadow.subarray(aOff, end));
+        return 0;
+      }
     }
     // Batch buffer copy directly into the active CommandEncoder to avoid extra queue.submit() calls.
     this.endRenderPass();
     if (!this.#activeEnc) this.#activeEnc = this.#device.createCommandEncoder();
-    this.#activeEnc.copyBufferToBuffer(s.gpu, Number(srcOff), d.gpu, Number(dstOff), len);
+    s.encGen = this.#encGen;
+    d.encGen = this.#encGen;
+    const aSrc = sOff & ~3, aDst = dOff & ~3;
+    const aLen = Math.min((len + 3) & ~3, (s.gpuSize ?? s.size) - aSrc, (d.gpuSize ?? d.size) - aDst) & ~3;
+    if (aLen > 0) this.#activeEnc.copyBufferToBuffer(s.gpu, aSrc, d.gpu, aDst, aLen);
     if (s.gpuWritten && len > 0) {
       d.gpuWritten = true;
       const off = Number(dstOff) & ~3;
@@ -964,17 +985,46 @@ export class WebGPUVk {
         const injectedLets = [];
         const compCount = t => (t.startsWith('vec4<') ? 4 : t.startsWith('vec3<') ? 3 : t.startsWith('vec2<') ? 2 : 1);
         const elemType = t => { const em = t.match(/<(\w+)>/); return em ? em[1] : t; };
-        let fsChanged = false;
-        for (const p of params) {
+        const parsedParams = params.map(p => {
           const pm = p.match(/^\s*@location\((\d+)\)\s*(?:@interpolate\(([^)]+)\)\s*)?(\w+)\s*:\s*([\s\S]+?)\s*$/);
-          if (!pm) { newParams.push(p); continue; }
-          const loc = Number(pm[1]);
-          const interp = pm[2] || '';
-          const pname = pm[3];
-          const ptype = pm[4].trim();
+          return pm ? {raw: p, loc: Number(pm[1]), interp: pm[2] || '', pname: pm[3], ptype: pm[4].trim()} : {raw: p};
+        });
+        // Pass 1: record promoted base inputs so Mesa Zink Component-split varyings (e.g.
+        // `slot_33_: vec3<f32>` + `slot_33_c3_: f32` packed into VS `@location(1) vec4<f32>`)
+        // can slice their exact lanes from the widened base varying instead of being zeroed.
+        const baseInputs = new Map(); // baseName -> { inName, voutType }
+        for (const pp of parsedParams) {
+          if (pp.loc === undefined) continue;
+          const vout = vsOuts.get(pp.loc);
+          if (vout && compCount(vout.type) > compCount(pp.ptype) && elemType(vout.type) === elemType(pp.ptype)) {
+            baseInputs.set(pp.pname, {inName: `_vmia_in_${pp.pname}`, voutType: vout.type});
+          } else if (vout) {
+            baseInputs.set(pp.pname, {inName: pp.pname, voutType: vout.type});
+          }
+        }
+        let fsChanged = false;
+        for (const pp of parsedParams) {
+          if (pp.loc === undefined) { newParams.push(pp.raw); continue; }
+          const {loc, interp, pname, ptype} = pp;
           if (interp.includes('flat')) fsFlatLocs.add(loc);
           const vout = vsOuts.get(loc);
+          const compMatch = pname.match(/^(.+)_c([123])_$/);
           if (!vout) {
+            if (compMatch) {
+              const baseName = `${compMatch[1]}_`;
+              const startComp = Number(compMatch[2]);
+              const nc = compCount(ptype);
+              const bi = baseInputs.get(baseName);
+              if (bi && startComp + nc <= compCount(bi.voutType)) {
+                const swz = 'xyzw'.slice(startComp, startComp + nc);
+                const expr = elemType(bi.voutType) === elemType(ptype)
+                  ? `${bi.inName}.${swz}`
+                  : `bitcast<${ptype}>(${bi.inName}.${swz})`;
+                injectedLets.push(`    let ${pname}: ${ptype} = ${expr};`);
+                fsChanged = true;
+                continue;
+              }
+            }
             // FS reads @location(loc) that VS does not output: replace with zero constant
             const z = elemType(ptype) === 'f32' ? '0.0' : elemType(ptype) === 'u32' ? '0u' : '0i';
             injectedLets.push(`    let ${pname}: ${ptype} = ${ptype}(${z});`);
@@ -983,14 +1033,17 @@ export class WebGPUVk {
           }
           if (vout && compCount(vout.type) > compCount(ptype) && elemType(vout.type) === elemType(ptype)) {
             const nc = compCount(ptype);
-            const swz = nc === 3 ? 'xyz' : nc === 2 ? 'xy' : 'x';
+            const startComp = compMatch ? Number(compMatch[2]) : 0;
+            const swz = (startComp + nc <= compCount(vout.type))
+              ? 'xyzw'.slice(startComp, startComp + nc)
+              : (nc === 3 ? 'xyz' : nc === 2 ? 'xy' : 'x');
             const interpAttr = interp ? `@interpolate(${interp}) ` : '';
             newParams.push(`@location(${loc}) ${interpAttr}_vmia_in_${pname}: ${vout.type}`);
             injectedLets.push(`    let ${pname}: ${ptype} = _vmia_in_${pname}.${swz};`);
             fsChanged = true;
             continue;
           }
-          newParams.push(p);
+          newParams.push(pp.raw);
         }
         if (fsChanged) {
           fsCode = fsCode.replace(fsFnMatch[0], `${fsFnMatch[1]}${newParams.join(', ')}${fsFnMatch[3]}\n${injectedLets.join('\n')}\n`);
@@ -1115,7 +1168,10 @@ export class WebGPUVk {
             patchedFs = patchedFs.replace(retRe, `return ${fsRetStructName}(vec4<${scalar0}>($1));`);
           }
         }
-        if (patchedFs !== fsWgsl) fsMod = this.#device.createShaderModule({code: patchedFs});
+        if (patchedFs !== fsWgsl) {
+          fsMod = this.#device.createShaderModule({code: patchedFs});
+          fsWgsl = patchedFs;
+        }
       }
     }
     const dsFormat = desc.depthFormat ? vkFormatToWebGPU(desc.depthFormat) : null;
@@ -1190,7 +1246,8 @@ export class WebGPUVk {
     };
     const pipeline = this.#device.createRenderPipeline(pipeDesc);
     const usedBindings = new Map(); // "g:b" -> 'uniform' | 'storage' | 'texture' | 'sampler'
-    for (const src of [vs.wgsl, fs.wgsl]) {
+    const fsTexVars = new Map(); // "g:b" -> { name, scalar: 'f32'|'u32'|'i32' }
+    for (const src of [vs.wgsl, fsWgsl]) {
       if (!src) continue;
       for (const m of src.matchAll(/@group\((\d+)\)\s+@binding\((\d+)\)\s+var(?:<([^>]+)>)?\s+(\w+)\s*:\s*([^;]+);/g)) {
         const refs = src.match(new RegExp(`\\b${m[4]}\\b`, 'g'));
@@ -1199,6 +1256,10 @@ export class WebGPUVk {
         const ty = m[5].trim();
         const kind = ty.startsWith('texture_') ? 'texture' : ty.startsWith('sampler') ? 'sampler' : space.startsWith('uniform') ? 'uniform' : 'storage';
         usedBindings.set(`${m[1]}:${m[2]}`, kind);
+        if (src === fsWgsl && kind === 'texture') {
+          const sm = ty.match(/<(f32|u32|i32)>/);
+          if (sm) fsTexVars.set(`${m[1]}:${m[2]}`, {name: m[4], scalar: sm[1]});
+        }
       }
     }
     this.#pipelines.set(id, {
@@ -1206,6 +1267,7 @@ export class WebGPUVk {
       strictBindings: Boolean(vs.fromSpirv || fs.fromSpirv),
       isTriangleFan: (desc.topology ?? 3) === 5,
       isStrip, pipeDesc, vsCode, vsEntry: desc.vsEntry || 'main',
+      fsCode: fsWgsl || '', fsTexVars,
       variants: new Map(),
     });
     return 0;
@@ -1334,11 +1396,96 @@ export class WebGPUVk {
       + `\n@vertex\nfn ${entryPoint}(${origParams}) -> ${retSpec} {\n    ${wrapperBody}\n}\n`;
   }
 
-  #resolveGraphicsPipeline(p, indexFormat = null) {
+  #makeSwizzledFragmentShader(fsCode, swzList) {
+    if (!fsCode || !swzList || swzList.length === 0) return null;
+    const helpers = [];
+    const seenHelper = new Set();
+    const byVar = new Map();
+    const zeroLit = sc => (sc === 'u32' ? '0u' : sc === 'i32' ? '0i' : '0.0');
+    const oneLit = sc => (sc === 'u32' ? '1u' : sc === 'i32' ? '1i' : '1.0');
+    const laneExpr = (c, sc) => {
+      switch (c) {
+        case 1: return zeroLit(sc);
+        case 2: return oneLit(sc);
+        case 3: return 'v.x';
+        case 4: return 'v.y';
+        case 5: return 'v.z';
+        case 6: return 'v.w';
+        default: return 'v.x';
+      }
+    };
+    for (const {name, scalar, swz} of swzList) {
+      const fnName = `_vmia_swz_${swz.toString(16).padStart(4, '0')}_${scalar}`;
+      byVar.set(name, fnName);
+      if (!seenHelper.has(fnName)) {
+        seenHelper.add(fnName);
+        const c0 = laneExpr(swz & 0xf, scalar);
+        const c1 = laneExpr((swz >>> 4) & 0xf, scalar);
+        const c2 = laneExpr((swz >>> 8) & 0xf, scalar);
+        const c3 = laneExpr((swz >>> 12) & 0xf, scalar);
+        helpers.push(`fn ${fnName}(v: vec4<${scalar}>) -> vec4<${scalar}> { return vec4<${scalar}>(${c0}, ${c1}, ${c2}, ${c3}); }`);
+      }
+    }
+    // Wrap textureSample / textureSampleLevel / textureSampleBias / textureSampleGrad / textureLoad
+    // calls whose first argument is one of the swizzled texture variables.
+    const callRe = /\b(textureSample(?:Level|Bias|Grad)?|textureLoad)\s*\(/g;
+    let out = '';
+    let last = 0;
+    let changed = false;
+    let m;
+    while ((m = callRe.exec(fsCode)) !== null) {
+      const openIdx = m.index + m[0].length - 1;
+      let argStart = openIdx + 1;
+      while (argStart < fsCode.length && /\s/.test(fsCode[argStart])) argStart++;
+      const idMatch = fsCode.slice(argStart).match(/^(\w+)\s*,/);
+      if (!idMatch) continue;
+      const fnName = byVar.get(idMatch[1]);
+      if (!fnName) continue;
+      let depth = 0, closeIdx = -1;
+      for (let i = openIdx; i < fsCode.length; ++i) {
+        if (fsCode[i] === '(') depth++;
+        else if (fsCode[i] === ')') {
+          depth--;
+          if (depth === 0) { closeIdx = i; break; }
+        }
+      }
+      if (closeIdx < 0) continue;
+      out += fsCode.slice(last, m.index) + `${fnName}(` + fsCode.slice(m.index, closeIdx + 1) + ')';
+      last = closeIdx + 1;
+      callRe.lastIndex = closeIdx + 1;
+      changed = true;
+    }
+    if (!changed) return null;
+    out += fsCode.slice(last);
+    return `${out}\n${helpers.join('\n')}\n`;
+  }
+
+  #resolveGraphicsPipeline(p, indexFormat = null, bindings = null) {
     const needStrip = Boolean(p.isStrip && indexFormat);
     const needFlip = Boolean(this.#viewportYFlip && p.strictBindings && p.vsCode);
-    if (!needStrip && !needFlip) return p;
-    const key = `${needStrip ? indexFormat : ''}:${needFlip ? 1 : 0}`;
+    let swzKey = '';
+    let swzList = null;
+    if (p.fsTexVars && p.fsTexVars.size > 0 && bindings && bindings.length > 0) {
+      for (let i = 0; i < bindings.length; ++i) {
+        const b = bindings[i];
+        const rawB = b.binding >>> 0;
+        if ((rawB & 0x80000000) === 0) continue;
+        const swz = Math.floor(Number(b.offset || 0) / 0x100000000) & 0xffff;
+        if (!swz) continue;
+        const g = (b.group ?? ((rawB >>> 16) & 0x7fff)) >>> 0;
+        const slot = rawB & 0xffff;
+        const tv = p.fsTexVars.get(`${g}:${slot}`);
+        if (!tv) continue;
+        if (!swzList) swzList = [];
+        swzList.push({key: `${g}:${slot}=${swz.toString(16)}`, name: tv.name, scalar: tv.scalar, swz});
+      }
+      if (swzList) {
+        if (swzList.length > 1) swzList.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+        swzKey = swzList.map(x => x.key).join(',');
+      }
+    }
+    if (!needStrip && !needFlip && !swzKey) return p;
+    const key = `${needStrip ? indexFormat : ''}:${needFlip ? 1 : 0}:${swzKey}`;
     let variant = p.variants.get(key);
     if (variant) return variant;
     let vertex = p.pipeDesc.vertex;
@@ -1349,8 +1496,20 @@ export class WebGPUVk {
       }
       vertex = {...vertex, module: p.yFlipVsMod};
     }
-    const primitive = needStrip ? {...p.pipeDesc.primitive, stripIndexFormat: indexFormat} : p.pipeDesc.primitive;
-    const activePipe = this.#device.createRenderPipeline({...p.pipeDesc, vertex, primitive});
+    let fragment = p.pipeDesc.fragment;
+    if (swzKey) {
+      const patchedFs = this.#makeSwizzledFragmentShader(p.fsCode, swzList);
+      if (patchedFs) {
+        fragment = {...fragment, module: this.#device.createShaderModule({code: patchedFs})};
+      }
+    }
+    let primitive = needStrip ? {...p.pipeDesc.primitive, stripIndexFormat: indexFormat} : p.pipeDesc.primitive;
+    if (needFlip) {
+      // Negating clip-space Y reflects triangle orientation (CCW <-> CW); flip frontFace to match.
+      const ff = primitive.frontFace === 'cw' ? 'ccw' : 'cw';
+      primitive = {...primitive, frontFace: ff};
+    }
+    const activePipe = this.#device.createRenderPipeline({...p.pipeDesc, vertex, fragment, primitive});
     variant = {...p, id: `${p.id}:${key}`, pipeline: activePipe};
     p.variants.set(key, variant);
     return variant;
@@ -1587,6 +1746,7 @@ export class WebGPUVk {
     if (this.#activeEnc) {
       this.#device.queue.submit([this.#activeEnc.finish()]);
       this.#activeEnc = null;
+      this.#encGen++;
     }
   }
 
@@ -1619,17 +1779,40 @@ export class WebGPUVk {
       const g = (b.group ?? ((rawB >>> 16) & 0x7fff)) >>> 0;
       const slot = rawB & 0xffff;
       if (isImgSamp) {
-        const imgId = Number(b.offset || 0);
-        const sampId = Number(b.range || 0);
+        const rawOff = Number(b.offset || 0);
+        const rawRng = Number(b.range || 0);
+        const imgId = rawOff >>> 0;
+        const sampId = rawRng >>> 0;
+        const baseMip = Math.floor(rawRng / 0x100000000) & 0xff;
+        const baseLayer = Math.floor(rawRng / 0x10000000000) & 0xff;
         const img = imgId ? this.#images.get(imgId) : null;
         const samp = sampId ? this.#samplers.get(sampId) : null;
         const k = used?.get(`${g}:${slot}`);
         if (img && (!strict || k === 'texture')) {
           img.boundInBg = true;
-          const view = (img.format && img.format.startsWith('depth') && img.sampleCount === 1)
-            ? this.#getFilterableDepthView(img)
-            : (img.sampleView || img.view);
-          addEntry(g, slot, view, `I${imgId}`);
+          let view;
+          let tag = `I${imgId}`;
+          if (img.format && img.format.startsWith('depth') && img.sampleCount === 1) {
+            view = this.#getFilterableDepthView(img);
+          } else if (baseMip > 0 || baseLayer > 0) {
+            const bm = Math.min(baseMip, Math.max(0, (img.mipLevelCount || 1) - 1));
+            const bl = Math.min(baseLayer, Math.max(0, (img.arrayLayers || 1) - 1));
+            const sk = `${bm}:${bl}`;
+            if (!img.subViews) img.subViews = new Map();
+            view = img.subViews.get(sk);
+            if (!view) {
+              view = img.texture.createView({
+                dimension: img.isCube ? 'cube' : (img.arrayLayers > 1 ? '2d-array' : '2d'),
+                baseMipLevel: bm,
+                baseArrayLayer: bl,
+              });
+              img.subViews.set(sk, view);
+            }
+            tag = `I${imgId}:${sk}`;
+          } else {
+            view = img.sampleView || img.view;
+          }
+          addEntry(g, slot, view, tag);
         }
         if (samp && (!strict || k === 'sampler')) addEntry(g, slot, samp, `S${sampId}`);
         if (samp && (!img || img.sampleCount === 1) && used) {
@@ -1652,7 +1835,7 @@ export class WebGPUVk {
           let sz = Math.max(alignedReq, minSz);
           if (bKind === 'uniform') sz = Math.min(sz, maxUniform);
           sz = Math.min(sz, avail);
-          if (sz > 0) { buf.boundInBg = true; addEntry(g, slot, {buffer: buf.gpu, offset: off, size: sz}, `B${b.bufId}:${off}:${sz}`); }
+          if (sz > 0) { buf.boundInBg = true; buf.encGen = this.#encGen; addEntry(g, slot, {buffer: buf.gpu, offset: off, size: sz}, `B${b.bufId}:${off}:${sz}`); }
         }
       } else if (b.imgId) {
         const img = this.#images.get(b.imgId);
@@ -1707,7 +1890,7 @@ export class WebGPUVk {
   draw(pipeId, vertexCount, instanceCount = 1, firstVertex = 0, firstInstance = 0, vertexBufIds = [], bindings = []) {
     const p = this.#pipelines.get(pipeId);
     if (!p || !this.#activePass) return -22;
-    const pipeObj = this.#resolveGraphicsPipeline(p, null);
+    const pipeObj = this.#resolveGraphicsPipeline(p, null, bindings);
     if (this.#passPipeline !== pipeObj.pipeline) {
       this.#activePass.setPipeline(pipeObj.pipeline);
       this.#passPipeline = pipeObj.pipeline;
@@ -1719,7 +1902,7 @@ export class WebGPUVk {
       const id = typeof vb === 'object' && vb !== null ? vb.id : vb;
       const off = typeof vb === 'object' && vb !== null ? (vb.offset || 0) : 0;
       const b = this.#buffers.get(id);
-      if (b) this.#activePass.setVertexBuffer(i, b.gpu, off);
+      if (b) { b.encGen = this.#encGen; this.#activePass.setVertexBuffer(i, b.gpu, off); }
     }
     if (p.isTriangleFan && vertexCount >= 3) {
       const fanIb = this.#getTriangleFanIndexBuffer(vertexCount);
@@ -1735,7 +1918,7 @@ export class WebGPUVk {
     const p = this.#pipelines.get(pipeId);
     const ib = this.#buffers.get(indexBufId);
     if (!p || !ib || !this.#activePass) return -22;
-    const pipeObj = this.#resolveGraphicsPipeline(p, indexFormat);
+    const pipeObj = this.#resolveGraphicsPipeline(p, indexFormat, bindings);
     if (this.#passPipeline !== pipeObj.pipeline) {
       this.#activePass.setPipeline(pipeObj.pipeline);
       this.#passPipeline = pipeObj.pipeline;
@@ -1747,8 +1930,9 @@ export class WebGPUVk {
       const id = typeof vb === 'object' && vb !== null ? vb.id : vb;
       const off = typeof vb === 'object' && vb !== null ? (vb.offset || 0) : 0;
       const b = this.#buffers.get(id);
-      if (b) this.#activePass.setVertexBuffer(i, b.gpu, off);
+      if (b) { b.encGen = this.#encGen; this.#activePass.setVertexBuffer(i, b.gpu, off); }
     }
+    ib.encGen = this.#encGen;
     this.#activePass.setIndexBuffer(ib.gpu, indexFormat);
     this.#activePass.drawIndexed(indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
     return 0;
@@ -1758,7 +1942,7 @@ export class WebGPUVk {
     const p = this.#pipelines.get(pipeId);
     const indBuf = this.#buffers.get(indBufId);
     if (!p || !indBuf || !this.#activePass || !drawCount) return 0;
-    const pipeObj = this.#resolveGraphicsPipeline(p, null);
+    const pipeObj = this.#resolveGraphicsPipeline(p, null, bindings);
     if (this.#passPipeline !== pipeObj.pipeline) {
       this.#activePass.setPipeline(pipeObj.pipeline);
       this.#passPipeline = pipeObj.pipeline;
@@ -1770,8 +1954,9 @@ export class WebGPUVk {
       const id = typeof vb === 'object' && vb !== null ? vb.id : vb;
       const off = typeof vb === 'object' && vb !== null ? (vb.offset || 0) : 0;
       const b = this.#buffers.get(id);
-      if (b) this.#activePass.setVertexBuffer(i, b.gpu, off);
+      if (b) { b.encGen = this.#encGen; this.#activePass.setVertexBuffer(i, b.gpu, off); }
     }
+    indBuf.encGen = this.#encGen;
     const step = stride >= 16 ? stride : 16;
     for (let i = 0; i < drawCount; ++i) {
       const off = indOff + i * step;
@@ -1785,7 +1970,7 @@ export class WebGPUVk {
     const indBuf = this.#buffers.get(indBufId);
     const ib = this.#buffers.get(indexBufId);
     if (!p || !indBuf || !ib || !this.#activePass || !drawCount) return 0;
-    const pipeObj = this.#resolveGraphicsPipeline(p, indexFormat);
+    const pipeObj = this.#resolveGraphicsPipeline(p, indexFormat, bindings);
     if (this.#passPipeline !== pipeObj.pipeline) {
       this.#activePass.setPipeline(pipeObj.pipeline);
       this.#passPipeline = pipeObj.pipeline;
@@ -1797,8 +1982,10 @@ export class WebGPUVk {
       const id = typeof vb === 'object' && vb !== null ? vb.id : vb;
       const off = typeof vb === 'object' && vb !== null ? (vb.offset || 0) : 0;
       const b = this.#buffers.get(id);
-      if (b) this.#activePass.setVertexBuffer(i, b.gpu, off);
+      if (b) { b.encGen = this.#encGen; this.#activePass.setVertexBuffer(i, b.gpu, off); }
     }
+    indBuf.encGen = this.#encGen;
+    ib.encGen = this.#encGen;
     this.#activePass.setIndexBuffer(ib.gpu, indexFormat);
     const step = stride >= 20 ? stride : 20;
     for (let i = 0; i < drawCount; ++i) {
