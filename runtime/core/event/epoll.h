@@ -124,5 +124,12 @@ int64_t kernel_poll_fds(KernelEpollRegistry *reg, GuestFdTable *files, GuestPoll
                         int64_t *remaining_ns);
 int64_t kernel_poll_fds_with(KernelEpollRegistry *reg, GuestFdTable *files, GuestPollFd *fds, size_t count,
                              int64_t *remaining_ns, const GuestPollSource *source);
+// Shared guest-memory poll/select marshalers (used by both Linux and Darwin syscall dispatchers).
+int64_t kernel_guest_poll(const GuestMemory *memory, const GuestFdEventOps *events, GuestFdTable *files,
+                          uint64_t fds_addr, uint32_t count, int64_t *remaining_ns,
+                          const GuestPollSource *source);
+int64_t kernel_guest_select(const GuestMemory *memory, const GuestFdEventOps *events, GuestFdTable *files,
+                            int32_t nfds, uint64_t raddr, uint64_t waddr, uint64_t eaddr,
+                            size_t set_bytes, int64_t *remaining_ns, const GuestPollSource *source);
 
 #endif

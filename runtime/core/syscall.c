@@ -840,57 +840,15 @@ static int64_t poll_guest(KernelTask *task,
     } else if ((int32_t)args[2] >= 0) {
         remaining = (int64_t)(int32_t)args[2] * 1000000;
     }
-    if (!events_of(task) || !events_of(task)->poll)
-        return -LINUX_ENOSYS;
-
-    _Static_assert(sizeof(GuestPollFd) == 8, "Linux pollfd layout");
-    uint32_t count = (uint32_t)args[1];
-    if (count > GUEST_FD_LIMIT) return -LINUX_EINVAL;
-    GuestAddress address = {args[0]};
-    size_t bytes = count * sizeof(GuestPollFd);
-    GuestPollFd stack_fds[64];
-    GuestPollFd *fds = count <= 64 ? stack_fds : kernel_call_alloc(bytes);
-    if (!fds) return -LINUX_ENOMEM;
-    if (bytes) {
-        if (guest_memory_prefix(memory, address, bytes, GUEST_READ) != bytes) {
-            if (fds != stack_fds) kernel_call_free(fds);
-            return -LINUX_EFAULT;
-        }
-        guest_memory_read(memory, address.value, fds, bytes);
-    }
     int update_timeout = timeout_address && remaining > 0;
     if (set_mask) kernel_signal_wait_mask_begin(task, sigmask);
     int was_open = kernel_park_open(task);
-    int64_t result = events_of(task)->poll(table_of(task), fds, count, &remaining);
+    int64_t result = kernel_guest_poll(memory, events_of(task), table_of(task),
+                                       args[0], (uint32_t)args[1], &remaining, NULL);
     kernel_park_close(task, was_open);
     if (set_mask) kernel_signal_wait_mask_end(task, result);
-    if (result == KERNEL_PARK) update_timeout = 0;
-    if (result >= 0 && bytes) {
-        // Only revents needs write access. Earlier entries stay written if a later store faults.
-        size_t prefix = guest_memory_prefix(memory, address, bytes, GUEST_WRITE) / sizeof(GuestPollFd);
-        if (prefix) {
-            unsigned char *span = guest_memory_span(memory, address.value, prefix * sizeof(GuestPollFd));
-            if (span) {
-                for (size_t i = 0; i < prefix; ++i)
-                    memcpy(span + i * sizeof(GuestPollFd) + offsetof(GuestPollFd, revents),
-                           &fds[i].revents, sizeof(fds[i].revents));
-            } else {
-                for (size_t i = 0; i < prefix; ++i)
-                    guest_memory_write(memory, address.value + i * sizeof(GuestPollFd) + offsetof(GuestPollFd, revents),
-                                       &fds[i].revents, sizeof(fds[i].revents));
-            }
-        }
-        for (size_t i = prefix; i < count; ++i) {
-            uint64_t field = address.value + i * sizeof(GuestPollFd) + offsetof(GuestPollFd, revents);
-            int error = guest_copy_out(memory, field, &fds[i].revents, sizeof(fds[i].revents));
-            if (error) {
-                result = error;
-                break;
-            }
-        }
-    }
-    if (fds != stack_fds) kernel_call_free(fds);
-    if (update_timeout) write_relative_timeout(memory, timeout_address, WAIT_TIMESPEC, remaining);
+    if (update_timeout && result != KERNEL_PARK)
+        write_relative_timeout(memory, timeout_address, WAIT_TIMESPEC, remaining);
     return result;
 }
 
@@ -899,75 +857,18 @@ static int64_t poll_guest(KernelTask *task,
 // with (NULL for the thread's own). Returns the number of bits set or a negative errno.
 static int64_t select_fds(KernelTask *task, const uint64_t args[6], int64_t *remaining_ns,
                           const uint64_t *mask) {
-    const GuestMemory *memory = task->process->memory;
-    if (!events_of(task) || !events_of(task)->poll) return -LINUX_ENOSYS;
     int32_t nfds = (int32_t)args[0];
     if (nfds < 0) return -LINUX_EINVAL;
     if (nfds > GUEST_FD_LIMIT) nfds = GUEST_FD_LIMIT; // no descriptor lies above it
-
     // The native 64-bit ABI copies whole fd-set words even if nfds ends inside one.
-    size_t set_bytes = ((size_t)nfds + 63) / 64 * sizeof(uint64_t);
-    uint64_t in_sets[3][GUEST_FD_BITMAP_WORDS] = {0};
-    uint64_t out_sets[3][GUEST_FD_BITMAP_WORDS] = {0};
-    for (int s = 0; s < 3; ++s) {
-        if (!args[1 + s] || !set_bytes) continue;
-        int error = guest_copy_in(memory, args[1 + s], in_sets[s], set_bytes);
-        if (error) return error;
-    }
-
-    GuestPollFd stack_fds[64];
-    GuestPollFd *fds = nfds <= 64 ? stack_fds : kernel_call_alloc((size_t)nfds * sizeof(*fds));
-    if (!fds) return -LINUX_ENOMEM;
-    uint32_t count = 0;
-    for (int32_t fd = 0; fd < nfds; ++fd) {
-        uint64_t bit = UINT64_C(1) << (fd % 64);
-        size_t word = (size_t)fd / 64;
-        int16_t ev = 0;
-        if (in_sets[0][word] & bit) ev |= GUEST_EVENT_IN;
-        if (in_sets[1][word] & bit) ev |= GUEST_EVENT_OUT;
-        if (in_sets[2][word] & bit) ev |= GUEST_EVENT_PRI;
-        if (ev) fds[count++] = (GuestPollFd){.fd = fd, .events = ev, .revents = 0};
-    }
-
+    size_t set_bytes = ((size_t)nfds + 63u) / 64u * sizeof(uint64_t);
     if (mask) kernel_signal_wait_mask_begin(task, *mask);
     int was_open = kernel_park_open(task);
-    int64_t result = events_of(task)->poll(table_of(task), fds, count, remaining_ns);
+    int64_t result = kernel_guest_select(task->process->memory, events_of(task), table_of(task),
+                                         nfds, args[1], args[2], args[3], set_bytes, remaining_ns, NULL);
     kernel_park_close(task, was_open);
     if (mask) kernel_signal_wait_mask_end(task, result);
-    if (result < 0) {
-        if (fds != stack_fds) kernel_call_free(fds);
-        return result;
-    }
-
-    int64_t ready_bits = 0;
-    for (uint32_t i = 0; i < count; ++i) {
-        if (fds[i].revents & 0x020) {
-            if (fds != stack_fds) kernel_call_free(fds);
-            return -LINUX_EBADF; // POLLNVAL
-        }
-        int32_t fd = fds[i].fd;
-        uint64_t bit = UINT64_C(1) << (fd % 64);
-        size_t word = (size_t)fd / 64;
-        if ((fds[i].events & GUEST_EVENT_IN) && (fds[i].revents & (GUEST_EVENT_IN | GUEST_EVENT_HUP | GUEST_EVENT_ERR))) {
-            out_sets[0][word] |= bit;
-            ++ready_bits;
-        }
-        if ((fds[i].events & GUEST_EVENT_OUT) && (fds[i].revents & (GUEST_EVENT_OUT | GUEST_EVENT_ERR))) {
-            out_sets[1][word] |= bit;
-            ++ready_bits;
-        }
-        if ((fds[i].events & GUEST_EVENT_PRI) && (fds[i].revents & GUEST_EVENT_PRI)) {
-            out_sets[2][word] |= bit;
-            ++ready_bits;
-        }
-    }
-    if (fds != stack_fds) kernel_call_free(fds);
-    for (int s = 0; s < 3; ++s) {
-        if (!args[1 + s] || !set_bytes) continue;
-        int error = guest_copy_out(memory, args[1 + s], out_sets[s], set_bytes);
-        if (error) return error;
-    }
-    return ready_bits;
+    return result;
 }
 
 static int64_t select_guest(KernelTask *task, const uint64_t args[6]) {
@@ -1556,19 +1457,10 @@ typedef GuestSyscallResult (*Dispatch)(KernelTask *task, const GuestSyscall *cal
 // A transfer on a descriptor that found it not ready (EAGAIN, or a connect under way): the file's
 // readiness ended, which epoll's edge-triggered watches of host files count on
 // (guest_file_note_drained).
-static void note_drained(KernelTask *task, GuestMachine machine, const GuestSyscall *call) {
-    static const char *const reading[] = {"read", "readv", "recvfrom", "recvmsg", "recvmmsg", "accept", "accept4"};
-    static const char *const writing[] = {"write", "writev", "sendto", "sendmsg", "sendmmsg", "connect"};
+static void note_drained(KernelTask *task, int fd, int direction) {
     if (!table_of(task)) return;
-    const char *name = linux_syscall_name(machine, call->number, NULL);
-    int direction = -1;
-    for (size_t i = 0; direction < 0 && i < sizeof(reading) / sizeof(reading[0]); ++i)
-        if (!strcmp(name, reading[i])) direction = 0;
-    for (size_t i = 0; direction < 0 && i < sizeof(writing) / sizeof(writing[0]); ++i)
-        if (!strcmp(name, writing[i])) direction = 1;
-    if (direction < 0) return;
     // A reference: a close on another thread may let the file go meanwhile (core/fd/fd_table.h).
-    GuestFileDescription *file = guest_fd_acquire(table_of(task), (int)(uint32_t)call->args[0]);
+    GuestFileDescription *file = guest_fd_acquire(table_of(task), fd);
     if (!file) return;
     guest_file_note_drained(file, direction);
     const GuestFdResource *resource = guest_file_resource(file);
@@ -1643,7 +1535,9 @@ static inline __attribute__((always_inline)) GuestSyscallResult run_call(KernelT
     if (kernel_park_busy(&task->park)) kernel_park_done(task);
     if (task->exiting && result.exited != GUEST_EXIT_PROCESS)
         result = (GuestSyscallResult){.value = 0, .exited = GUEST_EXIT_THREAD};
-    if (result.value == -LINUX_EAGAIN || result.value == -LINUX_EINPROGRESS) note_drained(task, machine, call);
+    if ((result.value == -LINUX_EAGAIN || result.value == -LINUX_EINPROGRESS) &&
+        (info.flags & (KSYS_DRAIN_READ | KSYS_DRAIN_WRITE)))
+        note_drained(task, (int)(uint32_t)call->args[0], (info.flags & KSYS_DRAIN_WRITE) != 0);
     // exit_group: the robust futexes of all its threads go before the host ends them together.
     // Its status is decided first: a signal that arrives while the host lets go of the process
     // ends it no more (kernel_process_group_exit).

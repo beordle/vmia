@@ -24,6 +24,9 @@ enum {
     // __unmapself follows with exit). In a vfork child that makes the child a process of its
     // own, which copies the whole process, so it runs under KSYS_LOCK_ALL there.
     KSYS_ENDS_VFORK = 1u << 2,
+    // Non-blocking I/O returning EAGAIN/EINPROGRESS marks the descriptor drained for edge-triggered epoll.
+    KSYS_DRAIN_READ = 1u << 3,
+    KSYS_DRAIN_WRITE = 1u << 4,
 };
 
 typedef struct {

@@ -2122,17 +2122,28 @@ static int darwin_mincore(const GuestMemory *memory, uint64_t address, uint64_t 
     if (count > SIZE_MAX || guest_memory_prefix(memory, (GuestAddress){vector}, (size_t)count, GUEST_WRITE) != count)
         return -LINUX_EFAULT;
 
-    // Fill by region so a large sparse query needs only one pass over the guest mappings.
+    // Fill by region so a large sparse query needs only one pass over overlapping guest mappings.
     guest_memory_fill(memory, vector, ANONYMOUS, (size_t)count);
-    for (size_t i = 0; i <= memory->region_count; ++i) {
-        const GuestRegion *region = i == memory->region_count ? &memory->stack : guest_region_at(memory, i);
+    for (const GuestRegion *region = mm_region_from(memory, start); region;
+         region = guest_region_next(memory, region)) {
         uint64_t lo = region->start.value, hi = lo + region->size;
-        if (!region->size || hi <= start || lo >= end) continue;
+        if (lo >= end) {
+            if (memory->region_root) break;
+            continue;
+        }
+        if (!region->size || hi <= start) continue;
         uint64_t first = lo > start ? (lo - start) / page : 0;
         uint64_t limit = hi < end ? (hi - start + mask) / page : count;
-        int flags = INCORE;
-        if (region == &memory->stack || (region->permissions & GUEST_ANONYMOUS)) flags |= ANONYMOUS;
+        int flags = INCORE | ((region->permissions & GUEST_ANONYMOUS) ? ANONYMOUS : 0);
         guest_memory_fill(memory, vector + first, flags, (size_t)(limit - first));
+    }
+    if (memory->stack.size) {
+        uint64_t lo = memory->stack.start.value, hi = lo + memory->stack.size;
+        if (hi > start && lo < end) {
+            uint64_t first = lo > start ? (lo - start) / page : 0;
+            uint64_t limit = hi < end ? (hi - start + mask) / page : count;
+            guest_memory_fill(memory, vector + first, INCORE | ANONYMOUS, (size_t)(limit - first));
+        }
     }
     return 0;
 }
@@ -15711,37 +15722,14 @@ static void darwin_poll_disarm(void *context) {
     kernel_darwin_abi_unlock(poll->process);
 }
 
-static int64_t darwin_poll_files(KernelTask *task, GuestPollFd *fds, size_t count, int64_t *remaining) {
-    const GuestFdEventOps *events = task->process->host->events;
-    GuestFdTable *files = kernel_process_fds(task->process);
-    if (!count || !events->poll_with) return events->poll(files, fds, count, remaining);
+static int64_t darwin_poll(KernelTask *task, const uint64_t args[8]) {
+    const int timeout_ms = (int)args[2];
+    const GuestFdEventOps *events = task->process->host ? task->process->host->events : NULL;
+    int64_t rem = timeout_ms < 0 ? -1 : (int64_t)timeout_ms * 1000000LL;
     DarwinPoll poll = {.process = task->process};
     GuestPollSource source = {.context = &poll, .scan = darwin_poll_scan, .disarm = darwin_poll_disarm};
-    return events->poll_with(files, fds, count, remaining, &source);
-}
-
-static int64_t darwin_poll(KernelTask *task, const uint64_t args[8]) {
-    const GuestMemory *memory = task->process->memory;
-    const uint64_t addr = args[0];
-    const uint32_t nfds = (uint32_t)args[1];
-    const int timeout_ms = (int)args[2];
-    if (!(task->process->host ? task->process->host->events : NULL) || !(task->process->host ? task->process->host->events : NULL)->poll) return -LINUX_ENOSYS;
-    if (nfds > 4096) return -LINUX_EINVAL;
-    if (nfds && !addr) return -LINUX_EFAULT;
-    GuestPollFd stack_fds[64];
-    GuestPollFd *fds = nfds <= 64 ? stack_fds : malloc((size_t)nfds * sizeof(GuestPollFd));
-    if (!fds) return -LINUX_ENOMEM;
-    int64_t ret = 0;
-    if (nfds && guest_copy_in(memory, addr, fds, (size_t)nfds * sizeof(GuestPollFd))) {
-        ret = -LINUX_EFAULT;
-    } else {
-        int64_t rem = timeout_ms < 0 ? -1 : (int64_t)timeout_ms * 1000000LL;
-        ret = darwin_poll_files(task, fds, nfds, &rem);
-        if (ret >= 0 && nfds && guest_copy_out(memory, addr, fds, (size_t)nfds * sizeof(GuestPollFd)))
-            ret = -LINUX_EFAULT;
-    }
-    if (fds != stack_fds) free(fds);
-    return ret;
+    return kernel_guest_poll(task->process->memory, events, kernel_process_fds(task->process),
+                             args[0], (uint32_t)args[1], &rem, &source);
 }
 
 // Shadow supplies the guest registers at the return safe point, not during
@@ -15754,19 +15742,11 @@ static void darwin_wait_mask_end(KernelTask *task, int64_t result) {
 
 static int64_t darwin_select(KernelTask *task, const uint64_t args[8], int is_pselect) {
     const GuestMemory *memory = task->process->memory;
+    const GuestFdEventOps *events = task->process->host ? task->process->host->events : NULL;
     const int nfds = (int)args[0];
-    const uint64_t raddr = args[1], waddr = args[2], eaddr = args[3], taddr = args[4];
-    const uint64_t sigaddr = is_pselect ? args[5] : 0;
-    if (!(task->process->host ? task->process->host->events : NULL) || !(task->process->host ? task->process->host->events : NULL)->poll) return -LINUX_ENOSYS;
+    const uint64_t taddr = args[4], sigaddr = is_pselect ? args[5] : 0;
+    if (!events || !events->poll) return -LINUX_ENOSYS;
     if (nfds < 0 || nfds > 1024) return -LINUX_EINVAL;
-    const size_t bytes = ((size_t)nfds + 7u) / 8u;
-    uint8_t rbits[128] = {0}, wbits[128] = {0}, ebits[128] = {0};
-    if (bytes) {
-        if ((raddr && guest_copy_in(memory, raddr, rbits, bytes)) ||
-            (waddr && guest_copy_in(memory, waddr, wbits, bytes)) ||
-            (eaddr && guest_copy_in(memory, eaddr, ebits, bytes)))
-            return -LINUX_EFAULT;
-    }
     int64_t rem = -1;
     if (taddr) {
         if (is_pselect) {
@@ -15786,46 +15766,13 @@ static int64_t darwin_select(KernelTask *task, const uint64_t args[8], int is_ps
         if (guest_copy_in(memory, sigaddr, &dmask, sizeof(dmask))) return -LINUX_EFAULT;
         kernel_signal_wait_mask_begin(task, kernel_darwin_signal_mask(dmask, 0));
     }
-    GuestPollFd fds[1024];
-    size_t count = 0;
-    for (int fd = 0; fd < nfds; ++fd) {
-        uint16_t ev = 0;
-        if (raddr && (rbits[fd / 8] & (1u << (fd % 8)))) ev |= GUEST_EVENT_IN | GUEST_EVENT_RDNORM;
-        if (waddr && (wbits[fd / 8] & (1u << (fd % 8)))) ev |= GUEST_EVENT_OUT | GUEST_EVENT_WRNORM;
-        if (eaddr && (ebits[fd / 8] & (1u << (fd % 8)))) ev |= GUEST_EVENT_PRI;
-        if (ev) fds[count++] = (GuestPollFd){.fd = fd, .events = ev};
-    }
-    int64_t ret = darwin_poll_files(task, fds, count, &rem);
+    DarwinPoll poll = {.process = task->process};
+    GuestPollSource source = {.context = &poll, .scan = darwin_poll_scan, .disarm = darwin_poll_disarm};
+    const size_t bytes = ((size_t)nfds + 7u) / 8u;
+    int64_t ret = kernel_guest_select(memory, events, kernel_process_fds(task->process),
+                                      nfds, args[1], args[2], args[3], bytes, &rem, &source);
     if (sigaddr) darwin_wait_mask_end(task, ret);
-    if (ret < 0) return ret;
-    memset(rbits, 0, bytes);
-    memset(wbits, 0, bytes);
-    memset(ebits, 0, bytes);
-    int64_t total = 0;
-    for (size_t i = 0; i < count; ++i) {
-        uint16_t rev = fds[i].revents;
-        if (rev & 0x0020) return -LINUX_EBADF; // POLLNVAL
-        int fd = fds[i].fd;
-        if (raddr && (fds[i].events & GUEST_EVENT_IN) && (rev & (GUEST_EVENT_IN | GUEST_EVENT_RDNORM | GUEST_EVENT_HUP | GUEST_EVENT_ERR))) {
-            rbits[fd / 8] |= (uint8_t)(1u << (fd % 8));
-            ++total;
-        }
-        if (waddr && (fds[i].events & GUEST_EVENT_OUT) && (rev & (GUEST_EVENT_OUT | GUEST_EVENT_WRNORM | GUEST_EVENT_ERR))) {
-            wbits[fd / 8] |= (uint8_t)(1u << (fd % 8));
-            ++total;
-        }
-        if (eaddr && (fds[i].events & GUEST_EVENT_PRI) && (rev & GUEST_EVENT_PRI)) {
-            ebits[fd / 8] |= (uint8_t)(1u << (fd % 8));
-            ++total;
-        }
-    }
-    if (bytes) {
-        if ((raddr && guest_copy_out(memory, raddr, rbits, bytes)) ||
-            (waddr && guest_copy_out(memory, waddr, wbits, bytes)) ||
-            (eaddr && guest_copy_out(memory, eaddr, ebits, bytes)))
-            return -LINUX_EFAULT;
-    }
-    return total;
+    return ret;
 }
 
 static int darwin_sock_domain(int domain) {
