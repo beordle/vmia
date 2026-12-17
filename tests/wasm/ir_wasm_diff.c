@@ -759,7 +759,8 @@ static int check_fixed(const IrBlock *const *list, unsigned n, const unsigned ch
         }
     }
     const uint32_t modes[] = {IR_WASM_F_ACCESS_TEMPLATE, IR_WASM_F_COMPACT | IR_WASM_F_EDGE_REGS,
-                              IR_WASM_F_COMPACT | IR_WASM_F_EDGE_REGS | IR_WASM_F_ACCESS_TEMPLATE, 0};
+                              IR_WASM_F_COMPACT | IR_WASM_F_EDGE_REGS | IR_WASM_F_ACCESS_TEMPLATE,
+                              IR_WASM_F_AGGRESSIVE, 0};
     unsigned char saved[WINDOW];
     memcpy(saved, window_a, WINDOW);
     for (size_t m = 0; m < sizeof modes / sizeof modes[0]; ++m) {
@@ -1107,6 +1108,26 @@ static int check_chain_size(IrBlock *blocks, const IrBlock *const *list, IrInter
     if (size > 24 * 1024) {
         fprintf(stderr, "Wasm chain exceeds the 24 KiB budget (%zu bytes)\n", size);
         return 1;
+    }
+    // Inverted back-edge self-loop (pc_false == loop_pc): exercises IR_WASM_F_AGGRESSIVE's
+    // inverted OP_LOOP lifting both to completion and on mid-loop fuel exhaustion.
+    {
+        IrBlock *lb = &blocks[0];
+        ir_block_reset(lb, 0x2000);
+        ir_begin_insn(lb, 0x2000);
+        IrValue cnt = ir_get(lb, IR_I64, 8);
+        IrValue acc = ir_get(lb, IR_I64, 16);
+        IrValue nacc = ir_bin(lb, IR_ADD, acc, cnt);
+        IrValue ncnt = ir_bin(lb, IR_SUB, cnt, ir_const(lb, IR_I64, 1));
+        ir_put(lb, 16, nacc);
+        ir_put(lb, 8, ncnt);
+        IrValue done = ir_cmp(lb, IR_EQ, ncnt, ir_const(lb, IR_I64, 0));
+        ir_term_branch(lb, done, 0x2040, 0x2000); // branch-not-taken loops back to 0x2000
+        unsigned char lstate[STATE] = {0};
+        uint64_t init_cnt = 10, init_acc = 7;
+        memcpy(lstate + 8, &init_cnt, 8);
+        memcpy(lstate + 16, &init_acc, 8);
+        if (check_fixed(list, 1, lstate, interp, 20) || check_fixed(list, 1, lstate, interp, 4)) return 1;
     }
     return 0;
 }

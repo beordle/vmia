@@ -35,6 +35,7 @@ typedef struct {
 typedef struct {
     const char *cpu;
     const char *window;
+    int aggressive; // opt-in offline aggressive optimization (--opt=aggressive)
 } AotOptions;
 
 // A module of an image of modules: its bytes and their SHA-256, the file's name.

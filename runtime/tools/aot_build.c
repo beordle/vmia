@@ -64,7 +64,7 @@ static unsigned arch_named(const char *name) {
 
 static void usage(void) {
     fprintf(stderr, "usage: vmia-aot-build -o OUT [--target ARCH] [--guest ARCH] [-p PROFILE]... [--cpu BASELINE] "
-                    "[--window MODE] (--root DIR | FILE...)\n");
+                    "[--window MODE] [--opt default|aggressive] (--root DIR | FILE...)\n");
     exit(2);
 }
 
@@ -236,7 +236,17 @@ int main(int argc, char **argv) {
         else if (!strcmp(arg, "--root") && i + 1 < argc) root = argv[++i];
         else if (!strcmp(arg, "--cpu") && i + 1 < argc) options.cpu = argv[++i];
         else if (!strcmp(arg, "--window") && i + 1 < argc) options.window = argv[++i];
-        else if (!strcmp(arg, "--target") && i + 1 < argc) {
+        else if (!strcmp(arg, "--opt") && i + 1 < argc) {
+            const char *opt = argv[++i];
+            if (!strcmp(opt, "default")) options.aggressive = 0;
+            else if (!strcmp(opt, "aggressive")) options.aggressive = 1;
+            else usage();
+        } else if (!strncmp(arg, "--opt=", 6)) {
+            const char *opt = arg + 6;
+            if (!strcmp(opt, "default")) options.aggressive = 0;
+            else if (!strcmp(opt, "aggressive")) options.aggressive = 1;
+            else usage();
+        } else if (!strcmp(arg, "--target") && i + 1 < argc) {
             if (!(target = arch_named(argv[++i]))) usage();
         } else if (!strcmp(arg, "--guest") && i + 1 < argc) {
             if (!(guest = arch_named(argv[++i]))) usage();
