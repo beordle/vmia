@@ -5652,17 +5652,24 @@ static int64_t kernel_socket_op(const GuestSockets *sockets, GuestFdResource res
             if (!err) err = guest_socket_sandbox_address(0, NULL);
             if (err) return err;
         }
-        unsigned char *tmp = kernel_call_alloc(total ? total : 1);
-        if (!tmp) return -LINUX_ENOMEM;
+        void *direct = (msg.vector_count == 1 && total)
+                           ? guest_memory_span(sockets->memory, vecs[0].base.value, total)
+                           : NULL;
+        unsigned char stack_tmp[4096];
+        unsigned char *heap_tmp = (!direct && total > sizeof(stack_tmp)) ? kernel_call_alloc(total) : NULL;
+        if (!direct && total > sizeof(stack_tmp) && !heap_tmp) return -LINUX_ENOMEM;
+        unsigned char *tmp = direct ? (unsigned char *)direct : (heap_tmp ? heap_tmp : stack_tmp);
         if (writing) {
-            size_t off = 0;
-            for (size_t i = 0; i < msg.vector_count; ++i) {
-                if (vecs[i].length) guest_memory_read(sockets->memory, vecs[i].base.value, tmp + off, (size_t)vecs[i].length);
-                off += (size_t)vecs[i].length;
+            if (!direct) {
+                size_t off = 0;
+                for (size_t i = 0; i < msg.vector_count; ++i) {
+                    if (vecs[i].length) guest_memory_read(sockets->memory, vecs[i].base.value, tmp + off, (size_t)vecs[i].length);
+                    off += (size_t)vecs[i].length;
+                }
             }
             int64_t r = ops->sendto(resource.metadata, tmp, total, (uint32_t)args[2],
                                     msg.name ? addr : NULL, msg.name ? msg.name_length : 0);
-            kernel_call_free(tmp);
+            if (heap_tmp) kernel_call_free(heap_tmp);
             if (info && r >= 0) info->short_send = clipped || (size_t)r < total;
             return r;
         }
@@ -5674,13 +5681,15 @@ static int64_t kernel_socket_op(const GuestSockets *sockets, GuestFdResource res
             ? kernel_netlink_recvmsg(&resource, tmp, total, (uint32_t)args[2], name, name_len, &pid)
             : ops->recvfrom(resource.metadata, tmp, total, (uint32_t)args[2], name, name_len);
         if (n >= 0) {
-            size_t got = (size_t)n < total ? (size_t)n : total;
-            size_t off = 0;
-            for (size_t i = 0; i < msg.vector_count && off < got; ++i) {
-                size_t chunk = (size_t)vecs[i].length;
-                if (chunk > got - off) chunk = got - off;
-                if (chunk) guest_memory_write(sockets->memory, vecs[i].base.value, tmp + off, chunk);
-                off += chunk;
+            if (!direct) {
+                size_t got = (size_t)n < total ? (size_t)n : total;
+                size_t off = 0;
+                for (size_t i = 0; i < msg.vector_count && off < got; ++i) {
+                    size_t chunk = (size_t)vecs[i].length;
+                    if (chunk > got - off) chunk = got - off;
+                    if (chunk) guest_memory_write(sockets->memory, vecs[i].base.value, tmp + off, chunk);
+                    off += chunk;
+                }
             }
             if (msg.name) {
                 err = write_output(sockets, msg.name, args[1] + offsetof(GuestSocketMessage, name_length),
@@ -5700,7 +5709,7 @@ static int64_t kernel_socket_op(const GuestSockets *sockets, GuestFdResource res
             guest_memory_write(sockets->memory, args[1] + offsetof(GuestSocketMessage, control_length), &control_size, 8);
             guest_memory_write(sockets->memory, args[1] + offsetof(GuestSocketMessage, flags), &out_flags, 4);
         }
-        kernel_call_free(tmp);
+        if (heap_tmp) kernel_call_free(heap_tmp);
         return n;
     }
     case KSOCK_SHUTDOWN:

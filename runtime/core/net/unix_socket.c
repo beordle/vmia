@@ -1247,22 +1247,22 @@ static int install_right(UnixFile *self, const GuestSockets *sockets, Instance *
 
 // ---- Messages -----------------------------------------------------------------------------------
 
-static int read_vectors(const GuestSockets *sockets, uint64_t address, uint64_t count, GuestIOVec **out,
-                        size_t *total) {
+static int read_vectors(const GuestSockets *sockets, uint64_t address, uint64_t count,
+                        GuestIOVec *stack_buf, size_t stack_cap, GuestIOVec **out, size_t *total) {
     *out = NULL;
     *total = 0;
     if (count > GUEST_SOCKET_IOV_MAX) return -LINUX_EMSGSIZE;
     if (!count) return 0;
-    GuestIOVec *vectors = kernel_call_alloc((size_t)count * sizeof(*vectors));
+    GuestIOVec *vectors = count <= stack_cap ? stack_buf : kernel_call_alloc((size_t)count * sizeof(*vectors));
     if (!vectors) return -LINUX_ENOMEM;
     if (guest_copy_in(sockets->memory, address, vectors, (size_t)count * sizeof(*vectors))) {
-        kernel_call_free(vectors);
+        if (vectors != stack_buf) kernel_call_free(vectors);
         return -LINUX_EFAULT;
     }
     uint64_t sum = 0;
     for (uint64_t index = 0; index < count; ++index) {
         if ((int64_t)vectors[index].length < 0) {
-            kernel_call_free(vectors);
+            if (vectors != stack_buf) kernel_call_free(vectors);
             return -LINUX_EINVAL;
         }
         sum += vectors[index].length;
@@ -1281,8 +1281,10 @@ static int read_control(const GuestSockets *sockets, uint64_t control, uint64_t 
     *given_set = 0;
     if (!length) return 0;
     if (length > 64 * 1024) return -LINUX_ENOBUFS;
-    unsigned char *bytes = malloc((size_t)length);
-    if (!bytes) return -LINUX_ENOMEM;
+    unsigned char stack_bytes[256];
+    unsigned char *heap_bytes = length > sizeof(stack_bytes) ? malloc((size_t)length) : NULL;
+    if (length > sizeof(stack_bytes) && !heap_bytes) return -LINUX_ENOMEM;
+    unsigned char *bytes = heap_bytes ? heap_bytes : stack_bytes;
     int error = guest_copy_in(sockets->memory, control, bytes, (size_t)length) ? -LINUX_EFAULT : 0;
     for (size_t offset = 0; !error && offset + CMSG_HEADER <= length;) {
         uint64_t size;
@@ -1316,7 +1318,7 @@ static int read_control(const GuestSockets *sockets, uint64_t control, uint64_t 
         }
         offset += cmsg_align((size_t)size);
     }
-    free(bytes);
+    free(heap_bytes);
     return error;
 }
 
@@ -1353,13 +1355,14 @@ static int64_t send_message(UnixFile *file, const GuestSockets *sockets, const G
 static int64_t unix_sendmsg(void *obj, const GuestSockets *sockets, uint64_t address, uint32_t flags, int *short_send) {
     GuestSocketMessage message;
     if (guest_copy_in(sockets->memory, address, &message, sizeof(message))) return -LINUX_EFAULT;
+    GuestIOVec stack_vecs[16];
     GuestIOVec *vectors;
     size_t total;
-    int error = read_vectors(sockets, message.vectors, message.vector_count, &vectors, &total);
+    int error = read_vectors(sockets, message.vectors, message.vector_count, stack_vecs, 16, &vectors, &total);
     if (error) return error;
     int64_t result = send_message(obj, sockets, vectors, (size_t)message.vector_count, total, message.name,
                                   message.name_length, message.control, message.control_length, flags);
-    kernel_call_free(vectors);
+    if (vectors != stack_vecs) kernel_call_free(vectors);
     if (short_send && result >= 0) *short_send = (size_t)result < total;
     return result;
 }
@@ -1451,25 +1454,29 @@ static int64_t receive_message(UnixFile *file, const GuestSockets *sockets, uint
     GuestSocketMessage message;
     if (guest_copy_in(sockets->memory, message_address, &message, sizeof(message))) return -LINUX_EFAULT;
     if (flags & LINUX_MSG_OOB) return -LINUX_EINVAL;
+    GuestIOVec stack_vecs[16];
     GuestIOVec *vectors;
     size_t total;
-    int error = read_vectors(sockets, message.vectors, message.vector_count, &vectors, &total);
+    int error = read_vectors(sockets, message.vectors, message.vector_count, stack_vecs, 16, &vectors, &total);
     if (error) return error;
     int64_t passcred = 0;
     kernel_unix_get_option(file->view, file->ref, KERNEL_UNIX_OPTION_PASSCRED, &passcred);
     unsigned capacity = message.control ? rights_capacity(message.control_length, passcred != 0) : 0;
-    KernelUnixRight *rights = capacity ? kernel_call_alloc(capacity * sizeof(*rights)) : NULL;
+    KernelUnixRight stack_rights[8];
+    KernelUnixRight *rights = !capacity ? NULL
+                                        : capacity <= 8 ? stack_rights
+                                                        : kernel_call_alloc(capacity * sizeof(*rights));
     if (capacity && !rights) {
-        kernel_call_free(vectors);
+        if (vectors != stack_vecs) kernel_call_free(vectors);
         return -LINUX_ENOMEM;
     }
     Transfer transfer = {.memory = sockets->memory, .vectors = vectors, .count = (size_t)message.vector_count,
                          .total = total, .flags = flags, .received = rights, .capacity = capacity};
     int64_t result = receive_transfer(file, &transfer,
                                       nonblocking(file, flags & LINUX_MSG_DONTWAIT ? KOPEN_NONBLOCK : 0), 1);
-    kernel_call_free(vectors);
+    if (vectors != stack_vecs) kernel_call_free(vectors);
     if (result < 0) {
-        kernel_call_free(rights);
+        if (rights != stack_rights) kernel_call_free(rights);
         return result;
     }
     unsigned out_flags = 0;
@@ -1483,7 +1490,7 @@ static int64_t receive_message(UnixFile *file, const GuestSockets *sockets, uint
             kernel_unix_right_drop(file->view, &transfer.received[index], (flags & LINUX_MSG_PEEK) != 0);
         out_flags |= LINUX_MSG_CTRUNC;
     }
-    kernel_call_free(rights);
+    if (rights != stack_rights) kernel_call_free(rights);
     uint64_t base = message_address;
     if (message.name) {
         int none = transfer.info.from.kind == KERNEL_UNIX_NAME_NONE;
