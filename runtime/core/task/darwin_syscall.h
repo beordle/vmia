@@ -498,6 +498,8 @@ typedef struct {
         uint8_t triggered;
         uint16_t ident_next;   // 1-based next slot in kevent_ident_head bucket (0 = end)
         uint16_t ident_bucket; // 1-based bucket index when linked (0 = unlinked)
+        uint16_t virt_next;    // 1-based next slot in kevent_virtual_head list (0 = end)
+        uint16_t virt_prev;    // 1-based prev slot in kevent_virtual_head list (0 = head)
         uint32_t fd_generation;
     } kevents[1024];
     struct {
@@ -510,11 +512,14 @@ typedef struct {
     uint16_t kevent_high;
     uint16_t kevent_free_hint;
     uint16_t kevent_virtual_count;
+    uint16_t kevent_virtual_head; // 1-based head of active virtual-filter slots (0 = empty)
+    uint16_t kevent_fd_count;     // active non-virtual (FD) filter slots
     uint16_t kevent_ident_head[256]; // 1-based head slot per ident hash bucket (0 = empty)
     uint32_t port_slots;
     struct DarwinMachPacket *pkt_pool;
     uint32_t pkt_pool_count;
     uint16_t port_hints[2048][2]; // 2-way slot hints only. Validate the live name even after restore or reuse.
+    uint16_t channel_hints[256][2]; // 2-way slot hints for darwin_mach_send_alias(channel).
     DarwinPort *port_pages[DARWIN_PORT_PAGES]; // Stable slots while files, messages and waiters refer to them.
     KernelDarwinTaskPolicy local_policy; // standalone tasks without a process table
     DarwinWorkqueue workqueue;
