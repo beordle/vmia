@@ -593,7 +593,7 @@ export class WebGPUVk {
     const gpu = this.#device.createBuffer({
       size: gpuSize,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.UNIFORM | GPUBufferUsage.VERTEX |
-             GPUBufferUsage.INDEX | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+             GPUBufferUsage.INDEX | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
     });
     this.#buffers.set(id, {gpu, size: aligned, gpuSize, shadow: new Uint8Array(aligned), boundInBg: false});
     return 0;
@@ -1654,6 +1654,70 @@ export class WebGPUVk {
     return 0;
   }
 
+  drawIndirect(pipeId, indBufId, indOff = 0, drawCount = 1, stride = 16, vertexBufIds = [], bindings = []) {
+    const p = this.#pipelines.get(pipeId);
+    const indBuf = this.#buffers.get(indBufId);
+    if (!p || !indBuf || !this.#activePass || !drawCount) return 0;
+    if (this.#passPipeline !== p.pipeline) {
+      this.#activePass.setPipeline(p.pipeline);
+      this.#passPipeline = p.pipeline;
+      this.#passBindGroups.length = 0;
+    }
+    this.#bindGraphicsResources(this.#activePass, p, bindings);
+    for (let i = 0; i < vertexBufIds.length; ++i) {
+      const vb = vertexBufIds[i];
+      const id = typeof vb === 'object' && vb !== null ? vb.id : vb;
+      const off = typeof vb === 'object' && vb !== null ? (vb.offset || 0) : 0;
+      const b = this.#buffers.get(id);
+      if (b) this.#activePass.setVertexBuffer(i, b.gpu, off);
+    }
+    const step = stride >= 16 ? stride : 16;
+    for (let i = 0; i < drawCount; ++i) {
+      const off = indOff + i * step;
+      if (off + 16 <= (indBuf.gpuSize ?? indBuf.size)) this.#activePass.drawIndirect(indBuf.gpu, off);
+    }
+    return 0;
+  }
+
+  drawIndexedIndirect(pipeId, indBufId, indOff = 0, drawCount = 1, stride = 20, indexBufId = 0, indexFormat = 'uint32', vertexBufIds = [], bindings = []) {
+    const p = this.#pipelines.get(pipeId);
+    const indBuf = this.#buffers.get(indBufId);
+    const ib = this.#buffers.get(indexBufId);
+    if (!p || !indBuf || !ib || !this.#activePass || !drawCount) return 0;
+    let pipeObj = p;
+    if (p.isStrip && p.pipeDesc) {
+      pipeObj = p.stripPipelines.get(indexFormat);
+      if (!pipeObj) {
+        const activePipe = this.#device.createRenderPipeline({
+          ...p.pipeDesc,
+          primitive: {...p.pipeDesc.primitive, stripIndexFormat: indexFormat},
+        });
+        pipeObj = {...p, id: `${p.id}:${indexFormat}`, pipeline: activePipe};
+        p.stripPipelines.set(indexFormat, pipeObj);
+      }
+    }
+    if (this.#passPipeline !== pipeObj.pipeline) {
+      this.#activePass.setPipeline(pipeObj.pipeline);
+      this.#passPipeline = pipeObj.pipeline;
+      this.#passBindGroups.length = 0;
+    }
+    this.#bindGraphicsResources(this.#activePass, pipeObj, bindings);
+    for (let i = 0; i < vertexBufIds.length; ++i) {
+      const vb = vertexBufIds[i];
+      const id = typeof vb === 'object' && vb !== null ? vb.id : vb;
+      const off = typeof vb === 'object' && vb !== null ? (vb.offset || 0) : 0;
+      const b = this.#buffers.get(id);
+      if (b) this.#activePass.setVertexBuffer(i, b.gpu, off);
+    }
+    this.#activePass.setIndexBuffer(ib.gpu, indexFormat);
+    const step = stride >= 20 ? stride : 20;
+    for (let i = 0; i < drawCount; ++i) {
+      const off = indOff + i * step;
+      if (off + 20 <= (indBuf.gpuSize ?? indBuf.size)) this.#activePass.drawIndexedIndirect(indBuf.gpu, off);
+    }
+    return 0;
+  }
+
   createComputePipeline(id, shaderId, entryPoint = 'main') {
     const sh = this.#shaders.get(shaderId);
     if (!sh) return -22;
@@ -1971,6 +2035,17 @@ export class WebGPUVk {
         decodeDrawArgs(dv(), vbPtr, nvbuf, bindPtr, nbind);
         return this.drawIndexed(pid >>> 0, ic >>> 0, inst >>> 0, fi >>> 0, voff | 0, finst >>> 0, ibuf >>> 0, itype === 0 ? 'uint16' : 'uint32', scratchVbufs, scratchBindings);
       },
+      vk_draw_indirect: (pid, indBuf, offLo, offHi, cnt, stride, vbPtr, nvbuf, bindPtr, nbind) => {
+        decodeDrawArgs(dv(), vbPtr, nvbuf, bindPtr, nbind);
+        const off = (offHi >>> 0) * 0x100000000 + (offLo >>> 0);
+        return this.drawIndirect(pid >>> 0, indBuf >>> 0, off, cnt >>> 0, stride >>> 0, scratchVbufs, scratchBindings);
+      },
+      vk_draw_indexed_indirect: (pid, indBuf, offLo, offHi, cnt, stride, ibuf, itype, vbPtr, nvbuf, bindPtr, nbind) => {
+        decodeDrawArgs(dv(), vbPtr, nvbuf, bindPtr, nbind);
+        const off = (offHi >>> 0) * 0x100000000 + (offLo >>> 0);
+        return this.drawIndexedIndirect(pid >>> 0, indBuf >>> 0, off, cnt >>> 0, stride >>> 0, ibuf >>> 0, itype === 0 ? 'uint16' : 'uint32', scratchVbufs, scratchBindings);
+      },
+      vk_async_pending: () => (this.#pendingReads > 0 ? 1 : 0),
       vk_export_image: (iid, rid) => this.exportImage(iid >>> 0, rid >>> 0),
       vk_set_viewport: (x, y, w, h, minD, maxD) => this.setViewport(x, y, w, h, minD, maxD),
       vk_set_scissor: (x, y, w, h) => this.setScissor(x | 0, y | 0, w >>> 0, h >>> 0),
