@@ -326,6 +326,8 @@ function vkFormatToWebGPU(vkFmt) {
   case 43: return 'rgba8unorm-srgb';     // VK_FORMAT_R8G8B8A8_SRGB
   case 44: return 'bgra8unorm';          // VK_FORMAT_B8G8R8A8_UNORM
   case 50: return 'bgra8unorm-srgb';     // VK_FORMAT_B8G8R8A8_SRGB
+  case 51: return 'rgba8unorm';          // VK_FORMAT_A8B8G8R8_UNORM_PACK32
+  case 57: return 'rgba8unorm-srgb';     // VK_FORMAT_A8B8G8R8_SRGB_PACK32
   case 64: return 'rgb10a2unorm';        // VK_FORMAT_A2B10G10R10_UNORM_PACK32
   case 74: return 'r16uint';             // VK_FORMAT_R16_UINT
   case 75: return 'r16sint';             // VK_FORMAT_R16_SINT
@@ -802,11 +804,17 @@ export class WebGPUVk {
     const reqMips = ((usageBits >>> 20) & 0xF) + 1;
     const maxMips = is1D || sampleCount > 1 ? 1 : (Math.floor(Math.log2(Math.max(w, h))) + 1);
     const mipLevelCount = Math.max(1, Math.min(reqMips, maxMips));
+    const viewFormats = (format === 'rgba8unorm') ? ['rgba8unorm-srgb']
+      : (format === 'rgba8unorm-srgb') ? ['rgba8unorm']
+      : (format === 'bgra8unorm') ? ['bgra8unorm-srgb']
+      : (format === 'bgra8unorm-srgb') ? ['bgra8unorm']
+      : undefined;
     const texture = this.#device.createTexture({
       dimension: is3D ? '3d' : (is1D ? '1d' : '2d'),
       size: is1D ? [w] : (is3D || arrayLayers > 1 ? [w, h, arrayLayers] : [w, h]),
       mipLevelCount,
       format,
+      ...(viewFormats ? {viewFormats} : {}),
       sampleCount,
       usage,
     });
@@ -833,19 +841,25 @@ export class WebGPUVk {
     return 0;
   }
 
-  #getMipView(img, level) {
-    if (!img || img.mipLevelCount <= 1) return img?.view;
-    const lvl = Math.max(0, Math.min(level >>> 0, img.mipLevelCount - 1));
-    if (!img.mipViews) img.mipViews = new Array(img.mipLevelCount);
-    let v = img.mipViews[lvl];
+  #getRtView(img, level = 0, layer = 0) {
+    if (!img) return null;
+    const lvl = Math.max(0, Math.min(level >>> 0, Math.max(0, (img.mipLevelCount || 1) - 1)));
+    const lay = Math.max(0, Math.min(layer >>> 0, Math.max(0, (img.arrayLayers || 1) - 1)));
+    if (lvl === 0 && lay === 0 && (img.mipLevelCount || 1) <= 1 && (img.arrayLayers || 1) <= 1) return img.view;
+    if (!img.rtViews) img.rtViews = new Map();
+    const k = `${lvl}:${lay}`;
+    let v = img.rtViews.get(k);
     if (!v) {
-      // A render target or blit is one level of layer 0, as img.view is for an array.
-      v = img.texture.createView(img.arrayLayers > 1
-        ? {dimension: '2d', baseMipLevel: lvl, mipLevelCount: 1, baseArrayLayer: 0, arrayLayerCount: 1}
+      v = img.texture.createView((img.arrayLayers || 1) > 1
+        ? {dimension: '2d', baseMipLevel: lvl, mipLevelCount: 1, baseArrayLayer: lay, arrayLayerCount: 1}
         : {baseMipLevel: lvl, mipLevelCount: 1});
-      img.mipViews[lvl] = v;
+      img.rtViews.set(k, v);
     }
     return v;
+  }
+
+  #getMipView(img, level) {
+    return this.#getRtView(img, level, 0);
   }
 
   destroyImage(id) {
@@ -1079,6 +1093,16 @@ export class WebGPUVk {
             continue;
           }
           newParams.push(pp.raw);
+        }
+        // If VS lowered BuiltIn::ClipDistance to @location(12), inject fragment discard check.
+        if (vsCode.includes('/*_vmia_clip*/') && !fsCode.includes('@location(12)')) {
+          const clipOut = vsOuts.get(12);
+          if (clipOut) {
+            newParams.push(`@location(12) _vmia_clip: ${clipOut.type}`);
+            const cond = clipOut.type.startsWith('vec') ? `any(_vmia_clip < ${clipOut.type}(0.0))` : '_vmia_clip < 0.0';
+            injectedLets.push(`    if (${cond}) { discard; }`);
+            fsChanged = true;
+          }
         }
         if (fsChanged) {
           fsCode = fsCode.replace(fsFnMatch[0], `${fsFnMatch[1]}${newParams.join(', ')}${fsFnMatch[3]}\n${injectedLets.join('\n')}\n`);
@@ -1325,22 +1349,26 @@ export class WebGPUVk {
     return 0;
   }
 
-  beginRenderPass(colorImgId, depthImgId, clearColor = null, clearDepth = null, extraColors = null, clearStencil = null) {
+  beginRenderPass(colorImgId, depthImgId, clearColor = null, clearDepth = null, extraColors = null, clearStencil = null, rtSub = null) {
     this.endRenderPass();
     const colorImg = colorImgId ? this.#images.get(colorImgId) : null;
     const depthImg = depthImgId ? this.#images.get(depthImgId) : null;
     if (!colorImg && !depthImg) return 0;
     const refImg = colorImg || depthImg;
+    const c0Mip = rtSub?.c0Mip ?? 0;
+    const c0Layer = rtSub?.c0Layer ?? 0;
+    const dMip = rtSub?.dMip ?? 0;
+    const dLayer = rtSub?.dLayer ?? 0;
     if (colorImg) this.#lastRenderedImgId = colorImgId;
-    this.#activePassWidth = refImg.width;
-    this.#activePassHeight = refImg.height;
+    this.#activePassWidth = Math.max(1, refImg.width >>> c0Mip);
+    this.#activePassHeight = Math.max(1, refImg.height >>> c0Mip);
     if (!this.#activeEnc) this.#activeEnc = this.#device.createCommandEncoder();
     const fin = v => (Number.isFinite(v) ? v : 0);
     const safeColor = c => (c ? {r: fin(c.r), g: fin(c.g), b: fin(c.b), a: fin(c.a)} : undefined);
     const colorAttachments = [];
     if (colorImg) {
       colorAttachments.push({
-        view: colorImg.mipLevelCount > 1 ? this.#getMipView(colorImg, 0) : colorImg.view,
+        view: this.#getRtView(colorImg, c0Mip, c0Layer),
         loadOp: clearColor ? 'clear' : 'load',
         storeOp: 'store',
         clearValue: safeColor(clearColor),
@@ -1351,7 +1379,7 @@ export class WebGPUVk {
         const img = this.#images.get(ec.imgId);
         if (!img) continue;
         colorAttachments.push({
-          view: img.mipLevelCount > 1 ? this.#getMipView(img, 0) : img.view,
+          view: this.#getRtView(img, 0, 0),
           loadOp: ec.clearColor ? 'clear' : 'load',
           storeOp: 'store',
           clearValue: safeColor(ec.clearColor),
@@ -1363,7 +1391,7 @@ export class WebGPUVk {
       const hasStencil = depthImg.format.includes('stencil');
       const dClear = (clearDepth !== null && Number.isFinite(clearDepth)) ? Math.max(0, Math.min(1, clearDepth)) : 1.0;
       passDesc.depthStencilAttachment = {
-        view: depthImg.mipLevelCount > 1 ? this.#getMipView(depthImg, 0) : depthImg.view,
+        view: this.#getRtView(depthImg, dMip, dLayer),
         depthLoadOp: clearDepth !== null ? 'clear' : 'load',
         depthStoreOp: 'store',
         depthClearValue: dClear,
@@ -1987,6 +2015,7 @@ export class WebGPUVk {
         const sampId = rawRng >>> 0;
         const baseMip = Math.floor(rawRng / 0x100000000) & 0xff;
         const baseLayer = Math.floor(rawRng / 0x10000000000) & 0xff;
+        const isSrgbView = (Math.floor(rawRng / 0x1000000000000) & 1) !== 0;
         const img = imgId ? this.#images.get(imgId) : null;
         const samp = sampId ? this.#samplers.get(sampId) : null;
         const k = used?.get(`${g}:${slot}`);
@@ -1996,19 +2025,22 @@ export class WebGPUVk {
           let tag = `I${imgId}`;
           const wantDim = pipeObj.texDims?.get(`${g}:${slot}`);
           const wantDepthTex = Boolean(pipeObj.depthTexBindings?.has(`${g}:${slot}`));
+          const wantSrgb = isSrgbView && (img.format === 'rgba8unorm' || img.format === 'bgra8unorm');
           if (img.format && img.format.startsWith('depth') && img.sampleCount === 1) {
             view = wantDepthTex ? (img.sampleView || img.view) : this.#getFilterableDepthView(img);
             if (wantDepthTex) tag = `ID${imgId}`;
-          } else if (baseMip > 0 || baseLayer > 0 || (wantDim && !img.is3D && ((wantDim === '2d-array' && img.isCube) || (wantDim === '2d' && (img.isCube || img.arrayLayers > 1))))) {
+          } else if (wantSrgb || baseMip > 0 || baseLayer > 0 || (wantDim && !img.is3D && ((wantDim === '2d-array' && img.isCube) || (wantDim === '2d' && (img.isCube || img.arrayLayers > 1))))) {
             const bm = Math.min(baseMip, Math.max(0, (img.mipLevelCount || 1) - 1));
             const bl = Math.min(baseLayer, Math.max(0, (img.arrayLayers || 1) - 1));
-            const dim = wantDim || (img.isCube ? 'cube' : (img.arrayLayers > 1 ? '2d-array' : '2d'));
-            const sk = `${dim}:${bm}:${bl}`;
+            const dim = img.is3D ? '3d' : (wantDim || (img.isCube ? 'cube' : (img.arrayLayers > 1 ? '2d-array' : '2d')));
+            const fmt = wantSrgb ? `${img.format}-srgb` : undefined;
+            const sk = `${dim}:${bm}:${bl}:${fmt || ''}`;
             if (!img.subViews) img.subViews = new Map();
             view = img.subViews.get(sk);
             if (!view) {
               const vdesc = {dimension: dim, baseMipLevel: bm, baseArrayLayer: bl};
               if (dim === '2d') vdesc.arrayLayerCount = 1;
+              if (fmt) vdesc.format = fmt;
               view = img.texture.createView(vdesc);
               img.subViews.set(sk, view);
             }
@@ -2621,7 +2653,13 @@ export class WebGPUVk {
             extraColors.push({imgId, clearColor: cc});
           }
         }
-        return this.beginRenderPass(view.getUint32(p + 0, true), view.getUint32(p + 4, true), clearColor, clearDepth, extraColors, clearStencil);
+        const rtSub = (flags & 0xFFFF00) ? {
+          c0Mip: (flags >>> 8) & 0xF,
+          c0Layer: (flags >>> 12) & 0xF,
+          dMip: (flags >>> 16) & 0xF,
+          dLayer: (flags >>> 20) & 0xF,
+        } : null;
+        return this.beginRenderPass(view.getUint32(p + 0, true), view.getUint32(p + 4, true), clearColor, clearDepth, extraColors, clearStencil, rtSub);
       },
       vk_end_render_pass: () => { this.endRenderPass(); },
       vk_draw: (pid, vcnt, icnt, fv, fi, vbPtr, nvbuf, bindPtr, nbind) => {
