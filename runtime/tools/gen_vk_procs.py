@@ -59,6 +59,7 @@ ALIASES = [
     ("vkCmdBeginRenderPass2KHR", "vkCmdBeginRenderPass2_impl"),
     ("vkCmdEndRenderPass2KHR", "vkCmdEndRenderPass2_impl"),
     ("vkCmdNextSubpass2KHR", "vkCmdNextSubpass2_impl"),
+    ("vkGetPhysicalDeviceExternalBufferPropertiesKHR", "vkGetPhysicalDeviceExternalBufferProperties_impl"),
 ]
 
 # Skip generic helpers that are wired through ALIASES above.
