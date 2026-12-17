@@ -1738,13 +1738,330 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
             }
         }
     }
+    // Sanitize non-finite float literals (NaN/Inf) in global and function expressions:
+    // SPIR-V allows OpConstant NaN (e.g. folded 0.0/0.0), which WGSL/Naga forbids.
+    for (_, expr) in module.global_expressions.iter_mut() {
+        match expr {
+            naga::Expression::Literal(naga::Literal::F32(v)) if !v.is_finite() => *v = 0.0,
+            naga::Expression::Literal(naga::Literal::F64(v)) if !v.is_finite() => *v = 0.0,
+            _ => {}
+        }
+    }
+    fn sanitize_non_finite_exprs(func: &mut naga::Function) {
+        for (_, expr) in func.expressions.iter_mut() {
+            match expr {
+                naga::Expression::Literal(naga::Literal::F32(v)) if !v.is_finite() => *v = 0.0,
+                naga::Expression::Literal(naga::Literal::F64(v)) if !v.is_finite() => *v = 0.0,
+                _ => {}
+            }
+        }
+    }
+    // Topological lowering of Expression::ImageSample on Uint/Sint sampled textures to ImageLoad.
+    // Rebuilds func.expressions in-order so helper expressions always precede the ImageLoad handle
+    // (avoiding Naga's ForwardDependency validation error).
+    fn lower_int_image_samples(
+        func: &mut naga::Function,
+        types: &naga::UniqueArena<naga::Type>,
+        globals: &naga::Arena<naga::GlobalVariable>,
+    ) {
+        let mut targets = Vec::new();
+        for (h, expr) in func.expressions.iter() {
+            if let naga::Expression::ImageSample { image, .. } = expr {
+                if let naga::Expression::GlobalVariable(gv) = &func.expressions[*image] {
+                    if let TypeInner::Image {
+                        class: naga::ImageClass::Sampled {
+                            kind: naga::ScalarKind::Uint | naga::ScalarKind::Sint,
+                            multi: false,
+                        },
+                        ..
+                    } = types[globals[*gv].ty].inner
+                    {
+                        targets.push(h);
+                    }
+                }
+            }
+        }
+        if targets.is_empty() {
+            return;
+        }
+        let old_exprs = std::mem::take(&mut func.expressions);
+        let mut new_exprs = naga::Arena::<naga::Expression>::new();
+        let mut map: Vec<naga::Handle<naga::Expression>> = Vec::with_capacity(old_exprs.len());
+        let mut extra_emits: Vec<(naga::Handle<naga::Expression>, naga::Range<naga::Expression>)> = Vec::new();
+        let r = |m: &[naga::Handle<naga::Expression>], h: naga::Handle<naga::Expression>| -> naga::Handle<naga::Expression> {
+            m[h.index()]
+        };
+        let ro = |m: &[naga::Handle<naga::Expression>], o: Option<naga::Handle<naga::Expression>>| {
+            o.map(|h| m[h.index()])
+        };
+        for (old_h, old_e_ref) in old_exprs.iter() {
+            let old_e = old_e_ref.clone();
+            if targets.contains(&old_h) {
+                if let naga::Expression::ImageSample { image, coordinate, array_index, .. } = old_e {
+                    let m_img = r(&map, image);
+                    let m_coord = r(&map, coordinate);
+                    let m_arr = ro(&map, array_index);
+                    let zero_i = new_exprs.append(naga::Expression::Literal(naga::Literal::I32(0)), naga::Span::UNDEFINED);
+                    let qsize = new_exprs.append(
+                        naga::Expression::ImageQuery { image: m_img, query: naga::ImageQuery::Size { level: Some(zero_i) } },
+                        naga::Span::UNDEFINED,
+                    );
+                    let size_f = new_exprs.append(
+                        naga::Expression::As { expr: qsize, kind: naga::ScalarKind::Float, convert: Some(4) },
+                        naga::Span::UNDEFINED,
+                    );
+                    let scaled = new_exprs.append(
+                        naga::Expression::Binary { op: naga::BinaryOperator::Multiply, left: m_coord, right: size_f },
+                        naga::Span::UNDEFINED,
+                    );
+                    let icoord = new_exprs.append(
+                        naga::Expression::As { expr: scaled, kind: naga::ScalarKind::Sint, convert: Some(4) },
+                        naga::Span::UNDEFINED,
+                    );
+                    let new_h = new_exprs.append(
+                        naga::Expression::ImageLoad {
+                            image: m_img,
+                            coordinate: icoord,
+                            array_index: m_arr,
+                            sample: None,
+                            level: Some(zero_i),
+                        },
+                        naga::Span::UNDEFINED,
+                    );
+                    extra_emits.push((new_h, naga::Range::new_from_bounds(qsize, icoord)));
+                    map.push(new_h);
+                    continue;
+                }
+            }
+            let mapped = match old_e {
+                naga::Expression::Literal(l) => naga::Expression::Literal(l),
+                naga::Expression::Constant(c) => naga::Expression::Constant(c),
+                naga::Expression::Override(o) => naga::Expression::Override(o),
+                naga::Expression::ZeroValue(t) => naga::Expression::ZeroValue(t),
+                naga::Expression::Compose { ty, components } => naga::Expression::Compose {
+                    ty,
+                    components: components.into_iter().map(|c| r(&map, c)).collect(),
+                },
+                naga::Expression::Access { base, index } => naga::Expression::Access {
+                    base: r(&map, base),
+                    index: r(&map, index),
+                },
+                naga::Expression::AccessIndex { base, index } => naga::Expression::AccessIndex {
+                    base: r(&map, base),
+                    index,
+                },
+                naga::Expression::Splat { size, value } => naga::Expression::Splat {
+                    size,
+                    value: r(&map, value),
+                },
+                naga::Expression::Swizzle { size, vector, pattern } => naga::Expression::Swizzle {
+                    size,
+                    vector: r(&map, vector),
+                    pattern,
+                },
+                naga::Expression::FunctionArgument(i) => naga::Expression::FunctionArgument(i),
+                naga::Expression::GlobalVariable(g) => naga::Expression::GlobalVariable(g),
+                naga::Expression::LocalVariable(l) => naga::Expression::LocalVariable(l),
+                naga::Expression::Load { pointer } => naga::Expression::Load { pointer: r(&map, pointer) },
+                naga::Expression::ImageSample {
+                    image, sampler, gather, coordinate, array_index, offset, level, depth_ref,
+                } => naga::Expression::ImageSample {
+                    image: r(&map, image),
+                    sampler: r(&map, sampler),
+                    gather,
+                    coordinate: r(&map, coordinate),
+                    array_index: ro(&map, array_index),
+                    offset,
+                    level: match level {
+                        naga::SampleLevel::Auto => naga::SampleLevel::Auto,
+                        naga::SampleLevel::Zero => naga::SampleLevel::Zero,
+                        naga::SampleLevel::Exact(e) => naga::SampleLevel::Exact(r(&map, e)),
+                        naga::SampleLevel::Bias(e) => naga::SampleLevel::Bias(r(&map, e)),
+                        naga::SampleLevel::Gradient { x, y } => naga::SampleLevel::Gradient {
+                            x: r(&map, x),
+                            y: r(&map, y),
+                        },
+                    },
+                    depth_ref: ro(&map, depth_ref),
+                },
+                naga::Expression::ImageLoad { image, coordinate, array_index, sample, level } => {
+                    naga::Expression::ImageLoad {
+                        image: r(&map, image),
+                        coordinate: r(&map, coordinate),
+                        array_index: ro(&map, array_index),
+                        sample: ro(&map, sample),
+                        level: ro(&map, level),
+                    }
+                }
+                naga::Expression::ImageQuery { image, query } => naga::Expression::ImageQuery {
+                    image: r(&map, image),
+                    query: match query {
+                        naga::ImageQuery::Size { level } => naga::ImageQuery::Size { level: ro(&map, level) },
+                        other => other,
+                    },
+                },
+                naga::Expression::Unary { op, expr } => naga::Expression::Unary { op, expr: r(&map, expr) },
+                naga::Expression::Binary { op, left, right } => naga::Expression::Binary {
+                    op,
+                    left: r(&map, left),
+                    right: r(&map, right),
+                },
+                naga::Expression::Select { condition, accept, reject } => naga::Expression::Select {
+                    condition: r(&map, condition),
+                    accept: r(&map, accept),
+                    reject: r(&map, reject),
+                },
+                naga::Expression::Derivative { axis, ctrl, expr } => naga::Expression::Derivative {
+                    axis,
+                    ctrl,
+                    expr: r(&map, expr),
+                },
+                naga::Expression::Relational { fun, argument } => naga::Expression::Relational {
+                    fun,
+                    argument: r(&map, argument),
+                },
+                naga::Expression::Math { fun, arg, arg1, arg2, arg3 } => naga::Expression::Math {
+                    fun,
+                    arg: r(&map, arg),
+                    arg1: ro(&map, arg1),
+                    arg2: ro(&map, arg2),
+                    arg3: ro(&map, arg3),
+                },
+                naga::Expression::As { expr, kind, convert } => naga::Expression::As {
+                    expr: r(&map, expr),
+                    kind,
+                    convert,
+                },
+                naga::Expression::CallResult(f) => naga::Expression::CallResult(f),
+                naga::Expression::AtomicResult { ty, comparison } => naga::Expression::AtomicResult { ty, comparison },
+                naga::Expression::WorkGroupUniformLoadResult { ty } => naga::Expression::WorkGroupUniformLoadResult { ty },
+                naga::Expression::ArrayLength(e) => naga::Expression::ArrayLength(r(&map, e)),
+                naga::Expression::RayQueryProceedResult => naga::Expression::RayQueryProceedResult,
+                naga::Expression::RayQueryGetIntersection { query, committed } => {
+                    naga::Expression::RayQueryGetIntersection { query: r(&map, query), committed }
+                }
+                naga::Expression::SubgroupBallotResult => naga::Expression::SubgroupBallotResult,
+                naga::Expression::SubgroupOperationResult { ty } => naga::Expression::SubgroupOperationResult { ty },
+            };
+            let new_h = new_exprs.append(mapped, naga::Span::UNDEFINED);
+            map.push(new_h);
+        }
+        func.expressions = new_exprs;
+        let old_named = std::mem::take(&mut func.named_expressions);
+        for (h, name) in old_named {
+            func.named_expressions.insert(map[h.index()], name);
+        }
+        fn remap_block(
+            block: &mut naga::Block,
+            map: &[naga::Handle<naga::Expression>],
+            extra: &[(naga::Handle<naga::Expression>, naga::Range<naga::Expression>)],
+        ) {
+            let old = std::mem::take(block);
+            for (stmt, span) in old.span_into_iter() {
+                match stmt {
+                    naga::Statement::Emit(range) => {
+                        for old_h in range {
+                            let nh = map[old_h.index()];
+                            if let Some((_, er)) = extra.iter().find(|(t, _)| *t == nh) {
+                                block.push(naga::Statement::Emit(er.clone()), span);
+                            }
+                            block.push(naga::Statement::Emit(naga::Range::new_from_bounds(nh, nh)), span);
+                        }
+                    }
+                    naga::Statement::Block(mut b) => {
+                        remap_block(&mut b, map, extra);
+                        block.push(naga::Statement::Block(b), span);
+                    }
+                    naga::Statement::If { condition, mut accept, mut reject } => {
+                        remap_block(&mut accept, map, extra);
+                        remap_block(&mut reject, map, extra);
+                        block.push(naga::Statement::If { condition: map[condition.index()], accept, reject }, span);
+                    }
+                    naga::Statement::Switch { selector, mut cases } => {
+                        for c in &mut cases {
+                            remap_block(&mut c.body, map, extra);
+                        }
+                        block.push(naga::Statement::Switch { selector: map[selector.index()], cases }, span);
+                    }
+                    naga::Statement::Loop { mut body, mut continuing, break_if } => {
+                        remap_block(&mut body, map, extra);
+                        remap_block(&mut continuing, map, extra);
+                        block.push(naga::Statement::Loop {
+                            body,
+                            continuing,
+                            break_if: break_if.map(|h| map[h.index()]),
+                        }, span);
+                    }
+                    naga::Statement::Return { value } => {
+                        block.push(naga::Statement::Return { value: value.map(|h| map[h.index()]) }, span);
+                    }
+                    naga::Statement::Store { pointer, value } => {
+                        block.push(naga::Statement::Store {
+                            pointer: map[pointer.index()],
+                            value: map[value.index()],
+                        }, span);
+                    }
+                    naga::Statement::ImageStore { image, coordinate, array_index, value } => {
+                        block.push(naga::Statement::ImageStore {
+                            image: map[image.index()],
+                            coordinate: map[coordinate.index()],
+                            array_index: array_index.map(|h| map[h.index()]),
+                            value: map[value.index()],
+                        }, span);
+                    }
+                    naga::Statement::Atomic { pointer, fun, value, result } => {
+                        let mapped_fun = match fun {
+                            naga::AtomicFunction::Exchange { compare } => naga::AtomicFunction::Exchange {
+                                compare: compare.map(|h| map[h.index()]),
+                            },
+                            other => other,
+                        };
+                        block.push(naga::Statement::Atomic {
+                            pointer: map[pointer.index()],
+                            fun: mapped_fun,
+                            value: map[value.index()],
+                            result: result.map(|h| map[h.index()]),
+                        }, span);
+                    }
+                    naga::Statement::ImageAtomic { image, coordinate, array_index, fun, value } => {
+                        block.push(naga::Statement::ImageAtomic {
+                            image: map[image.index()],
+                            coordinate: map[coordinate.index()],
+                            array_index: array_index.map(|h| map[h.index()]),
+                            fun,
+                            value: map[value.index()],
+                        }, span);
+                    }
+                    naga::Statement::WorkGroupUniformLoad { pointer, result } => {
+                        block.push(naga::Statement::WorkGroupUniformLoad {
+                            pointer: map[pointer.index()],
+                            result: map[result.index()],
+                        }, span);
+                    }
+                    naga::Statement::Call { function, arguments, result } => {
+                        block.push(naga::Statement::Call {
+                            function,
+                            arguments: arguments.into_iter().map(|h| map[h.index()]).collect(),
+                            result: result.map(|h| map[h.index()]),
+                        }, span);
+                    }
+                    other => block.push(other, span),
+                }
+            }
+        }
+        remap_block(&mut func.body, &map, &extra_emits);
+    }
     let is_vertex_only = !module.entry_points.is_empty()
         && module.entry_points.iter().all(|ep| ep.stage == naga::ShaderStage::Vertex);
     for (_, func) in module.functions.iter_mut() {
+        sanitize_non_finite_exprs(func);
         lower_vec_logical_ops(func, &module.types, &module.global_variables);
+        lower_int_image_samples(func, &module.types, &module.global_variables);
     }
     for ep in module.entry_points.iter_mut() {
+        sanitize_non_finite_exprs(&mut ep.function);
         lower_vec_logical_ops(&mut ep.function, &module.types, &module.global_variables);
+        lower_int_image_samples(&mut ep.function, &module.types, &module.global_variables);
     }
     // Deduplicate Statement::Emit ranges so Naga's validator never fails with
     // ExpressionAlreadyInScope when SPIR-V CFG merges or our IR passes leave an

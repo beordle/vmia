@@ -31,7 +31,9 @@ typedef struct HostVkApi {
     void (*destroy_image)(void *ctx, uint32_t img_id);
     int (*create_sampler)(void *ctx, uint32_t samp_id, uint32_t mag, uint32_t min, uint32_t addr_u, uint32_t addr_v);
     void (*destroy_sampler)(void *ctx, uint32_t samp_id);
-    int (*copy_buffer_to_image)(void *ctx, uint32_t buf_id, uint32_t img_id, uint32_t width, uint32_t height, uint32_t bytes_per_row);
+    int (*copy_buffer_to_image)(void *ctx, uint32_t buf_id, uint32_t img_id, uint32_t width, uint32_t height,
+                                uint32_t bytes_per_row, uint32_t dst_x, uint32_t dst_y, uint32_t dst_z,
+                                uint32_t mip_level);
     int (*create_graphics_pipeline)(void *ctx, const VkWireGraphicsPipelineDesc *desc);
     int (*begin_render_pass)(void *ctx, const VkWireRenderPassBegin *rp);
     void (*end_render_pass)(void *ctx);

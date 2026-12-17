@@ -263,8 +263,13 @@ static int exec_one(HostVk *vk, VkContext *vc, uint32_t op, const unsigned char 
     }
     case VK_OP_COPY_BUFFER_TO_IMAGE: {
         if (plen < 20) return -LINUX_EINVAL;
+        uint32_t dst_x = plen >= 24 ? r32(p + 20) : 0u;
+        uint32_t dst_y = plen >= 28 ? r32(p + 24) : 0u;
+        uint32_t dst_z = plen >= 32 ? r32(p + 28) : 0u;
+        uint32_t mip   = plen >= 36 ? r32(p + 32) : 0u;
         return vk->api.copy_buffer_to_image
-            ? vk->api.copy_buffer_to_image(vk->api.ctx, r32(p), r32(p + 4), r32(p + 8), r32(p + 12), r32(p + 16))
+            ? vk->api.copy_buffer_to_image(vk->api.ctx, r32(p), r32(p + 4), r32(p + 8), r32(p + 12), r32(p + 16),
+                                           dst_x, dst_y, dst_z, mip)
             : 0;
     }
     case VK_OP_CREATE_GRAPHICS_PIPELINE: {
