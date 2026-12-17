@@ -44,7 +44,7 @@
 | 问题 | 位置 | 处理 |
 | --- | --- | --- |
 | ~~`MAP_LOCKED` is the only way memory becomes locked~~ | ~~`core/mm/mm.c` (`GUEST_LOCKED`)~~ | Fixed, on every host at once: `mlock`, `munlock`, `mlock2`, `mlockall` and `munlockall` (both architectures' table entries, `core/syscall.c` `lock_memory`) set and clear `GUEST_LOCKED` in core's region list (`mm_lock`, `mm_lock_all`) with no host call; `MCL_FUTURE` is `GuestMemory.default_flags`, which `mmap` and `brk` add and a snapshot keeps (PROCESS, grown); a fork child drops both (`mm_forked` where the host forks itself, `fork_region` in `mm_fork_copy`, the Windows child's regions). `tests/linux/smoke.c` `mlock`, `mlockall`. Left: `RLIMIT_MEMLOCK` is not enforced (Linux's `EPERM`/`ENOMEM` for an unprivileged process over it), and mlock of part of the stack leaves the stack's mark as it is (the stack is one region). |
-| `madvise(MADV_DONTNEED)` of a private file mapping keeps what the guest wrote on Windows, and on macOS where the host keeps no file for it | `host/win32/memory.c` (`discard` skips views); `host/darwin/guest_advice.c` | Linux reads the file's pages again (`MmHost.advise`, core/mm/mm.h). macOS does, through `mm_advise_discarding`, for the mappings its host made from a file; a mapping a snapshot restored or core's mremap copied (anonymous memory to the host) keeps its pages. Windows discards private memory only, and also takes `MADV_FREE` of shared memory, which Linux refuses: it could use `mm_advise_discarding` the same way. The legacy macOS path (no checkpoint, no window: `guest_madvise` in `darwin_guest.c`) only zeroes anonymous memory. |
+| `madvise(MADV_DONTNEED)` of a private file mapping that is a copy of the file's bytes keeps what the guest wrote on Windows and macOS | `host/win32/memory.c` (`discard_range`); `host/darwin/guest_advice.c` | Both macOS and Windows now go through `mm_advise_discarding` (so `MADV_FREE` on shared memory is refused and copy-on-write section/file views refresh from the backing file via `refresh_view` / file mapping); only private file mappings backed by an anonymous copy (snapshot-restored, `mremap`-copied, or `pread`-copied image files) keep their bytes. The legacy macOS path (no checkpoint, no window: `guest_madvise` in `darwin_guest.c`) only zeroes anonymous memory. |
 | ~~`brk` 在 macOS 和 Windows ARM64 上不增长，只返回保存的值~~ | `host/darwin/darwin_guest.c`、`host/win32/shadow_aarch64.c` | 已消除：每个 worker 都经 `core/mm/mm.c` 的 `mm_brk`，堆紧接程序最后一个段（Windows ARM64 用 `windows_brk`，与 x64 同一个；macOS 用进程的 MmSpace）。剩下：macOS 上 core/mm 不管的内存（固定地址程序在宿主自己的内存里，没有 `--debug window`）堆仍不动。Windows ARM64、macOS 都只编译过 |
 | ~~Windows x64 上有 futex 等待者时 `munmap`、`mremap` 返回 `EBUSY`，Linux 不会~~ | `windows/worker.c` | 已消除：等待者按地址登记，内存没了也继续等，直到被唤醒或超时，与 Linux 相同 |
 | ~~Windows 上 `MAP_FIXED_NOREPLACE` 和 `mincore` 返回 `ENOSYS`；文件映射只支持私有的拷贝方式~~ | `windows/memory.c` | 已消除：前两项在 `core/mm/mm.c`；`MAP_SHARED` 的宿主文件映射是 section 视图，写入到达文件（04-kernel.md 的“Windows 的共享文件映射”） |
@@ -204,7 +204,7 @@ Everything here is compiled only: nothing of the shared `vmia` has run on a Mac 
 | 问题 | 位置 | 处理 |
 | --- | --- | --- |
 | `group_fd` 不支持，返回 `EOPNOTSUPP`（perf 退回逐个打开） | `core/perf/perf.c` 的 `kernel_perf_open` | 单独立项 |
-| `mmap` 不检查偏移，`MAP_PRIVATE` 和只读映射（overwrite 模式）不拒绝 | `core/perf/perf.c` 的 `file_memory_object` | 单独修 |
+| `mmap` 不检查偏移，`MAP_PRIVATE` 和只读映射（overwrite 模式）不拒绝 | `core/perf/perf.c` 的 `file_memory_object` | 非零偏移已拒（`-EINVAL`）；`MAP_PRIVATE` 与只读覆盖模式待 `memory_object` 传入映射标志后再拒 |
 | Windows 的 fork 和经新 worker 的 `execve` 不带 perf 描述符，新进程也拿不到任务的事件列表（`inherit` 不跟过去） | 描述符表的序列化（`host/win32/shadow_x86_64.c`） | 单独修；未在 Windows 上运行验证 |
 | macOS 和 Windows 没有逐线程缺页数，`page-faults` 只含 guest 自己的 `SIGSEGV`/`SIGBUS`；`context-switches` 只计阻塞 | `host/*/host_sync.c` 的 `host_thread_faults` | 单独修 |
 | ~~macOS x86-64 的环是具名共享内存，worker 崩溃时名字会留下~~ | 已消除：Rosetta worker 是实例的进程，用实例的 perf | |
@@ -273,7 +273,7 @@ macOS 和 Windows 上的原地执行（macOS 的原地静态 PIE、双映射 JIT
 
 | 问题 | 位置 | 处理 |
 | --- | --- | --- |
-| 恢复时不清零 `MADV_WIPEONFORK` 的内存。Linux 的 fork 和虚拟机克隆（vmgenid、`add_vmfork_randomness`）都让这类内存变成零，用户态随机数生成器（OpenSSL 的 DRBG、glibc 的 `vgetrandom` 状态等）据此知道要重新播种；我们的恢复照原样装回，两个副本产生相同的随机流 | `core/snapshot/` 的恢复路径；`GUEST_WIPEONFORK` 在 `core/mm/mm.c` 只用于 fork | 单独修：恢复时按 `GUEST_WIPEONFORK` 清零这些区间，放在 core，对所有宿主一样 |
+| ~~恢复时不清零 `MADV_WIPEONFORK` 的内存。Linux 的 fork 和虚拟机克隆（vmgenid、`add_vmfork_randomness`）都让这类内存变成零，用户态随机数生成器（OpenSSL 的 DRBG、glibc 的 `vgetrandom` 状态等）据此知道要重新播种；我们的恢复照原样装回，两个副本产生相同的随机流~~ | `core/snapshot/snapshot.c` | 已消除：`restore_pages`、`restore_pages_compressed` 与 `restore_pack_pages` 跳过带 `GUEST_WIPEONFORK` 的区间，使其在立即与懒恢复下均保持全零，跨宿主统一生效 |
 | `getrandom` 系统调用每次从宿主取熵，恢复后不会重复，没有问题；但 vDSO 没有 `vgetrandom`，将来加上时它的代数计数也要在恢复时推进 | `core/task/vdso.h` | 加 `vgetrandom` 时一并处理 |
 | 程序自己在内存里缓存、又不用 `MADV_WIPEONFORK` 的熵（只靠 `getpid` 变化判断 fork），恢复后 pid 不变，不会重新播种。Linux 的虚拟机克隆也有同样的问题，只能由程序自己处理 | — | 记录，不修；在 11-snapshot.md 的使用说明里写明"一个快照恢复多份时的随机数" |
 
@@ -465,7 +465,7 @@ Per-thread credentials live in the process table (record v3); core/ makes every 
 
 | Gap | State | Handling |
 | --- | --- | --- |
-| `nosuid` does not reach `execve` | `kernel_cred_on_exec` passes `nosuid` 0: with `--allow-setuid`, a set-ID file on a `nosuid` mount (a user's `mount`) counts | pass the mount's `KERNEL_MOUNT_NOSUID` from `exec_credentials` |
+| ~~`nosuid` does not reach `execve`~~ | Fixed: `kernel_files_mount_flags` queries the executed binary's mount flags in `core/task/sys_exec.c`, records `KernelExec.nosuid`, and `exec_credentials` passes it to `kernel_cred_on_exec` -> `kernel_cred_exec`. | |
 | The standard user's files have no record | A file of the `--user` identity without special bits stores nothing, so it changes owner with the next instance's `--user` | by design (15-credentials.md, section 4); a shared directory used under different `--user`s sees it |
 | `fchown`/`fchmod` through an overlay's lower-layer descriptor | A read-only open of a lower file returns the lower file system's descriptor: the change reaches the lower layer (or fails on an image) where Linux copies up | wrap lower descriptors, or copy up on `fchown`/`fchmod` |
 | Start directory and root not search-checked | Only the directories a path passes through are; `chdir` checks its target | check the cwd and root when a relative or absolute walk starts |
@@ -561,7 +561,7 @@ Linux 在这台机器上启用了五级页表（`/proc/cpuinfo` 有 `la57`），
 | 问题 | 位置 | 处理 |
 | --- | --- | --- |
 | shadow 引擎原生执行 guest 的指令，五级主机上 guest 访问 57 位内规范、48 位内不规范的地址得到 `SEGV_MAPERR`（带地址），四级主机和解释器上是 `SI_KERNEL` 的 #GP/#SS；快照迁移前后同一程序看到的信号不同 | `engine/shadow/x86_64.c` 的故障路径（把这种缺页改报成 #GP/#SS） | 单独修 |
-| CPUID 0x80000008 的线性地址位数照搬主机（五级主机上是 57），与 guest 的四级地址空间不符 | `abi/cpu_model.c` 的 `default` 分支 | 单独修：具名基线给 48 |
+| ~~CPUID 0x80000008 的线性地址位数照搬主机（五级主机上是 57），与 guest 的四级地址空间不符~~ | `abi/cpu_model.c` (`guest_cpu_x86_cpuid`) | 已消除：具名基线将 `0x80000008` `EAX[15:8]` 钳制为 48（保留物理地址位数），`tests/core/test_cpu_model.c` 覆盖 |
 
 ### Linux ARM64 (GitHub hosted runner `ubuntu-24.04-arm`, Neoverse-N2, 4 KiB pages, 2026-12-14)
 

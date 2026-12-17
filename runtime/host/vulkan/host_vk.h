@@ -48,6 +48,8 @@ typedef struct HostVkApi {
                       int32_t sx0, int32_t sy0, int32_t sx1, int32_t sy1,
                       int32_t dx0, int32_t dy0, int32_t dx1, int32_t dy1, uint32_t filter);
     int (*resolve_image)(void *ctx, uint32_t src_id, uint32_t dst_id, uint32_t width, uint32_t height);
+    int (*copy_image_to_buffer)(void *ctx, uint32_t img_id, uint32_t buf_id, uint32_t x, uint32_t y,
+                                uint32_t width, uint32_t height, uint32_t bytes_per_row, uint32_t dst_off);
     void (*destroy)(void *ctx);
 } HostVkApi;
 

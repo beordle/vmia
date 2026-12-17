@@ -47,6 +47,19 @@ typedef struct Wasm32HostOps {
     int (*check_snapshot)(void *ctx, int *exit_after_snap);
     // Optional: called with encoded VMIAWASM v3 snapshot bytes once captured.
     void (*on_snapshot)(void *ctx, const uint8_t *snap_bytes, size_t snap_size);
+    // Optional: host-supplied executable JIT code arena (MAP_JIT on macOS, RWX mmap on Linux).
+    // When NULL, the engine runs purely in the portable interpreter.
+    uint8_t *jit_code_base;
+    size_t jit_code_cap;
+    void (*jit_write_begin)(void *ctx);
+    void (*jit_write_end)(void *ctx, void *ptr, size_t len);
+    // Optional: 8 GiB (4 GiB address space + 4 GiB guard) virtual memory reservation for
+    // zero-bounds-check JIT loads/stores with host SIGSEGV/SIGBUS/VEH OOB fault trapping.
+    uint8_t *(*mem_reserve)(void *ctx, size_t *out_reserved_bytes);
+    int (*mem_commit)(void *ctx, uint8_t *base, size_t old_bytes, size_t new_bytes);
+    void (*mem_release)(void *ctx, uint8_t *base, size_t reserved_bytes);
+    int (*jit_call_guarded)(void *ctx, int (*fn)(void *), void *arg,
+                            uint8_t *mem_base, size_t mem_reserved);
 } Wasm32HostOps;
 
 // Create a VM instance bound to host callbacks.
@@ -72,18 +85,5 @@ int wasm32_vm_run(Wasm32Vm *vm, const uint8_t *raw_wasm, size_t raw_size,
 // and resume execution to completion. Returns process exit status (0..255), or 125 on error.
 int wasm32_vm_restore_and_run(Wasm32Vm *vm, const uint8_t *snap_bytes, size_t snap_size,
                               char *err_buf, size_t err_cap);
-
-// Streaming Asyncify instrumentor (bit-exact match with runtime/embed/js/wasm_stream_instrument.mjs).
-typedef struct Wasm32AsyncifyResult {
-    uint8_t *bytes;
-    size_t size;
-    int dynamic_async_base;
-    uint32_t async_base;
-    int instrumented;
-} Wasm32AsyncifyResult;
-
-// Instrument raw Wasm32 bytes with VMIA streaming Asyncify. Caller frees result->bytes.
-// Returns 0 on success, -1 on error.
-int wasm32_asyncify_instrument(const uint8_t *raw, size_t raw_size, Wasm32AsyncifyResult *out);
 
 #endif

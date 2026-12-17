@@ -458,6 +458,8 @@ export class WebGPUVk {
   #exported = new Map();  // virtio-gpu resId -> imgId
   #activeEnc = null;
   #activePass = null;
+  #activeDepthImg = null;
+  #depthCopyPipe = null;
   #activePassWidth = 0;
   #activePassHeight = 0;
   #pendingViewport = null;
@@ -471,6 +473,10 @@ export class WebGPUVk {
   #blitUbo = null;
   #fanIb = null;
   #fanIbMaxVerts = 0;             // 16B GPUBuffer for UV rect
+  #passPipeline = null;
+  #passBindGroups = [];           // group index -> last bound GPUBindGroup in active pass
+  #bgGroupPool = [];              // reusable per-group scratch buckets for #bindGraphicsResources
+  #bgActiveGroups = [];
 
   constructor(device, adapterInfo = null) {
     this.#device = device;
@@ -589,14 +595,21 @@ export class WebGPUVk {
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.UNIFORM | GPUBufferUsage.VERTEX |
              GPUBufferUsage.INDEX | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
     });
-    this.#buffers.set(id, {gpu, size: aligned, gpuSize, shadow: new Uint8Array(aligned)});
+    this.#buffers.set(id, {gpu, size: aligned, gpuSize, shadow: new Uint8Array(aligned), boundInBg: false});
     return 0;
+  }
+
+  #evictBindGroups(token) {
+    if (this.#bindGroupCache.size === 0) return;
+    for (const key of this.#bindGroupCache.keys()) {
+      if (key.includes(token)) this.#bindGroupCache.delete(key);
+    }
   }
 
   destroyBuffer(id) {
     const b = this.#buffers.get(id);
     if (b) {
-      this.#bindGroupCache.clear();
+      if (b.boundInBg) this.#evictBindGroups(`:B${id}:`);
       b.gpu.destroy();
       this.#buffers.delete(id);
     }
@@ -606,14 +619,16 @@ export class WebGPUVk {
     const b = this.#buffers.get(id);
     if (!b) return -22;
     const off = Number(offset);
-    if (off + bytes.byteLength <= b.shadow.byteLength) b.shadow.set(bytes, off);
-    const alignedLen = (bytes.byteLength + 3) & ~3;
-    if (alignedLen === bytes.byteLength && (off & 3) === 0) {
-      this.#device.queue.writeBuffer(b.gpu, off, bytes);
-    } else {
+    if (off + bytes.byteLength <= b.shadow.byteLength) {
+      b.shadow.set(bytes, off);
       const aOff = off & ~3;
       const end = Math.min(b.size, (off + bytes.byteLength + 3) & ~3);
       this.#device.queue.writeBuffer(b.gpu, aOff, b.shadow.subarray(aOff, end));
+      return 0;
+    }
+    const alignedLen = (bytes.byteLength + 3) & ~3;
+    if (alignedLen === bytes.byteLength && (off & 3) === 0) {
+      this.#device.queue.writeBuffer(b.gpu, off, bytes);
     }
     return 0;
   }
@@ -711,7 +726,9 @@ export class WebGPUVk {
     const format = vkFormatToWebGPU(vkFormat);
     const isDepth = format.startsWith('depth');
     const sampleCount = ((usageBits >>> 28) & 0xf) > 1 ? 4 : 1;
-    const is1D = ((usageBits & (1 << 27)) !== 0) && ((usageBits & 0x10) === 0) && !isDepth && sampleCount === 1;
+    // All VK_IMAGE_TYPE_1D textures are backed by 2D textures of height=1 (with glsl2wgsl
+    // lowering ImageDimension::D1 -> D2) so RenderAttachment, blit, and 1D sampling all work.
+    const is1D = false;
     const usage = is1D
       ? (GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST)
       : sampleCount > 1
@@ -722,22 +739,56 @@ export class WebGPUVk {
           : (GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING |
              GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST);
     const w = Math.max(1, width), h = is1D ? 1 : Math.max(1, height);
+    const isCube = ((usageBits & (1 << 26)) !== 0) && !is1D && sampleCount === 1;
+    const arrayLayers = is1D || sampleCount > 1 ? 1 : (isCube ? 6 : (((usageBits >>> 12) & 0xFF) + 1));
+    const reqMips = ((usageBits >>> 20) & 0xF) + 1;
+    const maxMips = is1D || sampleCount > 1 ? 1 : (Math.floor(Math.log2(Math.max(w, h))) + 1);
+    const mipLevelCount = Math.max(1, Math.min(reqMips, maxMips));
     const texture = this.#device.createTexture({
       dimension: is1D ? '1d' : '2d',
-      size: is1D ? [w] : [w, h],
+      size: is1D ? [w] : (arrayLayers > 1 ? [w, h, arrayLayers] : [w, h]),
+      mipLevelCount,
       format,
       sampleCount,
       usage,
     });
-    const sampleView = (isDepth && format.includes('stencil')) ? texture.createView({aspect: 'depth-only'}) : texture.createView();
-    this.#images.set(id, {texture, view: texture.createView(), sampleView, width: w, height: h, format, sampleCount, dimension: is1D ? '1d' : '2d'});
+    const view = arrayLayers > 1
+      ? texture.createView({dimension: '2d', baseArrayLayer: 0, arrayLayerCount: 1})
+      : texture.createView();
+    const sampleView = isCube
+      ? texture.createView({dimension: 'cube'})
+      : arrayLayers > 1
+        ? texture.createView({dimension: '2d-array'})
+        : (isDepth && format.includes('stencil'))
+          ? texture.createView({aspect: 'depth-only'})
+          : texture.createView();
+    this.#images.set(id, {
+      texture, view, sampleView,
+      width: w, height: h, format, sampleCount, arrayLayers, isCube, mipLevelCount, mipViews: null,
+      dimension: is1D ? '1d' : '2d', boundInBg: false,
+    });
     return 0;
+  }
+
+  #getMipView(img, level) {
+    if (!img || img.mipLevelCount <= 1) return img?.view;
+    const lvl = Math.max(0, Math.min(level >>> 0, img.mipLevelCount - 1));
+    if (!img.mipViews) img.mipViews = new Array(img.mipLevelCount);
+    let v = img.mipViews[lvl];
+    if (!v) {
+      // A render target or blit is one level of layer 0, as img.view is for an array.
+      v = img.texture.createView(img.arrayLayers > 1
+        ? {dimension: '2d', baseMipLevel: lvl, mipLevelCount: 1, baseArrayLayer: 0, arrayLayerCount: 1}
+        : {baseMipLevel: lvl, mipLevelCount: 1});
+      img.mipViews[lvl] = v;
+    }
+    return v;
   }
 
   destroyImage(id) {
     const img = this.#images.get(id);
     if (img) {
-      this.#bindGroupCache.clear();
+      if (img.boundInBg) this.#evictBindGroups(`:I${id}`);
       this.flushFrame();
       const old = img.texture;
       if (typeof this.#device.queue.onSubmittedWorkDone === 'function') {
@@ -745,6 +796,7 @@ export class WebGPUVk {
       } else {
         old.destroy();
       }
+      if (img.depthColorTex) img.depthColorTex.destroy();
       this.#images.delete(id);
     }
   }
@@ -755,6 +807,7 @@ export class WebGPUVk {
     const sampler = this.#device.createSampler({
       magFilter: f(magFilter),
       minFilter: f(minFilter),
+      mipmapFilter: f(minFilter),
       addressModeU: a(addrU),
       addressModeV: a(addrV),
     });
@@ -763,7 +816,7 @@ export class WebGPUVk {
   }
 
   destroySampler(id) {
-    this.#bindGroupCache.clear();
+    this.#evictBindGroups(`:S${id}`);
     this.#samplers.delete(id);
   }
 
@@ -797,36 +850,186 @@ export class WebGPUVk {
     return 0;
   }
 
+  copyImageToBuffer(imgId, bufId, x, y, width, height, bytesPerRow, dstOff = 0, wake = null) {
+    const img = this.#images.get(imgId);
+    const buf = this.#buffers.get(bufId);
+    if (!img || !buf) return -22;
+    this.flushFrame();
+    const ox = Math.min(x >>> 0, img.width);
+    const oy = Math.min(y >>> 0, img.height);
+    const w = Math.min(width >>> 0, img.width - ox);
+    const h = Math.min(height >>> 0, img.height - oy);
+    if (w === 0 || h === 0) return 0;
+    const bpp = webgpuFormatBytesPerPixel(img.format);
+    const rowBytes = w * bpp;
+    const bpr = Math.max(bytesPerRow >>> 0, rowBytes);
+    const alignedBpr = Math.max(256, Math.ceil(bpr / 256) * 256);
+    const stageSize = alignedBpr * h;
+    const enc = this.#device.createCommandEncoder();
+    if (typeof enc.copyTextureToBuffer !== 'function') return 0;
+    const stage = this.#device.createBuffer({
+      size: stageSize,
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+    });
+    enc.copyTextureToBuffer(
+      {texture: img.texture, origin: [ox, oy, 0]},
+      {buffer: stage, bytesPerRow: alignedBpr, rowsPerImage: h},
+      [w, h, 1],
+    );
+    this.#device.queue.submit([enc.finish()]);
+    const off = dstOff >>> 0;
+    if (typeof stage.mapAsync === 'function') {
+      this.#pendingReads++;
+      stage.mapAsync(globalThis.GPUMapMode ? GPUMapMode.READ : 1).then(() => {
+        const mapped = new Uint8Array(stage.getMappedRange());
+        for (let row = 0; row < h; ++row) {
+          const dstStart = off + row * bpr;
+          if (dstStart + rowBytes <= buf.shadow.byteLength) {
+            buf.shadow.set(mapped.subarray(row * alignedBpr, row * alignedBpr + rowBytes), dstStart);
+          }
+        }
+        if (typeof stage.unmap === 'function') stage.unmap();
+      }).catch(() => {}).finally(() => {
+        stage.destroy();
+        this.#pendingReads--;
+        if (this.#pendingReads === 0 && wake) wake();
+      });
+    } else {
+      stage.destroy();
+    }
+    return 0;
+  }
+
   createGraphicsPipeline(id, desc) {
     const vs = this.#shaders.get(desc.vsShaderId);
     const fs = this.#shaders.get(desc.fsShaderId);
     if (!vs || !fs) return -22;
-    // WebGPU requires VS output and FS input @interpolate qualifiers at each @location(N) to match,
-    // whereas Vulkan/Zink may emit @interpolate(flat) on float VS outputs whose FS input is smooth.
+    // WebGPU strictly requires VS outputs and FS inputs at each @location(N) to match in
+    // presence, component count, and @interpolate qualifier, whereas Vulkan/OpenGL allow
+    // wider VS outputs (e.g. vec4 -> vec3), differing flat qualifiers, or unlinked FS inputs.
     let vsMod = vs.module;
-    if (vs.wgsl && fs.wgsl && vs.wgsl.includes('@interpolate(flat)')) {
-      const fsFlat = new Set();
-      for (const m of fs.wgsl.matchAll(/@location\((\d+)\)\s*@interpolate\(flat\)/g)) fsFlat.add(m[1]);
-      const patched = vs.wgsl.replace(
-        /@location\((\d+)\)\s*@interpolate\(flat\)\s*(\w+\s*:\s*(?:vec\d<f32>|f32))/g,
-        (full, loc, decl) => (fsFlat.has(loc) ? full : `@location(${loc}) ${decl}`),
-      );
-      if (patched !== vs.wgsl) vsMod = this.#device.createShaderModule({code: patched});
+    let fsMod = fs.module;
+    let fsWgsl = fs.wgsl; // the fragment shader's WGSL as each step below has patched it
+    if (vs.wgsl && fs.wgsl) {
+      let vsCode = vs.wgsl;
+      let fsCode = fs.wgsl;
+      // 1. Collect VS outputs: loc -> { type, flat }
+      const vsOuts = new Map();
+      const vsFnIdx = vsCode.indexOf('@vertex');
+      const vsRetMatch = (vsFnIdx >= 0 ? vsCode.slice(vsFnIdx) : vsCode).match(/->\s*(\w+)/);
+      let vsOutStructName = null;
+      if (vsRetMatch) {
+        const sm = vsCode.match(new RegExp(`struct\\s+${vsRetMatch[1]}\\s*\\{([^}]*)\\}`));
+        if (sm) {
+          vsOutStructName = vsRetMatch[1];
+          for (const m of sm[1].matchAll(/@location\((\d+)\)\s*(?:@interpolate\(([^)]+)\)\s*)?\w+\s*:\s*([^,\n}]+)/g)) {
+            vsOuts.set(Number(m[1]), {type: m[3].trim(), flat: (m[2] || '').includes('flat')});
+          }
+        }
+      }
+      // 2. Inspect FS @fragment entry-point parameters
+      const fsFlatLocs = new Set();
+      const fsFnMatch = fsCode.match(/(@fragment[\s\S]*?fn\s+\w+\s*\()([\s\S]*?)(\)\s*(?:->[\s\S]*?)?\{)/);
+      if (fsFnMatch) {
+        const paramsStr = fsFnMatch[2];
+        const params = [];
+        let depth = 0, cur = '';
+        for (let ci = 0; ci < paramsStr.length; ++ci) {
+          const ch = paramsStr[ci];
+          if (ch === '(' || ch === '<') depth++;
+          else if (ch === ')' || ch === '>') depth--;
+          if (ch === ',' && depth === 0) { if (cur.trim()) params.push(cur); cur = ''; }
+          else cur += ch;
+        }
+        if (cur.trim()) params.push(cur);
+        const newParams = [];
+        const injectedLets = [];
+        const compCount = t => (t.startsWith('vec4<') ? 4 : t.startsWith('vec3<') ? 3 : t.startsWith('vec2<') ? 2 : 1);
+        const elemType = t => { const em = t.match(/<(\w+)>/); return em ? em[1] : t; };
+        let fsChanged = false;
+        for (const p of params) {
+          const pm = p.match(/^\s*@location\((\d+)\)\s*(?:@interpolate\(([^)]+)\)\s*)?(\w+)\s*:\s*([\s\S]+?)\s*$/);
+          if (!pm) { newParams.push(p); continue; }
+          const loc = Number(pm[1]);
+          const interp = pm[2] || '';
+          const pname = pm[3];
+          const ptype = pm[4].trim();
+          if (interp.includes('flat')) fsFlatLocs.add(loc);
+          const vout = vsOuts.get(loc);
+          if (!vout) {
+            // FS reads @location(loc) that VS does not output: replace with zero constant
+            const z = elemType(ptype) === 'f32' ? '0.0' : elemType(ptype) === 'u32' ? '0u' : '0i';
+            injectedLets.push(`    let ${pname}: ${ptype} = ${ptype}(${z});`);
+            fsChanged = true;
+            continue;
+          }
+          if (vout && compCount(vout.type) > compCount(ptype) && elemType(vout.type) === elemType(ptype)) {
+            const nc = compCount(ptype);
+            const swz = nc === 3 ? 'xyz' : nc === 2 ? 'xy' : 'x';
+            const interpAttr = interp ? `@interpolate(${interp}) ` : '';
+            newParams.push(`@location(${loc}) ${interpAttr}_vmia_in_${pname}: ${vout.type}`);
+            injectedLets.push(`    let ${pname}: ${ptype} = _vmia_in_${pname}.${swz};`);
+            fsChanged = true;
+            continue;
+          }
+          newParams.push(p);
+        }
+        if (fsChanged) {
+          fsCode = fsCode.replace(fsFnMatch[0], `${fsFnMatch[1]}${newParams.join(', ')}${fsFnMatch[3]}\n${injectedLets.join('\n')}\n`);
+          fsMod = this.#device.createShaderModule({code: fsCode});
+          fsWgsl = fsCode;
+        }
+      }
+      // 3. Reconcile VS @interpolate(flat) in both directions for float outputs
+      if (vsOutStructName) {
+        const sm = vsCode.match(new RegExp(`(struct\\s+${vsOutStructName}\\s*\\{)([^}]*)(\\})`));
+        if (sm) {
+          const patchedBody = sm[2].replace(
+            /@location\((\d+)\)\s*(?:@interpolate\(([^)]+)\)\s*)?(\w+\s*:\s*(?:vec\d<f32>|f32))/g,
+            (full, locStr, interp, decl) => {
+              const loc = Number(locStr);
+              const wantFlat = fsFlatLocs.has(loc);
+              const hasFlat = (interp || '').includes('flat');
+              if (wantFlat === hasFlat) return full;
+              return wantFlat ? `@location(${loc}) @interpolate(flat) ${decl}` : `@location(${loc}) ${decl}`;
+            },
+          );
+          if (patchedBody !== sm[2]) {
+            vsCode = vsCode.replace(sm[0], `${sm[1]}${patchedBody}${sm[3]}`);
+            vsMod = this.#device.createShaderModule({code: vsCode});
+          }
+        }
+      }
     }
     const colorCount = Math.max(1, Math.min(4, desc.colorCount || 1));
-    // Check which @location(N) outputs the fragment shader actually writes; WebGPU requires
-    // writeMask: 0 on any color target without a matching fragment output, and forbids blending on int formats.
+    // Check which @location(N) outputs the fragment shader actually writes and their base scalar type;
+    // WebGPU requires writeMask: 0 on unmatched targets, forbids blending on int formats, and
+    // rejects float fragment outputs bound to integer color targets (e.g. Zink u_blitter on R16Uint).
     const fsOutLocs = new Set();
-    if (fs.wgsl) {
-      const fnIdx = fs.wgsl.indexOf('@fragment');
-      const retPart = fnIdx >= 0 ? fs.wgsl.slice(fnIdx) : fs.wgsl;
+    const fsOutTypes = new Map(); // loc -> 'float' | 'uint' | 'sint'
+    let fsRetStructName = null;
+    const baseTypeOf = ty => (ty.includes('u32') ? 'uint' : ty.includes('i32') ? 'sint' : 'float');
+    if (fsWgsl) {
+      const fnIdx = fsWgsl.indexOf('@fragment');
+      const retPart = fnIdx >= 0 ? fsWgsl.slice(fnIdx) : fsWgsl;
       const retStruct = retPart.match(/->\s*(\w+)/);
       if (retStruct && retStruct[1] !== 'vec4' && retStruct[1] !== 'vec2' && retStruct[1] !== 'f32' && retStruct[1] !== 'u32' && retStruct[1] !== 'i32') {
-        const sm = fs.wgsl.match(new RegExp(`struct\\s+${retStruct[1]}\\s*\\{([^}]*)\\}`));
-        if (sm) { for (const m of sm[1].matchAll(/@location\((\d+)\)/g)) fsOutLocs.add(Number(m[1])); }
+        fsRetStructName = retStruct[1];
+        const sm = fsWgsl.match(new RegExp(`struct\\s+${fsRetStructName}\\s*\\{([^}]*)\\}`));
+        if (sm) {
+          for (const m of sm[1].matchAll(/@location\((\d+)\)[^:]*:\s*([^,\n}]+)/g)) {
+            const loc = Number(m[1]);
+            fsOutLocs.add(loc);
+            fsOutTypes.set(loc, baseTypeOf(m[2]));
+          }
+        }
       } else {
-        const lm = retPart.match(/->\s*@location\((\d+)\)/);
-        if (lm) fsOutLocs.add(Number(lm[1]));
+        const lm = retPart.match(/->\s*@location\((\d+)\)\s*([^\s{]+)/);
+        if (lm) {
+          const loc = Number(lm[1]);
+          fsOutLocs.add(loc);
+          fsOutTypes.set(loc, baseTypeOf(lm[2]));
+        }
       }
     }
     const targets = [];
@@ -863,6 +1066,39 @@ export class WebGPUVk {
         blend = undefined;
       }
       targets.push({format: fmt, blend, writeMask});
+    }
+    if (fsWgsl) {
+      const mismatchedInt = targets.some((t, i) => {
+        const want = t.format.endsWith('uint') ? 'uint' : t.format.endsWith('sint') ? 'sint' : 'float';
+        return want !== 'float' && fsOutTypes.get(i) === 'float';
+      });
+      if (mismatchedInt) {
+        let patchedFs = fsWgsl;
+        const scalar0 = targets[0].format.endsWith('sint') ? 'i32' : 'u32';
+        if (!fsRetStructName && targets.length === 1) {
+          const fnIdx = patchedFs.indexOf('@fragment');
+          if (fnIdx >= 0) {
+            const head = patchedFs.slice(0, fnIdx);
+            let body = patchedFs.slice(fnIdx);
+            body = body.replace(/->\s*@location\(0\)\s*vec4<f32>/, `-> @location(0) vec4<${scalar0}>`);
+            body = body.replace(/->\s*@location\(0\)\s*f32\b/, `-> @location(0) ${scalar0}`);
+            body = body.replace(/return\s+([^;]+);/g, (_, expr) =>
+              body.includes(`-> @location(0) vec4<${scalar0}>`)
+                ? `return vec4<${scalar0}>(${expr});`
+                : `return ${scalar0}(${expr});`,
+            );
+            patchedFs = head + body;
+          }
+        } else if (fsRetStructName && targets.length === 1) {
+          const sRe = new RegExp(`(struct\\s+${fsRetStructName}\\s*\\{[^}]*@location\\(0\\)[^:]*:\\s*)vec4<f32>`);
+          if (sRe.test(patchedFs)) {
+            patchedFs = patchedFs.replace(sRe, `$1vec4<${scalar0}>`);
+            const retRe = new RegExp(`return\\s+${fsRetStructName}\\(([^)]+)\\);`, 'g');
+            patchedFs = patchedFs.replace(retRe, `return ${fsRetStructName}(vec4<${scalar0}>($1));`);
+          }
+        }
+        if (patchedFs !== fsWgsl) fsMod = this.#device.createShaderModule({code: patchedFs});
+      }
     }
     const dsFormat = desc.depthFormat ? vkFormatToWebGPU(desc.depthFormat) : null;
     let depthStencil;
@@ -922,7 +1158,7 @@ export class WebGPUVk {
         buffers: safeVBufs,
       },
       fragment: {
-        module: fs.module,
+        module: fsMod,
         entryPoint: desc.fsEntry || 'main',
         targets,
       },
@@ -958,26 +1194,31 @@ export class WebGPUVk {
 
   beginRenderPass(colorImgId, depthImgId, clearColor = null, clearDepth = null, extraColors = null, clearStencil = null) {
     this.endRenderPass();
-    const colorImg = this.#images.get(colorImgId);
-    if (!colorImg) return -22;
-    this.#lastRenderedImgId = colorImgId;
-    this.#activePassWidth = colorImg.width;
-    this.#activePassHeight = colorImg.height;
+    const colorImg = colorImgId ? this.#images.get(colorImgId) : null;
+    const depthImg = depthImgId ? this.#images.get(depthImgId) : null;
+    if (!colorImg && !depthImg) return 0;
+    const refImg = colorImg || depthImg;
+    if (colorImg) this.#lastRenderedImgId = colorImgId;
+    this.#activePassWidth = refImg.width;
+    this.#activePassHeight = refImg.height;
     if (!this.#activeEnc) this.#activeEnc = this.#device.createCommandEncoder();
     const fin = v => (Number.isFinite(v) ? v : 0);
     const safeColor = c => (c ? {r: fin(c.r), g: fin(c.g), b: fin(c.b), a: fin(c.a)} : undefined);
-    const colorAttachments = [{
-      view: colorImg.view,
-      loadOp: clearColor ? 'clear' : 'load',
-      storeOp: 'store',
-      clearValue: safeColor(clearColor),
-    }];
+    const colorAttachments = [];
+    if (colorImg) {
+      colorAttachments.push({
+        view: colorImg.mipLevelCount > 1 ? this.#getMipView(colorImg, 0) : colorImg.view,
+        loadOp: clearColor ? 'clear' : 'load',
+        storeOp: 'store',
+        clearValue: safeColor(clearColor),
+      });
+    }
     if (extraColors && extraColors.length > 0) {
       for (const ec of extraColors) {
         const img = this.#images.get(ec.imgId);
         if (!img) continue;
         colorAttachments.push({
-          view: img.view,
+          view: img.mipLevelCount > 1 ? this.#getMipView(img, 0) : img.view,
           loadOp: ec.clearColor ? 'clear' : 'load',
           storeOp: 'store',
           clearValue: safeColor(ec.clearColor),
@@ -985,12 +1226,11 @@ export class WebGPUVk {
       }
     }
     const passDesc = {colorAttachments};
-    const depthImg = depthImgId ? this.#images.get(depthImgId) : null;
     if (depthImg) {
       const hasStencil = depthImg.format.includes('stencil');
       const dClear = (clearDepth !== null && Number.isFinite(clearDepth)) ? Math.max(0, Math.min(1, clearDepth)) : 1.0;
       passDesc.depthStencilAttachment = {
-        view: depthImg.view,
+        view: depthImg.mipLevelCount > 1 ? this.#getMipView(depthImg, 0) : depthImg.view,
         depthLoadOp: clearDepth !== null ? 'clear' : 'load',
         depthStoreOp: 'store',
         depthClearValue: dClear,
@@ -1001,6 +1241,7 @@ export class WebGPUVk {
         } : {}),
       };
     }
+    this.#activeDepthImg = depthImg;
     this.#activePass = this.#activeEnc.beginRenderPass(passDesc);
     if (this.#pendingViewport) this.#applyViewport(this.#pendingViewport);
     if (this.#pendingScissor) this.#applyScissor(this.#pendingScissor);
@@ -1089,18 +1330,27 @@ export class WebGPUVk {
   blitImage(srcId, dstId, sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, filter = 1) {
     const src = this.#images.get(srcId), dst = this.#images.get(dstId);
     if (!src || !dst) return -22;
+    const filt = filter & 0xFF;
+    const srcMip = Math.min((filter >>> 8) & 0xFF, Math.max(0, (src.mipLevelCount || 1) - 1));
+    const dstMip = Math.min((filter >>> 16) & 0xFF, Math.max(0, (dst.mipLevelCount || 1) - 1));
+    const sw = Math.max(1, src.width >>> srcMip), sh = Math.max(1, src.height >>> srcMip);
+    const dw = Math.max(1, dst.width >>> dstMip), dh = Math.max(1, dst.height >>> dstMip);
     this.endRenderPass();
     if (!this.#activeEnc) this.#activeEnc = this.#device.createCommandEncoder();
     // Fast path: 1:1 non-flipped same-format copy
     if (src.sampleCount === 1 && dst.sampleCount === 1 && src.format === dst.format &&
         sx0 === 0 && sy0 === 0 && dx0 === 0 && dy0 === 0 &&
-        sx1 === src.width && sy1 === src.height && dx1 === dst.width && dy1 === dst.height &&
+        sx1 === sw && sy1 === sh && dx1 === dw && dy1 === dh &&
         sx1 === dx1 && sy1 === dy1 && typeof this.#activeEnc.copyTextureToTexture === 'function') {
-      this.#activeEnc.copyTextureToTexture({texture: src.texture}, {texture: dst.texture}, [src.width, src.height]);
+      this.#activeEnc.copyTextureToTexture(
+        {texture: src.texture, mipLevel: srcMip},
+        {texture: dst.texture, mipLevel: dstMip},
+        [sw, sh],
+      );
       this.#lastRenderedImgId = dstId;
       return 0;
     }
-    if (src.sampleCount > 1) return this.resolveImage(srcId, dstId, dst.width, dst.height);
+    if (src.sampleCount > 1) return this.resolveImage(srcId, dstId, dw, dh);
     if (!this.#blitSamplers) {
       this.#blitSamplers = {
         nearest: this.#device.createSampler({magFilter: 'nearest', minFilter: 'nearest'}),
@@ -1110,24 +1360,26 @@ export class WebGPUVk {
     if (!this.#blitUbo) {
       this.#blitUbo = this.#device.createBuffer({size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST});
     }
-    const u0 = sx0 / src.width, v0 = sy0 / src.height, u1 = sx1 / src.width, v1 = sy1 / src.height;
+    const u0 = sx0 / sw, v0 = sy0 / sh, u1 = sx1 / sw, v1 = sy1 / sh;
     const flipX = dx1 < dx0, flipY = dy1 < dy0;
     const uvRect = new Float32Array([flipX ? u1 : u0, flipY ? v1 : v0, flipX ? u0 : u1, flipY ? v0 : v1]);
     this.#device.queue.writeBuffer(this.#blitUbo, 0, uvRect);
     const pipe = this.#getBlitPipeline(dst.format);
+    const srcView = src.mipLevelCount > 1 ? this.#getMipView(src, srcMip) : src.view;
+    const dstView = dst.mipLevelCount > 1 ? this.#getMipView(dst, dstMip) : dst.view;
     const bg = this.#device.createBindGroup({
       layout: pipe.getBindGroupLayout(0),
       entries: [
         {binding: 0, resource: {buffer: this.#blitUbo}},
-        {binding: 1, resource: src.view},
-        {binding: 2, resource: filter === 0 ? this.#blitSamplers.nearest : this.#blitSamplers.linear},
+        {binding: 1, resource: srcView},
+        {binding: 2, resource: filt === 0 ? this.#blitSamplers.nearest : this.#blitSamplers.linear},
       ],
     });
     const pass = this.#activeEnc.beginRenderPass({
-      colorAttachments: [{view: dst.view, loadOp: 'load', storeOp: 'store'}],
+      colorAttachments: [{view: dstView, loadOp: 'load', storeOp: 'store'}],
     });
     const vx = Math.max(0, Math.min(dx0, dx1)), vy = Math.max(0, Math.min(dy0, dy1));
-    const vw = Math.min(dst.width - vx, Math.abs(dx1 - dx0)), vh = Math.min(dst.height - vy, Math.abs(dy1 - dy0));
+    const vw = Math.min(dw - vx, Math.abs(dx1 - dx0)), vh = Math.min(dh - vy, Math.abs(dy1 - dy0));
     if (vw > 0 && vh > 0 && typeof pass.setViewport === 'function') pass.setViewport(vx, vy, vw, vh, 0, 1);
     pass.setPipeline(pipe);
     pass.setBindGroup(0, bg);
@@ -1156,12 +1408,67 @@ export class WebGPUVk {
     return 0;
   }
 
+  #getFilterableDepthView(img) {
+    if (!img.depthColorView) {
+      img.depthColorTex = this.#device.createTexture({
+        size: [img.width, img.height],
+        format: 'rgba16float',
+        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+      });
+      img.depthColorView = img.depthColorTex.createView();
+    }
+    return img.depthColorView;
+  }
+
+  #copyDepthToColor(img) {
+    if (!this.#activeEnc || !img || !img.depthColorView || !img.sampleView) return;
+    if (!this.#depthCopyPipe) {
+      const mod = this.#device.createShaderModule({code: `
+        @vertex fn vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
+          let p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+          return vec4<f32>(p[vi], 0.0, 1.0);
+        }
+        @group(0) @binding(0) var dtex: texture_depth_2d;
+        @fragment fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+          let d = textureLoad(dtex, vec2<i32>(pos.xy), 0);
+          return vec4<f32>(d, d, d, 1.0);
+        }
+      `});
+      this.#depthCopyPipe = this.#device.createRenderPipeline({
+        layout: 'auto',
+        vertex: {module: mod, entryPoint: 'vs'},
+        fragment: {module: mod, entryPoint: 'fs', targets: [{format: 'rgba16float'}]},
+        primitive: {topology: 'triangle-list'},
+      });
+    }
+    try {
+      const bg = this.#device.createBindGroup({
+        layout: this.#depthCopyPipe.getBindGroupLayout(0),
+        entries: [{binding: 0, resource: img.sampleView}],
+      });
+      const pass = this.#activeEnc.beginRenderPass({
+        colorAttachments: [{view: img.depthColorView, loadOp: 'clear', storeOp: 'store', clearValue: {r: 1, g: 1, b: 1, a: 1}}],
+      });
+      pass.setPipeline(this.#depthCopyPipe);
+      pass.setBindGroup(0, bg);
+      pass.draw(3, 1, 0, 0);
+      pass.end();
+    } catch {}
+  }
+
   endRenderPass() {
     if (this.#activePass) {
       this.#activePass.end();
       this.#activePass = null;
+      const dImg = this.#activeDepthImg;
+      this.#activeDepthImg = null;
+      this.#passPipeline = null;
+      this.#passBindGroups.length = 0;
       this.#pendingViewport = null;
       this.#pendingScissor = null;
+      if (dImg && dImg.depthColorView && dImg.sampleCount === 1) {
+        this.#copyDepthToColor(dImg);
+      }
     }
   }
 
@@ -1178,14 +1485,23 @@ export class WebGPUVk {
     const used = pipeObj.usedBindings;
     const strict = Boolean(pipeObj.strictBindings || (used && used.size > 0));
     if (strict && used && used.size === 0) return;
-    const byGroup = new Map();
+    const activeGroups = this.#bgActiveGroups;
+    activeGroups.length = 0;
     const addEntry = (g, slot, resource, tag) => {
-      let grp = byGroup.get(g);
-      if (!grp) { grp = {entries: [], key: `${pipeObj.id}:${g}`}; byGroup.set(g, grp); }
-      if (!grp.entries.some(e => e.binding === slot)) {
-        grp.entries.push({binding: slot, resource});
-        grp.key += `|${slot}:${tag}`;
+      let grp = this.#bgGroupPool[g];
+      if (!grp) { grp = {entries: [], key: '', active: false}; this.#bgGroupPool[g] = grp; }
+      if (!grp.active) {
+        grp.active = true;
+        grp.entries.length = 0;
+        grp.key = `${pipeObj.id}:${g}`;
+        activeGroups.push(g);
       }
+      const entries = grp.entries;
+      for (let i = 0; i < entries.length; ++i) {
+        if (entries[i].binding === slot) return;
+      }
+      entries.push({binding: slot, resource});
+      grp.key += `|${slot}:${tag}`;
     };
     for (const b of bindings) {
       const rawB = b.binding >>> 0;
@@ -1198,7 +1514,13 @@ export class WebGPUVk {
         const img = imgId ? this.#images.get(imgId) : null;
         const samp = sampId ? this.#samplers.get(sampId) : null;
         const k = used?.get(`${g}:${slot}`);
-        if (img && (!strict || k === 'texture')) addEntry(g, slot, img.sampleView || img.view, `I${imgId}`);
+        if (img && (!strict || k === 'texture')) {
+          img.boundInBg = true;
+          const view = (img.format && img.format.startsWith('depth') && img.sampleCount === 1)
+            ? this.#getFilterableDepthView(img)
+            : (img.sampleView || img.view);
+          addEntry(g, slot, view, `I${imgId}`);
+        }
         if (samp && (!strict || k === 'sampler')) addEntry(g, slot, samp, `S${sampId}`);
         if (samp && (!img || img.sampleCount === 1) && used) {
           if (used.get(`${g}:${slot + 256}`) === 'sampler') addEntry(g, slot + 256, samp, `S${sampId}`);
@@ -1220,17 +1542,20 @@ export class WebGPUVk {
           let sz = Math.max(alignedReq, minSz);
           if (bKind === 'uniform') sz = Math.min(sz, maxUniform);
           sz = Math.min(sz, avail);
-          if (sz > 0) addEntry(g, slot, {buffer: buf.gpu, offset: off, size: sz}, `B${b.bufId}:${off}:${sz}`);
+          if (sz > 0) { buf.boundInBg = true; addEntry(g, slot, {buffer: buf.gpu, offset: off, size: sz}, `B${b.bufId}:${off}:${sz}`); }
         }
       } else if (b.imgId) {
         const img = this.#images.get(b.imgId);
-        if (img) addEntry(g, slot, img.sampleView || img.view, `I${b.imgId}`);
+        if (img) { img.boundInBg = true; addEntry(g, slot, img.sampleView || img.view, `I${b.imgId}`); }
       } else if (b.samplerId) {
         const samp = this.#samplers.get(b.samplerId);
         if (samp) addEntry(g, slot, samp, `S${b.samplerId}`);
       }
     }
-    for (const [g, grp] of byGroup) {
+    for (let i = 0; i < activeGroups.length; ++i) {
+      const g = activeGroups[i];
+      const grp = this.#bgGroupPool[g];
+      grp.active = false;
       if (grp.entries.length === 0) continue;
       let bg = this.#bindGroupCache.get(grp.key);
       if (!bg) {
@@ -1242,7 +1567,10 @@ export class WebGPUVk {
           continue;
         }
       }
-      pass.setBindGroup(g, bg);
+      if (this.#passBindGroups[g] !== bg) {
+        pass.setBindGroup(g, bg);
+        this.#passBindGroups[g] = bg;
+      }
     }
   }
 
@@ -1269,7 +1597,11 @@ export class WebGPUVk {
   draw(pipeId, vertexCount, instanceCount = 1, firstVertex = 0, firstInstance = 0, vertexBufIds = [], bindings = []) {
     const p = this.#pipelines.get(pipeId);
     if (!p || !this.#activePass) return -22;
-    this.#activePass.setPipeline(p.pipeline);
+    if (this.#passPipeline !== p.pipeline) {
+      this.#activePass.setPipeline(p.pipeline);
+      this.#passPipeline = p.pipeline;
+      this.#passBindGroups.length = 0;
+    }
     this.#bindGraphicsResources(this.#activePass, p, bindings);
     for (let i = 0; i < vertexBufIds.length; ++i) {
       const vb = vertexBufIds[i];
@@ -1292,19 +1624,24 @@ export class WebGPUVk {
     const p = this.#pipelines.get(pipeId);
     const ib = this.#buffers.get(indexBufId);
     if (!p || !ib || !this.#activePass) return -22;
-    let activePipe = p.pipeline;
+    let pipeObj = p;
     if (p.isStrip && p.pipeDesc) {
-      activePipe = p.stripPipelines.get(indexFormat);
-      if (!activePipe) {
-        activePipe = this.#device.createRenderPipeline({
+      pipeObj = p.stripPipelines.get(indexFormat);
+      if (!pipeObj) {
+        const activePipe = this.#device.createRenderPipeline({
           ...p.pipeDesc,
           primitive: {...p.pipeDesc.primitive, stripIndexFormat: indexFormat},
         });
-        p.stripPipelines.set(indexFormat, activePipe);
+        pipeObj = {...p, id: `${p.id}:${indexFormat}`, pipeline: activePipe};
+        p.stripPipelines.set(indexFormat, pipeObj);
       }
     }
-    this.#activePass.setPipeline(activePipe);
-    this.#bindGraphicsResources(this.#activePass, activePipe === p.pipeline ? p : {...p, pipeline: activePipe}, bindings);
+    if (this.#passPipeline !== pipeObj.pipeline) {
+      this.#activePass.setPipeline(pipeObj.pipeline);
+      this.#passPipeline = pipeObj.pipeline;
+      this.#passBindGroups.length = 0;
+    }
+    this.#bindGraphicsResources(this.#activePass, pipeObj, bindings);
     for (let i = 0; i < vertexBufIds.length; ++i) {
       const vb = vertexBufIds[i];
       const id = typeof vb === 'object' && vb !== null ? vb.id : vb;
@@ -1324,7 +1661,18 @@ export class WebGPUVk {
       layout: 'auto',
       compute: {module: sh.module, entryPoint},
     });
-    this.#pipelines.set(id, {pipeline});
+    const usedBindings = new Map();
+    if (sh.wgsl) {
+      for (const m of sh.wgsl.matchAll(/@group\((\d+)\)\s+@binding\((\d+)\)\s+var(?:<([^>]+)>)?\s+(\w+)\s*:\s*([^;]+);/g)) {
+        const refs = sh.wgsl.match(new RegExp(`\\b${m[4]}\\b`, 'g'));
+        if (!refs || refs.length <= 1) continue;
+        const space = (m[3] || '').trim();
+        const ty = m[5].trim();
+        const kind = ty.startsWith('texture_') ? 'texture' : ty.startsWith('sampler') ? 'sampler' : space.startsWith('uniform') ? 'uniform' : 'storage';
+        usedBindings.set(`${m[1]}:${m[2]}`, kind);
+      }
+    }
+    this.#pipelines.set(id, {id, pipeline, kind: 'compute', usedBindings, strictBindings: Boolean(sh.fromSpirv)});
     return 0;
   }
 
@@ -1332,33 +1680,22 @@ export class WebGPUVk {
 
   dispatch(pipeId, gx, gy, gz, bindings, wake = null) {
     const p = this.#pipelines.get(pipeId);
-    if (!p) return -22;
-    const entries = [];
-    for (const b of bindings) {
-      const buf = this.#buffers.get(b.bufId);
-      if (!buf) continue;
-      const off = Number(b.offset);
-      const range = Number(b.range) || (buf.size - off);
-      entries.push({binding: b.binding, resource: {buffer: buf.gpu, offset: off, size: range}});
-    }
+    if (!p) return 0;
+    this.flushFrame();
     const enc = this.#device.createCommandEncoder();
     const pass = enc.beginComputePass();
     pass.setPipeline(p.pipeline);
-    if (entries.length > 0) {
-      const group = this.#device.createBindGroup({
-        layout: p.pipeline.getBindGroupLayout(0),
-        entries,
-      });
-      pass.setBindGroup(0, group);
-    }
+    this.#passBindGroups.fill(null);
+    this.#bindGraphicsResources(pass, p, bindings);
     pass.dispatchWorkgroups(gx, gy, gz);
     pass.end();
     this.#device.queue.submit([enc.finish()]);
 
     // Refresh shadow copies asynchronously so subsequent host readbacks observe GPU output.
     for (const b of bindings) {
+      if ((b.binding & 0x80000000) !== 0 || !b.bufId) continue;
       const buf = this.#buffers.get(b.bufId);
-      if (!buf) continue;
+      if (!buf || buf.size > 4 * 1024 * 1024) continue;
       this.#pendingReads++;
       this.readBuffer(b.bufId, 0, buf.size).then(data => {
         if (data && buf.shadow.byteLength >= data.byteLength) buf.shadow.set(data, 0);
@@ -1377,8 +1714,47 @@ export class WebGPUVk {
 
   // Wasm import module "vk" consumed by runtime/host/wasm/vk.c.
   imports(getMemory, wake) {
-    const u8 = () => new Uint8Array(getMemory().buffer);
-    const dv = () => new DataView(getMemory().buffer);
+    let cachedBuf = null;
+    let cachedU8 = null;
+    let cachedDv = null;
+    const syncMem = () => {
+      const buf = getMemory().buffer;
+      if (buf !== cachedBuf) {
+        cachedBuf = buf;
+        cachedU8 = new Uint8Array(buf);
+        cachedDv = new DataView(buf);
+      }
+    };
+    const u8 = () => { syncMem(); return cachedU8; };
+    const dv = () => { syncMem(); return cachedDv; };
+    const scratchVbufs = [];
+    const scratchVbufPool = [];
+    const scratchBindings = [];
+    const scratchBindPool = [];
+    const decodeDrawArgs = (view, vbPtr, nvbuf, bindPtr, nbind) => {
+      const nv = nvbuf >>> 0;
+      scratchVbufs.length = nv;
+      for (let i = 0; i < nv; ++i) {
+        const base = (vbPtr >>> 0) + i * 8;
+        let vb = scratchVbufPool[i];
+        if (!vb) { vb = {id: 0, offset: 0}; scratchVbufPool[i] = vb; }
+        vb.id = view.getUint32(base + 0, true);
+        vb.offset = view.getUint32(base + 4, true);
+        scratchVbufs[i] = vb;
+      }
+      const nb = nbind >>> 0;
+      scratchBindings.length = nb;
+      for (let i = 0; i < nb; ++i) {
+        const base = (bindPtr >>> 0) + i * 24;
+        let b = scratchBindPool[i];
+        if (!b) { b = {binding: 0, bufId: 0, offset: 0, range: 0}; scratchBindPool[i] = b; }
+        b.binding = view.getUint32(base + 0, true);
+        b.bufId = view.getUint32(base + 4, true);
+        b.offset = view.getUint32(base + 8, true) + view.getUint32(base + 12, true) * 0x100000000;
+        b.range = view.getUint32(base + 16, true) + view.getUint32(base + 20, true) * 0x100000000;
+        scratchBindings[i] = b;
+      }
+    };
     return {
       vk_available: () => 1,
       vk_get_device_info: outPtr => {
@@ -1402,8 +1778,8 @@ export class WebGPUVk {
       vk_destroy_buffer: id => this.destroyBuffer(id >>> 0),
       vk_write_buffer: (id, offLo, offHi, dataPtr, len) => {
         const off = (offHi >>> 0) * 0x100000000 + (offLo >>> 0);
-        const slice = u8().slice(dataPtr >>> 0, (dataPtr >>> 0) + (len >>> 0));
-        return this.writeBuffer(id >>> 0, off, slice);
+        const view = u8().subarray(dataPtr >>> 0, (dataPtr >>> 0) + (len >>> 0));
+        return this.writeBuffer(id >>> 0, off, view);
       },
       vk_read_buffer: (id, offLo, offHi, outPtr, len) => {
         const b = this.#buffers.get(id >>> 0);
@@ -1417,8 +1793,8 @@ export class WebGPUVk {
       vk_copy_buffer: (srcId, dstId, srcOff, dstOff, size) =>
         this.copyBuffer(srcId >>> 0, dstId >>> 0, srcOff >>> 0, dstOff >>> 0, size >>> 0),
       vk_create_shader: (id, codePtr, codeBytes) => {
-        const slice = u8().slice(codePtr >>> 0, (codePtr >>> 0) + (codeBytes >>> 0));
-        return this.createShaderSPIRV(id >>> 0, slice);
+        const view = u8().subarray(codePtr >>> 0, (codePtr >>> 0) + (codeBytes >>> 0));
+        return this.createShaderSPIRV(id >>> 0, view);
       },
       vk_destroy_shader: id => this.destroyShader(id >>> 0),
       vk_create_compute_pipeline: (pipeId, shaderId, entryPtr, entryLen) => {
@@ -1446,6 +1822,8 @@ export class WebGPUVk {
       vk_create_sampler: (id, mag, min, au, av) => this.createSampler(id >>> 0, mag >>> 0, min >>> 0, au >>> 0, av >>> 0),
       vk_destroy_sampler: id => this.destroySampler(id >>> 0),
       vk_copy_buffer_to_image: (bid, iid, w, h, bpr) => this.copyBufferToImage(bid >>> 0, iid >>> 0, w >>> 0, h >>> 0, bpr >>> 0),
+      vk_copy_image_to_buffer: (iid, bid, x, y, w, h, bpr, off) =>
+        this.copyImageToBuffer(iid >>> 0, bid >>> 0, x >>> 0, y >>> 0, w >>> 0, h >>> 0, bpr >>> 0, off >>> 0, wake),
       vk_create_graphics_pipeline: descPtr => {
         const view = dv();
         const p = descPtr >>> 0;
@@ -1586,42 +1964,12 @@ export class WebGPUVk {
       },
       vk_end_render_pass: () => { this.endRenderPass(); },
       vk_draw: (pid, vcnt, icnt, fv, fi, vbPtr, nvbuf, bindPtr, nbind) => {
-        const view = dv();
-        const vbufs = [];
-        for (let i = 0; i < (nvbuf >>> 0); ++i) {
-          const base = (vbPtr >>> 0) + i * 8;
-          vbufs.push({id: view.getUint32(base + 0, true), offset: view.getUint32(base + 4, true)});
-        }
-        const bindings = [];
-        for (let i = 0; i < (nbind >>> 0); ++i) {
-          const base = (bindPtr >>> 0) + i * 24;
-          bindings.push({
-            binding: view.getUint32(base + 0, true),
-            bufId: view.getUint32(base + 4, true),
-            offset: Number(view.getBigUint64(base + 8, true)),
-            range: Number(view.getBigUint64(base + 16, true)),
-          });
-        }
-        return this.draw(pid >>> 0, vcnt >>> 0, icnt >>> 0, fv >>> 0, fi >>> 0, vbufs, bindings);
+        decodeDrawArgs(dv(), vbPtr, nvbuf, bindPtr, nbind);
+        return this.draw(pid >>> 0, vcnt >>> 0, icnt >>> 0, fv >>> 0, fi >>> 0, scratchVbufs, scratchBindings);
       },
       vk_draw_indexed: (pid, ic, inst, fi, voff, finst, ibuf, itype, vbPtr, nvbuf, bindPtr, nbind) => {
-        const view = dv();
-        const vbufs = [];
-        for (let i = 0; i < (nvbuf >>> 0); ++i) {
-          const base = (vbPtr >>> 0) + i * 8;
-          vbufs.push({id: view.getUint32(base + 0, true), offset: view.getUint32(base + 4, true)});
-        }
-        const bindings = [];
-        for (let i = 0; i < (nbind >>> 0); ++i) {
-          const base = (bindPtr >>> 0) + i * 24;
-          bindings.push({
-            binding: view.getUint32(base + 0, true),
-            bufId: view.getUint32(base + 4, true),
-            offset: Number(view.getBigUint64(base + 8, true)),
-            range: Number(view.getBigUint64(base + 16, true)),
-          });
-        }
-        return this.drawIndexed(pid >>> 0, ic >>> 0, inst >>> 0, fi >>> 0, voff | 0, finst >>> 0, ibuf >>> 0, itype === 0 ? 'uint16' : 'uint32', vbufs, bindings);
+        decodeDrawArgs(dv(), vbPtr, nvbuf, bindPtr, nbind);
+        return this.drawIndexed(pid >>> 0, ic >>> 0, inst >>> 0, fi >>> 0, voff | 0, finst >>> 0, ibuf >>> 0, itype === 0 ? 'uint16' : 'uint32', scratchVbufs, scratchBindings);
       },
       vk_export_image: (iid, rid) => this.exportImage(iid >>> 0, rid >>> 0),
       vk_set_viewport: (x, y, w, h, minD, maxD) => this.setViewport(x, y, w, h, minD, maxD),

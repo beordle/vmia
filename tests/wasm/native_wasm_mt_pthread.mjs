@@ -33,6 +33,9 @@ fs.writeFileSync(path.join(srcDir, 'test_pthread.c'), `
 #include <pthread.h>
 #include <unistd.h>
 #include <errno.h>
+#include <sched.h>
+#include <linux/futex.h>
+#include <sys/syscall.h>
 
 static _Atomic int g_atomic_sum = 0;
 static pthread_mutex_t g_mtx = PTHREAD_MUTEX_INITIALIZER;
@@ -75,8 +78,79 @@ static void *producer_fn(void *arg) {
     return NULL;
 }
 
+// pthread_cond_broadcast to several waiters: musl wakes the first and each woken waiter hands the
+// next one to the mutex with FUTEX_REQUEUE, so a requeue the futex does not honour leaves a waiter
+// asleep for good.
+#define BCAST_WAITERS 3
+#define BCAST_ROUNDS 300
+static pthread_mutex_t g_bc_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_bc_cond = PTHREAD_COND_INITIALIZER;
+static int g_bc_round = 0, g_bc_waiting = 0, g_bc_woken = 0;
+
+static void *bcast_fn(void *arg) {
+    (void)arg;
+    pthread_mutex_lock(&g_bc_mtx);
+    for (int r = 1; r <= BCAST_ROUNDS; ++r) {
+        ++g_bc_waiting;
+        while (g_bc_round < r) pthread_cond_wait(&g_bc_cond, &g_bc_mtx);
+        ++g_bc_woken;
+    }
+    pthread_mutex_unlock(&g_bc_mtx);
+    return NULL;
+}
+
+static long raw_futex(volatile int *uaddr, int op, int val, long val2, volatile int *uaddr2, int val3) {
+    return syscall(SYS_futex, uaddr, op, val, val2, uaddr2, val3);
+}
+
+// The requeueing and waking operations on words nobody waits on: their results and their effect on
+// the second word, as Linux gives them.
+static void *raw_ops_fn(void *arg) {
+    int *res = arg;
+    static volatile int w1 = 7, w2 = 3;
+    res[0] = raw_futex(&w1, FUTEX_CMP_REQUEUE | FUTEX_PRIVATE_FLAG, 1, 1, &w2, 6) == -1 ? errno : 0;
+    res[1] = (int)raw_futex(&w1, FUTEX_CMP_REQUEUE | FUTEX_PRIVATE_FLAG, 1, 1, &w2, 7);
+    res[2] = (int)raw_futex(&w1, FUTEX_REQUEUE | FUTEX_PRIVATE_FLAG, 1, 1, &w2, 0);
+    res[3] = (int)raw_futex(&w1, FUTEX_WAKE_OP | FUTEX_PRIVATE_FLAG, 1, 1, &w2,
+                            FUTEX_OP(FUTEX_OP_ADD, 5, FUTEX_OP_CMP_EQ, 3));
+    res[4] = w2;
+    res[5] = (int)raw_futex(&w1, FUTEX_WAKE_OP | FUTEX_PRIVATE_FLAG, 1, 1, &w2,
+                            FUTEX_OP(FUTEX_OP_OR | FUTEX_OP_OPARG_SHIFT, 4, FUTEX_OP_CMP_GT, 100));
+    res[6] = w2;
+    return NULL;
+}
+
+static int run_bcast(void) {
+    pthread_t th[BCAST_WAITERS];
+    for (int i = 0; i < BCAST_WAITERS; ++i)
+        if (pthread_create(&th[i], NULL, bcast_fn, NULL) != 0) return 10;
+    for (int r = 1; r <= BCAST_ROUNDS; ++r) {
+        pthread_mutex_lock(&g_bc_mtx);
+        // Every waiter of this round is on the condition variable once it gave the mutex up.
+        while (g_bc_waiting < r * BCAST_WAITERS) {
+            pthread_mutex_unlock(&g_bc_mtx);
+            sched_yield();
+            pthread_mutex_lock(&g_bc_mtx);
+        }
+        g_bc_round = r;
+        pthread_cond_broadcast(&g_bc_cond);
+        pthread_mutex_unlock(&g_bc_mtx);
+    }
+    for (int i = 0; i < BCAST_WAITERS; ++i) pthread_join(th[i], NULL);
+    if (g_bc_woken != BCAST_WAITERS * BCAST_ROUNDS) { printf("BAD_BCAST:%d\\n", g_bc_woken); return 11; }
+
+    int res[7] = {0};
+    pthread_t raw;
+    if (pthread_create(&raw, NULL, raw_ops_fn, res) != 0) return 12;
+    pthread_join(raw, NULL);
+    printf("COND_BCAST_OK:%d;%d,%d,%d,%d,%d,%d,%d\\n", g_bc_woken, res[0] == EAGAIN, res[1], res[2], res[3],
+           res[4], res[5], res[6]);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "all";
+    if (strcmp(mode, "bcast") == 0) return run_bcast();
     if (strcmp(mode, "fallback") == 0) {
         pthread_t th;
         int rc = pthread_create(&th, NULL, worker_fn, (void *)1);
@@ -196,7 +270,8 @@ async function runCase(label, wasmBytes, prog, args, expected) {
 }
 
 await runCase('c_pthread_mt', mtWasm, '/bin/test_pthread', [], 'PTHREAD_MT_OK:200000,40000,104,125250');
+await runCase('c_cond_broadcast_mt', mtWasm, '/bin/test_pthread', ['bcast'], 'COND_BCAST_OK:900;1,0,0,0,8,0,24');
 await runCase('cpp_std_thread_mt', mtWasm, '/bin/test_cpp_mt', [], 'CPP_MT_OK:40000,50');
 await runCase('st_vmia_fallback', stWasm, '/bin/test_pthread', ['fallback'], 'ST_FALLBACK:1');
 
-console.log('wasm: native wasm32 multithreaded pthread + std::thread on vmia-mt.wasm (3 cases locked) ok');
+console.log('wasm: native wasm32 multithreaded pthread + std::thread on vmia-mt.wasm (4 cases locked) ok');

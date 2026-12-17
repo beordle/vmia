@@ -1224,8 +1224,9 @@ int64_t kernel_futex_op_tid(KernelFutexTable *table, const GuestMemory *memory,
     int is_wake_op = (cmd == KERNEL_FUTEX_WAKE_OP);
     if (kernel_futex_is_pi(op)) {
         KernelFutexWords words;
-        kernel_futex_table_words(&words, table, hooks, 0);
-        return kernel_futex_pi(&words, NULL, memory, args, tid, NULL);
+        kernel_futex_table_words(&words, table, hooks, 1);
+        return kernel_futex_pi(&words, kernel_current, memory, args, tid,
+                               table->shared ? table->shared->processes : NULL);
     }
     if (!is_wait && !is_wake && !is_requeue && !is_wake_op) return -LINUX_ENOSYS;
     if (realtime && cmd != KERNEL_FUTEX_WAIT_BITSET) return -LINUX_ENOSYS;
