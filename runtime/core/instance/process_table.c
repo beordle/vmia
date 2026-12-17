@@ -3835,10 +3835,11 @@ static int32_t look(KernelProcessTable *table, int32_t caller_id, KernelWaitSele
     int keep = options & KERNEL_WNOWAIT;
     // Its tracees, threads too (refactor/32-ptrace.md): a ptrace-stop is reported whatever the
     // options ask, once; one not stopped still counts as a child that may change.
-    for (unsigned index = 0; caller && index < used_slots(records); ++index) {
+    for (unsigned index = next_live_slot(records, 0); caller && index < KERNEL_PID_SLOTS;
+         index = next_live_slot(records, index + 1)) {
         KernelPidRecord *tracee = &records->records[index];
         KernelPtraceRecord *trace = &records->ptrace[index];
-        if (tracee->state == KERNEL_PID_FREE || !trace->tracer || trace->tracer_tgid != caller->id) continue;
+        if (!trace->tracer || trace->tracer_tgid != caller->id) continue;
         if ((options & KERNEL_WNOTHREAD) && trace->tracer != caller_id) continue;
         // A thread other than a process's first is waited for with __WALL or __WCLONE.
         if (tracee->kind == KERNEL_PID_THREAD && !(options & (KERNEL_WALL | KERNEL_WCLONE))) continue;
@@ -3922,8 +3923,14 @@ int32_t kernel_ptable_wait(KernelProcessTable *table, struct KernelTask *task, i
         _Atomic uint32_t *events = NULL;
         uint32_t seen = 0;
         int in_flight;
-        if (table->host && table->host->collect) table->host->collect(table->context);
         int32_t result = look(table, caller, selector, options, out, &events, &seen, &in_flight);
+        // Only poll the host/broker for newly exited children when matching live children exist
+        // (result == 0). If no children exist (-ECHILD) or a zombie was already reaped (> 0),
+        // avoid an unnecessary synchronous broker round-trip.
+        if (result == 0 && table->host && table->host->collect) {
+            table->host->collect(table->context);
+            result = look(table, caller, selector, options, out, &events, &seen, &in_flight);
+        }
         // What the child's change sent this process is out of the host's hands before the wait
         // returns: it went out before the child could be found (deliver).
         if (table->host && table->host->receive &&
