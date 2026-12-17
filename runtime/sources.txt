@@ -439,6 +439,7 @@ abi/darwin/bootstrap.c
 abi/darwin/iokit.c
 abi/darwin/macho.c
 abi/darwin/cache.c
+abi/darwin/signal.c
 abi/darwin/trust.c
 core/gpu/gpu.c
 core/task/darwin_bootstrap.c

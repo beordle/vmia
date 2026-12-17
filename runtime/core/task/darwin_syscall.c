@@ -1,5 +1,8 @@
 #include "core/snapshot/snapshot.h"
 #include "core/task/darwin_syscall.h"
+#include "abi/darwin/signal.h"
+#include "abi/guest_abi.h"
+#include "core/task/signal.h"
 #include "core/task/darwin_internal.h"
 #include "abi/darwin/codesign.h"
 #include "abi/darwin/iokit.h"
@@ -811,7 +814,8 @@ GuestSyscallResult kernel_darwin_linux_syscall(KernelTask *task, const GuestSysc
         kernel_mutex_unlock(&state->abi_lock);
     }
     GuestSyscall forwarded = *call;
-    if (!forwarded.regs && forwarded.number == 221) forwarded.regs = task->regs;
+    if (!forwarded.regs && (forwarded.number == 220 || forwarded.number == 221))
+        forwarded.regs = task->regs;
     GuestSyscallResult r = linux_aarch64_syscall(task, &forwarded);
     kernel_lock_release(task);
     if (relock) {
@@ -1727,6 +1731,15 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
     case 178: case 179: case 180: // kdebug_trace_string, kdebug_trace64, kdebug_trace
         result.value = 0;
         break;
+    case 184: // sigreturn(ucontext_t *uctx, int infostyle)
+        if (!task->regs) {
+            result.value = -LINUX_ENOSYS;
+        } else {
+            kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
+            result.value = kernel_darwin_sigreturn(task, task->regs, args[0]);
+            kernel_lock_release(task);
+        }
+        break;
     case 186: { // thread_selfcounts
         if (args[1] && args[2] >= 16) {
             uint64_t zeros[2] = {0, 0};
@@ -2227,6 +2240,72 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
     return result;
 }
 
+void kernel_darwin_apply_syscall_result(int64_t number, GuestSyscallResult result,
+                                        uint64_t second_result, const DarwinThreadStart *continuation,
+                                        uint64_t x[31], uint64_t *sp, uint64_t *nzcv, uint64_t *tls,
+                                        uint64_t *pc) {
+    enum { DARWIN_SIGRETURN_NR = 184, DARWIN_KERN_NOT_SUPPORTED_VAL = 46 };
+    const uint64_t carry = UINT64_C(1) << 29;
+    if (number == DARWIN_SIGRETURN_NR && !result.value) {
+        // The trampoline restored x0, x1 and NZCV along with the other registers.
+    } else if (result.value == -LINUX_ERESTARTNOINTR) {
+        // Rewind to the svc #0x80 instruction so after snapshot thaw/restore the thread
+        // seamlessly re-enters the blocking Darwin syscall/workqueue wait.
+        // For WQOPS_THREAD_KEVENT_RETURN (0x100), kevent changes were already applied.
+        if (number == 368 && x[0] == 0x100) {
+            x[0] = 0x40;
+            x[1] = 0;
+            x[2] = 0;
+        }
+        if (pc) *pc -= 4;
+    } else if (number < 0) {
+        x[0] = result.value < 0 ? DARWIN_KERN_NOT_SUPPORTED_VAL : (uint64_t)result.value;
+    } else if ((uint64_t)number >= UINT64_C(0x80000000)) {
+        x[0] = (uint64_t)result.value;
+    } else if ((number == 515 || number == 516 || number == 544) && (x[0] & 0x1000000u)) {
+        *nzcv &= ~carry;
+        x[0] = result.value < 0 ? (uint64_t)-(int64_t)darwin_abi_errno((int)-result.value)
+                                : (uint64_t)result.value;
+    } else if (result.value < 0) {
+        *nzcv |= carry;
+        x[0] = (uint64_t)darwin_abi_errno((int)-result.value);
+    } else {
+        *nzcv &= ~carry;
+        x[0] = (uint64_t)result.value;
+        x[1] = second_result;
+    }
+    if (continuation && continuation->pc) {
+        memset(x, 0, 31 * sizeof(uint64_t));
+        memcpy(x, continuation->registers, sizeof(continuation->registers));
+        if (sp) *sp = continuation->sp;
+        if (tls) *tls = continuation->tls;
+        if (pc) *pc = continuation->pc;
+    }
+}
+
+int kernel_darwin_signal_frame(const GuestMemory *memory, GuestContext *regs,
+                               const KernelSignalDelivery *d) {
+    enum { DARWIN_CLD_KILLED = 2, DARWIN_CLD_DUMPED = 3, DARWIN_SIGCHLD_NUM = 20 };
+    uint64_t bit = kernel_darwin_signal_mask(UINT64_C(1) << (d->signal - 1), 1);
+    if (!bit) return -LINUX_EINVAL;
+    int darwin_signo = __builtin_ctzll(bit) + 1;
+    int32_t status = d->info.ssi_status;
+    if (darwin_signo == DARWIN_SIGCHLD_NUM &&
+        (d->info.ssi_code == DARWIN_CLD_KILLED || d->info.ssi_code == DARWIN_CLD_DUMPED))
+        status = kernel_darwin_wait_status(status);
+    uint32_t saved_mask = (uint32_t)kernel_darwin_signal_mask(d->saved_mask, 1);
+    return darwin_arm64_signal_frame_push(memory, regs, d, saved_mask, darwin_signo, status);
+}
+
+int kernel_darwin_sigreturn(KernelTask *task, GuestContext *regs, uint64_t ucontext_addr) {
+    if (!task || !regs) return -LINUX_EINVAL;
+    uint32_t darwin_mask = 0;
+    int err = darwin_arm64_signal_frame_pop(task->process->memory, regs, ucontext_addr, &darwin_mask);
+    if (err) return err;
+    kernel_signal_swap_mask(task, kernel_darwin_signal_mask(darwin_mask, 0));
+    return 0;
+}
+
 static void darwin_inherit_registered(DarwinAbiState *state, uint32_t handles[3], int allow_owned) {
     if (!state->channels) return;
     for (size_t i = 0; i < 3; ++i) {
@@ -2264,6 +2343,7 @@ void kernel_darwin_fork(DarwinAbiState *state) {
     if (debug) kernel_channel_sender_add(state->channels, debug);
     int storage_folders = state->storage_folders;
     enum DarwinPlatformCode platform_code = state->platform_code;
+    uint8_t active = state->active;
     uint64_t shared_cache_base = state->shared_cache_base;
     int signer_verified = state->executable_signer_verified;
     uint8_t signer[sizeof(state->executable_signer)];
@@ -2292,6 +2372,7 @@ void kernel_darwin_fork(DarwinAbiState *state) {
     memcpy(state->home, home, sizeof(home));
     state->storage_folders = storage_folders;
     state->platform_code = platform_code;
+    state->active = active;
     state->shared_cache_base = shared_cache_base;
     state->executable_signer_verified = signer_verified;
     memcpy(state->executable_signer, signer, sizeof(signer));

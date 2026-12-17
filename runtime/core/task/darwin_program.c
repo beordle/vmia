@@ -1,8 +1,14 @@
 #include "core/task/program.h"
 #include "core/fd/files.h"
 #include "core/instance/instance.h"
+#include "core/instance/process_table.h"
+#include "core/event/wake.h"
+#include "core/linux_errno.h"
+#include "core/task/darwin_syscall.h"
+#include "core/task/task.h"
 #include "abi/darwin/codesign.h"
 #include "abi/darwin/macho.h"
+#include "abi/guest_abi.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -100,6 +106,37 @@ void kernel_darwin_commpage_fill(uint8_t *page, size_t size, uint64_t page_size)
     page[0x036] = 4;            // _COMM_PAGE_LOGICAL_CPUS
     page[0x037] = page_shift;   // _COMM_PAGE_KERNEL_PAGE_SHIFT
     memcpy(page + 0x038, &mem_size, sizeof(mem_size));     // _COMM_PAGE_MEMORY_SIZE
+}
+
+int kernel_darwin_activate_process(KernelProcess *process, KernelTask *main_task,
+                                   const DarwinHost *darwin, int is_macho,
+                                   char *const *envp, size_t envc,
+                                   KernelProcessTable *ptable, KernelWake *wake,
+                                   int start_client) {
+    if (!process) return -LINUX_EINVAL;
+    static GuestAbi darwin_arm64_abi;
+    static const GuestAbi *base_arm64_abi = NULL;
+    if (is_macho && process->abi && process->abi != &darwin_arm64_abi) {
+        base_arm64_abi = process->abi;
+        darwin_arm64_abi = *process->abi;
+        darwin_arm64_abi.signal_frame_push = kernel_darwin_signal_frame;
+        process->abi = &darwin_arm64_abi;
+    } else if (!is_macho && process->abi == &darwin_arm64_abi && base_arm64_abi) {
+        process->abi = base_arm64_abi;
+    }
+    kernel_darwin_reset(&process->darwin, darwin, is_macho ? 1 : 0);
+    process->darwin.active = is_macho ? 1u : 0u;
+    if (!is_macho) return 0;
+    if (envp && envc) kernel_darwin_set_env_meta(&process->darwin, envp, envc);
+    if (start_client && process->pid == 1 && ptable && ptable->records &&
+        !(ptable->records->flags & KERNEL_PID_TABLE_DARWIN_BOOT)) {
+        int dpid = kernel_ptable_darwin_start_client(ptable);
+        if (dpid < 0) return dpid;
+        if (wake) kernel_wake_rebind_pid(wake);
+        process->pid = dpid;
+        if (main_task) main_task->tid = dpid;
+    }
+    return 0;
 }
 
 static void apply_verified_signer(KernelProgram *program, int verified_ok, int apple_platform,

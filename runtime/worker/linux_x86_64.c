@@ -1130,6 +1130,9 @@ static void become_child_process(KernelTask *task, int32_t pid) {
     linux_keeper_forked(); // the keeper does not survive fork
     linux_signals_forked(&self->signals);
     kernel_process_forked(task, pid, getpid(), gettid());
+#if defined(__aarch64__)
+    if (self->process.darwin.active) kernel_darwin_fork(&self->process.darwin);
+#endif
     kernel_files_after_fork(&self->kernel_files, 1);
     kernel_host_ready_resume(&worker.instance.host_ready);
     receive_signals(&self->process);
@@ -1277,11 +1280,10 @@ static int load_program(void *context, KernelInprocessChild *child, void *progra
                 first->start_program.vdso ? guest_vdso_arm64_sigreturn((GuestAddress){first->start_program.vdso}).value
                                           : 0;
 #if defined(__aarch64__)
-        kernel_darwin_reset(&self->process.darwin, &darwin_portable_host, first->start_program.darwin_macho);
-        self->process.darwin.active = first->start_program.darwin_macho ? 1u : 0u;
-        if (first->start_program.darwin_macho)
-            kernel_darwin_set_env_meta(&self->process.darwin, self->current_program.program.exec.envp,
-                                       self->current_program.program.exec.envc);
+        (void)kernel_darwin_activate_process(
+            &self->process, &first->task, &darwin_portable_host, first->start_program.darwin_macho,
+            self->current_program.program.exec.envp, self->current_program.program.exec.envc,
+            NULL, NULL, 0);
 #endif
         first->start = &first->start_program;
     }
@@ -1400,11 +1402,10 @@ static int exec_replace(void *context, KernelTask *task, KernelProgram *program)
     if (self->process.machine == GUEST_AARCH64)
         self->process.vdso_sigreturn = start.vdso ? guest_vdso_arm64_sigreturn((GuestAddress){start.vdso}).value : 0;
 #if defined(__aarch64__)
-    kernel_darwin_reset(&self->process.darwin, &darwin_portable_host, start.darwin_macho);
-    self->process.darwin.active = start.darwin_macho ? 1u : 0u;
-    if (start.darwin_macho)
-        kernel_darwin_set_env_meta(&self->process.darwin, self->current_program.program.exec.envp,
-                                   self->current_program.program.exec.envc);
+    (void)kernel_darwin_activate_process(
+        &self->process, task, &darwin_portable_host, start.darwin_macho,
+        self->current_program.program.exec.envp, self->current_program.program.exec.envc,
+        NULL, NULL, 0);
 #endif
     set_process_info(self);
     worker.engine->start(thread, &start, task->regs);
@@ -1541,17 +1542,12 @@ static void handle_syscall(LinuxGuestThread *thread, GuestSyscall *call) {
         }
         kernel_thread_syscall_end(&thread_host, task, call, result);
         if (call->regs->pc == saved_pc) {
-            if (number >= 0 && (uint64_t)number < UINT64_C(0x80000000)) {
-                if (result.value < 0) {
-                    call->regs->pstate |= UINT64_C(1) << 29;
-                    call->regs->x[0] = (uint64_t)(-result.value);
-                } else {
-                    call->regs->pstate &= ~(UINT64_C(1) << 29);
-                    call->regs->x[0] = (uint64_t)result.value;
-                    call->regs->x[1] = second_result;
-                }
-            } else {
-                call->regs->x[0] = (uint64_t)result.value;
+            kernel_darwin_apply_syscall_result(
+                number, result, second_result, &continuation,
+                call->regs->x, &call->regs->sp, &call->regs->pstate, &thread->guest_fs, &call->regs->pc);
+            if (thread->guest_fs != tls_before) {
+                uint64_t bases[2] = {thread->guest_fs, 0};
+                worker.engine->thread_bases(thread, 1, bases);
             }
         }
         task->regs = NULL;
@@ -3297,11 +3293,10 @@ static void start_spawn(WorkerProcess *self, const LinuxZygoteStart *start, Linu
             self->process.vdso_sigreturn =
                 program->vdso ? guest_vdso_arm64_sigreturn((GuestAddress){program->vdso}).value : 0;
 #if defined(__aarch64__)
-            kernel_darwin_reset(&self->process.darwin, &darwin_portable_host, program->darwin_macho);
-            self->process.darwin.active = program->darwin_macho ? 1u : 0u;
-            if (program->darwin_macho)
-                kernel_darwin_set_env_meta(&self->process.darwin, prepared->program.exec.envp,
-                                           prepared->program.exec.envc);
+            (void)kernel_darwin_activate_process(
+                &self->process, task, &darwin_portable_host, program->darwin_macho,
+                prepared->program.exec.envp, prepared->program.exec.envc,
+                NULL, NULL, 0);
 #endif
         }
     }
@@ -3754,21 +3749,10 @@ int instance_run(const RunSpec *spec) {
             self->process.vdso_sigreturn =
                 program.vdso ? guest_vdso_arm64_sigreturn((GuestAddress){program.vdso}).value : 0;
 #if defined(__aarch64__)
-            kernel_darwin_reset(&self->process.darwin, &darwin_portable_host, program.darwin_macho);
-            self->process.darwin.active = program.darwin_macho ? 1u : 0u;
-            if (program.darwin_macho) {
-                kernel_darwin_set_env_meta(&self->process.darwin, prepared->program.exec.envp,
-                                           prepared->program.exec.envc);
-                if (self->process.pid == 1 &&
-                    !(processes()->records->flags & KERNEL_PID_TABLE_DARWIN_BOOT)) {
-                    int dpid = kernel_ptable_darwin_start_client(processes());
-                    if (dpid > 0) {
-                        kernel_wake_rebind_pid(&worker.instance.wake);
-                        self->process.pid = dpid;
-                        self->main_thread.task.tid = dpid;
-                    }
-                }
-            }
+            (void)kernel_darwin_activate_process(
+                &self->process, &self->main_thread.task, &darwin_portable_host, program.darwin_macho,
+                prepared->program.exec.envp, prepared->program.exec.envc,
+                processes(), &worker.instance.wake, 1);
 #endif
         }
         posix_detach_ready();

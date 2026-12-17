@@ -572,6 +572,27 @@ GuestSyscallResult kernel_darwin_syscall(struct KernelTask *task,
                                         const DarwinHost *darwin,
                                         int64_t number, const uint64_t args[8], uint64_t *tls,
                                         uint64_t *second_result, DarwinThreadStart *continuation);
+// Unified Darwin ARM64 syscall return encoding (carry flag, darwin_abi_errno, ulock ULF_NO_ERRNO,
+// Mach trap KERN_NOT_SUPPORTED, ERESTARTNOINTR rewind, and workqueue continuation upcall).
+// Shared by every worker so macOS and portable hosts never diverge on ABI writeback.
+void kernel_darwin_apply_syscall_result(int64_t number, GuestSyscallResult result,
+                                        uint64_t second_result, const DarwinThreadStart *continuation,
+                                        uint64_t x[31], uint64_t *sp, uint64_t *nzcv, uint64_t *tls,
+                                        uint64_t *pc);
+// Portable XNU ARM64 signal frame push & sigreturn(184) shared by every worker.
+#include "abi/guest_abi.h"
+int kernel_darwin_signal_frame(const GuestMemory *memory, GuestContext *regs,
+                               const KernelSignalDelivery *d);
+int kernel_darwin_sigreturn(struct KernelTask *task, GuestContext *regs, uint64_t ucontext_addr);
+// Unified Darwin process activation (reset state, active flag, env_meta, and PID 1 -> client PID
+// transition when starting a standalone Mach-O so dyld does not enter launchd/initproc mode).
+#include "core/event/wake.h"
+struct KernelProcessTable;
+int kernel_darwin_activate_process(struct KernelProcess *process, struct KernelTask *main_task,
+                                   const DarwinHost *darwin, int is_macho,
+                                   char *const *envp, size_t envc,
+                                   struct KernelProcessTable *ptable, KernelWake *wake,
+                                   int start_client);
 int darwin_abi_errno(int error);
 int32_t kernel_darwin_wait_status(int32_t status);
 uint64_t kernel_darwin_signal_mask(uint64_t value, int encode);

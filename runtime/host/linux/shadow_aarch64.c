@@ -479,6 +479,7 @@ static void shadow_exec(LinuxEngineSpace *space) {
 static void shadow_start(LinuxGuestThread *thread, const LinuxProgram *program, GuestContext *regs) {
     ShadowThread *st = shadow_of(thread);
     engine.darwin_syscalls = program->darwin_macho ? 1 : 0;
+    if (program->darwin_macho) engine.isa.enforced = 0;
     memset(&st->arch.saved_v, 0, sizeof(st->arch.saved_v));
     GuestContext initial = {.sp = program->sp, .pc = program->entry};
     st->start_pc = aarch64_shadow_load_context(&st->arch, &initial);
