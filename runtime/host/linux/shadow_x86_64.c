@@ -1517,6 +1517,7 @@ static int shadow_fork(LinuxGuestThread *parent, LinuxGuestThread *child, LinuxE
 
 static _Noreturn void shadow_resume(LinuxGuestThread *thread) {
     X86ThreadState *state = &shadow_of(thread)->state;
+    if (atomic_load(&thread->interrupted)) x86_shadow_request_safe_point(state);
     enter_translated(state, x86_shadow_continue(state));
 }
 

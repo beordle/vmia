@@ -202,7 +202,14 @@ async function runHelper({module, memory, workerId, stackTop, tlsBase}, postMsg,
         if (spGlobal) cur.sp = spGlobal.value;
       }
       if (cur.parked) { cur.parked = false; return -1; }
-      if (cur.yielded) { cur.yielded = false; return -2; }
+      if (cur.yielded) {
+        // Unwound with its slice's return value saved: its next slice rewinds (as vmia.mjs's do).
+        cur.yielded = false;
+        const dv = new DataView(entry.memory.buffer);
+        dv.setInt32(cur.asyncBase, 2, true); // REWINDING
+        dv.setInt32(cur.asyncBase + 16, 0, true);
+        return -2;
+      }
       const code = cur.exited !== null ? cur.exited : 0;
       if (cur.ctid && cur.ctid + 4 <= entry.memory.buffer.byteLength) {
         Atomics.store(new Int32Array(entry.memory.buffer), cur.ctid >>> 2, 0);

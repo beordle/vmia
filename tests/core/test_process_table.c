@@ -1434,6 +1434,48 @@ static void check_exit_drain(void) {
     free(records);
 }
 
+static void check_priority_and_rlimit(void) {
+    KernelProcessTable table;
+    KernelPidTable *records = new_table(&table, NULL);
+    CHECK_EQ(kernel_ptable_add_process(&table, 0, 0, SIGCHLD_, 100, 100, "parent"), 1);
+    KernelCredentials user = {.uid = 1000, .euid = 1000, .suid = 1000, .fsuid = 1000,
+                              .gid = 1000, .egid = 1000, .sgid = 1000, .fsgid = 1000};
+    KernelCredentials other = {.uid = 2000, .euid = 2000, .suid = 2000, .fsuid = 2000,
+                               .gid = 2000, .egid = 2000, .sgid = 2000, .fsgid = 2000};
+    CHECK_EQ(kernel_ptable_set_cred(&table, 1, &user), 0);
+
+    // Lower RLIMIT_NOFILE on parent, then fork: child must inherit it.
+    uint64_t low[2] = {200, 512}, old[2] = {0, 0};
+    CHECK_EQ(kernel_ptable_rlimit(&table, 1, &user, 0, 7, low, old, 8 << 20, 1024, 1024), 0);
+    CHECK_EQ(old[0], 1024u);
+    CHECK_EQ(old[1], 1024u);
+    // Raising hard limit without CAP_SYS_RESOURCE -> EPERM.
+    uint64_t raise[2] = {200, 1024};
+    CHECK_EQ(kernel_ptable_rlimit(&table, 1, &user, 0, 7, raise, NULL, 8 << 20, 1024, 1024), -LINUX_EPERM);
+
+    int32_t child = fork_of(&table, 1);
+    CHECK(child > 1);
+    // Parent reads child's inherited RLIMIT_NOFILE (prlimit-other).
+    CHECK_EQ(kernel_ptable_rlimit(&table, 1, &user, child, 7, NULL, old, 8 << 20, 1024, 1024), 0);
+    CHECK_EQ(old[0], 200u);
+    CHECK_EQ(old[1], 512u);
+    // Different unprivileged user cannot access child's rlimits -> EPERM.
+    CHECK_EQ(kernel_ptable_rlimit(&table, 1, &other, child, 7, NULL, old, 8 << 20, 1024, 1024), -LINUX_EPERM);
+
+    // Cross-process setpriority / getpriority (priority-other).
+    CHECK_EQ(kernel_ptable_getpriority(&table, 1, 0, child), 20); // nice 0 -> 20
+    CHECK_EQ(kernel_ptable_setpriority(&table, 1, &user, 0, child, 5), 0);
+    CHECK_EQ(kernel_ptable_getpriority(&table, 1, 0, child), 15); // nice 5 -> 20 - 5 = 15
+    // Unprivileged cannot lower nice value (raise priority) -> EACCES.
+    CHECK_EQ(kernel_ptable_setpriority(&table, 1, &user, 0, child, 2), -LINUX_EACCES);
+    // Different unprivileged user -> EPERM.
+    CHECK_EQ(kernel_ptable_setpriority(&table, 1, &other, 0, child, 10), -LINUX_EPERM);
+    // Non-existent pid -> ESRCH.
+    CHECK_EQ(kernel_ptable_getpriority(&table, 1, 0, 9999), -LINUX_ESRCH);
+
+    free(records);
+}
+
 int main(void) {
     check_watch_ready();
     check_allocation();
@@ -1466,5 +1508,6 @@ int main(void) {
     check_darwin_first_program();
     check_darwin_coalitions();
     check_exit_drain();
+    check_priority_and_rlimit();
     return check_result();
 }
