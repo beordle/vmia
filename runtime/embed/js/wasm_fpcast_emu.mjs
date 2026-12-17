@@ -442,6 +442,15 @@ export function emulateFpCasts(bytes) {
   }
   if (uniqueElemFuncs.size === 0) return b;
 
+  // Skip fpcast-emu when every table-0 element shares one identical signature (no cross-type cast possible
+  // within table-0; keeps Asyncify call frames 100% byte-compatible with native C/AOT engines).
+  const elemSigKeys = new Set();
+  for (const fidx of uniqueElemFuncs.keys()) {
+    const s = types[funcTypeIdx[fidx]];
+    elemSigKeys.add(`${s.params.join(',')}>${s.results.join(',')}`);
+  }
+  if (elemSigKeys.size <= 1) return b;
+
   // Ensure maxArity also covers all scalar call_indirect types in the module
   for (const sig of types) {
     if (sig.results.length <= 1 && sig.params.every(isScalar) && sig.results.every(isScalar)) {
