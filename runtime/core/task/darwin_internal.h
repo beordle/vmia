@@ -97,4 +97,56 @@ uint32_t darwin_shared_event_wait(KernelTask *task, uint32_t event_port, uint64_
 
 int64_t darwin_socket_call(KernelTask *task, int64_t number, const uint64_t args[8]);
 
+// ---- Additional Port/Mach Helpers (defined in darwin_syscall.c) ---------------------------------
+
+DarwinPort *darwin_mach_ready_port(DarwinAbiState *state, DarwinPort *port);
+KernelThreadBlocker *darwin_task_blocker(KernelTask *task);
+void darwin_rebuild_port_indices(DarwinAbiState *state);
+
+// ---- BSD Filesystem & Attrlist (defined in darwin_fs.c) ----------------------------------------
+
+int64_t darwin_chflags_at(KernelTask *task, int dirfd, uint64_t path, uint32_t flags, int nofollow);
+int64_t darwin_chmod_extended(KernelTask *task, const GuestMemory *memory, const uint64_t args[6], int by_fd);
+int darwin_fchflags(KernelTask *task, int fd, uint32_t flags);
+int darwin_fgetattrlist(KernelTask *task, const DarwinHost *darwin, const GuestMemory *memory, const uint64_t args[8]);
+int64_t darwin_file_status(KernelTask *task, GuestSyscall *call);
+int64_t darwin_fsctl(KernelTask *task, const DarwinHost *darwin, const uint64_t args[8], int by_fd);
+int darwin_fstatfs(KernelTask *task, const GuestMemory *memory, int fd, uint64_t output);
+int darwin_getattrlist(KernelTask *task, const DarwinHost *darwin, const GuestMemory *memory, const uint64_t args[8]);
+int64_t darwin_getattrlistbulk(KernelTask *task, const GuestMemory *memory, const uint64_t args[8]);
+int64_t darwin_getdirentries64(KernelTask *task, const GuestMemory *memory, const uint64_t args[8]);
+int64_t darwin_getfsstat(KernelTask *task, const GuestMemory *memory, const uint64_t args[8]);
+int darwin_getpath(KernelTask *task, const GuestMemory *memory, const uint64_t args[6]);
+int darwin_has_entitlement(KernelTask *task, const char *name);
+int64_t darwin_ioctl(KernelTask *task, const GuestMemory *memory, const uint64_t args[8]);
+int darwin_iopolicy(KernelTask *task, const uint64_t args[6]);
+int64_t darwin_mk_extended(KernelTask *task, const GuestMemory *memory, const uint64_t args[6], int is_mkdir);
+int64_t darwin_open(KernelTask *task, GuestSyscall *call, uint64_t guard, unsigned guard_flags);
+int64_t darwin_open_extended(KernelTask *task, const GuestMemory *memory, const uint64_t args[6]);
+int darwin_open_flags(uint64_t guest, uint64_t *common);
+int64_t darwin_priority(KernelTask *task, const uint64_t args[6], int set);
+int64_t darwin_resource_limit(KernelTask *task, GuestSyscall *call, int set);
+int64_t darwin_setattrlist(KernelTask *task, const GuestMemory *memory, int fd, uint64_t path, const uint64_t attributes[4]);
+int darwin_shm(KernelTask *task, const uint64_t args[8], int unlink);
+int darwin_stat(KernelTask *task, const GuestMemory *memory, const uint64_t args[6], int64_t syscall);
+int64_t darwin_stat_extended(KernelTask *task, const GuestMemory *memory, const uint64_t args[6], int64_t syscall);
+int darwin_statfs(KernelTask *task, const GuestMemory *memory, uint64_t name, uint64_t output);
+int darwin_user_vault(KernelTask *task, const char *path, const KernelStat *status, const char *label);
+int64_t darwin_utimes(KernelTask *task, const GuestMemory *memory, uint64_t object, uint64_t address, int by_fd);
+int darwin_validate_xsecurity(const GuestMemory *memory, uint64_t xsec_addr);
+
+// ---- Kqueue / Poll / Select (defined in darwin_kqueue.c) ----------------------------------------
+
+enum { DARWIN_EVFILT_READ = -1, DARWIN_EVFILT_WRITE = -2, DARWIN_EVFILT_PROC = -5, DARWIN_EVFILT_SOCK = -13 };
+
+int64_t darwin_kevent(KernelTask *task, const DarwinHost *darwin, const uint64_t args[8], int is_64);
+void darwin_kevent_detach(KernelTask *task, int fd, const uint64_t *guard);
+void darwin_kevent_wake_all(DarwinAbiState *state, int kq);
+void darwin_kevent_wake_machport(DarwinAbiState *state, const DarwinPort *port);
+int64_t darwin_poll(KernelTask *task, const uint64_t args[8]);
+int64_t darwin_select(KernelTask *task, const uint64_t args[8], int is_pselect);
+void darwin_wait_mask_end(KernelTask *task, int64_t result);
+void kevent_deactivate(DarwinAbiState *state, size_t slot);
+uint16_t kevent_ident_bucket(uint64_t ident);
+
 #endif

@@ -445,7 +445,9 @@ core/task/darwin_cfprefsd.c
 core/task/darwin_configd.c
 core/task/darwin_dnssd.c
 core/task/darwin_devices.c
+core/task/darwin_fs.c
 core/task/darwin_iokit.c
+core/task/darwin_kqueue.c
 core/task/darwin_libinfo.c
 core/task/darwin_lsd.c
 core/task/darwin_pasteboard.c
@@ -454,6 +456,7 @@ core/task/darwin_xpc_launch.c
 core/task/darwin_mdns.c
 core/task/darwin_necp.c
 core/task/darwin_program.c
+core/task/darwin_snapshot.c
 core/task/darwin_socket.c
 core/task/darwin_surface.c
 core/task/darwin_syscall.c
@@ -1277,7 +1280,10 @@ include host/posix
 include third_party/mbedtls/vmia
 include third_party/mbedtls/include
 ../tests/elf-runtime/fixtures/darwin_calendar.c
+core/task/darwin_fs.c
 core/task/darwin_iokit.c
+core/task/darwin_kqueue.c
+core/task/darwin_snapshot.c
 core/task/darwin_socket.c
 core/task/darwin_syscall.c
 
