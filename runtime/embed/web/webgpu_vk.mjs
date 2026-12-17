@@ -2048,7 +2048,7 @@ export class WebGPUVk {
         {texture: dst.texture, mipLevel: dstMip, origin: [dx0, dy0, 0]},
         [cw, ch],
       );
-      if (dst.sampleCount === 1 && (dst.depthColorView || dst.isSampledDepth)) {
+      if (dst.sampleCount === 1 && !dst.isCube && (dst.arrayLayers || 1) === 1 && (dst.depthColorView || dst.isSampledDepth)) {
         if (!dst.depthColorView) this.#getFilterableDepthView(dst);
         this.#copyDepthToColor(dst);
       }
@@ -2224,7 +2224,7 @@ export class WebGPUVk {
       this.#passBindGroups.length = 0;
       this.#pendingViewport = null;
       this.#pendingScissor = null;
-      if (dImg && dImg.sampleCount === 1 && (dImg.depthColorView || dImg.isSampledDepth)) {
+      if (dImg && dImg.sampleCount === 1 && !dImg.isCube && (dImg.arrayLayers || 1) === 1 && (dImg.depthColorView || dImg.isSampledDepth)) {
         if (!dImg.depthColorView) this.#getFilterableDepthView(dImg);
         this.#copyDepthToColor(dImg);
       }
@@ -2304,8 +2304,27 @@ export class WebGPUVk {
           const wantDepthTex = Boolean(pipeObj.depthTexBindings?.has(`${g}:${slot}`));
           const wantSrgb = isSrgbView && (img.format === 'rgba8unorm' || img.format === 'bgra8unorm');
           if (img.format && img.format.startsWith('depth') && img.sampleCount === 1) {
-            view = wantDepthTex ? (img.sampleView || img.view) : this.#getFilterableDepthView(img);
-            if (wantDepthTex) tag = `ID${imgId}`;
+            if (wantDepthTex) {
+              const needDimSub = wantDim && ((wantDim === '2d-array' && img.isCube) || (wantDim === '2d' && (img.isCube || img.arrayLayers > 1)));
+              if (needDimSub) {
+                const sk = `D:${wantDim}:${baseMip}:${baseLayer}`;
+                if (!img.subViews) img.subViews = new Map();
+                view = img.subViews.get(sk);
+                if (!view) {
+                  const vdesc = {dimension: wantDim, baseMipLevel: baseMip, baseArrayLayer: baseLayer};
+                  if (wantDim === '2d') vdesc.arrayLayerCount = 1;
+                  if (img.format.includes('stencil')) vdesc.aspect = 'depth-only';
+                  view = img.texture.createView(vdesc);
+                  img.subViews.set(sk, view);
+                }
+                tag = `ID${imgId}:${sk}`;
+              } else {
+                view = img.sampleView || img.view;
+                tag = `ID${imgId}`;
+              }
+            } else {
+              view = this.#getFilterableDepthView(img);
+            }
           } else if (wantSrgb || baseMip > 0 || baseLayer > 0 || (wantDim && !img.is3D && ((wantDim === '2d-array' && img.isCube) || (wantDim === '2d' && (img.isCube || img.arrayLayers > 1))))) {
             const bm = Math.min(baseMip, Math.max(0, (img.mipLevelCount || 1) - 1));
             const bl = Math.min(baseLayer, Math.max(0, (img.arrayLayers || 1) - 1));

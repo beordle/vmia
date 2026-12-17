@@ -1594,6 +1594,80 @@ fn lower_image_fetch_offset(spv_bytes: &[u8]) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+/// Work around Naga 24 SPV-in panic in `extract_image_coordinates` where an arrayed 2D storage
+/// image (`image2DArray`) indexed with `ivec3` / `uvec3` expects `vec2<i32>` / `vec2<u32>` to
+/// already exist in `module.types` (otherwise `.expect(...)` aborts WASM with `unreachable`).
+fn ensure_array_image_coord_types(spv_bytes: &[u8]) -> Option<Vec<u8>> {
+    if spv_bytes.len() < 20 || (spv_bytes.len() & 3) != 0 {
+        return None;
+    }
+    let words: Vec<u32> = spv_bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    if words[0] != 0x07230203 {
+        return None;
+    }
+    let mut has_2d_array = false;
+    let mut i32_id = 0u32;
+    let mut u32_id = 0u32;
+    let mut has_ivec2 = false;
+    let mut has_uvec2 = false;
+    let mut last_type_end = 5usize;
+    let mut pc = 5usize;
+    while pc < words.len() {
+        let op = words[pc] & 0xffff;
+        let len = (words[pc] >> 16) as usize;
+        if len == 0 || pc + len > words.len() { return None; }
+        match op {
+            21 if len >= 4 && words[pc + 2] == 32 => {
+                if words[pc + 3] == 1 { i32_id = words[pc + 1]; }
+                else if words[pc + 3] == 0 { u32_id = words[pc + 1]; }
+                last_type_end = pc + len;
+            }
+            23 if len >= 4 && words[pc + 3] == 2 => {
+                if words[pc + 2] == i32_id && i32_id != 0 { has_ivec2 = true; }
+                if words[pc + 2] == u32_id && u32_id != 0 { has_uvec2 = true; }
+                last_type_end = pc + len;
+            }
+            25 if len >= 8 => {
+                // OpTypeImage [res, sampled_ty, dim, depth, arrayed, ms, sampled, fmt]
+                if words[pc + 3] == 1 && words[pc + 5] == 1 { has_2d_array = true; }
+                last_type_end = pc + len;
+            }
+            19..=39 => { last_type_end = pc + len; }
+            _ => {}
+        }
+        pc += len;
+    }
+    if !has_2d_array {
+        return None;
+    }
+    let need_i = i32_id != 0 && !has_ivec2;
+    let need_u = u32_id != 0 && !has_uvec2;
+    if !need_i && !need_u {
+        return None;
+    }
+    let mut next_id = words[3];
+    let mut out: Vec<u32> = Vec::with_capacity(words.len() + 8);
+    out.extend_from_slice(&words[..last_type_end]);
+    if need_i {
+        let id = next_id; next_id += 1;
+        out.extend_from_slice(&[(4 << 16) | 23, id, i32_id, 2]); // OpTypeVector %i32 2
+    }
+    if need_u {
+        let id = next_id; next_id += 1;
+        out.extend_from_slice(&[(4 << 16) | 23, id, u32_id, 2]); // OpTypeVector %u32 2
+    }
+    out.extend_from_slice(&words[last_type_end..]);
+    out[3] = next_id;
+    let mut bytes = Vec::with_capacity(out.len() * 4);
+    for w in out {
+        bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    Some(bytes)
+}
+
 pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
     let vs_input_comps = extract_vs_input_components(spv_bytes);
     let step1 = split_combined_image_samplers(spv_bytes);
@@ -1606,7 +1680,9 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
     let gather_comp = step4.as_ref().map(|(_, c)| *c);
     let after4 = step4.as_ref().map(|(b, _)| b.as_slice()).unwrap_or(after3);
     let step5 = lower_image_fetch_offset(after4);
-    let parse_bytes = step5.as_deref().unwrap_or(after4);
+    let after5 = step5.as_deref().unwrap_or(after4);
+    let step6 = ensure_array_image_coord_types(after5);
+    let parse_bytes = step6.as_deref().unwrap_or(after5);
     let opts = naga::front::spv::Options {
         adjust_coordinate_space: false,
         strict_capabilities: false,
@@ -2725,6 +2801,73 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
     }
     for ep in module.entry_points.iter_mut() {
         dedup_fn(&mut ep.function);
+    }
+    // Tighten `var<storage, read_write>` globals that are never written (no Store / Atomic
+    // targeting them) to `var<storage, read>`. Mesa Zink often omits `NonWritable` on SSBOs
+    // (including `readonly buffer` and slab-suballocated buffers shared with UBO/VBO/IBO),
+    // which otherwise violates WebGPU's exclusive writable-usage rule within a render pass.
+    {
+        fn root_global(
+            func: &naga::Function,
+            mut eh: naga::Handle<naga::Expression>,
+        ) -> Option<naga::Handle<naga::GlobalVariable>> {
+            for _ in 0..32 {
+                match func.expressions[eh] {
+                    naga::Expression::GlobalVariable(gv) => return Some(gv),
+                    naga::Expression::Access { base, .. }
+                    | naga::Expression::AccessIndex { base, .. } => eh = base,
+                    _ => return None,
+                }
+            }
+            None
+        }
+        fn collect_written_gvs(
+            func: &naga::Function,
+            block: &naga::Block,
+            written: &mut Vec<naga::Handle<naga::GlobalVariable>>,
+        ) {
+            for stmt in block.iter() {
+                match stmt {
+                    naga::Statement::Store { pointer, .. }
+                    | naga::Statement::Atomic { pointer, .. } => {
+                        if let Some(gv) = root_global(func, *pointer) {
+                            if !written.contains(&gv) {
+                                written.push(gv);
+                            }
+                        }
+                    }
+                    naga::Statement::Block(b) => collect_written_gvs(func, b, written),
+                    naga::Statement::If { accept, reject, .. } => {
+                        collect_written_gvs(func, accept, written);
+                        collect_written_gvs(func, reject, written);
+                    }
+                    naga::Statement::Switch { cases, .. } => {
+                        for c in cases {
+                            collect_written_gvs(func, &c.body, written);
+                        }
+                    }
+                    naga::Statement::Loop { body, continuing, .. } => {
+                        collect_written_gvs(func, body, written);
+                        collect_written_gvs(func, continuing, written);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut written_gvs: Vec<naga::Handle<naga::GlobalVariable>> = Vec::new();
+        for (_, func) in module.functions.iter() {
+            collect_written_gvs(func, &func.body, &mut written_gvs);
+        }
+        for ep in module.entry_points.iter() {
+            collect_written_gvs(&ep.function, &ep.function.body, &mut written_gvs);
+        }
+        for (gv_h, gv) in module.global_variables.iter_mut() {
+            if let AddressSpace::Storage { ref mut access } = gv.space {
+                if access.contains(naga::StorageAccess::STORE) && !written_gvs.contains(&gv_h) {
+                    *access = naga::StorageAccess::LOAD;
+                }
+            }
+        }
     }
     let mut validator = Validator::new(ValidationFlags::all(), Capabilities::all());
     let info = match validator.validate(&module) {
