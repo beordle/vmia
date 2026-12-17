@@ -2873,12 +2873,14 @@ static VkResult vkCreateGraphicsPipelines_impl(VmiaDevice *d, VkHandle64 cache, 
             vk_memcpy(&rs_st, ci + off_rs, sizeof(rs_st));
             if (rs_st) {
                 size_t off_cm = sizeof(void *) == 4 ? 24 : 32;
-                uint32_t pm = 0, cm = 0, ff = 0, db_en = 0;
+                uint32_t dclamp = 0, pm = 0, cm = 0, ff = 0, db_en = 0;
+                vk_memcpy(&dclamp, rs_st + off_cm - 12, 4);
                 vk_memcpy(&pm, rs_st + off_cm - 4, 4);
                 vk_memcpy(&cm, rs_st + off_cm + 0, 4);
                 vk_memcpy(&ff, rs_st + off_cm + 4, 4);
                 vk_memcpy(&db_en, rs_st + off_cm + 8, 4);
-                if (pm == 1u) desc.flags |= 512u; // bit9 = VK_POLYGON_MODE_LINE
+                if (pm == 1u) desc.flags |= 512u;     // bit9 = VK_POLYGON_MODE_LINE
+                if (dclamp)   desc.flags |= 1024u;    // bit10 = depthClampEnable
                 desc.cull_mode = cm;
                 desc.front_face = ff;
                 if (db_en) {
@@ -3196,23 +3198,35 @@ static void vkCmdBlitImage_impl(VmiaCmdBuf *cb, VkHandle64 src_h, uint32_t src_l
     // VkImageBlit (80B on both 32/64-bit): srcSubresource(0..15), srcOffsets[2](16..39), dstSubresource(40..55), dstOffsets[2](56..79)
     const unsigned char *r = regions_raw;
     for (uint32_t i = 0; i < region_cnt; ++i) {
-        VmiaRecordedOp *op = cb_push_op(cb);
-        if (!op) return;
-        op->kind = 11;
-        op->src_id = src->id;
-        op->dst_id = dst->id;
         const unsigned char *reg = r + i * 80u;
-        uint32_t src_mip = 0, dst_mip = 0;
+        uint32_t src_mip = 0, dst_mip = 0, src_layer = 0, dst_layer = 0, src_lcnt = 1, dst_lcnt = 1;
         vk_memcpy(&src_mip, reg + 4, 4);
+        vk_memcpy(&src_layer, reg + 8, 4);
+        vk_memcpy(&src_lcnt, reg + 12, 4);
         vk_memcpy(&dst_mip, reg + 44, 4);
-        op->gx = (filter & 0xFFu) | ((src_mip & 0xFFu) << 8) | ((dst_mip & 0xFFu) << 16);
+        vk_memcpy(&dst_layer, reg + 48, 4);
+        vk_memcpy(&dst_lcnt, reg + 52, 4);
+        uint32_t lcnt = src_lcnt < dst_lcnt ? src_lcnt : dst_lcnt;
+        if (lcnt == 0u || lcnt > 16u) lcnt = 1u;
         int32_t so[6], doff[6];
         vk_memcpy(so, reg + 16, 24);
         vk_memcpy(doff, reg + 56, 24);
-        op->blit_rect[0] = so[0]; op->blit_rect[1] = so[1];
-        op->blit_rect[2] = so[3]; op->blit_rect[3] = so[4];
-        op->blit_rect[4] = doff[0]; op->blit_rect[5] = doff[1];
-        op->blit_rect[6] = doff[3]; op->blit_rect[7] = doff[4];
+        for (uint32_t l = 0; l < lcnt; ++l) {
+            VmiaRecordedOp *op = cb_push_op(cb);
+            if (!op) return;
+            op->kind = 11;
+            op->src_id = src->id;
+            op->dst_id = dst->id;
+            op->gx = (filter & 0xFFu)
+                | ((src_mip & 0xFFu) << 8)
+                | ((dst_mip & 0xFFu) << 16)
+                | (((src_layer + l) & 0xFu) << 24)
+                | (((dst_layer + l) & 0xFu) << 28);
+            op->blit_rect[0] = so[0]; op->blit_rect[1] = so[1];
+            op->blit_rect[2] = so[3]; op->blit_rect[3] = so[4];
+            op->blit_rect[4] = doff[0]; op->blit_rect[5] = doff[1];
+            op->blit_rect[6] = doff[3]; op->blit_rect[7] = doff[4];
+        }
     }
 }
 
@@ -3229,11 +3243,17 @@ static void vkCmdResolveImage_impl(VmiaCmdBuf *cb, VkHandle64 src_h, uint32_t sr
     op->gx = dst->width;
     op->gy = dst->height;
     if (region_cnt > 0 && regions_raw) {
-        // VkImageResolve (68B): extent at offset 56 (width, height, depth)
+        // VkImageResolve (68B): dstOffset at offset 44 (x, y, z), extent at offset 56 (w, h, d)
+        int32_t doff[2] = {0, 0};
         uint32_t ext[2] = {0, 0};
+        vk_memcpy(doff, (const unsigned char *)regions_raw + 44, 8);
         vk_memcpy(ext, (const unsigned char *)regions_raw + 56, 8);
-        if (ext[0]) op->gx = ext[0];
-        if (ext[1]) op->gy = ext[1];
+        uint32_t w = ext[0] ? ext[0] : dst->width;
+        uint32_t h = ext[1] ? ext[1] : dst->height;
+        uint32_t dx = doff[0] > 0 ? (uint32_t)doff[0] : 0u;
+        uint32_t dy = doff[1] > 0 ? (uint32_t)doff[1] : 0u;
+        op->gx = (w & 0xFFFFu) | ((dx & 0xFFFFu) << 16);
+        op->gy = (h & 0xFFFFu) | ((dy & 0xFFFFu) << 16);
     }
 }
 
@@ -3343,25 +3363,36 @@ static void vkCmdCopyImage_impl(VmiaCmdBuf *cb, VkHandle64 src_h, uint32_t src_l
     // VkImageCopy (68B on 32/64-bit): srcOffset(16..27), dstOffset(44..55), extent(56..67)
     const unsigned char *r = regions_raw;
     for (uint32_t i = 0; i < region_cnt; ++i) {
-        VmiaRecordedOp *op = cb_push_op(cb);
-        if (!op) return;
-        op->kind = 11;
-        op->src_id = src->id;
-        op->dst_id = dst->id;
         const unsigned char *reg = r + i * 68u;
-        uint32_t src_mip = 0, dst_mip = 0;
+        uint32_t src_mip = 0, dst_mip = 0, src_layer = 0, dst_layer = 0, src_lcnt = 1, dst_lcnt = 1;
         vk_memcpy(&src_mip, reg + 4, 4);
+        vk_memcpy(&src_layer, reg + 8, 4);
+        vk_memcpy(&src_lcnt, reg + 12, 4);
         vk_memcpy(&dst_mip, reg + 32, 4);
-        op->gx = ((src_mip & 0xFFu) << 8) | ((dst_mip & 0xFFu) << 16); // VK_FILTER_NEAREST + mip levels
+        vk_memcpy(&dst_layer, reg + 36, 4);
+        vk_memcpy(&dst_lcnt, reg + 40, 4);
+        uint32_t lcnt = src_lcnt < dst_lcnt ? src_lcnt : dst_lcnt;
+        if (lcnt == 0u || lcnt > 16u) lcnt = 1u;
         int32_t so[3] = {0, 0, 0}, doff[3] = {0, 0, 0};
         uint32_t ext[3] = {src->width, src->height, 1};
         vk_memcpy(so, reg + 16, 12);
         vk_memcpy(doff, reg + 44, 12);
         vk_memcpy(ext, reg + 56, 12);
-        op->blit_rect[0] = so[0]; op->blit_rect[1] = so[1];
-        op->blit_rect[2] = so[0] + (int32_t)ext[0]; op->blit_rect[3] = so[1] + (int32_t)ext[1];
-        op->blit_rect[4] = doff[0]; op->blit_rect[5] = doff[1];
-        op->blit_rect[6] = doff[0] + (int32_t)ext[0]; op->blit_rect[7] = doff[1] + (int32_t)ext[1];
+        for (uint32_t l = 0; l < lcnt; ++l) {
+            VmiaRecordedOp *op = cb_push_op(cb);
+            if (!op) return;
+            op->kind = 11;
+            op->src_id = src->id;
+            op->dst_id = dst->id;
+            op->gx = ((src_mip & 0xFFu) << 8)
+                | ((dst_mip & 0xFFu) << 16)
+                | (((src_layer + l) & 0xFu) << 24)
+                | (((dst_layer + l) & 0xFu) << 28); // VK_FILTER_NEAREST + mip & layer
+            op->blit_rect[0] = so[0]; op->blit_rect[1] = so[1];
+            op->blit_rect[2] = so[0] + (int32_t)ext[0]; op->blit_rect[3] = so[1] + (int32_t)ext[1];
+            op->blit_rect[4] = doff[0]; op->blit_rect[5] = doff[1];
+            op->blit_rect[6] = doff[0] + (int32_t)ext[0]; op->blit_rect[7] = doff[1] + (int32_t)ext[1];
+        }
     }
 }
 

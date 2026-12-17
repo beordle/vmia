@@ -913,6 +913,7 @@ export class WebGPUVk {
         old.destroy();
       }
       if (img.depthColorTex) img.depthColorTex.destroy();
+      if (img._resolveTex) img._resolveTex.destroy();
       this.#images.delete(id);
     }
   }
@@ -1212,6 +1213,26 @@ export class WebGPUVk {
           }
         }
       }
+      // 4. Swizzle GL_BGRA (VK_FORMAT_B8G8R8A8_UNORM = 44) vertex inputs from unorm8x4 -> .bgra
+      if (desc.bgraVertLocs && desc.bgraVertLocs.length > 0 && vsCode) {
+        const bgraSet = new Set(desc.bgraVertLocs);
+        const vsFnMatch = vsCode.match(/(@vertex\s+fn\s+\w+\s*\()([\s\S]*?)(\)\s*(?:->[\s\S]*?)?\{)/);
+        if (vsFnMatch) {
+          const lets = [];
+          const newP = vsFnMatch[2].replace(
+            /@location\((\d+)\)\s*(\w+)\s*:\s*(vec4<f32>)/g,
+            (full, locStr, pname, ptype) => {
+              if (!bgraSet.has(Number(locStr))) return full;
+              lets.push(`    let ${pname}: ${ptype} = _vmia_bgra_${pname}.bgra;`);
+              return `@location(${locStr}) _vmia_bgra_${pname}: ${ptype}`;
+            },
+          );
+          if (lets.length > 0) {
+            vsCode = vsCode.replace(vsFnMatch[0], `${vsFnMatch[1]}${newP}${vsFnMatch[3]}\n${lets.join('\n')}\n`);
+            vsMod = this.#device.createShaderModule({code: vsCode});
+          }
+        }
+      }
     }
     const isDepthOnly = Boolean(desc.depthOnly && desc.depthFormat);
     const colorCount = isDepthOnly ? 0 : Math.max(1, Math.min(4, desc.colorCount || 1));
@@ -1385,6 +1406,7 @@ export class WebGPUVk {
         topology,
         frontFace: desc.frontFace === 1 ? 'cw' : 'ccw',
         cullMode: desc.cullMode === 1 ? 'front' : desc.cullMode === 2 ? 'back' : 'none',
+        ...(desc.depthClamp && this.#device.features?.has('depth-clip-control') ? {unclippedDepth: true} : {}),
       },
       multisample: (desc.sampleCount && desc.sampleCount > 1)
         ? {count: desc.sampleCount, ...(desc.alphaToCoverage ? {alphaToCoverageEnabled: true} : {})}
@@ -2082,6 +2104,8 @@ export class WebGPUVk {
     const filt = filter & 0xFF;
     const srcMip = Math.min((filter >>> 8) & 0xFF, Math.max(0, (src.mipLevelCount || 1) - 1));
     const dstMip = Math.min((filter >>> 16) & 0xFF, Math.max(0, (dst.mipLevelCount || 1) - 1));
+    const srcLayer = src.is3D ? 0 : Math.min((filter >>> 24) & 0xF, Math.max(0, (src.arrayLayers || 1) - 1));
+    const dstLayer = dst.is3D ? 0 : Math.min((filter >>> 28) & 0xF, Math.max(0, (dst.arrayLayers || 1) - 1));
     const sw = Math.max(1, src.width >>> srcMip), sh = Math.max(1, src.height >>> srcMip);
     const dw = Math.max(1, dst.width >>> dstMip), dh = Math.max(1, dst.height >>> dstMip);
     this.endRenderPass();
@@ -2097,8 +2121,8 @@ export class WebGPUVk {
         ? Math.min(Math.max(1, (src.arrayLayers || 1) >>> srcMip), Math.max(1, (dst.arrayLayers || 1) >>> dstMip))
         : 1;
       this.#activeEnc.copyTextureToTexture(
-        {texture: src.texture, mipLevel: srcMip, origin: [sx0, sy0, 0]},
-        {texture: dst.texture, mipLevel: dstMip, origin: [dx0, dy0, 0]},
+        {texture: src.texture, mipLevel: srcMip, origin: [sx0, sy0, srcLayer]},
+        {texture: dst.texture, mipLevel: dstMip, origin: [dx0, dy0, dstLayer]},
         copyDepth > 1 ? [cw, ch, copyDepth] : [cw, ch],
       );
       if (dst.sampleCount === 1 && !dst.isCube && (dst.arrayLayers || 1) === 1 && (dst.depthColorView || dst.isSampledDepth)) {
@@ -2108,7 +2132,28 @@ export class WebGPUVk {
       this.#lastRenderedImgId = dstId;
       return 0;
     }
-    if (src.sampleCount > 1) return this.resolveImage(srcId, dstId, dw, dh);
+    let effSrc = src;
+    if (src.sampleCount > 1) {
+      if (src.width === dst.width && src.height === dst.height &&
+          dx0 === 0 && dy0 === 0 && dx1 === dw && dy1 === dh && dst.sampleCount === 1) {
+        return this.resolveImage(srcId, dstId, dw, dh);
+      }
+      // MSAA resolve to sub-rect or different size: resolve to a same-size scratch texture first, then blit.
+      if (!src._resolveTex) {
+        src._resolveTex = this.#device.createTexture({
+          size: [src.width, src.height],
+          format: src.format,
+          usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC,
+        });
+        src._resolveView = src._resolveTex.createView();
+      }
+      const rpass = this.#activeEnc.beginRenderPass({
+        colorAttachments: [{view: src.view, resolveTarget: src._resolveView, loadOp: 'load', storeOp: 'store'}],
+      });
+      rpass.end();
+      effSrc = {texture: src._resolveTex, view: src._resolveView, width: src.width, height: src.height,
+                format: src.format, mipLevelCount: 1, arrayLayers: 1, is3D: false, sampleCount: 1};
+    }
     if (!this.#blitSamplers) {
       this.#blitSamplers = {
         nearest: this.#device.createSampler({magFilter: 'nearest', minFilter: 'nearest'}),
@@ -2120,10 +2165,10 @@ export class WebGPUVk {
     }
     const u0 = sx0 / sw, v0 = sy0 / sh, u1 = sx1 / sw, v1 = sy1 / sh;
     const flipX = dx1 < dx0, flipY = dy1 < dy0;
-    const is3D = !!(src.is3D && dst.is3D);
+    const is3D = !!(effSrc.is3D && dst.is3D);
     const pipe = this.#getBlitPipeline(dst.format, is3D);
-    const srcView = src.mipLevelCount > 1 ? this.#getMipView(src, srcMip) : src.view;
-    const dstView = dst.mipLevelCount > 1 ? this.#getMipView(dst, dstMip) : dst.view;
+    const srcView = (effSrc.mipLevelCount > 1 || srcLayer > 0) ? this.#getRtView(effSrc, srcMip, srcLayer) : effSrc.view;
+    const dstView = (dst.mipLevelCount > 1 || dstLayer > 0) ? this.#getRtView(dst, dstMip, dstLayer) : dst.view;
     const vx = Math.max(0, Math.min(dx0, dx1)), vy = Math.max(0, Math.min(dy0, dy1));
     const vw = Math.min(dw - vx, Math.abs(dx1 - dx0)), vh = Math.min(dh - vy, Math.abs(dy1 - dy0));
     if (is3D) {
@@ -2234,15 +2279,45 @@ export class WebGPUVk {
     if (!src || !dst) return -22;
     this.endRenderPass();
     if (!this.#activeEnc) this.#activeEnc = this.#device.createCommandEncoder();
+    const w = (width & 0xFFFF) || Math.min(src.width, dst.width);
+    const h = (height & 0xFFFF) || Math.min(src.height, dst.height);
+    const dstX = (width >>> 16) & 0xFFFF;
+    const dstY = (height >>> 16) & 0xFFFF;
     if (src.sampleCount > 1 && dst.sampleCount === 1) {
-      const pass = this.#activeEnc.beginRenderPass({
-        colorAttachments: [{view: src.view, resolveTarget: dst.view, loadOp: 'load', storeOp: 'store'}],
-      });
-      pass.end();
+      if (src.width === dst.width && src.height === dst.height && dstX === 0 && dstY === 0) {
+        const pass = this.#activeEnc.beginRenderPass({
+          colorAttachments: [{view: src.view, resolveTarget: dst.view, loadOp: 'load', storeOp: 'store'}],
+        });
+        pass.end();
+      } else {
+        if (!src._resolveTex) {
+          src._resolveTex = this.#device.createTexture({
+            size: [src.width, src.height],
+            format: src.format,
+            usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC,
+          });
+          src._resolveView = src._resolveTex.createView();
+        }
+        const pass = this.#activeEnc.beginRenderPass({
+          colorAttachments: [{view: src.view, resolveTarget: src._resolveView, loadOp: 'load', storeOp: 'store'}],
+        });
+        pass.end();
+        const cw = Math.min(w, src.width, Math.max(0, dst.width - dstX));
+        const ch = Math.min(h, src.height, Math.max(0, dst.height - dstY));
+        if (cw > 0 && ch > 0 && typeof this.#activeEnc.copyTextureToTexture === 'function') {
+          this.#activeEnc.copyTextureToTexture(
+            {texture: src._resolveTex},
+            {texture: dst.texture, origin: [dstX, dstY, 0]},
+            [cw, ch],
+          );
+        }
+      }
     } else if (typeof this.#activeEnc.copyTextureToTexture === 'function') {
-      const w = Math.min(width || dst.width, src.width, dst.width);
-      const h = Math.min(height || dst.height, src.height, dst.height);
-      this.#activeEnc.copyTextureToTexture({texture: src.texture}, {texture: dst.texture}, [w, h]);
+      const cw = Math.min(w, src.width, Math.max(0, dst.width - dstX));
+      const ch = Math.min(h, src.height, Math.max(0, dst.height - dstY));
+      if (cw > 0 && ch > 0) {
+        this.#activeEnc.copyTextureToTexture({texture: src.texture}, {texture: dst.texture, origin: [dstX, dstY, 0]}, [cw, ch]);
+      }
     }
     this.#lastRenderedImgId = dstId;
     return 0;
@@ -3044,6 +3119,7 @@ export class WebGPUVk {
             case 38:  return 'snorm8x4';
             case 41:  return 'uint8x4';
             case 42:  return 'sint8x4';
+            case 44:  return 'unorm8x4'; // VK_FORMAT_B8G8R8A8_UNORM (swizzled .bgra in VS)
             case 64:  return 'unorm10-10-10-2';
             case 77:  return 'unorm16x2';
             case 78:  return 'snorm16x2';
@@ -3078,12 +3154,14 @@ export class WebGPUVk {
           const rate = view.getUint32(b + 8, true);
           bySlot.set(slot, {arrayStride: stride, stepMode: (rate & 1) === 1 ? 'instance' : 'vertex', divisor: rate >>> 8, attributes: []});
         }
+        const bgraVertLocs = [];
         for (let i = 0; i < numVA; ++i) {
           const a = p + 136 + i * 16;
           const loc = view.getUint32(a + 0, true);
           const slot = view.getUint32(a + 4, true);
           const fmt = view.getUint32(a + 8, true);
           const off = view.getUint32(a + 12, true);
+          if (fmt === 44) bgraVertLocs.push(loc);
           let entry = bySlot.get(slot);
           if (!entry) {
             entry = {arrayStride: 16, stepMode: 'vertex', attributes: []};
@@ -3142,6 +3220,7 @@ export class WebGPUVk {
           depthOnly: Boolean(flags & 16),
           alphaToCoverage: Boolean(flags & 256),
           polygonModeLine: Boolean(flags & 512),
+          depthClamp: Boolean(flags & 1024),
           depthCompareOp: (flags & 2) ? depthCompareOp : undefined,
           colorCount,
           colorFormats,
@@ -3154,6 +3233,7 @@ export class WebGPUVk {
           depthBiasConst: view.getFloat32(p + 472, true),
           depthBiasSlope: view.getFloat32(p + 476, true),
           vertexBuffers,
+          bgraVertLocs: bgraVertLocs.length > 0 ? bgraVertLocs : null,
         });
       },
       vk_begin_render_pass: rpPtr => {
