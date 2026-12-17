@@ -161,6 +161,7 @@ void ir_wasm_exit(const IrWasmContext *context, uint64_t pc, IrExit *exit);
 // (malloc'ed, *size), or -1 (*why says why: an operation the back end has no code for, too many
 // blocks, no memory).
 enum {
+    IR_WASM_F_AGGRESSIVE = 1u << 4, // opt-in offline aggressive AOT: superblock fusion, inverted loops, full reg promotion & arena hoisting
     IR_WASM_F_ACCESS_TEMPLATE = 1u << 2, // share checked guest address translation
     IR_WASM_F_EDGE_REGS = 1u << 3, // permit edge-selected private parameters in small compact batches
     IR_WASM_F_COMPACT = 1u << 1, // use the public block ABI internally, retaining loop-local promotion

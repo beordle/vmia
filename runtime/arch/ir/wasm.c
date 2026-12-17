@@ -204,6 +204,7 @@ typedef struct {
     uint32_t hot_loc[HOT_TOTAL];
     uint32_t nhot, mod_nhot, hot_dirty, loop_hot_mask;
     int self_loop;
+    int self_loop_inv;   // inverted back-edge self-loop (branch-not-taken pc_false == trace[0]->pc)
     int charge_at_latch; // loop decrements fuel after the body instead of before it
     int spin_loop;  // spin-wait loop (PAUSE/YIELD/WFE or read-only wait): accelerate fuel burn
     IrWasmPaths *paths;
@@ -2686,9 +2687,11 @@ static void terminator(Fn *f) {
     switch ((IrTermKind)t->kind) {
     case IR_TERM_BRANCH:
         if (f->self_loop) {
+            uint64_t back_pc = f->self_loop_inv ? t->pc_false : t->pc;
+            uint64_t exit_pc = f->self_loop_inv ? t->pc : t->pc_false;
             def_flush(f, 1);
             if (f->charge_at_latch) {
-                // Single back-edge branch: continue while (cond && --fuel > 0); fuel==0 exit is
+                // Single back-edge branch: continue while (loop_cond && --fuel > 0); fuel==0 exit is
                 // hoisted out of OP_LOOP so no cold hot_flush/leave path pollutes the hot loop.
                 // Spin-wait loops burn a larger fuel stride (M:1 yields almost immediately; M:N spins briefly).
 #ifdef __wasm_atomics__
@@ -2697,7 +2700,8 @@ static void terminator(Fn *f) {
                 enum { SPIN_FUEL_STEP = 16384 };
 #endif
                 int32_t step = f->spin_loop ? SPIN_FUEL_STEP : 1;
-                value_as(f, t->cond, IR_I32), i32c(f, 0), op(f, OP_I32_NE), tee(f, f->t32[0]);
+                value_as(f, t->cond, IR_I32), i32c(f, 0), op(f, f->self_loop_inv ? OP_I32_EQ : OP_I32_NE),
+                    tee(f, f->t32[0]);
                 get(f, L_FUEL), i32c(f, step);
                 // Only a taken back edge is spinning. Fallthrough costs one block.
                 if (step > 1) i32c(f, 1), get(f, f->t32[0]), op(f, OP_SELECT);
@@ -2714,18 +2718,19 @@ static void terminator(Fn *f) {
                 }
                 get(f, f->t32[0]);
                 if_(f, T_EMPTY);
-                exit_begin(f, t->pc, 0, 0);
+                exit_begin(f, back_pc, 0, 0);
                 i64c(f, 0);
                 exit_end(f, IR_EXIT_JUMP, 0, 0, 0, 0);
                 op(f, OP_END);
-                jump_to(f, t->pc_false, IR_HINT_NONE, t->insn);
+                jump_to(f, exit_pc, IR_HINT_NONE, t->insn);
                 break;
             }
             value_as(f, t->cond, IR_I32);
+            if (f->self_loop_inv) op(f, OP_I32_EQZ);
             op(f, OP_BR_IF);
             uleb(f->b, 0);
             op(f, OP_END); // end OP_LOOP
-            jump_to(f, t->pc_false, IR_HINT_NONE, t->insn);
+            jump_to(f, exit_pc, IR_HINT_NONE, t->insn);
             break;
         }
         value_as(f, t->cond, IR_I32);
@@ -2948,14 +2953,33 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
             trace[ntrace++] = next;
         }
     }
+    int aggressive = (flags & IR_WASM_F_AGGRESSIVE) != 0;
     int self_loop = !nested_loop && trace[ntrace - 1]->term.kind == IR_TERM_BRANCH &&
                     trace[ntrace - 1]->term.pc == trace[0]->pc;
-    // A straight-line successor already has a function. Tail-call it instead of
-    // cloning its body at every predecessor. Keep fusion for structured loops.
+    int self_loop_inv = !nested_loop && !self_loop && aggressive &&
+                        trace[ntrace - 1]->term.kind == IR_TERM_BRANCH &&
+                        trace[ntrace - 1]->term.pc_false == trace[0]->pc;
+    if (self_loop_inv) {
+        self_loop = 1;
+        f.self_loop_inv = 1;
+    }
+    // Default mode keeps straight-line blocks compact via tail calls; opt-in aggressive AOT
+    // fuses straight-line JUMP superblocks (up to TRACE_MAX / 384 IR ops) so registers stay
+    // promoted across consecutive blocks without return_call state spills.
     if (!nested_loop && !self_loop) {
-        ntrace = 1;
-        const IrBlock *next = path_successor(&f);
-        if (next) trace[ntrace++] = next;
+        if (!aggressive) {
+            ntrace = 1;
+            const IrBlock *next = path_successor(&f);
+            if (next) trace[ntrace++] = next;
+        } else {
+            size_t ops_acc = trace[0]->nops;
+            size_t kept = 1;
+            while (kept < ntrace && ops_acc + trace[kept]->nops <= 384) {
+                ops_acc += trace[kept]->nops;
+                ++kept;
+            }
+            ntrace = kept;
+        }
     }
     for (size_t t = 0; t < ntrace; ++t) total_nops += trace[t]->nops;
     uint32_t *local = malloc((total_nops ? total_nops : 1) * sizeof(*local));
@@ -2986,7 +3010,7 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
     // Wasm locals across OP_LOOP so tight loops keep all live registers in hardware CPU registers.
     uint32_t nloop_hot = f.nhot - f.mod_nhot;
     uint32_t loop_written_mask = 0;
-    if (self_loop || nested_loop) {
+    if (self_loop || nested_loop || (aggressive && ntrace >= 2)) {
         struct { uint32_t off, hits; uint8_t written; } lcand[64];
         uint32_t nlc = 0;
         uint32_t pc_off = (uint32_t)trace[0]->guest->pc_offset;
@@ -3031,7 +3055,7 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
     f.has_loop_tlb = has_loop_tlb;
     uint32_t loop_ld_slots = has_loop_tlb ? (load_ops >= 2 ? 2u : 1u) : 0u;
     f.loop_ld_slots = loop_ld_slots;
-    int has_arena = (uses_load || uses_store) && (self_loop || nested_loop || load_ops + store_ops >= 2);
+    int has_arena = (uses_load || uses_store) && (self_loop || nested_loop || aggressive || load_ops + store_ops >= 2);
     f.has_arena = has_arena;
     uint32_t addr_slots = (load_ops + store_ops >= 2) ? ADDR_CACHE : 0;
     uint32_t n32 = 5 + (has_loop_tlb ? (loop_ld_slots + 1u) : 0u) + (has_arena ? 1u : 0u) + 2u * addr_slots + TEMP32;
