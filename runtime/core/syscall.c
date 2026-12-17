@@ -801,15 +801,23 @@ static int64_t epoll_wait_guest(KernelTask *task, const uint64_t args[6],
         if (events != stack_events) kernel_call_free(events);
         return -LINUX_EFAULT;
     }
-    for (int64_t index = 0; index < count; ++index) {
-        unsigned char output[sizeof(GuestFdEvent)] = {0};
-        memcpy(output, &events[index].flags, sizeof(events[index].flags));
-        memcpy(output + data_offset, &events[index].data, sizeof(events[index].data));
-        GuestAddress dst = {address.value + (size_t)index * size};
-        if (guest_copy_out_prefix(memory, dst, output, size) != size) {
+    for (int64_t done = 0; done < count;) {
+        int64_t chunk = count - done;
+        if (chunk > 64) chunk = 64;
+        unsigned char out_buf[64 * sizeof(GuestFdEvent)];
+        size_t chunk_bytes = (size_t)chunk * size;
+        memset(out_buf, 0, chunk_bytes);
+        for (int64_t i = 0; i < chunk; ++i) {
+            unsigned char *slot = out_buf + (size_t)i * size;
+            memcpy(slot, &events[done + i].flags, sizeof(events[done + i].flags));
+            memcpy(slot + data_offset, &events[done + i].data, sizeof(events[done + i].data));
+        }
+        GuestAddress dst = {address.value + (size_t)done * size};
+        if (guest_copy_out_prefix(memory, dst, out_buf, chunk_bytes) != chunk_bytes) {
             count = -LINUX_EFAULT;
             break;
         }
+        done += chunk;
     }
     if (events != stack_events) kernel_call_free(events);
     return count;
@@ -860,9 +868,18 @@ static int64_t poll_guest(KernelTask *task,
     if (result >= 0 && bytes) {
         // Only revents needs write access. Earlier entries stay written if a later store faults.
         size_t prefix = guest_memory_prefix(memory, address, bytes, GUEST_WRITE) / sizeof(GuestPollFd);
-        for (size_t i = 0; i < prefix; ++i)
-            guest_memory_write(memory, address.value + i * sizeof(GuestPollFd) + offsetof(GuestPollFd, revents),
-                               &fds[i].revents, sizeof(fds[i].revents));
+        if (prefix) {
+            unsigned char *span = guest_memory_span(memory, address.value, prefix * sizeof(GuestPollFd));
+            if (span) {
+                for (size_t i = 0; i < prefix; ++i)
+                    memcpy(span + i * sizeof(GuestPollFd) + offsetof(GuestPollFd, revents),
+                           &fds[i].revents, sizeof(fds[i].revents));
+            } else {
+                for (size_t i = 0; i < prefix; ++i)
+                    guest_memory_write(memory, address.value + i * sizeof(GuestPollFd) + offsetof(GuestPollFd, revents),
+                                       &fds[i].revents, sizeof(fds[i].revents));
+            }
+        }
         for (size_t i = prefix; i < count; ++i) {
             uint64_t field = address.value + i * sizeof(GuestPollFd) + offsetof(GuestPollFd, revents);
             int error = guest_copy_out(memory, field, &fds[i].revents, sizeof(fds[i].revents));
