@@ -1402,38 +1402,96 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
         }
 
         // ---- Integer comparisons (i32: 0x45..0x4f, i64: 0x50..0x5a) -------------------------
+        // Fuse with immediately following br_if (0x0d) or if (0x04) into single CMP + B.cc!
         case 0x45: // i32.eqz
-        case 0x50: { // i64.eqz
-            int is64 = (op == 0x50);
-            unsigned ra = vpop_any(&fc, 9);
-            unsigned rd = valloc_reg(&fc);
-            a64_cmp_imm(b, is64, ra, 0);
-            a64_cset(b, 0, rd, A64_EQ);
-            vpush_reg(&fc, rd);
-            break;
-        }
+        case 0x50: // i64.eqz
         case 0x46: case 0x47: case 0x48: case 0x49: case 0x4a:
         case 0x4b: case 0x4c: case 0x4d: case 0x4e: case 0x4f:
         case 0x51: case 0x52: case 0x53: case 0x54: case 0x55:
         case 0x56: case 0x57: case 0x58: case 0x59: case 0x5a: {
-            int is64 = (op >= 0x51);
-            unsigned idx = is64 ? (op - 0x51u) : (op - 0x46u);
-            static const A64Cond tbl[10] = {A64_EQ, A64_NE, A64_LT, A64_LO, A64_GT,
-                                            A64_HI, A64_LE, A64_LS, A64_GE, A64_HS};
+            int is_eqz = (op == 0x45 || op == 0x50);
+            int is64 = is_eqz ? (op == 0x50) : (op >= 0x51);
+            A64Cond cond;
+            if (is_eqz) {
+                cond = A64_EQ;
+            } else {
+                static const A64Cond tbl[10] = {A64_EQ, A64_NE, A64_LT, A64_LO, A64_GT,
+                                                A64_HI, A64_LE, A64_LS, A64_GE, A64_HS};
+                unsigned idx = is64 ? (op - 0x51u) : (op - 0x46u);
+                cond = tbl[idx];
+            }
+            uint8_t next_op = (r.p < r.end) ? *r.p : 0;
+            if (next_op == 0x0du || next_op == 0x04u) {
+                // Fused CMP + br_if / if: pop operands into x9/x10, flush vstk, then CMP + B.cc
+                int use_imm = 0;
+                uint32_t imm12 = 0;
+                if (is_eqz) {
+                    emit_pop(&fc, 9);
+                    use_imm = 1;
+                    imm12 = 0;
+                } else {
+                    uint64_t cimm = 0;
+                    if (vpeek_const(&fc, &cimm) && (is64 ? cimm <= 0xfffu : (uint32_t)cimm <= 0xfffu)) {
+                        vdrop_top(&fc);
+                        emit_pop(&fc, 9);
+                        use_imm = 1;
+                        imm12 = (uint32_t)cimm;
+                    } else {
+                        emit_pop(&fc, 10);
+                        emit_pop(&fc, 9);
+                    }
+                }
+                vflush_all(&fc);
+                if (use_imm) a64_cmp_imm(b, is64, 9, imm12);
+                else a64_cmp_reg(b, is64, 9, 10);
+                r.p++; // consume 0x0d or 0x04
+                if (next_op == 0x0du) {
+                    uint32_t rel;
+                    if (bc_u32(&r, &rel) != 0 || rel >= fc.ctrl_len) { fc.err = 1; break; }
+                    CtrlFrame *t = &fc.ctrl[fc.ctrl_len - 1 - rel];
+                    if (t->kind == CTRL_LOOP && t->param_arity == 0 && fc.depth == t->base_depth) {
+                        a64_b_cond_to(b, cond, t->start_pos);
+                    } else if (t->kind != CTRL_LOOP && t->kind != CTRL_FUNC &&
+                               t->result_arity == 0 && fc.depth == t->base_depth) {
+                        fx_push(&t->end_fxs, &t->end_len, &t->end_cap,
+                                a64_b_cond_placeholder(b, cond), &fc.err);
+                    } else {
+                        A64Fixup skip = a64_b_cond_placeholder(b, (A64Cond)(cond ^ 1u));
+                        emit_branch_to(&fc, rel);
+                        a64_patch_fixup(b, skip, a64_pos(b));
+                    }
+                } else {
+                    uint32_t pa, ra;
+                    if (parse_block_type(mod, &r, &pa, &ra) != 0) { fc.err = 1; break; }
+                    A64Fixup else_fx = a64_b_cond_placeholder(b, (A64Cond)(cond ^ 1u));
+                    CtrlFrame *nf = ctrl_push(&fc, CTRL_IF, pa, ra);
+                    if (!nf) break;
+                    nf->else_fx = else_fx;
+                }
+                break;
+            }
+            if (is_eqz) {
+                unsigned ra = vpop_any(&fc, 9);
+                unsigned rd = valloc_reg(&fc);
+                a64_cmp_imm(b, is64, ra, 0);
+                a64_cset(b, 0, rd, A64_EQ);
+                vpush_reg(&fc, rd);
+                break;
+            }
             uint64_t cimm = 0;
             if (vpeek_const(&fc, &cimm) && (is64 ? cimm <= 0xfffu : (uint32_t)cimm <= 0xfffu)) {
                 vdrop_top(&fc);
                 unsigned ra = vpop_any(&fc, 9);
                 unsigned rd = valloc_reg(&fc);
                 a64_cmp_imm(b, is64, ra, (uint32_t)cimm);
-                a64_cset(b, 0, rd, tbl[idx]);
+                a64_cset(b, 0, rd, cond);
                 vpush_reg(&fc, rd);
             } else {
                 unsigned rb = vpop_any(&fc, 10);
                 unsigned ra = vpop_any(&fc, 9);
                 unsigned rd = valloc_reg(&fc);
                 a64_cmp_reg(b, is64, ra, rb);
-                a64_cset(b, 0, rd, tbl[idx]);
+                a64_cset(b, 0, rd, cond);
                 vpush_reg(&fc, rd);
             }
             break;
@@ -1491,6 +1549,18 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
                 unsigned rd = valloc_reg(&fc);
                 if (base == 0x6a) a64_add_imm(b, is64, rd, ra, (uint32_t)cimm, 0);
                 else a64_sub_imm(b, is64, rd, ra, (uint32_t)cimm, 0);
+                vpush_reg(&fc, rd);
+                break;
+            }
+            if ((base == 0x74 || base == 0x75 || base == 0x76) && vpeek_const(&fc, &cimm)) {
+                vdrop_top(&fc);
+                unsigned sh = (unsigned)(cimm & (is64 ? 63u : 31u));
+                unsigned ra = vpop_any(&fc, 9);
+                unsigned rd = valloc_reg(&fc);
+                if (sh == 0) a64_mov_reg(b, is64, rd, ra);
+                else if (base == 0x74) a64_lsl_imm(b, is64, rd, ra, sh);
+                else if (base == 0x75) a64_asr_imm(b, is64, rd, ra, sh);
+                else a64_lsr_imm(b, is64, rd, ra, sh);
                 vpush_reg(&fc, rd);
                 break;
             }

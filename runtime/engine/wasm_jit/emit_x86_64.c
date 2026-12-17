@@ -1040,24 +1040,97 @@ static int xcompile_function(const WasmJitModule *mod, uint32_t def_idx, X64Buf 
         case 0x43: { if ((size_t)(r.end - r.p) < 4) { fc.err = 1; break; } uint32_t w; memcpy(&w, r.p, 4); r.p += 4; xvpush_const(&fc, (uint64_t)w); break; }
         case 0x44: { if ((size_t)(r.end - r.p) < 8) { fc.err = 1; break; } uint64_t w; memcpy(&w, r.p, 8); r.p += 8; xvpush_const(&fc, w); break; }
         case 0x45: case 0x50:
-            xemit_pop(&fc, X64_RAX);
-            x64_test_rr(b, op == 0x50, X64_RAX, X64_RAX);
-            x64_setcc(b, X64_E, X64_RAX);
-            x64_movzx8(b, X64_RAX, X64_RAX);
-            xemit_push(&fc, X64_RAX);
-            break;
         case 0x46: case 0x47: case 0x48: case 0x49: case 0x4a:
         case 0x4b: case 0x4c: case 0x4d: case 0x4e: case 0x4f:
         case 0x51: case 0x52: case 0x53: case 0x54: case 0x55:
         case 0x56: case 0x57: case 0x58: case 0x59: case 0x5a: {
-            int is64 = (op >= 0x51);
-            unsigned idx = is64 ? (op - 0x51u) : (op - 0x46u);
-            static const X64Cond tbl[10] = {X64_E, X64_NE, X64_L, X64_B, X64_G,
-                                            X64_A, X64_LE, X64_BE, X64_GE, X64_AE};
+            int is_eqz = (op == 0x45 || op == 0x50);
+            int is64 = is_eqz ? (op == 0x50) : (op >= 0x51);
+            X64Cond cc;
+            if (is_eqz) {
+                cc = X64_E;
+            } else {
+                static const X64Cond tbl[10] = {X64_E, X64_NE, X64_L, X64_B, X64_G,
+                                                X64_A, X64_LE, X64_BE, X64_GE, X64_AE};
+                unsigned idx = is64 ? (op - 0x51u) : (op - 0x46u);
+                cc = tbl[idx];
+            }
+            uint8_t next_op = (r.p < r.end) ? *r.p : 0;
+            if (next_op == 0x0du || next_op == 0x04u) {
+                int use_imm = 0;
+                int32_t imm32 = 0;
+                if (is_eqz) {
+                    xemit_pop(&fc, X64_RAX);
+                    use_imm = 2; // test rax, rax
+                } else if (fc.vlen > 0 && fc.vstk[fc.vlen - 1].kind == XVS_CONST) {
+                    int64_t cv = is64 ? (int64_t)fc.vstk[fc.vlen - 1].imm : (int64_t)(int32_t)fc.vstk[fc.vlen - 1].imm;
+                    if (cv >= INT32_MIN && cv <= INT32_MAX) {
+                        fc.vlen--; if (fc.depth > 0) fc.depth--;
+                        xemit_pop(&fc, X64_RAX);
+                        use_imm = 1;
+                        imm32 = (int32_t)cv;
+                    } else {
+                        xemit_pop(&fc, X64_RCX);
+                        xemit_pop(&fc, X64_RAX);
+                    }
+                } else {
+                    xemit_pop(&fc, X64_RCX);
+                    xemit_pop(&fc, X64_RAX);
+                }
+                xvflush_all(&fc); // MUST run before CMP/TEST because ADD WX_VSP clobbers EFLAGS!
+                if (use_imm == 2) x64_test_rr(b, is64, X64_RAX, X64_RAX);
+                else if (use_imm == 1) x64_cmp_ri(b, is64, X64_RAX, imm32);
+                else x64_cmp_rr(b, is64, X64_RAX, X64_RCX);
+                r.p++; // consume 0x0d or 0x04
+                if (next_op == 0x0du) {
+                    uint32_t rel;
+                    if (xbc_u32(&r, &rel) != 0 || rel >= fc.ctrl_len) { fc.err = 1; break; }
+                    XCtrlFrame *t = &fc.ctrl[fc.ctrl_len - 1 - rel];
+                    if (t->kind == XCTRL_LOOP && t->param_arity == 0 && fc.depth == t->base_depth) {
+                        x64_jcc_to(b, cc, t->start_pos);
+                    } else if (t->kind != XCTRL_LOOP && t->kind != XCTRL_FUNC &&
+                               t->result_arity == 0 && fc.depth == t->base_depth) {
+                        xfx_push(&t->end_fxs, &t->end_len, &t->end_cap,
+                                 x64_jcc_placeholder(b, cc), &fc.err);
+                    } else {
+                        X64Fixup skip = x64_jcc_placeholder(b, (X64Cond)(cc ^ 1u));
+                        xemit_branch_to(&fc, rel);
+                        x64_patch_fixup(b, skip, x64_pos(b));
+                    }
+                } else {
+                    uint32_t pa, ra;
+                    if (xparse_block_type(mod, &r, &pa, &ra) != 0) { fc.err = 1; break; }
+                    X64Fixup efx = x64_jcc_placeholder(b, (X64Cond)(cc ^ 1u));
+                    XCtrlFrame *nf = xctrl_push(&fc, XCTRL_IF, pa, ra);
+                    if (!nf) break;
+                    nf->else_fx = efx;
+                }
+                break;
+            }
+            if (is_eqz) {
+                xemit_pop(&fc, X64_RAX);
+                x64_test_rr(b, is64, X64_RAX, X64_RAX);
+                x64_setcc(b, X64_E, X64_RAX);
+                x64_movzx8(b, X64_RAX, X64_RAX);
+                xemit_push(&fc, X64_RAX);
+                break;
+            }
+            if (fc.vlen > 0 && fc.vstk[fc.vlen - 1].kind == XVS_CONST) {
+                int64_t cv = is64 ? (int64_t)fc.vstk[fc.vlen - 1].imm : (int64_t)(int32_t)fc.vstk[fc.vlen - 1].imm;
+                if (cv >= INT32_MIN && cv <= INT32_MAX) {
+                    fc.vlen--; if (fc.depth > 0) fc.depth--;
+                    xemit_pop(&fc, X64_RAX);
+                    x64_cmp_ri(b, is64, X64_RAX, (int32_t)cv);
+                    x64_setcc(b, cc, X64_RAX);
+                    x64_movzx8(b, X64_RAX, X64_RAX);
+                    xemit_push(&fc, X64_RAX);
+                    break;
+                }
+            }
             xemit_pop(&fc, X64_RCX);
             xemit_pop(&fc, X64_RAX);
             x64_cmp_rr(b, is64, X64_RAX, X64_RCX);
-            x64_setcc(b, tbl[idx], X64_RAX);
+            x64_setcc(b, cc, X64_RAX);
             x64_movzx8(b, X64_RAX, X64_RAX);
             xemit_push(&fc, X64_RAX);
             break;
@@ -1130,6 +1203,21 @@ static int xcompile_function(const WasmJitModule *mod, uint32_t def_idx, X64Buf 
                     xemit_push(&fc, X64_RAX);
                     break;
                 }
+            }
+            if ((base == 0x74 || base == 0x75 || base == 0x76) &&
+                fc.vlen > 0 && fc.vstk[fc.vlen - 1].kind == XVS_CONST) {
+                uint8_t sh = (uint8_t)(fc.vstk[fc.vlen - 1].imm & (is64 ? 63u : 31u));
+                fc.vlen--; if (fc.depth > 0) fc.depth--;
+                xemit_pop(&fc, X64_RAX);
+                if (sh != 0) {
+                    if (base == 0x74) x64_shl_imm(b, is64, X64_RAX, sh);
+                    else if (base == 0x75) x64_sar_imm(b, is64, X64_RAX, sh);
+                    else x64_shr_imm(b, is64, X64_RAX, sh);
+                } else if (!is64) {
+                    x64_mov_rr(b, 0, X64_RAX, X64_RAX);
+                }
+                xemit_push(&fc, X64_RAX);
+                break;
             }
             xemit_pop(&fc, X64_RCX);
             xemit_pop(&fc, X64_RAX);
