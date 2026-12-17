@@ -151,7 +151,59 @@ static int expired(const KernelDnsCacheEntry *entry, int64_t now) {
     return entry->state == KERNEL_DNS_CACHE_READY && (age < 0 || age / 1000000000 >= (int64_t)entry->ttl);
 }
 
+_Static_assert((KERNEL_DNS_CACHE_BUCKETS & (KERNEL_DNS_CACHE_BUCKETS - 1)) == 0,
+               "KERNEL_DNS_CACHE_BUCKETS must be a power of two");
+_Static_assert(KERNEL_DNS_CACHE_ENTRIES < 65535, "1-based uint16_t entry indices");
+
+static uint16_t entry_id(const KernelDnsCache *cache, const KernelDnsCacheEntry *entry) {
+    return (uint16_t)((size_t)(entry - cache->entries) + 1u);
+}
+
+static void lru_unlink(KernelDnsCache *cache, uint16_t id) {
+    KernelDnsCacheEntry *entry = &cache->entries[id - 1u];
+    uint16_t prev = entry->lru_prev, next = entry->lru_next;
+    if (prev || next || cache->lru_head == id) {
+        if (prev) cache->entries[prev - 1u].lru_next = next;
+        else cache->lru_head = next;
+        if (next) cache->entries[next - 1u].lru_prev = prev;
+        else cache->lru_tail = prev;
+        entry->lru_prev = 0;
+        entry->lru_next = 0;
+    }
+}
+
+static void lru_touch(KernelDnsCache *cache, uint16_t id) {
+    if (cache->lru_tail == id) return;
+    lru_unlink(cache, id);
+    KernelDnsCacheEntry *entry = &cache->entries[id - 1u];
+    entry->lru_prev = cache->lru_tail;
+    entry->lru_next = 0;
+    if (cache->lru_tail) cache->entries[cache->lru_tail - 1u].lru_next = id;
+    else cache->lru_head = id;
+    cache->lru_tail = id;
+}
+
+static void bucket_link(KernelDnsCache *cache, uint16_t id) {
+    uint32_t b = cache->entries[id - 1u].hash & (KERNEL_DNS_CACHE_BUCKETS - 1u);
+    cache->entries[id - 1u].hash_next = cache->buckets[b];
+    cache->buckets[b] = id;
+}
+
+static void bucket_unlink(KernelDnsCache *cache, uint16_t id) {
+    uint32_t b = cache->entries[id - 1u].hash & (KERNEL_DNS_CACHE_BUCKETS - 1u);
+    uint16_t *link = &cache->buckets[b];
+    while (*link) {
+        if (*link == id) {
+            *link = cache->entries[id - 1u].hash_next;
+            cache->entries[id - 1u].hash_next = 0;
+            return;
+        }
+        link = &cache->entries[*link - 1u].hash_next;
+    }
+}
+
 static void release(KernelDnsCache *cache, KernelDnsCacheEntry *entry) {
+    uint16_t id = entry_id(cache, entry);
     if (entry->state == KERNEL_DNS_CACHE_READY) {
         for (uint32_t block = entry->first; block;) {
             uint32_t next = cache->next[block - 1];
@@ -161,64 +213,64 @@ static void release(KernelDnsCache *cache, KernelDnsCacheEntry *entry) {
             block = next;
         }
     }
-    memset(entry, 0, sizeof(*entry));
-}
-
-static void touch(KernelDnsCache *cache, KernelDnsCacheEntry *entry) {
-    entry->used = ++cache->clock;
-    if (!cache->clock) { // the clock went round: start the ages over, keeping their order roughly
-        for (size_t i = 0; i < KERNEL_DNS_CACHE_ENTRIES; ++i) cache->entries[i].used >>= 16;
-        cache->clock = 1u << 16;
-        entry->used = cache->clock;
-    }
+    bucket_unlink(cache, id);
+    lru_unlink(cache, id);
+    if (cache->live_entries) --cache->live_entries;
+    entry->state = KERNEL_DNS_CACHE_FREE;
+    entry->first = 0;
+    entry->hash_next = cache->free_entries;
+    cache->free_entries = id;
 }
 
 // The live entry of `key` in `state` (0: either), the expired ones met on the way let go.
 static KernelDnsCacheEntry *find(KernelDnsCache *cache, const KernelDnsCacheKey *key, int path, int state,
                                  int64_t now) {
     uint32_t hash = hash_of(key);
-    for (size_t i = 0; i < KERNEL_DNS_CACHE_ENTRIES; ++i) {
-        KernelDnsCacheEntry *entry = &cache->entries[i];
-        if (entry->state == KERNEL_DNS_CACHE_FREE || entry->hash != hash || !same_key(&entry->key, key, path))
-            continue;
-        if (expired(entry, now)) {
-            release(cache, entry);
-            continue;
+    uint16_t id = cache->buckets[hash & (KERNEL_DNS_CACHE_BUCKETS - 1u)];
+    while (id) {
+        KernelDnsCacheEntry *entry = &cache->entries[id - 1u];
+        uint16_t next = entry->hash_next;
+        if (entry->hash == hash && same_key(&entry->key, key, path)) {
+            if (expired(entry, now)) {
+                release(cache, entry);
+            } else if (!state || entry->state == state) {
+                return entry;
+            }
         }
-        if (!state || entry->state == state) return entry;
+        id = next;
     }
     return NULL;
 }
 
 // The ready entry to let go of for room: an expired one, else the one used longest ago; never `keep`.
 static KernelDnsCacheEntry *victim(KernelDnsCache *cache, int64_t now, const KernelDnsCacheEntry *keep) {
-    KernelDnsCacheEntry *oldest = NULL;
-    for (size_t i = 0; i < KERNEL_DNS_CACHE_ENTRIES; ++i) {
-        KernelDnsCacheEntry *entry = &cache->entries[i];
-        if (entry == keep || entry->state == KERNEL_DNS_CACHE_FREE) continue;
-        if (expired(entry, now)) return entry;
-        if (entry->state == KERNEL_DNS_CACHE_READY && (!oldest || entry->used < oldest->used)) oldest = entry;
+    for (uint16_t id = cache->lru_head; id;) {
+        KernelDnsCacheEntry *entry = &cache->entries[id - 1u];
+        uint16_t next = entry->lru_next;
+        if (entry != keep && (expired(entry, now) || entry->state == KERNEL_DNS_CACHE_READY)) return entry;
+        id = next;
     }
-    return oldest;
+    return NULL;
 }
 
 // A free entry, when fewer than `limit` are live; else the room of a victim.
 static KernelDnsCacheEntry *take_entry(KernelDnsCache *cache, int64_t now, uint32_t limit) {
-    uint32_t live = 0;
-    KernelDnsCacheEntry *vacant = NULL;
-    for (size_t i = 0; i < KERNEL_DNS_CACHE_ENTRIES; ++i) {
-        KernelDnsCacheEntry *entry = &cache->entries[i];
-        if (entry->state != KERNEL_DNS_CACHE_FREE && expired(entry, now)) release(cache, entry);
-        if (entry->state == KERNEL_DNS_CACHE_FREE) {
-            if (!vacant) vacant = entry;
-        } else {
-            ++live;
-        }
+    if (cache->live_entries >= limit || (!cache->free_entries && cache->fresh_entries >= KERNEL_DNS_CACHE_ENTRIES)) {
+        KernelDnsCacheEntry *evict = victim(cache, now, NULL);
+        if (!evict) return NULL;
+        release(cache, evict);
     }
-    if (vacant && live < limit) return vacant;
-    KernelDnsCacheEntry *entry = victim(cache, now, NULL);
-    if (entry) release(cache, entry);
-    return entry;
+    uint16_t id;
+    if (cache->free_entries) {
+        id = cache->free_entries;
+        cache->free_entries = cache->entries[id - 1u].hash_next;
+        cache->entries[id - 1u].hash_next = 0;
+    } else if (cache->fresh_entries < KERNEL_DNS_CACHE_ENTRIES) {
+        id = ++cache->fresh_entries;
+    } else {
+        return NULL;
+    }
+    return &cache->entries[id - 1u];
 }
 
 static uint32_t take_block(KernelDnsCache *cache) {
@@ -295,7 +347,7 @@ static int64_t lookup(KernelDnsCache *cache, KernelDnsCacheRequest *request) {
     KernelDnsCacheEntry *entry = find(cache, request->key, 1, 0, request->now);
     if (entry && entry->state == KERNEL_DNS_CACHE_READY) {
         if (give(cache, entry, request)) return KERNEL_DNS_CACHE_MISS;
-        touch(cache, entry);
+        lru_touch(cache, entry_id(cache, entry));
         return KERNEL_DNS_CACHE_HIT;
     }
     if (entry) { // pending
@@ -314,7 +366,10 @@ static int64_t lookup(KernelDnsCache *cache, KernelDnsCacheRequest *request) {
     *entry = (KernelDnsCacheEntry){.state = KERNEL_DNS_CACHE_PENDING, .waitable = request->waitable,
                                    .id = request->id, .hash = hash_of(request->key), .stamp = request->now,
                                    .key = *request->key};
-    touch(cache, entry);
+    uint16_t id = entry_id(cache, entry);
+    ++cache->live_entries;
+    bucket_link(cache, id);
+    lru_touch(cache, id);
     return KERNEL_DNS_CACHE_CLAIMED;
 }
 
@@ -332,19 +387,30 @@ static int64_t store(KernelDnsCache *cache, KernelDnsCacheRequest *request) {
     KernelDnsCacheEntry *entry = pending;
     KernelDnsCacheKey kept = pending ? pending->key : *key;
     KernelDnsCacheEntry *ready = find(cache, &kept, 1, KERNEL_DNS_CACHE_READY, request->now);
-    if (ready) { // another exchange stored it first: this reply is the newer
-        release(cache, ready);
-        if (!entry) entry = ready;
+    if (ready) release(cache, ready); // another exchange stored it first: this reply is the newer
+    if (entry) {
+        entry->state = KERNEL_DNS_CACHE_READY;
+        entry->waitable = 0;
+        entry->size = 0;
+        entry->id = 0;
+        entry->ttl = life.ttl;
+        entry->first = 0;
+        entry->stamp = request->now;
+    } else {
+        entry = take_entry(cache, request->now, request->limit);
+        if (!entry) return 0;
+        *entry = (KernelDnsCacheEntry){.state = KERNEL_DNS_CACHE_READY, .hash = hash_of(&kept), .stamp = request->now,
+                                       .ttl = life.ttl, .key = kept};
+        uint16_t id = entry_id(cache, entry);
+        ++cache->live_entries;
+        bucket_link(cache, id);
     }
-    if (!entry && !(entry = take_entry(cache, request->now, request->limit))) return 0;
-    *entry = (KernelDnsCacheEntry){.state = KERNEL_DNS_CACHE_READY, .hash = hash_of(&kept), .stamp = request->now,
-                                   .ttl = life.ttl, .key = kept};
     if (keep_reply(cache, entry, request->reply, request->size, request->now)) {
         entry->state = KERNEL_DNS_CACHE_PENDING; // nothing kept: let the entry go whole
         release(cache, entry);
         return pending != NULL;
     }
-    touch(cache, entry);
+    lru_touch(cache, entry_id(cache, entry));
     return 1;
 }
 

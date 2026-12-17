@@ -61,6 +61,7 @@
 
 enum {
     KERNEL_DNS_CACHE_ENTRIES = HOST_DNS_CACHE_ENTRIES,
+    KERNEL_DNS_CACHE_BUCKETS = HOST_DNS_CACHE_ENTRIES,
     KERNEL_DNS_CACHE_BLOCK = 128,
     KERNEL_DNS_CACHE_BLOCKS = HOST_DNS_CACHE_BLOCKS, // 1 MiB of replies
     KERNEL_DNS_CACHE_REPLY_MAX = 1232, // the EDNS size that needs no fragments (DNS flag day 2020)
@@ -91,12 +92,13 @@ enum { KERNEL_DNS_CACHE_FREE, KERNEL_DNS_CACHE_PENDING, KERNEL_DNS_CACHE_READY }
 
 typedef struct {
     uint8_t state;
-    uint8_t waitable; // PENDING: a TCP exchange that others may wait for
-    uint16_t size;    // READY: the reply's bytes
-    uint16_t id;      // PENDING: the id of the query sent
-    uint16_t reserved;
+    uint8_t waitable;   // PENDING: a TCP exchange that others may wait for
+    uint16_t size;      // READY: the reply's bytes
+    uint16_t id;        // PENDING: the id of the query sent
+    uint16_t hash_next; // 1-based next in bucket chain (or free_entries chain when FREE)
+    uint16_t lru_prev;  // 1-based older live entry
+    uint16_t lru_next;  // 1-based newer live entry
     uint32_t hash;
-    uint32_t used;  // the cache's clock when last given out or stored
     uint32_t ttl;   // READY: seconds from `stamp`
     uint32_t first; // READY: its first block, 1-based
     int64_t stamp;  // monotonic ns: when stored (READY) or claimed (PENDING)
@@ -104,11 +106,16 @@ typedef struct {
 } KernelDnsCacheEntry;
 
 typedef struct {
-    uint32_t clock;
     uint32_t fresh; // blocks never used start here
     uint32_t free;  // the free blocks' chain, 1-based; 0: none
     uint32_t used_blocks;
-    uint32_t next[KERNEL_DNS_CACHE_BLOCKS]; // a block's successor in its chain, 1-based
+    uint32_t live_entries;  // count of PENDING + READY entries
+    uint16_t fresh_entries; // never-used entries start here (0..KERNEL_DNS_CACHE_ENTRIES)
+    uint16_t free_entries;  // 1-based free entry list
+    uint16_t lru_head;      // 1-based oldest live entry
+    uint16_t lru_tail;      // 1-based newest live entry
+    uint16_t buckets[KERNEL_DNS_CACHE_BUCKETS]; // 1-based entry index
+    uint32_t next[KERNEL_DNS_CACHE_BLOCKS];     // a block's successor in its chain, 1-based
     KernelDnsCacheEntry entries[KERNEL_DNS_CACHE_ENTRIES];
     uint8_t blocks[KERNEL_DNS_CACHE_BLOCKS][KERNEL_DNS_CACHE_BLOCK];
 } KernelDnsCache;
