@@ -295,17 +295,21 @@ typedef struct {
     size_t end_cap;
 } CtrlFrame;
 
-typedef enum { VS_REG = 0, VS_LOCAL = 1, VS_CONST = 2 } VSlotKind;
+typedef enum { VS_REG = 0, VS_LOCAL = 1, VS_CONST = 2, VS_V128_REG = 3, VS_V128_LOCAL = 4 } VSlotKind;
+
+#define VF_SXTW 1u
 
 typedef struct {
     VSlotKind kind;
-    uint8_t reg;        // for VS_REG (host GPR) or VS_LOCAL (pinned local idx 0..3)
+    uint8_t reg;        // GPR (VS_REG/VS_LOCAL) or NEON Q-reg (VS_V128_REG/VS_V128_LOCAL)
+    uint8_t flags;      // VF_SXTW if v128 lanes are sign-extended from i32x2
     uint64_t imm;       // for VS_CONST
 } VSlot;
 
 #define VSTK_MAX 32
 
 static const uint8_t k_vregs[9] = {1, 2, 3, 4, 5, 6, 7, 8, 13};
+static const uint8_t k_qregs[8] = {16, 17, 18, 19, 20, 21, 22, 23};
 
 typedef struct {
     size_t word_idx;
@@ -345,6 +349,7 @@ typedef struct {
     VSlot vstk[VSTK_MAX];
     uint32_t vlen;
     uint32_t vreg_used; // bitmask over k_vregs[0..8]
+    uint32_t qreg_used; // bitmask over k_qregs[0..7]
 
     CtrlFrame *ctrl;
     size_t ctrl_len;
@@ -457,14 +462,29 @@ static void vfree_reg(FnComp *fc, unsigned reg) {
     }
 }
 
+static void vfree_qreg(FnComp *fc, unsigned reg) {
+    for (uint32_t i = 0; i < 8u; ++i) {
+        if (k_qregs[i] == reg) {
+            fc->qreg_used &= ~(1u << i);
+            return;
+        }
+    }
+}
+
 static void vspill_bottom(FnComp *fc) {
     if (fc->vlen == 0) return;
     VSlot s = fc->vstk[0];
-    if (s.kind == VS_REG) {
+    if (s.kind == VS_V128_REG || s.kind == VS_V128_LOCAL) {
+        a64_str_q_uimm(fc->b, s.reg, R_VSP, 0);
+        if (s.kind == VS_V128_REG) vfree_qreg(fc, s.reg);
+        a64_add_imm(fc->b, 1, R_VSP, R_VSP, 16, 0);
+    } else if (s.kind == VS_REG) {
         a64_str_uimm(fc->b, 3, s.reg, R_VSP, 0);
         vfree_reg(fc, s.reg);
+        a64_add_imm(fc->b, 1, R_VSP, R_VSP, 8, 0);
     } else if (s.kind == VS_LOCAL) {
         a64_str_uimm(fc->b, 3, s.reg, R_VSP, 0);
+        a64_add_imm(fc->b, 1, R_VSP, R_VSP, 8, 0);
     } else {
         if (s.imm == 0) {
             a64_str_uimm(fc->b, 3, A64_ZR, R_VSP, 0);
@@ -472,8 +492,8 @@ static void vspill_bottom(FnComp *fc) {
             a64_mov_imm64(fc->b, 16, s.imm);
             a64_str_uimm(fc->b, 3, 16, R_VSP, 0);
         }
+        a64_add_imm(fc->b, 1, R_VSP, R_VSP, 8, 0);
     }
-    a64_add_imm(fc->b, 1, R_VSP, R_VSP, 8, 0);
     fc->vlen--;
     if (fc->vlen > 0) memmove(&fc->vstk[0], &fc->vstk[1], fc->vlen * sizeof(VSlot));
 }
@@ -485,6 +505,77 @@ static void vflush_all(FnComp *fc) {
 static void vdiscard_all(FnComp *fc) {
     fc->vlen = 0;
     fc->vreg_used = 0;
+    fc->qreg_used = 0;
+}
+
+static unsigned valloc_qreg(FnComp *fc) {
+    for (;;) {
+        for (uint32_t i = 0; i < 8u; ++i) {
+            if ((fc->qreg_used & (1u << i)) == 0) {
+                fc->qreg_used |= (1u << i);
+                return k_qregs[i];
+            }
+        }
+        if (fc->vlen == 0) {
+            fc->qreg_used = 0;
+            continue;
+        }
+        vspill_bottom(fc);
+    }
+}
+
+static void vdetach_qlocal(FnComp *fc, unsigned qreg) {
+    for (uint32_t i = 0; i < fc->vlen; ++i) {
+        if (fc->vstk[i].kind == VS_V128_LOCAL && fc->vstk[i].reg == qreg) {
+            unsigned r = valloc_qreg(fc);
+            int found = 0;
+            for (uint32_t j = 0; j < fc->vlen; ++j) {
+                if (fc->vstk[j].kind == VS_V128_LOCAL && fc->vstk[j].reg == qreg) {
+                    a64_vorr(fc->b, r, qreg, qreg);
+                    fc->vstk[j].kind = VS_V128_REG;
+                    fc->vstk[j].reg = (uint8_t)r;
+                    found = 1;
+                    break;
+                }
+            }
+            if (!found) vfree_qreg(fc, r);
+            vdetach_qlocal(fc, qreg);
+            return;
+        }
+    }
+}
+
+static void vpush_qreg(FnComp *fc, unsigned qreg) {
+    if (fc->vlen >= VSTK_MAX) vspill_bottom(fc);
+    fc->vstk[fc->vlen++] = (VSlot){.kind = VS_V128_REG, .reg = (uint8_t)qreg, .imm = 0};
+    fc->depth += 2;
+}
+
+static void vpush_qlocal(FnComp *fc, unsigned qreg) {
+    if (fc->vlen >= VSTK_MAX) vspill_bottom(fc);
+    fc->vstk[fc->vlen++] = (VSlot){.kind = VS_V128_LOCAL, .reg = (uint8_t)qreg, .imm = 0};
+    fc->depth += 2;
+}
+
+static unsigned vpop_q(FnComp *fc, unsigned fallback) {
+    if (fc->depth >= 2) fc->depth -= 2;
+    else fc->depth = 0;
+    if (fc->vlen > 0) {
+        VSlot s = fc->vstk[--fc->vlen];
+        if (s.kind == VS_V128_REG) {
+            vfree_qreg(fc, s.reg);
+            return s.reg;
+        }
+        if (s.kind == VS_V128_LOCAL) {
+            return s.reg;
+        }
+        // Unexpected non-v128 slot; shouldn't happen in valid Wasm
+        fc->vlen++;
+        vflush_all(fc);
+    }
+    a64_sub_imm(fc->b, 1, R_VSP, R_VSP, 16, 0);
+    a64_ldr_q_uimm(fc->b, fallback, R_VSP, 0);
+    return fallback;
 }
 
 static unsigned valloc_reg(FnComp *fc) {
@@ -690,18 +781,14 @@ static void emit_mem_ea_check(FnComp *fc, uint32_t offset, uint32_t width) {
 }
 
 static void emit_v128_push(FnComp *fc, unsigned qreg) {
-    vflush_all(fc);
-    a64_str_q_uimm(fc->b, qreg, R_VSP, 0);
-    a64_add_imm(fc->b, 1, R_VSP, R_VSP, 16, 0);
-    fc->depth += 2;
+    unsigned qd = valloc_qreg(fc);
+    if (qd != qreg) a64_vorr(fc->b, qd, qreg, qreg);
+    vpush_qreg(fc, qd);
 }
 
 static void emit_v128_pop(FnComp *fc, unsigned qreg) {
-    vflush_all(fc);
-    a64_sub_imm(fc->b, 1, R_VSP, R_VSP, 16, 0);
-    a64_ldr_q_uimm(fc->b, qreg, R_VSP, 0);
-    if (fc->depth >= 2) fc->depth -= 2;
-    else fc->depth = 0;
+    unsigned qs = vpop_q(fc, qreg);
+    if (qs != qreg) a64_vorr(fc->b, qreg, qs, qs);
 }
 
 static int parse_block_type(const WasmJitModule *mod, Bc *r, uint32_t *pa, uint32_t *ra) {
@@ -744,6 +831,7 @@ static void prescan_func(const uint8_t *body_start, const uint8_t *body_end, uin
                          int8_t *local_pin_reg, int *out_has_mem_ops) {
     uint64_t *score = (uint64_t *)calloc(nlocals ? nlocals : 1, sizeof(uint64_t));
     int has_mem = 0;
+    int has_calls = 0;
     int scan_ok = (score != NULL);
     uint32_t loop_depth = 0;
     uint8_t ctrl_is_loop[256];
@@ -779,6 +867,7 @@ static void prescan_func(const uint8_t *body_start, const uint8_t *body_end, uin
             break;
         case 0x0c: case 0x0d: case 0x10: case 0x23: case 0x24: {
             uint32_t u;
+            if (op == 0x10) has_calls = 1;
             if (bc_u32(&r, &u) != 0) scan_ok = 0;
             break;
         }
@@ -792,6 +881,7 @@ static void prescan_func(const uint8_t *body_start, const uint8_t *body_end, uin
         }
         case 0x11: { // call_indirect
             uint32_t a, b2;
+            has_calls = 1;
             if (bc_u32(&r, &a) != 0 || bc_u32(&r, &b2) != 0) scan_ok = 0;
             break;
         }
@@ -805,7 +895,7 @@ static void prescan_func(const uint8_t *body_start, const uint8_t *body_end, uin
         case 0x20: case 0x21: case 0x22: { // local.get / set / tee
             uint32_t idx;
             if (bc_u32(&r, &idx) != 0) { scan_ok = 0; break; }
-            if (idx < nlocals && local_types[idx] != 0x7bu) {
+            if (idx < nlocals) {
                 unsigned sh = loop_depth < 6u ? loop_depth * 3u : 18u;
                 score[idx] += (UINT64_C(1) << sh);
             }
@@ -826,6 +916,7 @@ static void prescan_func(const uint8_t *body_start, const uint8_t *body_end, uin
         case 0x3f: case 0x40: {
             uint8_t m;
             has_mem = 1;
+            if (op == 0x40) has_calls = 1;
             if (bc_u8(&r, &m) != 0) scan_ok = 0;
             break;
         }
@@ -835,6 +926,7 @@ static void prescan_func(const uint8_t *body_start, const uint8_t *body_end, uin
         case 0x44: if ((size_t)(r.end - r.p) < 8) scan_ok = 0; else r.p += 8; break;
         case 0xfc: {
             uint32_t sub;
+            has_calls = 1;
             if (bc_u32(&r, &sub) != 0) { scan_ok = 0; break; }
             if (sub <= 7u) break;
             has_mem = 1;
@@ -843,19 +935,46 @@ static void prescan_func(const uint8_t *body_start, const uint8_t *body_end, uin
             else scan_ok = 0;
             break;
         }
-        case 0xfd:
+        case 0xfd: {
+            uint32_t sub;
+            if (bc_u32(&r, &sub) != 0) { scan_ok = 0; break; }
+            if (sub <= 0x0bu || sub == 0x5cu || sub == 0x5du) {
+                uint32_t a, o;
+                has_mem = 1;
+                if (bc_u32(&r, &a) != 0 || bc_u32(&r, &o) != 0) scan_ok = 0;
+            } else if (sub == 0x0cu || sub == 0x0du) {
+                if ((size_t)(r.end - r.p) < 16) scan_ok = 0; else r.p += 16;
+            } else if (sub >= 0x15u && sub <= 0x22u) {
+                uint8_t ln;
+                if (bc_u8(&r, &ln) != 0) scan_ok = 0;
+            } else if (sub >= 0x54u && sub <= 0x5bu) {
+                uint32_t a, o;
+                uint8_t ln;
+                has_mem = 1;
+                if (bc_u32(&r, &a) != 0 || bc_u32(&r, &o) != 0 || bc_u8(&r, &ln) != 0) scan_ok = 0;
+            } else if (sub > 0xffu) {
+                scan_ok = 0;
+            }
+            break;
+        }
         case 0xfe:
             has_mem = 1;
-            scan_ok = 0; // fallback safely to default pinning for SIMD/atomic-heavy functions
+            has_calls = 1;
+            scan_ok = 0;
             break;
         default:
-            if (op >= 0x45 && op <= 0xc4) break;
+            if (op >= 0x45 && op <= 0xc4) {
+                if (op == 0x69 || op == 0x7b || (op >= 0x8b && op <= 0x9e) || (op >= 0xa8 && op <= 0xaf)) {
+                    has_calls = 1;
+                }
+                break;
+            }
             scan_ok = 0;
             break;
         }
     }
 
-    if (!scan_ok) has_mem = 1;
+    if (!scan_ok) { has_mem = 1; has_calls = 1; }
     *out_has_mem_ops = has_mem;
 
     for (uint32_t i = 0; i < nlocals; ++i) local_pin_reg[i] = -1;
@@ -866,7 +985,7 @@ static void prescan_func(const uint8_t *body_start, const uint8_t *body_end, uin
     pool[npool++] = 26;
     pool[npool++] = 27;
     pool[npool++] = 28;
-    pool[npool++] = 24; // R_ARGS is spilled to [sp, #96]
+    pool[npool++] = 24; // R_ARGS is spilled to [sp, #args_sp_off]
     if (use_guard_pages) pool[npool++] = 21; // R_MSZ unused with guard pages
     if (!has_mem) pool[npool++] = 20;        // R_MEM unused in pure-compute functions
 
@@ -883,6 +1002,22 @@ static void prescan_func(const uint8_t *body_start, const uint8_t *body_end, uin
             }
             if (best == UINT32_MAX) break;
             local_pin_reg[best] = (int8_t)pool[k];
+        }
+        // In leaf functions, pin up to 8 hottest v128 locals in caller-saved NEON v24..v31!
+        if (!has_calls) {
+            for (uint32_t k = 0; k < 8u; ++k) {
+                uint32_t best = UINT32_MAX;
+                uint64_t best_sc = 0;
+                for (uint32_t i = 0; i < nlocals; ++i) {
+                    if (local_pin_reg[i] >= 0 || local_types[i] != 0x7bu) continue;
+                    if (score[i] > best_sc) {
+                        best_sc = score[i];
+                        best = i;
+                    }
+                }
+                if (best == UINT32_MAX) break;
+                local_pin_reg[best] = (int8_t)(24u + k);
+            }
         }
     } else {
         uint32_t k = 0;
@@ -967,7 +1102,7 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
         if (!mod->use_guard_pages) save_mask |= (1u << R_MSZ);
     }
     for (uint32_t i = 0; i < nlocals; ++i) {
-        if (local_pin_reg[i] >= 0) save_mask |= (1u << (unsigned)local_pin_reg[i]);
+        if (local_pin_reg[i] >= 0 && local_types[i] != 0x7bu) save_mask |= (1u << (unsigned)local_pin_reg[i]);
     }
     uint8_t saved_regs[12];
     uint32_t nsaved = 0;
@@ -1027,7 +1162,12 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
     // Zero-initialize extra locals
     for (uint32_t l = ftype->param_count; l < nlocals; ++l) {
         if (local_pin_reg[l] >= 0) {
-            a64_mov_imm32(b, (unsigned)local_pin_reg[l], 0);
+            if (local_types[l] == 0x7bu) {
+                unsigned qr = (unsigned)local_pin_reg[l];
+                a64_veor(b, qr, qr, qr);
+            } else {
+                a64_mov_imm32(b, (unsigned)local_pin_reg[l], 0);
+            }
         } else {
             uint32_t wslots = (local_types[l] == 0x7bu) ? 2u : 1u;
             for (uint32_t s = 0; s < wslots; ++s) {
@@ -1486,6 +1626,27 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
                 break;
             }
             if (local_types[idx] == 0x7bu) {
+                if (local_pin_reg[idx] >= 0) {
+                    unsigned qreg = (unsigned)local_pin_reg[idx];
+                    if (op == 0x20) {
+                        vpush_qlocal(&fc, qreg);
+                    } else {
+                        int aliased = 0;
+                        for (uint32_t k = 0; k + 1 < fc.vlen; ++k) {
+                            if (fc.vstk[k].kind == VS_V128_LOCAL && fc.vstk[k].reg == qreg) { aliased = 1; break; }
+                        }
+                        if (aliased) {
+                            unsigned qv = vpop_q(&fc, 0);
+                            vdetach_qlocal(&fc, qreg);
+                            if (qv != qreg) a64_vorr(b, qreg, qv, qv);
+                        } else {
+                            unsigned qv = vpop_q(&fc, qreg);
+                            if (qv != qreg) a64_vorr(b, qreg, qv, qv);
+                        }
+                        if (op == 0x22) vpush_qlocal(&fc, qreg);
+                    }
+                    break;
+                }
                 uint64_t off = (uint64_t)local_slots[idx] * 8u;
                 vflush_all(&fc);
                 if (op == 0x20) {
@@ -1988,6 +2149,41 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
                 vpush_reg(&fc, rd);
                 break;
             }
+            if ((base == 0x6c) && r.p < r.end && *r.p == (is64 ? 0x7cu : 0x6au) && fc.depth >= 3) {
+                // Fuse mul + add -> single MADD rd, ra, rb, racc (+ optional local.set/tee)
+                r.p++; // consume add
+                unsigned rb = vpop_any(&fc, 10);
+                unsigned ra = vpop_any(&fc, 9);
+                unsigned racc = vpop_any(&fc, 11);
+                int fused_loc = 0, is_tee = 0;
+                unsigned rd = 0;
+                if (r.p < r.end && (*r.p == 0x21u || *r.p == 0x22u)) {
+                    Bc pr = {r.p + 1, r.end};
+                    uint32_t lidx;
+                    if (bc_u32(&pr, &lidx) == 0 && lidx < nlocals && local_pin_reg[lidx] >= 0) {
+                        unsigned lr = (unsigned)local_pin_reg[lidx];
+                        int aliased = 0;
+                        for (uint32_t k = 0; k < fc.vlen; ++k) {
+                            if (fc.vstk[k].kind == VS_LOCAL && fc.vstk[k].reg == lr) { aliased = 1; break; }
+                        }
+                        if (!aliased) {
+                            fused_loc = 1;
+                            is_tee = (*r.p == 0x22u);
+                            rd = lr;
+                            r.p = pr.p;
+                        }
+                    }
+                }
+                if (!fused_loc) rd = valloc_reg(&fc);
+                a64_emit(b, ((uint32_t)is64 << 31) | 0x1b000000u | ((rb & 31u) << 16) |
+                            ((racc & 31u) << 10) | ((ra & 31u) << 5) | (rd & 31u));
+                if (fused_loc) {
+                    if (is_tee) vpush_local(&fc, rd);
+                } else {
+                    vpush_reg(&fc, rd);
+                }
+                break;
+            }
             unsigned rb = vpop_any(&fc, 10);
             unsigned ra = vpop_any(&fc, 9);
             int fused_loc = 0, is_tee = 0;
@@ -2262,28 +2458,74 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
             if (sub == 0x00u) { // v128.load
                 uint32_t align, offset;
                 if (bc_u32(&r, &align) != 0 || bc_u32(&r, &offset) != 0) { fc.err = 1; break; }
-                emit_mem_ea_check(&fc, offset, 16);
-                a64_ldr_q_reg(b, 0, R_MEM, 9);
-                emit_v128_push(&fc, 0);
+                unsigned qd = valloc_qreg(&fc);
+                if (mod->use_guard_pages && offset == 0) {
+                    unsigned ra = vpop_any(&fc, 9);
+                    a64_emit(b, 0x3ce04800u | ((ra & 31u) << 16) | ((R_MEM & 31u) << 5) | (qd & 31u));
+                } else {
+                    emit_mem_ea_check(&fc, offset, 16);
+                    a64_ldr_q_reg(b, qd, R_MEM, 9);
+                }
+                vpush_qreg(&fc, qd);
+            } else if (sub >= 0x01u && sub <= 0x06u) { // v128.load{8x8,16x4,32x2}_{s,u}
+                uint32_t align, offset;
+                if (bc_u32(&r, &align) != 0 || bc_u32(&r, &offset) != 0) { fc.err = 1; break; }
+                unsigned qd = valloc_qreg(&fc);
+                if (mod->use_guard_pages && offset == 0) {
+                    unsigned ra = vpop_any(&fc, 9);
+                    a64_emit(b, 0xfc604800u | ((ra & 31u) << 16) | ((R_MEM & 31u) << 5) | (qd & 31u));
+                } else {
+                    emit_mem_ea_check(&fc, offset, 8);
+                    a64_emit(b, 0xfc696a80u | (qd & 31u)); // LDR D_qd, [x20, x9]
+                }
+                static const uint32_t k_ext[6] = {
+                    0x0f08a400u, 0x2f08a400u, // SXTL / UXTL 8B->8H
+                    0x0f10a400u, 0x2f10a400u, // SXTL / UXTL 4H->4S
+                    0x0f20a400u, 0x2f20a400u, // SXTL / UXTL 2S->2D
+                };
+                a64_emit(b, k_ext[sub - 0x01u] | ((qd & 31u) << 5) | (qd & 31u));
+                vpush_qreg(&fc, qd);
+                if (sub == 0x05u) fc.vstk[fc.vlen - 1].flags = VF_SXTW;
+            } else if (sub == 0x5cu || sub == 0x5du) { // v128.load32_zero / v128.load64_zero
+                uint32_t align, offset;
+                if (bc_u32(&r, &align) != 0 || bc_u32(&r, &offset) != 0) { fc.err = 1; break; }
+                unsigned qd = valloc_qreg(&fc);
+                if (mod->use_guard_pages && offset == 0) {
+                    unsigned ra = vpop_any(&fc, 9);
+                    uint32_t base_op = (sub == 0x5cu) ? 0xbc604800u : 0xfc604800u;
+                    a64_emit(b, base_op | ((ra & 31u) << 16) | ((R_MEM & 31u) << 5) | (qd & 31u));
+                } else {
+                    emit_mem_ea_check(&fc, offset, sub == 0x5cu ? 4u : 8u);
+                    a64_emit(b, (sub == 0x5cu ? 0xbc696a80u : 0xfc696a80u) | (qd & 31u));
+                }
+                vpush_qreg(&fc, qd);
             } else if (sub == 0x0bu) { // v128.store
                 uint32_t align, offset;
                 if (bc_u32(&r, &align) != 0 || bc_u32(&r, &offset) != 0) { fc.err = 1; break; }
-                emit_v128_pop(&fc, 0);
-                emit_mem_ea_check(&fc, offset, 16);
-                a64_str_q_reg(b, 0, R_MEM, 9);
+                unsigned qv = vpop_q(&fc, 0);
+                if (mod->use_guard_pages && offset == 0) {
+                    unsigned ra = vpop_any(&fc, 9);
+                    a64_emit(b, 0x3ca04800u | ((ra & 31u) << 16) | ((R_MEM & 31u) << 5) | (qv & 31u));
+                } else {
+                    emit_mem_ea_check(&fc, offset, 16);
+                    a64_str_q_reg(b, qv, R_MEM, 9);
+                }
             } else if (sub == 0x0cu) { // v128.const (16 bytes)
                 if ((size_t)(r.end - r.p) < 16) { fc.err = 1; break; }
                 uint64_t lo, hi;
                 memcpy(&lo, r.p, 8);
                 memcpy(&hi, r.p + 8, 8);
                 r.p += 16;
-                vflush_all(&fc);
-                a64_mov_imm64(b, 9, lo);
-                a64_mov_imm64(b, 10, hi);
-                a64_str_uimm(b, 3, 9, R_VSP, 0);
-                a64_str_uimm(b, 3, 10, R_VSP, 8);
-                a64_add_imm(b, 1, R_VSP, R_VSP, 16, 0);
-                fc.depth += 2;
+                unsigned qd = valloc_qreg(&fc);
+                if (lo == 0 && hi == 0) {
+                    a64_veor(b, qd, qd, qd);
+                } else {
+                    a64_mov_imm64(b, 9, lo);
+                    a64_fmov_to_fp(b, 1, qd, 9);
+                    a64_mov_imm64(b, 10, hi);
+                    a64_vins_d1_gpr(b, qd, 10);
+                }
+                vpush_qreg(&fc, qd);
             } else if (sub == 0x0du) { // i8x16.shuffle (16 lane indices)
                 if ((size_t)(r.end - r.p) < 16) { fc.err = 1; break; }
                 uint64_t lo, hi;
@@ -2340,13 +2582,14 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
                 a64_vnot(b, 0, 0);
                 emit_v128_push(&fc, 0);
             } else if (sub >= 0x4eu && sub <= 0x51u) { // v128.and / andnot / or / xor
-                emit_v128_pop(&fc, 1);
-                emit_v128_pop(&fc, 0);
-                if (sub == 0x4eu) a64_vand(b, 0, 0, 1);
-                else if (sub == 0x4fu) a64_vbic(b, 0, 0, 1);
-                else if (sub == 0x50u) a64_vorr(b, 0, 0, 1);
-                else a64_veor(b, 0, 0, 1);
-                emit_v128_push(&fc, 0);
+                unsigned qb = vpop_q(&fc, 1);
+                unsigned qa = vpop_q(&fc, 0);
+                unsigned qd = valloc_qreg(&fc);
+                if (sub == 0x4eu) a64_vand(b, qd, qa, qb);
+                else if (sub == 0x4fu) a64_vbic(b, qd, qa, qb);
+                else if (sub == 0x50u) a64_vorr(b, qd, qa, qb);
+                else a64_veor(b, qd, qa, qb);
+                vpush_qreg(&fc, qd);
             } else if (sub == 0x52u) { // v128.bitselect(v1, v2, c) -> (c ? v1 : v2)
                 emit_v128_pop(&fc, 2); // c -> Q2
                 emit_v128_pop(&fc, 1); // v2 -> Q1
@@ -2356,20 +2599,21 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
             } else if (sub == 0x6eu || sub == 0x8eu || sub == 0xaeu || sub == 0xceu ||
                        sub == 0x71u || sub == 0x91u || sub == 0xb1u || sub == 0xd1u ||
                        sub == 0x95u || sub == 0xb5u) {
-                // Integer vector add / sub / mul (i8x16, i16x8, i32x4, i64x2)
-                emit_v128_pop(&fc, 1);
-                emit_v128_pop(&fc, 0);
-                if (sub == 0x6eu) a64_vadd(b, 0, 0, 0, 1);
-                else if (sub == 0x8eu) a64_vadd(b, 1, 0, 0, 1);
-                else if (sub == 0xaeu) a64_vadd(b, 2, 0, 0, 1);
-                else if (sub == 0xceu) a64_vadd(b, 3, 0, 0, 1);
-                else if (sub == 0x71u) a64_vsub(b, 0, 0, 0, 1);
-                else if (sub == 0x91u) a64_vsub(b, 1, 0, 0, 1);
-                else if (sub == 0xb1u) a64_vsub(b, 2, 0, 0, 1);
-                else if (sub == 0xd1u) a64_vsub(b, 3, 0, 0, 1);
-                else if (sub == 0x95u) a64_vmul(b, 1, 0, 0, 1);
-                else a64_vmul(b, 2, 0, 0, 1);
-                emit_v128_push(&fc, 0);
+                // Integer vector add / sub / mul (i8x16, i16x8, i32x4, i64x2) directly in Q-regs
+                unsigned qb = vpop_q(&fc, 1);
+                unsigned qa = vpop_q(&fc, 0);
+                unsigned qd = valloc_qreg(&fc);
+                if (sub == 0x6eu) a64_vadd(b, 0, qd, qa, qb);
+                else if (sub == 0x8eu) a64_vadd(b, 1, qd, qa, qb);
+                else if (sub == 0xaeu) a64_vadd(b, 2, qd, qa, qb);
+                else if (sub == 0xceu) a64_vadd(b, 3, qd, qa, qb);
+                else if (sub == 0x71u) a64_vsub(b, 0, qd, qa, qb);
+                else if (sub == 0x91u) a64_vsub(b, 1, qd, qa, qb);
+                else if (sub == 0xb1u) a64_vsub(b, 2, qd, qa, qb);
+                else if (sub == 0xd1u) a64_vsub(b, 3, qd, qa, qb);
+                else if (sub == 0x95u) a64_vmul(b, 1, qd, qa, qb);
+                else a64_vmul(b, 2, qd, qa, qb);
+                vpush_qreg(&fc, qd);
             } else if (sub == 0x61u || sub == 0x81u || sub == 0xa1u || sub == 0xc1u) {
                 // Integer vector neg (i8x16, i16x8, i32x4, i64x2)
                 unsigned lg = (sub == 0x61u) ? 0u : (sub == 0x81u) ? 1u : (sub == 0xa1u) ? 2u : 3u;
@@ -2445,6 +2689,51 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
                 a64_vcmeq(b, lg, 0, 0, 1);
                 if (is_ne) a64_vnot(b, 0, 0);
                 emit_v128_push(&fc, 0);
+            } else if (sub == 0xd5u) { // i64x2.mul directly in Q-regs
+                int both_sxtw = (fc.vlen >= 2 &&
+                                 (fc.vstk[fc.vlen - 1].flags & VF_SXTW) &&
+                                 (fc.vstk[fc.vlen - 2].flags & VF_SXTW));
+                unsigned qb = vpop_q(&fc, 1);
+                unsigned qa = vpop_q(&fc, 0);
+                unsigned qd = valloc_qreg(&fc);
+                if (both_sxtw) {
+                    // Pure NEON 32x32->64 widening multiply (zero FP<->GPR domain crossing!)
+                    a64_emit(b, 0x0ea12800u | ((qa & 31u) << 5) | 0u);  // XTN v0.2s, v_qa.2d
+                    a64_emit(b, 0x0ea12800u | ((qb & 31u) << 5) | 1u);  // XTN v1.2s, v_qb.2d
+                    a64_emit(b, 0x0ea1c000u | (qd & 31u));              // SMULL v_qd.2d, v0.2s, v1.2s
+                } else {
+                    a64_emit(b, 0x4e083c09u | ((qa & 31u) << 5)); // UMOV x9, v_qa.d[0]
+                    a64_emit(b, 0x4e083c0au | ((qb & 31u) << 5)); // UMOV x10, v_qb.d[0]
+                    a64_mul(b, 1, 11, 9, 10);
+                    a64_emit(b, 0x4e183c09u | ((qa & 31u) << 5)); // UMOV x9, v_qa.d[1]
+                    a64_emit(b, 0x4e183c0au | ((qb & 31u) << 5)); // UMOV x10, v_qb.d[1]
+                    a64_mul(b, 1, 12, 9, 10);
+                    a64_fmov_to_fp(b, 1, qd, 11);
+                    a64_vins_d1_gpr(b, qd, 12);
+                }
+                vpush_qreg(&fc, qd);
+            } else if ((sub >= 0x87u && sub <= 0x8au) || (sub >= 0xa7u && sub <= 0xaau) ||
+                       (sub >= 0xc7u && sub <= 0xcau)) {
+                // i16x8/i32x4/i64x2.extend_{low,high}_{s,u} -> SXTL/SXTL2/UXTL/UXTL2 directly in Q-regs
+                unsigned qa = vpop_q(&fc, 0);
+                unsigned qd = valloc_qreg(&fc);
+                uint32_t base_op = (sub <= 0x8au) ? 0x0f08a400u : (sub <= 0xaau) ? 0x0f10a400u : 0x0f20a400u;
+                uint32_t k = (sub <= 0x8au) ? (sub - 0x87u) : (sub <= 0xaau) ? (sub - 0xa7u) : (sub - 0xc7u);
+                uint32_t qbit = (k & 1u) ? 0x40000000u : 0u;
+                uint32_t ubit = (k & 2u) ? 0x20000000u : 0u;
+                a64_emit(b, base_op | qbit | ubit | ((qa & 31u) << 5) | (qd & 31u));
+                vpush_qreg(&fc, qd);
+                if (sub == 0xc7u || sub == 0xc8u) fc.vstk[fc.vlen - 1].flags = VF_SXTW;
+            } else if (sub >= 0xdcu && sub <= 0xdfu) {
+                // i64x2.extmul_{low,high}_i32x4_{s,u} -> SMULL/SMULL2/UMULL/UMULL2 directly in Q-regs
+                unsigned qb = vpop_q(&fc, 1);
+                unsigned qa = vpop_q(&fc, 0);
+                unsigned qd = valloc_qreg(&fc);
+                uint32_t k = sub - 0xdcu;
+                uint32_t qbit = (k & 1u) ? 0x40000000u : 0u;
+                uint32_t ubit = (k & 2u) ? 0x20000000u : 0u;
+                a64_emit(b, 0x0ea0c000u | qbit | ubit | ((qb & 31u) << 16) | ((qa & 31u) << 5) | (qd & 31u));
+                vpush_qreg(&fc, qd);
             } else if (sub == 0xfau) { // f32x4.convert_i32x4_s
                 emit_v128_pop(&fc, 0);
                 a64_vscvtf(b, 0, 0, 0);
