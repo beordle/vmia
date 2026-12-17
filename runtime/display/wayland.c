@@ -122,6 +122,7 @@ enum {
     GLOBAL_POINTER_CONSTRAINTS = 11,
     GLOBAL_RELATIVE_POINTER = 12,
     GLOBAL_DMABUF = 13,
+    GLOBAL_DRM    = 14,
 };
 
 #ifdef OBJ_REGION
@@ -166,6 +167,8 @@ typedef enum {
     OBJ_RELATIVE_POINTER,
     OBJ_DMABUF,
     OBJ_DMABUF_PARAMS,
+    OBJ_DMABUF_FEEDBACK,
+    OBJ_WL_DRM,
 } WlObjKind;
 
 typedef struct WlClient WlClient;
@@ -742,7 +745,8 @@ static void send_registry_globals(WlClient *c, uint32_t reg_id) {
         {GLOBAL_TEXT_INPUT_V3, "zwp_text_input_manager_v3",     1},
         {GLOBAL_POINTER_CONSTRAINTS, "zwp_pointer_constraints_v1", 1},
         {GLOBAL_RELATIVE_POINTER, "zwp_relative_pointer_manager_v1", 1},
-        {GLOBAL_DMABUF,        "zwp_linux_dmabuf_v1",           3},
+        {GLOBAL_DMABUF,        "zwp_linux_dmabuf_v1",           4},
+        {GLOBAL_DRM,           "wl_drm",                        2},
     };
     for (size_t i = 0; i < sizeof(globals) / sizeof(globals[0]); ++i) {
         WlMsg m;
@@ -1196,6 +1200,15 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
                         client_send(c, &m); // modifier (LINEAR = 0)
                     }
                 }
+            } else if (!strcmp(iface, "wl_drm")) {
+                obj_add(c, new_id, OBJ_WL_DRM, ver, NULL);
+                WlMsg m;
+                msg_begin(&m, new_id, 0); msg_str(&m, "/dev/dri/renderD128"); client_send(c, &m); // device
+                msg_begin(&m, new_id, 1); msg_u32(&m, 0x34325241u); client_send(c, &m); // ARGB8888
+                msg_begin(&m, new_id, 1); msg_u32(&m, 0x34325841u); client_send(c, &m); // XRGB8888
+                if (ver >= 2) {
+                    msg_begin(&m, new_id, 3); msg_u32(&m, 1u); client_send(c, &m); // capabilities: PRIME
+                }
             } else if (name == GLOBAL_POINTER_CONSTRAINTS && ver == 1 &&
                        !strcmp(iface, "zwp_pointer_constraints_v1")) {
                 obj_add(c, new_id, OBJ_POINTER_CONSTRAINTS, 1, NULL);
@@ -1237,6 +1250,34 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
             if (rd_u32(&r, &pid) == 0) {
                 WlDmabufParams *p = calloc(1, sizeof(*p));
                 if (p && !obj_add(c, pid, OBJ_DMABUF_PARAMS, o->version, p)) free(p);
+            }
+        } else if (opcode == 2 || opcode == 3) { // get_default_feedback(new_id) / get_surface_feedback(new_id, surface)
+            uint32_t fid = 0, sid = 0;
+            if (rd_u32(&r, &fid) == 0 && (opcode == 2 || rd_u32(&r, &sid) == 0)) {
+                if (obj_add(c, fid, OBJ_DMABUF_FEEDBACK, o->version, NULL)) {
+                    uint64_t dev_id = (226ull << 8) | 128ull; // Linux dev_t for /dev/dri/renderD128
+                    WlMsg m;
+                    msg_begin(&m, fid, 2); // zwp_linux_dmabuf_feedback_v1.main_device
+                    msg_array(&m, &dev_id, sizeof(dev_id));
+                    client_send(c, &m);
+                    msg_begin(&m, fid, 0); // zwp_linux_dmabuf_feedback_v1.done
+                    client_send(c, &m);
+                }
+            }
+        }
+        break;
+
+    case OBJ_DMABUF_FEEDBACK:
+        if (opcode == 0) obj_remove(c, obj_id, 1);
+        break;
+
+    case OBJ_WL_DRM:
+        if (opcode == 0) { // authenticate(uint magic)
+            uint32_t magic;
+            if (rd_u32(&r, &magic) == 0) {
+                WlMsg m;
+                msg_begin(&m, obj_id, 2); // wl_drm.authenticated
+                client_send(c, &m);
             }
         }
         break;
@@ -2728,8 +2769,10 @@ static const WlObjIfaceSpec kWlObjIfaces[] = {
     {OBJ_POINTER_CONSTRAINT,   "zwp_pointer_constraint_v1",       1},
     {OBJ_RELATIVE_POINTER_MGR, "zwp_relative_pointer_manager_v1", 1},
     {OBJ_RELATIVE_POINTER,     "zwp_relative_pointer_v1",         1},
-    {OBJ_DMABUF,               "zwp_linux_dmabuf_v1",             3},
+    {OBJ_DMABUF,               "zwp_linux_dmabuf_v1",             4},
     {OBJ_DMABUF_PARAMS,        "zwp_linux_buffer_params_v1",      3},
+    {OBJ_DMABUF_FEEDBACK,      "zwp_linux_dmabuf_feedback_v1",    4},
+    {OBJ_WL_DRM,               "wl_drm",                          2},
 };
 
 static const WlObjIfaceSpec *wl_iface_by_kind(WlObjKind kind) {

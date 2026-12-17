@@ -286,7 +286,8 @@ typedef struct {
 
 struct VmiaImage {
     uint32_t id;
-    uint32_t width, height, format, usage;
+    uint32_t width, height, format, usage, tiling;
+    int gpu_dirty;
     VmiaMemory *bound_mem;
     uint64_t bound_offset;
     struct VmiaImage *next;
@@ -876,18 +877,93 @@ static void mark_buf_gpu_dirty(VmiaDevice *dev, uint32_t buf_id, uint64_t off, u
     }
 }
 
+static void mark_img_gpu_dirty(VmiaDevice *dev, uint32_t img_id) {
+    if (!dev || !img_id) return;
+    for (VmiaImage *img = dev->img_list; img; img = img->next) {
+        if (img->id == img_id) {
+            if (img->tiling == 1u) img->gpu_dirty = 1;
+            return;
+        }
+    }
+}
+
+static VkResult readback_linear_image_to_mem(VmiaDevice *dev, VmiaMemory *m, VmiaImage *img) {
+    if (!dev || !m || !img || !m->host_shadow || dev->inst->transport.lost) return VK_SUCCESS;
+    uint32_t bpp = vk_format_bpp(img->format);
+    uint32_t bpr = img->width * bpp;
+    uint64_t total = (uint64_t)bpr * (uint64_t)img->height;
+    if (total == 0 || img->bound_offset + total > m->size || total > 64ull * 1024ull * 1024ull) {
+        img->gpu_dirty = 0;
+        return VK_SUCCESS;
+    }
+    VkTransport *t = &dev->inst->transport;
+    uint32_t tmp_id = t->next_id++;
+    uint32_t usage = 0x3u; // TRANSFER_SRC | TRANSFER_DST
+    unsigned char *p = transport_begin(t, VK_OP_CREATE_BUFFER, 16);
+    if (!p) return VK_ERROR_DEVICE_LOST;
+    vk_memcpy(p + 0, &tmp_id, 4);
+    vk_memcpy(p + 4, &usage, 4);
+    vk_memcpy(p + 8, &total, 8);
+    p = transport_begin(t, VK_OP_COPY_IMAGE_TO_BUFFER, 32);
+    if (!p) return VK_ERROR_DEVICE_LOST;
+    uint32_t zero = 0;
+    vk_memcpy(p + 0, &img->id, 4);
+    vk_memcpy(p + 4, &tmp_id, 4);
+    vk_memcpy(p + 8, &zero, 4);
+    vk_memcpy(p + 12, &zero, 4);
+    vk_memcpy(p + 16, &img->width, 4);
+    vk_memcpy(p + 20, &img->height, 4);
+    vk_memcpy(p + 24, &bpr, 4);
+    vk_memcpy(p + 28, &zero, 4);
+    if (transport_submit(t, 0) < 0) return VK_ERROR_DEVICE_LOST;
+    {
+        struct { uint32_t handle, flags; } w = {t->reply_bo, 0};
+        sys_ioctl(t->fd, IOCTL_VIRTGPU_WAIT, &w);
+    }
+    uint64_t max_chunk = t->reply_size > 4 ? (t->reply_size - 4) : 0;
+    uint64_t rem = total, boff = 0, moff = img->bound_offset;
+    while (rem > 0 && max_chunk > 0) {
+        uint32_t ulen = (uint32_t)(rem > max_chunk ? max_chunk : rem);
+        p = transport_begin(t, VK_OP_READ_BUFFER, 16);
+        if (!p) break;
+        vk_memcpy(p + 0, &tmp_id, 4);
+        vk_memcpy(p + 4, &ulen, 4);
+        vk_memcpy(p + 8, &boff, 8);
+        if (transport_submit(t, 1) < 0) return VK_ERROR_DEVICE_LOST;
+        uint32_t got = 0;
+        vk_memcpy(&got, t->reply_map, 4);
+        if (got > 0 && got <= ulen) vk_memcpy(m->host_shadow + moff, t->reply_map + 4, got);
+        rem -= ulen;
+        boff += ulen;
+        moff += ulen;
+    }
+    p = transport_begin(t, VK_OP_DESTROY_BUFFER, 4);
+    if (p) {
+        vk_memcpy(p, &tmp_id, 4);
+        transport_submit(t, 0);
+    }
+    img->gpu_dirty = 0;
+    return VK_SUCCESS;
+}
+
 static VkResult sync_gpu_dirty_buffers(VmiaDevice *dev, VmiaMemory *only_mem) {
     if (!dev || !dev->inst || dev->inst->transport.lost) return VK_SUCCESS;
-    int any = 0;
+    int any_buf = 0, any_img = 0;
     for (VmiaBuffer *b = dev->buf_list; b; b = b->next) {
         if (!b->gpu_dirty || !b->bound_mem || !b->bound_mem->host_shadow) continue;
         if (only_mem ? (b->bound_mem != only_mem) : !b->bound_mem->is_mapped) continue;
-        any = 1;
+        any_buf = 1;
         break;
     }
-    if (!any) return VK_SUCCESS;
+    for (VmiaImage *img = dev->img_list; img; img = img->next) {
+        if (img->tiling != 1u || !img->gpu_dirty || !img->bound_mem || !img->bound_mem->host_shadow) continue;
+        if (only_mem ? (img->bound_mem != only_mem) : !img->bound_mem->is_mapped) continue;
+        any_img = 1;
+        break;
+    }
+    if (!any_buf && !any_img) return VK_SUCCESS;
     VkTransport *t = &dev->inst->transport;
-    {
+    if (any_buf) {
         struct { uint32_t handle, flags; } w = {t->reply_bo, 0};
         sys_ioctl(t->fd, IOCTL_VIRTGPU_WAIT, &w);
     }
@@ -920,6 +996,13 @@ static VkResult sync_gpu_dirty_buffers(VmiaDevice *dev, VmiaMemory *only_mem) {
         }
         if (hi > lo) rehash_buffer_range(b, m, lo, hi - lo);
         b->gpu_dirty = 0;
+    }
+    for (VmiaImage *img = dev->img_list; img; img = img->next) {
+        VmiaMemory *m = img->bound_mem;
+        if (img->tiling != 1u || !img->gpu_dirty || !m || !m->host_shadow || img->bound_offset >= m->size) continue;
+        if (only_mem ? (m != only_mem) : !m->is_mapped) continue;
+        VkResult r = readback_linear_image_to_mem(dev, m, img);
+        if (r != VK_SUCCESS) return r;
     }
     return VK_SUCCESS;
 }
@@ -963,6 +1046,12 @@ static VkResult vkMapMemory_impl(VmiaDevice *dev, VkHandle64 mh, VkDeviceSize of
         }
         rehash_buffer_range(b, m, lo - b_start, hi - lo);
         b->gpu_dirty = 0;
+    }
+    for (VmiaImage *img = dev->img_list; img; img = img->next) {
+        if (img->tiling == 1u && img->gpu_dirty && img->bound_mem == m) {
+            VkResult r = readback_linear_image_to_mem(dev, m, img);
+            if (r != VK_SUCCESS) return r;
+        }
     }
     m->is_mapped = 1;
     *out = m->host_shadow + off;
@@ -1650,6 +1739,8 @@ static VkResult vkQueueSubmit_impl(VmiaQueue *q, uint32_t count, const void *sub
                     unsigned char *p = transport_begin(t, VK_OP_BEGIN_RENDER_PASS, sizeof(VkWireRenderPassBegin));
                     if (!p) return VK_ERROR_DEVICE_LOST;
                     vk_memcpy(p, &op->rp, sizeof(VkWireRenderPassBegin));
+                    mark_img_gpu_dirty(q->dev, op->rp.color_img_id);
+                    for (uint32_t mi = 0; mi < 3u; ++mi) mark_img_gpu_dirty(q->dev, op->rp.extra_color_img_ids[mi]);
                 } else if (op->kind == 4) {
                     if (!transport_begin(t, VK_OP_END_RENDER_PASS, 0)) return VK_ERROR_DEVICE_LOST;
                 } else if (op->kind == 5) {
@@ -1802,6 +1893,7 @@ static VkResult vkQueueSubmit_impl(VmiaQueue *q, uint32_t count, const void *sub
                     vk_memcpy(p + 4, &op->dst_id, 4);
                     vk_memcpy(p + 8, op->blit_rect, 32);
                     vk_memcpy(p + 40, &op->gx, 4); // filter
+                    mark_img_gpu_dirty(q->dev, op->dst_id);
                 } else if (op->kind == 12) {
                     unsigned char *p = transport_begin(t, VK_OP_RESOLVE_IMAGE, 16);
                     if (!p) return VK_ERROR_DEVICE_LOST;
@@ -1809,6 +1901,7 @@ static VkResult vkQueueSubmit_impl(VmiaQueue *q, uint32_t count, const void *sub
                     vk_memcpy(p + 4, &op->dst_id, 4);
                     vk_memcpy(p + 8, &op->gx, 4); // width
                     vk_memcpy(p + 12, &op->gy, 4); // height
+                    mark_img_gpu_dirty(q->dev, op->dst_id);
                 } else if (op->kind == 13) {
                     unsigned char *p = transport_begin(t, VK_OP_COPY_IMAGE_TO_BUFFER, 32);
                     if (!p) return VK_ERROR_DEVICE_LOST;
@@ -1822,6 +1915,8 @@ static VkResult vkQueueSubmit_impl(VmiaQueue *q, uint32_t count, const void *sub
                     vk_memcpy(p + 20, &op->gy, 4); // height
                     vk_memcpy(p + 24, &op->gz, 4); // bytes_per_row
                     vk_memcpy(p + 28, &doff, 4);   // dst_off
+                    uint64_t row_b = op->gz ? (uint64_t)op->gz : ((uint64_t)op->gx * 16ull);
+                    mark_buf_gpu_dirty(q->dev, op->dst_id, op->dst_off, row_b * (uint64_t)op->gy);
                 } else if (op->kind == 14) {
                     VkWireBinding push_wb;
                     int has_push = vk_upload_push_ubo(q->dev, t, op, &push_wb);
@@ -1936,7 +2031,11 @@ static VkResult vkResetFences_impl(VmiaDevice *d, uint32_t c, const VkHandle64 *
     return VK_SUCCESS;
 }
 static VkResult vkGetFenceStatus_impl(VmiaDevice *d, VkHandle64 fence_h) {
-    (void)d; (void)fence_h;
+    (void)fence_h;
+    if (d) {
+        VkResult sr = sync_gpu_dirty_buffers(d, NULL);
+        if (sr != VK_SUCCESS) return sr;
+    }
     return VK_SUCCESS;
 }
 static VkResult vkWaitSemaphores_impl(VmiaDevice *d, const void *wi, uint64_t to) {
@@ -2147,7 +2246,7 @@ static VkResult vkCreateImage_impl(VmiaDevice *d, const void *ci_raw, const void
     if (!d || !ci_raw || !out) return VK_ERROR_INITIALIZATION_FAILED;
     // VkImageCreateInfo: sType(0), pNext(4/8), flags(8/16), imageType(12/20), format(16/24), extent{w,h,d}, ...
     const unsigned char *ci = ci_raw;
-    uint32_t flags = 0, img_type = 1, fmt = 37, w = 1, h = 1, mip_levels = 1, array_layers = 1, samples = 1, usage = 0;
+    uint32_t flags = 0, img_type = 1, fmt = 37, w = 1, h = 1, mip_levels = 1, array_layers = 1, samples = 1, tiling = 0, usage = 0;
     size_t off_fmt = sizeof(void *) == 4 ? 16 : 24;
     vk_memcpy(&flags, ci + off_fmt - 8, 4);
     vk_memcpy(&img_type, ci + off_fmt - 4, 4);
@@ -2157,6 +2256,7 @@ static VkResult vkCreateImage_impl(VmiaDevice *d, const void *ci_raw, const void
     vk_memcpy(&mip_levels, ci + off_fmt + 16, 4);
     vk_memcpy(&array_layers, ci + off_fmt + 20, 4);
     vk_memcpy(&samples, ci + off_fmt + 24, 4);
+    vk_memcpy(&tiling, ci + off_fmt + 28, 4);
     vk_memcpy(&usage, ci + off_fmt + 32, 4);
     // The word sent to webgpu_vk.mjs's createImage: bits 0-11 the core usage bits, 12-19 the
     // array layers - 1, 20-23 the mip levels - 1, 26 cube compatible, 27 one-dimensional,
@@ -2185,6 +2285,7 @@ static VkResult vkCreateImage_impl(VmiaDevice *d, const void *ci_raw, const void
     img->height = h ? h : 1;
     img->format = fmt;
     img->usage = usage;
+    img->tiling = tiling;
     unsigned char *p = transport_begin(&d->inst->transport, VK_OP_CREATE_IMAGE, 20);
     if (!p) { vk_free(img); return VK_ERROR_DEVICE_LOST; }
     vk_memcpy(p + 0, &img->id, 4);

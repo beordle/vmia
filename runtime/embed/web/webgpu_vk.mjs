@@ -892,6 +892,7 @@ export class WebGPUVk {
     );
     this.#device.queue.submit([enc.finish()]);
     const off = dstOff >>> 0;
+    buf.gpuWritten = true;
     if (typeof stage.mapAsync === 'function') {
       this.#pendingReads++;
       stage.mapAsync(globalThis.GPUMapMode ? GPUMapMode.READ : 1).then(() => {
