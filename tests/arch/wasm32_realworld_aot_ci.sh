@@ -37,6 +37,9 @@ void *memmove(void *d, const void *s, size_t n);
 void *memset(void *d, int c, size_t n);
 int memcmp(const void *a, const void *b, size_t n);
 size_t strlen(const char *s);
+#define memcpy(d, s, n) __builtin_memcpy((d), (s), (n))
+#define memmove(d, s, n) __builtin_memmove((d), (s), (n))
+#define memset(d, c, n) __builtin_memset((d), (c), (n))
 EOF
 cat >"$out/inc/stdlib.h" <<'EOF'
 #pragma once
@@ -88,9 +91,12 @@ void *calloc(size_t nm, size_t sz) {
     return p;
 }
 void free(void *p) { (void)p; }
-void *memcpy(void *d, const void *s, size_t n) { return __builtin_memcpy(d, s, n); }
-void *memmove(void *d, const void *s, size_t n) { return __builtin_memmove(d, s, n); }
-void *memset(void *d, int c, size_t n) { return __builtin_memset(d, c, n); }
+#undef memcpy
+#undef memmove
+#undef memset
+void *memcpy(void *d, const void *s, size_t n) { uint8_t *a = d; const uint8_t *b = s; for (size_t i = 0; i < n; ++i) a[i] = b[i]; return d; }
+void *memmove(void *d, const void *s, size_t n) { uint8_t *a = d; const uint8_t *b = s; if (a < b) for (size_t i = 0; i < n; ++i) a[i] = b[i]; else for (size_t i = n; i--;) a[i] = b[i]; return d; }
+void *memset(void *d, int c, size_t n) { uint8_t *a = d; for (size_t i = 0; i < n; ++i) a[i] = (uint8_t)c; return d; }
 int memcmp(const void *a, const void *b, size_t n) {
     const uint8_t *x = a, *y = b;
     for (size_t i = 0; i < n; ++i) if (x[i] != y[i]) return (int)x[i] - (int)y[i];
