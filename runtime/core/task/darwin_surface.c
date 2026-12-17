@@ -1,4 +1,5 @@
 #include "core/task/darwin_surface.h"
+#include "core/task/darwin_windowserver.h"
 #include "core/linux_errno.h"
 #include "core/host_memory.h"
 #include "core/instance/instance.h"
@@ -549,7 +550,15 @@ uint32_t kernel_darwin_surface_trap(KernelTask *task, uint32_t connection,
     uint32_t seed = locking && !read_only ? atomic_fetch_add(shared_seed, 1) + 1 : atomic_load(shared_seed);
     if (guest_copy_out(memory, args[4], &seed, sizeof(seed))) return DARWIN_IO_RETURN_BAD_ARGUMENT;
     if (locking) ++*locks;
-    else --*locks;
+    else {
+        --*locks;
+        if (!read_only && *locks == 0) {
+            kernel_darwin_windowserver_present(
+                memory, id, surface->layout.width, surface->layout.height,
+                surface->layout.bytes_per_row, surface->layout.pixel_format,
+                surface->mapping + memory->page_size, surface->layout.size);
+        }
+    }
     return 0;
 }
 

@@ -12,6 +12,8 @@
 #include "core/task/task.h"
 
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 enum {
@@ -69,6 +71,93 @@ static uint32_t ws_alloc_shmem_port(KernelTask *task, uint64_t size) {
 static void put_ndr(unsigned char dst[8]) {
     static const unsigned char kNdr[8] = {0, 0, 0, 0, 1, 0, 0, 0};
     memcpy(dst, kNdr, 8);
+}
+
+static size_t ws_build_virtual_display_blob(unsigned char *out, size_t cap,
+                                            uint32_t width, uint32_t height) {
+    // Minimal SkyLight CGSDisplayState blob: 1 online/active/main virtual display
+    // (0x100 header + 1 x 132-byte mode entry + 67-byte display footer = 455 bytes).
+    enum { BLOB_SIZE = 0x100 + 132 + 67 };
+    if (cap < BLOB_SIZE) return 0;
+    memset(out, 0, BLOB_SIZE);
+
+    uint32_t u32;
+    double f64;
+    float f32;
+    // Global header (0x00..0x37)
+    u32 = WS_VIRTUAL_DISPLAY_GEN; memcpy(out + 0x04, &u32, 4);
+    u32 = 0x14; memcpy(out + 0x0c, &u32, 4);
+    u32 = 0x08; memcpy(out + 0x10, &u32, 4);
+    u32 = 1;    memcpy(out + 0x14, &u32, 4); // active_display_count = 1
+    u32 = 1;    memcpy(out + 0x20, &u32, 4); // total_display_count = 1
+    u32 = 6;    memcpy(out + 0x24, &u32, 4);
+    u32 = 1;    memcpy(out + 0x28, &u32, 4); // main_display_id = 1
+
+    // Display 0 record (0x38..0xff)
+    u32 = 1;      memcpy(out + 0x38, &u32, 4); // display_id = 1
+    u32 = 0x14;   memcpy(out + 0x44, &u32, 4);
+    u32 = 0x0610; memcpy(out + 0x54, &u32, 4); // vendor (Apple)
+    u32 = 0xa04e; memcpy(out + 0x58, &u32, 4); // model
+    static const unsigned char kUuid[16] = {
+        0x56, 0x4d, 0x49, 0x41, 0x00, 0x01, 0x40, 0x00,
+        0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+    };
+    memcpy(out + 0x5c, kUuid, 16);
+
+    // Bounds, usable bounds, pixel bounds (0x70, 0x90, 0xb0)
+    f64 = (double)width;  memcpy(out + 0x80, &f64, 8);
+    f64 = (double)height; memcpy(out + 0x88, &f64, 8);
+    f64 = (double)width;  memcpy(out + 0xa0, &f64, 8);
+    f64 = (double)height; memcpy(out + 0xa8, &f64, 8);
+    f64 = (double)width;  memcpy(out + 0xc0, &f64, 8);
+    f64 = (double)height; memcpy(out + 0xc8, &f64, 8);
+    // Physical size in mm (0xd0)
+    f64 = 508.0; memcpy(out + 0xd0, &f64, 8);
+    f64 = 286.0; memcpy(out + 0xd8, &f64, 8);
+
+    // Status flags (online, active, main, builtin, etc.)
+    static const unsigned char kFlags[17] = {
+        0x01, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00,
+        0x01, 0x00, 0x01, 0x00, 0x00, 0x01, 0x01, 0x00, 0x01,
+    };
+    memcpy(out + 0xe0, kFlags, sizeof(kFlags));
+    u32 = 1; memcpy(out + 0xfc, &u32, 4); // mode_count = 1
+
+    // Mode 0 (0x100..0x183, 132 bytes)
+    unsigned char *m = out + 0x100;
+    u32 = 4;            memcpy(m + 0x00, &u32, 4);
+    u32 = 0;            memcpy(m + 0x04, &u32, 4); // mode_id = 0
+    u32 = 0;            memcpy(m + 0x08, &u32, 4);
+    u32 = 1;            memcpy(m + 0x0c, &u32, 4); // usable
+    u32 = 3;            memcpy(m + 0x10, &u32, 4);
+    f32 = 60.0f;        memcpy(m + 0x14, &f32, 4); // refresh = 60 Hz
+    u32 = width;        memcpy(m + 0x18, &u32, 4); // pixel width
+    u32 = height;       memcpy(m + 0x1c, &u32, 4); // pixel height
+    u32 = width;        memcpy(m + 0x20, &u32, 4); // point width
+    u32 = height;       memcpy(m + 0x24, &u32, 4); // point height
+    u32 = width * 4u;   memcpy(m + 0x28, &u32, 4); // bytes_per_row
+    f32 = 1.0f;         memcpy(m + 0x34, &f32, 4); // scale = 1.0
+    memcpy(m + 0x38, "--------RRRRRRRRGGGGGGGGBBBBBBBB", 32);
+    m[0x59] = 8;
+    m[0x5d] = 32;
+    m[0x61] = 8;
+    m[0x65] = 3;
+    m[0x6a] = 1;
+    m[0x6e] = 8;
+    m[0x72] = 1;
+    m[0x7e] = 1;
+    f32 = 60.0f;        memcpy(m + 0x7f, &f32, 4);
+
+    // 67-byte display footer (0x184..0x1c6)
+    unsigned char *f = out + 0x100 + 132;
+    u32 = 0;      memcpy(f + 0x00, &u32, 4); // current_mode_index = 0
+    u32 = 8;      memcpy(f + 0x04, &u32, 4);
+    u32 = 1;      memcpy(f + 0x08, &u32, 4);
+    f64 = 100.0;  memcpy(f + 0x18, &f64, 8);
+    f64 = 100.0;  memcpy(f + 0x28, &f64, 8);
+    f32 = 1.0f;   memcpy(f + 0x30, &f32, 4);
+    u32 = 0x21;   memcpy(f + 0x34, &u32, 4);
+    return BLOB_SIZE;
 }
 
 int darwin_windowserver_rpc(KernelTask *task, uint64_t send_address,
@@ -161,18 +250,8 @@ int darwin_windowserver_rpc(KernelTask *task, uint64_t send_address,
         uint64_t ool_addr = 0;
         uint32_t ool_size = 0;
         if (req_gen != WS_VIRTUAL_DISPLAY_GEN) {
-            // Minimal virtual display descriptor header (1 active display, 1920x1080).
-            uint32_t blob[16];
-            memset(blob, 0, sizeof(blob));
-            blob[0] = 0;
-            blob[1] = WS_VIRTUAL_DISPLAY_GEN;
-            blob[2] = 0;
-            blob[3] = 20;
-            blob[4] = 8;
-            blob[5] = 1; // 1 virtual display
-            blob[6] = 1920;
-            blob[7] = 1080;
-            ool_size = sizeof(blob);
+            unsigned char blob[512];
+            ool_size = (uint32_t)ws_build_virtual_display_blob(blob, sizeof(blob), 1920, 1080);
             uint64_t alloc_len = (ool_size + memory->page_size - 1) & ~(memory->page_size - 1);
             GuestSyscall map = {
                 .number = 222,
@@ -247,4 +326,65 @@ int darwin_carenderserver_rpc(KernelTask *task, uint64_t send_address,
     return guest_copy_out(memory, receive_address, reply, 44)
                ? DARWIN_KERN_INVALID_ADDRESS
                : DARWIN_KERN_SUCCESS;
+}
+
+static DarwinVirtualFrameSink ws_frame_sink = NULL;
+static void *ws_frame_sink_ctx = NULL;
+static char ws_frame_dump_path[512];
+
+void kernel_darwin_windowserver_set_sink(DarwinVirtualFrameSink sink, void *ctx) {
+    ws_frame_sink = sink;
+    ws_frame_sink_ctx = ctx;
+}
+
+void kernel_darwin_windowserver_set_dump_path(const char *path) {
+    if (!path || !*path) {
+        ws_frame_dump_path[0] = '\0';
+        return;
+    }
+    snprintf(ws_frame_dump_path, sizeof(ws_frame_dump_path), "%s", path);
+}
+
+void kernel_darwin_windowserver_present(const GuestMemory *memory, uint32_t surface_id,
+                                        uint32_t width, uint32_t height,
+                                        uint32_t bytes_per_row, uint32_t pixel_format,
+                                        uint64_t guest_pixels_va, size_t size) {
+    if (!ws_frame_sink && !ws_frame_dump_path[0]) return;
+    uint32_t row_bytes = bytes_per_row ? bytes_per_row : width * 4u;
+    if (!memory || !width || !height || !size || size > (64u << 20)) return;
+    unsigned char *buf = malloc(size);
+    if (!buf) return;
+    if (guest_copy_in(memory, guest_pixels_va, buf, size)) {
+        if (ws_frame_dump_path[0])
+            fprintf(stderr, "vmia: darwin-virtual-frame: guest_copy_in failed va=%#llx size=%zu\n",
+                    (unsigned long long)guest_pixels_va, size);
+        free(buf);
+        return;
+    }
+    if (ws_frame_sink)
+        ws_frame_sink(ws_frame_sink_ctx, surface_id, width, height, row_bytes, pixel_format, buf, size);
+    if (ws_frame_dump_path[0] && row_bytes >= width * 4u && (size_t)height * row_bytes <= size) {
+        FILE *fp = fopen(ws_frame_dump_path, "wb");
+        if (!fp) {
+            fprintf(stderr, "vmia: darwin-virtual-frame: cannot open %s\n", ws_frame_dump_path);
+        } else {
+            fprintf(fp, "P6\n%u %u\n255\n", width, height);
+            unsigned char *row = malloc((size_t)width * 3u);
+            if (row) {
+                for (uint32_t y = 0; y < height; ++y) {
+                    const unsigned char *src = buf + (size_t)y * row_bytes;
+                    for (uint32_t x = 0; x < width; ++x) {
+                        // BGRA ('BGRA' = 0x42475241) -> RGB
+                        row[x * 3 + 0] = src[x * 4 + 2];
+                        row[x * 3 + 1] = src[x * 4 + 1];
+                        row[x * 3 + 2] = src[x * 4 + 0];
+                    }
+                    (void)fwrite(row, 1, (size_t)width * 3u, fp);
+                }
+                free(row);
+            }
+            fclose(fp);
+        }
+    }
+    free(buf);
 }

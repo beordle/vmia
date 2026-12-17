@@ -21,4 +21,17 @@ int darwin_carenderserver_rpc(struct KernelTask *task, uint64_t send_address,
                               uint64_t receive_address, uint32_t local, uint32_t id,
                               uint32_t sent, uint32_t capacity);
 
+// Virtual display frame sink: receives unlocked/committed IOSurface pixel buffers
+// (e.g. routed to runtime/display/ or headless frame capture) without host OS headers.
+typedef void (*DarwinVirtualFrameSink)(void *ctx, uint32_t surface_id,
+                                       uint32_t width, uint32_t height,
+                                       uint32_t bytes_per_row, uint32_t pixel_format,
+                                       const void *pixels, size_t size);
+void kernel_darwin_windowserver_set_sink(DarwinVirtualFrameSink sink, void *ctx);
+void kernel_darwin_windowserver_set_dump_path(const char *path);
+void kernel_darwin_windowserver_present(const GuestMemory *memory, uint32_t surface_id,
+                                        uint32_t width, uint32_t height,
+                                        uint32_t bytes_per_row, uint32_t pixel_format,
+                                        uint64_t guest_pixels_va, size_t size);
+
 #endif

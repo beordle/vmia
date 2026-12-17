@@ -10,6 +10,7 @@
 #include "core/syscall_fast.h"
 #include "core/task/image.h"
 #include "core/task/darwin_cfprefsd.h"
+#include "core/task/darwin_windowserver.h"
 #include "core/task/darwin_workqueue.h"
 #include "core/task/clock.h"
 #include "host/posix/errno_map.h"
@@ -83,6 +84,7 @@ const DebugOptionInfo fixed_native_debug_options[] = {
      "write Darwin crash and inspection reports in DIR (default /tmp/vmia-diag), and failed host RPCs to DIR/rpc-errors.log"},
     {"darwin-mig-record", NULL, "record inline host graphics Mach requests and replies on stderr (may contain app data)"},
     {"darwin-portable", NULL, "run Darwin guests via core/ portable host callbacks and synthesized commpage (no macOS host bridge)"},
+    {"darwin-virtual-frame", "PATH", "dump unlocked virtual IOSurface frames to PATH (binary PPM)"},
     {"darwin-service-trace", NULL, "trace external Darwin Mach service lookups and RPCs"},
     {"shadow-share", "auto|dual|jit|off",
      "how the instance's engines share their translations: auto (the default) tries dual and falls back to jit"},
@@ -3671,6 +3673,8 @@ static int start_engine(DarwinGuestSpace *space, int diagnostic_fd, int trace) {
     engine.diagnostic_fd = diagnostic_fd;
     engine.trace = trace || engine.trace;
     engine.seccomp_trace = debug_option("seccomp-trace") != NULL;
+    if (debug_option("darwin-virtual-frame"))
+        kernel_darwin_windowserver_set_dump_path(debug_option("darwin-virtual-frame"));
     self->threads = 1;
     engine.watch_enabled = !debug_option("shadow-unchecked");
     shadow_host.watch = engine.watch_enabled;
