@@ -127,4 +127,4 @@ step="restore-live"
 "$vmia" restore --root "$out/root" "$out/live.snap" >"$out/live_resumed.out" 2>"$out/live_resumed.err"
 [ "$(tail -n 1 "$out/live_resumed.out")" = "$final_line" ]
 
-printf 'WASM32_CLI_PARITY_OK (%s)\n' "$final_line"
+printf 'WASM32_CLI_PARITY_OK\n'
