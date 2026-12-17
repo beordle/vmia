@@ -25,6 +25,7 @@ const DebugOptionInfo snapshot_session_debug_options[] = {
     {"snapshot-profile", NULL, "report the size and time of the first peers' images of a multi-process snapshot"},
     {"snapshot-hold", NULL, "at a snapshot, before the first process freezes, say so on stderr and wait (10 s at most) for another process (tests)"},
     {"snapshot-exit-hold", NULL, "a process that ends (Linux worker): once its first thread is gone, say so on stderr and wait (10 s at most) until a snapshot has listed it (tests)"},
+    {"snapshot-hold-ends", NULL, "the thread that takes in the ends of a worker's children on its own (Linux worker: the reaper) waits while a snapshot is under way, as macOS's relay does (tests)"},
     {NULL, NULL, NULL},
 };
 
@@ -80,6 +81,30 @@ static KernelPidEnding member_ending(Instance *inst, int32_t pid) {
     // A record with no host process yet is a fork child its parent has not finished: it lives.
     if (ending == KERNEL_PID_LIVE && rec.host > 0 && host_pid_gone((pid_t)rec.host)) ending = KERNEL_PID_ENDING;
     return ending;
+}
+
+// While a member that is a child of `parent` has neither frozen nor settled, takes in the ends of
+// `parent`'s children that the host knows and the table does not yet (kernel_ptable_collect), in
+// the worker of `parent`: the one that takes them in (refactor/11-snapshot.md, "正在退出的成员等它
+// 成为僵尸"). The leader waits for a member that ends to become a zombie, and macOS's workers take a
+// child's end in on their relay, which the freeze holds back in every member (quiesce_relays):
+// without this such a member stays ending, IDLE, ENDING or FREEZING as the end caught it, until the
+// leader's deadline ("timed out waiting for peer processes to freeze ... st=5"). Not only a member
+// already seen ending: whether its host process is gone is the host's to tell first.
+static void collect_member_ends(Instance *inst, KernelSnapshotCoord *coord, int32_t parent) {
+    if (!inst->processes) return;
+    unsigned count = coord->member_count;
+    if (count > SNAPSHOT_SESSION_LIMIT) count = SNAPSHOT_SESSION_LIMIT;
+    for (unsigned i = 1; i < count; ++i) {
+        uint32_t st = atomic_load_explicit(&coord->members[i].status, memory_order_acquire);
+        if (st != SNAPSHOT_MEMBER_IDLE && st != SNAPSHOT_MEMBER_ENDING && st != SNAPSHOT_MEMBER_FREEZING) continue;
+        KernelPidRecord rec = {0};
+        if (kernel_ptable_get(inst->processes, coord->members[i].pid, &rec) || rec.parent != parent ||
+            rec.state == KERNEL_PID_ZOMBIE)
+            continue;
+        kernel_ptable_collect(inst->processes);
+        return;
+    }
 }
 
 static int read_fd_into_buf(int fd, uint64_t size, SnapshotBuffer *out_buf) {
@@ -148,6 +173,12 @@ void posix_snapshot_debug_exit_hold(Instance *inst, int32_t pid) {
     }
     kernel_wake_unwatch(inst->wake, &watch);
     kernel_blocker_destroy(&blocker);
+}
+
+void posix_snapshot_debug_hold_ends(Instance *inst) {
+    KernelSnapshotCoord *coord = inst ? inst->snapshot_coord : NULL;
+    if (!coord || !debug_option("snapshot-hold-ends")) return;
+    while (atomic_load_explicit(&coord->state, memory_order_acquire) != SNAPSHOT_COORD_IDLE) posix_snapshot_sleep_1ms();
 }
 
 void posix_snapshot_debug_hold(Instance *inst, int32_t leader_pid) {
@@ -275,6 +306,8 @@ int posix_snapshot_leader_prepare(Instance *inst, int same_cpu, const uint32_t *
                      frozen_n, count > 0 ? count - 1 : 0, stuck);
             break;
         }
+        // A child of the leader that ended becomes a zombie once the leader takes its end in.
+        collect_member_ends(inst, coord, coord->members[0].pid);
         coord_wait_exits(inst, &watch, exits_watch, &blocker, deadline);
     }
 
@@ -460,9 +493,11 @@ static void peer_participate(KernelProcess *proc, Instance *inst, KernelSnapshot
     atomic_store_explicit(&me->status, SNAPSHOT_MEMBER_FROZEN, memory_order_release);
     coord_ring(inst);
 
-    // Wait for leader to advance to CAPTURING or ABORT.
+    // Wait for leader to advance to CAPTURING or ABORT. A member that is a child of this process and
+    // ended meanwhile becomes a zombie once this worker takes its end in.
     uint32_t st = atomic_load_explicit(&coord->state, memory_order_acquire);
     while (st == SNAPSHOT_COORD_FREEZING) {
+        collect_member_ends(inst, coord, proc->pid);
         coord_wait_step(inst, watch, blocker, -1);
         st = atomic_load_explicit(&coord->state, memory_order_acquire);
     }
