@@ -7,6 +7,7 @@
 #include "core/fd/sys_file.h"
 #include "core/instance/run_spec.h"
 #include "core/linux_errno.h"
+#include "darwin_virtual_display.h"
 #include "display_headless.h"
 #include "display_win32.h"
 #include "wayland_kernel.h"
@@ -65,8 +66,10 @@ static DWORD WINAPI win32_gui_pump(LPVOID arg) {
         return 1;
     }
 
-    HostDisplayCallbacks cb;
-    wayland_compositor_callbacks(wayland_kernel_compositor(g->wk), &cb);
+    HostDisplayCallbacks wl_cb, cb;
+    wayland_compositor_callbacks(wayland_kernel_compositor(g->wk), &wl_cb);
+    darwin_virtual_display_attach(&hal);
+    darwin_virtual_display_wrap_callbacks(&wl_cb, &cb);
     if (g->headless) headless_display_set_callbacks(g->headless, &cb);
     if (g->w32) win32_display_set_callbacks(g->w32, &cb);
 
@@ -141,6 +144,7 @@ Win32Gui *win32_gui_start(const char *mode, struct Instance *instance, struct Ke
 
 void win32_gui_stop(Win32Gui *g) {
     if (!g) return;
+    darwin_virtual_display_detach();
     atomic_store(&g->stop, 1);
     if (g->thread) {
         WaitForSingleObject(g->thread, INFINITE);

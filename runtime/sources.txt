@@ -220,6 +220,7 @@ core/net/dns_cache.c
 core/instance/instance_local.c
 core/instance/broker.c
 core/instance/broker_role.c
+core/task/darwin_virtual_fb.c
 
 # The guest ABI's architecture-independent part (abi/), the same layer as core/: every target with
 # core has it.
@@ -1184,6 +1185,7 @@ worker/wasm_aarch64.c
 # The Wayland compositor on the instance's own AF_UNIX sockets (refactor/40-display.md), for a host
 # whose guests' sockets are core's: vmia.wasm.
 [display-kernel]
+display/darwin_virtual_display.c
 display/wayland.c
 display/wayland_kernel.c
 

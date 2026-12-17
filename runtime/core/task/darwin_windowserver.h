@@ -36,4 +36,34 @@ void kernel_darwin_windowserver_present(const GuestMemory *memory, uint32_t surf
                                         uint32_t bytes_per_row, uint32_t pixel_format,
                                         uint64_t guest_pixels_va, size_t size);
 
+// Virtual WindowServer input event queue (fed by runtime/display/ HostDisplayCallbacks).
+typedef enum {
+    DARWIN_VEV_NONE = 0,
+    DARWIN_VEV_MOUSE_MOVE = 1,
+    DARWIN_VEV_MOUSE_DOWN = 2,
+    DARWIN_VEV_MOUSE_UP = 3,
+    DARWIN_VEV_SCROLL = 4,
+    DARWIN_VEV_KEY_DOWN = 5,
+    DARWIN_VEV_KEY_UP = 6,
+    DARWIN_VEV_FOCUS = 7,
+    DARWIN_VEV_WINDOW_CLOSE = 8,
+} DarwinVirtualEventKind;
+
+typedef struct {
+    DarwinVirtualEventKind kind;
+    uint32_t win_id;
+    double x;
+    double y;
+    uint32_t button;      // 0=left, 1=right, 2=middle
+    uint32_t keycode;     // macOS Carbon virtual keycode (kVK_*)
+    uint32_t modifiers;   // DISPLAY_MOD_* bitmask
+    uint32_t time_ms;
+    int32_t focused;
+} DarwinVirtualEvent;
+
+void kernel_darwin_windowserver_push_event(const DarwinVirtualEvent *event);
+int kernel_darwin_windowserver_pop_event(DarwinVirtualEvent *out);
+size_t kernel_darwin_windowserver_event_count(void);
+void kernel_darwin_windowserver_clear_events(void);
+
 #endif
