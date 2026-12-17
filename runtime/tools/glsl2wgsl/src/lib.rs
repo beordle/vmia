@@ -1703,6 +1703,75 @@ fn collect_atomic_minmax_signedness(spv_bytes: &[u8]) -> (Vec<bool>, Vec<bool>) 
     (min_signed, max_signed)
 }
 
+/// Lower SPIR-V Cube storage images (`OpTypeImage` with `Dim=Cube(3), Sampled=2`) to
+/// `2DArray` (`Dim=2D(1), Arrayed=1`) before Naga parsing, because WebGPU WGSL has no
+/// `texture_storage_cube`. Returns the patched SPIR-V plus the `(set, binding)` pairs
+/// of converted image variables so `imageSize(imageCube)` keeps returning `vec2` instead
+/// of being expanded to `vec3` by the 2D-array size pass.
+fn lower_cube_storage_to_2d_array(spv_bytes: &[u8]) -> (Option<Vec<u8>>, Vec<(u32, u32)>) {
+    let mut converted_bindings = Vec::new();
+    if spv_bytes.len() < 20 || (spv_bytes.len() & 3) != 0 {
+        return (None, converted_bindings);
+    }
+    let mut words: Vec<u32> = spv_bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    if words[0] != 0x0723_0203 {
+        return (None, converted_bindings);
+    }
+    let mut cube_img_tys: Vec<u32> = Vec::new();
+    let mut ptr_to_img: HashMap<u32, u32> = HashMap::new();
+    let mut var_to_ty: HashMap<u32, u32> = HashMap::new();
+    let mut var_set: HashMap<u32, u32> = HashMap::new();
+    let mut var_bind: HashMap<u32, u32> = HashMap::new();
+    let mut pc = 5usize;
+    while pc < words.len() {
+        let wc = (words[pc] >> 16) as usize;
+        let op = words[pc] & 0xffff;
+        if wc == 0 || pc + wc > words.len() {
+            return (None, converted_bindings);
+        }
+        // OpTypeImage(25): [hdr, id, sampled_ty, dim, depth, arrayed, ms, sampled, fmt]
+        if op == 25 && wc >= 9 && words[pc + 3] == 3 && words[pc + 7] == 2 {
+            words[pc + 3] = 1; // Dim = 2D
+            words[pc + 5] = 1; // Arrayed = 1
+            cube_img_tys.push(words[pc + 1]);
+        } else if op == 32 && wc >= 4 {
+            // OpTypePointer: [hdr, id, storage_class, pointee]
+            ptr_to_img.insert(words[pc + 1], words[pc + 3]);
+        } else if op == 59 && wc >= 4 {
+            // OpVariable: [hdr, ty_id, id, storage_class]
+            var_to_ty.insert(words[pc + 2], words[pc + 1]);
+        } else if op == 71 && wc >= 4 {
+            // OpDecorate: [hdr, target, dec, val]
+            if words[pc + 2] == 34 {
+                var_set.insert(words[pc + 1], words[pc + 3]);
+            } else if words[pc + 2] == 33 {
+                var_bind.insert(words[pc + 1], words[pc + 3]);
+            }
+        }
+        pc += wc;
+    }
+    if cube_img_tys.is_empty() {
+        return (None, converted_bindings);
+    }
+    for (vid, pty) in var_to_ty {
+        if let Some(&img_ty) = ptr_to_img.get(&pty) {
+            if cube_img_tys.contains(&img_ty) {
+                let s = var_set.get(&vid).copied().unwrap_or(0);
+                let b = var_bind.get(&vid).copied().unwrap_or(0);
+                converted_bindings.push((s, b));
+            }
+        }
+    }
+    let mut bytes = Vec::with_capacity(words.len() * 4);
+    for w in words {
+        bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    (Some(bytes), converted_bindings)
+}
+
 pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
     let vs_input_comps = extract_vs_input_components(spv_bytes);
     let step1 = split_combined_image_samplers(spv_bytes);
@@ -1716,8 +1785,10 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
     let after4 = step4.as_ref().map(|(b, _)| b.as_slice()).unwrap_or(after3);
     let step5 = lower_image_fetch_offset(after4);
     let after5 = step5.as_deref().unwrap_or(after4);
-    let step6 = ensure_array_image_coord_types(after5);
-    let parse_bytes = step6.as_deref().unwrap_or(after5);
+    let (step6, cube_storage_bindings) = lower_cube_storage_to_2d_array(after5);
+    let after6 = step6.as_deref().unwrap_or(after5);
+    let step7 = ensure_array_image_coord_types(after6);
+    let parse_bytes = step7.as_deref().unwrap_or(after6);
     let (mut min_signed_q, mut max_signed_q) = collect_atomic_minmax_signedness(parse_bytes);
     let opts = naga::front::spv::Options {
         adjust_coordinate_space: false,
@@ -2466,8 +2537,10 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
     fn lower_int_image_samples(
         func: &mut naga::Function,
         types: &naga::UniqueArena<naga::Type>,
+        constants: &naga::Arena<naga::Constant>,
         globals: &naga::Arena<naga::GlobalVariable>,
         vec3_u32_ty: Handle<naga::Type>,
+        cube_storage_bindings: &[(u32, u32)],
     ) {
         let mut targets = Vec::new();
         let mut arr_size_targets = Vec::new();
@@ -2487,15 +2560,49 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                 }
             } else if let naga::Expression::ImageQuery { image, query: naga::ImageQuery::Size { .. } } = expr {
                 if let naga::Expression::GlobalVariable(gv) = &func.expressions[*image] {
-                    if let TypeInner::Image { dim: naga::ImageDimension::D2, arrayed: true, .. } =
-                        types[globals[*gv].ty].inner
-                    {
-                        arr_size_targets.push(h);
+                    let is_cube_storage = globals[*gv]
+                        .binding
+                        .as_ref()
+                        .map_or(false, |rb| cube_storage_bindings.contains(&(rb.group, rb.binding)));
+                    if !is_cube_storage {
+                        if let TypeInner::Image { dim: naga::ImageDimension::D2, arrayed: true, .. } =
+                            types[globals[*gv].ty].inner
+                        {
+                            arr_size_targets.push(h);
+                        }
                     }
                 }
             }
         }
-        if targets.is_empty() && arr_size_targets.is_empty() {
+        let mut bit_cmp_targets = false;
+        for (_, expr) in func.expressions.iter() {
+            if let naga::Expression::Binary { left, right, .. } = expr {
+                let bm = |eh: naga::Handle<naga::Expression>| {
+                    matches!(
+                        func.expressions[eh],
+                        naga::Expression::Math {
+                            fun: naga::MathFunction::FirstTrailingBit
+                                | naga::MathFunction::FirstLeadingBit
+                                | naga::MathFunction::CountOneBits,
+                            ..
+                        }
+                    )
+                };
+                let si = |eh: naga::Handle<naga::Expression>| match func.expressions[eh] {
+                    naga::Expression::Literal(naga::Literal::I32(_))
+                    | naga::Expression::As { kind: naga::ScalarKind::Sint, .. } => true,
+                    naga::Expression::Constant(ch) => {
+                        types[constants[ch].ty].inner == naga::TypeInner::Scalar(naga::Scalar::I32)
+                    }
+                    _ => false,
+                };
+                if (bm(*left) && si(*right)) || (bm(*right) && si(*left)) {
+                    bit_cmp_targets = true;
+                    break;
+                }
+            }
+        }
+        if targets.is_empty() && arr_size_targets.is_empty() && !bit_cmp_targets {
             return;
         }
         let old_exprs = std::mem::take(&mut func.expressions);
@@ -2564,6 +2671,55 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                         naga::Span::UNDEFINED,
                     );
                     extra_emits.push((new_h, naga::Range::new_from_bounds(qsize, icoord)));
+                    map.push(new_h);
+                    continue;
+                }
+            }
+            if let naga::Expression::Binary { op, left, right } = old_e {
+                let is_bit_math = |eh: naga::Handle<naga::Expression>| -> bool {
+                    matches!(
+                        old_exprs[eh],
+                        naga::Expression::Math {
+                            fun: naga::MathFunction::FirstTrailingBit
+                                | naga::MathFunction::FirstLeadingBit
+                                | naga::MathFunction::CountOneBits,
+                            ..
+                        }
+                    )
+                };
+                let is_sint_like = |eh: naga::Handle<naga::Expression>| -> bool {
+                    match old_exprs[eh] {
+                        naga::Expression::Literal(naga::Literal::I32(_)) => true,
+                        naga::Expression::As { kind: naga::ScalarKind::Sint, .. } => true,
+                        naga::Expression::Constant(ch) => {
+                            types[constants[ch].ty].inner == naga::TypeInner::Scalar(naga::Scalar::I32)
+                        }
+                        _ => false,
+                    }
+                };
+                if (is_bit_math(left) && is_sint_like(right)) || (is_bit_math(right) && is_sint_like(left)) {
+                    let mut ml = r(&map, left);
+                    let mut mr = r(&map, right);
+                    let cast_h = if is_bit_math(left) && is_sint_like(right) {
+                        let c = new_exprs.append(
+                            naga::Expression::As { expr: ml, kind: naga::ScalarKind::Sint, convert: None },
+                            naga::Span::UNDEFINED,
+                        );
+                        ml = c;
+                        c
+                    } else {
+                        let c = new_exprs.append(
+                            naga::Expression::As { expr: mr, kind: naga::ScalarKind::Sint, convert: None },
+                            naga::Span::UNDEFINED,
+                        );
+                        mr = c;
+                        c
+                    };
+                    let new_h = new_exprs.append(
+                        naga::Expression::Binary { op, left: ml, right: mr },
+                        naga::Span::UNDEFINED,
+                    );
+                    extra_emits.push((new_h, naga::Range::new_from_bounds(cast_h, cast_h)));
                     map.push(new_h);
                     continue;
                 }
@@ -2791,12 +2947,12 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
     for (_, func) in module.functions.iter_mut() {
         sanitize_non_finite_exprs(func);
         lower_vec_logical_ops(func, &module.types, &module.global_variables);
-        lower_int_image_samples(func, &module.types, &module.global_variables, vec3_u32_ty);
+        lower_int_image_samples(func, &module.types, &module.constants, &module.global_variables, vec3_u32_ty, &cube_storage_bindings);
     }
     for ep in module.entry_points.iter_mut() {
         sanitize_non_finite_exprs(&mut ep.function);
         lower_vec_logical_ops(&mut ep.function, &module.types, &module.global_variables);
-        lower_int_image_samples(&mut ep.function, &module.types, &module.global_variables, vec3_u32_ty);
+        lower_int_image_samples(&mut ep.function, &module.types, &module.constants, &module.global_variables, vec3_u32_ty, &cube_storage_bindings);
     }
     // Fix two Naga 24 SPIR-V frontend atomic issues before Emit deduplication:
     // 1. OpAtomicCompareExchange appends AccessIndex(atomic_result, 0) BEFORE calling
@@ -3260,9 +3416,22 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
         for ep in module.entry_points.iter() {
             collect_written_gvs(&ep.function, &ep.function.body, &mut written_gvs);
         }
+        fn ty_has_atomic(types: &naga::UniqueArena<naga::Type>, th: naga::Handle<naga::Type>) -> bool {
+            match types[th].inner {
+                naga::TypeInner::Atomic(_) => true,
+                naga::TypeInner::Array { base, .. } => ty_has_atomic(types, base),
+                naga::TypeInner::Struct { ref members, .. } => {
+                    members.iter().any(|m| ty_has_atomic(types, m.ty))
+                }
+                _ => false,
+            }
+        }
         for (gv_h, gv) in module.global_variables.iter_mut() {
             if let AddressSpace::Storage { ref mut access } = gv.space {
-                if access.contains(naga::StorageAccess::STORE) && !written_gvs.contains(&gv_h) {
+                if access.contains(naga::StorageAccess::STORE)
+                    && !written_gvs.contains(&gv_h)
+                    && !ty_has_atomic(&module.types, gv.ty)
+                {
                     *access = naga::StorageAccess::LOAD;
                 }
             }
@@ -3686,5 +3855,43 @@ mod tests {
         let wgsl = res.wgsl.expect("wgsl");
         assert!(wgsl.contains("bitcast<i32>"), "expected signed bitcast CAS in:\n{}", wgsl);
         assert!(wgsl.contains("atomicCompareExchangeWeak"), "expected CAS loop in:\n{}", wgsl);
+    }
+
+    #[test]
+    fn test_lower_cube_storage_to_2d_array() {
+        // Minimal SPIR-V compute shader writing to imageCube (Dim=3, Sampled=2, Rgba8=4)
+        let mut w = vec![0x07230203u32, 0x00010300, 0, 30, 0];
+        push_op(&mut w, 17, &[1]); // OpCapability Shader
+        push_op(&mut w, 14, &[0, 1]); // OpMemoryModel Logical GLSL450
+        push_op(&mut w, 15, &[5, 4, u32::from_le_bytes(*b"main"), 0]); // OpEntryPoint GLCompute %4 "main"
+        push_op(&mut w, 16, &[4, 17, 1, 1, 1]); // OpExecutionMode %4 LocalSize 1 1 1
+        push_op(&mut w, 71, &[12, 34, 0]); // OpDecorate %12 DescriptorSet 0
+        push_op(&mut w, 71, &[12, 33, 0]); // OpDecorate %12 Binding 0
+        push_op(&mut w, 71, &[12, 25]); // OpDecorate %12 NonReadable
+        push_op(&mut w, 19, &[1]); // %1 = OpTypeVoid
+        push_op(&mut w, 33, &[2, 1]); // %2 = OpTypeFunction %1
+        push_op(&mut w, 22, &[5, 32]); // %5 = OpTypeFloat 32
+        push_op(&mut w, 23, &[6, 5, 4]); // %6 = OpTypeVector %5 4
+        push_op(&mut w, 21, &[7, 32, 1]); // %7 = OpTypeInt 32 1 (i32)
+        push_op(&mut w, 23, &[8, 7, 3]); // %8 = OpTypeVector %7 3 (ivec3)
+        push_op(&mut w, 25, &[10, 5, 3, 0, 0, 0, 2, 4]); // %10 = OpTypeImage %5 Cube(3) depth=0 arrayed=0 ms=0 sampled=2 Rgba8(4)
+        push_op(&mut w, 32, &[11, 0, 10]); // %11 = OpTypePointer UniformConstant %10
+        push_op(&mut w, 59, &[11, 12, 0]); // %12 = OpVariable %11 UniformConstant
+        push_op(&mut w, 43, &[7, 13, 0]); // %13 = OpConstant %7 0
+        push_op(&mut w, 44, &[8, 14, 13, 13, 13]); // %14 = OpConstantComposite %8 0 0 0
+        push_op(&mut w, 43, &[5, 15, 0x3f800000]); // %15 = OpConstant %5 1.0
+        push_op(&mut w, 44, &[6, 16, 15, 15, 15, 15]); // %16 = OpConstantComposite %6 1 1 1 1
+        push_op(&mut w, 54, &[1, 4, 0, 2]); // OpFunction
+        push_op(&mut w, 248, &[3]); // OpLabel
+        push_op(&mut w, 61, &[10, 17, 12]); // %17 = OpLoad %10 %12
+        push_op(&mut w, 99, &[17, 14, 16]); // OpImageWrite %17 %14 %16
+        push_op(&mut w, 253, &[]); // OpReturn
+        push_op(&mut w, 56, &[]); // OpFunctionEnd
+
+        let bytes: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let res = compile_spirv(&bytes);
+        assert!(res.ok, "expected ok, got error: {:?}", res.error);
+        let wgsl = res.wgsl.expect("wgsl");
+        assert!(wgsl.contains("texture_storage_2d_array"), "expected 2d_array in:\n{}", wgsl);
     }
 }

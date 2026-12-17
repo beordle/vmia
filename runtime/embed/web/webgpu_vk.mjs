@@ -329,6 +329,7 @@ function vkFormatToWebGPU(vkFmt) {
   case 51: return 'rgba8unorm';          // VK_FORMAT_A8B8G8R8_UNORM_PACK32
   case 57: return 'rgba8unorm-srgb';     // VK_FORMAT_A8B8G8R8_SRGB_PACK32
   case 64: return 'rgb10a2unorm';        // VK_FORMAT_A2B10G10R10_UNORM_PACK32
+  case 68: return 'rgb10a2uint';         // VK_FORMAT_A2B10G10R10_UINT_PACK32
   case 74: return 'r16uint';             // VK_FORMAT_R16_UINT
   case 75: return 'r16sint';             // VK_FORMAT_R16_SINT
   case 76: return 'r16float';            // VK_FORMAT_R16_SFLOAT
@@ -348,6 +349,7 @@ function vkFormatToWebGPU(vkFmt) {
   case 108: return 'rgba32sint';         // VK_FORMAT_R32G32B32A32_SINT
   case 109: return 'rgba32float';        // VK_FORMAT_R32G32B32A32_SFLOAT
   case 122: return 'rg11b10ufloat';      // VK_FORMAT_B10G11R11_UFLOAT_PACK32
+  case 123: return 'rgb9e5ufloat';       // VK_FORMAT_E5B9G9R9_UFLOAT_PACK32
   case 124: return 'depth16unorm';       // VK_FORMAT_D16_UNORM
   case 125: return 'depth24plus';        // VK_FORMAT_X8_D24_UNORM_PACK32
   case 126: return 'depth32float';       // VK_FORMAT_D32_SFLOAT
@@ -826,7 +828,7 @@ export class WebGPUVk {
       'rg32uint', 'rg32sint', 'rg32float',
       'rgba32uint', 'rgba32sint', 'rgba32float',
     ]);
-    const isNonRenderable = format.startsWith('bc') || format.endsWith('snorm');
+    const isNonRenderable = format.startsWith('bc') || format.endsWith('snorm') || format === 'rgb9e5ufloat';
     const canStorage = sampleCount === 1 && STORAGE_FORMATS.has(format);
     const storageBit = canStorage ? GPUTextureUsage.STORAGE_BINDING : 0;
     const usage = is1D || isNonRenderable
@@ -840,7 +842,7 @@ export class WebGPUVk {
              GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST | storageBit);
     const w = Math.max(1, width), h = is1D ? 1 : Math.max(1, height);
     const isCube = ((usageBits & (1 << 26)) !== 0) && !is1D && !is3D && sampleCount === 1;
-    const arrayLayers = is1D || sampleCount > 1 ? 1 : (isCube ? 6 : (((usageBits >>> 12) & 0xFF) + 1));
+    const arrayLayers = is1D || sampleCount > 1 ? 1 : Math.max(isCube ? 6 : 1, ((usageBits >>> 12) & 0xFF) + 1);
     const reqMips = ((usageBits >>> 20) & 0xF) + 1;
     const maxMips = is1D || sampleCount > 1 ? 1 : (Math.floor(Math.log2(Math.max(w, h, is3D ? arrayLayers : 1))) + 1);
     const mipLevelCount = Math.max(1, Math.min(reqMips, maxMips));
@@ -1221,7 +1223,97 @@ export class WebGPUVk {
           }
         }
       }
-      // 4. Swizzle GL_BGRA (VK_FORMAT_B8G8R8A8_UNORM = 44) vertex inputs from unorm8x4 -> .bgra
+      // 4. Reconcile VS inputs split across non-contiguous SPIR-V Components (e.g. attr.x + attr.w
+      // where glsl2wgsl reassigned the second Component to a synthetic location not in VertexState)
+      if (vsCode && desc.vertexBuffers && desc.vertexBuffers.length > 0) {
+        const vbLocs = new Set();
+        for (const vb of desc.vertexBuffers) {
+          if (vb && vb.attributes) for (const a of vb.attributes) vbLocs.add(a.shaderLocation);
+        }
+        const vsFnMatch = vsCode.match(/(@vertex\s+fn\s+\w+\s*\()([\s\S]*?)(\)\s*(?:->[\s\S]*?)?\{)/);
+        if (vsFnMatch && vsFnMatch[2].includes('_c')) {
+          const vParams = [];
+          {
+            let d = 0, st = 0;
+            const s = vsFnMatch[2];
+            for (let i = 0; i < s.length; ++i) {
+              const ch = s[i];
+              if (ch === '(' || ch === '<') d++;
+              else if (ch === ')' || ch === '>') d--;
+              else if (ch === ',' && d === 0) { vParams.push(s.slice(st, i).trim()); st = i + 1; }
+            }
+            if (s.slice(st).trim()) vParams.push(s.slice(st).trim());
+          }
+          const parsedV = vParams.map(raw => {
+            const m = raw.match(/@location\((\d+)\)[\s\S]*?\b(\w+)\s*:\s*([\w<>]+)/);
+            return m ? {raw, loc: Number(m[1]), pname: m[2], ptype: m[3]} : {raw};
+          });
+          const orphanComps = parsedV.filter(p => p.loc !== undefined && !vbLocs.has(p.loc) && /^(.+)_c([123])_$/.test(p.pname));
+          if (orphanComps.length > 0) {
+            const widenBases = new Map(); // baseName -> {scalar, loc}
+            for (const oc of orphanComps) {
+              const cm = oc.pname.match(/^(.+)_c([123])_$/);
+              const baseName = `${cm[1]}_`;
+              const baseP = parsedV.find(p => p.pname === baseName && vbLocs.has(p.loc));
+              if (baseP) widenBases.set(baseName, {scalar: elemType(baseP.ptype), loc: baseP.loc, origType: baseP.ptype});
+            }
+            if (widenBases.size > 0) {
+              const newVP = [];
+              const vLets = [];
+              for (const p of parsedV) {
+                if (p.pname && widenBases.has(p.pname)) {
+                  const info = widenBases.get(p.pname);
+                  newVP.push(`@location(${p.loc}) _vmia_v4_${p.pname}: vec4<${info.scalar}>`);
+                  const nc = compCount(info.origType);
+                  const swz = nc === 1 ? 'x' : nc === 2 ? 'xy' : nc === 3 ? 'xyz' : 'xyzw';
+                  vLets.push(`    let ${p.pname}: ${info.origType} = _vmia_v4_${p.pname}.${swz};`);
+                  continue;
+                }
+                const cm = p.pname && !vbLocs.has(p.loc) ? p.pname.match(/^(.+)_c([123])_$/) : null;
+                if (cm && widenBases.has(`${cm[1]}_`)) {
+                  const baseName = `${cm[1]}_`;
+                  const startC = Number(cm[2]);
+                  const nc = compCount(p.ptype);
+                  const swz = 'xyzw'.slice(startC, startC + nc);
+                  vLets.push(`    let ${p.pname}: ${p.ptype} = _vmia_v4_${baseName}.${swz};`);
+                  continue;
+                }
+                newVP.push(p.raw);
+              }
+              vsCode = vsCode.replace(vsFnMatch[0], `${vsFnMatch[1]}${newVP.join(', ')}${vsFnMatch[3]}\n${vLets.join('\n')}\n`);
+              vsMod = this.#device.createShaderModule({code: vsCode});
+            }
+          }
+        }
+      }
+      // 6. Unpack GL_INT_2_10_10_10_REV (VK_FORMAT_A2B10G10R10_SNORM_PACK32 = 65) from uint32 in VS
+      if (desc.snorm10VertLocs && desc.snorm10VertLocs.length > 0 && vsCode) {
+        const s10Set = new Set(desc.snorm10VertLocs);
+        const vsFnMatch = vsCode.match(/(@vertex\s+fn\s+\w+\s*\()([\s\S]*?)(\)\s*(?:->[\s\S]*?)?\{)/);
+        if (vsFnMatch) {
+          const lets = [];
+          const newP = vsFnMatch[2].replace(
+            /@location\((\d+)\)\s*(\w+)\s*:\s*(vec[234]<f32>|f32)/g,
+            (full, locStr, pname, ptype) => {
+              if (!s10Set.has(Number(locStr))) return full;
+              const raw = `_vmia_s10_${pname}`;
+              const swz = ptype === 'vec4<f32>' ? '' : ptype === 'vec3<f32>' ? '.xyz' : ptype === 'vec2<f32>' ? '.xy' : '.x';
+              lets.push(
+                `    let ${pname}: ${ptype} = max(vec4<f32>(f32(extractBits(i32(${raw}), 0u, 10u)) / 511.0, ` +
+                `f32(extractBits(i32(${raw}), 10u, 10u)) / 511.0, ` +
+                `f32(extractBits(i32(${raw}), 20u, 10u)) / 511.0, ` +
+                `f32(extractBits(i32(${raw}), 30u, 2u))), vec4<f32>(-1.0))${swz};`,
+              );
+              return `@location(${locStr}) ${raw}: u32`;
+            },
+          );
+          if (lets.length > 0) {
+            vsCode = vsCode.replace(vsFnMatch[0], `${vsFnMatch[1]}${newP}${vsFnMatch[3]}\n${lets.join('\n')}\n`);
+            vsMod = this.#device.createShaderModule({code: vsCode});
+          }
+        }
+      }
+      // 5. Swizzle GL_BGRA (VK_FORMAT_B8G8R8A8_UNORM = 44) vertex inputs from unorm8x4 -> .bgra
       if (desc.bgraVertLocs && desc.bgraVertLocs.length > 0 && vsCode) {
         const bgraSet = new Set(desc.bgraVertLocs);
         const vsFnMatch = vsCode.match(/(@vertex\s+fn\s+\w+\s*\()([\s\S]*?)(\)\s*(?:->[\s\S]*?)?\{)/);
@@ -1473,6 +1565,7 @@ export class WebGPUVk {
       id, pipeline, kind: 'graphics', usedBindings, texDims, depthTexBindings, cmpSampBindings,
       strictBindings: Boolean(vs.fromSpirv || fs.fromSpirv),
       isTriangleFan: (desc.topology ?? 3) === 5,
+      cullAll: (desc.cullMode === 3),
       isWireframe,
       isPointSprite,
       ptExpanded: Boolean(ptVsMod),
@@ -2202,8 +2295,10 @@ export class WebGPUVk {
     const filt = filter & 0xFF;
     const srcMip = Math.min((filter >>> 8) & 0xFF, Math.max(0, (src.mipLevelCount || 1) - 1));
     const dstMip = Math.min((filter >>> 16) & 0xFF, Math.max(0, (dst.mipLevelCount || 1) - 1));
-    const srcLayer = src.is3D ? 0 : Math.min((filter >>> 24) & 0xF, Math.max(0, (src.arrayLayers || 1) - 1));
-    const dstLayer = dst.is3D ? 0 : Math.min((filter >>> 28) & 0xF, Math.max(0, (dst.arrayLayers || 1) - 1));
+    const srcMaxZ = src.is3D ? Math.max(1, (src.arrayLayers || 1) >>> srcMip) : (src.arrayLayers || 1);
+    const dstMaxZ = dst.is3D ? Math.max(1, (dst.arrayLayers || 1) >>> dstMip) : (dst.arrayLayers || 1);
+    const srcLayer = Math.min((filter >>> 24) & 0xF, Math.max(0, srcMaxZ - 1));
+    const dstLayer = Math.min((filter >>> 28) & 0xF, Math.max(0, dstMaxZ - 1));
     const sw = Math.max(1, src.width >>> srcMip), sh = Math.max(1, src.height >>> srcMip);
     const dw = Math.max(1, dst.width >>> dstMip), dh = Math.max(1, dst.height >>> dstMip);
     this.endRenderPass();
@@ -2215,8 +2310,8 @@ export class WebGPUVk {
         (dx1 - dx0) === cw && (dy1 - dy0) === ch &&
         sx0 + cw <= sw && sy0 + ch <= sh && dx0 + cw <= dw && dy0 + ch <= dh &&
         typeof this.#activeEnc.copyTextureToTexture === 'function') {
-      const copyDepth = (src.is3D && dst.is3D)
-        ? Math.min(Math.max(1, (src.arrayLayers || 1) >>> srcMip), Math.max(1, (dst.arrayLayers || 1) >>> dstMip))
+      const copyDepth = (src.is3D && dst.is3D && srcLayer === 0 && dstLayer === 0)
+        ? Math.min(srcMaxZ, dstMaxZ)
         : 1;
       this.#activeEnc.copyTextureToTexture(
         {texture: src.texture, mipLevel: srcMip, origin: [sx0, sy0, srcLayer]},
@@ -2790,6 +2885,7 @@ export class WebGPUVk {
   draw(pipeId, vertexCount, instanceCount = 1, firstVertex = 0, firstInstance = 0, vertexBufIds = [], bindings = []) {
     const p = this.#pipelines.get(pipeId);
     if (!p || !this.#activePass) return -22;
+    if (p.cullAll) return 0;
     const pipeObj = this.#resolveGraphicsPipeline(p, null, bindings, vertexBufIds);
     if (this.#passPipeline !== pipeObj.pipeline) {
       this.#activePass.setPipeline(pipeObj.pipeline);
@@ -2872,6 +2968,7 @@ export class WebGPUVk {
     const p = this.#pipelines.get(pipeId);
     const ib = this.#buffers.get(indexBufId);
     if (!p || !ib || !this.#activePass) return -22;
+    if (p.cullAll) return 0;
     const pipeObj = this.#resolveGraphicsPipeline(p, indexFormat, bindings, vertexBufIds);
     if (this.#passPipeline !== pipeObj.pipeline) {
       this.#activePass.setPipeline(pipeObj.pipeline);
@@ -2969,6 +3066,7 @@ export class WebGPUVk {
     const p = this.#pipelines.get(pipeId);
     const indBuf = this.#buffers.get(indBufId);
     if (!p || !indBuf || !this.#activePass || !drawCount) return 0;
+    if (p.cullAll) return 0;
     const pipeObj = this.#resolveGraphicsPipeline(p, null, bindings, vertexBufIds);
     if (this.#passPipeline !== pipeObj.pipeline) {
       this.#activePass.setPipeline(pipeObj.pipeline);
@@ -3022,6 +3120,7 @@ export class WebGPUVk {
     const indBuf = this.#buffers.get(indBufId);
     const ib = this.#buffers.get(indexBufId);
     if (!p || !indBuf || !ib || !this.#activePass || !drawCount) return 0;
+    if (p.cullAll) return 0;
     const pipeObj = this.#resolveGraphicsPipeline(p, indexFormat, bindings, vertexBufIds);
     if (this.#passPipeline !== pipeObj.pipeline) {
       this.#activePass.setPipeline(pipeObj.pipeline);
@@ -3080,6 +3179,7 @@ export class WebGPUVk {
       compute: {module: sh.module, entryPoint},
     });
     const usedBindings = new Map();
+    const texDims = new Map();
     if (sh.wgsl) {
       for (const m of sh.wgsl.matchAll(/@group\((\d+)\)\s+@binding\((\d+)\)\s+var(?:<([^>]+)>)?\s+(\w+)\s*:\s*([^;]+);/g)) {
         const refs = sh.wgsl.match(new RegExp(`\\b${m[4]}\\b`, 'g'));
@@ -3088,9 +3188,13 @@ export class WebGPUVk {
         const ty = m[5].trim();
         const kind = ty.startsWith('texture_') ? 'texture' : ty.startsWith('sampler') ? 'sampler' : space.startsWith('uniform') ? 'uniform' : 'storage';
         usedBindings.set(`${m[1]}:${m[2]}`, kind);
+        if (kind === 'texture') {
+          const dm = ty.match(/^texture_(?:depth_|multisampled_|storage_)?(2d_array|cube_array|cube|3d|2d|1d)\b/);
+          if (dm) texDims.set(`${m[1]}:${m[2]}`, dm[1].replace('_', '-'));
+        }
       }
     }
-    this.#pipelines.set(id, {id, pipeline, kind: 'compute', usedBindings, strictBindings: Boolean(sh.fromSpirv)});
+    this.#pipelines.set(id, {id, pipeline, kind: 'compute', usedBindings, texDims, strictBindings: Boolean(sh.fromSpirv)});
     return 0;
   }
 
@@ -3278,6 +3382,7 @@ export class WebGPUVk {
             case 42:  return 'sint8x4';
             case 44:  return 'unorm8x4'; // VK_FORMAT_B8G8R8A8_UNORM (swizzled .bgra in VS)
             case 64:  return 'unorm10-10-10-2';
+            case 65:  return 'uint32'; // VK_FORMAT_A2B10G10R10_SNORM_PACK32 (unpacked in VS)
             case 77:  return 'unorm16x2';
             case 78:  return 'snorm16x2';
             case 81:  return 'uint16x2';
@@ -3312,6 +3417,7 @@ export class WebGPUVk {
           bySlot.set(slot, {arrayStride: stride, stepMode: (rate & 1) === 1 ? 'instance' : 'vertex', divisor: rate >>> 8, attributes: []});
         }
         const bgraVertLocs = [];
+        const snorm10VertLocs = [];
         for (let i = 0; i < numVA; ++i) {
           const a = p + 136 + i * 16;
           const loc = view.getUint32(a + 0, true);
@@ -3319,6 +3425,7 @@ export class WebGPUVk {
           const fmt = view.getUint32(a + 8, true);
           const off = view.getUint32(a + 12, true);
           if (fmt === 44) bgraVertLocs.push(loc);
+          if (fmt === 65) snorm10VertLocs.push(loc);
           let entry = bySlot.get(slot);
           if (!entry) {
             entry = {arrayStride: 16, stepMode: 'vertex', attributes: []};
@@ -3392,6 +3499,7 @@ export class WebGPUVk {
           depthBiasSlope: view.getFloat32(p + 476, true),
           vertexBuffers,
           bgraVertLocs: bgraVertLocs.length > 0 ? bgraVertLocs : null,
+          snorm10VertLocs: snorm10VertLocs.length > 0 ? snorm10VertLocs : null,
         });
       },
       vk_begin_render_pass: rpPtr => {
