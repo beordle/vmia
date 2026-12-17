@@ -3013,6 +3013,10 @@ static void stop_at(X86ThreadState *state, GuestContext *regs, uint64_t guest_ri
 // Mirror: arch/aarch64/shadow_emit.c:aarch64_shadow_guest_pc_exact
 int x86_shadow_steer(X86ThreadState *state, GuestContext *regs) {
     X86ShadowSpace *engine = state->engine;
+    // A state with no engine yet runs no translated code: attached to a thread that has not yet
+    // started or been restored (x86_shadow_thread_init, which also clears it for a moment). A kick
+    // there has nothing to steer: the host asks for the safe point as the thread enters.
+    if (!engine) return 0;
     uintptr_t pc = regs->rip;
     uint64_t guest_rip;
     // The last two instructions of an indirect branch (or of the dispatcher's return into
@@ -3053,7 +3057,7 @@ int x86_shadow_steer(X86ThreadState *state, GuestContext *regs) {
 int x86_shadow_catch_fault(X86ThreadState *state, GuestContext *regs, const X86ShadowSignal *signal) {
     X86ShadowSpace *engine = state->engine;
     uintptr_t pc = regs->rip;
-    if (!engine->host.safe_point || (!in_bank(engine, pc) && !(engine->host.protect_exec && pc < engine->host.hybrid_arena_end)))
+    if (!engine || !engine->host.safe_point || (!in_bank(engine, pc) && !(engine->host.protect_exec && pc < engine->host.hybrid_arena_end)))
         return 0;
     state->fault_pc = pc;
     state->fault_signal = signal->signal;
@@ -3069,7 +3073,7 @@ int x86_shadow_catch_fault(X86ThreadState *state, GuestContext *regs, const X86S
 
 int x86_shadow_catch_syscall(X86ThreadState *state, GuestContext *regs) {
     X86ShadowSpace *engine = state->engine;
-    if (!engine->host.protect_exec) return 0;
+    if (!engine || !engine->host.protect_exec) return 0;
     __atomic_add_fetch(&engine->stats.hybrid_sigsys, 1, __ATOMIC_RELAXED);
     regs->rcx = regs->rip;
     regs->r11 = regs->rflags;

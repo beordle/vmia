@@ -416,6 +416,11 @@ function nativeRestore(file, args, input, home) {
   });
 }
 
+// How a native restore ended, for a failure's message: its status, or the signal that killed it
+// (status null), and spawnSync's own error (its timeout, ETIMEDOUT) when there is one.
+const exited = r => `status ${r.status}` + (r.signal ? `, signal ${r.signal}` : '') +
+  (r.error ? `, error ${r.error.code ?? r.error.message}` : '');
+
 async function pushBackAndRestore(page, name) {
   try {
     await run(page, 'V=pushed-$((6 * 7)); umask 027');
@@ -429,7 +434,7 @@ async function pushBackAndRestore(page, name) {
     const line = restored.stdout?.split(/\r?\n/).find(l => l.startsWith('restored: '));
     if (restored.status === 3 && line === 'restored: pushed-42 /root 0027 /dev/pts/0')
       ok(`${name}: vmia restore goes on natively (${line})`);
-    else failed(`${name}: vmia restore`, `status ${restored.status}, stdout ${JSON.stringify(restored.stdout)}, ` +
+    else failed(`${name}: vmia restore`, `${exited(restored)}, stdout ${JSON.stringify(restored.stdout)}, ` +
                 `stderr ${JSON.stringify(restored.stderr)}`);
   } catch (error) {
     failed(name, error.message);
@@ -511,7 +516,7 @@ async function saveAndLoad(page, name, home) {
       if (restored.status === 3 && line === 'restored: saved-42 /root 0027 /dev/pts/0' &&
           /fetching the snapshot's root file system from http:\/\/127\.0\.0\.1:\d+\/rootfs-[0-9a-f]{64}\.pack/.test(restored.stderr))
         ok(`${name}: vmia restore without --root fetched the page's content-addressed pack and goes on (${Date.now() - began} ms)`);
-      else failed(`${name}: vmia restore without --root`, `status ${restored.status}, stdout ` +
+      else failed(`${name}: vmia restore without --root`, `${exited(restored)}, stdout ` +
                   `${JSON.stringify(restored.stdout)}, stderr ${JSON.stringify(restored.stderr)}`);
     } else {
       note(`${name}: native restore: no native vmia given: not tried`);
@@ -553,7 +558,7 @@ async function saveAndLoad(page, name, home) {
         if (restored.status === 0 && /^DONE$/m.test(restored.stdout) && counted(here, there))
           ok(`${name}: the counter saved here at tick ${here.at(-1)} goes on natively from tick ${there[0]} to DONE`);
         else failed(`${name}: the counter natively`, `page ${JSON.stringify(here)}, native ${JSON.stringify(there)}, ` +
-                    `status ${restored.status}, stderr ${JSON.stringify(restored.stderr)}`);
+                    `${exited(restored)}, stderr ${JSON.stringify(restored.stderr)}`);
       }
     }
 
@@ -646,7 +651,7 @@ async function shareCase(page, name, home) {
     const line = restored.stdout?.split(/\r?\n/).find(l => l.startsWith('restored: '));
     if (restored.status === 3 && line === 'restored: saved-42 /root 0027 /dev/pts/0')
       ok(`${name}: vmia restore of the shared URL without --root goes on natively`);
-    else failed(`${name}: vmia restore of the shared URL`, `status ${restored.status}, stdout ` +
+    else failed(`${name}: vmia restore of the shared URL`, `${exited(restored)}, stdout ` +
                 `${JSON.stringify(restored.stdout)}, stderr ${JSON.stringify(restored.stderr)}`);
   }
 
