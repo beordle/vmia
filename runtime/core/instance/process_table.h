@@ -234,6 +234,7 @@ typedef struct {
     int8_t darwin_nice;
     uint8_t darwin_disk_policy, darwin_bg_disk_policy; // process policies inherited on fork
     uint8_t darwin_thread_disk_policy; // first thread's in a process record
+    uint16_t id_next, id_prev; // intrusive per-id hash chain in KernelPidTable.id_heads (slot + 1, 0 = none)
 } KernelPidRecord;
 
 typedef struct {
@@ -423,6 +424,8 @@ typedef struct {
     uint32_t standard_uid, standard_gid;
     uint64_t last_identity; // increases even when the pid allocator wraps
     KernelPidTerminal terminals[KERNEL_PID_TERMINALS];
+    uint64_t live_bitmap[(KERNEL_PID_SLOTS + 63) / 64]; // bit set iff records[slot].state != KERNEL_PID_FREE
+    uint16_t id_heads[KERNEL_PID_SLOTS]; // intrusive hash heads for O(1) find(id) (slot + 1, 0 = empty)
     KernelPidRecord records[KERNEL_PID_SLOTS];
     _Atomic uint64_t resident[KERNEL_PID_SLOTS]; // current EL0 translations, bytes per live address space
     uint32_t host_index[2048]; // lock-free O(1) hint: hash(host) -> slot + 1

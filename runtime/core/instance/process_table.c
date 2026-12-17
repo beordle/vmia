@@ -69,7 +69,7 @@ static uint32_t holder_token(const KernelProcessTable *table) {
     return table->self > 0 ? (uint32_t)table->self : HOST_LOCK_BIT;
 }
 
-static KernelPidRecord *find(KernelPidTable *records, int32_t id);
+static KernelPidRecord *find_unlocked(KernelPidTable *records, int32_t id);
 
 // The slots that ever held a record are those below `used`, which only grows: the ones above it
 // are free, and a scan does not touch them, so that the pages of a table in fresh shared memory
@@ -89,7 +89,7 @@ static int holder_gone(KernelProcessTable *table, uint32_t holder) {
     if (!table->host || !table->host->alive || holder == HOST_LOCK_BIT) return 0;
     int64_t host = holder & ~HOST_LOCK_BIT;
     if (!(holder & HOST_LOCK_BIT)) {
-        KernelPidRecord *record = find(table->records, (int32_t)holder);
+        KernelPidRecord *record = find_unlocked(table->records, (int32_t)holder);
         host = record ? __atomic_load_n(&record->host, __ATOMIC_RELAXED) : 0;
     }
     return host && !table->host->alive(table->context, host);
@@ -196,13 +196,70 @@ static void add_hangup(Notices *notices, int32_t pgid, int cont) {
 
 // ---- Records ------------------------------------------------------------------------------------
 
-// A record is looked for from the slot its id hashes to, so most are found at once.
-static KernelPidRecord *find(KernelPidTable *records, int32_t id) {
+// Lock-free fallback used only by holder_gone() after lock contention timeout.
+static KernelPidRecord *find_unlocked(KernelPidTable *records, int32_t id) {
     if (id <= 0) return NULL;
     unsigned used = used_slots(records);
     for (unsigned index = 0; index < used; ++index) {
         KernelPidRecord *record = &records->records[probe(id, index, used)];
-        if (record->state != KERNEL_PID_FREE && record->id == id) return record;
+        if (__atomic_load_n(&record->state, __ATOMIC_RELAXED) != KERNEL_PID_FREE &&
+            __atomic_load_n(&record->id, __ATOMIC_RELAXED) == id)
+            return record;
+    }
+    return NULL;
+}
+
+static void index_link(KernelPidTable *records, KernelPidRecord *record) {
+    unsigned slot = (unsigned)(record - records->records);
+    records->live_bitmap[slot >> 6] |= UINT64_C(1) << (slot & 63u);
+    unsigned bucket = (unsigned)record->id & SLOT_MASK;
+    uint16_t head = records->id_heads[bucket];
+    record->id_prev = 0;
+    record->id_next = head;
+    if (head) records->records[head - 1].id_prev = (uint16_t)(slot + 1);
+    records->id_heads[bucket] = (uint16_t)(slot + 1);
+}
+
+static void index_unlink(KernelPidTable *records, KernelPidRecord *record) {
+    unsigned slot = (unsigned)(record - records->records);
+    records->live_bitmap[slot >> 6] &= ~(UINT64_C(1) << (slot & 63u));
+    if (record->id_prev) records->records[record->id_prev - 1].id_next = record->id_next;
+    else records->id_heads[(unsigned)record->id & SLOT_MASK] = record->id_next;
+    if (record->id_next) records->records[record->id_next - 1].id_prev = record->id_prev;
+    record->id_prev = record->id_next = 0;
+}
+
+// O(1) lookup by id under the table lock via the intrusive id_heads hash chain.
+static KernelPidRecord *find(KernelPidTable *records, int32_t id) {
+    if (id <= 0) return NULL;
+    for (uint16_t at = records->id_heads[(unsigned)id & SLOT_MASK]; at; at = records->records[at - 1].id_next) {
+        KernelPidRecord *record = &records->records[at - 1];
+        if (record->id == id) return record;
+    }
+    return NULL;
+}
+
+static inline unsigned next_live_slot(const KernelPidTable *records, unsigned start) {
+    unsigned max_words = (used_slots(records) + 63u) >> 6;
+    for (unsigned w = start >> 6; w < max_words; ++w) {
+        uint64_t bits = records->live_bitmap[w];
+        if (w == (start >> 6)) bits &= ~UINT64_C(0) << (start & 63u);
+        if (bits) return (w << 6) + (unsigned)__builtin_ctzll(bits);
+    }
+    return KERNEL_PID_SLOTS;
+}
+
+static inline KernelPidRecord *next_live_process(KernelPidTable *records, unsigned start) {
+    unsigned max_words = (used_slots(records) + 63u) >> 6;
+    for (unsigned w = start >> 6; w < max_words; ++w) {
+        uint64_t bits = records->live_bitmap[w];
+        if (w == (start >> 6)) bits &= ~UINT64_C(0) << (start & 63u);
+        while (bits) {
+            unsigned bit = (unsigned)__builtin_ctzll(bits);
+            bits &= bits - 1;
+            KernelPidRecord *r = &records->records[(w << 6) + bit];
+            if (r->kind == KERNEL_PID_PROCESS) return r;
+        }
     }
     return NULL;
 }
@@ -220,10 +277,8 @@ static KernelPidRecord *live_process(KernelPidTable *records, int32_t pid) {
 // record is the name the loop declares, which cannot be parenthesized.
 // NOLINTBEGIN(bugprone-macro-parentheses)
 #define FOR_EACH_PROCESS(table_records, record)                                                     \
-    for (KernelPidRecord *record = (table_records)->records,                                        \
-                         *record##_after_used = record + used_slots(table_records);                 \
-         record < record##_after_used; ++record)                                                    \
-        if (record->state != KERNEL_PID_FREE && record->kind == KERNEL_PID_PROCESS)
+    for (KernelPidRecord *record = next_live_process((table_records), 0); record;                   \
+         record = next_live_process((table_records), (unsigned)(record - (table_records)->records) + 1))
 // NOLINTEND(bugprone-macro-parentheses)
 
 static KernelDarwinCoalition *find_coalition(KernelPidTable *records, uint64_t id) {
@@ -374,11 +429,9 @@ int kernel_ptable_join_spawn_coalitions(KernelProcessTable *table, int32_t pid,
 
 // Linux does not hand out an id that is still some group's or session's.
 static int in_use(KernelPidTable *records, int32_t id) {
-    for (unsigned index = 0; index < used_slots(records); ++index) {
-        const KernelPidRecord *record = &records->records[index];
-        if (record->state == KERNEL_PID_FREE) continue;
-        if (record->id == id || (record->kind == KERNEL_PID_PROCESS && (record->pgid == id || record->sid == id)))
-            return 1;
+    if (find(records, id)) return 1;
+    FOR_EACH_PROCESS(records, record) {
+        if (record->pgid == id || record->sid == id) return 1;
     }
     return 0;
 }
@@ -442,10 +495,9 @@ static int32_t pidns_allocate(KernelPidTable *records, KernelPidNamespace *ns) {
     for (unsigned tries = 0; tries < KERNEL_PID_MAX - 2; ++tries) {
         if (++id >= KERNEL_PID_MAX) id = 2; // PID 1 belongs to the init for the lifetime of ns.
         int used = 0;
-        for (unsigned i = 0; i < used_slots(records); ++i) {
+        for (unsigned i = next_live_slot(records, 0); i < KERNEL_PID_SLOTS; i = next_live_slot(records, i + 1)) {
             const KernelPidRecord *record = &records->records[i];
-            if (record->state != KERNEL_PID_FREE &&
-                (record->ns_pid[depth] == id || record->ns_pgid[depth] == id || record->ns_sid[depth] == id) &&
+            if ((record->ns_pid[depth] == id || record->ns_pgid[depth] == id || record->ns_sid[depth] == id) &&
                 pidns_contains(records, ns, record->pid_namespace)) {
                 used = 1;
                 break;
@@ -592,6 +644,7 @@ static void release(KernelPidTable *records, KernelPidRecord *record) {
     uint32_t wake = atomic_load_explicit(&trace->wake, memory_order_relaxed);
     memset(trace, 0, sizeof(*trace));
     atomic_store_explicit(&trace->wake, wake + 1, memory_order_release);
+    index_unlink(records, record);
     memset(record, 0, sizeof(*record));
 }
 
@@ -624,6 +677,8 @@ int kernel_ptable_insert(KernelPidTable *records, const KernelPidRecord *record,
     KernelPidRecord *slot = free_slot(records, record->id);
     if (!slot) return -LINUX_EAGAIN;
     *slot = *record;
+    slot->id_next = slot->id_prev = 0;
+    index_link(records, slot);
     *program_of(records, slot) = *program;
     return 0;
 }
@@ -889,6 +944,7 @@ static int32_t add_process(KernelProcessTable *table, int32_t pid, int32_t creat
             *program_of(records, record) = *program_of(records, creator);
         }
         if (comm) copy_comm(record->comm, comm);
+        index_link(records, record);
     }
     int published = record && creator ? publish_process_event(records, creator, KERNEL_PROC_FORK, 0) : 0;
     unlock(table);
@@ -933,6 +989,7 @@ int32_t kernel_ptable_add_thread(KernelProcessTable *table, int32_t tgid, int64_
         if (ns) ++ns->references;
         memcpy(record->ns_pid, ids, sizeof(ids));
         memcpy(record->comm, process->comm, sizeof(record->comm));
+        index_link(records, record);
     }
     unlock(table);
     return tid;
@@ -999,7 +1056,9 @@ int kernel_ptable_darwin_start_client(KernelProcessTable *table) {
         !(records->flags & KERNEL_PID_TABLE_DARWIN_BOOT) && root->host > 1 && root->host <= INT32_MAX &&
         !find(records, (int32_t)root->host)) {
         result = (int32_t)root->host;
+        index_unlink(records, root);
         root->id = root->tgid = result;
+        index_link(records, root);
         if (root->pgid == 1) root->pgid = result;
         if (root->sid == 1) root->sid = result;
         if (!records->last) records->last = 1;
