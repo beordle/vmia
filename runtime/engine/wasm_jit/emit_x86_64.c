@@ -312,7 +312,13 @@ enum {
     XHLP_U2FP = 8,
     XHLP_TRUNC_TRAP = 9,
     XHLP_TRUNC_SAT = 10,
-    XHLP_COUNT = 11,
+    XHLP_CLZ32 = 11,
+    XHLP_CTZ32 = 12,
+    XHLP_POP32 = 13,
+    XHLP_CLZ64 = 14,
+    XHLP_CTZ64 = 15,
+    XHLP_POP64 = 16,
+    XHLP_COUNT = 17,
 };
 
 const uintptr_t *wasm_jit_x64_helpers(void) {
@@ -328,6 +334,12 @@ const uintptr_t *wasm_jit_x64_helpers(void) {
         [XHLP_U2FP] = (uintptr_t)&x64_helper_u2fp,
         [XHLP_TRUNC_TRAP] = (uintptr_t)&x64_helper_trunc_trap,
         [XHLP_TRUNC_SAT] = (uintptr_t)&x64_helper_trunc_sat,
+        [XHLP_CLZ32] = (uintptr_t)&x64_helper_clz32,
+        [XHLP_CTZ32] = (uintptr_t)&x64_helper_ctz32,
+        [XHLP_POP32] = (uintptr_t)&x64_helper_pop32,
+        [XHLP_CLZ64] = (uintptr_t)&x64_helper_clz64,
+        [XHLP_CTZ64] = (uintptr_t)&x64_helper_ctz64,
+        [XHLP_POP64] = (uintptr_t)&x64_helper_pop64,
     };
     return tbl;
 }
@@ -1270,13 +1282,15 @@ static int xcompile_function(const WasmJitModule *mod, uint32_t def_idx, X64Buf 
             break;
         }
         case 0x67: case 0x68: case 0x69: case 0x79: case 0x7a: case 0x7b: {
+            uint32_t hslot =
+                op == 0x67 ? XHLP_CLZ32 : op == 0x68 ? XHLP_CTZ32 : op == 0x69 ? XHLP_POP32 :
+                op == 0x79 ? XHLP_CLZ64 : op == 0x7a ? XHLP_CTZ64 : XHLP_POP64;
             uint64_t (*fn)(uint64_t) =
                 op == 0x67 ? x64_helper_clz32 : op == 0x68 ? x64_helper_ctz32 : op == 0x69 ? x64_helper_pop32 :
                 op == 0x79 ? x64_helper_clz64 : op == 0x7a ? x64_helper_ctz64 : x64_helper_pop64;
             xvflush_all(&fc);
             xemit_pop(&fc, X64_ARG0);
-            x64_mov_ri64(b, X64_RAX, (uint64_t)(uintptr_t)fn);
-            x64_call_reg(b, X64_RAX);
+            xemit_call_helper(&fc, hslot, (uintptr_t)fn);
             xemit_push(&fc, X64_RAX);
             break;
         }

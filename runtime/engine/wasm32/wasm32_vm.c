@@ -650,9 +650,12 @@ static void vm_detect_sp_tls_gidx(Wasm32Vm *vm) {
             imp_g++;
         }
     }
-    if (vm->sp_gidx < 0 && total_g > 0 && inst->global_ptrs[0] &&
-        inst->global_ptrs[0]->valtype == WASM_VAL_I32 && inst->global_ptrs[0]->mutability) {
-        vm->sp_gidx = 0;
+    if (vm->sp_gidx < 0 && mod->nglobals > 0) {
+        uint32_t g0 = mod->num_imp_globals;
+        if (g0 < total_g && inst->global_ptrs[g0] &&
+            inst->global_ptrs[g0]->valtype == WASM_VAL_I32 && inst->global_ptrs[g0]->mutability) {
+            vm->sp_gidx = (int32_t)g0;
+        }
     }
     /* If __tls_base is internal (not exported), inspect __wasm_init_tls body for `local.get 0; global.set $idx` */
     if (vm->tls_gidx < 0) {
@@ -2639,6 +2642,8 @@ static int vm_encode_snapshot(Wasm32Vm *vm, uint8_t **out_bytes, size_t *out_siz
     }
 
     WasmGlobalSlot *sp_g = inst_find_global_export(vm->main_inst, "__stack_pointer");
+    if (!sp_g && vm->sp_gidx >= 0 && vm->main_inst && vm->main_inst->global_ptrs)
+        sp_g = vm->main_inst->global_ptrs[vm->sp_gidx];
     uint32_t sp_val = sp_g ? sp_g->val.u32 : vm->stack_pointer.val.u32;
     uint32_t flags = (vm->is_pic_main ? 1u : 0u) | (meta.len > 0 ? 2u : 0u) | (has_children ? 4u : 0u);
     uint32_t version = has_children ? 4u : 3u;
@@ -3093,19 +3098,32 @@ int wasm32_vm_restore_and_run(Wasm32Vm *vm, const uint8_t *snap_bytes, size_t sn
         return 125;
     }
 
-    vm->raw_main = (uint8_t *)malloc(raw_len);
-    if (!vm->raw_main) return 125;
-    memcpy(vm->raw_main, snap_bytes + hdr_size, raw_len);
-    vm->raw_main_size = raw_len;
+    if (raw_len > 0) {
+        vm->raw_main = (uint8_t *)malloc(raw_len);
+        if (!vm->raw_main) return 125;
+        memcpy(vm->raw_main, snap_bytes + hdr_size, raw_len);
+        vm->raw_main_size = raw_len;
+    }
 
     WasmJitInstrumentResult ares = {0};
-    if (wasm_jit_instrument_ex(vm->raw_main, raw_len, WASM_JIT_INST_DYLINK, &ares) != 0) {
+    const uint8_t *use_bytes = NULL;
+    size_t use_size = 0;
+    const Wasm32AotModule *main_aot = vm_find_aot(vm, (vm->main_path && vm->main_path[0]) ? vm->main_path : "main", 0, 0, 1);
+    if (main_aot && main_aot->inst_wasm && main_aot->inst_wasm_size > 0) {
+        use_bytes = main_aot->inst_wasm;
+        use_size = main_aot->inst_wasm_size;
+        vm->dynamic_async_base = main_aot->dynamic_async_base;
+        vm->instrumented = main_aot->instrumented;
+    } else if (raw_len > 0 && wasm_jit_instrument_ex(vm->raw_main, raw_len, WASM_JIT_INST_DYLINK, &ares) == 0) {
+        use_bytes = ares.bytes;
+        use_size = ares.len;
+        vm->dynamic_async_base = ares.dynamic_async_base;
+        vm->instrumented = ares.instrumented;
+    } else {
         if (err_buf && err_cap) snprintf(err_buf, err_cap, "asyncify instrument failed on restore");
         return 125;
     }
-    vm->dynamic_async_base = ares.dynamic_async_base;
-    vm->instrumented = ares.instrumented;
-    WasmModule *main_mod = wasm32_module_decode(ares.bytes, ares.len, err_buf, err_cap);
+    WasmModule *main_mod = wasm32_module_decode(use_bytes, use_size, err_buf, err_cap);
     if (!main_mod) {
         wasm_jit_instrument_destroy(&ares);
         return 125;
@@ -3230,10 +3248,14 @@ int wasm32_vm_restore_and_run(Wasm32Vm *vm, const uint8_t *snap_bytes, size_t sn
     if (sp_val) {
         vm->stack_pointer.val.u32 = sp_val;
         WasmGlobalSlot *sp_g = inst_find_global_export(vm->main_inst, "__stack_pointer");
+        if (!sp_g && vm->sp_gidx >= 0 && vm->main_inst && vm->main_inst->global_ptrs)
+            sp_g = vm->main_inst->global_ptrs[vm->sp_gidx];
         if (sp_g) sp_g->val.u32 = sp_val;
     }
     if (tls_base) {
         WasmGlobalSlot *tls_g = inst_find_global_export(vm->main_inst, "__tls_base");
+        if (!tls_g && vm->tls_gidx >= 0 && vm->main_inst && vm->main_inst->global_ptrs)
+            tls_g = vm->main_inst->global_ptrs[vm->tls_gidx];
         if (tls_g) tls_g->val.u32 = tls_base;
     }
     if ((size_t)async_base + 4 <= vm->mem_bytes) {
