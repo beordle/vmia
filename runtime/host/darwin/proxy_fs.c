@@ -726,6 +726,7 @@ int proxy_fs_open(ProxyFs fs[ROOTFS_MOUNT_MAX], int channel, struct Instance *in
         if (direct && reply.mounts.host_path[0] &&
             !dir_fs_init(&fs[mount].direct, reply.mounts.host_path, block)) {
             fs[mount].is_direct = 1;
+            fs[mount].direct.cache = fs_cache_policy(&fs[mount]);
             KernelFsNode root = dir_fs_root(&fs[mount].direct);
             if (mount == 0 && (flags & KERNEL_MOUNT_READ_ONLY)) {
                 KernelStat status;

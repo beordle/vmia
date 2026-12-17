@@ -943,12 +943,27 @@ static int walk_path(Resolve *at, const char *path, unsigned flags, int *trailin
         int by_node = walks_nodes(at) && !at->sub[0];
         // For stat, a fresh probe for a final symlink also answers the
         // caller's question for regular files and directories. Never hand
-        // out a cached stat here: revalidation may not check access time.
+        // out a cached stat here on TRUST/REVALIDATE: revalidation may not
+        // check access time and writes do not invalidate TRUST entries.
+        // IMMUTABLE entries never change, so their cached stat is exact.
         int probe = leaf && last && by_node && at->policy <= KERNEL_FS_CACHE_REVALIDATE;
         error = by_node && !probe ? lookup_entry(at, name, &status, last ? NULL : &child)
                                   : ask_stat(at, name, 1, &status);
         uint32_t type = error ? 0 : status.mode & 0170000;
-        if (probe && (type == KERNEL_S_IFDIR || type == KERNEL_S_IFREG)) *leaf = status;
+        if ((probe || (leaf && last && by_node && at->policy == KERNEL_FS_CACHE_IMMUTABLE)) &&
+            (type == KERNEL_S_IFDIR || type == KERNEL_S_IFREG))
+            *leaf = status;
+        // On TRUST/IMMUTABLE mounts (when the path does not fall under the mount's
+        // fallback prefix, e.g. /etc), a negative dcache lookup on the final component
+        // of a non-creating call (stat, access, non-O_CREAT open) is authoritative:
+        // skip the redundant host stat/open.
+        if (last && by_node && error == -LINUX_ENOENT &&
+            at->policy >= KERNEL_FS_CACHE_TRUST && (leaf || (flags & KERNEL_PATH_WHOLE)) &&
+            (!at->mount->fallback || !kernel_path_below(at->absolute, at->mount->fallback->prefix))) {
+            commit(at);
+            at->tree_miss = 1;
+            return 0;
+        }
         if (by_node && !error && !last && type == 0040000) {
             // Search permission in the directory the walk goes on in.
             if ((error = kernel_cred_permission(kernel_cred_current(), status.mode, status.uid, status.gid,
