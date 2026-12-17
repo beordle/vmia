@@ -315,6 +315,7 @@ typedef struct {
     uint16_t channel_next;     // 1-based next slot in channel_head (when channel != 0)
     uint16_t set_next;         // 1-based next slot in port_set_head (when members != NULL)
     uint16_t kind_next;        // 1-based next slot in object/service/iokit/task port list
+    uint16_t active_channel_pos; // 1-based index in state->active_channel_ports (0 = not tracked)
 } DarwinPort;
 
 typedef struct {

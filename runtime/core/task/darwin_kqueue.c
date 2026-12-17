@@ -683,24 +683,15 @@ int64_t darwin_kevent(KernelTask *task, const DarwinHost *darwin, const uint64_t
         int64_t earliest_timer = -1;
         size_t virt_count = 0;
         int64_t now_ns = 0;
+        int polled_mach = 0;
         kernel_darwin_abi_lock(task->process);
         if (state->kevent_virtual_count > 0) {
-            for (uint16_t cur = state->kevent_virtual_head; cur; cur = state->kevents[cur - 1].virt_next) {
-                size_t s = (size_t)(cur - 1);
-                if (!state->kevents[s].active || !kevent_matches_kq(state, s, kq, kq_file) ||
-                    (state->kevents[s].flags & EV_DISABLE)) continue;
-                has_virtual = 1;
-                break;
-            }
-        }
-        if (has_virtual) {
-            now_ns = kernel_clock_monotonic_ns();
-            kernel_darwin_poll_mach(task, darwin);
             for (uint16_t cur = state->kevent_virtual_head; cur && virt_count < cap;) {
                 size_t s = (size_t)(cur - 1);
                 cur = state->kevents[s].virt_next;
                 if (!state->kevents[s].active || !kevent_matches_kq(state, s, kq, kq_file) ||
                     (state->kevents[s].flags & EV_DISABLE)) continue;
+                has_virtual = 1;
                 int16_t flt = state->kevents[s].filter;
                 if (flt == EVFILT_PROC) {
                     KernelProcessTable *table = kernel_cred_table(task->process);
@@ -721,6 +712,12 @@ int64_t darwin_kevent(KernelTask *task, const DarwinHost *darwin, const uint64_t
                         if (event.flags & EV_DISPATCH) state->kevents[s].flags |= EV_DISABLE;
                     }
                 } else if (flt == EVFILT_MACHPORT) {
+                    if (!polled_mach) {
+                        polled_mach = 1;
+                        kernel_darwin_poll_mach(task, darwin);
+                        if (!state->kevents[s].active || !kevent_matches_kq(state, s, kq, kq_file) ||
+                            (state->kevents[s].flags & EV_DISABLE)) continue;
+                    }
                     DarwinPort *port = darwin_port(state, (uint32_t)state->kevents[s].ident);
                     DarwinPort *ready_p = (port && (port->kind == DARWIN_PORT_RECEIVE || port->kind == DARWIN_PORT_SET))
                                           ? darwin_mach_ready_port(state, port) : NULL;
@@ -758,6 +755,7 @@ int64_t darwin_kevent(KernelTask *task, const DarwinHost *darwin, const uint64_t
                         virt_out[virt_count++] = out;
                     }
                 } else if (flt == EVFILT_TIMER) {
+                    if (!now_ns) now_ns = kernel_clock_monotonic_ns();
                     if (now_ns >= state->kevents[s].deadline_ns) {
                         DarwinKevent64 out = {
                             .ident = state->kevents[s].ident, .filter = EVFILT_TIMER,
@@ -823,7 +821,7 @@ int64_t darwin_kevent(KernelTask *task, const DarwinHost *darwin, const uint64_t
         kernel_darwin_abi_unlock(task->process);
         int64_t slice_deadline = deadline_ns;
         if (has_virtual && deadline_ns != 0) {
-            int64_t poll_at = now_ns + 100000000LL; // 100ms mixed FD+virtual fallback
+            int64_t poll_at = (now_ns ? now_ns : kernel_clock_monotonic_ns()) + 100000000LL; // 100ms mixed FD+virtual fallback
             if (earliest_timer >= 0 && earliest_timer < poll_at) poll_at = earliest_timer;
             if (slice_deadline < 0 || poll_at < slice_deadline) slice_deadline = poll_at;
         }

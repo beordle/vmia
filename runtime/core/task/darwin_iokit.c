@@ -2457,7 +2457,7 @@ int darwin_iokit_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPort *por
                 return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_VM_ERROR, NULL, 0);
             st->hid_queues[idx].queue_addr = (uint64_t)mapped;
             st->hid_queues[idx].queue_size = 16320;
-            st->mach_poll_dirty = 1;
+            st->mach_refill = 1;
         }
         struct { uint64_t addr, size; } out = {st->hid_queues[idx].queue_addr, 16384};
         return darwin_iokit_reply(memory, address, capacity, header, 0, &out, sizeof(out));
