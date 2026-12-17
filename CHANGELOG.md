@@ -109,6 +109,12 @@ The first public development line. Everything below is new to users of this repo
 - On a Linux host without Landlock, or with `--root /`, a guest process no longer hangs for ever,
   now and then, in a file system call (`mkdir`, `stat`, ...) when several processes make such calls
   at once: the broker's answer could miss waking the process that waited for it.
+- `vmia restore` of a snapshot with a terminal (the browser page's Save, `vmia run -t`) no longer
+  ends now and then with SIGSEGV before the guest runs (about once in 1500 restores on a busy
+  host): a kick, the host signal that stops a guest thread for a signal of its own (here the
+  SIGWINCH the restored terminal sends), could reach the thread before it had its registers, and
+  the x86-64 engine then read the state it had not yet set up. A new program's threads had the same
+  window, rarely hit.
 
 ### Known limitations
 
