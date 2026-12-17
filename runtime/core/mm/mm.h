@@ -15,6 +15,10 @@ enum {
 // Locate the region covering `addr`. Returns 1 and writes *out_index if found.
 int mm_find_region(const GuestMemory *memory, uint64_t addr, size_t *out_index);
 
+// First tracked region with r->start + r->size > addr (O(log N) when indexed), or the
+// first region in storage order when unindexed, or NULL if none.
+const GuestRegion *mm_region_from(const GuestMemory *memory, uint64_t addr);
+
 // Returns 1 iff [start, start + size) does not overlap any tracked region or guest stack.
 int mm_range_free(const GuestMemory *memory, uint64_t start, uint64_t size);
 

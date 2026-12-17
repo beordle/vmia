@@ -39,6 +39,12 @@ int mm_find_region(const GuestMemory *memory, uint64_t addr, size_t *out_index) 
     return 0;
 }
 
+const GuestRegion *mm_region_from(const GuestMemory *memory, uint64_t addr) {
+    if (!memory || !memory->region_count) return NULL;
+    if (region_indexed(memory)) return region_bound(memory, addr, NULL, NULL);
+    return guest_region_next(memory, NULL);
+}
+
 int mm_range_free(const GuestMemory *memory, uint64_t start, uint64_t size) {
     if (!size || size > UINT64_MAX - start) return 0;
     uint64_t end = start + size;
