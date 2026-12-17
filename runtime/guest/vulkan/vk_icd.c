@@ -1590,6 +1590,19 @@ static VkResult vkQueueSubmit_impl(VmiaQueue *q, uint32_t count, const void *sub
                     vk_memcpy(p + 4, &op->dst_id, 4);
                     vk_memcpy(p + 8, &op->gx, 4); // width
                     vk_memcpy(p + 12, &op->gy, 4); // height
+                } else if (op->kind == 13) {
+                    unsigned char *p = transport_begin(t, VK_OP_COPY_IMAGE_TO_BUFFER, 32);
+                    if (!p) return VK_ERROR_DEVICE_LOST;
+                    uint32_t x = (uint32_t)op->blit_rect[0], y = (uint32_t)op->blit_rect[1];
+                    uint32_t doff = (uint32_t)op->dst_off;
+                    vk_memcpy(p + 0, &op->src_id, 4);
+                    vk_memcpy(p + 4, &op->dst_id, 4);
+                    vk_memcpy(p + 8, &x, 4);
+                    vk_memcpy(p + 12, &y, 4);
+                    vk_memcpy(p + 16, &op->gx, 4); // width
+                    vk_memcpy(p + 20, &op->gy, 4); // height
+                    vk_memcpy(p + 24, &op->gz, 4); // bytes_per_row
+                    vk_memcpy(p + 28, &doff, 4);   // dst_off
                 }
             }
         }
@@ -2670,7 +2683,42 @@ static void vkCmdCopyImage_impl(VmiaCmdBuf *cb, VkHandle64 src_h, uint32_t src_l
 }
 
 static void vkCmdCopyImageToBuffer_impl(VmiaCmdBuf *cb, VkHandle64 src_h, uint32_t layout, VkHandle64 dst_h, uint32_t cnt, const void *reg) {
-    (void)cb; (void)src_h; (void)layout; (void)dst_h; (void)cnt; (void)reg;
+    (void)layout;
+    VmiaImage *src = h64_to_ptr(src_h);
+    VmiaBuffer *dst = h64_to_ptr(dst_h);
+    if (!cb || !src || !dst || cnt == 0 || !reg) return;
+    uint32_t bpp = vk_format_bpp(src->format);
+    const unsigned char *r = reg;
+    for (uint32_t i = 0; i < cnt; ++i) {
+        // VkBufferImageCopy (56 bytes): bufferOffset(0,u64), bufferRowLength(8,u32),
+        // imageOffset{x,y,z}(32..43,i32), imageExtent{w,h,d}(44..55,u32)
+        const unsigned char *item = r + i * 56u;
+        uint64_t buf_off = 0;
+        uint32_t row_len = 0, ew = 0, eh = 0;
+        int32_t ox = 0, oy = 0;
+        vk_memcpy(&buf_off, item + 0, 8);
+        vk_memcpy(&row_len, item + 8, 4);
+        vk_memcpy(&ox, item + 32, 4);
+        vk_memcpy(&oy, item + 36, 4);
+        vk_memcpy(&ew, item + 44, 4);
+        vk_memcpy(&eh, item + 48, 4);
+        if (ox < 0) ox = 0;
+        if (oy < 0) oy = 0;
+        uint32_t w = ew ? ew : src->width;
+        uint32_t h = eh ? eh : src->height;
+        uint32_t bpr = (row_len ? row_len : w) * bpp;
+        VmiaRecordedOp *op = cb_push_op(cb);
+        if (!op) return;
+        op->kind = 13;
+        op->src_id = src->id;
+        op->dst_id = dst->id;
+        op->blit_rect[0] = ox;
+        op->blit_rect[1] = oy;
+        op->gx = w;
+        op->gy = h;
+        op->gz = bpr;
+        op->dst_off = buf_off;
+    }
 }
 
 static void vkGetImageSubresourceLayout_impl(VmiaDevice *d, VkHandle64 img_h, const void *sub, void *out) {

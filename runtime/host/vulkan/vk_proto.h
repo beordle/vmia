@@ -47,6 +47,7 @@ typedef enum VkWireOpcode {
     VK_OP_SET_STENCIL_REF = 53,        // u32 ref
     VK_OP_BLIT_IMAGE = 54,             // u32 src, dst; i32 sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1; u32 filter
     VK_OP_RESOLVE_IMAGE = 55,          // u32 src, dst, width, height
+    VK_OP_COPY_IMAGE_TO_BUFFER = 56,   // u32 img_id, buf_id, x, y, w, h, bytes_per_row, dst_off
 } VkWireOpcode;
 
 typedef struct {

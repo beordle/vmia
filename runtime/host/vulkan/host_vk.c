@@ -353,6 +353,13 @@ static int exec_one(HostVk *vk, VkContext *vc, uint32_t op, const unsigned char 
             ? vk->api.resolve_image(vk->api.ctx, r32(p + 0), r32(p + 4), r32(p + 8), r32(p + 12))
             : 0;
     }
+    case VK_OP_COPY_IMAGE_TO_BUFFER: {
+        if (plen < 32) return -LINUX_EINVAL;
+        return vk->api.copy_image_to_buffer
+            ? vk->api.copy_image_to_buffer(vk->api.ctx, r32(p + 0), r32(p + 4), r32(p + 8), r32(p + 12),
+                                           r32(p + 16), r32(p + 20), r32(p + 24), r32(p + 28))
+            : 0;
+    }
     default:
         return -LINUX_EINVAL;
     }

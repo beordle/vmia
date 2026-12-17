@@ -109,6 +109,7 @@ typedef uint64_t VkFramebuffer;
 #define VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL 2u
 #define VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL 3u
 #define VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL 5u
+#define VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL 6u
 #define VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL 7u
 #define VK_SAMPLE_COUNT_1_BIT 1u
 #define VK_SHARING_MODE_EXCLUSIVE 0u
@@ -921,6 +922,7 @@ struct HostVkNative {
     void (VKAPI_CALL *pCmdDraw)(VkCommandBuffer, uint32_t, uint32_t, uint32_t, uint32_t);
     void (VKAPI_CALL *pCmdDrawIndexed)(VkCommandBuffer, uint32_t, uint32_t, uint32_t, int32_t, uint32_t);
     void (VKAPI_CALL *pCmdCopyBufferToImage)(VkCommandBuffer, VkBuffer, VkImage, uint32_t, uint32_t, const VkBufferImageCopy *);
+    void (VKAPI_CALL *pCmdCopyImageToBuffer)(VkCommandBuffer, VkImage, uint32_t, VkBuffer, uint32_t, const VkBufferImageCopy *);
     void (VKAPI_CALL *pCmdBlitImage)(VkCommandBuffer, VkImage, uint32_t, VkImage, uint32_t, uint32_t, const VkImageBlit *, uint32_t);
     void (VKAPI_CALL *pCmdResolveImage)(VkCommandBuffer, VkImage, uint32_t, VkImage, uint32_t, uint32_t, const VkImageResolve *);
     void (VKAPI_CALL *pCmdPipelineBarrier)(VkCommandBuffer, VkFlags, VkFlags, VkFlags, uint32_t, const void *, uint32_t, const void *, uint32_t, const VkImageMemoryBarrier *);
@@ -1560,6 +1562,38 @@ static int native_copy_buffer_to_image(void *ctx, uint32_t buf_id, uint32_t img_
     n->pCmdCopyBufferToImage(n->gfx_cmd_buf, b->buf, im->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
     gfx_transition_image(n, im, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     return 0;
+}
+
+static int native_copy_image_to_buffer(void *ctx, uint32_t img_id, uint32_t buf_id, uint32_t x, uint32_t y,
+                                       uint32_t width, uint32_t height, uint32_t bytes_per_row, uint32_t dst_off) {
+    HostVkNative *n = ctx;
+    NativeImage *im = find_image(n, img_id);
+    NativeBuf *b = find_buf(n, buf_id);
+    if (!im || !b || !n->pCmdCopyImageToBuffer) return -LINUX_EINVAL;
+    if (gfx_ensure_cmd(n) != 0) return -LINUX_EIO;
+    gfx_end_rp_if_active(n);
+    gfx_transition_image(n, im, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    uint32_t ox = x < im->width ? x : im->width;
+    uint32_t oy = y < im->height ? y : im->height;
+    uint32_t w = width && ox + width <= im->width ? width : (im->width - ox);
+    uint32_t h = height && oy + height <= im->height ? height : (im->height - oy);
+    if (w > 0 && h > 0) {
+        VkBufferImageCopy reg = {
+            .bufferOffset = dst_off,
+            .bufferRowLength = bytes_per_row ? (bytes_per_row / 4u) : 0u,
+            .bufferImageHeight = 0,
+            .imageSubresource = {
+                .aspectMask = im->is_depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT,
+                .mipLevel = 0,
+                .layerCount = 1,
+            },
+            .imageOffset = { (int32_t)ox, (int32_t)oy, 0 },
+            .imageExtent = { w, h, 1u },
+        };
+        n->pCmdCopyImageToBuffer(n->gfx_cmd_buf, im->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, b->buf, 1, &reg);
+    }
+    gfx_transition_image(n, im, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    return gfx_flush(n) == 0 ? 0 : -LINUX_EIO;
 }
 
 static int native_create_graphics_pipeline(void *ctx, const VkWireGraphicsPipelineDesc *desc) {
@@ -2324,6 +2358,7 @@ HostVkNative *host_vk_native_new(const HostGpu *fallback) {
         n->pCmdDraw = (void *)n->pGetDeviceProcAddr(n->device, "vkCmdDraw");
         n->pCmdDrawIndexed = (void *)n->pGetDeviceProcAddr(n->device, "vkCmdDrawIndexed");
         n->pCmdCopyBufferToImage = (void *)n->pGetDeviceProcAddr(n->device, "vkCmdCopyBufferToImage");
+        n->pCmdCopyImageToBuffer = (void *)n->pGetDeviceProcAddr(n->device, "vkCmdCopyImageToBuffer");
         n->pCmdBlitImage = (void *)n->pGetDeviceProcAddr(n->device, "vkCmdBlitImage");
         n->pCmdResolveImage = (void *)n->pGetDeviceProcAddr(n->device, "vkCmdResolveImage");
         n->pCmdPipelineBarrier = (void *)n->pGetDeviceProcAddr(n->device, "vkCmdPipelineBarrier");
@@ -2452,6 +2487,7 @@ HostVkNative *host_vk_native_new(const HostGpu *fallback) {
         .set_stencil_ref = n->has_graphics ? native_set_stencil_ref : NULL,
         .blit_image = n->has_graphics ? native_blit_image : NULL,
         .resolve_image = n->has_graphics ? native_resolve_image : NULL,
+        .copy_image_to_buffer = n->has_graphics ? native_copy_image_to_buffer : NULL,
     };
     n->decoder = host_vk_new(&api, fallback);
     if (!n->decoder) goto fail;
