@@ -732,24 +732,24 @@ static int xcompile_function(const WasmJitModule *mod, uint32_t def_idx, X64Buf 
                 if (fc.ctrl_len == 0) break;
                 continue;
             }
-            uint32_t u32; int32_t i32; int64_t i64; uint8_t u8;
+            uint32_t u32, u32_b; int32_t i32; int64_t i64; uint8_t u8, u8_b;
             if (op == 0x0c || op == 0x0d || op == 0x10 || (op >= 0x20 && op <= 0x24)) { if (xbc_u32(&r, &u32) != 0) fc.err = 1; }
             else if (op == 0x0e) { uint32_t n; if (xbc_u32(&r, &n) != 0) fc.err = 1; else for (uint32_t k = 0; k <= n; ++k) if (xbc_u32(&r, &u32) != 0) fc.err = 1; }
-            else if (op == 0x11 || (op >= 0x28 && op <= 0x3e)) { if (xbc_u32(&r, &u32) != 0 || xbc_u32(&r, &u32) != 0) fc.err = 1; }
+            else if (op == 0x11 || (op >= 0x28 && op <= 0x3e)) { if (xbc_u32(&r, &u32) != 0 || xbc_u32(&r, &u32_b) != 0) fc.err = 1; }
             else if (op == 0x3f || op == 0x40) { if (xbc_u8(&r, &u8) != 0) fc.err = 1; }
             else if (op == 0x41) { if (xbc_i32(&r, &i32) != 0) fc.err = 1; }
             else if (op == 0x42) { if (xbc_i64(&r, &i64) != 0) fc.err = 1; }
             else if (op == 0x43) { if ((size_t)(r.end - r.p) < 4) fc.err = 1; else r.p += 4; }
             else if (op == 0x44) { if ((size_t)(r.end - r.p) < 8) fc.err = 1; else r.p += 8; }
-            else if (op == 0xfc) { uint32_t sub; if (xbc_u32(&r, &sub) != 0) fc.err = 1; else if (sub == 10) { if (xbc_u8(&r, &u8) != 0 || xbc_u8(&r, &u8) != 0) fc.err = 1; } else if (sub == 11) { if (xbc_u8(&r, &u8) != 0) fc.err = 1; } }
+            else if (op == 0xfc) { uint32_t sub; if (xbc_u32(&r, &sub) != 0) fc.err = 1; else if (sub == 10) { if (xbc_u8(&r, &u8) != 0 || xbc_u8(&r, &u8_b) != 0) fc.err = 1; } else if (sub == 11) { if (xbc_u8(&r, &u8) != 0) fc.err = 1; } }
             else if (op == 0xfd) {
                 uint32_t sub;
                 if (xbc_u32(&r, &sub) != 0) fc.err = 1;
-                else if (sub <= 0x0bu || (sub >= 0x54u && sub <= 0x5du)) { if (xbc_u32(&r, &u32) != 0 || xbc_u32(&r, &u32) != 0) fc.err = 1; if (sub >= 0x54u && sub <= 0x5bu && xbc_u8(&r, &u8) != 0) fc.err = 1; }
+                else if (sub <= 0x0bu || (sub >= 0x54u && sub <= 0x5du)) { if (xbc_u32(&r, &u32) != 0 || xbc_u32(&r, &u32_b) != 0) fc.err = 1; if (sub >= 0x54u && sub <= 0x5bu && xbc_u8(&r, &u8) != 0) fc.err = 1; }
                 else if (sub == 0x0cu || sub == 0x0du) { if ((size_t)(r.end - r.p) < 16) fc.err = 1; else r.p += 16; }
                 else if (sub >= 0x15u && sub <= 0x22u) { if (xbc_u8(&r, &u8) != 0) fc.err = 1; }
             }
-            else if (op == 0xfe) { uint32_t sub; if (xbc_u32(&r, &sub) != 0) fc.err = 1; else if (sub == 0x03u) { if (xbc_u8(&r, &u8) != 0) fc.err = 1; } else if (xbc_u32(&r, &u32) != 0 || xbc_u32(&r, &u32) != 0) fc.err = 1; }
+            else if (op == 0xfe) { uint32_t sub; if (xbc_u32(&r, &sub) != 0) fc.err = 1; else if (sub == 0x03u) { if (xbc_u8(&r, &u8) != 0) fc.err = 1; } else if (xbc_u32(&r, &u32) != 0 || xbc_u32(&r, &u32_b) != 0) fc.err = 1; }
             continue;
         }
 

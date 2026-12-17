@@ -1356,6 +1356,16 @@ uint32_t kernel_files_mount_key(const KernelFiles *files, const GuestFdResource 
     return 0;
 }
 
+uint32_t kernel_files_mount_flags(const KernelFiles *files, const GuestFdResource *file) {
+    const KernelFsContext *context = files ? files->fs : NULL;
+    for (unsigned i = 0; context && file && i < context->mount_count; ++i) {
+        const KernelMount *mount = &context->mounts[i];
+        if (!mount->detached && mount->ops->owns && mount->ops->owns(mount->fs, file))
+            return mount->flags;
+    }
+    return 0;
+}
+
 int kernel_files_adopt(const KernelFiles *files, uint32_t key, int64_t handle, uint64_t kflags, GuestFdResource *out) {
     const KernelFsContext *context = files->fs;
     for (unsigned i = 0; key && context && i < context->mount_count; ++i) {

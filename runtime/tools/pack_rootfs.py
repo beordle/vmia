@@ -105,10 +105,11 @@ def host_owner(path, status):
 def write_image(archive_path, entries, hot=None):
     """Writes an ELFROOT3 image (runtime/core/fs/imagefs.h) of `entries`.
 
-    `entries` maps a guest path (bytes) to (mode, uid, gid, length, data key, data): `data` is
-    bytes, or a Copier; entries with the same data key share one copy. Large ELF files start on
-    MAPPED_ALIGN with room after them (mapped_room). If `hot` is given (guest paths), their bytes
-    are placed contiguously at the front of the data region while keeping the path index sorted.
+    `entries` maps a guest path (bytes) to (mode, uid, gid, length, data key, data[, mtime]):
+    `data` is bytes, or a Copier; entries with the same data key share one copy. `mtime` is
+    optional Unix seconds (uint32, default 0). Large ELF files start on MAPPED_ALIGN with room
+    after them (mapped_room). If `hot` is given (guest paths), their bytes are placed contiguously
+    at the front of the data region while keeping the path index sorted.
     """
     names = sorted(entries)
     hot_set = {os.fsencode(p) for p in hot} if hot else set()
@@ -118,7 +119,8 @@ def write_image(archive_path, entries, hot=None):
     data_offset = pool_end
     records, data, shared = [], [], {}
     for name in data_order:
-        mode, uid, gid, length, key, contents = entries[name]
+        entry = entries[name]
+        mode, uid, gid, length, key, contents = entry[:6]
         if key not in shared:
             head = contents.head() if isinstance(contents, Copier) else bytes(contents[:65536])
             alignment, room = mapped_room(head, length) if stat.S_ISREG(mode) else (1, length)
@@ -127,8 +129,11 @@ def write_image(archive_path, entries, hot=None):
             data.append((data_offset, contents))
             data_offset += room
     for name in names:
-        mode, uid, gid, length, key, _ = entries[name]
-        records.append(struct.pack('<QQQIIII', path_offset, shared[key], length, mode, 0, uid, gid))
+        entry = entries[name]
+        mode, uid, gid, length, key = entry[:5]
+        mtime = entry[6] if len(entry) > 6 else 0
+        mtime_u32 = max(0, min(int(mtime), 0xFFFFFFFF))
+        records.append(struct.pack('<QQQIIII', path_offset, shared[key], length, mode, mtime_u32, uid, gid))
         path_offset += len(name) + 1
     with archive_path.open('wb') as archive:
         archive.write(struct.pack('<8sQQ', b'ELFROOT3', len(names), pool_end))
@@ -171,13 +176,14 @@ def pack_rootfs(root, archive_path, folders, hot=None):
         status = path.lstat()
         name = os.fsencode('/' + path.relative_to(root).as_posix())
         mode, uid, gid = host_owner(path, status)
+        mtime = max(0, min(int(status.st_mtime), 0xFFFFFFFF))
         if stat.S_ISLNK(status.st_mode):
             target = os.readlink(os.fsencode(path))
-            entries[name] = mode, uid, gid, len(target), name, target
+            entries[name] = mode, uid, gid, len(target), name, target, mtime
         elif stat.S_ISREG(status.st_mode) and path.resolve() != archive_path:
-            entries[name] = mode, uid, gid, status.st_size, (status.st_dev, status.st_ino), Copier(path)
+            entries[name] = mode, uid, gid, status.st_size, (status.st_dev, status.st_ino), Copier(path), mtime
         elif stat.S_ISDIR(status.st_mode):
-            entries[name] = mode, uid, gid, 0, name, b''
+            entries[name] = mode, uid, gid, 0, name, b'', mtime
 
     for folder in folders:
         top = root / folder
@@ -206,20 +212,21 @@ def pack_rootfs_tar(tar_path, archive_path, hot=None):
                 continue
             name = os.fsencode('/' + relative)
             mode = member.mode & 0o7777
+            mtime = max(0, min(int(member.mtime), 0xFFFFFFFF))
             if member.isdir():
-                entries[name] = 0o040000 | mode, member.uid, member.gid, 0, name, b''
+                entries[name] = 0o040000 | mode, member.uid, member.gid, 0, name, b'', mtime
             elif member.issym():
                 target = os.fsencode(member.linkname)
-                entries[name] = 0o120000 | mode, member.uid, member.gid, len(target), name, target
+                entries[name] = 0o120000 | mode, member.uid, member.gid, len(target), name, target, mtime
             elif member.isfile():
                 contents = tar.extractfile(member).read()
                 regular[relative] = name
-                entries[name] = 0o100000 | mode, member.uid, member.gid, len(contents), name, contents
+                entries[name] = 0o100000 | mode, member.uid, member.gid, len(contents), name, contents, mtime
             elif member.islnk():
                 source = os.path.normpath(member.linkname.lstrip('/')).replace(os.sep, '/')
                 if source in regular:
                     first = entries[regular[source]]
-                    entries[name] = 0o100000 | mode, member.uid, member.gid, first[3], first[4], first[5]
+                    entries[name] = 0o100000 | mode, member.uid, member.gid, first[3], first[4], first[5], mtime
     write_image(archive_path, entries, hot=hot)
 
 
