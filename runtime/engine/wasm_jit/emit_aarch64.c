@@ -1040,8 +1040,8 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
     uint32_t extra_locals = 0;
     const uint8_t *decls_start = r.p;
     for (uint32_t g = 0; g < decl_groups; ++g) {
-        uint32_t cnt;
-        uint8_t vt;
+        uint32_t cnt = 0;
+        uint8_t vt = 0;
         if (bc_u32(&r, &cnt) != 0 || bc_u8(&r, &vt) != 0) return -1;
         if (cnt > 65536 || extra_locals > 65536 - cnt) return -1;
         extra_locals += cnt;
@@ -1059,8 +1059,8 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
         Bc dr = {decls_start, r.p};
         uint32_t at = ftype->param_count;
         for (uint32_t g = 0; g < decl_groups; ++g) {
-            uint32_t cnt;
-            uint8_t vt;
+            uint32_t cnt = 0;
+            uint8_t vt = 0;
             (void)bc_u32(&dr, &cnt);
             (void)bc_u8(&dr, &vt);
             for (uint32_t k = 0; k < cnt; ++k) local_types[at++] = vt;
