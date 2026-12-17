@@ -213,3 +213,6 @@
         {"vkCmdEndRenderPass2KHR", (void *)vkCmdEndRenderPass2_impl},
         {"vkCmdNextSubpass2KHR", (void *)vkCmdNextSubpass2_impl},
         {"vkGetPhysicalDeviceExternalBufferPropertiesKHR", (void *)vkGetPhysicalDeviceExternalBufferProperties_impl},
+        {"vkGetImageDrmFormatModifierPropertiesEXT", (void *)vkGetImageDrmFormatModifierPropertiesEXT_impl},
+        {"vkImportSemaphoreFdKHR", (void *)vkImportSemaphoreFdKHR_impl},
+        {"vkGetSemaphoreFdKHR", (void *)vkGetSemaphoreFdKHR_impl},
