@@ -362,6 +362,7 @@ static int oci_get(OciClient *c, const char *path, const char *accept, const Byt
 typedef struct {
     char *path; // normalized "/a/b"
     uint32_t mode;
+    uint32_t mtime;
     uint32_t uid, gid;
     unsigned char *data;
     size_t len;
@@ -493,13 +494,18 @@ static int oci_tar_entry(void *ctx, const TarEntry *e) {
 
     if (oci_tree_ensure_parents(t, full)) return 1;
     uint32_t perm = e->mode & 07777u;
+    uint32_t mtime = e->mtime <= 0 ? 0u : (e->mtime > (int64_t)UINT32_MAX ? UINT32_MAX : (uint32_t)e->mtime);
 
     if (e->type == TAR_DIRECTORY) {
-        return oci_tree_put(t, full, 0040000u | perm, e->uid, e->gid) ? 0 : 1;
+        OciEntry *ent = oci_tree_put(t, full, 0040000u | perm, e->uid, e->gid);
+        if (!ent) return 1;
+        ent->mtime = mtime;
+        return 0;
     }
     if (e->type == TAR_SYMLINK) {
         OciEntry *ent = oci_tree_put(t, full, 0120000u | perm, e->uid, e->gid);
         if (!ent) return 1;
+        ent->mtime = mtime;
         size_t l = strlen(e->link);
         ent->data = malloc(l ? l : 1);
         if (!ent->data) return 1;
@@ -522,6 +528,7 @@ static int oci_tar_entry(void *ctx, const TarEntry *e) {
             free(copy);
             return 1;
         }
+        ent->mtime = mtime;
         ent->data = copy;
         ent->len = flen;
         return 0;
@@ -529,6 +536,7 @@ static int oci_tar_entry(void *ctx, const TarEntry *e) {
     if (e->type == TAR_FILE) {
         OciEntry *ent = oci_tree_put(t, full, 0100000u | perm, e->uid, e->gid);
         if (!ent) return 1;
+        ent->mtime = mtime;
         if (e->size > 0) {
             ent->data = malloc((size_t)e->size);
             if (!ent->data) return 1;
@@ -656,7 +664,7 @@ static int oci_write_elfroot3(OciTree *t, const char *out_path) {
         put_u64_le(rec + 8, data_off);
         put_u64_le(rec + 16, len);
         put_u32_le(rec + 24, sorted[i]->mode);
-        put_u32_le(rec + 28, 0);
+        put_u32_le(rec + 28, sorted[i]->mtime);
         put_u32_le(rec + 32, sorted[i]->uid);
         put_u32_le(rec + 36, sorted[i]->gid);
         failed = instance_file_write(file, rec, sizeof(rec));

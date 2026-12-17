@@ -262,13 +262,13 @@ static int step_instr(const uint8_t *buf, size_t len, size_t pos, Instr *out) {
         } else {
             if (rd_sleb(&r, &bt) != 0) return -1;
         }
-        uint32_t n, tmp;
+        uint32_t n, tmp, tmp2;
         if (rd_uleb(&r, &n) != 0 || n > 65536) return -1;
         for (uint32_t i = 0; i < n; ++i) {
             uint8_t ck;
             if (rd_u8(&r, &ck) != 0) return -1;
             if (ck == 0 || ck == 1) {
-                if (rd_uleb(&r, &tmp) != 0 || rd_uleb(&r, &tmp) != 0) return -1;
+                if (rd_uleb(&r, &tmp) != 0 || rd_uleb(&r, &tmp2) != 0) return -1;
             } else {
                 if (rd_uleb(&r, &tmp) != 0) return -1;
             }
@@ -327,20 +327,20 @@ static int step_instr(const uint8_t *buf, size_t len, size_t pos, Instr *out) {
         if (rd_skip(&r, 8) != 0) return -1;
         break;
     case 0xfc: {
-        uint32_t tmp;
+        uint32_t tmp, tmp2;
         if (rd_uleb(&r, &imm0) != 0) return -1;
         if (imm0 == 8 || imm0 == 10 || imm0 == 12 || imm0 == 14) {
-            if (rd_uleb(&r, &tmp) != 0 || rd_uleb(&r, &tmp) != 0) return -1;
+            if (rd_uleb(&r, &tmp) != 0 || rd_uleb(&r, &tmp2) != 0) return -1;
         } else if (imm0 >= 9 && imm0 <= 17) {
             if (rd_uleb(&r, &tmp) != 0) return -1;
         }
         break;
     }
     case 0xfd: {
-        uint32_t tmp;
+        uint32_t tmp, tmp2;
         if (rd_uleb(&r, &imm0) != 0) return -1;
         if (imm0 <= 11 || (imm0 >= 84 && imm0 <= 91)) {
-            if (rd_uleb(&r, &tmp) != 0 || rd_uleb(&r, &tmp) != 0) return -1;
+            if (rd_uleb(&r, &tmp) != 0 || rd_uleb(&r, &tmp2) != 0) return -1;
             if (imm0 >= 84 && imm0 <= 91) {
                 if (rd_skip(&r, 1) != 0) return -1;
             }
@@ -352,19 +352,19 @@ static int step_instr(const uint8_t *buf, size_t len, size_t pos, Instr *out) {
         break;
     }
     case 0xfe: { // WebAssembly Threads / Atomics
-        uint32_t tmp;
+        uint32_t tmp, tmp2;
         if (rd_uleb(&r, &imm0) != 0) return -1;
         if (imm0 == 0x03) {
             if (rd_skip(&r, 1) != 0) return -1;
         } else {
-            if (rd_uleb(&r, &tmp) != 0 || rd_uleb(&r, &tmp) != 0) return -1;
+            if (rd_uleb(&r, &tmp) != 0 || rd_uleb(&r, &tmp2) != 0) return -1;
         }
         break;
     }
     default:
         if (op >= 0x28 && op <= 0x3e) {
-            uint32_t tmp;
-            if (rd_uleb(&r, &tmp) != 0 || rd_uleb(&r, &tmp) != 0) return -1;
+            uint32_t tmp, tmp2;
+            if (rd_uleb(&r, &tmp) != 0 || rd_uleb(&r, &tmp2) != 0) return -1;
         }
         break;
     }

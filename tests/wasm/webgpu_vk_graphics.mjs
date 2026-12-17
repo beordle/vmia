@@ -85,8 +85,15 @@ const mockDevice = {
     return {desc};
   },
   createTexture(desc) {
-    const tex = {desc, createView() { return {tex}; }, destroy() { log.push({op: 'destroyTexture'}); }};
-    log.push({op: 'createTexture', size: desc.size, format: desc.format, sampleCount: desc.sampleCount || 1});
+    const tex = {
+      desc,
+      createView(vdesc) {
+        if (vdesc?.dimension) log.push({op: 'createView', dimension: vdesc.dimension});
+        return {tex, dimension: vdesc?.dimension || '2d', baseMipLevel: vdesc?.baseMipLevel ?? 0, mipLevelCount: vdesc?.mipLevelCount ?? (desc.mipLevelCount || 1)};
+      },
+      destroy() { log.push({op: 'destroyTexture'}); },
+    };
+    log.push({op: 'createTexture', size: desc.size, format: desc.format, sampleCount: desc.sampleCount || 1, mipLevelCount: desc.mipLevelCount || 1});
     return tex;
   },
   createShaderModule(desc) {
@@ -94,7 +101,15 @@ const mockDevice = {
     return {code: desc.code};
   },
   createBuffer(desc) {
-    return {desc, destroy() {}};
+    const backing = new Uint8Array(desc.size || 256);
+    return {
+      desc,
+      backing,
+      mapAsync() { return Promise.resolve(); },
+      getMappedRange() { return backing.buffer; },
+      unmap() {},
+      destroy() {},
+    };
   },
   createBindGroup(desc) {
     log.push({op: 'createBindGroup', entries: desc.entries.length});
@@ -129,8 +144,8 @@ const mockDevice = {
         });
         return {
           setPipeline() { log.push({op: 'setPipeline'}); },
-          setBindGroup() {},
-          setVertexBuffer() {},
+          setBindGroup(g) { log.push({op: 'setBindGroup', g}); },
+          setVertexBuffer(slot, _buf, off) { log.push({op: 'setVertexBuffer', slot, off}); },
           setViewport(x, y, w, h, minD, maxD) { log.push({op: 'setViewport', x, y, w, h, minD, maxD}); },
           setScissorRect(x, y, w, h) { log.push({op: 'setScissorRect', x, y, w, h}); },
           setStencilReference(ref) { log.push({op: 'setStencilReference', ref}); },
@@ -140,6 +155,13 @@ const mockDevice = {
       },
       copyBufferToBuffer() { log.push({op: 'copyBufferToBuffer'}); },
       copyTextureToTexture() { log.push({op: 'copyTextureToTexture'}); },
+      copyTextureToBuffer(src, dst, size) {
+        log.push({op: 'copyTextureToBuffer', origin: src.origin, bytesPerRow: dst.bytesPerRow, size});
+        // Fill 2 rows of 2x2 RGBA8 pixels (8 bytes/row) into aligned staging buffer
+        const bpr = dst.bytesPerRow;
+        dst.buffer.backing.set([0xde, 0xad, 0xbe, 0xef, 0x11, 0x22, 0x33, 0x44], 0);
+        dst.buffer.backing.set([0xaa, 0xbb, 0xcc, 0xdd, 0x55, 0x66, 0x77, 0x88], bpr);
+      },
       finish() { return {cmdBuf: true}; },
     };
   },
@@ -189,8 +211,9 @@ assert.equal(vk.createImage(3, 128, 128, 97), 0);   // MRT color 1 (RGBA16F)
 assert.equal(vk.createImage(4, 128, 128, 129), 0);  // Depth24PlusStencil8
 assert.equal(vk.createBuffer(50, 256), 0);
 assert.equal(vk.createBuffer(51, 256), 0);
+assert.equal(vk.createShaderWGSL(12, '@group(0) @binding(0) var<uniform> u: vec4<f32>; @fragment fn main() -> @location(0) vec4<f32> { return u; }'), 0);
 assert.equal(vk.createGraphicsPipeline(21, {
-  vsShaderId: 10, fsShaderId: 11,
+  vsShaderId: 10, fsShaderId: 12,
   colorCount: 2, colorFormats: [37, 97],
   depthFormat: 129, depthTest: true, depthWrite: true, depthCompareOp: 1, // less
   topology: 3, cullMode: 2, frontFace: 1, // back + cw
@@ -219,6 +242,9 @@ vk.setScissor(-10, -5, 500, 500);          // Clamped to (0, 0, 128, 128)
 vk.setStencilRef(7);
 const uboBind = [{binding: 0, bufId: 50, offset: 0, range: 64}];
 assert.equal(vk.draw(21, 6, 1, 0, 0, [], uboBind), 0);
+// Creating and destroying a transient unbound staging buffer must NOT evict cached BindGroups!
+assert.equal(vk.createBuffer(99, 64), 0);
+vk.destroyBuffer(99);
 assert.equal(vk.draw(21, 6, 1, 0, 0, [], uboBind), 0); // Must hit BindGroup cache!
 vk.endRenderPass();
 assert.equal(vk.copyBuffer(50, 51, 0, 0, 64), 0);     // Batched into same CommandEncoder!
@@ -239,6 +265,8 @@ assert.equal(log.filter(e => e.op === 'createCommandEncoder').length, 1, 'Expect
 assert.equal(log.filter(e => e.op === 'submit').length, 1, 'Expected single batched queue.submit');
 assert.equal(log.filter(e => e.op === 'copyBufferToBuffer').length, 1);
 assert.equal(log.filter(e => e.op === 'createBindGroup').length, 1, 'Expected BindGroup cache hit across 3 draws');
+assert.equal(log.filter(e => e.op === 'setPipeline').length, 2, 'Expected redundant setPipeline elided within pass 1');
+assert.equal(log.filter(e => e.op === 'setBindGroup').length, 2, 'Expected redundant setBindGroup elided within pass 1');
 
 // 4. Exercise SPIR-V UNIFORM_TEXEL_BUFFER (GLSL samplerBuffer / texelFetch) -> storage buffer lowering
 const spvTexelBufFS = new Uint8Array(new Uint32Array([
@@ -292,4 +320,146 @@ assert.equal(log.filter(e => e.op === 'copyTextureToTexture').length, 1);
 assert.equal(log.filter(e => e.op === 'draw' && e.vc === 3).length, 1, 'Expected fullscreen-triangle blit draw');
 assert.equal(log.filter(e => e.op === 'submit').length, 1, 'Expected resolve + 2 blits batched in 1 submit');
 
-console.log('vk: naga spv-in (incl. UNIFORM_TEXEL_BUFFER) + WebGPUVk graphics (Blend/Cull/Stencil + MRT + MSAA/Resolve + Blit + Viewport/Scissor + CommandEncoder batching + BindGroup cache) ok');
+// 6. Exercise SPIR-V PushConstant -> @group(3) @binding(30) var<uniform> lowering
+const spvPushConstFS = new Uint8Array(new Uint32Array([
+  0x07230203, 0x00010000, 0x00000000, 20, 0,
+  (2 << 16) | 17, 1,                                 // OpCapability Shader
+  (3 << 16) | 14, 0, 1,                              // OpMemoryModel Logical GLSL450
+  (6 << 16) | 15, 4, 4, 0x6e69616d, 0, 9,            // OpEntryPoint Fragment %4 "main" %9
+  (3 << 16) | 16, 4, 7,                              // OpExecutionMode %4 OriginUpperLeft
+  (4 << 16) | 71, 9, 30, 0,                          // OpDecorate %9 Location 0
+  (3 << 16) | 71, 10, 2,                             // OpDecorate %10 Block
+  (5 << 16) | 72, 10, 0, 35, 0,                      // OpMemberDecorate %10 0 Offset 0
+  (2 << 16) | 19, 1,                                 // %1 = OpTypeVoid
+  (3 << 16) | 33, 2, 1,                              // %2 = OpTypeFunction %1
+  (3 << 16) | 22, 5, 32,                             // %5 = OpTypeFloat 32
+  (4 << 16) | 23, 6, 5, 4,                           // %6 = OpTypeVector %5 4
+  (4 << 16) | 32, 8, 3, 6,                           // %8 = OpTypePointer Output %6
+  (4 << 16) | 59, 8, 9, 3,                           // %9 = OpVariable %8 Output
+  (3 << 16) | 30, 10, 6,                             // %10 = OpTypeStruct %6
+  (4 << 16) | 32, 11, 9, 10,                         // %11 = OpTypePointer PushConstant(9) %10
+  (4 << 16) | 59, 11, 12, 9,                         // %12 = OpVariable %11 PushConstant(9)
+  (4 << 16) | 21, 13, 32, 1,                         // %13 = OpTypeInt 32 1 (i32)
+  (4 << 16) | 43, 13, 14, 0,                         // %14 = OpConstant %13 0
+  (4 << 16) | 32, 15, 9, 6,                          // %15 = OpTypePointer PushConstant(9) %6
+  (5 << 16) | 54, 1, 4, 0, 2,                        // %4 = OpFunction %1 None %2
+  (2 << 16) | 248, 3,                                // %3 = OpLabel
+  (5 << 16) | 65, 15, 16, 12, 14,                    // %16 = OpAccessChain %15 %12 %14
+  (4 << 16) | 61, 6, 17, 16,                         // %17 = OpLoad %6 %16
+  (3 << 16) | 62, 9, 17,                             // OpStore %9 %17
+  (1 << 16) | 253,                                   // OpReturn
+  (1 << 16) | 56,                                    // OpFunctionEnd
+]).buffer);
+const pcRes = vk.compileSpirvNaga(spvPushConstFS);
+assert.equal(pcRes.ok, true, `PushConstant SPIR-V lowering failed: ${pcRes.error}`);
+assert.ok(pcRes.wgsl.includes('@group(3) @binding(30)'), `Expected @group(3) @binding(30) in WGSL: ${pcRes.wgsl}`);
+assert.equal(pcRes.bindings.length, 1);
+assert.equal(pcRes.bindings[0].group, 3);
+assert.equal(pcRes.bindings[0].binding, 30);
+assert.equal(pcRes.bindings[0].kind, 'uniform');
+
+// 7. Exercise Mipmap image creation (mipLevels=4) + mip 0 -> mip 1 blit downscale
+log.length = 0;
+assert.equal(vk.createImage(70, 64, 64, 37, 3 << 20), 0); // mipLevels = 3 + 1 = 4
+assert.equal(log.find(e => e.op === 'createTexture').mipLevelCount, 4);
+assert.equal(vk.blitImage(70, 70, 0, 0, 64, 64, 0, 0, 32, 32, 1 | (0 << 8) | (1 << 16)), 0);
+vk.flushFrame();
+assert.equal(log.filter(e => e.op === 'draw' && e.vc === 3).length, 1, 'Expected mip 0 -> mip 1 blit draw');
+
+// 8. Exercise CubeMap (6 layers) & 2D Array (4 layers) texture creation and view dimensions
+log.length = 0;
+assert.equal(vk.createImage(90, 32, 32, 37, 1 << 26), 0); // CubeMap (6 faces)
+assert.equal(vk.createImage(91, 32, 32, 37, 3 << 12), 0); // 2D Array (3 + 1 = 4 layers)
+const texEvs = log.filter(e => e.op === 'createTexture');
+assert.deepEqual(texEvs[0].size, [32, 32, 6]);
+assert.deepEqual(texEvs[1].size, [32, 32, 4]);
+const viewDims = log.filter(e => e.op === 'createView').map(e => e.dimension);
+assert.ok(viewDims.includes('cube'), 'Expected cube sampleView');
+assert.ok(viewDims.includes('2d-array'), 'Expected 2d-array sampleView');
+// A mipmapped cube map: layers and mip levels have their own bits of the image word.
+log.length = 0;
+assert.equal(vk.createImage(92, 32, 32, 37, (1 << 26) | (2 << 20)), 0);
+const cubeMip = log.find(e => e.op === 'createTexture');
+assert.deepEqual(cubeMip.size, [32, 32, 6]);
+assert.equal(cubeMip.mipLevelCount, 3);
+
+// 9. Exercise Wasm imports() cached memory views & scratch vk_draw decoder (incl. after memory.grow)
+log.length = 0;
+const wasmMem = new WebAssembly.Memory({initial: 1});
+const imp = vk.imports(() => wasmMem);
+const writeDrawArgs = (vbOff, bindOff, vbId, vbByteOff, bufId, bRange) => {
+  const view = new DataView(wasmMem.buffer);
+  view.setUint32(vbOff + 0, vbId, true);
+  view.setUint32(vbOff + 4, vbByteOff, true);
+  view.setUint32(bindOff + 0, 0, true);      // binding 0
+  view.setUint32(bindOff + 4, bufId, true);  // bufId
+  view.setUint32(bindOff + 8, 0, true);      // offset lo
+  view.setUint32(bindOff + 12, 0, true);     // offset hi
+  view.setUint32(bindOff + 16, bRange, true);// range lo
+  view.setUint32(bindOff + 20, 0, true);     // range hi
+};
+writeDrawArgs(64, 128, 50, 16, 50, 64);
+assert.equal(vk.beginRenderPass(2, 4, null, null, [{imgId: 3, clearColor: null}], null), 0);
+assert.equal(imp.vk_draw(21, 3, 1, 0, 0, 64, 1, 128, 1), 0);
+wasmMem.grow(1); // Invalidates cached ArrayBuffer; u8/dv must refresh automatically
+writeDrawArgs(64, 128, 51, 32, 50, 64);
+assert.equal(imp.vk_draw(21, 6, 1, 0, 0, 64, 1, 128, 1), 0);
+vk.flushFrame();
+const vbs = log.filter(e => e.op === 'setVertexBuffer');
+assert.equal(vbs.length, 2);
+assert.equal(vbs[0].off, 16);
+assert.equal(vbs[1].off, 32);
+assert.equal(log.filter(e => e.op === 'setPipeline').length, 1, 'Expected single setPipeline across 2 vk_draw calls');
+assert.equal(log.filter(e => e.op === 'setBindGroup').length, 1, 'Expected single setBindGroup across 2 vk_draw calls');
+
+// 9. Exercise integer color target (R16Uint, format 74) paired with float-output FS (Zink u_blitter)
+log.length = 0;
+assert.equal(vk.createGraphicsPipeline(23, {vsShaderId: 10, fsShaderId: 11, colorFormat: 74, topology: 3, blend: true}), 0);
+const patchedMod = log.find(e => e.op === 'createShaderModule');
+assert.ok(patchedMod, 'Expected patched integer-output fragment shader module for R16Uint target');
+const intPipe = log.find(e => e.op === 'createRenderPipeline');
+assert.equal(intPipe.colorFormat, 'r16uint');
+assert.equal(intPipe.blend0, null, 'Blending must be disabled on integer color targets');
+
+
+
+// 10. Exercise GL 4.3+ WebGPU compat: 1D texture with COLOR_ATTACHMENT bit, VS/FS interface reconciliation, compute dispatch padding
+log.length = 0;
+assert.equal(vk.createImage(70, 256, 1, 109, (1 << 27) | 0x10), 0); // VK_IMAGE_TYPE_1D + COLOR_ATTACHMENT_BIT
+assert.equal(vk.beginRenderPass(70, 0), 0); // 1D image safely skipped as render pass target
+assert.equal(vk.createShaderWGSL(71, `
+struct VsOut {
+  @builtin(position) pos: vec4<f32>,
+  @location(0) col: vec4<f32>,
+  @location(1) norm: vec4<f32>,
+}
+@vertex fn main() -> VsOut { return VsOut(vec4<f32>(0.0), vec4<f32>(1.0), vec4<f32>(0.0)); }
+`), 0);
+assert.equal(vk.createShaderWGSL(72, `
+@fragment fn main(@location(0) @interpolate(flat) c: vec4<f32>, @location(1) n: vec3<f32>, @location(2) extra: vec2<f32>) -> @location(0) vec4<f32> {
+  return vec4<f32>(c.rgb + n + vec3<f32>(extra, 0.0), 1.0);
+}
+`), 0);
+const shaderCodesBefore = log.filter(e => e.op === 'createShaderModule').length;
+assert.equal(vk.createGraphicsPipeline(73, {vsShaderId: 71, fsShaderId: 72, colorFormat: 37, topology: 3}), 0);
+assert.ok(log.filter(e => e.op === 'createShaderModule').length >= shaderCodesBefore + 2, 'Expected both VS and FS patched for flat/vec4->vec3/missing-loc');
+
+// 11. Exercise copyImageToBuffer (glReadPixels / GPU picking readback with 256B row stride unpacking)
+log.length = 0;
+assert.equal(vk.createBuffer(80, 128), 0);
+let readbackWoken = false;
+assert.equal(vk.copyImageToBuffer(61, 80, 4, 8, 2, 2, 8, 16, () => { readbackWoken = true; }), 0);
+await new Promise(r => setTimeout(r, 0));
+assert.equal(readbackWoken, true, 'Expected wake callback after copyImageToBuffer readback');
+const c2b = log.find(e => e.op === 'copyTextureToBuffer');
+assert.deepEqual(c2b.origin, [4, 8, 0]);
+assert.equal(c2b.bytesPerRow, 256);
+const rbMem = new WebAssembly.Memory({initial: 1});
+const rbImp = vk.imports(() => rbMem);
+assert.equal(rbImp.vk_read_buffer(80, 16, 0, 0, 16), 0);
+assert.deepEqual(
+  Array.from(new Uint8Array(rbMem.buffer, 0, 16)),
+  [0xde, 0xad, 0xbe, 0xef, 0x11, 0x22, 0x33, 0x44, 0xaa, 0xbb, 0xcc, 0xdd, 0x55, 0x66, 0x77, 0x88],
+);
+
+console.log('vk: naga spv-in (incl. UNIFORM_TEXEL_BUFFER + PushConstant) + WebGPUVk graphics (Blend/Cull/Stencil + MRT + MSAA/Resolve + Mipmap Blit + CopyImageToBuffer + GL4.3 compat + CubeMap/2DArray + Integer color target + Viewport/Scissor + CommandEncoder batching + BindGroup cache + cached memory views) ok');

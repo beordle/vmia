@@ -144,13 +144,24 @@ typedef struct KernelSchedThread {
     unsigned polled : 1; // poller holds the native wait storage
     unsigned due : 1;     // its deadline passed
     uint32_t worker_id;   // worker running this thread while state == KERNEL_THREAD_RUNNING
-    uint8_t pin_worker0;  // if nonzero, only worker 0 may dequeue this thread (e.g. browser GPU owner)
+    // The worker this thread may run on, plus one; 0: any. A host pins a thread whose state one
+    // worker holds and the others cannot reach: worker 0 owns the browser's GPU handles, and a
+    // native wasm guest's thread lives in the instance of the worker that first ran it.
+    uint32_t pinned;
     KernelSchedTimer timer;
     struct KernelSched *sched;
     struct KernelSchedThread *next, *prev;
     struct KernelSchedThread *passive_next, **passive_link;
     struct KernelSchedThread *native_next, **native_link;
 } KernelSchedThread;
+
+static inline void kernel_sched_pin(KernelSchedThread *thread, uint32_t worker_id) {
+    thread->pinned = worker_id + 1;
+}
+static inline void kernel_sched_unpin(KernelSchedThread *thread) { thread->pinned = 0; }
+static inline int kernel_sched_may_run_on(const KernelSchedThread *thread, uint32_t worker_id) {
+    return !thread->pinned || thread->pinned == worker_id + 1;
+}
 
 // The worker runs `thread` for one slice: where it was preempted, or its parked call again (the
 // same system call: the dispatcher settles the park, kernel_park_resume), or its hold again
