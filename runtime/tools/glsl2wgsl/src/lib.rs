@@ -2043,8 +2043,27 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
         for &(th, mi) in &clip_struct_patches {
             if let TypeInner::Struct { ref members, span } = module.types[th].inner {
                 let mut new_members = members.clone();
-                let is_arr = matches!(module.types[new_members[mi].ty].inner, TypeInner::Array { .. });
-                new_members[mi].ty = f32_ty;
+                let arr_len: u32 = match module.types[new_members[mi].ty].inner {
+                    TypeInner::Array { size: naga::ArraySize::Constant(n), .. } => n.get().min(4),
+                    TypeInner::Array { .. } => 1,
+                    _ => 0,
+                };
+                let clip_ty = match arr_len {
+                    2 => module.types.insert(
+                        naga::Type { name: None, inner: TypeInner::Vector { size: naga::VectorSize::Bi, scalar: naga::Scalar::F32 } },
+                        naga::Span::UNDEFINED,
+                    ),
+                    3 => module.types.insert(
+                        naga::Type { name: None, inner: TypeInner::Vector { size: naga::VectorSize::Tri, scalar: naga::Scalar::F32 } },
+                        naga::Span::UNDEFINED,
+                    ),
+                    4 => module.types.insert(
+                        naga::Type { name: None, inner: TypeInner::Vector { size: naga::VectorSize::Quad, scalar: naga::Scalar::F32 } },
+                        naga::Span::UNDEFINED,
+                    ),
+                    _ => f32_ty,
+                };
+                new_members[mi].ty = clip_ty;
                 new_members[mi].binding = Some(naga::Binding::Location {
                     location: 12,
                     interpolation: Some(naga::Interpolation::Perspective),
@@ -2056,7 +2075,7 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                     inner: TypeInner::Struct { members: new_members, span },
                 };
                 module.types.replace(th, new_ty);
-                if is_arr {
+                if arr_len >= 1 {
                     for ep in module.entry_points.iter_mut() {
                         let mut to_fix: Vec<(Handle<naga::Expression>, Handle<naga::Expression>)> = Vec::new();
                         for (eh, expr) in ep.function.expressions.iter() {
@@ -2077,17 +2096,37 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                                 base: arr_h,
                                 index: 0,
                             };
-                            new_comps[mi] = eh;
+                            let (first_emit, clip_val_eh) = if arr_len == 1 {
+                                (None, eh)
+                            } else {
+                                let mut elems = vec![eh];
+                                let mut first_new: Option<Handle<naga::Expression>> = None;
+                                for k in 1..arr_len {
+                                    let ek = ep.function.expressions.append(
+                                        naga::Expression::AccessIndex { base: arr_h, index: k },
+                                        naga::Span::UNDEFINED,
+                                    );
+                                    if first_new.is_none() { first_new = Some(ek); }
+                                    elems.push(ek);
+                                }
+                                let vec_eh = ep.function.expressions.append(
+                                    naga::Expression::Compose { ty: clip_ty, components: elems },
+                                    naga::Span::UNDEFINED,
+                                );
+                                (first_new.or(Some(vec_eh)), vec_eh)
+                            };
+                            new_comps[mi] = clip_val_eh;
                             let new_eh = ep.function.expressions.append(
                                 naga::Expression::Compose { ty: th, components: new_comps },
                                 naga::Span::UNDEFINED,
                             );
+                            let emit_start = first_emit.unwrap_or(new_eh);
                             let mut new_body = naga::Block::new();
                             for (stmt, span) in std::mem::take(&mut ep.function.body).span_into_iter() {
                                 if let naga::Statement::Return { value: Some(rv) } = stmt {
                                     if rv == eh {
                                         new_body.push(
-                                            naga::Statement::Emit(naga::Range::new_from_bounds(new_eh, new_eh)),
+                                            naga::Statement::Emit(naga::Range::new_from_bounds(emit_start, new_eh)),
                                             span,
                                         );
                                         new_body.push(naga::Statement::Return { value: Some(new_eh) }, span);

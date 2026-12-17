@@ -62,6 +62,7 @@ async function webgpuScreen(canvas) {
     'float32-filterable',
     'indirect-first-instance',
     'depth-clip-control',
+    'depth32float-stencil8',
     'rg11b10ufloat-renderable',
     'texture-compression-bc',
   ];

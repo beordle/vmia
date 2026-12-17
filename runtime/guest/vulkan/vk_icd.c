@@ -311,6 +311,7 @@ typedef struct {
     uint8_t base_layer;
     uint8_t view_type;
     uint8_t is_srgb;
+    uint8_t mip_count;
 } VmiaImageView;
 
 typedef struct {
@@ -621,7 +622,7 @@ static void vkGetPhysicalDeviceFeatures_impl(VmiaPhysDev *pd, void *features_out
     f[10] = 1; // drawIndirectFirstInstance
     f[11] = 1; // depthClamp
     f[12] = 1; // depthBiasClamp
-    f[13] = 1; // fillModeNonSolid
+    f[13] = 1; // fillModeNonSolid (emulated via line-list wireframe expansion in webgpu_vk.mjs)
     f[14] = 1; // depthBounds
     f[15] = 1; // wideLines
     f[17] = 1; // alphaToOne
@@ -1444,7 +1445,8 @@ static void vkUpdateDescriptorSetWithTemplate_impl(VmiaDevice *dev, VkHandle64 d
                 uint64_t samp_packed = (uint64_t)samp_id
                     | ((uint64_t)(iv ? iv->base_mip : 0u) << 32)
                     | ((uint64_t)(iv ? iv->base_layer : 0u) << 40)
-                    | ((uint64_t)(iv ? iv->is_srgb : 0u) << 48);
+                    | ((uint64_t)(iv ? iv->is_srgb : 0u) << 48)
+                    | ((uint64_t)(iv ? (iv->mip_count & 0xFu) : 0u) << 49);
                 uint32_t idx = ds->count++;
                 ds->bindings[idx] = (VkWireBinding){0x80000000u | (e->dst_binding + e->dst_array_elem + j), 0, img_packed, samp_packed};
                 ds->is_dynamic[idx] = 0;
@@ -1524,7 +1526,8 @@ static void vkUpdateDescriptorSets_impl(VmiaDevice *dev, uint32_t wcount, const 
                 uint64_t samp_packed = (uint64_t)samp_id
                     | ((uint64_t)(iv ? iv->base_mip : 0u) << 32)
                     | ((uint64_t)(iv ? iv->base_layer : 0u) << 40)
-                    | ((uint64_t)(iv ? iv->is_srgb : 0u) << 48);
+                    | ((uint64_t)(iv ? iv->is_srgb : 0u) << 48)
+                    | ((uint64_t)(iv ? (iv->mip_count & 0xFu) : 0u) << 49);
                 ds_set_binding(ds, (VkWireBinding){0x80000000u | (base_b + j), 0, img_packed, samp_packed}, 0);
             }
         } else if ((dtype == 4 || dtype == 5) && tviews) {
@@ -2154,13 +2157,29 @@ static VkResult vkEnumerateInstanceExtensionProperties_impl(const char *layer, u
 }
 
 static void vkGetPhysicalDeviceFormatProperties_impl(VmiaPhysDev *pd, uint32_t fmt, void *out) {
-    (void)pd; (void)fmt;
+    (void)pd;
     if (!out) return;
     uint32_t *p = out;
     uint32_t all = 0x0001ffffu; // all Vulkan 1.0/1.1 linear/optimal/buffer format features
-    p[0] = all; // linearTilingFeatures
-    p[1] = all; // optimalTilingFeatures
-    p[2] = all; // bufferFeatures
+    // WebGPU has no writable storage texel buffers (bits 4..5 = STORAGE_TEXEL_BUFFER[_ATOMIC]_BIT),
+    // and glsl2wgsl's UNIFORM_TEXEL_BUFFER (bit 3) lowering maps Dim=Buffer to array<vec4<32b>>
+    // (16B/texel), so advertise bit 3 only for 128-bit formats (RGBA32UI/I/F = 107/108/109).
+    // This keeps GL_RGBA32F TBOs working while routing RGBA8 PBO unpack/pack through native
+    // vkCmdCopyBufferToImage / vkCmdCopyImageToBuffer.
+    uint32_t buf_feats = all & ~0x0038u;
+    if (fmt == 107u || fmt == 108u || fmt == 109u) buf_feats |= 0x0008u;
+    // WebGPU core does not support 16-bit UNORM/SNORM textures (only vertex buffer formats);
+    // advertise 0 image tiling features so Mesa Zink promotes GL_R16/RG16/RGBA16 to a supported format.
+    if (fmt == 70u || fmt == 71u || fmt == 77u || fmt == 78u ||
+        fmt == 84u || fmt == 85u || fmt == 91u || fmt == 92u) {
+        p[0] = 0u;
+        p[1] = 0u;
+        p[2] = buf_feats;
+        return;
+    }
+    p[0] = all;       // linearTilingFeatures
+    p[1] = all;       // optimalTilingFeatures
+    p[2] = buf_feats; // bufferFeatures
 }
 
 static void vkGetPhysicalDeviceFormatProperties2_impl(VmiaPhysDev *pd, uint32_t fmt, void *out) {
@@ -2495,6 +2514,7 @@ static VkResult vkCreateImageView_impl(VmiaDevice *d, const void *ci_raw, const 
     iv->img = h64_to_ptr(img_h);
     iv->view_type = (uint8_t)vtype;
     iv->base_mip = (uint8_t)sr[1];
+    iv->mip_count = (sr[2] >= 1u && sr[2] <= 15u) ? (uint8_t)sr[2] : 0u;
     iv->base_layer = (uint8_t)sr[3];
     iv->is_srgb = (vfmt == 43u || vfmt == 50u || vfmt == 57u) ? 1u : 0u;
     uint32_t c0 = comp[0] == 0u ? 3u : comp[0];
@@ -2649,7 +2669,13 @@ static VkResult vkCreateSampler_impl(VmiaDevice *d, const void *ci_raw, const vo
         vk_memcpy(&aw, ci + off_mag + 20, 4);
         vk_memcpy(&cmp_en, ci + off_mag + 36, 4);
         vk_memcpy(&cmp_op, ci + off_mag + 40, 4);
+        float min_lod = 0.0f, max_lod = 32.0f;
+        vk_memcpy(&min_lod, ci + off_mag + 44, 4);
+        vk_memcpy(&max_lod, ci + off_mag + 48, 4);
+        uint32_t min_lod_u = min_lod <= 0.0f ? 0u : (min_lod >= 32.0f ? 32u : (uint32_t)(min_lod + 0.5f));
+        uint32_t max_lod_u = max_lod <= 0.0f ? 0u : (max_lod >= 32.0f ? 32u : (uint32_t)(max_lod + 0.5f));
         mag = (mag & 0xFu) | (cmp_en ? (1u << 8) : 0u) | ((cmp_op & 0xFu) << 12);
+        min = (min & 0xFu) | ((min_lod_u & 0xFFu) << 8) | ((max_lod_u & 0xFFu) << 16) | (1u << 24);
         au = (au & 0xFFu) | ((aw & 0xFFu) << 8);
     }
     unsigned char *p = transport_begin(&d->inst->transport, VK_OP_CREATE_SAMPLER, 20);
@@ -2847,10 +2873,12 @@ static VkResult vkCreateGraphicsPipelines_impl(VmiaDevice *d, VkHandle64 cache, 
             vk_memcpy(&rs_st, ci + off_rs, sizeof(rs_st));
             if (rs_st) {
                 size_t off_cm = sizeof(void *) == 4 ? 24 : 32;
-                uint32_t cm = 0, ff = 0, db_en = 0;
+                uint32_t pm = 0, cm = 0, ff = 0, db_en = 0;
+                vk_memcpy(&pm, rs_st + off_cm - 4, 4);
                 vk_memcpy(&cm, rs_st + off_cm + 0, 4);
                 vk_memcpy(&ff, rs_st + off_cm + 4, 4);
                 vk_memcpy(&db_en, rs_st + off_cm + 8, 4);
+                if (pm == 1u) desc.flags |= 512u; // bit9 = VK_POLYGON_MODE_LINE
                 desc.cull_mode = cm;
                 desc.front_face = ff;
                 if (db_en) {
@@ -2863,10 +2891,13 @@ static VkResult vkCreateGraphicsPipelines_impl(VmiaDevice *d, VkHandle64 cache, 
             const unsigned char *ms_st = NULL;
             vk_memcpy(&ms_st, ci + off_ms, sizeof(ms_st));
             if (ms_st) {
-                uint32_t samples = 1;
+                uint32_t samples = 1, a2c = 0;
                 size_t off_samp = sizeof(void *) == 4 ? 12 : 20;
+                size_t off_a2c  = sizeof(void *) == 4 ? 28 : 40;
                 vk_memcpy(&samples, ms_st + off_samp, 4);
+                vk_memcpy(&a2c, ms_st + off_a2c, 4);
                 if (samples > 1u) desc.flags |= 8u; // bit3 = MSAA 4x
+                if (a2c) desc.flags |= 256u;        // bit8 = alphaToCoverageEnable
             }
             // Parse pDepthStencilState (32-bit offset 44, 64-bit offset 80)
             size_t off_ds = sizeof(void *) == 4 ? 44 : 80;
