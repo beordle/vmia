@@ -608,6 +608,10 @@ dispatch:
 #endif
 
 finish_exit:
+    if (exit->kind == IR_EXIT_JUMP) {
+        addr = exit->pc;
+        goto chain_exit;
+    }
     if (path) path[executed] = code->block->pc;
     ++executed;
     if (ran) *ran = executed;
@@ -616,6 +620,10 @@ finish_exit:
 chain_br: {
     uint32_t exit_insn = code->block->term.insn;
     uint8_t exit_hint = 0;
+    goto chain_common;
+chain_exit:
+    exit_insn = exit->insn;
+    exit_hint = exit->hint;
     goto chain_common;
 h_JUMP:
     addr = ip->imm;
