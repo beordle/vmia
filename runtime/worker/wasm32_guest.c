@@ -427,8 +427,8 @@ static void wasm32_posix_sig_handler(int sig, siginfo_t *info, void *ucontext) {
             siglongjmp(g_posix_oob_jmp, 1);
         }
     }
-    signal(sig, SIG_DFL);
-    raise(sig);
+    (void)signal(sig, SIG_DFL);
+    (void)raise(sig);
 }
 
 static uint8_t *wasm32_guard_mem_reserve(void *ctx, size_t *out_bytes) {

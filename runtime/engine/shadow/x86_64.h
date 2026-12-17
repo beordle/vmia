@@ -447,8 +447,8 @@ void x86_shadow_request_safe_point(X86ThreadState *state);
 // toward its safe point. In translated code at a block entry the thread is stopped at once
 // (x86_64_shadow_interrupt_trampoline); elsewhere in translated code it single-steps (the trap
 // flag): the host calls this again on each step's trap. In the dispatcher's way back into
-// translated code it goes back to the check. Returns whether it changed `regs`.
-// Async-signal-safe.
+// translated code it goes back to the check. Returns whether it changed `regs`: never for a state
+// not yet started or restored (no engine), which runs no translated code. Async-signal-safe.
 int x86_shadow_steer(X86ThreadState *state, GuestContext *regs);
 // A host trap or fault (signal, with Linux's si_code and address) interrupted the thread of
 // `state` at `regs`: when that was in translated code and the host has safe points, changes

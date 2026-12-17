@@ -263,8 +263,13 @@ static int exec_one(HostVk *vk, VkContext *vc, uint32_t op, const unsigned char 
     }
     case VK_OP_COPY_BUFFER_TO_IMAGE: {
         if (plen < 20) return -LINUX_EINVAL;
+        uint32_t dst_x = plen >= 24 ? r32(p + 20) : 0u;
+        uint32_t dst_y = plen >= 28 ? r32(p + 24) : 0u;
+        uint32_t dst_z = plen >= 32 ? r32(p + 28) : 0u;
+        uint32_t mip   = plen >= 36 ? r32(p + 32) : 0u;
         return vk->api.copy_buffer_to_image
-            ? vk->api.copy_buffer_to_image(vk->api.ctx, r32(p), r32(p + 4), r32(p + 8), r32(p + 12), r32(p + 16))
+            ? vk->api.copy_buffer_to_image(vk->api.ctx, r32(p), r32(p + 4), r32(p + 8), r32(p + 12), r32(p + 16),
+                                           dst_x, dst_y, dst_z, mip)
             : 0;
     }
     case VK_OP_CREATE_GRAPHICS_PIPELINE: {
@@ -338,6 +343,24 @@ static int exec_one(HostVk *vk, VkContext *vc, uint32_t op, const unsigned char 
         if (vk->api.set_stencil_ref) vk->api.set_stencil_ref(vk->api.ctx, r32(p));
         return 0;
     }
+    case VK_OP_SET_BLEND_CONSTANTS: {
+        if (plen < 16) return -LINUX_EINVAL;
+        if (vk->api.set_blend_constants) {
+            float bc[4];
+            memcpy(bc, p, 16);
+            vk->api.set_blend_constants(vk->api.ctx, bc[0], bc[1], bc[2], bc[3]);
+        }
+        return 0;
+    }
+    case VK_OP_SET_DEPTH_BIAS: {
+        if (plen < 12) return -LINUX_EINVAL;
+        if (vk->api.set_depth_bias) {
+            float db[3];
+            memcpy(db, p, 12);
+            vk->api.set_depth_bias(vk->api.ctx, db[0], db[1], db[2]);
+        }
+        return 0;
+    }
     case VK_OP_BLIT_IMAGE: {
         if (plen < 44) return -LINUX_EINVAL;
         return vk->api.blit_image
@@ -351,6 +374,48 @@ static int exec_one(HostVk *vk, VkContext *vc, uint32_t op, const unsigned char 
         if (plen < 16) return -LINUX_EINVAL;
         return vk->api.resolve_image
             ? vk->api.resolve_image(vk->api.ctx, r32(p + 0), r32(p + 4), r32(p + 8), r32(p + 12))
+            : 0;
+    }
+    case VK_OP_COPY_IMAGE_TO_BUFFER: {
+        if (plen < 32) return -LINUX_EINVAL;
+        return vk->api.copy_image_to_buffer
+            ? vk->api.copy_image_to_buffer(vk->api.ctx, r32(p + 0), r32(p + 4), r32(p + 8), r32(p + 12),
+                                           r32(p + 16), r32(p + 20), r32(p + 24), r32(p + 28))
+            : 0;
+    }
+    case VK_OP_DRAW_INDIRECT: {
+        if (plen < 32) return -LINUX_EINVAL;
+        uint32_t pid = r32(p + 0), ind_buf = r32(p + 4);
+        uint64_t ind_off = r64(p + 8);
+        uint32_t draw_cnt = r32(p + 16), stride = r32(p + 20);
+        uint32_t nvbuf = r32(p + 24), nbind = r32(p + 28);
+        if (nvbuf > 8 || nbind > VK_MAX_BINDINGS) return -LINUX_EINVAL;
+        uint32_t vbytes = nvbuf * 8u, bbytes = nbind * (uint32_t)sizeof(VkWireBinding);
+        if (32u + vbytes + bbytes > plen) return -LINUX_EINVAL;
+        uint32_t vbufs[16];
+        VkWireBinding bindings[VK_MAX_BINDINGS];
+        if (nvbuf) memcpy(vbufs, p + 32, vbytes);
+        if (nbind) memcpy(bindings, p + 32 + vbytes, bbytes);
+        return vk->api.draw_indirect
+            ? vk->api.draw_indirect(vk->api.ctx, pid, ind_buf, ind_off, draw_cnt, stride, vbufs, nvbuf, bindings, nbind)
+            : 0;
+    }
+    case VK_OP_DRAW_INDEXED_INDIRECT: {
+        if (plen < 40) return -LINUX_EINVAL;
+        uint32_t pid = r32(p + 0), ind_buf = r32(p + 4);
+        uint64_t ind_off = r64(p + 8);
+        uint32_t draw_cnt = r32(p + 16), stride = r32(p + 20);
+        uint32_t ibuf_id = r32(p + 24), idx_type = r32(p + 28);
+        uint32_t nvbuf = r32(p + 32), nbind = r32(p + 36);
+        if (nvbuf > 8 || nbind > VK_MAX_BINDINGS) return -LINUX_EINVAL;
+        uint32_t vbytes = nvbuf * 8u, bbytes = nbind * (uint32_t)sizeof(VkWireBinding);
+        if (40u + vbytes + bbytes > plen) return -LINUX_EINVAL;
+        uint32_t vbufs[16];
+        VkWireBinding bindings[VK_MAX_BINDINGS];
+        if (nvbuf) memcpy(vbufs, p + 40, vbytes);
+        if (nbind) memcpy(bindings, p + 40 + vbytes, bbytes);
+        return vk->api.draw_indexed_indirect
+            ? vk->api.draw_indexed_indirect(vk->api.ctx, pid, ind_buf, ind_off, draw_cnt, stride, ibuf_id, idx_type, vbufs, nvbuf, bindings, nbind)
             : 0;
     }
     default:
@@ -382,8 +447,9 @@ static int vk_submit(void *ctx, uint32_t context, const void *commands, uint32_t
 
 static uint64_t vk_retired(void *ctx) {
     HostVk *vk = ctx;
-    uint64_t r = vk->last_fence;
-    if (vk->has_fallback && vk->fallback.retired) {
+    int pending = vk->api.async_pending && vk->api.async_pending(vk->api.ctx);
+    uint64_t r = pending ? (vk->last_fence > 0 ? vk->last_fence - 1 : 0) : vk->last_fence;
+    if (!pending && vk->has_fallback && vk->fallback.retired) {
         uint64_t fr = vk->fallback.retired(vk->fallback.ctx);
         if (fr > r) r = fr;
     }

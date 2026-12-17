@@ -946,6 +946,9 @@ static int32_t add_process(KernelProcessTable *table, int32_t pid, int32_t creat
             record->core_limit[0] = creator->core_limit[0];
             record->core_limit[1] = creator->core_limit[1];
             record->dumpable = creator->dumpable;
+            record->nice = creator->nice;
+            record->rlimits_set = creator->rlimits_set;
+            memcpy(record->rlimits, creator->rlimits, sizeof(record->rlimits));
             memcpy(record->comm, creator->comm, sizeof(record->comm));
             *program_of(records, record) = *program_of(records, creator);
         } else if (records->flags & KERNEL_PID_TABLE_DARWIN_BOOT) {
@@ -1774,6 +1777,121 @@ int kernel_ptable_core_limit(KernelProcessTable *table, int32_t pid, const uint6
     }
     unlock(table);
     return result;
+}
+
+static int may_access_rlimit(const KernelCredentials *caller, const KernelCredentials *target) {
+    if (!caller || kernel_cred_capable(caller, KERNEL_CAP_SYS_RESOURCE)) return 1;
+    return caller->uid == target->euid && caller->uid == target->suid && caller->uid == target->uid &&
+           caller->gid == target->egid && caller->gid == target->sgid && caller->gid == target->gid;
+}
+
+int kernel_ptable_rlimit(KernelProcessTable *table, int32_t caller_pid, const KernelCredentials *caller_cred,
+                         int32_t target_pid, uint32_t resource, const uint64_t limit[2], uint64_t old[2],
+                         uint64_t default_stack, uint64_t default_nofile, uint64_t max_nofile) {
+    enum { RLIMIT_STACK_ = 3, RLIMIT_CORE_ = 4, RLIMIT_NOFILE_ = 7, RLIM_NLIMITS_ = 16 };
+    if (resource >= RLIM_NLIMITS_ || target_pid < 0) return -LINUX_EINVAL;
+    int32_t pid = target_pid ? target_pid : caller_pid;
+    lock(table);
+    KernelPidRecord *process = live_process(table->records, pid);
+    int result = 0;
+    if (!process) {
+        result = -LINUX_ESRCH;
+    } else if (target_pid && target_pid != caller_pid && !may_access_rlimit(caller_cred, &process->cred)) {
+        result = -LINUX_EPERM;
+    } else {
+        uint64_t cur[2];
+        if (resource == RLIMIT_CORE_) {
+            cur[0] = process->core_limit[0];
+            cur[1] = process->core_limit[1];
+        } else if (process->rlimits_set & (1u << resource)) {
+            cur[0] = process->rlimits[resource][0];
+            cur[1] = process->rlimits[resource][1];
+        } else if (resource == RLIMIT_STACK_) {
+            cur[0] = default_stack;
+            cur[1] = UINT64_MAX;
+        } else if (resource == RLIMIT_NOFILE_) {
+            cur[0] = default_nofile;
+            cur[1] = max_nofile;
+        } else {
+            cur[0] = cur[1] = UINT64_MAX;
+        }
+        if (limit) {
+            int may_raise = !caller_cred || kernel_cred_capable(caller_cred, KERNEL_CAP_SYS_RESOURCE);
+            if (limit[0] > limit[1]) result = -LINUX_EINVAL;
+            else if (limit[1] > cur[1] && !may_raise) result = -LINUX_EPERM;
+            else if (resource == RLIMIT_CORE_) memcpy(process->core_limit, limit, sizeof(process->core_limit));
+            else {
+                process->rlimits[resource][0] = limit[0];
+                process->rlimits[resource][1] = limit[1];
+                process->rlimits_set |= (1u << resource);
+            }
+        }
+        if (!result && old) memcpy(old, cur, sizeof(cur));
+    }
+    unlock(table);
+    return result;
+}
+
+static int priority_matches(const KernelPidRecord *p, int which, int32_t who) {
+    if (p->kind != KERNEL_PID_PROCESS || p->state == KERNEL_PID_FREE || p->state == KERNEL_PID_ZOMBIE) return 0;
+    switch (which) {
+    case 0: return p->id == who; // PRIO_PROCESS
+    case 1: return p->pgid == who; // PRIO_PGRP
+    case 2: return p->cred.uid == (uint32_t)who; // PRIO_USER
+    default: return 0;
+    }
+}
+
+int kernel_ptable_getpriority(KernelProcessTable *table, int32_t caller_pid, int which, int32_t who) {
+    if (which < 0 || which > 2 || who < 0) return -LINUX_EINVAL;
+    lock(table);
+    if (who == 0) {
+        KernelPidRecord *caller = live_process(table->records, caller_pid);
+        if (!caller) { unlock(table); return -LINUX_ESRCH; }
+        who = which == 0 ? caller->id : (which == 1 ? caller->pgid : (int32_t)caller->cred.uid);
+    }
+    int found = 0;
+    int best = 19;
+    for (size_t i = 0; i < KERNEL_PID_SLOTS; ++i) {
+        const KernelPidRecord *p = &table->records->records[i];
+        if (!priority_matches(p, which, who)) continue;
+        if (!found || p->nice < best) best = p->nice;
+        found = 1;
+    }
+    unlock(table);
+    return found ? (20 - best) : -LINUX_ESRCH;
+}
+
+int kernel_ptable_setpriority(KernelProcessTable *table, int32_t caller_pid, const KernelCredentials *caller_cred,
+                              int which, int32_t who, int nice) {
+    if (which < 0 || which > 2 || who < 0) return -LINUX_EINVAL;
+    if (nice < -20) nice = -20;
+    if (nice > 19) nice = 19;
+    int cap_nice = !caller_cred || kernel_cred_capable(caller_cred, KERNEL_CAP_SYS_NICE);
+    lock(table);
+    if (who == 0) {
+        KernelPidRecord *caller = live_process(table->records, caller_pid);
+        if (!caller) { unlock(table); return -LINUX_ESRCH; }
+        who = which == 0 ? caller->id : (which == 1 ? caller->pgid : (int32_t)caller->cred.uid);
+    }
+    int found = 0;
+    int err = 0;
+    for (size_t i = 0; i < KERNEL_PID_SLOTS; ++i) {
+        KernelPidRecord *p = &table->records->records[i];
+        if (!priority_matches(p, which, who)) continue;
+        found = 1;
+        if (!cap_nice && caller_cred->euid != p->cred.uid && caller_cred->euid != p->cred.euid) {
+            err = -LINUX_EPERM;
+            continue;
+        }
+        if (!cap_nice && nice < p->nice) {
+            err = -LINUX_EACCES;
+            continue;
+        }
+        p->nice = (int8_t)nice;
+    }
+    unlock(table);
+    return found ? err : -LINUX_ESRCH;
 }
 
 // An open /proc/TID file refers to one task allocation. Threads observe their
@@ -2774,6 +2892,10 @@ KernelPidEnding kernel_ptable_ending(KernelProcessTable *table, int32_t pid) {
     }
     unlock(table);
     return ending;
+}
+
+void kernel_ptable_collect(KernelProcessTable *table) {
+    if (table && table->host && table->host->collect) table->host->collect(table->context);
 }
 
 void kernel_ptable_dying(KernelProcessTable *table, int32_t pid, int signal) {
