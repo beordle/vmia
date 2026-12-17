@@ -537,4 +537,13 @@ assert.equal(ptDraw?.vc, 6, 'Expanded point-sprite draw must emit 6 vertices per
 assert.equal(ptDraw?.ic, 2, 'Expanded point-sprite draw must instance over point count');
 vk.setDepthBias(0, 0, 0);
 
+// 15. Exercise 3D texture creation (bit 25 + depth in bits 12..19), storage binding, and comparison sampler
+log.length = 0;
+assert.equal(vk.createImage(98, 4, 4, 37, (1 << 25) | (3 << 12)), 0); // 4x4x4 3D RGBA8
+const tex3d = log.find(e => e.op === 'createTexture');
+assert.deepEqual(tex3d?.size, [4, 4, 4]);
+const view3d = log.find(e => e.op === 'createView');
+assert.equal(view3d?.dimension, '3d');
+assert.equal(vk.createSampler(99, 1 | (1 << 8) | (3 << 12), 1, 2 | (2 << 8), 2), 0); // compare LEQUAL + clamp-to-edge W
+
 console.log('vk: naga spv-in (incl. UNIFORM_TEXEL_BUFFER + PushConstant) + WebGPUVk graphics (Blend/Cull/Stencil + MRT + MSAA/Resolve + Mipmap Blit + CopyImageToBuffer + GL4.3 compat + CubeMap/2DArray + Integer color target + Viewport/Scissor + CommandEncoder batching + BindGroup cache + cached memory views) ok');

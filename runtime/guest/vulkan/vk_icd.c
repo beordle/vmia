@@ -2172,7 +2172,7 @@ static VkResult vkGetPhysicalDeviceImageFormatProperties_impl(VmiaPhysDev *pd, u
     (void)pd; (void)fmt; (void)type; (void)tiling; (void)usage; (void)flags;
     if (!out) return VK_SUCCESS;
     unsigned char *p = out;
-    uint32_t w = 8192, h = 8192, d = 1, mips = 14, layers = 256, samples = 5;
+    uint32_t w = 8192, h = 8192, d = 256, mips = 14, layers = 256, samples = 5;
     uint64_t max_res = 256ull * 1024ull * 1024ull;
     vk_memcpy(p + 0, &w, 4);
     vk_memcpy(p + 4, &h, 4);
@@ -2314,27 +2314,34 @@ static VkResult vkCreateImage_impl(VmiaDevice *d, const void *ci_raw, const void
     if (!d || !ci_raw || !out) return VK_ERROR_INITIALIZATION_FAILED;
     // VkImageCreateInfo: sType(0), pNext(4/8), flags(8/16), imageType(12/20), format(16/24), extent{w,h,d}, ...
     const unsigned char *ci = ci_raw;
-    uint32_t flags = 0, img_type = 1, fmt = 37, w = 1, h = 1, mip_levels = 1, array_layers = 1, samples = 1, tiling = 0, usage = 0;
+    uint32_t flags = 0, img_type = 1, fmt = 37, w = 1, h = 1, depth = 1, mip_levels = 1, array_layers = 1, samples = 1, tiling = 0, usage = 0;
     size_t off_fmt = sizeof(void *) == 4 ? 16 : 24;
     vk_memcpy(&flags, ci + off_fmt - 8, 4);
     vk_memcpy(&img_type, ci + off_fmt - 4, 4);
     vk_memcpy(&fmt, ci + off_fmt, 4);
     vk_memcpy(&w, ci + off_fmt + 4, 4);
     vk_memcpy(&h, ci + off_fmt + 8, 4);
+    vk_memcpy(&depth, ci + off_fmt + 12, 4);
     vk_memcpy(&mip_levels, ci + off_fmt + 16, 4);
     vk_memcpy(&array_layers, ci + off_fmt + 20, 4);
     vk_memcpy(&samples, ci + off_fmt + 24, 4);
     vk_memcpy(&tiling, ci + off_fmt + 28, 4);
     vk_memcpy(&usage, ci + off_fmt + 32, 4);
     // The word sent to webgpu_vk.mjs's createImage: bits 0-11 the core usage bits, 12-19 the
-    // array layers - 1, 20-23 the mip levels - 1, 26 cube compatible, 27 one-dimensional,
-    // 28-31 the sample count. Extension usage bits above 11 are not sent: they would read as layers.
+    // array layers - 1 (or 3D depth - 1), 20-23 the mip levels - 1, 25 3D texture,
+    // 26 cube compatible, 27 one-dimensional, 28-31 the sample count.
     usage &= 0x00000FFFu;
     if (mip_levels > 1u) {
         uint32_t ml = mip_levels > 16u ? 16u : mip_levels;
         usage |= (((ml - 1u) & 0xFu) << 20);
     }
-    if ((flags & 0x10u) && array_layers >= 6u) {
+    if (img_type == 2u) {
+        usage |= (1u << 25); // VK_IMAGE_TYPE_3D
+        if (depth > 1u) {
+            uint32_t dp = depth > 256u ? 256u : depth;
+            usage |= (((dp - 1u) & 0xFFu) << 12);
+        }
+    } else if ((flags & 0x10u) && array_layers >= 6u) {
         usage |= (1u << 26); // VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT (6-layer cubemap)
     } else if (array_layers > 1u) {
         uint32_t al = array_layers > 256u ? 256u : array_layers;
@@ -2596,7 +2603,7 @@ static VkResult vkCreateSampler_impl(VmiaDevice *d, const void *ci_raw, const vo
     VmiaSampler *s = vk_alloc(sizeof(VmiaSampler));
     if (!s) return VK_ERROR_OUT_OF_HOST_MEMORY;
     s->id = d->inst->transport.next_id++;
-    uint32_t mag = 1, min = 1, au = 0, av = 0;
+    uint32_t mag = 1, min = 1, au = 0, av = 0, aw = 0, cmp_en = 0, cmp_op = 3;
     if (ci_raw) {
         const unsigned char *ci = ci_raw;
         size_t off_mag = sizeof(void *) == 4 ? 12 : 20;
@@ -2604,6 +2611,11 @@ static VkResult vkCreateSampler_impl(VmiaDevice *d, const void *ci_raw, const vo
         vk_memcpy(&min, ci + off_mag + 4, 4);
         vk_memcpy(&au, ci + off_mag + 12, 4);
         vk_memcpy(&av, ci + off_mag + 16, 4);
+        vk_memcpy(&aw, ci + off_mag + 20, 4);
+        vk_memcpy(&cmp_en, ci + off_mag + 36, 4);
+        vk_memcpy(&cmp_op, ci + off_mag + 40, 4);
+        mag = (mag & 0xFu) | (cmp_en ? (1u << 8) : 0u) | ((cmp_op & 0xFu) << 12);
+        au = (au & 0xFFu) | ((aw & 0xFFu) << 8);
     }
     unsigned char *p = transport_begin(&d->inst->transport, VK_OP_CREATE_SAMPLER, 20);
     if (p) {

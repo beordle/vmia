@@ -777,44 +777,58 @@ export class WebGPUVk {
     // All VK_IMAGE_TYPE_1D textures are backed by 2D textures of height=1 (with glsl2wgsl
     // lowering ImageDimension::D1 -> D2) so RenderAttachment, blit, and 1D sampling all work.
     const is1D = false;
-    const usage = is1D
-      ? (GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST)
+    const is3D = ((usageBits & (1 << 25)) !== 0) && sampleCount === 1;
+    const STORAGE_FORMATS = new Set([
+      'rgba8unorm', 'rgba8snorm', 'rgba8uint', 'rgba8sint',
+      'rgba16uint', 'rgba16sint', 'rgba16float',
+      'r32uint', 'r32sint', 'r32float',
+      'rg32uint', 'rg32sint', 'rg32float',
+      'rgba32uint', 'rgba32sint', 'rgba32float',
+    ]);
+    const canStorage = sampleCount === 1 && STORAGE_FORMATS.has(format);
+    const storageBit = canStorage ? GPUTextureUsage.STORAGE_BINDING : 0;
+    const usage = is1D || is3D
+      ? (GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST | storageBit)
       : sampleCount > 1
         ? (GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING)
         : isDepth
           ? (GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING |
              GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST)
           : (GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING |
-             GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST);
+             GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST | storageBit);
     const w = Math.max(1, width), h = is1D ? 1 : Math.max(1, height);
-    const isCube = ((usageBits & (1 << 26)) !== 0) && !is1D && sampleCount === 1;
+    const isCube = ((usageBits & (1 << 26)) !== 0) && !is1D && !is3D && sampleCount === 1;
     const arrayLayers = is1D || sampleCount > 1 ? 1 : (isCube ? 6 : (((usageBits >>> 12) & 0xFF) + 1));
     const reqMips = ((usageBits >>> 20) & 0xF) + 1;
     const maxMips = is1D || sampleCount > 1 ? 1 : (Math.floor(Math.log2(Math.max(w, h))) + 1);
     const mipLevelCount = Math.max(1, Math.min(reqMips, maxMips));
     const texture = this.#device.createTexture({
-      dimension: is1D ? '1d' : '2d',
-      size: is1D ? [w] : (arrayLayers > 1 ? [w, h, arrayLayers] : [w, h]),
+      dimension: is3D ? '3d' : (is1D ? '1d' : '2d'),
+      size: is1D ? [w] : (is3D || arrayLayers > 1 ? [w, h, arrayLayers] : [w, h]),
       mipLevelCount,
       format,
       sampleCount,
       usage,
     });
-    const view = arrayLayers > 1
-      ? texture.createView({dimension: '2d', baseArrayLayer: 0, arrayLayerCount: 1})
-      : texture.createView();
-    const sampleView = isCube
-      ? texture.createView({dimension: 'cube'})
+    const view = is3D
+      ? texture.createView({dimension: '3d'})
       : arrayLayers > 1
-        ? texture.createView({dimension: '2d-array'})
-        : (isDepth && format.includes('stencil'))
-          ? texture.createView({aspect: 'depth-only'})
-          : texture.createView();
+        ? texture.createView({dimension: '2d', baseArrayLayer: 0, arrayLayerCount: 1})
+        : texture.createView();
+    const sampleView = is3D
+      ? view
+      : isCube
+        ? texture.createView({dimension: 'cube'})
+        : arrayLayers > 1
+          ? texture.createView({dimension: '2d-array'})
+          : (isDepth && format.includes('stencil'))
+            ? texture.createView({aspect: 'depth-only'})
+            : texture.createView();
     const isSampledDepth = isDepth && sampleCount === 1 && ((usageBits & 0x4) !== 0);
     this.#images.set(id, {
       texture, view, sampleView,
-      width: w, height: h, format, sampleCount, arrayLayers, isCube, mipLevelCount, mipViews: null,
-      dimension: is1D ? '1d' : '2d', boundInBg: false, isSampledDepth,
+      width: w, height: h, format, sampleCount, arrayLayers, isCube, is3D, mipLevelCount, mipViews: null,
+      dimension: is3D ? '3d' : (is1D ? '1d' : '2d'), boundInBg: false, isSampledDepth,
     });
     return 0;
   }
@@ -851,15 +865,23 @@ export class WebGPUVk {
   }
 
   createSampler(id, magFilter = 1, minFilter = 1, addrU = 0, addrV = 0) {
-    const f = x => (x === 0 ? 'nearest' : 'linear');
-    const a = x => (x === 2 ? 'clamp-to-edge' : x === 1 ? 'mirror-repeat' : 'repeat');
-    const sampler = this.#device.createSampler({
+    const f = x => ((x & 0xF) === 0 ? 'nearest' : 'linear');
+    const a = x => ((x & 0xFF) === 2 ? 'clamp-to-edge' : (x & 0xFF) === 1 ? 'mirror-repeat' : 'repeat');
+    const addrW = (addrU >>> 8) & 0xFF;
+    const cmpEn = (magFilter & (1 << 8)) !== 0;
+    const cmpOp = (magFilter >>> 12) & 0xF;
+    const baseDesc = {
       magFilter: f(magFilter),
       minFilter: f(minFilter),
       mipmapFilter: f(minFilter),
       addressModeU: a(addrU),
       addressModeV: a(addrV),
-    });
+      addressModeW: a(addrW),
+    };
+    const sampler = this.#device.createSampler(baseDesc);
+    if (cmpEn) {
+      sampler._cmpSampler = this.#device.createSampler({...baseDesc, compare: vkCompareOpToWebGPU(cmpOp)});
+    }
     this.#samplers.set(id, sampler);
     return 0;
   }
@@ -1262,6 +1284,8 @@ export class WebGPUVk {
     const pipeline = this.#device.createRenderPipeline(pipeDesc);
     const usedBindings = new Map(); // "g:b" -> 'uniform' | 'storage' | 'texture' | 'sampler'
     const texDims = new Map(); // "g:b" -> '2d' | '2d-array' | 'cube' | 'cube-array' | '3d'
+    const depthTexBindings = new Set();
+    const cmpSampBindings = new Set();
     const fsTexVars = new Map(); // "g:b" -> { name, scalar: 'f32'|'u32'|'i32' }
     for (const src of [vs.wgsl, fsWgsl]) {
       if (!src) continue;
@@ -1273,11 +1297,14 @@ export class WebGPUVk {
         const kind = ty.startsWith('texture_') ? 'texture' : ty.startsWith('sampler') ? 'sampler' : space.startsWith('uniform') ? 'uniform' : 'storage';
         usedBindings.set(`${m[1]}:${m[2]}`, kind);
         if (kind === 'texture') {
+          if (ty.startsWith('texture_depth_')) depthTexBindings.add(`${m[1]}:${m[2]}`);
           const dim = ty.startsWith('texture_cube_array') ? 'cube-array'
             : ty.startsWith('texture_cube') ? 'cube'
             : ty.startsWith('texture_2d_array') || ty.startsWith('texture_depth_2d_array') ? '2d-array'
             : ty.startsWith('texture_3d') ? '3d' : '2d';
           texDims.set(`${m[1]}:${m[2]}`, dim);
+        } else if (kind === 'sampler' && ty.startsWith('sampler_comparison')) {
+          cmpSampBindings.add(`${m[1]}:${m[2]}`);
         }
         if (src === fsWgsl && kind === 'texture') {
           const sm = ty.match(/<(f32|u32|i32)>/);
@@ -1287,7 +1314,7 @@ export class WebGPUVk {
     }
     const isPointSprite = Boolean(topology === 'point-list' && vsCode && (vsCode.includes('@location(14)') || (fsWgsl && fsWgsl.includes('@location(15)'))));
     this.#pipelines.set(id, {
-      id, pipeline, kind: 'graphics', usedBindings, texDims,
+      id, pipeline, kind: 'graphics', usedBindings, texDims, depthTexBindings, cmpSampBindings,
       strictBindings: Boolean(vs.fromSpirv || fs.fromSpirv),
       isTriangleFan: (desc.topology ?? 3) === 5,
       isPointSprite,
@@ -1968,9 +1995,11 @@ export class WebGPUVk {
           let view;
           let tag = `I${imgId}`;
           const wantDim = pipeObj.texDims?.get(`${g}:${slot}`);
+          const wantDepthTex = Boolean(pipeObj.depthTexBindings?.has(`${g}:${slot}`));
           if (img.format && img.format.startsWith('depth') && img.sampleCount === 1) {
-            view = this.#getFilterableDepthView(img);
-          } else if (baseMip > 0 || baseLayer > 0 || (wantDim && ((wantDim === '2d-array' && img.isCube) || (wantDim === '2d' && (img.isCube || img.arrayLayers > 1))))) {
+            view = wantDepthTex ? (img.sampleView || img.view) : this.#getFilterableDepthView(img);
+            if (wantDepthTex) tag = `ID${imgId}`;
+          } else if (baseMip > 0 || baseLayer > 0 || (wantDim && !img.is3D && ((wantDim === '2d-array' && img.isCube) || (wantDim === '2d' && (img.isCube || img.arrayLayers > 1))))) {
             const bm = Math.min(baseMip, Math.max(0, (img.mipLevelCount || 1) - 1));
             const bl = Math.min(baseLayer, Math.max(0, (img.arrayLayers || 1) - 1));
             const dim = wantDim || (img.isCube ? 'cube' : (img.arrayLayers > 1 ? '2d-array' : '2d'));
@@ -1989,10 +2018,25 @@ export class WebGPUVk {
           }
           addEntry(g, slot, view, tag);
         }
-        if (samp && (!strict || k === 'sampler')) addEntry(g, slot, samp, `S${sampId}`);
+        const getSamp = (grpIdx, slotIdx) => {
+          if (pipeObj.cmpSampBindings?.has(`${grpIdx}:${slotIdx}`)) {
+            if (!samp._cmpSampler) samp._cmpSampler = this.#device.createSampler({compare: 'less-equal'});
+            return {res: samp._cmpSampler, tag: `SC${sampId}`};
+          }
+          return {res: samp, tag: `S${sampId}`};
+        };
+        if (samp && (!strict || k === 'sampler')) {
+          const s = getSamp(g, slot);
+          addEntry(g, slot, s.res, s.tag);
+        }
         if (samp && (!img || img.sampleCount === 1) && used) {
-          if (used.get(`${g}:${slot + 256}`) === 'sampler') addEntry(g, slot + 256, samp, `S${sampId}`);
-          else if (used.get(`${g}:${slot + 1}`) === 'sampler') addEntry(g, slot + 1, samp, `S${sampId}`);
+          if (used.get(`${g}:${slot + 256}`) === 'sampler') {
+            const s = getSamp(g, slot + 256);
+            addEntry(g, slot + 256, s.res, s.tag);
+          } else if (used.get(`${g}:${slot + 1}`) === 'sampler') {
+            const s = getSamp(g, slot + 1);
+            addEntry(g, slot + 1, s.res, s.tag);
+          }
         }
         continue;
       }
