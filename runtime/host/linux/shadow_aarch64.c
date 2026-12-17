@@ -13,6 +13,7 @@
 #include "core/linux_errno.h"
 #include "core/task/exec_hooks.h"
 #include "core/task/task.h"
+#include "core/task/task.h"
 #include "engine/shadow/aarch64.h"
 #include "engine/shadow/gdb_rsp.h"
 
@@ -59,6 +60,7 @@ static struct {
     pthread_cond_t translated;
     uint64_t wakes;
     LinuxEngineSpace *spaces;
+    int darwin_syscalls;
     int gdb_first_stop;
     int initialized;
 } engine = {
@@ -256,9 +258,10 @@ static void on_fault(int signal, siginfo_t *info, void *context) {
 
 uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t next_pc) {
     ShadowThread *st = (ShadowThread *)arch_state;
-    uint64_t nr = arch_state->saved_x[8];
+    int is_darwin = st->owner->task && st->owner->task->process && st->owner->task->process->darwin.active;
+    uint64_t nr = is_darwin ? arch_state->saved_x[16] : arch_state->saved_x[8];
     int parked_fast = 0;
-    if (nr != 220 && nr != 435 && nr != 221 && nr != 139 && nr != 93 && nr != 94 && !gdb_rsp_active())
+    if (!is_darwin && nr != 220 && nr != 435 && nr != 221 && nr != 139 && nr != 93 && nr != 94 && !gdb_rsp_active())
         parked_fast = aarch64_shadow_park_fast(st->space->shadow, arch_state);
     if (!parked_fast) {
         lock_engine();
@@ -274,7 +277,7 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
     // safe point so pending signals / freeze requests are delivered promptly.
     atomic_store(&st->owner->interrupted, 0);
     GuestSyscall call = {
-        .number = regs.x[8],
+        .number = is_darwin ? regs.x[16] : regs.x[8],
         .args = {regs.x[0], regs.x[1], regs.x[2], regs.x[3], regs.x[4], regs.x[5]},
         .regs = &regs,
     };
@@ -371,6 +374,7 @@ static const char *shadow_open(LinuxAddressSpace *space, LinuxEngineSpace **out)
         .window = space->memory.window,
         .fixed_bias = &engine.fixed_bias,
         .redirect_low_window = &engine.redirect_low_window,
+        .darwin_syscalls = &engine.darwin_syscalls,
         .cpu = &engine.cpu,
         .isa = &engine.isa,
         .watch = 1,
@@ -474,6 +478,7 @@ static void shadow_exec(LinuxEngineSpace *space) {
 
 static void shadow_start(LinuxGuestThread *thread, const LinuxProgram *program, GuestContext *regs) {
     ShadowThread *st = shadow_of(thread);
+    engine.darwin_syscalls = program->darwin_macho ? 1 : 0;
     memset(&st->arch.saved_v, 0, sizeof(st->arch.saved_v));
     GuestContext initial = {.sp = program->sp, .pc = program->entry};
     st->start_pc = aarch64_shadow_load_context(&st->arch, &initial);

@@ -549,6 +549,7 @@ typedef struct {
     struct DarwinCfprefsdState *cfprefsd;
     struct DarwinPasteboardState *pasteboard;
     struct DarwinTrustdState *trustd;
+    uint8_t active; // 1 when running a Darwin Mach-O guest image
     char home[256];
     char xpc_service_name[256];
     char env_user[64];

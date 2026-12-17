@@ -3,6 +3,9 @@
 #include "core/mm/mm.h"
 #include "core/fd/sys_file.h"
 #include "core/task/vdso.h"
+#if defined(__aarch64__)
+#include "abi/darwin/macho.h"
+#endif
 
 #include <string.h>
 #include <sys/mman.h>
@@ -87,6 +90,28 @@ int linux_program_install(LinuxAddressSpace *space, Instance *instance, LinuxPre
         GUEST_AARCH64;
 #else
         GUEST_X86_64;
+#endif
+#if defined(__aarch64__)
+    if (program->darwin_macho) {
+        out->darwin_macho = 1;
+        out->vdso = 0;
+        uint64_t darwin_random[4];
+        if (getrandom(darwin_random, sizeof(darwin_random), 0) != sizeof(darwin_random))
+            return -LINUX_EIO;
+        uint64_t phdr = program->image.phdr.value
+                            ? program->image.phdr.value + (uint64_t)bias
+                            : (program->image.regions[0].start.value + (uint64_t)bias);
+        uint64_t boot_salt[2] = {0, 0};
+        GuestAddress sp;
+        if (darwin_macho_stack(space->memory.stack, guest_memory_data(&space->memory, (uint64_t)stack),
+                               phdr, program->image.interpreter != NULL, exec->path,
+                               exec->argc, exec->argv, exec->envc, exec->envp,
+                               0, darwin_random, &program->darwin_executable, boot_salt, &sp))
+            return -LINUX_E2BIG;
+        out->sp = sp.value;
+        kernel_program_loaded(program);
+        return 0;
+    }
 #endif
     GuestMachine prog_machine = host_machine;
     (void)elf_machine(exec->contents.data, exec->contents.size, &prog_machine);

@@ -113,6 +113,11 @@
 #include "../host/linux/zygote.h"
 #include "../abi/guest_abi.h"
 #if defined(__aarch64__)
+#include "core/task/darwin_cfprefsd.h"
+#include "core/task/darwin_portable_host.h"
+#include "core/task/darwin_syscall.h"
+#endif
+#if defined(__aarch64__)
 #include "../abi/aarch64/context.h"
 #include "../arch/aarch64/insn_isa.h"
 #define LINUX_GUEST_MACHINE GUEST_AARCH64
@@ -1271,6 +1276,13 @@ static int load_program(void *context, KernelInprocessChild *child, void *progra
             self->process.vdso_sigreturn =
                 first->start_program.vdso ? guest_vdso_arm64_sigreturn((GuestAddress){first->start_program.vdso}).value
                                           : 0;
+#if defined(__aarch64__)
+        kernel_darwin_reset(&self->process.darwin, &darwin_portable_host, first->start_program.darwin_macho);
+        self->process.darwin.active = first->start_program.darwin_macho ? 1u : 0u;
+        if (first->start_program.darwin_macho)
+            kernel_darwin_set_env_meta(&self->process.darwin, self->current_program.program.exec.envp,
+                                       self->current_program.program.exec.envc);
+#endif
         first->start = &first->start_program;
     }
     return error;
@@ -1387,12 +1399,32 @@ static int exec_replace(void *context, KernelTask *task, KernelProgram *program)
     if (error) return error;
     if (self->process.machine == GUEST_AARCH64)
         self->process.vdso_sigreturn = start.vdso ? guest_vdso_arm64_sigreturn((GuestAddress){start.vdso}).value : 0;
+#if defined(__aarch64__)
+    kernel_darwin_reset(&self->process.darwin, &darwin_portable_host, start.darwin_macho);
+    self->process.darwin.active = start.darwin_macho ? 1u : 0u;
+    if (start.darwin_macho)
+        kernel_darwin_set_env_meta(&self->process.darwin, self->current_program.program.exec.envp,
+                                   self->current_program.program.exec.envc);
+#endif
     set_process_info(self);
     worker.engine->start(thread, &start, task->regs);
     return 0;
 }
 
-static const KernelExecHost exec_host = {.start_elsewhere = exec_elsewhere, .replace = exec_replace};
+#if defined(__aarch64__)
+static int exec_prepare_darwin(void *context, KernelFiles *files, KernelProgram *program) {
+    (void)context;
+    return kernel_program_prepare_darwin(files, program);
+}
+#endif
+
+static const KernelExecHost exec_host = {
+#if defined(__aarch64__)
+    .prepare = exec_prepare_darwin,
+#endif
+    .start_elsewhere = exec_elsewhere,
+    .replace = exec_replace,
+};
 
 static int64_t exec_program(KernelTask *task, const uint64_t args[6]) {
     int gate_err = posix_snapshot_freeze_gate(task);
@@ -1493,6 +1525,35 @@ static void handle_syscall(LinuxGuestThread *thread, GuestSyscall *call) {
         x86_unmap_exits_thread(task->process->memory, call))
         result.exited = GUEST_EXIT_THREAD;
 #else
+    if (task->process->darwin.active) {
+        int64_t number = (int64_t)call->number;
+        uint64_t second_result = call->regs->x[1];
+        uint64_t tls_before = thread->guest_fs;
+        uint64_t saved_pc = call->regs->pc;
+        DarwinThreadStart continuation = {0};
+        GuestSyscallResult result = kernel_darwin_syscall(
+            task, &darwin_portable_host, number, call->regs->x, &thread->guest_fs, &second_result, &continuation);
+        if (thread->guest_fs != tls_before) {
+            uint64_t bases[2] = {thread->guest_fs, 0};
+            worker.engine->thread_bases(thread, 1, bases);
+        }
+        kernel_thread_syscall_end(&thread_host, task, call, result);
+        if (call->regs->pc == saved_pc) {
+            if (number >= 0 && (uint64_t)number < UINT64_C(0x80000000)) {
+                if (result.value < 0) {
+                    call->regs->pstate |= UINT64_C(1) << 29;
+                    call->regs->x[0] = (uint64_t)(-result.value);
+                } else {
+                    call->regs->pstate &= ~(UINT64_C(1) << 29);
+                    call->regs->x[0] = (uint64_t)result.value;
+                    call->regs->x[1] = second_result;
+                }
+            } else {
+                call->regs->x[0] = (uint64_t)result.value;
+            }
+        }
+        return;
+    }
     GuestSyscallResult result = LINUX_GUEST_SYSCALL(task, call);
 #endif
     kernel_thread_syscall_end(&thread_host, task, call, result);
@@ -3159,13 +3220,23 @@ static void start_record(WorkerProcess *self, const LinuxZygoteStart *start, Lin
     GuestMachine target_machine = LINUX_GUEST_MACHINE;
 #if !defined(__aarch64__)
     if (!error) target_machine = detect_and_configure_guest_arch(self, &prepared->program.exec);
-#endif
     if (!error) error = kernel_program_prepare(&self->kernel_files, target_machine, &prepared->program);
+#else
+    (void)target_machine;
+    if (!error) error = kernel_program_prepare_darwin(&self->kernel_files, &prepared->program);
+#endif
     kernel_current = task; // the credentials and AT_SECURE the auxiliary vector shows
     if (!error)
         error = linux_program_install(&self->space, &worker.instance.instance, prepared, &worker.cpu_aux, program);
-    if (!error && self->process.machine == GUEST_AARCH64)
+    if (!error && self->process.machine == GUEST_AARCH64) {
         self->process.vdso_sigreturn = program->vdso ? guest_vdso_arm64_sigreturn((GuestAddress){program->vdso}).value : 0;
+#if defined(__aarch64__)
+        kernel_darwin_reset(&self->process.darwin, &darwin_portable_host, program->darwin_macho);
+        self->process.darwin.active = program->darwin_macho ? 1u : 0u;
+        if (program->darwin_macho)
+            kernel_darwin_set_env_meta(&self->process.darwin, prepared->program.exec.envp, prepared->program.exec.envc);
+#endif
+    }
     kernel_current = NULL;
     if (error) linux_signals_die(SIGSEGV);
     free((void *)start->record);
@@ -3208,16 +3279,28 @@ static void start_spawn(WorkerProcess *self, const LinuxZygoteStart *start, Linu
     GuestMachine target_machine = LINUX_GUEST_MACHINE;
 #if !defined(__aarch64__)
     if (!error) target_machine = detect_and_configure_guest_arch(self, &prepared->program.exec);
-#endif
     kernel_current = task; // the credentials that prepare and install the program
     if (!error) error = kernel_program_prepare(&self->kernel_files, target_machine, &prepared->program);
+#else
+    (void)target_machine;
+    kernel_current = task; // the credentials that prepare and install the program
+    if (!error) error = kernel_program_prepare_darwin(&self->kernel_files, &prepared->program);
+#endif
     if (!error) {
         kernel_process_show(&self->process, &prepared->program.exec);
         kernel_task_name_after(task, &prepared->program.exec);
         error = linux_program_install(&self->space, &worker.instance.instance, prepared, &worker.cpu_aux, program);
-        if (!error && self->process.machine == GUEST_AARCH64)
+        if (!error && self->process.machine == GUEST_AARCH64) {
             self->process.vdso_sigreturn =
                 program->vdso ? guest_vdso_arm64_sigreturn((GuestAddress){program->vdso}).value : 0;
+#if defined(__aarch64__)
+            kernel_darwin_reset(&self->process.darwin, &darwin_portable_host, program->darwin_macho);
+            self->process.darwin.active = program->darwin_macho ? 1u : 0u;
+            if (program->darwin_macho)
+                kernel_darwin_set_env_meta(&self->process.darwin, prepared->program.exec.envp,
+                                           prepared->program.exec.envc);
+#endif
+        }
     }
     kernel_current = NULL;
     if (error) {
@@ -3648,8 +3731,11 @@ int instance_run(const RunSpec *spec) {
         GuestMachine target_machine = LINUX_GUEST_MACHINE;
 #if !defined(__aarch64__)
         if (!error) target_machine = detect_and_configure_guest_arch(self, &prepared->program.exec);
-#endif
         if (!error) error = kernel_program_prepare(&self->kernel_files, target_machine, &prepared->program);
+#else
+        (void)target_machine;
+        if (!error) error = kernel_program_prepare_darwin(&self->kernel_files, &prepared->program);
+#endif
         if (error) {
             fprintf(stderr, "vmia: cannot run %s: %s\n", path, strerror(-error));
             _exit(EXIT_WORKER_FAILURE);
@@ -3661,9 +3747,17 @@ int instance_run(const RunSpec *spec) {
             fprintf(stderr, "vmia: cannot load %s: %s\n", path, strerror(-error));
             _exit(EXIT_WORKER_FAILURE);
         }
-        if (self->process.machine == GUEST_AARCH64)
+        if (self->process.machine == GUEST_AARCH64) {
             self->process.vdso_sigreturn =
                 program.vdso ? guest_vdso_arm64_sigreturn((GuestAddress){program.vdso}).value : 0;
+#if defined(__aarch64__)
+            kernel_darwin_reset(&self->process.darwin, &darwin_portable_host, program.darwin_macho);
+            self->process.darwin.active = program.darwin_macho ? 1u : 0u;
+            if (program.darwin_macho)
+                kernel_darwin_set_env_meta(&self->process.darwin, prepared->program.exec.envp,
+                                           prepared->program.exec.envc);
+#endif
+        }
         posix_detach_ready();
     }
     set_process_info(self);
