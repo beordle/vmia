@@ -97,7 +97,7 @@ const mockDevice = {
     return tex;
   },
   createShaderModule(desc) {
-    log.push({op: 'createShaderModule', hasVertex: desc.code.includes('@vertex'), hasFragment: desc.code.includes('@fragment')});
+    log.push({op: 'createShaderModule', hasVertex: desc.code.includes('@vertex'), hasFragment: desc.code.includes('@fragment'), code: desc.code});
     return {code: desc.code};
   },
   createBuffer(desc) {
@@ -461,5 +461,41 @@ assert.deepEqual(
   Array.from(new Uint8Array(rbMem.buffer, 0, 16)),
   [0xde, 0xad, 0xbe, 0xef, 0x11, 0x22, 0x33, 0x44, 0xaa, 0xbb, 0xcc, 0xdd, 0x55, 0x66, 0x77, 0x88],
 );
+
+// 12. Exercise Component-packed varyings (_c3_), VkImageView swizzle (preserving diagnostic directive), and Y-flip frontFace
+log.length = 0;
+assert.equal(vk.createShaderWGSL(81, `
+struct VsOut {
+  @builtin(position) pos: vec4<f32>,
+  @location(1) @interpolate(flat) col: vec4<f32>,
+}
+@vertex fn main() -> VsOut { return VsOut(vec4<f32>(0.0), vec4<f32>(1.0, 0.5, 0.25, 0.75)); }
+`, ['main'], [], true), 0);
+assert.equal(vk.createShaderWGSL(82, `diagnostic(off, derivative_uniformity);
+@group(2) @binding(128) var glyph: texture_2d<f32>;
+@group(2) @binding(384) var samp: sampler;
+@fragment fn main(@location(1) @interpolate(flat) slot_33_: vec3<f32>, @location(13) @interpolate(flat) slot_33_c3_: f32) -> @location(0) vec4<f32> {
+  let g = textureSample(glyph, samp, vec2<f32>(0.5, 0.5));
+  return vec4<f32>(slot_33_, slot_33_c3_ * g.a);
+}
+`, ['main'], [], true), 0);
+assert.equal(vk.createGraphicsPipeline(83, {vsShaderId: 81, fsShaderId: 82, colorFormat: 37, topology: 3, frontFace: 0, cullMode: 2}), 0);
+const compFsMod = log.filter(e => e.op === 'createShaderModule').pop();
+assert.ok(compFsMod?.code?.includes('let slot_33_c3_: f32 = _vmia_in_slot_33_.w;'),
+  `Expected Component-packed slot_33_c3_ sliced from _vmia_in_slot_33_.w, got:\n${compFsMod?.code}`);
+log.length = 0;
+assert.equal(vk.createImage(84, 16, 16, 9, 0), 0); // r8unorm
+assert.equal(vk.createSampler(85, 1, 1, 2, 2), 0);
+assert.equal(vk.beginRenderPass(2, 0, null, null), 0);
+vk.setViewport(0, 0, 16, 16, 0, 1); // positive h -> viewportYFlip = true -> flips frontFace ccw -> cw
+const swz3222 = 0x3222 * 0x100000000 + 84; // (ONE, ONE, ONE, R)
+assert.equal(vk.draw(83, 3, 1, 0, 0, [], [{binding: (0x80000000 | (2 << 16) | 128) >>> 0, bufId: 0, offset: swz3222, range: 85}]), 0);
+vk.flushFrame();
+const swzFsMod = log.find(e => e.op === 'createShaderModule' && e.code?.includes('_vmia_swz_3222_f32'));
+assert.ok(swzFsMod, 'Expected swizzled fragment shader module for 0x3222');
+assert.ok(swzFsMod.code.startsWith('diagnostic(off, derivative_uniformity);'),
+  'Swizzle helper must be appended after WGSL diagnostic directives');
+const flippedPipe = log.find(e => e.op === 'createRenderPipeline');
+assert.equal(flippedPipe?.frontFace, 'cw', 'Expected frontFace flipped ccw -> cw when viewportYFlip is active');
 
 console.log('vk: naga spv-in (incl. UNIFORM_TEXEL_BUFFER + PushConstant) + WebGPUVk graphics (Blend/Cull/Stencil + MRT + MSAA/Resolve + Mipmap Blit + CopyImageToBuffer + GL4.3 compat + CubeMap/2DArray + Integer color target + Viewport/Scissor + CommandEncoder batching + BindGroup cache + cached memory views) ok');
