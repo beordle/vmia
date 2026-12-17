@@ -496,7 +496,14 @@ assert.ok(swzFsMod, 'Expected swizzled fragment shader module for 0x3222');
 assert.ok(swzFsMod.code.startsWith('diagnostic(off, derivative_uniformity);'),
   'Swizzle helper must be appended after WGSL diagnostic directives');
 const flippedPipe = log.find(e => e.op === 'createRenderPipeline');
-assert.equal(flippedPipe?.frontFace, 'cw', 'Expected frontFace flipped ccw -> cw when viewportYFlip is active');
+assert.equal(flippedPipe?.frontFace, 'ccw', 'Positive viewport height cancels WebGPU Y-flip so frontFace stays ccw');
+vk.setViewport(0, 16, 16, -16, 0, 1); // negative h (VK_KHR_maintenance1) flips framebuffer Y -> frontFace flips ccw -> cw
+log.length = 0;
+assert.equal(vk.beginRenderPass(2, 0, null, null), 0);
+assert.equal(vk.draw(83, 3, 1, 0, 0, [], [{binding: (0x80000000 | (2 << 16) | 128) >>> 0, bufId: 0, offset: swz3222, range: 85}]), 0);
+vk.flushFrame();
+const negHPipe = log.find(e => e.op === 'createRenderPipeline');
+assert.equal(negHPipe?.frontFace, 'cw', 'Negative viewport height must flip frontFace ccw -> cw');
 
 // 13. Exercise 1:1 sub-rect blitImage -> copyTextureToTexture fast path (works on integer/depth textures)
 log.length = 0;
@@ -505,5 +512,38 @@ assert.equal(vk.createImage(94, 32, 32, 74, 0), 0); // r16uint
 assert.equal(vk.blitImage(93, 94, 4, 6, 12, 14, 8, 10, 16, 18, 0), 0);
 vk.flushFrame();
 assert.equal(log.filter(e => e.op === 'draw').length, 0, '1:1 same-format sub-rect blit should use copyTextureToTexture, not shader draw');
+
+// 14. Exercise dynamic setBlendConstants, setDepthBias, and point-list quad expansion
+log.length = 0;
+vk.setBlendConstants(0.25, 0.5, 0.75, 1.0);
+vk.setDepthBias(-2.0, 0.0, -2.0);
+assert.equal(vk.createShaderWGSL(95, `
+struct VsOut { @builtin(position) pos: vec4<f32>, @location(14) psize: f32, }
+@vertex fn main() -> VsOut { return VsOut(vec4<f32>(0.0, 0.0, 0.0, 1.0), 16.0); }
+`, ['main'], [], true), 0);
+assert.equal(vk.createShaderWGSL(96, `
+@fragment fn main(@location(15) pc: vec2<f32>) -> @location(0) vec4<f32> { return vec4<f32>(pc, 1.0, 1.0); }
+`, ['main'], [], true), 0);
+assert.equal(vk.createGraphicsPipeline(97, {vsShaderId: 95, fsShaderId: 96, colorFormat: 37, depthFormat: 126, topology: 0, depthTest: true, depthWrite: true}), 0);
+log.length = 0;
+assert.equal(vk.beginRenderPass(2, 4, null, null), 0);
+assert.equal(vk.draw(97, 2, 1, 0, 0, [], []), 0);
+vk.flushFrame();
+const ptPipe = log.find(e => e.op === 'createRenderPipeline');
+assert.equal(ptPipe?.topology, 'triangle-list', 'Point-sprite pipeline must expand point-list to triangle-list quads');
+assert.equal(ptPipe?.depthStencil?.depthBias, -2, 'Dynamic depthBias must be applied to pipeline variant');
+const ptDraw = log.find(e => e.op === 'draw');
+assert.equal(ptDraw?.vc, 6, 'Expanded point-sprite draw must emit 6 vertices per point');
+assert.equal(ptDraw?.ic, 2, 'Expanded point-sprite draw must instance over point count');
+vk.setDepthBias(0, 0, 0);
+
+// 15. Exercise 3D texture creation (bit 25 + depth in bits 12..19), storage binding, and comparison sampler
+log.length = 0;
+assert.equal(vk.createImage(98, 4, 4, 37, (1 << 25) | (3 << 12)), 0); // 4x4x4 3D RGBA8
+const tex3d = log.find(e => e.op === 'createTexture');
+assert.deepEqual(tex3d?.size, [4, 4, 4]);
+const view3d = log.find(e => e.op === 'createView');
+assert.equal(view3d?.dimension, '3d');
+assert.equal(vk.createSampler(99, 1 | (1 << 8) | (3 << 12), 1, 2 | (2 << 8), 2), 0); // compare LEQUAL + clamp-to-edge W
 
 console.log('vk: naga spv-in (incl. UNIFORM_TEXEL_BUFFER + PushConstant) + WebGPUVk graphics (Blend/Cull/Stencil + MRT + MSAA/Resolve + Mipmap Blit + CopyImageToBuffer + GL4.3 compat + CubeMap/2DArray + Integer color target + Viewport/Scissor + CommandEncoder batching + BindGroup cache + cached memory views) ok');

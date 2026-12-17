@@ -1238,11 +1238,210 @@ fn lower_texel_buffers(spv_bytes: &[u8]) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+/// Lower SPIR-V `OpImageQueryLod` (opcode 105, unsupported by Naga/WGSL) to a zero `vec2<f32>`
+/// via `OpConstantNull` + `OpCopyObject`. Mesa Zink emits `OpImageQueryLod` for seamless cubemap
+/// sampling (`texture(samplerCube, dir)`).
+fn lower_image_query_lod(spv_bytes: &[u8]) -> Option<Vec<u8>> {
+    if spv_bytes.len() < 20 || (spv_bytes.len() & 3) != 0 {
+        return None;
+    }
+    let words: Vec<u32> = spv_bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    if words[0] != 0x07230203 {
+        return None;
+    }
+    let mut query_types: Vec<u32> = Vec::new();
+    let mut pc = 5usize;
+    while pc < words.len() {
+        let wc = (words[pc] >> 16) as usize;
+        let op = words[pc] & 0xffff;
+        if wc == 0 || pc + wc > words.len() {
+            return None;
+        }
+        if op == 105 && wc >= 5 {
+            let res_ty = words[pc + 1];
+            if !query_types.contains(&res_ty) {
+                query_types.push(res_ty);
+            }
+        }
+        pc += wc;
+    }
+    if query_types.is_empty() {
+        return None;
+    }
+    let mut next_id = words[3];
+    let mut null_ids: HashMap<u32, u32> = HashMap::new();
+    for ty in &query_types {
+        null_ids.insert(*ty, next_id);
+        next_id += 1;
+    }
+    let mut out: Vec<u32> = Vec::with_capacity(words.len() + query_types.len() * 3);
+    out.extend_from_slice(&words[0..5]);
+    out[3] = next_id;
+    let mut inserted_nulls = false;
+    pc = 5;
+    while pc < words.len() {
+        let wc = (words[pc] >> 16) as usize;
+        let op = words[pc] & 0xffff;
+        if op == 54 && !inserted_nulls {
+            // Insert OpConstantNull declarations right before the first OpFunction.
+            for ty in &query_types {
+                let nid = null_ids[ty];
+                out.push((3u32 << 16) | 46u32); // OpConstantNull
+                out.push(*ty);
+                out.push(nid);
+            }
+            inserted_nulls = true;
+        }
+        if op == 105 && wc >= 5 {
+            let res_ty = words[pc + 1];
+            let res_id = words[pc + 2];
+            let nid = null_ids[&res_ty];
+            out.push((4u32 << 16) | 83u32); // OpCopyObject
+            out.push(res_ty);
+            out.push(res_id);
+            out.push(nid);
+        } else {
+            out.extend_from_slice(&words[pc..pc + wc]);
+        }
+        pc += wc;
+    }
+    let mut bytes = Vec::with_capacity(out.len() * 4);
+    for w in out {
+        bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    Some(bytes)
+}
+
+/// Extract non-zero SPIR-V `OpDecorate %var Component <c>` (decoration 31) on Vertex Shader
+/// `Input` variables (storage class 1) keyed by their `Location` (decoration 30). Naga ignores
+/// `Component` on VS inputs, causing scalar/subvector attributes at Component > 0 to read `.x`.
+fn extract_vs_input_components(spv_bytes: &[u8]) -> HashMap<u32, u32> {
+    let mut out = HashMap::new();
+    if spv_bytes.len() < 20 || (spv_bytes.len() & 3) != 0 {
+        return out;
+    }
+    let words: Vec<u32> = spv_bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    if words[0] != 0x07230203 {
+        return out;
+    }
+    let mut is_vertex = false;
+    let mut locs: HashMap<u32, u32> = HashMap::new();
+    let mut comps: HashMap<u32, u32> = HashMap::new();
+    let mut input_vars: Vec<u32> = Vec::new();
+    let mut pc = 5usize;
+    while pc < words.len() {
+        let wc = (words[pc] >> 16) as usize;
+        let op = words[pc] & 0xffff;
+        if wc == 0 || pc + wc > words.len() {
+            break;
+        }
+        if op == 15 && wc >= 3 && words[pc + 1] == 0 {
+            is_vertex = true; // OpEntryPoint Vertex
+        } else if op == 71 && wc >= 4 {
+            let id = words[pc + 1];
+            let dec = words[pc + 2];
+            if dec == 30 {
+                locs.insert(id, words[pc + 3]);
+            } else if dec == 31 && words[pc + 3] > 0 && words[pc + 3] <= 3 {
+                comps.insert(id, words[pc + 3]);
+            }
+        } else if op == 59 && wc >= 4 && words[pc + 3] == 1 {
+            input_vars.push(words[pc + 2]); // OpVariable ... Input
+        }
+        pc += wc;
+    }
+    if !is_vertex || comps.is_empty() {
+        return out;
+    }
+    for id in input_vars {
+        if let (Some(&loc), Some(&comp)) = (locs.get(&id), comps.get(&id)) {
+            out.insert(loc, comp);
+        }
+    }
+    out
+}
+
+fn apply_vs_input_components(wgsl: &str, comps: &HashMap<u32, u32>) -> String {
+    if comps.is_empty() {
+        return wgsl.to_string();
+    }
+    let Some(v_idx) = wgsl.find("@vertex") else { return wgsl.to_string(); };
+    let Some(fn_rel) = wgsl[v_idx..].find("fn ") else { return wgsl.to_string(); };
+    let fn_start = v_idx + fn_rel;
+    let Some(op_rel) = wgsl[fn_start..].find('(') else { return wgsl.to_string(); };
+    let open_idx = fn_start + op_rel;
+    let bytes = wgsl.as_bytes();
+    let mut depth = 0i32;
+    let mut close_idx = None;
+    for i in open_idx..bytes.len() {
+        if bytes[i] == b'(' { depth += 1; }
+        else if bytes[i] == b')' {
+            depth -= 1;
+            if depth == 0 { close_idx = Some(i); break; }
+        }
+    }
+    let Some(close_idx) = close_idx else { return wgsl.to_string(); };
+    let Some(br_rel) = wgsl[close_idx + 1..].find('{') else { return wgsl.to_string(); };
+    let brace_idx = close_idx + 1 + br_rel;
+    let params_str = &wgsl[open_idx + 1..close_idx];
+    let parts = split_wgsl_args(params_str);
+    let mut new_params: Vec<String> = Vec::with_capacity(parts.len());
+    let mut injected: Vec<String> = Vec::new();
+    let mut changed = false;
+    for raw in parts {
+        let p = raw.trim();
+        if let Some(li) = p.find("@location(") {
+            let after_l = &p[li + 10..];
+            if let Some(rp) = after_l.find(')') {
+                if let Ok(loc) = after_l[..rp].trim().parse::<u32>() {
+                    if let Some(&comp) = comps.get(&loc) {
+                        let rest = after_l[rp + 1..].trim();
+                        if let Some(ci) = rest.find(':') {
+                            let pname = rest[..ci].trim();
+                            let ptype = rest[ci + 1..].trim();
+                            let nc: u32 = if ptype.starts_with("vec3<") { 3 } else if ptype.starts_with("vec2<") { 2 } else if ptype.starts_with("vec4<") { 4 } else { 1 };
+                            let scalar = if ptype.contains("u32") { "u32" } else if ptype.contains("i32") { "i32" } else { "f32" };
+                            if comp + nc <= 4 {
+                                let swz = &"xyzw"[comp as usize..(comp + nc) as usize];
+                                new_params.push(format!("@location({}) _vmia_vc_{}: vec4<{}>", loc, pname, scalar));
+                                injected.push(format!("    let {}: {} = _vmia_vc_{}.{};", pname, ptype, pname, swz));
+                                changed = true;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        new_params.push(p.to_string());
+    }
+    if !changed {
+        return wgsl.to_string();
+    }
+    format!(
+        "{}({}){}\n{}\n{}",
+        &wgsl[..open_idx],
+        new_params.join(", "),
+        &wgsl[close_idx + 1..=brace_idx],
+        injected.join("\n"),
+        &wgsl[brace_idx + 1..]
+    )
+}
+
 pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
+    let vs_input_comps = extract_vs_input_components(spv_bytes);
     let step1 = split_combined_image_samplers(spv_bytes);
     let after1 = step1.as_deref().unwrap_or(spv_bytes);
     let step2 = lower_texel_buffers(after1);
-    let parse_bytes = step2.as_deref().unwrap_or(after1);
+    let after2 = step2.as_deref().unwrap_or(after1);
+    let step3 = lower_image_query_lod(after2);
+    let parse_bytes = step3.as_deref().unwrap_or(after2);
     let opts = naga::front::spv::Options {
         adjust_coordinate_space: false,
         strict_capabilities: false,
@@ -2206,6 +2405,9 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                 name: gv.name.clone().unwrap_or_default(),
             });
         }
+    }
+    if !vs_input_comps.is_empty() {
+        wgsl_out = apply_vs_input_components(&wgsl_out, &vs_input_comps);
     }
     if wgsl_out.contains("texture_1d<") || wgsl_out.contains("texture_storage_1d<") {
         wgsl_out = lower_d1_textures_in_wgsl(&wgsl_out);

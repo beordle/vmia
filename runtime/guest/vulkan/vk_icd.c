@@ -1864,6 +1864,14 @@ static VkResult vkQueueSubmit_impl(VmiaQueue *q, uint32_t count, const void *sub
                     unsigned char *p = transport_begin(t, VK_OP_SET_STENCIL_REF, 4);
                     if (!p) return VK_ERROR_DEVICE_LOST;
                     vk_memcpy(p, &op->gx, 4);
+                } else if (op->kind == 17) {
+                    unsigned char *p = transport_begin(t, VK_OP_SET_BLEND_CONSTANTS, 16);
+                    if (!p) return VK_ERROR_DEVICE_LOST;
+                    vk_memcpy(p, op->viewport, 16);
+                } else if (op->kind == 18) {
+                    unsigned char *p = transport_begin(t, VK_OP_SET_DEPTH_BIAS, 12);
+                    if (!p) return VK_ERROR_DEVICE_LOST;
+                    vk_memcpy(p, op->viewport, 12);
                 } else if (op->kind == 11) {
                     unsigned char *p = transport_begin(t, VK_OP_BLIT_IMAGE, 44);
                     if (!p) return VK_ERROR_DEVICE_LOST;
@@ -2069,6 +2077,7 @@ static VkResult vkEnumerateDeviceExtensionProperties_impl(VmiaPhysDev *pd, const
         "VK_EXT_vertex_attribute_divisor",
         "VK_EXT_provoking_vertex",
         "VK_EXT_depth_clip_enable",
+        "VK_KHR_shader_draw_parameters",
     };
     uint32_t n = (uint32_t)(sizeof(exts) / sizeof(exts[0]));
     if (!pCount) return VK_SUCCESS;
@@ -2163,7 +2172,7 @@ static VkResult vkGetPhysicalDeviceImageFormatProperties_impl(VmiaPhysDev *pd, u
     (void)pd; (void)fmt; (void)type; (void)tiling; (void)usage; (void)flags;
     if (!out) return VK_SUCCESS;
     unsigned char *p = out;
-    uint32_t w = 8192, h = 8192, d = 1, mips = 14, layers = 256, samples = 5;
+    uint32_t w = 8192, h = 8192, d = 256, mips = 14, layers = 256, samples = 5;
     uint64_t max_res = 256ull * 1024ull * 1024ull;
     vk_memcpy(p + 0, &w, 4);
     vk_memcpy(p + 4, &h, 4);
@@ -2305,27 +2314,34 @@ static VkResult vkCreateImage_impl(VmiaDevice *d, const void *ci_raw, const void
     if (!d || !ci_raw || !out) return VK_ERROR_INITIALIZATION_FAILED;
     // VkImageCreateInfo: sType(0), pNext(4/8), flags(8/16), imageType(12/20), format(16/24), extent{w,h,d}, ...
     const unsigned char *ci = ci_raw;
-    uint32_t flags = 0, img_type = 1, fmt = 37, w = 1, h = 1, mip_levels = 1, array_layers = 1, samples = 1, tiling = 0, usage = 0;
+    uint32_t flags = 0, img_type = 1, fmt = 37, w = 1, h = 1, depth = 1, mip_levels = 1, array_layers = 1, samples = 1, tiling = 0, usage = 0;
     size_t off_fmt = sizeof(void *) == 4 ? 16 : 24;
     vk_memcpy(&flags, ci + off_fmt - 8, 4);
     vk_memcpy(&img_type, ci + off_fmt - 4, 4);
     vk_memcpy(&fmt, ci + off_fmt, 4);
     vk_memcpy(&w, ci + off_fmt + 4, 4);
     vk_memcpy(&h, ci + off_fmt + 8, 4);
+    vk_memcpy(&depth, ci + off_fmt + 12, 4);
     vk_memcpy(&mip_levels, ci + off_fmt + 16, 4);
     vk_memcpy(&array_layers, ci + off_fmt + 20, 4);
     vk_memcpy(&samples, ci + off_fmt + 24, 4);
     vk_memcpy(&tiling, ci + off_fmt + 28, 4);
     vk_memcpy(&usage, ci + off_fmt + 32, 4);
     // The word sent to webgpu_vk.mjs's createImage: bits 0-11 the core usage bits, 12-19 the
-    // array layers - 1, 20-23 the mip levels - 1, 26 cube compatible, 27 one-dimensional,
-    // 28-31 the sample count. Extension usage bits above 11 are not sent: they would read as layers.
+    // array layers - 1 (or 3D depth - 1), 20-23 the mip levels - 1, 25 3D texture,
+    // 26 cube compatible, 27 one-dimensional, 28-31 the sample count.
     usage &= 0x00000FFFu;
     if (mip_levels > 1u) {
         uint32_t ml = mip_levels > 16u ? 16u : mip_levels;
         usage |= (((ml - 1u) & 0xFu) << 20);
     }
-    if ((flags & 0x10u) && array_layers >= 6u) {
+    if (img_type == 2u) {
+        usage |= (1u << 25); // VK_IMAGE_TYPE_3D
+        if (depth > 1u) {
+            uint32_t dp = depth > 256u ? 256u : depth;
+            usage |= (((dp - 1u) & 0xFFu) << 12);
+        }
+    } else if ((flags & 0x10u) && array_layers >= 6u) {
         usage |= (1u << 26); // VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT (6-layer cubemap)
     } else if (array_layers > 1u) {
         uint32_t al = array_layers > 256u ? 256u : array_layers;
@@ -2587,7 +2603,7 @@ static VkResult vkCreateSampler_impl(VmiaDevice *d, const void *ci_raw, const vo
     VmiaSampler *s = vk_alloc(sizeof(VmiaSampler));
     if (!s) return VK_ERROR_OUT_OF_HOST_MEMORY;
     s->id = d->inst->transport.next_id++;
-    uint32_t mag = 1, min = 1, au = 0, av = 0;
+    uint32_t mag = 1, min = 1, au = 0, av = 0, aw = 0, cmp_en = 0, cmp_op = 3;
     if (ci_raw) {
         const unsigned char *ci = ci_raw;
         size_t off_mag = sizeof(void *) == 4 ? 12 : 20;
@@ -2595,6 +2611,11 @@ static VkResult vkCreateSampler_impl(VmiaDevice *d, const void *ci_raw, const vo
         vk_memcpy(&min, ci + off_mag + 4, 4);
         vk_memcpy(&au, ci + off_mag + 12, 4);
         vk_memcpy(&av, ci + off_mag + 16, 4);
+        vk_memcpy(&aw, ci + off_mag + 20, 4);
+        vk_memcpy(&cmp_en, ci + off_mag + 36, 4);
+        vk_memcpy(&cmp_op, ci + off_mag + 40, 4);
+        mag = (mag & 0xFu) | (cmp_en ? (1u << 8) : 0u) | ((cmp_op & 0xFu) << 12);
+        au = (au & 0xFFu) | ((aw & 0xFFu) << 8);
     }
     unsigned char *p = transport_begin(&d->inst->transport, VK_OP_CREATE_SAMPLER, 20);
     if (p) {
@@ -2825,6 +2846,8 @@ static VkResult vkCreateGraphicsPipelines_impl(VmiaDevice *d, VkHandle64 cache, 
                     for (uint32_t c = 0; c < rp_obj->color_count && c < VK_MAX_COLOR_ATTACHMENTS; ++c) {
                         desc.color_formats[c] = rp_obj->color_formats[c];
                     }
+                } else if (rp_obj->depth_format) {
+                    desc.flags |= 16u; // depth-only render pass (0 color attachments)
                 }
                 if (rp_obj->depth_format) desc.depth_format = rp_obj->depth_format;
             }
@@ -3025,8 +3048,22 @@ static void vkCmdSetScissor_impl(VmiaCmdBuf *cb, uint32_t first, uint32_t cnt, c
     vk_memcpy(op->scissor, sc, 16);
 }
 static void vkCmdSetLineWidth_impl(VmiaCmdBuf *cb, float w) { (void)cb; (void)w; }
-static void vkCmdSetDepthBias_impl(VmiaCmdBuf *cb, float c, float cl, float s) { (void)cb; (void)c; (void)cl; (void)s; }
-static void vkCmdSetBlendConstants_impl(VmiaCmdBuf *cb, const float bc[4]) { (void)cb; (void)bc; }
+static void vkCmdSetDepthBias_impl(VmiaCmdBuf *cb, float c, float cl, float s) {
+    if (!cb) return;
+    VmiaRecordedOp *op = cb_push_op(cb);
+    if (!op) return;
+    op->kind = 18;
+    op->viewport[0] = c;
+    op->viewport[1] = cl;
+    op->viewport[2] = s;
+}
+static void vkCmdSetBlendConstants_impl(VmiaCmdBuf *cb, const float bc[4]) {
+    if (!cb || !bc) return;
+    VmiaRecordedOp *op = cb_push_op(cb);
+    if (!op) return;
+    op->kind = 17;
+    vk_memcpy(op->viewport, bc, 16);
+}
 static void vkCmdSetDepthBounds_impl(VmiaCmdBuf *cb, float min_d, float max_d) { (void)cb; (void)min_d; (void)max_d; }
 static void vkCmdSetStencilCompareMask_impl(VmiaCmdBuf *cb, uint32_t face, uint32_t mask) { (void)cb; (void)face; (void)mask; }
 static void vkCmdSetStencilWriteMask_impl(VmiaCmdBuf *cb, uint32_t face, uint32_t mask) { (void)cb; (void)face; (void)mask; }
@@ -3129,43 +3166,51 @@ static void vkCmdCopyBufferToImage_impl(VmiaCmdBuf *cb, VkHandle64 src_h, VkHand
     uint32_t nreg = (cnt >= 1 && reg) ? cnt : 1u;
     for (uint32_t i = 0; i < nreg; ++i) {
         uint32_t w = dst->width, h = dst->height, bpr = dst->width * bpp;
-        uint32_t dst_x = 0, dst_y = 0, dst_z = 0, mip = 0;
+        uint32_t dst_x = 0, dst_y = 0, dst_z = 0, mip = 0, nlayers = 1u, img_h = 0;
         uint64_t buf_off = 0;
         if (cnt >= 1 && reg) {
-            // VkBufferImageCopy (56 bytes): bufferOffset(0,u64), bufferRowLength(8,u32),
-            // mipLevel(20,u32), baseArrayLayer(24,u32), imageOffset(32,3*i32), imageExtent(44,3*u32)
+            // VkBufferImageCopy (56 bytes): bufferOffset(0,u64), bufferRowLength(8,u32), bufferImageHeight(12,u32),
+            // mipLevel(20,u32), baseArrayLayer(24,u32), layerCount(28,u32), imageOffset(32,3*i32), imageExtent(44,3*u32)
             const unsigned char *r = (const unsigned char *)reg + (size_t)i * 56u;
-            uint32_t row_len = 0, base_layer = 0, ew = 0, eh = 0;
+            uint32_t row_len = 0, base_layer = 0, layer_cnt = 1u, ew = 0, eh = 0, ed = 1u;
             int32_t ox = 0, oy = 0, oz = 0;
             vk_memcpy(&buf_off, r + 0, 8);
             vk_memcpy(&row_len, r + 8, 4);
+            vk_memcpy(&img_h, r + 12, 4);
             vk_memcpy(&mip, r + 20, 4);
             vk_memcpy(&base_layer, r + 24, 4);
+            vk_memcpy(&layer_cnt, r + 28, 4);
             vk_memcpy(&ox, r + 32, 4);
             vk_memcpy(&oy, r + 36, 4);
             vk_memcpy(&oz, r + 40, 4);
             vk_memcpy(&ew, r + 44, 4);
             vk_memcpy(&eh, r + 48, 4);
+            vk_memcpy(&ed, r + 52, 4);
             if (ew) w = ew;
             if (eh) h = eh;
             bpr = (row_len ? row_len : w) * bpp;
             dst_x = ox > 0 ? (uint32_t)ox : 0u;
             dst_y = oy > 0 ? (uint32_t)oy : 0u;
             dst_z = base_layer ? base_layer : (oz > 0 ? (uint32_t)oz : 0u);
+            nlayers = layer_cnt > ed ? layer_cnt : ed;
+            if (nlayers == 0u || nlayers > 256u) nlayers = 1u;
         }
-        VmiaRecordedOp *op = cb_push_op(cb);
-        if (!op) return;
-        op->kind = 7;
-        op->src_id = src->id;
-        op->dst_id = dst->id;
-        op->src_off = buf_off;
-        op->gx = w;
-        op->gy = h;
-        op->gz = bpr;
-        op->img_dst_x = dst_x;
-        op->img_dst_y = dst_y;
-        op->img_dst_z = dst_z;
-        op->img_mip = mip;
+        uint64_t layer_stride = (uint64_t)bpr * (uint64_t)(img_h ? img_h : h);
+        for (uint32_t layer = 0; layer < nlayers; ++layer) {
+            VmiaRecordedOp *op = cb_push_op(cb);
+            if (!op) return;
+            op->kind = 7;
+            op->src_id = src->id;
+            op->dst_id = dst->id;
+            op->src_off = buf_off + (uint64_t)layer * layer_stride;
+            op->gx = w;
+            op->gy = h;
+            op->gz = bpr;
+            op->img_dst_x = dst_x;
+            op->img_dst_y = dst_y;
+            op->img_dst_z = dst_z + layer;
+            op->img_mip = mip;
+        }
     }
 }
 
@@ -3374,7 +3419,7 @@ static void vkCmdDrawIndexedIndirect_impl(VmiaCmdBuf *cb, VkHandle64 buf_h, VkDe
     op->gx = cnt;
     op->gy = stride ? stride : 20u;
     op->ibuf_id = cb->bound_ibuf;
-    op->idx_type = cb->bound_itype;
+    op->idx_type = (cb->bound_itype & 1u) | ((uint32_t)cb->bound_ioff & ~1u);
     op->nvbuf = cb->bound_nvbuf;
     if (op->nvbuf) vk_memcpy(op->vbufs, cb->bound_vbufs, op->nvbuf * 8u);
     cb_collect_bindings(cb, op);

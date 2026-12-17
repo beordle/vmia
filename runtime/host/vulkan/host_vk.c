@@ -343,6 +343,24 @@ static int exec_one(HostVk *vk, VkContext *vc, uint32_t op, const unsigned char 
         if (vk->api.set_stencil_ref) vk->api.set_stencil_ref(vk->api.ctx, r32(p));
         return 0;
     }
+    case VK_OP_SET_BLEND_CONSTANTS: {
+        if (plen < 16) return -LINUX_EINVAL;
+        if (vk->api.set_blend_constants) {
+            float bc[4];
+            memcpy(bc, p, 16);
+            vk->api.set_blend_constants(vk->api.ctx, bc[0], bc[1], bc[2], bc[3]);
+        }
+        return 0;
+    }
+    case VK_OP_SET_DEPTH_BIAS: {
+        if (plen < 12) return -LINUX_EINVAL;
+        if (vk->api.set_depth_bias) {
+            float db[3];
+            memcpy(db, p, 12);
+            vk->api.set_depth_bias(vk->api.ctx, db[0], db[1], db[2]);
+        }
+        return 0;
+    }
     case VK_OP_BLIT_IMAGE: {
         if (plen < 44) return -LINUX_EINVAL;
         return vk->api.blit_image
