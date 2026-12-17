@@ -89,11 +89,34 @@ static int retire_if_unheld(KernelObjectTable *table, KernelObjectRecord *record
     return 1;
 }
 
+static inline uint32_t pid_bucket(int32_t pid) {
+    return (uint32_t)pid & (KERNEL_OBJECT_PID_BUCKETS - 1);
+}
+
+static void pid_link(KernelObjectTable *table, uint32_t slot, int32_t pid) {
+    uint32_t b = pid_bucket(pid);
+    uint32_t head = table->pid_heads[b];
+    KernelObjectHold *hold = &table->holds[slot];
+    hold->pid_prev = 0;
+    hold->pid_next = head;
+    if (head) table->holds[head - 1].pid_prev = slot + 1;
+    table->pid_heads[b] = slot + 1;
+}
+
+static void pid_unlink(KernelObjectTable *table, uint32_t slot) {
+    KernelObjectHold *hold = &table->holds[slot];
+    if (hold->pid_prev) table->holds[hold->pid_prev - 1].pid_next = hold->pid_next;
+    else table->pid_heads[pid_bucket(hold->pid)] = hold->pid_next;
+    if (hold->pid_next) table->holds[hold->pid_next - 1].pid_prev = hold->pid_prev;
+    hold->pid_prev = hold->pid_next = 0;
+}
+
 static int unlink_hold(KernelObjectTable *table, uint32_t *link) {
     uint32_t index = *link - 1;
     KernelObjectHold *hold = &table->holds[index];
     KernelObjectRecord *record = &table->records[hold->object];
     *link = hold->next;
+    pid_unlink(table, index);
     record->local_holders -= hold->local_only;
     *hold = (KernelObjectHold){.next = table->free_hold};
     table->free_hold = index + 1;
@@ -115,6 +138,7 @@ static KernelObjectHold *ensure_hold(KernelObjectTable *table, uint32_t index, i
     KernelObjectRecord *record = &table->records[index];
     table->holds[slot] = (KernelObjectHold){.object = index, .pid = pid, .next = record->holds};
     record->holds = slot + 1;
+    pid_link(table, slot, pid);
     return &table->holds[slot];
 }
 
@@ -459,10 +483,16 @@ void kernel_objects_process_gone(KernelObjects *view, int32_t pid) {
     if (!view || pid <= 0) return;
     KernelObjectTable *table = view->table;
     lock(view);
-    for (uint32_t index = 1; index < table->records_used; ++index) {
-        uint32_t *link;
-        if (table->records[index].kind != KERNEL_OBJECT_NONE && hold_of(table, index, pid, &link))
-            unlink_hold(table, link);
+    uint32_t at = table->pid_heads[pid_bucket(pid)];
+    while (at) {
+        uint32_t slot = at - 1;
+        KernelObjectHold *hold = &table->holds[slot];
+        uint32_t next = hold->pid_next;
+        if (hold->pid == pid) {
+            uint32_t *link = NULL;
+            if (hold_of(table, hold->object, pid, &link)) unlink_hold(table, link);
+        }
+        at = next;
     }
     unlock(view);
 }
@@ -505,23 +535,29 @@ void kernel_objects_rename_holder(KernelObjects *view, int32_t from, int32_t to)
     if (!view || from == to) return;
     lock(view);
     KernelObjectTable *table = view->table;
-    for (uint32_t index = 1; index < table->records_used; ++index) {
-        KernelObjectRecord *record = &table->records[index];
-        if (!record->holds) continue;
-        uint32_t *link = NULL;
-        KernelObjectHold *old = hold_of(table, index, from, &link);
-        if (!old) continue;
-        KernelObjectHold *kept = hold_of(table, index, to, NULL);
-        if (!kept) {
-            old->pid = to;
-            continue;
+    uint32_t at = table->pid_heads[pid_bucket(from)];
+    while (at) {
+        uint32_t slot = at - 1;
+        KernelObjectHold *old = &table->holds[slot];
+        uint32_t next = old->pid_next;
+        if (old->pid == from) {
+            uint32_t obj = old->object;
+            KernelObjectHold *kept = hold_of(table, obj, to, NULL);
+            if (!kept) {
+                pid_unlink(table, slot);
+                old->pid = to;
+                pid_link(table, slot, to);
+            } else {
+                // `to` holds it already: one hold, with what both had.
+                kept->attaches += old->attaches;
+                kept->opened |= old->opened;
+                kept->writable_mapping |= old->writable_mapping;
+                kept->receipts += old->receipts;
+                uint32_t *link = NULL;
+                if (hold_of(table, obj, from, &link)) unlink_hold(table, link);
+            }
         }
-        // `to` holds it already: one hold, with what both had.
-        kept->attaches += old->attaches;
-        kept->opened |= old->opened;
-        kept->writable_mapping |= old->writable_mapping;
-        kept->receipts += old->receipts;
-        unlink_hold(table, link);
+        at = next;
     }
     unlock(view);
 }

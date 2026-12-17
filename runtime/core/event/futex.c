@@ -576,6 +576,12 @@ static void shared_unlink(KernelSharedFutexTable *table, uint32_t bucket, uint32
     if (w->next) table->waiters[w->next - 1].prev = w->prev;
     else b->tail = w->prev;
     w->next = w->prev = 0;
+    atomic_fetch_sub_explicit(&b->waiters, 1u, memory_order_relaxed);
+}
+
+static void shared_release(KernelSharedFutexTable *table, KernelSharedFutexWaiter *w) {
+    if (atomic_exchange_explicit(&w->pid, 0, memory_order_release) != 0)
+        atomic_fetch_sub_explicit(&table->claimed_slots, 1u, memory_order_release);
 }
 
 void kernel_futex_shared_attach(KernelFutexShared *view, KernelSharedFutexTable *table, KernelProcessTable *processes,
@@ -586,7 +592,9 @@ void kernel_futex_shared_attach(KernelFutexShared *view, KernelSharedFutexTable 
 void kernel_futex_shared_process_gone(KernelFutexShared *view, int32_t pid) {
     if (!view || pid <= 0) return;
     KernelSharedFutexTable *table = view->table;
+    if (!atomic_load_explicit(&table->claimed_slots, memory_order_acquire)) return;
     for (uint32_t bucket = 0; bucket < KERNEL_SHARED_FUTEX_BUCKETS; ++bucket) {
+        if (!atomic_load_explicit(&table->buckets[bucket].waiters, memory_order_acquire)) continue;
         shared_lock(view, bucket);
         for (uint32_t at = table->buckets[bucket].head; at;) {
             uint32_t next = table->waiters[at - 1].next;
@@ -595,9 +603,13 @@ void kernel_futex_shared_process_gone(KernelFutexShared *view, int32_t pid) {
         }
         shared_unlock(view, bucket);
     }
-    for (uint32_t index = 0; index < KERNEL_SHARED_FUTEX_WAITERS; ++index) {
+    uint32_t limit = atomic_load_explicit(&table->waiters_high_water, memory_order_acquire);
+    if (limit > KERNEL_SHARED_FUTEX_WAITERS) limit = KERNEL_SHARED_FUTEX_WAITERS;
+    for (uint32_t index = 0; index < limit; ++index) {
+        if (atomic_load_explicit(&table->waiters[index].pid, memory_order_relaxed) != pid) continue;
         int32_t expected = pid;
-        atomic_compare_exchange_strong(&table->waiters[index].pid, &expected, 0);
+        if (atomic_compare_exchange_strong(&table->waiters[index].pid, &expected, 0))
+            atomic_fetch_sub_explicit(&table->claimed_slots, 1u, memory_order_release);
     }
 }
 
@@ -632,8 +644,13 @@ static void shared_notify(KernelFutexShared *view, const uint16_t *batch, int co
 static int shared_wake(KernelFutexShared *view, KernelFutexKey key, int count, uint32_t mask, const uint32_t *word,
                        uint32_t expected) {
     if (count <= 0 && !word) return 0;
-    uint16_t batch[KERNEL_SHARED_FUTEX_WAITERS];
     uint32_t bucket = shared_hash(key);
+    if (!word) {
+        // Dekker-paired with shared_wait's seq_cst waiters++ before reading *word.
+        atomic_thread_fence(memory_order_seq_cst);
+        if (!atomic_load_explicit(&view->table->buckets[bucket].waiters, memory_order_relaxed)) return 0;
+    }
+    uint16_t batch[KERNEL_SHARED_FUTEX_WAITERS];
     shared_lock(view, bucket);
     int woken = word && __atomic_load_n(word, __ATOMIC_SEQ_CST) != expected
                     ? -LINUX_EAGAIN
@@ -662,6 +679,7 @@ static int64_t shared_requeue(KernelFutexShared *view, KernelFutexKey from, Kern
         if (same_key(w->key, from)) {
             w->key = to;
             if (b1 != b2) {
+                atomic_fetch_add_explicit(&table->buckets[b2].waiters, 1u, memory_order_seq_cst);
                 shared_unlink(table, b1, at - 1);
                 shared_append(table, b2, at - 1);
                 // The waiter follows `bucket` when it next looks (shared_sleep).
@@ -680,14 +698,22 @@ static int64_t shared_requeue(KernelFutexShared *view, KernelFutexKey from, Kern
 static KernelSharedFutexWaiter *shared_claim(KernelFutexShared *view) {
     KernelSharedFutexTable *table = view->table;
     int32_t self = view->processes->self;
+    atomic_fetch_add_explicit(&table->claimed_slots, 1u, memory_order_acq_rel);
     for (uint32_t index = 0; index < KERNEL_SHARED_FUTEX_WAITERS; ++index) {
         int32_t free = 0;
         KernelSharedFutexWaiter *w = &table->waiters[index];
-        if (atomic_load(&w->pid) || !atomic_compare_exchange_strong(&w->pid, &free, self)) continue;
+        if (atomic_load_explicit(&w->pid, memory_order_relaxed) ||
+            !atomic_compare_exchange_strong(&w->pid, &free, self))
+            continue;
+        uint32_t hw = atomic_load_explicit(&table->waiters_high_water, memory_order_relaxed);
+        while (index + 1 > hw &&
+               !atomic_compare_exchange_weak_explicit(&table->waiters_high_water, &hw, index + 1,
+                                                      memory_order_release, memory_order_relaxed)) {}
         // Its last waiter's process may still be marked as a watcher: no more.
         for (size_t word = 0; word < KERNEL_WAKE_DOORBELLS / 64; ++word) atomic_store(&w->wake.watchers[word], 0);
         return w;
     }
+    atomic_fetch_sub_explicit(&table->claimed_slots, 1u, memory_order_relaxed);
     return NULL;
 }
 
@@ -751,7 +777,7 @@ static int shared_unpark(ParkedShared *parked, int result) {
         if (atomic_load(&w->state) == SHARED_WOKEN) result = 0;
         else if (parked->queued) shared_unlink(view->table, bucket, (uint32_t)(w - view->table->waiters));
         shared_unlock(view, bucket);
-        atomic_store(&w->pid, 0);
+        shared_release(view->table, w);
     }
     if (w) kernel_wake_unwatch(view->wake, &parked->watch);
     free(parked);
@@ -831,7 +857,7 @@ static int shared_wait(KernelFutexShared *view, KernelFutexKey key, const uint32
         if (!w && __atomic_load_n(word, __ATOMIC_SEQ_CST) != expected) return -LINUX_EAGAIN;
         ParkedShared *parked = calloc(1, sizeof(*parked));
         if (!parked) {
-            if (w) atomic_store(&w->pid, 0);
+            if (w) shared_release(table, w);
             return -LINUX_ENOMEM;
         }
         *parked = (ParkedShared){.view = view, .w = w, .deadline = deadline ? *deadline : (KernelTimespec){0, 0},
@@ -848,7 +874,9 @@ static int shared_wait(KernelFutexShared *view, KernelFutexKey key, const uint32
         atomic_store(&w->state, SHARED_QUEUED);
         kernel_wake_watch(view->wake, &parked->watch, &w->wake);
         shared_lock(view, bucket);
+        atomic_fetch_add_explicit(&table->buckets[bucket].waiters, 1u, memory_order_seq_cst);
         if (__atomic_load_n(word, __ATOMIC_SEQ_CST) != expected) {
+            atomic_fetch_sub_explicit(&table->buckets[bucket].waiters, 1u, memory_order_relaxed);
             shared_unlock(view, bucket);
             return shared_unpark(parked, -LINUX_EAGAIN);
         }
@@ -887,7 +915,9 @@ static int shared_wait(KernelFutexShared *view, KernelFutexKey key, const uint32
     kernel_wq_add(&watch.queue, &waiter);
     kernel_wake_arm(view->wake, &w->wake);
     shared_lock(view, bucket);
+    atomic_fetch_add_explicit(&table->buckets[bucket].waiters, 1u, memory_order_seq_cst);
     if (__atomic_load_n(word, __ATOMIC_SEQ_CST) != expected) {
+        atomic_fetch_sub_explicit(&table->buckets[bucket].waiters, 1u, memory_order_relaxed);
         shared_unlock(view, bucket);
         result = -LINUX_EAGAIN;
     } else {
@@ -900,7 +930,7 @@ static int shared_wait(KernelFutexShared *view, KernelFutexKey key, const uint32
     kernel_wq_remove(&watch.queue, &waiter);
     kernel_wake_unwatch(view->wake, &watch);
     kernel_blocker_destroy(&blocker);
-    atomic_store(&w->pid, 0);
+    shared_release(table, w);
     return result;
 }
 

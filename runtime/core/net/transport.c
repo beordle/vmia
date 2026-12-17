@@ -484,6 +484,10 @@ static void release(KernelTransportOp *op, KernelTransportEndpoint *endpoint) {
         kernel_unix_endpoint_released(op, endpoint);
     }
     endpoint->peer = 0;
+    if (endpoint->owner.generation) {
+        endpoint->owner = (KernelObjectId){0, 0};
+        atomic_fetch_sub_explicit(&area->owned_count, 1u, memory_order_release);
+    }
     endpoint->state = KERNEL_TRANSPORT_CLOSED;
     kernel_transport_drop_queue(op, endpoint);
     kernel_transport_wake_in(op, endpoint);
@@ -613,6 +617,10 @@ int kernel_transport_own(KernelTransport *view, uint32_t ref, int32_t pid, Kerne
     KernelTransportEndpoint *endpoint = kernel_transport_open(&op, ref);
     int error = endpoint ? kernel_transport_add_hold(&op, endpoint, KERNEL_TRANSPORT_OWNER_PID) : -LINUX_EBADF;
     if (!error) {
+        if (!endpoint->owner.generation && owner.generation)
+            atomic_fetch_add_explicit(&op.area->owned_count, 1u, memory_order_release);
+        else if (endpoint->owner.generation && !owner.generation)
+            atomic_fetch_sub_explicit(&op.area->owned_count, 1u, memory_order_release);
         endpoint->owner = owner;
         kernel_transport_drop_hold(&op, endpoint, pid, 1);
     }
@@ -626,6 +634,7 @@ void kernel_transport_disown(KernelTransport *view, uint32_t ref) {
 
 void kernel_transport_sweep_owners(KernelTransport *view) {
     if (!view || !view->area || !view->objects) return;
+    if (!atomic_load_explicit(&view->area->owned_count, memory_order_acquire)) return;
     // Liveness is asked with the area's lock let go: the objects' lock is not taken inside it.
     for (uint32_t index = 0; index < KERNEL_UNIX_ENDPOINTS; ++index) {
         kernel_ptable_lock_word(view->table, &view->area->lock);
@@ -644,6 +653,7 @@ void kernel_transport_sweep_owners(KernelTransport *view) {
         KernelTransportEndpoint *gone = kernel_transport_open(&op, ref);
         if (gone && kernel_object_same(gone->owner, owner)) {
             gone->owner = (KernelObjectId){0, 0};
+            atomic_fetch_sub_explicit(&op.area->owned_count, 1u, memory_order_release);
             kernel_transport_drop_hold(&op, gone, KERNEL_TRANSPORT_OWNER_PID, 0);
         }
         kernel_transport_end(&op);

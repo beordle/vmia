@@ -95,12 +95,15 @@ typedef struct {
 } KernelSharedFutexWaiter;
 
 typedef struct {
-    _Atomic uint32_t lock; // kernel_ptable_lock_word
-    uint32_t head, tail;   // index + 1
+    _Atomic uint32_t lock;    // kernel_ptable_lock_word
+    _Atomic uint32_t waiters; // Dekker-ordered count of queued/entering waiters for lock-free wake
+    uint32_t head, tail;      // index + 1
 } KernelSharedFutexBucket;
 
 // In the instance's shared memory (core/instance/instance.h). Zeroed is formatted.
 typedef struct {
+    _Atomic uint32_t claimed_slots;      // currently claimed waiter records
+    _Atomic uint32_t waiters_high_water; // max waiter index + 1 ever claimed
     KernelSharedFutexBucket buckets[KERNEL_SHARED_FUTEX_BUCKETS];
     KernelSharedFutexWaiter waiters[KERNEL_SHARED_FUTEX_WAITERS];
 } KernelSharedFutexTable;

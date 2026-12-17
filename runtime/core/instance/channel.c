@@ -1549,40 +1549,56 @@ void kernel_channel_process_gone(KernelChannels *channels, int32_t pid, int64_t 
     kernel_channel_lock(channels);
     KernelChannelArea *area = channels->area;
     int freed = 0;
-    for (unsigned index = 0; index < KERNEL_CHANNEL_SLOTS; ++index) {
-        KernelChannelSlot *slot = &area->slots[index];
-        if (slot->state == KERNEL_SLOT_FREE || slot->one_way || slot->sender != pid) continue;
-        if (slot->state == KERNEL_SLOT_QUEUED || slot->state == KERNEL_SLOT_REPLIED) {
-            set_slot_state(channels, slot, KERNEL_SLOT_FREE);
-            freed = 1;
-        } else {
-            slot->abandoned = 1;
+    const unsigned slot_words = (unsigned)(sizeof(area->used_bitmap) / sizeof(area->used_bitmap[0]));
+    for (unsigned w = 0; w < slot_words; ++w) {
+        uint64_t bits = area->used_bitmap[w];
+        while (bits) {
+            unsigned bit = (unsigned)__builtin_ctzll(bits);
+            bits &= bits - 1;
+            unsigned index = w * 64u + bit;
+            if (index >= KERNEL_CHANNEL_SLOTS) break;
+            KernelChannelSlot *slot = &area->slots[index];
+            if (slot->state == KERNEL_SLOT_FREE || slot->one_way || slot->sender != pid) continue;
+            if (slot->state == KERNEL_SLOT_QUEUED || slot->state == KERNEL_SLOT_REPLIED) {
+                set_slot_state(channels, slot, KERNEL_SLOT_FREE);
+                freed = 1;
+            } else {
+                slot->abandoned = 1;
+            }
+            slot->sender = 0;
         }
-        slot->sender = 0;
     }
     for (unsigned i = 0; i < KERNEL_CHANNEL_SLOT_WAITERS; ++i)
         if (area->slot_waiters[i].count && area->slot_waiters[i].host == host) area->slot_waiters[i].count = 0;
     if (freed) wake_slot_waiters(wakeups, area);
-    for (unsigned index = 0; index < KERNEL_CHANNELS; ++index) {
-        KernelChannel *channel = &area->channels[index];
-        if (channel->state == KERNEL_CHANNEL_FREE) continue;
-        uint32_t handle = (channel->generation << HANDLE_INDEX_BITS) | (index + 1);
-        if (channel->state == KERNEL_CHANNEL_OPEN && channel->send_once_holder == pid) {
-            channel->send_once_holder = 0;
-            add_send_once_notify(wakeups, handle);
-        }
-        if (channel->state == KERNEL_CHANNEL_OPEN && channel->receive_in && channel->receive_owner == pid) {
-            set_receive_in(area, channel, 0);
-            channel->receive_owner = 0;
-            abort_locked(channels, channel, handle, -LINUX_ENODEV, wakeups);
-            free_if_unused(area, channel);
-            continue;
-        }
-        for (unsigned i = 0; i < KERNEL_CHANNEL_HOLDERS; ++i) {
-            KernelChannelHolder *holder = &channel->holders[i];
-            if (holder->count && holder->pid == pid) {
-                holder->count = 0;
-                after_release(channels, channel, handle, wakeups);
+    const unsigned ch_words = (unsigned)(sizeof(area->channel_used_bitmap) / sizeof(area->channel_used_bitmap[0]));
+    for (unsigned w = 0; w < ch_words; ++w) {
+        uint64_t bits = area->channel_used_bitmap[w];
+        while (bits) {
+            unsigned bit = (unsigned)__builtin_ctzll(bits);
+            bits &= bits - 1;
+            unsigned index = w * 64u + bit;
+            if (index >= KERNEL_CHANNELS) break;
+            KernelChannel *channel = &area->channels[index];
+            if (channel->state == KERNEL_CHANNEL_FREE) continue;
+            uint32_t handle = (channel->generation << HANDLE_INDEX_BITS) | (index + 1);
+            if (channel->state == KERNEL_CHANNEL_OPEN && channel->send_once_holder == pid) {
+                channel->send_once_holder = 0;
+                add_send_once_notify(wakeups, handle);
+            }
+            if (channel->state == KERNEL_CHANNEL_OPEN && channel->receive_in && channel->receive_owner == pid) {
+                set_receive_in(area, channel, 0);
+                channel->receive_owner = 0;
+                abort_locked(channels, channel, handle, -LINUX_ENODEV, wakeups);
+                free_if_unused(area, channel);
+                continue;
+            }
+            for (unsigned i = 0; i < KERNEL_CHANNEL_HOLDERS; ++i) {
+                KernelChannelHolder *holder = &channel->holders[i];
+                if (holder->count && holder->pid == pid) {
+                    holder->count = 0;
+                    after_release(channels, channel, handle, wakeups);
+                }
             }
         }
     }

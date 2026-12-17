@@ -42,6 +42,7 @@ typedef struct {
 
 // In the instance's shared memory (core/instance/instance.h). Pointer-free; zeroed is formatted.
 typedef struct {
+    _Atomic uint32_t doorbells_high_water; // max doorbell slot + 1 ever claimed
     KernelWakeDoorbell doorbells[KERNEL_WAKE_DOORBELLS];
     _Atomic int16_t pid_doorbell[KERNEL_PID_MAX]; // slot + 1 for guest pid, 0 when none
 } KernelWakeArea;

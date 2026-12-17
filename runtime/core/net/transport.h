@@ -230,7 +230,7 @@ typedef struct {
     uint32_t pool_waiting; // a sender waits for chunks of the INET pool (pool_wake)
     uint32_t endpoint_rights; // rights in flight that are endpoints: when the collector may help
     uint32_t release;      // broker holds to let go of, chained through their records (index + 1)
-    uint32_t reserved;
+    _Atomic uint32_t owned_count; // endpoints with a non-zero owner KernelObjectId
     uint32_t names[KERNEL_UNIX_NAME_BUCKETS];
     KernelUnixUser users[KERNEL_UNIX_USERS];
     KernelTransportEndpoint endpoints[KERNEL_UNIX_ENDPOINTS];

@@ -99,6 +99,7 @@ typedef struct {
     uint32_t object; // the record's index; 0 in a free hold
     int32_t pid;     // the process that holds it
     uint32_t next;   // the record's next hold, or the next free hold (index + 1)
+    uint32_t pid_next, pid_prev; // per-PID bucket chain (index + 1, 0 for none)
     uint32_t receipts; // rights dequeued by this process, awaiting installation
     uint8_t opened;    // the process owns this object independently of its receipts
     uint8_t writable_mapping; // at least one view of this tmpfs inode may be writable
@@ -109,6 +110,8 @@ typedef struct {
     uint32_t attaches;
 } KernelObjectHold;
 
+enum { KERNEL_OBJECT_PID_BUCKETS = 256 };
+
 // In the instance's shared memory (core/instance/instance.h). Formatted by kernel_object_table_format.
 typedef struct {
     _Atomic uint32_t lock;
@@ -116,6 +119,7 @@ typedef struct {
     uint32_t free_record, free_hold;   // index + 1
     _Atomic uint32_t retired_descriptions; // index + 1, awaiting tmpfs's release of their backing refs
     _Atomic uint32_t retired_darwin_backings; // index + 1, awaiting release of a broker hold
+    uint32_t pid_heads[KERNEL_OBJECT_PID_BUCKETS]; // index + 1 into holds[]
     uint32_t key_heads[KERNEL_OBJECTS];
     KernelObjectRecord records[KERNEL_OBJECTS]; // record 0 is never used: index 0 is "none"
     KernelObjectHold holds[KERNEL_OBJECT_HOLDS];

@@ -72,6 +72,8 @@ typedef struct {
 } KernelKeeper;
 
 typedef struct {
+    _Atomic uint32_t active;     // currently claimed keeper entries
+    _Atomic uint32_t high_water; // max slot index + 1 ever claimed
     KernelKeeper entries[KERNEL_PID_SLOTS]; // at most one per process, as the table holds them
 } KernelKeepers;
 

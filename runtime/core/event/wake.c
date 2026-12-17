@@ -83,6 +83,10 @@ void kernel_wake_destroy(KernelWake *wake) {
     int index = atomic_load(&wake->doorbell);
     if (index >= 0 && wake->area) {
         int32_t pid = wake->pid;
+        if (pid > 0 && pid < KERNEL_PID_MAX) {
+            int16_t slot = (int16_t)(index + 1);
+            atomic_compare_exchange_strong(&wake->area->pid_doorbell[pid], &slot, 0);
+        }
         atomic_compare_exchange_strong(&wake->area->doorbells[index].pid, &pid, 0);
     }
     kernel_rwlock_destroy(&wake->lock);
@@ -304,15 +308,24 @@ static int doorbell(KernelWake *wake) {
         return index;
     }
     wake->pid = pid;
-    for (int slot = 0; index < 0 && slot < KERNEL_WAKE_DOORBELLS; ++slot) { // an execve keeps its own
-        if (atomic_load(&wake->area->doorbells[slot].pid) == wake->pid) index = slot;
+    uint32_t hw = atomic_load_explicit(&wake->area->doorbells_high_water, memory_order_acquire);
+    if (hw > KERNEL_WAKE_DOORBELLS) hw = KERNEL_WAKE_DOORBELLS;
+    for (uint32_t slot = 0; index < 0 && slot < hw; ++slot) { // an execve keeps its own
+        if (atomic_load_explicit(&wake->area->doorbells[slot].pid, memory_order_relaxed) == wake->pid)
+            index = (int)slot;
     }
     int claimed_new = 0;
     for (int slot = 0; index < 0 && slot < KERNEL_WAKE_DOORBELLS; ++slot) {
         int32_t free_pid = 0;
-        if (atomic_compare_exchange_strong(&wake->area->doorbells[slot].pid, &free_pid, -1)) {
+        if (atomic_load_explicit(&wake->area->doorbells[slot].pid, memory_order_relaxed) == 0 &&
+            atomic_compare_exchange_strong(&wake->area->doorbells[slot].pid, &free_pid, -1)) {
             index = slot;
             claimed_new = 1;
+            uint32_t cur_hw = atomic_load_explicit(&wake->area->doorbells_high_water, memory_order_relaxed);
+            while ((uint32_t)(slot + 1) > cur_hw &&
+                   !atomic_compare_exchange_weak_explicit(&wake->area->doorbells_high_water, &cur_hw,
+                                                          (uint32_t)(slot + 1), memory_order_release,
+                                                          memory_order_relaxed)) {}
         }
     }
     if (index >= 0) {
@@ -540,8 +553,17 @@ void kernel_wake_notify(KernelWake *wake, KernelWakePoint *point, uint32_t event
 
 void kernel_wake_process_gone(KernelWakeArea *area, int32_t pid) {
     if (!area || pid <= 0) return;
-    if (pid < KERNEL_PID_MAX) atomic_store_explicit(&area->pid_doorbell[pid], 0, memory_order_release);
-    for (int slot = 0; slot < KERNEL_WAKE_DOORBELLS; ++slot) {
+    if (pid < KERNEL_PID_MAX) {
+        int16_t hint = atomic_exchange_explicit(&area->pid_doorbell[pid], 0, memory_order_acq_rel);
+        if (hint > 0 && hint <= KERNEL_WAKE_DOORBELLS) {
+            int32_t expected = pid;
+            if (atomic_compare_exchange_strong(&area->doorbells[hint - 1].pid, &expected, 0)) return;
+        }
+    }
+    uint32_t limit = atomic_load_explicit(&area->doorbells_high_water, memory_order_acquire);
+    if (limit > KERNEL_WAKE_DOORBELLS) limit = KERNEL_WAKE_DOORBELLS;
+    for (uint32_t slot = 0; slot < limit; ++slot) {
+        if (atomic_load_explicit(&area->doorbells[slot].pid, memory_order_relaxed) != pid) continue;
         int32_t expected = pid;
         if (atomic_compare_exchange_strong(&area->doorbells[slot].pid, &expected, 0)) return;
     }
