@@ -221,7 +221,7 @@ const showHint = () => {
       code(`irm ${new URL('install.ps1', location.href).href} | iex`), '), click Download, then run ',
       code(`vmia restore ${SAVED_NAME}`), '.'),
     tag('p', {}, 'Open file… (or a file dropped on the page) takes a saved session back, or a native ',
-      code('vmia snapshot'), ' from any host; a Linux program (a static or musl x86-64 or AArch64 ELF file) runs in the shell.'));
+      code('vmia snapshot'), ' from any host; a Linux or Wasm32 program (a static or musl x86-64/AArch64 ELF or .wasm file) runs in the shell.'));
 };
 showHint();
 localBtn?.toggleAttribute('hidden', Boolean(gui));
