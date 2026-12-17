@@ -11,7 +11,35 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { PSYNCH_FIRST_FIT = 0x80, PSYNCH_FAIR_SHARE = 0x40 };
+enum { PSYNCH_FIRST_FIT = 0x80, PSYNCH_FAIR_SHARE = 0x40, PSYNCH_TOMBSTONE = 1 };
+
+static void mutex_slot_clear(DarwinMutexQueue *slots, size_t nslots, size_t idx) {
+    size_t next = (idx + 1) & (nslots - 1);
+    if (slots[next].address != 0) {
+        slots[idx] = (DarwinMutexQueue){.address = PSYNCH_TOMBSTONE};
+        return;
+    }
+    slots[idx] = (DarwinMutexQueue){0};
+    for (size_t k = 1; k < nslots; ++k) {
+        size_t prev = (idx - k) & (nslots - 1);
+        if (slots[prev].address != PSYNCH_TOMBSTONE) break;
+        slots[prev] = (DarwinMutexQueue){0};
+    }
+}
+
+static void cond_slot_clear(DarwinCondQueue *slots, size_t nslots, size_t idx) {
+    size_t next = (idx + 1) & (nslots - 1);
+    if (slots[next].address != 0) {
+        slots[idx] = (DarwinCondQueue){.address = PSYNCH_TOMBSTONE};
+        return;
+    }
+    slots[idx] = (DarwinCondQueue){0};
+    for (size_t k = 1; k < nslots; ++k) {
+        size_t prev = (idx - k) & (nslots - 1);
+        if (slots[prev].address != PSYNCH_TOMBSTONE) break;
+        slots[prev] = (DarwinCondQueue){0};
+    }
+}
 
 static unsigned darwin_mutex_policy(uint64_t flags) {
     enum { SHARED = 0x10, POLICY_MASK = 0x1c0 };
@@ -65,20 +93,24 @@ int64_t darwin_mutex_wait_or_drop(KernelTask *task, const DarwinHost *darwin, co
     unsigned policy = darwin_mutex_policy(args[4]);
     if (!policy) return -LINUX_EOPNOTSUPP;
 
+    if (args[0] <= PSYNCH_TOMBSTONE) return -LINUX_EINVAL;
     DarwinMutexQueue *slots = task->process->darwin.mutexes;
     const size_t nslots = sizeof(task->process->darwin.mutexes) / sizeof(*slots);
     const size_t start = ((size_t)(args[0] >> 5) ^ (size_t)(args[0] >> 13)) & (nslots - 1);
     DarwinMutexQueue *queue = NULL, *empty = NULL;
     for (size_t k = 0; k < nslots; ++k) {
         size_t i = (start + k) & (nslots - 1);
-        if (slots[i].address == args[0]) { queue = &slots[i]; break; }
-        if (!slots[i].address && !empty) empty = &slots[i];
+        uint64_t addr = slots[i].address;
+        if (addr == args[0]) { queue = &slots[i]; break; }
+        if (addr == 0) { if (!empty) empty = &slots[i]; break; }
+        if (addr == PSYNCH_TOMBSTONE && !empty) empty = &slots[i];
     }
     if (!queue) {
         if (!empty) return -LINUX_ENOMEM;
         queue = empty;
-        queue->address = args[0];
+        *queue = (DarwinMutexQueue){.address = args[0]};
     }
+    const size_t queue_idx = (size_t)(queue - slots);
 
     uint32_t generation = (uint32_t)args[1] & mask;
     if (drop) {
@@ -95,13 +127,13 @@ int64_t darwin_mutex_wait_or_drop(KernelTask *task, const DarwinHost *darwin, co
             queue->grant = next;
             ++queue->grants;
         }
-        if (!queue->waiters && !queue->grants) *queue = (DarwinMutexQueue){0};
+        if (!queue->waiters && !queue->grants) mutex_slot_clear(slots, nslots, queue_idx);
         return 0;
     }
 
     if (queue->grants && (policy == PSYNCH_FIRST_FIT || generation == queue->grant)) {
         --queue->grants;
-        if (!queue->waiters && !queue->grants) *queue = (DarwinMutexQueue){0};
+        if (!queue->waiters && !queue->grants) mutex_slot_clear(slots, nslots, queue_idx);
         return generation | LOCKED;
     }
     KernelThreadBlocker *mblocker = darwin_task_blocker(task);
@@ -117,7 +149,7 @@ int64_t darwin_mutex_wait_or_drop(KernelTask *task, const DarwinHost *darwin, co
         DarwinMutexWait **entry = &queue->waiters;
         while (*entry != &wait) entry = &(*entry)->next;
         *entry = wait.next;
-        if (!queue->waiters && !queue->grants) *queue = (DarwinMutexQueue){0};
+        if (!queue->waiters && !queue->grants) mutex_slot_clear(slots, nslots, queue_idx);
     }
     return wait.result ? (int64_t)wait.result : status;
 }
@@ -130,13 +162,16 @@ typedef struct DarwinCondWait {
 } DarwinCondWait;
 
 static DarwinCondQueue *darwin_cond_queue(DarwinAbiState *state, uint64_t address) {
+    if (address <= PSYNCH_TOMBSTONE) return NULL;
     DarwinCondQueue *slots = state->conds, *empty = NULL, *reusable = NULL;
     const size_t nslots = sizeof(state->conds) / sizeof(*slots);
     const size_t start = ((size_t)(address >> 5) ^ (size_t)(address >> 13)) & (nslots - 1);
     for (size_t k = 0; k < nslots; ++k) {
         size_t i = (start + k) & (nslots - 1);
-        if (slots[i].address == address) return &slots[i];
-        if (!slots[i].address && !empty) empty = &slots[i];
+        uint64_t addr = slots[i].address;
+        if (addr == address) return &slots[i];
+        if (addr == 0) { if (!empty) empty = &slots[i]; break; }
+        if (addr == PSYNCH_TOMBSTONE) { if (!empty) empty = &slots[i]; continue; }
         if (!slots[i].waiters && !slots[i].preposts && !reusable) reusable = &slots[i];
     }
     DarwinCondQueue *slot = empty ? empty : reusable;
@@ -204,13 +239,15 @@ typedef struct DarwinRwlockWait {
 } DarwinRwlockWait;
 
 static DarwinRwlockQueue *darwin_rwlock_queue(DarwinAbiState *state, uint64_t address) {
+    if (address <= PSYNCH_TOMBSTONE) return NULL;
     DarwinRwlockQueue *slots = state->rwlocks, *empty = NULL, *reusable = NULL;
     const size_t nslots = sizeof(state->rwlocks) / sizeof(*slots);
     const size_t start = ((size_t)(address >> 5) ^ (size_t)(address >> 13)) & (nslots - 1);
     for (size_t k = 0; k < nslots; ++k) {
         size_t i = (start + k) & (nslots - 1);
-        if (slots[i].address == address) return &slots[i];
-        if (!slots[i].address && !empty) empty = &slots[i];
+        uint64_t addr = slots[i].address;
+        if (addr == address) return &slots[i];
+        if (addr == 0) { if (!empty) empty = &slots[i]; break; }
         if (!slots[i].waiters && !slots[i].writer_active && !reusable) reusable = &slots[i];
     }
     DarwinRwlockQueue *slot = empty ? empty : reusable;
@@ -438,15 +475,18 @@ int64_t darwin_cond_signal(KernelTask *task, const uint64_t args[8], int broadca
 }
 
 int64_t darwin_cond_clrprepost(KernelTask *task, const uint64_t args[8]) {
+    if (args[0] <= PSYNCH_TOMBSTONE) return 0;
     DarwinAbiState *state = &task->process->darwin;
     const size_t nslots = sizeof(state->conds) / sizeof(state->conds[0]);
     const size_t start = ((size_t)(args[0] >> 5) ^ (size_t)(args[0] >> 13)) & (nslots - 1);
     for (size_t k = 0; k < nslots; ++k) {
         size_t i = (start + k) & (nslots - 1);
-        if (state->conds[i].address == args[0]) {
+        uint64_t addr = state->conds[i].address;
+        if (addr == 0) break;
+        if (addr == args[0]) {
             state->conds[i].preposts = 0;
             state->conds[i].prepost_seq = 0;
-            if (!state->conds[i].waiters) state->conds[i] = (DarwinCondQueue){0};
+            if (!state->conds[i].waiters) cond_slot_clear(state->conds, nslots, i);
             break;
         }
     }

@@ -203,9 +203,9 @@ void kernel_wq_remove(KernelWaiterQueue *q, KernelWaiter *w) {
 uint32_t kernel_wq_notify(KernelWaiterQueue *q, uint32_t events) {
     // 0x001=IN, 0x004=OUT, 0x008=ERR, 0x010=HUP, 0x2000=RDHUP
     if (events & (0x001u | 0x008u | 0x010u | 0x2000u))
-        atomic_fetch_add_explicit(&q->rd_edge_gen, 1, memory_order_acq_rel);
+        atomic_fetch_add_explicit(&q->rd_edge_gen, 1, memory_order_release);
     if (events & (0x004u | 0x008u | 0x010u))
-        atomic_fetch_add_explicit(&q->wr_edge_gen, 1, memory_order_acq_rel);
+        atomic_fetch_add_explicit(&q->wr_edge_gen, 1, memory_order_release);
     // Dekker-paired with kernel_wq_add's seq_cst waiters++ before the waiter re-checks readiness.
     atomic_thread_fence(memory_order_seq_cst);
     if (!atomic_load_explicit(&q->waiters, memory_order_relaxed)) return 0;

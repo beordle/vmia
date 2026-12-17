@@ -116,9 +116,10 @@ static const KernelMount *find_mount(const KernelFsContext *context, const char 
     size_t found_length = 0;
     for (unsigned i = 0; i < context->mount_count; ++i) {
         const KernelMount *mount = &context->mounts[i];
-        const char *remainder = mount->detached ? NULL : kernel_path_below(path, mount->prefix);
-        size_t length = strlen(mount->prefix);
-        if (remainder && (!found || length >= found_length)) { // a later mount covers an earlier one
+        size_t length = mount->prefix_length;
+        if (mount->detached || (found && length < found_length)) continue;
+        const char *remainder = kernel_path_below(path, mount->prefix);
+        if (remainder) { // a later mount covers an earlier one
             *rest = remainder;
             found = mount;
             found_length = length;
@@ -1016,7 +1017,8 @@ static int resolve_path(KernelFiles *files, int dirfd, const char *path, unsigne
     KernelDcacheJournal *journal = kernel_dcache_current_journal();
     kernel_dcache_sync(journal);
     if (!*path && !(flags & KERNEL_PATH_EMPTY_OK)) return -LINUX_ENOENT;
-    if (strlen(path) >= KERNEL_PATH_MAX) return -LINUX_ENAMETOOLONG;
+    size_t path_len = strlen(path);
+    if (path_len >= KERNEL_PATH_MAX) return -LINUX_ENAMETOOLONG;
     // Not zeroed: it is large, and every field is set before it is read.
     Resolve *at = resolve_take();
     if (!at) return -LINUX_ENOMEM;
@@ -1050,8 +1052,7 @@ static int resolve_path(KernelFiles *files, int dirfd, const char *path, unsigne
         }
     }
     if (!error) {
-        size_t length = strlen(path);
-        out->trailing_slash = length && path[length - 1] == '/';
+        out->trailing_slash = path_len && path[path_len - 1] == '/';
         error = walk_path(at, path, flags, &out->trailing_slash, results.leaf,
                           results.links ? *results.links : 0, results.target);
         if (!error && results.links) *results.links = at->walk.links;
@@ -1081,8 +1082,9 @@ static int resolve_path(KernelFiles *files, int dirfd, const char *path, unsigne
         leave_node(at); // the directories the walk came down through
         if (at->whole) {
             // The whole guest path, of which the rest is the end (take_whole).
-            strcpy(out->buffer, at->absolute);
-            out->rest = out->buffer + strlen(at->absolute) - strlen(at->sub);
+            size_t abs_len = strlen(at->absolute);
+            memcpy(out->buffer, at->absolute, abs_len + 1);
+            out->rest = out->buffer + abs_len - strlen(at->sub);
         } else {
             strcpy(out->buffer, at->sub);
             out->rest = out->buffer;
