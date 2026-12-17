@@ -41,6 +41,10 @@ enum {
 static uint32_t ws_next_wid = 1000;
 static uint32_t ws_active_wid = 1000;
 static uint32_t ws_event_port = 0;
+static double ws_win_x = 0.0;
+static double ws_win_y = 0.0;
+static double ws_win_w = 0.0;
+static double ws_win_h = 0.0;
 static uint32_t ca_next_ctx_id = 0x1001;
 static int16_t ws_mouse_event_num = 1;
 
@@ -150,14 +154,24 @@ size_t darwin_windowserver_encode_sls_event(const DarwinVirtualEvent *ev, uint32
     case DARWIN_VEV_SCROLL: sls_type = 22; break; // kCGEventScrollWheel
     case DARWIN_VEV_KEY_DOWN: sls_type = 10; break; // kCGEventKeyDown
     case DARWIN_VEV_KEY_UP: sls_type = 11; break;   // kCGEventKeyUp
+    case DARWIN_VEV_WINDOW_CLOSE: sls_type = 10; break; // Cmd+W keyDown
     default: return 0;
     }
     uint32_t flags = 0x100u; // non-coalesced
-    if (ev->modifiers & (1u << 0)) flags |= 0x020000u; // Shift
-    if (ev->modifiers & (1u << 1)) flags |= 0x010000u; // CapsLock
-    if (ev->modifiers & (1u << 2)) flags |= 0x040000u; // Control
-    if (ev->modifiers & (1u << 3)) flags |= 0x080000u; // Option/Alt
-    if (ev->modifiers & (1u << 6)) flags |= 0x100000u; // Command/Meta
+    uint32_t eff_mods = ev->modifiers;
+    uint32_t eff_keycode = ev->keycode;
+    if (ev->kind == DARWIN_VEV_WINDOW_CLOSE) {
+        eff_mods = (1u << 6); // DISPLAY_MOD_META -> Command
+        eff_keycode = 0x0du;  // kVK_ANSI_W
+    }
+    if (eff_mods & (1u << 0)) flags |= 0x020000u; // Shift
+    if (eff_mods & (1u << 1)) flags |= 0x010000u; // CapsLock
+    if (eff_mods & (1u << 2)) flags |= 0x040000u; // Control
+    if (eff_mods & (1u << 3)) flags |= 0x080000u; // Option/Alt
+    if (eff_mods & (1u << 6)) flags |= 0x100000u; // Command/Meta
+
+    double sx = ev->x + ws_win_x;
+    double sy = ev->y + ws_win_y;
 
     // Modern SkyLight event wire format (_SLEventRecordCreateWithBytesModern):
     // 4-byte big-endian version (2) followed by big-endian TLV fields.
@@ -165,7 +179,7 @@ size_t darwin_windowserver_encode_sls_event(const DarwinVirtualEvent *ev, uint32
     put_be32(out + off, 2u);
     off += 4;
     off = tlv_i32(out, off, 0x37, sls_type);            // event type
-    off = tlv_pt(out, off, 0x38, (float)ev->x, (float)ev->y); // screen location
+    off = tlv_pt(out, off, 0x38, (float)sx, (float)sy); // screen location (top-left)
     off = tlv_pt(out, off, 0x39, (float)ev->x, (float)ev->y); // window location
     off = tlv_i64(out, off, 0x3a, time_ns);             // timestamp
     off = tlv_i32(out, off, 0x3b, flags);               // CGEventFlags
@@ -181,9 +195,10 @@ size_t darwin_windowserver_encode_sls_event(const DarwinVirtualEvent *ev, uint32
             off = tlv_i32(out, off, 0x02, 0xffu);       // pressure
         off = tlv_i32(out, off, 0x03, ev->button);      // button number
         off = tlv_i32(out, off, 0x5b, wid);             // window under mouse pointer
-    } else if (ev->kind == DARWIN_VEV_KEY_DOWN || ev->kind == DARWIN_VEV_KEY_UP) {
-        uint32_t ch = ws_macos_key_to_char(ev->keycode, ev->modifiers);
-        off = tlv_i32(out, off, 0x09, ev->keycode);     // keycode (kVK_*)
+    } else if (ev->kind == DARWIN_VEV_KEY_DOWN || ev->kind == DARWIN_VEV_KEY_UP ||
+               ev->kind == DARWIN_VEV_WINDOW_CLOSE) {
+        uint32_t ch = ws_macos_key_to_char(eff_keycode, eff_mods);
+        off = tlv_i32(out, off, 0x09, eff_keycode);     // keycode (kVK_*)
         off = tlv_i32(out, off, 0x08, 0u);              // autorepeat
         off = tlv_i32(out, off, 0x4c, 0xfcu);           // char_set
         off = tlv_i32(out, off, 0x4d, ch);              // char_code
@@ -614,7 +629,18 @@ int darwin_windowserver_rpc(KernelTask *task, uint64_t send_address,
         memcpy(reply + 56, &u2, 4);
         msg_size = 60;
     } else if (id == 0x76a2) {
-        // 30370 -> 30470 (52 bytes): 16-byte virtual display UUID.
+        // 30370 -> 30470 (52 bytes): SLSGetDisplayForRect — record window screen rect
+        // (4 little-endian doubles at request offset 0x20..0x3f) and return virtual display UUID.
+        if (sent >= 64) {
+            double rect[4] = {0};
+            if (!guest_copy_in(memory, send_address + 32, rect, sizeof(rect)) &&
+                rect[2] > 0.0 && rect[3] > 0.0) {
+                ws_win_x = rect[0];
+                ws_win_y = rect[1];
+                ws_win_w = rect[2];
+                ws_win_h = rect[3];
+            }
+        }
         DarwinMachHeader hdr = {
             .bits = 18u << 8, .size = 52, .local_port = local, .id = (int32_t)(id + 100),
         };
