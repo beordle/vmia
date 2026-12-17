@@ -100,6 +100,7 @@ typedef struct {
     uint64_t dq_addr;
     unsigned spawning;
     uint32_t event_count;
+    uint16_t hash_next; // 1-based next slot in workloop_head (or workloop_free_head when id == 0)
 } DarwinWorkloop;
 
 typedef struct {
@@ -133,6 +134,9 @@ typedef struct {
     uint32_t pending[DARWIN_WORKQ_POOLS][7];
     struct DarwinWorkqueueWait *idle;
     DarwinWorkloop workloops[DARWIN_WORKQ_WORKLOOPS_MAX];
+    uint16_t workloop_head[DARWIN_WORKQ_WORKLOOPS_MAX]; // 1-based hash head into workloops[]
+    uint16_t workloop_free_head;                        // 1-based free list of workloops[]
+    uint16_t workloop_high;                             // high-water mark in workloops[]
     DarwinWorkqueueEvent events[DARWIN_WORKQ_EVENTS_MAX];
     size_t event_high_water;
     uint64_t pending_bits[DARWIN_WORKQ_BITSET_WORDS];

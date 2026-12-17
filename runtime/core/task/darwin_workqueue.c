@@ -281,11 +281,34 @@ static DarwinWorkqueueEvent *event_free_slot(DarwinWorkqueue *queue) {
     return NULL;
 }
 
+static inline size_t workloop_bucket(uint64_t id) {
+    uint64_t h = id * UINT64_C(0x9e3779b97f4a7c15);
+    return (size_t)((h ^ (h >> 32)) & (DARWIN_WORKQ_WORKLOOPS_MAX - 1u));
+}
+
 static DarwinWorkloop *workloop_find(DarwinWorkqueue *queue, uint64_t id) {
     if (!id) return NULL;
-    for (size_t i = 0; i < DARWIN_WORKQ_WORKLOOPS_MAX; ++i)
-        if (queue->workloops[i].id == id) return &queue->workloops[i];
+    for (uint16_t cur = queue->workloop_head[workloop_bucket(id)]; cur;) {
+        DarwinWorkloop *wl = &queue->workloops[cur - 1u];
+        if (wl->id == id) return wl;
+        cur = wl->hash_next;
+    }
     return NULL;
+}
+
+static void workloop_clear(DarwinWorkqueue *queue, DarwinWorkloop *wl) {
+    size_t slot = (size_t)(wl - queue->workloops);
+    uint16_t target = (uint16_t)(slot + 1u);
+    uint16_t *pp = &queue->workloop_head[workloop_bucket(wl->id)];
+    while (*pp) {
+        if (*pp == target) {
+            *pp = wl->hash_next;
+            break;
+        }
+        pp = &queue->workloops[*pp - 1u].hash_next;
+    }
+    *wl = (DarwinWorkloop){.hash_next = queue->workloop_free_head};
+    queue->workloop_free_head = target;
 }
 
 static inline void wq_sync_slot_bits(DarwinWorkqueue *queue, const DarwinWorkqueueEvent *slot) {
@@ -564,13 +587,13 @@ static uint32_t thread_name(const KernelTask *task) {
 
 static void workloop_gc(KernelProcess *process) {
     DarwinWorkqueue *queue = &process->darwin.workqueue;
-    for (size_t i = 0; i < DARWIN_WORKQ_WORKLOOPS_MAX; ++i) {
+    for (size_t i = 0; i < queue->workloop_high; ++i) {
         DarwinWorkloop *wl = &queue->workloops[i];
         if (!wl->id || wl->spawning || wl->event_count) continue;
         int in_use = 0;
         for (KernelTask *t = process->tasks; t; t = t->next_task)
             if (t->darwin.workloop == wl->id) { in_use = 1; break; }
-        if (!in_use) *wl = (DarwinWorkloop){0};
+        if (!in_use) workloop_clear(queue, wl);
     }
 }
 
@@ -580,25 +603,30 @@ static void workloop_gc_one(KernelProcess *process, uint64_t id) {
     if (!wl || wl->spawning || wl->event_count) return;
     for (KernelTask *t = process->tasks; t; t = t->next_task)
         if (t->darwin.workloop == id) return;
-    *wl = (DarwinWorkloop){0};
+    workloop_clear(&process->darwin.workqueue, wl);
 }
 
 static DarwinWorkloop *workloop_get(KernelProcess *process, uint64_t id) {
     if (!id) return NULL;
     DarwinWorkqueue *queue = &process->darwin.workqueue;
-    DarwinWorkloop *empty = NULL;
-    for (size_t i = 0; i < DARWIN_WORKQ_WORKLOOPS_MAX; ++i) {
-        if (queue->workloops[i].id == id) return &queue->workloops[i];
-        if (!queue->workloops[i].id && !empty) empty = &queue->workloops[i];
-    }
-    if (!empty) {
+    DarwinWorkloop *existing = workloop_find(queue, id);
+    if (existing) return existing;
+    if (!queue->workloop_free_head && queue->workloop_high >= DARWIN_WORKQ_WORKLOOPS_MAX)
         workloop_gc(process);
-        for (size_t i = 0; i < DARWIN_WORKQ_WORKLOOPS_MAX; ++i)
-            if (!queue->workloops[i].id) { empty = &queue->workloops[i]; break; }
+    size_t slot;
+    if (queue->workloop_free_head) {
+        slot = (size_t)(queue->workloop_free_head - 1u);
+        queue->workloop_free_head = queue->workloops[slot].hash_next;
+    } else if (queue->workloop_high < DARWIN_WORKQ_WORKLOOPS_MAX) {
+        slot = queue->workloop_high++;
+    } else {
+        return NULL;
     }
-    if (!empty) return NULL;
-    *empty = (DarwinWorkloop){.id = id};
-    return empty;
+    DarwinWorkloop *wl = &queue->workloops[slot];
+    size_t b = workloop_bucket(id);
+    *wl = (DarwinWorkloop){.id = id, .hash_next = queue->workloop_head[b]};
+    queue->workloop_head[b] = (uint16_t)(slot + 1u);
+    return wl;
 }
 
 static int workloop_is_busy(KernelProcess *process, uint64_t id) {
@@ -1606,8 +1634,26 @@ void kernel_darwin_workqueue_rebuild_index(DarwinWorkqueue *queue) {
     queue->event_high_water = 0;
     queue->free_count = 0;
     queue->event_manager_dispatching = 0;
-    for (size_t i = 0; i < DARWIN_WORKQ_WORKLOOPS_MAX; ++i)
-        queue->workloops[i].event_count = 0;
+    memset(queue->workloop_head, 0, sizeof(queue->workloop_head));
+    queue->workloop_free_head = 0;
+    queue->workloop_high = 0;
+    for (size_t i = 0; i < DARWIN_WORKQ_WORKLOOPS_MAX; ++i) {
+        DarwinWorkloop *wl = &queue->workloops[i];
+        wl->event_count = 0;
+        wl->hash_next = 0;
+        if (wl->id) {
+            size_t b = workloop_bucket(wl->id);
+            wl->hash_next = queue->workloop_head[b];
+            queue->workloop_head[b] = (uint16_t)(i + 1u);
+            queue->workloop_high = (uint16_t)(i + 1u);
+        }
+    }
+    for (size_t i = 0; i < queue->workloop_high; ++i) {
+        if (!queue->workloops[i].id) {
+            queue->workloops[i].hash_next = queue->workloop_free_head;
+            queue->workloop_free_head = (uint16_t)(i + 1u);
+        }
+    }
     for (size_t i = 0; i < DARWIN_WORKQ_EVENTS_MAX; ++i) {
         DarwinWorkqueueEvent *slot = &queue->events[i];
         if (!slot->event.filter) continue;
