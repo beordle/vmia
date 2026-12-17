@@ -603,9 +603,12 @@ static int bio_shm_call(uint32_t subop, int32_t arg1, uint32_t arg2, int32_t arg
         if (atomic_load_explicit(&slot->state, memory_order_acquire) == BIO_SLOT_DONE) goto done;
         bio_cpu_pause();
     }
+    // The answer's wake-up (serve_shm_slot): each side stores its word, then loads the other's, all
+    // four sequentially consistent, so that the broker sees this thread asleep or this thread sees
+    // the answer, never neither.
     while (atomic_load_explicit(&slot->state, memory_order_acquire) != BIO_SLOT_DONE) {
         atomic_store_explicit(&slot->worker_sleeping, 1, memory_order_seq_cst);
-        if (atomic_load_explicit(&slot->state, memory_order_acquire) == BIO_SLOT_DONE) break;
+        if (atomic_load_explicit(&slot->state, memory_order_seq_cst) == BIO_SLOT_DONE) break;
         syscall(SYS_futex, &slot->state, FUTEX_WAIT, BIO_SLOT_READY, NULL, NULL, 0);
     }
 done:
@@ -1709,7 +1712,11 @@ reply:
     slot->rep.error = err;
     slot->rep.data_len = dlen;
     if (dlen) memcpy(slot->rep.data, out, dlen);
-    atomic_store_explicit(&slot->state, BIO_SLOT_DONE, memory_order_release);
+    // Sequentially consistent, as the waiter's side (bio_shm_call): a release store lets the load
+    // below pass it (x86-64's store buffer, or the compiler), and the broker then read the waiter's
+    // flag as 0 while the waiter, its flag set, still read READY and slept on an answer no one
+    // would wake it for (the create-owner-race check in tests/linux/smoke.c hung so).
+    atomic_store_explicit(&slot->state, BIO_SLOT_DONE, memory_order_seq_cst);
     if (atomic_load_explicit(&slot->worker_sleeping, memory_order_seq_cst))
         syscall(SYS_futex, &slot->state, FUTEX_WAKE, 1, NULL, NULL, 0);
 }
@@ -1736,12 +1743,14 @@ static void *serve_shm_thread(void *argument) {
         }
         uint32_t db = atomic_load_explicit(&shm->doorbell, memory_order_acquire);
         atomic_store_explicit(&shm->broker_sleeping, 1, memory_order_seq_cst);
-        // Re-check once after setting broker_sleeping to eliminate lost wakeups.
+        // Re-check once after setting broker_sleeping to eliminate lost wakeups: sequentially
+        // consistent loads after the store, as a member's doorbell and its load of broker_sleeping
+        // are (bio_shm_call), so that the doorbell a member rang before it read 0 is seen here.
         int any = 0;
         for (unsigned i = 0; i < BIO_SHM_SLOTS; ++i)
-            if (atomic_load_explicit(&shm->slots[i].state, memory_order_acquire) == BIO_SLOT_READY) any = 1;
+            if (atomic_load_explicit(&shm->slots[i].state, memory_order_seq_cst) == BIO_SLOT_READY) any = 1;
         if (!any && !atomic_load_explicit(&shm->shutdown, memory_order_acquire) &&
-            atomic_load_explicit(&shm->doorbell, memory_order_acquire) == db) {
+            atomic_load_explicit(&shm->doorbell, memory_order_seq_cst) == db) {
             syscall(SYS_futex, &shm->doorbell, FUTEX_WAIT, db, NULL, NULL, 0);
         }
         atomic_store_explicit(&shm->broker_sleeping, 0, memory_order_relaxed);

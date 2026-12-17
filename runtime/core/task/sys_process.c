@@ -256,7 +256,7 @@ static void robust_exit(KernelTask *task);
 static void exec_credentials(KernelTask *task, const KernelExec *program) {
     KernelStat file = {0};
     if (program->file && kernel_file_stat(program->file, &file)) file = (KernelStat){0};
-    kernel_cred_on_exec(task, &file);
+    kernel_cred_on_exec(task, &file, program->nosuid);
 }
 
 void kernel_process_exec(KernelTask *task, const KernelExec *program) {

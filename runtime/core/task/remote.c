@@ -4,6 +4,8 @@
 
 #include "core/linux_errno.h"
 #include "core/event/kernel_lock.h"
+#include "core/fd/fd_table.h"
+#include "core/fd/files.h"
 #include "core/instance/instance.h"
 #include "core/mm/mm.h"
 #include "core/task/ptrace.h"
@@ -11,6 +13,7 @@
 #include "core/task/sys_signal.h"
 #include "core/task/task.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -137,6 +140,26 @@ int64_t kernel_remote_write(KernelTask *task, int32_t pid, uint32_t space, uint6
                     force ? KERNEL_REMOTE_FORCE_WRITE : KERNEL_REMOTE_WRITE);
 }
 
+int64_t kernel_remote_fd_link(KernelTask *task, int32_t pid, int fd, char *out, size_t capacity) {
+    if (!task || fd < 0 || !out || !capacity) return -LINUX_EINVAL;
+    size_t cap = capacity < KERNEL_TRANSFER_BLOCK ? capacity : KERNEL_TRANSFER_BLOCK;
+    KernelRemoteRequest request = {.answerer = KERNEL_REMOTE_MEMORY, .op = KERNEL_REMOTE_FD_LINK,
+                                   .target = pid, .address = (uint64_t)(unsigned)fd, .length = cap};
+    int64_t r = kernel_remote_call(task, &request, NULL, out, cap);
+    if (r < 0) return r;
+    out[cap - 1] = 0;
+    return r;
+}
+
+int64_t kernel_remote_fd_list(KernelTask *task, int32_t pid, int32_t *fds, size_t max_fds) {
+    if (!task || !fds || !max_fds) return -LINUX_EINVAL;
+    size_t cap = max_fds * sizeof(int32_t);
+    if (cap > KERNEL_TRANSFER_BLOCK) cap = (KERNEL_TRANSFER_BLOCK / sizeof(int32_t)) * sizeof(int32_t);
+    KernelRemoteRequest request = {.answerer = KERNEL_REMOTE_MEMORY, .op = KERNEL_REMOTE_FD_LIST,
+                                   .target = pid, .length = cap};
+    return kernel_remote_call(task, &request, NULL, fds, cap);
+}
+
 // ---- The relay ----------------------------------------------------------------------------------
 
 // The requests for the memory of process `pid`, which is the relay's: its own, or a vfork child's
@@ -158,6 +181,34 @@ static void serve_for(KernelProcessTable *table, KernelTask *relay, int64_t host
             result = (int64_t)out;
         } else if (write && request.length == request.size) {
             result = (int64_t)move_memory(relay, request.address, bytes, (size_t)request.size, 1, force);
+        } else if (request.op == KERNEL_REMOTE_FD_LINK) {
+            int fd = (int)request.address;
+            GuestFileDescription *file = (fd >= 0 && process->files && process->files->table)
+                                             ? guest_fd_acquire(process->files->table, fd)
+                                             : NULL;
+            if (!file) {
+                result = -LINUX_ENOENT;
+            } else {
+                const GuestFdResource *res = guest_file_resource(file);
+                int err = kernel_files_describe_file(process->files, res, (char *)bytes, KERNEL_TRANSFER_BLOCK);
+                if (err && res->ops && res->ops->describe)
+                    err = res->ops->describe(res->metadata, (char *)bytes, KERNEL_TRANSFER_BLOCK);
+                if (err) snprintf((char *)bytes, KERNEL_TRANSFER_BLOCK, "anon_inode:[fd-%d]", fd);
+                guest_file_release(file);
+                out = strlen((char *)bytes) + 1;
+                result = (int64_t)(out - 1);
+            }
+        } else if (request.op == KERNEL_REMOTE_FD_LIST) {
+            size_t max_n = KERNEL_TRANSFER_BLOCK / sizeof(int32_t);
+            int32_t *dst = (int32_t *)bytes;
+            size_t n = 0;
+            if (process->files && process->files->table) {
+                for (int fd = guest_fd_next(process->files->table, 0); fd >= 0 && n < max_n;
+                     fd = guest_fd_next(process->files->table, fd + 1))
+                    dst[n++] = fd;
+            }
+            out = n * sizeof(int32_t);
+            result = (int64_t)n;
         }
         kernel_ptable_remote_answer(table, slot, &request, result, bytes, out);
     }
