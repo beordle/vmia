@@ -306,7 +306,8 @@ static void filter_supported(const IrBlock *const *blocks, const uint32_t *block
 }
 
 // The module of `count` blocks (with per-block region numbers `block_regions`), into the writer and *out.
-static int add_module(ShadowAotWriter *writer, uint32_t fingerprint, uint32_t wasm_flags, const uint32_t *block_regions,
+static int add_module(ShadowAotWriter *writer, uint32_t fingerprint, uint32_t wasm_flags,
+                      const AotOptions *options, const uint32_t *block_regions,
                       const IrBlock *const *blocks, size_t count, AotOutput *out, AotStats *stats, const char **why) {
     unsigned char *bytes = NULL;
     size_t size = 0;
@@ -322,6 +323,13 @@ static int add_module(ShadowAotWriter *writer, uint32_t fingerprint, uint32_t wa
         emit_regions = filtered_regions;
         count = nkept;
         if (ir_wasm_module_flags(emit_blocks, count, wasm_flags, &bytes, &size, why)) return -1;
+    }
+    if (options && options->optimize_module) {
+        if (options->optimize_module(&bytes, &size, options->optimize_ctx)) {
+            free(bytes);
+            *why = "module post-optimizer failed";
+            return -1;
+        }
     }
     AotModule *grown = realloc(out->modules, (out->module_count + 1) * sizeof(*grown));
     if (!grown) {
@@ -416,7 +424,6 @@ static int build(const AotOptions *options, const AotRegion *regions, size_t reg
     ShadowShareFingerprint fingerprint;
     x86_64_wasm_fingerprint(&isa, &fingerprint);
     uint32_t wasm_flags = options->aggressive ? IR_WASM_F_AGGRESSIVE : 0u;
-    if (options->aggressive) fingerprint.engine[0] = 1u;
     uint32_t fingerprint_number = shadow_aot_writer_fingerprint(&writer, &fingerprint);
     X86LiftOptions lift = {.policy = &isa, .inline_float = 1}; // compiled: SSE floating point inline (lift.h)
     IrBlock *blocks = malloc(IR_WASM_MODULE_BLOCKS * sizeof(*blocks));
@@ -543,7 +550,8 @@ static int build(const AotOptions *options, const AotRegion *regions, size_t reg
         }
         if (held && !failed) {
             for (size_t k = 0; k < held; ++k) list[k] = &blocks[k];
-            if (add_module(&writer, fingerprint_number, wasm_flags, block_regions, list, held, out, stats, why)) failed = 1;
+            if (add_module(&writer, fingerprint_number, wasm_flags, options, block_regions, list, held, out, stats, why))
+                failed = 1;
         }
     }
     // Persist any read-only data regions (.rodata / RELRO .got / PE .rdata) that were actually folded

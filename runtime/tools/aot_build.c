@@ -26,6 +26,8 @@
 // Exit status: 0, 1 when nothing could be built (a profile that is not one, no file, no memory),
 // 2 for a command line it does not understand.
 
+#define _POSIX_C_SOURCE 200809L
+
 #include "core/util/sha256.h"
 #include "engine/aot/aot.h"
 #include "engine/aot/ir_wasm.h"
@@ -38,6 +40,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 // shadow_entry.S is the device's: only aarch64_build_bank_header refers to it, which a build never
 // calls (the engine writes a bank's header where it runs).
@@ -64,7 +68,7 @@ static unsigned arch_named(const char *name) {
 
 static void usage(void) {
     fprintf(stderr, "usage: vmia-aot-build -o OUT [--target ARCH] [--guest ARCH] [-p PROFILE]... [--cpu BASELINE] "
-                    "[--window MODE] [--opt default|aggressive] (--root DIR | FILE...)\n");
+                    "[--window MODE] [--opt default|aggressive|max] [--wasm-opt PATH] (--root DIR | FILE...)\n");
     exit(2);
 }
 
@@ -225,9 +229,107 @@ static int write_modules(const char *out_path, const AotOutput *out) {
     return 0;
 }
 
+typedef struct {
+    const char *tool;
+    size_t modules;
+    size_t bytes_before;
+    size_t bytes_after;
+} WasmOptCtx;
+
+// Runs Binaryen `wasm-opt -O3` on one emitted Wasm module (for --opt=max), replacing *bytes/*size.
+static int run_wasm_opt_o3(unsigned char **bytes, size_t *size, void *opaque) {
+    WasmOptCtx *ctx = (WasmOptCtx *)opaque;
+    char in_path[] = "/tmp/vmia-aot-in-XXXXXX";
+    char out_path[] = "/tmp/vmia-aot-out-XXXXXX";
+    int in_fd = mkstemp(in_path);
+    if (in_fd < 0) {
+        fprintf(stderr, "vmia-aot-build: mkstemp: %s\n", strerror(errno));
+        return -1;
+    }
+    int out_fd = mkstemp(out_path);
+    if (out_fd < 0) {
+        close(in_fd);
+        unlink(in_path);
+        fprintf(stderr, "vmia-aot-build: mkstemp: %s\n", strerror(errno));
+        return -1;
+    }
+    close(out_fd);
+    FILE *in_f = fdopen(in_fd, "wb");
+    if (!in_f || fwrite(*bytes, 1, *size, in_f) != *size || fclose(in_f)) {
+        if (in_f) fclose(in_f);
+        else close(in_fd);
+        unlink(in_path);
+        unlink(out_path);
+        return -1;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        unlink(in_path);
+        unlink(out_path);
+        fprintf(stderr, "vmia-aot-build: fork: %s\n", strerror(errno));
+        return -1;
+    }
+    if (pid == 0) {
+        char *argv[] = {
+            (char *)ctx->tool,
+            "-O3",
+            "--enable-simd",
+            "--enable-tail-call",
+            "--enable-bulk-memory",
+            "--enable-sign-ext",
+            "--enable-mutable-globals",
+            "--enable-nontrapping-float-to-int",
+            "--enable-multivalue",
+            in_path,
+            "-o",
+            out_path,
+            NULL,
+        };
+        execvp(ctx->tool, argv);
+        fprintf(stderr, "vmia-aot-build: cannot run %s: %s (install binaryen or pass --wasm-opt PATH)\n", ctx->tool,
+                strerror(errno));
+        _exit(127);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    unlink(in_path);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        unlink(out_path);
+        fprintf(stderr, "vmia-aot-build: %s -O3 failed (status %d)\n", ctx->tool,
+                WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+        return -1;
+    }
+    struct stat st;
+    FILE *out_f = fopen(out_path, "rb");
+    if (!out_f || fstat(fileno(out_f), &st) || st.st_size <= 0) {
+        if (out_f) fclose(out_f);
+        unlink(out_path);
+        return -1;
+    }
+    size_t nsz = (size_t)st.st_size;
+    unsigned char *nbuf = malloc(nsz);
+    if (!nbuf || fread(nbuf, 1, nsz, out_f) != nsz) {
+        free(nbuf);
+        fclose(out_f);
+        unlink(out_path);
+        return -1;
+    }
+    fclose(out_f);
+    unlink(out_path);
+    ctx->modules++;
+    ctx->bytes_before += *size;
+    ctx->bytes_after += nsz;
+    free(*bytes);
+    *bytes = nbuf;
+    *size = nsz;
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *out = NULL, *root = NULL;
     AotOptions options = {0};
+    WasmOptCtx wasm_opt_ctx = {.tool = "wasm-opt"};
+    int opt_max = 0;
     unsigned target = SHADOW_ARCH_AARCH64, guest = 0;
     int profiles = 0, first_file = argc;
     for (int i = 1; i < argc; ++i) {
@@ -236,15 +338,18 @@ int main(int argc, char **argv) {
         else if (!strcmp(arg, "--root") && i + 1 < argc) root = argv[++i];
         else if (!strcmp(arg, "--cpu") && i + 1 < argc) options.cpu = argv[++i];
         else if (!strcmp(arg, "--window") && i + 1 < argc) options.window = argv[++i];
+        else if (!strcmp(arg, "--wasm-opt") && i + 1 < argc) wasm_opt_ctx.tool = argv[++i];
         else if (!strcmp(arg, "--opt") && i + 1 < argc) {
             const char *opt = argv[++i];
-            if (!strcmp(opt, "default")) options.aggressive = 0;
-            else if (!strcmp(opt, "aggressive")) options.aggressive = 1;
+            if (!strcmp(opt, "default")) { options.aggressive = 0; opt_max = 0; }
+            else if (!strcmp(opt, "aggressive")) { options.aggressive = 1; opt_max = 0; }
+            else if (!strcmp(opt, "max")) { options.aggressive = 1; opt_max = 1; }
             else usage();
         } else if (!strncmp(arg, "--opt=", 6)) {
             const char *opt = arg + 6;
-            if (!strcmp(opt, "default")) options.aggressive = 0;
-            else if (!strcmp(opt, "aggressive")) options.aggressive = 1;
+            if (!strcmp(opt, "default")) { options.aggressive = 0; opt_max = 0; }
+            else if (!strcmp(opt, "aggressive")) { options.aggressive = 1; opt_max = 0; }
+            else if (!strcmp(opt, "max")) { options.aggressive = 1; opt_max = 1; }
             else usage();
         } else if (!strcmp(arg, "--target") && i + 1 < argc) {
             if (!(target = arch_named(argv[++i]))) usage();
@@ -294,6 +399,11 @@ int main(int argc, char **argv) {
     for (size_t r = 0; r < region_count; ++r)
         if (region_bytes[r]) regions[kept++] = regions[r];
 
+    if (opt_max && target == SHADOW_ARCH_WASM32) {
+        options.optimize_module = run_wasm_opt_o3;
+        options.optimize_ctx = &wasm_opt_ctx;
+    }
+
     AotOutput made = {0};
     AotStats stats = {0};
     const char *why = NULL;
@@ -308,6 +418,9 @@ int main(int argc, char **argv) {
            out, translator->name, found, region_count, files_matched, stats.units, stats.translated, stats.refused,
            stats.missing, stats.linked, stats.exits, stats.code_bytes, made.image_size);
     if (made.module_count) printf(", %zu modules in %s.d", made.module_count, out);
+    if (wasm_opt_ctx.modules) {
+        printf(" (wasm-opt -O3: %zu -> %zu bytes)", wasm_opt_ctx.bytes_before, wasm_opt_ctx.bytes_after);
+    }
     printf("\n");
     aot_output_destroy(&made);
     for (size_t r = 0; r < region_count; ++r) free(region_bytes[r]);

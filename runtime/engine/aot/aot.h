@@ -35,7 +35,11 @@ typedef struct {
 typedef struct {
     const char *cpu;
     const char *window;
-    int aggressive; // opt-in offline aggressive optimization (--opt=aggressive)
+    int aggressive; // opt-in offline aggressive optimization (--opt=aggressive|max)
+    // Optional host-supplied post-emitter module optimizer (e.g. Binaryen wasm-opt -O3
+    // in --opt=max), invoked before the module's SHA-256 is recorded in the AOT index.
+    int (*optimize_module)(unsigned char **bytes, size_t *size, void *ctx);
+    void *optimize_ctx;
 } AotOptions;
 
 // A module of an image of modules: its bytes and their SHA-256, the file's name.
