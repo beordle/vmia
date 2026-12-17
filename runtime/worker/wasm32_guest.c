@@ -41,6 +41,8 @@ typedef struct Wasm32GuestCtx {
     uint64_t snap_after_writes;
     uint64_t stdout_writes;
     int snap_taken;
+    uint8_t *jit_arena;
+    size_t jit_arena_cap;
 #if defined(_WIN32)
     CRITICAL_SECTION vm_lock;
     SRWLOCK futex_locks[WASM32_FUTEX_BUCKETS];
@@ -403,6 +405,14 @@ static int guest_spawn_thread_cb(void *ctx, void (*entry)(void *), void *arg) {
 static int64_t guest_futex_op_cb(void *ctx, uint8_t *mem, size_t mem_bytes,
                                  uint32_t uaddr, int op, uint32_t val, uint32_t timeout_addr) {
     Wasm32GuestCtx *g = (Wasm32GuestCtx *)ctx;
+    if (op == 0x201) { /* WASM32_FUTEX_WAKE_ALL (STW snapshot safepoint) */
+        for (uint32_t i = 0; i < WASM32_FUTEX_BUCKETS; ++i) {
+            AcquireSRWLockExclusive(&g->futex_locks[i]);
+            WakeAllConditionVariable(&g->futex_cvs[i]);
+            ReleaseSRWLockExclusive(&g->futex_locks[i]);
+        }
+        return 0;
+    }
     if (!uaddr || (uaddr & 3u) != 0 || (size_t)uaddr + 4u > mem_bytes) return -LINUX_EFAULT;
     uint32_t b = (uaddr >> 2) & (WASM32_FUTEX_BUCKETS - 1u);
     int cmd = op & 0x7f;
@@ -493,6 +503,14 @@ static int guest_spawn_thread_cb(void *ctx, void (*entry)(void *), void *arg) {
 static int64_t guest_futex_op_cb(void *ctx, uint8_t *mem, size_t mem_bytes,
                                  uint32_t uaddr, int op, uint32_t val, uint32_t timeout_addr) {
     Wasm32GuestCtx *g = (Wasm32GuestCtx *)ctx;
+    if (op == 0x201) { /* WASM32_FUTEX_WAKE_ALL (STW snapshot safepoint) */
+        for (uint32_t i = 0; i < WASM32_FUTEX_BUCKETS; ++i) {
+            pthread_mutex_lock(&g->futex_locks[i]);
+            pthread_cond_broadcast(&g->futex_cvs[i]);
+            pthread_mutex_unlock(&g->futex_locks[i]);
+        }
+        return 0;
+    }
     if (!uaddr || (uaddr & 3u) != 0 || (size_t)uaddr + 4u > mem_bytes) return -LINUX_EFAULT;
     uint32_t b = (uaddr >> 2) & (WASM32_FUTEX_BUCKETS - 1u);
     int cmd = op & 0x7f;
@@ -579,10 +597,18 @@ static void wasm32_attach_guard_ops(Wasm32HostOps *ops) {
 
 #if defined(_WIN32)
 static void wasm32_jit_write_begin_cb(void *ctx) {
-    (void)ctx;
+    Wasm32GuestCtx *g = (Wasm32GuestCtx *)ctx;
+    if (g && g->jit_arena && g->jit_arena_cap > 0) {
+        DWORD old = 0;
+        (void)VirtualProtect(g->jit_arena, g->jit_arena_cap, PAGE_READWRITE, &old);
+    }
 }
 static void wasm32_jit_write_end_cb(void *ctx, void *ptr, size_t len) {
-    (void)ctx;
+    Wasm32GuestCtx *g = (Wasm32GuestCtx *)ctx;
+    if (g && g->jit_arena && g->jit_arena_cap > 0) {
+        DWORD old = 0;
+        (void)VirtualProtect(g->jit_arena, g->jit_arena_cap, PAGE_EXECUTE_READ, &old);
+    }
     if (ptr && len > 0) (void)FlushInstructionCache(GetCurrentProcess(), ptr, len);
 }
 #elif defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
@@ -595,48 +621,74 @@ static void wasm32_jit_write_end_cb(void *ctx, void *ptr, size_t len) {
     pthread_jit_write_protect_np(1);
     if (ptr && len > 0) sys_icache_invalidate(ptr, len);
 }
-#elif defined(__linux__) && defined(__aarch64__)
+#elif defined(__APPLE__) || defined(__linux__)
 static void wasm32_jit_write_begin_cb(void *ctx) {
-    (void)ctx;
+    Wasm32GuestCtx *g = (Wasm32GuestCtx *)ctx;
+    if (g && g->jit_arena && g->jit_arena_cap > 0) {
+        (void)mprotect(g->jit_arena, g->jit_arena_cap, PROT_READ | PROT_WRITE);
+    }
 }
 static void wasm32_jit_write_end_cb(void *ctx, void *ptr, size_t len) {
-    (void)ctx;
+    Wasm32GuestCtx *g = (Wasm32GuestCtx *)ctx;
+    if (g && g->jit_arena && g->jit_arena_cap > 0) {
+        (void)mprotect(g->jit_arena, g->jit_arena_cap, PROT_READ | PROT_EXEC);
+    }
+#if defined(__linux__) && defined(__aarch64__)
     if (ptr && len > 0) __builtin___clear_cache((char *)ptr, (char *)ptr + len);
+#else
+    (void)ptr;
+    (void)len;
+#endif
 }
 #endif
 
-static uint8_t *wasm32_jit_arena_alloc(Wasm32HostOps *ops) {
+static uint8_t *wasm32_jit_arena_alloc(Wasm32GuestCtx *g, Wasm32HostOps *ops) {
     if (debug_option("wasm-interp")) return NULL;
 #if defined(_WIN32)
-    void *p = VirtualAlloc(NULL, WASM32_JIT_ARENA_BYTES, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    /* Strict W^X: allocate RW, flip to RX in wasm32_jit_write_end_cb */
+    void *p = VirtualAlloc(NULL, WASM32_JIT_ARENA_BYTES, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     if (!p) return NULL;
+    g->jit_arena = (uint8_t *)p;
+    g->jit_arena_cap = WASM32_JIT_ARENA_BYTES;
     ops->jit_code_base = (uint8_t *)p;
     ops->jit_code_cap = WASM32_JIT_ARENA_BYTES;
     ops->jit_write_begin = wasm32_jit_write_begin_cb;
     ops->jit_write_end = wasm32_jit_write_end_cb;
     return (uint8_t *)p;
-#elif defined(__APPLE__) || defined(__linux__)
+#elif defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
     int flags = MAP_PRIVATE | MAP_ANONYMOUS;
-#if defined(__APPLE__) && defined(MAP_JIT)
+#ifdef MAP_JIT
     flags |= MAP_JIT;
 #endif
     void *p = mmap(NULL, WASM32_JIT_ARENA_BYTES, PROT_READ | PROT_WRITE | PROT_EXEC, flags, -1, 0);
-#if defined(__APPLE__) && defined(MAP_JIT)
+#ifdef MAP_JIT
     if (p == MAP_FAILED) {
         p = mmap(NULL, WASM32_JIT_ARENA_BYTES, PROT_READ | PROT_WRITE | PROT_EXEC,
                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     }
 #endif
     if (p == MAP_FAILED) return NULL;
+    g->jit_arena = (uint8_t *)p;
+    g->jit_arena_cap = WASM32_JIT_ARENA_BYTES;
     ops->jit_code_base = (uint8_t *)p;
     ops->jit_code_cap = WASM32_JIT_ARENA_BYTES;
-#if (defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))) || \
-    (defined(__linux__) && defined(__aarch64__))
     ops->jit_write_begin = wasm32_jit_write_begin_cb;
     ops->jit_write_end = wasm32_jit_write_end_cb;
-#endif
+    return (uint8_t *)p;
+#elif defined(__APPLE__) || defined(__linux__)
+    /* Strict W^X: allocate RW, flip to RX in wasm32_jit_write_end_cb (never RWX) */
+    void *p = mmap(NULL, WASM32_JIT_ARENA_BYTES, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) return NULL;
+    g->jit_arena = (uint8_t *)p;
+    g->jit_arena_cap = WASM32_JIT_ARENA_BYTES;
+    ops->jit_code_base = (uint8_t *)p;
+    ops->jit_code_cap = WASM32_JIT_ARENA_BYTES;
+    ops->jit_write_begin = wasm32_jit_write_begin_cb;
+    ops->jit_write_end = wasm32_jit_write_end_cb;
     return (uint8_t *)p;
 #else
+    (void)g;
     (void)ops;
     return NULL;
 #endif
@@ -676,7 +728,7 @@ int wasm32_guest_run(KernelTask *task, const uint8_t *raw_wasm, size_t raw_size,
         .check_snapshot = snap_out_path ? guest_check_snapshot_cb : NULL,
         .on_snapshot = snap_out_path ? guest_on_snapshot_cb : NULL,
     };
-    uint8_t *jit_arena = wasm32_jit_arena_alloc(&ops);
+    uint8_t *jit_arena = wasm32_jit_arena_alloc(&g, &ops);
     wasm32_attach_guard_ops(&ops);
     wasm32_attach_mt_ops(&ops);
     Wasm32Vm *vm = wasm32_vm_create(&ops);
@@ -714,7 +766,7 @@ int wasm32_guest_restore(KernelTask *task, const uint8_t *snap_bytes, size_t sna
         .syscall = guest_syscall_cb,
         .read_vfs_file = guest_read_vfs_cb,
     };
-    uint8_t *jit_arena = wasm32_jit_arena_alloc(&ops);
+    uint8_t *jit_arena = wasm32_jit_arena_alloc(&g, &ops);
     wasm32_attach_guard_ops(&ops);
     wasm32_attach_mt_ops(&ops);
     Wasm32Vm *vm = wasm32_vm_create(&ops);

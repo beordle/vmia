@@ -321,10 +321,90 @@ Wasm32JitUnit *wasm32_jit_compile(const Wasm32JitCompileArgs *args, size_t *out_
     u->inst.ext_atomic_notify = bridge_ext_atomic_notify;
     u->inst.ext_atomic_wait = bridge_ext_atomic_wait;
     u->inst.import_ctx = u;
+#if defined(VMIA_WASM32_JIT_A64)
+    u->inst.helpers = wasm_jit_a64_helpers();
+#endif
 
     if (out_code_used) *out_code_used = u->comp.code_bytes;
     if (out_compiled_count) *out_compiled_count = compiled;
     return u;
+}
+
+Wasm32JitUnit *wasm32_jit_attach_aot(const Wasm32JitAotArgs *args, uint32_t *out_compiled_count) {
+    if (out_compiled_count) *out_compiled_count = 0;
+#if defined(VMIA_WASM32_JIT_A64)
+    if (!args || !args->code_base || !args->func_offsets || args->func_count == 0) return NULL;
+
+    Wasm32JitUnit *u = (Wasm32JitUnit *)calloc(1, sizeof(*u));
+    if (!u) return NULL;
+
+    u->comp.func_offsets = (size_t *)malloc(sizeof(size_t) * args->func_count);
+    if (!u->comp.func_offsets) {
+        free(u);
+        return NULL;
+    }
+    memcpy(u->comp.func_offsets, args->func_offsets, sizeof(size_t) * args->func_count);
+    u->comp.code_base = (uintptr_t)args->code_base;
+    u->comp.code_bytes = args->code_bytes;
+    u->comp.func_count = args->func_count;
+
+    if (args->global_count > 0) {
+        u->global_ptrs = (uint64_t **)malloc(sizeof(uint64_t *) * args->global_count);
+        if (!u->global_ptrs) {
+            wasm_jit_compiled_destroy(&u->comp);
+            free(u);
+            return NULL;
+        }
+        memcpy(u->global_ptrs, args->global_ptrs, sizeof(uint64_t *) * args->global_count);
+    }
+
+    uint32_t compiled = 0;
+    uint32_t total_funcs = args->import_func_count + args->func_count;
+    if (total_funcs > 0) {
+        u->inst.fn_ptrs = (uintptr_t *)calloc(total_funcs, sizeof(uintptr_t));
+        if (u->inst.fn_ptrs) {
+            u->inst.total_funcs = total_funcs;
+            for (uint32_t i = 0; i < args->func_count; ++i) {
+                if (u->comp.func_offsets[i] != SIZE_MAX) {
+                    u->inst.fn_ptrs[args->import_func_count + i] = u->comp.code_base + u->comp.func_offsets[i];
+                    compiled++;
+                }
+            }
+        }
+    }
+    if (compiled == 0) {
+        wasm32_jit_destroy(u);
+        return NULL;
+    }
+
+    u->ext_call = args->ext_call;
+    u->ext_call_indirect = args->ext_call_indirect;
+    u->ext_mem_grow = args->ext_mem_grow;
+    u->ext_atomic_notify = args->ext_atomic_notify;
+    u->ext_atomic_wait = args->ext_atomic_wait;
+    u->get_mem = args->get_mem;
+    u->user_ctx = args->user_ctx;
+
+    u->inst.compiled = &u->comp;
+    u->inst.global_ptrs = u->global_ptrs;
+    u->inst.global_count = args->global_count;
+    u->inst.stack = args->stack_base;
+    u->inst.stack_end = args->stack_end;
+    u->inst.sp = args->stack_base;
+    u->inst.ext_call = bridge_ext_call;
+    u->inst.ext_call_indirect = bridge_ext_indirect;
+    u->inst.ext_mem_grow = bridge_ext_mem_grow;
+    u->inst.ext_atomic_notify = bridge_ext_atomic_notify;
+    u->inst.ext_atomic_wait = bridge_ext_atomic_wait;
+    u->inst.import_ctx = u;
+    u->inst.helpers = wasm_jit_a64_helpers();
+
+    if (out_compiled_count) *out_compiled_count = compiled;
+    return u;
+#else
+    (void)args;
+    return NULL;
+#endif
 }
 
 void wasm32_jit_destroy(Wasm32JitUnit *unit) {
@@ -389,6 +469,12 @@ Wasm32JitUnit *wasm32_jit_compile(const Wasm32JitCompileArgs *args, size_t *out_
                                   uint32_t *out_compiled_count) {
     (void)args;
     if (out_code_used) *out_code_used = 0;
+    if (out_compiled_count) *out_compiled_count = 0;
+    return NULL;
+}
+
+Wasm32JitUnit *wasm32_jit_attach_aot(const Wasm32JitAotArgs *args, uint32_t *out_compiled_count) {
+    (void)args;
     if (out_compiled_count) *out_compiled_count = 0;
     return NULL;
 }

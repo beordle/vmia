@@ -123,6 +123,9 @@ typedef struct WasmJitModule {
     // When non-zero, linear memory sits in an 8 GiB (4 GiB + 4 GiB) guard-page reservation;
     // loads/stores omit explicit bounds checks and rely on host fault-trapping -> WASM_TRAP_MEM_OOB.
     int use_guard_pages;
+    // When non-zero, emit 100% position-independent AOT code that dispatches C helpers via
+    // inst->helpers[] instead of embedding runtime host pointers (zero relocations!).
+    int aot_pic;
 } WasmJitModule;
 
 struct WasmJitInstance;
@@ -190,6 +193,9 @@ typedef struct WasmJitInstance {
     WasmJitExtAtomicWaitFn ext_atomic_wait;
     void *import_ctx;
 
+    // Position-independent AOT helper dispatch table (indexed by WasmJitHelperId).
+    const uintptr_t *helpers;
+
     // Last trap code (WasmTrap).
     uint32_t last_trap;
 } WasmJitInstance;
@@ -231,5 +237,8 @@ int wasm_jit_call(WasmJitInstance *inst, uint32_t func_idx, uint64_t *args_and_r
 
 // Grows linear memory by `delta_pages`. Returns previous page count, or UINT32_MAX (-1) on failure.
 uint32_t wasm_jit_memory_grow(WasmJitInstance *inst, uint32_t delta_pages);
+
+// Returns the 12-entry PIC AOT helper dispatch table for AArch64 (assigned to inst->helpers).
+const uintptr_t *wasm_jit_a64_helpers(void);
 
 #endif

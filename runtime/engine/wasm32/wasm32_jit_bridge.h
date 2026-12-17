@@ -44,6 +44,27 @@ typedef struct Wasm32JitCompileArgs {
     int use_guard_pages;
 } Wasm32JitCompileArgs;
 
+typedef struct Wasm32JitAotArgs {
+    const void *code_base;
+    size_t code_bytes;
+    const size_t *func_offsets;
+    uint32_t import_func_count;
+    uint32_t func_count;
+
+    uint64_t **global_ptrs;
+    uint32_t global_count;
+    uint64_t *stack_base;
+    uint64_t *stack_end;
+
+    Wasm32JitExtCallFn ext_call;
+    Wasm32JitExtIndirectFn ext_call_indirect;
+    Wasm32JitExtMemGrowFn ext_mem_grow;
+    Wasm32JitExtAtomicNotifyFn ext_atomic_notify;
+    Wasm32JitExtAtomicWaitFn ext_atomic_wait;
+    Wasm32JitGetMemFn get_mem;
+    void *user_ctx;
+} Wasm32JitAotArgs;
+
 // Returns 1 if the current host architecture supports the unified Wasm32 baseline JIT.
 int wasm32_jit_host_supported(void);
 
@@ -52,6 +73,9 @@ int wasm32_jit_host_supported(void);
 // function count to *out_compiled_count. Returns NULL if unsupported or nothing compiled.
 Wasm32JitUnit *wasm32_jit_compile(const Wasm32JitCompileArgs *args, size_t *out_code_used,
                                   uint32_t *out_compiled_count);
+
+// Attaches pre-compiled AArch64 AOT code (zero JIT permissions / zero code generation).
+Wasm32JitUnit *wasm32_jit_attach_aot(const Wasm32JitAotArgs *args, uint32_t *out_compiled_count);
 
 void wasm32_jit_destroy(Wasm32JitUnit *unit);
 

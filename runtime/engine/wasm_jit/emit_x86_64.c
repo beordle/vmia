@@ -812,6 +812,19 @@ static int xcompile_function(const WasmJitModule *mod, uint32_t def_idx, X64Buf 
             xemit_pop(&fc, X64_RAX);
             xvflush_all(&fc);
             x64_test_rr(b, 0, X64_RAX, X64_RAX);
+            if (rel < fc.ctrl_len) {
+                XCtrlFrame *t = &fc.ctrl[fc.ctrl_len - 1 - rel];
+                if (t->kind == XCTRL_LOOP && t->param_arity == 0 && fc.depth == t->base_depth) {
+                    x64_jcc_to(b, X64_NE, t->start_pos);
+                    break;
+                }
+                if (t->kind != XCTRL_LOOP && t->kind != XCTRL_FUNC &&
+                    t->result_arity == 0 && fc.depth == t->base_depth) {
+                    xfx_push(&t->end_fxs, &t->end_len, &t->end_cap,
+                             x64_jcc_placeholder(b, X64_NE), &fc.err);
+                    break;
+                }
+            }
             X64Fixup skip = x64_jcc_placeholder(b, X64_E);
             xemit_branch_to(&fc, rel);
             x64_patch_fixup(b, skip, x64_pos(b));

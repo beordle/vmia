@@ -222,11 +222,419 @@ printf '==> [5/6] A1 JS/C instrumentor parity & 3-engine VMIAWASM relay\n'
 sh tests/arch/wasm_jit_a1_interop.sh
 
 if [ -n "$zig" ] && command -v "$zig" >/dev/null 2>&1; then
-    printf '==> [6/6] B1/B2 Cross-arch ELF IR JIT (x86-64 <-> AArch64 + full musl AArch64 ELF)\n'
+    printf '==> [6/7] B1/B2 Cross-arch ELF IR JIT (x86-64 <-> AArch64 + full musl AArch64 ELF)\n'
     ZIG="$zig" sh tests/arch/ir_jit_cross_arch.sh
     ZIG="$zig" sh tests/arch/cross_aarch64_elf_smoke.sh
+
+    printf '==> [7/7] Multi-core 0xfe Atomics + SIMD128 + W^X (RX) + cmp+br fusion\n'
+    cat >"$out/mt_simd.c" <<'EOF'
+#include <stdint.h>
+#include <wasm_simd128.h>
+
+static volatile uint64_t g_shared64 = 0;
+static volatile uint32_t g_u32 = 0;
+static volatile uint16_t g_u16 = 0;
+static volatile uint8_t  g_u8  = 0;
+static float g_fa[16], g_fb[16], g_fc[16];
+static int32_t g_ia[16], g_ib[16];
+
+__attribute__((export_name("worker_atomic_add")))
+uint32_t worker_atomic_add(uint32_t iters) {
+    for (uint32_t i = 0; i < iters; ++i) {
+        __atomic_fetch_add(&g_shared64, 1ull, __ATOMIC_SEQ_CST);
+    }
+    return iters;
+}
+
+__attribute__((export_name("read_shared64")))
+uint64_t read_shared64(void) {
+    return __atomic_load_n(&g_shared64, __ATOMIC_SEQ_CST);
+}
+
+__attribute__((export_name("test_atomics_simd")))
+uint64_t test_atomics_simd(void) {
+    /* 1. All 8/16/32/64-bit 0xfe atomic ops */
+    __atomic_store_n(&g_u8, 0x5Au, __ATOMIC_SEQ_CST);
+    if (__atomic_fetch_add(&g_u8, 1u, __ATOMIC_SEQ_CST) != 0x5Au || g_u8 != 0x5Bu) return 1;
+    uint8_t e8 = 0x5Bu;
+    if (!__atomic_compare_exchange_n(&g_u8, &e8, 0xA5u, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) || g_u8 != 0xA5u) return 2;
+
+    __atomic_store_n(&g_u16, 0x1234u, __ATOMIC_SEQ_CST);
+    if (__atomic_fetch_xor(&g_u16, 0x00FFu, __ATOMIC_SEQ_CST) != 0x1234u || g_u16 != 0x12CBu) return 3;
+    uint16_t e16 = 0x12CBu;
+    if (!__atomic_compare_exchange_n(&g_u16, &e16, 0xBEEFu, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) || g_u16 != 0xBEEFu) return 4;
+
+    __atomic_store_n(&g_u32, 100u, __ATOMIC_SEQ_CST);
+    if (__atomic_fetch_sub(&g_u32, 30u, __ATOMIC_SEQ_CST) != 100u || g_u32 != 70u) return 5;
+    if (__atomic_fetch_or(&g_u32, 0x100u, __ATOMIC_SEQ_CST) != 70u || g_u32 != 326u) return 6;
+    if (__atomic_fetch_and(&g_u32, 0xFFu, __ATOMIC_SEQ_CST) != 326u || g_u32 != 70u) return 7;
+    if (__atomic_exchange_n(&g_u32, 999u, __ATOMIC_SEQ_CST) != 70u || g_u32 != 999u) return 8;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+
+    /* 2. SIMD128 f32x4 + i32x4 + bitselect */
+    for (int i = 0; i < 16; ++i) {
+        g_fa[i] = (float)(i + 1) * 0.5f;
+        g_fb[i] = (float)(16 - i) * 0.25f;
+        g_ia[i] = (i * 11) - 50;
+        g_ib[i] = (i * 7) - 30;
+    }
+    v128_t va = wasm_f32x4_splat(1.5f);
+    v128_t acc = wasm_i32x4_splat(0);
+    for (int i = 0; i < 16; i += 4) {
+        v128_t x = wasm_v128_load(&g_fa[i]);
+        v128_t y = wasm_v128_load(&g_fb[i]);
+        wasm_v128_store(&g_fc[i], wasm_f32x4_add(wasm_f32x4_mul(va, x), y));
+        v128_t a = wasm_v128_load(&g_ia[i]);
+        v128_t b = wasm_v128_load(&g_ib[i]);
+        acc = wasm_i32x4_add(acc, wasm_v128_xor(wasm_i32x4_mul(a, b), wasm_i32x4_min(a, b)));
+    }
+    int32_t isum = wasm_i32x4_extract_lane(acc, 0) + wasm_i32x4_extract_lane(acc, 1) +
+                   wasm_i32x4_extract_lane(acc, 2) + wasm_i32x4_extract_lane(acc, 3);
+    uint32_t fsum = 0;
+    for (int i = 0; i < 16; ++i) fsum += (uint32_t)(g_fc[i] * 8.0f);
+
+    /* 3. cmp+br_if/if fusion & constant shift edge cases */
+    int32_t lo = -2147483647 - 1, hi = 2147483647;
+    if (!(lo < hi) || (lo > hi) || ((uint32_t)lo < (uint32_t)hi)) return 9;
+    uint64_t h = UINT64_C(0x9e3779b97f4a7c15);
+    for (int i = 0; i < 1000; ++i) {
+        h = h * UINT64_C(6364136223846793005) + UINT64_C(1442695040888963407);
+        h ^= (h >> 33);
+    }
+    return h ^ ((uint64_t)(uint32_t)isum << 32) ^ (uint64_t)fsum;
+}
+EOF
+    "$zig" cc -target wasm32-freestanding -O2 -matomics -mbulk-memory -msimd128 \
+        -fno-vectorize -fno-slp-vectorize -nostdlib -Wl,--no-entry \
+        -Wl,--export=test_atomics_simd,--export=worker_atomic_add,--export=read_shared64 \
+        "$out/mt_simd.c" -o "$out/mt_simd.wasm"
+
+    cat >"$out/mt_simd_runner.c" <<'EOF'
+#include "engine/wasm_jit/wasm_jit.h"
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#if defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
+#include <libkern/OSCacheControl.h>
+#endif
+
+typedef struct {
+    const WasmJitInstance *tmpl;
+    uint32_t fn;
+    uint32_t iters;
+    int rc;
+} ThrArg;
+
+static void *thr_fn(void *p) {
+    ThrArg *a = (ThrArg *)p;
+#if defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
+    pthread_jit_write_protect_np(1);
+#endif
+    WasmJitInstance li = *a->tmpl;
+    uint64_t *stk = (uint64_t *)calloc(4096, sizeof(uint64_t));
+    li.stack = stk;
+    li.sp = stk;
+    li.stack_end = stk + 4096;
+    uint64_t args[2] = {a->iters, 0};
+    a->rc = wasm_jit_call(&li, a->fn, args);
+    free(stk);
+    return NULL;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) return 2;
+    FILE *f = fopen(argv[1], "rb");
+    if (!f) return 2;
+    fseek(f, 0, SEEK_END); size_t sz = (size_t)ftell(f); fseek(f, 0, SEEK_SET);
+    uint8_t *buf = malloc(sz);
+    if (!buf || fread(buf, 1, sz, f) != sz) { fclose(f); free(buf); return 2; }
+    fclose(f);
+
+    WasmJitModule mod;
+    if (wasm_jit_module_parse(&mod, buf, sz) != 0) return 3;
+    size_t jsz = 262144;
+    WasmJitCompiled comp;
+#if defined(__aarch64__) || defined(__arm64__)
+#if defined(__APPLE__)
+    uint32_t *jit = mmap(NULL, jsz, PROT_READ|PROT_WRITE|PROT_EXEC, MAP_PRIVATE|MAP_ANONYMOUS|MAP_JIT, -1, 0);
+    pthread_jit_write_protect_np(0);
+#else
+    uint32_t *jit = mmap(NULL, jsz, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+#endif
+    if (wasm_jit_compile_a64(&mod, jit, jsz / 4, &comp) != 0) return 4;
+#if defined(__APPLE__)
+    pthread_jit_write_protect_np(1);
+    sys_icache_invalidate(jit, comp.code_bytes);
+#else
+    if (mprotect(jit, jsz, PROT_READ|PROT_EXEC) != 0) return 4;
+    __builtin___clear_cache((char *)jit, (char *)jit + comp.code_bytes);
+#endif
+#else
+    /* Strict W^X: map RW, compile, then flip to RX */
+    uint8_t *jit = mmap(NULL, jsz, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+    if (wasm_jit_compile_x64(&mod, jit, jsz, &comp) != 0) return 4;
+    if (mprotect(jit, jsz, PROT_READ|PROT_EXEC) != 0) return 4;
+#endif
+    WasmJitInstance inst;
+    if (wasm_jit_instance_init(&inst, &comp, NULL, NULL) != 0) return 5;
+    int32_t fn_test = wasm_jit_module_find_export_func(&mod, "test_atomics_simd");
+    int32_t fn_add = wasm_jit_module_find_export_func(&mod, "worker_atomic_add");
+    int32_t fn_rd = wasm_jit_module_find_export_func(&mod, "read_shared64");
+    if (fn_test < 0 || fn_add < 0 || fn_rd < 0) return 6;
+
+    uint64_t args[2] = {0, 0};
+    if (wasm_jit_call(&inst, (uint32_t)fn_test, args) != 0) return 7;
+    uint64_t hash = args[0];
+
+    pthread_t th[4];
+    ThrArg ta[4];
+    for (int i = 0; i < 4; ++i) {
+        ta[i] = (ThrArg){.tmpl = &inst, .fn = (uint32_t)fn_add, .iters = 50000u, .rc = -1};
+        if (pthread_create(&th[i], NULL, thr_fn, &ta[i]) != 0) return 8;
+    }
+    for (int i = 0; i < 4; ++i) {
+        pthread_join(th[i], NULL);
+        if (ta[i].rc != 0) return 9;
+    }
+    args[0] = 0;
+    if (wasm_jit_call(&inst, (uint32_t)fn_rd, args) != 0) return 10;
+    if (args[0] != 200000ull) {
+        fprintf(stderr, "atomic sum mismatch: %llu != 200000\n", (unsigned long long)args[0]);
+        return 11;
+    }
+    printf("%016llx mt_sum=%llu\n", (unsigned long long)hash, (unsigned long long)args[0]);
+    wasm_jit_instance_destroy(&inst);
+    wasm_jit_compiled_destroy(&comp);
+    wasm_jit_module_destroy(&mod);
+    munmap(jit, jsz);
+    free(buf);
+    return 0;
+}
+EOF
+    mt_a64_out=""
+    mt_x64_out=""
+    if [ "$run_a64" = 1 ]; then
+        wj_a64=$(runtime_sources runtime wasm-jit-aarch64)
+        # shellcheck disable=SC2086
+        cc -std=c11 -D_GNU_SOURCE -O1 -pthread -I runtime "$out/mt_simd_runner.c" $wj_a64 -lm -o "$out/mt_simd_a64"
+        mt_a64_out=$("$out/mt_simd_a64" "$out/mt_simd.wasm")
+        printf '  AArch64 MT+SIMD+W^X: %s\n' "$mt_a64_out"
+    fi
+    if [ "$run_x64" = 1 ]; then
+        wj_x64=$(runtime_sources runtime wasm-jit-x86_64)
+        # shellcheck disable=SC2086
+        cc $x64_cc_flags -std=c11 -D_GNU_SOURCE -O1 -pthread -I runtime "$out/mt_simd_runner.c" $wj_x64 -lm -o "$out/mt_simd_x64"
+        # shellcheck disable=SC2086
+        mt_x64_out=$($x64_runner "$out/mt_simd_x64" "$out/mt_simd.wasm")
+        printf '  x86-64  MT+SIMD+W^X: %s\n' "$mt_x64_out"
+    fi
+    if [ -n "$mt_a64_out" ] && [ -n "$mt_x64_out" ]; then
+        test "$mt_a64_out" = "$mt_x64_out"
+    fi
+
+    if [ "$run_a64" = 1 ]; then
+        printf '==> [8/8] Zero-JIT AArch64 PIC AOT + NEON SIMD128 + cross-arch VMIAWASM migration\n'
+        aot_srcs=$(runtime_sources runtime wasm32-aot-tool wasm-jit-aarch64)
+        # shellcheck disable=SC2086
+        cc -std=c11 -O2 -Wall -Wextra -Werror -I runtime $aot_srcs -lm -o "$out/wasm32_aot"
+
+        cat >"$out/aot_guest.c" <<'EOF'
+#include <stdint.h>
+#include <wasm_simd128.h>
+
+extern int64_t __vmia_syscall(int64_t nr, int64_t a0, int64_t a1, int64_t a2,
+                              int64_t a3, int64_t a4, int64_t a5)
+    __attribute__((import_module("vmia"), import_name("syscall")));
+
+static int32_t g_a[64];
+static int32_t g_b[64];
+
+__attribute__((noinline))
+static uint32_t fib(uint32_t n) {
+    if (n <= 1) return n;
+    return fib(n - 1) + fib(n - 2);
+}
+
+static void write_u64_hex(uint64_t v) {
+    char buf[18];
+    const char *hex = "0123456789abcdef";
+    for (int i = 0; i < 16; ++i) buf[i] = hex[(v >> ((15 - i) * 4)) & 0xfu];
+    buf[16] = '\n';
+    (void)__vmia_syscall(64, 1, (int64_t)(uintptr_t)buf, 17, 0, 0, 0);
+}
+
+void _start(void) {
+    for (int i = 0; i < 64; ++i) {
+        g_a[i] = i * 5 - 100;
+        g_b[i] = (i ^ 0x15) + 3;
+    }
+    v128_t acc = wasm_i32x4_splat(0);
+    for (int i = 0; i < 64; i += 4) {
+        v128_t va = wasm_v128_load(&g_a[i]);
+        v128_t vb = wasm_v128_load(&g_b[i]);
+        acc = wasm_i32x4_add(acc, wasm_i32x4_mul(va, vb));
+    }
+    uint64_t s1 = (uint64_t)(uint32_t)(wasm_i32x4_extract_lane(acc, 0) + wasm_i32x4_extract_lane(acc, 1) +
+                                       wasm_i32x4_extract_lane(acc, 2) + wasm_i32x4_extract_lane(acc, 3));
+    write_u64_hex(s1); /* checkpoint boundary */
+    uint64_t s2 = s1 ^ ((uint64_t)fib(20) << 32) ^ UINT64_C(0x9e3779b97f4a7c15);
+    write_u64_hex(s2);
+    (void)__vmia_syscall(94, 0, 0, 0, 0, 0, 0);
+}
+EOF
+        "$zig" cc -target wasm32-freestanding -O2 -msimd128 -nostdlib \
+            -Wl,--entry=_start -Wl,--export=_start \
+            "$out/aot_guest.c" -o "$out/aot_guest.wasm"
+        "$out/wasm32_aot" --guard-pages "$out/aot_guest.wasm" "$out/aot_guest.S" aot_guest
+        cc -c "$out/aot_guest.S" -o "$out/aot_guest.o"
+        if command -v otool >/dev/null 2>&1; then
+            otool -l "$out/aot_guest.o" | grep -A 8 "sectname __text" | grep -q "nreloc 0"
+        fi
+
+        cat >"$out/aot_vm_runner.c" <<'EOF'
+#include "engine/wasm32/wasm32_vm.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#ifdef USE_AOT_MODULE
+extern const Wasm32AotModule aot_guest_aot_module;
+#endif
+
+typedef struct {
+    const char *snap_out;
+    int writes;
+    int snap_taken;
+    uint8_t *arena;
+    size_t arena_cap;
+} Ctx;
+
+static uint8_t *mem_reserve_cb(void *c, size_t *out_rsv) {
+    (void)c;
+    size_t sz = (size_t)8ULL << 30;
+    void *p = mmap(NULL, sz, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) return NULL;
+    *out_rsv = sz;
+    return (uint8_t *)p;
+}
+static int mem_commit_cb(void *c, uint8_t *base, size_t old_b, size_t new_b) {
+    (void)c;
+    return new_b <= old_b ? 0 : mprotect(base + old_b, new_b - old_b, PROT_READ | PROT_WRITE);
+}
+static void mem_release_cb(void *c, uint8_t *base, size_t rsv) {
+    (void)c;
+    if (base && rsv) munmap(base, rsv);
+}
+static int jit_guarded_cb(void *c, int (*fn)(void *), void *arg, uint8_t *m, size_t r) {
+    (void)c; (void)m; (void)r;
+    return fn(arg);
+}
+static int64_t sys_cb(void *c, Wasm32Vm *vm, int64_t nr, int64_t a0, int64_t a1, int64_t a2,
+                      int64_t a3, int64_t a4, int64_t a5, int *exited, int *ecode) {
+    Ctx *g = (Ctx *)c; (void)a3; (void)a4; (void)a5;
+    size_t mb = 0; uint8_t *mem = wasm32_vm_memory(vm, &mb);
+    if (nr == 64) { if (a0 == 1 && a2 > 0) g->writes++; return write((int)a0, mem + a1, (size_t)a2); }
+    if (nr == 93 || nr == 94) { *exited = 1; *ecode = (int)(a0 & 0xff); return 0; }
+    return -38;
+}
+static int chk_snap(void *c, int *exit_after) {
+    Ctx *g = (Ctx *)c;
+    if (g->snap_out && !g->snap_taken && g->writes >= 1) { g->snap_taken = 1; *exit_after = 1; return 1; }
+    return 0;
+}
+static void on_snap(void *c, const uint8_t *b, size_t n) {
+    Ctx *g = (Ctx *)c;
+    FILE *f = fopen(g->snap_out, "wb");
+    if (f) { fwrite(b, 1, n, f); fclose(f); }
+}
+#ifndef USE_AOT_MODULE
+static void wb(void *c) { Ctx *g = (Ctx *)c; mprotect(g->arena, g->arena_cap, PROT_READ | PROT_WRITE); }
+static void we(void *c, void *p, size_t l) { Ctx *g = (Ctx *)c; (void)p; (void)l; mprotect(g->arena, g->arena_cap, PROT_READ | PROT_EXEC); }
+#endif
+
+static uint8_t *rd_all(const char *p, size_t *out_sz) {
+    FILE *f = fopen(p, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END); size_t sz = (size_t)ftell(f); fseek(f, 0, SEEK_SET);
+    uint8_t *b = (uint8_t *)malloc(sz ? sz : 1);
+    if (b && sz) (void)fread(b, 1, sz, f);
+    fclose(f);
+    *out_sz = sz;
+    return b;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 3) return 2;
+    const char *mode = argv[1];
+    size_t sz = 0;
+    uint8_t *buf = rd_all(argv[2], &sz);
+    if (!buf) return 2;
+    Ctx ctx = {0};
+    if (strcmp(mode, "snap") == 0 && argc >= 4) ctx.snap_out = argv[3];
+    Wasm32HostOps ops = {
+        .ctx = &ctx, .syscall = sys_cb,
+        .mem_reserve = mem_reserve_cb, .mem_commit = mem_commit_cb,
+        .mem_release = mem_release_cb, .jit_call_guarded = jit_guarded_cb,
+        .check_snapshot = ctx.snap_out ? chk_snap : NULL,
+        .on_snapshot = ctx.snap_out ? on_snap : NULL,
+    };
+#ifndef USE_AOT_MODULE
+    ctx.arena_cap = 8u << 20;
+    ctx.arena = (uint8_t *)mmap(NULL, ctx.arena_cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    ops.jit_code_base = ctx.arena;
+    ops.jit_code_cap = ctx.arena_cap;
+    ops.jit_write_begin = wb;
+    ops.jit_write_end = we;
+#endif
+    Wasm32Vm *vm = wasm32_vm_create(&ops);
+#ifdef USE_AOT_MODULE
+    if (wasm32_vm_register_aot_named(vm, "extra.so", &aot_guest_aot_module) != 0) return 3;
+    if (wasm32_vm_register_aot_named(vm, "main", &aot_guest_aot_module) != 0) return 3;
+#endif
+    char err[256] = {0};
+    int rc = (strcmp(mode, "restore") == 0)
+        ? wasm32_vm_restore_and_run(vm, buf, sz, err, sizeof(err))
+        : wasm32_vm_run(vm, buf, sz, 1, err, sizeof(err));
+    if (err[0]) fprintf(stderr, "[AOT-ERR] %s\n", err);
+    wasm32_vm_destroy(vm);
+    if (ctx.arena) munmap(ctx.arena, ctx.arena_cap);
+    free(buf);
+    return rc;
+}
+EOF
+        ew32=$(runtime_sources runtime engine-wasm32-core)
+        w32_a64=$(runtime_sources runtime wasm32-jit-aarch64)
+        # shellcheck disable=SC2086
+        cc -std=c11 -D_GNU_SOURCE -DUSE_AOT_MODULE -O2 -I runtime \
+            "$out/aot_vm_runner.c" "$out/aot_guest.o" $ew32 $w32_a64 -lm -o "$out/aot_runner_a64"
+        aot_ref=$("$out/aot_runner_a64" run "$out/aot_guest.wasm" | tr '\n' ' ')
+        printf '  AArch64 Zero-JIT AOT (nreloc=0): %s\n' "$aot_ref"
+        if [ "$run_x64" = 1 ]; then
+            w32_x64=$(runtime_sources runtime wasm32-jit-x86_64)
+            # shellcheck disable=SC2086
+            cc $x64_cc_flags -std=c11 -D_GNU_SOURCE -O2 -I runtime \
+                "$out/aot_vm_runner.c" $ew32 $w32_x64 -lm -o "$out/jit_runner_x64"
+            # Forward: AArch64 Zero-JIT AOT -> x86-64 JIT
+            p1=$("$out/aot_runner_a64" snap "$out/aot_guest.wasm" "$out/aot_fwd.snap")
+            # shellcheck disable=SC2086
+            p2=$($x64_runner "$out/jit_runner_x64" restore "$out/aot_fwd.snap")
+            fwd_out=$(printf '%s %s ' "$p1" "$p2")
+            test "$fwd_out" = "$aot_ref"
+            # Reverse: x86-64 JIT -> AArch64 Zero-JIT AOT
+            # shellcheck disable=SC2086
+            q1=$($x64_runner "$out/jit_runner_x64" snap "$out/aot_guest.wasm" "$out/aot_rev.snap")
+            q2=$("$out/aot_runner_a64" restore "$out/aot_rev.snap")
+            rev_out=$(printf '%s %s ' "$q1" "$q2")
+            test "$rev_out" = "$aot_ref"
+            printf '  Cross-arch AOT <-> x86-64 JIT live migration: EXACT MATCH (%s)\n' "$aot_ref"
+        fi
+    fi
 else
-    printf '==> [6/6] B1/B2 Cross-arch ELF IR JIT skipped (zig not found)\n'
+    printf '==> [6/7] B1/B2 Cross-arch ELF IR JIT skipped (zig not found)\n'
 fi
 
 printf 'HOST_EMIT_UNIFIED_OK\n'
