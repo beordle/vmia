@@ -6,6 +6,7 @@
 #include "core/instance/lease.h"
 #include "core/instance/object.h"
 #include "core/task/task.h"
+#include "core/util/spare_pool.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,11 +25,18 @@ struct GuestFileDescription {
     // A guarded open cannot be duplicated. Keep its immutable guard with that file description.
     uint8_t guard_flags;
     uint8_t nosigpipe; // atomic: Darwin SO_NOSIGPIPE / F_SETNOSIGPIPE
+    uint8_t tracked;   // atomic: GUEST_FILE_EPOLL_WATCHED | GUEST_FILE_HAS_LOCK
     uint64_t guard;
     const struct KernelProcess *lease_holder; // atomic; guest_file_lease_holder
 };
 
-enum { POSITION_KNOWN = 0x80 };
+enum {
+    POSITION_KNOWN = 0x80,
+    GUEST_FILE_EPOLL_WATCHED = 1u << 0,
+    GUEST_FILE_HAS_LOCK = 1u << 1,
+};
+
+KERNEL_SPARE_POOL(guest_file_spare, GuestFileDescription, 32, sizeof(GuestFileDescription))
 
 static inline int in_range(int fd) {
     return fd >= 0 && fd < GUEST_FD_LIMIT;
@@ -158,6 +166,15 @@ int guest_file_nosigpipe(const GuestFileDescription *file) {
 void guest_file_set_nosigpipe(GuestFileDescription *file, int enabled) {
     if (file) __atomic_store_n(&file->nosigpipe, enabled ? 1u : 0u, __ATOMIC_RELAXED);
 }
+void guest_file_mark_epoll_watched(GuestFileDescription *file) {
+    if (file) __atomic_fetch_or(&file->tracked, (uint8_t)GUEST_FILE_EPOLL_WATCHED, __ATOMIC_RELEASE);
+}
+int guest_file_epoll_watched(const GuestFileDescription *file) {
+    return file ? (__atomic_load_n(&file->tracked, __ATOMIC_ACQUIRE) & GUEST_FILE_EPOLL_WATCHED) != 0 : 0;
+}
+void guest_file_mark_locked(GuestFileDescription *file) {
+    if (file) __atomic_fetch_or(&file->tracked, (uint8_t)GUEST_FILE_HAS_LOCK, __ATOMIC_RELEASE);
+}
 
 GuestFileAsync *guest_file_async(GuestFileDescription *file) { return &file->async; }
 
@@ -205,7 +222,7 @@ int guest_fd_use(const GuestFdTable *table, int fd, GuestFileDescription **out) 
 }
 
 GuestFileDescription *guest_file_create(GuestFdTable *table, GuestFdResource resource) {
-    GuestFileDescription *file = malloc(sizeof(*file));
+    GuestFileDescription *file = guest_file_spare_take();
     if (!file) {
         guest_resource_close(resource);
         return NULL;
@@ -359,13 +376,14 @@ int guest_resource_open_flags(const GuestFdResource *resource) {
 // `final_close`, when given, closes the resource in place of its own close (guest_fd_close_with).
 static void release_file(GuestFileDescription *file, void (*final_close)(GuestFdResource)) {
     if (__atomic_sub_fetch(&file->references, 1, __ATOMIC_ACQ_REL)) return;
-    kernel_file_locks_release(file);
+    if (__atomic_load_n(&file->tracked, __ATOMIC_ACQUIRE) & GUEST_FILE_HAS_LOCK)
+        kernel_file_locks_release(file);
     kernel_lease_release(file);
     if (file->on_destroy) file->on_destroy(file);
     if (final_close) final_close(file->resource);
     else guest_resource_close(file->resource);
     kernel_mutex_destroy(&file->position);
-    free(file);
+    guest_file_spare_give(file);
 }
 
 void guest_file_release(GuestFileDescription *file) { release_file(file, NULL); }

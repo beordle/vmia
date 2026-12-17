@@ -1881,6 +1881,7 @@ static int flock_file(KernelFiles *files, KernelProcess *process, GuestFileDescr
     if (result == -LINUX_ENOSYS) {
         int64_t start = 0, end = INT64_MAX;
         result = kernel_file_lock(lock_file_id(resource), file, 1, mode, &type, &start, &end, files->block);
+        if (!result) guest_file_mark_locked(file);
     }
     return result;
 }
@@ -1950,6 +1951,7 @@ static int lock_in_core(KernelFiles *files, KernelProcess *process, const GuestF
         if (result != -LINUX_ENOSYS) return result;
     }
     result = kernel_file_lock(lock_file_id(resource), ofd ? file : NULL, 0, mode, &type, &start, &end, files->block);
+    if (!result && ofd && mode != KERNEL_LOCK_TEST) guest_file_mark_locked((GuestFileDescription *)file);
     if (!result && mode == KERNEL_LOCK_TEST) {
         // Every lock core/ records is an open file description's: Linux reports pid -1.
         KernelLockRecord conflict = {.start = start, .end = end, .pid = -1, .write = type == LINUX_F_WRLCK};

@@ -1005,6 +1005,7 @@ static void epoll_watch_unlink(KernelEpoll *ep, EpollWatch *w) {
 }
 
 static void epoll_watch_insert(KernelEpoll *ep, EpollWatch *w) {
+    guest_file_mark_epoll_watched((GuestFileDescription *)w->file);
     w->prev = NULL;
     w->next = ep->watches;
     if (ep->watches) ep->watches->prev = w;
@@ -1304,6 +1305,7 @@ void kernel_epoll_registry_init(KernelEpollRegistry *reg, GuestFdTable *files,
 }
 
 void kernel_epoll_on_file_destroy(KernelEpollRegistry *reg, const GuestFileDescription *file) {
+    if (!guest_file_epoll_watched(file)) return;
     destroy_lock(reg);
     for (KernelEpoll *ep = reg->epolls; ep; ep = ep->next) {
         if (!ep->watch_count || !ep->file_buckets) continue;

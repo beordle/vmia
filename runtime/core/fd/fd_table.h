@@ -543,6 +543,9 @@ int guest_fd_change_guard(GuestFdTable *table, int fd,
                           int has_fdflags, int *fdflags);
 int guest_file_nosigpipe(const GuestFileDescription *file);
 void guest_file_set_nosigpipe(GuestFileDescription *file, int enabled);
+void guest_file_mark_epoll_watched(GuestFileDescription *file);
+int guest_file_epoll_watched(const GuestFileDescription *file);
+void guest_file_mark_locked(GuestFileDescription *file);
 int guest_fd_add_guarded(GuestFdTable *table, GuestFdResource resource, uint64_t guard, unsigned guard_flags);
 int guest_fd_replace(GuestFdTable *table, int fd, GuestFdResource resource);
 int guest_fd_dup(GuestFdTable *table, int fd, int first, unsigned flags);
