@@ -1224,6 +1224,43 @@ static int check_chain_size(IrBlock *blocks, const IrBlock *const *list, IrInter
         for (size_t fi = 0; fi < sizeof fuels / sizeof fuels[0]; ++fi)
             if (check_fixed(list, 2, s, interp, fuels[fi])) return 1;
     }
+    // Aggressive AOT v3: Loop calling an inlined short leaf helper (CALL -> leaf RET -> latch -> OP_LOOP)
+    // + cross-block deferred IR_I64 dead-write elimination (offset 40 overwritten by callee before read).
+    {
+        IrBlock *b0 = &blocks[0], *b1 = &blocks[1], *b2 = &blocks[2];
+        // b0 (0x6000): write return address to state[32], dead-write state[40], CALL b1 (0x6040), ret_pc=0x6080
+        ir_block_reset(b0, 0x6000);
+        ir_begin_insn(b0, 0x6000);
+        ir_put(b0, 32, ir_const(b0, IR_I64, 0x6080));
+        ir_put(b0, 40, ir_bin(b0, IR_ADD, ir_get(b0, IR_I64, 8), ir_const(b0, IR_I64, 99)));
+        ir_put(b0, 48, ir_bin(b0, IR_ADD, ir_get(b0, IR_I64, 8), ir_const(b0, IR_I64, 1)));
+        ir_term_jump(b0, 0x6040);
+        b0->term.hint = IR_HINT_CALL;
+        b0->term.pc_false = 0x6080;
+
+        // b1 (0x6040): leaf helper — overwrites dead state[40], reads state[48], updates acc[16], RET via state[32]
+        ir_block_reset(b1, 0x6040);
+        ir_begin_insn(b1, 0x6040);
+        ir_put(b1, 40, ir_const(b1, IR_I64, 0xdead));
+        ir_put(b1, 16, ir_bin(b1, IR_ADD, ir_get(b1, IR_I64, 16), ir_get(b1, IR_I64, 48)));
+        ir_term_jump_ind(b1, ir_get(b1, IR_I64, 32), IR_HINT_RETURN);
+
+        // b2 (0x6080): caller continuation + loop latch back to 0x6000
+        ir_block_reset(b2, 0x6080);
+        ir_begin_insn(b2, 0x6080);
+        IrValue ncnt = ir_bin(b2, IR_SUB, ir_get(b2, IR_I64, 8), ir_const(b2, IR_I64, 1));
+        ir_put(b2, 8, ncnt);
+        IrValue more = ir_cmp(b2, IR_NE, ncnt, ir_const(b2, IR_I64, 0));
+        ir_term_branch(b2, more, 0x6000, 0x60c0);
+
+        unsigned char s[STATE] = {0};
+        uint64_t icnt = 6, iacc = 10;
+        memcpy(s + 8, &icnt, 8);
+        memcpy(s + 16, &iacc, 8);
+        const int fuels[] = {1, 2, 3, 4, 7, 30};
+        for (size_t fi = 0; fi < sizeof fuels / sizeof fuels[0]; ++fi)
+            if (check_fixed(list, 3, s, interp, fuels[fi])) return 1;
+    }
     return 0;
 }
 
