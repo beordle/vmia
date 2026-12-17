@@ -1892,9 +1892,16 @@ static VkResult vkQueueSubmit_impl(VmiaQueue *q, uint32_t count, const void *sub
                     if (!p) return VK_ERROR_DEVICE_LOST;
                     vk_memcpy(p + 0, &op->src_id, 4);
                     vk_memcpy(p + 4, &op->dst_id, 4);
-                    vk_memcpy(p + 8, &op->gx, 4); // width
-                    vk_memcpy(p + 12, &op->gy, 4); // height
-                    mark_img_gpu_dirty(q->dev, op->dst_id);
+                    vk_memcpy(p + 8, &op->gx, 4); // width (or query first|cnt)
+                    vk_memcpy(p + 12, &op->gy, 4); // height (or query off|stride|flags)
+                    if (op->src_id == 0xFFFFFFFDu) {
+                        uint32_t qcnt = (op->gx >> 16) & 0xFFFFu;
+                        uint32_t qoff = op->gy & 0xFFFFu;
+                        uint32_t qstr = (op->gy >> 16) & 0xFFu;
+                        mark_buf_gpu_dirty(q->dev, op->dst_id, qoff, (uint64_t)(qcnt ? qcnt : 1u) * (qstr ? qstr : 8u));
+                    } else {
+                        mark_img_gpu_dirty(q->dev, op->dst_id);
+                    }
                 } else if (op->kind == 13) {
                     unsigned char *p = transport_begin(t, VK_OP_COPY_IMAGE_TO_BUFFER, 32);
                     if (!p) return VK_ERROR_DEVICE_LOST;
@@ -2036,7 +2043,11 @@ static VkResult vkWaitSemaphores_impl(VmiaDevice *d, const void *wi, uint64_t to
     return vkWaitIdle_impl(d);
 }
 static VkResult vkGetSemaphoreCounterValue_impl(VmiaDevice *d, VkHandle64 sem, uint64_t *val) {
-    (void)d; (void)sem;
+    (void)sem;
+    if (d) {
+        VkResult sr = sync_gpu_dirty_buffers(d, NULL);
+        if (sr != VK_SUCCESS) return sr;
+    }
     if (val) *val = 0xffffffffull;
     return VK_SUCCESS;
 }
@@ -3389,7 +3400,39 @@ static void vkCmdClearDepthStencilImage_impl(VmiaCmdBuf *cb, VkHandle64 img_h, u
     }
 }
 static void vkCmdClearAttachments_impl(VmiaCmdBuf *cb, uint32_t acnt, const void *atts, uint32_t rcnt, const void *rects) {
-    (void)cb; (void)acnt; (void)atts; (void)rcnt; (void)rects;
+    if (!cb || !acnt || !atts || !rcnt || !rects) return;
+    // VkClearAttachment (24B): aspectMask(0), colorAttachment(4), clearValue(8..23)
+    // VkClearRect (24B): rect{x(0), y(4), w(8), h(12)}, baseArrayLayer(16), layerCount(20)
+    const unsigned char *a = atts;
+    const unsigned char *r = rects;
+    for (uint32_t i = 0; i < acnt; ++i) {
+        uint32_t aspect = 0, catt = 0;
+        int32_t cv[4] = {0, 0, 0, 0};
+        vk_memcpy(&aspect, a + i * 24u + 0u, 4);
+        vk_memcpy(&catt, a + i * 24u + 4u, 4);
+        vk_memcpy(cv, a + i * 24u + 8u, 16);
+        for (uint32_t j = 0; j < rcnt; ++j) {
+            int32_t rx = 0, ry = 0;
+            uint32_t rw = 0, rh = 0, base_l = 0, lcnt = 1;
+            vk_memcpy(&rx, r + j * 24u + 0u, 4);
+            vk_memcpy(&ry, r + j * 24u + 4u, 4);
+            vk_memcpy(&rw, r + j * 24u + 8u, 4);
+            vk_memcpy(&rh, r + j * 24u + 12u, 4);
+            vk_memcpy(&base_l, r + j * 24u + 16u, 4);
+            vk_memcpy(&lcnt, r + j * 24u + 20u, 4);
+            if (!rw || !rh) continue;
+            VmiaRecordedOp *op = cb_push_op(cb);
+            if (!op) return;
+            op->kind = 11;
+            op->src_id = 0xFFFFFFFEu; // sentinel: in-pass vkCmdClearAttachments
+            op->dst_id = (aspect & 0xFFu) | ((catt & 0xFFu) << 8);
+            op->blit_rect[0] = cv[0]; op->blit_rect[1] = cv[1];
+            op->blit_rect[2] = cv[2]; op->blit_rect[3] = cv[3];
+            op->blit_rect[4] = rx; op->blit_rect[5] = ry;
+            op->blit_rect[6] = (int32_t)rw; op->blit_rect[7] = (int32_t)rh;
+            op->gx = (base_l & 0xFFFFu) | ((lcnt & 0xFFFFu) << 16);
+        }
+    }
 }
 static void vkCmdUpdateBuffer_impl(VmiaCmdBuf *cb, VkHandle64 dst_h, VkDeviceSize off, VkDeviceSize sz, const void *data) {
     VmiaBuffer *dst = h64_to_ptr(dst_h);
@@ -3436,18 +3479,94 @@ static void vkCmdNextSubpass2_impl(VmiaCmdBuf *cb, const void *sb, const void *s
 
 // ---- Vulkan 1.0/1.1 core queries, indirect draw/dispatch, events, misc & advertised EXT procs ----
 
-static void vkCmdBeginQuery_impl(VmiaCmdBuf *cb, VkHandle64 qp, uint32_t q, uint32_t flags) { (void)cb; (void)qp; (void)q; (void)flags; }
-static void vkCmdEndQuery_impl(VmiaCmdBuf *cb, VkHandle64 qp, uint32_t q) { (void)cb; (void)qp; (void)q; }
-static void vkCmdBeginQueryIndexedEXT_impl(VmiaCmdBuf *cb, VkHandle64 qp, uint32_t q, uint32_t flags, uint32_t idx) { (void)cb; (void)qp; (void)q; (void)flags; (void)idx; }
-static void vkCmdEndQueryIndexedEXT_impl(VmiaCmdBuf *cb, VkHandle64 qp, uint32_t q, uint32_t idx) { (void)cb; (void)qp; (void)q; (void)idx; }
+static inline uint32_t vk_query_slot(VkHandle64 qp, uint32_t q) {
+    return (uint32_t)((((qp & 0x1Fu) * 32u) + (q & 0x1Fu)) & 1023u);
+}
+static void vkCmdBeginQuery_impl(VmiaCmdBuf *cb, VkHandle64 qp, uint32_t q, uint32_t flags) {
+    (void)flags;
+    if (!cb) return;
+    VmiaRecordedOp *op = cb_push_op(cb);
+    if (!op) return;
+    op->kind = 10; // VK_OP_SET_STENCIL_REF sentinel: bit 31 = beginOcclusionQuery(slot)
+    op->gx = 0x80000000u | vk_query_slot(qp, q);
+}
+static void vkCmdEndQuery_impl(VmiaCmdBuf *cb, VkHandle64 qp, uint32_t q) {
+    (void)qp; (void)q;
+    if (!cb) return;
+    VmiaRecordedOp *op = cb_push_op(cb);
+    if (!op) return;
+    op->kind = 10; // VK_OP_SET_STENCIL_REF sentinel: bit 30 = endOcclusionQuery
+    op->gx = 0x40000000u;
+}
+static void vkCmdBeginQueryIndexedEXT_impl(VmiaCmdBuf *cb, VkHandle64 qp, uint32_t q, uint32_t flags, uint32_t idx) {
+    (void)idx;
+    vkCmdBeginQuery_impl(cb, qp, q, flags);
+}
+static void vkCmdEndQueryIndexedEXT_impl(VmiaCmdBuf *cb, VkHandle64 qp, uint32_t q, uint32_t idx) {
+    (void)idx;
+    vkCmdEndQuery_impl(cb, qp, q);
+}
 static void vkCmdResetQueryPool_impl(VmiaCmdBuf *cb, VkHandle64 qp, uint32_t first, uint32_t cnt) { (void)cb; (void)qp; (void)first; (void)cnt; }
 static void vkCmdWriteTimestamp_impl(VmiaCmdBuf *cb, uint32_t stage, VkHandle64 qp, uint32_t q) { (void)cb; (void)stage; (void)qp; (void)q; }
-static void vkCmdCopyQueryPoolResults_impl(VmiaCmdBuf *cb, VkHandle64 qp, uint32_t first, uint32_t cnt, VkHandle64 dst, VkDeviceSize off, VkDeviceSize stride, uint32_t flags) {
-    (void)cb; (void)qp; (void)first; (void)cnt; (void)dst; (void)off; (void)stride; (void)flags;
+static void vkCmdCopyQueryPoolResults_impl(VmiaCmdBuf *cb, VkHandle64 qp, uint32_t first, uint32_t cnt, VkHandle64 dst_h, VkDeviceSize off, VkDeviceSize stride, uint32_t flags) {
+    VmiaBuffer *dst = h64_to_ptr(dst_h);
+    if (!cb || !dst || !cnt) return;
+    VmiaRecordedOp *op = cb_push_op(cb);
+    if (!op) return;
+    uint32_t slot = vk_query_slot(qp, first);
+    op->kind = 12; // VK_OP_RESOLVE_IMAGE sentinel 0xFFFFFFFD: resolveQuerySet -> dst buffer
+    op->src_id = 0xFFFFFFFDu;
+    op->dst_id = dst->id;
+    op->gx = (slot & 0xFFFFu) | ((cnt & 0xFFFFu) << 16);
+    op->gy = ((uint32_t)off & 0xFFFFu) | (((uint32_t)stride & 0xFFu) << 16) | ((flags & 0xFFu) << 24);
 }
 static VkResult vkGetQueryPoolResults_impl(VmiaDevice *d, VkHandle64 qp, uint32_t first, uint32_t cnt, size_t data_sz, void *data, VkDeviceSize stride, uint32_t flags) {
-    (void)d; (void)qp; (void)first; (void)cnt; (void)stride; (void)flags;
-    if (data && data_sz) vk_memset(data, 0, data_sz);
+    if (!d || !d->inst || !data || !data_sz || !cnt) return VK_SUCCESS;
+    vk_memset(data, 0, data_sz);
+    uint32_t slot = vk_query_slot(qp, first);
+    uint32_t str = stride ? (uint32_t)stride : ((flags & 1u) ? 8u : 4u);
+    uint32_t total = cnt * str;
+    if (total > data_sz) total = (uint32_t)data_sz;
+    if (total > 256u) total = 256u;
+    // Reuse a dedicated scratch buffer id (0x7FFFFF01) to resolve & read back occlusion queries.
+    static uint32_t s_qbuf_inited = 0;
+    uint32_t qbuf = 0x7FFFFF01u;
+    VkTransport *t = &d->inst->transport;
+    if (!s_qbuf_inited) {
+        unsigned char *cp = transport_begin(t, VK_OP_CREATE_BUFFER, 16);
+        if (cp) {
+            uint32_t usage = 0x1Fu; uint64_t sz = 256u;
+            vk_memcpy(cp + 0, &qbuf, 4);
+            vk_memcpy(cp + 4, &usage, 4);
+            vk_memcpy(cp + 8, &sz, 8);
+            transport_submit(t, 0);
+            s_qbuf_inited = 1;
+        }
+    }
+    unsigned char *rp = transport_begin(t, VK_OP_RESOLVE_IMAGE, 16);
+    if (rp) {
+        uint32_t sentinel = 0xFFFFFFFDu;
+        uint32_t gx = (slot & 0xFFFFu) | ((cnt & 0xFFFFu) << 16);
+        uint32_t gy = ((str & 0xFFu) << 16) | ((flags & 0xFFu) << 24);
+        vk_memcpy(rp + 0, &sentinel, 4);
+        vk_memcpy(rp + 4, &qbuf, 4);
+        vk_memcpy(rp + 8, &gx, 4);
+        vk_memcpy(rp + 12, &gy, 4);
+        transport_submit(t, 0);
+    }
+    unsigned char *rd = transport_begin(t, VK_OP_READ_BUFFER, 16);
+    if (rd) {
+        uint64_t zero = 0;
+        vk_memcpy(rd + 0, &qbuf, 4);
+        vk_memcpy(rd + 4, &total, 4);
+        vk_memcpy(rd + 8, &zero, 8);
+        if (transport_submit(t, 1) == 0 && t->reply_map) {
+            uint32_t got = 0;
+            vk_memcpy(&got, t->reply_map, 4);
+            if (got > total) got = total;
+            if (got) vk_memcpy(data, (const unsigned char *)t->reply_map + 4, got);
+        }
+    }
     return VK_SUCCESS;
 }
 static void vkResetQueryPool_impl(VmiaDevice *d, VkHandle64 qp, uint32_t first, uint32_t cnt) { (void)d; (void)qp; (void)first; (void)cnt; }
@@ -3487,7 +3606,20 @@ static void vkCmdDrawIndexedIndirect_impl(VmiaCmdBuf *cb, VkHandle64 buf_h, VkDe
     op->push_len = cb->push_len;
     if (cb->push_len) vk_memcpy(op->push, cb->push, cb->push_len);
 }
-static void vkCmdDispatchIndirect_impl(VmiaCmdBuf *cb, VkHandle64 buf, VkDeviceSize off) { (void)cb; (void)buf; (void)off; }
+static void vkCmdDispatchIndirect_impl(VmiaCmdBuf *cb, VkHandle64 buf_h, VkDeviceSize off) {
+    VmiaBuffer *buf = h64_to_ptr(buf_h);
+    if (!cb || !cb->bound_pipe || !buf) return;
+    VmiaRecordedOp *op = cb_push_op(cb);
+    if (!op) return;
+    op->kind = 1; // VK_OP_DISPATCH with gx=0xFFFFFFFF sentinel -> dispatchWorkgroupsIndirect
+    op->pipe_id = cb->bound_pipe->id;
+    op->gx = 0xFFFFFFFFu;
+    op->gy = buf->id;
+    op->gz = (uint32_t)off;
+    cb_collect_bindings(cb, op);
+    op->push_len = cb->push_len;
+    if (cb->push_len) vk_memcpy(op->push, cb->push, cb->push_len);
+}
 static void vkCmdDispatchBase_impl(VmiaCmdBuf *cb, uint32_t bx, uint32_t by, uint32_t bz, uint32_t gx, uint32_t gy, uint32_t gz) {
     (void)bx; (void)by; (void)bz;
     vkCmdDispatch_impl(cb, gx, gy, gz);

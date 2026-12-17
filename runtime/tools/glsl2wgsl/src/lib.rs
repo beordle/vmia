@@ -1842,7 +1842,6 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                 matches!(
                     m.binding,
                     Some(naga::Binding::BuiltIn(naga::BuiltIn::PointSize | naga::BuiltIn::PointCoord))
-                        | Some(naga::Binding::Location { interpolation: Some(naga::Interpolation::Linear), .. })
                 )
             });
             if needs_patch {
@@ -1871,10 +1870,7 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                             sampling: None,
                             second_blend_source: false,
                         });
-                    } else if let Some(naga::Binding::Location { ref mut location, ref mut interpolation, .. }) = m.binding {
-                        if *interpolation == Some(naga::Interpolation::Linear) {
-                            *interpolation = Some(naga::Interpolation::Perspective);
-                        }
+                    } else if let Some(naga::Binding::Location { ref mut location, .. }) = m.binding {
                         if used_locs.contains(location) {
                             let mut next = 13u32;
                             while next > 0 && (seen_locs.contains(&next) || used_locs.contains(&next)) {
@@ -1912,10 +1908,7 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                     second_blend_source: false,
                 });
             }
-            if let Some(naga::Binding::Location { ref mut location, ref mut interpolation, .. }) = arg.binding {
-                if *interpolation == Some(naga::Interpolation::Linear) {
-                    *interpolation = Some(naga::Interpolation::Perspective);
-                }
+            if let Some(naga::Binding::Location { ref mut location, .. }) = arg.binding {
                 if used_arg_locs.contains(location) {
                     let mut next = 13u32;
                     while next > 0 && (seen_arg_locs.contains(&next) || used_arg_locs.contains(&next)) {
@@ -1927,29 +1920,24 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                 used_arg_locs.push(*location);
             }
         }
-        if let Some(ref mut res) = ep.function.result {
-            if let Some(naga::Binding::Location { ref mut interpolation, .. }) = res.binding {
-                if *interpolation == Some(naga::Interpolation::Linear) {
-                    *interpolation = Some(naga::Interpolation::Perspective);
-                }
-            }
-        }
     }
     // WebGPU WGSL has no @builtin(base_instance) or @builtin(base_vertex); Mesa Zink emits
     // (InstanceIndex - BaseInstance) for GLSL gl_InstanceID and (VertexIndex - BaseVertex) for
-    // gl_VertexID. Lower BaseInstance / BaseVertex entry-point arguments to constant 0.
+    // gl_VertexID. Lower BaseInstance / BaseVertex entry-point arguments to sentinel literals
+    // rewritten post-WGSL into `_vmia_draw_params.x` (firstInstance) / `.y` (baseVertex).
+    let mut has_draw_params = false;
     for ep in module.entry_points.iter_mut() {
         let mut removed: Vec<(u32, naga::Literal)> = Vec::new();
         for (idx, arg) in ep.function.arguments.iter().enumerate() {
-            if matches!(
-                arg.binding,
-                Some(naga::Binding::BuiltIn(naga::BuiltIn::BaseInstance | naga::BuiltIn::BaseVertex))
-            ) {
+            if let Some(naga::Binding::BuiltIn(bi @ (naga::BuiltIn::BaseInstance | naga::BuiltIn::BaseVertex))) = arg.binding {
+                let is_bi = matches!(bi, naga::BuiltIn::BaseInstance);
+                let magic: u32 = if is_bi { 0x564D_4941 } else { 0x564D_4942 };
                 let lit = match module.types[arg.ty].inner {
-                    TypeInner::Scalar(s) if s.kind == naga::ScalarKind::Sint => naga::Literal::I32(0),
-                    _ => naga::Literal::U32(0),
+                    TypeInner::Scalar(s) if s.kind == naga::ScalarKind::Sint => naga::Literal::I32(magic as i32),
+                    _ => naga::Literal::U32(magic),
                 };
                 removed.push((idx as u32, lit));
+                has_draw_params = true;
             }
         }
         if !removed.is_empty() {
@@ -2106,15 +2094,25 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
             }
         }
     }
-    // Topological lowering of Expression::ImageSample on Uint/Sint sampled textures to ImageLoad.
-    // Rebuilds func.expressions in-order so helper expressions always precede the ImageLoad handle
-    // (avoiding Naga's ForwardDependency validation error).
+    // Topological lowering of:
+    //  1) Expression::ImageSample on Uint/Sint sampled textures -> ImageLoad
+    //  2) Expression::ImageQuery::Size on 2DArray textures -> vec3<u32>(Size, NumLayers)
+    //     (fixes Naga 24's SPV-in TODO where OpImageQuerySizeLod on 2DArray returns vec2 instead of vec3)
+    let vec3_u32_ty = module.types.insert(
+        naga::Type {
+            name: None,
+            inner: TypeInner::Vector { size: naga::VectorSize::Tri, scalar: naga::Scalar::U32 },
+        },
+        naga::Span::UNDEFINED,
+    );
     fn lower_int_image_samples(
         func: &mut naga::Function,
         types: &naga::UniqueArena<naga::Type>,
         globals: &naga::Arena<naga::GlobalVariable>,
+        vec3_u32_ty: Handle<naga::Type>,
     ) {
         let mut targets = Vec::new();
+        let mut arr_size_targets = Vec::new();
         for (h, expr) in func.expressions.iter() {
             if let naga::Expression::ImageSample { image, .. } = expr {
                 if let naga::Expression::GlobalVariable(gv) = &func.expressions[*image] {
@@ -2129,9 +2127,17 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                         targets.push(h);
                     }
                 }
+            } else if let naga::Expression::ImageQuery { image, query: naga::ImageQuery::Size { .. } } = expr {
+                if let naga::Expression::GlobalVariable(gv) = &func.expressions[*image] {
+                    if let TypeInner::Image { dim: naga::ImageDimension::D2, arrayed: true, .. } =
+                        types[globals[*gv].ty].inner
+                    {
+                        arr_size_targets.push(h);
+                    }
+                }
             }
         }
-        if targets.is_empty() {
+        if targets.is_empty() && arr_size_targets.is_empty() {
             return;
         }
         let old_exprs = std::mem::take(&mut func.expressions);
@@ -2146,6 +2152,27 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
         };
         for (old_h, old_e_ref) in old_exprs.iter() {
             let old_e = old_e_ref.clone();
+            if arr_size_targets.contains(&old_h) {
+                if let naga::Expression::ImageQuery { image, query: naga::ImageQuery::Size { level } } = old_e {
+                    let m_img = r(&map, image);
+                    let m_lvl = ro(&map, level);
+                    let sz_h = new_exprs.append(
+                        naga::Expression::ImageQuery { image: m_img, query: naga::ImageQuery::Size { level: m_lvl } },
+                        naga::Span::UNDEFINED,
+                    );
+                    let nl_h = new_exprs.append(
+                        naga::Expression::ImageQuery { image: m_img, query: naga::ImageQuery::NumLayers },
+                        naga::Span::UNDEFINED,
+                    );
+                    let new_h = new_exprs.append(
+                        naga::Expression::Compose { ty: vec3_u32_ty, components: vec![sz_h, nl_h] },
+                        naga::Span::UNDEFINED,
+                    );
+                    extra_emits.push((new_h, naga::Range::new_from_bounds(sz_h, nl_h)));
+                    map.push(new_h);
+                    continue;
+                }
+            }
             if targets.contains(&old_h) {
                 if let naga::Expression::ImageSample { image, coordinate, array_index, .. } = old_e {
                     let m_img = r(&map, image);
@@ -2406,12 +2433,12 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
     for (_, func) in module.functions.iter_mut() {
         sanitize_non_finite_exprs(func);
         lower_vec_logical_ops(func, &module.types, &module.global_variables);
-        lower_int_image_samples(func, &module.types, &module.global_variables);
+        lower_int_image_samples(func, &module.types, &module.global_variables, vec3_u32_ty);
     }
     for ep in module.entry_points.iter_mut() {
         sanitize_non_finite_exprs(&mut ep.function);
         lower_vec_logical_ops(&mut ep.function, &module.types, &module.global_variables);
-        lower_int_image_samples(&mut ep.function, &module.types, &module.global_variables);
+        lower_int_image_samples(&mut ep.function, &module.types, &module.global_variables, vec3_u32_ty);
     }
     // Deduplicate Statement::Emit ranges so Naga's validator never fails with
     // ExpressionAlreadyInScope when SPIR-V CFG merges or our IR passes leave an
@@ -2562,6 +2589,29 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
     }
     if let Some(comp) = gather_comp {
         wgsl_out = wgsl_out.replace("textureSample(", &format!("textureGather({}i, ", comp));
+    }
+    if has_draw_params {
+        let decl = "@group(0) @binding(253) var<uniform> _vmia_draw_params: vec4<u32>;\n";
+        if wgsl_out.starts_with("diagnostic(") {
+            if let Some(nl) = wgsl_out.find('\n') {
+                wgsl_out.insert_str(nl + 1, decl);
+            } else {
+                wgsl_out.push_str(decl);
+            }
+        } else {
+            wgsl_out.insert_str(0, decl);
+        }
+        wgsl_out = wgsl_out
+            .replace("1447905601u", "_vmia_draw_params.x")
+            .replace("1447905601i", "bitcast<i32>(_vmia_draw_params.x)")
+            .replace("1447905602u", "_vmia_draw_params.y")
+            .replace("1447905602i", "bitcast<i32>(_vmia_draw_params.y)");
+        bindings.push(SpvBindingInfo {
+            group: 0,
+            binding: 253,
+            kind: "uniform".to_string(),
+            name: "_vmia_draw_params".to_string(),
+        });
     }
     if has_clip_distance {
         wgsl_out = format!("/*_vmia_clip*/\n{}", wgsl_out);
