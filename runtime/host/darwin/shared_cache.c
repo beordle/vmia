@@ -1,5 +1,6 @@
 #include "shared_cache.h"
 #include "abi/darwin/cache.h"
+#include "core/mm/mm.h"
 #include "darwin_guest.h"
 #include "darwin_vm.h"
 #include "window_memory.h"
@@ -447,18 +448,11 @@ int darwin_shared_cache_map(GuestMemory *memory, const CacheFile *files, size_t 
     unsigned char *mapping = MAP_FAILED;
     uint64_t guest_base = 0;
     uint64_t first = 0, span = 0;
-    GuestRegion *regions = NULL;
     DarwinGuestSpace *window_space = memory->window ? (DarwinGuestSpace *)memory : NULL;
     if (!error) {
         first = segments[0].mapping.address;
         const CacheMapping *last = &segments[count - 1].mapping;
         span = last->address - first + last->size;
-        size_t max_count = SIZE_MAX / sizeof(GuestRegion);
-        if (memory->region_count > max_count - count * 2) error = -LINUX_ENOMEM;
-        else {
-            regions = malloc((memory->region_count + count * 2) * sizeof(*regions));
-            if (!regions) error = -LINUX_ENOMEM;
-        }
     }
     if (!error) {
         if (window_space) {
@@ -489,44 +483,23 @@ int darwin_shared_cache_map(GuestMemory *memory, const CacheFile *files, size_t 
             }
         }
     }
+    if (!error) {
+        uint64_t next = first;
+        for (size_t i = 0; i < count && !error; ++i) {
+            const CacheMapping *map = &segments[i].mapping;
+            if (map->address > next)
+                error = mm_record_map(memory, guest_base + next - first, map->address - next, 0);
+            if (!error)
+                error = mm_record_map(memory, guest_base + map->address - first, map->size,
+                                      guest_permissions(map->init_prot));
+            next = map->address + map->size;
+        }
+        if (error) (void)mm_record_unmap(memory, guest_base, span);
+    }
     if (error) {
         if (window_space && guest_base) darwin_space_unmap(window_space, (void *)(uintptr_t)guest_base, span);
         else if (mapping != MAP_FAILED) munmap(mapping, span);
-        free(regions);
     } else {
-        size_t used = memory->region_count;
-        if (used) guest_regions_copy(memory, regions);
-        uint64_t next = first;
-        for (size_t i = 0; i < count; ++i) {
-            const CacheMapping *map = &segments[i].mapping;
-            if (map->address > next)
-                regions[used++] = (GuestRegion){.start = {guest_base + next - first},
-                                               .size = map->address - next};
-            regions[used++] = (GuestRegion){.start = {guest_base + map->address - first},
-                                           .size = map->size, .permissions = guest_permissions(map->init_prot)};
-            next = map->address + map->size;
-        }
-        guest_regions_dispose(memory);
-        memory->regions = regions;
-        memory->region_count = used;
-        // Keep flat region table strictly sorted so O(log N) binary search stays active.
-        for (size_t i = 1; i < used; ++i) {
-            GuestRegion key = regions[i];
-            size_t j = i;
-            while (j > 0 && regions[j - 1].start.value > key.start.value) {
-                regions[j] = regions[j - 1];
-                --j;
-            }
-            regions[j] = key;
-        }
-        int ordered = 1;
-        for (size_t i = 0; i < used; ++i) {
-            if (!regions[i].size || (i && regions[i - 1].start.value + regions[i - 1].size > regions[i].start.value)) {
-                ordered = 0;
-                break;
-            }
-        }
-        memory->regions_indexed = ordered;
         KernelProcess *proc = darwin_guest_process();
         if (proc) proc->darwin.cache_backing_count = 0;
         for (size_t i = 0; i < count; ++i) {
