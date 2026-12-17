@@ -371,6 +371,7 @@ typedef struct {
     float viewport[6];
     int32_t scissor[4];
     int32_t blit_rect[8]; // sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1
+    uint32_t img_dst_x, img_dst_y, img_dst_z, img_mip;
 } VmiaRecordedOp;
 
 typedef struct {
@@ -1838,13 +1839,17 @@ static VkResult vkQueueSubmit_impl(VmiaQueue *q, uint32_t count, const void *sub
                     if (pbytes) vk_memcpy(p + 40 + vbytes + bbytes, &push_wb, pbytes);
                 } else if (op->kind == 7) {
                     if (op->src_off == 0) {
-                        unsigned char *p = transport_begin(t, VK_OP_COPY_BUFFER_TO_IMAGE, 20);
+                        unsigned char *p = transport_begin(t, VK_OP_COPY_BUFFER_TO_IMAGE, 36);
                         if (!p) return VK_ERROR_DEVICE_LOST;
                         vk_memcpy(p + 0, &op->src_id, 4);
                         vk_memcpy(p + 4, &op->dst_id, 4);
                         vk_memcpy(p + 8, &op->gx, 4);
                         vk_memcpy(p + 12, &op->gy, 4);
                         vk_memcpy(p + 16, &op->gz, 4);
+                        vk_memcpy(p + 20, &op->img_dst_x, 4);
+                        vk_memcpy(p + 24, &op->img_dst_y, 4);
+                        vk_memcpy(p + 28, &op->img_dst_z, 4);
+                        vk_memcpy(p + 32, &op->img_mip, 4);
                     } else {
                         uint64_t total = (uint64_t)op->gz * (uint64_t)op->gy;
                         if (total > 0) {
@@ -1863,13 +1868,17 @@ static VkResult vkQueueSubmit_impl(VmiaQueue *q, uint32_t count, const void *sub
                             vk_memcpy(p + 8, &op->src_off, 8);
                             vk_memcpy(p + 16, &zero, 8);
                             vk_memcpy(p + 24, &total, 8);
-                            p = transport_begin(t, VK_OP_COPY_BUFFER_TO_IMAGE, 20);
+                            p = transport_begin(t, VK_OP_COPY_BUFFER_TO_IMAGE, 36);
                             if (!p) return VK_ERROR_DEVICE_LOST;
                             vk_memcpy(p + 0, &tmp_id, 4);
                             vk_memcpy(p + 4, &op->dst_id, 4);
                             vk_memcpy(p + 8, &op->gx, 4);
                             vk_memcpy(p + 12, &op->gy, 4);
                             vk_memcpy(p + 16, &op->gz, 4);
+                            vk_memcpy(p + 20, &op->img_dst_x, 4);
+                            vk_memcpy(p + 24, &op->img_dst_y, 4);
+                            vk_memcpy(p + 28, &op->img_dst_z, 4);
+                            vk_memcpy(p + 32, &op->img_mip, 4);
                             p = transport_begin(t, VK_OP_DESTROY_BUFFER, 4);
                             if (p) vk_memcpy(p, &tmp_id, 4);
                         }
@@ -3104,29 +3113,47 @@ static void vkCmdCopyBufferToImage_impl(VmiaCmdBuf *cb, VkHandle64 src_h, VkHand
     VmiaImage *dst = h64_to_ptr(dst_h);
     if (!cb || !src || !dst) return;
     uint32_t bpp = vk_format_bpp(dst->format);
-    uint32_t w = dst->width, h = dst->height, bpr = dst->width * bpp;
-    uint64_t buf_off = 0;
-    if (cnt >= 1 && reg) {
-        // VkBufferImageCopy (56 bytes): bufferOffset(0,u64), bufferRowLength(8,u32), imageExtent.w(44,u32), h(48,u32)
-        const unsigned char *r = reg;
-        uint32_t row_len = 0, ew = 0, eh = 0;
-        vk_memcpy(&buf_off, r + 0, 8);
-        vk_memcpy(&row_len, r + 8, 4);
-        vk_memcpy(&ew, r + 44, 4);
-        vk_memcpy(&eh, r + 48, 4);
-        if (ew) w = ew;
-        if (eh) h = eh;
-        bpr = (row_len ? row_len : w) * bpp;
+    uint32_t nreg = (cnt >= 1 && reg) ? cnt : 1u;
+    for (uint32_t i = 0; i < nreg; ++i) {
+        uint32_t w = dst->width, h = dst->height, bpr = dst->width * bpp;
+        uint32_t dst_x = 0, dst_y = 0, dst_z = 0, mip = 0;
+        uint64_t buf_off = 0;
+        if (cnt >= 1 && reg) {
+            // VkBufferImageCopy (56 bytes): bufferOffset(0,u64), bufferRowLength(8,u32),
+            // mipLevel(20,u32), baseArrayLayer(24,u32), imageOffset(32,3*i32), imageExtent(44,3*u32)
+            const unsigned char *r = (const unsigned char *)reg + (size_t)i * 56u;
+            uint32_t row_len = 0, base_layer = 0, ew = 0, eh = 0;
+            int32_t ox = 0, oy = 0, oz = 0;
+            vk_memcpy(&buf_off, r + 0, 8);
+            vk_memcpy(&row_len, r + 8, 4);
+            vk_memcpy(&mip, r + 20, 4);
+            vk_memcpy(&base_layer, r + 24, 4);
+            vk_memcpy(&ox, r + 32, 4);
+            vk_memcpy(&oy, r + 36, 4);
+            vk_memcpy(&oz, r + 40, 4);
+            vk_memcpy(&ew, r + 44, 4);
+            vk_memcpy(&eh, r + 48, 4);
+            if (ew) w = ew;
+            if (eh) h = eh;
+            bpr = (row_len ? row_len : w) * bpp;
+            dst_x = ox > 0 ? (uint32_t)ox : 0u;
+            dst_y = oy > 0 ? (uint32_t)oy : 0u;
+            dst_z = base_layer ? base_layer : (oz > 0 ? (uint32_t)oz : 0u);
+        }
+        VmiaRecordedOp *op = cb_push_op(cb);
+        if (!op) return;
+        op->kind = 7;
+        op->src_id = src->id;
+        op->dst_id = dst->id;
+        op->src_off = buf_off;
+        op->gx = w;
+        op->gy = h;
+        op->gz = bpr;
+        op->img_dst_x = dst_x;
+        op->img_dst_y = dst_y;
+        op->img_dst_z = dst_z;
+        op->img_mip = mip;
     }
-    VmiaRecordedOp *op = cb_push_op(cb);
-    if (!op) return;
-    op->kind = 7;
-    op->src_id = src->id;
-    op->dst_id = dst->id;
-    op->src_off = buf_off;
-    op->gx = w;
-    op->gy = h;
-    op->gz = bpr;
 }
 
 static void vkCmdCopyImage_impl(VmiaCmdBuf *cb, VkHandle64 src_h, uint32_t src_layout, VkHandle64 dst_h, uint32_t dst_layout,

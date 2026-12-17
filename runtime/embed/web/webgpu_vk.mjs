@@ -835,7 +835,7 @@ export class WebGPUVk {
     this.#samplers.delete(id);
   }
 
-  copyBufferToImage(bufId, imgId, width, height, bytesPerRow) {
+  copyBufferToImage(bufId, imgId, width, height, bytesPerRow, dstX = 0, dstY = 0, dstZ = 0, mipLevel = 0) {
     const buf = this.#buffers.get(bufId);
     const img = this.#images.get(imgId);
     if (!buf || !img) return -22;
@@ -846,9 +846,11 @@ export class WebGPUVk {
     const bpp = webgpuFormatBytesPerPixel(img.format);
     const bpr = Math.max(bytesPerRow || 0, width * bpp);
     const extent = is1D ? [width] : [width, h];
+    const mip = Math.min(mipLevel >>> 0, Math.max(0, (img.mipLevelCount || 1) - 1));
+    const origin = is1D ? [dstX >>> 0] : [dstX >>> 0, dstY >>> 0, dstZ >>> 0];
     if (buf.shadow && bpr * h <= buf.shadow.byteLength && typeof this.#device.queue.writeTexture === 'function') {
       this.#device.queue.writeTexture(
-        {texture: img.texture},
+        {texture: img.texture, mipLevel: mip, origin},
         buf.shadow.subarray(0, bpr * h),
         is1D ? {bytesPerRow: bpr} : {bytesPerRow: bpr, rowsPerImage: h},
         extent,
@@ -858,7 +860,7 @@ export class WebGPUVk {
     const enc = this.#device.createCommandEncoder();
     enc.copyBufferToTexture(
       {buffer: buf.gpu, bytesPerRow: Math.ceil(bpr / 256) * 256},
-      {texture: img.texture},
+      {texture: img.texture, mipLevel: mip, origin},
       extent,
     );
     this.#device.queue.submit([enc.finish()]);
@@ -1982,7 +1984,8 @@ export class WebGPUVk {
       vk_destroy_image: id => this.destroyImage(id >>> 0),
       vk_create_sampler: (id, mag, min, au, av) => this.createSampler(id >>> 0, mag >>> 0, min >>> 0, au >>> 0, av >>> 0),
       vk_destroy_sampler: id => this.destroySampler(id >>> 0),
-      vk_copy_buffer_to_image: (bid, iid, w, h, bpr) => this.copyBufferToImage(bid >>> 0, iid >>> 0, w >>> 0, h >>> 0, bpr >>> 0),
+      vk_copy_buffer_to_image: (bid, iid, w, h, bpr, dx, dy, dz, mip) =>
+        this.copyBufferToImage(bid >>> 0, iid >>> 0, w >>> 0, h >>> 0, bpr >>> 0, dx >>> 0, dy >>> 0, dz >>> 0, mip >>> 0),
       vk_copy_image_to_buffer: (iid, bid, x, y, w, h, bpr, off) =>
         this.copyImageToBuffer(iid >>> 0, bid >>> 0, x >>> 0, y >>> 0, w >>> 0, h >>> 0, bpr >>> 0, off >>> 0, wake),
       vk_create_graphics_pipeline: descPtr => {

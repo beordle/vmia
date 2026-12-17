@@ -26,7 +26,7 @@ VK_IMPORT(vk_create_image) int js_vk_create_image(uint32_t img_id, uint32_t w, u
 VK_IMPORT(vk_destroy_image) void js_vk_destroy_image(uint32_t img_id);
 VK_IMPORT(vk_create_sampler) int js_vk_create_sampler(uint32_t samp_id, uint32_t mag, uint32_t min, uint32_t au, uint32_t av);
 VK_IMPORT(vk_destroy_sampler) void js_vk_destroy_sampler(uint32_t samp_id);
-VK_IMPORT(vk_copy_buffer_to_image) int js_vk_copy_buffer_to_image(uint32_t buf_id, uint32_t img_id, uint32_t w, uint32_t h, uint32_t bpr);
+VK_IMPORT(vk_copy_buffer_to_image) int js_vk_copy_buffer_to_image(uint32_t buf_id, uint32_t img_id, uint32_t w, uint32_t h, uint32_t bpr, uint32_t dst_x, uint32_t dst_y, uint32_t dst_z, uint32_t mip);
 VK_IMPORT(vk_create_graphics_pipeline) int js_vk_create_graphics_pipeline(const VkWireGraphicsPipelineDesc *desc);
 VK_IMPORT(vk_begin_render_pass) int js_vk_begin_render_pass(const VkWireRenderPassBegin *rp);
 VK_IMPORT(vk_end_render_pass) void js_vk_end_render_pass(void);
@@ -143,9 +143,10 @@ static int w_create_sampler(void *ctx, uint32_t id, uint32_t mag, uint32_t min, 
     return js_vk_create_sampler(id, mag, min, au, av);
 }
 static void w_destroy_sampler(void *ctx, uint32_t id) { (void)ctx; js_vk_destroy_sampler(id); }
-static int w_copy_buffer_to_image(void *ctx, uint32_t bid, uint32_t iid, uint32_t w, uint32_t h, uint32_t bpr) {
+static int w_copy_buffer_to_image(void *ctx, uint32_t bid, uint32_t iid, uint32_t w, uint32_t h, uint32_t bpr,
+                                  uint32_t dst_x, uint32_t dst_y, uint32_t dst_z, uint32_t mip) {
     (void)ctx;
-    return js_vk_copy_buffer_to_image(bid, iid, w, h, bpr);
+    return js_vk_copy_buffer_to_image(bid, iid, w, h, bpr, dst_x, dst_y, dst_z, mip);
 }
 static int w_create_graphics_pipeline(void *ctx, const VkWireGraphicsPipelineDesc *desc) {
     (void)ctx;

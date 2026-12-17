@@ -1540,7 +1540,9 @@ static void native_destroy_sampler(void *ctx, uint32_t samp_id) {
     memset(s, 0, sizeof(*s));
 }
 
-static int native_copy_buffer_to_image(void *ctx, uint32_t buf_id, uint32_t img_id, uint32_t width, uint32_t height, uint32_t bytes_per_row) {
+static int native_copy_buffer_to_image(void *ctx, uint32_t buf_id, uint32_t img_id, uint32_t width, uint32_t height,
+                                       uint32_t bytes_per_row, uint32_t dst_x, uint32_t dst_y, uint32_t dst_z,
+                                       uint32_t mip_level) {
     HostVkNative *n = ctx;
     NativeBuf *b = find_buf(n, buf_id);
     NativeImage *im = find_image(n, img_id);
@@ -1554,9 +1556,11 @@ static int native_copy_buffer_to_image(void *ctx, uint32_t buf_id, uint32_t img_
         .bufferImageHeight = 0,
         .imageSubresource = {
             .aspectMask = im->is_depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT,
-            .mipLevel = 0,
+            .mipLevel = mip_level,
+            .baseArrayLayer = dst_z,
             .layerCount = 1,
         },
+        .imageOffset = { (int32_t)dst_x, (int32_t)dst_y, 0 },
         .imageExtent = { width ? width : im->width, height ? height : im->height, 1u },
     };
     n->pCmdCopyBufferToImage(n->gfx_cmd_buf, b->buf, im->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
