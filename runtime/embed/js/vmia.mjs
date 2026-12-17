@@ -886,6 +886,20 @@ export class Vmia {
       }
       new DataView(mem.buffer).setInt32(snap.asyncBase, 2, true); // REWINDING
       this.#nativeWasmSyncMapped(proc, entry);
+      if (Array.isArray(snap.dylinkMeta?.threads) && snap.dylinkMeta.threads.length > 0 && entry.isSharedMem) {
+        for (const t of snap.dylinkMeta.threads) {
+          this.#spawnNativeMtWorker(proc, entry, {
+            fnIdx: t.fnIdx >>> 0,
+            stackTop: t.sp >>> 0,
+            arg: t.arg >>> 0,
+            tlsTp: t.tlsTp >>> 0,
+            ctid: t.ctid >>> 0,
+            guestTlsBase: t.tlsBase >>> 0,
+            asyncBase: t.asyncBase >>> 0,
+            restoring: true,
+          });
+        }
+      }
       return true;
     }
     const info = entry.dylinkInfo;
@@ -1121,7 +1135,7 @@ export class Vmia {
         instrumented: res.instrumented, fpCastEmu, stats: res.stats, isShared,
         pendingFork: null, parked: false, parkedCall: null, snapCaptured: false, yielded: false,
         dylink, dylinkInfo, isPicMain, isSharedMem, pendingDylinkInit, pendingSnapRestore,
-        dlScratchBase: 0, guestWorkers: new Set(),
+        dlScratchBase: 0, guestWorkers: new Set(), mtWorkers: new Set(), stwSab: null, stw: null,
         mainThread, threads: new Map(), curTid: 0,
       });
       return mem.buffer.byteLength >>> 0;
@@ -1642,6 +1656,90 @@ export class Vmia {
     }
   }
 
+  #spawnNativeMtWorker(proc, entry, opts) {
+    if (!entry.isSharedMem || !this.#memory || !this.#vmiaModule ||
+        typeof this.#exports.vmia_native_wasm_thread_new !== 'function' ||
+        typeof entry.instance?.exports?.__vmia_thread_entry !== 'function') {
+      return -38;
+    }
+    const tidPtr = this.#exports.vmia_alloc(4);
+    if (!tidPtr) return -12;
+    let threadPtr = 0, tid = 0;
+    try {
+      threadPtr = this.#exports.vmia_native_wasm_thread_new(proc, tidPtr) >>> 0;
+      tid = this.#view().getUint32(tidPtr, true);
+    } finally {
+      this.#exports.vmia_free(tidPtr);
+    }
+    if (!threadPtr || !tid) return -12;
+    if (!entry.stwSab) {
+      entry.stwSab = new SharedArrayBuffer(64);
+      entry.stw = new Int32Array(entry.stwSab);
+    }
+    if (!entry.mtWorkers) entry.mtWorkers = new Set();
+    const wsSab = new SharedArrayBuffer(16);
+    const ws = new Int32Array(wsSab);
+    Atomics.store(ws, 0, opts.stackTop >>> 0);
+    Atomics.add(entry.stw, 2, 1); // activeWorkers++
+
+    const vmiaStackSize = 256 * 1024;
+    const vmiaTlsSize = Math.max(64, this.#exports.__tls_size?.value ?? 1024);
+    const vmiaStackBase = this.#exports.vmia_mt_alloc(vmiaStackSize);
+    const vmiaStackTop = (vmiaStackBase + vmiaStackSize) & ~15;
+    const vmiaTlsBase = this.#exports.vmia_mt_alloc(vmiaTlsSize);
+    const workerUrl = new URL('./native_wasm_mt_worker.mjs', import.meta.url);
+    const payload = {
+      vmiaModule: this.#vmiaModule,
+      vmiaMemory: this.#memory,
+      vmiaStackTop,
+      vmiaTlsBase,
+      proc,
+      threadPtr,
+      guestModule: entry.mod,
+      guestMemory: entry.memory,
+      fnIdx: opts.fnIdx >>> 0,
+      stackTop: opts.stackTop >>> 0,
+      arg: opts.arg >>> 0,
+      tlsTp: opts.tlsTp >>> 0,
+      ctid: opts.ctid >>> 0,
+      guestTlsBase: opts.guestTlsBase >>> 0,
+      asyncBase: opts.asyncBase >>> 0,
+      stwSab: entry.stwSab,
+      workerStateSab: wsSab,
+      restoring: !!opts.restoring,
+    };
+    let w = null;
+    const rec = {
+      worker: null, tid,
+      fnIdx: payload.fnIdx, arg: payload.arg, tlsTp: payload.tlsTp,
+      ctid: payload.ctid, guestTlsBase: payload.guestTlsBase,
+      asyncBase: payload.asyncBase, ws,
+    };
+    const onDone = m => {
+      if (m && m.type === 'done') {
+        entry.guestWorkers?.delete(w);
+        entry.mtWorkers?.delete(rec);
+        w?.terminate?.();
+      }
+    };
+    if (this.#nodeWorkerCtor) {
+      w = new this.#nodeWorkerCtor(workerUrl, {workerData: payload, execArgv: []});
+      w.on('message', onDone);
+    } else if (typeof Worker === 'function') {
+      w = new Worker(workerUrl, {type: 'module'});
+      w.onmessage = ev => onDone(ev.data);
+      w.postMessage(payload);
+    } else {
+      Atomics.sub(entry.stw, 2, 1);
+      this.#exports.vmia_native_wasm_thread_exit(proc, threadPtr);
+      return -38;
+    }
+    rec.worker = w;
+    entry.guestWorkers?.add(w);
+    entry.mtWorkers.add(rec);
+    return tid;
+  }
+
   #nativeWasmSyscall(proc, nr, a0, a1, a2, a3, a4, a5) {
     const entry = this.#nativeWasm.get(proc);
     if (!entry) return -38n; // -ENOSYS
@@ -1654,6 +1752,14 @@ export class Vmia {
     const cur = entry.threads.get(entry.curTid) || entry.mainThread;
     // VMIA native wasm32 loop-fuel preemption hook (zero-syscall spinlocks & long pure-compute loops; b1==0 && b2==0)
     if (nrPriv === 0x564d0005 && b1 === 0n && b2 === 0n) {
+      if (this.#nativeSnapReq && entry.instrumented && !entry.inInit && !entry.sigDepth && !cur.parked && !entry.pendingFork) {
+        entry.snapCaptured = true;
+        const dv = new DataView(entry.memory.buffer);
+        dv.setInt32(cur.asyncBase, 1, true); // UNWINDING
+        dv.setInt32(cur.asyncBase + 4, cur.asyncBase + 24, true);
+        dv.setBigInt64(cur.asyncBase + 8, 0n, true);
+        return 0n;
+      }
       if (entry.threads.size > 1 && entry.instrumented && !entry.sigDepth && !cur.parked && !entry.pendingFork &&
           performance.now() - cur._sliceStart >= 10) {
         cur.yielded = true;
@@ -1685,47 +1791,21 @@ export class Vmia {
         return -38n; // -ENOSYS (single-threaded vmia.wasm or non-shared guest)
       }
       this.#nativeWasmSyncMapped(proc, entry);
-      const tidPtr = this.#exports.vmia_alloc(4);
-      if (!tidPtr) return -12n;
-      let threadPtr = 0, tid = 0;
-      try {
-        threadPtr = this.#exports.vmia_native_wasm_thread_new(proc, tidPtr) >>> 0;
-        tid = this.#view().getUint32(tidPtr, true);
-      } finally {
-        this.#exports.vmia_free(tidPtr);
-      }
-      if (!threadPtr || !tid) return -12n;
-      const gi32 = new Int32Array(entry.memory.buffer);
       const ptid = Number(b4) >>> 0;
       const ctid = Number(b5) >>> 0;
-      if (ptid && ptid + 4 <= entry.memory.buffer.byteLength) Atomics.store(gi32, ptid >>> 2, tid);
 
-      // Carve isolated 64B asyncBase + guest TLS block from top of new thread's stack (zero memory growth)
+      // Carve isolated 4 KiB asyncBase + guest TLS block from top of new thread's stack (matches wasm32_vm.c v4)
       const guestTlsSize = Math.max(64, (entry.instance.exports.__tls_size?.value ?? 64) >>> 0);
       const alignedTls = (guestTlsSize + 15) & ~15;
       let sp = (Number(b1) >>> 0) & ~15;
-      sp = (sp - 64) >>> 0;
+      sp = (sp - 4096) >>> 0;
       const threadAsyncBase = sp;
-      new Uint8Array(entry.memory.buffer, threadAsyncBase, 64).fill(0);
+      new Uint8Array(entry.memory.buffer, threadAsyncBase, 4096).fill(0);
       sp = (sp - alignedTls) >>> 0;
       const guestTlsBase = sp;
       new Uint8Array(entry.memory.buffer, guestTlsBase, alignedTls).fill(0);
 
-      const vmiaStackSize = 256 * 1024;
-      const vmiaTlsSize = Math.max(64, this.#exports.__tls_size?.value ?? 1024);
-      const vmiaStackBase = this.#exports.vmia_mt_alloc(vmiaStackSize);
-      const vmiaStackTop = (vmiaStackBase + vmiaStackSize) & ~15;
-      const vmiaTlsBase = this.#exports.vmia_mt_alloc(vmiaTlsSize);
-      const workerUrl = new URL('./native_wasm_mt_worker.mjs', import.meta.url);
-      const payload = {
-        vmiaModule: this.#vmiaModule,
-        vmiaMemory: this.#memory,
-        vmiaStackTop,
-        vmiaTlsBase,
-        proc,
-        threadPtr,
-        guestModule: entry.mod,
-        guestMemory: entry.memory,
+      const tid = this.#spawnNativeMtWorker(proc, entry, {
         fnIdx: Number(b0) >>> 0,
         stackTop: sp,
         arg: Number(b2) >>> 0,
@@ -1733,31 +1813,43 @@ export class Vmia {
         ctid,
         guestTlsBase,
         asyncBase: threadAsyncBase,
-      };
-      let w = null;
-      const onDone = m => {
-        if (m && m.type === 'done') {
-          entry.guestWorkers?.delete(w);
-          w?.terminate?.();
-        }
-      };
-      if (this.#nodeWorkerCtor) {
-        w = new this.#nodeWorkerCtor(workerUrl, {workerData: payload, execArgv: []});
-        w.on('message', onDone);
-      } else if (typeof Worker === 'function') {
-        w = new Worker(workerUrl, {type: 'module'});
-        w.onmessage = ev => onDone(ev.data);
-        w.postMessage(payload);
-      } else {
-        this.#exports.vmia_native_wasm_thread_exit(proc, threadPtr);
-        return -38n;
-      }
-      entry.guestWorkers?.add(w);
+        restoring: false,
+      });
+      if (tid < 0) return BigInt(tid);
+      const gi32 = new Int32Array(entry.memory.buffer);
+      if (ptid && ptid + 4 <= entry.memory.buffer.byteLength) Atomics.store(gi32, ptid >>> 2, tid);
       return BigInt(tid);
     }
 
-    // Fast-path shared-memory futex directly via Atomics.wait / Atomics.notify only when OS guestWorkers are active
+    // Fast-path shared-memory futex directly via Atomics.wait / Atomics.notify only when OS guestWorkers are active.
+    // On the main thread, cap FUTEX_WAIT to a short slice (5ms) and yield via Asyncify on timeout so the JS event loop
+    // (timers, stdout flush, snapshotNativeWasm, signals) is never deadlocked during pthread_join / pthread_cond_wait!
     if (entry.isSharedMem && entry.guestWorkers?.size > 0 && bNr === 98n) {
+      if (this.#nativeSnapReq && entry.instrumented && !entry.inInit && !entry.sigDepth && !cur.parked && !entry.pendingFork) {
+        entry.snapCaptured = true;
+        const dv = new DataView(entry.memory.buffer);
+        dv.setInt32(cur.asyncBase, 1, true); // UNWINDING
+        dv.setInt32(cur.asyncBase + 4, cur.asyncBase + 24, true);
+        dv.setBigInt64(cur.asyncBase + 8, 0n, true); // spurious wakeup on restore
+        return 0n;
+      }
+      const cmd = (Number(b1) | 0) & 0x7f;
+      if ((cmd === 0 || cmd === 9) && entry.instrumented && !entry.inInit && !entry.sigDepth && !cur.parked && !entry.pendingFork) {
+        const addr = Number(b0) >>> 0;
+        if ((addr & 3) === 0 && addr + 4 <= entry.memory.buffer.byteLength) {
+          const i32 = new Int32Array(entry.memory.buffer);
+          const r = Atomics.wait(i32, addr >>> 2, Number(b2) | 0, 5);
+          if (r === 'not-equal') return -11n; // -EAGAIN
+          if (r === 'ok') return 0n;
+          // Timed out after 5ms: yield to JS event loop, then rewind as spurious wakeup (0n)
+          cur.yielded = true;
+          cur.yieldRet = 0n;
+          const dv = new DataView(entry.memory.buffer);
+          dv.setInt32(cur.asyncBase, 1, true); // UNWINDING
+          dv.setInt32(cur.asyncBase + 4, cur.asyncBase + 24, true);
+          return 0n;
+        }
+      }
       const fr = handleSharedFutex(entry.memory, b0, b1, b2, b3);
       if (fr !== null) return fr;
     }
@@ -2170,12 +2262,43 @@ export class Vmia {
         entry.snapCaptured = false;
         const req = this.#nativeSnapReq;
         this.#nativeSnapReq = null;
+        const hasMt = !!(entry.stw && Atomics.load(entry.stw, 2) > 0);
+        if (hasMt) {
+          Atomics.store(entry.stw, 0, 1); // STW_REQUESTED
+          const deadline = performance.now() + 5000;
+          while (performance.now() < deadline) {
+            const active = Atomics.load(entry.stw, 2);
+            const parked = Atomics.load(entry.stw, 1);
+            if (parked >= active) break;
+            try { Atomics.wait(entry.stw, 1, parked, 20); } catch {}
+          }
+        }
         try {
           const snapBytes = this.#encodeNativeWasmSnapshot(entry);
           req?.resolve(snapBytes);
-          if (req?.exit) return 0;
+          if (req?.exit) {
+            if (hasMt) {
+              Atomics.store(entry.stw, 0, 3); // STW_EXIT
+              Atomics.notify(entry.stw, 0);
+              for (const rec of entry.mtWorkers || []) {
+                try { rec.worker?.terminate?.(); } catch {}
+              }
+              entry.mtWorkers?.clear();
+              entry.guestWorkers?.clear();
+            }
+            return 0;
+          }
         } catch (err) {
           req?.reject?.(err);
+        }
+        if (hasMt) {
+          Atomics.store(entry.stw, 0, 2); // STW_RESUME
+          Atomics.notify(entry.stw, 0);
+          const deadline = performance.now() + 2000;
+          while (Atomics.load(entry.stw, 1) > 0 && performance.now() < deadline) {
+            try { Atomics.wait(entry.stw, 1, Atomics.load(entry.stw, 1), 10); } catch {}
+          }
+          Atomics.store(entry.stw, 0, 0); // RUNNING
         }
         // Live snapshot without --exit (or failed snapshot): rewind and continue running!
         new DataView(entry.memory.buffer).setInt32(cur.asyncBase, 2, true);
@@ -2355,10 +2478,43 @@ export class Vmia {
     const tlsGlobal = entry.instance?.exports?.__tls_base instanceof WebAssembly.Global
       ? entry.instance.exports.__tls_base : null;
     const tlsBase = tlsGlobal ? (tlsGlobal.value >>> 0) : 0;
-    const dylinkMetaBytes = hasDylink
-      ? new TextEncoder().encode(JSON.stringify(entry.dylink.exportSnapshotMeta(tlsBase)))
+    const threads = [];
+    if (entry.mtWorkers && entry.mtWorkers.size > 0) {
+      const memDv = new DataView(entry.memory.buffer);
+      for (const rec of entry.mtWorkers) {
+        if (Atomics.load(rec.ws, 1) === 1 && rec.asyncBase &&
+            rec.asyncBase + 4 <= mem.byteLength &&
+            memDv.getUint32(rec.asyncBase, true) === 1) {
+          threads.push({
+            tid: rec.tid >>> 0,
+            fnIdx: rec.fnIdx >>> 0,
+            arg: rec.arg >>> 0,
+            tlsTp: rec.tlsTp >>> 0,
+            ctid: rec.ctid >>> 0,
+            tlsBase: rec.guestTlsBase >>> 0,
+            sp: Atomics.load(rec.ws, 0) >>> 0,
+            asyncBase: rec.asyncBase >>> 0,
+          });
+        }
+      }
+    }
+    let metaObj = null;
+    if (hasDylink) {
+      metaObj = entry.dylink.exportSnapshotMeta(tlsBase);
+    } else if (threads.length > 0 || tlsBase !== 0) {
+      metaObj = {
+        mainMemBase: 0, mainMemSize: 0, mainTableBase: 0, mainTableSize: 0,
+        mainPath: null, tableLength: 64, nextHandle: 2, tlsBase,
+        seedSearchPaths: [], extraSearchPaths: null, libs: [],
+        mainSymTableSlots: [], globalSymbols: [],
+      };
+    }
+    if (metaObj && threads.length > 0) metaObj.threads = threads;
+    const dylinkMetaBytes = metaObj
+      ? new TextEncoder().encode(JSON.stringify(metaObj))
       : new Uint8Array(0);
-    const flags = (entry.isPicMain ? 1 : 0) | (dylinkMetaBytes.length > 0 ? 2 : 0);
+    const flags = (entry.isPicMain ? 1 : 0) | (dylinkMetaBytes.length > 0 ? 2 : 0) | (threads.length > 0 ? 4 : 0);
+    const version = threads.length > 0 ? 4 : 3;
     const spGlobal = entry.instance?.exports?.__stack_pointer instanceof WebAssembly.Global
       ? entry.instance.exports.__stack_pointer : entry.dylink?.stackPointer;
     const stackPointer = spGlobal ? (spGlobal.value >>> 0) : 0;
@@ -2366,7 +2522,7 @@ export class Vmia {
     const out = new Uint8Array(total);
     const dv = new DataView(out.buffer);
     out.set([0x56, 0x4d, 0x49, 0x41, 0x57, 0x41, 0x53, 0x4d], 0); // "VMIAWASM"
-    dv.setUint32(8, 3, true);
+    dv.setUint32(8, version, true);
     dv.setUint32(12, entry.asyncBase >>> 0, true);
     dv.setUint32(16, mem.byteLength >>> 0, true);
     dv.setUint32(20, entry.rawBytes.length >>> 0, true);
@@ -2396,10 +2552,10 @@ export class Vmia {
     if (magic !== 'VMIAWASM') throw new Error(`bad snapshot magic: ${magic}`);
     const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
     const version = dv.getUint32(8, true);
-    if (version !== 1 && version !== 2 && version !== 3) {
+    if (version !== 1 && version !== 2 && version !== 3 && version !== 4) {
       throw new Error(`unsupported snapshot version: ${version}`);
     }
-    const hdrSize = version === 3 ? 40 : (version === 2 ? 32 : 28);
+    const hdrSize = version >= 3 ? 40 : (version === 2 ? 32 : 28);
     if (buf.length < hdrSize) throw new Error('native wasm snapshot header truncated');
     const asyncBase = dv.getUint32(12, true);
     const memBytes = dv.getUint32(16, true);
