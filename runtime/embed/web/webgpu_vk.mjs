@@ -465,6 +465,7 @@ export class WebGPUVk {
   #activePassHeight = 0;
   #pendingViewport = null;
   #viewportYFlip = false;
+  #viewportNegH = false;
   #pendingScissor = null;
   #pendingStencilRef = null;
   #pendingReads = 0;
@@ -549,7 +550,15 @@ export class WebGPUVk {
     try {
       const adapter = await navigator.gpu.requestAdapter();
       if (!adapter) return null;
-      const device = await adapter.requestDevice();
+      const wantFeatures = [
+        'float32-filterable',
+        'indirect-first-instance',
+        'depth-clip-control',
+        'rg11b10ufloat-renderable',
+        'texture-compression-bc',
+      ];
+      const requiredFeatures = wantFeatures.filter(f => adapter.features.has(f));
+      const device = await adapter.requestDevice({requiredFeatures});
       return new WebGPUVk(device, adapter.info ?? null);
     } catch {
       return null;
@@ -798,10 +807,11 @@ export class WebGPUVk {
         : (isDepth && format.includes('stencil'))
           ? texture.createView({aspect: 'depth-only'})
           : texture.createView();
+    const isSampledDepth = isDepth && sampleCount === 1 && ((usageBits & 0x4) !== 0);
     this.#images.set(id, {
       texture, view, sampleView,
       width: w, height: h, format, sampleCount, arrayLayers, isCube, mipLevelCount, mipViews: null,
-      dimension: is1D ? '1d' : '2d', boundInBg: false,
+      dimension: is1D ? '1d' : '2d', boundInBg: false, isSampledDepth,
     });
     return 0;
   }
@@ -1072,7 +1082,8 @@ export class WebGPUVk {
         }
       }
     }
-    const colorCount = Math.max(1, Math.min(4, desc.colorCount || 1));
+    const isDepthOnly = Boolean(desc.depthOnly && desc.depthFormat);
+    const colorCount = isDepthOnly ? 0 : Math.max(1, Math.min(4, desc.colorCount || 1));
     // Check which @location(N) outputs the fragment shader actually writes and their base scalar type;
     // WebGPU requires writeMask: 0 on unmatched targets, forbids blending on int formats, and
     // rejects float fragment outputs bound to integer color targets (e.g. Zink u_blitter on R16Uint).
@@ -1132,13 +1143,13 @@ export class WebGPUVk {
           alpha: {srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add'},
         };
       }
-      if (fsOutLocs.size > 0 && !fsOutLocs.has(i)) {
+      if ((fsOutLocs.size > 0 && !fsOutLocs.has(i)) || (fsWgsl && fsOutLocs.size === 0)) {
         writeMask = 0;
         blend = undefined;
       }
       targets.push({format: fmt, blend, writeMask});
     }
-    if (fsWgsl) {
+    if (fsWgsl && targets.length > 0) {
       const mismatchedInt = targets.some((t, i) => {
         const want = t.format.endsWith('uint') ? 'uint' : t.format.endsWith('sint') ? 'sint' : 'float';
         return want !== 'float' && fsOutTypes.get(i) === 'float';
@@ -1247,6 +1258,7 @@ export class WebGPUVk {
     };
     const pipeline = this.#device.createRenderPipeline(pipeDesc);
     const usedBindings = new Map(); // "g:b" -> 'uniform' | 'storage' | 'texture' | 'sampler'
+    const texDims = new Map(); // "g:b" -> '2d' | '2d-array' | 'cube' | 'cube-array' | '3d'
     const fsTexVars = new Map(); // "g:b" -> { name, scalar: 'f32'|'u32'|'i32' }
     for (const src of [vs.wgsl, fsWgsl]) {
       if (!src) continue;
@@ -1257,6 +1269,13 @@ export class WebGPUVk {
         const ty = m[5].trim();
         const kind = ty.startsWith('texture_') ? 'texture' : ty.startsWith('sampler') ? 'sampler' : space.startsWith('uniform') ? 'uniform' : 'storage';
         usedBindings.set(`${m[1]}:${m[2]}`, kind);
+        if (kind === 'texture') {
+          const dim = ty.startsWith('texture_cube_array') ? 'cube-array'
+            : ty.startsWith('texture_cube') ? 'cube'
+            : ty.startsWith('texture_2d_array') || ty.startsWith('texture_depth_2d_array') ? '2d-array'
+            : ty.startsWith('texture_3d') ? '3d' : '2d';
+          texDims.set(`${m[1]}:${m[2]}`, dim);
+        }
         if (src === fsWgsl && kind === 'texture') {
           const sm = ty.match(/<(f32|u32|i32)>/);
           if (sm) fsTexVars.set(`${m[1]}:${m[2]}`, {name: m[4], scalar: sm[1]});
@@ -1264,7 +1283,7 @@ export class WebGPUVk {
       }
     }
     this.#pipelines.set(id, {
-      id, pipeline, kind: 'graphics', usedBindings,
+      id, pipeline, kind: 'graphics', usedBindings, texDims,
       strictBindings: Boolean(vs.fromSpirv || fs.fromSpirv),
       isTriangleFan: (desc.topology ?? 3) === 5,
       isStrip, pipeDesc, vsCode, vsEntry: desc.vsEntry || 'main',
@@ -1464,6 +1483,7 @@ export class WebGPUVk {
   #resolveGraphicsPipeline(p, indexFormat = null, bindings = null) {
     const needStrip = Boolean(p.isStrip && indexFormat);
     const needFlip = Boolean(this.#viewportYFlip && p.strictBindings && p.vsCode);
+    const needWindingFlip = Boolean(this.#viewportNegH && p.strictBindings);
     let swzKey = '';
     let swzList = null;
     if (p.fsTexVars && p.fsTexVars.size > 0 && bindings && bindings.length > 0) {
@@ -1485,8 +1505,8 @@ export class WebGPUVk {
         swzKey = swzList.map(x => x.key).join(',');
       }
     }
-    if (!needStrip && !needFlip && !swzKey) return p;
-    const key = `${needStrip ? indexFormat : ''}:${needFlip ? 1 : 0}:${swzKey}`;
+    if (!needStrip && !needFlip && !needWindingFlip && !swzKey) return p;
+    const key = `${needStrip ? indexFormat : ''}:${needFlip ? 1 : 0}:${needWindingFlip ? 1 : 0}:${swzKey}`;
     let variant = p.variants.get(key);
     if (variant) return variant;
     let vertex = p.pipeDesc.vertex;
@@ -1505,8 +1525,9 @@ export class WebGPUVk {
       }
     }
     let primitive = needStrip ? {...p.pipeDesc.primitive, stripIndexFormat: indexFormat} : p.pipeDesc.primitive;
-    if (needFlip) {
-      // Negating clip-space Y reflects triangle orientation (CCW <-> CW); flip frontFace to match.
+    if (needWindingFlip) {
+      // Negative Vulkan viewport height (VK_KHR_maintenance1) flips framebuffer Y without a VS flip;
+      // flip frontFace (CCW <-> CW) so backface culling matches Vulkan framebuffer winding.
       const ff = primitive.frontFace === 'cw' ? 'ccw' : 'cw';
       primitive = {...primitive, frontFace: ff};
     }
@@ -1521,6 +1542,7 @@ export class WebGPUVk {
     // Positive Vulkan viewport height therefore needs a clip-space Y flip on WebGPU,
     // whereas VK_KHR_maintenance1 negative height (vp.h < 0) cancels the flip out.
     this.#viewportYFlip = !(vp && vp.h < 0);
+    this.#viewportNegH = Boolean(vp && vp.h < 0);
     if (!this.#activePass || !this.#activePassWidth || !this.#activePassHeight) return;
     let {x, y, w, h, minD, maxD} = vp;
     if (h < 0) { y += h; h = -h; }
@@ -1550,6 +1572,7 @@ export class WebGPUVk {
   setViewport(x, y, w, h, minD = 0, maxD = 1) {
     this.#pendingViewport = {x, y, w, h, minD, maxD};
     this.#viewportYFlip = !(h < 0);
+    this.#viewportNegH = h < 0;
     if (this.#activePass) this.#applyViewport(this.#pendingViewport);
   }
 
@@ -1738,7 +1761,8 @@ export class WebGPUVk {
       this.#passBindGroups.length = 0;
       this.#pendingViewport = null;
       this.#pendingScissor = null;
-      if (dImg && dImg.depthColorView && dImg.sampleCount === 1) {
+      if (dImg && dImg.sampleCount === 1 && (dImg.depthColorView || dImg.isSampledDepth)) {
+        if (!dImg.depthColorView) this.#getFilterableDepthView(dImg);
         this.#copyDepthToColor(dImg);
       }
     }
@@ -1795,20 +1819,20 @@ export class WebGPUVk {
           img.boundInBg = true;
           let view;
           let tag = `I${imgId}`;
+          const wantDim = pipeObj.texDims?.get(`${g}:${slot}`);
           if (img.format && img.format.startsWith('depth') && img.sampleCount === 1) {
             view = this.#getFilterableDepthView(img);
-          } else if (baseMip > 0 || baseLayer > 0) {
+          } else if (baseMip > 0 || baseLayer > 0 || (wantDim && ((wantDim === '2d-array' && img.isCube) || (wantDim === '2d' && (img.isCube || img.arrayLayers > 1))))) {
             const bm = Math.min(baseMip, Math.max(0, (img.mipLevelCount || 1) - 1));
             const bl = Math.min(baseLayer, Math.max(0, (img.arrayLayers || 1) - 1));
-            const sk = `${bm}:${bl}`;
+            const dim = wantDim || (img.isCube ? 'cube' : (img.arrayLayers > 1 ? '2d-array' : '2d'));
+            const sk = `${dim}:${bm}:${bl}`;
             if (!img.subViews) img.subViews = new Map();
             view = img.subViews.get(sk);
             if (!view) {
-              view = img.texture.createView({
-                dimension: img.isCube ? 'cube' : (img.arrayLayers > 1 ? '2d-array' : '2d'),
-                baseMipLevel: bm,
-                baseArrayLayer: bl,
-              });
+              const vdesc = {dimension: dim, baseMipLevel: bm, baseArrayLayer: bl};
+              if (dim === '2d') vdesc.arrayLayerCount = 1;
+              view = img.texture.createView(vdesc);
               img.subViews.set(sk, view);
             }
             tag = `I${imgId}:${sk}`;
@@ -1968,7 +1992,7 @@ export class WebGPUVk {
     return 0;
   }
 
-  drawIndexedIndirect(pipeId, indBufId, indOff = 0, drawCount = 1, stride = 20, indexBufId = 0, indexFormat = 'uint32', vertexBufIds = [], bindings = []) {
+  drawIndexedIndirect(pipeId, indBufId, indOff = 0, drawCount = 1, stride = 20, indexBufId = 0, indexFormat = 'uint32', vertexBufIds = [], bindings = [], indexOffset = 0) {
     const p = this.#pipelines.get(pipeId);
     const indBuf = this.#buffers.get(indBufId);
     const ib = this.#buffers.get(indexBufId);
@@ -1989,7 +2013,7 @@ export class WebGPUVk {
     }
     indBuf.encGen = this.#encGen;
     ib.encGen = this.#encGen;
-    this.#activePass.setIndexBuffer(ib.gpu, indexFormat);
+    this.#activePass.setIndexBuffer(ib.gpu, indexFormat, indexOffset);
     const step = stride >= 20 ? stride : 20;
     for (let i = 0; i < drawCount; ++i) {
       const off = indOff + i * step;
@@ -2289,6 +2313,7 @@ export class WebGPUVk {
           depthTest: Boolean(flags & 2),
           depthWrite: Boolean(flags & 4),
           sampleCount: (flags & 8) ? 4 : 1,
+          depthOnly: Boolean(flags & 16),
           depthCompareOp: (flags & 2) ? depthCompareOp : undefined,
           colorCount,
           colorFormats,
@@ -2351,7 +2376,9 @@ export class WebGPUVk {
       vk_draw_indexed_indirect: (pid, indBuf, offLo, offHi, cnt, stride, ibuf, itype, vbPtr, nvbuf, bindPtr, nbind) => {
         decodeDrawArgs(dv(), vbPtr, nvbuf, bindPtr, nbind);
         const off = (offHi >>> 0) * 0x100000000 + (offLo >>> 0);
-        return this.drawIndexedIndirect(pid >>> 0, indBuf >>> 0, off, cnt >>> 0, stride >>> 0, ibuf >>> 0, itype === 0 ? 'uint16' : 'uint32', scratchVbufs, scratchBindings);
+        const idxFmt = (itype & 1) === 0 ? 'uint16' : 'uint32';
+        const idxOff = (itype & ~1) >>> 0;
+        return this.drawIndexedIndirect(pid >>> 0, indBuf >>> 0, off, cnt >>> 0, stride >>> 0, ibuf >>> 0, idxFmt, scratchVbufs, scratchBindings, idxOff);
       },
       vk_async_pending: () => (this.#pendingReads > 0 ? 1 : 0),
       vk_export_image: (iid, rid) => this.exportImage(iid >>> 0, rid >>> 0),

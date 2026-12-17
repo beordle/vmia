@@ -1238,11 +1238,90 @@ fn lower_texel_buffers(spv_bytes: &[u8]) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+/// Lower SPIR-V `OpImageQueryLod` (opcode 105, unsupported by Naga/WGSL) to a zero `vec2<f32>`
+/// via `OpConstantNull` + `OpCopyObject`. Mesa Zink emits `OpImageQueryLod` for seamless cubemap
+/// sampling (`texture(samplerCube, dir)`).
+fn lower_image_query_lod(spv_bytes: &[u8]) -> Option<Vec<u8>> {
+    if spv_bytes.len() < 20 || (spv_bytes.len() & 3) != 0 {
+        return None;
+    }
+    let words: Vec<u32> = spv_bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    if words[0] != 0x07230203 {
+        return None;
+    }
+    let mut query_types: Vec<u32> = Vec::new();
+    let mut pc = 5usize;
+    while pc < words.len() {
+        let wc = (words[pc] >> 16) as usize;
+        let op = words[pc] & 0xffff;
+        if wc == 0 || pc + wc > words.len() {
+            return None;
+        }
+        if op == 105 && wc >= 5 {
+            let res_ty = words[pc + 1];
+            if !query_types.contains(&res_ty) {
+                query_types.push(res_ty);
+            }
+        }
+        pc += wc;
+    }
+    if query_types.is_empty() {
+        return None;
+    }
+    let mut next_id = words[3];
+    let mut null_ids: HashMap<u32, u32> = HashMap::new();
+    for ty in &query_types {
+        null_ids.insert(*ty, next_id);
+        next_id += 1;
+    }
+    let mut out: Vec<u32> = Vec::with_capacity(words.len() + query_types.len() * 3);
+    out.extend_from_slice(&words[0..5]);
+    out[3] = next_id;
+    let mut inserted_nulls = false;
+    pc = 5;
+    while pc < words.len() {
+        let wc = (words[pc] >> 16) as usize;
+        let op = words[pc] & 0xffff;
+        if op == 54 && !inserted_nulls {
+            // Insert OpConstantNull declarations right before the first OpFunction.
+            for ty in &query_types {
+                let nid = null_ids[ty];
+                out.push((3u32 << 16) | 46u32); // OpConstantNull
+                out.push(*ty);
+                out.push(nid);
+            }
+            inserted_nulls = true;
+        }
+        if op == 105 && wc >= 5 {
+            let res_ty = words[pc + 1];
+            let res_id = words[pc + 2];
+            let nid = null_ids[&res_ty];
+            out.push((4u32 << 16) | 83u32); // OpCopyObject
+            out.push(res_ty);
+            out.push(res_id);
+            out.push(nid);
+        } else {
+            out.extend_from_slice(&words[pc..pc + wc]);
+        }
+        pc += wc;
+    }
+    let mut bytes = Vec::with_capacity(out.len() * 4);
+    for w in out {
+        bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    Some(bytes)
+}
+
 pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
     let step1 = split_combined_image_samplers(spv_bytes);
     let after1 = step1.as_deref().unwrap_or(spv_bytes);
     let step2 = lower_texel_buffers(after1);
-    let parse_bytes = step2.as_deref().unwrap_or(after1);
+    let after2 = step2.as_deref().unwrap_or(after1);
+    let step3 = lower_image_query_lod(after2);
+    let parse_bytes = step3.as_deref().unwrap_or(after2);
     let opts = naga::front::spv::Options {
         adjust_coordinate_space: false,
         strict_capabilities: false,

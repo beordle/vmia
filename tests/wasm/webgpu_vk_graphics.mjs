@@ -496,7 +496,14 @@ assert.ok(swzFsMod, 'Expected swizzled fragment shader module for 0x3222');
 assert.ok(swzFsMod.code.startsWith('diagnostic(off, derivative_uniformity);'),
   'Swizzle helper must be appended after WGSL diagnostic directives');
 const flippedPipe = log.find(e => e.op === 'createRenderPipeline');
-assert.equal(flippedPipe?.frontFace, 'cw', 'Expected frontFace flipped ccw -> cw when viewportYFlip is active');
+assert.equal(flippedPipe?.frontFace, 'ccw', 'Positive viewport height cancels WebGPU Y-flip so frontFace stays ccw');
+vk.setViewport(0, 16, 16, -16, 0, 1); // negative h (VK_KHR_maintenance1) flips framebuffer Y -> frontFace flips ccw -> cw
+log.length = 0;
+assert.equal(vk.beginRenderPass(2, 0, null, null), 0);
+assert.equal(vk.draw(83, 3, 1, 0, 0, [], [{binding: (0x80000000 | (2 << 16) | 128) >>> 0, bufId: 0, offset: swz3222, range: 85}]), 0);
+vk.flushFrame();
+const negHPipe = log.find(e => e.op === 'createRenderPipeline');
+assert.equal(negHPipe?.frontFace, 'cw', 'Negative viewport height must flip frontFace ccw -> cw');
 
 // 13. Exercise 1:1 sub-rect blitImage -> copyTextureToTexture fast path (works on integer/depth textures)
 log.length = 0;
