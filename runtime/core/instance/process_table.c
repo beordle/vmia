@@ -95,13 +95,25 @@ static int holder_gone(KernelProcessTable *table, uint32_t holder) {
     return host && !table->host->alive(table->context, host);
 }
 
+static inline void ptable_cpu_relax(void) {
+#if defined(__x86_64__) || defined(__i386__)
+    __asm__ volatile("pause");
+#elif defined(__aarch64__)
+    __asm__ volatile("yield");
+#endif
+}
+
 void kernel_ptable_lock_word(KernelProcessTable *table, _Atomic uint32_t *word) {
     uint32_t token = holder_token(table);
     for (unsigned spins = 0;; ++spins) {
-        uint32_t holder = 0;
-        if (atomic_compare_exchange_weak_explicit(word, &holder, token, memory_order_acquire, memory_order_relaxed))
+        uint32_t holder = atomic_load_explicit(word, memory_order_relaxed);
+        if (!holder &&
+            atomic_compare_exchange_weak_explicit(word, &holder, token, memory_order_acquire, memory_order_relaxed))
             return;
-        if (spins < SPINS_BEFORE_YIELD) continue;
+        if (spins < SPINS_BEFORE_YIELD) {
+            ptable_cpu_relax();
+            continue;
+        }
         if (table->host && table->host->yield) table->host->yield();
         if ((spins - SPINS_BEFORE_YIELD) % YIELDS_BEFORE_CHECK != YIELDS_BEFORE_CHECK - 1 || !holder) continue;
         // The holder ended without letting go (its host process was killed): take it over.

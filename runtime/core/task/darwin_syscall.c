@@ -15813,6 +15813,15 @@ static void linux_sockaddr_to_darwin(uint8_t *buf, size_t len) {
     buf[1] = (uint8_t)linux_sock_domain(fam);
 }
 
+static int64_t darwin_getsockopt_out(const GuestMemory *memory, uint64_t val_addr, uint64_t len_addr,
+                                     const void *src, uint32_t src_len) {
+    uint32_t len = 0;
+    if (guest_copy_in(memory, len_addr, &len, sizeof(len))) return -LINUX_EFAULT;
+    uint32_t out_len = len < src_len ? len : src_len;
+    if (out_len && guest_copy_out(memory, val_addr, src, out_len)) return -LINUX_EFAULT;
+    return guest_copy_out(memory, len_addr, &out_len, sizeof(out_len)) ? -LINUX_EFAULT : 0;
+}
+
 static int64_t darwin_socket_call(KernelTask *task, int64_t number, const uint64_t args[8]) {
     const GuestMemory *memory = task->process->memory;
     GuestSyscall call = {0};
@@ -15876,12 +15885,8 @@ static int64_t darwin_socket_call(KernelTask *task, int64_t number, const uint64
                     guest_file_set_nosigpipe(fd_desc, val != 0);
                     return 0;
                 } else { // getsockopt
-                    uint32_t len = 0;
-                    if (guest_copy_in(memory, args[4], &len, sizeof(len))) return -LINUX_EFAULT;
                     int32_t val = guest_file_nosigpipe(fd_desc) ? 1 : 0;
-                    uint32_t out_len = len < sizeof(val) ? len : (uint32_t)sizeof(val);
-                    if (out_len && guest_copy_out(memory, args[3], &val, out_len)) return -LINUX_EFAULT;
-                    return guest_copy_out(memory, args[4], &out_len, sizeof(out_len)) ? -LINUX_EFAULT : 0;
+                    return darwin_getsockopt_out(memory, args[3], args[4], &val, (uint32_t)sizeof(val));
                 }
             }
             default: return -LINUX_ENOPROTOOPT;
@@ -15891,8 +15896,6 @@ static int64_t darwin_socket_call(KernelTask *task, int64_t number, const uint64
                 GuestFdTable *table = task->process->files ? task->process->files->table : NULL;
                 const GuestFdResource *res = table ? guest_fd_get(table, (int)args[0]) : NULL;
                 if (!res) return -LINUX_EBADF;
-                uint32_t len = 0;
-                if (guest_copy_in(memory, args[4], &len, sizeof(len))) return -LINUX_EFAULT;
                 uint32_t mask = (res->ops && res->ops->poll_mask) ? res->ops->poll_mask(res->metadata)
                                                                   : (GUEST_EVENT_IN | GUEST_EVENT_OUT);
                 uint8_t tcp_state = 2; // TCPS_SYN_SENT
@@ -15925,9 +15928,7 @@ static int64_t darwin_socket_call(KernelTask *task, int64_t number, const uint64
                     memcpy(info + 0x2c, &v_wnd, 4);
                     memcpy(info + 0x30, &v_wnd, 4);
                 }
-                uint32_t out_len = len < struct_size ? len : struct_size;
-                if (out_len && guest_copy_out(memory, args[3], info, out_len)) return -LINUX_EFAULT;
-                return guest_copy_out(memory, args[4], &out_len, sizeof(out_len)) ? -LINUX_EFAULT : 0;
+                return darwin_getsockopt_out(memory, args[3], args[4], info, struct_size);
             }
             switch (opt) {
             case 0x01: opt = 1; break;  // TCP_NODELAY
@@ -15945,8 +15946,6 @@ static int64_t darwin_socket_call(KernelTask *task, int64_t number, const uint64
             GuestFdTable *table = task->process->files ? task->process->files->table : NULL;
             const GuestFdResource *res = table ? guest_fd_get(table, (int)args[0]) : NULL;
             if (!res) return -LINUX_EBADF;
-            uint32_t len = 0;
-            if (guest_copy_in(memory, args[4], &len, sizeof(len))) return -LINUX_EFAULT;
             const KernelCredentials *cred = kernel_task_cred(task);
             uint32_t pid = (uint32_t)task->process->pid;
             uint8_t buf[76] = {0};
@@ -15971,19 +15970,13 @@ static int64_t darwin_socket_call(KernelTask *task, int64_t number, const uint64
                 };
                 memcpy(buf, tok, 32);
             }
-            uint32_t out_len = len < need ? len : need;
-            if (out_len && guest_copy_out(memory, args[3], buf, out_len)) return -LINUX_EFAULT;
-            return guest_copy_out(memory, args[4], &out_len, sizeof(out_len)) ? -LINUX_EFAULT : 0;
+            return darwin_getsockopt_out(memory, args[3], args[4], buf, need);
         } else if (number == 118 && level == 0 && opt == 0x25e0) {
             GuestFdTable *table = task->process->files ? task->process->files->table : NULL;
             const GuestFdResource *res = table ? guest_fd_get(table, (int)args[0]) : NULL;
             if (!res) return -LINUX_EBADF;
-            uint32_t len = 0;
-            if (guest_copy_in(memory, args[4], &len, sizeof(len))) return -LINUX_EFAULT;
             int32_t val = 0;
-            uint32_t out_len = len < sizeof(val) ? len : (uint32_t)sizeof(val);
-            if (out_len && guest_copy_out(memory, args[3], &val, out_len)) return -LINUX_EFAULT;
-            return guest_copy_out(memory, args[4], &out_len, sizeof(out_len)) ? -LINUX_EFAULT : 0;
+            return darwin_getsockopt_out(memory, args[3], args[4], &val, (uint32_t)sizeof(val));
         }
         call.number = number == 105 ? 208 : 209;
         call.args[1] = (uint64_t)(int64_t)level;

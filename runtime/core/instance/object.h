@@ -115,7 +115,7 @@ typedef struct {
     uint32_t records_used, holds_used; // never used beyond
     uint32_t free_record, free_hold;   // index + 1
     _Atomic uint32_t retired_descriptions; // index + 1, awaiting tmpfs's release of their backing refs
-    uint32_t retired_darwin_backings; // index + 1, awaiting release of a broker hold
+    _Atomic uint32_t retired_darwin_backings; // index + 1, awaiting release of a broker hold
     uint32_t key_heads[KERNEL_OBJECTS];
     KernelObjectRecord records[KERNEL_OBJECTS]; // record 0 is never used: index 0 is "none"
     KernelObjectHold holds[KERNEL_OBJECT_HOLDS];

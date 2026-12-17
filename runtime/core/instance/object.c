@@ -80,8 +80,9 @@ static int retire_if_unheld(KernelObjectTable *table, KernelObjectRecord *record
         record->next_free = atomic_load(&table->retired_descriptions);
         atomic_store(&table->retired_descriptions, (uint32_t)(record - table->records) + 1);
     } else if (record->kind == KERNEL_OBJECT_DARWIN_SURFACE || record->kind == KERNEL_OBJECT_DARWIN_MEMORY) {
-        record->next_free = table->retired_darwin_backings;
-        table->retired_darwin_backings = (uint32_t)(record - table->records) + 1;
+        record->next_free = atomic_load_explicit(&table->retired_darwin_backings, memory_order_relaxed);
+        atomic_store_explicit(&table->retired_darwin_backings, (uint32_t)(record - table->records) + 1,
+                              memory_order_release);
     } else {
         free_record(table, record);
     }
@@ -409,13 +410,14 @@ KernelObjectId kernel_object_take_retired_description(KernelObjects *view, uint3
 int64_t kernel_object_take_retired_darwin_backing(KernelObjects *view) {
     if (!view) return 0;
     KernelObjectTable *table = view->table;
+    if (!atomic_load_explicit(&table->retired_darwin_backings, memory_order_acquire)) return 0;
     lock(view);
-    uint32_t head = table->retired_darwin_backings;
+    uint32_t head = atomic_load_explicit(&table->retired_darwin_backings, memory_order_relaxed);
     int64_t backing = 0;
     if (head) {
         KernelObjectRecord *record = &table->records[head - 1];
         backing = (int64_t)record->key[0];
-        table->retired_darwin_backings = record->next_free;
+        atomic_store_explicit(&table->retired_darwin_backings, record->next_free, memory_order_release);
         free_record(table, record);
     }
     unlock(view);
