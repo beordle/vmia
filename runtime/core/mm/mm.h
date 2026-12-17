@@ -394,6 +394,10 @@ void mm_forked(GuestMemory *memory);
 int mm_sync(const MmSpace *space, uint64_t start, uint64_t length, uint64_t flags);
 // mincore(2): every mapped page counts as resident.
 int mm_mincore(const MmSpace *space, uint64_t start, uint64_t length, uint64_t vector);
+// Sparse mincore (BSD/Darwin): accepts an unaligned start, reports holes as `anon_flag` alone,
+// and marks mapped pages with `incore_flag` (plus `anon_flag` for anonymous regions/stack).
+int mm_mincore_sparse(const GuestMemory *memory, uint64_t address, uint64_t length, uint64_t vector,
+                      uint8_t incore_flag, uint8_t anon_flag);
 
 // brk(2): the heap is [start, *brk), anonymous read-write memory that grows and shrinks at its
 // end; `start` is where the program's last segment ends, page aligned, and 0 when the process

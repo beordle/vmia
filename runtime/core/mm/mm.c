@@ -1296,6 +1296,41 @@ int mm_mincore(const MmSpace *space, uint64_t start, uint64_t length, uint64_t v
     return 0;
 }
 
+int mm_mincore_sparse(const GuestMemory *memory, uint64_t address, uint64_t length, uint64_t vector,
+                      uint8_t incore_flag, uint8_t anon_flag) {
+    if (!length) return 0;
+    if (!guest_user_range((GuestAddress){address}, length)) return -LINUX_EINVAL;
+    uint64_t page = memory->page_size, mask = page - 1;
+    uint64_t start = address & ~mask, end = (address + length + mask) & ~mask;
+    uint64_t count = (end - start) / page;
+    if (count > SIZE_MAX || guest_memory_prefix(memory, (GuestAddress){vector}, (size_t)count, GUEST_WRITE) != count)
+        return -LINUX_EFAULT;
+
+    guest_memory_fill(memory, vector, anon_flag, (size_t)count);
+    for (const GuestRegion *region = mm_region_from(memory, start); region;
+         region = guest_region_next(memory, region)) {
+        uint64_t lo = region->start.value, hi = lo + region->size;
+        if (lo >= end) {
+            if (memory->region_root) break;
+            continue;
+        }
+        if (!region->size || hi <= start) continue;
+        uint64_t first = lo > start ? (lo - start) / page : 0;
+        uint64_t limit = hi < end ? (hi - start + mask) / page : count;
+        int flags = incore_flag | ((region->permissions & GUEST_ANONYMOUS) ? anon_flag : 0);
+        guest_memory_fill(memory, vector + first, flags, (size_t)(limit - first));
+    }
+    if (memory->stack.size) {
+        uint64_t lo = memory->stack.start.value, hi = lo + memory->stack.size;
+        if (hi > start && lo < end) {
+            uint64_t first = lo > start ? (lo - start) / page : 0;
+            uint64_t limit = hi < end ? (hi - start + mask) / page : count;
+            guest_memory_fill(memory, vector + first, incore_flag | anon_flag, (size_t)(limit - first));
+        }
+    }
+    return 0;
+}
+
 uint64_t mm_brk(const MmSpace *space, uint64_t start, uint64_t *brk, uint64_t request) {
     uint64_t mask = page_mask(space);
     if (!start || request < start || request > UINT64_MAX - mask) return *brk;

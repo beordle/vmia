@@ -239,110 +239,74 @@ typedef struct {
 } DarwinTermios;
 _Static_assert(sizeof(DarwinTermios) == 72, "Darwin arm64 struct termios is 72 bytes");
 
+typedef struct { uint32_t linux_bit, darwin_bit; } DarwinBitPair;
+
+static const DarwinBitPair darwin_termios_iflags[] = {
+    {LTTY_IGNBRK, 0x1u}, {LTTY_ISTRIP, 0x20u}, {LTTY_INLCR, 0x40u}, {LTTY_IGNCR, 0x80u},
+    {LTTY_ICRNL, 0x100u}, {LTTY_IXON, 0x200u}, {LTTY_IXOFF, 0x400u}, {LTTY_IXANY, 0x800u}, {LTTY_IUTF8, 0x4000u},
+};
+static const DarwinBitPair darwin_termios_oflags[] = {
+    {LTTY_OPOST, 0x1u}, {LTTY_ONLCR, 0x2u}, {LTTY_OCRNL, 0x10u}, {LTTY_ONOCR, 0x20u}, {LTTY_ONLRET, 0x40u},
+};
+static const DarwinBitPair darwin_termios_lflags[] = {
+    {LTTY_ECHOKE, 0x1u}, {LTTY_ECHOE, 0x2u}, {LTTY_ECHOK, 0x4u}, {LTTY_ECHO, 0x8u},
+    {LTTY_ECHONL, 0x10u}, {LTTY_ECHOPRT, 0x20u}, {LTTY_ECHOCTL, 0x40u}, {LTTY_ISIG, 0x80u},
+    {LTTY_ICANON, 0x100u}, {LTTY_IEXTEN, 0x400u}, {LTTY_TOSTOP, 0x400000u}, {LTTY_NOFLSH, 0x80000000u},
+};
+static const struct { uint8_t linux_idx, darwin_idx; } darwin_termios_cc[] = {
+    {LTTY_VEOF, 0}, {LTTY_VEOL, 1}, {LTTY_VEOL2, 2}, {LTTY_VERASE, 3}, {LTTY_VWERASE, 4},
+    {LTTY_VKILL, 5}, {LTTY_VREPRINT, 6}, {LTTY_VINTR, 8}, {LTTY_VQUIT, 9}, {LTTY_VSUSP, 10},
+    {LTTY_VSTART, 12}, {LTTY_VSTOP, 13}, {LTTY_VLNEXT, 14}, {LTTY_VMIN, 16}, {LTTY_VTIME, 17},
+};
+
+static uint64_t darwin_map_bits_to_darwin(uint32_t src, const DarwinBitPair *map, size_t n) {
+    uint64_t out = 0;
+    for (size_t i = 0; i < n; ++i) if (src & map[i].linux_bit) out |= map[i].darwin_bit;
+    return out;
+}
+
+static uint32_t darwin_map_bits_to_linux(uint64_t src, const DarwinBitPair *map, size_t n) {
+    uint32_t out = 0;
+    for (size_t i = 0; i < n; ++i) if (src & map[i].darwin_bit) out |= map[i].linux_bit;
+    return out;
+}
+
 static void darwin_termios_from_kernel(DarwinTermios *dst, const LinuxTermiosAbi *src) {
     memset(dst, 0, sizeof(*dst));
-    if (src->input & LTTY_IGNBRK) dst->c_iflag |= 0x1u;
-    if (src->input & LTTY_ISTRIP) dst->c_iflag |= 0x20u;
-    if (src->input & LTTY_INLCR) dst->c_iflag |= 0x40u;
-    if (src->input & LTTY_IGNCR) dst->c_iflag |= 0x80u;
-    if (src->input & LTTY_ICRNL) dst->c_iflag |= 0x100u;
-    if (src->input & LTTY_IXON) dst->c_iflag |= 0x200u;
-    if (src->input & LTTY_IXOFF) dst->c_iflag |= 0x400u;
-    if (src->input & LTTY_IXANY) dst->c_iflag |= 0x800u;
-    if (src->input & LTTY_IUTF8) dst->c_iflag |= 0x4000u;
-
-    if (src->output & LTTY_OPOST) dst->c_oflag |= 0x1u;
-    if (src->output & LTTY_ONLCR) dst->c_oflag |= 0x2u;
+    dst->c_iflag = darwin_map_bits_to_darwin(src->input, darwin_termios_iflags,
+                                             sizeof(darwin_termios_iflags) / sizeof(darwin_termios_iflags[0]));
+    dst->c_oflag = darwin_map_bits_to_darwin(src->output, darwin_termios_oflags,
+                                             sizeof(darwin_termios_oflags) / sizeof(darwin_termios_oflags[0]));
     if ((src->output & LTTY_TABDLY) == LTTY_XTABS) dst->c_oflag |= 0x4u;
-    if (src->output & LTTY_OCRNL) dst->c_oflag |= 0x10u;
-    if (src->output & LTTY_ONOCR) dst->c_oflag |= 0x20u;
-    if (src->output & LTTY_ONLRET) dst->c_oflag |= 0x40u;
-
-    dst->c_cflag = 0x300u | 0x800u; // CS8 | CREAD
-    if (src->control & LTTY_HUPCL) dst->c_cflag |= 0x4000u;
-
-    if (src->local & LTTY_ECHOKE) dst->c_lflag |= 0x1u;
-    if (src->local & LTTY_ECHOE) dst->c_lflag |= 0x2u;
-    if (src->local & LTTY_ECHOK) dst->c_lflag |= 0x4u;
-    if (src->local & LTTY_ECHO) dst->c_lflag |= 0x8u;
-    if (src->local & LTTY_ECHONL) dst->c_lflag |= 0x10u;
-    if (src->local & LTTY_ECHOPRT) dst->c_lflag |= 0x20u;
-    if (src->local & LTTY_ECHOCTL) dst->c_lflag |= 0x40u;
-    if (src->local & LTTY_ISIG) dst->c_lflag |= 0x80u;
-    if (src->local & LTTY_ICANON) dst->c_lflag |= 0x100u;
-    if (src->local & LTTY_IEXTEN) dst->c_lflag |= 0x400u;
-    if (src->local & LTTY_TOSTOP) dst->c_lflag |= 0x400000u;
-    if (src->local & LTTY_NOFLSH) dst->c_lflag |= 0x80000000u;
-
-    dst->c_cc[0] = src->cc[LTTY_VEOF];
-    dst->c_cc[1] = src->cc[LTTY_VEOL];
-    dst->c_cc[2] = src->cc[LTTY_VEOL2];
-    dst->c_cc[3] = src->cc[LTTY_VERASE];
-    dst->c_cc[4] = src->cc[LTTY_VWERASE];
-    dst->c_cc[5] = src->cc[LTTY_VKILL];
-    dst->c_cc[6] = src->cc[LTTY_VREPRINT];
-    dst->c_cc[8] = src->cc[LTTY_VINTR];
-    dst->c_cc[9] = src->cc[LTTY_VQUIT];
-    dst->c_cc[10] = src->cc[LTTY_VSUSP];
-    dst->c_cc[12] = src->cc[LTTY_VSTART];
-    dst->c_cc[13] = src->cc[LTTY_VSTOP];
-    dst->c_cc[14] = src->cc[LTTY_VLNEXT];
-    dst->c_cc[16] = src->cc[LTTY_VMIN];
-    dst->c_cc[17] = src->cc[LTTY_VTIME];
-    dst->c_ispeed = 38400;
-    dst->c_ospeed = 38400;
+    dst->c_cflag = (0x300u | 0x800u) | ((src->control & LTTY_HUPCL) ? 0x4000u : 0u); // CS8 | CREAD
+    dst->c_lflag = darwin_map_bits_to_darwin(src->local, darwin_termios_lflags,
+                                             sizeof(darwin_termios_lflags) / sizeof(darwin_termios_lflags[0]));
+    for (size_t i = 0; i < sizeof(darwin_termios_cc) / sizeof(darwin_termios_cc[0]); ++i)
+        dst->c_cc[darwin_termios_cc[i].darwin_idx] = src->cc[darwin_termios_cc[i].linux_idx];
+    dst->c_ispeed = dst->c_ospeed = 38400;
 }
 
 static void darwin_termios_to_kernel(LinuxTermiosAbi *dst, const DarwinTermios *src) {
     memset(dst, 0, sizeof(*dst));
-    if (src->c_iflag & 0x1u) dst->input |= LTTY_IGNBRK;
-    if (src->c_iflag & 0x20u) dst->input |= LTTY_ISTRIP;
-    if (src->c_iflag & 0x40u) dst->input |= LTTY_INLCR;
-    if (src->c_iflag & 0x80u) dst->input |= LTTY_IGNCR;
-    if (src->c_iflag & 0x100u) dst->input |= LTTY_ICRNL;
-    if (src->c_iflag & 0x200u) dst->input |= LTTY_IXON;
-    if (src->c_iflag & 0x400u) dst->input |= LTTY_IXOFF;
-    if (src->c_iflag & 0x800u) dst->input |= LTTY_IXANY;
-    if (src->c_iflag & 0x4000u) dst->input |= LTTY_IUTF8;
-
-    if (src->c_oflag & 0x1u) dst->output |= LTTY_OPOST;
-    if (src->c_oflag & 0x2u) dst->output |= LTTY_ONLCR;
+    dst->input = darwin_map_bits_to_linux(src->c_iflag, darwin_termios_iflags,
+                                          sizeof(darwin_termios_iflags) / sizeof(darwin_termios_iflags[0]));
+    dst->output = darwin_map_bits_to_linux(src->c_oflag, darwin_termios_oflags,
+                                           sizeof(darwin_termios_oflags) / sizeof(darwin_termios_oflags[0]));
     if (src->c_oflag & 0x4u) dst->output |= LTTY_XTABS;
-    if (src->c_oflag & 0x10u) dst->output |= LTTY_OCRNL;
-    if (src->c_oflag & 0x20u) dst->output |= LTTY_ONOCR;
-    if (src->c_oflag & 0x40u) dst->output |= LTTY_ONLRET;
+    dst->control = LTTY_B38400 | LTTY_CS8 | LTTY_CREAD | ((src->c_cflag & 0x4000u) ? LTTY_HUPCL : 0u);
+    dst->local = darwin_map_bits_to_linux(src->c_lflag, darwin_termios_lflags,
+                                          sizeof(darwin_termios_lflags) / sizeof(darwin_termios_lflags[0]));
+    for (size_t i = 0; i < sizeof(darwin_termios_cc) / sizeof(darwin_termios_cc[0]); ++i)
+        dst->cc[darwin_termios_cc[i].linux_idx] = src->c_cc[darwin_termios_cc[i].darwin_idx];
+}
 
-    dst->control = LTTY_B38400 | LTTY_CS8 | LTTY_CREAD;
-    if (src->c_cflag & 0x4000u) dst->control |= LTTY_HUPCL;
-
-    if (src->c_lflag & 0x1u) dst->local |= LTTY_ECHOKE;
-    if (src->c_lflag & 0x2u) dst->local |= LTTY_ECHOE;
-    if (src->c_lflag & 0x4u) dst->local |= LTTY_ECHOK;
-    if (src->c_lflag & 0x8u) dst->local |= LTTY_ECHO;
-    if (src->c_lflag & 0x10u) dst->local |= LTTY_ECHONL;
-    if (src->c_lflag & 0x20u) dst->local |= LTTY_ECHOPRT;
-    if (src->c_lflag & 0x40u) dst->local |= LTTY_ECHOCTL;
-    if (src->c_lflag & 0x80u) dst->local |= LTTY_ISIG;
-    if (src->c_lflag & 0x100u) dst->local |= LTTY_ICANON;
-    if (src->c_lflag & 0x400u) dst->local |= LTTY_IEXTEN;
-    if (src->c_lflag & 0x400000u) dst->local |= LTTY_TOSTOP;
-    if (src->c_lflag & 0x80000000u) dst->local |= LTTY_NOFLSH;
-
-    dst->cc[LTTY_VEOF] = src->c_cc[0];
-    dst->cc[LTTY_VEOL] = src->c_cc[1];
-    dst->cc[LTTY_VEOL2] = src->c_cc[2];
-    dst->cc[LTTY_VERASE] = src->c_cc[3];
-    dst->cc[LTTY_VWERASE] = src->c_cc[4];
-    dst->cc[LTTY_VKILL] = src->c_cc[5];
-    dst->cc[LTTY_VREPRINT] = src->c_cc[6];
-    dst->cc[LTTY_VINTR] = src->c_cc[8];
-    dst->cc[LTTY_VQUIT] = src->c_cc[9];
-    dst->cc[LTTY_VSUSP] = src->c_cc[10];
-    dst->cc[LTTY_VSTART] = src->c_cc[12];
-    dst->cc[LTTY_VSTOP] = src->c_cc[13];
-    dst->cc[LTTY_VLNEXT] = src->c_cc[14];
-    dst->cc[LTTY_VMIN] = src->c_cc[16];
-    dst->cc[LTTY_VTIME] = src->c_cc[17];
+static int64_t darwin_fd_ioctl(KernelTask *task, int fd, uint32_t req, void *arg) {
+    GuestFileDescription *file = guest_fd_acquire(task->process->files->table, fd);
+    if (!file) return -LINUX_EBADF;
+    const GuestFdResource *res = guest_file_resource(file);
+    int64_t r = (res && res->ops && res->ops->ioctl) ? res->ops->ioctl(res->metadata, req, arg) : -LINUX_ENOTTY;
+    guest_file_release(file);
+    return r;
 }
 
 static int64_t darwin_ioctl(KernelTask *task, const GuestMemory *memory, const uint64_t args[8]) {
@@ -360,46 +324,25 @@ static int64_t darwin_ioctl(KernelTask *task, const GuestMemory *memory, const u
     if (!guest_fd_get(task->process->files->table, (int)args[0])) return -LINUX_EBADF;
     switch ((uint32_t)args[1]) {
     case 0x20007454u: { // TIOCPTYGRANT
-        GuestFileDescription *file = guest_fd_acquire(task->process->files->table, (int)args[0]);
-        if (!file) return -LINUX_EBADF;
-        const GuestFdResource *res = guest_file_resource(file);
         uint32_t ptn = 0;
-        int64_t r = (res && res->ops && res->ops->ioctl)
-                        ? res->ops->ioctl(res->metadata, KERNEL_TIOCGPTN, &ptn) : -LINUX_ENOTTY;
-        guest_file_release(file);
+        int64_t r = darwin_fd_ioctl(task, (int)args[0], KERNEL_TIOCGPTN, &ptn);
         return r < 0 ? r : 0;
     }
     case 0x20007452u: { // TIOCPTYUNLK
-        GuestFileDescription *file = guest_fd_acquire(task->process->files->table, (int)args[0]);
-        if (!file) return -LINUX_EBADF;
-        const GuestFdResource *res = guest_file_resource(file);
         int32_t lock = 0;
-        int64_t r = (res && res->ops && res->ops->ioctl)
-                        ? res->ops->ioctl(res->metadata, KERNEL_TIOCSPTLCK, &lock) : -LINUX_ENOTTY;
-        guest_file_release(file);
-        return r;
+        return darwin_fd_ioctl(task, (int)args[0], KERNEL_TIOCSPTLCK, &lock);
     }
     case 0x40807453u: { // TIOCPTYGNAME
-        GuestFileDescription *file = guest_fd_acquire(task->process->files->table, (int)args[0]);
-        if (!file) return -LINUX_EBADF;
-        const GuestFdResource *res = guest_file_resource(file);
         uint32_t ptn = 0;
-        int64_t r = (res && res->ops && res->ops->ioctl)
-                        ? res->ops->ioctl(res->metadata, KERNEL_TIOCGPTN, &ptn) : -LINUX_ENOTTY;
-        guest_file_release(file);
+        int64_t r = darwin_fd_ioctl(task, (int)args[0], KERNEL_TIOCGPTN, &ptn);
         if (r < 0) return r;
         char name[128] = {0};
         snprintf(name, sizeof(name), "/dev/pts/%u", (unsigned)ptn);
         return guest_copy_out(memory, args[2], name, sizeof(name)) ? -LINUX_EFAULT : 0;
     }
     case 0x40487413u: { // TIOCGETA
-        GuestFileDescription *file = guest_fd_acquire(task->process->files->table, (int)args[0]);
-        if (!file) return -LINUX_EBADF;
-        const GuestFdResource *res = guest_file_resource(file);
         LinuxTermiosAbi kt = {0};
-        int64_t r = (res && res->ops && res->ops->ioctl)
-                        ? res->ops->ioctl(res->metadata, KERNEL_TCGETS, &kt) : -LINUX_ENOTTY;
-        guest_file_release(file);
+        int64_t r = darwin_fd_ioctl(task, (int)args[0], KERNEL_TCGETS, &kt);
         if (r < 0) return r;
         DarwinTermios dt;
         darwin_termios_from_kernel(&dt, &kt);
@@ -414,13 +357,7 @@ static int64_t darwin_ioctl(KernelTask *task, const GuestMemory *memory, const u
         darwin_termios_to_kernel(&kt, &dt);
         uint32_t kreq = (uint32_t)args[1] == 0x80487414u ? KERNEL_TCSETS :
                         (uint32_t)args[1] == 0x80487415u ? KERNEL_TCSETSW : KERNEL_TCSETSF;
-        GuestFileDescription *file = guest_fd_acquire(task->process->files->table, (int)args[0]);
-        if (!file) return -LINUX_EBADF;
-        const GuestFdResource *res = guest_file_resource(file);
-        int64_t r = (res && res->ops && res->ops->ioctl)
-                        ? res->ops->ioctl(res->metadata, kreq, &kt) : -LINUX_ENOTTY;
-        guest_file_release(file);
-        return r;
+        return darwin_fd_ioctl(task, (int)args[0], kreq, &kt);
     }
     case 0x80047410u: { // TIOCFLUSH
         int32_t which = 0;
@@ -2116,44 +2053,6 @@ static int64_t darwin_xattr(KernelTask *task, const GuestMemory *memory, const u
     uint64_t request[6] = {args[0], args[1], remove ? 0 : args[2], remove ? 0 : args[3],
                            (options & (CREATE | REPLACE)) >> 1, form};
     return kernel_files_operation(task->process->files, memory, operation, request);
-}
-
-// Darwin accepts an unaligned start and reports holes as nonresident. As in mm_mincore,
-// mapped guest pages count as resident regardless of their current access permissions.
-static int darwin_mincore(const GuestMemory *memory, uint64_t address, uint64_t length, uint64_t vector) {
-    enum { INCORE = 1, ANONYMOUS = 0x80 };
-    if (!length) return 0;
-    if (!guest_user_range((GuestAddress){address}, length)) return -LINUX_EINVAL;
-    uint64_t page = memory->page_size, mask = page - 1;
-    uint64_t start = address & ~mask, end = (address + length + mask) & ~mask;
-    uint64_t count = (end - start) / page;
-    if (count > SIZE_MAX || guest_memory_prefix(memory, (GuestAddress){vector}, (size_t)count, GUEST_WRITE) != count)
-        return -LINUX_EFAULT;
-
-    // Fill by region so a large sparse query needs only one pass over overlapping guest mappings.
-    guest_memory_fill(memory, vector, ANONYMOUS, (size_t)count);
-    for (const GuestRegion *region = mm_region_from(memory, start); region;
-         region = guest_region_next(memory, region)) {
-        uint64_t lo = region->start.value, hi = lo + region->size;
-        if (lo >= end) {
-            if (memory->region_root) break;
-            continue;
-        }
-        if (!region->size || hi <= start) continue;
-        uint64_t first = lo > start ? (lo - start) / page : 0;
-        uint64_t limit = hi < end ? (hi - start + mask) / page : count;
-        int flags = INCORE | ((region->permissions & GUEST_ANONYMOUS) ? ANONYMOUS : 0);
-        guest_memory_fill(memory, vector + first, flags, (size_t)(limit - first));
-    }
-    if (memory->stack.size) {
-        uint64_t lo = memory->stack.start.value, hi = lo + memory->stack.size;
-        if (hi > start && lo < end) {
-            uint64_t first = lo > start ? (lo - start) / page : 0;
-            uint64_t limit = hi < end ? (hi - start + mask) / page : count;
-            guest_memory_fill(memory, vector + first, INCORE | ANONYMOUS, (size_t)(limit - first));
-        }
-    }
-    return 0;
 }
 
 static int darwin_madvise(const GuestMemory *memory, uint64_t address, uint64_t length, int advice) {
@@ -12466,17 +12365,6 @@ static int darwin_iokit_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPo
     return darwin_iokit_reply(memory, address, capacity, header, status, NULL, 0);
 }
 
-static int darwin_vm_region_find(const GuestMemory *memory, uint64_t addr, uint64_t *out_start,
-                                 uint64_t *out_size, unsigned *out_perms, uint64_t *out_offset) {
-    GuestRegion best;
-    if (!mm_region_at_or_after(memory, addr, &best)) return 0;
-    *out_start = best.start.value;
-    *out_size = best.size;
-    *out_perms = best.permissions;
-    *out_offset = best.offset;
-    return 1;
-}
-
 static int64_t darwin_mach_unmap(KernelTask *task, uint64_t start, uint64_t size);
 
 static int darwin_mach_vm_rpc(KernelTask *task, uint64_t send_address,
@@ -12493,9 +12381,8 @@ static int darwin_mach_vm_rpc(KernelTask *task, uint64_t send_address,
         memcpy(&addr, req + 32, 8);
         memcpy(&flavor, req + 40, 4);
         memcpy(&count, req + 44, 4);
-        uint64_t rstart = 0, rsize = 0, roff = 0;
-        unsigned rperms = 0;
-        if (!darwin_vm_region_find(memory, addr, &rstart, &rsize, &rperms, &roff)) {
+        GuestRegion best;
+        if (!mm_region_at_or_after(memory, addr, &best)) {
             if (capacity < sizeof(DarwinMachStatusReply)) return MACH_RECEIVE_TOO_LARGE;
             DarwinMachStatusReply err = {
                 .header = {.bits = MACH_MOVE_SEND_ONCE << 8, .size = offsetof(DarwinMachStatusReply, trailer_type),
@@ -12504,6 +12391,8 @@ static int darwin_mach_vm_rpc(KernelTask *task, uint64_t send_address,
             };
             return guest_copy_out(memory, receive_address, &err, sizeof(err)) ? DARWIN_KERN_INVALID_ADDRESS : 0;
         }
+        uint64_t rstart = best.start.value, rsize = best.size, roff = best.offset;
+        unsigned rperms = best.permissions;
         uint32_t prot = (rperms & GUEST_READ ? 1u : 0u) | (rperms & GUEST_WRITE ? 2u : 0u) |
                         (rperms & GUEST_EXEC ? 4u : 0u);
         uint32_t max_prot = (rperms & GUEST_NO_ACCESS) ? 0u :
@@ -12563,9 +12452,8 @@ static int darwin_mach_vm_rpc(KernelTask *task, uint64_t send_address,
         memcpy(&addr, req + 32, 8);
         memcpy(&depth, req + 40, 4);
         memcpy(&count, req + 44, 4);
-        uint64_t rstart = 0, rsize = 0, roff = 0;
-        unsigned rperms = 0;
-        if (!darwin_vm_region_find(memory, addr, &rstart, &rsize, &rperms, &roff)) {
+        GuestRegion best;
+        if (!mm_region_at_or_after(memory, addr, &best)) {
             if (capacity < sizeof(DarwinMachStatusReply)) return MACH_RECEIVE_TOO_LARGE;
             DarwinMachStatusReply err = {
                 .header = {.bits = MACH_MOVE_SEND_ONCE << 8, .size = offsetof(DarwinMachStatusReply, trailer_type),
@@ -12574,6 +12462,8 @@ static int darwin_mach_vm_rpc(KernelTask *task, uint64_t send_address,
             };
             return guest_copy_out(memory, receive_address, &err, sizeof(err)) ? DARWIN_KERN_INVALID_ADDRESS : 0;
         }
+        uint64_t rstart = best.start.value, rsize = best.size, roff = best.offset;
+        unsigned rperms = best.permissions;
         uint32_t prot = (rperms & GUEST_READ ? 1u : 0u) | (rperms & GUEST_WRITE ? 2u : 0u) |
                         (rperms & GUEST_EXEC ? 4u : 0u);
         uint32_t max_prot = (rperms & GUEST_NO_ACCESS) ? 0u :
@@ -17534,7 +17424,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         break;
     }
     case 75: result.value = darwin_madvise(memory, args[0], args[1], (int)args[2]); break;
-    case 78: result.value = darwin_mincore(memory, args[0], args[1], args[2]); break;
+    case 78: result.value = mm_mincore_sparse(memory, args[0], args[1], args[2], 1, 0x80); break;
     case 95: case 408: call.number = 82; break; // fsync, fsync_nocancel
     case 131: call.number = 32; break;          // flock
     case 81:                                 // getpgrp
