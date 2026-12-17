@@ -1434,6 +1434,72 @@ fn apply_vs_input_components(wgsl: &str, comps: &HashMap<u32, u32>) -> String {
     )
 }
 
+/// Lower SPIR-V `OpImageGather` (opcode 96, unsupported by Naga's SPV frontend) to
+/// `OpImageSampleImplicitLod` (opcode 87) so Naga parses it cleanly, returning the gathered
+/// component index (0..3) so the post-write WGSL pass upgrades `textureSample` -> `textureGather`.
+fn lower_image_gather(spv_bytes: &[u8]) -> Option<(Vec<u8>, u32)> {
+    if spv_bytes.len() < 20 || (spv_bytes.len() & 3) != 0 {
+        return None;
+    }
+    let words: Vec<u32> = spv_bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    if words[0] != 0x07230203 {
+        return None;
+    }
+    let mut int_consts: HashMap<u32, u32> = HashMap::new();
+    let mut found_gather = false;
+    let mut gather_comp = 0u32;
+    let mut pc = 5usize;
+    while pc < words.len() {
+        let wc = (words[pc] >> 16) as usize;
+        let op = words[pc] & 0xffff;
+        if wc == 0 || pc + wc > words.len() {
+            return None;
+        }
+        if op == 43 && wc >= 4 {
+            // OpConstant %ty %id val
+            int_consts.insert(words[pc + 2], words[pc + 3]);
+        } else if op == 96 && wc >= 6 {
+            found_gather = true;
+            gather_comp = *int_consts.get(&words[pc + 5]).unwrap_or(&0) & 3;
+        }
+        pc += wc;
+    }
+    if !found_gather {
+        return None;
+    }
+    let mut out: Vec<u32> = Vec::with_capacity(words.len());
+    out.extend_from_slice(&words[0..5]);
+    pc = 5;
+    while pc < words.len() {
+        let wc = (words[pc] >> 16) as usize;
+        let op = words[pc] & 0xffff;
+        if op == 96 && wc >= 6 {
+            // OpImageGather: [res_ty, res_id, sampled_img, coord, comp, ...operands]
+            // -> OpImageSampleImplicitLod (87): [res_ty, res_id, sampled_img, coord, ...operands]
+            let new_wc = (wc - 1) as u32;
+            out.push((new_wc << 16) | 87u32);
+            out.push(words[pc + 1]);
+            out.push(words[pc + 2]);
+            out.push(words[pc + 3]);
+            out.push(words[pc + 4]);
+            if wc > 6 {
+                out.extend_from_slice(&words[pc + 6..pc + wc]);
+            }
+        } else {
+            out.extend_from_slice(&words[pc..pc + wc]);
+        }
+        pc += wc;
+    }
+    let mut bytes = Vec::with_capacity(out.len() * 4);
+    for w in out {
+        bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    Some((bytes, gather_comp))
+}
+
 pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
     let vs_input_comps = extract_vs_input_components(spv_bytes);
     let step1 = split_combined_image_samplers(spv_bytes);
@@ -1441,7 +1507,10 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
     let step2 = lower_texel_buffers(after1);
     let after2 = step2.as_deref().unwrap_or(after1);
     let step3 = lower_image_query_lod(after2);
-    let parse_bytes = step3.as_deref().unwrap_or(after2);
+    let after3 = step3.as_deref().unwrap_or(after2);
+    let step4 = lower_image_gather(after3);
+    let gather_comp = step4.as_ref().map(|(_, c)| *c);
+    let parse_bytes = step4.as_ref().map(|(b, _)| b.as_slice()).unwrap_or(after3);
     let opts = naga::front::spv::Options {
         adjust_coordinate_space: false,
         strict_capabilities: false,
@@ -1666,6 +1735,88 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
             }
             if needs_storage {
                 gv.space = AddressSpace::Storage { access: naga::StorageAccess::LOAD };
+            }
+        }
+    }
+    // Lower BuiltIn::ClipDistance (array<f32, N>) on VS output structs to @location(12) f32
+    // (extracting clip[0]) so WGSL emits valid inter-stage output and webgpu_vk.mjs can discard.
+    let mut has_clip_distance = false;
+    let f32_ty = module.types.insert(
+        naga::Type { name: None, inner: TypeInner::Scalar(naga::Scalar::F32) },
+        naga::Span::UNDEFINED,
+    );
+    let mut clip_struct_patches: Vec<(Handle<naga::Type>, usize)> = Vec::new();
+    for (th, ty) in module.types.iter() {
+        if let TypeInner::Struct { ref members, .. } = ty.inner {
+            for (mi, m) in members.iter().enumerate() {
+                if matches!(m.binding, Some(naga::Binding::BuiltIn(naga::BuiltIn::ClipDistance))) {
+                    clip_struct_patches.push((th, mi));
+                }
+            }
+        }
+    }
+    if !clip_struct_patches.is_empty() {
+        has_clip_distance = true;
+        for &(th, mi) in &clip_struct_patches {
+            if let TypeInner::Struct { ref members, span } = module.types[th].inner {
+                let mut new_members = members.clone();
+                let is_arr = matches!(module.types[new_members[mi].ty].inner, TypeInner::Array { .. });
+                new_members[mi].ty = f32_ty;
+                new_members[mi].binding = Some(naga::Binding::Location {
+                    location: 12,
+                    interpolation: Some(naga::Interpolation::Perspective),
+                    sampling: None,
+                    second_blend_source: false,
+                });
+                let new_ty = naga::Type {
+                    name: module.types[th].name.clone(),
+                    inner: TypeInner::Struct { members: new_members, span },
+                };
+                module.types.replace(th, new_ty);
+                if is_arr {
+                    for ep in module.entry_points.iter_mut() {
+                        let mut to_fix: Vec<(Handle<naga::Expression>, Handle<naga::Expression>)> = Vec::new();
+                        for (eh, expr) in ep.function.expressions.iter() {
+                            if let naga::Expression::Compose { ty: cty, ref components } = *expr {
+                                if cty == th && mi < components.len() {
+                                    to_fix.push((eh, components[mi]));
+                                }
+                            }
+                        }
+                        for (eh, arr_h) in to_fix {
+                            let mut new_comps = match ep.function.expressions[eh] {
+                                naga::Expression::Compose { ref components, .. } => components.clone(),
+                                _ => continue,
+                            };
+                            // Overwrite the old Compose in-place with AccessIndex(arr_h, 0) so
+                            // any existing Statement::Emit covering `eh` stays valid & topological.
+                            ep.function.expressions[eh] = naga::Expression::AccessIndex {
+                                base: arr_h,
+                                index: 0,
+                            };
+                            new_comps[mi] = eh;
+                            let new_eh = ep.function.expressions.append(
+                                naga::Expression::Compose { ty: th, components: new_comps },
+                                naga::Span::UNDEFINED,
+                            );
+                            let mut new_body = naga::Block::new();
+                            for (stmt, span) in std::mem::take(&mut ep.function.body).span_into_iter() {
+                                if let naga::Statement::Return { value: Some(rv) } = stmt {
+                                    if rv == eh {
+                                        new_body.push(
+                                            naga::Statement::Emit(naga::Range::new_from_bounds(new_eh, new_eh)),
+                                            span,
+                                        );
+                                        new_body.push(naga::Statement::Return { value: Some(new_eh) }, span);
+                                        continue;
+                                    }
+                                }
+                                new_body.push(stmt, span);
+                            }
+                            ep.function.body = new_body;
+                        }
+                    }
+                }
             }
         }
     }
@@ -2408,6 +2559,12 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
     }
     if !vs_input_comps.is_empty() {
         wgsl_out = apply_vs_input_components(&wgsl_out, &vs_input_comps);
+    }
+    if let Some(comp) = gather_comp {
+        wgsl_out = wgsl_out.replace("textureSample(", &format!("textureGather({}i, ", comp));
+    }
+    if has_clip_distance {
+        wgsl_out = format!("/*_vmia_clip*/\n{}", wgsl_out);
     }
     if wgsl_out.contains("texture_1d<") || wgsl_out.contains("texture_storage_1d<") {
         wgsl_out = lower_d1_textures_in_wgsl(&wgsl_out);
