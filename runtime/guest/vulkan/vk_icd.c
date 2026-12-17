@@ -371,6 +371,7 @@ typedef struct {
     uint32_t pipe_id;
     uint32_t gx, gy, gz;
     VkWireBinding bindings[VK_MAX_BINDINGS];
+    uint32_t storage_mask;
     uint32_t nbind;
     unsigned char push[256];
     uint32_t push_len;
@@ -1423,7 +1424,8 @@ static void vkUpdateDescriptorSetWithTemplate_impl(VmiaDevice *dev, VkHandle64 d
                 if (!buf) continue;
                 uint32_t idx = ds->count++;
                 ds->bindings[idx] = (VkWireBinding){e->dst_binding + e->dst_array_elem + j, buf->id, off, range};
-                ds->is_dynamic[idx] = (e->desc_type == 8 || e->desc_type == 9) ? 1u : 0u;
+                ds->is_dynamic[idx] = ((e->desc_type == 8 || e->desc_type == 9) ? 1u : 0u)
+                                    | ((e->desc_type == 7 || e->desc_type == 9) ? 2u : 0u);
             }
         } else if (e->desc_type == 0 || e->desc_type == 1 || e->desc_type == 2 || e->desc_type == 3) {
             // 0 = SAMPLER, 1 = COMBINED_IMAGE_SAMPLER, 2 = SAMPLED_IMAGE, 3 = STORAGE_IMAGE
@@ -1541,7 +1543,8 @@ static void vkUpdateDescriptorSets_impl(VmiaDevice *dev, uint32_t wcount, const 
                 vk_memcpy(&range, binfo + j * 24u + 16, 8);
                 VmiaBuffer *buf = h64_to_ptr(buf_h);
                 if (!buf) continue;
-                ds_set_binding(ds, (VkWireBinding){base_b + j, buf->id, off, range}, (dtype == 8 || dtype == 9) ? 1u : 0u);
+                ds_set_binding(ds, (VkWireBinding){base_b + j, buf->id, off, range},
+                               (uint8_t)(((dtype == 8 || dtype == 9) ? 1u : 0u) | ((dtype == 7 || dtype == 9) ? 2u : 0u)));
             }
         }
     }
@@ -1597,7 +1600,7 @@ static void vkCmdBindDescriptorSets_impl(VmiaCmdBuf *cb, uint32_t bp, VkHandle64
         cb->bound_dyn_cnt[first + i] = 0;
         if (ds && doffs) {
             for (uint32_t b = 0; b < ds->count && dpos < dcount && cb->bound_dyn_cnt[first + i] < 16; ++b) {
-                if (ds->is_dynamic[b]) {
+                if (ds->is_dynamic[b] & 1u) {
                     cb->bound_dyn_offs[first + i][cb->bound_dyn_cnt[first + i]++] = doffs[dpos++];
                 }
             }
@@ -1629,6 +1632,7 @@ static VmiaRecordedOp *cb_push_op(VmiaCmdBuf *cb) {
 
 static void cb_collect_bindings(VmiaCmdBuf *cb, VmiaRecordedOp *op) {
     op->nbind = 0;
+    op->storage_mask = 0;
     for (uint32_t g = 0; g < 4; ++g) {
         VmiaDescSet *ds = cb->bound_sets[g];
         if (!ds) continue;
@@ -1637,9 +1641,10 @@ static void cb_collect_bindings(VmiaCmdBuf *cb, VmiaRecordedOp *op) {
             VkWireBinding wb = ds->bindings[b];
             uint32_t img_flag = wb.binding & 0x80000000u;
             wb.binding = img_flag | (g << 16) | (wb.binding & 0xffffu);
-            if (ds->is_dynamic[b] && di < cb->bound_dyn_cnt[g]) {
+            if ((ds->is_dynamic[b] & 1u) && di < cb->bound_dyn_cnt[g]) {
                 wb.offset += cb->bound_dyn_offs[g][di++];
             }
+            if (ds->is_dynamic[b] & 2u) op->storage_mask |= (1u << op->nbind);
             op->bindings[op->nbind++] = wb;
         }
     }
@@ -1790,6 +1795,11 @@ static VkResult vkQueueSubmit_impl(VmiaQueue *q, uint32_t count, const void *sub
                     if (vbytes) vk_memcpy(p + 28, op->vbufs, vbytes);
                     if (bbytes) vk_memcpy(p + 28 + vbytes, op->bindings, bbytes);
                     if (pbytes) vk_memcpy(p + 28 + vbytes + bbytes, &push_wb, pbytes);
+                    for (uint32_t bi = 0; bi < op->nbind; ++bi) {
+                        if ((op->storage_mask & (1u << bi)) && op->bindings[bi].buf_id) {
+                            mark_buf_gpu_dirty(q->dev, op->bindings[bi].buf_id, op->bindings[bi].offset, op->bindings[bi].range);
+                        }
+                    }
                 } else if (op->kind == 6) {
                     VkWireBinding push_wb;
                     int has_push = vk_upload_push_ubo(q->dev, t, op, &push_wb);
@@ -1813,6 +1823,11 @@ static VkResult vkQueueSubmit_impl(VmiaQueue *q, uint32_t count, const void *sub
                     if (vbytes) vk_memcpy(p + 40, op->vbufs, vbytes);
                     if (bbytes) vk_memcpy(p + 40 + vbytes, op->bindings, bbytes);
                     if (pbytes) vk_memcpy(p + 40 + vbytes + bbytes, &push_wb, pbytes);
+                    for (uint32_t bi = 0; bi < op->nbind; ++bi) {
+                        if ((op->storage_mask & (1u << bi)) && op->bindings[bi].buf_id) {
+                            mark_buf_gpu_dirty(q->dev, op->bindings[bi].buf_id, op->bindings[bi].offset, op->bindings[bi].range);
+                        }
+                    }
                 } else if (op->kind == 7) {
                     if (op->src_off == 0) {
                         unsigned char *p = transport_begin(t, VK_OP_COPY_BUFFER_TO_IMAGE, 36);
@@ -2773,6 +2788,38 @@ static VkResult vkCreateGraphicsPipelines_impl(VmiaDevice *d, VkHandle64 cache, 
                         vk_memcpy(&desc.vbindings[b].binding, bdescs + b * 12u + 0, 4);
                         vk_memcpy(&desc.vbindings[b].stride, bdescs + b * 12u + 4, 4);
                         vk_memcpy(&desc.vbindings[b].input_rate, bdescs + b * 12u + 8, 4);
+                    }
+                    // Parse VkPipelineVertexInputDivisorStateCreateInfoEXT (sType = 1000190001) in vi->pNext
+                    size_t vi_pnext_off = sizeof(void *) == 4 ? 4 : 8;
+                    const unsigned char *vpn = NULL;
+                    vk_memcpy(&vpn, vi + vi_pnext_off, sizeof(vpn));
+                    while (vpn) {
+                        uint32_t vst = 0;
+                        vk_memcpy(&vst, vpn, 4);
+                        if (vst == 1000190001u) {
+                            uint32_t dcnt = 0;
+                            const unsigned char *ddescs = NULL;
+                            size_t off_dc = sizeof(void *) == 4 ? 8 : 16;
+                            size_t off_dd = sizeof(void *) == 4 ? 12 : 24;
+                            vk_memcpy(&dcnt, vpn + off_dc, 4);
+                            vk_memcpy(&ddescs, vpn + off_dd, sizeof(ddescs));
+                            if (ddescs) {
+                                for (uint32_t di = 0; di < dcnt; ++di) {
+                                    uint32_t db = 0, dv = 1;
+                                    vk_memcpy(&db, ddescs + di * 8u + 0, 4);
+                                    vk_memcpy(&dv, ddescs + di * 8u + 4, 4);
+                                    for (uint32_t b = 0; b < bcnt; ++b) {
+                                        if (desc.vbindings[b].binding == db && dv > 1u) {
+                                            desc.vbindings[b].input_rate = (desc.vbindings[b].input_rate & 1u) | ((dv & 0xFFFFu) << 8);
+                                        }
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                        const unsigned char *vn = NULL;
+                        vk_memcpy(&vn, vpn + vi_pnext_off, sizeof(vn));
+                        vpn = vn;
                     }
                 }
                 if (adescs) {
