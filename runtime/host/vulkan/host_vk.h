@@ -50,6 +50,13 @@ typedef struct HostVkApi {
     int (*resolve_image)(void *ctx, uint32_t src_id, uint32_t dst_id, uint32_t width, uint32_t height);
     int (*copy_image_to_buffer)(void *ctx, uint32_t img_id, uint32_t buf_id, uint32_t x, uint32_t y,
                                 uint32_t width, uint32_t height, uint32_t bytes_per_row, uint32_t dst_off);
+    int (*draw_indirect)(void *ctx, uint32_t pipe_id, uint32_t ind_buf_id, uint64_t ind_off,
+                         uint32_t draw_cnt, uint32_t stride,
+                         const uint32_t *vbufs, uint32_t nvbuf, const VkWireBinding *bindings, uint32_t nbind);
+    int (*draw_indexed_indirect)(void *ctx, uint32_t pipe_id, uint32_t ind_buf_id, uint64_t ind_off,
+                                 uint32_t draw_cnt, uint32_t stride, uint32_t ibuf_id, uint32_t idx_type,
+                                 const uint32_t *vbufs, uint32_t nvbuf, const VkWireBinding *bindings, uint32_t nbind);
+    int (*async_pending)(void *ctx);
     void (*destroy)(void *ctx);
 } HostVkApi;
 
