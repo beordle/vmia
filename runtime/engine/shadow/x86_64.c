@@ -2854,7 +2854,7 @@ static uintptr_t continue_learning(X86ShadowSpace *engine, X86ThreadState *state
     // AC set (X86ThreadState.guest_ac): the same one at a time, without the SIGTRAP.
     if ((state->guest_tf || state->guest_ac) && !on_compat_cpu(engine, state)) {
         state->step_pending = state->guest_tf;
-        state->single_rip = thread_block_id(state);
+        state->single_rip = state->step_from = thread_block_id(state);
         patch_site = learn_jump = 0;
     }
     if (gdb_rsp_active() && !on_compat_cpu(engine, state)) {
@@ -3783,6 +3783,10 @@ uintptr_t x86_64_shadow_safe_point(X86ThreadState *state) {
         engine->host.safe_point(state, &signal);
     } else {
         __atomic_store_n(&state->safe_point, 0, __ATOMIC_SEQ_CST);
+        // A safe point at the instruction the guest steps (a kick that came as its block was
+        // entered: a tracer's PTRACE_SINGLESTEP from a stop in a system call) is before it ran: a
+        // CPU takes the interrupt first, and raises no #DB. It runs alone next, then the SIGTRAP.
+        if (state->step_pending && thread_block_id(state) == state->step_from) state->step_pending = 0;
         arrived(engine, state);
         if (engine->host.safe_point) engine->host.safe_point(state, NULL);
     }

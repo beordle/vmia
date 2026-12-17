@@ -210,6 +210,13 @@ typedef struct KernelTraceStop {
     // The job-control stop its process is in was reported to its tracer (a group-stop); and the
     // tracer restarted it from it (PTRACE_CONT): it runs through the stop, as Linux's does.
     int group_reported, group_left;
+    // PTRACE_SINGLESTEP: step_pending arms TF as the thread leaves kernel_signal_hold; forced_tf
+    // remembers that TF was set by ptrace (not the guest) so the next stop clears it before GETREGS.
+    int step_pending, forced_tf;
+    // x86-64 debug registers (DR0..DR7) stored per-thread for PEEKUSER/POKEUSER, and the
+    // breakpoint Linux would hold for each of DR0..DR3 (GuestAbi.ptrace_debugreg_set).
+    uint64_t debugreg[8];
+    uint8_t debugreg_slot[4];
 } KernelTraceStop;
 
 typedef struct KernelTask {

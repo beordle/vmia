@@ -1,6 +1,6 @@
 # 32. ptrace：在 core 里做一次，所有宿主共用
 
-状态：第 1 到 3 步已做（见第 5 节）：跟踪关系、信号投递停止、等待、tracer 退出时解除跟踪；寄存器和内存；系统调用停止、事件、自动跟踪、`INTERRUPT`/`LISTEN`、组停止、`TRACESECCOMP`。在所有 worker 上是同一份代码；真实的 `strace -f` 在 Linux worker 上与原生逐行相同（第 5 节第 3 步）。单步和 gdb 在第 4 步。
+状态：第 1 到 4 步已做（见第 5 节）：跟踪关系、信号投递停止、等待、tracer 退出时解除跟踪；寄存器（含 `NT_X86_XSTATE`、调试寄存器 `DR0..DR7` 校验与存取）和内存；系统调用停止、事件、自动跟踪、`INTERRUPT`/`LISTEN`、组停止、`TRACESECCOMP`；x86-64 `PTRACE_SINGLESTEP` 单步。在所有 worker 上是同一份代码；真实的 `strace -f` 在 Linux worker 上与原生逐行相同（第 5 节第 3 步）。
 
 ## 1. 为什么重做
 
@@ -143,7 +143,7 @@ void (*ptrace_fpregs_get)(const GuestContext *regs, void *out);
 int (*ptrace_fpregs_set)(GuestContext *regs, const void *in);
 ```
 
-实际的成员是 `ptrace_regs_bytes`、`ptrace_fpregs_bytes` 和上面四个函数（`abi/x86_64/ptrace.c`、`abi/aarch64/ptrace.c`），外加 `ptrace_user_bytes`、`ptrace_user_debug`：x86-64 的 `struct user` 的大小（912）和调试寄存器的偏移（848），`PEEKUSER/POKEUSER` 按它把偏移映射到同一组寄存器（调试寄存器读为 0，只能写 0，其他位置读为 0、写返回 `EIO`，同 Linux 的 `arch_ptrace`）；AArch64 为 0，它的 Linux 没有 `PEEKUSER` 和 `GETREGS` 这一族，都返回 `EIO`。
+实际的成员是 `ptrace_regs_bytes`、`ptrace_fpregs_bytes` 和上面四个函数（`abi/x86_64/ptrace.c`、`abi/aarch64/ptrace.c`），外加 `ptrace_user_bytes`、`ptrace_user_debug`：x86-64 的 `struct user` 的大小（912）和调试寄存器的偏移（848），`PEEKUSER/POKEUSER` 按它把偏移映射到同一组寄存器（调试寄存器见第 5 节第 4 步，其他位置读为 0、写返回 `EIO`，同 Linux 的 `arch_ptrace`）；AArch64 为 0，它的 Linux 没有 `PEEKUSER` 和 `GETREGS` 这一族，都返回 `EIO`。
 
 x86-64 的 FS、GS 基址在引擎的线程状态里，不在 `GuestContext` 里：宿主经 `HostTask.thread_bases`（`core/host.h`，读或写调用线程的两个基址；没有它时读出 0、写返回 `EIO`；Linux、Windows x64、Rosetta worker 接了，引擎侧是 `x86_shadow_thread_bases`）。AArch64 的 `tpidr_el0` 在 `GuestContext` 里，worker 返回 `ENOSYS` 即可。`orig_rax` 是停止所在的系统调用号（信号投递停止在系统调用返回时是它，其他时候 -1），由 `deliver` 传给 `kernel_ptrace_stop_signal`，停着时记在 `task->trace_stop.syscall`；tracer 改它暂时不影响重启（第 3 步的系统调用停止才用到）。
 
@@ -226,12 +226,16 @@ x86-64 的 FS、GS 基址在引擎的线程状态里，不在 `GuestContext` 里
    - [ ] 给 vfork 父线程的请求（寄存器等）要等子进程 exec 或退出之后才得到回答：子进程就在父线程那条宿主线程上跑，是 vfork 设计决定的。strace、gdb 很少在这个窗口里读父线程，暂时保留。
 
    只编译过、没运行的：AArch64 的入口视图、重新执行（`pc-=4`、`orig_x0`）和 `audit_arch`；Windows worker 程序开始先进安全点那一行（这里没有 wine）；macOS。
-4. **单步和 gdb**：`SINGLESTEP`；gdb 的 `break`、`step`、`info registers`、`x`、`set var`、多线程。测试：gdb 批处理脚本，原生对照。
+4. **单步、`NT_X86_XSTATE`、调试寄存器**（已做）：
+   - `PTRACE_SINGLESTEP`（x86-64；aarch64 返回 `EIO`）：`KernelPtraceRecord.step` + `GuestAbi.ptrace_single_step` 在离开 `kernel_signal_hold` 返回 guest 代码时置 `RFLAGS.TF`（记录 `forced_tf`），影子引擎单步执行一条指令后发 `SIGTRAP`（`TRAP_TRACE`），下次进入 `kernel_ptrace_hold` 时清掉合成的 `TF`（`GETREGS` 不暴露合成 TF）；从停在系统调用里的停止（例如系统调用返回时的信号投递停止）单步时，tracer 恢复它的那次唤醒在引擎里是一个安全点，落在要单步的那条指令的块入口，指令还没执行：`x86_64_shadow_safe_point` 此时不算这一步（`X86ThreadState.step_from`），指令照常单独执行后再发 `SIGTRAP`，同 CPU 在指令前先处理中断、不产生 `#DB`（原来会在原地报一次 `TRAP_TRACE`，`singlestep-from-call` 测这个）。单步跨过 `syscall` 时由 `kernel_ptrace_after_call` 在系统调用返回后、下一条指令执行前立刻发 `SIGTRAP`：停在 `syscall` 的下一条指令，`rax` 是调用的结果，`si_code` 是 `TRAP_BRKPT`、`si_addr` 是该指令地址（Linux 的 `syscall_exit_work` 自己报告这一步，x86 的 `user_single_step_report`，不是 `#DB` 的 `TRAP_TRACE`；原生已验证）。
+   - `NT_X86_XSTATE`（`0x202`）：`PTRACE_GETREGSET`/`SETREGSET` 经 `GuestAbi.ptrace_xstate_get/set`（`abi/x86_64/signal_frame.c`）按 `GuestSignalLayout` 读写完整 XSAVE 映像，校验 `xstate_bv`、`xcomp_bv`、保留字节与 `MXCSR`（非法返回 `EINVAL`，无 XSAVE 返回 `ENODEV`）；`REGS_CAPACITY` 扩到 `GUEST_CONTEXT_RECORD_MAX`（4096）。这个寄存器组是内核启用的全部用户特性的非压缩 XSAVE 区，大小只有 `GETREGSET` 给得出（宿主有 AMX 时原生是 11008 字节，大于 4096；guest 看到的 CPU 基线没有 AMX，所以小得多）；`SETREGSET` 只收整个区（Linux 的 `xstateregs_set`：`iov_len` 截到区的大小后不等于它就是 `EFAULT`，先于头部校验），`core/task/ptrace.c` 的 `write_regs` 照此返回 `EFAULT`。
+   - 调试寄存器 `DR0..DR7`：按线程保存在 `KernelTraceStop.debugreg[8]`，`debugreg_slot[4]` 记下 Linux 此时会为 `DR0..DR3` 各持有的断点（`thread.ptrace_bps`）及其类型和长度（`PEEKUSER`/`POKEUSER` 经 `ASK_GET_DEBUGREG`/`ASK_SET_DEBUGREG` 存取），`GuestAbi.ptrace_debugreg_get/set`（`abi/x86_64/ptrace.c`）按 Linux 的 `ptrace_get_debugreg`/`ptrace_set_debugreg` 和 `hw_breakpoint` 的校验：`DR4`、`DR5` 写是 `EIO`、读是 0；写 `DR0..DR3` 时第一次建一个 1 字节写断点，之后按它的类型和长度校验地址，没对齐、不在 `TASK_SIZE_MAX` 以下（内核地址）是 `EINVAL`；写 `DR7` 时它启用的或已存在的每个断点取它的类型和长度，I/O 断点（`RW=10`）、长度不是 1 的执行断点、地址因此不合法都是 `EINVAL`；失败时什么都不变（Linux 的 `ptrace_write_dr7` 第二遍恢复旧值）；`DR7` 的保留位（`DR_CONTROL_RESERVED`，`GD` 在内）不起作用，但按写入的值读回；`DR6` 读出的是 `virtual_dr6 ^ 0xffff0ff0`，起初为 `0xffff0ff0`。以上都在原生 Linux 6.18 上逐项实验过。
+   - 测试：`tests/linux/ptrace.c` 新增 `check_step_xstate_debugreg`（`xstate-get`、`xstate-set-short`、`xstate-set-bad-header`、`xstate-set-roundtrip`、`debugreg-rw`、`debugreg-validate`、`debugreg-dr7-reserved`、`singlestep-insns`、`singlestep-clean-tf`、`singlestep-syscall`、`singlestep-from-call`），原生（`ptrace-host`）和 Linux worker（`shadow-ptrace` 及两种窗口）都通过。没做的：`DR6` 不随单步置 `DR_STEP`（原生单步后读出 `0xffff4ff0`），fork、`execve` 时调试寄存器是否像 Linux（`copy_thread`、`flush_ptrace_hw_breakpoint`）那样清零没有核实；NT_PRFPREG 的部分写（原生 `EINVAL`）和 `iov_len` 不是 8 的倍数（原生 `EINVAL`）也未照做。
 5. 性能：`strace -f` 相对原生的倍数，按 `tests/perf/README.md` 交错测量并提交结果。
 
 ## 6. 已知会不同的
 
-- 硬件断点、观察点（x86-64 的 DR0–DR7，aarch64 的 `NT_ARM_HW_BREAK`）：引擎没有，`POKEUSER` 写调试寄存器返回 `EIO`；gdb 回退到软件断点，观察点不可用；
+- 硬件断点、观察点（x86-64 的 DR0–DR7，aarch64 的 `NT_ARM_HW_BREAK`）：`PEEKUSER`/`POKEUSER` 按 Linux 校验并保存 `DR0..DR7`，但引擎尚未在命中硬件观察点时产生 `#DB`；gdb 回退到软件断点；
 - aarch64 单步：见 3.6；
 - 跟踪不跨实例：tracer 和 tracee 必须在同一个实例里（进程表的范围），这与 Linux 的 pid 命名空间可见性一致；
 - 快照：被跟踪时拒绝（3.8）。

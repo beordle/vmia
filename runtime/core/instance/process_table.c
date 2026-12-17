@@ -2091,11 +2091,13 @@ int kernel_ptable_ptrace_resume(KernelProcessTable *table, int32_t tracer, int32
         trace->report = 0;
         trace->resume = how == KERNEL_PTRACE_LISTEN ? 0 : signal;
         trace->syscalls = how == KERNEL_PTRACE_SYSCALLS;
+        trace->step = how == KERNEL_PTRACE_SINGLESTEP;
         trace->listening = how == KERNEL_PTRACE_LISTEN;
         if (how == KERNEL_PTRACE_DETACH) {
             trace->tracer = trace->tracer_tgid = 0;
             trace->options = trace->seized = 0;
             trace->trap = 0;
+            trace->step = 0;
             atomic_fetch_or_explicit(&tracee->work, KERNEL_PID_WORK_NEW, memory_order_release);
         }
         wake_tracee(records, &notices, tracee);

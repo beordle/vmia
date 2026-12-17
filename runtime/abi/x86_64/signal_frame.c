@@ -237,6 +237,79 @@ static int fpstate_restore(const GuestMemory *memory, const GuestSignalLayout *l
     return 0;
 }
 
+// PTRACE_GETREGSET(NT_X86_XSTATE): the guest's XSAVE image (without FP_XSTATE_MAGIC2), with
+// sw_reserved populated as Linux's copy_xstate_to_uabi_buf does.
+static size_t xstate_regset_get(const GuestContext *regs, const GuestSignalLayout *layout, void *out, size_t capacity) {
+    if (!layout || !layout->xstate.features || !regs->xsave || regs->xsave_size < XSAVE_HEADER) return 0;
+    const GuestX86Xstate *guest = &layout->xstate;
+    if (guest->size < XSAVE_HEADER + XSAVE_HEADER_BYTES || guest->size > capacity) return 0;
+    unsigned char *image = out;
+    memset(image, 0, guest->size);
+    uint64_t in_use = engine_in_use(regs);
+    memcpy(image, regs->xsave, FXSAVE_SW_BYTES);
+    if (!(in_use & 1)) {
+        uint16_t fcw = FCW_DEFAULT;
+        memset(image, 0, MXCSR);
+        memcpy(image, &fcw, sizeof(fcw));
+        memset(image + 32, 0, 128);
+    }
+    if (!(in_use & 2)) memset(image + 160, 0, 256);
+    uint16_t fsw;
+    memcpy(&fsw, image + 2, sizeof(fsw));
+    if (layout->x87_pointers_on_error && !(fsw & 0x80)) memset(image + 6, 0, 18);
+    FpxSwBytes sw = {.magic1 = FP_XSTATE_MAGIC1, .extended_size = guest_signal_x86_fpstate_bytes(layout),
+                     .xfeatures = guest->features, .xstate_size = guest->size};
+    memcpy(image + FXSAVE_SW_BYTES, &sw, sizeof(sw));
+    GuestX86Xstate host;
+    guest_cpu_x86_host_xstate(&host);
+    uint64_t present = X87_SSE;
+    for (unsigned c = 2; c < GUEST_X86_XSTATE_COMPONENTS; ++c) {
+        if (!((guest->features & in_use) >> c & 1)) continue;
+        uint32_t from = engine_offset(regs, &host, c, guest->bytes[c]);
+        if (!from) continue;
+        memcpy(image + guest->offset[c], regs->xsave + from, guest->bytes[c]);
+        present |= UINT64_C(1) << c;
+    }
+    memcpy(image + XSTATE_BV, &present, sizeof(present));
+    return guest->size;
+}
+
+// PTRACE_SETREGSET(NT_X86_XSTATE): validates the XSAVE header (unsupported xstate_bv bits,
+// non-zero xcomp_bv or reserved bytes, reserved MXCSR bits -> -EINVAL) and loads into regs->xsave.
+static int xstate_regset_set(GuestContext *regs, const GuestSignalLayout *layout, const void *in, size_t size) {
+    if (!layout || !layout->xstate.features || !regs->xsave || regs->xsave_size < XSAVE_HEADER) return -LINUX_ENODEV;
+    const GuestX86Xstate *guest = &layout->xstate;
+    if (size < XSAVE_HEADER + XSAVE_HEADER_BYTES) return -LINUX_EINVAL;
+    const unsigned char *src = in;
+    uint32_t mxcsr;
+    memcpy(&mxcsr, src + MXCSR, sizeof(mxcsr));
+    if (mxcsr & ~UINT32_C(0xffff)) return -LINUX_EINVAL;
+    uint64_t present;
+    memcpy(&present, src + XSTATE_BV, sizeof(present));
+    if (present & ~guest->features) return -LINUX_EINVAL;
+    for (size_t i = sizeof(present); i < XSAVE_HEADER_BYTES; ++i)
+        if (src[XSAVE_HEADER + i]) return -LINUX_EINVAL;
+    GuestX86Xstate host;
+    guest_cpu_x86_host_xstate(&host);
+    unsigned char *area = regs->xsave;
+    uint64_t loaded = present & X87_SSE;
+    for (unsigned c = 2; c < GUEST_X86_XSTATE_COMPONENTS; ++c) {
+        if (!(present >> c & 1)) continue;
+        if (guest->offset[c] + guest->bytes[c] > size) return -LINUX_EINVAL;
+        uint32_t to = engine_offset(regs, &host, c, guest->bytes[c]);
+        if (!to) continue;
+        memcpy(area + to, src + guest->offset[c], guest->bytes[c]);
+        loaded |= UINT64_C(1) << c;
+    }
+    memcpy(area, src, FXSAVE_SW_BYTES);
+    memcpy(area + MXCSR, &mxcsr, sizeof(mxcsr));
+    if (regs->xsave_size >= XSAVE_HEADER + XSAVE_HEADER_BYTES) {
+        memcpy(area + XSTATE_BV, &loaded, sizeof(loaded));
+        memset(area + XSTATE_BV + sizeof(loaded), 0, XSAVE_HEADER_BYTES - sizeof(loaded));
+    }
+    return 0;
+}
+
 static int frame_push(const GuestMemory *memory, GuestContext *regs, const KernelSignalDelivery *delivery) {
     if (!delivery->restorer) return -LINUX_EFAULT; // x86-64 handlers need SA_RESTORER
     const GuestSignalLayout *layout = delivery->layout;
@@ -479,6 +552,11 @@ const GuestAbi guest_abi_x86_64 = {
     .ptrace_regs_set = guest_x86_ptrace_regs_set,
     .ptrace_fpregs_get = guest_x86_ptrace_fpregs_get,
     .ptrace_fpregs_set = guest_x86_ptrace_fpregs_set,
+    .ptrace_xstate_get = xstate_regset_get,
+    .ptrace_xstate_set = xstate_regset_set,
+    .ptrace_single_step = guest_x86_ptrace_single_step,
+    .ptrace_debugreg_get = guest_x86_ptrace_debugreg_get,
+    .ptrace_debugreg_set = guest_x86_ptrace_debugreg_set,
     .syscall_entry_view = syscall_entry_view,
     .syscall_rerun = syscall_rerun,
     .audit_arch = 0xc000003e, // AUDIT_ARCH_X86_64

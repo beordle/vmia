@@ -381,7 +381,7 @@ typedef struct {
     // Restarted by PTRACE_LISTEN from a stop in a job-control stop: it stays stopped, and stops for
     // its tracer again as the job-control stop ends (Linux's JOBCTL_LISTENING, TRAP_NOTIFY).
     uint8_t listening;
-    uint8_t reserved;
+    uint8_t step;          // restarted by PTRACE_SINGLESTEP: single-step one instruction
     uint64_t event_message;
     // The system call `event` came in, which the thread is in until that stop has been reported and
     // its exit stop made, -1 for none: an execve's, whose new program may run in another worker.
@@ -891,10 +891,11 @@ int kernel_ptable_ptrace_get(KernelProcessTable *table, int32_t tracer, int32_t 
 void kernel_ptable_ptrace_done(KernelProcessTable *table);
 // How a tracer restarts a stopped thread (kernel_ptable_ptrace_resume).
 enum {
-    KERNEL_PTRACE_CONT,    // it runs on (PTRACE_CONT)
-    KERNEL_PTRACE_SYSCALLS, // and stops at its next system call's entry or exit (PTRACE_SYSCALL)
-    KERNEL_PTRACE_LISTEN,  // it stays stopped in its job-control stop (PTRACE_LISTEN)
-    KERNEL_PTRACE_DETACH,  // it runs on, traced no more (PTRACE_DETACH)
+    KERNEL_PTRACE_CONT,       // it runs on (PTRACE_CONT)
+    KERNEL_PTRACE_SYSCALLS,   // and stops at its next system call's entry or exit (PTRACE_SYSCALL)
+    KERNEL_PTRACE_SINGLESTEP, // it runs one instruction and stops with SIGTRAP (PTRACE_SINGLESTEP)
+    KERNEL_PTRACE_LISTEN,     // it stays stopped in its job-control stop (PTRACE_LISTEN)
+    KERNEL_PTRACE_DETACH,     // it runs on, traced no more (PTRACE_DETACH)
 };
 // Restarts stopped thread `target` of `tracer` as `how` says (KERNEL_PTRACE_CONT, ...), with
 // `signal` (0: none) passed on. 0, -ESRCH (kernel_ptable_ptrace_get), or for KERNEL_PTRACE_LISTEN
