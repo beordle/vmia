@@ -316,20 +316,19 @@ enum {
 };
 
 const uintptr_t *wasm_jit_x64_helpers(void) {
-    static uintptr_t tbl[XHLP_COUNT];
-    if (!tbl[0]) {
-        tbl[XHLP_CALL_FUNC] = (uintptr_t)&x64_helper_call_func;
-        tbl[XHLP_CALL_INDIRECT] = (uintptr_t)&x64_helper_call_indirect;
-        tbl[XHLP_MEM_GROW] = (uintptr_t)&x64_helper_mem_grow;
-        tbl[XHLP_MEM_COPY] = (uintptr_t)&x64_helper_mem_copy;
-        tbl[XHLP_MEM_FILL] = (uintptr_t)&x64_helper_mem_fill;
-        tbl[XHLP_ATOMIC_OP] = (uintptr_t)&x64_helper_atomic_op;
-        tbl[XHLP_FP_UNOP] = (uintptr_t)&x64_helper_fp_unop;
-        tbl[XHLP_FP_BINOP] = (uintptr_t)&x64_helper_fp_binop;
-        tbl[XHLP_U2FP] = (uintptr_t)&x64_helper_u2fp;
-        tbl[XHLP_TRUNC_TRAP] = (uintptr_t)&x64_helper_trunc_trap;
-        tbl[XHLP_TRUNC_SAT] = (uintptr_t)&x64_helper_trunc_sat;
-    }
+    static const uintptr_t tbl[XHLP_COUNT] = {
+        [XHLP_CALL_FUNC] = (uintptr_t)&x64_helper_call_func,
+        [XHLP_CALL_INDIRECT] = (uintptr_t)&x64_helper_call_indirect,
+        [XHLP_MEM_GROW] = (uintptr_t)&x64_helper_mem_grow,
+        [XHLP_MEM_COPY] = (uintptr_t)&x64_helper_mem_copy,
+        [XHLP_MEM_FILL] = (uintptr_t)&x64_helper_mem_fill,
+        [XHLP_ATOMIC_OP] = (uintptr_t)&x64_helper_atomic_op,
+        [XHLP_FP_UNOP] = (uintptr_t)&x64_helper_fp_unop,
+        [XHLP_FP_BINOP] = (uintptr_t)&x64_helper_fp_binop,
+        [XHLP_U2FP] = (uintptr_t)&x64_helper_u2fp,
+        [XHLP_TRUNC_TRAP] = (uintptr_t)&x64_helper_trunc_trap,
+        [XHLP_TRUNC_SAT] = (uintptr_t)&x64_helper_trunc_sat,
+    };
     return tbl;
 }
 

@@ -13,6 +13,10 @@
 // Bundle mode (--pack / --rootfs) exports `<symbol_prefix>_aot_bundle` (const Wasm32AotBundle)
 // ready for `wasm32_vm_register_aot_bundle(vm, &<symbol_prefix>_aot_bundle)`.
 
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "engine/wasm_jit/instrument.h"
 #include "engine/wasm_jit/wasm_jit.h"
 
