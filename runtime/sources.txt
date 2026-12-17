@@ -467,6 +467,7 @@ core/task/darwin_spawn.c
 core/task/darwin_surface.c
 core/task/darwin_syscall.c
 core/task/darwin_sysctl.c
+core/task/darwin_windowserver.c
 core/task/darwin_workqueue.c
 core/task/darwin_xpc.c
 

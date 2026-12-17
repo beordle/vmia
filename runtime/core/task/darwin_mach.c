@@ -5,6 +5,7 @@
 #include "abi/darwin/bootstrap.h"
 #include "abi/darwin/iokit.h"
 #include "core/task/darwin_surface.h"
+#include "core/task/darwin_windowserver.h"
 #include "core/task/darwin_workqueue.h"
 #include "core/linux_errno.h"
 #include "core/event/futex.h"
@@ -4995,6 +4996,10 @@ int darwin_mach_rpc(KernelTask *task, const DarwinHost *darwin, const uint64_t a
         return darwin_configd_rpc(task, send_address, receive_address, local, id, sent, capacity);
     if (server && server->kind == DARWIN_PORT_FSEVENTS && server->send_refs)
         return darwin_fsevents_rpc(task, receive_address, local, id, capacity);
+    if (server && server->kind == DARWIN_PORT_WINDOWSERVER && server->send_refs)
+        return darwin_windowserver_rpc(task, send_address, receive_address, local, id, sent, capacity);
+    if (server && server->kind == DARWIN_PORT_CARENDERSERVER && server->send_refs)
+        return darwin_carenderserver_rpc(task, send_address, receive_address, local, id, sent, capacity);
     if (vector) return DARWIN_KERN_NOT_SUPPORTED;
     if (server && server->kind == DARWIN_PORT_IOKIT && server->send_refs)
         return darwin_iokit_rpc(task, darwin, server, args[0], local, id, sent, capacity);

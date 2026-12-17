@@ -11,6 +11,7 @@
 #include "core/task/darwin_necp.h"
 #include "core/task/darwin_pasteboard.h"
 #include "core/task/darwin_surface.h"
+#include "core/task/darwin_windowserver.h"
 #include "core/task/darwin_trustd.h"
 #include "core/task/darwin_xpc.h"
 #include "core/task/darwin_xpc_launch.h"
@@ -1091,6 +1092,8 @@ int darwin_bootstrap_rpc(KernelTask *task, const DarwinHost *darwin,
         {"com.apple.trustd", ROUTE_BOTH, DARWIN_PORT_TRUSTD, 1u, NULL},
         {"com.apple.trustd.agent", ROUTE_BOTH, DARWIN_PORT_TRUSTD, 0u, NULL},
         {"com.apple.hiservices-xpcservice", ROUTE_XPC, DARWIN_PORT_XPC_STUB, 0u, NULL},
+        {"com.apple.windowserver.active", ROUTE_MACH | ROUTE_FALLBACK_NO_HOST_GFX, 0, 0, darwin_windowserver_port},
+        {"com.apple.CARenderServer", ROUTE_MACH | ROUTE_FALLBACK_NO_HOST_GFX, 0, 0, darwin_carenderserver_port},
     };
     uint32_t req_kind = (request.id == DARWIN_BOOTSTRAP_LOOKUP) ? ROUTE_MACH
                         : (request.id == DARWIN_BOOTSTRAP_XPC_LOOKUP) ? ROUTE_XPC : 0u;

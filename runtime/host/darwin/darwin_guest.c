@@ -195,6 +195,7 @@ const DarwinHost *darwin_guest_mach_host(void) {
             DarwinHost local_exec = {
                 .spawn = given->mach->spawn,
                 .map_shared_cache = given->mach->map_shared_cache,
+                .map_shared_object = given->mach->map_shared_object,
                 .unlock_before_wait = given->mach->unlock_before_wait,
                 .lock_after_wait = given->mach->lock_after_wait,
                 .thread_start = given->mach->thread_start,

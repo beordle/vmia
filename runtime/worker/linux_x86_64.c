@@ -550,6 +550,31 @@ static int64_t map(WorkerProcess *self, GuestFdTable *table, const uint64_t args
     return result;
 }
 
+#if defined(__aarch64__)
+static int64_t linux_map_shared_object(const MmSource *source, uint64_t offset, uint64_t size, unsigned protection) {
+    KernelTask *task = kernel_current;
+    if (!task || !source) return -LINUX_EINVAL;
+    WorkerProcess *self = worker_process(task->process);
+    MmFileMap call = {&self->space, map_memfd, (GuestMapping){0}};
+    uint64_t args[6] = {0, size, protection, MAP_SHARED, UINT64_MAX, offset};
+    unsigned held = kernel_lock_widen(task, KSYS_LOCK_MM_WRITE);
+    int64_t mapped = mm_map_backing(&call, args, source);
+    kernel_lock_narrow(task, held);
+    return mapped;
+}
+
+static const DarwinHost *linux_darwin_host(void) {
+    static DarwinHost resolved;
+    static int ready = 0;
+    if (!ready) {
+        DarwinHost overrides = {.map_shared_object = linux_map_shared_object};
+        kernel_darwin_host_with_defaults(&overrides, &resolved);
+        ready = 1;
+    }
+    return &resolved;
+}
+#endif
+
 // HostMem.map_file: shmat's mapping of a System V segment's file.
 static int64_t map_file(KernelTask *task, const GuestFdResource *file, const uint64_t args[6]) {
     WorkerProcess *self = worker_process(task->process);
@@ -1534,7 +1559,7 @@ static void handle_syscall(LinuxGuestThread *thread, GuestSyscall *call) {
         uint64_t saved_pc = call->regs->pc;
         DarwinThreadStart continuation = {0};
         GuestSyscallResult result = kernel_darwin_syscall(
-            task, &darwin_portable_host, number, call->regs->x, &thread->guest_fs, &second_result, &continuation);
+            task, linux_darwin_host(), number, call->regs->x, &thread->guest_fs, &second_result, &continuation);
         if (number == 2 && result.value >= 0) second_result = (result.value == 0);
         if (thread->guest_fs != tls_before) {
             uint64_t bases[2] = {thread->guest_fs, 0};
