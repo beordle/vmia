@@ -127,11 +127,13 @@ typedef struct {
     KernelMutex lock;
     KernelFutexWaiter *head;
     KernelFutexWaiter *tail;
+    _Atomic uint32_t waiters; // Dekker-ordered count of queued/entering waiters for lock-free wake
 } KernelFutexBucket;
 
 typedef struct {
     KernelFutexBucket buckets[KERNEL_FUTEX_BUCKETS];
     _Atomic uint64_t interrupt_gen;
+    _Atomic uint32_t total_waiters;
     int initialized;
     // Where its shared keys wait (kernel_futex_share); NULL: every key is private.
     KernelFutexShared *shared;
