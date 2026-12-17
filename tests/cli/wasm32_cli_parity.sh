@@ -13,7 +13,21 @@ if [ -z "$zig" ] || [ ! -x "$zig" ]; then
 fi
 
 out=$(mktemp -d)
-trap 'rm -rf "$out"' EXIT
+step="init"
+cleanup() {
+    rc=$?
+    if [ "$rc" -ne 0 ]; then
+        printf 'wasm32_cli_parity: FAILED at step=%s rc=%d\n' "$step" "$rc" >&2
+        for f in part1.err part1.out part2.err part2.out live_resumed.err; do
+            if [ -s "$out/$f" ]; then
+                printf '--- %s ---\n' "$f" >&2
+                cat "$out/$f" >&2
+            fi
+        done
+    fi
+    rm -rf "$out"
+}
+trap cleanup EXIT
 mkdir -p "$out/home" "$out/root/bin"
 
 cat >"$out/counter.c" <<'EOF'
@@ -51,6 +65,7 @@ EOF
 export VMIA_HOME="$out/home"
 
 # 1. Start named Wasm32 guest
+step="run"
 "$vmia" run --name wapp --root "$out/root" /bin/counter.wasm >"$out/part1.out" 2>"$out/part1.err" &
 pid=$!
 
@@ -65,10 +80,12 @@ done
 [ "$(wc -l < "$out/part1.out")" -ge 2 ]
 
 # 2. Verify `vmia ps` lists the running Wasm32 instance
+step="ps"
 "$vmia" ps >"$out/ps.out"
 grep -q 'wapp' "$out/ps.out"
 
 # 3. Live snapshot WITHOUT --exit (guest must continue running!)
+step="snapshot-live"
 "$vmia" snapshot wapp "$out/live.snap"
 [ "$(head -c 8 "$out/live.snap")" = "VMIAWASM" ]
 before_lines=$(wc -l < "$out/part1.out")
@@ -84,16 +101,19 @@ done
 [ "$(wc -l < "$out/part1.out")" -gt "$before_lines" ]
 
 # 4. Live snapshot WITH --exit
+step="snapshot-exit"
 "$vmia" snapshot --exit wapp "$out/exit.snap"
 wait "$pid" || true
 [ "$(head -c 8 "$out/exit.snap")" = "VMIAWASM" ]
 
 # 5. Verify `vmia preflight` accepts VMIAWASM snapshots cleanly
+step="preflight"
 "$vmia" preflight "$out/exit.snap" >"$out/preflight.out"
 grep -q 'VMIAWASM' "$out/preflight.out"
 grep -q 'Mount preflight passed' "$out/preflight.out"
 
 # 6. Restore both exit.snap and live.snap and verify exact final hash at tick 12
+step="restore-exit"
 "$vmia" restore --root "$out/root" "$out/exit.snap" >"$out/part2.out" 2>"$out/part2.err"
 cat "$out/part1.out" "$out/part2.out" >"$out/combined.out"
 [ "$(wc -l < "$out/combined.out")" -eq 12 ]
@@ -103,6 +123,7 @@ case "$final_line" in
     *) printf 'unexpected final line: %s\n' "$final_line" >&2; exit 1 ;;
 esac
 
+step="restore-live"
 "$vmia" restore --root "$out/root" "$out/live.snap" >"$out/live_resumed.out" 2>"$out/live_resumed.err"
 [ "$(tail -n 1 "$out/live_resumed.out")" = "$final_line" ]
 
