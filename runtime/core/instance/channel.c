@@ -620,11 +620,21 @@ static KernelChannelSlot *take_free_slot(KernelChannels *channels, uint32_t hand
         else if (channel->state == KERNEL_CHANNEL_ABORTED) *error = -LINUX_ENOTCONN;
         else {
             unsigned start = area->free_hint % KERNEL_CHANNEL_SLOTS;
-            for (unsigned n = 0; n < KERNEL_CHANNEL_SLOTS && !found; ++n) {
-                unsigned index = (start + n) % KERNEL_CHANNEL_SLOTS;
-                if (area->slots[index].state == KERNEL_SLOT_FREE) {
+            const unsigned words = (KERNEL_CHANNEL_SLOTS + 63u) / 64u;
+            unsigned start_word = start >> 6, start_bit = start & 63u;
+            for (unsigned pass = 0; pass <= words && !found; ++pass) {
+                unsigned w = (start_word + pass) % words;
+                uint64_t free_bits = ~area->used_bitmap[w];
+                if (pass == 0 && start_bit) free_bits &= ~((UINT64_C(1) << start_bit) - 1u);
+                else if (pass == words) {
+                    if (!start_bit) break;
+                    free_bits &= (UINT64_C(1) << start_bit) - 1u;
+                }
+                if (!free_bits) continue;
+                unsigned index = (w << 6) + (unsigned)__builtin_ctzll(free_bits);
+                if (index < KERNEL_CHANNEL_SLOTS) {
                     found = &area->slots[index];
-                    area->free_hint = (index + 1) % KERNEL_CHANNEL_SLOTS;
+                    area->free_hint = (index + 1u) % KERNEL_CHANNEL_SLOTS;
                 }
             }
             if (!found) *error = nonblock ? -LINUX_EAGAIN : 0;
@@ -859,13 +869,21 @@ static void queue_move_message(KernelChannels *channels, KernelChannelSlot *slot
 }
 
 static void move_queue_after_prefix(KernelChannelArea *area, uint32_t handle, uint64_t previous_sequence) {
+    const size_t words = sizeof(area->queued_bitmap) / sizeof(area->queued_bitmap[0]);
     for (;;) {
         KernelChannelSlot *oldest = NULL;
-        for (unsigned i = 0; i < KERNEL_CHANNEL_SLOTS; ++i) {
-            KernelChannelSlot *slot = &area->slots[i];
-            if (slot->state == KERNEL_SLOT_QUEUED && slot->channel == handle &&
-                slot->sequence <= previous_sequence && (!oldest || slot->sequence < oldest->sequence))
-                oldest = slot;
+        for (size_t w = 0; w < words; ++w) {
+            uint64_t bits = area->queued_bitmap[w];
+            while (bits) {
+                unsigned bit = (unsigned)__builtin_ctzll(bits);
+                bits &= bits - 1;
+                unsigned i = (unsigned)((w << 6) | bit);
+                if (i >= KERNEL_CHANNEL_SLOTS) break;
+                KernelChannelSlot *slot = &area->slots[i];
+                if (slot->state == KERNEL_SLOT_QUEUED && slot->channel == handle &&
+                    slot->sequence <= previous_sequence && (!oldest || slot->sequence < oldest->sequence))
+                    oldest = slot;
+            }
         }
         if (!oldest) break;
         oldest->sequence = ++area->sequence;
@@ -899,8 +917,17 @@ int kernel_channel_send_moves(KernelChannels *channels, uint32_t carrier, Kernel
     KernelChannelArea *area = channels->area;
     KernelChannelSlot *slots[KERNEL_CHANNEL_SLOTS];
     size_t used = 0;
-    for (unsigned i = 0; !error && used < needed && i < KERNEL_CHANNEL_SLOTS; ++i)
-        if (area->slots[i].state == KERNEL_SLOT_FREE) slots[used++] = &area->slots[i];
+    const size_t slot_words = sizeof(area->used_bitmap) / sizeof(area->used_bitmap[0]);
+    for (size_t w = 0; !error && used < needed && w < slot_words; ++w) {
+        uint64_t free_bits = ~area->used_bitmap[w];
+        while (free_bits && used < needed) {
+            unsigned bit = (unsigned)__builtin_ctzll(free_bits);
+            free_bits &= free_bits - 1;
+            unsigned i = (unsigned)((w << 6) | bit);
+            if (i >= KERNEL_CHANNEL_SLOTS) break;
+            slots[used++] = &area->slots[i];
+        }
+    }
     if (error || used != needed) {
         kernel_channel_unlock(channels);
         return error ? error : -LINUX_EAGAIN;
@@ -1016,12 +1043,21 @@ static int64_t receive_message(KernelChannels *channels, uint32_t handle, void *
             // Backup messages take no ordinary slots and share the carrier's arrival order.
             KernelChannel *pending = NULL;
             uint64_t sequence = slot ? slot->sequence : UINT64_MAX;
-            for (unsigned i = 0; i < KERNEL_CHANNELS; ++i) {
-                KernelChannel *candidate = &channels->area->channels[i];
-                if (candidate->receive_in == handle && candidate->backup_sequence &&
-                    candidate->backup_sequence < sequence) {
-                    pending = candidate;
-                    sequence = pending->backup_sequence;
+            const size_t ch_words = sizeof(channels->area->channel_used_bitmap) /
+                                    sizeof(channels->area->channel_used_bitmap[0]);
+            for (size_t w = 0; w < ch_words; ++w) {
+                uint64_t bits = channels->area->channel_used_bitmap[w];
+                while (bits) {
+                    unsigned bit = (unsigned)__builtin_ctzll(bits);
+                    bits &= bits - 1;
+                    unsigned i = (unsigned)((w << 6) | bit);
+                    if (i >= KERNEL_CHANNELS) break;
+                    KernelChannel *candidate = &channels->area->channels[i];
+                    if (candidate->receive_in == handle && candidate->backup_sequence &&
+                        candidate->backup_sequence < sequence) {
+                        pending = candidate;
+                        sequence = pending->backup_sequence;
+                    }
                 }
             }
             if (pending) {
