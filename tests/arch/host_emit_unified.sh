@@ -703,6 +703,9 @@ EOF
         test "$bundle_out" = "$bundle_ref"
         printf '  Rootfs %s batch AOT bundle (%s, 2 modules, zero-JIT): EXACT MATCH (%s)\n' \
             "$bundle_kind" "$bundle_arch" "$bundle_out"
+
+        printf '==> [9/9] Real-world C libraries (Mbed TLS + Zstd, 67 funcs) rootfs.pack AOT + live migration\n'
+        sh tests/arch/wasm32_realworld_aot_ci.sh "$out/realworld"
     fi
 else
     printf '==> [6/7] B1/B2 Cross-arch ELF IR JIT skipped (zig not found)\n'
