@@ -89,6 +89,10 @@ The first public development line. Everything below is new to users of this repo
 
 ### Fixed
 
+- AArch64 guests with several threads (macOS on Apple Silicon, Windows ARM64, the Linux AArch64
+  worker) no longer crash now and then in vmia itself when code they run is dropped and its memory
+  reclaimed while another thread is between a call and its return: a thread could return into
+  translated code that had already been freed.
 - A multithreaded native WebAssembly guest on `vmia-mt.wasm` no longer hangs after
   `pthread_cond_broadcast` wakes several waiters: `FUTEX_REQUEUE`, `FUTEX_CMP_REQUEUE` and
   `FUTEX_WAKE_OP` now reach threads that wait in their own worker.

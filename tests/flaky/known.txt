@@ -53,10 +53,3 @@ flaky  linux:shadow-dynamic-on-v2  -- hung after "ok lease-read-break", between 
     signature  ^harness: hung after [0-9]+ s; last line: ok lease-read-break$
     reproduce  sh tests/linux/run.sh /tmp/l; for i in $(seq 50); do timeout 120 /tmp/l/vmia run --cpu x86-64-v2 -e SMOKE_ENV=yes --root / /tmp/l/smoke_dynamic >/dev/null || break; done
     todo       runtime/refactor/TODO.md **check L 的 `shadow-dynamic-on-v2` 挂在 `lease-write` 一次**
-
-flaky  arch-aarch64:engine_threads(cortex-a57)  -- a fault in translated code while threads run (fault at 0x40000510faec)
-    cells      linux-x86_64
-    first      2026-12-13 bf0f639c
-    signature  ^engine_threads: fault at 0x
-    reproduce  ZIG=zig sh tests/arch/run.sh aarch64 /tmp/a; for i in $(seq 200); do qemu-aarch64 -cpu cortex-a57 /tmp/a/engine_threads >/dev/null || break; done
-    todo       runtime/refactor/TODO.md **aarch64 `engine_threads` 偶发 fault 一次**
