@@ -406,12 +406,12 @@ static int64_t guest_futex_op_cb(void *ctx, uint8_t *mem, size_t mem_bytes,
     if (!uaddr || (uaddr & 3u) != 0 || (size_t)uaddr + 4u > mem_bytes) return -LINUX_EFAULT;
     uint32_t b = (uaddr >> 2) & (WASM32_FUTEX_BUCKETS - 1u);
     int cmd = op & 0x7f;
-    if (op != 0x200 && (cmd == 1 /* WAKE */ || cmd == 10 /* WAKE_BITSET */)) {
+    if (op != 0x200 && (cmd == 1 /* WAKE */ || cmd == 3 /* REQUEUE */ || cmd == 10 /* WAKE_BITSET */)) {
         AcquireSRWLockExclusive(&g->futex_locks[b]);
         /* Always wake all in hash bucket: distinct uaddrs can share a bucket */
         WakeAllConditionVariable(&g->futex_cvs[b]);
         ReleaseSRWLockExclusive(&g->futex_locks[b]);
-        return (int64_t)(val ? val : 0u);
+        return (int64_t)(val ? val : 1u);
     }
     if (op == 0x200 || cmd == 0 /* WAIT */ || cmd == 9 /* WAIT_BITSET */) {
         DWORD wait_ms = INFINITE;
@@ -496,12 +496,12 @@ static int64_t guest_futex_op_cb(void *ctx, uint8_t *mem, size_t mem_bytes,
     if (!uaddr || (uaddr & 3u) != 0 || (size_t)uaddr + 4u > mem_bytes) return -LINUX_EFAULT;
     uint32_t b = (uaddr >> 2) & (WASM32_FUTEX_BUCKETS - 1u);
     int cmd = op & 0x7f;
-    if (op != 0x200 && (cmd == 1 /* WAKE */ || cmd == 10 /* WAKE_BITSET */)) {
+    if (op != 0x200 && (cmd == 1 /* WAKE */ || cmd == 3 /* REQUEUE */ || cmd == 10 /* WAKE_BITSET */)) {
         pthread_mutex_lock(&g->futex_locks[b]);
         /* Always broadcast in hash bucket: distinct uaddrs can share a bucket */
         pthread_cond_broadcast(&g->futex_cvs[b]);
         pthread_mutex_unlock(&g->futex_locks[b]);
-        return (int64_t)(val ? val : 0u);
+        return (int64_t)(val ? val : 1u);
     }
     if (op == 0x200 || cmd == 0 /* WAIT */ || cmd == 9 /* WAIT_BITSET */) {
         int has_timeout = 0;

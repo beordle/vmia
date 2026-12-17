@@ -1046,43 +1046,135 @@ static int xcompile_function(const WasmJitModule *mod, uint32_t def_idx, X64Buf 
         case 0xfe: { // WebAssembly Threads / Atomics
             uint32_t sub;
             if (xbc_u32(&r, &sub) != 0) { fc.err = 1; break; }
-            if (sub == 0x03u) {
+            if (sub == 0x03u) { // atomic.fence -> MFENCE
                 uint8_t z;
                 if (xbc_u8(&r, &z) != 0) { fc.err = 1; break; }
-                x64_mov_rr(b, 1, X64_ARG0, WX_INST);
-                x64_mov_ri32(b, X64_ARG1, sub);
-                x64_mov_ri32(b, X64_ARG2, 0);
-                x64_mov_rr(b, 1, X64_ARG3, WX_VSP);
-                x64_mov_ri64(b, X64_RAX, (uint64_t)(uintptr_t)&x64_helper_atomic_op);
-                x64_call_reg(b, X64_RAX);
+                x64_mfence(b);
                 break;
             }
             uint32_t align, offset;
             if (xbc_u32(&r, &align) != 0 || xbc_u32(&r, &offset) != 0) { fc.err = 1; break; }
             uint32_t w = wasm_atomic_width(sub);
             if (w == 0) { fc.err = 1; break; }
-            int nargs_extra = (sub == 0x01u || sub == 0x02u || (sub >= 0x48u && sub <= 0x4eu)) ? 2 :
-                              (sub >= 0x10u && sub <= 0x16u) ? 0 : 1;
-            int has_res = !(sub >= 0x17u && sub <= 0x1du);
-            if (nargs_extra == 2) {
-                xemit_pop(&fc, X64_R11);
-                xemit_pop(&fc, X64_R10);
-            } else if (nargs_extra == 1) {
-                xemit_pop(&fc, X64_R10);
-            }
-            xemit_mem_ea(&fc, offset, w); // RAX = ea
-            if (nargs_extra >= 1) x64_store_disp(b, 3, WX_VSP, 0, X64_R10);
-            if (nargs_extra == 2) x64_store_disp(b, 3, WX_VSP, 8, X64_R11);
-            x64_mov_rr(b, 1, X64_ARG2, X64_RAX);
-            x64_mov_rr(b, 1, X64_ARG0, WX_INST);
-            x64_mov_ri32(b, X64_ARG1, sub);
-            x64_mov_rr(b, 1, X64_ARG3, WX_VSP);
-            x64_mov_ri64(b, X64_RAX, (uint64_t)(uintptr_t)&x64_helper_atomic_op);
-            x64_call_reg(b, X64_RAX);
-            if (has_res) {
+
+            // memory.atomic.notify (0x00) and memory.atomic.wait32/64 (0x01, 0x02): OS futex helper
+            if (sub <= 0x02u) {
+                int nargs_extra = (sub == 0x00u) ? 1 : 2;
+                if (nargs_extra == 2) {
+                    xemit_pop(&fc, X64_R11);
+                    xemit_pop(&fc, X64_R10);
+                } else {
+                    xemit_pop(&fc, X64_R10);
+                }
+                xemit_mem_ea(&fc, offset, w); // RAX = ea
+                x64_store_disp(b, 3, WX_VSP, 0, X64_R10);
+                if (nargs_extra == 2) x64_store_disp(b, 3, WX_VSP, 8, X64_R11);
+                x64_mov_rr(b, 1, X64_ARG2, X64_RAX);
+                x64_mov_rr(b, 1, X64_ARG0, WX_INST);
+                x64_mov_ri32(b, X64_ARG1, sub);
+                x64_mov_rr(b, 1, X64_ARG3, WX_VSP);
+                x64_mov_ri64(b, X64_RAX, (uint64_t)(uintptr_t)&x64_helper_atomic_op);
+                x64_call_reg(b, X64_RAX);
                 x64_add_ri(b, 1, WX_VSP, 8);
                 fc.depth++;
+                break;
             }
+
+            // Hardware-inlined x86-64 atomics (TSO MOV / XCHG / LOCK XADD / LOCK CMPXCHG)
+            unsigned sz_log2 = (w == 1u) ? 0u : (w == 2u ? 1u : (w == 4u ? 2u : 3u));
+            int is64 = (w == 8u) ? 1 : 0;
+
+            if (sub >= 0x10u && sub <= 0x16u) { // atomic.load* (x86-64 TSO)
+                xemit_mem_ea(&fc, offset, w); // RAX = ea
+                x64_mov_rr(b, 1, X64_RCX, X64_RAX);
+                x64_add_rr(b, 1, X64_RCX, WX_MEM);
+                x64_load_disp(b, sz_log2, X64_RAX, X64_RCX, 0);
+                xemit_push(&fc, X64_RAX);
+                break;
+            }
+            if (sub >= 0x17u && sub <= 0x1du) { // atomic.store* -> XCHG [rcx], rdx (SEQ_CST)
+                xemit_pop(&fc, X64_R10);
+                xemit_mem_ea(&fc, offset, w);
+                x64_mov_rr(b, 1, X64_RCX, X64_RAX);
+                x64_add_rr(b, 1, X64_RCX, WX_MEM);
+                x64_mov_rr(b, 1, X64_RDX, X64_R10);
+                if (w == 2u) x64_u8(b, 0x66u);
+                x64_rex(b, is64, X64_RDX, 0, X64_RCX, 0);
+                x64_u8(b, w == 1u ? 0x86u : 0x87u);
+                x64_modrm_disp(b, X64_RDX, X64_RCX, 0);
+                break;
+            }
+            if (sub >= 0x1eu && sub <= 0x47u) { // atomic.rmw.{add,sub,and,or,xor,xchg}
+                uint32_t group = (sub - 0x1eu) / 7u;
+                xemit_pop(&fc, X64_R10);
+                xemit_mem_ea(&fc, offset, w);
+                x64_mov_rr(b, 1, X64_RCX, X64_RAX);
+                x64_add_rr(b, 1, X64_RCX, WX_MEM);
+                if (group == 5u) { // xchg
+                    x64_mov_rr(b, 1, X64_RDX, X64_R10);
+                    if (w == 2u) x64_u8(b, 0x66u);
+                    x64_rex(b, is64, X64_RDX, 0, X64_RCX, 0);
+                    x64_u8(b, w == 1u ? 0x86u : 0x87u);
+                    x64_modrm_disp(b, X64_RDX, X64_RCX, 0);
+                    if (w == 1u) x64_movzx8(b, X64_RDX, X64_RDX);
+                    else if (w == 2u) x64_movzx16(b, X64_RDX, X64_RDX);
+                    xemit_push(&fc, X64_RDX);
+                } else if (group == 0u || group == 1u) { // add / sub -> LOCK XADD [rcx], rdx
+                    if (group == 1u) {
+                        x64_mov_ri32(b, X64_RDX, 0);
+                        x64_sub_rr(b, is64, X64_RDX, X64_R10);
+                    } else {
+                        x64_mov_rr(b, 1, X64_RDX, X64_R10);
+                    }
+                    x64_u8(b, 0xf0u); // LOCK
+                    if (w == 2u) x64_u8(b, 0x66u);
+                    x64_rex(b, is64, X64_RDX, 0, X64_RCX, 0);
+                    x64_u8(b, 0x0fu);
+                    x64_u8(b, w == 1u ? 0xc0u : 0xc1u);
+                    x64_modrm_disp(b, X64_RDX, X64_RCX, 0);
+                    if (w == 1u) x64_movzx8(b, X64_RDX, X64_RDX);
+                    else if (w == 2u) x64_movzx16(b, X64_RDX, X64_RDX);
+                    xemit_push(&fc, X64_RDX);
+                } else { // and / or / xor -> LOCK CMPXCHG loop
+                    x64_load_disp(b, sz_log2, X64_RAX, X64_RCX, 0);
+                    size_t retry = x64_pos(b);
+                    x64_mov_rr(b, 1, X64_RDX, X64_RAX);
+                    if (group == 2u) x64_and_rr(b, is64, X64_RDX, X64_R10);
+                    else if (group == 3u) x64_or_rr(b, is64, X64_RDX, X64_R10);
+                    else x64_xor_rr(b, is64, X64_RDX, X64_R10);
+                    x64_u8(b, 0xf0u); // LOCK
+                    if (w == 2u) x64_u8(b, 0x66u);
+                    x64_rex(b, is64, X64_RDX, 0, X64_RCX, 0);
+                    x64_u8(b, 0x0fu);
+                    x64_u8(b, w == 1u ? 0xb0u : 0xb1u);
+                    x64_modrm_disp(b, X64_RDX, X64_RCX, 0);
+                    x64_jcc_to(b, X64_NE, retry);
+                    if (w == 1u) x64_movzx8(b, X64_RAX, X64_RAX);
+                    else if (w == 2u) x64_movzx16(b, X64_RAX, X64_RAX);
+                    xemit_push(&fc, X64_RAX);
+                }
+                break;
+            }
+            if (sub >= 0x48u && sub <= 0x4eu) { // atomic.rmw.cmpxchg -> LOCK CMPXCHG [rcx], rdx
+                xemit_pop(&fc, X64_R11); // rep
+                xemit_pop(&fc, X64_R10); // exp
+                xemit_mem_ea(&fc, offset, w);
+                x64_mov_rr(b, 1, X64_RCX, X64_RAX);
+                x64_add_rr(b, 1, X64_RCX, WX_MEM);
+                x64_mov_rr(b, 1, X64_RAX, X64_R10);
+                x64_mov_rr(b, 1, X64_RDX, X64_R11);
+                x64_u8(b, 0xf0u); // LOCK
+                if (w == 2u) x64_u8(b, 0x66u);
+                x64_rex(b, is64, X64_RDX, 0, X64_RCX, 0);
+                x64_u8(b, 0x0fu);
+                x64_u8(b, w == 1u ? 0xb0u : 0xb1u);
+                x64_modrm_disp(b, X64_RDX, X64_RCX, 0);
+                if (w == 1u) x64_movzx8(b, X64_RAX, X64_RAX);
+                else if (w == 2u) x64_movzx16(b, X64_RAX, X64_RAX);
+                xemit_push(&fc, X64_RAX);
+                break;
+            }
+            fc.err = 1;
             break;
         }
         default: fc.err = 1; break;
