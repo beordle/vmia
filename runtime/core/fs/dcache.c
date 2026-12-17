@@ -59,52 +59,67 @@ struct KernelDentry {
 enum { STRIPES = 64 }; // a power of two, at most BUCKETS
 
 typedef struct {
-    atomic_flag lock;
+    _Atomic uint8_t lock;
     uint64_t hits, misses; // under the stripe's lock
+    _Atomic uint64_t revalidations;
 } __attribute__((aligned(64))) Stripe;
 
 static struct {
-    atomic_flag lock;
+    _Atomic uint8_t lock;
     KernelDentry *buckets[BUCKETS];
     KernelDentry *newest, *oldest;
     KernelDentry *node_newest, *node_oldest; // the entries that keep a node (KernelDentry.node_newer)
     size_t entries, nodes;
     uint64_t seen; // journal events read
     KernelDcacheStats stats;
-} cache = {.lock = ATOMIC_FLAG_INIT};
+} cache;
 
 static Stripe stripes[STRIPES];
 
 // Changes to what directories are, applied so far (kernel_dcache_generation).
 static _Atomic uint64_t generation;
 
-static void spin(atomic_flag *flag) {
-    while (atomic_flag_test_and_set_explicit(flag, memory_order_acquire)) {
+static void spin(_Atomic uint8_t *flag) {
+    while (atomic_exchange_explicit(flag, 1u, memory_order_acquire)) {
+        while (atomic_load_explicit(flag, memory_order_relaxed)) {
 #if defined(__x86_64__) || defined(__i386__)
-        __asm__ volatile("pause");
+            __asm__ volatile("pause");
 #elif defined(__aarch64__)
-        __asm__ volatile("yield");
+            __asm__ volatile("yield");
 #endif
+        }
     }
 }
 
 static void lock(void) { spin(&cache.lock); }
 
-static void unlock(void) { atomic_flag_clear_explicit(&cache.lock, memory_order_release); }
+static void unlock(void) { atomic_store_explicit(&cache.lock, 0u, memory_order_release); }
 
 static Stripe *stripe_of(uint64_t hash) { return &stripes[hash & (BUCKETS - 1) & (STRIPES - 1)]; }
 
 static void stripe_lock(Stripe *stripe) { spin(&stripe->lock); }
 
-static void stripe_unlock(Stripe *stripe) { atomic_flag_clear_explicit(&stripe->lock, memory_order_release); }
+static void stripe_unlock(Stripe *stripe) { atomic_store_explicit(&stripe->lock, 0u, memory_order_release); }
 
 static uint32_t refs_of(const KernelDentry *entry) { return __atomic_load_n(&entry->refs, __ATOMIC_ACQUIRE); }
 
-uint64_t kernel_dcache_name_hash(KernelNodeId dir, const char *name, size_t length) {
+static inline uint64_t dcache_hash_dir(KernelNodeId dir) {
     uint64_t hash = 0xcbf29ce484222325u; // FNV-1a
     const unsigned char *bytes = (const unsigned char *)&dir;
     for (size_t index = 0; index < sizeof(dir); ++index) hash = (hash ^ bytes[index]) * 0x100000001b3u;
+    return hash;
+}
+
+uint64_t kernel_dcache_name_hash(KernelNodeId dir, const char *name, size_t length) {
+    uint64_t hash = dcache_hash_dir(dir);
     for (size_t index = 0; index < length; ++index) hash = (hash ^ (unsigned char)name[index]) * 0x100000001b3u;
+    return hash;
+}
+
+static inline uint64_t dcache_hash_cstr(KernelNodeId dir, const char *name) {
+    uint64_t hash = dcache_hash_dir(dir);
+    for (const unsigned char *p = (const unsigned char *)name; *p; ++p)
+        hash = (hash ^ *p) * 0x100000001b3u;
     return hash;
 }
 
@@ -289,7 +304,7 @@ static KernelDentry *find_locked(const void *fs, KernelNodeId dir, const char *n
 KernelDentry *kernel_dcache_find(const KernelMount *mount, KernelFsCachePolicy policy, KernelNodeId dir,
                                  KernelFsNode node, const char *name) {
     if (policy == KERNEL_FS_CACHE_NONE) return NULL;
-    uint64_t hash = kernel_dcache_name_hash(dir, name, strlen(name));
+    uint64_t hash = dcache_hash_cstr(dir, name);
     Stripe *stripe = stripe_of(hash);
     stripe_lock(stripe);
     KernelDentry *entry = find_locked(mount->fs, dir, name, hash);
@@ -307,7 +322,7 @@ KernelDentry *kernel_dcache_find(const KernelMount *mount, KernelFsCachePolicy p
     // the time it is, and the lookup takes no lock but its stripe's: lookups of a walk of many
     // threads run beside each other (the cache's lock is for changes only).
     int same = !entry->negative && mount->ops->revalidate(mount->fs, node, name, &entry->status) > 0;
-    __atomic_fetch_add(&cache.stats.revalidations, 1, __ATOMIC_RELAXED);
+    atomic_fetch_add_explicit(&stripe->revalidations, 1u, memory_order_relaxed);
     if (same) return entry;
     Graveyard graves = {0};
     lock();
@@ -564,10 +579,11 @@ void kernel_dcache_forked(void) {
     // Another parent thread may have been mid-mutation of buckets/recency lists at fork(),
     // so drop all inherited entries rather than merely clearing the spinlocks.
     memset(&cache, 0, sizeof(cache));
-    atomic_flag_clear_explicit(&cache.lock, memory_order_release);
+    atomic_store_explicit(&cache.lock, 0u, memory_order_release);
     for (unsigned index = 0; index < STRIPES; ++index) {
         stripes[index].hits = 0;
         stripes[index].misses = 0;
+        atomic_store_explicit(&stripes[index].revalidations, 0u, memory_order_relaxed);
         stripe_unlock(&stripes[index]);
     }
     kernel_owner_forked();
@@ -582,6 +598,7 @@ void kernel_dcache_stats(KernelDcacheStats *out) {
         stripe_lock(&stripes[index]);
         out->hits += stripes[index].hits;
         out->misses += stripes[index].misses;
+        out->revalidations += atomic_load_explicit(&stripes[index].revalidations, memory_order_relaxed);
         stripe_unlock(&stripes[index]);
     }
     unlock();

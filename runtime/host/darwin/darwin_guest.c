@@ -2284,28 +2284,8 @@ static int64_t mremap_guest(const uint64_t args[6]) {
 static int64_t guest_madvise(uint64_t start, uint64_t size, uint64_t advice) {
     size_t mask = current()->memory->page_size - 1;
     if ((start & mask) || size > SIZE_MAX - mask) return -22;
-    if (advice != 4) {
-        switch (advice) {
-        case 0:  // MADV_NORMAL
-        case 1:  // MADV_RANDOM
-        case 2:  // MADV_SEQUENTIAL
-        case 3:  // MADV_WILLNEED
-        case 8:  // MADV_FREE
-        case 10: // MADV_DONTFORK
-        case 11: // MADV_DOFORK
-        case 12: // MADV_MERGEABLE
-        case 13: // MADV_UNMERGEABLE
-        case 14: // MADV_HUGEPAGE
-        case 15: // MADV_NOHUGEPAGE
-        case 16: // MADV_DONTDUMP
-        case 17: // MADV_DODUMP
-        case 18: // MADV_WIPEONFORK
-        case 19: // MADV_KEEPONFORK
-            return 0;
-        default:
-            return -22;
-        }
-    }
+    if (advice != 4)
+        return (advice <= 3 || advice == 8 || (advice >= 10 && advice <= 19)) ? 0 : -22;
     size = (size + mask) & ~mask;
     if (size > UINT64_MAX - start) return -22;
     if (guest_memory_piece_prefix(current()->memory, (GuestAddress){start}, size, GUEST_ANONYMOUS) != size)

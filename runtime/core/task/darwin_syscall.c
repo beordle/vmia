@@ -145,10 +145,18 @@ static int64_t darwin_open_fsevents(KernelTask *task, uint64_t open_flags) {
 }
 
 static int64_t darwin_open(KernelTask *task, GuestSyscall *call, uint64_t guard, unsigned guard_flags) {
-    char fast_path[32];
-    if (!guard && !guest_copy_string(task->process->memory, call->args[1], fast_path, sizeof(fast_path)) &&
-        !strcmp(fast_path, "/dev/fsevents")) {
-        return darwin_open_fsevents(task, call->args[2]);
+    if (!guard && call->args[1]) {
+        const GuestMemory *memory = task->process->memory;
+        const unsigned char *span = guest_memory_span(memory, call->args[1], sizeof("/dev/fsevents"));
+        if (span) {
+            if (span[0] == '/' && span[1] == 'd' && !memcmp(span, "/dev/fsevents", sizeof("/dev/fsevents")))
+                return darwin_open_fsevents(task, call->args[2]);
+        } else {
+            char fast_path[32];
+            if (!guest_copy_string(memory, call->args[1], fast_path, sizeof(fast_path)) &&
+                !strcmp(fast_path, "/dev/fsevents"))
+                return darwin_open_fsevents(task, call->args[2]);
+        }
     }
     enum { DARWIN_O_SHLOCK = 0x10, DARWIN_O_EXLOCK = 0x20, DARWIN_O_NONBLOCK = 0x04 };
     unsigned flags = 0;
