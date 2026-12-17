@@ -1063,55 +1063,48 @@ int darwin_bootstrap_rpc(KernelTask *task, const DarwinHost *darwin,
         ++reply->sequence;
         return 0;
     }
+    enum {
+        ROUTE_MACH = 1u << 0,
+        ROUTE_XPC = 1u << 1,
+        ROUTE_BOTH = ROUTE_MACH | ROUTE_XPC,
+        ROUTE_FALLBACK_NO_HOST_GFX = 1u << 2,
+    };
+    typedef struct {
+        const char *name;
+        uint32_t flags;
+        uint8_t port_kind;
+        uint32_t variant;
+        uint32_t (*open)(DarwinAbiState *state);
+    } DarwinBuiltinRoute;
+    static const DarwinBuiltinRoute kBuiltinRoutes[] = {
+        {"com.apple.SystemConfiguration.configd", ROUTE_MACH, 0, 0, darwin_configd_port},
+        {"com.apple.FSEvents", ROUTE_MACH, 0, 0, darwin_fsevents_port},
+        {"com.apple.dnssd.service", ROUTE_BOTH, 0, 0, darwin_dnssd_port},
+        {"com.apple.cfprefsd.daemon", ROUTE_BOTH, DARWIN_PORT_CFPREFSD, 1u, NULL},
+        {"com.apple.cfprefsd.agent", ROUTE_BOTH, DARWIN_PORT_CFPREFSD, 0u, NULL},
+        {"com.apple.system.opendirectoryd.libinfo", ROUTE_BOTH, DARWIN_PORT_LIBINFO, 0u, NULL},
+        {"com.apple.lsd.modifydb", ROUTE_BOTH, DARWIN_PORT_LSD, DARWIN_LSD_MODIFYDB, NULL},
+        {"com.apple.lsd.open", ROUTE_BOTH, DARWIN_PORT_LSD, DARWIN_LSD_OPEN, NULL},
+        {"com.apple.lsd.mapdb", ROUTE_BOTH, DARWIN_PORT_LSD, DARWIN_LSD_MAPDB, NULL},
+        {"com.apple.coreservices.quarantine-resolver", ROUTE_BOTH, DARWIN_PORT_LSD, DARWIN_LSD_QRES, NULL},
+        {"com.apple.pasteboard.1", ROUTE_BOTH, DARWIN_PORT_PASTEBOARD, 0u, NULL},
+        {"com.apple.trustd", ROUTE_BOTH, DARWIN_PORT_TRUSTD, 1u, NULL},
+        {"com.apple.trustd.agent", ROUTE_BOTH, DARWIN_PORT_TRUSTD, 0u, NULL},
+        {"com.apple.hiservices-xpcservice", ROUTE_XPC, DARWIN_PORT_XPC_STUB, 0u, NULL},
+    };
+    uint32_t req_kind = (request.id == DARWIN_BOOTSTRAP_LOOKUP) ? ROUTE_MACH
+                        : (request.id == DARWIN_BOOTSTRAP_XPC_LOOKUP) ? ROUTE_XPC : 0u;
+    int host_gfx = darwin && darwin->service_has_graphics && darwin->service_has_graphics();
     uint32_t builtin_right = 0;
-    if (request.id == DARWIN_BOOTSTRAP_LOOKUP && !strcmp(name, "com.apple.SystemConfiguration.configd")) {
-        builtin_right = darwin_configd_port(state);
+    for (size_t i = 0; i < sizeof(kBuiltinRoutes) / sizeof(kBuiltinRoutes[0]); ++i) {
+        const DarwinBuiltinRoute *r = &kBuiltinRoutes[i];
+        if (!(r->flags & req_kind)) continue;
+        if ((r->flags & ROUTE_FALLBACK_NO_HOST_GFX) && host_gfx) continue;
+        if (strcmp(name, r->name) != 0) continue;
+        builtin_right = r->open ? r->open(state)
+                                : darwin_xpc_service_port(state, r->port_kind, r->variant);
         if (!builtin_right) return DARWIN_KERN_NO_SPACE;
-    } else if (request.id == DARWIN_BOOTSTRAP_LOOKUP && !strcmp(name, "com.apple.FSEvents")) {
-        builtin_right = darwin_fsevents_port(state);
-        if (!builtin_right) return DARWIN_KERN_NO_SPACE;
-    } else if ((request.id == DARWIN_BOOTSTRAP_LOOKUP || request.id == DARWIN_BOOTSTRAP_XPC_LOOKUP) &&
-               !strcmp(name, "com.apple.dnssd.service")) {
-        builtin_right = darwin_dnssd_port(state);
-        if (!builtin_right) return DARWIN_KERN_NO_SPACE;
-    } else if ((request.id == DARWIN_BOOTSTRAP_LOOKUP || request.id == DARWIN_BOOTSTRAP_XPC_LOOKUP) &&
-               (!strcmp(name, "com.apple.cfprefsd.daemon") || !strcmp(name, "com.apple.cfprefsd.agent"))) {
-        builtin_right = darwin_xpc_service_port(state, DARWIN_PORT_CFPREFSD,
-                                                !strcmp(name, "com.apple.cfprefsd.daemon") ? 1u : 0u);
-        if (!builtin_right) return DARWIN_KERN_NO_SPACE;
-    } else if ((request.id == DARWIN_BOOTSTRAP_LOOKUP || request.id == DARWIN_BOOTSTRAP_XPC_LOOKUP) &&
-               !strcmp(name, "com.apple.system.opendirectoryd.libinfo")) {
-        builtin_right = darwin_xpc_service_port(state, DARWIN_PORT_LIBINFO, 0u);
-        if (!builtin_right) return DARWIN_KERN_NO_SPACE;
-    } else if ((request.id == DARWIN_BOOTSTRAP_LOOKUP || request.id == DARWIN_BOOTSTRAP_XPC_LOOKUP) &&
-               !strcmp(name, "com.apple.lsd.modifydb")) {
-        builtin_right = darwin_xpc_service_port(state, DARWIN_PORT_LSD, DARWIN_LSD_MODIFYDB);
-        if (!builtin_right) return DARWIN_KERN_NO_SPACE;
-    } else if ((request.id == DARWIN_BOOTSTRAP_LOOKUP || request.id == DARWIN_BOOTSTRAP_XPC_LOOKUP) &&
-               !strcmp(name, "com.apple.lsd.open")) {
-        builtin_right = darwin_xpc_service_port(state, DARWIN_PORT_LSD, DARWIN_LSD_OPEN);
-        if (!builtin_right) return DARWIN_KERN_NO_SPACE;
-    } else if ((request.id == DARWIN_BOOTSTRAP_LOOKUP || request.id == DARWIN_BOOTSTRAP_XPC_LOOKUP) &&
-               !strcmp(name, "com.apple.lsd.mapdb")) {
-        builtin_right = darwin_xpc_service_port(state, DARWIN_PORT_LSD, DARWIN_LSD_MAPDB);
-        if (!builtin_right) return DARWIN_KERN_NO_SPACE;
-    } else if ((request.id == DARWIN_BOOTSTRAP_LOOKUP || request.id == DARWIN_BOOTSTRAP_XPC_LOOKUP) &&
-               !strcmp(name, "com.apple.coreservices.quarantine-resolver")) {
-        builtin_right = darwin_xpc_service_port(state, DARWIN_PORT_LSD, DARWIN_LSD_QRES);
-        if (!builtin_right) return DARWIN_KERN_NO_SPACE;
-    } else if ((request.id == DARWIN_BOOTSTRAP_LOOKUP || request.id == DARWIN_BOOTSTRAP_XPC_LOOKUP) &&
-               !strcmp(name, "com.apple.pasteboard.1")) {
-        builtin_right = darwin_xpc_service_port(state, DARWIN_PORT_PASTEBOARD, 0u);
-        if (!builtin_right) return DARWIN_KERN_NO_SPACE;
-    } else if ((request.id == DARWIN_BOOTSTRAP_LOOKUP || request.id == DARWIN_BOOTSTRAP_XPC_LOOKUP) &&
-               (!strcmp(name, "com.apple.trustd") || !strcmp(name, "com.apple.trustd.agent"))) {
-        builtin_right = darwin_xpc_service_port(state, DARWIN_PORT_TRUSTD,
-                                                !strcmp(name, "com.apple.trustd") ? 1u : 0u);
-        if (!builtin_right) return DARWIN_KERN_NO_SPACE;
-    } else if (request.id == DARWIN_BOOTSTRAP_XPC_LOOKUP &&
-               !strcmp(name, "com.apple.hiservices-xpcservice")) {
-        builtin_right = darwin_xpc_service_port(state, DARWIN_PORT_XPC_STUB, 0u);
-        if (!builtin_right) return DARWIN_KERN_NO_SPACE;
+        break;
     }
     if (builtin_right) {
         uint32_t version = darwin_process_version(table, task->process->pid);
