@@ -405,6 +405,14 @@ static int guest_spawn_thread_cb(void *ctx, void (*entry)(void *), void *arg) {
 static int64_t guest_futex_op_cb(void *ctx, uint8_t *mem, size_t mem_bytes,
                                  uint32_t uaddr, int op, uint32_t val, uint32_t timeout_addr) {
     Wasm32GuestCtx *g = (Wasm32GuestCtx *)ctx;
+    if (op == 0x201) { /* WASM32_FUTEX_WAKE_ALL (STW snapshot safepoint) */
+        for (uint32_t i = 0; i < WASM32_FUTEX_BUCKETS; ++i) {
+            AcquireSRWLockExclusive(&g->futex_locks[i]);
+            WakeAllConditionVariable(&g->futex_cvs[i]);
+            ReleaseSRWLockExclusive(&g->futex_locks[i]);
+        }
+        return 0;
+    }
     if (!uaddr || (uaddr & 3u) != 0 || (size_t)uaddr + 4u > mem_bytes) return -LINUX_EFAULT;
     uint32_t b = (uaddr >> 2) & (WASM32_FUTEX_BUCKETS - 1u);
     int cmd = op & 0x7f;
@@ -495,6 +503,14 @@ static int guest_spawn_thread_cb(void *ctx, void (*entry)(void *), void *arg) {
 static int64_t guest_futex_op_cb(void *ctx, uint8_t *mem, size_t mem_bytes,
                                  uint32_t uaddr, int op, uint32_t val, uint32_t timeout_addr) {
     Wasm32GuestCtx *g = (Wasm32GuestCtx *)ctx;
+    if (op == 0x201) { /* WASM32_FUTEX_WAKE_ALL (STW snapshot safepoint) */
+        for (uint32_t i = 0; i < WASM32_FUTEX_BUCKETS; ++i) {
+            pthread_mutex_lock(&g->futex_locks[i]);
+            pthread_cond_broadcast(&g->futex_cvs[i]);
+            pthread_mutex_unlock(&g->futex_locks[i]);
+        }
+        return 0;
+    }
     if (!uaddr || (uaddr & 3u) != 0 || (size_t)uaddr + 4u > mem_bytes) return -LINUX_EFAULT;
     uint32_t b = (uaddr >> 2) & (WASM32_FUTEX_BUCKETS - 1u);
     int cmd = op & 0x7f;
