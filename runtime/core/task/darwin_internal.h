@@ -1,0 +1,100 @@
+#ifndef VMIA_CORE_DARWIN_INTERNAL_H
+#define VMIA_CORE_DARWIN_INTERNAL_H
+
+// Internal interfaces shared across Darwin personality compilation units in core/task/
+// (darwin_syscall.c, darwin_iokit.c, darwin_socket.c, ...). Not part of the public kernel API.
+
+#include "core/task/darwin_syscall.h"
+#include "core/instance/channel.h"
+#include "core/task/task.h"
+
+struct Instance;
+
+enum {
+    MACH_SEND = 1, MACH_RECEIVE = 2, MACH_RECEIVE_LARGE = 4, MACH_SEND_TIMEOUT = 0x10, MACH_RECEIVE_TIMEOUT = 0x100,
+    MACH_RECEIVE_INTERRUPT = 0x400,
+    MACH_SEND_INVALID_DATA = 0x10000002, MACH_SEND_INVALID_DEST = 0x10000003, MACH_SEND_TIMED_OUT = 0x10000004,
+    MACH_SEND_INTERRUPTED = 0x10000007,
+    MACH_SEND_INVALID_RIGHT = 0x1000000a, MACH_RECEIVE_INVALID_NAME = 0x10004002,
+    MACH_RECEIVE_TIMED_OUT = 0x10004003, MACH_RECEIVE_TOO_LARGE = 0x10004004,
+    MACH_RECEIVE_INTERRUPTED = 0x10004005, MACH_RECEIVE_PORT_CHANGED = 0x10004006, MACH_RECEIVE_INVALID_DATA = 0x10004008,
+    MACH_RECEIVE_PORT_DIED = 0x10004009, MACH_RECEIVE_IN_SET = 0x1000400a,
+    MACH_MOVE_RECEIVE = 16, MACH_MOVE_SEND = 17, MACH_MOVE_SEND_ONCE = 18,
+    MACH_COPY_SEND = 19, MACH_MAKE_SEND = 20, MACH_MAKE_SEND_ONCE = 21,
+    MACH_MESSAGE_MAX = 64 * 1024, MACH_CHANNEL_DESCRIPTORS = KERNEL_CHANNEL_OBJECTS,
+    MACH_CHANNEL_SERVICE_PROXY = 248, // private descriptor type for a cross-process host service/fence port right
+    MACH_CHANNEL_BOOTSTRAP = 249, // private descriptor type for a sent bootstrap port right
+    MACH_CHANNEL_TASK_SELF = 250, // distinguish direct self transfers from name-only rights
+    MACH_CHANNEL_TASK_ID_TOKEN = 251, // private descriptor type for a task identity token
+    MACH_CHANNEL_IOKIT = 252, // private descriptor type for a sent IOKit service/accelerator port (payload = iokit_object)
+    MACH_CHANNEL_AUDIT_SESSION = 253, // private descriptor type for a sent audit_session_t (payload = asid)
+    MACH_CHANNEL_TASK_NAME = 254, // private descriptor type for a sent task_name_t (payload = pid)
+    MACH_CHANNEL_OBJECT = 255, // private descriptor type for a queued shared memory receipt
+};
+
+typedef struct DarwinMachPacket {
+    struct DarwinMachPacket *next;
+    uint64_t record_sequence;
+    unsigned char *forwarded;
+    int from_channel;
+    uint8_t pooled;
+    DarwinMachHeader header;
+    uint32_t audit[8];
+    uint32_t backup_name;
+    uint64_t backup_guard;
+    KernelChannelObjects objects;
+    unsigned char body[];
+} DarwinMachPacket;
+
+// IOKit registry and user-client object kinds.
+enum {
+    IO_MAIN, IO_ITERATOR, IO_REGISTRY_ROOT, IO_PLATFORM, IO_RESOURCES, IO_SURFACE_ROOT,
+    IO_ARM_IO, IO_DISPLAY_CONTROLLER, IO_FRAMEBUFFER, IO_POINTER, IO_KEYBOARD, IO_HID_SYSTEM, IO_ACCELERATOR,
+    IO_DIAGNOSTIC_DATA, IO_PM_ROOT_DOMAIN, IO_NVRAM, IO_POWER_SOURCE, IO_SMC,
+    IO_NET_CONTROLLER, IO_NET_INTERFACE, IO_BACKLIGHT, IO_ALS, IO_VIRTIO_SOUND,
+    IO_STORAGE_DEVICE, IO_MEDIA, IO_USB_CONTROLLER, IO_BLUETOOTH, IO_MEDIA_KEYS, IO_WATCHDOG, IO_CHOSEN,
+    IO_MANIFEST_PROPS, IO_LIFS, IO_APFS_CONTAINER, IO_APPLE_KEYSTORE, IO_APPLE_CREDENTIAL_MANAGER,
+    IO_REGISTRY_END, IO_CLOSED_CLIENT = IO_REGISTRY_END,
+    IO_HID_CLIENT, IO_HID_OPEN_CLIENT, IO_HID_KBD_CLIENT, IO_HID_KBD_OPEN_CLIENT,
+    IO_HID_EVENT_POINTER_CLIENT, IO_HID_EVENT_KBD_CLIENT,
+    IO_HID_SYSTEM_CLIENT, IO_PM_ROOT_DOMAIN_CLIENT, IO_ACCELERATOR_CLIENT, IO_SMC_CLIENT,
+    IO_BACKLIGHT_CLIENT, IO_VIRTIO_SOUND_CLIENT, IO_WATCHDOG_CLIENT, IO_REGISTRY_ITERATOR,
+    IO_SURFACE_CLIENT, IO_LIFS_CLIENT, IO_FRAMEBUFFER_CLIENT, IO_APFS_CLIENT,
+    IO_APPLE_KEYSTORE_CLIENT, IO_APPLE_CREDENTIAL_MANAGER_CLIENT,
+};
+enum { IO_SERVICE_PLANE, IO_DEVICE_TREE_PLANE, IO_POWER_PLANE, IO_PLANE_COUNT };
+
+_Static_assert(IO_REGISTRY_END < 64, "registry entries fit in the iterator mask");
+#define IO_ENTRY_BIT(entry) (UINT64_C(1) << (entry))
+
+// ---- Port, Mach IPC & Memory Helpers (defined in darwin_syscall.c) ------------------------------
+
+DarwinPort *darwin_port(DarwinAbiState *state, uint32_t name);
+DarwinPort *darwin_port_at(DarwinAbiState *state, size_t index);
+void darwin_port_clear(DarwinAbiState *state, DarwinPort *port);
+int darwin_port_mod_refs(DarwinAbiState *state, const DarwinHost *darwin, const uint64_t args[6]);
+int darwin_port_reply(const GuestMemory *memory, uint64_t address, uint32_t local, uint32_t port, int32_t id);
+void darwin_port_set_kind(DarwinAbiState *state, DarwinPort *port, uint32_t kind);
+uint32_t darwin_receive_port(DarwinAbiState *state, uint32_t options, uint32_t limit, uint64_t guard);
+uint32_t darwin_import_object_port(DarwinAbiState *state, struct Instance *instance, KernelObjectId object);
+DarwinMachPacket *darwin_mach_packet_alloc(DarwinAbiState *state, size_t body_bytes);
+void darwin_mach_enqueue(KernelTask *task, const DarwinHost *darwin, DarwinPort *port, DarwinMachPacket *packet);
+int64_t darwin_map_shareable(KernelTask *task, const DarwinHost *darwin, uint64_t size);
+int64_t darwin_mach_unmap(KernelTask *task, uint64_t start, uint64_t size);
+
+// ---- IOKit Subsystem (defined in darwin_iokit.c) ------------------------------------------------
+
+void darwin_hid_poll(KernelTask *task, const DarwinHost *darwin);
+uint32_t darwin_iokit_import_port(DarwinAbiState *state, const DarwinHost *darwin, uint16_t object);
+int darwin_iokit_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPort *port, uint64_t address,
+                     uint32_t local, uint32_t id, uint32_t sent, uint32_t capacity);
+uint32_t darwin_shared_event_signal(KernelTask *task, const DarwinHost *darwin, uint32_t event_port,
+                                    uint64_t new_value);
+uint32_t darwin_shared_event_wait(KernelTask *task, uint32_t event_port, uint64_t target_value,
+                                  uint64_t timeout_ms);
+
+// ---- BSD Socket Translation (defined in darwin_socket.c) ----------------------------------------
+
+int64_t darwin_socket_call(KernelTask *task, int64_t number, const uint64_t args[8]);
+
+#endif
