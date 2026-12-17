@@ -238,7 +238,8 @@ int wasm_jit_call(WasmJitInstance *inst, uint32_t func_idx, uint64_t *args_and_r
 // Grows linear memory by `delta_pages`. Returns previous page count, or UINT32_MAX (-1) on failure.
 uint32_t wasm_jit_memory_grow(WasmJitInstance *inst, uint32_t delta_pages);
 
-// Returns the 12-entry PIC AOT helper dispatch table for AArch64 (assigned to inst->helpers).
+// Returns the PIC AOT helper dispatch table for AArch64 / x86-64 (assigned to inst->helpers).
 const uintptr_t *wasm_jit_a64_helpers(void);
+const uintptr_t *wasm_jit_x64_helpers(void);
 
 #endif

@@ -1028,6 +1028,18 @@ static void prescan_func(const uint8_t *body_start, const uint8_t *body_end, uin
     free(score);
 }
 
+static uint32_t a64_type_param_slots(const WasmFuncType *t) {
+    uint32_t s = 0;
+    for (uint32_t i = 0; i < t->param_count; ++i) s += (t->params[i] == 0x7bu) ? 2u : 1u;
+    return s;
+}
+
+static uint32_t a64_type_result_slots(const WasmFuncType *t) {
+    uint32_t s = 0;
+    for (uint32_t i = 0; i < t->result_count; ++i) s += (t->results[i] == 0x7bu) ? 2u : 1u;
+    return s;
+}
+
 static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *b,
                             AotCallList *aot_calls) {
     const WasmFuncDef *fdef = &mod->funcs[def_idx];
@@ -1071,20 +1083,14 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
         local_slots[i] = total_local_slots;
         total_local_slots += (local_types[i] == 0x7bu) ? 2u : 1u;
     }
-    // Reject functions with v128 params/results for now (v128 ABI across call boundary uses 1-slot args_res)
-    for (uint32_t p = 0; p < ftype->param_count; ++p) {
-        if (ftype->params[p] == 0x7bu) { free(local_types); free(local_slots); return -1; }
-    }
-    for (uint32_t k = 0; k < ftype->result_count; ++k) {
-        if (ftype->results[k] == 0x7bu) { free(local_types); free(local_slots); return -1; }
-    }
+    uint32_t res_slots = a64_type_result_slots(ftype);
 
     FnComp fc;
     memset(&fc, 0, sizeof(fc));
     fc.mod = mod;
     fc.b = b;
     fc.nlocals = total_local_slots;
-    fc.result_count = ftype->result_count;
+    fc.result_count = res_slots;
     fc.aot_calls = aot_calls;
 
     int8_t *local_pin_reg = (int8_t *)malloc(nlocals ? nlocals : 1);
@@ -1109,7 +1115,7 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
     for (unsigned rno = 19; rno <= 28; ++rno) {
         if (save_mask & (1u << rno)) saved_regs[nsaved++] = (uint8_t)rno;
     }
-    int need_args_slot = (ftype->result_count > 0);
+    int need_args_slot = (res_slots > 0);
     uint32_t total_slots = nsaved + (need_args_slot ? 1u : 0u);
     uint32_t frame_bytes = 16u + ((total_slots + 1u) / 2u) * 16u;
     uint32_t args_sp_off = 16u + nsaved * 8u;
@@ -1144,19 +1150,45 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
     emit_trap(&fc, WASM_TRAP_STACK_OVERFLOW);
     a64_patch_fixup(b, stk_ok, a64_pos(b));
 
-    // Copy parameters from x1 (args_res) into pinned reg or locals[p]
+    // Copy parameters from x1 (args_res) into pinned reg or locals[p] (v128 occupies 2 contiguous slots)
+    uint32_t arg_slot = 0;
     for (uint32_t p = 0; p < ftype->param_count; ++p) {
-        if (local_pin_reg[p] >= 0) {
-            a64_ldr_uimm(b, 3, (unsigned)local_pin_reg[p], 1, p * 8u);
-        } else {
-            a64_ldr_uimm(b, 3, 9, 1, p * 8u);
-            uint32_t off = local_slots[p] * 8u;
-            if (off <= 0xfffu * 8u) {
-                a64_str_uimm(b, 3, 9, R_LOC, off);
+        if (local_types[p] == 0x7bu) {
+            if (local_pin_reg[p] >= 0) {
+                uint32_t aoff = arg_slot * 8u;
+                if ((aoff & 15u) == 0 && aoff <= 0xfffu * 16u) {
+                    a64_ldr_q_uimm(b, (unsigned)local_pin_reg[p], 1, aoff);
+                } else {
+                    a64_mov_imm64(b, 16, aoff);
+                    a64_ldr_q_reg(b, (unsigned)local_pin_reg[p], 1, 16);
+                }
             } else {
-                a64_mov_imm64(b, 16, off);
-                a64_str_reg(b, 3, 9, R_LOC, 16);
+                for (uint32_t s = 0; s < 2u; ++s) {
+                    a64_ldr_uimm(b, 3, 9, 1, (arg_slot + s) * 8u);
+                    uint32_t off = (local_slots[p] + s) * 8u;
+                    if (off <= 0xfffu * 8u) {
+                        a64_str_uimm(b, 3, 9, R_LOC, off);
+                    } else {
+                        a64_mov_imm64(b, 16, off);
+                        a64_str_reg(b, 3, 9, R_LOC, 16);
+                    }
+                }
             }
+            arg_slot += 2u;
+        } else {
+            if (local_pin_reg[p] >= 0) {
+                a64_ldr_uimm(b, 3, (unsigned)local_pin_reg[p], 1, arg_slot * 8u);
+            } else {
+                a64_ldr_uimm(b, 3, 9, 1, arg_slot * 8u);
+                uint32_t off = local_slots[p] * 8u;
+                if (off <= 0xfffu * 8u) {
+                    a64_str_uimm(b, 3, 9, R_LOC, off);
+                } else {
+                    a64_mov_imm64(b, 16, off);
+                    a64_str_reg(b, 3, 9, R_LOC, 16);
+                }
+            }
+            arg_slot += 1u;
         }
     }
     // Zero-initialize extra locals
@@ -1182,7 +1214,7 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
         }
     }
 
-    if (!ctrl_push(&fc, CTRL_FUNC, 0, ftype->result_count)) goto fail;
+    if (!ctrl_push(&fc, CTRL_FUNC, 0, res_slots)) goto fail;
     int fast_ret_done = 0;
 
     while (r.p < r.end && !fc.err && a64_ok(b)) {
@@ -1349,11 +1381,23 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
         }
 
         case 0x0b: { // end
-            if (fc.ctrl_len == 1 && ftype->result_count == 1 && fc.vlen == 1 && fc.ret_len == 0 &&
+            int top_is_v128 = (fc.vlen == 1 && (fc.vstk[0].kind == VS_V128_REG || fc.vstk[0].kind == VS_V128_LOCAL));
+            if (fc.ctrl_len == 1 && res_slots == 1 && fc.vlen == 1 && !top_is_v128 && fc.ret_len == 0 &&
                 !top->unreachable) {
                 unsigned rv = vpop_any(&fc, 9);
                 a64_ldr_uimm(b, 3, 10, A64_SP, args_sp_off);
                 a64_str_uimm(b, 3, rv, 10, 0);
+                a64_mov_imm32(b, 0, 0);
+                free(top->end_fxs);
+                fc.ctrl_len--;
+                fast_ret_done = 1;
+                goto done_body;
+            }
+            if (fc.ctrl_len == 1 && res_slots == 2 && fc.vlen == 1 && top_is_v128 && fc.ret_len == 0 &&
+                !top->unreachable) {
+                unsigned qv = vpop_q(&fc, 0);
+                a64_ldr_uimm(b, 3, 10, A64_SP, args_sp_off);
+                a64_str_q_uimm(b, qv, 10, 0);
                 a64_mov_imm32(b, 0, 0);
                 free(top->end_fxs);
                 fc.ctrl_len--;
@@ -1489,8 +1533,8 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
                 tidx = mod->func_type_indices[di];
             }
             const WasmFuncType *ct = &mod->types[tidx];
-            // Callee reads args directly from [R_VSP - np*8] and writes results there!
-            uint32_t np = ct->param_count, nr = ct->result_count;
+            // Callee reads args directly from [R_VSP - np*8] and writes results there (v128 = 2 slots)!
+            uint32_t np = a64_type_param_slots(ct), nr = a64_type_result_slots(ct);
             uint32_t slots = np > nr ? np : nr;
             // Save inst->sp = R_VSP + (slots - np)*8 so callee's frame sits above our args/results
             if (slots > np) {
@@ -1571,7 +1615,7 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
                 break;
             }
             const WasmFuncType *ct = &mod->types[tidx];
-            uint32_t np = ct->param_count, nr = ct->result_count;
+            uint32_t np = a64_type_param_slots(ct), nr = a64_type_result_slots(ct);
             uint32_t slots = np > nr ? np : nr;
             emit_pop(&fc, 2); // elem_idx in w2
             if (slots > np) {
@@ -2859,9 +2903,9 @@ done_body:
     if (!fast_ret_done) {
         size_t ret_pos = a64_pos(b);
         for (size_t k = 0; k < fc.ret_len; ++k) a64_patch_fixup(b, fc.ret_fxs[k], ret_pos);
-        if (ftype->result_count > 0) {
+        if (res_slots > 0) {
             a64_ldr_uimm(b, 3, 10, A64_SP, args_sp_off);
-            for (uint32_t k = ftype->result_count; k > 0; --k) {
+            for (uint32_t k = res_slots; k > 0; --k) {
                 a64_sub_imm(b, 1, R_VSP, R_VSP, 8, 0);
                 a64_ldr_uimm(b, 3, 9, R_VSP, 0);
                 a64_str_uimm(b, 3, 9, 10, (k - 1u) * 8u);
