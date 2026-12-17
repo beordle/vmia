@@ -440,6 +440,9 @@ typedef struct {
     struct KernelChannels *channels;
     unsigned char *poll_mach_buf;
     unsigned char *xpc_out_buf;
+    // Cached 4096-byte guest scratch pages for socket sockaddr/msghdr translation (avoids per-call mmap/munmap).
+    uint64_t scratch_pages[4];
+    uint32_t scratch_count;
     unsigned polling_mach, poll_mach_again, mach_poll_dirty, mach_refill;
     uint32_t free_port_hint; // Last released send-once slot, validated before reuse.
     uint64_t last_mach_poll_seq;

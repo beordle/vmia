@@ -15821,6 +15821,31 @@ static void linux_sockaddr_to_darwin(uint8_t *buf, size_t len) {
     buf[1] = (uint8_t)linux_sock_domain(fam);
 }
 
+static int64_t darwin_scratch_acquire(KernelTask *task) {
+    DarwinAbiState *state = &task->process->darwin;
+    kernel_darwin_abi_lock(task->process);
+    if (state->scratch_count) {
+        uint64_t addr = state->scratch_pages[--state->scratch_count];
+        kernel_darwin_abi_unlock(task->process);
+        return (int64_t)addr;
+    }
+    kernel_darwin_abi_unlock(task->process);
+    GuestSyscall map = {.number = 222, .args = {0, 4096, 3, 2 | LINUX_MAP_ANONYMOUS, UINT64_MAX, 0}};
+    return kernel_darwin_linux_syscall(task, &map).value;
+}
+
+static void darwin_scratch_release(KernelTask *task, uint64_t addr) {
+    DarwinAbiState *state = &task->process->darwin;
+    kernel_darwin_abi_lock(task->process);
+    if (state->scratch_count < 4u) {
+        state->scratch_pages[state->scratch_count++] = addr;
+        kernel_darwin_abi_unlock(task->process);
+        return;
+    }
+    kernel_darwin_abi_unlock(task->process);
+    darwin_mach_unmap(task, addr, 4096);
+}
+
 static int64_t darwin_getsockopt_out(const GuestMemory *memory, uint64_t val_addr, uint64_t len_addr,
                                      const void *src, uint32_t src_len) {
     uint32_t len = 0;
@@ -16030,8 +16055,7 @@ static int64_t darwin_socket_call(KernelTask *task, int64_t number, const uint64
         if (guest_copy_in(memory, addr_arg, buf, addr_len)) return -LINUX_EFAULT;
         int err = darwin_sockaddr_to_linux(buf, addr_len);
         if (err) return err;
-        GuestSyscall map = {.number = 222, .args = {0, 4096, 3, 2 | LINUX_MAP_ANONYMOUS, UINT64_MAX, 0}};
-        int64_t scratch = kernel_darwin_linux_syscall(task, &map).value;
+        int64_t scratch = darwin_scratch_acquire(task);
         if (scratch < 0) return scratch;
         int64_t ret = guest_copy_out(memory, (uint64_t)scratch, buf, addr_len) ? -LINUX_EFAULT : 0;
         if (!ret) {
@@ -16039,7 +16063,7 @@ static int64_t darwin_socket_call(KernelTask *task, int64_t number, const uint64
             else call.args[1] = (uint64_t)scratch;
             ret = kernel_darwin_linux_syscall(task, &call).value;
         }
-        darwin_mach_unmap(task, (uint64_t)scratch, 4096);
+        darwin_scratch_release(task, (uint64_t)scratch);
         if ((number == 98 || number == 409) && (ret == -LINUX_ENOENT || ret == -LINUX_ECONNREFUSED) &&
             addr_len > 2 && buf[0] == 1 && buf[1] == 0) {
             char upath[128];
@@ -16099,8 +16123,7 @@ static int64_t darwin_socket_call(KernelTask *task, int64_t number, const uint64
         DarwinMsghdr dm;
         if (guest_copy_in(memory, args[1], &dm, sizeof(dm))) return -LINUX_EFAULT;
         if (dm.iovlen < 0) return -LINUX_EINVAL;
-        GuestSyscall map = {.number = 222, .args = {0, 4096, 3, 2 | LINUX_MAP_ANONYMOUS, UINT64_MAX, 0}};
-        int64_t scratch = kernel_darwin_linux_syscall(task, &map).value;
+        int64_t scratch = darwin_scratch_acquire(task);
         if (scratch < 0) return scratch;
         LinuxMsghdr lm = {
             .name = dm.name, .namelen = dm.namelen,
@@ -16216,7 +16239,7 @@ static int64_t darwin_socket_call(KernelTask *task, int64_t number, const uint64
                 (void)guest_copy_out(memory, args[1], &dm, sizeof(dm));
             }
         }
-        darwin_mach_unmap(task, (uint64_t)scratch, 4096);
+        darwin_scratch_release(task, (uint64_t)scratch);
         return ret;
     }
     default: return -LINUX_ENOSYS;
@@ -18022,6 +18045,7 @@ void kernel_darwin_fork(DarwinAbiState *state) {
     state->active_channel_count = state->active_channel_cap = 0;
     state->poll_mach_buf = NULL;
     state->xpc_out_buf = NULL;
+    state->scratch_count = 0;
     state->pkt_pool = NULL;
     state->pkt_pool_count = 0;
     if (kernel_current) kernel_current->darwin.wait_blocker = NULL;
@@ -18144,6 +18168,7 @@ void kernel_darwin_reset(DarwinAbiState *state, const DarwinHost *darwin, int pr
     state->poll_mach_buf = NULL;
     free(state->xpc_out_buf);
     state->xpc_out_buf = NULL;
+    state->scratch_count = 0;
     for (size_t p = 0; p < DARWIN_PORT_PAGES; ++p) {
         free(state->port_pages[p]);
         state->port_pages[p] = NULL;

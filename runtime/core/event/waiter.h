@@ -90,6 +90,7 @@ typedef struct KernelWaiterQueue {
     KernelWaiter *tail;
     _Atomic uint64_t rd_edge_gen;
     _Atomic uint64_t wr_edge_gen;
+    _Atomic uint32_t waiters; // Dekker-ordered count for lock-free empty notify
 } KernelWaiterQueue;
 
 void kernel_wq_init(KernelWaiterQueue *q);
