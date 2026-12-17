@@ -1,9 +1,67 @@
 #include "core/task/program.h"
+#include "core/fd/files.h"
 #include "core/instance/instance.h"
 #include "abi/darwin/codesign.h"
 #include "abi/darwin/macho.h"
 
+#include <stdlib.h>
 #include <string.h>
+
+// Provide SSL_CERT_FILE for Darwin guests when the caller did not configure
+// custom roots and the guest VFS contains a standard CA bundle. This lets
+// non-Security.framework TLS stacks (e.g. rustls-native-certs, OpenSSL, Go)
+// verify HTTPS peers while legacy com.apple.SecurityServer is isolated,
+// without depending on the host OS.
+static void darwin_ensure_default_ca_env(KernelFiles *files, KernelExec *exec) {
+    if (!files || !exec) return;
+    for (size_t i = 0; i < exec->envc; ++i) {
+        if (!exec->envp[i]) continue;
+        if (!strncmp(exec->envp[i], "SSL_CERT_FILE=", 14) ||
+            !strncmp(exec->envp[i], "SSL_CERT_DIR=", 13))
+            return;
+    }
+    static const char *const kBundles[] = {
+        "/etc/ssl/cert.pem",
+        "/etc/ssl/certs/ca-certificates.crt",
+    };
+    const char *found = NULL;
+    for (size_t i = 0; i < sizeof(kBundles) / sizeof(kBundles[0]); ++i) {
+        KernelPath kp;
+        if (kernel_path_resolve(files, KERNEL_AT_FDCWD, kBundles[i], KERNEL_PATH_FOLLOW, &kp))
+            continue;
+        int ok = 0;
+        const KernelMount *m = kp.mount;
+        KernelStat st;
+        if (m && m->ops && m->ops->stat && !m->ops->stat(m->fs, kp.node, kp.rest, 1, &st)) {
+            ok = 1;
+        } else if (m && m->fallback && m->fallback->ops && m->fallback->ops->stat) {
+            const char *rel = kernel_mount_relative_path(m->fallback, kBundles[i]);
+            if (rel && !m->fallback->ops->stat(m->fallback->fs, m->fallback->root, rel, 1, &st))
+                ok = 1;
+        }
+        kernel_path_release(&kp);
+        if (ok) {
+            found = kBundles[i];
+            break;
+        }
+    }
+    if (!found) return;
+    size_t prefix_len = sizeof("SSL_CERT_FILE=") - 1;
+    size_t path_len = strlen(found);
+    char *entry = malloc(prefix_len + path_len + 1);
+    if (!entry) return;
+    memcpy(entry, "SSL_CERT_FILE=", prefix_len);
+    memcpy(entry + prefix_len, found, path_len + 1);
+    char **grown = realloc(exec->envp, (exec->envc + 2) * sizeof(*grown));
+    if (!grown) {
+        free(entry);
+        return;
+    }
+    grown[exec->envc] = entry;
+    grown[exec->envc + 1] = NULL;
+    exec->envp = grown;
+    exec->envc += 1;
+}
 
 int kernel_program_prepare_darwin(KernelFiles *files, KernelProgram *program) {
     const KernelFileBytes *bytes = &program->exec.contents;
@@ -17,7 +75,10 @@ int kernel_program_prepare_darwin(KernelFiles *files, KernelProgram *program) {
         error = kernel_files_load(files, program->image.interpreter, loader, &program->interpreter_file);
         if (!error) error = darwin_macho_plan(loader->data, loader->size, DARWIN_MH_DYLINKER, &program->interpreter, NULL);
     }
-    if (!error) program->darwin_macho = 1;
+    if (!error) {
+        program->darwin_macho = 1;
+        darwin_ensure_default_ca_env(files, &program->exec);
+    }
     return error;
 }
 
