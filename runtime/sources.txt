@@ -867,6 +867,12 @@ guest/wasm32/musl-arch/vmia_musl_bridge.c
 [guest-examples]
 guest/examples/hello.c
 
+[engine-wasm32-core]
+engine/wasm_jit/instrument.c
+engine/wasm32/wasm32_decode.c
+engine/wasm32/wasm32_jit_bridge.c
+engine/wasm32/wasm32_vm.c
+
 [engine-wasm32]
 engine/wasm_jit/instrument.c
 engine/wasm32/wasm32_decode.c
@@ -877,6 +883,9 @@ worker/wasm32_guest.c
 [wasm32-jit-aarch64]
 engine/wasm_jit/module.c
 engine/wasm_jit/emit_aarch64.c
+
+[wasm32-aot-tool]
+tools/wasm32_aot.c
 
 [wasm32-jit-x86_64]
 engine/wasm_jit/module.c

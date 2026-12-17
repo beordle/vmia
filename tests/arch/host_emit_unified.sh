@@ -433,6 +433,206 @@ EOF
     if [ -n "$mt_a64_out" ] && [ -n "$mt_x64_out" ]; then
         test "$mt_a64_out" = "$mt_x64_out"
     fi
+
+    if [ "$run_a64" = 1 ]; then
+        printf '==> [8/8] Zero-JIT AArch64 PIC AOT + NEON SIMD128 + cross-arch VMIAWASM migration\n'
+        aot_srcs=$(runtime_sources runtime wasm32-aot-tool wasm-jit-aarch64)
+        # shellcheck disable=SC2086
+        cc -std=c11 -O2 -Wall -Wextra -Werror -I runtime $aot_srcs -lm -o "$out/wasm32_aot"
+
+        cat >"$out/aot_guest.c" <<'EOF'
+#include <stdint.h>
+#include <wasm_simd128.h>
+
+extern int64_t __vmia_syscall(int64_t nr, int64_t a0, int64_t a1, int64_t a2,
+                              int64_t a3, int64_t a4, int64_t a5)
+    __attribute__((import_module("vmia"), import_name("syscall")));
+
+static int32_t g_a[64];
+static int32_t g_b[64];
+
+__attribute__((noinline))
+static uint32_t fib(uint32_t n) {
+    if (n <= 1) return n;
+    return fib(n - 1) + fib(n - 2);
+}
+
+static void write_u64_hex(uint64_t v) {
+    char buf[18];
+    const char *hex = "0123456789abcdef";
+    for (int i = 0; i < 16; ++i) buf[i] = hex[(v >> ((15 - i) * 4)) & 0xfu];
+    buf[16] = '\n';
+    (void)__vmia_syscall(64, 1, (int64_t)(uintptr_t)buf, 17, 0, 0, 0);
+}
+
+void _start(void) {
+    for (int i = 0; i < 64; ++i) {
+        g_a[i] = i * 5 - 100;
+        g_b[i] = (i ^ 0x15) + 3;
+    }
+    v128_t acc = wasm_i32x4_splat(0);
+    for (int i = 0; i < 64; i += 4) {
+        v128_t va = wasm_v128_load(&g_a[i]);
+        v128_t vb = wasm_v128_load(&g_b[i]);
+        acc = wasm_i32x4_add(acc, wasm_i32x4_mul(va, vb));
+    }
+    uint64_t s1 = (uint64_t)(uint32_t)(wasm_i32x4_extract_lane(acc, 0) + wasm_i32x4_extract_lane(acc, 1) +
+                                       wasm_i32x4_extract_lane(acc, 2) + wasm_i32x4_extract_lane(acc, 3));
+    write_u64_hex(s1); /* checkpoint boundary */
+    uint64_t s2 = s1 ^ ((uint64_t)fib(20) << 32) ^ UINT64_C(0x9e3779b97f4a7c15);
+    write_u64_hex(s2);
+    (void)__vmia_syscall(94, 0, 0, 0, 0, 0, 0);
+}
+EOF
+        "$zig" cc -target wasm32-freestanding -O2 -msimd128 -nostdlib \
+            -Wl,--entry=_start -Wl,--export=_start \
+            "$out/aot_guest.c" -o "$out/aot_guest.wasm"
+        "$out/wasm32_aot" --guard-pages "$out/aot_guest.wasm" "$out/aot_guest.S" aot_guest
+        cc -c "$out/aot_guest.S" -o "$out/aot_guest.o"
+        if command -v otool >/dev/null 2>&1; then
+            otool -l "$out/aot_guest.o" | grep -A 8 "sectname __text" | grep -q "nreloc 0"
+        fi
+
+        cat >"$out/aot_vm_runner.c" <<'EOF'
+#include "engine/wasm32/wasm32_vm.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#ifdef USE_AOT_MODULE
+extern const Wasm32AotModule aot_guest_aot_module;
+#endif
+
+typedef struct {
+    const char *snap_out;
+    int writes;
+    int snap_taken;
+    uint8_t *arena;
+    size_t arena_cap;
+} Ctx;
+
+static uint8_t *mem_reserve_cb(void *c, size_t *out_rsv) {
+    (void)c;
+    size_t sz = (size_t)8ULL << 30;
+    void *p = mmap(NULL, sz, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) return NULL;
+    *out_rsv = sz;
+    return (uint8_t *)p;
+}
+static int mem_commit_cb(void *c, uint8_t *base, size_t old_b, size_t new_b) {
+    (void)c;
+    return new_b <= old_b ? 0 : mprotect(base + old_b, new_b - old_b, PROT_READ | PROT_WRITE);
+}
+static void mem_release_cb(void *c, uint8_t *base, size_t rsv) {
+    (void)c;
+    if (base && rsv) munmap(base, rsv);
+}
+static int jit_guarded_cb(void *c, int (*fn)(void *), void *arg, uint8_t *m, size_t r) {
+    (void)c; (void)m; (void)r;
+    return fn(arg);
+}
+static int64_t sys_cb(void *c, Wasm32Vm *vm, int64_t nr, int64_t a0, int64_t a1, int64_t a2,
+                      int64_t a3, int64_t a4, int64_t a5, int *exited, int *ecode) {
+    Ctx *g = (Ctx *)c; (void)a3; (void)a4; (void)a5;
+    size_t mb = 0; uint8_t *mem = wasm32_vm_memory(vm, &mb);
+    if (nr == 64) { if (a0 == 1 && a2 > 0) g->writes++; return write((int)a0, mem + a1, (size_t)a2); }
+    if (nr == 93 || nr == 94) { *exited = 1; *ecode = (int)(a0 & 0xff); return 0; }
+    return -38;
+}
+static int chk_snap(void *c, int *exit_after) {
+    Ctx *g = (Ctx *)c;
+    if (g->snap_out && !g->snap_taken && g->writes >= 1) { g->snap_taken = 1; *exit_after = 1; return 1; }
+    return 0;
+}
+static void on_snap(void *c, const uint8_t *b, size_t n) {
+    Ctx *g = (Ctx *)c;
+    FILE *f = fopen(g->snap_out, "wb");
+    if (f) { fwrite(b, 1, n, f); fclose(f); }
+}
+#ifndef USE_AOT_MODULE
+static void wb(void *c) { Ctx *g = (Ctx *)c; mprotect(g->arena, g->arena_cap, PROT_READ | PROT_WRITE); }
+static void we(void *c, void *p, size_t l) { Ctx *g = (Ctx *)c; (void)p; (void)l; mprotect(g->arena, g->arena_cap, PROT_READ | PROT_EXEC); }
+#endif
+
+static uint8_t *rd_all(const char *p, size_t *out_sz) {
+    FILE *f = fopen(p, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END); size_t sz = (size_t)ftell(f); fseek(f, 0, SEEK_SET);
+    uint8_t *b = (uint8_t *)malloc(sz ? sz : 1);
+    if (b && sz) (void)fread(b, 1, sz, f);
+    fclose(f);
+    *out_sz = sz;
+    return b;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 3) return 2;
+    const char *mode = argv[1];
+    size_t sz = 0;
+    uint8_t *buf = rd_all(argv[2], &sz);
+    if (!buf) return 2;
+    Ctx ctx = {0};
+    if (strcmp(mode, "snap") == 0 && argc >= 4) ctx.snap_out = argv[3];
+    Wasm32HostOps ops = {
+        .ctx = &ctx, .syscall = sys_cb,
+        .mem_reserve = mem_reserve_cb, .mem_commit = mem_commit_cb,
+        .mem_release = mem_release_cb, .jit_call_guarded = jit_guarded_cb,
+        .check_snapshot = ctx.snap_out ? chk_snap : NULL,
+        .on_snapshot = ctx.snap_out ? on_snap : NULL,
+    };
+#ifndef USE_AOT_MODULE
+    ctx.arena_cap = 8u << 20;
+    ctx.arena = (uint8_t *)mmap(NULL, ctx.arena_cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    ops.jit_code_base = ctx.arena;
+    ops.jit_code_cap = ctx.arena_cap;
+    ops.jit_write_begin = wb;
+    ops.jit_write_end = we;
+#endif
+    Wasm32Vm *vm = wasm32_vm_create(&ops);
+#ifdef USE_AOT_MODULE
+    if (wasm32_vm_register_aot_named(vm, "extra.so", &aot_guest_aot_module) != 0) return 3;
+    if (wasm32_vm_register_aot_named(vm, "main", &aot_guest_aot_module) != 0) return 3;
+#endif
+    char err[256] = {0};
+    int rc = (strcmp(mode, "restore") == 0)
+        ? wasm32_vm_restore_and_run(vm, buf, sz, err, sizeof(err))
+        : wasm32_vm_run(vm, buf, sz, 1, err, sizeof(err));
+    if (err[0]) fprintf(stderr, "[AOT-ERR] %s\n", err);
+    wasm32_vm_destroy(vm);
+    if (ctx.arena) munmap(ctx.arena, ctx.arena_cap);
+    free(buf);
+    return rc;
+}
+EOF
+        ew32=$(runtime_sources runtime engine-wasm32-core)
+        w32_a64=$(runtime_sources runtime wasm32-jit-aarch64)
+        # shellcheck disable=SC2086
+        cc -std=c11 -D_GNU_SOURCE -DUSE_AOT_MODULE -O2 -I runtime \
+            "$out/aot_vm_runner.c" "$out/aot_guest.o" $ew32 $w32_a64 -lm -o "$out/aot_runner_a64"
+        aot_ref=$("$out/aot_runner_a64" run "$out/aot_guest.wasm" | tr '\n' ' ')
+        printf '  AArch64 Zero-JIT AOT (nreloc=0): %s\n' "$aot_ref"
+        if [ "$run_x64" = 1 ]; then
+            w32_x64=$(runtime_sources runtime wasm32-jit-x86_64)
+            # shellcheck disable=SC2086
+            cc $x64_cc_flags -std=c11 -D_GNU_SOURCE -O2 -I runtime \
+                "$out/aot_vm_runner.c" $ew32 $w32_x64 -lm -o "$out/jit_runner_x64"
+            # Forward: AArch64 Zero-JIT AOT -> x86-64 JIT
+            p1=$("$out/aot_runner_a64" snap "$out/aot_guest.wasm" "$out/aot_fwd.snap")
+            # shellcheck disable=SC2086
+            p2=$($x64_runner "$out/jit_runner_x64" restore "$out/aot_fwd.snap")
+            fwd_out=$(printf '%s %s ' "$p1" "$p2")
+            test "$fwd_out" = "$aot_ref"
+            # Reverse: x86-64 JIT -> AArch64 Zero-JIT AOT
+            # shellcheck disable=SC2086
+            q1=$($x64_runner "$out/jit_runner_x64" snap "$out/aot_guest.wasm" "$out/aot_rev.snap")
+            q2=$("$out/aot_runner_a64" restore "$out/aot_rev.snap")
+            rev_out=$(printf '%s %s ' "$q1" "$q2")
+            test "$rev_out" = "$aot_ref"
+            printf '  Cross-arch AOT <-> x86-64 JIT live migration: EXACT MATCH (%s)\n' "$aot_ref"
+        fi
+    fi
 else
     printf '==> [6/7] B1/B2 Cross-arch ELF IR JIT skipped (zig not found)\n'
 fi

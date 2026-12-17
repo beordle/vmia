@@ -45,6 +45,11 @@ typedef struct WasmFrame {
     uint32_t prev_dlsym_caller;
 } WasmFrame;
 
+typedef struct {
+    char *name;
+    const Wasm32AotModule *aot;
+} Wasm32AotEntry;
+
 struct Wasm32Vm {
     Wasm32HostOps ops;
 
@@ -113,7 +118,8 @@ struct Wasm32Vm {
     uint64_t *jit_sp;
     size_t jit_stack_slots;
     size_t jit_code_used;
-    const Wasm32AotModule *aot_mod;
+    Wasm32AotEntry *aot_mods;
+    uint32_t naot_mods;
 
     // Control / trap / exception / snapshot state
     int exited;
@@ -1521,14 +1527,39 @@ static void jit_get_mem_cb(void *ctx, uint8_t **out_mem, size_t *out_bytes) {
     *out_bytes = __atomic_load_n(&r->mem_bytes, __ATOMIC_ACQUIRE);
 }
 
+static const Wasm32AotModule *vm_find_aot(const Wasm32Vm *vm, const char *name, uint32_t nfuncs,
+                                          uint32_t nimp_funcs, int is_main) {
+    if (!vm || vm->naot_mods == 0) return NULL;
+    // Pass 1: exact name match (plus "main" alias for main_inst)
+    for (uint32_t i = 0; i < vm->naot_mods; ++i) {
+        const Wasm32AotEntry *e = &vm->aot_mods[i];
+        if (!e->aot || !e->name) continue;
+        int name_ok = (name && strcmp(e->name, name) == 0) ||
+                      (is_main && strcmp(e->name, "main") == 0);
+        if (!name_ok) continue;
+        if (nfuncs == 0 || (e->aot->func_count == nfuncs && e->aot->import_func_count == nimp_funcs)) {
+            return e->aot;
+        }
+    }
+    // Pass 2: wildcard (name == NULL) signature match
+    for (uint32_t i = 0; i < vm->naot_mods; ++i) {
+        const Wasm32AotEntry *e = &vm->aot_mods[i];
+        if (!e->aot || e->name) continue;
+        if (nfuncs == 0 || (e->aot->func_count == nfuncs && e->aot->import_func_count == nimp_funcs)) {
+            return e->aot;
+        }
+    }
+    return NULL;
+}
+
 static void vm_jit_compile_instance(Wasm32Vm *vm, WasmInstance *inst, const uint8_t *wasm_bytes,
                                     size_t wasm_len) {
     if (!vm || !inst || !vm->jit_stack) return;
 
-    // Fast path: attach pre-compiled AArch64 AOT code (requires zero JIT permissions).
-    if (vm->aot_mod && inst == vm->main_inst &&
-        inst->mod->nfuncs == vm->aot_mod->func_count &&
-        inst->mod->num_imp_funcs == vm->aot_mod->import_func_count) {
+    // Fast path: attach pre-compiled AArch64 AOT code (works for main AND dlopen() .so libs, zero JIT).
+    const Wasm32AotModule *aot = vm_find_aot(vm, inst->name, inst->mod->nfuncs,
+                                             inst->mod->num_imp_funcs, inst == vm->main_inst);
+    if (aot) {
         uint32_t total_globals = inst->mod->num_imp_globals + inst->mod->nglobals;
         uint64_t **gptrs = NULL;
         if (total_globals > 0) {
@@ -1539,11 +1570,11 @@ static void vm_jit_compile_instance(Wasm32Vm *vm, WasmInstance *inst, const uint
             }
         }
         Wasm32JitAotArgs aargs = {
-            .code_base = vm->aot_mod->code_base,
-            .code_bytes = vm->aot_mod->code_bytes,
-            .func_offsets = vm->aot_mod->func_offsets,
-            .import_func_count = vm->aot_mod->import_func_count,
-            .func_count = vm->aot_mod->func_count,
+            .code_base = aot->code_base,
+            .code_bytes = aot->code_bytes,
+            .func_offsets = aot->func_offsets,
+            .import_func_count = aot->import_func_count,
+            .func_count = aot->func_count,
             .global_ptrs = gptrs,
             .global_count = total_globals,
             .stack_base = vm->jit_stack,
@@ -2797,6 +2828,8 @@ void wasm32_vm_destroy(Wasm32Vm *vm) {
     free(vm->eh_stack);
     free(vm->jit_stack);
     free(vm->thr_jit_gptrs);
+    for (uint32_t i = 0; i < vm->naot_mods; ++i) free(vm->aot_mods[i].name);
+    free(vm->aot_mods);
     free(vm);
 }
 
@@ -2871,8 +2904,34 @@ static int vm_run_start_loop(Wasm32Vm *vm, char *err_buf, size_t err_cap) {
     }
 }
 
+int wasm32_vm_register_aot_named(Wasm32Vm *vm, const char *name, const Wasm32AotModule *aot) {
+    if (!vm || !aot) return -1;
+    for (uint32_t i = 0; i < vm->naot_mods; ++i) {
+        int same = (!name && !vm->aot_mods[i].name) ||
+                   (name && vm->aot_mods[i].name && strcmp(name, vm->aot_mods[i].name) == 0);
+        if (same) {
+            vm->aot_mods[i].aot = aot;
+            return 0;
+        }
+    }
+    Wasm32AotEntry *nv = (Wasm32AotEntry *)realloc(vm->aot_mods, sizeof(*nv) * (vm->naot_mods + 1u));
+    if (!nv) return -1;
+    vm->aot_mods = nv;
+    char *dup = NULL;
+    if (name) {
+        size_t nl = strlen(name) + 1u;
+        dup = (char *)malloc(nl);
+        if (!dup) return -1;
+        memcpy(dup, name, nl);
+    }
+    vm->aot_mods[vm->naot_mods].name = dup;
+    vm->aot_mods[vm->naot_mods].aot = aot;
+    vm->naot_mods++;
+    return 0;
+}
+
 void wasm32_vm_register_aot(Wasm32Vm *vm, const Wasm32AotModule *aot) {
-    if (vm) vm->aot_mod = aot;
+    (void)wasm32_vm_register_aot_named(vm, "main", aot);
 }
 
 int wasm32_vm_run(Wasm32Vm *vm, const uint8_t *raw_wasm, size_t raw_size,
@@ -2887,11 +2946,12 @@ int wasm32_vm_run(Wasm32Vm *vm, const uint8_t *raw_wasm, size_t raw_size,
     WasmJitInstrumentResult ares = {0};
     const uint8_t *use_bytes = raw_wasm;
     size_t use_size = raw_size;
-    if (vm->aot_mod && vm->aot_mod->inst_wasm && vm->aot_mod->inst_wasm_size > 0) {
-        use_bytes = vm->aot_mod->inst_wasm;
-        use_size = vm->aot_mod->inst_wasm_size;
-        vm->dynamic_async_base = vm->aot_mod->dynamic_async_base;
-        vm->instrumented = vm->aot_mod->instrumented;
+    const Wasm32AotModule *main_aot = vm_find_aot(vm, "main", 0, 0, 1);
+    if (main_aot && main_aot->inst_wasm && main_aot->inst_wasm_size > 0) {
+        use_bytes = main_aot->inst_wasm;
+        use_size = main_aot->inst_wasm_size;
+        vm->dynamic_async_base = main_aot->dynamic_async_base;
+        vm->instrumented = main_aot->instrumented;
     } else if (enable_asyncify && raw_wasm && raw_size > 0 &&
                wasm_jit_instrument_ex(raw_wasm, raw_size, WASM_JIT_INST_DYLINK, &ares) == 0) {
         use_bytes = ares.bytes;

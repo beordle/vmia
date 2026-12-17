@@ -87,8 +87,13 @@ typedef struct Wasm32AotModule {
 Wasm32Vm *wasm32_vm_create(const Wasm32HostOps *ops);
 void wasm32_vm_destroy(Wasm32Vm *vm);
 
-// Attach a pre-compiled AOT module to this VM (zero JIT permissions required).
+// Attach a pre-compiled AOT module for the main executable (zero JIT permissions required).
 void wasm32_vm_register_aot(Wasm32Vm *vm, const Wasm32AotModule *aot);
+
+// Register a named pre-compiled AOT module (e.g., "main", "libfoo.so", or NULL for
+// signature-matched fallback) so both main and dlopen()/.so libraries run AOT with zero JIT.
+// Returns 0 on success, -1 on allocation failure.
+int wasm32_vm_register_aot_named(Wasm32Vm *vm, const char *name, const Wasm32AotModule *aot);
 
 // Seed LD_LIBRARY_PATH search directories (colon-separated) before execution.
 void wasm32_vm_set_ld_library_path(Wasm32Vm *vm, const char *ld_path);
