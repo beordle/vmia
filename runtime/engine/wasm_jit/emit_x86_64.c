@@ -1,4 +1,5 @@
 #include "wasm_jit.h"
+#include "atomic_helpers.h"
 
 #include "arch/emit/x86_64_asm.h"
 
@@ -91,6 +92,29 @@ static int x64_helper_mem_fill(WasmJitInstance *inst, uint32_t dst, uint32_t val
     }
     if (len > 0) memset(inst->mem + dst, (int)(val & 0xffu), len);
     return 0;
+}
+
+static void x64_helper_atomic_op(WasmJitInstance *inst, uint32_t sub, uint64_t ea, uint64_t *vals) {
+    if (sub == 0x03u) {
+        wasm_atomic_fence_impl();
+    } else if (sub == 0x00u) {
+        vals[0] = inst->ext_atomic_notify
+            ? (uint64_t)inst->ext_atomic_notify(inst, (uint32_t)ea, (uint32_t)vals[0], inst->import_ctx)
+            : 0u;
+    } else if (sub == 0x01u || sub == 0x02u) {
+        vals[0] = inst->ext_atomic_wait
+            ? (uint64_t)(uint32_t)inst->ext_atomic_wait(inst, (uint32_t)ea, vals[0], (int64_t)vals[1],
+                                                        sub == 0x02u, inst->import_ctx)
+            : 1u;
+    } else if (sub >= 0x10u && sub <= 0x16u) {
+        vals[0] = wasm_atomic_load_impl(inst->mem, ea, sub);
+    } else if (sub >= 0x17u && sub <= 0x1du) {
+        wasm_atomic_store_impl(inst->mem, ea, sub, vals[0]);
+    } else if (sub >= 0x1eu && sub <= 0x47u) {
+        vals[0] = wasm_atomic_rmw_impl(inst->mem, ea, sub, vals[0]);
+    } else if (sub >= 0x48u && sub <= 0x4eu) {
+        vals[0] = wasm_atomic_cmpxchg_impl(inst->mem, ea, sub, vals[0], vals[1]);
+    }
 }
 
 static uint64_t x64_helper_fp_unop(uint32_t op, uint64_t a) {
@@ -497,6 +521,7 @@ static int xcompile_function(const WasmJitModule *mod, uint32_t def_idx, X64Buf 
             else if (op == 0x43) { if ((size_t)(r.end - r.p) < 4) fc.err = 1; else r.p += 4; }
             else if (op == 0x44) { if ((size_t)(r.end - r.p) < 8) fc.err = 1; else r.p += 8; }
             else if (op == 0xfc) { uint32_t sub; if (xbc_u32(&r, &sub) != 0) fc.err = 1; else if (sub == 10) { if (xbc_u8(&r, &u8) != 0 || xbc_u8(&r, &u8_b) != 0) fc.err = 1; } else if (sub == 11) { if (xbc_u8(&r, &u8) != 0) fc.err = 1; } }
+            else if (op == 0xfe) { uint32_t sub; if (xbc_u32(&r, &sub) != 0) fc.err = 1; else if (sub == 0x03u) { if (xbc_u8(&r, &u8) != 0) fc.err = 1; } else if (xbc_u32(&r, &u32) != 0 || xbc_u32(&r, &u32_b) != 0) fc.err = 1; }
             continue;
         }
 
@@ -1015,6 +1040,48 @@ static int xcompile_function(const WasmJitModule *mod, uint32_t def_idx, X64Buf 
                 xfx_push(&fc.trap_fxs, &fc.trap_len, &fc.trap_cap, x64_jcc_placeholder(b, X64_NE), &fc.err);
             } else {
                 fc.err = 1;
+            }
+            break;
+        }
+        case 0xfe: { // WebAssembly Threads / Atomics
+            uint32_t sub;
+            if (xbc_u32(&r, &sub) != 0) { fc.err = 1; break; }
+            if (sub == 0x03u) {
+                uint8_t z;
+                if (xbc_u8(&r, &z) != 0) { fc.err = 1; break; }
+                x64_mov_rr(b, 1, X64_ARG0, WX_INST);
+                x64_mov_ri32(b, X64_ARG1, sub);
+                x64_mov_ri32(b, X64_ARG2, 0);
+                x64_mov_rr(b, 1, X64_ARG3, WX_VSP);
+                x64_mov_ri64(b, X64_RAX, (uint64_t)(uintptr_t)&x64_helper_atomic_op);
+                x64_call_reg(b, X64_RAX);
+                break;
+            }
+            uint32_t align, offset;
+            if (xbc_u32(&r, &align) != 0 || xbc_u32(&r, &offset) != 0) { fc.err = 1; break; }
+            uint32_t w = wasm_atomic_width(sub);
+            if (w == 0) { fc.err = 1; break; }
+            int nargs_extra = (sub == 0x01u || sub == 0x02u || (sub >= 0x48u && sub <= 0x4eu)) ? 2 :
+                              (sub >= 0x10u && sub <= 0x16u) ? 0 : 1;
+            int has_res = !(sub >= 0x17u && sub <= 0x1du);
+            if (nargs_extra == 2) {
+                xemit_pop(&fc, X64_R11);
+                xemit_pop(&fc, X64_R10);
+            } else if (nargs_extra == 1) {
+                xemit_pop(&fc, X64_R10);
+            }
+            xemit_mem_ea(&fc, offset, w); // RAX = ea
+            if (nargs_extra >= 1) x64_store_disp(b, 3, WX_VSP, 0, X64_R10);
+            if (nargs_extra == 2) x64_store_disp(b, 3, WX_VSP, 8, X64_R11);
+            x64_mov_rr(b, 1, X64_ARG2, X64_RAX);
+            x64_mov_rr(b, 1, X64_ARG0, WX_INST);
+            x64_mov_ri32(b, X64_ARG1, sub);
+            x64_mov_rr(b, 1, X64_ARG3, WX_VSP);
+            x64_mov_ri64(b, X64_RAX, (uint64_t)(uintptr_t)&x64_helper_atomic_op);
+            x64_call_reg(b, X64_RAX);
+            if (has_res) {
+                x64_add_ri(b, 1, WX_VSP, 8);
+                fc.depth++;
             }
             break;
         }

@@ -19,6 +19,9 @@ struct Wasm32JitUnit {
     Wasm32JitExtCallFn ext_call;
     Wasm32JitExtIndirectFn ext_call_indirect;
     Wasm32JitExtMemGrowFn ext_mem_grow;
+    Wasm32JitExtAtomicNotifyFn ext_atomic_notify;
+    Wasm32JitExtAtomicWaitFn ext_atomic_wait;
+    Wasm32JitGetMemFn get_mem;
     void *user_ctx;
     uint64_t **global_ptrs;
 };
@@ -181,21 +184,49 @@ fail:
     return -1;
 }
 
+static void bridge_refresh_mem(WasmJitInstance *ji, Wasm32JitUnit *u) {
+    if (u->get_mem) {
+        uint8_t *m = NULL;
+        size_t sz = 0;
+        u->get_mem(u->user_ctx, &m, &sz);
+        ji->mem = m;
+        ji->mem_size = (uint64_t)sz;
+    }
+}
+
 static int bridge_ext_call(WasmJitInstance *ji, uint32_t func_idx, uint64_t *args_res, void *ctx) {
     Wasm32JitUnit *u = (Wasm32JitUnit *)ctx;
-    return u->ext_call(u->user_ctx, func_idx, args_res, ji->sp);
+    int r = u->ext_call(u->user_ctx, func_idx, args_res, ji->sp);
+    bridge_refresh_mem(ji, u);
+    return r;
 }
 
 static int bridge_ext_indirect(WasmJitInstance *ji, uint32_t type_idx, uint32_t elem_idx,
                                uint64_t *args_res, void *ctx) {
     Wasm32JitUnit *u = (Wasm32JitUnit *)ctx;
-    return u->ext_call_indirect(u->user_ctx, type_idx, elem_idx, args_res, ji->sp);
+    int r = u->ext_call_indirect(u->user_ctx, type_idx, elem_idx, args_res, ji->sp);
+    bridge_refresh_mem(ji, u);
+    return r;
 }
 
 static uint32_t bridge_ext_mem_grow(WasmJitInstance *ji, uint32_t delta_pages, void *ctx) {
+    Wasm32JitUnit *u = (Wasm32JitUnit *)ctx;
+    uint32_t prev = u->ext_mem_grow(u->user_ctx, delta_pages);
+    bridge_refresh_mem(ji, u);
+    return prev;
+}
+
+static uint32_t bridge_ext_atomic_notify(WasmJitInstance *ji, uint32_t addr, uint32_t count, void *ctx) {
     (void)ji;
     Wasm32JitUnit *u = (Wasm32JitUnit *)ctx;
-    return u->ext_mem_grow(u->user_ctx, delta_pages);
+    return u->ext_atomic_notify ? u->ext_atomic_notify(u->user_ctx, addr, count) : 0u;
+}
+
+static int32_t bridge_ext_atomic_wait(WasmJitInstance *ji, uint32_t addr, uint64_t expected,
+                                      int64_t timeout_ns, int is64, void *ctx) {
+    (void)ji;
+    Wasm32JitUnit *u = (Wasm32JitUnit *)ctx;
+    return u->ext_atomic_wait ? u->ext_atomic_wait(u->user_ctx, addr, expected, timeout_ns, is64) : 1;
 }
 
 int wasm32_jit_host_supported(void) {
@@ -273,6 +304,9 @@ Wasm32JitUnit *wasm32_jit_compile(const Wasm32JitCompileArgs *args, size_t *out_
     u->ext_call = args->ext_call;
     u->ext_call_indirect = args->ext_call_indirect;
     u->ext_mem_grow = args->ext_mem_grow;
+    u->ext_atomic_notify = args->ext_atomic_notify;
+    u->ext_atomic_wait = args->ext_atomic_wait;
+    u->get_mem = args->get_mem;
     u->user_ctx = args->user_ctx;
 
     u->inst.compiled = &u->comp;
@@ -284,6 +318,8 @@ Wasm32JitUnit *wasm32_jit_compile(const Wasm32JitCompileArgs *args, size_t *out_
     u->inst.ext_call = bridge_ext_call;
     u->inst.ext_call_indirect = bridge_ext_indirect;
     u->inst.ext_mem_grow = bridge_ext_mem_grow;
+    u->inst.ext_atomic_notify = bridge_ext_atomic_notify;
+    u->inst.ext_atomic_wait = bridge_ext_atomic_wait;
     u->inst.import_ctx = u;
 
     if (out_code_used) *out_code_used = u->comp.code_bytes;
@@ -311,16 +347,19 @@ void wasm32_jit_sync_mem(Wasm32JitUnit *unit, uint8_t *mem, size_t mem_bytes) {
 }
 
 int wasm32_jit_call_def(Wasm32JitUnit *unit, uint32_t def_func_idx, uint8_t *mem, size_t mem_bytes,
-                        uint64_t *sp, uint64_t *args_res) {
-    unit->inst.mem = mem;
-    unit->inst.mem_size = (uint64_t)mem_bytes;
-    unit->inst.sp = sp;
-    unit->inst.last_trap = 0;
+                        uint64_t *stack_base, uint64_t *stack_end, uint64_t *sp,
+                        uint64_t **override_global_ptrs, uint64_t *args_res) {
+    WasmJitInstance local_inst = unit->inst;
+    local_inst.mem = mem;
+    local_inst.mem_size = (uint64_t)mem_bytes;
+    local_inst.stack = stack_base;
+    local_inst.stack_end = stack_end;
+    local_inst.sp = sp;
+    if (override_global_ptrs) local_inst.global_ptrs = override_global_ptrs;
+    local_inst.last_trap = 0;
     uintptr_t addr = unit->comp.code_base + unit->comp.func_offsets[def_func_idx];
     WasmJitEntryFn fn = (WasmJitEntryFn)addr;
-    int trap = fn(&unit->inst, args_res);
-    unit->inst.last_trap = (uint32_t)trap;
-    return trap;
+    return fn(&local_inst, args_res);
 }
 
 const char *wasm32_jit_trap_name(int trap) {
@@ -371,12 +410,16 @@ void wasm32_jit_sync_mem(Wasm32JitUnit *unit, uint8_t *mem, size_t mem_bytes) {
 }
 
 int wasm32_jit_call_def(Wasm32JitUnit *unit, uint32_t def_func_idx, uint8_t *mem, size_t mem_bytes,
-                        uint64_t *sp, uint64_t *args_res) {
+                        uint64_t *stack_base, uint64_t *stack_end, uint64_t *sp,
+                        uint64_t **override_global_ptrs, uint64_t *args_res) {
     (void)unit;
     (void)def_func_idx;
     (void)mem;
     (void)mem_bytes;
+    (void)stack_base;
+    (void)stack_end;
     (void)sp;
+    (void)override_global_ptrs;
     (void)args_res;
     return WASM32_JIT_TRAP_ABORT;
 }

@@ -60,6 +60,12 @@ typedef struct Wasm32HostOps {
     void (*mem_release)(void *ctx, uint8_t *base, size_t reserved_bytes);
     int (*jit_call_guarded)(void *ctx, int (*fn)(void *), void *arg,
                             uint8_t *mem_base, size_t mem_reserved);
+    // Optional: host multi-core OS threading & futex for -pthread wasm32 guests.
+    int (*spawn_thread)(void *ctx, void (*entry)(void *), void *arg);
+    void (*lock_vm)(void *ctx);
+    void (*unlock_vm)(void *ctx);
+    int64_t (*futex_op)(void *ctx, uint8_t *mem, size_t mem_bytes, uint32_t addr,
+                        int op, uint32_t val, uint32_t timeout_addr);
 } Wasm32HostOps;
 
 // Create a VM instance bound to host callbacks.
