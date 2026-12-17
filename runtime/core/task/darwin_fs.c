@@ -445,11 +445,12 @@ static uint32_t darwin_directory_flags(uint32_t flags) {
 
 static int32_t darwin_mount_fsid0(const KernelMount *mount, const char *mounted_on, const KernelStatfs *status,
                                   uint64_t dev) {
-    // Overlay statfs describes space on the writable layer. Its fsid need
-    // not be the volume of the object (or even of the guest root).
-    if (mount && mount->ops == &kernel_overlayfs_ops && dev) return (int32_t)dev;
-    if (status && status->f_fsid[0]) return status->f_fsid[0];
+    // On Darwin, CarbonCore/FSNode_VolumeMounted matches stat/getattrlist st_dev
+    // against statfs/getfsstat f_fsid.val[0]. Always prefer dev when available
+    // (on Linux/Windows hosts statfs.f_fsid[0] is unrelated to st_dev).
+    (void)mount;
     if (dev) return (int32_t)dev;
+    if (status && status->f_fsid[0]) return status->f_fsid[0];
     uint32_t h = 2166136261u;
     const char *s = mounted_on ? mounted_on : "";
     for (; *s; ++s) h = (h ^ (uint8_t)*s) * 16777619u;
@@ -474,8 +475,10 @@ static void darwin_volume_identity(KernelStat *st, const KernelMount *mount) {
         st->ino = st->backing_ino;
     }
     // Generated filesystems can report dev=0. CarbonCore needs a distinct
-    // device on every mount, identical to the first word of its fsid.
+    // device on every mount, identical to the first word of its fsid,
+    // with a non-zero Darwin major number (bits 24..31).
     if (!st->dev && mount) st->dev = (uint32_t)darwin_mount_fsid0(mount, mount->prefix, NULL, 0);
+    if (st->dev && !(st->dev & 0xff000000u)) st->dev |= 0x01000000u;
 }
 
 static int darwin_stat_fill(KernelTask *task, const GuestMemory *memory, const uint64_t args[6],
@@ -837,9 +840,18 @@ int darwin_statfs(KernelTask *task, const GuestMemory *memory, uint64_t name, ui
     if (!error) {
         char storage[DARWIN_PATH_MAX];
         const char *on = mount->prefix;
+        uint64_t dev = st.dev;
         if (darwin_may_be_nested(mount, st.dev) && !kernel_path_guest_name(&path, pathname, sizeof(pathname)))
             on = darwin_volume_root(task->process->files, mount, pathname, st.dev, storage);
-        error = darwin_put_statfs(memory, output, mount, on, &status, st.dev);
+        // CarbonCore's FSNodeServer_PreWarmVolumeCache unconditionally mounts both "/" and
+        // "/System/Volumes/Preboot/" and aborts if they report the same device id. On a
+        // single-filesystem non-macOS rootfs, synthesize a distinct Preboot volume id.
+        if (!strcmp(on, "/") &&
+            (!strcmp(pathname, "/System/Volumes/Preboot") || !strncmp(pathname, "/System/Volumes/Preboot/", 24))) {
+            on = "/System/Volumes/Preboot";
+            dev = (st.dev ^ 0x00100000u) | 0x01000000u;
+        }
+        error = darwin_put_statfs(memory, output, mount, on, &status, dev);
     }
     kernel_path_release(&path);
     return error;

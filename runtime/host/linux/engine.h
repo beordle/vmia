@@ -204,6 +204,9 @@ typedef struct {
 } LinuxEngine;
 
 extern const LinuxEngine linux_shadow_engine;
+#if defined(__aarch64__)
+void linux_shadow_aarch64_load_context(LinuxGuestThread *thread, const GuestContext *regs, uint64_t tls);
+#endif
 #if !defined(__aarch64__)
 // The interpreter (host/linux/interp_x86_64.c; --debug interp): guest code runs through the IR's
 // x86-64 front end and interpreter (refactor/37-ir.md), what the WebAssembly worker runs, so that

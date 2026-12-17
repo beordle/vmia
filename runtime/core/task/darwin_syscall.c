@@ -2197,11 +2197,21 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
     }
     case 500: result.value = darwin_entropy(task, darwin, call.args[0], call.args[1]); break; // getentropy
     case 515: case 516: case 544: result.value = darwin_ulock(task, darwin, number, args); break;
-    case 0x80000000:                           // ARM64 thread_set_tsd_base
-        if (args[3] == 2) {
+    case 0x80000000:                           // ARM64 fast traps (x3 = subcode)
+        if (args[3] == 2) {                    // thread_set_tsd_base
             *tls = args[0];
             result.value = 0;
         }
+        break;
+    case 0xfffffffd:                           // mach_absolute_time_kernel (mov w16, #-3)
+    case -3:
+        result.value = (int64_t)(darwin && darwin->absolute_ticks
+            ? darwin->absolute_ticks() : (uint64_t)kernel_clock_monotonic_ns());
+        break;
+    case 0xfffffffc:                           // mach_continuous_time_kernel (mov w16, #-4)
+    case -4:
+        result.value = (int64_t)(darwin && darwin->continuous_ticks
+            ? darwin->continuous_ticks() : (uint64_t)kernel_clock_monotonic_ns());
         break;
     default: break;
     }

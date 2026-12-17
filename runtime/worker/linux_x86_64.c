@@ -116,6 +116,7 @@
 #include "core/task/darwin_cfprefsd.h"
 #include "core/task/darwin_portable_host.h"
 #include "core/task/darwin_syscall.h"
+#include "core/task/darwin_windowserver.h"
 #endif
 #if defined(__aarch64__)
 #include "../abi/aarch64/context.h"
@@ -563,11 +564,78 @@ static int64_t linux_map_shared_object(const MmSource *source, uint64_t offset, 
     return mapped;
 }
 
+static int64_t start_thread(WorkerThread *child);
+
+static int linux_darwin_thread_start(KernelTask *parent, const DarwinThreadStart *start,
+                                     const DarwinAbiThread *darwin_thread) {
+    if (!parent || !start) return -LINUX_EINVAL;
+    WorkerThread *parent_wt = (WorkerThread *)((char *)parent - offsetof(WorkerThread, task));
+    WorkerThread *child = calloc(1, sizeof(*child));
+    if (!child) return -LINUX_ENOMEM;
+    child->guest.guest_fs = start->tls;
+    kernel_task_clone(&child->task, parent, 1);
+    int files_error = kernel_task_clone_files(&child->task, parent, KERNEL_CLONE_FILES | KERNEL_CLONE_FS);
+    if (files_error) {
+        kernel_task_release(&child->task);
+        free(child);
+        return files_error;
+    }
+    if (darwin_thread) child->task.darwin = *darwin_thread;
+    int32_t tid = kernel_ptable_add_thread(processes(), parent->process->pid, 0);
+    if (tid < 0) {
+        kernel_task_release(&child->task);
+        free(child);
+        return tid;
+    }
+    int cred_error = kernel_ptable_set_cred(processes(), tid, kernel_task_cred(&child->task));
+    if (cred_error) {
+        kernel_ptable_remove_thread(processes(), tid);
+        kernel_task_release(&child->task);
+        free(child);
+        return cred_error;
+    }
+    child->task.tid = tid;
+    child->guest.task = &child->task;
+    int error = worker.engine->clone(&parent_wt->guest, &child->guest, start->sp);
+    if (error) {
+        kernel_ptable_remove_thread(processes(), tid);
+        kernel_task_release(&child->task);
+        free(child);
+        return error;
+    }
+    GuestContext regs = {.sp = start->sp, .pc = start->pc};
+    memcpy(regs.x, start->registers, sizeof(start->registers));
+    linux_shadow_aarch64_load_context(&child->guest, &regs, start->tls);
+    int64_t started = start_thread(child);
+    if (started < 0) {
+        kernel_ptable_remove_thread(processes(), tid);
+        return (int)started;
+    }
+    return 0;
+}
+
+static int linux_darwin_thread_rendezvous(KernelTask *caller) {
+    if (!caller || !caller->process) return DARWIN_KERN_SUCCESS;
+    kernel_lock_acquire(caller, KSYS_LOCK_SIGNAL);
+    for (KernelTask *t = caller->process->tasks; t; t = t->next_task) {
+        if (t == caller || t->exiting) continue;
+        WorkerThread *wt = (WorkerThread *)((char *)t - offsetof(WorkerThread, task));
+        worker.engine->kick(&wt->guest);
+    }
+    kernel_lock_release(caller);
+    sched_yield();
+    return DARWIN_KERN_SUCCESS;
+}
+
 static const DarwinHost *linux_darwin_host(void) {
     static DarwinHost resolved;
     static int ready = 0;
     if (!ready) {
-        DarwinHost overrides = {.map_shared_object = linux_map_shared_object};
+        DarwinHost overrides = {
+            .map_shared_object = linux_map_shared_object,
+            .thread_start = linux_darwin_thread_start,
+            .thread_rendezvous = linux_darwin_thread_rendezvous,
+        };
         kernel_darwin_host_with_defaults(&overrides, &resolved);
         ready = 1;
     }
@@ -1552,6 +1620,8 @@ static void handle_syscall(LinuxGuestThread *thread, GuestSyscall *call) {
         result.exited = GUEST_EXIT_THREAD;
 #else
     if (task->process->darwin.active) {
+        KernelTask *prev_current = kernel_current;
+        kernel_current = task;
         task->regs = call->regs;
         int64_t number = (int64_t)call->number;
         uint64_t second_result = call->regs->x[1];
@@ -1576,6 +1646,7 @@ static void handle_syscall(LinuxGuestThread *thread, GuestSyscall *call) {
             }
         }
         task->regs = NULL;
+        kernel_current = prev_current;
         return;
     }
     GuestSyscallResult result = LINUX_GUEST_SYSCALL(task, call);
@@ -1587,7 +1658,12 @@ static void handle_syscall(LinuxGuestThread *thread, GuestSyscall *call) {
 // or the fault of its instruction; or its end, when another thread's execve ends it.
 static void safe_point(LinuxGuestThread *thread, GuestContext *regs, const KernelGuestFault *fault) {
     atomic_store(&thread->interrupted, 0); // kicks that come from here on stop it again
-    kernel_thread_safe_point(&thread_host, &worker_thread(thread)->task, regs, fault);
+    KernelTask *task = &worker_thread(thread)->task;
+#if defined(__aarch64__)
+    if (task->process->darwin.active && regs)
+        regs->pc = kernel_darwin_recover_pc(task, regs->pc);
+#endif
+    kernel_thread_safe_point(&thread_host, task, regs, fault);
 }
 
 // The host thread's part in running a guest thread, on a dispatch stack inside its own stack, so
@@ -3387,6 +3463,7 @@ static WorkerProcess *new_process(void) {
 const DebugOptionInfo linux_worker_debug_options[] = {
 #if defined(__aarch64__)
     {"aarch64-4k", NULL, "use 4 KiB guest pages for AArch64 Linux binaries"},
+    {"darwin-virtual-frame", "PATH", "write latest virtual WindowServer IOSurface frame as PPM"},
 #endif
     {"test-hooks", NULL, "for tests: the guest may ask for a descriptor's host handle"},
     {NULL, NULL, NULL},
@@ -3778,6 +3855,8 @@ int instance_run(const RunSpec *spec) {
                 &self->process, &self->main_thread.task, &darwin_portable_host, program.darwin_macho,
                 prepared->program.exec.envp, prepared->program.exec.envc,
                 processes(), &worker.instance.wake, 1);
+            if (program.darwin_macho && debug_option("darwin-virtual-frame"))
+                kernel_darwin_windowserver_set_dump_path(debug_option("darwin-virtual-frame"));
 #endif
         }
         posix_detach_ready();

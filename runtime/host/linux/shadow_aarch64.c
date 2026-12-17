@@ -501,6 +501,15 @@ static int shadow_clone(LinuxGuestThread *parent, LinuxGuestThread *child, uint6
     return 0;
 }
 
+void linux_shadow_aarch64_load_context(LinuxGuestThread *thread, const GuestContext *regs, uint64_t tls) {
+    ShadowThread *st = shadow_of(thread);
+    if (!st || !regs) return;
+    memset(&st->arch.saved_v, 0, sizeof(st->arch.saved_v));
+    st->start_pc = aarch64_shadow_load_context(&st->arch, regs);
+    st->arch.tls = tls;
+    thread->guest_fs = tls;
+}
+
 static int shadow_fork(LinuxGuestThread *parent, LinuxGuestThread *child, LinuxEngineSpace *space, uint64_t stack) {
     ShadowThread *pst = shadow_of(parent);
     ShadowThread *cst = alloc_shadow_thread(child, space);

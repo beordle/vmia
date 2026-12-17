@@ -20,6 +20,8 @@ int darwin_windowserver_rpc(struct KernelTask *task, uint64_t send_address,
 int darwin_carenderserver_rpc(struct KernelTask *task, uint64_t send_address,
                               uint64_t receive_address, uint32_t local, uint32_t id,
                               uint32_t sent, uint32_t capacity);
+int darwin_carenderserver_notify(struct KernelTask *task, uint64_t send_address,
+                                 uint32_t bits, uint32_t id, uint32_t sent);
 
 // Virtual display frame sink: receives unlocked/committed IOSurface pixel buffers
 // (e.g. routed to runtime/display/ or headless frame capture) without host OS headers.

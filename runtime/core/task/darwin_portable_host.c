@@ -506,13 +506,11 @@ static int portable_futex_wait_until(const GuestMemory *memory, uint64_t address
 }
 
 static void portable_unlock_before_wait(void) {
-    if (kernel_current && kernel_current->process)
-        kernel_darwin_abi_unlock(kernel_current->process);
+    kernel_block_begin_current();
 }
 
 static void portable_lock_after_wait(void) {
-    if (kernel_current && kernel_current->process)
-        kernel_darwin_abi_lock(kernel_current->process);
+    kernel_block_end_current();
 }
 
 const DarwinHost darwin_portable_host = {

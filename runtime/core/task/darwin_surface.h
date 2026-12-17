@@ -20,5 +20,6 @@ int kernel_darwin_surface_send(struct KernelTask *task, const DarwinHost *darwin
                                uint32_t *endpoint);
 int kernel_darwin_surface_backing_fd(struct KernelTask *task, uint64_t guest_va,
                                      int *out_fd, uint64_t *out_offset, uint64_t *out_total_size);
+int kernel_darwin_surface_present_object(struct KernelTask *task, KernelObjectId object);
 
 #endif
