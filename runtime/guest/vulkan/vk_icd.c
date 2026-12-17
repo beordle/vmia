@@ -1566,7 +1566,7 @@ static int vk_upload_push_ubo(VmiaDevice *dev, VkTransport *t, const VmiaRecorde
     if (!op->push_len) return 0;
     if (!dev->push_buf_id) {
         dev->push_buf_id = t->next_id++;
-        uint32_t pusage = 0x10u; // UNIFORM_BUFFER
+        uint32_t pusage = 0x30u; // UNIFORM_BUFFER | STORAGE_BUFFER
         uint64_t psize = 256;
         unsigned char *cp = transport_begin(t, VK_OP_CREATE_BUFFER, 16);
         if (!cp) return -1;
@@ -1658,7 +1658,7 @@ static VkResult vkQueueSubmit_impl(VmiaQueue *q, uint32_t count, const void *sub
                     if (op->push_len > 0) {
                         if (!q->dev->push_buf_id) {
                             q->dev->push_buf_id = t->next_id++;
-                            uint32_t pusage = 0x10u; // UNIFORM_BUFFER
+                            uint32_t pusage = 0x30u; // UNIFORM_BUFFER | STORAGE_BUFFER
                             uint64_t psize = 256;
                             unsigned char *cp = transport_begin(t, VK_OP_CREATE_BUFFER, 16);
                             if (!cp) return VK_ERROR_DEVICE_LOST;
@@ -1703,7 +1703,7 @@ static VkResult vkQueueSubmit_impl(VmiaQueue *q, uint32_t count, const void *sub
                     if (op->push_len > 0) {
                         if (!q->dev->push_buf_id) {
                             q->dev->push_buf_id = t->next_id++;
-                            uint32_t pusage = 0x10u; // UNIFORM_BUFFER
+                            uint32_t pusage = 0x30u; // UNIFORM_BUFFER | STORAGE_BUFFER
                             uint64_t psize = 256;
                             unsigned char *cp = transport_begin(t, VK_OP_CREATE_BUFFER, 16);
                             if (!cp) return VK_ERROR_DEVICE_LOST;
