@@ -82,6 +82,26 @@ int kernel_program_prepare_darwin(KernelFiles *files, KernelProgram *program) {
     return error;
 }
 
+void kernel_darwin_commpage_fill(uint8_t *page, size_t size, uint64_t page_size) {
+    if (!page || size < 0x40) return;
+    memset(page, 0, size);
+    memcpy(page + 0x000, "commpage 64-bit", 15);
+    uint16_t version = 3;
+    uint16_t cache_line = 64;
+    uint8_t page_shift = (uint8_t)(page_size == 16384 ? 14 : 12);
+    uint64_t mem_size = UINT64_C(4) * 1024 * 1024 * 1024;
+    memcpy(page + 0x01e, &version, sizeof(version));
+    page[0x022] = 4;            // _COMM_PAGE_NCPUS
+    page[0x024] = page_shift;   // _COMM_PAGE_USER_PAGE_SHIFT_32
+    page[0x025] = page_shift;   // _COMM_PAGE_USER_PAGE_SHIFT_64
+    memcpy(page + 0x026, &cache_line, sizeof(cache_line)); // _COMM_PAGE_CACHE_LINESIZE
+    page[0x034] = 4;            // _COMM_PAGE_ACTIVE_CPUS
+    page[0x035] = 4;            // _COMM_PAGE_PHYSICAL_CPUS
+    page[0x036] = 4;            // _COMM_PAGE_LOGICAL_CPUS
+    page[0x037] = page_shift;   // _COMM_PAGE_KERNEL_PAGE_SHIFT
+    memcpy(page + 0x038, &mem_size, sizeof(mem_size));     // _COMM_PAGE_MEMORY_SIZE
+}
+
 static void apply_verified_signer(KernelProgram *program, int verified_ok, int apple_platform,
                                   const uint8_t cdhash[20], const char *identifier,
                                   const uint8_t signer[32]) {

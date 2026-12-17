@@ -810,7 +810,9 @@ GuestSyscallResult kernel_darwin_linux_syscall(KernelTask *task, const GuestSysc
         task->darwin.abi_lock_held = 0;
         kernel_mutex_unlock(&state->abi_lock);
     }
-    GuestSyscallResult r = linux_aarch64_syscall(task, call);
+    GuestSyscall forwarded = *call;
+    if (!forwarded.regs && forwarded.number == 221) forwarded.regs = task->regs;
+    GuestSyscallResult r = linux_aarch64_syscall(task, &forwarded);
     kernel_lock_release(task);
     if (relock) {
         darwin_abi_lock_ensure(state);

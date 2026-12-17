@@ -59,6 +59,27 @@ static int portable_read_host_info(int32_t flavor, int32_t result[12]) {
         memcpy(&result[10], &max_mem, sizeof(max_mem));
         return 0;
     }
+    if (flavor == 3) { // HOST_SCHED_INFO
+        result[0] = 10; // min_timeout (ms)
+        result[1] = 10; // min_quantum (ms)
+        return 0;
+    }
+    if (flavor == 5) { // HOST_PRIORITY_INFO
+        result[0] = 80; // kernel_priority
+        result[1] = 80; // system_priority
+        result[2] = 64; // server_priority
+        result[3] = 31; // user_priority
+        result[4] = 0;  // depress_priority
+        result[5] = 0;  // idle_priority
+        result[6] = 0;  // minimum_priority
+        result[7] = 63; // maximum_priority
+        return 0;
+    }
+    if (flavor == 12) { // HOST_PREFERRED_USER_ARCH
+        result[0] = 0x0100000c; // CPU_TYPE_ARM64
+        result[1] = 1;          // CPU_SUBTYPE_ARM64_V8
+        return 0;
+    }
     return -LINUX_ENOSYS;
 }
 
@@ -103,6 +124,7 @@ static int portable_sysctl_mib(const char *name, int *mib, size_t *count) {
     } table[] = {
         {"kern.ostype", 1, 1},
         {"kern.osrelease", 1, 2},
+        {"kern.version", 1, 4},
         {"kern.osversion", 1, 65},
         {"hw.machine", 6, 1},
         {"hw.model", 6, 2},
@@ -157,6 +179,8 @@ static int portable_sysctl_read(const char *name, void *data, size_t *size) {
     if (!name || !size) return -LINUX_EINVAL;
     if (!strcmp(name, "kern.ostype")) return copy_sysctl_str("Darwin", data, size);
     if (!strcmp(name, "kern.osrelease")) return copy_sysctl_str("24.0.0", data, size);
+    if (!strcmp(name, "kern.version"))
+        return copy_sysctl_str("Darwin Kernel Version 24.0.0: VMIA Portable; RELEASE_ARM64_VMIA", data, size);
     if (!strcmp(name, "kern.osversion")) return copy_sysctl_str("24A335", data, size);
     if (!strcmp(name, "kern.osproductversion")) return copy_sysctl_str("15.0", data, size);
     if (!strcmp(name, "hw.machine")) return copy_sysctl_str("arm64", data, size);
@@ -189,10 +213,17 @@ static int portable_sysctl_read(const char *name, void *data, size_t *size) {
 }
 
 static int portable_register_signature(const GuestMemory *memory, int fd, uint64_t address) {
-    (void)memory;
     (void)fd;
-    (void)address;
-    return 0;
+    struct {
+        uint64_t file_start;
+        uint64_t blob_start;
+        uint64_t blob_size;
+    } sig;
+    if (!memory || !address) return -LINUX_EFAULT;
+    if (guest_copy_in(memory, address, &sig, sizeof(sig))) return -LINUX_EFAULT;
+    // F_ADDFILESIGS_RETURN reports the signed code limit in fs_file_start.
+    if (sig.blob_start > 0) sig.file_start = sig.blob_start;
+    return guest_copy_out(memory, address, &sig, sizeof(sig));
 }
 
 static int portable_validate_library(const GuestMemory *memory, int fd, uint64_t address) {
@@ -304,6 +335,22 @@ static uint64_t darwin_prot_to_linux(uint32_t p) {
            ((p & 4u) ? PORTABLE_PROT_EXEC : 0u);
 }
 
+typedef struct {
+    const GuestMemory *memory;
+    uint64_t start;
+} PortableRebaseCtx;
+
+static unsigned char *portable_rebase_page_at(void *ctx, uint64_t byte_offset) {
+    PortableRebaseCtx *rc = ctx;
+    return (unsigned char *)guest_memory_data(rc->memory, rc->start + byte_offset);
+}
+
+static uint64_t portable_pac_sign(uint64_t address, uint64_t modifier, int data_key) {
+    (void)modifier;
+    (void)data_key;
+    return address;
+}
+
 static int portable_map_shared_cache(GuestMemory *memory, const CacheFile *files, size_t file_count,
                                      uint64_t mappings, size_t mapping_count, uint64_t *base,
                                      int *protected_code) {
@@ -361,11 +408,14 @@ static int portable_map_shared_cache(GuestMemory *memory, const CacheFile *files
         return (int)chosen;
     }
 
+    // Pass 1: map every cache segment (and copy inline data for fd == -1).
     for (size_t i = 0; i < mapping_count; ++i) {
         const CacheMapping *m = &segs[i].mapping;
         uint64_t dest = (uint64_t)chosen + (m->address - first);
         uint64_t prot = darwin_prot_to_linux(m->init_prot);
-        uint64_t map_prot = m->slide_size ? (prot | PORTABLE_PROT_READ | PORTABLE_PROT_WRITE) : prot;
+        uint64_t map_prot = (m->slide_size || segs[i].fd < 0)
+                                ? (prot | PORTABLE_PROT_READ | PORTABLE_PROT_WRITE)
+                                : prot;
         uint64_t flags = PORTABLE_MAP_PRIVATE | PORTABLE_MAP_FIXED |
                          (segs[i].fd < 0 ? PORTABLE_MAP_ANONYMOUS : 0u);
         uint64_t args[6] = {
@@ -378,28 +428,60 @@ static int portable_map_shared_cache(GuestMemory *memory, const CacheFile *files
             err = (int)res;
             break;
         }
-        if (m->slide_size) {
-            unsigned char *info = malloc((size_t)m->slide_size);
-            if (!info) {
-                err = -LINUX_ENOMEM;
-                break;
+        if (segs[i].fd < 0) {
+            unsigned char buf[16384];
+            for (uint64_t off = 0; off < m->size;) {
+                size_t chunk = (m->size - off) < sizeof(buf) ? (size_t)(m->size - off) : sizeof(buf);
+                if (guest_copy_in(memory, m->file_offset + off, buf, chunk) ||
+                    guest_copy_out(memory, dest + off, buf, chunk)) {
+                    err = -LINUX_EFAULT;
+                    break;
+                }
+                off += chunk;
             }
-            if (guest_copy_in(memory, m->slide_address, info, (size_t)m->slide_size)) {
-                free(info);
-                err = -LINUX_EFAULT;
-                break;
-            }
-            unsigned char *seg_host = guest_memory_data(memory, dest);
-            if (!seg_host ||
-                darwin_cache_rebase_v5(seg_host, (size_t)m->size, info, (size_t)m->slide_size,
-                                       first, (uintptr_t)chosen, span, NULL) != 0) {
-                free(info);
-                err = -LINUX_EINVAL;
-                break;
-            }
-            free(info);
-            if (map_prot != prot && mem->protect) (void)mem->protect(task, dest, m->size, prot);
+            if (err) break;
         }
+    }
+
+    // Pass 2: rebase slid segments (slide_address lies in one of the mapped LINKEDIT segments).
+    for (size_t i = 0; !err && i < mapping_count; ++i) {
+        const CacheMapping *m = &segs[i].mapping;
+        if (!m->slide_size) continue;
+        if (m->slide_address < first || m->slide_address - first > span ||
+            m->slide_size > span - (m->slide_address - first)) {
+            err = -LINUX_ENOEXEC;
+            break;
+        }
+        uint64_t dest = (uint64_t)chosen + (m->address - first);
+        uint64_t info_guest = (uint64_t)chosen + (m->slide_address - first);
+        unsigned char *info_buf = malloc((size_t)m->slide_size);
+        if (!info_buf) {
+            err = -LINUX_ENOMEM;
+            break;
+        }
+        if (guest_copy_in(memory, info_guest, info_buf, (size_t)m->slide_size)) {
+            free(info_buf);
+            err = -LINUX_EFAULT;
+            break;
+        }
+        PortableRebaseCtx rctx = {.memory = memory, .start = dest};
+        if (darwin_cache_rebase_v5_pages(portable_rebase_page_at, &rctx, (size_t)m->size,
+                                         info_buf, (size_t)m->slide_size,
+                                         first, (uintptr_t)chosen, span, portable_pac_sign) != 0) {
+            free(info_buf);
+            err = -LINUX_EINVAL;
+            break;
+        }
+        free(info_buf);
+    }
+
+    // Pass 3: restore final segment protections.
+    for (size_t i = 0; !err && i < mapping_count; ++i) {
+        const CacheMapping *m = &segs[i].mapping;
+        if (!m->slide_size && segs[i].fd >= 0) continue;
+        uint64_t dest = (uint64_t)chosen + (m->address - first);
+        uint64_t prot = darwin_prot_to_linux(m->init_prot);
+        if (mem->protect) (void)mem->protect(task, dest, m->size, prot);
     }
 
     if (err) {

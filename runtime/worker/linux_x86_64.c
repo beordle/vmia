@@ -1526,6 +1526,7 @@ static void handle_syscall(LinuxGuestThread *thread, GuestSyscall *call) {
         result.exited = GUEST_EXIT_THREAD;
 #else
     if (task->process->darwin.active) {
+        task->regs = call->regs;
         int64_t number = (int64_t)call->number;
         uint64_t second_result = call->regs->x[1];
         uint64_t tls_before = thread->guest_fs;
@@ -1533,6 +1534,7 @@ static void handle_syscall(LinuxGuestThread *thread, GuestSyscall *call) {
         DarwinThreadStart continuation = {0};
         GuestSyscallResult result = kernel_darwin_syscall(
             task, &darwin_portable_host, number, call->regs->x, &thread->guest_fs, &second_result, &continuation);
+        if (number == 2 && result.value >= 0) second_result = (result.value == 0);
         if (thread->guest_fs != tls_before) {
             uint64_t bases[2] = {thread->guest_fs, 0};
             worker.engine->thread_bases(thread, 1, bases);
@@ -1552,6 +1554,7 @@ static void handle_syscall(LinuxGuestThread *thread, GuestSyscall *call) {
                 call->regs->x[0] = (uint64_t)result.value;
             }
         }
+        task->regs = NULL;
         return;
     }
     GuestSyscallResult result = LINUX_GUEST_SYSCALL(task, call);
@@ -3753,9 +3756,19 @@ int instance_run(const RunSpec *spec) {
 #if defined(__aarch64__)
             kernel_darwin_reset(&self->process.darwin, &darwin_portable_host, program.darwin_macho);
             self->process.darwin.active = program.darwin_macho ? 1u : 0u;
-            if (program.darwin_macho)
+            if (program.darwin_macho) {
                 kernel_darwin_set_env_meta(&self->process.darwin, prepared->program.exec.envp,
                                            prepared->program.exec.envc);
+                if (self->process.pid == 1 &&
+                    !(processes()->records->flags & KERNEL_PID_TABLE_DARWIN_BOOT)) {
+                    int dpid = kernel_ptable_darwin_start_client(processes());
+                    if (dpid > 0) {
+                        kernel_wake_rebind_pid(&worker.instance.wake);
+                        self->process.pid = dpid;
+                        self->main_thread.task.tid = dpid;
+                    }
+                }
+            }
 #endif
         }
         posix_detach_ready();
