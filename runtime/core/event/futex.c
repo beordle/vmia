@@ -196,6 +196,20 @@ static void bucket_link_tail(KernelFutexBucket *b, KernelFutexWaiter *w) {
     w->linked = 1;
 }
 
+static inline void bucket_waiters_inc(KernelFutexTable *table, KernelFutexBucket *b) {
+    if (atomic_fetch_add_explicit(&b->waiters, 1u, memory_order_seq_cst) == 0u) {
+        size_t idx = (size_t)(b - table->buckets);
+        atomic_fetch_or_explicit(&table->active_buckets, UINT64_C(1) << idx, memory_order_seq_cst);
+    }
+}
+
+static inline void bucket_waiters_dec(KernelFutexTable *table, KernelFutexBucket *b) {
+    if (atomic_fetch_sub_explicit(&b->waiters, 1u, memory_order_relaxed) == 1u) {
+        size_t idx = (size_t)(b - table->buckets);
+        atomic_fetch_and_explicit(&table->active_buckets, ~(UINT64_C(1) << idx), memory_order_release);
+    }
+}
+
 static void bucket_unlink(KernelFutexTable *table, KernelFutexBucket *b, KernelFutexWaiter *w) {
     if (!w->linked) return;
     if (w->prev) w->prev->next = w->next;
@@ -205,13 +219,13 @@ static void bucket_unlink(KernelFutexTable *table, KernelFutexBucket *b, KernelF
     w->prev = NULL;
     w->next = NULL;
     w->linked = 0;
-    atomic_fetch_sub_explicit(&b->waiters, 1u, memory_order_relaxed);
+    bucket_waiters_dec(table, b);
     atomic_fetch_sub_explicit(&table->total_waiters, 1u, memory_order_relaxed);
 }
 
-static void bucket_move(KernelFutexBucket *src, KernelFutexBucket *dst, KernelFutexWaiter *w) {
+static void bucket_move(KernelFutexTable *table, KernelFutexBucket *src, KernelFutexBucket *dst, KernelFutexWaiter *w) {
     // Publish dst->waiters before unlinking from src so a lock-free private_wake(dst) cannot miss w.
-    atomic_fetch_add_explicit(&dst->waiters, 1u, memory_order_seq_cst);
+    bucket_waiters_inc(table, dst);
     if (w->prev) w->prev->next = w->next;
     else src->head = w->next;
     if (w->next) w->next->prev = w->prev;
@@ -221,7 +235,7 @@ static void bucket_move(KernelFutexBucket *src, KernelFutexBucket *dst, KernelFu
     if (dst->tail) dst->tail->next = w;
     else dst->head = w;
     dst->tail = w;
-    atomic_fetch_sub_explicit(&src->waiters, 1u, memory_order_relaxed);
+    bucket_waiters_dec(table, src);
 }
 
 void kernel_futex_init(KernelFutexTable *table) {
@@ -349,8 +363,10 @@ int kernel_futex_wake(KernelFutexTable *table, uint64_t address, int count, uint
 
 int kernel_futex_has_waiter_in_range(KernelFutexTable *table, uint64_t start, uint64_t size) {
     if (!table->initialized || !size) return 0;
-    if (!atomic_load_explicit(&table->total_waiters, memory_order_acquire)) return 0;
-    for (size_t i = 0; i < KERNEL_FUTEX_BUCKETS; ++i) {
+    uint64_t active = atomic_load_explicit(&table->active_buckets, memory_order_acquire);
+    while (active) {
+        size_t i = (size_t)__builtin_ctzll(active);
+        active &= active - 1;
         KernelFutexBucket *b = &table->buckets[i];
         if (!atomic_load_explicit(&b->waiters, memory_order_acquire)) continue;
         bucket_lock(b);
@@ -368,8 +384,10 @@ int kernel_futex_has_waiter_in_range(KernelFutexTable *table, uint64_t start, ui
 void kernel_futex_interrupt_all(KernelFutexTable *table) {
     if (!table->initialized) return;
     atomic_fetch_add_explicit(&table->interrupt_gen, 1, memory_order_seq_cst);
-    if (!atomic_load_explicit(&table->total_waiters, memory_order_relaxed)) return;
-    for (size_t i = 0; i < KERNEL_FUTEX_BUCKETS; ++i) {
+    uint64_t active = atomic_load_explicit(&table->active_buckets, memory_order_acquire);
+    while (active) {
+        size_t i = (size_t)__builtin_ctzll(active);
+        active &= active - 1;
         KernelFutexBucket *b = &table->buckets[i];
         if (!atomic_load_explicit(&b->waiters, memory_order_acquire)) continue;
         bucket_lock(b);
@@ -382,8 +400,10 @@ void kernel_futex_interrupt_all(KernelFutexTable *table) {
 void kernel_futex_interrupt_tid(KernelFutexTable *table, uint32_t tid) {
     if (!table->initialized || !tid) return;
     atomic_thread_fence(memory_order_seq_cst);
-    if (!atomic_load_explicit(&table->total_waiters, memory_order_relaxed)) return;
-    for (size_t i = 0; i < KERNEL_FUTEX_BUCKETS; ++i) {
+    uint64_t active = atomic_load_explicit(&table->active_buckets, memory_order_acquire);
+    while (active) {
+        size_t i = (size_t)__builtin_ctzll(active);
+        active &= active - 1;
         KernelFutexBucket *b = &table->buckets[i];
         if (!atomic_load_explicit(&b->waiters, memory_order_acquire)) continue;
         bucket_lock(b);
@@ -469,9 +489,9 @@ static int private_wait(KernelFutexTable *table, const uint32_t *word, uint64_t 
     KernelFutexBucket *bucket = &table->buckets[cur_b];
     bucket_lock(bucket);
     atomic_fetch_add_explicit(&table->total_waiters, 1u, memory_order_relaxed);
-    atomic_fetch_add_explicit(&bucket->waiters, 1u, memory_order_seq_cst);
+    bucket_waiters_inc(table, bucket);
     if (__atomic_load_n(word, __ATOMIC_SEQ_CST) != expected) {
-        atomic_fetch_sub_explicit(&bucket->waiters, 1u, memory_order_relaxed);
+        bucket_waiters_dec(table, bucket);
         atomic_fetch_sub_explicit(&table->total_waiters, 1u, memory_order_relaxed);
         bucket_unlock(bucket);
         return -LINUX_EAGAIN;
@@ -480,7 +500,7 @@ static int private_wait(KernelFutexTable *table, const uint32_t *word, uint64_t 
     KernelFutexWaiter stack_waiter;
     KernelFutexWaiter *waiter = parking ? malloc(sizeof(*waiter)) : &stack_waiter;
     if (!waiter) {
-        atomic_fetch_sub_explicit(&bucket->waiters, 1u, memory_order_relaxed);
+        bucket_waiters_dec(table, bucket);
         atomic_fetch_sub_explicit(&table->total_waiters, 1u, memory_order_relaxed);
         bucket_unlock(bucket);
         return -LINUX_ENOMEM;
@@ -995,7 +1015,7 @@ static int64_t requeue(KernelFutexTable *table, KernelFutexKey from, KernelFutex
             if (!cur->woken && cur->address == address) {
                 cur->address = target;
                 if (b1 != b2) {
-                    bucket_move(src, dst, cur);
+                    bucket_move(table, src, dst, cur);
                     // The waiter follows bucket_idx when it next wakes (sleep_waiter).
                     atomic_store_explicit(&cur->bucket_idx, b2, memory_order_release);
                 }

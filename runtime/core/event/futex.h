@@ -136,6 +136,7 @@ typedef struct {
 typedef struct {
     KernelFutexBucket buckets[KERNEL_FUTEX_BUCKETS];
     _Atomic uint64_t interrupt_gen;
+    _Atomic uint64_t active_buckets; // bit i set iff buckets[i].waiters > 0
     _Atomic uint32_t total_waiters;
     int initialized;
     // Where its shared keys wait (kernel_futex_share); NULL: every key is private.

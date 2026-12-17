@@ -472,7 +472,9 @@ void kernel_instance_file_locks_close(Instance *instance, KernelFileId file, Ker
 
 void kernel_instance_file_locks_reap(Instance *instance, int32_t pid) {
     KernelInstanceLocks *locks = instance ? instance->file_locks : NULL;
-    if (!locks || (!pid && !atomic_load(&locks->used))) return;
+    if (!locks || (!atomic_load_explicit(&locks->used, memory_order_acquire) &&
+                   !__atomic_load_n(&locks->waiters_used, __ATOMIC_ACQUIRE)))
+        return;
     kernel_ptable_lock_word(instance->processes, &locks->lock);
     if (pid)
         for (unsigned i = 0; i < locks->waiters_used; ++i)
