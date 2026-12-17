@@ -3269,14 +3269,23 @@ static void vkCmdCopyBufferToImage_impl(VmiaCmdBuf *cb, VkHandle64 src_h, VkHand
             vk_memcpy(&ed, r + 52, 4);
             if (ew) w = ew;
             if (eh) h = eh;
-            bpr = (row_len ? row_len : w) * bpp;
+            if (dst->format >= 131u && dst->format <= 146u) {
+                uint32_t blk_bytes = (dst->format <= 134u || dst->format == 139u || dst->format == 140u) ? 8u : 16u;
+                uint32_t bw = ((row_len ? row_len : w) + 3u) / 4u;
+                bpr = (bw ? bw : 1u) * blk_bytes;
+            } else {
+                bpr = (row_len ? row_len : w) * bpp;
+            }
             dst_x = ox > 0 ? (uint32_t)ox : 0u;
             dst_y = oy > 0 ? (uint32_t)oy : 0u;
             dst_z = base_layer ? base_layer : (oz > 0 ? (uint32_t)oz : 0u);
             nlayers = layer_cnt > ed ? layer_cnt : ed;
             if (nlayers == 0u || nlayers > 256u) nlayers = 1u;
         }
-        uint64_t layer_stride = (uint64_t)bpr * (uint64_t)(img_h ? img_h : h);
+        uint32_t rows_per_img = (dst->format >= 131u && dst->format <= 146u)
+            ? (((img_h ? img_h : h) + 3u) / 4u)
+            : (img_h ? img_h : h);
+        uint64_t layer_stride = (uint64_t)bpr * (uint64_t)(rows_per_img ? rows_per_img : 1u);
         for (uint32_t layer = 0; layer < nlayers; ++layer) {
             VmiaRecordedOp *op = cb_push_op(cb);
             if (!op) return;

@@ -353,6 +353,20 @@ function vkFormatToWebGPU(vkFmt) {
   case 126: return 'depth32float';       // VK_FORMAT_D32_SFLOAT
   case 129: return 'depth24plus-stencil8'; // VK_FORMAT_D24_UNORM_S8_UINT
   case 130: return 'depth32float-stencil8'; // VK_FORMAT_D32_SFLOAT_S8_UINT
+  case 131: case 133: return 'bc1-rgba-unorm';       // VK_FORMAT_BC1_RGB/RGBA_UNORM_BLOCK
+  case 132: case 134: return 'bc1-rgba-unorm-srgb';  // VK_FORMAT_BC1_RGB/RGBA_SRGB_BLOCK
+  case 135: return 'bc2-rgba-unorm';                 // VK_FORMAT_BC2_UNORM_BLOCK
+  case 136: return 'bc2-rgba-unorm-srgb';            // VK_FORMAT_BC2_SRGB_BLOCK
+  case 137: return 'bc3-rgba-unorm';                 // VK_FORMAT_BC3_UNORM_BLOCK
+  case 138: return 'bc3-rgba-unorm-srgb';            // VK_FORMAT_BC3_SRGB_BLOCK
+  case 139: return 'bc4-r-unorm';                    // VK_FORMAT_BC4_UNORM_BLOCK
+  case 140: return 'bc4-r-snorm';                    // VK_FORMAT_BC4_SNORM_BLOCK
+  case 141: return 'bc5-rg-unorm';                   // VK_FORMAT_BC5_UNORM_BLOCK
+  case 142: return 'bc5-rg-snorm';                   // VK_FORMAT_BC5_SNORM_BLOCK
+  case 143: return 'bc6h-rgb-ufloat';                // VK_FORMAT_BC6H_UFLOAT_BLOCK
+  case 144: return 'bc6h-rgb-float';                 // VK_FORMAT_BC6H_SFLOAT_BLOCK
+  case 145: return 'bc7-rgba-unorm';                 // VK_FORMAT_BC7_UNORM_BLOCK
+  case 146: return 'bc7-rgba-unorm-srgb';            // VK_FORMAT_BC7_SRGB_BLOCK
   default: return 'rgba8unorm';
   }
 }
@@ -798,9 +812,10 @@ export class WebGPUVk {
       'rg32uint', 'rg32sint', 'rg32float',
       'rgba32uint', 'rgba32sint', 'rgba32float',
     ]);
+    const isNonRenderable = format.startsWith('bc') || format.endsWith('snorm');
     const canStorage = sampleCount === 1 && STORAGE_FORMATS.has(format);
     const storageBit = canStorage ? GPUTextureUsage.STORAGE_BINDING : 0;
-    const usage = is1D || is3D
+    const usage = is1D || is3D || isNonRenderable
       ? (GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST | storageBit)
       : sampleCount > 1
         ? (GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING)
@@ -923,12 +938,38 @@ export class WebGPUVk {
     if (img.format.startsWith('depth')) return 0; // WebGPU forbids writeTexture on depth24plus
     this.flushFrame();
     const is1D = img.dimension === '1d';
+    const isBC = img.format.startsWith('bc');
     const h = is1D ? 1 : height;
+    const mip = Math.min(mipLevel >>> 0, Math.max(0, (img.mipLevelCount || 1) - 1));
+    const origin = is1D ? [dstX >>> 0] : [dstX >>> 0, dstY >>> 0, dstZ >>> 0];
+    if (isBC) {
+      const blkBytes = (img.format.startsWith('bc1') || img.format.startsWith('bc4')) ? 8 : 16;
+      const bw = Math.max(1, Math.ceil(width / 4));
+      const bh = Math.max(1, Math.ceil(h / 4));
+      const bpr = Math.max(bytesPerRow || 0, bw * blkBytes);
+      const total = bpr * bh;
+      const extent = [bw * 4, bh * 4];
+      if (buf.shadow && total <= buf.shadow.byteLength && typeof this.#device.queue.writeTexture === 'function') {
+        this.#device.queue.writeTexture(
+          {texture: img.texture, mipLevel: mip, origin},
+          buf.shadow.subarray(0, total),
+          {bytesPerRow: bpr, rowsPerImage: bh},
+          extent,
+        );
+        return 0;
+      }
+      const enc = this.#device.createCommandEncoder();
+      enc.copyBufferToTexture(
+        {buffer: buf.gpu, bytesPerRow: Math.ceil(bpr / 256) * 256, rowsPerImage: bh},
+        {texture: img.texture, mipLevel: mip, origin},
+        extent,
+      );
+      this.#device.queue.submit([enc.finish()]);
+      return 0;
+    }
     const bpp = webgpuFormatBytesPerPixel(img.format);
     const bpr = Math.max(bytesPerRow || 0, width * bpp);
     const extent = is1D ? [width] : [width, h];
-    const mip = Math.min(mipLevel >>> 0, Math.max(0, (img.mipLevelCount || 1) - 1));
-    const origin = is1D ? [dstX >>> 0] : [dstX >>> 0, dstY >>> 0, dstZ >>> 0];
     if (buf.shadow && bpr * h <= buf.shadow.byteLength && typeof this.#device.queue.writeTexture === 'function') {
       this.#device.queue.writeTexture(
         {texture: img.texture, mipLevel: mip, origin},
@@ -1389,7 +1430,12 @@ export class WebGPUVk {
     this.#activePassHeight = Math.max(1, refImg.height >>> c0Mip);
     if (!this.#activeEnc) this.#activeEnc = this.#device.createCommandEncoder();
     const fin = v => (Number.isFinite(v) ? v : 0);
-    const safeColor = c => (c ? {r: fin(c.r), g: fin(c.g), b: fin(c.b), a: fin(c.a)} : undefined);
+    const safeColor = (c, fmt) => {
+      if (!c) return undefined;
+      if (fmt && fmt.endsWith('sint') && c.i) return {r: c.i[0], g: c.i[1], b: c.i[2], a: c.i[3]};
+      if (fmt && fmt.endsWith('uint') && c.u) return {r: c.u[0], g: c.u[1], b: c.u[2], a: c.u[3]};
+      return {r: fin(c.r), g: fin(c.g), b: fin(c.b), a: fin(c.a)};
+    };
     // Detect Mesa Zink's 256x256 dummy surfaces used for GL_NONE sparse MRT slots (WebGPU
     // requires all non-null attachments in a render pass to share exact dimensions, and natively
     // supports `null` colorAttachments slots for GL_NONE).
@@ -1424,7 +1470,7 @@ export class WebGPUVk {
           view: this.#getRtView(rc.img, rc.mip, rc.layer),
           loadOp: rc.clear ? 'clear' : 'load',
           storeOp: 'store',
-          clearValue: safeColor(rc.clear),
+          clearValue: safeColor(rc.clear, rc.img.format),
         });
         this.#activeColorFormats.push(rc.img.format);
       }
@@ -2943,12 +2989,15 @@ export class WebGPUVk {
         const view = dv();
         const p = rpPtr >>> 0;
         const flags = view.getUint32(p + 8, true);
-        const clearColor = (flags & 1) ? {
-          r: view.getFloat32(p + 12, true),
-          g: view.getFloat32(p + 16, true),
-          b: view.getFloat32(p + 20, true),
-          a: view.getFloat32(p + 24, true),
-        } : null;
+        const readClearColor = base => ({
+          r: view.getFloat32(base + 0, true),
+          g: view.getFloat32(base + 4, true),
+          b: view.getFloat32(base + 8, true),
+          a: view.getFloat32(base + 12, true),
+          i: [view.getInt32(base + 0, true), view.getInt32(base + 4, true), view.getInt32(base + 8, true), view.getInt32(base + 12, true)],
+          u: [view.getUint32(base + 0, true), view.getUint32(base + 4, true), view.getUint32(base + 8, true), view.getUint32(base + 12, true)],
+        });
+        const clearColor = (flags & 1) ? readClearColor(p + 12) : null;
         const clearDepth = (flags & 2) ? view.getFloat32(p + 28, true) : null;
         const colorCount = Math.min(view.getUint32(p + 32, true), 4);
         const clearStencil = (flags & 4) ? view.getUint32(p + 36, true) : null;
@@ -2959,12 +3008,7 @@ export class WebGPUVk {
           for (let i = 1; i < colorCount; ++i) {
             const imgId = view.getUint32(p + 40 + (i - 1) * 4, true);
             const co = p + 56 + (i - 1) * 16;
-            const cc = (mask & (1 << i)) ? {
-              r: view.getFloat32(co + 0, true),
-              g: view.getFloat32(co + 4, true),
-              b: view.getFloat32(co + 8, true),
-              a: view.getFloat32(co + 12, true),
-            } : null;
+            const cc = (mask & (1 << i)) ? readClearColor(co) : null;
             extraColors.push({imgId, clearColor: cc});
           }
         }
