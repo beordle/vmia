@@ -498,4 +498,12 @@ assert.ok(swzFsMod.code.startsWith('diagnostic(off, derivative_uniformity);'),
 const flippedPipe = log.find(e => e.op === 'createRenderPipeline');
 assert.equal(flippedPipe?.frontFace, 'cw', 'Expected frontFace flipped ccw -> cw when viewportYFlip is active');
 
+// 13. Exercise 1:1 sub-rect blitImage -> copyTextureToTexture fast path (works on integer/depth textures)
+log.length = 0;
+assert.equal(vk.createImage(93, 32, 32, 74, 0), 0); // r16uint
+assert.equal(vk.createImage(94, 32, 32, 74, 0), 0); // r16uint
+assert.equal(vk.blitImage(93, 94, 4, 6, 12, 14, 8, 10, 16, 18, 0), 0);
+vk.flushFrame();
+assert.equal(log.filter(e => e.op === 'draw').length, 0, '1:1 same-format sub-rect blit should use copyTextureToTexture, not shader draw');
+
 console.log('vk: naga spv-in (incl. UNIFORM_TEXEL_BUFFER + PushConstant) + WebGPUVk graphics (Blend/Cull/Stencil + MRT + MSAA/Resolve + Mipmap Blit + CopyImageToBuffer + GL4.3 compat + CubeMap/2DArray + Integer color target + Viewport/Scissor + CommandEncoder batching + BindGroup cache + cached memory views) ok');
