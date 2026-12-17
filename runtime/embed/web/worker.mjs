@@ -438,21 +438,25 @@ onmessage = async ({data}) => {
     };
     const gpu = !data.gpu ? ['--no-gpu'] : data.gpu === 'auto' ? [] : ['--gpu'];
     const audio = data.audio ? ['--audio'] : [];
-    if (data.gui) return await startDesktop(wasm, pack, output, data, [...gpu, ...audio]);
     if (data.load) return await loadSnapshot(data, wasm, output, [...egressOf(data), ...sourceOf(data)]);
+    const isDesktop = Array.isArray(data.gui) && data.gui.length > 0;
     let gpuBackend = '';
     let overlayScreen = null;
     if (data.canvas) overlayScreen = screen = await createScreen(data.canvas, data.prefer);
     if (data.gpu) {
       if (data.gpu !== 'webgl2' && overlayScreen && overlayScreen.kind === 'webgpu' && overlayScreen.device) {
         output.gl = WebGPUGl.fromDevice(overlayScreen.device, overlayScreen.adapterInfo);
+        await output.gl.initCompiler();
         output.vk = WebGPUVk.fromDevice(overlayScreen.device, overlayScreen.adapterInfo);
+        await output.vk.initCompiler();
         gpuBackend = ', GPU: WebGPU zero-copy (GLES + Vulkan)';
       } else if (data.gpu !== 'webgl2') {
         const wgpu = await WebGPUGl.create();
         if (wgpu) {
           output.gl = wgpu;
+          await output.gl.initCompiler();
           output.vk = WebGPUVk.fromDevice(wgpu.device, wgpu.adapterInfo);
+          await output.vk.initCompiler();
           gpuBackend = ', GPU: WebGPU (GLES + Vulkan)';
         }
       }
@@ -472,7 +476,9 @@ onmessage = async ({data}) => {
         getExportedTexture: id => output.gl?.getExportedTexture?.(id) || output.vk?.getExportedTexture?.(id) || null,
         readExportedPixels: (id, w, h) => output.gl?.readExportedPixels?.(id, w, h) || null,
       } : null;
-      desktop = new Desktop(overlayScreen, proxy, texResolver, info => postMessage({type: 'gui_window', ...info}));
+      desktop = isDesktop
+        ? new Desktop(overlayScreen, proxy, texResolver)
+        : new Desktop(overlayScreen, proxy, texResolver, info => postMessage({type: 'gui_window', ...info}));
       output.display = desktop;
       follow(overlayScreen, data.prefer ?? SCREENS);
       guiOverlayArgs = ['--gui'];
@@ -495,9 +501,16 @@ onmessage = async ({data}) => {
     if (aot.enabled && !data.restore && !data.postcopy) trail(`code made ahead of time taken: ${aot.modules.fromStore + aot.modules.fetched} modules, ${aot.modules.failed} failed`);
     let size = {cols: data.cols, rows: data.rows};
     for (const message of early.splice(0)) {
-      if (message.type === 'resize') size = {cols: message.cols, rows: message.rows};
+      if (isDesktop) desktop.input(message);
+      else if (message.type === 'resize') size = {cols: message.cols, rows: message.rows};
       else apply(message);
     }
+    const startAotSchedulers = () => {
+      aot.startMs = performance.now() - began;
+      if (images && aot.translate) setInterval(() => translateMore(images), TRANSLATE_EVERY_MS);
+      setInterval(report, 500);
+      report();
+    };
     if (data.webrtcPort) {
       postMessage({type: 'status', text: 'Restoring via WebRTC P2P Post-copy…'});
       const port = data.webrtcPort;
@@ -577,24 +590,37 @@ onmessage = async ({data}) => {
       postMessage({type: 'exit', status: await running});
       return;
     }
+    const aotFlag = aot.enabled ? [] : ['--debug', 'aot=off'];
+    if (isDesktop) {
+      const args = ['run', '--gui', ...gpu, ...audio, ...egressOf(data), ...sourceOf(data), ...aotFlag,
+                    '-w', '/root', 'rootfs', ...data.gui];
+      trail('starting desktop');
+      const running = vmia.run(args);
+      startAotSchedulers();
+      const kind = screen?.kind ?? 'nothing yet';
+      postMessage({
+        type: 'ready',
+        text: `Alpine Linux in vmia.wasm: ${data.gui.join(' ')} (drawn with ${kind}${gpuBackend})${networkOf(data)}`,
+        screen: screen?.kind,
+      });
+      postMessage({type: 'exit', status: await running});
+      return;
+    }
     if (Array.isArray(data.command) && data.command.length) {
-      const args = ['run', ...gpu, ...audio, ...egressOf(data), ...sourceOf(data), ...(aot.enabled ? [] : ['--debug', 'aot=off']),
+      const args = ['run', ...gpu, ...audio, ...egressOf(data), ...sourceOf(data), ...aotFlag,
                     '-w', '/root', 'rootfs', ...data.command];
       const running = vmia.run(args, {stdin: true});
+      startAotSchedulers();
       postMessage({type: 'ready', text: `Running ${data.command[0]}${gpuBackend}`});
       postMessage({type: 'exit', status: await running});
       return;
     }
     const args = ['run', ...guiOverlayArgs, ...gpu, ...audio, ...egressOf(data), ...sourceOf(data),
-                  ...(aot.enabled ? [] : ['--debug', 'aot=off']), '-w', '/root',
-                  'rootfs', '/bin/sh', '-l'];
+                  ...aotFlag, '-w', '/root', 'rootfs', '/bin/sh', '-l'];
     trail('starting the shell');
     const running = vmia.run(args, {terminal: size});
     trail('shell started');
-    aot.startMs = performance.now() - began;
-    if (images && aot.translate) setInterval(() => translateMore(images), TRANSLATE_EVERY_MS);
-    setInterval(report, 500);
-    report();
+    startAotSchedulers();
     // In plain words for the status line; how it runs (isolated, threads, the code made ahead of
     // time) for whoever opens the console.
     console.info(`vmia: ${data.isolated ? 'cross-origin isolated (vmia-mt.wasm)' : 'not cross-origin isolated (vmia.wasm)'}` +
@@ -644,54 +670,6 @@ const egressOf = data => (data.wisp ? ['--egress', data.wisp, ...(data.dns ? ['-
 // (refactor/11-snapshot.md, "根从哪里来").
 const sourceOf = data => (data.rootSource ? ['--root-source', data.rootSource] : []);
 const networkOf = data => (data.wisp ? `, network through ${new URL(data.wisp).host}` : ', no network');
-
-// The desktop: the guest's windows on the page's canvas, the page's input to them.
-async function startDesktop(wasm, pack, output, data, gpu) {
-  screen = await createScreen(data.canvas, data.prefer);
-  let gpuBackend = '';
-  if (data.gpu) {
-    if (data.gpu !== 'webgl2' && screen.kind === 'webgpu' && screen.device) {
-      output.gl = WebGPUGl.fromDevice(screen.device, screen.adapterInfo);
-      await output.gl.initCompiler();
-      output.vk = WebGPUVk.fromDevice(screen.device, screen.adapterInfo);
-      await output.vk.initCompiler();
-      gpuBackend = ', GPU: WebGPU zero-copy (GLES + Vulkan)';
-    } else if (data.gpu !== 'webgl2') {
-      const wgpu = await WebGPUGl.create();
-      if (wgpu) {
-        output.gl = wgpu;
-        output.vk = WebGPUVk.fromDevice(wgpu.device, wgpu.adapterInfo);
-        await output.vk.initCompiler();
-        gpuBackend = ', GPU: WebGPU (GLES + Vulkan)';
-      }
-    }
-    if (!output.gl) {
-      output.gl = new WebGL2Gl();
-      gpuBackend = ', GPU: WebGL2';
-    }
-  }
-  let instance = null;
-  // The display's calls come while the module runs, so the desktop exists before it: it reaches
-  // the instance through `instance` once Vmia.load gave it.
-  const proxy = new Proxy({}, {get: (_, name) => (...args) => instance[name](...args)});
-  const texResolver = (output.gl || output.vk) ? {
-    getExportedTexture: id => output.gl?.getExportedTexture?.(id) || output.vk?.getExportedTexture?.(id) || null,
-    readExportedPixels: (id, w, h) => output.gl?.readExportedPixels?.(id, w, h) || null,
-  } : null;
-  desktop = new Desktop(screen, proxy, texResolver);
-  follow(screen, data.prefer ?? SCREENS);
-  vmia = instance = await Vmia.load(wasm, {...output, display: desktop});
-  await takeRoot(pack);
-  for (const message of early.splice(0)) desktop.input(message);
-  desktop.input({type: 'screen', width: data.width, height: data.height, ratio: data.ratio});
-  vmia.screen(data.width, data.height);
-  const running = vmia.run(['run', '--gui', ...gpu, ...egressOf(data), '-w', '/root', 'rootfs', ...data.gui]);
-  // The kind that draws now: a screen lost before this was followed by `drawn-with`, in order.
-  const kind = screen?.kind ?? 'nothing yet';
-  postMessage({type: 'ready', text: `Alpine Linux in vmia.wasm: ${data.gui.join(' ')} (drawn with ${kind}${gpuBackend})${networkOf(data)}`,
-               screen: screen?.kind});
-  postMessage({type: 'exit', status: await running});
-}
 
 // The index of the shipped image the manifest names (build_web.sh), as kept by its digest or else
 // fetched (the browser checking its digest) and kept; null when there is none.

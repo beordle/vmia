@@ -41,8 +41,8 @@ enum {
 
 typedef struct {
     uint64_t path, offset, length;
-    uint32_t mode, reserved;
-    uint32_t uid, gid; // root's before ELFROOT3
+    uint32_t mode, mtime; // ELFROOT3: Unix seconds; ELFROOT2: reserved (0)
+    uint32_t uid, gid;    // root's before ELFROOT3
 } Record;
 
 typedef struct {
@@ -70,7 +70,7 @@ static Record record_at(const KernelImageFs *fs, size_t index) {
     if (fs->record_size > 24) {
         uint64_t word = le64(bytes + 24);
         record.mode = (uint32_t)word;
-        record.reserved = (uint32_t)(word >> 32);
+        record.mtime = (uint32_t)(word >> 32);
     }
     if (fs->record_size > 32) {
         uint64_t word = le64(bytes + 32);
@@ -186,6 +186,12 @@ static void fill_stat(const KernelImageFs *fs, Entry entry, KernelStat *out) {
         Record record = record_at(fs, entry.index);
         out->uid = record.uid;
         out->gid = record.gid;
+        if (fs->record_size >= 40 && record.mtime) {
+            KernelTimespec t = {.sec = (int64_t)record.mtime, .nsec = 0};
+            out->atime = t;
+            out->mtime = t;
+            out->ctime = t;
+        }
     }
     out->nlink = 1;
     if (is_type(entry.mode, MODE_DIRECTORY)) {
@@ -673,7 +679,7 @@ static int valid_record(const KernelImageFs *fs, Record record, uint64_t strings
         break;
     default: return 0;
     }
-    return !(record.mode & ~(uint32_t)(MODE_TYPE | 07777)) && !record.reserved;
+    return !(record.mode & ~(uint32_t)(MODE_TYPE | 07777)) && (fs->record_size >= 40 || !record.mtime);
 }
 
 // The image's first part, its header to pool_end, in memory: the source's own bytes, or a copy read

@@ -5,12 +5,5 @@
 #
 # G7: no POSIX message queues (ENOSYS). (SysV IPC is the instance's: runtime/refactor/28-sysv-ipc.md.)
 mqueue
-# G9: another process's attributes and per-process limits and timers: prlimit of another pid is EPERM,
-# setpriority is ENOSYS, setrlimit keeps only RLIMIT_CORE, /proc/PID/fd of another process is
-# EACCES. (pidfds are core's since d0b69b32.) (A fork child's ITIMER_REAL, itimer-fork, passes.)
-prlimit-other
-priority-other
-rlimit-fork
-proc-other-fd
 # G10: inotify is an eventfd that never fires.
 inotify-other-process

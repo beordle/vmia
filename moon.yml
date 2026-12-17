@@ -91,6 +91,12 @@ tasks:
       - 'runtime/embed/web/glsl2wgsl.wasm'
       - 'tests/wasm/webgpu_vk_graphics.mjs'
 
+  unit-worker-launch:
+    command: 'node tests/web/worker_launch_unit.mjs'
+    inputs:
+      - 'runtime/embed/web/worker.mjs'
+      - 'tests/web/worker_launch_unit.mjs'
+
   unit-host-vk-native:
     script: |
       set -eu
@@ -1619,7 +1625,7 @@ tasks:
   check-quick:
     command: 'true'
     inputs: []
-    deps: ['layout', 'unit-host-gles', 'unit-vk-procs', 'unit-webgpu-vk', 'unit-host-vk-native', 'unit-aarch64-amx', 'unit-core', 'js-syntax', 'guest-gles-x86_64', 'guest-gles-aarch64']
+    deps: ['layout', 'unit-host-gles', 'unit-vk-procs', 'unit-webgpu-vk', 'unit-worker-launch', 'unit-host-vk-native', 'unit-aarch64-amx', 'unit-core', 'js-syntax', 'guest-gles-x86_64', 'guest-gles-aarch64']
 
   release-preflight:
     command: 'sh tests/release/preflight.sh'
