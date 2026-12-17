@@ -82,6 +82,7 @@ const DebugOptionInfo fixed_native_debug_options[] = {
     {"darwin-diag-dir", "DIR",
      "write Darwin crash and inspection reports in DIR (default /tmp/vmia-diag), and failed host RPCs to DIR/rpc-errors.log"},
     {"darwin-mig-record", NULL, "record inline host graphics Mach requests and replies on stderr (may contain app data)"},
+    {"darwin-portable", NULL, "run Darwin guests via core/ portable host callbacks and synthesized commpage (no macOS host bridge)"},
     {"darwin-service-trace", NULL, "trace external Darwin Mach service lookups and RPCs"},
     {"shadow-share", "auto|dual|jit|off",
      "how the instance's engines share their translations: auto (the default) tries dual and falls back to jit"},
@@ -573,14 +574,20 @@ static void map_darwin_commpage(DarwinGuestSpace *space) {
         UINT64_C(0x0000000fffffc000),
     };
     MmSpace mm = darwin_space_mm(space);
+    int portable = debug_option("darwin-portable") != NULL;
     for (size_t cp = 0; cp < sizeof(commpage_pages) / sizeof(commpage_pages[0]); ++cp) {
         uint64_t commpage_addr = commpage_pages[cp];
         unsigned char buf[FN_PAGE_SIZE];
-        mach_vm_size_t out_size = 0;
-        if (mach_vm_read_overwrite(mach_task_self(), commpage_addr, page,
-                                   (mach_vm_address_t)(uintptr_t)buf, &out_size) != KERN_SUCCESS ||
-            out_size != page)
-            continue;
+        if (portable) {
+            if (commpage_addr == UINT64_C(0x0000000fffff8000)) continue;
+            kernel_darwin_commpage_fill(buf, page, page);
+        } else {
+            mach_vm_size_t out_size = 0;
+            if (mach_vm_read_overwrite(mach_task_self(), commpage_addr, page,
+                                       (mach_vm_address_t)(uintptr_t)buf, &out_size) != KERN_SUCCESS ||
+                out_size != page)
+                continue;
+        }
         if (darwin_space_map(space, (void *)(uintptr_t)commpage_addr, page, PROT_READ | PROT_WRITE,
                              MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0) != MAP_FAILED) {
             void *dst = darwin_space_at(space, commpage_addr);

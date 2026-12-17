@@ -13,6 +13,7 @@
 #include "display/display_cocoa.h"
 #include "gui_qos.h"
 #include "core/task/darwin_cfprefsd.h"
+#include "core/task/darwin_portable_host.h"
 #include "core/task/darwin_syscall.h"
 #include "window_memory.h"
 #include "darwin_file.h"
@@ -181,7 +182,35 @@ static DarwinGuestSettings *given;
 
 InstanceJobs *darwin_guest_local_jobs(void) { return given ? given->local_jobs : NULL; }
 
-const DarwinHost *darwin_guest_mach_host(void) { return given ? given->mach : NULL; }
+const DarwinHost *darwin_guest_mach_host(void) {
+    if (!given || !given->mach) return NULL;
+    static DarwinHost resolved;
+    static const DarwinHost *resolved_for = NULL;
+    static int resolved_portable = -1;
+    int portable = debug_option("darwin-portable") != NULL;
+    if (resolved_for != given->mach || resolved_portable != portable) {
+        if (portable) {
+            // Portable mode: pure core/ darwin_portable_host baseline + only the local
+            // worker's thread/spawn/wait/shared-cache execution primitives (no macOS host bridge).
+            DarwinHost local_exec = {
+                .spawn = given->mach->spawn,
+                .map_shared_cache = given->mach->map_shared_cache,
+                .unlock_before_wait = given->mach->unlock_before_wait,
+                .lock_after_wait = given->mach->lock_after_wait,
+                .thread_start = given->mach->thread_start,
+                .thread_rendezvous = given->mach->thread_rendezvous,
+                .futex_wait_until = given->mach->futex_wait_until,
+                .trace_stderr = given->mach->trace_stderr,
+            };
+            kernel_darwin_host_with_defaults(&local_exec, &resolved);
+        } else {
+            kernel_darwin_host_with_defaults(given->mach, &resolved);
+        }
+        resolved_for = given->mach;
+        resolved_portable = portable;
+    }
+    return &resolved;
+}
 
 void darwin_guest_set_settings(DarwinGuestSettings *settings) {
     given = settings;

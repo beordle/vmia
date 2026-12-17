@@ -538,3 +538,17 @@ const DarwinHost darwin_portable_host = {
     .remap_shared = portable_remap_shared,
     .futex_wait_until = portable_futex_wait_until,
 };
+
+void kernel_darwin_host_with_defaults(const DarwinHost *overrides, DarwinHost *out) {
+    if (!out) return;
+    DarwinHost merged = darwin_portable_host;
+    if (overrides) {
+        const uintptr_t *src = (const uintptr_t *)overrides;
+        uintptr_t *dst = (uintptr_t *)&merged;
+        size_t slots = sizeof(DarwinHost) / sizeof(uintptr_t);
+        for (size_t i = 0; i < slots; ++i) {
+            if (src[i]) dst[i] = src[i];
+        }
+    }
+    *out = merged;
+}
