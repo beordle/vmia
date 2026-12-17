@@ -4896,10 +4896,10 @@ int darwin_mach_rpc(KernelTask *task, const DarwinHost *darwin, const uint64_t a
         return darwin_dnssd_send(task, darwin, server, send_address, sent, bits, id, local);
     if ((options & 3) == MACH_SEND && server && server->send_refs &&
         server->kind == DARWIN_PORT_WINDOWSERVER)
-        return DARWIN_KERN_SUCCESS;
+        return darwin_windowserver_notify(task, send_address, bits, id, sent);
     if ((options & 3) == MACH_SEND && server && server->send_refs &&
         server->kind == DARWIN_PORT_CARENDERSERVER)
-        return darwin_carenderserver_notify(task, send_address, bits, id, sent);
+        return darwin_carenderserver_notify(task, destination, send_address, bits, id, sent);
     if (server && server->kind == DARWIN_PORT_CFPREFSD && server->send_refs &&
         ((options & 3) == MACH_SEND ||
          ((options & 3) == 3 && reply && reply->kind == DARWIN_PORT_RECEIVE && local == receive)))

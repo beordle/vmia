@@ -4,17 +4,28 @@
 #include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
+
+enum { VDISP_MAX_WINDOWS = 32 };
+
+typedef struct {
+    int in_use;
+    int open;
+    uint32_t host_win_id;
+    int32_t width;
+    int32_t height;
+    double last_x;
+    double last_y;
+    uint32_t buttons_held;
+    char title[256];
+} VirtualDisplayWindow;
 
 typedef struct {
     atomic_flag lock;
     int attached;
     HostDisplayHal hal;
-    int win_open;
-    int32_t win_width;
-    int32_t win_height;
-    double last_x;
-    double last_y;
+    VirtualDisplayWindow wins[VDISP_MAX_WINDOWS];
     HostDisplayCallbacks inner_cb;
     int has_inner_cb;
 } VirtualDisplayState;
@@ -29,7 +40,30 @@ static void vdisp_unlock(void) {
     atomic_flag_clear_explicit(&vdisp.lock, memory_order_release);
 }
 
-static void vdisp_present_frame(void *ctx, uint32_t surface_id, uint32_t width, uint32_t height,
+static uint32_t vdisp_host_win_id(uint32_t wid) {
+    return wid ? (DARWIN_VDISP_WIN_BASE + wid) : DARWIN_VDISP_WIN_PRIMARY;
+}
+
+static VirtualDisplayWindow *vdisp_find_win_locked(uint32_t host_win_id, int create) {
+    VirtualDisplayWindow *empty = NULL;
+    for (size_t i = 0; i < VDISP_MAX_WINDOWS; ++i) {
+        if (vdisp.wins[i].in_use) {
+            if (vdisp.wins[i].host_win_id == host_win_id) return &vdisp.wins[i];
+        } else if (!empty) {
+            empty = &vdisp.wins[i];
+        }
+    }
+    if (create && empty) {
+        memset(empty, 0, sizeof(*empty));
+        empty->in_use = 1;
+        empty->host_win_id = host_win_id;
+        return empty;
+    }
+    return NULL;
+}
+
+static void vdisp_present_frame(void *ctx, uint32_t window_id, uint32_t surface_id,
+                                uint32_t width, uint32_t height,
                                 uint32_t bytes_per_row, uint32_t pixel_format,
                                 const void *pixels, size_t size) {
     (void)ctx;
@@ -39,34 +73,89 @@ static void vdisp_present_frame(void *ctx, uint32_t surface_id, uint32_t width, 
     uint32_t stride = bytes_per_row ? bytes_per_row : width * 4u;
     if (stride < width * 4u || (size_t)height * stride > size) return;
 
+    uint32_t host_win_id = vdisp_host_win_id(window_id);
+    char title_buf[256] = "VMIA Virtual Desktop";
+
     vdisp_lock();
     if (!vdisp.attached || !vdisp.hal.win_present_argb) {
         vdisp_unlock();
         return;
     }
     HostDisplayHal hal = vdisp.hal;
-    int need_create = !vdisp.win_open;
-    int need_resize = vdisp.win_open && (vdisp.win_width != (int32_t)width || vdisp.win_height != (int32_t)height);
+    VirtualDisplayWindow *w = vdisp_find_win_locked(host_win_id, 1);
+    if (!w) {
+        vdisp_unlock();
+        return;
+    }
+    int need_create = !w->open;
+    int need_resize = w->open && (w->width != (int32_t)width || w->height != (int32_t)height);
     if (need_create) {
-        vdisp.win_open = 1;
-        vdisp.win_width = (int32_t)width;
-        vdisp.win_height = (int32_t)height;
+        w->open = 1;
+        w->width = (int32_t)width;
+        w->height = (int32_t)height;
+        if (w->title[0]) snprintf(title_buf, sizeof(title_buf), "%s", w->title);
     } else if (need_resize) {
-        vdisp.win_width = (int32_t)width;
-        vdisp.win_height = (int32_t)height;
+        w->width = (int32_t)width;
+        w->height = (int32_t)height;
     }
     vdisp_unlock();
 
     if (need_create && hal.win_create) {
         HostPopupPlacement popup = {0};
         HostWindowPolicy policy = {.native_resize = 1};
-        (void)hal.win_create(hal.ctx, DARWIN_VDISP_WIN_PRIMARY, (int32_t)width, (int32_t)height,
-                             "VMIA Virtual Desktop", 0, popup, policy);
+        (void)hal.win_create(hal.ctx, host_win_id, (int32_t)width, (int32_t)height,
+                             title_buf, 0, popup, policy);
     } else if (need_resize && hal.win_set_content_size) {
-        hal.win_set_content_size(hal.ctx, DARWIN_VDISP_WIN_PRIMARY, (int32_t)width, (int32_t)height);
+        hal.win_set_content_size(hal.ctx, host_win_id, (int32_t)width, (int32_t)height);
     }
-    hal.win_present_argb(hal.ctx, DARWIN_VDISP_WIN_PRIMARY, pixels,
+    hal.win_present_argb(hal.ctx, host_win_id, pixels,
                          (int32_t)width, (int32_t)height, (int32_t)stride, 1, 1);
+}
+
+static void vdisp_on_title(void *ctx, uint32_t wid, const char *title) {
+    (void)ctx;
+    if (!title) return;
+    uint32_t host_win_id = vdisp_host_win_id(wid);
+    vdisp_lock();
+    VirtualDisplayWindow *w = vdisp_find_win_locked(host_win_id, 1);
+    if (w) snprintf(w->title, sizeof(w->title), "%s", title);
+    int is_open = vdisp.attached && w && w->open;
+    HostDisplayHal hal = vdisp.hal;
+    vdisp_unlock();
+    if (is_open && hal.win_set_title) hal.win_set_title(hal.ctx, host_win_id, title);
+}
+
+static void vdisp_on_destroy(void *ctx, uint32_t wid) {
+    (void)ctx;
+    uint32_t host_win_id = vdisp_host_win_id(wid);
+    vdisp_lock();
+    VirtualDisplayWindow *w = vdisp_find_win_locked(host_win_id, 0);
+    int was_open = vdisp.attached && w && w->open;
+    HostDisplayHal hal = vdisp.hal;
+    if (w) memset(w, 0, sizeof(*w));
+    vdisp_unlock();
+    if (was_open && hal.win_destroy) hal.win_destroy(hal.ctx, host_win_id);
+}
+
+static char *vdisp_clip_get(void *ctx, size_t *out_len) {
+    (void)ctx;
+    if (out_len) *out_len = 0;
+    vdisp_lock();
+    int attached = vdisp.attached;
+    HostDisplayHal hal = vdisp.hal;
+    vdisp_unlock();
+    if (!attached || !hal.clipboard_get_text) return NULL;
+    return hal.clipboard_get_text(hal.ctx, out_len);
+}
+
+static void vdisp_clip_set(void *ctx, const char *utf8, size_t len) {
+    (void)ctx;
+    vdisp_lock();
+    int attached = vdisp.attached;
+    HostDisplayHal hal = vdisp.hal;
+    vdisp_unlock();
+    if (attached && hal.clipboard_set_text)
+        hal.clipboard_set_text(hal.ctx, utf8 ? utf8 : "", len);
 }
 
 void darwin_virtual_display_attach(const HostDisplayHal *hal) {
@@ -74,27 +163,46 @@ void darwin_virtual_display_attach(const HostDisplayHal *hal) {
     vdisp_lock();
     vdisp.hal = *hal;
     vdisp.attached = 1;
-    vdisp.win_open = 0;
-    vdisp.win_width = 0;
-    vdisp.win_height = 0;
+    memset(vdisp.wins, 0, sizeof(vdisp.wins));
     vdisp_unlock();
     kernel_darwin_windowserver_set_sink(vdisp_present_frame, NULL);
+    DarwinVirtualWindowOps wops = {
+        .ctx = NULL,
+        .on_title = vdisp_on_title,
+        .on_destroy = vdisp_on_destroy,
+    };
+    kernel_darwin_windowserver_set_window_ops(&wops);
+    DarwinVirtualClipboardOps cops = {
+        .ctx = NULL,
+        .get_text = vdisp_clip_get,
+        .set_text = vdisp_clip_set,
+    };
+    kernel_darwin_windowserver_set_clipboard_ops(&cops);
 }
 
 void darwin_virtual_display_detach(void) {
     kernel_darwin_windowserver_set_sink(NULL, NULL);
+    kernel_darwin_windowserver_set_window_ops(NULL);
+    kernel_darwin_windowserver_set_clipboard_ops(NULL);
+    uint32_t to_destroy[VDISP_MAX_WINDOWS];
+    size_t n_destroy = 0;
     vdisp_lock();
-    int was_open = vdisp.attached && vdisp.win_open;
     HostDisplayHal hal = vdisp.hal;
+    if (vdisp.attached) {
+        for (size_t i = 0; i < VDISP_MAX_WINDOWS; ++i) {
+            if (vdisp.wins[i].in_use && vdisp.wins[i].open)
+                to_destroy[n_destroy++] = vdisp.wins[i].host_win_id;
+        }
+    }
     vdisp.attached = 0;
-    vdisp.win_open = 0;
-    vdisp.win_width = 0;
-    vdisp.win_height = 0;
     vdisp.has_inner_cb = 0;
+    memset(vdisp.wins, 0, sizeof(vdisp.wins));
     memset(&vdisp.hal, 0, sizeof(vdisp.hal));
     memset(&vdisp.inner_cb, 0, sizeof(vdisp.inner_cb));
     vdisp_unlock();
-    if (was_open && hal.win_destroy) hal.win_destroy(hal.ctx, DARWIN_VDISP_WIN_PRIMARY);
+    if (hal.win_destroy) {
+        for (size_t i = 0; i < n_destroy; ++i) hal.win_destroy(hal.ctx, to_destroy[i]);
+    }
 }
 
 uint32_t darwin_virtual_display_linux_key_to_macos(uint32_t k) {
@@ -192,15 +300,21 @@ static int is_vdisp_win(uint32_t win_id) {
 static void cb_pointer_motion(void *ctx, uint32_t win_id, double x, double y, uint32_t time_ms) {
     (void)ctx;
     if (is_vdisp_win(win_id)) {
+        uint32_t held = 0;
         vdisp_lock();
-        vdisp.last_x = x;
-        vdisp.last_y = y;
+        VirtualDisplayWindow *w = vdisp_find_win_locked(win_id, 1);
+        if (w) {
+            w->last_x = x;
+            w->last_y = y;
+            held = w->buttons_held;
+        }
         vdisp_unlock();
         DarwinVirtualEvent ev = {
-            .kind = DARWIN_VEV_MOUSE_MOVE,
+            .kind = held ? DARWIN_VEV_MOUSE_DRAG : DARWIN_VEV_MOUSE_MOVE,
             .win_id = win_id,
             .x = x,
             .y = y,
+            .button = (held & 1u) ? 0u : ((held & 2u) ? 1u : ((held & 4u) ? 2u : 0u)),
             .time_ms = time_ms,
         };
         kernel_darwin_windowserver_push_event(&ev);
@@ -213,12 +327,19 @@ static void cb_pointer_motion(void *ctx, uint32_t win_id, double x, double y, ui
 static void cb_pointer_button(void *ctx, uint32_t win_id, uint32_t linux_button, uint32_t pressed, uint32_t time_ms) {
     (void)ctx;
     if (is_vdisp_win(win_id)) {
-        vdisp_lock();
-        double x = vdisp.last_x, y = vdisp.last_y;
-        vdisp_unlock();
         uint32_t btn = 0;
         if (linux_button == DISPLAY_BTN_RIGHT) btn = 1;
         else if (linux_button == DISPLAY_BTN_MIDDLE) btn = 2;
+        double x = 0.0, y = 0.0;
+        vdisp_lock();
+        VirtualDisplayWindow *w = vdisp_find_win_locked(win_id, 1);
+        if (w) {
+            x = w->last_x;
+            y = w->last_y;
+            if (pressed) w->buttons_held |= (1u << btn);
+            else w->buttons_held &= ~(1u << btn);
+        }
+        vdisp_unlock();
         DarwinVirtualEvent ev = {
             .kind = pressed ? DARWIN_VEV_MOUSE_DOWN : DARWIN_VEV_MOUSE_UP,
             .win_id = win_id,

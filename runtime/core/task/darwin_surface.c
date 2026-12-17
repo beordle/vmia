@@ -562,18 +562,22 @@ uint32_t kernel_darwin_surface_trap(KernelTask *task, uint32_t connection,
     return 0;
 }
 
-int kernel_darwin_surface_present_object(KernelTask *task, KernelObjectId object) {
+int kernel_darwin_surface_present_object_for_window(KernelTask *task, KernelObjectId object, uint32_t window_id) {
     const DarwinAbiState *state = &task->process->darwin;
     const GuestMemory *memory = task->process->memory;
     for (const DarwinSurface *s = state->surfaces; s; s = s->next) {
         if (!kernel_object_same(object, s->object)) continue;
-        kernel_darwin_windowserver_present(
-            memory, surface_id(s), s->layout.width, s->layout.height,
+        kernel_darwin_windowserver_present_window(
+            memory, window_id, surface_id(s), s->layout.width, s->layout.height,
             s->layout.bytes_per_row, s->layout.pixel_format,
             s->mapping + memory->page_size, s->layout.size);
         return 0;
     }
     return -1;
+}
+
+int kernel_darwin_surface_present_object(KernelTask *task, KernelObjectId object) {
+    return kernel_darwin_surface_present_object_for_window(task, object, 0);
 }
 
 void kernel_darwin_surface_forget(DarwinAbiState *state, int release) {
