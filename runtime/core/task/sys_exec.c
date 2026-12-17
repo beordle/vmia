@@ -130,6 +130,7 @@ static int load(KernelFiles *files, KernelExec *exec) {
             !kernel_exec_shebang((const char *)exec->contents.data, exec->contents.size, interpreter, argument,
                                  &has_argument)) {
             exec->darwin_release_policy = release_policy;
+            exec->nosuid = (kernel_files_mount_flags(files, guest_file_resource(exec->file)) & KERNEL_MOUNT_NOSUID) != 0;
             // A file opened here is named as Linux names it, by the path its links lead to: that of
             // /bin/busybox for /bin/sh, of the program itself for /proc/self/exe.
             char named[KERNEL_PATH_MAX];

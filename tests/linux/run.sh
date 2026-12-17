@@ -2259,10 +2259,17 @@ expect_line "$test_name" stdout PASSED
 # refused as "the instance has another process", nor a refusal: the snapshot waits for its zombie
 # and keeps it, and the restored parent's wait reaps it (refactor/11-snapshot.md, "成员是冻结之后的
 # 进程"). --debug snapshot-exit-hold holds the child there until the snapshot has listed it.
-test_name=snapshot-member-exiting
+# snapshot-member-exiting-held: the same with the reaper held back while the snapshot is under way
+# (--debug snapshot-hold-ends), as a macOS worker's relay is, which takes a child's end in there and
+# which the freeze quiesces: the child becomes a zombie only as the snapshot collects its end
+# (kernel_ptable_collect). Without that it timed out with "stuck: N(st=6)" (macOS 15, st=5).
+for test_name in snapshot-member-exiting snapshot-member-exiting-held; do
 if selected "$test_name"; then
+    hold=
+    [ "$test_name" = snapshot-member-exiting ] || hold='--debug snapshot-hold-ends'
     for kind in .snap -run.out -run.err -snapshot.out -snapshot.err; do rm -f "$out/$test_name$kind"; done
-    $run --name "$test_name" --debug snapshot-exit-hold --cpu x86-64-v2 --root / "$out/snapshot" exit-held \
+    # shellcheck disable=SC2086 # $hold is empty or two words
+    $run --name "$test_name" --debug snapshot-exit-hold $hold --cpu x86-64-v2 --root / "$out/snapshot" exit-held \
         >"$out/$test_name-run.out" 2>"$out/$test_name-run.err" </dev/null &
     guest=$!
     if wait_line "$out/$test_name-run.err" 'snapshot-exit-hold: waiting'; then
@@ -2276,6 +2283,7 @@ fi
 expect "$test_name" 0 $restore --root / "$out/$test_name.snap"
 expect_line "$test_name" stdout 'child 7'
 expect_line "$test_name" stdout PASSED
+done
 # What a snapshot cannot hold is refused, and the guest goes on: a shared file mapping, and the
 # host's own CPU unless the snapshot may restore only on this CPU.
 test_name=snapshot-host-cpu

@@ -924,6 +924,21 @@ x86 专有的只有块记录、单元格与查找表的格式和发射器。
 - 构建：Windows ARM64（`build_windows.sh --arch aarch64`）、Windows x64、Linux x86-64 worker 通过；x86 翻译器测试 9 项通过。macOS 构建在本容器里本来就失败（`host/darwin/checkpoint_memory.c` 的 `mach_vm_*`、`host/posix/host_file.c` 的 `sys/syscall.h`），本次改动的 `fixed_native.c`、`aarch64.c`、`translation.c`、`code_space.c` 对 aarch64-macos 编译通过。
 - 只在 qemu 上验证正确性，未在真机上测性能。
 
+### 返回栈与 bank 回收（2026-12 修正）
+
+`engine_threads` 在检查 X 里偶发 `fault at 0x4000…`（2026-12-13 cortex-a57 一次，2026-12-17 PR #136 的 max 一次，单独重跑都过）：fault 落在宿主地址上，不在 guest 内存里。原因是上面"保持的不变量"里返回栈那一条不成立：
+
+1. 线程 T 钉在纪元 e，正在跑 bank B 里的翻译。另一个线程作废 B 的全部页，B 退役于纪元 r > e，放锁前 `drop_return_stacks` 清空所有钉住线程的返回栈，并把它们的 `ret_gen` 记成最新。
+2. T 的纪元 e 让 B 留着，T 照规定可以继续跑 B 的旧翻译；这时它的 BL/BLR 把 B 里的宿主返回地址压进自己的返回栈——在清空之后，没有人再清它（`ret_gen` 已是最新，`pin_entry` 也不清）。
+3. T 的间接分支落空，`lookup_unlocked` 以 `advance` 把纪元推进到 r（或经锁的路 `pin_entry`）；T 不再挡着 B，`collect_banks` 释放 B（`release_code`，munmap）。
+4. 被调函数 `ret`，弹出第 2 步那一项，guest 返回地址对得上，于是 `ret` 到已经 munmap 的 B：宿主 SIGSEGV，测试宿主报 `fault at`。
+
+在 `engine_threads` 里加诊断（线程推进纪元时，扫自己返回栈里落在"退役于旧纪元之后、新纪元之前"的 bank 的项）跑 8 次，2 次出现这样的项，都在 64 MiB 的不可变 bank 里（区 A 的调用者；测试每 3 ms 作废全区，不可变 bank 写满换新后旧的就退役）；真要崩，还得在弹出之前其他线程也都越过 r、bank 被释放，所以只是偶发。原 CI 二进制在本机 qemu 8.2.2 `-cpu max` 下 6 路并行跑了约 15 分钟没有复现。
+
+修正（`advance_epoch`，`pin_entry` 与 `lookup_unlocked` 的 `advance` 共用）：线程自己把纪元换成更新的一个时，先清空自己的返回栈。之后它只跑从查找表、直接链接拿到的代码，退役的 bank 早已不在表里、链接也已拆掉，所以再压进去的项都不在要回收的 bank 里；回收者只在看到线程的纪元 ≥ r 之后才释放 B，而那时 T 已经清过了。纪元只在 bank 退役时前进，清空很少发生（一次是 64 个存储）。别的线程的清空（`drop_return_stacks`）照旧，它让钉住的线程尽早不再回到被丢掉的翻译里；但它不能保证内存安全，保证的是线程自己的这一步。x86-64 引擎没有这个返回栈，它的查找单元格用两个纪元的等待处理同一类问题（`engine/shadow/x86_64.c` 里 `oldest_bank` 前的注释）。
+
+确定的复现：`tests/arch/aarch64/engine_return_stack.c` 按上面 1–4 的顺序走（T 在可写代码的 bank 里自旋，主线程翻译 2048 个单元把那个 bank 挤成非当前，再作废全部，然后放行 T），修正之前三种 CPU 每次都 `fault at` 被释放的 bank（加打印核对过地址在 `free_bank` 释放的范围里），修正之后都通过，并检查确实有 bank 在 T 运行期间被回收。
+
 ### x86 切换到公共组件的清单（`engine/shadow/x86_64.c`，已在下一节完成）
 
 1. `Translation`、`translating`、`translated`、`translation_waiters`、`translations_finished` 与相应统计换成 `ShadowTranslations`；`ShadowLockOps` 包装 `engine.lock` 上的 `kernel_mutex` 与 `engine.translated` 上的 `kernel_cond`。

@@ -34,7 +34,7 @@
 //          8   uint64   offset                8   uint64   offset
 //         16   uint64   length               16   uint64   length
 //         24   uint32   mode
-//         28   uint32   reserved, 0
+//         28   uint32   mtime      (ELFROOT3: Unix seconds, 0 if unset; ELFROOT2: reserved, 0)
 //         32   uint32   uid
 //         36   uint32   gid
 //

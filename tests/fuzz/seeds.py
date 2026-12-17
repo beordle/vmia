@@ -144,7 +144,7 @@ def seeds_imagefs(out, tree):
             path, offset, length = struct.unpack_from("<QQQ", data, 24 + i * 40)
             head += struct.pack("<QQQ", path - shift, offset - shift, length)
             if version == 2:
-                head += data[24 + i * 40 + 24:24 + i * 40 + 32]
+                head += data[24 + i * 40 + 24:24 + i * 40 + 28] + b"\0\0\0\0"
         write(out, "fuzz_imagefs", f"tree.elfroot{version}", bytes(head) + data[pool_start:])
 
 

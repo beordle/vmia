@@ -1850,7 +1850,7 @@ export class Vmia {
           return 0n;
         }
       }
-      const fr = handleSharedFutex(entry.memory, b0, b1, b2, b3);
+      const fr = handleSharedFutex(entry.memory, b0, b1, b2, b3, b4, b5);
       if (fr !== null) return fr;
     }
 
@@ -2200,6 +2200,29 @@ export class Vmia {
     dv.setInt32(cur.asyncBase + 16, 1, true);
   }
 
+  // A thread another worker spawned (mt_worker.mjs) runs first here: its context is the kernel's.
+  #nativeWasmAdoptThread(proc, entry, tid) {
+    if (typeof this.#exports.vmia_native_wasm_get_thread_ctx !== 'function') return null;
+    const ctxPtr = this.#exports.vmia_alloc(24);
+    if (!ctxPtr) return null;
+    try {
+      if (this.#exports.vmia_native_wasm_get_thread_ctx(proc, tid, ctxPtr) !== 0) return null;
+      const dv = this.#view();
+      const cur = {
+        tid, isMain: false,
+        fn: dv.getUint32(ctxPtr, true), arg: dv.getUint32(ctxPtr + 4, true),
+        sp: dv.getUint32(ctxPtr + 8, true), tp: dv.getUint32(ctxPtr + 12, true),
+        asyncBase: dv.getUint32(ctxPtr + 16, true), ctid: dv.getUint32(ctxPtr + 20, true),
+        state: 'NEW', parked: false, parkedCall: null, postRewindRestartCall: null,
+        yielded: false, yieldRet: 0n, exited: null,
+      };
+      entry.threads.set(tid, cur);
+      return cur;
+    } finally {
+      this.#exports.vmia_free(ctxPtr);
+    }
+  }
+
   #nativeWasmRun(proc, tid) {
     const entry = this.#nativeWasm.get(proc);
     if (!entry) return 125;
@@ -2209,6 +2232,7 @@ export class Vmia {
       entry.threads.set(tid, entry.mainThread);
       cur = entry.mainThread;
     }
+    if (!cur) cur = this.#nativeWasmAdoptThread(proc, entry, tid);
     if (!cur) return 0;
     try {
       if (entry.pendingDylinkInit && !this.#nativeWasmInitDylink(proc, entry)) {
