@@ -463,6 +463,7 @@ export class WebGPUVk {
   #activePassWidth = 0;
   #activePassHeight = 0;
   #pendingViewport = null;
+  #viewportYFlip = false;
   #pendingScissor = null;
   #pendingStencilRef = null;
   #pendingReads = 0;
@@ -924,9 +925,9 @@ export class WebGPUVk {
     // wider VS outputs (e.g. vec4 -> vec3), differing flat qualifiers, or unlinked FS inputs.
     let vsMod = vs.module;
     let fsMod = fs.module;
+    let vsCode = vs.wgsl;
     let fsWgsl = fs.wgsl; // the fragment shader's WGSL as each step below has patched it
     if (vs.wgsl && fs.wgsl) {
-      let vsCode = vs.wgsl;
       let fsCode = fs.wgsl;
       // 1. Collect VS outputs: loc -> { type, flat }
       const vsOuts = new Map();
@@ -1202,7 +1203,8 @@ export class WebGPUVk {
       id, pipeline, kind: 'graphics', usedBindings,
       strictBindings: Boolean(vs.fromSpirv || fs.fromSpirv),
       isTriangleFan: (desc.topology ?? 3) === 5,
-      isStrip, pipeDesc: isStrip ? pipeDesc : null, stripPipelines: isStrip ? new Map() : null,
+      isStrip, pipeDesc, vsCode, vsEntry: desc.vsEntry || 'main',
+      variants: new Map(),
     });
     return 0;
   }
@@ -1266,7 +1268,97 @@ export class WebGPUVk {
     return 0;
   }
 
+  #makeYFlipVertexShader(vsCode, entryPoint = 'main') {
+    if (!vsCode) return null;
+    const ep = entryPoint.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const hdrRe = new RegExp(`@vertex\\s+fn\\s+${ep}\\s*\\(`);
+    const hm = hdrRe.exec(vsCode);
+    if (!hm) return null;
+    // Scan balanced parentheses for parameter list (attributes like @location(0) contain parens).
+    const openIdx = hm.index + hm[0].length - 1;
+    let depth = 0, closeIdx = -1;
+    for (let i = openIdx; i < vsCode.length; ++i) {
+      if (vsCode[i] === '(') depth++;
+      else if (vsCode[i] === ')') {
+        depth--;
+        if (depth === 0) { closeIdx = i; break; }
+      }
+    }
+    if (closeIdx < 0) return null;
+    const braceIdx = vsCode.indexOf('{', closeIdx + 1);
+    if (braceIdx < 0) return null;
+    const afterParen = vsCode.slice(closeIdx + 1, braceIdx).trim();
+    if (!afterParen.startsWith('->')) return null;
+    const retSpec = afterParen.slice(2).trim();
+    const origParams = vsCode.slice(openIdx + 1, closeIdx).trim();
+    const helperParams = [];
+    const argNames = [];
+    if (origParams) {
+      let d = 0, start = 0;
+      const parts = [];
+      for (let i = 0; i < origParams.length; ++i) {
+        const ch = origParams[i];
+        if (ch === '(' || ch === '<') d++;
+        else if (ch === ')' || ch === '>') d--;
+        else if (ch === ',' && d === 0) { parts.push(origParams.slice(start, i)); start = i + 1; }
+      }
+      parts.push(origParams.slice(start));
+      for (const raw of parts) {
+        const p = raw.trim();
+        if (!p) continue;
+        const stripped = p.replace(/@(?:location|builtin|interpolate)\s*\([^)]*\)\s*/g, '').trim();
+        const nm = stripped.match(/^(\w+)\s*:/);
+        if (!nm) return null;
+        helperParams.push(stripped);
+        argNames.push(nm[1]);
+      }
+    }
+    let helperRet = retSpec;
+    let wrapperBody;
+    if (retSpec.includes('@builtin(position)')) {
+      helperRet = retSpec.replace(/@builtin\s*\(\s*position\s*\)\s*/g, '').trim();
+      wrapperBody = `var _vmia_p = _vmia_orig_${entryPoint}(${argNames.join(', ')}); _vmia_p.y = -_vmia_p.y; return _vmia_p;`;
+    } else {
+      const structName = retSpec.split(/\s+/)[0];
+      const sm = vsCode.match(new RegExp(`struct\\s+${structName}\\s*\\{([^}]*)\\}`));
+      if (!sm) return null;
+      const pm = sm[1].match(/@builtin\s*\(\s*position\s*\)\s*(\w+)\s*:/);
+      if (!pm) return null;
+      wrapperBody = `var _vmia_r = _vmia_orig_${entryPoint}(${argNames.join(', ')}); _vmia_r.${pm[1]}.y = -_vmia_r.${pm[1]}.y; return _vmia_r;`;
+    }
+    return vsCode.slice(0, hm.index)
+      + `fn _vmia_orig_${entryPoint}(${helperParams.join(', ')}) -> ${helperRet} {`
+      + vsCode.slice(braceIdx + 1)
+      + `\n@vertex\nfn ${entryPoint}(${origParams}) -> ${retSpec} {\n    ${wrapperBody}\n}\n`;
+  }
+
+  #resolveGraphicsPipeline(p, indexFormat = null) {
+    const needStrip = Boolean(p.isStrip && indexFormat);
+    const needFlip = Boolean(this.#viewportYFlip && p.strictBindings && p.vsCode);
+    if (!needStrip && !needFlip) return p;
+    const key = `${needStrip ? indexFormat : ''}:${needFlip ? 1 : 0}`;
+    let variant = p.variants.get(key);
+    if (variant) return variant;
+    let vertex = p.pipeDesc.vertex;
+    if (needFlip) {
+      if (!p.yFlipVsMod) {
+        const flippedCode = this.#makeYFlipVertexShader(p.vsCode, p.vsEntry);
+        p.yFlipVsMod = flippedCode ? this.#device.createShaderModule({code: flippedCode}) : p.pipeDesc.vertex.module;
+      }
+      vertex = {...vertex, module: p.yFlipVsMod};
+    }
+    const primitive = needStrip ? {...p.pipeDesc.primitive, stripIndexFormat: indexFormat} : p.pipeDesc.primitive;
+    const activePipe = this.#device.createRenderPipeline({...p.pipeDesc, vertex, primitive});
+    variant = {...p, id: `${p.id}:${key}`, pipeline: activePipe};
+    p.variants.set(key, variant);
+    return variant;
+  }
+
   #applyViewport(vp) {
+    // Vulkan NDC is Y-down (y=-1 top) while WebGPU NDC is Y-up (y=+1 top).
+    // Positive Vulkan viewport height therefore needs a clip-space Y flip on WebGPU,
+    // whereas VK_KHR_maintenance1 negative height (vp.h < 0) cancels the flip out.
+    this.#viewportYFlip = !(vp && vp.h < 0);
     if (!this.#activePass || !this.#activePassWidth || !this.#activePassHeight) return;
     let {x, y, w, h, minD, maxD} = vp;
     if (h < 0) { y += h; h = -h; }
@@ -1295,6 +1387,7 @@ export class WebGPUVk {
 
   setViewport(x, y, w, h, minD = 0, maxD = 1) {
     this.#pendingViewport = {x, y, w, h, minD, maxD};
+    this.#viewportYFlip = !(h < 0);
     if (this.#activePass) this.#applyViewport(this.#pendingViewport);
   }
 
@@ -1612,12 +1705,13 @@ export class WebGPUVk {
   draw(pipeId, vertexCount, instanceCount = 1, firstVertex = 0, firstInstance = 0, vertexBufIds = [], bindings = []) {
     const p = this.#pipelines.get(pipeId);
     if (!p || !this.#activePass) return -22;
-    if (this.#passPipeline !== p.pipeline) {
-      this.#activePass.setPipeline(p.pipeline);
-      this.#passPipeline = p.pipeline;
+    const pipeObj = this.#resolveGraphicsPipeline(p, null);
+    if (this.#passPipeline !== pipeObj.pipeline) {
+      this.#activePass.setPipeline(pipeObj.pipeline);
+      this.#passPipeline = pipeObj.pipeline;
       this.#passBindGroups.length = 0;
     }
-    this.#bindGraphicsResources(this.#activePass, p, bindings);
+    this.#bindGraphicsResources(this.#activePass, pipeObj, bindings);
     for (let i = 0; i < vertexBufIds.length; ++i) {
       const vb = vertexBufIds[i];
       const id = typeof vb === 'object' && vb !== null ? vb.id : vb;
@@ -1639,18 +1733,7 @@ export class WebGPUVk {
     const p = this.#pipelines.get(pipeId);
     const ib = this.#buffers.get(indexBufId);
     if (!p || !ib || !this.#activePass) return -22;
-    let pipeObj = p;
-    if (p.isStrip && p.pipeDesc) {
-      pipeObj = p.stripPipelines.get(indexFormat);
-      if (!pipeObj) {
-        const activePipe = this.#device.createRenderPipeline({
-          ...p.pipeDesc,
-          primitive: {...p.pipeDesc.primitive, stripIndexFormat: indexFormat},
-        });
-        pipeObj = {...p, id: `${p.id}:${indexFormat}`, pipeline: activePipe};
-        p.stripPipelines.set(indexFormat, pipeObj);
-      }
-    }
+    const pipeObj = this.#resolveGraphicsPipeline(p, indexFormat);
     if (this.#passPipeline !== pipeObj.pipeline) {
       this.#activePass.setPipeline(pipeObj.pipeline);
       this.#passPipeline = pipeObj.pipeline;
@@ -1673,12 +1756,13 @@ export class WebGPUVk {
     const p = this.#pipelines.get(pipeId);
     const indBuf = this.#buffers.get(indBufId);
     if (!p || !indBuf || !this.#activePass || !drawCount) return 0;
-    if (this.#passPipeline !== p.pipeline) {
-      this.#activePass.setPipeline(p.pipeline);
-      this.#passPipeline = p.pipeline;
+    const pipeObj = this.#resolveGraphicsPipeline(p, null);
+    if (this.#passPipeline !== pipeObj.pipeline) {
+      this.#activePass.setPipeline(pipeObj.pipeline);
+      this.#passPipeline = pipeObj.pipeline;
       this.#passBindGroups.length = 0;
     }
-    this.#bindGraphicsResources(this.#activePass, p, bindings);
+    this.#bindGraphicsResources(this.#activePass, pipeObj, bindings);
     for (let i = 0; i < vertexBufIds.length; ++i) {
       const vb = vertexBufIds[i];
       const id = typeof vb === 'object' && vb !== null ? vb.id : vb;
@@ -1699,18 +1783,7 @@ export class WebGPUVk {
     const indBuf = this.#buffers.get(indBufId);
     const ib = this.#buffers.get(indexBufId);
     if (!p || !indBuf || !ib || !this.#activePass || !drawCount) return 0;
-    let pipeObj = p;
-    if (p.isStrip && p.pipeDesc) {
-      pipeObj = p.stripPipelines.get(indexFormat);
-      if (!pipeObj) {
-        const activePipe = this.#device.createRenderPipeline({
-          ...p.pipeDesc,
-          primitive: {...p.pipeDesc.primitive, stripIndexFormat: indexFormat},
-        });
-        pipeObj = {...p, id: `${p.id}:${indexFormat}`, pipeline: activePipe};
-        p.stripPipelines.set(indexFormat, pipeObj);
-      }
-    }
+    const pipeObj = this.#resolveGraphicsPipeline(p, indexFormat);
     if (this.#passPipeline !== pipeObj.pipeline) {
       this.#activePass.setPipeline(pipeObj.pipeline);
       this.#passPipeline = pipeObj.pipeline;

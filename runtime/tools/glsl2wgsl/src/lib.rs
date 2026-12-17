@@ -1665,6 +1665,87 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
             module.types.replace(th, new_ty);
         }
     }
+    // WGSL's `&&` and `||` only accept scalar `bool`, whereas SPIR-V OpLogicalAnd / OpLogicalOr
+    // also accept `vecN<bool>` (component-wise). Lower vector LogicalAnd/LogicalOr to And /
+    // InclusiveOr (`&` / `|`), which WGSL supports on `vecN<bool>`.
+    fn expr_is_vector(
+        func: &naga::Function,
+        types: &naga::UniqueArena<naga::Type>,
+        globals: &naga::Arena<naga::GlobalVariable>,
+        h: naga::Handle<naga::Expression>,
+        depth: u32,
+    ) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        match &func.expressions[h] {
+            naga::Expression::Splat { .. }
+            | naga::Expression::Compose { .. }
+            | naga::Expression::Swizzle { .. } => true,
+            naga::Expression::Binary { left, right, .. } => {
+                expr_is_vector(func, types, globals, *left, depth + 1)
+                    || expr_is_vector(func, types, globals, *right, depth + 1)
+            }
+            naga::Expression::Unary { expr, .. } => {
+                expr_is_vector(func, types, globals, *expr, depth + 1)
+            }
+            naga::Expression::Select { accept, reject, .. } => {
+                expr_is_vector(func, types, globals, *accept, depth + 1)
+                    || expr_is_vector(func, types, globals, *reject, depth + 1)
+            }
+            naga::Expression::As { expr, .. } => {
+                expr_is_vector(func, types, globals, *expr, depth + 1)
+            }
+            naga::Expression::LocalVariable(lv) => {
+                matches!(types[func.local_variables[*lv].ty].inner, TypeInner::Vector { .. })
+            }
+            naga::Expression::GlobalVariable(gv) => {
+                matches!(types[globals[*gv].ty].inner, TypeInner::Vector { .. })
+            }
+            naga::Expression::FunctionArgument(idx) => {
+                matches!(types[func.arguments[*idx as usize].ty].inner, TypeInner::Vector { .. })
+            }
+            naga::Expression::Load { pointer } => {
+                expr_is_vector(func, types, globals, *pointer, depth + 1)
+            }
+            _ => false,
+        }
+    }
+    fn lower_vec_logical_ops(
+        func: &mut naga::Function,
+        types: &naga::UniqueArena<naga::Type>,
+        globals: &naga::Arena<naga::GlobalVariable>,
+    ) {
+        let mut patches = Vec::new();
+        for (h, expr) in func.expressions.iter() {
+            if let naga::Expression::Binary { op, left, right } = expr {
+                if matches!(op, naga::BinaryOperator::LogicalAnd | naga::BinaryOperator::LogicalOr)
+                    && (expr_is_vector(func, types, globals, *left, 0)
+                        || expr_is_vector(func, types, globals, *right, 0))
+                {
+                    let new_op = if *op == naga::BinaryOperator::LogicalAnd {
+                        naga::BinaryOperator::And
+                    } else {
+                        naga::BinaryOperator::InclusiveOr
+                    };
+                    patches.push((h, new_op));
+                }
+            }
+        }
+        for (h, new_op) in patches {
+            if let naga::Expression::Binary { op, .. } = &mut func.expressions[h] {
+                *op = new_op;
+            }
+        }
+    }
+    let is_vertex_only = !module.entry_points.is_empty()
+        && module.entry_points.iter().all(|ep| ep.stage == naga::ShaderStage::Vertex);
+    for (_, func) in module.functions.iter_mut() {
+        lower_vec_logical_ops(func, &module.types, &module.global_variables);
+    }
+    for ep in module.entry_points.iter_mut() {
+        lower_vec_logical_ops(&mut ep.function, &module.types, &module.global_variables);
+    }
     // Deduplicate Statement::Emit ranges so Naga's validator never fails with
     // ExpressionAlreadyInScope when SPIR-V CFG merges or our IR passes leave an
     // expression handle already in scope or emitted twice along a control-flow path.
@@ -1767,6 +1848,12 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
             entry_points: vec![],
             bindings: vec![],
         };
+    }
+    // WebGPU WGSL forbids `var<storage, read_write>` in vertex shaders (only `read` is allowed).
+    // Mesa Zink declares SSBOs (e.g. Blender's object-matrix `ssbos32_`) as read_write in SPIR-V
+    // even when a vertex shader only loads from them.
+    if is_vertex_only {
+        wgsl_out = wgsl_out.replace("var<storage, read_write>", "var<storage, read>");
     }
     let entry_points = module
         .entry_points
