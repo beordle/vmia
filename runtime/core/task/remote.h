@@ -28,6 +28,8 @@ enum {
     KERNEL_REMOTE_FORCE_WRITE, // as a debugger writes (FOLL_FORCE): its code too
     KERNEL_REMOTE_TRAP,        // thread `address` of the process looks at the trap its tracer set
                                // (kernel_signal_trap): PTRACE_INTERRUPT
+    KERNEL_REMOTE_FD_LINK,     // describe fd `address` of target process into output (NUL-terminated)
+    KERNEL_REMOTE_FD_LIST,     // list open int32_t fd numbers of target process into output
     KERNEL_REMOTE_THREAD_OPS = 16,
 };
 
@@ -48,6 +50,8 @@ int64_t kernel_remote_read(struct KernelTask *task, int32_t pid, uint32_t space,
                            size_t size, int force);
 int64_t kernel_remote_write(struct KernelTask *task, int32_t pid, uint32_t space, uint64_t address,
                             const void *buffer, size_t size, int force);
+int64_t kernel_remote_fd_link(struct KernelTask *task, int32_t pid, int fd, char *out, size_t capacity);
+int64_t kernel_remote_fd_list(struct KernelTask *task, int32_t pid, int32_t *fds, size_t max_fds);
 
 // The relay of `process`'s host process (`relay`, its stand-in task, holding the SIGNAL class's
 // locks, or the host's lock): answers the memory requests made of it.
