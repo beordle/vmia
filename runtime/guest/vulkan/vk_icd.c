@@ -599,9 +599,9 @@ static void vkGetPhysicalDeviceProperties_impl(VmiaPhysDev *pd, void *props_out)
     vk_memcpy(p + 724 - d32, &lim_u32, 4); // maxClipDistances
     vk_memcpy(p + 728 - d32, &lim_u32, 4); // maxCullDistances
     vk_memcpy(p + 732 - d32, &lim_u32, 4); // maxCombinedClipAndCullDistances
-    float one_f = 1.0f;
-    vk_memcpy(p + 740 - d32, &one_f, 4);   // pointSizeRange[0]
-    vk_memcpy(p + 744 - d32, &one_f, 4);   // pointSizeRange[1]
+    float one_f = 1.0f, max_pt_f = 256.0f;
+    vk_memcpy(p + 740 - d32, &one_f, 4);    // pointSizeRange[0]
+    vk_memcpy(p + 744 - d32, &max_pt_f, 4); // pointSizeRange[1] (emulated via quad expansion)
     vk_memcpy(p + 748 - d32, &one_f, 4);   // lineWidthRange[0]
     vk_memcpy(p + 752 - d32, &one_f, 4);   // lineWidthRange[1]
 }
@@ -625,6 +625,7 @@ static void vkGetPhysicalDeviceFeatures_impl(VmiaPhysDev *pd, void *features_out
     f[13] = 1; // fillModeNonSolid (emulated via line-list wireframe expansion in webgpu_vk.mjs)
     f[14] = 1; // depthBounds
     f[15] = 1; // wideLines
+    f[16] = 1; // largePoints (emulated via point-sprite quad expansion in webgpu_vk.mjs)
     f[17] = 1; // alphaToOne
     f[19] = 1; // samplerAnisotropy
     f[22] = 1; // textureCompressionBC
@@ -2895,11 +2896,21 @@ static VkResult vkCreateGraphicsPipelines_impl(VmiaDevice *d, VkHandle64 cache, 
             if (ms_st) {
                 uint32_t samples = 1, a2c = 0;
                 size_t off_samp = sizeof(void *) == 4 ? 12 : 20;
+                size_t off_psm  = sizeof(void *) == 4 ? 24 : 32;
                 size_t off_a2c  = sizeof(void *) == 4 ? 28 : 40;
                 vk_memcpy(&samples, ms_st + off_samp, 4);
                 vk_memcpy(&a2c, ms_st + off_a2c, 4);
                 if (samples > 1u) desc.flags |= 8u; // bit3 = MSAA 4x
                 if (a2c) desc.flags |= 256u;        // bit8 = alphaToCoverageEnable
+                const uint32_t *p_sm = NULL;
+                vk_memcpy(&p_sm, ms_st + off_psm, sizeof(p_sm));
+                if (p_sm) {
+                    uint32_t sm = 0xFFFFFFFFu;
+                    vk_memcpy(&sm, p_sm, 4);
+                    if ((sm & 0xFu) != 0xFu) {
+                        desc.flags |= 2048u | ((sm & 0xFu) << 12);
+                    }
+                }
             }
             // Parse pDepthStencilState (32-bit offset 44, 64-bit offset 80)
             size_t off_ds = sizeof(void *) == 4 ? 44 : 80;

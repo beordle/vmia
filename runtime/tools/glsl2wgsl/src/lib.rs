@@ -1668,6 +1668,41 @@ fn ensure_array_image_coord_types(spv_bytes: &[u8]) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+/// Collect per-op signedness queues for `OpAtomicSMin`(236)/`OpAtomicUMin`(237) and
+/// `OpAtomicSMax`(238)/`OpAtomicUMax`(239) in the SPIR-V stream so Naga IR lowering can
+/// distinguish signed vs unsigned `AtomicFunction::Min`/`Max` on `atomic<u32>` SSBOs.
+fn collect_atomic_minmax_signedness(spv_bytes: &[u8]) -> (Vec<bool>, Vec<bool>) {
+    let mut min_signed = Vec::new();
+    let mut max_signed = Vec::new();
+    if spv_bytes.len() < 20 || (spv_bytes.len() & 3) != 0 {
+        return (min_signed, max_signed);
+    }
+    let words: Vec<u32> = spv_bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    if words[0] != 0x0723_0203 {
+        return (min_signed, max_signed);
+    }
+    let mut pc = 5usize;
+    while pc < words.len() {
+        let wc = (words[pc] >> 16) as usize;
+        let op = words[pc] & 0xffff;
+        if wc == 0 || pc + wc > words.len() {
+            break;
+        }
+        match op {
+            236 => min_signed.push(true),  // OpAtomicSMin
+            237 => min_signed.push(false), // OpAtomicUMin
+            238 => max_signed.push(true),  // OpAtomicSMax
+            239 => max_signed.push(false), // OpAtomicUMax
+            _ => {}
+        }
+        pc += wc;
+    }
+    (min_signed, max_signed)
+}
+
 pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
     let vs_input_comps = extract_vs_input_components(spv_bytes);
     let step1 = split_combined_image_samplers(spv_bytes);
@@ -1683,6 +1718,7 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
     let after5 = step5.as_deref().unwrap_or(after4);
     let step6 = ensure_array_image_coord_types(after5);
     let parse_bytes = step6.as_deref().unwrap_or(after5);
+    let (mut min_signed_q, mut max_signed_q) = collect_atomic_minmax_signedness(parse_bytes);
     let opts = naga::front::spv::Options {
         adjust_coordinate_space: false,
         strict_capabilities: false,
@@ -2762,6 +2798,330 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
         lower_vec_logical_ops(&mut ep.function, &module.types, &module.global_variables);
         lower_int_image_samples(&mut ep.function, &module.types, &module.global_variables, vec3_u32_ty);
     }
+    // Fix two Naga 24 SPIR-V frontend atomic issues before Emit deduplication:
+    // 1. OpAtomicCompareExchange appends AccessIndex(atomic_result, 0) BEFORE calling
+    //    emitter.start(), leaving the extracted old_value un-emitted (NotInScope).
+    // 2. OpAtomicSMin/OpAtomicSMax on uint[] SSBOs (Mesa Zink) lower to AtomicFunction::Min/Max
+    //    on atomic<u32>, which performs UNSIGNED comparison in WGSL. Expand those tagged
+    //    signed min/max ops into an exact signed-bitcast CAS loop on atomic<u32>.
+    {
+        let u32_ty_opt = module
+            .types
+            .iter()
+            .find(|(_, t)| t.inner == naga::TypeInner::Scalar(naga::Scalar::U32))
+            .map(|(h, _)| h);
+        let cas_u32_ty = module.generate_predeclared_type(
+            naga::PredeclaredType::AtomicCompareExchangeWeakResult(naga::Scalar::U32),
+        );
+        fn fix_atomics_block(
+            block: &mut naga::Block,
+            exprs: &mut naga::Arena<naga::Expression>,
+            locals: &mut naga::Arena<naga::LocalVariable>,
+            min_signed_q: &mut Vec<bool>,
+            max_signed_q: &mut Vec<bool>,
+            u32_ty_opt: Option<naga::Handle<naga::Type>>,
+            cas_u32_ty: naga::Handle<naga::Type>,
+            types: &naga::UniqueArena<naga::Type>,
+            substs: &mut Vec<(naga::Handle<naga::Expression>, naga::Handle<naga::Expression>)>,
+        ) {
+            let old = std::mem::take(block);
+            for (stmt, span) in old.span_into_iter() {
+                match stmt {
+                    naga::Statement::Atomic { pointer, fun, value, result } => {
+                        let op_is_signed = match fun {
+                            naga::AtomicFunction::Min => {
+                                if !min_signed_q.is_empty() { min_signed_q.remove(0) } else { false }
+                            }
+                            naga::AtomicFunction::Max => {
+                                if !max_signed_q.is_empty() { max_signed_q.remove(0) } else { false }
+                            }
+                            _ => false,
+                        };
+                        let is_signed_u32_minmax = op_is_signed
+                            && matches!(
+                                fun,
+                                naga::AtomicFunction::Min | naga::AtomicFunction::Max
+                            )
+                            && result.map_or(false, |rh| {
+                                matches!(
+                                    exprs[rh],
+                                    naga::Expression::AtomicResult { ty, comparison: false }
+                                    if types[ty].inner == naga::TypeInner::Scalar(naga::Scalar::U32)
+                                )
+                            });
+                        if is_signed_u32_minmax {
+                            if let (Some(res_h), Some(u32_ty)) = (result, u32_ty_opt) {
+                                let math_fun = if matches!(fun, naga::AtomicFunction::Min) {
+                                    naga::MathFunction::Min
+                                } else {
+                                    naga::MathFunction::Max
+                                };
+                                let lv = locals.append(
+                                    naga::LocalVariable {
+                                        name: Some("_vmia_satom".to_string()),
+                                        ty: u32_ty,
+                                        init: None,
+                                    },
+                                    span,
+                                );
+                                let p_lv = exprs.append(naga::Expression::LocalVariable(lv), span);
+                                let init_load = exprs.append(naga::Expression::Load { pointer }, span);
+                                block.push(
+                                    naga::Statement::Emit(naga::Range::new_from_bounds(init_load, init_load)),
+                                    span,
+                                );
+                                block.push(
+                                    naga::Statement::Store { pointer: p_lv, value: init_load },
+                                    span,
+                                );
+                                let mut loop_body = naga::Block::new();
+                                let cur = exprs.append(naga::Expression::Load { pointer: p_lv }, span);
+                                let cur_i = exprs.append(
+                                    naga::Expression::As {
+                                        expr: cur,
+                                        kind: naga::ScalarKind::Sint,
+                                        convert: None,
+                                    },
+                                    span,
+                                );
+                                let val_i = exprs.append(
+                                    naga::Expression::As {
+                                        expr: value,
+                                        kind: naga::ScalarKind::Sint,
+                                        convert: None,
+                                    },
+                                    span,
+                                );
+                                let best_i = exprs.append(
+                                    naga::Expression::Math {
+                                        fun: math_fun,
+                                        arg: cur_i,
+                                        arg1: Some(val_i),
+                                        arg2: None,
+                                        arg3: None,
+                                    },
+                                    span,
+                                );
+                                let best_u = exprs.append(
+                                    naga::Expression::As {
+                                        expr: best_i,
+                                        kind: naga::ScalarKind::Uint,
+                                        convert: None,
+                                    },
+                                    span,
+                                );
+                                loop_body.push(
+                                    naga::Statement::Emit(naga::Range::new_from_bounds(cur, best_u)),
+                                    span,
+                                );
+                                let cas_res = exprs.append(
+                                    naga::Expression::AtomicResult {
+                                        ty: cas_u32_ty,
+                                        comparison: true,
+                                    },
+                                    span,
+                                );
+                                loop_body.push(
+                                    naga::Statement::Atomic {
+                                        pointer,
+                                        fun: naga::AtomicFunction::Exchange { compare: Some(cur) },
+                                        value: best_u,
+                                        result: Some(cas_res),
+                                    },
+                                    span,
+                                );
+                                let cas_old = exprs.append(
+                                    naga::Expression::AccessIndex { base: cas_res, index: 0 },
+                                    span,
+                                );
+                                let cas_ok = exprs.append(
+                                    naga::Expression::AccessIndex { base: cas_res, index: 1 },
+                                    span,
+                                );
+                                loop_body.push(
+                                    naga::Statement::Emit(naga::Range::new_from_bounds(cas_old, cas_ok)),
+                                    span,
+                                );
+                                loop_body.push(
+                                    naga::Statement::Store { pointer: p_lv, value: cas_old },
+                                    span,
+                                );
+                                let mut brk = naga::Block::new();
+                                brk.push(naga::Statement::Break, span);
+                                loop_body.push(
+                                    naga::Statement::If {
+                                        condition: cas_ok,
+                                        accept: brk,
+                                        reject: naga::Block::new(),
+                                    },
+                                    span,
+                                );
+                                block.push(
+                                    naga::Statement::Loop {
+                                        body: loop_body,
+                                        continuing: naga::Block::new(),
+                                        break_if: None,
+                                    },
+                                    span,
+                                );
+                                // Append Load(p_lv) after p_lv to preserve topological expression order,
+                                // neutralise the old AtomicResult slot, and substitute any uses of res_h.
+                                let res_load = exprs.append(naga::Expression::Load { pointer: p_lv }, span);
+                                block.push(
+                                    naga::Statement::Emit(naga::Range::new_from_bounds(res_load, res_load)),
+                                    span,
+                                );
+                                exprs[res_h] = naga::Expression::Literal(naga::Literal::U32(0));
+                                substs.push((res_h, res_load));
+                                continue;
+                            }
+                        }
+                        block.push(naga::Statement::Atomic { pointer, fun, value, result }, span);
+                        if let Some(res_h) = result {
+                            if matches!(exprs[res_h], naga::Expression::AtomicResult { comparison: true, .. }) {
+                                let accs: Vec<naga::Handle<naga::Expression>> = exprs
+                                    .iter()
+                                    .filter_map(|(eh, e)| match *e {
+                                        naga::Expression::AccessIndex { base, .. } if base == res_h => Some(eh),
+                                        _ => None,
+                                    })
+                                    .collect();
+                                for acc_h in accs {
+                                    block.push(
+                                        naga::Statement::Emit(naga::Range::new_from_bounds(acc_h, acc_h)),
+                                        span,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    naga::Statement::Block(mut b) => {
+                        fix_atomics_block(&mut b, exprs, locals, min_signed_q, max_signed_q, u32_ty_opt, cas_u32_ty, types, substs);
+                        block.push(naga::Statement::Block(b), span);
+                    }
+                    naga::Statement::If { condition, mut accept, mut reject } => {
+                        fix_atomics_block(&mut accept, exprs, locals, min_signed_q, max_signed_q, u32_ty_opt, cas_u32_ty, types, substs);
+                        fix_atomics_block(&mut reject, exprs, locals, min_signed_q, max_signed_q, u32_ty_opt, cas_u32_ty, types, substs);
+                        block.push(naga::Statement::If { condition, accept, reject }, span);
+                    }
+                    naga::Statement::Switch { selector, mut cases } => {
+                        for c in &mut cases {
+                            fix_atomics_block(&mut c.body, exprs, locals, min_signed_q, max_signed_q, u32_ty_opt, cas_u32_ty, types, substs);
+                        }
+                        block.push(naga::Statement::Switch { selector, cases }, span);
+                    }
+                    naga::Statement::Loop { mut body, mut continuing, break_if } => {
+                        fix_atomics_block(&mut body, exprs, locals, min_signed_q, max_signed_q, u32_ty_opt, cas_u32_ty, types, substs);
+                        fix_atomics_block(&mut continuing, exprs, locals, min_signed_q, max_signed_q, u32_ty_opt, cas_u32_ty, types, substs);
+                        block.push(naga::Statement::Loop { body, continuing, break_if }, span);
+                    }
+                    other => block.push(other, span),
+                }
+            }
+        }
+        let apply_substs = |func: &mut naga::Function, substs: &[(naga::Handle<naga::Expression>, naga::Handle<naga::Expression>)]| {
+            if substs.is_empty() {
+                return;
+            }
+            let sub = |h: &mut naga::Handle<naga::Expression>| {
+                if let Some(&(_, to)) = substs.iter().find(|&&(from, _)| from == *h) {
+                    *h = to;
+                }
+            };
+            for (_, e) in func.expressions.iter_mut() {
+                match e {
+                    naga::Expression::Compose { components, .. } => {
+                        for c in components.iter_mut() { sub(c); }
+                    }
+                    naga::Expression::Access { base, index } => { sub(base); sub(index); }
+                    naga::Expression::AccessIndex { base, .. } => { sub(base); }
+                    naga::Expression::Splat { value, .. } => { sub(value); }
+                    naga::Expression::Swizzle { vector, .. } => { sub(vector); }
+                    naga::Expression::Load { pointer } => { sub(pointer); }
+                    naga::Expression::Unary { expr, .. } => { sub(expr); }
+                    naga::Expression::Binary { left, right, .. } => { sub(left); sub(right); }
+                    naga::Expression::Select { condition, accept, reject } => { sub(condition); sub(accept); sub(reject); }
+                    naga::Expression::Relational { argument, .. } => { sub(argument); }
+                    naga::Expression::Math { arg, arg1, arg2, arg3, .. } => {
+                        sub(arg);
+                        if let Some(a) = arg1 { sub(a); }
+                        if let Some(a) = arg2 { sub(a); }
+                        if let Some(a) = arg3 { sub(a); }
+                    }
+                    naga::Expression::As { expr, .. } => { sub(expr); }
+                    _ => {}
+                }
+            }
+            fn sub_block(block: &mut naga::Block, substs: &[(naga::Handle<naga::Expression>, naga::Handle<naga::Expression>)]) {
+                let sub = |h: &mut naga::Handle<naga::Expression>| {
+                    if let Some(&(_, to)) = substs.iter().find(|&&(from, _)| from == *h) {
+                        *h = to;
+                    }
+                };
+                for stmt in block.iter_mut() {
+                    match stmt {
+                        naga::Statement::Block(b) => sub_block(b, substs),
+                        naga::Statement::If { condition, accept, reject } => {
+                            sub(condition);
+                            sub_block(accept, substs);
+                            sub_block(reject, substs);
+                        }
+                        naga::Statement::Switch { selector, cases } => {
+                            sub(selector);
+                            for c in cases.iter_mut() { sub_block(&mut c.body, substs); }
+                        }
+                        naga::Statement::Loop { body, continuing, break_if } => {
+                            sub_block(body, substs);
+                            sub_block(continuing, substs);
+                            if let Some(b) = break_if { sub(b); }
+                        }
+                        naga::Statement::Store { pointer, value } => { sub(pointer); sub(value); }
+                        naga::Statement::Return { value: Some(v) } => { sub(v); }
+                        naga::Statement::Atomic { pointer, value, fun, .. } => {
+                            sub(pointer);
+                            sub(value);
+                            if let naga::AtomicFunction::Exchange { compare: Some(c) } = fun { sub(c); }
+                        }
+                        naga::Statement::Call { arguments, .. } => {
+                            for a in arguments.iter_mut() { sub(a); }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            sub_block(&mut func.body, substs);
+        };
+        for (_, func) in module.functions.iter_mut() {
+            let mut substs = Vec::new();
+            fix_atomics_block(
+                &mut func.body,
+                &mut func.expressions,
+                &mut func.local_variables,
+                &mut min_signed_q,
+                &mut max_signed_q,
+                u32_ty_opt,
+                cas_u32_ty,
+                &module.types,
+                &mut substs,
+            );
+            apply_substs(func, &substs);
+        }
+        for ep in module.entry_points.iter_mut() {
+            let mut substs = Vec::new();
+            fix_atomics_block(
+                &mut ep.function.body,
+                &mut ep.function.expressions,
+                &mut ep.function.local_variables,
+                &mut min_signed_q,
+                &mut max_signed_q,
+                u32_ty_opt,
+                cas_u32_ty,
+                &module.types,
+                &mut substs,
+            );
+            apply_substs(&mut ep.function, &substs);
+        }
+    }
     // Deduplicate Statement::Emit ranges so Naga's validator never fails with
     // ExpressionAlreadyInScope when SPIR-V CFG merges or our IR passes leave an
     // expression handle already in scope or emitted twice along a control-flow path.
@@ -3286,5 +3646,45 @@ mod tests {
         let wgsl = res.wgsl.expect("wgsl");
         assert!(wgsl.contains("texture_2d<f32>"), "expected texture_2d<f32> in:\n{}", wgsl);
         assert!(!wgsl.contains("texture_1d<"), "texture_1d should be lowered to texture_2d in:\n{}", wgsl);
+    }
+
+    #[test]
+    fn test_signed_atomic_minmax_on_u32_ssbo() {
+        // Minimal SPIR-V compute shader executing OpAtomicSMin (236) on a uint[] SSBO
+        let mut w = vec![0x07230203u32, 0x00010300, 0, 30, 0];
+        push_op(&mut w, 17, &[1]); // OpCapability Shader
+        push_op(&mut w, 14, &[0, 1]); // OpMemoryModel Logical GLSL450
+        push_op(&mut w, 15, &[5, 4, u32::from_le_bytes(*b"main"), 0]); // OpEntryPoint GLCompute %4 "main"
+        push_op(&mut w, 16, &[4, 17, 1, 1, 1]); // OpExecutionMode %4 LocalSize 1 1 1
+        push_op(&mut w, 71, &[12, 6, 4]); // OpDecorate %12 ArrayStride 4
+        push_op(&mut w, 71, &[13, 2]); // OpDecorate %13 Block
+        push_op(&mut w, 72, &[13, 0, 35, 0]); // OpMemberDecorate %13 0 Offset 0
+        push_op(&mut w, 71, &[15, 34, 0]); // OpDecorate %15 DescriptorSet 0
+        push_op(&mut w, 71, &[15, 33, 0]); // OpDecorate %15 Binding 0
+        push_op(&mut w, 19, &[1]); // %1 = OpTypeVoid
+        push_op(&mut w, 33, &[2, 1]); // %2 = OpTypeFunction %1
+        push_op(&mut w, 21, &[10, 32, 0]); // %10 = OpTypeInt 32 0 (u32)
+        push_op(&mut w, 21, &[11, 32, 1]); // %11 = OpTypeInt 32 1 (i32)
+        push_op(&mut w, 29, &[12, 10]); // %12 = OpTypeRuntimeArray %10
+        push_op(&mut w, 30, &[13, 12]); // %13 = OpTypeStruct %12
+        push_op(&mut w, 32, &[14, 12, 13]); // %14 = OpTypePointer StorageBuffer %13
+        push_op(&mut w, 59, &[14, 15, 12]); // %15 = OpVariable %14 StorageBuffer
+        push_op(&mut w, 32, &[16, 12, 10]); // %16 = OpTypePointer StorageBuffer %10
+        push_op(&mut w, 43, &[10, 17, 0]); // %17 = OpConstant %10 0 (u32)
+        push_op(&mut w, 43, &[10, 18, 1]); // %18 = OpConstant %10 1 (device scope)
+        push_op(&mut w, 43, &[10, 19, 0xFFFFFE0Cu32]); // %19 = OpConstant %10 -500i as u32
+        push_op(&mut w, 54, &[1, 4, 0, 2]); // OpFunction
+        push_op(&mut w, 248, &[3]); // OpLabel
+        push_op(&mut w, 65, &[16, 20, 15, 17, 17]); // %20 = OpAccessChain %16 %15 0 0
+        push_op(&mut w, 236, &[10, 21, 20, 18, 17, 19]); // %21 = OpAtomicSMin %10 %20 %18 %17 %19
+        push_op(&mut w, 253, &[]); // OpReturn
+        push_op(&mut w, 56, &[]); // OpFunctionEnd
+
+        let bytes: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let res = compile_spirv(&bytes);
+        assert!(res.ok, "expected ok, got error: {:?}", res.error);
+        let wgsl = res.wgsl.expect("wgsl");
+        assert!(wgsl.contains("bitcast<i32>"), "expected signed bitcast CAS in:\n{}", wgsl);
+        assert!(wgsl.contains("atomicCompareExchangeWeak"), "expected CAS loop in:\n{}", wgsl);
     }
 }
