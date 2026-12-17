@@ -5,8 +5,5 @@
 #
 # G7: no POSIX message queues (ENOSYS). (SysV IPC is the instance's: runtime/refactor/28-sysv-ipc.md.)
 mqueue
-# G9: /proc/PID/fd of another process is EACCES. (pidfds, itimer-fork, rlimit-fork,
-# prlimit-other, and priority-other now pass.)
-proc-other-fd
 # G10: inotify is an eventfd that never fires.
 inotify-other-process

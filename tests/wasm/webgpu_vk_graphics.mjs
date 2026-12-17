@@ -87,7 +87,10 @@ const mockDevice = {
   createTexture(desc) {
     const tex = {
       desc,
-      createView(vdesc) { return {tex, baseMipLevel: vdesc?.baseMipLevel ?? 0, mipLevelCount: vdesc?.mipLevelCount ?? (desc.mipLevelCount || 1)}; },
+      createView(vdesc) {
+        if (vdesc?.dimension) log.push({op: 'createView', dimension: vdesc.dimension});
+        return {tex, dimension: vdesc?.dimension || '2d', baseMipLevel: vdesc?.baseMipLevel ?? 0, mipLevelCount: vdesc?.mipLevelCount ?? (desc.mipLevelCount || 1)};
+      },
       destroy() { log.push({op: 'destroyTexture'}); },
     };
     log.push({op: 'createTexture', size: desc.size, format: desc.format, sampleCount: desc.sampleCount || 1, mipLevelCount: desc.mipLevelCount || 1});
@@ -98,7 +101,15 @@ const mockDevice = {
     return {code: desc.code};
   },
   createBuffer(desc) {
-    return {desc, destroy() {}};
+    const backing = new Uint8Array(desc.size || 256);
+    return {
+      desc,
+      backing,
+      mapAsync() { return Promise.resolve(); },
+      getMappedRange() { return backing.buffer; },
+      unmap() {},
+      destroy() {},
+    };
   },
   createBindGroup(desc) {
     log.push({op: 'createBindGroup', entries: desc.entries.length});
@@ -144,6 +155,13 @@ const mockDevice = {
       },
       copyBufferToBuffer() { log.push({op: 'copyBufferToBuffer'}); },
       copyTextureToTexture() { log.push({op: 'copyTextureToTexture'}); },
+      copyTextureToBuffer(src, dst, size) {
+        log.push({op: 'copyTextureToBuffer', origin: src.origin, bytesPerRow: dst.bytesPerRow, size});
+        // Fill 2 rows of 2x2 RGBA8 pixels (8 bytes/row) into aligned staging buffer
+        const bpr = dst.bytesPerRow;
+        dst.buffer.backing.set([0xde, 0xad, 0xbe, 0xef, 0x11, 0x22, 0x33, 0x44], 0);
+        dst.buffer.backing.set([0xaa, 0xbb, 0xcc, 0xdd, 0x55, 0x66, 0x77, 0x88], bpr);
+      },
       finish() { return {cmdBuf: true}; },
     };
   },
@@ -348,7 +366,24 @@ assert.equal(vk.blitImage(70, 70, 0, 0, 64, 64, 0, 0, 32, 32, 1 | (0 << 8) | (1 
 vk.flushFrame();
 assert.equal(log.filter(e => e.op === 'draw' && e.vc === 3).length, 1, 'Expected mip 0 -> mip 1 blit draw');
 
-// 8. Exercise Wasm imports() cached memory views & scratch vk_draw decoder (incl. after memory.grow)
+// 8. Exercise CubeMap (6 layers) & 2D Array (4 layers) texture creation and view dimensions
+log.length = 0;
+assert.equal(vk.createImage(90, 32, 32, 37, 1 << 26), 0); // CubeMap (6 faces)
+assert.equal(vk.createImage(91, 32, 32, 37, 3 << 12), 0); // 2D Array (3 + 1 = 4 layers)
+const texEvs = log.filter(e => e.op === 'createTexture');
+assert.deepEqual(texEvs[0].size, [32, 32, 6]);
+assert.deepEqual(texEvs[1].size, [32, 32, 4]);
+const viewDims = log.filter(e => e.op === 'createView').map(e => e.dimension);
+assert.ok(viewDims.includes('cube'), 'Expected cube sampleView');
+assert.ok(viewDims.includes('2d-array'), 'Expected 2d-array sampleView');
+// A mipmapped cube map: layers and mip levels have their own bits of the image word.
+log.length = 0;
+assert.equal(vk.createImage(92, 32, 32, 37, (1 << 26) | (2 << 20)), 0);
+const cubeMip = log.find(e => e.op === 'createTexture');
+assert.deepEqual(cubeMip.size, [32, 32, 6]);
+assert.equal(cubeMip.mipLevelCount, 3);
+
+// 9. Exercise Wasm imports() cached memory views & scratch vk_draw decoder (incl. after memory.grow)
 log.length = 0;
 const wasmMem = new WebAssembly.Memory({initial: 1});
 const imp = vk.imports(() => wasmMem);
@@ -377,4 +412,54 @@ assert.equal(vbs[1].off, 32);
 assert.equal(log.filter(e => e.op === 'setPipeline').length, 1, 'Expected single setPipeline across 2 vk_draw calls');
 assert.equal(log.filter(e => e.op === 'setBindGroup').length, 1, 'Expected single setBindGroup across 2 vk_draw calls');
 
-console.log('vk: naga spv-in (incl. UNIFORM_TEXEL_BUFFER + PushConstant) + WebGPUVk graphics (Blend/Cull/Stencil + MRT + MSAA/Resolve + Mipmap Blit + Viewport/Scissor + CommandEncoder batching + BindGroup cache + cached memory views) ok');
+// 9. Exercise integer color target (R16Uint, format 74) paired with float-output FS (Zink u_blitter)
+log.length = 0;
+assert.equal(vk.createGraphicsPipeline(23, {vsShaderId: 10, fsShaderId: 11, colorFormat: 74, topology: 3, blend: true}), 0);
+const patchedMod = log.find(e => e.op === 'createShaderModule');
+assert.ok(patchedMod, 'Expected patched integer-output fragment shader module for R16Uint target');
+const intPipe = log.find(e => e.op === 'createRenderPipeline');
+assert.equal(intPipe.colorFormat, 'r16uint');
+assert.equal(intPipe.blend0, null, 'Blending must be disabled on integer color targets');
+
+
+
+// 10. Exercise GL 4.3+ WebGPU compat: 1D texture with COLOR_ATTACHMENT bit, VS/FS interface reconciliation, compute dispatch padding
+log.length = 0;
+assert.equal(vk.createImage(70, 256, 1, 109, (1 << 27) | 0x10), 0); // VK_IMAGE_TYPE_1D + COLOR_ATTACHMENT_BIT
+assert.equal(vk.beginRenderPass(70, 0), 0); // 1D image safely skipped as render pass target
+assert.equal(vk.createShaderWGSL(71, `
+struct VsOut {
+  @builtin(position) pos: vec4<f32>,
+  @location(0) col: vec4<f32>,
+  @location(1) norm: vec4<f32>,
+}
+@vertex fn main() -> VsOut { return VsOut(vec4<f32>(0.0), vec4<f32>(1.0), vec4<f32>(0.0)); }
+`), 0);
+assert.equal(vk.createShaderWGSL(72, `
+@fragment fn main(@location(0) @interpolate(flat) c: vec4<f32>, @location(1) n: vec3<f32>, @location(2) extra: vec2<f32>) -> @location(0) vec4<f32> {
+  return vec4<f32>(c.rgb + n + vec3<f32>(extra, 0.0), 1.0);
+}
+`), 0);
+const shaderCodesBefore = log.filter(e => e.op === 'createShaderModule').length;
+assert.equal(vk.createGraphicsPipeline(73, {vsShaderId: 71, fsShaderId: 72, colorFormat: 37, topology: 3}), 0);
+assert.ok(log.filter(e => e.op === 'createShaderModule').length >= shaderCodesBefore + 2, 'Expected both VS and FS patched for flat/vec4->vec3/missing-loc');
+
+// 11. Exercise copyImageToBuffer (glReadPixels / GPU picking readback with 256B row stride unpacking)
+log.length = 0;
+assert.equal(vk.createBuffer(80, 128), 0);
+let readbackWoken = false;
+assert.equal(vk.copyImageToBuffer(61, 80, 4, 8, 2, 2, 8, 16, () => { readbackWoken = true; }), 0);
+await new Promise(r => setTimeout(r, 0));
+assert.equal(readbackWoken, true, 'Expected wake callback after copyImageToBuffer readback');
+const c2b = log.find(e => e.op === 'copyTextureToBuffer');
+assert.deepEqual(c2b.origin, [4, 8, 0]);
+assert.equal(c2b.bytesPerRow, 256);
+const rbMem = new WebAssembly.Memory({initial: 1});
+const rbImp = vk.imports(() => rbMem);
+assert.equal(rbImp.vk_read_buffer(80, 16, 0, 0, 16), 0);
+assert.deepEqual(
+  Array.from(new Uint8Array(rbMem.buffer, 0, 16)),
+  [0xde, 0xad, 0xbe, 0xef, 0x11, 0x22, 0x33, 0x44, 0xaa, 0xbb, 0xcc, 0xdd, 0x55, 0x66, 0x77, 0x88],
+);
+
+console.log('vk: naga spv-in (incl. UNIFORM_TEXEL_BUFFER + PushConstant) + WebGPUVk graphics (Blend/Cull/Stencil + MRT + MSAA/Resolve + Mipmap Blit + CopyImageToBuffer + GL4.3 compat + CubeMap/2DArray + Integer color target + Viewport/Scissor + CommandEncoder batching + BindGroup cache + cached memory views) ok');

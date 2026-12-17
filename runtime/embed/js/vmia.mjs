@@ -1758,7 +1758,7 @@ export class Vmia {
 
     // Fast-path shared-memory futex directly via Atomics.wait / Atomics.notify only when OS guestWorkers are active
     if (entry.isSharedMem && entry.guestWorkers?.size > 0 && bNr === 98n) {
-      const fr = handleSharedFutex(entry.memory, b0, b1, b2, b3);
+      const fr = handleSharedFutex(entry.memory, b0, b1, b2, b3, b4, b5);
       if (fr !== null) return fr;
     }
 

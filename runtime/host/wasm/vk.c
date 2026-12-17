@@ -43,6 +43,16 @@ VK_IMPORT(vk_blit_image) int js_vk_blit_image(uint32_t src_id, uint32_t dst_id,
                                               int32_t sx0, int32_t sy0, int32_t sx1, int32_t sy1,
                                               int32_t dx0, int32_t dy0, int32_t dx1, int32_t dy1, uint32_t filter);
 VK_IMPORT(vk_resolve_image) int js_vk_resolve_image(uint32_t src_id, uint32_t dst_id, uint32_t w, uint32_t h);
+VK_IMPORT(vk_copy_image_to_buffer) int js_vk_copy_image_to_buffer(uint32_t img_id, uint32_t buf_id,
+                                                                  uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                                                                  uint32_t bpr, uint32_t dst_off);
+VK_IMPORT(vk_draw_indirect) int js_vk_draw_indirect(uint32_t pid, uint32_t ind_buf, uint32_t off_lo, uint32_t off_hi,
+                                                    uint32_t cnt, uint32_t stride,
+                                                    const uint32_t *vbufs, uint32_t nvbuf, const VkWireBinding *bindings, uint32_t nbind);
+VK_IMPORT(vk_draw_indexed_indirect) int js_vk_draw_indexed_indirect(uint32_t pid, uint32_t ind_buf, uint32_t off_lo, uint32_t off_hi,
+                                                                    uint32_t cnt, uint32_t stride, uint32_t ibuf, uint32_t itype,
+                                                                    const uint32_t *vbufs, uint32_t nvbuf, const VkWireBinding *bindings, uint32_t nbind);
+VK_IMPORT(vk_async_pending) int js_vk_async_pending(void);
 
 static void w_get_device_info(void *ctx, VkWireDeviceInfo *out) {
     (void)ctx;
@@ -183,6 +193,27 @@ static int w_resolve_image(void *ctx, uint32_t src_id, uint32_t dst_id, uint32_t
     (void)ctx;
     return js_vk_resolve_image(src_id, dst_id, w, h);
 }
+static int w_copy_image_to_buffer(void *ctx, uint32_t img_id, uint32_t buf_id, uint32_t x, uint32_t y,
+                                  uint32_t w, uint32_t h, uint32_t bpr, uint32_t dst_off) {
+    (void)ctx;
+    return js_vk_copy_image_to_buffer(img_id, buf_id, x, y, w, h, bpr, dst_off);
+}
+static int w_draw_indirect(void *ctx, uint32_t pid, uint32_t ind_buf, uint64_t ind_off,
+                           uint32_t cnt, uint32_t stride,
+                           const uint32_t *vbufs, uint32_t nvbuf, const VkWireBinding *bindings, uint32_t nbind) {
+    (void)ctx;
+    return js_vk_draw_indirect(pid, ind_buf, (uint32_t)ind_off, (uint32_t)(ind_off >> 32), cnt, stride, vbufs, nvbuf, bindings, nbind);
+}
+static int w_draw_indexed_indirect(void *ctx, uint32_t pid, uint32_t ind_buf, uint64_t ind_off,
+                                   uint32_t cnt, uint32_t stride, uint32_t ibuf, uint32_t itype,
+                                   const uint32_t *vbufs, uint32_t nvbuf, const VkWireBinding *bindings, uint32_t nbind) {
+    (void)ctx;
+    return js_vk_draw_indexed_indirect(pid, ind_buf, (uint32_t)ind_off, (uint32_t)(ind_off >> 32), cnt, stride, ibuf, itype, vbufs, nvbuf, bindings, nbind);
+}
+static int w_async_pending(void *ctx) {
+    (void)ctx;
+    return js_vk_async_pending();
+}
 
 const HostVkApi *wasm_vk_api(void) {
     static const HostVkApi api = {
@@ -214,6 +245,10 @@ const HostVkApi *wasm_vk_api(void) {
         .set_stencil_ref = w_set_stencil_ref,
         .blit_image = w_blit_image,
         .resolve_image = w_resolve_image,
+        .copy_image_to_buffer = w_copy_image_to_buffer,
+        .draw_indirect = w_draw_indirect,
+        .draw_indexed_indirect = w_draw_indexed_indirect,
+        .async_pending = w_async_pending,
     };
     return &api;
 }

@@ -103,6 +103,7 @@ void kernel_generated_node_owner(KernelFsNode node, uint32_t *uid, uint32_t *gid
 // Node operations of generated file systems, and the path inside fs that (dir, path) names.
 int kernel_generated_path(KernelFsNode dir, const char *path, char *out, size_t cap);
 int kernel_generated_describe(void *fs, KernelFsNode node, char *out, size_t cap);
+int kernel_generated_describe_file(void *fs, const GuestFdResource *file, char *out, size_t cap);
 int kernel_generated_node_of(void *fs, const GuestFdResource *file, KernelFsNode *out);
 void kernel_generated_node_release(void *fs, KernelFsNode node);
 
