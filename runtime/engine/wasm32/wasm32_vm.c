@@ -144,16 +144,12 @@ static inline Wasm32Vm *vm_root(Wasm32Vm *vm) {
 
 static inline void vm_lock(Wasm32Vm *vm) {
     Wasm32Vm *r = vm_root(vm);
-    if (r->ops.lock_vm && __atomic_load_n(&r->active_threads, __ATOMIC_ACQUIRE) > 1u) {
-        r->ops.lock_vm(r->ops.ctx);
-    }
+    if (r->ops.lock_vm) r->ops.lock_vm(r->ops.ctx);
 }
 
 static inline void vm_unlock(Wasm32Vm *vm) {
     Wasm32Vm *r = vm_root(vm);
-    if (r->ops.unlock_vm && __atomic_load_n(&r->active_threads, __ATOMIC_ACQUIRE) > 1u) {
-        r->ops.unlock_vm(r->ops.ctx);
-    }
+    if (r->ops.unlock_vm) r->ops.unlock_vm(r->ops.ctx);
 }
 
 static uint32_t align_up_u32(uint32_t val, uint32_t align_pow2) {

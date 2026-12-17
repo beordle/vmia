@@ -1437,13 +1437,13 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
                         use_imm = 1;
                         imm12 = (uint32_t)cimm;
                     } else {
-                        emit_pop(&fc, 10);
+                        emit_pop(&fc, 11);
                         emit_pop(&fc, 9);
                     }
                 }
                 vflush_all(&fc);
                 if (use_imm) a64_cmp_imm(b, is64, 9, imm12);
-                else a64_cmp_reg(b, is64, 9, 10);
+                else a64_cmp_reg(b, is64, 9, 11);
                 r.p++; // consume 0x0d or 0x04
                 if (next_op == 0x0du) {
                     uint32_t rel;
