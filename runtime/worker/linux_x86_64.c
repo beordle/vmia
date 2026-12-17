@@ -3464,6 +3464,7 @@ const DebugOptionInfo linux_worker_debug_options[] = {
 #if defined(__aarch64__)
     {"aarch64-4k", NULL, "use 4 KiB guest pages for AArch64 Linux binaries"},
     {"darwin-virtual-frame", "PATH", "write latest virtual WindowServer IOSurface frame as PPM"},
+    {"darwin-virtual-events", "SPEC", "script virtual WindowServer input events (e.g. click:X,Y;key:0x24)"},
 #endif
     {"test-hooks", NULL, "for tests: the guest may ask for a descriptor's host handle"},
     {NULL, NULL, NULL},
@@ -3857,6 +3858,8 @@ int instance_run(const RunSpec *spec) {
                 processes(), &worker.instance.wake, 1);
             if (program.darwin_macho && debug_option("darwin-virtual-frame"))
                 kernel_darwin_windowserver_set_dump_path(debug_option("darwin-virtual-frame"));
+            if (program.darwin_macho && debug_option("darwin-virtual-events"))
+                kernel_darwin_windowserver_script_events(debug_option("darwin-virtual-events"));
 #endif
         }
         posix_detach_ready();

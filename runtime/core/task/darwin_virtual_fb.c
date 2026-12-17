@@ -129,3 +129,39 @@ void kernel_darwin_windowserver_clear_events(void) {
     ws_ev_count = 0;
     ws_ev_release();
 }
+
+// Parse semicolon-separated scripted events for automated GUI testing:
+//   "click:X,Y" -> MOUSE_MOVE + MOUSE_DOWN + MOUSE_UP
+//   "key:MAC_KEYCODE" -> KEY_DOWN + KEY_UP
+void kernel_darwin_windowserver_script_events(const char *spec) {
+    if (!spec || !*spec) return;
+    const char *p = spec;
+    while (*p) {
+        while (*p == ';' || *p == ' ') ++p;
+        if (!*p) break;
+        if (strncmp(p, "click:", 6) == 0) {
+            p += 6;
+            char *end = NULL;
+            double x = strtod(p, &end);
+            double y = 0.0;
+            if (end && *end == ',') y = strtod(end + 1, &end);
+            if (end) p = end;
+            DarwinVirtualEvent m = {.kind = DARWIN_VEV_MOUSE_MOVE, .x = x, .y = y};
+            DarwinVirtualEvent d = {.kind = DARWIN_VEV_MOUSE_DOWN, .x = x, .y = y, .button = 0};
+            DarwinVirtualEvent u = {.kind = DARWIN_VEV_MOUSE_UP, .x = x, .y = y, .button = 0};
+            kernel_darwin_windowserver_push_event(&m);
+            kernel_darwin_windowserver_push_event(&d);
+            kernel_darwin_windowserver_push_event(&u);
+        } else if (strncmp(p, "key:", 4) == 0) {
+            p += 4;
+            char *end = NULL;
+            unsigned long kc = strtoul(p, &end, 0);
+            if (end) p = end;
+            DarwinVirtualEvent d = {.kind = DARWIN_VEV_KEY_DOWN, .keycode = (uint32_t)kc};
+            DarwinVirtualEvent u = {.kind = DARWIN_VEV_KEY_UP, .keycode = (uint32_t)kc};
+            kernel_darwin_windowserver_push_event(&d);
+            kernel_darwin_windowserver_push_event(&u);
+        }
+        while (*p && *p != ';') ++p;
+    }
+}

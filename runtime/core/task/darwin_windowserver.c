@@ -10,6 +10,7 @@
 #include "core/linux_errno.h"
 #include "core/task/darwin_internal.h"
 #include "core/task/darwin_surface.h"
+#include "core/task/clock.h"
 #include "core/task/task.h"
 
 #include <stdint.h>
@@ -38,7 +39,163 @@ enum {
 };
 
 static uint32_t ws_next_wid = 1000;
+static uint32_t ws_active_wid = 1000;
+static uint32_t ws_event_port = 0;
 static uint32_t ca_next_ctx_id = 0x1001;
+static int16_t ws_mouse_event_num = 1;
+
+static uint16_t ws_macos_key_to_char(uint32_t keycode, uint32_t mods) {
+    int shift = (mods & 1u) != 0;
+    switch (keycode) {
+    case 0x00: return shift ? 'A' : 'a';
+    case 0x0b: return shift ? 'B' : 'b';
+    case 0x08: return shift ? 'C' : 'c';
+    case 0x02: return shift ? 'D' : 'd';
+    case 0x0e: return shift ? 'E' : 'e';
+    case 0x03: return shift ? 'F' : 'f';
+    case 0x05: return shift ? 'G' : 'g';
+    case 0x04: return shift ? 'H' : 'h';
+    case 0x22: return shift ? 'I' : 'i';
+    case 0x26: return shift ? 'J' : 'j';
+    case 0x28: return shift ? 'K' : 'k';
+    case 0x25: return shift ? 'L' : 'l';
+    case 0x2e: return shift ? 'M' : 'm';
+    case 0x2d: return shift ? 'N' : 'n';
+    case 0x1f: return shift ? 'O' : 'o';
+    case 0x23: return shift ? 'P' : 'p';
+    case 0x0c: return shift ? 'Q' : 'q';
+    case 0x0f: return shift ? 'R' : 'r';
+    case 0x01: return shift ? 'S' : 's';
+    case 0x11: return shift ? 'T' : 't';
+    case 0x20: return shift ? 'U' : 'u';
+    case 0x09: return shift ? 'V' : 'v';
+    case 0x0d: return shift ? 'W' : 'w';
+    case 0x07: return shift ? 'X' : 'x';
+    case 0x10: return shift ? 'Y' : 'y';
+    case 0x06: return shift ? 'Z' : 'z';
+    case 0x12: return shift ? '!' : '1';
+    case 0x13: return shift ? '@' : '2';
+    case 0x14: return shift ? '#' : '3';
+    case 0x15: return shift ? '$' : '4';
+    case 0x17: return shift ? '%' : '5';
+    case 0x16: return shift ? '^' : '6';
+    case 0x1a: return shift ? '&' : '7';
+    case 0x1c: return shift ? '*' : '8';
+    case 0x19: return shift ? '(' : '9';
+    case 0x1d: return shift ? ')' : '0';
+    case 0x24: return '\r'; // Return
+    case 0x30: return '\t'; // Tab
+    case 0x31: return ' ';  // Space
+    case 0x33: return 0x7f; // Backspace/Delete
+    case 0x35: return 0x1b; // Escape
+    default: return 0;
+    }
+}
+
+static void put_be32(unsigned char *p, uint32_t v) {
+    p[0] = (unsigned char)(v >> 24);
+    p[1] = (unsigned char)(v >> 16);
+    p[2] = (unsigned char)(v >> 8);
+    p[3] = (unsigned char)(v);
+}
+
+static void put_be64(unsigned char *p, uint64_t v) {
+    put_be32(p, (uint32_t)(v >> 32));
+    put_be32(p + 4, (uint32_t)v);
+}
+
+static size_t tlv_i32(unsigned char *out, size_t off, uint8_t field, uint32_t val) {
+    out[off + 0] = 0x00;
+    out[off + 1] = 0x01;
+    out[off + 2] = 0x40; // 32-bit int
+    out[off + 3] = field;
+    put_be32(out + off + 4, val);
+    return off + 8;
+}
+
+static size_t tlv_i64(unsigned char *out, size_t off, uint8_t field, uint64_t val) {
+    out[off + 0] = 0x00;
+    out[off + 1] = 0x01;
+    out[off + 2] = 0x00; // 64-bit int
+    out[off + 3] = field;
+    put_be64(out + off + 4, val);
+    return off + 12;
+}
+
+static size_t tlv_pt(unsigned char *out, size_t off, uint8_t field, float x, float y) {
+    uint32_t bx = 0, by = 0;
+    memcpy(&bx, &x, 4);
+    memcpy(&by, &y, 4);
+    out[off + 0] = 0x00;
+    out[off + 1] = 0x02;
+    out[off + 2] = 0xc0; // 2x 32-bit float
+    out[off + 3] = field;
+    put_be32(out + off + 4, bx);
+    put_be32(out + off + 8, by);
+    return off + 12;
+}
+
+size_t darwin_windowserver_encode_sls_event(const DarwinVirtualEvent *ev, uint32_t wid, uint32_t cid,
+                                            uint64_t time_ns, unsigned char out[248]) {
+    if (!ev || !out) return 0;
+    uint32_t sls_type = 0;
+    switch (ev->kind) {
+    case DARWIN_VEV_MOUSE_MOVE: sls_type = 5; break; // kCGEventMouseMoved
+    case DARWIN_VEV_MOUSE_DOWN:
+        sls_type = ev->button == 1 ? 3u : (ev->button == 2 ? 25u : 1u);
+        break;
+    case DARWIN_VEV_MOUSE_UP:
+        sls_type = ev->button == 1 ? 4u : (ev->button == 2 ? 26u : 2u);
+        break;
+    case DARWIN_VEV_SCROLL: sls_type = 22; break; // kCGEventScrollWheel
+    case DARWIN_VEV_KEY_DOWN: sls_type = 10; break; // kCGEventKeyDown
+    case DARWIN_VEV_KEY_UP: sls_type = 11; break;   // kCGEventKeyUp
+    default: return 0;
+    }
+    uint32_t flags = 0x100u; // non-coalesced
+    if (ev->modifiers & (1u << 0)) flags |= 0x020000u; // Shift
+    if (ev->modifiers & (1u << 1)) flags |= 0x010000u; // CapsLock
+    if (ev->modifiers & (1u << 2)) flags |= 0x040000u; // Control
+    if (ev->modifiers & (1u << 3)) flags |= 0x080000u; // Option/Alt
+    if (ev->modifiers & (1u << 6)) flags |= 0x100000u; // Command/Meta
+
+    // Modern SkyLight event wire format (_SLEventRecordCreateWithBytesModern):
+    // 4-byte big-endian version (2) followed by big-endian TLV fields.
+    size_t off = 0;
+    put_be32(out + off, 2u);
+    off += 4;
+    off = tlv_i32(out, off, 0x37, sls_type);            // event type
+    off = tlv_pt(out, off, 0x38, (float)ev->x, (float)ev->y); // screen location
+    off = tlv_pt(out, off, 0x39, (float)ev->x, (float)ev->y); // window location
+    off = tlv_i64(out, off, 0x3a, time_ns);             // timestamp
+    off = tlv_i32(out, off, 0x3b, flags);               // CGEventFlags
+    off = tlv_i32(out, off, 0x33, wid);                 // window_id
+    off = tlv_i32(out, off, 0x34, cid);                 // connection_id
+
+    if (ev->kind == DARWIN_VEV_MOUSE_DOWN || ev->kind == DARWIN_VEV_MOUSE_UP || ev->kind == DARWIN_VEV_MOUSE_MOVE) {
+        uint32_t ev_num = (uint32_t)((ev->kind == DARWIN_VEV_MOUSE_DOWN) ? ws_mouse_event_num++ : ws_mouse_event_num);
+        off = tlv_i32(out, off, 0x00, ev_num);
+        if (ev->kind == DARWIN_VEV_MOUSE_DOWN || ev->kind == DARWIN_VEV_MOUSE_UP)
+            off = tlv_i32(out, off, 0x01, 1u);          // click state
+        if (ev->kind == DARWIN_VEV_MOUSE_DOWN)
+            off = tlv_i32(out, off, 0x02, 0xffu);       // pressure
+        off = tlv_i32(out, off, 0x03, ev->button);      // button number
+        off = tlv_i32(out, off, 0x5b, wid);             // window under mouse pointer
+    } else if (ev->kind == DARWIN_VEV_KEY_DOWN || ev->kind == DARWIN_VEV_KEY_UP) {
+        uint32_t ch = ws_macos_key_to_char(ev->keycode, ev->modifiers);
+        off = tlv_i32(out, off, 0x09, ev->keycode);     // keycode (kVK_*)
+        off = tlv_i32(out, off, 0x08, 0u);              // autorepeat
+        off = tlv_i32(out, off, 0x4c, 0xfcu);           // char_set
+        off = tlv_i32(out, off, 0x4d, ch);              // char_code
+        off = tlv_i32(out, off, 0x4e, ch);              // orig_char_code
+        off = tlv_i32(out, off, 0x52, ch);              // unicode_char
+    } else if (ev->kind == DARWIN_VEV_SCROLL) {
+        off = tlv_i32(out, off, 0x0b, (uint32_t)(int32_t)ev->y); // delta axis 1 (Y)
+        off = tlv_i32(out, off, 0x0c, (uint32_t)(int32_t)ev->x); // delta axis 2 (X)
+        off = tlv_i32(out, off, 0x58, 1u);                       // is_continuous
+    }
+    return off;
+}
 
 static uint32_t ws_alloc_port(DarwinAbiState *state, uint8_t kind) {
     uint32_t name = darwin_receive_port(state, 0, 0, 0);
@@ -224,6 +381,12 @@ int darwin_windowserver_rpc(KernelTask *task, uint64_t send_address,
         msg_size = 40;
     } else if (id == WS_MIG_NEW_CONNECTION) {
         // SLSNewConnection (32000 -> 32100, 64 bytes): 1 conn port + 1 shmem port + NDR + cid.
+        // Record the client's event receive port from request descriptor 0 (offset 28).
+        if (sent >= 40) {
+            uint32_t client_ev_port = 0;
+            if (!guest_copy_in(memory, send_address + 28, &client_ev_port, sizeof(client_ev_port)) && client_ev_port)
+                ws_event_port = client_ev_port;
+        }
         uint32_t p0 = ws_alloc_port(state, DARWIN_PORT_WINDOWSERVER);
         uint32_t p1 = ws_alloc_shmem_port(task, 262144);
         if (!p0 || !p1) return DARWIN_KERN_NO_SPACE;
@@ -250,6 +413,7 @@ int darwin_windowserver_rpc(KernelTask *task, uint64_t send_address,
         uint32_t win_port = ws_alloc_shmem_port(task, 65536);
         if (!win_port) return DARWIN_KERN_NO_SPACE;
         uint32_t wid = ws_next_wid++;
+        ws_active_wid = wid;
         DarwinMachHeader hdr = {
             .bits = 0x80000000u | (18u << 8),
             .size = 68,
@@ -364,8 +528,61 @@ int darwin_windowserver_rpc(KernelTask *task, uint64_t send_address,
         put_ndr(reply + 44);
         memcpy(reply + 52, &ool_size, sizeof(ool_size));
         msg_size = 56;
+    } else if (id == 0x75a5) {
+        // GetPortStreamOutofline (30117 -> 30217, 56 bytes): drain pending DarwinVirtualEvents
+        // as SkyLight CGSDatagramReadStream records ([uint32 kind=0, uint32 len, modern TLV bytes]).
+        enum { MAX_BATCH = 32, MAX_REC = 248, MAX_DGRAM = 8 + MAX_REC };
+        unsigned char batch[MAX_BATCH * MAX_DGRAM];
+        uint32_t total = 0;
+        uint64_t now_ns = (uint64_t)kernel_clock_monotonic_ns();
+        DarwinVirtualEvent ev;
+        while (total + MAX_DGRAM <= sizeof(batch) && kernel_darwin_windowserver_pop_event(&ev)) {
+            unsigned char rec[MAX_REC];
+            size_t rlen = darwin_windowserver_encode_sls_event(&ev, ws_active_wid, WS_VIRTUAL_CID, now_ns, rec);
+            if (!rlen || rlen > MAX_REC) continue;
+            uint32_t kind = 0;
+            uint32_t len = (uint32_t)rlen;
+            memcpy(batch + total + 0, &kind, 4);
+            memcpy(batch + total + 4, &len, 4);
+            memcpy(batch + total + 8, rec, rlen);
+            total += 8u + len;
+        }
+        uint64_t ool_addr = 0;
+        if (total > 0) {
+            uint64_t alloc_len = (total + memory->page_size - 1) & ~(memory->page_size - 1);
+            GuestSyscall map = {
+                .number = 222,
+                .args = {0, alloc_len, 3, 0x22 /* MAP_PRIVATE | MAP_ANONYMOUS */, UINT64_MAX, 0},
+            };
+            int64_t base = kernel_darwin_linux_syscall(task, &map).value;
+            if (base > 0 && !guest_copy_out(memory, (uint64_t)base, batch, total)) {
+                ool_addr = (uint64_t)base;
+            } else {
+                total = 0;
+            }
+        }
+        DarwinMachHeader hdr = {
+            .bits = 0x80000000u | (18u << 8),
+            .size = 56,
+            .local_port = local,
+            .id = (int32_t)(id + 100),
+        };
+        uint32_t desc_count = 1;
+        DarwinMachOolDescriptor ool = {
+            .address = ool_addr,
+            .deallocate = total ? 1u : 0u,
+            .copy = 1,
+            .type = 1,
+            .size = total,
+        };
+        memcpy(reply, &hdr, sizeof(hdr));
+        memcpy(reply + 24, &desc_count, sizeof(desc_count));
+        memcpy(reply + 28, &ool, sizeof(ool));
+        put_ndr(reply + 44);
+        memcpy(reply + 52, &total, sizeof(total));
+        msg_size = 56;
     } else if (id == 0x76f8 || id == 0x7d36 || id == 0x7158 || id == 0x75e6 ||
-               id == 0x7675 || id == 0x75a5 || id == 0x7758) {
+               id == 0x7675 || id == 0x7758) {
         // Complex replies returning an empty OOL buffer (56 bytes, or 64 bytes for 30552).
         msg_size = (id == 0x7758) ? 64u : 56u;
         DarwinMachHeader hdr = {
@@ -620,4 +837,30 @@ int darwin_carenderserver_notify(KernelTask *task, uint64_t send_address,
         }
     }
     return DARWIN_KERN_SUCCESS;
+}
+
+int darwin_windowserver_has_event_port(void) {
+    return ws_event_port != 0;
+}
+
+void darwin_windowserver_poll_events(KernelTask *task, const DarwinHost *darwin) {
+    if (!task || !task->process || !ws_event_port) return;
+    if (kernel_darwin_windowserver_event_count() == 0) return;
+    DarwinAbiState *state = &task->process->darwin;
+    DarwinPort *ep = darwin_port(state, ws_event_port);
+    if (!ep || ep->kind != DARWIN_PORT_RECEIVE) return;
+    // Only inject a wakeup notification when the client's event port is idle;
+    // once SkyLight wakes up, CGSSnarfAndDispatchDatagrams drains all pending events via 0x75a5.
+    if (ep->message_count > 0) return;
+    DarwinMachPacket *pkt = calloc(1, sizeof(DarwinMachPacket));
+    if (!pkt) return;
+    pkt->header = (DarwinMachHeader){
+        .bits = MACH_PORT_SEND_DISP,
+        .size = sizeof(DarwinMachHeader),
+        .remote_port = ws_event_port,
+        .local_port = 0,
+        .voucher = 0,
+        .id = 0x7100,
+    };
+    darwin_mach_enqueue(task, darwin, ep, pkt);
 }

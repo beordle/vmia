@@ -1961,6 +1961,7 @@ void kernel_darwin_poll_mach(KernelTask *task, const DarwinHost *darwin) {
     }
     if (state->hid_queues[0].queue_addr || state->hid_queues[1].queue_addr)
         darwin_hid_poll(task, darwin);
+    darwin_windowserver_poll_events(task, darwin);
     uint64_t pseq = kernel_channels_pid_activity_seq(state->channels, task->process->pid) + 1;
     uint64_t nseq = state->notify_watch_count ? (kernel_channels_notify_seq(state->channels) + 1) : 0;
     if (!state->mach_poll_dirty && !state->mach_refill && pseq == state->last_mach_poll_seq && nseq == state->last_mach_notify_seq) return;
@@ -3111,6 +3112,10 @@ int darwin_mach_receive_wait(KernelTask *task, const DarwinHost *darwin,
         recv_blocker->wake_ctx = NULL;
         kernel_blocker_reset(recv_blocker);
         int64_t sleep_at = wake_at;
+        if (darwin_windowserver_has_event_port()) {
+            int64_t vws_poll = kernel_clock_monotonic_ns() + 16000000LL;
+            if (sleep_at < 0 || sleep_at > vws_poll) sleep_at = vws_poll;
+        }
         if (atomic_load_explicit(&task->process->freezing, memory_order_acquire) ||
             __atomic_load_n(&task->exiting, __ATOMIC_ACQUIRE)) {
             result = -LINUX_ERESTARTNOINTR;
