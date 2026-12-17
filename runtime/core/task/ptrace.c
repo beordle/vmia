@@ -184,9 +184,10 @@ static int64_t answer(Stop *stop, const KernelRemoteRequest *request, unsigned c
     }
     case ASK_SET_REGS: return set_regs(stop, request->address, data, (size_t)request->size);
     case ASK_GET_DEBUGREG: {
+        const GuestAbi *abi = task->process->abi;
         uint64_t index = request->address;
-        if (index >= 8) return -LINUX_EIO;
-        uint64_t val = (index == 4 || index == 5) ? 0 : task->trace_stop.debugreg[index];
+        if (!abi->ptrace_debugreg_get || index >= 8) return -LINUX_EIO;
+        uint64_t val = abi->ptrace_debugreg_get(task->trace_stop.debugreg, (unsigned)index);
         memcpy(data, &val, sizeof(val));
         *size = sizeof(val);
         return 0;
@@ -196,7 +197,8 @@ static int64_t answer(Stop *stop, const KernelRemoteRequest *request, unsigned c
         if (!abi->ptrace_debugreg_set || request->address >= 8) return -LINUX_EIO;
         uint64_t val;
         memcpy(&val, data, sizeof(val));
-        return abi->ptrace_debugreg_set(task->trace_stop.debugreg, (unsigned)request->address, val);
+        return abi->ptrace_debugreg_set(task->trace_stop.debugreg, task->trace_stop.debugreg_slot,
+                                        (unsigned)request->address, val);
     }
     case ASK_GET_MASK:
         mask = atomic_load_explicit(&task->signal_mask, memory_order_relaxed);
@@ -541,13 +543,15 @@ int kernel_ptrace_after_call(KernelTask *task, GuestContext *regs) {
     int32_t carried;
     int32_t event = take_event(task, table, trace, &message, &carried);
     if (after(task, table, trace, event, message, carried)) return 1;
-    // Single-stepping across a syscall stops with SIGTRAP (TRAP_TRACE) right after it returns.
+    // Single-stepping across a system call stops with SIGTRAP right after it returns, before the next
+    // instruction runs: Linux's syscall_exit_work reports the step itself (x86's
+    // user_single_step_report), with TRAP_BRKPT, not the TRAP_TRACE of a #DB.
     if (stop->forced_tf) {
         const GuestAbi *abi = task->process->abi;
         if (abi && abi->ptrace_single_step) abi->ptrace_single_step(regs, 0);
         stop->forced_tf = 0;
         const LinuxSignalfdSiginfo trap_info = {
-            .ssi_signo = LINUX_SIGTRAP, .ssi_code = 2, // TRAP_TRACE
+            .ssi_signo = LINUX_SIGTRAP, .ssi_code = 1, // TRAP_BRKPT
             .ssi_addr = abi ? abi->program_counter(regs) : 0,
         };
         if (kernel_ptrace_stop_signal(task, (int64_t)call, &trap_info)) {
@@ -810,13 +814,15 @@ static int write_regs(KernelTask *task, int32_t target, uint64_t set, uint64_t i
     int error = ask(task, target, ASK_GET_REGS, set, NULL, 0, &regs);
     if (error) return error;
     if (size > regs.size) size = regs.size;
+    // NT_X86_XSTATE takes only the whole XSAVE area (Linux's xstateregs_set: -EFAULT otherwise).
+    if (set == LINUX_NT_X86_XSTATE && size < regs.size) return -LINUX_EFAULT;
     if (guest_copy_in(task->process->memory, in, regs.data, (size_t)size)) return -LINUX_EFAULT;
     return ask(task, target, ASK_SET_REGS, set, regs.data, regs.size, NULL);
 }
 
 // PTRACE_PEEKUSER and POKEUSER: a word of x86-64's struct user (GuestAbi.ptrace_user_bytes), as
-// Linux's arch_ptrace: the registers, the debug registers (none here: they read 0, and only 0 may
-// be written), and the rest, which reads 0 and cannot be written.
+// Linux's arch_ptrace: the registers, the debug registers (kept by the stopped thread, checked as
+// Linux checks them: GuestAbi.ptrace_debugreg_set), and the rest, which reads 0 and cannot be written.
 static int user_word(KernelTask *task, int32_t target, uint64_t offset, uint64_t *word, int write) {
     const GuestAbi *abi = task->process->abi;
     if (!abi->ptrace_user_bytes || (offset & 7) || offset >= abi->ptrace_user_bytes) return -LINUX_EIO;

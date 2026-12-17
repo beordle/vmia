@@ -555,6 +555,7 @@ const GuestAbi guest_abi_x86_64 = {
     .ptrace_xstate_get = xstate_regset_get,
     .ptrace_xstate_set = xstate_regset_set,
     .ptrace_single_step = guest_x86_ptrace_single_step,
+    .ptrace_debugreg_get = guest_x86_ptrace_debugreg_get,
     .ptrace_debugreg_set = guest_x86_ptrace_debugreg_set,
     .syscall_entry_view = syscall_entry_view,
     .syscall_rerun = syscall_rerun,

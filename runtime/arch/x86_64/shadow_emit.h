@@ -179,6 +179,9 @@ typedef struct X86ThreadState {
     // and the engine runs the guest's instructions one at a time while it is set, with a SIGTRAP
     // after each (step_pending: one ran since TF was set at its start).
     uint32_t guest_tf, step_pending;
+    // The block identity of the instruction step_pending was set for: a safe point that finds the
+    // thread still there was taken before it ran (x86_64_shadow_safe_point).
+    uint64_t step_from;
     // The guest's AC (RFLAGS bit 18), which saved_rflags never has either: a host CPU with AC set
     // checks the alignment of the engine's own accesses too, and Windows ends the process on the
     // first before any handler runs. The engine keeps it for PUSHF, IRET and signal frames to read

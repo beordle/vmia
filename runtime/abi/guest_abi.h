@@ -110,8 +110,12 @@ typedef struct GuestAbi {
     // PTRACE_SINGLESTEP: with `enable` 1 sets the trap flag and returns whether it was already set;
     // with `enable` 0 clears it. NULL when the architecture does not support single-stepping (-EIO).
     int (*ptrace_single_step)(GuestContext *regs, int enable);
-    // PTRACE_POKEUSER on u_debugreg[index] (0..7): validates and updates `debugreg[index]`, or -EIO.
-    int (*ptrace_debugreg_set)(uint64_t debugreg[8], unsigned index, uint64_t value);
+    // PTRACE_PEEKUSER and POKEUSER of u_debugreg[index] (0..7), as Linux's ptrace_get_debugreg and
+    // ptrace_set_debugreg: `debugreg` is what the thread holds (zeroed at first), `slot[i]` the
+    // breakpoint Linux would hold for DRi (0: none). Set returns 0, -EIO (DR4, DR5) or -EINVAL (an
+    // address or a DR7 that Linux's hw_breakpoint refuses), and changes nothing when it fails.
+    uint64_t (*ptrace_debugreg_get)(const uint64_t debugreg[8], unsigned index);
+    int (*ptrace_debugreg_set)(uint64_t debugreg[8], uint8_t slot[4], unsigned index, uint64_t value);
     // ptrace's system call stops (core/task/ptrace.h). A call stopped before it runs shows its tracer
     // what Linux's shows there (syscall_entry_view: x86-64's rax is -ENOSYS, AArch64's registers are
     // as the call found them), and then runs again from its instruction as system call `number`,

@@ -582,6 +582,49 @@ __attribute__((noinline)) static long step_target(void) {
     return ret;
 }
 
+extern char stop_after_kill[], stop_nop1[];
+
+// The child stops itself with its own `syscall` (kill(getpid(), SIGSTOP)), followed by two nops.
+__attribute__((noinline)) static void stop_in_call(long self) {
+    __asm__ volatile(
+        ".globl stop_after_kill, stop_nop1\n"
+        "mov $62, %%eax\n" // SYS_kill
+        "syscall\n"
+        "stop_after_kill:\n"
+        "nop\n"
+        "stop_nop1:\n"
+        "nop\n"
+        :
+        : "D"(self), "S"((long)SIGSTOP)
+        : "rax", "rcx", "r11", "memory");
+}
+
+// PTRACE_SINGLESTEP from a signal-delivery stop made as a system call returned: the first step runs
+// the one instruction after the call (no trap before it runs), with TRAP_TRACE.
+static void check_step_from_call(void) {
+    pid_t pid = fork();
+    if (pid == 0) {
+        if (ptrace(PTRACE_TRACEME, 0, 0, 0) != 0) _exit(2);
+        stop_in_call(getpid());
+        _exit(0);
+    }
+    int status = 0;
+    struct user_regs_struct regs = {0};
+    siginfo_t si = {0};
+    int stopped = waitpid(pid, &status, 0) == pid && WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP &&
+                  ptrace(PTRACE_GETREGS, pid, 0, &regs) == 0 && regs.rip == (uint64_t)(uintptr_t)stop_after_kill;
+    int stepped = stopped && ptrace(PTRACE_SINGLESTEP, pid, 0, 0) == 0 && waitpid(pid, &status, 0) == pid &&
+                  WIFSTOPPED(status) && WSTOPSIG(status) == SIGTRAP && ptrace(PTRACE_GETSIGINFO, pid, 0, &si) == 0 &&
+                  si.si_code == TRAP_TRACE && ptrace(PTRACE_GETREGS, pid, 0, &regs) == 0 &&
+                  regs.rip == (uint64_t)(uintptr_t)stop_nop1;
+    char detail[96];
+    snprintf(detail, sizeof(detail), "stopped %d, step stopped at %+ld from the call (code %d)", stopped,
+             (long)(regs.rip - (uint64_t)(uintptr_t)stop_after_kill), si.si_code);
+    report("singlestep-from-call", stepped, detail);
+    if (ptrace(PTRACE_CONT, pid, 0, 0) != 0) kill(pid, SIGKILL);
+    report("singlestep-from-call-exit", exited_with(pid, 0), "child exited after the step");
+}
+
 static void check_step_xstate_debugreg(void) {
     pid_t pid = fork();
     if (pid == 0) {
@@ -598,21 +641,30 @@ static void check_step_xstate_debugreg(void) {
         return;
     }
 
-    // 1. NT_X86_XSTATE (0x202) GETREGSET / SETREGSET + header validation (LTP ptrace07).
-    enum { TEST_NT_X86_XSTATE = 0x202 };
-    unsigned char xbuf[4096];
+    // 1. NT_X86_XSTATE (0x202) GETREGSET / SETREGSET + header validation (LTP ptrace07). The regset is
+    // the whole uncompacted XSAVE area of every user feature the kernel enables, which with AMX is
+    // over 11 KiB: GETREGSET says how big, and SETREGSET takes exactly that much (xstateregs_set:
+    // EFAULT for less), then refuses a header XRSTOR would fault on with EINVAL.
+    enum { TEST_NT_X86_XSTATE = 0x202, XSTATE_ROOM = 65536 };
+    static unsigned char xbuf[XSTATE_ROOM], bad[XSTATE_ROOM], mod[XSTATE_ROOM], check[XSTATE_ROOM];
     memset(xbuf, 0, sizeof(xbuf));
     struct iovec iov = {.iov_base = xbuf, .iov_len = sizeof(xbuf)};
     errno = 0;
     int got_xstate = ptrace(PTRACE_GETREGSET, pid, (void *)(uintptr_t)TEST_NT_X86_XSTATE, &iov) == 0;
-    report("xstate-get", got_xstate && iov.iov_len >= 576, "GETREGSET(NT_X86_XSTATE)");
-    if (got_xstate && iov.iov_len >= 576) {
+    report("xstate-get", got_xstate && iov.iov_len >= 576 && iov.iov_len < sizeof(xbuf),
+           "GETREGSET(NT_X86_XSTATE) gives the whole XSAVE area");
+    if (got_xstate && iov.iov_len >= 576 && iov.iov_len < sizeof(xbuf)) {
         size_t xlen = iov.iov_len;
-        unsigned char bad[4096];
         memcpy(bad, xbuf, xlen);
+        struct iovec biov = {.iov_base = bad, .iov_len = xlen - 64};
+        errno = 0;
+        int short_refused = ptrace(PTRACE_SETREGSET, pid, (void *)(uintptr_t)TEST_NT_X86_XSTATE, &biov) == -1 &&
+                            errno == EFAULT;
+        report("xstate-set-short", short_refused, "SETREGSET(NT_X86_XSTATE) of less than the whole area is EFAULT");
+
         uint64_t one = 1;
         memcpy(bad + 520, &one, sizeof(one)); // non-zero xcomp_bv
-        struct iovec biov = {.iov_base = bad, .iov_len = xlen};
+        biov.iov_len = xlen;
         errno = 0;
         int bad_xcomp = ptrace(PTRACE_SETREGSET, pid, (void *)(uintptr_t)TEST_NT_X86_XSTATE, &biov) == -1 &&
                         errno == EINVAL;
@@ -625,10 +677,9 @@ static void check_step_xstate_debugreg(void) {
         int bad_feat = ptrace(PTRACE_SETREGSET, pid, (void *)(uintptr_t)TEST_NT_X86_XSTATE, &biov) == -1 &&
                        errno == EINVAL;
         report("xstate-set-bad-header", bad_xcomp && bad_feat,
-               "SETREGSET(NT_X86_XSTATE) must reject non-zero xcomp_bv and unsupported xstate_bv");
+               "SETREGSET(NT_X86_XSTATE) must reject non-zero xcomp_bv and unsupported xstate_bv with EINVAL");
 
         // Round-trip an XMM0 byte through XSTATE.
-        unsigned char mod[4096], check[4096];
         memcpy(mod, xbuf, xlen);
         uint64_t bv = 0;
         memcpy(&bv, mod + 512, sizeof(bv));
@@ -647,8 +698,11 @@ static void check_step_xstate_debugreg(void) {
         report("xstate-set-roundtrip", reget_ok, "SETREGSET/GETREGSET(NT_X86_XSTATE) round-trip");
     }
 
-    // 2. Debug registers DR0..DR7 via PEEKUSER / POKEUSER (LTP ptrace08 validation).
-    const unsigned long dr0_off = 848;
+    // 2. Debug registers DR0..DR7 via PEEKUSER / POKEUSER (LTP ptrace08). There are no DR4 and DR5
+    // (EIO). An address or a DR7 that would make a breakpoint hw_breakpoint refuses (in the kernel's
+    // half, an I/O breakpoint) is EINVAL and changes nothing. DR7's reserved bits, GD among them,
+    // are not acted on but read back as written.
+    const unsigned long dr0_off = 848, dr7_off = dr0_off + 7 * 8;
     unsigned long valid_addr = (unsigned long)(uintptr_t)step_nop0;
     int dr0_set = ptrace(PTRACE_POKEUSER, pid, (void *)dr0_off, (void *)valid_addr) == 0;
     errno = 0;
@@ -656,20 +710,26 @@ static void check_step_xstate_debugreg(void) {
     int dr0_ok = dr0_set && errno == 0 && dr0_got == valid_addr;
 
     errno = 0;
-    int dr0_kern = ptrace(PTRACE_POKEUSER, pid, (void *)dr0_off, (void *)0xffffffff80000000UL) == -1 && errno == EIO;
+    int dr0_kern = ptrace(PTRACE_POKEUSER, pid, (void *)dr0_off, (void *)0xffffffff80000000UL) == -1 && errno == EINVAL;
+    errno = 0;
+    int dr0_kept = (unsigned long)ptrace(PTRACE_PEEKUSER, pid, (void *)dr0_off, 0) == valid_addr && errno == 0;
     errno = 0;
     int dr4_bad = ptrace(PTRACE_POKEUSER, pid, (void *)(dr0_off + 4 * 8), (void *)0x1000UL) == -1 && errno == EIO;
     errno = 0;
-    int dr7_gd = ptrace(PTRACE_POKEUSER, pid, (void *)(dr0_off + 7 * 8), (void *)(1UL << 13)) == -1 && errno == EIO;
+    int dr7_gd = ptrace(PTRACE_POKEUSER, pid, (void *)dr7_off, (void *)(1UL << 13)) == 0;
     errno = 0;
-    int dr7_io = ptrace(PTRACE_POKEUSER, pid, (void *)(dr0_off + 7 * 8), (void *)((2UL << 16) | 1UL)) == -1 &&
-                 errno == EIO;
+    int dr7_gd_read = (unsigned long)ptrace(PTRACE_PEEKUSER, pid, (void *)dr7_off, 0) == (1UL << 13) && errno == 0;
+    errno = 0;
+    int dr7_io = ptrace(PTRACE_POKEUSER, pid, (void *)dr7_off, (void *)((2UL << 16) | 1UL)) == -1 && errno == EINVAL;
+    errno = 0;
+    int dr7_kept = (unsigned long)ptrace(PTRACE_PEEKUSER, pid, (void *)dr7_off, 0) == (1UL << 13) && errno == 0;
     // Clear DR0 back to 0 so the child runs cleanly.
-    ptrace(PTRACE_POKEUSER, pid, (void *)(dr0_off + 7 * 8), (void *)0UL);
+    ptrace(PTRACE_POKEUSER, pid, (void *)dr7_off, (void *)0UL);
     ptrace(PTRACE_POKEUSER, pid, (void *)dr0_off, (void *)0UL);
     report("debugreg-rw", dr0_ok, "POKEUSER/PEEKUSER DR0");
-    report("debugreg-validate", dr0_kern && dr4_bad && dr7_gd && dr7_io,
-           "POKEUSER rejects kernel DR0, DR4, DR7.GD, and DR7 I/O breakpoint");
+    report("debugreg-validate", dr0_kern && dr0_kept && dr4_bad && dr7_io && dr7_kept,
+           "POKEUSER: kernel DR0 and a DR7 I/O breakpoint EINVAL and unchanged, DR4 EIO");
+    report("debugreg-dr7-reserved", dr7_gd && dr7_gd_read, "POKEUSER DR7.GD is accepted and reads back");
 
     // 3. PTRACE_SINGLESTEP: place a software breakpoint at step_nop0, hit it, restore, then step
     // across step_nop0 -> step_nop1 -> step_nop2 -> mov -> syscall -> step_after_sys.
@@ -712,11 +772,13 @@ static void check_step_xstate_debugreg(void) {
                  ptrace(PTRACE_GETREGS, pid, 0, &regs) == 0 && regs.rip == (uint64_t)(uintptr_t)step_sys;
     }
     if (sys_ok) {
-        // Step over `syscall` onto `step_after_sys`.
+        // Step over `syscall` onto `step_after_sys`: the kernel reports the step as the call returns
+        // (syscall_exit_work, x86's user_single_step_report), so with TRAP_BRKPT, not a #DB's TRAP_TRACE.
         siginfo_t si = {0};
         sys_ok = ptrace(PTRACE_SINGLESTEP, pid, 0, 0) == 0 && waitpid(pid, &status, 0) == pid &&
                  WIFSTOPPED(status) && WSTOPSIG(status) == SIGTRAP &&
-                 ptrace(PTRACE_GETSIGINFO, pid, 0, &si) == 0 && si.si_code == TRAP_TRACE &&
+                 ptrace(PTRACE_GETSIGINFO, pid, 0, &si) == 0 && si.si_code == TRAP_BRKPT &&
+                 (uintptr_t)si.si_addr == (uintptr_t)step_after_sys &&
                  ptrace(PTRACE_GETREGS, pid, 0, &regs) == 0 && regs.rip == (uint64_t)(uintptr_t)step_after_sys &&
                  (pid_t)regs.rax == pid && !(regs.eflags & 0x100);
     }
@@ -743,6 +805,7 @@ int main(int argc, char **argv) {
     check_registers();
 #if defined(__x86_64__)
     check_step_xstate_debugreg();
+    check_step_from_call();
 #endif
     check_remote_memory();
     check_proc_mem(argv[0][0] == '/' ? argv[0] : "/proc/self/exe");
