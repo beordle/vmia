@@ -978,6 +978,20 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
                 vflush_all(&fc);
                 creg = 9;
             }
+            if (rel < fc.ctrl_len) {
+                CtrlFrame *t = &fc.ctrl[fc.ctrl_len - 1 - rel];
+                if (t->kind == CTRL_LOOP && t->param_arity == 0 && fc.depth == t->base_depth) {
+                    A64Fixup fx = a64_cbnz_placeholder(b, 0, creg);
+                    a64_patch_fixup(b, fx, t->start_pos);
+                    break;
+                }
+                if (t->kind != CTRL_LOOP && t->kind != CTRL_FUNC &&
+                    t->result_arity == 0 && fc.depth == t->base_depth) {
+                    fx_push(&t->end_fxs, &t->end_len, &t->end_cap,
+                            a64_cbnz_placeholder(b, 0, creg), &fc.err);
+                    break;
+                }
+            }
             A64Fixup skip = a64_cbz_placeholder(b, 0, creg);
             emit_branch_to(&fc, rel);
             a64_patch_fixup(b, skip, a64_pos(b));
@@ -1207,29 +1221,39 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
                 if (op == 0x20) {
                     vpush_local(&fc, idx);
                 } else {
-                    emit_pop(&fc, 9);
-                    vdetach_local(&fc, idx);
-                    a64_mov_reg(b, 1, lreg, 9);
+                    int aliased = 0;
+                    for (uint32_t k = 0; k + 1 < fc.vlen; ++k) {
+                        if (fc.vstk[k].kind == VS_LOCAL && fc.vstk[k].reg == idx) { aliased = 1; break; }
+                    }
+                    if (aliased) {
+                        unsigned rv = vpop_any(&fc, 9);
+                        vdetach_local(&fc, idx);
+                        if (rv != lreg) a64_mov_reg(b, 1, lreg, rv);
+                    } else {
+                        unsigned rv = vpop_any(&fc, lreg);
+                        if (rv != lreg) a64_mov_reg(b, 1, lreg, rv);
+                    }
                     if (op == 0x22) vpush_local(&fc, idx);
                 }
                 break;
             }
             uint64_t off = (uint64_t)local_slots[idx] * 8u;
             if (op == 0x20) {
-                if (off <= 0xfffu * 8u) a64_ldr_uimm(b, 3, 9, R_LOC, (uint32_t)off);
+                unsigned rd = valloc_reg(&fc);
+                if (off <= 0xfffu * 8u) a64_ldr_uimm(b, 3, rd, R_LOC, (uint32_t)off);
                 else {
                     a64_mov_imm64(b, 16, off);
-                    a64_ldr_reg(b, 3, 9, R_LOC, 16);
+                    a64_ldr_reg(b, 3, rd, R_LOC, 16);
                 }
-                emit_push(&fc, 9);
+                vpush_reg(&fc, rd);
             } else {
-                emit_pop(&fc, 9);
-                if (off <= 0xfffu * 8u) a64_str_uimm(b, 3, 9, R_LOC, (uint32_t)off);
+                unsigned rv = vpop_any(&fc, 9);
+                if (off <= 0xfffu * 8u) a64_str_uimm(b, 3, rv, R_LOC, (uint32_t)off);
                 else {
                     a64_mov_imm64(b, 16, off);
-                    a64_str_reg(b, 3, 9, R_LOC, 16);
+                    a64_str_reg(b, 3, rv, R_LOC, 16);
                 }
-                if (op == 0x22) emit_push(&fc, 9);
+                if (op == 0x22) emit_push(&fc, rv);
             }
             break;
         }
@@ -1422,28 +1446,33 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
             }
             uint8_t next_op = (r.p < r.end) ? *r.p : 0;
             if (next_op == 0x0du || next_op == 0x04u) {
-                // Fused CMP + br_if / if: pop operands into x9/x10, flush vstk, then CMP + B.cc
+                // Fused CMP + br_if / if: avoid redundant movs when vstk will be empty after pop!
                 int use_imm = 0;
                 uint32_t imm12 = 0;
+                unsigned ra = 9, rb = 11;
                 if (is_eqz) {
-                    emit_pop(&fc, 9);
+                    ra = vpop_any(&fc, 9);
                     use_imm = 1;
                     imm12 = 0;
                 } else {
                     uint64_t cimm = 0;
                     if (vpeek_const(&fc, &cimm) && (is64 ? cimm <= 0xfffu : (uint32_t)cimm <= 0xfffu)) {
                         vdrop_top(&fc);
-                        emit_pop(&fc, 9);
+                        ra = vpop_any(&fc, 9);
                         use_imm = 1;
                         imm12 = (uint32_t)cimm;
                     } else {
-                        emit_pop(&fc, 11);
-                        emit_pop(&fc, 9);
+                        rb = vpop_any(&fc, 11);
+                        ra = vpop_any(&fc, 9);
                     }
                 }
-                vflush_all(&fc);
-                if (use_imm) a64_cmp_imm(b, is64, 9, imm12);
-                else a64_cmp_reg(b, is64, 9, 11);
+                if (fc.vlen > 0) {
+                    if (ra != 9) { a64_mov_reg(b, 1, 9, ra); ra = 9; }
+                    if (!use_imm && rb != 11) { a64_mov_reg(b, 1, 11, rb); rb = 11; }
+                    vflush_all(&fc);
+                }
+                if (use_imm) a64_cmp_imm(b, is64, ra, imm12);
+                else a64_cmp_reg(b, is64, ra, rb);
                 r.p++; // consume 0x0d or 0x04
                 if (next_op == 0x0du) {
                     uint32_t rel;
@@ -1542,15 +1571,26 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
             int is64 = (op >= 0x7c);
             uint8_t base = is64 ? (uint8_t)(op - 0x7c + 0x6a) : op;
             uint64_t cimm = 0;
-            if ((base == 0x6a || base == 0x6b) && vpeek_const(&fc, &cimm) &&
-                (is64 ? cimm <= 0xfffu : (uint32_t)cimm <= 0xfffu)) {
-                vdrop_top(&fc);
-                unsigned ra = vpop_any(&fc, 9);
-                unsigned rd = valloc_reg(&fc);
-                if (base == 0x6a) a64_add_imm(b, is64, rd, ra, (uint32_t)cimm, 0);
-                else a64_sub_imm(b, is64, rd, ra, (uint32_t)cimm, 0);
-                vpush_reg(&fc, rd);
-                break;
+            if ((base == 0x6a || base == 0x6b) && vpeek_const(&fc, &cimm)) {
+                uint64_t uv = is64 ? cimm : (uint64_t)(uint32_t)cimm;
+                uint64_t neg_uv = is64 ? (0u - uv) : (uint64_t)(uint32_t)(0u - (uint32_t)uv);
+                int flip = 0;
+                uint32_t imm12 = 0, shift12 = 0;
+                int matched = 0;
+                if (uv <= 0xfffu) { imm12 = (uint32_t)uv; matched = 1; }
+                else if ((uv & 0xfffu) == 0 && (uv >> 12) <= 0xfffu) { imm12 = (uint32_t)(uv >> 12); shift12 = 1; matched = 1; }
+                else if (neg_uv <= 0xfffu) { imm12 = (uint32_t)neg_uv; flip = 1; matched = 1; }
+                else if ((neg_uv & 0xfffu) == 0 && (neg_uv >> 12) <= 0xfffu) { imm12 = (uint32_t)(neg_uv >> 12); shift12 = 1; flip = 1; matched = 1; }
+                if (matched) {
+                    vdrop_top(&fc);
+                    unsigned ra = vpop_any(&fc, 9);
+                    unsigned rd = valloc_reg(&fc);
+                    int do_add = (base == 0x6a) ^ flip;
+                    if (do_add) a64_add_imm(b, is64, rd, ra, imm12, shift12);
+                    else a64_sub_imm(b, is64, rd, ra, imm12, shift12);
+                    vpush_reg(&fc, rd);
+                    break;
+                }
             }
             if ((base == 0x74 || base == 0x75 || base == 0x76) && vpeek_const(&fc, &cimm)) {
                 vdrop_top(&fc);
