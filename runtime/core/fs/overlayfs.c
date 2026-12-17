@@ -1737,10 +1737,32 @@ static int rename_entries(KernelOverlayFs *fs, Where *source, Found *moved, Wher
     return hide_below(fs, source, moved);
 }
 
+enum { WHERE_PAIR_SPARES = 4 };
+static _Atomic(Where *) where_pair_spares[WHERE_PAIR_SPARES];
+
+static Where *where_pair_take(void) {
+    for (unsigned i = 0; i < WHERE_PAIR_SPARES; ++i) {
+        if (!atomic_load_explicit(&where_pair_spares[i], memory_order_relaxed)) continue;
+        Where *pair = atomic_exchange_explicit(&where_pair_spares[i], NULL, memory_order_acquire);
+        if (pair) return pair;
+    }
+    return malloc(2 * sizeof(Where));
+}
+
+static void where_pair_give(Where *pair) {
+    for (unsigned i = 0; i < WHERE_PAIR_SPARES; ++i) {
+        Where *empty = NULL;
+        if (atomic_compare_exchange_strong_explicit(&where_pair_spares[i], &empty, pair,
+                                                    memory_order_release, memory_order_relaxed))
+            return;
+    }
+    free(pair);
+}
+
 static int overlay_rename(void *instance, KernelFsNode from, const char *from_path, KernelFsNode to,
                           const char *to_path, unsigned flags) {
     KernelOverlayFs *fs = instance;
-    Where *at = malloc(2 * sizeof(*at));
+    Where *at = where_pair_take();
     if (!at) return -LINUX_ENOMEM;
     Found moved, replaced = {.layer = -1};
     unsigned how = ENTRY | WANT_NODES | WANT_BELOW;
@@ -1753,7 +1775,7 @@ static int overlay_rename(void *instance, KernelFsNode from, const char *from_pa
         }
         done(fs, &at[0], &moved);
     }
-    free(at);
+    where_pair_give(at);
     return error;
 }
 
@@ -1762,7 +1784,7 @@ static int overlay_link(void *instance, KernelFsNode from, const char *from_path
     (void)follow; // core/ followed a link it was to follow
     KernelOverlayFs *fs = instance;
     const KernelFsLayer *layer = upper(fs);
-    Where *at = malloc(2 * sizeof(*at));
+    Where *at = where_pair_take();
     if (!at) return -LINUX_ENOMEM;
     Found linked, existing;
     int covered;
@@ -1780,7 +1802,7 @@ static int overlay_link(void *instance, KernelFsNode from, const char *from_path
         }
         done(fs, &at[0], &linked);
     }
-    free(at);
+    where_pair_give(at);
     return error;
 }
 

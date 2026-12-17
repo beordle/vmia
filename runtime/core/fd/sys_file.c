@@ -26,6 +26,7 @@
 #include "core/task/clock.h"
 #include "abi/darwin/sandbox.h"
 
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -295,6 +296,28 @@ enum { NO_PARENT = 1 };
 // The stat of the directory that holds the last component of `path`: 0, an error, or NO_PARENT
 // for a path that names its start directory itself (a mount's root), whose parent core/ does not
 // know here.
+enum { PATH_SPARES = 4 };
+static _Atomic(KernelPath *) path_spares[PATH_SPARES];
+
+static KernelPath *path_spare_take(void) {
+    for (unsigned i = 0; i < PATH_SPARES; ++i) {
+        if (!atomic_load_explicit(&path_spares[i], memory_order_relaxed)) continue;
+        KernelPath *p = atomic_exchange_explicit(&path_spares[i], NULL, memory_order_acquire);
+        if (p) return p;
+    }
+    return malloc(sizeof(KernelPath));
+}
+
+static void path_spare_give(KernelPath *p) {
+    for (unsigned i = 0; i < PATH_SPARES; ++i) {
+        KernelPath *empty = NULL;
+        if (atomic_compare_exchange_strong_explicit(&path_spares[i], &empty, p,
+                                                    memory_order_release, memory_order_relaxed))
+            return;
+    }
+    free(p);
+}
+
 static int stat_parent(const KernelPath *path, KernelStat *out) {
     if (!*path->rest) return NO_PARENT;
     if (path->has_status && !strchr(path->rest, '/')) {
@@ -302,7 +325,7 @@ static int stat_parent(const KernelPath *path, KernelStat *out) {
         *out = path->status;
         return 0;
     }
-    KernelPath *parent = malloc(sizeof(*parent));
+    KernelPath *parent = path_spare_take();
     if (!parent) return -LINUX_ENOMEM;
     *parent = *path;
     parent->node_owned = 0;
@@ -313,7 +336,7 @@ static int stat_parent(const KernelPath *path, KernelStat *out) {
     else parent->buffer[0] = 0;
     parent->rest = parent->buffer;
     int error = stat_resolved(parent, 0, out);
-    free(parent);
+    path_spare_give(parent);
     return error;
 }
 
@@ -2378,15 +2401,17 @@ static int64_t sys_xattr(KernelFiles *files, const GuestMemory *memory, KernelFi
     if (op == KFILE_SETXATTR && (args[4] & ~(uint64_t)(KXATTR_CREATE | KXATTR_REPLACE)))
         return -LINUX_EINVAL;
     if (op != KFILE_SETXATTR && size > KXATTR_VALUE_MAX) size = KXATTR_VALUE_MAX;
-    unsigned char *buffer = op == KFILE_REMOVEXATTR ? NULL : malloc(size ? size : 1);
-    if (op != KFILE_REMOVEXATTR && !buffer) return -LINUX_ENOMEM;
+    unsigned char small[4096];
+    unsigned char *heap = (op != KFILE_REMOVEXATTR && size > sizeof(small)) ? malloc(size) : NULL;
+    if (op != KFILE_REMOVEXATTR && size > sizeof(small) && !heap) return -LINUX_ENOMEM;
+    unsigned char *buffer = op == KFILE_REMOVEXATTR ? NULL : (heap ? heap : small);
     if (op == KFILE_SETXATTR && size && get(memory, address, buffer, size)) {
-        free(buffer);
+        free(heap);
         return -LINUX_EFAULT;
     }
     // The attribute that records a host file's owner is the kernel's, not the guest's (core/fd/owner.h).
     if (!strcmp(name, KERNEL_OWNER_XATTR)) {
-        free(buffer);
+        free(heap);
         return op == KFILE_GETXATTR ? -LINUX_ENODATA : -LINUX_EPERM;
     }
     int64_t result;
@@ -2423,7 +2448,7 @@ static int64_t sys_xattr(KernelFiles *files, const GuestMemory *memory, KernelFi
     int nofollow;
     error = xattr_file(files, memory, args, &path, &nofollow);
     if (error) {
-        free(buffer);
+        free(heap);
         return error;
     }
     if (restricted) error = sandbox_metadata_path(KERNEL_DARWIN_SANDBOX_WRITE_XATTR, &path, &nofollow, name);
@@ -2431,7 +2456,7 @@ static int64_t sys_xattr(KernelFiles *files, const GuestMemory *memory, KernelFi
     if (!error && restricted_list) error = sandbox_metadata_path(KERNEL_DARWIN_SANDBOX_READ_XATTR, &path, &nofollow, NULL);
     if (error) {
         kernel_path_release(&path);
-        free(buffer);
+        free(heap);
         return error;
     }
     const KernelFsOps *ops = path.mount->ops;
@@ -2459,7 +2484,7 @@ finish:
         if ((size_t)result > size) result = -LINUX_ERANGE;
         else if (put(memory, address, buffer, (size_t)result)) result = -LINUX_EFAULT;
     }
-    free(buffer);
+    free(heap);
     return result;
 }
 
@@ -2863,8 +2888,10 @@ static int64_t transfer_at_position(KernelFiles *files, GuestFdResource resource
     int whole = resource.ops && resource.ops->whole_transfers;
     if (!blocking_pipe && (done != (int64_t)limit || (type != MODE_REGULAR && !whole)))
         return done;
-    GuestIOVec *rest = malloc(count * sizeof(*rest));
-    if (!rest) return done;
+    GuestIOVec small_rest[16];
+    GuestIOVec *heap_rest = count > 16 ? malloc(count * sizeof(*heap_rest)) : NULL;
+    if (count > 16 && !heap_rest) return done;
+    GuestIOVec *rest = heap_rest ? heap_rest : small_rest;
     memcpy(rest, vectors, count * sizeof(*rest));
     size_t first = 0, moved = (size_t)done;
     for (int64_t pass = done; pass > 0 && moved < wanted && (blocking_pipe || pass == (int64_t)limit);) {
@@ -2885,11 +2912,11 @@ static int64_t transfer_at_position(KernelFiles *files, GuestFdResource resource
         // runs again, or returns it if a signal ends the wait (core/event/park.h).
         if (pass == KERNEL_PARK) {
             kernel_park_progress(kernel_current, (int64_t)moved);
-            free(rest);
+            free(heap_rest);
             return KERNEL_PARK;
         }
     }
-    free(rest);
+    free(heap_rest);
     return (int64_t)moved;
 }
 
