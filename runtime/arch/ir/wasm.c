@@ -211,6 +211,7 @@ typedef struct {
     uint32_t side_op; // one-based IR_EXIT_IF index for a profiled side exit
     int access_template;
     int cross_tail; // allow cross-module return_call_indirect via shared table 0 (non-WebKit hosts)
+    int aggressive; // opt-in offline aggressive AOT (IR_WASM_F_AGGRESSIVE)
     StateSlot state_cache[STATE_CACHE];
     uint32_t state_n;
     DefSlot def[DEF_SLOTS];
@@ -487,6 +488,7 @@ static void def_flush(Fn *f, int clear) {
         switch ((IrType)f->def[i].ty) {
         case IR_I8: mem(f, OP_I32_STORE8, f->def[i].off); break;
         case IR_I16: mem(f, OP_I32_STORE16, f->def[i].off); break;
+        case IR_I64: mem(f, OP_I64_STORE, f->def[i].off); break;
         default: mem(f, OP_I32_STORE, f->def[i].off); break;
         }
         if (clear) f->def[i].dirty = 0;
@@ -502,6 +504,7 @@ static void def_flush_overlap(Fn *f, uint32_t off, uint32_t bytes) {
         switch ((IrType)f->def[i].ty) {
         case IR_I8: mem(f, OP_I32_STORE8, f->def[i].off); break;
         case IR_I16: mem(f, OP_I32_STORE16, f->def[i].off); break;
+        case IR_I64: mem(f, OP_I64_STORE, f->def[i].off); break;
         default: mem(f, OP_I32_STORE, f->def[i].off); break;
         }
         f->def[i].dirty = 0;
@@ -2245,8 +2248,8 @@ static int emit_operation(Fn *f, uint32_t i) {
             state_invalidate(f, (uint32_t)o->imm, bytes);
             return 0;
         }
-        if (hm == 0 && (sty == IR_I8 || sty == IR_I16 || sty == IR_I32) && o->a != IR_NONE &&
-            (IrType)f->block->ops[o->a].ty == sty) {
+        if (hm == 0 && (sty == IR_I8 || sty == IR_I16 || sty == IR_I32 || (f->aggressive && sty == IR_I64)) &&
+            o->a != IR_NONE && (IrType)f->block->ops[o->a].ty == sty) {
             uint32_t off = (uint32_t)o->imm;
             uint32_t slot = UINT32_MAX;
             for (uint32_t d = 0; d < f->ndef; ++d) {
@@ -2260,6 +2263,7 @@ static int emit_operation(Fn *f, uint32_t i) {
                     switch ((IrType)f->def[d].ty) {
                     case IR_I8: mem(f, OP_I32_STORE8, f->def[d].off); break;
                     case IR_I16: mem(f, OP_I32_STORE16, f->def[d].off); break;
+                    case IR_I64: mem(f, OP_I64_STORE, f->def[d].off); break;
                     default: mem(f, OP_I32_STORE, f->def[d].off); break;
                     }
                     f->def[d].dirty = 0;
@@ -2275,6 +2279,7 @@ static int emit_operation(Fn *f, uint32_t i) {
                         switch ((IrType)f->def[0].ty) {
                         case IR_I8: mem(f, OP_I32_STORE8, f->def[0].off); break;
                         case IR_I16: mem(f, OP_I32_STORE16, f->def[0].off); break;
+                        case IR_I64: mem(f, OP_I64_STORE, f->def[0].off); break;
                         default: mem(f, OP_I32_STORE, f->def[0].off); break;
                         }
                     }
@@ -3017,7 +3022,8 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
     Fn f = {.b = out, .paths = paths, .block = blocks[index], .blocks = blocks, .order = order, .count = count,
             .nhot = nhot, .mod_nhot = nhot, .hot_dirty = nhot ? ((1u << nhot) - 1u) : 0,
             .access_template = (flags & IR_WASM_F_ACCESS_TEMPLATE) != 0,
-            .cross_tail = (flags & IR_WASM_F_CROSS_TAIL) != 0};
+            .cross_tail = (flags & IR_WASM_F_CROSS_TAIL) != 0,
+            .aggressive = (flags & IR_WASM_F_AGGRESSIVE) != 0};
     for (uint32_t k = 0; k < nhot; ++k) {
         f.hot[k] = hot[k];
         f.hot_is32[k] = hot_is32[k];
@@ -3047,6 +3053,23 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
                 if (trace[t] == next) seen = 1;
             if (seen) break;
             trace[ntrace++] = next;
+            // Opt-in aggressive AOT: inline a short leaf callee's RET straight back into the
+            // caller's return continuation (guarded by target == ret_pc), eliminating return_call
+            // and allowing loops calling a leaf helper to lift into a single OP_LOOP.
+            if (aggressive && last->term.hint == IR_HINT_CALL && ntrace < TRACE_MAX &&
+                next->term.kind == IR_TERM_JUMP_IND && next->term.hint == IR_HINT_RETURN &&
+                next->nops <= 48 && !has_side_exit(next)) {
+                int64_t ret_idx = block_at(&f, last->term.pc_false);
+                if (ret_idx >= 0) {
+                    const IrBlock *ret_blk = blocks[ret_idx];
+                    if (ret_blk->bulk.kind == IR_BULK_NONE && !ret_blk->native_fn) {
+                        int rseen = 0;
+                        for (size_t t = 0; t < ntrace; ++t)
+                            if (trace[t] == ret_blk) rseen = 1;
+                        if (!rseen) trace[ntrace++] = ret_blk;
+                    }
+                }
+            }
         }
     }
     int self_loop = !nested_loop && !dl.kind && trace[ntrace - 1]->term.kind == IR_TERM_BRANCH &&
@@ -3549,11 +3572,28 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
                 value_as(&f, term->cond, IR_I32);
                 if (taken) op(&f, OP_I32_EQZ);
                 if_(&f, T_EMPTY);
-                jump_to(&f, taken ? term->pc_false : term->pc, IR_HINT_NONE, term->insn);
+                Fn cold = f;
+                jump_to(&cold, taken ? term->pc_false : term->pc, IR_HINT_NONE, term->insn);
+                op(&f, OP_END);
+            } else if (!failed && t + 1 < ntrace && trace[t]->term.kind == IR_TERM_JUMP_IND &&
+                       trace[t]->term.hint == IR_HINT_RETURN) {
+                // Guarded inlined leaf RET: if the dynamic return address matches the caller's
+                // continuation (trace[t+1]), fall straight through with zero return_call overhead.
+                const IrTerm *term = &trace[t]->term;
+                uint32_t target = f.t64[1];
+                value_as(&f, term->target, IR_I64), set(&f, target);
+                get(&f, target), i64c(&f, trace[t + 1]->pc), op(&f, OP_I64_NE);
+                if_(&f, T_EMPTY);
+                Fn cold = f;
+                jump_indirect(&cold, target, term->hint, term->insn);
                 op(&f, OP_END);
             }
-            if (!failed && t + 1 < ntrace && trace[t]->term.hint == IR_HINT_CALL)
-                ras_push(&f, trace[t]->term.pc_false);
+            if (!failed && t + 1 < ntrace && trace[t]->term.hint == IR_HINT_CALL) {
+                int inlined_ret = (t + 2 < ntrace && trace[t + 1]->term.kind == IR_TERM_JUMP_IND &&
+                                   trace[t + 1]->term.hint == IR_HINT_RETURN &&
+                                   trace[t + 2]->pc == trace[t]->term.pc_false);
+                if (!inlined_ret) ras_push(&f, trace[t]->term.pc_false);
+            }
         }
         if (!failed) {
             terminator(&f);
