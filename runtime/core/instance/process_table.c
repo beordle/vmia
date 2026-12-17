@@ -641,6 +641,7 @@ static void release(KernelPidTable *records, KernelPidRecord *record) {
     records->spaces[record - records->records] = 0;
     // Its tracing goes with it; a stopped thread sleeping on `wake` is gone with its process.
     KernelPtraceRecord *trace = &records->ptrace[record - records->records];
+    if (trace->tracer && records->ptrace_active) records->ptrace_active--;
     uint32_t wake = atomic_load_explicit(&trace->wake, memory_order_relaxed);
     memset(trace, 0, sizeof(*trace));
     atomic_store_explicit(&trace->wake, wake + 1, memory_order_release);
@@ -685,9 +686,11 @@ int kernel_ptable_insert(KernelPidTable *records, const KernelPidRecord *record,
 
 int kernel_ptable_restore_identities(KernelPidTable *records) {
     unsigned used = used_slots(records);
+    records->ptrace_active = 0;
     for (unsigned i = 0; i < used; ++i) {
         const KernelPidRecord *record = &records->records[i];
         if (record->state == KERNEL_PID_FREE) continue;
+        if (records->ptrace[i].tracer) records->ptrace_active++;
         if (records->last_identity < record->identity) records->last_identity = record->identity;
         if (records->last_identity < record->group_identity) records->last_identity = record->group_identity;
     }
@@ -1155,9 +1158,9 @@ int32_t kernel_ptable_pid_visible(KernelProcessTable *table, int32_t observer, i
 
 static int32_t pidns_resolve(KernelPidTable *records, const KernelPidNamespace *ns, int32_t visible) {
     if (!ns || visible <= 0) return visible;
-    for (unsigned i = 0; i < used_slots(records); ++i) {
+    for (unsigned i = next_live_slot(records, 0); i < KERNEL_PID_SLOTS; i = next_live_slot(records, i + 1)) {
         const KernelPidRecord *record = &records->records[i];
-        if (record->state != KERNEL_PID_FREE && record->ns_pid[ns->depth - 1] == visible &&
+        if (record->ns_pid[ns->depth - 1] == visible &&
             pidns_contains(records, ns, record->pid_namespace)) return record->id;
     }
     return 0;
@@ -1523,9 +1526,10 @@ int kernel_ptable_set_host(KernelProcessTable *table, int32_t id, int64_t host, 
         else host = record->host;
         // The process's other threads live in the same host process.
         if (record->kind == KERNEL_PID_PROCESS)
-            for (unsigned index = 0; index < used_slots(records); ++index) {
+            for (unsigned index = next_live_slot(records, 0); index < KERNEL_PID_SLOTS;
+                 index = next_live_slot(records, index + 1)) {
                 KernelPidRecord *thread = &records->records[index];
-                if (thread->state != KERNEL_PID_FREE && thread->kind == KERNEL_PID_THREAD && thread->tgid == id)
+                if (thread->kind == KERNEL_PID_THREAD && thread->tgid == id)
                     thread->host = host;
             }
     }
@@ -1546,10 +1550,9 @@ static int32_t surviving_thread(KernelPidTable *records, int32_t pid) {
     if (!leader) return pid;
     if (!leader->leader_exited) return pid;
     const KernelPidRecord *first = NULL;
-    for (unsigned i = 0; i < used_slots(records); ++i) {
+    for (unsigned i = next_live_slot(records, 0); i < KERNEL_PID_SLOTS; i = next_live_slot(records, i + 1)) {
         const KernelPidRecord *thread = &records->records[i];
-        if (thread->state == KERNEL_PID_FREE || thread->kind != KERNEL_PID_THREAD || thread->tgid != pid ||
-            thread->exiting) continue;
+        if (thread->kind != KERNEL_PID_THREAD || thread->tgid != pid || thread->exiting) continue;
         if (!first || thread->identity < first->identity) first = thread;
     }
     return first ? first->id : pid;
@@ -1581,9 +1584,10 @@ void kernel_ptable_remove_thread(KernelProcessTable *table, int32_t tid) {
 
 // The threads of process `pid` other than the first.
 static void remove_threads(KernelPidTable *records, Notices *notices, int32_t pid) {
-    for (unsigned index = 0; index < used_slots(records); ++index) {
+    for (unsigned index = next_live_slot(records, 0); index < KERNEL_PID_SLOTS;
+         index = next_live_slot(records, index + 1)) {
         KernelPidRecord *record = &records->records[index];
-        if (record->state == KERNEL_PID_FREE || record->kind != KERNEL_PID_THREAD || record->tgid != pid) continue;
+        if (record->kind != KERNEL_PID_THREAD || record->tgid != pid) continue;
         if (trace_at(records, record)->exited) continue; // an end its tracer has still to see
         trace_ends(records, notices, record, 0);
         release(records, record);
@@ -1755,11 +1759,12 @@ static void wake_tracee(KernelPidTable *records, Notices *notices, KernelPidReco
 // stopped one runs on with its signal suppressed, as Linux's exit_ptrace detaches them.
 static void detach_tracees(KernelProcessTable *table, Notices *notices, int32_t tracer, int32_t tgid) {
     KernelPidTable *records = table->records;
-    unsigned used = used_slots(records);
-    for (unsigned index = 0; index < used; ++index) {
+    if (!records->ptrace_active) return;
+    for (unsigned index = next_live_slot(records, 0); index < KERNEL_PID_SLOTS && records->ptrace_active;
+         index = next_live_slot(records, index + 1)) {
         KernelPidRecord *record = &records->records[index];
         KernelPtraceRecord *trace = &records->ptrace[index];
-        if (record->state == KERNEL_PID_FREE || !trace->tracer) continue;
+        if (!trace->tracer) continue;
         if (tracer ? trace->tracer != tracer : trace->tracer_tgid != tgid) continue;
         if (trace->exited) {
             exit_reported(table, notices, record);
@@ -1767,6 +1772,7 @@ static void detach_tracees(KernelProcessTable *table, Notices *notices, int32_t 
         }
         int stopped = trace->stopped;
         uint32_t wake = atomic_load_explicit(&trace->wake, memory_order_relaxed);
+        records->ptrace_active--;
         memset(trace, 0, sizeof(*trace));
         atomic_store_explicit(&trace->wake, wake, memory_order_relaxed);
         if (stopped) wake_tracee(records, notices, record);
@@ -1804,6 +1810,7 @@ static void exit_reported(KernelProcessTable *table, Notices *notices, KernelPid
         release(records, record);
         return;
     }
+    if (trace->tracer && records->ptrace_active) records->ptrace_active--;
     uint32_t wake = atomic_load_explicit(&trace->wake, memory_order_relaxed);
     memset(trace, 0, sizeof(*trace));
     atomic_store_explicit(&trace->wake, wake, memory_order_relaxed);
@@ -1841,6 +1848,7 @@ int kernel_ptable_ptrace_attach(KernelProcessTable *table, int32_t tracer, int32
         trace->tracer_tgid = tracer_tgid;
         trace->options = options;
         trace->seized = how == KERNEL_PTRACE_SEIZE;
+        records->ptrace_active++;
         atomic_fetch_or_explicit(&tracee->work, KERNEL_PID_WORK_NEW, memory_order_release);
     }
     int32_t tgid = tracee ? tracee->tgid : 0;
@@ -1887,6 +1895,7 @@ int kernel_ptable_ptrace_resume(KernelProcessTable *table, int32_t tracer, int32
         trace->syscalls = how == KERNEL_PTRACE_SYSCALLS;
         trace->listening = how == KERNEL_PTRACE_LISTEN;
         if (how == KERNEL_PTRACE_DETACH) {
+            if (trace->tracer && records->ptrace_active) records->ptrace_active--;
             trace->tracer = trace->tracer_tgid = 0;
             trace->options = trace->seized = 0;
             trace->trap = 0;
@@ -2133,6 +2142,7 @@ int kernel_ptable_ptrace_inherit(KernelProcessTable *table, int32_t parent, int3
     int traced = to && trace && trace->tracer && (trace->options & (UINT32_C(1) << event));
     if (traced) {
         KernelPtraceRecord *made = trace_at(records, to);
+        int was_traced = made->tracer != 0;
         uint32_t wake = atomic_load_explicit(&made->wake, memory_order_relaxed);
         memset(made, 0, sizeof(*made));
         atomic_store_explicit(&made->wake, wake, memory_order_relaxed);
@@ -2142,6 +2152,7 @@ int kernel_ptable_ptrace_inherit(KernelProcessTable *table, int32_t parent, int3
         made->seized = trace->seized;
         made->event = trace->seized ? seized_trap : trap;
         made->event_call = -1;
+        if (!was_traced) records->ptrace_active++;
         atomic_fetch_or_explicit(&to->work, KERNEL_PID_WORK_NEW, memory_order_release);
     }
     unlock(table);
@@ -2325,13 +2336,14 @@ void kernel_ptable_hangup_session(KernelProcessTable *table, uint32_t terminal) 
 static void signal_group(KernelProcessTable *table, int32_t pgid, int signal) {
     if (pgid <= 0) return;
     const LinuxSignalfdSiginfo info = {.ssi_signo = (uint32_t)signal, .ssi_code = SI_KERNEL_};
-    for (unsigned next = 0; next < used_slots(table->records);) {
+    for (unsigned next = 0; next < KERNEL_PID_SLOTS;) {
         int32_t members[SIGNAL_BATCH];
         unsigned count = 0;
         lock(table);
-        for (; next < used_slots(table->records) && count < SIGNAL_BATCH; ++next) {
+        for (next = next_live_slot(table->records, next); next < KERNEL_PID_SLOTS && count < SIGNAL_BATCH;
+             next = next_live_slot(table->records, next + 1)) {
             const KernelPidRecord *record = &table->records->records[next];
-            if (record->state == KERNEL_PID_FREE || record->state == KERNEL_PID_ZOMBIE ||
+            if (record->state == KERNEL_PID_ZOMBIE ||
                 record->kind != KERNEL_PID_PROCESS || record->pgid != pgid || !record->host ||
                 (record->flags & KERNEL_PID_HOST_GONE))
                 continue;
@@ -3404,9 +3416,10 @@ unsigned kernel_ptable_usage(KernelProcessTable *table, uint64_t *resident) {
     *resident = 0;
     if (!table) return 1;
     lock(table);
-    for (unsigned i = 0; i < used_slots(table->records); ++i) {
+    for (unsigned i = next_live_slot(table->records, 0); i < KERNEL_PID_SLOTS;
+         i = next_live_slot(table->records, i + 1)) {
         const KernelPidRecord *p = &table->records->records[i];
-        if (p->state == KERNEL_PID_FREE || p->state == KERNEL_PID_ZOMBIE) continue;
+        if (p->state == KERNEL_PID_ZOMBIE) continue;
         ++tasks;
         if (p->kind == KERNEL_PID_PROCESS)
             *resident += atomic_load_explicit(&table->records->resident[i], memory_order_relaxed);
@@ -3421,9 +3434,10 @@ int kernel_ptable_list(KernelProcessTable *table, int32_t after, int threads, in
     // Ascending order: each round takes the smallest id above the last one taken.
     for (int32_t last = after; count < max;) {
         int32_t next = INT32_MAX;
-        for (unsigned index = 0; index < used_slots(table->records); ++index) {
+        for (unsigned index = next_live_slot(table->records, 0); index < KERNEL_PID_SLOTS;
+             index = next_live_slot(table->records, index + 1)) {
             const KernelPidRecord *record = &table->records->records[index];
-            if (record->state == KERNEL_PID_FREE || (!threads && record->kind != KERNEL_PID_PROCESS)) continue;
+            if (!threads && record->kind != KERNEL_PID_PROCESS) continue;
             if (record->id > last && record->id < next) next = record->id;
         }
         if (next == INT32_MAX) break;
@@ -3439,9 +3453,10 @@ int kernel_ptable_threads(KernelProcessTable *table, int32_t pid, int32_t *ids, 
     KernelPidTable *records = table->records;
     KernelPidRecord *process = find_process(records, pid);
     if (process && max > 0) ids[count++] = pid;
-    for (unsigned index = 0; process && index < used_slots(records) && count < max; ++index) {
+    for (unsigned index = next_live_slot(records, 0); process && index < KERNEL_PID_SLOTS && count < max;
+         index = next_live_slot(records, index + 1)) {
         const KernelPidRecord *record = &records->records[index];
-        if (record->state == KERNEL_PID_FREE || record->kind != KERNEL_PID_THREAD || record->tgid != pid) continue;
+        if (record->kind != KERNEL_PID_THREAD || record->tgid != pid) continue;
         // In order of tid, after the first.
         int at = count++;
         while (at > 1 && ids[at - 1] > record->id) ids[at] = ids[at - 1], --at;
@@ -3462,9 +3477,10 @@ int kernel_ptable_view(KernelProcessTable *table, int32_t id, KernelPidView *out
                                    atomic_load(&records->resident[process - records->records]),
                                .program = *program_of(records, process),
                                .threads = 1, .foreground = -1};
-        for (unsigned index = 0; index < used_slots(records); ++index) {
+        for (unsigned index = next_live_slot(records, 0); index < KERNEL_PID_SLOTS;
+             index = next_live_slot(records, index + 1)) {
             const KernelPidRecord *record = &records->records[index];
-            if (record->state != KERNEL_PID_FREE && record->kind == KERNEL_PID_THREAD && record->tgid == process->id)
+            if (record->kind == KERNEL_PID_THREAD && record->tgid == process->id)
                 ++out->threads;
         }
         const KernelPidTerminal *terminal = bound_terminal(records, process->terminal);
@@ -3553,9 +3569,10 @@ int kernel_ptable_new_user_namespace(KernelProcessTable *table, int32_t pid, Ker
     lock(table);
     KernelPidRecord *process = live_process(records, pid);
     int result = process ? 0 : -LINUX_ESRCH;
-    for (unsigned i = 0; !result && i < used_slots(records); ++i) {
+    for (unsigned i = next_live_slot(records, 0); !result && i < KERNEL_PID_SLOTS;
+         i = next_live_slot(records, i + 1)) {
         const KernelPidRecord *thread = &records->records[i];
-        if (thread->state != KERNEL_PID_FREE && thread->kind == KERNEL_PID_THREAD && thread->tgid == pid)
+        if (thread->kind == KERNEL_PID_THREAD && thread->tgid == pid)
             result = -LINUX_EINVAL;
     }
     if (!result) {
@@ -3794,9 +3811,11 @@ static int selected(const KernelPidRecord *caller, const KernelPidRecord *child,
 
 // Whether threads of process `pid` ended and wait for their tracer to see it (thread_exit_traced).
 static int traced_threads_ended(KernelPidTable *records, int32_t pid) {
-    for (unsigned index = 0; index < used_slots(records); ++index) {
+    if (!records->ptrace_active) return 0;
+    for (unsigned index = next_live_slot(records, 0); index < KERNEL_PID_SLOTS;
+         index = next_live_slot(records, index + 1)) {
         const KernelPidRecord *record = &records->records[index];
-        if (record->state != KERNEL_PID_FREE && record->kind == KERNEL_PID_THREAD && record->tgid == pid &&
+        if (record->kind == KERNEL_PID_THREAD && record->tgid == pid &&
             records->ptrace[index].exited)
             return 1;
     }
@@ -3835,7 +3854,8 @@ static int32_t look(KernelProcessTable *table, int32_t caller_id, KernelWaitSele
     int keep = options & KERNEL_WNOWAIT;
     // Its tracees, threads too (refactor/32-ptrace.md): a ptrace-stop is reported whatever the
     // options ask, once; one not stopped still counts as a child that may change.
-    for (unsigned index = next_live_slot(records, 0); caller && index < KERNEL_PID_SLOTS;
+    for (unsigned index = records->ptrace_active ? next_live_slot(records, 0) : KERNEL_PID_SLOTS;
+         caller && index < KERNEL_PID_SLOTS;
          index = next_live_slot(records, index + 1)) {
         KernelPidRecord *tracee = &records->records[index];
         KernelPtraceRecord *trace = &records->ptrace[index];
@@ -4119,10 +4139,10 @@ static void mark_queued(KernelPidTable *records, int32_t pid, int32_t tid) {
         if (thread) atomic_fetch_or_explicit(&thread->work, KERNEL_PID_WORK_QUEUED, memory_order_release);
         return;
     }
-    unsigned used = used_slots(records);
-    for (unsigned index = 0; index < used; ++index) {
+    for (unsigned index = next_live_slot(records, 0); index < KERNEL_PID_SLOTS;
+         index = next_live_slot(records, index + 1)) {
         KernelPidRecord *record = &records->records[index];
-        if (record->state != KERNEL_PID_FREE && record->state != KERNEL_PID_ZOMBIE && record->tgid == pid)
+        if (record->state != KERNEL_PID_ZOMBIE && record->tgid == pid)
             atomic_fetch_or_explicit(&record->work, KERNEL_PID_WORK_QUEUED, memory_order_release);
     }
 }

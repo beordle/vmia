@@ -457,7 +457,7 @@ typedef struct {
     uint32_t queued_free, queued_used;
     KernelQueuedSignal queued[KERNEL_QUEUED_SIGNALS];
     uint32_t exits_next; // where the next reaped status goes, round the ring
-    uint32_t reserved;
+    uint32_t ptrace_active; // count of records with ptrace[slot].tracer != 0 (under table lock)
     KernelPidExit exits[KERNEL_PID_EXITS];
     KernelPtraceRecord ptrace[KERNEL_PID_SLOTS]; // of the record in the same slot
     KernelRemoteRequest remote[KERNEL_PID_SLOTS]; // of the thread whose record is in the same slot
