@@ -2305,6 +2305,17 @@ expect_line "$test_name-snapshot" stderr 'vmia: no snapshot: the guest sees the 
 test_name=snapshot-shared-file
 snapshot_run "$test_name" 'count 5' --cpu x86-64-v2 --root / "$out/snapshot" mapped "$out/$test_name.map"
 expect_line "$test_name-snapshot" stderr 'vmia: no snapshot: a shared file mapping at 0x[0-9a-f]*: only shared mappings of tmpfs files are saved'
+# A read-only shared mapping of a host file opened O_RDONLY (such as glibc's gconv-modules.cache)
+# is saved by path + offset + identity + SHA-256, restored as read-only shared, and refused if changed.
+test_name=snapshot-shared-file-ro
+rm -f "$out/$test_name.go" "$out/$test_name.map"
+snapshot_run "$test_name" ready --cpu x86-64-v2 --root / "$out/snapshot" mapped-ro "$out/$test_name.map" "$out/$test_name.go"
+touch "$out/$test_name.go"
+expect "$test_name" 0 $restore --root / "$out/$test_name.snap"
+expect_line "$test_name" stdout PASSED
+printf 'mutated' >"$out/$test_name.map"
+expect "$test_name-stale" 125 $restore --root / "$out/$test_name.snap"
+expect_line "$test_name-stale" stderr 'vmia: cannot restore .*: mapped file .* changed since capture'
 # /dev/shm's files are in the snapshot, and its shared mappings and open files are its files again,
 # an unlinked one's included.
 test_name=shadow-snapshot-shm
