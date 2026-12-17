@@ -25,6 +25,10 @@ enum {
 struct KernelDentry {
     KernelDentry *chain;            // the bucket's next entry
     KernelDentry *newer, *older;    // recency list, most recent first
+    // Intrusive O(1) secondary hash chains under cache.lock for EVENT_INODE / EVENT_NODE invalidation:
+    // dir_* indexes by entry->dir, ino_* indexes non-negative entries by (status.dev, status.ino).
+    KernelDentry *dir_next, **dir_pprev;
+    KernelDentry *ino_next, **ino_pprev;
     // The list of entries that keep a node (has_node), in the order they took it, oldest first
     // to go: what trim lets go of when there are too many, without looking at the entries that
     // keep none (most of them).
@@ -67,6 +71,8 @@ typedef struct {
 static struct {
     _Atomic uint8_t lock;
     KernelDentry *buckets[BUCKETS];
+    KernelDentry *dir_buckets[BUCKETS];
+    KernelDentry *ino_buckets[BUCKETS];
     KernelDentry *newest, *oldest;
     KernelDentry *node_newest, *node_oldest; // the entries that keep a node (KernelDentry.node_newer)
     size_t entries, nodes;
@@ -125,6 +131,45 @@ static inline uint64_t dcache_hash_cstr(KernelNodeId dir, const char *name) {
 
 static KernelDentry **bucket(uint64_t hash) { return &cache.buckets[hash & (BUCKETS - 1)]; }
 
+static inline size_t node_id_bucket(KernelNodeId id) {
+    uint64_t h = id.ino ^ (id.dev * UINT64_C(0x9e3779b97f4a7c15));
+    h ^= h >> 33;
+    h *= UINT64_C(0xff51afd7ed558ccd);
+    return (size_t)((h ^ (h >> 33)) & (BUCKETS - 1));
+}
+
+static void dir_index_add(KernelDentry *entry) {
+    KernelDentry **head = &cache.dir_buckets[node_id_bucket(entry->dir)];
+    entry->dir_next = *head;
+    if (*head) (*head)->dir_pprev = &entry->dir_next;
+    entry->dir_pprev = head;
+    *head = entry;
+}
+
+static void dir_index_remove(KernelDentry *entry) {
+    if (!entry->dir_pprev) return;
+    if (entry->dir_next) entry->dir_next->dir_pprev = entry->dir_pprev;
+    *entry->dir_pprev = entry->dir_next;
+    entry->dir_next = NULL;
+    entry->dir_pprev = NULL;
+}
+
+static void ino_index_add(KernelDentry *entry) {
+    KernelDentry **head = &cache.ino_buckets[node_id_bucket((KernelNodeId){entry->status.dev, entry->status.ino})];
+    entry->ino_next = *head;
+    if (*head) (*head)->ino_pprev = &entry->ino_next;
+    entry->ino_pprev = head;
+    *head = entry;
+}
+
+static void ino_index_remove(KernelDentry *entry) {
+    if (!entry->ino_pprev) return;
+    if (entry->ino_next) entry->ino_next->ino_pprev = entry->ino_pprev;
+    *entry->ino_pprev = entry->ino_next;
+    entry->ino_next = NULL;
+    entry->ino_pprev = NULL;
+}
+
 static int same_id(KernelNodeId a, KernelNodeId b) { return a.dev == b.dev && a.ino == b.ino; }
 
 // ---- Lists (under the lock) ---------------------------------------------------------------------
@@ -178,6 +223,8 @@ static void unhash(KernelDentry *entry) {
     }
     stripe_unlock(stripe);
     recency_remove(entry);
+    dir_index_remove(entry);
+    ino_index_remove(entry);
     entry->hashed = 0;
     --cache.entries;
     ++cache.stats.invalidations;
@@ -373,6 +420,8 @@ KernelDentry *kernel_dcache_add(const KernelMount *mount, KernelFsCachePolicy po
     *bucket(entry->hash) = entry;
     stripe_unlock(stripe);
     recency_front(entry);
+    dir_index_add(entry);
+    if (!entry->negative) ino_index_add(entry);
     ++cache.entries;
     if (entry->has_node) node_list_add(entry);
     size_t released = trim(&graves, loose, sizeof(loose) / sizeof(loose[0]));
@@ -453,13 +502,27 @@ static void apply(Graveyard *graves, uint64_t kind, KernelNodeId id, uint64_t ha
         }
         return;
     }
-    for (KernelDentry *entry = cache.oldest, *newer; entry; entry = newer) {
-        newer = entry->newer;
-        int match = kind == EVENT_FLUSH || same_id(entry->dir, id) ||
-                    (!entry->negative && entry->status.dev == id.dev && entry->status.ino == id.ino);
-        if (match) {
+    if (kind == EVENT_FLUSH) {
+        for (KernelDentry *entry = cache.oldest, *newer; entry; entry = newer) {
+            newer = entry->newer;
             count_node_gone(entry);
             bury(graves, entry);
+        }
+    } else {
+        size_t b = node_id_bucket(id);
+        for (KernelDentry *entry = cache.dir_buckets[b], *next; entry; entry = next) {
+            next = entry->dir_next;
+            if (same_id(entry->dir, id)) {
+                count_node_gone(entry);
+                bury(graves, entry);
+            }
+        }
+        for (KernelDentry *entry = cache.ino_buckets[b], *next; entry; entry = next) {
+            next = entry->ino_next;
+            if (entry->status.dev == id.dev && entry->status.ino == id.ino) {
+                count_node_gone(entry);
+                bury(graves, entry);
+            }
         }
     }
     // The owner cache (core/fd/owner.h) rests on change times; this only makes a reported change
