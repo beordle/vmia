@@ -1624,22 +1624,40 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
         }
     }
     // WebGPU WGSL has no var<push_constant>; lower Vulkan PushConstant globals to a dedicated
-    // uniform buffer at @group(3) @binding(30), which vk_icd.c populates on vkCmdPushConstants.
-    let mut has_push_const = false;
-    for (_, gv) in module.global_variables.iter_mut() {
-        if gv.space == AddressSpace::PushConstant {
-            gv.space = AddressSpace::Uniform;
-            gv.binding = Some(naga::ResourceBinding { group: 3, binding: 30 });
-            has_push_const = true;
+    // buffer at @group(3) @binding(30), which vk_icd.c populates on vkCmdPushConstants.
+    // Use Storage(LOAD) when the type contains arrays with stride not divisible by 16 (e.g.
+    // Mesa Zink's gfx_pushconst u32 array with stride=4), which WGSL Uniform forbids.
+    fn needs_storage_for_uniform(types: &naga::UniqueArena<naga::Type>, th: naga::Handle<naga::Type>) -> bool {
+        match &types[th].inner {
+            TypeInner::Array { base, stride, .. } => {
+                (*stride % 16) != 0 || needs_storage_for_uniform(types, *base)
+            }
+            TypeInner::Struct { members, .. } => {
+                members.iter().any(|m| needs_storage_for_uniform(types, m.ty))
+            }
+            _ => false,
         }
     }
-    if has_push_const {
+    let mut push_space: Option<AddressSpace> = None;
+    for (_, gv) in module.global_variables.iter_mut() {
+        if gv.space == AddressSpace::PushConstant {
+            let space = if needs_storage_for_uniform(&module.types, gv.ty) {
+                AddressSpace::Storage { access: naga::StorageAccess::LOAD }
+            } else {
+                AddressSpace::Uniform
+            };
+            gv.space = space;
+            gv.binding = Some(naga::ResourceBinding { group: 3, binding: 30 });
+            push_space = Some(space);
+        }
+    }
+    if let Some(target_space) = push_space {
         let mut ptr_patches = Vec::new();
         for (th, ty) in module.types.iter() {
             if let TypeInner::Pointer { base, space: AddressSpace::PushConstant } = ty.inner {
                 ptr_patches.push((th, naga::Type {
                     name: ty.name.clone(),
-                    inner: TypeInner::Pointer { base, space: AddressSpace::Uniform },
+                    inner: TypeInner::Pointer { base, space: target_space },
                 }));
             }
         }
