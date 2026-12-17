@@ -2,13 +2,29 @@
 // Pure core/: no host system headers.
 
 #include "core/task/darwin_portable_host.h"
+#include "abi/darwin/cache.h"
+#include "core/event/futex.h"
+#include "core/host.h"
 #include "core/host_sync.h"
 #include "core/linux_errno.h"
+#include "core/mm/mm.h"
 #include "core/task/clock.h"
 #include "core/task/task.h"
 
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
+
+enum {
+    PORTABLE_PROT_READ = 1,
+    PORTABLE_PROT_WRITE = 2,
+    PORTABLE_PROT_EXEC = 4,
+    PORTABLE_MAP_PRIVATE = 0x02,
+    PORTABLE_MAP_FIXED = 0x10,
+    PORTABLE_MAP_ANONYMOUS = 0x20,
+    PORTABLE_MAP_FIXED_NOREPLACE = 0x100000,
+    PORTABLE_MNT_LOCAL = 0x00001000,
+};
 
 static int portable_timebase(uint32_t result[2]) {
     result[0] = 1;
@@ -29,21 +45,83 @@ static void portable_entropy(void *data, size_t size) {
 static int portable_read_host_info(int32_t flavor, int32_t result[12]) {
     memset(result, 0, 12 * sizeof(int32_t));
     if (flavor == 1) { // HOST_BASIC_INFO
-        result[0] = 4;                  // max_cpus
-        result[1] = 4;                  // avail_cpus
+        result[0] = 4;                   // max_cpus
+        result[1] = 4;                   // avail_cpus
         result[2] = (int32_t)(1u << 31); // memory_size (capped 32-bit)
-        result[3] = 0x0100000c;         // CPU_TYPE_ARM64
-        result[4] = 1;                  // CPU_SUBTYPE_ARM64_V8
-        result[5] = 0;                  // cpu_threadtype
-        result[6] = 4;                  // physical_cpu
-        result[7] = 4;                  // physical_cpu_max
-        result[8] = 4;                  // logical_cpu
-        result[9] = 4;                  // logical_cpu_max
+        result[3] = 0x0100000c;          // CPU_TYPE_ARM64
+        result[4] = 1;                   // CPU_SUBTYPE_ARM64_V8
+        result[5] = 0;                   // cpu_threadtype
+        result[6] = 4;                   // physical_cpu
+        result[7] = 4;                   // physical_cpu_max
+        result[8] = 4;                   // logical_cpu
+        result[9] = 4;                   // logical_cpu_max
         uint64_t max_mem = UINT64_C(4) * 1024 * 1024 * 1024;
         memcpy(&result[10], &max_mem, sizeof(max_mem));
         return 0;
     }
     return -LINUX_ENOSYS;
+}
+
+static int portable_read_host_statistics(int wide, int32_t flavor, int32_t *words, uint32_t *count) {
+    if (!words || !count) return -LINUX_EINVAL;
+    uint32_t cap = *count;
+    if (!wide && flavor == 2) { // HOST_VM_INFO (15 natural_t words)
+        uint32_t n = cap < 15u ? cap : 15u;
+        memset(words, 0, n * sizeof(int32_t));
+        if (n > 0) words[0] = 524288; // free_count
+        if (n > 1) words[1] = 131072; // active_count
+        if (n > 2) words[2] = 65536;  // inactive_count
+        if (n > 3) words[3] = 32768;  // wire_count
+        *count = n;
+        return 0;
+    }
+    if (wide && flavor == 4) { // HOST_VM_INFO64 (38 natural_t words)
+        uint32_t n = cap < 38u ? cap : 38u;
+        memset(words, 0, n * sizeof(int32_t));
+        if (n > 0) words[0] = 524288; // free_count
+        if (n > 1) words[1] = 131072; // active_count
+        if (n > 2) words[2] = 65536;  // inactive_count
+        if (n > 3) words[3] = 32768;  // wire_count
+        *count = n;
+        return 0;
+    }
+    if (!wide && flavor == 3) { // HOST_CPU_LOAD_INFO (4 words)
+        uint32_t n = cap < 4u ? cap : 4u;
+        memset(words, 0, n * sizeof(int32_t));
+        if (n > 2) words[2] = 1000; // idle ticks
+        *count = n;
+        return 0;
+    }
+    return -LINUX_ENOSYS;
+}
+
+static int portable_sysctl_mib(const char *name, int *mib, size_t *count) {
+    if (!name || !mib || !count || *count < 2) return -LINUX_EINVAL;
+    static const struct {
+        const char *name;
+        int c0, c1;
+    } table[] = {
+        {"kern.ostype", 1, 1},
+        {"kern.osrelease", 1, 2},
+        {"kern.osversion", 1, 65},
+        {"hw.machine", 6, 1},
+        {"hw.model", 6, 2},
+        {"hw.ncpu", 6, 3},
+        {"hw.pagesize", 6, 7},
+        {"hw.cputype", 6, 10},
+        {"hw.cpusubtype", 6, 11},
+        {"hw.memsize", 6, 24},
+        {"hw.activecpu", 6, 25},
+    };
+    for (size_t i = 0; i < sizeof(table) / sizeof(table[0]); ++i) {
+        if (!strcmp(name, table[i].name)) {
+            mib[0] = table[i].c0;
+            mib[1] = table[i].c1;
+            *count = 2;
+            return 0;
+        }
+    }
+    return -LINUX_ENOENT;
 }
 
 static int copy_sysctl_str(const char *s, void *data, size_t *size) {
@@ -129,6 +207,222 @@ static int portable_immutable_code(const GuestFdResource *file) {
     return 1;
 }
 
+static int portable_file_volume(const GuestFdResource *file, DarwinFileVolume *volume) {
+    (void)file;
+    if (!volume) return -LINUX_EINVAL;
+    *volume = (DarwinFileVolume){
+        .mount_flags = PORTABLE_MNT_LOCAL,
+        .volume_format = 0,
+        .volume_format_valid = 0,
+        .extended_flags = 0,
+    };
+    return 0;
+}
+
+static int portable_root_device_status(uint64_t *status) {
+    if (!status) return -LINUX_EINVAL;
+    *status = 0;
+    return 0;
+}
+
+static const HostMem *current_mem(KernelTask **task_out) {
+    KernelTask *task = kernel_current;
+    if (!task || !task->process || !task->process->host || !task->process->host->mem)
+        return NULL;
+    if (task_out) *task_out = task;
+    return task->process->host->mem;
+}
+
+static int portable_reserve_guard_at(const GuestMemory *memory, uint64_t address, uint64_t size) {
+    (void)memory;
+    KernelTask *task = NULL;
+    const HostMem *mem = current_mem(&task);
+    if (!mem || !mem->map) return -LINUX_ENOSYS;
+    uint64_t args[6] = {
+        address, size, 0,
+        PORTABLE_MAP_PRIVATE | PORTABLE_MAP_ANONYMOUS | PORTABLE_MAP_FIXED_NOREPLACE,
+        (uint64_t)-1, 0,
+    };
+    int64_t res = mem->map(task, args);
+    return res < 0 ? (int)res : 0;
+}
+
+static void portable_release_guard_at(const GuestMemory *memory, uint64_t address, uint64_t size) {
+    (void)memory;
+    KernelTask *task = NULL;
+    const HostMem *mem = current_mem(&task);
+    if (mem && mem->unmap) (void)mem->unmap(task, address, size);
+}
+
+static int portable_remap_copy(const GuestMemory *memory, uint64_t target, uint64_t source, uint64_t size) {
+    KernelTask *task = NULL;
+    const HostMem *mem = current_mem(&task);
+    if (!mem || !mem->map || !size) return -LINUX_EINVAL;
+    uint64_t args[6] = {
+        target, size, PORTABLE_PROT_READ | PORTABLE_PROT_WRITE,
+        PORTABLE_MAP_PRIVATE | PORTABLE_MAP_ANONYMOUS | PORTABLE_MAP_FIXED,
+        (uint64_t)-1, 0,
+    };
+    int64_t mapped = mem->map(task, args);
+    if (mapped < 0) return (int)mapped;
+    unsigned char buf[16384];
+    for (uint64_t off = 0; off < size;) {
+        size_t chunk = (size - off) < sizeof(buf) ? (size_t)(size - off) : sizeof(buf);
+        if (guest_copy_in(memory, source + off, buf, chunk) ||
+            guest_copy_out(memory, target + off, buf, chunk))
+            return -LINUX_EFAULT;
+        off += chunk;
+    }
+    return 0;
+}
+
+static int portable_remap_private(const GuestMemory *memory, uint64_t target, uint64_t source, uint64_t size) {
+    return portable_remap_copy(memory, target, source, size);
+}
+
+static int portable_remap_shared(const GuestMemory *memory, uint64_t target, uint64_t source, uint64_t size,
+                                 uint32_t *maximum) {
+    int err = portable_remap_copy(memory, target, source, size);
+    if (!err && maximum) *maximum = PORTABLE_PROT_READ | PORTABLE_PROT_WRITE | PORTABLE_PROT_EXEC;
+    return err;
+}
+
+typedef struct {
+    CacheMapping mapping;
+    int32_t fd;
+} PortableCacheSeg;
+
+static int cmp_cache_seg(const void *a, const void *b) {
+    uint64_t la = ((const PortableCacheSeg *)a)->mapping.address;
+    uint64_t lb = ((const PortableCacheSeg *)b)->mapping.address;
+    return (la > lb) - (la < lb);
+}
+
+static uint64_t darwin_prot_to_linux(uint32_t p) {
+    return ((p & 1u) ? PORTABLE_PROT_READ : 0u) |
+           ((p & 2u) ? PORTABLE_PROT_WRITE : 0u) |
+           ((p & 4u) ? PORTABLE_PROT_EXEC : 0u);
+}
+
+static int portable_map_shared_cache(GuestMemory *memory, const CacheFile *files, size_t file_count,
+                                     uint64_t mappings, size_t mapping_count, uint64_t *base,
+                                     int *protected_code) {
+    if (!memory || !files || !file_count || !mapping_count || mapping_count > DARWIN_CACHE_MAX_MAPPINGS || !base)
+        return -LINUX_EINVAL;
+    KernelTask *task = NULL;
+    const HostMem *mem = current_mem(&task);
+    if (!mem || !mem->map || !mem->unmap) return -LINUX_ENOSYS;
+
+    PortableCacheSeg *segs = calloc(mapping_count, sizeof(*segs));
+    if (!segs) return -LINUX_ENOMEM;
+
+    const uint64_t mask = memory->page_size - 1;
+    size_t idx = 0;
+    int err = 0;
+    for (size_t i = 0; i < file_count && !err; ++i) {
+        if (!files[i].mapping_count || files[i].mapping_count > mapping_count - idx) {
+            err = -LINUX_EINVAL;
+            break;
+        }
+        for (uint32_t j = 0; j < files[i].mapping_count; ++j, ++idx) {
+            CacheMapping *m = &segs[idx].mapping;
+            if (guest_copy_in(memory, mappings + idx * sizeof(*m), m, sizeof(*m))) {
+                err = -LINUX_EFAULT;
+                break;
+            }
+            if (!m->size || ((m->address | m->size) & mask)) {
+                err = -LINUX_EINVAL;
+                break;
+            }
+            segs[idx].fd = files[i].fd;
+        }
+    }
+    if (!err && idx != mapping_count) err = -LINUX_EINVAL;
+    if (err) {
+        free(segs);
+        return err;
+    }
+
+    qsort(segs, mapping_count, sizeof(*segs), cmp_cache_seg);
+    uint64_t first = segs[0].mapping.address;
+    uint64_t last_end = segs[mapping_count - 1].mapping.address + segs[mapping_count - 1].mapping.size;
+    if (last_end <= first) {
+        free(segs);
+        return -LINUX_EINVAL;
+    }
+    uint64_t span = last_end - first;
+
+    uint64_t reserve_args[6] = {
+        0, span, 0, PORTABLE_MAP_PRIVATE | PORTABLE_MAP_ANONYMOUS, (uint64_t)-1, 0,
+    };
+    int64_t chosen = mem->map(task, reserve_args);
+    if (chosen < 0) {
+        free(segs);
+        return (int)chosen;
+    }
+
+    for (size_t i = 0; i < mapping_count; ++i) {
+        const CacheMapping *m = &segs[i].mapping;
+        uint64_t dest = (uint64_t)chosen + (m->address - first);
+        uint64_t prot = darwin_prot_to_linux(m->init_prot);
+        uint64_t map_prot = m->slide_size ? (prot | PORTABLE_PROT_READ | PORTABLE_PROT_WRITE) : prot;
+        uint64_t flags = PORTABLE_MAP_PRIVATE | PORTABLE_MAP_FIXED |
+                         (segs[i].fd < 0 ? PORTABLE_MAP_ANONYMOUS : 0u);
+        uint64_t args[6] = {
+            dest, m->size, map_prot, flags,
+            segs[i].fd < 0 ? (uint64_t)-1 : (uint64_t)segs[i].fd,
+            segs[i].fd < 0 ? 0 : m->file_offset,
+        };
+        int64_t res = mem->map(task, args);
+        if (res < 0) {
+            err = (int)res;
+            break;
+        }
+        if (m->slide_size) {
+            unsigned char *info = malloc((size_t)m->slide_size);
+            if (!info) {
+                err = -LINUX_ENOMEM;
+                break;
+            }
+            if (guest_copy_in(memory, m->slide_address, info, (size_t)m->slide_size)) {
+                free(info);
+                err = -LINUX_EFAULT;
+                break;
+            }
+            unsigned char *seg_host = guest_memory_data(memory, dest);
+            if (!seg_host ||
+                darwin_cache_rebase_v5(seg_host, (size_t)m->size, info, (size_t)m->slide_size,
+                                       first, (uintptr_t)chosen, span, NULL) != 0) {
+                free(info);
+                err = -LINUX_EINVAL;
+                break;
+            }
+            free(info);
+            if (map_prot != prot && mem->protect) (void)mem->protect(task, dest, m->size, prot);
+        }
+    }
+
+    if (err) {
+        (void)mem->unmap(task, (uint64_t)chosen, span);
+        free(segs);
+        return err;
+    }
+
+    *base = (uint64_t)chosen;
+    if (protected_code) *protected_code = 0;
+    free(segs);
+    return 0;
+}
+
+static int portable_futex_wait_until(const GuestMemory *memory, uint64_t address, uint32_t expected,
+                                     const KernelTimespec *deadline, uint32_t tid) {
+    (void)tid;
+    KernelTask *task = kernel_current;
+    if (!task || !task->process || !task->process->futex_words || !task->process->futex_words->wait)
+        return -LINUX_ENOSYS;
+    return task->process->futex_words->wait(task->process->futex_words, task, memory, address, expected, deadline, 0);
+}
+
 static void portable_unlock_before_wait(void) {
     if (kernel_current && kernel_current->process)
         kernel_darwin_abi_unlock(kernel_current->process);
@@ -140,8 +434,10 @@ static void portable_lock_after_wait(void) {
 }
 
 const DarwinHost darwin_portable_host = {
+    .sysctl_mib = portable_sysctl_mib,
     .sysctl_read = portable_sysctl_read,
     .read_host_info = portable_read_host_info,
+    .read_host_statistics = portable_read_host_statistics,
     .timebase = portable_timebase,
     .absolute_ticks = portable_ticks,
     .continuous_ticks = portable_ticks,
@@ -149,6 +445,14 @@ const DarwinHost darwin_portable_host = {
     .register_signature = portable_register_signature,
     .validate_library = portable_validate_library,
     .immutable_code = portable_immutable_code,
+    .file_volume = portable_file_volume,
+    .root_device_status = portable_root_device_status,
+    .map_shared_cache = portable_map_shared_cache,
     .unlock_before_wait = portable_unlock_before_wait,
     .lock_after_wait = portable_lock_after_wait,
+    .reserve_guard_at = portable_reserve_guard_at,
+    .release_guard_at = portable_release_guard_at,
+    .remap_private = portable_remap_private,
+    .remap_shared = portable_remap_shared,
+    .futex_wait_until = portable_futex_wait_until,
 };
