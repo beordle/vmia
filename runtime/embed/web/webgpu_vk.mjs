@@ -1202,7 +1202,8 @@ export class WebGPUVk {
     }
     // Clamp vertex attributes whose format size exceeds arrayStride - offset (OpenGL allows
     // binding narrower vertex streams to wider vec4 inputs; WebGPU zero/one-fills missing lanes).
-    const vFmtBytes = f => (f.endsWith('x4') ? (f.startsWith('float32') || f.startsWith('uint32') || f.startsWith('sint32') ? 16 : f.includes('16') ? 8 : 4)
+    const vFmtBytes = f => (f === 'unorm10-10-10-2' ? 4
+      : f.endsWith('x4') ? (f.startsWith('float32') || f.startsWith('uint32') || f.startsWith('sint32') ? 16 : f.includes('16') ? 8 : 4)
       : f.endsWith('x3') ? 12
       : f.endsWith('x2') ? (f.startsWith('float32') || f.startsWith('uint32') || f.startsWith('sint32') ? 8 : f.includes('16') ? 4 : 2)
       : (f.startsWith('float32') || f.startsWith('uint32') || f.startsWith('sint32') ? 4 : 2));
@@ -1606,15 +1607,17 @@ export class WebGPUVk {
     const dw = Math.max(1, dst.width >>> dstMip), dh = Math.max(1, dst.height >>> dstMip);
     this.endRenderPass();
     if (!this.#activeEnc) this.#activeEnc = this.#device.createCommandEncoder();
-    // Fast path: 1:1 non-flipped same-format copy
+    // Fast path: 1:1 non-flipped same-format copy (supports sub-rects and integer/depth formats)
+    const cw = sx1 - sx0, ch = sy1 - sy0;
     if (src.sampleCount === 1 && dst.sampleCount === 1 && src.format === dst.format &&
-        sx0 === 0 && sy0 === 0 && dx0 === 0 && dy0 === 0 &&
-        sx1 === sw && sy1 === sh && dx1 === dw && dy1 === dh &&
-        sx1 === dx1 && sy1 === dy1 && typeof this.#activeEnc.copyTextureToTexture === 'function') {
+        sx0 >= 0 && sy0 >= 0 && dx0 >= 0 && dy0 >= 0 && cw > 0 && ch > 0 &&
+        (dx1 - dx0) === cw && (dy1 - dy0) === ch &&
+        sx0 + cw <= sw && sy0 + ch <= sh && dx0 + cw <= dw && dy0 + ch <= dh &&
+        typeof this.#activeEnc.copyTextureToTexture === 'function') {
       this.#activeEnc.copyTextureToTexture(
-        {texture: src.texture, mipLevel: srcMip},
-        {texture: dst.texture, mipLevel: dstMip},
-        [sw, sh],
+        {texture: src.texture, mipLevel: srcMip, origin: [sx0, sy0, 0]},
+        {texture: dst.texture, mipLevel: dstMip, origin: [dx0, dy0, 0]},
+        [cw, ch],
       );
       this.#lastRenderedImgId = dstId;
       return 0;
@@ -2183,19 +2186,37 @@ export class WebGPUVk {
         const numVA = Math.min(view.getUint32(p + 36, true), 16);
         const vkVertFmt = f => {
           switch (f) {
-            case 100: return 'float32';
-            case 103: return 'float32x2';
-            case 106: return 'float32x3';
-            case 109: return 'float32x4';
+            case 16:  return 'unorm8x2';
+            case 17:  return 'snorm8x2';
+            case 20:  return 'uint8x2';
+            case 21:  return 'sint8x2';
             case 37:  return 'unorm8x4';
+            case 38:  return 'snorm8x4';
+            case 41:  return 'uint8x4';
+            case 42:  return 'sint8x4';
+            case 64:  return 'unorm10-10-10-2';
+            case 77:  return 'unorm16x2';
+            case 78:  return 'snorm16x2';
+            case 81:  return 'uint16x2';
+            case 82:  return 'sint16x2';
+            case 83:  return 'float16x2';
+            case 91:  return 'unorm16x4';
+            case 92:  return 'snorm16x4';
+            case 95:  return 'uint16x4';
+            case 96:  return 'sint16x4';
+            case 97:  return 'float16x4';
             case 98:  return 'uint32';
             case 99:  return 'sint32';
+            case 100: return 'float32';
             case 101: return 'uint32x2';
             case 102: return 'sint32x2';
+            case 103: return 'float32x2';
             case 104: return 'uint32x3';
             case 105: return 'sint32x3';
+            case 106: return 'float32x3';
             case 107: return 'uint32x4';
             case 108: return 'sint32x4';
+            case 109: return 'float32x4';
             default:  return 'float32x4';
           }
         };
