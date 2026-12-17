@@ -886,6 +886,10 @@ engine/wasm_jit/emit_aarch64.c
 
 [wasm32-aot-tool]
 tools/wasm32_aot.c
+engine/wasm_jit/module.c
+engine/wasm_jit/instrument.c
+engine/wasm_jit/emit_aarch64.c
+engine/wasm_jit/emit_x86_64.c
 
 [wasm32-jit-x86_64]
 engine/wasm_jit/module.c

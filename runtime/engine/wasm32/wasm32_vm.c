@@ -1530,11 +1530,12 @@ static void jit_get_mem_cb(void *ctx, uint8_t **out_mem, size_t *out_bytes) {
 static const Wasm32AotModule *vm_find_aot(const Wasm32Vm *vm, const char *name, uint32_t nfuncs,
                                           uint32_t nimp_funcs, int is_main) {
     if (!vm || vm->naot_mods == 0) return NULL;
-    // Pass 1: exact name match (plus "main" alias for main_inst)
+    // Pass 1: exact name match (for main_inst, also match vm->main_path and "main" alias)
     for (uint32_t i = 0; i < vm->naot_mods; ++i) {
         const Wasm32AotEntry *e = &vm->aot_mods[i];
         if (!e->aot || !e->name) continue;
         int name_ok = (name && strcmp(e->name, name) == 0) ||
+                      (is_main && vm->main_path && vm->main_path[0] && strcmp(e->name, vm->main_path) == 0) ||
                       (is_main && strcmp(e->name, "main") == 0);
         if (!name_ok) continue;
         if (nfuncs == 0 || (e->aot->func_count == nfuncs && e->aot->import_func_count == nimp_funcs)) {
@@ -2934,6 +2935,20 @@ void wasm32_vm_register_aot(Wasm32Vm *vm, const Wasm32AotModule *aot) {
     (void)wasm32_vm_register_aot_named(vm, "main", aot);
 }
 
+int wasm32_vm_register_aot_bundle(Wasm32Vm *vm, const Wasm32AotBundle *bundle) {
+    if (!vm || !bundle) return -1;
+    for (uint32_t i = 0; i < bundle->count; ++i) {
+        const Wasm32AotBundleEntry *ent = &bundle->entries[i];
+        if (!ent->path || !ent->module) continue;
+        if (wasm32_vm_register_aot_named(vm, ent->path, ent->module) != 0) return -1;
+        const char *slash = strrchr(ent->path, '/');
+        if (slash && slash[1] != '\0') {
+            if (wasm32_vm_register_aot_named(vm, slash + 1, ent->module) != 0) return -1;
+        }
+    }
+    return 0;
+}
+
 int wasm32_vm_run(Wasm32Vm *vm, const uint8_t *raw_wasm, size_t raw_size,
                   int enable_asyncify, char *err_buf, size_t err_cap) {
     if (raw_wasm && raw_size > 0) {
@@ -2946,7 +2961,7 @@ int wasm32_vm_run(Wasm32Vm *vm, const uint8_t *raw_wasm, size_t raw_size,
     WasmJitInstrumentResult ares = {0};
     const uint8_t *use_bytes = raw_wasm;
     size_t use_size = raw_size;
-    const Wasm32AotModule *main_aot = vm_find_aot(vm, "main", 0, 0, 1);
+    const Wasm32AotModule *main_aot = vm_find_aot(vm, (vm->main_path && vm->main_path[0]) ? vm->main_path : "main", 0, 0, 1);
     if (main_aot && main_aot->inst_wasm && main_aot->inst_wasm_size > 0) {
         use_bytes = main_aot->inst_wasm;
         use_size = main_aot->inst_wasm_size;

@@ -321,6 +321,8 @@ Wasm32JitUnit *wasm32_jit_compile(const Wasm32JitCompileArgs *args, size_t *out_
     u->inst.import_ctx = u;
 #if defined(VMIA_WASM32_JIT_A64)
     u->inst.helpers = wasm_jit_a64_helpers();
+#elif defined(VMIA_WASM32_JIT_X64)
+    u->inst.helpers = wasm_jit_x64_helpers();
 #endif
 
     if (out_code_used) *out_code_used = u->comp.code_bytes;
@@ -330,7 +332,7 @@ Wasm32JitUnit *wasm32_jit_compile(const Wasm32JitCompileArgs *args, size_t *out_
 
 Wasm32JitUnit *wasm32_jit_attach_aot(const Wasm32JitAotArgs *args, uint32_t *out_compiled_count) {
     if (out_compiled_count) *out_compiled_count = 0;
-#if defined(VMIA_WASM32_JIT_A64)
+#if defined(VMIA_WASM32_JIT_A64) || defined(VMIA_WASM32_JIT_X64)
     if (!args || !args->code_base || !args->func_offsets || args->func_count == 0) return NULL;
 
     Wasm32JitUnit *u = (Wasm32JitUnit *)calloc(1, sizeof(*u));
@@ -395,7 +397,11 @@ Wasm32JitUnit *wasm32_jit_attach_aot(const Wasm32JitAotArgs *args, uint32_t *out
     u->inst.ext_atomic_notify = bridge_ext_atomic_notify;
     u->inst.ext_atomic_wait = bridge_ext_atomic_wait;
     u->inst.import_ctx = u;
+#if defined(VMIA_WASM32_JIT_A64)
     u->inst.helpers = wasm_jit_a64_helpers();
+#elif defined(VMIA_WASM32_JIT_X64)
+    u->inst.helpers = wasm_jit_x64_helpers();
+#endif
 
     if (out_compiled_count) *out_compiled_count = compiled;
     return u;
