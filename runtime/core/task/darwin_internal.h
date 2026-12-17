@@ -213,4 +213,52 @@ int darwin_ulock_owner_error(KernelTask *task, uint64_t address, uint32_t expect
 
 int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint64_t args[6], int byname);
 
+// ---- Process / Audit Helpers (defined in darwin_syscall.c) --------------------------------------
+
+DarwinAuditInfo darwin_audit_info(const KernelTask *task);
+
+// ---- Mach Ports / IPC / VM Traps (defined in darwin_mach.c) -------------------------------------
+
+int darwin_activity_ids(KernelTask *task, const DarwinHost *darwin, const uint64_t args[8]);
+int64_t darwin_identitysvc(const DarwinHost *darwin, const uint64_t args[8]);
+int darwin_iokit_port_mod_refs(KernelTask *task, const DarwinHost *darwin, const uint64_t args[6]);
+uint32_t darwin_mach_import(DarwinAbiState *state, uint32_t channel, int once);
+int darwin_mach_rpc(KernelTask *task, const DarwinHost *darwin, const uint64_t args[8]);
+void darwin_mach_send_once_notify(DarwinAbiState *state, DarwinPort *port);
+int darwin_mach_vm(KernelTask *task, int64_t number, const uint64_t args[6]);
+int darwin_object_port(const DarwinPort *port);
+int darwin_port_construct(KernelTask *task, const uint64_t args[6]);
+int darwin_port_deallocate_name(KernelTask *task, const DarwinHost *darwin, uint64_t target_task, uint32_t name);
+int darwin_port_destruct(DarwinAbiState *state, const DarwinHost *darwin, const uint64_t args[8]);
+int darwin_port_get_attributes_trap(const GuestMemory *memory, DarwinAbiState *state, const uint64_t args[6]);
+int darwin_port_guard(DarwinAbiState *state, const uint64_t args[8], int guard);
+int darwin_port_insert_send(DarwinAbiState *state, const uint64_t args[8]);
+int darwin_port_move_member(DarwinAbiState *state, const uint64_t args[8]);
+int darwin_port_request_notification(KernelTask *task, const DarwinHost *darwin, const uint64_t args[8]);
+int darwin_port_set_member(DarwinAbiState *state, const uint64_t args[8], int insert);
+int darwin_port_type(const GuestMemory *memory, DarwinAbiState *state, const uint64_t args[8]);
+int darwin_receive_port_create(const GuestMemory *memory, DarwinAbiState *state, uint64_t address, uint32_t options, uint32_t limit, uint64_t guard, int kind);
+int darwin_resolve_bootstrap(KernelTask *task, uint32_t name, DarwinBootstrapPort *bootstrap);
+int darwin_resolve_special_channel(KernelTask *task, uint32_t name, uint32_t *channel);
+int darwin_semaphore_trap(const DarwinHost *darwin, DarwinAbiState *state, int64_t number, const uint64_t args[8]);
+int darwin_semwait_signal(const DarwinHost *darwin, DarwinAbiState *state, const uint64_t args[8]);
+uint32_t *darwin_system_send_refs(DarwinAbiState *state, uint32_t name);
+DarwinPort *darwin_task_send_right(DarwinAbiState *state, uint32_t kind, int32_t pid, uint64_t identity);
+void darwin_task_send_rollback(DarwinAbiState *state, DarwinPort *port);
+int darwin_task_voucher(const GuestMemory *memory, DarwinAbiState *state, const uint64_t args[8]);
+DarwinPort *darwin_thread_right(DarwinAbiState *state, uint32_t name);
+int64_t darwin_timer_trap(KernelTask *task, const DarwinHost *darwin, int64_t number, const uint64_t args[8]);
+int64_t darwin_ulock(KernelTask *task, const DarwinHost *darwin, int64_t number, const uint64_t args[8]);
+
+// ---- Spawn / Signals / Fileports (defined in darwin_spawn.c) ------------------------------------
+
+int64_t darwin_fileport_makefd(KernelTask *task, const uint64_t args[8]);
+int64_t darwin_fileport_makeport(KernelTask *task, const uint64_t args[8]);
+int darwin_mac_syscall(KernelTask *task, const DarwinHost *darwin, const uint64_t args[8]);
+void darwin_sandbox_references_clear(DarwinAbiState *state);
+int darwin_sigaction(KernelTask *task, const uint64_t args[8]);
+int darwin_sigprocmask(KernelTask *task, const uint64_t args[8]);
+int64_t darwin_spawn(KernelTask *task, const DarwinHost *darwin, const uint64_t args[8]);
+int darwin_sysv_ipc(KernelTask *task, enum KernelDarwinSandboxSysVOp kind);
+
 #endif

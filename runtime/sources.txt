@@ -455,11 +455,13 @@ core/task/darwin_pasteboard.c
 core/task/darwin_psynch.c
 core/task/darwin_trustd.c
 core/task/darwin_xpc_launch.c
+core/task/darwin_mach.c
 core/task/darwin_mdns.c
 core/task/darwin_necp.c
 core/task/darwin_program.c
 core/task/darwin_snapshot.c
 core/task/darwin_socket.c
+core/task/darwin_spawn.c
 core/task/darwin_surface.c
 core/task/darwin_syscall.c
 core/task/darwin_sysctl.c
@@ -1287,9 +1289,11 @@ core/task/darwin_bootstrap.c
 core/task/darwin_fs.c
 core/task/darwin_iokit.c
 core/task/darwin_kqueue.c
+core/task/darwin_mach.c
 core/task/darwin_psynch.c
 core/task/darwin_snapshot.c
 core/task/darwin_socket.c
+core/task/darwin_spawn.c
 core/task/darwin_syscall.c
 core/task/darwin_sysctl.c
 
