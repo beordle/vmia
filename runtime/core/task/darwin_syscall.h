@@ -462,6 +462,9 @@ typedef struct {
     struct DarwinKeventWait *kevent_waiters;
     uint32_t *active_channel_ports;
     size_t active_channel_count, active_channel_cap;
+    uint64_t ready_ports[DARWIN_PORT_WORDS];  // bit set iff port[slot].messages != NULL
+    uint64_t armed_timers[DARWIN_PORT_WORDS]; // bit set iff port[slot].timer == DARWIN_TIMER_ARMED
+    uint32_t ready_port_count, armed_timer_count;
     uint32_t restartable_count, restartable_sync;
     uint32_t audit_graphics, audit_refs;
     uint32_t last_activity_id;

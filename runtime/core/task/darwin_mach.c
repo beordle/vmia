@@ -142,6 +142,44 @@ void darwin_port_set_kind(DarwinAbiState *state, DarwinPort *port, uint32_t kind
     }
 }
 
+enum { DARWIN_TIMER_IDLE = 1, DARWIN_TIMER_ARMED };
+
+static inline void darwin_port_mark_ready(DarwinAbiState *state, uint32_t slot) {
+    uint64_t bit = UINT64_C(1) << (slot & 63u);
+    uint64_t *w = &state->ready_ports[slot >> 6];
+    if (!(*w & bit)) {
+        *w |= bit;
+        ++state->ready_port_count;
+    }
+}
+
+static inline void darwin_port_clear_ready(DarwinAbiState *state, uint32_t slot) {
+    uint64_t bit = UINT64_C(1) << (slot & 63u);
+    uint64_t *w = &state->ready_ports[slot >> 6];
+    if (*w & bit) {
+        *w &= ~bit;
+        if (state->ready_port_count) --state->ready_port_count;
+    }
+}
+
+static inline void darwin_port_mark_timer_armed(DarwinAbiState *state, uint32_t slot) {
+    uint64_t bit = UINT64_C(1) << (slot & 63u);
+    uint64_t *w = &state->armed_timers[slot >> 6];
+    if (!(*w & bit)) {
+        *w |= bit;
+        ++state->armed_timer_count;
+    }
+}
+
+static inline void darwin_port_clear_timer_armed(DarwinAbiState *state, uint32_t slot) {
+    uint64_t bit = UINT64_C(1) << (slot & 63u);
+    uint64_t *w = &state->armed_timers[slot >> 6];
+    if (*w & bit) {
+        *w &= ~bit;
+        if (state->armed_timer_count) --state->armed_timer_count;
+    }
+}
+
 static void darwin_track_channel_port(DarwinAbiState *state, DarwinPort *port) {
     if (!port || port->active_channel_pos) return;
     if (state->active_channel_count == state->active_channel_cap) {
@@ -176,6 +214,8 @@ void darwin_port_clear(DarwinAbiState *state, DarwinPort *port) {
     if (!port || !port->name) return;
     uint32_t slot = port->slot;
     darwin_untrack_channel_port(state, port);
+    darwin_port_clear_ready(state, slot);
+    darwin_port_clear_timer_armed(state, slot);
     darwin_port_unlink_name(state, port);
     darwin_port_unlink_channel(state, port);
     if (port->members) darwin_port_unlink_set(state, port);
@@ -190,6 +230,8 @@ static void darwin_port_replace_keep_name(DarwinAbiState *state, DarwinPort *por
     uint32_t old_channel = port->channel;
     uint16_t saved_channel_next = port->channel_next;
     darwin_untrack_channel_port(state, port);
+    darwin_port_clear_ready(state, port->slot);
+    darwin_port_clear_timer_armed(state, port->slot);
     if (port->members) darwin_port_unlink_set(state, port);
     darwin_port_unlink_kind(state, port);
     if (old_channel && replacement.channel != old_channel) darwin_port_unlink_channel(state, port);
@@ -197,6 +239,8 @@ static void darwin_port_replace_keep_name(DarwinAbiState *state, DarwinPort *por
     replacement.active_channel_pos = 0;
     if (old_channel && replacement.channel == old_channel) replacement.channel_next = saved_channel_next;
     *port = replacement;
+    if (port->messages) darwin_port_mark_ready(state, port->slot);
+    if (port->timer == DARWIN_TIMER_ARMED) darwin_port_mark_timer_armed(state, port->slot);
     if (replacement.channel && replacement.channel != old_channel) darwin_port_link_channel(state, port);
     if (port->channel_owner || port->dead_name_notify || port->send_possible_notify ||
         port->send_possible_armed || port->no_senders_notify)
@@ -218,12 +262,18 @@ void darwin_rebuild_port_indices(DarwinAbiState *state) {
     state->iokit_port_head = 0;
     state->task_port_head = 0;
     state->active_channel_count = 0;
+    memset(state->ready_ports, 0, sizeof(state->ready_ports));
+    memset(state->armed_timers, 0, sizeof(state->armed_timers));
+    state->ready_port_count = 0;
+    state->armed_timer_count = 0;
     for (uint32_t i = state->port_slots; i > 0; --i) {
         uint32_t slot = i - 1u;
         DarwinPort *port = darwin_port_at(state, slot);
         port->name_next = port->channel_next = port->set_next = port->kind_next = port->active_channel_pos = 0;
         if (port->name) {
             port->slot = slot;
+            if (port->messages) darwin_port_mark_ready(state, slot);
+            if (port->timer == DARWIN_TIMER_ARMED) darwin_port_mark_timer_armed(state, slot);
             darwin_port_link_name(state, port);
             darwin_port_link_channel(state, port);
             if (port->members) darwin_port_link_set(state, port);
@@ -411,7 +461,10 @@ static void darwin_mach_release_objects(DarwinAbiState *state, const KernelChann
 static void darwin_mach_pop(DarwinAbiState *state, const DarwinHost *darwin, DarwinPort *port) {
     DarwinMachPacket *packet = port->messages;
     port->messages = packet->next;
-    if (!port->messages) port->last_message = NULL;
+    if (!port->messages) {
+        port->last_message = NULL;
+        darwin_port_clear_ready(state, port->slot);
+    }
     --port->message_count;
     if (port->senders) kernel_blocker_signal(port->senders->blocker, 0);
     // Removing a packet only creates queue capacity. It does not change
@@ -1033,7 +1086,10 @@ void darwin_mach_enqueue(KernelTask *task, const DarwinHost *darwin,
                    0, (uint32_t)packet->header.id, 0, 0);
     }
     if (port->last_message) port->last_message->next = packet;
-    else port->messages = packet;
+    else {
+        port->messages = packet;
+        darwin_port_mark_ready(&task->process->darwin, port->slot);
+    }
     port->last_message = packet;
     ++port->message_count;
     darwin_mach_signal_receivers(&task->process->darwin, port);
@@ -2858,8 +2914,6 @@ static int darwin_mach_send_local(KernelTask *task, const DarwinHost *darwin,
     return DARWIN_KERN_SUCCESS;
 }
 
-enum { DARWIN_TIMER_IDLE = 1, DARWIN_TIMER_ARMED };
-
 static void darwin_timer_check(KernelTask *task, const DarwinHost *darwin,
                                DarwinPort *port, int64_t now, int64_t *deadline) {
     if (port->timer != DARWIN_TIMER_ARMED) return;
@@ -2868,6 +2922,7 @@ static void darwin_timer_check(KernelTask *task, const DarwinHost *darwin,
         return;
     }
     port->timer = DARWIN_TIMER_IDLE;
+    darwin_port_clear_timer_armed(&task->process->darwin, port->slot);
     if (port->messages) return;
     enum { TIMER_MESSAGE_BODY = 3 * sizeof(uint64_t) };
     DarwinMachPacket *packet = darwin_mach_packet_alloc(&task->process->darwin, TIMER_MESSAGE_BODY);
@@ -2903,6 +2958,7 @@ int64_t darwin_timer_trap(KernelTask *task, const DarwinHost *darwin,
     if (number == -94) {
         uint64_t expiration = port->timer == DARWIN_TIMER_ARMED ? port->timer_expiration : 0;
         port->timer = DARWIN_TIMER_IDLE;
+        darwin_port_clear_timer_armed(state, port->slot);
         return args[1] && guest_copy_out(task->process->memory, args[1], &expiration, sizeof(expiration)) ?
                DARWIN_KERN_FAILURE : DARWIN_KERN_SUCCESS;
     }
@@ -2919,13 +2975,14 @@ int64_t darwin_timer_trap(KernelTask *task, const DarwinHost *darwin,
     port->timer_expiration = expiration;
     port->timer_deadline = ns > INT64_MAX ? INT64_MAX : (int64_t)ns;
     port->timer = DARWIN_TIMER_ARMED;
+    darwin_port_mark_timer_armed(state, port->slot);
     darwin_mach_signal_receivers(state, port);
     return DARWIN_KERN_SUCCESS;
 }
 
 DarwinPort *darwin_mach_ready_port(DarwinAbiState *state, DarwinPort *port) {
     if (port->kind == DARWIN_PORT_RECEIVE) return port->messages ? port : NULL;
-    if (!port->members || !state->port_slots) return NULL;
+    if (!port->members || !state->port_slots || !state->ready_port_count) return NULL;
     size_t total_words = (state->port_slots + 63) / 64;
     if (total_words > DARWIN_PORT_WORDS) total_words = DARWIN_PORT_WORDS;
     size_t start_slot = port->sequence % state->port_slots;
@@ -2933,7 +2990,8 @@ DarwinPort *darwin_mach_ready_port(DarwinAbiState *state, DarwinPort *port) {
     size_t start_bit = start_slot % 64;
     for (size_t pass = 0; pass <= total_words; ++pass) {
         size_t word = (start_word + pass) % total_words;
-        uint64_t members = port->members[word];
+        uint64_t members = port->members[word] & state->ready_ports[word];
+        if (!members) continue;
         if (pass == 0 && start_bit) members &= ~((UINT64_C(1) << start_bit) - 1);
         else if (pass == total_words) {
             if (!start_bit) break;
@@ -2960,11 +3018,12 @@ static int64_t darwin_mach_check_timers(KernelTask *task, const DarwinHost *darw
         darwin_timer_check(task, darwin, port, now, &deadline);
     } else if (port->members) {
         DarwinAbiState *state = &task->process->darwin;
+        if (!state->armed_timer_count) return deadline;
         size_t total_words = (state->port_slots + 63) / 64;
         if (total_words > DARWIN_PORT_WORDS) total_words = DARWIN_PORT_WORDS;
         int64_t now = -1;
         for (size_t word = 0; word < total_words; ++word) {
-            for (uint64_t members = port->members[word]; members; members &= members - 1) {
+            for (uint64_t members = port->members[word] & state->armed_timers[word]; members; members &= members - 1) {
                 DarwinPort *m = darwin_port_at(state, 64 * word + (size_t)__builtin_ctzll(members));
                 if (m->timer == DARWIN_TIMER_ARMED) {
                     if (now < 0) now = kernel_clock_monotonic_ns();
