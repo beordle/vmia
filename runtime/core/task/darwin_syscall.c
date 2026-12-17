@@ -12280,34 +12280,12 @@ static int darwin_iokit_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPo
 
 static int darwin_vm_region_find(const GuestMemory *memory, uint64_t addr, uint64_t *out_start,
                                  uint64_t *out_size, unsigned *out_perms, uint64_t *out_offset) {
-    int found = 0;
-    uint64_t best_start = 0, best_size = 0, best_offset = 0;
-    unsigned best_perms = 0;
-    for (size_t i = 0; i < memory->region_count; ++i) {
-        const GuestRegion *r = guest_region_at(memory, i);
-        if (!r->size) continue;
-        if (r->start.value + r->size <= addr) continue;
-        // A Darwin mapping may have been appended after higher-address regions.
-        if (found && r->start.value >= best_start) continue;
-        best_start = r->start.value;
-        best_size = r->size;
-        best_perms = r->permissions;
-        best_offset = r->offset;
-        found = 1;
-    }
-    if (memory->stack.size && memory->stack.start.value + memory->stack.size > addr &&
-        (!found || memory->stack.start.value < best_start)) {
-        best_start = memory->stack.start.value;
-        best_size = memory->stack.size;
-        best_perms = GUEST_READ | GUEST_WRITE;
-        best_offset = 0;
-        found = 1;
-    }
-    if (!found) return 0;
-    *out_start = best_start;
-    *out_size = best_size;
-    *out_perms = best_perms;
-    *out_offset = best_offset;
+    GuestRegion best;
+    if (!mm_region_at_or_after(memory, addr, &best)) return 0;
+    *out_start = best.start.value;
+    *out_size = best.size;
+    *out_perms = best.permissions;
+    *out_offset = best.offset;
     return 1;
 }
 

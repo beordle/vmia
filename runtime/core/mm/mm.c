@@ -45,6 +45,38 @@ const GuestRegion *mm_region_from(const GuestMemory *memory, uint64_t addr) {
     return guest_region_next(memory, NULL);
 }
 
+int mm_region_at_or_after(const GuestMemory *memory, uint64_t addr, GuestRegion *out) {
+    if (!memory) return 0;
+    int found = 0;
+    GuestRegion best = {0};
+    if (region_indexed(memory)) {
+        const GuestRegion *r = region_bound(memory, addr, NULL, NULL);
+        while (r && !r->size) r = guest_region_next(memory, r);
+        if (r) {
+            best = *r;
+            found = 1;
+        }
+    } else {
+        for (size_t i = 0; i < memory->region_count; ++i) {
+            const GuestRegion *r = guest_region_at(memory, i);
+            if (!r->size || r->start.value + r->size <= addr) continue;
+            if (found && r->start.value >= best.start.value) continue;
+            best = *r;
+            found = 1;
+        }
+    }
+    if (memory->stack.size && memory->stack.start.value + memory->stack.size > addr &&
+        (!found || memory->stack.start.value < best.start.value)) {
+        best = memory->stack;
+        best.permissions = GUEST_READ | GUEST_WRITE;
+        best.offset = 0;
+        found = 1;
+    }
+    if (!found) return 0;
+    if (out) *out = best;
+    return 1;
+}
+
 int mm_range_free(const GuestMemory *memory, uint64_t start, uint64_t size) {
     if (!size || size > UINT64_MAX - start) return 0;
     uint64_t end = start + size;

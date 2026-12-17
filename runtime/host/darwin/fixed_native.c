@@ -3114,17 +3114,9 @@ static void classify_fault(const GuestMemory *memory, int sig, unsigned esr, uin
         // protection faults deliver SIGSEGV while true past-EOF file faults stay SIGBUS.
         int is_write = (ec == 0x24) && ((esr & 0x40u) != 0);
         unsigned need = is_write ? GUEST_WRITE : (ec == 0x20 ? GUEST_EXEC : GUEST_READ);
-        size_t nregs = memory->region_count;
-        int matched = 0, perm_denied = 0;
-        for (size_t i = 0; i < nregs; ++i) {
-            const GuestRegion *entry = guest_region_at(memory, i);
-            uint64_t lo = entry->start.value;
-            if (guest_addr >= lo && guest_addr - lo < entry->size) {
-                matched = 1;
-                if ((entry->permissions & need) != need) perm_denied = 1;
-                break;
-            }
-        }
+        size_t index = 0;
+        int matched = mm_find_region(memory, guest_addr, &index);
+        int perm_denied = matched && ((guest_region_at(memory, index)->permissions & need) != need);
         if (perm_denied || !matched) {
             *linux_sig = 11; // Linux SIGSEGV
             *code = perm_denied ? SEGV_ACCERR_ : SEGV_MAPERR_;

@@ -19,6 +19,10 @@ int mm_find_region(const GuestMemory *memory, uint64_t addr, size_t *out_index);
 // first region in storage order when unindexed, or NULL if none.
 const GuestRegion *mm_region_from(const GuestMemory *memory, uint64_t addr);
 
+// Returns 1 and writes the lowest-address tracked region (including guest stack) whose end
+// lies strictly above `addr`, or 0 if none exists. O(log N) when indexed.
+int mm_region_at_or_after(const GuestMemory *memory, uint64_t addr, GuestRegion *out);
+
 // Returns 1 iff [start, start + size) does not overlap any tracked region or guest stack.
 int mm_range_free(const GuestMemory *memory, uint64_t start, uint64_t size);
 
