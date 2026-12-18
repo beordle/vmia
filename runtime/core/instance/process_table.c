@@ -235,7 +235,7 @@ void kernel_ptable_darwin_boot_salt(KernelProcessTable *table, uint64_t salt[2])
 static void signal_group(KernelProcessTable *table, int32_t pgid, int signal);
 static void detach_tracees(KernelProcessTable *table, Notices *notices, int32_t tracer, int32_t tgid);
 static KernelPtraceRecord *trace_at(KernelPidTable *records, const KernelPidRecord *record);
-static int thread_exit_traced(KernelProcessTable *table, Notices *notices, KernelPidRecord *record);
+static int thread_exit_traced(KernelProcessTable *table, Notices *notices, KernelPidRecord *record, int32_t status);
 static void exit_reported(KernelProcessTable *table, Notices *notices, KernelPidRecord *record);
 static void trace_ends(KernelPidTable *records, Notices *notices, KernelPidRecord *record, int process_ends);
 static void remote_ends(KernelPidTable *records, Notices *notices, int32_t tid, int32_t tgid);
@@ -1647,6 +1647,10 @@ static int32_t surviving_thread(KernelPidTable *records, int32_t pid) {
 }
 
 void kernel_ptable_remove_thread(KernelProcessTable *table, int32_t tid) {
+    kernel_ptable_remove_thread_status(table, tid, 0);
+}
+
+void kernel_ptable_remove_thread_status(KernelProcessTable *table, int32_t tid, int32_t status) {
     Notices notices = {.count = 0};
     lock(table);
     KernelPidTable *records = table->records;
@@ -1655,7 +1659,8 @@ void kernel_ptable_remove_thread(KernelProcessTable *table, int32_t tid) {
         int32_t pid = record->tgid;
         detach_tracees(table, &notices, tid, 0); // the thread traced them, not its process
         trace_ends(records, &notices, record, 0);
-        if (record->kind == KERNEL_PID_THREAD && !thread_exit_traced(table, &notices, record)) release(records, record);
+        if (record->kind == KERNEL_PID_THREAD && !thread_exit_traced(table, &notices, record, status))
+            release(records, record);
         else if (record->kind != KERNEL_PID_THREAD) record->leader_exited = 1;
         int32_t next = surviving_thread(records, pid);
         int moved = 0;
@@ -1739,6 +1744,23 @@ int32_t kernel_ptable_exec(KernelProcessTable *table, int32_t pid, int32_t tid, 
             kernel_userns_release(&records->user_namespaces, process->cred.user_namespace);
             process->cred = thread->cred; // move the namespace reference to the new leader
             thread->cred.user_namespace = 0;
+            // Move ptrace state from the execing non-leader thread to the leader (pid), as Linux's
+            // de_thread() moves ptracer/ptrace onto the surviving group leader.
+            KernelPtraceRecord *leader_trace = trace_at(records, process);
+            KernelPtraceRecord *thread_trace = trace_at(records, thread);
+            uint32_t leader_wake = atomic_load_explicit(&leader_trace->wake, memory_order_relaxed);
+            *leader_trace = *thread_trace;
+            atomic_store_explicit(&leader_trace->wake, leader_wake, memory_order_relaxed);
+            uint32_t thread_wake = atomic_load_explicit(&thread_trace->wake, memory_order_relaxed);
+            memset(thread_trace, 0, sizeof(*thread_trace));
+            atomic_store_explicit(&thread_trace->wake, thread_wake, memory_order_relaxed);
+            if (leader_trace->tracer)
+                atomic_fetch_or_explicit(&process->work, KERNEL_PID_WORK_NEW, memory_order_release);
+            // Any tracee whose tracer was this non-leader thread now has the leader (pid) as tracer.
+            for (unsigned index = 0; index < used_slots(records); ++index) {
+                KernelPtraceRecord *t = &records->ptrace[index];
+                if (records->records[index].state != KERNEL_PID_FREE && t->tracer == tid) t->tracer = pid;
+            }
         }
         remove_threads(records, &notices, pid);
         // A new address space: what was asked of the old one is not answered from this one.
@@ -1971,10 +1993,13 @@ static void detach_tracees(KernelProcessTable *table, Notices *notices, int32_t 
             exit_reported(table, notices, record);
             continue;
         }
+        int exitkill = (trace->options & (1u << 20)) != 0; // PTRACE_O_EXITKILL
         int stopped = trace->stopped;
         uint32_t wake = atomic_load_explicit(&trace->wake, memory_order_relaxed);
         memset(trace, 0, sizeof(*trace));
         atomic_store_explicit(&trace->wake, wake, memory_order_relaxed);
+        if (exitkill && notices->namespace_member_count < KERNEL_PID_SLOTS)
+            notices->namespace_members[notices->namespace_member_count++] = record->tgid;
         if (stopped) wake_tracee(records, notices, record);
     }
 }
@@ -1986,18 +2011,18 @@ static void trace_ends(KernelPidTable *records, Notices *notices, KernelPidRecor
     remote_ends(records, notices, record->id, process_ends ? record->id : 0);
 }
 
-// Thread `record`, not its process's first, ends: a traced one stays, a zombie, until its tracer's
-// wait (with __WALL or __WCLONE) has seen it end, as Linux's exit_notify keeps it. 1 when it stays.
-// Its status is 0: the table is not told how it ended (kernel_ptable_remove_thread).
-static int thread_exit_traced(KernelProcessTable *table, Notices *notices, KernelPidRecord *record) {
+// Thread `record`, not its process's first, ends with `status`: a traced one stays, a zombie, until
+// its tracer's wait (with __WALL or __WCLONE) has seen it end, as Linux's exit_notify keeps it.
+static int thread_exit_traced(KernelProcessTable *table, Notices *notices, KernelPidRecord *record, int32_t status) {
     KernelPidTable *records = table->records;
     KernelPtraceRecord *trace = trace_at(records, record);
     if (!trace->tracer || !find_process(records, trace->tracer_tgid)) return 0;
+    int32_t code = status & 0xff;
     record->state = KERNEL_PID_ZOMBIE;
     record->exiting = 1;
     trace->exited = trace->report = 1;
-    trace->status = 0;
-    notice_parent(table, notices, trace->tracer_tgid, record, CLD_EXITED, 0);
+    trace->status = code << 8;
+    notice_parent(table, notices, trace->tracer_tgid, record, CLD_EXITED, code);
     return 1;
 }
 

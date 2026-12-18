@@ -273,6 +273,27 @@ static void check_tracer_exit(void) {
            "the tracee of a tracer that ended did not run on");
 }
 
+static void check_exitkill(void) {
+    pid_t tracee = waiting_child();
+    pid_t tracer = fork();
+    if (tracer == 0) {
+        if (request(PTRACE_SEIZE, tracee, 0, PTRACE_O_EXITKILL)) _exit(errno == EPERM && yama_scope() >= 1 ? 6 : 5);
+        _exit(0); // ends while tracing with PTRACE_O_EXITKILL
+    }
+    int status = 0;
+    if (waitpid(tracer, &status, 0) == tracer && WIFEXITED(status) && WEXITSTATUS(status) == 6) {
+        printf("skip tracer-exitkill: Yama's ptrace_scope lets only a descendant be attached to\n");
+        kill(tracee, SIGKILL);
+        waitpid(tracee, NULL, 0);
+        return;
+    }
+    int tracer_done = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    int tstatus = 0;
+    int reaped = waitpid(tracee, &tstatus, 0) == tracee;
+    report("tracer-exitkill", tracer_done && reaped && WIFSIGNALED(tstatus) && WTERMSIG(tstatus) == SIGKILL,
+           "tracee with PTRACE_O_EXITKILL was not killed with SIGKILL when tracer exited");
+}
+
 // ---- Registers and memory (step 2) ------------------------------------------------------------
 
 static volatile uint64_t poked = 0x1122334455667788;
@@ -802,6 +823,7 @@ int main(int argc, char **argv) {
     check_stop_in_call(0);
     check_attach();
     check_tracer_exit();
+    check_exitkill();
     check_registers();
 #if defined(__x86_64__)
     check_step_xstate_debugreg();

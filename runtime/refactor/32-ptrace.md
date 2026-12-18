@@ -214,11 +214,11 @@ x86-64 的 FS、GS 基址在引擎的线程状态里，不在 `GuestContext` 里
 
    待做（与 Linux 不同的地方；都只在被跟踪时走，修了也不影响没被跟踪的程序的性能）：
 
-   容易的，照现有结构补上即可：
-   - [ ] 被跟踪的非主线程退出时报给 tracer 的状态总是 0：`thread_exit_traced` 记下线程 `exit` 的值；
-   - [ ] `PTRACE_O_EXITKILL` 接受但不起作用：tracer 结束时 `detach_tracees` 对带这个选项的 tracee 发 SIGKILL 而不是解除；
-   - [ ] 新线程在出生停止之前可能已经执行了几条指令（但没有系统调用）：线程开始时和新程序开始时一样，按 `kernel_signal_deliverable` 先进安全点（Linux、Windows worker 的 clone 路径）；
-   - [ ] 非主线程 `execve` 后跟踪关系没有跟着换成主线程的 tid：exec 时把跟踪记录搬到新 tid。
+   容易的（已补齐）：
+   - [x] 被跟踪的非主线程退出时报给 tracer 的真实退出码：`kernel_ptable_remove_thread_status` 把 `KernelTask.exit_code` 交给 `thread_exit_traced`；
+   - [x] `PTRACE_O_EXITKILL`：tracer 结束时 `detach_tracees` 对带这个选项的 tracee 进程发 `SIGKILL`；
+   - [x] 新线程在出生停止之前先进安全点：`kernel_task_link` 调用 `kernel_ptrace_program_started` 置 `trapped`，Linux 与 Windows worker 在线程入口按 `kernel_signal_deliverable` 先进安全点；
+   - [x] 非主线程 `execve` 后跟踪关系迁移到主线程 tid：`kernel_ptable_exec` 把 `KernelPtraceRecord` 从非主线程搬到主线程槽位并更新其所跟踪对象的 `tracer`。
 
    要改结构的：
    - [ ] 返回停止时被打断的调用显示为 `EINTR`，Linux 显示内部的 `ERESTART*`（tracer 改 `rax` 会影响是否重启）：返回停止前保留原值，停止之后再由投递决定重启还是 `EINTR`；

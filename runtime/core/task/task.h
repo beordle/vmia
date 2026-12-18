@@ -228,6 +228,8 @@ typedef struct KernelTask {
     // The guest's tid (gettid), from the process table: the pid for a process's first thread.
     // Once the task is in its process (kernel_task_link), changed only through kernel_task_set_tid.
     int32_t tid;
+    // The thread's exit(2) status byte, reported to its tracer by thread_exit_traced.
+    int32_t exit_code;
     // What its system calls have to do besides running (core/task/observe.h): the word of its
     // process table record, or `own_work` without one. Bound as it joins a process or its tid
     // changes (kernel_observe_bind); read before each call.
