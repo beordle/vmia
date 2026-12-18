@@ -15,6 +15,7 @@
 #import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
+#import <objc/message.h>
 #import <objc/runtime.h>
 
 #include <stdint.h>
@@ -36,6 +37,7 @@ typedef struct {
 
 static VmiaCompWindow g_windows[VMIA_COMP_MAX_WINDOWS];
 static BOOL g_started = NO;
+static BOOL g_in_tick = NO;
 static BOOL g_use_gpu = NO;
 static id<MTLDevice> g_mtl_device = nil;
 static NSTimer *g_ns_timer = nil;
@@ -142,6 +144,114 @@ static BOOL render_window_gpu(CALayer *rootLayer, VmiaCompWindow *slot, uint32_t
     return YES;
 }
 
+static void draw_tinted_image(CGContextRef cg, CGRect rect, id contents) {
+    if (!contents) return;
+    SEL imgSel = NSSelectorFromString(@"image");
+    SEL tintSel = NSSelectorFromString(@"tint");
+    if (![contents respondsToSelector:imgSel]) return;
+    CGImageRef img = ((CGImageRef (*)(id, SEL))objc_msgSend)(contents, imgSel);
+    if (!img) return;
+    CGColorRef tint = NULL;
+    if ([contents respondsToSelector:tintSel]) {
+        tint = ((CGColorRef (*)(id, SEL))objc_msgSend)(contents, tintSel);
+    }
+    CGContextSaveGState(cg);
+    if (tint) {
+        CGContextClipToMask(cg, rect, img);
+        CGContextSetFillColorWithColor(cg, tint);
+        CGContextFillRect(cg, rect);
+    } else {
+        CGContextDrawImage(cg, rect, img);
+    }
+    CGContextRestoreGState(cg);
+}
+
+// Walks the CALayer tree directly so SwiftUI / macOS 26 Tahoe elements skipped by
+// CALayer -renderInContext: (zero-size non-masking container layers, CATintedImage text/symbols,
+// CASDFElementLayer Liquid Glass backdrops, and nested CAShapeLayer icons) render accurately in CPU
+// mode without requiring a host Metal GPU.
+static void render_swiftui_overlay(CALayer *l, CALayer *rootLayer, CGContextRef cg, CGFloat parentAlpha, int pass) {
+    if (!l || l.hidden) return;
+    CGFloat alpha = parentAlpha * l.opacity;
+    if (alpha <= 0.001) return;
+    const char *cn = object_getClassName(l);
+    if (pass == 0 && strstr(cn, "CASDFElementLayer")) {
+        CGRect r = [l convertRect:l.bounds toLayer:rootLayer];
+        if (r.size.width >= 8.0 && r.size.height >= 8.0) {
+            CGFloat rad = l.cornerRadius;
+            if (rad <= 0.0) rad = (r.size.width < r.size.height ? r.size.width : r.size.height) * 0.5;
+            if (rad > r.size.width * 0.5) rad = r.size.width * 0.5;
+            if (rad > r.size.height * 0.5) rad = r.size.height * 0.5;
+            CGPathRef p = CGPathCreateWithRoundedRect(r, rad, rad, NULL);
+            if (p) {
+                CGContextSaveGState(cg);
+                CGContextSetAlpha(cg, alpha);
+                CGContextAddPath(cg, p);
+                if (l.backgroundColor) {
+                    CGContextSetFillColorWithColor(cg, l.backgroundColor);
+                } else {
+                    CGContextSetRGBFillColor(cg, 0.24, 0.24, 0.26, 0.88);
+                }
+                CGContextFillPath(cg);
+                CGContextAddPath(cg, p);
+                CGContextSetRGBStrokeColor(cg, 1.0, 1.0, 1.0, 0.16);
+                CGContextSetLineWidth(cg, 1.0);
+                CGContextStrokePath(cg);
+                CGContextRestoreGState(cg);
+                CGPathRelease(p);
+            }
+        }
+    } else if (pass == 1) {
+        id c = l.contents;
+        id del = l.delegate;
+        int is_swiftui = (strstr(cn, "SwiftUI") != NULL) ||
+                         (del && strstr(object_getClassName(del), "SwiftUI") != NULL);
+        if (c && is_swiftui && !l.compositingFilter && !strcmp(object_getClassName(c), "CATintedImage")) {
+            CGRect r = [l convertRect:l.bounds toLayer:rootLayer];
+            if (r.size.width > 0.5 && r.size.height > 0.5) {
+                CGContextSaveGState(cg);
+                CGContextSetAlpha(cg, alpha);
+                draw_tinted_image(cg, r, c);
+                CGContextRestoreGState(cg);
+            }
+        } else if ([l isKindOfClass:[CAShapeLayer class]]) {
+            CAShapeLayer *sl = (CAShapeLayer *)l;
+            if (sl.path) {
+                CGRect r = [l convertRect:l.bounds toLayer:rootLayer];
+                if (r.size.width > 0.5 && r.size.height > 0.5) {
+                    CGContextSaveGState(cg);
+                    CGContextSetAlpha(cg, alpha);
+                    CGPoint p0 = [l convertPoint:CGPointMake(0, 0) toLayer:rootLayer];
+                    CGPoint px = [l convertPoint:CGPointMake(1, 0) toLayer:rootLayer];
+                    CGPoint py = [l convertPoint:CGPointMake(0, 1) toLayer:rootLayer];
+                    CGAffineTransform t = CGAffineTransformMake(px.x - p0.x, px.y - p0.y,
+                                                                py.x - p0.x, py.y - p0.y,
+                                                                p0.x, p0.y);
+                    CGContextConcatCTM(cg, t);
+                    if (sl.fillColor) {
+                        CGContextAddPath(cg, sl.path);
+                        CGContextSetFillColorWithColor(cg, sl.fillColor);
+                        if ([sl.fillRule isEqualToString:kCAFillRuleEvenOdd])
+                            CGContextEOFillPath(cg);
+                        else
+                            CGContextFillPath(cg);
+                    }
+                    if (sl.strokeColor && sl.lineWidth > 0.0) {
+                        CGContextAddPath(cg, sl.path);
+                        CGContextSetStrokeColorWithColor(cg, sl.strokeColor);
+                        CGContextSetLineWidth(cg, sl.lineWidth);
+                        CGContextStrokePath(cg);
+                    }
+                    CGContextRestoreGState(cg);
+                }
+            }
+        }
+    }
+    for (CALayer *sub in l.sublayers) {
+        render_swiftui_overlay(sub, rootLayer, cg, alpha, pass);
+    }
+}
+
 static void render_window_cpu(NSWindow *win, NSView *rootView, VmiaCompWindow *slot,
                               CGFloat lw, CGFloat lh, uint32_t pw, uint32_t ph) {
     kern_return_t lkr = IOSurfaceLock(slot->surface, 0, NULL);
@@ -191,6 +301,8 @@ static void render_window_cpu(NSWindow *win, NSView *rootView, VmiaCompWindow *s
         if (rootView.layer) {
             @try {
                 [rootView.layer renderInContext:cg];
+                render_swiftui_overlay(rootView.layer, rootView.layer, cg, 1.0, 0);
+                render_swiftui_overlay(rootView.layer, rootView.layer, cg, 1.0, 1);
             } @catch (NSException *ex) {
                 (void)ex;
             }
@@ -214,7 +326,9 @@ static void render_window_cpu(NSWindow *win, NSView *rootView, VmiaCompWindow *s
 static void vmia_compositor_tick(void) {
     @autoreleasepool {
         static int tick_logs = 0;
-        if (!NSApp) return;
+        if (!NSApp || g_in_tick) return;
+        g_in_tick = YES;
+        @try {
         NSArray<NSWindow *> *wins = [NSApp windows];
         if (g_log && tick_logs < 6) {
             ++tick_logs;
@@ -250,6 +364,9 @@ static void vmia_compositor_tick(void) {
             if (!render_window_gpu(rootView.layer, slot, pw, ph)) {
                 render_window_cpu(win, rootView, slot, b.size.width, b.size.height, pw, ph);
             }
+        }
+        } @finally {
+            g_in_tick = NO;
         }
     }
 }
