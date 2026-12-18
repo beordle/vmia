@@ -1025,51 +1025,58 @@ int darwin_carenderserver_notify(KernelTask *task, uint32_t server_port,
                                  uint64_t send_address, uint32_t bits,
                                  uint32_t id, uint32_t sent) {
     (void)id;
-    if (!(bits & 0x80000000u) || sent < 28) return DARWIN_KERN_SUCCESS;
     DarwinAbiState *state = &task->process->darwin;
     const GuestMemory *memory = task->process->memory;
     uint32_t target_wid = ws_active_wid;
     uint32_t ca_cid = ca_lookup_client(server_port);
     WsWindow *bound = ws_find_window_by_ca(ca_cid);
     if (bound) target_wid = bound->wid;
-    uint32_t desc_count = 0;
-    if (guest_copy_in(memory, send_address + 24, &desc_count, sizeof(desc_count)))
-        return DARWIN_KERN_SUCCESS;
-    if (desc_count > 64) desc_count = 64;
-    uint64_t off = 28;
-    for (uint32_t i = 0; i < desc_count && off + 12 <= sent; ++i) {
-        unsigned char desc[16];
-        size_t avail = (sent - off) >= 16 ? 16 : 12;
-        if (guest_copy_in(memory, send_address + off, desc, avail)) break;
-        uint8_t dtype = desc[11];
-        if (dtype == 0) {
-            // MACH_MSG_PORT_DESCRIPTOR (12 bytes): present any attached IOSurface port.
-            uint32_t pname = 0;
-            memcpy(&pname, desc, 4);
-            DarwinPort *p = darwin_port(state, pname);
-            if (p && p->kind == DARWIN_PORT_SURFACE)
-                (void)kernel_darwin_surface_present_object_for_window(task, p->object, target_wid);
-            off += 12;
-        } else if (dtype == 2) {
-            // MACH_MSG_OOL_PORTS_DESCRIPTOR (16 bytes): array of port names in guest memory.
-            uint64_t arr_va = 0;
-            uint32_t cnt = 0;
-            memcpy(&arr_va, desc, 8);
-            memcpy(&cnt, desc + 12, 4);
-            if (cnt > 64) cnt = 64;
-            for (uint32_t j = 0; j < cnt; ++j) {
-                uint32_t pname = 0;
-                if (guest_copy_in(memory, arr_va + (uint64_t)j * 4u, &pname, 4)) break;
-                DarwinPort *p = darwin_port(state, pname);
-                if (p && p->kind == DARWIN_PORT_SURFACE)
-                    (void)kernel_darwin_surface_present_object_for_window(task, p->object, target_wid);
+    int presented = 0;
+    if ((bits & 0x80000000u) && sent >= 28) {
+        uint32_t desc_count = 0;
+        if (!guest_copy_in(memory, send_address + 24, &desc_count, sizeof(desc_count))) {
+            if (desc_count > 64) desc_count = 64;
+            uint64_t off = 28;
+            for (uint32_t i = 0; i < desc_count && off + 12 <= sent; ++i) {
+                unsigned char desc[16];
+                size_t avail = (sent - off) >= 16 ? 16 : 12;
+                if (guest_copy_in(memory, send_address + off, desc, avail)) break;
+                uint8_t dtype = desc[11];
+                if (dtype == 0) {
+                    // MACH_MSG_PORT_DESCRIPTOR (12 bytes): present any attached IOSurface port.
+                    uint32_t pname = 0;
+                    memcpy(&pname, desc, 4);
+                    DarwinPort *p = darwin_port(state, pname);
+                    if (p && p->kind == DARWIN_PORT_SURFACE) {
+                        if (!kernel_darwin_surface_present_object_for_window(task, p->object, target_wid))
+                            ++presented;
+                    }
+                    off += 12;
+                } else if (dtype == 2) {
+                    // MACH_MSG_OOL_PORTS_DESCRIPTOR (16 bytes): array of port names in guest memory.
+                    uint64_t arr_va = 0;
+                    uint32_t cnt = 0;
+                    memcpy(&arr_va, desc, 8);
+                    memcpy(&cnt, desc + 12, 4);
+                    if (cnt > 64) cnt = 64;
+                    for (uint32_t j = 0; j < cnt; ++j) {
+                        uint32_t pname = 0;
+                        if (guest_copy_in(memory, arr_va + (uint64_t)j * 4u, &pname, 4)) break;
+                        DarwinPort *p = darwin_port(state, pname);
+                        if (p && p->kind == DARWIN_PORT_SURFACE) {
+                            if (!kernel_darwin_surface_present_object_for_window(task, p->object, target_wid))
+                                ++presented;
+                        }
+                    }
+                    off += 16;
+                } else {
+                    // OOL / OOL_VOLATILE / GUARDED_PORT descriptors are 16 bytes on LP64.
+                    off += 16;
+                }
             }
-            off += 16;
-        } else {
-            // OOL / OOL_VOLATILE / GUARDED_PORT descriptors are 16 bytes on LP64.
-            off += 16;
         }
     }
+    if (!presented) (void)kernel_darwin_surface_present_dirty(task, target_wid);
     return DARWIN_KERN_SUCCESS;
 }
 

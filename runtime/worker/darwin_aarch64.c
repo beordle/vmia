@@ -77,7 +77,8 @@ static const char *const sandboxes[] = {"app-sandbox", "none", NULL};
 const RunHost instance_host = {.platform = "linux/arm64", .handoff_platform = "linux/amd64", .sandboxes = sandboxes,
                                .empty_root = true, .pack_root = true, .cache_policy = true,
                                .serial = true, .names = true, .detach = true, .exec = true, .snapshot = true,
-                               .publish = true, .gui = true, .gui_host = true, .gpu = true, .audio = true};
+                               .publish = true, .gui = true, .gui_host = true, .gpu = true, .audio = true,
+                               .boot_darwin = true};
 
 // Where the process's memory is (host/darwin/window_memory.h). A guest window, an experiment
 // (refactor/22-single-process.md, sections 13 and 14), used by default for fresh HV guests: the process's memory in one
@@ -261,7 +262,7 @@ int darwin_worker_main(const WorkerStart *start) {
         if (!ir_jit_x86_64)
             darwin_space_randomize(&execution.space, darwin_guest_process()->instance);
     }
-    int boot_darwin = getenv("ELFRUN_DARWIN_INIT") != NULL;
+    int boot_darwin = start->boot_darwin || getenv("ELFRUN_DARWIN_INIT") != NULL;
     if (!restoring) {
         KernelProcess *process = darwin_guest_process();
         KernelProcessTable *table = kernel_cred_table(process);

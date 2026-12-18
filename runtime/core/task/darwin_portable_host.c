@@ -178,11 +178,11 @@ static int copy_sysctl_val(const void *val, size_t len, void *data, size_t *size
 static int portable_sysctl_read(const char *name, void *data, size_t *size) {
     if (!name || !size) return -LINUX_EINVAL;
     if (!strcmp(name, "kern.ostype")) return copy_sysctl_str("Darwin", data, size);
-    if (!strcmp(name, "kern.osrelease")) return copy_sysctl_str("24.0.0", data, size);
+    if (!strcmp(name, "kern.osrelease")) return copy_sysctl_str("25.0.0", data, size);
     if (!strcmp(name, "kern.version"))
-        return copy_sysctl_str("Darwin Kernel Version 24.0.0: VMIA Portable; RELEASE_ARM64_VMIA", data, size);
-    if (!strcmp(name, "kern.osversion")) return copy_sysctl_str("24A335", data, size);
-    if (!strcmp(name, "kern.osproductversion")) return copy_sysctl_str("15.0", data, size);
+        return copy_sysctl_str("Darwin Kernel Version 25.0.0: VMIA Portable; RELEASE_ARM64_VMIA", data, size);
+    if (!strcmp(name, "kern.osversion")) return copy_sysctl_str("25A354", data, size);
+    if (!strcmp(name, "kern.osproductversion")) return copy_sysctl_str("26.0", data, size);
     if (!strcmp(name, "hw.machine")) return copy_sysctl_str("arm64", data, size);
     if (!strcmp(name, "hw.model")) return copy_sysctl_str("VirtualMac2,1", data, size);
     if (!strcmp(name, "hw.ncpu") || !strcmp(name, "hw.activecpu") ||

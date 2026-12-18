@@ -736,6 +736,56 @@ static void test_debug_options(void) {
     CHECK(!debug_option("shadow-stats"));
 }
 
+static void test_boot_darwin(void) {
+    // Unified CLI: `boot-darwin`, `run --boot`, and `run --root DIR /sbin/launchd` all produce
+    // the exact same VMIA_RUN + RunSpec.boot_darwin specification.
+    Line line = parse("boot-darwin", "/tmp/macroot", "--upper", "/tmp/up", "--control", "/tmp/ctl.sock",
+                      "--unsandboxed", "--record", "/tmp/boot.rec", "--record-full", NULL);
+    CHECK_EQ(line.result, 0);
+    CHECK_EQ(line.command.kind, VMIA_RUN);
+    CHECK(line.command.spec.boot_darwin);
+    CHECK_EQ(line.command.spec.root_kind, RUN_ROOT_DIRECTORY);
+    CHECK_STR(line.command.spec.root.host, "/tmp/macroot");
+    CHECK_STR(line.command.spec.upper, "/tmp/up");
+    CHECK_STR(line.command.spec.control_socket, "/tmp/ctl.sock");
+    CHECK(line.command.spec.unsafe);
+    CHECK_STR(line.command.spec.record, "/tmp/boot.rec");
+    CHECK_EQ(line.command.spec.record_full, 1);
+    CHECK_EQ(line.command.spec.argv.count, 1);
+    if (line.command.spec.argv.count == 1) CHECK_STR(line.command.spec.argv.items[0], "/sbin/launchd");
+    done(&line);
+
+    line = parse("boot-darwin", "/tmp/macroot", "--restore", "/tmp/snap.vmia", "--lazy", NULL);
+    CHECK_EQ(line.result, 0);
+    CHECK_EQ(line.command.kind, VMIA_RUN);
+    CHECK(line.command.spec.boot_darwin && line.command.spec.restore_lazy);
+    CHECK_STR(line.command.spec.restore, "/tmp/snap.vmia");
+    CHECK_EQ(line.command.spec.argv.count, 0);
+    done(&line);
+
+    line = parse("run", "--boot", "--root", "/tmp/macroot", "--upper", "/tmp/up", NULL);
+    CHECK_EQ(line.result, 0);
+    CHECK(line.command.spec.boot_darwin);
+    CHECK_EQ(line.command.spec.argv.count, 1);
+    if (line.command.spec.argv.count == 1) CHECK_STR(line.command.spec.argv.items[0], "/sbin/launchd");
+    done(&line);
+
+    line = parse("run", "--root", "/tmp/macroot", "/sbin/launchd", NULL);
+    CHECK_EQ(line.result, 0);
+    CHECK(line.command.spec.boot_darwin);
+    done(&line);
+
+    // Host without boot_darwin rejects cleanly via run_spec_check.
+    static const char *const no_sb[] = {"none", NULL};
+    const RunHost linux_host = {.platform = "linux/arm64", .sandboxes = no_sb};
+    char msg[256];
+    line = parse("boot-darwin", "/tmp/macroot", NULL);
+    CHECK_EQ(line.result, 0);
+    CHECK_EQ(run_spec_check(&line.command.spec, &linux_host, msg, sizeof(msg)), -1);
+    CHECK(strstr(msg, "boot-darwin") != NULL);
+    done(&line);
+}
+
 int main(void) {
     test_shell();
     test_default_environment();
@@ -750,5 +800,6 @@ int main(void) {
     test_instances();
     test_compile_and_others();
     test_debug_options();
+    test_boot_darwin();
     return check_result();
 }

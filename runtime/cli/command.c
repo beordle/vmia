@@ -49,6 +49,10 @@ const char vmia_usage[] =
     "  --gui[=SETTINGS], --gpu, --audio, --serial HOST GUEST\n"
     "  --gui=host                  use macOS display services on Apple Silicon (experimental)\n"
     "  --sandbox KIND              the host's sandbox for the instance's processes\n"
+    "  --boot                      boot a full Darwin rootfs (/sbin/launchd + WindowServer)\n"
+    "  --control SOCKET            explicit control socket path for a booted Darwin instance\n"
+    "  --vp-key-fd FD              file descriptor holding the 32-byte volume protection key\n"
+    "  --unsandboxed               skip OS sandboxing (alias for --unsafe)\n"
     "  --record /PATH              create a live, bounded VMIA recording (macOS and Linux)\n"
     "  --record-full               include all syscall and HV entry/exit events\n"
     "  --record-tid TID            record only this guest TID\n"
@@ -112,6 +116,11 @@ static const Option options[] = {
     {"--serial", FOR_RUN | FOR_RESTORE, 2, false},
     {"--sandbox", FOR_RUN | FOR_RESTORE, 1, false},
     {"--unsafe", FOR_RUN | FOR_RESTORE, 0, false},
+    {"--unsandboxed", FOR_RUN | FOR_RESTORE, 0, false},
+    {"--boot", FOR_RUN, 0, false},
+    {"--control", FOR_RUN | FOR_RESTORE, 1, false},
+    {"--vp-key-fd", FOR_RUN | FOR_RESTORE, 1, false},
+    {"--restore", FOR_RUN, 1, false},
     {"--record", FOR_RUN | FOR_RESTORE, 1, false},
     {"--record-full", FOR_RUN | FOR_RESTORE, 0, false},
     {"--record-tid", FOR_RUN | FOR_RESTORE, 1, false},
@@ -120,7 +129,7 @@ static const Option options[] = {
     {"--remap", FOR_RESTORE, 1, false},
     {"--standby", FOR_RESTORE, 1, false},
     {"--handoff", FOR_RUN | FOR_RESTORE, 0, false},
-    {"--lazy", FOR_RESTORE, 0, false},
+    {"--lazy", FOR_RUN | FOR_RESTORE, 0, false},
     {"--eager", FOR_RESTORE, 0, false},
     {"--yes", FOR_RESTORE, 0, false},
 };
@@ -249,7 +258,16 @@ static int apply(const Report *report, const Option *option, char **values, RunS
     else if (!strcmp(name, "--audio")) spec->audio = true;
     else if (!strcmp(name, "--serial")) failed = run_spec_add_serial(spec, &(RunSerial){values[0], values[1]});
     else if (!strcmp(name, "--sandbox")) spec->sandbox = value;
-    else if (!strcmp(name, "--unsafe")) spec->unsafe = true;
+    else if (!strcmp(name, "--unsafe") || !strcmp(name, "--unsandboxed")) spec->unsafe = true;
+    else if (!strcmp(name, "--boot")) spec->boot_darwin = true;
+    else if (!strcmp(name, "--control")) spec->control_socket = value;
+    else if (!strcmp(name, "--vp-key-fd")) {
+        char *end;
+        long fd = strtol(value, &end, 10);
+        if (spec->vp_key_fd || !*value || *end || fd < 3 || fd > 2147483647)
+            return wrong(report, "--vp-key-fd: expected a file descriptor >= 3");
+        spec->vp_key_fd = (int)fd;
+    } else if (!strcmp(name, "--restore")) spec->restore = value;
     else if (!strcmp(name, "--record")) {
         if (*value != '/') return wrong(report, "--record needs an absolute path");
         spec->record = value;
@@ -357,7 +375,56 @@ static int parse_run(const Report *report, bool shell, int argc, char **argv, in
     }
     if (spec->upper && spec->root_kind != RUN_ROOT_DIRECTORY) return wrong(report, "--upper goes with --root");
     if (spec->tty && spec->detach) return wrong(report, "-t and -d do not go together");
-    return take_rest(report, argc, argv, at, &spec->argv);
+    if (take_rest(report, argc, argv, at, &spec->argv)) return -1;
+    if (spec->argv.count > 0 && !strcmp(spec->argv.items[0], "/sbin/launchd")) spec->boot_darwin = true;
+    if (spec->boot_darwin && !spec->restore && !spec->argv.count) {
+        if (run_strings_add(&spec->argv, "/sbin/launchd")) return no_memory(report);
+    }
+    return 0;
+}
+
+static int parse_boot_darwin(const Report *report, int argc, char **argv, int at, VmiaCommand *command) {
+    command->kind = VMIA_RUN;
+    RunSpec *spec = &command->spec;
+    spec->boot_darwin = true;
+    const char *rootfs = NULL;
+    for (int i = at; i < argc; ++i) {
+        if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
+            command->kind = VMIA_HELP;
+            return 0;
+        } else if (!strcmp(argv[i], "--control") && i + 1 < argc) {
+            spec->control_socket = argv[++i];
+        } else if (!strcmp(argv[i], "--vp-key-fd") && i + 1 < argc) {
+            char *end;
+            long fd = strtol(argv[++i], &end, 10);
+            if (spec->vp_key_fd || !*argv[i] || *end || fd < 3 || fd > 2147483647)
+                return wrong(report, "boot-darwin: --vp-key-fd needs a file descriptor >= 3");
+            spec->vp_key_fd = (int)fd;
+        } else if (!strcmp(argv[i], "--record") && i + 1 < argc) {
+            spec->record = argv[++i];
+            if (spec->record[0] != '/') return wrong(report, "--record needs an absolute path");
+        } else if (!strcmp(argv[i], "--record-full")) {
+            spec->record_full = 1;
+        } else if (!strcmp(argv[i], "--upper") && i + 1 < argc) {
+            spec->upper = argv[++i];
+        } else if (!strcmp(argv[i], "--restore") && i + 1 < argc) {
+            spec->restore = argv[++i];
+        } else if (!strcmp(argv[i], "--lazy")) {
+            spec->restore_lazy = true;
+        } else if (!strcmp(argv[i], "--unsandboxed") || !strcmp(argv[i], "--unsafe")) {
+            spec->unsafe = true;
+        } else if (!rootfs && argv[i][0] != '-') {
+            rootfs = argv[i];
+        } else {
+            return wrong(report, "boot-darwin: unexpected argument '%s'", argv[i]);
+        }
+    }
+    if (!rootfs)
+        return wrong(report, "usage: vmia boot-darwin ROOTFS [--vp-key-fd FD] [--record /PATH] [--record-full] [--upper DIR] [--control SOCKET] [--unsandboxed] [--restore SNAP.vmia [--lazy]]");
+    if (take_mount(report, "--root", (char *)rootfs, false, &spec->root)) return -1;
+    spec->root_kind = RUN_ROOT_DIRECTORY;
+    if (!spec->restore && run_strings_add(&spec->argv, "/sbin/launchd")) return no_memory(report);
+    return 0;
 }
 
 static int parse_restore(const Report *report, int argc, char **argv, int at, VmiaCommand *command) {
@@ -430,6 +497,7 @@ int vmia_command_parse(int argc, char **argv, VmiaCommand *command, char *error,
     }
     if (!strcmp(word, "shell")) return parse_run(&report, true, argc, argv, 2, command);
     if (!strcmp(word, "run")) return parse_run(&report, false, argc, argv, 2, command);
+    if (!strcmp(word, "boot-darwin")) return parse_boot_darwin(&report, argc, argv, 2, command);
     if (!strcmp(word, "preflight")) {
         int at = 2;
         command->kind = VMIA_PREFLIGHT;

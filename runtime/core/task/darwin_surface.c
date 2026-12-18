@@ -16,6 +16,7 @@ typedef struct DarwinSurface {
     uint32_t connection, read_locks, write_locks;
     DarwinSurfaceLayout layout;
     uint32_t users, pending_unmaps;
+    uint32_t last_presented_seed;
     uint32_t host_id;
     void *host_ref;
     int (*copy_host_pixels)(void *host_ref, uint8_t *dst, uint32_t width, uint32_t height, uint32_t dst_stride);
@@ -563,6 +564,7 @@ uint32_t kernel_darwin_surface_trap(KernelTask *task, uint32_t connection,
 }
 
 int kernel_darwin_surface_present_object_for_window(KernelTask *task, KernelObjectId object, uint32_t window_id) {
+    kernel_gpu_flush(&task->process->darwin.gpu);
     const DarwinAbiState *state = &task->process->darwin;
     const GuestMemory *memory = task->process->memory;
     for (const DarwinSurface *s = state->surfaces; s; s = s->next) {
@@ -578,6 +580,30 @@ int kernel_darwin_surface_present_object_for_window(KernelTask *task, KernelObje
 
 int kernel_darwin_surface_present_object(KernelTask *task, KernelObjectId object) {
     return kernel_darwin_surface_present_object_for_window(task, object, 0);
+}
+
+int kernel_darwin_surface_present_dirty(KernelTask *task, uint32_t window_id) {
+    DarwinAbiState *state = &task->process->darwin;
+    const GuestMemory *memory = task->process->memory;
+    if (!state->surfaces) return 0;
+    kernel_gpu_flush(&state->gpu);
+    int presented = 0;
+    for (DarwinSurface *s = state->surfaces; s; s = s->next) {
+        if (!s->users || s->layout.width < 64 || s->layout.height < 64) continue;
+        if (s->layout.pixel_format != 0x42475241u && s->layout.pixel_format != 0x42475258u &&
+            s->layout.pixel_format != 0x52474241u) continue;
+        uint32_t seed = 0;
+        (void)guest_copy_in(memory, s->mapping + SEED_OFFSET, &seed, sizeof(seed));
+        if (seed != s->last_presented_seed || s->last_presented_seed == 0) {
+            s->last_presented_seed = seed ? seed : 1u;
+            kernel_darwin_windowserver_present_window(
+                memory, window_id, surface_id(s), s->layout.width, s->layout.height,
+                s->layout.bytes_per_row, s->layout.pixel_format,
+                s->mapping + memory->page_size, s->layout.size);
+            ++presented;
+        }
+    }
+    return presented;
 }
 
 void kernel_darwin_surface_forget(DarwinAbiState *state, int release) {

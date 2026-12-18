@@ -4895,11 +4895,24 @@ int darwin_mach_rpc(KernelTask *task, const DarwinHost *darwin, const uint64_t a
     if ((options & 3) == MACH_SEND && server && server->kind == DARWIN_PORT_DNSSD && server->send_refs)
         return darwin_dnssd_send(task, darwin, server, send_address, sent, bits, id, local);
     if ((options & 3) == MACH_SEND && server && server->send_refs &&
-        server->kind == DARWIN_PORT_WINDOWSERVER)
+        server->kind == DARWIN_PORT_WINDOWSERVER) {
+        if (darwin && darwin->trace_stderr && darwin->service_trace_enabled && darwin->service_trace_enabled()) {
+            char line[128];
+            int n = snprintf(line, sizeof(line), "vmia ws-notify id=0x%x bits=0x%x sent=%u\n", id, bits, sent);
+            if (n > 0) darwin->trace_stderr(line, (size_t)n);
+        }
         return darwin_windowserver_notify(task, send_address, bits, id, sent);
+    }
     if ((options & 3) == MACH_SEND && server && server->send_refs &&
-        server->kind == DARWIN_PORT_CARENDERSERVER)
+        server->kind == DARWIN_PORT_CARENDERSERVER) {
+        if (darwin && darwin->trace_stderr && darwin->service_trace_enabled && darwin->service_trace_enabled()) {
+            char line[128];
+            int n = snprintf(line, sizeof(line), "vmia ca-notify id=0x%x bits=0x%x sent=%u surfaces=%d\n",
+                             id, bits, sent, task->process->darwin.surfaces ? 1 : 0);
+            if (n > 0) darwin->trace_stderr(line, (size_t)n);
+        }
         return darwin_carenderserver_notify(task, destination, send_address, bits, id, sent);
+    }
     if (server && server->kind == DARWIN_PORT_CFPREFSD && server->send_refs &&
         ((options & 3) == MACH_SEND ||
          ((options & 3) == 3 && reply && reply->kind == DARWIN_PORT_RECEIVE && local == receive)))
@@ -5007,10 +5020,22 @@ int darwin_mach_rpc(KernelTask *task, const DarwinHost *darwin, const uint64_t a
         return darwin_configd_rpc(task, send_address, receive_address, local, id, sent, capacity);
     if (server && server->kind == DARWIN_PORT_FSEVENTS && server->send_refs)
         return darwin_fsevents_rpc(task, receive_address, local, id, capacity);
-    if (server && server->kind == DARWIN_PORT_WINDOWSERVER && server->send_refs)
+    if (server && server->kind == DARWIN_PORT_WINDOWSERVER && server->send_refs) {
+        if (darwin && darwin->trace_stderr && darwin->service_trace_enabled && darwin->service_trace_enabled()) {
+            char line[128];
+            int n = snprintf(line, sizeof(line), "vmia ws-rpc id=0x%x sent=%u cap=%u\n", id, sent, capacity);
+            if (n > 0) darwin->trace_stderr(line, (size_t)n);
+        }
         return darwin_windowserver_rpc(task, send_address, receive_address, local, id, sent, capacity);
-    if (server && server->kind == DARWIN_PORT_CARENDERSERVER && server->send_refs)
+    }
+    if (server && server->kind == DARWIN_PORT_CARENDERSERVER && server->send_refs) {
+        if (darwin && darwin->trace_stderr && darwin->service_trace_enabled && darwin->service_trace_enabled()) {
+            char line[128];
+            int n = snprintf(line, sizeof(line), "vmia ca-rpc id=0x%x sent=%u cap=%u\n", id, sent, capacity);
+            if (n > 0) darwin->trace_stderr(line, (size_t)n);
+        }
         return darwin_carenderserver_rpc(task, send_address, receive_address, local, id, sent, capacity);
+    }
     if (vector) return DARWIN_KERN_NOT_SUPPORTED;
     if (server && server->kind == DARWIN_PORT_IOKIT && server->send_refs)
         return darwin_iokit_rpc(task, darwin, server, args[0], local, id, sent, capacity);

@@ -186,51 +186,21 @@ static void install_guest_plugins(const char *worker, const char *upper) {
         (void)copy_file_mode(src_bin, path, 0755);
 }
 
-static int role_boot_darwin(int argc, char **argv) {
-    const char *rootfs = NULL;
-    const char *control = NULL;
-    const char *upper = NULL;
-    InstanceSettings settings = {0};
-    const char *restore_path = NULL;
-    int restore_lazy = 0;
-    int unsandboxed = 0;
-    int vp_fd = -1;
-    for (int i = 2; i < argc; ++i) {
-        if (!strcmp(argv[i], "--control") && i + 1 < argc) {
-            control = argv[++i];
-        } else if (!strcmp(argv[i], "--vp-key-fd") && i + 1 < argc) {
-            char *end;
-            long fd = strtol(argv[++i], &end, 10);
-            if (vp_fd >= 0 || *end || fd < 3 || fd > INT_MAX || fcntl((int)fd, F_SETFD, FD_CLOEXEC) < 0)
-                return 2;
-            vp_fd = (int)fd;
-        } else if (!strcmp(argv[i], "--record") && i + 1 < argc) {
-            settings.record = argv[++i];
-            if (settings.record[0] != '/') return 2;
-        } else if (!strcmp(argv[i], "--record-full")) {
-            settings.record_full = 1;
-        } else if (!strcmp(argv[i], "--upper") && i + 1 < argc) {
-            upper = argv[++i];
-        } else if (!strcmp(argv[i], "--restore") && i + 1 < argc) {
-            restore_path = argv[++i];
-        } else if (!strcmp(argv[i], "--lazy")) {
-            restore_lazy = 1;
-        } else if (!strcmp(argv[i], "--unsandboxed")) {
-            unsandboxed = 1;
-        } else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
-            fputs("usage: vmia boot-darwin ROOTFS [--vp-key-fd FD] [--record /PATH] [--record-full] [--upper DIR] [--control SOCKET] [--unsandboxed] [--restore SNAP.vmia [--lazy]]\n", stdout);
-            return 0;
-        } else if (!rootfs && argv[i][0] != '-') {
-            rootfs = argv[i];
-        } else {
-            fprintf(stderr, "vmia: boot-darwin: unexpected argument '%s'\n", argv[i]);
-            return 2;
-        }
-    }
-    if (!rootfs) {
-        fputs("usage: vmia boot-darwin ROOTFS [--vp-key-fd FD] [--record /PATH] [--record-full] [--upper DIR] [--control SOCKET] [--unsandboxed] [--restore SNAP.vmia [--lazy]]\n", stderr);
-        return 2;
-    }
+static int run_boot_darwin(const RunSpec *spec) {
+    const char *rootfs = spec->root.host;
+    const char *control = spec->control_socket;
+    const char *upper = spec->upper;
+    InstanceSettings settings = {
+        .record = spec->record,
+        .record_full = spec->record_full,
+        .record_tid = spec->record_tid,
+    };
+    const char *restore_path = spec->restore;
+    int restore_lazy = spec->restore_lazy ? 1 : 0;
+    int unsandboxed = spec->unsafe || strcmp(run_spec_sandbox(spec, &instance_host), "none") == 0;
+    int vp_fd = spec->vp_key_fd >= 3 ? spec->vp_key_fd : -1;
+    if (vp_fd >= 0 && fcntl(vp_fd, F_SETFD, FD_CLOEXEC) < 0) return 2;
+    if (!rootfs) return fail("boot-darwin requires --root DIR");
     if (upper) {
         if (!strcmp(rootfs, "/")) {
             char path[PATH_MAX];
@@ -505,7 +475,6 @@ static void keep_command_words(int argc, char **argv) {
 
 int instance_role(int argc, char **argv) {
     keep_command_words(argc, argv);
-    if (argc >= 2 && !strcmp(argv[1], "boot-darwin")) return role_boot_darwin(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "boot-ios")) return role_boot_ios(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "snapshot-darwin")) return role_snapshot_darwin(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "exec-darwin")) return role_exec_darwin(argc, argv);
@@ -1327,6 +1296,7 @@ static const char *prepare_ir_jit_cache_path(const RunSpec *spec, char *out, siz
 }
 
 int instance_run(const RunSpec *spec) {
+    if (spec->boot_darwin) return run_boot_darwin(spec);
     // The viewer consumes Darwin scanout directly. No Wayland server in the worker.
     const char *refused = unsupported(spec);
     if (refused) return fail("%s", refused);
