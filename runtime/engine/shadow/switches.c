@@ -16,5 +16,6 @@ const DebugOptionInfo x86_shadow_debug_options[] = {
     {"shadow-emulate-xsave", NULL,
      "save the guest's vectors with FXSAVE and emulate its XSAVE family, as on a host without XSAVE (Rosetta 2)"},
     {"shadow-host-xsave", NULL, "save the guest's vectors with the host's XSAVE even where it is emulated (measurements)"},
+    {"tsc-hz", "HZ", "tick the guest's TSC at HZ ticks/second (default 1e9); a low constant keeps cycle-timing checks believable"},
     {NULL, NULL, NULL},
 };
