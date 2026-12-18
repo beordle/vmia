@@ -501,6 +501,8 @@ export class WebGPUVk {
   #viewportClipAdj = null;
   #pendingScissor = null;
   #pendingStencilRef = null;
+  #pendingStencilRefFront = 0;
+  #pendingStencilRefBack = 0;
   #pendingBlendConst = null;
   #dynamicDepthBias = null;
   #ptVpBuf = null;
@@ -2049,8 +2051,15 @@ export class WebGPUVk {
         swzKey = swzList.map(x => x.key).join(',');
       }
     }
-    if (!needStrip && !needPt && !needFlip && !vpKey && !needWindingFlip && !dbKey && !swzKey && !sparseKey && !vbShiftKey) return p;
-    const key = `${needStrip ? indexFormat : ''}:${needPt ? 'pt' : ''}:${needFlip ? 1 : 0}:${vpKey}:${needWindingFlip ? 1 : 0}:${dbKey}:${swzKey}:${sparseKey}:${vbShiftKey}`;
+    const needSplitStencilRef = Boolean(
+      !p.splitStencilBack &&
+      p.pipeDesc.depthStencil &&
+      p.pipeDesc.primitive?.cullMode === 'none' &&
+      this.#pendingStencilRef !== null &&
+      this.#pendingStencilRefFront !== this.#pendingStencilRefBack,
+    );
+    if (!needStrip && !needPt && !needFlip && !vpKey && !needWindingFlip && !dbKey && !swzKey && !sparseKey && !vbShiftKey && !needSplitStencilRef) return p;
+    const key = `${needStrip ? indexFormat : ''}:${needPt ? 'pt' : ''}:${needFlip ? 1 : 0}:${vpKey}:${needWindingFlip ? 1 : 0}:${dbKey}:${swzKey}:${sparseKey}:${vbShiftKey}:${needSplitStencilRef ? 'sr' : ''}`;
     let variant = p.variants.get(key);
     if (variant) return variant;
     let vertex = p.pipeDesc.vertex;
@@ -2117,18 +2126,23 @@ export class WebGPUVk {
         targets: fragment.targets.map((t, i) => (this.#activeColorFormats[i] === null ? null : t)),
       };
     }
+    if (needSplitStencilRef) {
+      primitive = {...primitive, cullMode: 'back'};
+    }
     const activePipe = this.#device.createRenderPipeline({...p.pipeDesc, vertex, fragment, primitive, depthStencil});
-    const activeBackPipe = p.splitStencilBack
+    const activeBackPipe = (p.splitStencilBack || needSplitStencilRef)
       ? this.#device.createRenderPipeline({
           ...p.pipeDesc,
           vertex,
           fragment,
           primitive: {...primitive, cullMode: 'front'},
-          depthStencil: {
-            ...depthStencil,
-            stencilReadMask: p.splitStencilBack.readMask,
-            stencilWriteMask: p.splitStencilBack.writeMask,
-          },
+          depthStencil: p.splitStencilBack
+            ? {
+                ...depthStencil,
+                stencilReadMask: p.splitStencilBack.readMask,
+                stencilWriteMask: p.splitStencilBack.writeMask,
+              }
+            : depthStencil,
         })
       : null;
     variant = {...p, id: `${p.id}:${key}`, pipeline: activePipe, backFacePipeline: activeBackPipe, usedBindings, ptExpanded: Boolean(needPt && p.ptVsMod)};
@@ -2212,9 +2226,13 @@ export class WebGPUVk {
       }
       return;
     }
-    this.#pendingStencilRef = r;
+    const sv = r & 0xFF;
+    const face = (r >>> 8) & 3;
+    if (face === 0 || (face & 1)) this.#pendingStencilRefFront = sv;
+    if (face === 0 || (face & 2)) this.#pendingStencilRefBack = sv;
+    this.#pendingStencilRef = this.#pendingStencilRefFront;
     if (this.#activePass && typeof this.#activePass.setStencilReference === 'function') {
-      this.#activePass.setStencilReference(this.#pendingStencilRef);
+      this.#activePass.setStencilReference(this.#pendingStencilRefFront);
     }
   }
 
@@ -3086,18 +3104,30 @@ export class WebGPUVk {
       }
       return 0;
     }
+    if (this.#pendingStencilRef !== null && typeof this.#activePass.setStencilReference === 'function') {
+      const ref0 = (!pipeObj.backFacePipeline && pipeObj.pipeDesc?.primitive?.cullMode === 'front')
+        ? this.#pendingStencilRefBack
+        : this.#pendingStencilRefFront;
+      this.#activePass.setStencilReference(ref0);
+    }
     this.#activePass.draw(vertexCount, instanceCount, firstVertex, firstInstance);
     if (pipeObj.backFacePipeline) {
       this.#activePass.setPipeline(pipeObj.backFacePipeline);
       this.#passPipeline = pipeObj.backFacePipeline;
       this.#passBindGroups.length = 0;
+      if (this.#pendingStencilRef !== null && typeof this.#activePass.setStencilReference === 'function') {
+        this.#activePass.setStencilReference(this.#pendingStencilRefBack);
+      }
       if (pipeObj.usedBindings?.size) {
-        this.#bindGraphicsResources(this.#activePass, {...pipeObj, pipeline: pipeObj.backFacePipeline}, drawBindings);
+        this.#bindGraphicsResources(this.#activePass, {...pipeObj, id: `${pipeObj.id}:back`, pipeline: pipeObj.backFacePipeline}, drawBindings);
       }
       this.#activePass.draw(vertexCount, instanceCount, firstVertex, firstInstance);
       this.#activePass.setPipeline(pipeObj.pipeline);
       this.#passPipeline = pipeObj.pipeline;
       this.#passBindGroups.length = 0;
+      if (this.#pendingStencilRef !== null && typeof this.#activePass.setStencilReference === 'function') {
+        this.#activePass.setStencilReference(this.#pendingStencilRefFront);
+      }
     }
     return 0;
   }
@@ -3197,18 +3227,30 @@ export class WebGPUVk {
       }
       return 0;
     }
+    if (this.#pendingStencilRef !== null && typeof this.#activePass.setStencilReference === 'function') {
+      const ref0 = (!pipeObj.backFacePipeline && pipeObj.pipeDesc?.primitive?.cullMode === 'front')
+        ? this.#pendingStencilRefBack
+        : this.#pendingStencilRefFront;
+      this.#activePass.setStencilReference(ref0);
+    }
     this.#activePass.drawIndexed(indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
     if (pipeObj.backFacePipeline) {
       this.#activePass.setPipeline(pipeObj.backFacePipeline);
       this.#passPipeline = pipeObj.backFacePipeline;
       this.#passBindGroups.length = 0;
+      if (this.#pendingStencilRef !== null && typeof this.#activePass.setStencilReference === 'function') {
+        this.#activePass.setStencilReference(this.#pendingStencilRefBack);
+      }
       if (pipeObj.usedBindings?.size) {
-        this.#bindGraphicsResources(this.#activePass, {...pipeObj, pipeline: pipeObj.backFacePipeline}, drawBindings);
+        this.#bindGraphicsResources(this.#activePass, {...pipeObj, id: `${pipeObj.id}:back`, pipeline: pipeObj.backFacePipeline}, drawBindings);
       }
       this.#activePass.drawIndexed(indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
       this.#activePass.setPipeline(pipeObj.pipeline);
       this.#passPipeline = pipeObj.pipeline;
       this.#passBindGroups.length = 0;
+      if (this.#pendingStencilRef !== null && typeof this.#activePass.setStencilReference === 'function') {
+        this.#activePass.setStencilReference(this.#pendingStencilRefFront);
+      }
     }
     return 0;
   }
@@ -3218,6 +3260,16 @@ export class WebGPUVk {
     const indBuf = this.#buffers.get(indBufId);
     if (!p || !indBuf || !this.#activePass || !drawCount) return 0;
     if (p.cullAll) return 0;
+    if (drawCount > 1 && p.hasDrawParams) {
+      const step = stride >= 16 ? stride : 16;
+      for (let i = 0; i < drawCount; ++i) {
+        const off = indOff + i * step;
+        if (off + 16 <= (indBuf.gpuSize ?? indBuf.size)) {
+          this.drawIndirect(pipeId, indBufId, off, 1, step, vertexBufIds, bindings);
+        }
+      }
+      return 0;
+    }
     const pipeObj = this.#resolveGraphicsPipeline(p, null, bindings, vertexBufIds);
     if (this.#passPipeline !== pipeObj.pipeline) {
       this.#activePass.setPipeline(pipeObj.pipeline);
@@ -3294,6 +3346,16 @@ export class WebGPUVk {
     const ib = this.#buffers.get(indexBufId);
     if (!p || !indBuf || !ib || !this.#activePass || !drawCount) return 0;
     if (p.cullAll) return 0;
+    if (drawCount > 1 && p.hasDrawParams) {
+      const step = stride >= 20 ? stride : 20;
+      for (let i = 0; i < drawCount; ++i) {
+        const off = indOff + i * step;
+        if (off + 20 <= (indBuf.gpuSize ?? indBuf.size)) {
+          this.drawIndexedIndirect(pipeId, indBufId, off, 1, step, indexBufId, indexFormat, vertexBufIds, bindings, indexOffset);
+        }
+      }
+      return 0;
+    }
     const pipeObj = this.#resolveGraphicsPipeline(p, indexFormat, bindings, vertexBufIds);
     if (this.#passPipeline !== pipeObj.pipeline) {
       this.#activePass.setPipeline(pipeObj.pipeline);

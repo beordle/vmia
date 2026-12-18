@@ -297,9 +297,9 @@ struct VmiaImage {
 static uint32_t vk_format_bpp(uint32_t fmt) {
     switch (fmt) {
     case 107u: case 108u: case 109u: return 16u; // RGBA32
-    case 95u: case 96u: case 97u: case 101u: case 102u: case 103u: return 8u; // RGBA16, RG32
+    case 91u: case 92u: case 95u: case 96u: case 97u: case 101u: case 102u: case 103u: return 8u; // RGBA16, RG32
     case 9u: case 10u: case 13u: case 14u: return 1u; // R8
-    case 16u: case 17u: case 20u: case 21u: case 76u: return 2u; // RG8, R16F
+    case 16u: case 17u: case 20u: case 21u: case 70u: case 71u: case 74u: case 75u: case 76u: case 124u: return 2u; // RG8, R16, D16
     default: return 4u;
     }
 }
@@ -3211,12 +3211,11 @@ static void vkCmdSetDepthBounds_impl(VmiaCmdBuf *cb, float min_d, float max_d) {
 static void vkCmdSetStencilCompareMask_impl(VmiaCmdBuf *cb, uint32_t face, uint32_t mask) { (void)cb; (void)face; (void)mask; }
 static void vkCmdSetStencilWriteMask_impl(VmiaCmdBuf *cb, uint32_t face, uint32_t mask) { (void)cb; (void)face; (void)mask; }
 static void vkCmdSetStencilReference_impl(VmiaCmdBuf *cb, uint32_t face, uint32_t ref) {
-    (void)face;
     if (!cb) return;
     VmiaRecordedOp *op = cb_push_op(cb);
     if (!op) return;
     op->kind = 10;
-    op->gx = ref;
+    op->gx = (ref & 0xFFu) | ((face & 3u) << 8);
 }
 
 static void vkCmdBlitImage_impl(VmiaCmdBuf *cb, VkHandle64 src_h, uint32_t src_layout, VkHandle64 dst_h, uint32_t dst_layout,
