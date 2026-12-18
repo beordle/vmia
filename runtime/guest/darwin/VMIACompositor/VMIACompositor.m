@@ -47,6 +47,7 @@ static id<MTLCommandQueue> g_mtl_queue = nil;
 static NSTimer *g_ns_timer = nil;
 static IMP g_orig_orderWindow = NULL;
 static IMP g_orig_sendEvent = NULL;
+static IMP g_orig_nextEvent = NULL;
 static BOOL g_did_activate = NO;
 static BOOL g_app_focused = YES;
 
@@ -665,78 +666,105 @@ static void vmia_compositor_tick(void) {
     }
 }
 
+static NSEvent *vmia_fix_event(NSApplication *app, NSEvent *event, BOOL *consumed) {
+    if (consumed) *consumed = NO;
+    if (!event) return nil;
+    if (event.type == NSEventTypeApplicationDefined) {
+        CGEventRef cgEv = event.CGEvent;
+        CGPoint raw = cgEv ? CGEventGetLocation(cgEv) : CGPointZero;
+        if (event.subtype == 0x5646 || raw.x == -1000.0 || event.locationInWindow.x == -1000.0) {
+            BOOL focused = (event.subtype == 0x5646)
+                               ? (event.data1 != 0)
+                               : ((raw.x == -1000.0) ? (raw.y != 0.0) : (event.locationInWindow.y != 0.0));
+            if (g_log) fprintf(stderr, "[VMIACompositor] focus event -> %d\n", (int)focused);
+            if (g_app_focused != focused) {
+                g_app_focused = focused;
+                NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+                [nc postNotificationName:(focused ? NSApplicationDidBecomeActiveNotification
+                                                  : NSApplicationDidResignActiveNotification)
+                                  object:app];
+                for (NSWindow *w in [app windows]) {
+                    if (!w || !w.isVisible) continue;
+                    [nc postNotificationName:(focused ? NSWindowDidBecomeKeyNotification
+                                                      : NSWindowDidResignKeyNotification)
+                                      object:w];
+                    [nc postNotificationName:(focused ? NSWindowDidBecomeMainNotification
+                                                      : NSWindowDidResignMainNotification)
+                                      object:w];
+                }
+                vmia_compositor_tick();
+            }
+            if (consumed) *consumed = YES;
+            return nil;
+        }
+    }
+    NSEventType et = event.type;
+    if (et == NSEventTypeLeftMouseDown || et == NSEventTypeLeftMouseUp ||
+        et == NSEventTypeLeftMouseDragged || et == NSEventTypeRightMouseDown ||
+        et == NSEventTypeRightMouseUp || et == NSEventTypeRightMouseDragged ||
+        et == NSEventTypeOtherMouseDown || et == NSEventTypeOtherMouseUp ||
+        et == NSEventTypeMouseMoved) {
+        NSWindow *w = [app windowWithWindowNumber:event.windowNumber];
+        if (!w) {
+            for (NSWindow *cand in [app windows]) {
+                if (cand && cand.isVisible && cand.frame.size.width >= 32.0) {
+                    w = cand;
+                    break;
+                }
+            }
+        }
+        if (w) {
+            NSRect f = w.frame;
+            NSPoint loc = event.locationInWindow;
+            BOOL inBounds = (loc.x >= 0.0 && loc.x <= f.size.width &&
+                             loc.y >= 0.0 && loc.y <= f.size.height);
+            if (!inBounds) {
+                CGEventRef cgEv = event.CGEvent;
+                if (cgEv) {
+                    CGPoint raw = CGEventGetLocation(cgEv);
+                    if (raw.x >= -4.0 && raw.x <= f.size.width + 4.0 &&
+                        raw.y >= -4.0 && raw.y <= f.size.height + 4.0) {
+                        NSPoint fixedLoc = NSMakePoint(raw.x, f.size.height - raw.y);
+                        NSEvent *fixed = [NSEvent mouseEventWithType:et
+                                                            location:fixedLoc
+                                                       modifierFlags:event.modifierFlags
+                                                           timestamp:event.timestamp
+                                                        windowNumber:w.windowNumber
+                                                             context:nil
+                                                         eventNumber:event.eventNumber
+                                                          clickCount:event.clickCount
+                                                            pressure:event.pressure];
+                        if (fixed) event = fixed;
+                    }
+                }
+            }
+        }
+    }
+    return event;
+}
+
+static NSEvent *vmia_swizzled_nextEvent(NSApplication *self, SEL _cmd, NSEventMask mask,
+                                        NSDate *expiration, NSRunLoopMode mode, BOOL deqFlag) {
+    NSEvent *ev = ((NSEvent *(*)(id, SEL, NSEventMask, NSDate *, NSRunLoopMode, BOOL))g_orig_nextEvent)(
+        self, _cmd, mask, expiration, mode, deqFlag);
+    if (!ev) return nil;
+    BOOL consumed = NO;
+    NSEvent *fixed = vmia_fix_event(self, ev, &consumed);
+    if (consumed) return nil;
+    if (fixed && (fixed.type == NSEventTypeLeftMouseUp || fixed.type == NSEventTypeLeftMouseDown)) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            vmia_compositor_tick();
+        });
+    }
+    return fixed;
+}
+
 static void vmia_swizzled_sendEvent(NSApplication *self, SEL _cmd, NSEvent *event) {
     if (event) {
-        if (event.type == NSEventTypeApplicationDefined) {
-            CGEventRef cgEv = event.CGEvent;
-            CGPoint raw = cgEv ? CGEventGetLocation(cgEv) : CGPointZero;
-            if (event.subtype == 0x5646 || raw.x == -1000.0 || event.locationInWindow.x == -1000.0) {
-                BOOL focused = (event.subtype == 0x5646)
-                                   ? (event.data1 != 0)
-                                   : ((raw.x == -1000.0) ? (raw.y != 0.0) : (event.locationInWindow.y != 0.0));
-                if (g_log) fprintf(stderr, "[VMIACompositor] focus event -> %d\n", (int)focused);
-                if (g_app_focused != focused) {
-                    g_app_focused = focused;
-                    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
-                    [nc postNotificationName:(focused ? NSApplicationDidBecomeActiveNotification
-                                                      : NSApplicationDidResignActiveNotification)
-                                      object:self];
-                    for (NSWindow *w in [self windows]) {
-                        if (!w || !w.isVisible) continue;
-                        [nc postNotificationName:(focused ? NSWindowDidBecomeKeyNotification
-                                                          : NSWindowDidResignKeyNotification)
-                                          object:w];
-                        [nc postNotificationName:(focused ? NSWindowDidBecomeMainNotification
-                                                          : NSWindowDidResignMainNotification)
-                                          object:w];
-                    }
-                    vmia_compositor_tick();
-                }
-                return;
-            }
-        }
+        BOOL consumed = NO;
+        event = vmia_fix_event(self, event, &consumed);
+        if (consumed || !event) return;
         NSEventType et = event.type;
-        if (et == NSEventTypeLeftMouseDown || et == NSEventTypeLeftMouseUp ||
-            et == NSEventTypeLeftMouseDragged || et == NSEventTypeRightMouseDown ||
-            et == NSEventTypeRightMouseUp || et == NSEventTypeRightMouseDragged ||
-            et == NSEventTypeOtherMouseDown || et == NSEventTypeOtherMouseUp ||
-            et == NSEventTypeMouseMoved) {
-            NSWindow *w = [self windowWithWindowNumber:event.windowNumber];
-            if (!w) {
-                for (NSWindow *cand in [self windows]) {
-                    if (cand && cand.isVisible && cand.frame.size.width >= 32.0) {
-                        w = cand;
-                        break;
-                    }
-                }
-            }
-            if (w) {
-                NSRect f = w.frame;
-                NSPoint loc = event.locationInWindow;
-                BOOL inBounds = (loc.x >= 0.0 && loc.x <= f.size.width &&
-                                 loc.y >= 0.0 && loc.y <= f.size.height);
-                if (!inBounds) {
-                    CGEventRef cgEv = event.CGEvent;
-                    if (cgEv) {
-                        CGPoint raw = CGEventGetLocation(cgEv);
-                        if (raw.x >= -4.0 && raw.x <= f.size.width + 4.0 &&
-                            raw.y >= -4.0 && raw.y <= f.size.height + 4.0) {
-                            NSPoint fixedLoc = NSMakePoint(raw.x, f.size.height - raw.y);
-                            NSEvent *fixed = [NSEvent mouseEventWithType:et
-                                                                location:fixedLoc
-                                                           modifierFlags:event.modifierFlags
-                                                               timestamp:event.timestamp
-                                                            windowNumber:w.windowNumber
-                                                                 context:nil
-                                                             eventNumber:event.eventNumber
-                                                              clickCount:event.clickCount
-                                                                pressure:event.pressure];
-                            if (fixed) event = fixed;
-                        }
-                    }
-                }
-            }
-        }
         if (g_log && (et == NSEventTypeLeftMouseDown || et == NSEventTypeLeftMouseUp ||
                       et == NSEventTypeKeyDown)) {
             NSPoint loc = event.locationInWindow;
@@ -768,6 +796,11 @@ static void vmia_compositor_start_timer(void) {
     Method mSend = class_getInstanceMethod([NSApplication class], @selector(sendEvent:));
     if (mSend) {
         g_orig_sendEvent = method_setImplementation(mSend, (IMP)vmia_swizzled_sendEvent);
+    }
+    Method mNext = class_getInstanceMethod([NSApplication class],
+                                           @selector(nextEventMatchingMask:untilDate:inMode:dequeue:));
+    if (mNext) {
+        g_orig_nextEvent = method_setImplementation(mNext, (IMP)vmia_swizzled_nextEvent);
     }
     Method mAct = class_getInstanceMethod([NSApplication class], @selector(isActive));
     if (mAct) method_setImplementation(mAct, (IMP)vmia_isActive);
