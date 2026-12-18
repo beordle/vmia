@@ -42,12 +42,36 @@ static BOOL g_use_gpu = NO;
 static id<MTLDevice> g_mtl_device = nil;
 static NSTimer *g_ns_timer = nil;
 static IMP g_orig_orderWindow = NULL;
+static BOOL g_did_activate = NO;
+
+static BOOL vmia_isActive(id self, SEL _cmd) {
+    (void)self;
+    (void)_cmd;
+    return YES;
+}
+
+static BOOL vmia_isKeyWindow(NSWindow *self, SEL _cmd) {
+    (void)_cmd;
+    return self.isVisible;
+}
+
+static BOOL vmia_isMainWindow(NSWindow *self, SEL _cmd) {
+    (void)_cmd;
+    return self.isVisible;
+}
 
 static void vmia_compositor_tick(void);
 
 static void vmia_swizzled_orderWindow(NSWindow *self, SEL _cmd, NSWindowOrderingMode place, NSInteger otherWin) {
     ((void (*)(id, SEL, NSWindowOrderingMode, NSInteger))g_orig_orderWindow)(self, _cmd, place, otherWin);
     if (place != NSWindowOut) {
+        if (!g_did_activate && NSApp) {
+            g_did_activate = YES;
+            [[NSNotificationCenter defaultCenter] postNotificationName:NSApplicationDidBecomeActiveNotification
+                                                                object:NSApp];
+        }
+        [[NSNotificationCenter defaultCenter] postNotificationName:NSWindowDidBecomeKeyNotification object:self];
+        [[NSNotificationCenter defaultCenter] postNotificationName:NSWindowDidBecomeMainNotification object:self];
         vmia_compositor_tick();
     }
 }
@@ -166,16 +190,93 @@ static void draw_tinted_image(CGContextRef cg, CGRect rect, id contents) {
     CGContextRestoreGState(cg);
 }
 
+static float clamp01(float v) {
+    return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
+}
+
+static BOOL eval_layer_color_matrix(CALayer *l, float br, float bg, float bb,
+                                    float *or_, float *og, float *ob, float *oa) {
+    for (id flt in l.filters) {
+        NSValue *val = nil;
+        @try {
+            val = [flt valueForKey:@"inputColorMatrix"];
+        } @catch (NSException *ex) {
+            (void)ex;
+        }
+        if (val && [val isKindOfClass:[NSValue class]]) {
+            NSUInteger sz = 0;
+            NSGetSizeAndAlignment([val objCType], &sz, NULL);
+            if (sz >= 20 * sizeof(float)) {
+                float m[20] = {0};
+                [val getValue:m];
+                float r = m[0] * br + m[1] * bg + m[2] * bb + m[3] * 1.0f + m[4];
+                float g = m[5] * br + m[6] * bg + m[7] * bb + m[8] * 1.0f + m[9];
+                float b = m[10] * br + m[11] * bg + m[12] * bb + m[13] * 1.0f + m[14];
+                float a = m[15] * br + m[16] * bg + m[17] * bb + m[18] * 1.0f + m[19];
+                *or_ = clamp01(r);
+                *og = clamp01(g);
+                *ob = clamp01(b);
+                *oa = clamp01(a);
+                return YES;
+            }
+        }
+    }
+    return NO;
+}
+
+static void find_window_backdrop(CALayer *l, CGFloat *r, CGFloat *g, CGFloat *b, BOOL *found) {
+    if (!l || *found || l.hidden) return;
+    const char *cn = object_getClassName(l);
+    if (l.backgroundColor && strstr(cn, "CUIWindowFrameLayer")) {
+        CGColorSpaceRef srgbSpace = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        CGColorRef srgb = srgbSpace
+            ? CGColorCreateCopyByMatchingToColorSpace(srgbSpace, kCGRenderingIntentDefault, l.backgroundColor, NULL)
+            : NULL;
+        if (srgbSpace) CGColorSpaceRelease(srgbSpace);
+        CGColorRef use = srgb ? srgb : l.backgroundColor;
+        const CGFloat *c = CGColorGetComponents(use);
+        size_t n = CGColorGetNumberOfComponents(use);
+        if (n >= 4 && c[3] > 0.5) {
+            *r = c[0]; *g = c[1]; *b = c[2]; *found = YES;
+        } else if (n == 2 && c[1] > 0.5) {
+            *r = c[0]; *g = c[0]; *b = c[0]; *found = YES;
+        }
+        if (srgb) CGColorRelease(srgb);
+        return;
+    }
+    for (CALayer *sub in l.sublayers) {
+        find_window_backdrop(sub, r, g, b, found);
+        if (*found) return;
+    }
+}
+
 // Walks the CALayer tree directly so SwiftUI / macOS 26 Tahoe elements skipped by
 // CALayer -renderInContext: (zero-size non-masking container layers, CATintedImage text/symbols,
-// CASDFElementLayer Liquid Glass backdrops, and nested CAShapeLayer icons) render accurately in CPU
-// mode without requiring a host Metal GPU.
-static void render_swiftui_overlay(CALayer *l, CALayer *rootLayer, CGContextRef cg, CGFloat parentAlpha, int pass) {
+// CASDFElementLayer Liquid Glass backdrops with vibrantColorMatrix colors, SwiftUI.ImageLayer
+// icons, and nested CAShapeLayer icons) render accurately in pure CPU mode.
+static void render_swiftui_overlay(CALayer *l, CALayer *rootLayer, CGContextRef cg,
+                                   CGFloat parentAlpha, int pass,
+                                   float bgR, float bgG, float bgB,
+                                   BOOL hasTint, float tr, float tg, float tb, float ta) {
     if (!l || l.hidden) return;
     CGFloat alpha = parentAlpha * l.opacity;
     if (alpha <= 0.001) return;
     const char *cn = object_getClassName(l);
+
+    float nr = tr, ng = tg, nb = tb, na = ta;
+    BOOL nHasTint = hasTint;
+    if (pass == 0 && l.filters.count > 0) {
+        float mr = 0, mg = 0, mb = 0, ma = 0;
+        if (eval_layer_color_matrix(l, bgR, bgG, bgB, &mr, &mg, &mb, &ma)) {
+            nr = mr; ng = mg; nb = mb; na = ma;
+            nHasTint = YES;
+        }
+    }
+
     if (pass == 0 && strstr(cn, "CASDFElementLayer")) {
+        // Only draw CASDFElementLayer with an explicit vibrantColorMatrix (so the base
+        // glassBackground SDF mask doesn't overwrite/obscure the tinted group layers,
+        // while standalone glass elements without a color matrix get a subtle translucent fill).
         CGRect r = [l convertRect:l.bounds toLayer:rootLayer];
         if (r.size.width >= 8.0 && r.size.height >= 8.0) {
             CGFloat rad = l.cornerRadius;
@@ -187,10 +288,12 @@ static void render_swiftui_overlay(CALayer *l, CALayer *rootLayer, CGContextRef 
                 CGContextSaveGState(cg);
                 CGContextSetAlpha(cg, alpha);
                 CGContextAddPath(cg, p);
-                if (l.backgroundColor) {
+                if (nHasTint) {
+                    CGContextSetRGBFillColor(cg, nr, ng, nb, na > 0.05f ? na : 0.92f);
+                } else if (l.backgroundColor) {
                     CGContextSetFillColorWithColor(cg, l.backgroundColor);
                 } else {
-                    CGContextSetRGBFillColor(cg, 0.24, 0.24, 0.26, 0.88);
+                    CGContextSetRGBFillColor(cg, bgR + 0.12f, bgG + 0.12f, bgB + 0.14f, 0.85f);
                 }
                 CGContextFillPath(cg);
                 CGContextAddPath(cg, p);
@@ -212,6 +315,23 @@ static void render_swiftui_overlay(CALayer *l, CALayer *rootLayer, CGContextRef 
                 CGContextSaveGState(cg);
                 CGContextSetAlpha(cg, alpha);
                 draw_tinted_image(cg, r, c);
+                CGContextRestoreGState(cg);
+            }
+        } else if (c && is_swiftui && !l.compositingFilter &&
+                   CFGetTypeID((__bridge CFTypeRef)c) == CGImageGetTypeID()) {
+            CGRect r = [l convertRect:l.bounds toLayer:rootLayer];
+            if (r.size.width > 0.5 && r.size.height > 0.5) {
+                id mult = nil;
+                @try { mult = [l valueForKey:@"contentsMultiplyColor"]; } @catch (NSException *ex) { (void)ex; }
+                CGContextSaveGState(cg);
+                CGContextSetAlpha(cg, alpha);
+                if (mult && CFGetTypeID((__bridge CFTypeRef)mult) == CGColorGetTypeID()) {
+                    CGContextClipToMask(cg, r, (__bridge CGImageRef)c);
+                    CGContextSetFillColorWithColor(cg, (__bridge CGColorRef)mult);
+                    CGContextFillRect(cg, r);
+                } else {
+                    CGContextDrawImage(cg, r, (__bridge CGImageRef)c);
+                }
                 CGContextRestoreGState(cg);
             }
         } else if ([l isKindOfClass:[CAShapeLayer class]]) {
@@ -248,7 +368,7 @@ static void render_swiftui_overlay(CALayer *l, CALayer *rootLayer, CGContextRef 
         }
     }
     for (CALayer *sub in l.sublayers) {
-        render_swiftui_overlay(sub, rootLayer, cg, alpha, pass);
+        render_swiftui_overlay(sub, rootLayer, cg, alpha, pass, bgR, bgG, bgB, nHasTint, nr, ng, nb, na);
     }
 }
 
@@ -272,11 +392,15 @@ static void render_window_cpu(NSWindow *win, NSView *rootView, VmiaCompWindow *s
         (CGBitmapInfo)kCGBitmapByteOrder32Little | (CGBitmapInfo)kCGImageAlphaPremultipliedFirst);
     CGColorSpaceRelease(cs);
     if (cg) {
-        // Fill window background (opaque light/dark macOS window backdrop).
+        // Fill window background (prefer CUIWindowFrameLayer backdrop when present).
         CGFloat bgR = 0.94, bgG = 0.94, bgB = 0.94, bgA = 1.0;
-        NSColor *bg = [win.backgroundColor colorUsingColorSpace:[NSColorSpace sRGBColorSpace]];
-        if (bg) [bg getRed:&bgR green:&bgG blue:&bgB alpha:&bgA];
-        if (bgA < 0.05) { bgR = 0.94; bgG = 0.94; bgB = 0.94; bgA = 1.0; }
+        BOOL foundBackdrop = NO;
+        if (rootView.layer) find_window_backdrop(rootView.layer, &bgR, &bgG, &bgB, &foundBackdrop);
+        if (!foundBackdrop) {
+            NSColor *bg = [win.backgroundColor colorUsingColorSpace:[NSColorSpace sRGBColorSpace]];
+            if (bg) [bg getRed:&bgR green:&bgG blue:&bgB alpha:&bgA];
+            if (bgA < 0.05) { bgR = 0.94; bgG = 0.94; bgB = 0.94; bgA = 1.0; }
+        }
         CGContextSetRGBFillColor(cg, bgR, bgG, bgB, bgA);
         CGContextFillRect(cg, CGRectMake(0, 0, pw, ph));
 
@@ -301,8 +425,10 @@ static void render_window_cpu(NSWindow *win, NSView *rootView, VmiaCompWindow *s
         if (rootView.layer) {
             @try {
                 [rootView.layer renderInContext:cg];
-                render_swiftui_overlay(rootView.layer, rootView.layer, cg, 1.0, 0);
-                render_swiftui_overlay(rootView.layer, rootView.layer, cg, 1.0, 1);
+                render_swiftui_overlay(rootView.layer, rootView.layer, cg, 1.0, 0,
+                                       (float)bgR, (float)bgG, (float)bgB, NO, 0, 0, 0, 0);
+                render_swiftui_overlay(rootView.layer, rootView.layer, cg, 1.0, 1,
+                                       (float)bgR, (float)bgG, (float)bgB, NO, 0, 0, 0, 0);
             } @catch (NSException *ex) {
                 (void)ex;
             }
@@ -378,6 +504,12 @@ static void vmia_compositor_start_timer(void) {
     if (m) {
         g_orig_orderWindow = method_setImplementation(m, (IMP)vmia_swizzled_orderWindow);
     }
+    Method mAct = class_getInstanceMethod([NSApplication class], @selector(isActive));
+    if (mAct) method_setImplementation(mAct, (IMP)vmia_isActive);
+    Method mKey = class_getInstanceMethod([NSWindow class], @selector(isKeyWindow));
+    if (mKey) method_setImplementation(mKey, (IMP)vmia_isKeyWindow);
+    Method mMain = class_getInstanceMethod([NSWindow class], @selector(isMainWindow));
+    if (mMain) method_setImplementation(mMain, (IMP)vmia_isMainWindow);
     [[NSNotificationCenter defaultCenter]
         addObserverForName:NSApplicationDidFinishLaunchingNotification
                     object:nil
