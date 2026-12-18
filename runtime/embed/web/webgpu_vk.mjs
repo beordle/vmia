@@ -1192,14 +1192,25 @@ export class WebGPUVk {
           }
           newParams.push(pp.raw);
         }
-        // If VS lowered BuiltIn::ClipDistance to @location(12), inject fragment discard check.
-        if (vsCode.includes('/*_vmia_clip*/') && !fsCode.includes('@location(12)')) {
-          const clipOut = vsOuts.get(12);
-          if (clipOut) {
-            newParams.push(`@location(12) _vmia_clip: ${clipOut.type}`);
-            const cond = clipOut.type.startsWith('vec') ? `any(_vmia_clip < ${clipOut.type}(0.0))` : '_vmia_clip < 0.0';
-            injectedLets.push(`    if (${cond}) { discard; }`);
-            fsChanged = true;
+        // If VS lowered BuiltIn::ClipDistance to @location(12) (+ optional @location(13) for [4..7]), inject fragment discard check.
+        if (vsCode.includes('/*_vmia_clip*/')) {
+          if (!fsCode.includes('@location(12)')) {
+            const clipOut = vsOuts.get(12);
+            if (clipOut) {
+              newParams.push(`@location(12) _vmia_clip: ${clipOut.type}`);
+              const cond = clipOut.type.startsWith('vec') ? `any(_vmia_clip < ${clipOut.type}(0.0))` : '_vmia_clip < 0.0';
+              injectedLets.push(`    if (${cond}) { discard; }`);
+              fsChanged = true;
+            }
+          }
+          if (!fsCode.includes('@location(13)')) {
+            const clipOut2 = vsOuts.get(13);
+            if (clipOut2) {
+              newParams.push(`@location(13) _vmia_clip2: ${clipOut2.type}`);
+              const cond2 = clipOut2.type.startsWith('vec') ? `any(_vmia_clip2 < ${clipOut2.type}(0.0))` : '_vmia_clip2 < 0.0';
+              injectedLets.push(`    if (${cond2}) { discard; }`);
+              fsChanged = true;
+            }
           }
         }
         if (fsChanged) {
@@ -1448,6 +1459,7 @@ export class WebGPUVk {
     }
     const dsFormat = desc.depthFormat ? vkFormatToWebGPU(desc.depthFormat) : null;
     let depthStencil;
+    let splitStencilBack = null;
     if (dsFormat) {
       const depthCompare = desc.depthTest
         ? (desc.depthCompareOp != null ? vkCompareOpToWebGPU(desc.depthCompareOp) : 'less-equal')
@@ -1468,8 +1480,23 @@ export class WebGPUVk {
         });
         depthStencil.stencilFront = mkFace(desc.stencilFront);
         depthStencil.stencilBack = mkFace(desc.stencilBack);
-        depthStencil.stencilReadMask = (desc.stencilReadMask ?? 0xFF) >>> 0;
-        depthStencil.stencilWriteMask = (desc.stencilWriteMask ?? 0xFF) >>> 0;
+        const rawSrm = (desc.stencilReadMask ?? 0xFF) >>> 0;
+        const frontSrm = rawSrm & 0xFF;
+        const backSrm = (rawSrm & 0x10000) ? ((rawSrm >>> 8) & 0xFF) : frontSrm;
+        const rawSwm = (desc.stencilWriteMask ?? 0xFF) >>> 0;
+        const frontSwm = rawSwm & 0xFF;
+        const backSwm = (rawSwm & 0x10000) ? ((rawSwm >>> 8) & 0xFF) : frontSwm;
+        if (desc.cullMode === 1) {
+          // Only back faces are drawn; use back face stencil masks.
+          depthStencil.stencilReadMask = backSrm;
+          depthStencil.stencilWriteMask = backSwm;
+        } else {
+          depthStencil.stencilReadMask = frontSrm;
+          depthStencil.stencilWriteMask = frontSwm;
+          if ((desc.cullMode === 0 || !desc.cullMode) && (frontSwm !== backSwm || frontSrm !== backSrm)) {
+            splitStencilBack = {readMask: backSrm, writeMask: backSwm};
+          }
+        }
       }
     }
     // Clamp vertex attributes whose format size exceeds arrayStride - offset (OpenGL allows
@@ -1532,6 +1559,19 @@ export class WebGPUVk {
         : undefined,
       depthStencil,
     };
+    let backFacePipeline = null;
+    if (splitStencilBack && pipeDesc.primitive.cullMode === 'none') {
+      pipeDesc.primitive.cullMode = 'back';
+      backFacePipeline = this.#device.createRenderPipeline({
+        ...pipeDesc,
+        primitive: {...pipeDesc.primitive, cullMode: 'front'},
+        depthStencil: {
+          ...depthStencil,
+          stencilReadMask: splitStencilBack.readMask,
+          stencilWriteMask: splitStencilBack.writeMask,
+        },
+      });
+    }
     const pipeline = this.#device.createRenderPipeline(pipeDesc);
     const usedBindings = new Map(); // "g:b" -> 'uniform' | 'storage' | 'texture' | 'sampler'
     const texDims = new Map(); // "g:b" -> '2d' | '2d-array' | 'cube' | 'cube-array' | '3d'
@@ -1576,7 +1616,7 @@ export class WebGPUVk {
     const constAlphaColor = Boolean(desc.blendStates && desc.blendStates.some(bs => bs && bs.blendEnable &&
       (bs.srcColorFactor === 12 || bs.srcColorFactor === 13 || bs.dstColorFactor === 12 || bs.dstColorFactor === 13)));
     this.#pipelines.set(id, {
-      id, pipeline, kind: 'graphics', usedBindings, texDims, depthTexBindings, uintTexBindings, cmpSampBindings, arrayLenStorageBindings,
+      id, pipeline, backFacePipeline, splitStencilBack, kind: 'graphics', usedBindings, texDims, depthTexBindings, uintTexBindings, cmpSampBindings, arrayLenStorageBindings,
       strictBindings: Boolean(vs.fromSpirv || fs.fromSpirv),
       isTriangleFan: (desc.topology ?? 3) === 5,
       cullAll: (desc.cullMode === 3),
@@ -2075,7 +2115,20 @@ export class WebGPUVk {
       };
     }
     const activePipe = this.#device.createRenderPipeline({...p.pipeDesc, vertex, fragment, primitive, depthStencil});
-    variant = {...p, id: `${p.id}:${key}`, pipeline: activePipe, usedBindings, ptExpanded: Boolean(needPt && p.ptVsMod)};
+    const activeBackPipe = p.splitStencilBack
+      ? this.#device.createRenderPipeline({
+          ...p.pipeDesc,
+          vertex,
+          fragment,
+          primitive: {...primitive, cullMode: 'front'},
+          depthStencil: {
+            ...depthStencil,
+            stencilReadMask: p.splitStencilBack.readMask,
+            stencilWriteMask: p.splitStencilBack.writeMask,
+          },
+        })
+      : null;
+    variant = {...p, id: `${p.id}:${key}`, pipeline: activePipe, backFacePipeline: activeBackPipe, usedBindings, ptExpanded: Boolean(needPt && p.ptVsMod)};
     p.variants.set(key, variant);
     return variant;
   }
@@ -2793,7 +2846,10 @@ export class WebGPUVk {
           addEntry(g, slot, s.res, s.tag);
         }
         if (samp && (!img || img.sampleCount === 1) && used) {
-          if (used.get(`${g}:${slot + 256}`) === 'sampler') {
+          if (used.get(`${g}:${slot + 512}`) === 'sampler') {
+            const s = getSamp(g, slot + 512);
+            addEntry(g, slot + 512, s.res, s.tag);
+          } else if (used.get(`${g}:${slot + 256}`) === 'sampler') {
             const s = getSamp(g, slot + 256);
             addEntry(g, slot + 256, s.res, s.tag);
           } else if (used.get(`${g}:${slot + 1}`) === 'sampler') {
@@ -3027,6 +3083,18 @@ export class WebGPUVk {
       return 0;
     }
     this.#activePass.draw(vertexCount, instanceCount, firstVertex, firstInstance);
+    if (pipeObj.backFacePipeline) {
+      this.#activePass.setPipeline(pipeObj.backFacePipeline);
+      this.#passPipeline = pipeObj.backFacePipeline;
+      this.#passBindGroups.length = 0;
+      if (pipeObj.usedBindings?.size) {
+        this.#bindGraphicsResources(this.#activePass, {...pipeObj, pipeline: pipeObj.backFacePipeline}, drawBindings);
+      }
+      this.#activePass.draw(vertexCount, instanceCount, firstVertex, firstInstance);
+      this.#activePass.setPipeline(pipeObj.pipeline);
+      this.#passPipeline = pipeObj.pipeline;
+      this.#passBindGroups.length = 0;
+    }
     return 0;
   }
 
@@ -3126,6 +3194,18 @@ export class WebGPUVk {
       return 0;
     }
     this.#activePass.drawIndexed(indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
+    if (pipeObj.backFacePipeline) {
+      this.#activePass.setPipeline(pipeObj.backFacePipeline);
+      this.#passPipeline = pipeObj.backFacePipeline;
+      this.#passBindGroups.length = 0;
+      if (pipeObj.usedBindings?.size) {
+        this.#bindGraphicsResources(this.#activePass, {...pipeObj, pipeline: pipeObj.backFacePipeline}, drawBindings);
+      }
+      this.#activePass.drawIndexed(indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
+      this.#activePass.setPipeline(pipeObj.pipeline);
+      this.#passPipeline = pipeObj.pipeline;
+      this.#passBindGroups.length = 0;
+    }
     return 0;
   }
 

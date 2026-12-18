@@ -924,11 +924,14 @@ fn split_combined_image_samplers(spv_bytes: &[u8]) -> Option<Vec<u8>> {
     }
 
     let mut si_to_img: HashMap<u32, u32> = HashMap::new();
+    let mut arr_to_elem: HashMap<u32, (u32, u32)> = HashMap::new();
     let mut ptr_to_pointee: HashMap<u32, (u32, u32)> = HashMap::new();
     let mut var_set: HashMap<u32, u32> = HashMap::new();
     let mut var_binding: HashMap<u32, u32> = HashMap::new();
     // var_id -> (ptr_ty, si_ty, img_ty)
     let mut combined_vars: HashMap<u32, (u32, u32, u32)> = HashMap::new();
+    // var_id -> (ptr_ty, arr_ty, si_ty, img_ty, len_id)
+    let mut combined_arr_vars: HashMap<u32, (u32, u32, u32, u32, u32)> = HashMap::new();
 
     let mut pc = 5usize;
     while pc < words.len() {
@@ -942,6 +945,10 @@ fn split_combined_image_samplers(spv_bytes: &[u8]) -> Option<Vec<u8>> {
             27 if len >= 3 => {
                 // OpTypeSampledImage [res, img_ty]
                 si_to_img.insert(words[pc + 1], words[pc + 2]);
+            }
+            28 if len >= 4 => {
+                // OpTypeArray [res, elem_ty, len_id]
+                arr_to_elem.insert(words[pc + 1], (words[pc + 2], words[pc + 3]));
             }
             32 if len >= 4 => {
                 // OpTypePointer [res, storage_class, pointee]
@@ -961,9 +968,13 @@ fn split_combined_image_samplers(spv_bytes: &[u8]) -> Option<Vec<u8>> {
                 let var_id = words[pc + 2];
                 let sc = words[pc + 3];
                 if sc == 0 {
-                    if let Some(&(0, si_ty)) = ptr_to_pointee.get(&ptr_ty) {
-                        if let Some(&img_ty) = si_to_img.get(&si_ty) {
-                            combined_vars.insert(var_id, (ptr_ty, si_ty, img_ty));
+                    if let Some(&(0, pt)) = ptr_to_pointee.get(&ptr_ty) {
+                        if let Some(&img_ty) = si_to_img.get(&pt) {
+                            combined_vars.insert(var_id, (ptr_ty, pt, img_ty));
+                        } else if let Some(&(elem_ty, len_id)) = arr_to_elem.get(&pt) {
+                            if let Some(&img_ty) = si_to_img.get(&elem_ty) {
+                                combined_arr_vars.insert(var_id, (ptr_ty, pt, elem_ty, img_ty, len_id));
+                            }
                         }
                     }
                 }
@@ -973,7 +984,7 @@ fn split_combined_image_samplers(spv_bytes: &[u8]) -> Option<Vec<u8>> {
         pc += len;
     }
 
-    if combined_vars.is_empty() {
+    if combined_vars.is_empty() && combined_arr_vars.is_empty() {
         return None;
     }
 
@@ -990,8 +1001,15 @@ fn split_combined_image_samplers(spv_bytes: &[u8]) -> Option<Vec<u8>> {
     for (&var_id, _) in &combined_vars {
         var_remap.insert(var_id, (alloc(), alloc()));
     }
+    // var_id -> (img_arr_ty, ptr_img_arr_ty, ptr_img_elem_ty, samp_arr_ty, ptr_samp_arr_ty, samp_var_id)
+    let mut arr_remap: HashMap<u32, (u32, u32, u32, u32, u32, u32)> = HashMap::new();
+    for (&var_id, _) in &combined_arr_vars {
+        arr_remap.insert(var_id, (alloc(), alloc(), alloc(), alloc(), alloc(), alloc()));
+    }
+    // ac_id -> (samp_ac_id, si_ty, img_ty)
+    let mut ac_to_samp: HashMap<u32, (u32, u32, u32)> = HashMap::new();
 
-    let mut out: Vec<u32> = Vec::with_capacity(words.len() + 64);
+    let mut out: Vec<u32> = Vec::with_capacity(words.len() + 128);
     out.extend_from_slice(&words[..5]);
     let mut emitted_samp_ty = false;
 
@@ -1002,14 +1020,18 @@ fn split_combined_image_samplers(spv_bytes: &[u8]) -> Option<Vec<u8>> {
         let len = (w >> 16) as usize;
         let inst = &words[pc..pc + len];
 
-        if op == 71 && len >= 4 && inst[2] == 33 && var_remap.contains_key(&inst[1]) {
-            // Keep original OpDecorate [var_id, Binding, B], and emit Set/Binding+1 for samp_var_id
+        if op == 71 && len >= 4 && inst[2] == 33 && (var_remap.contains_key(&inst[1]) || arr_remap.contains_key(&inst[1])) {
+            // Keep original OpDecorate [var_id, Binding, B], and emit Set/Binding+512 for samp_var_id
             out.extend_from_slice(inst);
-            let (_, samp_var) = var_remap[&inst[1]];
+            let samp_var = if let Some(&(_, sv)) = var_remap.get(&inst[1]) {
+                sv
+            } else {
+                arr_remap[&inst[1]].5
+            };
             let set = var_set.get(&inst[1]).copied().unwrap_or(0);
             let bind = inst[3];
             out.extend_from_slice(&[(4 << 16) | 71, samp_var, 34, set]);
-            out.extend_from_slice(&[(4 << 16) | 71, samp_var, 33, bind + 256]);
+            out.extend_from_slice(&[(4 << 16) | 71, samp_var, 33, bind + 512]);
         } else if op == 27 && len >= 3 {
             out.extend_from_slice(inst);
             if !emitted_samp_ty {
@@ -1024,6 +1046,35 @@ fn split_combined_image_samplers(spv_bytes: &[u8]) -> Option<Vec<u8>> {
             out.extend_from_slice(&[(4 << 16) | 32, ptr_img_ty, 0, img_ty]);
             out.extend_from_slice(&[(4 << 16) | 59, ptr_img_ty, var_id, 0]);
             out.extend_from_slice(&[(4 << 16) | 59, ptr_samp_ty, samp_var, 0]);
+        } else if op == 59 && len >= 4 && arr_remap.contains_key(&inst[2]) {
+            let var_id = inst[2];
+            let (_, _, _, img_ty, len_id) = combined_arr_vars[&var_id];
+            let (img_arr_ty, ptr_img_arr_ty, ptr_img_elem_ty, samp_arr_ty, ptr_samp_arr_ty, samp_var) = arr_remap[&var_id];
+            out.extend_from_slice(&[(4 << 16) | 28, img_arr_ty, img_ty, len_id]);
+            out.extend_from_slice(&[(4 << 16) | 32, ptr_img_arr_ty, 0, img_arr_ty]);
+            out.extend_from_slice(&[(4 << 16) | 32, ptr_img_elem_ty, 0, img_ty]);
+            out.extend_from_slice(&[(4 << 16) | 28, samp_arr_ty, samp_ty, len_id]);
+            out.extend_from_slice(&[(4 << 16) | 32, ptr_samp_arr_ty, 0, samp_arr_ty]);
+            out.extend_from_slice(&[(4 << 16) | 59, ptr_img_arr_ty, var_id, 0]);
+            out.extend_from_slice(&[(4 << 16) | 59, ptr_samp_arr_ty, samp_var, 0]);
+        } else if op == 65 && len >= 5 && combined_arr_vars.contains_key(&inst[3]) {
+            // OpAccessChain [ptr_si_ty, ac_id, var_id, idx...]
+            let ac_id = inst[2];
+            let var_id = inst[3];
+            let (_, _, si_ty, img_ty, _) = combined_arr_vars[&var_id];
+            let (_, _, ptr_img_elem_ty, _, _, samp_var) = arr_remap[&var_id];
+            let samp_ac_id = alloc();
+            out.push(inst[0]);
+            out.push(ptr_img_elem_ty);
+            out.push(ac_id);
+            out.push(var_id);
+            out.extend_from_slice(&inst[4..]);
+            out.push(inst[0]);
+            out.push(ptr_samp_ty);
+            out.push(samp_ac_id);
+            out.push(samp_var);
+            out.extend_from_slice(&inst[4..]);
+            ac_to_samp.insert(ac_id, (samp_ac_id, si_ty, img_ty));
         } else if op == 61 && len >= 4 && combined_vars.contains_key(&inst[3]) {
             // OpLoad [si_ty, res_id, var_id] -> OpLoad img + OpLoad samp + OpSampledImage
             let si_ty = inst[1];
@@ -1035,6 +1086,16 @@ fn split_combined_image_samplers(spv_bytes: &[u8]) -> Option<Vec<u8>> {
             let tmp_samp = alloc();
             out.extend_from_slice(&[(4 << 16) | 61, img_ty, tmp_img, var_id]);
             out.extend_from_slice(&[(4 << 16) | 61, samp_ty, tmp_samp, samp_var]);
+            out.extend_from_slice(&[(5 << 16) | 86, si_ty, res_id, tmp_img, tmp_samp]); // OpSampledImage
+        } else if op == 61 && len >= 4 && ac_to_samp.contains_key(&inst[3]) {
+            // OpLoad [si_ty, res_id, ac_id] -> OpLoad img + OpLoad samp + OpSampledImage
+            let res_id = inst[2];
+            let ac_id = inst[3];
+            let (samp_ac_id, si_ty, img_ty) = ac_to_samp[&ac_id];
+            let tmp_img = alloc();
+            let tmp_samp = alloc();
+            out.extend_from_slice(&[(4 << 16) | 61, img_ty, tmp_img, ac_id]);
+            out.extend_from_slice(&[(4 << 16) | 61, samp_ty, tmp_samp, samp_ac_id]);
             out.extend_from_slice(&[(5 << 16) | 86, si_ty, res_id, tmp_img, tmp_samp]); // OpSampledImage
         } else {
             out.extend_from_slice(inst);
@@ -2015,14 +2076,14 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
             };
             if let Some((base_ty, size)) = arr_info {
                 let count = match size {
-                    naga::ArraySize::Constant(n) => n.get().min(32),
+                    naga::ArraySize::Constant(n) => n.get().min(24),
                     naga::ArraySize::Dynamic | naga::ArraySize::Pending(_) => {
                         let mut max_idx = 0u32;
                         let scan_fn = |f: &naga::Function, max_i: &mut u32| {
                             for (_, expr) in f.expressions.iter() {
                                 if let naga::Expression::AccessIndex { base, index } = *expr {
                                     if let naga::Expression::GlobalVariable(g) = f.expressions[base] {
-                                        if g == gv_h && index < 32 && index > *max_i {
+                                        if g == gv_h && index < 24 && index > *max_i {
                                             *max_i = index;
                                         }
                                     }
@@ -2035,7 +2096,7 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                         for ep in module.entry_points.iter() {
                             scan_fn(&ep.function, &mut max_idx);
                         }
-                        (max_idx + 1).min(32)
+                        (max_idx + 1).min(24)
                     }
                 };
                 array_gvs.push((gv_h, base_ty, count.max(1)));
@@ -2057,9 +2118,14 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
             }
             let mut elems = vec![gv_h];
             for k in 1..count {
-                let new_binding = orig_binding.as_ref().map(|rb| naga::ResourceBinding {
-                    group: rb.group,
-                    binding: rb.binding + k,
+                let new_binding = orig_binding.as_ref().map(|rb| {
+                    let is_split_samp = rb.binding >= 512;
+                    let base = if is_split_samp { rb.binding - 512 } else { rb.binding };
+                    let slot = if base < 16 { 32 + base * 24 + k } else { base + k };
+                    naga::ResourceBinding {
+                        group: rb.group,
+                        binding: if is_split_samp { slot + 512 } else { slot },
+                    }
                 });
                 let new_name = orig_name.as_ref().map(|n| format!("{}_{}", n, k));
                 let new_gv = naga::GlobalVariable {
@@ -2344,26 +2410,32 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
         for &(th, mi) in &clip_struct_patches {
             if let TypeInner::Struct { ref members, span } = module.types[th].inner {
                 let mut new_members = members.clone();
-                let arr_len: u32 = match module.types[new_members[mi].ty].inner {
-                    TypeInner::Array { size: naga::ArraySize::Constant(n), .. } => n.get().min(4),
+                let total_len: u32 = match module.types[new_members[mi].ty].inner {
+                    TypeInner::Array { size: naga::ArraySize::Constant(n), .. } => n.get().min(8),
                     TypeInner::Array { .. } => 1,
                     _ => 0,
                 };
-                let clip_ty = match arr_len {
-                    2 => module.types.insert(
-                        naga::Type { name: None, inner: TypeInner::Vector { size: naga::VectorSize::Bi, scalar: naga::Scalar::F32 } },
-                        naga::Span::UNDEFINED,
-                    ),
-                    3 => module.types.insert(
-                        naga::Type { name: None, inner: TypeInner::Vector { size: naga::VectorSize::Tri, scalar: naga::Scalar::F32 } },
-                        naga::Span::UNDEFINED,
-                    ),
-                    4 => module.types.insert(
-                        naga::Type { name: None, inner: TypeInner::Vector { size: naga::VectorSize::Quad, scalar: naga::Scalar::F32 } },
-                        naga::Span::UNDEFINED,
-                    ),
-                    _ => f32_ty,
+                let arr_len = total_len.min(4);
+                let extra_len = total_len.saturating_sub(4);
+                let make_clip_ty = |m: &mut naga::Module, len: u32| -> Handle<naga::Type> {
+                    match len {
+                        2 => m.types.insert(
+                            naga::Type { name: None, inner: TypeInner::Vector { size: naga::VectorSize::Bi, scalar: naga::Scalar::F32 } },
+                            naga::Span::UNDEFINED,
+                        ),
+                        3 => m.types.insert(
+                            naga::Type { name: None, inner: TypeInner::Vector { size: naga::VectorSize::Tri, scalar: naga::Scalar::F32 } },
+                            naga::Span::UNDEFINED,
+                        ),
+                        4 => m.types.insert(
+                            naga::Type { name: None, inner: TypeInner::Vector { size: naga::VectorSize::Quad, scalar: naga::Scalar::F32 } },
+                            naga::Span::UNDEFINED,
+                        ),
+                        _ => f32_ty,
+                    }
                 };
+                let clip_ty = make_clip_ty(&mut module, arr_len);
+                let clip2_ty = if extra_len > 0 { Some(make_clip_ty(&mut module, extra_len)) } else { None };
                 new_members[mi].ty = clip_ty;
                 new_members[mi].binding = Some(naga::Binding::Location {
                     location: 12,
@@ -2371,9 +2443,25 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                     sampling: None,
                     second_blend_source: false,
                 });
+                let new_span = if let Some(c2_ty) = clip2_ty {
+                    new_members.push(naga::StructMember {
+                        name: Some("_vmia_clip2".to_string()),
+                        ty: c2_ty,
+                        binding: Some(naga::Binding::Location {
+                            location: 13,
+                            interpolation: Some(naga::Interpolation::Perspective),
+                            sampling: None,
+                            second_blend_source: false,
+                        }),
+                        offset: span,
+                    });
+                    span + 16
+                } else {
+                    span
+                };
                 let new_ty = naga::Type {
                     name: module.types[th].name.clone(),
-                    inner: TypeInner::Struct { members: new_members, span },
+                    inner: TypeInner::Struct { members: new_members, span: new_span },
                 };
                 module.types.replace(th, new_ty);
                 if arr_len >= 1 {
@@ -2397,7 +2485,7 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                                 base: arr_h,
                                 index: 0,
                             };
-                            let (first_emit, clip_val_eh) = if arr_len == 1 {
+                            let (mut first_emit, clip_val_eh) = if arr_len == 1 {
                                 (None, eh)
                             } else {
                                 let mut elems = vec![eh];
@@ -2417,6 +2505,26 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                                 (first_new.or(Some(vec_eh)), vec_eh)
                             };
                             new_comps[mi] = clip_val_eh;
+                            if let Some(c2_ty) = clip2_ty {
+                                let mut elems2 = Vec::with_capacity(extra_len as usize);
+                                for k in 0..extra_len {
+                                    let ek = ep.function.expressions.append(
+                                        naga::Expression::AccessIndex { base: arr_h, index: 4 + k },
+                                        naga::Span::UNDEFINED,
+                                    );
+                                    if first_emit.is_none() { first_emit = Some(ek); }
+                                    elems2.push(ek);
+                                }
+                                let clip2_val_eh = if extra_len == 1 {
+                                    elems2[0]
+                                } else {
+                                    ep.function.expressions.append(
+                                        naga::Expression::Compose { ty: c2_ty, components: elems2 },
+                                        naga::Span::UNDEFINED,
+                                    )
+                                };
+                                new_comps.push(clip2_val_eh);
+                            }
                             let new_eh = ep.function.expressions.append(
                                 naga::Expression::Compose { ty: th, components: new_comps },
                                 naga::Span::UNDEFINED,
@@ -4032,8 +4140,8 @@ mod tests {
         assert!(res.ok, "expected ok, got error: {:?}", res.error);
         let wgsl = res.wgsl.expect("wgsl");
         assert!(wgsl.contains("@group(1) @binding(10)"), "missing @binding(10) in:\n{}", wgsl);
-        assert!(wgsl.contains("@group(1) @binding(11)"), "missing @binding(11) in:\n{}", wgsl);
-        assert!(wgsl.contains("@group(1) @binding(12)"), "missing @binding(12) in:\n{}", wgsl);
+        assert!(wgsl.contains("@group(1) @binding(273)"), "missing @binding(273) in:\n{}", wgsl);
+        assert!(wgsl.contains("@group(1) @binding(274)"), "missing @binding(274) in:\n{}", wgsl);
         assert!(!wgsl.contains(", 3>"), "array<S, 3> should have been flattened in:\n{}", wgsl);
     }
 
