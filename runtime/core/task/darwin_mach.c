@@ -3897,8 +3897,8 @@ static int darwin_host_special_port(KernelTask *task, uint64_t address,
     return result;
 }
 
-static int darwin_host_exception_ports(const GuestMemory *memory, uint64_t address,
-                                       uint32_t local, uint32_t sent, uint32_t capacity) {
+static int darwin_exception_ports_reply(const GuestMemory *memory, uint64_t address,
+                                        uint32_t local, uint32_t id, uint32_t capacity) {
     enum { EXCEPTION_PORT_SLOTS = 32 };
     typedef struct {
         DarwinMachHeader header;
@@ -3908,16 +3908,23 @@ static int darwin_host_exception_ports(const GuestMemory *memory, uint64_t addre
         uint32_t masks;
         uint32_t trailer_type, trailer_size;
     } ExceptionPortsReply;
-    if (sent != sizeof(DarwinMachIntRequest) || capacity < sizeof(ExceptionPortsReply))
+    if (capacity < sizeof(ExceptionPortsReply))
         return DARWIN_KERN_INVALID_ARGUMENT;
-    // This guest has no host-wide exception handlers installed.
+    // No exception handlers installed; reply with 0 masks and empty port descriptor slots.
     ExceptionPortsReply reply = {
         .header = {.bits = 0x80000000u | 18u << 8, .size = offsetof(ExceptionPortsReply, trailer_type),
-                   .local_port = local, .id = 515},
+                   .local_port = local, .id = (int32_t)(id + 100)},
         .descriptors = EXCEPTION_PORT_SLOTS, .ndr = {[4] = 1}, .trailer_size = 8,
     };
     return guest_copy_out(memory, address, &reply, sizeof(reply)) ?
         DARWIN_KERN_INVALID_ADDRESS : DARWIN_KERN_SUCCESS;
+}
+
+static int darwin_host_exception_ports(const GuestMemory *memory, uint64_t address,
+                                       uint32_t local, uint32_t id, uint32_t sent, uint32_t capacity) {
+    if (sent != sizeof(DarwinMachIntRequest))
+        return DARWIN_KERN_INVALID_ARGUMENT;
+    return darwin_exception_ports_reply(memory, address, local, id, capacity);
 }
 
 int darwin_task_voucher(const GuestMemory *memory, DarwinAbiState *state, const uint64_t args[8]) {
@@ -5116,6 +5123,32 @@ int darwin_mach_rpc(KernelTask *task, const DarwinHost *darwin, const uint64_t a
         return darwin_task_special_port(task, args[0], local, sent, capacity);
     if (destination == DARWIN_TASK_SELF && id == 3410)
         return darwin_set_special_port(task, args[0], local, sent, capacity);
+    if (destination == DARWIN_TASK_SELF && id == 3413) { // task_set_exception_ports
+        if (capacity < sizeof(DarwinMachStatusReply)) return DARWIN_KERN_INVALID_ARGUMENT;
+        const DarwinMachStatusReply reply = {
+            .header = {.bits = 18u << 8, .size = offsetof(DarwinMachStatusReply, trailer_type),
+                       .local_port = local, .id = 3513},
+            .ndr = {[4] = 1}, .trailer_size = 8,
+        };
+        return guest_copy_out(memory, args[0], &reply, sizeof(reply)) ? DARWIN_KERN_INVALID_ADDRESS : 0;
+    }
+    if (destination == DARWIN_TASK_SELF && (id == 3414 || id == 3415))
+        return darwin_exception_ports_reply(memory, args[0], local, id, capacity);
+    if ((destination == DARWIN_THREAD_SELF ||
+         (server && server->kind == DARWIN_PORT_THREAD && server->send_refs)) &&
+        id == 3613) { // thread_set_exception_ports
+        if (capacity < sizeof(DarwinMachStatusReply)) return DARWIN_KERN_INVALID_ARGUMENT;
+        const DarwinMachStatusReply reply = {
+            .header = {.bits = 18u << 8, .size = offsetof(DarwinMachStatusReply, trailer_type),
+                       .local_port = local, .id = 3713},
+            .ndr = {[4] = 1}, .trailer_size = 8,
+        };
+        return guest_copy_out(memory, args[0], &reply, sizeof(reply)) ? DARWIN_KERN_INVALID_ADDRESS : 0;
+    }
+    if ((destination == DARWIN_THREAD_SELF ||
+         (server && server->kind == DARWIN_PORT_THREAD && server->send_refs)) &&
+        (id == 3614 || id == 3615))
+        return darwin_exception_ports_reply(memory, args[0], local, id, capacity);
     if (destination == DARWIN_TASK_SELF && id == 3418)
         return darwin_semaphore_create(memory, state, args[0], local, sent, capacity);
     if (destination == DARWIN_TASK_SELF && id == 3419)
@@ -5178,7 +5211,7 @@ int darwin_mach_rpc(KernelTask *task, const DarwinHost *darwin, const uint64_t a
             };
             return guest_copy_out(memory, args[0], &reply, sizeof(reply)) ? DARWIN_KERN_INVALID_ADDRESS : 0;
         }
-        if (id == 415 || id == 416) return darwin_host_exception_ports(memory, args[0], local, sent, capacity);
+        if (id == 415 || id == 416) return darwin_host_exception_ports(memory, args[0], local, id, sent, capacity);
         return DARWIN_KERN_NOT_SUPPORTED;
     }
     if (destination >= DARWIN_SYSTEM_CLOCK && destination <= DARWIN_CALENDAR_CLOCK &&
