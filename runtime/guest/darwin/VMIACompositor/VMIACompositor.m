@@ -727,15 +727,13 @@ static NSEvent *vmia_fix_event(NSApplication *app, NSEvent *event, BOOL *consume
         if (w) {
             NSRect f = w.frame;
             NSPoint loc = event.locationInWindow;
-            BOOL inBounds = (loc.x >= 0.0 && loc.x <= f.size.width &&
-                             loc.y >= 0.0 && loc.y <= f.size.height);
-            if (!inBounds) {
-                CGEventRef cgEv = event.CGEvent;
-                if (cgEv) {
-                    CGPoint raw = CGEventGetLocation(cgEv);
-                    if (raw.x >= -4.0 && raw.x <= f.size.width + 4.0 &&
-                        raw.y >= -4.0 && raw.y <= f.size.height + 4.0) {
-                        NSPoint fixedLoc = NSMakePoint(raw.x, f.size.height - raw.y);
+            CGEventRef cgEv = event.CGEvent;
+            if (cgEv) {
+                CGPoint raw = CGEventGetLocation(cgEv);
+                if (raw.x >= -4.0 && raw.x <= f.size.width + 4.0 &&
+                    raw.y >= -4.0 && raw.y <= f.size.height + 4.0) {
+                    NSPoint fixedLoc = NSMakePoint(raw.x, f.size.height - raw.y);
+                    if (fabs(loc.x - fixedLoc.x) > 0.5 || fabs(loc.y - fixedLoc.y) > 0.5) {
                         NSEvent *fixed = [NSEvent mouseEventWithType:et
                                                             location:fixedLoc
                                                        modifierFlags:event.modifierFlags
