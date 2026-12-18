@@ -1054,6 +1054,33 @@ static const char *unsupported(const RunSpec *spec) {
 static int start_record(const RunSpec *spec, char **record, size_t *size) {
     RunStrings environment = {0};
     if (!spec->restore && run_spec_environment(spec, environ, &environment)) return ENOMEM;
+    char comp_env[PATH_MAX + 32] = "";
+    if (!spec->restore && spec->gui && strcmp(spec->gui, "host") != 0 &&
+        strcmp(spec->gui, "framebuffer") != 0 && spec->root.host && !strcmp(spec->root.host, "/")) {
+        int has_insert = 0;
+        for (size_t i = 0; i < environment.count; ++i) {
+            if (!strncmp(environment.items[i], "DYLD_INSERT_LIBRARIES=", 22)) {
+                has_insert = 1;
+                break;
+            }
+        }
+        if (!has_insert) {
+            char exe[PATH_MAX];
+            uint32_t esz = sizeof(exe);
+            if (_NSGetExecutablePath(exe, &esz) == 0) {
+                char *slash = strrchr(exe, '/');
+                if (slash) {
+                    *slash = '\0';
+                    char comp_path[PATH_MAX];
+                    if (snprintf(comp_path, sizeof(comp_path), "%s/VMIACompositor.dylib", exe) < (int)sizeof(comp_path) &&
+                        access(comp_path, R_OK) == 0 &&
+                        snprintf(comp_env, sizeof(comp_env), "DYLD_INSERT_LIBRARIES=%s", comp_path) < (int)sizeof(comp_env)) {
+                        (void)run_strings_add(&environment, comp_env);
+                    }
+                }
+            }
+        }
+    }
     bool use_tty = !spec->detach && !spec->restore &&
                    (spec->tty || (isatty(STDIN_FILENO) && isatty(STDOUT_FILENO)));
     uint16_t cols = 0, rows = 0;
