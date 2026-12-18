@@ -58,6 +58,8 @@ AArch64 引擎是持着引擎锁停下的（`aarch64_shadow_gdb_stop_locked`）�
 
 **`--debug gdb-follow-fork`：跟随子进程。** 带上这个开关时，fork 的子进程不放开会话，而是给自己另开一个会话：`gdb_rsp_fork_child()` 一样关掉从父进程带来的监听和连接描述符、清掉断点和单步，但保留 `gdb_rsp_enabled`，把 `g_rsp.process` 清成 NULL（子进程第一次停下时认自己作会话的进程），再在一个新端口上监听——端口由内核挑（`gdb_rsp_host_listen(0, …)` 绑 0 号端口，`getsockname` 读回真实端口并打印那行 `vdebug: listening on 127.0.0.1:PORT`）。fork 只复制调用线程，子进程此刻单线程，所以不取停止锁也能动 `g_rsp`。它返回非 0，宿主 fork 钩子据此把子进程引擎的 `gdb_entry_pending` 置 1（x86-64 的 `x86_shadow_thread_alone`），于是子进程在第一条指令前为新调试器停下，和父进程用 `--debug gdb=PORT` 时一样；子进程后续的 `execve` 会话照旧跟随（`gdb_rsp_port()` 仍是 0，不会再开第二个会话），断点由控制脚本连上后重设。一个控制脚本盯着 stderr 上每一行 `listening`，就能给每个客机进程各配一个 gdb——这正是要在每个 Wine 进程里改写 `KUSER_SHARED_DATA` 所需要的。aarch64 和 Windows 的子进程也会重新监听，但还没有强制那个入口停顿（只编译过）。
 
+**只读页改写的宿主归属。** 调试器读守护页（`PROT_NONE`）、写只读页（代码、`KUSER_SHARED_DATA`）走 ptrace 的 FOLL_FORCE 远程读写（`core/task/remote.h`，`m`/`M` 包里，写完由引擎回调 `invalidate_locked` 丢掉受影响的翻译）。这是宿主能力，所以 `gdb_rsp.c` 自己不引入 `kernel_remote_read/write`，只持一对函数指针（`gdb_rsp_set_remote_access`）；带宿主的构建用 `engine/shadow/gdb_rsp_remote.c` 的构造函数把它们注册进去。这个翻译单元单独成节（`sources.txt [shadow-debug-host]`），只有带宿主的目标（原生 worker）链接它——不跑调试器的引擎单元测试（`arch-*-engine-tests`）链 `gdb_rsp.c` 却不链它，于是不会把宿主原语拖进没有宿主的构建。没有注册时，对守护页和只读页的改写失败，普通可读写页仍照常。
+
 ## 4. 已知的缺口
 
 第 4 节原来列的八个都已做完：GDB 接受 x86-64 的 target 描述；客机退出时发 `W`/`X`；停止回答带真实的 tid；宿主 fork 的子进程放开会话（上一版）；all-stop；完整的线程列表和按线程读写寄存器；单步属于线程；会话属于一个客机进程（上一版）。做法见第 2、3 节，用例见第 5 节。这一版又加上 `--debug gdb-follow-fork`：fork 的子进程不放开会话，而是各自开一个会话、各占一个内核挑的端口，一个控制脚本据此给每个客机进程配一个 gdb。

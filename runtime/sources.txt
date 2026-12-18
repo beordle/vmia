@@ -7,17 +7,17 @@
 # A line "target NAME: SECTION..." names what one program (or one set of tests) builds: build
 # scripts ask for targets (runtime_target_sources), and say how to compile, the manifest what.
 
-target linux-x86_64-worker: core abi host-linux host-linux-services abi-x86_64 abi-aarch64 arch-x86_64 ir ir-x86_64 ir-emit-x86_64 ir-aarch64 cross-aarch64-elf softfloat3 shadow-common shadow-debug shadow-share shadow-x86_64 engine-wasm32 wasm32-jit-x86_64 linux-x86_64 host-linux-leak-check gpu-gles-native gpu-linux display-kernel display-headless display-x11 cli cli-main archive fetch fetch-linux launch-posix
-target linux-aarch64-worker: core abi host-linux host-linux-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-debug shadow-share shadow-aarch64 shadow-aarch64-aot engine-wasm32 wasm32-jit-aarch64 linux-aarch64 host-linux-leak-check gpu-gles-native gpu-linux display-kernel display-headless display-x11 cli cli-main archive fetch fetch-linux launch-posix
-target win32-x86_64-worker: core abi host-win32 host-win32-services abi-x86_64 arch-x86_64 shadow-common shadow-debug shadow-share shadow-x86_64 engine-wasm32 wasm32-jit-x86_64 windows-common windows-x64 gpu-gles-native gpu-win32 display-kernel display-headless display-win32 cli cli-main archive fetch
-target win32-aarch64-worker: core abi host-win32 host-win32-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-debug shadow-share shadow-aarch64 shadow-aarch64-aot engine-wasm32 wasm32-jit-aarch64 windows-common windows-arm64 gpu-gles-native gpu-win32 display-kernel display-headless display-win32 cli cli-main archive fetch
+target linux-x86_64-worker: core abi host-linux host-linux-services abi-x86_64 abi-aarch64 arch-x86_64 ir ir-x86_64 ir-emit-x86_64 ir-aarch64 cross-aarch64-elf softfloat3 shadow-common shadow-debug shadow-debug-host shadow-share shadow-x86_64 engine-wasm32 wasm32-jit-x86_64 linux-x86_64 host-linux-leak-check gpu-gles-native gpu-linux display-kernel display-headless display-x11 cli cli-main archive fetch fetch-linux launch-posix
+target linux-aarch64-worker: core abi host-linux host-linux-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-debug shadow-debug-host shadow-share shadow-aarch64 shadow-aarch64-aot engine-wasm32 wasm32-jit-aarch64 linux-aarch64 host-linux-leak-check gpu-gles-native gpu-linux display-kernel display-headless display-x11 cli cli-main archive fetch fetch-linux launch-posix
+target win32-x86_64-worker: core abi host-win32 host-win32-services abi-x86_64 arch-x86_64 shadow-common shadow-debug shadow-debug-host shadow-share shadow-x86_64 engine-wasm32 wasm32-jit-x86_64 windows-common windows-x64 gpu-gles-native gpu-win32 display-kernel display-headless display-win32 cli cli-main archive fetch
+target win32-aarch64-worker: core abi host-win32 host-win32-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-debug shadow-debug-host shadow-share shadow-aarch64 shadow-aarch64-aot engine-wasm32 wasm32-jit-aarch64 windows-common windows-arm64 gpu-gles-native gpu-win32 display-kernel display-headless display-win32 cli cli-main archive fetch
 # macOS's vmia (host/darwin/launch.c): the command, and the worker of its instances, whose copy in
 # ELFRuntimeWorker.app is signed into the App Sandbox (build.sh). The x86-64 one, which Rosetta runs
 # on Apple Silicon, is its own worker (build_macos_rosetta.sh, build_macos_cross.sh --arch x86_64);
 # the release joins the two into one universal vmia (tools/macho_fat.py), whose AArch64 slice hands
 # its x86_64 slice an x86-64 guest (program-machine; refactor/06-hosts.md section 6.4.7).
-target darwin-vmia: core abi host-darwin darwin-codesign darwin-guest-services abi-aarch64 abi-x86_64 arch-aarch64 arch-aarch64-threaded ir ir-x86_64 ir-emit-aarch64 cross-x86_64-elf softfloat3 x86_64-decode shadow-common shadow-debug shadow-share shadow-aarch64 shadow-aarch64-aot engine-wasm32 wasm32-jit-aarch64 abi-darwin darwin-guest darwin-aarch64 macos-worker macos-instance gpu-gles-native gpu-darwin display-kernel display-headless display-darwin cli cli-main archive fetch fetch-darwin launch-posix program-machine
-target darwin-x86_64-vmia: core abi host-darwin darwin-codesign darwin-guest-services abi-x86_64 arch-x86_64 shadow-common shadow-debug shadow-share shadow-x86_64 engine-wasm32 wasm32-jit-x86_64 abi-darwin darwin-guest macos-x86_64-worker macos-instance gpu-gles-native gpu-darwin display-kernel display-headless display-darwin cli cli-main archive fetch fetch-darwin launch-posix
+target darwin-vmia: core abi host-darwin darwin-codesign darwin-guest-services abi-aarch64 abi-x86_64 arch-aarch64 arch-aarch64-threaded ir ir-x86_64 ir-emit-aarch64 cross-x86_64-elf softfloat3 x86_64-decode shadow-common shadow-debug shadow-debug-host shadow-share shadow-aarch64 shadow-aarch64-aot engine-wasm32 wasm32-jit-aarch64 abi-darwin darwin-guest darwin-aarch64 macos-worker macos-instance gpu-gles-native gpu-darwin display-kernel display-headless display-darwin cli cli-main archive fetch fetch-darwin launch-posix program-machine
+target darwin-x86_64-vmia: core abi host-darwin darwin-codesign darwin-guest-services abi-x86_64 arch-x86_64 shadow-common shadow-debug shadow-debug-host shadow-share shadow-x86_64 engine-wasm32 wasm32-jit-x86_64 abi-darwin darwin-guest macos-x86_64-worker macos-instance gpu-gles-native gpu-darwin display-kernel display-headless display-darwin cli cli-main archive fetch fetch-darwin launch-posix
 # The iOS worker: a static library an app links (worker/ios_aarch64.h is its interface), every guest
 # process in the app's process (refactor/06-hosts.md, section 6.4). Check G compiles it for
 # aarch64-ios.
@@ -1162,6 +1162,14 @@ engine/shadow/switches.c
 # the host's TCP transport (core/host_rsp.h), which the program's host section brings.
 [shadow-debug]
 engine/shadow/gdb_rsp.c
+
+# The debugger's forced access to guest memory (engine/shadow/gdb_rsp_remote.c): it registers
+# ptrace's FOLL_FORCE path (core/task/remote.h) with the RSP server, so the debugger may read a
+# guarded page and write a read-only one. It needs a host, so it is a section of its own, linked
+# only by the targets that have one (the native workers below), never by the engine unit tests
+# (arch-*-engine-tests), which link shadow-debug without a host and run no debugger.
+[shadow-debug-host]
+engine/shadow/gdb_rsp_remote.c
 
 # What an engine keeps of the instance's shared translations (engine/shadow/share.h): the regions of
 # guest memory it may share, which needs the guest's memory map (core/mm).

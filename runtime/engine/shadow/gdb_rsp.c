@@ -6,7 +6,6 @@
 #include "core/linux_errno.h"
 #include "core/task/sys_signal.h"
 #include "core/task/task.h"
-#include "core/task/remote.h"
 
 #include <stdatomic.h>
 #include <stdio.h>
@@ -50,6 +49,10 @@ static struct {
     const GdbRspArchOps *arch;
     GdbRspEngineOps ops;
     void *engine;
+    // The debugger's forced access to guest memory (guarded and read-only pages), set by a build
+    // with a host from gdb_rsp_remote.c; NULL in the engine unit tests, which run no debugger.
+    GdbRspRemoteRead remote_read;
+    GdbRspRemoteWrite remote_write;
     // The guest process the session debugs: the one whose thread stopped first.
     const struct KernelProcess *process;
     // The step, and the thread that takes it.
@@ -266,6 +269,11 @@ static int of_session(const struct KernelTask *task) {
 
 void gdb_rsp_set_engine(void *engine, const struct KernelTask *task) {
     if (of_session(task)) g_rsp.engine = engine;
+}
+
+void gdb_rsp_set_remote_access(GdbRspRemoteRead read, GdbRspRemoteWrite write) {
+    g_rsp.remote_read = read;
+    g_rsp.remote_write = write;
 }
 
 static int gdb_rsp_parse_port(const char *text) {
@@ -586,7 +594,8 @@ static void stop_locked(void *ctx, uint64_t *pc, int signal_num, int is_swbreak,
                     memcpy(tmp, guest_memory_data(g_rsp.memory, addr), len);
                     encode_hex_bytes(reply, tmp, len);
                     send_packet(reply);
-                } else if (task && kernel_remote_read(task, task->process->pid, 0, addr, tmp, len, 1) == (int64_t)len) {
+                } else if (task && g_rsp.remote_read &&
+                           g_rsp.remote_read(task, task->process->pid, 0, addr, tmp, len, 1) == (int64_t)len) {
                     // A guarded page (PROT_NONE) the guest may not read, which a debugger still may.
                     encode_hex_bytes(reply, tmp, len);
                     send_packet(reply);
@@ -605,12 +614,13 @@ static void stop_locked(void *ctx, uint64_t *pc, int signal_num, int is_swbreak,
                 unsigned char tmp[VDEBUG_PACKET_CAP / 2];
                 // A debugger may poke any mapped page, read-only ones included (set a variable,
                 // patch data, plant a breakpoint in code): write through the same FOLL_FORCE path
-                // ptrace's POKETEXT uses (core/task/remote.h), which gives the copy the access with
-                // the worker's mprotect(2) and puts the protection back. A raw store would fault on
-                // a read-only guest page (KUSER_SHARED_DATA, a module's .text).
+                // ptrace's POKETEXT uses, which gives the copy the access with the worker's
+                // mprotect(2) and puts the protection back. A raw store would fault on a read-only
+                // guest page (KUSER_SHARED_DATA, a module's .text). The host registers the access
+                // (gdb_rsp_remote.c); without one the poke of such a page fails.
                 int64_t done = -1;
-                if (decode_hex_bytes(colon + 1, tmp, len) == 0 && task)
-                    done = kernel_remote_write(task, task->process->pid, 0, addr, tmp, len, 1);
+                if (decode_hex_bytes(colon + 1, tmp, len) == 0 && task && g_rsp.remote_write)
+                    done = g_rsp.remote_write(task, task->process->pid, 0, addr, tmp, len, 1);
                 if (done == (int64_t)len) {
                     if (g_rsp.ops.invalidate_locked && len > 0) g_rsp.ops.invalidate_locked(g_rsp.engine, addr, len);
                     send_packet("OK");

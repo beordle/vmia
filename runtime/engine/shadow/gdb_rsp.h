@@ -22,6 +22,19 @@ typedef struct GdbRspEngineOps {
     void (*lock)(void *engine);
 } GdbRspEngineOps;
 
+// The debugger's forced access to guest memory: reading a guarded page (PROT_NONE) the guest may
+// not, and writing a read-only one (its code, KUSER_SHARED_DATA) through the copy that takes the
+// access and puts the protection back. This is a host capability — ptrace's FOLL_FORCE path,
+// core/task/remote.h — so the engine, and the engine unit tests that run no debugger, leave it
+// unset (reads and writes of such pages then fail); a build with a host registers it from
+// gdb_rsp_remote.c. `space` is 0 (the process's own), `force` is 1. Returns the bytes done, or a
+// negative Linux errno. Signatures match kernel_remote_read / kernel_remote_write.
+typedef int64_t (*GdbRspRemoteRead)(struct KernelTask *task, int32_t pid, uint32_t space, uint64_t address,
+                                    void *buffer, size_t size, int force);
+typedef int64_t (*GdbRspRemoteWrite)(struct KernelTask *task, int32_t pid, uint32_t space, uint64_t address,
+                                     const void *buffer, size_t size, int force);
+void gdb_rsp_set_remote_access(GdbRspRemoteRead read, GdbRspRemoteWrite write);
+
 typedef struct GdbRspArchOps {
     const char *target_xml;
     const char *host_info;
