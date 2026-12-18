@@ -7,6 +7,7 @@
 #include "core/task/darwin_surface.h"
 #include "core/task/darwin_windowserver.h"
 #include "core/task/darwin_workqueue.h"
+#include "core/task/darwin_xpc.h"
 #include "core/linux_errno.h"
 #include "core/event/futex.h"
 #include "core/event/kernel_lock.h"
@@ -4995,6 +4996,29 @@ int darwin_mach_rpc(KernelTask *task, const DarwinHost *darwin, const uint64_t a
             unsigned char rmsg[DARWIN_BOOTSTRAP_MESSAGE_MAX];
             darwin_bootstrap_register_reply(rmsg, reply->name, reply->sequence, 0);
             return darwin_bootstrap_deliver_reply(task, darwin, reply, receive_address, capacity, options, rmsg);
+        }
+        if (id == 0x40000193u /* _xpc_event_publisher_fetch_subscriptions */ && (uint32_t)args[5] <= 1u) {
+            unsigned char xpc_body[128];
+            DarwinXpcWriter w = {.buf = xpc_body, .cap = sizeof(xpc_body), .pos = 0, .overflow = 0};
+            darwin_xpc_write_header(&w);
+            size_t root = darwin_xpc_begin_container(&w, DARWIN_XPC_DICTIONARY, 1u);
+            darwin_xpc_write_kv_empty_array(&w, "events");
+            darwin_xpc_end_container(&w, root, 1u);
+            if (!w.overflow && sizeof(DarwinMachHeader) + w.pos + 52u <= DARWIN_BOOTSTRAP_MESSAGE_MAX) {
+                unsigned char rmsg[DARWIN_BOOTSTRAP_MESSAGE_MAX];
+                memset(rmsg, 0, sizeof(rmsg));
+                DarwinMachHeader hdr = {
+                    .bits = 18u << 8,
+                    .size = (uint32_t)(sizeof(DarwinMachHeader) + w.pos),
+                    .local_port = reply->name,
+                    .id = 0x20000000u, /* XPC_REPLY */
+                };
+                memcpy(rmsg, &hdr, sizeof(hdr));
+                memcpy(rmsg + sizeof(hdr), xpc_body, w.pos);
+                const uint32_t trailer[13] = {0, 52, reply->sequence, 0, 0, UINT32_MAX, 0, 0, 0, 0, 1, 0, 1};
+                memcpy(rmsg + hdr.size, trailer, sizeof(trailer));
+                return darwin_bootstrap_deliver_reply(task, darwin, reply, receive_address, capacity, options, rmsg);
+            }
         }
         if ((id & 0xf0000000u) == 0x40000000u) {
             if (darwin && darwin->trace_stderr && darwin->service_trace_enabled &&

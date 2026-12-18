@@ -829,26 +829,19 @@ void kernel_darwin_set_env_meta(DarwinAbiState *state, char *const *envp, size_t
     copy_env_val(envp, envc, "TMPDIR=", state->env_tmpdir, sizeof(state->env_tmpdir));
 }
 
-// Spawn an embedded bundle .xpc service on demand when DARWIN_BOOTSTRAP_XPC_LOOKUP
-// misses active channels. Must be called with abi_lock held; unlocks while spawning/waiting
-// and re-locks before returning the bound channel ID (or 0 if not found / failed).
-static uint32_t darwin_xpc_bundle_try_launch(KernelTask *task, const DarwinHost *darwin,
-                                             KernelProcessTable *table, KernelChannels *channels,
-                                             uint32_t pid, const char *name) {
-    if (!task || !darwin || !darwin->spawn || !table || !channels || !name || !name[0]) return 0;
+// Spawn a guest rootfs Mach daemon or embedded bundle .xpc service on demand when
+// bootstrap lookup misses active channels. Must be called with abi_lock held; unlocks
+// while spawning/waiting and re-locks before returning the bound channel ID (or 0).
+static uint32_t darwin_service_spawn_and_wait(KernelTask *task, const DarwinHost *darwin,
+                                              KernelChannels *channels, const char *name,
+                                              const char *exec_path, const char *extra_env,
+                                              int detach_stdio) {
+    if (!task || !darwin || !darwin->spawn || !channels || !name || !name[0] || !exec_path || !exec_path[0])
+        return 0;
     DarwinAbiState *state = &task->process->darwin;
 
-    char caller_exe[DARWIN_PATH_MAX] = {0};
-    if (kernel_ptable_darwin_pidpath(table, task->process->pid, (int32_t)pid,
-                                     caller_exe, sizeof(caller_exe)) != 0 || !caller_exe[0])
-        return 0;
-
-    char exec_path[1024] = {0};
-    if (!darwin_xpc_find_service_exec(task->process->files, caller_exe, name,
-                                      exec_path, sizeof(exec_path)))
-        return 0;
-
-    // Deduplicate concurrent launch attempts for the same service within 5 seconds.
+    // Deduplicate concurrent launch attempts for the same service within 5 seconds
+    // (per-process), plus cross-process via an instance-wide "@launch:<name>" channel lock.
     int64_t now_i = kernel_clock_monotonic_ns();
     uint64_t now_ns = now_i > 0 ? (uint64_t)now_i : 0;
     int already_launching = 0;
@@ -880,6 +873,28 @@ static uint32_t darwin_xpc_bundle_try_launch(KernelTask *task, const DarwinHost 
     int relock = task->darwin.abi_lock_held && state->abi_lock_ready;
     if (relock) kernel_darwin_abi_unlock(task->process);
 
+    uint32_t lock_ch = 0;
+    if (!already_launching) {
+        char launch_key[128];
+        snprintf(launch_key, sizeof(launch_key), "@launch:%.118s", name);
+        KernelPidRecord pid_rec = {0};
+        if (channels->table &&
+            kernel_ptable_get(channels->table, task->process->pid, &pid_rec) == 0) {
+            int64_t ch = kernel_channel_open_message(channels, task->process->pid, pid_rec.host);
+            if (ch > 0) {
+                if (kernel_channel_bind(channels, (uint32_t)ch, launch_key) == 0) {
+                    lock_ch = (uint32_t)ch;
+                } else {
+                    kernel_channel_release(channels, (uint32_t)ch, task->process->pid);
+                    already_launching = 1;
+                }
+            }
+        }
+        if (!already_launching && kernel_channel_lookup(channels, name)) {
+            already_launching = 1;
+        }
+    }
+
     if (!already_launching) {
         GuestMemory *memory = task->process->memory;
         size_t page_sz = memory->page_size ? memory->page_size : 4096;
@@ -899,11 +914,13 @@ static uint32_t darwin_xpc_bundle_try_launch(KernelTask *task, const DarwinHost 
                 str_off += (path_len + 7u) & ~(size_t)7u;
             }
 
-            char env_bufs[6][384];
+            char env_bufs[8][384];
             size_t env_count = 0;
             snprintf(env_bufs[env_count++], sizeof(env_bufs[0]), "XPC_SERVICE_NAME=%s", name);
             snprintf(env_bufs[env_count++], sizeof(env_bufs[0]), "XPC_FLAGS=0x1");
             snprintf(env_bufs[env_count++], sizeof(env_bufs[0]), "PATH=/usr/bin:/bin:/usr/sbin:/sbin");
+            if (extra_env && extra_env[0])
+                snprintf(env_bufs[env_count++], sizeof(env_bufs[0]), "%s", extra_env);
             if (home_copy[0])
                 snprintf(env_bufs[env_count++], sizeof(env_bufs[0]), "HOME=%s", home_copy);
             if (user_copy[0])
@@ -912,7 +929,7 @@ static uint32_t darwin_xpc_bundle_try_launch(KernelTask *task, const DarwinHost 
                 snprintf(env_bufs[env_count++], sizeof(env_bufs[0]), "TMPDIR=%s", tmpdir_copy);
 
             uint64_t argv_ptrs[2] = {path_va, 0};
-            uint64_t envp_ptrs[7] = {0};
+            uint64_t envp_ptrs[9] = {0};
             for (size_t i = 0; i < env_count; ++i) {
                 size_t elen = strlen(env_bufs[i]) + 1;
                 if (str_off + elen < sizeof(page)) {
@@ -929,6 +946,12 @@ static uint32_t darwin_xpc_bundle_try_launch(KernelTask *task, const DarwinHost 
                     {.type = 3 /* DARWIN_SPAWN_INHERIT */, .fd = 1},
                     {.type = 3 /* DARWIN_SPAWN_INHERIT */, .fd = 2},
                 };
+                if (detach_stdio) {
+                    actions[1] = (DarwinSpawnFileAction){
+                        .type = 0, .fd = 1, .flags_or_target = 2, .mode = 0, .path = "/dev/null"};
+                    actions[2] = (DarwinSpawnFileAction){
+                        .type = 0, .fd = 2, .flags_or_target = 2, .mode = 0, .path = "/dev/null"};
+                }
                 DarwinSpawnRequest req = {
                     .exec = {path_va, base, base + 32, 0, 0, 0},
                     .flags = 0x4000, // POSIX_SPAWN_CLOEXEC_DEFAULT
@@ -942,7 +965,7 @@ static uint32_t darwin_xpc_bundle_try_launch(KernelTask *task, const DarwinHost 
         }
     }
 
-    // Wait up to 3 seconds for the spawned .xpc service to call DARWIN_BOOTSTRAP_XPC_CHECK_IN.
+    // Wait up to 3 seconds for the spawned service to check in.
     uint32_t channel = 0;
     KernelThreadBlocker wait;
     kernel_blocker_init(&wait);
@@ -955,8 +978,56 @@ static uint32_t darwin_xpc_bundle_try_launch(KernelTask *task, const DarwinHost 
     }
     kernel_blocker_destroy(&wait);
 
+    if (lock_ch) kernel_channel_release(channels, lock_ch, task->process->pid);
     if (relock) kernel_darwin_abi_lock(task->process);
     return channel;
+}
+
+static uint32_t darwin_xpc_bundle_try_launch(KernelTask *task, const DarwinHost *darwin,
+                                             KernelProcessTable *table, KernelChannels *channels,
+                                             uint32_t pid, const char *name) {
+    if (!task || !darwin || !darwin->spawn || !table || !channels || !name || !name[0]) return 0;
+
+    char caller_exe[DARWIN_PATH_MAX] = {0};
+    if (kernel_ptable_darwin_pidpath(table, task->process->pid, (int32_t)pid,
+                                     caller_exe, sizeof(caller_exe)) != 0 || !caller_exe[0])
+        return 0;
+
+    char exec_path[1024] = {0};
+    if (!darwin_xpc_find_service_exec(task->process->files, caller_exe, name,
+                                      exec_path, sizeof(exec_path)))
+        return 0;
+
+    return darwin_service_spawn_and_wait(task, darwin, channels, name, exec_path, NULL, 0);
+}
+
+static uint32_t darwin_rootfs_daemon_try_launch(KernelTask *task, const DarwinHost *darwin,
+                                                KernelChannels *channels, const char *name) {
+    if (!task || !darwin || !darwin->spawn || !channels || !name || !name[0]) return 0;
+    static const struct {
+        const char *service;
+        const char *exec_path;
+        const char *extra_env;
+    } kRootfsDaemons[] = {
+        {"com.apple.system.notification_center", "/usr/sbin/notifyd", "ASL_DISABLE=1"},
+    };
+    const char *exec_path = NULL;
+    const char *extra_env = NULL;
+    for (size_t i = 0; i < sizeof(kRootfsDaemons) / sizeof(kRootfsDaemons[0]); ++i) {
+        if (!strcmp(name, kRootfsDaemons[i].service)) {
+            exec_path = kRootfsDaemons[i].exec_path;
+            extra_env = kRootfsDaemons[i].extra_env;
+            break;
+        }
+    }
+    if (!exec_path || !task->process->files) return 0;
+    char stat_path[KERNEL_PATH_MAX];
+    if (snprintf(stat_path, sizeof(stat_path), "%s", exec_path) >= (int)sizeof(stat_path))
+        return 0;
+    KernelStat st = {0};
+    if (kernel_files_stat_named(task->process->files, KERNEL_AT_FDCWD, stat_path, 0, &st, NULL, NULL, 0) != 0)
+        return 0;
+    return darwin_service_spawn_and_wait(task, darwin, channels, name, exec_path, extra_env, 1);
 }
 
 int darwin_bootstrap_rpc(KernelTask *task, const DarwinHost *darwin,
@@ -1123,9 +1194,14 @@ int darwin_bootstrap_rpc(KernelTask *task, const DarwinHost *darwin,
     }
     uint32_t endpoint = 0, service_flags = 0;
     int status = DARWIN_BOOTSTRAP_UNKNOWN_SERVICE;
-    if (request.id == DARWIN_BOOTSTRAP_XPC_LOOKUP && channels && darwin && darwin->spawn) {
+    if ((request.id == DARWIN_BOOTSTRAP_LOOKUP || request.id == DARWIN_BOOTSTRAP_XPC_LOOKUP) &&
+        channels && darwin && darwin->spawn) {
         uint32_t reply_name = reply->name;
-        uint32_t launched_ch = darwin_xpc_bundle_try_launch(task, darwin, table, channels, pid, name);
+        uint32_t launched_ch = 0;
+        if (request.id == DARWIN_BOOTSTRAP_XPC_LOOKUP)
+            launched_ch = darwin_xpc_bundle_try_launch(task, darwin, table, channels, pid, name);
+        if (!launched_ch)
+            launched_ch = darwin_rootfs_daemon_try_launch(task, darwin, channels, name);
         reply = darwin_port(state, reply_name);
         if (!reply || reply->kind != DARWIN_PORT_RECEIVE) return DARWIN_KERN_INVALID_RIGHT;
         if (launched_ch) {
