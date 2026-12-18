@@ -768,6 +768,7 @@ int kernel_ptable_set_host(KernelProcessTable *table, int32_t id, int64_t host, 
 void kernel_ptable_discard(KernelProcessTable *table, int32_t pid);
 // A thread other than the first ended: its record goes.
 void kernel_ptable_remove_thread(KernelProcessTable *table, int32_t tid);
+void kernel_ptable_remove_thread_status(KernelProcessTable *table, int32_t tid, int32_t status);
 // Process `pid` runs a new program: `comm` (its name's last component; NULL keeps it), the
 // executable's path `exe`, and its arguments, kept as far as they fit (KernelPidProgram).
 // 0 or -ESRCH.

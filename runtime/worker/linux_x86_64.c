@@ -978,6 +978,7 @@ static _Noreturn void exit_thread(LinuxGuestThread *thread, int status) {
     KernelTask *task = &worker_thread(thread)->task;
     WorkerProcess *self = worker_process(task->process);
     kernel_lock_acquire(task, KSYS_LOCK_ALL);
+    task->exit_code = status;
     kernel_task_exit(task); // its robust list first, as Linux's mm_release
     if (self->live_threads == 1) {
         if (!ends_alone(self)) {

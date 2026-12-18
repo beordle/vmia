@@ -291,7 +291,7 @@ void kernel_task_exit(KernelTask *task) {
     if (!table) return;
     robust_exit(task);
     kernel_binder_thread_gone(task->process->instance, task->process->pid, task->tid);
-    kernel_ptable_remove_thread(table, task->tid);
+    kernel_ptable_remove_thread_status(table, task->tid, task->exit_code);
     tell_pidfds(task->process->instance);
 }
 

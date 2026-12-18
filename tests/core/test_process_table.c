@@ -1476,6 +1476,49 @@ static void check_priority_and_rlimit(void) {
     free(records);
 }
 
+static void check_ptrace_step3_fixes(void) {
+    KernelProcessTable table;
+    KernelPidTable *records = new_table(&table, &recording);
+    kernel_ptable_add_process(&table, 0, 0, SIGCHLD_, 500, 500, NULL);
+    KernelCredentials root = {0};
+
+    // 1. PTRACE_O_EXITKILL: when tracer exits, tracee process receives SIGKILL (9).
+    int32_t tracer = fork_of(&table, 1);
+    int32_t victim = fork_of(&table, 1);
+    CHECK_EQ(kernel_ptable_ptrace_attach(&table, tracer, victim, KERNEL_PTRACE_SEIZE, 1u << 20, &root), 0);
+    kernel_ptable_exit(&table, tracer, EXITED_0);
+    LinuxSignalfdSiginfo sigs[4];
+    int32_t tids[4];
+    CHECK_EQ(kernel_ptable_take_signals(&table, victim, sigs, tids, 4), 1);
+    CHECK_EQ(sigs[0].ssi_signo, 9);
+
+    // 2. Traced non-main thread exit reports its real exit(code) status to tracer.
+    int32_t t_tracer = fork_of(&table, 1);
+    int32_t proc = fork_of(&table, 1);
+    int32_t sub = kernel_ptable_add_thread(&table, proc, 501);
+    CHECK(sub > 0);
+    CHECK_EQ(kernel_ptable_ptrace_attach(&table, t_tracer, sub, KERNEL_PTRACE_SEIZE, 0, &root), 0);
+    kernel_ptable_remove_thread_status(&table, sub, 42);
+    KernelWaitResult got;
+    CHECK_EQ(kernel_ptable_wait_once(&table, t_tracer, sub, KERNEL_WEXITED | KERNEL_WALL | KERNEL_WNOHANG, &got, NULL),
+             sub);
+    CHECK_EQ(got.status, 42 << 8);
+    CHECK_EQ(got.code, 1); // CLD_EXITED
+
+    // 3. Non-leader thread execve moves its ptrace record to the leader pid.
+    int32_t sub2 = kernel_ptable_add_thread(&table, proc, 502);
+    CHECK(sub2 > 0);
+    CHECK_EQ(kernel_ptable_ptrace_attach(&table, t_tracer, sub2, KERNEL_PTRACE_SEIZE, 1u << 4, &root), 0);
+    CHECK_EQ(kernel_ptable_exec(&table, proc, sub2, "after_exec"), proc);
+    KernelPtraceRecord *moved = NULL;
+    CHECK_EQ(kernel_ptable_ptrace_get(&table, t_tracer, proc, 0, &moved), 0);
+    CHECK_EQ(moved->tracer, t_tracer);
+    CHECK_EQ(moved->options, 1u << 4);
+    kernel_ptable_ptrace_done(&table);
+
+    free(records);
+}
+
 int main(void) {
     check_watch_ready();
     check_allocation();
@@ -1509,5 +1552,6 @@ int main(void) {
     check_darwin_coalitions();
     check_exit_drain();
     check_priority_and_rlimit();
+    check_ptrace_step3_fixes();
     return check_result();
 }
