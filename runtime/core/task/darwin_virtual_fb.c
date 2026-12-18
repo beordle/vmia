@@ -15,7 +15,7 @@ static DarwinVirtualFrameSink ws_frame_sink = NULL;
 static void *ws_frame_sink_ctx = NULL;
 static char ws_frame_dump_path[512];
 static _Atomic uint32_t ws_current_wid = 0;
-static _Atomic int32_t ws_display_scale = 1;
+static _Atomic int32_t ws_display_scale = 2;
 
 enum { WS_LOGICAL_CAP = 32 };
 static struct {

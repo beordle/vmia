@@ -392,6 +392,11 @@ static void render_window_cpu(NSWindow *win, NSView *rootView, VmiaCompWindow *s
         (CGBitmapInfo)kCGBitmapByteOrder32Little | (CGBitmapInfo)kCGImageAlphaPremultipliedFirst);
     CGColorSpaceRelease(cs);
     if (cg) {
+        CGContextSetShouldAntialias(cg, true);
+        CGContextSetAllowsAntialiasing(cg, true);
+        CGContextSetShouldSmoothFonts(cg, true);
+        CGContextSetInterpolationQuality(cg, kCGInterpolationHigh);
+
         // Fill window background (prefer CUIWindowFrameLayer backdrop when present).
         CGFloat bgR = 0.94, bgG = 0.94, bgB = 0.94, bgA = 1.0;
         BOOL foundBackdrop = NO;
@@ -480,7 +485,7 @@ static void vmia_compositor_tick(void) {
             }
             if (b.size.width < 32.0 || b.size.height < 32.0) continue;
             CGFloat scale = win.backingScaleFactor;
-            if (scale < 1.0 || scale > 3.0) scale = 1.0;
+            if (scale < 2.0 || scale > 3.0) scale = 2.0;
             uint32_t pw = (uint32_t)(b.size.width * scale + 0.5);
             uint32_t ph = (uint32_t)(b.size.height * scale + 0.5);
             if (pw > 3840) pw = 3840;
