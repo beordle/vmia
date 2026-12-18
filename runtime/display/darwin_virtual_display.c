@@ -109,8 +109,11 @@ static void vdisp_present_frame(void *ctx, uint32_t window_id, uint32_t surface_
     if (need_create && hal.win_create) {
         HostPopupPlacement popup = {0};
         HostWindowPolicy policy = {.native_resize = 1};
+        // Guest macOS apps render their own native titlebar, traffic lights, and rounded alpha
+        // corners; present them borderless so the host displays transparent rounded windows
+        // without double titlebars on any HostDisplayHal (Cocoa, Wayland/X11, Win32, Wasm).
         (void)hal.win_create(hal.ctx, host_win_id, logical_w, logical_h,
-                             title_buf, 0, popup, policy);
+                             title_buf, 1, popup, policy);
     } else if (need_resize && hal.win_set_content_size) {
         hal.win_set_content_size(hal.ctx, host_win_id, logical_w, logical_h);
     }

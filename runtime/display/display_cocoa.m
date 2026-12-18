@@ -705,7 +705,7 @@ static int hal_win_create(void *ctx, uint32_t win_id, int32_t width, int32_t hei
             if (borderless) {
                 win.opaque = NO;
                 win.backgroundColor = [NSColor clearColor];
-                win.hasShadow = NO;
+                win.hasShadow = popup.parent_id ? NO : YES;
             }
 
             VmiaSurfaceView *view = [[VmiaSurfaceView alloc] initWithFrame:NSMakeRect(0, 0, rect.size.width, rect.size.height)];
@@ -737,6 +737,7 @@ static int hal_win_create(void *ctx, uint32_t win_id, int32_t width, int32_t hei
             } else {
                 [win center];
                 [win makeKeyAndOrderFront:nil];
+                [win orderFrontRegardless];
                 [win makeFirstResponder:view];
                 [NSApp activateIgnoringOtherApps:YES];
             }

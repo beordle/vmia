@@ -26,14 +26,40 @@ enum {
     PORTABLE_MNT_LOCAL = 0x00001000,
 };
 
+static uint64_t portable_gcd_u64(uint64_t a, uint64_t b) {
+    while (b) {
+        uint64_t t = a % b;
+        a = b;
+        b = t;
+    }
+    return a ? a : 1;
+}
+
 static int portable_timebase(uint32_t result[2]) {
+#if defined(__aarch64__)
+    uint64_t freq = 0;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+    if (freq > 0) {
+        uint64_t ns = UINT64_C(1000000000);
+        uint64_t g = portable_gcd_u64(ns, freq);
+        result[0] = (uint32_t)(ns / g);
+        result[1] = (uint32_t)(freq / g);
+        return 0;
+    }
+#endif
     result[0] = 1;
     result[1] = 1;
     return 0;
 }
 
 static uint64_t portable_ticks(void) {
+#if defined(__aarch64__)
+    uint64_t vct = 0;
+    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(vct));
+    return vct;
+#else
     return (uint64_t)kernel_clock_monotonic_ns();
+#endif
 }
 
 static void portable_entropy(void *data, size_t size) {

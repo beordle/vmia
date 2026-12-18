@@ -293,7 +293,12 @@ static void render_swiftui_overlay(CALayer *l, CALayer *rootLayer, CGContextRef 
                 } else if (l.backgroundColor) {
                     CGContextSetFillColorWithColor(cg, l.backgroundColor);
                 } else {
-                    CGContextSetRGBFillColor(cg, bgR + 0.12f, bgG + 0.12f, bgB + 0.14f, 0.85f);
+                    // Subtle dark/light glass pill (e.g. top toolbar buttons) without washing out icons.
+                    if (bgR < 0.5f) {
+                        CGContextSetRGBFillColor(cg, 0.14f, 0.15f, 0.17f, 0.90f);
+                    } else {
+                        CGContextSetRGBFillColor(cg, 0.92f, 0.92f, 0.94f, 0.90f);
+                    }
                 }
                 CGContextFillPath(cg);
                 CGContextAddPath(cg, p);
@@ -309,7 +314,7 @@ static void render_swiftui_overlay(CALayer *l, CALayer *rootLayer, CGContextRef 
         id del = l.delegate;
         int is_swiftui = (strstr(cn, "SwiftUI") != NULL) ||
                          (del && strstr(object_getClassName(del), "SwiftUI") != NULL);
-        if (c && is_swiftui && !l.compositingFilter && !strcmp(object_getClassName(c), "CATintedImage")) {
+        if (c && is_swiftui && !strcmp(object_getClassName(c), "CATintedImage")) {
             CGRect r = [l convertRect:l.bounds toLayer:rootLayer];
             if (r.size.width > 0.5 && r.size.height > 0.5) {
                 CGContextSaveGState(cg);
@@ -331,6 +336,54 @@ static void render_swiftui_overlay(CALayer *l, CALayer *rootLayer, CGContextRef 
                     CGContextFillRect(cg, r);
                 } else {
                     CGContextDrawImage(cg, r, (__bridge CGImageRef)c);
+                }
+                CGContextRestoreGState(cg);
+            }
+        } else if (c && is_swiftui && CFGetTypeID((__bridge CFTypeRef)c) == IOSurfaceGetTypeID()) {
+            CGRect r = [l convertRect:l.bounds toLayer:rootLayer];
+            IOSurfaceRef surf = (__bridge IOSurfaceRef)c;
+            if (r.size.width > 0.5 && r.size.height > 0.5 &&
+                IOSurfaceLock(surf, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess) {
+                size_t sw = IOSurfaceGetWidth(surf), sh = IOSurfaceGetHeight(surf);
+                size_t sbpr = IOSurfaceGetBytesPerRow(surf);
+                void *sbase = IOSurfaceGetBaseAddress(surf);
+                if (sbase && sw > 0 && sh > 0) {
+                    CGColorSpaceRef scs = CGColorSpaceCreateDeviceRGB();
+                    CGDataProviderRef prov = CGDataProviderCreateWithData(NULL, sbase, sbpr * sh, NULL);
+                    CGImageRef simg = CGImageCreate(
+                        sw, sh, 8, 32, sbpr, scs,
+                        (CGBitmapInfo)kCGBitmapByteOrder32Little | (CGBitmapInfo)kCGImageAlphaPremultipliedFirst,
+                        prov, NULL, true, kCGRenderingIntentDefault);
+                    if (simg) {
+                        CGContextSaveGState(cg);
+                        CGContextSetAlpha(cg, alpha);
+                        CGContextDrawImage(cg, r, simg);
+                        CGContextRestoreGState(cg);
+                        CGImageRelease(simg);
+                    }
+                    CGDataProviderRelease(prov);
+                    CGColorSpaceRelease(scs);
+                }
+                IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, NULL);
+            }
+        } else if (c && is_swiftui) {
+            // CABackingStore or other CoreAnimation-backed leaf layer (e.g. 2x Retina CGDrawingLayer
+            // under a 0x0 SwiftUI container that rootLayer -renderInContext: skipped).
+            CGRect r = [l convertRect:l.bounds toLayer:rootLayer];
+            if (r.size.width > 0.5 && r.size.height > 0.5) {
+                CGContextSaveGState(cg);
+                CGContextSetAlpha(cg, alpha);
+                CGPoint p0 = [l convertPoint:CGPointMake(0, 0) toLayer:rootLayer];
+                CGPoint px = [l convertPoint:CGPointMake(1, 0) toLayer:rootLayer];
+                CGPoint py = [l convertPoint:CGPointMake(0, 1) toLayer:rootLayer];
+                CGAffineTransform t = CGAffineTransformMake(px.x - p0.x, px.y - p0.y,
+                                                            py.x - p0.x, py.y - p0.y,
+                                                            p0.x, p0.y);
+                CGContextConcatCTM(cg, t);
+                @try {
+                    [l renderInContext:cg];
+                } @catch (NSException *ex) {
+                    (void)ex;
                 }
                 CGContextRestoreGState(cg);
             }
@@ -397,7 +450,25 @@ static void render_window_cpu(NSWindow *win, NSView *rootView, VmiaCompWindow *s
         CGContextSetShouldSmoothFonts(cg, true);
         CGContextSetInterpolationQuality(cg, kCGInterpolationHigh);
 
-        // Fill window background (prefer CUIWindowFrameLayer backdrop when present).
+        CGFloat sx = lw > 0 ? (CGFloat)pw / lw : 1.0;
+        CGFloat sy = lh > 0 ? (CGFloat)ph / lh : 1.0;
+        CGContextSaveGState(cg);
+        CGContextScaleCTM(cg, sx, sy);
+
+        // Clip to macOS 26 Tahoe rounded window contour so pixels outside the rounded corners
+        // remain 100% transparent (alpha=0) for seamless borderless presentation on any host.
+        CGFloat winRadius = 26.0;
+        if (lw < 96.0 || lh < 96.0) winRadius = 12.0;
+        if (lw < 64.0 || lh < 64.0) winRadius = 0.0;
+        CGPathRef clipPath = winRadius > 0.0
+            ? CGPathCreateWithRoundedRect(CGRectMake(0, 0, lw, lh), winRadius, winRadius, NULL)
+            : NULL;
+        if (clipPath) {
+            CGContextAddPath(cg, clipPath);
+            CGContextClip(cg);
+        }
+
+        // Fill window background inside the rounded contour (prefer CUIWindowFrameLayer backdrop).
         CGFloat bgR = 0.94, bgG = 0.94, bgB = 0.94, bgA = 1.0;
         BOOL foundBackdrop = NO;
         if (rootView.layer) find_window_backdrop(rootView.layer, &bgR, &bgG, &bgB, &foundBackdrop);
@@ -407,12 +478,7 @@ static void render_window_cpu(NSWindow *win, NSView *rootView, VmiaCompWindow *s
             if (bgA < 0.05) { bgR = 0.94; bgG = 0.94; bgB = 0.94; bgA = 1.0; }
         }
         CGContextSetRGBFillColor(cg, bgR, bgG, bgB, bgA);
-        CGContextFillRect(cg, CGRectMake(0, 0, pw, ph));
-
-        CGFloat sx = lw > 0 ? (CGFloat)pw / lw : 1.0;
-        CGFloat sy = lh > 0 ? (CGFloat)ph / lh : 1.0;
-        CGContextSaveGState(cg);
-        CGContextScaleCTM(cg, sx, sy);
+        CGContextFillRect(cg, CGRectMake(0, 0, lw, lh));
 
         // First render AppKit/NSThemeFrame views into NSGraphicsContext, then overlay CALayer tree
         // (SwiftUI / layer-backed views) when present.
@@ -437,6 +503,26 @@ static void render_window_cpu(NSWindow *win, NSView *rootView, VmiaCompWindow *s
             } @catch (NSException *ex) {
                 (void)ex;
             }
+        }
+        // Composite the opaque window backdrop BEHIND all drawn content (DestinationOver) strictly
+        // inside the rounded window contour, because NSThemeFrame -drawRect: clears the backing
+        // store to alpha=0. Pixels outside clipPath remain 100% transparent (alpha=0).
+        CGContextSaveGState(cg);
+        CGContextSetBlendMode(cg, kCGBlendModeDestinationOver);
+        CGContextSetRGBFillColor(cg, bgR, bgG, bgB, 1.0);
+        CGContextFillRect(cg, CGRectMake(0, 0, lw, lh));
+        CGContextRestoreGState(cg);
+
+        if (clipPath) {
+            CGContextAddPath(cg, clipPath);
+            if (bgR < 0.5) {
+                CGContextSetRGBStrokeColor(cg, 1.0, 1.0, 1.0, 0.18);
+            } else {
+                CGContextSetRGBStrokeColor(cg, 0.0, 0.0, 0.0, 0.14);
+            }
+            CGContextSetLineWidth(cg, 1.0);
+            CGContextStrokePath(cg);
+            CGPathRelease(clipPath);
         }
         CGContextRestoreGState(cg);
         CGContextFlush(cg);
