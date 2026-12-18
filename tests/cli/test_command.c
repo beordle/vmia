@@ -784,6 +784,56 @@ static void test_boot_darwin(void) {
     CHECK_EQ(run_spec_check(&line.command.spec, &linux_host, msg, sizeof(msg)), -1);
     CHECK(strstr(msg, "boot-darwin") != NULL);
     done(&line);
+
+    // Unified snapshot / snapshot-darwin, exec / exec-darwin, stop / stop-darwin, inspect, trace-darwin.
+    line = parse("snapshot-darwin", "/tmp/ctl.sock", "/tmp/out.vmia", "--stop", NULL);
+    CHECK_EQ(line.result, 0);
+    CHECK_EQ(line.command.kind, VMIA_SNAPSHOT);
+    CHECK(line.command.exit_after);
+    CHECK_STR(line.command.output, "/tmp/out.vmia");
+    CHECK_EQ(line.command.names.count, 1);
+    if (line.command.names.count == 1) CHECK_STR(line.command.names.items[0], "/tmp/ctl.sock");
+    done(&line);
+
+    line = parse("snapshot", "--stop", "/tmp/ctl.sock", "/tmp/out.vmia", NULL);
+    CHECK_EQ(line.result, 0);
+    CHECK_EQ(line.command.kind, VMIA_SNAPSHOT);
+    CHECK(line.command.exit_after);
+    done(&line);
+
+    line = parse("exec-darwin", "/tmp/ctl.sock", "--user", "501:20", "/bin/echo", "hi", NULL);
+    CHECK_EQ(line.result, 0);
+    CHECK_EQ(line.command.kind, VMIA_EXEC);
+    CHECK_STR(line.command.spec.user, "501:20");
+    CHECK(line.command.spec.interactive && line.command.spec.allow_setuid);
+    CHECK_EQ(line.command.names.count, 1);
+    if (line.command.names.count == 1) CHECK_STR(line.command.names.items[0], "/tmp/ctl.sock");
+    CHECK_EQ(line.command.spec.argv.count, 2);
+    if (line.command.spec.argv.count == 2) CHECK_STR(line.command.spec.argv.items[0], "/bin/echo");
+    done(&line);
+
+    line = parse("stop-darwin", "/tmp/ctl.sock", NULL);
+    CHECK_EQ(line.result, 0);
+    CHECK_EQ(line.command.kind, VMIA_STOP);
+    CHECK_EQ(line.command.names.count, 1);
+    if (line.command.names.count == 1) CHECK_STR(line.command.names.items[0], "/tmp/ctl.sock");
+    done(&line);
+
+    line = parse("inspect-darwin", "--crashes", "--dir", "/tmp/diag", "WindowServer", NULL);
+    CHECK_EQ(line.result, 0);
+    CHECK_EQ(line.command.kind, VMIA_INSPECT);
+    CHECK_EQ(line.command.rest.count, 4);
+    done(&line);
+
+    line = parse("inspect", "--crashes", NULL);
+    CHECK_EQ(line.result, 0);
+    CHECK_EQ(line.command.kind, VMIA_INSPECT);
+    done(&line);
+
+    line = parse("trace-darwin", "--help", NULL);
+    CHECK_EQ(line.result, 0);
+    CHECK_EQ(line.command.kind, VMIA_TRACE_DARWIN);
+    done(&line);
 }
 
 int main(void) {

@@ -508,6 +508,28 @@ int vmia_command_parse(int argc, char **argv, VmiaCommand *command, char *error,
     }
     if (!strcmp(word, "restore")) return parse_restore(&report, argc, argv, 2, command);
     if (!strcmp(word, "exec")) return parse_exec(&report, argc, argv, 2, command);
+    if (!strcmp(word, "exec-darwin")) {
+        if (argc >= 3 && (!strcmp(argv[2], "-h") || !strcmp(argv[2], "--help"))) {
+            command->kind = VMIA_HELP;
+            return 0;
+        }
+        if (argc < 4) return wrong(&report, "usage: vmia exec-darwin CONTROL_SOCKET [--user UID:GID] COMMAND [ARGS...]");
+        command->kind = VMIA_EXEC;
+        if (run_strings_add(&command->names, argv[2])) return no_memory(&report);
+        int cmd_idx = 3;
+        command->spec.user = "0:0";
+        if (cmd_idx + 1 < argc && !strcmp(argv[cmd_idx], "--user")) {
+            command->spec.user = argv[cmd_idx + 1];
+            cmd_idx += 2;
+        }
+        if (cmd_idx >= argc) return wrong(&report, "usage: vmia exec-darwin CONTROL_SOCKET [--user UID:GID] COMMAND [ARGS...]");
+        command->spec.interactive = true;
+        command->spec.allow_setuid = true;
+        command->spec.gpu = RUN_GPU_OFF;
+        command->spec.audio = true;
+        command->spec.boot_darwin = true;
+        return take_rest(&report, argc, argv, cmd_idx, &command->spec.argv);
+    }
     if (!strcmp(word, "compile")) return parse_compile(&report, argc, argv, 2, command);
     int at = 2;
     if (!strcmp(word, "ps")) {
@@ -516,19 +538,44 @@ int vmia_command_parse(int argc, char **argv, VmiaCommand *command, char *error,
         command->all = found & 1;
         return at == argc ? 0 : wrong(&report, "ps takes no names");
     }
-    if (!strcmp(word, "stop") || !strcmp(word, "rm")) {
+    if (!strcmp(word, "stop") || !strcmp(word, "stop-darwin") || !strcmp(word, "rm")) {
         command->kind = word[0] == 's' ? VMIA_STOP : VMIA_RM;
+        if (!strcmp(word, "stop-darwin")) {
+            if (argc != 3) return wrong(&report, "usage: vmia stop-darwin CONTROL_SOCKET");
+            return run_strings_add(&command->names, argv[2]) ? no_memory(&report) : 0;
+        }
         if (take_flags(&report, word, (const char *[]){word[0] == 'r' ? "-f" : NULL, NULL}, argc, argv, &at, &found))
             return -1;
         command->force = found & 1;
         if (at == argc) return wrong(&report, "%s needs an instance's name", word);
         return take_rest(&report, argc, argv, at, &command->names);
     }
+    if (!strcmp(word, "snapshot-darwin")) {
+        command->kind = VMIA_SNAPSHOT;
+        const char *control = NULL, *output = NULL;
+        for (int i = 2; i < argc; ++i) {
+            if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
+                command->kind = VMIA_HELP;
+                return 0;
+            } else if (!strcmp(argv[i], "--stop") || !strcmp(argv[i], "--exit")) {
+                command->exit_after = true;
+            } else if (!control && argv[i][0] != '-') {
+                control = argv[i];
+            } else if (!output && argv[i][0] != '-') {
+                output = argv[i];
+            } else {
+                return wrong(&report, "snapshot-darwin: unexpected argument '%s'", argv[i]);
+            }
+        }
+        if (!control || !output) return wrong(&report, "usage: vmia snapshot-darwin CONTROL_SOCKET OUTPUT.vmia [--stop]");
+        command->output = output;
+        return run_strings_add(&command->names, control) ? no_memory(&report) : 0;
+    }
     if (!strcmp(word, "snapshot")) {
         command->kind = VMIA_SNAPSHOT;
-        const char *flags[] = {"--exit", "--same-cpu", "--hold", "--defer-sync", NULL};
+        const char *flags[] = {"--exit", "--same-cpu", "--hold", "--defer-sync", "--stop", NULL};
         if (take_flags(&report, word, flags, argc, argv, &at, &found)) return -1;
-        command->exit_after = found & 1;
+        command->exit_after = (found & 1) || (found & 16);
         command->same_cpu = found & 2;
         if (argc - at != 2) return wrong(&report, "snapshot needs an instance's name and a file");
         command->hold = found & 4;
@@ -543,7 +590,9 @@ int vmia_command_parse(int argc, char **argv, VmiaCommand *command, char *error,
         const char *word;
         VmiaCommandKind kind;
     } passed[] = {{"images", VMIA_IMAGES}, {"pull", VMIA_PULL}, {"import", VMIA_IMPORT},
-                  {"oci2html", VMIA_OCI2HTML}, {"commit", VMIA_COMMIT}, {"device", VMIA_DEVICE}};
+                  {"oci2html", VMIA_OCI2HTML}, {"commit", VMIA_COMMIT}, {"device", VMIA_DEVICE},
+                  {"inspect", VMIA_INSPECT}, {"inspect-darwin", VMIA_INSPECT},
+                  {"trace-darwin", VMIA_TRACE_DARWIN}};
     for (size_t i = 0; i < sizeof(passed) / sizeof(*passed); ++i)
         if (!strcmp(word, passed[i].word)) {
             command->kind = passed[i].kind;

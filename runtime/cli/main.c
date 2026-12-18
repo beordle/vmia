@@ -298,6 +298,10 @@ static int carry_out(int argc, char **argv) {
         RunStrings one = {command.rest.items, 1};
         return request_each(state_dir, &one, line, NULL);
     }
+    case VMIA_INSPECT:
+        return instance_inspect(&command.rest);
+    case VMIA_TRACE_DARWIN:
+        return instance_trace_darwin(&command.rest);
     default:
         // The command line is right; this host cannot carry it out.
         fprintf(stderr, "vmia: %s is not available on this host yet\n", argv[1]);

@@ -3499,6 +3499,34 @@ int instance_list_devices(void) {
     return INSTANCE_FAILED;
 }
 
+int instance_control_request(const char *socket_path, const char *command, const char *file,
+                             char *message, size_t capacity) {
+    (void)socket_path;
+    (void)command;
+    (void)file;
+    if (message && capacity) snprintf(message, capacity, "direct control-socket requests are not available on this host yet");
+    return CONTROL_REJECTED;
+}
+
+int instance_control_exec(const char *socket_path, const RunSpec *spec) {
+    (void)socket_path;
+    (void)spec;
+    fputs("vmia: direct control-socket exec is not available on this host yet\n", stderr);
+    return INSTANCE_FAILED;
+}
+
+int instance_inspect(const RunStrings *args) {
+    (void)args;
+    fputs("vmia: inspect is not available on this host yet\n", stderr);
+    return INSTANCE_FAILED;
+}
+
+int instance_trace_darwin(const RunStrings *args) {
+    (void)args;
+    fputs("vmia: trace-darwin is not available on this host yet\n", stderr);
+    return INSTANCE_FAILED;
+}
+
 // Where the translations of this user's programs are kept between instances
 // (refactor/30-persistent-translations.md), into `out`; NULL for none.
 static const char *translation_cache(const RunSpec *spec, char *out, size_t size) {
