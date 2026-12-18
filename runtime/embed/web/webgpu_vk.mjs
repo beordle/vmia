@@ -513,6 +513,9 @@ export class WebGPUVk {
   #readbackStageBuf = null;
   #readbackStageSize = 0;
   #readbackStageBusy = false;
+  #unalignedVbGpu = null;
+  #unalignedVbSize = 0;
+  #unalignedVbPos = 0;
   #blitSamplers = null;        // { nearest, linear }
   #blitUbo = null;
   #fanIb = null;
@@ -2031,20 +2034,6 @@ export class WebGPUVk {
     const zFlip = Boolean(!needPt && this.#viewportZFlip && p.strictBindings && p.vsCode);
     const vpKey = (vpAdj ? `${vpAdj.sx.toFixed(4)},${vpAdj.ox.toFixed(4)},${vpAdj.sy.toFixed(4)},${vpAdj.oy.toFixed(4)}` : '') + (zFlip ? ':zf' : '');
     const needWindingFlip = Boolean(!needPt && this.#viewportNegH && p.strictBindings);
-    let vbShifts = null;
-    let vbShiftKey = '';
-    if (vertexBufIds && vertexBufIds.length > 0 && p.pipeDesc.vertex?.buffers) {
-      let anyShift = false;
-      for (let i = 0; i < vertexBufIds.length; ++i) {
-        const vb = vertexBufIds[i];
-        const off = typeof vb === 'object' && vb !== null ? (vb.offset || 0) : 0;
-        if ((off & 3) !== 0) { anyShift = true; break; }
-      }
-      if (anyShift) {
-        vbShifts = vertexBufIds.map(vb => ((typeof vb === 'object' && vb !== null ? (vb.offset || 0) : 0) & 3));
-        vbShiftKey = vbShifts.join(',');
-      }
-    }
     const db = (this.#dynamicDepthBias && p.pipeDesc.depthStencil) ? this.#dynamicDepthBias : null;
     const dbKey = db ? `${Math.round(db.c)}:${db.s}` : '';
     const hasSparseNull = this.#activeColorFormats.some(f => f === null);
@@ -2077,8 +2066,8 @@ export class WebGPUVk {
       this.#pendingStencilRef !== null &&
       this.#pendingStencilRefFront !== this.#pendingStencilRefBack,
     );
-    if (!needStrip && !needPt && !needFlip && !vpKey && !needWindingFlip && !dbKey && !swzKey && !sparseKey && !vbShiftKey && !needSplitStencilRef) return p;
-    const key = `${needStrip ? indexFormat : ''}:${needPt ? 'pt' : ''}:${needFlip ? 1 : 0}:${vpKey}:${needWindingFlip ? 1 : 0}:${dbKey}:${swzKey}:${sparseKey}:${vbShiftKey}:${needSplitStencilRef ? 'sr' : ''}`;
+    if (!needStrip && !needPt && !needFlip && !vpKey && !needWindingFlip && !dbKey && !swzKey && !sparseKey && !needSplitStencilRef) return p;
+    const key = `${needStrip ? indexFormat : ''}:${needPt ? 'pt' : ''}:${needFlip ? 1 : 0}:${vpKey}:${needWindingFlip ? 1 : 0}:${dbKey}:${swzKey}:${sparseKey}:${needSplitStencilRef ? 'sr' : ''}`;
     let variant = p.variants.get(key);
     if (variant) return variant;
     let vertex = p.pipeDesc.vertex;
@@ -2107,17 +2096,6 @@ export class WebGPUVk {
         const adjCode = this.#makeYFlipVertexShader(p.vsCode, p.vsEntry, needFlip, vpAdj, zFlip);
         if (adjCode) vertex = {...vertex, module: this.#device.createShaderModule({code: adjCode})};
       }
-    }
-    if (vbShifts && vertex.buffers) {
-      const shiftedBufs = vertex.buffers.map((vb, i) => {
-        const sh = vbShifts[i] || 0;
-        if (!vb || !sh || !vb.attributes) return vb;
-        return {
-          ...vb,
-          attributes: vb.attributes.map(a => ({...a, offset: (a.offset || 0) + sh})),
-        };
-      });
-      vertex = {...vertex, buffers: shiftedBufs};
     }
     let fragment = p.pipeDesc.fragment;
     if (swzKey) {
@@ -2723,6 +2701,7 @@ export class WebGPUVk {
   }
 
   flushFrame(wake = null) {
+    this.#unalignedVbPos = 0;
     const wakeFn = wake || this.#wake;
     this.endRenderPass();
     if (this.#activeEnc) {
@@ -3030,6 +3009,39 @@ export class WebGPUVk {
     return this.#fanIb;
   }
 
+  #bindVertexBuffer(slot, b, off) {
+    if (!b) return;
+    if ((off & 3) !== 0 && b.shadow && off < b.shadow.byteLength) {
+      const avail = b.shadow.byteLength - off;
+      const alignedLen = Math.max(4, (avail + 3) & ~3);
+      if (!this.#unalignedVbGpu || this.#unalignedVbPos + alignedLen > this.#unalignedVbSize) {
+        if (this.#unalignedVbGpu) {
+          const old = this.#unalignedVbGpu;
+          if (typeof this.#device.queue.onSubmittedWorkDone === 'function') {
+            this.#device.queue.onSubmittedWorkDone().then(() => old.destroy());
+          } else {
+            old.destroy();
+          }
+        }
+        this.#unalignedVbSize = Math.max(262144, alignedLen);
+        this.#unalignedVbGpu = this.#device.createBuffer({
+          size: this.#unalignedVbSize,
+          usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+        });
+        this.#unalignedVbPos = 0;
+      }
+      const pos = this.#unalignedVbPos;
+      this.#unalignedVbPos += alignedLen;
+      const tmp = new Uint8Array(alignedLen);
+      tmp.set(b.shadow.subarray(off, off + avail), 0);
+      this.#device.queue.writeBuffer(this.#unalignedVbGpu, pos, tmp);
+      this.#activePass.setVertexBuffer(slot, this.#unalignedVbGpu, pos);
+      return;
+    }
+    b.encGen = this.#encGen;
+    this.#activePass.setVertexBuffer(slot, b.gpu, off - (off & 3));
+  }
+
   #attachDrawParams(bindings, firstInstance, vertexOffset) {
     if (!this.#drawParamsBufId) {
       const id = 0x7ffffffd;
@@ -3089,7 +3101,7 @@ export class WebGPUVk {
       const id = typeof vb === 'object' && vb !== null ? vb.id : vb;
       const off = typeof vb === 'object' && vb !== null ? (vb.offset || 0) : 0;
       const b = this.#buffers.get(id);
-      if (b) { b.encGen = this.#encGen; this.#activePass.setVertexBuffer(i, b.gpu, off - (off & 3)); }
+      if (b) this.#bindVertexBuffer(i, b, off);
     }
     if (pipeObj.ptExpanded) {
       this.#activePass.draw(6, vertexCount * Math.max(1, instanceCount), 0, firstVertex);
@@ -3201,7 +3213,7 @@ export class WebGPUVk {
       const id = typeof vb === 'object' && vb !== null ? vb.id : vb;
       const off = typeof vb === 'object' && vb !== null ? (vb.offset || 0) : 0;
       const b = this.#buffers.get(id);
-      if (b) { b.encGen = this.#encGen; this.#activePass.setVertexBuffer(i, b.gpu, off - (off & 3)); }
+      if (b) this.#bindVertexBuffer(i, b, off);
     }
     if (pipeObj.ptExpanded) {
       this.#activePass.draw(6, vertexCount * Math.max(1, instanceCount), 0, firstVertex);
@@ -3359,7 +3371,7 @@ export class WebGPUVk {
       const id = typeof vb === 'object' && vb !== null ? vb.id : vb;
       const off = typeof vb === 'object' && vb !== null ? (vb.offset || 0) : 0;
       const b = this.#buffers.get(id);
-      if (b) { b.encGen = this.#encGen; this.#activePass.setVertexBuffer(i, b.gpu, off - (off & 3)); }
+      if (b) this.#bindVertexBuffer(i, b, off);
     }
     if (pipeObj.ptExpanded) {
       this.#activePass.draw(6, vertexCount * Math.max(1, instanceCount), 0, firstVertex);
@@ -3450,7 +3462,7 @@ export class WebGPUVk {
       const id = typeof vb === 'object' && vb !== null ? vb.id : vb;
       const off = typeof vb === 'object' && vb !== null ? (vb.offset || 0) : 0;
       const b = this.#buffers.get(id);
-      if (b) { b.encGen = this.#encGen; this.#activePass.setVertexBuffer(i, b.gpu, off - (off & 3)); }
+      if (b) this.#bindVertexBuffer(i, b, off);
     }
     if (pipeObj.ptExpanded) {
       this.#activePass.draw(6, vertexCount * Math.max(1, instanceCount), 0, firstVertex);

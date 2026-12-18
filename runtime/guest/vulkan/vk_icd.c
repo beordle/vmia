@@ -67,8 +67,27 @@ static int vk_streq(const char *a, const char *b) {
     return *a == *b;
 }
 
+static void *g_vk_free4k = NULL;
+static uint32_t g_vk_free4k_cnt = 0;
+static void *g_vk_free8k = NULL;
+static uint32_t g_vk_free8k_cnt = 0;
+
 static void *vk_alloc(size_t size) {
     size_t total = (size + 16 + 4095) & ~(size_t)4095;
+    if (total == 4096 && g_vk_free4k) {
+        void *p = g_vk_free4k;
+        g_vk_free4k = *(void **)p;
+        g_vk_free4k_cnt--;
+        *(size_t *)p = total;
+        return (unsigned char *)p + 16;
+    }
+    if (total == 8192 && g_vk_free8k) {
+        void *p = g_vk_free8k;
+        g_vk_free8k = *(void **)p;
+        g_vk_free8k_cnt--;
+        *(size_t *)p = total;
+        return (unsigned char *)p + 16;
+    }
     void *p = sys_mmap(NULL, total, 3 /* RW */, 0x22 /* PRIVATE|ANON */, -1, 0);
     if ((intptr_t)p < 0 && (intptr_t)p > -4096) return NULL;
     *(size_t *)p = total;
@@ -78,7 +97,20 @@ static void *vk_alloc(size_t size) {
 static void vk_free(void *ptr) {
     if (!ptr) return;
     unsigned char *base = (unsigned char *)ptr - 16;
-    sys_munmap(base, *(size_t *)base);
+    size_t total = *(size_t *)base;
+    if (total == 4096 && g_vk_free4k_cnt < 512) {
+        *(void **)base = g_vk_free4k;
+        g_vk_free4k = base;
+        g_vk_free4k_cnt++;
+        return;
+    }
+    if (total == 8192 && g_vk_free8k_cnt < 256) {
+        *(void **)base = g_vk_free8k;
+        g_vk_free8k = base;
+        g_vk_free8k_cnt++;
+        return;
+    }
+    sys_munmap(base, total);
 }
 
 // ---- Wire transport over /dev/dri/renderD128 ----------------------------------------------------
