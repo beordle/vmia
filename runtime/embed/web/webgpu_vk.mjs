@@ -510,6 +510,9 @@ export class WebGPUVk {
   #lastRenderedImgId = 0;
   #bindGroupCache = new Map(); // cacheKey -> GPUBindGroup
   #blitPipelines = new Map();  // format -> GPURenderPipeline
+  #readbackStageBuf = null;
+  #readbackStageSize = 0;
+  #readbackStageBusy = false;
   #blitSamplers = null;        // { nearest, linear }
   #blitUbo = null;
   #fanIb = null;
@@ -564,6 +567,7 @@ export class WebGPUVk {
     const rp = ex.glsl2wgsl_result_ptr();
     const res = JSON.parse(UTF8_DECODER.decode(new Uint8Array(ex.memory.buffer, rp, outLen)));
     if (res.ok && res.wgsl) {
+      if (this.#wgslCache.size > 512) this.#wgslCache.clear();
       this.#wgslCache.set(key, res);
     }
     return res;
@@ -1043,10 +1047,25 @@ export class WebGPUVk {
     const stageSize = alignedBpr * h;
     const enc = this.#device.createCommandEncoder();
     if (typeof enc.copyTextureToBuffer !== 'function') return 0;
-    const stage = this.#device.createBuffer({
-      size: stageSize,
-      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
-    });
+    const canReuse = !this.#readbackStageBusy && stageSize <= 65536;
+    let stage;
+    if (canReuse) {
+      if (!this.#readbackStageBuf || this.#readbackStageSize < stageSize) {
+        if (this.#readbackStageBuf) this.#readbackStageBuf.destroy();
+        this.#readbackStageSize = Math.max(4096, stageSize);
+        this.#readbackStageBuf = this.#device.createBuffer({
+          size: this.#readbackStageSize,
+          usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+        });
+      }
+      this.#readbackStageBusy = true;
+      stage = this.#readbackStageBuf;
+    } else {
+      stage = this.#device.createBuffer({
+        size: stageSize,
+        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+      });
+    }
     enc.copyTextureToBuffer(
       {texture: img.texture, origin: [ox, oy, 0]},
       {buffer: stage, bytesPerRow: alignedBpr, rowsPerImage: h},
@@ -1058,7 +1077,7 @@ export class WebGPUVk {
     if (typeof stage.mapAsync === 'function') {
       this.#pendingReads++;
       stage.mapAsync(globalThis.GPUMapMode ? GPUMapMode.READ : 1).then(() => {
-        const mapped = new Uint8Array(stage.getMappedRange());
+        const mapped = new Uint8Array(stage.getMappedRange(0, stageSize));
         for (let row = 0; row < h; ++row) {
           const dstStart = off + row * bpr;
           if (dstStart + rowBytes <= buf.shadow.byteLength) {
@@ -1072,12 +1091,14 @@ export class WebGPUVk {
         }
         if (typeof stage.unmap === 'function') stage.unmap();
       }).catch(() => {}).finally(() => {
-        stage.destroy();
+        if (canReuse) this.#readbackStageBusy = false;
+        else stage.destroy();
         this.#pendingReads--;
         if (this.#pendingReads === 0 && wake) wake();
       });
     } else {
-      stage.destroy();
+      if (canReuse) this.#readbackStageBusy = false;
+      else stage.destroy();
     }
     return 0;
   }
@@ -1943,11 +1964,9 @@ export class WebGPUVk {
         if (!nm) return null;
         helperParams.push(stripped);
         if (p.includes('@builtin(vertex_index)')) {
-          callArgs.push('(_vmia_pi % max(1u, u32(_vmia_pt_vp.w)))');
+          callArgs.push('((_vmia_pi % max(1u, _vmia_pt_vp.draw.z)) + _vmia_pt_vp.draw.y)');
         } else if (p.includes('@builtin(instance_index)')) {
-          callArgs.push(vsCode.includes('_vmia_draw_params')
-            ? '((_vmia_pi / max(1u, u32(_vmia_pt_vp.w))) + _vmia_draw_params.x)'
-            : '(_vmia_pi / max(1u, u32(_vmia_pt_vp.w)))');
+          callArgs.push('((_vmia_pi / max(1u, _vmia_pt_vp.draw.z)) + _vmia_pt_vp.draw.x)');
         } else {
           wrapperParams.push(p);
           callArgs.push(nm[1]);
@@ -1967,9 +1986,9 @@ export class WebGPUVk {
       extraStruct = `struct _VmiaPtOut { @builtin(position) pos: vec4<f32>, @location(15) pc: vec2<f32>, }\n`;
       body = quadSetup +
         `    var _p = _vmia_pt_orig_${entryPoint}(${callArgs.join(', ')});\n` +
-        `    if (_vmia_pt_vp.z < 0.0) { _p.y = -_p.y; }\n` +
-        `    _p.x = _p.x + _vmia_c.x * (1.0 / max(1.0, _vmia_pt_vp.x)) * _p.w;\n` +
-        `    _p.y = _p.y + _vmia_c.y * (1.0 / max(1.0, _vmia_pt_vp.y)) * _p.w;\n` +
+        `    if (_vmia_pt_vp.vp.z < 0.0) { _p.y = -_p.y; }\n` +
+        `    _p.x = _p.x + _vmia_c.x * (1.0 / max(1.0, _vmia_pt_vp.vp.x)) * _p.w;\n` +
+        `    _p.y = _p.y + _vmia_c.y * (1.0 / max(1.0, _vmia_pt_vp.vp.y)) * _p.w;\n` +
         `    return _VmiaPtOut(_p, _vmia_pc);\n`;
     } else {
       const structName = retSpec.split(/\s+/)[0];
@@ -1990,16 +2009,16 @@ export class WebGPUVk {
       extraStruct = `struct _VmiaPtOut {\n    ${fields.join(',\n    ')}${hasLoc15 ? '' : ',\n    @location(15) _vmia_pc_out: vec2<f32>'}\n}\n`;
       body = quadSetup +
         `    var _r = _vmia_pt_orig_${entryPoint}(${callArgs.join(', ')});\n` +
-        `    if (_vmia_pt_vp.z < 0.0) { _r.${posField}.y = -_r.${posField}.y; }\n` +
+        `    if (_vmia_pt_vp.vp.z < 0.0) { _r.${posField}.y = -_r.${posField}.y; }\n` +
         `    let _ps = ${psExpr};\n` +
-        `    _r.${posField}.x = _r.${posField}.x + _vmia_c.x * (_ps / max(1.0, _vmia_pt_vp.x)) * _r.${posField}.w;\n` +
-        `    _r.${posField}.y = _r.${posField}.y + _vmia_c.y * (_ps / max(1.0, _vmia_pt_vp.y)) * _r.${posField}.w;\n` +
+        `    _r.${posField}.x = _r.${posField}.x + _vmia_c.x * (_ps / max(1.0, _vmia_pt_vp.vp.x)) * _r.${posField}.w;\n` +
+        `    _r.${posField}.y = _r.${posField}.y + _vmia_c.y * (_ps / max(1.0, _vmia_pt_vp.vp.y)) * _r.${posField}.w;\n` +
         `    return _VmiaPtOut(${fieldNames.map(n => `_r.${n}`).join(', ')}${hasLoc15 ? '' : ', _vmia_pc'});\n`;
     }
     return vsCode.slice(0, hm.index)
       + `fn _vmia_pt_orig_${entryPoint}(${helperParams.join(', ')}) -> ${helperRet} {`
       + vsCode.slice(braceIdx + 1)
-      + `\n@group(3) @binding(31) var<uniform> _vmia_pt_vp: vec4<f32>;\n`
+      + `\nstruct _VmiaPtVp { vp: vec4<f32>, draw: vec4<u32>, }\n@group(3) @binding(31) var<uniform> _vmia_pt_vp: _VmiaPtVp;\n`
       + extraStruct
       + `@vertex\nfn ${entryPoint}(${wrapperParams.join(', ')}) -> ${wrapRet} {\n${body}}\n`;
   }
@@ -2506,6 +2525,9 @@ export class WebGPUVk {
         pass.setBindGroup(0, bg);
         pass.draw(3, 1, 0, 0);
         pass.end();
+        if (typeof this.#device.queue.onSubmittedWorkDone === 'function') {
+          this.#device.queue.onSubmittedWorkDone().then(() => ubo.destroy());
+        }
       }
       this.#lastRenderedImgId = dstId;
       return 0;
@@ -3046,16 +3068,20 @@ export class WebGPUVk {
     if (pipeObj.ptExpanded) {
       if (!this.#ptVpBuf) {
         const ptId = 0x7ffffffe;
-        this.createBuffer(ptId, 16);
+        this.createBuffer(ptId, 32);
         this.#ptVpBuf = ptId;
       }
       const vpW = this.#pendingViewport ? Math.abs(this.#pendingViewport.w) : (this.#activePassWidth || 1);
       const vpH = this.#pendingViewport ? Math.abs(this.#pendingViewport.h) : (this.#activePassHeight || 1);
       const ptVc = typeof vertexCount === 'number' ? Math.max(1, vertexCount) : (typeof indexCount === 'number' ? Math.max(1, indexCount) : 1);
-      const arr = new Float32Array([vpW, vpH, this.#viewportYFlip ? -1.0 : 1.0, ptVc]);
+      const raw = new ArrayBuffer(32);
+      new Float32Array(raw, 0, 4).set([vpW, vpH, this.#viewportYFlip ? -1.0 : 1.0, 0]);
+      const ptFi = typeof firstInstance === 'number' ? firstInstance : 0;
+      const ptFv = typeof firstVertex === 'number' ? firstVertex : (typeof vertexOffset === 'number' ? vertexOffset : 0);
+      new Uint32Array(raw, 16, 4).set([ptFi >>> 0, ptFv >>> 0, ptVc >>> 0, 0]);
       const pb = this.#buffers.get(this.#ptVpBuf);
-      if (pb) this.#device.queue.writeBuffer(pb.gpu, 0, arr);
-      drawBindings = [...(drawBindings || []), {binding: ((3 << 16) | 31) >>> 0, bufId: this.#ptVpBuf, offset: 0, range: 16}];
+      if (pb) this.#device.queue.writeBuffer(pb.gpu, 0, raw);
+      drawBindings = [...(drawBindings || []), {binding: ((3 << 16) | 31) >>> 0, bufId: this.#ptVpBuf, offset: 0, range: 32}];
     }
     this.#bindGraphicsResources(this.#activePass, pipeObj, drawBindings);
     for (let i = 0; i < vertexBufIds.length; ++i) {
@@ -3154,16 +3180,20 @@ export class WebGPUVk {
     if (pipeObj.ptExpanded) {
       if (!this.#ptVpBuf) {
         const ptId = 0x7ffffffe;
-        this.createBuffer(ptId, 16);
+        this.createBuffer(ptId, 32);
         this.#ptVpBuf = ptId;
       }
       const vpW = this.#pendingViewport ? Math.abs(this.#pendingViewport.w) : (this.#activePassWidth || 1);
       const vpH = this.#pendingViewport ? Math.abs(this.#pendingViewport.h) : (this.#activePassHeight || 1);
       const ptVc = typeof vertexCount === 'number' ? Math.max(1, vertexCount) : (typeof indexCount === 'number' ? Math.max(1, indexCount) : 1);
-      const arr = new Float32Array([vpW, vpH, this.#viewportYFlip ? -1.0 : 1.0, ptVc]);
+      const raw = new ArrayBuffer(32);
+      new Float32Array(raw, 0, 4).set([vpW, vpH, this.#viewportYFlip ? -1.0 : 1.0, 0]);
+      const ptFi = typeof firstInstance === 'number' ? firstInstance : 0;
+      const ptFv = typeof firstVertex === 'number' ? firstVertex : (typeof vertexOffset === 'number' ? vertexOffset : 0);
+      new Uint32Array(raw, 16, 4).set([ptFi >>> 0, ptFv >>> 0, ptVc >>> 0, 0]);
       const pb = this.#buffers.get(this.#ptVpBuf);
-      if (pb) this.#device.queue.writeBuffer(pb.gpu, 0, arr);
-      drawBindings = [...(drawBindings || []), {binding: ((3 << 16) | 31) >>> 0, bufId: this.#ptVpBuf, offset: 0, range: 16}];
+      if (pb) this.#device.queue.writeBuffer(pb.gpu, 0, raw);
+      drawBindings = [...(drawBindings || []), {binding: ((3 << 16) | 31) >>> 0, bufId: this.#ptVpBuf, offset: 0, range: 32}];
     }
     this.#bindGraphicsResources(this.#activePass, pipeObj, drawBindings);
     for (let i = 0; i < vertexBufIds.length; ++i) {
@@ -3308,16 +3338,20 @@ export class WebGPUVk {
     if (pipeObj.ptExpanded) {
       if (!this.#ptVpBuf) {
         const ptId = 0x7ffffffe;
-        this.createBuffer(ptId, 16);
+        this.createBuffer(ptId, 32);
         this.#ptVpBuf = ptId;
       }
       const vpW = this.#pendingViewport ? Math.abs(this.#pendingViewport.w) : (this.#activePassWidth || 1);
       const vpH = this.#pendingViewport ? Math.abs(this.#pendingViewport.h) : (this.#activePassHeight || 1);
       const ptVc = typeof vertexCount === 'number' ? Math.max(1, vertexCount) : (typeof indexCount === 'number' ? Math.max(1, indexCount) : 1);
-      const arr = new Float32Array([vpW, vpH, this.#viewportYFlip ? -1.0 : 1.0, ptVc]);
+      const raw = new ArrayBuffer(32);
+      new Float32Array(raw, 0, 4).set([vpW, vpH, this.#viewportYFlip ? -1.0 : 1.0, 0]);
+      const ptFi = typeof firstInstance === 'number' ? firstInstance : 0;
+      const ptFv = typeof firstVertex === 'number' ? firstVertex : (typeof vertexOffset === 'number' ? vertexOffset : 0);
+      new Uint32Array(raw, 16, 4).set([ptFi >>> 0, ptFv >>> 0, ptVc >>> 0, 0]);
       const pb = this.#buffers.get(this.#ptVpBuf);
-      if (pb) this.#device.queue.writeBuffer(pb.gpu, 0, arr);
-      drawBindings = [...(drawBindings || []), {binding: ((3 << 16) | 31) >>> 0, bufId: this.#ptVpBuf, offset: 0, range: 16}];
+      if (pb) this.#device.queue.writeBuffer(pb.gpu, 0, raw);
+      drawBindings = [...(drawBindings || []), {binding: ((3 << 16) | 31) >>> 0, bufId: this.#ptVpBuf, offset: 0, range: 32}];
     }
     this.#bindGraphicsResources(this.#activePass, pipeObj, drawBindings);
     for (let i = 0; i < vertexBufIds.length; ++i) {
@@ -3395,16 +3429,20 @@ export class WebGPUVk {
     if (pipeObj.ptExpanded) {
       if (!this.#ptVpBuf) {
         const ptId = 0x7ffffffe;
-        this.createBuffer(ptId, 16);
+        this.createBuffer(ptId, 32);
         this.#ptVpBuf = ptId;
       }
       const vpW = this.#pendingViewport ? Math.abs(this.#pendingViewport.w) : (this.#activePassWidth || 1);
       const vpH = this.#pendingViewport ? Math.abs(this.#pendingViewport.h) : (this.#activePassHeight || 1);
       const ptVc = typeof vertexCount === 'number' ? Math.max(1, vertexCount) : (typeof indexCount === 'number' ? Math.max(1, indexCount) : 1);
-      const arr = new Float32Array([vpW, vpH, this.#viewportYFlip ? -1.0 : 1.0, ptVc]);
+      const raw = new ArrayBuffer(32);
+      new Float32Array(raw, 0, 4).set([vpW, vpH, this.#viewportYFlip ? -1.0 : 1.0, 0]);
+      const ptFi = typeof firstInstance === 'number' ? firstInstance : 0;
+      const ptFv = typeof firstVertex === 'number' ? firstVertex : (typeof vertexOffset === 'number' ? vertexOffset : 0);
+      new Uint32Array(raw, 16, 4).set([ptFi >>> 0, ptFv >>> 0, ptVc >>> 0, 0]);
       const pb = this.#buffers.get(this.#ptVpBuf);
-      if (pb) this.#device.queue.writeBuffer(pb.gpu, 0, arr);
-      drawBindings = [...(drawBindings || []), {binding: ((3 << 16) | 31) >>> 0, bufId: this.#ptVpBuf, offset: 0, range: 16}];
+      if (pb) this.#device.queue.writeBuffer(pb.gpu, 0, raw);
+      drawBindings = [...(drawBindings || []), {binding: ((3 << 16) | 31) >>> 0, bufId: this.#ptVpBuf, offset: 0, range: 32}];
     }
     this.#bindGraphicsResources(this.#activePass, pipeObj, drawBindings);
     for (let i = 0; i < vertexBufIds.length; ++i) {

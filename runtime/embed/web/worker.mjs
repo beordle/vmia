@@ -54,6 +54,7 @@ const TRANSLATE_EVERY_MS = 1000; // how often the interpreter's new blocks go to
 // worker that ends gives the browser all of it back, and the next request starts another (the
 // compiled vmia.wasm is shared; its instance is made again in a few milliseconds).
 const TRANSLATOR_IDLE_MS = 10000;
+const TRANSLATOR_MAX_REQS = 16; // also recycle under continuous load so its wasm memory cannot grow unboundedly
 
 // The root file system, read as it comes from the start (so the download never waits for
 // vmia.wasm) and given to the instance chunk by chunk once it is there (Vmia.imageFrom): no copy
@@ -724,10 +725,18 @@ function translatorOf(images) {
   translator.postMessage({type: 'start', module: images.wasm});
   translator.onmessage = ({data}) => {
     aot.pending = false;
-    images.idle = setTimeout(() => {
+    images.translatorReqs = (images.translatorReqs || 0) + 1;
+    if (images.translatorReqs >= TRANSLATOR_MAX_REQS) {
       translator.terminate();
       if (images.translator === translator) images.translator = null;
-    }, TRANSLATOR_IDLE_MS);
+      images.translatorReqs = 0;
+    } else {
+      images.idle = setTimeout(() => {
+        translator.terminate();
+        if (images.translator === translator) images.translator = null;
+        images.translatorReqs = 0;
+      }, TRANSLATOR_IDLE_MS);
+    }
     if (data.type === 'built_super') {
       const compiled = new Map(data.modules.map(m => [m.name, m.module]));
       const number = vmia.aot(data.index, name => compiled.get(name));

@@ -348,11 +348,16 @@ typedef struct {
     uint32_t width, height;
 } VmiaFramebuffer;
 
-typedef struct {
+typedef struct VmiaDescSet {
     VkWireBinding bindings[VK_MAX_BINDINGS];
     uint32_t is_dynamic[VK_MAX_BINDINGS];
     uint32_t count;
+    struct VmiaDescSet *pool_next;
 } VmiaDescSet;
+
+typedef struct {
+    VmiaDescSet *sets;
+} VmiaDescPool;
 
 typedef struct {
     uint32_t dst_binding;
@@ -1332,31 +1337,74 @@ static void vkDestroyPipeline_impl(VmiaDevice *dev, VkHandle64 ph, const void *a
     vk_free(pipe);
 }
 
+static VkResult vkCreateDescriptorPool_impl(VmiaDevice *dev, const void *ci, const void *alloc, VkHandle64 *out) {
+    (void)dev; (void)ci; (void)alloc;
+    VmiaDescPool *p = vk_alloc(sizeof(VmiaDescPool));
+    if (!p) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    p->sets = NULL;
+    *out = ptr_to_h64(p);
+    return VK_SUCCESS;
+}
+
+static VkResult vkResetDescriptorPool_impl(VmiaDevice *dev, VkHandle64 pool_h, VkFlags flags) {
+    (void)dev; (void)flags;
+    VmiaDescPool *p = h64_to_ptr(pool_h);
+    if (!p) return VK_SUCCESS;
+    VmiaDescSet *cur = p->sets;
+    p->sets = NULL;
+    while (cur) {
+        VmiaDescSet *nxt = cur->pool_next;
+        vk_free(cur);
+        cur = nxt;
+    }
+    return VK_SUCCESS;
+}
+
+static void vkDestroyDescriptorPool_impl(VmiaDevice *dev, VkHandle64 pool_h, const void *alloc) {
+    (void)alloc;
+    VmiaDescPool *p = h64_to_ptr(pool_h);
+    if (!p) return;
+    vkResetDescriptorPool_impl(dev, pool_h, 0);
+    vk_free(p);
+}
+
 static VkResult vkAllocateDescriptorSets_impl(VmiaDevice *dev, const void *ai, VkHandle64 *out) {
     (void)dev;
+    VkHandle64 pool_h = 0;
     uint32_t count = 0;
+    size_t off_pool = sizeof(void *) == 4 ? 8 : 16;
     size_t off_cnt = sizeof(void *) == 4 ? 16 : 24;
+    vk_memcpy(&pool_h, (const unsigned char *)ai + off_pool, 8);
     vk_memcpy(&count, (const unsigned char *)ai + off_cnt, 4);
+    VmiaDescPool *p = h64_to_ptr(pool_h);
     for (uint32_t i = 0; i < count; ++i) {
         VmiaDescSet *ds = vk_alloc(sizeof(VmiaDescSet));
         if (!ds) return VK_ERROR_OUT_OF_HOST_MEMORY;
         vk_memset(ds, 0, sizeof(VmiaDescSet));
+        if (p) {
+            ds->pool_next = p->sets;
+            p->sets = ds;
+        }
         out[i] = ptr_to_h64(ds);
     }
     return VK_SUCCESS;
 }
 
-static VkResult vkFreeDescriptorSets_impl(VmiaDevice *dev, VkHandle64 pool, uint32_t cnt, const VkHandle64 *sets) {
-    (void)dev; (void)pool;
+static VkResult vkFreeDescriptorSets_impl(VmiaDevice *dev, VkHandle64 pool_h, uint32_t cnt, const VkHandle64 *sets) {
+    (void)dev;
+    VmiaDescPool *p = h64_to_ptr(pool_h);
     for (uint32_t i = 0; i < cnt; ++i) {
-        void *s = h64_to_ptr(sets[i]);
-        if (s) vk_free(s);
+        VmiaDescSet *s = h64_to_ptr(sets[i]);
+        if (!s) continue;
+        if (p) {
+            VmiaDescSet **pp = &p->sets;
+            while (*pp) {
+                if (*pp == s) { *pp = s->pool_next; break; }
+                pp = &(*pp)->pool_next;
+            }
+        }
+        vk_free(s);
     }
-    return VK_SUCCESS;
-}
-
-static VkResult vkResetDescriptorPool_impl(VmiaDevice *dev, VkHandle64 pool, VkFlags flags) {
-    (void)dev; (void)pool; (void)flags;
     return VK_SUCCESS;
 }
 
