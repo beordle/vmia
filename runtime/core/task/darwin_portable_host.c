@@ -126,14 +126,21 @@ static int portable_sysctl_mib(const char *name, int *mib, size_t *count) {
         {"kern.osrelease", 1, 2},
         {"kern.version", 1, 4},
         {"kern.osversion", 1, 65},
+        {"kern.osproductversion", 1, 138},
+        {"kern.osreleasetype", 1, 139},
+        {"kern.iossupportversion", 1, 140},
+        {"kern.bootargs", 1, 141},
         {"hw.machine", 6, 1},
         {"hw.model", 6, 2},
         {"hw.ncpu", 6, 3},
-        {"hw.pagesize", 6, 7},
         {"hw.cputype", 6, 10},
         {"hw.cpusubtype", 6, 11},
         {"hw.memsize", 6, 24},
         {"hw.activecpu", 6, 25},
+        {"hw.pagesize", 6, 115},
+        {"hw.pagesize32", 6, 116},
+        {"hw.logicalcpu", 6, 117},
+        {"hw.physicalcpu", 6, 118},
     };
     for (size_t i = 0; i < sizeof(table) / sizeof(table[0]); ++i) {
         if (!strcmp(name, table[i].name)) {
@@ -183,6 +190,8 @@ static int portable_sysctl_read(const char *name, void *data, size_t *size) {
         return copy_sysctl_str("Darwin Kernel Version 25.0.0: VMIA Portable; RELEASE_ARM64_VMIA", data, size);
     if (!strcmp(name, "kern.osversion")) return copy_sysctl_str("25A354", data, size);
     if (!strcmp(name, "kern.osproductversion")) return copy_sysctl_str("26.0", data, size);
+    if (!strcmp(name, "kern.osreleasetype")) return copy_sysctl_str("RELEASE", data, size);
+    if (!strcmp(name, "kern.iossupportversion")) return copy_sysctl_str("19.0", data, size);
     if (!strcmp(name, "hw.machine")) return copy_sysctl_str("arm64", data, size);
     if (!strcmp(name, "hw.model")) return copy_sysctl_str("VirtualMac2,1", data, size);
     if (!strcmp(name, "hw.ncpu") || !strcmp(name, "hw.activecpu") ||

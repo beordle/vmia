@@ -612,7 +612,8 @@ static void domain_parse_plist_entries(CfDomain *d) {
 static void canonicalize_domain(const char *raw_domain, const char *host_bundle,
                                 char *out, size_t out_cap) {
     const char *src = raw_domain;
-    if (!src || !src[0] || !strcmp(src, "kCFPreferencesAnyApplication"))
+    if (!src || !src[0] || !strcmp(src, "kCFPreferencesAnyApplication") ||
+        !strcmp(src, "NSGlobalDomain") || !strcmp(src, "Apple Global Domain"))
         src = ".GlobalPreferences";
     else if (!strcmp(src, "kCFPreferencesCurrentApplication"))
         src = (host_bundle && host_bundle[0]) ? host_bundle : ".GlobalPreferences";
@@ -892,6 +893,23 @@ static void domain_sync_from_vfs(CfDomain *d, KernelTask *task, const char *home
         len = sizeof(default_dock_plist) - 1;
         raw = malloc(len);
         if (raw) memcpy(raw, default_dock_plist, len);
+    } else if (!raw && !d->is_daemon && !d->is_byhost && !d->is_managed &&
+               !strcmp(d->domain, ".GlobalPreferences")) {
+        static const char default_global_plist[] =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+            "<plist version=\"1.0\">\n"
+            "<dict>\n"
+            "\t<key>AppleLanguages</key>\n"
+            "\t<array>\n"
+            "\t\t<string>en-US</string>\n"
+            "\t</array>\n"
+            "\t<key>AppleLocale</key>\n"
+            "\t<string>en_US</string>\n"
+            "</dict>\n"
+            "</plist>\n";
+        len = sizeof(default_global_plist) - 1;
+        raw = malloc(len);
+        if (raw) memcpy(raw, default_global_plist, len);
     }
     if (raw) {
         d->plist_bytes = raw;

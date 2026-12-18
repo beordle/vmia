@@ -169,6 +169,54 @@ int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint64_t arg
         [PRNG_SCHED_MAX_SAMPLES] = "kern.prng.scheduled_reseed_max_sample_count",
         [HV_VMM_PRESENT] = "kern.hv_vmm_present",
     };
+    enum {
+        DARWIN_CTLTYPE_INT = 2u,
+        DARWIN_CTLTYPE_STRING = 3u,
+        DARWIN_CTLTYPE_QUAD = 4u,
+        DARWIN_CTLTYPE_STRUCT = 5u,
+        DARWIN_CTLFLAG_RD = 0x80000000u,
+        DARWIN_CTLFLAG_RW = 0xc0000000u,
+    };
+    static const struct { uint32_t kind; const char *fmt; } sysctl_meta[] = {
+        [BOOTARGS] = {DARWIN_CTLFLAG_RD | DARWIN_CTLTYPE_STRING, "A"},
+        [OSTYPE] = {DARWIN_CTLFLAG_RD | DARWIN_CTLTYPE_STRING, "A"},
+        [OSRELEASE] = {DARWIN_CTLFLAG_RD | DARWIN_CTLTYPE_STRING, "A"},
+        [VERSION] = {DARWIN_CTLFLAG_RD | DARWIN_CTLTYPE_STRING, "A"},
+        [OSVERSION] = {DARWIN_CTLFLAG_RD | DARWIN_CTLTYPE_STRING, "A"},
+        [OSPRODUCTVERSION] = {DARWIN_CTLFLAG_RD | DARWIN_CTLTYPE_STRING, "A"},
+        [OSRELEASETYPE] = {DARWIN_CTLFLAG_RD | DARWIN_CTLTYPE_STRING, "A"},
+        [IOSSUPPORTVERSION] = {DARWIN_CTLFLAG_RD | DARWIN_CTLTYPE_STRING, "A"},
+        [PAGE_SIZE] = {DARWIN_CTLFLAG_RD | DARWIN_CTLTYPE_QUAD, "Q"},
+        [PAGE_SIZE_COMPAT] = {DARWIN_CTLFLAG_RD | DARWIN_CTLTYPE_INT, "I"},
+        [PAGE_SIZE_32] = {DARWIN_CTLFLAG_RD | DARWIN_CTLTYPE_QUAD, "Q"},
+        [MAXPROC] = {DARWIN_CTLFLAG_RD | DARWIN_CTLTYPE_INT, "I"},
+        [HOSTNAME] = {DARWIN_CTLFLAG_RW | DARWIN_CTLTYPE_STRING, "A"},
+        [HOSTID] = {DARWIN_CTLFLAG_RD | DARWIN_CTLTYPE_INT, "I"},
+        [BOOTTIME] = {DARWIN_CTLFLAG_RD | DARWIN_CTLTYPE_STRUCT, "S,timeval"},
+        [BOOTSESSIONUUID] = {DARWIN_CTLFLAG_RD | DARWIN_CTLTYPE_STRING, "A"},
+        [WQ_MAX_THREADS] = {DARWIN_CTLFLAG_RD | DARWIN_CTLTYPE_INT, "I"},
+        [NETBOOT] = {DARWIN_CTLFLAG_RD | DARWIN_CTLTYPE_INT, "I"},
+        [MEMPATH] = {DARWIN_CTLFLAG_RW | DARWIN_CTLTYPE_STRING, "A"},
+        [MEMSIZE] = {DARWIN_CTLFLAG_RD | DARWIN_CTLTYPE_QUAD, "Q"},
+        [HW_NCPU] = {DARWIN_CTLFLAG_RD | DARWIN_CTLTYPE_INT, "I"},
+        [HW_AVAILCPU] = {DARWIN_CTLFLAG_RD | DARWIN_CTLTYPE_INT, "I"},
+        [HW_LOGICALCPU] = {DARWIN_CTLFLAG_RD | DARWIN_CTLTYPE_INT, "I"},
+        [HW_PHYSICALCPU] = {DARWIN_CTLFLAG_RD | DARWIN_CTLTYPE_INT, "I"},
+        [HW_MODEL] = {DARWIN_CTLFLAG_RD | DARWIN_CTLTYPE_STRING, "A"},
+        [HW_MACHINE] = {DARWIN_CTLFLAG_RD | DARWIN_CTLTYPE_STRING, "A"},
+        [HW_TARGET] = {DARWIN_CTLFLAG_RD | DARWIN_CTLTYPE_STRING, "A"},
+        [HW_CPUTYPE] = {DARWIN_CTLFLAG_RD | DARWIN_CTLTYPE_INT, "I"},
+        [HW_CPUSUBTYPE] = {DARWIN_CTLFLAG_RD | DARWIN_CTLTYPE_INT, "I"},
+        [HW_CPU64BIT] = {DARWIN_CTLFLAG_RD | DARWIN_CTLTYPE_INT, "I"},
+        [HW_CPUFAMILY] = {DARWIN_CTLFLAG_RD | DARWIN_CTLTYPE_INT, "I"},
+        [HW_OPT_ARM64] = {DARWIN_CTLFLAG_RD | DARWIN_CTLTYPE_INT, "I"},
+        [HW_OPT_ATOMICS] = {DARWIN_CTLFLAG_RD | DARWIN_CTLTYPE_INT, "I"},
+        [SANDBOX_SENTINEL] = {DARWIN_CTLFLAG_RD | DARWIN_CTLTYPE_STRING, "A"},
+        [PRNG_RESEED] = {DARWIN_CTLFLAG_RD | DARWIN_CTLTYPE_INT, "I"},
+        [PRNG_SCHED_RESEED] = {DARWIN_CTLFLAG_RD | DARWIN_CTLTYPE_INT, "I"},
+        [PRNG_SCHED_MAX_SAMPLES] = {DARWIN_CTLFLAG_RD | DARWIN_CTLTYPE_INT, "I"},
+        [HV_VMM_PRESENT] = {DARWIN_CTLFLAG_RD | DARWIN_CTLTYPE_INT, "I"},
+    };
     int mib[DARWIN_CTL_MAXNAME];
     size_t count = (size_t)args[1];
     char name[64] = {0};
@@ -208,10 +256,14 @@ int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint64_t arg
             return darwin_sysctl_kern_proc(task, mib, count, args);
     }
     int lookup = !byname && count == 2 && mib[0] == 0 && mib[1] == 3; // sysctlnametomib
+    int oidname = !byname && count > 2 && mib[0] == 0 && mib[1] == 1; // sysctl.name
+    int oidfmt = !byname && count > 2 && mib[0] == 0 && mib[1] == 4;  // sysctl.oidfmt
     if (lookup) {
         if (!args[5] || args[5] >= sizeof(name)) return -LINUX_EINVAL;
         if (guest_copy_in(memory, args[4], name, (size_t)args[5])) return -LINUX_EFAULT;
     }
+    const int *match_mib = (oidname || oidfmt) ? mib + 2 : mib;
+    size_t match_count = (oidname || oidfmt) ? count - 2 : count;
     char output[KERNEL_DARWIN_MEMPATH_BYTES] = {0};
     char mempath[KERNEL_DARWIN_MEMPATH_BYTES] = {0};
     char new_hostname[KERNEL_HOSTNAME_BYTES] = {0};
@@ -233,7 +285,21 @@ int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint64_t arg
                 memcpy(output, candidate, length);
                 break;
             }
-            if (count != size || memcmp(mib, candidate, size * sizeof(*mib))) continue;
+            if (match_count != size || memcmp(match_mib, candidate, size * sizeof(*match_mib))) continue;
+            if (oidname) {
+                length = strlen(supported[i]) + 1;
+                memcpy(output, supported[i], length);
+                break;
+            }
+            if (oidfmt) {
+                uint32_t kind = sysctl_meta[i].kind;
+                const char *fmt = sysctl_meta[i].fmt ? sysctl_meta[i].fmt : "I";
+                size_t flen = strlen(fmt) + 1;
+                memcpy(output, &kind, sizeof(kind));
+                memcpy(output + sizeof(kind), fmt, flen);
+                length = sizeof(kind) + flen;
+                break;
+            }
         }
         if (!args[4] || args[2] || args[3]) {
             int access = kernel_ptable_darwin_sandbox_sysctl(table, task->process->pid, supported[i], 0);
