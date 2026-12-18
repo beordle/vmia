@@ -340,6 +340,7 @@ typedef struct {
     int32_t color_att_idx[VK_MAX_COLOR_ATTACHMENTS];
     uint8_t color_mip[VK_MAX_COLOR_ATTACHMENTS];
     uint8_t color_layer[VK_MAX_COLOR_ATTACHMENTS];
+    uint8_t color_srgb[VK_MAX_COLOR_ATTACHMENTS];
     uint32_t depth_img_id;
     int32_t depth_att_idx;
     uint8_t depth_mip;
@@ -2744,6 +2745,7 @@ static VkResult vkCreateFramebuffer_impl(VmiaDevice *d, const void *ci_raw, cons
                     fb->color_att_idx[fb->color_count] = (int32_t)a;
                     fb->color_mip[fb->color_count] = iv->base_mip;
                     fb->color_layer[fb->color_count] = iv->base_layer;
+                    fb->color_srgb[fb->color_count] = iv->is_srgb;
                     fb->color_img_ids[fb->color_count++] = iv->img->id;
                 }
             }
@@ -2882,15 +2884,16 @@ static VkResult vkCreateGraphicsPipelines_impl(VmiaDevice *d, VkHandle64 cache, 
             vk_memcpy(&rs_st, ci + off_rs, sizeof(rs_st));
             if (rs_st) {
                 size_t off_cm = sizeof(void *) == 4 ? 24 : 32;
-                uint32_t dclamp = 0, pm = 0, cm = 0, ff = 0, db_en = 0;
+                uint32_t dclamp = 0, rdiscard = 0, pm = 0, cm = 0, ff = 0, db_en = 0;
                 vk_memcpy(&dclamp, rs_st + off_cm - 12, 4);
+                vk_memcpy(&rdiscard, rs_st + off_cm - 8, 4);
                 vk_memcpy(&pm, rs_st + off_cm - 4, 4);
                 vk_memcpy(&cm, rs_st + off_cm + 0, 4);
                 vk_memcpy(&ff, rs_st + off_cm + 4, 4);
                 vk_memcpy(&db_en, rs_st + off_cm + 8, 4);
                 if (pm == 1u) desc.flags |= 512u;     // bit9 = VK_POLYGON_MODE_LINE
                 if (dclamp)   desc.flags |= 1024u;    // bit10 = depthClampEnable
-                desc.cull_mode = cm;
+                desc.cull_mode = rdiscard ? 3u : cm;
                 desc.front_face = ff;
                 if (db_en) {
                     vk_memcpy(&desc.depth_bias_const, rs_st + off_cm + 12, 4);
@@ -3041,7 +3044,7 @@ static void vkCmdBeginRenderPass_impl(VmiaCmdBuf *cb, const void *bi_raw, uint32
     VmiaFramebuffer *fb = h64_to_ptr(fb_h);
     uint32_t c_ids[VK_MAX_COLOR_ATTACHMENTS] = {0, 0, 0, 0};
     int32_t c_att_idx[VK_MAX_COLOR_ATTACHMENTS] = {0, 1, 2, 3};
-    uint8_t c0_mip = 0, c0_layer = 0, d_mip = 0, d_layer = 0;
+    uint8_t c0_mip = 0, c0_layer = 0, c0_srgb = 0, c0_has_srgb = 0, d_mip = 0, d_layer = 0;
     uint32_t c_cnt = 0;
     int32_t d_att_idx = -1;
     if (fb) {
@@ -3052,6 +3055,7 @@ static void vkCmdBeginRenderPass_impl(VmiaCmdBuf *cb, const void *bi_raw, uint32
         }
         c0_mip = fb->color_mip[0];
         c0_layer = fb->color_layer[0];
+        if (c_cnt > 0) { c0_srgb = fb->color_srgb[0]; c0_has_srgb = 1; }
         op->rp.depth_img_id = fb->depth_img_id;
         d_att_idx = fb->depth_att_idx;
         d_mip = fb->depth_mip;
@@ -3086,7 +3090,7 @@ static void vkCmdBeginRenderPass_impl(VmiaCmdBuf *cb, const void *bi_raw, uint32
                         d_mip = iv->base_mip;
                         d_layer = iv->base_layer;
                     } else if (c_cnt < VK_MAX_COLOR_ATTACHMENTS) {
-                        if (c_cnt == 0) { c0_mip = iv->base_mip; c0_layer = iv->base_layer; }
+                        if (c_cnt == 0) { c0_mip = iv->base_mip; c0_layer = iv->base_layer; c0_srgb = iv->is_srgb; c0_has_srgb = 1; }
                         c_att_idx[c_cnt] = (int32_t)a;
                         c_ids[c_cnt++] = iv->img->id;
                     }
@@ -3101,7 +3105,8 @@ static void vkCmdBeginRenderPass_impl(VmiaCmdBuf *cb, const void *bi_raw, uint32
     op->rp.color_count = c_cnt ? c_cnt : 1u;
     op->rp.color_img_id = c_ids[0];
     op->rp.flags |= ((uint32_t)(c0_mip & 0xFu) << 8) | ((uint32_t)(c0_layer & 0xFu) << 12)
-                  | ((uint32_t)(d_mip & 0xFu) << 16) | ((uint32_t)(d_layer & 0xFu) << 20);
+                  | ((uint32_t)(d_mip & 0xFu) << 16) | ((uint32_t)(d_layer & 0xFu) << 20)
+                  | ((uint32_t)(c0_srgb & 1u) << 24) | ((uint32_t)(c0_has_srgb & 1u) << 25);
     for (uint32_t c = 1; c < c_cnt && c < VK_MAX_COLOR_ATTACHMENTS; ++c) {
         op->rp.extra_color_img_ids[c - 1] = c_ids[c];
     }

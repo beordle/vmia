@@ -1772,10 +1772,204 @@ fn lower_cube_storage_to_2d_array(spv_bytes: &[u8]) -> (Option<Vec<u8>>, Vec<(u3
     (Some(bytes), converted_bindings)
 }
 
+/// Strip SPIR-V instructions unsupported by Naga 24:
+/// - `OpExtension "SPV_EXT_shader_viewport_index_layer"` and `OpCapability ShaderViewportIndexLayerEXT (5254)`
+/// - Standalone `OpMemoryBarrier` (225) (in GLSL `memoryBarrierShared(); barrier();`, `OpControlBarrier`
+///   already emits WGSL `workgroupBarrier()`).
+fn sanitize_spv_extensions_and_barriers(spv_bytes: &[u8]) -> Option<Vec<u8>> {
+    if spv_bytes.len() < 20 || (spv_bytes.len() & 3) != 0 {
+        return None;
+    }
+    let words: Vec<u32> = spv_bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    if words[0] != 0x0723_0203 {
+        return None;
+    }
+    let mut has_isnan_inf = false;
+    let mut existing_u32_ty: Option<u32> = None;
+    let mut f32_tys: Vec<u32> = Vec::new();
+    let mut pos_inf_ids: Vec<u32> = Vec::new();
+    let mut pc0 = 5usize;
+    while pc0 < words.len() {
+        let wc = (words[pc0] >> 16) as usize;
+        let op = words[pc0] & 0xffff;
+        if wc == 0 || pc0 + wc > words.len() {
+            return None;
+        }
+        if op == 156 || op == 157 {
+            has_isnan_inf = true;
+        } else if op == 21 && wc >= 4 && words[pc0 + 2] == 32 && words[pc0 + 3] == 0 {
+            existing_u32_ty = Some(words[pc0 + 1]);
+        } else if op == 22 && wc >= 3 && words[pc0 + 2] == 32 {
+            f32_tys.push(words[pc0 + 1]);
+        } else if op == 43 && wc >= 4 && f32_tys.contains(&words[pc0 + 1]) && words[pc0 + 3] == 0x7F80_0000 {
+            pos_inf_ids.push(words[pc0 + 2]);
+            has_isnan_inf = true;
+        }
+        pc0 += wc;
+    }
+
+    let mut next_id = words[3];
+    let mut u32_ty = existing_u32_ty.unwrap_or(0);
+    let mut need_u32_ty = false;
+    let mut c_exp_mask = 0u32;
+    let mut c_frac_mask = 0u32;
+    let mut c_abs_mask = 0u32;
+    let mut c_zero = 0u32;
+    if has_isnan_inf {
+        if u32_ty == 0 {
+            u32_ty = next_id;
+            next_id += 1;
+            need_u32_ty = true;
+        }
+        c_exp_mask = next_id; next_id += 1;
+        c_frac_mask = next_id; next_id += 1;
+        c_abs_mask = next_id; next_id += 1;
+        c_zero = next_id; next_id += 1;
+    }
+
+    let mut out: Vec<u32> = Vec::with_capacity(words.len() + 64);
+    out.extend_from_slice(&words[..5]);
+    let mut changed = false;
+    let mut emitted_isnan_consts = false;
+    let mut glsl_ext_id: u32 = 0;
+    let mut pc = 5usize;
+    while pc < words.len() {
+        let wc = (words[pc] >> 16) as usize;
+        let op = words[pc] & 0xffff;
+        if wc == 0 || pc + wc > words.len() {
+            return None;
+        }
+        if has_isnan_inf && !emitted_isnan_consts && op == 54 {
+            // Emit u32 type + IEEE-754 masks right before the first OpFunction(54)
+            if need_u32_ty {
+                out.extend_from_slice(&[(4 << 16) | 21, u32_ty, 32, 0]);
+            }
+            out.extend_from_slice(&[(4 << 16) | 43, u32_ty, c_exp_mask, 0x7F80_0000]);
+            out.extend_from_slice(&[(4 << 16) | 43, u32_ty, c_frac_mask, 0x007F_FFFF]);
+            out.extend_from_slice(&[(4 << 16) | 43, u32_ty, c_abs_mask, 0x7FFF_FFFF]);
+            out.extend_from_slice(&[(4 << 16) | 43, u32_ty, c_zero, 0]);
+            emitted_isnan_consts = true;
+        }
+        let mut drop_inst = false;
+        if op == 11 && wc >= 3 {
+            // OpExtInstImport: [hdr, id, "GLSL.std.450\0"...]
+            let mut sbytes = Vec::with_capacity((wc - 2) * 4);
+            for &w in &words[pc + 2..pc + wc] {
+                sbytes.extend_from_slice(&w.to_le_bytes());
+            }
+            if let Some(nul) = sbytes.iter().position(|&b| b == 0) {
+                sbytes.truncate(nul);
+            }
+            if sbytes.as_slice() == b"GLSL.std.450" {
+                glsl_ext_id = words[pc + 1];
+            }
+        } else if op == 10 && wc >= 2 {
+            // OpExtension: null-terminated UTF-8 string in words[pc+1..pc+wc]
+            let mut sbytes = Vec::with_capacity((wc - 1) * 4);
+            for &w in &words[pc + 1..pc + wc] {
+                sbytes.extend_from_slice(&w.to_le_bytes());
+            }
+            if let Some(nul) = sbytes.iter().position(|&b| b == 0) {
+                sbytes.truncate(nul);
+            }
+            if sbytes.as_slice() == b"SPV_EXT_shader_viewport_index_layer" {
+                drop_inst = true;
+            }
+        } else if op == 17 && wc >= 2 && words[pc + 1] == 5254 {
+            // OpCapability ShaderViewportIndexLayerEXT
+            drop_inst = true;
+        } else if op == 225 {
+            // OpMemoryBarrier
+            drop_inst = true;
+        } else if op == 12 && wc >= 6 && glsl_ext_id != 0 && words[pc + 3] == glsl_ext_id
+            && matches!(words[pc + 4], 76 | 77 | 78)
+        {
+            // GLSL.std.450 InterpolateAtCentroid(76)/Sample(77)/Offset(78) -> OpLoad(61) of interpolant
+            out.extend_from_slice(&[(4 << 16) | 61, words[pc + 1], words[pc + 2], words[pc + 5]]);
+            changed = true;
+            pc += wc;
+            continue;
+        } else if op == 157 && wc >= 4 {
+            // OpIsInf(157): [hdr, bool_ty, res, x] -> (bitcast<u32>(x) & 0x7FFFFFFF) == 0x7F800000
+            let bool_ty = words[pc + 1];
+            let res_id = words[pc + 2];
+            let x_id = words[pc + 3];
+            let bits_id = next_id; next_id += 1;
+            let abs_id = next_id; next_id += 1;
+            out.extend_from_slice(&[(4 << 16) | 124, u32_ty, bits_id, x_id]); // OpBitcast
+            out.extend_from_slice(&[(5 << 16) | 199, u32_ty, abs_id, bits_id, c_abs_mask]); // OpBitwiseAnd
+            out.extend_from_slice(&[(5 << 16) | 170, bool_ty, res_id, abs_id, c_exp_mask]); // OpIEqual
+            changed = true;
+            pc += wc;
+            continue;
+        } else if matches!(op, 180 | 182 | 183 | 184) && wc >= 5 && !pos_inf_ids.is_empty()
+            && (pos_inf_ids.contains(&words[pc + 4]) || (op != 184 && pos_inf_ids.contains(&words[pc + 3])))
+        {
+            // Compare f32 against +INFINITY constant (which WGSL cannot represent as a literal):
+            // x == +INF -> bitcast<u32>(x) == 0x7F800000
+            // x != +INF -> bitcast<u32>(x) != 0x7F800000
+            // x <  +INF -> bitcast<u32>(x) <  0x7F800000 (for non-negative abs(x), e.g. frexp)
+            let bool_ty = words[pc + 1];
+            let res_id = words[pc + 2];
+            let x_id = if pos_inf_ids.contains(&words[pc + 4]) { words[pc + 3] } else { words[pc + 4] };
+            let bits_id = next_id; next_id += 1;
+            let cmp_op = match op {
+                180 => 170u32, // OpIEqual
+                182 | 183 => 171u32, // OpINotEqual
+                _ => 176u32, // OpULessThan
+            };
+            out.extend_from_slice(&[(4 << 16) | 124, u32_ty, bits_id, x_id]); // OpBitcast
+            out.extend_from_slice(&[(5 << 16) | cmp_op, bool_ty, res_id, bits_id, c_exp_mask]);
+            changed = true;
+            pc += wc;
+            continue;
+        } else if op == 156 && wc >= 4 {
+            // OpIsNan(156): [hdr, bool_ty, res, x] -> ((bits & 0x7F800000) == 0x7F800000) && ((bits & 0x007FFFFF) != 0)
+            let bool_ty = words[pc + 1];
+            let res_id = words[pc + 2];
+            let x_id = words[pc + 3];
+            let bits_id = next_id; next_id += 1;
+            let exp_id = next_id; next_id += 1;
+            let is_exp = next_id; next_id += 1;
+            let frac_id = next_id; next_id += 1;
+            let is_frac = next_id; next_id += 1;
+            out.extend_from_slice(&[(4 << 16) | 124, u32_ty, bits_id, x_id]); // OpBitcast
+            out.extend_from_slice(&[(5 << 16) | 199, u32_ty, exp_id, bits_id, c_exp_mask]); // OpBitwiseAnd
+            out.extend_from_slice(&[(5 << 16) | 170, bool_ty, is_exp, exp_id, c_exp_mask]); // OpIEqual
+            out.extend_from_slice(&[(5 << 16) | 199, u32_ty, frac_id, bits_id, c_frac_mask]); // OpBitwiseAnd
+            out.extend_from_slice(&[(5 << 16) | 171, bool_ty, is_frac, frac_id, c_zero]); // OpINotEqual
+            out.extend_from_slice(&[(5 << 16) | 167, bool_ty, res_id, is_exp, is_frac]); // OpLogicalAnd
+            changed = true;
+            pc += wc;
+            continue;
+        }
+        if drop_inst {
+            changed = true;
+        } else {
+            out.extend_from_slice(&words[pc..pc + wc]);
+        }
+        pc += wc;
+    }
+    if !changed {
+        return None;
+    }
+    out[3] = next_id;
+    let mut bytes = Vec::with_capacity(out.len() * 4);
+    for w in out {
+        bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    Some(bytes)
+}
+
 pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
     let vs_input_comps = extract_vs_input_components(spv_bytes);
-    let step1 = split_combined_image_samplers(spv_bytes);
-    let after1 = step1.as_deref().unwrap_or(spv_bytes);
+    let step0 = sanitize_spv_extensions_and_barriers(spv_bytes);
+    let after0 = step0.as_deref().unwrap_or(spv_bytes);
+    let step1 = split_combined_image_samplers(after0);
+    let after1 = step1.as_deref().unwrap_or(after0);
     let step2 = lower_texel_buffers(after1);
     let after2 = step2.as_deref().unwrap_or(after1);
     let step3 = lower_image_query_lod(after2);
@@ -3437,6 +3631,49 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
             }
         }
     }
+    // Lower large fixed-size trailing arrays inside Storage buffer structs (> 64 KiB) to runtime-sized
+    // arrays (AFTER descriptor-array flattening) so WebGPU's strict minBindingSize stays at `stride` bytes.
+    {
+        let mut large_ssbo_patches: Vec<(naga::Handle<naga::GlobalVariable>, naga::Handle<naga::Type>, naga::Handle<naga::Type>, u32)> = Vec::new();
+        for (gv_h, gv) in module.global_variables.iter() {
+            if !matches!(gv.space, AddressSpace::Storage { .. }) {
+                continue;
+            }
+            if let TypeInner::Struct { ref members, .. } = module.types[gv.ty].inner {
+                if let Some(last) = members.last() {
+                    if let TypeInner::Array { base, size: naga::ArraySize::Constant(n), stride } = module.types[last.ty].inner {
+                        if (n.get() as u64).saturating_mul(stride as u64) > 65536 {
+                            large_ssbo_patches.push((gv_h, gv.ty, base, stride));
+                        }
+                    }
+                }
+            }
+        }
+        for (gv_h, st_ty_h, elem_ty, stride) in large_ssbo_patches {
+            let dyn_arr_h = module.types.insert(
+                naga::Type {
+                    name: None,
+                    inner: TypeInner::Array { base: elem_ty, size: naga::ArraySize::Dynamic, stride },
+                },
+                naga::Span::UNDEFINED,
+            );
+            if let TypeInner::Struct { ref members, .. } = module.types[st_ty_h].inner {
+                let mut new_members = members.clone();
+                let last_off = new_members.last().map(|m| m.offset).unwrap_or(0);
+                if let Some(last) = new_members.last_mut() {
+                    last.ty = dyn_arr_h;
+                }
+                let new_st_h = module.types.insert(
+                    naga::Type {
+                        name: module.types[st_ty_h].name.clone().map(|s| format!("{}_dyn", s)),
+                        inner: TypeInner::Struct { members: new_members, span: last_off + stride },
+                    },
+                    naga::Span::UNDEFINED,
+                );
+                module.global_variables[gv_h].ty = new_st_h;
+            }
+        }
+    }
     let mut validator = Validator::new(ValidationFlags::all(), Capabilities::all());
     let info = match validator.validate(&module) {
         Ok(i) => i,
@@ -3460,6 +3697,28 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
             entry_points: vec![],
             bindings: vec![],
         };
+    }
+    // Mesa Zink's frexp/ldexp lowering emits `bitcast<i32>(select(0f, bitcast<f32>(-126i), cond))`
+    // where `bitcast<f32>(-126i)` has NaN bits (0xFFFFFF82) and fails Tint's compile-time const check.
+    // Rewrite `bitcast<i32>(select(0f, bitcast<f32>(INT), COND))` -> `select(0i, INT, COND)`.
+    for &(bc_prefix, zero_lit) in &[("bitcast<i32>(select(0f, bitcast<f32>(", "0i"), ("bitcast<u32>(select(0f, bitcast<f32>(", "0u")] {
+        while let Some(pos) = wgsl_out.find(bc_prefix) {
+            let after = &wgsl_out[pos + bc_prefix.len()..];
+            if let Some(close_int) = after.find(')') {
+                let int_lit = &after[..close_int];
+                let rest = &after[close_int + 1..];
+                if let Some(rest_after_comma) = rest.strip_prefix(", ") {
+                    if let Some(close_sel) = rest_after_comma.find("))") {
+                        let cond = &rest_after_comma[..close_sel];
+                        let total_len = bc_prefix.len() + close_int + 1 + 2 + close_sel + 2;
+                        let repl = format!("select({}, {}, {})", zero_lit, int_lit, cond);
+                        wgsl_out.replace_range(pos..pos + total_len, &repl);
+                        continue;
+                    }
+                }
+            }
+            break;
+        }
     }
     // WebGPU WGSL forbids `var<storage, read_write>` in vertex shaders (only `read` is allowed).
     // Mesa Zink declares SSBOs (e.g. Blender's object-matrix `ssbos32_`) as read_write in SPIR-V
