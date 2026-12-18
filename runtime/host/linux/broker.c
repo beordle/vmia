@@ -287,6 +287,7 @@ enum {
     BIO_LINKFILE = 19,
     BIO_SERIAL = 20,
     BIO_CACHE = 21,
+    BIO_XATTR = 22,
     BIO_MAX_PAYLOAD = 4352,
     BIO_SHM_SLOTS = 16,
     BIO_SLOT_FREE = 0,
@@ -809,6 +810,103 @@ ssize_t linux_broker_owner(int dir, const char *name, int nofollow, HostOwnerOp 
     return (ssize_t)rep.data_len;
 }
 
+// BIO_XATTR's arg2: the set's KXATTR_CREATE and KXATTR_REPLACE, and how the file and the value are given.
+enum {
+    BIO_XATTR_FLAGS = KXATTR_CREATE | KXATTR_REPLACE,
+    BIO_XATTR_DESCRIPTOR = 0x100, // the open file itself, by its f* calls alone (host_xattr_at's NULL name)
+    BIO_XATTR_IN_FILE = 0x200,    // the set's value is in the file sent after the directory, not in d2
+    // A set's value up to this size travels in the request, after the attribute's name and its NUL; a
+    // larger one (up to Linux's 64 KiB) in a memfd. A value or list read that is larger than a reply's
+    // data comes back in a memfd the broker sends.
+    BIO_XATTR_INLINE = 2048,
+};
+
+static int read_whole(int fd, void *out, size_t size) {
+    for (size_t done = 0; done < size;) {
+        ssize_t got = pread(fd, (char *)out + done, size - done, (off_t)done);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) return -1;
+        done += (size_t)got;
+    }
+    return 0;
+}
+
+static int write_whole(int fd, const void *data, size_t size) {
+    for (size_t done = 0; done < size;) {
+        ssize_t put = write(fd, (const char *)data + done, size - done);
+        if (put < 0 && errno == EINTR) continue;
+        if (put <= 0) return -1;
+        done += (size_t)put;
+    }
+    return 0;
+}
+
+// The bytes in a new memfd: its descriptor, or -1 with errno.
+static int bytes_in_memfd(const void *data, size_t size) {
+    int fd = memfd_create("vmia-xattr", MFD_CLOEXEC);
+    if (fd < 0) return -1;
+    if (write_whole(fd, data, size)) {
+        int saved = errno ? errno : EIO;
+        close(fd);
+        errno = saved;
+        return -1;
+    }
+    return fd;
+}
+
+ssize_t linux_broker_xattr(int dir, const char *name, int nofollow, KernelXattrOperation op, const char *attribute,
+                           void *value, size_t size, unsigned flags) {
+    (void)nofollow; // the broker never follows a name: a caged worker's walk has resolved its links
+    size_t attribute_length = op == KXATTR_LIST || !attribute ? 0 : strlen(attribute);
+    if (op != KXATTR_LIST && (!attribute_length || attribute_length > KXATTR_NAME_MAX)) {
+        errno = attribute_length ? ERANGE : EINVAL;
+        return -1;
+    }
+    if (size > KXATTR_VALUE_MAX) {
+        if (op == KXATTR_SET) {
+            errno = E2BIG;
+            return -1;
+        }
+        size = KXATTR_VALUE_MAX;
+    }
+    unsigned char key[KXATTR_NAME_MAX + 1 + BIO_XATTR_INLINE];
+    size_t key_length = attribute_length;
+    if (attribute_length) memcpy(key, attribute, attribute_length);
+    int fds[2] = {dir, -1};
+    uint32_t mode = (flags & BIO_XATTR_FLAGS) | (name ? 0 : BIO_XATTR_DESCRIPTOR);
+    if (op == KXATTR_SET && size <= BIO_XATTR_INLINE) {
+        key[key_length++] = 0;
+        if (size) memcpy(key + key_length, value, size);
+        key_length += size;
+    } else if (op == KXATTR_SET) {
+        if ((fds[1] = bytes_in_memfd(value, size)) < 0) return -1;
+        mode |= BIO_XATTR_IN_FILE;
+    }
+    const char *file = name ? name : ".";
+    BrokerIoReply rep;
+    int out = -1;
+    int failed = bio_call(BIO_XATTR, (int32_t)op, mode, (int32_t)size, file, strlen(file), key, key_length, fds,
+                          fds[1] >= 0 ? 2 : 1, &rep, sizeof(rep), &out);
+    if (fds[1] >= 0) close(fds[1]);
+    if (failed) return -1;
+    ssize_t result = 0;
+    if (op == KXATTR_GET || op == KXATTR_LIST) {
+        // What was read: none for a size query, else in the reply or, larger, in the memfd sent.
+        result = (ssize_t)rep.data_len;
+        int whole = 1;
+        if (size && rep.data_len > size) whole = 0;
+        else if (size && out >= 0) whole = !read_whole(out, value, rep.data_len);
+        else if (size && rep.data_len > sizeof(rep.data)) whole = 0;
+        else if (size) memcpy(value, rep.data, rep.data_len);
+        if (!whole) {
+            errno = EIO;
+            result = -1;
+        }
+    }
+    if (out >= 0) close(out);
+    return result;
+}
+
 // A member is a descendant: the broker is every member's nearest subreaper, so a member's parent
 // only ever moves closer to it, and nothing outside its tree enters it.
 static int member(void *context, int64_t process) {
@@ -1284,6 +1382,90 @@ int linux_broker_cache(LinuxBrokerCache step, const char *name) {
     return step == LINUX_BROKER_CACHE_OPEN || step == LINUX_BROKER_CACHE_WRITE ? fd : 0;
 }
 
+// BIO_XATTR: a guest's extended attribute of the file `name` in the directory fds[1] the worker holds
+// ("." that file itself; BIO_XATTR_DESCRIPTOR: by its own f* calls alone), never through a symbolic
+// link but ".", never one of vmia's own (user.vmia.*: the owner record, the probe, Darwin's flags
+// and labels), whatever core/ asked, and never changed on a read-only mount. A set's value larger
+// than BIO_XATTR_INLINE is in the regular file fds[2]; what is read or listed goes back in the
+// reply's data, or in a memfd (*out_fd) where it is larger. 0, or a negative Linux errno.
+static int serve_xattr(const BrokerIoRequest *req, const char *name, const unsigned char *d2, const int *fds,
+                       size_t count, BrokerIoReply *rep, int *out_fd) {
+    KernelXattrOperation op = (KernelXattrOperation)req->arg1;
+    uint32_t mode = req->arg2;
+    int in_file = (mode & BIO_XATTR_IN_FILE) != 0;
+    if (req->arg1 < KXATTR_SET || req->arg1 > KXATTR_REMOVE || req->arg3 < 0 ||
+        (mode & ~(uint32_t)(BIO_XATTR_FLAGS | BIO_XATTR_DESCRIPTOR | BIO_XATTR_IN_FILE)) ||
+        ((mode & BIO_XATTR_FLAGS) && op != KXATTR_SET) || (in_file && (op != KXATTR_SET || count < 3)) ||
+        ((mode & BIO_XATTR_DESCRIPTOR) && strcmp(name, ".")))
+        return -LINUX_EINVAL;
+    size_t size = (size_t)req->arg3;
+    if (size > KXATTR_VALUE_MAX) {
+        if (op == KXATTR_SET) return -LINUX_E2BIG;
+        size = KXATTR_VALUE_MAX;
+    }
+    char attribute[KXATTR_NAME_MAX + 1] = "";
+    const unsigned char *inline_value = NULL;
+    if (op == KXATTR_LIST) {
+        if (req->len2) return -LINUX_EINVAL;
+    } else {
+        size_t length = strnlen((const char *)d2, req->len2);
+        int inline_set = op == KXATTR_SET && !in_file;
+        if (!length || length > KXATTR_NAME_MAX) return -LINUX_ERANGE;
+        if (inline_set ? length + 1 + size != req->len2 : length != req->len2) return -LINUX_EINVAL;
+        memcpy(attribute, d2, length);
+        attribute[length] = 0;
+        if (inline_set) inline_value = d2 + length + 1;
+        if (host_xattr_is_internal(attribute)) return op == KXATTR_SET ? -LINUX_EPERM : -LINUX_ENODATA;
+    }
+    if ((op == KXATTR_SET || op == KXATTR_REMOVE) && bio_fd_is_readonly(fds[1])) return -LINUX_EROFS;
+    // A list is read whole (Linux's limit) and then filtered, so that its size is the guest's.
+    size_t room = op == KXATTR_LIST ? KXATTR_VALUE_MAX : size;
+    unsigned char *buffer = room ? malloc(room) : NULL;
+    if (room && !buffer) return -LINUX_ENOMEM;
+    int err = 0;
+    if (inline_value && size) memcpy(buffer, inline_value, size);
+    if (in_file) {
+        struct stat status;
+        if (fstat(fds[2], &status) || !S_ISREG(status.st_mode) || (uint64_t)status.st_size != size ||
+            read_whole(fds[2], buffer, size))
+            err = -LINUX_EINVAL;
+    }
+    ssize_t done = 0;
+    if (!err) {
+        int itself = !strcmp(name, ".");
+        done = host_xattr_at(fds[1], (mode & BIO_XATTR_DESCRIPTOR) ? NULL : name, !itself, op, attribute, buffer, room,
+                             mode & BIO_XATTR_FLAGS);
+        if (done < 0) err = -errno;
+    }
+    if (!err && op == KXATTR_LIST) {
+        size_t kept = 0;
+        for (size_t at = 0; at < (size_t)done;) {
+            size_t entry = strnlen((const char *)buffer + at, (size_t)done - at) + 1;
+            if (at + entry > (size_t)done) break;
+            if (!host_xattr_is_internal((const char *)buffer + at)) {
+                memmove(buffer + kept, buffer + at, entry);
+                kept += entry;
+            }
+            at += entry;
+        }
+        done = (ssize_t)kept;
+        if (size && kept > size) err = -LINUX_ERANGE;
+    }
+    if (!err && (op == KXATTR_GET || op == KXATTR_LIST)) {
+        // A size query (size 0) has the size alone.
+        rep->data_len = (uint32_t)done;
+        int sends = size && done;
+        if (sends && (size_t)done <= sizeof(rep->data)) {
+            memcpy(rep->data, buffer, (size_t)done);
+        } else if (sends && (*out_fd = bytes_in_memfd(buffer, (size_t)done)) < 0) {
+            err = -errno;
+            rep->data_len = 0;
+        }
+    }
+    free(buffer);
+    return err;
+}
+
 static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t size, const int *fds, size_t count) {
     BrokerIoReply rep;
     memset(&rep, 0, sizeof(rep));
@@ -1297,7 +1479,7 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
     memcpy(&req, msg, sizeof(req));
     if (req.subop == BIO_FSTATAT) rep_size = offsetof(BrokerIoReply, data) + sizeof(struct stat);
     else if (req.subop == BIO_READLINKAT || req.subop == BIO_FDPATH || req.subop == BIO_OWNER ||
-             req.subop == BIO_FDLOCKS || req.subop == BIO_PAGEMAP)
+             req.subop == BIO_FDLOCKS || req.subop == BIO_PAGEMAP || req.subop == BIO_XATTR)
         rep_size = sizeof(rep);
     if (sizeof(req) + req.len1 + req.len2 != size) {
         rep.base.error = -LINUX_EINVAL;
@@ -1355,6 +1537,9 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
         }
         break;
     }
+    case BIO_XATTR:
+        err = serve_xattr(&req, n1, d2, fds, count, &rep, &out_fd);
+        break;
     case BIO_FSTATAT: {
         struct stat st;
         if (fstatat(fds[1], n1, &st, AT_SYMLINK_NOFOLLOW)) {

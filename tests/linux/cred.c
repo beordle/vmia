@@ -32,6 +32,11 @@
 //   cred set-owner-attribute FILE UID GID
 //                        run natively: waits for FILE.ready, then writes the owner attribute
 //                        user.vmia.owner of FILE as UID:GID itself
+//   cred xattr DIR CAPS  extended attributes of DIR/attributes (made) and of a symbolic link to it:
+//                        the descriptor calls (f*xattr), the path calls and the l* calls, with
+//                        user.* names, values of 3000 and 60000 bytes (what the file system takes),
+//                        a list longer than 4096 bytes, and, with CAPS 1 (the host lets this user set
+//                        it: root), security.capability. Prints the same natively and under vmia
 
 #define _GNU_SOURCE
 #include <errno.h>
@@ -573,6 +578,172 @@ static int run_set_owner_attribute(const char *file, uint32_t uid, uint32_t gid)
     return finish();
 }
 
+// ---- Extended attributes ------------------------------------------------------------------------
+
+static int list_has(const char *list, ssize_t size, const char *name) {
+    for (ssize_t at = 0; at < size; at += (ssize_t)strlen(list + at) + 1)
+        if (!strcmp(list + at, name)) return 1;
+    return 0;
+}
+
+static int value_is(ssize_t got, const char *value, const char *want, size_t size) {
+    return got == (ssize_t)size && !memcmp(value, want, size);
+}
+
+// A value of `size` bytes set on `fd` and read back by descriptor and by path, then removed; "taken"
+// or "refused" says which the file system did (ext4 takes no value larger than a block).
+static void xattr_value(int fd, const char *file, const char *name, size_t size) {
+    char *want = malloc(size), *got = malloc(size + 1);
+    if (!want || !got) exit(3);
+    for (size_t i = 0; i < size; ++i) want[i] = (char)('a' + i % 23);
+    char test[64];
+    if (fsetxattr(fd, name, want, size, 0)) {
+        snprintf(test, sizeof(test), "xattr-%zu-refused", size);
+        report(test, errno == ENOSPC || errno == E2BIG, "fsetxattr");
+    } else {
+        snprintf(test, sizeof(test), "xattr-%zu-taken", size);
+        report(test, fgetxattr(fd, name, NULL, 0) == (ssize_t)size &&
+                         value_is(fgetxattr(fd, name, got, size + 1), got, want, size) &&
+                         value_is(getxattr(file, name, got, size), got, want, size) &&
+                         fgetxattr(fd, name, got, size - 1) < 0 && errno == ERANGE,
+               "read back");
+        report("xattr-value-removed", !fremovexattr(fd, name), "fremovexattr");
+    }
+    // The same through the path.
+    if (setxattr(file, name, want, size, 0)) {
+        snprintf(test, sizeof(test), "xattr-path-%zu-refused", size);
+        report(test, errno == ENOSPC || errno == E2BIG, "setxattr");
+    } else {
+        snprintf(test, sizeof(test), "xattr-path-%zu-taken", size);
+        report(test, value_is(fgetxattr(fd, name, got, size), got, want, size), "read back");
+        report("xattr-path-value-removed", !removexattr(file, name), "removexattr");
+    }
+    free(want);
+    free(got);
+}
+
+static int run_xattr(const char *where, int caps) {
+    char file[600], link[600], value[256];
+    snprintf(file, sizeof(file), "%s/attributes", where);
+    snprintf(link, sizeof(link), "%s/attributes.link", where);
+    unlink(file);
+    unlink(link);
+    int fd = open(file, O_CREAT | O_RDWR | O_EXCL, 0644);
+    report("xattr-made", fd >= 0 && !symlink("attributes", link), "open");
+    if (fd < 0) return finish();
+    static char list[65536];
+    ssize_t got;
+
+    // On a descriptor.
+    report("xattr-fd-set", !fsetxattr(fd, "user.fd", "one", 3, 0), "fsetxattr");
+    report("xattr-fd-create-exists", fsetxattr(fd, "user.fd", "two", 3, XATTR_CREATE) < 0 && errno == EEXIST,
+           "XATTR_CREATE");
+    report("xattr-fd-replace-missing", fsetxattr(fd, "user.none", "x", 1, XATTR_REPLACE) < 0 && errno == ENODATA,
+           "XATTR_REPLACE");
+    report("xattr-fd-replace", !fsetxattr(fd, "user.fd", "three", 5, XATTR_REPLACE), "XATTR_REPLACE");
+    report("xattr-fd-get", value_is(fgetxattr(fd, "user.fd", value, sizeof(value)), value, "three", 5), "fgetxattr");
+    report("xattr-fd-size", fgetxattr(fd, "user.fd", NULL, 0) == 5, "fgetxattr size");
+    report("xattr-fd-erange", fgetxattr(fd, "user.fd", value, 2) < 0 && errno == ERANGE, "fgetxattr small");
+    report("xattr-fd-missing", fgetxattr(fd, "user.none", value, sizeof(value)) < 0 && errno == ENODATA,
+           "fgetxattr missing");
+    report("xattr-fd-empty", !fsetxattr(fd, "user.empty", "", 0, 0) && fgetxattr(fd, "user.empty", value, 1) == 0,
+           "empty value");
+    got = flistxattr(fd, list, sizeof(list));
+    report("xattr-fd-list", got > 0 && list_has(list, got, "user.fd") && list_has(list, got, "user.empty"), "flistxattr");
+    report("xattr-fd-list-size", flistxattr(fd, NULL, 0) == got, "flistxattr size");
+    report("xattr-fd-list-erange", flistxattr(fd, list, 1) < 0 && errno == ERANGE, "flistxattr small");
+    report("xattr-fd-remove", !fremovexattr(fd, "user.fd") && !fremovexattr(fd, "user.empty") &&
+                                  fgetxattr(fd, "user.fd", value, sizeof(value)) < 0 && errno == ENODATA,
+           "fremovexattr");
+    report("xattr-fd-remove-missing", fremovexattr(fd, "user.fd") < 0 && errno == ENODATA, "fremovexattr missing");
+    report("xattr-fd-bad-namespace", fsetxattr(fd, "nonamespace", "x", 1, 0) < 0 && errno == EOPNOTSUPP,
+           "no namespace");
+
+    // By path, through the link and on the link itself.
+    report("xattr-path-set", !setxattr(file, "user.path", "two", 3, 0), "setxattr");
+    report("xattr-path-get", value_is(getxattr(file, "user.path", value, sizeof(value)), value, "two", 3), "getxattr");
+    report("xattr-path-fd-sees", value_is(fgetxattr(fd, "user.path", value, sizeof(value)), value, "two", 3),
+           "fgetxattr");
+    got = listxattr(file, list, sizeof(list));
+    report("xattr-path-list", got > 0 && list_has(list, got, "user.path"), "listxattr");
+    report("xattr-follow-get", value_is(getxattr(link, "user.path", value, sizeof(value)), value, "two", 3),
+           "getxattr through the link");
+    report("xattr-follow-set", !setxattr(link, "user.via", "v", 1, 0) &&
+                                   value_is(getxattr(file, "user.via", value, sizeof(value)), value, "v", 1),
+           "setxattr through the link");
+    got = listxattr(link, list, sizeof(list));
+    report("xattr-follow-list", got > 0 && list_has(list, got, "user.via"), "listxattr through the link");
+    report("xattr-follow-remove", !removexattr(link, "user.via") && getxattr(file, "user.via", value, 1) < 0 &&
+                                      errno == ENODATA,
+           "removexattr through the link");
+    report("xattr-link-get", lgetxattr(link, "user.path", value, sizeof(value)) < 0 && errno == ENODATA,
+           "lgetxattr of the link");
+    report("xattr-link-set", lsetxattr(link, "user.link", "x", 1, 0) < 0 && errno == EPERM, "lsetxattr of the link");
+    got = llistxattr(link, list, sizeof(list));
+    report("xattr-link-list", got >= 0 && !list_has(list, got, "user.path"), "llistxattr of the link");
+    report("xattr-link-remove", lremovexattr(link, "user.path") < 0 && (errno == ENODATA || errno == EPERM),
+           "lremovexattr of the link");
+    report("xattr-lpath-file", !lsetxattr(file, "user.l", "l", 1, 0) &&
+                                   value_is(lgetxattr(file, "user.l", value, sizeof(value)), value, "l", 1) &&
+                                   !lremovexattr(file, "user.l"),
+           "l* calls on the file");
+    report("xattr-path-remove", !removexattr(file, "user.path"), "removexattr");
+    char missing[700];
+    snprintf(missing, sizeof(missing), "%s/missing", where);
+    report("xattr-path-enoent", getxattr(missing, "user.path", value, sizeof(value)) < 0 && errno == ENOENT,
+           "getxattr of no file");
+
+    // Values larger than one message, and a long list.
+    xattr_value(fd, file, "user.mid", 3000);
+    xattr_value(fd, file, "user.big", 60000);
+    char name[64];
+    int set = 0;
+    for (; set < 200; ++set) {
+        snprintf(name, sizeof(name), "user.a-rather-long-attribute-name-%03d", set);
+        if (fsetxattr(fd, name, "", 0, 0)) break;
+    }
+    got = flistxattr(fd, list, sizeof(list));
+    int listed = got > 0;
+    for (int i = 0; listed && i < set; ++i) {
+        snprintf(name, sizeof(name), "user.a-rather-long-attribute-name-%03d", i);
+        listed = list_has(list, got, name);
+    }
+    report(set == 200 ? "xattr-long-list-taken" : "xattr-long-list-refused",
+           listed && (set == 200 || errno == ENOSPC || errno == E2BIG), "flistxattr");
+    report("xattr-long-list-size", flistxattr(fd, NULL, 0) == got && listxattr(file, NULL, 0) == got &&
+                                       listxattr(file, list, sizeof(list)) == got,
+           "list sizes");
+    for (int i = 0; i < set; ++i) {
+        snprintf(name, sizeof(name), "user.a-rather-long-attribute-name-%03d", i);
+        if (fremovexattr(fd, name)) report("xattr-long-list-removed", 0, name);
+    }
+
+    // A file capability (VFS_CAP_REVISION_2, CAP_NET_RAW effective and permitted), as setcap writes it.
+    if (caps) {
+        uint32_t cap[5] = {0x02000001, BIT(CAP_NET_RAW), 0, 0, 0};
+        uint32_t back[8] = {0};
+        report("xattr-cap-fd-set", !fsetxattr(fd, "security.capability", cap, sizeof(cap), 0), "fsetxattr");
+        report("xattr-cap-fd-get", value_is(fgetxattr(fd, "security.capability", back, sizeof(back)), (char *)back,
+                                            (const char *)cap, sizeof(cap)),
+               "fgetxattr");
+        got = flistxattr(fd, list, sizeof(list));
+        report("xattr-cap-listed", got > 0 && list_has(list, got, "security.capability"), "flistxattr");
+        report("xattr-cap-fd-remove", !fremovexattr(fd, "security.capability"), "fremovexattr");
+        report("xattr-cap-path-set", !setxattr(file, "security.capability", cap, sizeof(cap), 0), "setxattr");
+        report("xattr-cap-path-get", value_is(getxattr(link, "security.capability", back, sizeof(back)),
+                                              (char *)back, (const char *)cap, sizeof(cap)),
+               "getxattr");
+        report("xattr-cap-path-remove", !removexattr(file, "security.capability") &&
+                                            fgetxattr(fd, "security.capability", back, sizeof(back)) < 0 &&
+                                            errno == ENODATA,
+               "removexattr");
+        report("xattr-cap-bad", fsetxattr(fd, "security.capability", cap, 3, 0) < 0 && errno == EINVAL,
+               "a short capability");
+    }
+    close(fd);
+    return finish();
+}
+
 static int run_whoami(void) {
     uid_t r, e, s;
     gid_t g, eg, sg;
@@ -663,6 +834,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "chown-refused") && argc == 3) return run_chown_refused(argv[2]);
     if (!strcmp(mode, "setuid-exec") && argc == 4) return run_setuid_exec(argv[2], atoi(argv[3]));
     if (!strcmp(mode, "whoami")) return run_whoami();
+    if (!strcmp(mode, "xattr") && argc == 4) return run_xattr(argv[2], atoi(argv[3]));
     if (!strcmp(mode, "unreadable") && argc == 3) return run_unreadable(argv[2]);
     if (!strcmp(mode, "owner-cache") && argc == 5)
         return run_owner_cache(argv[2], (uid_t)strtoul(argv[3], NULL, 10), (gid_t)strtoul(argv[4], NULL, 10));

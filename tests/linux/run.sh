@@ -1512,6 +1512,50 @@ if selected shadow-cred-root; then
     # The set-ID bits the guest gave are in records: no host file has one.
     expect "shadow-cred-no-host-setid" 0 no_host_setid "$dir"
 fi
+# A guest's extended attributes of files in host directories (cred xattr): the descriptor, path and
+# l* calls, values and lists larger than one of the broker's messages, and, where the host lets this
+# user (root), security.capability. The worker's seccomp cage has no attribute calls: the broker
+# makes them (refactor/45-sandbox.md, BIO_XATTR). Natively first, the oracle: each run prints what
+# the native one did, on the same kind of file system. Under --root / the worker's walk goes through
+# the broker (no Landlock for the host's whole root); under another root, with Landlock where the
+# host has it; and in a host tmpfs (/dev/shm), which takes values ext4 refuses, as a volume.
+xattr_caps=0
+[ "$(id -u)" = 0 ] && xattr_caps=1
+xattr_case() { # name native-dir command...: the native run, then the guest's command, compared
+    xattr_name=$1 xattr_native=$2
+    shift 2
+    rm -rf "$xattr_native"
+    mkdir -m 755 "$xattr_native"
+    expect "$xattr_name-native" 0 "$out/cred" xattr "$xattr_native" "$xattr_caps"
+    expect "$xattr_name" 0 "$@"
+    expect_same "$xattr_name" "$out/$xattr_name-native.out"
+}
+if selected shadow-cred-xattr; then
+    dir=$cred_base/cred-xattr
+    rm -rf "$dir"
+    mkdir -m 755 "$dir" "$dir/guest" "$dir/uncaged"
+    xattr_case shadow-cred-xattr "$dir/native" cred -- xattr "$dir/guest" "$xattr_caps"
+    expect shadow-cred-xattr-uncaged 0 cred --debug no-seccomp -- xattr "$dir/uncaged" "$xattr_caps"
+    expect_same shadow-cred-xattr-uncaged "$out/shadow-cred-xattr-native.out"
+fi
+if selected shadow-cred-xattr-rootfs && [ -n "${VMIA_TEST_ROOTFS:-}" ]; then
+    dir=$cred_base/cred-xattr-rootfs
+    rm -rf "$dir"
+    mkdir -m 755 "$dir" "$dir/guest" "$dir/bin"
+    cp "$out/cred" "$dir/bin/cred" # a file of its own: $out/cred may be a link to a host path
+    xattr_case shadow-cred-xattr-rootfs "$dir/native" $run --root "$VMIA_TEST_ROOTFS:ro" -v "$dir/guest:/mnt/xattr" \
+        -v "$dir/bin:/mnt/bin:ro" /mnt/bin/cred xattr /mnt/xattr "$xattr_caps"
+elif selected shadow-cred-xattr-rootfs; then
+    printf 'shadow-cred-xattr-rootfs: skipped (no VMIA_TEST_ROOTFS)\n'
+fi
+if selected shadow-cred-xattr-tmpfs && [ -d /dev/shm ] && [ -w /dev/shm ]; then
+    dir=$(mktemp -d /dev/shm/vmia-xattr.XXXXXX)
+    mkdir -m 755 "$dir/guest"
+    xattr_case shadow-cred-xattr-tmpfs "$dir/native" cred -v "$dir/guest:/mnt/xattr" -- xattr /mnt/xattr "$xattr_caps"
+    rm -rf "$dir"
+elif selected shadow-cred-xattr-tmpfs; then
+    printf 'shadow-cred-xattr-tmpfs: skipped (no writable /dev/shm)\n'
+fi
 # The CI runner's service runs with systemd's RestrictSUIDSGID=yes, as an ordinary user: a host call
 # that would give a file a set-ID bit is EPERM. As root, the worker drops to nobody and runs under
 # the same filter (restrict_suid.c), and the checks above must pass all the same.

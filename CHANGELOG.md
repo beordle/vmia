@@ -89,6 +89,10 @@ The first public development line. Everything below is new to users of this repo
 
 ### Fixed
 
+- On Linux, a guest's extended-attribute calls (`setxattr`, `getxattr`, `listxattr`, `removexattr`
+  and their `l` and `f` forms) on files in host directories no longer end the whole instance with
+  `SIGSYS` (status 159): `apk add` of a package that sets a file capability
+  (`security.capability`), such as `gstreamer-ptp-helper`, now installs.
 - AArch64 guests with several threads (macOS on Apple Silicon, Windows ARM64, the Linux AArch64
   worker) no longer crash now and then in vmia itself when code they run is dropped and its memory
   reclaimed while another thread is between a call and its return: a thread could return into

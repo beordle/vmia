@@ -3500,6 +3500,8 @@ static void enter_worker_cage(const RunSpec *spec, int restore) {
     host_file_set_caged(1);
     // Owner records (core/fd/owner.h): the cage has no attribute calls, so the broker keeps them.
     host_file_set_owner_broker(linux_broker_owner);
+    // A guest's own extended attributes: the cage has no attribute calls (BIO_XATTR).
+    host_file_set_xattr_broker(linux_broker_xattr);
     host_file_set_futimens_broker(linux_broker_futimens);
     host_file_set_fd_locks_broker(linux_broker_fd_locks);
     host_file_set_fchmod_broker(linux_broker_fchmod);
