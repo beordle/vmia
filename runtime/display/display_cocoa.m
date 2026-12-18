@@ -280,6 +280,8 @@ static void release_frame_slot_locked(VmiaFrameSlot *slot) {
     NSTrackingArea *_tracking;
     NSEventModifierFlags _lastMods;
     NSEvent *_lastMouseDown;
+    BOOL _titlebarDragArmed;
+    NSPoint _titlebarDownPt;
     NSMutableString *_markedText;
     NSRange _markedSelectedRange;
     BOOL _imeHandled;
@@ -330,7 +332,17 @@ static void release_frame_slot_locked(VmiaFrameSlot *slot) {
     }
 }
 
-- (void)mouseDragged:(NSEvent *)e { [self mouseMoved:e]; }
+- (void)mouseDragged:(NSEvent *)e {
+    if (_titlebarDragArmed && _lastMouseDown) {
+        NSPoint p = [self surfacePointForEvent:e];
+        if (fabs(p.x - _titlebarDownPt.x) >= 4.0 || fabs(p.y - _titlebarDownPt.y) >= 4.0) {
+            _titlebarDragArmed = NO;
+            [self.window performWindowDragWithEvent:_lastMouseDown];
+            return;
+        }
+    }
+    [self mouseMoved:e];
+}
 - (void)rightMouseDragged:(NSEvent *)e { [self mouseMoved:e]; }
 - (void)otherMouseDragged:(NSEvent *)e { [self mouseMoved:e]; }
 
@@ -348,11 +360,17 @@ static void release_frame_slot_locked(VmiaFrameSlot *slot) {
 
 - (void)mouseDown:(NSEvent *)e {
     _lastMouseDown = e;
+    NSPoint p = [self surfacePointForEvent:e];
+    _titlebarDownPt = p;
+    VmiaWindow *vw = (VmiaWindow *)self.window;
+    _titlebarDragArmed = ((self.window.styleMask & NSWindowStyleMaskBorderless) &&
+                          !(vw && vw->_isPopup) && p.y < 44.0);
     if (_display) sync_pasteboard_from_host_main(_display, 0);
     if (self.window.isKeyWindow) [self.window makeFirstResponder:self];
     [self sendButton:DISPLAY_BTN_LEFT pressed:1 event:e];
 }
 - (void)mouseUp:(NSEvent *)e {
+    _titlebarDragArmed = NO;
     [self sendButton:DISPLAY_BTN_LEFT pressed:0 event:e];
 }
 - (void)rightMouseDown:(NSEvent *)e {

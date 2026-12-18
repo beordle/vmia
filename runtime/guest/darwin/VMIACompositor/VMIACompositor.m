@@ -770,15 +770,12 @@ static NSEvent *vmia_swizzled_nextEvent(NSApplication *self, SEL _cmd, NSEventMa
 
 static void vmia_swizzled_sendEvent(NSApplication *self, SEL _cmd, NSEvent *event) {
     if (event) {
-        BOOL consumed = NO;
-        event = vmia_fix_event(self, event, &consumed);
-        if (consumed || !event) return;
         NSEventType et = event.type;
         if (g_log && (et == NSEventTypeLeftMouseDown || et == NSEventTypeLeftMouseUp ||
                       et == NSEventTypeKeyDown)) {
             NSPoint loc = event.locationInWindow;
-            fprintf(stderr, "[VMIACompositor] sendEvent type=%ld winNum=%ld loc=(%.1f,%.1f)\n",
-                    (long)et, (long)event.windowNumber, loc.x, loc.y);
+            fprintf(stderr, "[VMIACompositor] sendEvent type=%ld winNum=%ld evNum=%ld loc=(%.1f,%.1f)\n",
+                    (long)et, (long)event.windowNumber, (long)event.eventNumber, loc.x, loc.y);
         }
     }
     ((void (*)(id, SEL, NSEvent *))g_orig_sendEvent)(self, _cmd, event);

@@ -318,7 +318,7 @@ size_t darwin_windowserver_encode_sls_event(const DarwinVirtualEvent *ev, uint32
 
     if (ev->kind == DARWIN_VEV_MOUSE_DOWN || ev->kind == DARWIN_VEV_MOUSE_UP ||
         ev->kind == DARWIN_VEV_MOUSE_MOVE || ev->kind == DARWIN_VEV_MOUSE_DRAG) {
-        uint32_t ev_num = (uint32_t)((ev->kind == DARWIN_VEV_MOUSE_DOWN) ? ws_mouse_event_num++ : ws_mouse_event_num);
+        uint32_t ev_num = (uint32_t)((ev->kind == DARWIN_VEV_MOUSE_DOWN) ? ++ws_mouse_event_num : ws_mouse_event_num);
         off = tlv_i32(out, off, 0x00, ev_num);
         if (ev->kind == DARWIN_VEV_MOUSE_DOWN || ev->kind == DARWIN_VEV_MOUSE_UP)
             off = tlv_i32(out, off, 0x01, 1u);          // click state
