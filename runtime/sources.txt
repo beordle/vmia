@@ -443,6 +443,7 @@ abi/darwin/cache.c
 abi/darwin/signal.c
 abi/darwin/trust.c
 core/gpu/gpu.c
+core/gpu/gpu_soft.c
 core/task/darwin_bootstrap.c
 core/task/darwin_cfprefsd.c
 core/task/darwin_configd.c
@@ -1335,6 +1336,7 @@ third_party/mbedtls/library/platform_util.c
 include host/posix
 ../tests/elf-runtime/fixtures/darwin_gpu_proxy.m
 core/gpu/gpu.c
+core/gpu/gpu_soft.c
 host/darwin/gpu_server.c
 host/darwin/gpu_proxy.c
 

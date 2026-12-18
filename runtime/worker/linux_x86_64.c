@@ -627,11 +627,56 @@ static int linux_darwin_thread_rendezvous(KernelTask *caller) {
     return DARWIN_KERN_SUCCESS;
 }
 
+static int64_t exec_program(KernelTask *task, const uint64_t args[6]);
+
+static int64_t linux_darwin_spawn(KernelTask *caller, const DarwinSpawnRequest *request) {
+    if (!caller || !request) return -LINUX_EINVAL;
+    if (request->set_exec) {
+        int error = kernel_darwin_spawn_apply(caller, request);
+        if (!error) error = (int)exec_program(caller, request->exec);
+        kernel_lock_release(caller);
+        return error;
+    }
+    int outcome[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, outcome)) return -errno;
+    kernel_lock_acquire(caller, KSYS_LOCK_ALL);
+    int64_t pid = kernel_clone_guest(caller, (KernelCloneArgs){.flags = 17 /* SIGCHLD */}, KERNEL_TASK_PROCESS);
+    if (!pid) {
+        kernel_lock_release(caller);
+        close(outcome[0]);
+        int error = kernel_darwin_spawn_apply(caller, request);
+        if (!error) error = (int)exec_program(caller, request->exec);
+        kernel_lock_release(caller);
+        ssize_t written;
+        do { written = send(outcome[1], &error, sizeof(error), MSG_NOSIGNAL); }
+        while (written < 0 && errno == EINTR);
+        close(outcome[1]);
+        if (error || written != sizeof(error)) _exit(126);
+        return 0;
+    }
+    kernel_lock_release(caller);
+    close(outcome[1]);
+    int error = 0;
+    ssize_t received = 0;
+    if (pid > 0) {
+        do { received = recv(outcome[0], &error, sizeof(error), MSG_WAITALL); }
+        while (received < 0 && errno == EINTR);
+    }
+    close(outcome[0]);
+    if (pid < 0) return pid;
+    if (received == sizeof(error) && !error) return pid;
+    const uint64_t wait_args[6] = {(uint64_t)pid, 0, 0, 0, 0, 0};
+    kernel_wait4(caller, wait_args);
+    kernel_lock_release(caller);
+    return received == sizeof(error) ? error : -LINUX_EIO;
+}
+
 static const DarwinHost *linux_darwin_host(void) {
     static DarwinHost resolved;
     static int ready = 0;
     if (!ready) {
         DarwinHost overrides = {
+            .spawn = linux_darwin_spawn,
             .map_shared_object = linux_map_shared_object,
             .thread_start = linux_darwin_thread_start,
             .thread_rendezvous = linux_darwin_thread_rendezvous,
@@ -3485,6 +3530,9 @@ const RunHost instance_host = {
     .platform = LINUX_GUEST_PLATFORM, .sandboxes = sandboxes, .empty_root = true, .pack_root = true, .cache_policy = true,
     .publish = true, .names = true, .detach = true,
     .exec = true, .serial = true, .snapshot = true, .gui = true, .gpu = true, .audio = true,
+#if defined(__aarch64__)
+    .boot_darwin = true,
+#endif
 };
 
 // The worker is a fork of this process (host/linux/zygote.h), never this executable started anew.
@@ -3880,8 +3928,12 @@ int instance_run(const RunSpec *spec) {
             self->process.vdso_sigreturn =
                 program.vdso ? guest_vdso_arm64_sigreturn((GuestAddress){program.vdso}).value : 0;
 #if defined(__aarch64__)
+            if (spec->boot_darwin && processes() && processes()->records) {
+                processes()->records->flags |= KERNEL_PID_TABLE_DARWIN_BOOT;
+                (void)kernel_ptable_darwin_start_init(processes(), self->process.pid);
+            }
             (void)kernel_darwin_activate_process(
-                &self->process, &self->main_thread.task, &darwin_portable_host, program.darwin_macho,
+                &self->process, &self->main_thread.task, linux_darwin_host(), program.darwin_macho,
                 prepared->program.exec.envp, prepared->program.exec.envc,
                 processes(), &worker.instance.wake, 1);
             if (program.darwin_macho && debug_option("darwin-virtual-frame"))

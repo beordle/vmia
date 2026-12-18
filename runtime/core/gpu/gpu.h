@@ -825,4 +825,7 @@ int kernel_gpu_dispatch(KernelGpuContext *ctx, uint32_t op,
                         uint64_t *out_scalars, uint32_t *out_scalar_count,
                         void *out_struct, size_t *out_struct_size);
 
+// Portable software KernelGpuBackend (core/gpu/gpu_soft.c): pure standard C, zero host OS deps.
+extern const KernelGpuBackend kernel_gpu_soft_backend;
+
 #endif

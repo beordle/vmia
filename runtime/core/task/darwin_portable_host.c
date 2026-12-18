@@ -535,6 +535,7 @@ const DarwinHost darwin_portable_host = {
     .remap_private = portable_remap_private,
     .remap_shared = portable_remap_shared,
     .futex_wait_until = portable_futex_wait_until,
+    .gpu_backend = &kernel_gpu_soft_backend,
 };
 
 void kernel_darwin_host_with_defaults(const DarwinHost *overrides, DarwinHost *out) {
