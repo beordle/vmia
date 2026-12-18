@@ -201,6 +201,7 @@ const DarwinHost *darwin_guest_mach_host(void) {
                 .thread_start = given->mach->thread_start,
                 .thread_rendezvous = given->mach->thread_rendezvous,
                 .futex_wait_until = given->mach->futex_wait_until,
+                .service_trace_enabled = given->mach->service_trace_enabled,
                 .trace_stderr = given->mach->trace_stderr,
             };
             kernel_darwin_host_with_defaults(&local_exec, &resolved);

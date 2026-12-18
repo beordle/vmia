@@ -1228,6 +1228,135 @@ static size_t handle_qres_xpc(struct KernelTask *task, const unsigned char *data
     return xw.overflow ? 0 : xw.pos;
 }
 
+static size_t handle_launchservicesd_xpc(KernelTask *task, const unsigned char *data, size_t end,
+                                         uint32_t count, size_t pos,
+                                         void *out_buf, size_t out_cap,
+                                         void (*trace_cb)(const char *data, size_t size)) {
+    int64_t cmd = -1;
+    int64_t session_id = 100024;
+    char keys_log[256] = {0};
+    size_t klen = 0;
+    char bundle_id[128] = "com.vmia.app";
+    char bundle_name[128] = {0};
+    char bundle_path[256] = "/";
+    char exec_path[256] = "/";
+
+    if (task && task->comm[0]) snprintf(bundle_name, sizeof(bundle_name), "%s", task->comm);
+    else snprintf(bundle_name, sizeof(bundle_name), "App");
+
+    for (uint32_t i = 0; i < count && pos < end; ++i) {
+        const char *key = darwin_xpc_read_key(data, end, &pos);
+        if (!key) break;
+        if (klen + strlen(key) + 2 < sizeof(keys_log))
+            klen += (size_t)snprintf(keys_log + klen, sizeof(keys_log) - klen, "%s%s", klen ? "," : "", key);
+        if (!strcmp(key, "command")) {
+            uint64_t v = 0;
+            if (!darwin_xpc_read_u64(data, end, &pos, &v)) break;
+            cmd = (int64_t)v;
+        } else if (!strcmp(key, "session") || !strcmp(key, "sessionID")) {
+            uint64_t v = 0;
+            if (!darwin_xpc_read_u64(data, end, &pos, &v)) break;
+            session_id = (int64_t)v;
+        } else if (!strcmp(key, "info")) {
+            uint32_t icount = 0;
+            size_t iend = 0;
+            if (darwin_xpc_begin_read_container(data, end, &pos, DARWIN_XPC_DICTIONARY, &icount, &iend)) {
+                for (uint32_t j = 0; j < icount && pos < iend; ++j) {
+                    const char *ik = darwin_xpc_read_key(data, iend, &pos);
+                    if (!ik) break;
+                    if (!strcmp(ik, "CFBundleIdentifier")) {
+                        (void)darwin_xpc_read_string(data, iend, &pos, bundle_id, sizeof(bundle_id));
+                    } else if (!strcmp(ik, "CFBundleName")) {
+                        (void)darwin_xpc_read_string(data, iend, &pos, bundle_name, sizeof(bundle_name));
+                    } else if (!strcmp(ik, "LSBundlePath")) {
+                        (void)darwin_xpc_read_string(data, iend, &pos, bundle_path, sizeof(bundle_path));
+                    } else if (!strcmp(ik, "CFBundleExecutablePath")) {
+                        (void)darwin_xpc_read_string(data, iend, &pos, exec_path, sizeof(exec_path));
+                    } else {
+                        if (!darwin_xpc_skip_value(data, iend, &pos, 0)) break;
+                    }
+                }
+                pos = iend;
+            } else {
+                if (!darwin_xpc_skip_value(data, end, &pos, 0)) break;
+            }
+        } else {
+            if (!darwin_xpc_skip_value(data, end, &pos, 0)) break;
+        }
+    }
+
+    uint64_t pid = (task && task->process) ? (uint64_t)task->process->pid : 100u;
+    uint64_t asn = (UINT64_C(1) << 32) | (pid & 0xffffffffu);
+
+    if (trace_cb) {
+        char line[512];
+        int n = snprintf(line, sizeof(line),
+                         "vmia launchservicesd cmd=%lld session=%lld keys=[%s] bid=%s\n",
+                         (long long)cmd, (long long)session_id, keys_log, bundle_id);
+        if (n > 0) trace_cb(line, (size_t)n);
+    }
+
+    // LaunchServices ASN XPC type-tag UUID (C96172A0-CE74-4D62-AFEF-ECFE4D04D827)
+    // recognized by _MyCFXPCCreateCFObjectFromXPCObject to construct an LSASN CFType.
+    static const uint8_t kAsnUuid[16] = {
+        0xc9, 0x61, 0x72, 0xa0, 0xce, 0x74, 0x4d, 0x62,
+        0xaf, 0xef, 0xec, 0xfe, 0x4d, 0x04, 0xd8, 0x27,
+    };
+    uint32_t audit[8] = {501, 501, 20, 501, 20, (uint32_t)pid, 100024, (uint32_t)pid};
+
+    DarwinXpcWriter xw = {.buf = out_buf, .cap = out_cap};
+    darwin_xpc_write_header(&xw);
+    if (cmd == 100) {
+        size_t root = darwin_xpc_begin_container(&xw, DARWIN_XPC_DICTIONARY, 3u);
+        darwin_xpc_write_kv_u64(&xw, "serverversion", 277872640u);
+        darwin_xpc_write_kv_bool(&xw, "success", 1);
+        darwin_xpc_write_kv_i64(&xw, "session", 100024);
+        darwin_xpc_end_container(&xw, root, 3u);
+    } else if (cmd == 110) {
+        size_t root = darwin_xpc_begin_container(&xw, DARWIN_XPC_DICTIONARY, 1u);
+        darwin_xpc_write_kv_bool(&xw, "success", 1);
+        darwin_xpc_end_container(&xw, root, 1u);
+    } else if (cmd == 500 || cmd == 360 || cmd == 300 || cmd == 310 || cmd == 320 || cmd == 340) {
+        size_t root = darwin_xpc_begin_container(&xw, DARWIN_XPC_DICTIONARY, 2u);
+        darwin_xpc_write_kv_bool(&xw, "success", 1);
+        darwin_xpc_write_key(&xw, "result");
+        size_t res = darwin_xpc_begin_container(&xw, DARWIN_XPC_DICTIONARY, 14u);
+        darwin_xpc_write_key(&xw, "LSASN");
+        size_t lsasn = darwin_xpc_begin_container(&xw, DARWIN_XPC_DICTIONARY, 3u);
+        darwin_xpc_write_kv_u64(&xw, "com.apple.coreservices.asn.lo", 0x1000u + pid);
+        darwin_xpc_write_kv_u64(&xw, "com.apple.coreservices.asn.hi", 0u);
+        darwin_xpc_write_kv_uuid(&xw, "com.apple.coreservices.asn", kAsnUuid);
+        darwin_xpc_end_container(&xw, lsasn, 3u);
+        darwin_xpc_write_key(&xw, "LSParentASN");
+        size_t pasn = darwin_xpc_begin_container(&xw, DARWIN_XPC_DICTIONARY, 3u);
+        darwin_xpc_write_kv_u64(&xw, "com.apple.coreservices.asn.lo", 0x100u);
+        darwin_xpc_write_kv_u64(&xw, "com.apple.coreservices.asn.hi", 0u);
+        darwin_xpc_write_kv_uuid(&xw, "com.apple.coreservices.asn", kAsnUuid);
+        darwin_xpc_end_container(&xw, pasn, 3u);
+        darwin_xpc_write_kv_data(&xw, "LSAuditToken", audit, sizeof(audit));
+        darwin_xpc_write_kv_i64(&xw, "pid", (int64_t)pid);
+        darwin_xpc_write_kv_bool(&xw, "LSApplicationHasRegistered", 1);
+        darwin_xpc_write_kv_bool(&xw, "CanBecomeFrontmost", 1);
+        darwin_xpc_write_kv_str(&xw, "LSApplicationType", "Foreground");
+        darwin_xpc_write_kv_str(&xw, "ApplicationType", "Foreground");
+        darwin_xpc_write_kv_str(&xw, "CFBundleIdentifier", bundle_id);
+        darwin_xpc_write_kv_str(&xw, "CFBundleName", bundle_name);
+        darwin_xpc_write_kv_str(&xw, "LSDisplayName", bundle_name);
+        darwin_xpc_write_kv_str(&xw, "LSBundlePath", bundle_path);
+        darwin_xpc_write_kv_str(&xw, "CFBundleExecutablePath", exec_path);
+        darwin_xpc_write_kv_i64(&xw, "ChangeCount", 1);
+        darwin_xpc_end_container(&xw, res, 14u);
+        darwin_xpc_end_container(&xw, root, 2u);
+    } else {
+        size_t root = darwin_xpc_begin_container(&xw, DARWIN_XPC_DICTIONARY, 3u);
+        darwin_xpc_write_kv_bool(&xw, "success", 1);
+        darwin_xpc_write_kv_i64(&xw, "error", 0);
+        darwin_xpc_write_kv_u64(&xw, "asn", asn);
+        darwin_xpc_end_container(&xw, root, 3u);
+    }
+    return xw.overflow ? 0 : xw.pos;
+}
+
 size_t darwin_lsd_handle_xpc_ex(struct KernelTask *task, uint8_t variant,
                                 const void *xpc_in, size_t xpc_len,
                                 void *out_buf, size_t out_cap,
@@ -1242,6 +1371,8 @@ size_t darwin_lsd_handle_xpc_ex(struct KernelTask *task, uint8_t variant,
     const unsigned char *data = xpc_in;
     if (variant == DARWIN_LSD_QRES)
         return handle_qres_xpc(task, data, end, count, pos, out_buf, out_cap, trace_cb);
+    if (variant == DARWIN_LSD_LAUNCHSERVICESD)
+        return handle_launchservicesd_xpc(task, data, end, count, pos, out_buf, out_cap, trace_cb);
 
     char replysig[128] = {0};
     const unsigned char *root_bp = NULL;

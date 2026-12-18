@@ -1092,6 +1092,7 @@ int darwin_bootstrap_rpc(KernelTask *task, const DarwinHost *darwin,
         {"com.apple.trustd", ROUTE_BOTH, DARWIN_PORT_TRUSTD, 1u, NULL},
         {"com.apple.trustd.agent", ROUTE_BOTH, DARWIN_PORT_TRUSTD, 0u, NULL},
         {"com.apple.hiservices-xpcservice", ROUTE_XPC, DARWIN_PORT_XPC_STUB, 0u, NULL},
+        {"com.apple.coreservices.launchservicesd", ROUTE_BOTH | ROUTE_FALLBACK_NO_HOST_GFX, DARWIN_PORT_LSD, DARWIN_LSD_LAUNCHSERVICESD, NULL},
         {"com.apple.windowserver.active", ROUTE_MACH | ROUTE_FALLBACK_NO_HOST_GFX, 0, 0, darwin_windowserver_port},
         {"com.apple.CARenderServer", ROUTE_MACH | ROUTE_FALLBACK_NO_HOST_GFX, 0, 0, darwin_carenderserver_port},
     };
