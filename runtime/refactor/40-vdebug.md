@@ -56,9 +56,11 @@ AArch64 引擎是持着引擎锁停下的（`aarch64_shadow_gdb_stop_locked`）�
 
 **fork 的子进程放开会话。** 宿主 fork 出来的子进程（Linux、macOS 的 `x86_shadow_thread_alone`、`aarch64_shadow_forked`，Windows 在新宿主进程里的 `windows_run_fork`）调用 `gdb_rsp_fork_child()`：关掉自己那份监听和连接的描述符（`gdb_rsp_host_forget`，不发任何东西），清掉断点和单步状态，`gdb_rsp_enabled` 置 0；之后 `gdb_rsp_port()` 在这个进程里总是 0，所以它的 `execve` 也不会再开一个会话。调试器继续调试父进程，子进程照常运行，这就是 GDB 默认的 `follow-fork-mode parent`、`detach-on-fork on`。子进程从父进程带来的翻译可能仍在断点的地址处结束一个块；引擎在那里查会话的断点表（`gdb_rsp_has_breakpoint`），子进程的表是空的，所以照常继续。
 
+**`--debug gdb-follow-fork`：跟随子进程。** 带上这个开关时，fork 的子进程不放开会话，而是给自己另开一个会话：`gdb_rsp_fork_child()` 一样关掉从父进程带来的监听和连接描述符、清掉断点和单步，但保留 `gdb_rsp_enabled`，把 `g_rsp.process` 清成 NULL（子进程第一次停下时认自己作会话的进程），再在一个新端口上监听——端口由内核挑（`gdb_rsp_host_listen(0, …)` 绑 0 号端口，`getsockname` 读回真实端口并打印那行 `vdebug: listening on 127.0.0.1:PORT`）。fork 只复制调用线程，子进程此刻单线程，所以不取停止锁也能动 `g_rsp`。它返回非 0，宿主 fork 钩子据此把子进程引擎的 `gdb_entry_pending` 置 1（x86-64 的 `x86_shadow_thread_alone`），于是子进程在第一条指令前为新调试器停下，和父进程用 `--debug gdb=PORT` 时一样；子进程后续的 `execve` 会话照旧跟随（`gdb_rsp_port()` 仍是 0，不会再开第二个会话），断点由控制脚本连上后重设。一个控制脚本盯着 stderr 上每一行 `listening`，就能给每个客机进程各配一个 gdb——这正是要在每个 Wine 进程里改写 `KUSER_SHARED_DATA` 所需要的。aarch64 和 Windows 的子进程也会重新监听，但还没有强制那个入口停顿（只编译过）。
+
 ## 4. 已知的缺口
 
-第 4 节原来列的八个都已做完：GDB 接受 x86-64 的 target 描述；客机退出时发 `W`/`X`；停止回答带真实的 tid；宿主 fork 的子进程放开会话（上一版）；all-stop；完整的线程列表和按线程读写寄存器；单步属于线程；会话属于一个客机进程（这一版）。做法见第 2、3 节，用例见第 5 节。
+第 4 节原来列的八个都已做完：GDB 接受 x86-64 的 target 描述；客机退出时发 `W`/`X`；停止回答带真实的 tid；宿主 fork 的子进程放开会话（上一版）；all-stop；完整的线程列表和按线程读写寄存器；单步属于线程；会话属于一个客机进程（上一版）。做法见第 2、3 节，用例见第 5 节。这一版又加上 `--debug gdb-follow-fork`：fork 的子进程不放开会话，而是各自开一个会话、各占一个内核挑的端口，一个控制脚本据此给每个客机进程配一个 gdb。
 
 还没有的：
 
@@ -66,12 +68,12 @@ AArch64 引擎是持着引擎锁停下的（`aarch64_shadow_gdb_stop_locked`）�
 | --- | --- | --- |
 | 不能只让一个线程走 | `set scheduler-locking on`（或 `step`）时 GDB 发 `vCont;s:TID`，只要 TID 走、其余仍停着；这里其余线程也一起继续。冻结是整个进程的 | core 的冻结按线程放开（一个线程的 `parked` 之外再有"仍被调试器停着"），会话照 vCont 的动作逐个放开 |
 | non-stop 模式、`QNonStop` | 不支持，GDB 退回 all-stop | 要按线程停住和报告，先有上一行 |
-| 跟随子进程 | `follow-fork-mode child`、多进程扩展（`multiprocess+`、`vFile`）不支持：会话只属于第一个进程 | 会话按进程分开，一个连接服务多个进程 |
+| 一个连接服务多个进程 | `follow-fork-mode child` 已可用（`--debug gdb-follow-fork`），但每个客机进程各占一个端口、各要一个 gdb；多进程扩展（`multiprocess+`、`vFile`）不支持 | 在一个连接上按 `multiprocess+` 复用，把各子进程的端口并成一条会话 |
 | 停下时持锁的宿主 | `KERNEL_LOCKS_HOST` 的 worker（macOS、Windows ARM64）在 AArch64 引擎里停下时持着的引擎锁就是宿主锁，靠 `GdbRspEngineOps` 放开；macOS x86-64 worker 的停止点持什么锁没有核对过 | 在这些宿主上跑第 5 节的用例 |
 
 ## 5. 验证
 
-- **检查 L**：`tests/vdebug/run.sh` 用这次构建的 `vmia` 和 `VMIA_TEST_ROOTFS`。gdb 六例：从第一条指令单步（`rip` 前进），继续后客机输出与原生相同，gdb 报 `exited normally`；一个静态程序在断点处停下，`rax` 是断点前写进去的 `0x42`，再继续就以 `SIGSEGV` 停在出错的指令上；寄存器（`xmm0` 的低 64 位、`st0` 为 1、`fctrl` 为 `0x37f`，`set $rdi = 7` 之后程序以退出码 7 结束，gdb 报 `exited with code 07`）；fork（`sh -c '/bin/busybox false; echo forked-ok'`：子进程退出码 1，不能打断父进程的会话，gdb 看到父进程 `exited normally`）；threads（手写的两线程静态程序：一个线程在内存里计数，另一个等它数到 1000 后在断点处停下；`info threads` 列出两个线程，隔 0.3 秒读两次计数相同，说明计数的线程也停了，切到它读到它自己的 `rip`，`si` 单步的是它、停止报告给它、`rip` 前进一条指令，最后 gdb 写内存里的标志让程序退出）；window-fork（`--debug window=chunked`，一个程序 fork，父子都经过同一个断点：只有父进程停下，`rbx` 里 fork 的返回值不是 0，gdb 看到父进程 `exited normally`）。lldb 一例：单步和继续。没有上一版的修改时，退出的三例和 fork 一例失败；没有这一版的修改时，threads 失败（`info threads` 只有一个线程，`Unknown thread 2`），window-fork 让 gdb 自己断言失败退出（子进程的停止被报给它）（都检查过）。修的时候发现会话的引擎指针会被子进程的引擎覆盖，子进程结束后父进程再停下就用到已释放的引擎，宿主段错误：`gdb_rsp_set_engine` 只认会话的进程。两个调试器都没有、或没有 `VMIA_TEST_ROOTFS` 时，L 说明跳过了这部分，不算失败；只有一个时跑那一个的用例。
+- **检查 L**：`tests/vdebug/run.sh` 用这次构建的 `vmia` 和 `VMIA_TEST_ROOTFS`。gdb 七例：从第一条指令单步（`rip` 前进），继续后客机输出与原生相同，gdb 报 `exited normally`；一个静态程序在断点处停下，`rax` 是断点前写进去的 `0x42`，再继续就以 `SIGSEGV` 停在出错的指令上；寄存器（`xmm0` 的低 64 位、`st0` 为 1、`fctrl` 为 `0x37f`，`set $rdi = 7` 之后程序以退出码 7 结束，gdb 报 `exited with code 07`）；fork（`sh -c '/bin/busybox false; echo forked-ok'`：子进程退出码 1，不能打断父进程的会话，gdb 看到父进程 `exited normally`）；threads（手写的两线程静态程序：一个线程在内存里计数，另一个等它数到 1000 后在断点处停下；`info threads` 列出两个线程，隔 0.3 秒读两次计数相同，说明计数的线程也停了，切到它读到它自己的 `rip`，`si` 单步的是它、停止报告给它、`rip` 前进一条指令，最后 gdb 写内存里的标志让程序退出）；window-fork（`--debug window=chunked`，一个程序 fork，父子都经过同一个断点：只有父进程停下，`rbx` 里 fork 的返回值不是 0，gdb 看到父进程 `exited normally`）；follow-fork（`--debug gdb-follow-fork`，同一个 fork 程序但走真正的宿主 fork：父进程在断点处 `rbx` 是子进程的 pid、不为 0 且 `exited normally`，子进程在 stderr 上另报一个端口，第二个 gdb 连上去在同一个断点处读到 `rbx` 为 0、`exited with code 03`）。lldb 一例：单步和继续。没有上一版的修改时，退出的三例和 fork 一例失败；没有这一版的修改时，threads 失败（`info threads` 只有一个线程，`Unknown thread 2`），window-fork 让 gdb 自己断言失败退出（子进程的停止被报给它）（都检查过）。修的时候发现会话的引擎指针会被子进程的引擎覆盖，子进程结束后父进程再停下就用到已释放的引擎，宿主段错误：`gdb_rsp_set_engine` 只认会话的进程。两个调试器都没有、或没有 `VMIA_TEST_ROOTFS` 时，L 说明跳过了这部分，不算失败；只有一个时跑那一个的用例。
 - macOS：`tests/vdebug/test_vdebug_arm64.sh`、`test_vdebug_x86_64.sh` 驱动 macOS 的 `vmia run --debug gdb=PORT`，这里**没有跑过**；macOS 的 worker 和 `vmia` 只编译过（检查 B、G），iOS 的只编译过（检查 G）。
 - Windows：x64 和 ARM64 的退出包、x64 的 `windows_run_fork` 放开会话**只编译过**，没有在 wine 或 Windows 上用调试器跑过。
 - **检查 I** 在 Apple Silicon macOS 上运行 `tools/vtrace_darwin/test_vtrace_darwin.sh`。覆盖系统 `echo`、`ls`、`uname`、LLDB 单步和断点，以及并发的文件审计。传一个 Codex CLI 路径可以加跑 `codex --version` 对照。

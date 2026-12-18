@@ -6,6 +6,9 @@
 
 const DebugOptionInfo gdb_rsp_debug_options[] = {
     {"gdb", "PORT", "serve GDB/LLDB on 127.0.0.1:PORT; the guest waits for it before its first instruction"},
+    {"gdb-follow-fork", NULL,
+     "with gdb=PORT: a fork's child serves its own session on a fresh 127.0.0.1 port it prints,\n"
+     "    and waits for a debugger there before the child's first instruction"},
     {NULL, NULL, NULL},
 };
 

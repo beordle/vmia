@@ -66,6 +66,13 @@ static inline int gdb_rsp_active(void) {
 // Non-zero while some thread executes a single step (the debugger's `s`, or a step over a
 // breakpoint): what an engine translates may be for it (gdb_rsp_translate_params).
 int gdb_rsp_step_active(void);
+
+// Non-zero when the session needs the engine's slow, re-enter-every-block mode: a software
+// breakpoint is set, or a single step is armed. An attached but idle session (no breakpoint, not
+// stepping) returns 0, and the engine keeps its fast paths (block linking, the native fast return):
+// a fault still stops the guest through the host signal path, so a session that only waits for a
+// fault runs at full speed. The x86-64 engine gates its fast paths on this, not on gdb_rsp_active.
+int gdb_rsp_slow_needed(void);
 // Non-zero while `task` is the thread that steps (the session's step belongs to one thread; NULL
 // is the only thread of an engine without tasks).
 int gdb_rsp_stepping(const struct KernelTask *task);
@@ -107,12 +114,15 @@ void gdb_rsp_stop_context(void *ctx, uint64_t *pc, int signal_num, int is_swbrea
 // process ends.
 void gdb_rsp_on_exit(const struct KernelProcess *process, int status);
 
-// In the child of a fork, before it runs guest code: the session is the parent's, as a debugger
-// that does not follow forks sees it. Lets go of the copies of the parent's socket, and from then
-// on gdb_rsp_port() is 0 in this process, its execve's engines too. The engine's host-fork hook
-// calls it (x86_shadow_thread_alone), and a worker that starts a fork child in a host process of
-// its own (Windows).
-void gdb_rsp_fork_child(void);
+// In the child of a fork, before it runs guest code: by default the session is the parent's, as a
+// debugger that does not follow forks sees it. Lets go of the copies of the parent's socket, and
+// from then on gdb_rsp_port() is 0 in this process, its execve's engines too. With --debug
+// gdb-follow-fork the child instead serves a session of its own on a fresh 127.0.0.1 port, which it
+// prints, and returns non-zero so the caller arms the child's entry stop (the x86-64 engine does;
+// aarch64 and Windows re-serve but do not force that stop yet). Returns 0 when it detached. The
+// engine's host-fork hook calls it (x86_shadow_thread_alone), and a worker that starts a fork child
+// in a host process of its own (Windows).
+int gdb_rsp_fork_child(void);
 
 // Async-signal-safe: records a fatal guest signal so the safe-point trampoline stops in RSP.
 void gdb_rsp_arm_fault(int linux_sig);

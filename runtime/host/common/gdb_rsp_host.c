@@ -31,6 +31,7 @@ typedef int RspSocket;
 static RspSocket g_listen_fd = RSP_INVALID;
 static RspSocket g_client_fd = RSP_INVALID;
 
+#include <errno.h>
 int gdb_rsp_host_listen(int port, int diagnostic_fd) {
 #ifdef _WIN32
     (void)diagnostic_fd;
@@ -45,19 +46,36 @@ int gdb_rsp_host_listen(int port, int diagnostic_fd) {
     addr.sin_family = AF_INET;
     addr.sin_port = htons((uint16_t)port);
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(fd, 1) != 0) {
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+#ifdef _WIN32
+        int in_use = (WSAGetLastError() == WSAEADDRINUSE);
+#else
+        int in_use = (errno == EADDRINUSE);
+#endif
+        rsp_close(fd);
+        return in_use ? 1 : -1;
+    }
+    if (listen(fd, 1) != 0) {
         rsp_close(fd);
         return -1;
     }
     g_listen_fd = fd;
     g_client_fd = RSP_INVALID;
+    int announced = port;
+#ifndef _WIN32
+    if (port == 0) {
+        struct sockaddr_in bound = {0};
+        socklen_t blen = sizeof(bound);
+        if (getsockname(fd, (struct sockaddr *)&bound, &blen) == 0) announced = ntohs(bound.sin_port);
+    }
+#endif
 #ifdef _WIN32
     fprintf(stderr, "vdebug: listening on 127.0.0.1:%d (attach with: lldb -o \"gdb-remote 127.0.0.1:%d\")\n",
-            port, port);
+            announced, announced);
 #else
     dprintf(diagnostic_fd >= 0 ? diagnostic_fd : 2,
             "vdebug: listening on 127.0.0.1:%d (attach with: lldb -o \"gdb-remote 127.0.0.1:%d\")\n",
-            port, port);
+            announced, announced);
 #endif
     return 0;
 }
