@@ -303,8 +303,8 @@ static void release_frame_slot_locked(VmiaFrameSlot *slot) {
 - (BOOL)isFlipped { return YES; }
 - (BOOL)acceptsFirstResponder { return YES; }
 - (BOOL)acceptsFirstMouse:(NSEvent *)event {
-    VmiaWindow *win = (VmiaWindow *)self.window;
-    return (win && win->_isPopup) || [super acceptsFirstMouse:event];
+    (void)event;
+    return YES;
 }
 
 - (void)updateTrackingAreas {

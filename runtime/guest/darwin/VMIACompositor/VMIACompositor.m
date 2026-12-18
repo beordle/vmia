@@ -33,6 +33,9 @@ typedef struct {
     uint32_t bpr;
     uint64_t last_hash;
     int rendered_frames;
+    id<MTLTexture> mtl_tex;
+    CARenderer *ca_renderer;
+    CALayer *ca_wrapper;
 } VmiaCompWindow;
 
 static VmiaCompWindow g_windows[VMIA_COMP_MAX_WINDOWS];
@@ -40,24 +43,27 @@ static BOOL g_started = NO;
 static BOOL g_in_tick = NO;
 static BOOL g_use_gpu = NO;
 static id<MTLDevice> g_mtl_device = nil;
+static id<MTLCommandQueue> g_mtl_queue = nil;
 static NSTimer *g_ns_timer = nil;
 static IMP g_orig_orderWindow = NULL;
+static IMP g_orig_sendEvent = NULL;
 static BOOL g_did_activate = NO;
+static BOOL g_app_focused = YES;
 
 static BOOL vmia_isActive(id self, SEL _cmd) {
     (void)self;
     (void)_cmd;
-    return YES;
+    return g_app_focused;
 }
 
 static BOOL vmia_isKeyWindow(NSWindow *self, SEL _cmd) {
     (void)_cmd;
-    return self.isVisible;
+    return g_app_focused && self.isVisible;
 }
 
 static BOOL vmia_isMainWindow(NSWindow *self, SEL _cmd) {
     (void)_cmd;
-    return self.isVisible;
+    return g_app_focused && self.isVisible;
 }
 
 static void vmia_compositor_tick(void);
@@ -100,8 +106,16 @@ static VmiaCompWindow *find_or_alloc_slot(NSInteger win_num) {
     }
     for (int i = 0; i < VMIA_COMP_MAX_WINDOWS; ++i) {
         if (!g_windows[i].surface) {
-            memset(&g_windows[i], 0, sizeof(g_windows[i]));
             g_windows[i].window_number = win_num;
+            g_windows[i].surface = NULL;
+            g_windows[i].width = 0;
+            g_windows[i].height = 0;
+            g_windows[i].bpr = 0;
+            g_windows[i].last_hash = 0;
+            g_windows[i].rendered_frames = 0;
+            g_windows[i].mtl_tex = nil;
+            g_windows[i].ca_renderer = nil;
+            g_windows[i].ca_wrapper = nil;
             return &g_windows[i];
         }
     }
@@ -110,6 +124,9 @@ static VmiaCompWindow *find_or_alloc_slot(NSInteger win_num) {
 
 static BOOL ensure_surface(VmiaCompWindow *slot, uint32_t w, uint32_t h) {
     if (slot->surface && slot->width == w && slot->height == h) return YES;
+    slot->ca_renderer = nil;
+    slot->ca_wrapper = nil;
+    slot->mtl_tex = nil;
     if (slot->surface) {
         CFRelease(slot->surface);
         slot->surface = NULL;
@@ -140,32 +157,92 @@ static BOOL ensure_surface(VmiaCompWindow *slot, uint32_t w, uint32_t h) {
     return YES;
 }
 
-static BOOL render_window_gpu(CALayer *rootLayer, VmiaCompWindow *slot, uint32_t pw, uint32_t ph) {
-    if (!g_use_gpu || !g_mtl_device || !rootLayer) return NO;
-    Class caRendererCls = NSClassFromString(@"CARenderer");
-    if (!caRendererCls || ![caRendererCls respondsToSelector:@selector(rendererWithMTLTexture:options:)])
+static BOOL render_window_gpu(CALayer *rootLayer, VmiaCompWindow *slot,
+                              CGFloat lw, CGFloat lh, uint32_t pw, uint32_t ph) {
+    if (!g_use_gpu || !g_mtl_device || !g_mtl_queue || !rootLayer) return NO;
+    @try {
+        if (!slot->ca_renderer || !slot->mtl_tex) {
+            Class caRendererCls = NSClassFromString(@"CARenderer");
+            if (!caRendererCls || ![caRendererCls respondsToSelector:@selector(rendererWithMTLTexture:options:)])
+                return NO;
+            MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                          width:pw
+                                                                                         height:ph
+                                                                                      mipmapped:NO];
+            td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+            td.storageMode = MTLStorageModeShared;
+            id<MTLTexture> tex = [g_mtl_device newTextureWithDescriptor:td iosurface:slot->surface plane:0];
+            if (!tex) {
+                if (g_log) fprintf(stderr, "[VMIACompositor] GPU newTextureWithDescriptor:iosurface failed\n");
+                return NO;
+            }
+            CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+            NSMutableDictionary *opts = [NSMutableDictionary dictionary];
+            if (cs) {
+                opts[kCARendererColorSpace] = (__bridge id)cs;
+                CGColorSpaceRelease(cs);
+            }
+            opts[kCARendererMetalCommandQueue] = g_mtl_queue;
+            CARenderer *renderer = [caRendererCls rendererWithMTLTexture:tex options:opts];
+            if (!renderer) {
+                if (g_log) fprintf(stderr, "[VMIACompositor] GPU rendererWithMTLTexture failed\n");
+                return NO;
+            }
+            slot->mtl_tex = tex;
+            slot->ca_renderer = renderer;
+            if (g_log) fprintf(stderr, "[VMIACompositor] GPU CARenderer created dev=%s %ux%u (%.0fx%.0f)\n",
+                               g_mtl_device.name.UTF8String ?: "?", pw, ph, lw, lh);
+        }
+        CARenderer *renderer = slot->ca_renderer;
+        CGFloat scale = (lw > 0.0) ? ((CGFloat)pw / lw) : 2.0;
+        if (!slot->ca_wrapper) {
+            CALayer *wrap = [CALayer layer];
+            wrap.backgroundColor = NULL;
+            wrap.masksToBounds = YES;
+            slot->ca_wrapper = wrap;
+        }
+        CALayer *wrap = slot->ca_wrapper;
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        wrap.contentsScale = scale;
+        wrap.bounds = CGRectMake(0, 0, lw, lh);
+        wrap.position = CGPointMake((CGFloat)pw * 0.5, (CGFloat)ph * 0.5);
+        wrap.transform = CATransform3DMakeScale(scale, -scale, 1.0);
+        wrap.cornerRadius = (lw >= 160.0 && lh >= 160.0) ? 26.0 : 12.0;
+        if (rootLayer.superlayer != wrap) {
+            [wrap addSublayer:rootLayer];
+        }
+        [CATransaction commit];
+        renderer.bounds = CGRectMake(0, 0, (CGFloat)pw, (CGFloat)ph);
+        if (renderer.layer != wrap) {
+            renderer.layer = wrap;
+        }
+        [CATransaction flush];
+        CFTimeInterval now = CACurrentMediaTime();
+        [renderer beginFrameAtTime:now timeStamp:NULL];
+        [renderer addUpdateRect:renderer.bounds];
+        [renderer render];
+        [renderer endFrame];
+        id<MTLCommandBuffer> syncCb = [g_mtl_queue commandBuffer];
+        [syncCb commit];
+        [syncCb waitUntilCompleted];
+        if (IOSurfaceLock(slot->surface, 0, NULL) == kIOReturnSuccess) {
+            if (g_log && slot->rendered_frames < 3) {
+                const uint32_t *px = (const uint32_t *)IOSurfaceGetBaseAddress(slot->surface);
+                uint32_t bpr = (uint32_t)IOSurfaceGetBytesPerRow(slot->surface);
+                uint32_t mid = px ? px[(ph / 2) * (bpr / 4) + (pw / 2)] : 0;
+                uint32_t c00 = px ? px[0] : 0;
+                fprintf(stderr, "[VMIACompositor] GPU frame=%d mid=0x%08x c00=0x%08x\n",
+                        slot->rendered_frames, mid, c00);
+            }
+            ++slot->rendered_frames;
+            IOSurfaceUnlock(slot->surface, 0, NULL);
+        }
+        return YES;
+    } @catch (NSException *ex) {
+        if (g_log) fprintf(stderr, "[VMIACompositor] GPU exception: %s\n", ex.reason.UTF8String ?: "?");
         return NO;
-    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-                                                                                  width:pw
-                                                                                 height:ph
-                                                                              mipmapped:NO];
-    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-    id<MTLTexture> tex = [g_mtl_device newTextureWithDescriptor:td iosurface:slot->surface plane:0];
-    if (!tex) return NO;
-    CARenderer *renderer = [caRendererCls rendererWithMTLTexture:tex options:nil];
-    if (!renderer) return NO;
-    renderer.bounds = CGRectMake(0, 0, pw, ph);
-    renderer.layer = rootLayer;
-    CFTimeInterval now = CACurrentMediaTime();
-    [renderer beginFrameAtTime:now timeStamp:NULL];
-    [renderer addUpdateRect:renderer.bounds];
-    [renderer render];
-    [renderer endFrame];
-    // Bump IOSurface seed so VMIA's virtual WindowServer presents the GPU-composited frame.
-    if (IOSurfaceLock(slot->surface, 0, NULL) == kIOReturnSuccess) {
-        IOSurfaceUnlock(slot->surface, 0, NULL);
     }
-    return YES;
 }
 
 static void draw_tinted_image(CGContextRef cg, CGRect rect, id contents) {
@@ -578,7 +655,7 @@ static void vmia_compositor_tick(void) {
             if (ph > 2160) ph = 2160;
             VmiaCompWindow *slot = find_or_alloc_slot(win.windowNumber);
             if (!ensure_surface(slot, pw, ph)) continue;
-            if (!render_window_gpu(rootView.layer, slot, pw, ph)) {
+            if (!render_window_gpu(rootView.layer, slot, b.size.width, b.size.height, pw, ph)) {
                 render_window_cpu(win, rootView, slot, b.size.width, b.size.height, pw, ph);
             }
         }
@@ -588,12 +665,56 @@ static void vmia_compositor_tick(void) {
     }
 }
 
+static void vmia_swizzled_sendEvent(NSApplication *self, SEL _cmd, NSEvent *event) {
+    if (event) {
+        if (event.type == NSEventTypeApplicationDefined &&
+            (event.subtype == 0x5646 || event.locationInWindow.x == -1000.0)) {
+            BOOL focused = (event.subtype == 0x5646) ? (event.data1 != 0) : (event.locationInWindow.y != 0.0);
+            if (g_log) fprintf(stderr, "[VMIACompositor] focus event -> %d\n", (int)focused);
+            if (g_app_focused != focused) {
+                g_app_focused = focused;
+                NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+                [nc postNotificationName:(focused ? NSApplicationDidBecomeActiveNotification
+                                                  : NSApplicationDidResignActiveNotification)
+                                  object:self];
+                for (NSWindow *w in [self windows]) {
+                    if (!w || !w.isVisible) continue;
+                    [nc postNotificationName:(focused ? NSWindowDidBecomeKeyNotification
+                                                      : NSWindowDidResignKeyNotification)
+                                      object:w];
+                    [nc postNotificationName:(focused ? NSWindowDidBecomeMainNotification
+                                                      : NSWindowDidResignMainNotification)
+                                      object:w];
+                }
+                vmia_compositor_tick();
+            }
+            return;
+        }
+        if (g_log && (event.type == NSEventTypeLeftMouseDown || event.type == NSEventTypeLeftMouseUp ||
+                      event.type == NSEventTypeKeyDown)) {
+            NSPoint loc = event.locationInWindow;
+            fprintf(stderr, "[VMIACompositor] sendEvent type=%ld winNum=%ld loc=(%.1f,%.1f)\n",
+                    (long)event.type, (long)event.windowNumber, loc.x, loc.y);
+        }
+    }
+    ((void (*)(id, SEL, NSEvent *))g_orig_sendEvent)(self, _cmd, event);
+}
+
 static void vmia_compositor_start_timer(void) {
     if (g_started) return;
     g_started = YES;
+    g_mtl_device = MTLCreateSystemDefaultDevice();
+    if (g_mtl_device) {
+        g_mtl_queue = [g_mtl_device newCommandQueue];
+        g_use_gpu = (g_mtl_queue != nil);
+    }
     Method m = class_getInstanceMethod([NSWindow class], @selector(orderWindow:relativeTo:));
     if (m) {
         g_orig_orderWindow = method_setImplementation(m, (IMP)vmia_swizzled_orderWindow);
+    }
+    Method mSend = class_getInstanceMethod([NSApplication class], @selector(sendEvent:));
+    if (mSend) {
+        g_orig_sendEvent = method_setImplementation(mSend, (IMP)vmia_swizzled_sendEvent);
     }
     Method mAct = class_getInstanceMethod([NSApplication class], @selector(isActive));
     if (mAct) method_setImplementation(mAct, (IMP)vmia_isActive);

@@ -271,6 +271,7 @@ size_t darwin_windowserver_encode_sls_event(const DarwinVirtualEvent *ev, uint32
     case DARWIN_VEV_KEY_UP: sls_type = 11; break;   // kCGEventKeyUp
     case DARWIN_VEV_WINDOW_CLOSE: sls_type = 10; break; // Cmd+W keyDown
     case DARWIN_VEV_WINDOW_RESIZE: sls_type = 15; break; // NSEventTypeApplicationDefined (resize)
+    case DARWIN_VEV_FOCUS: sls_type = 15; break;         // NSEventTypeApplicationDefined (focus)
     case DARWIN_VEV_TEXT_INPUT: sls_type = 10; break; // kCGEventKeyDown with Unicode char (IME)
     default: return 0;
     }
@@ -297,8 +298,10 @@ size_t darwin_windowserver_encode_sls_event(const DarwinVirtualEvent *ev, uint32
     }
     double ox = (win && win->w > 0.0 && win->h > 0.0) ? win->x : ws_win_x;
     double oy = (win && win->w > 0.0 && win->h > 0.0) ? win->y : ws_win_y;
-    double sx = (ev->kind == DARWIN_VEV_WINDOW_RESIZE) ? ev->x : (ev->x + ox);
-    double sy = (ev->kind == DARWIN_VEV_WINDOW_RESIZE) ? ev->y : (ev->y + oy);
+    double wx = (ev->kind == DARWIN_VEV_FOCUS) ? -1000.0 : ev->x;
+    double wy = (ev->kind == DARWIN_VEV_FOCUS) ? (ev->focused ? 1.0 : 0.0) : ev->y;
+    double sx = (ev->kind == DARWIN_VEV_WINDOW_RESIZE || ev->kind == DARWIN_VEV_FOCUS) ? wx : (ev->x + ox);
+    double sy = (ev->kind == DARWIN_VEV_WINDOW_RESIZE || ev->kind == DARWIN_VEV_FOCUS) ? wy : (ev->y + oy);
 
     // Modern SkyLight event wire format (_SLEventRecordCreateWithBytesModern):
     // 4-byte big-endian version (2) followed by big-endian TLV fields.
@@ -306,8 +309,8 @@ size_t darwin_windowserver_encode_sls_event(const DarwinVirtualEvent *ev, uint32
     put_be32(out + off, 2u);
     off += 4;
     off = tlv_i32(out, off, 0x37, sls_type);            // event type
-    off = tlv_pt(out, off, 0x38, (float)sx, (float)sy); // screen location (top-left) or resize size
-    off = tlv_pt(out, off, 0x39, (float)ev->x, (float)ev->y); // window location or resize size
+    off = tlv_pt(out, off, 0x38, (float)sx, (float)sy); // screen location (top-left) or resize/focus payload
+    off = tlv_pt(out, off, 0x39, (float)wx, (float)wy); // window location or resize/focus payload
     off = tlv_i64(out, off, 0x3a, time_ns);             // timestamp
     off = tlv_i32(out, off, 0x3b, flags);               // CGEventFlags
     off = tlv_i32(out, off, 0x33, wid);                 // window_id
@@ -1100,10 +1103,10 @@ void darwin_windowserver_poll_events(KernelTask *task, const DarwinHost *darwin)
     DarwinMachPacket *pkt = calloc(1, sizeof(DarwinMachPacket));
     if (!pkt) return;
     pkt->header = (DarwinMachHeader){
-        .bits = MACH_PORT_SEND_DISP,
+        .bits = MACH_PORT_SEND_DISP << 8,
         .size = sizeof(DarwinMachHeader),
-        .remote_port = ws_event_port,
-        .local_port = 0,
+        .remote_port = 0,
+        .local_port = ep->name,
         .voucher = 0,
         .id = 0x7100,
     };

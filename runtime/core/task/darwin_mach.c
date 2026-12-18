@@ -1954,15 +1954,15 @@ int kernel_darwin_needs_mach_poll(KernelProcess *process) {
 void kernel_darwin_poll_mach(KernelTask *task, const DarwinHost *darwin) {
     DarwinAbiState *state = &task->process->darwin;
     darwin_process_remote_maps(task, darwin);
+    if (state->hid_queues[0].queue_addr || state->hid_queues[1].queue_addr)
+        darwin_hid_poll(task, darwin);
+    darwin_windowserver_poll_events(task, darwin);
     if (!state->channels) return;
     if (state->polling_mach) {
         state->poll_mach_again = 1;
         state->mach_refill = 1;
         return;
     }
-    if (state->hid_queues[0].queue_addr || state->hid_queues[1].queue_addr)
-        darwin_hid_poll(task, darwin);
-    darwin_windowserver_poll_events(task, darwin);
     uint64_t pseq = kernel_channels_pid_activity_seq(state->channels, task->process->pid) + 1;
     uint64_t nseq = state->notify_watch_count ? (kernel_channels_notify_seq(state->channels) + 1) : 0;
     if (!state->mach_poll_dirty && !state->mach_refill && pseq == state->last_mach_poll_seq && nseq == state->last_mach_notify_seq) return;
