@@ -136,6 +136,10 @@ ssize_t linux_broker_fd_locks(int fd, char *out, size_t cap);
 int linux_broker_futimens(int fd, const struct timespec times[2]);
 // The owner calls of host/posix/host_file.h (HostOwnerBroker), made by the broker for a caged worker.
 ssize_t linux_broker_owner(int dir, const char *name, int nofollow, HostOwnerOp op, void *value, size_t size);
+// A guest's extended attribute calls of host/posix/host_file.h (HostXattrBroker), made by the broker
+// for a caged worker (BIO_XATTR).
+ssize_t linux_broker_xattr(int dir, const char *name, int nofollow, KernelXattrOperation op, const char *attribute,
+                           void *value, size_t size, unsigned flags);
 void linux_broker_add_mount(const char *host_path, int read_only);
 void linux_broker_set_caged(int caged);
 int linux_broker_is_caged(void);
