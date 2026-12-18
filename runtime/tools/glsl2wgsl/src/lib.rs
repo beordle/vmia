@@ -4084,6 +4084,144 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
             }
         }
     }
+    // SPIR-V integer ops (OpIAdd, OpPhi, FindILsb/FindUMsb, OpIAddCarry, OpUMulExtended) are
+    // sign-agnostic, so Naga SPV-in can produce Statement::Store where pointer points to i32
+    // while value has type u32 (or vice versa). Bitcast value to match pointer's scalar kind.
+    {
+        fn resolve_pointee_scalar(
+            ty: &TypeInner,
+            types: &naga::UniqueArena<naga::Type>,
+        ) -> Option<(Option<naga::VectorSize>, naga::Scalar)> {
+            match *ty {
+                TypeInner::Pointer { base, .. } => match types[base].inner {
+                    TypeInner::Scalar(s) => Some((None, s)),
+                    TypeInner::Vector { size, scalar } => Some((Some(size), scalar)),
+                    _ => None,
+                },
+                TypeInner::ValuePointer { size, scalar, .. } => Some((size, scalar)),
+                _ => None,
+            }
+        }
+        fn resolve_val_scalar(ty: &TypeInner) -> Option<(Option<naga::VectorSize>, naga::Scalar)> {
+            match *ty {
+                TypeInner::Scalar(s) => Some((None, s)),
+                TypeInner::Vector { size, scalar } => Some((Some(size), scalar)),
+                _ => None,
+            }
+        }
+        fn fix_block_stores(
+            block: &mut naga::Block,
+            exprs: &mut naga::Arena<naga::Expression>,
+            typifier: &naga::front::Typifier,
+            types: &naga::UniqueArena<naga::Type>,
+        ) {
+            let old = std::mem::take(block);
+            for (stmt, span) in old.span_into_iter() {
+                match stmt {
+                    naga::Statement::Store { pointer, value } => {
+                        let ptr_ty = typifier.get(pointer, types);
+                        let val_ty = typifier.get(value, types);
+                        if let (Some((psz, ps)), Some((vsz, vs))) =
+                            (resolve_pointee_scalar(ptr_ty, types), resolve_val_scalar(val_ty))
+                        {
+                            if psz == vsz
+                                && ps.width == vs.width
+                                && ps.kind != vs.kind
+                                && matches!(ps.kind, naga::ScalarKind::Sint | naga::ScalarKind::Uint)
+                                && matches!(vs.kind, naga::ScalarKind::Sint | naga::ScalarKind::Uint)
+                            {
+                                let cast_h = exprs.append(
+                                    naga::Expression::As {
+                                        expr: value,
+                                        kind: ps.kind,
+                                        convert: None,
+                                    },
+                                    span,
+                                );
+                                block.push(
+                                    naga::Statement::Emit(naga::Range::new_from_bounds(cast_h, cast_h)),
+                                    span,
+                                );
+                                block.push(
+                                    naga::Statement::Store { pointer, value: cast_h },
+                                    span,
+                                );
+                                continue;
+                            }
+                        }
+                        block.push(naga::Statement::Store { pointer, value }, span);
+                    }
+                    naga::Statement::Block(mut b) => {
+                        fix_block_stores(&mut b, exprs, typifier, types);
+                        block.push(naga::Statement::Block(b), span);
+                    }
+                    naga::Statement::If { condition, mut accept, mut reject } => {
+                        fix_block_stores(&mut accept, exprs, typifier, types);
+                        fix_block_stores(&mut reject, exprs, typifier, types);
+                        block.push(naga::Statement::If { condition, accept, reject }, span);
+                    }
+                    naga::Statement::Loop { mut body, mut continuing, break_if } => {
+                        fix_block_stores(&mut body, exprs, typifier, types);
+                        fix_block_stores(&mut continuing, exprs, typifier, types);
+                        block.push(naga::Statement::Loop { body, continuing, break_if }, span);
+                    }
+                    naga::Statement::Switch { selector, mut cases } => {
+                        for c in cases.iter_mut() {
+                            fix_block_stores(&mut c.body, exprs, typifier, types);
+                        }
+                        block.push(naga::Statement::Switch { selector, cases }, span);
+                    }
+                    other => block.push(other, span),
+                }
+            }
+        }
+        let f_handles: Vec<_> = module.functions.iter().map(|(h, _)| h).collect();
+        for fh in f_handles {
+            let mut typifier = naga::front::Typifier::new();
+            let ctx = naga::proc::ResolveContext::with_locals(
+                &module,
+                &module.functions[fh].local_variables,
+                &module.functions[fh].arguments,
+            );
+            let mut ok = true;
+            for (eh, _) in module.functions[fh].expressions.iter() {
+                if typifier.grow(eh, &module.functions[fh].expressions, &ctx).is_err() {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                let mut body = std::mem::take(&mut module.functions[fh].body);
+                let mut exprs = std::mem::take(&mut module.functions[fh].expressions);
+                fix_block_stores(&mut body, &mut exprs, &typifier, &module.types);
+                module.functions[fh].body = body;
+                module.functions[fh].expressions = exprs;
+            }
+        }
+        let n_eps = module.entry_points.len();
+        for ei in 0..n_eps {
+            let mut typifier = naga::front::Typifier::new();
+            let ctx = naga::proc::ResolveContext::with_locals(
+                &module,
+                &module.entry_points[ei].function.local_variables,
+                &module.entry_points[ei].function.arguments,
+            );
+            let mut ok = true;
+            for (eh, _) in module.entry_points[ei].function.expressions.iter() {
+                if typifier.grow(eh, &module.entry_points[ei].function.expressions, &ctx).is_err() {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                let mut body = std::mem::take(&mut module.entry_points[ei].function.body);
+                let mut exprs = std::mem::take(&mut module.entry_points[ei].function.expressions);
+                fix_block_stores(&mut body, &mut exprs, &typifier, &module.types);
+                module.entry_points[ei].function.body = body;
+                module.entry_points[ei].function.expressions = exprs;
+            }
+        }
+    }
     let mut validator = Validator::new(ValidationFlags::all(), Capabilities::all());
     let info = match validator.validate(&module) {
         Ok(i) => i,
