@@ -300,43 +300,40 @@ static const HostMem *current_mem(KernelTask **task_out) {
 }
 
 static int portable_reserve_guard_at(const GuestMemory *memory, uint64_t address, uint64_t size) {
-    (void)memory;
+    if (!memory || memory->window) return 46 /* DARWIN_KERN_NOT_SUPPORTED */;
+    if (memory->fixed_backing && address < memory->fixed_end) {
+        if (address < memory->fixed_start || size > memory->fixed_end - address)
+            return 3 /* DARWIN_KERN_NO_SPACE */;
+        return 0;
+    }
     KernelTask *task = NULL;
     const HostMem *mem = current_mem(&task);
-    if (!mem || !mem->map) return -LINUX_ENOSYS;
+    if (!mem || !mem->map) return 46 /* DARWIN_KERN_NOT_SUPPORTED */;
     uint64_t args[6] = {
         address, size, 0,
         PORTABLE_MAP_PRIVATE | PORTABLE_MAP_ANONYMOUS | PORTABLE_MAP_FIXED_NOREPLACE,
         (uint64_t)-1, 0,
     };
     int64_t res = mem->map(task, args);
-    return res < 0 ? (int)res : 0;
+    return res < 0 ? 3 /* DARWIN_KERN_NO_SPACE */ : 0;
 }
 
 static void portable_release_guard_at(const GuestMemory *memory, uint64_t address, uint64_t size) {
-    (void)memory;
+    if (memory && memory->fixed_backing && address >= memory->fixed_start && address < memory->fixed_end)
+        return;
     KernelTask *task = NULL;
     const HostMem *mem = current_mem(&task);
     if (mem && mem->unmap) (void)mem->unmap(task, address, size);
 }
 
 static int portable_remap_copy(const GuestMemory *memory, uint64_t target, uint64_t source, uint64_t size) {
-    KernelTask *task = NULL;
-    const HostMem *mem = current_mem(&task);
-    if (!mem || !mem->map || !size) return -LINUX_EINVAL;
-    uint64_t args[6] = {
-        target, size, PORTABLE_PROT_READ | PORTABLE_PROT_WRITE,
-        PORTABLE_MAP_PRIVATE | PORTABLE_MAP_ANONYMOUS | PORTABLE_MAP_FIXED,
-        (uint64_t)-1, 0,
-    };
-    int64_t mapped = mem->map(task, args);
-    if (mapped < 0) return (int)mapped;
+    if (!memory || !size) return 4 /* DARWIN_KERN_INVALID_ARGUMENT */;
     unsigned char buf[16384];
     for (uint64_t off = 0; off < size;) {
         size_t chunk = (size - off) < sizeof(buf) ? (size_t)(size - off) : sizeof(buf);
         if (guest_copy_in(memory, source + off, buf, chunk) ||
             guest_copy_out(memory, target + off, buf, chunk))
-            return -LINUX_EFAULT;
+            return 1 /* DARWIN_KERN_INVALID_ADDRESS */;
         off += chunk;
     }
     return 0;
