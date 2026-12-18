@@ -642,6 +642,16 @@ static void vmia_compositor_tick(void) {
             // Skip hidden/offscreen helper windows and transient popup/menu windows;
             // render only visible normal-level application windows.
             if (!win.isVisible || win.level != NSNormalWindowLevel) continue;
+            // Align the guest NSWindow's top-left corner with virtual screen (0, 0) so
+            // SkyLight window-local pointer coordinates match NSEvent.locationInWindow,
+            // [NSEvent mouseLocation], and SwiftUI/NSGestureRecognizer hit-testing natively.
+            NSScreen *scr = win.screen ?: [NSScreen mainScreen];
+            CGFloat screenH = (scr && scr.frame.size.height > 0.0) ? scr.frame.size.height : 900.0;
+            NSPoint wantOrigin = NSMakePoint(0.0, screenH - frame.size.height);
+            if (fabs(frame.origin.x - wantOrigin.x) > 0.5 || fabs(frame.origin.y - wantOrigin.y) > 0.5) {
+                [win setFrameOrigin:wantOrigin];
+                frame = win.frame;
+            }
             NSView *rootView = win.contentView.superview ?: win.contentView;
             NSRect b = rootView.bounds;
             if (b.size.width < 32.0 || b.size.height < 32.0) {
