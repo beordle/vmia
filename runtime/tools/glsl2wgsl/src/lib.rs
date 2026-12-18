@@ -1379,8 +1379,8 @@ fn lower_image_query_lod(spv_bytes: &[u8]) -> Option<Vec<u8>> {
 /// Extract non-zero SPIR-V `OpDecorate %var Component <c>` (decoration 31) on Vertex Shader
 /// `Input` variables (storage class 1) keyed by their `Location` (decoration 30). Naga ignores
 /// `Component` on VS inputs, causing scalar/subvector attributes at Component > 0 to read `.x`.
-fn extract_vs_input_components(spv_bytes: &[u8]) -> HashMap<u32, u32> {
-    let mut out = HashMap::new();
+fn extract_vs_input_components(spv_bytes: &[u8]) -> HashMap<u32, Vec<u32>> {
+    let mut out: HashMap<u32, Vec<u32>> = HashMap::new();
     if spv_bytes.len() < 20 || (spv_bytes.len() & 3) != 0 {
         return out;
     }
@@ -1409,7 +1409,7 @@ fn extract_vs_input_components(spv_bytes: &[u8]) -> HashMap<u32, u32> {
             let dec = words[pc + 2];
             if dec == 30 {
                 locs.insert(id, words[pc + 3]);
-            } else if dec == 31 && words[pc + 3] > 0 && words[pc + 3] <= 3 {
+            } else if dec == 31 && words[pc + 3] <= 3 {
                 comps.insert(id, words[pc + 3]);
             }
         } else if op == 59 && wc >= 4 && words[pc + 3] == 1 {
@@ -1417,19 +1417,21 @@ fn extract_vs_input_components(spv_bytes: &[u8]) -> HashMap<u32, u32> {
         }
         pc += wc;
     }
-    if !is_vertex || comps.is_empty() {
+    if !is_vertex {
         return out;
     }
     for id in input_vars {
-        if let (Some(&loc), Some(&comp)) = (locs.get(&id), comps.get(&id)) {
-            out.insert(loc, comp);
+        if let Some(&loc) = locs.get(&id) {
+            let comp = comps.get(&id).copied().unwrap_or(0);
+            out.entry(loc).or_default().push(comp);
         }
     }
+    out.retain(|_, v| v.len() > 1 || v.iter().any(|&c| c > 0));
     out
 }
 
-fn apply_vs_input_components(wgsl: &str, comps: &HashMap<u32, u32>) -> String {
-    if comps.is_empty() {
+fn apply_vs_input_components(wgsl: &str, remaps: &HashMap<u32, (u32, u32)>) -> String {
+    if remaps.is_empty() {
         return wgsl.to_string();
     }
     let Some(v_idx) = wgsl.find("@vertex") else { return wgsl.to_string(); };
@@ -1454,14 +1456,15 @@ fn apply_vs_input_components(wgsl: &str, comps: &HashMap<u32, u32>) -> String {
     let parts = split_wgsl_args(params_str);
     let mut new_params: Vec<String> = Vec::with_capacity(parts.len());
     let mut injected: Vec<String> = Vec::new();
+    let mut emitted_orig_locs: Vec<u32> = Vec::new();
     let mut changed = false;
     for raw in parts {
         let p = raw.trim();
         if let Some(li) = p.find("@location(") {
             let after_l = &p[li + 10..];
             if let Some(rp) = after_l.find(')') {
-                if let Ok(loc) = after_l[..rp].trim().parse::<u32>() {
-                    if let Some(&comp) = comps.get(&loc) {
+                if let Ok(emitted_loc) = after_l[..rp].trim().parse::<u32>() {
+                    if let Some(&(orig_loc, comp)) = remaps.get(&emitted_loc) {
                         let rest = after_l[rp + 1..].trim();
                         if let Some(ci) = rest.find(':') {
                             let pname = rest[..ci].trim();
@@ -1470,8 +1473,12 @@ fn apply_vs_input_components(wgsl: &str, comps: &HashMap<u32, u32>) -> String {
                             let scalar = if ptype.contains("u32") { "u32" } else if ptype.contains("i32") { "i32" } else { "f32" };
                             if comp + nc <= 4 {
                                 let swz = &"xyzw"[comp as usize..(comp + nc) as usize];
-                                new_params.push(format!("@location({}) _vmia_vc_{}: vec4<{}>", loc, pname, scalar));
-                                injected.push(format!("    let {}: {} = _vmia_vc_{}.{};", pname, ptype, pname, swz));
+                                let merged_name = format!("_vmia_vc_loc{}", orig_loc);
+                                if !emitted_orig_locs.contains(&orig_loc) {
+                                    emitted_orig_locs.push(orig_loc);
+                                    new_params.push(format!("@location({}) {}: vec4<{}>", orig_loc, merged_name, scalar));
+                                }
+                                injected.push(format!("    let {}: {} = {}.{};", pname, ptype, merged_name, swz));
                                 changed = true;
                                 continue;
                             }
@@ -1498,7 +1505,7 @@ fn apply_vs_input_components(wgsl: &str, comps: &HashMap<u32, u32>) -> String {
 /// Lower SPIR-V `OpImageGather` (opcode 96, unsupported by Naga's SPV frontend) to
 /// `OpImageSampleImplicitLod` (opcode 87) so Naga parses it cleanly, returning the gathered
 /// component index (0..3) so the post-write WGSL pass upgrades `textureSample` -> `textureGather`.
-fn lower_image_gather(spv_bytes: &[u8]) -> Option<(Vec<u8>, u32)> {
+fn lower_image_gather(spv_bytes: &[u8]) -> Option<(Vec<u8>, Vec<u32>)> {
     if spv_bytes.len() < 20 || (spv_bytes.len() & 3) != 0 {
         return None;
     }
@@ -1510,8 +1517,9 @@ fn lower_image_gather(spv_bytes: &[u8]) -> Option<(Vec<u8>, u32)> {
         return None;
     }
     let mut int_consts: HashMap<u32, u32> = HashMap::new();
-    let mut found_gather = false;
-    let mut gather_comp = 0u32;
+    let mut f32_ty: u32 = 0;
+    let mut gather_comps: Vec<u32> = Vec::new();
+    let mut found_dref_gather = false;
     let mut pc = 5usize;
     while pc < words.len() {
         let wc = (words[pc] >> 16) as usize;
@@ -1519,19 +1527,23 @@ fn lower_image_gather(spv_bytes: &[u8]) -> Option<(Vec<u8>, u32)> {
         if wc == 0 || pc + wc > words.len() {
             return None;
         }
-        if op == 43 && wc >= 4 {
+        if op == 22 && wc >= 3 && words[pc + 2] == 32 && f32_ty == 0 {
+            f32_ty = words[pc + 1];
+        } else if op == 43 && wc >= 4 {
             // OpConstant %ty %id val
             int_consts.insert(words[pc + 2], words[pc + 3]);
         } else if op == 96 && wc >= 6 {
-            found_gather = true;
-            gather_comp = *int_consts.get(&words[pc + 5]).unwrap_or(&0) & 3;
+            gather_comps.push(*int_consts.get(&words[pc + 5]).unwrap_or(&0) & 3);
+        } else if op == 97 && wc >= 6 {
+            found_dref_gather = true;
         }
         pc += wc;
     }
-    if !found_gather {
+    if gather_comps.is_empty() && !found_dref_gather {
         return None;
     }
-    let mut out: Vec<u32> = Vec::with_capacity(words.len());
+    let mut next_id = words[3];
+    let mut out: Vec<u32> = Vec::with_capacity(words.len() + 32);
     out.extend_from_slice(&words[0..5]);
     pc = 5;
     while pc < words.len() {
@@ -1549,16 +1561,28 @@ fn lower_image_gather(spv_bytes: &[u8]) -> Option<(Vec<u8>, u32)> {
             if wc > 6 {
                 out.extend_from_slice(&words[pc + 6..pc + wc]);
             }
+        } else if op == 97 && wc >= 6 && f32_ty != 0 {
+            // OpImageDrefGather: [res_ty(vec4), res_id, sampled_img, coord, dref, ...operands]
+            // -> OpImageSampleDrefImplicitLod (89): [f32_ty, tmp, sampled_img, coord, dref, ...operands]
+            //  + OpCompositeConstruct (80): [res_ty, res_id, tmp, tmp, tmp, tmp]
+            let tmp_id = next_id;
+            next_id += 1;
+            out.push(((wc as u32) << 16) | 89u32);
+            out.push(f32_ty);
+            out.push(tmp_id);
+            out.extend_from_slice(&words[pc + 3..pc + wc]);
+            out.extend_from_slice(&[(7 << 16) | 80u32, words[pc + 1], words[pc + 2], tmp_id, tmp_id, tmp_id, tmp_id]);
         } else {
             out.extend_from_slice(&words[pc..pc + wc]);
         }
         pc += wc;
     }
+    out[3] = next_id;
     let mut bytes = Vec::with_capacity(out.len() * 4);
     for w in out {
         bytes.extend_from_slice(&w.to_le_bytes());
     }
-    Some((bytes, gather_comp))
+    Some((bytes, gather_comps))
 }
 
 /// Lower SPIR-V `OpImageFetch` (opcode 95) with `ConstOffset` (0x08) or `Offset` (0x10)
@@ -1852,6 +1876,7 @@ fn sanitize_spv_extensions_and_barriers(spv_bytes: &[u8]) -> Option<Vec<u8>> {
     let mut existing_u32_ty: Option<u32> = None;
     let mut f32_tys: Vec<u32> = Vec::new();
     let mut pos_inf_ids: Vec<u32> = Vec::new();
+    let mut sample_pos_vars: Vec<u32> = Vec::new();
     let mut pc0 = 5usize;
     while pc0 < words.len() {
         let wc = (words[pc0] >> 16) as usize;
@@ -1868,6 +1893,9 @@ fn sanitize_spv_extensions_and_barriers(spv_bytes: &[u8]) -> Option<Vec<u8>> {
         } else if op == 43 && wc >= 4 && f32_tys.contains(&words[pc0 + 1]) && words[pc0 + 3] == 0x7F80_0000 {
             pos_inf_ids.push(words[pc0 + 2]);
             has_isnan_inf = true;
+        } else if op == 71 && wc >= 4 && words[pc0 + 2] == 11 && words[pc0 + 3] == 19 {
+            // OpDecorate %var BuiltIn SamplePosition(19)
+            sample_pos_vars.push(words[pc0 + 1]);
         }
         pc0 += wc;
     }
@@ -1879,6 +1907,7 @@ fn sanitize_spv_extensions_and_barriers(spv_bytes: &[u8]) -> Option<Vec<u8>> {
     let mut c_frac_mask = 0u32;
     let mut c_abs_mask = 0u32;
     let mut c_zero = 0u32;
+    let mut c_half_f32 = 0u32;
     if has_isnan_inf {
         if u32_ty == 0 {
             u32_ty = next_id;
@@ -1890,11 +1919,16 @@ fn sanitize_spv_extensions_and_barriers(spv_bytes: &[u8]) -> Option<Vec<u8>> {
         c_abs_mask = next_id; next_id += 1;
         c_zero = next_id; next_id += 1;
     }
+    if !sample_pos_vars.is_empty() && !f32_tys.is_empty() {
+        c_half_f32 = next_id; next_id += 1;
+    }
 
     let mut out: Vec<u32> = Vec::with_capacity(words.len() + 64);
     out.extend_from_slice(&words[..5]);
     let mut changed = false;
     let mut emitted_isnan_consts = false;
+    let mut emitted_spos_const = false;
+    let mut spos_acs: Vec<u32> = Vec::new();
     let mut glsl_ext_id: u32 = 0;
     let mut pc = 5usize;
     while pc < words.len() {
@@ -1902,6 +1936,51 @@ fn sanitize_spv_extensions_and_barriers(spv_bytes: &[u8]) -> Option<Vec<u8>> {
         let op = words[pc] & 0xffff;
         if wc == 0 || pc + wc > words.len() {
             return None;
+        }
+        if c_half_f32 != 0 && !emitted_spos_const && op == 54 {
+            out.extend_from_slice(&[(4 << 16) | 43, f32_tys[0], c_half_f32, 0x3F00_0000]); // 0.5f
+            emitted_spos_const = true;
+            changed = true;
+        }
+        if !sample_pos_vars.is_empty() {
+            if op == 15 && wc >= 4 {
+                // OpEntryPoint: strip sample_pos_vars from interface list
+                let mut name_end = pc + 3;
+                while name_end < pc + wc {
+                    let w = words[name_end];
+                    name_end += 1;
+                    if (w & 0xff) == 0 || ((w >> 8) & 0xff) == 0 || ((w >> 16) & 0xff) == 0 || ((w >> 24) & 0xff) == 0 {
+                        break;
+                    }
+                }
+                let mut new_ep: Vec<u32> = words[pc..name_end].to_vec();
+                for &iface in &words[name_end..pc + wc] {
+                    if !sample_pos_vars.contains(&iface) {
+                        new_ep.push(iface);
+                    } else {
+                        changed = true;
+                    }
+                }
+                new_ep[0] = ((new_ep.len() as u32) << 16) | 15u32;
+                out.extend_from_slice(&new_ep);
+                pc += wc;
+                continue;
+            } else if op == 71 && wc >= 3 && sample_pos_vars.contains(&words[pc + 1]) {
+                changed = true; pc += wc; continue;
+            } else if op == 59 && wc >= 4 && sample_pos_vars.contains(&words[pc + 2]) {
+                changed = true; pc += wc; continue;
+            } else if op == 65 && wc >= 5 && sample_pos_vars.contains(&words[pc + 3]) {
+                spos_acs.push(words[pc + 2]);
+                changed = true; pc += wc; continue;
+            } else if op == 61 && wc >= 4 && sample_pos_vars.contains(&words[pc + 3]) && c_half_f32 != 0 {
+                // OpLoad %vec2 %res %spos -> OpCompositeConstruct %vec2 %res 0.5 0.5
+                out.extend_from_slice(&[(5 << 16) | 80u32, words[pc + 1], words[pc + 2], c_half_f32, c_half_f32]);
+                changed = true; pc += wc; continue;
+            } else if op == 61 && wc >= 4 && spos_acs.contains(&words[pc + 3]) && c_half_f32 != 0 {
+                // OpLoad %f32 %res %ac -> OpCopyObject %f32 %res 0.5
+                out.extend_from_slice(&[(4 << 16) | 83u32, words[pc + 1], words[pc + 2], c_half_f32]);
+                changed = true; pc += wc; continue;
+            }
         }
         if has_isnan_inf && !emitted_isnan_consts && op == 54 {
             // Emit u32 type + IEEE-754 masks right before the first OpFunction(54)
@@ -2036,7 +2115,7 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
     let step3 = lower_image_query_lod(after2);
     let after3 = step3.as_deref().unwrap_or(after2);
     let step4 = lower_image_gather(after3);
-    let gather_comp = step4.as_ref().map(|(_, c)| *c);
+    let gather_comps: Vec<u32> = step4.as_ref().map(|(_, c)| c.clone()).unwrap_or_default();
     let after4 = step4.as_ref().map(|(b, _)| b.as_slice()).unwrap_or(after3);
     let step5 = lower_image_fetch_offset(after4);
     let after5 = step5.as_deref().unwrap_or(after4);
@@ -2271,6 +2350,218 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
         naga::Type { name: None, inner: TypeInner::Scalar(naga::Scalar::U32) },
         naga::Span::UNDEFINED,
     );
+    // Eliminate pointer-typed LocalVariables (synthesized by Naga SPV-in for loop OpPhi of
+    // storage/uniform buffer pointers, e.g. when iterating over a std430 SSBO array).
+    {
+        fn strip_ptr_lv_stores(block: &mut naga::Block, ptr_lvs: &[Handle<naga::LocalVariable>], exprs: &naga::Arena<naga::Expression>) {
+            let old = std::mem::take(block);
+            for (stmt, span) in old.span_into_iter() {
+                match stmt {
+                    naga::Statement::Store { pointer, .. } => {
+                        if let naga::Expression::LocalVariable(lv) = exprs[pointer] {
+                            if ptr_lvs.contains(&lv) {
+                                continue;
+                            }
+                        }
+                        block.push(stmt, span);
+                    }
+                    naga::Statement::Block(mut b) => {
+                        strip_ptr_lv_stores(&mut b, ptr_lvs, exprs);
+                        block.push(naga::Statement::Block(b), span);
+                    }
+                    naga::Statement::If { condition, mut accept, mut reject } => {
+                        strip_ptr_lv_stores(&mut accept, ptr_lvs, exprs);
+                        strip_ptr_lv_stores(&mut reject, ptr_lvs, exprs);
+                        block.push(naga::Statement::If { condition, accept, reject }, span);
+                    }
+                    naga::Statement::Loop { mut body, mut continuing, break_if } => {
+                        strip_ptr_lv_stores(&mut body, ptr_lvs, exprs);
+                        strip_ptr_lv_stores(&mut continuing, ptr_lvs, exprs);
+                        block.push(naga::Statement::Loop { body, continuing, break_if }, span);
+                    }
+                    naga::Statement::Switch { selector, mut cases } => {
+                        for c in cases.iter_mut() {
+                            strip_ptr_lv_stores(&mut c.body, ptr_lvs, exprs);
+                        }
+                        block.push(naga::Statement::Switch { selector, cases }, span);
+                    }
+                    other => block.push(other, span),
+                }
+            }
+        }
+        fn collect_ptr_lv_vals(block: &naga::Block, ptr_lvs: &[Handle<naga::LocalVariable>], exprs: &naga::Arena<naga::Expression>, out: &mut HashMap<Handle<naga::LocalVariable>, Handle<naga::Expression>>) {
+            for stmt in block.iter() {
+                match stmt {
+                    naga::Statement::Store { pointer, value } => {
+                        if let naga::Expression::LocalVariable(lv) = exprs[*pointer] {
+                            if ptr_lvs.contains(&lv) {
+                                // Prefer a non-Load (e.g. GlobalVariable) source over self-Load
+                                if !matches!(exprs[*value], naga::Expression::Load { .. }) || !out.contains_key(&lv) {
+                                    out.insert(lv, *value);
+                                }
+                            }
+                        }
+                    }
+                    naga::Statement::Block(b) => collect_ptr_lv_vals(b, ptr_lvs, exprs, out),
+                    naga::Statement::If { accept, reject, .. } => {
+                        collect_ptr_lv_vals(accept, ptr_lvs, exprs, out);
+                        collect_ptr_lv_vals(reject, ptr_lvs, exprs, out);
+                    }
+                    naga::Statement::Loop { body, continuing, .. } => {
+                        collect_ptr_lv_vals(body, ptr_lvs, exprs, out);
+                        collect_ptr_lv_vals(continuing, ptr_lvs, exprs, out);
+                    }
+                    naga::Statement::Switch { cases, .. } => {
+                        for c in cases.iter() {
+                            collect_ptr_lv_vals(&c.body, ptr_lvs, exprs, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let fix_ptr_lvs = |func: &mut naga::Function, types: &naga::UniqueArena<naga::Type>, u32_h: Handle<naga::Type>| {
+            let mut ptr_lvs: Vec<Handle<naga::LocalVariable>> = Vec::new();
+            for (lvh, lv) in func.local_variables.iter() {
+                if matches!(types[lv.ty].inner, TypeInner::Pointer { .. }) {
+                    ptr_lvs.push(lvh);
+                }
+            }
+            if ptr_lvs.is_empty() {
+                return;
+            }
+            let mut lv_vals: HashMap<Handle<naga::LocalVariable>, Handle<naga::Expression>> = HashMap::new();
+            collect_ptr_lv_vals(&func.body, &ptr_lvs, &func.expressions, &mut lv_vals);
+            let mut load_repl: Vec<(Handle<naga::Expression>, naga::Expression)> = Vec::new();
+            for (eh, expr) in func.expressions.iter() {
+                if let naga::Expression::Load { pointer } = *expr {
+                    if let naga::Expression::LocalVariable(lv) = func.expressions[pointer] {
+                        if let Some(&src_h) = lv_vals.get(&lv) {
+                            load_repl.push((eh, func.expressions[src_h].clone()));
+                        }
+                    }
+                }
+            }
+            let mut replaced_e: Vec<Handle<naga::Expression>> = Vec::new();
+            for (eh, new_e) in load_repl {
+                if matches!(new_e, naga::Expression::GlobalVariable(_) | naga::Expression::FunctionArgument(_) | naga::Expression::LocalVariable(_)) {
+                    replaced_e.push(eh);
+                }
+                func.expressions[eh] = new_e;
+            }
+            strip_ptr_lv_stores(&mut func.body, &ptr_lvs, &func.expressions);
+            if !replaced_e.is_empty() {
+                fn strip_emits_lv(block: &mut naga::Block, repl: &[Handle<naga::Expression>]) {
+                    let old = std::mem::take(block);
+                    for (stmt, span) in old.span_into_iter() {
+                        match stmt {
+                            naga::Statement::Emit(range) => {
+                                let mut s: Option<Handle<naga::Expression>> = None;
+                                let mut e: Option<Handle<naga::Expression>> = None;
+                                for h in range {
+                                    if repl.contains(&h) {
+                                        if let (Some(a), Some(b)) = (s.take(), e.take()) {
+                                            block.push(naga::Statement::Emit(naga::Range::new_from_bounds(a, b)), span);
+                                        }
+                                    } else {
+                                        if s.is_none() { s = Some(h); }
+                                        e = Some(h);
+                                    }
+                                }
+                                if let (Some(a), Some(b)) = (s, e) {
+                                    block.push(naga::Statement::Emit(naga::Range::new_from_bounds(a, b)), span);
+                                }
+                            }
+                            naga::Statement::Block(mut b) => { strip_emits_lv(&mut b, repl); block.push(naga::Statement::Block(b), span); }
+                            naga::Statement::If { condition, mut accept, mut reject } => {
+                                strip_emits_lv(&mut accept, repl); strip_emits_lv(&mut reject, repl);
+                                block.push(naga::Statement::If { condition, accept, reject }, span);
+                            }
+                            naga::Statement::Loop { mut body, mut continuing, break_if } => {
+                                strip_emits_lv(&mut body, repl); strip_emits_lv(&mut continuing, repl);
+                                block.push(naga::Statement::Loop { body, continuing, break_if }, span);
+                            }
+                            naga::Statement::Switch { selector, mut cases } => {
+                                for c in cases.iter_mut() { strip_emits_lv(&mut c.body, repl); }
+                                block.push(naga::Statement::Switch { selector, cases }, span);
+                            }
+                            other => block.push(other, span),
+                        }
+                    }
+                }
+                strip_emits_lv(&mut func.body, &replaced_e);
+            }
+            for lvh in ptr_lvs {
+                func.local_variables[lvh].ty = u32_h;
+                func.local_variables[lvh].init = None;
+            }
+        };
+        for (_, func) in module.functions.iter_mut() {
+            fix_ptr_lvs(func, &module.types, u32_ty_sm);
+        }
+        for ep in module.entry_points.iter_mut() {
+            fix_ptr_lvs(&mut ep.function, &module.types, u32_ty_sm);
+        }
+    }
+    // Lower BuiltIn::SampleMask entry-point INPUT arguments (gl_SampleMaskIn[0]: array<i32/u32, 1>)
+    // to scalar `u32` (required by WGSL `@builtin(sample_mask)`), wrapping the scalar back into
+    // `array<i32/u32, 1>` at any `Store` into the SPV-in backing private global.
+    for ep in module.entry_points.iter_mut() {
+        let mut sm_in_args: Vec<(u32, Handle<naga::Type>, bool, bool)> = Vec::new();
+        for (ai, arg) in ep.function.arguments.iter_mut().enumerate() {
+            if matches!(arg.binding, Some(naga::Binding::BuiltIn(naga::BuiltIn::SampleMask))) {
+                let orig_ty = arg.ty;
+                match module.types[orig_ty].inner {
+                    TypeInner::Array { base, .. } => {
+                        let is_sint = matches!(module.types[base].inner, TypeInner::Scalar(s) if s.kind == naga::ScalarKind::Sint);
+                        arg.ty = u32_ty_sm;
+                        sm_in_args.push((ai as u32, orig_ty, true, is_sint));
+                    }
+                    TypeInner::Scalar(s) if s.kind == naga::ScalarKind::Sint => {
+                        arg.ty = u32_ty_sm;
+                        sm_in_args.push((ai as u32, orig_ty, false, true));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !sm_in_args.is_empty() {
+            let mut new_body = naga::Block::new();
+            for (stmt, span) in std::mem::take(&mut ep.function.body).span_into_iter() {
+                if let naga::Statement::Store { pointer, value } = stmt {
+                    if let naga::Expression::FunctionArgument(ai) = ep.function.expressions[value] {
+                        if let Some(&(_, orig_ty, is_arr, is_sint)) = sm_in_args.iter().find(|&&(a, _, _, _)| a == ai) {
+                            let cast_h = if is_sint {
+                                ep.function.expressions.append(
+                                    naga::Expression::As { expr: value, kind: naga::ScalarKind::Sint, convert: None },
+                                    span,
+                                )
+                            } else {
+                                value
+                            };
+                            let (emit_start, store_val) = if is_arr {
+                                let comp_h = ep.function.expressions.append(
+                                    naga::Expression::Compose { ty: orig_ty, components: vec![cast_h] },
+                                    span,
+                                );
+                                (if is_sint { cast_h } else { comp_h }, comp_h)
+                            } else {
+                                (cast_h, cast_h)
+                            };
+                            new_body.push(
+                                naga::Statement::Emit(naga::Range::new_from_bounds(emit_start, store_val)),
+                                span,
+                            );
+                            new_body.push(naga::Statement::Store { pointer, value: store_val }, span);
+                            continue;
+                        }
+                    }
+                }
+                new_body.push(stmt, span);
+            }
+            ep.function.body = new_body;
+        }
+    }
     for (_, gv) in module.global_variables.iter_mut() {
         if let Some(init_h) = gv.init {
             if matches!(module.global_expressions[init_h], naga::Expression::Literal(naga::Literal::U32(_)))
@@ -2620,6 +2911,7 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
     for (th, new_ty) in patched_types {
         module.types.replace(th, new_ty);
     }
+    let mut vs_loc_remaps: HashMap<u32, (u32, u32)> = HashMap::new();
     for ep in module.entry_points.iter_mut() {
         let mut seen_arg_locs: Vec<u32> = Vec::new();
         for arg in ep.function.arguments.iter() {
@@ -2630,6 +2922,7 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
             }
         }
         let mut used_arg_locs: Vec<u32> = Vec::new();
+        let mut loc_occ_idx: HashMap<u32, usize> = HashMap::new();
         for arg in ep.function.arguments.iter_mut() {
             if matches!(arg.binding, Some(naga::Binding::BuiltIn(naga::BuiltIn::PointCoord))) {
                 arg.binding = Some(naga::Binding::Location {
@@ -2640,6 +2933,7 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                 });
             }
             if let Some(naga::Binding::Location { ref mut location, .. }) = arg.binding {
+                let orig_loc = *location;
                 if used_arg_locs.contains(location) {
                     let mut next = 13u32;
                     while next > 0 && (seen_arg_locs.contains(&next) || used_arg_locs.contains(&next)) {
@@ -2649,6 +2943,14 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                     seen_arg_locs.push(next);
                 }
                 used_arg_locs.push(*location);
+                if ep.stage == naga::ShaderStage::Vertex {
+                    if let Some(comp_list) = vs_input_comps.get(&orig_loc) {
+                        let occ = loc_occ_idx.entry(orig_loc).or_insert(0);
+                        let comp = comp_list.get(*occ).copied().unwrap_or(0);
+                        *occ += 1;
+                        vs_loc_remaps.insert(*location, (orig_loc, comp));
+                    }
+                }
             }
         }
     }
@@ -3869,11 +4171,22 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
             });
         }
     }
-    if !vs_input_comps.is_empty() {
-        wgsl_out = apply_vs_input_components(&wgsl_out, &vs_input_comps);
+    if !vs_loc_remaps.is_empty() {
+        wgsl_out = apply_vs_input_components(&wgsl_out, &vs_loc_remaps);
     }
-    if let Some(comp) = gather_comp {
-        wgsl_out = wgsl_out.replace("textureSample(", &format!("textureGather({}i, ", comp));
+    if !gather_comps.is_empty() {
+        let mut rebuilt = String::with_capacity(wgsl_out.len() + gather_comps.len() * 8);
+        let mut rest = wgsl_out.as_str();
+        let mut gi = 0usize;
+        while let Some(pos) = rest.find("textureSample(") {
+            rebuilt.push_str(&rest[..pos]);
+            let comp = gather_comps.get(gi).copied().unwrap_or(*gather_comps.last().unwrap_or(&0));
+            gi += 1;
+            rebuilt.push_str(&format!("textureGather({}i, ", comp));
+            rest = &rest[pos + "textureSample(".len()..];
+        }
+        rebuilt.push_str(rest);
+        wgsl_out = rebuilt;
     }
     if has_draw_params {
         let decl = "@group(0) @binding(253) var<uniform> _vmia_draw_params: vec4<u32>;\n";

@@ -740,6 +740,7 @@ export class WebGPUVk {
     if (aLen > 0) this.#activeEnc.copyBufferToBuffer(s.gpu, aSrc, d.gpu, aDst, aLen);
     if (s.gpuWritten && !shadowCopied && len > 0) {
       d.gpuWritten = true;
+      d.lastCpuStart = 0; d.lastCpuEnd = 0;
       const off = Number(dstOff) & ~3;
       const rlen = Math.min(len, Math.max(0, d.size - off), 4 * 1024 * 1024);
       if (rlen > 0) {
@@ -1942,7 +1943,9 @@ export class WebGPUVk {
         if (p.includes('@builtin(vertex_index)')) {
           callArgs.push('(_vmia_pi % max(1u, u32(_vmia_pt_vp.w)))');
         } else if (p.includes('@builtin(instance_index)')) {
-          callArgs.push('(_vmia_pi / max(1u, u32(_vmia_pt_vp.w)))');
+          callArgs.push(vsCode.includes('_vmia_draw_params')
+            ? '((_vmia_pi / max(1u, u32(_vmia_pt_vp.w))) + _vmia_draw_params.x)'
+            : '(_vmia_pi / max(1u, u32(_vmia_pt_vp.w)))');
         } else {
           wrapperParams.push(p);
           callArgs.push(nm[1]);
@@ -2770,6 +2773,7 @@ export class WebGPUVk {
           const wantDim = pipeObj.texDims?.get(`${g}:${slot}`);
           const wantDepthTex = Boolean(pipeObj.depthTexBindings?.has(`${g}:${slot}`));
           const wantSrgb = isSrgbView && (img.format === 'rgba8unorm' || img.format === 'bgra8unorm');
+          const wantLinear = !isSrgbView && (img.format === 'rgba8unorm-srgb' || img.format === 'bgra8unorm-srgb');
           if (img.format && img.format.startsWith('depth') && img.sampleCount === 1) {
             const wantStencilTex = Boolean(img.format.includes('stencil') && pipeObj.uintTexBindings?.has(`${g}:${slot}`));
             if (wantStencilTex) {
@@ -2785,7 +2789,7 @@ export class WebGPUVk {
               }
               tag = `IS${imgId}:${sk}`;
             } else if (wantDepthTex) {
-              const needDimSub = wantDim && ((wantDim === '2d-array' && img.isCube) || (wantDim === '2d' && (img.isCube || img.arrayLayers > 1)));
+              const needDimSub = wantDim && ((wantDim === '2d-array' && (img.isCube || img.arrayLayers === 1)) || (wantDim === '2d' && (img.isCube || img.arrayLayers > 1)));
               if (needDimSub) {
                 const sk = `D:${wantDim}:${baseMip}:${baseLayer}`;
                 if (!img.subViews) img.subViews = new Map();
@@ -2805,13 +2809,13 @@ export class WebGPUVk {
             } else {
               view = this.#getFilterableDepthView(img);
             }
-          } else if (wantSrgb || baseMip > 0 || baseLayer > 0 || (mipCount > 0 && mipCount < (img.mipLevelCount || 1)) || (wantDim && !img.is3D && ((wantDim === '2d-array' && img.isCube) || (wantDim === '2d' && (img.isCube || img.arrayLayers > 1))))) {
+          } else if (wantSrgb || wantLinear || baseMip > 0 || baseLayer > 0 || (mipCount > 0 && mipCount < (img.mipLevelCount || 1)) || (wantDim && !img.is3D && ((wantDim === '2d-array' && (img.isCube || img.arrayLayers === 1)) || (wantDim === '2d' && (img.isCube || img.arrayLayers > 1))))) {
             const bm = Math.min(baseMip, Math.max(0, (img.mipLevelCount || 1) - 1));
             const maxMc = Math.max(1, (img.mipLevelCount || 1) - bm);
             const mc = mipCount > 0 ? Math.min(mipCount, maxMc) : undefined;
             const bl = Math.min(baseLayer, Math.max(0, (img.arrayLayers || 1) - 1));
             const dim = img.is3D ? '3d' : (wantDim || (img.isCube ? 'cube' : (img.arrayLayers > 1 ? '2d-array' : '2d')));
-            const fmt = wantSrgb ? `${img.format}-srgb` : undefined;
+            const fmt = wantSrgb ? `${img.format}-srgb` : (wantLinear ? img.format.replace(/-srgb$/, '') : undefined);
             const sk = `${dim}:${bm}:${mc || 0}:${bl}:${fmt || ''}`;
             if (!img.subViews) img.subViews = new Map();
             view = img.subViews.get(sk);
@@ -3426,6 +3430,7 @@ export class WebGPUVk {
       const buf = this.#buffers.get(b.bufId);
       if (!buf) continue;
       buf.gpuWritten = true;
+      buf.lastCpuStart = 0; buf.lastCpuEnd = 0;
       const off = Number(b.offset || 0) & ~3;
       const avail = Math.max(0, buf.size - off);
       const req = Number(b.range || 0);
