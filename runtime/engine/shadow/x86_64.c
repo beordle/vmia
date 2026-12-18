@@ -558,7 +558,9 @@ static void invalidate_range(void *opaque, uint64_t start, size_t size);
 static int x86_gdb_init(X86ShadowSpace *engine, int port) {
     // The engine holds no lock of its own where its threads stop for the debugger.
     static const GdbRspEngineOps ops = {.invalidate_locked = invalidate_range};
-    if (gdb_rsp_init(port, engine->host.memory, x86_gdb_ops(), &ops, engine, X86_PAGE_SIZE, 2) != 0) return -1;
+    int gri = gdb_rsp_init(port, engine->host.memory, x86_gdb_ops(), &ops, engine, X86_PAGE_SIZE, 2);
+    if (gri < 0) return -1;
+    if (gri > 0) return 1; // port already owned by a sibling guest process: run free
     engine->gdb_entry_pending = 1;
     return 0;
 }
@@ -708,7 +710,8 @@ X86ShadowSpace *x86_shadow_init_why(const X86ShadowHost *host, const char **why)
     // A debugger (--debug gdb=PORT): one session for the host process, which a forked child keeps.
     int gdb_port = gdb_rsp_port();
     if (gdb_port < 0) fprintf(stderr, "vmia: --debug gdb=%s: not a port\n", debug_option("gdb"));
-    if (gdb_port < 0 || (gdb_port > 0 && !gdb_rsp_active() && x86_gdb_init(engine, gdb_port) != 0)) {
+    int gdb_init_rc = (gdb_port > 0 && !gdb_rsp_active()) ? x86_gdb_init(engine, gdb_port) : 0;
+    if (gdb_port < 0 || gdb_init_rc < 0) {
         *why = "--debug gdb: cannot start the debugger's server";
         return NULL;
     }
@@ -868,7 +871,7 @@ static void empty_retired_cells_locked(X86ShadowSpace *engine);
 static size_t reuse_retired_locked(X86ShadowSpace *engine);
 
 void x86_shadow_thread_alone(X86ShadowSpace *engine, X86ThreadState *state) {
-    gdb_rsp_fork_child(); // a debugger's session stays with the parent
+    if (gdb_rsp_fork_child()) engine->gdb_entry_pending = 1; // follow-fork: the child stops for its own debugger
     engine->threads = NULL;
     engine->diverting = 0; // the other threads are not in the child
     if (state) state->diverted = 0;
@@ -1514,7 +1517,7 @@ static X86TranslateRequest block_request(X86ShadowSpace *engine, size_t bank_idx
         .insn_actions = engine->host.policy.actions,
         .isa = &engine->host.policy.isa,
         .emulate_xsave = engine->emulate_xsave,
-        .immutable = !engine->host.refresh_code && !gdb_rsp_active(),
+        .immutable = !engine->host.refresh_code && !gdb_rsp_slow_needed(),
         .frames_on_stack = engine->host.frames_on_stack,
         .vendor_amd = guest_cpu_vendor(&engine->host.policy.cpu) == GUEST_CPU_VENDOR_AMD,
         .window = window_mode(engine),
@@ -2861,7 +2864,7 @@ static uintptr_t continue_learning(X86ShadowSpace *engine, X86ThreadState *state
         x86_gdb_before_continue(engine, state);
         patch_site = learn_jump = 0;
     }
-    if (!on_compat_cpu(engine, state) && !state->single_rip && !gdb_rsp_active()) {
+    if (!on_compat_cpu(engine, state) && !state->single_rip && !gdb_rsp_slow_needed()) {
         uintptr_t pc = continue_unlocked(engine, state);
         if (pc && (patch_site || learn_jump))
             link_if_free(engine, ran, thread_block_id(state), pc, patch_site, learn_jump, link_jump);
@@ -3092,7 +3095,7 @@ uintptr_t x86_shadow_hybrid_enter(X86ShadowSpace *engine, X86ThreadState *state,
     // Fast path: cold first-touch of an unexamined executable page from native code.
     // Promote it directly to PROT_READ|PROT_EXEC and resume at guest_rip without counting
     // it as a native<->shadow ping-pong fault or creating a trampoline block.
-    if (!engine->hybrid_tripped && !gdb_rsp_active() && !guest_window_active(&engine->host.window)) {
+    if (!engine->hybrid_tripped && !gdb_rsp_slow_needed() && !guest_window_active(&engine->host.window)) {
         uint64_t target_page = fpage;
         uint64_t scan_rip = fpage == page ? guest_rip : fpage;
         HybridPage **tslot = hybrid_page_slot(engine, target_page);

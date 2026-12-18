@@ -19,6 +19,9 @@ The first public development line. Everything below is new to users of this repo
 - `vmia run`: unmodified Linux ELF programs as ordinary user processes on Linux x86-64 and Windows
   x64, with no virtual machine and no administrator rights; `--root`, `--upper`, `-v`, `-e`, `-w`,
   `--user`, `-p`, `--egress`, `--cpu`, `--trace` and `--debug gdb=PORT` (a GDB/LLDB server).
+- `--debug gdb-follow-fork`: with `--debug gdb=PORT`, a fork's child serves its own GDB/LLDB
+  session on a fresh loopback port it prints, so a controller can debug every process of a
+  multi-process guest; an attached but idle session now runs at full speed.
 - `vmia shell`: a login shell in an Alpine Linux 3.21.3 root that vmia downloads, checks and keeps
   itself, with packages installed by `apk` kept between runs; `vmia import` installs that root from
   a file when offline.

@@ -49,6 +49,10 @@ static struct {
     const GdbRspArchOps *arch;
     GdbRspEngineOps ops;
     void *engine;
+    // The debugger's forced access to guest memory (guarded and read-only pages), set by a build
+    // with a host from gdb_rsp_remote.c; NULL in the engine unit tests, which run no debugger.
+    GdbRspRemoteRead remote_read;
+    GdbRspRemoteWrite remote_write;
     // The guest process the session debugs: the one whose thread stopped first.
     const struct KernelProcess *process;
     // The step, and the thread that takes it.
@@ -237,7 +241,7 @@ int gdb_rsp_init(int port, const GuestMemory *memory, const GdbRspArchOps *arch,
                  void *engine, uint64_t page_size, int diagnostic_fd) {
     if (port <= 0 || port > 65535 || !arch) return -1;
     if (g_rsp.forked) return -1;
-    if (gdb_rsp_host_listen(port, diagnostic_fd) != 0) return -1;
+    { int lrc = gdb_rsp_host_listen(port, diagnostic_fd); if (lrc) return lrc < 0 ? -1 : 1; }
     if (!g_rsp.stop_lock_ready) {
         kernel_mutex_init(&g_rsp.stop_lock);
         g_rsp.stop_lock_ready = 1;
@@ -267,6 +271,11 @@ void gdb_rsp_set_engine(void *engine, const struct KernelTask *task) {
     if (of_session(task)) g_rsp.engine = engine;
 }
 
+void gdb_rsp_set_remote_access(GdbRspRemoteRead read, GdbRspRemoteWrite write) {
+    g_rsp.remote_read = read;
+    g_rsp.remote_write = write;
+}
+
 static int gdb_rsp_parse_port(const char *text) {
     if (!text) return 0;
     char *end;
@@ -276,19 +285,41 @@ static int gdb_rsp_parse_port(const char *text) {
 
 int gdb_rsp_port(void) { return g_rsp.forked ? 0 : gdb_rsp_parse_port(debug_option("gdb")); }
 
-void gdb_rsp_fork_child(void) {
+int gdb_rsp_fork_child(void) {
     g_rsp.forked = 1;
-    if (!gdb_rsp_active()) return;
+    if (!gdb_rsp_active()) return 0;
     // The parent's connection and socket are the parent's: this process lets go of its copies,
     // and says nothing on them.
     gdb_rsp_host_forget();
     g_rsp.breakpoint_count = 0;
     set_step_mode(VDEBUG_RUN, 0, 0);
+    if (debug_option("gdb-follow-fork")) {
+        // Follow the child: it serves a session of its own on a fresh 127.0.0.1 port (the kernel
+        // picks it; gdb_rsp_host_listen prints it), and stops for a debugger there before its first
+        // instruction. A fork copies only the calling thread, so the child is single-threaded here
+        // and this touches g_rsp without the stop lock. (refactor/40-vdebug.md section 4)
+        g_rsp.process = NULL; // the child's first stop adopts the child as the session's process
+        g_rsp.no_ack = 0;
+        g_rsp.thread_count = g_rsp.selected = g_rsp.resumed = 0;
+        if (gdb_rsp_host_listen(0, 2) == 0) return 1; // the caller arms the child's entry stop
+        // Could not listen: detach, so the child runs on rather than hang with no way in.
+    }
     atomic_store_explicit(&gdb_rsp_enabled, 0, memory_order_release);
+    return 0;
 }
 
 int gdb_rsp_step_active(void) {
     return atomic_load_explicit(&g_rsp.step_active, memory_order_acquire);
+}
+
+int gdb_rsp_slow_needed(void) {
+    // The engine's slow, re-enter-every-block mode is needed only to honour a software breakpoint
+    // or a single step. breakpoint_count and mode change under stop_lock while every thread is
+    // frozen (all-stop), so a running thread reads them without the lock; the resume after a change
+    // re-translates. An attached but idle session (no breakpoint, not stepping) needs none of it: a
+    // fault still stops the guest through the host signal path, so it runs at full speed.
+    return gdb_rsp_active() &&
+           (g_rsp.breakpoint_count > 0 || g_rsp.mode != VDEBUG_RUN || gdb_rsp_step_active());
 }
 
 int gdb_rsp_stepping(const struct KernelTask *task) {
@@ -368,7 +399,7 @@ static long thread_index(long tid) {
     return -1;
 }
 
-static void stop_locked(void *ctx, uint64_t *pc, int signal_num, int is_swbreak, int32_t tid);
+static void stop_locked(void *ctx, uint64_t *pc, int signal_num, int is_swbreak, struct KernelTask *task, int32_t tid);
 
 void gdb_rsp_stop_context(void *ctx, uint64_t *pc, int signal_num, int is_swbreak, struct KernelTask *task) {
     if (!gdb_rsp_active() || !g_rsp.arch || !of_session(task)) return;
@@ -391,7 +422,7 @@ void gdb_rsp_stop_context(void *ctx, uint64_t *pc, int signal_num, int is_swbrea
         if (frozen) kernel_debug_threads(task, add_parked, ctx);
         else add_thread(tid_of(task), ctx);
         g_rsp.selected = g_rsp.resumed = 0;
-        if (g_rsp.thread_count) stop_locked(ctx, pc, signal_num, is_swbreak, tid_of(task));
+        if (g_rsp.thread_count) stop_locked(ctx, pc, signal_num, is_swbreak, task, tid_of(task));
         g_rsp.thread_count = 0;
     }
     kernel_mutex_unlock(&g_rsp.stop_lock);
@@ -431,7 +462,7 @@ static void resume(void *ctx, uint64_t *pc, const char *pkt) {
     }
 }
 
-static void stop_locked(void *ctx, uint64_t *pc, int signal_num, int is_swbreak, int32_t tid) {
+static void stop_locked(void *ctx, uint64_t *pc, int signal_num, int is_swbreak, struct KernelTask *task, int32_t tid) {
     if (g_rsp.mode != VDEBUG_RUN) {
         uint64_t old_step_pc = g_rsp.step_pc;
         set_step_mode(VDEBUG_RUN, 0, 0);
@@ -563,6 +594,11 @@ static void stop_locked(void *ctx, uint64_t *pc, int signal_num, int is_swbreak,
                     memcpy(tmp, guest_memory_data(g_rsp.memory, addr), len);
                     encode_hex_bytes(reply, tmp, len);
                     send_packet(reply);
+                } else if (task && g_rsp.remote_read &&
+                           g_rsp.remote_read(task, task->process->pid, 0, addr, tmp, len, 1) == (int64_t)len) {
+                    // A guarded page (PROT_NONE) the guest may not read, which a debugger still may.
+                    encode_hex_bytes(reply, tmp, len);
+                    send_packet(reply);
                 } else {
                     send_packet("E01");
                 }
@@ -576,9 +612,16 @@ static void stop_locked(void *ctx, uint64_t *pc, int signal_num, int is_swbreak,
             if (colon && sscanf(pkt + 1, "%llx,%lx", &addr, &len) == 2 && g_rsp.memory &&
                 len <= VDEBUG_PACKET_CAP / 2 && strlen(colon + 1) >= len * 2) {
                 unsigned char tmp[VDEBUG_PACKET_CAP / 2];
-                if (decode_hex_bytes(colon + 1, tmp, len) == 0 &&
-                    guest_memory_prefix(g_rsp.memory, (GuestAddress){addr}, len, GUEST_WRITE) == len) {
-                    memcpy(guest_memory_data(g_rsp.memory, addr), tmp, len);
+                // A debugger may poke any mapped page, read-only ones included (set a variable,
+                // patch data, plant a breakpoint in code): write through the same FOLL_FORCE path
+                // ptrace's POKETEXT uses, which gives the copy the access with the worker's
+                // mprotect(2) and puts the protection back. A raw store would fault on a read-only
+                // guest page (KUSER_SHARED_DATA, a module's .text). The host registers the access
+                // (gdb_rsp_remote.c); without one the poke of such a page fails.
+                int64_t done = -1;
+                if (decode_hex_bytes(colon + 1, tmp, len) == 0 && task && g_rsp.remote_write)
+                    done = g_rsp.remote_write(task, task->process->pid, 0, addr, tmp, len, 1);
+                if (done == (int64_t)len) {
                     if (g_rsp.ops.invalidate_locked && len > 0) g_rsp.ops.invalidate_locked(g_rsp.engine, addr, len);
                     send_packet("OK");
                 } else {

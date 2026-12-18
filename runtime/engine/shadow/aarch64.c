@@ -1828,7 +1828,7 @@ void aarch64_shadow_rebind(AArch64ShadowSpace *engine, const AArch64ShadowHost *
 }
 
 void aarch64_shadow_forked(AArch64ShadowSpace *engine, int host_writes) {
-    gdb_rsp_fork_child(); // a debugger's session stays with the parent
+    (void)gdb_rsp_fork_child(); // a debugger's session stays with the parent (follow-fork child entry stop: x86-64 only)
     // Shared mappings stay what they were across the fork: their watches are undone. The child's
     // private memory has the guest's own protection.
     shadow_watch_forked(&engine->watch);
