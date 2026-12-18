@@ -639,8 +639,9 @@ static void vmia_compositor_tick(void) {
             if (!win || !win.contentView) continue;
             NSRect frame = win.frame;
             if (frame.size.width < 32.0 || frame.size.height < 32.0) continue;
-            // Skip hidden/offscreen helper windows; render only visible windows.
-            if (!win.isVisible) continue;
+            // Skip hidden/offscreen helper windows and transient popup/menu windows;
+            // render only visible normal-level application windows.
+            if (!win.isVisible || win.level != NSNormalWindowLevel) continue;
             NSView *rootView = win.contentView.superview ?: win.contentView;
             NSRect b = rootView.bounds;
             if (b.size.width < 32.0 || b.size.height < 32.0) {

@@ -553,7 +553,9 @@ uint32_t kernel_darwin_surface_trap(KernelTask *task, uint32_t connection,
     if (locking) ++*locks;
     else {
         --*locks;
-        if (!read_only && *locks == 0) {
+        if (!read_only && *locks == 0 &&
+            surface->layout.bytes_per_element == 4 &&
+            surface->layout.pixel_format == UINT32_C(0x42475241)) {
             kernel_darwin_windowserver_present(
                 memory, id, surface->layout.width, surface->layout.height,
                 surface->layout.bytes_per_row, surface->layout.pixel_format,
