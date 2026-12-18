@@ -26,6 +26,9 @@ DarwinGui *darwin_gui_start(const char *mode, struct Instance *instance, struct 
 DarwinGui *darwin_gui_start_hal(const HostDisplayHal *hal, struct Instance *instance, struct KernelFiles *files,
                                 int debug, HostDisplayCallbacks *out_callbacks, char *why, size_t why_size);
 void darwin_gui_stop(DarwinGui *gui);
+int darwin_gui_needs_main_loop(const DarwinGui *gui);
+void darwin_gui_run_main_loop(DarwinGui *gui);
+void darwin_gui_quit_main_loop(DarwinGui *gui);
 KernelSnapshotDevice darwin_gui_snapshot_device(DarwinGui *gui);
 
 #endif

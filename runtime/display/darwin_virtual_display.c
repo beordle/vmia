@@ -65,13 +65,19 @@ static VirtualDisplayWindow *vdisp_find_win_locked(uint32_t host_win_id, int cre
 static void vdisp_present_frame(void *ctx, uint32_t window_id, uint32_t surface_id,
                                 uint32_t width, uint32_t height,
                                 uint32_t bytes_per_row, uint32_t pixel_format,
-                                const void *pixels, size_t size) {
+                                int32_t scale, const void *pixels, size_t size) {
     (void)ctx;
     (void)surface_id;
     (void)pixel_format;
     if (!pixels || !width || !height) return;
     uint32_t stride = bytes_per_row ? bytes_per_row : width * 4u;
     if (stride < width * 4u || (size_t)height * stride > size) return;
+
+    int32_t eff_scale = (scale >= 1 && scale <= 2) ? scale : 1;
+    int32_t logical_w = (int32_t)(width / (uint32_t)eff_scale);
+    int32_t logical_h = (int32_t)(height / (uint32_t)eff_scale);
+    if (logical_w < 1) logical_w = (int32_t)width;
+    if (logical_h < 1) logical_h = (int32_t)height;
 
     uint32_t host_win_id = vdisp_host_win_id(window_id);
     char title_buf[256] = "VMIA Virtual Desktop";
@@ -88,28 +94,28 @@ static void vdisp_present_frame(void *ctx, uint32_t window_id, uint32_t surface_
         return;
     }
     int need_create = !w->open;
-    int need_resize = w->open && (w->width != (int32_t)width || w->height != (int32_t)height);
+    int need_resize = w->open && (w->width != logical_w || w->height != logical_h);
     if (need_create) {
         w->open = 1;
-        w->width = (int32_t)width;
-        w->height = (int32_t)height;
+        w->width = logical_w;
+        w->height = logical_h;
         if (w->title[0]) snprintf(title_buf, sizeof(title_buf), "%s", w->title);
     } else if (need_resize) {
-        w->width = (int32_t)width;
-        w->height = (int32_t)height;
+        w->width = logical_w;
+        w->height = logical_h;
     }
     vdisp_unlock();
 
     if (need_create && hal.win_create) {
         HostPopupPlacement popup = {0};
         HostWindowPolicy policy = {.native_resize = 1};
-        (void)hal.win_create(hal.ctx, host_win_id, (int32_t)width, (int32_t)height,
+        (void)hal.win_create(hal.ctx, host_win_id, logical_w, logical_h,
                              title_buf, 0, popup, policy);
     } else if (need_resize && hal.win_set_content_size) {
-        hal.win_set_content_size(hal.ctx, host_win_id, (int32_t)width, (int32_t)height);
+        hal.win_set_content_size(hal.ctx, host_win_id, logical_w, logical_h);
     }
     hal.win_present_argb(hal.ctx, host_win_id, pixels,
-                         (int32_t)width, (int32_t)height, (int32_t)stride, 1, 1);
+                         (int32_t)width, (int32_t)height, (int32_t)stride, eff_scale, 1);
 }
 
 static void vdisp_on_title(void *ctx, uint32_t wid, const char *title) {
@@ -160,11 +166,15 @@ static void vdisp_clip_set(void *ctx, const char *utf8, size_t len) {
 
 void darwin_virtual_display_attach(const HostDisplayHal *hal) {
     if (!hal) return;
+    int32_t scale = hal->get_scale ? hal->get_scale(hal->ctx) : 1;
+    if (scale < 1) scale = 1;
+    if (scale > 2) scale = 2;
     vdisp_lock();
     vdisp.hal = *hal;
     vdisp.attached = 1;
     memset(vdisp.wins, 0, sizeof(vdisp.wins));
     vdisp_unlock();
+    kernel_darwin_windowserver_set_scale(scale);
     kernel_darwin_windowserver_set_sink(vdisp_present_frame, NULL);
     DarwinVirtualWindowOps wops = {
         .ctx = NULL,
@@ -358,11 +368,21 @@ static void cb_pointer_button(void *ctx, uint32_t win_id, uint32_t linux_button,
 static void cb_pointer_axis(void *ctx, uint32_t win_id, uint32_t axis, double value, uint32_t time_ms) {
     (void)ctx;
     if (is_vdisp_win(win_id)) {
+        double x = 0.0, y = 0.0;
+        vdisp_lock();
+        VirtualDisplayWindow *w = vdisp_find_win_locked(win_id, 0);
+        if (w) {
+            x = w->last_x;
+            y = w->last_y;
+        }
+        vdisp_unlock();
         DarwinVirtualEvent ev = {
             .kind = DARWIN_VEV_SCROLL,
             .win_id = win_id,
-            .x = (axis == DISPLAY_AXIS_HORIZONTAL) ? value : 0.0,
-            .y = (axis == DISPLAY_AXIS_VERTICAL) ? value : 0.0,
+            .x = x,
+            .y = y,
+            .scroll_x = (axis == DISPLAY_AXIS_HORIZONTAL) ? value : 0.0,
+            .scroll_y = (axis == DISPLAY_AXIS_VERTICAL) ? value : 0.0,
             .time_ms = time_ms,
         };
         kernel_darwin_windowserver_push_event(&ev);
@@ -407,7 +427,40 @@ static void cb_ime_preedit(void *ctx, uint32_t win_id, const char *utf8, int32_t
 
 static void cb_ime_commit(void *ctx, uint32_t win_id, const char *utf8) {
     (void)ctx;
-    if (is_vdisp_win(win_id)) return;
+    if (is_vdisp_win(win_id)) {
+        if (!utf8 || !*utf8) return;
+        const unsigned char *p = (const unsigned char *)utf8;
+        while (*p) {
+            uint32_t cp = 0;
+            if (p[0] < 0x80u) {
+                cp = p[0];
+                p += 1;
+            } else if ((p[0] & 0xe0u) == 0xc0u && (p[1] & 0xc0u) == 0x80u) {
+                cp = ((uint32_t)(p[0] & 0x1fu) << 6) | (p[1] & 0x3fu);
+                p += 2;
+            } else if ((p[0] & 0xf0u) == 0xe0u && (p[1] & 0xc0u) == 0x80u && (p[2] & 0xc0u) == 0x80u) {
+                cp = ((uint32_t)(p[0] & 0x0fu) << 12) | ((uint32_t)(p[1] & 0x3fu) << 6) | (p[2] & 0x3fu);
+                p += 3;
+            } else if ((p[0] & 0xf8u) == 0xf0u && (p[1] & 0xc0u) == 0x80u &&
+                       (p[2] & 0xc0u) == 0x80u && (p[3] & 0xc0u) == 0x80u) {
+                cp = ((uint32_t)(p[0] & 0x07u) << 18) | ((uint32_t)(p[1] & 0x3fu) << 12) |
+                     ((uint32_t)(p[2] & 0x3fu) << 6) | (p[3] & 0x3fu);
+                p += 4;
+            } else {
+                p += 1;
+                continue;
+            }
+            if (cp > 0 && cp <= 0xffffu) {
+                DarwinVirtualEvent ev = {
+                    .kind = DARWIN_VEV_TEXT_INPUT,
+                    .win_id = win_id,
+                    .unicode = cp,
+                };
+                kernel_darwin_windowserver_push_event(&ev);
+            }
+        }
+        return;
+    }
     if (vdisp.has_inner_cb && vdisp.inner_cb.on_ime_commit)
         vdisp.inner_cb.on_ime_commit(vdisp.inner_cb.ctx, win_id, utf8);
 }
@@ -436,7 +489,26 @@ static void cb_minimized(void *ctx, uint32_t win_id, int minimized) {
 
 static void cb_configure(void *ctx, uint32_t win_id, int32_t width, int32_t height, int maximized, int resizing) {
     (void)ctx;
-    if (is_vdisp_win(win_id)) return;
+    if (is_vdisp_win(win_id)) {
+        if (width > 0 && height > 0) {
+            vdisp_lock();
+            VirtualDisplayWindow *w = vdisp_find_win_locked(win_id, 0);
+            if (w) {
+                w->width = width;
+                w->height = height;
+            }
+            vdisp_unlock();
+            DarwinVirtualEvent ev = {
+                .kind = DARWIN_VEV_WINDOW_RESIZE,
+                .win_id = win_id,
+                .x = (double)width,
+                .y = (double)height,
+                .focused = resizing ? 1 : 0,
+            };
+            kernel_darwin_windowserver_push_event(&ev);
+        }
+        return;
+    }
     if (vdisp.has_inner_cb && vdisp.inner_cb.on_configure)
         vdisp.inner_cb.on_configure(vdisp.inner_cb.ctx, win_id, width, height, maximized, resizing);
 }

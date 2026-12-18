@@ -537,7 +537,11 @@ int instance_role(int argc, char **argv) {
         return INSTANCE_FAILED;
     }
     close(WORKER_START_FD);
-    if (!start.unsafe && !getenv("ELFRUN_UNSANDBOXED")) {
+    int want_cocoa_gui = start.gui && strcmp(start.gui, "headless") != 0 &&
+                         strcmp(start.gui, "headless-once") != 0 &&
+                         strcmp(start.gui, "host") != 0 &&
+                         strcmp(start.gui, "framebuffer") != 0;
+    if (!start.unsafe && !want_cocoa_gui && !getenv("ELFRUN_UNSANDBOXED")) {
         int want_hv = 0;
 #if defined(__aarch64__)
         want_hv = !start.engine || strcmp(start.engine, "shadow") != 0;

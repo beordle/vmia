@@ -270,6 +270,8 @@ size_t darwin_windowserver_encode_sls_event(const DarwinVirtualEvent *ev, uint32
     case DARWIN_VEV_KEY_DOWN: sls_type = 10; break; // kCGEventKeyDown
     case DARWIN_VEV_KEY_UP: sls_type = 11; break;   // kCGEventKeyUp
     case DARWIN_VEV_WINDOW_CLOSE: sls_type = 10; break; // Cmd+W keyDown
+    case DARWIN_VEV_WINDOW_RESIZE: sls_type = 15; break; // NSEventTypeApplicationDefined (resize)
+    case DARWIN_VEV_TEXT_INPUT: sls_type = 10; break; // kCGEventKeyDown with Unicode char (IME)
     default: return 0;
     }
     uint32_t flags = 0x100u; // non-coalesced
@@ -285,11 +287,18 @@ size_t darwin_windowserver_encode_sls_event(const DarwinVirtualEvent *ev, uint32
     if (eff_mods & (1u << 3)) flags |= 0x080000u; // Option/Alt
     if (eff_mods & (1u << 6)) flags |= 0x100000u; // Command/Meta
 
-    const WsWindow *win = ws_find_window(wid);
+    WsWindow *win = ws_find_window(wid);
+    if (ev->kind == DARWIN_VEV_WINDOW_RESIZE && ev->x > 0.0 && ev->y > 0.0) {
+        if (win) {
+            win->w = ev->x;
+            win->h = ev->y;
+        }
+        kernel_darwin_windowserver_set_window_logical_size(wid, (uint32_t)ev->x, (uint32_t)ev->y);
+    }
     double ox = (win && win->w > 0.0 && win->h > 0.0) ? win->x : ws_win_x;
     double oy = (win && win->w > 0.0 && win->h > 0.0) ? win->y : ws_win_y;
-    double sx = ev->x + ox;
-    double sy = ev->y + oy;
+    double sx = (ev->kind == DARWIN_VEV_WINDOW_RESIZE) ? ev->x : (ev->x + ox);
+    double sy = (ev->kind == DARWIN_VEV_WINDOW_RESIZE) ? ev->y : (ev->y + oy);
 
     // Modern SkyLight event wire format (_SLEventRecordCreateWithBytesModern):
     // 4-byte big-endian version (2) followed by big-endian TLV fields.
@@ -297,8 +306,8 @@ size_t darwin_windowserver_encode_sls_event(const DarwinVirtualEvent *ev, uint32
     put_be32(out + off, 2u);
     off += 4;
     off = tlv_i32(out, off, 0x37, sls_type);            // event type
-    off = tlv_pt(out, off, 0x38, (float)sx, (float)sy); // screen location (top-left)
-    off = tlv_pt(out, off, 0x39, (float)ev->x, (float)ev->y); // window location
+    off = tlv_pt(out, off, 0x38, (float)sx, (float)sy); // screen location (top-left) or resize size
+    off = tlv_pt(out, off, 0x39, (float)ev->x, (float)ev->y); // window location or resize size
     off = tlv_i64(out, off, 0x3a, time_ns);             // timestamp
     off = tlv_i32(out, off, 0x3b, flags);               // CGEventFlags
     off = tlv_i32(out, off, 0x33, wid);                 // window_id
@@ -315,18 +324,24 @@ size_t darwin_windowserver_encode_sls_event(const DarwinVirtualEvent *ev, uint32
         off = tlv_i32(out, off, 0x03, ev->button);      // button number
         off = tlv_i32(out, off, 0x5b, wid);             // window under mouse pointer
     } else if (ev->kind == DARWIN_VEV_KEY_DOWN || ev->kind == DARWIN_VEV_KEY_UP ||
-               ev->kind == DARWIN_VEV_WINDOW_CLOSE) {
-        uint32_t ch = ws_macos_key_to_char(eff_keycode, eff_mods);
-        off = tlv_i32(out, off, 0x09, eff_keycode);     // keycode (kVK_*)
+               ev->kind == DARWIN_VEV_WINDOW_CLOSE || ev->kind == DARWIN_VEV_TEXT_INPUT) {
+        uint32_t ch = (ev->kind == DARWIN_VEV_TEXT_INPUT)
+                          ? (ev->unicode & 0xffffu)
+                          : ws_macos_key_to_char(eff_keycode, eff_mods);
+        uint32_t kc = (ev->kind == DARWIN_VEV_TEXT_INPUT) ? 0u : eff_keycode;
+        off = tlv_i32(out, off, 0x09, kc);              // keycode (kVK_*)
         off = tlv_i32(out, off, 0x08, 0u);              // autorepeat
         off = tlv_i32(out, off, 0x4c, 0xfcu);           // char_set
         off = tlv_i32(out, off, 0x4d, ch);              // char_code
         off = tlv_i32(out, off, 0x4e, ch);              // orig_char_code
         off = tlv_i32(out, off, 0x52, ch);              // unicode_char
     } else if (ev->kind == DARWIN_VEV_SCROLL) {
-        off = tlv_i32(out, off, 0x0b, (uint32_t)(int32_t)ev->y); // delta axis 1 (Y)
-        off = tlv_i32(out, off, 0x0c, (uint32_t)(int32_t)ev->x); // delta axis 2 (X)
-        off = tlv_i32(out, off, 0x58, 1u);                       // is_continuous
+        // Negate Wayland/Linux convention (positive = down/right) to macOS CGEvent (positive = up/left).
+        int32_t dy = (int32_t)(-ev->scroll_y);
+        int32_t dx = (int32_t)(-ev->scroll_x);
+        off = tlv_i32(out, off, 0x0b, (uint32_t)dy);    // delta axis 1 (Y)
+        off = tlv_i32(out, off, 0x0c, (uint32_t)dx);    // delta axis 2 (X)
+        off = tlv_i32(out, off, 0x58, 1u);              // is_continuous
     }
     return off;
 }
@@ -408,13 +423,17 @@ static size_t ws_build_virtual_display_blob(unsigned char *out, size_t cap,
     };
     memcpy(out + 0x5c, kUuid, 16);
 
-    // Bounds, usable bounds, pixel bounds (0x70, 0x90, 0xb0)
+    uint32_t scale = (uint32_t)kernel_darwin_windowserver_scale();
+    uint32_t pix_w = width * scale;
+    uint32_t pix_h = height * scale;
+
+    // Bounds, usable bounds (points), pixel bounds (0x70, 0x90, 0xb0)
     f64 = (double)width;  memcpy(out + 0x80, &f64, 8);
     f64 = (double)height; memcpy(out + 0x88, &f64, 8);
     f64 = (double)width;  memcpy(out + 0xa0, &f64, 8);
     f64 = (double)height; memcpy(out + 0xa8, &f64, 8);
-    f64 = (double)width;  memcpy(out + 0xc0, &f64, 8);
-    f64 = (double)height; memcpy(out + 0xc8, &f64, 8);
+    f64 = (double)pix_w;  memcpy(out + 0xc0, &f64, 8);
+    f64 = (double)pix_h;  memcpy(out + 0xc8, &f64, 8);
     // Physical size in mm (0xd0)
     f64 = 508.0; memcpy(out + 0xd0, &f64, 8);
     f64 = 286.0; memcpy(out + 0xd8, &f64, 8);
@@ -435,12 +454,12 @@ static size_t ws_build_virtual_display_blob(unsigned char *out, size_t cap,
     u32 = 1;            memcpy(m + 0x0c, &u32, 4); // usable
     u32 = 3;            memcpy(m + 0x10, &u32, 4);
     f32 = 60.0f;        memcpy(m + 0x14, &f32, 4); // refresh = 60 Hz
-    u32 = width;        memcpy(m + 0x18, &u32, 4); // pixel width
-    u32 = height;       memcpy(m + 0x1c, &u32, 4); // pixel height
+    u32 = pix_w;        memcpy(m + 0x18, &u32, 4); // pixel width
+    u32 = pix_h;        memcpy(m + 0x1c, &u32, 4); // pixel height
     u32 = width;        memcpy(m + 0x20, &u32, 4); // point width
     u32 = height;       memcpy(m + 0x24, &u32, 4); // point height
-    u32 = width * 4u;   memcpy(m + 0x28, &u32, 4); // bytes_per_row
-    f32 = 1.0f;         memcpy(m + 0x34, &f32, 4); // scale = 1.0
+    u32 = pix_w * 4u;   memcpy(m + 0x28, &u32, 4); // bytes_per_row
+    f32 = (float)scale; memcpy(m + 0x34, &f32, 4); // scale (1.0 or 2.0 Retina)
     memcpy(m + 0x38, "--------RRRRRRRRGGGGGGGGBBBBBBBB", 32);
     m[0x59] = 8;
     m[0x5d] = 32;
@@ -454,12 +473,12 @@ static size_t ws_build_virtual_display_blob(unsigned char *out, size_t cap,
 
     // 67-byte display footer (0x184..0x1c6)
     unsigned char *f = out + 0x100 + 132;
-    u32 = 0;      memcpy(f + 0x00, &u32, 4); // current_mode_index = 0
-    u32 = 8;      memcpy(f + 0x04, &u32, 4);
-    u32 = 1;      memcpy(f + 0x08, &u32, 4);
-    f64 = 100.0;  memcpy(f + 0x18, &f64, 8);
-    f64 = 100.0;  memcpy(f + 0x28, &f64, 8);
-    f32 = 1.0f;   memcpy(f + 0x30, &f32, 4);
+    u32 = 0;            memcpy(f + 0x00, &u32, 4); // current_mode_index = 0
+    u32 = 8;            memcpy(f + 0x04, &u32, 4);
+    u32 = 1;            memcpy(f + 0x08, &u32, 4);
+    f64 = 100.0;        memcpy(f + 0x18, &f64, 8);
+    f64 = 100.0;        memcpy(f + 0x28, &f64, 8);
+    f32 = (float)scale; memcpy(f + 0x30, &f32, 4);
     u32 = 0x21;   memcpy(f + 0x34, &u32, 4);
     return BLOB_SIZE;
 }
@@ -783,6 +802,7 @@ int darwin_windowserver_rpc(KernelTask *task, uint64_t send_address,
                     win->y = rect[1];
                     win->w = rect[2];
                     win->h = rect[3];
+                    kernel_darwin_windowserver_set_window_logical_size(win->wid, (uint32_t)rect[2], (uint32_t)rect[3]);
                 }
             }
         }

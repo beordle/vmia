@@ -31,11 +31,14 @@ int darwin_carenderserver_notify(struct KernelTask *task, uint32_t server_port,
 typedef void (*DarwinVirtualFrameSink)(void *ctx, uint32_t window_id, uint32_t surface_id,
                                        uint32_t width, uint32_t height,
                                        uint32_t bytes_per_row, uint32_t pixel_format,
-                                       const void *pixels, size_t size);
+                                       int32_t scale, const void *pixels, size_t size);
 void kernel_darwin_windowserver_set_sink(DarwinVirtualFrameSink sink, void *ctx);
 void kernel_darwin_windowserver_set_dump_path(const char *path);
 void kernel_darwin_windowserver_set_active_wid(uint32_t wid);
 uint32_t kernel_darwin_windowserver_active_wid(void);
+void kernel_darwin_windowserver_set_scale(int32_t scale);
+int32_t kernel_darwin_windowserver_scale(void);
+void kernel_darwin_windowserver_set_window_logical_size(uint32_t wid, uint32_t logical_w, uint32_t logical_h);
 void kernel_darwin_windowserver_present_window(const GuestMemory *memory, uint32_t window_id,
                                                uint32_t surface_id, uint32_t width, uint32_t height,
                                                uint32_t bytes_per_row, uint32_t pixel_format,
@@ -77,18 +80,23 @@ typedef enum {
     DARWIN_VEV_FOCUS = 7,
     DARWIN_VEV_WINDOW_CLOSE = 8,
     DARWIN_VEV_MOUSE_DRAG = 9,
+    DARWIN_VEV_WINDOW_RESIZE = 10,
+    DARWIN_VEV_TEXT_INPUT = 11,
 } DarwinVirtualEventKind;
 
 typedef struct {
     DarwinVirtualEventKind kind;
     uint32_t win_id;
-    double x;
-    double y;
+    double x;             // cursor x (or resize width for WINDOW_RESIZE)
+    double y;             // cursor y (or resize height for WINDOW_RESIZE)
+    double scroll_x;      // horizontal scroll delta (Wayland/Linux convention)
+    double scroll_y;      // vertical scroll delta (Wayland/Linux convention)
     uint32_t button;      // 0=left, 1=right, 2=middle
     uint32_t keycode;     // macOS Carbon virtual keycode (kVK_*)
     uint32_t modifiers;   // DISPLAY_MOD_* bitmask
     uint32_t time_ms;
-    int32_t focused;
+    int32_t focused;      // focus state, or resizing flag for WINDOW_RESIZE
+    uint32_t unicode;     // Unicode code point (BMP) for DARWIN_VEV_TEXT_INPUT
 } DarwinVirtualEvent;
 
 void kernel_darwin_windowserver_push_event(const DarwinVirtualEvent *event);

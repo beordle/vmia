@@ -15,6 +15,14 @@ static DarwinVirtualFrameSink ws_frame_sink = NULL;
 static void *ws_frame_sink_ctx = NULL;
 static char ws_frame_dump_path[512];
 static _Atomic uint32_t ws_current_wid = 0;
+static _Atomic int32_t ws_display_scale = 1;
+
+enum { WS_LOGICAL_CAP = 32 };
+static struct {
+    uint32_t wid;
+    uint32_t w;
+    uint32_t h;
+} ws_logical_sizes[WS_LOGICAL_CAP];
 
 static atomic_flag ws_ops_lock = ATOMIC_FLAG_INIT;
 static DarwinVirtualWindowOps ws_win_ops = {0};
@@ -47,6 +55,60 @@ void kernel_darwin_windowserver_set_active_wid(uint32_t wid) {
 
 uint32_t kernel_darwin_windowserver_active_wid(void) {
     return atomic_load_explicit(&ws_current_wid, memory_order_relaxed);
+}
+
+void kernel_darwin_windowserver_set_scale(int32_t scale) {
+    if (scale < 1) scale = 1;
+    if (scale > 2) scale = 2;
+    atomic_store_explicit(&ws_display_scale, scale, memory_order_relaxed);
+}
+
+int32_t kernel_darwin_windowserver_scale(void) {
+    int32_t s = atomic_load_explicit(&ws_display_scale, memory_order_relaxed);
+    return (s >= 1 && s <= 2) ? s : 1;
+}
+
+void kernel_darwin_windowserver_set_window_logical_size(uint32_t wid, uint32_t logical_w, uint32_t logical_h) {
+    if (!wid || !logical_w || !logical_h) return;
+    ws_ops_acquire();
+    size_t empty = WS_LOGICAL_CAP;
+    for (size_t i = 0; i < WS_LOGICAL_CAP; ++i) {
+        if (ws_logical_sizes[i].wid == wid) {
+            ws_logical_sizes[i].w = logical_w;
+            ws_logical_sizes[i].h = logical_h;
+            ws_ops_release();
+            return;
+        }
+        if (ws_logical_sizes[i].wid == 0 && empty == WS_LOGICAL_CAP) empty = i;
+    }
+    if (empty < WS_LOGICAL_CAP) {
+        ws_logical_sizes[empty].wid = wid;
+        ws_logical_sizes[empty].w = logical_w;
+        ws_logical_sizes[empty].h = logical_h;
+    }
+    ws_ops_release();
+}
+
+static int32_t ws_infer_frame_scale(uint32_t wid, uint32_t pixel_w, uint32_t pixel_h) {
+    int32_t host_scale = kernel_darwin_windowserver_scale();
+    if (host_scale <= 1 || (pixel_w & 1u) || (pixel_h & 1u)) return 1;
+    uint32_t lw = 0, lh = 0;
+    ws_ops_acquire();
+    for (size_t i = 0; i < WS_LOGICAL_CAP; ++i) {
+        if (ws_logical_sizes[i].wid == wid) {
+            lw = ws_logical_sizes[i].w;
+            lh = ws_logical_sizes[i].h;
+            break;
+        }
+    }
+    ws_ops_release();
+    // Only mark as 2x Retina when the pixel buffer is at least ~1.8x the logical
+    // window size (so 1x IOSurfaces on a 2x host stay 1:1 in logical points).
+    if (lw > 0 && lh > 0) {
+        if (pixel_w >= lw * 2u - 4u && pixel_h >= lh * 2u - 64u) return 2;
+        return 1;
+    }
+    return 1;
 }
 
 void kernel_darwin_windowserver_set_window_ops(const DarwinVirtualWindowOps *ops) {
@@ -111,8 +173,10 @@ void kernel_darwin_windowserver_present_window(const GuestMemory *memory, uint32
         return;
     }
     uint32_t eff_wid = window_id ? window_id : kernel_darwin_windowserver_active_wid();
+    int32_t eff_scale = ws_infer_frame_scale(eff_wid, width, height);
     if (ws_frame_sink)
-        ws_frame_sink(ws_frame_sink_ctx, eff_wid, surface_id, width, height, row_bytes, pixel_format, buf, size);
+        ws_frame_sink(ws_frame_sink_ctx, eff_wid, surface_id, width, height, row_bytes, pixel_format,
+                      eff_scale, buf, size);
     if (ws_frame_dump_path[0] && row_bytes >= width * 4u && (size_t)height * row_bytes <= size) {
         FILE *fp = fopen(ws_frame_dump_path, "wb");
         if (!fp) {
@@ -221,7 +285,32 @@ void kernel_darwin_windowserver_clear_events(void) {
 //   "win:WID"            -> target subsequent events at virtual window WID (0x40000000 + WID)
 //   "click:X,Y"          -> MOUSE_MOVE + MOUSE_DOWN + MOUSE_UP
 //   "drag:X1,Y1,X2,Y2"   -> MOUSE_MOVE + MOUSE_DOWN + MOUSE_DRAG(mid) + MOUSE_DRAG(end) + MOUSE_UP
+//   "scroll:DX,DY"       -> SCROLL at last cursor position
+//   "resize:W,H"         -> WINDOW_RESIZE
+//   "text:UTF8"          -> TEXT_INPUT (UTF-8 decoded to Unicode codepoints, incl. CJK IME)
 //   "key:MAC_KEYCODE"    -> KEY_DOWN + KEY_UP
+static size_t ws_decode_utf8_cp(const char *s, uint32_t *out_cp) {
+    const unsigned char *u = (const unsigned char *)s;
+    if (!u[0]) return 0;
+    if (u[0] < 0x80u) { *out_cp = u[0]; return 1; }
+    if ((u[0] & 0xe0u) == 0xc0u && (u[1] & 0xc0u) == 0x80u) {
+        *out_cp = ((uint32_t)(u[0] & 0x1fu) << 6) | (u[1] & 0x3fu);
+        return 2;
+    }
+    if ((u[0] & 0xf0u) == 0xe0u && (u[1] & 0xc0u) == 0x80u && (u[2] & 0xc0u) == 0x80u) {
+        *out_cp = ((uint32_t)(u[0] & 0x0fu) << 12) | ((uint32_t)(u[1] & 0x3fu) << 6) | (u[2] & 0x3fu);
+        return 3;
+    }
+    if ((u[0] & 0xf8u) == 0xf0u && (u[1] & 0xc0u) == 0x80u &&
+        (u[2] & 0xc0u) == 0x80u && (u[3] & 0xc0u) == 0x80u) {
+        *out_cp = ((uint32_t)(u[0] & 0x07u) << 18) | ((uint32_t)(u[1] & 0x3fu) << 12) |
+                  ((uint32_t)(u[2] & 0x3fu) << 6) | (u[3] & 0x3fu);
+        return 4;
+    }
+    *out_cp = u[0];
+    return 1;
+}
+
 void kernel_darwin_windowserver_script_events(const char *spec) {
     if (!spec || !*spec) return;
     const char *p = spec;
@@ -266,6 +355,32 @@ void kernel_darwin_windowserver_script_events(const char *spec) {
             kernel_darwin_windowserver_push_event(&g1);
             kernel_darwin_windowserver_push_event(&g2);
             kernel_darwin_windowserver_push_event(&u);
+        } else if (strncmp(p, "scroll:", 7) == 0) {
+            p += 7;
+            char *end = NULL;
+            double dx = strtod(p, &end), dy = 0.0;
+            if (end && *end == ',') dy = strtod(end + 1, &end);
+            if (end) p = end;
+            DarwinVirtualEvent s = {.kind = DARWIN_VEV_SCROLL, .win_id = target_win_id, .scroll_x = dx, .scroll_y = dy};
+            kernel_darwin_windowserver_push_event(&s);
+        } else if (strncmp(p, "resize:", 7) == 0) {
+            p += 7;
+            char *end = NULL;
+            double w = strtod(p, &end), h = 0.0;
+            if (end && *end == ',') h = strtod(end + 1, &end);
+            if (end) p = end;
+            DarwinVirtualEvent r = {.kind = DARWIN_VEV_WINDOW_RESIZE, .win_id = target_win_id, .x = w, .y = h};
+            kernel_darwin_windowserver_push_event(&r);
+        } else if (strncmp(p, "text:", 5) == 0) {
+            p += 5;
+            while (*p && *p != ';') {
+                uint32_t cp = 0;
+                size_t adv = ws_decode_utf8_cp(p, &cp);
+                if (!adv) break;
+                p += adv;
+                DarwinVirtualEvent t = {.kind = DARWIN_VEV_TEXT_INPUT, .win_id = target_win_id, .unicode = cp};
+                kernel_darwin_windowserver_push_event(&t);
+            }
         } else if (strncmp(p, "key:", 4) == 0) {
             p += 4;
             char *end = NULL;

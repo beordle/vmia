@@ -175,6 +175,31 @@ void darwin_gui_stop(DarwinGui *g) {
     free(g);
 }
 
+int darwin_gui_needs_main_loop(const DarwinGui *g) {
+#ifdef VMIA_HAS_COCOA
+    return g && g->cocoa != NULL;
+#else
+    (void)g;
+    return 0;
+#endif
+}
+
+void darwin_gui_run_main_loop(DarwinGui *g) {
+#ifdef VMIA_HAS_COCOA
+    if (g && g->cocoa) cocoa_display_run(g->cocoa);
+#else
+    (void)g;
+#endif
+}
+
+void darwin_gui_quit_main_loop(DarwinGui *g) {
+#ifdef VMIA_HAS_COCOA
+    if (g && g->cocoa) cocoa_display_stop(g->cocoa);
+#else
+    (void)g;
+#endif
+}
+
 static int darwin_gui_dev_save(void *ctx, SnapshotWriter *out) {
     DarwinGui *g = ctx;
     if (!g || !g->wk) return -LINUX_EINVAL;
