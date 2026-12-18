@@ -73,6 +73,12 @@ xcrun clang -O2 -Wall -Wextra -Werror -bundle -arch arm64 -arch arm64e \
     -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework CoreMediaIO \
     -o "$camera_bundle/Contents/MacOS/VMIACamera"
 codesign --force --sign - "$camera_bundle"
+xcrun clang -O2 -Wall -Wextra -Werror -fobjc-arc -dynamiclib -arch arm64 -arch arm64e \
+    -install_name "@rpath/VMIACompositor.dylib" \
+    "$(runtime_sources "$source_dir" guest-compositor)" \
+    -framework AppKit -framework CoreGraphics -framework IOSurface -framework Metal -framework QuartzCore \
+    -o "$build_dir/VMIACompositor.dylib"
+codesign --force --sign - "$build_dir/VMIACompositor.dylib"
 if xcrun --sdk iphonesimulator --show-sdk-path >/dev/null 2>&1; then
     xcrun --sdk iphonesimulator clang -O2 -Wall -Wextra -Werror -fobjc-arc -dynamiclib \
         -target arm64-apple-ios18.0-simulator -I "$source_dir" \

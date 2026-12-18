@@ -1216,6 +1216,9 @@ guest/darwin/VMIAAudio/VMIAAudio.c
 [guest-camera]
 guest/darwin/VMIACamera/VMIACamera.c
 
+[guest-compositor]
+guest/darwin/VMIACompositor/VMIACompositor.m
+
 [guest-sim-framebuffer]
 guest/darwin/VMIASimFramebuffer/VMIASimFramebuffer.m
 
