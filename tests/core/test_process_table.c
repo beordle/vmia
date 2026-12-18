@@ -1487,10 +1487,11 @@ static void check_ptrace_step3_fixes(void) {
     int32_t victim = fork_of(&table, 1);
     CHECK_EQ(kernel_ptable_ptrace_attach(&table, tracer, victim, KERNEL_PTRACE_SEIZE, 1u << 20, &root), 0);
     kernel_ptable_exit(&table, tracer, EXITED_0);
-    LinuxSignalfdSiginfo sigs[4];
-    int32_t tids[4];
-    CHECK_EQ(kernel_ptable_take_signals(&table, victim, sigs, tids, 4), 1);
-    CHECK_EQ(sigs[0].ssi_signo, 9);
+    LinuxSignalfdSiginfo info;
+    int32_t tid = 0;
+    CHECK(kernel_ptable_take_signal(&table, victim, &tid, &info));
+    CHECK_EQ(info.ssi_signo, 9u);
+    CHECK(!kernel_ptable_take_signal(&table, victim, &tid, &info)); // SIGKILL once, nothing else
 
     // 2. Traced non-main thread exit reports its real exit(code) status to tracer.
     int32_t t_tracer = fork_of(&table, 1);
