@@ -124,6 +124,9 @@ The first public development line. Everything below is new to users of this repo
   that runs): how to find what a hung program waits for, from `vmia exec`. A process stopped by
   `SIGSTOP` while in a call shows that call, one stopped while it ran shows where it was, and a
   zombie reads `-1 0x0 0x0`, as on Linux.
+- `mov %cs, ...` and `mov %ss, ...` in 64-bit code run at native speed: each was executed by the
+  worker, about 500 times slower than the instruction. Wine stores both on every Windows system
+  call, so a Windows program under Wine spends less time in the worker (`tests/linux/segment_read.c`).
 - `--debug shadow-perfmap` no longer kills the guest with `SIGSYS` in the worker's system call
   filter: the map is opened before the filter is installed, and the instance's processes all write it.
 - `/proc/PID/fd` of another process lists every descriptor it has open: it stopped at 4096.
