@@ -3244,6 +3244,10 @@ static int restore_description(KernelSnapshotRestore *restore, RestoreState *sta
             guest_resource_close(resource);
             return FAIL(restore, error, "cannot share session description %u", id);
         }
+        // A snapshot keeps no mount of a file it remakes by itself (a tmpfs file, an image's): it
+        // is of the mount whose file system holds it (GuestFdResource.mount_id).
+        const KernelMount *mount = resource.mount_id ? NULL : kernel_files_file_mount(restore->files, &resource);
+        if (mount) resource.mount_id = mount->mountinfo_id;
         if (!(restored->file = guest_file_create(restore->files->table, resource))) return FAIL(restore, -LINUX_ENOMEM, "out of memory");
         restored->kind = kind;
     }

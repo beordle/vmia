@@ -269,7 +269,14 @@ const char *kernel_mount_relative_path(const KernelMount *mount, const char *pat
 const KernelMount *kernel_files_find_mount(const KernelFiles *files, const char *path, const char **rest);
 // Resolve name and ownership using the same retained directory node.
 int kernel_files_directory_info(KernelFiles *files, int fd, char *out, size_t cap, KernelStat *status);
-int kernel_files_has_bind_fd(const KernelFiles *files, uint32_t id);
+// Whether an open file of the process holds the mount `id` (GuestFdResource.mount_id): a
+// detached mount stays in the table while one does, as Linux's mount lives while a file's f_path
+// refers to it.
+int kernel_files_has_mount_fd(const KernelFiles *files, uint32_t id);
+// The mount open file `file` is of: the one it was opened through (GuestFdResource.mount_id),
+// attached or detached, or, for a file of no path, the attached mount whose file system claims it
+// (KernelFsOps.owns). NULL when none is.
+const KernelMount *kernel_files_file_mount(const KernelFiles *files, const GuestFdResource *file);
 // The absolute guest path of the directory open as `fd`.
 int kernel_files_directory_path(KernelFiles *files, int fd, char *out, size_t cap);
 // Makes directory `node` of `mount` the working directory, recording its path as the file system
@@ -351,6 +358,10 @@ void kernel_path_release(KernelPath *path);
 // the table moved meanwhile (KernelPath.layout), when it is found again; NULL when it is gone. For
 // what a call does with the mount after an operation that may sleep (an open).
 const KernelMount *kernel_path_mount(const KernelPath *path);
+// Records in `file`, just opened by walking `path`, the mount it was opened through and whether it
+// is that mount's root (GuestFdResource.mount_id, mount_root). A magic link's file keeps its own:
+// it is the file the link names, opened through whatever mount that was.
+void kernel_path_stamp(const KernelPath *path, GuestFdResource *file);
 // After a call that changed the entry `path` names (made, removed or renamed it, or changed its
 // mode, owner or attributes), once its file system made the change: what the directory entry
 // cache (core/fs/dcache.h) knew of it is forgotten, in this process and, through the instance's

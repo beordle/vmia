@@ -118,22 +118,27 @@ static int open_resolved_link(const KernelPath *path, uint64_t kflags, uint32_t 
         char *redirect = link ? link->target : NULL;
         int result = mount->open_tree(mount->fs, path->rest, kflags, out, redirect);
         if (result == KERNEL_FS_LINK && redirect) link->length = strlen(redirect);
+        if (!result) kernel_path_stamp(path, &out->resource);
         return result;
     }
-    if (path->whole) return mount->ops->open_whole(mount->fs, path->node, path->rest, kflags, out, link);
-    if (!mount->ops->open) return -LINUX_ENOENT;
-    int error = mount->ops->open(mount->fs, path->node, path->rest, kflags, mode, owner, out);
-    // The open may have slept (a FIFO's), and the table moved meanwhile: a mount taken out since
-    // has no lower layer or bind to see to (Linux's open keeps the file of a lazy unmount).
-    if (!(mount = kernel_path_mount(path))) return error;
-    const KernelMount *lower = mount->fallback;
-    if (error == -LINUX_ENOENT && lower && lower->ops->open && !(kflags & KOPEN_CREAT)) {
-        char inside[KERNEL_PATH_MAX];
-        int where = fallback_path(path, inside, sizeof(inside));
-        if (!where) error = lower->ops->open(lower->fs, lower->root, inside, kflags, mode, owner, out);
-        else if (where == KERNEL_RESTART_EXCLUSIVE) error = where;
+    int error;
+    if (path->whole) {
+        error = mount->ops->open_whole(mount->fs, path->node, path->rest, kflags, out, link);
+    } else if (!mount->ops->open) {
+        return -LINUX_ENOENT;
+    } else {
+        error = mount->ops->open(mount->fs, path->node, path->rest, kflags, mode, owner, out);
+        // The open may have slept (a FIFO's), and the table moved meanwhile: a mount taken out
+        // since has no lower layer to see to (Linux's open keeps the file of a lazy unmount).
+        const KernelMount *lower = (mount = kernel_path_mount(path)) ? mount->fallback : NULL;
+        if (error == -LINUX_ENOENT && lower && lower->ops->open && !(kflags & KOPEN_CREAT)) {
+            char inside[KERNEL_PATH_MAX];
+            int where = fallback_path(path, inside, sizeof(inside));
+            if (!where) error = lower->ops->open(lower->fs, lower->root, inside, kflags, mode, owner, out);
+            else if (where == KERNEL_RESTART_EXCLUSIVE) error = where;
+        }
     }
-    if (!error && mount->bind_origin) out->resource.bind_mount_id = mount->mountinfo_id;
+    if (!error) kernel_path_stamp(path, &out->resource);
     return error;
 }
 
@@ -149,7 +154,22 @@ static int stat_resource(const GuestFdResource *resource, KernelStat *out) {
     return 0;
 }
 
-static int stat_resolved_link(const KernelPath *path, int nofollow, KernelStat *out, KernelFsLink *link) {
+// Where a stat's file is in the mount tree, for statx: its mount's id (KernelMount.mountinfo_id,
+// as /proc/self/mountinfo numbers it; 0 where it is not known, as of a pipe, which no mount has)
+// and whether the file is that mount's root (KernelPath.mount_root, GuestFdResource.mount_root).
+typedef struct {
+    uint32_t mount_id;
+    int mount_root;
+} StatPlace;
+
+static StatPlace place_of_file(const GuestFdResource *file) {
+    return (StatPlace){file->mount_id, file->mount_root != 0};
+}
+
+// The stat of what `path` names, and, with `place`, where it is when that is not the path's own
+// place: a magic link's file is wherever it was opened.
+static int stat_resolved_link(const KernelPath *path, int nofollow, KernelStat *out, KernelFsLink *link,
+                              StatPlace *place) {
     const KernelMount *mount = path->mount;
     if (path->whole == KERNEL_PATH_OPEN_READ) return mount->stat_tree(mount->fs, path->rest, 0, out, NULL);
     if (path->whole) return mount->ops->stat_whole(mount->fs, path->node, path->rest, nofollow, out, link);
@@ -168,6 +188,7 @@ static int stat_resolved_link(const KernelPath *path, int nofollow, KernelStat *
         result = open_resolved(path, KOPEN_PATH, &opened);
         if (!result) {
             result = stat_resource(kernel_opened_resource(&opened), out);
+            if (place) *place = place_of_file(kernel_opened_resource(&opened));
             kernel_opened_release(&opened);
         }
     }
@@ -175,7 +196,7 @@ static int stat_resolved_link(const KernelPath *path, int nofollow, KernelStat *
 }
 
 static int stat_resolved(const KernelPath *path, int nofollow, KernelStat *out) {
-    return stat_resolved_link(path, nofollow, out, NULL);
+    return stat_resolved_link(path, nofollow, out, NULL, NULL);
 }
 
 // After a call on a whole path (KERNEL_PATH_WHOLE) gave `error`: 0 when that is the call's answer;
@@ -210,22 +231,16 @@ static int use_call_file(KernelFiles *files, int fd, unsigned which, GuestFileDe
     return kernel_call_file_use(kernel_current, files->table, fd, which, out);
 }
 
-static int stat_file(KernelFiles *files, int fd, KernelStat *out) {
+static int stat_file(KernelFiles *files, int fd, KernelStat *out, StatPlace *place) {
     GuestFileDescription *file;
     int error = use_file(files, fd, &file);
     if (error) return error;
-    error = stat_resource(guest_file_resource(file), out);
+    const GuestFdResource *resource = guest_file_resource(file);
+    error = stat_resource(resource, out);
+    if (place && !error) *place = place_of_file(resource);
     guest_file_release(file);
     return error;
 }
-
-// Where a stat's file is in the mount tree, for statx: its mount's id (KernelMount.mountinfo_id,
-// as /proc/self/mountinfo numbers it; 0 where it is not known, as of an open file, which keeps no
-// mount) and whether the file is that mount's root (KernelPath.mount_root).
-typedef struct {
-    uint32_t mount_id;
-    int mount_root;
-} StatPlace;
 
 static int stat_name(KernelFiles *files, int dirfd, char name[KERNEL_PATH_MAX], uint64_t flags,
                      KernelStat *out, const KernelMount **mount, StatPlace *place, char *absolute,
@@ -233,12 +248,13 @@ static int stat_name(KernelFiles *files, int dirfd, char name[KERNEL_PATH_MAX], 
     if (mount) *mount = NULL;
     if (place) *place = (StatPlace){0};
     if (!*name && (flags & KERNEL_AT_EMPTY_PATH) && dirfd != KERNEL_AT_FDCWD)
-        return stat_file(files, dirfd, out);
+        return stat_file(files, dirfd, out, place);
     KernelPath path;
     KernelFsLink link;
     unsigned walked;
     // A whole-path server can return stat directly but not the resolved guest name.
     unsigned whole = absolute ? 0 : KERNEL_PATH_WHOLE, links = 0;
+    StatPlace opened_place = {0}; // a magic link's file's (stat_resolved_link)
     unsigned walk = (flags & KERNEL_AT_EMPTY_PATH ? KERNEL_PATH_EMPTY_OK : 0) |
                     (flags & KERNEL_AT_SYMLINK_NOFOLLOW ? 0 : KERNEL_PATH_FOLLOW);
     int error;
@@ -247,12 +263,14 @@ again:
     error = kernel_path_resolve_whole(files, dirfd, name, walk | whole, &path, out, &walked);
     if (error) return error;
     if (!out->mode)
-        error = stat_resolved_link(&path, (flags & KERNEL_AT_SYMLINK_NOFOLLOW) && !path.trailing_slash, out, &link);
+        error = stat_resolved_link(&path, (flags & KERNEL_AT_SYMLINK_NOFOLLOW) && !path.trailing_slash, out, &link,
+                                   &opened_place);
     if (resolve_again(&path, error, &link, name, &whole, &links, walked)) goto again;
     if (!error && path.trailing_slash && !is_directory(out)) error = -LINUX_ENOTDIR;
     if (!error && absolute) error = kernel_path_guest_name(&path, absolute, capacity);
     if (mount) *mount = path.mount;
-    if (place && !error) *place = (StatPlace){path.mountinfo_id, path.mount_root && !*path.rest};
+    if (place && !error)
+        *place = path.magic ? opened_place : (StatPlace){path.mountinfo_id, path.mount_root && !*path.rest};
     kernel_path_release(&path);
     return error;
 }
@@ -564,20 +582,20 @@ static int64_t open_tmpfile(KernelFiles *files, const GuestMemory *memory, const
             : !mount->ops->tmpfile ? -LINUX_EOPNOTSUPP
                                    : mount->ops->tmpfile(mount->fs, path.node, path.rest, kflags & ~(uint64_t)KOPEN_TMPFILE,
                                                          made, &opened);
-    if (!error) stamp_file_owner(&path, kernel_opened_resource(&opened), &dir, have_dir, made);
+    if (!error) {
+        stamp_file_owner(&path, kernel_opened_resource(&opened), &dir, have_dir, made);
+        kernel_path_stamp(&path, &opened.resource);
+    }
     kernel_path_release(&path);
     return error ? error : kernel_files_install(files->table, &opened, kflags);
 }
 
 // Whether what a magic link opened is a file of the mount that holds the link: RESOLVE_NO_XDEV's
 // question, which Linux's nd_jump_link asks of the link's target. The mount's file system opened
-// it (KernelFsOps.owns: a pipe or a socket is no mount's), through this mount and not another bind
-// of it (GuestFdResource.bind_mount_id).
+// it through this mount and not another bind of it (GuestFdResource.mount_id: a pipe or a socket
+// is no mount's).
 static int opened_on(const KernelPath *path, const KernelOpened *opened) {
-    const KernelMount *mount = kernel_path_mount(path);
-    const GuestFdResource *file = kernel_opened_resource(opened);
-    return mount && mount->ops->owns && mount->ops->owns(mount->fs, file) &&
-           file->bind_mount_id == (mount->bind_origin ? mount->mountinfo_id : 0);
+    return kernel_opened_resource(opened)->mount_id == path->mountinfo_id;
 }
 
 int64_t kernel_files_openat_guarded(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6],
@@ -799,7 +817,7 @@ static int64_t sys_statx(KernelFiles *files, const GuestMemory *memory, const ui
 
 static int64_t sys_fstat(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
     KernelStat status;
-    int error = stat_file(files, (int)args[0], &status);
+    int error = stat_file(files, (int)args[0], &status, NULL);
     return error ? error : put_stat(files, memory, args[1], &status);
 }
 

@@ -1759,8 +1759,11 @@ static int fill_fdinfo(ProcFdInfo *info) {
     if (guest_file_async(file)->async) flags |= KOPEN_FASYNC;
     // Seekable files have a position. A stream's offset is always zero.
     int64_t offset = ops && ops->lseek && !(flags & KOPEN_PATH) ? ops->lseek(resource->metadata, 0, 1) : 0;
+    // The mount the file was opened through (GuestFdResource.mount_id), or a pipe's pipefs.
     char mount[32] = {0};
-    if ((status.mode & 0170000u) == 0010000u && ops && ops->statfs) {
+    if (resource->mount_id) {
+        snprintf(mount, sizeof(mount), "mnt_id:\t%u\n", resource->mount_id);
+    } else if ((status.mode & 0170000u) == 0010000u && ops && ops->statfs) {
         KernelStatfs filesystem = {0};
         if (!ops->statfs(resource->metadata, &filesystem) && filesystem.f_type == KERNEL_PIPEFS_MAGIC)
             snprintf(mount, sizeof(mount), "mnt_id:\t%d\n", KERNEL_PIPEFS_MOUNT_ID);
@@ -2084,6 +2087,10 @@ static int open_descriptor(KernelProcFs *fs, int32_t pid, int fd, uint64_t flags
         const GuestFdResource *resource = guest_file_resource(file);
         error = resource->ops && resource->ops->reopen ? resource->ops->reopen(resource->metadata, flags, &out->resource)
                                                         : -LINUX_ENOSYS;
+        if (!error) { // a new description of the same file, at the same place (GuestFdResource.mount_id)
+            out->resource.mount_id = resource->mount_id;
+            out->resource.mount_root = resource->mount_root;
+        }
         if (error == -LINUX_ENOSYS) {
             ProcFdPath path = {0};
             if (!kernel_file_stat(file, &path.status) && (path.status.mode & 0170000u) == 0140000u) {

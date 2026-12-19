@@ -339,7 +339,14 @@ struct GuestFdResource {
     GuestFileKind kind;
     void (*close)(GuestFdResource resource);
     const KernelFileOps *ops;
-    uint32_t bind_mount_id;
+    // The mount the file was opened through (KernelMount.mountinfo_id), as Linux's struct file
+    // keeps f_path.mnt: a bind mount's own, not its source's, and the same once a lazy unmount
+    // took it out of the tree. Set where an open walks a path (kernel_path_stamp); 0 for a file of
+    // no path (a pipe, a socket, an anonymous file), whose mount is the one whose file system
+    // claims it, if any (kernel_files_file_mount). mount_root: the file is that mount's root
+    // (statx's STATX_ATTR_MOUNT_ROOT of a descriptor).
+    uint32_t mount_id;
+    unsigned mount_root;
     unsigned immutable_data;
 };
 

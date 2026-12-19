@@ -862,8 +862,46 @@ set-user-ID 位去掉，有组执行位时 set-group-ID 位也去掉（`kernel_m
 
 路径解析在 `KernelPath.mount_root` 记下走到的是不是所在挂载的根（剩余路径为空），`statx` 按路径查时报
 `STATX_MNT_ID`（`KernelMount.mountinfo_id`，和 `/proc/self/mountinfo` 的编号相同）和
-`STATX_ATTR_MOUNT_ROOT`。它跟着挂载走，不跟着文件：bind 挂载的源在原处不是根。没有做：按描述符
-（`AT_EMPTY_PATH`）查时两者都不报，打开的描述不记得它的挂载（Linux 的 `f_path`）。
+`STATX_ATTR_MOUNT_ROOT`。它跟着挂载走，不跟着文件：bind 挂载的源在原处不是根。按描述符查见下一节。
+
+### 打开的文件记得它的挂载（`GuestFdResource.mount_id`）
+
+Linux 的 `struct file` 带着 `f_path`（挂载和目录项），打开时定下，之后不变：`statx(fd, "", AT_EMPTY_PATH)`
+的 `stx_mnt_id`、`/proc/PID/fdinfo` 的 `mnt_id:`、`RESOLVE_NO_XDEV` 对魔术链接的判断都读它，懒卸载
+（`MNT_DETACH`）后的挂载也因为文件还引用它而留着。
+
+这里打开的文件描述（`GuestFdResource`）记下 `mount_id`（经过的挂载的 `KernelMount.mountinfo_id`）和
+`mount_root`（是不是该挂载的根）。规则：
+
+- **只在一处定下。** 凡是走路径的打开（`open_resolved_link` 的三条路：逐级、整条路径、`open_tree`；
+  `O_TMPFILE`）成功后调用 `kernel_path_stamp`，记下 `KernelPath` 的挂载身份。下层（overlay 的
+  `KernelMount.fallback`）打开的文件记上层的挂载，和 Linux 的 overlayfs 一样；魔术链接（`KernelPath.magic`）
+  打开的是它指向的文件，不改写；procfs 经 `/proc/PID/fd/N` 重新打开（`KernelFileOps.reopen`）得到的新描述
+  沿用原文件的。别的进程经 `SCM_RIGHTS` 送来、在这里按挂载重新接手的文件（`kernel_files_adopt*`）记接手
+  的挂载；快照自己重建的文件（tmpfs、映像）记持有它的文件系统的挂载。
+- **只在一处查。** `kernel_files_file_mount` 按 `mount_id` 找挂载表项（同号时取没有卸下的那个，和
+  `kernel_path_mount` 一样）；`mount_id` 为 0 的文件（管道、socket、匿名文件，没有路径）才按
+  `KernelFsOps.owns` 问哪个挂上的文件系统认领它。目录描述符取节点（`directory_of`）、`/proc/PID/fd` 的
+  路径（`kernel_files_describe_file_mount`）、跨进程传文件的挂载键（`kernel_files_mount_key`）、`execve`
+  的 `nosuid`（`kernel_files_mount_flags`）、Darwin 的卷信息都经它，先问该挂载的文件系统，再问它的下层。
+  之前这些地方各自扫一遍挂载表、逐个问 `owns`，并且只有经 bind 挂载打开时才记一个 `bind_mount_id`。
+- **挂载跟着文件活。** 卸下的挂载在工作目录、根或任何打开的文件还引用它时留在表里
+  （`purge_detached`，`kernel_files_has_mount_fd`），不再只限 bind 挂载；`fork` 把这样的实例挂载一并带给子
+  进程（启动时的挂载表项本来就整份复制）。不带 `MNT_DETACH` 的卸载在本进程有文件引用时是 `EBUSY`（bind
+  挂载；其他类型由 `KernelFsType.busy` 在实例范围判断）。
+
+`statx` 经魔术链接（`/proc/self/fd/N`）查时报它指向的文件的位置，不是 procfs 的。
+
+检查：`tests/linux/file_mount.c`（L，`shadow-file-mount`）：根文件系统、tmpfs 和它的 bind 挂载上的文件，
+描述符和路径的 `stx_mnt_id` 一致、bind 的不是源的、挂载根的 `STATX_ATTR_MOUNT_ROOT`、`fdinfo` 的
+`mnt_id:`、魔术链接，以及 bind 和 tmpfs 各自懒卸载之后（含 `fork` 出的子进程）仍是原来的挂载。本机与
+worker 一致；改之前 worker 按描述符查时不报挂载号。
+
+没有做：文件只记挂载，不记目录项。文件的名字仍由各文件系统自己记（`KernelFsOps.describe_file`：宿主
+文件系统记宿主路径，tmpfs 的节点记父节点），所以 `rename` 之后 `/proc/self/fd` 的路径对不对取决于文件系
+统；inotify 需要的"文件在哪个目录、叫什么名字"仍要在这之上建。快照不记 `mount_id`：按路径保存的文件恢复
+时重新打开，自然得到挂载；bind 挂载上的 tmpfs 文件恢复后记成持有它的第一个挂载。路径解析里对缺失目录的
+字面回退（`fallback_may_hold`）是挂载点下没有目录时的需要，与文件的挂载无关，没有动。
 
 ### 目录的 `getdents`、procfs 的 `lseek`
 

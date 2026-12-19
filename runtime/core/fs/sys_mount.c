@@ -313,7 +313,7 @@ int64_t kernel_sys_umount(KernelFiles *files, const GuestMemory *memory, const u
         uint32_t id = KERNEL_RUNTIME_MOUNT_ID_BASE + record.id;
         if ((files->fs->cwd.mount && files->fs->cwd.mount->mountinfo_id == id) ||
             (files->fs->root.mount && files->fs->root.mount->mountinfo_id == id) ||
-            kernel_files_has_bind_fd(files, id)) return -LINUX_EBUSY;
+            kernel_files_has_mount_fd(files, id)) return -LINUX_EBUSY;
     }
     if (!(flags & MNT_DETACH) && type && type->busy) {
         if ((files->fs->cwd.mount && files->fs->cwd.mount->runtime_id == record.id) ||

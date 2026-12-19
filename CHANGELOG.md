@@ -78,7 +78,10 @@ The first public development line. Everything below is new to users of this repo
 - Signal-driven I/O (`F_SETOWN`, `F_SETSIG`, `O_ASYNC`, and `FIOSETOWN`/`SIOCSPGRP`/`FIOGETOWN`/
   `SIOCGPGRP` through `ioctl`) on AF_UNIX sockets: `SIGIO` when data or a connection arrives and when
   the peer shuts down or closes, kept in snapshots. `statx` reports `STATX_MNT_ID` and
-  `STATX_ATTR_MOUNT_ROOT` for a path; terminals answer `TCGETS2` and `TCSETS2`/`TCSETSW2`/`TCSETSF2`.
+  `STATX_ATTR_MOUNT_ROOT` for a path and for an open file (the mount it was opened through, a bind
+  mount's own, kept after a lazy unmount, also in `/proc/PID/fdinfo`'s `mnt_id:`); terminals answer
+  `TCGETS2` and `TCSETS2`/`TCSETSW2`/`TCSETSF2`, and keep the speeds `BOTHER` sets. `/proc/PID/status`
+  shows `VmLck`.
 
 ### Changed
 
@@ -152,6 +155,10 @@ The first public development line. Everything below is new to users of this repo
   at a NUL.
 - A blocking `read`, `write`, `ioctl`, `sendfile` or `splice` that another thread's `close` races
   keeps working on the file it started with, as on Linux.
+- A `write` to an in-memory file by a process without `CAP_FSETID` clears its set-user-ID bit (and
+  set-group-ID where group execute is set), as `truncate` does; `tee` and a `splice` between two
+  pipes move their bytes under both pipes' locks, so a reader beside them sees none twice or out of
+  order; a `read` of a pipe takes all it holds, not 64 KiB at most.
 
 ### Known limitations
 

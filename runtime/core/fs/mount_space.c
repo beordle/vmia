@@ -490,13 +490,14 @@ static void remove_entry(KernelFsContext *files, unsigned index) {
     if (files->root.mount > gone && files->root.mount <= &files->mounts[files->mount_count]) --files->root.mount;
 }
 
-// Gives back the detached mounts that the working directory is not in.
+// Gives back the detached mounts that neither the working directory, the root nor an open file is
+// in (GuestFdResource.mount_id), as Linux's lazy unmount lets a mount go once nothing refers to it.
 static void purge_detached(KernelFiles *state) {
     KernelFsContext *files = state->fs;
     for (unsigned i = files->mount_count; i-- > 0;) {
         KernelMount *mount = &files->mounts[i];
         if (!mount->detached || files->cwd.mount == mount || files->root.mount == mount) continue;
-        if (mount->bind_origin && kernel_files_has_bind_fd(state, mount->mountinfo_id)) continue;
+        if (kernel_files_has_mount_fd(state, mount->mountinfo_id)) continue;
         if (mount->type && mount->type->keep_detached && mount->type->keep_detached(mount->fs, mount->root)) continue;
         remove_entry(files, i);
     }
