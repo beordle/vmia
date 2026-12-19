@@ -328,7 +328,7 @@ macOS 和 Windows 上的原地执行（macOS 的原地静态 PIE、双映射 JIT
 | 在 CPU 时间和 TAI 上睡眠 | `clock_nanosleep` 在 `CLOCK_PROCESS_CPUTIME_ID` 上是 `EOPNOTSUPP`、在 `CLOCK_TAI` 上是 `EINVAL`（`core/task/clock.c` 的 `kernel_clock_nanosleep_guest`）；Linux 两者都能睡（线程自己的 CPU 时钟上 Linux 也是 `EOPNOTSUPP`，`tests/linux/clocks.c`） | 前者同 CPU 时间的定时器（下一行）：按最早可能到期的墙钟时间醒来，再采样 `kernel_process_cpu`；后者是 `CLOCK_REALTIME` 加 TAI 偏移 |
 | CPU 时间的定时器 | `ITIMER_VIRTUAL`、`ITIMER_PROF` 是 `ENOSYS`，`CLOCK_PROCESS_CPUTIME_ID`、`CLOCK_THREAD_CPUTIME_ID` 的 `timer_create` 是 `EINVAL`（`core/task/timer.c`）；macOS worker 原来借宿主 `setitimer` 有前两种，随定时器进 core 一起没有了 | 31-timers.md 2.5：`HostProc.cpu_time` 采样，定时器线程按最早可能到期的墙钟时间醒来 |
 | tmpfs：容量 | 一个实例所有 tmpfs 共 16384 个节点、16384 个名字（`KERNEL_TMPFS_NODES`、`KERNEL_TMPFS_ENTRIES`），超过时 `ENOSPC`；记录放在实例共享内存里（约 7 MiB，按需分页）（`core/fs/tmpfs.h`） | 按需扩展的记录区 |
-| overlayfs：属主和权限 | 运行时没有 `chown`，复制上提的文件和目录属于 guest 的用户；之后对它们的检查按副本的属主，所以非 root 的 guest 可以在复制上提过的 root 目录里建文件。以写方式打开下层文件时按下层文件的权限检查 | 有 `chown` 之后复制属主 |
+| ~~overlayfs：属主和权限~~ | ~~复制上提的文件和目录属于 guest 的用户~~ | 已消除：复制上提把属主、属组和模式一起复制到上层（`copy_attributes`），上层用自己的方式保存（宿主目录的属主记录）；`tests/linux/run.sh` 的 `shadow-overlay-users` 和 2026-12-19 的手工验证（下层 1234:4321 的文件和目录复制上提后属主不变，nobody 仍写不进）。真正丢属主的是镜像的安装：`vmia import` 和 `vmia shell` 下载的镜像把 tar 里的 uid、gid 和 set-ID 位全丢了，同日修复（15-credentials.md 第 4 节） |
 | overlayfs：复制上提 | 一次复制整个文件（大文件也是）；之前以只读打开的描述符继续读旧数据；非目录的 `st_ino` 在复制上提后改变；下层的硬链接复制上提后不再共享 | 按需：元数据先上提、数据延迟复制，见 overlayfs 的 `metacopy` |
 | overlayfs：目录改名 | 下层有的目录改名是 `EXDEV`（没有 `redirect_dir`）；打开的 overlay 目录按路径记位置，目录被改名后它看到的是新路径上的东西 | 需要时实现 redirect 标记 |
 | `/proc/self/fd/N` 的描述 | 宿主文件的路径经 worker 的回调（`describe_host_file`）取得 | `KernelFileOps` 加 `describe` 槽位，打开它的文件系统负责 |

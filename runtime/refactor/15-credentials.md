@@ -142,6 +142,7 @@ Every file has a guest owner, group and mode. Where they are kept depends on the
 | Host directory, Windows (`windows/`) | the NTFS extended attribute `VMIA.OWNER` (`NtQueryEaFile`, `NtSetEaFile`); without it, the standard user | the whole mode (07777) in the attribute, the host keeps none; without it, what the worker reports today |
 | tmpfs | its inodes | its inodes |
 | imagefs (rootfs packs) | the records of an `ELFROOT3` image, which the packer takes from the tar headers; root for older images | the records |
+| An image directory (`vmia import`, `vmia shell`'s download) | the tar headers' owner and group, in the same `user.vmia.owner` record, written when the image is unpacked (`host/posix/state_dir.c`, `record_owner`); Windows unpacks into a pack, whose records hold them | the permission and sticky bits on the host file; set-user-ID and set-group-ID in the record |
 | overlayfs | the layer the file is in; copy-up copies owner, group and mode to the upper layer, which stores them as its own kind does | the same |
 | FUSE | what the daemon reports; `chown` is a `SETATTR` | the same |
 | procfs, sysfs, devfs, `/etc` identity files | root, as Linux shows them (`/proc/PID` the process's effective ids) | fixed |
@@ -177,6 +178,16 @@ and mode (or says to remove it, when the file is back to the standard user witho
 `--user` identity at launch (root by default). So a host directory mounted into a fresh instance
 looks owned by the guest's default user, and the instance's first process can use it as before.
 Files that the guest creates as another user, or `chown`s, get the attribute.
+
+**Images.** An image's files are root's unless the archive says otherwise, so unpacking one writes
+a record only for an entry that is not root's and plain: its owner, group and set-ID bits (a
+directory's after everything in it, before its mode can forbid the write). Before 2026-12-19 the
+unpacker kept only the permission bits: Alpine's `/etc/shadow` (`root:shadow`, 0640) showed as
+`root:root`, and a set-user-ID program as a plain one. An image unpacked then keeps that view until
+it is imported again. Where the host file system keeps no records the files stay the standard
+user's, as `tar` run by a user who cannot `chown` unpacks them. The upper layer of `vmia shell` is
+the guest's `/` as overlayfs shows it, so it is made 0755 (`instance_make_guest_root`), and one an
+earlier vmia made 0700 is opened up: before, no guest user but root could list `/`.
 
 **File systems without extended attributes** (FAT, some network file systems; `ENOTSUP` from the
 host): every file belongs to the standard user, and a `chown` that would change the owner or the

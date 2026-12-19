@@ -86,6 +86,10 @@ The first public development line. Everything below is new to users of this repo
   allows), `/proc/cmdline`, `/proc/devices`, `/proc/sys/kernel/random/uuid`, `cap_last_cap`,
   `overflowuid`/`overflowgid` and other read-only sysctls, and `/proc/sys/user/max_user_namespaces`,
   which `unshare(CLONE_NEWUSER)` and `clone` obey per namespace as Linux does (`ENOSPC`).
+- `vmia import` and the image `vmia shell` downloads keep the archive's owners, groups and
+  set-user-ID and set-group-ID bits (Alpine's `/etc/shadow` is `root:shadow` again), and every guest
+  user, not only root, can list `vmia shell`'s `/`. Images imported before keep their old view until
+  imported again.
 - `msync`, `mincore`, `mlock` and `madvise` treat a `PROT_NONE` mapping as mapped; `execve` takes an
   ELF executable whose header has no size or version, or whose program headers lie outside its
   loaded segments, as Linux does.
