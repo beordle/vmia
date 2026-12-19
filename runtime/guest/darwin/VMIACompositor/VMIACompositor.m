@@ -932,29 +932,38 @@ static NSEvent *vmia_fix_event(NSApplication *app, NSEvent *event, BOOL *consume
                     NSPoint fixedLoc = NSMakePoint(localX, f.size.height - localY);
                     g_mouse_screen_pt = NSMakePoint(f.origin.x + fixedLoc.x, f.origin.y + fixedLoc.y);
                     g_has_mouse_screen_pt = YES;
-                    if (fabs(loc.x - fixedLoc.x) > 0.5 || fabs(loc.y - fixedLoc.y) > 0.5) {
-                        NSInteger clicks = (et == NSEventTypeMouseMoved) ? 0 : event.clickCount;
-                        float press = (et == NSEventTypeMouseMoved) ? 0.0f : event.pressure;
-                        NSEvent *fixed = [NSEvent mouseEventWithType:et
-                                                            location:fixedLoc
-                                                       modifierFlags:event.modifierFlags
-                                                           timestamp:event.timestamp
-                                                        windowNumber:w.windowNumber
-                                                             context:nil
-                                                         eventNumber:event.eventNumber
-                                                          clickCount:clicks
-                                                            pressure:press];
-                        if (fixed) {
-                            CGEventRef fcg = fixed.CGEvent;
-                            if (fcg) {
-                                NSScreen *fscr = w.screen ?: [NSScreen mainScreen];
-                                CGFloat fscreenH = (fscr && fscr.frame.size.height > 0.0) ? fscr.frame.size.height : 1080.0;
-                                CGEventSetLocation(fcg, CGPointMake(g_mouse_screen_pt.x, fscreenH - g_mouse_screen_pt.y));
-                                CGEventSetIntegerValueField(fcg, kCGMouseEventWindowUnderMousePointer, w.windowNumber);
-                                CGEventSetIntegerValueField(
-                                    fcg, kCGMouseEventWindowUnderMousePointerThatCanHandleThisEvent, w.windowNumber);
-                            }
-                            event = fixed;
+                    NSScreen *fscr = w.screen ?: [NSScreen mainScreen];
+                    CGFloat fscreenH = (fscr && fscr.frame.size.height > 0.0) ? fscr.frame.size.height : 1080.0;
+                    CGPoint fixedScreenTopLeft = CGPointMake(g_mouse_screen_pt.x, fscreenH - g_mouse_screen_pt.y);
+                    // Build the corrected NSEvent from a mutated copy of the real CGEvent so BOTH
+                    // CGEventGetLocation / kCGMouseEventWindowUnderMousePointer (used by NSMenu /
+                    // NSMenuTrackingSession) AND NSEvent.locationInWindow are exact.
+                    CGEventRef fixedCG = CGEventCreateCopy(cgEv);
+                    if (fixedCG) {
+                        CGEventSetLocation(fixedCG, fixedScreenTopLeft);
+                        CGEventSetIntegerValueField(fixedCG, (CGEventField)51, w.windowNumber);
+                        CGEventSetIntegerValueField(fixedCG, kCGMouseEventWindowUnderMousePointer, w.windowNumber);
+                        CGEventSetIntegerValueField(
+                            fixedCG, kCGMouseEventWindowUnderMousePointerThatCanHandleThisEvent, w.windowNumber);
+                        NSEvent *cgFixed = [NSEvent eventWithCGEvent:fixedCG];
+                        CFRelease(fixedCG);
+                        if (cgFixed &&
+                            fabs(cgFixed.locationInWindow.x - fixedLoc.x) <= 2.0 &&
+                            fabs(cgFixed.locationInWindow.y - fixedLoc.y) <= 2.0) {
+                            event = cgFixed;
+                        } else if (fabs(loc.x - fixedLoc.x) > 0.5 || fabs(loc.y - fixedLoc.y) > 0.5) {
+                            NSInteger clicks = (et == NSEventTypeMouseMoved) ? 0 : event.clickCount;
+                            float press = (et == NSEventTypeMouseMoved) ? 0.0f : event.pressure;
+                            NSEvent *fixed = [NSEvent mouseEventWithType:et
+                                                                location:fixedLoc
+                                                           modifierFlags:event.modifierFlags
+                                                               timestamp:event.timestamp
+                                                            windowNumber:w.windowNumber
+                                                                 context:nil
+                                                             eventNumber:event.eventNumber
+                                                              clickCount:clicks
+                                                                pressure:press];
+                            if (fixed) event = fixed;
                         }
                     }
                 }
