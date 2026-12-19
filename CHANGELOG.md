@@ -95,6 +95,14 @@ The first public development line. Everything below is new to users of this repo
 
 ### Fixed
 
+- x86-64 guests on Linux: a thread that unmaps its own stack and then exits (Android's bionic
+  `pthread_exit`) no longer crashes vmia; `setpriority(PRIO_PROCESS, tid)` now sets that thread's
+  nice value, as on Linux; an FS- or GS-relative operand with a 32-bit address size (`67` prefix)
+  adds the segment base in full; `mmap` takes a free address hint below vmia's own arena;
+  `vm.mmap_rnd_bits`, `vm.mmap_rnd_compat_bits` and `kernel.randomize_va_space` are there on every
+  host; a thread created without `CLONE_FILES` uses its own descriptor table for `mmap`, `fork`
+  and `exec`.
+
 - On Linux, a guest's extended-attribute calls (`setxattr`, `getxattr`, `listxattr`, `removexattr`
   and their `l` and `f` forms) on files in host directories no longer end the whole instance with
   `SIGSYS` (status 159): `apk add` of a package that sets a file capability

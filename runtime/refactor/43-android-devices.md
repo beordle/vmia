@@ -59,6 +59,27 @@ ARM64 Linux 和 Apple Silicon macOS 的设备测试已通过。ARM64 Linux 使�
 
 较早版本的图形检查中，实际 `screencap` 得到 720×1280 纯黑图像，用户 0 为 `RUNNING_LOCKED`。ReDroid 10 的 OMX HAL 和 `mediaserver` 都是 32 位 ARM 可执行文件，当前 Apple Silicon HV 的 64 位 guest 路径无法执行。SystemUI 等待 `media.player` 并触发 ANR。启动脚本仅在克隆的 `/system/lib64/android.hardware.media.omx@1.0.so` 中把 `IOmxStore::getService` 的重试参数改为 false，令已有的缺失服务处理返回，避免该等待永久阻塞；这不提供 OMX 或 `media.player`。脚本也在克隆的 vold 中恢复 SIGCHLD 的正常处理，以便 FUSE helper 可以被回收。两处补丁都检查原始指令字节，不能匹配时立即失败；原镜像保持不变。
 
+## x86-64 ReDroid 在 Linux shadow 上
+
+ReDroid 10 的 amd64 镜像层（`sha256:e58234ab5af56e8e8e67cb69874b3fde74facaf307993e30adbb1a318900ca06`）由
+`tests/android/unpack_layer.py` 解包，保留符号链接，属主写在 `user.vmia.owner`。在 Linux x86-64 宿主的 shadow 引擎上，
+init 起完属性服务、servicemanager、surfaceflinger 和 zygote64；zygote 预加载完类、资源和共享库后 fork 出
+system_server。一路修的都是 Linux 人格本身，每项先有原生通过、旧 vmia 失败的客体测试：
+
+- `mmap` 的地址提示只要在窗口内且空闲就照用，arena 以下也一样（ART 的 boot.art 固定地址；`smoke.c` 的 `mmap-low-hint`）。
+- `vm.mmap_rnd_bits`、`vm.mmap_rnd_compat_bits`、`kernel.randomize_va_space` 在每个宿主都有，范围按客体架构（init 设熵）。
+- 不带 `CLONE_FILES` 的线程用自己的描述符表做 mmap、fork 和 exec（crash_dump；`clone_thread_files.c`）。
+- 带 `67` 前缀的 FS/GS 操作数先把偏移截成 32 位，再加完整的段基址（ART 的 `Thread::InitCpu`，`mov r14, gs:[eax]`；`escape.c` 的 `arch_gs`）。
+- 线程解除自己栈的映射后再 `exit`（bionic 的 `__exit_with_stack_teardown`）：引擎回到客体时在红区以下暂存跳转目标，
+  缺页时由 `finish_restore` 用状态里的寄存器替它完成返回，不再依赖识别某个 libc 的指令（`stack_teardown.c`）。
+- nice 值属于线程：`setpriority(PRIO_PROCESS, tid)` 只改那个线程，新线程继承创建者的值，PRIO_PGRP 和 PRIO_USER
+  覆盖所有匹配的线程（system_server 的 `HandlerThread` 设自己线程的优先级失败即退出；`thread_priority.c`）。
+- `/dev/kmsg`（下节）：init 和 logd 的内核日志。
+
+尚未做：`reboot(2)` 结束实例、libprocessgroup 杀进程组时的 cgroup `cgroup.procs`、`ioprio_set`、
+`CLOCK_BOOTTIME_ALARM` 的 timerfd、`/dev/cpuset`、`syslog(2)` 与 `/proc/kmsg`、lmkd。macOS x86_64、Windows 和
+WebAssembly 上这些修复只编译过，未运行 ReDroid。
+
 ## /dev/kmsg
 
 实例有一个内核日志环（`core/fs/kmsg.c`，放在实例共享内存里，`HOST_KMSG_BYTES`，默认 128 KiB），所有宿主共用。
