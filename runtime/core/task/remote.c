@@ -151,12 +151,12 @@ int64_t kernel_remote_fd_link(KernelTask *task, int32_t pid, int fd, char *out, 
     return r;
 }
 
-int64_t kernel_remote_fd_list(KernelTask *task, int32_t pid, int32_t *fds, size_t max_fds) {
-    if (!task || !fds || !max_fds) return -LINUX_EINVAL;
+int64_t kernel_remote_fd_list(KernelTask *task, int32_t pid, int first, int32_t *fds, size_t max_fds) {
+    if (!task || !fds || !max_fds || first < 0) return -LINUX_EINVAL;
     size_t cap = max_fds * sizeof(int32_t);
     if (cap > KERNEL_TRANSFER_BLOCK) cap = (KERNEL_TRANSFER_BLOCK / sizeof(int32_t)) * sizeof(int32_t);
     KernelRemoteRequest request = {.answerer = KERNEL_REMOTE_MEMORY, .op = KERNEL_REMOTE_FD_LIST,
-                                   .target = pid, .length = cap};
+                                   .target = pid, .address = (uint64_t)(unsigned)first, .length = cap};
     return kernel_remote_call(task, &request, NULL, fds, cap);
 }
 
@@ -199,11 +199,13 @@ static void serve_for(KernelProcessTable *table, KernelTask *relay, int64_t host
                 result = (int64_t)(out - 1);
             }
         } else if (request.op == KERNEL_REMOTE_FD_LIST) {
-            size_t max_n = KERNEL_TRANSFER_BLOCK / sizeof(int32_t);
+            size_t max_n = (request.length < KERNEL_TRANSFER_BLOCK ? request.length : KERNEL_TRANSFER_BLOCK) /
+                           sizeof(int32_t);
             int32_t *dst = (int32_t *)bytes;
             size_t n = 0;
-            if (process->files && process->files->table) {
-                for (int fd = guest_fd_next(process->files->table, 0); fd >= 0 && n < max_n;
+            int first = request.address > INT32_MAX ? -1 : (int)request.address;
+            if (first >= 0 && process->files && process->files->table) {
+                for (int fd = guest_fd_next(process->files->table, first); fd >= 0 && n < max_n;
                      fd = guest_fd_next(process->files->table, fd + 1))
                     dst[n++] = fd;
             }

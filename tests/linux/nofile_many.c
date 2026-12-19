@@ -31,15 +31,18 @@ static int failed;
         }                                                                                          \
     } while (0)
 
-static int count_proc_fds(void) {
-    DIR *dir = opendir("/proc/self/fd");
+// The entries of a /proc/PID/fd directory.
+static int count_fd_entries(const char *path) {
+    DIR *dir = opendir(path);
     if (!dir) return -1;
     int count = 0;
     for (struct dirent *entry; (entry = readdir(dir));)
         if (entry->d_name[0] != '.') ++count;
     closedir(dir);
-    return count - 1; // the directory's own
+    return count;
 }
+
+static int count_proc_fds(void) { return count_fd_entries("/proc/self/fd") - 1; } // the directory's own
 
 int main(int argc, char **argv) {
     struct rlimit limit;
@@ -81,13 +84,24 @@ int main(int argc, char **argv) {
     CHECK(fcntl(top, F_GETFD) == 0, "fcntl(F_GETFD) of %d", top);
     errno = 0;
     CHECK(fcntl(base, F_DUPFD, top) < 0 && errno == EMFILE, "F_DUPFD at %d with it taken", top);
-    // A fork child has every one of them.
+    // A fork child has every one of them, and its /proc/PID/fd lists them all to another process.
+    int gate[2];
+    CHECK(!pipe(gate), "pipe");
     pid_t child = fork();
     if (!child) {
         if (fcntl(last, F_GETFD) < 0 || fcntl(top, F_GETFD) < 0) _exit(1);
         struct rlimit own;
-        _exit(getrlimit(RLIMIT_NOFILE, &own) || own.rlim_cur != limit.rlim_cur ? 2 : 0);
+        if (getrlimit(RLIMIT_NOFILE, &own) || own.rlim_cur != limit.rlim_cur) _exit(2);
+        char go;
+        _exit(read(gate[0], &go, 1) == 1 ? 0 : 3);
     }
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/fd", (int)child);
+    int listed = count_fd_entries(path);
+    CHECK(listed >= many + 4, "%s lists %d descriptors, more than %d are open", path, listed, many + 4);
+    CHECK(write(gate[1], "g", 1) == 1, "release the child");
+    close(gate[0]);
+    close(gate[1]);
     int status;
     CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status),
           "fork child: status %#x", status);

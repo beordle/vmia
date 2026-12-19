@@ -1658,15 +1658,30 @@ static int descriptor_entries(const KernelProcFs *fs, const Target *target, Proc
         if (kind != DIR_FD) return -LINUX_EACCES;
         int error = may_see_descriptors(target);
         if (error) return error;
-        enum { MAX_REMOTE_FDS = KERNEL_TRANSFER_BLOCK / sizeof(int32_t) };
-        int32_t *fds = malloc(MAX_REMOTE_FDS * sizeof(*fds));
-        if (!fds) return -LINUX_ENOMEM;
-        int64_t n = kernel_remote_fd_list(kernel_current, target->view.process.id, fds, MAX_REMOTE_FDS);
-        if (n < 0) {
-            free(fds);
-            return (int)n;
+        // A transfer block at a time, each from the one after the last: as many as are open.
+        enum { REMOTE_BATCH = KERNEL_TRANSFER_BLOCK / sizeof(int32_t) };
+        int32_t *fds = NULL;
+        size_t n = 0, capacity = 0;
+        for (;;) {
+            if (capacity - n < REMOTE_BATCH) {
+                int32_t *grown = realloc(fds, (capacity + REMOTE_BATCH) * sizeof(*fds));
+                if (!grown) {
+                    free(fds);
+                    return -LINUX_ENOMEM;
+                }
+                fds = grown;
+                capacity += REMOTE_BATCH;
+            }
+            int first = n ? fds[n - 1] + 1 : 0;
+            int64_t got = kernel_remote_fd_list(kernel_current, target->view.process.id, first, fds + n, REMOTE_BATCH);
+            if (got < 0) {
+                free(fds);
+                return (int)got;
+            }
+            n += (size_t)got;
+            if ((size_t)got < REMOTE_BATCH || n >= GUEST_FD_LIMIT) break;
         }
-        size_t total = 2 + (size_t)n;
+        size_t total = 2 + n;
         if (!(*entries = malloc(total * sizeof(**entries)))) {
             free(fds);
             return -LINUX_ENOMEM;
@@ -1674,7 +1689,7 @@ static int descriptor_entries(const KernelProcFs *fs, const Target *target, Proc
         (*entries)[0] = (KernelDirEntry){".", process_ino(id, kind), KERNEL_DT_DIR};
         (*entries)[1] = (KernelDirEntry){"..", process_ino(id, INO_DIRECTORY), KERNEL_DT_DIR};
         *count = 2;
-        for (int64_t i = 0; i < n; ++i) {
+        for (size_t i = 0; i < n; ++i) {
             KernelDirEntry *entry = &(*entries)[(*count)++];
             *entry = (KernelDirEntry){.ino = process_ino(id, base + (unsigned)fds[i]), .type = type};
             snprintf(entry->name, sizeof(entry->name), "%d", fds[i]);

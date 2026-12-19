@@ -243,6 +243,7 @@ int (*host_mapping)(void *obj, HostMapSource *out);         // 阶段 4e 的 mem
 - `RLIMIT_NOFILE`：Linux worker 在 broker 把它自己的宿主限制提到硬限制（`host/linux/broker.c` 的 `raise_file_limit`）之前读调用者的（`worker/linux_x86_64.c` 的 `caller_nofile`），存进进程表（`kernel_ptable_set_nofile`），实例的每个进程从它开始，与原生子进程继承父进程的一样；`RLIM_INFINITY` 和超过 `1 << 20` 的都记成 `1 << 20`。没有调用者限制的宿主（Windows、WebAssembly、ESP32）用 Linux 的默认值，软 1024、硬 524288（`GUEST_FD_DEFAULT_*`）。macOS 的 Darwin guest 仍是 4096（`DARWIN_FD_LIMIT`，`host/darwin/darwin_guest.c`），它的 spawn 文件动作也以此为界。
 - `setrlimit`/`prlimit64` 按 Linux 的 `do_prlimit`：软大于硬是 `EINVAL`，然后硬大于 `nr_open` 是 `EPERM`；非特权进程提高硬限制是 `EPERM`。降低软限制不关已开的高号描述符，只是此后 `dup2` 到它以上 `EBADF`、`F_DUPFD` 以上 `EINVAL`、新开 `EMFILE`。
 - 用到上限的地方改为读表：`poll` 的 `nfds` 超过软限制是 `EINVAL`（`do_sys_poll`）；`select` 把 `nfds` 截到表现在的大小（`fdt->max_fds`），集合按 `nfds` 分配，不再是栈上的 4096 位；`epoll_wait` 一次最多收 4096 个事件（少于要的是任何一次等待都可能的结果）；`close_range` 只走开着的描述符；`SCM_RIGHTS` 在途数以发送者的软限制为界（`ETOOMANYREFS`，`unix_scm_inflight`）。
+- 别的进程的 `/proc/PID/fd` 经它的宿主进程的中继列出（`core/task/remote.c` 的 `KERNEL_REMOTE_FD_LIST`），一次最多一个传输块（`KERNEL_TRANSFER_BLOCK`，4096 个号）；原先只问一次，列到 4096 个就停了。现在从上一批最后一个号的下一个接着问，直到一批没装满（`procfs.c` 的 `descriptor_entries`）。
 - `/proc/PID/status` 的 `FDSize` 是表现在的大小，`/proc/PID/limits` 的 "Max open files" 是进程的限制（它设过的，否则实例的）。`/proc/PID` 下的 inode 号由 `pid << 16 | what` 改为 `pid << 32 | what`，因为描述符链接和 fdinfo 的号要放得下 `1 << 20` 个描述符。
 - 快照：每个进程的软限制本来就在快照里（`snapshot.c`），硬限制不在，恢复后是恢复者的调用者的（不低于软限制）。快照的写入和预检（`session_format.c`、`preflight.c`）不再有按 `GUEST_FD_LIMIT` 定长的栈数组：每个成员的描述符引用按记录的顺序增长，重复的描述符号用一个位图拒绝。
 

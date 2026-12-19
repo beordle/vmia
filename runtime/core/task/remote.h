@@ -29,7 +29,7 @@ enum {
     KERNEL_REMOTE_TRAP,        // thread `address` of the process looks at the trap its tracer set
                                // (kernel_signal_trap): PTRACE_INTERRUPT
     KERNEL_REMOTE_FD_LINK,     // describe fd `address` of target process into output (NUL-terminated)
-    KERNEL_REMOTE_FD_LIST,     // list open int32_t fd numbers of target process into output
+    KERNEL_REMOTE_FD_LIST,     // list open int32_t fd numbers of target process, from `address` up, into output
     KERNEL_REMOTE_THREAD_OPS = 16,
 };
 
@@ -51,7 +51,10 @@ int64_t kernel_remote_read(struct KernelTask *task, int32_t pid, uint32_t space,
 int64_t kernel_remote_write(struct KernelTask *task, int32_t pid, uint32_t space, uint64_t address,
                             const void *buffer, size_t size, int force);
 int64_t kernel_remote_fd_link(struct KernelTask *task, int32_t pid, int fd, char *out, size_t capacity);
-int64_t kernel_remote_fd_list(struct KernelTask *task, int32_t pid, int32_t *fds, size_t max_fds);
+// The open descriptors of process `pid` from `first` up, at most `max_fds` (and at most a transfer
+// block's worth) in one call: their count, or a negative errno. A caller that wants them all calls
+// again from the last one + 1 while a call fills what it may hold.
+int64_t kernel_remote_fd_list(struct KernelTask *task, int32_t pid, int first, int32_t *fds, size_t max_fds);
 
 // The relay of `process`'s host process (`relay`, its stand-in task, holding the SIGNAL class's
 // locks, or the host's lock): answers the memory requests made of it.
