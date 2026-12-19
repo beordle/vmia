@@ -74,7 +74,19 @@ system_server。一路修的都是 Linux 人格本身，每项先有原生通过
   缺页时由 `finish_restore` 用状态里的寄存器替它完成返回，不再依赖识别某个 libc 的指令（`stack_teardown.c`）。
 - nice 值属于线程：`setpriority(PRIO_PROCESS, tid)` 只改那个线程，新线程继承创建者的值，PRIO_PGRP 和 PRIO_USER
   覆盖所有匹配的线程（system_server 的 `HandlerThread` 设自己线程的优先级失败即退出；`thread_priority.c`）。
+- 没有 `CAP_SYS_NICE` 的线程可在 `RLIMIT_NICE` 之内调低 nice（`20 - nice` 不超过软限制；init 给所有进程设 40）：
+  应用的 `QueuedWork` 线程取 `THREAD_PRIORITY_FOREGROUND`（-2），失败即抛 SecurityException 退出（`thread_priority.c`，以客体 root 运行）。
+- 自有描述符表的线程 fork 时（debuggerd 的伪线程先关闭自己表里的全部描述符，再 fork 出 crash_dump），子进程的
+  `after_fork` 覆盖父进程 `fork_prepare` 过的全部描述，即线程表的和进程表的；在子进程有了自己的 pid 之后、
+  线程表成为进程表之前进行。此前只有线程表的描述收到通知，进程表里的 Binder 描述在子进程里被当作父进程的关闭，
+  结束了 audioserver 的 Binder 端点，servicemanager 随即报告 `media.audio_policy` 死亡，system_server 的
+  Watchdog 等它不到而杀死自己（`devices.c` 的 `binder_death_order` 第二遍）。
 - `/dev/kmsg`（下节）：init 和 logd 的内核日志。
+
+在本机（x86-64 Linux 容器）上 `getprop sys.boot_completed` 于启动后约 110 秒返回 `1`，20 秒后复读仍为 `1`；
+此时 `dumpsys activity processes` 有 34 个进程记录，`service list` 有 149 个服务，当前用户为 0。启动命令是
+`vmia run --root INIT.pack:rw -v SYSTEM:/system:immutable -v VENDOR:/vendor:immutable ... /init androidboot.hardware=redroid`，
+其中 init 的 ramdisk 由 `tests/android/launch_tmpfs_init.c` 搭起；还没有把它做成仓库里的脚本和检查。
 
 尚未做：`reboot(2)` 结束实例、libprocessgroup 杀进程组时的 cgroup `cgroup.procs`、`ioprio_set`、
 `CLOCK_BOOTTIME_ALARM` 的 timerfd、`/dev/cpuset`、`syslog(2)` 与 `/proc/kmsg`、lmkd。macOS x86_64、Windows 和

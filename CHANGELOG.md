@@ -102,6 +102,11 @@ The first public development line. Everything below is new to users of this repo
   `vm.mmap_rnd_bits`, `vm.mmap_rnd_compat_bits` and `kernel.randomize_va_space` are there on every
   host; a thread created without `CLONE_FILES` uses its own descriptor table for `mmap`, `fork`
   and `exec`.
+- Linux: a fork by a thread with a descriptor table of its own no longer closes, in the child,
+  what only the process's table held as if the parent closed it (Android's debuggerd ended the
+  Binder services of the process it dumped); without `CAP_SYS_NICE` a thread may lower its nice
+  value as far as `RLIMIT_NICE` allows. With these, Android 10 (ReDroid, x86-64) boots to
+  `sys.boot_completed` on the Linux shadow engine.
 
 - On Linux, a guest's extended-attribute calls (`setxattr`, `getxattr`, `listxattr`, `removexattr`
   and their `l` and `f` forms) on files in host directories no longer end the whole instance with
