@@ -181,9 +181,10 @@ typedef struct KernelFsOps {
     // fchdir. Returns 0 with an owned node, or -LINUX_ENOTDIR.
     int (*node_of)(void *fs, const GuestFdResource *file, KernelFsNode *out);
     void (*node_release)(void *fs, KernelFsNode node);
+    // `owns` says whether this file system opened `file`: what a file that no walk of this
+    // process opened (one received from another process) is claimed by (kernel_files_file_mount).
     // A file of this file system that travels between processes of the instance as a host
-    // handle (SCM_RIGHTS, core/net/unix_socket.c): `owns` says whether this file system opened
-    // `file`, and `adopt` makes `handle`, the host's copy of such a file another process sent,
+    // handle (SCM_RIGHTS, core/net/unix_socket.c) is one, and `adopt` makes `handle`, the host's copy of such a file another process sent,
     // this process's open file of the same file system again (it takes `handle`), so that it is
     // the directory, path and file it was there: fchdir, openat and /proc/self/fd answer for it
     // as Linux does. NULL: the file arrives as a plain host file.

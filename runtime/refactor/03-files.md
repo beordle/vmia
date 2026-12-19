@@ -881,8 +881,12 @@ Linux 的 `struct file` 带着 `f_path`（挂载和目录项），打开时定�
   的挂载；快照自己重建的文件记它所在的文件系统的挂载（tmpfs 文件记该 tmpfs 的挂载，映像文件记根挂载）。
   单元测试里模拟打开的辅助函数也同样调用 `kernel_path_stamp`。
 - **只在一处查。** `kernel_files_file_mount` 按 `mount_id` 找挂载表项（同号时取没有卸下的那个，和
-  `kernel_path_mount` 一样）；`mount_id` 为 0 的文件（管道、socket、匿名文件，没有路径）才按
-  `KernelFsOps.owns` 问哪个挂上的文件系统认领它。目录描述符取节点（`directory_of`）、`/proc/PID/fd` 的
+  `kernel_path_mount` 一样）；`mount_id` 为 0 的文件才按 `KernelFsOps.owns` 问哪个挂上的文件系统认领它。
+  这类文件有两种：没有文件系统的（管道、socket、匿名文件，没人认领），和不经本进程的路径打开的文件
+  系统文件：别的进程经 `SCM_RIGHTS` 送来、经实例的存储视图接手的 tmpfs 文件（Linux 的文件带着发送方
+  的挂载，它可能不在接收方的命名空间里）、`TIOCGPTPEER` 打开的伪终端副本。所以 `owns` 的范围和
+  `describe_file` 一致：tmpfs 认领它自己的文件（同一存储、同一挂载），devfs 认领设备、伪终端和它的存储
+  （`/dev/shm`）里的文件。认领不靠探测（不去试 `node_of`）。目录描述符取节点（`directory_of`）、`/proc/PID/fd` 的
   路径（`kernel_files_describe_file_mount`）、跨进程传文件的挂载键（`kernel_files_mount_key`）、`execve`
   的 `nosuid`（`kernel_files_mount_flags`）、Darwin 的卷信息都经它，先问该挂载的文件系统，再问它的下层。
   之前这些地方各自扫一遍挂载表、逐个问 `owns`，并且只有经 bind 挂载打开时才记一个 `bind_mount_id`。

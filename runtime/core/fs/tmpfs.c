@@ -2635,6 +2635,11 @@ static int tmpfs_node_of(void *instance, const GuestFdResource *resource, Kernel
 
 static void tmpfs_node_release(void *instance, KernelFsNode node) { (void)instance, (void)node; }
 
+// A file of this tmpfs, however it came to the process: opened here, or received from another
+// process through the instance's view of the store (kernel_tmpfs_adopt_description), which no
+// mount of this process opened (GuestFdResource.mount_id).
+static int tmpfs_owns(void *instance, const GuestFdResource *resource) { return own_file(instance, resource) != NULL; }
+
 // A tmpfs is what its store's mount of its name holds, which a snapshot saves (kernel_tmpfs_snapshot_save):
 // its kind and name are what the restoring worker must mount at the same place.
 static int tmpfs_snapshot(void *instance, KernelFsSnapshot *out) {
@@ -2698,6 +2703,7 @@ const KernelFsOps kernel_tmpfs_ops = {
     .lookup = tmpfs_lookup,
     .cache_policy = tmpfs_cache_policy,
     .node_of = tmpfs_node_of,
+    .owns = tmpfs_owns,
     .node_release = tmpfs_node_release,
     .describe_file = tmpfs_describe_file,
     .tmpfile = tmpfs_tmpfile,

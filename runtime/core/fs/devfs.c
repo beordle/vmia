@@ -649,7 +649,11 @@ static int devfs_describe_file(void *instance, const GuestFdResource *file, char
 }
 
 static int devfs_owns(void *instance, const GuestFdResource *file) {
-    return file->ops == &device_ops || kernel_generated_owns(&kernel_devfs_ops, instance, file);
+    const KernelDevFs *fs = instance;
+    // The files devfs_describe_file names: devices, its generated directories, pseudo-terminals
+    // (one TIOCGPTPEER opens with no walk) and the files of its storage (/dev/shm).
+    return file->ops == &device_ops || kernel_generated_owns(&kernel_devfs_ops, instance, file) ||
+           (fs->pseudo_terminals && kernel_pty_file(file)) || (fs->storage && kernel_tmpfs_ops.owns(fs->storage, file));
 }
 
 // A device file another process shared: the device its description names.
