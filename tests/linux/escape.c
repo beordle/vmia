@@ -185,7 +185,7 @@ static void expect_survival(const char *name, long (*fn)(void)) {
     run(fn, &result);
 }
 
-enum { SI_KERNEL_CODE = 0x80, SEGV_MAPERR_CODE = 1, ILL_ILLOPN_CODE = 2, ENOSYS_CODE = 38 };
+enum { SI_KERNEL_CODE = 0x80, SEGV_MAPERR_CODE = 1, ILL_ILLOPN_CODE = 2 };
 
 static int has_ospke(void) {
     unsigned a, b, c, d;
@@ -200,9 +200,12 @@ static void test_int(const char *name) {
     if (!strcmp(name, "int_4")) expect_signal(name, case_int_4, SIGSEGV, SI_KERNEL_CODE, at_int_4 + 2, -1);
     if (!strcmp(name, "int_0x81")) expect_signal(name, case_int_0x81, SIGSEGV, SI_KERNEL_CODE, at_int_0x81, 0);
     if (!strcmp(name, "int1")) expect_signal(name, case_int1, SIGTRAP, -1, at_int1 + 1, -1);
+    // A 64-bit process's int $0x80 is a call of the IA-32 table, as Linux's IA32_EMULATION has it
+    // (refactor/57-ia32.md): getpid. A host kernel built without it answers -ENOSYS, so natively only
+    // that the process survives.
     if (!strcmp(name, "int_0x80")) {
         if (host) expect_survival(name, case_int_0x80);
-        else expect_result(name, case_int_0x80, -ENOSYS_CODE);
+        else expect_result(name, case_int_0x80, (long)getpid());
     }
     if (!strcmp(name, "sysenter")) {
         if (host) expect_survival(name, case_sysenter);
