@@ -684,6 +684,13 @@ X86ShadowSpace *x86_shadow_init_why(const X86ShadowHost *host, const char **why)
     shadow_code_spaces_init(&engine->spaces, &spaces, engine);
     shadow_translations_init(&engine->translations, &lock_ops, engine);
     engine->trace_faults = debug_option("shadow-faults") != NULL;
+    const char *sites = debug_option("shadow-trap-sites");
+    if (sites) {
+        engine->trap_sites = with.allocate_tables(sizeof(X86TrapSite) * X86_TRAP_SITES);
+        double seconds = *sites ? strtod(sites, NULL) : 0;
+        engine->trap_sites_every_ns = seconds > 0 ? (int64_t)(seconds * 1e9) : 0;
+        engine->trap_sites_next_ns = engine->host.monotonic_ns() + engine->trap_sites_every_ns;
+    }
     // Before anything is translated (x86_table_index).
     x86_64_table_hash_select(1);
     if (allocate_tables(engine)) {
@@ -819,6 +826,7 @@ void x86_shadow_rebind(X86ShadowSpace *engine, GuestMemory *memory, const GuestW
     // Another process's: its counts start from none (and a fork child's from its parent's,
     // x86_shadow_fork_space), as a new engine's would.
     set_counts(engine, NULL);
+    if (engine->trap_sites) memset(engine->trap_sites, 0, sizeof(X86TrapSite) * X86_TRAP_SITES);
     engine->host.memory = memory;
     engine->host.window = *window;
     engine->watch.memory = memory;
@@ -2843,13 +2851,26 @@ static int on_compat_cpu(X86ShadowSpace *engine, const X86ThreadState *state) {
     return engine->host.run_compat && state->segment_selectors[1] == X86_USER32_CS;
 }
 
+static void note_site(X86ShadowSpace *engine, uint64_t guest_rip, unsigned kind, unsigned op); // trap sites, below
+enum { SITE_SAFE_POINT = 0xf0, SITE_WRITE_WATCH = 0xf1, SITE_FAULT = 0xf2, SITE_EXIT = 0xf3 };
+
 static uintptr_t continue_learning(X86ShadowSpace *engine, X86ThreadState *state, uintptr_t patch_site, uintptr_t learn_jump,
                                    uintptr_t link_jump) {
+    // --debug shadow-trap-sites: where translated code left for the engine to find its next block
+    // (by that block's guest RIP), and from what: a direct branch not linked yet or not linkable,
+    // a branch that learns its targets, or neither (an indirect branch the table missed, a return).
+    // From shared code it adds 4 (shared), and 8 when the site is one the process may not link
+    // (share_quiet).
+    uintptr_t site = patch_site ? patch_site : learn_jump;
+    int quiet = share_quiet(engine, site);
+    if (engine->trap_sites)
+        note_site(engine, thread_block_id(state), SITE_EXIT,
+                  (patch_site ? 1u : learn_jump ? 2u : 0u) | (site && in_shared(engine, site) ? 4u : 0u) | (quiet ? 8u : 0u));
     // The epoch of the code the branch is in, which the thread ran since it last left the engine:
     // continue_unlocked, and leave_locked, give the thread the current one.
     uint64_t ran = state->epoch;
     // A site of shared code this process may not link goes on to its target alone (share_quiet).
-    if (share_quiet(engine, patch_site ? patch_site : learn_jump)) patch_site = learn_jump = 0;
+    if (quiet) patch_site = learn_jump = 0;
     // The guest single-steps (its TF): a SIGTRAP after each instruction that ran with TF set at its
     // start, as Linux sends it for the CPU's #DB (si_addr the next instruction's), then the next
     // instruction alone (X86ThreadState.single_rip, X86TranslateRequest.step).
@@ -2942,9 +2963,141 @@ uintptr_t x86_64_shadow_resolve_learn(X86ThreadState *state, uintptr_t learn_jum
     return continue_learning(engine, state, 0, learn_jump, link_jump);
 }
 
+// ---- Trap sites (--debug shadow-trap-sites) ----------------------------------------------------
+//
+// A count per (guest RIP, kind, operation), in a table of X86_TRAP_SITES slots the threads fill
+// without a lock: a slot's key is set once (compare and exchange from 0), its count only grows.
+// Signal handlers note sites too (kicks, write watches, faults): nothing here takes a lock or
+// allocates. Kinds are a trap's class (insn_policy.h: X86InsnClass, X86_TRAP_*), or SITE_* (above
+// continue_learning).
+static void note_site(X86ShadowSpace *engine, uint64_t guest_rip, unsigned kind, unsigned op) {
+    X86TrapSite *sites = engine->trap_sites;
+    if (!sites) return;
+    uint64_t key = (guest_rip & UINT64_C(0xffffffffffff)) | (uint64_t)(kind & 0xffu) << 48 | (uint64_t)(op & 0xffu) << 56;
+    if (!key) key = 1;
+    size_t at = (size_t)((key * UINT64_C(0x9e3779b97f4a7c15)) >> 40);
+    for (size_t probe = 0; probe < 64; ++probe) {
+        X86TrapSite *site = &sites[(at + probe) % X86_TRAP_SITES];
+        uint64_t held = __atomic_load_n(&site->key, __ATOMIC_ACQUIRE);
+        if (!held && !__atomic_compare_exchange_n(&site->key, &held, key, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) &&
+            held != key)
+            continue;
+        if (held && held != key) continue;
+        __atomic_add_fetch(&site->count, 1, __ATOMIC_RELAXED);
+        return;
+    }
+    __atomic_add_fetch(&engine->trap_sites_lost, 1, __ATOMIC_RELAXED);
+}
+
+static const char *site_kind(unsigned kind, unsigned op, char *buffer, size_t size) {
+    static const char *const policed[X86_INSN_CLASS_COUNT] = {"cpuid", "rdtsc", "rdtscp", "rdrand", "rdseed", "xgetbv"};
+    static const char *const system[] = {
+        [X86_SYSTEM_INT] = "int", [X86_SYSTEM_INT1] = "int1", [X86_SYSTEM_SYSENTER] = "sysenter",
+        [X86_SYSTEM_FAR_CALL] = "far-call", [X86_SYSTEM_FAR_JMP] = "far-jmp", [X86_SYSTEM_RETF] = "retf",
+        [X86_SYSTEM_IRET] = "iret", [X86_SYSTEM_SEGMENT] = "segment", [X86_SYSTEM_FSGSBASE] = "fsgsbase",
+        [X86_SYSTEM_RDPKRU] = "rdpkru", [X86_SYSTEM_WRPKRU] = "wrpkru", [X86_SYSTEM_XRSTOR] = "xrstor",
+        [X86_SYSTEM_SEGMENT_BRANCH] = "segment-branch", [X86_SYSTEM_FPENV] = "fpenv", [X86_SYSTEM_PUSHF] = "pushf",
+        [X86_SYSTEM_POPF] = "popf", [X86_SYSTEM_FAR_CALL_PTR] = "far-call-ptr", [X86_SYSTEM_FAR_JMP_PTR] = "far-jmp-ptr",
+        [X86_SYSTEM_COMPAT] = "compat", [X86_SYSTEM_FORBIDDEN] = "forbidden", [X86_SYSTEM_XSAVE] = "xsave",
+        [X86_SYSTEM_SEGMENT_STRING] = "segment-string",
+    };
+    if (kind < X86_INSN_CLASS_COUNT) return policed[kind];
+    switch (kind) {
+    case X86_TRAP_ISA_MISSING: return "isa-missing";
+    case X86_TRAP_ISA_EMULATE: snprintf(buffer, size, "isa-emulate:%u", op); return buffer;
+    case X86_TRAP_SYSTEM:
+        if (op < sizeof(system) / sizeof(system[0]) && system[op]) snprintf(buffer, size, "system:%s", system[op]);
+        else snprintf(buffer, size, "system:%u", op);
+        return buffer;
+    case X86_TRAP_STALE: return "stale-code";
+    case SITE_SAFE_POINT: return "safe-point";
+    case SITE_WRITE_WATCH: return "write-watch";
+    case SITE_FAULT: snprintf(buffer, size, "fault:SIG%u", op); return buffer;
+    case SITE_EXIT:
+        snprintf(buffer, size, "exit:%s%s%s", (op & 3u) == 1 ? "direct" : (op & 3u) == 2 ? "learning" : "indirect",
+                 op & 4u ? ":shared" : "", op & 8u ? ":quiet" : "");
+        return buffer;
+    default: snprintf(buffer, size, "class:%#x", kind); return buffer;
+    }
+}
+
+static int by_count(const void *a, const void *b) {
+    uint64_t x = ((const X86TrapSite *)a)->count, y = ((const X86TrapSite *)b)->count;
+    return x < y ? 1 : x > y ? -1 : 0;
+}
+
+void x86_shadow_print_trap_sites(X86ShadowSpace *engine) {
+    if (!engine->trap_sites) return;
+    X86TrapSite *copy = malloc(sizeof(X86TrapSite) * X86_TRAP_SITES);
+    if (!copy) return;
+    size_t used = 0;
+    uint64_t total = 0;
+    for (size_t i = 0; i < X86_TRAP_SITES; ++i) {
+        X86TrapSite site = {__atomic_load_n(&engine->trap_sites[i].key, __ATOMIC_ACQUIRE),
+                            __atomic_load_n(&engine->trap_sites[i].count, __ATOMIC_RELAXED)};
+        if (!site.key || !site.count) continue;
+        copy[used++] = site;
+        total += site.count;
+    }
+    qsort(copy, used, sizeof(X86TrapSite), by_count);
+    // Each line in one write: the processes of an instance share stderr.
+    long id = engine->host.report_id ? engine->host.report_id() : 0L;
+    char line[512];
+    snprintf(line, sizeof(line),
+             "vmia-x86-shadow[%ld]: trap-sites at %.3f s: %llu at %zu sites (%llu found no room); traps=%llu kicks=%llu "
+             "kick_steps=%llu kick_stops_at_once=%llu lookups=%llu indirect_misses=%llu shared_exits=%llu blocks=%llu "
+             "watch_faults=%llu invalidations=%llu translation_waits=%llu\n",
+             id, (double)engine->host.monotonic_ns() / 1e9, (unsigned long long)total, used,
+             (unsigned long long)__atomic_load_n(&engine->trap_sites_lost, __ATOMIC_RELAXED),
+             (unsigned long long)__atomic_load_n(&engine->stats.traps, __ATOMIC_RELAXED),
+             (unsigned long long)__atomic_load_n(&engine->stats.kicks, __ATOMIC_RELAXED),
+             (unsigned long long)__atomic_load_n(&engine->stats.kick_steps, __ATOMIC_RELAXED),
+             (unsigned long long)__atomic_load_n(&engine->stats.kick_stops_at_once, __ATOMIC_RELAXED),
+             (unsigned long long)__atomic_load_n(&engine->stats.lookups, __ATOMIC_RELAXED),
+             (unsigned long long)__atomic_load_n(&engine->stats.indirect_misses, __ATOMIC_RELAXED),
+             (unsigned long long)__atomic_load_n(&engine->stats.shared_exits, __ATOMIC_RELAXED),
+             (unsigned long long)__atomic_load_n(&engine->stats.blocks_translated, __ATOMIC_RELAXED),
+             (unsigned long long)__atomic_load_n(&engine->stats.write_watch_faults, __ATOMIC_RELAXED),
+             (unsigned long long)__atomic_load_n(&engine->stats.invalidations, __ATOMIC_RELAXED),
+             (unsigned long long)__atomic_load_n(&engine->stats.translation_waits, __ATOMIC_RELAXED));
+    fputs(line, stderr);
+    for (size_t i = 0; i < used && i < 40; ++i) {
+        uint64_t rip = copy[i].key & UINT64_C(0xffffffffffff);
+        unsigned kind = (unsigned)(copy[i].key >> 48) & 0xffu, op = (unsigned)(copy[i].key >> 56);
+        unsigned char bytes[8] = {0};
+        int readable = !guest_copy_in(engine->host.memory, rip, bytes, sizeof(bytes));
+        char name[40];
+        int length = snprintf(line, sizeof(line), "vmia-x86-shadow[%ld]: trap-site %#14llx %-22s %10llu", id,
+                              (unsigned long long)rip, site_kind(kind, op, name, sizeof(name)),
+                              (unsigned long long)copy[i].count);
+        for (size_t b = 0; readable && b < sizeof(bytes) && length > 0 && (size_t)length + 4 < sizeof(line); ++b)
+            length += snprintf(line + length, sizeof(line) - (size_t)length, " %02x", bytes[b]);
+        if (length > 0 && (size_t)length + 2 <= sizeof(line)) {
+            line[length] = '\n';
+            line[length + 1] = 0;
+        }
+        fputs(line, stderr);
+    }
+    free(copy);
+}
+
+void x86_shadow_trap_sites_due(X86ShadowSpace *engine) {
+    if (!engine->trap_sites || !engine->trap_sites_every_ns) return;
+    int64_t now = engine->host.monotonic_ns(), next = __atomic_load_n(&engine->trap_sites_next_ns, __ATOMIC_RELAXED);
+    if (now < next ||
+        !__atomic_compare_exchange_n(&engine->trap_sites_next_ns, &next, now + engine->trap_sites_every_ns, 0,
+                                     __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        return;
+    x86_shadow_print_trap_sites(engine);
+}
+
 uintptr_t x86_64_shadow_handle_trap(X86ThreadState *state, uint64_t guest_rip, uint64_t info) {
     X86ShadowSpace *engine = state->engine;
     __atomic_add_fetch(&engine->stats.traps, 1, __ATOMIC_RELAXED);
+    if (engine->trap_sites) {
+        note_site(engine, guest_rip, x86_trap_class(info), x86_trap_op(info));
+        x86_shadow_trap_sites_due(engine);
+    }
     if (x86_trap_class(info) == X86_TRAP_STALE) {
         // Code of a checked page found its bytes changed when it was entered: it goes, and the
         // guest's code as it is now is translated in its place.
@@ -3066,9 +3219,13 @@ int x86_shadow_steer(X86ThreadState *state, GuestContext *regs) {
     if ((restoring || in_bank(engine, pc)) && x86_64_staging_jump((const unsigned char *)pc, &regs->rip, &regs->rsp))
         pc = regs->rip;
     if (in_bank(engine, pc)) {
+        if (!state->stepping) __atomic_add_fetch(&engine->stats.kicks, 1, __ATOMIC_RELAXED);
         if (block_entry(engine, pc, &guest_rip)) {
+            if (!state->stepping) __atomic_add_fetch(&engine->stats.kick_stops_at_once, 1, __ATOMIC_RELAXED);
+            note_site(engine, guest_rip, SITE_SAFE_POINT, 0);
             stop_at(state, regs, guest_rip);
         } else {
+            __atomic_add_fetch(&engine->stats.kick_steps, 1, __ATOMIC_RELAXED);
             regs->rflags |= RFLAGS_TF;
             state->stepping = 1;
             state->step_pc = pc;
@@ -3819,6 +3976,7 @@ uintptr_t x86_64_shadow_safe_point(X86ThreadState *state) {
             }
         }
         if (engine->trace_faults) trace_fault(engine, state, pc, &signal);
+        note_site(engine, state->saved_rip, SITE_FAULT, (unsigned)signal.signal);
         if (gdb_rsp_active()) x86_gdb_stop(engine, state, signal.signal, 0);
         engine->host.safe_point(state, &signal);
     } else {
@@ -4099,6 +4257,7 @@ int x86_shadow_write_fault(X86ShadowSpace *engine, X86ThreadState *state, uint64
         if (restart_after_write(engine, state, address, regs)) return X86_WRITE_REPLAYED;
         memory = memory_now(engine);
     }
+    note_site(engine, address & ~(uint64_t)(X86_PAGE_SIZE - 1), SITE_WRITE_WATCH, 0); // the page written
     ArchStore store;
     int decoded = regs && engine->host.write_guest && !decode_store(engine, regs, xmm, &store);
     ShadowWatchResult result = shadow_watch_fault(&engine->watch, address, decoded ? &store : NULL);
@@ -4137,7 +4296,7 @@ void x86_shadow_print_stats(X86ShadowSpace *engine) {
             "bank_reserved=%llu bank_committed=%llu metadata_bytes=%llu table_bytes=%llu bucket_bytes=%llu "
             "translation_waits=%llu translation_retries=%llu checked_pages=%llu stale_entries=%llu shared_adopted=%llu "
             "shared_published=%llu shared_exits=%llu shared_bytes=%llu shared_located=%llu shared_full=%llu "
-            "shared_diversions=%llu\n",
+            "shared_diversions=%llu kicks=%llu kick_steps=%llu kick_stops_at_once=%llu\n",
             (unsigned long long)s.blocks_translated,
             (unsigned long long)s.direct_patches, (unsigned long long)s.invalidations,
             (unsigned long long)s.write_watch_faults, (unsigned long long)s.watch_replays,
@@ -4156,7 +4315,9 @@ void x86_shadow_print_stats(X86ShadowSpace *engine) {
             (unsigned long long)s.shared_adopted, (unsigned long long)s.shared_published,
             (unsigned long long)s.shared_exits, (unsigned long long)s.shared_bytes,
             (unsigned long long)s.shared_located, (unsigned long long)s.shared_full,
-            (unsigned long long)s.shared_diversions);
+            (unsigned long long)s.shared_diversions, (unsigned long long)s.kicks, (unsigned long long)s.kick_steps,
+            (unsigned long long)s.kick_stops_at_once);
+    x86_shadow_print_trap_sites(engine);
     if (engine->host.protect_exec) {
         fprintf(stderr,
                 "vmia-x86-shadow: hybrid native_pages=%llu shadow_pages=%llu "

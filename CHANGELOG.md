@@ -75,6 +75,11 @@ The first public development line. Everything below is new to users of this repo
   intra-block vector state forwarding, and native host lowering for packed integer/media SIMD,
   256-bit AVX/AVX2, FMA3, and hardware `CRC32C` / AES-NI / `PCLMULQDQ` instructions.
 
+- `--debug shadow-trap-sites=SECONDS` (x86-64 guests): which instructions the worker executes for
+  the guest, and how often, per guest address, with the instruction's bytes; also where signals
+  stopped threads and where self-modifying code wrote. Printed when a process ends, and every
+  SECONDS (`0`: only then).
+
 ### Changed
 
 - The play.wisp.me page and the installers it serves are deployed from release tags, the same
