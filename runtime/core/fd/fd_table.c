@@ -457,6 +457,13 @@ int guest_fd_install(GuestFdTable *table, int fd, GuestFdResource resource, unsi
     return file ? install(table, fd, file, flags) : -LINUX_ENOMEM;
 }
 
+int guest_fd_can_add(GuestFdTable *table) {
+    table_lock(table);
+    int fd = find_free(table, 0);
+    table_unlock(table);
+    return fd < 0 ? fd : 0;
+}
+
 int guest_fd_add(GuestFdTable *table, GuestFdResource resource, unsigned flags) {
     GuestFileDescription *file = guest_file_create(table, resource);
     return file ? install_free(table, 0, file, flags) : -LINUX_ENOMEM;

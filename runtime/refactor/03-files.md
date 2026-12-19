@@ -337,7 +337,7 @@ int64_t kernel_path_resolve(KernelTask *task, int dirfd, uint64_t path_address, 
 
 | 函数 | `core/` 负责 | 文件系统调用 |
 | --- | --- | --- |
-| `sys_openat` | `O_PATH` 时屏蔽无关标志；标志合法性校验（取自 mac 645 行，Windows 现在没有校验）；`O_CREAT` 时应用 umask；装入 FD 表并设置 `O_CLOEXEC`、`O_NONBLOCK` | `open` |
+| `sys_openat` | `O_PATH` 时屏蔽无关标志；标志合法性校验（取自 mac 645 行，Windows 现在没有校验）；`O_CREAT` 时应用 umask；取了路径名、解析路径之前先问 FD 表有没有空位（`guest_fd_can_add`，见下）；装入 FD 表并设置 `O_CLOEXEC`、`O_NONBLOCK` | `open` |
 | `sys_faccessat`、`faccessat2` | 模式和标志校验；用 `stat` 的结果和有效 uid 判断读、写、执行位；只读挂载上请求写返回 `EROFS` | `stat` |
 | `sys_newfstatat`、`sys_statx` | 标志校验；`AT_EMPTY_PATH`；经 `abi->encode_stat` 按 guest 架构编码 | `stat` |
 | `sys_statfs` | 经 `abi->encode_statfs` 编码 | `statfs`，**针对目标路径**（mac 现在用的是 cwd，891 行） |
@@ -353,6 +353,8 @@ int64_t kernel_path_resolve(KernelTask *task, int dirfd, uint64_t path_address, 
 | `sys_chdir`、`sys_fchdir` | 目标必须是目录；更新 `process->cwd`，释放旧的 | `stat`、`node_of` |
 | `sys_getcwd` | 长度校验，`ERANGE` | `describe` |
 | `sys_umask` | 读写 `process->umask` | 无 |
+
+**描述符在路径之前。** Linux 的 `do_sys_openat2` 依次做标志校验（`build_open_flags`，`O_TMPFILE` 的组合不对是 `EINVAL`）、取路径名（`getname`，`EFAULT`、`ENAMETOOLONG`）、占一个描述符（`get_unused_fd_flags`），最后才 `do_filp_open`。所以进程开着 `RLIMIT_NOFILE` 个描述符时，标志和名字没错的 `open` 都是 `EMFILE`：`O_CREAT` 不建文件，不存在的名字也是 `EMFILE` 而不是 `ENOENT`。`kernel_files_openat_guarded` 和 `open_tmpfile` 按同样的次序在解析路径之前调 `guest_fd_can_add`（`core/fd/fd_table.h`）。原先描述符要到文件打开之后、装入时才找，表满时文件已经建了：Wine 的 wineserver 给每个匿名映射用 `mkstemps`（`O_CREAT|O_EXCL`）建临时文件、打开后删掉名字，表满时每次失败都留下一个空文件。没做的：空位只是问过，不预留，同进程另一个线程在这之间拿走最后一个空位时，这次 `open` 仍在装入时 `EMFILE` 而文件已建（Linux 的描述符是先占下的）。测试：`tests/linux/emfile_create.c`（check L，`emfile_create-native`、`shadow-emfile_create`、`shadow-emfile_create-window`）。
 
 `kernel_vfs_try_*` 和 `KERNEL_VFS_PASSTHROUGH` 删除。
 

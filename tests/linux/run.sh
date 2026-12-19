@@ -124,6 +124,9 @@ fi
 # image, calling into its next page: the hybrid engine runs no page natively there
 # (refactor/44-hybrid-native.md). Self-checking; the native kernel is its oracle.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/hybrid_high.c" -o "$out/hybrid_high"
+# open(O_CREAT) at RLIMIT_NOFILE: EMFILE, and no file made. Self-checking; the native kernel is its
+# oracle.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/emfile_create.c" -o "$out/emfile_create"
 # Blocking reads and writes that wait and are woken (runtime/refactor/34-wasm.md, section 7).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/park.c" -o "$out/park"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/net_park.c" -o "$out/net_park"
@@ -1102,6 +1105,14 @@ if selected shadow-hybrid_high-hybrid; then
         printf 'shadow-hybrid_high-hybrid: native path skipped (this host CPU runs no guest code natively)\n'
     fi
 fi
+# open(O_CREAT) with the descriptor table full: the worker made the file and then failed with EMFILE,
+# and each anonymous mapping Wine's server failed to make so left an empty file behind.
+expect emfile_create-native 0 "$out/emfile_create"
+expect_line emfile_create-native stdout "emfile_create ok"
+expect shadow-emfile_create 0 $run --root / "$out/emfile_create"
+expect_line shadow-emfile_create stdout "emfile_create ok"
+expect shadow-emfile_create-window 0 $run --debug window=chunked --root / "$out/emfile_create"
+expect_line shadow-emfile_create-window stdout "emfile_create ok"
 # A gather with 0x67 and GS: the IR's (the shadow engine refuses it, refactor/90-known-defects.md).
 expect seg_addr32-gather-native 0 "$out/seg_addr32" gather
 expect_line seg_addr32-gather-native stdout "seg_addr32 gather ok"

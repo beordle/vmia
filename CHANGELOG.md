@@ -96,6 +96,10 @@ The first public development line. Everything below is new to users of this repo
 
 ### Fixed
 
+- `open` with `O_CREAT` (or `O_TMPFILE`) while a process has as many descriptors open as its
+  `RLIMIT_NOFILE` allows now fails with `EMFILE` and makes no file, and `open` of a missing name
+  there is `EMFILE`, not `ENOENT`, as on Linux: the file used to be made first, so each anonymous
+  mapping Wine's server failed to make for want of a descriptor left an empty temporary file behind.
 - In WebAssembly (`vmia.wasm`), a process no longer runs code that another process has at the same
   address: two programs loaded at one base, or a fork that wrote other code where its parent's
   was, could take turns running each other's, most often with `--debug aot=off`; wineserver and

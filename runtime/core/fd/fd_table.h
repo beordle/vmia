@@ -497,6 +497,10 @@ int guest_resource_open_flags(const GuestFdResource *resource);
 // Install and add take ownership even on failure.
 int guest_fd_install(GuestFdTable *table, int fd, GuestFdResource resource, unsigned flags);
 int guest_fd_add(GuestFdTable *table, GuestFdResource resource, unsigned flags);
+// 0 when guest_fd_add has a descriptor to give now, else -LINUX_EMFILE: what open asks before it
+// looks at its path, as Linux takes the descriptor first (get_unused_fd_flags), so that an open at
+// RLIMIT_NOFILE makes no file. A descriptor another thread takes meanwhile is not held for it.
+int guest_fd_can_add(GuestFdTable *table);
 // Gives the lowest free descriptor to an open file that already exists; takes over the caller's
 // reference, and releases it on failure.
 int guest_fd_add_file(GuestFdTable *table, GuestFileDescription *file, unsigned flags);

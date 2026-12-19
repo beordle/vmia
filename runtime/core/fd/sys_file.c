@@ -519,8 +519,12 @@ static int64_t open_tmpfile(KernelFiles *files, const GuestMemory *memory, const
     // As Linux: O_DIRECTORY is part of it, O_CREAT may not be, and the file is opened to write.
     if ((kflags & (KOPEN_TMPFILE | KOPEN_CREAT)) != KOPEN_TMPFILE || (kflags & KOPEN_ACCMODE) == KOPEN_RDONLY)
         return -LINUX_EINVAL;
+    // The flags, the name, then the descriptor, as Linux's do_sys_openat2: EMFILE before the path.
+    char name[KERNEL_PATH_MAX];
+    int error = guest_copy_string(memory, args[1], name, sizeof(name));
+    if (!error) error = guest_fd_can_add(files->table);
     KernelPath path;
-    int error = resolve_at(files, memory, args[0], args[1], KERNEL_PATH_FOLLOW, &path);
+    if (!error) error = kernel_path_resolve(files, (int)args[0], name, KERNEL_PATH_FOLLOW, &path);
     if (error) return error;
     const KernelMount *mount = path.mount;
     KernelOpened opened;
@@ -567,6 +571,9 @@ int64_t kernel_files_openat_guarded(KernelFiles *files, const GuestMemory *memor
     char name[KERNEL_PATH_MAX];
     int error = guest_copy_string(memory, args[1], name, sizeof(name));
     if (error) return error;
+    // The descriptor before the path, as Linux's do_sys_openat2: at RLIMIT_NOFILE, EMFILE, and no
+    // file made.
+    if ((error = guest_fd_can_add(files->table))) return error;
     // An open that makes nothing may leave a deep path to its file system (KERNEL_PATH_WHOLE).
     unsigned whole = (kflags & KOPEN_CREAT) || path_flags ? 0 : KERNEL_PATH_WHOLE, links = 0;
     if (whole && !(kflags & (KOPEN_TRUNC | KOPEN_PATH)))
