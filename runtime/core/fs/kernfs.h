@@ -59,6 +59,33 @@ int kernel_text_after_fork(KernelGeneratedText *text, int in_child);
 void kernel_text_close(KernelGeneratedText *text);
 // The text of shared description `id`, which this process of `instance` holds.
 int kernel_text_adopt(KernelGeneratedText *text, struct Instance *instance, KernelObjectId id);
+// An open directory that its file system opens again by its path (overlayfs, indexfs: one whose
+// nodes are its process's), once a second process holds its description: the text names it (its
+// path in the file system, what must still be there, and its status for a process that cannot find
+// it there any more), and the instance's description of the text keeps its position (the text's
+// offset) and status flags. The file system keeps the directory's flags but O_PATH in `text` from
+// its open on, and its position as the text's offset, so that nothing moves when it is shared.
+//
+// KernelFileOps.share with `create` (a send, an exec's handoff): the text made of `path` and
+// `name`, or, once it is shared, written again with them (where the directory is now, for the
+// processes that open it from here on); `path` NULL keeps the text as it is (a holder that does
+// not know where the directory is). Then the description, as kernel_text_share. Adopt: the text of
+// shared description `id`, with *name and its path in `path`; -ESTALE when it is no such text.
+typedef struct {
+    uint64_t dev, ino;   // the directory's (an overlay: its bottom layer's), as it was opened
+    uint32_t path_only;  // opened with O_PATH (KOPEN_PATH, or 0), which the text's flags do not hold
+    KernelStat status;   // its fstat when the text was written (nlink 0: it was removed)
+} KernelDirectoryName;
+int kernel_text_share_directory(KernelGeneratedText *text, const char *path, const KernelDirectoryName *name,
+                                int create, KernelObjectId *id);
+int kernel_text_adopt_directory(KernelGeneratedText *text, struct Instance *instance, KernelObjectId id, char *path,
+                                size_t cap, KernelDirectoryName *name);
+// The position (the text's offset) becomes `next` if it is still *expected, at once for every
+// holder of the description, as getdents moves it under Linux's f_pos_lock: 1; 0 with *expected
+// where another holder moved it meanwhile (the caller reads again from there); or a negative errno.
+int kernel_text_move(KernelGeneratedText *text, int64_t *expected, int64_t next);
+// KernelFileOps.share's identity of such a directory.
+enum { KERNEL_SHARED_DIRECTORY = 1 };
 // Snapshot: the file as a generated file (KERNEL_SNAPSHOT_FILE_GENERATED): its text, read as far as
 // it is, which a restore gives back as such.
 struct SnapshotWriter;

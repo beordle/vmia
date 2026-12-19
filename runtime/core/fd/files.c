@@ -162,9 +162,15 @@ static int directory_of(KernelFiles *files, int fd, const KernelMount **mount, K
         if (!candidate->ops->node_of) continue;
         if (may_use(candidate->ops)) {
             passed_over = 1;
-        } else if (!candidate->ops->node_of(candidate->fs, resource, node)) {
-            *mount = candidate;
-            error = 0;
+            continue;
+        }
+        // A file system that claims the file but has no directory for it any more (one another
+        // process removed before sending it, core/fs/overlayfs.c) says why, as Linux's ENOENT.
+        int found = candidate->ops->node_of(candidate->fs, resource, node);
+        if (!found) *mount = candidate;
+        if (found != -LINUX_ENOTDIR) {
+            error = found;
+            break;
         }
     }
     guest_file_release(file);

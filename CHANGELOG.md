@@ -170,6 +170,14 @@ The first public development line. Everything below is new to users of this repo
 - In the browser page, Node and `--debug interp`, `int n` for a vector a 64-bit process may not
   use reports the kernel's error code (`n << 3 | 2`, so Wine raises the Windows exception it
   raises natively), `int 4` is SIGSEGV after the instruction and `icebp` is SIGTRAP, as on Linux.
+- Passing a directory over an AF_UNIX socket (`SCM_RIGHTS`) no longer fails with `EOPNOTSUPP`
+  when the root is a rootfs pack, an overlay (`--upper`, as in `vmia shell`) or immutable: Wine's
+  wineserver sends one, so Wine did not start there (`Protocol error: sendmsg: Not supported`).
+  The receiver shares the sender's directory position, also for a host directory on Linux.
+  Such a directory removed or renamed before it is sent still arrives (a removed one as Linux
+  gives it: `getdents` says `ENOENT`), a program `posix_spawn` starts no longer dies of SIGSEGV
+  when it inherits a removed one, `F_SETFL` keeps `O_DIRECTORY` (also in `vmia.wasm`), and two
+  processes reading one such directory while names come and go read each remaining name once.
 - On Linux x86-64, a guest whose code jumps into code it mapped at an address of its own above
   vmia's arena (`0x5000_0000_0000`), or writes and runs code there, no longer ends with vmia's own
   SIGSEGV (or hangs): Wine 12 maps a Windows program's image there, and Bambu Connect (an Electron

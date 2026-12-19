@@ -18,13 +18,18 @@
 // where it is now. A copy-up in this process gives the node at hand its upper layer at once.
 //
 // An open directory is an OverlayDir that holds its node and lists the merged names. Other files
-// open as their layer's own open files.
+// open as their layer's own open files. Its position and status flags are its process's until a
+// second process holds the description (SCM_RIGHTS, an exec's handoff); then they move into a
+// generated text of the instance (core/fs/kernfs.h, kernel_text_share_directory) that also says
+// which directory it is, by its path in the overlay and its bottom layer's identity, and every
+// process that holds the description opens the directory again from it (overlay_adopt_description).
 
 #include "overlayfs.h"
 #include "kernfs.h"
 #include "listing.h"
 #include "../abi_wire.h"
 #include "core/fs/dcache.h"
+#include "core/fd/shared_status.h"
 #include "../linux_errno.h"
 
 #include <assert.h>
@@ -785,6 +790,7 @@ static void done(KernelOverlayFs *fs, Where *at, Found *found) {
 
 typedef struct {
     char *name;
+    int64_t cookie; // an open directory's listing: its position (name_cookie)
     uint64_t ino;
     uint8_t type;
     uint8_t layer;
@@ -812,7 +818,7 @@ static int listing_add(Listing *listing, const char *name, uint64_t ino, uint8_t
     }
     char *copy = strdup(name);
     if (!copy) return -LINUX_ENOMEM;
-    listing->entries[listing->count++] = (Entry){copy, ino, type, (uint8_t)layer, (uint8_t)whiteout};
+    listing->entries[listing->count++] = (Entry){copy, 0, ino, type, (uint8_t)layer, (uint8_t)whiteout};
     return 0;
 }
 
@@ -1181,14 +1187,30 @@ static int hide_below(const KernelOverlayFs *fs, const Where *at, const Found *f
 
 typedef struct {
     KernelOverlayFs *fs;
-    OverlayNode *node; // held
+    // Held; NULL in a directory another process sent that this one could not find again where it
+    // was (removed, or moved meanwhile: overlay_adopt_description), which lists and names nothing.
+    OverlayNode *node;
     KernelStat status; // as it was opened, for once it is removed
+    char *gone;        // the path such a directory was sent by, while node is NULL
     KernelMutex lock;
-    Listing listing;   // taken at the first getdents, and again after a rewind
+    Listing listing;   // taken at the first getdents, and again after a rewind; by cookie
     int listed;
-    int64_t position;  // 0 is ".", 1 is "..", 2 + i is listing entry i
-    unsigned open_flags;
+    int64_t left;      // the position this process left it at last (its getdents, its lseek)
+    // Its position (the text's offset: 0 is ".", 1 is "..", else the cookie of the next entry,
+    // name_cookie) and status flags but O_PATH; once shared, the instance's, with what the
+    // directory is. Under `lock`, which also orders a share against every other reader of `text`.
+    KernelGeneratedText text;
+    unsigned path_only; // KOPEN_PATH or 0: no call reads its text then, which it cannot change
 } OverlayDir;
+
+static unsigned directory_flags_locked(OverlayDir *dir) { return kernel_text_flags(&dir->text) | dir->path_only; }
+
+static unsigned directory_flags(OverlayDir *dir) {
+    kernel_mutex_lock(&dir->lock);
+    unsigned flags = directory_flags_locked(dir);
+    kernel_mutex_unlock(&dir->lock);
+    return flags;
+}
 
 static const KernelFileOps directory_ops;
 
@@ -1203,7 +1225,7 @@ static int directory_stat(void *object, KernelStat *out) {
     OverlayDir *dir = object;
     View view;
     Found found = {.layer = -1};
-    if (view_load(dir->fs, dir->node, &view) || found_self(dir->fs, &view, &found)) {
+    if (!dir->node || view_load(dir->fs, dir->node, &view) || found_self(dir->fs, &view, &found)) {
         *out = dir->status;
         out->nlink = 0;
         return 0;
@@ -1213,43 +1235,128 @@ static int directory_stat(void *object, KernelStat *out) {
     return 0;
 }
 
-static int64_t read_directory(void *object, void *buffer, size_t capacity, int backing) {
-    OverlayDir *dir = object;
-    if (dir->open_flags & KOPEN_PATH) return -LINUX_EBADF;
-    kernel_mutex_lock(&dir->lock);
-    int error = 0;
-    if (!dir->listed) {
-        View view;
-        error = view_load(dir->fs, dir->node, &view);
-        if (!error) error = list_merged(dir->fs, view.layers, view.merge, &dir->listing);
-        dir->listed = !error;
+// ---- Positions ----------------------------------------------------------------------------------
+//
+// Past "." (0) and ".." (1), a merged directory's position is a cookie of the name read next:
+// the listing is in the order of its names' cookies, a position is where the first name whose
+// cookie is not below it is, and an entry's d_off is its cookie + 1. Each process that holds the
+// description lists the directory for itself (its nodes are its own), and a position means the
+// same in every listing, whatever names were made or removed between them: a name that stays is
+// read once, as on Linux, whichever holder reads on. (Linux's overlayfs keeps one merged listing
+// on the struct file and counts in it; the processes here have no memory in common for one.) A
+// process lists again when the position is not where it left it (another holder read or rewound
+// since), so that what it reads on from is no older than that holder's; names made since the
+// last rewind may then show, which POSIX leaves open (readdir). The
+// cookie is a hash of the name, as ext4's d_off is: two names of one cookie are never parted by
+// the end of a getdents but the first's (refactor/14-unix-sockets.md, section 6).
+
+static int64_t name_cookie(const char *name) {
+    uint64_t hash = UINT64_C(0xcbf29ce484222325);
+    for (const unsigned char *at = (const unsigned char *)name; *at; ++at) hash = (hash ^ *at) * UINT64_C(0x100000001b3);
+    hash ^= hash >> 33;
+    hash *= UINT64_C(0xff51afd7ed558ccd);
+    hash ^= hash >> 33;
+    hash *= UINT64_C(0xc4ceb9fe1a85ec53);
+    hash ^= hash >> 33;
+    return 2 + (int64_t)(hash >> 2); // 2 to 2^62 + 1: an entry's d_off, one more, stays positive
+}
+
+static int by_cookie(const void *left, const void *right) {
+    const Entry *a = left, *b = right;
+    if (a->cookie != b->cookie) return a->cookie < b->cookie ? -1 : 1;
+    return strcmp(a->name, b->name);
+}
+
+static void order_by_cookie(Listing *listing) {
+    for (size_t index = 0; index < listing->count; ++index)
+        listing->entries[index].cookie = name_cookie(listing->entries[index].name);
+    if (listing->count) qsort(listing->entries, listing->count, sizeof(*listing->entries), by_cookie);
+}
+
+// The first entry at `position` (2 or more) or after it.
+static size_t entry_at(const Listing *listing, int64_t position) {
+    size_t low = 0, high = listing->count;
+    while (low < high) {
+        size_t middle = low + (high - low) / 2;
+        if (listing->entries[middle].cookie < position) low = middle + 1;
+        else high = middle;
     }
-    size_t written = 0, record = 1;
-    while (!error && record) {
-        int64_t position = dir->position;
-        if (position < 2) {
-            // Copy-up and rename preserve the open directory's bottom inode.
-            // Neither synthetic entry needs a fresh stat of the upper layer.
-            uint64_t ino = backing ? dir->status.backing_ino : dir->status.ino;
-            record = kernel_dirent64((uint8_t *)buffer + written, capacity - written, ino, position + 1,
-                                     KERNEL_DT_DIR, position ? ".." : ".");
-        } else if ((uint64_t)(position - 2) < dir->listing.count) {
-            const Entry *entry = &dir->listing.entries[position - 2];
-            uint64_t ino = entry->ino;
-            if (!backing && (entry->type == KERNEL_DT_DIR || entry->type == KERNEL_DT_CHR))
-                ino = merged_ino(entry->layer, ino);
-            record = kernel_dirent64((uint8_t *)buffer + written, capacity - written, ino, position + 1,
-                                     entry->type, entry->name);
-        } else {
-            break;
-        }
-        if (record) dir->position = position + 1;
+    return low;
+}
+
+// The records from `position` on that fit in `capacity` (*next: the position after them): their
+// length, or -EINVAL when not even the first fits.
+static int64_t fill_records(OverlayDir *dir, int64_t position, void *buffer, size_t capacity, int backing,
+                            int64_t *next) {
+    size_t written = 0, record = 1, run = 0;
+    while (record && position < 2) {
+        // Copy-up and rename preserve the open directory's bottom inode.
+        // Neither synthetic entry needs a fresh stat of the upper layer.
+        uint64_t ino = backing ? dir->status.backing_ino : dir->status.ino;
+        record = kernel_dirent64((uint8_t *)buffer + written, capacity - written, ino, position + 1, KERNEL_DT_DIR,
+                                 position ? ".." : ".");
+        if (record) ++position;
         written += record;
     }
-    kernel_mutex_unlock(&dir->lock);
-    if (error) return error;
-    // A buffer too small for even one entry is EINVAL; the end of the directory is 0.
+    for (size_t index = record ? entry_at(&dir->listing, position) : dir->listing.count;
+         index < dir->listing.count; ++index) {
+        const Entry *entry = &dir->listing.entries[index];
+        int same = index && entry->cookie == entry[-1].cookie && written;
+        if (!same) run = written; // where the records of this cookie start
+        uint64_t ino = entry->ino;
+        if (!backing && (entry->type == KERNEL_DT_DIR || entry->type == KERNEL_DT_CHR))
+            ino = merged_ino(entry->layer, ino);
+        record = kernel_dirent64((uint8_t *)buffer + written, capacity - written, ino, entry->cookie + 1,
+                                 entry->type, entry->name);
+        if (!record) {
+            // The next call starts at this cookie again, with every name of it.
+            if (same && run) written = run, position = entry->cookie;
+            break;
+        }
+        position = entry->cookie + 1;
+        written += record;
+    }
+    *next = position;
     return !record && !written ? -LINUX_EINVAL : (int64_t)written;
+}
+
+static int64_t read_directory_locked(OverlayDir *dir, void *buffer, size_t capacity, int backing) {
+    if (directory_flags_locked(dir) & KOPEN_PATH) return -LINUX_EBADF;
+    if (!dir->node) return -LINUX_ENOENT; // removed, as Linux's IS_DEADDIR
+    int64_t at = kernel_text_lseek(&dir->text, 0, 1);
+    for (;;) {
+        if (at < 0) return at;
+        // A rewind, here or by another process that holds the description, or a position another
+        // moved: the directory as it is now.
+        if (dir->listed && (!at || at != dir->left)) {
+            listing_free(&dir->listing);
+            dir->listed = 0;
+        }
+        if (!dir->listed) {
+            View view;
+            int error = view_load(dir->fs, dir->node, &view);
+            if (!error) error = list_merged(dir->fs, view.layers, view.merge, &dir->listing);
+            if (error) return error;
+            order_by_cookie(&dir->listing);
+            dir->listed = 1;
+        }
+        dir->left = at;
+        int64_t next, written = fill_records(dir, at, buffer, capacity, backing, &next);
+        if (written <= 0 || next == at) return written;
+        // As under Linux's f_pos_lock, whichever holder of the description reads: from where it
+        // is, which another process may have moved since it was read.
+        int moved = kernel_text_move(&dir->text, &at, next);
+        if (moved > 0) dir->left = next;
+        if (moved) return moved < 0 ? moved : written;
+    }
+}
+
+static int64_t read_directory(void *object, void *buffer, size_t capacity, int backing) {
+    OverlayDir *dir = object;
+    kernel_mutex_lock(&dir->lock);
+    int64_t result = read_directory_locked(dir, buffer, capacity, backing);
+    kernel_mutex_unlock(&dir->lock);
+    return result;
 }
 
 static int64_t directory_getdents(void *object, void *buffer, size_t capacity) {
@@ -1263,19 +1370,19 @@ int64_t kernel_overlayfs_volume_dirents(const GuestFdResource *file, void *buffe
 
 static int64_t directory_lseek(void *object, int64_t offset, int whence) {
     OverlayDir *dir = object;
-    if (dir->open_flags & KOPEN_PATH) return -LINUX_EBADF;
+    if (whence != 0 && whence != 1) return -LINUX_EINVAL;
     kernel_mutex_lock(&dir->lock);
-    int64_t next = whence == 0 ? offset : whence == 1 ? dir->position + offset : -1;
-    if (next >= 0) {
-        dir->position = next;
-        if (!next && dir->listed) {
-            // rewinddir: the next getdents lists the directory as it is then.
-            listing_free(&dir->listing);
-            dir->listed = 0;
-        }
+    // One step of the description's (an offset past the end, or not positive, is EINVAL).
+    int64_t next = directory_flags_locked(dir) & KOPEN_PATH ? -LINUX_EBADF
+                                                             : kernel_text_lseek(&dir->text, offset, whence);
+    if (next >= 0) dir->left = next;
+    if (!next && dir->listed) {
+        // rewinddir: the next getdents lists the directory as it is then.
+        listing_free(&dir->listing);
+        dir->listed = 0;
     }
     kernel_mutex_unlock(&dir->lock);
-    return next >= 0 ? next : -LINUX_EINVAL;
+    return next;
 }
 
 static int64_t directory_read(void *object, void *buffer, size_t length, unsigned open_flags) {
@@ -1293,19 +1400,91 @@ static int directory_fsync(void *object, int data_only) {
     return 0;
 }
 
-static int directory_get_flags(void *object) { return (int)((OverlayDir *)object)->open_flags; }
+static int directory_get_flags(void *object) { return (int)directory_flags(object); }
 
 static int directory_set_flags(void *object, unsigned flags) {
     OverlayDir *dir = object;
-    dir->open_flags = (dir->open_flags & ~(unsigned)KOPEN_NONBLOCK) | (flags & KOPEN_NONBLOCK);
-    return 0;
+    kernel_mutex_lock(&dir->lock);
+    int error = kernel_text_set_flags(&dir->text, flags); // O_NONBLOCK only
+    kernel_mutex_unlock(&dir->lock);
+    return error;
+}
+
+// Where directory `node` is now, "" for the root: a directory that can have moved has an upper
+// layer (only upper directories are renamed, and what is below one is upper too), which knows,
+// whether or not this process has heard of the move yet (refresh waits for the cache's generation).
+static int path_now(KernelOverlayFs *fs, OverlayNode *node, char out[KERNEL_PATH_MAX]) {
+    View view;
+    int error = view_load(fs, node, &view);
+    if (error) return error;
+    const KernelFsLayer *at = upper(fs);
+    if ((view.merge & bit(0)) && at->ops->describe && !at->ops->describe(at->fs, view.layers[0], out, KERNEL_PATH_MAX)) {
+        if (out[0] == '/') memmove(out, out + 1, strlen(out));
+        // A removed one's last name, without the host's mark of it (its status says so).
+        static const char deleted[] = " (deleted)";
+        size_t length = strlen(out);
+        if (length >= sizeof(deleted) - 1 && !strcmp(out + length - (sizeof(deleted) - 1), deleted))
+            out[length - (sizeof(deleted) - 1)] = 0;
+        return 0;
+    }
+    int length = snprintf(out, KERNEL_PATH_MAX, "%s", view.path);
+    return length < 0 || length >= KERNEL_PATH_MAX ? -LINUX_ENAMETOOLONG : 0;
+}
+
+// KernelFileOps.share: the text says which directory the description is, so that another
+// process's overlay opens it again: at each send, its path now and its status (nlink 0 once
+// removed), and its bottom layer's identity.
+static int directory_share(void *object, int create, KernelObjectId *id, uint64_t *identity) {
+    OverlayDir *dir = object;
+    *identity = KERNEL_SHARED_DIRECTORY;
+    KernelDirectoryName name = {.dev = dir->status.backing_dev, .ino = dir->status.backing_ino,
+                                .path_only = dir->path_only};
+    char *path = create && dir->node ? malloc(KERNEL_PATH_MAX) : NULL;
+    int shared = create && dir->node && !path ? -LINUX_ENOMEM : 0;
+    if (path) {
+        directory_stat(dir, &name.status);
+        shared = path_now(dir->fs, dir->node, path);
+    }
+    if (!shared) {
+        kernel_mutex_lock(&dir->lock);
+        shared = kernel_text_share_directory(&dir->text, path, &name, create, id);
+        kernel_mutex_unlock(&dir->lock);
+    }
+    free(path);
+    return shared;
+}
+
+static void directory_description_created(void *object, GuestFileDescription *wrapper) {
+    OverlayDir *dir = object;
+    kernel_mutex_lock(&dir->lock);
+    kernel_text_created(&dir->text, wrapper);
+    kernel_mutex_unlock(&dir->lock);
+}
+
+// fork copies a directory of its process's own (as before it is shared); one whose description is
+// the instance's already, the child holds too.
+static int directory_fork_prepare(void *object, int32_t child, int undo) {
+    OverlayDir *dir = object;
+    kernel_mutex_lock(&dir->lock);
+    int shared = kernel_text_shared(&dir->text) ? kernel_text_fork_prepare(&dir->text, child, undo) : 0;
+    kernel_mutex_unlock(&dir->lock);
+    return shared;
+}
+
+// The child's copy of the lock is as the host's fork found it: another thread's at that moment.
+static int directory_after_fork(void *object, int in_child) {
+    OverlayDir *dir = object;
+    if (in_child) kernel_mutex_init(&dir->lock);
+    return kernel_text_after_fork(&dir->text, in_child);
 }
 
 static void directory_close(void *object) {
     OverlayDir *dir = object;
     listing_free(&dir->listing);
+    kernel_text_close(&dir->text);
     kernel_mutex_destroy(&dir->lock);
     node_put(dir->fs, dir->node);
+    free(dir->gone);
     free(dir);
 }
 
@@ -1322,6 +1501,11 @@ static const KernelFileOps directory_ops = {
     .chmod = directory_chmod,
     .chown = directory_chown,
     .utimens = directory_utimens,
+    .description_created = directory_description_created,
+    .fork_prepare = directory_fork_prepare,
+    .after_fork = directory_after_fork,
+    .share = directory_share,
+    .remade_by = KERNEL_REMADE_BY_MOUNT,
     .close = directory_close,
     // Its listing and position are under its lock, its node is shared by atomic steps, and its
     // flags change only under the tables alone (F_SETFL).
@@ -1344,7 +1528,8 @@ static int open_directory(KernelOverlayFs *fs, const char *path, uint64_t genera
     }
     dir->fs = fs;
     fill_stat(fs, found, &dir->status);
-    dir->open_flags = (unsigned)(kflags & (KOPEN_NONBLOCK | KOPEN_PATH)) | KOPEN_DIRECTORY;
+    dir->text.flags = (unsigned)(kflags & KOPEN_NONBLOCK) | KOPEN_DIRECTORY;
+    dir->path_only = (unsigned)(kflags & KOPEN_PATH);
     kernel_mutex_init(&dir->lock);
     *out = (KernelOpened){.resource = {.metadata = dir, .kind = GUEST_FILE_KERNEL, .ops = &directory_ops}};
     return 0;
@@ -1846,6 +2031,7 @@ static int change_path(KernelOverlayFs *fs, KernelFsNode node, const char *path,
 
 // The same for an open directory: its node is the call's.
 static int change_directory(OverlayDir *dir, const Change *what) {
+    if (!dir->node) return -LINUX_ENOENT;
     KernelFsNode handle = handle_of(dir->fs, dir->node);
     return change_path(dir->fs, handle, "", what);
 }
@@ -1975,7 +2161,7 @@ static int directory_statfs(void *object, KernelStatfs *out) { return statfs_upp
 
 static int directory_chmod(void *object, uint32_t mode) {
     OverlayDir *dir = object;
-    return dir->open_flags & KOPEN_PATH ? -LINUX_EBADF : change_directory(dir, &(Change){.kind = 0, .mode = mode});
+    return directory_flags(dir) & KOPEN_PATH ? -LINUX_EBADF : change_directory(dir, &(Change){.kind = 0, .mode = mode});
 }
 
 static int directory_chown(void *object, uint32_t uid, uint32_t gid, uint32_t mode) {
@@ -2002,6 +2188,10 @@ static int overlay_describe(void *instance, KernelFsNode node, char *out, size_t
 static int overlay_describe_file(void *instance, const GuestFdResource *resource, char *out, size_t cap) {
     KernelOverlayFs *fs = instance;
     OverlayDir *dir = own_directory(fs, resource);
+    if (dir && !dir->node) {
+        int length = snprintf(out, cap, "/%s (deleted)", dir->gone);
+        return length < 0 || (size_t)length >= cap ? -LINUX_ENAMETOOLONG : 0;
+    }
     if (dir) return describe_node(fs, dir->node, out, cap);
     // A file is its layer's, at the same path.
     for (unsigned layer = 0; layer < fs->count; ++layer) {
@@ -2015,7 +2205,60 @@ static int overlay_node_of(void *instance, const GuestFdResource *resource, Kern
     KernelOverlayFs *fs = instance;
     OverlayDir *dir = own_directory(fs, resource);
     if (!dir) return -LINUX_ENOTDIR;
+    if (!dir->node) return -LINUX_ENOENT;
     *out = handle_of(fs, node_hold(fs, dir->node));
+    return 0;
+}
+
+static int overlay_owns(void *instance, const GuestFdResource *file) {
+    return own_directory(instance, file) != NULL;
+}
+
+// The open directory of shared description `id` (directory_share), which this process holds: the
+// directory at its path, as long as it is the same directory (its bottom layer's identity). One
+// that is not there any more (removed, or moved since it was sent) still arrives, as Linux
+// delivers it: its status as it was sent, its position and flags, and nothing to list or look up
+// in (-ENOENT), as a removed directory has; so an exec's handoff, which cannot fail by then, never
+// fails for it.
+static int overlay_adopt_description(void *instance, struct Instance *owner, KernelObjectId id, uint64_t identity,
+                                     GuestFdResource *out) {
+    KernelOverlayFs *fs = instance;
+    if (identity != KERNEL_SHARED_DIRECTORY) return -LINUX_ESTALE;
+    KernelGeneratedText text;
+    KernelDirectoryName name;
+    char path[KERNEL_PATH_MAX];
+    int error = kernel_text_adopt_directory(&text, owner, id, path, sizeof(path), &name);
+    if (error) return error;
+    KernelOpened opened = {0};
+    uint64_t kflags = KOPEN_RDONLY | KOPEN_DIRECTORY | (name.path_only ? KOPEN_PATH : 0);
+    error = name.status.nlink ? open_entry(fs, (KernelFsNode){0}, path, kflags, 0, NULL, &opened, 0) : -LINUX_ENOENT;
+    OverlayDir *dir = error ? NULL : own_directory(fs, kernel_opened_resource(&opened));
+    if (!error && (!dir || dir->status.backing_dev != name.dev || dir->status.backing_ino != name.ino)) {
+        kernel_opened_release(&opened); // another directory has its name now
+        dir = NULL;
+    }
+    if (!dir && error != -LINUX_ENOMEM) {
+        dir = calloc(1, sizeof(*dir));
+        if (dir && !(dir->gone = strdup(path))) {
+            free(dir);
+            dir = NULL;
+        }
+        if (dir) {
+            dir->fs = fs;
+            dir->status = name.status;
+            dir->status.nlink = 0;
+            dir->path_only = name.path_only;
+            kernel_mutex_init(&dir->lock);
+            opened = (KernelOpened){.resource = {.metadata = dir, .kind = GUEST_FILE_KERNEL, .ops = &directory_ops}};
+        }
+    }
+    if (!dir) {
+        kernel_text_close(&text);
+        return -LINUX_ENOMEM;
+    }
+    kernel_text_close(&dir->text);
+    dir->text = text;
+    *out = *kernel_opened_resource(&opened);
     return 0;
 }
 
@@ -2083,6 +2326,8 @@ const KernelFsOps kernel_overlayfs_ops = {
     .describe = overlay_describe,
     .node_of = overlay_node_of,
     .node_release = overlay_node_release,
+    .owns = overlay_owns,
+    .adopt_description = overlay_adopt_description,
     .describe_file = overlay_describe_file,
     .tmpfile = overlay_tmpfile,
     .snapshot = overlay_snapshot,

@@ -17,6 +17,7 @@
 #include "fs/overlayfs.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -138,12 +139,24 @@ static int exists(const char *path) {
     return lstat_path(path, &status) == 0;
 }
 
+static int by_name(const void *left, const void *right) {
+    return strcmp(*(char *const *)left, *(char *const *)right);
+}
+
+// The names open directory `fd` lists from its start, in the order of their bytes: the overlay's
+// order is its names' cookies (core/fs/overlayfs.c, "Positions").
 static const char *listing_of(int64_t fd) {
-    static char names[512];
-    names[0] = 0;
-    if (seek(fd, 0, SEEK_SET_)) return names;
+    static char names[512], sorted[512];
+    char *words[64];
+    size_t count = 0;
+    names[0] = sorted[0] = 0;
+    if (seek(fd, 0, SEEK_SET_)) return sorted;
     list_dir(fd, names, sizeof(names), 4096);
-    return names;
+    for (char *word = strtok(names, " "); word && count < 64; word = strtok(NULL, " ")) words[count++] = word;
+    qsort(words, count, sizeof(*words), by_name);
+    for (size_t index = 0, used = 0; index < count && used < sizeof(sorted); ++index)
+        used += (size_t)snprintf(sorted + used, sizeof(sorted) - used, "%s ", words[index]);
+    return sorted;
 }
 
 // Runs `body` in a forked process of the instance, as a forked worker is; 0 when it succeeded.

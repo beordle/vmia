@@ -158,6 +158,85 @@ int kernel_text_adopt(KernelGeneratedText *text, struct Instance *instance, Kern
     return 0;
 }
 
+// ---- Directories opened again by path ----------------------------------------------------------
+
+// The start of such a directory's text; its path follows, with its terminating zero, in a text of
+// DIRECTORY_TEXT bytes whatever the path's length, so that a holder that sends the description on
+// writes it again in place (kernel_tmpfs_text_write) and a reader reads it whole, old or new.
+typedef struct {
+    uint32_t tag; // DIRECTORY_TAG
+    uint32_t path_length;
+    uint64_t dev, ino;
+    uint32_t path_only;
+    uint32_t reserved;
+    KernelStat status;
+} DirectoryHeader;
+
+enum { DIRECTORY_TAG = 0x32494456, DIRECTORY_TEXT = sizeof(DirectoryHeader) + KERNEL_PATH_MAX }; // "VDI2"
+
+int kernel_text_share_directory(KernelGeneratedText *text, const char *path, const KernelDirectoryName *name,
+                                int create, KernelObjectId *id) {
+    int shared = kernel_text_shared(text);
+    if (!create || (shared && !path)) return kernel_text_share(text, create, id);
+    if (!path) return -LINUX_ESTALE; // nothing to name it by yet
+    size_t length = strlen(path);
+    if (length >= KERNEL_PATH_MAX) return -LINUX_ENAMETOOLONG;
+    char *data = calloc(1, DIRECTORY_TEXT);
+    if (!data) return -LINUX_ENOMEM;
+    DirectoryHeader header = {.tag = DIRECTORY_TAG, .path_length = (uint32_t)length, .dev = name->dev,
+                              .ino = name->ino, .path_only = name->path_only, .status = name->status};
+    memcpy(data, &header, sizeof(header));
+    memcpy(data + sizeof(header), path, length + 1);
+    if (shared) {
+        // Where it is now, for the processes that open it again from here on.
+        int error = kernel_tmpfs_text_write(&text->shared, data, DIRECTORY_TEXT);
+        free(data);
+        return error ? error : kernel_text_share(text, 1, id);
+    }
+    free(text->data);
+    text->data = data;
+    text->size = DIRECTORY_TEXT;
+    shared = kernel_text_share(text, 1, id);
+    if (shared <= 0) {
+        free(text->data);
+        text->data = NULL;
+        text->size = 0;
+    }
+    return shared;
+}
+
+int kernel_text_adopt_directory(KernelGeneratedText *text, struct Instance *instance, KernelObjectId id, char *path,
+                                size_t cap, KernelDirectoryName *name) {
+    int error = kernel_text_adopt(text, instance, id);
+    if (error) return error;
+    char *data = text->size == DIRECTORY_TEXT ? malloc(DIRECTORY_TEXT) : NULL;
+    DirectoryHeader header;
+    // One read: the text as one holder wrote it last.
+    if (!data || kernel_text_pread(text, data, DIRECTORY_TEXT, 0) != (int64_t)DIRECTORY_TEXT ||
+        (memcpy(&header, data, sizeof(header)), header.tag != DIRECTORY_TAG) || header.path_length >= cap ||
+        header.path_length >= KERNEL_PATH_MAX || data[sizeof(header) + header.path_length]) {
+        free(data);
+        kernel_text_close(text);
+        return -LINUX_ESTALE;
+    }
+    memcpy(path, data + sizeof(header), header.path_length + 1);
+    free(data);
+    *name = (KernelDirectoryName){.dev = header.dev, .ino = header.ino, .path_only = header.path_only,
+                                  .status = header.status};
+    return 0;
+}
+
+int kernel_text_move(KernelGeneratedText *text, int64_t *expected, int64_t next) {
+    if (kernel_text_shared(text)) return kernel_tmpfs_text_move(&text->shared, expected, next);
+    if (next < 0) return -LINUX_EINVAL;
+    if (text->offset != *expected) {
+        *expected = text->offset;
+        return 0;
+    }
+    text->offset = next;
+    return 1;
+}
+
 // ---- Generated files --------------------------------------------------------------------------
 
 typedef struct {

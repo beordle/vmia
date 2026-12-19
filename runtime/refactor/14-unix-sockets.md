@@ -196,7 +196,8 @@ payload is sent normally and an empty list does not end a stream read.
 | Kind of file | How it travels |
 | --- | --- |
 | an `AF_UNIX` socket | by reference: the endpoint's in-flight count rises at send; at receive it becomes a hold of the receiving process, under the lock, so it never drops to zero in between |
-| a host file (`GUEST_FILE_NATIVE`: host files, host pipes, host directories) | through the broker: at send the broker takes a copy (`HOLD`) and the right records the hold; at receive the receiver takes its own copy (`FETCH`, with release unless `MSG_PEEK`) and wraps it as an open file (`Instance.open_handle`). The sender may have exited meanwhile |
+| a host file (`GUEST_FILE_NATIVE`: host files, host pipes, host directories) | through the broker: at send the broker takes a copy (`HOLD`) and the right records the hold; at receive the receiver takes its own copy (`FETCH`, with release unless `MSG_PEEK`) and wraps it as an open file (`Instance.open_handle`). The sender may have exited meanwhile. A host directory's position is the host descriptor's, which both copies share: on a Linux host the listing reads no further ahead than the guest asks (`KernelListingSource.tell`, `core/fs/listing.h`), so that it stays the guest's; macOS and Windows still read ahead, and a receiver starts where the host's position is, past what the sender was given |
+| a directory of an overlay (the root of `--root PACK`, of `--upper DIR`) or of an index (`--root PACK:ro`, `DIR:immutable`, `-v ...:immutable`) | 它没有宿主描述符（层可能在内存里：包、实例的 tmpfs），节点归各自进程所有：作为共享的打开文件描述传递（`KERNEL_REMADE_BY_MOUNT`，`core/task/shared_file.h`）。第一次共享时，位置和状态标志移入实例 tmpfs 的一段生成文本（`kernel_text_share_directory`，`core/fs/kernfs.h`），文本里写着这个目录：它在文件系统里的路径、最底层的设备号和 inode、O_PATH，以及它当时的 `fstat`（已删除时 nlink 为 0）。之后每次发送（`SCM_RIGHTS`、exec 的移交）发送方都把这段文本就地重写为目录**现在**的路径和状态：overlay 里能移动的目录都有上层，上层知道它现在在哪（`path_now`），不必等本进程的目录项缓存听说改名。接收方同一文件系统的挂载（`KernelFsOps.owns`、`.adopt_description`）按路径重新打开并核对身份；找不到（已删除，或在途中被改名）时仍然交付，同 Linux：一个“已不在原处”的目录，`fstat` 给发送时的状态（nlink 0），`getdents` 和 `*at` 调用给 `ENOENT`（同 Linux 的 `IS_DEADDIR`），位置和标志照常共享；所以 exec 移交过了不归点之后也不会因它失败。位置的含义见下文“目录的位置” |
 | regular files on the instance tmpfs, including memfd | the right names the same open description used by fork. It keeps the inode and its original name alive and shares offset and status flags across all holders |
 | Internet sockets on macOS | the broker holds the data handle together with a reference to the instance socket description. The receiver reuses its existing wrapper or adopts the handle with that description. Marks, UID/tag bindings and guest names stay shared even if the socket was created after fork |
 | TCP listeners, established TCP and UDP on Windows x64 | the right names the instance's socket description. The broker pins a Winsock data socket under that ID and duplicates it for an authenticated receiving worker. UDP control socket pins are separate |
@@ -204,6 +205,31 @@ payload is sent normally and an empty list does not end a stream read.
 | epoll with instance-backed watches | the right owns the epoll description. The interest list and edge or one-shot state stay in the instance, so the receiver can wait using the epoll FD alone. An epoll with process-local watches returns `EOPNOTSUPP` |
 | generated files and directories (`core/fs/kernfs.c`, "Generated text"): procfs's, sysfs's and tracefs's, `/etc/hosts`, `/etc/resolv.conf` and `/etc/hostname` (`KERNEL_BUILTIN_IDENTITY`), the GPU's manifests | as their open file description (`KERNEL_REMADE_BY_MOUNT`, `core/task/shared_file.h`): the right carries the key of the mount that made the file and its identity, the text moves into the instance the first time a second process holds the description, and the receiver's mount of that key makes the file again around it (`KernelFsOps.adopt_description`), so offset and flags are shared. The identity files and the manifests are files a file mount serves (`core/fs/filemount.h`) through a generator that knows no mount: the mount claims the file at open (`kernel_blob_claim`), so that it answers `owns` and `adopt_description` for it as procfs does for its own. Before that claim `sendmsg` refused them with `EOPNOTSUPP`, and Wine's server killed the process that had opened `/etc/hosts` (`tests/linux/scm_files.c`, check L) |
 | `core/pipe.c` pipes, procfs's writable files (the `/proc/sys` settings of `proc_sysctl_ops`: `vm/mmap_rnd_bits`, `net/ipv4/tcp_rmem`, eth0's `disable_ipv6` and the rest of `sysctl_names` in `core/fs/procfs.c`; `/proc/PID/oom_score_adj`; `uid_map`, `gid_map` and `setgroups`), `/dev/fuse` and FUSE files | refused with `EOPNOTSUPP` (the whole message is refused, nothing is sent). signalfd travels as a file of shared status (`core/fd/shared_status.h`), netlink sockets as the instance's records (`core/net/netlink.c`), and inotify's stand-in is an eventfd (`core/sys_misc.c`), which travels as one |
+
+### 目录的位置
+
+一个打开目录的描述被多个进程持有时，位置只有一个（Linux 的 `f_pos`），每次 `getdents` 都在
+Linux 的 `f_pos_lock` 下读完再移动它。这里：
+
+- 主机目录：位置就是宿主描述符的偏移，宿主内核串行化；Linux 宿主上列表不超前于 guest 的请求
+  （`KernelListingSource.tell`）。macOS 和 Windows 仍一次读一批、超前（`core/fs/listing.c`），
+  接收方从宿主位置开始，跳过发送方已预读但未交给 guest 的名字：已知缺陷，见
+  90-known-defects.md。
+- overlay 和 index 的目录：位置是生成文本的偏移。`getdents` 读出位置、生成记录，再用
+  `kernel_text_move`（tmpfs 描述偏移上的比较并交换，`kernel_tmpfs_text_move`）把它从读到的值
+  移到新值；期间别的进程动过就从新位置重来。`lseek` 是描述上的一步。这样两个进程同时读，每个
+  名字只被其中一个读到一次。
+- index 的内容不可变，位置是条目序号，每个进程的列表一样。
+- overlay 的合并目录：每个进程各自列表（节点归进程所有，没有共同的内存放 Linux 那样挂在
+  struct file 上的 `od->cache`）。所以位置不能是“列表里的第几个”：另一个进程的列表早于或晚于
+  一次增删，序号就指向别的名字，未动过的名字会被跳过或读两遍。位置因此是名字的 cookie
+  （`name_cookie`：名字的 64 位散列映到 2 到 2^62+1，同 ext4 的散列 `d_off`）：列表按 cookie
+  排序，位置 p 表示“cookie 不小于 p 的第一个名字”，条目的 `d_off` 是 cookie + 1。不论两次读
+  之间增删了什么，每个进程里同一位置指同一处，未动过的名字只读到一次。进程在发现位置不是自己
+  上次留下的（别的持有者读过或倒回过）时重新列表，因此新近增加的名字也会出现（POSIX 对
+  opendir/rewinddir 之后增删的名字不作规定）。两个名字 cookie 相同时，一次 `getdents` 不会在
+  它们之间结束，除非这组名字从该次调用的第一条开始且装不下（同 ext4 的冲突，概率约
+  n²/2^63）。代价：两个进程交替读同一目录时，每次换手都要重新列表一次。
 
 Receive installs the files in order while `msg_controllen` has room for their descriptors
 (after `SCM_CREDENTIALS` when that is delivered); the rest are released and `MSG_CTRUNC` is set.
@@ -413,6 +439,20 @@ ends are both held, path bindings.
   accept across fork; `SCM_RIGHTS` of a host file, a socket and a pipe; the sender exiting
   before the receive; `MSG_CTRUNC`; `SO_PEERCRED`; `SO_PASSCRED`; poll and epoll woken from
   another process; `ECONNRESET` and `EPIPE`; a ping-pong timing.
+- `tests/linux/rights.c`, run by `tests/linux/run.sh` natively and under the worker with a host
+  directory, a pack, a pack `:ro` (with a host directory `-v`), `--upper` over a host directory
+  and over a pack, and an immutable host directory as the root, and by `tests/wasm/run.sh` (check
+  V) on vmia.wasm: a child that inherited none of them receives a regular file of the root's own
+  file system (twice, over a socketpair and over a pathname socket), a read-only file, a directory
+  of the root (and once more with O_PATH), `/` read one entry into, both ends of a pipe, a socket,
+  a memfd and an eventfd; reads, writes, `fstat`, `lseek` and `F_SETFL` through them and checks
+  that the offset, the directory position and the status flags are one. 第二部分（另一个子进程）
+  测在途中变化的目录：两个进程轮流各读几项、每轮之间删多建少（每个保留的名字恰好读到一次，
+  所有名字至多一次），两个进程同时从同一位置读到底（并集恰为目录内容、无重复），在接收方和创建方
+  各做一次 `F_SETFL`（`O_DIRECTORY` 保留），删除后再发送的目录（`fstat` 的 nlink 为 0、
+  `getdents` 和 `openat` 为 `ENOENT`），接收方第一次收到后改名、再次发送的目录（按新位置找到，
+  `fstatat` 其中的文件），以及 `posix_spawn` 的程序继承一个已删除的目录和一个读到中途的目录
+  （exec 的移交；位置相同，并接着移动）。
 - A real program: python3 from an Alpine rootfs (`tests/linux/unix_demo.py`, run by
   `tests/linux/run.sh` when `VMIA_TEST_PYROOTFS` names one): a server on a path and a forked
   client, `SO_PEERCRED`, `socket.send_fds`/`recv_fds` of a pipe, and `socketserver`.
@@ -421,7 +461,7 @@ ends are both held, path bindings.
 
 | Host | What works |
 | --- | --- |
-| Linux worker (both engines) | everything in sections 2 to 9: stream, seqpacket and dgram; pathname names on tmpfs, overlay and host directory mounts (the host's `mknod(S_IFSOCK)`), abstract names and autobind; connect and accept across fork; `SCM_RIGHTS` of host files, host pipes and sockets, the sender gone before the receive; `MSG_CTRUNC`, `MSG_PEEK`, `MSG_CMSG_CLOEXEC`; `SO_PEERCRED`, `SO_PASSCRED`/`SCM_CREDENTIALS`; cycles collected; `poll`, `select` and `epoll` woken from another process (`tests/linux/unix.c`; python3's `socket`, `send_fds`/`recv_fds` and `socketserver` with `tests/linux/unix_demo.py`) |
+| Linux worker (both engines) | everything in sections 2 to 9: stream, seqpacket and dgram; pathname names on tmpfs, overlay and host directory mounts (the host's `mknod(S_IFSOCK)`), abstract names and autobind; connect and accept across fork; `SCM_RIGHTS` of host files, host pipes and sockets, the sender gone before the receive, and of every kind of file whatever the root is (`tests/linux/rights.c`: an overlay's and an index's directories, a pack's files, memfd, eventfd); `MSG_CTRUNC`, `MSG_PEEK`, `MSG_CMSG_CLOEXEC`; `SO_PEERCRED`, `SO_PASSCRED`/`SCM_CREDENTIALS`; cycles collected; `poll`, `select` and `epoll` woken from another process (`tests/linux/unix.c`; python3's `socket`, `send_fds`/`recv_fds` and `socketserver` with `tests/linux/unix_demo.py`) |
 | Windows x64 worker (wine) | the same, but pathname sockets only in a file system that can hold a socket node: the process's own tmpfs (`/tmp`), not a host directory mount (`windows/dir_fs.c` has no `mknod`; `bind` there is `EPERM`). Abstract names work across processes. `wine_smoke.sh` runs `tests/linux/unix.c` with its pathname sockets in `/tmp` and `tests/linux/scope.c --inet-rights` for TCP and UDP socket transfer |
 | Windows ARM64 worker | the same worker as x64 (06-hosts.md 6.5): linked only, never run |
 | macOS | the same module on the instance's shared memory, its doorbells and its broker holds (`host/darwin/instance_shared.c`); pathname sockets in host directories are hostfs marker files (29-host-files.md 7.4). Compiled only: no Mac has run `tests/linux/unix.c` |

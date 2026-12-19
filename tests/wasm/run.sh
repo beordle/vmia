@@ -323,6 +323,20 @@ else
     printf '%s\n' 'wasm: a directory in a reused tmpfs node: does not run natively here, skipped'
 fi
 
+# SCM_RIGHTS of each kind of file between two processes (tests/linux/rights.c;
+# refactor/14-unix-sockets.md, section 6): the directory sent is one of the image's, under its
+# overlay; against the same program run natively, in a host directory.
+mkdir -p "$out/rights/data" "$out/rights-native"
+"$zig" cc -target x86_64-linux-musl -O1 -static "$repo/tests/linux/rights.c" -o "$out/rights/rights"
+python3 -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); from pack_rootfs import pack_rootfs
+pack_rootfs(Path(sys.argv[2]), Path(sys.argv[3]).resolve(), (".",))' "$runtime/tools" "$out/rights" "$out/rights.pack"
+image=rights pack=$out/rights.pack mode=
+if "$out/rights/rights" "$out/rights-native" >"$out/want" 2>&1; then
+    check 'SCM_RIGHTS of each kind of file' 0 "$out/want" /dev/null -- run rights /rights /data
+else
+    printf '%s\n' 'wasm: SCM_RIGHTS of each kind of file: does not run natively here, skipped'
+fi
+
 # A terminal (-t; refactor/39-terminals.md, section 4): the guest's standard streams are a
 # pseudo-terminal of the module's, of the size asked, that is the session's controlling terminal;
 # what the embedder hands over is typed at it. Its output modes end lines with CR LF, as Linux's;

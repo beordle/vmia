@@ -61,7 +61,9 @@ int64_t kernel_listing_read(KernelListing *listing, const KernelListingSource *s
             // return fewer than fit.
             if (used) break;
             if (!listing->batch && !(listing->batch = malloc(KERNEL_LISTING_BATCH))) return -LINUX_ENOMEM;
-            int64_t read = source->read(object, listing->batch, KERNEL_LISTING_BATCH);
+            // A shared position: no record is read ahead of the guest (cap holds no fewer).
+            size_t ask = source->tell && cap < KERNEL_LISTING_BATCH ? cap : KERNEL_LISTING_BATCH;
+            int64_t read = source->read(object, listing->batch, ask);
             if (read <= 0) return read;
             listing->length = (size_t)read;
             listing->cursor = 0;
@@ -90,9 +92,15 @@ int64_t kernel_listing_read(KernelListing *listing, const KernelListingSource *s
 int64_t kernel_listing_seek(KernelListing *listing, const KernelListingSource *source, void *object, int64_t offset,
                             int whence) {
     int64_t target;
+    if (whence == 1 && source->tell && listing->cursor == listing->length) {
+        // Another process may have moved the shared position since.
+        int64_t now = source->tell(object);
+        if (now < 0) return now;
+        listing->position = now;
+    }
     if (whence == 0) target = offset;
     else if (whence == 1 && offset == 0) return listing->position;
-    else if (whence == 1) target = listing->position + offset;
+    else if (whence == 1 && !__builtin_add_overflow(listing->position, offset, &target)) {}
     else return -LINUX_EINVAL;
     if (target < 0) return -LINUX_EINVAL;
     // What was read ahead belongs to the old position; a rewind also shows names made since.

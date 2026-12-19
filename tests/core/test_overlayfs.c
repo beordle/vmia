@@ -110,13 +110,25 @@ static const char *contents(const char *path) {
 }
 
 // The names directory `path` lists, sorted as the overlay lists them, each followed by a space.
+static int by_name(const void *left, const void *right) {
+    return strcmp(*(char *const *)left, *(char *const *)right);
+}
+
+// The names `path` lists, in the order of their bytes ("." and ".." first): the overlay's order
+// is its names' cookies (core/fs/overlayfs.c, "Positions"), as Linux's is its own.
 static const char *listing(const char *path) {
-    static char names[1024];
+    static char names[1024], sorted[1024];
+    char *words[128];
+    size_t count = 0;
     int64_t fd = open_path(path, KOPEN_RDONLY | KOPEN_DIRECTORY, 0);
-    names[0] = 0;
+    names[0] = sorted[0] = 0;
     if (fd >= 0) list_dir(fd, names, sizeof(names), 64); // small buffers: several getdents
     close_fd(fd);
-    return names;
+    for (char *word = strtok(names, " "); word && count < 128; word = strtok(NULL, " ")) words[count++] = word;
+    qsort(words, count, sizeof(*words), by_name);
+    for (size_t index = 0, used = 0; index < count && used < sizeof(sorted); ++index)
+        used += (size_t)snprintf(sorted + used, sizeof(sorted) - used, "%s ", words[index]);
+    return sorted;
 }
 
 static int exists(const char *path) {

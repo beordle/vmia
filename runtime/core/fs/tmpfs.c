@@ -3146,7 +3146,9 @@ int kernel_tmpfs_text_create(Instance *instance, const void *text, size_t size, 
     if (file && !error) {
         // The text is in it: the file is the one the caller had, its access and position.
         node_at(fs, file->node)->seals |= SEAL_WRITE | SEAL_GROW | SEAL_SHRINK;
-        file->access_flags = flags & (KOPEN_ACCMODE | KOPEN_PATH);
+        // O_DIRECTORY stays, as in file_new: F_SETFL keeps what access_flags holds, and a shared
+        // directory's text (kernel_text_share_directory) answers its F_GETFL.
+        file->access_flags = flags & (KOPEN_ACCMODE | KOPEN_DIRECTORY | KOPEN_PATH);
         file->state.flags = flags;
         file->state.offset = offset;
         error = promote_file(file);
@@ -3158,6 +3160,35 @@ int kernel_tmpfs_text_create(Instance *instance, const void *text, size_t size, 
     if (error) return error;
     *out = resource;
     return 1;
+}
+
+int kernel_tmpfs_text_write(const GuestFdResource *resource, const void *text, size_t size) {
+    if (resource->ops != &file_ops) return -LINUX_EINVAL;
+    TmpFile *file = resource->metadata;
+    lock(file->fs);
+    Node *node = node_at(file->fs, file->node);
+    int64_t written = -LINUX_EINVAL;
+    if (node->memfd && size <= node->size) {
+        // Its seals are against the guest, which never holds it; the size stays.
+        unsigned seals = node->seals;
+        node->seals &= ~(unsigned)(SEAL_WRITE | SEAL_FUTURE_WRITE);
+        written = file_pwrite_locked(file, text, size, 0);
+        node->seals = seals;
+    }
+    unlock(file->fs);
+    return written < 0 ? (int)written : 0;
+}
+
+int kernel_tmpfs_text_move(const GuestFdResource *resource, int64_t *expected, int64_t next) {
+    if (resource->ops != &file_ops || next < 0) return -LINUX_EINVAL;
+    TmpFile *file = resource->metadata;
+    lock(file->fs);
+    KernelTmpFileState *state = file_state(file);
+    int moved = state->offset == *expected;
+    if (moved) state->offset = next;
+    else *expected = state->offset;
+    unlock(file->fs);
+    return moved;
 }
 
 int kernel_tmpfs_unlinked_create(Instance *instance, const void *bytes, size_t size, uint32_t mode,

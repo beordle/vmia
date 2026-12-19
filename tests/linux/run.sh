@@ -196,6 +196,7 @@ fi
 "${CC:-cc}" -O1 -pthread "$here/snapshot.c" -o "$out/snapshot_dynamic"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/fuse.c" -o "$out/fuse"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/unix.c" -o "$out/unix"
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/rights.c" -o "$out/rights"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/../android/devices.c" -o "$out/android-devices"
 "$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror -pthread "$here/../android/binder_interrupt.c" -o "$out/android-binder-interrupt"
 "$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror "$here/../android/binder_isolation.c" -o "$out/android-binder-isolation"
@@ -2730,6 +2731,32 @@ if [ -n "${VMIA_TEST_PYROOTFS:-}" ]; then
     for line in 'demo peer child' 'demo fds fd through a pipe' 'demo echo ECHO ME' 'demo done'; do
         expect_line "shadow-unix-python" stdout "$line"
     done
+fi
+# SCM_RIGHTS of each kind of file between two processes whatever the root is
+# (tests/linux/rights.c; refactor/14-unix-sockets.md, section 6): a host directory, a rootfs pack
+# (an overlay on an index of it, and :ro the index alone), an overlay of a host directory
+# (--upper) and an immutable host directory (an index). The directory sent is the root's own; with
+# an index alone, a host directory (-v), while / is the index's. Checked on the host kernel first.
+rights=$out/rights-root
+rm -rf "$rights" "$out/rights-host-dir" "$out/rights-upper" "$out/rights-pack-upper" "$out/rights-volume"
+mkdir -p "$rights/data" "$out/rights-host-dir" "$out/rights-upper" "$out/rights-pack-upper" "$out/rights-volume"
+cp "$out/rights" "$rights/rights"
+expect rights-host 0 "$out/rights" "$out/rights-host-dir"
+expect shadow-rights 0 $run --root "$rights" /rights /data
+expect shadow-rights-upper 0 $run --root "$rights:ro" --upper "$out/rights-upper" /rights /data
+expect shadow-rights-immutable 0 $run --root "$rights:immutable" -v "$out/rights-volume:/data" /rights /data
+for test_name in rights-host shadow-rights shadow-rights-upper shadow-rights-immutable; do
+    expect_line "$test_name" stdout PASSED
+done
+if command -v python3 >/dev/null 2>&1 && python3 "$runtime/tools/pack_rootfs.py" "$rights" "$out/rights.pack" >/dev/null; then
+    expect shadow-rights-pack 0 $run --root "$out/rights.pack" /rights /data
+    expect shadow-rights-pack-upper 0 $run --root "$out/rights.pack:ro" --upper "$out/rights-pack-upper" /rights /data
+    expect shadow-rights-pack-ro 0 $run --root "$out/rights.pack:ro" -v "$out/rights-volume:/data" /rights /data
+    for test_name in shadow-rights-pack shadow-rights-pack-upper shadow-rights-pack-ro; do
+        expect_line "$test_name" stdout PASSED
+    done
+else
+    printf '%s\n' 'shadow-rights-pack: skipped (no python3 to make the pack)'
 fi
 # An AF_UNIX pair is saved with what is queued in it (refactor/14-unix-sockets.md, section 10):
 # the restored process reads the bytes written before the snapshot.
