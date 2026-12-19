@@ -123,7 +123,12 @@ exit signal, flags, wait status, an event counter, uid, host process and host th
 system time, start time, `comm`, and the thread's robust list head), and beside each slot what its process runs
 (`KernelPidProgram`: the executable's path and the command line, 256 bytes each), which the
 process publishes at its start and at each `execve` and a fork inherits; other processes'
-`/proc/<pid>` reads it there rather than from that process's memory. Nothing in it is a pointer,
+`/proc/<pid>` reads it there rather than from that process's memory. Beside each slot too, the
+system call its thread sleeps in (`KernelPidSleepCall`: number, six arguments, stack pointer and
+program counter), which the thread writes before it sets `sleeping` (`kernel_task_sleeping`, from
+`KernelTask.call`, the call the dispatcher runs) and `/proc/ID/syscall` and
+`/proc/ID/task/TID/syscall` show, as Linux's `proc_pid_syscall`: how a person finds what a hung
+process of the instance waits for, from `vmia exec` (`tests/linux/proc_syscall.c`, check L). Nothing in it is a pointer,
 so it works mapped at any address in any process, and the bytes are the snapshot:
 `kernel_ptable_check` accepts a copy whose header matches (version 2, with the program array and the robust list heads). Ids run from 1 to 32767, then wrap to 300, skipping any id still in use as a
 pid, tid, process group or session. A record is looked up from slot `id & 1023`, with a scan

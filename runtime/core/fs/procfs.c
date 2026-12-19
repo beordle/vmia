@@ -765,7 +765,7 @@ typedef enum {
     FILE_AUXV, FILE_OOM_SCORE_ADJ, LINK_EXE, LINK_CWD, DIR_FD, DIR_TASK, DIR_FDINFO,
     FILE_UID_MAP, FILE_GID_MAP, FILE_SETGROUPS, DIR_NAMESPACES, LINK_USER_NAMESPACE,
     // LINK_USER_NAMESPACE + 1 and + 2 are the pid namespace links' inodes.
-    FILE_MEM = LINK_USER_NAMESPACE + 3, LINK_MOUNT_NAMESPACE, FILE_MOUNTINFO, FILE_MOUNTS,
+    FILE_MEM = LINK_USER_NAMESPACE + 3, LINK_MOUNT_NAMESPACE, FILE_MOUNTINFO, FILE_MOUNTS, FILE_SYSCALL,
 } ProcessEntry;
 
 // What a process's directory holds. `own`: only the process itself may read it.
@@ -788,6 +788,7 @@ static const struct {
     {"ns", DIR_NAMESPACES, KERNEL_DT_DIR, 0},
     {"mountinfo", FILE_MOUNTINFO, KERNEL_DT_REG, 0}, {"mounts", FILE_MOUNTS, KERNEL_DT_REG, 0},
     {"mem", FILE_MEM, KERNEL_DT_REG, 0}, // whoever may trace it (core/fs/proc_mem.h)
+    {"syscall", FILE_SYSCALL, KERNEL_DT_REG, 0},
 };
 
 static int userns_entry(ProcessEntry entry) {
@@ -1186,6 +1187,25 @@ static int process_file(const KernelProcFs *fs, const Target *target, ProcessEnt
         snprintf(line, sizeof(line), "%s\n", target->view.task.comm);
         *data = copy_text(line, length);
         break;
+    case FILE_SYSCALL: {
+        // As Linux's proc_pid_syscall: "running" for a thread that runs; for one that sleeps, the
+        // call it published (kernel_task_sleeping), "-1 SP PC" outside a call.
+        const KernelPidSleepCall *call = &target->view.call;
+        if (!atomic_load_explicit(&target->view.task.sleeping, memory_order_acquire) ||
+            target->view.task.state == KERNEL_PID_ZOMBIE)
+            snprintf(line, sizeof(line), "running\n");
+        else if (call->number < 0)
+            snprintf(line, sizeof(line), "%lld 0x%llx 0x%llx\n", (long long)call->number,
+                     (unsigned long long)call->sp, (unsigned long long)call->pc);
+        else
+            snprintf(line, sizeof(line), "%lld 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx\n",
+                     (long long)call->number, (unsigned long long)call->args[0], (unsigned long long)call->args[1],
+                     (unsigned long long)call->args[2], (unsigned long long)call->args[3],
+                     (unsigned long long)call->args[4], (unsigned long long)call->args[5],
+                     (unsigned long long)call->sp, (unsigned long long)call->pc);
+        *data = copy_text(line, length);
+        break;
+    }
     case FILE_CMDLINE:
         // Its own arguments a process reads whole; another's as it published them, and so does
         // another process of the same host process (refactor/22-single-process.md, section 15),
@@ -2468,7 +2488,7 @@ static int procfs_stat(void *instance, KernelFsNode dir, const char *relative, i
     size_t length = 0;
     if ((error = process_file(fs, &target, what, &data, &length))) return error;
     free(data);
-    directory_stat(out, process_ino(id, what), 0100444u, 1);
+    directory_stat(out, process_ino(id, what), what == FILE_SYSCALL ? 0100400u : 0100444u, 1);
     out->size = (int64_t)length;
     return 0;
 }

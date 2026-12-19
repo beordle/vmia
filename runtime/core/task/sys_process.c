@@ -1,3 +1,4 @@
+#include "abi/guest_abi.h"
 #include "core/tty/pty.h"
 #include "core/task/sys_process.h"
 #include "core/task/ptrace.h"
@@ -317,7 +318,18 @@ void kernel_task_sleeping(KernelTask *task, int sleeping) {
         task->sleep_tid = task->tid;
         task->sleep_slot = 0;
     }
-    kernel_ptable_set_sleeping(table, task->tid, &task->sleep_slot, sleeping);
+    KernelPidSleepCall call = {.number = -1}, *published = NULL;
+    if (sleeping && task->call) {
+        call.number = (int64_t)task->call->number;
+        for (int i = 0; i < 6; ++i) call.args[i] = task->call->args[i];
+        const GuestAbi *abi = task->process->abi;
+        if (abi && task->call->regs) {
+            call.sp = abi->stack_pointer(task->call->regs);
+            call.pc = abi->program_counter(task->call->regs);
+        }
+        published = &call;
+    }
+    kernel_ptable_set_sleeping(table, task->tid, &task->sleep_slot, sleeping, published);
 }
 
 void kernel_process_sigchld_changed(KernelProcess *process) {
