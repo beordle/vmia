@@ -108,7 +108,9 @@ static void answers(const char *what, unsigned seq) {
             }
             const struct inet_diag_msg *m = NLMSG_DATA(h);
             unsigned short sport = ntohs(m->id.idiag_sport), dport = ntohs(m->id.idiag_dport);
-            if (!ours(sport) || m->idiag_family != AF_INET) continue;
+            // Ours at both ends (or not connected): an ephemeral port of ours may also be the local
+            // port of another program's connection, one in TIME_WAIT to another peer among them.
+            if (!ours(sport) || (dport && !ours(dport)) || m->idiag_family != AF_INET) continue;
             char src[16], dst[16];
             inet_ntop(AF_INET, m->id.idiag_src, src, sizeof(src));
             inet_ntop(AF_INET, m->id.idiag_dst, dst, sizeof(dst));
