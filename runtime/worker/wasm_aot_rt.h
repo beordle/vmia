@@ -340,14 +340,25 @@ void wasm_aot_jumps_invalidate_range(WasmAotJumps *j, uint64_t start, uint64_t s
 void wasm_aot_jumps_clone(WasmAotJumps *dst, const WasmAotJumps *src);
 void wasm_aot_jumps_destroy(WasmAotJumps *j);
 
+// What a worker reads of the address space of `process` outside a system call (what it maps, its
+// regions' permissions, the bytes of its code), held as it is: the read side of its lock
+// (KernelLocks.mm), which every mmap, munmap, mprotect, mremap, madvise, brk, shmat, shmdt and
+// execve holds for writing while it changes the regions (refactor/34-wasm.md, section 4.0.1). In
+// vmia-mt.wasm another worker runs the process's other threads meanwhile. Waited for: a writer
+// holds it only for its system call and never waits for another worker then. Takes nothing where
+// a system call of this worker's holds `mm` already, or a hold of this worker's holds this lock.
+// What to give wasm_memory_release (NULL: nothing taken).
+void *wasm_memory_hold(struct KernelProcess *process);
+void wasm_memory_release(void *held);
+
 // Guest code read, made into a module and put into a jump table, as one step with respect to what
 // the address space maps (refactor/39-aot.md, section 10.14): the address space of `process` held
-// as it is, the read side of its lock, which every mmap, munmap, mprotect and execve holds for
-// writing around the invalidation of the table and the change. `deps` (or NULL) gets a copy of the
-// table's replay dependencies (section 10.9). 0; or -1, taking nothing, when the lock is not free
-// now (never waited for) or there is no memory for the dependencies. Until wasm_aot_reading_end.
+// as it is (wasm_memory_hold), the read side of its lock, which every mmap, munmap, mprotect and
+// execve holds for writing around the invalidation of the table and the change. `deps` (or NULL)
+// gets a copy of the table's replay dependencies (section 10.9). 0; or -1, holding nothing, when
+// there is no memory for the dependencies. Until wasm_aot_reading_end.
 typedef struct WasmAotReading {
-    void *lock; // the KernelRwLock taken, or NULL where the caller held it already
+    void *lock; // what wasm_memory_hold took, or NULL
 } WasmAotReading;
 int wasm_aot_reading_begin(WasmAotReading *r, WasmAotJumps *j, struct KernelProcess *process, WasmJitDeps *deps);
 void wasm_aot_reading_end(WasmAotReading *r);

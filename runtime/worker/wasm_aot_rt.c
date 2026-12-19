@@ -259,19 +259,37 @@ static void jumps_put(WasmAotJumps *j, uint64_t pc, uint32_t fn) {
     if (pc > j->max_pc) j->max_pc = pc;
 }
 
+// ---- What a worker reads of the address space outside a system call (refactor/34-wasm.md) ------
+
+// The address space this worker holds the read side of (wasm_memory_hold), outside a system call:
+// a hold within it takes nothing more, so that a writer waiting meanwhile never finds a reader
+// asking for the read side again while it holds it.
+static _Thread_local KernelRwLock *held_memory;
+
+void *wasm_memory_hold(struct KernelProcess *process) {
+    if (!process) return NULL;
+    // A system call holds `mm` already, either way (or `files`, which stands in for its read side).
+    const KernelTask *task = kernel_current;
+    if (task && (task->locks_held & KERNEL_HELD_MEMORY)) return NULL;
+    KernelRwLock *lock = &(process->shared_locks ? process->shared_locks : &process->locks)->mm;
+    if (held_memory == lock) return NULL;
+    kernel_rwlock_read_lock(lock);
+    if (!held_memory) held_memory = lock;
+    return lock;
+}
+
+void wasm_memory_release(void *held) {
+    if (!held) return;
+    if (held_memory == held) held_memory = NULL;
+    kernel_rwlock_read_unlock((KernelRwLock *)held);
+}
+
 // ---- Reading guest code for a module, and putting the module in (section 10.14) ------------------
 
 int wasm_aot_reading_begin(WasmAotReading *r, WasmAotJumps *j, struct KernelProcess *process, WasmJitDeps *deps) {
-    r->lock = NULL;
-    // A system call that keeps the address space as it is holds it already (an execve's preload).
-    const KernelTask *task = kernel_current;
-    if (process && !(task && (task->locks_held & KERNEL_HELD_MEMORY))) {
-        KernelRwLock *lock = &(process->shared_locks ? process->shared_locks : &process->locks)->mm;
-        // Never waited for: a writer may be waiting for this worker to go on (its slices), and
-        // the code will be hot again.
-        if (!kernel_rwlock_try_read_lock(lock)) return -1;
-        r->lock = lock;
-    }
+    // Waited for, as every read of the address space outside a system call is (wasm_memory_hold):
+    // a writer holds it only for its system call, and never while it waits for this worker.
+    r->lock = wasm_memory_hold(process);
     if (!deps) return 0;
     int status = 0;
     live_lock(j->owner);
@@ -283,7 +301,7 @@ int wasm_aot_reading_begin(WasmAotReading *r, WasmAotJumps *j, struct KernelProc
 }
 
 void wasm_aot_reading_end(WasmAotReading *r) {
-    if (r->lock) kernel_rwlock_read_unlock((KernelRwLock *)r->lock);
+    wasm_memory_release(r->lock);
     r->lock = NULL;
 }
 

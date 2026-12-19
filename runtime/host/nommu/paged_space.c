@@ -604,6 +604,7 @@ void nommu_space_reset(NommuSpace *space) {
 static void free_window_tables(NommuSpace *space) {
     const NommuSpaceConfig *cfg = space->config;
     void *tables = space->tables;
+    guest_paged_destroy(&space->paged);
     if (cfg && cfg->free_tables) {
         cfg->free_tables(tables, guest_paged_table_bytes(cfg->chunk_shift, cfg->low_bytes));
     } else {

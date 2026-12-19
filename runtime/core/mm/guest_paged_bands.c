@@ -97,6 +97,7 @@ GuestPagedBand *guest_paged_bands_make(GuestPagedBands *bands, uint64_t guest) {
     band = bands->spare;
     if (band) {
         bands->spare = band->next_spare;
+        guest_paged_destroy(&band->paged); // made anew below
     } else {
         band = calloc(1, sizeof(*band));
         if (!band) return NULL;
@@ -161,11 +162,13 @@ GuestPagedBand *guest_paged_bands_at(const GuestPagedBands *bands, size_t number
 void guest_paged_bands_clear(GuestPagedBands *bands) {
     for (size_t i = 0; i < bands->count; ++i) {
         guest_paged_clear(&bands->list->band[i]->paged);
+        guest_paged_destroy(&bands->list->band[i]->paged);
         free(bands->list->band[i]->tables);
         free(bands->list->band[i]);
     }
     while (bands->spare) {
         GuestPagedBand *next = bands->spare->next_spare;
+        guest_paged_destroy(&bands->spare->paged);
         free(bands->spare->tables);
         free(bands->spare);
         bands->spare = next;

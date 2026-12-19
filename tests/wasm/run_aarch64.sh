@@ -2,7 +2,9 @@
 # Self-contained regression suite for AArch64-on-Wasm (vmia-aarch64.wasm & vmia-aarch64-mt.wasm):
 #   1. Dynamic Wasm AOT & interpreter (--debug aot=off): NEON, fork+COW, pipe, pthread+futex, fast syscall
 #   2. Live snapshot (--snapshot-out / --snapshot-on-output) and restore (exact state continuation)
-#   3. With --mt: 4-thread parallel M:N execution on vmia-aarch64-mt.wasm (nproc > 1)
+#   3. With --mt: 4-thread parallel M:N execution on vmia-aarch64-mt.wasm (nproc > 1), and threads
+#      that map, protect and unmap memory beside others (tests/matrix/mm_churn.c; refactor/34-wasm.md
+#      section 4.0.1)
 #
 # Usage:
 #   sh tests/wasm/run_aarch64.sh [WASM_FILE] [--mt]
@@ -169,19 +171,29 @@ EOF
 "$zig" cc -target aarch64-linux-musl -static -O2 "$tmp/smoke.c" -o "$tmp/root/bin/smoke"
 "$zig" cc -target aarch64-linux-musl -static -O2 "$tmp/snap_test.c" -o "$tmp/root/bin/snap_test"
 "$zig" cc -target aarch64-linux-musl -static -O2 "$tmp/mt_test.c" -o "$tmp/root/bin/mt_test"
+"$zig" cc -target aarch64-linux-musl -static -O2 -Wall -Wextra -Werror -pthread "$repo/tests/matrix/mm_churn.c" \
+    -o "$tmp/root/bin/mm_churn"
 
 python3 -c "import sys; from pathlib import Path; sys.path.insert(0, '$repo/runtime/tools'); import pack_rootfs; pack_rootfs.pack_rootfs(Path('$tmp/root'), Path('$tmp/test.pack'), ['bin'])"
 
 if [ "$mt" -eq 1 ]; then
-    echo "=== [1/2] AArch64-on-Wasm-MT smoke ==="
+    echo "=== [1/3] AArch64-on-Wasm-MT smoke ==="
     out=$(node "$repo/runtime/embed/js/node.mjs" --wasm "$wasm" --image test="$tmp/test.pack" run --root test /bin/smoke)
     echo "$out"
     printf '%s\n' "$out" | grep -q '^AARCH64_WASM_SMOKE_OK dot=0 cow=42/99 th=80006$'
 
-    echo "=== [2/2] AArch64-on-Wasm-MT 4-thread parallel M:N ==="
+    echo "=== [2/3] AArch64-on-Wasm-MT 4-thread parallel M:N ==="
     out_mt=$(node "$repo/runtime/embed/js/node.mjs" --wasm "$wasm" --image test="$tmp/test.pack" run --root test /bin/mt_test)
     echo "$out_mt"
     printf '%s\n' "$out_mt" | grep -q '^AARCH64_WASM_MT_OK ncpu=[2-9].* sum=400000 threads=4$'
+
+    echo "=== [3/3] AArch64-on-Wasm-MT: threads that map, protect and unmap memory ==="
+    for args in "3 1" "4 0" "3 2"; do
+        set -- $args
+        out_churn=$(node "$repo/runtime/embed/js/node.mjs" --wasm "$wasm" --image test="$tmp/test.pack" run --root test /bin/mm_churn "$1" "$2")
+        echo "$out_churn"
+        test "$out_churn" = "MM_CHURN_OK $1"
+    done
     echo "PASS: tests/wasm/run_aarch64.sh --mt"
     exit 0
 fi

@@ -189,6 +189,10 @@ The first public development line. Everything below is new to users of this repo
 - An unknown `--debug` switch, one without the value it takes, or one with a value it does not take
   (`gdb=abc`, `gdb=99999999`, `translation-cache-limit=abc`, `aot=bogus`) ends `vmia` with status 2
   (a command line it does not understand), where it was 125 or the value was taken as the default.
+- In `vmia-mt.wasm` and `vmia-aarch64-mt.wasm`, a thread that maps, protects or unmaps memory no
+  longer makes the process's other threads die of a false SIGSEGV or SIGBUS, two threads' first
+  writes to fresh memory no longer lose one of them, and such a thread no longer leaves the other
+  threads' hot code interpreted (10 to 80 times slower) for the rest of the run.
 - In the browser page, Node and `--debug interp`, `int n` for a vector a 64-bit process may not
   use reports the kernel's error code (`n << 3 | 2`), `int 4` is SIGSEGV after the instruction and
   `icebp` is SIGTRAP, as on Linux. Wine reads that error code (`dlls/ntdll/unix/signal_x86_64.c`,

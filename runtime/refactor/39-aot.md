@@ -766,11 +766,16 @@ worker 上 `free`。当时并没有出错，靠的是另一个没写下来的前
 编、装的整段里不会夹着别的线程的映射改动；改动要么在读之前整个完成（读到的是新代码），要么在装好
 之后才开始（它的清表看得见新装的项和 `deps`）。比对、摘要、提升、`gc->mods` 的哈希和 10.9 的收据
 （`vmia_jit_record` 在编译时读 guest 内存）都在这一段里，`writable`、`jit_digest` 读的映射表也不会在
-读的中途被改。读端只试不等（`kernel_rwlock_try_read_lock`）：拿不到说明别的线程正在改映射，这次就不编
-（块照旧解释，再热了再编；重放返回 0）；0 号 worker 从不因此等辅助 worker。写的一方最多等 0 号
-worker 编完一批（同步的 `WebAssembly.Module`，毫秒级），在线 JIT 不广播给辅助 worker，所以拿着读端
-时不会等别的 worker。锁序是地址空间锁在前、`live.lock` 在后，与 `munmap` 里 `exec_invalidate` 的
-次序一样。`execve` 的预载照旧整个在 `live.lock` 下，地址空间由 `execve` 自己写锁着。
+读的中途被改。读端是等来的（`wasm_memory_hold`，34-wasm.md 4.0.1 节，系统调用之外读地址空间的都这样拿）：
+写的一方只在自己的系统调用里拿着写端，拿着时不等别的 worker，所以 0 号 worker 等的是一段有限的工作；写的
+一方最多等 0 号 worker 编完一批（同步的 `WebAssembly.Module`，毫秒级），在线 JIT 不广播给辅助 worker，
+所以拿着读端时不会等别的 worker。起初读端只试不等（`kernel_rwlock_try_read_lock`），拿不到就这次不编：
+但 `wasm_aot_visit` 只在计数越过 256（编）和 512（攒一批）时各给一个块一次机会，之后不再给，两次都
+撞上别的线程的 `mmap`/`munmap` 的块就永远解释；重放也返回 0，而 `jit_on_miss` 照样记下那个延迟模块
+试过了（`tried[]`），以后不再重放。审查时量的（下面的 `mmhot`）：一个线程不停地搬页，热代码慢 10 到 80
+倍。现在拿不到就等，`compile_hot`、超块和重放只在没有内存或校验不过时不做，`tried[]` 记的就是真的试过；
+所以也没有"拿不到而放弃"的次数可统计。锁序是地址空间锁在前、`live.lock` 在后，与 `munmap` 里
+`exec_invalidate` 的次序一样。`execve` 的预载照旧整个在 `live.lock` 下，地址空间由 `execve` 自己写锁着。
 
 `gc->mods` 只在 0 号 worker 上改，比对时不会变，所以比对本身仍不拿 `live.lock`（哈希整段代码，而
 辅助 worker 在系统调用里为 `munmap`、`fork` 拿这把锁）。
@@ -801,6 +806,18 @@ worker 编完一批（同步的 `WebAssembly.Module`，毫秒级），在线 JIT
 
 两边的 `wineboot` 都以 53 结束、没有建出 `system32`，那是这次的 Wine 环境的问题，与本节无关。
 
+**读端等不等**（vmia-mt.wasm，Node 22，x86-64 Linux 容器，2026-12-19，改前 79edde8f1 与改后交替各 2 次）：
+`mmhot` 是审查时写的 guest，主线程把 90 个小函数各调 5 万次，旁边 N 个线程不停地 `mmap` 64 KiB、写、
+`munmap`；输出两边都与原生相同。"解释"是 `--debug aot=stats` 报的在解释器里跑的块数。
+
+| N | 改前（只试） | 改后（等） |
+| --- | --- | --- |
+| 0 | 0.38、0.48 秒；11 个模块，解释 23563 块 | 0.38、0.60 秒；11 个模块，解释 23563 块 |
+| 1 | 9.5、3.5 秒；32、3 个模块，解释 1762 万、861 万块 | 0.57、0.66 秒；7 个模块，解释 31 万、37 万块 |
+| 2 | 17.3、13.3 秒；19、7 个模块，解释 2108 万、2097 万块 | 0.62、0.70 秒；7 个模块，解释 44 万、43 万块 |
+
+`mmhot` 不在检查里：它量的是快慢，在共享的机器上做不成稳的判据。
+
 **没有做的、没有验证的。**
 
 - 检查 H 在 Playwright 的 Chromium 158、Firefox 155、WebKit 26.6（Linux）里都过了，但页面的工作负载主要跑映像里的代码，在线 JIT 的上限和逐出在浏览器里没有专门测、堆没有量；iPhone 上分离模块的 `jump` 路径没有在设备上跑过。
@@ -809,5 +826,5 @@ worker 编完一批（同步的 `WebAssembly.Module`，毫秒级），在线 JIT
 - 逐出按做出的先后（FIFO），没有用热度；被逐出又热起来的块要重编。
 - 预算按 wasm 字节计，不是 V8 的实际内存；RSS 只在 Node 22/Linux 上量过，Node 24 和 Chromium
   的堆没有量。
-- 延迟回收和"读、编、装是一步"都没有用 guest 复现过修之前的错误：输掉竞争要辅助 worker 的 `execve`、`fork` 或 `munmap` 正好落在 0 号 worker 读表或编译的中途，而 wasm 的内存释放后仍可读，读到旧数组或装上旧模块多半没有症状；没有确定性的测法。读端拿不到而放弃编译的次数没有统计。
+- 延迟回收和"读、编、装是一步"都没有用 guest 复现过修之前的错误：输掉竞争要辅助 worker 的 `execve`、`fork` 或 `munmap` 正好落在 0 号 worker 读表或编译的中途，而 wasm 的内存释放后仍可读，读到旧数组或装上旧模块多半没有症状；没有确定性的测法。
 - `vmia-mt.wasm`：在 Node 里手工跑过 `nproc`、fork+exec、`tests/wasm/native_wasm_mt.mjs` 和 `jit-budget=4` 的 `jit_churn`（输出与原生相同，逐出 5881 个），不在检查 V 里；在线代码只在 0 号 worker 上跑，锁的争用没有测。AArch64 guest 的 wasm worker（`vmia-aarch64.wasm`）过了 `tests/wasm/run_aarch64.sh`（在线 JIT 做 1 个分离模块），回收和逐出在那里没有跑到过。

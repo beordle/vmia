@@ -273,7 +273,10 @@ static uint64_t aot_fast_syscall(WasmA64Thread *t, uint64_t next_pc) {
     // Try-Fast uncontended FUTEX_WAIT / FUTEX_WAIT_BITSET: if *uaddr != val, return -EAGAIN directly.
     if (nr == 98 && ((t->s.x[1] & 0x7fu) == 0u || (t->s.x[1] & 0x7fu) == 9u) && (t->s.x[0] & 3u) == 0) {
         uint32_t cur = 0;
-        if (guest_copy_in(&t->process->space.memory, t->s.x[0], &cur, 4) == 0 && cur != (uint32_t)t->s.x[2]) {
+        void *held = wasm_memory_hold(&t->process->process);
+        int read = guest_copy_in(&t->process->space.memory, t->s.x[0], &cur, 4);
+        wasm_memory_release(held);
+        if (read == 0 && cur != (uint32_t)t->s.x[2]) {
             t->s.x[0] = (uint64_t)(int64_t)-11; // -EAGAIN
             t->s.pc = next_pc;
             return 1;
@@ -318,8 +321,12 @@ static uint64_t aot_native_intrinsic(WasmA64Process *self, AArch64CpuState *s, u
 WASM_EXPORT("vmia_aot_helper") uint64_t vmia_aot_helper(uint32_t id, uint32_t state, uint64_t a, uint64_t b, uint64_t c) {
     ++worker.aot_helpers;
     if (id == 0x2000) return aot_fast_syscall(aot_running_thread, a);
-    if (id >= 0x1000 && id < 0x1010)
-        return aot_native_intrinsic(aot_running, (AArch64CpuState *)(uintptr_t)state, id - 0x1000);
+    if (id >= 0x1000 && id < 0x1010) {
+        void *held = wasm_memory_hold(aot_running ? &aot_running->process : NULL);
+        uint64_t done = aot_native_intrinsic(aot_running, (AArch64CpuState *)(uintptr_t)state, id - 0x1000);
+        wasm_memory_release(held);
+        return done;
+    }
     if (id >= aarch64_ir_guest.helper_count || !aarch64_ir_guest.helpers[id]) return 0;
     return aarch64_ir_guest.helpers[id]->fn((void *)(uintptr_t)state, a, b, c);
 }
@@ -330,9 +337,12 @@ WASM_EXPORT("vmia_aot_op") uint64_t vmia_aot_op(uint32_t opcode, uint64_t a, uin
 
 WASM_EXPORT("vmia_aot_access") uint32_t vmia_aot_access(uint32_t context, uint64_t address, uint32_t size) {
     ++worker.aot_accesses;
-    return wasm_aot_access_common((IrWasmContext *)(uintptr_t)context,
-                                  aot_running ? &aot_running->space : NULL,
-                                  aot_running ? &aot_running->generation : NULL, address, size);
+    void *held = wasm_memory_hold(aot_running ? &aot_running->process : NULL);
+    uint32_t access = wasm_aot_access_common((IrWasmContext *)(uintptr_t)context,
+                                             aot_running ? &aot_running->space : NULL,
+                                             aot_running ? &aot_running->generation : NULL, address, size);
+    wasm_memory_release(held);
+    return access;
 }
 
 static int aot_run(WasmA64Thread *t, uint32_t fn, int fuel, int *ran, IrExit *exit_out) {
@@ -365,12 +375,21 @@ static int aot_run(WasmA64Thread *t, uint32_t fn, int fuel, int *ran, IrExit *ex
 
 // ---- Memory & Lifting -----------------------------------------------------------------------------
 
+// Every read here of what the address space maps, from guest code's way past its direct path,
+// the lift of its blocks and the code made of them, holds the address space as it is
+// (wasm_memory_hold): another worker may be changing it for another of the process's threads.
 static size_t fetch_code(void *ctx, uint64_t pc, unsigned char *out, size_t max) {
-    return nommu_aarch64_read_code(&((WasmA64Process *)ctx)->space.memory, pc, out, max);
+    void *held = wasm_memory_hold(&((WasmA64Process *)ctx)->process);
+    size_t n = nommu_aarch64_read_code(&((WasmA64Process *)ctx)->space.memory, pc, out, max);
+    wasm_memory_release(held);
+    return n;
 }
 
 static int writable_code(void *ctx, uint64_t pc, size_t len) {
-    return nommu_aarch64_code_writable(&((WasmA64Process *)ctx)->space.memory, pc, len);
+    void *held = wasm_memory_hold(&((WasmA64Process *)ctx)->process);
+    int result = nommu_aarch64_code_writable(&((WasmA64Process *)ctx)->space.memory, pc, len);
+    wasm_memory_release(held);
+    return result;
 }
 
 static KernelProcess *live_process(void *ctx) { return &((WasmA64Process *)ctx)->process; }
@@ -387,7 +406,10 @@ static const ExecHooks exec_hooks = {.invalidate = invalidate, .host_block = no_
 static int lift_a64(void *ctx, IrBlock *b, uint64_t pc) {
     AArch64LiftSource src = {ctx, fetch_code};
     AArch64LiftOptions opt = {.superblock = 1};
-    return aarch64_lift_block(b, pc, &src, &opt);
+    void *held = wasm_memory_hold(&((WasmA64Process *)ctx)->process);
+    int rc = aarch64_lift_block(b, pc, &src, &opt);
+    wasm_memory_release(held);
+    return rc;
 }
 
 // The block cache of the worker this thread runs on now: worker 0's, or a helper worker's own
@@ -418,12 +440,17 @@ static const IrInterpCode *block_at(WasmA64Process *self, IrCache *cache, uint64
 }
 
 static int memory_read(void *ctx, uint64_t addr, void *out, size_t size) {
-    return nommu_aarch64_memory_read(&((WasmA64Process *)ctx)->space.memory, addr, out, size);
+    void *held = wasm_memory_hold(&((WasmA64Process *)ctx)->process);
+    int fault = nommu_aarch64_memory_read(&((WasmA64Process *)ctx)->space.memory, addr, out, size);
+    wasm_memory_release(held);
+    return fault;
 }
 
 static int memory_write(void *ctx, uint64_t addr, const void *in, size_t size) {
     WasmA64Process *self = ctx;
+    void *held = wasm_memory_hold(&self->process);
     int fault = nommu_aarch64_memory_write(&self->space.memory, addr, in, size);
+    wasm_memory_release(held);
     // A slow-path write can split a COW chunk, replacing its host slot; bump generation so AOT's
     // G_STK / G_TLS / page TLB / Arena drop the old shared slot before the sibling process frees it.
     if (!fault) atomic_fetch_add_explicit(&self->generation, 1, memory_order_release);

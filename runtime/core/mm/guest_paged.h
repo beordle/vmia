@@ -39,6 +39,7 @@
 // that the host can give the same memory to the next window as it is (guest_paged_table_bytes).
 
 #include "arch/window.h"
+#include "core/host_sync.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -69,6 +70,13 @@ typedef struct GuestPagedApart GuestPagedApart; // guest_paged_apart.c
 
 typedef struct GuestPaged {
     GuestWindow view; // first: what readers read: GuestMemory.window, the interpreter and translated code
+    // Taken by guest_paged_own, which changes the tables of a chunk it makes the window's own while
+    // the address space is held only for reading: by a system call that writes guest memory, or a
+    // worker's way past its direct path (refactor/34-wasm.md, section 4.0.1), on more than one thread
+    // at once. Without it two threads' first writes to one chunk of zeroes would each get a copy, and
+    // one of the two writes would go to the copy that is let go of. Everything else that changes the
+    // tables holds the address space for writing.
+    KernelMutex own_lock;
     const GuestPagedHost *host;
     uintptr_t *slot, *load, *store;
     uint8_t *pages;
@@ -83,8 +91,10 @@ typedef struct GuestPaged {
 size_t guest_paged_table_bytes(unsigned shift, uint64_t size);
 
 // A paged window of `size` bytes of chunks of 2^shift bytes, its tables in `tables`
-// (guest_paged_table_bytes of them, zero, aligned to 8). Maps nothing.
+// (guest_paged_table_bytes of them, zero, aligned to 8). Maps nothing. guest_paged_destroy lets go
+// of what it holds itself (not the tables), mapped or not; guest_paged_init again makes it anew.
 void guest_paged_init(GuestPaged *window, const GuestPagedHost *host, unsigned shift, uint64_t size, void *tables);
+void guest_paged_destroy(GuestPaged *window);
 
 // In guest_paged_map's `access`: shared memory (above).
 enum { GUEST_PAGED_SHARED = 16 };

@@ -365,6 +365,7 @@ tasks:
       - 'tests/web/audio_beep.c'
       - 'tests/matrix/counter.c'
       - 'tests/matrix/threads_test.c'
+      - 'tests/matrix/mm_churn.c'
       - 'runtime/guest/gles/**/*'
 
   prepare-rootfs-x86_64:
@@ -376,6 +377,7 @@ tasks:
       - 'tests/web/audio_beep.c'
       - 'tests/matrix/counter.c'
       - 'tests/matrix/threads_test.c'
+      - 'tests/matrix/mm_churn.c'
       - 'runtime/guest/gles/**/*'
 
   pack-rootfs-aarch64:
@@ -386,6 +388,7 @@ tasks:
     inputs:
       - 'tests/matrix/prepare_rootfs.sh'
       - 'tests/matrix/threads_test.c'
+      - 'tests/matrix/mm_churn.c'
       - 'runtime/tools/pack_rootfs.py'
 
   pack-rootfs-x86_64:
@@ -396,6 +399,7 @@ tasks:
     inputs:
       - 'tests/matrix/prepare_rootfs.sh'
       - 'tests/matrix/threads_test.c'
+      - 'tests/matrix/mm_churn.c'
       - 'runtime/tools/pack_rootfs.py'
 
   # ---- 3. Cross-host builds (6 targets, run in parallel) --------------------------------------
@@ -651,6 +655,7 @@ tasks:
       - 'runtime/host/darwin/fixed_native.*'
       - 'runtime/host/darwin/darwin_guest.*'
       - 'tests/matrix/threads_test.c'
+      - 'tests/matrix/mm_churn.c'
 
   live-darwin-hv-gpu:
     command: '$VMIA_MOON_OUT/macos-arm64/vmia run --debug engine=hv --gpu --root $VMIA_MOON_OUT/rootfs-aarch64 /usr/bin/gl_triangle'
@@ -700,6 +705,7 @@ tasks:
       - 'runtime/host/darwin/hv_aarch64.*'
       - 'runtime/host/darwin/darwin_guest.*'
       - 'tests/matrix/threads_test.c'
+      - 'tests/matrix/mm_churn.c'
 
   live-darwin-rosetta-core:
     script: |
@@ -718,6 +724,7 @@ tasks:
       - 'runtime/host/darwin/**/*'
       - 'runtime/worker/darwin_x86_64.c'
       - 'tests/matrix/threads_test.c'
+      - 'tests/matrix/mm_churn.c'
 
   live-darwin-ir-jit-x86_64:
     script: |
@@ -1016,6 +1023,7 @@ tasks:
       - 'runtime/embed/js/vmia.mjs'
       - 'runtime/embed/js/node.mjs'
       - 'tests/matrix/threads_test.c'
+      - 'tests/matrix/mm_churn.c'
       - 'tests/wasm/nommu_mmap_test.c'
 
   live-wasm-js-runtimes:
@@ -1040,6 +1048,17 @@ tasks:
       OUT2="$(node runtime/embed/js/node.mjs --wasm "$WASM" --image "alpine=$PACK" run alpine /usr/bin/threads_test)"
       echo "$OUT2"
       echo "$OUT2" | grep -q 'THREADS_AND_MM_OK sum=400000 threads=4'
+      # Threads that map, protect and unmap memory beside one that computes, on several workers:
+      # the native answer (refactor/34-wasm.md, section 4.0.1).
+      OUT3="$(node runtime/embed/js/node.mjs --wasm "$WASM" --image "alpine=$PACK" run alpine /usr/bin/mm_churn 3 1)"
+      echo "$OUT3"
+      test "$OUT3" = 'MM_CHURN_OK 3'
+      OUT4="$(node runtime/embed/js/node.mjs --wasm "$WASM" --image "alpine=$PACK" run alpine /usr/bin/mm_churn 4 0)"
+      echo "$OUT4"
+      test "$OUT4" = 'MM_CHURN_OK 4'
+      OUT5="$(node runtime/embed/js/node.mjs --wasm "$WASM" --image "alpine=$PACK" run alpine /usr/bin/mm_churn 3 2)"
+      echo "$OUT5"
+      test "$OUT5" = 'MM_CHURN_OK 3'
       export ZIG="${ZIG:-$(command -v zig 2>/dev/null || echo "$HOME/.local/bin/zig")}"
       node tests/wasm/native_wasm_mt.mjs "$WASM"
     deps: ['build-wasm-mt', 'pack-rootfs-x86_64']
@@ -1050,10 +1069,12 @@ tasks:
       - 'runtime/host/wasm/**/*'
       - 'runtime/host/nommu/**/*'
       - 'runtime/worker/wasm_x86_64.c'
+      - 'runtime/worker/wasm_aot_rt.*'
       - 'runtime/embed/js/vmia.mjs'
       - 'runtime/embed/js/mt_worker.mjs'
       - 'runtime/embed/js/node.mjs'
       - 'tests/matrix/threads_test.c'
+      - 'tests/matrix/mm_churn.c'
       - 'tests/wasm/native_wasm_mt.mjs'
 
   live-wasm-aarch64-node:
@@ -1088,6 +1109,7 @@ tasks:
       - 'runtime/embed/js/mt_worker.mjs'
       - 'runtime/embed/js/node.mjs'
       - 'tests/wasm/run_aarch64.sh'
+      - 'tests/matrix/mm_churn.c'
 
   live-wasm-mixed-node:
     script: |
@@ -1273,6 +1295,7 @@ tasks:
       - 'runtime/worker/linux_x86_64.c'
       - 'tests/matrix/qemu_linux.py'
       - 'tests/matrix/threads_test.c'
+      - 'tests/matrix/mm_churn.c'
       - 'tests/matrix/counter.c'
       - 'tests/web/wl_window.c'
 
@@ -1336,6 +1359,7 @@ tasks:
       - 'runtime/worker/linux_aarch64.c'
       - 'tests/matrix/qemu_linux.py'
       - 'tests/matrix/threads_test.c'
+      - 'tests/matrix/mm_churn.c'
       - 'tests/matrix/counter.c'
       - 'tests/web/wl_window.c'
 

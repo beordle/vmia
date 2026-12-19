@@ -268,9 +268,9 @@ ESP32 共用）。47 位的 core 布局（`wasm_space_enable_64bit`，默认开�
 在 4 核 Intel Xeon 2.30GHz 的 x86-64 Linux 容器上（GCC 13，各 20000 轮）：不重找时落空 101349/1259731 次
 （ASan+UBSan 下 291069/1268238，TSan 下 325991/1002623），重找时 0 次（TSan 没有报告数据竞争）。审查前的用例
 （256 个散开的段，表长到 16384 格，负载约 5%，串很短）去掉重找也是 0 次落空（同一台机器跑 3 次），提交说明里写的
-"去掉重找每次落空 13 万到 32 万次"在那个用例上复现不出来，不作数。没验证的：真的 Chromium/Electron/V8 没跑过；vmia-mt.wasm 下 guest 一级的并发测试没法用：
-一个线程 `mprotect` 时别的线程在几百个区域的进程里会收到假的 `SIGSEGV`（与段无关，这个提交之前就有，
-90-known-defects.md）；ESP32 只编译了（主机编译器 `-fsyntax-only`）；gdb 的强制读（`FOLL_FORCE`，经 `mm_protect`
+"去掉重找每次落空 13 万到 32 万次"在那个用例上复现不出来，不作数。没验证的：真的 Chromium/Electron/V8 没跑过；vmia-mt.wasm 下 guest 一级的并发测试当时没法用：
+一个线程 `mprotect` 时别的线程在几百个区域的进程里会收到假的 `SIGSEGV`（与段无关，这个提交之前就有；
+后来查实是系统调用之外不拿锁地读区域表，4.0.1 节）；ESP32 只编译了（主机编译器 `-fsyntax-only`）；gdb 的强制读（`FOLL_FORCE`，经 `mm_protect`
 把那一页带进表）没跑过。
 
 **还没做**（按顺序）：
@@ -280,6 +280,70 @@ ESP32 共用）。47 位的 core 布局（`wasm_space_enable_64bit`，默认开�
    借用的块可以直接再借一次，需要宿主记下映射的来源。
 3. **共享文件映射**（`MAP_SHARED` 一个文件，包括 System V 共享内存的 `shmat`）：今天拒绝（`ENODEV`）。tmpfs 的文件
    可以用同样的共享块实现。
+
+### 4.0.1 系统调用之外读地址空间：拿着读端（vmia-mt.wasm，已做）
+
+vmia-mt.wasm 里一个进程的线程分在几个 worker 上同时跑。改地址空间的系统调用（`mmap`、`munmap`、`mprotect`、
+`mremap`、`madvise`、`brk`、`shmat`、`shmdt`、`execve`）在分派里拿着进程的地址空间锁（`KernelLocks.mm`）的
+写端改区域表（`core/mm` 的 `GuestRegion` 数组：插入、拆分、合并时挪动、变长时换一块）和分页表。系统调用之外，
+worker 自己也读这些：解释器和翻译出的代码走不了直接路径时的读写（`memory_read`、`memory_write`，AOT 的
+`vmia.access` 和内建函数）、提升一个块时取指（`read_code`、`fetch_code`）和问代码可不可写（`writable`）、
+在线 JIT 和 AOT 的编译（39-aot.md 10.14）、futex 的快路径拷参数、x86-64 的 `int 0x80` 认指令、只读区域的
+列表（`vmia_aot_ro_regions`）、解释器的块计数。以前这些都不拿锁：一个线程 `mmap`/`munmap`/`mprotect` 的同时，
+别的线程在慢路径上查区域表（`mm_find_region`、`guest_memory_prefix`）会读到挪了一半的数组，把映射着的地址
+当成没映射：在自己刚映射、刚写过的页上收到 `SIGSEGV`（`SEGV_MAPERR`）或 `SIGBUS`，或在取程序正文的指令时
+收到 `SIGSEGV`。`--debug aot=off` 也一样，与 JIT 无关（90-known-defects.md 里原来"一个线程反复 `mprotect`
+时别的线程收到假的 `SIGSEGV`"的那一条就是它）。
+
+现在这些读都拿读端（`wasm_memory_hold`、`wasm_memory_release`，`worker/wasm_aot_rt.c`；两个 wasm worker 共用）：
+
+- **等，不试。** 读端拿不到时就等写的一方做完。写的一方只在自己的系统调用里拿着写端，拿着时不等别的
+  worker：要睡的系统调用在 `kernel_block_begin` 里先放掉内核锁；AOT 的广播（换映像、废模块）不等辅助
+  worker 应答；在线 JIT 不广播。所以等读端的 worker 等的是一段有限的工作，不会成环。
+- **不重入。** 锁偏向写者（等着的写者挡住新的读者），同一个 worker 拿着读端又去拿一次，中间若有写者在等，
+  就自己等自己。所以一个 worker 记着它拿着的那把（线程局部的 `held_memory`），里面再拿同一把什么都不做；
+  当前任务的系统调用已经拿着 `mm`（`KERNEL_HELD_MEMORY`，读写都算）时也什么都不做。
+- **拿得短。** 一次访问、一个块的提升、一批模块的读编装；跑 guest 代码、递信号、进系统调用之前都放掉。
+  锁序是 `mm` 在前，`live.lock`（39-aot.md 10.14）、`aot_mt_lock` 在后：`run_slice_on` 在拿 `aot_mt_lock`
+  之前拿读端，与提升里的次序一样。
+- **直接路径不拿。** 翻译出的代码查分页表和段（4.0 节）不拿锁，表的发布次序和段的顺序锁照旧；它的 TLB
+  留着别的线程刚取消映射的块，仍是 4.0 节说的那个没处理的窗口。
+
+第二处，`guest_paged_own`（第一次写一块零块或借来的块时把它变成自己的：拷一份、改 `slot`、`load`、`store`）
+只在读端下运行：写 guest 内存的系统调用拿的是读端，worker 的慢路径也是。两个线程同时第一次写同一块零块，
+各拷一份、各装一次，后装的那份没有先写的那个字节：线程写的值丢了（下面的检查里 `p[SIZE-1]` 写了 2 读回 0，
+过了一次系统调用还是 0）。现在 `GuestPaged.own_lock`（`core/mm/guest_paged.h`，一把互斥锁）包住
+`guest_paged_own` 对低窗口逐块的查和改，后来的线程看到块已经是自己的就不再拷。其余改表的地方都拿着写端。
+`guest_paged_destroy` 放掉它。
+
+**检查。** `tests/matrix/mm_churn.c`（`prepare_rootfs.sh` 编成 `/usr/bin/mm_churn`），在
+`moon run vmia:live-wasm-mt-node` 里与原生的输出逐字比较，三种：3 个线程各 2 万轮"映射 64 KiB、写首尾两个
+字节、把第一页设为只读、读回、取消映射"，旁边主线程算 1 亿次（`mm_churn 3 1`）；4 个线程不 `mprotect`
+（`4 0`）；3 个线程不停地读一页，主线程在 256 页里每隔一页只读的映射（几百个区域）里把另一页只读、可写
+来回 2 万次（`3 2`，原来已知缺陷的复现）。Node 22，x86-64 Linux 容器，vmia-mt.wasm，改前（79edde8f1）与
+改后交替：
+
+| | 改前 | 改后 |
+| --- | --- | --- |
+| `mm_churn 3 1` | 139（`SIGSEGV`），3 次里 3 次 | 0，与原生相同，5 次；`--debug aot=off` 1 次 |
+| `mm_churn 4 1` | 139，3 次里 3 次 | 0，1 次 |
+| `mm_churn 3 0` | 135（`SIGBUS`）1 次，0 1 次 | 0，1 次 |
+| `mm_churn 4 0` | 0 2 次，135 1 次 | 0，5 次 |
+| `mm_churn 3 2` | 139，3 次里 3 次 | 0，5 次；`--debug aot=off` 1 次 |
+| `mm_churn 2 1` | — | 0，3 次 |
+| 只加读端、没有 `own_lock`，写首尾字节再读回 | — | 5（写的值丢了），2 个线程时每次都是 |
+
+只加读端那一行是加 `own_lock` 之前的中间版本。代价：`vmia.wasm`（M:1，读端从不争用）跑 busybox `sh` 10 万次
+循环加 `md5sum` 32 MiB，交替各 3 次：改前 5.73、6.00、6.72 秒，改后 5.77、6.07、6.82 秒；`--debug aot=off`
+改前 31.2、31.8、32.1 秒，改后 31.1、32.1、32.1 秒。vmia-mt.wasm 上 39-aot.md 10.14 的 `mmhot` 没有搬页线程时
+改前 0.38–0.48 秒，改后 0.38–0.60 秒（波动之内）。
+
+AArch64 guest 的 `vmia-aarch64-mt.wasm` 同样加了读端（`worker/wasm_aarch64.c`），`tests/wasm/run_aarch64.sh --mt`
+（`live-wasm-aarch64-mt-node`）跑同一个 `mm_churn` 的 `3 1`、`4 0`、`3 2`：改前 `3 1`、`4 0` 都是 139（`3 2` 过了），
+改后三种都与原生相同（各 2 到 3 次）。
+
+**没有验证的。** 浏览器里（检查 H 只跑 vmia.wasm 的页面）没有跑 vmia-mt.wasm。本身是 wasm 的 guest 程序那条路（`vmia_native_wasm_chunk`、`native_wasm_ensure_mapped`，
+由 JavaScript 嵌入层调用）没有拿读端，没有查过它在多 worker 时会不会与映射的改变赛跑。
 
 ### 4.1 每个进程一块 wasm 内存，默认恒等映射（设计，第 4.0 节是做成的样子）
 
