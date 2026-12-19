@@ -37,7 +37,9 @@
   60 秒的 alarm 到了，没有输出。单独重跑通过；单独、10 个并行、6 个忙循环加压下各跑数十次（每次 3 轮，另试过
   每次 200 轮）都没复现。曾怀疑 `CLONE_PARENT_SETTID` 在线程开始后才写（`core/task/sys_process.c`
   `kernel_clone_task`，线程先结束、清了字之后再写上 tid，等待就永远不醒），但 Linux worker 的新线程要等进程锁才
-  运行客体代码，不会先结束；Windows worker 是否同样如此未查。下次复现时先看它停在哪一轮、字的值。
+  运行客体代码，不会先结束。之后用一个探针验证过（新线程的第一件事是读 `CLONE_PARENT_SETTID` 的字，2000 轮里
+  看到旧值的次数）：Linux worker 单独 0 次、6 个并行加 4 个忙循环各 0 次，Windows worker（wine）0 次，原生 0 次，
+  所以这个顺序在两个宿主上都观察不到，不是原因。下次复现时先看它停在哪一轮、字的值。
 - **`sigchld-once` 偶发失败一次**（`--debug interp`，检查 L 满负载时；2026-12）：`39 of 40 rounds saw one, 0 more than one`，即某一轮 waitpid 返回时 handler 还没收到这个子进程的 SIGCHLD，或收到的 `si_pid` 不是它。单独放大到几千轮（空闲、16 个忙循环加压、有无第二个线程、shadow 和 interp）都没复现，wait 返回前取走子进程信号、按 forking 线程选接收者这两处也与 Linux 一致。可疑点：smoke 里更早的检查留下的子进程在这一轮退出，SIGCHLD 合并后 `si_pid` 不同。下次复现时先看 smoke 前面有没有没收尸的子进程。
 - **aarch64 `engine_threaded_diff` 偶发 34 处内存差异一次**（ubuntu-24.04-arm 的 E,X,L，真机 AArch64；2026-12，没有登记，日志没留下）：单独重跑通过。测试是单线程的（翻译的引擎对线程化层逐一比较），`engine_threads` 那次 fault 的原因（别的线程清返回栈与本线程压栈的竞争，perf-shadow.md"返回栈与 bank 回收"）在这里不存在，所以不是同一个问题。再遇到时先保存 `engine_threaded_diff.host.log`（或对应 CPU 的日志），看差异落在哪个程序、哪种窗口模式，再登记进 `tests/flaky/known.txt`。
 - **gVisor 全量结果与 `x86_64-linux-worker-shadow` 期望文件对不上**（CI 的 Linux 机器，在 CI 的沙箱里以非特权用户跑；2026-12-14，`613f00cd`）。为挑检查 U 的 guard 子集（tests/external/README.md 第 6 节）跑了一次全量：本机通过、期望文件没列、worker 却没通过的有 562 个（最多的是 `socket_inet_loopback_test` 90、`proc_test` 70、`socket_ip_tcp_generic_loopback_test` 64、`socket_inet_loopback_isolated_test` 51、`socket_ip_udp_loopback_test` 42、`socket_ipv6_unbound_test` 32、`tcp_socket_test` 32、`exec_binary_test` 24 的 `ElfTest.*`），列为 fail 却通过的有 623 个（`socket_unix_pair_test` 102、`socket_unix_unbound_stream_test` 60、`socket_abstract_test` 54、`process_vm_read_write_test` 49 等）。期望文件是 2026-12-04 在别的环境生成的；要先分清哪些差别来自沙箱（非 root、`PrivateTmp`、`IPAddressDeny=link-local`），哪些是代码的变化，再在 CI 的环境里重新生成。另外 `wait_test` 在 worker 下有一批挂住，25 分钟内一个结果都没有（全量那次也没跑完；`suite.py --case 'wait_test:*'` 可复现），`timers_test` 有 9 个（如 `IntervalTimerTest.IsInitiallyStopped`、`MultipleTimers`、`OtherThreadGroup`）已经通过而期望文件整个列为 fail，3 个 CPU 时间上限的用例 90 s 超时。guard 子集选的用例跑了 5 次检查 U、再 3 个并行各 `--repeat 5`，没有一个失败或不一致，所以没有因不稳定剔除的用例。
