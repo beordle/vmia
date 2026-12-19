@@ -506,6 +506,7 @@ export class WebGPUVk {
   #pendingBlendConst = null;
   #dynamicDepthBias = null;
   #ptVpBuf = null;
+  #ptVpSlot = 0;
   #pendingReads = 0;
   #lastRenderedImgId = 0;
   #bindGroupCache = new Map(); // cacheKey -> GPUBindGroup
@@ -639,7 +640,7 @@ export class WebGPUVk {
       ],
       maxWorkgroupInvocations: limits.maxComputeInvocationsPerWorkgroup,
       maxPushConstantSize: 256,
-      memoryHeapSize: Math.min(limits.maxStorageBufferBindingSize || 134217728, 512 * 1024 * 1024),
+      memoryHeapSize: Math.max(limits.maxBufferSize || 268435456, 512 * 1024 * 1024),
       deviceName: `VMIA WebGPU Vulkan (${desc})`,
     };
   }
@@ -1662,6 +1663,7 @@ export class WebGPUVk {
     const sintTexBindings = new Set();
     const cmpSampBindings = new Set();
     const arrayLenStorageBindings = new Set();
+    const writableStorageBindings = new Set();
     const fsTexVars = new Map(); // "g:b" -> { name, scalar: 'f32'|'u32'|'i32' }
     for (const src of [vsCode || vs.wgsl, fsWgsl]) {
       if (!src) continue;
@@ -1672,6 +1674,7 @@ export class WebGPUVk {
         const ty = m[5].trim();
         const kind = ty.startsWith('texture_') ? 'texture' : ty.startsWith('sampler') ? 'sampler' : space.startsWith('uniform') ? 'uniform' : 'storage';
         usedBindings.set(`${m[1]}:${m[2]}`, kind);
+        if (kind === 'storage' && space.includes('read_write')) writableStorageBindings.add(`${m[1]}:${m[2]}`);
         if (kind === 'texture') {
           if (ty.startsWith('texture_depth_')) depthTexBindings.add(`${m[1]}:${m[2]}`);
           if (ty.includes('<u32>')) uintTexBindings.add(`${m[1]}:${m[2]}`);
@@ -1700,7 +1703,7 @@ export class WebGPUVk {
     const constAlphaColor = Boolean(desc.blendStates && desc.blendStates.some(bs => bs && bs.blendEnable &&
       (bs.srcColorFactor === 12 || bs.srcColorFactor === 13 || bs.dstColorFactor === 12 || bs.dstColorFactor === 13)));
     this.#pipelines.set(id, {
-      id, pipeline, backFacePipeline, splitStencilBack, kind: 'graphics', usedBindings, texDims, depthTexBindings, uintTexBindings, sintTexBindings, cmpSampBindings, arrayLenStorageBindings,
+      id, pipeline, backFacePipeline, splitStencilBack, kind: 'graphics', usedBindings, texDims, depthTexBindings, uintTexBindings, sintTexBindings, cmpSampBindings, arrayLenStorageBindings, writableStorageBindings,
       strictBindings: Boolean(vs.fromSpirv || fs.fromSpirv),
       isTriangleFan: (desc.topology ?? 3) === 5,
       cullAll: (desc.cullMode === 3),
@@ -2136,7 +2139,14 @@ export class WebGPUVk {
         p.ptVsMod = ptCode ? this.#device.createShaderModule({code: ptCode}) : null;
       }
       if (p.ptVsMod) {
-        const instBufs = (vertex.buffers || []).map(vb => (vb ? {...vb, stepMode: 'instance'} : vb));
+        const instBufs = (vertex.buffers || []).map((vb, idx) => {
+          if (!vb) return vb;
+          const origMeta = p.vbMeta?.[idx];
+          if (origMeta && origMeta.stepMode === 'instance') {
+            return {...vb, stepMode: 'vertex', arrayStride: 0};
+          }
+          return {...vb, stepMode: 'instance'};
+        });
         vertex = {...vertex, module: p.ptVsMod, buffers: instBufs};
         primitive = {...primitive, topology: 'triangle-list', cullMode: 'none'};
         usedBindings = new Map(p.usedBindings);
@@ -2326,7 +2336,28 @@ export class WebGPUVk {
       @fragment fn fs(in: VSOut) -> @location(0) vec4<f32> {
         return textureSampleLevel(srcTex, srcSamp, vec3<f32>(in.uv, rect.zslice.x), 0.0);
       }
-    ` : `
+    ` : (format.endsWith('uint') || format.endsWith('sint')) ? (() => {
+      const sc = format.endsWith('sint') ? 'i32' : 'u32';
+      return `
+      struct BlitRect { uv: vec4<f32> };
+      @group(0) @binding(0) var<uniform> rect: BlitRect;
+      @group(0) @binding(1) var srcTex: texture_2d<${sc}>;
+      struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
+      @vertex fn vs(@builtin(vertex_index) vid: u32) -> VSOut {
+        var p = array<vec2<f32>, 3>(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
+        var t = array<vec2<f32>, 3>(vec2(0.0, 1.0), vec2(2.0, 1.0), vec2(0.0, -1.0));
+        var o: VSOut;
+        o.pos = vec4(p[vid], 0.0, 1.0);
+        o.uv = mix(rect.uv.xy, rect.uv.zw, t[vid]);
+        return o;
+      }
+      @fragment fn fs(in: VSOut) -> @location(0) vec4<${sc}> {
+        let dims = vec2<f32>(textureDimensions(srcTex, 0));
+        let xy = vec2<i32>(clamp(in.uv, vec2<f32>(0.0), vec2<f32>(0.999999)) * dims);
+        return textureLoad(srcTex, xy, 0);
+      }
+    `;
+    })() : `
       struct BlitRect { uv: vec4<f32> };
       @group(0) @binding(0) var<uniform> rect: BlitRect;
       @group(0) @binding(1) var srcTex: texture_2d<f32>;
@@ -2570,13 +2601,17 @@ export class WebGPUVk {
     }
     const uvRect = new Float32Array([flipX ? u1 : u0, flipY ? v1 : v0, flipX ? u0 : u1, flipY ? v0 : v1]);
     this.#device.queue.writeBuffer(this.#blitUbo, 0, uvRect);
+    const isIntDst = dst.format.endsWith('uint') || dst.format.endsWith('sint');
+    const bgEntries = [
+      {binding: 0, resource: {buffer: this.#blitUbo}},
+      {binding: 1, resource: srcView},
+    ];
+    if (!isIntDst) {
+      bgEntries.push({binding: 2, resource: filt === 0 ? this.#blitSamplers.nearest : this.#blitSamplers.linear});
+    }
     const bg = this.#device.createBindGroup({
       layout: pipe.getBindGroupLayout(0),
-      entries: [
-        {binding: 0, resource: {buffer: this.#blitUbo}},
-        {binding: 1, resource: srcView},
-        {binding: 2, resource: filt === 0 ? this.#blitSamplers.nearest : this.#blitSamplers.linear},
-      ],
+      entries: bgEntries,
     });
     const pass = this.#activeEnc.beginRenderPass({
       colorAttachments: [{view: dstView, loadOp: 'load', storeOp: 'store'}],
@@ -2808,21 +2843,27 @@ export class WebGPUVk {
       entries.push({binding: slot, resource});
       grp.key += `|${slot}:${tag}`;
     };
-    // Detect buffers bound to multiple storage slots in this draw/dispatch so we respect their
-    // exact subrange (avoiding WebGPU writable storage buffer aliasing validation errors).
+    // Detect buffers bound to multiple storage slots in this draw/dispatch (with at least one
+    // writable binding) so we respect their exact subrange without shrinking read-only UBO/storage buffers.
     let multiStorageBufs = null;
     if (bindings.length > 1) {
       const seen = new Map();
+      const hasWritable = new Set();
       for (const b of bindings) {
         if ((b.binding & 0x80000000) !== 0 || !b.bufId) continue;
         const bg = (b.group ?? ((b.binding >>> 16) & 0x7fff)) >>> 0;
         const bs = b.binding & 0xffff;
-        if (used?.get(`${bg}:${bs}`) !== 'storage') continue;
-        const c = (seen.get(b.bufId) || 0) + 1;
-        seen.set(b.bufId, c);
-        if (c > 1) {
+        const bk = `${bg}:${bs}`;
+        if (used?.get(bk) !== 'storage') continue;
+        if (!pipeObj.writableStorageBindings || pipeObj.writableStorageBindings.has(bk)) {
+          hasWritable.add(b.bufId);
+        }
+        seen.set(b.bufId, (seen.get(b.bufId) || 0) + 1);
+      }
+      for (const [bid, c] of seen) {
+        if (c > 1 && hasWritable.has(bid)) {
           if (!multiStorageBufs) multiStorageBufs = new Set();
-          multiStorageBufs.add(b.bufId);
+          multiStorageBufs.add(bid);
         }
       }
     }
@@ -3199,20 +3240,44 @@ export class WebGPUVk {
     if (pipeObj.ptExpanded) {
       if (!this.#ptVpBuf) {
         const ptId = 0x7ffffffe;
-        this.createBuffer(ptId, 32);
+        this.createBuffer(ptId, 64 * 256);
         this.#ptVpBuf = ptId;
       }
       const vpW = this.#pendingViewport ? Math.abs(this.#pendingViewport.w) : (this.#activePassWidth || 1);
       const vpH = this.#pendingViewport ? Math.abs(this.#pendingViewport.h) : (this.#activePassHeight || 1);
-      const ptVc = typeof vertexCount === 'number' ? Math.max(1, vertexCount) : (typeof indexCount === 'number' ? Math.max(1, indexCount) : 1);
-      const raw = new ArrayBuffer(32);
-      new Float32Array(raw, 0, 4).set([vpW, vpH, this.#viewportYFlip ? -1.0 : 1.0, 0]);
+      const ptVc = typeof vertexCount === 'number' ? Math.max(1, vertexCount) : 1;
       const ptFi = typeof firstInstance === 'number' ? firstInstance : 0;
-      const ptFv = typeof firstVertex === 'number' ? firstVertex : (typeof vertexOffset === 'number' ? vertexOffset : 0);
-      new Uint32Array(raw, 16, 4).set([ptFi >>> 0, ptFv >>> 0, ptVc >>> 0, 0]);
+      const ptFv = typeof firstVertex === 'number' ? firstVertex : 0;
       const pb = this.#buffers.get(this.#ptVpBuf);
-      if (pb) this.#device.queue.writeBuffer(pb.gpu, 0, raw);
-      drawBindings = [...(drawBindings || []), {binding: ((3 << 16) | 31) >>> 0, bufId: this.#ptVpBuf, offset: 0, range: 32}];
+      const nInst = Math.max(1, instanceCount);
+      for (let inst = 0; inst < nInst; ++inst) {
+        const ptOff = ((this.#ptVpSlot++) & 63) * 256;
+        const raw = new ArrayBuffer(32);
+        new Float32Array(raw, 0, 4).set([vpW, vpH, this.#viewportYFlip ? -1.0 : 1.0, 0]);
+        new Uint32Array(raw, 16, 4).set([(ptFi + inst) >>> 0, ptFv >>> 0, ptVc >>> 0, 0]);
+        if (pb) { this.#device.queue.writeBuffer(pb.gpu, ptOff, raw); pb.encGen = this.#encGen; }
+        let instBindings = bindings;
+        if (p.hasDrawParams) instBindings = this.#attachDrawParams(instBindings, ptFi, ptFv, ptFi + inst);
+        instBindings = [...(instBindings || []), {binding: ((3 << 16) | 31) >>> 0, bufId: this.#ptVpBuf, offset: ptOff, range: 32}];
+        this.#bindGraphicsResources(this.#activePass, pipeObj, instBindings);
+        for (let i = 0; i < vertexBufIds.length; ++i) {
+          const vb = vertexBufIds[i];
+          const id = typeof vb === 'object' && vb !== null ? vb.id : vb;
+          const baseOff = typeof vb === 'object' && vb !== null ? (vb.offset || 0) : 0;
+          const b = this.#buffers.get(id);
+          if (!b) continue;
+          const vm = p.vbMeta?.[i];
+          let stepOff = 0;
+          if (vm && vm.stepMode === 'instance') {
+            const absInst = ptFi + inst;
+            const idx = vm.divisor > 1 ? Math.floor(absInst / vm.divisor) : absInst;
+            stepOff = idx * vm.stride;
+          }
+          this.#bindVertexBuffer(i, b, baseOff + stepOff);
+        }
+        this.#activePass.draw(6, vertexCount, 0, firstVertex);
+      }
+      return 0;
     }
     this.#bindGraphicsResources(this.#activePass, pipeObj, drawBindings);
     for (let i = 0; i < vertexBufIds.length; ++i) {
@@ -3221,10 +3286,6 @@ export class WebGPUVk {
       const off = typeof vb === 'object' && vb !== null ? (vb.offset || 0) : 0;
       const b = this.#buffers.get(id);
       if (b) this.#bindVertexBuffer(i, b, off);
-    }
-    if (pipeObj.ptExpanded) {
-      this.#activePass.draw(6, vertexCount * Math.max(1, instanceCount), 0, firstVertex);
-      return 0;
     }
     if (p.isTriangleFan && vertexCount >= 3) {
       const fanIb = this.#getTriangleFanIndexBuffer(vertexCount);
