@@ -25,6 +25,9 @@ const KernelCredentials *kernel_cred_current(void);
 // Stores `cred` as `task`'s credentials: its copy, and its record in the process table.
 void kernel_cred_commit(KernelTask *task, const KernelCredentials *cred);
 
+// The credentials `task`'s process starts its program with (the instance's first process, one that
+// `vmia exec` starts): committed, and its process dumpable as after an exec with them.
+void kernel_cred_begin(KernelTask *task, const KernelCredentials *cred);
 // The instance's first thread: the initial credentials (kernel_cred_initial), and the instance's
 // identity into the process table's header. kernel_process_start calls it.
 void kernel_cred_start(KernelTask *task);

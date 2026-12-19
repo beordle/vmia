@@ -80,7 +80,7 @@ int kernel_process_enter_outside(KernelTask *task, KernelFiles *files, const Con
     KernelIdentity identity;
     KernelCredentials cred = *kernel_cred_initial();
     if (exec->user && !kernel_identity_parse(exec->user, &identity)) cred = kernel_cred_make(identity.uid, identity.gid);
-    kernel_cred_commit(task, &cred);
+    kernel_cred_begin(task, &cred);
     KernelTask *was = kernel_current;
     kernel_current = task; // the credentials that look up the directory and open the program
     const char *cwd = exec->cwd ? exec->cwd : "/";
