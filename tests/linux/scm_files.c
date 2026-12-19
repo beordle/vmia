@@ -2,8 +2,10 @@
    file. The receiver reads where the sender's reads left the offset, which the two then share (one
    open file description). Wine's server passes the files a Windows program opens this way: a
    Chromium network service opens /etc/hosts (C:\windows\system32\drivers\etc\hosts is Z:\etc\hosts),
-   and the server kills the process when sendmsg fails. Self-checking; the native kernel is its
-   oracle. */
+   and the server kills the process when sendmsg fails. A fork child shares the open file
+   description, its offset too, as it shares any. The files every Linux system has, and the worker
+   makes, must open; the others are said to be skipped where there is none. Self-checking; the
+   native kernel is its oracle. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -14,7 +16,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-enum { SKIP = 4, CAP = 1 << 16 };
+enum { SKIP = 1, CAP = 1 << 16 }; // /sys/devices/system/cpu/online may be "0\n"
 
 static int send_fd(int sock, int fd) {
     char c = 'x';
@@ -107,20 +109,42 @@ static int check(const char *path) {
     return failed;
 }
 
+// A fork child reads 3 bytes of `path` after the parent's first SKIP: the parent's offset moves on
+// with it. 0 when it does, 1 when not.
+static int fork_shares(const char *path) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0 || read_all(fd, want, SKIP) != SKIP) return printf("%s: cannot read it\n", path), 1;
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) _exit(read_all(fd, seen, 3) == 3 ? 0 : 1);
+    int status = 0;
+    if (child < 0 || waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status))
+        return printf("%s: the fork child could not read\n", path), close(fd), 1;
+    off_t offset = lseek(fd, 0, SEEK_CUR);
+    close(fd);
+    if (offset == SKIP + 3) return 0;
+    printf("%s: the parent's offset is %lld after its fork child read, not %d\n", path, (long long)offset, SKIP + 3);
+    return 1;
+}
+
 int main(void) {
+    // Every Linux system has these, and the worker makes them: they must open.
     static const char *const paths[] = {"/etc/hosts", "/etc/resolv.conf", "/etc/hostname", "/etc/passwd",
-                                        "/proc/version", "/proc/sys/kernel/ostype", "/sys/kernel/mm/transparent_hugepage/enabled"};
-    int failed = 0, checked = 0;
+                                        "/proc/version", "/sys/devices/system/cpu/online"};
+    // These may be missing: a kernel without transparent huge pages, or the worker's procfs.
+    static const char *const optional[] = {"/proc/sys/kernel/ostype", "/sys/kernel/mm/transparent_hugepage/enabled"};
+    int failed = 0;
     for (size_t i = 0; i < sizeof paths / sizeof paths[0]; ++i) {
         int result = check(paths[i]);
-        if (result < 0) continue;
-        checked++;
-        failed |= result;
+        if (result < 0) printf("%s: cannot open it or read it (%s)\n", paths[i], strerror(errno));
+        failed |= result != 0;
     }
-    if (!checked) {
-        printf("scm_files: no file to pass\n");
-        return 1;
+    for (size_t i = 0; i < sizeof optional / sizeof optional[0]; ++i) {
+        int result = check(optional[i]);
+        if (result < 0) printf("%s: skipped (none here)\n", optional[i]);
+        else failed |= result;
     }
+    failed |= fork_shares("/etc/hosts") | fork_shares("/proc/version");
     if (failed) return 1;
     printf("scm_files ok\n");
     return 0;

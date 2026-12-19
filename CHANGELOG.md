@@ -128,9 +128,10 @@ The first public development line. Everything below is new to users of this repo
   answers, put every IPv6 address before the IPv4 ones even on a host with no IPv6 route.
 - The `/etc/hosts`, `/etc/resolv.conf` and `/etc/hostname` vmia makes for the guest (and the GPU
   manifests it provides) can now be passed to another process with `SCM_RIGHTS`, as any open file
-  can on Linux, the two sharing its offset: `sendmsg` refused them with `EOPNOTSUPP`, and Wine's
-  server then killed the Windows process that had opened its `hosts` file (a Chromium network
-  service).
+  can on Linux, the two sharing its offset (as a process and its `fork` child, or the program it
+  `exec`s, now share the offset of these and of procfs's and sysfs's files): `sendmsg` refused
+  them with `EOPNOTSUPP`, and Wine's server then killed the Windows process that had opened its
+  `hosts` file (a Chromium network service).
 - `open` with `O_CREAT` (or `O_TMPFILE`) while a process has as many descriptors open as its
   `RLIMIT_NOFILE` allows now fails with `EMFILE` and makes no file, and `open` of a missing name
   there is `EMFILE`, not `ENOENT`, as on Linux: the file used to be made first, so each anonymous
