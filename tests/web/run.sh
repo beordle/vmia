@@ -10,7 +10,9 @@
 # image's modules and translating what the interpreter ran, the second taking all of it from
 # IndexedDB, and a busybox workload timed against the interpreter alone (?aot=off); then the desktop
 # with each renderer, a Wayland client of its own (tests/web/wl_window.c) in a copy of the root
-# file system (BUILD_DIR/root, with /usr/local/bin/wl_window); and Push Back: the page's shell
+# file system (BUILD_DIR/root, with /usr/local/bin/wl_window), and the instance's screen
+# (tests/android/screen.c, /usr/local/bin/android-screen: its framebuffer, a click, two touches);
+# and Push Back: the page's shell
 # snapshotted in the page and restored by a native vmia (runtime/tools/build_linux.sh, in
 # BUILD_DIR/native), where it goes on (refactor/11-snapshot.md); and Save and Load: the page's shell
 # and the counter (tests/matrix/counter.c) saved as session.vmia-snap and restored natively with no
@@ -84,6 +86,8 @@ mkdir -p "$out/root/usr/local/bin"
 "$zig" cc -target x86_64-linux-musl -O1 -static -s "$repo/tests/web/wl_window.c" -o "$out/root/usr/local/bin/wl_window"
 # The counter Save and Load carry between the page and the native vmia (tests/migrate/across.py's).
 "$zig" cc -target x86_64-linux-musl -O1 -static -s "$repo/tests/matrix/counter.c" -o "$out/root/usr/local/bin/counter"
+# The instance's screen's program (tests/android/screen.c): it paints /dev/fb0 and reads the touchscreen.
+"$zig" cc -target x86_64-linux-musl -O1 -static -s "$repo/tests/android/screen.c" -o "$out/root/usr/local/bin/android-screen"
 ZIG=$zig sh "$repo/runtime/tools/build_web.sh" "$out/root" "$out/site"
 # The native vmia that restores what the page pushes back.
 ZIG=$zig sh "$repo/runtime/tools/build_linux.sh" "$out/native" >"$out/native.log" 2>&1 ||

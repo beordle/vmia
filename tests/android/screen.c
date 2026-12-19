@@ -2,12 +2,16 @@
 // touchscreen /dev/input/event0, as Linux's fbdev (a firmware framebuffer's driver: efifb,
 // simplefb) and evdev (a multi-touch screen of protocol B) give them.
 //
-//   screen W H X Y   the screen is W x H; a click comes at X, Y once the frame shows something
-//                    (vmia run --gui=headless,screen=WxH,wayland=off --debug gui-tap=X,Y)
+//   screen W H X Y             the screen is W x H; a click comes at X, Y once the frame shows
+//                              something (vmia run --gui=headless,screen=WxH,wayland=off
+//                              --debug gui-tap=X,Y)
+//   fingers W H X1 Y1 X2 Y2    two fingers instead (the browser page's touch, tests/web/page.mjs):
+//                              one down at X1, Y1, a second at X2, Y2 while it stays, then the
+//                              first lifted while the second stays, then the second
 //
 // It paints the left half red and the right half blue, and waits up to 30 seconds for the touch.
-// Exits 0 and prints "screen ok"; 77 where the machine has no /dev/fb0 (a container, most hosts:
-// natively it needs a framebuffer and a touchscreen to compare with).
+// Exits 0 and prints "screen ok" (or "fingers ok"); 77 where the machine has no /dev/fb0 (a
+// container, most hosts: natively it needs a framebuffer and a touchscreen to compare with).
 
 #include <errno.h>
 #include <fcntl.h>
@@ -154,6 +158,70 @@ static void check_tap(int input, int x, int y) {
     CHECK(ioctl(input, EVIOCGKEY(sizeof(keys)), keys) > 0 && !has_bit(keys, BTN_TOUCH), "BTN_TOUCH is up");
 }
 
+// Two fingers, as a multi-touch screen of protocol B reports them: each in a slot of its own with a
+// tracking id of its own, a finger keeping its slot and its id while the other comes and goes, and
+// the pointer emulation (BTN_TOUCH, ABS_X and ABS_Y) following the oldest finger. The states the
+// frames go through, ignoring frames that only move a finger: none, A, A and B, B, none.
+static void check_fingers(int input, int x1, int y1, int x2, int y2) {
+    enum { SLOTS = 16 };
+    struct pollfd ready = {.fd = input, .events = POLLIN};
+    CHECK(poll(&ready, 1, 30000) == 1 && (ready.revents & POLLIN), "no touch in 30 s");
+    int slot = 0, tracking[SLOTS], at_x[SLOTS] = {0}, at_y[SLOTS] = {0}, abs_x = -1, abs_y = -1, touch = 0;
+    for (int i = 0; i < SLOTS; ++i) tracking[i] = -1;
+    int state = 0, a = -1, b = -1, id_a = -1, id_b = -1;
+    for (long long until = monotonic_us() + 30000000; state < 4 && monotonic_us() < until;) {
+        struct input_event events[32];
+        ssize_t got = read(input, events, sizeof(events));
+        if (got < 0 && errno == EAGAIN) {
+            poll(&ready, 1, 1000);
+            continue;
+        }
+        CHECK(got > 0 && got % sizeof(struct input_event) == 0, "read %zd", got);
+        if (got <= 0) break;
+        for (size_t i = 0; i < (size_t)got / sizeof(struct input_event); ++i) {
+            const struct input_event *e = &events[i];
+            if (e->type == EV_ABS && e->code == ABS_MT_SLOT) slot = e->value;
+            CHECK(slot >= 0 && slot < SLOTS, "slot %d", slot);
+            if (slot < 0 || slot >= SLOTS) return;
+            if (e->type == EV_ABS && e->code == ABS_MT_TRACKING_ID) tracking[slot] = e->value;
+            if (e->type == EV_ABS && e->code == ABS_MT_POSITION_X) at_x[slot] = e->value;
+            if (e->type == EV_ABS && e->code == ABS_MT_POSITION_Y) at_y[slot] = e->value;
+            if (e->type == EV_ABS && e->code == ABS_X) abs_x = e->value;
+            if (e->type == EV_ABS && e->code == ABS_Y) abs_y = e->value;
+            if (e->type == EV_KEY && e->code == BTN_TOUCH) touch = e->value;
+            if (e->type != EV_SYN || e->code != SYN_REPORT) continue;
+            int down = 0, first = -1;
+            for (int k = 0; k < SLOTS; ++k)
+                if (tracking[k] >= 0) ++down, first = first < 0 ? k : first;
+            if (state == 0 && down == 1) { // A
+                a = first, id_a = tracking[a], state = 1;
+                CHECK(at_x[a] == x1 && at_y[a] == y1, "A at %d,%d", at_x[a], at_y[a]);
+                CHECK(touch && abs_x == x1 && abs_y == y1, "BTN_TOUCH %d at %d,%d with A", touch, abs_x, abs_y);
+            } else if (state == 1 && down == 2) { // A and B
+                for (int k = 0; k < SLOTS; ++k)
+                    if (tracking[k] >= 0 && k != a) b = k;
+                id_b = tracking[b], state = 2;
+                CHECK(tracking[a] == id_a && id_b != id_a, "A keeps its id %d (%d), B has its own %d", id_a,
+                      tracking[a], id_b);
+                CHECK(at_x[b] == x2 && at_y[b] == y2, "B at %d,%d", at_x[b], at_y[b]);
+                CHECK(abs_x == x1 && abs_y == y1, "the pointer stays with A, at %d,%d", abs_x, abs_y);
+            } else if (state == 2 && down == 1) { // B
+                state = 3;
+                CHECK(tracking[a] == -1 && tracking[b] == id_b, "B stays in slot %d with id %d (%d), A lifted (%d)", b,
+                      id_b, tracking[b], tracking[a]);
+                CHECK(touch && abs_x == x2 && abs_y == y2, "the pointer goes to B, at %d,%d", abs_x, abs_y);
+            } else if (state == 3 && down == 0) {
+                state = 4;
+                CHECK(!touch, "BTN_TOUCH up");
+            } else if (down != (state == 1 ? 1 : state == 2 ? 2 : state == 3 ? 1 : 0)) {
+                CHECK(0, "from state %d to %d fingers", state, down);
+                return;
+            }
+        }
+    }
+    CHECK(state == 4, "the fingers stopped in state %d", state);
+}
+
 // A writer's events reach the other clients through the input core, and a grab keeps them to one.
 static void check_clients(int input) {
     int writer = open("/dev/input/event0", O_RDWR | O_NONBLOCK);
@@ -179,8 +247,9 @@ static void check_clients(int input) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 6 || strcmp(argv[1], "screen")) {
-        fprintf(stderr, "usage: screen screen W H X Y\n");
+    int fingers = argc == 8 && !strcmp(argv[1], "fingers");
+    if (!fingers && (argc != 6 || strcmp(argv[1], "screen"))) {
+        fprintf(stderr, "usage: screen screen W H X Y | fingers W H X1 Y1 X2 Y2\n");
         return 2;
     }
     unsigned width = (unsigned)atoi(argv[2]), height = (unsigned)atoi(argv[3]);
@@ -198,9 +267,10 @@ int main(int argc, char **argv) {
     check_framebuffer(fb, width, height, &smem);
     check_touchscreen(input);
     paint(fb, width, height, smem); // the display shows it, and the click comes
-    check_tap(input, x, y);
+    if (fingers) check_fingers(input, x, y, atoi(argv[6]), atoi(argv[7]));
+    else check_tap(input, x, y);
     check_clients(input);
     if (failures) return 1;
-    printf("screen ok\n");
+    printf(fingers ? "fingers ok\n" : "screen ok\n");
     return 0;
 }
