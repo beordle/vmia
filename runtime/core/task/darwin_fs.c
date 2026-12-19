@@ -418,8 +418,19 @@ int darwin_iopolicy(KernelTask *task, const uint64_t args[6]) {
     KernelProcess *process = task->process;
     if (guest_copy_in(process->memory, args[1], &request, sizeof(request))) return -LINUX_EFAULT;
     if (request.type != IO_POLICY_DISK) {
-        if (command == IO_POLICY_SET) return 0;
-        request.policy = 0;
+        int32_t *slots = (request.scope == DARWIN_DISK_PROCESS)
+                             ? process->darwin_iopolicy_types
+                             : task->darwin_iopolicy_types;
+        if (request.type > 0 && request.type < (int32_t)(sizeof(task->darwin_iopolicy_types) / sizeof(task->darwin_iopolicy_types[0]))) {
+            if (command == IO_POLICY_SET) {
+                slots[request.type] = request.policy;
+                return 0;
+            }
+            request.policy = slots[request.type];
+        } else {
+            if (command == IO_POLICY_SET) return 0;
+            request.policy = 0;
+        }
         return guest_copy_out(process->memory, args[1], &request, sizeof(request));
     }
     if (request.scope < DARWIN_DISK_PROCESS || request.scope > DARWIN_DISK_BACKGROUND) return -LINUX_EINVAL;

@@ -491,20 +491,51 @@ static void *vdisp_e2e_thread_fn(void *arg) {
                 }
                 vdisp_unlock();
                 if (copy) {
+                    size_t plen = strlen(out_path);
+                    int want_pam = (plen >= 4 && strcmp(out_path + plen - 4, ".pam") == 0);
                     FILE *pf = fopen(out_path, "wb");
                     if (pf) {
-                        fprintf(pf, "P6\n%u %u\n255\n", pw, ph);
                         size_t n = (size_t)pw * (size_t)ph;
-                        uint8_t *rgb = (uint8_t *)malloc(n * 3u);
-                        if (rgb) {
-                            for (size_t i = 0; i < n; ++i) {
-                                rgb[i * 3u + 0u] = copy[i * 4u + 2u]; // R
-                                rgb[i * 3u + 1u] = copy[i * 4u + 1u]; // G
-                                rgb[i * 3u + 2u] = copy[i * 4u + 0u]; // B
+                        if (want_pam) {
+                            fprintf(pf, "P7\nWIDTH %u\nHEIGHT %u\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n",
+                                    pw, ph);
+                            uint8_t *rgba = (uint8_t *)malloc(n * 4u);
+                            if (rgba) {
+                                for (size_t i = 0; i < n; ++i) {
+                                    uint8_t b = copy[i * 4u + 0u];
+                                    uint8_t g = copy[i * 4u + 1u];
+                                    uint8_t r = copy[i * 4u + 2u];
+                                    uint8_t a = copy[i * 4u + 3u];
+                                    if (a > 0 && a < 255) {
+                                        unsigned ur = ((unsigned)r * 255u + a / 2u) / a;
+                                        unsigned ug = ((unsigned)g * 255u + a / 2u) / a;
+                                        unsigned ub = ((unsigned)b * 255u + a / 2u) / a;
+                                        r = ur > 255u ? 255u : (uint8_t)ur;
+                                        g = ug > 255u ? 255u : (uint8_t)ug;
+                                        b = ub > 255u ? 255u : (uint8_t)ub;
+                                    }
+                                    rgba[i * 4u + 0u] = r;
+                                    rgba[i * 4u + 1u] = g;
+                                    rgba[i * 4u + 2u] = b;
+                                    rgba[i * 4u + 3u] = a;
+                                }
+                                fwrite(rgba, 1, n * 4u, pf);
+                                free(rgba);
+                                ok = 1;
                             }
-                            fwrite(rgb, 1, n * 3u, pf);
-                            free(rgb);
-                            ok = 1;
+                        } else {
+                            fprintf(pf, "P6\n%u %u\n255\n", pw, ph);
+                            uint8_t *rgb = (uint8_t *)malloc(n * 3u);
+                            if (rgb) {
+                                for (size_t i = 0; i < n; ++i) {
+                                    rgb[i * 3u + 0u] = copy[i * 4u + 2u]; // R
+                                    rgb[i * 3u + 1u] = copy[i * 4u + 1u]; // G
+                                    rgb[i * 3u + 2u] = copy[i * 4u + 0u]; // B
+                                }
+                                fwrite(rgb, 1, n * 3u, pf);
+                                free(rgb);
+                                ok = 1;
+                            }
                         }
                         fclose(pf);
                     }

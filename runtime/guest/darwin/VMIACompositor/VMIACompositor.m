@@ -26,12 +26,14 @@
 #include <math.h>
 #include <stdint.h>
 #include <string.h>
+#include <unistd.h>
 
 enum { VMIA_MAX_WINDOWS = 32 };
 
 typedef struct {
     NSInteger window_number;
     BOOL is_popup;
+    BOOL is_borderless;
     int32_t screen_x;
     int32_t screen_y;
     NSInteger popup_parent;
@@ -39,6 +41,7 @@ typedef struct {
     int32_t popup_y;
     uint32_t width;
     uint32_t height;
+    uint32_t scale;
     IOSurfaceRef surface;
     id<MTLTexture> mtl_tex;
     CARenderer *ca_renderer;
@@ -170,6 +173,7 @@ static BOOL vmia_ensure_surface(VmiaWindowSlot *slot, uint32_t pw, uint32_t ph, 
     slot->popup_y = py;
     slot->width = pw;
     slot->height = ph;
+    slot->scale = scale_int ? scale_int : 2u;
     slot->rendered_frames = 0;
     slot->last_cpu_hash = 0;
     return YES;
@@ -223,7 +227,16 @@ static BOOL vmia_render_gpu(CALayer *rootLayer, VmiaWindowSlot *slot,
         wrap.bounds = CGRectMake(0, 0, lw, lh);
         wrap.position = CGPointMake((CGFloat)pw * 0.5, (CGFloat)ph * 0.5);
         wrap.transform = CATransform3DMakeScale(scale, -scale, 1.0);
-        wrap.cornerRadius = slot->is_popup ? 12.0 : ((lw >= 160.0 && lh >= 160.0) ? 26.0 : 12.0);
+        wrap.cornerRadius = slot->is_borderless ? 0.0 : (slot->is_popup ? 12.0 : ((lw >= 160.0 && lh >= 160.0) ? 26.0 : 12.0));
+        if (slot->is_borderless) {
+            wrap.borderWidth = 1.0;
+            CGColorRef bc = CGColorCreateGenericRGB(0.62, 0.62, 0.62, 1.0);
+            wrap.borderColor = bc;
+            if (bc) CGColorRelease(bc);
+        } else {
+            wrap.borderWidth = 0.0;
+            wrap.borderColor = NULL;
+        }
         if (rootLayer.superlayer != wrap) [wrap addSublayer:rootLayer];
         [CATransaction commit];
 
@@ -292,12 +305,14 @@ static void vmia_render_cpu(NSWindow *win, NSView *rootView, VmiaWindowSlot *slo
         CGContextSetInterpolationQuality(cg, kCGInterpolationHigh);
         CGContextSaveGState(cg);
         CGContextScaleCTM(cg, lw > 0 ? (CGFloat)pw / lw : 1.0, lh > 0 ? (CGFloat)ph / lh : 1.0);
-        CGFloat radius = slot->is_popup ? 12.0 : ((lw >= 160.0 && lh >= 160.0) ? 26.0 : 12.0);
-        CGPathRef clip = CGPathCreateWithRoundedRect(CGRectMake(0, 0, lw, lh), radius, radius, NULL);
-        if (clip) {
-            CGContextAddPath(cg, clip);
-            CGContextClip(cg);
-            CGPathRelease(clip);
+        CGFloat radius = slot->is_borderless ? 0.0 : (slot->is_popup ? 12.0 : ((lw >= 160.0 && lh >= 160.0) ? 26.0 : 12.0));
+        if (radius > 0.0) {
+            CGPathRef clip = CGPathCreateWithRoundedRect(CGRectMake(0, 0, lw, lh), radius, radius, NULL);
+            if (clip) {
+                CGContextAddPath(cg, clip);
+                CGContextClip(cg);
+                CGPathRelease(clip);
+            }
         }
         CGFloat bgR = 0.14, bgG = 0.14, bgB = 0.15, bgA = 1.0;
         NSColor *bg = [win.backgroundColor colorUsingColorSpace:[NSColorSpace sRGBColorSpace]];
@@ -386,6 +401,15 @@ static void vmia_compositor_tick(void) {
                 VmiaWindowSlot *slot = vmia_find_or_alloc_slot(win.windowNumber);
                 if (!slot || !vmia_ensure_surface(slot, pw, ph, (uint32_t)llround(scale), isPopup, sx, sy, popupParent, px, py))
                     continue;
+                slot->is_borderless = (!isPopup && ((win.styleMask & NSWindowStyleMaskTitled) == 0));
+                // Flush AppKit layout and TextKit 1 / drawRect: views (e.g. Stickies NSTextView)
+                // into their backing CALayers before CARenderer composites the layer tree.
+                @try {
+                    [rootView layoutSubtreeIfNeeded];
+                    [win displayIfNeeded];
+                } @catch (NSException *ex) {
+                    (void)ex;
+                }
                 if (!vmia_render_gpu(rootView.layer, slot, b.size.width, b.size.height, pw, ph)) {
                     vmia_render_cpu(win, rootView, slot, b.size.width, b.size.height, pw, ph);
                 }
@@ -601,10 +625,273 @@ static NSEvent *vmia_swizzled_nextEvent(NSApplication *self, SEL _cmd, NSEventMa
 static void vmia_swizzled_sendEvent(NSApplication *self, SEL _cmd, NSEvent *event) {
     ((void (*)(id, SEL, NSEvent *))g_orig_sendEvent)(self, _cmd, event);
     if (event && (event.type == NSEventTypeLeftMouseDown || event.type == NSEventTypeLeftMouseUp ||
-                  event.type == NSEventTypeKeyDown)) {
-        vmia_schedule_tick(NO);
+                  event.type == NSEventTypeKeyDown || event.type == NSEventTypeMouseMoved)) {
+        vmia_schedule_tick(YES);
     }
 }
+
+// ============================================================================
+// 3b. Virtual Desktop Pixel Readback (Digital Color Meter / ScreenCaptureKit)
+// ============================================================================
+
+@interface VmiaScreenshotOutput : NSObject {
+    CGImageRef _img;
+}
+- (instancetype)initWithImage:(CGImageRef)img;
+- (CGImageRef)sdrImage;
+- (CGImageRef)hdrImage;
+@end
+
+@implementation VmiaScreenshotOutput
+- (instancetype)initWithImage:(CGImageRef)img {
+    if ((self = [super init])) {
+        _img = img ? CGImageRetain(img) : NULL;
+    }
+    return self;
+}
+- (void)dealloc {
+    if (_img) CGImageRelease(_img);
+}
+- (CGImageRef)sdrImage { return _img; }
+- (CGImageRef)hdrImage { return _img; }
+@end
+
+// Composites the virtual desktop backdrop + all visible VMIA window IOSurfaces into a
+// CGImageRef for a top-left screen-coordinate capture rectangle (used by Digital Color Meter).
+static CGImageRef vmia_capture_virtual_rect(CGRect reqRect) {
+    static CGImageRef s_cached_img = NULL;
+    static CGRect s_cached_rect = {{0, 0}, {0, 0}};
+    static CFTimeInterval s_cached_time = 0.0;
+    CFTimeInterval now = CACurrentMediaTime();
+    if (s_cached_img && CGRectEqualToRect(s_cached_rect, reqRect) && (now - s_cached_time) < 0.20) {
+        return CGImageRetain(s_cached_img);
+    }
+    CGFloat w = reqRect.size.width;
+    CGFloat h = reqRect.size.height;
+    if (w <= 0.0 || h <= 0.0 || isinf(w) || isinf(h)) {
+        reqRect = CGRectMake(0, 0, 1440, 900);
+        w = 1440.0;
+        h = 900.0;
+    }
+    CGFloat scale = 2.0;
+    size_t pw = (size_t)llround(w * scale);
+    size_t ph = (size_t)llround(h * scale);
+    if (pw < 1) pw = 1;
+    if (ph < 1) ph = 1;
+    if (pw > 3840) pw = 3840;
+    if (ph > 2160) ph = 2160;
+
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    if (!cs) cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef cg = CGBitmapContextCreate(
+        NULL, pw, ph, 8, pw * 4u, cs,
+        (CGBitmapInfo)kCGBitmapByteOrder32Little | (CGBitmapInfo)kCGImageAlphaPremultipliedFirst);
+    if (!cg) {
+        if (cs) CGColorSpaceRelease(cs);
+        return NULL;
+    }
+    // Paint a smooth macOS virtual desktop backdrop so off-window sampling has real color.
+    uint8_t *dst = (uint8_t *)CGBitmapContextGetData(cg);
+    if (dst) {
+        for (size_t y = 0; y < ph; ++y) {
+            CGFloat sy = (reqRect.origin.y + (CGFloat)y / scale) / 900.0;
+            if (sy < 0.0) sy = 0.0;
+            if (sy > 1.0) sy = 1.0;
+            uint8_t r = (uint8_t)(42.0 + sy * 48.0);
+            uint8_t g = (uint8_t)(88.0 + sy * 62.0);
+            uint8_t b = (uint8_t)(148.0 + sy * 58.0);
+            uint8_t *row = dst + y * pw * 4u;
+            for (size_t x = 0; x < pw; ++x) {
+                row[x * 4u + 0u] = b;
+                row[x * 4u + 1u] = g;
+                row[x * 4u + 2u] = r;
+                row[x * 4u + 3u] = 255u;
+            }
+        }
+    }
+    // Composite visible window IOSurfaces directly into dst (zero full-window CGImage copy,
+    // so 30fps small-rect sampling in Digital Color Meter stays <5% CPU).
+    if (dst) {
+        for (int i = 0; i < VMIA_MAX_WINDOWS; ++i) {
+            VmiaWindowSlot *s = &g_slots[i];
+            if (!s->window_number || !s->surface || !s->width || !s->height) continue;
+            CGFloat sc = s->scale ? (CGFloat)s->scale : 2.0;
+            CGRect wr = CGRectMake((CGFloat)s->screen_x, (CGFloat)s->screen_y,
+                                   (CGFloat)s->width / sc, (CGFloat)s->height / sc);
+            if (!CGRectIntersectsRect(wr, reqRect)) continue;
+            if (IOSurfaceLock(s->surface, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) continue;
+            const uint8_t *base = (const uint8_t *)IOSurfaceGetBaseAddress(s->surface);
+            size_t bpr = IOSurfaceGetBytesPerRow(s->surface);
+            if (base) {
+                for (size_t y = 0; y < ph; ++y) {
+                    CGFloat gy = reqRect.origin.y + (CGFloat)y / scale;
+                    int sy = (int)floor((gy - wr.origin.y) * sc);
+                    if (sy < 0 || sy >= (int)s->height) continue;
+                    const uint8_t *srow = base + (size_t)sy * bpr;
+                    uint8_t *drow = dst + y * pw * 4u;
+                    for (size_t x = 0; x < pw; ++x) {
+                        CGFloat gx = reqRect.origin.x + (CGFloat)x / scale;
+                        int sx = (int)floor((gx - wr.origin.x) * sc);
+                        if (sx < 0 || sx >= (int)s->width) continue;
+                        const uint8_t *sp = srow + (size_t)sx * 4u;
+                        uint8_t sa = sp[3];
+                        if (sa == 255u) {
+                            drow[x * 4u + 0u] = sp[0];
+                            drow[x * 4u + 1u] = sp[1];
+                            drow[x * 4u + 2u] = sp[2];
+                            drow[x * 4u + 3u] = 255u;
+                        } else if (sa > 0u) {
+                            unsigned inv = 255u - sa;
+                            drow[x * 4u + 0u] = (uint8_t)(sp[0] + (drow[x * 4u + 0u] * inv) / 255u);
+                            drow[x * 4u + 1u] = (uint8_t)(sp[1] + (drow[x * 4u + 1u] * inv) / 255u);
+                            drow[x * 4u + 2u] = (uint8_t)(sp[2] + (drow[x * 4u + 2u] * inv) / 255u);
+                            drow[x * 4u + 3u] = 255u;
+                        }
+                    }
+                }
+            }
+            IOSurfaceUnlock(s->surface, kIOSurfaceLockReadOnly, NULL);
+        }
+    }
+    CGImageRef out = CGBitmapContextCreateImage(cg);
+    CGContextRelease(cg);
+    if (cs) CGColorSpaceRelease(cs);
+    if (out) {
+        if (s_cached_img) CGImageRelease(s_cached_img);
+        s_cached_img = CGImageRetain(out);
+        s_cached_rect = reqRect;
+        s_cached_time = now;
+    }
+    return out;
+}
+
+static void vmia_captureScreenshotWithRect(id self, SEL _cmd, CGRect rect, id config,
+                                           void (^completionHandler)(id output, NSError *error)) {
+    (void)self;
+    (void)_cmd;
+    (void)config;
+    CGImageRef img = vmia_capture_virtual_rect(rect);
+    VmiaScreenshotOutput *out = img ? [[VmiaScreenshotOutput alloc] initWithImage:img] : nil;
+    if (img) CGImageRelease(img);
+    if (completionHandler) {
+        completionHandler(out, nil);
+    }
+}
+
+extern CGImageRef vmia_orig_CGWindowListCreateImage(CGRect screenBounds, CGWindowListOption listOption,
+                                                    CGWindowID windowID, CGWindowImageOption imageOption)
+    __asm__("_CGWindowListCreateImage");
+
+static CGImageRef vmia_CGWindowListCreateImage(CGRect screenBounds, CGWindowListOption listOption,
+                                               CGWindowID windowID, CGWindowImageOption imageOption) {
+    (void)listOption;
+    (void)windowID;
+    (void)imageOption;
+    return vmia_capture_virtual_rect(screenBounds);
+}
+
+extern CFArrayRef vmia_orig_SLSHWCaptureWindowListInRect(uint32_t cid, const uint32_t *wids, uint32_t count,
+                                                         uint32_t options, CGRect rect)
+    __asm__("_SLSHWCaptureWindowListInRect");
+
+static CFArrayRef vmia_SLSHWCaptureWindowListInRect(uint32_t cid, const uint32_t *wids, uint32_t count,
+                                                    uint32_t options, CGRect rect) {
+    (void)cid;
+    (void)wids;
+    (void)count;
+    (void)options;
+    // Pace background-thread continuous screen sampling (e.g. Digital Color Meter's _captureQueue)
+    // to ~15fps so live loupe updates stay responsive while keeping idle CPU low.
+    if (![NSThread isMainThread]) usleep(60000);
+    CGImageRef img = vmia_capture_virtual_rect(rect);
+    if (!img) return CFArrayCreate(kCFAllocatorDefault, NULL, 0, &kCFTypeArrayCallBacks);
+    const void *vals[1] = {img};
+    CFArrayRef arr = CFArrayCreate(kCFAllocatorDefault, vals, 1, &kCFTypeArrayCallBacks);
+    CGImageRelease(img);
+    return arr;
+}
+
+__attribute__((used)) static const struct { const void *replacement; const void *replacee; }
+_vmia_interpose_CGWindowListCreateImage __attribute__((section("__DATA,__interpose"))) = {
+    (const void *)(unsigned long)&vmia_CGWindowListCreateImage,
+    (const void *)(unsigned long)&vmia_orig_CGWindowListCreateImage,
+};
+
+extern CGPoint vmia_orig_CGSCurrentInputPointerPosition(void)
+    __asm__("_CGSCurrentInputPointerPosition");
+
+static CGPoint vmia_CGSCurrentInputPointerPosition(void) {
+    if (g_has_mouse_screen_pt) {
+        CGFloat screenH = vmia_screen_height(nil);
+        return CGPointMake(g_mouse_screen_pt.x, screenH - g_mouse_screen_pt.y);
+    }
+    for (int i = 0; i < VMIA_MAX_WINDOWS; ++i) {
+        if (g_slots[i].window_number && g_slots[i].width > 0) {
+            return CGPointMake((CGFloat)g_slots[i].screen_x + 24.0,
+                               (CGFloat)g_slots[i].screen_y + 18.0);
+        }
+    }
+    return CGPointMake(400.0, 300.0);
+}
+
+__attribute__((used)) static const struct { const void *replacement; const void *replacee; }
+_vmia_interpose_SLSHWCaptureWindowListInRect __attribute__((section("__DATA,__interpose"))) = {
+    (const void *)(unsigned long)&vmia_SLSHWCaptureWindowListInRect,
+    (const void *)(unsigned long)&vmia_orig_SLSHWCaptureWindowListInRect,
+};
+
+extern int vmia_orig_CGSGetOnScreenWindowCount(int cid, int targetCid, int *outCount)
+    __asm__("_CGSGetOnScreenWindowCount");
+extern int vmia_orig_CGSGetOnScreenWindowList(int cid, int targetCid, int maxCount, uint32_t *outList, int *outCount)
+    __asm__("_CGSGetOnScreenWindowList");
+
+static int vmia_CGSGetOnScreenWindowCount(int cid, int targetCid, int *outCount) {
+    (void)cid;
+    (void)targetCid;
+    int n = 0;
+    for (int i = 0; i < VMIA_MAX_WINDOWS; ++i) {
+        if (g_slots[i].window_number && g_slots[i].surface) ++n;
+    }
+    if (n == 0) n = 1;
+    if (outCount) *outCount = n;
+    return 0;
+}
+
+static int vmia_CGSGetOnScreenWindowList(int cid, int targetCid, int maxCount, uint32_t *outList, int *outCount) {
+    (void)cid;
+    (void)targetCid;
+    int n = 0;
+    for (int i = 0; i < VMIA_MAX_WINDOWS && n < maxCount; ++i) {
+        if (g_slots[i].window_number && g_slots[i].surface) {
+            if (outList) outList[n] = (uint32_t)g_slots[i].window_number;
+            ++n;
+        }
+    }
+    if (n == 0 && maxCount > 0) {
+        if (outList) outList[0] = 1000u;
+        n = 1;
+    }
+    if (outCount) *outCount = n;
+    return 0;
+}
+
+__attribute__((used)) static const struct { const void *replacement; const void *replacee; }
+_vmia_interpose_CGSCurrentInputPointerPosition __attribute__((section("__DATA,__interpose"))) = {
+    (const void *)(unsigned long)&vmia_CGSCurrentInputPointerPosition,
+    (const void *)(unsigned long)&vmia_orig_CGSCurrentInputPointerPosition,
+};
+
+__attribute__((used)) static const struct { const void *replacement; const void *replacee; }
+_vmia_interpose_CGSGetOnScreenWindowCount __attribute__((section("__DATA,__interpose"))) = {
+    (const void *)(unsigned long)&vmia_CGSGetOnScreenWindowCount,
+    (const void *)(unsigned long)&vmia_orig_CGSGetOnScreenWindowCount,
+};
+
+__attribute__((used)) static const struct { const void *replacement; const void *replacee; }
+_vmia_interpose_CGSGetOnScreenWindowList __attribute__((section("__DATA,__interpose"))) = {
+    (const void *)(unsigned long)&vmia_CGSGetOnScreenWindowList,
+    (const void *)(unsigned long)&vmia_orig_CGSGetOnScreenWindowList,
+};
 
 // ============================================================================
 // 4. Bootstrap
@@ -643,6 +930,9 @@ static void vmia_compositor_start(void) {
     Class dtCls = NSClassFromString(@"NSDisplayTiming");
     if (dtCls && (m = class_getClassMethod(dtCls, NSSelectorFromString(@"displayTimingForScreenNumber:targetUpdateInterval:"))))
         g_orig_displayTimingForScreen = method_setImplementation(m, (IMP)vmia_displayTimingForScreen);
+    Class scCls = NSClassFromString(@"SCScreenshotManager");
+    if (scCls && (m = class_getClassMethod(scCls, NSSelectorFromString(@"captureScreenshotWithRect:configuration:completionHandler:"))))
+        method_setImplementation(m, (IMP)vmia_captureScreenshotWithRect);
 
     [[NSNotificationCenter defaultCenter]
         addObserverForName:NSApplicationDidFinishLaunchingNotification

@@ -71,38 +71,66 @@ def e2e_cmd(e2e_dir, cmd_str, timeout=5.0):
     raise TimeoutError(f"E2E command timed out: {cmd_str}")
 
 
-def ppm_to_png(ppm_path, png_path):
-    with open(ppm_path, "rb") as f:
+def pam_or_ppm_to_png(src_path, png_path):
+    with open(src_path, "rb") as f:
         header = f.readline().strip()
-        assert header == b"P6", f"unexpected header {header}"
-        dims = f.readline().split()
-        w, h = int(dims[0]), int(dims[1])
-        maxv = int(f.readline().strip())
-        assert maxv == 255
-        rgb = f.read(w * h * 3)
+        if header == b"P7":
+            w = h = depth = 0
+            while True:
+                line = f.readline().strip()
+                if line == b"ENDHDR":
+                    break
+                parts = line.split()
+                if len(parts) >= 2:
+                    if parts[0] == b"WIDTH":
+                        w = int(parts[1])
+                    elif parts[0] == b"HEIGHT":
+                        h = int(parts[1])
+                    elif parts[0] == b"DEPTH":
+                        depth = int(parts[1])
+            assert depth == 4, f"unexpected PAM depth {depth}"
+            pixels = f.read(w * h * 4)
+            color_type = 6  # RGBA
+            bpp = 4
+        else:
+            assert header == b"P6", f"unexpected header {header}"
+            dims = f.readline().split()
+            w, h = int(dims[0]), int(dims[1])
+            maxv = int(f.readline().strip())
+            assert maxv == 255
+            pixels = f.read(w * h * 3)
+            color_type = 2  # RGB
+            bpp = 3
 
     def chunk(tag, data):
         return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
 
     raw = bytearray()
-    stride = w * 3
+    stride = w * bpp
     for y in range(h):
         raw.append(0)
-        raw.extend(rgb[y * stride:(y + 1) * stride])
-    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+        raw.extend(pixels[y * stride:(y + 1) * stride])
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, color_type, 0, 0, 0)
     png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(raw), 6)) + chunk(b"IEND", b"")
     with open(png_path, "wb") as f:
         f.write(png)
-    return rgb
+    if bpp == 4:
+        # Return RGB bytes for diff_pixels compatibility
+        rgb = bytearray(w * h * 3)
+        rgb[0::3] = pixels[0::4]
+        rgb[1::3] = pixels[1::4]
+        rgb[2::3] = pixels[2::4]
+        return bytes(rgb)
+    return pixels
 
 
 def capture_window(e2e_dir, host_win_id, out_png):
-    ppm_path = out_png[:-4] + ".ppm" if out_png.endswith(".png") else out_png + ".ppm"
-    res = e2e_cmd(e2e_dir, f"shot {host_win_id} {ppm_path}")
-    if not res.get("ok") or not os.path.exists(ppm_path):
+    pam_path = out_png[:-4] + ".pam" if out_png.endswith(".png") else out_png + ".pam"
+    res = e2e_cmd(e2e_dir, f"shot {host_win_id} {pam_path}")
+    if not res.get("ok") or not os.path.exists(pam_path):
         return None
-    rgb = ppm_to_png(ppm_path, out_png)
-    os.unlink(ppm_path)
+    rgb = pam_or_ppm_to_png(pam_path, out_png)
+    os.unlink(pam_path)
     return rgb
 
 
@@ -350,6 +378,12 @@ def run_textedit_suite(vmia_bin, out_dir, upper, check):
             lambda ws: next((w for w in ws if not w["is_popup"] and w["w"] >= 200 and w["h"] >= 150 and w["frames"] >= 1), None),
             retries=120, interval=0.25,
         )
+        # Wait until TextEdit finishes initial toolbar + ruler + document layout
+        win, vwins = wait_for(
+            e2e_dir,
+            lambda ws: next((w for w in ws if not w["is_popup"] and w["w"] >= 200 and w["h"] >= 150 and w["frames"] >= 3), None),
+            retries=120, interval=0.25,
+        )
         check("textedit.1 Launch & window appears", win is not None, f"vwins={vwins}")
         if not win:
             return
@@ -418,11 +452,11 @@ def run_stickies_suite(vmia_bin, out_dir, upper, check):
         upper, e2e_dir, fresh_home, os.path.join(out_dir, "stickies.log"),
     )
     try:
-        # 1. Launch & wait for at least 2 simultaneous top-level sticky notes
+        # 1. Launch & wait for at least 2 simultaneous top-level sticky notes (both rendered >= 2 frames)
         wins, vwins = wait_for(
             e2e_dir,
-            lambda ws: [w for w in ws if not w["is_popup"] and w["frames"] >= 1]
-            if len([w for w in ws if not w["is_popup"] and w["frames"] >= 1]) >= 2 else None,
+            lambda ws: [w for w in ws if not w["is_popup"] and w["frames"] >= 2]
+            if len([w for w in ws if not w["is_popup"] and w["frames"] >= 2]) >= 2 else None,
             retries=120, interval=0.25,
         )
         check("stickies.1 Launch & 2 simultaneous sticky windows appear",

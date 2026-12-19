@@ -57,6 +57,7 @@ typedef struct KernelProcess {
     DarwinAbiState darwin;
     DarwinAuditInfo darwin_audit; // the guest audit session survives exec
     uint32_t darwin_task_qos[2]; // base latency and throughput policies of the task
+    int32_t darwin_iopolicy_types[16]; // per-thread iopolicysys values (e.g. IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES)
     // Where the waiters of its futex words sleep for the futexes whose words hold tids, PI
     // futexes and robust lists, which core/ keeps in the process table's tids (core/task/sys_process.h,
     // core/event/futex.h): the process's own futex table, or the host's futexes (Linux). NULL, or no
@@ -238,6 +239,7 @@ typedef struct KernelTask {
     struct GuestContext *regs;
     int syscall_no_restart; // an interrupted operation with a finite socket timeout
     uint8_t suppress_sigpipe; // Darwin SO_NOSIGPIPE / F_SETNOSIGPIPE active for current write/send
+    int32_t darwin_iopolicy_types[16]; // per-thread iopolicysys values (e.g. IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES)
     // Signals (core/task/sys_signal.h): the ones this thread blocks, the ones sent to it, and its
     // alternate stack. A call that runs with a temporary mask (sigsuspend, ppoll) keeps the
     // thread's own in saved_mask until the signals it let in are delivered. Other threads read the

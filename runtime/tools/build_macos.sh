@@ -75,6 +75,10 @@ xcrun clang -O2 -Wall -Wextra -Werror -bundle -arch arm64 -arch arm64e \
 codesign --force --sign - "$camera_bundle"
 xcrun clang -O2 -Wall -Wextra -Werror -fobjc-arc -dynamiclib -arch arm64 -arch arm64e \
     -install_name "@rpath/VMIACompositor.dylib" \
+    -Wl,-U,_SLSHWCaptureWindowListInRect \
+    -Wl,-U,_CGSCurrentInputPointerPosition \
+    -Wl,-U,_CGSGetOnScreenWindowCount \
+    -Wl,-U,_CGSGetOnScreenWindowList \
     "$(runtime_sources "$source_dir" guest-compositor)" \
     -framework AppKit -framework CoreGraphics -framework IOSurface -framework Metal -framework QuartzCore \
     -o "$build_dir/VMIACompositor.dylib"
