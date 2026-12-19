@@ -222,6 +222,14 @@ int kernel_seccomp_mode(const KernelTask *task) {
     return atomic_load_explicit(&task->seccomp, memory_order_acquire) ? MODE_FILTER : 0;
 }
 
+unsigned kernel_seccomp_filters(const KernelTask *task) {
+    unsigned count = 0;
+    for (const KernelSeccompFilter *filter = atomic_load_explicit(&task->seccomp, memory_order_acquire); filter;
+         filter = filter->parent)
+        ++count;
+    return count;
+}
+
 void kernel_seccomp_sync_creds(KernelTask *task) {
     if (!atomic_load_explicit(&task->seccomp_sync_nnp, memory_order_acquire) ||
         kernel_task_cred(task)->no_new_privs) return;

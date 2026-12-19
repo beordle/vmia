@@ -120,6 +120,8 @@ fi
 "$zig" cc -target x86-linux-musl -O1 -static "$here/ldt.c" -o "$out/ia32_ldt"
 # /proc/PID/cmdline and environ from the process's memory (zygote's renamed apps, setproctitle).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/cmdline.c" -o "$out/cmdline"
+# /proc/PID/status (the signal lines, Linux's fields and order) and another process's maps and statm.
+"$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror -pthread "$here/proc_status.c" -o "$out/proc_status"
 # ashmem and binder from a 32-bit program: ashmem's compat ioctl numbers (no host kernel has
 # ashmem to compare with, as for android-devices).
 "$zig" cc -target x86-linux-musl -O1 -static "$here/../android/devices.c" -o "$out/ia32_android_devices"
@@ -1339,6 +1341,12 @@ if selected cmdline && ! cmp -s "$out/cmdline-native.out" "$out/cmdline.out"; th
     diff "$out/cmdline-native.out" "$out/cmdline.out" | head -n 10 | sed 's/^/    /'
     failed="$failed cmdline-output"
 fi
+expect proc-status-native 0 "$out/proc_status"
+expect_line proc-status-native stdout PASSED
+expect proc-status 0 $run --root / "$out/proc_status"
+expect_line proc-status stdout PASSED
+expect proc-status-user 0 $run --user 1000 --root / "$out/proc_status"
+expect_line proc-status-user stdout PASSED
 expect ldt-native 0 "$out/ldt"
 expect ldt 0 $run --root / "$out/ldt"
 expect_line ldt stdout PASSED

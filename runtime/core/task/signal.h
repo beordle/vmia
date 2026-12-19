@@ -132,6 +132,9 @@ int kernel_signal_queue_post(KernelSignalQueue *queue, const LinuxSignalfdSiginf
 int kernel_signal_queue_take(KernelSignalQueue *queue, uint64_t wanted, LinuxSignalfdSiginfo *out);
 // Drops every pending signal. Only while nothing posts or takes (fork, setup).
 void kernel_signal_queue_clear(KernelSignalQueue *queue);
+// How many signals are pending, each queued one counted: what Linux's sigqueue count for the
+// queue is. A look, without a turn: a signal posted or taken meanwhile may or may not be counted.
+unsigned kernel_signal_queue_count(const KernelSignalQueue *queue);
 // Calls `each` for every pending signal, with when it was posted (smaller is older) and its info,
 // in no particular order. Only while nothing posts or takes (a snapshot).
 void kernel_signal_queue_each(const KernelSignalQueue *queue,

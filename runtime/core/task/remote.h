@@ -12,6 +12,7 @@
 // KERNEL_TRANSFER_BLOCK of them at a time.
 
 #include "core/instance/process_table.h"
+#include "core/task/sys_signal.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -31,6 +32,8 @@ enum {
     KERNEL_REMOTE_FD_LINK,     // describe fd `address` of target process into output (NUL-terminated)
     KERNEL_REMOTE_FD_LIST,     // list open int32_t fd numbers of target process into output
     KERNEL_REMOTE_MM_AREAS,    // its arguments' and environment's addresses (KernelMmAreas)
+    KERNEL_REMOTE_STATUS,      // what thread `address` shows in /proc/PID/status (KernelTaskStatus)
+    KERNEL_REMOTE_MAPS,        // its mappings from `address` on, as KernelMapRecords
     KERNEL_REMOTE_THREAD_OPS = 16,
 };
 
@@ -60,6 +63,42 @@ typedef struct {
     uint64_t arg_start, arg_end, env_start, env_end;
 } KernelMmAreas;
 int kernel_remote_mm_areas(struct KernelTask *task, int32_t pid, KernelMmAreas *out);
+// What /proc/PID/status shows of a thread that only its own host process knows: its signals
+// (core/task/sys_signal.h), its process's umask and the size of its address space, the mlock'ed
+// part of it, its seccomp mode and filters.
+typedef struct {
+    KernelSignalStatus signals;
+    uint64_t vm_size, vm_locked;
+    uint32_t umask; // UINT32_MAX: no file state (Linux shows no Umask line then)
+    uint32_t seccomp, seccomp_filters;
+} KernelTaskStatus;
+// Of thread `tid` of process `pid`: its own process's, or what its relay answers. 0, or a
+// negative Linux errno (-ESRCH: no such thread or process).
+int kernel_remote_task_status(struct KernelTask *task, int32_t pid, int32_t tid, KernelTaskStatus *out);
+
+// One mapping of a process, as /proc/PID/maps shows it (core/fs/procfs.c formats it): `name_length`
+// bytes of its file's name follow (no NUL), then padding to 8 bytes.
+typedef struct {
+    uint64_t start, end, offset, dev, ino;
+    uint32_t permissions; // GUEST_READ, GUEST_WRITE, GUEST_EXEC, GUEST_SHARED
+    uint16_t flags;       // KERNEL_MAP_*
+    uint16_t name_length;
+} KernelMapRecord;
+enum {
+    KERNEL_MAP_STACK = 1, // the main thread's stack: " [stack]"
+    KERNEL_MAP_NAMED = 2, // a file's mapping whose name is known: " " and the name
+    KERNEL_MAP_END = 4,   // no mapping: the ones before it were the last
+};
+// The size of a record with its name and padding.
+static inline size_t kernel_map_record_size(const KernelMapRecord *record) {
+    return (sizeof(*record) + record->name_length + 7) & ~(size_t)7;
+}
+// Records of process `pid`'s mappings that start at `cursor` or above, in address order, as many as
+// fit whole in `capacity` bytes at `out` (aligned to 8), then a KERNEL_MAP_END record when there is
+// room and none is left: the bytes written, or a negative Linux errno. Its own process's from its memory; another's from what its relay answers,
+// a transfer block at most.
+int64_t kernel_remote_maps(struct KernelTask *task, int32_t pid, uint64_t cursor, void *out, size_t capacity);
+
 int64_t kernel_remote_fd_list(struct KernelTask *task, int32_t pid, int32_t *fds, size_t max_fds);
 
 // The relay of `process`'s host process (`relay`, its stand-in task, holding the SIGNAL class's

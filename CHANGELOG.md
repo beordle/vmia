@@ -16,6 +16,11 @@ The first public development line. Everything below is new to users of this repo
 
 ### Added
 
+- `/proc/PID/status` shows Linux's fields in Linux's order, the signal lines (`SigQ`, `SigPnd`,
+  `ShdPnd`, `SigBlk`, `SigIgn`, `SigCgt`), `Umask`, `TracerPid` and `Seccomp` among them, of any
+  process or thread; another process's `maps` and `statm` are readable to whoever ptrace's
+  read check lets look (they were `EACCES`, even to root). A program started with `--user` (or by
+  `vmia exec`) is dumpable, as after an exec, so its own user's processes may read each other.
 - `/proc/PID/cmdline` and `environ` read the process's memory as it is now, as Linux does: a
   program that renames itself by writing over its arguments (Android's zygote, setproctitle) shows
   the new name to `ps` and `pidof`. `/proc/PID/cgroup` and `/proc/cgroups`.

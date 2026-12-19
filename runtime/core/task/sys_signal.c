@@ -618,6 +618,23 @@ static KernelTask *thread_of(KernelProcess *process, int32_t tid) {
     return NULL;
 }
 
+KernelTask *kernel_signal_thread(KernelProcess *process, int32_t tid) { return thread_of(process, tid); }
+
+void kernel_signal_status(const KernelTask *task, KernelSignalStatus *out) {
+    *out = (KernelSignalStatus){0};
+    const KernelProcess *owner = task->process; // a vfork child's thread is its own process's
+    out->pending = kernel_signal_queue_pending(&task->pending);
+    out->shared = kernel_signal_queue_pending(&owner->shared_pending);
+    out->blocked = atomic_load(&task->signal_mask);
+    out->queued = kernel_signal_queue_count(&task->pending) + kernel_signal_queue_count(&owner->shared_pending);
+    // As Linux's collect_sigign_sigcatch.
+    for (int signal = 1; signal <= 64; ++signal) {
+        uint64_t handler = __atomic_load_n(&kernel_signal_action(owner, signal)->handler, __ATOMIC_ACQUIRE);
+        if (handler == KERNEL_SIG_IGN) out->ignored |= signal_bit(signal);
+        else if (handler != KERNEL_SIG_DFL) out->caught |= signal_bit(signal);
+    }
+}
+
 int kernel_signal_trap(KernelProcess *process, int32_t tid) {
     KernelTask *task = thread_of(process, tid);
     if (!task) return -LINUX_ESRCH;

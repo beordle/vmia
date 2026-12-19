@@ -906,6 +906,8 @@ enum { KERNEL_PTRACE_TRACEME, KERNEL_PTRACE_ATTACH, KERNEL_PTRACE_SEIZE };
 // kernel_ptrace_may_attach). An attach sends the target SIGSTOP (as kernel_ptable_queue_signal).
 int kernel_ptable_ptrace_attach(KernelProcessTable *table, int32_t tracer, int32_t target, int how, uint32_t options,
                                 const KernelCredentials *cred);
+// The tracer of thread `tid` (its tid; /proc/PID/status's TracerPid), 0 when it is not traced.
+int32_t kernel_ptable_tracer(KernelProcessTable *table, int32_t tid);
 // The tracing of thread `target` by thread `tracer`, for a request on it: 0, or -ESRCH when it is not
 // traced by it, or (`stopped`) not in a ptrace-stop. With `stopped` the record is returned under the
 // table's lock in *out, which kernel_ptable_ptrace_done lets go of; NULL `out` only checks.
