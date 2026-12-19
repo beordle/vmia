@@ -1602,36 +1602,97 @@ export class WebGPUVk {
           fsWgsl = patchedFs;
         }
       }
-      // Widen narrower @location(0) fragment outputs (e.g. vec3<i32>/vec3<u32>/vec3<f32>) to vec4
-      // when the color target has 4 channels (WebGPU forbids fewer output components than target).
-      if (targets.length === 1 && (targets[0].format.startsWith('rgba') || targets[0].format.startsWith('bgra') || targets[0].format === 'rgb10a2unorm' || targets[0].format === 'rgb10a2uint')) {
+      // Widen narrower @location(k) fragment outputs (e.g. f32/i32/u32/vec2/vec3) to vec4
+      // when any color target has more channels (WebGPU forbids fewer output components than
+      // target, e.g. f32 -> rg8unorm or vec3 -> rgba8unorm, in both single-target and MRT).
+      const targetCh = fmt => (
+        (fmt.startsWith('rgba') || fmt.startsWith('bgra') || fmt === 'rgb10a2unorm' || fmt === 'rgb10a2uint') ? 4
+        : (fmt.startsWith('rg11b10') ? 3 : (fmt.startsWith('rg') ? 2 : 1))
+      );
+      if (targets.some(t => targetCh(t.format) >= 2)) {
         let wideFs = fsWgsl;
         const fnIdx = wideFs.indexOf('@fragment');
-        if (!fsRetStructName && fnIdx >= 0) {
+        if (!fsRetStructName && fnIdx >= 0 && targets.length === 1) {
           const head = wideFs.slice(0, fnIdx);
           let body = wideFs.slice(fnIdx);
-          const m = body.match(/->\s*@location\(0\)\s*(vec[23]<(f32|i32|u32)>|(?:f32|i32|u32)\b)/);
+          const m = body.match(/->\s*(?:@interpolate\([^)]*\)\s*)?@location\(0\)\s*(?:@interpolate\([^)]*\)\s*)?(vec[23]<(f32|i32|u32)>|(?:f32|i32|u32)\b)/);
           if (m) {
             const fullTy = m[1];
             const sc = m[2] || fullTy;
             const one = sc === 'f32' ? '1.0' : sc === 'u32' ? '1u' : '1i';
             const zero = sc === 'f32' ? '0.0' : sc === 'u32' ? '0u' : '0i';
             const pad = fullTy.startsWith('vec3') ? `, ${one}` : fullTy.startsWith('vec2') ? `, ${zero}, ${one}` : `, ${zero}, ${zero}, ${one}`;
-            body = body.replace(m[0], `-> @location(0) vec4<${sc}>`);
+            body = body.replace(m[0], m[0].slice(0, m[0].length - fullTy.length) + `vec4<${sc}>`);
             body = body.replace(/return\s+([^;]+);/g, (_, expr) => `return vec4<${sc}>(${expr}${pad});`);
             wideFs = head + body;
           }
         } else if (fsRetStructName) {
-          const sm = wideFs.match(new RegExp(`(struct\\s+${fsRetStructName}\\s*\\{[^}]*@location\\(0\\)[^:]*:\\s*)(vec[23]<(f32|i32|u32)>|(?:f32|i32|u32)\\b)`));
-          if (sm) {
-            const fullTy = sm[2];
-            const sc = sm[3] || fullTy;
-            const one = sc === 'f32' ? '1.0' : sc === 'u32' ? '1u' : '1i';
-            const zero = sc === 'f32' ? '0.0' : sc === 'u32' ? '0u' : '0i';
-            const pad = fullTy.startsWith('vec3') ? `, ${one}` : fullTy.startsWith('vec2') ? `, ${zero}, ${one}` : `, ${zero}, ${zero}, ${one}`;
-            wideFs = wideFs.replace(sm[0], `${sm[1]}vec4<${sc}>`);
-            const retRe = new RegExp(`return\\s+${fsRetStructName}\\(([^,)]+)\\);`, 'g');
-            wideFs = wideFs.replace(retRe, `return ${fsRetStructName}(vec4<${sc}>($1${pad}));`);
+          const stRe = new RegExp(`struct\\s+${fsRetStructName}\\s*\\{([^}]*)\\}`);
+          const stM = wideFs.match(stRe);
+          if (stM) {
+            const fields = [];
+            const fieldRe = /(?:@interpolate\([^)]*\)\s*)?@location\((\d+)\)\s*(?:@interpolate\([^)]*\)\s*)?(\w+)\s*:\s*(vec[234]<(?:f32|i32|u32)>|f32|i32|u32)\b/g;
+            let fm;
+            let anyNarrow = false;
+            while ((fm = fieldRe.exec(stM[1])) !== null) {
+              const loc = Number(fm[1]);
+              const fname = fm[2];
+              const fty = fm[3];
+              const isNarrow = !fty.startsWith('vec4<');
+              if (isNarrow) anyNarrow = true;
+              fields.push({loc, fname, fty, isNarrow});
+            }
+            if (anyNarrow) {
+              let newBody = stM[1];
+              for (const f of fields) {
+                if (!f.isNarrow) continue;
+                const sc = f.fty.includes('<') ? f.fty.slice(f.fty.indexOf('<') + 1, -1) : f.fty;
+                newBody = newBody.replace(
+                  new RegExp(`(@location\\(${f.loc}\\)\\s*(?:@interpolate\\([^)]*\\)\\s*)?${f.fname}\\s*:\\s*)${f.fty.replace(/[<>]/g, '\\$&')}`),
+                  `$1vec4<${sc}>`,
+                );
+              }
+              wideFs = wideFs.replace(stM[0], `struct ${fsRetStructName} {${newBody}}`);
+              // Rewrite `return StructName(arg0, arg1, ...);` padding narrow args to vec4<sc>
+              const retPrefix = `return ${fsRetStructName}(`;
+              let searchFrom = 0;
+              while (true) {
+                const rp = wideFs.indexOf(retPrefix, searchFrom);
+                if (rp < 0) break;
+                let idx = rp + retPrefix.length;
+                let depth = 1;
+                const args = [];
+                let argStart = idx;
+                while (idx < wideFs.length && depth > 0) {
+                  const ch = wideFs[idx];
+                  if (ch === '(' || ch === '<') depth++;
+                  else if (ch === ')' || ch === '>') {
+                    depth--;
+                    if (depth === 0) { args.push(wideFs.slice(argStart, idx).trim()); break; }
+                  } else if (ch === ',' && depth === 1) {
+                    args.push(wideFs.slice(argStart, idx).trim());
+                    argStart = idx + 1;
+                  }
+                  idx++;
+                }
+                if (depth === 0 && args.length === fields.length) {
+                  const paddedArgs = args.map((a, ai) => {
+                    const f = fields[ai];
+                    if (!f.isNarrow) return a;
+                    const sc = f.fty.includes('<') ? f.fty.slice(f.fty.indexOf('<') + 1, -1) : f.fty;
+                    const one = sc === 'f32' ? '1.0' : sc === 'u32' ? '1u' : '1i';
+                    const zero = sc === 'f32' ? '0.0' : sc === 'u32' ? '0u' : '0i';
+                    const pad = f.fty.startsWith('vec3') ? `, ${one}` : f.fty.startsWith('vec2') ? `, ${zero}, ${one}` : `, ${zero}, ${zero}, ${one}`;
+                    return `vec4<${sc}>(${a}${pad})`;
+                  });
+                  const repl = `${retPrefix}${paddedArgs.join(', ')})`;
+                  wideFs = wideFs.slice(0, rp) + repl + wideFs.slice(idx + 1);
+                  searchFrom = rp + repl.length;
+                } else {
+                  searchFrom = rp + retPrefix.length;
+                }
+              }
+            }
           }
         }
         if (wideFs !== fsWgsl) {
@@ -3020,27 +3081,39 @@ export class WebGPUVk {
     this.#device.queue.submit([enc.finish()]);
     srcTex.destroy();
     ubo.destroy();
-    if (img.sampleCount === 1 && !img.isCube && (img.arrayLayers || 1) === 1 && (img.depthColorView || img.isSampledDepth)) {
-      if (!img.depthColorView) this.#getFilterableDepthView(img);
+    if (img.sampleCount === 1 && (img.depthColorView || img.isSampledDepth)) {
+      if (!img.depthColorTex) this.#getFilterableDepthView(img);
       this.#copyDepthToColor(img);
     }
     return 0;
   }
 
-  #getFilterableDepthView(img) {
-    if (!img.depthColorView) {
+  #getFilterableDepthView(img, wantDim = null) {
+    const layers = img.arrayLayers || 1;
+    const newlyCreated = !img.depthColorTex;
+    if (newlyCreated) {
       img.depthColorTex = this.#device.createTexture({
-        size: [img.width, img.height],
+        size: layers > 1 ? [img.width, img.height, layers] : [img.width, img.height],
         format: 'rgba16float',
         usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
       });
-      img.depthColorView = img.depthColorTex.createView();
+      img.depthColorView = img.depthColorTex.createView(layers > 1 ? {dimension: img.isCube ? 'cube' : '2d-array'} : undefined);
+      img.depthColorSubViews = new Map();
+      if (!this.#activePass) this.#copyDepthToColor(img);
     }
-    return img.depthColorView;
+    const dim = wantDim || (img.isCube ? 'cube' : (layers > 1 ? '2d-array' : '2d'));
+    if (dim === '2d' && layers === 1) return img.depthColorView;
+    if (!img.depthColorSubViews) img.depthColorSubViews = new Map();
+    let v = img.depthColorSubViews.get(dim);
+    if (!v) {
+      v = img.depthColorTex.createView({dimension: dim, ...(dim === '2d' ? {arrayLayerCount: 1} : {})});
+      img.depthColorSubViews.set(dim, v);
+    }
+    return v;
   }
 
   #copyDepthToColor(img) {
-    if (!this.#activeEnc || !img || !img.depthColorView || !img.sampleView) return;
+    if (!img || !img.depthColorTex || !img.texture) return;
     if (!this.#depthCopyPipe) {
       const mod = this.#device.createShaderModule({code: `
         @vertex fn vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
@@ -3060,18 +3133,37 @@ export class WebGPUVk {
         primitive: {topology: 'triangle-list'},
       });
     }
+    const ownEnc = !this.#activeEnc;
+    const enc = ownEnc ? this.#device.createCommandEncoder() : this.#activeEnc;
+    const layers = img.arrayLayers || 1;
     try {
-      const bg = this.#device.createBindGroup({
-        layout: this.#depthCopyPipe.getBindGroupLayout(0),
-        entries: [{binding: 0, resource: img.sampleView}],
-      });
-      const pass = this.#activeEnc.beginRenderPass({
-        colorAttachments: [{view: img.depthColorView, loadOp: 'clear', storeOp: 'store', clearValue: {r: 1, g: 1, b: 1, a: 1}}],
-      });
-      pass.setPipeline(this.#depthCopyPipe);
-      pass.setBindGroup(0, bg);
-      pass.draw(3, 1, 0, 0);
-      pass.end();
+      for (let l = 0; l < layers; ++l) {
+        const srcView = layers === 1 && img.sampleView
+          ? img.sampleView
+          : img.texture.createView({
+              dimension: '2d',
+              baseMipLevel: 0,
+              mipLevelCount: 1,
+              baseArrayLayer: l,
+              arrayLayerCount: 1,
+              ...(img.format.includes('stencil') ? {aspect: 'depth-only'} : {}),
+            });
+        const dstView = layers === 1
+          ? img.depthColorView
+          : img.depthColorTex.createView({dimension: '2d', baseArrayLayer: l, arrayLayerCount: 1});
+        const bg = this.#device.createBindGroup({
+          layout: this.#depthCopyPipe.getBindGroupLayout(0),
+          entries: [{binding: 0, resource: srcView}],
+        });
+        const pass = enc.beginRenderPass({
+          colorAttachments: [{view: dstView, loadOp: 'clear', storeOp: 'store', clearValue: {r: 1, g: 1, b: 1, a: 1}}],
+        });
+        pass.setPipeline(this.#depthCopyPipe);
+        pass.setBindGroup(0, bg);
+        pass.draw(3, 1, 0, 0);
+        pass.end();
+      }
+      if (ownEnc) this.#device.queue.submit([enc.finish()]);
     } catch {}
   }
 
@@ -3310,7 +3402,8 @@ export class WebGPUVk {
                 tag = `ID${imgId}`;
               }
             } else {
-              view = this.#getFilterableDepthView(img);
+              view = this.#getFilterableDepthView(img, wantDim);
+              tag = `IFD${imgId}:${wantDim || ''}`;
             }
           } else if (wantSrgb || wantLinear || baseMip > 0 || baseLayer > 0 || (mipCount > 0 && mipCount < (img.mipLevelCount || 1)) || (wantDim && !img.is3D && ((wantDim === '2d-array' && (img.isCube || img.arrayLayers === 1)) || (wantDim === '2d' && (img.isCube || img.arrayLayers > 1)) || (wantDim === 'cube-array' && (img.arrayLayers || 1) >= 6) || (wantDim === 'cube' && !img.isCube && (img.arrayLayers || 1) >= 6)))) {
             const bm = Math.min(baseMip, Math.max(0, (img.mipLevelCount || 1) - 1));
