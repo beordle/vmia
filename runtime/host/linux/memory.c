@@ -214,15 +214,24 @@ int linux_memory_unwritten(const LinuxAddressSpace *space, uint64_t start, uint6
 
 int linux_memory_held(uintptr_t host, uint64_t size, uint64_t *offset, uint64_t *bytes) {
     uint64_t first = host / PAGE_BYTES, run_first = first, run_pages = 0;
-    int error;
-    if (linux_broker_is_caged()) {
-        error = linux_broker_held(first, size / PAGE_BYTES, &run_first, &run_pages) ? pagemap_failure() : 0;
-    } else {
-        int fd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
-        if (fd < 0) return pagemap_failure();
-        error = linux_pagemap_held(fd, first, size / PAGE_BYTES, &run_first, &run_pages);
-        close(fd);
+    int caged = linux_broker_is_caged(), fd = -1, error = 0;
+    if (!caged && (fd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC)) < 0) return pagemap_failure();
+    // A part at a time where the scan is bounded (linux_pagemap_held): the first run is the first part's
+    // that has one, and goes on into the next while that one's starts where it ended.
+    for (uint64_t at = first, left = size / PAGE_BYTES; left;) {
+        uint64_t part_first = at, part_pages = 0, looked = 0;
+        error = caged ? linux_broker_held(at, left, &part_first, &part_pages, &looked) ? pagemap_failure() : 0
+                      : linux_pagemap_held(fd, at, left, &part_first, &part_pages, &looked);
+        if (!error && (!looked || looked > left)) error = -LINUX_EIO;
+        if (error) break;
+        if (run_pages && (!part_pages || part_first != at)) break; // it ended where the last part did
+        if (!run_pages) run_first = part_first;
+        run_pages += part_pages;
+        if (part_pages && part_first + part_pages < at + looked) break; // it ended in this part
+        at += looked;
+        left -= looked;
     }
+    if (fd >= 0) close(fd);
     if (error) return error;
     *offset = run_pages ? (run_first - first) * PAGE_BYTES : 0;
     *bytes = run_pages * PAGE_BYTES;

@@ -304,7 +304,10 @@ SHA-256 用 core 已有的 `core/sha256.{h,c}`。它是可移植的 C，每秒�
 **内存。** 每个映射写一个 REGION。内容只写碰过且不全为零的页：Linux worker 用 `/proc/self/pagemap` 判断哪些页从未碰过（`linux_memory_untouched`，第 62、63 位），这些页和全零页都不写。保存时暂时给不可读的页加上读权限。**不允许任何访问的映射**（`PROT_NONE`：保护页、预留，V8 的 1 TiB
 沙箱、macOS xzone_malloc 的 24 GiB 范围）不逐页扫：只存宿主还拿着页的那几段（`put_pages_tier_delta` 经 `held_run`
 问 `MmHost.held`：Linux worker 用 `PAGEMAP_SCAN`（Linux 6.7，跳过没有页表的范围，1 TiB 的预留几微秒；更早的内核
-逐批读 pagemap 的项），受困的 worker 经 broker 的 `BIO_HELD`；没 MMU 的宿主看表里有的页；没有 `held` 的宿主
+逐批读 pagemap 的项，一次调用最多看 2^18 页即 1 GiB，约 0.7 ms，`linux_memory_held` 从停下的地方再问，1 TiB 共约
+0.7 s：x86-64 容器，4 核 Intel Xeon 2.30GHz，Linux 6.18，强制 ioctl 失败的构建拍 1 TiB 预留里用过 1 MiB 的 guest，
+交替 3 次，0.86–0.96 s，`PAGEMAP_SCAN` 0.010–0.011 s），受困的 worker 经 broker 的 `BIO_HELD`（每次调用同样有界，
+broker 还要回答同一实例里其他 worker 的请求，不会被一整个预留占住）；没 MMU 的宿主看表里有的页；没有 `held` 的宿主
 （macOS、Windows）用 `untouched` 一块一块问；`held` 失败时也退回 `untouched`，两者都说不出就不存，和以前一样，
 不让快照失败：Landlock 下 fork 出来的 worker 打不开自己的 pagemap，见 90-known-defects.md）。用过一部分、又 `mprotect` 回 `PROT_NONE` 的预留里写过的字节，Linux
 留着（CRIU 也存），以前快照跳过整个不可访问的区域，恢复后这些字节是零（审查 bands 时找到）。恢复时这样的页先把那
@@ -313,8 +316,9 @@ SHA-256 用 core 已有的 `core/sha256.{h,c}`。它是可移植的 C，每秒�
 页可以落在不允许访问的映射里），别的映射的页仍写版本 0：只认版本 0 的旧构建遇到这样的快照按“节的版本比自己读的新”
 拒绝（"the snapshot's compressed pages section is of version 1, newer than this worker reads (0)"，立即与懒恢复都是），
 而不是把字节写进 `PROT_NONE` 的内存（77d2a6b9b 的 vmia 恢复版本 0 写法的这种快照，自己 `SIGSEGV`，退出码 139）；
-没有这种页的快照照样给旧构建恢复。测试：`tests/linux/snapshot.c` 的 `protnone`（检查 L 的 `shadow-snapshot-protnone`，立即与懒恢复；
-检查 V 的 `tests/wasm/snapshot_ready.mjs`），原生运行就是答案；`tests/core/test_snapshot.c`
+没有这种页的快照照样给旧构建恢复。测试：`tests/linux/snapshot.c` 的 `protnone`（检查 L 的 `shadow-snapshot-protnone`，
+`--root /` 下受困的 worker 经 broker 读，`shadow-snapshot-protnone-confined` 在自己的根下由 Landlock 限制、worker 自己读
+pagemap，各有立即与懒恢复；检查 V 的 `tests/wasm/snapshot_ready.mjs`），原生运行就是答案；`tests/core/test_snapshot.c`
 的 `check_page_versions` 钉住节的版本。私有文件映射按内容保存，恢复成匿名内存；实例共享的程序映像（[26-shared-images.md](26-shared-images.md)）也是私有映射，同样按内容保存，`GuestRegion.object` 记的映像对象不进快照。tmpfs 文件的共享映射（`GuestRegion.object` 不为零）不写页：REGION 在每个映射都有的字段后面多写映射的是什么（种类 1，tmpfs 的挂载名、inode 号、区域起点在文件里的偏移），字节在那个 tmpfs 的 TMPFS 节里，恢复时把恢复出的文件的内存对象重新共享映射到原地址（`restore_object_region`），所以恢复后映射仍是文件的视图，写入到达文件，跨宿主也一样。其他共享文件映射（宿主文件的）：**可写的共享文件映射**拍摄时拒绝（"a shared file mapping at 0x...: only shared mappings of tmpfs files are saved"：文件的内容不在快照里，而恢复的映射必须仍是那个文件的视图，写入要到达文件）。**只读打开（`O_RDONLY`）的只读共享文件映射**（`MAP_SHARED | PROT_READ`，带 `GUEST_SHARED_NO_WRITE`，例如 glibc 的 `gconv-modules.cache`、`locale-archive`）永远不会可写：按种类 2（`REGION_PATH_FILE`）写入 guest 路径、区域偏移、`dev`/`ino`/`size` 与该范围的 SHA-256 摘要，恢复时以 `O_RDONLY` 重新打开并校验文件身份与摘要后重新共享映射回原地址，文件若已变动则以 `ESTALE` 拒绝恢复（"mapped file ... changed since capture"）。共享匿名映射（`MAP_SHARED|MAP_ANONYMOUS`、SysV 共享内存）按内容保存，恢复成共享映射（`MM_SHARED`）：Linux 上是共享的匿名内存，Windows 上是页文件 section 的视图（`windows/memory.c`）。Windows 的视图以 64 KiB 粒度为单位、占满它碰到的粒度，所以一个被 guest 切开的共享映射（`mprotect` 一部分、`munmap` 中间一页）的几段 REGION 若落在同样的粒度里，恢复时合成一次映射（`core/snapshot/snapshot.c` 的 `shared_run_end`：后面的 REGION 只要是共享的、起点在已映射的粒度里，就并入），段之间的空隙在所有页写入后再 `unmap`；快照里只有一个进程，这几段原来是不是同一个对象看不出来。Linux worker 上 `MAP_FIXED` 放进共享映射粒度里的私有映射，Windows 放不下（`windows/memory.h`），恢复报 "cannot map guest memory at 0x...: its address is taken, or this host cannot place it there"。
 
 **线程。** 寄存器按 guest 架构自己的布局编码（`GuestAbi.context_encode`）。x86-64 记录（格式 1）包含通用寄存器、一个特性字、512 字节的传统 FXSAVE 区，以及 XSAVE 的 2、5、6、7 号分量（AVX、AVX-512），分量位置按 CPUID 0xd 决定。aarch64 有自己的记录格式。guest 栈上未返回的信号帧随内存保存；帧的布局由记录的 CPU 模型决定（`kernel_signal_set_cpu`，恢复时按记录重设），具名基线的帧用标准格式的分量位置，所以在另一台宿主上 `rt_sigreturn` 读得回来。另外保存信号掩码、线程级待决信号（含 `siginfo`，按原顺序重新排队）、备用栈、TLS（`fs` 基址）和 `clear_child_tid`。引擎的翻译不保存：新宿主会重新翻译（AOT 缓存里已有的直接加载）。

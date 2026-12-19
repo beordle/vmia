@@ -2623,6 +2623,20 @@ for line in 'protnone kept' 'reservation kept' 'reservation zero' PASSED; do
 done
 expect "$test_name-lazy" 0 $restore --lazy --root / "$out/$test_name.snap"
 expect_line "$test_name-lazy" stdout PASSED
+# The same under a root of its own, where the worker is confined by Landlock (where the kernel has it)
+# rather than caged: it reads its own /proc/self/pagemap (linux_memory_held without the broker), where
+# under --root / the broker reads it for the caged worker (BIO_HELD).
+protnone_root=$out/protnone-root
+rm -rf "$protnone_root" && mkdir -p "$protnone_root" && cp "$out/snapshot" "$protnone_root/snapshot"
+test_name=shadow-snapshot-protnone-confined
+snapshot_run "$test_name" ready --cpu x86-64-v2 --root "$protnone_root" /snapshot protnone /go
+touch "$protnone_root/go"
+expect "$test_name" 0 $restore --root "$protnone_root" "$out/$test_name.snap"
+for line in 'protnone kept' 'reservation kept' 'reservation zero' PASSED; do
+    expect_line "$test_name" stdout "$line"
+done
+expect "$test_name-lazy" 0 $restore --lazy --root "$protnone_root" "$out/$test_name.snap"
+expect_line "$test_name-lazy" stdout PASSED
 # An open file of a host directory that the restore binds anew, as another host binds the same
 # directory: here a copy, whose files have other device and inode numbers. The file is found by its
 # path, at its offset. In the directory it was taken in, a file replaced since is refused.
