@@ -592,6 +592,22 @@ static void peer_participate(KernelProcess *proc, Instance *inst, KernelSnapshot
     coord_ring(inst);
 }
 
+// Sleeps until the epoch moves on from `seen` (a freeze begins or takes more members in), as the wake protocol has it (core/event/wake.h):
+// subscribe, arm, then look, so that a ring between the look and the sleep is not lost. Not a slice
+// of coord_wait_step's: the epoch is all it waits for, and nothing of the host's (a host process
+// gone) is polled meanwhile, so an idle process's thread sleeps until a snapshot is asked for, not
+// a hundred times a second for good, in every process of the instance.
+static void idle_wait(Instance *inst, KernelWakeWatch *watch, KernelThreadBlocker *blocker, uint32_t seen) {
+    KernelSnapshotCoord *coord = inst->snapshot_coord;
+    KernelWaiter waiter = {.blocker = blocker};
+    kernel_blocker_reset(blocker);
+    kernel_wq_add(&watch->queue, &waiter);
+    kernel_wake_arm(inst->wake, &coord->wake);
+    if (atomic_load_explicit(&coord->epoch, memory_order_acquire) == seen)
+        (void)kernel_blocker_wait_until(blocker, -1);
+    kernel_wq_remove(&watch->queue, &waiter);
+}
+
 void posix_snapshot_peer_serve(KernelProcess *process, const PosixSnapshotPeerOps *ops, void *opaque) {
     Instance *inst = process ? process->instance : NULL;
     KernelSnapshotCoord *coord = inst ? inst->snapshot_coord : NULL;
@@ -631,7 +647,7 @@ void posix_snapshot_peer_serve(KernelProcess *process, const PosixSnapshotPeerOp
             continue;
         }
         started_freezing = 0;
-        coord_wait_step(inst, &watch, &blocker, -1);
+        idle_wait(inst, &watch, &blocker, ep);
     }
 }
 

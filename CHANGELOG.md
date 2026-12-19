@@ -125,6 +125,9 @@ The first public development line. Everything below is new to users of this repo
 
 ### Changed
 
+- An instance whose processes all sleep no longer wakes the host: each process's snapshot thread
+  woke a hundred times a second, which on an idle Android was most of its CPU.
+
 - `vmia stop` keeps the translations the instance shared for the next run of its program, as an
   instance whose first process exits does (Linux): the first process saves them, then ends as by
   SIGKILL. A first process that does not end within 10 seconds is killed as before.

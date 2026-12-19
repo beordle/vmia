@@ -880,6 +880,8 @@ expect shadow-cache-stopped 0 env VMIA_HOME="$cache_home" $cached --debug shadow
 [ "$sharing" = 0 ] ||
     share_check shadow-cache-stopped "the run after a stop took its translations" \
         '[ "$(cache_taken shadow-cache-stopped)" -ge 100 ]'
+# An instance whose processes all sleep wakes no thread of vmia (tests/linux/idle_quiet.sh).
+expect shadow-idle-quiet 0 sh "$here/idle_quiet.sh" "$vmia" "$out"
 # Instances at once keep theirs each: the file is one of them, whole. Which of the three find a file
 # depends on how they interleave (one that starts after another has kept its own takes that one,
 # design section 4.2), so each writes its own log; none of them may find a file that is not whole,
