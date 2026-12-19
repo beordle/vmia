@@ -2833,16 +2833,29 @@ static uintptr_t continue_unlocked(X86ShadowSpace *engine, X86ThreadState *state
 // in epoch `ran`, led to the block at pc, of guest RIP `rip`, found without the lock (continue_unlocked): it is linked
 // to it as under the lock (continue_learning) when the engine's lock is free. When it is not, the
 // thread goes on rather than wait, and the branch asks again the next time it is taken.
-static void link_if_free(X86ShadowSpace *engine, uint64_t ran, uint64_t rip, uintptr_t pc, uintptr_t patch_site, uintptr_t learn_jump,
-                         uintptr_t link_jump) {
-    if (!kernel_mutex_trylock(&engine->lock)) return;
+//
+// Returns 0, or 1 when the process keeps no record of the block: a shared block the lookup table
+// has from a region's prefill (share_prefill_entry_locked) and no lookup under the lock adopted
+// yet. Nothing links to such a block until a record says what it is (its region, whether it was
+// forgotten): the caller takes the locked way, which adopts it (translate_locked) and links the
+// branch, once. Going on instead, the branch would come back to the engine every time it is
+// taken, for good: a call through another library's PLT in a process started by another, 33 times
+// a native call's cost (05-engine.md, "预填的共享块").
+static int link_if_free(X86ShadowSpace *engine, uint64_t ran, uint64_t rip, uintptr_t pc, uintptr_t patch_site, uintptr_t learn_jump,
+                        uintptr_t link_jump) {
+    if (!kernel_mutex_trylock(&engine->lock)) return 0;
     X86Block *b = find_block(engine, rip);
+    if (!b && in_shared(engine, pc)) {
+        kernel_mutex_unlock(&engine->lock);
+        return 1;
+    }
     // The block may have gone meanwhile, and the branch's code with its bank (recycle_locked).
     if (b && b->shadow_pc == pc && code_alive(engine, ran, patch_site ? patch_site : learn_jump)) {
         if (patch_site) link_block(engine, patch_site, b);
         else learn_site(engine, learn_jump, link_jump, b);
     }
     kernel_mutex_unlock(&engine->lock);
+    return 0;
 }
 
 // Whether the thread runs 32-bit code on the host's compatibility CPU (X86ShadowHost.run_compat)
@@ -2892,8 +2905,11 @@ static uintptr_t continue_learning(X86ShadowSpace *engine, X86ThreadState *state
     }
     if (!on_compat_cpu(engine, state) && !state->single_rip && !gdb_rsp_slow_needed()) {
         uintptr_t pc = continue_unlocked(engine, state);
-        if (pc && (patch_site || learn_jump))
-            link_if_free(engine, ran, thread_block_id(state), pc, patch_site, learn_jump, link_jump);
+        if (pc && (patch_site || learn_jump) &&
+            link_if_free(engine, ran, thread_block_id(state), pc, patch_site, learn_jump, link_jump)) {
+            __atomic_store_n(&state->running, 0, __ATOMIC_RELAXED); // the locked way, as continue_unlocked's 0
+            pc = 0;
+        }
         if (pc) return pc;
     }
     for (;;) {
