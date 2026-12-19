@@ -857,6 +857,10 @@ void kernel_ptable_nofile(const KernelProcessTable *table, uint64_t out[2]);
 // is: a descriptor table keeps a copy of the soft one (kernel_process_sync_nofile). 0 or -ESRCH,
 // with the instance's in `out`.
 int kernel_ptable_process_nofile(KernelProcessTable *table, int32_t pid, uint64_t out[2]);
+// The process thread `tid` belongs to (Linux's find_task_by_vpid, then its thread group): `tid`
+// itself for a process, its group's pid for another thread. -ESRCH when there is no such thread,
+// or its process ended.
+int32_t kernel_ptable_thread_group(KernelProcessTable *table, int32_t tid);
 // Per-process resource limits (getrlimit / setrlimit / prlimit64) for `target_pid` (0 = caller).
 int kernel_ptable_rlimit(KernelProcessTable *table, int32_t caller_pid, const KernelCredentials *caller_cred,
                          int32_t target_pid, uint32_t resource, const uint64_t limit[2], uint64_t old[2],

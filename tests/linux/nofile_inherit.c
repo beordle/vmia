@@ -4,17 +4,21 @@
    process's own descriptors are given under. Each child opens descriptors until EMFILE: the last
    it got must be the soft limit less one, whatever the instance started with, a soft limit lower
    than that and one higher alike. Python's subprocess (vfork), posix_spawn and Rust's Command start
-   their children so; Wine's server and a service's manager raise a soft limit so.
+   their children so; Wine's server and a service's manager raise a soft limit so. prlimit takes
+   any thread's id for its process (Linux's find_task_by_vpid): another process's second thread
+   and the caller's own second thread name their processes.
 
    Usage: nofile_inherit. Self-checking; the native kernel is its oracle. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -109,6 +113,69 @@ static int other(unsigned long soft) {
     return wait_for("prlimit", soft, pid);
 }
 
+// A second thread: it writes its id to the descriptor `argument` points at, then waits for good.
+static void *second_thread(void *argument) {
+    pid_t tid = (pid_t)syscall(SYS_gettid);
+    if (write(*(int *)argument, &tid, sizeof(tid)) != sizeof(tid)) _exit(3);
+    for (;;) pause();
+    return NULL;
+}
+
+// The id of a new second thread of this process, or -1.
+static pid_t start_thread(void) {
+    static int ids[2];
+    pthread_t thread;
+    pid_t tid;
+    if (pipe(ids) || pthread_create(&thread, NULL, second_thread, &ids[1])) return -1;
+    if (read(ids[0], &tid, sizeof(tid)) != sizeof(tid)) return -1;
+    close(ids[0]);
+    close(ids[1]);
+    return tid;
+}
+
+// prlimit on another process's second thread changes that process's limit (`own` 0), and on the
+// caller's own second thread the caller's (`own` 1).
+static int by_thread(unsigned long soft, int own) {
+    const char *how = own ? "prlimit(own thread)" : "prlimit(thread)";
+    struct rlimit limit;
+    if (getrlimit(RLIMIT_NOFILE, &limit)) return perror("getrlimit"), 1;
+    limit.rlim_cur = soft == LOW ? HIGH : LOW;
+    if (setrlimit(RLIMIT_NOFILE, &limit)) return perror("setrlimit"), 1;
+    struct rlimit wanted = {soft, limit.rlim_max};
+    int ids[2], go[2];
+    if (pipe2(ids, O_CLOEXEC) || pipe2(go, O_CLOEXEC)) return perror("pipe"), 1;
+    pid_t pid = fork();
+    if (!pid) {
+        close(ids[0]);
+        close(go[1]);
+        pid_t tid = start_thread();
+        if (own) {
+            if (tid < 0 || prlimit(tid, RLIMIT_NOFILE, &wanted, NULL)) {
+                printf("%s %lu: %s\n", how, soft, strerror(errno));
+                _exit(1);
+            }
+        } else {
+            char byte;
+            if (write(ids[1], &tid, sizeof(tid)) != sizeof(tid) || read(go[0], &byte, 1) != 1) _exit(2);
+        }
+        close(ids[1]);
+        close(go[0]);
+        _exit(child(how, soft));
+    }
+    close(ids[1]);
+    close(go[0]);
+    if (!own) {
+        pid_t tid;
+        if (pid > 0 && read(ids[0], &tid, sizeof(tid)) == sizeof(tid) && tid > 0 &&
+            prlimit(tid, RLIMIT_NOFILE, &wanted, NULL))
+            printf("%s %lu: %s\n", how, soft, strerror(errno));
+        if (write(go[1], "g", 1) != 1) perror("write");
+    }
+    close(ids[0]);
+    close(go[1]);
+    return wait_for(how, soft, pid);
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0); // nothing buffered for a fork child to write again
     if (argc == 4 && !strcmp(argv[1], "child")) return child(argv[2], strtoul(argv[3], NULL, 10));
@@ -126,6 +193,8 @@ int main(int argc, char **argv) {
     for (size_t l = 0; l < 2; ++l) {
         for (size_t w = 0; w < 3; ++w) failed |= start(argv[0], ways[w], limits[l]);
         failed |= other(limits[l]);
+        failed |= by_thread(limits[l], 0);
+        failed |= by_thread(limits[l], 1);
     }
     if (failed) return 1;
     puts("nofile_inherit ok");

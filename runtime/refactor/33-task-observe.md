@@ -46,6 +46,7 @@ Linux 早就把这件事统一了：5.11 起的 generic entry（`kernel/entry/co
 | 本进程开始或不再映射环（`views_changed`） | 本进程的线程 |
 | seccomp 装过滤器（含 TSYNC 给兄弟线程） | 拿到过滤器的那个线程 |
 | 线程加入进程、tid 改变 | 自己（`kernel_observe_bind`） |
+| `prlimit` 改了别的进程的 `RLIMIT_NOFILE`（`prlimit_guest`） | 那个进程的线程（`kernel_ptable_observe(table, pid)`）。重算时线程按进程表的记录重设自己描述符表的软限制（`kernel_process_sync_nofile`），所以那个进程在 `prlimit` 返回之后的下一次调用就用新限制分配描述符，和 Linux 下一次分配读 `rlimit()` 一样；字在共享的进程表里，每个宿主都一样，WebAssembly 的 M:1 worker 也是（它没有中继请求要用的传输块）。已经在一次调用里等着的线程，这次调用仍用旧的软限制（Linux 的会用新的），见 03-files.md“描述符表有多大” |
 
 ### 2.3 入口和慢路径
 

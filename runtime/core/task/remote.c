@@ -160,12 +160,6 @@ int64_t kernel_remote_fd_list(KernelTask *task, int32_t pid, int first, int32_t 
     return kernel_remote_call(task, &request, NULL, fds, cap);
 }
 
-int64_t kernel_remote_fd_limit(KernelTask *task, int32_t pid) {
-    if (!task) return -LINUX_EINVAL;
-    KernelRemoteRequest request = {.answerer = KERNEL_REMOTE_MEMORY, .op = KERNEL_REMOTE_FD_LIMIT, .target = pid};
-    return kernel_remote_call(task, &request, NULL, NULL, 0);
-}
-
 // ---- The relay ----------------------------------------------------------------------------------
 
 // The requests for the memory of process `pid`, which is the relay's: its own, or a vfork child's
@@ -204,9 +198,6 @@ static void serve_for(KernelProcessTable *table, KernelTask *relay, int64_t host
                 out = strlen((char *)bytes) + 1;
                 result = (int64_t)(out - 1);
             }
-        } else if (request.op == KERNEL_REMOTE_FD_LIMIT) {
-            if (process->files) kernel_process_sync_nofile(process, process->files->table);
-            result = 0;
         } else if (request.op == KERNEL_REMOTE_FD_LIST) {
             size_t max_n = (request.length < KERNEL_TRANSFER_BLOCK ? request.length : KERNEL_TRANSFER_BLOCK) /
                            sizeof(int32_t);

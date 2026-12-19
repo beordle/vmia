@@ -62,7 +62,8 @@ void kernel_process_forked(KernelTask *task, int32_t pid, int64_t host, int64_t 
 // RLIMIT_NOFILE's soft limit of `process`, as its record has it (kernel_ptable_process_nofile),
 // into `table`, its descriptors, which gives none at or above it: where a process starts in a
 // worker of its own (an exec record's, a restore), and when another process changed its limit
-// (prlimit, through its relay: core/task/remote.h). Nothing without a process table.
+// (prlimit: its threads look again before their next call, kernel_observe_refresh). Nothing
+// without a process table.
 void kernel_process_sync_nofile(KernelProcess *process, GuestFdTable *table);
 
 // A fork child that runs in the host process that forks, in an address space of its own

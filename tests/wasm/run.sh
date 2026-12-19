@@ -282,6 +282,10 @@ mkdir -p "$out/shared"
 # IrInterpLink; refactor/37-ir.md, section 7), with the whole slice chained (aot=off) and as it is
 # by default.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$repo/tests/linux/chain_owner.c" -o "$out/shared/chain_owner"
+# RLIMIT_NOFILE kept through fork, vfork and posix_spawn, and set by prlimit on another process, or
+# on a thread of one (tests/linux/nofile_inherit.c; refactor/03-files.md, "描述符表有多大"): the
+# processes of the module are scheduled M:1, with no transfer blocks between them.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$repo/tests/linux/nofile_inherit.c" -o "$out/shared/nofile_inherit"
 python3 -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); from pack_rootfs import pack_rootfs
 pack_rootfs(Path(sys.argv[2]), Path(sys.argv[3]).resolve(), (".",))' "$runtime/tools" "$out/shared" "$out/shared.pack"
 image=shared pack=$out/shared.pack mode=
@@ -289,6 +293,13 @@ if "$out/shared/shared_memory" >"$out/want" 2>&1; then
     check 'shared mappings' 0 "$out/want" /dev/null -- run shared /shared_memory
 else
     printf '%s\n' 'wasm: shared mappings: does not run natively here, skipped'
+fi
+if ! "$out/shared/nofile_inherit" >"$out/want" 2>&1; then
+    printf '%s\n' 'wasm: RLIMIT_NOFILE: does not run natively here, skipped'
+elif grep -q '^nofile_inherit skipped' "$out/want"; then
+    printf 'wasm: RLIMIT_NOFILE: skipped natively (%s)\n' "$(cat "$out/want")"
+else
+    check 'RLIMIT_NOFILE through exec and prlimit' 0 "$out/want" /dev/null -- run shared /nofile_inherit
 fi
 if "$out/shared/chain_owner" >"$out/want" 2>&1; then
     check 'links between blocks, other code at one address (aot=off)' 0 "$out/want" /dev/null -- \

@@ -1824,6 +1824,15 @@ int kernel_ptable_process_nofile(KernelProcessTable *table, int32_t pid, uint64_
     return process ? 0 : -LINUX_ESRCH;
 }
 
+int32_t kernel_ptable_thread_group(KernelProcessTable *table, int32_t tid) {
+    lock(table);
+    const KernelPidRecord *thread = find(table->records, tid);
+    int32_t group = thread ? thread->tgid : 0;
+    const KernelPidRecord *process = group > 0 ? live_process(table->records, group) : NULL;
+    unlock(table);
+    return process ? group : -LINUX_ESRCH;
+}
+
 static int may_access_rlimit(const KernelCredentials *caller, const KernelCredentials *target) {
     if (!caller || kernel_cred_capable(caller, KERNEL_CAP_SYS_RESOURCE)) return 1;
     return caller->uid == target->euid && caller->uid == target->suid && caller->uid == target->uid &&

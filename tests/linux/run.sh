@@ -1168,7 +1168,9 @@ fi
 # RLIMIT_NOFILE through fork then execve, vfork then execve and posix_spawn, and set by prlimit on
 # another process: a child that execve started through the zygote (an exec record) had the
 # instance's first process's soft limit in its table, whatever getrlimit said, and prlimit on another
-# process changed what getrlimit said alone (refactor/03-files.md, "描述符表有多大").
+# process changed what getrlimit said alone; prlimit on a thread's id (another process's second
+# thread, the caller's own) said ESRCH (refactor/03-files.md, "描述符表有多大"). Check V runs it in
+# vmia.wasm too.
 if ! { selected nofile_inherit-native || selected shadow-nofile_inherit || selected shadow-nofile_inherit-window; }; then
     :
 elif "$out/nofile_inherit" | grep -q '^nofile_inherit skipped'; then

@@ -111,8 +111,10 @@ The first public development line. Everything below is new to users of this repo
   Connect stayed on its spinner). `/proc/PID/limits` and `FDSize` say so; on macOS the Darwin
   guest keeps 4096.
 - A process started with `posix_spawn` or `vfork` and `execve` keeps its `RLIMIT_NOFILE` soft limit,
-  and `prlimit` of another process's `RLIMIT_NOFILE` takes effect there, as on Linux: such a
-  process could open only 1024 descriptors (or its old limit) while `getrlimit` said more.
+  and `prlimit` of another process's `RLIMIT_NOFILE` takes effect there from its next system call,
+  as on Linux, on every host (the WebAssembly worker's too): such a process could open only 1024
+  descriptors (or its old limit) while `getrlimit` said more. `prlimit` also takes the id of any
+  thread for its process, the caller's own threads included, where it said `ESRCH`.
 - A restored process has the resource limits it had when the snapshot was taken, its
   `RLIMIT_NOFILE` no higher than the restoring `vmia` itself was given: its hard limit came back
   as 524288 and its other limits as unlimited. Older `vmia` refuses such a snapshot.

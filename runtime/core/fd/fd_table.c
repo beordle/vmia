@@ -92,8 +92,9 @@ static void table_lock(GuestFdTable *table) {
 
 static void table_unlock(GuestFdTable *table) { __atomic_store_n(&table->lock, 0, __ATOMIC_RELEASE); }
 
-// The soft limit is stored by another thread when another process changes it (prlimit, through
-// this process's relay), as Linux's rlimit(): a word, read without a lock.
+// The soft limit is stored by whichever thread of the process sets it (setrlimit, or the first to
+// call after another process's prlimit: kernel_observe_refresh) while the others allocate, as
+// Linux's rlimit(): a word, read without a lock.
 static inline int effective_limit(const GuestFdTable *table) {
     int limit = __atomic_load_n(&table->soft_limit, __ATOMIC_RELAXED);
     return limit > 0 && limit < GUEST_FD_LIMIT ? limit : GUEST_FD_LIMIT;

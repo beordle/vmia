@@ -718,6 +718,12 @@ static int64_t prlimit_guest(KernelTask *task, const uint64_t args[6]) {
             guest_memory_prefix(memory, (GuestAddress){args[3]}, sizeof(old_lim), GUEST_WRITE) != sizeof(old_lim))
             return -LINUX_EFAULT;
         uint64_t def_stack = memory->start_stack_size ? memory->start_stack_size : memory->stack.size;
+        // Any thread names its process, as Linux's find_task_by_vpid finds it, the caller's own too.
+        if (pid > 0) {
+            int32_t group = kernel_ptable_thread_group(table, pid);
+            if (group < 0) return group;
+            pid = group;
+        }
         int self = !pid || pid == task->process->pid;
         GuestFdTable *fds = self ? table_of(task) : NULL;
         // RLIMIT_NOFILE of a process that never set it: the instance's (kernel_ptable_nofile).
@@ -735,9 +741,11 @@ static int64_t prlimit_guest(KernelTask *task, const uint64_t args[6]) {
             int soft = new_lim[0] > (uint64_t)GUEST_FD_LIMIT ? GUEST_FD_LIMIT : (int)new_lim[0];
             guest_fd_set_limit(fds, soft);
         } else if (args[2] && resource == LINUX_RLIMIT_NOFILE) {
-            // Another process's descriptors are in its own worker: its relay gives its table the
-            // limit its record now has. One that is gone meanwhile needs none.
-            (void)kernel_remote_fd_limit(task, pid);
+            // Another process's descriptors may be in another worker: each of its threads looks at
+            // its record again before its next call (kernel_observe_refresh), as Linux's next
+            // allocation reads the new limit. Through the word in its record, which every host
+            // process of the instance maps, on every host, the WebAssembly worker's too.
+            kernel_ptable_observe(table, pid);
         }
         if (args[3]) guest_memory_write(memory, args[3], old_lim, sizeof(old_lim));
         return 0;
