@@ -92,7 +92,8 @@ static void check_oom_adjustment(void) {
 }
 
 // Version 10: each process's limits (a fork child's are its parent's) and the instance's
-// RLIMIT_NOFILE read back as they were written; without either the table is of an older version.
+// RLIMIT_NOFILE read back as they were written; without a process's own limits the table is of an
+// older version, the instance's RLIMIT_NOFILE alone (which the Linux worker always gives) too.
 static void check_limits(void) {
     enum { RLIMIT_NPROC_ = 6, RLIMIT_NOFILE_ = 7 };
     KernelPidTable *records = empty_table();
@@ -101,9 +102,10 @@ static void check_limits(void) {
     CHECK_EQ(kernel_ptable_add_process(&table, 0, 0, SIGCHLD_, 50, 51, "init"), 1);
     CHECK(kernel_snapshot_process_table_version(records) < 10);
     kernel_ptable_set_nofile(&table, 1024, 20000);
-    CHECK_EQ(kernel_snapshot_process_table_version(records), 10);
+    CHECK(kernel_snapshot_process_table_version(records) < 10);
     const uint64_t files[2] = {300, 3000}, procs[2] = {77, 777};
     CHECK_EQ(kernel_ptable_rlimit(&table, 1, NULL, 0, RLIMIT_NOFILE_, files, NULL, 0, 1024, 20000), 0);
+    CHECK_EQ(kernel_snapshot_process_table_version(records), 10);
     CHECK_EQ(kernel_ptable_rlimit(&table, 1, NULL, 0, RLIMIT_NPROC_, procs, NULL, 0, 1024, 20000), 0);
     CHECK_EQ(kernel_ptable_add_process(&table, 0, 1, SIGCHLD_, 53, 54, "child"), 2);
     CHECK_EQ(kernel_ptable_add_process(&table, 0, 0, SIGCHLD_, 55, 56, "other"), 3);

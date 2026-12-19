@@ -117,7 +117,9 @@ The first public development line. Everything below is new to users of this repo
   thread for its process, the caller's own threads included, where it said `ESRCH`.
 - A restored process has the resource limits it had when the snapshot was taken, its
   `RLIMIT_NOFILE` no higher than the restoring `vmia` itself was given: its hard limit came back
-  as 524288 and its other limits as unlimited. Older `vmia` refuses such a snapshot.
+  as 524288 and its other limits as unlimited. Older `vmia` refuses a snapshot in which a process
+  set a limit of its own (`setrlimit`, `prlimit`, or one restored so) or inherited one; a snapshot of
+  processes that never did still restores there.
 - `fork` from a `vfork` child that shares its parent's descriptors fails with `ENOMEM` when there is
   no memory for its own copy of them, as on Linux: the new process went on with no descriptors.
 - `readlink` of `/proc/PID/fd/N` names most files vmia makes as Linux does (`/etc/hosts`,

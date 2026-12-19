@@ -140,7 +140,9 @@ static void put_user_namespaces(SnapshotWriter *out, const KernelUserNamespaces 
 }
 
 uint32_t kernel_snapshot_process_table_version(const KernelPidTable *table) {
-    if (table->nofile[1]) return 10;
+    // The instance's RLIMIT_NOFILE alone (the Linux worker always gives it, from its caller) does not
+    // need version 10: a reader of 9 gives a process that set no limit its own caller's, and its
+    // soft limit is its PROCESS section's (snapshot.c, finish_nofile). A limit a process set does.
     for (size_t i = 0; i < KERNEL_PID_SLOTS; ++i)
         if (table->records[i].state != KERNEL_PID_FREE && table->records[i].rlimits_set) return 10;
     for (size_t i = 0; i < KERNEL_PID_SLOTS; ++i)
