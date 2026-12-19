@@ -125,6 +125,9 @@ The first public development line. Everything below is new to users of this repo
 
 ### Changed
 
+- `vmia stop` keeps the translations the instance shared for the next run of its program, as an
+  instance whose first process exits does (Linux): the first process saves them, then ends as by
+  SIGKILL. A first process that does not end within 10 seconds is killed as before.
 - Binder finds a thread's next work as Linux's driver does, from per-process and per-thread
   queues, instead of scanning the instance's tables on every read: a round trip between two
   processes takes about a third of the CPU time it did. One-way calls that waited for a node's

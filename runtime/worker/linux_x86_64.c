@@ -978,17 +978,21 @@ static int64_t start_thread(WorkerThread *child) {
 static void a64_jit_on_root_exit(void);
 #endif
 
+// The instance ends with its first process (host/linux/broker.h), as it exits or as `vmia stop`
+// ends it: what it shared is complete now, and is kept for the next instance
+// (refactor/30-persistent-translations.md). Once: the engines keep it at most once.
+static void keep_translations(void) {
+    linux_shadow_share_keep();
+#if !defined(__aarch64__)
+    a64_jit_on_root_exit();
+#endif
+}
+
 // The process ends: what it holds of the instance's tmpfs goes first (a host exit closes no guest
 // file).
 static _Noreturn void exit_process(WorkerProcess *self, int status) {
     gdb_rsp_on_exit(&self->process, (status & 0xff) << 8); // a debugger's session hears of it (engine/shadow/gdb_rsp.h)
-    // The instance ends with its first process (host/linux/broker.h): what it shared is complete now.
-    if (self->process.pid == 1) {
-        linux_shadow_share_keep();
-#if !defined(__aarch64__)
-        a64_jit_on_root_exit();
-#endif
-    }
+    if (self->process.pid == 1) keep_translations();
     // The in-process broker's name goes with the host process (the broker process removes its own).
     posix_control_release(&worker.control_name);
     kernel_builtin_exit(&worker.mounts.vfs);
@@ -2836,11 +2840,27 @@ static void resume_snapshot(void *host, int end) {
     kernel_snapshot_resume(&self->control_task);
 }
 
+// ControlHost.keep: `stop` ends the instance as SIGKILL ends pid 1, which keeps the translations
+// the instance shared first, as its exit would.
+static void keep_on_stop(void *host) {
+    (void)host;
+    keep_translations();
+}
+
 // ControlHost.stop where the broker is in-process: the instance ends as the broker process ends it,
 // as SIGKILL ends pid 1. The client has its answer.
 static void stop_instance(void *host) {
     (void)host;
     posix_control_release(&worker.control_name);
+    _exit(137);
+}
+
+// ControlHost.stop in the first process, which the broker hands `stop` (host/linux/broker.c,
+// carry_out_control): pid 1 ends as SIGKILL ends it, and the broker ends the instance with it as
+// ever. The client has its answer.
+static void stop_first(void *host) {
+    (void)host;
+    linux_signal_self(SIGKILL);
     _exit(137);
 }
 
@@ -2890,13 +2910,14 @@ static int exec_command(void *host, const ControlStream *stream, char *message, 
 }
 
 // The control thread: carries out the commands of the instance's control channel that the broker
-// hands this process, the first of the instance, one at a time (`stop` the broker carries out
-// itself). It takes no signal: the guest's go to its own threads.
+// hands this process, the first of the instance, one at a time (`stop` too, which the broker
+// carries out itself should this process not end in time). It takes no signal: the guest's go to
+// its own threads.
 static void *control_main(void *argument) {
     WorkerProcess *self = argument;
     int pair = self->control;
     kernel_current = &self->control_task; // what the waits it makes let go of (HostThread.wait_signal)
-    const ControlHost host = {take_snapshot, resume_snapshot, NULL, other_command, self, exec_command};
+    const ControlHost host = {take_snapshot, resume_snapshot, stop_first, other_command, self, exec_command, keep_on_stop};
     for (;;) {
         int client;
         char line[CONTROL_LINE_BYTES];
@@ -2932,7 +2953,7 @@ static void *control_client_main(void *argument) {
     ControlClient client = *(ControlClient *)argument;
     free(argument);
     WorkerProcess *self = client.process;
-    const ControlHost host = {take_snapshot, resume_snapshot, stop_instance, other_command, self, exec_command};
+    const ControlHost host = {take_snapshot, resume_snapshot, stop_instance, other_command, self, exec_command, keep_on_stop};
     struct timeval patience = {.tv_sec = 30}, forever = {0};
     setsockopt(client.client, SOL_SOCKET, SO_RCVTIMEO, &patience, sizeof(patience));
     ControlStream stream = posix_control_stream(&client.client);

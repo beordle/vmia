@@ -8,6 +8,9 @@
 # VMIA_ANDROID_RUN_OPTIONS adds options to the instance's `vmia run` (--debug shadow-perfmap, ...).
 # The state directory it prints keeps boot.log and logcat.log; the copies of the partitions it ran
 # (about 2 GB) go when it ends, unless VMIA_ANDROID_KEEP=1.
+# VMIA_ANDROID_STATE=DIR is a state directory that outlives the run: the partitions are copied there
+# once and kept, and so are the translations each run keeps as the script stops it
+# (runtime/refactor/30-persistent-translations.md), which the next run with the same DIR takes.
 set -eu
 if [ "$#" -ne 2 ]; then
     echo 'usage: run_redroid_shadow.sh VMIA REDROID_ROOTFS' >&2
@@ -24,16 +27,24 @@ for value in "$boot_seconds" "$stable"; do
 done
 [ -x "$root/system/bin/app_process64" ] || { echo "not an unpacked ReDroid root: $root" >&2; exit 2; }
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-state=$(mktemp -d /tmp/vmia-redroid-shadow.XXXX)
+kept=${VMIA_ANDROID_STATE:-}
+if [ -n "$kept" ]; then
+    mkdir -p "$kept"
+    state=$(CDPATH= cd -- "$kept" && pwd)
+else
+    state=$(mktemp -d /tmp/vmia-redroid-shadow.XXXX)
+fi
 echo "$state"
 export VMIA_HOME="$state"
 mkdir -p "$state/probe"
 # The two large partitions stay host directories (immutable); the small init ramdisk is packed, so
 # that the root mount has a fresh tmpfs upper. cp -a keeps the links and vmia's owner records.
-cp -a "$root" "$state/root"
-mv "$state/root/system" "$state/system"
-mv "$state/root/vendor" "$state/vendor"
-mkdir "$state/root/system" "$state/root/vendor"
+if [ ! -d "$state/system" ]; then
+    cp -a "$root" "$state/root"
+    mv "$state/root/system" "$state/system"
+    mv "$state/root/vendor" "$state/vendor"
+    mkdir "$state/root/system" "$state/root/vendor"
+fi
 "${ZIG:-zig}" cc -target x86_64-linux-musl -static -fPIE -pie -O2 -Wall -Wextra -Werror \
     "$here/launch_tmpfs_init.c" -o "$state/probe/launch-tmpfs-init"
 python3 -I -B - "$state" "$here/../../runtime/tools" <<'PY'
@@ -46,12 +57,13 @@ state = Path(sys.argv[1])
 root = state / 'root'
 for name in ('default.prop', 'build.prop'):
     path = state / 'vendor' / name
-    text = path.read_text()
+    old = text = path.read_text()
     text = text.replace('ro.product.first_api_level=29', 'ro.product.first_api_level=27')
-    if name == 'build.prop':
+    if name == 'build.prop' and 'ro.hardware.egl=swiftshader' not in text: # not yet in a kept state's
         text += ('\nro.hardware.egl=swiftshader\nro.hardware.gralloc=redroid\n'
                  'ro.hardware.vulkan=pastel\ndebug.stagefright.ccodec=1\n')
-    path.write_text(text)
+    if text != old:
+        path.write_text(text)
 pack_rootfs(root, state / 'init.pack', ['.'])
 PY
 # shellcheck disable=SC2086 # the options are words
@@ -63,7 +75,8 @@ runner=$!
 finish() {
     "$vmia" stop redroid >"$state/stop.log" 2>&1 || true
     wait "$runner" 2>/dev/null || true
-    [ "${VMIA_ANDROID_KEEP:-0}" = 1 ] || rm -rf "$state/system" "$state/vendor" "$state/root" "$state/init.pack" "$state/cache"
+    [ "${VMIA_ANDROID_KEEP:-0}" = 1 ] || [ -n "$kept" ] ||
+        rm -rf "$state/system" "$state/vendor" "$state/root" "$state/init.pack" "$state/cache"
 }
 trap finish EXIT
 getprop() {

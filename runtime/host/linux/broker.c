@@ -2090,23 +2090,55 @@ static void follow_first(void) {
 // yet (host/posix/control.h): the broker never waits for one.
 static PosixControlClients control_clients;
 
-// The command `line` of `client` is whole: `stop` the broker carries out itself, as the instance
-// must end whatever its first process is doing; any other goes to the first process with the
-// connection.
+// When the broker ends the instance itself after a `stop` it handed the first process, should
+// that process not have ended by then (CLOCK_MONOTONIC, ns; 0: no stop is under way).
+static uint64_t stop_deadline;
+
+// How long the first process has to keep what the instance shared and end, after `stop`: the
+// translations it writes are tens of MiB at most (refactor/30-persistent-translations.md).
+enum { STOP_PATIENCE_NS = 10 * 1000 * 1000 * 1000ull };
+
+static uint64_t monotonic_now(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint64_t)now.tv_sec * 1000000000u + (uint64_t)now.tv_nsec;
+}
+
+// As SIGKILL ends pid 1: the broker reaps it and ends the instance with its status.
+static void kill_first(void) { kill(broker.first, SIGKILL); }
+
+// The command `line` of `client` is whole: it goes to the first process with the connection.
+// `stop` too, which keeps what the instance shared, answers and ends pid 1 as SIGKILL does (the
+// worker's ControlHost.stop); but the instance must end whatever its first process is doing, so
+// the broker ends it itself when it cannot hand the command over or pid 1 is still there at the
+// deadline (a frozen or stuck process).
 static void carry_out_control(int client, const char *line) {
     ControlStream stream = posix_control_stream(&client);
-    if (kernel_control_is_stop(line)) {
+    int stop = kernel_control_is_stop(line);
+    int error = posix_control_hand(control_pair, client, line);
+    if (stop && error) {
         kernel_control_answer(&stream, 0, "");
-        // As SIGKILL ends pid 1: the broker reaps it and ends the instance with its status.
-        kill(broker.first, SIGKILL);
-    } else {
-        int error = posix_control_hand(control_pair, client, line);
-        if (error)
-            kernel_control_answer(&stream, error,
-                                  error == -LINUX_EAGAIN ? "the instance is busy with earlier commands"
-                                                         : "the instance's first process takes no commands");
+        kill_first();
+    } else if (stop) {
+        if (!stop_deadline) stop_deadline = monotonic_now() + STOP_PATIENCE_NS;
+    } else if (error) {
+        kernel_control_answer(&stream, error,
+                              error == -LINUX_EAGAIN ? "the instance is busy with earlier commands"
+                                                     : "the instance's first process takes no commands");
     }
     close(client);
+}
+
+// The poll's timeout: until the stop's deadline, if one is set; at it, pid 1 ends.
+static int stop_wait_ms(void) {
+    if (!stop_deadline) return -1;
+    uint64_t now = monotonic_now();
+    if (now >= stop_deadline) {
+        kill_first();
+        stop_deadline = 0; // the reap ends the instance
+        return -1;
+    }
+    return (int)((stop_deadline - now + 999999) / 1000000);
 }
 
 static int watch_realtime(void) {
@@ -2154,7 +2186,7 @@ static _Noreturn void serve(int realtime) {
         for (size_t i = 0; i < count; ++i)
             pollers[FIXED + i] = (struct pollfd){
                 .fd = (int)dials[i].socket, .events = dials[i].events & KERNEL_DIAL_WAIT_OUT ? POLLOUT : POLLIN};
-        if (poll(pollers, FIXED + count, -1) < 0) {
+        if (poll(pollers, FIXED + count, stop_wait_ms()) < 0) {
             if (errno == EINTR) continue;
             fail("cannot wait");
         }

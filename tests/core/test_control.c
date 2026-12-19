@@ -39,7 +39,7 @@ typedef struct {
     int refuse;          // take fails with this errno and `why`
     const char *why;
     int has_other;
-    int taken, same_cpu, resumed, ended, stopped;
+    int taken, same_cpu, resumed, ended, stopped, kept, kept_first;
     char other[64];
 } Instance;
 
@@ -74,6 +74,13 @@ static void resume(void *host, int end) {
 
 static void stop(void *host) { ((Instance *)host)->stopped++; }
 
+// What the instance keeps as it stops, before it ends (ControlHost.keep).
+static void keep(void *host) {
+    Instance *instance = host;
+    instance->kept++;
+    instance->kept_first = !instance->stopped;
+}
+
 static int other(void *host, const char *command, char *message, size_t capacity) {
     Instance *instance = host;
     snprintf(instance->other, sizeof(instance->other), "%s", command);
@@ -85,7 +92,7 @@ static int other(void *host, const char *command, char *message, size_t capacity
 static void *serve(void *argument) {
     Instance *instance = argument;
     ControlStream stream = {stream_read, stream_write, &instance->fd};
-    ControlHost host = {take, resume, stop, instance->has_other ? other : NULL, instance, NULL};
+    ControlHost host = {take, resume, stop, instance->has_other ? other : NULL, instance, NULL, keep};
     kernel_control_serve(&stream, &host);
     close(instance->fd);
     return NULL;
@@ -190,6 +197,9 @@ static void check_other_commands(void) {
     Instance instance = {.has_other = 1};
     CHECK_EQ(request(&instance, "stop", NULL, message, sizeof(message)), CONTROL_OK);
     CHECK_EQ(instance.stopped, 1);
+    // What it keeps, it keeps before it ends.
+    CHECK_EQ(instance.kept, 1);
+    CHECK(instance.kept_first);
     CHECK_EQ(instance.taken, 0);
 
     CHECK_EQ(request(&instance, "camera attach", NULL, message, sizeof(message)), CONTROL_OK);
@@ -212,7 +222,7 @@ static void check_other_commands(void) {
 static void *serve_handed(void *argument) {
     Instance *instance = argument;
     ControlStream stream = {stream_read, stream_write, &instance->fd};
-    ControlHost host = {take, resume, NULL, NULL, instance, NULL};
+    ControlHost host = {take, resume, NULL, NULL, instance, NULL, NULL};
     char line[CONTROL_LINE_BYTES];
     size_t used = 0;
     while (used < sizeof(line) && !stream_read(&instance->fd, line + used, 1) && line[used] != '\n') used++;
@@ -252,7 +262,7 @@ static void check_handed(void) {
     CHECK_EQ(instance.stopped, 1);
     CHECK(kernel_control_is_stop("stop") && !kernel_control_is_stop("stop now") && !kernel_control_is_stop("snapshot"));
     // The second half has no stop: handed one all the same, it says so rather than end anything.
-    ControlHost host = {take, resume, NULL, NULL, &instance, NULL};
+    ControlHost host = {take, resume, NULL, NULL, &instance, NULL, NULL};
     int pair[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) abort();
     ControlStream served = {stream_read, stream_write, &pair[0]};
@@ -380,7 +390,7 @@ static int run_exec(void *host, const ControlStream *stream, char *message, size
 static void *serve_exec(void *argument) {
     Execer *execer = argument;
     ControlStream stream = {stream_read, stream_write, &execer->fd};
-    ControlHost host = {take, resume, stop, NULL, execer, run_exec};
+    ControlHost host = {take, resume, stop, NULL, execer, run_exec, NULL};
     kernel_control_serve(&stream, &host);
     close(execer->fd);
     return NULL;
@@ -426,7 +436,7 @@ static void check_exec(void) {
     int pair[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) abort();
     Instance plain = {0};
-    ControlHost host = {take, resume, stop, NULL, &plain, NULL};
+    ControlHost host = {take, resume, stop, NULL, &plain, NULL, NULL};
     ControlStream served = {stream_read, stream_write, &pair[0]};
     kernel_control_serve_command(&served, "exec", &host);
     ControlStream client = {stream_read, stream_write, &pair[1]};

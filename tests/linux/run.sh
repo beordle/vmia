@@ -862,6 +862,24 @@ cache_run shadow-cache-cut "$out/libcache.so"
 expect_line shadow-cache-cut stdout 'value 2'
 [ "$sharing" = 0 ] ||
     share_check shadow-cache-cut "a file cut short is not taken" '[ "$(cache_taken shadow-cache-cut)" = -1 ]'
+# An instance that `vmia stop` ends keeps its translations as one whose first process exits does
+# (the first process keeps them, then ends as SIGKILL ends it): the next run of the program takes
+# them. The shell says it is up once it ran, then waits in sleep, which it is not (pid 1 stays the
+# shell, whose program names the file).
+rm -rf "$cache_home"
+expect shadow-cache-stop 137 env VMIA_HOME="$cache_home" sh -c '
+    up=$1 vmia=$2; shift 2
+    rm -f "$up"
+    "$@" & run=$!
+    i=0; while [ ! -s "$up" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i + 1)); done
+    "$vmia" stop cache-stop
+    wait $run' - "$out/shadow-cache-stop.up" "$vmia" $cached --name cache-stop --root / /bin/sh -c \
+    "echo up >$out/shadow-cache-stop.up; /bin/sleep 1000; true"
+expect shadow-cache-stopped 0 env VMIA_HOME="$cache_home" $cached --debug shadow-trace --root / /bin/sh -c \
+    "echo up >$out/shadow-cache-stopped.up; true"
+[ "$sharing" = 0 ] ||
+    share_check shadow-cache-stopped "the run after a stop took its translations" \
+        '[ "$(cache_taken shadow-cache-stopped)" -ge 100 ]'
 # Instances at once keep theirs each: the file is one of them, whole. Which of the three find a file
 # depends on how they interleave (one that starts after another has kept its own takes that one,
 # design section 4.2), so each writes its own log; none of them may find a file that is not whole,
