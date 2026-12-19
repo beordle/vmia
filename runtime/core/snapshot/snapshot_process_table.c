@@ -31,7 +31,8 @@ static void put_record(SnapshotWriter *out, uint32_t version, const KernelPidRec
     snapshot_put_u8(out, record->state);
     snapshot_put_u8(out, record->kind);
     snapshot_put_u8(out, record->exit_signal);
-    snapshot_put_u8(out, record->flags & (uint8_t)~KERNEL_PID_HOST_GONE);
+    // A change of RLIMIT_NOFILE not yet taken is taken by the restore (snapshot.c, finish_nofile).
+    snapshot_put_u8(out, record->flags & (uint8_t)~(KERNEL_PID_HOST_GONE | KERNEL_PID_NOFILE_CHANGED));
     snapshot_put_u32(out, (uint32_t)record->status);
     snapshot_put_u64(out, record->user_ns);
     snapshot_put_u64(out, record->system_ns);

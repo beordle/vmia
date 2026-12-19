@@ -1824,6 +1824,19 @@ int kernel_ptable_process_nofile(KernelProcessTable *table, int32_t pid, uint64_
     return process ? 0 : -LINUX_ESRCH;
 }
 
+int kernel_ptable_take_nofile_change(KernelProcessTable *table, int32_t pid, uint64_t out[2]) {
+    kernel_ptable_nofile(table, out);
+    lock(table);
+    KernelPidRecord *process = live_process(table->records, pid);
+    int changed = process && (process->flags & KERNEL_PID_NOFILE_CHANGED);
+    if (changed) {
+        process->flags &= (uint8_t)~KERNEL_PID_NOFILE_CHANGED;
+        if (process->rlimits_set & (1u << 7)) memcpy(out, process->rlimits[7], 2 * sizeof(uint64_t));
+    }
+    unlock(table);
+    return changed;
+}
+
 int32_t kernel_ptable_thread_group(KernelProcessTable *table, int32_t tid) {
     lock(table);
     const KernelPidRecord *thread = find(table->records, tid);
@@ -1878,6 +1891,8 @@ int kernel_ptable_rlimit(KernelProcessTable *table, int32_t caller_pid, const Ke
                 process->rlimits[resource][0] = limit[0];
                 process->rlimits[resource][1] = limit[1];
                 process->rlimits_set |= (1u << resource);
+                // Another process's descriptors take it at its next call (kernel_observe_refresh).
+                if (resource == RLIMIT_NOFILE_ && pid != caller_pid) process->flags |= KERNEL_PID_NOFILE_CHANGED;
             }
         }
         if (!result && old) memcpy(old, cur, sizeof(cur));

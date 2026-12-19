@@ -1461,6 +1461,18 @@ static void check_priority_and_rlimit(void) {
     CHECK_EQ(old[1], 512u);
     // Different unprivileged user cannot access child's rlimits -> EPERM.
     CHECK_EQ(kernel_ptable_rlimit(&table, 1, &other, child, 7, NULL, old, 8 << 20, 1024, 1024), -LINUX_EPERM);
+    // Its own change leaves no mark; another process's marks the target once
+    // (kernel_ptable_take_nofile_change), for its threads' next call.
+    uint64_t taken[2] = {0, 0};
+    CHECK_EQ(kernel_ptable_take_nofile_change(&table, 1, taken), 0);
+    uint64_t lower[2] = {100, 512};
+    CHECK_EQ(kernel_ptable_rlimit(&table, 1, &user, child, 7, lower, NULL, 8 << 20, 1024, 1024), 0);
+    CHECK_EQ(kernel_ptable_take_nofile_change(&table, child, taken), 1);
+    CHECK_EQ(taken[0], 100u);
+    CHECK_EQ(taken[1], 512u);
+    CHECK_EQ(kernel_ptable_take_nofile_change(&table, child, taken), 0);
+    CHECK_EQ(kernel_ptable_rlimit(&table, child, &user, 0, 7, low, NULL, 8 << 20, 1024, 1024), 0);
+    CHECK_EQ(kernel_ptable_take_nofile_change(&table, child, taken), 0);
     // prlimit names a process by any of its threads (Linux's find_task_by_vpid).
     int32_t thread = kernel_ptable_add_thread(&table, child, 0);
     CHECK(thread > child);

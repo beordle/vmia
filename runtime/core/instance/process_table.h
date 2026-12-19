@@ -137,6 +137,9 @@ enum {
     // returns it until the notice is out, as Linux's parent has the signal pending by the time its
     // wait sees the zombie.
     KERNEL_PID_NOTICE_PENDING = 64,
+    // Another process changed its RLIMIT_NOFILE (prlimit): the first of its threads to make a call
+    // sets its descriptors' soft limit from the record (kernel_ptable_take_nofile_change).
+    KERNEL_PID_NOFILE_CHANGED = 128,
 };
 
 // What a new record's thread has to do at its first system call, and what kernel_ptable_observe adds:
@@ -857,6 +860,10 @@ void kernel_ptable_nofile(const KernelProcessTable *table, uint64_t out[2]);
 // is: a descriptor table keeps a copy of the soft one (kernel_process_sync_nofile). 0 or -ESRCH,
 // with the instance's in `out`.
 int kernel_ptable_process_nofile(KernelProcessTable *table, int32_t pid, uint64_t out[2]);
+// Whether another process changed process `pid`'s RLIMIT_NOFILE since it last asked (prlimit sets
+// KERNEL_PID_NOFILE_CHANGED): 1, the mark cleared and the limit (as kernel_ptable_process_nofile
+// gives it) in `out`; else 0.
+int kernel_ptable_take_nofile_change(KernelProcessTable *table, int32_t pid, uint64_t out[2]);
 // The process thread `tid` belongs to (Linux's find_task_by_vpid, then its thread group): `tid`
 // itself for a process, its group's pid for another thread. -ESRCH when there is no such thread,
 // or its process ended.
