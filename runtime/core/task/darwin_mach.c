@@ -5160,6 +5160,31 @@ int darwin_mach_rpc(KernelTask *task, const DarwinHost *darwin, const uint64_t a
         return darwin_exception_ports_reply(memory, args[0], local, id, capacity);
     if ((destination == DARWIN_THREAD_SELF ||
          (server && server->kind == DARWIN_PORT_THREAD && server->send_refs)) &&
+        (id == 3605 || id == 3606)) { // thread_suspend (3605) / thread_resume (3606)
+        if (capacity < sizeof(DarwinMachStatusReply)) return DARWIN_KERN_INVALID_ARGUMENT;
+        uint32_t self_port = task->darwin.self_port ? task->darwin.self_port : DARWIN_THREAD_SELF;
+        int self_suspend = (id == 3605) && (destination == self_port || destination == DARWIN_THREAD_SELF);
+        if (self_suspend && darwin->unlock_before_wait && darwin->lock_after_wait) {
+            KernelThreadBlocker *blocker = darwin_task_blocker(task);
+            if (blocker) {
+                while (!__atomic_load_n(&task->exiting, __ATOMIC_ACQUIRE) &&
+                       !atomic_load_explicit(&task->process->freezing, memory_order_acquire)) {
+                    kernel_blocker_reset(blocker);
+                    kernel_darwin_wait_unlock(kernel_current, darwin);
+                    (void)kernel_blocker_wait_control(blocker, -1);
+                    darwin_mach_relock(kernel_current, darwin, 0, 0);
+                }
+            }
+        }
+        const DarwinMachStatusReply reply = {
+            .header = {.bits = 18u << 8, .size = offsetof(DarwinMachStatusReply, trailer_type),
+                       .local_port = local, .id = (int32_t)(id + 100)},
+            .ndr = {[4] = 1}, .trailer_size = 8,
+        };
+        return guest_copy_out(memory, args[0], &reply, sizeof(reply)) ? DARWIN_KERN_INVALID_ADDRESS : 0;
+    }
+    if ((destination == DARWIN_THREAD_SELF ||
+         (server && server->kind == DARWIN_PORT_THREAD && server->send_refs)) &&
         id == 3613) { // thread_set_exception_ports
         if (capacity < sizeof(DarwinMachStatusReply)) return DARWIN_KERN_INVALID_ARGUMENT;
         const DarwinMachStatusReply reply = {

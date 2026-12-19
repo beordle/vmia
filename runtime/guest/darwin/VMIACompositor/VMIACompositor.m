@@ -20,6 +20,7 @@
 #import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
+#import <objc/message.h>
 #import <objc/runtime.h>
 
 #include <math.h>
@@ -68,6 +69,7 @@ static IMP g_orig_miniaturize = NULL;
 static IMP g_orig_nextEvent = NULL;
 static IMP g_orig_sendEvent = NULL;
 static IMP g_orig_mouseLocation = NULL;
+static IMP g_orig_displayTimingForScreen = NULL;
 
 static void vmia_compositor_tick(void);
 
@@ -440,6 +442,18 @@ static NSUInteger vmia_pressedMouseButtons(id self, SEL _cmd) {
     return g_pressed_buttons;
 }
 
+static id vmia_displayTimingForScreen(id self, SEL _cmd, NSInteger screenNumber, uint64_t interval) {
+    id r = g_orig_displayTimingForScreen
+               ? ((id (*)(id, SEL, NSInteger, uint64_t))g_orig_displayTimingForScreen)(self, _cmd, screenNumber, interval)
+               : nil;
+    if (r) return r;
+    SEL genSel = NSSelectorFromString(@"genericDisplayTiming");
+    if ([self respondsToSelector:genSel]) {
+        return ((id (*)(id, SEL))objc_msgSend)(self, genSel);
+    }
+    return nil;
+}
+
 static NSInteger vmia_windowNumberAtPoint(id self, SEL _cmd, NSPoint point, NSInteger belowWin) {
     (void)self; (void)_cmd;
     if (!NSApp) return 0;
@@ -626,6 +640,9 @@ static void vmia_compositor_start(void) {
         method_setImplementation(m, (IMP)vmia_pressedMouseButtons);
     if ((m = class_getClassMethod([NSWindow class], @selector(windowNumberAtPoint:belowWindowWithWindowNumber:))))
         method_setImplementation(m, (IMP)vmia_windowNumberAtPoint);
+    Class dtCls = NSClassFromString(@"NSDisplayTiming");
+    if (dtCls && (m = class_getClassMethod(dtCls, NSSelectorFromString(@"displayTimingForScreenNumber:targetUpdateInterval:"))))
+        g_orig_displayTimingForScreen = method_setImplementation(m, (IMP)vmia_displayTimingForScreen);
 
     [[NSNotificationCenter defaultCenter]
         addObserverForName:NSApplicationDidFinishLaunchingNotification

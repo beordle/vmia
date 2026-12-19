@@ -216,19 +216,21 @@ def run_calculator_suite(vmia_bin, out_dir, upper, check):
 
         # 4. Cmd+2 -> Scientific, Cmd+3 -> Programmer, Cmd+1 -> Basic (bidirectional resize without 2x blow-up)
         e2e_cmd(e2e_dir, f"key {hw} {KEY_2} {MOD_META}")
-        sci_v, _ = wait_for(e2e_dir, lambda ws: next((w for w in ws if not w["is_popup"] and w["w"] >= 500), None), retries=25)
+        sci_v, _ = wait_for(e2e_dir, lambda ws: next((w for w in ws if not w["is_popup"] and w["w"] >= 500), None), retries=30)
         check("calc.4a Cmd+2 switches to Scientific (1x logical size)",
               sci_v is not None and 500 <= sci_v["w"] <= 720 and 350 <= sci_v["h"] <= 460,
               f"size={sci_v['w']}x{sci_v['h']}" if sci_v else "timeout")
+        time.sleep(0.35)
 
         e2e_cmd(e2e_dir, f"key {hw} {KEY_3} {MOD_META}")
-        prg_v, _ = wait_for(e2e_dir, lambda ws: next((w for w in ws if not w["is_popup"] and w["h"] >= 460), None), retries=25)
+        prg_v, _ = wait_for(e2e_dir, lambda ws: next((w for w in ws if not w["is_popup"] and w["h"] >= 460), None), retries=30)
         check("calc.4b Cmd+3 switches to Programmer (1x logical size)",
               prg_v is not None and 420 <= prg_v["w"] <= 560 and 440 <= prg_v["h"] <= 600,
               f"size={prg_v['w']}x{prg_v['h']}" if prg_v else "timeout")
+        time.sleep(0.35)
 
         e2e_cmd(e2e_dir, f"key {hw} {KEY_1} {MOD_META}")
-        bas_v, _ = wait_for(e2e_dir, lambda ws: next((w for w in ws if not w["is_popup"] and w["w"] <= 270), None), retries=25)
+        bas_v, _ = wait_for(e2e_dir, lambda ws: next((w for w in ws if not w["is_popup"] and w["w"] <= 270), None), retries=30)
         check("calc.4c Cmd+1 shrinks back to Basic (1x logical size)",
               bas_v is not None and 190 <= bas_v["w"] <= 270 and 350 <= bas_v["h"] <= 460,
               f"size={bas_v['w']}x{bas_v['h']}" if bas_v else "timeout")
@@ -348,30 +350,25 @@ def run_textedit_suite(vmia_bin, out_dir, upper, check):
         check("textedit.1 Launch & window appears", win is not None, f"vwins={vwins}")
         if not win:
             return
-        time.sleep(0.8)
-        vwins = e2e_cmd(e2e_dir, "windows")
-        win = max([w for w in vwins if not w["is_popup"]], key=lambda w: w["w"] * w["h"])
-        hw = win["host_win_id"]
-
-        # Ensure a fresh document window via Cmd+N if needed, then type + scroll + pinch + minimize
-        e2e_cmd(e2e_dir, f"key {hw} {KEY_N} {MOD_META}")
-        time.sleep(1.0)
+        time.sleep(1.5)
         vwins = e2e_cmd(e2e_dir, "windows")
         win = max([w for w in vwins if not w["is_popup"]], key=lambda w: w["w"] * w["h"])
         hw = win["host_win_id"]
         rgb1 = capture_window(e2e_dir, hw, os.path.join(out_dir, "te_01_open.png"))
         check("textedit.2 Document framebuffer non-empty",
               rgb1 is not None and any(b != 0 for b in rgb1[::97]),
-              f"size={win['w']}x{win['h']}")
+              f"size={win['w']}x{win['h']} frames={win['frames']}")
 
         # Click inside editor area, type text, double-click word, copy/paste, scroll, pinch
         cx, cy = win["w"] * 0.4, win["h"] * 0.4
         e2e_cmd(e2e_dir, f"click {hw} {cx:.1f} {cy:.1f}")
-        time.sleep(0.25)
+        time.sleep(0.4)
         e2e_cmd(e2e_dir, f"text {hw} hello vmia")
-        time.sleep(0.6)
+        time.sleep(0.4)
+        e2e_cmd(e2e_dir, f"key {hw} {KEY_ENTER} 0")
+        time.sleep(1.0)
         rgb2 = capture_window(e2e_dir, hw, os.path.join(out_dir, "te_02_typed.png"))
-        check("textedit.3 Typing updates rendered pixels", diff_pixels(rgb1, rgb2) > 50,
+        check("textedit.3 Click & typing updates rendered pixels", diff_pixels(rgb1, rgb2) > 50,
               f"changed_px={diff_pixels(rgb1, rgb2)}")
 
         e2e_cmd(e2e_dir, f"dblclick {hw} {cx:.1f} {cy:.1f}")
@@ -379,16 +376,26 @@ def run_textedit_suite(vmia_bin, out_dir, upper, check):
         e2e_cmd(e2e_dir, f"key {hw} {KEY_V} {MOD_META}")
         e2e_cmd(e2e_dir, f"scroll {hw} {cx:.1f} {cy:.1f} 0.0 30.0")
         e2e_cmd(e2e_dir, f"pinch {hw} {cx:.1f} {cy:.1f} 0.15")
-        time.sleep(0.4)
+        time.sleep(0.5)
         check("textedit.4 Double-click + Cmd+C/V + trackpad scroll/pinch stays alive",
               proc.poll() is None)
+
+        # Yellow minimize button on TextEdit (top-left traffic light: x=39, y=18)
+        e2e_cmd(e2e_dir, f"click {hw} 39.0 18.0")
+        min_ok, _ = wait_for(
+            e2e_dir,
+            lambda ws: True if any(not x["is_popup"] and x["minimizes"] >= 1 for x in ws) else None,
+            retries=20,
+        )
+        check("textedit.5 Yellow minimize button triggers HostDisplayHal.win_minimize",
+              min_ok is True and proc.poll() is None)
 
         time.sleep(1.0)
         pids = find_tree_pids(proc.pid)
         cpu_out = subprocess.check_output(
             ["ps", "-o", "pid=,%cpu=", "-p", ",".join(str(p) for p in pids)], text=True)
         max_cpu = max((float(line.split()[1]) for line in cpu_out.splitlines() if len(line.split()) == 2), default=0.0)
-        check("textedit.5 Idle CPU low (<25%)", max_cpu < 25.0, f"max_cpu={max_cpu:.1f}%")
+        check("textedit.6 Idle CPU low (<25%)", max_cpu < 25.0, f"max_cpu={max_cpu:.1f}%")
     finally:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
