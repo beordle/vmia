@@ -152,13 +152,23 @@ vmia run [选项] --root $VMIA_HOME/images/default/rootfs:ro --upper $VMIA_HOME/
 | `ELFRUN_SHADOW_STATS`、`_TRACE`、`_SHARE`、`_BANKS`、`_CHECKED`、`_FAULTS`、`_PERFMAP`，`ELFRUN_SYSCALL_STATS`、`ELFRUN_SECCOMP_TRACE`、`ELFRUN_COMPAT_TRACE`、`ELFRUN_CODE_WRITE_WATCH`、`ELFRUN_TRANSLATION_CACHE_LIMIT`、`ELFRUN_TEST_HOOKS`、`ELFRUN_UNSAFE_NO_SECCOMP` | `--debug shadow-stats`、`--debug translation-cache-limit=N` 等 |
 
 **调试开关的所有权。** 今天每个开关由用它的那个文件自己 `getenv`，没有一处能列出全部。改为：`RunSpec` 带一张 `KEY=VALUE` 的表，读开关的代码向一个注册表声明自己的键、类型和一行说明（`core/util/` 里一个小接口，引擎和宿主的开关在各自的层里注册）。`vmia run --debug help` 打印这张表。未知的键、缺了值或不要值却给了值，是 vmia 看不懂的命令行：说出是哪个开关，以 2 结束（`cli/main.c`、`vmia.wasm` 的 `cli/embed.c`；起初是 125，与宿主不接受一个设置时混在一起，检查 L 的 `debug-unknown`、`debug-missing-value` 和检查 V 的同名两项）。值写错了也是：开关表里每一项的值的写法（`DebugOptionInfo.value`）就是它的格式，`debug_options_set` 在解析时按它查，
-各宿主同一份（`core/util/debug_options.h`）：`PORT` 是 1 到 65535 的十进制数，`N`、`MIB` 是十进制数，`BYTES` 是 C 写法的数
-（十进制、`0x` 十六进制或 `0` 开头的八进制），`a|b|c` 是其中一个词；都不带符号、空格和后缀。同一个键在两张表里时
-（macOS 的 `engine`）两种写法都收。别的写法（`FILE`、`COUNT[:BYTES]`、`VALUE` 等）由读它的层检查：范围（`jit-budget`
-只收 0 到 4096，39-aot.md 10.14）也是，它们不对时同样以 2 结束。起初只有未知的键和缺值、多值是 2：`gdb=abc`、
-`gdb=99999999` 要到 shadow 引擎起来时才被拒，以 125 结束；`translation-cache-limit=abc`、`aot=bogus` 不报错，
-当作默认值。检查 E（`tests/cli/test_command.c` 的 `typed` 表，逐项收或拒）、L（`debug-not-a-port`、
-`debug-port-too-large`、`debug-not-bytes`）、V（`debug-not-one-of`：`aot=bogus`）。`check_layout.sh` 的第 7 条规则：`runtime/` 里每一处读环境变量（`getenv`、`secure_getenv`、`_wgetenv`、`GetEnvironmentVariable`）都要在 `tools/environment_known.txt` 里有一行，那里也不能有没有对应调用的行。表里有两类：宿主的事实（`VMIA_HOME`、`HOME`、`TMPDIR`、`LOCALAPPDATA`、代理和证书的变量），可以加，要写理由；macOS 的启动器、显示和 worker 在第 4 步之前读的设置，只删不加。第 4 步的前一半做完后，第二类只剩 `display/` 的四行（`--gui` 到来时删）；今天 `display/` 只剩 `VMIA_SCALE`（等 `--gui=scale=N`），另有 Darwin personality 的一组（见第 8 节）。客户代码（`guest/darwin/`，模拟 iOS 程序加载的库）读的是 guest 自己的环境，不是 vmia 的设置，也列在表里，单独一节。
+各宿主同一份（`core/util/debug_options.h`）。格式是一个或几个以 `|` 分开的选项，每个选项是一串：小写的词、数字、`-`
+和 `:` 照写；`[...]` 是里面的或者什么都没有（`[N]`：可以不给值，`aot-jit`；`linear[:GIB]`）；大写的名字是一个值，到下一个
+`:` 或结尾：`PORT` 是 1 到 65535 的十进制数，`BYTES` 是 C 写法的数（十进制、`0x` 十六进制或 `0` 开头的八进制），
+`FILE`、`PATH`、`DIR` 是任意文本（值余下的全部），别的名字（`N`、`MIB`、`COUNT`、`GIB`、`SHIFT`……）是十进制数；
+数都不带符号、空格和后缀，超过 64 位的拒。同一个键在两张表里时（macOS 的 `engine`：`jit|threaded|threaded-only`
+和 `auto|shadow|hv`）两种写法都收。表里所有的开关都是这样查的，没有留给读者查格式的。
+
+格式说不出的，是读它的层查的范围和组合，不对时各层的结果不同，照实列出：`jit-budget`（`vmia.wasm`，0 到 4096，
+39-aot.md 10.14）以 2 结束；`window` 的范围（`linear:GIB` 是 4 的倍数、`SHIFT` 是 21 到 40、至多 65536 GiB，
+`window_setting_parse`）和 `shadow-banks` 的范围（`COUNT` 2 到 256，`BYTES` 16528 到 64 MiB，shadow 引擎创建时）
+以 125 结束，和 worker 不接受的别的设置（`-p`、`--user`）一样，是起 worker 之后才知道的；macOS 的 `hv-vcpus`
+超出 1 到 16 时被忽略，用默认值（只编过，没跑）。起初只有未知的键和缺值、多值是 2：`gdb=abc`、`gdb=99999999`
+要到 shadow 引擎起来时才被拒，以 125 结束；`translation-cache-limit=abc`、`aot=bogus` 不报错，当作默认值；
+`window=bogus` 以 125 结束，`shadow-banks=abc` 被忽略；`aot-jit` 不给值反而被拒。检查 E（`tests/cli/test_command.c`
+的 `typed` 表，逐项收或拒，含方括号、几个选项和文本）、L（`debug-not-a-port`、`debug-port-too-large`、
+`debug-not-bytes`、`debug-window-not-its-format`、`debug-banks-not-its-format`、`debug-banks-out-of-range`）、
+V（`debug-not-one-of`：`aot=bogus`）。`check_layout.sh` 的第 7 条规则：`runtime/` 里每一处读环境变量（`getenv`、`secure_getenv`、`_wgetenv`、`GetEnvironmentVariable`）都要在 `tools/environment_known.txt` 里有一行，那里也不能有没有对应调用的行。表里有两类：宿主的事实（`VMIA_HOME`、`HOME`、`TMPDIR`、`LOCALAPPDATA`、代理和证书的变量），可以加，要写理由；macOS 的启动器、显示和 worker 在第 4 步之前读的设置，只删不加。第 4 步的前一半做完后，第二类只剩 `display/` 的四行（`--gui` 到来时删）；今天 `display/` 只剩 `VMIA_SCALE`（等 `--gui=scale=N`），另有 Darwin personality 的一组（见第 8 节）。客户代码（`guest/darwin/`，模拟 iOS 程序加载的库）读的是 guest 自己的环境，不是 vmia 的设置，也列在表里，单独一节。
 
 `RunSpec` 怎样到达 worker：Linux 上 launcher、broker 和第一个 worker 是同一个进程 fork 出来的，直接在内存里；另两个宿主的 worker 是另一个宿主进程，交给它的是同一种记录，**启动记录**（`core/instance/worker_start.h` 的 `WorkerStart`：`argv`、`env`、`--debug`、`-p`、`-w`、`--user`、`--trace`、`--cpu`、`--insn-policy`、`--egress`、`--dns`、`--remap`、`--allow-setuid`、是否恢复、是否报告已运行），编码和解码只在 core 里有一份（`worker_start_encode`、`worker_start_decode`，实例共有的设置由 `worker_start_of_instance` 从 `RunSpec` 取）。宿主只管送字节：macOS 写成文件作为 worker 的描述符 7，Windows 放在只读 section 里句柄和挂载路径之后（`host/win32/worker_options.c`；`WindowsWorkerOptions` 只剩宿主的东西：句柄、挂载、broker 的管道名、沙箱、快照序号）。fork 和 `execve` 出来的进程从实例继承，不重新解析。
 

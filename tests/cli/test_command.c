@@ -700,7 +700,11 @@ static void test_compile_and_others(void) {
 
 static const DebugOptionInfo engine_options[] = {
     {"shadow-stats", NULL, "print the engine's counters when the process ends"},
-    {"shadow-banks", "COUNT", "how many banks of translated code a thread may hold"}, // not checked here
+    {"shadow-banks", "FILE", "any text"}, // for debug_option_decimal's cases below
+    {"banks", "COUNT[:BYTES]", "banks of translated code, of BYTES each"},
+    {"window", "linear[:GIB]|chunked[:ARENA_GIB[:SHIFT]]", "a guest window"},
+    {"jit", "[N]", "a threshold, or the default"},
+    {"out", "PATH", "where to write"},
     {"gdb", "PORT", "serve a debugger"},
     {"vcpus", "N", "processors"},
     {"limit", "BYTES", "bytes of translated code"},
@@ -782,7 +786,17 @@ static void test_debug_options(void) {
         {"aot=off", "ok"}, {"aot=stats", "ok"}, {"aot=bogus", NULL}, {"aot=of", NULL}, {"aot=offf", NULL},
         {"aot=off|stats", NULL}, {"aot=OFF", NULL},
         {"engine=jit", "ok"}, {"engine=threaded-only", "ok"}, {"engine=hv", "ok"}, {"engine=threaded", NULL},
-        {"shadow-banks=4:65536", "ok"},
+        // Formats with brackets, several alternatives, a text, a value that may be left out.
+        {"banks=4", "ok"}, {"banks=4:65536", "ok"}, {"banks=4:0x10000", "ok"}, {"banks=abc", NULL},
+        {"banks=0x4", NULL}, {"banks=4:", NULL}, {"banks=:65536", NULL}, {"banks=4:65536:1", NULL},
+        {"banks=4:6553x", NULL}, {"banks=4;65536", NULL},
+        {"window=linear", "ok"}, {"window=linear:64", "ok"}, {"window=chunked", "ok"}, {"window=chunked:64", "ok"},
+        {"window=chunked:64:30", "ok"}, {"window=bogus", NULL}, {"window=linear:abc", NULL},
+        {"window=linear:64:30", NULL}, {"window=linear:", NULL}, {"window=linearx", NULL}, {"window=chunk", NULL},
+        {"window=chunked:64:", NULL}, {"window=chunked::30", NULL}, {"window=LINEAR", NULL},
+        {"window=linear|chunked", NULL}, {"window=linear[:GIB]", NULL},
+        {"jit", "ok"}, {"jit=32", "ok"}, {"jit=", NULL}, {"jit=x", NULL},
+        {"out=/tmp/a:b c", "ok"}, {"out", NULL}, {"out=", NULL},
     };
     for (size_t i = 0; i < sizeof typed / sizeof typed[0]; ++i) {
         const char *refused = debug_options_set(&typed[i][0], 1, tables);

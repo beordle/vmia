@@ -24,30 +24,95 @@ static int number(const char *text, int any_base, unsigned long long min, unsign
     return n >= min;
 }
 
-// Whether `value` is a word of `alternatives`, "a|b|c". -1 when `alternatives` is not such a list
-// of lower-case words (letters, digits, '-').
-static int one_of(const char *alternatives, const char *value) {
-    for (const char *c = alternatives; *c; ++c)
-        if (!((*c >= 'a' && *c <= 'z') || (*c >= '0' && *c <= '9') || *c == '-' || *c == '|')) return -1;
-    size_t length = strlen(value);
-    for (const char *word = alternatives;;) {
-        const char *bar = strchr(word, '|');
-        size_t size = bar ? (size_t)(bar - word) : strlen(word);
-        if (size == length && !memcmp(word, value, length)) return 1;
-        if (!bar) return 0;
-        word = bar + 1;
+// A name of a value (debug_options.h) is upper-case letters, digits and '_'.
+static int name_char(char c) { return (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'; }
+
+// Whether `value` is all of `pattern`, one sequence without '[', ']' or '|': each of its other
+// characters as written, each NAME a value of that NAME, a number up to the next ':' or the
+// end, a text (FILE, PATH, DIR) the rest.
+static int sequence(const char *pattern, const char *value) {
+    while (*pattern) {
+        if (!(*pattern >= 'A' && *pattern <= 'Z')) {
+            if (*pattern++ != *value++) return 0;
+            continue;
+        }
+        const char *name = pattern;
+        while (name_char(*pattern)) ++pattern;
+        size_t length = (size_t)(pattern - name);
+        if ((length == 4 && !memcmp(name, "FILE", 4)) || (length == 4 && !memcmp(name, "PATH", 4)) ||
+            (length == 3 && !memcmp(name, "DIR", 3)))
+            return !*pattern && *value; // a text is the last of its value
+        const char *colon = strchr(value, ':');
+        size_t size = colon ? (size_t)(colon - value) : strlen(value);
+        char digits[32];
+        if (!size || size >= sizeof(digits)) return 0; // longer than any number of 64 bits
+        memcpy(digits, value, size);
+        digits[size] = 0;
+        int taken = length == 4 && !memcmp(name, "PORT", 4)    ? number(digits, 0, 1, 65535)
+                    : length == 5 && !memcmp(name, "BYTES", 5) ? number(digits, 1, 0, ~0ull)
+                                                               : number(digits, 0, 0, ~0ull);
+        if (!taken) return 0;
+        value += size;
+    }
+    return !*value;
+}
+
+// The ']' that closes the '[' at `open`, or NULL.
+static const char *closing(const char *open) {
+    int depth = 0;
+    for (const char *c = open; *c; ++c)
+        if (*c == '[') ++depth;
+        else if (*c == ']' && !--depth) return c;
+    return NULL;
+}
+
+enum { PATTERN_MAX = 128 }; // longer than any descriptor of a table
+
+// Whether `value` is one of the sequences that `done` (the first `used` bytes, without brackets)
+// followed by `rest` (one alternative, which may have brackets) stands for: a bracket's contents
+// there or not.
+static int expands(char *done, size_t used, const char *rest, const char *value) {
+    const char *open = strchr(rest, '[');
+    size_t plain = open ? (size_t)(open - rest) : strlen(rest);
+    if (used + plain >= PATTERN_MAX) return 0;
+    memcpy(done + used, rest, plain);
+    used += plain;
+    if (!open) {
+        done[used] = 0;
+        return sequence(done, value);
+    }
+    const char *close = closing(open);
+    if (!close) return 0;
+    char with[PATTERN_MAX]; // the contents, then what follows the bracket
+    size_t inside = (size_t)(close - open - 1), after = strlen(close + 1);
+    if (inside + after >= sizeof(with)) return 0;
+    memcpy(with, open + 1, inside);
+    memcpy(with + inside, close + 1, after + 1);
+    return expands(done, used, with, value) || expands(done, used, close + 1, value);
+}
+
+// Whether `value` is what `descriptor` describes (debug_options.h): one of its alternatives.
+static int describes(const char *descriptor, const char *value) {
+    for (const char *alternative = descriptor;;) {
+        const char *bar = alternative;
+        for (int depth = 0; *bar && (*bar != '|' || depth); ++bar) depth += *bar == '[' ? 1 : *bar == ']' ? -1 : 0;
+        size_t size = (size_t)(bar - alternative);
+        char one[PATTERN_MAX], done[PATTERN_MAX];
+        if (size < sizeof(one)) {
+            memcpy(one, alternative, size);
+            one[size] = 0;
+            if (expands(done, 0, one, value)) return 1;
+        }
+        if (!*bar) return 0;
+        alternative = bar + 1;
     }
 }
 
 // Whether `info` takes `value` (NULL: none), as its `value` says (debug_options.h).
 static int takes(const DebugOptionInfo *info, const char *value) {
-    if (!info->value != !value) return 0;
-    if (!value) return 1;
-    if (!*value) return 0;
-    if (!strcmp(info->value, "PORT")) return number(value, 0, 1, 65535);
-    if (!strcmp(info->value, "N") || !strcmp(info->value, "MIB")) return number(value, 0, 0, ~0ull);
-    if (!strcmp(info->value, "BYTES")) return number(value, 1, 0, ~0ull);
-    return one_of(info->value, value) != 0;
+    if (!info->value) return !value;
+    if (!value) return describes(info->value, ""); // "[N]": the value may be left out
+    return *value && describes(info->value, value);
 }
 
 // Whether a table has the key that is the first `length` bytes of `key`, with an entry that takes

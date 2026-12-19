@@ -645,6 +645,27 @@ X86ShadowSpace *x86_shadow_init_why(const X86ShadowHost *host, const char **why)
         xsave_mask &= 7;
         if (with.policy.actions[X86_INSN_XGETBV] == X86_INSN_RUN) with.policy.actions[X86_INSN_XGETBV] = X86_INSN_EMULATE;
     }
+    // --debug shadow-banks=COUNT[:BYTES], for tests: at most COUNT banks of the engine's own (the
+    // shared banks are the instance's, and not counted; at least 2), each with at
+    // most BYTES of code, so that a test runs out of code space soon. Its format is checked as it
+    // is set (core/util/debug_options.h); its range here, before the engine's records are taken.
+    size_t bank_limit = X86_MAX_BANKS, bank_code_limit = X86_BANK_BYTES;
+    const char *limit = debug_option("shadow-banks");
+    if (limit) {
+        char *end;
+        unsigned long long count = strtoull(limit, &end, 10);
+        unsigned long long bytes = *end == ':' ? strtoull(end + 1, NULL, 0) : bank_code_limit;
+        if (count < 2 || count > X86_MAX_BANKS || bytes < X86_BANK_HEADER_BYTES + X86_MAX_BLOCK_BYTES ||
+            bytes > X86_BANK_BYTES) {
+            _Static_assert(X86_MAX_BANKS == 256 && X86_BANK_HEADER_BYTES + X86_MAX_BLOCK_BYTES == 16528 &&
+                               X86_BANK_BYTES == 64u << 20,
+                           "the numbers the message says");
+            *why = "--debug shadow-banks: COUNT is from 2 to 256, and BYTES from 16528 to 64 MiB";
+            return NULL;
+        }
+        bank_limit = (size_t)count;
+        bank_code_limit = (size_t)bytes;
+    }
     // The engine's records are zero as the host hands them out: what is not set here stays so,
     // untouched until used.
     X86ShadowSpace *engine = with.allocate_tables(sizeof(X86ShadowSpace));
@@ -657,21 +678,9 @@ X86ShadowSpace *x86_shadow_init_why(const X86ShadowHost *host, const char **why)
                                          : !(host_xsave && cpu->xsave_emulated) &&
                                                (cpu->model.words[GUEST_CPU_X86_XSAVE] & XSAVEOPT) != 0;
     engine->emulate_xsave = emulate_xsave;
-    engine->bank_limit = X86_MAX_BANKS;
-    engine->bank_code_limit = X86_BANK_BYTES;
+    engine->bank_limit = bank_limit;
+    engine->bank_code_limit = bank_code_limit;
     engine->epoch = 1;
-    // --debug shadow-banks=COUNT[:BYTES], for tests: at most COUNT banks of the engine's own (the
-    // shared banks are the instance's, and not counted; at least 2), each with at
-    // most BYTES of code, so that a test runs out of code space soon.
-    const char *limit = debug_option("shadow-banks");
-    if (limit && *limit) {
-        char *end;
-        unsigned long count = strtoul(limit, &end, 0);
-        if (count >= 2 && count < X86_MAX_BANKS) engine->bank_limit = count;
-        unsigned long bytes = *end == ':' ? strtoul(end + 1, NULL, 0) : 0;
-        if (bytes >= X86_BANK_HEADER_BYTES + X86_MAX_BLOCK_BYTES && bytes < X86_BANK_BYTES)
-            engine->bank_code_limit = bytes;
-    }
     engine->host = with;
     ShadowCodeSpaceConfig spaces = {
         .commit = commit_space,

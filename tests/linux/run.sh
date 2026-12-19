@@ -2271,8 +2271,8 @@ expect_line default-engine stdout 'cpuid-1-ecx 0'
 expect bad-policy 125 $run --insn-policy rdtsc=sometimes --root / "$out/smoke" insn
 expect bad-cpu 125 $run --cpu armv8 --root / "$out/smoke" insn
 # A --debug switch vmia does not know, one without the value it takes, or with a value it does not
-# take (core/util/debug_options.h: a PORT is a number from 1 to 65535), is a command line vmia does
-# not understand: 2, not the instance's failure (refactor/31-cli.md, section 3).
+# take (core/util/debug_options.h: the switch's format; a PORT is a number from 1 to 65535), is a
+# command line vmia does not understand: 2, not the instance's failure (refactor/31-cli.md, section 3).
 expect debug-unknown 2 $run --debug no-such-switch --root / "$out/smoke"
 expect_line debug-unknown stderr 'vmia: --debug no-such-switch: no such switch, or its value is missing, not wanted or not one it takes (--debug help lists them)'
 expect debug-missing-value 2 $run --debug gdb --root / "$out/smoke"
@@ -2280,6 +2280,16 @@ expect debug-not-a-port 2 $run --debug gdb=abc --root / "$out/smoke"
 expect_line debug-not-a-port stderr 'vmia: --debug gdb=abc: no such switch, or its value is missing, not wanted or not one it takes (--debug help lists them)'
 expect debug-port-too-large 2 $run --debug gdb=99999999 --root / "$out/smoke"
 expect debug-not-bytes 2 $run --debug translation-cache-limit=abc --root / "$out/smoke"
+# Formats with brackets and alternatives are checked as the others are (window, shadow-banks); what
+# a format cannot say, a range, is the reader's, after the worker starts: 125, as -p's and --user's.
+expect debug-window-not-its-format 2 $run --debug window=bogus --root / "$out/smoke"
+expect debug-window-number-not-its-format 2 $run --debug window=linear:abc --root / "$out/smoke"
+expect debug-window-out-of-range 125 $run --debug window=linear:3 --root / "$out/smoke"
+expect_line debug-window-out-of-range stderr 'vmia: --debug window: expected linear, linear:GIB (a multiple of 4), chunked, chunked:ARENA_GIB or chunked:ARENA_GIB:SHIFT (21 to 40)'
+expect debug-banks-not-its-format 2 $run --debug shadow-banks=abc --root / "$out/smoke"
+expect debug-banks-out-of-range 125 $run --debug shadow-banks=1 --root / "$out/smoke"
+expect_line debug-banks-out-of-range stderr 'vmia: cannot start the shadow engine: --debug shadow-banks: COUNT is from 2 to 256, and BYTES from 16528 to 64 MiB'
+expect debug-banks-in-range 0 $run --debug shadow-banks=2:16528 -e SMOKE_ENV=yes --root / "$out/smoke"
 
 # Guest sockets through the instance's egress handler (runtime/core/net/egress.h), with a SOCKS5
 # server (tests/net/run.sh).

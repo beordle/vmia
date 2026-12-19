@@ -13,13 +13,19 @@
 #include <stddef.h>
 #include <stdio.h>
 
-// What a switch's value is (`value`), which debug_options_set checks for these, and leaves to the
-// layer that reads it for any other ("FILE", "COUNT[:BYTES]"):
-//   PORT      a decimal number from 1 to 65535
-//   N, MIB    a decimal number (the reader checks its range)
-//   BYTES     a number as C writes one: decimal, 0x hexadecimal or 0 octal
-//   a|b|c     one of these words (lower-case letters, digits and '-')
-// None takes a sign, a space or a suffix.
+// What a switch's value is (`value`) is its format, which debug_options_set checks, the same on
+// every host. It is one or more alternatives, "a|b", each a sequence of
+//   lower-case words, digits, '-' and ':'   themselves
+//   [...]                                   what is inside, or nothing ("[N]": the value may be
+//                                           left out; "linear[:GIB]")
+//   NAME (upper-case)                       a value: up to the next ':' or the end,
+//     PORT                                  a decimal number from 1 to 65535
+//     BYTES                                 a number as C writes one: decimal, 0x hexadecimal or 0 octal
+//     FILE, PATH, DIR                       any text, the rest of the value (last in its sequence)
+//     any other (N, MIB, COUNT, GIB, ...)   a decimal number
+// A number takes no sign, space or suffix, and is refused past 64 bits (PORT: past 65535). Its range
+// within that is the reader's to check, as is anything else a format cannot say ("GIB a multiple
+// of 4"); what a reader does with a value it refuses is in refactor/31-cli.md, section 3.
 typedef struct DebugOptionInfo {
     const char *key;
     const char *value; // what the value is (above); NULL for a switch without one
@@ -31,8 +37,8 @@ typedef const DebugOptionInfo *const *DebugOptionTables;
 
 // Takes `count` settings, each "KEY" or "KEY=VALUE", which must outlive the process's use of
 // them. Returns NULL, or the first setting whose key no table has, or that has a value where its
-// key takes none, lacks one where it takes one, or has one its key does not take (above). A key
-// that two tables have takes what either entry takes.
+// key takes none, lacks one where it takes one, or has one its key's format does not take (above),
+// an empty one included. A key that two tables have takes what either entry takes.
 const char *debug_options_set(const char *const *settings, size_t count, DebugOptionTables tables);
 
 // For a worker that a launcher of its host spawns as a program of its own, with its switches as
