@@ -3222,6 +3222,121 @@ static int mount_fork_files(int null, int version) {
            pread(version, text, sizeof(text) - 1, 0) > 0 && !strncmp(text, "Linux version", 13);
 }
 
+// stack-teardown: a thread unmaps the stack it runs on and ends without touching it, as bionic's
+// __exit_with_stack_teardown does (munmap, then exit(0), from registers alone; musl's __unmapself
+// is the same with other instructions). The process goes on, and its CLONE_CHILD_CLEARTID word is
+// cleared. On Windows the thread's next system call needs a stack (host/win32/guest.c, mem_unmap).
+enum { TEARDOWN_STACK = 1 << 16 };
+static volatile int teardown_tid_word;
+
+static long teardown_spawn(char *stack) {
+    long result;
+    register long r10 __asm__("r10") = (long)&teardown_tid_word;
+    register long r8 __asm__("r8") = 0;
+    register long r12 __asm__("r12") = (long)stack;
+    long flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM |
+                 CLONE_CHILD_CLEARTID | CLONE_PARENT_SETTID;
+    __asm__ volatile("syscall\n\t"
+                     "test %%rax, %%rax\n\t"
+                     "jnz 1f\n\t"
+                     "mov %%r12, %%rdi\n\tmov $65536, %%rsi\n\tmov $11, %%eax\n\tsyscall\n\t"
+                     "mov $0, %%rdi\n\tmov $60, %%eax\n\tsyscall\n\tud2\n"
+                     "1:"
+                     : "=a"(result)
+                     : "0"(56L), "D"(flags), "S"(stack + TEARDOWN_STACK), "d"(&teardown_tid_word), "r"(r10),
+                       "r"(r8), "r"(r12)
+                     : "rcx", "r11", "memory");
+    return result;
+}
+
+static int run_stack_teardown(void) {
+    alarm(60);
+    for (int round = 0; round < 3; ++round) {
+        char *stack = mmap(NULL, TEARDOWN_STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (stack == MAP_FAILED) {
+            printf("FAIL stack-teardown: mmap: %s\n", strerror(errno));
+            return 1;
+        }
+        teardown_tid_word = 1;
+        long tid = teardown_spawn(stack);
+        if (tid < 0) {
+            printf("FAIL stack-teardown: clone: %s\n", strerror((int)-tid));
+            return 1;
+        }
+        while (teardown_tid_word) syscall(SYS_futex, &teardown_tid_word, FUTEX_WAIT, teardown_tid_word, NULL, NULL, 0);
+    }
+    printf("PASSED\n");
+    return 0;
+}
+
+// remote-waiters: several threads of one process sleep at once on its counter in the instance's
+// process table (the answers to their reads of other processes' memory, through /proc/PID/cmdline,
+// and their children's ends), while the processes they read come and go. On Windows each wait is
+// woken through its own event (host/win32/children.c): with one event per process, which each
+// waiter reset before it looked, one thread's reset could take the wake-up meant for another,
+// which then slept for good. The answer of a process that ends right after it is woken too
+// (kernel_ptable_exit_begin). A wait that is never woken shows as the alarm.
+static volatile pid_t remote_waiters_target;
+static volatile int remote_waiters_done;
+static int remote_waiters_failed;
+
+static void *remote_waiters_reader(void *argument) {
+    long index = (long)argument;
+    char path[64], bytes[64];
+    while (!remote_waiters_done) {
+        pid_t target = remote_waiters_target;
+        snprintf(path, sizeof(path), "/proc/%d/cmdline", (int)target);
+        int fd = open(path, O_RDONLY);
+        if (fd >= 0) {
+            (void)!read(fd, bytes, sizeof(bytes));
+            close(fd);
+        }
+        if (index & 1) { // and a child of its own to wait for
+            pid_t child = fork();
+            if (child == 0) _exit(0);
+            if (child < 0 || waitpid(child, NULL, 0) != child) __atomic_store_n(&remote_waiters_failed, 1, __ATOMIC_RELAXED);
+        }
+    }
+    return NULL;
+}
+
+static int run_remote_waiters(void) {
+    enum { READERS = 4, ROUNDS = 150 };
+    alarm(240);
+    pthread_t readers[READERS];
+    remote_waiters_target = getpid();
+    for (long index = 0; index < READERS; ++index)
+        if (pthread_create(&readers[index], NULL, remote_waiters_reader, (void *)index)) {
+            printf("FAIL remote-waiters: pthread_create\n");
+            return 1;
+        }
+    for (int round = 0; round < ROUNDS; ++round) {
+        pid_t child = fork();
+        if (child == 0) {
+            for (volatile int spin = 0; spin < (round % 7) * 20000; ++spin) {
+            }
+            _exit(0);
+        }
+        if (child < 0) {
+            printf("FAIL remote-waiters: fork: %s\n", strerror(errno));
+            return 1;
+        }
+        remote_waiters_target = child;
+        if (waitpid(child, NULL, 0) != child) {
+            printf("FAIL remote-waiters: waitpid: %s\n", strerror(errno));
+            return 1;
+        }
+    }
+    remote_waiters_done = 1;
+    for (int index = 0; index < READERS; ++index) pthread_join(readers[index], NULL);
+    if (remote_waiters_failed) {
+        printf("FAIL remote-waiters: a reader's child\n");
+        return 1;
+    }
+    printf("PASSED\n");
+    return 0;
+}
+
 static int run_mount_fork_child(const char *null, const char *version) {
     return mount_fork_files(atoi(null), atoi(version)) ? 0 : 1;
 }
@@ -5199,6 +5314,8 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "pause")) return pause();
     if (argc == 2 && !strcmp(argv[1], "itimer-exec")) return run_itimer_exec();
     if (argc == 2 && !strcmp(argv[1], "mount-fork")) return run_mount_fork(argv[0]);
+    if (argc == 2 && !strcmp(argv[1], "remote-waiters")) return run_remote_waiters();
+    if (argc == 2 && !strcmp(argv[1], "stack-teardown")) return run_stack_teardown();
     if (argc == 4 && !strcmp(argv[1], "mount-fork-child")) return run_mount_fork_child(argv[2], argv[3]);
     if (argc == 3 && !strcmp(argv[1], "overlay-lower")) return make_overlay_lower(argv[2]);
     if (argc == 2 && !strcmp(argv[1], "overlay")) {

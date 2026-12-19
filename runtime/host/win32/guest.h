@@ -45,6 +45,9 @@ typedef struct WindowsThread {
     // before it runs guest code; `at_program`: it starts at the entry its program's load left.
     int first_of_process, at_program;
     GuestAddress entry, sp;
+    // The stack pointer at the system call the thread is in (WindowsGuestEngine.call_stack_pointer),
+    // and the munmap of its own stack that waits for it to end (guest.c, mem_unmap).
+    uint64_t call_sp, unmap_start, unmap_size;
 } WindowsThread;
 
 // Whether a guest process shares translations with the instance's others (the x86-64 engine's
@@ -140,11 +143,11 @@ typedef struct {
                         uint64_t stack, uint64_t tls);
 
     // Optional: the engine's registers that a GuestContext does not hold (HostTask.arch_prctl and
-    // .thread_bases, core/host.h); and whether a system call ends the thread (`call`, done with
-    // `result`, with its registers), as musl's __unmapself does with munmap of its own stack.
+    // .thread_bases, core/host.h); and the guest's stack pointer at system call `call`, which a
+    // munmap of the thread's own stack is put off for (guest.c, mem_unmap).
     int64_t (*arch_prctl)(WindowsEngineThread *thread, uint64_t code, uint64_t address);
     void (*thread_bases)(WindowsEngineThread *thread, int set, uint64_t bases[2]);
-    int (*call_exits_thread)(const GuestMemory *memory, const GuestSyscall *call, int64_t result);
+    uint64_t (*call_stack_pointer)(const GuestSyscall *call);
 } WindowsGuestEngine;
 
 // The engines, one for each guest machine, each defined by its file in worker/: a build links those

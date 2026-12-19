@@ -737,6 +737,34 @@ if [ "$status" -ne 0 ] || ! grep -qx PASSED "$out/mount-fork.out"; then
     problems=1
 fi
 
+# A thread that unmaps its own stack and then ends, as bionic's threads do: the munmap waits for
+# the thread's end (smoke stack-teardown, host/win32/guest.c mem_unmap); it ended the process.
+teardown_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
+teardown_command="$teardown_command '$wine' '$worker' run $programs scratch $guest stack-teardown"
+status=0
+(cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$teardown_command") >"$out/stack-teardown.raw" 2>&1 </dev/null ||
+    status=$?
+tr -d '\r' <"$out/stack-teardown.raw" >"$out/stack-teardown.out"
+if [ "$status" -ne 0 ] || ! grep -qx PASSED "$out/stack-teardown.out"; then
+    printf 'wine smoke: stack-teardown failed (status %s):\n' "$status"
+    tail -n 20 "$out/stack-teardown.out" | sed 's/^/    /'
+    problems=1
+fi
+
+# Threads of one process that sleep at once on the process table, each woken through an event of
+# its own, while the processes they read come and go (smoke remote-waiters, host/win32/children.c).
+waiters_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
+waiters_command="$waiters_command '$wine' '$worker' run $programs scratch $guest remote-waiters"
+status=0
+(cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$waiters_command") >"$out/remote-waiters.raw" 2>&1 </dev/null ||
+    status=$?
+tr -d '\r' <"$out/remote-waiters.raw" >"$out/remote-waiters.out"
+if [ "$status" -ne 0 ] || ! grep -qx PASSED "$out/remote-waiters.out"; then
+    printf 'wine smoke: remote-waiters failed (status %s):\n' "$status"
+    tail -n 20 "$out/remote-waiters.out" | sed 's/^/    /'
+    problems=1
+fi
+
 # Binder (tests/android/devices.c --binder, core/fs/binder.c): its buffer is a memory object the
 # worker maps as a section (MmSource.memory_object), then round trips, files, references, death
 # notices and the thread pool across guest processes. Its ashmem checks are left out here: the

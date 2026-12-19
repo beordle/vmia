@@ -1202,10 +1202,27 @@ static int64_t mem_sync(KernelTask *task, uint64_t address, uint64_t size, uint6
 
 // Futex waiters on memory that is unmapped or moved keep waiting until they are woken or time out,
 // as on Linux: the futex table is keyed by address.
-static int64_t mem_unmap(KernelTask *task, uint64_t address, uint64_t size) {
-    WorkerProcess *self = process_of(task);
+static int64_t unmap_now(WorkerProcess *self, uint64_t address, uint64_t size) {
     memory_change(self, address, size);
     return windows_munmap(&self->image.memory, &self->image.allocations, address, size);
+}
+
+// A thread may unmap the stack it runs on and then end without touching it, as musl's
+// __unmapself and bionic's __exit_with_stack_teardown do (munmap, then exit). On Windows the
+// thread's next system call is an exception, which Windows delivers on the thread's stack: with
+// none there, it ends the whole process, with status 0. So a munmap whose range holds the calling
+// thread's stack (the bytes just below its stack pointer, which an exception pushes) is put off until the thread ends (exit_guest_thread), and reports
+// success; until then the pages stay mapped, where Linux would fault on them.
+static int64_t mem_unmap(KernelTask *task, uint64_t address, uint64_t size) {
+    WorkerProcess *self = process_of(task);
+    WindowsThread *thread = active;
+    if (thread && &thread->guest.task == task && size && !(address & (self->image.memory.page_size - 1)) &&
+        thread->call_sp > address && thread->call_sp - address <= size && !thread->unmap_size) {
+        thread->unmap_start = address;
+        thread->unmap_size = size;
+        return 0;
+    }
+    return unmap_now(self, address, size);
 }
 
 static int64_t mem_remap(KernelTask *task, const uint64_t args[6]) {
@@ -1459,6 +1476,9 @@ static _Noreturn void exit_process(KernelTask *task, unsigned status) {
     windows_record_exit_usage(&self->process);
     kernel_lock_release(task);
     win_pty_bridge_flush();
+    // What other threads of the worker hold of the instance's table, or are telling others of
+    // under it, is let go and sent before the worker goes (core/instance/process_table.h).
+    kernel_ptable_exit_begin(&worker.instance.local.processes);
     ExitProcess(status & 0xff);
 }
 
@@ -1470,6 +1490,12 @@ static _Noreturn void exit_guest_thread(unsigned status) {
     WindowsThread *thread = active;
     KernelTask *task = &thread->guest.task;
     WorkerProcess *self = worker_process(task->process);
+    if (thread->unmap_size) { // its own stack, which it unmapped (mem_unmap): it runs no more guest code
+        kernel_lock_acquire(task, KSYS_LOCK_MM_WRITE);
+        unmap_now(self, thread->unmap_start, thread->unmap_size);
+        kernel_lock_release(task);
+        thread->unmap_size = 0;
+    }
     int alone = ends_alone(self);
     kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
     task->exit_code = (int32_t)status;
@@ -1518,11 +1544,8 @@ void windows_guest_syscall(WindowsThread *thread, GuestSyscall *call, uint64_t p
     guest_vdso_clock_tick(); // the vDSO's clocks kept current, before the call takes any lock
     // core takes the locks of the call's class and returns with them held (core/event/kernel_lock.h). A
     // vfork child's exit holds them all: it ends in the table, and the thread is the parent's again.
+    thread->call_sp = engine->call_stack_pointer ? engine->call_stack_pointer(call) : 0;
     GuestSyscallResult result = engine->syscall(task, call);
-    const GuestMemory *memory = task->process->memory;
-    if (!result.exited && !result.seccomp_blocked && engine->call_exits_thread &&
-        engine->call_exits_thread(memory, call, result.value))
-        result.exited = GUEST_EXIT_THREAD;
     if (worker.trace) {
         const char *origin =
             guest_vdso_trap(worker_process(task->process)->image.vdso, engine->machine, pc) ? " [vDSO]" : "";

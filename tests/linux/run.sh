@@ -1794,6 +1794,23 @@ if selected shadow-mount-fork; then
     expect shadow-mount-fork 0 $run --root / "$out/smoke" mount-fork
     expect_line shadow-mount-fork stdout PASSED
 fi
+# A thread that unmaps its own stack and then ends (bionic's __exit_with_stack_teardown): the
+# process goes on (smoke stack-teardown; on Windows host/win32/guest.c, mem_unmap).
+if selected shadow-stack-teardown; then
+    expect shadow-stack-teardown-native 0 "$out/smoke" stack-teardown
+    expect_line shadow-stack-teardown-native stdout PASSED
+    expect shadow-stack-teardown 0 $run --root / "$out/smoke" stack-teardown
+    expect_line shadow-stack-teardown stdout PASSED
+fi
+# Threads of one process that sleep at once on the process table (/proc/PID/cmdline reads of
+# processes that come and go, their own children's ends): none misses its wake-up (smoke
+# remote-waiters; on Windows host/win32/children.c).
+if selected shadow-remote-waiters; then
+    expect shadow-remote-waiters-native 0 "$out/smoke" remote-waiters
+    expect_line shadow-remote-waiters-native stdout PASSED
+    expect shadow-remote-waiters 0 $run --root / "$out/smoke" remote-waiters
+    expect_line shadow-remote-waiters stdout PASSED
+fi
 if selected shadow-cred-root; then
     dir=$cred_base/cred-shadow
     rm -rf "$dir"

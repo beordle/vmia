@@ -177,12 +177,43 @@ immutable 挂载，而是 overlay 根的一部分；脚本对 vendor 属性的�
   一样：之后对文件的写不改变它（Linux 下尚未写过的页会看到）。`smoke` 的 `mmap-private-fixed-file`、
   `mmap-private-fixed-tmp`：原生、Linux worker 通过，旧 Windows worker `EACCES`，现在通过（检查 S）。
 
+- **实例一两分钟后卡死**（`vmia exec` 不再返回，许多线程在 `kernel_ptable_lock_word` 上空转）：Windows 的
+  worker 从不设 `KernelProcessTable.lock_host`，共享锁的持有者记成客体 pid，加入实例时（还没有 pid）记成
+  裸的 `HOST_LOCK_BIT`；init 以 SIGKILL 杀掉的进程若正持有 tmpfs 的锁，`holder_gone` 认不出它已死，锁就
+  永远不放。现在每个 worker（和 broker）在打开进程表后、取第一把共享锁之前把 `lock_host` 设成自己的
+  Windows 进程 id（`host/win32/children.c`），同 Linux 与 macOS；核心的接管逻辑与它的单元测试
+  （`tests/core/test_process_table.c`）不变。
+- **logd 不再应答**（`logcat -d`、`logcat -g` 挂住）：logd.writer 读客户端的 `/proc/PID/cmdline`，是对另一个
+  进程的远程调用；答复已写入表（`KERNEL_REMOTE_ANSWERED`），等待的线程却没有醒。两个原因，都修了：
+  (1) Windows 的等待（`wait_children`）每个进程一个手动复位事件，每个等待的线程先 `ResetEvent` 再看计数，
+  同一进程的第二个等待者的复位会吞掉给第一个的唤醒。现在进程的命名事件是自动复位的，只有一个观察线程
+  等它，再把这个进程里每个正在等的线程自己的事件置位（`children.c`，`children.h`）。(2) 表的改动在释放锁
+  之后才发通知（`deliver`），worker 若在两者之间结束（答复后进程正好退出），通知就丢了。现在释放锁与发通知
+  是本宿主进程的同一个临界区（`unlock_and_deliver`），`kernel_ptable_exit_begin` 会等它；Windows 的
+  `exit_process` 和信号的默认动作（`signals.c`）结束 worker 前都调用它，同 Linux worker。从外面结束的进程
+  （`TerminateProcess`：`vmia stop`、崩溃）仍可能在改了计数后、通知前死去：计数是真相，事件只是提示，等待
+  每秒再看一次（`RELOOK_MS`），这样的丢失只是延迟。测试 `smoke remote-waiters`（L 原生与 Linux worker，
+  S 在 wine 下）：四个线程同时读来来去去的进程的 `/proc/PID/cmdline` 并等自己的子进程；这个竞争窗口很窄，
+  旧 worker 上它通常也通过，ReDroid 的 logd 是可靠的复现。
+- **surfaceflinger 以状态 0 退出**（它的 `onrestart` 再杀 zygote，于是 zygote 一直重启）：bionic 的分离线程
+  结束时 `__exit_with_stack_teardown` 先 `munmap` 自己的栈，再只用寄存器 `exit(0)`。Windows 上线程的下一个
+  系统调用是一个异常，Windows 把它交付在线程的栈上；栈没了，整个进程以 0 结束，不经过 worker 的任何退出
+  路径。原先只认 musl `__unmapself` 的那几个字节（`call_exits_thread`）。现在不认指令：`munmap` 的范围含调用
+  线程的栈（栈指针以下）时推迟到线程结束（`guest.c`，`mem_unmap`，`exit_guest_thread`），对客体报告成功；
+  在那之前这些页仍映射着，Linux 在那里会出错。测试 `smoke stack-teardown`（L 原生与 Linux worker，S）：
+  原生和 Linux worker 通过，旧 Windows worker 整个进程以 0 结束、没有输出，现在通过。
+
 现在的进度（wine 9.0，本机 4 个 vCPU）：init 两个阶段、ueventd、apexd、logd、servicemanager、hwservicemanager、
 vndservicemanager、keystore、vold、netd 等起来，`vmia exec` 能运行 `getprop` 和 toybox；`zygote_secondary`
 （`app_process32`）以 127 退出：Windows worker 不运行 IA-32 程序（57-ia32.md 第 7 节），而它的 `onrestart`
 重启 64 位 zygote，于是 zygote、surfaceflinger、audioserver 等一直重启，没有 system_server，没有
 `sys.boot_completed`。其余 32 位服务（OMX、cas、drm、mediadrm、cameraserver、mediaserver）同样以 127 退出。
-`logcat -d` 在 wine 下没有输出（尚未查）。rootfs 包没有文件 capabilities（`security.capability` 只在宿主目录的
+以上修过之后，logd 应答，`logcat -d` 可用，surfaceflinger 一直运行，zygote64（实验中把 `ro.zygote` 改成
+`zygote64`、不启动 `zygote_secondary`，同 `run_redroid_hv.sh`）预加载完成并 fork 出 system_server；
+system_server 在 `MountEmulatedStorage` 中 `mount(/mnt/runtime/default, /storage, MS_BIND|MS_REC|MS_SLAVE)` 得到
+`EBUSY`，zygote 随之退出、重启。原因已查到一半：Windows 上 fork 的子进程不在父进程 `unshare(CLONE_NEWNS)`
+之后的命名空间里，而回到实例最初的那个（`readlink /proc/self/ns/mnt`，原生与 Linux worker 子进程同父进程），
+所以 system_server 的 bind 传进了 init 的命名空间，下一次就 `EBUSY`。尚未修。rootfs 包没有文件 capabilities（`security.capability` 只在宿主目录的
 `user.vmia.capability` 和 tmpfs 里），所以 surfaceflinger 在包根上没有 `CAP_SYS_NICE`。只在 wine 下运行过，
 真正的 Windows 没有运行过。
 

@@ -833,6 +833,17 @@ static void deliver(KernelProcessTable *table, const Notices *notices) {
         table->host->notify(table->context, &woken.notices[index]);
 }
 
+// The lock goes, and the notices of what changed under it are sent, as one critical section of
+// this host process (enter_shared_lock): a process that ends (kernel_ptable_exit_begin) waits for
+// them to have gone out, since a change whose waiters were never woken (a remote call answered, a
+// child ended) would leave them asleep for good.
+static void unlock_and_deliver(KernelProcessTable *table, const Notices *notices) {
+    (void)enter_shared_lock(table, 1); // nested in the lock's own: never refused
+    unlock(table);
+    deliver(table, notices);
+    leave_shared_lock();
+}
+
 // How a wait status reads in a SIGCHLD or waitid: the code and its value.
 static int status_code(int32_t status, int *value) {
     if ((status & 0x7f) == 0) {
@@ -1687,8 +1698,7 @@ void kernel_ptable_remove_thread_status(KernelProcessTable *table, int32_t tid, 
         }
         if (moved) wake_parent(records, &notices, pid);
     }
-    unlock(table);
-    deliver(table, &notices);
+    unlock_and_deliver(table, &notices);
 }
 
 // The threads of process `pid` other than the first.
@@ -1823,8 +1833,7 @@ int32_t kernel_ptable_exec(KernelProcessTable *table, int32_t pid, int32_t tid, 
         atomic_store_explicit(&process->sleeping, 0, memory_order_release);
         copy_comm(process->comm, comm);
     }
-    unlock(table);
-    deliver(table, &notices);
+    unlock_and_deliver(table, &notices);
     return process ? pid : -LINUX_ESRCH;
 }
 
@@ -2277,8 +2286,7 @@ int kernel_ptable_ptrace_resume(KernelProcessTable *table, int32_t tracer, int32
         }
         wake_tracee(records, &notices, tracee);
     }
-    unlock(table);
-    deliver(table, &notices);
+    unlock_and_deliver(table, &notices);
     return result;
 }
 
@@ -2306,8 +2314,7 @@ void kernel_ptable_ptrace_wake(KernelProcessTable *table, int32_t tid) {
     lock(table);
     KernelPidRecord *tracee = find(table->records, tid);
     if (tracee && trace_at(table->records, tracee)->stopped) wake_tracee(table->records, &notices, tracee);
-    unlock(table);
-    deliver(table, &notices);
+    unlock_and_deliver(table, &notices);
 }
 
 // ---- Requests to another process (core/task/remote.h) ----------------------------------------
@@ -2399,8 +2406,7 @@ int64_t kernel_ptable_remote_call(KernelProcessTable *table, struct KernelTask *
     uint32_t seen = atomic_load_explicit(events, memory_order_acquire);
     int64_t host = slot->target_host;
     if (tracee) wake_tracee(records, &notices, tracee);
-    unlock(table);
-    deliver(table, &notices);
+    unlock_and_deliver(table, &notices);
     if (!tracee && table->ring) table->ring(table, host);
     int interrupted = 0;
     for (;;) {
@@ -2471,8 +2477,7 @@ void kernel_ptable_remote_answer(KernelProcessTable *table, uint32_t slot, const
         atomic_fetch_sub_explicit(&records->remote_open, 1, memory_order_relaxed);
         wake_parent(records, &notices, request->requester_tgid);
     }
-    unlock(table);
-    deliver(table, &notices);
+    unlock_and_deliver(table, &notices);
 }
 
 KernelPtraceRecord *kernel_ptable_trace_of(KernelProcessTable *table, const _Atomic uint32_t *work) {
@@ -2502,8 +2507,7 @@ int kernel_ptable_ptrace_stop(KernelProcessTable *table, int32_t tid, int32_t st
         *seen = atomic_load_explicit(&trace->wake, memory_order_acquire);
         notice_parent(table, &notices, trace->tracer_tgid, tracee, CLD_TRAPPED, (status >> 8) & 0x7f);
     }
-    unlock(table);
-    deliver(table, &notices);
+    unlock_and_deliver(table, &notices);
     return traced;
 }
 
@@ -2555,8 +2559,7 @@ int kernel_ptable_ptrace_event(KernelProcessTable *table, int32_t tid, int32_t e
         trace->siginfo = (LinuxSignalfdSiginfo){.ssi_signo = SIGTRAP, .ssi_code = code};
         notice_parent(table, &notices, trace->tracer_tgid, tracee, CLD_TRAPPED, SIGTRAP);
     }
-    unlock(table);
-    deliver(table, &notices);
+    unlock_and_deliver(table, &notices);
     return traced;
 }
 
@@ -2895,8 +2898,7 @@ void kernel_ptable_exit(KernelProcessTable *table, int32_t pid, int32_t status) 
     lock(table);
     KernelPidRecord *process = live_process(table->records, pid);
     if (process) end_process(table, process, status, &notices);
-    unlock(table);
-    deliver(table, &notices);
+    unlock_and_deliver(table, &notices);
 }
 
 // The end of host process `host`: of the guest processes it ran (not yet ended by an earlier report
@@ -2952,8 +2954,7 @@ static int32_t host_ended(KernelProcessTable *table, int64_t host, const KernelP
             end_process(table, process, fatal ? (int32_t)fatal : status, &notices);
         }
     }
-    unlock(table);
-    deliver(table, &notices);
+    unlock_and_deliver(table, &notices);
     return found;
 }
 
@@ -3018,8 +3019,7 @@ static void changed_job_state(KernelProcessTable *table, int32_t pid, uint64_t i
         process->flags = (uint8_t)((process->flags & ~KERNEL_PID_REPORT_STOP) | KERNEL_PID_REPORT_CONT);
         notice_parent(table, &notices, process->parent, process, CLD_CONTINUED, 18); // SIGCONT
     }
-    unlock(table);
-    deliver(table, &notices);
+    unlock_and_deliver(table, &notices);
 }
 
 void kernel_ptable_stopped(KernelProcessTable *table, int32_t pid, int signal) {
@@ -4681,8 +4681,7 @@ static int32_t look(KernelProcessTable *table, int32_t caller_id, KernelWaitSele
             exit_reported(table, &notices, tracee); // its parent's now, or gone
         }
         result = out->pid = visible;
-        unlock(table);
-        deliver(table, &notices);
+        unlock_and_deliver(table, &notices);
         return result;
     }
     FOR_EACH_PROCESS(records, child) {
@@ -4902,8 +4901,7 @@ int kernel_ptable_job(KernelProcessTable *table, int32_t caller_id, enum GuestJo
             result = terminal_operation(records, caller, operation, target, terminal, argument, value, &notices);
         }
     }
-    unlock(table);
-    deliver(table, &notices);
+    unlock_and_deliver(table, &notices);
     return result;
 }
 

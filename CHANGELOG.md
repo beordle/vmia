@@ -30,7 +30,12 @@ The first public development line. Everything below is new to users of this repo
   descriptor of a start-up mount (such as `/dev/null`) or of a mount made at run time reaches a fork
   child or an exec's new worker after the process mounted something (it was refused, and the child
   ended); bind mounts of directories of an overlay root's lower layer (`apexd`'s
-  `/system/apex/NAME`); and on Windows, Binder's buffer maps (`mmap` of `/dev/binder` was `EBADF`).
+  `/system/apex/NAME`); and on Windows, Binder's buffer maps (`mmap` of `/dev/binder` was `EBADF`),
+  a private file mapping at an address not on a 64 KiB boundary maps (ART's `boot.art` was `EACCES`),
+  an instance no longer wedges when a process is killed while it holds the instance's shared lock,
+  a thread that waits on the process table is no longer left asleep when another thread of its
+  process waits too (logd stopped answering), and a thread that unmaps its own stack before it ends
+  (every bionic thread's end) no longer ends its whole process.
 - Supplementary groups up to Linux's 65536 (`NGROUPS_MAX`), where there were 32: `setgroups`,
   `getgroups`, `/proc/PID/status`, fork, threads, `execve` and snapshots keep them; more than 65536
   is `EINVAL`. `/proc/PID/status` shows `Groups:` as Linux does when there are none (a space).
