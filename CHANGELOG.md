@@ -165,8 +165,9 @@ The first public development line. Everything below is new to users of this repo
 - `/proc/PID/syscall` and `/proc/PID/task/TID/syscall` say which system call a sleeping thread
   is in, with its arguments, stack pointer and program counter, as on Linux ("running" for one
   that runs): how to find what a hung program waits for, from `vmia exec`. A process stopped by
-  `SIGSTOP` while in a call shows that call, one stopped while it ran shows where it was, and a
-  zombie reads `-1 0x0 0x0`, as on Linux.
+  `SIGSTOP` while in a call shows that call, one stopped just after a signal handler's frame was
+  set up shows the handler's registers, one stopped while it ran shows where it was, and a zombie
+  (also a process whose first thread exited while others run) reads `-1 0x0 0x0`, as on Linux.
 - `mov %cs, ...` and `mov %ss, ...` in 64-bit code run at native speed: each was executed by the
   worker, about 500 times slower than the instruction. Wine stores both on every Windows system
   call, so a Windows program under Wine spends less time in the worker (`tests/linux/segment_read.c`).

@@ -338,12 +338,16 @@ void kernel_task_sleeping(KernelTask *task, int sleeping) {
     }
     KernelPidSleepCall call = {.number = -1}, *published = NULL;
     if (sleeping && task->call) {
+        // As Linux's collect_syscall: the number the call was (orig_ax), the rest as the registers
+        // are now, which after a signal's frame are the handler's.
         call.number = (int64_t)task->call->number;
         for (int i = 0; i < 6; ++i) call.args[i] = task->call->args[i];
         const GuestAbi *abi = task->process->abi;
-        if (abi && task->call->regs) {
-            call.sp = abi->stack_pointer(task->call->regs);
-            call.pc = task->call_pc ? task->call_pc : abi->program_counter(task->call->regs);
+        const GuestContext *regs = task->call->regs;
+        if (abi && regs) {
+            if (abi->syscall_arguments) abi->syscall_arguments(regs, call.args);
+            call.sp = abi->stack_pointer(regs);
+            call.pc = task->call_pc ? task->call_pc : abi->program_counter(regs);
         }
         published = &call;
     } else if (sleeping && task->regs && task->process->abi) {
