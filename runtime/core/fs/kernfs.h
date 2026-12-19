@@ -78,6 +78,16 @@ int kernel_generated_owns(const KernelFsOps *fs_ops, const void *fs, const Guest
 // serves (core/fs/filemount.h) becomes that mount's, so that it travels as its other files do. 1
 // when `file` is such a blob, now the mount's; 0 for any other file. *fs_magic: its file system's.
 int kernel_blob_claim(GuestFdResource *file, const KernelFsOps *fs_ops, const void *fs, int64_t *fs_magic);
+// The path inside its file system a blob that kernel_blob_open just made was opened by ("" for the
+// root of a file mount), which /proc/PID/fd names it by (kernel_blob_describe), as Linux's d_path
+// names a file of /proc or /sys. Nothing for any other file; without memory the blob has none, and
+// /proc/PID/fd names it as a file of no path.
+void kernel_blob_name(KernelOpened *opened, const char *path);
+// KernelFsOps.describe_file for a blob that file system `fs_ops` at `fs` (as kernel_generated_owns
+// takes them) made and named: "/" and its path. -ENOENT for any other file, and for a blob of no
+// path (one another process made, a restored one).
+int kernel_blob_describe(const KernelFsOps *fs_ops, const void *fs, const GuestFdResource *file, char *out,
+                         size_t cap);
 int kernel_generated_adopt(const KernelFsOps *fs_ops, const void *fs, struct Instance *instance, KernelObjectId id,
                            uint64_t identity, int64_t fs_magic, GuestFdResource *out);
 // Its snapshot kind (core/snapshot/snapshot.h): the text as it was opened, read as far as it was.

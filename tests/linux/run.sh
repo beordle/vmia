@@ -128,6 +128,7 @@ fi
 # /sys's) as of a regular file: one open file description, its offset shared. Wine's server passes
 # a program's files so. Self-checking; the native kernel is its oracle.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/scm_files.c" -o "$out/scm_files"
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/fd_paths.c" -o "$out/fd_paths"
 # open(O_CREAT) at RLIMIT_NOFILE: EMFILE, and no file made. Self-checking; the native kernel is its
 # oracle.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/emfile_create.c" -o "$out/emfile_create"
@@ -1124,6 +1125,21 @@ expect shadow-scm_files 0 $run --root / "$out/scm_files"
 expect_line shadow-scm_files stdout "scm_files ok"
 expect shadow-scm_files-window 0 $run --debug window=chunked --root / "$out/scm_files"
 expect_line shadow-scm_files-window stdout "scm_files ok"
+# The names /proc/PID/fd gives a file of a file mount (/etc/hosts), of /proc and of /sys: the worker
+# named them all anon_inode:[fd-N], and Wine, which finds a handle's Unix path through
+# /proc/self/fd, got no path. The Alpine root's run has the worker's own /etc/hosts and the rest.
+expect fd_paths-native 0 "$out/fd_paths"
+expect_line fd_paths-native stdout "fd_paths ok .*"
+expect shadow-fd_paths 0 $run --root / "$out/fd_paths"
+expect_line shadow-fd_paths stdout "fd_paths ok .*"
+expect shadow-fd_paths-window 0 $run --debug window=chunked --root / "$out/fd_paths"
+expect_line shadow-fd_paths-window stdout "fd_paths ok .*"
+if [ -n "${VMIA_TEST_ROOTFS:-}" ]; then
+    # A copy: in a shard's directory $out/fd_paths is a link to a path the guest does not have.
+    mkdir -p "$out/fd_paths-alpine" && cp "$out/fd_paths" "$out/fd_paths-alpine/fd_paths"
+    expect shadow-fd_paths-alpine 0 $run --root "$VMIA_TEST_ROOTFS" -v "$out/fd_paths-alpine:/t:ro" /t/fd_paths
+    expect_line shadow-fd_paths-alpine stdout "fd_paths ok .*"
+fi
 # open(O_CREAT) with the descriptor table full: the worker made the file and then failed with EMFILE,
 # and each anonymous mapping Wine's server failed to make so left an empty file behind.
 expect emfile_create-native 0 "$out/emfile_create"

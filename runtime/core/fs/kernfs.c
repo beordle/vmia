@@ -166,6 +166,7 @@ typedef struct {
     int64_t fs_magic;
     const KernelFsOps *fs_ops; // the file system that made it (KernelFsOps.owns), or NULL
     const void *fs;
+    char *path; // where in it, without the leading slash (kernel_blob_name), or NULL
 } Blob;
 
 static int64_t blob_pread(void *object, void *buffer, size_t length, int64_t offset) {
@@ -210,6 +211,7 @@ static int blob_statfs(void *object, KernelStatfs *out) {
 static void blob_close(void *object) {
     Blob *blob = object;
     kernel_text_close(&blob->text);
+    free(blob->path);
     free(blob);
 }
 
@@ -624,6 +626,23 @@ int kernel_generated_owns(const KernelFsOps *fs_ops, const void *fs, const Guest
         return listing->fs_ops == fs_ops && (!fs || listing->fs == fs);
     }
     return 0;
+}
+
+void kernel_blob_name(KernelOpened *opened, const char *path) {
+    GuestFdResource *file = &opened->resource;
+    if (file->ops != &blob_ops) return;
+    Blob *blob = file->metadata;
+    free(blob->path);
+    blob->path = strdup(path);
+}
+
+int kernel_blob_describe(const KernelFsOps *fs_ops, const void *fs, const GuestFdResource *file, char *out,
+                         size_t cap) {
+    if (file->ops != &blob_ops || !kernel_generated_owns(fs_ops, fs, file)) return -LINUX_ENOENT;
+    const Blob *blob = file->metadata;
+    if (!blob->path) return -LINUX_ENOENT;
+    int length = snprintf(out, cap, "/%s", blob->path);
+    return length < 0 || (size_t)length >= cap ? -LINUX_ENAMETOOLONG : 0;
 }
 
 int kernel_blob_claim(GuestFdResource *file, const KernelFsOps *fs_ops, const void *fs, int64_t *fs_magic) {

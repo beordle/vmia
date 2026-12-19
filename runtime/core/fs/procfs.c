@@ -2226,7 +2226,9 @@ static int procfs_open(void *instance, KernelFsNode dir, const char *relative, u
             size_t length = 0;
             char *data = generate(fs, path, &length, &ino);
             if (!data) return ino ? -LINUX_ENOMEM : -LINUX_ENOENT;
-            return kernel_blob_open(&kernel_procfs_ops, fs, data, length, ino, LINUX_PROC_SUPER_MAGIC, kflags, out);
+            error = kernel_blob_open(&kernel_procfs_ops, fs, data, length, ino, LINUX_PROC_SUPER_MAGIC, kflags, out);
+            if (!error) kernel_blob_name(out, path);
+            return error;
         }
         if (error) return free(entries), error;
         return kernel_listing_open(&kernel_procfs_ops, fs, path, entries, count, ino, LINUX_PROC_SUPER_MAGIC, kflags, out);
@@ -2309,8 +2311,16 @@ static int procfs_open(void *instance, KernelFsNode dir, const char *relative, u
     char *data;
     size_t length = 0;
     if ((error = process_file(fs, &target, what, &data, &length))) return error;
-    return kernel_blob_open(&kernel_procfs_ops, fs, data, length, process_ino(id, what), LINUX_PROC_SUPER_MAGIC, kflags,
-                            out);
+    error = kernel_blob_open(&kernel_procfs_ops, fs, data, length, process_ino(id, what), LINUX_PROC_SUPER_MAGIC,
+                             kflags, out);
+    // Named by the process it is of, as Linux's /proc/self/status is /proc/PID/status.
+    char name_path[96];
+    if (target.thread_dir)
+        snprintf(name_path, sizeof(name_path), "%d/task/%d/%s", (int)target.view.process.id, (int)id, name);
+    else
+        snprintf(name_path, sizeof(name_path), "%d/%s", (int)id, name);
+    if (!error) kernel_blob_name(out, name_path);
+    return error;
 }
 
 static void directory_stat(KernelStat *out, uint64_t ino, uint32_t mode, uint32_t links) {
@@ -2608,6 +2618,12 @@ static int procfs_adopt(void *fs, struct Instance *instance, KernelObjectId id, 
     return 0;
 }
 
+// The path of a file or directory it made, for /proc/PID/fd (kernel_blob_name, kernel_listing_open).
+static int procfs_describe_file(void *fs, const GuestFdResource *file, char *out, size_t cap) {
+    int error = kernel_blob_describe(&kernel_procfs_ops, fs, file, out, cap);
+    return error == -LINUX_ENOENT ? kernel_generated_describe_file(fs, file, out, cap) : error;
+}
+
 const KernelFsOps kernel_procfs_ops = {
     .concurrent = 1,
     .owns = procfs_owns,
@@ -2617,6 +2633,7 @@ const KernelFsOps kernel_procfs_ops = {
     .statfs = procfs_statfs,
     .readlink = procfs_readlink,
     .describe = kernel_generated_describe,
+    .describe_file = procfs_describe_file,
     .node_of = kernel_generated_node_of,
     .node_release = kernel_generated_node_release,
     .snapshot = procfs_snapshot,

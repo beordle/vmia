@@ -60,7 +60,9 @@ static int open_entry(const KernelFsOps *fs_ops, const Entry *entries, size_t co
     size_t length = 0;
     char *data = entry->generate(&length);
     if (!data) return -LINUX_ENOMEM;
-    return kernel_blob_open(fs_ops, NULL, data, length, entry->ino, fs_magic, kflags, out);
+    error = kernel_blob_open(fs_ops, NULL, data, length, entry->ino, fs_magic, kflags, out);
+    if (!error) kernel_blob_name(out, path);
+    return error;
 }
 
 static int stat_entry(const Entry *entries, size_t count, KernelFsNode dir, const char *relative, uint32_t file_mode,
@@ -360,6 +362,13 @@ static int net_listing(const char *path, const KernelNetInterface *device, uint6
     return kernel_listing_open(&kernel_sysfs_ops, sys_entries, path, entries, used, ino, LINUX_SYSFS_MAGIC, kflags, out);
 }
 
+// A file of sysfs at `full`, its text `data` (taken).
+static int named_blob(const char *full, char *data, size_t length, uint64_t ino, uint64_t kflags, KernelOpened *out) {
+    int error = kernel_blob_open(&kernel_sysfs_ops, NULL, data, length, ino, LINUX_SYSFS_MAGIC, kflags, out);
+    if (!error) kernel_blob_name(out, full);
+    return error;
+}
+
 static int sysfs_open(void *fs, KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode,
                       const KernelNewOwner *owner, KernelOpened *out) {
     (void)owner; // a file system that keeps no owners of its own
@@ -390,7 +399,7 @@ static int sysfs_open(void *fs, KernelFsNode dir, const char *path, uint64_t kfl
         if (fixed->type == KERNEL_DT_LNK) return -LINUX_ELOOP;
         size_t length;
         char *data = copy_text(fixed->value, &length);
-        return data ? kernel_blob_open(&kernel_sysfs_ops, NULL, data, length, fixed->ino, LINUX_SYSFS_MAGIC, kflags, out) : -LINUX_ENOMEM;
+        return data ? named_blob(full, data, length, fixed->ino, kflags, out) : -LINUX_ENOMEM;
     }
     switch (net_node(full, &device, &attribute, &ino)) {
     case NET_DIRECTORY:
@@ -402,7 +411,7 @@ static int sysfs_open(void *fs, KernelFsNode dir, const char *path, uint64_t kfl
         int hide_link_address = !strcmp(attribute, "address") &&
                                 kernel_cred_darwin_system_info(kernel_current, "net.link.addr");
         char *data = kernel_net_render_sys(device->name, attribute, &length, hide_link_address);
-        return data ? kernel_blob_open(&kernel_sysfs_ops, NULL, data, length, ino, LINUX_SYSFS_MAGIC, kflags, out) : -LINUX_ENOMEM;
+        return data ? named_blob(full, data, length, ino, kflags, out) : -LINUX_ENOMEM;
     }
     case NET_NONE: break;
     }
@@ -477,7 +486,8 @@ static int sysfs_node_of(void *fs, const GuestFdResource *file, KernelFsNode *ou
 
 static int sysfs_describe_file(void *fs, const GuestFdResource *file, char *out, size_t cap) {
     (void)fs;
-    return kernel_generated_describe_file((void *)sys_entries, file, out, cap);
+    int error = kernel_blob_describe(&kernel_sysfs_ops, NULL, file, out, cap);
+    return error == -LINUX_ENOENT ? kernel_generated_describe_file((void *)sys_entries, file, out, cap) : error;
 }
 
 static int sysfs_snapshot(void *fs, KernelFsSnapshot *out) {
@@ -750,6 +760,8 @@ static int tracefs_node_of(void *fs, const GuestFdResource *file, KernelFsNode *
 
 static int tracefs_describe_file(void *fs, const GuestFdResource *file, char *out, size_t cap) {
     (void)fs;
+    int error = kernel_blob_describe(&kernel_tracefs_ops, NULL, file, out, cap);
+    if (error != -LINUX_ENOENT) return error;
     return kernel_generated_describe_file((void *)trace_entries, file, out, cap);
 }
 

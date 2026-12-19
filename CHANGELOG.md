@@ -118,6 +118,10 @@ The first public development line. Everything below is new to users of this repo
   as 524288 and its other limits as unlimited. Older `vmia` refuses such a snapshot.
 - `fork` from a `vfork` child that shares its parent's descriptors fails with `ENOMEM` when there is
   no memory for its own copy of them, as on Linux: the new process went on with no descriptors.
+- `readlink` of `/proc/PID/fd/N` names the files vmia makes as Linux does (`/etc/hosts`,
+  `/etc/resolv.conf`, `/proc/version`, `/proc/PID/status`, `/sys/devices/system/cpu/online` and
+  the like): it said `anon_inode:[fd-3]`, so a program that finds a file's path through
+  `/proc/self/fd`, as Wine does, could not.
 - An `AF_INET6` UDP socket now takes an IPv4 address in `connect`, `sendto` and `sendmsg` as its
   IPv4-mapped address (`::ffff:a.b.c.d`), as Linux does (`IPV6_V6ONLY` still refuses it): vmia
   refused it with `EINVAL`, so glibc's `getaddrinfo`, which tries such a connection to sort its

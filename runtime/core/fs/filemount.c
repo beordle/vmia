@@ -54,6 +54,15 @@ static int fm_describe(void *fs, KernelFsNode node, char *out, size_t cap) {
     return 0;
 }
 
+// A file the mount made (fm_owns) is the mount's root, its one file: /proc/PID/fd names it by the
+// mount's path (/etc/hosts), as Linux names the file a bind mount of one file shows.
+static int fm_describe_file(void *fs, const GuestFdResource *file, char *out, size_t cap) {
+    if (!kernel_generated_owns(&kernel_filemount_ops, fs, file)) return -LINUX_ENOENT;
+    if (cap < 2) return -LINUX_ENAMETOOLONG;
+    strcpy(out, "/");
+    return 0;
+}
+
 static int fm_node_of(void *fs, const GuestFdResource *file, KernelFsNode *out) {
     (void)fs, (void)file, (void)out;
     return -LINUX_ENOTDIR;
@@ -88,6 +97,7 @@ const KernelFsOps kernel_filemount_ops = {
     .stat = fm_stat,
     .statfs = fm_statfs,
     .describe = fm_describe,
+    .describe_file = fm_describe_file,
     .node_of = fm_node_of,
     .snapshot = fm_snapshot,
     .owns = fm_owns,
