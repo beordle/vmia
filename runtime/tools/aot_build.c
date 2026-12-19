@@ -67,8 +67,9 @@ static unsigned arch_named(const char *name) {
 }
 
 static void usage(void) {
-    fprintf(stderr, "usage: vmia-aot-build -o OUT [--target ARCH] [--guest ARCH] [-p PROFILE]... [--cpu BASELINE] "
-                    "[--window MODE] [--opt default|aggressive|max] [--wasm-opt PATH] (--root DIR | FILE...)\n");
+    fprintf(stderr, "usage: vmia-aot-build -o OUT [--target ARCH] [--guest ARCH] [-p PROFILE]... "
+                    "[--elf FILE[@HEXBASE]]... [--cpu BASELINE] [--window MODE] "
+                    "[--opt default|aggressive|max] [--wasm-opt PATH] [--root DIR | FILE...]\n");
     exit(2);
 }
 
@@ -136,6 +137,388 @@ static int collect_regions(void) {
 }
 
 static size_t files_matched;
+
+// ---- Static ELF64 function discovery (--elf FILE[@HEXBASE]) -------------------------------------
+// Discovers function entry points from e_entry, .symtab/.dynsym (STT_FUNC), and .eh_frame FDEs
+// (which remain intact even in stripped x86-64/AArch64 C/C++/Rust binaries), seeding the AOT
+// translator's BFS CFG builder without needing a runtime profile.
+
+static uint16_t elf_u16(const unsigned char *p) { return (uint16_t)p[0] | ((uint16_t)p[1] << 8); }
+static uint32_t elf_u32(const unsigned char *p) {
+    uint32_t v;
+    memcpy(&v, p, 4);
+    return v;
+}
+static uint64_t elf_u64(const unsigned char *p) {
+    uint64_t v;
+    memcpy(&v, p, 8);
+    return v;
+}
+
+static uint64_t read_uleb128(const unsigned char *p, size_t end, size_t *pos) {
+    uint64_t v = 0;
+    unsigned shift = 0;
+    while (*pos < end) {
+        unsigned char b = p[(*pos)++];
+        if (shift < 64) v |= (uint64_t)(b & 0x7fu) << shift;
+        if (!(b & 0x80u)) break;
+        shift += 7;
+    }
+    return v;
+}
+
+static int64_t read_sleb128(const unsigned char *p, size_t end, size_t *pos) {
+    uint64_t v = 0;
+    unsigned shift = 0;
+    unsigned char b = 0;
+    while (*pos < end) {
+        b = p[(*pos)++];
+        if (shift < 64) v |= (uint64_t)(b & 0x7fu) << shift;
+        shift += 7;
+        if (!(b & 0x80u)) break;
+    }
+    if (shift < 64 && (b & 0x40u)) v |= ~(uint64_t)0 << shift;
+    return (int64_t)v;
+}
+
+static int read_eh_ptr(const unsigned char *p, size_t end, size_t *pos, uint8_t enc,
+                       uint64_t sec_vaddr, uint64_t *out) {
+    if (enc == 0xffu) return -1; // DW_EH_PE_omit
+    size_t field_off = *pos;
+    uint64_t val = 0;
+    int is_signed = 0;
+    switch (enc & 0x0fu) {
+    case 0x00u: // absptr (8 bytes on ELF64)
+    case 0x04u: // udata8
+        if (end - *pos < 8) return -1;
+        val = elf_u64(p + *pos);
+        *pos += 8;
+        break;
+    case 0x01u: // uleb128
+        val = read_uleb128(p, end, pos);
+        break;
+    case 0x02u: // udata2
+        if (end - *pos < 2) return -1;
+        val = elf_u16(p + *pos);
+        *pos += 2;
+        break;
+    case 0x03u: // udata4
+        if (end - *pos < 4) return -1;
+        val = elf_u32(p + *pos);
+        *pos += 4;
+        break;
+    case 0x09u: // sleb128
+        val = (uint64_t)read_sleb128(p, end, pos);
+        is_signed = 1;
+        break;
+    case 0x0au: // sdata2
+        if (end - *pos < 2) return -1;
+        val = (uint64_t)(int64_t)(int16_t)elf_u16(p + *pos);
+        *pos += 2;
+        is_signed = 1;
+        break;
+    case 0x0bu: // sdata4
+        if (end - *pos < 4) return -1;
+        val = (uint64_t)(int64_t)(int32_t)elf_u32(p + *pos);
+        *pos += 4;
+        is_signed = 1;
+        break;
+    case 0x0cu: // sdata8
+        if (end - *pos < 8) return -1;
+        val = elf_u64(p + *pos);
+        *pos += 8;
+        is_signed = 1;
+        break;
+    default:
+        return -1;
+    }
+    (void)is_signed;
+    switch (enc & 0x70u) {
+    case 0x00u: break; // absptr
+    case 0x10u: val = sec_vaddr + (uint64_t)field_off + val; break; // pcrel
+    case 0x30u: val = sec_vaddr + val; break; // datarel
+    default: return -1;
+    }
+    *out = val;
+    return 0;
+}
+
+typedef struct {
+    size_t offset;
+    uint8_t fde_enc;
+} EhCie;
+
+typedef struct {
+    uint64_t *items;
+    size_t count, cap;
+} U64Vec;
+
+static void u64vec_push(U64Vec *v, uint64_t x) {
+    if (!x) return;
+    if (v->count == v->cap) {
+        size_t next = v->cap ? v->cap * 2 : 1024;
+        uint64_t *g = realloc(v->items, next * sizeof(*g));
+        if (!g) return;
+        v->items = g;
+        v->cap = next;
+    }
+    v->items[v->count++] = x;
+}
+
+static int cmp_u64(const void *a, const void *b) {
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return x < y ? -1 : x > y ? 1 : 0;
+}
+
+static void scan_eh_frame(const unsigned char *sec, size_t sec_size, uint64_t sec_vaddr, U64Vec *entries) {
+    EhCie *cies = NULL;
+    size_t cie_count = 0, cie_cap = 0;
+    size_t pos = 0;
+    while (pos + 4 <= sec_size) {
+        size_t rec_start = pos;
+        uint32_t len32 = elf_u32(sec + pos);
+        pos += 4;
+        if (len32 == 0) break; // terminator
+        uint64_t rec_len = len32;
+        if (len32 == 0xffffffffu) {
+            if (pos + 8 > sec_size) break;
+            rec_len = elf_u64(sec + pos);
+            pos += 8;
+        }
+        if (rec_len < 4 || rec_len > sec_size - pos) break;
+        size_t rec_end = pos + (size_t)rec_len;
+        size_t id_pos = pos;
+        uint32_t cie_id = elf_u32(sec + pos);
+        pos += 4;
+        if (cie_id == 0) {
+            // CIE record
+            uint8_t fde_enc = 0x00u; // default absptr
+            if (pos < rec_end) {
+                uint8_t version = sec[pos++];
+                (void)version;
+                const char *aug = (const char *)(sec + pos);
+                size_t aug_start = pos;
+                while (pos < rec_end && sec[pos] != 0) ++pos;
+                if (pos < rec_end) ++pos; // NUL
+                size_t aug_len = (pos > aug_start) ? (pos - aug_start - 1) : 0;
+                if (aug_len > 0 && aug[0] == 'z') {
+                    if (version >= 4 && pos + 2 <= rec_end) pos += 2; // address_size, segment_size
+                    (void)read_uleb128(sec, rec_end, &pos); // code_alignment_factor
+                    (void)read_sleb128(sec, rec_end, &pos); // data_alignment_factor
+                    if (version == 1) { if (pos < rec_end) ++pos; }
+                    else (void)read_uleb128(sec, rec_end, &pos); // return_address_register
+                    uint64_t adata_len = read_uleb128(sec, rec_end, &pos);
+                    size_t adata_end = (adata_len <= rec_end - pos) ? (pos + (size_t)adata_len) : rec_end;
+                    for (size_t ai = 1; ai < aug_len && pos < adata_end; ++ai) {
+                        if (aug[ai] == 'L') {
+                            ++pos; // LSDA encoding byte
+                        } else if (aug[ai] == 'P') {
+                            uint8_t penc = sec[pos++];
+                            uint64_t dummy = 0;
+                            if (read_eh_ptr(sec, adata_end, &pos, penc, sec_vaddr, &dummy)) break;
+                        } else if (aug[ai] == 'R') {
+                            fde_enc = sec[pos++];
+                        } else if (aug[ai] == 'S') {
+                            // signal frame flag: no payload
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+            if (cie_count == cie_cap) {
+                size_t next = cie_cap ? cie_cap * 2 : 32;
+                EhCie *g = realloc(cies, next * sizeof(*g));
+                if (g) { cies = g; cie_cap = next; }
+            }
+            if (cie_count < cie_cap) cies[cie_count++] = (EhCie){.offset = rec_start, .fde_enc = fde_enc};
+        } else {
+            // FDE record: cie_id is distance backward from id_pos to its CIE.
+            uint8_t fde_enc = 0x00u;
+            if (cie_id <= id_pos) {
+                size_t cie_off = id_pos - cie_id;
+                for (size_t ci = cie_count; ci > 0; --ci) {
+                    if (cies[ci - 1].offset == cie_off) {
+                        fde_enc = cies[ci - 1].fde_enc;
+                        break;
+                    }
+                }
+            }
+            uint64_t pc_begin = 0;
+            if (!read_eh_ptr(sec, rec_end, &pos, fde_enc, sec_vaddr, &pc_begin) && pc_begin)
+                u64vec_push(entries, pc_begin);
+        }
+        pos = rec_end;
+    }
+    free(cies);
+}
+
+static int add_elf_units(const char *spec) {
+    char *path = strdup(spec);
+    if (!path) return -1;
+    int has_base = 0;
+    uint64_t custom_base = 0;
+    char *at = strrchr(path, '@');
+    if (at && at[1]) {
+        char *endp = NULL;
+        unsigned long long parsed = strtoull(at + 1, &endp, 0);
+        if (endp && *endp == '\0') {
+            has_base = 1;
+            custom_base = (uint64_t)parsed;
+            *at = '\0';
+        }
+    }
+    FILE *in = fopen(path, "rb");
+    if (!in) {
+        fprintf(stderr, "vmia-aot-build: --elf %s: %s\n", path, strerror(errno));
+        free(path);
+        return -1;
+    }
+    size_t fsize = 0;
+    unsigned char *file = (unsigned char *)read_all(in, &fsize);
+    fclose(in);
+    if (!file || fsize < 64 || memcmp(file, "\177ELF\2\1\1", 7) != 0) {
+        fprintf(stderr, "vmia-aot-build: --elf %s: not a little-endian ELF64 binary\n", path);
+        free(file);
+        free(path);
+        return -1;
+    }
+    uint16_t e_type = elf_u16(file + 16);
+    uint64_t e_entry = elf_u64(file + 24);
+    uint64_t e_phoff = elf_u64(file + 32);
+    uint64_t e_shoff = elf_u64(file + 40);
+    uint16_t e_phentsize = elf_u16(file + 54);
+    uint16_t e_phnum = elf_u16(file + 56);
+    uint16_t e_shentsize = elf_u16(file + 58);
+    uint16_t e_shnum = elf_u16(file + 60);
+    uint16_t e_shstrndx = elf_u16(file + 62);
+
+    if (e_phentsize < 56 || !e_phnum || e_phoff > fsize ||
+        (uint64_t)e_phnum > (fsize - e_phoff) / e_phentsize) {
+        fprintf(stderr, "vmia-aot-build: --elf %s: invalid program headers\n", path);
+        free(file);
+        free(path);
+        return -1;
+    }
+
+    // Compute lowest PT_LOAD vaddr (page-aligned) to match VMIA's kernel_image_load() bias.
+    uint64_t min_vaddr = UINT64_MAX;
+    for (uint16_t i = 0; i < e_phnum; ++i) {
+        const unsigned char *ph = file + e_phoff + (size_t)i * e_phentsize;
+        if (elf_u32(ph) != 1u) continue; // PT_LOAD
+        uint64_t v = elf_u64(ph + 16) & ~UINT64_C(4095);
+        if (v < min_vaddr) min_vaddr = v;
+    }
+    if (min_vaddr == UINT64_MAX) min_vaddr = 0;
+    // Match MM_ARENA_PROGRAMS (0x400000000000) for ET_DYN PIE executables; 0 for ET_EXEC.
+    uint64_t default_base = (e_type == 2u) ? min_vaddr : UINT64_C(0x400000000000);
+    uint64_t load_bias = (has_base ? custom_base : default_base) - min_vaddr;
+
+    ShadowContentIdentity content = {.size = fsize};
+    sha256(file, fsize, content.sha256);
+
+    // Collect executable PT_LOAD segments.
+    typedef struct {
+        uint64_t vaddr, len, file_off;
+        ShadowShareRegionKey key;
+    } ExecSeg;
+    ExecSeg segs[64];
+    size_t seg_count = 0;
+    for (uint16_t i = 0; i < e_phnum && seg_count < 64; ++i) {
+        const unsigned char *ph = file + e_phoff + (size_t)i * e_phentsize;
+        uint32_t p_type = elf_u32(ph);
+        uint32_t p_flags = elf_u32(ph + 4);
+        if (p_type != 1u || !(p_flags & 1u)) continue; // PT_LOAD && PF_X
+        uint64_t p_offset = elf_u64(ph + 8);
+        uint64_t p_vaddr = elf_u64(ph + 16);
+        uint64_t p_filesz = elf_u64(ph + 32);
+        if (!p_filesz) continue;
+        uint64_t sv = p_vaddr & ~UINT64_C(4095);
+        uint64_t so = p_offset & ~UINT64_C(4095);
+        uint64_t sl = ((p_vaddr + p_filesz - sv) + UINT64_C(4095)) & ~UINT64_C(4095);
+        uint64_t start = sv + load_bias;
+        ShadowShareRegionKey key = shadow_share_content_key(&content, start, sl, so);
+        segs[seg_count++] = (ExecSeg){.vaddr = sv, .len = sl, .file_off = so, .key = key};
+    }
+
+    // Collect candidate function entries from e_entry, .symtab/.dynsym (STT_FUNC), and .eh_frame.
+    U64Vec entries = {0};
+    if (e_entry) u64vec_push(&entries, e_entry);
+
+    if (e_shoff && e_shentsize >= 64 && e_shnum &&
+        e_shoff <= fsize && (uint64_t)e_shnum <= (fsize - e_shoff) / e_shentsize) {
+        const unsigned char *shstr = NULL;
+        size_t shstr_sz = 0;
+        if (e_shstrndx < e_shnum) {
+            const unsigned char *s = file + e_shoff + (size_t)e_shstrndx * e_shentsize;
+            uint64_t off = elf_u64(s + 24), sz = elf_u64(s + 32);
+            if (off <= fsize && sz <= fsize - off) {
+                shstr = file + off;
+                shstr_sz = (size_t)sz;
+            }
+        }
+        for (uint16_t i = 0; i < e_shnum; ++i) {
+            const unsigned char *sh = file + e_shoff + (size_t)i * e_shentsize;
+            uint32_t sh_name = elf_u32(sh);
+            uint32_t sh_type = elf_u32(sh + 4);
+            uint64_t sh_addr = elf_u64(sh + 16);
+            uint64_t sh_offset = elf_u64(sh + 24);
+            uint64_t sh_size = elf_u64(sh + 32);
+            uint64_t sh_entsize = elf_u64(sh + 56);
+            if (sh_offset > fsize || sh_size > fsize - sh_offset) continue;
+            if ((sh_type == 2u || sh_type == 11u) && sh_entsize >= 24) {
+                // SHT_SYMTAB / SHT_DYNSYM
+                size_t nsyms = (size_t)(sh_size / sh_entsize);
+                for (size_t k = 0; k < nsyms; ++k) {
+                    const unsigned char *sym = file + sh_offset + k * (size_t)sh_entsize;
+                    uint8_t st_info = sym[4];
+                    uint16_t st_shndx = elf_u16(sym + 6);
+                    uint64_t st_value = elf_u64(sym + 8);
+                    if ((st_info & 0xfu) == 2u /* STT_FUNC */ && st_shndx != 0 && st_value != 0)
+                        u64vec_push(&entries, st_value);
+                }
+            } else if (shstr && sh_name < shstr_sz && strcmp((const char *)(shstr + sh_name), ".eh_frame") == 0) {
+                scan_eh_frame(file + sh_offset, (size_t)sh_size, sh_addr, &entries);
+            }
+        }
+    }
+
+    size_t added = 0;
+    if (entries.count > 0 && seg_count > 0) {
+        qsort(entries.items, entries.count, sizeof(uint64_t), cmp_u64);
+        size_t uniq = 0;
+        for (size_t i = 0; i < entries.count; ++i)
+            if (i == 0 || entries.items[i] != entries.items[i - 1]) entries.items[uniq++] = entries.items[i];
+
+        ShadowAotProfileUnit *grown = realloc(units, (unit_count + uniq + 1) * sizeof(*grown));
+        if (!grown) {
+            free(entries.items);
+            free(file);
+            free(path);
+            return -1;
+        }
+        units = grown;
+        for (size_t i = 0; i < uniq; ++i) {
+            uint64_t va = entries.items[i];
+            for (size_t s = 0; s < seg_count; ++s) {
+                if (va >= segs[s].vaddr && va < segs[s].vaddr + segs[s].len) {
+                    units[unit_count++] = (ShadowAotProfileUnit){
+                        .key = segs[s].key,
+                        .offset = va - segs[s].vaddr,
+                    };
+                    ++added;
+                    break;
+                }
+            }
+        }
+    }
+    printf("vmia-aot-build: --elf %s (bias 0x%llx): %zu exec segments, %zu function entries seeded\n",
+           path, (unsigned long long)load_bias, seg_count, added);
+    free(entries.items);
+    free(file);
+    free(path);
+    return 0;
+}
 
 // The file `path`: the regions of its content get their bytes.
 static void consider(const char *path) {
@@ -331,12 +714,18 @@ int main(int argc, char **argv) {
     WasmOptCtx wasm_opt_ctx = {.tool = "wasm-opt"};
     int opt_max = 0;
     unsigned target = SHADOW_ARCH_AARCH64, guest = 0;
-    int profiles = 0, first_file = argc;
+    int profiles = 0, elfs = 0, first_file = argc;
+    const char *elf_files[64];
     for (int i = 1; i < argc; ++i) {
         const char *arg = argv[i];
         if (!strcmp(arg, "-o") && i + 1 < argc) out = argv[++i];
         else if (!strcmp(arg, "--root") && i + 1 < argc) root = argv[++i];
-        else if (!strcmp(arg, "--cpu") && i + 1 < argc) options.cpu = argv[++i];
+        else if (!strcmp(arg, "--elf") && i + 1 < argc) {
+            const char *spec = argv[++i];
+            if (add_elf_units(spec)) return 1;
+            if (elfs < 64) elf_files[elfs] = spec;
+            ++elfs;
+        } else if (!strcmp(arg, "--cpu") && i + 1 < argc) options.cpu = argv[++i];
         else if (!strcmp(arg, "--window") && i + 1 < argc) options.window = argv[++i];
         else if (!strcmp(arg, "--wasm-opt") && i + 1 < argc) wasm_opt_ctx.tool = argv[++i];
         else if (!strcmp(arg, "--opt") && i + 1 < argc) {
@@ -372,7 +761,7 @@ int main(int argc, char **argv) {
             break;
         }
     }
-    if (!out || (!root && first_file == argc) || (root && first_file != argc)) usage();
+    if (!out || (!root && !elfs && first_file == argc) || (root && first_file != argc)) usage();
     if (!guest) guest = target == SHADOW_ARCH_WASM32 ? SHADOW_ARCH_X86_64 : target;
     // The translator of (guest, target).
     const AotTranslator *translator = NULL;
@@ -383,10 +772,23 @@ int main(int argc, char **argv) {
         fprintf(stderr, "vmia-aot-build: no translator of that guest for that target\n");
         return 2;
     }
-    if (!profiles && read_profile(stdin, "standard input")) return 1;
+    if (!profiles && !elfs && read_profile(stdin, "standard input")) return 1;
 
     if (collect_regions()) return 1;
     if (root) walk(root, 0);
+    for (int i = 0; i < elfs && i < 64; ++i) {
+        char *p = strdup(elf_files[i]);
+        if (p) {
+            char *at = strrchr(p, '@');
+            if (at && at[1]) {
+                char *endp = NULL;
+                (void)strtoull(at + 1, &endp, 0);
+                if (endp && *endp == '\0') *at = '\0';
+            }
+            consider(p);
+            free(p);
+        }
+    }
     for (int i = first_file; i < argc; ++i) consider(argv[i]);
     size_t found = 0;
     for (size_t r = 0; r < region_count; ++r) found += region_bytes[r] != NULL;
