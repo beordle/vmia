@@ -92,7 +92,7 @@ static int gone(pid_t pid) {
 static void second_instance(pid_t victim, int victim_fd, int report) {
     KernelInstanceShared *shared = new_shared();
     linux_broker_start(shared, &table_host, NULL, NULL); // returns in the second instance's first process
-    KernelLocalInstance local;
+    KernelLocalInstance local = {0}; // given zeroed (core/instance/instance.h)
     join(&local, shared, 0);
     // A forged record: the victim's host pid under a pid of this instance.
     int32_t forged = kernel_ptable_add_process(&local.processes, 0, 1, SIGCHLD, victim, 0, "forged");
@@ -107,7 +107,7 @@ int main(void) {
     KernelInstanceShared *shared = new_shared();
     linux_broker_start(shared, &table_host, NULL, NULL);
     // From here on, this is the instance's first process; the broker exits with its status.
-    KernelLocalInstance local;
+    KernelLocalInstance local = {0}; // given zeroed (core/instance/instance.h)
     int32_t first = join(&local, shared, 0);
     CHECK(first == 1, "the first process is pid %d", first);
 
@@ -122,7 +122,7 @@ int main(void) {
     if (pipe(ready) || pipe(finish)) return 2;
     pid_t sibling = fork();
     if (!sibling) {
-        KernelLocalInstance own;
+        KernelLocalInstance own = {0}; // given zeroed (core/instance/instance.h)
         join(&own, shared, first);
         int fd = open(path, O_RDONLY);
         lseek(fd, 10, SEEK_SET);
@@ -182,7 +182,7 @@ int main(void) {
         fflush(stdout);
         pid_t member = fork();
         if (!member) {
-            KernelLocalInstance own;
+            KernelLocalInstance own = {0}; // given zeroed (core/instance/instance.h)
             if (kind == 0) linux_broker_watch();
             else join(&own, shared, first);
             if (write(joined[1], "x", 1) != 1) _exit(3);

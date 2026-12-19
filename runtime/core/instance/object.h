@@ -110,7 +110,8 @@ typedef struct {
     uint32_t attaches;
 } KernelObjectHold;
 
-// In the instance's shared memory (core/instance/instance.h). Formatted by kernel_object_table_format.
+// In the instance's shared memory (core/instance/instance.h), given zeroed, and formatted by
+// kernel_object_table_format, which writes its header alone.
 typedef struct {
     _Atomic uint32_t lock;
     uint32_t records_used, holds_used; // never used beyond

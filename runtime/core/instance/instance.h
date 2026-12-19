@@ -493,9 +493,13 @@ typedef struct {
 // reads), else the one another process of the instance formatted (a fork child's). Either way the
 // process takes the instance's host CPU as its own (guest_host_cpu_adopt). `host` and `context`
 // are the host's part of the process table, `wake` its wake-ups (core/event/wake.h; NULL: none but
-// within a process). 0 or a negative Linux errno.
+// within a process). 0 or a negative Linux errno. `local` is given zeroed (a static's,
+// kernel_local_instance_alloc's, or as kernel_local_instance_destroy leaves it): its views of
+// shared descriptions and of tmpfs mounts are not written here, so that their pages (more than half
+// a megabyte) are touched only as they are used.
 int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared *shared, int format,
                                const KernelProcessTableHost *host, const KernelWakeHost *wake, void *context);
+// Lets go of what kernel_local_instance_init set up, and zeroes `local`.
 void kernel_local_instance_destroy(KernelLocalInstance *local);
 // A KernelLocalInstance of its own on the heap, zeroed, for a process whose view is not a static
 // (a test, a supervisor's short-lived view): its alignment is a cache line's (KernelPerf keeps its
