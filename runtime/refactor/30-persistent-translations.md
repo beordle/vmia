@@ -96,7 +96,7 @@ AOT 失败在三件事上（17-persistent-shadow.md 第 0 节）：整镜像翻�
 
 `vmia stop` 也存（Linux）。原来 broker 收到 `stop` 就在宿主上 SIGKILL pid 1，由 pid 1 结束的实例（ReDroid 的 init、一切常驻服务）从来存不下。现在 broker 把 `stop` 像其余命令一样交给第一个进程：它的控制线程先存（`ControlHost.keep`，与 `exit_process` 同一个 `keep_translations`），再答复客户端，然后像 SIGKILL 那样结束 pid 1（`stop_first`），broker 照旧随 pid 1 结束实例、以 137 返回。存的时候实例的其余进程还在跑、还在翻译，与 pid 1 先于其余成员退出时一样，共享银行的锁保证存下的是一致的一份。`stop` 必须不管 guest 在做什么都结束实例：交不过去（第一个进程还在做前一个命令）时 broker 立即杀 pid 1；交过去以后 broker 等 10 秒（`STOP_PATIENCE_NS`），pid 1 还在（冻住、卡住）就自己杀。in-process broker（`--debug window`）的 `stop_instance` 同样先存。check L 的 `shadow-cache-stop`/`shadow-cache-stopped`：带名字的实例跑一个常驻 shell，`vmia stop` 之后下一次运行采用了它存的翻译（旧的 broker 上下一次运行什么都没采用）。Windows（启动器 `TerminateJobObject`）和 macOS 的 `stop` 没有改，仍然不存。
 
-ReDroid 10（`tests/android/run_redroid_shadow.sh`，`VMIA_ANDROID_STATE` 保留状态目录）一次开机共享的翻译有 165 MB，超过默认上限，被丢掉（`too large, dropped`）；`--debug translation-cache-limit=1073741824` 时存下、下次采用 524288 项。这正是共享索引的容量（`SHADOW_SHARE_ENTRIES`，2^19）：索引满了，热启动仍翻译约 221 万次（129 万个不同的块地址），开机时间不变（15 秒）。剖析里翻译本来只占实例 CPU 的约 4%（43-android-devices.md），开机的时间不在翻译上。
+ReDroid 10（`tests/android/run_redroid_shadow.sh`，`VMIA_ANDROID_STATE` 保留状态目录）一次开机共享的翻译有 165 MB，超过默认上限，被丢掉（`too large, dropped`）；`--debug translation-cache-limit=1073741824` 时存下、下次采用 524288 项。这正是共享索引的容量（`SHADOW_SHARE_ENTRIES`，2^19）：索引满了，热启动仍翻译约 221 万次（129 万个不同的块地址），开机时间不变（15 秒）。剖析里翻译本来只占实例 CPU 的约 4%（43-android-devices.md），开机的时间不在翻译上。 后来 `SHADOW_SHARE_ENTRIES` 提到 2^21（区域 64 MiB 多，Linux 和 macOS 预留 256 MiB、按需触及；Windows 整块提交，上限随之提到 128 MiB）：开机不再把索引用满（`shared_full=0`），开机时间仍是 15–16 秒，再一次说明瓶颈不在翻译。
 
 ### 4.2 写法
 
