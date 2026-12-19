@@ -269,6 +269,12 @@ written_check() { # name want program [argument...]: vmia.wasm, in this $mode, a
     if [ -e "$written_want.ran" ]; then
         check "$written_name" 0 "$written_want" /dev/null -- run written "$@"
     else
+        # Named as check would name it, its mode's suffix included (the loop over '' and profile
+        # leaves mode=profile for written_others' first run).
+        case $mode in
+            profile) written_name="$written_name (profile)" ;;
+            aot) written_name="$written_name (ahead of time)" ;;
+        esac
         printf 'wasm: %s: does not run natively here, skipped\n' "$written_name"
     fi
 }
