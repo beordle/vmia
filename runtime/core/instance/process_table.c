@@ -1860,6 +1860,8 @@ int kernel_ptable_rlimit(KernelProcessTable *table, int32_t caller_pid, const Ke
 // Linux keeps the nice value per thread (task_struct): PRIO_PROCESS names one thread by its tid
 // (0: the caller), PRIO_PGRP every thread of the processes in a group, PRIO_USER every thread whose
 // real uid is the one named (kernel/sys.c). A process record is its first thread.
+enum { RLIMIT_NICE_ = 13 };
+
 static const KernelPidRecord *priority_group(KernelPidTable *records, const KernelPidRecord *task) {
     return task->kind == KERNEL_PID_THREAD ? live_process(records, task->tgid) : task;
 }
@@ -1923,7 +1925,10 @@ int kernel_ptable_setpriority(KernelProcessTable *table, int32_t caller_tid, con
             error = -LINUX_EPERM;
             continue;
         }
-        if (!cap_nice && nice < p->nice) {
+        // can_nice: lowering it takes CAP_SYS_NICE or room under the thread's RLIMIT_NICE (20 - nice).
+        const KernelPidRecord *group = priority_group(table->records, p);
+        uint64_t limit = group && (group->rlimits_set & (1u << RLIMIT_NICE_)) ? group->rlimits[RLIMIT_NICE_][0] : 0;
+        if (!cap_nice && nice < p->nice && (uint64_t)(20 - nice) > limit) {
             error = -LINUX_EACCES;
             continue;
         }

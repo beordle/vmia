@@ -1485,6 +1485,11 @@ static void check_priority_and_rlimit(void) {
     CHECK_EQ(kernel_ptable_getpriority(&table, child, 1, 0), 20); // the group (process 1 is in it) has nice 0 at best
     CHECK_EQ(kernel_ptable_setpriority(&table, child, NULL, 1, 0, 3), 0);
     CHECK_EQ(kernel_ptable_getpriority(&table, 1, 0, thread), 17); // every thread of the group
+    // Without CAP_SYS_NICE, as low as RLIMIT_NICE lets it: 20 - nice at most the soft limit.
+    uint64_t nice_limit[2] = {25, 25};
+    CHECK_EQ(kernel_ptable_rlimit(&table, child, NULL, 0, 13, nice_limit, NULL, 8 << 20, 1024, 1024), 0);
+    CHECK_EQ(kernel_ptable_setpriority(&table, thread, &user, 0, 0, -5), 0);
+    CHECK_EQ(kernel_ptable_setpriority(&table, thread, &user, 0, 0, -6), -LINUX_EACCES);
 
     free(records);
 }

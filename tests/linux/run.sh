@@ -462,7 +462,9 @@ expect shadow-android-clone-thread-files 0 timeout 30 $run --root / "$out/androi
 # munmap writes nothing below the guest's stack pointer, or does without when it cannot.
 expect shadow-android-stack-teardown 0 timeout 30 $run --root / "$out/android-stack-teardown"
 expect_line shadow-android-stack-teardown stdout PASSED
-expect shadow-android-thread-priority 0 timeout 30 $run --root / "$out/android-thread-priority"
+# As the guest's root, which gives itself RLIMIT_NICE and then gives root up.
+expect shadow-android-thread-priority 0 timeout 30 $run --user 0 --root / "$out/android-thread-priority"
+expect_line shadow-android-thread-priority stdout PASSED
 expect shadow-android-clone-process-shared 0 timeout 30 $run --debug window=chunked --root / "$out/android-clone-process-shared"
 expect shadow-android-futex-private-process 0 timeout 30 $run --debug window=chunked --root / "$out/android-futex-private-process"
 expect shadow-android-vfork-shared-files-exec 0 timeout 30 $run --debug window=chunked --root / "$out/android-vfork-shared-files-exec"
