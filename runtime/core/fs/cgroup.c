@@ -1168,6 +1168,23 @@ char *kernel_cgroup_proc_list(Instance *instance, size_t *length) {
     return text.text;
 }
 
+uint64_t kernel_cgroup_cpus_allowed(Instance *instance, int32_t tid) {
+    uint64_t cpus = all_cpus();
+    KernelCgroups *cg = instance ? instance->cgroups : NULL;
+    if (!cg || !instance->processes) return cpus;
+    lock(instance);
+    for (unsigned s = 0; s < KERNEL_CGROUP_HIERARCHIES; ++s) {
+        const KernelCgroupHierarchy *h = hierarchy_of(cg, s);
+        if (!h->used || h->version != V1 || !(h->controllers & (1u << C_CPUSET))) continue;
+        uint16_t member = kernel_ptable_cgroup_of(instance->processes, tid, s);
+        int node = member ? member - 1 : h->root;
+        if (node < KERNEL_CGROUP_NODES && cg->nodes[node].hierarchy == s + 1) cpus = cg->nodes[node].cpus;
+        break;
+    }
+    unlock(instance);
+    return cpus;
+}
+
 static int cg_describe_file(void *fs, const GuestFdResource *file, char *out, size_t cap) {
     if (!cg_owns(fs, file)) return -LINUX_ENOENT;
     const CgroupOpen *open = file->metadata;

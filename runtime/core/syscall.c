@@ -1231,8 +1231,8 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task,
     case 118: case 119: return (GuestSyscallResult){.value = 0}; // sched_setparam / sched_setscheduler
     case 120: return (GuestSyscallResult){.value = 0}; // sched_getscheduler (SCHED_OTHER)
     case 121: return (GuestSyscallResult){.value = sched_getparam_guest(memory, args[1])};
-    case 122: return (GuestSyscallResult){.value = 0}; // sched_setaffinity
-    case 123: return (GuestSyscallResult){.value = sched_getaffinity_guest(memory, args)};
+    case 122: return (GuestSyscallResult){.value = sched_setaffinity_guest(task, args)};
+    case 123: return (GuestSyscallResult){.value = sched_getaffinity_guest(task, args)};
     case 124: return (GuestSyscallResult){.value = sched_yield_guest(task)};
     case 125: return (GuestSyscallResult){.value = (args[0] == 1 || args[0] == 2) ? 99 : 0}; // sched_get_priority_max
     case 126: return (GuestSyscallResult){.value = (args[0] == 1 || args[0] == 2) ? 1 : 0};  // sched_get_priority_min
@@ -1569,8 +1569,8 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task,
     case 145: return (GuestSyscallResult){.value = 0}; // sched_getscheduler (SCHED_OTHER)
     case 146: return (GuestSyscallResult){.value = (args[0] == 1 || args[0] == 2) ? 99 : 0}; // sched_get_priority_max
     case 147: return (GuestSyscallResult){.value = (args[0] == 1 || args[0] == 2) ? 1 : 0};  // sched_get_priority_min
-    case 203: return (GuestSyscallResult){.value = 0}; // sched_setaffinity
-    case 204: return (GuestSyscallResult){.value = sched_getaffinity_guest(memory, args)};
+    case 203: return (GuestSyscallResult){.value = sched_setaffinity_guest(task, args)};
+    case 204: return (GuestSyscallResult){.value = sched_getaffinity_guest(task, args)};
     case 309: return (GuestSyscallResult){.value = getcpu_guest(memory, args)};
     case 99: return (GuestSyscallResult){.value = sysinfo_guest(memory, args[0])};
     case 275: return (GuestSyscallResult){.value = splice_guest(task, args[0], args[2])}; // splice

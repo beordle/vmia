@@ -22,7 +22,8 @@ The first public development line. Everything below is new to users of this repo
 - Control groups: the `cgroup` (v1), `cgroup2` and `cpuset` file systems as Linux's, one set of
   hierarchies per instance. `cgroup.procs` and `tasks` list and move processes and threads, an exited
   process leaves its cgroup at once (Android's init no longer waits 200 ms each time a service ends),
-  cpuset's `cpus` and `mems` follow Linux's rules; the controllers' other values are kept, not enforced.
+  cpuset's `cpus` and `mems` follow Linux's rules and bound what `sched_getaffinity` reports (the
+  host does not pin threads); the controllers' other values are kept, not enforced.
 - The memory controller's event interface of cgroup v1 (`memory.pressure_level`, `memory.oom_control`,
   `cgroup.event_control`), checked as Linux checks a registration: Android's lmkd now starts and stays up.
 - `reboot(2)`: a power off or halt ends the instance as its init killed by SIGINT (`vmia run`
@@ -121,6 +122,10 @@ The first public development line. Everything below is new to users of this repo
   and a snapshot no longer times out waiting for a child forked just before it.
 
 ### Fixed
+
+- Linux host: a process killed while it was reaping a child (a cgroup's processes killed together)
+  no longer leaves that child alive forever in the process table and in `cgroup.procs`; Android's
+  init no longer waits out its 200 ms retry window after such a kill.
 
 - An overlay root (`--upper`, a rootfs pack written to): `chmod` of `/proc/self/fd/N` for an `O_PATH`
   descriptor of a directory changes the directory, as bionic's `fchmodat(AT_SYMLINK_NOFOLLOW)` does it

@@ -151,6 +151,15 @@ typedef struct {
     uint32_t suppression[9];
 } KernelDarwinTaskPolicy;
 
+// A host child whose end a host process is taking in (kernel_ptable_reap_begin): its host process,
+// the guest process that ran in it (pid and identity; 0 for a host child that is no guest's) and
+// the host's wait status of its end.
+typedef struct {
+    int64_t host;
+    uint64_t identity;
+    int32_t pid, status;
+} KernelPidReaping;
+
 // One process or thread. A process record stands for the thread group and for its first
 // thread (whose tid is the pid); the other threads have records of their own.
 typedef struct {
@@ -203,6 +212,10 @@ typedef struct {
     // The thread's cgroup in each hierarchy (core/fs/cgroup.h): its node + 1, 0 for the hierarchy's
     // root; its creator's at clone and fork.
     uint16_t cgroup[KERNEL_CGROUP_HIERARCHIES];
+    // The thread's CPU mask as sched_setaffinity asked for it (Linux's user_cpus_ptr), 0 for none;
+    // its creator's at clone and fork. What it runs on is that within its cpuset's CPUs, or all of
+    // those when they have none of it (kernel_cgroup_cpus_allowed).
+    uint64_t affinity;
     uint32_t rlimits_set; // bitmask of resources 0..15 stored in rlimits[]
     uint64_t rlimits[16][2]; // per-process resource limits (soft, hard); RLIMIT_CORE uses core_limit
     int16_t oom_score_adj, oom_score_adj_min; // signal_struct values shared by a thread group
@@ -212,6 +225,9 @@ typedef struct {
     // reports of that host process (kernel_ptable_host_exited).
     uint32_t fatal_signal;
     uint32_t leader_exited; // the first thread ended, but this record still represents its group
+    // Process: the end of a host child its host process is taking in (kernel_ptable_reap_begin),
+    // which the report of its own host process's end finishes if it went first; 0 for none.
+    KernelPidReaping reaping;
     // The thread's credentials (core/task/cred.h; refactor/15-credentials.md): a process record holds
     // its first thread's. Only the thread itself changes them (kernel_cred_commit), under the lock.
     KernelCredentials cred;
@@ -838,8 +854,35 @@ void kernel_ptable_exit_usage(KernelProcessTable *table, int32_t pid, uint64_t u
 // the process table unlocked: everything the process held goes there (kernel_instance_process_gone),
 // for once the exit is out its parent may wait, end, and take the caller with it. Returns its pid,
 // or 0 when the table does not know the host process.
+// `unfinished` (when not NULL) is the end of a host child that host process was taking in when it
+// ended (kernel_ptable_reap_begin), 0 in its pid when none: the caller finishes it
+// (kernel_ptable_reaped_exited).
 int32_t kernel_ptable_host_exited(KernelProcessTable *table, int64_t host, int32_t status, uint64_t user_ns,
-                                  uint64_t system_ns, void (*release_locks)(void *, int32_t), void *context);
+                                  uint64_t system_ns, void (*release_locks)(void *, int32_t), void *context,
+                                  KernelPidReaping *unfinished);
+// A host process reaps its host children itself (Linux: its reaper thread), and between taking a
+// child's end from the host (which frees the child's host pid: no one else will see it) and the
+// table's taking it in (kernel_ptable_host_exited) it may itself be killed, together with that
+// child: KillProcessGroup kills a whole cgroup at once. So the reaper says what it is about to
+// take in first: host process `reaper` takes in the end of its host child `child`, with host wait
+// status `status`. kernel_ptable_reap_end, once the table has it, forgets it; the report of the
+// reaper's own end hands it out (`unfinished` above) if it was still there.
+void kernel_ptable_reap_begin(KernelProcessTable *table, int64_t reaper, int64_t child, int32_t status);
+void kernel_ptable_reap_end(KernelProcessTable *table, int64_t reaper);
+// The end of `reaping` that its reaper did not live to report (kernel_ptable_host_exited's
+// `unfinished`): its guest process ends, as kernel_ptable_host_exited ends one, unless it is the
+// same no more (another identity) or its end was taken in already. Returns its pid, or 0.
+// `unfinished` as kernel_ptable_host_exited's, for a reaper killed while reaping.
+int32_t kernel_ptable_reaped_exited(KernelProcessTable *table, const KernelPidReaping *reaping,
+                                    void (*release_locks)(void *, int32_t), void *context,
+                                    KernelPidReaping *unfinished);
+// sched_getaffinity's and sched_setaffinity's thread: `target` (0: the caller `caller_tid`) in the
+// caller's pid namespace, *tid its id in the table and *mask the mask it asked for (KernelPidRecord.
+// affinity). With `cred`, the caller is to change it: it may when its effective uid is the
+// thread's effective or real uid, or it has CAP_SYS_NICE (check_same_owner). 0, -ESRCH or -EPERM.
+int kernel_ptable_affinity(KernelProcessTable *table, int32_t caller_tid, const KernelCredentials *cred,
+                           int32_t target, int32_t *tid, uint64_t *mask);
+void kernel_ptable_set_affinity(KernelProcessTable *table, int32_t tid, uint64_t mask);
 // Process `pid` stopped by signal `signal`, or (`signal` 0) continued: its parent is told.
 void kernel_ptable_stopped(KernelProcessTable *table, int32_t pid, int signal);
 // Apply a job-control event from the native creator of this process allocation.

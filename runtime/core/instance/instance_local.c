@@ -357,17 +357,11 @@ int kernel_instance_ending(Instance *instance) {
     return first.state != KERNEL_PID_RUNNING && first.state != KERNEL_PID_STOPPED;
 }
 
-int32_t kernel_instance_process_gone(Instance *instance, int64_t host, int status, uint64_t user_ns,
-                                     uint64_t system_ns) {
-    if (!instance || !instance->processes) return 0;
-    keepers_process_gone(instance->keepers, host);
-    ProcessGone gone = {.instance = instance, .host = host};
-    int32_t pid = kernel_ptable_host_exited(instance->processes, host, status, user_ns, system_ns,
-                                          release_before_exit, &gone);
-    if (pid <= 0) return 0;
+// The table took in the end of guest process `pid` (> 0), whose host process was `host`.
+static void process_went(Instance *instance, int64_t host, int32_t pid, const ProcessGone *gone) {
     // A process that ended itself (kernel_process_exit) was a zombie before its host process went:
     // what it held goes now.
-    if (gone.first != pid) {
+    if (gone->first != pid) {
         release_process(instance, host, pid);
         reap_released(instance);
     }
@@ -376,7 +370,37 @@ int32_t kernel_instance_process_gone(Instance *instance, int64_t host, int statu
         kernel_wake_notify(instance->wake, &instance->events->host_requests, GUEST_EVENT_IN);
     }
     if (instance->task_exits) kernel_wake_notify(instance->wake, instance->task_exits, GUEST_EVENT_IN);
+}
+
+int32_t kernel_instance_process_gone(Instance *instance, int64_t host, int status, uint64_t user_ns,
+                                     uint64_t system_ns) {
+    if (!instance || !instance->processes) return 0;
+    keepers_process_gone(instance->keepers, host);
+    ProcessGone gone = {.instance = instance, .host = host};
+    KernelPidReaping unfinished;
+    int32_t pid = kernel_ptable_host_exited(instance->processes, host, status, user_ns, system_ns,
+                                          release_before_exit, &gone, &unfinished);
+    if (pid <= 0) return 0;
+    process_went(instance, host, pid, &gone);
+    // The host child whose end it was taking in when it was killed (kernel_ptable_reap_begin), and
+    // what that one was taking in, in turn.
+    while (unfinished.pid) {
+        KernelPidReaping reaping = unfinished;
+        keepers_process_gone(instance->keepers, reaping.host);
+        ProcessGone child = {.instance = instance, .host = reaping.host};
+        int32_t ended = kernel_ptable_reaped_exited(instance->processes, &reaping, release_before_exit, &child,
+                                                    &unfinished);
+        if (ended > 0) process_went(instance, reaping.host, ended, &child);
+    }
     return pid;
+}
+
+void kernel_instance_reap_begin(Instance *instance, int64_t reaper, int64_t child, int status) {
+    if (instance && instance->processes) kernel_ptable_reap_begin(instance->processes, reaper, child, status);
+}
+
+void kernel_instance_reap_end(Instance *instance, int64_t reaper) {
+    if (instance && instance->processes) kernel_ptable_reap_end(instance->processes, reaper);
 }
 
 int kernel_instance_process_host(Instance *instance, int32_t pid, int64_t *host) {

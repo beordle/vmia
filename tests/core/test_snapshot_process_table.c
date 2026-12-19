@@ -114,7 +114,7 @@ static void check_version_1(void) {
     CHECK_EQ(kernel_ptable_add_thread(&table, 2, 0, 604), 6);
     kernel_ptable_remove_thread(&table, 6);
     CHECK_EQ(kernel_ptable_add_process(&table, 0, 2, SIGCHLD_, 800, 801, NULL), 7);
-    CHECK_EQ(kernel_ptable_host_exited(&table, 800, 0, 123000000, 456000, NULL, NULL), 7);
+    CHECK_EQ(kernel_ptable_host_exited(&table, 800, 0, 123000000, 456000, NULL, NULL, NULL), 7);
     KernelWaitResult used;
     CHECK_EQ(kernel_ptable_wait_once(&table, 2, 7, KERNEL_WEXITED, &used, NULL), 7);
     records->terminals[0] = (KernelPidTerminal){5, 1, 1, 0};

@@ -90,6 +90,7 @@ static void reap_host_children(void *context) {
             if (host->ended) host->ended(instance, pid, status);
             kernel_instance_process_gone(instance, pid, status, time_ns(usage.ru_utime),
                                          time_ns(usage.ru_stime));
+            kernel_instance_reap_end(instance, (int64_t)getpid());
         }
     }
     pthread_mutex_unlock(&reaper.lock);

@@ -229,7 +229,9 @@ ENODEV，`/acct` 下的目录是 tmpfs 里的普通目录，`cgroup.procs` 是�
 - 每个线程在每个层级里属于一个 cgroup（`KernelPidRecord.cgroup[]`），新线程和 fork 的子进程继承创建者的，
   起初都在根。`cgroup.procs` 列活着的进程（每个一次，升序），`tasks`/`cgroup.threads` 列活着的线程，都按
   读者的 PID 命名空间显示；退出的进程不论是否已被回收都不在任何 cgroup 里（Linux 的 `cgroup_exit`），所以
-  init 的 kill 循环在进程死掉后立刻读空。写 pid 到 `cgroup.procs` 移动整个进程，写到 `tasks` 移动一个线程，
+  init 的 kill 循环在进程死掉后立刻读空。照 Linux 在 `do_exit` 里调用 `cgroup_exit`，一个进程从开始退出
+  （`exiting`）、收到致命信号（`fatal_signal`）或宿主进程已不在起就不再列出、也不算在 `cgroup.events` 的
+  populated 里（`process_table.c` 的 `cgroup_member`）。写 pid 到 `cgroup.procs` 移动整个进程，写到 `tasks` 移动一个线程，
   0 表示写者自己；没有这个线程 ESRCH；v1 要求写者 euid 为 0 或等于目标的 uid/suid（EACCES）。写长度为 0
   什么也不做。
 - mkdir 建 cgroup（父 cgroup 打开 `clone_children` 时继承 cpus/mems），名字 ≥ 64 字节 ENAMETOOLONG；rmdir
@@ -240,6 +242,13 @@ ENODEV，`/acct` 下的目录是 tmpfs 里的普通目录，`cgroup.procs` 是�
 - cpuset 的 cpus、mems 照 `update_cpumask`/`update_nodemask`/`validate_change`：顶层只读（EACCES），超出可能的
   CPU（这里即在线 CPU）ERANGE，超出顶层 EINVAL，子 cgroup 不在新值内 EBUSY，超出父 cgroup EACCES，有成员时
   清空 ENOSPC；cpus 或 mems 为空的 cpuset 不能移入（ENOSPC）。节点只有 0。
+- cpuset 约束线程的亲和性，照 Linux 6.2 起的 `user_cpus_ptr`：`sched_setaffinity` 保存线程要的掩码
+  （`KernelPidRecord.affinity`，新线程、fork 继承），与所在 cpuset 的 cpus 没有交集时 EINVAL；
+  `sched_getaffinity` 给"要的 ∩ cpuset"，为空时给 cpuset 的 cpus（`kernel_cgroup_cpus_allowed`）。cpuset 改了
+  cpus 之后，读到的立即按新值算，要的掩码保留，cpuset 放宽后又回来（原生 6.18 上对照过）。对别的线程要
+  同一 euid 或 `CAP_SYS_NICE`（EPERM），没有这个线程 ESRCH；长度小于 8 或不是 8 的倍数 EINVAL。没做：
+  宿主线程并不真的被绑在这些 CPU 上（放置是宿主的）；`/proc/PID/status` 的 `Cpus_allowed`（procfs，另行处理）
+  仍是全部在线 CPU；只有 v1 cpuset 层级约束，cgroup2 的 cpuset 控制器不约束。
 - 其他控制器文件（cpu.shares、cfs_quota_us、rt_runtime_us，memory.limit_in_bytes、swappiness，blkio.weight
   等）按 Linux 的范围检查和格式保存、显示，但不生效：线程的调度、放置和计量是宿主的。用量类文件恒为 0。
 - 目录和文件可以 chmod、chown（init.rc 的 `chown system system /dev/cpuset/foreground/tasks`），包括 bionic
@@ -254,7 +263,16 @@ ENODEV，`/acct` 下的目录是 tmpfs 里的普通目录，`cgroup.procs` 是�
 
 检查在 `tests/android/cgroup.c`（L）：原生以 root 挂一个具名 v1 层级、cgroup2 和 cpuset（宿主拒绝的挂载
 跳过并说明），vmia 一遍带参数 `strict`，三部分都必须挂上。它覆盖移动、继承、`tasks` 移动单个线程、
-killProcessGroup 式的 kill 循环、rmdir、cpuset 的各个错误码和 `O_PATH` chmod。
+killProcessGroup 式的 kill 循环、rmdir、cpuset 的各个错误码、cpuset 下的 `sched_getaffinity` 和 `O_PATH` chmod。
+
+kill 仍要等约 200 ms 的另一个原因：init 一次杀掉服务和它的子进程，在 Linux worker 上一个负责回收的宿主进程
+可能在 `wait4` 回收了子进程之后、报告之前被 SIGKILL，子进程的记录便永远活着，留在 `cgroup.procs` 里，之后的
+kill 什么也不做（调试构建里看到过）。现在回收者在 `wait4` 之前在自己的记录上标出它正在回收谁，它自己的结束被
+报告时把这个子进程的结束一并完成（07-instance.md，"A reaper that ends while reaping"）。`cgroup.c` 的
+`kill_group` 照 libprocessgroup 来 50 轮：服务进 `uid_0/pid_N`，带两个线程和两个各带线程的子进程，
+`kill(-pgid)`、`kill(pid)`，每 5 ms 读一次 `cgroup.procs`，最多 40 次，读空后 rmdir。原生 5/5 通过；旧的
+vmia（9480b1e9）7 次里 6 次在"读空"一项失败，修好后 9/9 通过；单独的计时实验里旧的约 1/20 轮留下一个幽灵，
+修好后 60 轮 0 个，平均每轮 1 次读取（原生也是 1 次）。
 
 `/proc/PID/cgroup`（也有 `/proc/PID/task/TID/cgroup`、`/proc/TID/cgroup`）按 Linux 的 `proc_cgroup_show`：
 每个 v1 层级一行 `ID:控制器,name=名字:路径`，新建的在前，ID 是层级的槽位 + 1；挂过 cgroup2 之后最后一行

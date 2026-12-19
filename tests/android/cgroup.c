@@ -7,7 +7,8 @@
 // cpuset's cpus and mems follow cpuset's rules (ENOSPC for a move into a cpuset without either,
 // EINVAL beyond the top cpuset's, EACCES beyond the parent's, EBUSY under a child's, ENOSPC to
 // empty one with members). libprocessgroup's
-// killProcessGroup is the loop at the end: read cgroup.procs, kill each, until it is empty.
+// killProcessGroup is the loop at the end: read cgroup.procs, kill each, until it is empty; and
+// kill_group runs it as init does, on a service whose processes die together, within its window.
 // Needs root (mount). With "strict" every mount must succeed; without it a section the host refuses
 // to mount is SKIPPED. Prints PASSED.
 
@@ -21,6 +22,7 @@
 #include <string.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/vfs.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -72,15 +74,18 @@ static int put_int(const char *dir, const char *name, long value) {
     return put(dir, name, text);
 }
 
+// The whole file: a host's root cgroup lists every thread of the machine, more than a page.
 static char *get(const char *dir, const char *name) {
-    static char text[4096];
+    static char text[1 << 20];
     char p[256];
     path(p, dir, name);
     int fd = open(p, O_RDONLY);
     CHECK(fd >= 0);
-    ssize_t n = read(fd, text, sizeof(text) - 1);
-    CHECK(n >= 0);
-    text[n] = 0;
+    size_t length = 0;
+    ssize_t n;
+    while ((n = read(fd, text + length, sizeof(text) - 1 - length)) > 0) length += (size_t)n;
+    CHECK(n == 0);
+    text[length] = 0;
     close(fd);
     return text;
 }
@@ -285,6 +290,87 @@ static void v1_named(void) {
     unmount_at("v1");
 }
 
+// libprocessgroup's KillProcessGroup, as Android's init runs it when a service ends or stops: the
+// service's processes are in uid_UID/pid_PID; it reads cgroup.procs, sends SIGKILL to each process
+// group and process listed, and polls again every 5 ms, 40 times at most, until the file is empty,
+// then removes the cgroup ("Successfully killed process cgroup ... in N ms"; else "Failed to kill
+// process cgroup"). Here the service has threads and forked children that have threads too, and the
+// whole group dies at once: a process whose parent dies with it must leave the file as well. Every
+// round must empty within the window, and the cgroup go.
+static void *kill_group_thread(void *arg) {
+    (void)arg;
+    for (;;) pause();
+    return NULL;
+}
+
+static void with_threads(int count) {
+    for (int i = 0; i < count; ++i) {
+        pthread_t thread;
+        CHECK(pthread_create(&thread, NULL, kill_group_thread, NULL) == 0);
+    }
+}
+
+static int procs_of(const char *dir, pid_t *ids, int max) {
+    char p[256];
+    path(p, dir, "cgroup.procs");
+    FILE *file = fopen(p, "re");
+    if (!file) return errno == ENOENT ? 0 : -1;
+    int count = 0, id;
+    while (count < max && fscanf(file, "%d\n", &id) == 1) ids[count++] = id;
+    fclose(file);
+    return count;
+}
+
+static void kill_group(void) {
+    char options[64];
+    snprintf(options, sizeof(options), "none,name=vmiakill%d", (int)getpid());
+    if (!mounted("kg", mount_at("kg", "cgroup", options))) return;
+    make("kg/uid_0");
+    for (int round = 0; round < 50; ++round) {
+        char dir[64];
+        snprintf(dir, sizeof(dir), "kg/uid_0/pid_%d", round);
+        make(dir);
+        int ready[2];
+        CHECK(pipe(ready) == 0);
+        pid_t service = fork();
+        CHECK(service >= 0);
+        if (!service) { // init's child: into its cgroup, a group of its own, then its children
+            if (put_int(dir, "cgroup.procs", 0)) _exit(1);
+            setpgid(0, 0);
+            with_threads(2);
+            for (int i = 0; i < 2; ++i)
+                if (!fork()) {
+                    with_threads(round % 4);
+                    for (;;) pause();
+                }
+            write(ready[1], "x", 1);
+            for (;;) pause();
+        }
+        char c;
+        CHECK(read(ready[0], &c, 1) == 1);
+        close(ready[0]);
+        close(ready[1]);
+        pid_t ids[64];
+        CHECK(procs_of(dir, ids, 64) == 3);
+        int count, retries = 40;
+        while ((count = procs_of(dir, ids, 64)) > 0) {
+            for (int i = 0; i < count; ++i) {
+                if (getpgid(ids[i]) == ids[i]) kill(-ids[i], SIGKILL);
+                kill(ids[i], SIGKILL);
+            }
+            if (retries-- <= 0) break;
+            usleep(5000);
+        }
+        if (count) fprintf(stderr, "round %d: %d processes remain after the window\n", round, count);
+        CHECK(count == 0);
+        CHECK(remove_dir(dir) == 0);
+        reap(service);
+        while (waitpid(-1, NULL, WNOHANG) > 0) {} // its children, when this is their reaper (pid 1)
+    }
+    CHECK(remove_dir("kg/uid_0") == 0);
+    unmount_at("kg");
+}
+
 static void v2(void) {
     if (!mounted("v2", mount_at("v2", "cgroup2", ""))) return;
     struct statfs fs;
@@ -305,10 +391,23 @@ static void v2(void) {
     CHECK(put("v2/vmiatest", "cgroup.subtree_control", "+nonesuch") == -EINVAL);
     CHECK(kill(child, SIGKILL) == 0);
     for (int i = 0; i < 100 && lines("v2/vmiatest", "cgroup.procs"); ++i) usleep(10000);
+    // Linux lists an exiting task no more (PF_EXITING) a moment before it leaves its css_set.
+    for (int i = 0; i < 100 && strncmp(get("v2/vmiatest", "cgroup.events"), "populated 0\n", 12); ++i) usleep(10000);
     CHECK(strncmp(get("v2/vmiatest", "cgroup.events"), "populated 0\n", 12) == 0);
     CHECK(remove_dir("v2/vmiatest") == 0);
     reap(child);
     unmount_at("v2");
+}
+
+// sched_getaffinity's mask of `pid`, as a 64-bit word.
+static unsigned long affinity_of(pid_t pid) {
+    unsigned long mask[16] = {0};
+    CHECK(syscall(SYS_sched_getaffinity, pid, sizeof(mask), mask) > 0); // bytes for the possible CPUs
+    return mask[0];
+}
+
+static int set_affinity(pid_t pid, unsigned long mask) {
+    return syscall(SYS_sched_setaffinity, pid, sizeof(mask), &mask) ? -errno : 0;
 }
 
 // cpuset: Android's /dev/cpuset. Linux leaves the controller's files prefixed when cpuset is already
@@ -350,6 +449,20 @@ static void cpuset(void) {
     CHECK(strcmp(get("cs/vmiatest", cpus), "0\n") == 0);
     pid_t child = waiter();
     CHECK(put_int("cs/vmiatest", "cgroup.procs", child) == 0);
+    // A member runs on its cpuset's CPUs (sched_getaffinity), and sched_setaffinity asks within them
+    // (EINVAL for a mask that meets none of them). The mask asked for stays across a change of the
+    // cpuset's cpus: within them when it meets them, else all of them (Linux 6.2's user_cpus_ptr).
+    CHECK(affinity_of(child) == 1);
+    if (online > 1) {
+        CHECK(set_affinity(child, 2) == -EINVAL);
+        CHECK(put("cs/vmiatest", cpus, "0-1") == 0);
+        CHECK(affinity_of(child) == 3);
+        CHECK(set_affinity(child, 2) == 0 && affinity_of(child) == 2);
+        CHECK(put("cs/vmiatest", cpus, "0") == 0 && affinity_of(child) == 1);
+        CHECK(put("cs/vmiatest", cpus, "0-1") == 0 && affinity_of(child) == 2);
+        CHECK(put("cs/vmiatest", cpus, "0") == 0);
+    }
+    CHECK(set_affinity(99999999, 1) == -ESRCH);
     CHECK(put("cs/vmiatest", cpus, "\n") == -ENOSPC); // emptied under a member
     CHECK(put("cs/vmiatest", cpus, "") == 0);            // a write of nothing does nothing
     make("cs/vmiatest/inner");
@@ -372,9 +485,14 @@ int main(int argc, char **argv) {
         printf("SKIPPED: needs root\n");
         return 0;
     }
+    // Outside any cpuset of its own a thread runs on every CPU online.
+    long online = sysconf(_SC_NPROCESSORS_ONLN);
+    unsigned long all = online >= 64 ? ~0UL : (1UL << online) - 1;
+    CHECK((affinity_of(0) & all) == all);
     snprintf(base, sizeof(base), "/tmp/vmia-cgroup-%d", (int)getpid());
     CHECK(mkdir(base, 0755) == 0);
     v1_named();
+    kill_group();
     v2();
     cpuset();
     CHECK(rmdir(base) == 0);

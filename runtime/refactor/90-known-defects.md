@@ -194,7 +194,8 @@ Everything here is compiled only: nothing of the shared `vmia` has run on a Mac 
 
 其他不一致：
 
-- `sysinfo` 是固定的假数据（16 GiB 内存）。`sched_getaffinity` 的掩码与 /proc/cpuinfo、/sys 一致（`kernel_online_cpus`）。
+- `sysinfo` 是固定的假数据（16 GiB 内存）。`sched_getaffinity` 的掩码是线程要的掩码与所在 v1 cpuset 的交集（43-android-devices.md，cgroup），但宿主线程并不绑在这些 CPU 上，`/proc/PID/status` 的 `Cpus_allowed` 仍是全部在线 CPU。
+- 回收者在 `wait4` 与报告之间被杀时补完子进程的结束只在 Linux worker 上做了（07-instance.md）；Darwin、Windows 的回收者没有检查过是否有同样的窗口。
 - `prlimit_guest` 调用 `GUEST_GETPID`（`linux.c:651`），是对宿主的隐含依赖。阶段 4a 消除。
 
 ## perf 事件

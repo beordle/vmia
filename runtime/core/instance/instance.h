@@ -575,6 +575,14 @@ void kernel_instance_kept(Instance *instance, int64_t host, int64_t keeper);
 // the id stays the dead process's, so nothing the keeper reads is another's.
 void kernel_instance_process_ending(Instance *instance, int64_t host);
 
+// Host process `reaper`, which reaps its own host children, is about to reap host child `child`,
+// which ended with host wait status `status`, and to report it (kernel_instance_process_gone);
+// kernel_instance_reap_end once it has. Should `reaper` be killed between the two (a cgroup's
+// processes are killed together), the report of its own end finishes the child's
+// (kernel_ptable_reap_begin): reaped, the child's host process can be seen ending by no one else.
+void kernel_instance_reap_begin(Instance *instance, int64_t reaper, int64_t child, int status);
+void kernel_instance_reap_end(Instance *instance, int64_t reaper);
+
 // The host process of live guest process `pid` (not a zombie, its host process not gone), as a
 // broker request names it: 0 with *host, or -ESRCH. What every import_handle starts with.
 int kernel_instance_process_host(Instance *instance, int32_t pid, int64_t *host);
