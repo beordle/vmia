@@ -110,7 +110,7 @@ static int start(RunSpec *spec, const char *state_dir) {
     if (unknown) {
         fprintf(stderr, "vmia: --debug %s: no such switch, or its value is missing or not wanted (--debug help lists them)\n",
                 unknown);
-        return INSTANCE_FAILED;
+        return EXIT_USAGE; // a command line vmia does not understand, whichever layer reads the switch
     }
     if (spec->detach && detach_paths(spec, state_dir)) return INSTANCE_FAILED;
     return instance_run(spec);

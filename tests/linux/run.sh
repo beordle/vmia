@@ -2270,6 +2270,11 @@ expect default-engine 0 $run --insn-policy $emulate --root / "$out/smoke" insn
 expect_line default-engine stdout 'cpuid-1-ecx 0'
 expect bad-policy 125 $run --insn-policy rdtsc=sometimes --root / "$out/smoke" insn
 expect bad-cpu 125 $run --cpu armv8 --root / "$out/smoke" insn
+# A --debug switch vmia does not know, or one without the value it takes, is a command line vmia
+# does not understand: 2, not the instance's failure (refactor/31-cli.md, section 3).
+expect debug-unknown 2 $run --debug no-such-switch --root / "$out/smoke"
+expect_line debug-unknown stderr 'vmia: --debug no-such-switch: no such switch, or its value is missing or not wanted (--debug help lists them)'
+expect debug-missing-value 2 $run --debug gdb --root / "$out/smoke"
 
 # Guest sockets through the instance's egress handler (runtime/core/net/egress.h), with a SOCKS5
 # server (tests/net/run.sh).

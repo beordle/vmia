@@ -48,7 +48,7 @@ EMBED_EXPORT("vmia_main") int vmia_main(int argc, char **argv) {
     const char *unknown = debug_options_set(spec->debug.items, spec->debug.count, instance_debug_options);
     if (unknown) {
         fprintf(stderr, "vmia: --debug %s: no such switch, or its value is missing or not wanted\n", unknown);
-        return INSTANCE_FAILED;
+        return 2; // a command line it does not understand, as cli/main.c says
     }
     int status = instance_start(spec);
     fflush(stderr);

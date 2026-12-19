@@ -5331,7 +5331,7 @@ static const DebugOptionInfo wasm_debug_options[] = {
     {"aot-profile", NULL, "record which blocks of which files the interpreter ran that no image made ahead of time has, for vmia-aot-build (vmia_aot_profile)"},
     {"aot-profile-hot", NULL, "record paths selected by the live x86-64 JIT for vmia-aot-build"},
     {"aot-jit", "[N]", "record hot blocks after N interpreter executions (default 16), including anonymous executable pages"},
-    {"jit-budget", "MIB", "the live JIT keeps modules of at most this many MiB of WebAssembly (default 64), letting go of the oldest beyond"},
+    {"jit-budget", "MIB", "the live JIT keeps modules of at most this many MiB of WebAssembly (a whole number from 0 to 4096; 0 or not given: 64), letting go of the oldest beyond"},
     {"core-layout", NULL, "use 47-bit core address layout (MM_ARENA..MM_ARENA_END) for 64-bit snapshot compatibility"},
     {"wayland", NULL, "with --gui: trace the display's Wayland requests on stderr"},
     {NULL, NULL, NULL},

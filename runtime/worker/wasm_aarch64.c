@@ -192,7 +192,7 @@ static const DebugOptionInfo aarch64_debug_options[] = {
     {"wayland", NULL, "with --gui: trace Wayland protocol messages"},
     {"unimpl", NULL, "print unimplemented/illegal AArch64 instruction words on SIGILL"},
     {"aot", "off|stats", "off: run every block in the interpreter; stats: print AOT vs interpreter block counts"},
-    {"jit-budget", "MIB", "the live JIT keeps modules of at most this many MiB of WebAssembly (default 64), letting go of the oldest beyond"},
+    {"jit-budget", "MIB", "the live JIT keeps modules of at most this many MiB of WebAssembly (a whole number from 0 to 4096; 0 or not given: 64), letting go of the oldest beyond"},
     {NULL, NULL, NULL},
 };
 const DebugOptionInfo *const instance_debug_options[] = {aarch64_debug_options, NULL};
