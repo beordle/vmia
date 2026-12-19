@@ -57,8 +57,10 @@ typedef struct KernelMountSpace {
 // string), makes what the mount needs in the instance (FUSE: takes the connection of the
 // descriptor "fd=" names, in the caller's `files`) and fills in record->key and
 // record->options; `unmount` gives that back once umount took the record away (`force`:
-// MNT_FORCE, which aborts what is in flight). `attach` builds this process's file system for a
-// record (an owned `fs`, its ops and root); `detach` gives one back once its mount is gone from
+// MNT_FORCE, which aborts what is in flight). `attach` builds the file system of a record for the
+// process whose file state is `files` (an owned `fs`, its ops and root), which need not be the
+// calling task's: a new worker attaches the mounts of the process it becomes before it runs it
+// (kernel_mount_space_join); `detach` gives one back once its mount is gone from
 // this process (the file system counts its own users, the open files among them, and goes when
 // the last one does). A type with `user_mountable` may be mounted by users other than root, when
 // its `mount` agrees (core/fs/sys_mount.h).
@@ -70,7 +72,7 @@ typedef struct KernelFsType {
                  KernelMountRecord *record);
     void (*unmount)(struct Instance *instance, const KernelMountRecord *record, int force);
     int (*attach)(struct Instance *instance, const KernelMountRecord *record, void **fs, const KernelFsOps **ops,
-                  KernelFsNode *root);
+                  KernelFsNode *root, const struct KernelFiles *files);
     void (*detach)(void *fs);
     void (*root_reference)(void *fs, KernelFsNode node, int retain);
     int (*busy)(struct Instance *instance, const KernelMountRecord *record);
@@ -88,6 +90,14 @@ enum { KERNEL_MOUNT_NAMESPACES = 128 };
 void kernel_mount_space_format(KernelMountSpace *space);
 uint32_t kernel_mount_space_inode(const KernelFiles *files);
 int kernel_mount_space_clone(struct KernelFiles *files, struct Instance *instance);
+// The namespace `files` is in, as another worker of the instance finds it (an exec record's or a
+// fork's handoff, core/task/exec_record.h): its place in the instance's table (0: the first) and
+// its inode, which says that the place still holds it.
+uint32_t kernel_mount_space_index(const struct KernelFiles *files, uint32_t *inode);
+// In a new worker, before it adopts descriptors or a working directory: `files` joins the namespace
+// at `index` (a hold of its own), if it is still the one of `inode`, and attaches its mounts
+// (kernel_files_sync). 0, or -ESTALE when that namespace is gone.
+int kernel_mount_space_join(struct KernelFiles *files, struct Instance *instance, uint32_t index, uint32_t inode);
 void kernel_mount_space_retain(KernelFsContext *files);
 void kernel_mount_space_release(KernelFsContext *files);
 // Process `pid` ended (core/instance/instance_local.c, release_process): each namespace but the

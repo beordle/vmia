@@ -2896,7 +2896,8 @@ static int tmp_type_busy(Instance *instance, const KernelMountRecord *record) {
 }
 
 static int tmp_type_attach(Instance *instance, const KernelMountRecord *record, void **out,
-                           const KernelFsOps **ops, KernelFsNode *root) {
+                           const KernelFsOps **ops, KernelFsNode *root, const struct KernelFiles *files) {
+    (void)files;
     KernelTmpFs view = {.store = instance->tmpfs, .table = instance->processes, .instance = instance};
     lock(&view);
     int error = -LINUX_ESTALE;

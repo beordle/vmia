@@ -722,6 +722,21 @@ if [ -n "$xvfb" ] && command -v python3 >/dev/null 2>&1; then
 else
     printf "wine smoke: the instance's screen skipped (no Xvfb or python3)\n"
 fi
+# A descriptor handed to a fork child and to a vfork child's execve, each a new worker, after the
+# process mounted a proc file system in a mount namespace of its own (smoke mount-fork,
+# core/task/exec_record.h): /dev/null of a start-up mount and a file of the new mount.
+mount_fork_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
+mount_fork_command="$mount_fork_command '$wine' '$worker' run $programs scratch $guest mount-fork"
+status=0
+(cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$mount_fork_command") >"$out/mount-fork.raw" 2>&1 </dev/null ||
+    status=$?
+tr -d '\r' <"$out/mount-fork.raw" >"$out/mount-fork.out"
+if [ "$status" -ne 0 ] || ! grep -qx PASSED "$out/mount-fork.out"; then
+    printf 'wine smoke: mount-fork failed (status %s):\n' "$status"
+    tail -n 20 "$out/mount-fork.out" | sed 's/^/    /'
+    problems=1
+fi
+
 printf 'wine smoke: %d checks passed, %d failed (%d known)\n' "$(wc -l <"$out/passed")" "$(wc -l <"$out/failed")" \
     "$(comm -12 "$out/failed" "$out/expected" | wc -l)"
 exit "$problems"

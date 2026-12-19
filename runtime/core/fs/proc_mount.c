@@ -133,9 +133,8 @@ static void proc_unmount(struct Instance *instance, const KernelMountRecord *rec
     (void)force;
 }
 
-// The procfs the calling process starts with, which a mount's view shows.
-static KernelProcFs *own_procfs(void) {
-    KernelFiles *files = kernel_current ? kernel_task_files(kernel_current) : NULL;
+// The procfs the process of `files` starts with, which a mount's view shows.
+static KernelProcFs *own_procfs(const KernelFiles *files) {
     for (unsigned i = 0; files && files->fs && i < files->fs->mount_count; ++i) {
         const KernelMount *mount = &files->fs->mounts[i];
         if (mount->ops == &kernel_procfs_ops && !mount->runtime_id && !((const KernelProcFs *)mount->fs)->process)
@@ -145,9 +144,9 @@ static KernelProcFs *own_procfs(void) {
 }
 
 static int proc_attach(struct Instance *instance, const KernelMountRecord *record, void **fs, const KernelFsOps **ops,
-                       KernelFsNode *root) {
+                       KernelFsNode *root, const struct KernelFiles *files) {
     (void)instance;
-    KernelProcFs *process = own_procfs();
+    KernelProcFs *process = own_procfs(files);
     if (!process) return -LINUX_ENODEV;
     KernelProcFs *view = calloc(1, sizeof(*view));
     if (!view) return -LINUX_ENOMEM;

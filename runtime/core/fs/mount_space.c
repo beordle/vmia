@@ -11,6 +11,7 @@
 #include "core/fs/binfmt_misc.h"
 #include "core/fs/cgroup.h"
 #include "core/fs/indexfs.h"
+#include "core/fs/overlayfs.h"
 #include "core/fs/tmpfs.h"
 #include "core/fs/power.h"
 #include "core/fs/kernfs.h"
@@ -58,6 +59,23 @@ const KernelFsType *kernel_fs_registered_type_at(uint32_t index) {
     return index < BIND_TYPE ? types[index] : NULL;
 }
 
+// Whether the directory `source` names, in an overlay the process started with (or a bind of one),
+// keeps its path (kernel_overlayfs_directory_fixed): 0, or -EOPNOTSUPP for one that may move.
+static int overlay_fixed(const KernelPath *source) {
+    const KernelMount *mount = source->mount;
+    if (mount->runtime_id && !mount->bind_origin) return -LINUX_EOPNOTSUPP;
+    KernelOpened opened = {0};
+    KernelFsNode node;
+    int error = mount->ops->open(mount->fs, source->node, source->rest, KOPEN_PATH | KOPEN_DIRECTORY, 0, NULL,
+                                 &opened);
+    if (!error) error = mount->ops->node_of(mount->fs, &opened.resource, &node);
+    kernel_opened_release(&opened);
+    if (error) return error;
+    int fixed = kernel_overlayfs_directory_fixed(mount->fs, node);
+    if (mount->ops->node_release) mount->ops->node_release(mount->fs, node);
+    return fixed ? 0 : -LINUX_EOPNOTSUPP;
+}
+
 int kernel_mount_bind_record(KernelMountRecord *record, const KernelPath *source) {
     const KernelMount *mount = source->mount;
     int tmpfs = mount->ops == &kernel_tmpfs_ops;
@@ -68,9 +86,15 @@ int kernel_mount_bind_record(KernelMountRecord *record, const KernelPath *source
         record->type = FUSE_BIND_TYPE;
         return kernel_fuse_bind_record(mount, record);
     }
-    if (!tmpfs && ((mount->runtime_id && !mount->bind_origin) ||
-                   (mount->ops != &kernel_indexfs_ops && mount->ops != &kernel_indexfs_serial_ops)))
+    // Other workers attach the bind by the directory's path in its mount (attach_bind): only where
+    // that path cannot change, an immutable directory or an overlay's directory of a lower layer.
+    if (mount->ops == &kernel_overlayfs_ops) {
+        int error = overlay_fixed(source);
+        if (error) return error;
+    } else if (!tmpfs && ((mount->runtime_id && !mount->bind_origin) ||
+                          (mount->ops != &kernel_indexfs_ops && mount->ops != &kernel_indexfs_serial_ops))) {
         return -LINUX_EOPNOTSUPP;
+    }
     int error = mount->ops->describe(mount->fs, source->node, (char *)record->options, sizeof(record->options));
     if (error) return error;
     size_t length = strlen((char *)record->options), rest = strlen(source->rest);
@@ -518,6 +542,31 @@ int kernel_mount_space_clone(KernelFiles *files, Instance *instance) {
     return 0;
 }
 
+uint32_t kernel_mount_space_index(const KernelFiles *files, uint32_t *inode) {
+    const KernelFsContext *context = files->fs;
+    *inode = kernel_mount_space_inode(files);
+    if (!context->mount_space || !context->mount_instance) return 0;
+    return (uint32_t)(context->mount_space - context->mount_instance->mounts);
+}
+
+int kernel_mount_space_join(KernelFiles *files, Instance *instance, uint32_t index, uint32_t inode) {
+    if (index) {
+        if (index >= KERNEL_MOUNT_NAMESPACES || lock(instance)) return -LINUX_ESTALE;
+        KernelMountSpace *space = &instance->mounts[index];
+        int gone = space->inode != inode || !space->refs;
+        if (!gone && space != files->fs->mount_space) {
+            ++space->refs;
+            put_space(instance, files->fs->mount_space);
+            files->fs->mount_instance = instance;
+            files->fs->mount_space = space;
+        }
+        unlock(instance);
+        if (gone) return -LINUX_ESTALE;
+    }
+    kernel_files_sync(files, instance);
+    return 0;
+}
+
 // ---- A process's view ---------------------------------------------------------------------------
 
 int kernel_mount_space_has_namespaces(Instance *instance) {
@@ -643,7 +692,7 @@ void kernel_files_sync(KernelFiles *state, struct Instance *instance) {
         } else if (type == &bind_type) {
             error = attach_bind(files, record, &fs, &ops, &root);
         } else {
-            error = type->attach(instance, record, &fs, &ops, &root);
+            error = type->attach(instance, record, &fs, &ops, &root, state);
         }
         if (error) continue;
         KernelMount *mount = kernel_files_mount(state, record->prefix, ops, fs, root, record->flags);

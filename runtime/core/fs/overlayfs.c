@@ -2040,6 +2040,12 @@ static int overlay_node_of(void *instance, const GuestFdResource *resource, Kern
     return 0;
 }
 
+int kernel_overlayfs_directory_fixed(void *instance, KernelFsNode node) {
+    KernelOverlayFs *fs = instance;
+    View view;
+    return !view_load(fs, node_at(fs, node), &view) && (view.merge & ~bit(0)) != 0;
+}
+
 static void overlay_node_release(void *instance, KernelFsNode node) {
     KernelOverlayFs *fs = instance;
     node_put(fs, node_at(fs, node));

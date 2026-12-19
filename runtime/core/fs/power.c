@@ -378,7 +378,8 @@ static void debug_unmount(Instance *i, const KernelMountRecord *record, int forc
     (void)i; (void)record; (void)force;
 }
 static int debug_attach(Instance *i, const KernelMountRecord *record, void **fs,
-                        const KernelFsOps **ops, KernelFsNode *root) {
+                        const KernelFsOps **ops, KernelFsNode *root, const struct KernelFiles *files) {
+    (void)files;
     (void)record;
     *fs = i;
     *ops = &debug_ops;

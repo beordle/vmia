@@ -1394,7 +1394,8 @@ static void cg_unmount(struct Instance *instance, const KernelMountRecord *recor
 }
 
 static int cg_attach(struct Instance *instance, const KernelMountRecord *record, void **fs, const KernelFsOps **ops,
-                     KernelFsNode *root) {
+                     KernelFsNode *root, const struct KernelFiles *files) {
+    (void)files;
     if (!instance || !instance->cgroups || record->key >= KERNEL_CGROUP_HIERARCHIES ||
         !instance->cgroups->hierarchies[record->key].used)
         return -LINUX_ENODEV;

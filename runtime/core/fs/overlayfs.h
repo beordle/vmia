@@ -142,6 +142,10 @@ uint64_t kernel_overlayfs_root_device(const KernelOverlayFs *fs);
 
 // The immutable backing identity of an open overlay directory, if it is one.
 int kernel_overlayfs_directory_id(const GuestFdResource *file, KernelNodeId *out);
+// Whether directory `node` of overlay `fs` (a KernelFsOps instance) merges a lower layer's, and so
+// keeps its path for as long as it is there: such a directory cannot be renamed (EXDEV, as above).
+// A bind mount of it may be recorded by that path (core/fs/mount_space.h, kernel_mount_bind_record).
+int kernel_overlayfs_directory_fixed(void *fs, KernelFsNode node);
 
 // As getdents, with the original volume inode numbers for merged directories.
 // The caller holds the file position lock and has checked for getdents.

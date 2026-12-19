@@ -910,7 +910,8 @@ static void tracefs_unmount(Instance *instance, const KernelMountRecord *record,
 }
 
 static int tracefs_attach(Instance *instance, const KernelMountRecord *record, void **fs, const KernelFsOps **ops,
-                          KernelFsNode *root) {
+                          KernelFsNode *root, const struct KernelFiles *files) {
+    (void)files;
     (void)instance, (void)record;
     *fs = NULL;
     *ops = &kernel_tracefs_ops;

@@ -37,6 +37,13 @@
 //   smoke immutable-changed
 //                    with that layer below an overlay: write /ready, then expect /etc/issue,
 //                    which the host changes once /ready appears, to fail to open with ESTALE
+//   smoke mount-fork as root, in a mount namespace of its own: mount a proc file system at run
+//                    time, open /dev/null and that mount's version file, and hand both to a fork
+//                    child and to a vfork child's execve (smoke mount-fork-child FD FD), which
+//                    each check them: /dev/null writes, version reads "Linux version". A
+//                    descriptor of a mount the process started with keeps its mount when the later
+//                    one comes before it in the process's table, and one of the later mount
+//                    finds it in the child
 
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -72,9 +79,11 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <sys/stat.h>
+#include <sys/mount.h>
 #include <sys/statfs.h>
 #include <sys/sysinfo.h>
 #include <sys/syscall.h>
+#include <sys/sysmacros.h>
 #include <sys/time.h>
 #include <sys/uio.h>
 #include <sys/utsname.h>
@@ -760,10 +769,32 @@ static void check_overlay_children(void) {
     if (dir >= 0) close(dir);
 }
 
+static int child_reads_bind(void) { return strcmp(contents("/overlay-bind/a"), "a") != 0; }
+
+// A bind mount of a directory the lower layer has (Android's apexd binds /system/apex/NAME on
+// /apex/NAME): it shows the directory, in this process and in a child, and goes with umount.
+static void check_overlay_bind(void) {
+    report("overlay-bind", mkdir("/overlay-bind", 0755) == 0 &&
+                               mount("/usr/lib", "/overlay-bind", NULL, MS_BIND, NULL) == 0 &&
+                               !strcmp(contents("/overlay-bind/a"), "a"),
+           strerror(errno));
+    report("overlay-bind-child", in_child_does(child_reads_bind), "a child reads the bound directory");
+    // A bind of that bind, as apexd binds /apex/NAME@VERSION on /apex/NAME.
+    report("overlay-bind-again", mkdir("/overlay-bind2", 0755) == 0 &&
+                                     mount("/overlay-bind", "/overlay-bind2", NULL, MS_BIND, NULL) == 0 &&
+                                     !strcmp(contents("/overlay-bind2/a"), "a") && umount("/overlay-bind2") == 0 &&
+                                     rmdir("/overlay-bind2") == 0,
+           strerror(errno));
+    report("overlay-bind-umount", umount("/overlay-bind") == 0 && !exists("/overlay-bind/a") &&
+                                      rmdir("/overlay-bind") == 0,
+           strerror(errno));
+}
+
 // A root that is an overlay: writes copy files of the lower layer up, removals leave whiteouts.
 static void check_overlay(void) {
     struct statfs root;
     report("overlay-statfs", statfs("/", &root) == 0 && root.f_type == 0x794c7630, "statfs of /");
+    check_overlay_bind();
     report("overlay-path-chmod", path_chmod_works("/usr"), "chmod /proc/self/fd/N of an O_PATH lower directory");
     struct stat before, after;
     int have_etc = stat("/etc", &before) == 0;
@@ -3144,6 +3175,73 @@ static long monotonic_ms(void) {
     return now.tv_sec * 1000 + now.tv_nsec / 1000000;
 }
 
+// mount-fork: `null` is /dev/null, whole (character device 1:3, writable), and `version` the
+// version file of a proc file system, read from its start.
+static int mount_fork_files(int null, int version) {
+    struct stat status;
+    char text[16] = {0};
+    return fstat(null, &status) == 0 && S_ISCHR(status.st_mode) && major(status.st_rdev) == 1 &&
+           minor(status.st_rdev) == 3 && write(null, "x", 1) == 1 &&
+           pread(version, text, sizeof(text) - 1, 0) > 0 && !strncmp(text, "Linux version", 13);
+}
+
+static int run_mount_fork_child(const char *null, const char *version) {
+    return mount_fork_files(atoi(null), atoi(version)) ? 0 : 1;
+}
+
+static int run_mount_fork(const char *self) {
+    // Natively the mount stays in a namespace of the test's own, out of the host's.
+    if (unshare(CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) {
+        printf("FAIL mount-fork: a mount namespace: %s\n", strerror(errno));
+        return 1;
+    }
+    // A prefix longer than /dev's: the new mount comes before /dev in a table kept longest first.
+    char dir[] = "/tmp/smoke-mount-fork-XXXXXX", path[64];
+    if (!mkdtemp(dir) || mount("proc", dir, "proc", 0, NULL)) {
+        printf("FAIL mount-fork: mount proc: %s\n", strerror(errno));
+        return 1;
+    }
+    snprintf(path, sizeof(path), "%s/version", dir);
+    int null = open("/dev/null", O_RDWR), version = open(path, O_RDONLY);
+    if (null < 0 || version < 0 || !mount_fork_files(null, version)) {
+        printf("FAIL mount-fork: the files: %s\n", strerror(errno));
+        return 1;
+    }
+    int failed = 0, status = 0;
+    pid_t child = fork();
+    if (child == 0) _exit(mount_fork_files(null, version) ? 0 : 1);
+    if (child < 0 || waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status)) {
+        printf("FAIL mount-fork-fork: child status %#x\n", (unsigned)status);
+        failed = 1;
+    } else {
+        printf("ok mount-fork-fork\n");
+    }
+    char null_number[16], version_number[16];
+    snprintf(null_number, sizeof(null_number), "%d", null);
+    snprintf(version_number, sizeof(version_number), "%d", version);
+    char *const args[] = {(char *)self, "mount-fork-child", null_number, version_number, NULL};
+    child = vfork();
+    if (child == 0) {
+        execv(self, args);
+        _exit(127);
+    }
+    status = 0;
+    if (child < 0 || waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status)) {
+        printf("FAIL mount-fork-exec: child status %#x\n", (unsigned)status);
+        failed = 1;
+    } else {
+        printf("ok mount-fork-exec\n");
+    }
+    close(null);
+    close(version);
+    if (umount(dir) || rmdir(dir)) {
+        printf("FAIL mount-fork: umount: %s\n", strerror(errno));
+        failed = 1;
+    }
+    if (!failed) printf("PASSED\n");
+    return failed;
+}
+
 // In the program execve started: ITIMER_REAL is still running, the POSIX timers are gone.
 static int run_itimer_exec(void) {
     struct itimerval current;
@@ -5063,6 +5161,8 @@ int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "child")) return run_child(argv[2]);
     if (argc == 2 && !strcmp(argv[1], "pause")) return pause();
     if (argc == 2 && !strcmp(argv[1], "itimer-exec")) return run_itimer_exec();
+    if (argc == 2 && !strcmp(argv[1], "mount-fork")) return run_mount_fork(argv[0]);
+    if (argc == 4 && !strcmp(argv[1], "mount-fork-child")) return run_mount_fork_child(argv[2], argv[3]);
     if (argc == 3 && !strcmp(argv[1], "overlay-lower")) return make_overlay_lower(argv[2]);
     if (argc == 2 && !strcmp(argv[1], "overlay")) {
         check_overlay();

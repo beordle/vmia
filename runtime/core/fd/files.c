@@ -1342,8 +1342,12 @@ int kernel_files_set_cwd_path(KernelFiles *files, KernelPath *path) {
 
 enum { STARTUP_MOUNT_KEY = 0x80000000u };
 
-static uint32_t mount_key(const KernelMount *mount, unsigned index) {
-    return mount->runtime_id ? mount->runtime_id : STARTUP_MOUNT_KEY | (index + 1);
+// A start-up mount's key is its mountinfo id, which every worker of the instance gives it as it
+// builds the same start-up table in the same order (kernel_files_mount), not its place in the
+// table: a run-time mount goes in before the shorter prefixes, so the places move with the mounts
+// a process made, and a worker that took them from another (a fork's or an exec's) has them later.
+static uint32_t mount_key(const KernelMount *mount) {
+    return mount->runtime_id ? mount->runtime_id : STARTUP_MOUNT_KEY | mount->mountinfo_id;
 }
 
 uint32_t kernel_files_mount_key(const KernelFiles *files, const GuestFdResource *file) {
@@ -1351,7 +1355,7 @@ uint32_t kernel_files_mount_key(const KernelFiles *files, const GuestFdResource 
     for (unsigned i = 0; context && i < context->mount_count; ++i) {
         const KernelMount *mount = &context->mounts[i];
         if (!mount->detached && mount->ops->owns && mount->ops->owns(mount->fs, file))
-            return mount_key(mount, i);
+            return mount_key(mount);
     }
     return 0;
 }
@@ -1375,7 +1379,7 @@ int kernel_files_adopt(const KernelFiles *files, uint32_t key, int64_t handle, u
     const KernelFsContext *context = files->fs;
     for (unsigned i = 0; key && context && i < context->mount_count; ++i) {
         const KernelMount *mount = &context->mounts[i];
-        if (mount_key(mount, i) == key && !mount->detached && mount->ops->adopt)
+        if (mount_key(mount) == key && !mount->detached && mount->ops->adopt)
             return mount->ops->adopt(mount->fs, handle, kflags, out);
     }
     return -LINUX_ENOENT;
@@ -1386,7 +1390,7 @@ int kernel_files_adopt_description(const KernelFiles *files, uint32_t key, Insta
     const KernelFsContext *context = files->fs;
     for (unsigned i = 0; key && context && i < context->mount_count; ++i) {
         const KernelMount *mount = &context->mounts[i];
-        if (mount_key(mount, i) == key && !mount->detached && mount->ops->adopt_description)
+        if (mount_key(mount) == key && !mount->detached && mount->ops->adopt_description)
             return mount->ops->adopt_description(mount->fs, instance, id, identity, out);
     }
     return -LINUX_ESTALE;

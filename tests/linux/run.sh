@@ -1779,6 +1779,21 @@ if selected shadow-cred-procmount; then
     expect_line shadow-cred-procmount-builtin stdout PASSED
     rm -rf "$dir"
 fi
+# A descriptor a process hands a fork child and an exec's new worker after it mounted a file system
+# at run time (smoke mount-fork, core/task/exec_record.h): the start-up mount it is of keeps its key
+# though the new mount comes before it in the table, and the child joins the mount namespace and
+# attaches the new mount before it adopts a descriptor of it. As root in a namespace of its own,
+# natively first.
+if selected shadow-mount-fork; then
+    if [ "$(id -u)" = 0 ] && unshare -m true 2>/dev/null; then
+        expect shadow-mount-fork-native 0 "$out/smoke" mount-fork
+        expect_line shadow-mount-fork-native stdout PASSED
+    else
+        printf 'shadow-mount-fork-native: skipped (needs root and a mount namespace natively)\n'
+    fi
+    expect shadow-mount-fork 0 $run --root / "$out/smoke" mount-fork
+    expect_line shadow-mount-fork stdout PASSED
+fi
 if selected shadow-cred-root; then
     dir=$cred_base/cred-shadow
     rm -rf "$dir"

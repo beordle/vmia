@@ -1430,7 +1430,7 @@ static void fuse_type_unmount(struct Instance *instance, const KernelMountRecord
 }
 
 static int fuse_type_attach(struct Instance *instance, const KernelMountRecord *record, void **out,
-                            const KernelFsOps **ops, KernelFsNode *root) {
+                            const KernelFsOps **ops, KernelFsNode *root, const struct KernelFiles *files) {
     FuseFs *fs = calloc(1, sizeof(*fs));
     if (!fs) return -LINUX_ENOMEM;
     int error = kernel_fuse_conn_view(instance, record->key, &fs->conn);
@@ -1439,8 +1439,7 @@ static int fuse_type_attach(struct Instance *instance, const KernelMountRecord *
         return error;
     }
     memcpy(&fs->options, record->options, sizeof(fs->options));
-    KernelTask *task = kernel_current;
-    fs->machine = task && task->process ? task->process->machine : GUEST_X86_64;
+    fs->machine = files->machine;
     // Linux numbers the anonymous devices of such mounts from 0:x; one per record keeps st_dev
     // apart from the other mounts'.
     fs->dev_minor = fs->options.reserved ? fs->options.reserved : 64 + record->id;
