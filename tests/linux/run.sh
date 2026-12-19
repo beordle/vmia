@@ -107,6 +107,8 @@ fi
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/clocks.c" -o "$out/clocks"
 # /dev/kmsg, the kernel's log (core/fs/kmsg.h).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/kmsg.c" -o "$out/kmsg"
+# /proc/PID/root (core/fs/procfs.c).
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/proc_root.c" -o "$out/proc_root"
 # personality(2) and arch_prctl's CPUID codes (runtime/refactor/57-ia32.md, "personality").
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/personality.c" -o "$out/personality"
 # Generic netlink's controller and sock_diag's inet_diag (runtime/refactor/10-network.md, "Generic
@@ -1332,6 +1334,10 @@ fi
 expect kmsg-native 0 "$out/kmsg"
 expect shadow-kmsg 0 $run --user 0 --root / "$out/kmsg" overtake
 expect_line shadow-kmsg stdout PASSED
+# /proc/PID/root as the host kernel's (tests/linux/proc_root.c).
+expect proc-root-native 0 "$out/proc_root"
+expect shadow-proc-root 0 $run --root / "$out/proc_root"
+expect_line shadow-proc-root stdout PASSED
 # NETLINK_GENERIC's nlctrl and NETLINK_SOCK_DIAG's answers as the host kernel's (tests/linux/genetlink.c,
 # sock_diag.c): the families and sockets the programs ask about are their own, the same on both.
 for diag in genetlink sock_diag; do

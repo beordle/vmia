@@ -16,6 +16,9 @@ The first public development line. Everything below is new to users of this repo
 
 ### Added
 
+- `/proc/PID/root`, the magic link to the process's root directory, as Linux has it: a path
+  through it is resolved from the root, through the mount table.
+
 - `/proc/PID/status` shows Linux's fields in Linux's order, the signal lines (`SigQ`, `SigPnd`,
   `ShdPnd`, `SigBlk`, `SigIgn`, `SigCgt`), `Umask`, `TracerPid` and `Seccomp` among them, of any
   process or thread; another process's `maps` and `statm` are readable to whoever ptrace's

@@ -308,6 +308,10 @@ logd 读 `/proc/kmsg`（原来不存在，日志里的 "Failed to open /proc/kms
 （`--user 0` 的 vmia 一遍）还读走、清除日志，改 `dmesg_restrict`，检查阻塞的 READ、部分读、多行记录和
 `/proc/kmsg`。快照不保存日志，也就不保存读者的位置。
 
+## /proc/PID/root
+
+Linux 的 `/proc/PID/root` 是指向进程根目录的魔法链接，原先 procfs 里根本没有它（`ls /proc/self/root` 报 ENOENT），经 `/proc/self/root/...` 访问文件的程序都失败。现在它是 procfs 进程目录里的一项（`LINK_ROOT`），规则同 `cwd`：只有进程自己可见（Linux 要求 ptrace 读权限，vmia 的 `cwd` 一向如此）。readlink 给出读者眼中的路径，读者就是进程自己，所以总是 `/`，chroot 之后也是；lstat 是符号链接，stat 是根目录；沿它走的路径作为绝对路径解析，经过挂载表（`/proc/self/root/proc` 是挂在 `/proc` 的 procfs，不是根文件系统里那个目录）。测试：`tests/linux/proc_root.c`（L 的 `proc-root-native` 和 `shadow-proc-root`），原生通过；修改之前 vmia 下十项全失败，之后通过。没有做的：别的进程的 `/proc/PID/root`（Linux 在有 ptrace 读权限时给出它根目录在读者眼中的路径），chroot 之后根在读者之外时的 `(unreachable)`。
+
 ## cgroup
 
 init 的 `SetupCgroups`（libprocessgroup 按 `cgroups.json`）挂 `/acct`（cpuacct）、`/dev/cpuctl`（cpu）、

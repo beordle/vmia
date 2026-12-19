@@ -927,7 +927,7 @@ typedef enum {
     FILE_AUXV, FILE_OOM_SCORE_ADJ, LINK_EXE, LINK_CWD, DIR_FD, DIR_TASK, DIR_FDINFO,
     FILE_UID_MAP, FILE_GID_MAP, FILE_SETGROUPS, DIR_NAMESPACES, LINK_USER_NAMESPACE,
     // LINK_USER_NAMESPACE + 1 and + 2 are the pid namespace links' inodes.
-    FILE_MEM = LINK_USER_NAMESPACE + 3, LINK_MOUNT_NAMESPACE, FILE_MOUNTINFO, FILE_MOUNTS, FILE_CGROUP,
+    FILE_MEM = LINK_USER_NAMESPACE + 3, LINK_MOUNT_NAMESPACE, FILE_MOUNTINFO, FILE_MOUNTS, FILE_CGROUP, LINK_ROOT,
 } ProcessEntry;
 
 // What a process's directory holds. `own`: only the process itself may read it.
@@ -951,6 +951,8 @@ static const struct {
     {"mountinfo", FILE_MOUNTINFO, KERNEL_DT_REG, 0}, {"mounts", FILE_MOUNTS, KERNEL_DT_REG, 0},
     {"mem", FILE_MEM, KERNEL_DT_REG, 0}, // whoever may trace it (core/fs/proc_mem.h)
     {"cgroup", FILE_CGROUP, KERNEL_DT_REG, 0}, // the thread's (core/fs/cgroup.h)
+    // The process's root directory, as cwd its working one: who may see it is cwd's.
+    {"root", LINK_ROOT, KERNEL_DT_LNK, 1},
 };
 
 static int userns_entry(ProcessEntry entry) {
@@ -2577,7 +2579,7 @@ static int procfs_open(void *instance, KernelFsNode dir, const char *relative, u
         return 0;
     }
     // The other links are followed by path (procfs_readlink); nothing else is left to open.
-    if (what == LINK_EXE || what == LINK_CWD) return -LINUX_ELOOP;
+    if (what == LINK_EXE || what == LINK_CWD || what == LINK_ROOT) return -LINUX_ELOOP;
     char *data;
     size_t length = 0;
     if ((error = process_file(fs, &target, what, &data, &length))) return error;
@@ -2728,7 +2730,8 @@ static int procfs_stat(void *instance, KernelFsNode dir, const char *relative, i
     case LINK_EXE:
         if (!nofollow && target.own && made_for_caller(fs) && fs->exe_file) return KERNEL_FS_STAT_OPENED;
         return directory_stat(out, process_ino(id, what), 0120777u, 1), 0;
-    case LINK_CWD: return directory_stat(out, process_ino(id, what), 0120777u, 1), 0;
+    case LINK_CWD:
+    case LINK_ROOT: return directory_stat(out, process_ino(id, what), 0120777u, 1), 0;
     case FILE_MEM: return directory_stat(out, process_ino(id, what), 0100600u, 1), 0;
     case FILE_MAPS:
         // Another's is read at open, by whoever may (process_file): its size is 0, as Linux's.
@@ -2821,6 +2824,13 @@ static int64_t procfs_readlink(void *instance, KernelFsNode dir, const char *rel
     if (what == LINK_CWD && !slash) {
         if (!files || !files->fs->cwd.mount) return -LINUX_ENOENT;
         return copy_link(files->fs->cwd.path, out, cap);
+    }
+    // Linux names it as the reader sees it (d_path from the reader's root), and the reader is the
+    // process itself (process_entries: cwd's rule), whose root is "/" to it, chroot or not. Followed
+    // as a path, it then leads through the mount table as any absolute path does.
+    if (what == LINK_ROOT && !slash) {
+        if (!files || files->fs->root_unavailable) return -LINUX_ENOENT;
+        return copy_link("/", out, cap);
     }
     if (what != DIR_FD || !slash) return -LINUX_EINVAL;
     int fd = descriptor_number(slash + 1);
