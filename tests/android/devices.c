@@ -1,5 +1,9 @@
 // Linux/Android device ABI smoke test. Run inside the guest and on Android kernels with ashmem.
+#define _GNU_SOURCE
 #include <errno.h>
+#include <sched.h>
+#include <signal.h>
+#include <sys/syscall.h>
 #include <fcntl.h>
 #include <linux/android/binder.h>
 #include <poll.h>
@@ -487,9 +491,53 @@ static void binder_thread_order(void) {
     CHECK(close(fd) == 0);
 }
 
+// A Binder endpoint belongs to the open file description, as Linux's binder_proc: a child the
+// node's owner forks shares the description, and its exit (or its exec, which closes it) is not
+// the owner's death. Android's debuggerd handler forks so to dump a service's process, and the
+// service then answered as dead (servicemanager: "service 'media.audio_policy' died").
+static int binder_death_order_forks;
+
+// debuggerd's pseudothread: a thread with a table of its own (no CLONE_FILES) that closes every
+// descriptor in it, then exits. x86-64 only: the child runs without a libc thread.
+#if defined(__x86_64__)
+static volatile int pseudothread_tid;
+static char *const exit_now[] = {"/proc/self/exe", "--exit", NULL};
+__attribute__((used, noreturn)) void devices_pseudothread(void) {
+    // It closes every descriptor of its own table, then forks with no exit signal (clone(0)), and
+    // the child execs (crash_dump): the child's process has the thread's table, in which the
+    // process's Binder descriptor no longer is.
+    for (int fd = 0; fd < 1024; ++fd) syscall(SYS_close, fd);
+    long child = syscall(SYS_clone, 0L, 0L, 0L, 0L, 0L);
+    if (!child) {
+        syscall(SYS_execve, exit_now[0], exit_now, NULL);
+        syscall(SYS_exit_group, 127);
+    }
+    if (child > 0) syscall(SYS_wait4, child, NULL, __WCLONE, NULL);
+    syscall(SYS_exit, 0);
+    __builtin_unreachable();
+}
+static void close_all_in_pseudothread(void) {
+    enum { STACK = 64 << 10 };
+    static char stack[STACK] __attribute__((aligned(16)));
+    pseudothread_tid = 1;
+    unsigned long flags = CLONE_VM | CLONE_THREAD | CLONE_SIGHAND | CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID;
+    long ret;
+    register long r10 __asm__("r10") = (long)&pseudothread_tid;
+    register long r8 __asm__("r8") = 0;
+    __asm__ volatile("syscall\n test %%rax, %%rax\n jnz 1f\n xor %%ebp, %%ebp\n call devices_pseudothread\n 1:"
+                     : "=a"(ret)
+                     : "a"(SYS_clone), "D"(flags), "S"(stack + STACK), "d"(0L), "r"(r10), "r"(r8)
+                     : "rcx", "r11", "memory");
+    CHECK(ret > 0);
+    while (pseudothread_tid) syscall(SYS_futex, &pseudothread_tid, 0 /* FUTEX_WAIT */, pseudothread_tid, NULL, NULL, 0);
+}
+#else
+static void close_all_in_pseudothread(void) {}
+#endif
+
 static void binder_death_order(void) {
-    int gate[2];
-    CHECK(pipe(gate) == 0);
+    int gate[2], back[2];
+    CHECK(pipe(gate) == 0 && pipe(back) == 0);
     int manager = binder_open();
     CHECK(ioctl(manager, BINDER_SET_CONTEXT_MGR, 0) == 0);
     pid_t child = fork();
@@ -507,6 +555,21 @@ static void binder_death_order(void) {
         binder_send(fd, BC_TRANSACTION, &tx, sizeof(tx));
         char done;
         CHECK(read(gate[0], &done, 1) == 1 && done == 'x');
+        if (binder_death_order_forks) {
+            // A plain fork, then a child sharing the descriptor table (CLONE_FILES), as debuggerd's
+            // create_vm_process makes one, where the platform runs that; then its pseudothread.
+            pid_t grandchild = fork();
+            if (!grandchild) _exit(0);
+            int status;
+            CHECK(grandchild > 0 && waitpid(grandchild, &status, 0) == grandchild && status == 0);
+            long shared = syscall(SYS_clone, (long)(CLONE_FILES | SIGCHLD), 0L, 0L, 0L, 0L);
+            if (!shared) _exit(0);
+            CHECK(shared > 0 || shared == -1);
+            if (shared > 0) CHECK(waitpid((pid_t)shared, &status, 0) == shared && status == 0);
+            close_all_in_pseudothread();
+            CHECK(write(back[1], "y", 1) == 1); // the manager looks for a death now
+            CHECK(read(gate[0], &done, 1) == 1 && done == 'z');
+        }
         _exit(0);
     }
 
@@ -525,6 +588,13 @@ static void binder_death_order(void) {
     memcpy(notification + sizeof(handle), &cookie, sizeof(cookie));
     binder_send(manager, BC_REQUEST_DEATH_NOTIFICATION, notification, sizeof(notification));
     CHECK(write(gate[1], "x", 1) == 1);
+    if (binder_death_order_forks) {
+        char seen_y;
+        CHECK(read(back[0], &seen_y, 1) == 1 && seen_y == 'y');
+        struct pollfd quiet = {.fd = manager, .events = POLLIN};
+        CHECK(poll(&quiet, 1, 200) == 0); // no BR_DEAD_BINDER: the owner lives
+        CHECK(write(gate[1], "z", 1) == 1);
+    }
     int status;
     CHECK(waitpid(child, &status, 0) == child && status == 0);
 
@@ -538,6 +608,7 @@ static void binder_death_order(void) {
     CHECK(seen == cookie);
     CHECK(close(manager) == 0);
     CHECK(close(gate[0]) == 0 && close(gate[1]) == 0);
+    CHECK(close(back[0]) == 0 && close(back[1]) == 0);
 }
 
 static void binder_trace(void) {
@@ -571,11 +642,14 @@ static void binder_trace(void) {
 }
 
 int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "--exit")) return 0; // devices_pseudothread's child
     ashmem();
     binder(argc > 1 && !strcmp(argv[1], "--delay-reply"));
     binder_refs();
     binder_capacity();
     binder_thread_order();
+    binder_death_order();
+    binder_death_order_forks = 1;
     binder_death_order();
     if (argc > 1 && !strcmp(argv[1], "--check-trace")) binder_trace();
     puts("android devices: ashmem and binder round trip passed");

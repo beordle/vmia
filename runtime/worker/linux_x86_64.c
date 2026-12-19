@@ -1176,15 +1176,17 @@ static void become_child_process(KernelTask *task, int32_t pid) {
     kernel_seccomp_after_fork(&self->process, task);
     forget_threads(self, &self->process.tasks, task); // after their filters went: a vfork child's task is not on it
     forget_ending(self);
-    // Linux's child has the forking thread's files: they are the process's now.
-    kernel_task_files_become_process(task, &self->kernel_files, &self->files);
     kernel_vfork_become(task, &self->process, release_vfork_chain);
     kernel_task_alone(task);
     linux_broker_watch(); // the watch it inherited names its parent
     linux_keeper_forked(); // the keeper does not survive fork
     linux_signals_forked(&self->signals);
     kernel_process_forked(task, pid, getpid(), gettid());
-    kernel_files_after_fork(&self->kernel_files, 1);
+    // Every description the parent prepared for the child is told it is the child's, with the
+    // child's pid: the forking thread's and, if it has its own, the process's, which then go.
+    kernel_files_after_fork_with(&self->kernel_files, kernel_task_files(task), 1);
+    // Linux's child has the forking thread's files: they are the process's now.
+    kernel_task_files_become_process(task, &self->kernel_files, &self->files);
     kernel_host_ready_resume(&worker.instance.host_ready);
     receive_signals(&self->process);
     if (kernel_ptable_needs_child_receiver(processes(), pid) && linux_signals_watch_children(&self->process))

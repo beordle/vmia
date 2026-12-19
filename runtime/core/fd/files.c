@@ -1531,33 +1531,43 @@ int kernel_files_fork_prepare_with(KernelFiles *files, KernelFiles *also, int32_
 
 void kernel_files_after_fork(KernelFiles *files, int in_child) { kernel_files_after_fork_with(files, NULL, in_child); }
 
-void kernel_files_after_fork_with(KernelFiles *files, KernelFiles *also, int in_child) {
-    if (in_child) also = NULL; // the child's are one set (kernel_task_files_become_process)
-    GuestFdTable *table = files->table;
-    if (in_child) {
-        guest_fd_table_forked(table); // position locks another thread of the parent held
-        kernel_file_locks_forked();   // table.lock & stack waiters from parent threads
+// A description that failed after_fork in a child goes from `files`: its descriptors, or its cwd.
+static void forget_in_child(KernelFiles *files, GuestFileDescription *file) {
+    if (file == files->fs->cwd_file) {
+        drop_cwd(files->fs);
+        const KernelMount *mount = root_mount(files->fs);
+        if (mount) kernel_files_set_cwd(files, mount, mount->root, 0);
+    } else {
+        close_file(files->table, file);
     }
+}
+
+void kernel_files_after_fork_with(KernelFiles *files, KernelFiles *also, int in_child) {
+    if (also == files) also = NULL;
+    KernelFiles *sets[2] = {files, also};
+    if (in_child) {
+        for (int set = 0; set < 2 && sets[set]; ++set) {
+            guest_fd_table_forked(sets[set]->table); // position locks another thread of the parent held
+        }
+        kernel_file_locks_forked(); // table.lock & stack waiters from parent threads
+    }
+    // The child is told of every description the parent prepared (kernel_files_fork_prepare_with),
+    // once each: those of the forking thread's own files, which become the process's
+    // (kernel_task_files_become_process), and those of the process's, which the child lets go of.
     size_t count;
     GuestFileDescription **found = descriptions_with(files, also, 0, &count);
     if (found) {
         for (size_t index = 0; index < count; ++index) {
             GuestFileDescription *file = found[index];
             const GuestFdResource *resource = guest_file_resource(file);
-            if (resource->ops->after_fork(resource->metadata, in_child) < 0 && in_child) {
-                if (file == files->fs->cwd_file) {
-                    drop_cwd(files->fs);
-                    const KernelMount *mount = root_mount(files->fs);
-                    if (mount) kernel_files_set_cwd(files, mount, mount->root, 0);
-                } else {
-                    close_file(table, file);
-                }
-            }
+            if (resource->ops->after_fork(resource->metadata, in_child) < 0 && in_child)
+                for (int set = 0; set < 2 && sets[set]; ++set) forget_in_child(sets[set], file);
         }
         for (size_t i = 0; i < count; ++i) guest_file_release(found[i]);
         free(found);
     }
-    if (in_child) guest_fd_close_on_fork(table);
+    if (in_child)
+        for (int set = 0; set < 2 && sets[set]; ++set) guest_fd_close_on_fork(sets[set]->table);
 }
 
 // The absolute guest path of `file` when `mount`'s file system describes it: the mount's prefix,

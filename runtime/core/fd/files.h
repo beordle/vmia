@@ -279,8 +279,10 @@ int kernel_files_install(GuestFdTable *table, KernelOpened *opened, uint64_t kfl
 // with the process's files as the child has them. Each open file description is told once,
 // however many descriptors refer to it; in the child, the descriptors of one that fails close.
 void kernel_files_after_fork(KernelFiles *files, int in_child);
-// The same in the parent of a fork by a thread with files of its own (`also`, as
-// kernel_files_fork_prepare_with's).
+// The same for a fork by a thread with files of its own (`also`, as kernel_files_fork_prepare_with's),
+// in the parent and in the child: the child, once it has its own pid and before the thread's files
+// become its process's (kernel_task_files_become_process), so that what only the process's held is
+// let go of as a child's copy, not as the parent's.
 void kernel_files_after_fork_with(KernelFiles *files, KernelFiles *also, int in_child);
 // A new process in the same worker retains the context with CLONE_FS. Otherwise
 // it gets private cwd, root, and umask, and reattaches runtime mounts as needed.
