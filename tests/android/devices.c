@@ -897,7 +897,8 @@ static void binder_trace(void) {
 
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "--exit")) return 0; // devices_pseudothread's child
-    ashmem();
+    // --binder: the Binder checks alone (runtime/tools/wine_smoke.sh, where ashmem's purge fails).
+    if (argc < 2 || strcmp(argv[1], "--binder")) ashmem();
     binder(argc > 1 && !strcmp(argv[1], "--delay-reply"));
     binder_file_kinds();
     binder_refs();
@@ -909,6 +910,7 @@ int main(int argc, char **argv) {
     binder_death_order_forks = 1;
     binder_death_order();
     if (argc > 1 && !strcmp(argv[1], "--check-trace")) binder_trace();
-    puts("android devices: ashmem and binder round trip passed");
+    puts(argc > 1 && !strcmp(argv[1], "--binder") ? "android devices: binder round trip passed"
+                                                    : "android devices: ashmem and binder round trip passed");
     return 0;
 }

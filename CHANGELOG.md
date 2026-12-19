@@ -24,6 +24,13 @@ The first public development line. Everything below is new to users of this repo
   `VMIA_ANDROID_SCREEN=720x1280`). On Linux (X11, headless), the browser page
   (`?gui=COMMAND&gui-settings=screen=WxH,wayland=off`: the page's touches are fingers, a finger keeps
   its slot), Windows (run under wine only) and macOS (compiled only).
+- ReDroid 10 x86-64 starts on the Windows x64 worker (run under wine: `tests/android/run_redroid_windows.sh`,
+  the root one rootfs pack) as far as init, logd, servicemanager and the HALs; the 32-bit zygote does
+  not run there yet, so it does not reach `sys.boot_completed`. On the way, fixed for every host: a
+  descriptor of a start-up mount (such as `/dev/null`) or of a mount made at run time reaches a fork
+  child or an exec's new worker after the process mounted something (it was refused, and the child
+  ended); bind mounts of directories of an overlay root's lower layer (`apexd`'s
+  `/system/apex/NAME`); and on Windows, Binder's buffer maps (`mmap` of `/dev/binder` was `EBADF`).
 - Supplementary groups up to Linux's 65536 (`NGROUPS_MAX`), where there were 32: `setgroups`,
   `getgroups`, `/proc/PID/status`, fork, threads, `execve` and snapshots keep them; more than 65536
   is `EINVAL`. `/proc/PID/status` shows `Groups:` as Linux does when there are none (a space).

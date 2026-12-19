@@ -148,7 +148,43 @@ system_server。一路修的都是 Linux 人格本身，每项先有原生通过
 另一次手动运行时 `dumpsys activity processes` 有 34 个进程记录，`service list` 有 149 个服务，当前用户为 0。
 脚本要下载的镜像不在 CI 里，它和 `run_redroid_hv.sh` 一样手动运行。32 位 x86 的 zygote 与应用没有运行过。
 
-macOS x86_64、Windows 和 WebAssembly 上这些修复只编译过，未运行 ReDroid。
+macOS x86_64 和 WebAssembly 上这些修复只编译过，未运行 ReDroid。Windows 见下节。
+
+## x86-64 ReDroid 在 Windows worker 上（wine）
+
+`sh tests/android/run_redroid_windows.sh BUILD_DIR/vmia-engine-test.exe REDROID_ROOTFS` 在 Linux 宿主上用 wine
+运行 Windows x64 worker（`build_windows.sh --engine-test`：wine 没有 AppContainer）。wine 没有 NTFS 扩展属性，
+Windows 宿主目录记不下客体文件的属主（`VMIA.OWNER`），所以整个根打成一个 rootfs 包（`pack_rootfs.py`，属主、
+模式和链接在记录里），以 `--root PACK:rw` 运行，改动在内存的 tmpfs 上层。`/system` 因此不再是单独的
+immutable 挂载，而是 overlay 根的一部分；脚本对 vendor 属性的改动与 Linux 的相同。
+`launch_tmpfs_init.c --kmsg FILE` 从第一条记录起把 `/dev/kmsg` 抄到 `/boot-probe`，实例因 init 请求重启而
+提前结束时 init 的日志也还在。Linux worker 以同一个包启动（同样的命令行）在本机约 20 秒到
+`sys.boot_completed=1`，所以下面各项是 Windows worker 自己的问题，修在它们该在的层：
+
+- **fork 子进程收不下描述符**（每个 `fork` 的子进程报 "cannot adopt the file descriptors"）：挂载键与交接里的挂载命名空间，
+  见"init 使用的文件系统"。
+- **apexd 不能 bind `/system/apex/NAME`**（`EOPNOTSUPP`，于是没有 `/apex/com.android.runtime`，`linker64` 找不到，
+  几乎所有服务 exec 失败）：上一节的 overlay bind。Linux worker 用同一个包时也失败，是包根的问题而非 Windows 的。
+- **Binder 的 mmap 是 `EBADF`**（`ProcessState` 打不开驱动，init 在 `InitBinder` 中 abort，重启到 bootloader）：
+  Binder 的缓冲区是 `host_memory_create` 的内存对象，在 Windows 上是 section，而 `MmSource` 没有说它是内存对象，
+  Windows 的映射把它当宿主文件的句柄（`GetFileSizeEx` 失败）。`MmSource.memory_object` 说明这一点，Windows
+  像映射 tmpfs 文件的 section 那样映射它；POSIX 宿主上那是 memfd，本来就能当文件映射。`devices.c --binder`
+  在 wine 下全部通过（检查 S）；`devices.c` 的 ashmem 部分在 wine 下 purge 检查失败，见 90-known-defects.md。
+- **zygote64 映射 boot.art 是 `EACCES`**（`mmap(0x70dfa000, 2650112, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_FIXED, fd, 0)`，
+  ART 退回无镜像运行）：Windows 对宿主文件和内存对象（tmpfs 文件）的私有映射是 section 的写时复制视图，视图只能
+  从 64 KiB 粒度开始，且它占的粒度里不能有别的客体内存；ART 先保留一段地址，再在不对齐的地址上 `MAP_FIXED`。
+  放不下视图时，私有映射现在是文件当时内容的拷贝（`map_private_copy`），与没有宿主句柄的文件（包里的文件）
+  一样：之后对文件的写不改变它（Linux 下尚未写过的页会看到）。`smoke` 的 `mmap-private-fixed-file`、
+  `mmap-private-fixed-tmp`：原生、Linux worker 通过，旧 Windows worker `EACCES`，现在通过（检查 S）。
+
+现在的进度（wine 9.0，本机 4 个 vCPU）：init 两个阶段、ueventd、apexd、logd、servicemanager、hwservicemanager、
+vndservicemanager、keystore、vold、netd 等起来，`vmia exec` 能运行 `getprop` 和 toybox；`zygote_secondary`
+（`app_process32`）以 127 退出：Windows worker 不运行 IA-32 程序（57-ia32.md 第 7 节），而它的 `onrestart`
+重启 64 位 zygote，于是 zygote、surfaceflinger、audioserver 等一直重启，没有 system_server，没有
+`sys.boot_completed`。其余 32 位服务（OMX、cas、drm、mediadrm、cameraserver、mediaserver）同样以 127 退出。
+`logcat -d` 在 wine 下没有输出（尚未查）。rootfs 包没有文件 capabilities（`security.capability` 只在宿主目录的
+`user.vmia.capability` 和 tmpfs 里），所以 surfaceflinger 在包根上没有 `CAP_SYS_NICE`。只在 wine 下运行过，
+真正的 Windows 没有运行过。
 
 ## 屏幕与触摸屏
 

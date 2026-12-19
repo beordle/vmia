@@ -166,6 +166,10 @@ typedef struct MmSource {
     unsigned mapping_flags; // additional GuestRegion flags set by a device
     unsigned forbidden_access; // device protection bits mprotect cannot add
     int shared_no_write; // a shared view may never gain write access (e.g. a sealed memfd)
+    // `host_file` is a memory object (core/host_memory.h: a section on Windows), not a host file's
+    // handle, though no tmpfs file holds it (`object`): a device's own memory (Binder's buffer).
+    // A host maps it as itself, as a tmpfs file's.
+    int memory_object;
     // What the file is (core/instance/object.h), for a shared mapping: a tmpfs file, whose bytes are a
     // memory object (KernelFileOps.memory_object), whose handle is `host_file` and whose size is
     // `length` (a section on Windows, which a host maps as itself rather than as a file's), or a

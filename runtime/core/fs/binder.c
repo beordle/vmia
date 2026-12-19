@@ -2090,7 +2090,7 @@ static int64_t binder_mmap(void *object, const uint64_t args[6], KernelFileMap m
         if (!result && !view) result = -LINUX_ENOMEM;
         if (!result) {
             uint64_t shared[6] = {args[0], size, args[2], (args[3] & ~(uint64_t)0x0f) | 1, args[4], 0};
-            MmSource source = {.host_file = handle, .length = size, .shared_no_write = 1,
+            MmSource source = {.host_file = handle, .length = size, .shared_no_write = 1, .memory_object = 1,
                                .forbidden_access = GUEST_WRITE, .mapping_flags = GUEST_DONTFORK};
             int64_t address = map(context, shared, &source);
             if (address >= 0) {

@@ -194,6 +194,43 @@ static void check_memory_low(const char *self) {
     if (fd >= 0) close(fd);
 }
 
+// A private file mapping at any page of a range the program reserved, MAP_FIXED from offset 0: ART
+// maps its boot image so, at the address the image names (0x70dfa000 in ReDroid's), which need not
+// be on a 64 KiB boundary (a Windows view's). The mapping reads the file, and the program's writes
+// stay its own.
+static int private_fixed_reads(const char *path) {
+    enum { PAGE = 4096, SIZE = 3 * PAGE };
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    unsigned char want[SIZE];
+    if (fd < 0 || pread(fd, want, SIZE, 0) != SIZE) {
+        if (fd >= 0) close(fd);
+        return 0;
+    }
+    unsigned char *reserved = mmap(NULL, 1 << 20, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    unsigned char *at = reserved == MAP_FAILED ? MAP_FAILED : reserved + 0x13000;
+    int ok = at != MAP_FAILED &&
+             mmap(at, SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, 0) == at && !memcmp(at, want, SIZE);
+    unsigned char before = want[PAGE];
+    if (ok) at[PAGE] = (unsigned char)(before + 1);
+    unsigned char now = 0;
+    ok = ok && at[PAGE] == (unsigned char)(before + 1) && pread(fd, &now, 1, PAGE) == 1 && now == before;
+    if (reserved != MAP_FAILED) munmap(reserved, 1 << 20);
+    close(fd);
+    return ok;
+}
+
+static void check_memory_private_fixed(const char *self) {
+    report("mmap-private-fixed-file", private_fixed_reads(self), "a private MAP_FIXED mapping of the program's file");
+    char path[] = "/tmp/smoke-private-XXXXXX";
+    int fd = mkstemp(path);
+    unsigned char bytes[3 * 4096];
+    for (size_t i = 0; i < sizeof(bytes); ++i) bytes[i] = (unsigned char)(i * 13 + 1);
+    int written = fd >= 0 && write(fd, bytes, sizeof(bytes)) == (ssize_t)sizeof(bytes);
+    if (fd >= 0) close(fd);
+    report("mmap-private-fixed-tmp", written && private_fixed_reads(path), "a private MAP_FIXED mapping of a /tmp file");
+    if (fd >= 0) unlink(path);
+}
+
 static void check_memory(void) {
     char *small = malloc(100);
     char *large = malloc(1 << 20);
@@ -5197,6 +5234,7 @@ int main(int argc, char **argv) {
     check_memory();
     check_memory_high();
     check_memory_low(argv[0]);
+    check_memory_private_fixed(argv[0]);
     check_code();
     check_transaction();
     check_files();

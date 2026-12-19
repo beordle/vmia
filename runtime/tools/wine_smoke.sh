@@ -737,6 +737,22 @@ if [ "$status" -ne 0 ] || ! grep -qx PASSED "$out/mount-fork.out"; then
     problems=1
 fi
 
+# Binder (tests/android/devices.c --binder, core/fs/binder.c): its buffer is a memory object the
+# worker maps as a section (MmSource.memory_object), then round trips, files, references, death
+# notices and the thread pool across guest processes. Its ashmem checks are left out here: the
+# purge check fails under wine (90-known-defects.md, "ashmem purge under wine").
+"$zig" cc -target x86_64-linux-musl -O1 -static "$repository/tests/android/devices.c" -o "$out/android-devices"
+binder_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
+binder_command="$binder_command '$wine' '$worker' run $programs scratch /t/android-devices --binder"
+status=0
+(cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$binder_command") >"$out/binder.raw" 2>&1 </dev/null || status=$?
+tr -d '\r' <"$out/binder.raw" >"$out/binder.out"
+if [ "$status" -ne 0 ] || ! grep -q 'binder round trip passed' "$out/binder.out"; then
+    printf 'wine smoke: binder failed (status %s):\n' "$status"
+    tail -n 20 "$out/binder.out" | sed 's/^/    /'
+    problems=1
+fi
+
 printf 'wine smoke: %d checks passed, %d failed (%d known)\n' "$(wc -l <"$out/passed")" "$(wc -l <"$out/failed")" \
     "$(comm -12 "$out/failed" "$out/expected" | wc -l)"
 exit "$problems"
