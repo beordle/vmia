@@ -1066,12 +1066,13 @@ int64_t mm_remap(const MmSpace *space, const uint64_t args[6]) {
 }
 
 // Whether a region with `flag` overlaps [start, start + size).
+// The regions of the range alone (guest_region_overlapping), not every region: mprotect, munmap and
+// madvise ask this on each call, and a process of ART has thousands of mappings.
 static int touches(const GuestMemory *memory, uint64_t start, uint64_t size, unsigned flag) {
-    for (const GuestRegion *p = guest_region_next(memory, NULL); p; p = guest_region_next(memory, p)) {
-        GuestRegion region = *p;
-        if ((region.permissions & flag) && region.start.value < start + size && start < region.start.value + region.size)
-            return 1;
-    }
+    uint64_t end = start + size < start ? UINT64_MAX : start + size;
+    for (const GuestRegion *p = guest_region_overlapping(memory, start, end, NULL); p;
+         p = guest_region_overlapping(memory, start, end, p))
+        if (p->permissions & flag) return 1;
     return 0;
 }
 
@@ -1234,11 +1235,11 @@ int mm_sync(const MmSpace *space, uint64_t start, uint64_t length, uint64_t flag
     if (!space->host->sync) return 0;
     // Only shared file mappings have anything to write back.
     uint64_t end = start + size;
-    for (const GuestRegion *p = guest_region_next(memory, NULL); p; p = guest_region_next(memory, p)) {
+    for (const GuestRegion *p = guest_region_overlapping(memory, start, end, NULL); p;
+         p = guest_region_overlapping(memory, start, end, p)) {
         GuestRegion region = *p;
         uint64_t low = region.start.value, high = low + region.size;
-        if ((region.permissions & (GUEST_SHARED | GUEST_ANONYMOUS)) != GUEST_SHARED || low >= end || high <= start)
-            continue;
+        if ((region.permissions & (GUEST_SHARED | GUEST_ANONYMOUS)) != GUEST_SHARED) continue;
         uint64_t from = low > start ? low : start, to = high < end ? high : end;
         int error = space->host->sync(space, from, to - from, flags);
         if (error) return error;
