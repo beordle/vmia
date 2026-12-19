@@ -1055,7 +1055,7 @@ export class WebGPUVk {
     const bpp = webgpuFormatBytesPerPixel(img.format);
     const bpr = Math.max(bytesPerRow || 0, width * bpp);
     const extent = is1D ? [width] : [width, h];
-    if (buf.shadow && bpr * h <= buf.shadow.byteLength && typeof this.#device.queue.writeTexture === 'function') {
+    if (!buf.gpuWritten && buf.shadow && bpr * h <= buf.shadow.byteLength && typeof this.#device.queue.writeTexture === 'function') {
       this.#device.queue.writeTexture(
         {texture: img.texture, mipLevel: mip, origin},
         buf.shadow.subarray(0, bpr * h),
@@ -1065,8 +1065,33 @@ export class WebGPUVk {
       return 0;
     }
     const enc = this.#device.createCommandEncoder();
+    const alignedBpr = Math.max(256, Math.ceil(bpr / 256) * 256);
+    if (h > 1 && bpr !== alignedBpr) {
+      // Repack rows on GPU into a 256-byte-aligned scratch buffer so copyBufferToTexture is valid.
+      const repacked = this.#device.createBuffer({
+        size: alignedBpr * h,
+        usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+      });
+      const rowCopy = (width * bpp + 3) & ~3;
+      for (let row = 0; row < h; ++row) {
+        const srcOff = row * bpr;
+        if (srcOff + rowCopy <= buf.size) {
+          enc.copyBufferToBuffer(buf.gpu, srcOff, repacked, row * alignedBpr, rowCopy);
+        }
+      }
+      enc.copyBufferToTexture(
+        {buffer: repacked, bytesPerRow: alignedBpr, rowsPerImage: h},
+        {texture: img.texture, mipLevel: mip, origin},
+        extent,
+      );
+      this.#device.queue.submit([enc.finish()]);
+      if (typeof this.#device.queue.onSubmittedWorkDone === 'function') {
+        this.#device.queue.onSubmittedWorkDone().then(() => repacked.destroy());
+      }
+      return 0;
+    }
     enc.copyBufferToTexture(
-      {buffer: buf.gpu, bytesPerRow: Math.ceil(bpr / 256) * 256},
+      {buffer: buf.gpu, ...(h > 1 ? {bytesPerRow: alignedBpr, rowsPerImage: h} : {})},
       {texture: img.texture, mipLevel: mip, origin},
       extent,
     );
@@ -1774,12 +1799,21 @@ export class WebGPUVk {
       : f.endsWith('x3') ? 12
       : f.endsWith('x2') ? (f.startsWith('float32') || f.startsWith('uint32') || f.startsWith('sint32') ? 8 : f.includes('16') ? 4 : 2)
       : (f.startsWith('float32') || f.startsWith('uint32') || f.startsWith('sint32') ? 4 : 2));
-    const safeVBufs = (desc.vertexBuffers || []).map(vb => {
+    const attrBaseOffsets = [];
+    const safeVBufs = (desc.vertexBuffers || []).map((vb, vbi) => {
+      attrBaseOffsets[vbi] = 0;
       if (!vb || !vb.arrayStride || !vb.attributes) return vb;
       const paddedStride = (vb.arrayStride & 3) !== 0 ? ((vb.arrayStride + 3) & ~3) : vb.arrayStride;
+      // Vulkan allows attribute.offset >= arrayStride (e.g. non-interleaved attribute streams in
+      // one buffer); WebGPU requires offset < arrayStride, so hoist the base shift into setVertexBuffer().
+      let minOff = Infinity;
+      for (const a of vb.attributes) { if (a.offset < minOff) minOff = a.offset; }
+      const baseShift = (Number.isFinite(minOff) && minOff >= paddedStride) ? minOff : 0;
+      attrBaseOffsets[vbi] = baseShift;
       const attrs = [];
       for (const a of vb.attributes) {
-        const avail = paddedStride - a.offset;
+        const relOff = a.offset - baseShift;
+        const avail = paddedStride - relOff;
         if (avail < 2) continue;
         let fmt = a.format;
         if (vFmtBytes(fmt) > avail) {
@@ -1787,7 +1821,7 @@ export class WebGPUVk {
           else if (fmt.startsWith('uint32')) fmt = avail >= 12 ? 'uint32x3' : avail >= 8 ? 'uint32x2' : 'uint32';
           else if (fmt.startsWith('sint32')) fmt = avail >= 12 ? 'sint32x3' : avail >= 8 ? 'sint32x2' : 'sint32';
         }
-        attrs.push({...a, format: fmt});
+        attrs.push({...a, offset: relOff, format: fmt});
       }
       return {...vb, arrayStride: paddedStride, attributes: attrs};
     });
@@ -1895,7 +1929,7 @@ export class WebGPUVk {
     if (ptVsMod) usedBindings.set('3:31', 'uniform');
     const hasDrawParams = Boolean(vsCode && vsCode.includes('_vmia_draw_params'));
     const fsWritesStorage = Boolean(fsWgsl && fsWgsl.includes('var<storage, read_write>'));
-    const vbMeta = (desc.vertexBuffers || []).map(vb => (vb ? {stepMode: vb.stepMode, stride: vb.arrayStride || 0, divisor: vb.divisor || 0} : null));
+    const vbMeta = (desc.vertexBuffers || []).map((vb, vbi) => (vb ? {stepMode: vb.stepMode, stride: vb.arrayStride || 0, divisor: vb.divisor || 0, attrBaseOffset: attrBaseOffsets[vbi] || 0} : null));
     const hasDivisor = vbMeta.some(v => v && v.divisor > 1);
     const constAlphaColor = Boolean(desc.blendStates && desc.blendStates.some(bs => bs && bs.blendEnable &&
       (bs.srcColorFactor === 12 || bs.srcColorFactor === 13 || bs.dstColorFactor === 12 || bs.dstColorFactor === 13)));
@@ -3753,6 +3787,7 @@ export class WebGPUVk {
 
   #bindVertexBuffer(slot, b, off, vm = null) {
     if (!b) return;
+    off += (vm?.attrBaseOffset || 0);
     const origStride = vm?.stride || 0;
     const paddedStride = (origStride > 0 && (origStride & 3) !== 0) ? ((origStride + 3) & ~3) : origStride;
     if (paddedStride !== origStride && b.shadow && off < b.shadow.byteLength) {
