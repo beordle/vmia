@@ -798,11 +798,11 @@ and `AmbientCapabilitiesTest.ClearedOnFilePriv`, which reads a child's `/proc/PI
 child's name changes, a moment Linux's `execve` also reaches before it commits the new credentials
 (`begin_new_exec`), and failed once in a loaded run.
 
-What the root sweep found and is not in it: `posix_acl_test` (77 cases: POSIX ACLs are not modelled),
-`mq_test` (POSIX message queues), file capabilities (`security.capability`), device nodes on tmpfs
-(`mknod` of a device with `CAP_MKNOD`), four cases that mount a tmpfs under the harness's long
-work directory (a mount point of 64 bytes or more is `ENAMETOOLONG`, runtime/refactor/90-known-defects.md;
-`statx` on a mount root and a deleted tmpfs directory), the other mount cases (`statfs`'s mount flags, `stat` through bind
+Since then it has also `posix_acl_test`'s tmpfs cases (POSIX ACLs, runtime/refactor/15-credentials.md
+section 26), `mknod_test`'s device cases (section 27) and `statx` on tmpfs mount roots under the
+harness's long work directory (mount points of up to 255 bytes). What the root sweep found and is
+not in it: `posix_acl_test` on overlays (a guest cannot mount an overlay), `mq_test` (POSIX message
+queues), file capabilities (`security.capability`), the other mount cases (`statfs`'s mount flags, `stat` through bind
 and overlay mounts, `/proc/PID/mounts` after `chroot`, a user and mount namespace together in
 `clone`, overlay), sysfs `rename`, and a job-control case that needs the test to lead no session
 (`runtime/refactor/15-credentials.md`, section 11). The committed native results

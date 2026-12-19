@@ -1479,6 +1479,14 @@ if selected shadow-cred-root; then
     # root by default: set*id, capabilities, prctl, groups, DAC, the sticky bit and kill.
     expect "shadow-cred-root" 0 cred -- root "$dir/root"
     expect_line "shadow-cred-root" stdout PASSED
+    # Device nodes on a tmpfs the guest mounts: their numbers, their drivers, nodev and CAP_MKNOD.
+    mkdir -m 755 "$dir/devnode"
+    expect "shadow-cred-devnode" 0 cred -- devnode "$dir/devnode"
+    expect_line "shadow-cred-devnode" stdout PASSED
+    # POSIX ACLs on a tmpfs the guest mounts: set and get, the mode, a named user, chmod, inheritance.
+    mkdir -m 755 "$dir/acl"
+    expect "shadow-cred-acl" 0 cred -- acl "$dir/acl"
+    expect_line "shadow-cred-acl" stdout PASSED
     expect "shadow-cred-whoami" 0 cred -- whoami
     expect_line "shadow-cred-whoami" stdout 'uid=0 euid=0 suid=0 gid=0 egid=0 secure=0'
     # --user: a plain user, without capabilities, owning the host's files and what it makes.

@@ -207,6 +207,11 @@ void kernel_devfs_give_terminal(KernelDevFs *fs, const GuestFdResource *file);
 
 extern const KernelFsOps kernel_devfs_ops;
 
+// Opens the character device `major`:`minor` as a device node of another file system names it
+// (Linux's chrdev_open): the memory devices of devfs (1:3 null, 1:5 zero, 1:7 full, 1:8 random,
+// 1:9 urandom). -LINUX_ENXIO for a number no driver here has, as Linux for one nobody registered.
+int kernel_chrdev_open(uint32_t major, uint32_t minor, uint64_t kflags, KernelOpened *out);
+
 // ---- sysfs and the default /etc files ---------------------------------------------------------
 
 // Neither has state: mount them with a NULL instance.

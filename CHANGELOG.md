@@ -96,6 +96,12 @@ The first public development line. Everything below is new to users of this repo
   set-user-ID and set-group-ID bits (Alpine's `/etc/shadow` is `root:shadow` again), and every guest
   user, not only root, can list `vmia shell`'s `/`. Images imported before keep their old view until
   imported again.
+- POSIX ACLs on in-memory file systems (`tmpfs`, `/dev/shm`): `system.posix_acl_access` and
+  `system.posix_acl_default` are kept, decide who may open, search, make and remove files, change
+  with `chmod`, and a directory's default ACL gives new files their permissions instead of the umask.
+- Device nodes on in-memory file systems: `mknod` of a character or block device with `CAP_MKNOD`;
+  `/dev`'s memory devices (null, zero, full, random, urandom) open by their numbers, any other is
+  `ENXIO`, and none opens on a `nodev` mount. `mount(MS_REMOUNT)` changes a mount's flags.
 - `msync`, `mincore`, `mlock` and `madvise` treat a `PROT_NONE` mapping as mapped; `execve` takes an
   ELF executable whose header has no size or version, or whose program headers lie outside its
   loaded segments, as Linux does.
@@ -170,6 +176,9 @@ The first public development line. Everything below is new to users of this repo
   `getdents` with a buffer that is only partly writable fails with `EFAULT`; `lseek(SEEK_END)` on
   `/proc` files fails with `EINVAL`; a write to `/proc/self/uid_map`, `gid_map` or `setgroups` ends
   at a NUL.
+- `mount(2)` takes mount points of up to 255 bytes, not 63; `socket` and `socketpair` refuse an
+  unknown family (`EAFNOSUPPORT`), type or flag (`EINVAL`) as Linux does, and a raw socket wants
+  `CAP_NET_RAW` and a protocol.
 - A blocking `read`, `write`, `ioctl`, `sendfile` or `splice` that another thread's `close` races
   keeps working on the file it started with, as on Linux.
 - A `write` to an in-memory file by a process without `CAP_FSETID` clears its set-user-ID bit (and

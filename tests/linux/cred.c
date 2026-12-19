@@ -37,6 +37,13 @@
 //                        user.* names, values of 3000 and 60000 bytes (what the file system takes),
 //                        a list longer than 4096 bytes, and, with CAPS 1 (the host lets this user set
 //                        it: root), security.capability. Prints the same natively and under vmia
+//   cred acl DIR         as root: a tmpfs mounted on DIR keeps POSIX ACLs: set, get, the mode they
+//                        give, a named user's access, chmod, a default ACL's inheritance
+//   cred devnode DIR     as root: a tmpfs mounted on DIR (an empty directory) holds device nodes:
+//                        mknod of 1:3 and 1:5 reports the number, opens /dev/null's and
+//                        /dev/zero's driver, a number no driver has is ENXIO, a nodev mount opens
+//                        none (EACCES), and without CAP_MKNOD mknod is EPERM but for the
+//                        whiteout 0:0
 
 #define _GNU_SOURCE
 #include <errno.h>
@@ -49,6 +56,8 @@
 #include <string.h>
 #include <sys/auxv.h>
 #include <sys/fsuid.h>
+#include <sys/mount.h>
+#include <sys/sysmacros.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -858,6 +867,181 @@ static int run_unreadable(const char *file) {
     return finish();
 }
 
+// ---- Device nodes ----------------------------------------------------------------------------
+
+static int child_no_mknod(const char *dir) {
+    Caps caps;
+    if (get_caps(0, &caps)) return 1;
+    caps.effective &= ~BIT(27); // CAP_MKNOD
+    if (set_caps(&caps)) return 2;
+    char path[512];
+    snprintf(path, sizeof(path), "%s/denied", dir);
+    if (mknod(path, S_IFCHR | 0666, makedev(1, 3)) != -1 || errno != EPERM) return 3;
+    if (mknod(path, S_IFBLK | 0666, makedev(7, 0)) != -1 || errno != EPERM) return 4;
+    // overlayfs's whiteout needs no capability.
+    if (mknod(path, S_IFCHR | 0600, makedev(0, 0))) return 5;
+    return unlink(path) ? 6 : 0;
+}
+
+static int run_devnode(const char *dir) {
+    full = ~UINT64_C(0);
+    umask(0);
+    report("devnode-mount", !mount("none", dir, "tmpfs", 0, NULL), "mount tmpfs");
+    char null_path[512], zero_path[512], none_path[512], block_path[512];
+    snprintf(null_path, sizeof(null_path), "%s/null", dir);
+    snprintf(zero_path, sizeof(zero_path), "%s/zero", dir);
+    snprintf(none_path, sizeof(none_path), "%s/none", dir);
+    snprintf(block_path, sizeof(block_path), "%s/block", dir);
+    report("devnode-mknod-null", !mknod(null_path, S_IFCHR | 0666, makedev(1, 3)), "mknod 1:3");
+    report("devnode-mknod-zero", !mknod(zero_path, S_IFCHR | 0640, makedev(1, 5)), "mknod 1:5");
+    // Major 240 is for local, experimental use: nothing registers it.
+    report("devnode-mknod-none", !mknod(none_path, S_IFCHR | 0666, makedev(240, 1234)), "mknod 240:1234");
+    report("devnode-mknod-block", !mknod(block_path, S_IFBLK | 0600, makedev(240, 5)), "mknod b 240:5");
+    struct stat st;
+    report("devnode-stat", !stat(null_path, &st) && S_ISCHR(st.st_mode) && (st.st_mode & 07777) == 0666 &&
+                               major(st.st_rdev) == 1 && minor(st.st_rdev) == 3, "stat 1:3");
+    report("devnode-stat-large", !stat(none_path, &st) && major(st.st_rdev) == 240 && minor(st.st_rdev) == 1234,
+           "stat 240:1234");
+    report("devnode-stat-block", !stat(block_path, &st) && S_ISBLK(st.st_mode) && major(st.st_rdev) == 240 &&
+                                     minor(st.st_rdev) == 5, "stat b 240:5");
+    int fd = open(null_path, O_RDWR);
+    char buffer[8] = "abcdefg";
+    report("devnode-null", fd >= 0 && write(fd, buffer, 7) == 7 && read(fd, buffer, 7) == 0, "null's driver");
+    if (fd >= 0) close(fd);
+    fd = open(zero_path, O_RDONLY);
+    report("devnode-zero", fd >= 0 && read(fd, buffer, 7) == 7 && !buffer[0] && !buffer[6], "zero's driver");
+    if (fd >= 0) close(fd);
+    report("devnode-unregistered", open(none_path, O_RDONLY) == -1 && errno == ENXIO, "240:1234 is ENXIO");
+    report("devnode-unregistered-block", open(block_path, O_RDONLY) == -1 && errno == ENXIO, "b 240:5 is ENXIO");
+    fd = open(none_path, O_PATH);
+    report("devnode-path", fd >= 0, "O_PATH opens no driver");
+    if (fd >= 0) close(fd);
+    in_child("devnode-cap-mknod", child_no_mknod, dir);
+    report("devnode-nodev", !mount(NULL, dir, NULL, MS_REMOUNT | MS_NODEV, NULL) &&
+                                open(null_path, O_RDONLY) == -1 && errno == EACCES, "nodev: EACCES");
+    report("devnode-nodev-stat", !stat(null_path, &st) && major(st.st_rdev) == 1, "stat on nodev");
+    report("devnode-umount", !umount(dir), "umount");
+    return finish();
+}
+
+// ---- POSIX ACLs -------------------------------------------------------------------------------
+
+// An ACL's value as Linux encodes it (posix_acl_xattr_header): version 2, then tag, perm, id.
+typedef struct {
+    uint16_t tag, perm;
+    uint32_t id;
+} AclEntry;
+enum { ACL_USER_OBJ = 1, ACL_USER = 2, ACL_GROUP_OBJ = 4, ACL_GROUP = 8, ACL_MASK = 0x10, ACL_OTHER = 0x20 };
+#define ACL_NOBODY 0xffffffffu
+
+static size_t acl_value(unsigned char *out, const AclEntry *entries, size_t count) {
+    uint32_t version = 2;
+    memcpy(out, &version, 4);
+    memcpy(out + 4, entries, count * sizeof(*entries));
+    return 4 + count * sizeof(*entries);
+}
+
+// uid 1000, which the access ACL names: it may read but not write; uid 1001 may not read.
+static int child_acl_named(const char *file) {
+    if (setgroups(0, NULL) || setresgid(1000, 1000, 1000) || setresuid(1000, 1000, 1000)) return 1;
+    int fd = open(file, O_RDONLY);
+    if (fd < 0) return 2;
+    close(fd);
+    if (open(file, O_WRONLY) != -1 || errno != EACCES) return 3;
+    if (access(file, R_OK) || access(file, W_OK) != -1) return 4;
+    // Only the owner, or CAP_FOWNER, sets an ACL.
+    unsigned char value[64];
+    AclEntry minimal[] = {{ACL_USER_OBJ, 7, ACL_NOBODY}, {ACL_GROUP_OBJ, 0, ACL_NOBODY}, {ACL_OTHER, 0, ACL_NOBODY}};
+    size_t size = acl_value(value, minimal, 3);
+    if (setxattr(file, "system.posix_acl_access", value, size, 0) != -1 || errno != EPERM) return 5;
+    return 0;
+}
+
+static int child_acl_other(const char *file) {
+    if (setgroups(0, NULL) || setresgid(1001, 1001, 1001) || setresuid(1001, 1001, 1001)) return 1;
+    return open(file, O_RDONLY) == -1 && errno == EACCES ? 0 : 2;
+}
+
+static int run_acl(const char *where) {
+    full = ~UINT64_C(0);
+    umask(022);
+    report("acl-mount", !mount("none", where, "tmpfs", 0, "mode=0755"), "mount tmpfs");
+    char file[600], sub[600], inner[700], innerdir[700];
+    snprintf(file, sizeof(file), "%s/file", where);
+    snprintf(sub, sizeof(sub), "%s/sub", where);
+    snprintf(inner, sizeof(inner), "%s/sub/inner", where);
+    snprintf(innerdir, sizeof(innerdir), "%s/sub/innerdir", where);
+    int fd = open(file, O_CREAT | O_WRONLY, 0600);
+    report("acl-create", fd >= 0, "create a file of mode 0600");
+    if (fd >= 0) close(fd);
+
+    // An access ACL that names uid 1000: the group class shows the mask.
+    unsigned char value[128], back[128];
+    AclEntry named[] = {{ACL_USER_OBJ, 6, ACL_NOBODY}, {ACL_USER, 4, 1000}, {ACL_GROUP_OBJ, 0, ACL_NOBODY},
+                        {ACL_MASK, 4, ACL_NOBODY}, {ACL_OTHER, 0, ACL_NOBODY}};
+    size_t size = acl_value(value, named, 5);
+    report("acl-set", !setxattr(file, "system.posix_acl_access", value, size, 0), "set an access ACL");
+    ssize_t got = getxattr(file, "system.posix_acl_access", back, sizeof(back));
+    report("acl-get", got == (ssize_t)size && !memcmp(back, value, size), "the same value back");
+    struct stat st;
+    report("acl-mode", !stat(file, &st) && (st.st_mode & 0777) == 0640, "the mask is the group bits");
+    char list[256];
+    ssize_t listed = listxattr(file, list, sizeof(list));
+    report("acl-list", list_has(list, listed, "system.posix_acl_access"), "listed");
+    in_child("acl-named-user", child_acl_named, file);
+    in_child("acl-other", child_acl_other, file);
+
+    // chmod changes the owner's, the mask's and others' entries.
+    report("acl-chmod", !chmod(file, 0604), "chmod 0604");
+    got = getxattr(file, "system.posix_acl_access", back, sizeof(back));
+    AclEntry *entries = (AclEntry *)(back + 4);
+    report("acl-chmod-entries", got == (ssize_t)size && entries[0].perm == 6 && entries[1].perm == 4 &&
+                                    entries[3].perm == 0 && entries[4].perm == 4, "USER_OBJ, MASK and OTHER");
+
+    // A minimal ACL is the mode, and not kept.
+    AclEntry minimal[] = {{ACL_USER_OBJ, 7, ACL_NOBODY}, {ACL_GROUP_OBJ, 5, ACL_NOBODY}, {ACL_OTHER, 1, ACL_NOBODY}};
+    size = acl_value(value, minimal, 3);
+    report("acl-minimal", !setxattr(file, "system.posix_acl_access", value, size, 0) && !stat(file, &st) &&
+                              (st.st_mode & 0777) == 0751 &&
+                              getxattr(file, "system.posix_acl_access", back, sizeof(back)) == -1 && errno == ENODATA,
+           "folds to 0751");
+    report("acl-remove-none", !removexattr(file, "system.posix_acl_access"), "removing none succeeds");
+
+    // Values Linux refuses.
+    uint32_t version = 1;
+    memcpy(value, &version, 4);
+    report("acl-version", setxattr(file, "system.posix_acl_access", value, 4 + 3 * sizeof(AclEntry), 0) == -1 &&
+                              errno == EOPNOTSUPP, "version 1: EOPNOTSUPP");
+    AclEntry no_mask[] = {{ACL_USER_OBJ, 7, ACL_NOBODY}, {ACL_USER, 4, 1000}, {ACL_GROUP_OBJ, 0, ACL_NOBODY},
+                          {ACL_OTHER, 0, ACL_NOBODY}};
+    size = acl_value(value, no_mask, 4);
+    report("acl-no-mask", setxattr(file, "system.posix_acl_access", value, size, 0) == -1 && errno == EINVAL,
+           "a named user without a mask: EINVAL");
+    report("acl-default-file", setxattr(file, "system.posix_acl_default", value, size, 0) == -1 && errno == EACCES,
+           "a default ACL on a file: EACCES");
+
+    // A default ACL decides what a new file and directory get, umask aside.
+    report("acl-mkdir", !mkdir(sub, 0755), "mkdir");
+    AclEntry inherit[] = {{ACL_USER_OBJ, 7, ACL_NOBODY}, {ACL_USER, 7, 1000}, {ACL_GROUP_OBJ, 5, ACL_NOBODY},
+                          {ACL_MASK, 7, ACL_NOBODY}, {ACL_OTHER, 7, ACL_NOBODY}};
+    size = acl_value(value, inherit, 5);
+    report("acl-default", !setxattr(sub, "system.posix_acl_default", value, size, 0), "set a default ACL");
+    fd = open(inner, O_CREAT | O_WRONLY, 0666);
+    report("acl-inherit-file", fd >= 0 && !fstat(fd, &st) && (st.st_mode & 0777) == 0666, "0666 despite umask 022");
+    if (fd >= 0) close(fd);
+    got = getxattr(inner, "system.posix_acl_access", back, sizeof(back));
+    entries = (AclEntry *)(back + 4);
+    report("acl-inherit-access", got == (ssize_t)size && entries[1].id == 1000 && entries[3].perm == 6,
+           "the file's access ACL, masked by its mode");
+    report("acl-inherit-no-default", getxattr(inner, "system.posix_acl_default", back, sizeof(back)) == -1 &&
+                                         errno == ENODATA, "a file has no default ACL");
+    report("acl-inherit-dir", !mkdir(innerdir, 0750) && !stat(innerdir, &st) && (st.st_mode & 0777) == 0750 &&
+                                  getxattr(innerdir, "system.posix_acl_default", back, sizeof(back)) == (ssize_t)size &&
+                                  !memcmp(back, value, size), "a directory keeps the default ACL");
+    report("acl-umount", !umount(where), "umount");
+    return finish();
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     const char *mode = argc > 1 ? argv[1] : "";
@@ -873,6 +1057,8 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "chown-refused") && argc == 3) return run_chown_refused(argv[2]);
     if (!strcmp(mode, "setuid-exec") && argc == 4) return run_setuid_exec(argv[2], atoi(argv[3]));
     if (!strcmp(mode, "whoami")) return run_whoami();
+    if (!strcmp(mode, "devnode") && argc == 3) return run_devnode(argv[2]);
+    if (!strcmp(mode, "acl") && argc == 3) return run_acl(argv[2]);
     if (!strcmp(mode, "xattr") && argc == 4) return run_xattr(argv[2], atoi(argv[3]));
     if (!strcmp(mode, "unreadable") && argc == 3) return run_unreadable(argv[2]);
     if (!strcmp(mode, "owner-cache") && argc == 5)

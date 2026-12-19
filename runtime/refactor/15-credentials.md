@@ -367,14 +367,13 @@ table's header, whatever the restoring worker's `--user` says.
   passes through are.
 - An image unpacked by an earlier vmia keeps the owners it lost until it is imported again
   (section 4, "Images").
-- POSIX ACLs (`system.posix_acl_access`, `system.posix_acl_default`) are not modelled:
-  `setxattr` of one is `EOPNOTSUPP`, so `posix_acl_test` (77 cases that pass natively as root) fails.
-  A model is an ACL per inode beside the owner record, `kernel_cred_permission` reading it as
-  `acl_permission_check`, and a default ACL applied at creation.
+- POSIX ACLs are kept by tmpfs only (section 26): on a host directory, an image or an overlay
+  `setxattr` of one is still `EOPNOTSUPP`, and a guest cannot mount an overlay yet, so the 69
+  `posix_acl_test` cases on overlays fail.
 - File capabilities (`security.capability`) are not modelled: `execve` treats every file as having
   none, and `chown` has none to clear (`ChownTest.ChownRemovesSecurityCapability`).
-- Device nodes: `mknod` of a character or block device succeeds with `CAP_MKNOD` only where the
-  file system can hold one; tmpfs holds no device numbers yet (`MknodTest.*DeviceRequiresCapMknod`).
+- Device nodes: tmpfs holds them (section 27); a host directory and an overlay's upper layer on
+  one still refuse a character or block device but the whiteout (`EPERM`).
 - The Windows EA primitives are compiled and linked but not run here: Wine has no EAs, so only
   their fallback (standard user, `EPERM` for another owner) is tested.
 - System V IPC objects check permissions (ipcperms) and `IPC_SET`/`IPC_RMID` ownership, but the
@@ -955,3 +954,57 @@ Mach events remained pending on its workloop. `BiomeAgent` was restarting
 with exit code 133. The reserved-port correction removes a false crash and
 allows the graphical login prompt, but the desktop and Finder are not yet
 verified.
+
+## 26. POSIX ACLs
+
+Linux's `fs/posix_acl.c`, once, in `core/fs/posix_acl.c`: the value of `system.posix_acl_access`
+and `system.posix_acl_default` (`posix_acl_xattr_header`: version 2, then tag, permission and id
+of 8 bytes each), what checks it (`posix_acl_from_xattr` in `kernel_acl_decode`, `posix_acl_valid`
+in `kernel_acl_valid`), the mode an access ACL stands for (`posix_acl_equiv_mode`), what `chmod`
+does to one (`__posix_acl_chmod`), what a new file gets from its directory's default ACL
+(`__posix_acl_create`) and the permission one grants (`posix_acl_permission`).
+
+**Who decides.** `kernel_cred_permission_acl` is `acl_permission_check`: the owner by the mode's
+bits, anyone else by the access ACL when the file has one and its group class grants anything,
+then the same capability overrides as before. core/ asks a file system for the ACL only when its
+stat says the file has one (`KERNEL_FILE_ACL` in `file_flags`, Linux's cached `i_acl`), through its
+`getxattr` (`kernel_fs_permission`, `core/fs/fs.h`): the open, `access(2)`, the directory a name is
+made in or taken from, and the search of each directory a walk passes through. A file without one
+costs nothing more, and the tree probes and cached walks stay as they were.
+
+**Where an ACL lives.** A file system that keeps them says so (`KernelFsOps.posix_acl`, Linux's
+`SB_POSIXACL`). tmpfs is the one: a node's ACLs are two entries of the store's attribute table, kept
+in `kernel_acl_encode`'s form, so every process sharing the store and a snapshot see them, under
+the store's lock like the mode. Setting one (`acl_xattr` in `tmpfs.c`, Linux's `set_posix_acl` and
+`simple_set_acl`) checks the value's form, refuses a default ACL with entries on a non-directory
+(`EACCES`; clearing one succeeds), wants the owner or `CAP_FOWNER` (`EPERM`), checks the entries,
+then folds an access ACL that says no more than a mode into the mode (`posix_acl_update_mode`,
+clearing set-group-ID for a caller outside the group without `CAP_FSETID`) and updates ctime.
+Reading one asks no permission. A symbolic link has none (`EOPNOTSUPP`). Removing one that is not
+there succeeds, as on Linux's tmpfs. `chmod` rewrites the access ACL's owner, mask (or owning
+group) and other entries. An `XATTR_CREATE`/`XATTR_REPLACE` flag is ignored, as Linux ignores it
+for ACLs.
+
+**New files.** For a file system with ACLs, core/ passes the mode as the call asked and the umask
+in `KernelNewOwner.umask` (`vfs_prepare_mode`); tmpfs takes the umask off unless the directory has
+a default ACL, which then decides the new file's access ACL and permissions, and which a new
+directory also inherits (`acl_inherit`). Other file systems get the mode without the umask, as
+before. `open(O_TMPFILE)` gets it masked, without inheritance.
+
+**Not done.** Host directories, images and overlays keep no ACLs: their `setxattr` of one stays
+`EOPNOTSUPP` (a host directory would need the host's own ACLs, or a record like the owner's). A
+guest cannot mount an overlay (`mount -t overlay`), so `posix_acl_test`'s overlay cases fail; when
+it can, copy-up must copy the ACLs and must not apply the upper directory's default ACL. An
+`ACL_USER` id is not mapped through a user namespace. Tests: `tests/linux/cred.c` `acl` (check L,
+natively and under the worker), and `posix_acl_test`'s tmpfs cases in check U's root guard.
+
+## 27. Device nodes
+
+`mknod` of a character or block device needs `CAP_MKNOD` (`vfs_mknod`), but for the character
+device 0:0 that is overlayfs's whiteout. tmpfs keeps the number (`Node.rdev_major`/`rdev_minor`;
+a snapshot keeps it in the record's size, so the format did not change) and stat reports it.
+Opening one (`may_open`, `chrdev_open`) is `EACCES` on a `nodev` mount, `ENXIO` for a block device
+and for a character device whose number no driver has; the numbers of `/dev`'s memory devices
+(1:3 null, 1:5 zero, 1:7 full, 1:8 random, 1:9 urandom) open devfs's driver for them
+(`kernel_chrdev_open`). `O_PATH` opens no driver. `mount(MS_REMOUNT)` changes a mount's flags,
+`nodev` among them (`do_remount`). Test: `tests/linux/cred.c` `devnode` (check L).

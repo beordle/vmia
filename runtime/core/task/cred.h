@@ -154,6 +154,11 @@ enum { KERNEL_MAY_EXECUTE = 1, KERNEL_MAY_WRITE = 2, KERNEL_MAY_READ = 4 };
 // generic_permission: may `cred` access a file of `mode`, `uid` and `gid` as `access` asks
 // (KERNEL_MAY_*)? 0 or -LINUX_EACCES.
 int kernel_cred_permission(const KernelCredentials *cred, uint32_t mode, uint32_t uid, uint32_t gid, unsigned access);
+
+// The same with the file's access ACL (core/fs/posix_acl.h), NULL for a file without one.
+struct KernelAcl;
+int kernel_cred_permission_acl(const KernelCredentials *cred, uint32_t mode, uint32_t uid, uint32_t gid,
+                               const struct KernelAcl *acl, unsigned access);
 // Whether the thread may skip the stat a permission check needs, because its capabilities grant
 // every read, write and search whatever the file (CAP_DAC_OVERRIDE and CAP_DAC_READ_SEARCH).
 int kernel_cred_overrides(const KernelCredentials *cred);
@@ -168,6 +173,9 @@ int kernel_cred_may_link(const KernelCredentials *cred, const KernelStat *source
 // Removing (or replacing) `victim` from `dir`: write and search, and the sticky bit's rule.
 // 0, -EACCES or -EPERM.
 int kernel_cred_may_delete(const KernelCredentials *cred, const KernelStat *dir, const KernelStat *victim);
+// The sticky bit's rule alone (check_sticky): in a sticky `dir`, only the owner of `victim` or of
+// `dir`, or CAP_FOWNER, removes it. 0 or -EPERM.
+int kernel_cred_sticky(const KernelCredentials *cred, const KernelStat *dir, const KernelStat *victim);
 // chmod of a file with stat `file` to *mode (07777): -EPERM for one the caller may not change;
 // drops S_ISGID from *mode where Linux does.
 // The mode bits (07777) of `mode` that a write, a change of size or a chown leaves (Linux's

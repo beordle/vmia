@@ -150,6 +150,8 @@ mknod_test:MknodTest.MknodOnExistingPathFails
 mknod_test:MknodTest.RegularFile
 mknod_test:MknodTest.RegularFilePermissions
 mknod_test:MknodTest.Socket
+mknod_test:MknodTest.CharacterDeviceRequiresCapMknod
+mknod_test:MknodTest.BlockDeviceRequiresCapMknod
 
 # open_create_test
 open_create_test:CreateTest.ChmodReadToWriteBetweenOpens
@@ -166,6 +168,39 @@ open_create_test:CreateTest.ExistingFile
 open_create_test:CreateTest.HonorsUmask
 open_create_test:CreateTest.OpenCreateROThenRW
 open_create_test:CreateTest.TmpFile
+
+# posix_acl_test
+posix_acl_test:All/PosixACLTest.SetGetAccessACL/Tmpfs
+posix_acl_test:All/PosixACLTest.GetAccessACLSize/Tmpfs
+posix_acl_test:All/PosixACLTest.GetAccessACLNoData/Tmpfs
+posix_acl_test:All/PosixACLTest.AccessACLUpdatesMode/Tmpfs
+posix_acl_test:All/PosixACLTest.MinimalAccessACLFoldsToMode/Tmpfs
+posix_acl_test:All/PosixACLTest.ListAndRemoveAccessACL/Tmpfs
+posix_acl_test:All/PosixACLTest.DefaultACLOnFileFails/Tmpfs
+posix_acl_test:All/PosixACLTest.SetGetDefaultACLOnDir/Tmpfs
+posix_acl_test:All/PosixACLTest.DefaultACLInheritance/Tmpfs
+posix_acl_test:All/PosixACLTest.ChmodUpdate/Tmpfs
+posix_acl_test:All/PosixACLTest.NamedUserEnforcement/Tmpfs
+posix_acl_test:All/PosixACLTest.NamedGroupEnforcement/Tmpfs
+posix_acl_test:All/PosixACLTest.UserObjLocksSelfOutEnforcement/Tmpfs
+posix_acl_test:All/PosixACLTest.NamedUserLocksSelfOutEnforcement/Tmpfs
+posix_acl_test:All/PosixACLTest.SetACLRequiresOwnership/Tmpfs
+posix_acl_test:All/PosixACLTest.ClearDefaultACLNonOwner/Tmpfs
+posix_acl_test:All/PosixACLTest.SetAccessACLSymlink/Tmpfs
+posix_acl_test:All/PosixACLTest.SetDefaultACLSymlink/Tmpfs
+posix_acl_test:All/PosixACLTest.SetACLUpdatesCTime/Tmpfs
+posix_acl_test:All/PosixACLTest.RemoveACLUpdatesCTime/Tmpfs
+posix_acl_test:All/PosixACLTest.SetACLClearsSGID/Tmpfs
+posix_acl_test:All/PosixACLTest.RemoveACLClearsSGID/Tmpfs
+posix_acl_test:All/PosixACLTest.SetACLEmpty/Tmpfs
+posix_acl_test:All/PosixACLTest.SetACLEmptyHeaderOnly/Tmpfs
+posix_acl_test:All/PosixACLTest.SetACLIncompleteHeader/Tmpfs
+posix_acl_test:All/PosixACLTest.SetACLNonWholeNumberEntries/Tmpfs
+posix_acl_test:All/PosixACLTest.SetACLInvalidPermissionBits/Tmpfs
+posix_acl_test:All/PosixACLTest.SetACLMultipleObj/Tmpfs
+posix_acl_test:All/PosixACLTest.SetACLNonUniqueID/Tmpfs
+posix_acl_test:All/PosixACLTest.SetACLNoObj/Tmpfs
+posix_acl_test:All/PosixACLTest.SetACLNoMask/Tmpfs
 
 # prctl_setuid_test
 prctl_setuid_test:PrctlKeepCapsSetuidTest.NoKeepCapsAfterExec
@@ -298,6 +333,12 @@ shm_test:ShmTest.ShmInfo
 # socket_capability_test
 socket_capability_test:SocketTest.SetMarkNeedsNetAdminOrRaw
 socket_capability_test:SocketTest.UnixConnectNeedsWritePerm
+
+# stat_test
+stat_test:All/StatxMountRootTest.SetOnMountRoot/Tmpfs
+stat_test:All/StatxMountRootTest.ClearBelowMountRoot/Tmpfs
+stat_test:All/StatxMountRootTest.EmptyPathFd/Sysfs
+stat_test:All/StatxMountRootTest.EmptyPathFd/Tmpfs
 
 # sticky_test
 sticky_test:StickyTest.StickyBitCapFOWNER

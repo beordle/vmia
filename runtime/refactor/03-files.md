@@ -343,7 +343,7 @@ int64_t kernel_path_resolve(KernelTask *task, int dirfd, uint64_t path_address, 
 | `sys_statfs` | 经 `abi->encode_statfs` 编码 | `statfs`，**针对目标路径**（mac 现在用的是 cwd，891 行） |
 | `sys_readlinkat` | 结果截断不加终止符。`/proc/self/exe`、`/proc/self/fd/N` 由 procfs 自己实现，后者用文件的 `ops->describe` | `readlink` |
 | `sys_mkdirat` | 应用 umask | `mkdir` |
-| `sys_mknodat` | 应用 umask；普通文件模式改走 `open(O_CREAT|O_EXCL)`（mac 现在返回 `EPERM`）；FIFO 交给文件系统；字符设备和块设备返回 `EPERM` | `mknod` |
+| `sys_mknodat` | 普通文件模式改走 `open(O_CREAT|O_EXCL)`；FIFO、套接字交给文件系统；字符设备和块设备要 `CAP_MKNOD`（0:0 的字符设备是 overlayfs 的 whiteout，不要），文件系统能存设备号时成功（tmpfs，第 15 节），否则 `EPERM`。umask 由 core 扣掉，或交给记 ACL 的文件系统（`KernelFsOps.posix_acl`） | `mknod` |
 | `sys_unlinkat` | 标志校验 | `unlink` |
 | `sys_renameat2` | 标志校验；两端不在同一个挂载返回 `EXDEV` | `rename` |
 | `sys_linkat` | 标志校验；两端不在同一个挂载返回 `EXDEV` | `link` |

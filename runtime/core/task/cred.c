@@ -1,6 +1,7 @@
 // Credentials and Linux's permission rules (cred.h).
 
 #include "core/task/cred.h"
+#include "core/fs/posix_acl.h"
 #include "core/linux_errno.h"
 
 #include <stdlib.h>
@@ -375,9 +376,20 @@ void kernel_cred_exec(KernelCredentials *cred, const KernelStat *file, uint32_t 
 // ---- Permissions ----------------------------------------------------------------------------------
 
 int kernel_cred_permission(const KernelCredentials *cred, uint32_t mode, uint32_t uid, uint32_t gid, unsigned access) {
+    return kernel_cred_permission_acl(cred, mode, uid, gid, NULL, access);
+}
+
+int kernel_cred_permission_acl(const KernelCredentials *cred, uint32_t mode, uint32_t uid, uint32_t gid,
+                               const struct KernelAcl *acl, unsigned access) {
     access &= 7;
-    uint32_t granted = cred->fsuid == uid ? mode >> 6 : kernel_cred_in_group(cred, gid) ? mode >> 3 : mode;
-    if ((granted & access) == access) return 0;
+    // acl_permission_check: the owner by the mode's bits; anyone else by an access ACL where the
+    // file has one and its group class grants anything, by the mode otherwise.
+    if (cred->fsuid != uid && acl && acl->count && (mode & 070)) {
+        if (!kernel_acl_permission(acl, cred, uid, gid, access)) return 0;
+    } else {
+        uint32_t granted = cred->fsuid == uid ? mode >> 6 : kernel_cred_in_group(cred, gid) ? mode >> 3 : mode;
+        if ((granted & access) == access) return 0;
+    }
     if ((mode & MODE_TYPE) == MODE_DIRECTORY) {
         if (!(access & KERNEL_MAY_WRITE) && kernel_cred_capable(cred, KERNEL_CAP_DAC_READ_SEARCH)) return 0;
         return kernel_cred_capable(cred, KERNEL_CAP_DAC_OVERRIDE) ? 0 : -LINUX_EACCES;
@@ -413,7 +425,10 @@ int kernel_cred_may_link(const KernelCredentials *cred, const KernelStat *source
 
 int kernel_cred_may_delete(const KernelCredentials *cred, const KernelStat *dir, const KernelStat *victim) {
     int error = kernel_cred_may_create(cred, dir);
-    if (error) return error;
+    return error ? error : kernel_cred_sticky(cred, dir, victim);
+}
+
+int kernel_cred_sticky(const KernelCredentials *cred, const KernelStat *dir, const KernelStat *victim) {
     if (!(dir->mode & MODE_STICKY) || cred->fsuid == victim->uid || cred->fsuid == dir->uid ||
         kernel_cred_capable(cred, KERNEL_CAP_FOWNER))
         return 0;
