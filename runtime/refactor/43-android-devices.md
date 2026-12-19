@@ -148,6 +148,61 @@ system_server。一路修的都是 Linux 人格本身，每项先有原生通过
 
 macOS x86_64、Windows 和 WebAssembly 上这些修复只编译过，未运行 ReDroid。
 
+## 屏幕与触摸屏
+
+目标：ReDroid 的画面显示在 VMIA 的显示层上，用宿主的指针当触屏操作，不经 adb。Android 怎么拿到画面和输入，
+按镜像里已有的东西和 Linux 的接口决定，不写 Android 专用的代码。
+
+**选哪个 Linux 接口。** ReDroid 的镜像里，`hwcomposer.redroid.so` 只在 `use_redroid_stream` 时把帧推到
+`/ipc/hwcomposer.sock`，不是显示；`gralloc.redroid.so` 是 AOSP 的 gralloc，带 fbdev 支持（依次试 `/dev/graphics/fb%u`、
+`/dev/fb%u`）；composer@2.1 的 passthrough 实现找不到 hwcomposer 模块时退回 gralloc 的 framebuffer
+（`HWC2OnFbAdapter`，日志 `ComposerHal: falling back to gralloc module`）。镜像里没有任何 DRM/KMS 的 hwcomposer
+或 drm_hwcomposer，`/dev/dri/card0` 没有用户。所以给实例一个 Linux framebuffer：`/dev/fb0`，像 efifb、simplefb
+那样的固件帧缓冲——一个模式、32 位、不能翻页。输入是 Linux evdev 的多点触屏：`/dev/input/event0`，
+多点协议 B（`ABS_MT_SLOT`、`ABS_MT_TRACKING_ID`、`ABS_MT_POSITION_X/Y`），`INPUT_PROP_DIRECT`，再加
+单点模拟（`BTN_TOUCH`、`ABS_X/Y`）。Android 的 EventHub 只凭内核答的位图和属性把它归为触屏
+（`classes=0x14`，`sources=0x1002`），不需要 idc 文件。
+
+**语义在 core（`core/instance/screen.h`）。** 屏幕属于实例（`KernelInstanceShared.screen`，所有进程共享）：
+宽高、行长、像素所在的匿名 tmpfs 节点（`kernel_tmpfs_segment_create`，跨进程映射同一份内存）、事件环
+（1024 个 `input_event`，每个打开的描述各有读游标）和一个唤醒点。
+
+- fbdev（`core/fs/fbdev.c`，29:0）：`FBIOGET_VSCREENINFO`、`FBIOPUT_VSCREENINFO`（同 efifb：不改，答当前值，所以
+  gralloc 看到 `yres_virtual == yres`，不翻页，`fb_post` 拷贝）、`FBIOGET_FSCREENINFO`（ia32 调用者拿 32 位布局）、
+  `FBIOPAN_DISPLAY` 返回 EINVAL，其余 ENOTTY；`read`、`write`、`pread`、`pwrite`、`lseek`、`mmap`（超出
+  `smem_len` 是 EINVAL）。像素是 R,G,B,X（`red.offset` 0、`blue.offset` 16）：SurfaceFlinger 往 gralloc 的
+  framebuffer 里按 RGBA_8888 合成，不看 fb 的偏移；Linux 的 fbdev 答的就是驱动的格式，这里的"驱动"选了这个格式。
+- evdev（`core/fs/evdev.c`，13:64）：`EVIOCGVERSION`、`EVIOCGID`、`EVIOCGNAME`（"VMIA touchscreen"）、`EVIOCGPHYS`/
+  `EVIOCGUNIQ`（ENOENT，同没有的驱动）、`EVIOCGPROP`、`EVIOCGBIT`、`EVIOCGKEY`、`EVIOCGABS`、`EVIOCGMTSLOTS`、
+  `EVIOCGRAB`（独占：别的读者收不到）、`EVIOCREVOKE`、`EVIOCSCLOCKID`（每个描述自己的时钟）、`EVIOCGREP` ENOSYS；
+  读少于一个事件 EINVAL，空时 EAGAIN 或阻塞，读者落后整个环时先给 `SYN_DROPPED`；写入的事件和宿主的一样
+  进事件环（同 Linux 的 `evdev_write`）。事件先过输入核心的过滤（`input_handle_event`：值没变的 ABS/KEY 不发，
+  `SYN_REPORT` 只在这一帧有变化时发）。
+- 宿主只交原语：`kernel_touch_report(instance, points, count)`，一帧里按下的点（槽 = 手指序号，跟踪号递增）。
+
+**设备节点。** devfs 生成 `fb0`、`input/`、`input/event0`（0666，同 `dri/renderD128`），在第一个进程之前就有：VMIA
+的 inotify 还是桩，`ueventd`/EventHub 靠启动时扫描找到它。init 的 `rm -rf /dev/input` 失败无害，随后 `mkdir`
+得 EEXIST。
+
+**ReDroid 怎么用。** `tests/android/run_redroid_shadow.sh` 在 `VMIA_ANDROID_SCREEN=WxH` 时加
+`--gui=[headless,]screen=WxH,wayland=off`，以 `androidboot.hardware=vmia` 启动（没有 `hwcomposer.vmia`，composer 退回
+fb；`ro.hardware.gatekeeper=redroid` 保住 gatekeeper），不改任何二进制。
+
+**检查。** `tests/android/screen.c`（L）：原生没有 `/dev/fb0` 时跳过（77；有 fb 的机器不跑，免得画到真屏幕上）；
+vmia 下检查 ioctl、mmap 边界、画左红右蓝、`pread` 读回，evdev 的 ioctl、点击的两帧（位置、结束时跟踪号 -1、
+`CLOCK_MONOTONIC` 时间戳）、多个读者、独占、写入注入和过滤。无头显示把帧写成 PNG（`--debug gui-dump-png`），
+`tests/android/screen_png.py` 读回颜色；`--debug gui-tap=X,Y` 在第一帧出来后点一下，走的是宿主指针的同一条路。
+
+**实测（x86-64 Linux 容器，手动）。** 无头显示和 Xvfb 上的 X11 窗口各启动一次 ReDroid：launcher 和 systemui 画对；
+在 X11 窗口上用 XTest 点 Gallery 图标打开 Gallery（`Displayed com.android.gallery3d/.app.GalleryActivity`），点导航栏
+Home 回桌面，上滑打开应用抽屉，再点 Settings 打开设置。
+
+**尚未做的。** 快照：屏幕的文件打开时快照拒绝（像素和事件环不保存）。fork 后子进程与父进程共享描述的读游标
+（Linux 的游标属于 `evdev_client`，即打开的文件描述，这一点相同），但游标存在打开描述的进程本地对象里，跨进程
+的共享描述各读各的。没有 sysfs（`/sys/class/input`、`/sys/class/graphics`）和 uevent；没有按键（返回、音量），
+没有鼠标滚轮；只有一块屏幕，大小在启动时定，不能旋转。只接了 Linux worker 的 X11 和无头显示；macOS、Windows、
+WebAssembly 的显示没有接（它们的 `RunHost.gui_screen` 为 false，`--gui=screen=` 被拒绝）。
+
 ## I/O 优先级
 
 libcutils 的 `set_sched_policy` 和 ActivityManager 用 `ioprio_set`、`ioprio_get`（原来是 ENOSYS）。语义照

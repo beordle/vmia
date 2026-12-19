@@ -1074,3 +1074,22 @@ python3 -B tests/elf-runtime/ios_navigation.py settings.png general.png back.png
 因此仅凭这些变化无法判断返回箭头是否显示。日志中另有两次
 `IOSurfaceClientSetSurfaceNotify failed e00002c7`，本轮仍能刷新并返回。
 这次只验证了一次冷启动，完整应用集和多次冷启动的稳定性仍待验证。
+
+
+## 8. 实例的屏幕：fbdev 与触摸屏在宿主的显示上
+
+不用 Wayland 的客体（ReDroid 的 SurfaceFlinger 画进 `/dev/fb0`）的画面和触摸，语义见 `43-android-devices.md`
+的"屏幕与触摸屏"。这里只说显示这边。
+
+- `--gui=screen=WxH` 给实例一块屏幕（`run_gui_parse`，`core/instance/run_spec.h`：逗号分隔，一个词是显示
+  `headless`，`screen=WxH`，`wayland=on|off`；没有 Wayland 的客体用 `wayland=off`，不建 `/run/vmia/wayland-0`，
+  也不设 `WAYLAND_DISPLAY`）。宿主能不能给屏幕由 `RunHost.gui_screen` 说，今天只有 Linux。
+- `display/screen.c`：在宿主的显示上开一个固定大小的窗口（`DISPLAY_SCREEN_WINDOW`），每 16 ms 看一次像素，变了
+  才换成 HAL 的 B,G,R,X 交给 `win_present_argb`；窗口上的左键按下是一根手指，按着移动是滑动，松开或离开窗口是抬起
+  （`kernel_touch_report`）。别的窗口的事件照旧交给 Wayland 合成器。
+- 宿主：Linux 的 X11 显示（`display_x11.c`；libX11 在 worker 进沙箱之前载入，`linux_gui_prepare`）和无头显示
+  （`display_headless.c`：`--debug gui-dump-png=FILE` 把每帧写成 PNG，`--debug gui-tap=X,Y` 在第一帧后点一下，
+  都在沙箱之前打开文件）。
+- 验证：检查 L 的 `shadow-android-screen`（无头）；手动在 Xvfb 上用 XTest 点 ReDroid 的图标打开应用。
+- 没做的：macOS（Cocoa）、Windows、WebAssembly 页面的显示没有接屏幕窗口（只编译过，`gui_screen` 为 false）；
+  多点触摸只能由宿主的触摸事件给，现在的宿主只有指针，所以总是一根手指；窗口不能缩放，HiDPI 没处理。
