@@ -235,12 +235,13 @@ typedef struct {
     _Atomic uint32_t *word;
 } ChannelProbe;
 
-static void channel_sleep(void *context, _Atomic uint32_t *word, uint32_t seen, int64_t duration) {
+static int channel_sleep(void *context, _Atomic uint32_t *word, uint32_t seen, int64_t duration) {
     ChannelProbe *probe = context;
     CHECK(word == probe->word);
     CHECK_EQ(atomic_load(word), seen);
     CHECK_EQ(duration, -1);
     ++probe->waits;
+    return 0;
 }
 
 static void channel_wake(void *context, int64_t host, _Atomic uint32_t *word) {

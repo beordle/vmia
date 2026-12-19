@@ -220,9 +220,9 @@ static int service_instance(void *context) {
     return poll_ms >= 0 && poll_ms < 250 ? poll_ms : 250;
 }
 
-static void wait_word_ns(void *context, _Atomic uint32_t *word, uint32_t seen, int64_t duration) {
+static int wait_word_ns(void *context, _Atomic uint32_t *word, uint32_t seen, int64_t duration) {
     (void)context;
-    if (!duration || atomic_load(word) != seen) return;
+    if (!duration || atomic_load(word) != seen) return 0;
     if (__builtin_available(macOS 14.4, *)) {
         if (duration < 0)
             os_sync_wait_on_address(word, seen, sizeof(*word), OS_SYNC_WAIT_ON_ADDRESS_SHARED);
@@ -232,10 +232,11 @@ static void wait_word_ns(void *context, _Atomic uint32_t *word, uint32_t seen, i
     } else {
         nanosleep(&(struct timespec){.tv_nsec = 1000000}, NULL);
     }
+    return 0;
 }
 
 void darwin_instance_wait_word(_Atomic uint32_t *word, uint32_t seen, int timeout_ms) {
-    wait_word_ns(NULL, word, seen, (int64_t)timeout_ms * 1000000);
+    (void)wait_word_ns(NULL, word, seen, (int64_t)timeout_ms * 1000000);
 }
 
 static void wait_word(void *context, _Atomic uint32_t *word, uint32_t seen, int timeout_ms) {

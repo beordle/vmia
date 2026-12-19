@@ -100,7 +100,7 @@ vmia run --debug syscall-stats=5 --root / /usr/bin/wine app.exe 2> calls.txt
 grep vmia-syscalls calls.txt | sort -k9 -n -r | head
 ```
 
-像 `strace -c`，但按线程、按时段：每个客体线程数自己的系统调用，按调用号记次数和墙钟时间（在调用里的时间，等待也算），每 SECONDS 秒打一行 `vmia-syscalls: pid P tid T in S s: N calls; NAME COUNT MS ...`（最多的 8 种），线程结束时把剩下的再打一行。计数在线程自己的 `KernelTask.syscall_stats` 里（第一次调用时分配），不加锁；没有调用的线程不打。每行一次写出，实例里的进程共用 stderr 也不会混行。停放的调用（`KERNEL_PARK`）在它重新运行到结束时才算一次，时间从重新运行算起，所以一次阻塞的 `read` 的等待落在它最后那次运行里。它借 `--trace` 的观察位（`KERNEL_WORK_TRACE`），开着时每次调用多两次时钟读。SECONDS 为 0 时只在线程结束时打。check L 的 `shadow-syscall-stats` 看它的一行。
+像 `strace -c`，但按线程、按时段：每个客体线程数自己的系统调用，按调用号记次数和墙钟时间（在调用里的时间，等待也算），每 SECONDS 秒打一行 `vmia-syscalls: pid P tid T in S s: N calls; NAME COUNT MS ...`（最多的 8 种），线程结束时把剩下的再打一行。计数在线程自己的 `KernelTask.syscall_stats` 里（第一次调用时分配），不加锁；没有调用的线程不打。每行一次写出，实例里的进程共用 stderr 也不会混行。停放的调用（`KERNEL_PARK`）在它重新运行到结束时才算一次，时间从重新运行算起，所以一次阻塞的 `read` 的等待落在它最后那次运行里。它借 `--trace` 的观察位（`KERNEL_WORK_TRACE`），开着时每次调用多两次时钟读。SECONDS 为 0 时只在线程结束时打。实例有共享的门铃时（Linux），行尾还有本进程门铃的三个计数：`doorbell rings R fan-outs F direct D`，即按响门铃的次数、中继线程扇出的次数、以及通知方直接叫醒睡眠者的次数（14-unix-sockets.md 7.1 节）。check L 的 `shadow-syscall-stats` 看它的一行。
 
 用在 Bambu Connect 上（TODO.md 的 Bambu 条目，第五轮）：Wine 服务器一个线程每 5 秒四五十万次调用，Chrome 的 IO 线程每 5 秒五万次左右的服务器请求，每次的 `read` 平均等 80 到 120 µs。原生的对照用 `/proc/PID/task/TID/io` 的 `syscr`/`syscw`。
 

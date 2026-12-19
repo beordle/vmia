@@ -135,6 +135,11 @@ The first public development line. Everything below is new to users of this repo
   of Wine or of a Chromium-based application) no longer calls functions of libraries that an
   earlier process ran through the worker each time: such a call took about 90 times as long as
   natively, for good, and now runs linked as in the first process (`tests/linux/shared_link.c`).
+- A thread that waits for a pipe or a socket whose other end another process of the instance
+  writes (a blocking `read`, `epoll_wait`, `poll`) is woken by that process itself on Linux, not
+  through a helper thread of its own process: a round trip between two processes took about 2.5
+  times as long as natively and now about 1.2 to 1.4 times. Wine's calls to its server are such
+  round trips (`tests/linux/pipe_wake.c`).
 - `--debug shadow-perfmap` no longer kills the guest with `SIGSYS` in the worker's system call
   filter: the map is opened before the filter is installed, and the instance's processes all write it.
 - `/proc/PID/fd` of another process lists every descriptor it has open: it stopped at 4096.
