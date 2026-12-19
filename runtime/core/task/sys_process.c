@@ -343,8 +343,13 @@ void kernel_task_sleeping(KernelTask *task, int sleeping) {
         const GuestAbi *abi = task->process->abi;
         if (abi && task->call->regs) {
             call.sp = abi->stack_pointer(task->call->regs);
-            call.pc = abi->program_counter(task->call->regs);
+            call.pc = task->call_pc ? task->call_pc : abi->program_counter(task->call->regs);
         }
+        published = &call;
+    } else if (sleeping && task->regs && task->process->abi) {
+        // Outside a call (a stop at a safe point): Linux's "-1 SP PC", of where the guest was.
+        call.sp = task->process->abi->stack_pointer(task->regs);
+        call.pc = task->process->abi->program_counter(task->regs);
         published = &call;
     }
     kernel_ptable_set_sleeping(table, task->tid, &task->sleep_slot, sleeping, published);

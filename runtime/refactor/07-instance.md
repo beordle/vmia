@@ -128,7 +128,12 @@ system call its thread sleeps in (`KernelPidSleepCall`: number, six arguments, s
 program counter), which the thread writes before it sets `sleeping` (`kernel_task_sleeping`, from
 `KernelTask.call`, the call the dispatcher runs) and `/proc/ID/syscall` and
 `/proc/ID/task/TID/syscall` show, as Linux's `proc_pid_syscall`: how a person finds what a hung
-process of the instance waits for, from `vmia exec` (`tests/linux/proc_syscall.c`, check L). Nothing in it is a pointer,
+process of the instance waits for, from `vmia exec` (`tests/linux/proc_syscall.c`, check L). The
+call stays the thread's while its signals are delivered after it (`kernel_thread_syscall_end`),
+so a SIGSTOP that ends a `pause` shows `pause` with the PC it returns to (`KernelTask.call_pc`: the
+restart moves the guest's PC back before the stop parks the thread, Linux's after); a stop at a
+safe point outside a call shows `-1 SP PC` of where the guest was (`KernelTask.regs`); a zombie
+reads `-1 0x0 0x0`, as Linux's whose stack is gone. Nothing in it is a pointer,
 so it works mapped at any address in any process, and the bytes are the snapshot:
 `kernel_ptable_check` accepts a copy whose header matches (version 2, with the program array and the robust list heads). Ids run from 1 to 32767, then wrap to 300, skipping any id still in use as a
 pid, tid, process group or session. A record is looked up from slot `id & 1023`, with a scan

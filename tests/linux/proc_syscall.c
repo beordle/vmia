@@ -5,7 +5,9 @@
 //
 // A thread of this process sleeps in read on a pipe, and a child process in nanosleep; the test
 // reads their files until they sleep there, and checks the number, the arguments and that the
-// stack pointer and program counter are there; a thread that spins shows "running".
+// stack pointer and program counter are there; a thread that spins shows "running". Then as Linux
+// shows them: a zombie, "-1 0x0 0x0" (its stack is gone); a child stopped by SIGSTOP in pause, the
+// call it stopped in, with its arguments, SP and PC; one stopped while it spun, "-1 SP PC".
 #define _GNU_SOURCE
 #include <fcntl.h>
 #include <pthread.h>
@@ -87,7 +89,7 @@ int main(void) {
         failed = 1;
     }
 
-    char text[64] = "";
+    char text[256] = "";
     snprintf(path, sizeof path, "/proc/%d/task/%d/syscall", getpid(), spinner_tid);
     if (read_file(path, text, sizeof text) || strcmp(text, "running\n")) {
         printf("proc_syscall: a spinning thread's says \"%s\"\n", text);
@@ -107,6 +109,67 @@ int main(void) {
     if (n != 8 || nr != SYS_nanosleep || f[0] != (unsigned long)&forever || f[1] != 0 || !f[6] || !f[7]) {
         printf("proc_syscall: child: %d fields, nr %ld, args 0x%lx 0x%lx, sp 0x%lx, pc 0x%lx\n", n, nr, f[0], f[1],
                f[6], f[7]);
+        failed = 1;
+    }
+    kill(child, SIGKILL);
+    waitpid(child, NULL, 0);
+
+    // A zombie: not yet reaped.
+    child = fork();
+    if (child == 0) _exit(3);
+    siginfo_t info;
+    if (waitid(P_PID, (id_t)child, &info, WEXITED | WNOWAIT)) return perror("waitid"), 1;
+    snprintf(path, sizeof path, "/proc/%d/syscall", child);
+    if (read_file(path, text, sizeof text) || strcmp(text, "-1 0x0 0x0\n")) {
+        printf("proc_syscall: a zombie's says \"%s\"\n", text);
+        failed = 1;
+    }
+    waitpid(child, NULL, 0);
+
+    // Stopped by SIGSTOP while it slept in pause: still the call, at the same SP and PC.
+    child = fork();
+    if (child == 0) {
+        syscall(SYS_pause);
+        _exit(0);
+    }
+    snprintf(path, sizeof path, "/proc/%d/syscall", child);
+    nr = -2;
+    memset(f, 0, sizeof f);
+    n = sleeping_call(path, &nr, f);
+    unsigned long slept_sp = f[6], slept_pc = f[7];
+    if (n != 8 || nr != SYS_pause || !slept_sp || !slept_pc) {
+        printf("proc_syscall: pause: %d fields, nr %ld, sp 0x%lx, pc 0x%lx\n", n, nr, slept_sp, slept_pc);
+        failed = 1;
+    }
+    kill(child, SIGSTOP);
+    int status = 0;
+    waitpid(child, &status, WUNTRACED);
+    nr = -2;
+    memset(f, 0, sizeof f);
+    n = sleeping_call(path, &nr, f);
+    if (!WIFSTOPPED(status) || n != 8 || nr != SYS_pause || f[6] != slept_sp || f[7] != slept_pc) {
+        printf("proc_syscall: stopped in pause: status %#x, %d fields, nr %ld, sp 0x%lx (0x%lx), pc 0x%lx (0x%lx)\n",
+               status, n, nr, f[6], slept_sp, f[7], slept_pc);
+        failed = 1;
+    }
+    kill(child, SIGKILL);
+    waitpid(child, NULL, 0);
+
+    // Stopped while it spun: no call, but its SP and PC.
+    child = fork();
+    if (child == 0) {
+        for (;;) __asm__ volatile("" ::: "memory");
+    }
+    snprintf(path, sizeof path, "/proc/%d/syscall", child);
+    usleep(20000);
+    kill(child, SIGSTOP);
+    waitpid(child, &status, WUNTRACED);
+    nr = -2;
+    memset(f, 0, sizeof f);
+    n = sleeping_call(path, &nr, f);
+    if (!WIFSTOPPED(status) || n != 2 || nr != -1 || !f[0] || !f[1]) {
+        read_file(path, text, sizeof text);
+        printf("proc_syscall: stopped while spinning: status %#x, \"%s\"\n", status, text);
         failed = 1;
     }
     kill(child, SIGKILL);
