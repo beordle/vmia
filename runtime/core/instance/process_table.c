@@ -933,6 +933,7 @@ static int32_t add_process(KernelProcessTable *table, int32_t pid, int32_t creat
             record->cred = creator->cred;
             kernel_group_lists_retain(&records->group_lists, record->cred.group_list);
             record->pid_namespace = creator->pid_namespace;
+            record->mount_ns_inode = creator->mount_ns_inode; // until the child says otherwise
             if (options & KERNEL_CHILD_CLEAR_SIGHAND) {
                 record->sigchld_policy = creator->sigchld_policy & KERNEL_SIGCHLD_IGNORE;
                 if (record->sigchld_policy) record->flags |= KERNEL_PID_NOCLDWAIT;
@@ -1009,6 +1010,7 @@ int32_t kernel_ptable_add_thread(KernelProcessTable *table, int32_t tgid, int32_
     if (record) {
         kernel_group_lists_retain(&records->group_lists, record->cred.group_list);
         record->pid_namespace = process->pid_namespace;
+        record->mount_ns_inode = creator->mount_ns_inode;
         KernelPidNamespace *ns = pidns_find(records, record->pid_namespace);
         if (ns) ++ns->references;
         memcpy(record->ns_pid, ids, sizeof(ids));
@@ -1732,6 +1734,25 @@ void kernel_ptable_set_mountns(KernelProcessTable *table, int32_t tid, uint32_t 
     lock(table);
     KernelPidRecord *record = find(table->records, tid);
     if (record) record->mount_ns_inode = inode;
+    unlock(table);
+}
+
+void kernel_ptable_mountns_held(KernelProcessTable *table, int32_t gone, const uint32_t *inodes,
+                                const int32_t *creators, unsigned count, uint8_t *held) {
+    if (!table) {
+        memset(held, 1, count);
+        return;
+    }
+    lock(table);
+    unsigned used = used_slots(table->records);
+    for (unsigned slot = 0; slot < used; ++slot) {
+        const KernelPidRecord *record = &table->records->records[slot];
+        if (record->state != KERNEL_PID_RUNNING && record->state != KERNEL_PID_STOPPED) continue;
+        if (record->tgid == gone) continue;
+        for (unsigned i = 0; i < count; ++i)
+            if (record->mount_ns_inode == inodes[i] || (record->kind == KERNEL_PID_PROCESS && record->id == creators[i]))
+                held[i] = 1;
+    }
     unlock(table);
 }
 

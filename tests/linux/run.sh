@@ -145,6 +145,7 @@ fi
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/groups.c" -o "$out/groups"
 # proc's mount options hidepid= and gid= (runtime/refactor/15-credentials.md, section 28).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/procmount.c" -o "$out/procmount"
+"$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror "$here/mount_namespace_exit.c" -o "$out/mount_namespace_exit"
 # systemd's RestrictSUIDSGID=yes for a program, as the CI runner's service has it (restrict_suid.c).
 "${CC:-cc}" -O1 "$here/restrict_suid.c" -o "$out/restrict_suid" ||
     printf 'restrict_suid: not built (the checks that use it say they skipped)\n'
@@ -217,6 +218,7 @@ fi
 "$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror "$here/../android/vfork_shared_files_exec.c" -o "$out/android-vfork-shared-files-exec"
 "$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror "$here/../android/child_signal.c" -o "$out/android-child-signal"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/../android/init_fs.c" -o "$out/android-init-fs"
+"$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror "$here/../android/screen.c" -o "$out/android-screen"
 # Objects that Linux shares between processes (runtime/refactor/21-object-scope.md).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/scope.c" -o "$out/scope"
 "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$fixtures/proc_fdinfo.c" -o "$out/proc_fdinfo"
@@ -504,6 +506,13 @@ expect clone-process-shared-host 0 timeout 30 "$out/android-clone-process-shared
 expect futex-private-process-host 0 timeout 30 "$out/android-futex-private-process"
 expect vfork-shared-files-exec-host 0 timeout 30 "$out/android-vfork-shared-files-exec"
 expect child-signal-host 0 timeout 30 "$out/android-child-signal"
+# A machine with a framebuffer of its own would have the program paint it and wait for a touch
+# nobody gives: it is run natively only where there is none, and skips (77).
+if [ ! -e /dev/fb0 ]; then
+    expect screen-host 77 timeout 30 "$out/android-screen" screen 64 48 10 20
+else
+    printf 'screen-host: skipped (this machine has a /dev/fb0 the test would paint)\n'
+fi
 
 # The engine (runtime/host/linux/engine.h) runs the programs.
 expect shadow-fork-blocked 0 timeout 60 $run --root / "$out/fork_blocked"
@@ -541,6 +550,16 @@ expect shadow-android-memory-report 0 timeout 60 $run --root / "$out/android-mem
 expect_line shadow-android-memory-report stdout PASSED
 expect shadow-android-psi-memory 0 timeout 60 $run --user 0 --root / "$out/android-psi-memory"
 expect_line shadow-android-psi-memory stdout PASSED
+# The instance's screen (core/instance/screen.h): /dev/fb0 painted, shown by the headless display
+# (its frame in a PNG) and a click there read from /dev/input/event0 as a touch.
+expect shadow-android-screen 0 timeout 60 $run --gui=headless,screen=64x48,wayland=off --debug gui-tap=10,20 \
+    --debug gui-dump-png="$out/android-screen.png" --root / "$out/android-screen" screen 64 48 10 20
+expect_line shadow-android-screen stdout "screen ok"
+if command -v python3 >/dev/null 2>&1; then
+    expect shadow-android-screen-frame 0 python3 "$here/../android/screen_png.py" "$out/android-screen.png" 64 48
+else
+    printf 'shadow-android-screen-frame: skipped (no python3 to read the PNG)\n'
+fi
 expect shadow-android-reboot 0 timeout 30 $run --user 0 --root / "$out/android-reboot"
 expect_line shadow-android-reboot stdout PASSED
 # A reboot of the instance's own namespace ends the instance as its init: by SIGINT (a power off,
@@ -1734,6 +1753,16 @@ fi
 # in a mount namespace of the test's own, remounts, what a user sees of other processes, and the
 # options in /proc/self/mounts and mountinfo. As root, natively first; the remount of the /proc a
 # process starts with only under vmia (natively it would be the host's /proc).
+# Mount namespaces go with the processes in them: more of them, one after another, than an
+# instance holds at once, while one a live process was left in keeps its mount.
+if [ "$(id -u)" = 0 ] && unshare -m true 2>/dev/null; then
+    expect mount-namespace-exit-native 0 timeout 60 "$out/mount_namespace_exit"
+    expect_line mount-namespace-exit-native stdout PASSED
+else
+    printf 'mount-namespace-exit-native: skipped (needs root and a mount namespace natively)\n'
+fi
+expect shadow-mount-namespace-exit 0 timeout 120 $run --user 0 --root / "$out/mount_namespace_exit"
+expect_line shadow-mount-namespace-exit stdout PASSED
 if selected shadow-cred-procmount; then
     dir=$cred_base/cred-procmount
     rm -rf "$dir"

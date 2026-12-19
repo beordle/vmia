@@ -458,6 +458,34 @@ void kernel_mount_space_release(KernelFsContext *files) {
     unlock(instance);
 }
 
+void kernel_mount_space_process_gone(Instance *instance, int32_t pid) {
+    if (lock(instance)) return;
+    uint32_t inodes[KERNEL_MOUNT_NAMESPACES];
+    int32_t creators[KERNEL_MOUNT_NAMESPACES];
+    unsigned count = 0;
+    for (unsigned n = 1; n < KERNEL_MOUNT_NAMESPACES; ++n) {
+        if (!instance->mounts[n].inode) continue;
+        inodes[count] = instance->mounts[n].inode;
+        creators[count++] = instance->mounts[n].creator;
+    }
+    unlock(instance);
+    if (!count) return;
+    // The process table's lock is not taken under this one: the namespaces are looked at again.
+    uint8_t held[KERNEL_MOUNT_NAMESPACES] = {0};
+    kernel_ptable_mountns_held(instance->processes, pid, inodes, creators, count, held);
+    if (lock(instance)) return;
+    for (unsigned i = 0; i < count; ++i) {
+        if (held[i]) continue;
+        for (unsigned n = 1; n < KERNEL_MOUNT_NAMESPACES; ++n) {
+            KernelMountSpace *space = &instance->mounts[n];
+            if (space->inode != inodes[i] || space->creator != creators[i]) continue;
+            space->refs = 1; // what the dead held is gone with them
+            put_space(instance, space);
+        }
+    }
+    unlock(instance);
+}
+
 int kernel_mount_space_clone(KernelFiles *files, Instance *instance) {
     int error = lock(instance);
     if (error) return error;
@@ -474,6 +502,7 @@ int kernel_mount_space_clone(KernelFiles *files, Instance *instance) {
         atomic_store(&space->generation, atomic_load(&source->generation));
         space->inode = ++instance->mounts->last_inode;
         space->refs = 1;
+        space->creator = kernel_current && kernel_current->process ? kernel_current->process->pid : 0;
         put_space(instance, files->fs->mount_space);
         files->fs->mount_instance = instance;
         files->fs->mount_space = space;

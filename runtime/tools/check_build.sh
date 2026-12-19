@@ -445,6 +445,10 @@ tests/ios/strcmp.c                  G
 tests/ios/loops.c                   G
 runtime/tools/build_macos.sh                    BGI
 runtime/tools/build_macos_rosetta.sh      G
+runtime/display/screen.*            BJL
+runtime/display/png.*               BJL
+runtime/display/display_headless.*  BJL
+runtime/display/gui_linux.*         BJL
 runtime/display/*                   BJ
 tests/core/*.c                      EJX
 tests/core/*.h                      EJX

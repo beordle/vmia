@@ -807,6 +807,11 @@ int kernel_ptable_set_program(KernelProcessTable *table, int32_t pid, const char
                               size_t argc, char *const argv[], const uint8_t *darwin_uuid);
 // Thread or process `id` took the name `name` (PR_SET_NAME), cut to KERNEL_PID_COMM - 1 bytes.
 void kernel_ptable_set_mountns(KernelProcessTable *table, int32_t tid, uint32_t inode);
+// Which of the `count` mount namespaces `inodes` are held by a live task of a process other than
+// `gone` (a task in it, or the process `creators[i]` that made it): held[i] set for those
+// (core/fs/mount_space.h, kernel_mount_space_process_gone).
+void kernel_ptable_mountns_held(KernelProcessTable *table, int32_t gone, const uint32_t *inodes,
+                                const int32_t *creators, unsigned count, uint8_t *held);
 int kernel_ptable_set_comm(KernelProcessTable *table, int32_t id, const char *name);
 // Thread `tid` of process `pid` called execve, which ended the other threads: the process takes
 // the program's name, and the thread becomes its first one, with the pid as its tid. Returns the

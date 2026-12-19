@@ -44,6 +44,11 @@ typedef struct KernelMountSpace {
     uint32_t last_group;
     uint32_t last_inode;
     uint32_t inode, refs;
+    // `refs` counts the file system contexts of live processes that take it; a process that ends
+    // gives back none of its own (a host exit runs no guest code). What keeps a namespace is a
+    // task in it (KernelPidRecord.mount_ns_inode) or, until it has one, the process that made it,
+    // `creator` (kernel_mount_space_process_gone).
+    int32_t creator;
     KernelMountRecord records[KERNEL_RUNTIME_MOUNTS];
     KernelMountPeer peers[KERNEL_MOUNT_MAX];
 } KernelMountSpace;
@@ -85,6 +90,10 @@ uint32_t kernel_mount_space_inode(const KernelFiles *files);
 int kernel_mount_space_clone(struct KernelFiles *files, struct Instance *instance);
 void kernel_mount_space_retain(KernelFsContext *files);
 void kernel_mount_space_release(KernelFsContext *files);
+// Process `pid` ended (core/instance/instance_local.c, release_process): each namespace but the
+// first that no other live task is in, and that no other live process made, goes, as Linux's
+// exit_task_namespaces puts the last reference of a namespace nobody is in.
+void kernel_mount_space_process_gone(struct Instance *instance, int32_t pid);
 
 // The registry: the type `name` names ("fuse" and "fuse.SUBTYPE" are one), or NULL.
 const KernelFsType *kernel_fs_type_named(const char *name, uint32_t *index);

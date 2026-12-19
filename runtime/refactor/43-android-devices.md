@@ -86,7 +86,7 @@ macOS、Windows、WebAssembly 上只编译过。
 
 `mount("tmpfs")` 创建独立的 tmpfs，支持通过符号链接定位目标，以及 `mode`、`uid`、`gid`、`size`、`nr_blocks` 和 `nr_inodes` 选项。惰性卸载会从路径查找中摘除挂载树。已打开的 FD 和工作目录继续持有原挂载的 inode。
 
-`unshare(CLONE_NEWNS)` 为调用线程复制文件系统上下文和挂载表。fork 继承调用线程的挂载视图，线程的 cwd、umask 和根目录遵循 CLONE_FS 的共享关系。shared peer group 在实例范围内发布 mount 和 umount，slave 接收上游事件。当前最多容纳 16 个挂载命名空间。命名空间 inode 可通过 `/proc/PID/ns/mnt` 查看，尚不支持 `setns` 或 `clone(CLONE_NEWNS)`。
+`unshare(CLONE_NEWNS)` 为调用线程复制文件系统上下文和挂载表。fork 继承调用线程的挂载视图，线程的 cwd、umask 和根目录遵循 CLONE_FS 的共享关系。shared peer group 在实例范围内发布 mount 和 umount，slave 接收上游事件。实例最多同时容纳 128 个挂载命名空间（`KERNEL_MOUNT_NAMESPACES`）。命名空间随进程结束而释放（Linux 的 `exit_task_namespaces`）：宿主进程退出或被杀时不运行任何客体代码，进程自己的文件系统上下文没法归还引用，所以 `KernelMountSpace.refs` 只算活进程之间的引用，释放由进程表决定：进程结束时（`release_process` → `kernel_mount_space_process_gone`），除初始命名空间外，凡是没有别的活任务在其中（`KernelPidRecord.mount_ns_inode`，fork 和新线程从创建者继承，`unshare` 后发布），也不是某个活进程刚创建、尚未发布的（`creator`），一律释放。以前这些命名空间从不释放：Zygote 每启动一个应用就 unshare 一次，约 120 个应用进程之后 `Failed to mount /mnt/runtime/default to /storage: No space left on device`，再也启动不了应用（`tests/linux/mount_namespace_exit.c`，L：300 个依次结束的命名空间，同时一个父进程已退出、只剩子进程的命名空间保住它的挂载）。仍不对的：打开的 `/proc/PID/ns/mnt` 不保住命名空间（Linux 会），进程里不同线程分属不同命名空间时只按各自的任务记录算。命名空间 inode 可通过 `/proc/PID/ns/mnt` 查看，尚不支持 `setns` 或 `clone(CLONE_NEWNS)`。
 
 bind 支持 immutable 启动挂载和实例共享 tmpfs 里的目录。tmpfs bind 持有原 inode，允许两个挂载点访问同一份数据。`MS_BIND | MS_REC` 会按父子顺序复制目录下的子挂载；FUSE 根目录的 bind 共用原连接和设备号，最后一个挂载卸载时才结束连接。`tests/linux/fuse.c` 的 `bind` 模式检查源挂载卸载后目标仍可访问。文件 bind、FUSE 子目录 bind、两个运行时挂载在同一路径上的堆叠和挂载命名空间快照尚未实现。
 

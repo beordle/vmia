@@ -184,6 +184,9 @@ The first public development line. Everything below is new to users of this repo
 
 ### Fixed
 
+- Mount namespaces go with the processes in them: before, each `unshare(CLONE_NEWNS)` of a
+  process that then ended kept its namespace for ever, and after about 125 of them no process could
+  make one (`ENOSPC`); Android's Zygote does one for every app it starts, so apps stopped starting.
 - Linux host: a process killed while it was reaping a child (a cgroup's processes killed together)
   no longer leaves that child alive forever in the process table and in `cgroup.procs`; Android's
   init no longer waits out its 200 ms retry window after such a kill.
