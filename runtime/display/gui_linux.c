@@ -1,14 +1,11 @@
 #include "gui_linux.h"
 
-#include "core/fd/files.h"
-#include "core/fd/sys_file.h"
 #include "core/instance/run_spec.h"
 #include "core/linux_errno.h"
 #include "core/util/debug_options.h"
 #include "display_headless.h"
 #include "display_x11.h"
-#include "screen.h"
-#include "wayland_kernel.h"
+#include "gui.h"
 
 #include <pthread.h>
 #include <stdatomic.h>
@@ -18,8 +15,7 @@
 #include <time.h>
 
 struct LinuxGui {
-    WaylandKernel *wk; // NULL with wayland=off
-    DisplayScreen *screen; // NULL without a screen
+    DisplayGui *gui; // the compositor and the screen (gui.h)
     HeadlessDisplay *headless;
     X11Display *x11;
     pthread_t pump_thread;
@@ -40,13 +36,9 @@ static void *linux_gui_pump(void *arg) {
     LinuxGui *g = arg;
     while (!atomic_load(&g->stop)) {
         if (g->x11) x11_display_poll(g->x11);
-        int moved = 0, ms = -1;
+        int moved = 0;
         pthread_mutex_lock(&g->lock);
-        if (g->wk) ms = wayland_kernel_dispatch(g->wk, &moved);
-        if (g->screen) {
-            int refresh = display_screen_refresh(g->screen);
-            if (ms < 0 || refresh < ms) ms = refresh;
-        }
+        int ms = display_gui_dispatch(g->gui, &moved);
         pthread_mutex_unlock(&g->lock);
         if (moved) continue;
         int wait_ms = (ms >= 0 && ms < 8) ? ms : 8;
@@ -57,36 +49,12 @@ static void *linux_gui_pump(void *arg) {
     return NULL;
 }
 
-// The Wayland display's place in the guest: /run/vmia/wayland-0, made anew.
-static int wayland_place(struct KernelFiles *files, char *why, size_t why_size) {
-    KernelPath path;
-    int error = kernel_path_resolve(files, KERNEL_AT_FDCWD, RUN_DISPLAY_RUNTIME_DIR, KERNEL_PATH_ENTRY, &path);
-    if (!error) {
-        error = kernel_files_mkdir(&path, 0700);
-        kernel_path_release(&path);
-    }
-    if (error && error != -LINUX_EEXIST) {
-        snprintf(why, why_size, "cannot make %s for --gui (%d; wayland=off serves no Wayland display)",
-                 RUN_DISPLAY_RUNTIME_DIR, error);
-        return error;
-    }
-    if (!kernel_path_resolve(files, KERNEL_AT_FDCWD, RUN_DISPLAY_RUNTIME_DIR "/" RUN_DISPLAY_WAYLAND,
-                             KERNEL_PATH_ENTRY, &path)) {
-        if (path.mount && path.mount->ops && path.mount->ops->unlink)
-            path.mount->ops->unlink(path.mount->fs, path.node, path.rest, 0);
-        kernel_path_release(&path);
-    }
-    return 0;
-}
-
 void linux_gui_prepare(const RunGui *settings) {
     if (!*settings->display) x11_display_preload();
 }
 
 LinuxGui *linux_gui_start(const RunGui *settings, struct Instance *instance, struct KernelFiles *files,
                           int debug, FILE *dump_png, char *why, size_t why_size) {
-    if (settings->wayland && wayland_place(files, why, why_size)) return NULL;
-
     LinuxGui *g = calloc(1, sizeof(*g));
     if (!g) {
         snprintf(why, why_size, "out of memory for --gui");
@@ -126,31 +94,13 @@ LinuxGui *linux_gui_start(const RunGui *settings, struct Instance *instance, str
         hal = x11_display_hal(g->x11);
     }
 
-    int error = 0;
-    if (settings->wayland) {
-        WaylandOptions opts = {.debug = debug};
-        g->wk = wayland_kernel_create(instance, files, RUN_DISPLAY_RUNTIME_DIR "/" RUN_DISPLAY_WAYLAND,
-                                      &hal, &opts, &error);
-        if (!g->wk) {
-            snprintf(why, why_size, "cannot create Wayland compositor (%d)", error);
-            linux_gui_stop(g);
-            return NULL;
-        }
+    g->gui = display_gui_create(settings, instance, files, &hal, debug, why, why_size);
+    if (!g->gui) {
+        linux_gui_stop(g);
+        return NULL;
     }
-    if (settings->screen_width) {
-        g->screen = display_screen_create(instance, &hal, why, why_size);
-        if (!g->screen) {
-            linux_gui_stop(g);
-            return NULL;
-        }
-    }
-
-    HostDisplayCallbacks cb = {0};
-    if (g->wk) wayland_compositor_callbacks(wayland_kernel_compositor(g->wk), &cb);
-    if (g->screen) {
-        HostDisplayCallbacks next = cb;
-        display_screen_callbacks(g->screen, g->wk ? &next : NULL, &cb);
-    }
+    HostDisplayCallbacks cb;
+    display_gui_callbacks(g->gui, &cb);
     if (g->headless) headless_display_set_callbacks(g->headless, &cb);
     if (g->x11) x11_display_set_callbacks(g->x11, &cb);
 
@@ -170,8 +120,7 @@ void linux_gui_stop(LinuxGui *g) {
     atomic_store(&g->stop, 1);
     if (g->pump_started) pthread_join(g->pump_thread, NULL);
     if (g->lock_init) pthread_mutex_destroy(&g->lock);
-    if (g->wk) wayland_kernel_destroy(g->wk);
-    if (g->screen) display_screen_destroy(g->screen);
+    display_gui_destroy(g->gui);
     if (g->headless) headless_display_destroy(g->headless);
     if (g->x11) x11_display_destroy(g->x11);
     free(g);
@@ -179,9 +128,10 @@ void linux_gui_stop(LinuxGui *g) {
 
 static int linux_gui_dev_save(void *ctx, SnapshotWriter *out) {
     LinuxGui *g = ctx;
-    if (!g || !g->wk) return -LINUX_EINVAL;
+    WaylandKernel *wk = display_gui_wayland(g ? g->gui : NULL);
+    if (!wk) return -LINUX_EINVAL;
     pthread_mutex_lock(&g->lock);
-    int err = wayland_kernel_snapshot_save(g->wk, out);
+    int err = wayland_kernel_snapshot_save(wk, out);
     pthread_mutex_unlock(&g->lock);
     return err;
 }
@@ -189,16 +139,17 @@ static int linux_gui_dev_save(void *ctx, SnapshotWriter *out) {
 static int linux_gui_dev_restore(void *ctx, uint16_t format_version, const struct KernelFiles *files,
                                  struct KernelSnapshotObject **shared_objects, SnapshotReader *in) {
     LinuxGui *g = ctx;
-    if (!g || !g->wk) return -LINUX_EINVAL;
+    WaylandKernel *wk = display_gui_wayland(g ? g->gui : NULL);
+    if (!wk) return -LINUX_EINVAL;
     if (format_version != 1) return -LINUX_ENOTSUP;
     pthread_mutex_lock(&g->lock);
-    int err = wayland_kernel_snapshot_restore(g->wk, files, shared_objects, in);
+    int err = wayland_kernel_snapshot_restore(wk, files, shared_objects, in);
     pthread_mutex_unlock(&g->lock);
     return err;
 }
 
 KernelSnapshotDevice linux_gui_snapshot_device(LinuxGui *gui) {
-    KernelSnapshotDevice dev = wayland_kernel_snapshot_device(gui ? gui->wk : NULL, RUN_DISPLAY_WAYLAND);
+    KernelSnapshotDevice dev = wayland_kernel_snapshot_device(display_gui_wayland(gui ? gui->gui : NULL), RUN_DISPLAY_WAYLAND);
     dev.ctx = gui;
     dev.save = linux_gui_dev_save;
     dev.restore = linux_gui_dev_restore;

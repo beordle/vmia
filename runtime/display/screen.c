@@ -13,7 +13,6 @@ enum { REFRESH_MS = 16 };
 struct DisplayScreen {
     struct Instance *instance;
     HostDisplayHal hal;
-    HostDisplayCallbacks next;
     uint32_t width, height, line_length;
     int64_t handle;
     uint64_t size;
@@ -21,8 +20,14 @@ struct DisplayScreen {
     unsigned char *last;         // the framebuffer's bytes as last presented
     unsigned char *shown;        // what the window shows: those, in the HAL's order
     int presented;
-    int down;                    // the left button is down over the window: one finger
-    double x, y;                 // the pointer, in the window's pixels
+    // The fingers, each in the slot it went down in: the host's touches by their ids, and the
+    // pointer's (the left button down over the window).
+    struct {
+        int down, pointer;
+        uint32_t id;
+        double x, y;
+    } fingers[KERNEL_TOUCH_SLOTS];
+    double x, y; // the pointer, in the window's pixels
 };
 
 DisplayScreen *display_screen_create(struct Instance *instance, const HostDisplayHal *hal, char *why, size_t why_size) {
@@ -98,113 +103,76 @@ int display_screen_refresh(DisplayScreen *screen) {
 // ---- Input --------------------------------------------------------------------------------------
 
 static void report(DisplayScreen *screen) {
-    KernelTouchPoint point = {(int32_t)screen->x, (int32_t)screen->y};
-    (void)kernel_touch_report(screen->instance, &point, screen->down ? 1 : 0);
+    KernelTouchPoint points[KERNEL_TOUCH_SLOTS];
+    for (unsigned slot = 0; slot < KERNEL_TOUCH_SLOTS; ++slot)
+        points[slot] = (KernelTouchPoint){(int32_t)screen->fingers[slot].x, (int32_t)screen->fingers[slot].y,
+                                          screen->fingers[slot].down != 0};
+    (void)kernel_touch_report(screen->instance, points, KERNEL_TOUCH_SLOTS);
 }
 
-static void on_motion(void *ctx, uint32_t win, double x, double y, uint32_t time) {
-    DisplayScreen *screen = ctx;
-    if (win != DISPLAY_SCREEN_WINDOW) {
-        if (screen->next.on_pointer_motion) screen->next.on_pointer_motion(screen->next.ctx, win, x, y, time);
+// The slot of the finger that is the pointer (`pointer`) or the touch `id`, or -1.
+static int finger(const DisplayScreen *screen, int pointer, uint32_t id) {
+    for (int slot = 0; slot < KERNEL_TOUCH_SLOTS; ++slot)
+        if (screen->fingers[slot].down && screen->fingers[slot].pointer == pointer &&
+            (pointer || screen->fingers[slot].id == id))
+            return slot;
+    return -1;
+}
+
+// A finger down in the first free slot; none when the screen has as many as it takes.
+static void put_down(DisplayScreen *screen, int pointer, uint32_t id, double x, double y) {
+    for (int slot = 0; slot < KERNEL_TOUCH_SLOTS; ++slot) {
+        if (screen->fingers[slot].down) continue;
+        screen->fingers[slot].down = 1;
+        screen->fingers[slot].pointer = pointer;
+        screen->fingers[slot].id = id;
+        screen->fingers[slot].x = x;
+        screen->fingers[slot].y = y;
+        report(screen);
         return;
     }
+}
+
+static void lift(DisplayScreen *screen, int slot) {
+    if (slot < 0) return;
+    screen->fingers[slot].down = 0;
+    report(screen);
+}
+
+void display_screen_motion(DisplayScreen *screen, double x, double y) {
     screen->x = x;
     screen->y = y;
-    if (screen->down) report(screen);
-}
-
-static void on_button(void *ctx, uint32_t win, uint32_t button, uint32_t pressed, uint32_t time) {
-    DisplayScreen *screen = ctx;
-    if (win != DISPLAY_SCREEN_WINDOW) {
-        if (screen->next.on_pointer_button) screen->next.on_pointer_button(screen->next.ctx, win, button, pressed, time);
-        return;
-    }
-    if (button != DISPLAY_BTN_LEFT || screen->down == (pressed != 0)) return;
-    screen->down = pressed != 0;
+    int slot = finger(screen, 1, 0);
+    if (slot < 0) return;
+    screen->fingers[slot].x = x;
+    screen->fingers[slot].y = y;
     report(screen);
 }
 
-// A finger that leaves the screen is lifted.
-static void on_leave(void *ctx, uint32_t win) {
-    DisplayScreen *screen = ctx;
-    if (win != DISPLAY_SCREEN_WINDOW) {
-        if (screen->next.on_pointer_leave) screen->next.on_pointer_leave(screen->next.ctx, win);
-        return;
+void display_screen_button(DisplayScreen *screen, uint32_t button, int pressed) {
+    if (button != DISPLAY_BTN_LEFT) return;
+    int slot = finger(screen, 1, 0);
+    if (pressed && slot < 0) put_down(screen, 1, 0, screen->x, screen->y);
+    if (!pressed) lift(screen, slot);
+}
+
+// The pointer's finger that leaves the screen is lifted.
+void display_screen_leave(DisplayScreen *screen) { lift(screen, finger(screen, 1, 0)); }
+
+void display_screen_touch(DisplayScreen *screen, uint32_t id, uint32_t phase, double x, double y) {
+    int slot = finger(screen, 0, id);
+    switch (phase) {
+    case DISPLAY_TOUCH_DOWN:
+        if (slot < 0) put_down(screen, 0, id, x, y);
+        break;
+    case DISPLAY_TOUCH_MOTION:
+        if (slot < 0) break;
+        screen->fingers[slot].x = x;
+        screen->fingers[slot].y = y;
+        report(screen);
+        break;
+    default: // up, or cancelled: a touchscreen's driver says both by the contact's going away
+        lift(screen, slot);
+        break;
     }
-    if (!screen->down) return;
-    screen->down = 0;
-    report(screen);
-}
-
-static void on_axis(void *ctx, uint32_t win, uint32_t axis, double value, uint32_t time) {
-    DisplayScreen *screen = ctx;
-    if (win != DISPLAY_SCREEN_WINDOW && screen->next.on_pointer_axis)
-        screen->next.on_pointer_axis(screen->next.ctx, win, axis, value, time);
-}
-
-static void on_key(void *ctx, uint32_t win, uint32_t key, uint32_t pressed, uint32_t depressed, uint32_t latched,
-                   uint32_t locked, uint32_t time) {
-    DisplayScreen *screen = ctx;
-    if (win != DISPLAY_SCREEN_WINDOW && screen->next.on_key)
-        screen->next.on_key(screen->next.ctx, win, key, pressed, depressed, latched, locked, time);
-}
-
-static void on_ime_preedit(void *ctx, uint32_t win, const char *text, int32_t begin, int32_t end) {
-    DisplayScreen *screen = ctx;
-    if (win != DISPLAY_SCREEN_WINDOW && screen->next.on_ime_preedit)
-        screen->next.on_ime_preedit(screen->next.ctx, win, text, begin, end);
-}
-
-static void on_ime_commit(void *ctx, uint32_t win, const char *text) {
-    DisplayScreen *screen = ctx;
-    if (win != DISPLAY_SCREEN_WINDOW && screen->next.on_ime_commit) screen->next.on_ime_commit(screen->next.ctx, win, text);
-}
-
-static void on_focus(void *ctx, uint32_t win, int focused) {
-    DisplayScreen *screen = ctx;
-    if (win != DISPLAY_SCREEN_WINDOW && screen->next.on_focus) screen->next.on_focus(screen->next.ctx, win, focused);
-}
-
-static void on_minimized(void *ctx, uint32_t win, int minimized) {
-    DisplayScreen *screen = ctx;
-    if (win != DISPLAY_SCREEN_WINDOW && screen->next.on_minimized)
-        screen->next.on_minimized(screen->next.ctx, win, minimized);
-}
-
-static void on_configure(void *ctx, uint32_t win, int32_t width, int32_t height, int maximized, int resizing) {
-    DisplayScreen *screen = ctx;
-    if (win != DISPLAY_SCREEN_WINDOW && screen->next.on_configure)
-        screen->next.on_configure(screen->next.ctx, win, width, height, maximized, resizing);
-}
-
-// Closing the screen's window does not end the guest: the window is the device's screen.
-static void on_close(void *ctx, uint32_t win) {
-    DisplayScreen *screen = ctx;
-    if (win != DISPLAY_SCREEN_WINDOW && screen->next.on_close) screen->next.on_close(screen->next.ctx, win);
-}
-
-static void on_clipboard_changed(void *ctx) {
-    DisplayScreen *screen = ctx;
-    if (screen->next.on_clipboard_changed) screen->next.on_clipboard_changed(screen->next.ctx);
-}
-
-void display_screen_callbacks(DisplayScreen *screen, const HostDisplayCallbacks *next, HostDisplayCallbacks *out) {
-    screen->next = next ? *next : (HostDisplayCallbacks){0};
-    *out = (HostDisplayCallbacks){
-        .ctx = screen,
-        .on_pointer_motion = on_motion,
-        .on_pointer_button = on_button,
-        .on_pointer_axis = on_axis,
-        .on_pointer_leave = on_leave,
-        .on_key = on_key,
-        .on_ime_preedit = on_ime_preedit,
-        .on_ime_commit = on_ime_commit,
-        .on_focus = on_focus,
-        .on_minimized = on_minimized,
-        .on_configure = on_configure,
-        .on_close = on_close,
-        .on_clipboard_changed = on_clipboard_changed,
-    };
-    // Precise scrolling, gestures and consumer keys are not forwarded: the Wayland compositor takes
-    // none of them (wayland_compositor_callbacks), and the screen has no use for them.
 }

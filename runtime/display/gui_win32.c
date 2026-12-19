@@ -3,13 +3,11 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
-#include "core/fd/files.h"
-#include "core/fd/sys_file.h"
 #include "core/instance/run_spec.h"
 #include "core/linux_errno.h"
 #include "display_headless.h"
 #include "display_win32.h"
-#include "wayland_kernel.h"
+#include "gui.h"
 
 #include <stdatomic.h>
 #include <stdio.h>
@@ -17,7 +15,8 @@
 #include <string.h>
 
 struct Win32Gui {
-    WaylandKernel *wk;
+    DisplayGui *gui; // the compositor and the screen (gui.h)
+    RunGui settings;
     HeadlessDisplay *headless;
     Win32Display *w32;
     HANDLE thread;
@@ -55,18 +54,14 @@ static DWORD WINAPI win32_gui_pump(LPVOID arg) {
         hal = win32_display_hal(g->w32);
     }
 
-    int error = 0;
-    WaylandOptions opts = {.debug = g->debug};
-    g->wk = wayland_kernel_create(g->instance, g->files, RUN_DISPLAY_RUNTIME_DIR "/" RUN_DISPLAY_WAYLAND,
-                                  &hal, &opts, &error);
-    if (!g->wk) {
-        snprintf(g->why, g->why_size, "cannot create Wayland compositor (%d)", error);
+    // Made on this thread, the one whose message queue the windows' messages come to.
+    g->gui = display_gui_create(&g->settings, g->instance, g->files, &hal, g->debug, g->why, g->why_size);
+    if (!g->gui) {
         SetEvent(g->ready);
         return 1;
     }
-
     HostDisplayCallbacks cb;
-    wayland_compositor_callbacks(wayland_kernel_compositor(g->wk), &cb);
+    display_gui_callbacks(g->gui, &cb);
     if (g->headless) headless_display_set_callbacks(g->headless, &cb);
     if (g->w32) win32_display_set_callbacks(g->w32, &cb);
 
@@ -77,7 +72,7 @@ static DWORD WINAPI win32_gui_pump(LPVOID arg) {
         if (g->w32) win32_display_poll(g->w32);
         int moved = 0;
         EnterCriticalSection(&g->lock);
-        int ms = wayland_kernel_dispatch(g->wk, &moved);
+        int ms = display_gui_dispatch(g->gui, &moved);
         LeaveCriticalSection(&g->lock);
         if (moved) continue;
         DWORD wait_ms = (ms >= 0 && ms < 8) ? (DWORD)ms : 8;
@@ -87,32 +82,23 @@ static DWORD WINAPI win32_gui_pump(LPVOID arg) {
     return 0;
 }
 
-Win32Gui *win32_gui_start(const char *mode, struct Instance *instance, struct KernelFiles *files,
+Win32Gui *win32_gui_start(const char *gui, struct Instance *instance, struct KernelFiles *files,
                           int debug, char *why, size_t why_size) {
-    KernelPath path;
-    int error = kernel_path_resolve(files, KERNEL_AT_FDCWD, RUN_DISPLAY_RUNTIME_DIR, KERNEL_PATH_ENTRY, &path);
-    if (!error) {
-        error = kernel_files_mkdir(&path, 0700);
-        kernel_path_release(&path);
-    }
-    if (error && error != -LINUX_EEXIST) {
-        snprintf(why, why_size, "cannot make %s for --gui (%d)", RUN_DISPLAY_RUNTIME_DIR, error);
+    RunGui settings;
+    if (run_gui_parse(gui ? gui : "", &settings, why, why_size)) return NULL;
+    const char *mode = settings.display;
+    if (*mode && strcmp(mode, "headless") && strcmp(mode, "headless-once")) {
+        snprintf(why, why_size, "--gui=%s is not a display of this host (headless, headless-once, or none)", mode);
         return NULL;
     }
-    if (!kernel_path_resolve(files, KERNEL_AT_FDCWD, RUN_DISPLAY_RUNTIME_DIR "/" RUN_DISPLAY_WAYLAND,
-                             KERNEL_PATH_ENTRY, &path)) {
-        if (path.mount && path.mount->ops && path.mount->ops->unlink)
-            path.mount->ops->unlink(path.mount->fs, path.node, path.rest, 0);
-        kernel_path_release(&path);
-    }
-
     Win32Gui *g = calloc(1, sizeof(*g));
     if (!g) {
         snprintf(why, why_size, "out of memory for --gui");
         return NULL;
     }
-    g->use_headless = mode && (strcmp(mode, "headless") == 0 || strcmp(mode, "headless-once") == 0);
-    g->auto_close = mode && strcmp(mode, "headless-once") == 0;
+    g->settings = settings;
+    g->use_headless = *mode != 0;
+    g->auto_close = strcmp(mode, "headless-once") == 0;
     g->debug = debug;
     g->instance = instance;
     g->files = files;
@@ -148,7 +134,7 @@ void win32_gui_stop(Win32Gui *g) {
     }
     if (g->ready) CloseHandle(g->ready);
     if (g->lock_init) DeleteCriticalSection(&g->lock);
-    if (g->wk) wayland_kernel_destroy(g->wk);
+    display_gui_destroy(g->gui);
     if (g->headless) headless_display_destroy(g->headless);
     if (g->w32) win32_display_destroy(g->w32);
     free(g);
@@ -156,9 +142,10 @@ void win32_gui_stop(Win32Gui *g) {
 
 static int win32_gui_dev_save(void *ctx, SnapshotWriter *out) {
     Win32Gui *g = ctx;
-    if (!g || !g->wk) return -LINUX_EINVAL;
+    WaylandKernel *wk = display_gui_wayland(g ? g->gui : NULL);
+    if (!wk) return -LINUX_EINVAL;
     EnterCriticalSection(&g->lock);
-    int err = wayland_kernel_snapshot_save(g->wk, out);
+    int err = wayland_kernel_snapshot_save(wk, out);
     LeaveCriticalSection(&g->lock);
     return err;
 }
@@ -166,16 +153,17 @@ static int win32_gui_dev_save(void *ctx, SnapshotWriter *out) {
 static int win32_gui_dev_restore(void *ctx, uint16_t format_version, const struct KernelFiles *files,
                                  struct KernelSnapshotObject **shared_objects, SnapshotReader *in) {
     Win32Gui *g = ctx;
-    if (!g || !g->wk) return -LINUX_EINVAL;
+    WaylandKernel *wk = display_gui_wayland(g ? g->gui : NULL);
+    if (!wk) return -LINUX_EINVAL;
     if (format_version != 1) return -LINUX_ENOTSUP;
     EnterCriticalSection(&g->lock);
-    int err = wayland_kernel_snapshot_restore(g->wk, files, shared_objects, in);
+    int err = wayland_kernel_snapshot_restore(wk, files, shared_objects, in);
     LeaveCriticalSection(&g->lock);
     return err;
 }
 
 KernelSnapshotDevice win32_gui_snapshot_device(Win32Gui *gui) {
-    KernelSnapshotDevice dev = wayland_kernel_snapshot_device(gui ? gui->wk : NULL, RUN_DISPLAY_WAYLAND);
+    KernelSnapshotDevice dev = wayland_kernel_snapshot_device(display_gui_wayland(gui ? gui->gui : NULL), RUN_DISPLAY_WAYLAND);
     dev.ctx = gui;
     dev.save = win32_gui_dev_save;
     dev.restore = win32_gui_dev_restore;

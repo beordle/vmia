@@ -1,7 +1,8 @@
 #ifndef ELF_RUNTIME_DARWIN_GUI_H
 #define ELF_RUNTIME_DARWIN_GUI_H
 
-// macOS --gui Wayland compositor runner (display/wayland_kernel.h + display_cocoa.m / display_headless.c).
+// macOS --gui runner: the host's display (display_cocoa.m, or display_headless.c) with what --gui
+// gives the instance on it (gui.h: the Wayland compositor, the instance's screen).
 
 #include "core/snapshot/device.h"
 #include "core/util/debug_options.h"
@@ -17,9 +18,9 @@ typedef struct DarwinGui DarwinGui;
 // The display's debugging switches (core/util/debug_options.h), which the macOS workers list.
 extern const DebugOptionInfo darwin_gui_debug_options[];
 
-// Starts the in-instance Wayland compositor at /run/vmia/wayland-0.
-// `mode`: "" for native Cocoa window (when built with VMIA_HAS_COCOA), "headless" or "headless-once" for offscreen.
-DarwinGui *darwin_gui_start(const char *mode, struct Instance *instance, struct KernelFiles *files,
+// Starts what --gui's settings `gui` (RunSpec.gui, run_gui_parse) ask for: the display "" is a
+// native Cocoa window (when built with VMIA_HAS_COCOA), "headless" or "headless-once" offscreen.
+DarwinGui *darwin_gui_start(const char *gui, struct Instance *instance, struct KernelFiles *files,
                             int debug, char *why, size_t why_size);
 // Starts the in-instance Wayland compositor with a caller-supplied HostDisplayHal (e.g. an iOS
 // UIKit/Metal view shell). If `out_callbacks` is non-NULL, fills it with input/window callbacks.

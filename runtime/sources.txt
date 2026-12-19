@@ -1245,6 +1245,7 @@ worker/wasm_aarch64.c
 display/wayland.c
 display/wayland_kernel.c
 display/screen.c
+display/gui.c
 
 # The WebAssembly host's display: windows and pixels to the embedder, input from it.
 [display-wasm]

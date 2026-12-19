@@ -1737,6 +1737,18 @@ static const char *publish_ports(const WindowsWorkerOptions *options) {
 }
 
 // Continues the process the snapshot `options->snapshot` holds. Returns only if it cannot.
+// --gui: the display (display/gui_win32.h), once the process is the instance's: the instance's
+// screen (core/instance/screen.h) and the compositor's socket are the instance's, before the guest
+// runs. NULL, or what is wrong.
+static const char *start_display(WorkerProcess *self, const WindowsWorkerOptions *options) {
+    static char why[160];
+    if (!options->start.gui) return NULL;
+    snprintf(why, sizeof(why), "cannot initialize display");
+    worker.gui = win32_gui_start(options->start.gui, &worker.instance.local.instance, &self->kernel_files,
+                                 debug_option("wayland") != NULL, why, sizeof(why));
+    return worker.gui ? NULL : why;
+}
+
 static int restore_guest(WorkerProcess *self, const WindowsWorkerOptions *options) {
     process_record(self);
     // The process table comes from the snapshot: the process keeps its pid, its threads their tids.
@@ -1745,6 +1757,8 @@ static int restore_guest(WorkerProcess *self, const WindowsWorkerOptions *option
         .futex_words = &self->futex_words, .mounts = &worker.mounts, .files = &self->kernel_files};
     if (windows_instance_open(&worker.instance, options->instance, options->broker, &member, &kernel_block_hooks))
         return reject("cannot set up the process's instance");
+    const char *display = start_display(self, options);
+    if (display) return reject(display);
     // A snapshot keeps no published ports: the restore publishes what its command line names.
     const char *ports = publish_ports(options);
     if (ports) return reject(ports);
@@ -1862,6 +1876,8 @@ static int start_guest(WorkerProcess *self, const WindowsWorkerOptions *options)
     // The instance first: its processes share the program's image (core/task/image.h), and the
     // translations of its code, in banks this process makes (shared_banks).
     if (join_instance(self, options->instance, options->broker, 0)) return reject("cannot set up the process's instance");
+    const char *display = start_display(self, options);
+    if (display) return reject(display);
     const char *ports = publish_ports(options); // before the program, and so before any fork
     if (ports) return reject(ports);
     worker.share = WINDOWS_GUEST_SHARE_CREATE;
@@ -2074,12 +2090,6 @@ int windows_run_worker(const WindowsWorkerOptions *options) {
         if (!audio) return reject(why);
         worker.instance.local.instance.audio = kernel_audio_new(win32_audio_host(audio));
         if (!worker.instance.local.instance.audio) return reject("cannot initialize /dev/dsp");
-    }
-    if (options->start.gui) {
-        char why[160] = "cannot initialize display";
-        worker.gui = win32_gui_start(options->start.gui, &worker.instance.local.instance, &self->kernel_files,
-                                     debug_option("wayland") != NULL, why, sizeof(why));
-        if (!worker.gui) return reject(why);
     }
     if (!restoring) {
         if (options->start.tty) {

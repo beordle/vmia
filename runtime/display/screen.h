@@ -2,9 +2,11 @@
 #define ELF_RUNTIME_DISPLAY_SCREEN_H
 
 // The instance's screen on a host's display (refactor/40-display.md, section 8): the framebuffer
-// /dev/fb0 (core/instance/screen.h) shown in a window of its own, and the pointer over that window
-// reported to the touchscreen /dev/input/event0 as one finger, down while the left button is. Every
-// host's runner uses it with its own HostDisplayHal; the Linux semantics of both devices are core's.
+// /dev/fb0 (core/instance/screen.h) shown in a window of its own, and the fingers over that window
+// reported to the touchscreen /dev/input/event0: each finger of the host's touchscreen one finger,
+// and the pointer one more, down while the left button is. Host-independent: a host's display gives
+// it a HostDisplayHal, and its runner (display/gui.c) the events of the screen's window; the Linux
+// semantics of both devices are core's.
 //
 // Like a display controller scanning out a firmware framebuffer, nothing tells it when the guest
 // wrote the pixels: display_screen_refresh looks at them as often as the runner calls it, and
@@ -30,8 +32,11 @@ void display_screen_destroy(DisplayScreen *screen);
 // milliseconds until it should be called again.
 int display_screen_refresh(DisplayScreen *screen);
 
-// The callbacks a HAL calls (*out): its events of the screen's window go to the touchscreen, the
-// others to `next` (the Wayland compositor's, or none).
-void display_screen_callbacks(DisplayScreen *screen, const HostDisplayCallbacks *next, HostDisplayCallbacks *out);
+// The input of the screen's window, in its pixels: the pointer (its left button is a finger), and
+// the host's fingers (DISPLAY_TOUCH_*). A finger keeps its slot from down to up.
+void display_screen_motion(DisplayScreen *screen, double x, double y);
+void display_screen_button(DisplayScreen *screen, uint32_t button, int pressed);
+void display_screen_leave(DisplayScreen *screen);
+void display_screen_touch(DisplayScreen *screen, uint32_t touch_id, uint32_t phase, double x, double y);
 
 #endif

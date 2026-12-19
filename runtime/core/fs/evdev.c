@@ -114,7 +114,7 @@ int kernel_touch_report(Instance *instance, const KernelTouchPoint *points, unsi
     if (!screen) return -LINUX_ENODEV;
     int changed = 0;
     for (unsigned slot = 0; slot < KERNEL_TOUCH_SLOTS; ++slot) {
-        int down = slot < count, was_down = screen->tracking[slot] >= 0;
+        int down = slot < count && points[slot].down, was_down = screen->tracking[slot] >= 0;
         if (!down && !was_down) continue;
         int moved = 0;
         // input_mt_slot only for a slot that has something to say.
@@ -136,11 +136,14 @@ int kernel_touch_report(Instance *instance, const KernelTouchPoint *points, unsi
             changed |= handle_event(screen, LINUX_EV_ABS, LINUX_ABS_MT_TRACKING_ID, -1, now);
         }
     }
-    // input_mt_report_pointer_emulation: LINUX_BTN_TOUCH while any finger is down, and the first one's
-    // position as LINUX_ABS_X and LINUX_ABS_Y.
+    // input_mt_report_pointer_emulation: LINUX_BTN_TOUCH while any finger is down, and the oldest
+    // one's position (the earliest tracking id, modulo its range) as LINUX_ABS_X and LINUX_ABS_Y.
     int first = -1;
-    for (unsigned slot = 0; slot < KERNEL_TOUCH_SLOTS && first < 0; ++slot)
-        if (screen->tracking[slot] >= 0) first = (int)slot;
+    for (unsigned slot = 0; slot < KERNEL_TOUCH_SLOTS; ++slot) {
+        int32_t id = screen->tracking[slot];
+        if (id < 0) continue;
+        if (first < 0 || ((id - screen->tracking[first]) & ((LINUX_TRKID_MAX + 1) >> 1))) first = (int)slot;
+    }
     changed |= handle_event(screen, LINUX_EV_KEY, LINUX_BTN_TOUCH, first >= 0, now);
     if (first >= 0) {
         changed |= handle_event(screen, LINUX_EV_ABS, LINUX_ABS_X, screen->slot_x[first], now);

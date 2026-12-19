@@ -75,13 +75,16 @@ bool kernel_screen_present(struct Instance *instance, uint32_t *width, uint32_t 
 // scans them out as often as it refreshes.
 int kernel_screen_pixels(struct Instance *instance, int64_t *handle, uint64_t *size, uint32_t *line_length);
 
-// The host reports the fingers on the screen: `count` of them (at most KERNEL_TOUCH_SLOTS), each
-// down at (x, y) in the framebuffer's pixels, clamped to it; the fingers of the last report not in
-// this one are lifted. A finger keeps its slot and tracking id while it stays down: finger i of one
-// report is finger i of the next. One report is one frame of events, ended by SYN_REPORT, of only
+// The host reports the fingers on the screen: points[i] is the finger in slot i, for the first
+// `count` slots (at most KERNEL_TOUCH_SLOTS); a slot whose point is not `down`, or past `count`, has
+// no finger, and a finger it had is lifted. A finger down at (x, y), in the framebuffer's pixels,
+// clamped to it, keeps its slot and tracking id while it stays down, whatever the other fingers do:
+// the host keeps a finger in the slot it went down in, as a touchscreen's driver keeps a contact in
+// its slot (input_mt_assign_slots). One report is one frame of events, ended by SYN_REPORT, of only
 // what changed, as Linux's input core passes them on. 0, or -ENODEV without a screen.
 typedef struct {
     int32_t x, y;
+    bool down;
 } KernelTouchPoint;
 int kernel_touch_report(struct Instance *instance, const KernelTouchPoint *points, unsigned count);
 

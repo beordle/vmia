@@ -3783,9 +3783,6 @@ int instance_run(const RunSpec *spec) {
     }
     if (spec->gui) {
         char why[160] = "cannot initialize display";
-        // The screen is the instance's, there before its first program runs (core/instance/screen.h).
-        if (gui.screen_width && kernel_screen_create(&worker.instance.instance, gui.screen_width, gui.screen_height))
-            fail("cannot make the instance's screen");
         worker.gui = linux_gui_start(&gui, &worker.instance.instance, &self->kernel_files,
                                      debug_option("wayland") != NULL, gui_dump, why, sizeof(why));
         if (!worker.gui) fail(why);

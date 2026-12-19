@@ -42,6 +42,7 @@
 #include "core/tty/pty.h"
 #include "core/util/debug_options.h"
 #include "display/display_wasm.h"
+#include "display/gui.h"
 #include "display/wayland_kernel.h"
 #include "host/nommu/guest_stdio.h"
 #include "host/nommu/host_system.h"
@@ -142,7 +143,7 @@ static struct {
     KernelImageBlockCache image_cache;
     int image_lazy;
     WasmStdio stdio;
-    WaylandKernel *display;
+    DisplayGui *display;
     KernelSched sched;
     KernelInprocess inprocess;
     IrCache cache;
@@ -183,6 +184,7 @@ const RunHost instance_host = {
     .sandboxes = sandboxes,
     .images = true,
     .gui = true,
+    .gui_screen = true,
     .relay_egress = true,
     .snapshot = true,
 };
@@ -1380,22 +1382,17 @@ static const char *configure_egress(void) {
     return NULL;
 }
 
-static const char *start_display(WasmA64Process *self) {
-    KernelFiles *names = &self->kernel_files;
-    KernelPath path;
-    int error = kernel_path_resolve(names, KERNEL_AT_FDCWD, RUN_DISPLAY_RUNTIME_DIR, KERNEL_PATH_ENTRY, &path);
-    if (!error) {
-        error = kernel_files_mkdir(&path, 0700);
-        kernel_path_release(&path);
-    }
-    if (error && error != -LINUX_EEXIST) return "cannot make " RUN_DISPLAY_RUNTIME_DIR " for the display";
+static const char *start_display(WasmA64Process *self, const char *gui) {
+    static char why[160];
+    RunGui settings = {.wayland = true}; // a restore's display: the compositor its snapshot has
+    if (gui && run_gui_parse(gui, &settings, why, sizeof(why))) return why;
+    if (settings.display[0]) return "--gui: this host has only the embedder's display";
     HostDisplayHal hal = wasm_display_hal();
-    WaylandOptions options = {.debug = debug_option("wayland") != NULL};
-    worker.display = wayland_kernel_create(&worker.instance.instance, names,
-                                           RUN_DISPLAY_RUNTIME_DIR "/" RUN_DISPLAY_WAYLAND, &hal, &options, &error);
-    if (!worker.display) return "cannot make the display's socket";
+    worker.display = display_gui_create(&settings, &worker.instance.instance, &self->kernel_files, &hal,
+                                        debug_option("wayland") != NULL, why, sizeof(why));
+    if (!worker.display) return why;
     HostDisplayCallbacks callbacks;
-    wayland_compositor_callbacks(wayland_kernel_compositor(worker.display), &callbacks);
+    display_gui_callbacks(worker.display, &callbacks);
     wasm_display_attach(&callbacks);
     return NULL;
 }
@@ -1403,7 +1400,7 @@ static const char *start_display(WasmA64Process *self) {
 static int dispatch_display(int64_t *deadline) {
     if (!worker.display) return 0;
     int moved;
-    int wait_ms = wayland_kernel_dispatch(worker.display, &moved);
+    int wait_ms = display_gui_dispatch(worker.display, &moved);
     if (wait_ms >= 0) {
         int64_t due = kernel_clock_monotonic_ns() + (int64_t)wait_ms * 1000000;
         if (*deadline < 0 || due < *deadline) *deadline = due;
@@ -1501,7 +1498,7 @@ int instance_start(const RunSpec *spec) {
     kernel_process_show(&self->process, &self->program.exec);
     kernel_task_name_after(&self->main_thread.task, &self->program.exec);
     kernel_current = &self->main_thread.task;
-    const char *disp_err = spec->gui ? start_display(self) : NULL;
+    const char *disp_err = spec->gui ? start_display(self, spec->gui) : NULL;
     error = disp_err ? 0 : install_program(self, &self->main_thread);
     kernel_current = NULL;
     if (disp_err) return fail(disp_err);
