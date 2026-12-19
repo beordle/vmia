@@ -163,22 +163,9 @@ static int autobind(Op *op, KernelUnixEndpoint *endpoint) {
 
 // ---- Messages -----------------------------------------------------------------------------------
 
-// A right that carries an open file description (KernelFileRight.description).
-static int description_right(const KernelFileRight *right) {
-    return right->kind != KERNEL_FILE_RIGHT_ENDPOINT && kernel_object_valid(right->description);
-}
-
-// A broker handle carrying an INET description also owns its transport endpoint.
-// Dropping the last queued reference must wake the peer just like closing the last fd.
-static unsigned retired_kinds(const KernelFileRight *right) {
-    unsigned mask = 1u << right->kind;
-    if (right->kind == KERNEL_FILE_RIGHT_HANDLE && right->inet) mask |= 1u << KERNEL_FILE_RIGHT_SOCKET;
-    return mask;
-}
-
 static void drop_description_right(Op *op, const KernelFileRight *right) {
     if (kernel_object_inflight_drop(op->view->objects, right->description))
-        op->retired_rights |= retired_kinds(right);
+        op->retired_rights |= kernel_file_right_retired_kinds(right);
 }
 
 static void drop_right(Op *op, uint32_t index) {
@@ -196,7 +183,7 @@ static void drop_right(Op *op, uint32_t index) {
         record->next = area->free_right;
         area->free_right = index;
     } else {
-        if (description_right(&record->right)) drop_description_right(op, &record->right);
+        if (kernel_file_right_has_description(&record->right)) drop_description_right(op, &record->right);
         if (record->right.kind == KERNEL_FILE_RIGHT_HANDLE ||
             record->right.kind == KERNEL_FILE_RIGHT_LOCAL_DESC) { // the hold goes once the lock is released (end)
             record->next = area->release;
@@ -692,7 +679,7 @@ static int attach_rights(Op *op, KernelUnixMessage *message, const KernelFileRig
     for (unsigned index = 0; index < count; ++index) {
         uint32_t record = take(&area->free_right, &area->rights_used, KERNEL_UNIX_RIGHTS, right_next, area);
         int error = record ? 0 : -LINUX_ENOBUFS;
-        if (!error && description_right(&rights[index]))
+        if (!error && kernel_file_right_has_description(&rights[index]))
             error = kernel_object_inflight_take(op->view->objects, rights[index].description);
         if (error) {
             if (record) {
@@ -702,7 +689,7 @@ static int attach_rights(Op *op, KernelUnixMessage *message, const KernelFileRig
             for (uint32_t taken = first; taken;) {
                 KernelUnixRightRecord *held = &area->rights[taken - 1];
                 uint32_t next = held->next;
-                if (description_right(&held->right)) drop_description_right(op, &held->right);
+                if (kernel_file_right_has_description(&held->right)) drop_description_right(op, &held->right);
                 held->next = area->free_right;
                 area->free_right = taken;
                 taken = next;
@@ -783,7 +770,7 @@ static void detach_rights(Op *op, KernelUnixMessage *message) {
             KernelUnixEndpoint *target = lookup(area, record->right.endpoint);
             if (target && target->inflight) --target->inflight;
             --area->endpoint_rights;
-        } else if (description_right(&record->right)) {
+        } else if (kernel_file_right_has_description(&record->right)) {
             drop_description_right(op, &record->right);
         }
         record->next = area->free_right;
@@ -904,7 +891,7 @@ static void take_rights(Op *op, KernelUnixMessage *message, int peek, KernelFile
                                          ? lookup(area, record->right.endpoint) : NULL;
         if (fits && record->right.kind == KERNEL_FILE_RIGHT_ENDPOINT && (!target || add_hold(op, target, self)))
             fits = 0;
-        if (fits && description_right(&record->right) &&
+        if (fits && kernel_file_right_has_description(&record->right) &&
             kernel_object_receipt_take(op->view->objects, record->right.description)) fits = 0;
         if (fits) rights[given++] = record->right;
         else out->flags |= KERNEL_UNIX_MSG_CTRUNC;
@@ -924,7 +911,7 @@ static void take_rights(Op *op, KernelUnixMessage *message, int peek, KernelFile
                 // stands in for the queue's reference.
                 KernelUnixUser *user = user_of(area, record->uid, 0);
                 if (user && user->inflight) --user->inflight;
-                if (description_right(&record->right)) drop_description_right(op, &record->right);
+                if (kernel_file_right_has_description(&record->right)) drop_description_right(op, &record->right);
                 record->next = area->free_right;
                 area->free_right = right;
             } else {
@@ -1032,9 +1019,9 @@ void kernel_unix_right_drop(KernelUnix *view, const KernelFileRight *right, int 
         kernel_unix_drop(view, right->endpoint, view->table->self);
         return;
     }
-    if (description_right(right) && kernel_object_receipt_drop(view->objects, right->description) &&
+    if (kernel_file_right_has_description(right) && kernel_object_receipt_drop(view->objects, right->description) &&
         view->reap_descriptions)
-        view->reap_descriptions(view->context, retired_kinds(right));
+        view->reap_descriptions(view->context, kernel_file_right_retired_kinds(right));
     if (right->kind == KERNEL_FILE_RIGHT_HANDLE && !hold_taken && view->release_hold)
         view->release_hold(view->context, right->hold);
     else if (right->kind == KERNEL_FILE_RIGHT_LOCAL_DESC && !hold_taken)
