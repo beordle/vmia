@@ -360,3 +360,5 @@ fail  write04  -- baseline 2026-12-04: TBROK: mknod() failed: EPERM (N)
 fail  write05  -- baseline 2026-12-04: TFAIL: sigpipe_cnt = N
 flaky  kill11  -- passes about 3 times in 4: the core dump bit is set (each signal reports "dumped core"), but the test forks a child for each of its signals and under wine may run out of time before the last
 fail  clock_gettime04  -- baseline 2026-12-04: TFAIL: CLOCK_REALTIME: Time travelled backwards (N): -N ns
+flaky  nanosleep01  -- 2026-12-19: passes 3 of 3 here and failed 3 of 3 on the loaded project runner ("slept for too long"): wine's waits oversleep past LTP's tolerance when the host is busy
+flaky  pselect01  -- 2026-12-19: as nanosleep01: passes here, "pselect() slept for too long" on the loaded project runner
