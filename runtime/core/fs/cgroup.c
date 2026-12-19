@@ -2,12 +2,15 @@
 
 #include "core/fs/cgroup.h"
 
+#include "core/fd/fd_table.h"
+#include "core/fd/files.h"
 #include "core/fs/kernfs.h"
 #include "core/fs/mount_space.h"
 #include "core/instance/instance.h"
 #include "core/linux_errno.h"
 #include "core/task/cred.h"
 #include "core/task/sys_cred.h"
+#include "core/task/sys_task.h"
 #include "core/task/task.h"
 
 #include <ctype.h>
@@ -36,6 +39,9 @@ enum {
     K_CPUS, K_MEMS, K_ECPUS, K_EMEMS,
     K_CONTROLLERS, K_SUBTREE, K_EVENTS, K_TYPE, K_STAT,
     K_USAGE, K_PERCPU,
+    K_NO_SHOW,       // a file no read shows (EINVAL): memory.pressure_level, only a control file
+    K_OOM,           // memory.oom_control
+    K_EVENT_CONTROL, // cgroup.event_control: memory's, without its prefix
 };
 
 typedef struct {
@@ -105,6 +111,9 @@ static const CgroupFile files[] = {
     VALUE("swappiness", C_MEMORY, ANY, 21, 60, 60, 0, 100),
     VALUE("move_charge_at_immigrate", C_MEMORY, ANY, 22, 0, 0, 0, 3),
     VALUE("use_hierarchy", C_MEMORY, ANY, 23, 1, 1, 0, 1),
+    {"pressure_level", C_MEMORY, V1, ANY, K_NO_SHOW, 0444, -1, 0, 0, 0, 0, NULL},
+    {"oom_control", C_MEMORY, V1, ANY, K_OOM, 0644, 24, 0, 0, 0, 1, NULL},
+    {"cgroup.event_control", C_MEMORY, V1, ANY, K_EVENT_CONTROL, 0200, -1, 0, 0, 0, 0, NULL},
 };
 enum { FILE_COUNT = sizeof(files) / sizeof(files[0]) };
 _Static_assert(FILE_COUNT < 255, "a cgroup's files have inode numbers below its next one's");
@@ -165,7 +174,7 @@ static int present(const KernelCgroupHierarchy *h, const KernelCgroupNode *node,
 }
 
 static void file_name(const KernelCgroupHierarchy *h, unsigned f, char *out, size_t cap) {
-    if (files[f].controller < 0 || h->noprefix) snprintf(out, cap, "%s", files[f].name);
+    if (files[f].controller < 0 || h->noprefix || files[f].kind == K_EVENT_CONTROL) snprintf(out, cap, "%s", files[f].name);
     else snprintf(out, cap, "%s.%s", controller_names[files[f].controller], files[f].name);
 }
 
@@ -412,6 +421,10 @@ static char *show(const View *view, int node, unsigned f, size_t *length) {
     case K_TYPE: add(&text, "domain\n"); break;
     case K_STAT: add(&text, "nr_descendants %d\nnr_dying_descendants 0\n", descendants(view->cg, node)); break;
     case K_USAGE: add(&text, "0\n"); break;
+    case K_OOM: add(&text, "oom_kill_disable %d\nunder_oom 0\noom_kill 0\n", (int)n->values[file->slot]); break;
+    case K_NO_SHOW:
+        free(text.text);
+        return NULL;
     case K_PERCPU:
         for (int cpu = 0, cpus = kernel_online_cpus(); cpu < cpus; ++cpu) add(&text, "0 ");
         add(&text, "\n");
@@ -632,6 +645,11 @@ static int store(const View *view, int node, unsigned f, const char *text) {
     }
     case K_SUBTREE: return subtree_write(view, node, text);
     case K_TYPE: return -LINUX_EOPNOTSUPP; // threaded cgroups are not done
+    case K_OOM: // mem_cgroup_oom_control_write
+        if ((error = parse_integer(text, &value))) return error;
+        if (is_root(n) || (value != 0 && value != 1)) return -LINUX_EINVAL;
+        n->values[file->slot] = value;
+        return 0;
     case K_USAGE: // cpuacct_usage_write: only a reset
         if ((error = parse_integer(text, &value))) return error;
         return value ? -LINUX_EINVAL : 0;
@@ -660,7 +678,9 @@ static int still_there(const CgroupOpen *open) {
 static int64_t cg_pread(void *object, void *buffer, size_t length, int64_t offset) {
     CgroupOpen *open = object;
     if (open->file < 0) return -LINUX_EISDIR;
-    if (offset < 0) return -LINUX_EINVAL;
+    // cgroup_seqfile_show: a file without a show, as cgroup_file_write is EINVAL for one that takes nothing.
+    if (offset < 0 || files[open->file].kind == K_NO_SHOW || files[open->file].kind == K_EVENT_CONTROL)
+        return -LINUX_EINVAL;
     if (!offset || !open->text) { // seq_file: a read from the start generates the text anew
         lock(open->view.instance);
         char *text = still_there(open) ? show(&open->view, open->node, (unsigned)open->file, &open->length) : NULL;
@@ -686,6 +706,77 @@ static int64_t cg_read(void *object, void *buffer, size_t length, unsigned flags
     return n;
 }
 
+static const KernelFileOps cgroup_file_ops;
+
+// vmpressure_register_event's "level[,mode]".
+static int pressure_arguments(const char *text) {
+    static const char *const levels[] = {"low", "medium", "critical"}, *const modes[] = {"default", "hierarchy", "local"};
+    const char *comma = strchr(text, ',');
+    size_t length = comma ? (size_t)(comma - text) : strlen(text);
+    int known = 0;
+    for (unsigned i = 0; i < 3; ++i) known |= strlen(levels[i]) == length && !memcmp(levels[i], text, length);
+    if (!known) return -LINUX_EINVAL;
+    if (!comma) return 0;
+    for (unsigned i = 0; i < 3; ++i)
+        if (!strcmp(modes[i], comma + 1)) return 0;
+    return -LINUX_EINVAL;
+}
+
+// memcg_write_event_control: "<event_fd> <control_fd> <args>" asks for the eventfd to be signalled on an
+// event of the control file of this cgroup: memory.usage_in_bytes or memory.memsw.usage_in_bytes
+// crossing the threshold in args, memory.oom_control's out-of-memory state, memory.pressure_level's
+// pressure at the level in args. The instance has no memory pressure, no out-of-memory state and no
+// usage: none of these happens, so a registration is checked as Linux checks it and kept by nothing
+// (refactor/43-android-devices.md, "cgroup").
+static int event_control(CgroupOpen *open, const char *text) {
+    char *end;
+    unsigned long event = strtoul(text, &end, 10);
+    if (*end != ' ') return -LINUX_EINVAL;
+    unsigned long control = strtoul(end + 1, &end, 10);
+    if (*end != ' ' && *end) return -LINUX_EINVAL;
+    const char *arguments = *end ? end + 1 : end;
+    KernelTask *task = kernel_current;
+    KernelFiles *fds = task ? kernel_task_files(task) : NULL;
+    if (!fds || event >= GUEST_FD_LIMIT || control >= GUEST_FD_LIMIT) return -LINUX_EBADF;
+    GuestFileDescription *event_file = guest_fd_acquire(fds->table, (int)event);
+    if (!event_file) return -LINUX_EBADF;
+    const GuestFdResource *eventfd = guest_file_resource(event_file);
+    char name[64] = "";
+    int error = eventfd->ops && eventfd->ops->describe ? eventfd->ops->describe(eventfd->metadata, name, sizeof(name))
+                                                       : -LINUX_EINVAL;
+    guest_file_release(event_file);
+    if (error || strcmp(name, "anon_inode:[eventfd]")) return -LINUX_EINVAL; // eventfd_ctx_fileget
+    GuestFileDescription *control_file = guest_fd_acquire(fds->table, (int)control);
+    if (!control_file) return -LINUX_EBADF;
+    const GuestFdResource *resource = guest_file_resource(control_file);
+    error = -LINUX_EINVAL; // not a control file, or not of this cgroup
+    if (resource->ops == &cgroup_file_ops) {
+        const CgroupOpen *target = resource->metadata;
+        int kind = target->file >= 0 ? files[target->file].kind : -1;
+        const char *base = target->file >= 0 ? files[target->file].name : "";
+        if (target->file < 0 || target->view.cg != open->view.cg || target->view.slot != open->view.slot ||
+            target->node != open->node || target->generation != open->generation ||
+            files[target->file].controller != C_MEMORY)
+            error = -LINUX_EINVAL;
+        else if ((target->flags & KOPEN_PATH))
+            error = -LINUX_EBADF;
+        else if (kind == K_NO_SHOW) // memory.pressure_level
+            error = pressure_arguments(arguments);
+        else if (kind == K_OOM)
+            error = 0;
+        else if (!strcmp(base, "usage_in_bytes") || !strcmp(base, "memsw.usage_in_bytes")) {
+            int64_t threshold;
+            error = parse_size(arguments, &threshold);
+        }
+    }
+    guest_file_release(control_file);
+    if (error) return error;
+    lock(open->view.instance);
+    error = still_there(open) ? 0 : -LINUX_ENODEV;
+    unlock(open->view.instance);
+    return error;
+}
+
 // kernfs: each write is one operation, whatever the offset.
 static int64_t cg_write(void *object, const void *bytes, size_t length, unsigned flags) {
     (void)flags;
@@ -700,9 +791,14 @@ static int64_t cg_write(void *object, const void *bytes, size_t length, unsigned
     for (size_t end = length; end && isspace((unsigned char)text[end - 1]);) text[--end] = 0; // strstrip
     const char *start = text;
     while (isspace((unsigned char)*start)) ++start;
-    lock(open->view.instance);
-    int error = still_there(open) ? store(&open->view, open->node, (unsigned)open->file, start) : -LINUX_ENODEV;
-    unlock(open->view.instance);
+    int error;
+    if (files[open->file].kind == K_EVENT_CONTROL) {
+        error = event_control(open, start);
+    } else {
+        lock(open->view.instance);
+        error = still_there(open) ? store(&open->view, open->node, (unsigned)open->file, start) : -LINUX_ENODEV;
+        unlock(open->view.instance);
+    }
     return error ? error : (int64_t)length;
 }
 
@@ -833,7 +929,6 @@ static int cg_open(void *fs, KernelFsNode dir, const char *path, uint64_t flags,
     unsigned access = (unsigned)(flags & KOPEN_ACCMODE);
     if (file < 0 && access) return -LINUX_EISDIR;
     if (file >= 0 && (flags & KOPEN_DIRECTORY)) return -LINUX_ENOTDIR;
-    if (file >= 0 && access && !(files[file].mode & 0222)) return -LINUX_EACCES; // kernfs: no write
     CgroupOpen *open = calloc(1, sizeof(*open));
     if (!open) return -LINUX_ENOMEM;
     *open = (CgroupOpen){.view = *view, .node = node, .file = file, .generation = generation, .flags = (unsigned)flags};

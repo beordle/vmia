@@ -21,8 +21,9 @@
 // emptied under threads, ENOSPC for a move into one without).
 //
 // Not done: v2 controller files (cgroup.subtree_control is kept, its controllers show no files),
-// threaded v2 cgroups, delegation's ancestor check of a v2 move, memory pressure events
-// (memory.pressure_level, cgroup.event_control: lmkd), release agents, /proc/PID/cgroup,
+// threaded v2 cgroups, delegation's ancestor check of a v2 move, the eventfd signal at the removal of
+// a cgroup with registered events (cgroup.event_control checks a registration and keeps none: no
+// event it can ask for happens in the instance), release agents, /proc/PID/cgroup,
 // /proc/cgroups, renames. A snapshot of an instance that has a cgroup mounted is refused.
 
 #include "core/instance/instance_limits.h"

@@ -89,7 +89,7 @@ system_server。一路修的都是 Linux 人格本身，每项先有原生通过
 另一次手动运行时 `dumpsys activity processes` 有 34 个进程记录，`service list` 有 149 个服务，当前用户为 0。
 脚本要下载的镜像不在 CI 里，它和 `run_redroid_hv.sh` 一样手动运行。32 位 x86 的 zygote 与应用没有运行过。
 
-尚未做：lmkd（见"cgroup"一节末尾）。macOS x86_64、Windows 和 WebAssembly 上这些修复只编译过，未运行 ReDroid。
+macOS x86_64、Windows 和 WebAssembly 上这些修复只编译过，未运行 ReDroid。
 
 ## I/O 优先级
 
@@ -242,9 +242,33 @@ killProcessGroup 式的 kill 循环、rmdir、cpuset 的各个错误码和 `O_PA
 `/proc/cgroups`、重命名、Android 内核自有的 schedtune 控制器（Linux 主线也没有，挂载 EINVAL）。挂着 cgroup 的
 实例不能快照。
 
-lmkd：ReDroid 10 的 lmkd 在没有 PSI 时用 memcg 的 `memory.pressure_level` 加 `cgroup.event_control`
-（eventfd 通知）监控内存压力，两者都缺时退出（"No kernel memory.pressure_level support"）。实例没有回收和
-内存压力，这两个接口即使有也只会注册而永不通知；见下一节 HV 模型下的 PSI。
+### memcg 的事件接口（lmkd）
+
+ReDroid 10 的 lmkd 在没有 PSI 时用 memcg v1 的事件接口监控内存压力：打开
+`/dev/memcg/memory.pressure_level` 和一个 eventfd，向 `/dev/memcg/cgroup.event_control` 写
+`"<efd> <mpfd> low"`（medium、critical 各一次），两者都缺时打印 "No kernel memory.pressure_level support" 后
+退出，init 反复重启它，ActivityManager 每次连 `/dev/socket/lmkd` 失败都要等（"lowmemorykiller daemon
+socket open failed"）。
+
+memory 控制器现在有这三个文件，语义照 Linux 的 memcontrol.c：
+
+- `memory.pressure_level`：模式 0444，读 EINVAL（没有 show），写 EINVAL，只作控制文件。
+- `memory.oom_control`：读 `oom_kill_disable N\nunder_oom 0\noom_kill 0\n`，写 0 或 1 设
+  `oom_kill_disable`，根 cgroup 或其他值 EINVAL。
+- `cgroup.event_control`：模式 0200，不带 `memory.` 前缀，读 EINVAL。写 `"<event_fd> <control_fd> <args>"`
+  照 `memcg_write_event_control` 检查：格式不对 EINVAL，描述符不存在 EBADF，事件描述符不是 eventfd EINVAL，
+  控制文件不是本 cgroup 的 `memory.usage_in_bytes`、`memory.memsw.usage_in_bytes`、`memory.oom_control`、
+  `memory.pressure_level` EINVAL，参数照各自的注册函数（阈值是 memparse 的大小，压力是
+  `low|medium|critical[,default|hierarchy|local]`）。
+
+实例没有内存回收、没有 OOM 状态、用量恒为 0，这些事件都不会发生，所以注册通过检查后不保存任何东西，eventfd
+永远不会被通知。Linux 在删除带注册的 cgroup 时会通知一次 eventfd，这里没有做。lmkd 收到的是"从来没有内存压力"，
+不会杀进程；HV 模型下的 PSI 见下一节。
+
+检查在 `tests/android/memcg_events.c`（L）：原生以 root 挂宿主的 memory 层级（宿主拒绝时跳过），vmia 一遍带
+`strict`。在 ReDroid 10 上（手工运行一次）lmkd 打印 "Using vmpressure for memory pressure detection" 后一直在，
+ActivityManager 连上了它（"lmkd data connection established"，不再有 "socket open failed"），这次
+SurfaceFlinger 报 "Boot is finished (13159 ms)"（上一次没有 lmkd 时为 91111 ms，都只跑了一次）。
 
 ## Watchdog 与启动复查
 
