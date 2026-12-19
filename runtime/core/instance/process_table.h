@@ -196,6 +196,9 @@ typedef struct {
     uint32_t dumpable;
     int8_t nice; // the thread's scheduling priority (-20..19, default 0; its creator's at clone and fork)
     uint16_t ioprio; // the thread's I/O priority as ioprio_set set it (0: none; its creator's at clone and fork)
+    // The thread's cgroup in each hierarchy (core/fs/cgroup.h): its node + 1, 0 for the hierarchy's
+    // root; its creator's at clone and fork.
+    uint16_t cgroup[KERNEL_CGROUP_HIERARCHIES];
     uint32_t rlimits_set; // bitmask of resources 0..15 stored in rlimits[]
     uint64_t rlimits[16][2]; // per-process resource limits (soft, hard); RLIMIT_CORE uses core_limit
     int16_t oom_score_adj, oom_score_adj_min; // signal_struct values shared by a thread group
@@ -1115,6 +1118,24 @@ int kernel_ptable_kill_targets(KernelProcessTable *table, int32_t caller, int32_
 int kernel_ptable_reboot(KernelProcessTable *table, int32_t caller, int signal, KernelSignalTarget *init);
 // The signal a reboot of the instance's own namespace ends pid 1, and the instance, as; 0 for none.
 int kernel_ptable_rebooted(KernelProcessTable *table);
+
+// Control groups (core/fs/cgroup.h), in hierarchy slot `hierarchy`; `cgroup` is a node + 1, 0 the
+// root. A live thread is one that has not ended: a thread record, or a process record whose first
+// thread runs.
+// The ids of the live threads in `cgroup` (`processes`: of their processes, each once, ascending),
+// as process `observer`'s PID namespace sees them; how many, at most `max`.
+int kernel_ptable_cgroup_list(KernelProcessTable *table, int32_t observer, unsigned hierarchy, uint16_t cgroup,
+                              int processes, int32_t *out, int max);
+// How many live threads are in each cgroup: counts[node + 1] += ..., counts[0] the root's.
+void kernel_ptable_cgroup_count(KernelProcessTable *table, unsigned hierarchy, uint32_t *counts, unsigned length);
+// Moves thread `target` (`whole`: all the threads of its process) into `cgroup`: `target` as thread
+// `caller` sees it, 0 for `caller` itself (its process with `whole`). `v1` checks Linux's v1
+// permission: the caller's effective uid is 0 or the target's real or saved uid (EACCES). 0,
+// -LINUX_ESRCH for no such live thread.
+int kernel_ptable_cgroup_attach(KernelProcessTable *table, int32_t caller, int32_t target, int whole, int v1,
+                                unsigned hierarchy, uint16_t cgroup);
+// The cgroup of thread `tid` in `hierarchy`, as above; 0 when there is no such thread.
+uint16_t kernel_ptable_cgroup_of(KernelProcessTable *table, int32_t tid, unsigned hierarchy);
 int kernel_ptable_group_targets(KernelProcessTable *table, int32_t group, KernelSignalTarget *out, int max);
 // The thread tkill(tid) or tgkill(tgid, tid) reaches (`tgid` 0 for any). 0, or -ESRCH.
 int kernel_ptable_thread_target(KernelProcessTable *table, int32_t tgid, int32_t tid, KernelSignalTarget *out);

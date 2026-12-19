@@ -16,6 +16,10 @@ The first public development line. Everything below is new to users of this repo
 
 ### Added
 
+- Control groups: the `cgroup` (v1), `cgroup2` and `cpuset` file systems as Linux's, one set of
+  hierarchies per instance. `cgroup.procs` and `tasks` list and move processes and threads, an exited
+  process leaves its cgroup at once (Android's init no longer waits 200 ms each time a service ends),
+  cpuset's `cpus` and `mems` follow Linux's rules; the controllers' other values are kept, not enforced.
 - `reboot(2)`: a power off or halt ends the instance as its init killed by SIGINT (`vmia run`
   returns 130), a restart as by SIGHUP (129), as a container's runtime reports a reboot inside it;
   in a PID namespace of the guest's own, only that namespace ends.

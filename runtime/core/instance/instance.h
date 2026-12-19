@@ -44,6 +44,7 @@
 #include "core/tty/pty.h"
 #include "core/snapshot/session_coord.h"
 #include "core/fs/binfmt_misc.h"
+#include "core/fs/cgroup.h"
 #include "core/instance/power.h"
 #include "core/task/clock.h"
 
@@ -277,6 +278,7 @@ struct Instance {
     KernelChannels *channels;
     KernelMountSpace *mounts;
     KernelBinfmtMisc *binfmt;
+    KernelCgroups *cgroups; // the instance's control groups (core/fs/cgroup.h)
     KernelFuseShared *fuse;
     // This process's opens of /dev/fuse (core/fs/fuse/dev.h), which the listener of its view of
     // the channels wakes. NULL: the device does not open.
@@ -429,6 +431,7 @@ typedef struct {
     KernelChannelArea channels;
     KernelMountSpace mounts[KERNEL_MOUNT_NAMESPACES];
     KernelBinfmtMisc binfmt;
+    KernelCgroups cgroups;
     KernelFuseShared fuse;
     KernelWakeArea wake;
     KernelWakePoint task_exits; // transient, as the wake area

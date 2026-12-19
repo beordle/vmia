@@ -174,6 +174,7 @@ fi
 "$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror -pthread "$here/../android/ioprio.c" -o "$out/android-ioprio"
 "$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror "$here/../android/syslog.c" -o "$out/android-syslog"
 "$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror "$here/../android/reboot.c" -o "$out/android-reboot"
+"$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror -pthread "$here/../android/cgroup.c" -o "$out/android-cgroup"
 "$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror "$here/clock_set.c" -o "$out/clock_set"
 "$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror "$here/../android/clone_process_shared.c" -o "$out/android-clone-process-shared"
 "$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror -pthread "$here/../android/futex_private_process.c" -o "$out/android-futex-private-process"
@@ -448,6 +449,8 @@ expect clone-thread-files-host 0 timeout 30 "$out/android-clone-thread-files"
 expect stack-teardown-host 0 timeout 30 "$out/android-stack-teardown"
 expect thread-priority-host 0 timeout 30 "$out/android-thread-priority"
 expect ioprio-host 0 timeout 30 "$out/android-ioprio"
+# Root on the host mounts its own hierarchies (a named v1 one, cgroup2, cpuset); otherwise it skips.
+expect cgroup-host 0 timeout 30 "$out/android-cgroup"
 # The host's own log is only read: "own" (reading it away, clearing it) is the instance's alone.
 expect syslog-host 0 timeout 30 "$out/android-syslog"
 # Natively only PID namespaces of its own reboot (their init ends as by SIGHUP or SIGINT).
@@ -480,6 +483,8 @@ expect shadow-android-ioprio-user 0 timeout 30 $run --user 1000 --root / "$out/a
 expect_line shadow-android-ioprio-user stdout PASSED
 expect shadow-android-syslog 0 timeout 30 $run --user 0 --root / "$out/android-syslog" own
 expect_line shadow-android-syslog stdout PASSED
+expect shadow-android-cgroup 0 timeout 60 $run --user 0 --root / "$out/android-cgroup" strict
+expect_line shadow-android-cgroup stdout PASSED
 expect shadow-android-reboot 0 timeout 30 $run --user 0 --root / "$out/android-reboot"
 expect_line shadow-android-reboot stdout PASSED
 # A reboot of the instance's own namespace ends the instance as its init: by SIGINT (a power off,

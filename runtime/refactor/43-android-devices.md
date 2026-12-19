@@ -89,8 +89,7 @@ system_server。一路修的都是 Linux 人格本身，每项先有原生通过
 另一次手动运行时 `dumpsys activity processes` 有 34 个进程记录，`service list` 有 149 个服务，当前用户为 0。
 脚本要下载的镜像不在 CI 里，它和 `run_redroid_hv.sh` 一样手动运行。32 位 x86 的 zygote 与应用没有运行过。
 
-尚未做：libprocessgroup 杀进程组时的 cgroup `cgroup.procs`、`/dev/cpuset`、lmkd。macOS x86_64、Windows 和
-WebAssembly 上这些修复只编译过，未运行 ReDroid。
+尚未做：lmkd（见"cgroup"一节末尾）。macOS x86_64、Windows 和 WebAssembly 上这些修复只编译过，未运行 ReDroid。
 
 ## I/O 优先级
 
@@ -190,6 +189,62 @@ logd 读 `/proc/kmsg`（原来不存在，日志里的 "Failed to open /proc/kms
 检查在 `tests/android/syslog.c`（L）。原生一遍只读宿主的日志：权限、错误、格式、READ_ALL；参数 `own` 下
 （`--user 0` 的 vmia 一遍）还读走、清除日志，改 `dmesg_restrict`，检查阻塞的 READ、部分读、多行记录和
 `/proc/kmsg`。快照不保存日志，也就不保存读者的位置。
+
+## cgroup
+
+init 的 `SetupCgroups`（libprocessgroup 按 `cgroups.json`）挂 `/acct`（cpuacct）、`/dev/cpuctl`（cpu）、
+`/dev/cpuset`（cpuset）、`/dev/memcg`（memory）、`/dev/blkio`、`/dev/cg2_bpf`（cgroup2）；每个服务启动后进
+`/acct/uid_U/pid_P`，退出后 init 的 `killProcessGroup` 读 `cgroup.procs`、逐个 kill，直到读空。原来这些挂载都是
+ENODEV，`/acct` 下的目录是 tmpfs 里的普通目录，`cgroup.procs` 是普通文件，里面的 pid 永远不消失，每个服务退出
+时 init 空等约 200 ms（"Failed to kill process cgroup ... 1 processes remain"）。
+
+现在是 `core/fs/cgroup.c` 里的三种文件系统，语义照 Linux 的 kernel/cgroup：
+
+- `cgroup`（v1）、`cgroup2`、`cpuset`（v1，只带 cpuset 控制器，文件名不带 `cpuset.` 前缀，release_agent 为
+  `/sbin/cpuset_release_agent`，即 Linux 的 `cpuset_init_fs_context`）。层级属于整个实例（`KernelCgroups`，在
+  实例共享内存里），最多 8 个层级、512 个 cgroup。v1 挂载选项照 `cgroup1_parse_param`：控制器名、`none`、`all`、
+  `noprefix`（只能配 cpuset）、`clone_children`、`name=`、`release_agent=`、`xattr`、`cpuset_v2_mode` 和通用的
+  `ro`/`rw` 等，其他 EINVAL；照 `cgroup1_root_to_use`，同一组控制器（或同名）再挂就是同一个层级，同名不同
+  控制器、控制器已在别的层级 EBUSY。已有层级再挂时新的 `noprefix` 等选项不起作用，和 Linux 一样（宿主已挂
+  带前缀的 cpuset 时，原生 `mount -t cpuset` 看到的也是 `cpuset.cpus`）。cgroup2 只有一个层级，
+  `cgroup.controllers` 是没被 v1 占用的 cpu、io、memory、cpuset。
+- 每个线程在每个层级里属于一个 cgroup（`KernelPidRecord.cgroup[]`），新线程和 fork 的子进程继承创建者的，
+  起初都在根。`cgroup.procs` 列活着的进程（每个一次，升序），`tasks`/`cgroup.threads` 列活着的线程，都按
+  读者的 PID 命名空间显示；退出的进程不论是否已被回收都不在任何 cgroup 里（Linux 的 `cgroup_exit`），所以
+  init 的 kill 循环在进程死掉后立刻读空。写 pid 到 `cgroup.procs` 移动整个进程，写到 `tasks` 移动一个线程，
+  0 表示写者自己；没有这个线程 ESRCH；v1 要求写者 euid 为 0 或等于目标的 uid/suid（EACCES）。写长度为 0
+  什么也不做。
+- mkdir 建 cgroup（父 cgroup 打开 `clone_children` 时继承 cpus/mems），名字 ≥ 64 字节 ENAMETOOLONG；rmdir
+  在有活线程或子 cgroup 时 EBUSY；文件不能删（EPERM），也不能新建（EACCES）。v2 的
+  `cgroup.max.descendants`/`max.depth` 超限 EAGAIN，`cgroup.subtree_control` 的 `+name`/`-name` 照
+  Linux 的规则（不可用 ENOENT，有成员的非根 cgroup 不能下放控制器 EBUSY），`cgroup.events` 的 populated 看
+  子树里有没有活线程，`cgroup.type` 总是 domain（写 EOPNOTSUPP）。
+- cpuset 的 cpus、mems 照 `update_cpumask`/`update_nodemask`/`validate_change`：顶层只读（EACCES），超出可能的
+  CPU（这里即在线 CPU）ERANGE，超出顶层 EINVAL，子 cgroup 不在新值内 EBUSY，超出父 cgroup EACCES，有成员时
+  清空 ENOSPC；cpus 或 mems 为空的 cpuset 不能移入（ENOSPC）。节点只有 0。
+- 其他控制器文件（cpu.shares、cfs_quota_us、rt_runtime_us，memory.limit_in_bytes、swappiness，blkio.weight
+  等）按 Linux 的范围检查和格式保存、显示，但不生效：线程的调度、放置和计量是宿主的。用量类文件恒为 0。
+- 目录和文件可以 chmod、chown（init.rc 的 `chown system system /dev/cpuset/foreground/tasks`），包括 bionic
+  `fchmodat(AT_SYMLINK_NOFOLLOW)` 经 `O_PATH` 描述符和 `/proc/self/fd/N` 的做法。新建 cgroup 的目录和文件属
+  创建者。statfs 的类型是 `CGROUP_SUPER_MAGIC`/`CGROUP2_SUPER_MAGIC`。
+- 层级在实例存续期间一直存在，卸载不销毁（Linux 在最后一个挂载消失且没有子 cgroup 时才销毁）。
+
+在 ReDroid 10 上（`/tmp` 下手工运行一次）：cpuacct、cpu、cpuset、memory、blkio、cgroup2 都挂上了（schedtune
+仍 EINVAL），日志里的 kill 都是 "Successfully killed process cgroup ... in 0ms"，SurfaceFlinger 报
+"Boot is finished (91111 ms)"。`/acct` 原来还卡在 overlay 根上 `O_PATH` 目录的 chmod（EBADF），那是
+`core/fs/overlayfs.c` 的单独修复。
+
+检查在 `tests/android/cgroup.c`（L）：原生以 root 挂一个具名 v1 层级、cgroup2 和 cpuset（宿主拒绝的挂载
+跳过并说明），vmia 一遍带参数 `strict`，三部分都必须挂上。它覆盖移动、继承、`tasks` 移动单个线程、
+killProcessGroup 式的 kill 循环、rmdir、cpuset 的各个错误码和 `O_PATH` chmod。
+
+尚未做：v2 控制器自己的文件、threaded cgroup、v2 移动时的祖先权限检查、release agent、`/proc/PID/cgroup` 和
+`/proc/cgroups`、重命名、Android 内核自有的 schedtune 控制器（Linux 主线也没有，挂载 EINVAL）。挂着 cgroup 的
+实例不能快照。
+
+lmkd：ReDroid 10 的 lmkd 在没有 PSI 时用 memcg 的 `memory.pressure_level` 加 `cgroup.event_control`
+（eventfd 通知）监控内存压力，两者都缺时退出（"No kernel memory.pressure_level support"）。实例没有回收和
+内存压力，这两个接口即使有也只会注册而永不通知；见下一节 HV 模型下的 PSI。
 
 ## Watchdog 与启动复查
 

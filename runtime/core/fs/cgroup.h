@@ -1,0 +1,84 @@
+#ifndef VMIA_CORE_FS_CGROUP_H
+#define VMIA_CORE_FS_CGROUP_H
+
+// Control groups, as Linux's kernel/cgroup: the file systems "cgroup" (v1), "cgroup2" and "cpuset"
+// (v1 with the cpuset controller and its files unprefixed), one set of hierarchies for the whole
+// instance (refactor/43-android-devices.md, "cgroup").
+//
+// A hierarchy is a tree of cgroups; every thread of the instance is in one cgroup of each
+// hierarchy (KernelPidRecord.cgroup, core/instance/process_table.h), its creator's at clone and
+// fork, the root's at first. A v1 mount names its controllers (or name=), and mounting the same set
+// again is the same hierarchy; a controller is in one v1 hierarchy at most (EBUSY). The v2
+// hierarchy is one, with the controllers no v1 hierarchy took. Directories are cgroups: mkdir makes
+// one, rmdir takes an empty one away (EBUSY while it has threads or children).
+//
+// cgroup.procs and tasks (v1), cgroup.procs and cgroup.threads (v2), list the live threads' process
+// and thread ids, as the reader's PID namespace sees them, and a write moves a process (all its
+// threads) or a thread into the cgroup. The controllers' files hold and show their values as Linux
+// checks them; nothing applies them: the host schedules, places and accounts the instance's threads
+// (cpu shares and quotas, memory limits, block I/O weights, CPU and memory node masks are kept, not
+// enforced). cpuset's cpus and mems follow Linux's rules (a child's within its parent's, none
+// emptied under threads, ENOSPC for a move into one without).
+//
+// Not done: v2 controller files (cgroup.subtree_control is kept, its controllers show no files),
+// threaded v2 cgroups, delegation's ancestor check of a v2 move, memory pressure events
+// (memory.pressure_level, cgroup.event_control: lmkd), release agents, /proc/PID/cgroup,
+// /proc/cgroups, renames. A snapshot of an instance that has a cgroup mounted is refused.
+
+#include "core/instance/instance_limits.h"
+
+#include <stdatomic.h>
+#include <stdint.h>
+
+enum {
+    KERNEL_CGROUP_NODES = 512,
+    KERNEL_CGROUP_NAME = 64,
+    KERNEL_CGROUP_VALUES = 32,  // the integers a cgroup's controller files hold
+    KERNEL_CGROUP_OWNERS = 256, // files chown'd or chmod'd away from their cgroup's owner
+};
+
+typedef struct {
+    uint8_t used;
+    uint8_t version;        // 1 or 2
+    uint8_t noprefix;       // v1: the controllers' files without "controller." ("cpuset" mounts)
+    uint8_t clone_children; // v1: the mount's clone_children, its root's cgroup.clone_children
+    uint32_t controllers;   // v1: its controllers (1 << KernelCgroupController)
+    uint16_t root;          // its root cgroup's node
+    char name[32];          // v1: name=
+    char release_agent[128];
+} KernelCgroupHierarchy;
+
+typedef struct {
+    uint16_t hierarchy;  // slot + 1; 0: a free node
+    uint16_t parent;     // node + 1; 0 for a hierarchy's root
+    uint32_t generation; // a new one each time the node is made: its inode numbers, its open files'
+    uint32_t uid, gid, mode;     // the directory's
+    uint32_t file_uid, file_gid; // its files': who made it (Linux's cgroup_kn_set_ugid)
+    uint32_t subtree_control;    // v2
+    uint8_t notify_on_release, clone_children;
+    uint64_t cpus, mems; // cpuset
+    int64_t values[KERNEL_CGROUP_VALUES];
+    char name[KERNEL_CGROUP_NAME];
+} KernelCgroupNode;
+
+typedef struct {
+    uint16_t node; // + 1; 0: a free entry
+    uint16_t file;
+    uint32_t generation; // the node's when the entry was made
+    uint32_t uid, gid, mode;
+} KernelCgroupOwner;
+
+// In the instance's shared memory (core/instance/instance.h). Pointer-free; zeroed is no
+// hierarchy. Transient: a snapshot does not record it.
+typedef struct KernelCgroups {
+    _Atomic uint32_t lock;
+    uint32_t last_generation;
+    KernelCgroupHierarchy hierarchies[KERNEL_CGROUP_HIERARCHIES];
+    KernelCgroupNode nodes[KERNEL_CGROUP_NODES];
+    KernelCgroupOwner owners[KERNEL_CGROUP_OWNERS];
+} KernelCgroups;
+
+struct KernelFsType;
+extern const struct KernelFsType kernel_cgroup_fs_type, kernel_cgroup2_fs_type, kernel_cpuset_fs_type;
+
+#endif

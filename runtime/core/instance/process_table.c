@@ -948,6 +948,7 @@ static int32_t add_process(KernelProcessTable *table, int32_t pid, int32_t creat
             record->dumpable = creator->dumpable;
             record->nice = thread->nice; // the creating thread's (copy_process)
             record->ioprio = thread->ioprio; // copy_io: the creating thread's
+            memcpy(record->cgroup, thread->cgroup, sizeof(record->cgroup)); // cgroup_fork
             record->rlimits_set = creator->rlimits_set;
             memcpy(record->rlimits, creator->rlimits, sizeof(record->rlimits));
             memcpy(record->comm, creator->comm, sizeof(record->comm));
@@ -1008,6 +1009,7 @@ int32_t kernel_ptable_add_thread(KernelProcessTable *table, int32_t tgid, int32_
         memcpy(record->comm, process->comm, sizeof(record->comm));
         record->nice = creator->nice; // the creating thread's (copy_process)
         record->ioprio = creator->ioprio; // copy_io
+        memcpy(record->cgroup, creator->cgroup, sizeof(record->cgroup)); // cgroup_fork
     }
     unlock(table);
     return tid;
@@ -4335,6 +4337,90 @@ int kernel_ptable_rebooted(KernelProcessTable *table) {
     int signal = (int)table->records->reboot;
     unlock(table);
     return signal;
+}
+
+// ---- Control groups ----------------------------------------------------------------------------
+
+static int live_thread(const KernelPidRecord *record) {
+    return record->state != KERNEL_PID_FREE && record->state != KERNEL_PID_ZOMBIE &&
+           !(record->kind == KERNEL_PID_PROCESS && record->leader_exited);
+}
+
+// Shell sort, ascending: stdlib.h is not included here (a host's defines CLD_* among its names).
+static void sort_ids(int32_t *ids, int count) {
+    for (int gap = count / 2; gap > 0; gap /= 2)
+        for (int i = gap; i < count; ++i)
+            for (int j = i; j >= gap && ids[j - gap] > ids[j]; j -= gap) {
+                int32_t id = ids[j];
+                ids[j] = ids[j - gap];
+                ids[j - gap] = id;
+            }
+}
+
+int kernel_ptable_cgroup_list(KernelProcessTable *table, int32_t observer, unsigned hierarchy, uint16_t cgroup,
+                              int processes, int32_t *out, int max) {
+    KernelPidTable *records = table->records;
+    int count = 0;
+    lock(table);
+    const KernelPidNamespace *ns = pidns_for(records, observer);
+    for (unsigned i = 0, used = used_slots(records); i < used && count < max; ++i) {
+        const KernelPidRecord *record = &records->records[i];
+        if (!live_thread(record) || record->cgroup[hierarchy] != cgroup) continue;
+        int32_t visible = pidns_visible(records, ns, processes ? record->tgid : record->id);
+        if (visible > 0) out[count++] = visible;
+    }
+    unlock(table);
+    sort_ids(out, count);
+    if (!processes) return count;
+    int unique = 0;
+    for (int i = 0; i < count; ++i)
+        if (!unique || out[unique - 1] != out[i]) out[unique++] = out[i];
+    return unique;
+}
+
+void kernel_ptable_cgroup_count(KernelProcessTable *table, unsigned hierarchy, uint32_t *counts, unsigned length) {
+    KernelPidTable *records = table->records;
+    lock(table);
+    for (unsigned i = 0, used = used_slots(records); i < used; ++i) {
+        const KernelPidRecord *record = &records->records[i];
+        if (live_thread(record) && record->cgroup[hierarchy] < length) ++counts[record->cgroup[hierarchy]];
+    }
+    unlock(table);
+}
+
+int kernel_ptable_cgroup_attach(KernelProcessTable *table, int32_t caller, int32_t target, int whole, int v1,
+                                unsigned hierarchy, uint16_t cgroup) {
+    KernelPidTable *records = table->records;
+    lock(table);
+    const KernelPidRecord *self = find(records, caller);
+    int32_t id = !target ? (whole && self ? self->tgid : caller)
+                         : pidns_resolve(records, self ? pidns_find(records, self->pid_namespace) : NULL, target);
+    KernelPidRecord *record = find(records, id);
+    int error = 0;
+    if (!self || !record || !live_thread(record)) error = -LINUX_ESRCH;
+    // A process is moved as its first thread's (cgroup_procs_write_start: the group leader).
+    const KernelPidRecord *leader = record && whole ? find_process(records, record->tgid) : record;
+    if (!error && !leader) error = -LINUX_ESRCH;
+    if (!error && v1 && self->cred.euid && self->cred.euid != leader->cred.uid && self->cred.euid != leader->cred.suid)
+        error = -LINUX_EACCES;
+    if (!error && whole) {
+        for (unsigned i = 0, used = used_slots(records); i < used; ++i) {
+            KernelPidRecord *thread = &records->records[i];
+            if (thread->state != KERNEL_PID_FREE && thread->tgid == record->tgid) thread->cgroup[hierarchy] = cgroup;
+        }
+    } else if (!error) {
+        record->cgroup[hierarchy] = cgroup;
+    }
+    unlock(table);
+    return error;
+}
+
+uint16_t kernel_ptable_cgroup_of(KernelProcessTable *table, int32_t tid, unsigned hierarchy) {
+    lock(table);
+    const KernelPidRecord *record = find(table->records, tid);
+    uint16_t cgroup = record ? record->cgroup[hierarchy] : 0;
+    unlock(table);
+    return cgroup;
 }
 
 int kernel_ptable_thread_target(KernelProcessTable *table, int32_t tgid, int32_t tid, KernelSignalTarget *out) {

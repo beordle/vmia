@@ -191,6 +191,7 @@ core/task/remote.c
 core/task/observe.c
 core/task/seccomp.c
 core/fs/binfmt_misc.c
+core/fs/cgroup.c
 core/fs/cloudfs.c
 core/fs/vmia_ctl.c
 core/task/sys_exec.c
