@@ -146,7 +146,7 @@ int64_t kernel_clone_task(KernelTask *task, GuestFdTable *files, const KernelClo
     unsigned child_options = 0;
     if (flags & KERNEL_CLONE_CLEAR_SIGHAND) child_options |= KERNEL_CHILD_CLEAR_SIGHAND;
     if (flags & KERNEL_CLONE_PARENT) child_options |= KERNEL_CHILD_INHERIT_PARENT;
-    int32_t id = thread ? kernel_ptable_add_thread(table, process->pid, 0)
+    int32_t id = thread ? kernel_ptable_add_thread(table, process->pid, task->tid, 0)
                         : kernel_ptable_add_child(table, 0, task->tid, (int)(flags & KERNEL_CSIGNAL), 0, child_options);
     if (id < 0) return id;
     // Traced from its start when the caller's tracer asks for the event (Linux's ptrace_init_task),

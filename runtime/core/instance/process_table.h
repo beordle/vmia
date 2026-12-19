@@ -194,7 +194,7 @@ typedef struct {
     // dump in its wait status (kernel_ptable_exit; refactor/90-known-defects.md, "Core dumps").
     uint64_t core_limit[2];
     uint32_t dumpable;
-    int8_t nice; // scheduling priority (-20..19, default 0; inherited across fork)
+    int8_t nice; // the thread's scheduling priority (-20..19, default 0; its creator's at clone and fork)
     uint32_t rlimits_set; // bitmask of resources 0..15 stored in rlimits[]
     uint64_t rlimits[16][2]; // per-process resource limits (soft, hard); RLIMIT_CORE uses core_limit
     int16_t oom_score_adj, oom_score_adj_min; // signal_struct values shared by a thread group
@@ -615,8 +615,9 @@ enum {
 // The creator supplies the inherited process state, even if the child has a different parent.
 int32_t kernel_ptable_add_child(KernelProcessTable *table, int32_t pid, int32_t creator_tid, int exit_signal,
                                 int64_t host, unsigned options);
-// A new thread of process `tgid`: its tid, or -EAGAIN, -ESRCH.
-int32_t kernel_ptable_add_thread(KernelProcessTable *table, int32_t tgid, int64_t host_thread);
+// A new thread of process `tgid`, made by its thread `creator_tid` (0: the process's first): its
+// tid, or -EAGAIN, -ESRCH.
+int32_t kernel_ptable_add_thread(KernelProcessTable *table, int32_t tgid, int32_t creator_tid, int64_t host_thread);
 enum { KERNEL_SIGCHLD_IGNORE = 1, KERNEL_SIGCHLD_AUTOREAP = 2, KERNEL_SIGCHLD_NOSTOP = 4 };
 void kernel_ptable_sigchld(KernelProcessTable *table, int32_t pid, unsigned policy);
 int kernel_ptable_needs_child_receiver(KernelProcessTable *table, int32_t pid);
@@ -846,9 +847,10 @@ int kernel_ptable_core_limit(KernelProcessTable *table, int32_t pid, const uint6
 int kernel_ptable_rlimit(KernelProcessTable *table, int32_t caller_pid, const KernelCredentials *caller_cred,
                          int32_t target_pid, uint32_t resource, const uint64_t limit[2], uint64_t old[2],
                          uint64_t default_stack, uint64_t default_nofile, uint64_t max_nofile);
-// Process scheduling priority (getpriority / setpriority): returns 20 - nice (1..40) on getpriority.
-int kernel_ptable_getpriority(KernelProcessTable *table, int32_t caller_pid, int which, int32_t who);
-int kernel_ptable_setpriority(KernelProcessTable *table, int32_t caller_pid, const KernelCredentials *caller_cred,
+// Scheduling priority (getpriority / setpriority), Linux's per thread: PRIO_PROCESS names a thread
+// by its tid, 0 the caller's (`caller_tid`). Returns 20 - nice (1..40) on getpriority.
+int kernel_ptable_getpriority(KernelProcessTable *table, int32_t caller_tid, int which, int32_t who);
+int kernel_ptable_setpriority(KernelProcessTable *table, int32_t caller_tid, const KernelCredentials *caller_cred,
                               int which, int32_t who, int nice);
 // Whether process `pid` is dumpable (PR_GET_DUMPABLE), after it is set to `set` unless that is
 // negative (PR_SET_DUMPABLE). -ESRCH.

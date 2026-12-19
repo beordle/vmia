@@ -3469,7 +3469,7 @@ static int32_t native_wasm_spawn_thread_impl(uint32_t proc, uint32_t clear_child
     KernelTask *task = &parent->task;
     KernelProcessTable *table = kernel_process_table(&self->process);
     kernel_lock_acquire(task, KSYS_LOCK_ALL);
-    int32_t id = kernel_ptable_add_thread(table, self->process.pid, 0);
+    int32_t id = kernel_ptable_add_thread(table, self->process.pid, task->tid, 0);
     if (id < 0) {
         kernel_lock_release(task);
         return id;

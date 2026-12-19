@@ -268,7 +268,7 @@ static void check_pi(void) {
     kernel_ptable_format(records);
     kernel_ptable_attach(&processes, records, NULL, NULL);
     CHECK_EQ(kernel_ptable_add_process(&processes, 0, 0, 17, 9000, 9000, "pi"), OWNER);
-    CHECK_EQ(kernel_ptable_add_thread(&processes, OWNER, 9001), OTHER);
+    CHECK_EQ(kernel_ptable_add_thread(&processes, OWNER, 0, 9001), OTHER);
     kernel_futex_table_words(&pi_words, &table, NULL, 0);
     CHECK(kernel_futex_is_pi(KERNEL_FUTEX_UNLOCK_PI | FUTEX_PRIVATE));
     CHECK(!kernel_futex_is_pi(KERNEL_FUTEX_WAIT));

@@ -747,13 +747,13 @@ static int64_t prlimit_guest(KernelTask *task, const uint64_t args[6]) {
 static int64_t getpriority_guest(KernelTask *task, const uint64_t args[6]) {
     KernelProcessTable *table = kernel_process_table(task->process);
     if (!table) return 20;
-    return kernel_ptable_getpriority(table, task->process->pid, (int)(int32_t)args[0], (int32_t)args[1]);
+    return kernel_ptable_getpriority(table, task->tid, (int)(int32_t)args[0], (int32_t)args[1]);
 }
 
 static int64_t setpriority_guest(KernelTask *task, const uint64_t args[6]) {
     KernelProcessTable *table = kernel_process_table(task->process);
     if (!table) return 0;
-    return kernel_ptable_setpriority(table, task->process->pid, kernel_task_cred(task), (int)(int32_t)args[0],
+    return kernel_ptable_setpriority(table, task->tid, kernel_task_cred(task), (int)(int32_t)args[0],
                                      (int32_t)args[1], (int)(int32_t)args[2]);
 }
 

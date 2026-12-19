@@ -946,7 +946,7 @@ static int32_t add_process(KernelProcessTable *table, int32_t pid, int32_t creat
             record->core_limit[0] = creator->core_limit[0];
             record->core_limit[1] = creator->core_limit[1];
             record->dumpable = creator->dumpable;
-            record->nice = creator->nice;
+            record->nice = thread->nice; // the creating thread's (copy_process)
             record->rlimits_set = creator->rlimits_set;
             memcpy(record->rlimits, creator->rlimits, sizeof(record->rlimits));
             memcpy(record->comm, creator->comm, sizeof(record->comm));
@@ -976,10 +976,12 @@ int32_t kernel_ptable_add_child(KernelProcessTable *table, int32_t pid, int32_t 
     return add_process(table, pid, creator_tid, exit_signal, host, 0, NULL, options);
 }
 
-int32_t kernel_ptable_add_thread(KernelProcessTable *table, int32_t tgid, int64_t host_thread) {
+int32_t kernel_ptable_add_thread(KernelProcessTable *table, int32_t tgid, int32_t creator_tid, int64_t host_thread) {
     KernelPidTable *records = table->records;
     lock(table);
     KernelPidRecord *process = live_process(records, tgid);
+    const KernelPidRecord *creator = creator_tid ? find(records, creator_tid) : NULL;
+    if (!creator || creator->tgid != tgid) creator = process;
     int32_t tid = process ? allocate(records) : -LINUX_ESRCH;
     KernelPidRecord *record = tid > 0 ? free_slot(records, tid) : NULL;
     if (tid > 0 && !record) tid = -LINUX_EAGAIN;
@@ -1003,6 +1005,7 @@ int32_t kernel_ptable_add_thread(KernelProcessTable *table, int32_t tgid, int64_
         if (ns) ++ns->references;
         memcpy(record->ns_pid, ids, sizeof(ids));
         memcpy(record->comm, process->comm, sizeof(record->comm));
+        record->nice = creator->nice; // the creating thread's (copy_process)
     }
     unlock(table);
     return tid;
@@ -1854,66 +1857,80 @@ int kernel_ptable_rlimit(KernelProcessTable *table, int32_t caller_pid, const Ke
     return result;
 }
 
-static int priority_matches(const KernelPidRecord *p, int which, int32_t who) {
-    if (p->kind != KERNEL_PID_PROCESS || p->state == KERNEL_PID_FREE || p->state == KERNEL_PID_ZOMBIE) return 0;
+// Linux keeps the nice value per thread (task_struct): PRIO_PROCESS names one thread by its tid
+// (0: the caller), PRIO_PGRP every thread of the processes in a group, PRIO_USER every thread whose
+// real uid is the one named (kernel/sys.c). A process record is its first thread.
+static const KernelPidRecord *priority_group(KernelPidTable *records, const KernelPidRecord *task) {
+    return task->kind == KERNEL_PID_THREAD ? live_process(records, task->tgid) : task;
+}
+
+static int priority_matches(KernelPidTable *records, const KernelPidRecord *p, int which, int32_t who) {
+    if (p->state == KERNEL_PID_FREE || p->state == KERNEL_PID_ZOMBIE) return 0;
+    if (p->kind != KERNEL_PID_PROCESS && p->kind != KERNEL_PID_THREAD) return 0;
+    if (p->kind == KERNEL_PID_PROCESS && p->leader_exited) return 0; // its first thread is gone
     switch (which) {
     case 0: return p->id == who; // PRIO_PROCESS
-    case 1: return p->pgid == who; // PRIO_PGRP
+    case 1: { // PRIO_PGRP
+        const KernelPidRecord *group = priority_group(records, p);
+        return group && group->pgid == who;
+    }
     case 2: return p->cred.uid == (uint32_t)who; // PRIO_USER
     default: return 0;
     }
 }
 
-int kernel_ptable_getpriority(KernelProcessTable *table, int32_t caller_pid, int which, int32_t who) {
+// `who` 0: the caller's thread, group or real uid. -ESRCH without a caller.
+static int priority_who(KernelPidTable *records, int32_t caller_tid, int which, int32_t *who) {
+    if (*who) return 0;
+    const KernelPidRecord *caller = find(records, caller_tid);
+    const KernelPidRecord *group = caller ? priority_group(records, caller) : NULL;
+    if (!group) return -LINUX_ESRCH;
+    *who = which == 0 ? caller->id : (which == 1 ? group->pgid : (int32_t)caller->cred.uid);
+    return 0;
+}
+
+int kernel_ptable_getpriority(KernelProcessTable *table, int32_t caller_tid, int which, int32_t who) {
     if (which < 0 || which > 2 || who < 0) return -LINUX_EINVAL;
     lock(table);
-    if (who == 0) {
-        KernelPidRecord *caller = live_process(table->records, caller_pid);
-        if (!caller) { unlock(table); return -LINUX_ESRCH; }
-        who = which == 0 ? caller->id : (which == 1 ? caller->pgid : (int32_t)caller->cred.uid);
-    }
+    int error = priority_who(table->records, caller_tid, which, &who);
     int found = 0;
     int best = 19;
-    for (size_t i = 0; i < KERNEL_PID_SLOTS; ++i) {
+    for (size_t i = 0; !error && i < KERNEL_PID_SLOTS; ++i) {
         const KernelPidRecord *p = &table->records->records[i];
-        if (!priority_matches(p, which, who)) continue;
+        if (!priority_matches(table->records, p, which, who)) continue;
         if (!found || p->nice < best) best = p->nice;
         found = 1;
     }
     unlock(table);
-    return found ? (20 - best) : -LINUX_ESRCH;
+    return error ? error : found ? (20 - best) : -LINUX_ESRCH;
 }
 
-int kernel_ptable_setpriority(KernelProcessTable *table, int32_t caller_pid, const KernelCredentials *caller_cred,
+int kernel_ptable_setpriority(KernelProcessTable *table, int32_t caller_tid, const KernelCredentials *caller_cred,
                               int which, int32_t who, int nice) {
     if (which < 0 || which > 2 || who < 0) return -LINUX_EINVAL;
     if (nice < -20) nice = -20;
     if (nice > 19) nice = 19;
     int cap_nice = !caller_cred || kernel_cred_capable(caller_cred, KERNEL_CAP_SYS_NICE);
     lock(table);
-    if (who == 0) {
-        KernelPidRecord *caller = live_process(table->records, caller_pid);
-        if (!caller) { unlock(table); return -LINUX_ESRCH; }
-        who = which == 0 ? caller->id : (which == 1 ? caller->pgid : (int32_t)caller->cred.uid);
-    }
+    int error = priority_who(table->records, caller_tid, which, &who);
     int found = 0;
-    int err = 0;
-    for (size_t i = 0; i < KERNEL_PID_SLOTS; ++i) {
+    for (size_t i = 0; !error && i < KERNEL_PID_SLOTS; ++i) {
         KernelPidRecord *p = &table->records->records[i];
-        if (!priority_matches(p, which, who)) continue;
+        if (!priority_matches(table->records, p, which, who)) continue;
         found = 1;
+        // set_one_prio: the caller's euid is the thread's uid or euid, and only CAP_SYS_NICE lowers it.
         if (!cap_nice && caller_cred->euid != p->cred.uid && caller_cred->euid != p->cred.euid) {
-            err = -LINUX_EPERM;
+            error = -LINUX_EPERM;
             continue;
         }
         if (!cap_nice && nice < p->nice) {
-            err = -LINUX_EACCES;
+            error = -LINUX_EACCES;
             continue;
         }
         p->nice = (int8_t)nice;
     }
     unlock(table);
-    return found ? err : -LINUX_ESRCH;
+    return error ? error : found ? 0 : -LINUX_ESRCH;
 }
 
 // An open /proc/TID file refers to one task allocation. Threads observe their

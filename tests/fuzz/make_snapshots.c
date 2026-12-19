@@ -97,7 +97,7 @@ static int take(SnapshotBuffer *out, int compress, SnapshotMemberRole role) {
     KernelTask second = {.process = &world.process};
     tasks[1] = &second;
     if (!status) {
-        second.tid = kernel_ptable_add_thread(&world.local->processes, WORLD_PID, 2);
+        second.tid = kernel_ptable_add_thread(&world.local->processes, WORLD_PID, 0, 2);
         if (second.tid <= 0) status = fail("cannot add the second thread", second.tid);
     }
     if (!status) {

@@ -49,7 +49,7 @@ static void check_oom_adjustment(void) {
     KernelProcessTable table;
     kernel_ptable_attach(&table, records, NULL, NULL);
     CHECK_EQ(kernel_ptable_add_process(&table, 0, 0, SIGCHLD_, 50, 51, "init"), 1);
-    CHECK_EQ(kernel_ptable_add_thread(&table, 1, 52), 2);
+    CHECK_EQ(kernel_ptable_add_thread(&table, 1, 0, 52), 2);
     KernelPidRecord thread;
     CHECK_EQ(kernel_ptable_get(&table, 2, &thread), 0);
     int value = -800;
@@ -99,8 +99,8 @@ static void check_version_1(void) {
     kernel_ptable_set_identity(&table, &identity);
     CHECK_EQ(kernel_ptable_add_process(&table, 0, 0, SIGCHLD_, 500, 501, "/bin/init"), 1);
     CHECK_EQ(kernel_ptable_add_process(&table, 0, 1, SIGCHLD_, 600, 601, NULL), 2);
-    CHECK_EQ(kernel_ptable_add_thread(&table, 2, 602), 3);
-    CHECK_EQ(kernel_ptable_add_thread(&table, 2, 603), 4);
+    CHECK_EQ(kernel_ptable_add_thread(&table, 2, 0, 602), 3);
+    CHECK_EQ(kernel_ptable_add_thread(&table, 2, 0, 603), 4);
     kernel_ptable_remove_thread(&table, 4);
     static const char cmdline[] = "sh\0-c\0true";
     char *argv[] = {"sh", "-c", "true"};
@@ -111,7 +111,7 @@ static void check_version_1(void) {
     cred.groups[0] = 10, cred.groups[1] = 20;
     CHECK_EQ(kernel_ptable_set_cred(&table, 3, &cred), 0);
     CHECK_EQ(kernel_ptable_add_process(&table, 0, 3, SIGCHLD_, 700, 701, "/bin/child"), 5);
-    CHECK_EQ(kernel_ptable_add_thread(&table, 2, 604), 6);
+    CHECK_EQ(kernel_ptable_add_thread(&table, 2, 0, 604), 6);
     kernel_ptable_remove_thread(&table, 6);
     CHECK_EQ(kernel_ptable_add_process(&table, 0, 2, SIGCHLD_, 800, 801, NULL), 7);
     CHECK_EQ(kernel_ptable_host_exited(&table, 800, 0, 123000000, 456000, NULL, NULL), 7);

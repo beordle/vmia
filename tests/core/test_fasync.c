@@ -98,7 +98,7 @@ static void check_reused_owner(void) {
     CHECK_EQ(posts, 2);
     CHECK_EQ(posted_host, 300);
 
-    int32_t tid = kernel_ptable_add_thread(&table, child, 400);
+    int32_t tid = kernel_ptable_add_thread(&table, child, 0, 400);
     int32_t thread_owner[] = {LINUX_F_OWNER_TID, tid};
     uint64_t at = (uint64_t)(uintptr_t)guest;
     memcpy(guest, thread_owner, sizeof(thread_owner));
@@ -108,7 +108,7 @@ static void check_reused_owner(void) {
     CHECK_EQ(posted_thread, tid);
     kernel_ptable_remove_thread(&table, tid);
     records->last = tid - 1;
-    CHECK_EQ(kernel_ptable_add_thread(&table, child, 500), tid);
+    CHECK_EQ(kernel_ptable_add_thread(&table, child, 0, 500), tid);
     kernel_fasync_notify(&table, owner, 1, 1, 1);
     CHECK_EQ(posts, 3);
     CHECK_EQ(kernel_fasync_fcntl(&task, &files, &memory, 3, LINUX_F_GETOWN_EX, at), 0);

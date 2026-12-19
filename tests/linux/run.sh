@@ -170,6 +170,7 @@ fi
 "$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror "$here/../android/binder_isolation.c" -o "$out/android-binder-isolation"
 "$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror "$here/../android/clone_thread_files.c" -o "$out/android-clone-thread-files"
 "$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror "$here/../android/stack_teardown.c" -o "$out/android-stack-teardown"
+"$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror "$here/../android/thread_priority.c" -o "$out/android-thread-priority"
 "$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror "$here/../android/clone_process_shared.c" -o "$out/android-clone-process-shared"
 "$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror -pthread "$here/../android/futex_private_process.c" -o "$out/android-futex-private-process"
 "$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror "$here/../android/vfork_shared_files_exec.c" -o "$out/android-vfork-shared-files-exec"
@@ -441,6 +442,7 @@ expect proc-fdinfo-host 0 "$out/proc_fdinfo"
 expect poll-normal-readiness-host 0 "$out/poll_normal_readiness"
 expect clone-thread-files-host 0 timeout 30 "$out/android-clone-thread-files"
 expect stack-teardown-host 0 timeout 30 "$out/android-stack-teardown"
+expect thread-priority-host 0 timeout 30 "$out/android-thread-priority"
 expect clone-process-shared-host 0 timeout 30 "$out/android-clone-process-shared"
 expect futex-private-process-host 0 timeout 30 "$out/android-futex-private-process"
 expect vfork-shared-files-exec-host 0 timeout 30 "$out/android-vfork-shared-files-exec"
@@ -460,6 +462,7 @@ expect shadow-android-clone-thread-files 0 timeout 30 $run --root / "$out/androi
 # munmap writes nothing below the guest's stack pointer, or does without when it cannot.
 expect shadow-android-stack-teardown 0 timeout 30 $run --root / "$out/android-stack-teardown"
 expect_line shadow-android-stack-teardown stdout PASSED
+expect shadow-android-thread-priority 0 timeout 30 $run --root / "$out/android-thread-priority"
 expect shadow-android-clone-process-shared 0 timeout 30 $run --debug window=chunked --root / "$out/android-clone-process-shared"
 expect shadow-android-futex-private-process 0 timeout 30 $run --debug window=chunked --root / "$out/android-futex-private-process"
 expect shadow-android-vfork-shared-files-exec 0 timeout 30 $run --debug window=chunked --root / "$out/android-vfork-shared-files-exec"
