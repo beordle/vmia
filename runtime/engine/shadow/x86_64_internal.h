@@ -189,6 +189,13 @@ enum {
 // The engine of one guest address space (x86_64.h): everything it keeps of the code it translated
 // from that memory, and the threads that run it. Each thread's state points to its own
 // (X86ThreadState.engine).
+// A count of --debug shadow-trap-sites (x86_shadow_print_trap_sites): key 0 is a free slot.
+enum { X86_TRAP_SITES = 65536 };
+typedef struct X86TrapSite {
+    uint64_t key; // guest RIP (48 bits), kind, operation
+    uint64_t count;
+} X86TrapSite;
+
 struct X86ShadowSpace {
     X86ShadowHost host;
     KernelMutex lock;
@@ -276,6 +283,13 @@ struct X86ShadowSpace {
 
     X86ShadowStats stats;
     int trace_faults; // --debug shadow-faults (trace_fault)
+    // --debug shadow-trap-sites (x86_shadow_print_trap_sites): an open-addressed table of
+    // X86_TRAP_SITES counts, NULL without the switch; how often to print it (0: at the end only),
+    // when next, and the sites that found no room.
+    struct X86TrapSite *trap_sites;
+    int64_t trap_sites_every_ns;
+    int64_t trap_sites_next_ns;
+    uint64_t trap_sites_lost;
     // The changes of the memory below COMPAT_ADDRESS_LIMIT that the compatibility CPU caches
     // (x86_shadow_compat_mapping_changes): a ring of the last ones, and how many there were.
     uint64_t compat_memory_epoch;

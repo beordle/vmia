@@ -626,6 +626,9 @@ void linux_shadow_share_keep(void) {
                                          : saved == SHADOW_CACHE_TOO_LARGE ? "too large, dropped" : "failed");
 }
 
+// X86ShadowHost.report_id: the host process's id names the engine's reports.
+static long report_id(void) { return (long)getpid(); }
+
 const DebugOptionInfo linux_shadow_debug_options[] = {
     {"shadow-stats", NULL, "print the engine's counters when a process ends"},
     {"shadow-trace", NULL, "report what the engine translates, shares and keeps"},
@@ -1448,6 +1451,7 @@ static const char *shadow_open(LinuxAddressSpace *space, LinuxEngineSpace **open
         .policy = engine.insn_policy,
         .insn = {.random = host_random_bytes},
         .trace = debug_option("shadow-trace") != NULL,
+        .report_id = report_id,
         .name_code = perf_map.fd >= 0 ? name_code : NULL,
         .shared = banks,
     };
@@ -1653,7 +1657,12 @@ uintptr_t x86_shadow_host_syscall(X86ThreadState *state, uint64_t next_rip) {
                  state->saved_r10, state->saved_r8, state->saved_r9},
         .regs = &regs,
     };
-    if (engine.print_stats && call.number == SYS_exit_group) x86_shadow_print_stats(state->engine);
+    if (call.number == SYS_exit_group) {
+        if (engine.print_stats) x86_shadow_print_stats(state->engine); // with the trap sites
+        else x86_shadow_print_trap_sites(state->engine);
+    } else {
+        x86_shadow_trap_sites_due(state->engine); // --debug shadow-trap-sites=SECONDS
+    }
     engine.handler(thread, &call);
     engine_context(state, thread, &regs);
     return x86_shadow_continue(state);

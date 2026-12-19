@@ -290,6 +290,9 @@ typedef struct {
     X86InsnPolicy policy;
     X86InsnHost insn;
     int trace;
+    // Optional: what names the process in the engine's reports (--debug shadow-trap-sites), the
+    // host process's id.
+    long (*report_id)(void);
     // Required: the host's monotonic clock, in nanoseconds (host_clock_monotonic_ns on a host). The
     // engine's own pace (the watch's holds and audits) runs on it, not on the guest's clock,
     // which a restore moves (core/task/clock.h). The engine is part of no host, so it gets the
@@ -534,6 +537,11 @@ typedef struct {
     uint64_t shared_full;
     // Threads stopped where they were in shared code (divert_locked), rather than diverted.
     uint64_t shared_diversions;
+    // Kicks toward a safe point (x86_shadow_steer): requests that found the thread in translated
+    // code, the single steps (host TF traps) they took on the way, and how many stopped at once.
+    uint64_t kicks;
+    uint64_t kick_steps;
+    uint64_t kick_stops_at_once;
     uint64_t hybrid_native_pages;
     uint64_t hybrid_shadow_pages;
     uint64_t hybrid_fs_rejects;
@@ -553,6 +561,16 @@ typedef struct {
 // whose blocks poll); the host calls it again for those, soon, with no lock held, until it returns
 // 0.
 int x86_shadow_divert_threads(X86ShadowSpace *engine);
+
+// --debug shadow-trap-sites=SECONDS (engine/shadow/switches.c): the engine counts, per guest
+// RIP, each way out of translated code that is not a system call or a branch: traps (the
+// instruction policy's, the system instructions', stale checked code), the safe points kicks
+// stopped threads at, write-watch faults and the guest's faults. This prints the counts, most
+// first, with the counters of kicks and steps, to stderr; with SECONDS above 0, the engine also prints
+// them every SECONDS from its trap path, and the host may call it at system calls (x86_shadow_trap_sites_due).
+void x86_shadow_print_trap_sites(X86ShadowSpace *engine);
+// Prints them when SECONDS have gone by since the last time. Not for a signal handler.
+void x86_shadow_trap_sites_due(X86ShadowSpace *engine);
 
 X86ShadowStats x86_shadow_stats(X86ShadowSpace *engine);
 // Writes the statistics as one line to stderr, starting with "vmia-x86-shadow: stats ".
