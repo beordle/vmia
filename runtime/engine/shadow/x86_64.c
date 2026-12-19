@@ -3780,10 +3780,10 @@ uintptr_t x86_64_shadow_safe_point(X86ThreadState *state) {
             signal.address = guest_window_guest(&engine->host.window, (uintptr_t)signal.address);
         if (by_delta && signal.signal == LINUX_SIGSEGV && signal.precise && !signal.after)
             window_fault_address(engine, state, &signal);
-        // In a guest window, what the guest has not mapped is the window's reservation, which the host
-        // reports as protected: Linux reports it as not mapped.
-        if (guest_window_active(&engine->host.window) && signal.signal == LINUX_SIGSEGV &&
-            signal.code == LINUX_SEGV_ACCERR) {
+        // What the guest has not mapped, the host may have: a guest window's reservation, or the
+        // worker's own memory above the arena, where native guest code can jump. The host reports
+        // it as protected; Linux reports it as not mapped.
+        if (signal.signal == LINUX_SIGSEGV && signal.code == LINUX_SEGV_ACCERR) {
             if (engine->host.lock_memory) engine->host.lock_memory(engine->host.context);
             int mapped = guest_mapped(engine, signal.address);
             if (engine->host.unlock_memory) engine->host.unlock_memory(engine->host.context);

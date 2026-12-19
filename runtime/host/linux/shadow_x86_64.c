@@ -55,6 +55,7 @@
 
 _Static_assert(offsetof(LinuxGuestThread, engine_state) == X86_THREAD_BLOCK_STATE, "thread block: state");
 _Static_assert(offsetof(LinuxGuestThread, self) == X86_THREAD_BLOCK_SELF, "thread block: self");
+_Static_assert(offsetof(LinuxGuestThread, tid) == 16, "thread block: tid (the signal shells)");
 _Static_assert(offsetof(LinuxGuestThread, hybrid_r11) == 0x20, "thread block: hybrid_r11");
 _Static_assert(offsetof(LinuxGuestThread, hybrid_target) == 0x38, "thread block: hybrid_target");
 _Static_assert(offsetof(LinuxGuestThread, hybrid_rax) == 0x40, "thread block: hybrid_rax");
@@ -97,6 +98,11 @@ static struct {
     // block, its window word (X86_WINDOW_SLOT) or r15 (X86_WINDOW_REG).
     enum { VARIANT_GS, VARIANT_SLOT, VARIANT_REG } window_variant;
 } engine;
+
+// Whether a guest process of this host process runs guest code natively (--debug shadow-hybrid,
+// no guest window): only then is a guest thread's GS its thread block, which the signal shells ask
+// about a fault above the arena. Set once, never cleared; a fork's child has it.
+unsigned char linux_hybrid_native_live __attribute__((visibility("hidden")));
 
 // Whether `window`'s code finds the base in the thread block's window words (the slot and reg
 // variants), whose GS base is then the thread block as without a window.
@@ -949,7 +955,7 @@ __asm__(
     "    ret\n"
     "linux_hybrid_fs_window_end:\n"
     "\n"
-    ".macro linux_hybrid_sig_shell name, target\n"
+        ".macro linux_hybrid_sig_shell name, target\n"
     ".p2align 4\n"
     ".globl \\name\n"
     ".type \\name, @function\n"
@@ -964,10 +970,14 @@ __asm__(
     "    cmp $(linux_hybrid_fs_window_end - linux_hybrid_fs_window_start), %r10\n"
     "    jb 1f\n"
     // The worker's own code, unless native guest code jumped here, which is where an instruction
-    // fetch faults: guest memory above the arena (a guest's MAP_FIXED). A SIGSEGV of a #PF (trap
-    // 14) whose error code has instruction fetch (16) asks which thread it is: a guest thread's
-    // GS is its thread block, any other's is 0 (arch_prctl(ARCH_GET_GS); rare and cheap beside
-    // the fault).
+    // fetch faults: guest memory above the arena (a guest's MAP_FIXED). Only where guest code runs
+    // natively at all (linux_hybrid_native_live), a SIGSEGV of a #PF (trap 14) whose error code has
+    // instruction fetch (16) asks which thread it is: a guest thread's GS is its thread block,
+    // whose tid is the host thread's own. A thread the worker started from a guest thread has
+    // that thread's GS (clone copies it) but another tid; any other thread's GS is 0.
+    // arch_prctl(ARCH_GET_GS) and gettid: two calls, beside a fault that is rare.
+    "    cmpb $0, linux_hybrid_native_live(%rip)\n"
+    "    je \\target\n"
     "    cmp $11, %edi\n"
     "    jne \\target\n"
     "    cmpq $14, 200(%rdx)\n"
@@ -982,12 +992,16 @@ __asm__(
     "    mov $0x1004, %edi\n"
     "    mov %rsp, %rsi\n"
     "    syscall\n"
-    "    pop %rax\n"
+    "    mov $186, %eax\n"
+    "    syscall\n"
+    "    pop %r10\n"
     "    pop %rdx\n"
     "    pop %rsi\n"
     "    pop %rdi\n"
-    "    test %rax, %rax\n"
+    "    test %r10, %r10\n"
     "    jz \\target\n"
+    "    cmp 16(%r10), %eax\n"
+    "    jne \\target\n"
     "1:\n"
     "    push %rbx\n"
     "    push %r12\n"
@@ -998,20 +1012,32 @@ __asm__(
     "    jz 2f\n"
     "    cmpl $0, 3496(%r12)\n"
     "    je 2f\n"
-    // The handler sees 2 in in_native_fs: FS is the worker's again, and the signal interrupted
-    // native guest code (wherever its PC is: an instruction fetch's is the target's).
+    // FS is the guest's: the worker's again for the handler. The handler sees 2 in in_native_fs
+    // where the signal interrupted native guest code (wherever its PC is: an instruction fetch's
+    // is the target's), and 0 in the window, the worker's own way in and out; r13 keeps the PC,
+    // which the handler leaves as it is to have the instruction go again.
+    "    mov 168(%rbx), %r13\n"
+    "    mov %r13, %r10\n"
+    "    lea linux_hybrid_fs_window_start(%rip), %rax\n"
+    "    sub %rax, %r10\n"
+    "    cmp $(linux_hybrid_fs_window_end - linux_hybrid_fs_window_start), %r10\n"
+    "    jb 11f\n"
     "    movl $2, 3496(%r12)\n"
-    "    mov 3488(%r12), %r13\n"
+    "    jmp 12f\n"
+    "11:\n"
+    "    movl $0, 3496(%r12)\n"
+    "12:\n"
+    "    mov 3488(%r12), %rax\n"
     "    cmpl $0, 3500(%r12)\n"
     "    je 10f\n"
-    "    wrfsbase %r13\n"
+    "    wrfsbase %rax\n"
     "    jmp 2f\n"
     "10:\n"
     "    push %rdi\n"
     "    push %rsi\n"
+    "    mov %rax, %rsi\n"
     "    mov $158, %eax\n"
     "    mov $0x1002, %edi\n"
-    "    mov %r13, %rsi\n"
     "    syscall\n"
     "    pop %rsi\n"
     "    pop %rdi\n"
@@ -1029,6 +1055,13 @@ __asm__(
     "    sub %rax, %r10\n"
     "    cmp $(linux_hybrid_fs_window_end - linux_hybrid_fs_window_start), %r10\n"
     "    jb linux_hybrid_sig_return_native\n"
+    // Above the arena: native again only where the signal took native code and the handler
+    // retries its instruction (a page made, a lazy snapshot's page brought in, a watched write).
+    "    cmpl $2, 3496(%r12)\n"
+    "    jne 4f\n"
+    "    cmp %r13, 168(%rbx)\n"
+    "    je linux_hybrid_sig_return_native\n"
+    "4:\n"
     "    movl $0, 3496(%r12)\n"
     "3:\n"
     "    pop %r13\n"
@@ -1382,6 +1415,10 @@ static const char *shadow_open(LinuxAddressSpace *space, LinuxEngineSpace **open
     // (every space of the process has the same kind of window).
     if (window_by_words(&space->window.view) && engine.window_variant == VARIANT_REG)
         x86_window_reg_slot = (int32_t)offsetof(LinuxGuestThread, window_words);
+    // Guest code runs natively (--debug shadow-hybrid) where no guest window is: then a guest
+    // thread's GS is its thread block, which the signal shells read for a fault above the arena.
+    int native = engine.hybrid_allowed && !guest_window_active(&space->window.view);
+    if (native) __atomic_store_n(&linux_hybrid_native_live, 1, __ATOMIC_RELAXED);
     const X86ShadowHost host = {
         .monotonic_ns = host_clock_monotonic_ns, // the engine's pace: the host's clock
         .memory = &space->memory,
@@ -1399,7 +1436,7 @@ static const char *shadow_open(LinuxAddressSpace *space, LinuxEngineSpace **open
         .commit_code = commit_code,
         .writable_code = writable_code,
         .protect_page = protect_page,
-        .protect_exec = engine.hybrid_allowed && !guest_window_active(&space->window.view) ? protect_exec : NULL,
+        .protect_exec = native ? protect_exec : NULL,
         .hybrid_arena_end = MM_ARENA_END,
         .hybrid_enter_tramp = engine.has_fsgsbase ? (uintptr_t)linux_hybrid_enter_native_fsgsbase
                                                   : (uintptr_t)linux_hybrid_enter_native_syscall,

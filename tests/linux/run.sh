@@ -1078,8 +1078,17 @@ expect hybrid_high-native 0 "$out/hybrid_high"
 expect_line hybrid_high-native stdout "hybrid_high ok"
 expect "shadow-hybrid_high" 0 $run --root / "$out/hybrid_high"
 expect_line "shadow-hybrid_high" stdout "hybrid_high ok"
-expect "shadow-hybrid_high-hybrid" 0 $run --debug shadow-hybrid --root / "$out/hybrid_high"
+expect "shadow-hybrid_high-hybrid" 0 $run --debug shadow-hybrid --debug shadow-stats --root / "$out/hybrid_high"
 expect_line "shadow-hybrid_high-hybrid" stdout "hybrid_high ok"
+# It tests the native path only where its page in the arena ran natively, which the engine's
+# counters say; a host CPU that fails hybrid's audit runs none, and then the check says it skipped.
+if selected shadow-hybrid_high-hybrid; then
+    if has_line shadow-hybrid_high-hybrid stderr 'vmia-x86-shadow: hybrid native_pages=.*'; then
+        expect_line shadow-hybrid_high-hybrid stderr 'vmia-x86-shadow: hybrid native_pages=[1-9].*'
+    else
+        printf 'shadow-hybrid_high-hybrid: native path skipped (this host CPU runs no guest code natively)\n'
+    fi
+fi
 # A gather with 0x67 and GS: the IR's (the shadow engine refuses it, refactor/90-known-defects.md).
 expect seg_addr32-gather-native 0 "$out/seg_addr32" gather
 expect_line seg_addr32-gather-native stdout "seg_addr32 gather ok"
