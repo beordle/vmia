@@ -503,6 +503,7 @@ typedef struct KernelExecImage {
 gVisor 以前只以 nobody 跑（原生和 worker 两边都是），worker 里的 guest 却是 root，两边身份并不对称，要 root 的用例在两边都被跳过。现在 cell 带一个身份维度（`tests/external/README.md` 的"Identities"），以 root 跑一遍量出的差距在这里补上：
 
 - **`/proc/PID/fdinfo`**：`fdinfo` 目录是 0555（`fd` 仍是 0500），同一用户、能 ptrace 读的进程可以看别的进程的 `fdinfo/N`。内容和 `maps` 一样经 `KERNEL_REMOTE_PROC_FILE` 由目标进程渲染：请求字的低 8 位是种类（`KERNEL_PROC_PRIVATE_FDINFO`），其上是 fd 号（`kernel_proc_private_request`）；渲染和读自己的共用 `render_fdinfo`。打开时就取回内容，之后读的是这份。
+- **`/proc/PID` 下文件的属主**（Linux 的 `task_dump_owner`）：是进程的有效 uid 和 gid；进程不可 dump 时（换过身份，或 `PR_SET_DUMPABLE` 0），除 0555 的目录（`/proc/PID` 本身、`task`、`fdinfo`）外都是 root 的，即进程自己用户命名空间里的 0（id 在这里按命名空间内的值存）。统一在 `procfs_stat` 的 `dump_owner` 一处决定。原先一律是有效 uid，guest 以 root 跑时看不出来；以 65534 跑时又恰好落在 gVisor 允许的 overflow uid 上，直到 CI 的 runner 以 uid 1001 跑才暴露（`ProcPid.RootDumpableOwner`）。
 - **`/proc/PID/stat`**：第 18、19、40、41 列是调度属性给出的优先级、nice、实时优先级和策略（实时为 `-1 - priority`，否则 `20 + nice`）。
 - **`/proc/PID/oom_score`**：按 Linux 的 `oom_badness` 算：`oom_score_adj` 为 -1000 时是 0，否则 `resident + adj × total / 1000`，`total` 取 `KERNEL_RAM_KB / 4` 页，再换到 0..1000 的分数（`proc_oom_score` 的 `× 1000 / total` 再乘 2/3）。`resident` 是目标的驻留页数。
 - **`/proc/sys/fs/protected_hardlinks`** 为 1，`link` 照此检查（15-credentials.md 第 5 节）。

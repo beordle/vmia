@@ -1017,7 +1017,7 @@ static int view_of(const KernelProcFs *fs, int32_t id, KernelPidView *out) {
     *out = (KernelPidView){.threads = 1, .foreground = -1};
     out->process = (KernelPidRecord){.id = own, .tgid = own, .parent = (int32_t)ppid_of(fs), .pgid = own,
                                      .sid = own, .state = KERNEL_PID_RUNNING, .kind = KERNEL_PID_PROCESS,
-                                     .exit_signal = 17};
+                                     .exit_signal = 17, .dumpable = KERNEL_PID_DUMPABLE_DEFAULT};
     out->process.cred = *kernel_cred_current(); // the process's, which is the caller
     const char *slash = strrchr(fs->exe_path, '/');
     snprintf(out->process.comm, sizeof(out->process.comm), "%.15s", slash ? slash + 1 : fs->exe_path);
@@ -2579,6 +2579,126 @@ static void directory_stat(KernelStat *out, uint64_t ino, uint32_t mode, uint32_
     out->nlink = links;
 }
 
+// The stat of a file of a process, but for its owner (dump_owner).
+static int process_file_status(KernelProcFs *fs, const Target *target, const char *path, int nofollow, KernelStat *out) {
+    int error;
+    int32_t id = target->view.task.id;
+    const char *sub = target->sub;
+    *out = (KernelStat){.blksize = 4096};
+    if (!*sub) {
+        int link = nofollow && (!strcmp(path, "self") || !strcmp(path, "thread-self"));
+        return directory_stat(out, link ? 1100 : process_ino(id, INO_DIRECTORY), link ? 0120777u : 0040555u,
+                              link ? 1 : 2), 0;
+    }
+    const char *slash = strchr(sub, '/');
+    char name[64];
+    snprintf(name, sizeof(name), "%.*s", slash ? (int)(slash - sub) : (int)strlen(sub), sub);
+    int entry = process_entry(target, name);
+    if (entry < 0) return -LINUX_ENOENT;
+    ProcessEntry what = process_entries[entry].what;
+    if (what == DIR_NAMESPACES && slash && !strcmp(slash + 1, "user")) {
+        if (!nofollow) {
+            KernelUserNamespaceId ns;
+            int result = userns_target_id(id, &ns);
+            return result ? result : KERNEL_FS_STAT_OPENED;
+        }
+        return directory_stat(out, process_ino(id, LINK_USER_NAMESPACE), 0120777u, 1), 0;
+    }
+    if (what == DIR_NAMESPACES && slash && pidns_name(slash + 1)) {
+        if (!nofollow) {
+            uint32_t ns;
+            int result = pidns_target_id(id, &ns);
+            return result ? result : KERNEL_FS_STAT_OPENED;
+        }
+        ProcessEntry link = LINK_USER_NAMESPACE + (!strcmp(slash + 1, "pid") ? 1 : 2);
+        return directory_stat(out, process_ino(id, link), 0120777u, 1), 0;
+    }
+    if (what == DIR_NAMESPACES && slash && !strcmp(slash + 1, "mnt")) {
+        if (!nofollow) {
+            KernelUserNamespaceId ns;
+            int result = userns_target_id(id, &ns);
+            return result ? result : KERNEL_FS_STAT_OPENED;
+        }
+        return directory_stat(out, process_ino(id, LINK_MOUNT_NAMESPACE), 0120777u, 1), 0;
+    }
+    if (what == DIR_NAMESPACES && slash && initial_namespace(slash + 1) >= 0) {
+        KernelUserNamespaceId ns;
+        int result = userns_target_id(id, &ns);
+        if (result || !nofollow) return result ? result : KERNEL_FS_STAT_OPENED;
+        return directory_stat(out, process_ino(id, LINK_INITIAL_NAMESPACES + initial_namespace(slash + 1)),
+                              0120777u, 1), 0;
+    }
+    if (what == DIR_FD && slash) {
+        if (!target->own) {
+            error = may_see_descriptors(target);
+            if (error) return error;
+            int fd = descriptor_number(slash + 1);
+            char link[KERNEL_PATH_MAX];
+            if (fd < 0 || kernel_remote_fd_link(kernel_current, target->view.process.id, fd, link, sizeof(link)) < 0)
+                return -LINUX_ENOENT;
+            if (!nofollow) return -LINUX_EACCES;
+            return directory_stat(out, process_ino(id, INO_DESCRIPTORS + (unsigned)fd), 0120700u, 1), 0;
+        }
+        int fd = descriptor_number(slash + 1);
+        if (fd < 0 || !guest_fd_get(proc_fds(fs), fd)) return -LINUX_ENOENT;
+        if (!nofollow) return KERNEL_FS_STAT_OPENED;
+        return directory_stat(out, process_ino(id, INO_DESCRIPTORS + (unsigned)fd), 0120700u, 1), 0;
+    }
+    if (what == DIR_FDINFO && slash) {
+        int fd = descriptor_number(slash + 1);
+        if (fd < 0 || (target->own && !guest_fd_get(proc_fds(fs), fd))) return -LINUX_ENOENT;
+        if (!target->own) { // whether it is open, its relay says
+            KernelOpened probe;
+            int error = open_fdinfo(fs, target, fd, KOPEN_RDONLY, &probe);
+            if (error) return error;
+            kernel_opened_release(&probe);
+        }
+        return directory_stat(out, process_ino(id, INO_FDINFO + (unsigned)fd), FDINFO_MODE, 1), 0;
+    }
+    if (slash) return -LINUX_ENOENT;
+    switch (what) {
+    case FILE_OOM_SCORE_ADJ:
+        if (process_table(fs)) return oom_status(target, out), 0;
+        break;
+    case FILE_UID_MAP: case FILE_GID_MAP: case FILE_SETGROUPS:
+        return directory_stat(out, process_ino(id, what), 0100644u, 1), 0;
+    // fd is the owner's alone (Linux's S_IRUSR | S_IXUSR); fdinfo anyone may search, its files
+    // answering to ptrace's check (S_IRUGO | S_IXUGO).
+    case DIR_FD: return directory_stat(out, process_ino(id, what), 0040500u, 2), 0;
+    case DIR_FDINFO: return directory_stat(out, process_ino(id, what), FDINFO_DIRECTORY_MODE, 2), 0;
+    case DIR_TASK: return directory_stat(out, process_ino(target->view.process.id, what), 0040555u,
+                                         (uint32_t)(2 + target->view.threads)), 0;
+    case DIR_NAMESPACES: return directory_stat(out, process_ino(id, what), 0040511u, 2), 0;
+    case LINK_EXE:
+        if (!nofollow && target->own && made_for_caller(fs) && fs->exe_file) return KERNEL_FS_STAT_OPENED;
+        return directory_stat(out, process_ino(id, what), 0120777u, 1), 0;
+    case LINK_CWD: case LINK_ROOT: return directory_stat(out, process_ino(id, what), 0120777u, 1), 0;
+    case FILE_MEM: return directory_stat(out, process_ino(id, what), 0100600u, 1), 0;
+    default: break;
+    }
+    if (forbidden(target, entry)) {
+        // Its name is there for all to see; what it holds is not.
+        directory_stat(out, process_ino(id, what), 0100400u, 1);
+        return 0;
+    }
+    char *data;
+    size_t length = 0;
+    if ((error = process_file(fs, target, what, &data, &length))) return error;
+    free(data);
+    directory_stat(out, process_ino(id, what), 0100444u, 1);
+    out->size = (int64_t)length;
+    return 0;
+}
+
+// A process's files are its effective user's, as Linux's task_dump_owner says: but for its 0555
+// directories, those of a process that is not dumpable (a change of identity, PR_SET_DUMPABLE 0)
+// are root's, root of the process's own user namespace, in which its ids are kept.
+static void dump_owner(const Target *target, KernelStat *out) {
+    out->uid = target->view.task.cred.euid;
+    out->gid = target->view.task.cred.egid;
+    if (out->mode != 0040555u && target->view.process.dumpable != 1) out->uid = out->gid = 0;
+}
+
 static int procfs_stat(void *instance, KernelFsNode dir, const char *relative, int nofollow, KernelStat *out) {
     KernelProcFs *fs = instance;
     if (dir.aux) {
@@ -2641,114 +2761,9 @@ static int procfs_stat(void *instance, KernelFsNode dir, const char *relative, i
         out->size = (int64_t)length;
         return 0;
     }
-    int32_t id = target.view.task.id;
-    const char *sub = target.sub;
-    // A process's files are its effective user's, as Linux's (task_dump_owner).
-    out->uid = target.view.task.cred.euid;
-    out->gid = target.view.task.cred.egid;
-    if (!*sub) {
-        int link = nofollow && (!strcmp(path, "self") || !strcmp(path, "thread-self"));
-        return directory_stat(out, link ? 1100 : process_ino(id, INO_DIRECTORY), link ? 0120777u : 0040555u,
-                              link ? 1 : 2), 0;
-    }
-    const char *slash = strchr(sub, '/');
-    char name[64];
-    snprintf(name, sizeof(name), "%.*s", slash ? (int)(slash - sub) : (int)strlen(sub), sub);
-    int entry = process_entry(&target, name);
-    if (entry < 0) return -LINUX_ENOENT;
-    ProcessEntry what = process_entries[entry].what;
-    if (what == DIR_NAMESPACES && slash && !strcmp(slash + 1, "user")) {
-        if (!nofollow) {
-            KernelUserNamespaceId ns;
-            int result = userns_target_id(id, &ns);
-            return result ? result : KERNEL_FS_STAT_OPENED;
-        }
-        return directory_stat(out, process_ino(id, LINK_USER_NAMESPACE), 0120777u, 1), 0;
-    }
-    if (what == DIR_NAMESPACES && slash && pidns_name(slash + 1)) {
-        if (!nofollow) {
-            uint32_t ns;
-            int result = pidns_target_id(id, &ns);
-            return result ? result : KERNEL_FS_STAT_OPENED;
-        }
-        ProcessEntry link = LINK_USER_NAMESPACE + (!strcmp(slash + 1, "pid") ? 1 : 2);
-        return directory_stat(out, process_ino(id, link), 0120777u, 1), 0;
-    }
-    if (what == DIR_NAMESPACES && slash && !strcmp(slash + 1, "mnt")) {
-        if (!nofollow) {
-            KernelUserNamespaceId ns;
-            int result = userns_target_id(id, &ns);
-            return result ? result : KERNEL_FS_STAT_OPENED;
-        }
-        return directory_stat(out, process_ino(id, LINK_MOUNT_NAMESPACE), 0120777u, 1), 0;
-    }
-    if (what == DIR_NAMESPACES && slash && initial_namespace(slash + 1) >= 0) {
-        KernelUserNamespaceId ns;
-        int result = userns_target_id(id, &ns);
-        if (result || !nofollow) return result ? result : KERNEL_FS_STAT_OPENED;
-        return directory_stat(out, process_ino(id, LINK_INITIAL_NAMESPACES + initial_namespace(slash + 1)),
-                              0120777u, 1), 0;
-    }
-    if (what == DIR_FD && slash) {
-        if (!target.own) {
-            error = may_see_descriptors(&target);
-            if (error) return error;
-            int fd = descriptor_number(slash + 1);
-            char link[KERNEL_PATH_MAX];
-            if (fd < 0 || kernel_remote_fd_link(kernel_current, target.view.process.id, fd, link, sizeof(link)) < 0)
-                return -LINUX_ENOENT;
-            if (!nofollow) return -LINUX_EACCES;
-            return directory_stat(out, process_ino(id, INO_DESCRIPTORS + (unsigned)fd), 0120700u, 1), 0;
-        }
-        int fd = descriptor_number(slash + 1);
-        if (fd < 0 || !guest_fd_get(proc_fds(fs), fd)) return -LINUX_ENOENT;
-        if (!nofollow) return KERNEL_FS_STAT_OPENED;
-        return directory_stat(out, process_ino(id, INO_DESCRIPTORS + (unsigned)fd), 0120700u, 1), 0;
-    }
-    if (what == DIR_FDINFO && slash) {
-        int fd = descriptor_number(slash + 1);
-        if (fd < 0 || (target.own && !guest_fd_get(proc_fds(fs), fd))) return -LINUX_ENOENT;
-        if (!target.own) { // whether it is open, its relay says
-            KernelOpened probe;
-            int error = open_fdinfo(fs, &target, fd, KOPEN_RDONLY, &probe);
-            if (error) return error;
-            kernel_opened_release(&probe);
-        }
-        return directory_stat(out, process_ino(id, INO_FDINFO + (unsigned)fd), FDINFO_MODE, 1), 0;
-    }
-    if (slash) return -LINUX_ENOENT;
-    switch (what) {
-    case FILE_OOM_SCORE_ADJ:
-        if (process_table(fs)) return oom_status(&target, out), 0;
-        break;
-    case FILE_UID_MAP: case FILE_GID_MAP: case FILE_SETGROUPS:
-        return directory_stat(out, process_ino(id, what), 0100644u, 1), 0;
-    // fd is the owner's alone (Linux's S_IRUSR | S_IXUSR); fdinfo anyone may search, its files
-    // answering to ptrace's check (S_IRUGO | S_IXUGO).
-    case DIR_FD: return directory_stat(out, process_ino(id, what), 0040500u, 2), 0;
-    case DIR_FDINFO: return directory_stat(out, process_ino(id, what), FDINFO_DIRECTORY_MODE, 2), 0;
-    case DIR_TASK: return directory_stat(out, process_ino(target.view.process.id, what), 0040555u,
-                                         (uint32_t)(2 + target.view.threads)), 0;
-    case DIR_NAMESPACES: return directory_stat(out, process_ino(id, what), 0040511u, 2), 0;
-    case LINK_EXE:
-        if (!nofollow && target.own && made_for_caller(fs) && fs->exe_file) return KERNEL_FS_STAT_OPENED;
-        return directory_stat(out, process_ino(id, what), 0120777u, 1), 0;
-    case LINK_CWD: case LINK_ROOT: return directory_stat(out, process_ino(id, what), 0120777u, 1), 0;
-    case FILE_MEM: return directory_stat(out, process_ino(id, what), 0100600u, 1), 0;
-    default: break;
-    }
-    if (forbidden(&target, entry)) {
-        // Its name is there for all to see; what it holds is not.
-        directory_stat(out, process_ino(id, what), 0100400u, 1);
-        return 0;
-    }
-    char *data;
-    size_t length = 0;
-    if ((error = process_file(fs, &target, what, &data, &length))) return error;
-    free(data);
-    directory_stat(out, process_ino(id, what), 0100444u, 1);
-    out->size = (int64_t)length;
-    return 0;
+    int status = process_file_status(fs, &target, path, nofollow, out);
+    if (!status) dump_owner(&target, out);
+    return status;
 }
 
 static int64_t copy_link(const char *target, char *out, size_t cap) {
