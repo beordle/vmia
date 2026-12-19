@@ -70,7 +70,7 @@ enum {
     KERNEL_PID_EXE = 256,         // the longest executable path a process shows others
     KERNEL_PID_CMDLINE = 256,     // what of its arguments it shows others
     KERNEL_PID_TABLE_MAGIC = 0x50544b45, // "EKTP"
-    KERNEL_PID_TABLE_VERSION = 28,
+    KERNEL_PID_TABLE_VERSION = 29,
     KERNEL_DARWIN_CONTAINERS = 1024,
     KERNEL_DARWIN_CONTAINER_TOKEN = 33, // 128 random bits as hex, plus NUL
     KERNEL_DARWIN_FILE_EXTENSIONS = 512,
@@ -174,6 +174,16 @@ typedef struct {
     uint8_t reset_on_fork; // SCHED_RESET_ON_FORK
     int8_t nice;           // -20..19, default 0 (setpriority, sched_setattr)
 } KernelPidSched;
+
+// The system call a thread sleeps in, as it published it when the sleep began (kernel_task_sleeping):
+// /proc/ID/syscall. `number` is -1 for a sleep outside a system call; `sp` and `pc` are the
+// guest's stack pointer and program counter where it made the call (0 when unknown). Written by
+// the thread alone, without the lock, before it sets `sleeping`; a reader takes what is there.
+typedef struct {
+    int64_t number;
+    uint64_t args[6];
+    uint64_t sp, pc;
+} KernelPidSleepCall;
 
 // One process or thread. A process record stands for the thread group and for its first
 // thread (whose tid is the pid); the other threads have records of their own.
@@ -512,6 +522,7 @@ typedef struct {
     uint32_t reserved;
     KernelPidExit exits[KERNEL_PID_EXITS];
     KernelPtraceRecord ptrace[KERNEL_PID_SLOTS]; // of the record in the same slot
+    KernelPidSleepCall sleep_call[KERNEL_PID_SLOTS]; // of the thread whose record is in the same slot
     KernelRemoteRequest remote[KERNEL_PID_SLOTS]; // of the thread whose record is in the same slot
     // Of the process record in the same slot: which of its address spaces it has, moved by each
     // execve (kernel_ptable_space); 0 until something asks.
@@ -957,8 +968,10 @@ enum { KERNEL_PID_DUMPABLE_DEFAULT = 1 };
 // Thread `tid` (or a process's first thread) sleeps in an interruptible wait (`sleeping`), or
 // runs again. Takes no lock: the thread publishes it at once, in the record in slot `*slot`,
 // which it looks for again (and keeps in `*slot`) when that is not its own; KERNEL_PID_SLOTS
-// there says it has none, and it does nothing.
-void kernel_ptable_set_sleeping(KernelProcessTable *table, int32_t tid, uint32_t *slot, int sleeping);
+// there says it has none, and it does nothing. A sleep that begins publishes `call` first, the
+// system call it sleeps in (NULL: none known).
+void kernel_ptable_set_sleeping(KernelProcessTable *table, int32_t tid, uint32_t *slot, int sleeping,
+                                const KernelPidSleepCall *call);
 
 // ---- What system calls have to do (core/task/observe.h) -----------------------------------------
 
@@ -1112,6 +1125,7 @@ typedef struct {
     KernelPidProgram program;
     int32_t threads;         // how many threads the process has
     int32_t foreground;      // the foreground group of its controlling terminal; -1 without one
+    KernelPidSleepCall call; // what `task` last published it sleeps in; valid while task.sleeping
 } KernelPidView;
 // 0, or -ESRCH.
 int kernel_ptable_view(KernelProcessTable *table, int32_t id, KernelPidView *out);

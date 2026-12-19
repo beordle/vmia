@@ -348,10 +348,16 @@ static void check_procfs_processes(KernelBuiltinMounts *vfs, GuestFdTable *table
     int error;
     read_path(table, "/proc/43/stat", buffer, sizeof(buffer), &error);
     CHECK(!error && !strncmp(buffer, "43 (sleep) R 42 42 42 0 -1 ", 27));
+    read_path(table, "/proc/43/syscall", buffer, sizeof(buffer), &error);
+    CHECK(!error && !strcmp(buffer, "running\n"));
     uint32_t slot = 0;
-    kernel_ptable_set_sleeping(&processes, 43, &slot, 1);
+    const KernelPidSleepCall nanosleep = {.number = 35, .args = {0x1000, 0}, .sp = 0x7ff0, .pc = 0x401234};
+    kernel_ptable_set_sleeping(&processes, 43, &slot, 1, &nanosleep);
     read_path(table, "/proc/43/stat", buffer, sizeof(buffer), &error);
     CHECK(!error && !strncmp(buffer, "43 (sleep) S 42 42 42 0 -1 ", 27));
+    // The call it sleeps in, as it published it (/proc/PID/syscall, Linux's proc_pid_syscall).
+    read_path(table, "/proc/43/syscall", buffer, sizeof(buffer), &error);
+    CHECK(!error && !strcmp(buffer, "35 0x1000 0x0 0x0 0x0 0x0 0x0 0x7ff0 0x401234\n"));
     read_path(table, "/proc/43/status", buffer, sizeof(buffer), &error);
     CHECK(strstr(buffer, "Name:\tsleep\n") && strstr(buffer, "PPid:\t42\n") && strstr(buffer, "Threads:\t2\n"));
     CHECK(!strstr(buffer, "VmSize")); // its memory is not this process's to tell
@@ -398,11 +404,16 @@ static void check_procfs_processes(KernelBuiltinMounts *vfs, GuestFdTable *table
     snprintf(expected, sizeof(expected), "%d (sleep) R 42 ", thread);
     CHECK(!error && !strncmp(buffer, expected, strlen(expected)));
     uint32_t thread_slot = KERNEL_PID_SLOTS + 1; // not looked for yet: it searches
-    kernel_ptable_set_sleeping(&processes, thread, &thread_slot, 1);
+    kernel_ptable_set_sleeping(&processes, thread, &thread_slot, 1, NULL);
     read_path(table, path, buffer, sizeof(buffer), &error);
     snprintf(expected, sizeof(expected), "%d (sleep) S 42 ", thread);
     CHECK(!error && !strncmp(buffer, expected, strlen(expected)));
-    kernel_ptable_set_sleeping(&processes, 43, &slot, 0);
+    // A sleep outside a known call: -1 and no registers.
+    snprintf(path, sizeof(path), "/proc/43/task/%d/syscall", thread);
+    read_path(table, path, buffer, sizeof(buffer), &error);
+    CHECK(!error && !strcmp(buffer, "-1 0x0 0x0\n"));
+    snprintf(path, sizeof(path), "/proc/43/task/%d/stat", thread);
+    kernel_ptable_set_sleeping(&processes, 43, &slot, 0, NULL);
     read_path(table, "/proc/43/stat", buffer, sizeof(buffer), &error);
     CHECK(!error && !strncmp(buffer, "43 (sleep) R 42 42 42 0 -1 ", 27));
     snprintf(path, sizeof(path), "/proc/43/task/%d/task", thread);

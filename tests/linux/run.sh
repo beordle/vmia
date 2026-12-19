@@ -150,6 +150,10 @@ fi
 # (a ratio of its own times); the native kernel is its oracle.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/regions_many.c" -o "$out/regions_many"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/epoll_many.c" -o "$out/epoll_many"
+# /proc/PID/syscall and /proc/PID/task/TID/syscall: the call a sleeping thread is in, with its
+# arguments, stack pointer and program counter, of this process's threads and of another
+# process's; "running" for one that runs. Self-checking; the native kernel is its oracle.
+"$zig" cc -target x86_64-linux-musl -O1 -static -pthread "$here/proc_syscall.c" -o "$out/proc_syscall"
 # connect(2) of an AF_INET6 datagram socket to an AF_INET address: its IPv4-mapped peer, as glibc's
 # getaddrinfo needs to order its answers. Self-checking; the native kernel is its oracle.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/udp6_mapped.c" -o "$out/udp6_mapped"
@@ -1246,6 +1250,10 @@ expect epoll_many-native 0 "$out/epoll_many"
 expect_line epoll_many-native stdout "epoll_many ok"
 expect shadow-epoll_many 0 $run --root / "$out/epoll_many"
 expect_line shadow-epoll_many stdout "epoll_many ok"
+expect proc_syscall-native 0 "$out/proc_syscall"
+expect_line proc_syscall-native stdout "proc_syscall ok"
+expect shadow-proc_syscall 0 $run --root / "$out/proc_syscall"
+expect_line shadow-proc_syscall stdout "proc_syscall ok"
 # An IPv4 address on an AF_INET6 datagram socket: the worker refused it with EINVAL, and glibc's
 # getaddrinfo then put every IPv6 answer before the IPv4 ones on a host with no IPv6 route.
 # A host with no IPv6 sockets (a container's) has nothing to test, and the worker has none either:

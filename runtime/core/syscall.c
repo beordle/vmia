@@ -1857,8 +1857,12 @@ static __attribute__((noinline)) GuestSyscallResult run_observed(KernelTask *tas
 static inline __attribute__((always_inline)) GuestSyscallResult run_any(KernelTask *task,
                                                                         const GuestSyscall *call,
                                                                         GuestMachine machine, Dispatch dispatch) {
-    if (__builtin_expect(kernel_observe_work(task) != 0, 0)) return run_observed(task, call, machine, dispatch);
-    return run_syscall(task, call, machine, dispatch);
+    task->call = call; // for a sleep it begins (kernel_task_sleeping)
+    GuestSyscallResult result = __builtin_expect(kernel_observe_work(task) != 0, 0)
+                                    ? run_observed(task, call, machine, dispatch)
+                                    : run_syscall(task, call, machine, dispatch);
+    task->call = NULL;
+    return result;
 }
 
 GuestSyscallResult linux_aarch64_syscall(KernelTask *task, const GuestSyscall *call) {

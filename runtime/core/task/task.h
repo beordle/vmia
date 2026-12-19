@@ -245,6 +245,9 @@ typedef struct KernelTask {
     char comm[16];
     // During a system call, its GuestSyscall.regs: the guest's registers, or NULL.
     struct GuestContext *regs;
+    // The system call the thread is in, NULL outside one: what a sleep that begins publishes
+    // (kernel_task_sleeping, /proc/ID/syscall). Only the thread itself reads or writes it.
+    const GuestSyscall *call;
     int syscall_no_restart; // an interrupted operation with a finite socket timeout
     uint8_t suppress_sigpipe; // Darwin SO_NOSIGPIPE / F_SETNOSIGPIPE active for current write/send
     // Signals (core/task/sys_signal.h): the ones this thread blocks, the ones sent to it, and its
