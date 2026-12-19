@@ -385,6 +385,25 @@ static int socket_is_udp(const SocketObject *socket) {
     return socket->type == LINUX_DGRAM && (socket->family == LINUX_AF_INET || socket->family == LINUX_AF_INET6);
 }
 
+// An AF_INET address given to an AF_INET6 datagram socket is its IPv4-mapped address, as Linux's
+// __ip6_datagram_connect and udpv6_sendmsg take it; an IPV6_V6ONLY socket refuses it, connect with
+// EAFNOSUPPORT and sendmsg with ENETUNREACH (`refusal`). Rewrites *native as that AF_INET6
+// address: 0 or a negative errno. glibc's getaddrinfo connects one AF_INET6 datagram socket to each
+// answer to order them (RFC 6724), so an IPv4 address refused here sorted every IPv4 answer last.
+static int udp6_mapped_peer(const SocketObject *socket, KernelSockaddr *native, SocketLength *size, int refusal) {
+    if (native->family != LINUX_AF_INET || socket->family != LINUX_AF_INET6 || !socket_is_udp(socket)) return 0;
+    // A socket of the instance keeps IPV6_V6ONLY with its name (loopback_option), another its host's.
+    int v6only = loopback_of(socket) ? (socket->state->net.options & KERNEL_LOOPBACK_V6ONLY) != 0
+                                     : socket->state->v6only;
+    if (v6only) return -refusal;
+    KernelNetSockaddr peer;
+    if (!sockaddr_of(native, &peer)) return -LINUX_EINVAL;
+    SocketLength mapped = native_sockaddr(&peer, LINUX_AF_INET6, native);
+    if (!mapped) return -LINUX_EINVAL;
+    *size = mapped;
+    return 0;
+}
+
 // Host streams need not have published their description yet. They still
 // contribute to the same instance as local and cross-process sockets.
 static Instance *account_instance(const SocketObject *socket) {
@@ -3190,6 +3209,7 @@ static int64_t datagram(const GuestSockets *sockets, SocketObject *socket, const
         if (writing) {
             if (args[5] > sizeof(peer)) return -22;
             error = read_address(sockets, args[4], (uint32_t)args[5], &peer, &peer_size);
+            if (!error) error = udp6_mapped_peer(socket, &peer, &peer_size, LINUX_ENETUNREACH);
             if (!error) error = socket_sandbox(DARWIN_SANDBOX_NETWORK_OUTBOUND, NULL, socket_sandbox_transport(socket));
         } else {
             error = output_capacity(sockets, args[5], LINUX_INET6_BYTES, &capacity);
@@ -3321,6 +3341,7 @@ static int64_t inet_socket_message(const GuestSockets *sockets, SocketObject *so
     if (message.name && packet) {
         if (writing) {
             error = read_address(sockets, message.name, message.name_length, &peer, &peer_size);
+            if (!error) error = udp6_mapped_peer(socket, &peer, &peer_size, LINUX_ENETUNREACH);
             if (!error) error = socket_sandbox(DARWIN_SANDBOX_NETWORK_OUTBOUND, NULL, socket_sandbox_transport(socket));
             if (error) return error;
         } else if (!writable(sockets, message.name, capacity)) return -14;
@@ -5377,6 +5398,7 @@ static int64_t socket_operation(const GuestSockets *sockets, GuestFdResource res
             !read_value(sockets, args[1], &family, sizeof(family)) && family == 0)
             return loopback_disconnect(object);
         error = read_address(sockets, args[1], (uint32_t)args[2], &address, &size);
+        if (!error && op == KSOCK_CONNECT) error = udp6_mapped_peer(object, &address, &size, LINUX_EAFNOSUPPORT);
         if (error) return error;
         error = socket_sandbox(op == KSOCK_BIND ? DARWIN_SANDBOX_NETWORK_BIND : DARWIN_SANDBOX_NETWORK_OUTBOUND,
                                NULL, socket_sandbox_transport(object));

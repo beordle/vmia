@@ -29,6 +29,22 @@ One function says it, `kernel_net_classify` (`core/net/identity.h`), and every p
 
 `kernel_net_is_local` (`egress.h`) is "not outside", so the handler never sees the first four.
 
+**An IPv4 address on an `AF_INET6` datagram socket** is its IPv4-mapped address
+(`::ffff:a.b.c.d`), as Linux's `udpv6_pre_connect`/`__ip6_datagram_connect` and `udpv6_sendmsg`
+take it: `udp6_mapped_peer` (`core/net/socket.c`) rewrites the destination of `connect`, `sendto`
+and `sendmsg` before anything else looks at it, so the class above, the loopback table, egress and
+the host socket all see the mapped address. A socket with `IPV6_V6ONLY` refuses it, `connect` with
+`EAFNOSUPPORT` and a send with `ENETUNREACH`, as Linux does; the option is the guest name's on the
+instance's loopback (`loopback_option`) and the host socket's elsewhere. A stream socket does not
+take one (`tcp_v6_connect`: the address is shorter than any IPv6 one, `EINVAL`). glibc's
+`getaddrinfo` sorts its answers by connecting one `AF_INET6` datagram socket to each (RFC 6724
+source selection); the worker refused IPv4 addresses there with `EINVAL`, so every IPv4 answer was
+"unusable" and sorted after the IPv6 ones even on a host with no IPv6 route. Test:
+`tests/linux/udp6_mapped.c` (check L), which says it skipped on a host with no IPv6 sockets (this
+project's containers); what `getsockname` of such a socket connected to the loopback returns is
+90-known-defects.md's ("A connected UDP socket's address on the loopback"). Run on a Linux host
+only; the Windows and macOS workers share the code and were compiled only.
+
 ## No network stack in the runtime
 
 External `AF_INET` and `AF_INET6` connections use host sockets. The instance handles local

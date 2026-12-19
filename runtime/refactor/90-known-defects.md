@@ -382,6 +382,7 @@ Guest sockets are host sockets. Those on the guest's own addresses (loopback, th
 | Published ports on Windows | `vmia run -p` publishes on Linux, Windows (x64 under wine only, ARM64 linked only; whether a host client on `127.0.0.1` reaches an AppContainer listener on a real Windows is not known) and macOS (compiled only) | run on a real Windows |
 | `/proc/net/tcp` lists listeners only | connections are not in the table | record connections in the table |
 | `sethostname` and a per-instance identity | the identity is a build-time constant | an identity per instance, set by the launcher |
+| A connected UDP socket's address on the loopback | `getsockname` of a UDP socket of the instance that `connect` gave a peer on the guest's own addresses (`127.0.0.1`, `::1`, `::ffff:127.0.0.1`, `10.0.2.15`) without a `bind` first returns the wildcard (`0.0.0.0`, `::`) with its port; Linux returns the source address the route gives (`127.0.0.1`, `::ffff:127.0.0.1`). Datagrams it sends arrive from the right address (`source_for`); only the name it reports is wrong. `tests/linux/udp6_mapped.c` accepts either | at `connect`, set the bound name's address to `source_for` of the peer, as Linux's `ip4_datagram_connect` sets `inet_saddr` |
 | IPv6 on eth0, and the gateway over IPv6 | eth0 has no IPv6 address; an outside IPv6 socket reports `::` as its address | give eth0 an IPv6 address |
 
 ### Socket options

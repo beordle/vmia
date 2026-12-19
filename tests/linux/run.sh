@@ -131,6 +131,9 @@ fi
 # open(O_CREAT) at RLIMIT_NOFILE: EMFILE, and no file made. Self-checking; the native kernel is its
 # oracle.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/emfile_create.c" -o "$out/emfile_create"
+# connect(2) of an AF_INET6 datagram socket to an AF_INET address: its IPv4-mapped peer, as glibc's
+# getaddrinfo needs to order its answers. Self-checking; the native kernel is its oracle.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/udp6_mapped.c" -o "$out/udp6_mapped"
 # Blocking reads and writes that wait and are woken (runtime/refactor/34-wasm.md, section 7).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/park.c" -o "$out/park"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/net_park.c" -o "$out/net_park"
@@ -1126,6 +1129,22 @@ expect shadow-emfile_create 0 $run --root / "$out/emfile_create"
 expect_line shadow-emfile_create stdout "emfile_create ok"
 expect shadow-emfile_create-window 0 $run --debug window=chunked --root / "$out/emfile_create"
 expect_line shadow-emfile_create-window stdout "emfile_create ok"
+# An IPv4 address on an AF_INET6 datagram socket: the worker refused it with EINVAL, and glibc's
+# getaddrinfo then put every IPv6 answer before the IPv4 ones on a host with no IPv6 route.
+# A host with no IPv6 sockets (a container's) has nothing to test, and the worker has none either:
+# the check says it skipped.
+if ! { selected udp6_mapped-native || selected shadow-udp6_mapped || selected shadow-udp6_mapped-window; }; then
+    :
+elif "$out/udp6_mapped" | grep -qx 'udp6_mapped skipped: no IPv6 sockets on this host'; then
+    printf 'udp6_mapped: skipped (no IPv6 sockets on this host)\n'
+else
+    expect udp6_mapped-native 0 "$out/udp6_mapped"
+    expect_line udp6_mapped-native stdout "udp6_mapped ok"
+    expect shadow-udp6_mapped 0 $run --root / "$out/udp6_mapped"
+    expect_line shadow-udp6_mapped stdout "udp6_mapped ok"
+    expect shadow-udp6_mapped-window 0 $run --debug window=chunked --root / "$out/udp6_mapped"
+    expect_line shadow-udp6_mapped-window stdout "udp6_mapped ok"
+fi
 # A gather with 0x67 and GS: the IR's (the shadow engine refuses it, refactor/90-known-defects.md).
 expect seg_addr32-gather-native 0 "$out/seg_addr32" gather
 expect_line seg_addr32-gather-native stdout "seg_addr32 gather ok"

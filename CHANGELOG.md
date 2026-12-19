@@ -96,6 +96,10 @@ The first public development line. Everything below is new to users of this repo
 
 ### Fixed
 
+- An `AF_INET6` UDP socket now takes an IPv4 address in `connect`, `sendto` and `sendmsg` as its
+  IPv4-mapped address (`::ffff:a.b.c.d`), as Linux does (`IPV6_V6ONLY` still refuses it): vmia
+  refused it with `EINVAL`, so glibc's `getaddrinfo`, which tries such a connection to sort its
+  answers, put every IPv6 address before the IPv4 ones even on a host with no IPv6 route.
 - The `/etc/hosts`, `/etc/resolv.conf` and `/etc/hostname` vmia makes for the guest (and the GPU
   manifests it provides) can now be passed to another process with `SCM_RIGHTS`, as any open file
   can on Linux, the two sharing its offset: `sendmsg` refused them with `EOPNOTSUPP`, and Wine's
