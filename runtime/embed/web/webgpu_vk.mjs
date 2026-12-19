@@ -1955,6 +1955,15 @@ export class WebGPUVk {
           if (rtSub.c0Srgb === 0 && rtFmt.endsWith('-srgb')) rtFmt = rtFmt.slice(0, -5);
           else if (rtSub.c0Srgb === 1 && (rtFmt === 'rgba8unorm' || rtFmt === 'bgra8unorm')) rtFmt = `${rtFmt}-srgb`;
         }
+        // Vulkan MSAA render passes pass 1x resolve targets alongside 4x color attachments;
+        // WebGPU requires binding the 1x target as `resolveTarget` on the MSAA colorAttachment.
+        if (rci > 0 && (rc.img.sampleCount || 1) === 1 && (rawColors[0].img.sampleCount || 1) > 1) {
+          const msaaAtt = colorAttachments.find(a => a && !a.resolveTarget);
+          if (msaaAtt) {
+            msaaAtt.resolveTarget = this.#getRtView(rc.img, rc.mip, rc.layer, rtFmt);
+            continue;
+          }
+        }
         colorAttachments.push({
           view: this.#getRtView(rc.img, rc.mip, rc.layer, rtFmt),
           ...(rc.img.is3D ? {depthSlice: Math.min(rc.layer, Math.max(0, ((rc.img.arrayLayers || 1) >>> rc.mip) - 1))} : {}),
