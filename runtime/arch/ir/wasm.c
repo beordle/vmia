@@ -3818,7 +3818,7 @@ static void mem_slow(Buffer *out) {
     uleb(out, 2);
     uleb(out, 3), put(out, T_I32); // TLB_PTR, SLOT, SZ
     uleb(out, 1), put(out, T_I64); // PAGE
-    get(&f, FLAGS), i32c(&f, IR_WASM_ACCESS_STORE - 1), op(&f, OP_I32_AND), set(&f, SZ);
+    get(&f, FLAGS), i32c(&f, 0xffff), op(&f, OP_I32_AND), set(&f, SZ);
     get(&f, ADDR), op(&f, OP_I32_WRAP_I64), i32c(&f, 0xfff), op(&f, OP_I32_AND);
     i32c(&f, 4096), get(&f, SZ), op(&f, OP_I32_SUB), op(&f, OP_I32_LE_U);
     if_(&f, T_EMPTY);
@@ -3944,15 +3944,13 @@ static void stack_slow(size_t count, Buffer *out) {
     uleb(out, 2);
     uleb(out, 3), put(out, T_I32); // OFF, SLOT, SZ
     uleb(out, 1), put(out, T_I64); // CHUNK
-    get(&f, FLAGS), i32c(&f, IR_WASM_ACCESS_STORE - 1), op(&f, OP_I32_AND), set(&f, SZ);
+    get(&f, FLAGS), i32c(&f, 0xffff), op(&f, OP_I32_AND), set(&f, SZ);
     get(&f, ADDR), op(&f, OP_I32_WRAP_I64), i32c(&f, (1 << IR_WASM_CHUNK_SHIFT) - 1), op(&f, OP_I32_AND), set(&f, OFF);
     get(&f, ADDR), i64c(&f, ~((UINT64_C(1) << IR_WASM_CHUNK_SHIFT) - 1)), op(&f, OP_I64_AND), set(&f, CHUNK);
 
-    // Use load table (delta=0) for STACK_SLOW_MEM_R so read-only pages (.rodata/.got) cache cleanly;
-    // use store table (STORE_DELTA) for stack, TLS, and writable heap pages (COW/mprotect safe).
-    get(&f, CONTEXT), get(&f, ADDR);
-    i32c(&f, 0), i32c(&f, STORE_DELTA);
-    get(&f, FLAGS), i32c(&f, STACK_SLOW_MEM_R), op(&f, OP_I32_AND), op(&f, OP_SELECT);
+    // Always query the store table (STORE_DELTA) so only already-owned private writable chunks
+    // enter G_MEM_R/G_MEM_W/G_STK/G_TLS (immune to COW/zero-page replacement on concurrent threads).
+    get(&f, CONTEXT), get(&f, ADDR), i32c(&f, STORE_DELTA);
     op(&f, OP_CALL), uleb(out, fn_chunk(&f)), tee(&f, SLOT);
     if_(&f, T_EMPTY);
     get(&f, FLAGS), i32c(&f, STACK_SLOW_MEM_R), op(&f, OP_I32_AND);
@@ -3964,6 +3962,11 @@ static void stack_slow(size_t count, Buffer *out) {
     if_(&f, T_EMPTY);
     get(&f, CHUNK), op(&f, OP_GLOBAL_SET), uleb(out, G_MEM_W_CHUNK);
     get(&f, SLOT), op(&f, OP_GLOBAL_SET), uleb(out, G_MEM_W_BASE);
+    // Keep G_MEM_R coherent if it cached a pre-COW base for the same chunk.
+    get(&f, CHUNK), op(&f, OP_GLOBAL_GET), uleb(out, G_MEM_R_CHUNK), op(&f, OP_I64_EQ);
+    if_(&f, T_EMPTY);
+    get(&f, SLOT), op(&f, OP_GLOBAL_SET), uleb(out, G_MEM_R_BASE);
+    op(&f, OP_END);
     op(&f, OP_ELSE);
     get(&f, FLAGS), i32c(&f, STACK_SLOW_TLS), op(&f, OP_I32_AND);
     if_(&f, T_EMPTY);
@@ -3982,6 +3985,10 @@ static void stack_slow(size_t count, Buffer *out) {
     op(&f, OP_END);
     op(&f, OP_END);
 
+    // Slow path (FN_ACCESS) may COW-copy a shared/zero chunk or fault in a lazy chunk,
+    // invalidating any previously cached read/write base in this module.
+    i64c(&f, ~UINT64_C(0)), op(&f, OP_GLOBAL_SET), uleb(out, G_MEM_R_CHUNK);
+    i64c(&f, ~UINT64_C(0)), op(&f, OP_GLOBAL_SET), uleb(out, G_MEM_W_CHUNK);
     get(&f, CONTEXT), get(&f, ADDR);
     get(&f, FLAGS), i32c(&f, ~STACK_SLOW_MASK), op(&f, OP_I32_AND);
     op(&f, OP_RETURN_CALL);

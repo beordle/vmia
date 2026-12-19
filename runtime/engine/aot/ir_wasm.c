@@ -488,6 +488,15 @@ static int build(const AotOptions *options, const AotRegion *regions, size_t reg
                            ? options->shard_blocks : IR_WASM_MODULE_BLOCKS;
     int has_hot_seeds = (!(options && options->keep_all) && region_count > 1 && distinct > mod_limit && wanted[0].freq > 1);
     size_t seed_cursor = 0;
+    // Cross-module deduplication set for statically discovered internal CFG blocks (options->discover_cfg),
+    // ensuring no (region, pc) is ever emitted twice across modules (which shadow_aot_open rejects).
+    size_t cfg_seen_cap = 0, cfg_seen_len = 0;
+    uint64_t *cfg_seen = NULL;
+    if (options && options->discover_cfg) {
+        cfg_seen_cap = 1u << 16;
+        while (cfg_seen_cap < distinct * 8 && cfg_seen_cap < (1u << 23)) cfg_seen_cap <<= 1;
+        cfg_seen = calloc(cfg_seen_cap, sizeof(*cfg_seen));
+    }
     while (!failed) {
         while (seed_cursor < distinct && queued[seed_cursor]) ++seed_cursor;
         if (seed_cursor >= distinct) break;
@@ -600,13 +609,35 @@ static int build(const AotOptions *options, const AotRegion *regions, size_t reg
                     bfs_q[qtail++] = (uint32_t)to;
                 } else if (options && options->discover_cfg && next_is_intra[e] &&
                            cfg_tail < mod_limit && held + (cfg_tail - cfg_head) < mod_limit &&
-                           next_pcs[e] >= region->key.start && next_pcs[e] < region->key.end) {
+                           next_pcs[e] >= region->key.start && next_pcs[e] < region->key.end && cfg_seen) {
+                    uint64_t key = next_pcs[e] ^ ((uint64_t)(cur_region + 1) << 48);
+                    if (!key) key = 1;
+                    // Grow hash set if load > 50%
+                    if (cfg_seen_len * 2 >= cfg_seen_cap && cfg_seen_cap < (1u << 24)) {
+                        size_t ncap = cfg_seen_cap * 2;
+                        uint64_t *ntab = calloc(ncap, sizeof(*ntab));
+                        if (ntab) {
+                            for (size_t s = 0; s < cfg_seen_cap; ++s) {
+                                if (!cfg_seen[s]) continue;
+                                size_t slot = (size_t)((cfg_seen[s] * UINT64_C(0x9e3779b97f4a7c15)) >> 32) & (ncap - 1);
+                                while (ntab[slot]) slot = (slot + 1) & (ncap - 1);
+                                ntab[slot] = cfg_seen[s];
+                            }
+                            free(cfg_seen);
+                            cfg_seen = ntab;
+                            cfg_seen_cap = ncap;
+                        }
+                    }
+                    size_t mask = cfg_seen_cap - 1;
+                    size_t slot = (size_t)((key * UINT64_C(0x9e3779b97f4a7c15)) >> 32) & mask;
                     int dup_pc = 0;
-                    for (size_t k = 0; k < held; ++k)
-                        if (blocks[k].pc == next_pcs[e]) { dup_pc = 1; break; }
-                    for (size_t k = 0; !dup_pc && k < cfg_tail; ++k)
-                        if (cfg_pcs[k] == next_pcs[e]) { dup_pc = 1; break; }
+                    while (cfg_seen[slot]) {
+                        if (cfg_seen[slot] == key) { dup_pc = 1; break; }
+                        slot = (slot + 1) & mask;
+                    }
                     if (!dup_pc) {
+                        cfg_seen[slot] = key;
+                        ++cfg_seen_len;
                         cfg_regs[cfg_tail] = cur_region;
                         cfg_pcs[cfg_tail++] = next_pcs[e];
                     }
@@ -641,6 +672,7 @@ static int build(const AotOptions *options, const AotRegion *regions, size_t reg
     free(by_pc);
     free(queued);
     free(bfs_q);
+    free(cfg_seen);
     free(wanted);
     if (!failed && shadow_aot_writer_finish(&writer, &out->image, &out->image_size)) {
         failed = 1;
