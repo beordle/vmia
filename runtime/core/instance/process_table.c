@@ -1815,6 +1815,15 @@ void kernel_ptable_nofile(const KernelProcessTable *table, uint64_t out[2]) {
     out[1] = set && set[1] ? set[1] : GUEST_FD_DEFAULT_HARD;
 }
 
+int kernel_ptable_process_nofile(KernelProcessTable *table, int32_t pid, uint64_t out[2]) {
+    kernel_ptable_nofile(table, out);
+    lock(table);
+    const KernelPidRecord *process = live_process(table->records, pid);
+    if (process && (process->rlimits_set & (1u << 7))) memcpy(out, process->rlimits[7], 2 * sizeof(uint64_t));
+    unlock(table);
+    return process ? 0 : -LINUX_ESRCH;
+}
+
 static int may_access_rlimit(const KernelCredentials *caller, const KernelCredentials *target) {
     if (!caller || kernel_cred_capable(caller, KERNEL_CAP_SYS_RESOURCE)) return 1;
     return caller->uid == target->euid && caller->uid == target->suid && caller->uid == target->uid &&

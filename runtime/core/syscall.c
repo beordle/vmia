@@ -720,12 +720,9 @@ static int64_t prlimit_guest(KernelTask *task, const uint64_t args[6]) {
         uint64_t def_stack = memory->start_stack_size ? memory->start_stack_size : memory->stack.size;
         int self = !pid || pid == task->process->pid;
         GuestFdTable *fds = self ? table_of(task) : NULL;
-        // RLIMIT_NOFILE of a process that never set it: the instance's (kernel_ptable_nofile), the
-        // soft one as its table has it, which a restore brings back.
+        // RLIMIT_NOFILE of a process that never set it: the instance's (kernel_ptable_nofile).
         uint64_t nofile[2];
         kernel_ptable_nofile(table, nofile);
-        if (fds && fds->soft_limit > 0) nofile[0] = (uint64_t)fds->soft_limit;
-        if (nofile[1] < nofile[0]) nofile[1] = nofile[0];
         // No RLIMIT_NOFILE above fs.nr_open, which is what a table holds (Linux's do_prlimit).
         if (args[2] && resource == LINUX_RLIMIT_NOFILE && new_lim[1] > (uint64_t)GUEST_FD_LIMIT &&
             new_lim[0] <= new_lim[1])
@@ -737,6 +734,10 @@ static int64_t prlimit_guest(KernelTask *task, const uint64_t args[6]) {
         if (args[2] && self && resource == LINUX_RLIMIT_NOFILE && fds) {
             int soft = new_lim[0] > (uint64_t)GUEST_FD_LIMIT ? GUEST_FD_LIMIT : (int)new_lim[0];
             guest_fd_set_limit(fds, soft);
+        } else if (args[2] && resource == LINUX_RLIMIT_NOFILE) {
+            // Another process's descriptors are in its own worker: its relay gives its table the
+            // limit its record now has. One that is gone meanwhile needs none.
+            (void)kernel_remote_fd_limit(task, pid);
         }
         if (args[3]) guest_memory_write(memory, args[3], old_lim, sizeof(old_lim));
         return 0;

@@ -852,6 +852,11 @@ void kernel_ptable_set_nofile(KernelProcessTable *table, uint64_t soft, uint64_t
 // What kernel_ptable_set_nofile set, or Linux's defaults (GUEST_FD_DEFAULT_SOFT and _HARD) where
 // nothing did.
 void kernel_ptable_nofile(const KernelProcessTable *table, uint64_t out[2]);
+// RLIMIT_NOFILE (soft, hard) of process `pid`: its own where it set one (setrlimit, prlimit, or
+// inherited with its record from its parent), else the instance's. The record is where the limit
+// is: a descriptor table keeps a copy of the soft one (kernel_process_sync_nofile). 0 or -ESRCH,
+// with the instance's in `out`.
+int kernel_ptable_process_nofile(KernelProcessTable *table, int32_t pid, uint64_t out[2]);
 // Per-process resource limits (getrlimit / setrlimit / prlimit64) for `target_pid` (0 = caller).
 int kernel_ptable_rlimit(KernelProcessTable *table, int32_t caller_pid, const KernelCredentials *caller_cred,
                          int32_t target_pid, uint32_t resource, const uint64_t limit[2], uint64_t old[2],

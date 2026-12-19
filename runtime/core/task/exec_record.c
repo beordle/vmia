@@ -649,6 +649,9 @@ int kernel_exec_record_adopt(const void *data, size_t size, KernelTask *task, Ke
     if (!error && more < 0) error = more;
     if (!error)
         files->table->posix_lock_pid = task->process->pid;
+    // execve keeps the process's limits: its RLIMIT_NOFILE is its record's, not this worker's
+    // first process's, which the table had until now.
+    if (!error) kernel_process_sync_nofile(task->process, files->table);
     if (!error && program) kernel_task_name_after(task, exec); // the program the record's execve ran
     if (!error) kernel_ptrace_program_started(task);
     return error ? error : process && program ? 0 : -LINUX_EINVAL;

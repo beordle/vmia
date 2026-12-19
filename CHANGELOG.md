@@ -110,6 +110,9 @@ The first public development line. Everything below is new to users of this repo
   which keeps a memfd for each section a Windows process maps, ran out under Chromium (Bambu
   Connect stayed on its spinner). `/proc/PID/limits` and `FDSize` say so; on macOS the Darwin
   guest keeps 4096.
+- A process started with `posix_spawn` or `vfork` and `execve` keeps its `RLIMIT_NOFILE` soft limit,
+  and `prlimit` of another process's `RLIMIT_NOFILE` takes effect there, as on Linux: such a
+  process could open only 1024 descriptors (or its old limit) while `getrlimit` said more.
 - An `AF_INET6` UDP socket now takes an IPv4 address in `connect`, `sendto` and `sendmsg` as its
   IPv4-mapped address (`::ffff:a.b.c.d`), as Linux does (`IPV6_V6ONLY` still refuses it): vmia
   refused it with `EINVAL`, so glibc's `getaddrinfo`, which tries such a connection to sort its

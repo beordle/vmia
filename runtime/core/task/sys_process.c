@@ -100,6 +100,13 @@ void kernel_process_show(KernelProcess *process, const KernelExec *program) {
         kernel_ptable_set_program(table, process->pid, program->path, program->program, program->argc, program->argv, NULL);
 }
 
+void kernel_process_sync_nofile(KernelProcess *process, GuestFdTable *table) {
+    KernelProcessTable *processes = kernel_process_table(process);
+    uint64_t limit[2];
+    if (!processes || !table || kernel_ptable_process_nofile(processes, process->pid, limit)) return;
+    guest_fd_set_limit(table, limit[0] > (uint64_t)GUEST_FD_LIMIT ? GUEST_FD_LIMIT : (int)limit[0]);
+}
+
 void kernel_process_forked(KernelTask *task, int32_t pid, int64_t host, int64_t host_thread) {
     kernel_cpu_forked(task->process);
     kernel_ptrace_forked(task);

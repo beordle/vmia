@@ -132,6 +132,7 @@ fi
 # oracle.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/emfile_create.c" -o "$out/emfile_create"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/nofile_many.c" -o "$out/nofile_many"
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/nofile_inherit.c" -o "$out/nofile_inherit"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/memfd_many.c" -o "$out/memfd_many"
 # connect(2) of an AF_INET6 datagram socket to an AF_INET address: its IPv4-mapped peer, as glibc's
 # getaddrinfo needs to order its answers. Self-checking; the native kernel is its oracle.
@@ -1147,6 +1148,22 @@ else
     expect_line shadow-nofile_many stdout "nofile_many ok"
     expect shadow-nofile_many-window 0 $run --debug window=chunked --root / "$out/nofile_many" "$nofile_soft" "$nofile_hard"
     expect_line shadow-nofile_many-window stdout "nofile_many ok"
+fi
+# RLIMIT_NOFILE through fork then execve, vfork then execve and posix_spawn, and set by prlimit on
+# another process: a child that execve started through the zygote (an exec record) had the
+# instance's first process's soft limit in its table, whatever getrlimit said, and prlimit on another
+# process changed what getrlimit said alone (refactor/03-files.md, "描述符表有多大").
+if ! { selected nofile_inherit-native || selected shadow-nofile_inherit || selected shadow-nofile_inherit-window; }; then
+    :
+elif "$out/nofile_inherit" | grep -q '^nofile_inherit skipped'; then
+    printf 'nofile_inherit: skipped (RLIMIT_NOFILE hard limit %s)\n' "$nofile_hard"
+else
+    expect nofile_inherit-native 0 "$out/nofile_inherit"
+    expect_line nofile_inherit-native stdout "nofile_inherit ok"
+    expect shadow-nofile_inherit 0 $run --root / "$out/nofile_inherit"
+    expect_line shadow-nofile_inherit stdout "nofile_inherit ok"
+    expect shadow-nofile_inherit-window 0 $run --debug window=chunked --root / "$out/nofile_inherit"
+    expect_line shadow-nofile_inherit-window stdout "nofile_inherit ok"
 fi
 # Thousands of memfds sent with SCM_RIGHTS to a child that maps each shared, as Wine's server sends
 # its sections: the instance's tables of shared descriptions, objects and files in flight

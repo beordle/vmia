@@ -90,10 +90,11 @@ static void table_lock(GuestFdTable *table) {
 
 static void table_unlock(GuestFdTable *table) { __atomic_store_n(&table->lock, 0, __ATOMIC_RELEASE); }
 
+// The soft limit is stored by another thread when another process changes it (prlimit, through
+// this process's relay), as Linux's rlimit(): a word, read without a lock.
 static inline int effective_limit(const GuestFdTable *table) {
-    return (table->soft_limit > 0 && table->soft_limit < GUEST_FD_LIMIT)
-               ? table->soft_limit
-               : GUEST_FD_LIMIT;
+    int limit = __atomic_load_n(&table->soft_limit, __ATOMIC_RELAXED);
+    return limit > 0 && limit < GUEST_FD_LIMIT ? limit : GUEST_FD_LIMIT;
 }
 
 // Under `lock`: publishes a new chunk `c`.
@@ -160,7 +161,7 @@ void guest_fd_table_after_fork(GuestFdTable *table) {
 void guest_fd_set_limit(GuestFdTable *table, int limit) {
     if (limit < 0) limit = 0;
     if (limit > GUEST_FD_LIMIT) limit = GUEST_FD_LIMIT;
-    table->soft_limit = limit;
+    __atomic_store_n(&table->soft_limit, limit, __ATOMIC_RELAXED);
 }
 
 GuestFileDescription *guest_fd_file(const GuestFdTable *table, int fd) {
