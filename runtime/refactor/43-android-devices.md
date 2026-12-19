@@ -409,12 +409,27 @@ file: No such file or directory (2)"。`atrace.rc` 还要 chmod 0222 这两个�
 
 没做：事件（`events/` 下只有原来系统调用的 format）、跟踪器（`current_tracer`、ftrace）、`trace_pipe`、
 `per_cpu/`、`options/`、`buffer_size_kb`、`trace_marker_raw`、`snapshot`、实例（`instances/`）；记录里的
-命令名总是 `<...>`，CPU 总是 0，标志列总是 `.....`。debugfs 没有：`/sys/kernel/debug/tracing` 仍不存在
-（Linux 在 debugfs 里自动挂 tracefs），atrace 找第一个路径即可。环在实例共享内存里，是 transient 的：快照不保存其中的记录（恢复后为空，`tracing_on` 回到 1）。
+命令名总是 `<...>`，CPU 总是 0，标志列总是 `.....`。
+
+debugfs 的 `tracing` 目录就是 tracefs（`core/fs/power.c`），照 Linux 的 `tracing_init_dentry`
+（`debugfs_create_automount("tracing", ...)`）：debugfs 顶层列出它，它下面的打开、stat、statfs
+（`TRACEFS_MAGIC`）、chmod、chown 和作为 dirfd 的 openat 都交给 tracefs，环是同一个。ReDroid 10 的
+libcutils 只开 `/sys/kernel/debug/tracing/trace_marker`（`libcutils.so` 里只有这一个路径），原来每个用到
+atrace 的进程一条 "cutils-trace: Error opening trace file: No such file or directory (2)"，一次开机
+35 条（`--trace=fs` 里每个进程恰好一个 `openat(..., O_WRONLY|O_CLOEXEC) = -2`，并不是只有开机早期）；
+现在 0 条。环的三个文件在 `/proc/PID/fd` 里按打开它的路径显示（`kernel_trace_describe`，原来不论从哪里
+打开都是 `anon_inode:[fd-N]`）：zygote fork 前检查打开的描述符，`/sys/kernel/debug/tracing/trace_marker`
+在它的白名单里，anon_inode 不在，会 "Not whitelisted" 中止。和 Linux 不同的是：Linux 第一次查找时真的挂上 tracefs，mountinfo 里多一行
+`tracefs .../tracing`，这里没有这个挂载，st_dev 也是 debugfs 的。
+
+环在实例共享内存里，是 transient 的：快照不保存其中的记录（恢复后为空，`tracing_on` 回到 1）。
 
 检查在 `tests/android/tracefs.c`（L，`tracefs-host`、`shadow-android-tracefs`）：原生以 root 挂一个 tracefs
 （写进宿主机器自己的环，开头保存、结尾恢复 `tracing_on`），vmia 一遍带 `strict`，并且还写 `/sys/kernel/tracing`。
-原生通过；旧的 vmia "mount tracefs: No such device"；现在通过。
+原生通过；旧的 vmia "mount tracefs: No such device"；现在通过。`tests/android/debugfs_tracing.c`（L，
+`debugfs-tracing-host`、`shadow-android-debugfs-tracing`）挂一个自己的 debugfs，查 `tracing` 在顶层列出、
+是 tracefs、按路径和按 dirfd 都能写 trace_marker、记录在 trace 里（strict 时也在 `/sys/kernel/tracing/trace`
+里）。原生通过；旧的 vmia 在“顶层列出 tracing”一项失败；现在通过。
 
 ### memcg 的事件接口（lmkd）
 
