@@ -1268,14 +1268,16 @@ static int memory_plan_build(MemoryPlan *plan, KernelSnapshotSave *save) {
             kernel_object_valid(region.object) && memory->objects &&
             !kernel_object_key(memory->objects, region.object, &obj_key) &&
             obj_key.kind == KERNEL_OBJECT_TMPFS_NODE && (obj_key.key[0] >> 48) == 0xfffeU) {
-            // Virtio-GPU GEM/dma-buf backing (core/gpu/virtgpu.c BACKING_IDENTITY): the DRM fd
-            // itself is retired on restore (KERNEL_SNAPSHOT_FILE_GPU -> -ENODEV / EGL_CONTEXT_LOST);
-            // preserve the mapped VA as private anonymous memory so guest pointers remain valid
-            // until the graphics stack recreates its context.
-            GuestRegion retired = region;
-            retired.permissions = (region.permissions & ~GUEST_SHARED) | GUEST_ANONYMOUS;
-            retired.object = (KernelObjectId){0, 0};
-            PlannedRegion item = {.region = retired, .kind = REGION_MEMORY, .stack = 0, .has_pages = 1};
+            // Virtio-GPU GEM/dma-buf backing (core/gpu/virtgpu.c BACKING_IDENTITY):
+            // preserve res_id + offset so restore can live-rebind it to the target GPU's resource
+            // backing (or gracefully fall back to private memory on headless hosts).
+            PlannedRegion item = {
+                .region = region,
+                .kind = REGION_GPU_BACKING,
+                .stack = 0,
+                .has_pages = 1,
+                .ino = obj_key.key[0] & 0xffffffffULL,
+            };
             int err = memory_plan_push(plan, &item);
             if (err) return FAIL(save, err, "out of memory planning snapshot regions");
             continue;
@@ -1468,6 +1470,11 @@ static int put_memory_regions(KernelSnapshotSave *save, SnapshotWriter *out, con
             snapshot_put_u8(out, REGION_DARWIN_BACKING);
             snapshot_put_u32(out, region.object.index);
             snapshot_put_u32(out, region.object.generation);
+            snapshot_put_u64(out, region.offset);
+            break;
+        case REGION_GPU_BACKING:
+            snapshot_put_u8(out, REGION_GPU_BACKING);
+            snapshot_put_u32(out, (uint32_t)item->ino);
             snapshot_put_u64(out, region.offset);
             break;
         case REGION_TMPFS_FILE:
@@ -2598,6 +2605,47 @@ static int restore_darwin_backing_region(KernelSnapshotRestore *restore, Restore
     return 0;
 }
 
+static int restore_gpu_backing_region(KernelSnapshotRestore *restore, RestoreState *state, SnapshotReader *in,
+                                      GuestRegion region) {
+    uint32_t res_id = snapshot_get_u32(in);
+    uint64_t offset = snapshot_get_u64(in);
+    const MmSpace *space = restore->memory;
+    GuestMemory *memory = space->memory;
+    if (in->error || !res_id || offset % memory->page_size || offset > UINT64_MAX - region.size)
+        return FAIL(restore, -LINUX_EINVAL, "a GPU backing mapping in the snapshot is damaged");
+    int error = 0;
+    KernelGpu *gpu = (restore->process && restore->process->instance &&
+                      kernel_gpu_online(restore->process->instance->gpu))
+                         ? restore->process->instance->gpu : NULL;
+    int64_t handle = -1;
+    if (gpu && kernel_gpu_restore_backing(gpu, res_id, offset + region.size, &handle) == 0 && handle >= 0) {
+        MmSource source = {
+            .host_file = handle,
+            .writable = 1,
+            .length = offset + region.size,
+            .object = kernel_object_tmpfs_key((UINT64_C(0xfffe) << 48) | res_id),
+        };
+        region.offset = offset;
+        if (memory->objects) error = kernel_object_get(memory->objects, &source.object, &region.object);
+        if (!error)
+            error = space->host->map(space, region.start.value, region.size,
+                                     mm_host_access(region.permissions), MM_SHARED, &source, offset);
+        if (!error)
+            error = mm_record_map_object(memory, region.start.value, region.size, region.permissions,
+                                         region.object, offset);
+    } else {
+        region.permissions = (region.permissions & ~GUEST_SHARED) | GUEST_ANONYMOUS;
+        region.object = (KernelObjectId){0, 0};
+        error = space->host->map(space, region.start.value, region.size, GUEST_READ | GUEST_WRITE, 0, NULL, 0);
+        if (!error) error = mm_record_map(memory, region.start.value, region.size, region.permissions);
+    }
+    if (error) return FAIL(restore, error, "cannot restore GPU backing mapping at 0x%llx", (unsigned long long)region.start.value);
+    if ((error = grow((void **)&state->regions, &state->region_capacity, state->region_count, sizeof(GuestRegion))))
+        return FAIL(restore, error, "out of memory");
+    state->regions[state->region_count++] = region;
+    return 0;
+}
+
 static int restore_region(KernelSnapshotRestore *restore, RestoreState *state, uint32_t version, SnapshotReader *in) {
     (void)version;
     GuestRegion region = {0};
@@ -2630,6 +2678,7 @@ static int restore_region(KernelSnapshotRestore *restore, RestoreState *state, u
     if (!stack && kind == REGION_RO_FILE_REBASED) return restore_ro_file_rebased_region(restore, state, in, region, 0);
     if (!stack && kind == REGION_RW_FILE_REBASED) return restore_ro_file_rebased_region(restore, state, in, region, 1);
     if (!stack && kind == REGION_DARWIN_BACKING) return restore_darwin_backing_region(restore, state, in, region);
+    if (!stack && kind == REGION_GPU_BACKING) return restore_gpu_backing_region(restore, state, in, region);
     if (!stack && kind == REGION_SYSV_SHM) return restore_sysv_region(restore, state, region);
     if (!stack && kind != REGION_MEMORY) return restore_object_region(restore, state, in, region, kind);
     // Filled read-write first (unless PROT_NONE guard reservation, which stays unbacked);

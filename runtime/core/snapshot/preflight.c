@@ -101,6 +101,7 @@ static int region(Member *m, SnapshotReader in) {
         snapshot_get_view(&in, 16);
         break;
     case REGION_DARWIN_BACKING: snapshot_get_view(&in, 16); break;
+    case REGION_GPU_BACKING: snapshot_get_view(&in, 12); break;
     case REGION_SYSV_SHM:
     case REGION_MEMORY: break;
     default: return 0;

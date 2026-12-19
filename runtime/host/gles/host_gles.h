@@ -116,5 +116,9 @@ typedef struct HostGles HostGles;
 HostGles *host_gles_new(const HostGlesApi *api, const HostGpu *fallback);
 void host_gles_free(HostGles *gles);
 const HostGpu *host_gles_gpu(HostGles *gles);
+// Self-serializes / restores persistent GLES 3.0 state (contexts + state-mutating journal) into a
+// caller-freed byte buffer so any host worker can wrap it as a `display.gpu` KernelSnapshotDevice.
+int host_gles_snapshot_save(HostGles *gles, uint8_t **out_buf, size_t *out_len);
+int host_gles_snapshot_restore(HostGles *gles, const uint8_t *buf, size_t len);
 
 #endif

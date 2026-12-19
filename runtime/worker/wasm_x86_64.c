@@ -4879,9 +4879,46 @@ static uint64_t wasm_snapshot_description_key(const GuestFdResource *file) {
     return (uint64_t)(uintptr_t)file->metadata;
 }
 
+static int wasm_gles_dev_save(void *ctx, SnapshotWriter *out) {
+    uint8_t *buf = NULL;
+    size_t len = 0;
+    int err = host_gles_snapshot_save((HostGles *)ctx, &buf, &len);
+    if (err) return err;
+    snapshot_put_u32(out, (uint32_t)len);
+    if (len) snapshot_put_bytes(out, buf, len);
+    free(buf);
+    return out->error;
+}
+
+static int wasm_gles_dev_restore(void *ctx, uint16_t format_version, const struct KernelFiles *files,
+                                 struct KernelSnapshotObject **shared_objects, SnapshotReader *in) {
+    (void)files; (void)shared_objects;
+    if (format_version != 1) return -LINUX_ENOTSUP;
+    uint32_t len = snapshot_get_u32(in);
+    if (in->error || len > (64u << 20)) return -LINUX_EINVAL;
+    uint8_t *buf = len ? malloc(len) : NULL;
+    if (len && !buf) return -LINUX_ENOMEM;
+    if (len) snapshot_get_bytes(in, buf, len);
+    int err = in->error ? in->error : host_gles_snapshot_restore((HostGles *)ctx, buf, len);
+    free(buf);
+    return err;
+}
+
+static KernelSnapshotDevice wasm_gles_snapshot_device(HostGles *gles) {
+    return (KernelSnapshotDevice){
+        .device_type = "display.gpu",
+        .instance_name = "gpu-0",
+        .format_version = 1,
+        .flags = 0,
+        .ctx = gles,
+        .save = wasm_gles_dev_save,
+        .restore = wasm_gles_dev_restore,
+    };
+}
+
 static int wasm_extra_save_cb(void *host, SnapshotWriter *out) {
     (void)host;
-    if (!worker.display && !worker.x11) return 0;
+    if (!worker.display && !worker.x11 && !worker.gles) return 0;
     KernelSnapshotDevices devs;
     kernel_snapshot_devices_init(&devs);
     int err = 0;
@@ -4892,6 +4929,10 @@ static int wasm_extra_save_cb(void *host, SnapshotWriter *out) {
     if (!err && worker.x11) {
         KernelSnapshotDevice x11_dev = x11_kernel_snapshot_device(worker.x11, "x11-0");
         err = kernel_snapshot_devices_add(&devs, &x11_dev);
+    }
+    if (!err && worker.gles) {
+        KernelSnapshotDevice gpu_dev = wasm_gles_snapshot_device(worker.gles);
+        err = kernel_snapshot_devices_add(&devs, &gpu_dev);
     }
     if (!err) err = kernel_snapshot_devices_save(&devs, out);
     kernel_snapshot_devices_destroy(&devs);
@@ -4950,7 +4991,7 @@ static int save_one_wasm_process_to(WasmProcess *self, SnapshotMemberRole role,
         .description_key = desc_key,
         .compress_blocks = 1,
         .stream_direct = (emit == wasm_stream_emit) ? 1 : 0,
-        .extra_save = (role != SNAPSHOT_SESSION_PEER && (worker.display || worker.x11)) ? wasm_extra_save_cb : NULL,
+        .extra_save = (role != SNAPSHOT_SESSION_PEER && (worker.display || worker.x11 || worker.gles)) ? wasm_extra_save_cb : NULL,
     };
     if (!save.stream_direct) {
         snapshot_heat_static_init(&static_heat, &save, &heat_policy);
@@ -5288,6 +5329,10 @@ static int wasm_after_all_cb(void *host, struct KernelSnapshotObject **shared_ob
     if (!err && worker.x11) {
         KernelSnapshotDevice x11_dev = x11_kernel_snapshot_device(worker.x11, "x11-0");
         err = kernel_snapshot_devices_add(&devs, &x11_dev);
+    }
+    if (!err && worker.gles) {
+        KernelSnapshotDevice gpu_dev = wasm_gles_snapshot_device(worker.gles);
+        err = kernel_snapshot_devices_add(&devs, &gpu_dev);
     }
     if (!err) {
         err = kernel_snapshot_device_inbox_restore_all(&h->dev_inbox, &devs, &h->leader->kernel_files,

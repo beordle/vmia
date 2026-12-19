@@ -706,6 +706,7 @@ onmessage = async ({data}) => {
     postMessage({type: 'ready', text: `Ready: an Alpine Linux shell, running in this tab${gpuBackend}${data.audio ? ', Audio: WebAudio' : ''}${networkOf(data)}`});
     postMessage({type: 'exit', status: await running});
   } catch (error) {
+    console.error('vmia worker error:', error?.stack || error);
     postMessage({type: 'error', text: `vmia: ${error.message}`, load: Boolean(data.load)});
   }
 };

@@ -364,11 +364,38 @@ static int gpu_file_describe(void *object, char *out, size_t capacity) {
 
 static int gpu_file_snapshot(void *object, SnapshotWriter *out) {
     GpuFile *file = object;
-    // Serialize as a retired DRM render-node descriptor (no host VRAM state); after restore on any
-    // target host, ioctls on this fd return -ENODEV (EGL_CONTEXT_LOST) until the guest reopens
-    // /dev/dri/renderD128 on the target host's GPU.
-    snapshot_put_u32(out, KERNEL_SNAPSHOT_FILE_GPU);
+    snapshot_put_u32(out, KERNEL_SNAPSHOT_KIND(KERNEL_SNAPSHOT_FILE_GPU, 1));
     snapshot_put_u32(out, file->flags);
+    // Version 1: include context, capset, and active GEM handles so restore can live-rebind
+    // /dev/dri/renderD128 to the target host's GPU alongside display.gpu state replay.
+    KernelGpu *gpu = gpu_file_online(file) ? file->gpu : NULL;
+    snapshot_put_u32(out, gpu ? file->context : 0);
+    snapshot_put_u32(out, gpu ? file->capset : 0);
+    uint32_t hcount = 0;
+    if (gpu) {
+        kernel_mutex_lock(&gpu->lock);
+        for (uint32_t h = 1; h <= file->handle_count; ++h)
+            if (file->handles[h - 1] && resource_of(gpu, file->handles[h - 1])) ++hcount;
+        snapshot_put_u32(out, hcount);
+        for (uint32_t h = 1; h <= file->handle_count; ++h) {
+            uint32_t rid = file->handles[h - 1];
+            Resource *res = rid ? resource_of(gpu, rid) : NULL;
+            if (!res) continue;
+            snapshot_put_u32(out, h);
+            snapshot_put_u32(out, rid);
+            snapshot_put_u64(out, res->size);
+            snapshot_put_u32(out, res->info.target);
+            snapshot_put_u32(out, res->info.format);
+            snapshot_put_u32(out, res->info.width);
+            snapshot_put_u32(out, res->info.height);
+            snapshot_put_u32(out, res->info.depth);
+            snapshot_put_u32(out, res->info.bind);
+            snapshot_put_u32(out, res->info.flags);
+        }
+        kernel_mutex_unlock(&gpu->lock);
+    } else {
+        snapshot_put_u32(out, 0);
+    }
     return out->error;
 }
 
@@ -389,24 +416,141 @@ int kernel_gpu_open(Instance *instance, unsigned flags, GuestFdResource *out) {
     return 0;
 }
 
+int kernel_gpu_restore_backing(KernelGpu *gpu, uint32_t res_id, uint64_t size, int64_t *handle_out) {
+    if (!kernel_gpu_online(gpu) || !res_id || res_id > HANDLES_MAX) return -LINUX_ENODEV;
+    kernel_mutex_lock(&gpu->lock);
+    Resource *res = resource_of(gpu, res_id);
+    if (res) {
+        if (handle_out) *handle_out = res->handle;
+        kernel_mutex_unlock(&gpu->lock);
+        return 0;
+    }
+    if (res_id > gpu->resource_count) {
+        Resource **grown = realloc(gpu->resources, (size_t)res_id * sizeof(*grown));
+        if (!grown) {
+            kernel_mutex_unlock(&gpu->lock);
+            return -LINUX_ENOMEM;
+        }
+        memset(grown + gpu->resource_count, 0, (size_t)(res_id - gpu->resource_count) * sizeof(*grown));
+        gpu->resources = grown;
+        gpu->resource_count = res_id;
+    }
+    uint64_t alloc_size = size ? ((size + PAGE - 1) & ~(uint64_t)(PAGE - 1)) : PAGE;
+    if (alloc_size > BLOB_SIZE_MAX) {
+        kernel_mutex_unlock(&gpu->lock);
+        return -LINUX_EINVAL;
+    }
+    int64_t h = -1;
+    if (host_memory_create(alloc_size, &h) < 0 || h < 0) {
+        kernel_mutex_unlock(&gpu->lock);
+        return -LINUX_ENOMEM;
+    }
+    unsigned char *view = host_memory_map(h, alloc_size);
+    if (!view) {
+        host_memory_close(h);
+        kernel_mutex_unlock(&gpu->lock);
+        return -LINUX_ENOMEM;
+    }
+    res = calloc(1, sizeof(*res));
+    if (!res) {
+        host_memory_unmap(view, alloc_size);
+        host_memory_close(h);
+        kernel_mutex_unlock(&gpu->lock);
+        return -LINUX_ENOMEM;
+    }
+    res->id = res_id;
+    res->refs = 1;
+    res->size = alloc_size;
+    res->handle = h;
+    res->view = view;
+    int err = gpu->host.resource_create(gpu->host.ctx, res_id, &res->info, view, alloc_size);
+    if (err) {
+        free(res);
+        host_memory_unmap(view, alloc_size);
+        host_memory_close(h);
+        kernel_mutex_unlock(&gpu->lock);
+        return err;
+    }
+    gpu->resources[res_id - 1] = res;
+    if (handle_out) *handle_out = h;
+    kernel_mutex_unlock(&gpu->lock);
+    return 0;
+}
+
 static int gpu_file_restore(KernelSnapshotRestore *restore, uint32_t version, SnapshotReader *in,
                             GuestFdResource *out) {
-    (void)restore;
-    (void)version;
     unsigned flags = snapshot_get_u32(in);
     if (in->error || (flags & ~(KOPEN_ACCMODE | KOPEN_NONBLOCK)) || (flags & KOPEN_ACCMODE) > KOPEN_RDWR)
         return -LINUX_EINVAL;
     GpuFile *file = calloc(1, sizeof(*file));
     if (!file) return -LINUX_ENOMEM;
-    // Retired descriptor: keeps its fd number, returns -ENODEV on ioctl/mmap until closed.
-    file->gpu = NULL;
-    file->generation = 0;
     file->flags = flags;
+    if (version >= 1 && in->position < in->size) {
+        uint32_t ctx_id = snapshot_get_u32(in);
+        uint32_t capset = snapshot_get_u32(in);
+        uint32_t hcount = snapshot_get_u32(in);
+        if (in->error || hcount > HANDLES_MAX) {
+            free(file);
+            return -LINUX_EINVAL;
+        }
+        KernelGpu *gpu = (restore && restore->process && restore->process->instance &&
+                          kernel_gpu_online(restore->process->instance->gpu))
+                             ? restore->process->instance->gpu : NULL;
+        if (gpu) {
+            file->gpu = gpu;
+            file->generation = gpu->generation;
+            file->context = ctx_id;
+            file->capset = capset;
+            kernel_mutex_lock(&gpu->lock);
+            if (ctx_id >= gpu->next_context) gpu->next_context = ctx_id + 1;
+            if (ctx_id && gpu->host.context_create)
+                (void)gpu->host.context_create(gpu->host.ctx, ctx_id, capset, "restore");
+            kernel_mutex_unlock(&gpu->lock);
+        }
+        for (uint32_t i = 0; i < hcount; ++i) {
+            uint32_t h = snapshot_get_u32(in);
+            uint32_t rid = snapshot_get_u32(in);
+            uint64_t rsize = snapshot_get_u64(in);
+            HostGpuResource info = {0};
+            info.target = snapshot_get_u32(in);
+            info.format = snapshot_get_u32(in);
+            info.width = snapshot_get_u32(in);
+            info.height = snapshot_get_u32(in);
+            info.depth = snapshot_get_u32(in);
+            info.bind = snapshot_get_u32(in);
+            info.flags = snapshot_get_u32(in);
+            if (in->error) {
+                free(file->handles);
+                free(file);
+                return in->error;
+            }
+            if (!gpu || !h || h > HANDLES_MAX || !rid || rid > HANDLES_MAX) continue;
+            if (kernel_gpu_restore_backing(gpu, rid, rsize, NULL) == 0) {
+                kernel_mutex_lock(&gpu->lock);
+                Resource *res = resource_of(gpu, rid);
+                if (res) {
+                    res->info = info;
+                    if (ctx_id && gpu->host.context_attach)
+                        gpu->host.context_attach(gpu->host.ctx, ctx_id, rid);
+                }
+                kernel_mutex_unlock(&gpu->lock);
+                if (h > file->handle_count) {
+                    uint32_t *grown = realloc(file->handles, (size_t)h * sizeof(*grown));
+                    if (grown) {
+                        memset(grown + file->handle_count, 0, (size_t)(h - file->handle_count) * sizeof(*grown));
+                        file->handles = grown;
+                        file->handle_count = h;
+                    }
+                }
+                if (h <= file->handle_count) file->handles[h - 1] = rid;
+            }
+        }
+    }
     *out = (GuestFdResource){.metadata = file, .kind = GUEST_FILE_KERNEL, .ops = &gpu_file_ops};
     return 0;
 }
 
-const KernelSnapshotFileKind kernel_gpu_snapshot_kind = {KERNEL_SNAPSHOT_FILE_GPU, 0, gpu_file_restore, NULL};
+const KernelSnapshotFileKind kernel_gpu_snapshot_kind = {KERNEL_SNAPSHOT_FILE_GPU, 1, gpu_file_restore, NULL};
 
 // ---- Exported buffers (dma-bufs) ----------------------------------------------------------------
 

@@ -4110,6 +4110,7 @@ int x11_server_snapshot_save(const X11Server *srv, SnapshotWriter *out, const X1
         snapshot_put_u32(out, w->z_order);
         snapshot_put_u16(out, (uint16_t)w->first_child);
         snapshot_put_u16(out, (uint16_t)w->next_sibling);
+        snapshot_put_u32(out, w->gpu_res);
         snapshot_put_u32(out, (uint32_t)w->prop_count);
         for (size_t k = 0; k < w->prop_count; ++k) {
             snapshot_put_u32(out, w->props[k].atom);
@@ -4395,6 +4396,7 @@ int x11_server_snapshot_restore(X11Server *srv, SnapshotReader *in, const X11Sna
         w->z_order = snapshot_get_u32(in);
         w->first_child = (int16_t)snapshot_get_u16(in);
         w->next_sibling = (int16_t)snapshot_get_u16(in);
+        w->gpu_res = snapshot_get_u32(in);
         uint32_t nprops = snapshot_get_u32(in);
         if (in->error || nprops > X11_MAX_PROPS) return -1;
         w->prop_count = nprops;
