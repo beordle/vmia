@@ -243,8 +243,11 @@ abi/darwin/sandbox.c
 # core/ headers that the tests include need a host_sync_host.h (core/host_sync.h).
 include host/posix
 core/util/sha256.c
-# The region readers core/guest.h declares, which the shadow engines call.
+# The region readers core/guest.h declares, which the shadow engines call, and the object counts
+# (guest_object_refs) the write watch reads, with the counters they keep.
 core/mm/region_read.c
+core/mm/region_refs.c
+core/instance/record_mm.c
 
 # The external kernel controls process and memory policy. Link just the sparse window and engine.
 [external-aarch64]
