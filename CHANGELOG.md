@@ -82,6 +82,13 @@ The first public development line. Everything below is new to users of this repo
   mount's own, kept after a lazy unmount, also in `/proc/PID/fdinfo`'s `mnt_id:`); terminals answer
   `TCGETS2` and `TCSETS2`/`TCSETSW2`/`TCSETSF2`, and keep the speeds `BOTHER` sets. `/proc/PID/status`
   shows `VmLck`.
+- `/proc/PID/maps`, `environ`, `auxv`, `cwd` and `root` of another process (as ptrace's read check
+  allows), `/proc/cmdline`, `/proc/devices`, `/proc/sys/kernel/random/uuid`, `cap_last_cap`,
+  `overflowuid`/`overflowgid` and other read-only sysctls, and `/proc/sys/user/max_user_namespaces`,
+  which `unshare(CLONE_NEWUSER)` and `clone` obey per namespace as Linux does (`ENOSPC`).
+- `msync`, `mincore`, `mlock` and `madvise` treat a `PROT_NONE` mapping as mapped; `execve` takes an
+  ELF executable whose header has no size or version, or whose program headers lie outside its
+  loaded segments, as Linux does.
 
 ### Changed
 

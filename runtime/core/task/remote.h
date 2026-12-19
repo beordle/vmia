@@ -30,6 +30,7 @@ enum {
                                // (kernel_signal_trap): PTRACE_INTERRUPT
     KERNEL_REMOTE_FD_LINK,     // describe fd `address` of target process into output (NUL-terminated)
     KERNEL_REMOTE_FD_LIST,     // list open int32_t fd numbers of target process into output
+    KERNEL_REMOTE_PROC_FILE,   // private /proc file (KernelProcPrivate, the input) from byte `address`
     KERNEL_REMOTE_THREAD_OPS = 16,
 };
 
@@ -52,9 +53,16 @@ int64_t kernel_remote_write(struct KernelTask *task, int32_t pid, uint32_t space
                             const void *buffer, size_t size, int force);
 int64_t kernel_remote_fd_link(struct KernelTask *task, int32_t pid, int fd, char *out, size_t capacity);
 int64_t kernel_remote_fd_list(struct KernelTask *task, int32_t pid, int32_t *fds, size_t max_fds);
+// Up to `capacity` (at most KERNEL_TRANSFER_BLOCK) bytes of process `pid`'s private /proc file `what`
+// (core/fs/kernfs.h, KernelProcPrivate), from byte `offset`: the bytes, 0 past its end, or a
+// negative errno. Its relay renders the file anew for each piece.
+int64_t kernel_remote_proc_file(struct KernelTask *task, int32_t pid, unsigned what, uint64_t offset, void *out,
+                                size_t capacity);
 
-// The relay of `process`'s host process (`relay`, its stand-in task, holding the SIGNAL class's
-// locks, or the host's lock): answers the memory requests made of it.
+// The relay of `process`'s host process (`relay`, its stand-in task, holding the locks of
+// KSYS_LOCK_MM_READ, KSYS_LOCK_PATH and KSYS_LOCK_SIGNAL, taken in that order, or the host's lock):
+// answers the requests made of it. The address space, the file state and the list of vfork
+// children are as they are for the whole of it.
 void kernel_remote_serve(struct KernelProcess *process, struct KernelTask *relay);
 
 // process_vm_readv and process_vm_writev (`write`).

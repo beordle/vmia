@@ -480,6 +480,30 @@ typedef struct KernelExecImage {
 
 没有做的：真的按亲和性或优先级调度（M:N 调度器 `core/sched/` 也不看它们）；`SCHED_DEADLINE` 的带宽接纳；超过 64 个 CPU 的掩码；cgroup 的 cpuset 限制。musl 的 `sched_getparam`/`sched_getscheduler` 在库里直接返回 `ENOSYS`，gVisor 的这几个用例在原生上就失败，不算。
 
+### 别的进程的 /proc 私有文件
+
+`/proc/PID/maps`、`environ`、`auxv` 和 `cwd`、`root` 两个链接说的是目标进程自己的内存和文件表，它们在目标的 worker 里，不在实例共享的进程表里。原先只有进程读自己的才有内容。现在一处渲染（`core/fs/procfs.c` 的 `private_file`，导出为 `kernel_procfs_private`，`core/fs/kernfs.h`），两条路到它：
+
+- **自己的**：直接用本进程的 `GuestMemory` 和 `KernelFiles`。
+- **别的进程的**：先按 Linux 的 `PTRACE_MODE_READ_FSCREDS` 检查（与 `fd` 目录同一个 `may_see_descriptors`），僵尸是 `ENOENT`；然后经远程请求 `KERNEL_REMOTE_PROC_FILE`（`core/task/remote.h`）让目标进程的中继线程在目标那边渲染，按传输块（`KERNEL_TRANSFER_BLOCK`）一段段取回。目标已不在（`ESRCH`）算 `ENOENT`。
+- **锁**：中继线程答这个请求时持 `MM_READ`、`PATH`、`SIGNAL`（`kernel_signal_relay`，按 `kernel_lock.h` 的顺序取），所以渲染时目标的地址空间和文件表不会被同时改。只在进程表说有人在等远程答复时才取这些锁，平时的信号中继只取 `SIGNAL`。
+- **程序的布局**：`environ` 和 `auxv` 要知道初始栈上环境变量字符串的范围和辅助向量。`guest_initial_stack` 把它们记进 `GuestMemory.program`（`GuestProgramLayout`，最多 64 个辅助向量字），fork 拷贝，`execve` 重置后重记。`environ` 读的是那段内存的当前内容，和 Linux 一样；读不出的部分截止。
+- `root` 显示命名空间里的根路径（`kernel_files_root_name`，没有 chroot 时是 `/`）；打开 `/proc/PID/root` 本身是 `ELOOP`（还没有按它进入那个根）。
+
+### /proc/sys 的若干只读值和用户命名空间上限
+
+- `kernel/cap_last_cap`（`KERNEL_CAP_LAST`）、`kernel/overflowuid`/`overflowgid`（`KERNEL_OVERFLOW_ID`）、`kernel/randomize_va_space`（0：布局是确定的，快照要它如此）、`vm/max_map_count`（65530，**不强制**）、`vm/mmap_min_addr`、`vm/overcommit_memory`、`kernel/random/uuid`（每次读一个新的 v4 UUID），以及 `/proc/cmdline` 和 `/proc/devices`（列出实例里真有的字符设备主号）。数值用 `_Static_assert` 绑在 core 的常量上，不会各说各的。
+- **`user/max_user_namespaces`**：Linux 的 `ucounts` 上限按用户命名空间分层。每个用户命名空间（`core/instance/user_namespace.h`）存自己的 `max_user_namespaces`（新建的是 `INT32_MAX`），初始命名空间的上限在表头（默认 `KERNEL_USERNS_MAX`）。`kernel_userns_create` 沿父链向上，每一层数一遍该层之下、同一 uid 创建的活着的命名空间（`kernel_userns_charged`），任何一层到上限就是 `ENOSPC`，和 Linux 的 `inc_ucount` 一致。不存计数而是现数，所以失败、退出和快照恢复都不需要退还。写这个文件要在打开者的命名空间里有 `CAP_SYS_RESOURCE`。全在进程表的锁下。
+- **初始命名空间的链接**：`/proc/PID/ns/` 下的 `net`、`uts`、`ipc`、`cgroup`、`time`、`time_for_children` 指向初始命名空间（固定 inode，`KERNEL_INITNS_HANDLE`），`NS_GET_NSTYPE` 答对应的类型。实例还没有这些命名空间的 `unshare`。
+- **快照**：进程表第 11 版在第 10 版之后追加上限（u8 是否设过、u32 初始上限，然后每个用户命名空间一个 u32）；都是默认值时仍写旧版本。
+
+### msync 和 ELF 头
+
+- `msync`、`mincore`、`mlock`、`madvise` 判断"范围里有没有未映射的部分"只问 VMA（`mm.c` 的 `mapped`，Linux 的 `find_vma`），不再问宿主页，所以 `PROT_NONE` 的映射算映射了（gVisor `msync_test` 全部 110 例）。
+- ELF 头的检查和 Linux 的 `load_elf_binary` 一样只看魔数、`ELFCLASS64`、小端、机器和类型（`elf_header_is_ours`）；`e_ehsize`、`e_version` 不看（gVisor 的 `exec_binary_test` 写的 `e_ehsize` 是 0）。入口不必在可执行段里，程序头不必在某个 `PT_LOAD` 里（此时 `AT_PHDR` 是装载偏移）。
+
+没有做的：`exec_binary_test` 余下的装载器边角（只有匿名段的 bss 权限、乱序段、解释器错误码 `ELIBBAD`、`MaxRecursion` 的 `ELOOP`）；`/proc/sys/fs/suid_dumpable`；`/proc/PID/task/TID/comm` 的写入；进程的 RSS 统计；快照不带 `GuestMemory.program`，恢复后读 `environ`、`auxv` 是空的（`auxv` 是缺省的 PAGESZ/CLKTCK）。
+
 ## 本阶段完成后的状态
 
 - `GuestOperation`、`GuestHost`、`core/linux.c` 的两个 `switch` 都不存在了。描述表是 syscall 的唯一登记处。

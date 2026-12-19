@@ -349,12 +349,9 @@ static void check_procfs_processes(KernelBuiltinMounts *vfs, GuestFdTable *table
     CHECK(!strcmp(buffer, "sleep\n"));
     CHECK_EQ(try_readlink("/proc/43/exe", buffer, sizeof(buffer)), 12);
     CHECK(!memcmp(buffer, "/bin/busybox", 12));
-    // What lives in the other process's memory: EACCES, as for a process that is not dumpable.
-    read_path(table, "/proc/43/environ", buffer, sizeof(buffer), &error);
-    CHECK_EQ(error, -LINUX_EACCES);
-    read_path(table, "/proc/43/maps", buffer, sizeof(buffer), &error);
-    CHECK_EQ(error, -LINUX_EACCES);
-    CHECK_EQ(try_readlink("/proc/43/cwd", buffer, sizeof(buffer)), -LINUX_EACCES);
+    // What lives in the other process's memory and file table that process renders itself, asked
+    // through its relay (kernel_remote_proc_file): there is none here (gVisor's proc_test covers
+    // it, check U). Before asking, ptrace's READ_FSCREDS check, below for another user.
     // Its descriptors are shown to a process ptrace lets look (READ_FSCREDS), by asking it; not to
     // another user's process without CAP_SYS_PTRACE (check L's proc-other-fd lists a live one's).
     KernelCredentials other_user = kernel_cred_make(4000, 4000);
@@ -364,6 +361,11 @@ static void check_procfs_processes(KernelBuiltinMounts *vfs, GuestFdTable *table
     kernel_current = &stranger;
     CHECK_EQ(try_open("/proc/43/fd", 1, KOPEN_RDONLY, 0), -LINUX_EACCES);
     CHECK_EQ(try_readlink("/proc/43/fd/0", buffer, sizeof(buffer)), -LINUX_EACCES);
+    read_path(table, "/proc/43/environ", buffer, sizeof(buffer), &error);
+    CHECK_EQ(error, -LINUX_EACCES);
+    read_path(table, "/proc/43/maps", buffer, sizeof(buffer), &error);
+    CHECK_EQ(error, -LINUX_EACCES);
+    CHECK_EQ(try_readlink("/proc/43/cwd", buffer, sizeof(buffer)), -LINUX_EACCES);
     kernel_current = caller;
     KernelStat status = {0}; // read below even when the call failed
     CHECK_EQ(try_stat("/proc/43/cwd", 1, &status), 0); // the link is there to see

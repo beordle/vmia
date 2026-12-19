@@ -142,6 +142,9 @@ static inline uint32_t kernel_files_umask(const KernelFiles *files) {
 // returns that length, -LINUX_ENOENT, -LINUX_ERANGE, or KERNEL_RESTART_EXCLUSIVE (the root of a
 // chroot asked of a file system the call may not use: kernel_files_may_use below).
 int kernel_files_cwd_name(const KernelFiles *files, char *out, size_t size);
+// The process's root directory (chroot's, or the mount namespace's "/") as the mount namespace
+// sees it, with its NUL in `out`: the length with the NUL, or a negative errno.
+int kernel_files_root_name(const KernelFiles *files, char *out, size_t size);
 int kernel_files_set_root(KernelFiles *files, const KernelMount *mount, KernelOpened *opened);
 
 int kernel_files_init(KernelFiles *files, GuestFdTable *table, GuestMachine machine,

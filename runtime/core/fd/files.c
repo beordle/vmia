@@ -1416,6 +1416,19 @@ int kernel_files_cwd_name(const KernelFiles *files, char *out, size_t size) {
     return length < 0 || (size_t)length >= size ? -LINUX_ERANGE : length + 1;
 }
 
+int kernel_files_root_name(const KernelFiles *files, char *out, size_t size) {
+    const KernelFsContext *context = files->fs;
+    if (context->root_unavailable) return -LINUX_ENOENT;
+    char root[KERNEL_PATH_MAX] = "/";
+    if (context->root.mount) {
+        int error = may_use(context->root.mount->ops);
+        if (!error) error = absolute_path(context->root.mount, context->root.node, root, sizeof(root));
+        if (error) return error;
+    }
+    int length = snprintf(out, size, "%s", root);
+    return length < 0 || (size_t)length >= size ? -LINUX_ERANGE : length + 1;
+}
+
 static void drop_root(KernelFsContext *files) {
     if (files->root.node_owned) release_node(files->root.mount, files->root.node);
     if (files->root_file) guest_file_release(files->root_file);

@@ -48,7 +48,9 @@
 // policy, real-time priority, SCHED_RESET_ON_FORK, nice) and personality, written only by a table
 // where some thread's differs from the default, so that a worker of version 9 still restores the
 // others.
-enum { SNAPSHOT_PROCESS_TABLE_VERSION = 10 };
+// Version 11 appends each user namespace's max_user_namespaces, the initial one's first, written
+// only by a table where one was written.
+enum { SNAPSHOT_PROCESS_TABLE_VERSION = 11 };
 
 // Tables that have never held a user namespace can still be read by a version 1 worker.
 uint32_t kernel_snapshot_process_table_version(const KernelPidTable *table);

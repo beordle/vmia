@@ -67,6 +67,17 @@ struct KernelObjects;
 struct ExecHooks;
 struct SnapshotLazy;
 
+// What Linux's mm_struct keeps of the program its loader started, for /proc/PID: where its
+// argument and environment strings lie on its stack (arg_start .. arg_end, env_start .. env_end,
+// what /proc/PID/environ reads), and the auxiliary vector it was given, AT_NULL included (saved_auxv,
+// what /proc/PID/auxv reads). A fork child has its parent's; a new program its own; none before.
+enum { GUEST_SAVED_AUXV_WORDS = 64 };
+typedef struct {
+    uint64_t arg_start, arg_end, env_start, env_end;
+    uint32_t auxv_words;
+    uint64_t auxv[GUEST_SAVED_AUXV_WORDS];
+} GuestProgramLayout;
+
 typedef struct GuestMemory {
     // The instance's objects (core/instance/object.h), which the shared mappings of this memory hold; NULL
     // where the instance keeps none: its mappings then name no object.
@@ -76,6 +87,7 @@ typedef struct GuestMemory {
     GuestRegion stack;
     GuestAddress start_stack; // the stack pointer published at exec, for /proc/PID/stat
     uint64_t start_stack_size; // usable size established by the loader
+    GuestProgramLayout program; // set with start_stack
     size_t page_size;
     // Fixed-address ELF pages share one reserved host span at a different address.
     // Other mappings use the same address on both sides.

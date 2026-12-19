@@ -143,6 +143,19 @@ typedef struct KernelProcFs {
     size_t cmdline_len;
 } KernelProcFs;
 
+// The files of /proc/PID that come from the process's own address space and file state, which
+// Linux reads through its mm and fs_struct: maps, environ, auxv, and the targets of the cwd and root
+// links (as the mount namespace sees them, with their NUL). The process itself renders its own;
+// another's its relay renders (KERNEL_REMOTE_PROC_FILE, core/task/remote.h), with the address
+// space and the file state held as they are (KSYS_LOCK_MM_READ and KSYS_LOCK_PATH).
+typedef enum {
+    KERNEL_PROC_PRIVATE_MAPS = 1, KERNEL_PROC_PRIVATE_ENVIRON, KERNEL_PROC_PRIVATE_AUXV,
+    KERNEL_PROC_PRIVATE_CWD, KERNEL_PROC_PRIVATE_ROOT,
+} KernelProcPrivate;
+// 0 with *data (malloc'd) and *length, or a negative errno.
+int kernel_procfs_private(const GuestMemory *memory, const struct KernelFiles *files, KernelProcPrivate what,
+                          char **data, size_t *length);
+
 extern const KernelFsOps kernel_procfs_ops;
 extern const struct KernelSnapshotFileKind kernel_proc_fdinfo_snapshot_kind;
 
