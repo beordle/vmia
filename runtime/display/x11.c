@@ -518,6 +518,19 @@ static void composite_children_rect(X11Server *srv, X11Window *host, uint32_t *d
     }
 }
 
+static int has_visible_sw_child(const X11Server *srv, const X11Window *parent, int depth) {
+    if (!parent || parent->first_child < 0 || depth >= 16) return 0;
+    int guard = 0;
+    for (int16_t ci = parent->first_child; ci >= 0 && ci < X11_MAX_WINDOWS && guard++ < X11_MAX_WINDOWS;
+         ci = srv->windows[ci].next_sibling) {
+        const X11Window *c = &srv->windows[ci];
+        if (!c->used || !c->mapped || c->cls == 2 || c->gpu_res) continue;
+        if (c->pixels && c->pixels_w == c->w && c->pixels_h == c->h) return 1;
+        if (c->first_child >= 0 && has_visible_sw_child(srv, c, depth + 1)) return 1;
+    }
+    return 0;
+}
+
 static uint32_t *ensure_comp_pixels(X11Window *host) {
     if (!host || host->w <= 0 || host->h <= 0) return NULL;
     if (host->comp_pixels && host->comp_w == host->w && host->comp_h == host->h) return host->comp_pixels;
@@ -585,7 +598,7 @@ static int flush_dirty_windows(X11Server *srv) {
         if (srv->any_dirty > 0) srv->any_dirty--;
         w->last_present_ms = now ? now : 1u;
         uint32_t *src_buf = w->pixels;
-        if (w->first_child >= 0 && dw > 0 && dh > 0) {
+        if (w->first_child >= 0 && dw > 0 && dh > 0 && has_visible_sw_child(srv, w, 0)) {
             int comp_fresh = (!w->comp_pixels || w->comp_w != w->w || w->comp_h != w->h);
             uint32_t *comp = ensure_comp_pixels(w);
             if (comp) {

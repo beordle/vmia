@@ -1045,8 +1045,8 @@ export class Vmia {
           table,
           stackPointer,
           asyncGlobal,
-          syscallFn: (nr, a0, a1, a2, a3, a4, a5) =>
-            this.#nativeWasmSyscall(proc, nr, a0, a1, a2, a3, a4, a5),
+          syscallFn: (nr, a0, a1, a2, a3, a4, a5, noblock = false) =>
+            this.#nativeWasmSyscall(proc, nr, a0, a1, a2, a3, a4, a5, noblock),
           readFileFn: pathStr => {
             const e = this.#nativeWasm.get(proc);
             return e ? this.#nativeWasmReadVfsFile(proc, e, pathStr) : null;
@@ -1097,8 +1097,8 @@ export class Vmia {
           table,
           stackPointer,
           asyncGlobal,
-          syscallFn: (nr, a0, a1, a2, a3, a4, a5) =>
-            this.#nativeWasmSyscall(proc, nr, a0, a1, a2, a3, a4, a5),
+          syscallFn: (nr, a0, a1, a2, a3, a4, a5, noblock = false) =>
+            this.#nativeWasmSyscall(proc, nr, a0, a1, a2, a3, a4, a5, noblock),
           readFileFn: pathStr => {
             const e = this.#nativeWasm.get(proc);
             return e ? this.#nativeWasmReadVfsFile(proc, e, pathStr) : null;
@@ -2396,8 +2396,8 @@ export class Vmia {
           const cloned = entry.dylink.cloneForFork({
             parentMemBytes: parentBytes.byteLength,
             childAsyncGlobal,
-            childSyscallFn: (nr, a0, a1, a2, a3, a4, a5) =>
-              this.#nativeWasmSyscall(childProc, nr, a0, a1, a2, a3, a4, a5),
+            childSyscallFn: (nr, a0, a1, a2, a3, a4, a5, noblock = false) =>
+              this.#nativeWasmSyscall(childProc, nr, a0, a1, a2, a3, a4, a5, noblock),
             childReadFileFn: pathStr => {
               const e = this.#nativeWasm.get(childProc);
               return e ? this.#nativeWasmReadVfsFile(childProc, e, pathStr) : null;

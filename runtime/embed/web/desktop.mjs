@@ -76,10 +76,14 @@ export class Desktop {
     frame.alpha = alpha;
     if (same && damage) {
       const {x: dx, y: dy, width: dw, height: dh} = damage;
-      const drow = dw * 4;
-      for (let y = dy; y < dy + dh; ++y) {
-        const srcOff = y * stride + dx * 4;
-        frame.pixels.set(pixels.subarray(srcOff, srcOff + drow), y * row + dx * 4);
+      if (dx === 0 && dw === width && stride === row) {
+        frame.pixels.set(pixels.subarray(dy * stride, (dy + dh) * stride), dy * row);
+      } else {
+        const drow = dw * 4;
+        for (let y = dy; y < dy + dh; ++y) {
+          const srcOff = y * stride + dx * 4;
+          frame.pixels.set(pixels.subarray(srcOff, srcOff + drow), y * row + dx * 4);
+        }
       }
     } else if (stride === row) {
       frame.pixels.set(pixels.subarray(0, row * height));
