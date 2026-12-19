@@ -88,8 +88,12 @@ void guest_vdso_clock_setup(const GuestVdsoCounter *counter);
 // is kept; another, or none, leaves the keeper without a page. A page that is on (a fork child's
 // copy of its parent's) gives the keeper the parameters to continue from.
 void guest_vdso_clock_attach(const MmSpace *space, KernelRwLock *lock, GuestAddress base, uint32_t version);
-// At a guest system call, before it takes any lock: refreshes the page when due.
+// At a guest system call, before it takes any lock: refreshes the page when due, or when the
+// instance's wall clock was set since (KernelClockWall.generation, core/task/clock.h).
 void guest_vdso_clock_tick(void);
+// The instance's wall clock was set by this process: the page shows it before the call returns,
+// unless the address space is busy (then at the next system call, as every other process's).
+void guest_vdso_clock_changed(void);
 // In the child of a host fork, on the thread that forked: a refresh another thread of the parent
 // was in the middle of is no longer.
 void guest_vdso_clock_forked(void);

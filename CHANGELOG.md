@@ -16,6 +16,11 @@ The first public development line. Everything below is new to users of this repo
 
 ### Added
 
+- The instance's own system clock: a guest with `CAP_SYS_TIME` sets the wall clock
+  (`clock_settime`, `settimeofday`) and the time zone for every process of its instance, never the
+  host's; an RTC (`/dev/rtc0`, `/sys/class/rtc/rtc0`) with `RTC_RD_TIME` and `RTC_SET_TIME`; the
+  alarm clocks (`CLOCK_REALTIME_ALARM`, `CLOCK_BOOTTIME_ALARM`) read, sleep and take POSIX timers.
+  Snapshots keep what the guest set.
 - `/dev/kmsg` in every instance: the instance's own kernel log ring, written and read with
   Linux's record format, sequence numbers, `EPIPE` for a reader overtaken and `poll` (Android's
   `init` and `logd` log there).

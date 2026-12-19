@@ -18,13 +18,15 @@
 #include "core/tty/pty.h"
 #include "fuse/dev.h"
 #include "kmsg.h"
+#include "rtc.h"
+#include "core/task/sys_cred.h"
 #include "vmia_ctl.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-typedef enum { DEVICE_NULL, DEVICE_ZERO, DEVICE_FULL, DEVICE_RANDOM, DEVICE_CONSOLE, DEVICE_KMSG } DeviceKind;
+typedef enum { DEVICE_NULL, DEVICE_ZERO, DEVICE_FULL, DEVICE_RANDOM, DEVICE_CONSOLE, DEVICE_KMSG, DEVICE_RTC } DeviceKind;
 
 static const struct {
     const char *name;
@@ -35,6 +37,7 @@ static const struct {
     {"null", DEVICE_NULL, 1, 3, 100}, {"zero", DEVICE_ZERO, 1, 5, 101}, {"full", DEVICE_FULL, 1, 7, 102},
     {"urandom", DEVICE_RANDOM, 1, 9, 103}, {"random", DEVICE_RANDOM, 1, 8, 104},
     {"console", DEVICE_CONSOLE, 5, 1, 109}, {"kmsg", DEVICE_KMSG, 1, 11, 112}, // the kernel's log (kmsg.h)
+    {"rtc0", DEVICE_RTC, KERNEL_RTC_MAJOR, KERNEL_RTC_MINOR, 113},              // the instance's RTC (rtc.h)
 };
 enum { DEVICE_COUNT = sizeof(devices) / sizeof(devices[0]) };
 
@@ -254,6 +257,7 @@ static int64_t device_read(void *object, void *buffer, size_t length, unsigned o
         kmsg_set_position(device, position);
         return result;
     }
+    case DEVICE_RTC: return -LINUX_EINVAL; // a read waits for an interrupt, which the RTC has none of (rtc.h)
     case DEVICE_ZERO:
     case DEVICE_FULL:
         memset(buffer, 0, length);
@@ -274,6 +278,7 @@ static int64_t device_write(void *object, const void *buffer, size_t length, uns
     if ((flags & KOPEN_PATH) || (flags & KOPEN_ACCMODE) == KOPEN_RDONLY) return -LINUX_EBADF;
     if (devices[device->index].kind == DEVICE_CONSOLE) return device->fs->write_console(buffer, length);
     if (is_kmsg(device)) return device->instance ? kernel_kmsg_write(device->instance, buffer, length) : -LINUX_ENODEV;
+    if (devices[device->index].kind == DEVICE_RTC) return -LINUX_EINVAL; // rtc-dev has no write
     return devices[device->index].kind == DEVICE_FULL ? -LINUX_ENOSPC : (int64_t)length;
 }
 
@@ -307,6 +312,13 @@ static unsigned device_atomic_position(void *object) {
     return is_kmsg(object) ? KERNEL_POSITION_ATOMIC : 0;
 }
 
+// /dev/rtc0's ioctls (rtc.h); the other devices have none.
+static int64_t device_ioctl(void *object, const GuestMemory *memory, uint32_t request, uint64_t argument) {
+    Device *device = object;
+    if (devices[device->index].kind != DEVICE_RTC) return -LINUX_ENOTTY;
+    return kernel_rtc_ioctl(kernel_cred_current(), memory, request, argument);
+}
+
 static int device_get_flags(void *object) { return (int)device_flags(object); }
 
 // F_SETFL's flags a device keeps, as Linux keeps them for a file without direct I/O or O_NOATIME's
@@ -319,7 +331,8 @@ static int device_set_flags(void *object, unsigned flags) {
 static void device_stat_of(int index, KernelStat *out) {
     memset(out, 0, sizeof(*out));
     out->ino = devices[index].ino;
-    out->mode = devices[index].kind == DEVICE_CONSOLE ? 0020600u : devices[index].kind == DEVICE_KMSG ? 0020644u : 0020666u;
+    DeviceKind kind = devices[index].kind;
+    out->mode = kind == DEVICE_CONSOLE ? 0020600u : kind == DEVICE_KMSG || kind == DEVICE_RTC ? 0020644u : 0020666u;
     out->nlink = 1;
     out->rdev_major = devices[index].major;
     out->rdev_minor = devices[index].minor;
@@ -368,6 +381,7 @@ static const KernelFileOps device_ops = {
     .read = device_read,
     .write = device_write,
     .lseek = device_lseek,
+    .ioctl_guest = device_ioctl,
     .atomic_position = device_atomic_position,
     .poll_mask = device_poll_mask,
     .wait_queue = device_wait_queue,
@@ -403,6 +417,7 @@ static int devfs_open(void *instance, KernelFsNode dir, const char *relative, ui
             {"hwbinder", KERNEL_BINDER_FIRST_INO + 1, KERNEL_DT_CHR},
             {"vndbinder", KERNEL_BINDER_FIRST_INO + 2, KERNEL_DT_CHR},
             {"vmia", KERNEL_VMIA_CTL_INO, KERNEL_DT_CHR}, {"kmsg", 112, KERNEL_DT_CHR},
+            {"rtc0", 113, KERNEL_DT_CHR},
         };
         size_t count = sizeof(fixed) / sizeof(fixed[0]);
         int pts = fs->pseudo_terminals ? 2 : 0;

@@ -270,6 +270,8 @@
     BOTH(clock_gettime, 228, 113, MMR, 0)                                          \
     BOTH(clock_getres, 229, 114, MMR, 0)                                           \
     BOTH(clock_nanosleep, 230, 115, MMR, BLOCK)                                    \
+    BOTH(clock_settime, 227, 112, MMR, 0)                                          \
+    BOTH(settimeofday, 164, 170, MMR, 0)                                           \
     BOTH(futex, 202, 98, NONE, BLOCK) /* see above */                              \
     /* Signals */                                                                  \
     BOTH(rt_sigaction, 13, 134, SIGNAL, 0)                                         \

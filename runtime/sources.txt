@@ -141,6 +141,7 @@ core/fs/proc_mem.c
 core/fs/proc_userns.c
 core/fs/devfs.c
 core/fs/kmsg.c
+core/fs/rtc.c
 core/fs/binder.c
 core/fs/camera.c
 core/audio/dsp.c

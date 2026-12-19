@@ -171,6 +171,7 @@ fi
 "$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror "$here/../android/clone_thread_files.c" -o "$out/android-clone-thread-files"
 "$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror "$here/../android/stack_teardown.c" -o "$out/android-stack-teardown"
 "$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror "$here/../android/thread_priority.c" -o "$out/android-thread-priority"
+"$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror "$here/clock_set.c" -o "$out/clock_set"
 "$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror "$here/../android/clone_process_shared.c" -o "$out/android-clone-process-shared"
 "$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror -pthread "$here/../android/futex_private_process.c" -o "$out/android-futex-private-process"
 "$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror "$here/../android/vfork_shared_files_exec.c" -o "$out/android-vfork-shared-files-exec"
@@ -465,6 +466,11 @@ expect_line shadow-android-stack-teardown stdout PASSED
 # As the guest's root, which gives itself RLIMIT_NICE and then gives root up.
 expect shadow-android-thread-priority 0 timeout 30 $run --user 0 --root / "$out/android-thread-priority"
 expect_line shadow-android-thread-priority stdout PASSED
+# The system clock, the time zone, the RTC and the alarm clocks, as the instance's root. Not run on
+# the host: it would set the host's clock (the instance's is its own, core/task/clock.h).
+expect shadow-clock-set 0 timeout 30 $run --user 0 --root / "$out/clock_set"
+expect_line shadow-clock-set stdout PASSED
+expect_line shadow-clock-set stdout "rtc yes"
 expect shadow-android-clone-process-shared 0 timeout 30 $run --debug window=chunked --root / "$out/android-clone-process-shared"
 expect shadow-android-futex-private-process 0 timeout 30 $run --debug window=chunked --root / "$out/android-futex-private-process"
 expect shadow-android-vfork-shared-files-exec 0 timeout 30 $run --debug window=chunked --root / "$out/android-vfork-shared-files-exec"

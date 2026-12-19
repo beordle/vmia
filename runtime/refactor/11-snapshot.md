@@ -384,7 +384,7 @@ core 恢复自己的种类，宿主种类由 worker 交给恢复的 `host_kinds`
 
 ## 时钟
 
-guest 的 `CLOCK_MONOTONIC`、`_RAW`、`_COARSE` 和 `CLOCK_BOOTTIME` 等于宿主单调时钟加一个实例级偏移（`core/task/clock.h`）；`CLOCK_REALTIME` 用宿主的，因为墙上时间各处都一样。偏移平时为零，恢复时设为"快照里的 guest 单调时间 − 新宿主的单调时间"，所以恢复后的单调时钟从拍摄时的值继续走，不会倒退，也不会把停机的时间算进去。
+guest 的 `CLOCK_MONOTONIC`、`_RAW`、`_COARSE` 和 `CLOCK_BOOTTIME` 等于宿主单调时钟加一个实例级偏移（`core/task/clock.h`）；`CLOCK_REALTIME` 用宿主的墙上时间，因为墙上时间各处都一样，只加上 guest 自己设过的差（见下面"实例的墙上时钟"）。偏移平时为零，恢复时设为"快照里的 guest 单调时间 − 新宿主的单调时间"，所以恢复后的单调时钟从拍摄时的值继续走，不会倒退，也不会把停机的时间算进去。
 
 偏移只存在于 guest 时钟这一层，与宿主无关：快照里是 guest 时间，不是哪个宿主的时间，所以从 Linux 到 Windows（`QueryPerformanceCounter`）照样接得上。宿主的取样函数（每个宿主 `host_sync.c` 里的 `host_clock_sample`）只给宿主时间，由 core 的 `kernel_clock_call`（`core/task/clock.c`）加上偏移。
 
@@ -412,6 +412,31 @@ guest 时间，彼此差几毫秒：第一个发布的设定偏移，后来的�
 调试开关 `boot-clock` 在已恢复的实例里不再改写偏移。测试：`tests/core/test_instance.c` 的
 `check_clock`，check L 的 `shadow-snapshot-peer-clock`（和它在原生上的 `peer-clock-host`）。
 Windows 的会话恢复没有走 posix 的屏障，成员之间可能留下毫秒级的差（90-known-defects.md）。
+
+### 实例的墙上时钟
+
+实例是 guest 的内核，墙上时钟也就是实例的，如同 Linux 的是整台机器的（`KernelClockWall`，在
+`KernelClockShare.wall`，即实例的共享内存里）：`CLOCK_REALTIME`、`_COARSE`、`CLOCK_TAI` 和
+`CLOCK_REALTIME_ALARM` 等于宿主墙上时间加 `realtime_offset`。偏移平时为零；有 `CAP_SYS_TIME` 的 guest
+用 `clock_settime(CLOCK_REALTIME)` 或 `settimeofday` 设时间时改它（宿主的时钟从不被改），实例的每个
+进程随即读到新值：系统调用直接读共享的偏移，vDSO 的数据页在设时间的进程里于调用返回前刷新、在其他
+进程里于它们下一次系统调用时刷新（`KernelClockWall.generation`，`guest_vdso_clock_tick`）；
+`TFD_TIMER_CANCEL_ON_SET` 的 timerfd 被取消（`kernel_timerfd_realtime_changed`），以 `CLOCK_REALTIME`
+为准的绝对睡眠和定时器按原有的复查跟上。`settimeofday` 设的时区是内核的 `sys_tz`，`gettimeofday` 原样
+给回；第一次只设时区且 `tz_minuteswest` 非零时，按 Linux 的 `timekeeping_warp_clock` 把时钟从本地时间
+拨到 UTC。实例还有一个 RTC（`core/fs/rtc.h`：`/dev/rtc0` 与 `/sys/class/rtc/rtc0`），它的时间是宿主
+墙上时间加 `rtc_offset`，与系统时钟分开，如同机器的硬件时钟；有它，Linux 的闹钟时钟
+（`CLOCK_REALTIME_ALARM`、`CLOCK_BOOTTIME_ALARM`）才能读、能睡、能建定时器（需要 `CAP_WAKE_ALARM`），
+没有 RTC 的原生机器上它们是 `EINVAL`、`EOPNOTSUPP`。
+
+快照的 `SNAPSHOT_CLOCK` 在记录末尾追加 `realtime_offset`、`rtc_offset` 和时区（旧的读者读到实时时间就
+停下），恢复时放回实例：guest 设的时间在新宿主上与真实时间仍差同样多。
+
+差别：没有系统调用的进程看不到别的进程设的新时间，直到它下一次系统调用（Linux 立即可见）；
+文件时间戳仍取自宿主文件系统，不随 guest 设的时间变；没有 `adjtimex`、`clock_adjtime` 的调整，也没有
+RTC 的中断（`RTC_AIE_ON` 等是 `ENOTTY`，read 是 `EINVAL`）。测试：check L 的 `shadow-clock-set`
+（`tests/linux/clock_set.c`，`--user 0` 运行；它在宿主上原生运行会改宿主时钟，所以 L 不跑原生那一遍，
+在没有 RTC 的原生机器上手动跑过无 RTC 的分支）。
 
 ### 宿主一侧的期限用哪个时钟
 

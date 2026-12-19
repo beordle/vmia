@@ -1125,6 +1125,7 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task,
     case 109: return (GuestSyscallResult){.value = kernel_sys_timer_getoverrun(task, args[0])};
     case 110: return (GuestSyscallResult){.value = kernel_sys_timer_settime(task, args[0], args[1], args[2], args[3])};
     case 111: return (GuestSyscallResult){.value = kernel_sys_timer_delete(task, args[0])};
+    case 112: return (GuestSyscallResult){.value = kernel_clock_settime_guest(task, args)};
     case 113: return (GuestSyscallResult){.value = kernel_clock_call(task, KERNEL_CLOCK_GETTIME, args)};
     case 114: return (GuestSyscallResult){.value = kernel_clock_call(task, KERNEL_CLOCK_GETRES, args)};
     case 115: return (GuestSyscallResult){.value = sleep_guest(task, args, 1)};
@@ -1187,6 +1188,7 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task,
     case 277: return (GuestSyscallResult){.value = kernel_seccomp(task, (uint32_t)args[0], (uint32_t)args[1], args[2])};
     case 168: return (GuestSyscallResult){.value = getcpu_guest(memory, args)};
     case 169: return (GuestSyscallResult){.value = kernel_clock_call(task, KERNEL_GETTIMEOFDAY, args)};
+    case 170: return (GuestSyscallResult){.value = kernel_settimeofday_guest(task, args)};
     case 172: return (GuestSyscallResult){.value = kernel_getpid(task)};
     case 173: return (GuestSyscallResult){.value = kernel_getppid(task)};
     case 174: return (GuestSyscallResult){.value = kernel_sys_getid(task, KERNEL_GETUID)};
@@ -1409,6 +1411,7 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task,
         (const uint64_t[6]){(uint64_t)(int64_t)KERNEL_AT_FDCWD, args[0], args[1], args[2], KERNEL_AT_SYMLINK_NOFOLLOW})}; // lchown
     case 95: return (GuestSyscallResult){.value = file_call(task, KFILE_UMASK, args)};
     case 96: return (GuestSyscallResult){.value = kernel_clock_call(task, KERNEL_GETTIMEOFDAY, args)};
+    case 164: return (GuestSyscallResult){.value = kernel_settimeofday_guest(task, args)};
     case 97: { // getrlimit
         const uint64_t limits[6] = {0, args[0], 0, args[1]};
         return (GuestSyscallResult){.value = prlimit_guest(task, limits)};
@@ -1493,6 +1496,7 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task,
         (const uint64_t[6]){args[0], args[1], args[2]})};
     case 218: return (GuestSyscallResult){.value = set_tid_address(task, args)};
     case 247: return (GuestSyscallResult){.value = kernel_waitid(task, table_of(task), args)};
+    case 227: return (GuestSyscallResult){.value = kernel_clock_settime_guest(task, args)};
     case 228: return (GuestSyscallResult){.value = kernel_clock_call(task, KERNEL_CLOCK_GETTIME, args)};
     case 229: return (GuestSyscallResult){.value = kernel_clock_call(task, KERNEL_CLOCK_GETRES, args)};
     case 230: return (GuestSyscallResult){.value = sleep_guest(task, args, 1)};

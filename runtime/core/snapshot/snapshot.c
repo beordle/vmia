@@ -36,6 +36,7 @@
 #include "core/task/vdso.h"
 
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <assert.h>
 #include <stdlib.h>
@@ -622,6 +623,14 @@ static void put_header(KernelSnapshotSave *save, SnapshotWriter *out) {
     begin_section(out, SNAPSHOT_CLOCK);
     snapshot_put_u64(out, (uint64_t)kernel_clock_monotonic_ns());
     snapshot_put_u64(out, (uint64_t)kernel_clock_realtime_ns());
+    // The instance's wall clock as its guests set it (core/task/clock.h, KernelClockWall), grown
+    // at the record's end: an older reader stops before it.
+    KernelClockWall *wall = kernel_clock_wall();
+    snapshot_put_u64(out, (uint64_t)atomic_load(&wall->realtime_offset));
+    snapshot_put_u64(out, (uint64_t)atomic_load(&wall->rtc_offset));
+    snapshot_put_u32(out, (uint32_t)atomic_load(&wall->tz_minuteswest));
+    snapshot_put_u32(out, (uint32_t)atomic_load(&wall->tz_dsttime));
+    snapshot_put_u8(out, (uint8_t)atomic_load(&wall->tz_set));
     snapshot_end(out);
 }
 
@@ -2255,6 +2264,22 @@ static int restore_clock(KernelSnapshotRestore *restore, RestoreState *state, ui
     if (in->error) return FAIL(restore, in->error, "the snapshot's clock is damaged");
     KernelProcess *process = restore->process;
     kernel_clock_restore(process && process->instance ? process->instance->clock : NULL, guest);
+    (void)snapshot_get_u64(in); // the realtime then, for the reader's information
+    if (in->position < in->size) {
+        // A writer that recorded the wall clock: it is the instance's again, as far from the host's
+        // as the guest set it (an older one's had never been set).
+        int64_t realtime_offset = (int64_t)snapshot_get_u64(in), rtc_offset = (int64_t)snapshot_get_u64(in);
+        int32_t minuteswest = (int32_t)snapshot_get_u32(in), dsttime = (int32_t)snapshot_get_u32(in);
+        uint8_t tz_set = snapshot_get_u8(in);
+        if (in->error) return FAIL(restore, in->error, "the snapshot's wall clock is damaged");
+        KernelClockWall *wall = kernel_clock_wall();
+        atomic_store(&wall->realtime_offset, realtime_offset);
+        atomic_store(&wall->rtc_offset, rtc_offset);
+        atomic_store(&wall->tz_minuteswest, minuteswest);
+        atomic_store(&wall->tz_dsttime, dsttime);
+        atomic_store(&wall->tz_set, tz_set != 0);
+        atomic_fetch_add(&wall->generation, 1);
+    }
     return 0;
 }
 

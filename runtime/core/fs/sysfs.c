@@ -2,6 +2,7 @@
 
 #include "kernfs.h"
 #include "core/fs/power.h"
+#include "core/fs/rtc.h"
 #include "../abi_wire.h"
 #include "core/task/cred.h"
 #include "core/task/sys_cred.h"
@@ -189,7 +190,7 @@ static const SysNode camera_nodes[] = {
     {"dev/char/81:0", "../../" KERNEL_CAMERA_SYSFS_PATH, 3411, KERNEL_DT_LNK},
 };
 
-// /sys/dev/char, where a character device's numbers lead to its directory: there while a device is.
+// /sys/dev/char, where a character device's numbers lead to its directory: always there, for the RTC.
 static const SysNode char_device_nodes[] = {
     {"dev", NULL, 3409, KERNEL_DT_DIR},
     {"dev/char", NULL, 3410, KERNEL_DT_DIR},
@@ -230,6 +231,28 @@ static const SysNode gpu_nodes[] = {
     {"dev/char/226:128", "../../" GPU_MINOR, 3465, KERNEL_DT_LNK},
 };
 
+// The instance's RTC (core/fs/rtc.h), as a platform device's rtc class device: its attribute
+// files (value NULL) are made when opened, from the RTC's time.
+#define RTC_DEVICE "devices/platform/vmia_rtc/rtc/rtc0"
+static const SysNode rtc_nodes[] = {
+    {"devices/platform", NULL, 3470, KERNEL_DT_DIR},
+    {"devices/platform/vmia_rtc", NULL, 3471, KERNEL_DT_DIR},
+    {"devices/platform/vmia_rtc/rtc", NULL, 3472, KERNEL_DT_DIR},
+    {RTC_DEVICE, NULL, 3473, KERNEL_DT_DIR},
+    {RTC_DEVICE "/date", NULL, 3474, KERNEL_DT_REG},
+    {RTC_DEVICE "/dev", NULL, 3475, KERNEL_DT_REG},
+    {RTC_DEVICE "/hctosys", NULL, 3476, KERNEL_DT_REG},
+    {RTC_DEVICE "/max_user_freq", NULL, 3477, KERNEL_DT_REG},
+    {RTC_DEVICE "/name", NULL, 3478, KERNEL_DT_REG},
+    {RTC_DEVICE "/since_epoch", NULL, 3479, KERNEL_DT_REG},
+    {RTC_DEVICE "/time", NULL, 3480, KERNEL_DT_REG},
+    {RTC_DEVICE "/uevent", NULL, 3481, KERNEL_DT_REG},
+    {RTC_DEVICE "/subsystem", "../../../../../class/rtc", 3482, KERNEL_DT_LNK},
+    {"class/rtc", NULL, 3483, KERNEL_DT_DIR},
+    {"class/rtc/rtc0", "../../" RTC_DEVICE, 3484, KERNEL_DT_LNK},
+    {"dev/char/254:0", "../../" RTC_DEVICE, 3485, KERNEL_DT_LNK},
+};
+
 // The sources of perf events (core/perf/perf.h), by the `type` their attributes name them with:
 // perf finds the events it can open by listing these.
 #define EVENT_SOURCES "bus/event_source/devices"
@@ -251,7 +274,6 @@ static bool gpu_present(void) {
     struct Instance *instance = current_instance();
     return instance && kernel_gpu_online(instance->gpu);
 }
-static bool char_device_present(void) { return camera_present() || gpu_present(); }
 
 // The tables of fixed nodes, each there while its device is (always, for NULL).
 #define TABLE(nodes, present) {nodes, sizeof(nodes) / sizeof((nodes)[0]), present}
@@ -260,8 +282,8 @@ static const struct {
     size_t count;
     bool (*present)(void);
 } sys_tables[] = {
-    TABLE(event_source_nodes, NULL), TABLE(char_device_nodes, char_device_present), TABLE(camera_nodes, camera_present),
-    TABLE(gpu_nodes, gpu_present),
+    TABLE(event_source_nodes, NULL), TABLE(char_device_nodes, NULL), TABLE(camera_nodes, camera_present),
+    TABLE(gpu_nodes, gpu_present), TABLE(rtc_nodes, NULL),
 };
 #undef TABLE
 enum { SYS_TABLES = sizeof(sys_tables) / sizeof(sys_tables[0]) };
@@ -344,6 +366,7 @@ static int net_listing(const char *path, const KernelNetInterface *device, uint6
         entries[used++] = (KernelDirEntry){"net", 3101, KERNEL_DT_DIR};
         if (camera_present()) entries[used++] = (KernelDirEntry){"video4linux", 3407, KERNEL_DT_DIR};
         if (gpu_present()) entries[used++] = (KernelDirEntry){"drm", 3463, KERNEL_DT_DIR};
+        entries[used++] = (KernelDirEntry){"rtc", 3483, KERNEL_DT_DIR};
     } else if (!device) {
         for (size_t i = 0; i < identity->interface_count; ++i) {
             KernelDirEntry *entry = &entries[used++];
@@ -389,7 +412,8 @@ static int sysfs_open(void *fs, KernelFsNode dir, const char *path, uint64_t kfl
         if (!fixed || fixed->type == KERNEL_DT_DIR) return node_listing(full, fixed ? fixed->ino : 3000, kflags, out);
         if (fixed->type == KERNEL_DT_LNK) return -LINUX_ELOOP;
         size_t length;
-        char *data = copy_text(fixed->value, &length);
+        // A node without contents of its own is one of the RTC's attributes (its name after the last '/').
+        char *data = fixed->value ? copy_text(fixed->value, &length) : kernel_rtc_attribute(strrchr(full, '/') + 1, &length);
         return data ? kernel_blob_open(&kernel_sysfs_ops, NULL, data, length, fixed->ino, LINUX_SYSFS_MAGIC, kflags, out) : -LINUX_ENOMEM;
     }
     switch (net_node(full, &device, &attribute, &ino)) {

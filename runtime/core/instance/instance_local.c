@@ -120,6 +120,7 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
     // A process that joins a restored instance by itself (not a fork, whose offset is its
     // parent's) reads the instance's monotonic clock, not the host's (core/task/clock.h).
     if (!format) kernel_clock_join(&shared->clock);
+    kernel_clock_attach(&shared->clock.wall); // the instance's wall clock, which its guests may set
     *local = (KernelLocalInstance){
         .instance = {.processes = &local->processes, .loopback = local_loopback, .dns_map = &local->dns_map,
                      .dns_cache = &local->dns_cache, .dns_settled = &shared->dns_settled,
@@ -207,6 +208,7 @@ void kernel_local_instance_free(KernelLocalInstance *local) {
 }
 
 void kernel_local_instance_destroy(KernelLocalInstance *local) {
+    if (local->shared && kernel_clock_wall() == &local->shared->clock.wall) kernel_clock_attach(NULL);
     kernel_tmpfs_rights_destroy(&local->instance);
     kernel_perf_detach(&local->perf);
     kernel_wake_destroy(&local->wake);

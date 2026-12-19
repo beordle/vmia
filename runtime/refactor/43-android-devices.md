@@ -90,8 +90,20 @@ system_server。一路修的都是 Linux 人格本身，每项先有原生通过
 脚本要下载的镜像不在 CI 里，它和 `run_redroid_hv.sh` 一样手动运行。32 位 x86 的 zygote 与应用没有运行过。
 
 尚未做：`reboot(2)` 结束实例、libprocessgroup 杀进程组时的 cgroup `cgroup.procs`、`ioprio_set`、
-`CLOCK_BOOTTIME_ALARM` 的 timerfd、`/dev/cpuset`、`syslog(2)` 与 `/proc/kmsg`、lmkd。macOS x86_64、Windows 和
+`/dev/cpuset`、`syslog(2)` 与 `/proc/kmsg`、lmkd。macOS x86_64、Windows 和
 WebAssembly 上这些修复只编译过，未运行 ReDroid。
+
+## RTC 与系统时钟
+
+AlarmManagerService 启动时为四种闹钟各建一个闹钟时钟的 timerfd，再在 `/sys/class/rtc` 找 `hctosys` 为 1 的
+RTC；设时间时（`SystemClock.setCurrentTimeMillis`）先 `settimeofday` 再写 RTC，启动时还用
+`settimeofday(NULL, tz)` 设内核时区。原来实例没有 RTC、没有 `settimeofday`（日志里的 "failed to open
+/sys/class/rtc" 与 "Unable to set kernel timezone"）。现在它们按 Linux 的语义在 core 里：实例的墙上时钟、
+时区和 RTC 见 [11-snapshot.md](11-snapshot.md) 的"实例的墙上时钟"，RTC 设备是 `core/fs/rtc.c`（`/dev/rtc0`
+是 254:0，权限 0644；`RTC_RD_TIME`、`RTC_SET_TIME`，后者无 `CAP_SYS_TIME` 时 `EACCES`，日期按
+`rtc_valid_tm` 检查），sysfs 里是 `devices/platform/vmia_rtc/rtc/rtc0`，由 `class/rtc/rtc0` 和
+`dev/char/254:0` 链到。POSIX 定时器的 id 是 `timer_t`（int），寄存器的高 32 位不算（原来 vmia 按 64 位
+查找，`timer_delete` 等对高位不为零的参数返回 `EINVAL`）。
 
 ## /dev/kmsg
 

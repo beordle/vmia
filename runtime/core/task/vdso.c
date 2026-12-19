@@ -438,6 +438,9 @@ static struct {
     // (RDTSC) costs a dozen, and finds the refresh late by at most the clock's tick (1-4 ms on
     // Linux, 15.6 ms on Windows), against intervals of 1-64 ms.
     _Atomic int64_t due;
+    // The instance's wall clock as of the page's realtime offset (KernelClockWall.generation): a
+    // change the guest made is due at once.
+    uint32_t wall_generation;
 } keeper;
 
 static uint64_t scale(uint64_t counts, uint64_t mult) {
@@ -579,7 +582,8 @@ static void refresh(void) {
     uint64_t count = 0;
     int64_t host_ns = 0;
     sample(&count, &host_ns);
-    int64_t realtime_ns = host_clock_realtime_ns();
+    keeper.wall_generation = atomic_load(&kernel_clock_wall()->generation);
+    int64_t realtime_ns = kernel_clock_realtime_ns();
     if (!keeper.sampled) {
         keeper.sampled = 1;
         keeper.first_count = count;
@@ -639,8 +643,15 @@ void guest_vdso_clock_attach(const MmSpace *space, KernelRwLock *lock, GuestAddr
 
 void guest_vdso_clock_tick(void) {
     if (!__atomic_load_n(&keeper.base, __ATOMIC_RELAXED)) return;
-    if (host_clock_coarse_ns() < atomic_load_explicit(&keeper.due, memory_order_relaxed)) return;
+    if (host_clock_coarse_ns() < atomic_load_explicit(&keeper.due, memory_order_relaxed) &&
+        atomic_load_explicit(&kernel_clock_wall()->generation, memory_order_relaxed) == keeper.wall_generation)
+        return;
     refresh();
+}
+
+void guest_vdso_clock_changed(void) {
+    atomic_store_explicit(&keeper.due, 0, memory_order_relaxed);
+    guest_vdso_clock_tick();
 }
 
 void guest_vdso_clock_forked(void) {
