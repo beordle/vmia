@@ -44,7 +44,10 @@
 
 // Version 8 appends registered Darwin app container paths and canonical owners.
 // No executable trust is restored with the directory restrictions.
-enum { SNAPSHOT_PROCESS_TABLE_VERSION = 9 };
+// Version 10 appends each record's resource limits (a mask of those it set or inherited, then each
+// one's soft and hard) and the table's RLIMIT_NOFILE (KernelPidTable.nofile). An older table has
+// none: a process restored from it has the restoring worker's (refactor/11-snapshot.md).
+enum { SNAPSHOT_PROCESS_TABLE_VERSION = 10 };
 
 // Tables that have never held a user namespace can still be read by a version 1 worker.
 uint32_t kernel_snapshot_process_table_version(const KernelPidTable *table);

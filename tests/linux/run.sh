@@ -2427,6 +2427,21 @@ for line in 'thread read 9: unblocked' 'pipe held 10: held bytes' 'epoll 1 0x5ee
         'signalfd 12' 'directory kept' 'shared kept' 'shared after fork' 'robust list kept' PASSED; do
     expect_line "$test_name" stdout "$line"
 done
+# Resource limits: a process's own (setrlimit) and the instance's that another keeps, on Linux as
+# they were, the hard RLIMIT_NOFILE at most what the restore's caller has. The worker restored
+# RLIMIT_NOFILE as 300/524288 where the process had 300/3000, and RLIMIT_NPROC as unlimited.
+echo 0 >"$out/snapshot-limits-native.go"
+expect snapshot-limits-native 0 "$out/snapshot" limits "$out/snapshot-limits-native.go"
+expect_line snapshot-limits-native stdout PASSED
+test_name=shadow-snapshot-limits
+rm -f "$out/$test_name.go"
+snapshot_run "$test_name" ready --cpu x86-64-v2 --root / "$out/snapshot" limits "$out/$test_name.go"
+echo 0 >"$out/$test_name.go"
+expect "$test_name" 0 $restore --root / "$out/$test_name.snap"
+expect_line "$test_name" stdout PASSED
+echo 200 >"$out/$test_name.go"
+expect "$test_name-lower" 0 sh -c 'ulimit -n 200 && exec "$@"' sh $restore --root / "$out/$test_name.snap"
+expect_line "$test_name-lower" stdout PASSED
 test_name=shadow-snapshot-pipe-capacity
 rm -f "$out/$test_name.go"
 snapshot_run "$test_name" 'ready: capacity 4096' --cpu x86-64-v2 --root / "$out/snapshot" \

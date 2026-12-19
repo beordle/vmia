@@ -2904,6 +2904,21 @@ static int restore_process(KernelSnapshotRestore *restore, RestoreState *state, 
 // Whatever form the snapshot has it in, it becomes this build's table (core/snapshot/snapshot_process_table.h),
 // which then takes the place of the one the worker started with. The host gives each process and
 // thread its new host identity as it starts it (kernel_ptable_set_host).
+// The RLIMIT_NOFILE of restored table `saved`, the instance's and each process's, at most `here`'s
+// hard limit, a soft limit at most its hard; `here` where the table has none.
+static void clamp_limit(uint64_t limit[2], uint64_t hard) {
+    if (limit[1] > hard) limit[1] = hard;
+    if (limit[0] > limit[1]) limit[0] = limit[1];
+}
+
+static void clamp_nofile(KernelPidTable *saved, const uint64_t here[2]) {
+    if (!saved->nofile[1]) memcpy(saved->nofile, here, sizeof(saved->nofile));
+    clamp_limit(saved->nofile, here[1]);
+    for (size_t i = 0; i < KERNEL_PID_SLOTS; ++i)
+        if (saved->records[i].state != KERNEL_PID_FREE && (saved->records[i].rlimits_set & (1u << 7)))
+            clamp_limit(saved->records[i].rlimits[7], here[1]);
+}
+
 static int restore_process_table(KernelSnapshotRestore *restore, RestoreState *state, uint32_t version, SnapshotReader *in) {
     (void)state;
     KernelProcess *process = restore->process;
@@ -2915,6 +2930,13 @@ static int restore_process_table(KernelSnapshotRestore *restore, RestoreState *s
     const char *why = "";
     int error = kernel_snapshot_get_process_table(in, version, saved, &why);
     if (!error) {
+        // RLIMIT_NOFILE as this worker's caller gives it (kernel_ptable_set_nofile), or Linux's
+        // defaults: what the restored processes may have at most, since this worker's host gives
+        // the descriptors. The snapshot's limits above it come down to it, and a table that had
+        // none (version 9 and before) takes it, as a new instance's processes would.
+        uint64_t here[2];
+        kernel_ptable_nofile(table, here);
+        clamp_nofile(saved, here);
         memcpy(table->records, saved, sizeof(*saved));
         // The mappings restored so far hold their objects under the pid the worker had (none yet):
         // they are the snapshot's process's.
@@ -3348,6 +3370,25 @@ static int retake_file_locks(KernelSnapshotRestore *restore, const RestoredFile 
         }
     }
     return 0;
+}
+
+// The process's RLIMIT_NOFILE: its record's (restore_process_table, clamped there to what this
+// worker may give), and its descriptors' soft limit, which its PROCESS section had, at most that
+// hard limit. Where they differ (a table of version 9 or before has no limits, and the process
+// then has the instance's, this worker's), the soft one is the process's own from now.
+static void finish_nofile(KernelSnapshotRestore *restore) {
+    KernelProcess *process = restore->process;
+    KernelProcessTable *table = kernel_process_table(process);
+    GuestFdTable *fds = restore->files ? restore->files->table : NULL;
+    uint64_t limit[2];
+    if (!table || !fds || kernel_ptable_process_nofile(table, process->pid, limit)) return;
+    uint64_t soft = (uint64_t)guest_fd_soft_limit(fds);
+    if (soft > limit[1]) soft = limit[1];
+    if (soft != limit[0]) {
+        const uint64_t own[2] = {soft, limit[1]};
+        (void)kernel_ptable_rlimit(table, process->pid, NULL, 0, 7, own, NULL, 0, limit[0], limit[1]);
+    }
+    kernel_process_sync_nofile(process, fds);
 }
 
 static int finish_files(KernelSnapshotRestore *restore, RestoreState *state) {
@@ -3821,6 +3862,7 @@ int kernel_snapshot_restore(KernelSnapshotRestore *restore, const void *data, si
     free(state.tmpfs);
     if (!error) error = finish_memory(restore, &state);
     if (!error) kernel_process_sigchld_changed(restore->process);
+    if (!error) finish_nofile(restore);
     free(state.lazy_toc);
     free(state.tasks);
     free(state.files);
@@ -4138,6 +4180,7 @@ int kernel_snapshot_restore_source(KernelSnapshotRestore *restore, const Snapsho
     free(head_buf);
     free(sb.buf);
     if (!error) kernel_process_sigchld_changed(restore->process);
+    if (!error) finish_nofile(restore);
     for (unsigned i = 0; i < SNAPSHOT_LAZY_MAX_BASES; ++i)
         if (state.eager_bases[i].active && state.eager_bases[i].close)
             state.eager_bases[i].close(state.eager_bases[i].handle);

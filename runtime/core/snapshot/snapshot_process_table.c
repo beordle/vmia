@@ -79,6 +79,15 @@ static void put_record(SnapshotWriter *out, uint32_t version, const KernelPidRec
             snapshot_put_u16(out, (uint16_t)(record->oom_score_adj + 1000));
             snapshot_put_u16(out, (uint16_t)(record->oom_score_adj_min + 1000));
         }
+        if (version >= 10) { // the limits the process set or inherited: a mask, then (soft, hard) of each
+            uint32_t set = record->rlimits_set & 0xffffu;
+            snapshot_put_u32(out, set);
+            for (unsigned resource = 0; resource < 16; ++resource) {
+                if (!(set & (1u << resource))) continue;
+                snapshot_put_u64(out, record->rlimits[resource][0]);
+                snapshot_put_u64(out, record->rlimits[resource][1]);
+            }
+        }
     } else {
         if (record->parent_tid || record->leader_exited || record->children_user_ns || record->children_system_ns) {
             snapshot_put_u32(out, (uint32_t)record->parent_tid);
@@ -131,6 +140,9 @@ static void put_user_namespaces(SnapshotWriter *out, const KernelUserNamespaces 
 }
 
 uint32_t kernel_snapshot_process_table_version(const KernelPidTable *table) {
+    if (table->nofile[1]) return 10;
+    for (size_t i = 0; i < KERNEL_PID_SLOTS; ++i)
+        if (table->records[i].state != KERNEL_PID_FREE && table->records[i].rlimits_set) return 10;
     for (size_t i = 0; i < KERNEL_PID_SLOTS; ++i)
         if (table->records[i].oom_score_adj || table->records[i].oom_score_adj_min) return 9;
     if (atomic_load_explicit(&table->darwin_container_count, memory_order_acquire)) return 8;
@@ -206,6 +218,10 @@ void kernel_snapshot_put_process_table(SnapshotWriter *out, const KernelPidTable
             snapshot_put_u32(out, table->darwin_containers[i].owner);
             snapshot_put_string(out, table->darwin_containers[i].path);
         }
+    }
+    if (version >= 10) { // the RLIMIT_NOFILE a process that set none has, the instance's
+        snapshot_put_u64(out, table->nofile[0]);
+        snapshot_put_u64(out, table->nofile[1]);
     }
 }
 
@@ -295,6 +311,17 @@ static void get_record(SnapshotReader *in, uint32_t version, KernelPidRecord *re
                 if (adj > 1000 || min > adj) in->error = -LINUX_EINVAL;
                 record->oom_score_adj = (int16_t)adj;
                 record->oom_score_adj_min = (int16_t)min;
+            }
+            if (version >= 10) {
+                uint32_t set = snapshot_get_u32(in);
+                if (set >> 16) in->error = -LINUX_EINVAL;
+                record->rlimits_set = set & 0xffffu;
+                for (unsigned resource = 0; resource < 16 && !in->error; ++resource) {
+                    if (!(set & (1u << resource))) continue;
+                    record->rlimits[resource][0] = snapshot_get_u64(in);
+                    record->rlimits[resource][1] = snapshot_get_u64(in);
+                    if (record->rlimits[resource][0] > record->rlimits[resource][1]) in->error = -LINUX_EINVAL;
+                }
             }
         } else {
             if (snapshot_more(in)) {
@@ -623,6 +650,14 @@ int kernel_snapshot_get_process_table(SnapshotReader *in, uint32_t version, Kern
         }
         if (error) *why = "invalid Darwin app container list";
         else atomic_store_explicit(&table->darwin_container_count, count, memory_order_release);
+    }
+    if (!error && version >= 10) {
+        table->nofile[0] = snapshot_get_u64(in);
+        table->nofile[1] = snapshot_get_u64(in);
+        if (in->error || table->nofile[0] > table->nofile[1]) {
+            *why = "its RLIMIT_NOFILE is damaged";
+            return -LINUX_EINVAL;
+        }
     }
     if (!error && snapshot_more(in)) {
         *why = "trailing bytes in process table";

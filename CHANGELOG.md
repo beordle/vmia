@@ -113,6 +113,9 @@ The first public development line. Everything below is new to users of this repo
 - A process started with `posix_spawn` or `vfork` and `execve` keeps its `RLIMIT_NOFILE` soft limit,
   and `prlimit` of another process's `RLIMIT_NOFILE` takes effect there, as on Linux: such a
   process could open only 1024 descriptors (or its old limit) while `getrlimit` said more.
+- A restored process has the resource limits it had when the snapshot was taken, its
+  `RLIMIT_NOFILE` no higher than the restoring `vmia` itself was given: its hard limit came back
+  as 524288 and its other limits as unlimited. Older `vmia` refuses such a snapshot.
 - An `AF_INET6` UDP socket now takes an IPv4 address in `connect`, `sendto` and `sendmsg` as its
   IPv4-mapped address (`::ffff:a.b.c.d`), as Linux does (`IPV6_V6ONLY` still refuses it): vmia
   refused it with `EINVAL`, so glibc's `getaddrinfo`, which tries such a connection to sort its
