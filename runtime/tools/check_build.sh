@@ -93,7 +93,8 @@
 #    (tests/wasm/aot_large_mapping.mjs, tests/wasm/aot_large_mapping.c), direct memory spans
 #    (tests/wasm/direct_span.c), musl fast paths including sscanf, fallback and SSE in both tiers
 #    (tests/wasm/decimal.c, tests/wasm/libc.c, tests/wasm/simd.c), snapshot pack identity (tests/wasm/snapshot_digest.mjs),
-#    47-bit AOT restore (tests/snapshot-lazy/test_wasm_aot_47bit.mjs),
+#    47-bit AOT restore (tests/snapshot-lazy/test_wasm_aot_47bit.mjs), the interpreter's links between
+#    blocks with two processes' other code at one address (tests/linux/chain_owner.c),
 #    each command again recording a profile and again with the image of code made ahead
 #    of time of those profiles (vmia-aot-build, the host's C compiler), and guests whose network
 #    goes through a Wisp relay on this machine, with the relay's own checks (tests/wisp/run.sh;
@@ -475,6 +476,7 @@ tests/linux/scope*                  ILS
 tests/linux/dlopen.c                LKS
 tests/linux/share.c                 LS
 tests/linux/known_failures.sh       LS
+tests/linux/chain_owner.c           V
 tests/linux/*                       LK
 tests/leak/*                        K
 tests/ubsan/*                       K

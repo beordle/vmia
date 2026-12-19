@@ -96,6 +96,10 @@ The first public development line. Everything below is new to users of this repo
 
 ### Fixed
 
+- In WebAssembly (`vmia.wasm`), a process no longer runs code that another process has at the same
+  address: two programs loaded at one base, or a fork that wrote other code where its parent's
+  was, could take turns running each other's, most often with `--debug aot=off`; wineserver and
+  the Wine client died of SIGSEGV within seconds so, and `wine cmd /c ver` now runs there.
 - On Linux x86-64, a guest whose code jumps into code it mapped at an address of its own above
   vmia's arena (`0x5000_0000_0000`), or writes and runs code there, no longer ends with vmia's own
   SIGSEGV (or hangs): Wine 12 maps a Windows program's image there, and Bambu Connect (an Electron

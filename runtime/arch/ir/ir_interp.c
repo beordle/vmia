@@ -639,7 +639,8 @@ chain_common:
     ++executed;
     if (executed < fuel && !code->block->term.no_chain) {
         const IrInterpLink *lk = &in->links[(addr ^ (addr >> 12)) & (IR_INTERP_LINKS - 1)];
-        if (lk->pc == addr && lk->code && lk->code->block && lk->code->block->pc == addr) {
+        if (lk->pc == addr && lk->code && lk->stamp == lk->code->stamp && lk->code->block &&
+            lk->code->block->pc == addr) {
             const IrInterpCode *next = lk->code;
             if (next->nslots > in->capacity) {
                 if (grow((void **)&in->values, &in->capacity, next->nslots, sizeof *in->values)) {
@@ -1199,6 +1200,7 @@ static int can_alias_zext(const IrBlock *b, uint32_t i) {
 
 int ir_interp_prepare(IrInterpCode *code, const IrBlock *b) {
     uint32_t n = b->nops;
+    ++code->stamp; // before anything changes: no link leads into it from here on
     code->block = b;
     code->ninsns = 0;
     code->cold = 0;

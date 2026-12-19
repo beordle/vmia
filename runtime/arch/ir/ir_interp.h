@@ -80,6 +80,11 @@ typedef struct IrInterpCode {
     uint32_t slot_cap;          // operations slot has room for
     uint32_t nslots;
     uint8_t cold;               // the block has cold operations: leaving early recovers them
+    // Which preparation this is: each ir_interp_prepare gives the structure another, so a link
+    // (IrInterpLink) made to an earlier block prepared in the same memory is never followed into
+    // this one. Whoever prepares blocks into memory another one held may set it, if it keeps it
+    // different from every stamp before (IrCache: its count of lifts).
+    uint64_t stamp;
 } IrInterpCode;
 
 typedef struct IrInterpTlb {
@@ -91,9 +96,14 @@ typedef struct IrInterpTlb {
 
 enum { IR_INTERP_TLB = 256, IR_INTERP_LINKS = 2048 };
 
+// Where a jump to `pc` goes without leaving the chain (ir_interp_exec_chain): `code`, as it was
+// prepared when the link was made (`stamp`). A block kept in a cache that several processes share
+// (the WebAssembly worker's) is lifted again, in its place, for a process whose code at the same
+// address differs: the link then leads nowhere, rather than into the other one's code.
 typedef struct IrInterpLink {
     uint64_t pc;
     const IrInterpCode *code;
+    uint64_t stamp;
 } IrInterpLink;
 
 // The interpreter's own memory: the values of a block while it runs. One per thread.
@@ -117,10 +127,20 @@ static inline void ir_interp_invalidate(IrInterp *in) {
     in->tlb_window = NULL;
     in->link_gen = 0;
 }
+// Links a jump to `pc` to `code`, the block at `pc` as the caller checked it for this thread now:
+// made from its code, which nothing changes until the caller clears the links. A link lasts while
+// that holds (the caller's to know: ir_interp_links_clear, as when its mappings change) and `code`
+// is not prepared again (IrInterpCode.stamp); the memory of `code` must outlive it.
 static inline void ir_interp_link(IrInterp *in, uint64_t pc, const IrInterpCode *code) {
     IrInterpLink *l = &in->links[(pc ^ (pc >> 12)) & (IR_INTERP_LINKS - 1)];
     l->pc = pc;
     l->code = code;
+    l->stamp = code->stamp;
+}
+// Whether a jump to `pc` is linked to `code` as it is prepared now.
+static inline int ir_interp_linked(const IrInterp *in, uint64_t pc, const IrInterpCode *code) {
+    const IrInterpLink *l = &in->links[(pc ^ (pc >> 12)) & (IR_INTERP_LINKS - 1)];
+    return l->pc == pc && l->code == code && l->stamp == code->stamp;
 }
 void ir_interp_links_clear(IrInterp *in);
 

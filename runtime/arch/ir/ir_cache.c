@@ -183,6 +183,10 @@ const IrInterpCode *ir_cache_block(IrCache *cache, const IrCacheHost *host, uint
     e->owner = host->owner;
     IrBlock *b = &h->block;
     int failed = host->lift(host->ctx, b, pc) || ir_interp_prepare(&h->prepared, b);
+    // Made in place of what the entry held, maybe for another asker whose code at `pc` differs, or
+    // in memory a freed block held: a stamp no block of this cache had, so that no link made to one
+    // before is followed into this one (IrInterpLink).
+    h->prepared.stamp = cache->lifts;
     count(cache, h);
     if (failed) return NULL;
     uint32_t total = 0;

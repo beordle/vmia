@@ -260,6 +260,11 @@ fi
 # between processes and the kernel, against the same program run natively.
 mkdir -p "$out/shared"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$repo/tests/wasm/shared_memory.c" -o "$out/shared/shared_memory"
+# Two processes with other code at one address (tests/linux/chain_owner.c): the interpreter's links
+# between blocks never lead into what the other one's code was lifted to (arch/ir/ir_interp.h,
+# IrInterpLink; refactor/37-ir.md, section 7), with the whole slice chained (aot=off) and as it is
+# by default.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$repo/tests/linux/chain_owner.c" -o "$out/shared/chain_owner"
 python3 -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); from pack_rootfs import pack_rootfs
 pack_rootfs(Path(sys.argv[2]), Path(sys.argv[3]).resolve(), (".",))' "$runtime/tools" "$out/shared" "$out/shared.pack"
 image=shared pack=$out/shared.pack mode=
@@ -267,6 +272,13 @@ if "$out/shared/shared_memory" >"$out/want" 2>&1; then
     check 'shared mappings' 0 "$out/want" /dev/null -- run shared /shared_memory
 else
     printf '%s\n' 'wasm: shared mappings: does not run natively here, skipped'
+fi
+if "$out/shared/chain_owner" >"$out/want" 2>&1; then
+    check 'links between blocks, other code at one address (aot=off)' 0 "$out/want" /dev/null -- \
+        run --debug aot=off shared /chain_owner
+    check 'links between blocks, other code at one address' 0 "$out/want" /dev/null -- run shared /chain_owner
+else
+    printf '%s\n' 'wasm: links between blocks: does not run natively here, skipped'
 fi
 
 # A terminal (-t; refactor/39-terminals.md, section 4): the guest's standard streams are a

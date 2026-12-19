@@ -558,8 +558,7 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
                 ir_interp_links_clear(&t->interp);
                 t->interp.link_gen = link_gen;
             }
-            const IrInterpLink *cur_lk = &t->interp.links[(pc ^ (pc >> 12)) & (IR_INTERP_LINKS - 1)];
-            if (cur_lk->pc != pc || cur_lk->code != code) {
+            if (!ir_interp_linked(&t->interp, pc, code)) {
                 int ro = 1;
                 for (uint32_t r = 0; r < code->block->nranges; ++r)
                     if (writable_code(self, code->block->ranges[r].pc, code->block->ranges[r].len)) {
