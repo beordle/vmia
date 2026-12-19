@@ -7,7 +7,11 @@
 // reads their files until they sleep there, and checks the number, the arguments and that the
 // stack pointer and program counter are there; a thread that spins shows "running". Then as Linux
 // shows them: a zombie, "-1 0x0 0x0" (its stack is gone); a child stopped by SIGSTOP in pause, the
-// call it stopped in, with its arguments, SP and PC; one stopped while it spun, "-1 SP PC".
+// call it stopped in, with its arguments, SP and PC; one stopped while it spun, "-1 SP PC"; one
+// stopped just after a handler's frame was set up on the way back from a call, that call's number
+// with the registers as they are now, the handler's (Linux's collect_syscall reads them all from
+// pt_regs but the number, orig_ax); a group whose first thread exited while another runs, its
+// first thread a zombie: "-1 0x0 0x0".
 #define _GNU_SOURCE
 #include <fcntl.h>
 #include <pthread.h>
@@ -37,6 +41,14 @@ static void *spinner(void *unused) {
     spinner_tid = (int)syscall(SYS_gettid);
     while (!stop) {
     }
+    return NULL;
+}
+
+static void on_usr1(int signal) { (void)signal; }
+
+static void *blocked_reader(void *fd) {
+    char byte;
+    (void)syscall(SYS_read, (int)(long)fd, &byte, 1);
     return NULL;
 }
 
@@ -170,6 +182,72 @@ int main(void) {
     if (!WIFSTOPPED(status) || n != 2 || nr != -1 || !f[0] || !f[1]) {
         read_file(path, text, sizeof text);
         printf("proc_syscall: stopped while spinning: status %#x, \"%s\"\n", status, text);
+        failed = 1;
+    }
+    kill(child, SIGKILL);
+    waitpid(child, NULL, 0);
+
+    // A handler's frame, then a stop: SIGUSR1 and SIGTSTP wait blocked, and one rt_sigprocmask
+    // unblocks both. On its way back the lower one is delivered first (its frame), then the stop.
+    // The child has a process group of its own, which its parent's makes not orphaned (Linux
+    // discards SIGTSTP's stop in an orphaned one).
+    int go[2], set[2];
+    if (pipe(go) || pipe(set)) return perror("pipe"), 1;
+    child = fork();
+    if (child == 0) {
+        setpgid(0, 0);
+        struct sigaction action = {.sa_handler = on_usr1};
+        sigaction(SIGUSR1, &action, NULL);
+        sigset_t both;
+        sigemptyset(&both);
+        sigaddset(&both, SIGUSR1);
+        sigaddset(&both, SIGTSTP);
+        sigprocmask(SIG_BLOCK, &both, NULL);
+        char byte = 's';
+        if (write(set[1], &byte, 1) != 1 || read(go[0], &byte, 1) != 1) _exit(1);
+        syscall(SYS_rt_sigprocmask, SIG_UNBLOCK, &both, NULL, 8);
+        _exit(0);
+    }
+    setpgid(child, child);
+    char byte;
+    if (read(set[0], &byte, 1) != 1) return 1;
+    kill(child, SIGUSR1);
+    kill(child, SIGTSTP);
+    if (write(go[1], "g", 1) != 1) return 1;
+    waitpid(child, &status, WUNTRACED);
+    snprintf(path, sizeof path, "/proc/%d/syscall", child);
+    nr = -2;
+    memset(f, 0, sizeof f);
+    n = sleeping_call(path, &nr, f);
+    int frame_ok = WIFSTOPPED(status) && n == 8 && nr == SYS_rt_sigprocmask && f[7] == (unsigned long)on_usr1 && f[6];
+#ifdef __x86_64__
+    frame_ok = frame_ok && f[0] == SIGUSR1 && f[1] && f[2] && f[1] > f[6] && f[2] > f[6];
+#endif
+    if (!frame_ok) {
+        read_file(path, text, sizeof text);
+        printf("proc_syscall: stopped after a handler's frame (handler %p): status %#x, \"%s\"\n", (void *)on_usr1,
+               status, text);
+        failed = 1;
+    }
+    kill(child, SIGKILL);
+    waitpid(child, NULL, 0);
+
+    // The first thread exits while another sleeps: the group's first thread is a zombie.
+    int ready[2], hold[2];
+    if (pipe(ready) || pipe(hold)) return perror("pipe"), 1;
+    child = fork();
+    if (child == 0) {
+        pthread_t other;
+        if (pthread_create(&other, NULL, blocked_reader, (void *)(long)hold[0])) _exit(1);
+        if (write(ready[1], "r", 1) != 1) _exit(1);
+        syscall(SYS_exit, 0);
+    }
+    if (read(ready[0], &byte, 1) != 1) return 1;
+    snprintf(path, sizeof path, "/proc/%d/syscall", child);
+    text[0] = 0;
+    for (int i = 0; i < 500 && (read_file(path, text, sizeof text) || strcmp(text, "-1 0x0 0x0\n")); ++i) usleep(10000);
+    if (strcmp(text, "-1 0x0 0x0\n")) {
+        printf("proc_syscall: a group whose first thread exited says \"%s\"\n", text);
         failed = 1;
     }
     kill(child, SIGKILL);

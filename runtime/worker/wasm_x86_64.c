@@ -3409,6 +3409,7 @@ static const GuestAbi *native_wasm_abi_get(void) {
         native_wasm_abi_storage.signal_frame_push = native_wasm_signal_frame_push;
         native_wasm_abi_storage.signal_frame_pop = native_wasm_signal_frame_pop;
         native_wasm_abi_storage.syscall_restart = native_wasm_syscall_restart;
+        native_wasm_abi_storage.syscall_arguments = NULL;
         native_wasm_abi_storage.context_save = native_wasm_context_save;
         native_wasm_abi_storage.context_load = native_wasm_context_load;
         native_wasm_abi_storage.context_encode = NULL;
