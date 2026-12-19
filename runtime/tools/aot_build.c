@@ -658,6 +658,8 @@ static int run_wasm_opt_o3(unsigned char **bytes, size_t *size, void *opaque) {
             "-O3",
             "--enable-simd",
             "--enable-tail-call",
+            "--enable-threads",
+            "--enable-reference-types",
             "--enable-bulk-memory",
             "--enable-sign-ext",
             "--enable-mutable-globals",
@@ -802,7 +804,11 @@ int main(int argc, char **argv) {
     for (size_t r = 0; r < region_count; ++r)
         if (region_bytes[r]) regions[kept++] = regions[r];
 
-    if (elfs && !profiles && !options.shard_blocks) options.shard_blocks = 512;
+    if (elfs) {
+        options.keep_all = 1;
+        options.discover_cfg = 1;
+        if (!options.shard_blocks) options.shard_blocks = 512;
+    }
     if (opt_max && target == SHADOW_ARCH_WASM32) {
         options.optimize_module = run_wasm_opt_o3;
         options.optimize_ctx = &wasm_opt_ctx;
