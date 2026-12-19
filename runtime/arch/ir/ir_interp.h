@@ -96,15 +96,28 @@ typedef struct IrInterpTlb {
 
 enum { IR_INTERP_TLB = 256, IR_INTERP_LINKS = 2048 };
 
-// Where a jump to `pc` goes without leaving the chain (ir_interp_exec_chain): `code`, as it was
-// prepared when the link was made (`stamp`). A block kept in a cache that several processes share
-// (the WebAssembly worker's) is lifted again, in its place, for a process whose code at the same
-// address differs: the link then leads nowhere, rather than into the other one's code.
+// Where a jump goes without leaving the chain (ir_interp_exec_chain): `code`, as it was prepared
+// when the link was made (`stamp`). A block kept in a cache that several processes share (the
+// WebAssembly worker's) is lifted again, in its place, for a process whose code at the same
+// address differs: the link then leads nowhere, rather than into the other one's code. The
+// address the link is for is the block's own (code->block->pc), which the chain compares: the
+// link holds no copy of it, so that it is 16 bytes on 32-bit hosts (WebAssembly) as on 64-bit
+// ones (refactor/37-ir.md, section 7).
 typedef struct IrInterpLink {
-    uint64_t pc;
     const IrInterpCode *code;
     uint64_t stamp;
 } IrInterpLink;
+_Static_assert(sizeof(IrInterpLink) == 16, "a thread's links are 32 KiB, which WebAssembly never gives back");
+
+// What a thread's links were made under (ir_cache_links): they last while all of it stays. Its
+// `cache` is NULL while there are none to keep.
+typedef struct IrInterpLinkKey {
+    const void *cache;   // whose memory the linked blocks are in (an IrCache)
+    uint64_t aged;       // that cache's count of blocks let go of (IrCache.aged)
+    uint64_t owner;      // the asker the blocks were checked for (IrCacheHost.owner)
+    uint64_t generation; // the asker's mappings (IrCacheHost.generation)
+    uint64_t mode;       // anything else of the engine's that changes what a block runs as
+} IrInterpLinkKey;
 
 // The interpreter's own memory: the values of a block while it runs. One per thread.
 typedef struct IrInterp {
@@ -115,8 +128,7 @@ typedef struct IrInterp {
     IrInterpCode scratch;        // ir_interp_run's
     const GuestWindow *tlb_window;
     uint64_t tlb_gen;
-    uint64_t link_gen;
-    uint8_t link_compat;
+    IrInterpLinkKey link_key;
     IrInterpTlb tlb[IR_INTERP_TLB];
     IrInterpLink links[IR_INTERP_LINKS];
 } IrInterp;
@@ -125,22 +137,22 @@ void ir_interp_init(IrInterp *in);
 void ir_interp_destroy(IrInterp *in);
 static inline void ir_interp_invalidate(IrInterp *in) {
     in->tlb_window = NULL;
-    in->link_gen = 0;
+    in->link_key.cache = NULL; // the links go at the next ir_cache_links
 }
 // Links a jump to `pc` to `code`, the block at `pc` as the caller checked it for this thread now:
 // made from its code, which nothing changes until the caller clears the links. A link lasts while
-// that holds (the caller's to know: ir_interp_links_clear, as when its mappings change) and `code`
-// is not prepared again (IrInterpCode.stamp); the memory of `code` must outlive it.
+// that holds (the caller's to know: ir_cache_links, as when its mappings change) and `code`
+// is not prepared again (IrInterpCode.stamp); the memory of `code` must outlive it. `pc` is
+// code->block->pc.
 static inline void ir_interp_link(IrInterp *in, uint64_t pc, const IrInterpCode *code) {
     IrInterpLink *l = &in->links[(pc ^ (pc >> 12)) & (IR_INTERP_LINKS - 1)];
-    l->pc = pc;
     l->code = code;
     l->stamp = code->stamp;
 }
 // Whether a jump to `pc` is linked to `code` as it is prepared now.
 static inline int ir_interp_linked(const IrInterp *in, uint64_t pc, const IrInterpCode *code) {
     const IrInterpLink *l = &in->links[(pc ^ (pc >> 12)) & (IR_INTERP_LINKS - 1)];
-    return l->pc == pc && l->code == code && l->stamp == code->stamp;
+    return l->code == code && l->stamp == code->stamp && code->block && code->block->pc == pc;
 }
 void ir_interp_links_clear(IrInterp *in);
 

@@ -2584,21 +2584,26 @@ static int lift_a64(void *ctx, IrBlock *b, uint64_t pc) {
     return 0;
 }
 
-// The block at `pc`, kept while its code is unchanged (arch/ir/ir_cache.h). NULL without memory.
-static const IrInterpCode *block_at(WasmProcess *self, uint64_t pc, int compat) {
+// The block cache of the worker this thread runs on now (vmia-mt.wasm: each helper worker has its
+// own); a thread may run on another one at its next step.
+static IrCache *thread_cache(void) {
+    uint32_t wid = tls_worker_id;
+    return wid > 0 && wid < MAX_WASM_WORKERS && worker.helper_cache_ready[wid] ? &worker.helper_caches[wid]
+                                                                               : &worker.cache;
+}
+
+// The block at `pc` in `c` (thread_cache), kept while its code is unchanged (arch/ir/ir_cache.h).
+// NULL without memory.
+static const IrInterpCode *block_at(WasmProcess *self, IrCache *c, uint64_t pc, int compat) {
     int a64 = is_aarch64(self);
     const IrCacheHost host = {
         self, a64 ? wasm_dual_a64_ir_guest() : &x86_ir_guest, fetch, NULL,
         a64 ? lift_a64 : (compat ? lift_compat : lift), &self->generation, writable,
         self->serial | (a64 ? (UINT64_C(1) << 62) : (compat ? (UINT64_C(1) << 63) : 0)),
     };
-    uint32_t wid = tls_worker_id;
-    IrCache *c = (wid > 0 && wid < MAX_WASM_WORKERS && worker.helper_cache_ready[wid])
-                     ? &worker.helper_caches[wid]
-                     : &worker.cache;
     uint64_t before = c->lifts;
     const IrInterpCode *code = ir_cache_block(c, &host, pc);
-    if (wid == 0 && code && c->aged && c->lifts != before) {
+    if (tls_worker_id == 0 && code && c->aged && c->lifts != before) {
         // Leave half a GiB of address space for guest mappings, stacks and
         // the translator. Reclaim excess generations on subsequent misses.
         int low_memory = __builtin_wasm_memory_size(0) >= 57344;
@@ -3065,7 +3070,8 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
             compat = a64 ? 0 : (t->s.compat != 0);
             if (compat) t->s.rip = (uint32_t)t->s.rip;
             uint64_t pc = a64 ? wasm_dual_a64_pc(t->a64) : t->s.rip;
-            const IrInterpCode *code = block_at(self, pc, compat);
+            IrCache *cache = thread_cache();
+            const IrInterpCode *code = block_at(self, cache, pc, compat);
             if (!code) {
                 if (worker.lazy_pending) break;
                 fprintf(stderr, "vmia: no memory for the interpreter's block at %#llx\n", (unsigned long long)pc);
@@ -3081,19 +3087,10 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
                 ir_interp_invalidate(&t->interp);
                 t->interp.tlb_gen = gen;
             }
-            uint64_t aged = (wid > 0 && wid < MAX_WASM_WORKERS && worker.helper_cache_ready[wid])
-                                ? worker.helper_caches[wid].aged
-                                : worker.cache.aged;
-            // Include `wid` and `a64` so threads never follow links from another worker or ISA.
-            uint64_t link_gen = (gen + 1) ^ ((uint64_t)aot.generation << 20) ^ ((uint64_t)aged << 36) ^
-                                ((uint64_t)(self->serial & 0xfffu) << 48) ^ ((uint64_t)(wid + 1) << 56) ^
-                                ((uint64_t)a64 << 61);
-            if (!link_gen) link_gen = 1;
-            if (t->interp.link_gen != link_gen || t->interp.link_compat != (uint8_t)compat) {
-                ir_interp_links_clear(&t->interp);
-                t->interp.link_gen = link_gen;
-                t->interp.link_compat = (uint8_t)compat;
-            }
+            // The links lead into blocks of the cache that gave `code` (not another worker's), made
+            // for this process, ISA and mode, as the AOT images were (aot.generation).
+            ir_cache_links(&t->interp, cache, self->serial, gen,
+                           ((uint64_t)aot.generation << 2) | ((uint64_t)a64 << 1) | (uint64_t)compat);
             if (!ir_interp_linked(&t->interp, pc, code)) {
                 if (!writable(self, pc, code->block->len)) {
                     int ro = 1;

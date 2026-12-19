@@ -385,14 +385,18 @@ static int lift_a64(void *ctx, IrBlock *b, uint64_t pc) {
     return aarch64_lift_block(b, pc, &src, &opt);
 }
 
-static const IrInterpCode *block_at(WasmA64Process *self, uint64_t pc) {
+// The block cache of the worker this thread runs on now (vmia-aarch64-mt.wasm: each helper worker
+// has its own); a thread may run on another one at its next step.
+static IrCache *thread_cache(void) {
+    uint32_t wid = tls_worker_id;
+    return wid > 0 && wid < MAX_WASM_WORKERS && worker.helper_cache_ready[wid] ? &worker.helper_caches[wid]
+                                                                               : &worker.cache;
+}
+
+static const IrInterpCode *block_at(WasmA64Process *self, IrCache *cache, uint64_t pc) {
     const IrCacheHost host = {self, &aarch64_ir_guest, fetch_code, NULL, lift_a64, &self->generation,
                               writable_code, self->serial};
-    uint32_t wid = tls_worker_id;
-    IrCache *c = (wid > 0 && wid < MAX_WASM_WORKERS && worker.helper_cache_ready[wid])
-                     ? &worker.helper_caches[wid]
-                     : &worker.cache;
-    return ir_cache_block(c, &host, pc);
+    return ir_cache_block(cache, &host, pc);
 }
 
 static int memory_read(void *ctx, uint64_t addr, void *out, size_t size) {
@@ -539,7 +543,8 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
             }
         }
         if (!aot_fn) {
-            const IrInterpCode *code = block_at(self, pc);
+            IrCache *cache = thread_cache();
+            const IrInterpCode *code = block_at(self, cache, pc);
             if (!code) {
                 fprintf(stderr, "vmia-aarch64: no memory for block at %#llx\n", (unsigned long long)pc);
                 abort();
@@ -549,16 +554,9 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
                 ir_interp_invalidate(&t->interp);
                 t->interp.tlb_gen = gen;
             }
-            uint32_t wid = tls_worker_id;
-            uint64_t aged = (wid > 0 && wid < MAX_WASM_WORKERS && worker.helper_cache_ready[wid])
-                                ? worker.helper_caches[wid].aged
-                                : worker.cache.aged;
-            uint64_t link_gen = (gen + 1) ^ (aged << 36) ^ ((uint64_t)self->serial << 48);
-            if (!link_gen) link_gen = 1;
-            if (t->interp.link_gen != link_gen) {
-                ir_interp_links_clear(&t->interp);
-                t->interp.link_gen = link_gen;
-            }
+            // The links lead into blocks of the cache that gave `code`: not into another worker's,
+            // whose blocks that worker may have let go of since this thread ran there.
+            ir_cache_links(&t->interp, cache, self->serial, gen, 0);
             if (!ir_interp_linked(&t->interp, pc, code)) {
                 int ro = 1;
                 for (uint32_t r = 0; r < code->block->nranges; ++r)

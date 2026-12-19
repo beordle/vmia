@@ -75,6 +75,15 @@ static void count(IrCache *cache, IrCacheBlock *h) {
     *generation_bytes(cache, h->epoch) += h->bytes;
 }
 
+void ir_cache_links(IrInterp *in, const IrCache *cache, uint64_t owner, uint64_t generation, uint64_t mode) {
+    IrInterpLinkKey *key = &in->link_key;
+    if (key->cache == cache && key->aged == cache->aged && key->owner == owner && key->generation == generation &&
+        key->mode == mode)
+        return;
+    ir_interp_links_clear(in);
+    *key = (IrInterpLinkKey){cache, cache->aged, owner, generation, mode};
+}
+
 // Before a lift, under a budget (ir_cache.h): a new generation begins when the current one holds
 // its share, which costs nothing; past the budget the oldest generations go, one scan of the
 // entries each, until the blocks are within it. A generation that would come round again in

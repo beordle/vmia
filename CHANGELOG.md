@@ -176,6 +176,8 @@ The first public development line. Everything below is new to users of this repo
   about 3.7 GB and a program that keeps making new code ran out of heap. Code no process can reach
   any more is let go of, and beyond a budget (`--debug jit-budget=MIB`, default 64) the oldest is
   evicted and made again when it is hot again; `wineboot`'s heap stays under 25 MB.
+- In the threaded module for AArch64 guests (`vmia-aarch64-mt.wasm`), a thread that moved to
+  another worker no longer chains into blocks that worker has since freed.
 - In the browser page, Node and `--debug interp`, `int n` for a vector a 64-bit process may not
   use reports the kernel's error code (`n << 3 | 2`), `int 4` is SIGSEGV after the instruction and
   `icebp` is SIGTRAP, as on Linux. Wine reads that error code (`dlls/ntdll/unix/signal_x86_64.c`,

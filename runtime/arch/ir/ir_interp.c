@@ -639,8 +639,7 @@ chain_common:
     ++executed;
     if (executed < fuel && !code->block->term.no_chain) {
         const IrInterpLink *lk = &in->links[(addr ^ (addr >> 12)) & (IR_INTERP_LINKS - 1)];
-        if (lk->pc == addr && lk->code && lk->stamp == lk->code->stamp && lk->code->block &&
-            lk->code->block->pc == addr) {
+        if (lk->code && lk->stamp == lk->code->stamp && lk->code->block && lk->code->block->pc == addr) {
             const IrInterpCode *next = lk->code;
             if (next->nslots > in->capacity) {
                 if (grow((void **)&in->values, &in->capacity, next->nslots, sizeof *in->values)) {
