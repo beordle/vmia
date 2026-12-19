@@ -1332,6 +1332,13 @@ static int hybrid_scan_page_bytes(X86ShadowSpace *engine, const unsigned char *b
 }
 
 static int hybrid_check_page_locked(X86ShadowSpace *engine, uint64_t page, uint64_t guest_rip) {
+    // Native guest code is code below hybrid_arena_end: the host's signal shells switch FS back to
+    // the worker's for a PC there (above it, only for an instruction fetch's fault), its system
+    // call filter traps only calls from there, and x86_shadow_steer knows a native thread by it.
+    // A page above (a guest may map one at an address of its own: Wine maps a Windows program's
+    // image at 0x7ff7xxxxxxxx) stays in shadow: there a kick or a fault would reach the worker's
+    // handlers with the guest's FS, which then find no guest thread (refactor/44-hybrid-native.md).
+    if (page >= engine->host.hybrid_arena_end) return 0;
     HybridPage **slot = hybrid_page_slot(engine, page);
     if (*slot) return (*slot)->state == HYBRID_STATE_NATIVE;
     if (!guest_memory_region_near(engine->host.memory, page, &engine->last_region)) return 0;
@@ -3060,7 +3067,11 @@ int x86_shadow_steer(X86ThreadState *state, GuestContext *regs) {
 int x86_shadow_catch_fault(X86ThreadState *state, GuestContext *regs, const X86ShadowSignal *signal) {
     X86ShadowSpace *engine = state->engine;
     uintptr_t pc = regs->rip;
-    if (!engine || !engine->host.safe_point || (!in_bank(engine, pc) && !(engine->host.protect_exec && pc < engine->host.hybrid_arena_end)))
+    // Native guest code: below the arena, or wherever the host's signal shell took the thread from
+    // native code (an instruction fetch's PC is its target's, which may be above the arena).
+    int native = engine && engine->host.protect_exec &&
+                 (pc < engine->host.hybrid_arena_end || state->in_native_fs == X86_NATIVE_FS_SIGNAL);
+    if (!engine || !engine->host.safe_point || (!in_bank(engine, pc) && !native))
         return 0;
     state->fault_pc = pc;
     state->fault_signal = signal->signal;

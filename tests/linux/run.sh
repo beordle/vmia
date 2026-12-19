@@ -114,6 +114,10 @@ fi
 # string instructions and XLAT with FS/GS (the engine's). Self-checking; the native kernel is its
 # oracle.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/seg_addr32.c" -o "$out/seg_addr32"
+# Read-write-execute code above the worker's arena (MM_ARENA_END), as Wine maps a Windows program's
+# image, calling into its next page: the hybrid engine runs no page natively there
+# (refactor/44-hybrid-native.md). Self-checking; the native kernel is its oracle.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/hybrid_high.c" -o "$out/hybrid_high"
 # Blocking reads and writes that wait and are woken (runtime/refactor/34-wasm.md, section 7).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/park.c" -o "$out/park"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/net_park.c" -o "$out/net_park"
@@ -1067,6 +1071,15 @@ for window in linear gs-slot gs-reg chunked interp; do
     expect "shadow-seg_addr32-$window" 0 $run $settings --root / "$out/seg_addr32"
     expect_line "shadow-seg_addr32-$window" stdout "seg_addr32 ok"
 done
+# Code above the arena: native first (the oracle), then under the worker as it runs by default (hybrid
+# on, where the host's CPU passed its audit) and with hybrid asked for. A page there run natively
+# ended the worker with SIGSEGV at the call into the next page (pc == address, error 0x15).
+expect hybrid_high-native 0 "$out/hybrid_high"
+expect_line hybrid_high-native stdout "hybrid_high ok"
+expect "shadow-hybrid_high" 0 $run --root / "$out/hybrid_high"
+expect_line "shadow-hybrid_high" stdout "hybrid_high ok"
+expect "shadow-hybrid_high-hybrid" 0 $run --debug shadow-hybrid --root / "$out/hybrid_high"
+expect_line "shadow-hybrid_high-hybrid" stdout "hybrid_high ok"
 # A gather with 0x67 and GS: the IR's (the shadow engine refuses it, refactor/90-known-defects.md).
 expect seg_addr32-gather-native 0 "$out/seg_addr32" gather
 expect_line seg_addr32-gather-native stdout "seg_addr32 gather ok"

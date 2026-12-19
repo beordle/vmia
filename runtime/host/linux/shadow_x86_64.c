@@ -59,7 +59,11 @@ _Static_assert(offsetof(LinuxGuestThread, hybrid_r11) == 0x20, "thread block: hy
 _Static_assert(offsetof(LinuxGuestThread, hybrid_target) == 0x38, "thread block: hybrid_target");
 _Static_assert(offsetof(LinuxGuestThread, hybrid_rax) == 0x40, "thread block: hybrid_rax");
 _Static_assert(offsetof(ucontext_t, uc_mcontext.gregs[REG_RIP]) == 168, "ucontext: REG_RIP");
+_Static_assert(offsetof(ucontext_t, uc_mcontext.gregs[REG_ERR]) == 192, "ucontext: REG_ERR");
+_Static_assert(offsetof(ucontext_t, uc_mcontext.gregs[REG_TRAPNO]) == 200, "ucontext: REG_TRAPNO");
 _Static_assert((MM_ARENA_END >> 32) == 0x5000, "MM_ARENA_END >> 32");
+_Static_assert(X86_NATIVE_FS_HOST == 0 && X86_NATIVE_FS_GUEST == 1 && X86_NATIVE_FS_SIGNAL == 2,
+               "the signal shells' in_native_fs values");
 
 enum {
     PAGE_BYTES = 4096,
@@ -958,7 +962,32 @@ __asm__(
     "    lea linux_hybrid_fs_window_start(%rip), %rax\n"
     "    sub %rax, %r10\n"
     "    cmp $(linux_hybrid_fs_window_end - linux_hybrid_fs_window_start), %r10\n"
-    "    jae \\target\n"
+    "    jb 1f\n"
+    // The worker's own code, unless native guest code jumped here, which is where an instruction
+    // fetch faults: guest memory above the arena (a guest's MAP_FIXED). A SIGSEGV of a #PF (trap
+    // 14) whose error code has instruction fetch (16) asks which thread it is: a guest thread's
+    // GS is its thread block, any other's is 0 (arch_prctl(ARCH_GET_GS); rare and cheap beside
+    // the fault).
+    "    cmp $11, %edi\n"
+    "    jne \\target\n"
+    "    cmpq $14, 200(%rdx)\n"
+    "    jne \\target\n"
+    "    testb $0x10, 192(%rdx)\n"
+    "    jz \\target\n"
+    "    push %rdi\n"
+    "    push %rsi\n"
+    "    push %rdx\n"
+    "    push $0\n"
+    "    mov $158, %eax\n"
+    "    mov $0x1004, %edi\n"
+    "    mov %rsp, %rsi\n"
+    "    syscall\n"
+    "    pop %rax\n"
+    "    pop %rdx\n"
+    "    pop %rsi\n"
+    "    pop %rdi\n"
+    "    test %rax, %rax\n"
+    "    jz \\target\n"
     "1:\n"
     "    push %rbx\n"
     "    push %r12\n"
@@ -969,7 +998,9 @@ __asm__(
     "    jz 2f\n"
     "    cmpl $0, 3496(%r12)\n"
     "    je 2f\n"
-    "    movl $0, 3496(%r12)\n"
+    // The handler sees 2 in in_native_fs: FS is the worker's again, and the signal interrupted
+    // native guest code (wherever its PC is: an instruction fetch's is the target's).
+    "    movl $2, 3496(%r12)\n"
     "    mov 3488(%r12), %r13\n"
     "    cmpl $0, 3500(%r12)\n"
     "    je 10f\n"
@@ -998,6 +1029,7 @@ __asm__(
     "    sub %rax, %r10\n"
     "    cmp $(linux_hybrid_fs_window_end - linux_hybrid_fs_window_start), %r10\n"
     "    jb linux_hybrid_sig_return_native\n"
+    "    movl $0, 3496(%r12)\n"
     "3:\n"
     "    pop %r13\n"
     "    pop %r12\n"
@@ -1037,12 +1069,16 @@ void linux_hybrid_on_fault_c(int signal, siginfo_t *info, void *context) {
     }
     if (signal == SIGSEGV && info->si_code == SEGV_ACCERR) {
         // Experimental (--debug shadow-hybrid): instruction fetch on an NX guest shadow page
-        // from native code (PF_INSTR = 0x10). Enter the shadow translation directly.
+        // from native code (PF_INSTR = 0x10). Enter the shadow translation directly. The target
+        // may be above the arena (guest memory at an address of its own), where the signal shell
+        // left 2 in in_native_fs for a thread it took from native code.
         const ucontext_t *uc = context;
         uintptr_t rip = (uintptr_t)uc->uc_mcontext.gregs[REG_RIP];
         uintptr_t faddr = (uintptr_t)info->si_addr;
-        if ((uc->uc_mcontext.gregs[REG_ERR] & 0x10) && rip < MM_ARENA_END && faddr - rip < 16) {
-            X86ThreadState *own = thread_state(linux_thread_current());
+        X86ThreadState *from = thread_state(linux_thread_current());
+        int from_native = from && from->in_native_fs == X86_NATIVE_FS_SIGNAL;
+        if ((uc->uc_mcontext.gregs[REG_ERR] & 0x10) && (rip < MM_ARENA_END || from_native) && faddr - rip < 16) {
+            X86ThreadState *own = from;
             LinuxEngineSpace *eng = own ? (LinuxEngineSpace *)((ShadowThread *)own)->space : NULL;
             uint64_t rsp = (uint64_t)uc->uc_mcontext.gregs[REG_RSP];
             uintptr_t pc = eng ? x86_shadow_hybrid_enter(eng->shadow, own, (uint64_t)rip, (uint64_t)faddr, rsp) : 0;

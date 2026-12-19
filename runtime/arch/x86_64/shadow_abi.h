@@ -107,6 +107,12 @@ extern uint32_t x86_darwin_state_offset;
 // --debug shadow-hybrid native entry and signal assembly shells (host/linux/shadow_x86_64.c).
 #define X86_HOST_FS 3488
 #define X86_IN_NATIVE_FS 3496
+// X86ThreadState.in_native_fs: FS is the worker's (0); FS is the guest's, the thread runs native
+// guest code or is on its way in or out (1); a signal's shell has made FS the worker's again for
+// the handler of a signal that interrupted native guest code (2), until the handler returns.
+#define X86_NATIVE_FS_HOST 0
+#define X86_NATIVE_FS_GUEST 1
+#define X86_NATIVE_FS_SIGNAL 2
 #define X86_HAS_FSGSBASE 3500
 #define X86_HYBRID_SAVE 3504
 // Whether the thread's guest has AMD's x87 pointers (X86ThreadState.x87_capture), and 28 bytes

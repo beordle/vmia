@@ -96,6 +96,11 @@ The first public development line. Everything below is new to users of this repo
 
 ### Fixed
 
+- On Linux x86-64, a guest whose code jumps into code it mapped at an address of its own above
+  vmia's arena (`0x5000_0000_0000`), or writes and runs code there, no longer ends with vmia's own
+  SIGSEGV (or hangs): Wine 12 maps a Windows program's image there, and Bambu Connect (an Electron
+  app) ended so while it started. A jump there into memory that is not executable is now
+  the guest's SIGSEGV, as on Linux.
 - On Linux, a guest's extended-attribute calls (`setxattr`, `getxattr`, `listxattr`, `removexattr`
   and their `l` and `f` forms) on files in host directories no longer end the whole instance with
   `SIGSYS` (status 159): `apk add` of a package that sets a file capability
