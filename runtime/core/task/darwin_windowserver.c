@@ -699,7 +699,11 @@ int darwin_windowserver_rpc(KernelTask *task, uint64_t send_address,
             uint32_t target_wid = ws_active_wid;
             if (ev.win_id > 0x40000001u) {
                 target_wid = ev.win_id - 0x40000000u;
-                if (!ws_find_window(target_wid)) break; // wait until target window is created
+                if (!ws_find_window(target_wid)) {
+                    // Drop stale event for destroyed/unknown window to avoid head-of-line deadlock.
+                    (void)kernel_darwin_windowserver_pop_event(&ev);
+                    continue;
+                }
             }
             if (!kernel_darwin_windowserver_pop_event(&ev)) break;
             unsigned char rec[MAX_REC];
@@ -785,8 +789,10 @@ int darwin_windowserver_rpc(KernelTask *task, uint64_t send_address,
             double rect[4] = {0};
             if (!guest_copy_in(memory, send_address + 32, rect, sizeof(rect)) &&
                 rect[2] > 0.0 && rect[3] > 0.0) {
+                double top_y = 1080.0 - (rect[1] + rect[3]);
+                if (top_y < 0.0) top_y = 0.0;
                 ws_win_x = rect[0];
-                ws_win_y = rect[1];
+                ws_win_y = top_y;
                 ws_win_w = rect[2];
                 ws_win_h = rect[3];
                 // Match the window this rect belongs to: prefer the earliest uninitialized
@@ -802,7 +808,7 @@ int darwin_windowserver_rpc(KernelTask *task, uint64_t send_address,
                 else win = ws_find_window(ws_active_wid);
                 if (win) {
                     win->x = rect[0];
-                    win->y = rect[1];
+                    win->y = top_y;
                     win->w = rect[2];
                     win->h = rect[3];
                     kernel_darwin_windowserver_set_window_logical_size(win->wid, (uint32_t)rect[2], (uint32_t)rect[3]);
@@ -1090,10 +1096,14 @@ int darwin_windowserver_has_event_port(void) {
 void darwin_windowserver_poll_events(KernelTask *task, const DarwinHost *darwin) {
     if (!task || !task->process || !ws_event_port || ws_next_wid == 1000) return;
     DarwinVirtualEvent next_ev;
-    if (!kernel_darwin_windowserver_peek_event(&next_ev)) return;
-    if (next_ev.win_id > 0x40000001u) {
-        if (!ws_find_window(next_ev.win_id - 0x40000000u)) return;
+    while (kernel_darwin_windowserver_peek_event(&next_ev)) {
+        if (next_ev.win_id > 0x40000001u && !ws_find_window(next_ev.win_id - 0x40000000u)) {
+            (void)kernel_darwin_windowserver_pop_event(&next_ev);
+            continue;
+        }
+        break;
     }
+    if (!kernel_darwin_windowserver_peek_event(&next_ev)) return;
     DarwinAbiState *state = &task->process->darwin;
     DarwinPort *ep = darwin_port(state, ws_event_port);
     if (!ep || ep->kind != DARWIN_PORT_RECEIVE) return;

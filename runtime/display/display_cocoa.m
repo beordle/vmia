@@ -337,6 +337,9 @@ static void release_frame_slot_locked(VmiaFrameSlot *slot) {
         NSPoint p = [self surfacePointForEvent:e];
         if (fabs(p.x - _titlebarDownPt.x) >= 4.0 || fabs(p.y - _titlebarDownPt.y) >= 4.0) {
             _titlebarDragArmed = NO;
+            // performWindowDragWithEvent: consumes mouseUp: inside host WindowServer,
+            // so release the guest's left button first to keep buttons_held balanced.
+            [self sendButton:DISPLAY_BTN_LEFT pressed:0 event:e];
             [self.window performWindowDragWithEvent:_lastMouseDown];
             return;
         }

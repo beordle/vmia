@@ -755,6 +755,8 @@ static NSEvent *vmia_fix_event(NSApplication *app, NSEvent *event, BOOL *consume
                     raw.y >= -4.0 && raw.y <= f.size.height + 4.0) {
                     NSPoint fixedLoc = NSMakePoint(raw.x, f.size.height - raw.y);
                     if (fabs(loc.x - fixedLoc.x) > 0.5 || fabs(loc.y - fixedLoc.y) > 0.5) {
+                        NSInteger clicks = (et == NSEventTypeMouseMoved) ? 0 : event.clickCount;
+                        float press = (et == NSEventTypeMouseMoved) ? 0.0f : event.pressure;
                         NSEvent *fixed = [NSEvent mouseEventWithType:et
                                                             location:fixedLoc
                                                        modifierFlags:event.modifierFlags
@@ -762,8 +764,8 @@ static NSEvent *vmia_fix_event(NSApplication *app, NSEvent *event, BOOL *consume
                                                         windowNumber:w.windowNumber
                                                              context:nil
                                                          eventNumber:event.eventNumber
-                                                          clickCount:event.clickCount
-                                                            pressure:event.pressure];
+                                                          clickCount:clicks
+                                                            pressure:press];
                         if (fixed) event = fixed;
                     }
                 }
@@ -775,17 +777,27 @@ static NSEvent *vmia_fix_event(NSApplication *app, NSEvent *event, BOOL *consume
 
 static NSEvent *vmia_swizzled_nextEvent(NSApplication *self, SEL _cmd, NSEventMask mask,
                                         NSDate *expiration, NSRunLoopMode mode, BOOL deqFlag) {
-    NSEvent *ev = ((NSEvent *(*)(id, SEL, NSEventMask, NSDate *, NSRunLoopMode, BOOL))g_orig_nextEvent)(
-        self, _cmd, mask, expiration, mode, deqFlag);
-    if (!ev) return nil;
-    BOOL consumed = NO;
-    NSEvent *fixed = vmia_fix_event(self, ev, &consumed);
-    if (consumed) return nil;
-    if (fixed && (fixed.type == NSEventTypeLeftMouseUp || fixed.type == NSEventTypeLeftMouseDown ||
-                  fixed.type == NSEventTypeKeyDown)) {
-        vmia_schedule_tick(YES);
+    for (int guard = 0; guard < 16; ++guard) {
+        NSEvent *ev = ((NSEvent *(*)(id, SEL, NSEventMask, NSDate *, NSRunLoopMode, BOOL))g_orig_nextEvent)(
+            self, _cmd, mask, expiration, mode, deqFlag);
+        if (!ev) return nil;
+        BOOL consumed = NO;
+        NSEvent *fixed = vmia_fix_event(self, ev, &consumed);
+        if (consumed) {
+            if (!deqFlag) {
+                // Remove consumed synthetic focus event even when caller only peeked.
+                (void)((NSEvent *(*)(id, SEL, NSEventMask, NSDate *, NSRunLoopMode, BOOL))g_orig_nextEvent)(
+                    self, _cmd, mask, [NSDate distantPast], mode, YES);
+            }
+            continue;
+        }
+        if (fixed && (fixed.type == NSEventTypeLeftMouseUp || fixed.type == NSEventTypeLeftMouseDown ||
+                      fixed.type == NSEventTypeKeyDown)) {
+            vmia_schedule_tick(YES);
+        }
+        return fixed;
     }
-    return fixed;
+    return nil;
 }
 
 static void vmia_swizzled_sendEvent(NSApplication *self, SEL _cmd, NSEvent *event) {

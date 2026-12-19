@@ -132,6 +132,14 @@ tasks:
           runtime/core/task/darwin_xpc.c \
           $SRCS $MBEDTLS_SRCS -lpthread -o "$VMIA_MOON_OUT/test_darwin_compat"
         "$VMIA_MOON_OUT/test_darwin_compat"
+        # shellcheck disable=SC2086
+        DARWIN_SRCS="$(runtime_sources runtime abi-darwin)"
+        cc -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-deprecated-declarations \
+          -fsanitize=address,undefined -fno-sanitize-recover=all \
+          -Iruntime -Iruntime/core -Itests/core $CFLAGS $MBEDTLS_CFLAGS \
+          tests/core/test_darwin_windowserver.c \
+          $DARWIN_SRCS $SRCS $MBEDTLS_SRCS -lpthread -o "$VMIA_MOON_OUT/test_darwin_windowserver"
+        "$VMIA_MOON_OUT/test_darwin_windowserver"
       fi
     inputs:
       - 'runtime/core/**/*'
