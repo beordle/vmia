@@ -627,14 +627,6 @@ static void vmia_compositor_start(void) {
                         [[NSRunLoop mainRunLoop] addTimer:g_timer forMode:NSRunLoopCommonModes];
                     }
                 }];
-    [[NSNotificationCenter defaultCenter]
-        addObserverForName:NSWindowDidUpdateNotification
-                    object:nil
-                     queue:[NSOperationQueue mainQueue]
-                usingBlock:^(NSNotification *note) {
-                    (void)note;
-                    vmia_schedule_tick(NO);
-                }];
 }
 
 __attribute__((constructor))
