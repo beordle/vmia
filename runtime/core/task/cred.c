@@ -401,6 +401,14 @@ int kernel_cred_may_delete(const KernelCredentials *cred, const KernelStat *dir,
     return -LINUX_EPERM;
 }
 
+uint32_t kernel_mode_without_privs(uint32_t mode) {
+    uint32_t bits = mode & 07777;
+    if ((mode & MODE_TYPE) == MODE_DIRECTORY) return bits;
+    bits &= ~(uint32_t)MODE_SETUID;
+    if (bits & MODE_GROUP_EXECUTE) bits &= ~(uint32_t)MODE_SETGID;
+    return bits;
+}
+
 int kernel_cred_may_chmod(const KernelCredentials *cred, const KernelStat *file, uint32_t *mode) {
     if (!kernel_cred_owns(cred, file->uid)) return -LINUX_EPERM;
     if ((*mode & MODE_SETGID) && !kernel_cred_in_group(cred, file->gid) && !kernel_cred_capable(cred, KERNEL_CAP_FSETID))
@@ -416,14 +424,9 @@ int kernel_cred_may_chown(const KernelCredentials *cred, const KernelStat *file,
     if (*gid != KEEP && !capable &&
         !(cred->fsuid == file->uid && (new_gid == file->gid || kernel_cred_in_group(cred, new_gid))))
         return -LINUX_EPERM;
-    uint32_t new_mode = file->mode & 07777;
-    if ((file->mode & MODE_TYPE) != MODE_DIRECTORY) {
-        new_mode &= ~(uint32_t)MODE_SETUID;
-        if (new_mode & MODE_GROUP_EXECUTE) new_mode &= ~(uint32_t)MODE_SETGID;
-    }
     *uid = new_uid;
     *gid = new_gid;
-    *mode = new_mode;
+    *mode = kernel_mode_without_privs(file->mode);
     return 0;
 }
 

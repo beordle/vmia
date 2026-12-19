@@ -166,6 +166,10 @@ int kernel_cred_may_create(const KernelCredentials *cred, const KernelStat *dir)
 int kernel_cred_may_delete(const KernelCredentials *cred, const KernelStat *dir, const KernelStat *victim);
 // chmod of a file with stat `file` to *mode (07777): -EPERM for one the caller may not change;
 // drops S_ISGID from *mode where Linux does.
+// The mode bits (07777) of `mode` that a write, a change of size or a chown leaves (Linux's
+// should_remove_suid and setattr_should_drop_sgid): S_ISUID goes, and S_ISGID where group execute
+// is set (without it S_ISGID marks mandatory locking, and stays). A directory keeps both.
+uint32_t kernel_mode_without_privs(uint32_t mode);
 int kernel_cred_may_chmod(const KernelCredentials *cred, const KernelStat *file, uint32_t *mode);
 // chown of a file with stat `file` to *uid and *gid (KERNEL_ID_KEEP keeps one): -EPERM, or 0 with
 // the owner, group and mode (07777) the file gets.

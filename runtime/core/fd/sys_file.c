@@ -40,7 +40,6 @@ enum {
     MODE_DIRECTORY = 0040000,
     MODE_CHARACTER = 0020000,
     MODE_FIFO = 0010000,
-    MODE_SETUID = 04000,
     MODE_SETGID = 02000,
     MODE_SETUGID = 06000,
 };
@@ -1889,25 +1888,26 @@ static int set_open_flags(const GuestFdResource *resource, unsigned flags) {
 }
 
 // What a change of a regular file's size takes from it, as Linux's do_truncate does
-// (setattr_should_drop_suidgid): its set-user-ID bit, and its set-group-ID bit where group execute
-// makes it one, unless the caller has CAP_FSETID. A file system with an owner of its own (the
-// host's) may have dropped them itself; one in the kernel's memory (tmpfs) has not. Linux drops
-// them in the change itself, which no owner check stands in front of: a file system that refuses
-// this chmod leaves them (best effort).
-static void drop_setugid(const GuestFdResource *resource) {
+// (kernel_mode_without_privs), unless the caller has CAP_FSETID, for a file system that does not
+// do it itself in the change (KernelFileOps.removes_privs): a host's file, whose mode the host
+// orders and core/ cannot change in the same step. Linux drops them in the change itself, which no
+// owner check stands in front of: a file system that refuses this chmod leaves them.
+static void remove_privs(const GuestFdResource *resource) {
     const KernelFileOps *ops = resource->ops;
     KernelStat status;
-    if (!ops || !ops->chmod || stat_resource(resource, &status) || (status.mode & MODE_TYPE) != MODE_REGULAR) return;
-    uint32_t drop = (status.mode & MODE_SETUID) | ((status.mode & (MODE_SETGID | 010)) == (MODE_SETGID | 010) ? MODE_SETGID : 0);
-    if (drop && !kernel_cred_capable(caller(), KERNEL_CAP_FSETID))
-        (void)ops->chmod(resource->metadata, status.mode & 07777 & ~drop);
+    if (!ops || ops->removes_privs || !ops->chmod || stat_resource(resource, &status) ||
+        (status.mode & MODE_TYPE) != MODE_REGULAR)
+        return;
+    uint32_t mode = kernel_mode_without_privs(status.mode);
+    if (mode != (status.mode & 07777) && !kernel_cred_capable(caller(), KERNEL_CAP_FSETID))
+        (void)ops->chmod(resource->metadata, mode);
 }
 
 static int64_t sys_ftruncate(KernelFiles *files, const uint64_t args[6]) {
     if ((int64_t)args[1] < 0) return -LINUX_EINVAL;
     WITH_SLOT(files, args[0], ftruncate, -LINUX_EINVAL)
     int64_t result = resource->ops->ftruncate(object, (int64_t)args[1]);
-    if (!result) drop_setugid(resource);
+    if (!result) remove_privs(resource);
     return result;
 }
 
@@ -1945,7 +1945,7 @@ static int64_t sys_truncate(KernelFiles *files, const GuestMemory *memory, const
     if (!error)
         error = resource->ops && resource->ops->ftruncate ? resource->ops->ftruncate(resource->metadata, (int64_t)args[1])
                                                           : -LINUX_EINVAL;
-    if (!error) drop_setugid(resource);
+    if (!error) remove_privs(resource);
     kernel_opened_release(&opened);
     return error;
 }
@@ -1968,7 +1968,9 @@ static int64_t sys_fallocate(KernelFiles *files, const uint64_t args[6]) {
         return -LINUX_ENODEV;
     if ((guest_resource_open_flags(resource) & KOPEN_ACCMODE) == KOPEN_RDONLY) return -LINUX_EBADF;
     if (args[1] & KEEP_SIZE || offset + length <= status.size) return 0;
-    return resource->ops->ftruncate(resource->metadata, offset + length);
+    error = resource->ops->ftruncate(resource->metadata, offset + length);
+    if (!error) remove_privs(resource);
+    return error;
 }
 
 static int64_t sys_fsync(KernelFiles *files, const uint64_t args[6]) {

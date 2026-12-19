@@ -218,6 +218,13 @@ typedef struct KernelFileOps {
     int64_t (*readlink)(void *obj, char *out, size_t cap);
     int (*statfs)(void *obj, KernelStatfs *out);
     int (*fsync)(void *obj, int data_only);
+    // Whether the file system takes the privileges from a regular file itself, under the lock its
+    // mode changes take, in each write and change of size by a caller without CAP_FSETID (Linux's
+    // file_remove_privs in write_iter, setattr's ATTR_KILL_SUID: kernel_mode_without_privs), as
+    // tmpfs does. Otherwise core/ does it after a truncate, ftruncate or fallocate that grows the
+    // file, from its stat and through chmod (core/fd/sys_file.c, remove_privs): a host's file,
+    // whose host drops its own bits on write.
+    unsigned removes_privs;
     // Change the inode's mode. The caller of fchmod filters O_PATH; pathname operations can
     // reach the inode through a magic link or with fchmodat2(AT_EMPTY_PATH).
     int (*chmod)(void *obj, uint32_t mode);

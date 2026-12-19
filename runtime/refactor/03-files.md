@@ -836,12 +836,23 @@ macOS 的实现返回两个宿主管道 fd 包成的流对象（取自 `pipe_gue
 信号打断或进程退出时停车放掉引用。`read`、`write`、`readv`、`writev`（`core/syscall.c`）、`ioctl`、
 `sendfile`、`copy_file_range`、`splice`、`tee` 都走它，原来各自的 `park_close_file`、`ioctl_park_tag` 删掉了。
 
-### 改文件长度去掉 set-user-ID（`drop_setugid`）
+### 写和改长度去掉特权位（`removes_privs`）
 
-`truncate` 和 `ftruncate` 成功后，普通文件的 set-user-ID 位、以及有组执行位时的 set-group-ID 位被去掉，调用者
-有 `CAP_FSETID` 时保留，按 Linux 的 `setattr_should_drop_suidgid`。宿主的文件系统可能已经自己去掉（宿主进程
-没有 `CAP_FSETID` 时），tmpfs 这类内核内存里的文件系统靠这一步。Linux 在同一次属性修改里做，不经属主检查；
-这里是一次 `chmod`，文件系统拒绝时位留着（尽力而为）。`write` 不去：每次写都要多一次 `stat`，没有做。
+普通文件被写、或长度被改（`truncate`、`ftruncate`、让文件变长的 `fallocate`）时，调用者没有 `CAP_FSETID`，
+set-user-ID 位去掉，有组执行位时 set-group-ID 位也去掉（`kernel_mode_without_privs`，`core/task/cred.h`；
+`chown` 用同一条规则），按 Linux 的 `file_remove_privs` 和 `ATTR_KILL_SUID`。
+
+谁来做，看文件系统（`KernelFileOps.removes_privs`）：
+- **文件系统自己做**（tmpfs）：在写和改长度的同一次修改里、持着 `chmod` 也要拿的锁改模式，相当于 Linux 在
+  inode 锁下做。这样旁边的 `chmod` 不会被覆盖或丢掉；之前是 core 先 `stat` 再 `chmod`，中间的 `chmod` 会被
+  旧模式写回。调用者取自 `kernel_cred_current()`；core 自己发起、没有调用者的修改（恢复快照等）保留这些位。
+- **core 做**（宿主的文件）：改长度成功后从 `stat` 算出新模式，经 `chmod` 写回（`sys_file.c` 的
+  `remove_privs`）。宿主的模式由宿主排序，core 没法在同一步改；文件系统拒绝这次 `chmod` 时位留着。写不去：
+  每次写多一次 `stat`（宿主文件还要读属主记录）太贵；宿主进程没有 `CAP_FSETID` 时宿主自己会去掉宿主上的位，
+  但这是 worker 在宿主上的身份，不是客体调用者的，有 `CAP_FSETID` 的客体也会被去掉。
+
+检查：`tests/linux/cred.c` 的 `remove-privs`（宿主目录，改长度）和 `remove-privs-tmpfs`（`/dev/shm`，加上写），
+本机与 worker 一致；改之前 worker 在 tmpfs 的写上失败。
 
 ### `statx` 的挂载号和 `STATX_ATTR_MOUNT_ROOT`
 

@@ -75,7 +75,7 @@ static int finish(void) {
 
 // ---- Capabilities, as the system calls take them -------------------------------------------------
 
-enum { CAP_V3 = 0x20080522, CAP_CHOWN = 0, CAP_DAC_OVERRIDE = 1, CAP_KILL = 5, CAP_SETUID = 7, CAP_NET_RAW = 13 };
+enum { CAP_V3 = 0x20080522, CAP_CHOWN = 0, CAP_DAC_OVERRIDE = 1, CAP_FSETID = 4, CAP_KILL = 5, CAP_SETUID = 7, CAP_NET_RAW = 13 };
 
 typedef struct {
     uint32_t version;
@@ -355,6 +355,43 @@ static int child_new_owner(const char *unused) {
     return 0;
 }
 
+// A change of size, and in /dev/shm (tmpfs) a write, by a caller without CAP_FSETID takes
+// S_ISUID, and S_ISGID where group execute is set; with it, both stay (Linux's
+// file_remove_privs and ATTR_KILL_SUID). `where` holds the file; `writes` whether writes are
+// checked too: on a host's file vmia leaves a write to the host's own rule.
+static int mode_is(int fd, mode_t mode) {
+    struct stat status;
+    return !fstat(fd, &status) && (status.st_mode & 07777) == mode;
+}
+
+static int remove_privs_in(const char *where, int writes) {
+    char file[600];
+    snprintf(file, sizeof(file), "%s/privs", where);
+    unlink(file);
+    int fd = open(file, O_CREAT | O_RDWR, 0644);
+    if (fd < 0) return 1;
+    Caps caps;
+    if (get_caps(0, &caps)) return 2;
+    caps.effective &= ~BIT(CAP_FSETID);
+    if (set_caps(&caps)) return 3;
+    if (fchmod(fd, 06755) || ftruncate(fd, 10) || !mode_is(fd, 0755)) return 4;
+    if (fchmod(fd, 06745) || ftruncate(fd, 5) || !mode_is(fd, 02745)) return 5; // no group execute
+    if (fchmod(fd, 04755) || truncate(file, 1) || !mode_is(fd, 0755)) return 6;
+    if (writes && (fchmod(fd, 06755) || write(fd, "x", 1) != 1 || !mode_is(fd, 0755))) return 7;
+    caps.effective |= BIT(CAP_FSETID);
+    if (set_caps(&caps)) return 8;
+    if (fchmod(fd, 06755) || ftruncate(fd, 3) || !mode_is(fd, 06755)) return 9;
+    if (writes && (write(fd, "y", 1) != 1 || !mode_is(fd, 06755))) return 10;
+    close(fd);
+    return unlink(file) ? 11 : 0;
+}
+
+static int child_remove_privs(const char *where) { return remove_privs_in(where, 0); }
+static int child_remove_privs_tmpfs(const char *unused) {
+    (void)unused;
+    return remove_privs_in("/dev/shm", 1);
+}
+
 static int run_root(const char *where) {
     snprintf(dir, sizeof(dir), "%s", where);
     report("root-ids", getuid() == 0 && geteuid() == 0 && getgid() == 0 && getegid() == 0 && ids_are(0, 0, 0),
@@ -392,6 +429,8 @@ static int run_root(const char *where) {
     if (fd >= 0) close(fd);
     report("root-exec-bits", access(secret, X_OK) == -1 && errno == EACCES && !chmod(secret, 0600), "access X_OK");
     in_child("eacces", child_eacces, NULL);
+    in_child("remove-privs", child_remove_privs, dir);
+    in_child("remove-privs-tmpfs", child_remove_privs_tmpfs, NULL);
 
     char sticky[600], victim[600];
     path_in(sticky, sizeof(sticky), "sticky");
