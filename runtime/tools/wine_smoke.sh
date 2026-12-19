@@ -18,7 +18,9 @@
 # the AF_UNIX test (tests/linux/unix.c), the POSIX shared memory test (tests/linux/shm.c), the
 # process creation test (tests/linux/spawn.c, vfork among it), and the credential checks
 # (tests/linux/cred.c) that need no fork, and the object scope checks (tests/linux/scope.c), with
-# their own list of known failures, and vmia exec in a named instance (tests/linux/exec.c).
+# their own list of known failures, and vmia exec in a named instance (tests/linux/exec.c). Where
+# Xvfb is, the instance's screen (--gui=screen=) in a window of the Win32 display, clicked through
+# XTest (tests/windows/xscreen.py).
 # The signal frame checks (smoke xstate) run on x86-64-v2, x86-64-v3 when the host has AVX, and the
 # host's own CPU, which must give what the host kernel gives.
 #
@@ -687,6 +689,38 @@ pack_rootfs(Path(sys.argv[2]), Path(sys.argv[3]).resolve(), (".",))' "$runtime/t
     fi
 else
     printf 'wine smoke: overlay checks skipped (no python3 to pack a rootfs)\n'
+fi
+# The instance's screen (--gui=screen=WxH,wayland=off; refactor/40-display.md, section 8) in a
+# window of the Win32 display, which wine draws in an Xvfb of its own: tests/android/screen.c paints
+# the framebuffer red and blue, tests/windows/xscreen.py finds the red and clicks in it through XTest,
+# and the click is a finger on the touchscreen ("screen ok").
+xvfb=$(command -v Xvfb || :)
+if [ -n "$xvfb" ] && command -v python3 >/dev/null 2>&1; then
+    "$zig" cc -target x86_64-linux-musl -O1 -static "$repository/tests/android/screen.c" -o "$out/android-screen"
+    rm -f "$out/xvfb.display"
+    "$xvfb" -displayfd 1 -screen 0 1024x768x24 -nolisten tcp >"$out/xvfb.display" 2>"$out/xvfb.log" &
+    xvfb_pid=$!
+    for _ in 1 2 3 4 5 6 7 8 9 10; do [ -s "$out/xvfb.display" ] && break; sleep 1; done
+    x_display=:$(head -n 1 "$out/xvfb.display")
+    status=0
+    (cd "$out" && timeout "${TIMEOUT:-300}" env -i HOME="$HOME" PATH=/usr/bin:/bin WINEPREFIX="$prefix" WINEDEBUG=-all \
+        DISPLAY="$x_display" "$wine" "$worker" run --gui=screen=64x48,wayland=off -v "$(windows_path "$out"):/t" scratch \
+        /t/android-screen screen 64 48 10 20) >"$out/screen.raw" 2>&1 </dev/null &
+    screen_pid=$!
+    DISPLAY=$x_display python3 "$repository/tests/windows/xscreen.py" ff0000 10 20 120 >"$out/xscreen.log" 2>&1 || :
+    wait "$screen_pid" || status=$?
+    kill "$xvfb_pid" 2>/dev/null || :
+    wait "$xvfb_pid" 2>/dev/null || :
+    tr -d '\r' <"$out/screen.raw" >"$out/screen.out"
+    if [ "$status" -ne 0 ] || ! grep -qx 'screen ok' "$out/screen.out"; then
+        printf "wine smoke: the instance's screen failed (status %s):\n" "$status"
+        cat "$out/xscreen.log" "$out/screen.out" | tail -n 20 | sed 's/^/    /'
+        problems=1
+    else
+        printf "wine smoke: the instance's screen in a Win32 window, clicked (%s)\n" "$(cat "$out/xscreen.log")"
+    fi
+else
+    printf "wine smoke: the instance's screen skipped (no Xvfb or python3)\n"
 fi
 printf 'wine smoke: %d checks passed, %d failed (%d known)\n' "$(wc -l <"$out/passed")" "$(wc -l <"$out/failed")" \
     "$(comm -12 "$out/failed" "$out/expected" | wc -l)"
