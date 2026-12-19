@@ -160,6 +160,8 @@ core/fs/fuse/dev.c
 core/fs/fuse/fusefs.c
 core/fs/overlayfs.c
 core/net/netlink.c
+core/net/genetlink.c
+core/net/sock_diag.c
 core/net/routing.c
 core/net/identity.c
 core/net/accounting.c

@@ -16,6 +16,13 @@ The first public development line. Everything below is new to users of this repo
 
 ### Added
 
+- Generic netlink: `NETLINK_GENERIC` sockets and its controller, `nlctrl`, which looks families up
+  by name or id and dumps them, as Linux's; a family the instance does not have (`nl80211`) is
+  `ENOENT`, as on a kernel without it (Android's `wificond` no longer fails to make its socket).
+- Socket diagnostics: `NETLINK_SOCK_DIAG`'s inet_diag lists the instance's TCP and UDP sockets as
+  Linux does (dumps filtered by state, port and filter bytecode, lookups of one socket), for `ss`
+  and Android's `netd`; `SOCK_DESTROY` is refused as on a kernel without `CONFIG_INET_DIAG_DESTROY`.
+  A connected UDP socket bound to the wildcard now reports the address it sends from.
 - `/proc/PID/cmdline` and `environ` read the process's memory as it is now, as Linux does: a
   program that renames itself by writing over its arguments (Android's zygote, setproctitle) shows
   the new name to `ps` and `pidof`. `/proc/PID/cgroup` and `/proc/cgroups`.

@@ -1116,6 +1116,92 @@ transport. `tests/net/routing.c` runs under Apple Silicon HV in check I. It uses
 disposable instance and needs no external traffic. The privileged test has not
 been compared with a native Linux network namespace on this host.
 
+## Generic netlink
+
+`socket(AF_NETLINK, SOCK_RAW|SOCK_DGRAM, NETLINK_GENERIC)` is a netlink socket of the instance's
+table like the others (`core/net/netlink.c`). Its requests are answered by `core/net/genetlink.c`,
+outside the table's lock, every message of a datagram in turn as Linux's `netlink_rcv_skb` takes
+them: a message without `NLM_F_REQUEST` is skipped, a control message (type below
+`NLMSG_MIN_TYPE`) only acknowledged, a message for a family id the instance does not have is
+`ENOENT`, one too short for its `genlmsghdr` `EINVAL`, a command the family does not have (or a
+dump of one that only answers, or the reverse) `EOPNOTSUPP`. Replies follow Linux's: each
+answer is a datagram of its own; a dump's messages (`NLM_F_MULTI`, to its `NLMSG_DONE`) go as
+many to a datagram as fit in a packet of the table's pool (4 KiB).
+
+The families are a table (`families` in `genetlink.c`): a name, an id, a version, a header size,
+an attribute count, operations (a command with its handlers to answer and to dump, and the
+`GENL_*` flags `CTRL_ATTR_OP_FLAGS` reports) and multicast groups. A family is added there with its
+operations; nothing else changes. The instance has one: the controller, `nlctrl`, id
+`GENL_ID_CTRL` (16), version 2, multicast group `notify` (16), maximum attribute 10 (Linux 6.6's
+`CTRL_ATTR_MAX`). It answers `CTRL_CMD_GETFAMILY` by `CTRL_ATTR_FAMILY_ID` or by
+`CTRL_ATTR_FAMILY_NAME` (which wins when both are given; neither is `EINVAL`) with a
+`CTRL_CMD_NEWFAMILY` holding the family's name, id, version, header size, maximum attribute,
+operations and groups, as `ctrl_fill_info` writes them, and dumps every family. A family the
+instance does not have, `nl80211` (what `wificond` asks for) among them, is `ENOENT`: what Linux
+answers for a family that is not registered and that no module provides.
+
+Not done: `CTRL_CMD_GETPOLICY` (Linux 5.10 and later list it among nlctrl's operations; here it
+is not listed, and is `EOPNOTSUPP`); the controller's notifications on group `notify` (no family
+comes or goes); extended acknowledgements (`NETLINK_EXT_ACK`'s attributes) and
+`NETLINK_CAP_ACK` (an error's acknowledgement carries the request's header alone, as with
+`NETLINK_CAP_ACK` set). Check: `tests/linux/genetlink.c` (check L, `genetlink-native` and
+`shadow-genetlink`, which must print the same).
+
+## Socket diagnostics
+
+`NETLINK_SOCK_DIAG` (`core/net/sock_diag.c`) answers inet_diag about the instance's TCP and UDP
+sockets as Linux's `inet_diag.c`, `tcp_diag.c` and `udp_diag.c` do, from core/net's own state of
+them: what `ss`, `netd`'s `SockDiag` and `getsockopt`-less tools read.
+
+- `SOCK_DIAG_BY_FAMILY` with `NLM_F_DUMP` (`AF_INET` or `AF_INET6`; `IPPROTO_TCP`, `IPPROTO_UDP`,
+  `IPPROTO_UDPLITE`, which has no socket): every socket of that family and protocol whose state is
+  in `idiag_states`, whose ports match the request's `id` where they are not 0 (a listener never
+  matches a destination port), and that the request's `INET_DIAG_REQ_BYTECODE` takes. The bytecode
+  is audited first as `inet_diag_bc_audit` does (`EINVAL` for an unknown operation, a short one,
+  a jump that does not land on an operation or just past the end; `EPERM` for `MARK_COND` without
+  CAP_NET_ADMIN) and run as `inet_diag_bc_run` (`S_GE`/`S_LE`/`S_EQ`, `D_*`, `AUTO`, `S_COND`
+  and `D_COND` with prefixes and v4-mapped addresses, `DEV_COND`, `MARK_COND`, `CGROUP_COND`,
+  which only cgroup id 0 matches). Another protocol ends its dump with `NLMSG_DONE` carrying
+  `ENOENT`, as Linux's dump does when it has no handler.
+- Without `NLM_F_DUMP`: the one socket whose names are the request's (`ENOENT` for none). The
+  cookie is not checked: a socket's cookie is its inode.
+- `TCPDIAG_GETSOCK` (the older `inet_diag_req`), answered with messages of its own type;
+  `DCCPDIAG_GETSOCK` finds no handler (`ENOENT`).
+- `SOCK_DESTROY` is `EOPNOTSUPP`, as Linux built without `CONFIG_INET_DIAG_DESTROY` (the default)
+  says; `ENOENT` for a protocol without a handler.
+- Other families (`AF_UNIX`'s unix_diag, `AF_NETLINK`'s, `AF_PACKET`'s) are `ENOENT`, as a kernel
+  built without them answers; a family at or past `AF_MAX`, or a request shorter than its
+  structure, `EINVAL`.
+
+A socket's message has its family, state, ports and addresses (an IPv4 socket's address in the
+first word, an IPv6 socket's whole, v4-mapped for IPv4 peers), bound interface, cookie, uid
+(the owner `fchown` sets) and inode (what `fstat` of it says), and for a connection on the
+instance's loopback its transport's state (`TCP_ESTABLISHED` .. `TCP_CLOSING`) and its receive
+and send queues (`SIOCINQ`, `SIOCOUTQ`). Its attributes: `INET_DIAG_SHUTDOWN` always,
+`INET_DIAG_SKV6ONLY` for an IPv6 listener or unconnected socket, `INET_DIAG_MARK` to a caller
+with CAP_NET_ADMIN, and when asked in `idiag_ext`: `INET_DIAG_TOS`, `INET_DIAG_TCLASS` and
+`INET_DIAG_CLASS_ID` (0), `INET_DIAG_MEMINFO` and `INET_DIAG_SKMEMINFO` (zeros).
+
+Which sockets: the calling process's own, from its descriptor table, with the names
+`getsockname` and `getpeername` give it (a connection outside the instance has its host port on
+the guest's address); then every socket whose state the instance's table holds
+(`KernelSharedSockets`, `kernel_socket_state_each`): a socket is there once it binds or listens
+on the instance's addresses, connects on its loopback, is accepted, dialed through the broker or
+shared by fork or `SCM_RIGHTS`. As in Linux, a TCP socket that neither listens nor connects is not
+listed, nor a UDP socket without a port. A connected UDP socket bound to the wildcard has the
+address it sends from (what `getsockname` now says too, as Linux's `ip4_datagram_connect` sets it).
+
+Not done: another process's socket that never left that process (a TCP connection it made
+straight to a host outside the instance, a UDP socket that only sent outside) is not listed, and
+such a socket of another process that is in the table has the names its state recorded (no
+local port for an outside connection); `INET_DIAG_INFO` (`tcp_info`), `INET_DIAG_CONG`,
+`INET_DIAG_CGROUP_ID` and `INET_DIAG_SOCKOPT` are not given; timers, retransmits, and a
+listener's accept queue are 0; `TCP_BOUND_INACTIVE` (bound-only TCP sockets, Linux 6.8) is not
+dumped; `SOCK_DESTROY`; unix_diag. Check: `tests/linux/sock_diag.c` (check L, `sock_diag-native`
+and `shadow-sock_diag`, which must print the same: a listener, a connection and the one it
+accepted, a peer's `FIN` (`CLOSE_WAIT`), bound and connected UDP, a child's listener, state and
+port filters, bytecode, a lookup, errors).
+
 ## Snapshots and restore
 
 A proxied connection is host socket state plus a handshake on it; neither survives a snapshot
