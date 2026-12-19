@@ -177,7 +177,7 @@ The first public development line. Everything below is new to users of this repo
   any more is let go of, and beyond a budget (`--debug jit-budget=MIB`, default 64) the oldest is
   evicted and made again when it is hot again; `wineboot`'s heap stays under 25 MB.
 - In the threaded module for AArch64 guests (`vmia-aarch64-mt.wasm`), a thread that moved to
-  another worker no longer chains into blocks that worker has since freed.
+  another worker no longer chains into blocks the worker it left has since freed.
 - `vmia.wasm`: `--debug jit-budget` takes only a whole decimal number of MiB from 0 to 4096; any
   other value (`-1`, `0x10`, `64M`, one too large) is refused with status 2 and a message, where it
   was read as another budget (`-1` as none at all, `0x10` as the default).
