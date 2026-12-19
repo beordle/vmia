@@ -276,13 +276,21 @@ X86_SYM(x86_64_shadow_restore_guest_flags):
     // with rbx still the state, is answered by finishing the return without the stack
     // (x86_shadow_catch_fault).
     lea rsp, [rsp - 160]
+    // Marks inside the code, not entries: on Mach-O they must not start an atom of their own,
+    // which a short jump across them (jrcxz above) could not reach without a relocation.
 .globl X86_SYM(x86_64_shadow_restore_stage)
+#ifdef __APPLE__
+.alt_entry X86_SYM(x86_64_shadow_restore_stage)
+#endif
 X86_SYM(x86_64_shadow_restore_stage):
     mov [rsp + 24], rax
     mov rax, [rbx + X86_SCRATCH3]
     mov [rsp], rax
     mov rax, [rsp + 24]
 .globl X86_SYM(x86_64_shadow_restore_staged)
+#ifdef __APPLE__
+.alt_entry X86_SYM(x86_64_shadow_restore_staged)
+#endif
 X86_SYM(x86_64_shadow_restore_staged):
     mov rbx, [rbx + X86_SAVED_RBX]
     .byte 0x48, 0x8d, 0xa4, 0x24, 0xa0, 0x00, 0x00, 0x00 // lea rsp, [rsp + 160]
