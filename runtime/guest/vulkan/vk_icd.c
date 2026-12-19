@@ -2272,8 +2272,14 @@ static void vkGetPhysicalDeviceFormatProperties_impl(VmiaPhysDev *pd, uint32_t f
         p[2] = buf_feats;
         return;
     }
-    p[0] = all;       // linearTilingFeatures
-    p[1] = all;       // optimalTilingFeatures
+    // WebGPU core forbids RENDER_ATTACHMENT on *SNORM textures (R8/RG8/RGB8/BGR8/RGBA8/BGRA8/ABGR8 SNORM).
+    uint32_t img_feats = all;
+    if (fmt == 10u || fmt == 17u || fmt == 24u || fmt == 31u ||
+        fmt == 38u || fmt == 45u || fmt == 52u) {
+        img_feats &= ~0x0180u; // strip COLOR_ATTACHMENT_BIT | COLOR_ATTACHMENT_BLEND_BIT
+    }
+    p[0] = img_feats; // linearTilingFeatures
+    p[1] = img_feats; // optimalTilingFeatures
     p[2] = buf_feats; // bufferFeatures
 }
 

@@ -4246,28 +4246,66 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
             bindings: vec![],
         };
     }
-    // Mesa Zink's frexp/ldexp lowering emits `bitcast<i32>(select(0f, bitcast<f32>(-126i), cond))`
-    // where `bitcast<f32>(-126i)` has NaN bits (0xFFFFFF82) and fails Tint's compile-time const check.
-    // Rewrite `bitcast<i32>(select(0f, bitcast<f32>(INT), COND))` -> `select(0i, INT, COND)`.
-    for &(bc_prefix, zero_lit) in &[("bitcast<i32>(select(0f, bitcast<f32>(", "0i"), ("bitcast<u32>(select(0f, bitcast<f32>(", "0u")] {
-        while let Some(pos) = wgsl_out.find(bc_prefix) {
+    // Mesa Zink's frexp/ldexp lowering emits `bitcast<T>(select(ZERO_F, bitcast<FT>(INT_EXPR), COND))`
+    // (for scalar and vec2/vec3/vec4) where `bitcast<f32>(-126i)` has NaN bits (0xFFFFFF82) and fails
+    // Tint's compile-time const check. Rewrite to `select(ZERO_I, INT_EXPR, COND)`.
+    for &(bc_prefix, zero_lit) in &[
+        ("bitcast<i32>(select(0f, bitcast<f32>(", "0i"),
+        ("bitcast<u32>(select(0f, bitcast<f32>(", "0u"),
+        ("bitcast<vec2<i32>>(select(vec2(0f), bitcast<vec2<f32>>(", "vec2(0i)"),
+        ("bitcast<vec2<u32>>(select(vec2(0f), bitcast<vec2<f32>>(", "vec2(0u)"),
+        ("bitcast<vec3<i32>>(select(vec3(0f), bitcast<vec3<f32>>(", "vec3(0i)"),
+        ("bitcast<vec3<u32>>(select(vec3(0f), bitcast<vec3<f32>>(", "vec3(0u)"),
+        ("bitcast<vec4<i32>>(select(vec4(0f), bitcast<vec4<f32>>(", "vec4(0i)"),
+        ("bitcast<vec4<u32>>(select(vec4(0f), bitcast<vec4<f32>>(", "vec4(0u)"),
+    ] {
+        let mut search_from = 0usize;
+        while let Some(rel) = wgsl_out[search_from..].find(bc_prefix) {
+            let pos = search_from + rel;
             let after = &wgsl_out[pos + bc_prefix.len()..];
-            if let Some(close_int) = after.find(')') {
-                let int_lit = &after[..close_int];
-                let rest = &after[close_int + 1..];
+            // Find matching ')' for the inner bitcast<...>(...) handling nested parens like vec2(-126i)
+            let mut depth = 1usize;
+            let mut close_int = None;
+            for (idx, b) in after.bytes().enumerate() {
+                if b == b'(' { depth += 1; }
+                else if b == b')' {
+                    depth -= 1;
+                    if depth == 0 { close_int = Some(idx); break; }
+                }
+            }
+            if let Some(ci) = close_int {
+                let int_lit = &after[..ci];
+                let rest = &after[ci + 1..];
                 if let Some(rest_after_comma) = rest.strip_prefix(", ") {
-                    if let Some(close_sel) = rest_after_comma.find("))") {
-                        let cond = &rest_after_comma[..close_sel];
-                        let total_len = bc_prefix.len() + close_int + 1 + 2 + close_sel + 2;
-                        let repl = format!("select({}, {}, {})", zero_lit, int_lit, cond);
-                        wgsl_out.replace_range(pos..pos + total_len, &repl);
-                        continue;
+                    // Find matching "))" for select(...) and outer bitcast<...>(...)
+                    let mut d2 = 1usize;
+                    let mut close_sel = None;
+                    for (idx, b) in rest_after_comma.bytes().enumerate() {
+                        if b == b'(' { d2 += 1; }
+                        else if b == b')' {
+                            d2 -= 1;
+                            if d2 == 0 { close_sel = Some(idx); break; }
+                        }
+                    }
+                    if let Some(cs) = close_sel {
+                        if rest_after_comma[cs..].starts_with("))") {
+                            let cond = &rest_after_comma[..cs];
+                            let total_len = bc_prefix.len() + ci + 1 + 2 + cs + 2;
+                            let repl = format!("select({}, {}, {})", zero_lit, int_lit, cond);
+                            wgsl_out.replace_range(pos..pos + total_len, &repl);
+                            search_from = pos + repl.len();
+                            continue;
+                        }
                     }
                 }
             }
-            break;
+            search_from = pos + bc_prefix.len();
         }
     }
+    // WebGPU WGSL forbids literal `nan` / `-nan` / `inf` / `-inf` (e.g. from SPIR-V OpConstant
+    // in frexp/ldexp/IEEE-754 tests). Replace standalone non-finite float literals with runtime
+    // bitcast helpers so Tint does not reject them during const evaluation.
+    wgsl_out = replace_wgsl_nonfinite_literals(&wgsl_out);
     // WebGPU WGSL forbids `var<storage, read_write>` in vertex shaders (only `read` is allowed).
     // Mesa Zink declares SSBOs (e.g. Blender's object-matrix `ssbos32_`) as read_write in SPIR-V
     // even when a vertex shader only loads from them.
@@ -4533,6 +4571,66 @@ pub extern "C" fn glsl2wgsl_result_ptr() -> *const u8 {
     unsafe { (*std::ptr::addr_of!(LAST_RESULT)).as_ptr() }
 }
 
+fn is_wgsl_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn replace_wgsl_nonfinite_literals(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let n = bytes.len();
+    let mut out = String::with_capacity(n + 64);
+    let mut i = 0usize;
+    let mut need_nan = false;
+    let mut need_pinf = false;
+    let mut need_ninf = false;
+    while i < n {
+        let prev_ok = i == 0 || !is_wgsl_ident_byte(bytes[i - 1]);
+        if prev_ok {
+            if i + 4 <= n && &bytes[i..i + 4] == b"-nan" && (i + 4 == n || !is_wgsl_ident_byte(bytes[i + 4])) {
+                out.push_str("_vmia_nan_f32()");
+                need_nan = true;
+                i += 4;
+                continue;
+            }
+            if i + 3 <= n && &bytes[i..i + 3] == b"nan" && (i + 3 == n || !is_wgsl_ident_byte(bytes[i + 3])) {
+                out.push_str("_vmia_nan_f32()");
+                need_nan = true;
+                i += 3;
+                continue;
+            }
+            if i + 4 <= n && &bytes[i..i + 4] == b"-inf" && (i + 4 == n || !is_wgsl_ident_byte(bytes[i + 4])) {
+                out.push_str("_vmia_ninf_f32()");
+                need_ninf = true;
+                i += 4;
+                continue;
+            }
+            if i + 3 <= n && &bytes[i..i + 3] == b"inf" && (i + 3 == n || !is_wgsl_ident_byte(bytes[i + 3])) {
+                out.push_str("_vmia_pinf_f32()");
+                need_pinf = true;
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    if !need_nan && !need_pinf && !need_ninf {
+        return src.to_string();
+    }
+    let mut header = String::new();
+    if need_nan {
+        header.push_str("fn _vmia_nan_f32() -> f32 { var u: u32 = 0x7fc00000u; return bitcast<f32>(u); }\n");
+    }
+    if need_pinf {
+        header.push_str("fn _vmia_pinf_f32() -> f32 { var u: u32 = 0x7f800000u; return bitcast<f32>(u); }\n");
+    }
+    if need_ninf {
+        header.push_str("fn _vmia_ninf_f32() -> f32 { var u: u32 = 0xff800000u; return bitcast<f32>(u); }\n");
+    }
+    header.push_str(&out);
+    header
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4711,5 +4809,17 @@ mod tests {
         assert!(res.ok, "expected ok, got error: {:?}", res.error);
         let wgsl = res.wgsl.expect("wgsl");
         assert!(wgsl.contains("texture_storage_2d_array"), "expected 2d_array in:\n{}", wgsl);
+    }
+
+    #[test]
+    fn test_replace_wgsl_nonfinite_literals() {
+        let src = "let a = vec2<f32>(nan, -inf); let info = inf; let nan_x = -nan;";
+        let dst = replace_wgsl_nonfinite_literals(src);
+        assert!(dst.contains("fn _vmia_nan_f32() -> f32"));
+        assert!(dst.contains("fn _vmia_pinf_f32() -> f32"));
+        assert!(dst.contains("fn _vmia_ninf_f32() -> f32"));
+        assert!(dst.contains("vec2<f32>(_vmia_nan_f32(), _vmia_ninf_f32())"));
+        assert!(dst.contains("let info = _vmia_pinf_f32();"));
+        assert!(dst.contains("let nan_x = _vmia_nan_f32();"));
     }
 }
