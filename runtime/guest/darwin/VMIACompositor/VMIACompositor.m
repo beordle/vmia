@@ -74,6 +74,21 @@ static NSUInteger vmia_pressedMouseButtons(id self, SEL _cmd) {
     return g_pressed_mouse_buttons;
 }
 
+static NSInteger vmia_windowNumberAtPoint(id self, SEL _cmd, NSPoint point, NSInteger belowWin) {
+    (void)self;
+    (void)_cmd;
+    if (NSApp) {
+        NSWindow *best = nil;
+        for (NSWindow *w in [NSApp windows]) {
+            if (!w || !w.isVisible || w.windowNumber == belowWin || w.alphaValue < 0.05) continue;
+            if (!NSPointInRect(point, w.frame)) continue;
+            if (!best || w.level > best.level) best = w;
+        }
+        if (best) return best.windowNumber;
+    }
+    return 0;
+}
+
 static BOOL vmia_isActive(id self, SEL _cmd) {
     (void)self;
     (void)_cmd;
@@ -876,15 +891,30 @@ static NSEvent *vmia_fix_event(NSApplication *app, NSEvent *event, BOOL *consume
             CGEventRef cgEv = event.CGEvent;
             if (cgEv) {
                 CGPoint raw = CGEventGetLocation(cgEv);
-                // Convert virtual-screen top-left CGEvent coordinates into window-local top-left
-                // coordinates so both normal windows at (0, 0) and floating popups/menus at (px, py)
-                // map cleanly into Cocoa bottom-left locationInWindow.
-                NSScreen *scr = w.screen ?: [NSScreen mainScreen];
-                CGFloat screenH = (scr && scr.frame.size.height > 0.0) ? scr.frame.size.height : 900.0;
-                CGFloat winTopLeftX = (w.level == NSNormalWindowLevel) ? 0.0 : f.origin.x;
-                CGFloat winTopLeftY = (w.level == NSNormalWindowLevel)
-                                          ? 0.0
-                                          : (screenH - (f.origin.y + f.size.height));
+                // Recover exact window-local top-left coordinates by subtracting the exact
+                // (popup_x, popup_y) origin that darwin_windowserver_encode_sls_event() added
+                // (0, 0 for normal windows; slot->popup_x/y for popups, avoiding the 34px
+                // menu-bar clamp discrepancy between screenH and mainNormal top).
+                CGFloat winTopLeftX = 0.0;
+                CGFloat winTopLeftY = 0.0;
+                if (w.level != NSNormalWindowLevel) {
+                    VmiaCompWindow *pslot = NULL;
+                    for (int i = 0; i < VMIA_COMP_MAX_WINDOWS; ++i) {
+                        if (g_windows[i].surface && g_windows[i].window_number == w.windowNumber) {
+                            pslot = &g_windows[i];
+                            break;
+                        }
+                    }
+                    if (pslot && pslot->is_popup) {
+                        winTopLeftX = (CGFloat)pslot->popup_x;
+                        winTopLeftY = (CGFloat)pslot->popup_y;
+                    } else {
+                        NSScreen *scr = w.screen ?: [NSScreen mainScreen];
+                        CGFloat screenH = (scr && scr.frame.size.height > 0.0) ? scr.frame.size.height : 900.0;
+                        winTopLeftX = f.origin.x;
+                        winTopLeftY = screenH - (f.origin.y + f.size.height);
+                    }
+                }
                 CGFloat localX = raw.x - winTopLeftX;
                 CGFloat localY = raw.y - winTopLeftY;
                 if (localX >= -4.0 && localX <= f.size.width + 4.0 &&
@@ -904,7 +934,18 @@ static NSEvent *vmia_fix_event(NSApplication *app, NSEvent *event, BOOL *consume
                                                          eventNumber:event.eventNumber
                                                           clickCount:clicks
                                                             pressure:press];
-                        if (fixed) event = fixed;
+                        if (fixed) {
+                            CGEventRef fcg = fixed.CGEvent;
+                            if (fcg) {
+                                NSScreen *fscr = w.screen ?: [NSScreen mainScreen];
+                                CGFloat fscreenH = (fscr && fscr.frame.size.height > 0.0) ? fscr.frame.size.height : 1080.0;
+                                CGEventSetLocation(fcg, CGPointMake(g_mouse_screen_pt.x, fscreenH - g_mouse_screen_pt.y));
+                                CGEventSetIntegerValueField(fcg, kCGMouseEventWindowUnderMousePointer, w.windowNumber);
+                                CGEventSetIntegerValueField(
+                                    fcg, kCGMouseEventWindowUnderMousePointerThatCanHandleThisEvent, w.windowNumber);
+                            }
+                            event = fixed;
+                        }
                     }
                 }
             }
@@ -986,6 +1027,9 @@ static void vmia_compositor_start_timer(void) {
     if (mMouseLoc) g_orig_mouseLocation = method_setImplementation(mMouseLoc, (IMP)vmia_mouseLocation);
     Method mPressed = class_getClassMethod([NSEvent class], @selector(pressedMouseButtons));
     if (mPressed) g_orig_pressedMouseButtons = method_setImplementation(mPressed, (IMP)vmia_pressedMouseButtons);
+    Method mWinAtPt = class_getClassMethod([NSWindow class],
+                                           @selector(windowNumberAtPoint:belowWindowWithWindowNumber:));
+    if (mWinAtPt) method_setImplementation(mWinAtPt, (IMP)vmia_windowNumberAtPoint);
     [[NSNotificationCenter defaultCenter]
         addObserverForName:NSApplicationDidFinishLaunchingNotification
                     object:nil
