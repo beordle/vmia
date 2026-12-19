@@ -100,6 +100,7 @@ core/event/wake.c
 core/perf/perf.c
 core/event/host_ready.c
 core/event/park.c
+core/event/wake_wait.c
 core/event/pipe.c
 core/event/shared_pipe.c
 core/tty/line.c

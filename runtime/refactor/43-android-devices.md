@@ -90,7 +90,7 @@ system_server。一路修的都是 Linux 人格本身，每项先有原生通过
 脚本要下载的镜像不在 CI 里，它和 `run_redroid_hv.sh` 一样手动运行。32 位 x86 的 zygote 与应用没有运行过。
 
 尚未做：`reboot(2)` 结束实例、libprocessgroup 杀进程组时的 cgroup `cgroup.procs`、
-`/dev/cpuset`、`syslog(2)` 与 `/proc/kmsg`、lmkd。macOS x86_64、Windows 和
+`/dev/cpuset`、lmkd。macOS x86_64、Windows 和
 WebAssembly 上这些修复只编译过，未运行 ReDroid。
 
 ## I/O 优先级
@@ -130,9 +130,37 @@ RTC；设时间时（`SystemClock.setCurrentTimeMillis`）先 `settimeofday` 再
 - 读位置是打开文件的（fork 共享），`lseek` 只接受偏移 0 的 `SEEK_SET`、`SEEK_DATA`、`SEEK_END`，其余 `ESPIPE`。
   阻塞读在实例的唤醒点上等新记录，可由其他宿主进程的写入唤醒。
 
-尚未做：每个打开文件的限速（原生 `printk.devkmsg=ratelimit`）、控制台输出、`syslog(2)`、`/proc/kmsg`、
-`dmesg_restrict`。检查在 `tests/linux/kmsg.c`（L：原生一遍、`--user 0` 的 vmia 一遍；覆盖部分只在参数 `overtake`
-下跑，以免刷满宿主日志）。
+尚未做：每个打开文件的限速（原生 `printk.devkmsg=ratelimit`）、控制台输出。检查在 `tests/linux/kmsg.c`
+（L：原生一遍、`--user 0` 的 vmia 一遍；覆盖部分只在参数 `overtake` 下跑，以免刷满宿主日志）。
+
+## syslog(2) 与 /proc/kmsg
+
+logd 读 `/proc/kmsg`（原来不存在，日志里的 "Failed to open /proc/kmsg"），dmesg、klogd 用 `syslog(2)`
+（x86-64 103、AArch64 116，原来是 ENOSYS）。两者读同一个日志环，语义照 Linux 的 `do_syslog`
+（`core/fs/kmsg.c` 的 `kernel_kmsg_syslog`）：
+
+- 整个实例只有一个 syslog 读者：下一条记录的序号和这条记录已读的字节数在 `KernelKmsg` 里（`syslog_seq`、
+  `syslog_partial`），`/proc/kmsg` 的每次打开和 `syslog(READ)` 共用它，读走的就没了。写者追上读者时，读者从
+  最旧的记录接着读。
+- 记录的格式是 `<PRI>[%5lu.%06lu] text\n`，文本中的每一行都带这个前缀，文本原样输出不转义；时间是记录的
+  单调时钟时间，和 `/dev/kmsg` 的 usec 一致。没有换行的记录（尚未结束）读者看不到。
+- `READ` 读尽量多的未读内容：第一条放不下时读它的一部分，其余记录只整条读；没有未读内容时阻塞，直到有记录
+  写入（`core/event/wake_wait.h` 的 `kernel_wake_wait`：在日志的唤醒点上等，能 park 的调用 park）。
+  `READ_ALL` 读上次清除之后、能整条放下的最新记录；`READ_CLEAR` 读完再清除，`CLEAR` 只清除（`/dev/kmsg` 的
+  `SEEK_DATA` 也用这个位置）。`SIZE_UNREAD` 是未读的字节数（`/proc/kmsg` 内部按记录条数），`SIZE_BUFFER` 是环
+  的大小。`CONSOLE_OFF`、`CONSOLE_ON`、`CONSOLE_LEVEL`（级别 1–8，否则 EINVAL）只记下控制台级别：实例没有
+  控制台，它不起作用。其他动作 EINVAL。长度为负或缓冲区为 NULL 时 EINVAL，长度 0 返回 0；读出的内容在写回
+  用户内存失败时返回 EFAULT（已读走的内容不再回来，与 Linux 相同）。
+- 权限照 `check_syslog_permissions`：`kernel.dmesg_restrict` 为 0（默认）时 `READ_ALL`、`SIZE_BUFFER` 谁都能做，
+  其余动作要 `CAP_SYSLOG` 或 `CAP_SYS_ADMIN`，否则 EPERM（未知动作也先报 EPERM）；`dmesg_restrict` 为 1 时
+  全部需要。`/proc/sys/kernel/dmesg_restrict` 是实例的设置，`CAP_SYS_ADMIN` 才能写，只接受 0 和 1。
+- `/proc/kmsg` 属 root，模式 0400；打开时检查 `CAP_SYSLOG`（Linux 的 `kmsg_open`），读不再检查。读同 `READ`，
+  `O_NONBLOCK` 时没有未读内容返回 EAGAIN；`poll` 在有未读内容时报 `POLLIN | POLLRDNORM`。写返回 EINVAL。
+  打开它的文件描述的状态属于进程（KSCOPE_PROCESS），不像 `/dev/kmsg` 那样随 SCM_RIGHTS 共享。
+
+检查在 `tests/android/syslog.c`（L）。原生一遍只读宿主的日志：权限、错误、格式、READ_ALL；参数 `own` 下
+（`--user 0` 的 vmia 一遍）还读走、清除日志，改 `dmesg_restrict`，检查阻塞的 READ、部分读、多行记录和
+`/proc/kmsg`。快照不保存日志，也就不保存读者的位置。
 
 ## Watchdog 与启动复查
 

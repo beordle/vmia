@@ -172,6 +172,7 @@ fi
 "$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror "$here/../android/stack_teardown.c" -o "$out/android-stack-teardown"
 "$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror "$here/../android/thread_priority.c" -o "$out/android-thread-priority"
 "$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror -pthread "$here/../android/ioprio.c" -o "$out/android-ioprio"
+"$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror "$here/../android/syslog.c" -o "$out/android-syslog"
 "$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror "$here/clock_set.c" -o "$out/clock_set"
 "$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror "$here/../android/clone_process_shared.c" -o "$out/android-clone-process-shared"
 "$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror -pthread "$here/../android/futex_private_process.c" -o "$out/android-futex-private-process"
@@ -446,6 +447,8 @@ expect clone-thread-files-host 0 timeout 30 "$out/android-clone-thread-files"
 expect stack-teardown-host 0 timeout 30 "$out/android-stack-teardown"
 expect thread-priority-host 0 timeout 30 "$out/android-thread-priority"
 expect ioprio-host 0 timeout 30 "$out/android-ioprio"
+# The host's own log is only read: "own" (reading it away, clearing it) is the instance's alone.
+expect syslog-host 0 timeout 30 "$out/android-syslog"
 expect clone-process-shared-host 0 timeout 30 "$out/android-clone-process-shared"
 expect futex-private-process-host 0 timeout 30 "$out/android-futex-private-process"
 expect vfork-shared-files-exec-host 0 timeout 30 "$out/android-vfork-shared-files-exec"
@@ -472,6 +475,8 @@ expect shadow-android-ioprio 0 timeout 30 $run --user 0 --root / "$out/android-i
 expect_line shadow-android-ioprio stdout PASSED
 expect shadow-android-ioprio-user 0 timeout 30 $run --user 1000 --root / "$out/android-ioprio"
 expect_line shadow-android-ioprio-user stdout PASSED
+expect shadow-android-syslog 0 timeout 30 $run --user 0 --root / "$out/android-syslog" own
+expect_line shadow-android-syslog stdout PASSED
 # The system clock, the time zone, the RTC and the alarm clocks, as the instance's root. Not run on
 # the host: it would set the host's clock (the instance's is its own, core/task/clock.h).
 expect shadow-clock-set 0 timeout 30 $run --user 0 --root / "$out/clock_set"

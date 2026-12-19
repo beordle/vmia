@@ -9,6 +9,7 @@
 #include "core/event/futex.h"
 #include "core/perf/perf.h"
 #include "core/instance/instance.h"
+#include "core/event/wake_wait.h"
 #include "core/ipc/sysvipc.h"
 #include "core/mm/mm.h"
 #include "core/fs/mount_space.h"
@@ -765,6 +766,48 @@ static int64_t ioprio_guest(KernelTask *task, int set, const uint64_t args[6]) {
                                     (int32_t)args[1], (int)(int32_t)args[2]);
 }
 
+// syslog(2) on the instance's log (core/fs/kmsg.h). READ waits for a record, as Linux's.
+typedef struct {
+    Instance *instance;
+    char *buffer;
+    size_t length;
+} SyslogRead;
+
+static int64_t syslog_read_attempt(void *context) {
+    SyslogRead *read = context;
+    return kernel_kmsg_syslog(read->instance, KERNEL_SYSLOG_READ, read->buffer, read->length, 0);
+}
+
+static int64_t syslog_guest(KernelTask *task, const uint64_t args[6]) {
+    Instance *instance = task->process->instance;
+    if (!instance || !instance->kmsg) return -LINUX_ENOSYS;
+    int action = (int)(int32_t)args[0];
+    int32_t length = (int32_t)args[2];
+    const KernelCredentials *cred = kernel_task_cred(task);
+    int privileged = kernel_cred_capable(cred, KERNEL_CAP_SYSLOG) || kernel_cred_capable(cred, KERNEL_CAP_SYS_ADMIN);
+    int error = kernel_kmsg_syslog_allowed(instance, action, privileged, 0);
+    if (error) return error;
+    if (action != KERNEL_SYSLOG_READ && action != KERNEL_SYSLOG_READ_ALL && action != KERNEL_SYSLOG_READ_CLEAR)
+        return kernel_kmsg_syslog(instance, action, NULL, length < 0 ? 0 : (size_t)length, 0);
+    if (!args[1] || length < 0) return -LINUX_EINVAL;
+    if (!length) return 0;
+    const GuestMemory *memory = task->process->memory;
+    // No formatting of the log is longer: a record of n bytes is at most n + 1 lines, each with a
+    // prefix shorter than the record's header in the ring.
+    size_t room = (size_t)length < 32u * KERNEL_KMSG_BYTES ? (size_t)length : 32u * KERNEL_KMSG_BYTES;
+    SyslogRead read = {instance, malloc(room), room};
+    if (!read.buffer) return -LINUX_ENOMEM;
+    int64_t result = action == KERNEL_SYSLOG_READ
+                         ? kernel_wake_wait(instance->wake, kernel_kmsg_point(instance), syslog_read_attempt, &read)
+                         : kernel_kmsg_syslog(instance, action, read.buffer, room, 0);
+    // What was read is gone even when it cannot be copied, as Linux's copy_to_user after the read.
+    if (result > 0 && guest_memory_prefix(memory, (GuestAddress){args[1]}, (size_t)result, GUEST_WRITE) != (size_t)result)
+        result = -LINUX_EFAULT;
+    if (result > 0) guest_memory_write(memory, args[1], read.buffer, (size_t)result);
+    free(read.buffer);
+    return result;
+}
+
 static int64_t epoll_control(KernelTask *task,
                              const uint64_t args[6], size_t data_offset) {
     const GuestMemory *memory = task->process->memory;
@@ -1134,6 +1177,7 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task,
     case 110: return (GuestSyscallResult){.value = kernel_sys_timer_settime(task, args[0], args[1], args[2], args[3])};
     case 111: return (GuestSyscallResult){.value = kernel_sys_timer_delete(task, args[0])};
     case 30: return (GuestSyscallResult){.value = ioprio_guest(task, 1, args)};
+    case 116: return (GuestSyscallResult){.value = syslog_guest(task, args)};
     case 31: return (GuestSyscallResult){.value = ioprio_guest(task, 0, args)};
     case 112: return (GuestSyscallResult){.value = kernel_clock_settime_guest(task, args)};
     case 113: return (GuestSyscallResult){.value = kernel_clock_call(task, KERNEL_CLOCK_GETTIME, args)};
@@ -1507,6 +1551,7 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task,
     case 218: return (GuestSyscallResult){.value = set_tid_address(task, args)};
     case 247: return (GuestSyscallResult){.value = kernel_waitid(task, table_of(task), args)};
     case 227: return (GuestSyscallResult){.value = kernel_clock_settime_guest(task, args)};
+    case 103: return (GuestSyscallResult){.value = syslog_guest(task, args)};
     case 251: return (GuestSyscallResult){.value = ioprio_guest(task, 1, args)};
     case 252: return (GuestSyscallResult){.value = ioprio_guest(task, 0, args)};
     case 228: return (GuestSyscallResult){.value = kernel_clock_call(task, KERNEL_CLOCK_GETTIME, args)};

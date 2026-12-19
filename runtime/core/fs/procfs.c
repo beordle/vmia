@@ -289,12 +289,12 @@ static const struct {
 _Static_assert(KERNEL_PID_MAX == 32768, "/proc/sys/kernel/pid_max shows KERNEL_PID_MAX");
 _Static_assert(KERNEL_INET_BUFFER_MAX == 212992, "/proc/sys/net/core/[rw]mem_max show KERNEL_INET_BUFFER_MAX");
 
-enum { SYSCTL_MMAP_RND, SYSCTL_MMAP_COMPAT, SYSCTL_KPTR_RESTRICT, SYSCTL_RANDOMIZE_VA,
+enum { SYSCTL_MMAP_RND, SYSCTL_MMAP_COMPAT, SYSCTL_KPTR_RESTRICT, SYSCTL_RANDOMIZE_VA, SYSCTL_DMESG_RESTRICT,
        SYSCTL_DISABLE_IPV6, SYSCTL_USE_TEMPADDR, SYSCTL_TCP_RMEM, SYSCTL_TCP_WMEM,
        SYSCTL_ARP_RETRANS, SYSCTL_ARP_UCAST, SYSCTL_ND_RETRANS, SYSCTL_ND_UCAST, SYSCTL_LIMIT };
 static const char *const sysctl_names[SYSCTL_LIMIT] = {
     "sys/vm/mmap_rnd_bits", "sys/vm/mmap_rnd_compat_bits", "sys/kernel/kptr_restrict",
-    "sys/kernel/randomize_va_space",
+    "sys/kernel/randomize_va_space", "sys/kernel/dmesg_restrict",
     "sys/net/ipv6/conf/eth0/disable_ipv6", "sys/net/ipv6/conf/eth0/use_tempaddr",
     "sys/net/ipv4/tcp_rmem", "sys/net/ipv4/tcp_wmem",
     "sys/net/ipv4/neigh/eth0/retrans_time_ms", "sys/net/ipv4/neigh/eth0/ucast_solicit",
@@ -318,6 +318,7 @@ static int proc_sysctl_find(const KernelProcFs *fs, const char *path) {
         if (i >= SYSCTL_DISABLE_IPV6) return fs->instance->netlink ? i : -1;
         if (i == SYSCTL_MMAP_RND) return fs->instance->mmap_rnd_bits ? i : -1;
         if (i == SYSCTL_MMAP_COMPAT) return fs->instance->mmap_rnd_compat_bits ? i : -1;
+        if (i == SYSCTL_DMESG_RESTRICT) return fs->instance->kmsg ? i : -1;
         return i;
     }
     return -1;
@@ -372,6 +373,7 @@ static int32_t proc_sysctl_get(const ProcSysctl *file) {
         return (int32_t)(bits ? bits : file->aslr.compat_min);
     }
     case SYSCTL_RANDOMIZE_VA: return file->randomized ? 2 : 0;
+    case SYSCTL_DMESG_RESTRICT: return (int32_t)kernel_kmsg_dmesg_restrict(file->instance);
     // Procfs never exposes guest kernel addresses, which fixes the kptr policy at 2.
     default: return 2;
     }
@@ -467,6 +469,9 @@ static int64_t proc_sysctl_write(void *object, const void *bytes, size_t length,
     } else if (file->setting == SYSCTL_MMAP_COMPAT) {
         if (number < (long)file->aslr.compat_min || number > (long)file->aslr.compat_max) return -LINUX_EINVAL;
         atomic_store(file->instance->mmap_rnd_compat_bits, (uint32_t)number);
+    } else if (file->setting == SYSCTL_DMESG_RESTRICT) { // proc_dointvec_minmax_sysadmin, 0 to 1
+        if (number != 0 && number != 1) return -LINUX_EINVAL;
+        kernel_kmsg_set_dmesg_restrict(file->instance, (unsigned)number);
     } else if (number != proc_sysctl_get(file)) {
         return -LINUX_EINVAL;
     }
@@ -655,6 +660,90 @@ static int pressure_open(Instance *instance, uint64_t flags, KernelOpened *out) 
     kernel_wq_init(&file->wait);
     atomic_init(&file->armed, 0);
     *out = (KernelOpened){.resource = {.kind = GUEST_FILE_KERNEL, .ops = &pressure_ops, .metadata = file}};
+    return 0;
+}
+
+// /proc/kmsg: the instance's log as syslog(2)'s READ gives it (core/fs/kmsg.h), one reader for all
+// its opens: a read takes what it returns. Opening it needs CAP_SYSLOG (or CAP_SYS_ADMIN), as
+// Linux's kmsg_open; a read waits for a record unless O_NONBLOCK.
+typedef struct {
+    Instance *instance;
+    unsigned flags;
+    KernelWakeWatch watch; // of the log's wake point
+} ProcKmsg;
+
+static void proc_kmsg_status(KernelStat *out) {
+    *out = (KernelStat){.ino = 1011, .mode = 0100400, .nlink = 1, .blksize = 4096};
+}
+
+static int proc_kmsg_stat(void *object, KernelStat *out) {
+    (void)object;
+    proc_kmsg_status(out);
+    return 0;
+}
+
+static int64_t proc_kmsg_read(void *object, void *buffer, size_t length, unsigned flags) {
+    (void)flags;
+    ProcKmsg *file = object;
+    if ((file->flags & KOPEN_ACCMODE) == KOPEN_WRONLY) return -LINUX_EBADF;
+    if (!length) return 0;
+    kernel_wake_arm(file->instance->wake, file->watch.point); // before looking (core/event/wake.h)
+    return kernel_kmsg_syslog(file->instance, KERNEL_SYSLOG_READ, buffer, length, 1);
+}
+
+static int64_t proc_kmsg_write(void *object, const void *bytes, size_t length, unsigned flags) {
+    (void)object, (void)bytes, (void)length, (void)flags;
+    return -LINUX_EINVAL; // no write operation: Linux's VFS says EINVAL
+}
+
+static uint32_t proc_kmsg_poll(void *object) {
+    ProcKmsg *file = object;
+    kernel_wake_arm(file->instance->wake, file->watch.point);
+    return kernel_kmsg_syslog(file->instance, KERNEL_SYSLOG_SIZE_UNREAD, NULL, 0, 1) > 0
+               ? GUEST_EVENT_IN | GUEST_EVENT_RDNORM : 0;
+}
+
+static KernelWaiterQueue *proc_kmsg_wait(void *object, int for_write) {
+    return for_write ? NULL : &((ProcKmsg *)object)->watch.queue;
+}
+
+// A thread of the parent that waited on the file as it forked is not in the child.
+static int proc_kmsg_after_fork(void *object, int in_child) {
+    if (in_child) kernel_wq_forked(&((ProcKmsg *)object)->watch.queue);
+    return 0;
+}
+
+static int proc_kmsg_flags(void *object) { return (int)((ProcKmsg *)object)->flags; }
+
+static int proc_kmsg_set_flags(void *object, unsigned flags) {
+    ProcKmsg *file = object;
+    file->flags = (file->flags & ~(unsigned)KOPEN_NONBLOCK) | (flags & KOPEN_NONBLOCK);
+    return 0;
+}
+
+static void proc_kmsg_close(void *object) {
+    ProcKmsg *file = object;
+    kernel_wake_unwatch(file->instance->wake, &file->watch);
+    free(file);
+}
+
+static int proc_kmsg_open(Instance *instance, uint64_t flags, KernelOpened *out) {
+    static const KernelFileOps proc_kmsg_ops = {
+        .scope = KSCOPE_PROCESS, .get_flags = proc_kmsg_flags, .set_flags = proc_kmsg_set_flags,
+        .stat = proc_kmsg_stat, .read = proc_kmsg_read, .write = proc_kmsg_write, .poll_mask = proc_kmsg_poll,
+        .wait_queue = proc_kmsg_wait, .after_fork = proc_kmsg_after_fork, .close = proc_kmsg_close,
+    };
+    if (flags & KOPEN_DIRECTORY) return -LINUX_ENOTDIR;
+    const KernelCredentials *cred = kernel_cred_current();
+    int privileged = kernel_cred_capable(cred, KERNEL_CAP_SYSLOG) || kernel_cred_capable(cred, KERNEL_CAP_SYS_ADMIN);
+    int error = kernel_kmsg_syslog_allowed(instance, KERNEL_SYSLOG_OPEN, privileged, 1);
+    if (error) return error;
+    ProcKmsg *file = calloc(1, sizeof(*file));
+    if (!file) return -LINUX_ENOMEM;
+    file->instance = instance;
+    file->flags = (unsigned)flags;
+    kernel_wake_watch(instance->wake, &file->watch, kernel_kmsg_point(instance));
+    *out = (KernelOpened){.resource = {.kind = GUEST_FILE_KERNEL, .ops = &proc_kmsg_ops, .metadata = file}};
     return 0;
 }
 
@@ -1435,12 +1524,15 @@ static int root_entries(const KernelProcFs *fs, KernelDirEntry **entries, size_t
         {"stat", 1006, KERNEL_DT_REG}, {"net", 1200, KERNEL_DT_DIR}, {"sys", 1300, KERNEL_DT_DIR},
         {"filesystems", 1010, KERNEL_DT_REG},
         {"sysvipc", 1400, KERNEL_DT_DIR}, {"binder", 1500, KERNEL_DT_DIR},
-        {"pressure", 1600, KERNEL_DT_DIR}, // optional, keep last
+        {"kmsg", 1011, KERNEL_DT_REG}, {"pressure", 1600, KERNEL_DT_DIR}, // optional, these two
     };
-    *count = sizeof(root) / sizeof(root[0]);
     if (!(*entries = malloc(sizeof(root)))) return -LINUX_ENOMEM;
-    memcpy(*entries, root, sizeof(root));
-    if (!resident_pressure(fs)) --(*count);
+    *count = 0;
+    for (size_t i = 0; i < sizeof(root) / sizeof(root[0]); ++i) {
+        if (root[i].ino == 1011 && !(fs->instance && fs->instance->kmsg)) continue;
+        if (root[i].ino == 1600 && !resident_pressure(fs)) continue;
+        (*entries)[(*count)++] = root[i];
+    }
     KernelProcessTable *table = process_table(fs);
     int32_t own = (int32_t)pid_of(fs);
     if (!table) return list_numbers(entries, count, &own, 1);
@@ -2158,6 +2250,7 @@ static int procfs_open(void *instance, KernelFsNode dir, const char *relative, u
     if (!in_process) {
         int setting = proc_sysctl_find(fs, path);
         if (resident_pressure(fs) && !strcmp(path, "pressure/memory")) return pressure_open(fs->instance, kflags, out);
+        if (fs->instance && fs->instance->kmsg && !strcmp(path, "kmsg")) return proc_kmsg_open(fs->instance, kflags, out);
         if (!strncmp(path, QUOTA_DIR "/", sizeof(QUOTA_DIR)))
             return quota_open(fs, path + sizeof(QUOTA_DIR), kflags, out);
         if (!strcmp(path, QTAG_DIR "/ctrl")) return qtag_open(fs, kflags, out);
@@ -2359,6 +2452,7 @@ static int procfs_stat(void *instance, KernelFsNode dir, const char *relative, i
     if (resident_pressure(fs) && !strcmp(path, "pressure")) return directory_stat(out, 1600, 0040555u, 2), 0;
     if (resident_pressure(fs) && !strcmp(path, "pressure/memory")) return pressure_stat(&(MemoryPressure){.instance = fs->instance}, out);
     if (!strcmp(path, "binder")) return directory_stat(out, 1500, 0040555u, 2), 0;
+    if (fs->instance && fs->instance->kmsg && !strcmp(path, "kmsg")) return proc_kmsg_status(out), 0;
     if (sys_directory(fs, path)) return directory_stat(out, sys_ino(path), 0040555u, 2), 0;
     int setting = proc_sysctl_find(fs, path);
     if (setting >= 0) return proc_sysctl_status((unsigned)setting, out), 0;

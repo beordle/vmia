@@ -222,3 +222,183 @@ uint32_t kernel_kmsg_poll(Instance *instance, KernelKmsgPosition position) {
 }
 
 KernelWakePoint *kernel_kmsg_point(Instance *instance) { return &log_of(instance)->changed; }
+
+// ---- syslog(2) and /proc/kmsg ------------------------------------------------------------------
+
+enum { CONSOLE_LOGLEVEL_DEFAULT = 7, CONSOLE_LOGLEVEL_MIN = 1 };
+
+// The bytes [skip, skip + capacity) of `record` as syslog formats it (record_print_text with the
+// syslog prefix and the time), at `out`; returns the whole of its length.
+static size_t syslog_text(const KernelKmsgRecord *record, char *out, size_t skip, size_t capacity) {
+    char prefix[48];
+    uint64_t ns = record->time_ns > 0 ? (uint64_t)record->time_ns : 0;
+    int n = snprintf(prefix, sizeof(prefix), "<%u>[%5llu.%06llu] ", (unsigned)record->facility << 3 | record->level,
+                     (unsigned long long)(ns / 1000000000u), (unsigned long long)(ns % 1000000000u / 1000u));
+    const char *text = (const char *)(record + 1);
+    size_t at = 0;
+#define EMIT(bytes, count)                                                                                  \
+    for (size_t i_ = 0; i_ < (count); ++i_, ++at)                                                           \
+        if (at >= skip && at - skip < capacity) out[at - skip] = (bytes)[i_];
+    for (size_t start = 0;;) {
+        const char *newline = memchr(text + start, '\n', record->length - start);
+        size_t end = newline ? (size_t)(newline - text) : record->length;
+        EMIT(prefix, (size_t)n);
+        EMIT(text + start, end - start);
+        EMIT("\n", 1);
+        if (!newline) break;
+        start = end + 1;
+    }
+#undef EMIT
+    return at;
+}
+
+static size_t syslog_size(const KernelKmsgRecord *record) { return syslog_text(record, NULL, 0, 0); }
+
+// Under the lock: the records a reader sees end here (a record without its newline is not yet one).
+static uint64_t visible_end(const KernelKmsg *log) { return log->next - log->open_last; }
+
+static uint32_t after(const KernelKmsgRecord *record, uint32_t at) {
+    return (at + footprint(record->length)) % KERNEL_KMSG_BYTES;
+}
+
+// Under the lock: the reader's record, moved on to the oldest one when the writers overtook it.
+static void syslog_catch_up(KernelKmsg *log) {
+    if (log->syslog_seq >= log->first) return;
+    log->syslog_seq = log->first;
+    log->syslog_offset = log->head;
+    log->syslog_partial = 0;
+}
+
+// syslog_print: as much as fits of what the reader has not read, the first record in part when it
+// does not fit whole, the others only whole.
+static int64_t syslog_read(KernelKmsg *log, char *out, size_t size) {
+    syslog_catch_up(log);
+    uint64_t end = visible_end(log);
+    if (log->syslog_seq >= end) return -LINUX_EAGAIN;
+    size_t length = 0;
+    while (size && log->syslog_seq < end) {
+        uint32_t at = log->syslog_offset;
+        const KernelKmsgRecord *record = find(log, log->syslog_seq, &at);
+        size_t skip = log->syslog_partial, whole = syslog_size(record), n;
+        if (whole - skip <= size) {
+            n = whole - skip;
+            ++log->syslog_seq;
+            log->syslog_offset = after(record, at);
+            log->syslog_partial = 0;
+        } else if (!length) {
+            n = size;
+            log->syslog_offset = at;
+            log->syslog_partial += (uint32_t)n;
+        } else {
+            break;
+        }
+        syslog_text(record, out + length, skip, n);
+        length += n;
+        size -= n;
+    }
+    return (int64_t)length;
+}
+
+// syslog_print_all: the newest records since the last clear that fit whole, oldest first.
+static int64_t syslog_read_all(KernelKmsg *log, char *out, size_t size, int clear) {
+    uint64_t end = visible_end(log), start = log->clear > log->first ? log->clear : log->first;
+    uint32_t at = log->head;
+    size_t total = 0;
+    uint32_t start_at = 0;
+    for (uint64_t seq = start; seq < end; ++seq) {
+        const KernelKmsgRecord *record = find(log, seq, &at);
+        if (seq == start) start_at = at;
+        total += syslog_size(record);
+        at = after(record, at);
+    }
+    at = start_at;
+    while (total > size && start < end) {
+        const KernelKmsgRecord *record = find(log, start++, &at);
+        total -= syslog_size(record);
+        at = after(record, at);
+    }
+    size_t length = 0;
+    uint64_t seq = start;
+    for (; seq < end; ++seq) {
+        const KernelKmsgRecord *record = find(log, seq, &at);
+        size_t whole = syslog_size(record);
+        if (length + whole > size) break;
+        syslog_text(record, out + length, 0, whole);
+        length += whole;
+        at = after(record, at);
+    }
+    if (clear) log->clear = seq;
+    return (int64_t)length;
+}
+
+static int64_t syslog_unread(KernelKmsg *log, int from_proc) {
+    syslog_catch_up(log);
+    uint64_t end = visible_end(log);
+    if (log->syslog_seq >= end) return 0;
+    if (from_proc) return (int64_t)(end - log->syslog_seq);
+    int64_t total = -(int64_t)log->syslog_partial;
+    uint32_t at = log->syslog_offset;
+    for (uint64_t seq = log->syslog_seq; seq < end; ++seq) {
+        const KernelKmsgRecord *record = find(log, seq, &at);
+        total += (int64_t)syslog_size(record);
+        at = after(record, at);
+    }
+    return total;
+}
+
+int kernel_kmsg_syslog_allowed(Instance *instance, int action, int privileged, int from_proc) {
+    if (from_proc && action != KERNEL_SYSLOG_OPEN) return 0;
+    if (privileged) return 0;
+    int restricted = kernel_kmsg_dmesg_restrict(instance) ||
+                     (action != KERNEL_SYSLOG_READ_ALL && action != KERNEL_SYSLOG_SIZE_BUFFER);
+    return restricted ? -LINUX_EPERM : 0;
+}
+
+int64_t kernel_kmsg_syslog(Instance *instance, int action, void *buffer, size_t length, int from_proc) {
+    KernelKmsg *log = log_of(instance);
+    int64_t result = 0;
+    lock(instance);
+    switch (action) {
+    case KERNEL_SYSLOG_CLOSE:
+    case KERNEL_SYSLOG_OPEN: break;
+    case KERNEL_SYSLOG_READ: result = syslog_read(log, buffer, length); break;
+    case KERNEL_SYSLOG_READ_ALL:
+    case KERNEL_SYSLOG_READ_CLEAR:
+        result = syslog_read_all(log, buffer, length, action == KERNEL_SYSLOG_READ_CLEAR);
+        break;
+    case KERNEL_SYSLOG_CLEAR: log->clear = visible_end(log); break;
+    case KERNEL_SYSLOG_CONSOLE_OFF:
+        if (!log->console_saved) {
+            log->console_saved = log->console_level ? log->console_level : CONSOLE_LOGLEVEL_DEFAULT;
+            log->console_level = CONSOLE_LOGLEVEL_MIN;
+        }
+        break;
+    case KERNEL_SYSLOG_CONSOLE_ON:
+        if (log->console_saved) {
+            log->console_level = log->console_saved;
+            log->console_saved = 0;
+        }
+        break;
+    case KERNEL_SYSLOG_CONSOLE_LEVEL:
+        if (length < 1 || length > 8) {
+            result = -LINUX_EINVAL;
+            break;
+        }
+        log->console_level = (uint8_t)(length < CONSOLE_LOGLEVEL_MIN ? CONSOLE_LOGLEVEL_MIN : length);
+        log->console_saved = 0;
+        break;
+    case KERNEL_SYSLOG_SIZE_UNREAD: result = syslog_unread(log, from_proc); break;
+    case KERNEL_SYSLOG_SIZE_BUFFER: result = KERNEL_KMSG_BYTES; break;
+    default: result = -LINUX_EINVAL;
+    }
+    unlock(instance);
+    return result;
+}
+
+unsigned kernel_kmsg_dmesg_restrict(Instance *instance) {
+    return atomic_load(&log_of(instance)->dmesg_restrict);
+}
+
+void kernel_kmsg_set_dmesg_restrict(Instance *instance, unsigned restrict_) {
+    atomic_store(&log_of(instance)->dmesg_restrict, (uint8_t)(restrict_ != 0));
+}

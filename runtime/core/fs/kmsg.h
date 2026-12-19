@@ -16,9 +16,15 @@
 // left, and poll says so with POLLERR | POLLPRI. lseek(0, SEEK_SET / SEEK_DATA / SEEK_END) moves
 // it to the oldest record, the first after the last clear, or past the newest.
 //
+// syslog(2) and /proc/kmsg read the same log as Linux's do_syslog: one reader for the whole
+// instance (its position in the log, and how much of its record it has read), records as
+// "<PRI>[SECONDS.MICROS] TEXT\n", each line of a record's text with that prefix, the text as
+// written. The actions Linux restricts need CAP_SYSLOG or CAP_SYS_ADMIN; with
+// kernel.dmesg_restrict 0 (the default) READ_ALL and SIZE_BUFFER need neither.
+//
 // Not done (refactor/43-android-devices.md): the rate limit of user writes (Linux's
-// printk.devkmsg=ratelimit default; this log takes every write, as printk.devkmsg=on), the
-// console (no record is printed anywhere), syslog(2) and /proc/kmsg, and dmesg_restrict.
+// printk.devkmsg=ratelimit default; this log takes every write, as printk.devkmsg=on), and the
+// console: no record is printed anywhere, so the console's level is kept and has no effect.
 
 #include "core/event/wake.h"
 #include "core/instance/instance_limits.h"
@@ -51,6 +57,12 @@ typedef struct {
     uint64_t clear;          // the first record after the last clear (SEEK_DATA)
     uint32_t head, tail;     // where record `first` starts, and where record `next` will
     uint32_t used;           // bytes from head to tail, the wrap's padding included
+    uint64_t syslog_seq;     // syslog(2)'s and /proc/kmsg's reader: its next record
+    uint32_t syslog_offset;  // where that record was last seen (a hint)
+    uint32_t syslog_partial; // the bytes of it already read
+    uint8_t console_level;   // the console's level, CONSOLE_LOGLEVEL_DEFAULT (7) while 0
+    uint8_t console_saved;   // the level CONSOLE_OFF saved, none while 0
+    _Atomic uint8_t dmesg_restrict; // kernel.dmesg_restrict
     _Alignas(8) unsigned char ring[KERNEL_KMSG_BYTES];
 } KernelKmsg;
 
@@ -91,6 +103,36 @@ int64_t kernel_kmsg_seek(struct Instance *instance, KernelKmsgPosition *position
 // poll(2) on /dev/kmsg at `position`: GUEST_EVENT_IN | GUEST_EVENT_RDNORM when a record is there to
 // read, with GUEST_EVENT_ERR | GUEST_EVENT_PRI when records were lost before it; else 0.
 uint32_t kernel_kmsg_poll(struct Instance *instance, KernelKmsgPosition position);
+
+// syslog(2)'s actions, as Linux numbers them.
+enum {
+    KERNEL_SYSLOG_CLOSE,
+    KERNEL_SYSLOG_OPEN,
+    KERNEL_SYSLOG_READ,
+    KERNEL_SYSLOG_READ_ALL,
+    KERNEL_SYSLOG_READ_CLEAR,
+    KERNEL_SYSLOG_CLEAR,
+    KERNEL_SYSLOG_CONSOLE_OFF,
+    KERNEL_SYSLOG_CONSOLE_ON,
+    KERNEL_SYSLOG_CONSOLE_LEVEL,
+    KERNEL_SYSLOG_SIZE_UNREAD,
+    KERNEL_SYSLOG_SIZE_BUFFER,
+};
+
+// check_syslog_permissions: whether a caller may do `action`, `privileged` when it has CAP_SYSLOG
+// or CAP_SYS_ADMIN; `from_proc` for /proc/kmsg, whose reads were checked at its open (OPEN). 0 or
+// -LINUX_EPERM.
+int kernel_kmsg_syslog_allowed(struct Instance *instance, int action, int privileged, int from_proc);
+
+// do_syslog's `action`, allowed (above), `buffer` of `length` bytes for the reads, `length` the
+// level for CONSOLE_LEVEL. Its result, or a negative Linux errno: -LINUX_EAGAIN for READ when
+// there is nothing unread (the caller waits on kernel_kmsg_point and tries again), -LINUX_EINVAL
+// for an action Linux does not have. SIZE_UNREAD counts records `from_proc`, else bytes.
+int64_t kernel_kmsg_syslog(struct Instance *instance, int action, void *buffer, size_t length, int from_proc);
+
+// kernel.dmesg_restrict: 0 or 1.
+unsigned kernel_kmsg_dmesg_restrict(struct Instance *instance);
+void kernel_kmsg_set_dmesg_restrict(struct Instance *instance, unsigned restrict_);
 
 // What readers wait on: notified at each append.
 KernelWakePoint *kernel_kmsg_point(struct Instance *instance);
