@@ -19,6 +19,7 @@
 #include "core/fd/sys_file.h"
 #include "core/instance/instance.h"
 #include "core/snapshot/snapshot.h"
+#include "core/ipc/sysvipc.h"
 #include "../net/identity.h"
 #include "core/net/inet_local.h"
 #include "core/net/socket.h"
@@ -431,10 +432,18 @@ static const struct {
     {"sys/vm/max_map_count", 1037, "65530\n"},
     {"sys/vm/mmap_min_addr", 1038, "65536\n"},
     {"sys/vm/overcommit_memory", 1039, "0\n"},
+    // POSIX message queues' limits (core/ipc/mqueue.h), Linux's defaults; read only.
+    {"sys/fs/mqueue/queues_max", 1060, "256\n"},
+    {"sys/fs/mqueue/msg_max", 1061, "10\n"},
+    {"sys/fs/mqueue/msgsize_max", 1062, "8192\n"},
+    {"sys/fs/mqueue/msg_default", 1063, "10\n"},
+    {"sys/fs/mqueue/msgsize_default", 1064, "8192\n"},
     {"cmdline", 1011, "vmia\n"},
 };
 _Static_assert(KERNEL_CAP_LAST == 40, "/proc/sys/kernel/cap_last_cap shows KERNEL_CAP_LAST");
 _Static_assert(KERNEL_OVERFLOW_ID == 65534, "/proc/sys/kernel/overflow[ug]id show KERNEL_OVERFLOW_ID");
+_Static_assert(KERNEL_MQ_QUEUES == 256 && KERNEL_MQ_MSG_MAX == 10 && KERNEL_MQ_MSGSIZE_MAX == 8192,
+               "/proc/sys/fs/mqueue shows core/ipc/mqueue.h's limits");
 _Static_assert(KERNEL_PID_MAX == 32768, "/proc/sys/kernel/pid_max shows KERNEL_PID_MAX");
 _Static_assert(KERNEL_INET_BUFFER_MAX == 212992, "/proc/sys/net/core/[rw]mem_max show KERNEL_INET_BUFFER_MAX");
 

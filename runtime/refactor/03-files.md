@@ -914,6 +914,10 @@ worker 一致；改之前 worker 按描述符查时不报挂载号。
 一个条目而缓冲区本来更大（只是后面不可写）也是 `EFAULT`，和 Linux 的 `filldir` 一样。procfs 的生成文件
 `SEEK_END` 是 `EINVAL`（`seq_lseek`），目录的 `SEEK_END` 按大小 0 算（`generic_file_llseek`）。
 
+### 描述符关闭时的 `flush`
+
+`KernelFileOps.flush` 对应 Linux 的 `f_op->flush`：每关掉一个描述符就调用一次，不论这个打开描述还有没有别的描述符或进程引用它（`close` 只在最后一个引用走时调用）。`fd_table.c` 里关描述符的三处（`close`、`dup2` 覆盖、`exec` 的 `CLOEXEC`）都经过 `descriptor_closed`，它先放掉这个进程在该文件上的记录锁（POSIX 锁在任何一次关闭时都放，原来就是这样），再调 `flush`。目前只有 POSIX 消息队列用它：登记了 `mq_notify` 的进程关掉队列的任何一个描述符，登记就撤销（28-sysv-ipc.md 5.3）。
+
 ## 收尾：删除 `GuestOperation`（阶段 4 之后）
 
 3a 到 3d 完成后，文件类的枚举项全部删除；阶段 4 完成后，枚举里只剩 socket 类（`GUEST_SOCKET` 到 `GUEST_RECVMSG`）。它们在两个平台上已经统一交给 `core/net/socket.c` 的 `guest_socket_operation`（mac 2482，win 1119）。

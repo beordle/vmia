@@ -99,6 +99,10 @@ The first public development line. Everything below is new to users of this repo
 - POSIX ACLs on in-memory file systems (`tmpfs`, `/dev/shm`): `system.posix_acl_access` and
   `system.posix_acl_default` are kept, decide who may open, search, make and remove files, change
   with `chmod`, and a directory's default ACL gives new files their permissions instead of the umask.
+- POSIX message queues (`mq_open`, `mq_send`, `mq_receive`, `mq_notify` by signal or by thread,
+  `mq_unlink`) shared by all of an instance's processes, the `mqueue` file system and
+  `/proc/sys/fs/mqueue`; a blocking `recv` on a netlink socket now waits for a message. A snapshot
+  is refused while a queue exists.
 - Device nodes on in-memory file systems: `mknod` of a character or block device with `CAP_MKNOD`;
   `/dev`'s memory devices (null, zero, full, random, urandom) open by their numbers, any other is
   `ENXIO`, and none opens on a `nodev` mount. `mount(MS_REMOUNT)` changes a mount's flags.

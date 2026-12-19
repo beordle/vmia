@@ -800,9 +800,10 @@ child's name changes, a moment Linux's `execve` also reaches before it commits t
 
 Since then it has also `posix_acl_test`'s tmpfs cases (POSIX ACLs, runtime/refactor/15-credentials.md
 section 26), `mknod_test`'s device cases (section 27) and `statx` on tmpfs mount roots under the
-harness's long work directory (mount points of up to 255 bytes). What the root sweep found and is
-not in it: `posix_acl_test` on overlays (a guest cannot mount an overlay), `mq_test` (POSIX message
-queues), file capabilities (`security.capability`), the other mount cases (`statfs`'s mount flags, `stat` through bind
+harness's long work directory (mount points of up to 255 bytes), and `mq_test` (17: POSIX message
+queues and the `mqueue` file system, runtime/refactor/28-sysv-ipc.md section 5; the guard has the
+10 that run as nobody; `ChangeIpcNamespace` needs IPC namespaces, not there). What the root sweep found and is
+not in it: `posix_acl_test` on overlays (a guest cannot mount an overlay), file capabilities (`security.capability`), the other mount cases (`statfs`'s mount flags, `stat` through bind
 and overlay mounts, `/proc/PID/mounts` after `chroot`, a user and mount namespace together in
 `clone`, overlay), sysfs `rename`, and a job-control case that needs the test to lead no session
 (`runtime/refactor/15-credentials.md`, section 11). The committed native results

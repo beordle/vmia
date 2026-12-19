@@ -35,10 +35,10 @@ core/fs/tmpfs.c next_device host  device numbers this process hands out, unique 
 core/instance/control.c data host  the buffer a control session copies a snapshot's bytes through, one session at a time
 core/instance/process_table.c local_exiting host  set once this host process has begun to exit: its threads take no new outermost lock of the instance's shared table
 core/instance/process_table.c local_locks_held host  how many of this host process's threads are inside a lock of the instance's shared table, which its exit waits to drain
-core/ipc/sysvipc.c claimed host  who makes the host process's own System V records (own)
+core/ipc/ipc_area.c claimed host  who makes the host process's own System V records (own)
 core/ipc/sysvipc.c legacy process  the attaches of a restored macOS snapshot, until its memory maps them
 core/ipc/sysvipc.c legacy_count process  how many of those
-core/ipc/sysvipc.c own host  the System V records of a host process whose instance shares no memory
+core/ipc/ipc_area.c own host  the System V records of a host process whose instance shares no memory
 core/mm/guest_window.c kept host  closed guest windows this host process keeps for its next guest process, a cache of its reservations
 core/sys_misc.c next_wd host  inotify watch descriptors, unique in this process
 core/task/clock.c prior_suspend instance  host sleep before the instance's monotonic origin

@@ -330,6 +330,10 @@ typedef struct KernelFileOps {
     // file's pages instead of copying them (the loader, core/task/image.h, kernel_image_fill). A handle
     // MmSource.host_file takes, valid while the open file is. Optional: NULL, or -LINUX_ENODEV.
     int (*backing)(void *obj, int64_t *host_file, uint64_t *offset, uint64_t *size);
+    // Each descriptor of it that a process closes or replaces, before the description goes if it
+    // was the last (Linux's f_op->flush): what the closing process keeps of it, it lets go of.
+    // Called in the closing process, without the table's lock. Optional.
+    void (*flush)(void *obj);
     void (*close)(void *obj);
 } KernelFileOps;
 

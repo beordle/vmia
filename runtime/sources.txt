@@ -101,6 +101,7 @@ core/event/wake.c
 core/perf/perf.c
 core/event/host_ready.c
 core/event/park.c
+core/event/point_sleep.c
 core/event/pipe.c
 core/event/shared_pipe.c
 core/tty/line.c
@@ -113,6 +114,8 @@ core/mm/region_read.c
 core/mm/region_refs.c
 core/task/image.c
 core/instance/object.c
+core/ipc/ipc_area.c
+core/ipc/mqueue.c
 core/ipc/sysvipc.c
 core/task/signal.c
 core/task/shared_file.c

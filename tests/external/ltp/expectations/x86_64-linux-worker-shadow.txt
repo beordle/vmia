@@ -132,10 +132,6 @@ fail  mmap12  -- baseline 2026-12-04: TFAIL: pen dev pagemap failed: ENOENT (N)
 fail  mmap18  -- baseline 2026-12-04: TFAIL: Child: killed by SIGSEGV
 fail  mmap20  -- baseline 2026-12-04: TFAIL: mmap() is successful, but it should have failed: EACCES (N)
 fail  mprotect01  -- baseline 2026-12-03: TBROK: mmap failed
-fail  mq_notify01  -- baseline 2026-12-04: TBROK: mq_open(/test_mqueue_3,N,N,N) failed: ENOSYS (N)
-fail  mq_notify02  -- baseline 2026-12-04: TFAIL: mq_notify(N, &(test->sevp)) expected EINVAL: ENOSYS (N)
-fail  mq_timedreceive01  -- baseline 2026-12-04: TBROK: mq_open(/test_mqueue_3,N,N,N) failed: ENOSYS (N)
-fail  mq_timedsend01  -- baseline 2026-12-04: TBROK: mq_open(/test_mqueue_3,N,N,N) failed: ENOSYS (N)
 fail  mremap07  -- baseline 2026-12-04: TBROK: Cannot parse kernel .config
 fail  mseal01  -- baseline 2026-12-04: syscall(N) __NR_mseal not supported on your arch
 fail  mseal02  -- baseline 2026-12-04: syscall(N) __NR_mseal not supported on your arch

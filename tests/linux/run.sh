@@ -680,6 +680,13 @@ expect shm-host 0 "$out/shm"
 expect "shadow-shm" 0 $run --root / "$out/shm"
 expect_line "shadow-shm" stdout PASSED
 
+# POSIX message queues (refactor/28-sysv-ipc.md, section 9): names, priority order, blocking calls
+# woken from another process, a description shared by fork, mq_notify by signal and by thread.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/mqueue.c" -o "$out/mqueue"
+expect mqueue-host 0 "$out/mqueue"
+expect "shadow-mqueue" 0 $run --root / "$out/mqueue"
+expect_line "shadow-mqueue" stdout PASSED
+
 # Objects that Linux shares between processes (runtime/refactor/21-object-scope.md): each check
 # holds on the host kernel; with the worker, the checks that fail must be the known gaps
 # (scope_expected_failures.txt), which stay visible there.

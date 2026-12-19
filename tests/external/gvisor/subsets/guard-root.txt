@@ -430,3 +430,21 @@ utimes_test:UtimensatTest.OnRelPath
 utimes_test:UtimesTest.MissingPath
 utimes_test:UtimesTest.OnDir
 utimes_test:UtimesTest.OnFile
+# mq_test
+mq_test:MqTest.CreateAlreadyExists
+mq_test:MqTest.ModeWithFileType
+mq_test:MqTest.Mount
+mq_test:MqTest.MountSeveral
+mq_test:MqTest.NoQueueExists
+mq_test:MqTest.Open
+mq_test:MqTest.OpenAfterUnlink
+mq_test:MqTest.OpenAsFile
+mq_test:MqTest.OpenNoAccess
+mq_test:MqTest.OpenReadAccess
+mq_test:MqTest.OpenWithDacOverride
+mq_test:MqTest.OpenWithDacReadSearch
+mq_test:MqTest.OpenWriteAccess
+mq_test:MqTest.PollEmpty
+mq_test:MqTest.ReadEmpty
+mq_test:MqTest.UnlinkAsFile
+mq_test:MqTest.UnlinkOtherUserQueue

@@ -21,6 +21,7 @@
 #include "core/fs/kernfs.h"
 #include "core/fs/overlayfs.h"
 #include "core/instance/instance.h"
+#include "core/ipc/mqueue.h"
 #include "core/event/kernel_lock.h"
 #include "core/fs/mount_space.h"
 #include "core/task/pidfd.h"
@@ -1990,6 +1991,10 @@ int kernel_snapshot_save(KernelSnapshotSave *save, SnapshotWriter *out) {
     }
     // The files first: the shared mappings and open files of tmpfs files name them.
     if (!error && save->session_member != SNAPSHOT_SESSION_PEER) error = put_tmpfs(save, out);
+    // POSIX message queues (core/ipc/mqueue.h) are not saved yet: their records, messages and
+    // registrations would need a section of their own. Refused while any queue exists.
+    if (!error && kernel_mqueue_in_use(process->instance))
+        error = FAIL(save, -LINUX_ENOTSUP, "POSIX message queues are not saved");
     // The System V records after the files: a segment's bytes are a tmpfs file.
     if (!error && save->session_member != SNAPSHOT_SESSION_PEER) {
         begin_section(out, SNAPSHOT_SYSV_IPC);

@@ -12,6 +12,7 @@
 #include "core/fs/indexfs.h"
 #include "core/fs/tmpfs.h"
 #include "core/fs/power.h"
+#include "core/ipc/mqueue.h"
 #include "core/instance/instance.h"
 
 #include <stdatomic.h>
@@ -30,7 +31,8 @@ static const KernelFsType tmp_bind_type = {
     .root_reference = kernel_tmpfs_bind_reference,
 };
 static const KernelFsType *const types[] = {&kernel_fuse_fs_type, &kernel_binfmt_fs_type, &kernel_tmpfs_type,
-                                             &kernel_debugfs_type, &bind_type, &tmp_bind_type, &kernel_fuse_bind_type};
+                                             &kernel_debugfs_type, &kernel_mqueue_type, &bind_type, &tmp_bind_type,
+                                             &kernel_fuse_bind_type};
 enum { TYPE_COUNT = sizeof(types) / sizeof(types[0]), BIND_TYPE = TYPE_COUNT - 3,
        TMP_BIND_TYPE = TYPE_COUNT - 2, FUSE_BIND_TYPE = TYPE_COUNT - 1 };
 
