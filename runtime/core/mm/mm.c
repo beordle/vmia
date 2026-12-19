@@ -479,9 +479,19 @@ static int split_stack(GuestMemory *memory) {
     return error;
 }
 
+static int mapping_at(const GuestMemory *memory, uint64_t at, unsigned *permissions, uint64_t *end);
+
+// Whether every page of [start, start + size) is in a mapping, as Linux's find_vma asks for
+// msync, mincore, mlock and madvise: a question of the regions alone. Whether the pages can be
+// read (a file mapping's pages past the file's end cannot, guest_memory_prefix) is a question of
+// access, not of the mapping.
 static int mapped(const MmSpace *space, uint64_t start, uint64_t size) {
-    return in_window(space, start, size) &&
-           guest_memory_prefix(space->memory, (GuestAddress){start}, (size_t)size, 0) == size;
+    if (!in_window(space, start, size)) return 0;
+    for (uint64_t at = start, end = start + size, to; at < end; at = to) {
+        unsigned permissions;
+        if (!mapping_at(space->memory, at, &permissions, &to)) return 0;
+    }
+    return 1;
 }
 
 // A new host mapping, for `seek` to make where the layout puts it.
