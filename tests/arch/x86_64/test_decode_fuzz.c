@@ -224,6 +224,32 @@ int main(void) {
             X86Decoded d;
             CHECK_EQ(x86_decode(whole[i].bytes, cut, &d), -1);
         }
+    // Prefixes the CPU ignores count toward the 15 bytes: 14 REX then INT3 is INT3, 15 bytes long (a
+    // REX followed by another is not right before the opcode); 15 66 then INT3, or 14 then INT n,
+    // are longer than 15 bytes, which the CPU refuses with #GP(0) (tests/linux/int_gates.c).
+    {
+        unsigned char b[32];
+        X86Decoded d;
+        memset(b, 0x48, 14);
+        b[14] = 0xcc;
+        CHECK_EQ(x86_decode(b, 15, &d), 0);
+        CHECK_EQ((int)d.len, 15);
+        CHECK_EQ((int)d.opcode, 0xcc);
+        CHECK_EQ((int)d.prefix_end, 13); // the last REX is the instruction's
+        memset(b, 0x66, 15);
+        b[15] = 0xcc;
+        CHECK_EQ(x86_decode(b, 15, &d), X86_DECODE_TOO_LONG);
+        CHECK_EQ(x86_decode(b, 16, &d), X86_DECODE_TOO_LONG);
+        CHECK_EQ(x86_decode(b, 14, &d), -1); // cut short: not known to be too long
+        memset(b, 0x66, 14);
+        b[14] = 0xcd;
+        b[15] = 0x2e;
+        CHECK_EQ(x86_decode(b, 15, &d), X86_DECODE_TOO_LONG);
+        CHECK_EQ(x86_decode(b, 32, &d), X86_DECODE_TOO_LONG);
+        CHECK_EQ(x86_decode_compat(b, 32, &d), X86_DECODE_TOO_LONG);
+        CHECK_EQ(x86_decode(b + 1, 15, &d), 0); // 13 of them: 15 bytes
+        CHECK_EQ((int)d.len, 15);
+    }
     if (system("objdump --version >/dev/null 2>&1") != 0) {
         printf("decoder fuzzing skipped: no objdump\n");
         return 0;

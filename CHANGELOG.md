@@ -177,8 +177,19 @@ The first public development line. Everything below is new to users of this repo
   any more is let go of, and beyond a budget (`--debug jit-budget=MIB`, default 64) the oldest is
   evicted and made again when it is hot again; `wineboot`'s heap stays under 25 MB.
 - In the browser page, Node and `--debug interp`, `int n` for a vector a 64-bit process may not
-  use reports the kernel's error code (`n << 3 | 2`, so Wine raises the Windows exception it
-  raises natively), `int 4` is SIGSEGV after the instruction and `icebp` is SIGTRAP, as on Linux.
+  use reports the kernel's error code (`n << 3 | 2`), `int 4` is SIGSEGV after the instruction and
+  `icebp` is SIGTRAP, as on Linux. Wine reads that error code (`dlls/ntdll/unix/signal_x86_64.c`,
+  `segv_handler`): with 0 its `is_privileged_instr` made every `int n` an
+  `EXCEPTION_PRIV_INSTRUCTION`; now its `handle_interrupt` runs `int 0x2e` in 64-bit code as an NT
+  system call (Wine 12; 10 and 11 raise `EXCEPTION_ACCESS_VIOLATION`), `int 0x29` as `__fastfail`,
+  `int 0x2c` as an assertion failure and `int 0x2d` as a debug service, as on Linux itself.
+- On every engine, a LOCK prefix before `int n`, `int3` or `icebp` is SIGILL, and an instruction
+  longer than 15 bytes SIGSEGV (#GP with error code 0), as on the CPU; the shadow engine ran a
+  locked `int n` or `icebp` as if unlocked, and a too long instruction was SIGILL. Prefixes the CPU ignores no longer change anything: `int3`
+  after two segment prefixes, one of them FS or GS, no longer ends vmia with SIGTRAP, an FS
+  prefix, a REX and another segment prefix before an instruction no longer end it with
+  "translation failed", and REX prefixes one after another are one instruction's (SIGILL in the
+  browser page, Node and `--debug interp`).
 - Passing a directory over an AF_UNIX socket (`SCM_RIGHTS`) no longer fails with `EOPNOTSUPP`
   when the root is a rootfs pack, an overlay (`--upper`, as in `vmia shell`) or immutable: Wine's
   wineserver sends one, so Wine did not start there (`Protocol error: sendmsg: Not supported`).

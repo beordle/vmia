@@ -192,6 +192,52 @@ static void test_ignored_rex(void) {
     }
 }
 
+// A REX among the prefixes the translator drops (here before es:) goes with them: the CPU ignores
+// it there, and kept, it would be the instruction's. mov eax, 1, not mov rax, imm64 (which would
+// need 4 bytes more than the guest's instruction has: the block did not translate at all). With a
+// REX after it, both are ignored (a REX followed by another REX is not right before the opcode).
+static void test_rex_before_dropped_prefix(void) {
+    reset();
+    test_regs_in.gpr[RAX] = 0x1234567890abcdefu;
+    if (translate_and_run(BYTES(0x64, 0x48, 0x26, 0xb8, 0x01, 0x00, 0x00, 0x00), GUEST_RIP,
+                          BYTES(0x64, 0xb8, 0x01, 0x00, 0x00, 0x00), 1)) {
+        CHECK_EQ(test_regs_out.gpr[RAX], 1);
+        check_others_kept(1u << RAX);
+    }
+    reset();
+    if (translate_and_run(BYTES(0x64, 0x43, 0x4d, 0x26, 0xb8, 0x01, 0x00, 0x00, 0x00), GUEST_RIP,
+                          BYTES(0x64, 0xb8, 0x01, 0x00, 0x00, 0x00), 1)) {
+        CHECK_EQ(test_regs_out.gpr[RAX], 1);
+        check_others_kept(1u << RAX);
+    }
+}
+
+// INT3 is copied with its prefixes, segment overrides too: the engine finds where its trap is
+// reported (after it) only past a copy as long as the guest's (tests/linux/int_gates.c). A block
+// that starts with an instruction longer than 15 bytes is a trap to the engine
+// (X86_SYSTEM_TOO_LONG), not the translator's ud2.
+static void test_int3_and_too_long(void) {
+    static const unsigned char int3[] = {0x64, 0x65, 0x2e, 0xcc};
+    X86TranslateResult result;
+    unsigned char *entry = translate(int3, sizeof int3, GUEST_RIP, &result);
+    CHECK(entry != NULL);
+    if (entry) {
+        CHECK(memcmp(entry, int3, sizeof int3) == 0);
+        free(result.code);
+    }
+    unsigned char long_insn[17];
+    memset(long_insn, 0x66, 15);
+    long_insn[15] = 0xcc;
+    long_insn[16] = 0x90;
+    entry = translate(long_insn, sizeof long_insn, GUEST_RIP, &result);
+    CHECK(entry != NULL);
+    if (entry) {
+        CHECK(!(entry[0] == 0x0f && entry[1] == 0x0b));
+        CHECK_EQ(result.guest_bytes, 15);
+        free(result.code);
+    }
+}
+
 // An fs prefix on an instruction without a memory operand does nothing.
 static void test_no_memory_operand(void) {
     reset();
@@ -379,6 +425,8 @@ int main(void) {
     test_implicit_registers();
     test_rip_relative();
     test_ignored_rex();
+    test_rex_before_dropped_prefix();
+    test_int3_and_too_long();
     test_no_memory_operand();
     test_rejected();
     test_address_size();

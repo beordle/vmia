@@ -1956,13 +1956,17 @@ static int has_fs_gs_prefix(const unsigned char *raw, const X86Decoded *d) {
 }
 
 // Keep only an effective FS or GS override. emit_plain rewrites those operands to the guest
-// segment bases, so guest GS accesses never reach the engine's host thread block.
+// segment bases, so guest GS accesses never reach the engine's host thread block. A REX among the
+// legacy prefixes goes too: the CPU ignores it there, and without the prefix after it, it would be
+// the instruction's (64 48 26 B8 is MOV EAX, imm32; 64 48 B8, MOV RAX, imm64).
 static int drop_segment_overrides(const unsigned char *raw, X86Decoded *d, unsigned char bytes[16]) {
     size_t n = 0;
     for (size_t i = 0; i < d->len; ++i) {
         unsigned char b = raw[i];
         int segment = b == 0x26u || b == 0x2eu || b == 0x36u || b == 0x3eu || b == 0x64u || b == 0x65u;
-        if (i < d->prefix_end && segment && !(b == 0x64u && d->has_fs) && !(b == 0x65u && d->has_gs)) continue;
+        int ignored_rex = !d->compat && (b & 0xf0u) == 0x40u;
+        if (i < d->prefix_end && (ignored_rex || (segment && !(b == 0x64u && d->has_fs) && !(b == 0x65u && d->has_gs))))
+            continue;
         bytes[n++] = b;
     }
     return x86_decode(bytes, n, d);
@@ -2407,9 +2411,17 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
             if (hit_bp) break;
         }
         X86Decoded d;
-        if ((e.compat ? x86_decode_compat : x86_decode)(req->bytes + pos, max_bytes - pos, &d)) {
+        int status = (e.compat ? x86_decode_compat : x86_decode)(req->bytes + pos, max_bytes - pos, &d);
+        if (status) {
             // Unrecognized or truncated at buffer edge: stop block here (if we emitted anything), else emit ud2.
-            if (insn_count == 0) {
+            if (insn_count == 0 && status == X86_DECODE_TOO_LONG) {
+                // Longer than 15 bytes: #GP(0) at the instruction, the engine's (X86_SYSTEM_TOO_LONG).
+                if (req->boundaries) req->boundaries[boundary_count++] = (X86InsnBoundary){0, (uint16_t)e.len};
+                emit_trap_exit(&e, guest_start, x86_trap_info_system(15, X86_SYSTEM_TOO_LONG));
+                pos += 15;
+                source_bytes = 15;
+                terminated = 1;
+            } else if (insn_count == 0) {
                 // SIGILL at the guest instruction, as the CPU would raise it.
                 if (req->boundaries) req->boundaries[boundary_count++] = (X86InsnBoundary){0, (uint16_t)e.len};
                 eb(&e, 0x0fu); eb(&e, 0x0bu);
@@ -2483,7 +2495,11 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
         // From here on, d.len is the length of the instruction as translated, which may be shorter
         // than the guest's (g_next is where the guest's ends).
         unsigned char normalized[16];
-        if (has_fs_gs_prefix(raw, &d)) {
+        // INT3 (CC) is copied as it is, its segment prefixes too (they do nothing there): its trap is
+        // reported after it, which the engine finds only past a translation as long as the guest's
+        // instruction (find_instruction).
+        int int3 = !d.has_vex && d.map == 0 && d.opcode == 0xccu;
+        if (!int3 && has_fs_gs_prefix(raw, &d)) {
             if (drop_segment_overrides(raw, &d, normalized)) {
                 e.overflow = 1; // cannot happen: fewer prefixes decode as well
                 break;

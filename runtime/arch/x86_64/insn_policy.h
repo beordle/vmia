@@ -70,7 +70,8 @@ typedef struct {
 } X86InsnHost;
 
 // The system instructions: what x86_insn_system finds, and what the engine does with each
-// (x86_shadow_system), as Linux does for a 64-bit process.
+// (x86_shadow_system), as Linux does for a 64-bit process. With a LOCK prefix every one of them is
+// #UD (SIGILL), which the engine raises before anything else.
 typedef enum {
     X86_SYSTEM_NONE = 0,
     X86_SYSTEM_INT,      // INT imm8 (CD): 3 and 4 trap (SIGTRAP, SIGSEGV), 0x80 is the 32-bit system
@@ -106,6 +107,9 @@ typedef enum {
     // XLAT (D7), INS and OUTS (6C to 6F) with an FS or GS prefix, whose operand has no ModRM for the
     // translator to rewrite.
     X86_SYSTEM_SEGMENT_STRING,
+    // An instruction longer than 15 bytes (X86_DECODE_TOO_LONG): #GP(0) at it. The translator's, not
+    // x86_insn_system's; its length in the trap's info is 15.
+    X86_SYSTEM_TOO_LONG,
 } X86SystemOp;
 
 // Byte-offset sweep across `page_bytes` (with `max_scan >= page_bytes` bytes readable, extending up

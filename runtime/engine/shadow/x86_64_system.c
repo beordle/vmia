@@ -9,7 +9,11 @@
 //                are open to user mode); n = 0x80: Linux i386 set_thread_area when the backend
 //                has compatibility mode, -ENOSYS for other i386 calls. Any other n: SIGSEGV
 //                (#GP), at the instruction, whose error code names the IDT entry. INT1 (ICEBP):
-//                SIGTRAP (TRAP_BRKPT) after it, si_addr the next instruction.
+//                SIGTRAP (TRAP_BRKPT) after it, si_addr the next instruction. Their other prefixes
+//                do nothing.
+//   LOCK         before any of these: SIGILL (#UD) at the instruction, before anything else.
+//   longer than 15 bytes (X86_SYSTEM_TOO_LONG)
+//                SIGSEGV (#GP, error code 0) at the instruction, whatever it is.
 //   SYSENTER     SIGSEGV at the instruction, as on a kernel without IA32 emulation (Intel), and
 //                SYSEXIT, SYSRET (privileged): the same.
 //   far CALL, far JMP, RETF, IRET
@@ -87,12 +91,15 @@ static void raise_trap(Insn *insn, uint32_t trapno, int after) {
 static void general_protection(Insn *insn) { raise_at(insn, LINUX_SIGSEGV, LINUX_SI_KERNEL, 0, 0); }
 static void invalid_opcode(Insn *insn) { raise_at(insn, LINUX_SIGILL, LINUX_ILL_ILLOPN, insn->rip, 0); }
 
-// #GP for a selector the instruction may not load: its error code is the selector without its RPL.
-static void selector_fault(Insn *insn, uint16_t selector) {
+// #GP with the error code `error` in the signal frame, at the instruction.
+static void general_protection_error(Insn *insn, uint32_t error) {
     insn->state->saved_rip = insn->rip;
     x86_shadow_raise(insn->state, (X86ShadowSignal){.signal = LINUX_SIGSEGV, .code = LINUX_SI_KERNEL,
-                                                    .has_trap = 1, .trapno = 13, .error = selector & 0xfffcu});
+                                                    .has_trap = 1, .trapno = 13, .error = error});
 }
+
+// #GP for a selector the instruction may not load: its error code is the selector without its RPL.
+static void selector_fault(Insn *insn, uint16_t selector) { general_protection_error(insn, selector & 0xfffcu); }
 
 static void invalid_code_selector(Insn *insn, uint16_t selector) {
     const X86ShadowHost *host = x86_shadow_host(insn->state);
@@ -176,8 +183,12 @@ static int decode_at(Insn *insn, uint64_t rip, size_t length, X86SystemOp op) {
     if (readable) guest_memory_read(memory, rip, insn->raw, length);
     unlock_memory(insn->state);
     int compat = in_compat(insn->state);
-    if (!readable || (compat ? x86_decode_compat : x86_decode)(insn->raw, length, &insn->d) || insn->d.len != length)
-        return -1;
+    int status = readable ? (compat ? x86_decode_compat : x86_decode)(insn->raw, length, &insn->d) : -1;
+    if (op == X86_SYSTEM_TOO_LONG) {
+        insn->rip = rip;
+        return status == X86_DECODE_TOO_LONG ? 0 : -1;
+    }
+    if (status || insn->d.len != length) return -1;
     insn->rip = rip;
     insn->next = compat ? (uint32_t)(rip + length) : rip + length;
     if (op == X86_SYSTEM_COMPAT) {
@@ -890,9 +901,7 @@ static void interrupt(Insn *insn) {
         insn->state->saved_rip = insn->next;
         return;
     default: // a gate user mode may not use: #GP whose error code names the IDT entry
-        insn->state->saved_rip = insn->rip;
-        x86_shadow_raise(insn->state, (X86ShadowSignal){.signal = LINUX_SIGSEGV, .code = LINUX_SI_KERNEL,
-                                                        .has_trap = 1, .trapno = 13, .error = (uint32_t)vector << 3 | 2u});
+        general_protection_error(insn, (uint32_t)vector << 3 | 2u);
         return;
     }
 }
@@ -1269,12 +1278,24 @@ static void push_or_pop_flags(Insn *insn, int pop) {
     state->saved_rip = insn->next;
 }
 
+// Whether the instruction has a LOCK prefix, which none of the system instructions may have.
+static int locked(const Insn *insn) { return memchr(insn->raw, 0xf0, insn->d.prefix_end) != NULL; }
+
 void x86_shadow_system(X86ThreadState *state, uint64_t guest_rip, uint64_t info) {
     Insn insn = {.state = state};
     X86SystemOp op = (X86SystemOp)x86_trap_op(info);
     if (decode_at(&insn, guest_rip, x86_trap_length(info), op)) {
         // The code changed since it was translated (or went away): start over at the instruction.
         state->saved_rip = guest_rip;
+        return;
+    }
+    if (op == X86_SYSTEM_TOO_LONG) { // #GP(0), which the CPU raises before it looks at the prefixes
+        general_protection_error(&insn, 0);
+        return;
+    }
+    // LOCK where it may not be: #UD, which the CPU raises when it decodes the instruction.
+    if (locked(&insn)) {
+        invalid_opcode(&insn);
         return;
     }
     switch (op) {

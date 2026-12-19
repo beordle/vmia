@@ -163,13 +163,16 @@ static int has_implicit_memory_operand(const X86Decoded *d) {
            op == 0xd7u;
 }
 
+// decode's result when `max_len` bytes end before the instruction does.
+enum { CUT = -3 };
+
 static int decode(const unsigned char *buf, size_t max_len, X86Decoded *d, int compat) {
     memset(d, 0, sizeof(*d));
     d->compat = (uint8_t)compat;
     size_t pos = 0;
     uint8_t last_rep = X86_PP_NONE;
-    // 1. Legacy prefixes. A REX byte followed by one of them is not right before the opcode, and
-    // the CPU ignores it.
+    // 1. Legacy prefixes. A REX byte followed by one of them or by another REX is not right before
+    // the opcode, and the CPU ignores it.
     while (pos < max_len) {
         uint8_t b = buf[pos];
         if (x86_is_legacy_prefix(b)) {
@@ -187,14 +190,15 @@ static int decode(const unsigned char *buf, size_t max_len, X86Decoded *d, int c
             if (b == 0xf3) last_rep = X86_PP_F3;
             if (b == 0xf2) last_rep = X86_PP_F2;
             ++pos;
-        } else if (!compat && (b & 0xf0u) == 0x40u && pos + 1 < max_len && x86_is_legacy_prefix(buf[pos + 1])) {
+        } else if (!compat && (b & 0xf0u) == 0x40u && pos + 1 < max_len &&
+                   (x86_is_legacy_prefix(buf[pos + 1]) || (buf[pos + 1] & 0xf0u) == 0x40u)) {
             ++pos;
         } else {
             break;
         }
     }
     d->prefix_end = pos;
-    if (pos >= max_len) return -1;
+    if (pos >= max_len) return CUT;
     if (compat && d->has_67) return -1; // 16-bit addressing
     // In 32-bit code C4, C5 and 62 are VEX or EVEX only when the next byte's top bits are 11 (what
     // would be LES's, LDS's and BOUND's register operand, which they do not have).
@@ -259,12 +263,12 @@ static int decode(const unsigned char *buf, size_t max_len, X86Decoded *d, int c
         else return -1;
     } else {
         // C4, C5 and 62 are always VEX or EVEX in 64-bit mode: here one that max_len cuts short.
-        if (vex_form && (buf[pos] == 0xc4u || buf[pos] == 0xc5u || buf[pos] == 0x62u)) return -1;
+        if (vex_form && (buf[pos] == 0xc4u || buf[pos] == 0xc5u || buf[pos] == 0x62u)) return CUT;
         if (!compat && (buf[pos] & 0xf0u) == 0x40u) {
             d->has_rex = 1;
             d->rex = buf[pos++];
             d->ext = d->rex & 15u;
-            if (pos >= max_len) return -1;
+            if (pos >= max_len) return CUT;
             // A REX prefix before VEX, XOP or EVEX makes the instruction invalid (#UD).
             if (buf[pos] == 0xc4u || buf[pos] == 0xc5u || buf[pos] == 0x62u || is_xop(buf + pos, max_len - pos))
                 return -1;
@@ -273,15 +277,15 @@ static int decode(const unsigned char *buf, size_t max_len, X86Decoded *d, int c
         d->pp = last_rep != X86_PP_NONE ? last_rep : d->has_66 ? X86_PP_66 : X86_PP_NONE;
         uint8_t op = buf[pos++];
         if (op == 0x0fu) {
-            if (pos >= max_len) return -1;
+            if (pos >= max_len) return CUT;
             uint8_t op2 = buf[pos++];
             if (op2 == 0x38u) {
-                if (pos >= max_len) return -1;
+                if (pos >= max_len) return CUT;
                 d->map = 2;
                 d->opcode = buf[pos++];
                 flags = F_MODRM;
             } else if (op2 == 0x3au) {
-                if (pos >= max_len) return -1;
+                if (pos >= max_len) return CUT;
                 d->map = 3;
                 d->opcode = buf[pos++];
                 flags = F_MODRM | F_IMM8;
@@ -308,7 +312,7 @@ static int decode(const unsigned char *buf, size_t max_len, X86Decoded *d, int c
 
     // 3. ModRM + SIB + Displacement
     if (flags & F_MODRM) {
-        if (pos >= max_len) return -1;
+        if (pos >= max_len) return CUT;
         d->has_modrm = 1;
         d->modrm_pos = pos;
         uint8_t modrm = buf[pos++];
@@ -319,7 +323,7 @@ static int decode(const unsigned char *buf, size_t max_len, X86Decoded *d, int c
         if (d->map == 1 && !d->has_vex && d->opcode >= 0x20u && d->opcode <= 0x23u) mod = 3;
         if (mod != 3) {
             if (rm == 4) {
-                if (pos >= max_len) return -1;
+                if (pos >= max_len) return CUT;
                 d->has_sib = 1;
                 d->sib = buf[pos++];
                 uint8_t base = d->sib & 7u;
@@ -336,7 +340,7 @@ static int decode(const unsigned char *buf, size_t max_len, X86Decoded *d, int c
             }
             if (d->disp_size) {
                 d->disp_pos = pos;
-                if (pos + d->disp_size > max_len) return -1;
+                if (pos + d->disp_size > max_len) return CUT;
                 pos += d->disp_size;
             }
         }
@@ -365,9 +369,9 @@ static int decode(const unsigned char *buf, size_t max_len, X86Decoded *d, int c
     if (d->map == 1 && !d->has_vex && d->opcode == 0x78u && (d->pp == X86_PP_66 || d->pp == X86_PP_F2))
         d->imm_size = 2;
 
-    if (pos + d->imm_size > max_len) return -1;
+    if (pos + d->imm_size > max_len) return CUT;
     pos += d->imm_size;
-    if (pos > 15) return -1;
+    if (pos > 15) return X86_DECODE_TOO_LONG;
     // 32-bit code reads its TEB with MOV and an fs: moffs (64 A1 18 00 00 00): the lowering
     // (compat.c) gives it a ModRM operand, which the segment rewrite handles. 64-bit code's MOV
     // moffs, string instructions, XLAT, INS and OUTS are the engine's (x86_insn_system).
@@ -378,6 +382,16 @@ static int decode(const unsigned char *buf, size_t max_len, X86Decoded *d, int c
     return 0;
 }
 
-int x86_decode(const unsigned char *buf, size_t max_len, X86Decoded *d) { return decode(buf, max_len, d, 0); }
+// Bytes that end before the instruction does: with 15 of them or more it is longer than 15 bytes.
+static int decoded(int status, size_t max_len) {
+    if (status == CUT) return max_len >= 15 ? X86_DECODE_TOO_LONG : -1;
+    return status;
+}
 
-int x86_decode_compat(const unsigned char *buf, size_t max_len, X86Decoded *d) { return decode(buf, max_len, d, 1); }
+int x86_decode(const unsigned char *buf, size_t max_len, X86Decoded *d) {
+    return decoded(decode(buf, max_len, d, 0), max_len);
+}
+
+int x86_decode_compat(const unsigned char *buf, size_t max_len, X86Decoded *d) {
+    return decoded(decode(buf, max_len, d, 1), max_len);
+}
