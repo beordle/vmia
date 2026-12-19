@@ -19,6 +19,10 @@ The first public development line. Everything below is new to users of this repo
 - Supplementary groups up to Linux's 65536 (`NGROUPS_MAX`), where there were 32: `setgroups`,
   `getgroups`, `/proc/PID/status`, fork, threads, `execve` and snapshots keep them; more than 65536
   is `EINVAL`. `/proc/PID/status` shows `Groups:` as Linux does when there are none (a space).
+- `mount -t proc` and `mount -o remount` of a proc mount (and of `/proc`), with Linux's options
+  `hidepid=` (0, 1, 2, 4, or `off`, `noaccess`, `invisible`, `ptraceable`) and `gid=`: other users'
+  processes are unreadable or invisible unless the reader is in that group or may ptrace them; the
+  options show in `/proc/mounts` and `mountinfo`.
 - `/proc/PID/root`, the magic link to the process's root directory, as Linux has it: a path
   through it is resolved from the root, through the mount table.
 - File capabilities (`security.capability`), as Linux has them: with `--allow-setuid` (vmia's

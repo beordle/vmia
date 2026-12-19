@@ -1148,3 +1148,59 @@ Android 的 zygote 给应用进程的组不多，但 `setgroups` 的语义、`ge
   记录换了列表后副本会读到空（不会越界）。
 - macOS、Windows 的工作进程只编译过。
 
+## 28. `/proc` 的挂载选项 `hidepid=` 和 `gid=`
+
+Android 的 init 以 `hidepid=2,gid=3009`（`AID_READPROC`）挂 `/proc`，之后也会重新挂载。以前 vmia 的
+`mount(2)` 不认 `proc` 类型（`ENODEV`），也不认非绑定挂载的 `MS_REMOUNT`（`EINVAL`）。
+
+### 28.1 语义（Linux 5.8 以后，`fs/proc/base.c`、`fs/proc/root.c`）
+
+- `hidepid=`：0/`off`、1/`noaccess`、2/`invisible`、4/`ptraceable`；别的数或名字是 `EINVAL`。
+  `gid=N`：调用者用户命名空间的 id。别的选项（`subset=pid` 也在内，没做）是 `EINVAL`。
+  重新挂载只改给出的选项。
+- `has_pid_permissions`：自己的进程总是看得到；`ptraceable` 只看 ptrace 的读检查
+  （`PTRACE_MODE_READ_FSCREDS`）；否则 hidepid 低于所需的最低档就放行，`gid=` 组（没给时是 0，root 的组）
+  的成员放行，再看 ptrace 的读检查。
+- `noaccess`：`/proc/PID` 在、能 `stat`、列得出，打开它和它下面的东西是 `EPERM`。`invisible`：
+  `stat`、打开都是 `ENOENT`，也不列出。`ptraceable`：查不到（`ENOENT`），不列出。
+- `/proc/mounts` 在挂载标志后加 `,gid=N`（N 不是 0 时）再加 `,hidepid=名字`（不是 off 时），
+  `mountinfo` 加在超级块选项 `rw` 后，如 Linux 的 `proc_show_options`。
+
+### 28.2 实现（`core/fs/proc_mount.c`）
+
+- 选项是一个 64 位的字：低字节 hidepid，`KERNEL_PROC_GID` 位，高 32 位 gid（规范 id）。
+- 每个进程有自己的 procfs（`KernelProcFs`，显示这个进程看到的实例）。进程起来时就有的 `/proc` 没有挂载
+  记录：它的选项是实例的（`KernelInstanceShared.proc_options`，`Instance.proc_options`），所以
+  `mount -o remount,hidepid=2 /proc` 对实例的每个进程生效，如 Linux 里所有用这个超级块的挂载。它的
+  挂载标志是固定的，重新挂载给的标志不改它们。
+- `mount -t proc`（`kernel_proc_fs_type`，注册后也出现在 `/proc/filesystems`）：选项放在挂载记录里
+  （`KernelMountRecord.options` 的头 8 字节）。每个进程挂上这个记录时得到一个视图（一个 `KernelProcFs`，
+  `process` 指向这个进程自己的 procfs，`mount_options` 是记录的选项）；procfs 的每个入口先换成进程自己
+  的 procfs（`kernel_procfs_process`），选项从视图取（`kernel_procfs_options`）。重新挂载改记录的选项和
+  标志（`kernel_mount_space_remount`，同绑定挂载的重新挂载，代数加一），各进程下次同步挂载表时由类型的
+  `reconfigure` 更新视图。
+- 检查在 `process_target`（`/proc/PID` 和下面的路径，`stat` 用 `getattr`，`O_PATH` 打开同 `stat`）、
+  经由打开的 fdinfo 目录的路径（`hidepid_of`）和根目录的列表（`root_entries`）。`/proc/PID` 看进程
+  （首线程）的凭据，`/proc/TID` 看那个线程的；ptrace 的读检查是 `kernel_ptrace_may_attach` 的
+  `KERNEL_PTRACE_FSCREDS`，和 `/proc/PID/fd` 的检查一样。
+- `MS_REMOUNT`（不带 `MS_BIND`）只对 procfs 的挂载根做；别的类型照旧 `EINVAL`。要 `CAP_SYS_ADMIN`。
+
+### 28.3 检查
+
+`tests/linux/procmount.c`（`run.sh` 的 `shadow-cred-procmount-native`、`shadow-cred-procmount`、
+`shadow-cred-procmount-builtin`）：`mount DIR` 先以 root 在本机跑（自己的挂载命名空间，`/` 设为私有），
+再在 vmia 里：`hidepid=2,gid=3009` 挂上，再依次重新挂载成 `hidepid=1`、`off`、`ptraceable,gid=0`；
+每一步查 `/proc/self/mounts` 和 `mountinfo` 的选项，并让 uid 1000 的进程看 root 的进程、一个同 uid 的
+（可 dump 的）进程和它自己（`stat`、打开目录、打开 `status`、是否列出），带和不带 3009（`ptraceable` 时
+带 0）组；错的选项是 `EINVAL` 且不改原来的；最后卸载。`builtin` 对进程起来就有的 `/proc` 做同样的事，
+只在 vmia 里跑：在本机会改宿主的 `/proc`。旧构建：`mount -t proc` 是 `ENODEV`，重新挂载 `EINVAL`。
+
+### 28.4 没做的、没跑的
+
+- `subset=pid` 不认（`EINVAL`）。
+- 选项在挂载记录里，而记录每个挂载命名空间一份：在一个命名空间里重新挂载一个 `mount -t proc` 的挂载，
+  不会改到另一个命名空间里复制来的那份（Linux 里它们共用超级块）。进程起来就有的 `/proc` 没有这个问题。
+- 进程起来就有的 `/proc` 的选项不进快照：恢复后是 `hidepid=0`。有 `mount -t proc` 挂载时快照本来就拒绝
+  （运行时挂载）。
+- 经由视图打开的文件算进程自己的 procfs 的：`/proc/self/fd/N` 读出的是 `/proc/...` 而不是视图的挂载点。
+- macOS、Windows 的工作进程只编译过；macOS 的工作进程没有挂载命名空间，`mount -t proc` 在那里没跑过。

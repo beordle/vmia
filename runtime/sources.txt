@@ -139,6 +139,7 @@ core/fs/mount_plan.c
 core/fs/kernfs.c
 core/fs/listing.c
 core/fs/procfs.c
+core/fs/proc_mount.c
 core/fs/proc_mem.c
 core/fs/proc_userns.c
 core/fs/devfs.c

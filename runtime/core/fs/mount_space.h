@@ -70,6 +70,9 @@ typedef struct KernelFsType {
     void (*root_reference)(void *fs, KernelFsNode node, int retain);
     int (*busy)(struct Instance *instance, const KernelMountRecord *record);
     int (*keep_detached)(void *fs, KernelFsNode root);
+    // This process's file system of a record a remount changed (kernel_mount_space_remount), as it
+    // next brings its view up to date (kernel_files_sync). Optional.
+    void (*reconfigure)(void *fs, const KernelMountRecord *record);
 } KernelFsType;
 
 // Formats zeroed memory as an empty table: writes its generation only (core/instance/instance.h, "Zeroed is
@@ -94,6 +97,10 @@ int kernel_mount_bind_record(KernelMountRecord *record, const KernelPath *source
 int kernel_mount_space_has_namespaces(struct Instance *instance);
 void kernel_mount_bind_cancel(struct Instance *instance, const KernelMountRecord *record);
 int kernel_mount_space_remount_bind(struct Instance *instance, uint32_t id, unsigned flags);
+// mount -o remount of record `id` in the caller's namespace, which is of type `type`: its flags become
+// `flags` (KERNEL_MOUNT_*) and its options the `size` bytes of `options`. 0 or -EINVAL.
+int kernel_mount_space_remount(struct Instance *instance, uint32_t id, uint32_t type, unsigned flags,
+                               const void *options, size_t size);
 
 // Adds a record (prefix, type, flags, key, owner_uid and options set; id is chosen). Returns the
 // id, -EBUSY when something is mounted at that prefix already, -ENOSPC when the table is full.
