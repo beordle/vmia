@@ -120,6 +120,46 @@ static void test_synthetic_air_to_spirv(void) {
     air_bc_destroy(&mod);
 }
 
+static void test_cfg_ssbo_and_vector_lowering(void) {
+    AirBcModule mod;
+    memset(&mod, 0, sizeof(mod));
+    mod.entry_func_idx = 0;
+    mod.num_bbs = 3;
+    mod.binding_count = 1;
+    mod.bindings[0] = (AirBindingDesc){.kind = AIR_BIND_BUFFER, .arg_index = 0, .location_index = 0};
+
+    mod.inst_count = 8;
+    mod.insts = calloc(mod.inst_count, sizeof(AirInst));
+    mod.insts[0] = (AirInst){.op = AIR_OP_GEP, .op_count = 2, .ops = {0, 1}};
+    mod.insts[1] = (AirInst){.op = AIR_OP_LOAD, .op_count = 1, .ops = {0}};
+    mod.insts[2] = (AirInst){.op = AIR_OP_EXTRACTELT, .op_count = 2, .ops = {0, 2}};
+    mod.insts[3] = (AirInst){.op = AIR_OP_INSERTELT, .op_count = 3, .ops = {0, 1, 3}};
+    mod.insts[4] = (AirInst){.op = AIR_OP_SHUFFLEVEC, .op_count = 3, .ops = {0, 1, 2}};
+    mod.insts[5] = (AirInst){.op = AIR_OP_CMP, .subop = 4, .op_count = 2, .ops = {0, 1}};
+    mod.insts[6] = (AirInst){.op = AIR_OP_BR, .bb_idx = 0, .op_count = 3, .ops = {1, 2, 5}};
+    mod.insts[7] = (AirInst){.op = AIR_OP_STORE, .bb_idx = 2, .op_count = 2, .ops = {0, 1}};
+
+    AirSpirvModule spv;
+    CHECK_EQ(air_spirv_emit(&spv, &mod, AIR_FUNC_KERNEL, "cfg_ssbo_vec_kernel"), 0);
+    CHECK_EQ(air_spirv_validate_basic(spv.words, spv.word_count), 0);
+
+    // Verify OpAccessChain (65), OpVectorShuffle (79), OpCompositeInsert (82), OpSelectionMerge (247), OpPhi (245)
+    int has_ac = 0, has_shuf = 0, has_ins = 0, has_merge = 0, has_phi = 0;
+    for (size_t i = 5; i < spv.word_count;) {
+        uint32_t wc = spv.words[i] >> 16;
+        uint32_t op = spv.words[i] & 0xFFFFu;
+        if (op == 65) has_ac = 1;
+        else if (op == 79) has_shuf = 1;
+        else if (op == 82) has_ins = 1;
+        else if (op == 247) has_merge = 1;
+        else if (op == 245) has_phi = 1;
+        i += wc;
+    }
+    CHECK(has_ac && has_shuf && has_ins && has_merge && has_phi);
+    air_spirv_destroy(&spv);
+    air_bc_destroy(&mod);
+}
+
 static void test_system_metallib(const char *label, const char *path, size_t min_funcs) {
     size_t sz = 0;
     uint8_t *buf = read_whole_file(path, &sz);
@@ -178,6 +218,7 @@ static void test_system_metallib(const char *label, const char *path, size_t min
 int main(void) {
     test_malformed_inputs();
     test_synthetic_air_to_spirv();
+    test_cfg_ssbo_and_vector_lowering();
     test_system_metallib(
         "QuartzCore (CARenderer)",
         "/System/Library/Frameworks/QuartzCore.framework/Versions/A/Resources/default.metallib",

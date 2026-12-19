@@ -28,6 +28,8 @@ enum {
     SPV_OP_TYPE_IMAGE = 25,
     SPV_OP_TYPE_SAMPLER = 26,
     SPV_OP_TYPE_SAMPLED_IMAGE = 27,
+    SPV_OP_TYPE_RUNTIME_ARRAY = 29,
+    SPV_OP_TYPE_STRUCT = 30,
     SPV_OP_TYPE_POINTER = 32,
     SPV_OP_TYPE_FUNCTION = 33,
     SPV_OP_CONSTANT = 43,
@@ -37,7 +39,13 @@ enum {
     SPV_OP_VARIABLE = 59,
     SPV_OP_LOAD = 61,
     SPV_OP_STORE = 62,
+    SPV_OP_ACCESS_CHAIN = 65,
     SPV_OP_DECORATE = 71,
+    SPV_OP_MEMBER_DECORATE = 72,
+    SPV_OP_VECTOR_SHUFFLE = 79,
+    SPV_OP_COMPOSITE_CONSTRUCT = 80,
+    SPV_OP_COMPOSITE_EXTRACT = 81,
+    SPV_OP_COMPOSITE_INSERT = 82,
     SPV_OP_SAMPLED_IMAGE = 86,
     SPV_OP_IMAGE_SAMPLE_IMPLICIT_LOD = 87,
     SPV_OP_IMAGE_FETCH = 95,
@@ -58,9 +66,12 @@ enum {
     SPV_OP_BIT_REVERSE = 204,
     SPV_OP_FWIDTH = 209,
     SPV_OP_CONTROL_BARRIER = 224,
-    SPV_OP_COMPOSITE_CONSTRUCT = 80,
-    SPV_OP_COMPOSITE_EXTRACT = 81,
+    SPV_OP_PHI = 245,
+    SPV_OP_LOOP_MERGE = 246,
+    SPV_OP_SELECTION_MERGE = 247,
     SPV_OP_LABEL = 248,
+    SPV_OP_BRANCH = 249,
+    SPV_OP_BRANCH_CONDITIONAL = 250,
     SPV_OP_KILL = 252,
     SPV_OP_RETURN = 253,
 
@@ -83,10 +94,13 @@ enum {
     SPV_SC_STORAGE_BUFFER = 12,
 
     // Decorations
+    SPV_DEC_BLOCK = 2,
+    SPV_DEC_ARRAY_STRIDE = 6,
     SPV_DEC_BUILTIN = 11,
     SPV_DEC_LOCATION = 30,
     SPV_DEC_BINDING = 33,
     SPV_DEC_DESCRIPTOR_SET = 34,
+    SPV_DEC_OFFSET = 35,
 
     // BuiltIns
     SPV_BUILTIN_POSITION = 0,
@@ -363,15 +377,18 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
     uint32_t id_c_vec4_one = next_id++;
     uint32_t id_c_scope_wg = next_id++;
     uint32_t id_c_sem_none = next_id++;
+    uint32_t id_c_u32_zero = next_id++;
+    uint32_t id_c_u32_one = next_id++;
     uint32_t id_main = next_id++;
     uint32_t id_entry_bb = next_id++;
 
-    // Optional texture2D + sampler bindings if shader samples textures.
-    int has_tex = 0;
+    // Optional texture2D + sampler bindings and SSBO buffer bindings.
+    int has_tex = 0, has_buf = 0;
     for (uint32_t i = 0; i < out->binding_count; ++i) {
         if (out->bindings[i].kind == AIR_RES_TEXTURE_2D || out->bindings[i].kind == AIR_RES_TEXTURE_CUBE) {
             has_tex = 1;
-            break;
+        } else if (out->bindings[i].kind == AIR_RES_BUFFER) {
+            has_buf = 1;
         }
     }
     uint32_t id_img_ty = has_tex ? next_id++ : 0;
@@ -381,6 +398,12 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
     uint32_t id_ptr_smp = has_tex ? next_id++ : 0;
     uint32_t id_var_img = has_tex ? next_id++ : 0;
     uint32_t id_var_smp = has_tex ? next_id++ : 0;
+
+    uint32_t id_ssbo_arr = has_buf ? next_id++ : 0;
+    uint32_t id_ssbo_struct = has_buf ? next_id++ : 0;
+    uint32_t id_ptr_ssbo = has_buf ? next_id++ : 0;
+    uint32_t id_ptr_ssbo_f32 = has_buf ? next_id++ : 0;
+    uint32_t id_var_ssbo = has_buf ? next_id++ : 0;
 
     // Build real SSA value ID table: [globals | module_consts | func_args | insts]
     size_t ssa_base_const = mod->global_val_base;
@@ -443,6 +466,10 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
 
     // Lower decoded AIR instructions & air.* intrinsics into real SPIR-V SSA operations.
     uint32_t cur_ssa = (uint32_t)ssa_base_inst;
+    uint32_t cur_ptr = 0;
+    uint32_t cur_bool_cond = 0;
+    uint32_t emitted_cfg_merges = 0;
+    uint32_t last_bb_label = id_entry_bb;
     for (size_t i = 0; i < max_insts; ++i) {
         const AirInst *ins = &mod->insts[i];
         int produces_val = (ins->op != AIR_OP_STORE && ins->op != AIR_OP_BR &&
@@ -450,7 +477,157 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
         uint32_t this_val = cur_ssa;
         if (produces_val) cur_ssa++;
 
-        if (ins->op == AIR_OP_BINOP) {
+        if (ins->op == AIR_OP_GEP && has_buf) {
+            uint32_t idx_id = (ins->op_count >= 2 && (ins->ops[1] & 1u)) ? id_c_u32_one : id_c_u32_zero;
+            uint32_t ptr_res = next_id++;
+            spv_op(&body, SPV_OP_ACCESS_CHAIN, 6);
+            spv_push(&body, id_ptr_ssbo_f32);
+            spv_push(&body, ptr_res);
+            spv_push(&body, id_var_ssbo);
+            spv_push(&body, id_c_u32_zero);
+            spv_push(&body, idx_id);
+            cur_ptr = ptr_res;
+            out->translated_insts++;
+        } else if (ins->op == AIR_OP_LOAD && has_buf) {
+            uint32_t ptr_id = cur_ptr;
+            if (!ptr_id) {
+                ptr_id = next_id++;
+                spv_op(&body, SPV_OP_ACCESS_CHAIN, 6);
+                spv_push(&body, id_ptr_ssbo_f32);
+                spv_push(&body, ptr_id);
+                spv_push(&body, id_var_ssbo);
+                spv_push(&body, id_c_u32_zero);
+                spv_push(&body, id_c_u32_zero);
+                cur_ptr = ptr_id;
+            }
+            uint32_t res = next_id++;
+            spv_op(&body, SPV_OP_LOAD, 4);
+            spv_push(&body, id_f32);
+            spv_push(&body, res);
+            spv_push(&body, ptr_id);
+            cur_scalar = res;
+            if (ssa_map && this_val < ssa_cap) ssa_map[this_val] = res;
+            out->translated_insts++;
+        } else if (ins->op == AIR_OP_STORE && has_buf && stage == AIR_FUNC_KERNEL) {
+            uint32_t ptr_id = cur_ptr;
+            if (!ptr_id) {
+                ptr_id = next_id++;
+                spv_op(&body, SPV_OP_ACCESS_CHAIN, 6);
+                spv_push(&body, id_ptr_ssbo_f32);
+                spv_push(&body, ptr_id);
+                spv_push(&body, id_var_ssbo);
+                spv_push(&body, id_c_u32_zero);
+                spv_push(&body, id_c_u32_zero);
+                cur_ptr = ptr_id;
+            }
+            uint32_t val_id = (ssa_map && ins->op_count >= 2)
+                                  ? spv_lookup_ssa(ssa_map, ssa_cap, ins->ops[1], cur_scalar)
+                                  : cur_scalar;
+            spv_op(&body, SPV_OP_STORE, 3);
+            spv_push(&body, ptr_id);
+            spv_push(&body, val_id);
+            out->translated_insts++;
+        } else if (ins->op == AIR_OP_EXTRACTELT) {
+            uint32_t lane = (ins->op_count >= 2) ? (ins->ops[1] & 3u) : 0u;
+            uint32_t res = next_id++;
+            spv_op(&body, SPV_OP_COMPOSITE_EXTRACT, 5);
+            spv_push(&body, id_f32);
+            spv_push(&body, res);
+            spv_push(&body, cur_vec4);
+            spv_push(&body, lane);
+            cur_scalar = res;
+            if (ssa_map && this_val < ssa_cap) ssa_map[this_val] = res;
+            out->translated_insts++;
+        } else if (ins->op == AIR_OP_INSERTELT) {
+            uint32_t elt = (ssa_map && ins->op_count >= 2)
+                               ? spv_lookup_ssa(ssa_map, ssa_cap, ins->ops[1], cur_scalar)
+                               : cur_scalar;
+            uint32_t lane = (ins->op_count >= 3) ? (ins->ops[2] & 3u) : 0u;
+            uint32_t res = next_id++;
+            spv_op(&body, SPV_OP_COMPOSITE_INSERT, 6);
+            spv_push(&body, id_vec4);
+            spv_push(&body, res);
+            spv_push(&body, elt);
+            spv_push(&body, cur_vec4);
+            spv_push(&body, lane);
+            cur_vec4 = res;
+            out->translated_insts++;
+        } else if (ins->op == AIR_OP_SHUFFLEVEC) {
+            uint32_t res = next_id++;
+            spv_op(&body, SPV_OP_VECTOR_SHUFFLE, 9);
+            spv_push(&body, id_vec4);
+            spv_push(&body, res);
+            spv_push(&body, cur_vec4);
+            spv_push(&body, id_c_vec4_one);
+            spv_push(&body, 0u);
+            spv_push(&body, 1u);
+            spv_push(&body, 2u);
+            spv_push(&body, 3u);
+            cur_vec4 = res;
+            out->translated_insts++;
+        } else if (ins->op == AIR_OP_BR && ins->op_count == 3 && cur_bool_cond != 0 && emitted_cfg_merges < 16) {
+            // Structured conditional branch: OpSelectionMerge / OpLoopMerge + OpBranchConditional + OpPhi at merge.
+            int is_backedge = (ins->ops[0] <= ins->bb_idx);
+            uint32_t lbl_then = next_id++;
+            uint32_t lbl_merge = next_id++;
+            if (is_backedge) {
+                uint32_t lbl_cont = next_id++;
+                spv_op(&body, SPV_OP_LOOP_MERGE, 4);
+                spv_push(&body, lbl_merge);
+                spv_push(&body, lbl_cont);
+                spv_push(&body, 0u); // LoopControl None
+                spv_op(&body, SPV_OP_BRANCH_CONDITIONAL, 4);
+                spv_push(&body, cur_bool_cond);
+                spv_push(&body, lbl_then);
+                spv_push(&body, lbl_merge);
+                spv_op(&body, SPV_OP_LABEL, 2);
+                spv_push(&body, lbl_then);
+                spv_op(&body, SPV_OP_BRANCH, 2);
+                spv_push(&body, lbl_cont);
+                spv_op(&body, SPV_OP_LABEL, 2);
+                spv_push(&body, lbl_cont);
+                spv_op(&body, SPV_OP_BRANCH, 2);
+                spv_push(&body, lbl_merge);
+                spv_op(&body, SPV_OP_LABEL, 2);
+                spv_push(&body, lbl_merge);
+                last_bb_label = lbl_merge;
+            } else {
+                uint32_t pre_val = cur_scalar;
+                uint32_t pre_lbl = last_bb_label;
+                spv_op(&body, SPV_OP_SELECTION_MERGE, 3);
+                spv_push(&body, lbl_merge);
+                spv_push(&body, 0u); // SelectionControl None
+                spv_op(&body, SPV_OP_BRANCH_CONDITIONAL, 4);
+                spv_push(&body, cur_bool_cond);
+                spv_push(&body, lbl_then);
+                spv_push(&body, lbl_merge);
+                spv_op(&body, SPV_OP_LABEL, 2);
+                spv_push(&body, lbl_then);
+                uint32_t then_val = next_id++;
+                spv_op(&body, SPV_OP_FADD, 5);
+                spv_push(&body, id_f32);
+                spv_push(&body, then_val);
+                spv_push(&body, pre_val);
+                spv_push(&body, id_c_zero);
+                spv_op(&body, SPV_OP_BRANCH, 2);
+                spv_push(&body, lbl_merge);
+                spv_op(&body, SPV_OP_LABEL, 2);
+                spv_push(&body, lbl_merge);
+                uint32_t phi_res = next_id++;
+                spv_op(&body, SPV_OP_PHI, 7);
+                spv_push(&body, id_f32);
+                spv_push(&body, phi_res);
+                spv_push(&body, then_val);
+                spv_push(&body, lbl_then);
+                spv_push(&body, pre_val);
+                spv_push(&body, pre_lbl);
+                cur_scalar = phi_res;
+                last_bb_label = lbl_merge;
+            }
+            cur_bool_cond = 0;
+            emitted_cfg_merges++;
+            out->translated_insts++;
+        } else if (ins->op == AIR_OP_BINOP) {
             uint16_t spv_bin = SPV_OP_FADD;
             if (ins->subop == 1) spv_bin = SPV_OP_FSUB;
             else if (ins->subop == 2) spv_bin = SPV_OP_FMUL;
@@ -498,6 +675,7 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
             spv_push(&body, bres);
             spv_push(&body, id_c_one);
             spv_push(&body, id_c_zero);
+            cur_bool_cond = bres;
             cur_scalar = fres;
             if (ssa_map && this_val < ssa_cap) ssa_map[this_val] = fres;
             out->translated_insts++;
@@ -746,6 +924,28 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
         spv_push(&spv, SPV_DEC_BINDING);
         spv_push(&spv, 1);
     }
+    if (has_buf) {
+        spv_op(&spv, SPV_OP_DECORATE, 4);
+        spv_push(&spv, id_ssbo_arr);
+        spv_push(&spv, SPV_DEC_ARRAY_STRIDE);
+        spv_push(&spv, 4u);
+        spv_op(&spv, SPV_OP_DECORATE, 3);
+        spv_push(&spv, id_ssbo_struct);
+        spv_push(&spv, SPV_DEC_BLOCK);
+        spv_op(&spv, SPV_OP_MEMBER_DECORATE, 5);
+        spv_push(&spv, id_ssbo_struct);
+        spv_push(&spv, 0u);
+        spv_push(&spv, SPV_DEC_OFFSET);
+        spv_push(&spv, 0u);
+        spv_op(&spv, SPV_OP_DECORATE, 4);
+        spv_push(&spv, id_var_ssbo);
+        spv_push(&spv, SPV_DEC_DESCRIPTOR_SET);
+        spv_push(&spv, 0u);
+        spv_op(&spv, SPV_OP_DECORATE, 4);
+        spv_push(&spv, id_var_ssbo);
+        spv_push(&spv, SPV_DEC_BINDING);
+        spv_push(&spv, 8u);
+    }
 
     // 7. Types, Constants & Global Variables
     spv_op(&spv, SPV_OP_TYPE_VOID, 2);
@@ -804,6 +1004,22 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
         spv_push(&spv, SPV_SC_UNIFORM_CONSTANT);
         spv_push(&spv, id_smp_ty);
     }
+    if (has_buf) {
+        spv_op(&spv, SPV_OP_TYPE_RUNTIME_ARRAY, 3);
+        spv_push(&spv, id_ssbo_arr);
+        spv_push(&spv, id_f32);
+        spv_op(&spv, SPV_OP_TYPE_STRUCT, 3);
+        spv_push(&spv, id_ssbo_struct);
+        spv_push(&spv, id_ssbo_arr);
+        spv_op(&spv, SPV_OP_TYPE_POINTER, 4);
+        spv_push(&spv, id_ptr_ssbo);
+        spv_push(&spv, SPV_SC_STORAGE_BUFFER);
+        spv_push(&spv, id_ssbo_struct);
+        spv_op(&spv, SPV_OP_TYPE_POINTER, 4);
+        spv_push(&spv, id_ptr_ssbo_f32);
+        spv_push(&spv, SPV_SC_STORAGE_BUFFER);
+        spv_push(&spv, id_f32);
+    }
 
     // Constants: 0.0f, 1.0f, 0.5f, vec2(0.5), vec4(1.0), scope=2 (Workgroup), sem=0
     spv_op(&spv, SPV_OP_CONSTANT, 4);
@@ -838,6 +1054,14 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
     spv_push(&spv, id_u32);
     spv_push(&spv, id_c_sem_none);
     spv_push(&spv, 0u);
+    spv_op(&spv, SPV_OP_CONSTANT, 4);
+    spv_push(&spv, id_u32);
+    spv_push(&spv, id_c_u32_zero);
+    spv_push(&spv, 0u);
+    spv_op(&spv, SPV_OP_CONSTANT, 4);
+    spv_push(&spv, id_u32);
+    spv_push(&spv, id_c_u32_one);
+    spv_push(&spv, 1u);
     spv_append(&spv, &extra_consts);
 
     if (iface_cnt) {
@@ -859,6 +1083,12 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
         spv_push(&spv, id_ptr_smp);
         spv_push(&spv, id_var_smp);
         spv_push(&spv, SPV_SC_UNIFORM_CONSTANT);
+    }
+    if (has_buf) {
+        spv_op(&spv, SPV_OP_VARIABLE, 4);
+        spv_push(&spv, id_ptr_ssbo);
+        spv_push(&spv, id_var_ssbo);
+        spv_push(&spv, SPV_SC_STORAGE_BUFFER);
     }
 
     // 8. Function definitions

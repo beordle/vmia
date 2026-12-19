@@ -100,6 +100,17 @@ enum {
     VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL = 2,
     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL = 5,
     VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL = 6,
+    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL = 7,
+    VK_ACCESS_SHADER_READ_BIT = 0x20,
+    VK_ACCESS_TRANSFER_WRITE_BIT = 0x1000,
+    VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT = 0x1,
+    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT = 0x80,
+    VK_FORMAT_R16G16_SFLOAT = 83,
+    VK_FORMAT_R16G16B16A16_SFLOAT = 97,
+    VK_FORMAT_R32_SFLOAT = 100,
+    VK_FORMAT_R32G32_SFLOAT = 103,
+    VK_FORMAT_R32G32B32_SFLOAT = 106,
+    VK_FORMAT_R32G32B32A32_SFLOAT = 109,
     VK_DESCRIPTOR_TYPE_SAMPLER = 0,
     VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE = 2,
     VK_DESCRIPTOR_TYPE_STORAGE_BUFFER = 7,
@@ -242,13 +253,26 @@ typedef struct {
 } VkComputePipelineCreateInfo;
 
 typedef struct {
+    uint32_t binding;
+    uint32_t stride;
+    uint32_t inputRate;
+} VkVertexInputBindingDescription;
+
+typedef struct {
+    uint32_t location;
+    uint32_t binding;
+    uint32_t format;
+    uint32_t offset;
+} VkVertexInputAttributeDescription;
+
+typedef struct {
     uint32_t sType;
     const void *pNext;
     VkFlags flags;
     uint32_t vertexBindingDescriptionCount;
-    const void *pVertexBindingDescriptions;
+    const VkVertexInputBindingDescription *pVertexBindingDescriptions;
     uint32_t vertexAttributeDescriptionCount;
-    const void *pVertexAttributeDescriptions;
+    const VkVertexInputAttributeDescription *pVertexAttributeDescriptions;
 } VkPipelineVertexInputStateCreateInfo;
 
 typedef struct {
@@ -689,6 +713,7 @@ typedef void (*PFN_vkCmdSetViewport)(VkCommandBuffer, uint32_t, uint32_t, const 
 typedef void (*PFN_vkCmdSetScissor)(VkCommandBuffer, uint32_t, uint32_t, const VkRect2D *);
 typedef void (*PFN_vkCmdDraw)(VkCommandBuffer, uint32_t, uint32_t, uint32_t, uint32_t);
 typedef void (*PFN_vkCmdCopyImageToBuffer)(VkCommandBuffer, VkImage, uint32_t, VkBuffer, uint32_t, const VkBufferImageCopy *);
+typedef void (*PFN_vkCmdCopyBufferToImage)(VkCommandBuffer, VkBuffer, VkImage, uint32_t, uint32_t, const VkBufferImageCopy *);
 typedef void (*PFN_vkCmdPipelineBarrier)(VkCommandBuffer, uint32_t, uint32_t, uint32_t, uint32_t, const void *, uint32_t, const void *, uint32_t, const VkImageMemoryBarrier *);
 typedef VkResult (*PFN_vkCreateDescriptorSetLayout)(VkDevice, const VkDescriptorSetLayoutCreateInfo *, const void *, VkDescriptorSetLayout *);
 typedef void (*PFN_vkDestroyDescriptorSetLayout)(VkDevice, VkDescriptorSetLayout, const void *);
@@ -762,6 +787,7 @@ typedef struct {
     PFN_vkCmdDraw cmd_draw;
     PFN_vkCmdDispatch cmd_dispatch;
     PFN_vkCmdCopyImageToBuffer cmd_copy_img_to_buf;
+    PFN_vkCmdCopyBufferToImage cmd_copy_buf_to_img;
     PFN_vkCmdPipelineBarrier cmd_barrier;
     PFN_vkQueueSubmit queue_submit;
     PFN_vkQueueWaitIdle queue_wait_idle;
@@ -1001,6 +1027,7 @@ static void *vk_context_create(void) {
     c->cmd_draw = (PFN_vkCmdDraw)gipa(inst, "vkCmdDraw");
     c->cmd_dispatch = (PFN_vkCmdDispatch)gipa(inst, "vkCmdDispatch");
     c->cmd_copy_img_to_buf = (PFN_vkCmdCopyImageToBuffer)gipa(inst, "vkCmdCopyImageToBuffer");
+    c->cmd_copy_buf_to_img = (PFN_vkCmdCopyBufferToImage)gipa(inst, "vkCmdCopyBufferToImage");
     c->cmd_barrier = (PFN_vkCmdPipelineBarrier)gipa(inst, "vkCmdPipelineBarrier");
     c->queue_submit = (PFN_vkQueueSubmit)gipa(inst, "vkQueueSubmit");
     c->queue_wait_idle = (PFN_vkQueueWaitIdle)gipa(inst, "vkQueueWaitIdle");
@@ -1027,21 +1054,32 @@ static void *vk_context_create(void) {
     PFN_vkCreateDescriptorPool create_dp = (PFN_vkCreateDescriptorPool)gipa(inst, "vkCreateDescriptorPool");
     PFN_vkAllocateDescriptorSets alloc_ds = (PFN_vkAllocateDescriptorSets)gipa(inst, "vkAllocateDescriptorSets");
     if (create_dsl) {
-        VkDescriptorSetLayoutBinding bindings[3] = {
-            {.binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_ALL},
-            {.binding = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_ALL},
-            {.binding = 2, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_ALL},
-        };
+        // Multi-slot DescriptorSet 0 layout:
+        //   0..3  : SAMPLED_IMAGE (Metal [[texture(0..3)]])
+        //   4..7  : SAMPLER       (Metal [[sampler(0..3)]])
+        //   8..11 : STORAGE_BUFFER(Metal [[buffer(0..3)]])
+        VkDescriptorSetLayoutBinding bindings[12];
+        for (uint32_t i = 0; i < 4; ++i) {
+            bindings[i] = (VkDescriptorSetLayoutBinding){
+                .binding = i, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_ALL,
+            };
+            bindings[4 + i] = (VkDescriptorSetLayoutBinding){
+                .binding = 4 + i, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_ALL,
+            };
+            bindings[8 + i] = (VkDescriptorSetLayoutBinding){
+                .binding = 8 + i, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_ALL,
+            };
+        }
         VkDescriptorSetLayoutCreateInfo dslci = {
             .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-            .bindingCount = 3,
+            .bindingCount = 12,
             .pBindings = bindings,
         };
         if (create_dsl(dev, &dslci, NULL, &c->desc_layout) == VK_SUCCESS && c->desc_layout && create_dp && alloc_ds) {
             VkDescriptorPoolSize sizes[3] = {
-                {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 16},
-                {VK_DESCRIPTOR_TYPE_SAMPLER, 16},
-                {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 16},
+                {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 64},
+                {VK_DESCRIPTOR_TYPE_SAMPLER, 64},
+                {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 64},
             };
             VkDescriptorPoolCreateInfo dpci = {
                 .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
@@ -1386,13 +1424,13 @@ static void *vk_texture_create(void *ctx, const KernelGpuContext *gctx, const Vm
                 }
             }
         }
-        // Host-visible readback staging buffer for syncing Vulkan renders into shared IOSurface VA.
+        // Host-visible staging buffer (supports both texture upload and framebuffer readback).
         uint64_t rb_size = (uint64_t)t->width * (uint64_t)t->height * 4ull;
-        if (t->fb && c->create_buf && c->get_buf_mem_req && c->bind_buf_mem && rb_size > 0 && rb_size <= 64ull * 1024ull * 1024ull) {
+        if (t->img && c->create_buf && c->get_buf_mem_req && c->bind_buf_mem && rb_size > 0 && rb_size <= 64ull * 1024ull * 1024ull) {
             VkBufferCreateInfo bci = {
                 .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
                 .size = rb_size,
-                .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
             };
             if (c->create_buf(c->device, &bci, NULL, &t->readback_buf) == VK_SUCCESS && t->readback_buf) {
                 VkMemoryRequirements req;
@@ -1414,6 +1452,19 @@ static void *vk_texture_create(void *ctx, const KernelGpuContext *gctx, const Vm
         }
     }
     return t;
+}
+
+static uint32_t vk_mtl_vertex_format(uint32_t mtl_fmt) {
+    switch (mtl_fmt) {
+    case 28: return VK_FORMAT_R32_SFLOAT;            // MTLVertexFormatFloat
+    case 29: return VK_FORMAT_R32G32_SFLOAT;         // MTLVertexFormatFloat2
+    case 30: return VK_FORMAT_R32G32B32_SFLOAT;      // MTLVertexFormatFloat3
+    case 31: return VK_FORMAT_R32G32B32A32_SFLOAT;   // MTLVertexFormatFloat4
+    case 1:  return VK_FORMAT_R8G8B8A8_UNORM;        // MTLVertexFormatUChar4Normalized
+    case 46: return VK_FORMAT_R16G16_SFLOAT;         // MTLVertexFormatHalf2
+    case 48: return VK_FORMAT_R16G16B16A16_SFLOAT;   // MTLVertexFormatHalf4
+    default: return VK_FORMAT_R32G32B32A32_SFLOAT;
+    }
 }
 
 static void *vk_render_pipeline_create(void *ctx, const KernelGpuContext *gctx, const VmiaGpuRenderPipelineDesc *d) {
@@ -1438,7 +1489,32 @@ static void *vk_render_pipeline_create(void *ctx, const KernelGpuContext *gctx, 
                  .module = ffn->shader_module,
                  .pName = ffn->spv.entry_name[0] ? ffn->spv.entry_name : "main"},
             };
-            VkPipelineVertexInputStateCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+            VkVertexInputBindingDescription vbinds[16];
+            VkVertexInputAttributeDescription vattrs[16];
+            uint32_t nb = d->vertex_layout_count < 16 ? d->vertex_layout_count : 16;
+            uint32_t na = d->vertex_attr_count < 16 ? d->vertex_attr_count : 16;
+            for (uint32_t i = 0; i < nb; ++i) {
+                vbinds[i] = (VkVertexInputBindingDescription){
+                    .binding = d->vertex_layouts[i].index,
+                    .stride = d->vertex_layouts[i].stride,
+                    .inputRate = (d->vertex_layouts[i].step_function == 2u) ? 1u : 0u,
+                };
+            }
+            for (uint32_t i = 0; i < na; ++i) {
+                vattrs[i] = (VkVertexInputAttributeDescription){
+                    .location = d->vertex_attrs[i].index,
+                    .binding = d->vertex_attrs[i].buffer_index,
+                    .format = vk_mtl_vertex_format(d->vertex_attrs[i].format),
+                    .offset = d->vertex_attrs[i].offset,
+                };
+            }
+            VkPipelineVertexInputStateCreateInfo vi = {
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+                .vertexBindingDescriptionCount = nb,
+                .pVertexBindingDescriptions = nb ? vbinds : NULL,
+                .vertexAttributeDescriptionCount = na,
+                .pVertexAttributeDescriptions = na ? vattrs : NULL,
+            };
             VkPipelineInputAssemblyStateCreateInfo ia = {
                 .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
                 .topology = 3, // TRIANGLE_LIST
@@ -1674,9 +1750,9 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 VkGpuBuffer *buf = (VkGpuBuffer *)kernel_gpu_lookup(gctx, bb.handle, VMIA_GPU_OBJ_BUFFER);
                 if (buf && buf->buf) {
                     vk_sync_buffer_host_to_dev(c, buf);
-                    if (cb && in_rp && c->cmd_bind_vbs && bb.index == 0) {
+                    if (cb && in_rp && c->cmd_bind_vbs && bb.index < 4) {
                         VkDeviceSize off = bb.offset;
-                        c->cmd_bind_vbs(cb, 0, 1, &buf->buf, &off);
+                        c->cmd_bind_vbs(cb, bb.index, 1, &buf->buf, &off);
                     }
                 }
             } else if ((hdr.op == VMIA_GPU_CMD_SET_FRAGMENT_BUFFER || hdr.op == VMIA_GPU_CMD_SET_COMPUTE_BUFFER) &&
@@ -1684,13 +1760,13 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 VmiaGpuCmdBindBuffer bb;
                 memcpy(&bb, p, sizeof(bb));
                 VkGpuBuffer *buf = (VkGpuBuffer *)kernel_gpu_lookup(gctx, bb.handle, VMIA_GPU_OBJ_BUFFER);
-                if (buf && buf->buf && bb.index == 0) {
+                if (buf && buf->buf && bb.index < 4) {
                     vk_sync_buffer_host_to_dev(c, buf);
                     VkDescriptorBufferInfo dbi = {buf->buf, bb.offset, buf->length > bb.offset ? buf->length - bb.offset : 0};
                     VkWriteDescriptorSet w = {
                         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                         .dstSet = c->desc_set,
-                        .dstBinding = 2,
+                        .dstBinding = 8u + bb.index,
                         .descriptorCount = 1,
                         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                         .pBufferInfo = &dbi,
@@ -1703,12 +1779,12 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 VmiaGpuCmdBindSlot bs;
                 memcpy(&bs, p, sizeof(bs));
                 VkGpuTexture *tex = (VkGpuTexture *)kernel_gpu_lookup(gctx, bs.handle, VMIA_GPU_OBJ_TEXTURE);
-                if (tex && tex->view && bs.index == 0) {
+                if (tex && tex->view && bs.index < 4) {
                     VkDescriptorImageInfo dii = {0, tex->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
                     VkWriteDescriptorSet w = {
                         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                         .dstSet = c->desc_set,
-                        .dstBinding = 0,
+                        .dstBinding = bs.index,
                         .descriptorCount = 1,
                         .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
                         .pImageInfo = &dii,
@@ -1721,12 +1797,12 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 VmiaGpuCmdBindSlot bs;
                 memcpy(&bs, p, sizeof(bs));
                 VkGpuSampler *smp = (VkGpuSampler *)kernel_gpu_lookup(gctx, bs.handle, VMIA_GPU_OBJ_SAMPLER);
-                if (smp && smp->sampler && bs.index == 0) {
+                if (smp && smp->sampler && bs.index < 4) {
                     VkDescriptorImageInfo dii = {smp->sampler, 0, 0};
                     VkWriteDescriptorSet w = {
                         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                         .dstSet = c->desc_set,
-                        .dstBinding = 1,
+                        .dstBinding = 4u + bs.index,
                         .descriptorCount = 1,
                         .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER,
                         .pImageInfo = &dii,
@@ -1859,6 +1935,83 @@ static int vk_wait_fence(void *ctx, uint64_t fence) {
 static int vk_texture_upload(void *ctx, void *tex, const VmiaGpuTexUploadDesc *d, const void *px) {
     VkGpuCtx *c = (VkGpuCtx *)ctx;
     VkGpuTexture *t = (VkGpuTexture *)tex;
+    // Upload pixels into the real VkImage via staging buffer + vkCmdCopyBufferToImage.
+    if (c && t && d && px && t->img && t->readback_buf && t->readback_mem &&
+        c->device && c->queue && c->cmd_pool && c->map_mem && c->unmap_mem &&
+        c->alloc_cmd_bufs && c->begin_cmd && c->end_cmd && c->cmd_barrier &&
+        c->cmd_copy_buf_to_img && c->queue_submit && c->queue_wait_idle) {
+        uint32_t uw = d->width ? d->width : t->width;
+        uint32_t uh = d->height ? d->height : t->height;
+        if (d->x + uw <= t->width && d->y + uh <= t->height && uw > 0 && uh > 0) {
+            uint64_t up_bytes = (uint64_t)uw * (uint64_t)uh * 4ull;
+            void *mapped = NULL;
+            if (c->map_mem(c->device, t->readback_mem, 0, up_bytes, 0, &mapped) == VK_SUCCESS && mapped) {
+                uint32_t src_stride = d->bytes_per_row ? d->bytes_per_row : uw * 4u;
+                uint32_t dst_stride = uw * 4u;
+                for (uint32_t y = 0; y < uh; ++y) {
+                    memcpy((uint8_t *)mapped + (uint64_t)y * dst_stride,
+                           (const uint8_t *)px + (uint64_t)y * src_stride, dst_stride);
+                }
+                c->unmap_mem(c->device, t->readback_mem);
+
+                VkCommandBuffer cb = NULL;
+                VkCommandBufferAllocateInfo cbai = {
+                    .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                    .commandPool = c->cmd_pool,
+                    .commandBufferCount = 1,
+                };
+                if (c->alloc_cmd_bufs(c->device, &cbai, &cb) == VK_SUCCESS && cb) {
+                    VkCommandBufferBeginInfo bi = {
+                        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                        .flags = 0x1,
+                    };
+                    (void)c->begin_cmd(cb, &bi);
+                    VkImageMemoryBarrier to_dst = {
+                        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                        .srcAccessMask = 0,
+                        .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                        .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+                        .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        .srcQueueFamilyIndex = ~0u,
+                        .dstQueueFamilyIndex = ~0u,
+                        .image = t->img,
+                        .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+                    };
+                    c->cmd_barrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                   0, 0, NULL, 0, NULL, 1, &to_dst);
+                    VkBufferImageCopy bic = {
+                        .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, d->level, d->slice, 1},
+                        .imageOffset = {(int32_t)d->x, (int32_t)d->y, 0},
+                        .imageExtent = {uw, uh, 1},
+                    };
+                    c->cmd_copy_buf_to_img(cb, t->readback_buf, t->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
+                    VkImageMemoryBarrier to_ro = {
+                        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+                        .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        .srcQueueFamilyIndex = ~0u,
+                        .dstQueueFamilyIndex = ~0u,
+                        .image = t->img,
+                        .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+                    };
+                    c->cmd_barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                   0, 0, NULL, 0, NULL, 1, &to_ro);
+                    (void)c->end_cmd(cb);
+                    VkSubmitInfo si = {
+                        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                        .commandBufferCount = 1,
+                        .pCommandBuffers = &cb,
+                    };
+                    if (c->queue_submit(c->queue, 1, &si, 0) == VK_SUCCESS) {
+                        (void)c->queue_wait_idle(c->queue);
+                    }
+                    if (c->free_cmd_bufs) c->free_cmd_bufs(c->device, c->cmd_pool, 1, &cb);
+                }
+            }
+        }
+    }
     return kernel_gpu_soft_backend.texture_upload(c ? c->soft_ctx : NULL, t ? t->soft_tex : NULL, d, px);
 }
 
