@@ -52,6 +52,21 @@ typedef struct {
     uint32_t kind, domain, proc, peer, node, code;
 } KernelBinderTraceEvent;
 
+// Work lists (core/fs/binder.c, refactor/43-android-devices.md "Binder 的待办队列"): Linux's
+// binder_work lists, as indices, since the records are shared by every host process of the
+// instance. A work item is a reference: its kind in the top byte (event, transaction, node
+// notice), its table index below. A list is named the same way: its kind (a process's todo, the
+// asynchronous queue of the context manager's handle, a thread's todo, a thread's delivered
+// synchronous requests, a node's asynchronous queue) and its owner's index. An item is in at most
+// one list at a time and its link names that list.
+typedef struct {
+    uint32_t head, tail;
+} KernelBinderList;
+
+typedef struct {
+    uint32_t list, prev, next;
+} KernelBinderLink;
+
 typedef struct {
     int32_t pid;
     uint32_t domain;
@@ -59,16 +74,25 @@ typedef struct {
     uint32_t flags, object_flags;
     uint32_t max_threads, requested_threads, started_threads;
     uint32_t mapped_size, async_used, buffer_hint;
+    uint32_t waiting_threads; // its threads with KernelBinderThread.waiting set
+    KernelBinderList todo;    // process work, oldest first (Linux's proc->todo)
+    // One-way calls to the context manager's handle (handle 0 names no node here): queued behind
+    // the one being delivered or held, as a node's async_todo.
+    KernelBinderList async;
+    uint8_t async_busy;
 } KernelBinderProc;
 
 typedef struct {
     uint32_t owner;
     uint32_t flags;
     uint64_t pointer, cookie;
-    uint32_t strong_refs, weak_refs, async_live;
+    uint32_t strong_refs, weak_refs;
     uint32_t notices;
     int32_t notice_tid;
     uint64_t notice_sequence, generation;
+    KernelBinderLink link;  // its pending notice in its owner's or a thread's todo
+    KernelBinderList async; // one-way calls waiting for the one in flight (Linux's async_todo)
+    uint8_t async_busy;     // a one-way call to it is queued or its buffer is live
 } KernelBinderNode;
 
 typedef struct {
@@ -99,7 +123,10 @@ typedef struct {
     uint32_t response_to, translated_objects;
     uint8_t state, one_way, buffer_live, buffer_reserved, fd_count;
     uint8_t target_held;
+    uint8_t async_holder; // the one-way call that keeps its target's asynchronous queue busy
     uint16_t payload_blocks;
+    uint32_t from_thread; // the sender's thread slot plus one, counting a synchronous request in flight
+    KernelBinderLink link;
     uint32_t payload_block, async_charge;
     uint64_t sequence, parent_sequence;
     KernelBinderFd fds[KERNEL_BINDER_FDS];
@@ -110,13 +137,21 @@ typedef struct {
     int32_t tid;
     uint64_t sequence;
     uint64_t pointer, cookie;
+    KernelBinderLink link; // its todo list; while the slot is free, link.next chains the free slots
 } KernelBinderEvent;
 
+// A thread of a Binder process, found by (proc, tid) through the instance's hash.
 typedef struct {
     uint32_t proc, looper;
     int32_t tid;
     uint8_t registered, waiting, parked, traced_wait;
+    uint32_t hash_next;         // the next slot plus one in its bucket, or in the free chain
+    uint32_t outgoing;          // its synchronous requests queued or delivered (awaiting a reply)
+    KernelBinderList todo;      // thread work, oldest first (Linux's thread->todo)
+    KernelBinderList incoming;  // synchronous requests delivered to it, by sequence (its transaction stack)
 } KernelBinderThread;
+
+#define KERNEL_BINDER_THREAD_BUCKETS KERNEL_BINDER_THREADS
 
 // Pointer-free records shared by every process in the instance. IDs are table indices plus one.
 typedef struct {
@@ -131,11 +166,13 @@ typedef struct {
     uint8_t manager_uid_set[KERNEL_BINDER_DOMAINS];
     KernelBinderProc procs[KERNEL_BINDER_PROCS];
     uint32_t nodes_used; // high water mark, including holes
-    uint64_t notices[(KERNEL_BINDER_NODES + 63) / 64];
     KernelBinderNode nodes[KERNEL_BINDER_NODES];
     KernelBinderRef refs[KERNEL_BINDER_REFS];
     KernelBinderDeath deaths[KERNEL_BINDER_REFS];
+    uint32_t events_used, event_free;   // high water mark; free slots plus one, chained
     KernelBinderEvent events[KERNEL_BINDER_EVENTS];
+    uint32_t threads_used, thread_free; // the same for threads
+    uint32_t thread_hash[KERNEL_BINDER_THREAD_BUCKETS];
     KernelBinderThread threads[KERNEL_BINDER_THREADS];
     uint64_t transaction_live[(KERNEL_BINDER_TRANSACTIONS + 63) / 64];
     KernelBinderTransaction transactions[KERNEL_BINDER_TRANSACTIONS];

@@ -568,6 +568,183 @@ static void binder_thread_order(void) {
     CHECK(close(fd) == 0);
 }
 
+// The next command but BR_NOOP, BR_SPAWN_LOOPER and node notices; it acknowledges the notices.
+static uint32_t next_command(int fd, BinderReplies *replies, void *payload, size_t capacity) {
+    for (;;) {
+        if (replies->at == replies->size) {
+            replies->at = 0;
+            binder_exchange(fd, NULL, 0, replies->bytes, sizeof(replies->bytes), &replies->size);
+            CHECK(replies->size);
+        }
+        uint32_t command;
+        CHECK(replies->size - replies->at >= sizeof(command));
+        memcpy(&command, replies->bytes + replies->at, sizeof(command));
+        replies->at += sizeof(command);
+        size_t bytes = (command >> 16) & 0x3fff;
+        CHECK(bytes <= replies->size - replies->at);
+        const unsigned char *data = replies->bytes + replies->at;
+        replies->at += bytes;
+        if (command == BR_NOOP || command == BR_SPAWN_LOOPER || command == BR_RELEASE || command == BR_DECREFS)
+            continue;
+        if (command == BR_INCREFS || command == BR_ACQUIRE) {
+            binder_send(fd, command == BR_INCREFS ? BC_INCREFS_DONE : BC_ACQUIRE_DONE, data, bytes);
+            continue;
+        }
+        CHECK(bytes <= capacity);
+        if (bytes) memcpy(payload, data, bytes);
+        return command;
+    }
+}
+
+static struct binder_transaction_data expect_call(int fd, BinderReplies *replies, uint32_t command, uint32_t code) {
+    struct binder_transaction_data tx = {0};
+    uint32_t got = next_command(fd, replies, &tx, sizeof(tx));
+    if (got != command || (command == BR_TRANSACTION && tx.code != code))
+        fprintf(stderr, "Binder command %#x code %u, expected %#x code %u\n", got, tx.code, command, code);
+    CHECK(got == command && (command != BR_TRANSACTION || tx.code == code));
+    return tx;
+}
+
+static void expect_complete(int fd, BinderReplies *replies) {
+    CHECK(next_command(fd, replies, NULL, 0) == BR_TRANSACTION_COMPLETE);
+}
+
+static void free_call(int fd, const struct binder_transaction_data *tx) {
+    binder_send(fd, BC_FREE_BUFFER, &tx->data.ptr.buffer, sizeof(tx->data.ptr.buffer));
+}
+
+static void send_call(int fd, uint32_t command, uint32_t handle, uint32_t code, uint32_t flags,
+                      const void *objects, size_t size, const binder_size_t *offsets, size_t count) {
+    struct binder_transaction_data tx = {
+        .target.handle = handle, .code = code, .flags = flags, .data_size = size,
+        .offsets_size = count * sizeof(*offsets), .data.ptr.buffer = (uintptr_t)objects,
+        .data.ptr.offsets = (uintptr_t)offsets,
+    };
+    binder_send(fd, command, &tx, sizeof(tx));
+}
+
+// One-way calls to a node run one at a time: the next waits in the node's queue until the buffer
+// of the one before is freed, and then goes to the end of the process's todo (binder_free_buf), so
+// the order the buffers are freed in is the order the waiting calls come in.
+static void binder_async_order(void) {
+    int go[2];
+    CHECK(pipe(go) == 0);
+    int manager = binder_open();
+    CHECK(ioctl(manager, BINDER_SET_CONTEXT_MGR, 0) == 0);
+    binder_send(manager, BC_ENTER_LOOPER, NULL, 0);
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        int fd = binder_open();
+        BinderReplies replies = {0};
+        const struct flat_binder_object objects[] = {
+            {.hdr.type = BINDER_TYPE_BINDER, .binder = 0x51000, .cookie = 0x51001},
+            {.hdr.type = BINDER_TYPE_BINDER, .binder = 0x52000, .cookie = 0x52001},
+        };
+        const binder_size_t offsets[] = {0, sizeof(objects[0])};
+        send_call(fd, BC_TRANSACTION, 0, 1, 0, objects, sizeof(objects), offsets, 2);
+        expect_complete(fd, &replies);
+        struct binder_transaction_data tx = expect_call(fd, &replies, BR_REPLY, 0);
+        free_call(fd, &tx);
+        binder_send(fd, BC_ENTER_LOOPER, NULL, 0);
+        char phase;
+        CHECK(read(go[0], &phase, 1) == 1 && phase == 'g');
+        struct binder_transaction_data a1 = expect_call(fd, &replies, BR_TRANSACTION, 11);
+        CHECK(a1.target.ptr == 0x51000 && a1.cookie == 0x51001 && (a1.flags & TF_ONE_WAY));
+        // The second call to the first node waits for the first's buffer; the second node's runs.
+        struct binder_transaction_data b1 = expect_call(fd, &replies, BR_TRANSACTION, 21);
+        CHECK(b1.target.ptr == 0x52000 && b1.cookie == 0x52001);
+        struct pollfd ready = {.fd = fd, .events = POLLIN};
+        CHECK(replies.at == replies.size && poll(&ready, 1, 0) == 0);
+        free_call(fd, &b1);
+        free_call(fd, &a1);
+        struct binder_transaction_data b2 = expect_call(fd, &replies, BR_TRANSACTION, 22);
+        struct binder_transaction_data a2 = expect_call(fd, &replies, BR_TRANSACTION, 12);
+        CHECK(b2.target.ptr == 0x52000 && a2.target.ptr == 0x51000);
+        free_call(fd, &b2);
+        free_call(fd, &a2);
+        _exit(0);
+    }
+    BinderReplies replies = {0};
+    struct binder_transaction_data tx = expect_call(manager, &replies, BR_TRANSACTION, 1);
+    const struct flat_binder_object *objects = (const void *)(uintptr_t)tx.data.ptr.buffer;
+    CHECK(objects[0].hdr.type == BINDER_TYPE_HANDLE && objects[1].hdr.type == BINDER_TYPE_HANDLE);
+    uint32_t first = objects[0].handle, second = objects[1].handle;
+    send_call(manager, BC_REPLY, 0, 0, 0, NULL, 0, NULL, 0);
+    send_call(manager, BC_TRANSACTION, first, 11, TF_ONE_WAY, NULL, 0, NULL, 0);
+    send_call(manager, BC_TRANSACTION, first, 12, TF_ONE_WAY, NULL, 0, NULL, 0);
+    send_call(manager, BC_TRANSACTION, second, 21, TF_ONE_WAY, NULL, 0, NULL, 0);
+    send_call(manager, BC_TRANSACTION, second, 22, TF_ONE_WAY, NULL, 0, NULL, 0);
+    CHECK(write(go[1], "g", 1) == 1);
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && status == 0);
+    free_call(manager, &tx); // its handles held the nodes until now
+    CHECK(close(manager) == 0 && close(go[0]) == 0 && close(go[1]) == 0);
+}
+
+// A synchronous call back to a caller goes to the calling thread, ahead of older process work,
+// and a thread waiting for a reply takes no process work; replies unwind the transaction stacks
+// of both threads, the newest request first.
+static void binder_nested_order(void) {
+    int manager = binder_open();
+    CHECK(ioctl(manager, BINDER_SET_CONTEXT_MGR, 0) == 0);
+    binder_send(manager, BC_ENTER_LOOPER, NULL, 0);
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        int fd = binder_open();
+        BinderReplies replies = {0};
+        binder_send(fd, BC_ENTER_LOOPER, NULL, 0); // a looper, which a waiting caller is not
+        const struct flat_binder_object object = {.hdr.type = BINDER_TYPE_BINDER, .binder = 0x61000, .cookie = 0x61001};
+        const binder_size_t offset = 0;
+        send_call(fd, BC_TRANSACTION, 0, 1, 0, &object, sizeof(object), &offset, 1);   // T1
+        expect_complete(fd, &replies);
+        // The manager queued a one-way call (9) to this process, then called back (2): the
+        // callback is this thread's work; the one-way call waits until T1 is answered.
+        struct binder_transaction_data t2 = expect_call(fd, &replies, BR_TRANSACTION, 2);
+        CHECK(t2.target.ptr == 0x61000 && t2.cookie == 0x61001 && !(t2.flags & TF_ONE_WAY));
+        send_call(fd, BC_TRANSACTION, 0, 3, 0, NULL, 0, NULL, 0);                          // T3
+        expect_complete(fd, &replies);
+        struct binder_transaction_data reply = expect_call(fd, &replies, BR_REPLY, 0);
+        CHECK(reply.data_size == sizeof(uint32_t) && *(const uint32_t *)(uintptr_t)reply.data.ptr.buffer == 3);
+        free_call(fd, &reply);
+        free_call(fd, &t2);
+        const uint32_t answer2 = 2;
+        send_call(fd, BC_REPLY, 0, 0, 0, &answer2, sizeof(answer2), NULL, 0);
+        expect_complete(fd, &replies);
+        reply = expect_call(fd, &replies, BR_REPLY, 0);
+        CHECK(reply.data_size == sizeof(uint32_t) && *(const uint32_t *)(uintptr_t)reply.data.ptr.buffer == 1);
+        free_call(fd, &reply);
+        struct binder_transaction_data oneway = expect_call(fd, &replies, BR_TRANSACTION, 9);
+        CHECK(oneway.flags & TF_ONE_WAY);
+        free_call(fd, &oneway);
+        _exit(0);
+    }
+    BinderReplies replies = {0};
+    struct binder_transaction_data t1 = expect_call(manager, &replies, BR_TRANSACTION, 1);
+    const struct flat_binder_object *object = (const void *)(uintptr_t)t1.data.ptr.buffer;
+    CHECK(object->hdr.type == BINDER_TYPE_HANDLE);
+    uint32_t handle = object->handle;
+    send_call(manager, BC_TRANSACTION, handle, 9, TF_ONE_WAY, NULL, 0, NULL, 0);
+    send_call(manager, BC_TRANSACTION, handle, 2, 0, NULL, 0, NULL, 0);                  // T2
+    expect_complete(manager, &replies);
+    expect_complete(manager, &replies);
+    // T3 comes back to this thread, which waits for T2 with T1 on its stack: answer T3 first.
+    struct binder_transaction_data t3 = expect_call(manager, &replies, BR_TRANSACTION, 3);
+    free_call(manager, &t3);
+    const uint32_t answer3 = 3, answer1 = 1;
+    send_call(manager, BC_REPLY, 0, 0, 0, &answer3, sizeof(answer3), NULL, 0);
+    expect_complete(manager, &replies);
+    struct binder_transaction_data reply = expect_call(manager, &replies, BR_REPLY, 0);
+    CHECK(reply.data_size == sizeof(uint32_t) && *(const uint32_t *)(uintptr_t)reply.data.ptr.buffer == 2);
+    free_call(manager, &reply);
+    send_call(manager, BC_REPLY, 0, 0, 0, &answer1, sizeof(answer1), NULL, 0);
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && status == 0);
+    free_call(manager, &t1);
+    CHECK(close(manager) == 0);
+}
+
 // A Binder endpoint belongs to the open file description, as Linux's binder_proc: a child the
 // node's owner forks shares the description, and its exit (or its exec, which closes it) is not
 // the owner's death. Android's debuggerd handler forks so to dump a service's process, and the
@@ -726,6 +903,8 @@ int main(int argc, char **argv) {
     binder_refs();
     binder_capacity();
     binder_thread_order();
+    binder_async_order();
+    binder_nested_order();
     binder_death_order();
     binder_death_order_forks = 1;
     binder_death_order();

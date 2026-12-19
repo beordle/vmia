@@ -23,6 +23,63 @@ Hypervisor.framework 固定宿主文件页时要求宿主映射可写。immutabl
 
 `tests/android/devices.c` 由 Linux guest 测试编译运行，检查 ashmem 跨映射读写、pin/purge 和 Binder 跨进程往返、单个 FD 与 FD 数组传递，以及一笔事务里传 `/dev/null`、eventfd 和 UDP socket（`binder_file_kinds`：接收方写 `/dev/null`，读写同一个 eventfd 计数，用收到的 socket 发给它自己，发送方从自己的描述符读到）。`tests/android/servicemanager.sh` 另外使用 rootfs 中的 Android `servicemanager` 和 `service list` 检查实际 Bionic 客户端与服务端。ReDroid 10 ARM64 的 `system/apex` 已展开，运行前在 `/apex` 下按模块名链接；`com.android.runtime.debug` 应对应 `/apex/com.android.runtime`。
 
+## Binder 的待办队列
+
+Linux 的 binder 把待办工作（`binder_work`：事务、`BR_TRANSACTION_COMPLETE` 之类的回执、节点引用通知、
+死亡通知）挂在 FIFO 链表上：每个进程一条 `proc->todo`，每个线程一条 `thread->todo`，每个节点一条
+`async_todo`。`binder_thread_read` 先取本线程队列的队首；线程队列空、且线程可以取进程工作时
+（`binder_available_for_proc_work_ilocked`：是 looper，没有事务栈 `transaction_stack`，没有线程工作）
+才取进程队列的队首。单向事务在 `binder_proc_transaction` 里看目标节点的 `has_async_transaction`：
+未置位就置位并照常入队，已置位就进节点的 `async_todo`；`binder_free_buf` 释放单向事务的缓冲区时，
+把 `async_todo` 的队首移到进程队列的**末尾**，队列空了才清掉标志。
+
+以前 `core/fs/binder.c` 没有队列：每次 `BINDER_WRITE_READ` 的读和每次 `poll` 都调用 `ready_work`，
+两遍扫完实例全部 2048 个事件槽、通知位图和所有存活事务，按序号取最小的一项；判断单向事务是否被挡
+（`pending_oneway`）、线程是否在等回复（`pending_reply`、`awaiting_reply`）又各扫一遍存活事务；
+`thread_of` 最多扫 1024 个线程槽，读到工作后判断是否另有线程在等又扫一遍。ReDroid 启动的
+`perf record -g` 里 `binder_ioctl` 占实例 CPU 的 9.4%，其中 `ready_work` 自身约 6%。
+
+现在的结构照 Linux（`binder_state.h`）。实例共享表跨宿主进程，所以链表用下标不用指针：工作项是
+一个 32 位引用，高 8 位是种类（事件、事务、节点通知），低位是表下标；链表的名字同样是种类（进程
+todo、context manager 句柄的单向队列、线程 todo、线程已投递的同步请求、节点的单向队列）加属主下标。
+每项至多在一条链表里，`KernelBinderLink` 记着是哪条，摘除和插入都是 O(1)：
+
+- 事件（`post`）按 `tid` 进线程或进程队列；节点通知进导出线程或属主进程的队列（`notice_queue`），
+  条件和以前的 `update_node` 一样；事务排队（`transaction_state` 进 `TX_QUEUED`）时，`to_tid` 有值
+  （同步回调回到祖先线程、回复）进那个线程的队列，否则进进程队列，单向事务先过节点的单向队列。
+  以 context manager 句柄（0 号）为目标的事务没有节点，进程自己带一份单向队列（`KernelBinderProc.async`）。
+- 序号照旧从 `binder->sequence` 取，入队时已是最新，所以追加即有序。线程退出时它队列里剩下的节点
+  通知和 `BR_CLEAR_DEATH_NOTIFICATION_DONE` 交给进程队列，按原序号插回原位（`work_insert` 从队尾往前找），
+  这和以前一致；Linux 在线程退出时丢弃这些工作，这里保留以前的做法。
+- 线程的已投递同步请求按序号挂在 `incoming` 上，队尾就是 `pending_reply`（Linux 的事务栈顶）；
+  线程自己在途的同步请求计数 `outgoing`（以前的 `awaiting_reply`），事务记着计到哪个线程槽
+  （`from_thread`），线程槽释放时清掉。`ready_work` 因此是常数时间：线程队列非空取队首并禁止这次
+  读取再取进程工作；否则是 looper、`incoming` 空、`outgoing` 为 0 时取进程队列队首。
+- 线程用 `(proc, tid)` 的散列查找，空槽串成空闲链；事件槽同样有高水位和空闲链；进程记着等待中的
+  线程数（`waiting_threads`），`BR_SPAWN_LOOPER` 的判断不再扫线程表。
+
+与以前可观察到的不同只有一处：同一节点的单向事务被前一笔挡住、前一笔的缓冲区释放后，下一笔以前按
+原序号排在进程队列里，现在照 Linux 追加到队尾，因此几个节点各有积压时，交付顺序是缓冲区的释放顺序。
+`devices.c` 的 `binder_async_order` 检查这一点（两个节点各两笔，先放第二个节点的缓冲区，第二个节点的
+下一笔先到），旧实现在这里失败；`binder_nested_order` 检查回调回到等待中的调用线程、先于更早的进程
+工作，等待回复的 looper 不取进程工作，以及两边事务栈按从新到旧回复。`binder_thread_order`、
+`binder_isolation.c`、`binder_interrupt.c` 新旧实现都通过。
+
+测量（4 核共享的 x86-64 Linux 容器，负载不稳，交错各跑 5 次取中位数）：`tests/android/binder_bench.c`
+两进程同步往返，每次往返的 CPU 时间（vmia 全部进程的 user+sys）旧 80.3 µs、新 29.1 µs（0.36 倍）；
+另一进程积压 500 笔未读单向事务时旧 195.3 µs、新 81.2 µs（0.42 倍）。墙钟时间受唤醒延迟和机器负载
+左右，噪声大（中位数 0.38 倍和 0.65 倍）。ReDroid 10 x86-64 启动到 `sys.boot_completed`（帧指针构建，
+`perf record -g -F 299` 跟随启动脚本的进程树，新旧各一次）：`binder_ioctl` 含子调用从 4.80% 降到 2.29%，
+`ready_work` 的 1.74% 自身时间消失，剩下的主要是解锁后唤醒和锁本身。
+
+没有做的：事务缓冲区的查找（`buffer_offset` 为新缓冲区找位置、`BC_FREE_BUFFER` 找事务）仍扫存活事务，
+`find_ref` 仍扫引用表，Linux 用每个进程的红黑树；这次的测量里它们不显著。Linux 把同步事务直接派给
+一个空闲线程（`binder_select_thread_ilocked`）而不是留在进程队列，这里仍由任一 looper 取进程队列。
+线程槽或事件槽用尽时，`post` 和排队返回 `ENOSPC`（以前只在事件槽用尽时），节点通知退回进程队列。
+Binder 状态不进快照（`binder_snapshot` 返回 `ENOTSUP`），布局变化不涉及快照格式；实例共享表的
+`KernelBinder` 增加约 226 KiB（x86-64 默认上限，约 78 MiB 中），Windows 预先提交的大小随之增加。
+macOS、Windows、WebAssembly 上只编译过。
+
 ## init 使用的文件系统
 
 `/dev` 的新目录、文件、链接和 socket 由实例共享的 tmpfs 保存，预置设备和 PTY 仍经各自的设备接口打开。`security.selinux` 随 tmpfs inode 保存，由具备 `CAP_SYS_ADMIN` 的 guest 进程写入。FD 上的扩展属性操作直接访问该 inode，硬链接、改名、解除链接和跨进程传递 FD 都不会换掉它。也支持 tmpfs 上的 `user.*` 和 `trusted.*`。标签可随 tmpfs 快照保存。VMIA 目前没有 SELinux 策略引擎。
@@ -361,7 +418,7 @@ python3 -B tests/android/cold_boot.py "$vmia" "$rootfs" "$new_report_dir" --runs
 
 另一条路径发生在接收文件描述符与最后一次关闭交错时。映射操作持有打开文件的引用直到回调返回。tmpfs 通过进程的描述表按包装对象身份释放持有权，避免旧包装对象撤销刚刚接收的新引用。测试覆盖描述符被替换、映射关闭以及最后一次释放。
 
-实例内仍有固定资源上限。实际加压中同一次 ioctl 先记录 `resource.limit`，随即记录 `binder.fail`。当时 1024 个节点槽位全部占用，申请量为 1。现在默认节点上限为 4096，持有死节点的引用仍占槽。两轮工作选择只扫描通知位图中的候选节点，仍按线程队列优先和工作序号选择。独立测试验证映射和单向配额失败后预算可继续使用。
+实例内仍有固定资源上限。实际加压中同一次 ioctl 先记录 `resource.limit`，随即记录 `binder.fail`。当时 1024 个节点槽位全部占用，申请量为 1。现在默认节点上限为 4096，持有死节点的引用仍占槽。工作选择取线程或进程待办队列的队首（上文“Binder 的待办队列”）。独立测试验证映射和单向配额失败后预算可继续使用。
 
 ### 启动时钟、内存和电源
 
