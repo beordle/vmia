@@ -856,6 +856,9 @@ typedef struct {
     size_t position;
     unsigned flags;
     KernelStat status;
+    // The procfs that made it and the path it was opened by there, which /proc/PID/fd names it by.
+    const KernelProcFs *fs;
+    char path[96];
 } OomFile;
 
 static void oom_status(const Target *target, KernelStat *out) {
@@ -916,11 +919,14 @@ static int64_t oom_seek(void *object, int64_t offset, int whence) {
     return proc_seek_position(&((OomFile *)object)->position, offset, whence);
 }
 
-static int oom_open(KernelProcessTable *table, const Target *target, uint64_t flags, KernelOpened *out) {
-    static const KernelFileOps oom_ops = {
-        .scope = KSCOPE_PROCESS, .stat = oom_stat, .read = oom_read, .write = oom_write,
-        .get_flags = oom_flags, .lseek = oom_seek, .close = free,
-    };
+static const KernelFileOps oom_ops = {
+    .scope = KSCOPE_PROCESS, .stat = oom_stat, .read = oom_read, .write = oom_write,
+    .get_flags = oom_flags, .lseek = oom_seek, .close = free,
+};
+
+// `path`: in its procfs `fs`, as Linux's d_path names it ("PID/oom_score_adj").
+static int oom_open(const KernelProcFs *fs, KernelProcessTable *table, const Target *target, const char *path,
+                    uint64_t flags, KernelOpened *out) {
     if (flags & KOPEN_DIRECTORY) return -LINUX_ENOTDIR;
     if ((flags & (KOPEN_CREAT | KOPEN_EXCL)) == (KOPEN_CREAT | KOPEN_EXCL)) return -LINUX_EEXIST;
     OomFile *file = calloc(1, sizeof(*file));
@@ -929,6 +935,8 @@ static int oom_open(KernelProcessTable *table, const Target *target, uint64_t fl
     file->identity = target->view.task.identity;
     file->table = table;
     file->flags = (unsigned)flags;
+    file->fs = fs;
+    snprintf(file->path, sizeof(file->path), "%s", path);
     oom_status(target, &file->status);
     *out = (KernelOpened){.resource = {.kind = GUEST_FILE_KERNEL, .ops = &oom_ops, .metadata = file}};
     return 0;
@@ -1753,6 +1761,8 @@ typedef struct {
     // (core/fs/kernfs.c, "Generated text"), which another process cannot make again from this
     // process's descriptors.
     KernelGeneratedText text;
+    // Opened through /proc/PID/task/TID, which /proc/PID/fd names it by. A restored one is not.
+    unsigned thread_dir : 1;
 } ProcFdInfo;
 
 // Every user may read an fdinfo file, as Linux's (proc_fdinfo_instantiate: S_IFREG | 0444). Its stat by
@@ -1998,7 +2008,8 @@ static int open_fdinfo(KernelProcFs *fs, const Target *target, int fd, uint64_t 
     const KernelPidRecord *task = &target->view.task;
     *info = (ProcFdInfo){.fs = fs, .pid = target->view.process.id, .tid = task->id, .start_ns = task->start_ns,
                          .fd = fd, .uid = task->cred.euid, .gid = task->cred.egid,
-                         .open_flags = (unsigned)(flags & (KOPEN_PATH | KOPEN_NONBLOCK))};
+                         .open_flags = (unsigned)(flags & (KOPEN_PATH | KOPEN_NONBLOCK)),
+                         .thread_dir = target->thread_dir};
     *out = (KernelOpened){.resource = {.metadata = info, .kind = GUEST_FILE_KERNEL, .ops = &fdinfo_ops}};
     return 0;
 }
@@ -2254,13 +2265,22 @@ static int procfs_open(void *instance, KernelFsNode dir, const char *relative, u
     if (entry < 0) return -LINUX_ENOENT;
     if (forbidden(&target, entry)) return -LINUX_EACCES;
     ProcessEntry what = process_entries[entry].what;
+    // A file of a process's directory is named by the process it is of, as Linux's
+    // /proc/self/status is /proc/PID/status (kernel_blob_name and the like).
+    char name_path[96];
+    if (target.thread_dir)
+        snprintf(name_path, sizeof(name_path), "%d/task/%d/%s", (int)target.view.process.id, (int)id, name);
+    else
+        snprintf(name_path, sizeof(name_path), "%d/%s", (int)id, name);
     if (!slash && what == FILE_OOM_SCORE_ADJ && process_table(fs))
-        return oom_open(process_table(fs), &target, kflags, out);
+        return oom_open(fs, process_table(fs), &target, name_path, kflags, out);
     if (!slash && userns_entry(what)) {
         if ((kflags & (KOPEN_CREAT | KOPEN_EXCL)) == (KOPEN_CREAT | KOPEN_EXCL)) return -LINUX_EEXIST;
         KernelUserNsFileKind kind = what == FILE_UID_MAP ? KERNEL_USERNS_UID :
                                     what == FILE_GID_MAP ? KERNEL_USERNS_GID : KERNEL_USERNS_SETGROUPS;
-        return kernel_proc_userns_open(fs->files, id, process_ino(id, what), kind, (unsigned)kflags, out);
+        error = kernel_proc_userns_open(fs->files, id, process_ino(id, what), kind, (unsigned)kflags, out);
+        if (!error) kernel_proc_userns_name(out, fs, name_path);
+        return error;
     }
     if (kflags & KOPEN_CREAT) return -LINUX_EACCES;
     if (what == DIR_FDINFO && slash) return open_fdinfo(fs, &target, descriptor_number(slash + 1), kflags, out);
@@ -2313,12 +2333,6 @@ static int procfs_open(void *instance, KernelFsNode dir, const char *relative, u
     if ((error = process_file(fs, &target, what, &data, &length))) return error;
     error = kernel_blob_open(&kernel_procfs_ops, fs, data, length, process_ino(id, what), LINUX_PROC_SUPER_MAGIC,
                              kflags, out);
-    // Named by the process it is of, as Linux's /proc/self/status is /proc/PID/status.
-    char name_path[96];
-    if (target.thread_dir)
-        snprintf(name_path, sizeof(name_path), "%d/task/%d/%s", (int)target.view.process.id, (int)id, name);
-    else
-        snprintf(name_path, sizeof(name_path), "%d/%s", (int)id, name);
     if (!error) kernel_blob_name(out, name_path);
     return error;
 }
@@ -2618,10 +2632,25 @@ static int procfs_adopt(void *fs, struct Instance *instance, KernelObjectId id, 
     return 0;
 }
 
-// The path of a file or directory it made, for /proc/PID/fd (kernel_blob_name, kernel_listing_open).
+// The path of a file or directory it made, for /proc/PID/fd (kernel_blob_name, kernel_listing_open,
+// and the files of a process's directory that are not text made once: oom_score_adj, fdinfo/N,
+// uid_map, gid_map and setgroups).
 static int procfs_describe_file(void *fs, const GuestFdResource *file, char *out, size_t cap) {
     int error = kernel_blob_describe(&kernel_procfs_ops, fs, file, out, cap);
-    return error == -LINUX_ENOENT ? kernel_generated_describe_file(fs, file, out, cap) : error;
+    if (error == -LINUX_ENOENT) error = kernel_generated_describe_file(fs, file, out, cap);
+    if (error == -LINUX_ENOENT) error = kernel_proc_userns_describe(fs, file, out, cap);
+    if (error != -LINUX_ENOENT) return error;
+    int length = -1;
+    if (file->ops == &oom_ops && ((const OomFile *)file->metadata)->fs == fs) {
+        length = snprintf(out, cap, "/%s", ((const OomFile *)file->metadata)->path);
+    } else if (file->ops == &fdinfo_ops && ((const ProcFdInfo *)file->metadata)->fs == fs) {
+        const ProcFdInfo *info = file->metadata;
+        length = info->thread_dir ? snprintf(out, cap, "/%d/task/%d/fdinfo/%d", (int)info->pid, (int)info->tid, info->fd)
+                                  : snprintf(out, cap, "/%d/fdinfo/%d", (int)info->pid, info->fd);
+    } else {
+        return -LINUX_ENOENT;
+    }
+    return length < 0 || (size_t)length >= cap ? -LINUX_ENAMETOOLONG : 0;
 }
 
 const KernelFsOps kernel_procfs_ops = {
