@@ -330,7 +330,7 @@ static int hostfile_set_flags(void *obj, unsigned open_flags) {
 }
 
 static const KernelFileOps wasm_hostfs_file_ops = {
-    .scope = KSCOPE_PROCESS,
+    .scope = KSCOPE_INSTANCE,
     .read = hostfile_read,
     .write = hostfile_write,
     .pread = hostfile_pread,

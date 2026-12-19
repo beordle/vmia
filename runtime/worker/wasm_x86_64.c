@@ -4958,19 +4958,28 @@ static int save_one_wasm_process_to(WasmProcess *self, SnapshotMemberRole role,
         return -LINUX_ESRCH;
     }
     KernelSnapshotThread *threads = calloc(count, sizeof(*threads));
-    if (!threads) return -LINUX_ENOMEM;
+    GuestContext *snap_regs = calloc(count, sizeof(*snap_regs));
+    if (!threads || !snap_regs) {
+        free(threads);
+        free(snap_regs);
+        return -LINUX_ENOMEM;
+    }
     size_t idx = 0;
     for (KernelTask *tk = self->process.tasks; tk; tk = tk->next_task) {
         WasmThread *t = thread_of(tk);
         save_regs(t);
-        if (t->parked) kernel_snapshot_prepare_parked(tk, self->process.abi, &t->regs, t->call.number);
-        threads[idx++] = (KernelSnapshotThread){
+        // Copy registers into a snapshot-local buffer so kernel_snapshot_prepare_parked()
+        // never mutates the live thread's t->regs when the process continues after snapshot.
+        snap_regs[idx] = t->regs;
+        if (t->parked) kernel_snapshot_prepare_parked(tk, self->process.abi, &snap_regs[idx], t->call.number);
+        threads[idx] = (KernelSnapshotThread){
             .task = tk,
-            .regs = &t->regs,
+            .regs = &snap_regs[idx],
             .tls = t->s.fs_base,
             .gs_base = t->s.gs_base,
             .clear_child_tid = t->clear_child_tid,
         };
+        ++idx;
     }
     SnapshotStaticHeat static_heat;
     SnapshotHeatPolicy heat_policy;
@@ -5006,6 +5015,7 @@ static int save_one_wasm_process_to(WasmProcess *self, SnapshotMemberRole role,
     snapshot_writer_init(&writer, emit, emit_ctx);
     int err = kernel_snapshot_save(&save, &writer);
     snapshot_writer_release(&writer);
+    free(snap_regs);
     free(threads);
     if (err) snprintf(err_msg, err_cap, "%s", save.message[0] ? save.message : "save failed");
     return err;

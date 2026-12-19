@@ -734,12 +734,19 @@ const webviews = new Map();
 const wvOrigin = {x: 0, y: 0};
 let wvObscured = false;
 let wvUserAgent = '';
+const wvRegisteredHandlers = new Set();
 
 function syncWebviewName(entry) {
+  const scripts = [...entry.userScripts];
+  for (const name of wvRegisteredHandlers) {
+    const key = JSON.stringify(name);
+    const alias = `if(window.webkit&&window.webkit.messageHandlers)window[${key}]=window.webkit.messageHandlers[${key}];`;
+    if (!scripts.includes(alias)) scripts.unshift(alias);
+  }
   const payload = JSON.stringify({
     vmiaWv: entry.id,
     ua: wvUserAgent,
-    scripts: entry.userScripts,
+    scripts,
   });
   entry.iframe.name = payload;
   try {
@@ -827,12 +834,16 @@ function handleWebviewCmd(raw) {
   } else if (cmd.op === 'reg') {
     const entry = getOrCreateWebview(id);
     if (!entry || !cmd.name) return;
-    const key = JSON.stringify(String(cmd.name));
+    const hname = String(cmd.name);
+    wvRegisteredHandlers.add(hname);
+    const key = JSON.stringify(hname);
     const alias = `if(window.webkit&&window.webkit.messageHandlers)window[${key}]=window.webkit.messageHandlers[${key}];`;
+    for (const wv of webviews.values()) {
+      syncWebviewName(wv);
+      try { wv.iframe.contentWindow?.__vmiaEval?.(0, alias); } catch {}
+    }
     if (!entry.userScripts.includes(alias)) {
       entry.userScripts.push(alias);
-      syncWebviewName(entry);
-      try { entry.iframe.contentWindow?.__vmiaEval?.(0, alias); } catch {}
       if (!entry.loaded) entry.pendingJs.push({req: 0, code: alias});
     }
   } else if (cmd.op === 'add_script') {
