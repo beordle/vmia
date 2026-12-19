@@ -136,6 +136,11 @@ The first public development line. Everything below is new to users of this repo
 
 ### Changed
 
+- The translations kept between runs are held to one budget for the whole cache directory, a tenth
+  of the room its disk has (64 MiB to 4 GiB), instead of 64 MiB a program: the least recently used
+  programs' files go first, and a whole Android system's (about 400 MB) is now kept.
+  `--debug translation-cache-limit=BYTES` fixes the budget.
+
 - An instance whose processes all sleep no longer wakes the host: each process's snapshot thread
   woke a hundred times a second, which on an idle Android was most of its CPU.
 

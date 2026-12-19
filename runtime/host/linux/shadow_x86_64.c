@@ -28,6 +28,7 @@
 #include "core/instance/process_table.h"
 #include "core/task/image.h"
 #include "../../engine/shadow/share_cache.h"
+#include "core/util/cache_budget.h"
 #include "core/mm/mm.h"
 #include "core/task/task.h"
 #include "core/util/debug_options.h"
@@ -509,8 +510,6 @@ static int sparse_memfd(const char *name, size_t size) {
 
 // ---- Kept for later instances (refactor/30-persistent-translations.md) ------------------------------
 
-#define CACHE_LIMIT_DEFAULT (UINT64_C(64) << 20)
-
 static uint64_t fnv1a(uint64_t hash, const void *bytes, size_t size) {
     for (size_t i = 0; i < size; ++i) hash = (hash ^ ((const unsigned char *)bytes)[i]) * UINT64_C(0x100000001b3);
     return hash;
@@ -597,8 +596,10 @@ static void cache_load(const char *program, const LinuxShadowShare *settings, Ke
 void linux_shadow_share_keep(void) {
     if (!shared.base || !shared.area || !shared.keeping) return;
     shared.keeping = 0; // once
+    // No more than any budget of the directory: the broker holds the directory to its own
+    // (core/util/cache_budget.h), and drops this file if it alone is larger.
     const char *setting = debug_option("translation-cache-limit");
-    uint64_t limit = setting ? strtoull(setting, NULL, 0) : CACHE_LIMIT_DEFAULT;
+    uint64_t limit = setting ? strtoull(setting, NULL, 0) : CACHE_BUDGET_MOST;
     // A new file, which the broker puts in the old one's place (linux_broker_cache).
     int fd = linux_broker_cache(LINUX_BROKER_CACHE_WRITE, NULL);
     ShadowCacheSaved saved = SHADOW_CACHE_FAILED;
@@ -609,7 +610,8 @@ void linux_shadow_share_keep(void) {
     }
     LinuxBrokerCache step = saved == SHADOW_CACHE_SAVED ? LINUX_BROKER_CACHE_KEEP
                             : saved == SHADOW_CACHE_TOO_LARGE ? LINUX_BROKER_CACHE_DROP : LINUX_BROKER_CACHE_DISCARD;
-    if (linux_broker_cache(step, NULL) && saved == SHADOW_CACHE_SAVED) saved = SHADOW_CACHE_FAILED;
+    if (linux_broker_cache(step, NULL) && saved == SHADOW_CACHE_SAVED)
+        saved = errno == EFBIG ? SHADOW_CACHE_TOO_LARGE : SHADOW_CACHE_FAILED;
     if (debug_option("shadow-trace"))
         fprintf(stderr, "vmia-x86-shadow: translations kept in %s: %s\n", shared.cache,
                 saved == SHADOW_CACHE_SAVED ? "saved" : saved == SHADOW_CACHE_UNCHANGED ? "nothing new"
@@ -622,7 +624,7 @@ const DebugOptionInfo linux_shadow_debug_options[] = {
     {"shadow-perfmap", NULL, "write /tmp/perf-PID.map for perf to name translated code"},
     {"shadow-no-share", NULL, "the instance's processes share no translations, and keep none"},
     {"no-translation-cache", NULL, "take and keep no translations between instances"},
-    {"translation-cache-limit", "BYTES", "the most one program's kept translations may take"},
+    {"translation-cache-limit", "BYTES", "the most the kept translations of all programs may take (default: from the disk's room)"},
     {"window-variant", "gs|slot|reg", "with a linear --debug window: how translated code finds its base"},
     {"shadow-hybrid", NULL, "experimental: run baseline-clean pages natively via 3-insn seccomp-bpf + NX fallback"},
     {NULL, NULL, NULL},

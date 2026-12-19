@@ -898,6 +898,27 @@ expect_line shadow-cache-concurrent stdout 'value 2'
     share_check shadow-cache-concurrent "the file is whole" \
         '! cat "$out"/shadow-cache-concurrent.each.*.err | grep -q "^vmia-x86-shadow: -1 kept translations taken" &&
          [ "$(cache_taken shadow-cache-concurrent)" -ge 500 ]'
+# The directory is held to a budget (runtime/core/util/cache_budget.h): when a new file takes it over,
+# the least recently taken go, and a file alone larger than the budget is not kept. Here a fixed one
+# (--debug translation-cache-limit) a byte short of the first two files: the third evicts the first.
+rm -rf "$cache_home"
+expect shadow-cache-budget 0 env VMIA_HOME="$cache_home" sh -c '
+    dir=$1; shift
+    "$@" /bin/ls -l / >/dev/null || exit 1
+    first=$(ls "$dir"); touch -d "1 hour ago" "$dir/$first"
+    "$@" /bin/echo hi >/dev/null || exit 1
+    second=$(ls "$dir" | grep -v "$first")
+    budget=$(( $(stat -c %b "$dir/$first") * 512 + $(stat -c %b "$dir/$second") * 512 - 1 ))
+    "$@" --debug translation-cache-limit=$budget --debug shadow-trace /bin/true || exit 1
+    [ ! -e "$dir/$first" ] && [ -e "$dir/$second" ] && [ $(ls "$dir" | wc -l) = 2 ] && echo evicted
+    "$@" --debug translation-cache-limit=100000 --debug shadow-trace /bin/sh -c ls >/dev/null || exit 1
+    echo files $(ls "$dir" | wc -l)' - "$cache_dir" $cached --root /
+if [ "$sharing" = 1 ]; then
+    expect_line shadow-cache-budget stdout 'evicted'
+    expect_line shadow-cache-budget stdout 'files 2'
+    share_check shadow-cache-budget "a file larger than the budget is not kept" \
+        'grep -q "translations kept in .*: too large, dropped" "$out/shadow-cache-budget.err"'
+fi
 # A root that is not the host's /: the worker is in the host's sandbox (Landlock where the host has
 # it), with no path into the state directory; the broker names the file and the worker reads and
 # writes it through the descriptors it gives (host/linux/broker.h, linux_broker_cache).

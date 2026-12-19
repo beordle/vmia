@@ -90,6 +90,7 @@
 #include "core/instance/launch.h"
 #include "core/host_sandbox.h"
 #include "core/instance/run_spec.h"
+#include "core/util/cache_budget.h"
 #include "core/util/debug_options.h"
 #include "wasm32_guest.h"
 #include "core/instance/window_setting.h"
@@ -820,7 +821,9 @@ static void open_instance(WorkerProcess *self) {
     authorize_serial_ports(worker.spec);
     // The broker's, which names the files there (host/linux/broker.h, linux_broker_cache).
     char kept[KERNEL_PATH_MAX];
-    linux_broker_set_translation_cache(translation_cache(worker.spec, kept, sizeof(kept)));
+    const char *budget = debug_option("translation-cache-limit");
+    linux_broker_set_translation_cache(translation_cache(worker.spec, kept, sizeof(kept)),
+                                       budget ? strtoull(budget, NULL, 0) : 0);
     if (!worker.multi) {
         const RunSpec *spec = worker.spec;
         linux_broker_set_serials(&worker.serial);
@@ -2201,7 +2204,7 @@ static void a64_jit_on_root_exit(void) {
         size_t mused = 0, cused = 0;
         ir_jit_share_stats(&a64_jit.share, &pub, NULL, &mused, &cused);
         const char *lim_opt = debug_option("translation-cache-limit");
-        uint64_t limit = lim_opt ? strtoull(lim_opt, NULL, 0) : (UINT64_C(32) * 1024u * 1024u);
+        uint64_t limit = lim_opt ? strtoull(lim_opt, NULL, 0) : CACHE_BUDGET_MOST; // the broker's budget after
         if ((uint64_t)mused + (uint64_t)cused > limit) {
             int fd = linux_broker_cache(LINUX_BROKER_CACHE_WRITE, NULL);
             if (fd >= 0) (void)close(fd);

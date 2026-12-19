@@ -7,6 +7,7 @@
 #include "core/instance/broker_role.h"
 #include "host/posix/errno_map.h"
 #include "host/posix/host_net_offline.h"
+#include "host/posix/cache_directory.h"
 #include "host/posix/serial.h"
 #include "../posix/ipc.h"
 #include "../posix/dialer_host.h"
@@ -1241,19 +1242,21 @@ static int sender_pagemap(int64_t sender, uint64_t first, int32_t count, unsigne
 // The directory is the broker's: a worker in its sandbox has no path into the state directory
 // (enter_linux_sandbox), and opens nothing there itself. The instance's first process names its file
 // once, before it runs anything, and then reads that file and writes a new one through descriptors
-// the broker gives it; the broker renames, touches, removes and sweeps.
+// the broker gives it; the broker renames, touches, and holds the directory to its budget.
 
-enum { CACHE_DAYS = 30, CACHE_NAME_BYTES = 16 };
+enum { CACHE_NAME_BYTES = 16 };
 
 static struct {
     char directory[4096];                // "": nothing is kept
     char name[CACHE_NAME_BYTES + 1];     // the file pid 1 named, "" before it did
     char temporary[CACHE_NAME_BYTES + 32]; // the one it writes, "" when none is open
+    uint64_t budget;                     // the directory's fixed budget; 0: from its disk
 } cache;
 
-void linux_broker_set_translation_cache(const char *directory) {
+void linux_broker_set_translation_cache(const char *directory, uint64_t budget) {
     if (directory && strlen(directory) < sizeof(cache.directory)) strcpy(cache.directory, directory);
     else cache.directory[0] = 0;
+    cache.budget = budget;
 }
 
 // Makes `path` a directory, with the ones it is in: 0, or -1.
@@ -1266,28 +1269,6 @@ static int make_directories(char *path) {
         if (error) return -1;
     }
     return mkdir(path, 0700) && errno != EEXIST ? -1 : 0;
-}
-
-// Files of the directory no instance took for CACHE_DAYS go (a take touches its file), and files
-// half written by an instance that ended a day ago.
-static void cache_sweep(int directory) {
-    int listed = openat(directory, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    DIR *dir = listed < 0 ? NULL : fdopendir(listed);
-    if (!dir) {
-        if (listed >= 0) close(listed);
-        return;
-    }
-    time_t now = time(NULL);
-    for (struct dirent *entry; (entry = readdir(dir));) {
-        struct stat status;
-        if (entry->d_name[0] == '.' || fstatat(dirfd(dir), entry->d_name, &status, AT_SYMLINK_NOFOLLOW) ||
-            !S_ISREG(status.st_mode))
-            continue;
-        time_t age = now - status.st_mtime;
-        if (age > (time_t)CACHE_DAYS * 86400 || (strstr(entry->d_name, ".tmp.") && age > 86400))
-            unlinkat(dirfd(dir), entry->d_name, 0);
-    }
-    closedir(dir);
 }
 
 static int cache_name_valid(const char *name, size_t length) {
@@ -1322,7 +1303,7 @@ static int cache_serve(LinuxBrokerCache step, const char *name, size_t length, i
         if (*out < 0) error = -errno;
         break;
     case LINUX_BROKER_CACHE_TAKEN:
-        // Taken now (cache_sweep).
+        // Taken now: the least recently taken go first (posix_cache_directory_trim).
         if (utimensat(directory, cache.name, NULL, AT_SYMLINK_NOFOLLOW)) error = -errno;
         break;
     case LINUX_BROKER_CACHE_REFUSED:
@@ -1345,7 +1326,8 @@ static int cache_serve(LinuxBrokerCache step, const char *name, size_t length, i
         else if (renameat(directory, cache.temporary, directory, cache.name)) error = -errno;
         if (error && cache.temporary[0]) unlinkat(directory, cache.temporary, 0);
         cache.temporary[0] = 0;
-        if (!error) cache_sweep(directory);
+        // The directory held to its budget, which this file alone may be over: then it goes too.
+        if (!error && posix_cache_directory_trim(directory, cache.name, cache.budget)) error = -EFBIG;
         break;
     case LINUX_BROKER_CACHE_DISCARD:
     case LINUX_BROKER_CACHE_DROP:

@@ -27,6 +27,7 @@
 #include "serial.h"
 #include "slice.h"
 #include "worker_start.h"
+#include "host/posix/cache_directory.h"
 #include "host/posix/control.h"
 #include "host/posix/preflight.h"
 #include "host/posix/detach.h"
@@ -1284,22 +1285,13 @@ static uint64_t ir_cache_fnv1a(uint64_t h, const void *data, size_t len) {
     return h;
 }
 
+// The directory held to its budget before an instance takes from it (host/posix/cache_directory.h).
 static void prune_ir_jit_cache_dir(const char *dir_path) {
-    DIR *dir = opendir(dir_path);
-    if (!dir) return;
-    time_t now = time(NULL);
-    struct dirent *de;
-    while ((de = readdir(dir)) != NULL) {
-        if (de->d_name[0] == '.') continue;
-        char full[PATH_MAX];
-        if (snprintf(full, sizeof(full), "%s/%s", dir_path, de->d_name) >= (int)sizeof(full)) continue;
-        struct stat st;
-        if (lstat(full, &st) != 0 || !S_ISREG(st.st_mode)) continue;
-        int is_tmp = strstr(de->d_name, ".tmp.") != NULL;
-        time_t max_age = is_tmp ? (time_t)3600 : (time_t)(30 * 86400);
-        if (now > st.st_mtime && (now - st.st_mtime) > max_age) (void)unlink(full);
-    }
-    closedir(dir);
+    int directory = open(dir_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (directory < 0) return;
+    const char *budget = debug_option("translation-cache-limit");
+    (void)posix_cache_directory_trim(directory, NULL, budget ? strtoull(budget, NULL, 0) : 0);
+    close(directory);
 }
 
 static const char *prepare_ir_jit_cache_path(const RunSpec *spec, char *out, size_t cap) {

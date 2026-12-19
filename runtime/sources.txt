@@ -129,6 +129,7 @@ core/fs/filemount.c
 core/fs/namecodec.c
 core/util/sha256.c
 core/util/debug_options.c
+core/util/cache_budget.c
 core/instance/run_spec.c
 core/instance/worker_start.c
 core/instance/window_setting.c
@@ -317,6 +318,7 @@ host/posix/pty_bridge.c
 host/posix/snapshot_lazy.c
 host/posix/snapshot_session.c
 host/common/postcopy_tcp.c
+host/posix/cache_directory.c
 
 [host-linux]
 host/posix/record_file.c
@@ -344,6 +346,7 @@ host/posix/dir_fs.c
 host/linux/unnamed.c
 host/posix/ipc.c
 host/posix/dialer_host.c
+host/posix/cache_directory.c
 
 [host-nommu]
 include host/nommu
