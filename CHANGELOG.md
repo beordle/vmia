@@ -109,6 +109,11 @@ The first public development line. Everything below is new to users of this repo
   and sockets: with 1050 idle descriptors a round trip through a server's epoll took 6 to 28 times
   what it took with 12, and now takes the same. A wake no longer polls every host descriptor the
   process holds, one system call each.
+- A program no longer gets a `SIGTRAP` it never asked for when a signal comes while it runs
+  `PUSHF`: the worker single-steps a thread to a safe point to deliver a signal, and the flags a
+  `PUSHF` saved then had the worker's trap flag, so a later `POPF` of them turned single-stepping
+  on. Wine's system call dispatcher restores flags so, and a Windows program under Wine ended with
+  `Unhandled exception 0x80000004` (`EXCEPTION_SINGLE_STEP`) now and then (`tests/linux/pushf_steer.c`).
 - `/proc/PID/syscall` and `/proc/PID/task/TID/syscall` say which system call a sleeping thread
   is in, with its arguments, stack pointer and program counter, as on Linux ("running" for one
   that runs): how to find what a hung program waits for, from `vmia exec`.
