@@ -455,22 +455,29 @@ static int sysfs_statfs(void *fs, KernelFsNode dir, const char *path, KernelStat
 }
 
 static int64_t sysfs_readlink(void *fs, KernelFsNode dir, const char *path, char *out, size_t cap) {
-    (void)fs;
     char full[KERNEL_PATH_MAX];
     int error = kernel_generated_path(dir, path, full, sizeof(full));
     if (error) return error;
     const SysNode *fixed = sys_node(full);
-    if (!fixed) return -LINUX_ENOENT;
-    if (fixed->type != KERNEL_DT_LNK) return -LINUX_EINVAL;
-    size_t size = strlen(fixed->value);
-    if (size > cap) size = cap;
-    memcpy(out, fixed->value, size);
-    return (int64_t)size;
+    if (fixed && fixed->type == KERNEL_DT_LNK) {
+        size_t size = strlen(fixed->value);
+        if (size > cap) size = cap;
+        memcpy(out, fixed->value, size);
+        return (int64_t)size;
+    }
+    KernelStat st;
+    error = sysfs_stat(fs, dir, path, 1, &st);
+    return error ? error : -LINUX_EINVAL;
 }
 
 static int sysfs_node_of(void *fs, const GuestFdResource *file, KernelFsNode *out) {
     (void)fs;
     return node_of(sys_entries, file, out);
+}
+
+static int sysfs_describe_file(void *fs, const GuestFdResource *file, char *out, size_t cap) {
+    (void)fs;
+    return kernel_generated_describe_file((void *)sys_entries, file, out, cap);
 }
 
 static int sysfs_snapshot(void *fs, KernelFsSnapshot *out) {
@@ -495,6 +502,7 @@ const KernelFsOps kernel_sysfs_ops = {
     .statfs = sysfs_statfs,
     .readlink = sysfs_readlink,
     .describe = kernel_generated_describe,
+    .describe_file = sysfs_describe_file,
     .node_of = sysfs_node_of,
     .node_release = kernel_generated_node_release,
     .snapshot = sysfs_snapshot,
@@ -740,6 +748,11 @@ static int tracefs_node_of(void *fs, const GuestFdResource *file, KernelFsNode *
     return node_of(trace_entries, file, out);
 }
 
+static int tracefs_describe_file(void *fs, const GuestFdResource *file, char *out, size_t cap) {
+    (void)fs;
+    return kernel_generated_describe_file((void *)trace_entries, file, out, cap);
+}
+
 // Nothing of its own to keep, as sysfs: every file is made from the system call table when opened.
 // A restore finds the same kind mounted at the same place.
 static int tracefs_snapshot(void *fs, KernelFsSnapshot *out) {
@@ -760,6 +773,7 @@ const KernelFsOps kernel_tracefs_ops = {
     .owns = tracefs_owns, .adopt_description = tracefs_adopt,
     .open = tracefs_open, .stat = tracefs_stat, .statfs = tracefs_statfs,
     .node_of = tracefs_node_of, .describe = kernel_generated_describe,
+    .describe_file = tracefs_describe_file,
     .node_release = kernel_generated_node_release, .snapshot = tracefs_snapshot,
     // Stateless: every file is made from the system call table as it is opened.
     .concurrent = 1,

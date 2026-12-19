@@ -1,49 +1,10 @@
 // Dedicated pthread worker for multithreaded wasm32-vmia-musl guests on vmia-mt.wasm.
-// Supports both one-shot workers (Node fallback) and pre-spawned SharedArrayBuffer pooled
-// workers (zero-latency wakeup via Atomics.wait, immune to WebKit nested-Worker fetch deadlocks).
+// Runs in Node worker_threads or browser Web Worker, sharing both vmia-mt.wasm's
+// SharedArrayBuffer memory and the guest's SharedArrayBuffer memory.
 
 const ESUCCESS = 0, EBADF = 8, EINVAL = 28, ESPIPE = 70;
 const monotonicNs = () => BigInt(Math.round(performance.now() * 1e6));
 const realtimeNs = () => BigInt(Math.round((performance.timeOrigin + performance.now()) * 1e6));
-let NodeWorkerCtor = null;
-
-// SharedArrayBuffer slot layout (16 x int32 = 64 bytes per pooled worker):
-//   [0]  state: 0=IDLE, 1=CLAIMING, 2=RUN
-//   [1]  proc
-//   [2]  threadPtr
-//   [3]  fnIdx
-//   [4]  stackTop
-//   [5]  arg
-//   [6]  tlsTp
-//   [7]  ctid
-//   [8]  guestTlsBase
-//   [9]  asyncBase
-//   [10] guestGen
-//   [11] boundGen (written by worker once bind_guest completes)
-//   [12] stopGen  (written by main on process cleanup to unbind worker back to event loop)
-export const POOL_STRIDE = 16;
-
-export function poolDispatch(poolI32, poolCount, job) {
-  for (let i = 0; i < poolCount; ++i) {
-    const base = i * POOL_STRIDE;
-    if (Atomics.compareExchange(poolI32, base, 0, 1) === 0) {
-      Atomics.store(poolI32, base + 1, job.proc | 0);
-      Atomics.store(poolI32, base + 2, job.threadPtr | 0);
-      Atomics.store(poolI32, base + 3, job.fnIdx | 0);
-      Atomics.store(poolI32, base + 4, job.stackTop | 0);
-      Atomics.store(poolI32, base + 5, job.arg | 0);
-      Atomics.store(poolI32, base + 6, job.tlsTp | 0);
-      Atomics.store(poolI32, base + 7, job.ctid | 0);
-      Atomics.store(poolI32, base + 8, job.guestTlsBase | 0);
-      Atomics.store(poolI32, base + 9, job.asyncBase | 0);
-      Atomics.store(poolI32, base + 10, job.guestGen | 0);
-      Atomics.store(poolI32, base, 2);
-      Atomics.notify(poolI32, base, 1);
-      return i;
-    }
-  }
-  return -1;
-}
 
 function makeVmiaStubs(compiled, memory) {
   const bytes = () => new Uint8Array(memory.buffer);
@@ -91,28 +52,29 @@ function makeVmiaStubs(compiled, memory) {
   return {env: {memory}, wasi_snapshot_preview1: wasi, vmia, gl, vk};
 }
 
-let _futexBuf = null;
-let _futexI32 = null;
-let _futexDV = null;
-
-export function handleSharedFutex(guestMemory, a0, a1, a2, a3) {
-  const buf = guestMemory.buffer;
+// The futex of a guest whose threads run in workers of their own: they wait in Atomics.wait on the
+// guest's memory, where the kernel (core/event/futex.c) sees no waiter. So every operation that wakes
+// or moves those waiters is answered here; one sent on to the kernel would find nobody, and the
+// waiter it was for would sleep for good (musl's pthread_cond_broadcast hands each woken waiter's
+// successor to the mutex with FUTEX_REQUEUE). Atomics cannot move a waiter to another word: a
+// requeued waiter is woken instead, the spurious wakeup every futex waiter allows for. The
+// priority-inheritance operations, whose state is the kernel's, still go to it (null).
+export function handleSharedFutex(guestMemory, a0, a1, a2, a3, a4 = 0n, a5 = 0n, stw = null) {
   const addr = Number(a0) >>> 0;
-  if ((addr & 3) !== 0 || addr + 4 > buf.byteLength) return -14n; // -EFAULT
+  if ((addr & 3) !== 0 || addr + 4 > guestMemory.buffer.byteLength) return -14n; // -EFAULT
   const op = Number(a1) | 0;
   const cmd = op & 0x7f;
-  if (buf !== _futexBuf) {
-    _futexBuf = buf;
-    _futexI32 = new Int32Array(buf);
-    _futexDV = new DataView(buf);
-  }
-  const i32 = _futexI32;
+  const i32 = new Int32Array(guestMemory.buffer);
+  const secondWord = () => {
+    const addr2 = Number(a4) >>> 0;
+    return (addr2 & 3) !== 0 || addr2 + 4 > guestMemory.buffer.byteLength ? -1 : addr2 >>> 2;
+  };
   if (cmd === 0 /* FUTEX_WAIT */ || cmd === 9 /* FUTEX_WAIT_BITSET */) {
     let timeoutMs = Infinity;
     if (a3 !== 0n) {
       const tsAddr = Number(a3) >>> 0;
-      if (tsAddr + 16 > buf.byteLength) return -14n;
-      const dv = _futexDV;
+      if (tsAddr + 16 > guestMemory.buffer.byteLength) return -14n;
+      const dv = new DataView(guestMemory.buffer);
       const sec = Number(dv.getBigInt64(tsAddr, true));
       const nsec = Number(dv.getBigInt64(tsAddr + 8, true));
       if (sec < 0 || nsec < 0 || nsec >= 1000000000) return -22n; // -EINVAL
@@ -122,6 +84,18 @@ export function handleSharedFutex(guestMemory, a0, a1, a2, a3) {
         timeoutMs = Math.max(0, sec * 1000 + nsec / 1e6 - nowMs);
       } else {
         timeoutMs = sec * 1000 + nsec / 1e6;
+      }
+    }
+    if (stw) {
+      const deadline = Number.isFinite(timeoutMs) ? performance.now() + timeoutMs : Infinity;
+      while (true) {
+        if (Atomics.load(stw, 0) === 1) return 'stw';
+        const rem = Number.isFinite(deadline) ? Math.max(0, deadline - performance.now()) : 20;
+        const r = Atomics.wait(i32, addr >>> 2, Number(a2) | 0, Math.min(rem, 20));
+        if (r === 'not-equal') return -11n; // -EAGAIN
+        if (r === 'ok') return 0n;
+        if (Atomics.load(stw, 0) === 1) return 'stw';
+        if (Number.isFinite(deadline) && performance.now() >= deadline) return -110n; // -ETIMEDOUT
       }
     }
     const r = Atomics.wait(i32, addr >>> 2, Number(a2) | 0, timeoutMs);
@@ -134,19 +108,55 @@ export function handleSharedFutex(guestMemory, a0, a1, a2, a3) {
     return BigInt(Atomics.notify(i32, addr >>> 2, count));
   }
   if (cmd === 3 /* FUTEX_REQUEUE */ || cmd === 4 /* FUTEX_CMP_REQUEUE */) {
-    // Wake waiters on uaddr directly (musl pthread_cond_signal/broadcast sets barrier != 2 before requeue)
-    const count = Math.max(1, (Number(a2) | 0) + (Number(a3) | 0));
-    return BigInt(Atomics.notify(i32, addr >>> 2, count));
+    const nrWake = Number(a2) | 0, nrRequeue = Number(a3) | 0;
+    if (nrWake < 0 || nrRequeue < 0) return -22n; // -EINVAL
+    if (secondWord() < 0) return -14n;
+    if (cmd === 4 && Atomics.load(i32, addr >>> 2) !== (Number(a5) | 0)) return -11n; // -EAGAIN
+    const woken = Atomics.notify(i32, addr >>> 2, nrWake + nrRequeue);
+    // FUTEX_REQUEUE counts the waiters it woke, FUTEX_CMP_REQUEUE those it requeued as well.
+    return BigInt(cmd === 3 ? Math.min(woken, nrWake) : woken);
+  }
+  if (cmd === 5 /* FUTEX_WAKE_OP */) {
+    const word2 = secondWord();
+    if (word2 < 0) return -14n;
+    const enc = Number(a5) | 0;
+    const kind = (enc >>> 28) & 7, cmp = (enc >>> 24) & 15;
+    let oparg = (enc << 8) >> 20;
+    const cmparg = (enc << 20) >> 20;
+    if (enc & (8 << 28) /* FUTEX_OP_OPARG_SHIFT */) oparg = 1 << (oparg & 31); // Linux masks a shift past 31
+    if (kind > 4 || cmp > 5) return -38n; // -ENOSYS, as Linux answers an unknown one
+    let old;
+    switch (kind) {
+      case 0: old = Atomics.exchange(i32, word2, oparg); break; // FUTEX_OP_SET
+      case 1: old = Atomics.add(i32, word2, oparg); break; // FUTEX_OP_ADD
+      case 2: old = Atomics.or(i32, word2, oparg); break; // FUTEX_OP_OR
+      case 3: old = Atomics.and(i32, word2, ~oparg); break; // FUTEX_OP_ANDN
+      default: old = Atomics.xor(i32, word2, oparg); break; // FUTEX_OP_XOR
+    }
+    let woken = Atomics.notify(i32, addr >>> 2, Math.max(0, Number(a2) | 0));
+    const hit = [old === cmparg, old !== cmparg, old < cmparg, old <= cmparg, old > cmparg, old >= cmparg][cmp];
+    if (hit) woken += Atomics.notify(i32, word2, Math.max(0, Number(a3) | 0));
+    return BigInt(woken);
   }
   return null; // fall through to kernel
 }
 
-class ThreadExit {}
+async function runGuestThread(msg, postMsg) {
+  const {
+    vmiaModule, vmiaMemory, vmiaStackTop, vmiaTlsBase,
+    proc, threadPtr, guestModule, guestMemory,
+    fnIdx, stackTop, arg, tlsTp, ctid, guestTlsBase, asyncBase,
+    stwSab, workerStateSab, restoring,
+  } = msg;
+  const stw = stwSab ? new Int32Array(stwSab) : null;
+  const ws = workerStateSab ? new Int32Array(workerStateSab) : null;
 
-function makeGuestSyscall({
-  vx, vmiaMemory, actionPtr, proc, getThreadPtr, guestMemory, getGuestExports,
-  poolI32, poolCount, guestGen, fallbackSpawn,
-}) {
+  const vmiaInst = new WebAssembly.Instance(vmiaModule, makeVmiaStubs(vmiaModule, vmiaMemory));
+  const vx = vmiaInst.exports;
+  if (vx.__stack_pointer) vx.__stack_pointer.value = vmiaStackTop;
+  if (vx.__wasm_init_tls && vmiaTlsBase) vx.__wasm_init_tls(vmiaTlsBase);
+
+  const actionPtr = vx.vmia_alloc(4);
   const vmiaBytes = () => new Uint8Array(vmiaMemory.buffer);
   const vmiaView = () => new DataView(vmiaMemory.buffer);
 
@@ -216,9 +226,6 @@ function makeGuestSyscall({
         if (toKernel && a0) syncRange(a0, 16, true);
         else if (retVal === -4n && a1) syncRange(a1, 16, false);
         return true;
-      case 123: // sched_getaffinity
-        if (!toKernel && retVal > 0n && a2) syncRange(a2, retVal, false);
-        return true;
       case 278: // getrandom
         if (!toKernel && retVal > 0n) syncRange(a0, retVal, false);
         return true;
@@ -230,291 +237,152 @@ function makeGuestSyscall({
     }
   };
 
-  return (nr, a0, a1, a2, a3, a4, a5) => {
+  class ThreadExit {}
+  let parkAfterUnwind = false;
+  let exitedViaStw = false;
+  const triggerStwUnwind = (retVal) => {
+    parkAfterUnwind = true;
+    const dv = new DataView(guestMemory.buffer);
+    dv.setInt32(asyncBase, 1, true); // UNWINDING
+    dv.setInt32(asyncBase + 4, asyncBase + 24, true);
+    dv.setBigInt64(asyncBase + 8, BigInt(retVal), true);
+    dv.setInt32(asyncBase + 16, 0, true);
+  };
+
+  const guestSyscall = (nr, a0, a1, a2, a3, a4, a5) => {
     const bNr = BigInt(nr), b0 = BigInt(a0), b1 = BigInt(a1), b2 = BigInt(a2),
       b3 = BigInt(a3), b4 = BigInt(a4), b5 = BigInt(a5);
-    if (bNr === 98n) {
-      const fr = handleSharedFutex(guestMemory, b0, b1, b2, b3);
-      if (fr !== null) return fr;
+    // Loop-fuel preemption hook: park cleanly if STW snapshot requested!
+    if (Number(bNr) === 0x564d0005 && b1 === 0n && b2 === 0n) {
+      if (stw && asyncBase && Atomics.load(stw, 0) === 1) triggerStwUnwind(0n);
+      return 0n;
     }
-    if (bNr === 101n) { // nanosleep on worker thread: sleep directly via Atomics.wait
+    if (bNr === 98n) {
+      const fr = handleSharedFutex(guestMemory, b0, b1, b2, b3, b4, b5, stw);
+      if (fr === 'stw') {
+        if (asyncBase) triggerStwUnwind(0n);
+        return 0n;
+      }
+      if (fr !== null) {
+        if (stw && asyncBase && Atomics.load(stw, 0) === 1) triggerStwUnwind(fr);
+        return fr;
+      }
+    }
+    if (bNr === 101n) { // nanosleep on worker thread: sleep in 20ms slices so STW parks promptly
       const tsAddr = Number(b0) >>> 0;
       if (tsAddr && tsAddr + 16 <= guestMemory.buffer.byteLength) {
         const dv = new DataView(guestMemory.buffer);
         const ms = Number(dv.getBigInt64(tsAddr, true)) * 1000 + Number(dv.getBigInt64(tsAddr + 8, true)) / 1e6;
         if (ms > 0) {
           const dummy = new Int32Array(new SharedArrayBuffer(4));
-          Atomics.wait(dummy, 0, 0, ms);
+          const deadline = performance.now() + ms;
+          while (true) {
+            if (stw && asyncBase && Atomics.load(stw, 0) === 1) {
+              triggerStwUnwind(0n);
+              return 0n;
+            }
+            const rem = deadline - performance.now();
+            if (rem <= 0) break;
+            Atomics.wait(dummy, 0, 0, stw ? Math.min(rem, 20) : rem);
+          }
         }
         return 0n;
       }
     }
     if (bNr === 93n) throw new ThreadExit();
-    if (bNr === 0x564d0006n) {
-      // Nested pthread spawn from a guest worker thread (e.g. oneTBB propagate_chain_reaction)
-      if (typeof vx.vmia_native_wasm_thread_new !== 'function') return -38n;
-      const tidPtr = vx.vmia_alloc(4);
-      if (!tidPtr) return -12n;
-      let childThreadPtr = 0, childTid = 0;
-      try {
-        childThreadPtr = vx.vmia_native_wasm_thread_new(proc, tidPtr) >>> 0;
-        childTid = vmiaView().getUint32(tidPtr, true);
-      } finally {
-        vx.vmia_free(tidPtr);
-      }
-      if (!childThreadPtr || !childTid) return -12n;
-      const gi32 = new Int32Array(guestMemory.buffer);
-      const childPtid = Number(b4) >>> 0;
-      const childCtid = Number(b5) >>> 0;
-      if (childPtid && childPtid + 4 <= guestMemory.buffer.byteLength) Atomics.store(gi32, childPtid >>> 2, childTid);
-      const gx = getGuestExports();
-      const gTlsSz = Math.max(64, (gx?.__tls_size?.value ?? 64) >>> 0);
-      const alignedTls = (gTlsSz + 15) & ~15;
-      let sp = (Number(b1) >>> 0) & ~15;
-      sp = (sp - 64) >>> 0;
-      const childAsyncBase = sp;
-      new Uint8Array(guestMemory.buffer, childAsyncBase, 64).fill(0);
-      sp = (sp - alignedTls) >>> 0;
-      const childGuestTlsBase = sp;
-      new Uint8Array(guestMemory.buffer, childGuestTlsBase, alignedTls).fill(0);
-      const job = {
-        proc, threadPtr: childThreadPtr, fnIdx: Number(b0) >>> 0,
-        stackTop: sp, arg: Number(b2) >>> 0, tlsTp: Number(b3) >>> 0,
-        ctid: childCtid, guestTlsBase: childGuestTlsBase, asyncBase: childAsyncBase,
-        guestGen,
-      };
-      if (poolI32 && poolCount > 0) {
-        const slotIdx = poolDispatch(poolI32, poolCount, job);
-        if (slotIdx >= 0) return BigInt(childTid);
-      }
-      if (fallbackSpawn) {
-        return fallbackSpawn(job, childTid);
-      }
-      vx.vmia_native_wasm_thread_exit(proc, childThreadPtr);
-      return -11n; // -EAGAIN
-    }
+    if (bNr === 0x564d0006n) return -38n; // nested thread spawn not yet supported from helper thread
     syncSyscall(bNr, b0, b1, b2, b3, b4, b5, true, 0n);
-    const ret = vx.vmia_native_wasm_syscall_on(proc, getThreadPtr(), bNr, b0, b1, b2, b3, b4, b5, actionPtr);
+    const ret = vx.vmia_native_wasm_syscall_on(proc, threadPtr, bNr, b0, b1, b2, b3, b4, b5, actionPtr);
     const act = vmiaView().getInt32(actionPtr, true);
     if (act === 1) throw new ThreadExit();
     syncSyscall(bNr, b0, b1, b2, b3, b4, b5, false, ret);
+    if (stw && asyncBase && Atomics.load(stw, 0) === 1) {
+      triggerStwUnwind(ret);
+      return 0n;
+    }
     return ret;
   };
-}
-
-// Persistent pre-spawned pool worker state (one per Web Worker / Node worker_thread)
-let poolCtx = null;
-
-function initPoolWorker(msg, postMsg) {
-  const {slot, poolBuf, poolCount, vmiaModule, vmiaMemory, vmiaStackTop, vmiaTlsBase} = msg;
-  const vmiaInst = new WebAssembly.Instance(vmiaModule, makeVmiaStubs(vmiaModule, vmiaMemory));
-  const vx = vmiaInst.exports;
-  if (vx.__stack_pointer) vx.__stack_pointer.value = vmiaStackTop;
-  if (vx.__wasm_init_tls && vmiaTlsBase) vx.__wasm_init_tls(vmiaTlsBase);
-  const actionPtr = vx.vmia_alloc(4);
-  poolCtx = {
-    slot,
-    poolI32: new Int32Array(poolBuf),
-    poolCount,
-    vmiaModule,
-    vmiaMemory,
-    vx,
-    actionPtr,
-  };
-  postMsg({type: 'pool_ready', slot});
-}
-
-function bindAndLoopPoolWorker(msg, postMsg) {
-  if (!poolCtx) return;
-  const {slot, poolI32, poolCount, vmiaMemory, vx, actionPtr} = poolCtx;
-  const {guestGen, proc, guestModule, guestMemory} = msg;
-  const base = slot * POOL_STRIDE;
-
-  let curThreadPtr = 0;
-  let gx = null;
-  let asyncGlobal = null;
-  const guestSyscall = makeGuestSyscall({
-    vx, vmiaMemory, actionPtr, proc,
-    getThreadPtr: () => curThreadPtr,
-    guestMemory,
-    getGuestExports: () => gx,
-    poolI32, poolCount, guestGen,
-    fallbackSpawn: null,
-  });
 
   const vmiaImports = {syscall: guestSyscall};
   const needsAsyncBase = WebAssembly.Module.imports(guestModule)
     .some(i => i.module === 'vmia' && i.name === '__async_base');
   if (needsAsyncBase) {
-    asyncGlobal = new WebAssembly.Global({value: 'i32', mutable: true}, 0);
-    vmiaImports.__async_base = asyncGlobal;
+    vmiaImports.__async_base = new WebAssembly.Global({value: 'i32', mutable: true}, asyncBase || 0);
   }
   const guestInst = new WebAssembly.Instance(guestModule, {
     env: {memory: guestMemory},
     vmia: vmiaImports,
   });
-  gx = guestInst.exports;
-  Atomics.store(poolI32, base + 11, guestGen | 0);
+  const gx = guestInst.exports;
+  if (gx.__stack_pointer) gx.__stack_pointer.value = stackTop >>> 0;
+  if (restoring) {
+    if (gx.__tls_base instanceof WebAssembly.Global && guestTlsBase) {
+      try { gx.__tls_base.value = guestTlsBase >>> 0; } catch {}
+    }
+  } else if (gx.__wasm_init_tls && guestTlsBase) {
+    gx.__wasm_init_tls(guestTlsBase >>> 0);
+  }
 
-  // Synchronous dispatch loop: wakes in microseconds via Atomics.wait until stopGen >= guestGen
-  while (Atomics.load(poolI32, base + 12) < guestGen) {
-    const st = Atomics.load(poolI32, base);
-    if (st === 2) {
-      const jobGen = Atomics.load(poolI32, base + 10);
-      if (jobGen !== guestGen) {
-        Atomics.store(poolI32, base, 0);
+  try {
+    let rewinding = !!restoring;
+    while (true) {
+      if (rewinding && asyncBase) {
+        const dv = new DataView(guestMemory.buffer);
+        dv.setInt32(asyncBase, 2, true); // REWINDING (keep saved async_sp at asyncBase + 4!)
+        rewinding = false;
+      }
+      gx.__vmia_thread_entry(fnIdx >>> 0, arg >>> 0, tlsTp >>> 0, ctid >>> 0);
+      if (parkAfterUnwind && stw) {
+        parkAfterUnwind = false;
+        if (gx.__stack_pointer && ws) Atomics.store(ws, 0, gx.__stack_pointer.value >>> 0);
+        if (ws) Atomics.store(ws, 1, 1);
+        Atomics.add(stw, 1, 1);
+        Atomics.notify(stw, 1, 1);
+        while (Atomics.load(stw, 0) === 1) {
+          Atomics.wait(stw, 0, 1, 50);
+        }
+        const nextState = Atomics.load(stw, 0);
+        if (ws) Atomics.store(ws, 1, 0);
+        Atomics.sub(stw, 1, 1);
+        Atomics.notify(stw, 1, 1);
+        if (nextState === 3 /* STW_EXIT */) {
+          exitedViaStw = true;
+          break;
+        }
+        rewinding = true;
         continue;
       }
-      curThreadPtr = Atomics.load(poolI32, base + 2) >>> 0;
-      const fnIdx = Atomics.load(poolI32, base + 3) >>> 0;
-      const stackTop = Atomics.load(poolI32, base + 4) >>> 0;
-      const arg = Atomics.load(poolI32, base + 5) >>> 0;
-      const tlsTp = Atomics.load(poolI32, base + 6) >>> 0;
-      const ctid = Atomics.load(poolI32, base + 7) >>> 0;
-      const guestTlsBase = Atomics.load(poolI32, base + 8) >>> 0;
-      const asyncBase = Atomics.load(poolI32, base + 9) >>> 0;
-      if (gx.__stack_pointer) gx.__stack_pointer.value = stackTop;
-      if (gx.__wasm_init_tls && guestTlsBase) gx.__wasm_init_tls(guestTlsBase);
-      if (asyncGlobal) asyncGlobal.value = asyncBase;
-      try {
-        gx.__vmia_thread_entry(fnIdx, arg, tlsTp, ctid);
-      } catch (e) {
-        const msgStr = String(e?.stack || e);
-        if (!(e instanceof ThreadExit) && !msgStr.includes('__unmapself')) {
-          postMsg({type: 'error', threadPtr: curThreadPtr, message: msgStr});
-        }
-      } finally {
-        if (ctid && ctid + 4 <= guestMemory.buffer.byteLength) {
-          const gi32 = new Int32Array(guestMemory.buffer);
-          Atomics.store(gi32, ctid >>> 2, 0);
-          Atomics.notify(gi32, ctid >>> 2, 1);
-        }
-        vx.vmia_native_wasm_thread_exit(proc, curThreadPtr);
-        curThreadPtr = 0;
-        Atomics.store(poolI32, base, 0);
-      }
-    } else if (st === 0) {
-      Atomics.wait(poolI32, base, 0, 50);
-    } else {
-      Atomics.wait(poolI32, base, st, 1);
-    }
-  }
-}
-
-async function runGuestThread(msg, postMsg) {
-  try {
-    const {
-      vmiaModule, vmiaMemory, vmiaStackTop, vmiaTlsBase,
-      proc, threadPtr, guestModule, guestMemory,
-      fnIdx, stackTop, arg, tlsTp, ctid, guestTlsBase, asyncBase,
-    } = msg;
-
-    const vmiaInst = new WebAssembly.Instance(vmiaModule, makeVmiaStubs(vmiaModule, vmiaMemory));
-    const vx = vmiaInst.exports;
-    if (vx.__stack_pointer) vx.__stack_pointer.value = vmiaStackTop;
-    if (vx.__wasm_init_tls && vmiaTlsBase) vx.__wasm_init_tls(vmiaTlsBase);
-    const actionPtr = vx.vmia_alloc(4);
-    let gx = null;
-
-    const fallbackSpawn = (job, childTid) => {
-      const vStackSz = 256 * 1024;
-      const vTlsSz = Math.max(64, vx.__tls_size?.value ?? 1024);
-      const vStackBase = vx.vmia_mt_alloc(vStackSz);
-      const vStackTop = (vStackBase + vStackSz) & ~15;
-      const vTlsBase = vx.vmia_mt_alloc(vTlsSz);
-      const childPayload = {
-        vmiaModule, vmiaMemory, vmiaStackTop: vStackTop, vmiaTlsBase: vTlsBase,
-        proc: job.proc, threadPtr: job.threadPtr, guestModule, guestMemory,
-        fnIdx: job.fnIdx, stackTop: job.stackTop, arg: job.arg,
-        tlsTp: job.tlsTp, ctid: job.ctid,
-        guestTlsBase: job.guestTlsBase, asyncBase: job.asyncBase,
-      };
-      let cw = null;
-      const onChildMsg = m => { if (m && m.type === 'done') cw?.terminate?.(); };
-      if (NodeWorkerCtor) {
-        cw = new NodeWorkerCtor(new URL(import.meta.url), {workerData: childPayload, execArgv: []});
-        cw.on('message', onChildMsg);
-        return BigInt(childTid);
-      } else if (typeof Worker === 'function') {
-        cw = new Worker(import.meta.url, {type: 'module'});
-        cw.onmessage = ev => onChildMsg(ev.data);
-        cw.postMessage(childPayload);
-        return BigInt(childTid);
-      }
-      vx.vmia_native_wasm_thread_exit(proc, job.threadPtr);
-      return -38n;
-    };
-
-    const guestSyscall = makeGuestSyscall({
-      vx, vmiaMemory, actionPtr, proc,
-      getThreadPtr: () => threadPtr,
-      guestMemory,
-      getGuestExports: () => gx,
-      poolI32: null, poolCount: 0, guestGen: 0,
-      fallbackSpawn,
-    });
-
-    const vmiaImports = {syscall: guestSyscall};
-    const needsAsyncBase = WebAssembly.Module.imports(guestModule)
-      .some(i => i.module === 'vmia' && i.name === '__async_base');
-    if (needsAsyncBase) {
-      vmiaImports.__async_base = new WebAssembly.Global({value: 'i32', mutable: true}, asyncBase || 0);
-    }
-    const guestInst = new WebAssembly.Instance(guestModule, {
-      env: {memory: guestMemory},
-      vmia: vmiaImports,
-    });
-    gx = guestInst.exports;
-    if (gx.__stack_pointer) gx.__stack_pointer.value = stackTop >>> 0;
-    if (gx.__wasm_init_tls && guestTlsBase) gx.__wasm_init_tls(guestTlsBase >>> 0);
-
-    try {
-      gx.__vmia_thread_entry(fnIdx >>> 0, arg >>> 0, tlsTp >>> 0, ctid >>> 0);
-    } catch (e) {
-      const msgStr = String(e?.stack || e);
-      if (!(e instanceof ThreadExit) && !msgStr.includes('__unmapself')) {
-        postMsg({type: 'error', threadPtr, message: msgStr});
-      }
-    } finally {
-      if (ctid && ctid + 4 <= guestMemory.buffer.byteLength) {
-        const gi32 = new Int32Array(guestMemory.buffer);
-        Atomics.store(gi32, ctid >>> 2, 0);
-        Atomics.notify(gi32, ctid >>> 2, 1);
-      }
-      vx.vmia_free(actionPtr);
-      vx.vmia_native_wasm_thread_exit(proc, threadPtr);
-      postMsg({type: 'done', threadPtr});
+      break;
     }
   } catch (e) {
-    postMsg({type: 'error', threadPtr: msg?.threadPtr, message: String(e?.stack || e)});
-  }
-}
-
-function handleMessage(msg, postMsg) {
-  if (!msg) return;
-  if (msg.mode === 'pool') {
-    initPoolWorker(msg, postMsg);
-  } else if (msg.type === 'bind_guest') {
-    bindAndLoopPoolWorker(msg, postMsg);
-  } else if (msg.guestModule) {
-    runGuestThread(msg, postMsg);
-  }
-}
-
-// Only claim self.onmessage when this module is the Web Worker entry script itself —
-// NOT when vmia.mjs statically imports { handleSharedFutex, poolDispatch, POOL_STRIDE }
-// inside another Web Worker (such as exec_worker.js, desktop_worker.js, or embed/web/worker.mjs).
-if (typeof self !== 'undefined' && typeof self.postMessage === 'function' &&
-    typeof self.location?.href === 'string' && self.location.href === import.meta.url) {
-  self.onmessage = ev => { handleMessage(ev.data, m => self.postMessage(m)); };
-} else if (typeof process !== 'undefined' && process.versions?.node) {
-  import('node:worker_threads').then(({parentPort, workerData, Worker}) => {
-    NodeWorkerCtor = Worker;
-    if (workerData && (workerData.mode === 'pool' || workerData.guestModule)) {
-      handleMessage(workerData, m => parentPort.postMessage(m));
+    if (!(e instanceof ThreadExit)) {
+      postMsg({type: 'error', threadPtr, message: String(e?.stack || e)});
     }
-    if (parentPort) {
-      parentPort.on('message', msg => { handleMessage(msg, m => parentPort.postMessage(m)); });
+  } finally {
+    // Linux CLONE_CHILD_CLEARTID: clear *ctid = 0 and futex-wake (NOT on STW snapshot exit!)
+    if (!exitedViaStw && ctid && ctid + 4 <= guestMemory.buffer.byteLength) {
+      const gi32 = new Int32Array(guestMemory.buffer);
+      Atomics.store(gi32, ctid >>> 2, 0);
+      Atomics.notify(gi32, ctid >>> 2, 1);
+    }
+    if (stw) {
+      Atomics.sub(stw, 2, 1); // activeWorkers--
+      Atomics.notify(stw, 1, 1);
+    }
+    vx.vmia_free(actionPtr);
+    vx.vmia_native_wasm_thread_exit(proc, threadPtr);
+    postMsg({type: 'done', threadPtr});
+  }
+}
+
+if (typeof self !== 'undefined' && typeof self.postMessage === 'function') {
+  self.onmessage = ev => { runGuestThread(ev.data, m => self.postMessage(m)); };
+} else if (typeof process !== 'undefined' && process.versions?.node) {
+  import('node:worker_threads').then(({parentPort, workerData}) => {
+    if (workerData && workerData.guestModule) {
+      runGuestThread(workerData, m => parentPort.postMessage(m));
+    } else if (parentPort) {
+      parentPort.on('message', msg => { runGuestThread(msg, m => parentPort.postMessage(m)); });
     }
   });
 }

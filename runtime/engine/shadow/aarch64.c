@@ -443,13 +443,25 @@ static void collect_banks(AArch64ShadowSpace *engine) {
     }
 }
 
+// The thread says it runs code of `epoch` from now on (shadow_epoch), the newest or one it read
+// (lookup_unlocked), by itself: the banks retired before it may go once it does. Its return stack
+// forgets what it holds first when the epoch is a newer one. drop_return_stacks emptied it as those
+// banks retired, but a thread pinned to an older epoch may still run their code meanwhile, as that
+// epoch allows, and push the host address of a translation of theirs after that (a BL or BLR): an
+// entry no one else empties, which a RET would take into the bank's memory after it went
+// (refactor/perf-shadow.md, "返回栈与 bank 回收").
+static void advance_epoch(AArch64ThreadState *state, uint64_t epoch) {
+    if (__atomic_load_n(&state->shadow_epoch, __ATOMIC_RELAXED) != epoch) aarch64_return_stack_clear(state);
+    __atomic_store_n(&state->shadow_epoch, epoch, __ATOMIC_RELAXED);
+}
+
 static void pin_entry(AArch64ShadowSpace *engine, AArch64ThreadState *state) {
     drop_return_stacks(engine);
     if (state->ret_gen != engine->return_gen) {
         aarch64_return_stack_clear(state);
         state->ret_gen = engine->return_gen;
     }
-    __atomic_store_n(&state->shadow_epoch, engine->epoch, __ATOMIC_RELAXED);
+    advance_epoch(state, engine->epoch);
     atomic_store_explicit(&state->shadow_reentry, 0, memory_order_relaxed);
     if (state->shadow_link) return;
     state->shadow_next = engine->active;
@@ -1346,12 +1358,13 @@ void aarch64_shadow_thread_exit(AArch64ThreadState *state) {
 // collect_banks fences before it looks at the threads' epochs. So either this thread finds a page
 // gone, or the collector sees an epoch that keeps the page's bank (one read before the bank's
 // retirement advanced it). Without, the code it came from stays kept for what it does there next
-// (linking a branch of it). The return stacks need nothing: the thread is pinned, and whoever made
-// them stale emptied the pinned threads' ones before letting go of the lock (drop_return_stacks).
+// (linking a branch of it). The return stacks: whoever made them stale emptied the pinned threads'
+// ones before letting go of the lock (drop_return_stacks), and this thread empties its own as it
+// takes a newer epoch (advance_epoch), for what it pushed since in code of the banks that go.
 static uintptr_t lookup_unlocked(AArch64ShadowSpace *engine, AArch64ThreadState *state, uint64_t guest_pc, int advance, AArch64ShadowPage **found) {
     if ((guest_pc & 3) || state->sync_hi || gdb_rsp_step_active()) return 0;
     if (advance) {
-        __atomic_store_n(&state->shadow_epoch, __atomic_load_n(&engine->epoch, __ATOMIC_ACQUIRE), __ATOMIC_RELAXED);
+        advance_epoch(state, __atomic_load_n(&engine->epoch, __ATOMIC_ACQUIRE));
         atomic_thread_fence(memory_order_seq_cst);
     }
     AArch64ShadowPage *page = published_page(engine, guest_pc);
@@ -1815,7 +1828,7 @@ void aarch64_shadow_rebind(AArch64ShadowSpace *engine, const AArch64ShadowHost *
 }
 
 void aarch64_shadow_forked(AArch64ShadowSpace *engine, int host_writes) {
-    gdb_rsp_fork_child(); // a debugger's session stays with the parent
+    (void)gdb_rsp_fork_child(); // a debugger's session stays with the parent (follow-fork child entry stop: x86-64 only)
     // Shared mappings stay what they were across the fork: their watches are undone. The child's
     // private memory has the guest's own protection.
     shadow_watch_forked(&engine->watch);

@@ -130,6 +130,7 @@ enum {
     GLOBAL_XDG_ACTIVATION = 19,
     GLOBAL_TOPLEVEL_ICON = 20,
     GLOBAL_IDLE_INHIBIT = 21,
+    GLOBAL_DRM = 22,
 };
 
 #ifdef OBJ_REGION
@@ -193,6 +194,8 @@ typedef enum {
     OBJ_TOPLEVEL_ICON,
     OBJ_IDLE_INHIBIT_MGR,
     OBJ_IDLE_INHIBITOR,
+    OBJ_DMABUF_FEEDBACK,
+    OBJ_WL_DRM,
 } WlObjKind;
 
 typedef struct WlClient WlClient;
@@ -401,6 +404,8 @@ struct WaylandCompositor {
     uint32_t next_server_id;
     int64_t keymap_fd; // WaylandIo's file of kUsQwertyKeymap, -1 for none
     uint32_t keymap_size;
+    int64_t dmabuf_table_fd; // WaylandIo's file of zwp_linux_dmabuf_feedback_v1 format_table
+    uint32_t dmabuf_table_size;
     WlClipRead clip_read;
     char clip_read_mime[64];
     WlClipRead primary_read;
@@ -825,7 +830,8 @@ static void send_registry_globals(WlClient *c, uint32_t reg_id) {
         {GLOBAL_TEXT_INPUT_V3, "zwp_text_input_manager_v3",     1},
         {GLOBAL_POINTER_CONSTRAINTS, "zwp_pointer_constraints_v1", 1},
         {GLOBAL_RELATIVE_POINTER, "zwp_relative_pointer_manager_v1", 1},
-        {GLOBAL_DMABUF,        "zwp_linux_dmabuf_v1",           3},
+        {GLOBAL_DMABUF,        "zwp_linux_dmabuf_v1",           4},
+        {GLOBAL_DRM,           "wl_drm",                        2},
         {GLOBAL_CURSOR_SHAPE,  "wp_cursor_shape_manager_v1",    1},
         {GLOBAL_POINTER_GESTURES, "zwp_pointer_gestures_v1",    1},
         {GLOBAL_LAYER_SHELL,   "zwlr_layer_shell_v1",           4},
@@ -1416,6 +1422,15 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
                         client_send(c, &m); // modifier (LINEAR = 0)
                     }
                 }
+            } else if (!strcmp(iface, "wl_drm")) {
+                obj_add(c, new_id, OBJ_WL_DRM, ver, NULL);
+                WlMsg m;
+                msg_begin(&m, new_id, 0); msg_str(&m, "/dev/dri/renderD128"); client_send(c, &m); // device
+                msg_begin(&m, new_id, 1); msg_u32(&m, 0x34325241u); client_send(c, &m); // ARGB8888
+                msg_begin(&m, new_id, 1); msg_u32(&m, 0x34325841u); client_send(c, &m); // XRGB8888
+                if (ver >= 2) {
+                    msg_begin(&m, new_id, 3); msg_u32(&m, 1u); client_send(c, &m); // capabilities: PRIME
+                }
             } else if (name == GLOBAL_POINTER_CONSTRAINTS && ver == 1 &&
                        !strcmp(iface, "zwp_pointer_constraints_v1")) {
                 obj_add(c, new_id, OBJ_POINTER_CONSTRAINTS, 1, NULL);
@@ -1480,6 +1495,51 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
             if (rd_u32(&r, &pid) == 0) {
                 WlDmabufParams *p = calloc(1, sizeof(*p));
                 if (p && !obj_add(c, pid, OBJ_DMABUF_PARAMS, o->version, p)) free(p);
+            }
+        } else if (opcode == 2 || opcode == 3) { // get_default_feedback(new_id) / get_surface_feedback(new_id, surface)
+            uint32_t fid = 0, sid = 0;
+            if (rd_u32(&r, &fid) == 0 && (opcode == 2 || rd_u32(&r, &sid) == 0)) {
+                if (obj_add(c, fid, OBJ_DMABUF_FEEDBACK, o->version, NULL)) {
+                    uint64_t dev_id = (226ull << 8) | 128ull; // Linux dev_t for /dev/dri/renderD128
+                    WlMsg m;
+                    if (c->comp->dmabuf_table_fd >= 0) {
+                        msg_begin(&m, fid, 1); // zwp_linux_dmabuf_feedback_v1.format_table(fd, size)
+                        msg_u32(&m, c->comp->dmabuf_table_size);
+                        client_send_with_fd(c, &m, c->comp->dmabuf_table_fd);
+                    }
+                    msg_begin(&m, fid, 2); // zwp_linux_dmabuf_feedback_v1.main_device
+                    msg_array(&m, &dev_id, sizeof(dev_id));
+                    client_send(c, &m);
+                    msg_begin(&m, fid, 4); // zwp_linux_dmabuf_feedback_v1.tranche_target_device
+                    msg_array(&m, &dev_id, sizeof(dev_id));
+                    client_send(c, &m);
+                    static const uint16_t idxs[4] = {0, 1, 2, 3};
+                    msg_begin(&m, fid, 5); // zwp_linux_dmabuf_feedback_v1.tranche_formats
+                    msg_array(&m, idxs, sizeof(idxs));
+                    client_send(c, &m);
+                    msg_begin(&m, fid, 6); // zwp_linux_dmabuf_feedback_v1.tranche_flags
+                    msg_u32(&m, 0u);
+                    client_send(c, &m);
+                    msg_begin(&m, fid, 3); // zwp_linux_dmabuf_feedback_v1.tranche_done
+                    client_send(c, &m);
+                    msg_begin(&m, fid, 0); // zwp_linux_dmabuf_feedback_v1.done
+                    client_send(c, &m);
+                }
+            }
+        }
+        break;
+
+    case OBJ_DMABUF_FEEDBACK:
+        if (opcode == 0) obj_remove(c, obj_id, 1);
+        break;
+
+    case OBJ_WL_DRM:
+        if (opcode == 0) { // authenticate(uint magic)
+            uint32_t magic;
+            if (rd_u32(&r, &magic) == 0) {
+                WlMsg m;
+                msg_begin(&m, obj_id, 2); // wl_drm.authenticated
+                client_send(c, &m);
             }
         }
         break;
@@ -3401,6 +3461,16 @@ WaylandCompositor *wayland_compositor_new(const HostDisplayHal *hal, const Wayla
     comp->legacy_wine_popups = options && options->legacy_wine_popups;
     wl_debug = options && options->debug;
     comp->keymap_fd = create_keymap_fd(&comp->io, &comp->keymap_size);
+    {
+        static const struct { uint32_t fmt, pad; uint64_t mod; } tbl[4] = {
+            {0x34325241u, 0, 0}, // ARGB8888, LINEAR
+            {0x34325841u, 0, 0}, // XRGB8888, LINEAR
+            {0x34324241u, 0, 0}, // ABGR8888, LINEAR
+            {0x34324258u, 0, 0}, // XBGR8888, LINEAR
+        };
+        comp->dmabuf_table_fd = comp->io.memory_file ? comp->io.memory_file(comp->io.ctx, tbl, sizeof(tbl)) : -1;
+        comp->dmabuf_table_size = (uint32_t)sizeof(tbl);
+    }
     return comp;
 }
 
@@ -3609,6 +3679,7 @@ void wayland_compositor_free(WaylandCompositor *comp) {
         }
     }
     if (comp->keymap_fd >= 0) comp->io.close(comp->io.ctx, comp->keymap_fd);
+    if (comp->dmabuf_table_fd >= 0) comp->io.close(comp->io.ctx, comp->dmabuf_table_fd);
     free(comp);
 }
 
@@ -3698,7 +3769,7 @@ static const WlObjIfaceSpec kWlObjIfaces[] = {
     {OBJ_POINTER_CONSTRAINT,   "zwp_pointer_constraint_v1",       1},
     {OBJ_RELATIVE_POINTER_MGR, "zwp_relative_pointer_manager_v1", 1},
     {OBJ_RELATIVE_POINTER,     "zwp_relative_pointer_v1",         1},
-    {OBJ_DMABUF,               "zwp_linux_dmabuf_v1",             3},
+    {OBJ_DMABUF,               "zwp_linux_dmabuf_v1",             4},
     {OBJ_DMABUF_PARAMS,        "zwp_linux_buffer_params_v1",      3},
     {OBJ_CURSOR_SHAPE_MGR,     "wp_cursor_shape_manager_v1",      1},
     {OBJ_CURSOR_SHAPE_DEV,     "wp_cursor_shape_device_v1",       1},
@@ -3717,6 +3788,8 @@ static const WlObjIfaceSpec kWlObjIfaces[] = {
     {OBJ_TOPLEVEL_ICON,            "xdg_toplevel_icon_v1",                    1},
     {OBJ_IDLE_INHIBIT_MGR,         "zwp_idle_inhibit_manager_v1",             1},
     {OBJ_IDLE_INHIBITOR,           "zwp_idle_inhibitor_v1",                   1},
+    {OBJ_DMABUF_FEEDBACK,      "zwp_linux_dmabuf_feedback_v1",    4},
+    {OBJ_WL_DRM,               "wl_drm",                          2},
 };
 
 static const WlObjIfaceSpec *wl_iface_by_kind(WlObjKind kind) {

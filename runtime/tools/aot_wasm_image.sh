@@ -5,7 +5,7 @@
 # builds of those profiles and the root's files (vmia-aot-build --target wasm32) NAME.aot and its
 # modules NAME.aot.d/ beside NAME.pack.
 #
-#   sh runtime/tools/aot_wasm_image.sh VMIA_WASM ROOT PACK
+#   sh runtime/tools/aot_wasm_image.sh [--opt default|aggressive|max] [--wasm-opt PATH] VMIA_WASM ROOT PACK
 #
 # VMIA_WASM is the module (tools/build_wasm.sh) and must be of this tree, as must the tool built
 # here (the image holds the translator's digest; a module of another build refuses it). ROOT is the
@@ -15,8 +15,33 @@
 # here when a common command spends its time in the interpreter.
 set -eu
 
+aot_opt=default
+wasm_opt=
+while [ "$#" -gt 0 ]; do
+    case "${1:-}" in
+        --opt)
+            [ "$#" -ge 2 ] || { printf '%s\n' 'aot_wasm_image: --opt requires default|aggressive|max' >&2; exit 2; }
+            aot_opt=$2
+            shift 2
+            ;;
+        --opt=*)
+            aot_opt=${1#--opt=}
+            shift
+            ;;
+        --wasm-opt)
+            [ "$#" -ge 2 ] || { printf '%s\n' 'aot_wasm_image: --wasm-opt requires a path' >&2; exit 2; }
+            wasm_opt=$2
+            shift 2
+            ;;
+        *) break ;;
+    esac
+done
+case "$aot_opt" in
+    default|aggressive|max) ;;
+    *) printf 'aot_wasm_image: --opt takes default, aggressive, or max, not %s\n' "$aot_opt" >&2; exit 2 ;;
+esac
 if [ "$#" -ne 3 ]; then
-    printf '%s\n' 'usage: sh runtime/tools/aot_wasm_image.sh VMIA_WASM ROOT PACK' >&2
+    printf '%s\n' 'usage: sh runtime/tools/aot_wasm_image.sh [--opt default|aggressive|max] [--wasm-opt PATH] VMIA_WASM ROOT PACK' >&2
     exit 2
 fi
 runtime=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -53,7 +78,8 @@ find / -xdev -name '*.so*' 2>/dev/null | wc -l; du -s /lib /bin >/dev/null; od -
 seq 1 5000 | xargs -n 100 echo | wc -l; printf '%s %d %x\n' a 1 255; expr 7 \* 6; i=0; while [ $i -lt 300 ]; do i=$((i + 1)); done
 EOF
 
-set --
+set -- --opt "$aot_opt"
+if [ -n "$wasm_opt" ]; then set -- "$@" --wasm-opt "$wasm_opt"; fi
 for profile in "$work"/*.profile; do set -- "$@" -p "$profile"; done
 rm -rf "$image" "$image.d"
 "$work/vmia-aot-build" -o "$image" --target wasm32 --guest x86_64 --root "$root" "$@"

@@ -664,6 +664,14 @@ int kernel_generated_describe(void *fs, KernelFsNode node, char *out, size_t cap
     return length < 0 || (size_t)length >= cap ? -LINUX_ENAMETOOLONG : 0;
 }
 
+int kernel_generated_describe_file(void *fs, const GuestFdResource *file, char *out, size_t cap) {
+    if (file->kind != GUEST_FILE_KERNEL || file->ops != &listing_ops) return -LINUX_ENOENT;
+    const Listing *listing = file->metadata;
+    if (listing->fs != fs) return -LINUX_ENOENT;
+    int length = snprintf(out, cap, "/%s", listing->path);
+    return length < 0 || (size_t)length >= cap ? -LINUX_ENAMETOOLONG : 0;
+}
+
 int kernel_generated_node_of(void *fs, const GuestFdResource *file, KernelFsNode *out) {
     if (file->kind != GUEST_FILE_KERNEL || file->ops != &listing_ops) return -LINUX_ENOTDIR;
     const Listing *listing = file->metadata;

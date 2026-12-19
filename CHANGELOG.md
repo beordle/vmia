@@ -19,6 +19,9 @@ The first public development line. Everything below is new to users of this repo
 - `vmia run`: unmodified Linux ELF programs as ordinary user processes on Linux x86-64 and Windows
   x64, with no virtual machine and no administrator rights; `--root`, `--upper`, `-v`, `-e`, `-w`,
   `--user`, `-p`, `--egress`, `--cpu`, `--trace` and `--debug gdb=PORT` (a GDB/LLDB server).
+- `--debug gdb-follow-fork`: with `--debug gdb=PORT`, a fork's child serves its own GDB/LLDB
+  session on a fresh loopback port it prints, so a controller can debug every process of a
+  multi-process guest; an attached but idle session now runs at full speed.
 - `vmia shell`: a login shell in an Alpine Linux 3.21.3 root that vmia downloads, checks and keeps
   itself, with packages installed by `apk` kept between runs; `vmia import` installs that root from
   a file when offline.
@@ -89,6 +92,17 @@ The first public development line. Everything below is new to users of this repo
 
 ### Fixed
 
+- On Linux, a guest's extended-attribute calls (`setxattr`, `getxattr`, `listxattr`, `removexattr`
+  and their `l` and `f` forms) on files in host directories no longer end the whole instance with
+  `SIGSYS` (status 159): `apk add` of a package that sets a file capability
+  (`security.capability`), such as `gstreamer-ptp-helper`, now installs.
+- AArch64 guests with several threads (macOS on Apple Silicon, Windows ARM64, the Linux AArch64
+  worker) no longer crash now and then in vmia itself when code they run is dropped and its memory
+  reclaimed while another thread is between a call and its return: a thread could return into
+  translated code that had already been freed.
+- A multithreaded native WebAssembly guest on `vmia-mt.wasm` no longer hangs after
+  `pthread_cond_broadcast` wakes several waiters: `FUTEX_REQUEUE`, `FUTEX_CMP_REQUEUE` and
+  `FUTEX_WAKE_OP` now reach threads that wait in their own worker.
 - A multithreaded native WebAssembly guest on `vmia-mt.wasm` no longer hangs or runs a thread's
   start twice: a thread stays on the worker that first ran it, which holds its unwound frames.
 - After `vmia restore`, every process of the instance reads the restored monotonic clock: a
@@ -97,6 +111,17 @@ The first public development line. Everything below is new to users of this repo
 - `vmia snapshot` of an instance whose child process is part-way through exiting waits for it to
   become a zombie and keeps it, instead of refusing with "the instance has another process" (seen
   with a shell loop that runs short-lived commands).
+- macOS: `vmia snapshot` no longer times out now and then ("timed out waiting for peer processes
+  to freeze ... st=5") when a child process of the instance ends just as the snapshot freezes it.
+- On a Linux host without Landlock, or with `--root /`, a guest process no longer hangs for ever,
+  now and then, in a file system call (`mkdir`, `stat`, ...) when several processes make such calls
+  at once: the broker's answer could miss waking the process that waited for it.
+- `vmia restore` of a snapshot with a terminal (the browser page's Save, `vmia run -t`) no longer
+  ends now and then with SIGSEGV before the guest runs (about once in 1500 restores on a busy
+  host): a kick, the host signal that stops a guest thread for a signal of its own (here the
+  SIGWINCH the restored terminal sends), could reach the thread before it had its registers, and
+  the x86-64 engine then read the state it had not yet set up. A new program's threads had the same
+  window, rarely hit.
 
 ### Known limitations
 

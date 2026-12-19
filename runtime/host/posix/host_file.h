@@ -123,6 +123,28 @@ void host_file_set_fchmodat_broker(int (*fn)(int dir, const char *name, unsigned
 // A resolved path component. The broker never follows a final symlink. Returns -1 with errno on failure.
 int host_file_fchmodat(int dir, const char *name, unsigned mode, int nofollow);
 void host_file_set_futimens_broker(int (*fn)(int fd, const struct timespec times[2]));
+// A guest's extended attribute `attribute` (KXATTR_SET, _GET, _REMOVE; KXATTR_LIST lists the names,
+// `attribute` unused) of the file `name` in `dir`, as Linux's calls take value, size and flags
+// (KXATTR_CREATE, KXATTR_REPLACE). `name` NULL is the open file `dir` itself, by the f* calls alone
+// (EBADF for an O_PATH descriptor, as Linux's); "." is the file `dir` names, through its path where
+// it is an O_PATH descriptor. `name` is not followed when `nofollow`. host_xattr_at makes the call
+// itself; a caged worker, which has no attribute calls, has the broker make it (host/linux/broker.c,
+// BIO_XATTR), which never follows a name (the worker's walk has resolved its links) and refuses
+// vmia's own attributes (user.vmia.*). Return the size read or listed (0 for a write or a removal),
+// or -1 with errno.
+// vmia's own attributes (the owner record, the probe, Darwin's directory flags and storage labels)
+// are under this prefix: the guest never sees, sets or removes one.
+#define HOST_INTERNAL_XATTR_PREFIX "user.vmia."
+int host_xattr_is_internal(const char *name);
+typedef ssize_t (*HostXattrBroker)(int dir, const char *name, int nofollow, KernelXattrOperation op,
+                                   const char *attribute, void *value, size_t size, unsigned flags);
+ssize_t host_xattr_at(int dir, const char *name, int nofollow, KernelXattrOperation op, const char *attribute,
+                      void *value, size_t size, unsigned flags);
+void host_file_set_xattr_broker(HostXattrBroker broker);
+// host_xattr_at where this process may make it, or the broker: the size, or a negative Linux errno
+// (EOPNOTSUPP for a caged worker without the broker).
+int64_t host_file_xattr_at(int dir, const char *name, int nofollow, KernelXattrOperation op, const char *attribute,
+                           void *value, size_t size, unsigned flags);
 // The locks a caged worker holds on an open file (a snapshot's list) come from the broker, which
 // reads the worker's /proc fdinfo: the cage opens no /proc path.
 void host_file_set_fd_locks_broker(ssize_t (*fn)(int fd, char *out, size_t cap));

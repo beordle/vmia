@@ -1434,6 +1434,92 @@ static void check_exit_drain(void) {
     free(records);
 }
 
+static void check_priority_and_rlimit(void) {
+    KernelProcessTable table;
+    KernelPidTable *records = new_table(&table, NULL);
+    CHECK_EQ(kernel_ptable_add_process(&table, 0, 0, SIGCHLD_, 100, 100, "parent"), 1);
+    KernelCredentials user = {.uid = 1000, .euid = 1000, .suid = 1000, .fsuid = 1000,
+                              .gid = 1000, .egid = 1000, .sgid = 1000, .fsgid = 1000};
+    KernelCredentials other = {.uid = 2000, .euid = 2000, .suid = 2000, .fsuid = 2000,
+                               .gid = 2000, .egid = 2000, .sgid = 2000, .fsgid = 2000};
+    CHECK_EQ(kernel_ptable_set_cred(&table, 1, &user), 0);
+
+    // Lower RLIMIT_NOFILE on parent, then fork: child must inherit it.
+    uint64_t low[2] = {200, 512}, old[2] = {0, 0};
+    CHECK_EQ(kernel_ptable_rlimit(&table, 1, &user, 0, 7, low, old, 8 << 20, 1024, 1024), 0);
+    CHECK_EQ(old[0], 1024u);
+    CHECK_EQ(old[1], 1024u);
+    // Raising hard limit without CAP_SYS_RESOURCE -> EPERM.
+    uint64_t raise[2] = {200, 1024};
+    CHECK_EQ(kernel_ptable_rlimit(&table, 1, &user, 0, 7, raise, NULL, 8 << 20, 1024, 1024), -LINUX_EPERM);
+
+    int32_t child = fork_of(&table, 1);
+    CHECK(child > 1);
+    // Parent reads child's inherited RLIMIT_NOFILE (prlimit-other).
+    CHECK_EQ(kernel_ptable_rlimit(&table, 1, &user, child, 7, NULL, old, 8 << 20, 1024, 1024), 0);
+    CHECK_EQ(old[0], 200u);
+    CHECK_EQ(old[1], 512u);
+    // Different unprivileged user cannot access child's rlimits -> EPERM.
+    CHECK_EQ(kernel_ptable_rlimit(&table, 1, &other, child, 7, NULL, old, 8 << 20, 1024, 1024), -LINUX_EPERM);
+
+    // Cross-process setpriority / getpriority (priority-other).
+    CHECK_EQ(kernel_ptable_getpriority(&table, 1, 0, child), 20); // nice 0 -> 20
+    CHECK_EQ(kernel_ptable_setpriority(&table, 1, &user, 0, child, 5), 0);
+    CHECK_EQ(kernel_ptable_getpriority(&table, 1, 0, child), 15); // nice 5 -> 20 - 5 = 15
+    // Unprivileged cannot lower nice value (raise priority) -> EACCES.
+    CHECK_EQ(kernel_ptable_setpriority(&table, 1, &user, 0, child, 2), -LINUX_EACCES);
+    // Different unprivileged user -> EPERM.
+    CHECK_EQ(kernel_ptable_setpriority(&table, 1, &other, 0, child, 10), -LINUX_EPERM);
+    // Non-existent pid -> ESRCH.
+    CHECK_EQ(kernel_ptable_getpriority(&table, 1, 0, 9999), -LINUX_ESRCH);
+
+    free(records);
+}
+
+static void check_ptrace_step3_fixes(void) {
+    KernelProcessTable table;
+    KernelPidTable *records = new_table(&table, &recording);
+    kernel_ptable_add_process(&table, 0, 0, SIGCHLD_, 500, 500, NULL);
+    KernelCredentials root = {0};
+
+    // 1. PTRACE_O_EXITKILL: when tracer exits, tracee process receives SIGKILL (9).
+    int32_t tracer = fork_of(&table, 1);
+    int32_t victim = fork_of(&table, 1);
+    CHECK_EQ(kernel_ptable_ptrace_attach(&table, tracer, victim, KERNEL_PTRACE_SEIZE, 1u << 20, &root), 0);
+    kernel_ptable_exit(&table, tracer, EXITED_0);
+    LinuxSignalfdSiginfo info;
+    int32_t tid = 0;
+    CHECK(kernel_ptable_take_signal(&table, victim, &tid, &info));
+    CHECK_EQ(info.ssi_signo, 9u);
+    CHECK(!kernel_ptable_take_signal(&table, victim, &tid, &info)); // SIGKILL once, nothing else
+
+    // 2. Traced non-main thread exit reports its real exit(code) status to tracer.
+    int32_t t_tracer = fork_of(&table, 1);
+    int32_t proc = fork_of(&table, 1);
+    int32_t sub = kernel_ptable_add_thread(&table, proc, 501);
+    CHECK(sub > 0);
+    CHECK_EQ(kernel_ptable_ptrace_attach(&table, t_tracer, sub, KERNEL_PTRACE_SEIZE, 0, &root), 0);
+    kernel_ptable_remove_thread_status(&table, sub, 42);
+    KernelWaitResult got;
+    CHECK_EQ(kernel_ptable_wait_once(&table, t_tracer, sub, KERNEL_WEXITED | KERNEL_WALL | KERNEL_WNOHANG, &got, NULL),
+             sub);
+    CHECK_EQ(got.status, 42 << 8);
+    CHECK_EQ(got.code, 1); // CLD_EXITED
+
+    // 3. Non-leader thread execve moves its ptrace record to the leader pid.
+    int32_t sub2 = kernel_ptable_add_thread(&table, proc, 502);
+    CHECK(sub2 > 0);
+    CHECK_EQ(kernel_ptable_ptrace_attach(&table, t_tracer, sub2, KERNEL_PTRACE_SEIZE, 1u << 4, &root), 0);
+    CHECK_EQ(kernel_ptable_exec(&table, proc, sub2, "after_exec"), proc);
+    KernelPtraceRecord *moved = NULL;
+    CHECK_EQ(kernel_ptable_ptrace_get(&table, t_tracer, proc, 0, &moved), 0);
+    CHECK_EQ(moved->tracer, t_tracer);
+    CHECK_EQ(moved->options, 1u << 4);
+    kernel_ptable_ptrace_done(&table);
+
+    free(records);
+}
+
 int main(void) {
     check_watch_ready();
     check_allocation();
@@ -1466,5 +1552,7 @@ int main(void) {
     check_darwin_first_program();
     check_darwin_coalitions();
     check_exit_drain();
+    check_priority_and_rlimit();
+    check_ptrace_step3_fixes();
     return check_result();
 }

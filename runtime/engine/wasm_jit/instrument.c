@@ -117,7 +117,7 @@ static int rd_sleb(Rd *r, int32_t *out) {
     for (;;) {
         if (rd_u8(r, &b) != 0) return -1;
         if (shift >= 35) return -1;
-        if (shift == 28 && (b & 0xf0u) != 0) return -1;
+        if (shift == 28 && ((b & 0x80u) != 0 || ((b & 0x78u) != 0 && (b & 0x78u) != 0x78u))) return -1;
         v |= (uint32_t)(b & 0x7fu) << shift;
         shift += 7;
         if ((b & 0x80u) == 0) break;
@@ -235,10 +235,10 @@ static int step_instr(const uint8_t *buf, size_t len, size_t pos, Instr *out) {
     int32_t bt = 0x40;
 
     switch (op) {
-    case 0x00: case 0x01: case 0x05: case 0x0b: case 0x0f:
-    case 0x1a: case 0x1b:
+    case 0x00: case 0x01: case 0x05: case 0x0a: case 0x0b: case 0x0f:
+    case 0x19: case 0x1a: case 0x1b: case 0xd1:
         break;
-    case 0x02: case 0x03: case 0x04: {
+    case 0x02: case 0x03: case 0x04: case 0x06: {
         if (r.p >= r.end) return -1;
         uint8_t b = *r.p;
         if (b == 0x40 || b == 0x7f || b == 0x7e || b == 0x7d || b == 0x7c) {
@@ -246,6 +246,32 @@ static int step_instr(const uint8_t *buf, size_t len, size_t pos, Instr *out) {
             r.p++;
         } else {
             if (rd_sleb(&r, &bt) != 0) return -1;
+        }
+        break;
+    }
+    case 0x07: case 0x08: case 0x09: case 0x18:
+    case 0xd0: case 0xd2:
+        if (rd_uleb(&r, &imm0) != 0) return -1;
+        break;
+    case 0x1f: { // try_table: blocktype + vec(catch)
+        if (r.p >= r.end) return -1;
+        uint8_t b = *r.p;
+        if (b == 0x40 || b == 0x7f || b == 0x7e || b == 0x7d || b == 0x7c) {
+            bt = (int32_t)b;
+            r.p++;
+        } else {
+            if (rd_sleb(&r, &bt) != 0) return -1;
+        }
+        uint32_t n, tmp, tmp2;
+        if (rd_uleb(&r, &n) != 0 || n > 65536) return -1;
+        for (uint32_t i = 0; i < n; ++i) {
+            uint8_t ck;
+            if (rd_u8(&r, &ck) != 0) return -1;
+            if (ck == 0 || ck == 1) {
+                if (rd_uleb(&r, &tmp) != 0 || rd_uleb(&r, &tmp2) != 0) return -1;
+            } else {
+                if (rd_uleb(&r, &tmp) != 0) return -1;
+            }
         }
         break;
     }
@@ -301,20 +327,20 @@ static int step_instr(const uint8_t *buf, size_t len, size_t pos, Instr *out) {
         if (rd_skip(&r, 8) != 0) return -1;
         break;
     case 0xfc: {
-        uint32_t tmp;
+        uint32_t tmp, tmp2;
         if (rd_uleb(&r, &imm0) != 0) return -1;
         if (imm0 == 8 || imm0 == 10 || imm0 == 12 || imm0 == 14) {
-            if (rd_uleb(&r, &tmp) != 0 || rd_uleb(&r, &tmp) != 0) return -1;
+            if (rd_uleb(&r, &tmp) != 0 || rd_uleb(&r, &tmp2) != 0) return -1;
         } else if (imm0 >= 9 && imm0 <= 17) {
             if (rd_uleb(&r, &tmp) != 0) return -1;
         }
         break;
     }
     case 0xfd: {
-        uint32_t tmp;
+        uint32_t tmp, tmp2;
         if (rd_uleb(&r, &imm0) != 0) return -1;
         if (imm0 <= 11 || (imm0 >= 84 && imm0 <= 91)) {
-            if (rd_uleb(&r, &tmp) != 0 || rd_uleb(&r, &tmp) != 0) return -1;
+            if (rd_uleb(&r, &tmp) != 0 || rd_uleb(&r, &tmp2) != 0) return -1;
             if (imm0 >= 84 && imm0 <= 91) {
                 if (rd_skip(&r, 1) != 0) return -1;
             }
@@ -325,10 +351,20 @@ static int step_instr(const uint8_t *buf, size_t len, size_t pos, Instr *out) {
         }
         break;
     }
+    case 0xfe: { // WebAssembly Threads / Atomics
+        uint32_t tmp, tmp2;
+        if (rd_uleb(&r, &imm0) != 0) return -1;
+        if (imm0 == 0x03) {
+            if (rd_skip(&r, 1) != 0) return -1;
+        } else {
+            if (rd_uleb(&r, &tmp) != 0 || rd_uleb(&r, &tmp2) != 0) return -1;
+        }
+        break;
+    }
     default:
         if (op >= 0x28 && op <= 0x3e) {
-            uint32_t tmp;
-            if (rd_uleb(&r, &tmp) != 0 || rd_uleb(&r, &tmp) != 0) return -1;
+            uint32_t tmp, tmp2;
+            if (rd_uleb(&r, &tmp) != 0 || rd_uleb(&r, &tmp2) != 0) return -1;
         }
         break;
     }
@@ -379,7 +415,7 @@ static int apply_stack_effect(uint8_t op, uint32_t imm0, TypeStack *vs, const ui
                               const InstType *types, uint32_t type_count, const uint32_t *all_func_type_idxs,
                               uint32_t total_funcs, int *unreachable_out) {
     switch (op) {
-    case 0x00: case 0x0c: case 0x0e: case 0x0f:
+    case 0x00: case 0x08: case 0x09: case 0x0c: case 0x0e: case 0x0f:
         *unreachable_out = 1;
         return 0;
     case 0x01:
@@ -418,6 +454,29 @@ static int apply_stack_effect(uint8_t op, uint32_t imm0, TypeStack *vs, const ui
     case 0x22: return 0;
     case 0x23: return (imm0 < global_count) ? ts_push(vs, global_types[imm0]) : -1;
     case 0x24: ts_pop(vs, 1); return 0;
+    case 0x25: ts_pop(vs, 1); return ts_push(vs, 0x70);
+    case 0x26: ts_pop(vs, 2); return 0;
+    case 0xd0: case 0xd2: return ts_push(vs, 0x70);
+    case 0xd1: ts_pop(vs, 1); return ts_push(vs, WASM_VAL_I32);
+    case 0xfe: {
+        if (imm0 == 0x00) { ts_pop(vs, 2); return ts_push(vs, WASM_VAL_I32); }
+        if (imm0 == 0x01 || imm0 == 0x02) { ts_pop(vs, 3); return ts_push(vs, WASM_VAL_I32); }
+        if (imm0 == 0x03) return 0;
+        if (imm0 >= 0x10 && imm0 <= 0x16) {
+            ts_pop(vs, 1);
+            return ts_push(vs, (imm0 == 0x11 || imm0 >= 0x14) ? WASM_VAL_I64 : WASM_VAL_I32);
+        }
+        if (imm0 >= 0x17 && imm0 <= 0x1d) { ts_pop(vs, 2); return 0; }
+        if (imm0 >= 0x1e && imm0 <= 0x47) {
+            ts_pop(vs, 2);
+            return ts_push(vs, ((imm0 - 0x1e) % 7 == 1 || (imm0 - 0x1e) % 7 >= 4) ? WASM_VAL_I64 : WASM_VAL_I32);
+        }
+        if (imm0 >= 0x48 && imm0 <= 0x4e) {
+            ts_pop(vs, 3);
+            return ts_push(vs, (imm0 == 0x49 || imm0 >= 0x4c) ? WASM_VAL_I64 : WASM_VAL_I32);
+        }
+        return 0;
+    }
     case 0x28: case 0x2c: case 0x2d: case 0x2e: case 0x2f:
         ts_pop(vs, 1); return ts_push(vs, WASM_VAL_I32);
     case 0x29: case 0x30: case 0x31: case 0x32: case 0x33: case 0x34: case 0x35:
@@ -692,7 +751,7 @@ static int rewrite_func_body(const uint8_t *buf, size_t body_start, size_t body_
                              const InstType *types, uint32_t type_count, const uint32_t *all_func_type_idxs,
                              uint32_t total_funcs, const uint8_t *global_types, uint32_t global_count,
                              const uint8_t *tainted, const uint8_t *suspend_types, int indirect_all,
-                             uint32_t syscall_func_idx, uint32_t async_global_idx, Buf *out) {
+                             int32_t syscall_func_idx, uint32_t async_global_idx, Buf *out) {
     int rc = -1;
     LocalDecl *orig_locals = NULL;
     uint32_t orig_decl_count = 0;
@@ -744,6 +803,7 @@ static int rewrite_func_body(const uint8_t *buf, size_t body_start, size_t body_
 
     uint32_t site_count = 0;
     uint32_t indirect_sites = 0;
+    int has_eh = 0;
     size_t p = code_start;
     while (p < code_end) {
         if (instr_count >= instr_cap) {
@@ -755,6 +815,7 @@ static int rewrite_func_body(const uint8_t *buf, size_t body_start, size_t body_
         }
         Instr ins;
         if (step_instr(buf, code_end, p, &ins) != 0) goto cleanup;
+        if (ins.op == 0x06 || ins.op == 0x08 || ins.op == 0x0a || ins.op == 0x1f) has_eh = 1;
         if (ins.op == 0x10 && ins.imm0 < total_funcs && tainted[ins.imm0]) {
             ins.site_id = ++site_count;
         } else if (ins.op == 0x11 && ins.imm0 < type_count && (indirect_all || suspend_types[ins.imm0])) {
@@ -765,7 +826,7 @@ static int rewrite_func_body(const uint8_t *buf, size_t body_start, size_t body_
         p = ins.end;
     }
 
-    if (site_count == 0) {
+    if (site_count == 0 || has_eh) {
         buf_append(out, buf + body_start, body_end - body_start);
         rc = out->oom ? -1 : 0;
         goto cleanup;
@@ -1239,7 +1300,7 @@ static int rewrite_func_body(const uint8_t *buf, size_t body_start, size_t body_
             buf_push(out, 0x46);
             buf_push(out, 0x04);
             buf_push(out, 0x40);
-            if (!indirect && ins->imm0 == syscall_func_idx) {
+            if (!indirect && syscall_func_idx >= 0 && (int32_t)ins->imm0 == syscall_func_idx) {
                 emit_global_get(out, async_global_idx);
                 emit_i32_const(out, 0);
                 emit_store(out, WASM_VAL_I32, 0);
@@ -1418,7 +1479,7 @@ static int make_bypass(const uint8_t *raw, size_t len, int has_meta, uint32_t as
     return 0;
 }
 
-int wasm_jit_instrument(const uint8_t *raw_bytes, size_t raw_len, WasmJitInstrumentResult *out) {
+int wasm_jit_instrument_ex(const uint8_t *raw_bytes, size_t raw_len, uint32_t inst_flags, WasmJitInstrumentResult *out) {
     if (!out) return -1;
     memset(out, 0, sizeof(*out));
     if (!raw_bytes || raw_len < 8) return -1;
@@ -1447,6 +1508,7 @@ int wasm_jit_instrument(const uint8_t *raw_bytes, size_t raw_len, WasmJitInstrum
     // dynamic library's): then any call_indirect may reach one that suspends.
     int table_imported = 0;
     int dynamic_table = 0;
+    int has_thread_entry = 0;
     Buf new_code_sec = {0};
     Buf new_import_sec = {0};
     Buf final_buf = {0};
@@ -1470,8 +1532,8 @@ int wasm_jit_instrument(const uint8_t *raw_bytes, size_t raw_len, WasmJitInstrum
             uint32_t sz;
             if (rd_u8(&r, &id) != 0 || rd_uleb(&r, &sz) != 0) goto cleanup;
             if (id != 0) {
-                if (id > 12) goto cleanup;
-                if (id != 12) {
+                if (id > 13) goto cleanup;
+                if (id != 12 && id != 13) {
                     if (id <= last_sec_id) goto cleanup;
                     last_sec_id = id;
                 }
@@ -1573,6 +1635,10 @@ int wasm_jit_instrument(const uint8_t *raw_bytes, size_t raw_len, WasmJitInstrum
                     if (!p) goto cleanup;
                     imported_global_types = p;
                     imported_global_types[num_imported_globals++] = vt;
+                } else if (kind == 4) { // Wasm EH Tag import (attribute + typeidx)
+                    uint8_t attr;
+                    uint32_t tidx;
+                    if (rd_u8(&r, &attr) != 0 || rd_uleb(&r, &tidx) != 0) goto cleanup;
                 } else {
                     goto cleanup;
                 }
@@ -1610,6 +1676,21 @@ int wasm_jit_instrument(const uint8_t *raw_bytes, size_t raw_len, WasmJitInstrum
                 if (r.p >= r.end || *r.p != 0x0b) goto cleanup;
                 r.p++;
             }
+        } else if (sec->id == 7) {
+            uint32_t n;
+            if (rd_uleb(&r, &n) != 0 || n > 65536) goto cleanup;
+            for (uint32_t i = 0; i < n; ++i) {
+                uint32_t nlen;
+                if (rd_uleb(&r, &nlen) != 0 || nlen > (size_t)(r.end - r.p)) goto cleanup;
+                const uint8_t *nstr = r.p;
+                r.p += nlen;
+                uint8_t kind;
+                uint32_t idx;
+                if (rd_u8(&r, &kind) != 0 || rd_uleb(&r, &idx) != 0) goto cleanup;
+                if (kind == 0 && nlen == 19 && memcmp(nstr, "__vmia_thread_entry", 19) == 0) {
+                    has_thread_entry = 1;
+                }
+            }
         } else if (sec->id == 0) {
             uint32_t nlen;
             if (rd_uleb(&r, &nlen) != 0 || nlen > (size_t)(r.end - r.p)) continue;
@@ -1630,7 +1711,9 @@ int wasm_jit_instrument(const uint8_t *raw_bytes, size_t raw_len, WasmJitInstrum
     }
 
     num_defined = total_funcs - num_imported_funcs;
-    if (syscall_func_idx < 0 || (has_meta && (meta_flags & 1u) == 0) || code_sec_idx < 0 || import_sec_idx < 0) {
+    int dylink_ok = ((inst_flags & WASM_JIT_INST_DYLINK) != 0 && dynamic_table && num_imported_funcs > 0);
+    if ((syscall_func_idx < 0 && !dylink_ok) || (has_meta && (meta_flags & 1u) == 0) ||
+        code_sec_idx < 0 || import_sec_idx < 0) {
         rc = make_bypass(raw_bytes, raw_len, has_meta, meta_async_base, num_defined, out);
         goto cleanup;
     }
@@ -1660,13 +1743,27 @@ int wasm_jit_instrument(const uint8_t *raw_bytes, size_t raw_len, WasmJitInstrum
     // index, every index of a structure alike); one whose table others may fill (indirect_all) may
     // reach anything. vmia.meta's bitset only adds to what the scan finds: what the runtime unwinds
     // is its own to get right. Mirrors wasm_stream_instrument.mjs, which gets the same set.
-    int indirect_all = table_imported || dynamic_table;
+    int dylink_mode = (inst_flags & WASM_JIT_INST_DYLINK) != 0;
+    int indirect_all = !dylink_mode && (table_imported || dynamic_table);
     tainted = (uint8_t *)calloc(total_funcs ? total_funcs : 1, 1);
     suspend_types = (uint8_t *)calloc(type_count ? type_count : 1, 1);
     direct_calls = (CallList *)calloc(num_defined ? num_defined : 1, sizeof(CallList));
     indirect_calls = (CallList *)calloc(num_defined ? num_defined : 1, sizeof(CallList));
     if (!tainted || !suspend_types || !direct_calls || !indirect_calls) goto cleanup;
-    tainted[syscall_func_idx] = 1;
+    if (syscall_func_idx >= 0) tainted[syscall_func_idx] = 1;
+    if (dylink_mode && dynamic_table) {
+        for (uint32_t i = 0; i < num_imported_funcs; ++i) tainted[i] = 1;
+    }
+    if (dylink_mode) {
+        for (uint32_t i = 0; i < num_imported_funcs; ++i) {
+            if (!tainted[i]) continue;
+            uint32_t ti = all_func_type_idxs[i];
+            if (ti < type_count && !suspend_types[ti]) {
+                for (uint32_t tj = 0; tj < type_count; ++tj)
+                    if (inst_type_equal(&types[ti], &types[tj])) suspend_types[tj] = 1;
+            }
+        }
+    }
     if (has_meta && (meta_flags & 2u) && meta_bitset_len > 0) {
         for (uint32_t i = 0; i < num_defined; ++i) {
             size_t bi = i >> 3;
@@ -1686,9 +1783,11 @@ int wasm_jit_instrument(const uint8_t *raw_bytes, size_t raw_len, WasmJitInstrum
         }
         size_t p = (size_t)(r.p - raw_bytes);
         size_t end = func_bodies[i].body_end - 1;
+        int saw_loop = 0;
         while (p < end) {
             Instr st;
             if (step_instr(raw_bytes, end, p, &st) != 0) goto cleanup;
+            if (st.op == 0x03) saw_loop = 1;
             if (st.op == 0x10 && st.imm0 < total_funcs) {
                 if (calllist_push(&direct_calls[i], st.imm0) != 0) goto cleanup;
             } else if (st.op == 0x11 && st.imm0 < type_count) {
@@ -1696,6 +1795,7 @@ int wasm_jit_instrument(const uint8_t *raw_bytes, size_t raw_len, WasmJitInstrum
             }
             p = st.end;
         }
+        if (dylink_mode && has_thread_entry && saw_loop) tainted[num_imported_funcs + i] = 1;
         if (indirect_all && indirect_calls[i].len) tainted[num_imported_funcs + i] = 1;
     }
     for (int changed = 1; changed;) {
@@ -1781,7 +1881,7 @@ int wasm_jit_instrument(const uint8_t *raw_bytes, size_t raw_len, WasmJitInstrum
             Buf rewritten = {0};
             int rrc = rewrite_func_body(src_buf, bstart, bend, &types[all_func_type_idxs[fidx]], types, type_count,
                                         all_func_type_idxs, total_funcs, shifted_global_types, shifted_global_count,
-                                        tainted, suspend_types, indirect_all, (uint32_t)syscall_func_idx,
+                                        tainted, suspend_types, indirect_all, syscall_func_idx,
                                         async_global_idx, &rewritten);
             buf_free(&shifted);
             if (rrc != 0) {
@@ -1872,6 +1972,10 @@ cleanup:
     }
     free(sections);
     return rc;
+}
+
+int wasm_jit_instrument(const uint8_t *raw_bytes, size_t raw_len, WasmJitInstrumentResult *out) {
+    return wasm_jit_instrument_ex(raw_bytes, raw_len, 0u, out);
 }
 
 void wasm_jit_instrument_destroy(WasmJitInstrumentResult *res) {

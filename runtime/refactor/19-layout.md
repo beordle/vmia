@@ -77,7 +77,7 @@ cli/ ─► display/          （与上面互不引用）
 | `core/` | `core/`；`abi/` 的接口头（`guest_abi.h`、`signal_layout.h`、`isa_policy.h`、`cpu_model.h`）；`host_sync_host.h`（只经 `-I`） | `engine/`、`arch/`、`host/`、`worker/` |
 | `abi/` | `abi/`；`core/` 的规范类型（`guest.h`、`signal.h`、`linux_errno.h`、`types.h`） | 其他 |
 | `arch/<isa>/` | 同一 `arch/<isa>/`、`arch/*.h`、`abi/` | `core/`、`engine/`、`host/` |
-| `engine/` | `engine/`、`arch/`、`abi/`；`core/` 的入口头（`task.h`、`sys_signal.h`、`kernel_lock.h`、`guest.h`、`clock.h`、`host_sync.h`、`exec_hooks.h`，GDB 远程调试的宿主传输 `host_rsp.h`）和 Linux 错误码（`linux_errno.h`：引擎自己实现的系统调用，如 `arch_prctl`） | `host/`、`worker/`、`core/` 的其他头 |
+| `engine/` | `engine/`、`arch/`、`abi/`；`core/` 的入口头（`task.h`、`sys_signal.h`、`kernel_lock.h`、`guest.h`、`clock.h`、`host_sync.h`、`exec_hooks.h`，GDB 远程调试的宿主传输 `host_rsp.h`，GDB 服务器替调试器改写客机内存走的 FOLL_FORCE 远程读写 `remote.h`（仅 `gdb_rsp_remote.c` 引入，由带宿主的构建链接，`sources.txt [shadow-debug-host]`））和 Linux 错误码（`linux_errno.h`：引擎自己实现的系统调用，如 `arch_prctl`） | `host/`、`worker/`、`core/` 的其他头 |
 | `host/posix/` | `host/posix/`、`core/`、`abi/` | `host/<os>/`、`engine/`、`worker/` |
 | `host/<os>/` | 自己、`core/`、`abi/`、`arch/`、`engine/`；`linux`、`darwin` 另可引用 `host/posix/` | 别的 `host/<os>/`、`worker/` |
 | `worker/` | 以上全部 | `cli/`、`display/` |

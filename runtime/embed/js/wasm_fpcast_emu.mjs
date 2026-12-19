@@ -20,21 +20,6 @@ function isScalar(t) {
   return t === TYPE_I32 || t === TYPE_I64 || t === TYPE_F32 || t === TYPE_F64;
 }
 
-function isIntScalar(t) {
-  return t === TYPE_I32 || t === TYPE_I64;
-}
-
-// On native x86-64/AArch64 ABIs, integer/pointer args use GP registers while f32/f64 use
-// XMM/SIMD registers, so C-ABI function-pointer casts (GTK/GObject/qsort) only occur on
-// integer/pointer signatures. Skipping float-bearing signatures keeps C++ math/3D virtual
-// methods out of the uniform (i64 * N) -> i64 thunk table and avoids unnecessary Asyncify
-// call_indirect taint propagation.
-function isEligibleSig(sig, skipFloatSigs) {
-  if (!sig || sig.results.length > 1) return false;
-  const pred = skipFloatSigs ? isIntScalar : isScalar;
-  return sig.params.every(pred) && sig.results.every(pred);
-}
-
 class Reader {
   constructor(bytes, pos = 0, end = bytes.length) {
     this.b = bytes;
@@ -203,7 +188,7 @@ function buildThunkBody(origFuncIdx, sig, maxArity) {
   return body;
 }
 
-function rewriteFuncBody(rawBody, types, fpTypeIdx, maxArity, numParams, skipFloatSigs) {
+function rewriteFuncBody(rawBody, types, fpTypeIdx, maxArity, numParams) {
   const r = new Reader(rawBody);
   const localGroupCount = r.uleb();
   const localGroups = [];
@@ -216,7 +201,7 @@ function rewriteFuncBody(rawBody, types, fpTypeIdx, maxArity, numParams, skipFlo
   }
   const codeStart = r.p;
 
-  // Quick scan: does this body actually have a table-0 eligible call_indirect?
+  // Quick scan: does this body actually have a table-0 scalar call_indirect?
   let maxCallArgs = -1;
   while (r.p < r.end) {
     const op = r.u8();
@@ -225,7 +210,9 @@ function rewriteFuncBody(rawBody, types, fpTypeIdx, maxArity, numParams, skipFlo
       const tbl = r.uleb();
       if (tbl === 0 && tidx < types.length) {
         const sig = types[tidx];
-        if (isEligibleSig(sig, skipFloatSigs)) {
+        if (sig.results.length <= 1 &&
+            sig.params.every(isScalar) &&
+            sig.results.every(isScalar)) {
           if (sig.params.length > maxCallArgs) maxCallArgs = sig.params.length;
         }
       }
@@ -260,7 +247,8 @@ function rewriteFuncBody(rawBody, types, fpTypeIdx, maxArity, numParams, skipFlo
       const tidx = r.uleb();
       const tbl = r.uleb();
       const sig = tbl === 0 && tidx < types.length ? types[tidx] : null;
-      if (isEligibleSig(sig, skipFloatSigs)) {
+      if (sig && sig.results.length <= 1 &&
+          sig.params.every(isScalar) && sig.results.every(isScalar)) {
         // Pop table index
         out.push(0x21); // local.set idxLocal
         pushUleb(out, idxLocal);
@@ -318,8 +306,7 @@ function rewriteFuncBody(rawBody, types, fpTypeIdx, maxArity, numParams, skipFlo
   return new Uint8Array(out);
 }
 
-export function emulateFpCasts(bytes, options = {}) {
-  const skipFloatSigs = options.skipFloatSigs !== false;
+export function emulateFpCasts(bytes) {
   const b = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
   if (b.length < 8 || b[0] !== 0x00 || b[1] !== 0x61 || b[2] !== 0x73 || b[3] !== 0x6d) {
     return b;
@@ -438,7 +425,8 @@ export function emulateFpCasts(bytes, options = {}) {
           const fidx = er.uleb();
           funcs.push(fidx);
           const sig = types[funcTypeIdx[fidx]];
-          if (isEligibleSig(sig, skipFloatSigs)) {
+          if (sig && sig.results.length <= 1 &&
+              sig.params.every(isScalar) && sig.results.every(isScalar)) {
             if (!uniqueElemFuncs.has(fidx)) {
               uniqueElemFuncs.set(fidx, -1);
             }
@@ -454,9 +442,18 @@ export function emulateFpCasts(bytes, options = {}) {
   }
   if (uniqueElemFuncs.size === 0) return b;
 
-  // Ensure maxArity also covers all eligible call_indirect types in the module
+  // Skip fpcast-emu when every table-0 element shares one identical signature (no cross-type cast possible
+  // within table-0; keeps Asyncify call frames 100% byte-compatible with native C/AOT engines).
+  const elemSigKeys = new Set();
+  for (const fidx of uniqueElemFuncs.keys()) {
+    const s = types[funcTypeIdx[fidx]];
+    elemSigKeys.add(`${s.params.join(',')}>${s.results.join(',')}`);
+  }
+  if (elemSigKeys.size <= 1) return b;
+
+  // Ensure maxArity also covers all scalar call_indirect types in the module
   for (const sig of types) {
-    if (isEligibleSig(sig, skipFloatSigs)) {
+    if (sig.results.length <= 1 && sig.params.every(isScalar) && sig.results.every(isScalar)) {
       if (sig.params.length > maxArity) maxArity = sig.params.length;
     }
   }
@@ -522,7 +519,7 @@ export function emulateFpCasts(bytes, options = {}) {
       const rawBody = b.subarray(bodyStart, bodyEnd);
       cr.p = bodyEnd;
       const numParams = types[definedTypeIdx[i]].params.length;
-      const rewritten = rewriteFuncBody(rawBody, types, fpTypeIdx, maxArity, numParams, skipFloatSigs);
+      const rewritten = rewriteFuncBody(rawBody, types, fpTypeIdx, maxArity, numParams);
       const finalBody = rewritten || rawBody;
       const lenBuf = [];
       pushUleb(lenBuf, finalBody.length);

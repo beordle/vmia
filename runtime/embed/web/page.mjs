@@ -221,7 +221,7 @@ const showHint = () => {
       code(`irm ${new URL('install.ps1', location.href).href} | iex`), '), click Download, then run ',
       code(`vmia restore ${SAVED_NAME}`), '.'),
     tag('p', {}, 'Open file… (or a file dropped on the page) takes a saved session back, or a native ',
-      code('vmia snapshot'), ' from any host; a Linux program (a static or musl x86-64 or AArch64 ELF file) runs in the shell.'));
+      code('vmia snapshot'), ' from any host; a Linux or Wasm32 program (a static or musl x86-64/AArch64 ELF or .wasm file) runs in the shell.'));
 };
 showHint();
 localBtn?.toggleAttribute('hidden', Boolean(gui));
@@ -364,6 +364,19 @@ function elfInfo(bytes) {
 
 // Runs an ELF file in the session's shell: written to /tmp/NAME (mode 0755) and typed at the prompt
 // (worker.mjs, drop_file). A file this page cannot run says why, on the terminal too.
+async function runWasm(name, bytes) {
+  const refuse = text => {
+    terminal.write(`\r\n\x1b[31mvmia: ${text}\x1b[0m\r\n`);
+    say(`vmia: ${text}`, true);
+    globalThis.vmiaRan = {name, error: text};
+  };
+  if (!live || pipeMode || gui) return refuse(`${name}: there is no shell to run it in: reload the page for one`);
+  globalThis.vmiaRan = {name, machine: 'wasm32', interp: null};
+  say(`Running /tmp/${name} (Wasm32 native)`);
+  worker.postMessage({type: 'drop_file', name, bytes: bytes.buffer, autoRun: true}, [bytes.buffer]);
+  terminal.focus();
+}
+
 async function runElf(name, bytes) {
   const info = elfInfo(bytes);
   const refuse = text => {
@@ -404,9 +417,15 @@ fetch('examples/examples.json', {cache: 'no-cache'}).then(r => (r.ok ? r.json() 
 async function load(file, {ask = true, label = file?.name} = {}) {
   if (!file) return;
   const head = new Uint8Array(await file.slice(0, 4).arrayBuffer());
-  if (head[0] === 0x7f && head[1] === 0x45 && head[2] === 0x4c && head[3] === 0x46) {
+  const isElf = head[0] === 0x7f && head[1] === 0x45 && head[2] === 0x4c && head[3] === 0x46;
+  const isWasm = head[0] === 0x00 && head[1] === 0x61 && head[2] === 0x73 && head[3] === 0x6d;
+  if (isElf) {
     const name = file.name.replace(/[^A-Za-z0-9._-]/g, '_') || 'program';
     return runElf(name, new Uint8Array(await file.arrayBuffer()));
+  }
+  if (isWasm) {
+    const name = file.name.replace(/[^A-Za-z0-9._-]/g, '_') || 'program.wasm';
+    return runWasm(name, new Uint8Array(await file.arrayBuffer()));
   }
   if (ask && live && !confirm(`Replace the running session with ${file.name}?`)) return;
   saving = false;

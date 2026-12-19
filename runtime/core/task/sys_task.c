@@ -1,5 +1,6 @@
 #include "core/task/sys_task.h"
 #include "core/task/observe.h"
+#include "core/task/ptrace.h"
 #include "core/task/seccomp.h"
 #include "core/task/call_memory.h"
 #include "core/linux_errno.h"
@@ -239,6 +240,7 @@ void kernel_task_link(KernelTask *task) {
     kernel_cpu_join(task);
     kernel_cpu_unlock(task->process);
     kernel_observe_bind(task);
+    kernel_ptrace_program_started(task);
 }
 
 void kernel_task_publish_mountns(const KernelTask *task) {
@@ -251,6 +253,7 @@ void kernel_task_set_tid(KernelTask *task, int32_t tid) {
     task->tid = tid;
     kernel_task_publish_mountns(task);
     kernel_observe_bind(task);
+    kernel_ptrace_program_started(task);
 }
 
 void kernel_task_unlink(KernelTask *task) {
@@ -278,4 +281,5 @@ void kernel_task_alone(KernelTask *task) {
     kernel_cpu_join(task);
     kernel_cpu_unlock(task->process);
     kernel_observe_bind(task);
+    kernel_ptrace_program_started(task);
 }

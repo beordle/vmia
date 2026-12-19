@@ -107,6 +107,7 @@ host/posix/host_file.c fchmodat_broker instance  brokered fchmodat() hook of a c
 host/posix/host_file.c futimens_broker instance  brokered futimens() hook of a caged worker
 host/posix/host_file.c fd_locks_broker instance  brokered read of a descriptor's host locks for a caged worker
 host/posix/host_file.c owner_broker instance  brokered owner records (user attributes) of a caged worker
+host/posix/host_file.c xattr_broker instance  brokered guest extended attributes (BIO_XATTR) of a caged worker
 host/posix/host_net.c offline_net instance  the sockets of an instance with no network (--egress deny; host/common/offline_net.h), set once before any guest socket; each host process has its copy, as of its descriptors
 host/posix/host_socket.c socket_broker instance  brokered socket() hook set once before worker cage lockdown
 host/linux/sandbox.c landlock_active instance  whether Landlock LSM ruleset was enforced for this worker
@@ -136,5 +137,7 @@ worker/linux_x86_64.c guest_isa instance  the instruction set the guest is held 
 worker/linux_x86_64.c host_words host  futex words of host memory
 worker/linux_x86_64.c serving host  the in-process control channel carries out one command at a time
 worker/linux_x86_64.c worker instance  what the worker's guest processes share
+worker/wasm32_guest.c g_posix_sig_installed host  set once this host process has installed the SIGSEGV/SIGBUS handler that turns a wasm32 guest's out-of-bounds access into a trap
+worker/wasm32_guest.c g_wasm32_ctl_snap     host  synchronizes live control-channel VMIAWASM snapshot requests between the worker's control thread and the running wasm32 guest
 
 display/wayland.c wl_debug host  the trace switch (WaylandOptions.debug) of the compositor this host process made last

@@ -46,6 +46,10 @@ VMIA 在原生宿主（macOS Apple Silicon、Linux x86-64/ARM64、Windows x64/AR
 - `runtime/engine/wasm_jit/module.c`：补齐导入可变全局变量（`kind == 3`，如 `vmia.__async_base`）解析与 `wasm_jit_module_find_import_func` / `wasm_jit_module_find_import_global`，全局索引空间与规范一致（导入全局在前、定义全局在后）。
 - `runtime/engine/wasm_jit/instrument.{h,c}`：纯 C 零 AST 流式插桩器，与 `runtime/embed/js/wasm_stream_instrument.mjs` 1:1 逐字节等价（支持 `vmia.meta` 零毫秒旁路、未染色函数零解码透传、`-O2` 跨调用操作数栈 spill、`br`/`br_if`/`br_table` 深度修正及动态 `vmia.__async_base` 注入）。
 - `runtime/engine/wasm_jit/snapshot.{h,c}`：平台无关 `VMIAWASM` v1 快照编解码与严格边界校验（与 `vmia.mjs` 字节兼容），支持 `wasm_jit_snapshot_apply_mem` 直接恢复非零 64 KiB 线性内存页。
+- **桌面端统一 Wasm32 JIT 运行时（`engine/wasm_jit/` + `engine/wasm32/` 彻底合流）**：
+  - 删除重复的 `engine/wasm32/wasm32_asyncify.c`，将 `engine/wasm_jit/instrument.{h,c}` 扩展为唯一 C 侧流式插桩器（`wasm_jit_instrument_ex(..., WASM_JIT_INST_DYLINK)` 支持 `dylink.0`、Wasm EH Tag、Atomics 与 `__vmia_thread_entry` 循环染色对齐；默认 `wasm_jit_instrument()` 保持与 JS A1 逐字节一致，同时修复 `rd_sleb` 5 字节负数 SLEB128 解码边界）。
+  - 为 `emit_aarch64.c` / `emit_x86_64.c` 增加按函数部分编译（`wasm_jit_compile_{a64,x64}_partial`）、`dylink.0` 共享全局指针间接读写（`use_global_ptrs`）、外部调用/间接调用/内存扩容回调（`ext_call`/`ext_call_indirect`/`ext_mem_grow`）以及 `WASM_TRAP_EXCEPTION` 异常跨栈穿透，经 `engine/wasm32/wasm32_jit_bridge.{h,c}` 无缝接入 `Wasm32Vm`。
+  - `worker/wasm32_guest.c` 在宿主侧提供 16 MiB 可执行代码区（macOS arm64 `MAP_JIT` + `pthread_jit_write_protect_np` + `sys_icache_invalidate`，Linux `mmap` RWX + `__builtin___clear_cache`，Windows `VirtualAlloc(PAGE_EXECUTE_READWRITE)` + `FlushInstructionCache`）与 **8 GiB（4 GiB 地址空间 + 4 GiB 保护区）Guard-Page 零边界检查线性内存**（POSIX `SIGSEGV`/`SIGBUS` 与 Win32 VEH 越界捕获转 `WASM_TRAP_MEM_OOB`），`engine/` 继续严格保持零 OS 头文件；`emit_aarch64.c` 进一步引入 **9 槽虚拟寄存器栈（`Reg-Stack`）+ 局部变量 `0..3` 常驻 `x25..x28` + 模块内 JIT→JIT 原生 `BLR`/`CALL` 直调 + 70+ 条 Wasm SIMD128（`0xfd`）硬件 NEON 直发**。实测 Apple Silicon 上 2,000 万次计算循环 + 700 万次递归 `fib(32)` 组合耗时 `125.8 ms` vs 解释器 `2633.1 ms`（**20.93× 加速**），8.2M 次 `f32x4` SAXPY/点积（3,280 万浮点）耗时 **`15.3 ms`（>2.14 GFLOP/s）**，且完整通过 `native_wasm_desktop_interop.mjs` 与 8 层 JIT 栈帧 Wasm EH 穿透恢复。
 
 ## 7. 路径 B 已实现内容（跨架构原生 IR JIT：`ir_jit` + 三大基本功 + B2/B4 双向接入）
 

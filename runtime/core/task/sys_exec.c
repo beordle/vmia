@@ -4,6 +4,7 @@
 #include "core/instance/instance.h"
 #include "core/instance/instance_limits.h"
 #include "core/linux_errno.h"
+#include "core/guest.h"
 #include "core/fd/sys_file.h"
 
 #include <stdio.h>
@@ -229,6 +230,8 @@ int kernel_exec_copy(KernelFiles *files, const GuestMemory *memory, uint64_t pat
         }
     }
     if (!error) error = kernel_exec_open(files, name, argc, arguments, envc, environment, out);
+    if (linux_trace_mask() & TRACE_CAT_PROC)
+        fprintf(stderr, "[trace:proc] execve path=\"%s\" argc=%zu -> %d\n", name, argc, error);
     free(environment);
     free(arguments);
     free(buffer);

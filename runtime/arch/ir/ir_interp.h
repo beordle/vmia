@@ -83,9 +83,9 @@ typedef struct IrInterpCode {
 } IrInterpCode;
 
 typedef struct IrInterpTlb {
-    uint64_t rtag;    // (guest & ~0xfff) | 1; 0 when empty
+    uint64_t rtag;    // guest & ~0xfff; UINT64_MAX when empty
     uintptr_t rdelta; // host - (uintptr_t)guest for read
-    uint64_t wtag;    // (guest & ~0xfff) | 1; 0 when empty
+    uint64_t wtag;    // guest & ~0xfff; UINT64_MAX when empty
     uintptr_t wdelta; // host - (uintptr_t)guest for write
 } IrInterpTlb;
 

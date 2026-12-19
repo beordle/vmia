@@ -1238,11 +1238,451 @@ fn lower_texel_buffers(spv_bytes: &[u8]) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+/// Lower SPIR-V `OpImageQueryLod` (opcode 105, unsupported by Naga/WGSL) to a zero `vec2<f32>`
+/// via `OpConstantNull` + `OpCopyObject`. Mesa Zink emits `OpImageQueryLod` for seamless cubemap
+/// sampling (`texture(samplerCube, dir)`).
+fn lower_image_query_lod(spv_bytes: &[u8]) -> Option<Vec<u8>> {
+    if spv_bytes.len() < 20 || (spv_bytes.len() & 3) != 0 {
+        return None;
+    }
+    let words: Vec<u32> = spv_bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    if words[0] != 0x07230203 {
+        return None;
+    }
+    let mut query_types: Vec<u32> = Vec::new();
+    let mut pc = 5usize;
+    while pc < words.len() {
+        let wc = (words[pc] >> 16) as usize;
+        let op = words[pc] & 0xffff;
+        if wc == 0 || pc + wc > words.len() {
+            return None;
+        }
+        if op == 105 && wc >= 5 {
+            let res_ty = words[pc + 1];
+            if !query_types.contains(&res_ty) {
+                query_types.push(res_ty);
+            }
+        }
+        pc += wc;
+    }
+    if query_types.is_empty() {
+        return None;
+    }
+    let mut next_id = words[3];
+    let mut null_ids: HashMap<u32, u32> = HashMap::new();
+    for ty in &query_types {
+        null_ids.insert(*ty, next_id);
+        next_id += 1;
+    }
+    let mut out: Vec<u32> = Vec::with_capacity(words.len() + query_types.len() * 3);
+    out.extend_from_slice(&words[0..5]);
+    out[3] = next_id;
+    let mut inserted_nulls = false;
+    pc = 5;
+    while pc < words.len() {
+        let wc = (words[pc] >> 16) as usize;
+        let op = words[pc] & 0xffff;
+        if op == 54 && !inserted_nulls {
+            // Insert OpConstantNull declarations right before the first OpFunction.
+            for ty in &query_types {
+                let nid = null_ids[ty];
+                out.push((3u32 << 16) | 46u32); // OpConstantNull
+                out.push(*ty);
+                out.push(nid);
+            }
+            inserted_nulls = true;
+        }
+        if op == 105 && wc >= 5 {
+            let res_ty = words[pc + 1];
+            let res_id = words[pc + 2];
+            let nid = null_ids[&res_ty];
+            out.push((4u32 << 16) | 83u32); // OpCopyObject
+            out.push(res_ty);
+            out.push(res_id);
+            out.push(nid);
+        } else {
+            out.extend_from_slice(&words[pc..pc + wc]);
+        }
+        pc += wc;
+    }
+    let mut bytes = Vec::with_capacity(out.len() * 4);
+    for w in out {
+        bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    Some(bytes)
+}
+
+/// Extract non-zero SPIR-V `OpDecorate %var Component <c>` (decoration 31) on Vertex Shader
+/// `Input` variables (storage class 1) keyed by their `Location` (decoration 30). Naga ignores
+/// `Component` on VS inputs, causing scalar/subvector attributes at Component > 0 to read `.x`.
+fn extract_vs_input_components(spv_bytes: &[u8]) -> HashMap<u32, u32> {
+    let mut out = HashMap::new();
+    if spv_bytes.len() < 20 || (spv_bytes.len() & 3) != 0 {
+        return out;
+    }
+    let words: Vec<u32> = spv_bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    if words[0] != 0x07230203 {
+        return out;
+    }
+    let mut is_vertex = false;
+    let mut locs: HashMap<u32, u32> = HashMap::new();
+    let mut comps: HashMap<u32, u32> = HashMap::new();
+    let mut input_vars: Vec<u32> = Vec::new();
+    let mut pc = 5usize;
+    while pc < words.len() {
+        let wc = (words[pc] >> 16) as usize;
+        let op = words[pc] & 0xffff;
+        if wc == 0 || pc + wc > words.len() {
+            break;
+        }
+        if op == 15 && wc >= 3 && words[pc + 1] == 0 {
+            is_vertex = true; // OpEntryPoint Vertex
+        } else if op == 71 && wc >= 4 {
+            let id = words[pc + 1];
+            let dec = words[pc + 2];
+            if dec == 30 {
+                locs.insert(id, words[pc + 3]);
+            } else if dec == 31 && words[pc + 3] > 0 && words[pc + 3] <= 3 {
+                comps.insert(id, words[pc + 3]);
+            }
+        } else if op == 59 && wc >= 4 && words[pc + 3] == 1 {
+            input_vars.push(words[pc + 2]); // OpVariable ... Input
+        }
+        pc += wc;
+    }
+    if !is_vertex || comps.is_empty() {
+        return out;
+    }
+    for id in input_vars {
+        if let (Some(&loc), Some(&comp)) = (locs.get(&id), comps.get(&id)) {
+            out.insert(loc, comp);
+        }
+    }
+    out
+}
+
+fn apply_vs_input_components(wgsl: &str, comps: &HashMap<u32, u32>) -> String {
+    if comps.is_empty() {
+        return wgsl.to_string();
+    }
+    let Some(v_idx) = wgsl.find("@vertex") else { return wgsl.to_string(); };
+    let Some(fn_rel) = wgsl[v_idx..].find("fn ") else { return wgsl.to_string(); };
+    let fn_start = v_idx + fn_rel;
+    let Some(op_rel) = wgsl[fn_start..].find('(') else { return wgsl.to_string(); };
+    let open_idx = fn_start + op_rel;
+    let bytes = wgsl.as_bytes();
+    let mut depth = 0i32;
+    let mut close_idx = None;
+    for i in open_idx..bytes.len() {
+        if bytes[i] == b'(' { depth += 1; }
+        else if bytes[i] == b')' {
+            depth -= 1;
+            if depth == 0 { close_idx = Some(i); break; }
+        }
+    }
+    let Some(close_idx) = close_idx else { return wgsl.to_string(); };
+    let Some(br_rel) = wgsl[close_idx + 1..].find('{') else { return wgsl.to_string(); };
+    let brace_idx = close_idx + 1 + br_rel;
+    let params_str = &wgsl[open_idx + 1..close_idx];
+    let parts = split_wgsl_args(params_str);
+    let mut new_params: Vec<String> = Vec::with_capacity(parts.len());
+    let mut injected: Vec<String> = Vec::new();
+    let mut changed = false;
+    for raw in parts {
+        let p = raw.trim();
+        if let Some(li) = p.find("@location(") {
+            let after_l = &p[li + 10..];
+            if let Some(rp) = after_l.find(')') {
+                if let Ok(loc) = after_l[..rp].trim().parse::<u32>() {
+                    if let Some(&comp) = comps.get(&loc) {
+                        let rest = after_l[rp + 1..].trim();
+                        if let Some(ci) = rest.find(':') {
+                            let pname = rest[..ci].trim();
+                            let ptype = rest[ci + 1..].trim();
+                            let nc: u32 = if ptype.starts_with("vec3<") { 3 } else if ptype.starts_with("vec2<") { 2 } else if ptype.starts_with("vec4<") { 4 } else { 1 };
+                            let scalar = if ptype.contains("u32") { "u32" } else if ptype.contains("i32") { "i32" } else { "f32" };
+                            if comp + nc <= 4 {
+                                let swz = &"xyzw"[comp as usize..(comp + nc) as usize];
+                                new_params.push(format!("@location({}) _vmia_vc_{}: vec4<{}>", loc, pname, scalar));
+                                injected.push(format!("    let {}: {} = _vmia_vc_{}.{};", pname, ptype, pname, swz));
+                                changed = true;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        new_params.push(p.to_string());
+    }
+    if !changed {
+        return wgsl.to_string();
+    }
+    format!(
+        "{}({}){}\n{}\n{}",
+        &wgsl[..open_idx],
+        new_params.join(", "),
+        &wgsl[close_idx + 1..=brace_idx],
+        injected.join("\n"),
+        &wgsl[brace_idx + 1..]
+    )
+}
+
+/// Lower SPIR-V `OpImageGather` (opcode 96, unsupported by Naga's SPV frontend) to
+/// `OpImageSampleImplicitLod` (opcode 87) so Naga parses it cleanly, returning the gathered
+/// component index (0..3) so the post-write WGSL pass upgrades `textureSample` -> `textureGather`.
+fn lower_image_gather(spv_bytes: &[u8]) -> Option<(Vec<u8>, u32)> {
+    if spv_bytes.len() < 20 || (spv_bytes.len() & 3) != 0 {
+        return None;
+    }
+    let words: Vec<u32> = spv_bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    if words[0] != 0x07230203 {
+        return None;
+    }
+    let mut int_consts: HashMap<u32, u32> = HashMap::new();
+    let mut found_gather = false;
+    let mut gather_comp = 0u32;
+    let mut pc = 5usize;
+    while pc < words.len() {
+        let wc = (words[pc] >> 16) as usize;
+        let op = words[pc] & 0xffff;
+        if wc == 0 || pc + wc > words.len() {
+            return None;
+        }
+        if op == 43 && wc >= 4 {
+            // OpConstant %ty %id val
+            int_consts.insert(words[pc + 2], words[pc + 3]);
+        } else if op == 96 && wc >= 6 {
+            found_gather = true;
+            gather_comp = *int_consts.get(&words[pc + 5]).unwrap_or(&0) & 3;
+        }
+        pc += wc;
+    }
+    if !found_gather {
+        return None;
+    }
+    let mut out: Vec<u32> = Vec::with_capacity(words.len());
+    out.extend_from_slice(&words[0..5]);
+    pc = 5;
+    while pc < words.len() {
+        let wc = (words[pc] >> 16) as usize;
+        let op = words[pc] & 0xffff;
+        if op == 96 && wc >= 6 {
+            // OpImageGather: [res_ty, res_id, sampled_img, coord, comp, ...operands]
+            // -> OpImageSampleImplicitLod (87): [res_ty, res_id, sampled_img, coord, ...operands]
+            let new_wc = (wc - 1) as u32;
+            out.push((new_wc << 16) | 87u32);
+            out.push(words[pc + 1]);
+            out.push(words[pc + 2]);
+            out.push(words[pc + 3]);
+            out.push(words[pc + 4]);
+            if wc > 6 {
+                out.extend_from_slice(&words[pc + 6..pc + wc]);
+            }
+        } else {
+            out.extend_from_slice(&words[pc..pc + wc]);
+        }
+        pc += wc;
+    }
+    let mut bytes = Vec::with_capacity(out.len() * 4);
+    for w in out {
+        bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    Some((bytes, gather_comp))
+}
+
+/// Lower SPIR-V `OpImageFetch` (opcode 95) with `ConstOffset` (0x08) or `Offset` (0x10)
+/// image operands (which Naga's SPV-in `parse_image_load` silently ignores) by adding the
+/// offset to the integer coordinate via `OpIAdd` (opcode 128) and stripping the operand.
+fn lower_image_fetch_offset(spv_bytes: &[u8]) -> Option<Vec<u8>> {
+    if spv_bytes.len() < 20 || (spv_bytes.len() & 3) != 0 {
+        return None;
+    }
+    let words: Vec<u32> = spv_bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    if words[0] != 0x07230203 {
+        return None;
+    }
+    // Track result_id -> type_id for coordinate expressions.
+    let mut id_ty: HashMap<u32, u32> = HashMap::new();
+    let mut has_fetch_offset = false;
+    let mut pc = 5usize;
+    while pc < words.len() {
+        let op = words[pc] & 0xffff;
+        let len = (words[pc] >> 16) as usize;
+        if len == 0 || pc + len > words.len() { return None; }
+        if op == 95 && len >= 7 && (words[pc + 5] & 0x18) != 0 {
+            has_fetch_offset = true;
+        }
+        // Record result_id -> type_id for instructions with [res_ty, res_id, ...]
+        if len >= 3 && matches!(op, 43 | 44 | 46 | 61 | 80 | 81 | 82 | 124 | 128 | 130 | 245) {
+            id_ty.insert(words[pc + 2], words[pc + 1]);
+        }
+        pc += len;
+    }
+    if !has_fetch_offset {
+        return None;
+    }
+    let mut next_id = words[3];
+    let mut out: Vec<u32> = Vec::with_capacity(words.len() + 16);
+    out.extend_from_slice(&words[..5]);
+    pc = 5;
+    while pc < words.len() {
+        let op = words[pc] & 0xffff;
+        let len = (words[pc] >> 16) as usize;
+        let inst = &words[pc..pc + len];
+        if op == 95 && len >= 7 && (inst[5] & 0x18) != 0 {
+            let mask = inst[5];
+            let coord = inst[4];
+            // Parse image operands in bit order: Bias(1), Lod(2), Grad(4, 2 words), ConstOffset(8), Offset(16), ...
+            let mut op_idx = 6usize;
+            let mut off_id = 0u32;
+            let mut new_ops: Vec<u32> = Vec::new();
+            let mut new_mask = 0u32;
+            let mut bit = 1u32;
+            while bit <= mask && op_idx < len {
+                if (mask & bit) != 0 {
+                    let nwords = if bit == 0x04 { 2 } else { 1 };
+                    if op_idx + nwords > len { break; }
+                    if bit == 0x08 || bit == 0x10 {
+                        off_id = inst[op_idx];
+                    } else {
+                        new_mask |= bit;
+                        for k in 0..nwords { new_ops.push(inst[op_idx + k]); }
+                    }
+                    op_idx += nwords;
+                }
+                bit <<= 1;
+            }
+            if off_id != 0 {
+                if let Some(&cty) = id_ty.get(&coord).or_else(|| id_ty.get(&off_id)) {
+                    let sum_id = next_id;
+                    next_id += 1;
+                    // OpIAdd [res_ty, res_id, coord, off_id]
+                    out.extend_from_slice(&[(5 << 16) | 128, cty, sum_id, coord, off_id]);
+                    let mut new_inst = vec![0u32, inst[1], inst[2], inst[3], sum_id];
+                    if new_mask != 0 {
+                        new_inst.push(new_mask);
+                        new_inst.extend_from_slice(&new_ops);
+                    }
+                    new_inst[0] = ((new_inst.len() as u32) << 16) | 95;
+                    out.extend_from_slice(&new_inst);
+                    pc += len;
+                    continue;
+                }
+            }
+        }
+        out.extend_from_slice(inst);
+        pc += len;
+    }
+    out[3] = next_id;
+    let mut bytes = Vec::with_capacity(out.len() * 4);
+    for w in out {
+        bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    Some(bytes)
+}
+
+/// Work around Naga 24 SPV-in panic in `extract_image_coordinates` where an arrayed 2D storage
+/// image (`image2DArray`) indexed with `ivec3` / `uvec3` expects `vec2<i32>` / `vec2<u32>` to
+/// already exist in `module.types` (otherwise `.expect(...)` aborts WASM with `unreachable`).
+fn ensure_array_image_coord_types(spv_bytes: &[u8]) -> Option<Vec<u8>> {
+    if spv_bytes.len() < 20 || (spv_bytes.len() & 3) != 0 {
+        return None;
+    }
+    let words: Vec<u32> = spv_bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    if words[0] != 0x07230203 {
+        return None;
+    }
+    let mut has_2d_array = false;
+    let mut i32_id = 0u32;
+    let mut u32_id = 0u32;
+    let mut has_ivec2 = false;
+    let mut has_uvec2 = false;
+    let mut last_type_end = 5usize;
+    let mut pc = 5usize;
+    while pc < words.len() {
+        let op = words[pc] & 0xffff;
+        let len = (words[pc] >> 16) as usize;
+        if len == 0 || pc + len > words.len() { return None; }
+        match op {
+            21 if len >= 4 && words[pc + 2] == 32 => {
+                if words[pc + 3] == 1 { i32_id = words[pc + 1]; }
+                else if words[pc + 3] == 0 { u32_id = words[pc + 1]; }
+                last_type_end = pc + len;
+            }
+            23 if len >= 4 && words[pc + 3] == 2 => {
+                if words[pc + 2] == i32_id && i32_id != 0 { has_ivec2 = true; }
+                if words[pc + 2] == u32_id && u32_id != 0 { has_uvec2 = true; }
+                last_type_end = pc + len;
+            }
+            25 if len >= 8 => {
+                // OpTypeImage [res, sampled_ty, dim, depth, arrayed, ms, sampled, fmt]
+                if words[pc + 3] == 1 && words[pc + 5] == 1 { has_2d_array = true; }
+                last_type_end = pc + len;
+            }
+            19..=39 => { last_type_end = pc + len; }
+            _ => {}
+        }
+        pc += len;
+    }
+    if !has_2d_array {
+        return None;
+    }
+    let need_i = i32_id != 0 && !has_ivec2;
+    let need_u = u32_id != 0 && !has_uvec2;
+    if !need_i && !need_u {
+        return None;
+    }
+    let mut next_id = words[3];
+    let mut out: Vec<u32> = Vec::with_capacity(words.len() + 8);
+    out.extend_from_slice(&words[..last_type_end]);
+    if need_i {
+        let id = next_id; next_id += 1;
+        out.extend_from_slice(&[(4 << 16) | 23, id, i32_id, 2]); // OpTypeVector %i32 2
+    }
+    if need_u {
+        let id = next_id; next_id += 1;
+        out.extend_from_slice(&[(4 << 16) | 23, id, u32_id, 2]); // OpTypeVector %u32 2
+    }
+    out.extend_from_slice(&words[last_type_end..]);
+    out[3] = next_id;
+    let mut bytes = Vec::with_capacity(out.len() * 4);
+    for w in out {
+        bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    Some(bytes)
+}
+
 pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
+    let vs_input_comps = extract_vs_input_components(spv_bytes);
     let step1 = split_combined_image_samplers(spv_bytes);
     let after1 = step1.as_deref().unwrap_or(spv_bytes);
     let step2 = lower_texel_buffers(after1);
-    let parse_bytes = step2.as_deref().unwrap_or(after1);
+    let after2 = step2.as_deref().unwrap_or(after1);
+    let step3 = lower_image_query_lod(after2);
+    let after3 = step3.as_deref().unwrap_or(after2);
+    let step4 = lower_image_gather(after3);
+    let gather_comp = step4.as_ref().map(|(_, c)| *c);
+    let after4 = step4.as_ref().map(|(b, _)| b.as_slice()).unwrap_or(after3);
+    let step5 = lower_image_fetch_offset(after4);
+    let after5 = step5.as_deref().unwrap_or(after4);
+    let step6 = ensure_array_image_coord_types(after5);
+    let parse_bytes = step6.as_deref().unwrap_or(after5);
     let opts = naga::front::spv::Options {
         adjust_coordinate_space: false,
         strict_capabilities: false,
@@ -1260,87 +1700,407 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
             };
         }
     };
-    // Mesa Zink emits 1-element binding arrays (array<UboStruct, 1>) for Vulkan uniform blocks;
-    // WebGPU/WGSL forbids arrays of uniform structs, so unwrap 1-element UBO/SSBO arrays in IR.
-    let mut unwrapped_gvs = Vec::new();
-    for (gv_h, gv) in module.global_variables.iter_mut() {
-        if matches!(gv.space, AddressSpace::Uniform | AddressSpace::Storage { .. }) {
-            // Unwrap 1-element array or dynamic binding array on uniform/storage globals
-            let inner_base = match module.types[gv.ty].inner {
-                TypeInner::BindingArray { base, .. } => Some(base),
-                TypeInner::Array { base, .. } => Some(base),
+    // Mesa Zink emits binding arrays (array<UboStruct, N>, array<SsboStruct, N>, binding_array<texture, N>)
+    // for Vulkan descriptor arrays. WebGPU/WGSL forbids arrays of uniform/storage structs containing
+    // runtime-sized arrays (and binding_array of handles), so flatten each N-element descriptor array
+    // at (group=G, binding=B) into N scalar globals at bindings B, B+1, ..., B+N-1.
+    let mut array_gvs: Vec<(naga::Handle<naga::GlobalVariable>, naga::Handle<naga::Type>, u32)> = Vec::new();
+    for (gv_h, gv) in module.global_variables.iter() {
+        if matches!(gv.space, AddressSpace::Uniform | AddressSpace::Storage { .. } | AddressSpace::Handle) {
+            let arr_info = match module.types[gv.ty].inner {
+                TypeInner::BindingArray { base, size } => Some((base, size)),
+                TypeInner::Array { base, size, .. } => Some((base, size)),
                 _ => None,
             };
-            if let Some(base_ty) = inner_base {
-                gv.ty = base_ty;
-                unwrapped_gvs.push(gv_h);
+            if let Some((base_ty, size)) = arr_info {
+                let count = match size {
+                    naga::ArraySize::Constant(n) => n.get().min(32),
+                    naga::ArraySize::Dynamic | naga::ArraySize::Pending(_) => {
+                        let mut max_idx = 0u32;
+                        let scan_fn = |f: &naga::Function, max_i: &mut u32| {
+                            for (_, expr) in f.expressions.iter() {
+                                if let naga::Expression::AccessIndex { base, index } = *expr {
+                                    if let naga::Expression::GlobalVariable(g) = f.expressions[base] {
+                                        if g == gv_h && index < 32 && index > *max_i {
+                                            *max_i = index;
+                                        }
+                                    }
+                                }
+                            }
+                        };
+                        for (_, f) in module.functions.iter() {
+                            scan_fn(f, &mut max_idx);
+                        }
+                        for ep in module.entry_points.iter() {
+                            scan_fn(&ep.function, &mut max_idx);
+                        }
+                        (max_idx + 1).min(32)
+                    }
+                };
+                array_gvs.push((gv_h, base_ty, count.max(1)));
             }
-            // WebGPU var<uniform> requires array stride to be a multiple of 16 bytes, whereas Mesa Zink
-            // packs UBOs as array<u32, N> with stride=4. Promote non-16B-aligned UBOs to var<storage, read>
-            // (WebGPUVk creates all VkBuffers with GPUBufferUsage.STORAGE | UNIFORM).
-            if gv.space == AddressSpace::Uniform {
-                let mut needs_storage = false;
-                if let TypeInner::Struct { ref members, .. } = module.types[gv.ty].inner {
-                    for m in members {
-                        if let TypeInner::Array { stride, .. } = module.types[m.ty].inner {
-                            if stride % 16 != 0 {
-                                needs_storage = true;
-                                break;
+        }
+    }
+    if !array_gvs.is_empty() {
+        let mut dead_arr_types: Vec<naga::Handle<naga::Type>> = Vec::new();
+        let mut split_map: Vec<(naga::Handle<naga::GlobalVariable>, Vec<naga::Handle<naga::GlobalVariable>>)> = Vec::new();
+        for (gv_h, base_ty, count) in array_gvs {
+            let (orig_ty, orig_name, orig_space, orig_binding) = {
+                let gv = &mut module.global_variables[gv_h];
+                let old_ty = gv.ty;
+                gv.ty = base_ty;
+                (old_ty, gv.name.clone(), gv.space, gv.binding.clone())
+            };
+            if !dead_arr_types.contains(&orig_ty) {
+                dead_arr_types.push(orig_ty);
+            }
+            let mut elems = vec![gv_h];
+            for k in 1..count {
+                let new_binding = orig_binding.as_ref().map(|rb| naga::ResourceBinding {
+                    group: rb.group,
+                    binding: rb.binding + k,
+                });
+                let new_name = orig_name.as_ref().map(|n| format!("{}_{}", n, k));
+                let new_gv = naga::GlobalVariable {
+                    name: new_name,
+                    space: orig_space,
+                    binding: new_binding,
+                    ty: base_ty,
+                    init: None,
+                };
+                let new_h = module.global_variables.append(new_gv, naga::Span::UNDEFINED);
+                elems.push(new_h);
+            }
+            split_map.push((gv_h, elems));
+        }
+        // Naga validates every type in module.types even if unreferenced; neutralize the
+        // now-unused array-of-runtime-sized-struct / binding_array types (including any
+        // orphaned TypeInner::Array left behind when spv-in also created a BindingArray).
+        for (th, ty) in module.types.iter() {
+            if let TypeInner::Array { base, .. } = ty.inner {
+                let base_is_dynamic = match module.types[base].inner {
+                    TypeInner::Array { size: naga::ArraySize::Dynamic, .. } => true,
+                    TypeInner::Struct { ref members, .. } => members.last().map_or(false, |m| {
+                        matches!(module.types[m.ty].inner, TypeInner::Array { size: naga::ArraySize::Dynamic, .. })
+                    }),
+                    _ => false,
+                };
+                if base_is_dynamic && !dead_arr_types.contains(&th) {
+                    dead_arr_types.push(th);
+                }
+            }
+        }
+        for arr_ty in dead_arr_types {
+            let still_used = module.global_variables.iter().any(|(_, g)| g.ty == arr_ty);
+            if !still_used {
+                module.types.replace(
+                    arr_ty,
+                    naga::Type {
+                        name: Some(format!("_vmia_dead_arr_{}", arr_ty.index())),
+                        inner: TypeInner::Scalar(naga::Scalar::U32),
+                    },
+                );
+            }
+        }
+
+        fn strip_emits_from_block(block: &mut naga::Block, replaced: &[naga::Handle<naga::Expression>]) {
+            let old = std::mem::take(block);
+            for (stmt, span) in old.span_into_iter() {
+                match stmt {
+                    naga::Statement::Emit(range) => {
+                        let mut cur_start: Option<naga::Handle<naga::Expression>> = None;
+                        let mut cur_end: Option<naga::Handle<naga::Expression>> = None;
+                        for h in range {
+                            if replaced.contains(&h) {
+                                if let (Some(s), Some(e)) = (cur_start.take(), cur_end.take()) {
+                                    block.push(naga::Statement::Emit(naga::Range::new_from_bounds(s, e)), span);
+                                }
+                            } else {
+                                if cur_start.is_none() {
+                                    cur_start = Some(h);
+                                }
+                                cur_end = Some(h);
                             }
                         }
+                        if let (Some(s), Some(e)) = (cur_start, cur_end) {
+                            block.push(naga::Statement::Emit(naga::Range::new_from_bounds(s, e)), span);
+                        }
+                    }
+                    naga::Statement::Block(mut b) => {
+                        strip_emits_from_block(&mut b, replaced);
+                        block.push(naga::Statement::Block(b), span);
+                    }
+                    naga::Statement::If { condition, mut accept, mut reject } => {
+                        strip_emits_from_block(&mut accept, replaced);
+                        strip_emits_from_block(&mut reject, replaced);
+                        block.push(naga::Statement::If { condition, accept, reject }, span);
+                    }
+                    naga::Statement::Switch { selector, mut cases } => {
+                        for c in &mut cases {
+                            strip_emits_from_block(&mut c.body, replaced);
+                        }
+                        block.push(naga::Statement::Switch { selector, cases }, span);
+                    }
+                    naga::Statement::Loop { mut body, mut continuing, break_if } => {
+                        strip_emits_from_block(&mut body, replaced);
+                        strip_emits_from_block(&mut continuing, replaced);
+                        block.push(naga::Statement::Loop { body, continuing, break_if }, span);
+                    }
+                    other => block.push(other, span),
+                }
+            }
+        }
+
+        let rewrite_fn = |func: &mut naga::Function,
+                          constants: &naga::Arena<naga::Constant>,
+                          global_exprs: &naga::Arena<naga::Expression>| {
+            let mut replacements: Vec<(naga::Handle<naga::Expression>, naga::Handle<naga::GlobalVariable>)> = Vec::new();
+            for (eh, expr) in func.expressions.iter() {
+                let (be, elem_idx) = match *expr {
+                    naga::Expression::AccessIndex { base, index } => (base, index as usize),
+                    naga::Expression::Access { base, index } => {
+                        let k = match func.expressions[index] {
+                            naga::Expression::Literal(naga::Literal::U32(v)) => v as usize,
+                            naga::Expression::Literal(naga::Literal::I32(v)) if v >= 0 => v as usize,
+                            naga::Expression::Constant(ch) => match global_exprs[constants[ch].init] {
+                                naga::Expression::Literal(naga::Literal::U32(v)) => v as usize,
+                                naga::Expression::Literal(naga::Literal::I32(v)) if v >= 0 => v as usize,
+                                _ => 0,
+                            },
+                            _ => 0,
+                        };
+                        (base, k)
+                    }
+                    _ => continue,
+                };
+                if let naga::Expression::GlobalVariable(gvh) = func.expressions[be] {
+                    if let Some((_, elems)) = split_map.iter().find(|(g, _)| *g == gvh) {
+                        let target_gv = elems[elem_idx.min(elems.len() - 1)];
+                        replacements.push((eh, target_gv));
                     }
                 }
-                if needs_storage {
-                    gv.space = AddressSpace::Storage { access: naga::StorageAccess::LOAD };
+            }
+            if replacements.is_empty() {
+                return;
+            }
+            let replaced_handles: Vec<naga::Handle<naga::Expression>> = replacements.iter().map(|&(eh, _)| eh).collect();
+            for (eh, target_gv) in replacements {
+                func.expressions[eh] = naga::Expression::GlobalVariable(target_gv);
+            }
+            strip_emits_from_block(&mut func.body, &replaced_handles);
+        };
+        for (_, func) in module.functions.iter_mut() {
+            rewrite_fn(func, &module.constants, &module.global_expressions);
+        }
+        for ep in module.entry_points.iter_mut() {
+            rewrite_fn(&mut ep.function, &module.constants, &module.global_expressions);
+        }
+    }
+    // Fix Naga 24 SPV-in bug where BuiltIn::SampleMask declared as `array<u32/i32, 1>` or `i32`
+    // (Mesa Zink's `FRAG_RESULT_SAMPLE_MASK`) receives a scalar `Literal::U32(u32::MAX)` initializer,
+    // failing validation with InitializerType. Clear mismatched initializers and lower SampleMask
+    // output struct members (array or i32) to scalar `u32` (required by WGSL `@builtin(sample_mask)`).
+    let u32_ty_sm = module.types.insert(
+        naga::Type { name: None, inner: TypeInner::Scalar(naga::Scalar::U32) },
+        naga::Span::UNDEFINED,
+    );
+    for (_, gv) in module.global_variables.iter_mut() {
+        if let Some(init_h) = gv.init {
+            if matches!(module.global_expressions[init_h], naga::Expression::Literal(naga::Literal::U32(_)))
+                && !matches!(module.types[gv.ty].inner, TypeInner::Scalar(s) if s.kind == naga::ScalarKind::Uint)
+            {
+                gv.init = None;
+            }
+        }
+    }
+    let mut sm_patches: Vec<(Handle<naga::Type>, usize, bool, bool)> = Vec::new();
+    for (th, ty) in module.types.iter() {
+        if let TypeInner::Struct { ref members, .. } = ty.inner {
+            for (mi, m) in members.iter().enumerate() {
+                if matches!(m.binding, Some(naga::Binding::BuiltIn(naga::BuiltIn::SampleMask))) {
+                    match module.types[m.ty].inner {
+                        TypeInner::Array { base, .. } => {
+                            let is_sint = matches!(module.types[base].inner, TypeInner::Scalar(s) if s.kind == naga::ScalarKind::Sint);
+                            sm_patches.push((th, mi, true, is_sint));
+                        }
+                        TypeInner::Scalar(s) if s.kind == naga::ScalarKind::Sint => {
+                            sm_patches.push((th, mi, false, true));
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
     }
-    if !unwrapped_gvs.is_empty() {
-        let unwrap_fn = |func: &mut naga::Function| {
-            let mut remap = Vec::new();
-            for (eh, expr) in func.expressions.iter() {
-                let base_expr = match *expr {
-                    naga::Expression::AccessIndex { base, index: 0 } => Some(base),
-                    naga::Expression::Access { base, .. } => Some(base),
-                    _ => None,
-                };
-                if let Some(be) = base_expr {
-                    if let naga::Expression::GlobalVariable(gvh) = func.expressions[be] {
-                        if unwrapped_gvs.contains(&gvh) {
-                            remap.push((eh, be));
+    for (th, mi, is_arr, is_sint) in sm_patches {
+        if let TypeInner::Struct { ref members, span } = module.types[th].inner {
+            let mut new_members = members.clone();
+            new_members[mi].ty = u32_ty_sm;
+            module.types.replace(th, naga::Type {
+                name: module.types[th].name.clone(),
+                inner: TypeInner::Struct { members: new_members, span },
+            });
+            for ep in module.entry_points.iter_mut() {
+                let mut to_fix: Vec<(Handle<naga::Expression>, Handle<naga::Expression>)> = Vec::new();
+                for (eh, expr) in ep.function.expressions.iter() {
+                    if let naga::Expression::Compose { ty: cty, ref components } = *expr {
+                        if cty == th && mi < components.len() {
+                            to_fix.push((eh, components[mi]));
+                        }
+                    }
+                }
+                for (eh, val_h) in to_fix {
+                    let mut new_comps = match ep.function.expressions[eh] {
+                        naga::Expression::Compose { ref components, .. } => components.clone(),
+                        _ => continue,
+                    };
+                    let mut emit_start: Option<Handle<naga::Expression>> = None;
+                    let elem_h = if is_arr {
+                        ep.function.expressions[eh] = naga::Expression::AccessIndex { base: val_h, index: 0 };
+                        if is_sint {
+                            let cast_h = ep.function.expressions.append(
+                                naga::Expression::As { expr: eh, kind: naga::ScalarKind::Uint, convert: None },
+                                naga::Span::UNDEFINED,
+                            );
+                            emit_start = Some(cast_h);
+                            cast_h
+                        } else {
+                            eh
+                        }
+                    } else {
+                        ep.function.expressions[eh] = naga::Expression::As {
+                            expr: val_h,
+                            kind: naga::ScalarKind::Uint,
+                            convert: None,
+                        };
+                        eh
+                    };
+                    new_comps[mi] = elem_h;
+                    let new_eh = ep.function.expressions.append(
+                        naga::Expression::Compose { ty: th, components: new_comps },
+                        naga::Span::UNDEFINED,
+                    );
+                    let range_lo = emit_start.unwrap_or(new_eh);
+                    let mut new_body = naga::Block::new();
+                    for (stmt, span) in std::mem::take(&mut ep.function.body).span_into_iter() {
+                        if let naga::Statement::Return { value: Some(rv) } = stmt {
+                            if rv == eh {
+                                new_body.push(
+                                    naga::Statement::Emit(naga::Range::new_from_bounds(range_lo, new_eh)),
+                                    span,
+                                );
+                                new_body.push(naga::Statement::Return { value: Some(new_eh) }, span);
+                                continue;
+                            }
+                        }
+                        new_body.push(stmt, span);
+                    }
+                    ep.function.body = new_body;
+                }
+            }
+        }
+    }
+    // WebGPU var<uniform> requires array stride to be a multiple of 16 bytes, whereas Mesa Zink
+    // packs UBOs as array<u32, N> with stride=4. Promote non-16B-aligned UBOs to var<storage, read>
+    // (WebGPUVk creates all VkBuffers with GPUBufferUsage.STORAGE | UNIFORM).
+    for (_, gv) in module.global_variables.iter_mut() {
+        if gv.space == AddressSpace::Uniform {
+            let mut needs_storage = false;
+            if let TypeInner::Struct { ref members, .. } = module.types[gv.ty].inner {
+                for m in members {
+                    if let TypeInner::Array { stride, .. } = module.types[m.ty].inner {
+                        if stride % 16 != 0 {
+                            needs_storage = true;
+                            break;
                         }
                     }
                 }
             }
-            if remap.is_empty() {
-                return;
+            if needs_storage {
+                gv.space = AddressSpace::Storage { access: naga::StorageAccess::LOAD };
             }
-            let map_h = |h: &mut naga::Handle<naga::Expression>| {
-                for &(old, new) in &remap {
-                    if *h == old {
-                        *h = new;
-                        break;
+        }
+    }
+    // Lower BuiltIn::ClipDistance (array<f32, N>) on VS output structs to @location(12) f32
+    // (extracting clip[0]) so WGSL emits valid inter-stage output and webgpu_vk.mjs can discard.
+    let mut has_clip_distance = false;
+    let f32_ty = module.types.insert(
+        naga::Type { name: None, inner: TypeInner::Scalar(naga::Scalar::F32) },
+        naga::Span::UNDEFINED,
+    );
+    let mut clip_struct_patches: Vec<(Handle<naga::Type>, usize)> = Vec::new();
+    for (th, ty) in module.types.iter() {
+        if let TypeInner::Struct { ref members, .. } = ty.inner {
+            for (mi, m) in members.iter().enumerate() {
+                if matches!(m.binding, Some(naga::Binding::BuiltIn(naga::BuiltIn::ClipDistance))) {
+                    clip_struct_patches.push((th, mi));
+                }
+            }
+        }
+    }
+    if !clip_struct_patches.is_empty() {
+        has_clip_distance = true;
+        for &(th, mi) in &clip_struct_patches {
+            if let TypeInner::Struct { ref members, span } = module.types[th].inner {
+                let mut new_members = members.clone();
+                let is_arr = matches!(module.types[new_members[mi].ty].inner, TypeInner::Array { .. });
+                new_members[mi].ty = f32_ty;
+                new_members[mi].binding = Some(naga::Binding::Location {
+                    location: 12,
+                    interpolation: Some(naga::Interpolation::Perspective),
+                    sampling: None,
+                    second_blend_source: false,
+                });
+                let new_ty = naga::Type {
+                    name: module.types[th].name.clone(),
+                    inner: TypeInner::Struct { members: new_members, span },
+                };
+                module.types.replace(th, new_ty);
+                if is_arr {
+                    for ep in module.entry_points.iter_mut() {
+                        let mut to_fix: Vec<(Handle<naga::Expression>, Handle<naga::Expression>)> = Vec::new();
+                        for (eh, expr) in ep.function.expressions.iter() {
+                            if let naga::Expression::Compose { ty: cty, ref components } = *expr {
+                                if cty == th && mi < components.len() {
+                                    to_fix.push((eh, components[mi]));
+                                }
+                            }
+                        }
+                        for (eh, arr_h) in to_fix {
+                            let mut new_comps = match ep.function.expressions[eh] {
+                                naga::Expression::Compose { ref components, .. } => components.clone(),
+                                _ => continue,
+                            };
+                            // Overwrite the old Compose in-place with AccessIndex(arr_h, 0) so
+                            // any existing Statement::Emit covering `eh` stays valid & topological.
+                            ep.function.expressions[eh] = naga::Expression::AccessIndex {
+                                base: arr_h,
+                                index: 0,
+                            };
+                            new_comps[mi] = eh;
+                            let new_eh = ep.function.expressions.append(
+                                naga::Expression::Compose { ty: th, components: new_comps },
+                                naga::Span::UNDEFINED,
+                            );
+                            let mut new_body = naga::Block::new();
+                            for (stmt, span) in std::mem::take(&mut ep.function.body).span_into_iter() {
+                                if let naga::Statement::Return { value: Some(rv) } = stmt {
+                                    if rv == eh {
+                                        new_body.push(
+                                            naga::Statement::Emit(naga::Range::new_from_bounds(new_eh, new_eh)),
+                                            span,
+                                        );
+                                        new_body.push(naga::Statement::Return { value: Some(new_eh) }, span);
+                                        continue;
+                                    }
+                                }
+                                new_body.push(stmt, span);
+                            }
+                            ep.function.body = new_body;
+                        }
                     }
                 }
-            };
-            for (_, expr) in func.expressions.iter_mut() {
-                match expr {
-                    naga::Expression::Access { base, .. } => map_h(base),
-                    naga::Expression::AccessIndex { base, .. } => map_h(base),
-                    naga::Expression::Load { pointer } => map_h(pointer),
-                    _ => {}
-                }
             }
-            for &(old, new) in &remap {
-                func.expressions[old] = naga::Expression::AccessIndex { base: new, index: 0 };
-            }
-        };
-        for (_, func) in module.functions.iter_mut() {
-            unwrap_fn(func);
-        }
-        for ep in module.entry_points.iter_mut() {
-            unwrap_fn(&mut ep.function);
         }
     }
     // WebGPU WGSL has no @builtin(point_size); redirect any BuiltIn::PointSize output member to an unused @location(14).
@@ -1364,8 +2124,7 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
             let needs_patch = has_dup_loc || members.iter().any(|m| {
                 matches!(
                     m.binding,
-                    Some(naga::Binding::BuiltIn(naga::BuiltIn::PointSize))
-                        | Some(naga::Binding::Location { interpolation: Some(naga::Interpolation::Linear), .. })
+                    Some(naga::Binding::BuiltIn(naga::BuiltIn::PointSize | naga::BuiltIn::PointCoord))
                 )
             });
             if needs_patch {
@@ -1387,10 +2146,14 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                             sampling: None,
                             second_blend_source: false,
                         });
-                    } else if let Some(naga::Binding::Location { ref mut location, ref mut interpolation, .. }) = m.binding {
-                        if *interpolation == Some(naga::Interpolation::Linear) {
-                            *interpolation = Some(naga::Interpolation::Perspective);
-                        }
+                    } else if matches!(m.binding, Some(naga::Binding::BuiltIn(naga::BuiltIn::PointCoord))) {
+                        m.binding = Some(naga::Binding::Location {
+                            location: 15,
+                            interpolation: Some(naga::Interpolation::Perspective),
+                            sampling: None,
+                            second_blend_source: false,
+                        });
+                    } else if let Some(naga::Binding::Location { ref mut location, .. }) = m.binding {
                         if used_locs.contains(location) {
                             let mut next = 13u32;
                             while next > 0 && (seen_locs.contains(&next) || used_locs.contains(&next)) {
@@ -1420,10 +2183,15 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
         }
         let mut used_arg_locs: Vec<u32> = Vec::new();
         for arg in ep.function.arguments.iter_mut() {
-            if let Some(naga::Binding::Location { ref mut location, ref mut interpolation, .. }) = arg.binding {
-                if *interpolation == Some(naga::Interpolation::Linear) {
-                    *interpolation = Some(naga::Interpolation::Perspective);
-                }
+            if matches!(arg.binding, Some(naga::Binding::BuiltIn(naga::BuiltIn::PointCoord))) {
+                arg.binding = Some(naga::Binding::Location {
+                    location: 15,
+                    interpolation: Some(naga::Interpolation::Perspective),
+                    sampling: None,
+                    second_blend_source: false,
+                });
+            }
+            if let Some(naga::Binding::Location { ref mut location, .. }) = arg.binding {
                 if used_arg_locs.contains(location) {
                     let mut next = 13u32;
                     while next > 0 && (seen_arg_locs.contains(&next) || used_arg_locs.contains(&next)) {
@@ -1435,29 +2203,24 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                 used_arg_locs.push(*location);
             }
         }
-        if let Some(ref mut res) = ep.function.result {
-            if let Some(naga::Binding::Location { ref mut interpolation, .. }) = res.binding {
-                if *interpolation == Some(naga::Interpolation::Linear) {
-                    *interpolation = Some(naga::Interpolation::Perspective);
-                }
-            }
-        }
     }
     // WebGPU WGSL has no @builtin(base_instance) or @builtin(base_vertex); Mesa Zink emits
     // (InstanceIndex - BaseInstance) for GLSL gl_InstanceID and (VertexIndex - BaseVertex) for
-    // gl_VertexID. Lower BaseInstance / BaseVertex entry-point arguments to constant 0.
+    // gl_VertexID. Lower BaseInstance / BaseVertex entry-point arguments to sentinel literals
+    // rewritten post-WGSL into `_vmia_draw_params.x` (firstInstance) / `.y` (baseVertex).
+    let mut has_draw_params = false;
     for ep in module.entry_points.iter_mut() {
         let mut removed: Vec<(u32, naga::Literal)> = Vec::new();
         for (idx, arg) in ep.function.arguments.iter().enumerate() {
-            if matches!(
-                arg.binding,
-                Some(naga::Binding::BuiltIn(naga::BuiltIn::BaseInstance | naga::BuiltIn::BaseVertex))
-            ) {
+            if let Some(naga::Binding::BuiltIn(bi @ (naga::BuiltIn::BaseInstance | naga::BuiltIn::BaseVertex))) = arg.binding {
+                let is_bi = matches!(bi, naga::BuiltIn::BaseInstance);
+                let magic: u32 = if is_bi { 0x564D_4941 } else { 0x564D_4942 };
                 let lit = match module.types[arg.ty].inner {
-                    TypeInner::Scalar(s) if s.kind == naga::ScalarKind::Sint => naga::Literal::I32(0),
-                    _ => naga::Literal::U32(0),
+                    TypeInner::Scalar(s) if s.kind == naga::ScalarKind::Sint => naga::Literal::I32(magic as i32),
+                    _ => naga::Literal::U32(magic),
                 };
                 removed.push((idx as u32, lit));
+                has_draw_params = true;
             }
         }
         if !removed.is_empty() {
@@ -1479,6 +2242,631 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                 cur += 1;
                 keep
             });
+        }
+    }
+    // WebGPU WGSL has no var<push_constant>; lower Vulkan PushConstant globals to a dedicated
+    // buffer at @group(3) @binding(30), which vk_icd.c populates on vkCmdPushConstants.
+    // Use Storage(LOAD) when the type contains arrays with stride not divisible by 16 (e.g.
+    // Mesa Zink's gfx_pushconst u32 array with stride=4), which WGSL Uniform forbids.
+    fn needs_storage_for_uniform(types: &naga::UniqueArena<naga::Type>, th: naga::Handle<naga::Type>) -> bool {
+        match &types[th].inner {
+            TypeInner::Array { base, stride, .. } => {
+                (*stride % 16) != 0 || needs_storage_for_uniform(types, *base)
+            }
+            TypeInner::Struct { members, .. } => {
+                members.iter().any(|m| needs_storage_for_uniform(types, m.ty))
+            }
+            _ => false,
+        }
+    }
+    let mut push_space: Option<AddressSpace> = None;
+    for (_, gv) in module.global_variables.iter_mut() {
+        if gv.space == AddressSpace::PushConstant {
+            let space = if needs_storage_for_uniform(&module.types, gv.ty) {
+                AddressSpace::Storage { access: naga::StorageAccess::LOAD }
+            } else {
+                AddressSpace::Uniform
+            };
+            gv.space = space;
+            gv.binding = Some(naga::ResourceBinding { group: 3, binding: 30 });
+            push_space = Some(space);
+        }
+    }
+    if let Some(target_space) = push_space {
+        let mut ptr_patches = Vec::new();
+        for (th, ty) in module.types.iter() {
+            if let TypeInner::Pointer { base, space: AddressSpace::PushConstant } = ty.inner {
+                ptr_patches.push((th, naga::Type {
+                    name: ty.name.clone(),
+                    inner: TypeInner::Pointer { base, space: target_space },
+                }));
+            }
+        }
+        for (th, new_ty) in ptr_patches {
+            module.types.replace(th, new_ty);
+        }
+    }
+    // WGSL's `&&` and `||` only accept scalar `bool`, whereas SPIR-V OpLogicalAnd / OpLogicalOr
+    // also accept `vecN<bool>` (component-wise). Lower vector LogicalAnd/LogicalOr to And /
+    // InclusiveOr (`&` / `|`), which WGSL supports on `vecN<bool>`.
+    fn expr_is_vector(
+        func: &naga::Function,
+        types: &naga::UniqueArena<naga::Type>,
+        globals: &naga::Arena<naga::GlobalVariable>,
+        h: naga::Handle<naga::Expression>,
+        depth: u32,
+    ) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        match &func.expressions[h] {
+            naga::Expression::Splat { .. }
+            | naga::Expression::Compose { .. }
+            | naga::Expression::Swizzle { .. } => true,
+            naga::Expression::Binary { left, right, .. } => {
+                expr_is_vector(func, types, globals, *left, depth + 1)
+                    || expr_is_vector(func, types, globals, *right, depth + 1)
+            }
+            naga::Expression::Unary { expr, .. } => {
+                expr_is_vector(func, types, globals, *expr, depth + 1)
+            }
+            naga::Expression::Select { accept, reject, .. } => {
+                expr_is_vector(func, types, globals, *accept, depth + 1)
+                    || expr_is_vector(func, types, globals, *reject, depth + 1)
+            }
+            naga::Expression::As { expr, .. } => {
+                expr_is_vector(func, types, globals, *expr, depth + 1)
+            }
+            naga::Expression::LocalVariable(lv) => {
+                matches!(types[func.local_variables[*lv].ty].inner, TypeInner::Vector { .. })
+            }
+            naga::Expression::GlobalVariable(gv) => {
+                matches!(types[globals[*gv].ty].inner, TypeInner::Vector { .. })
+            }
+            naga::Expression::FunctionArgument(idx) => {
+                matches!(types[func.arguments[*idx as usize].ty].inner, TypeInner::Vector { .. })
+            }
+            naga::Expression::Load { pointer } => {
+                expr_is_vector(func, types, globals, *pointer, depth + 1)
+            }
+            _ => false,
+        }
+    }
+    fn lower_vec_logical_ops(
+        func: &mut naga::Function,
+        types: &naga::UniqueArena<naga::Type>,
+        globals: &naga::Arena<naga::GlobalVariable>,
+    ) {
+        let mut patches = Vec::new();
+        for (h, expr) in func.expressions.iter() {
+            if let naga::Expression::Binary { op, left, right } = expr {
+                if matches!(op, naga::BinaryOperator::LogicalAnd | naga::BinaryOperator::LogicalOr)
+                    && (expr_is_vector(func, types, globals, *left, 0)
+                        || expr_is_vector(func, types, globals, *right, 0))
+                {
+                    let new_op = if *op == naga::BinaryOperator::LogicalAnd {
+                        naga::BinaryOperator::And
+                    } else {
+                        naga::BinaryOperator::InclusiveOr
+                    };
+                    patches.push((h, new_op));
+                }
+            }
+        }
+        for (h, new_op) in patches {
+            if let naga::Expression::Binary { op, .. } = &mut func.expressions[h] {
+                *op = new_op;
+            }
+        }
+    }
+    // Sanitize non-finite float literals (NaN/Inf) in global and function expressions:
+    // SPIR-V allows OpConstant NaN (e.g. folded 0.0/0.0), which WGSL/Naga forbids.
+    for (_, expr) in module.global_expressions.iter_mut() {
+        match expr {
+            naga::Expression::Literal(naga::Literal::F32(v)) if !v.is_finite() => *v = 0.0,
+            naga::Expression::Literal(naga::Literal::F64(v)) if !v.is_finite() => *v = 0.0,
+            _ => {}
+        }
+    }
+    fn sanitize_non_finite_exprs(func: &mut naga::Function) {
+        for (_, expr) in func.expressions.iter_mut() {
+            match expr {
+                naga::Expression::Literal(naga::Literal::F32(v)) if !v.is_finite() => *v = 0.0,
+                naga::Expression::Literal(naga::Literal::F64(v)) if !v.is_finite() => *v = 0.0,
+                _ => {}
+            }
+        }
+    }
+    // Topological lowering of:
+    //  1) Expression::ImageSample on Uint/Sint sampled textures -> ImageLoad
+    //  2) Expression::ImageQuery::Size on 2DArray textures -> vec3<u32>(Size, NumLayers)
+    //     (fixes Naga 24's SPV-in TODO where OpImageQuerySizeLod on 2DArray returns vec2 instead of vec3)
+    let vec3_u32_ty = module.types.insert(
+        naga::Type {
+            name: None,
+            inner: TypeInner::Vector { size: naga::VectorSize::Tri, scalar: naga::Scalar::U32 },
+        },
+        naga::Span::UNDEFINED,
+    );
+    fn lower_int_image_samples(
+        func: &mut naga::Function,
+        types: &naga::UniqueArena<naga::Type>,
+        globals: &naga::Arena<naga::GlobalVariable>,
+        vec3_u32_ty: Handle<naga::Type>,
+    ) {
+        let mut targets = Vec::new();
+        let mut arr_size_targets = Vec::new();
+        for (h, expr) in func.expressions.iter() {
+            if let naga::Expression::ImageSample { image, .. } = expr {
+                if let naga::Expression::GlobalVariable(gv) = &func.expressions[*image] {
+                    if let TypeInner::Image {
+                        class: naga::ImageClass::Sampled {
+                            kind: naga::ScalarKind::Uint | naga::ScalarKind::Sint,
+                            multi: false,
+                        },
+                        ..
+                    } = types[globals[*gv].ty].inner
+                    {
+                        targets.push(h);
+                    }
+                }
+            } else if let naga::Expression::ImageQuery { image, query: naga::ImageQuery::Size { .. } } = expr {
+                if let naga::Expression::GlobalVariable(gv) = &func.expressions[*image] {
+                    if let TypeInner::Image { dim: naga::ImageDimension::D2, arrayed: true, .. } =
+                        types[globals[*gv].ty].inner
+                    {
+                        arr_size_targets.push(h);
+                    }
+                }
+            }
+        }
+        if targets.is_empty() && arr_size_targets.is_empty() {
+            return;
+        }
+        let old_exprs = std::mem::take(&mut func.expressions);
+        let mut new_exprs = naga::Arena::<naga::Expression>::new();
+        let mut map: Vec<naga::Handle<naga::Expression>> = Vec::with_capacity(old_exprs.len());
+        let mut extra_emits: Vec<(naga::Handle<naga::Expression>, naga::Range<naga::Expression>)> = Vec::new();
+        let r = |m: &[naga::Handle<naga::Expression>], h: naga::Handle<naga::Expression>| -> naga::Handle<naga::Expression> {
+            m[h.index()]
+        };
+        let ro = |m: &[naga::Handle<naga::Expression>], o: Option<naga::Handle<naga::Expression>>| {
+            o.map(|h| m[h.index()])
+        };
+        for (old_h, old_e_ref) in old_exprs.iter() {
+            let old_e = old_e_ref.clone();
+            if arr_size_targets.contains(&old_h) {
+                if let naga::Expression::ImageQuery { image, query: naga::ImageQuery::Size { level } } = old_e {
+                    let m_img = r(&map, image);
+                    let m_lvl = ro(&map, level);
+                    let sz_h = new_exprs.append(
+                        naga::Expression::ImageQuery { image: m_img, query: naga::ImageQuery::Size { level: m_lvl } },
+                        naga::Span::UNDEFINED,
+                    );
+                    let nl_h = new_exprs.append(
+                        naga::Expression::ImageQuery { image: m_img, query: naga::ImageQuery::NumLayers },
+                        naga::Span::UNDEFINED,
+                    );
+                    let new_h = new_exprs.append(
+                        naga::Expression::Compose { ty: vec3_u32_ty, components: vec![sz_h, nl_h] },
+                        naga::Span::UNDEFINED,
+                    );
+                    extra_emits.push((new_h, naga::Range::new_from_bounds(sz_h, nl_h)));
+                    map.push(new_h);
+                    continue;
+                }
+            }
+            if targets.contains(&old_h) {
+                if let naga::Expression::ImageSample { image, coordinate, array_index, .. } = old_e {
+                    let m_img = r(&map, image);
+                    let m_coord = r(&map, coordinate);
+                    let m_arr = ro(&map, array_index);
+                    let zero_i = new_exprs.append(naga::Expression::Literal(naga::Literal::I32(0)), naga::Span::UNDEFINED);
+                    let qsize = new_exprs.append(
+                        naga::Expression::ImageQuery { image: m_img, query: naga::ImageQuery::Size { level: Some(zero_i) } },
+                        naga::Span::UNDEFINED,
+                    );
+                    let size_f = new_exprs.append(
+                        naga::Expression::As { expr: qsize, kind: naga::ScalarKind::Float, convert: Some(4) },
+                        naga::Span::UNDEFINED,
+                    );
+                    let scaled = new_exprs.append(
+                        naga::Expression::Binary { op: naga::BinaryOperator::Multiply, left: m_coord, right: size_f },
+                        naga::Span::UNDEFINED,
+                    );
+                    let icoord = new_exprs.append(
+                        naga::Expression::As { expr: scaled, kind: naga::ScalarKind::Sint, convert: Some(4) },
+                        naga::Span::UNDEFINED,
+                    );
+                    let new_h = new_exprs.append(
+                        naga::Expression::ImageLoad {
+                            image: m_img,
+                            coordinate: icoord,
+                            array_index: m_arr,
+                            sample: None,
+                            level: Some(zero_i),
+                        },
+                        naga::Span::UNDEFINED,
+                    );
+                    extra_emits.push((new_h, naga::Range::new_from_bounds(qsize, icoord)));
+                    map.push(new_h);
+                    continue;
+                }
+            }
+            let mapped = match old_e {
+                naga::Expression::Literal(l) => naga::Expression::Literal(l),
+                naga::Expression::Constant(c) => naga::Expression::Constant(c),
+                naga::Expression::Override(o) => naga::Expression::Override(o),
+                naga::Expression::ZeroValue(t) => naga::Expression::ZeroValue(t),
+                naga::Expression::Compose { ty, components } => naga::Expression::Compose {
+                    ty,
+                    components: components.into_iter().map(|c| r(&map, c)).collect(),
+                },
+                naga::Expression::Access { base, index } => naga::Expression::Access {
+                    base: r(&map, base),
+                    index: r(&map, index),
+                },
+                naga::Expression::AccessIndex { base, index } => naga::Expression::AccessIndex {
+                    base: r(&map, base),
+                    index,
+                },
+                naga::Expression::Splat { size, value } => naga::Expression::Splat {
+                    size,
+                    value: r(&map, value),
+                },
+                naga::Expression::Swizzle { size, vector, pattern } => naga::Expression::Swizzle {
+                    size,
+                    vector: r(&map, vector),
+                    pattern,
+                },
+                naga::Expression::FunctionArgument(i) => naga::Expression::FunctionArgument(i),
+                naga::Expression::GlobalVariable(g) => naga::Expression::GlobalVariable(g),
+                naga::Expression::LocalVariable(l) => naga::Expression::LocalVariable(l),
+                naga::Expression::Load { pointer } => naga::Expression::Load { pointer: r(&map, pointer) },
+                naga::Expression::ImageSample {
+                    image, sampler, gather, coordinate, array_index, offset, level, depth_ref,
+                } => naga::Expression::ImageSample {
+                    image: r(&map, image),
+                    sampler: r(&map, sampler),
+                    gather,
+                    coordinate: r(&map, coordinate),
+                    array_index: ro(&map, array_index),
+                    offset,
+                    level: match level {
+                        naga::SampleLevel::Auto => naga::SampleLevel::Auto,
+                        naga::SampleLevel::Zero => naga::SampleLevel::Zero,
+                        naga::SampleLevel::Exact(e) => naga::SampleLevel::Exact(r(&map, e)),
+                        naga::SampleLevel::Bias(e) => naga::SampleLevel::Bias(r(&map, e)),
+                        naga::SampleLevel::Gradient { x, y } => naga::SampleLevel::Gradient {
+                            x: r(&map, x),
+                            y: r(&map, y),
+                        },
+                    },
+                    depth_ref: ro(&map, depth_ref),
+                },
+                naga::Expression::ImageLoad { image, coordinate, array_index, sample, level } => {
+                    naga::Expression::ImageLoad {
+                        image: r(&map, image),
+                        coordinate: r(&map, coordinate),
+                        array_index: ro(&map, array_index),
+                        sample: ro(&map, sample),
+                        level: ro(&map, level),
+                    }
+                }
+                naga::Expression::ImageQuery { image, query } => naga::Expression::ImageQuery {
+                    image: r(&map, image),
+                    query: match query {
+                        naga::ImageQuery::Size { level } => naga::ImageQuery::Size { level: ro(&map, level) },
+                        other => other,
+                    },
+                },
+                naga::Expression::Unary { op, expr } => naga::Expression::Unary { op, expr: r(&map, expr) },
+                naga::Expression::Binary { op, left, right } => naga::Expression::Binary {
+                    op,
+                    left: r(&map, left),
+                    right: r(&map, right),
+                },
+                naga::Expression::Select { condition, accept, reject } => naga::Expression::Select {
+                    condition: r(&map, condition),
+                    accept: r(&map, accept),
+                    reject: r(&map, reject),
+                },
+                naga::Expression::Derivative { axis, ctrl, expr } => naga::Expression::Derivative {
+                    axis,
+                    ctrl,
+                    expr: r(&map, expr),
+                },
+                naga::Expression::Relational { fun, argument } => naga::Expression::Relational {
+                    fun,
+                    argument: r(&map, argument),
+                },
+                naga::Expression::Math { fun, arg, arg1, arg2, arg3 } => naga::Expression::Math {
+                    fun,
+                    arg: r(&map, arg),
+                    arg1: ro(&map, arg1),
+                    arg2: ro(&map, arg2),
+                    arg3: ro(&map, arg3),
+                },
+                naga::Expression::As { expr, kind, convert } => naga::Expression::As {
+                    expr: r(&map, expr),
+                    kind,
+                    convert,
+                },
+                naga::Expression::CallResult(f) => naga::Expression::CallResult(f),
+                naga::Expression::AtomicResult { ty, comparison } => naga::Expression::AtomicResult { ty, comparison },
+                naga::Expression::WorkGroupUniformLoadResult { ty } => naga::Expression::WorkGroupUniformLoadResult { ty },
+                naga::Expression::ArrayLength(e) => naga::Expression::ArrayLength(r(&map, e)),
+                naga::Expression::RayQueryProceedResult => naga::Expression::RayQueryProceedResult,
+                naga::Expression::RayQueryGetIntersection { query, committed } => {
+                    naga::Expression::RayQueryGetIntersection { query: r(&map, query), committed }
+                }
+                naga::Expression::SubgroupBallotResult => naga::Expression::SubgroupBallotResult,
+                naga::Expression::SubgroupOperationResult { ty } => naga::Expression::SubgroupOperationResult { ty },
+            };
+            let new_h = new_exprs.append(mapped, naga::Span::UNDEFINED);
+            map.push(new_h);
+        }
+        func.expressions = new_exprs;
+        let old_named = std::mem::take(&mut func.named_expressions);
+        for (h, name) in old_named {
+            func.named_expressions.insert(map[h.index()], name);
+        }
+        fn remap_block(
+            block: &mut naga::Block,
+            map: &[naga::Handle<naga::Expression>],
+            extra: &[(naga::Handle<naga::Expression>, naga::Range<naga::Expression>)],
+        ) {
+            let old = std::mem::take(block);
+            for (stmt, span) in old.span_into_iter() {
+                match stmt {
+                    naga::Statement::Emit(range) => {
+                        for old_h in range {
+                            let nh = map[old_h.index()];
+                            if let Some((_, er)) = extra.iter().find(|(t, _)| *t == nh) {
+                                block.push(naga::Statement::Emit(er.clone()), span);
+                            }
+                            block.push(naga::Statement::Emit(naga::Range::new_from_bounds(nh, nh)), span);
+                        }
+                    }
+                    naga::Statement::Block(mut b) => {
+                        remap_block(&mut b, map, extra);
+                        block.push(naga::Statement::Block(b), span);
+                    }
+                    naga::Statement::If { condition, mut accept, mut reject } => {
+                        remap_block(&mut accept, map, extra);
+                        remap_block(&mut reject, map, extra);
+                        block.push(naga::Statement::If { condition: map[condition.index()], accept, reject }, span);
+                    }
+                    naga::Statement::Switch { selector, mut cases } => {
+                        for c in &mut cases {
+                            remap_block(&mut c.body, map, extra);
+                        }
+                        block.push(naga::Statement::Switch { selector: map[selector.index()], cases }, span);
+                    }
+                    naga::Statement::Loop { mut body, mut continuing, break_if } => {
+                        remap_block(&mut body, map, extra);
+                        remap_block(&mut continuing, map, extra);
+                        block.push(naga::Statement::Loop {
+                            body,
+                            continuing,
+                            break_if: break_if.map(|h| map[h.index()]),
+                        }, span);
+                    }
+                    naga::Statement::Return { value } => {
+                        block.push(naga::Statement::Return { value: value.map(|h| map[h.index()]) }, span);
+                    }
+                    naga::Statement::Store { pointer, value } => {
+                        block.push(naga::Statement::Store {
+                            pointer: map[pointer.index()],
+                            value: map[value.index()],
+                        }, span);
+                    }
+                    naga::Statement::ImageStore { image, coordinate, array_index, value } => {
+                        block.push(naga::Statement::ImageStore {
+                            image: map[image.index()],
+                            coordinate: map[coordinate.index()],
+                            array_index: array_index.map(|h| map[h.index()]),
+                            value: map[value.index()],
+                        }, span);
+                    }
+                    naga::Statement::Atomic { pointer, fun, value, result } => {
+                        let mapped_fun = match fun {
+                            naga::AtomicFunction::Exchange { compare } => naga::AtomicFunction::Exchange {
+                                compare: compare.map(|h| map[h.index()]),
+                            },
+                            other => other,
+                        };
+                        block.push(naga::Statement::Atomic {
+                            pointer: map[pointer.index()],
+                            fun: mapped_fun,
+                            value: map[value.index()],
+                            result: result.map(|h| map[h.index()]),
+                        }, span);
+                    }
+                    naga::Statement::ImageAtomic { image, coordinate, array_index, fun, value } => {
+                        block.push(naga::Statement::ImageAtomic {
+                            image: map[image.index()],
+                            coordinate: map[coordinate.index()],
+                            array_index: array_index.map(|h| map[h.index()]),
+                            fun,
+                            value: map[value.index()],
+                        }, span);
+                    }
+                    naga::Statement::WorkGroupUniformLoad { pointer, result } => {
+                        block.push(naga::Statement::WorkGroupUniformLoad {
+                            pointer: map[pointer.index()],
+                            result: map[result.index()],
+                        }, span);
+                    }
+                    naga::Statement::Call { function, arguments, result } => {
+                        block.push(naga::Statement::Call {
+                            function,
+                            arguments: arguments.into_iter().map(|h| map[h.index()]).collect(),
+                            result: result.map(|h| map[h.index()]),
+                        }, span);
+                    }
+                    other => block.push(other, span),
+                }
+            }
+        }
+        remap_block(&mut func.body, &map, &extra_emits);
+    }
+    let is_vertex_only = !module.entry_points.is_empty()
+        && module.entry_points.iter().all(|ep| ep.stage == naga::ShaderStage::Vertex);
+    for (_, func) in module.functions.iter_mut() {
+        sanitize_non_finite_exprs(func);
+        lower_vec_logical_ops(func, &module.types, &module.global_variables);
+        lower_int_image_samples(func, &module.types, &module.global_variables, vec3_u32_ty);
+    }
+    for ep in module.entry_points.iter_mut() {
+        sanitize_non_finite_exprs(&mut ep.function);
+        lower_vec_logical_ops(&mut ep.function, &module.types, &module.global_variables);
+        lower_int_image_samples(&mut ep.function, &module.types, &module.global_variables, vec3_u32_ty);
+    }
+    // Deduplicate Statement::Emit ranges so Naga's validator never fails with
+    // ExpressionAlreadyInScope when SPIR-V CFG merges or our IR passes leave an
+    // expression handle already in scope or emitted twice along a control-flow path.
+    fn dedup_emits_block(block: &mut naga::Block, seen: &mut Vec<naga::Handle<naga::Expression>>) {
+        let old = std::mem::take(block);
+        for (stmt, span) in old.span_into_iter() {
+            match stmt {
+                naga::Statement::Emit(range) => {
+                    let mut cur_start: Option<naga::Handle<naga::Expression>> = None;
+                    let mut cur_end: Option<naga::Handle<naga::Expression>> = None;
+                    for h in range {
+                        if seen.contains(&h) {
+                            if let (Some(s), Some(e)) = (cur_start.take(), cur_end.take()) {
+                                block.push(naga::Statement::Emit(naga::Range::new_from_bounds(s, e)), span);
+                            }
+                        } else {
+                            seen.push(h);
+                            if cur_start.is_none() {
+                                cur_start = Some(h);
+                            }
+                            cur_end = Some(h);
+                        }
+                    }
+                    if let (Some(s), Some(e)) = (cur_start, cur_end) {
+                        block.push(naga::Statement::Emit(naga::Range::new_from_bounds(s, e)), span);
+                    }
+                }
+                naga::Statement::Block(mut b) => {
+                    dedup_emits_block(&mut b, seen);
+                    block.push(naga::Statement::Block(b), span);
+                }
+                naga::Statement::If { condition, mut accept, mut reject } => {
+                    let mut s_acc = seen.clone();
+                    let mut s_rej = seen.clone();
+                    dedup_emits_block(&mut accept, &mut s_acc);
+                    dedup_emits_block(&mut reject, &mut s_rej);
+                    block.push(naga::Statement::If { condition, accept, reject }, span);
+                }
+                naga::Statement::Switch { selector, mut cases } => {
+                    for c in &mut cases {
+                        let mut s_case = seen.clone();
+                        dedup_emits_block(&mut c.body, &mut s_case);
+                    }
+                    block.push(naga::Statement::Switch { selector, cases }, span);
+                }
+                naga::Statement::Loop { mut body, mut continuing, break_if } => {
+                    let mut s_loop = seen.clone();
+                    dedup_emits_block(&mut body, &mut s_loop);
+                    dedup_emits_block(&mut continuing, &mut s_loop);
+                    block.push(naga::Statement::Loop { body, continuing, break_if }, span);
+                }
+                other => block.push(other, span),
+            }
+        }
+    }
+    let dedup_fn = |func: &mut naga::Function| {
+        let mut seen: Vec<naga::Handle<naga::Expression>> = Vec::new();
+        for (eh, expr) in func.expressions.iter() {
+            if matches!(
+                expr,
+                naga::Expression::Literal(_)
+                    | naga::Expression::Constant(_)
+                    | naga::Expression::Override(_)
+                    | naga::Expression::ZeroValue(_)
+                    | naga::Expression::FunctionArgument(_)
+                    | naga::Expression::GlobalVariable(_)
+                    | naga::Expression::LocalVariable(_)
+            ) {
+                seen.push(eh);
+            }
+        }
+        dedup_emits_block(&mut func.body, &mut seen);
+    };
+    for (_, func) in module.functions.iter_mut() {
+        dedup_fn(func);
+    }
+    for ep in module.entry_points.iter_mut() {
+        dedup_fn(&mut ep.function);
+    }
+    // Tighten `var<storage, read_write>` globals that are never written (no Store / Atomic
+    // targeting them) to `var<storage, read>`. Mesa Zink often omits `NonWritable` on SSBOs
+    // (including `readonly buffer` and slab-suballocated buffers shared with UBO/VBO/IBO),
+    // which otherwise violates WebGPU's exclusive writable-usage rule within a render pass.
+    {
+        fn root_global(
+            func: &naga::Function,
+            mut eh: naga::Handle<naga::Expression>,
+        ) -> Option<naga::Handle<naga::GlobalVariable>> {
+            for _ in 0..32 {
+                match func.expressions[eh] {
+                    naga::Expression::GlobalVariable(gv) => return Some(gv),
+                    naga::Expression::Access { base, .. }
+                    | naga::Expression::AccessIndex { base, .. } => eh = base,
+                    _ => return None,
+                }
+            }
+            None
+        }
+        fn collect_written_gvs(
+            func: &naga::Function,
+            block: &naga::Block,
+            written: &mut Vec<naga::Handle<naga::GlobalVariable>>,
+        ) {
+            for stmt in block.iter() {
+                match stmt {
+                    naga::Statement::Store { pointer, .. }
+                    | naga::Statement::Atomic { pointer, .. } => {
+                        if let Some(gv) = root_global(func, *pointer) {
+                            if !written.contains(&gv) {
+                                written.push(gv);
+                            }
+                        }
+                    }
+                    naga::Statement::Block(b) => collect_written_gvs(func, b, written),
+                    naga::Statement::If { accept, reject, .. } => {
+                        collect_written_gvs(func, accept, written);
+                        collect_written_gvs(func, reject, written);
+                    }
+                    naga::Statement::Switch { cases, .. } => {
+                        for c in cases {
+                            collect_written_gvs(func, &c.body, written);
+                        }
+                    }
+                    naga::Statement::Loop { body, continuing, .. } => {
+                        collect_written_gvs(func, body, written);
+                        collect_written_gvs(func, continuing, written);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut written_gvs: Vec<naga::Handle<naga::GlobalVariable>> = Vec::new();
+        for (_, func) in module.functions.iter() {
+            collect_written_gvs(func, &func.body, &mut written_gvs);
+        }
+        for ep in module.entry_points.iter() {
+            collect_written_gvs(&ep.function, &ep.function.body, &mut written_gvs);
+        }
+        for (gv_h, gv) in module.global_variables.iter_mut() {
+            if let AddressSpace::Storage { ref mut access } = gv.space {
+                if access.contains(naga::StorageAccess::STORE) && !written_gvs.contains(&gv_h) {
+                    *access = naga::StorageAccess::LOAD;
+                }
+            }
         }
     }
     let mut validator = Validator::new(ValidationFlags::all(), Capabilities::all());
@@ -1504,6 +2892,12 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
             entry_points: vec![],
             bindings: vec![],
         };
+    }
+    // WebGPU WGSL forbids `var<storage, read_write>` in vertex shaders (only `read` is allowed).
+    // Mesa Zink declares SSBOs (e.g. Blender's object-matrix `ssbos32_`) as read_write in SPIR-V
+    // even when a vertex shader only loads from them.
+    if is_vertex_only {
+        wgsl_out = wgsl_out.replace("var<storage, read_write>", "var<storage, read>");
     }
     let entry_points = module
         .entry_points
@@ -1540,6 +2934,47 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
             });
         }
     }
+    if !vs_input_comps.is_empty() {
+        wgsl_out = apply_vs_input_components(&wgsl_out, &vs_input_comps);
+    }
+    if let Some(comp) = gather_comp {
+        wgsl_out = wgsl_out.replace("textureSample(", &format!("textureGather({}i, ", comp));
+    }
+    if has_draw_params {
+        let decl = "@group(0) @binding(253) var<uniform> _vmia_draw_params: vec4<u32>;\n";
+        if wgsl_out.starts_with("diagnostic(") {
+            if let Some(nl) = wgsl_out.find('\n') {
+                wgsl_out.insert_str(nl + 1, decl);
+            } else {
+                wgsl_out.push_str(decl);
+            }
+        } else {
+            wgsl_out.insert_str(0, decl);
+        }
+        wgsl_out = wgsl_out
+            .replace("1447905601u", "_vmia_draw_params.x")
+            .replace("1447905601i", "bitcast<i32>(_vmia_draw_params.x)")
+            .replace("1447905602u", "_vmia_draw_params.y")
+            .replace("1447905602i", "bitcast<i32>(_vmia_draw_params.y)");
+        bindings.push(SpvBindingInfo {
+            group: 0,
+            binding: 253,
+            kind: "uniform".to_string(),
+            name: "_vmia_draw_params".to_string(),
+        });
+    }
+    if has_clip_distance {
+        wgsl_out = format!("/*_vmia_clip*/\n{}", wgsl_out);
+    }
+    if wgsl_out.contains("texture_1d<") || wgsl_out.contains("texture_storage_1d<") {
+        wgsl_out = lower_d1_textures_in_wgsl(&wgsl_out);
+    }
+    // OpenGL / Vulkan shaders freely call textureSample() inside non-uniform control flow
+    // (e.g. after a depth/material early-out branch); enable WGSL 1.0's standard diagnostic
+    // directive so Dawn/WebGPU accepts implicit-derivative sampling in non-uniform branches.
+    if wgsl_out.contains("textureSample") && !wgsl_out.starts_with("diagnostic(") {
+        wgsl_out = format!("diagnostic(off, derivative_uniformity);\n{}", wgsl_out);
+    }
     SpvCompileResult {
         ok: true,
         error: None,
@@ -1547,6 +2982,152 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
         entry_points,
         bindings,
     }
+}
+
+fn split_wgsl_args(s: &str) -> Vec<&str> {
+    let mut args = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '(' | '<' | '[' => depth += 1,
+            ')' | '>' | ']' => depth -= 1,
+            ',' if depth == 0 => {
+                args.push(s[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if start <= s.len() {
+        let tail = s[start..].trim();
+        if !tail.is_empty() {
+            args.push(tail);
+        }
+    }
+    args
+}
+
+fn rewrite_d1_calls(src: &str, d1_vars: &[String], fn_name: &str) -> String {
+    let mut out = String::with_capacity(src.len() + 64);
+    let bytes = src.as_bytes();
+    let pat = format!("{}(", fn_name);
+    let mut pos = 0usize;
+    while let Some(rel) = src[pos..].find(&pat) {
+        let abs = pos + rel;
+        // Ensure whole-word match (not preceded by ident char)
+        if abs > 0 {
+            let prev = bytes[abs - 1];
+            if prev.is_ascii_alphanumeric() || prev == b'_' {
+                out.push_str(&src[pos..abs + pat.len()]);
+                pos = abs + pat.len();
+                continue;
+            }
+        }
+        let arg_start = abs + pat.len();
+        let mut depth = 1i32;
+        let mut i = arg_start;
+        while i < bytes.len() && depth > 0 {
+            match bytes[i] {
+                b'(' => depth += 1,
+                b')' => depth -= 1,
+                _ => {}
+            }
+            i += 1;
+        }
+        if depth != 0 {
+            break;
+        }
+        let arg_end = i - 1;
+        let args = split_wgsl_args(&src[arg_start..arg_end]);
+        let is_d1 = args.first().map(|a| d1_vars.iter().any(|v| v == a)).unwrap_or(false);
+        out.push_str(&src[pos..abs]);
+        if !is_d1 {
+            out.push_str(&src[abs..i]);
+        } else {
+            match fn_name {
+                "textureDimensions" => {
+                    out.push_str(&src[abs..i]);
+                    out.push_str(".x");
+                }
+                "textureLoad" if args.len() >= 2 => {
+                    let mut new_args: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+                    new_args[1] = format!("vec2<i32>(i32({}), 0i)", args[1]);
+                    out.push_str(fn_name);
+                    out.push('(');
+                    out.push_str(&new_args.join(", "));
+                    out.push(')');
+                }
+                "textureStore" if args.len() >= 3 => {
+                    let mut new_args: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+                    new_args[1] = format!("vec2<i32>(i32({}), 0i)", args[1]);
+                    out.push_str(fn_name);
+                    out.push('(');
+                    out.push_str(&new_args.join(", "));
+                    out.push(')');
+                }
+                "textureSampleGrad" if args.len() >= 5 => {
+                    let mut new_args: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+                    new_args[2] = format!("vec2<f32>({}, 0.5)", args[2]);
+                    new_args[3] = format!("vec2<f32>({}, 0.0)", args[3]);
+                    new_args[4] = format!("vec2<f32>({}, 0.0)", args[4]);
+                    out.push_str(fn_name);
+                    out.push('(');
+                    out.push_str(&new_args.join(", "));
+                    out.push(')');
+                }
+                _ if args.len() >= 3 => {
+                    // textureSample, textureSampleLevel, textureSampleBias
+                    let mut new_args: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+                    new_args[2] = format!("vec2<f32>({}, 0.5)", args[2]);
+                    out.push_str(fn_name);
+                    out.push('(');
+                    out.push_str(&new_args.join(", "));
+                    out.push(')');
+                }
+                _ => out.push_str(&src[abs..i]),
+            }
+        }
+        pos = i;
+    }
+    out.push_str(&src[pos..]);
+    out
+}
+
+fn lower_d1_textures_in_wgsl(src: &str) -> String {
+    let mut d1_vars: Vec<String> = Vec::new();
+    for line in src.lines() {
+        if line.contains("texture_1d<") || line.contains("texture_storage_1d<") {
+            if let Some(vi) = line.find("var ") {
+                let after = &line[vi + 4..];
+                if let Some(ci) = after.find(':') {
+                    let name = after[..ci].trim();
+                    if !name.is_empty() && !d1_vars.iter().any(|v| v == name) {
+                        d1_vars.push(name.to_string());
+                    }
+                }
+            }
+        }
+    }
+    let mut s = src
+        .replace("texture_1d<", "texture_2d<")
+        .replace("texture_storage_1d<", "texture_storage_2d<");
+    if !d1_vars.is_empty() {
+        for fn_name in [
+            "textureSample",
+            "textureSampleLevel",
+            "textureSampleBias",
+            "textureSampleGrad",
+            "textureLoad",
+            "textureStore",
+            "textureDimensions",
+        ] {
+            if s.contains(fn_name) {
+                s = rewrite_d1_calls(&s, &d1_vars, fn_name);
+            }
+        }
+    }
+    s
 }
 
 #[no_mangle]
@@ -1564,4 +3145,107 @@ pub extern "C" fn spv2wgsl_compile(spv_ptr: *const u8, spv_len: usize) -> usize 
 #[no_mangle]
 pub extern "C" fn glsl2wgsl_result_ptr() -> *const u8 {
     unsafe { (*std::ptr::addr_of!(LAST_RESULT)).as_ptr() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn push_op(words: &mut Vec<u32>, op: u16, operands: &[u32]) {
+        words.push((((operands.len() + 1) as u32) << 16) | (op as u32));
+        words.extend_from_slice(operands);
+    }
+
+    #[test]
+    fn test_flatten_ssbo_descriptor_array() {
+        // Build a minimal SPIR-V compute shader with:
+        //   @group(1) @binding(10) var<storage, read_write> ssbos: array<S, 3>;
+        // where S = struct { data: array<u32> }, accessing ssbos[0].data[0], ssbos[1].data[0], ssbos[2].data[0].
+        let mut w = vec![0x07230203u32, 0x00010300, 0, 32, 0];
+        push_op(&mut w, 17, &[1]); // OpCapability Shader
+        push_op(&mut w, 14, &[0, 1]); // OpMemoryModel Logical GLSL450
+        // OpEntryPoint GLCompute %main "main"
+        push_op(&mut w, 15, &[5, 4, u32::from_le_bytes(*b"main"), 0]);
+        push_op(&mut w, 16, &[4, 17, 1, 1, 1]); // OpExecutionMode %main LocalSize 1 1 1
+        // Decorations
+        push_op(&mut w, 71, &[12, 6, 4]); // OpDecorate %rarray ArrayStride 4
+        push_op(&mut w, 71, &[14, 2]); // OpDecorate %S Block
+        push_op(&mut w, 72, &[14, 0, 35, 0]); // OpMemberDecorate %S 0 Offset 0
+        push_op(&mut w, 71, &[18, 34, 1]); // OpDecorate %ssbos DescriptorSet 1
+        push_op(&mut w, 71, &[18, 33, 10]); // OpDecorate %ssbos Binding 10
+        // Types
+        push_op(&mut w, 19, &[1]); // %void = OpTypeVoid
+        push_op(&mut w, 33, &[2, 1]); // %fn_ty = OpTypeFunction %void
+        push_op(&mut w, 21, &[10, 32, 0]); // %u32 = OpTypeInt 32 0
+        push_op(&mut w, 43, &[10, 11, 0]); // %u0 = OpConstant %u32 0
+        push_op(&mut w, 43, &[10, 13, 1]); // %u1 = OpConstant %u32 1
+        push_op(&mut w, 43, &[10, 15, 2]); // %u2 = OpConstant %u32 2
+        push_op(&mut w, 43, &[10, 16, 3]); // %u3 = OpConstant %u32 3
+        push_op(&mut w, 29, &[12, 10]); // %rarray = OpTypeRuntimeArray %u32
+        push_op(&mut w, 30, &[14, 12]); // %S = OpTypeStruct %rarray
+        push_op(&mut w, 28, &[17, 14, 16]); // %arr3 = OpTypeArray %S %u3
+        push_op(&mut w, 32, &[19, 12, 17]); // %ptr_arr3 = OpTypePointer StorageBuffer %arr3
+        push_op(&mut w, 32, &[20, 12, 10]); // %ptr_u32 = OpTypePointer StorageBuffer %u32
+        push_op(&mut w, 59, &[19, 18, 12]); // %ssbos = OpVariable %ptr_arr3 StorageBuffer
+        // Function %main
+        push_op(&mut w, 54, &[1, 4, 0, 2]); // OpFunction %void None %fn_ty
+        push_op(&mut w, 248, &[5]); // OpLabel
+        push_op(&mut w, 65, &[20, 21, 18, 11, 11, 11]); // %p0 = OpAccessChain %ptr_u32 %ssbos 0 0 0
+        push_op(&mut w, 65, &[20, 22, 18, 13, 11, 11]); // %p1 = OpAccessChain %ptr_u32 %ssbos 1 0 0
+        push_op(&mut w, 65, &[20, 23, 18, 15, 11, 11]); // %p2 = OpAccessChain %ptr_u32 %ssbos 2 0 0
+        push_op(&mut w, 61, &[10, 24, 21]); // %v0 = OpLoad %u32 %p0
+        push_op(&mut w, 61, &[10, 25, 22]); // %v1 = OpLoad %u32 %p1
+        push_op(&mut w, 128, &[10, 26, 24, 25]); // %sum = OpIAdd %u32 %v0 %v1
+        push_op(&mut w, 62, &[23, 26]); // OpStore %p2 %sum
+        push_op(&mut w, 253, &[]); // OpReturn
+        push_op(&mut w, 56, &[]); // OpFunctionEnd
+
+        let bytes: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let res = compile_spirv(&bytes);
+        assert!(res.ok, "expected ok, got error: {:?}", res.error);
+        let wgsl = res.wgsl.expect("wgsl");
+        assert!(wgsl.contains("@group(1) @binding(10)"), "missing @binding(10) in:\n{}", wgsl);
+        assert!(wgsl.contains("@group(1) @binding(11)"), "missing @binding(11) in:\n{}", wgsl);
+        assert!(wgsl.contains("@group(1) @binding(12)"), "missing @binding(12) in:\n{}", wgsl);
+        assert!(!wgsl.contains(", 3>"), "array<S, 3> should have been flattened in:\n{}", wgsl);
+    }
+
+    #[test]
+    fn test_lower_d1_image_to_d2() {
+        // Minimal SPIR-V fragment shader sampling a 1D texture (Dim=0) with OpImageFetch -> lowered to texture_2d<f32>
+        let mut w = vec![0x07230203u32, 0x00010300, 0, 24, 0];
+        push_op(&mut w, 17, &[1]); // OpCapability Shader
+        push_op(&mut w, 14, &[0, 1]); // OpMemoryModel Logical GLSL450
+        push_op(&mut w, 15, &[4, 4, u32::from_le_bytes(*b"main"), 0, 9]); // OpEntryPoint Fragment %4 "main" %9
+        push_op(&mut w, 16, &[4, 7]); // OpExecutionMode %4 OriginUpperLeft
+        push_op(&mut w, 71, &[9, 30, 0]); // OpDecorate %9 Location 0
+        push_op(&mut w, 71, &[13, 34, 0]); // OpDecorate %13 DescriptorSet 0
+        push_op(&mut w, 71, &[13, 33, 1]); // OpDecorate %13 Binding 1
+        push_op(&mut w, 19, &[1]); // %1 = OpTypeVoid
+        push_op(&mut w, 33, &[2, 1]); // %2 = OpTypeFunction %1
+        push_op(&mut w, 22, &[5, 32]); // %5 = OpTypeFloat 32
+        push_op(&mut w, 23, &[6, 5, 4]); // %6 = OpTypeVector %5 4
+        push_op(&mut w, 32, &[8, 3, 6]); // %8 = OpTypePointer Output %6
+        push_op(&mut w, 59, &[8, 9, 3]); // %9 = OpVariable %8 Output
+        push_op(&mut w, 21, &[10, 32, 1]); // %10 = OpTypeInt 32 1 (i32)
+        push_op(&mut w, 25, &[11, 5, 0, 0, 0, 0, 1, 0]); // %11 = OpTypeImage %5 Dim=1D(0) depth=0 arrayed=0 ms=0 sampled=1 Unknown
+        push_op(&mut w, 32, &[12, 0, 11]); // %12 = OpTypePointer UniformConstant %11
+        push_op(&mut w, 59, &[12, 13, 0]); // %13 = OpVariable %12 UniformConstant
+        push_op(&mut w, 43, &[10, 14, 7]); // %14 = OpConstant %10 7
+        push_op(&mut w, 43, &[10, 17, 0]); // %17 = OpConstant %10 0 (lod)
+        push_op(&mut w, 54, &[1, 4, 0, 2]); // OpFunction
+        push_op(&mut w, 248, &[3]); // OpLabel
+        push_op(&mut w, 61, &[11, 15, 13]); // %15 = OpLoad %11 %13
+        push_op(&mut w, 95, &[6, 16, 15, 14, 2, 17]); // %16 = OpImageFetch %6 %15 %14 Lod %17
+        push_op(&mut w, 62, &[9, 16]); // OpStore %9 %16
+        push_op(&mut w, 253, &[]); // OpReturn
+        push_op(&mut w, 56, &[]); // OpFunctionEnd
+
+        let bytes: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let res = compile_spirv(&bytes);
+        assert!(res.ok, "expected ok, got error: {:?}", res.error);
+        let wgsl = res.wgsl.expect("wgsl");
+        assert!(wgsl.contains("texture_2d<f32>"), "expected texture_2d<f32> in:\n{}", wgsl);
+        assert!(!wgsl.contains("texture_1d<"), "texture_1d should be lowered to texture_2d in:\n{}", wgsl);
+    }
 }

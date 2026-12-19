@@ -35,7 +35,7 @@ static IR_NOINLINE void *paged_tlb_fill(IrInterp *in, const GuestWindow *w, uint
     if (!host) host = guest_window_paged_access(w, addr, size, need);
     if (host && (addr & 0xfffu) <= 4096u - size) {
         IrInterpTlb *t = &in->tlb[(addr >> 12) & (IR_INTERP_TLB - 1)];
-        uint64_t page = (addr & ~UINT64_C(0xfff)) | 1u;
+        uint64_t page = addr & ~UINT64_C(0xfff);
         uintptr_t delta = host - (uintptr_t)addr;
         t->rtag = page;
         t->rdelta = delta;
@@ -51,15 +51,16 @@ static IR_NOINLINE void *paged_tlb_fill(IrInterp *in, const GuestWindow *w, uint
 
 // A paged window's host address: checks the interpreter's 256-entry 4 KiB page TLB first, else
 // fills it from the chunk table or guest_window_paged_access (arch/window.h), else NULL.
+// Single-compare page-crossing check: empty slots hold UINT64_MAX (bit 0 set), and a filled slot
+// at index `i` holds a page with `(tag >> 12) & 255 == i`. If `addr + size - 1` crosses into the
+// next 4 KiB page, its page index is `(i + 1) & 255 != i`, so the tag compare always misses.
 static inline void *paged_direct(IrInterp *in, const GuestWindow *w, uint64_t addr, unsigned size, int write) {
-    if ((addr & 0xfffu) <= 4096u - size) {
-        const IrInterpTlb *t = &in->tlb[(addr >> 12) & (IR_INTERP_TLB - 1)];
-        uint64_t page = (addr & ~UINT64_C(0xfff)) | 1u;
-        if (write) {
-            if (t->wtag == page) return (void *)((uintptr_t)addr + t->wdelta);
-        } else {
-            if (t->rtag == page) return (void *)((uintptr_t)addr + t->rdelta);
-        }
+    const IrInterpTlb *t = &in->tlb[(addr >> 12) & (IR_INTERP_TLB - 1)];
+    uint64_t end_page = (addr + (size - 1u)) & ~UINT64_C(0xfff);
+    if (write) {
+        if (t->wtag == end_page) return (void *)((uintptr_t)addr + t->wdelta);
+    } else {
+        if (t->rtag == end_page) return (void *)((uintptr_t)addr + t->rdelta);
     }
     return paged_tlb_fill(in, w, addr, size,
                           write ? (GUEST_WINDOW_PAGE_READ | GUEST_WINDOW_PAGE_WRITE) : GUEST_WINDOW_PAGE_READ);
@@ -82,9 +83,8 @@ static void paged_tlb_invalidate_range(IrInterp *in, const GuestWindow *w, uint6
         for (uint64_t off = 0; off < chunk_bytes; off += 4096) {
             uint64_t p = c + off;
             IrInterpTlb *t = &in->tlb[(p >> 12) & (IR_INTERP_TLB - 1)];
-            uint64_t tag = p | 1u;
-            if (t->rtag == tag) t->rtag = 0;
-            if (t->wtag == tag) t->wtag = 0;
+            if (t->rtag == p) t->rtag = UINT64_MAX;
+            if (t->wtag == p) t->wtag = UINT64_MAX;
         }
         if (c == last) break;
     }
@@ -220,11 +220,13 @@ typedef struct IrInterpInsn {
 // Every handler. GENERIC runs any operation as the IR has it (imm: its index); the others are
 // special forms. A name ending in I has a constant second operand in imm.
 #define IR_HANDLERS(X)                                                                             \
-    X(GENERIC) X(JUMP) X(BRANCH) X(TERM) X(EXIT_IF) X(CONST) X(MOV) X(SELECT) X(PARITY8) X(UMULH)  \
+    X(GENERIC) X(JUMP) X(JUMP_IND) X(BRANCH) X(TERM) X(EXIT_IF) X(CONST) X(MOV) X(SELECT)          \
+    X(PARITY8) X(UMULH)                                                                            \
     X(SMULH) X(AND) X(ANDI) X(OR) X(ORI) X(XOR) X(XORI) X(ANDN) X(GET128) X(PUT128) X(LOAD128)      \
     X(STORE128) X(FADD64) X(FSUB64) X(FMUL64) X(FDIV64) X(FEQ64) X(FLT64) X(FLE64)                 \
     X(ST_MOV64) X(ST_ADDI64) X(GET_ADDI64) X(LOAD64_ST) X(LOAD64_PUT) X(LOAD64_ST_PUT)             \
     X(STORE64_STVAL) X(BR_EQI64) X(BR_NEI64) X(BR_EQ64) X(BR_NE64) X(BR_LTU64) X(BR_LTS64)         \
+    X(BR_EQI32) X(BR_NEI32) X(BR_LTU32) X(BR_LTS32) X(BR_EQI8) X(BR_NEI8)                          \
     X(EXIT_EQI64) X(EXIT_NEI64)                                                                    \
     IR_TYPED(X, GET) IR_TYPED(X, PUT) IR_TYPED(X, PUTI) IR_TYPED(X, LOAD)                          \
     IR_TYPED(X, STORE) IR_TYPED(X, ADD) IR_TYPED(X, ADDI) IR_TYPED(X, SUB) IR_TYPED(X, SUBI)        \
@@ -553,9 +555,12 @@ static int generic(IrInterp *in, const IrInterpCode *code, uint32_t k, unsigned 
 
 // ---- Running ------------------------------------------------------------------------------------
 
-// Runs `code`; with `labels`, only says where the handlers are (IR_THREADED).
+static int grow(void **p, uint32_t *cap, uint32_t need, size_t size);
+
+// Runs up to `fuel` chained prepared blocks starting at `code`; with `labels`, only says where
+// the handlers are (IR_THREADED).
 static IR_NOINLINE int run(IrInterp *in, const IrInterpCode *code, unsigned char *st, const IrMemory *mem,
-                           IrExit *exit, const void *const **labels) {
+                           IrExit *exit, int fuel, int *ran, uint64_t *path, const void *const **labels) {
 #if IR_THREADED
 #define IR_HANDLER_LABEL(name) &&h_##name,
     static const void *const table[H_COUNT] = {IR_HANDLERS(IR_HANDLER_LABEL)};
@@ -588,6 +593,7 @@ static IR_NOINLINE int run(IrInterp *in, const IrInterpCode *code, unsigned char
     const uintptr_t delta = mem->delta;
     const uint64_t limit = mem->limit;
     const GuestWindow *const paged = mem->paged;
+    int executed = 0;
     uint64_t addr = 0;
     void *host;
     in->running = code;
@@ -601,26 +607,73 @@ dispatch:
     DISPATCH();
 #endif
 
-h_GENERIC:
-    if (generic(in, code, (uint32_t)ip->imm, st, mem, exit, 0, 0)) return 0;
-    NEXT();
-h_JUMP:
-    *exit = (IrExit){.kind = IR_EXIT_JUMP, .hint = (uint8_t)ip->b, .insn = ip->a, .pc = ip->imm};
-    set_pc(code->block, st, ip->imm);
+finish_exit:
+    if (exit->kind == IR_EXIT_JUMP) {
+        addr = exit->pc;
+        goto chain_exit;
+    }
+    if (path) path[executed] = code->block->pc;
+    ++executed;
+    if (ran) *ran = executed;
     return 0;
-h_BRANCH: {
-    uint64_t npc = A ? code->block->term.pc : code->block->term.pc_false;
-    *exit = (IrExit){.kind = IR_EXIT_JUMP, .insn = code->block->term.insn, .pc = npc};
-    set_pc(code->block, st, npc);
+
+chain_br: {
+    uint32_t exit_insn = code->block->term.insn;
+    uint8_t exit_hint = 0;
+    goto chain_common;
+chain_exit:
+    exit_insn = exit->insn;
+    exit_hint = exit->hint;
+    goto chain_common;
+h_JUMP:
+    addr = ip->imm;
+    exit_insn = ip->a;
+    exit_hint = (uint8_t)ip->b;
+    goto chain_common;
+h_JUMP_IND:
+    addr = A;
+    exit_insn = ip->c;
+    exit_hint = (uint8_t)ip->b;
+chain_common:
+    if (path) path[executed] = code->block->pc;
+    ++executed;
+    if (executed < fuel && !code->block->term.no_chain) {
+        const IrInterpLink *lk = &in->links[(addr ^ (addr >> 12)) & (IR_INTERP_LINKS - 1)];
+        if (lk->pc == addr && lk->code && lk->code->block && lk->code->block->pc == addr) {
+            const IrInterpCode *next = lk->code;
+            if (next->nslots > in->capacity) {
+                if (grow((void **)&in->values, &in->capacity, next->nslots, sizeof *in->values)) {
+                    set_pc(code->block, st, addr);
+                    if (ran) *ran = executed;
+                    return -1;
+                }
+                r = in->values;
+            }
+            code = next;
+            in->running = code;
+            ip = code->insns;
+            DISPATCH();
+        }
+    }
+    *exit = (IrExit){.kind = IR_EXIT_JUMP, .hint = exit_hint, .insn = exit_insn, .pc = addr};
+    set_pc(code->block, st, addr);
+    if (ran) *ran = executed;
     return 0;
 }
+
+h_GENERIC:
+    if (generic(in, code, (uint32_t)ip->imm, st, mem, exit, 0, 0)) goto finish_exit;
+    NEXT();
+h_BRANCH:
+    addr = A ? code->block->term.pc : code->block->term.pc_false;
+    goto chain_br;
 h_TERM:
     leave_term(code, r, st, exit);
-    return 0;
+    goto finish_exit;
 h_EXIT_IF:
     if (A) {
         leave_exit_if(code, r, st, ip->c, exit);
-        return 0;
+        goto finish_exit;
     }
     NEXT();
 h_CONST:
@@ -703,52 +756,52 @@ h_GET_ADDI64: {
     D = x + ip->imm;
     NEXT();
 }
-h_BR_EQI64: {
-    uint64_t npc = (A == ip->imm) ? code->block->term.pc : code->block->term.pc_false;
-    *exit = (IrExit){.kind = IR_EXIT_JUMP, .insn = code->block->term.insn, .pc = npc};
-    set_pc(code->block, st, npc);
-    return 0;
-}
-h_BR_NEI64: {
-    uint64_t npc = (A != ip->imm) ? code->block->term.pc : code->block->term.pc_false;
-    *exit = (IrExit){.kind = IR_EXIT_JUMP, .insn = code->block->term.insn, .pc = npc};
-    set_pc(code->block, st, npc);
-    return 0;
-}
-h_BR_EQ64: {
-    uint64_t npc = (A == B) ? code->block->term.pc : code->block->term.pc_false;
-    *exit = (IrExit){.kind = IR_EXIT_JUMP, .insn = code->block->term.insn, .pc = npc};
-    set_pc(code->block, st, npc);
-    return 0;
-}
-h_BR_NE64: {
-    uint64_t npc = (A != B) ? code->block->term.pc : code->block->term.pc_false;
-    *exit = (IrExit){.kind = IR_EXIT_JUMP, .insn = code->block->term.insn, .pc = npc};
-    set_pc(code->block, st, npc);
-    return 0;
-}
-h_BR_LTU64: {
-    uint64_t npc = (A < B) ? code->block->term.pc : code->block->term.pc_false;
-    *exit = (IrExit){.kind = IR_EXIT_JUMP, .insn = code->block->term.insn, .pc = npc};
-    set_pc(code->block, st, npc);
-    return 0;
-}
-h_BR_LTS64: {
-    uint64_t npc = ((int64_t)A < (int64_t)B) ? code->block->term.pc : code->block->term.pc_false;
-    *exit = (IrExit){.kind = IR_EXIT_JUMP, .insn = code->block->term.insn, .pc = npc};
-    set_pc(code->block, st, npc);
-    return 0;
-}
+h_BR_EQI64:
+    addr = (A == ip->imm) ? code->block->term.pc : code->block->term.pc_false;
+    goto chain_br;
+h_BR_NEI64:
+    addr = (A != ip->imm) ? code->block->term.pc : code->block->term.pc_false;
+    goto chain_br;
+h_BR_EQ64:
+    addr = (A == B) ? code->block->term.pc : code->block->term.pc_false;
+    goto chain_br;
+h_BR_NE64:
+    addr = (A != B) ? code->block->term.pc : code->block->term.pc_false;
+    goto chain_br;
+h_BR_LTU64:
+    addr = (A < B) ? code->block->term.pc : code->block->term.pc_false;
+    goto chain_br;
+h_BR_LTS64:
+    addr = ((int64_t)A < (int64_t)B) ? code->block->term.pc : code->block->term.pc_false;
+    goto chain_br;
+h_BR_EQI32:
+    addr = ((uint32_t)A == (uint32_t)ip->imm) ? code->block->term.pc : code->block->term.pc_false;
+    goto chain_br;
+h_BR_NEI32:
+    addr = ((uint32_t)A != (uint32_t)ip->imm) ? code->block->term.pc : code->block->term.pc_false;
+    goto chain_br;
+h_BR_LTU32:
+    addr = ((uint32_t)A < (uint32_t)B) ? code->block->term.pc : code->block->term.pc_false;
+    goto chain_br;
+h_BR_LTS32:
+    addr = ((int32_t)A < (int32_t)B) ? code->block->term.pc : code->block->term.pc_false;
+    goto chain_br;
+h_BR_EQI8:
+    addr = ((uint8_t)A == (uint8_t)ip->imm) ? code->block->term.pc : code->block->term.pc_false;
+    goto chain_br;
+h_BR_NEI8:
+    addr = ((uint8_t)A != (uint8_t)ip->imm) ? code->block->term.pc : code->block->term.pc_false;
+    goto chain_br;
 h_EXIT_EQI64:
     if (A == ip->imm) {
         leave_exit_if(code, r, st, ip->c, exit);
-        return 0;
+        goto finish_exit;
     }
     NEXT();
 h_EXIT_NEI64:
     if (A != ip->imm) {
         leave_exit_if(code, r, st, ip->c, exit);
-        return 0;
+        goto finish_exit;
     }
     NEXT();
 // GET and PUT: b is the offset in the state; PUTI puts imm.
@@ -849,7 +902,7 @@ h_LOAD64_PUT:
         memcpy(st + ip->d, &x, 8);
         NEXT();
     }
-    if (generic(in, code, ip->c, st, mem, exit, addr, 1)) return 0;
+    if (generic(in, code, ip->c, st, mem, exit, addr, 1)) goto finish_exit;
     memcpy(st + ip->d, &r[code->slot[ip->c]], 8);
     NEXT();
 h_LOAD64_ST_PUT: {
@@ -863,7 +916,7 @@ h_LOAD64_ST_PUT: {
         memcpy(st + ip->d, &x, 8);
         NEXT();
     }
-    if (generic(in, code, ip->c, st, mem, exit, addr, 1)) return 0;
+    if (generic(in, code, ip->c, st, mem, exit, addr, 1)) goto finish_exit;
     memcpy(st + ip->d, &r[code->slot[ip->c]], 8);
     NEXT();
 }
@@ -879,7 +932,7 @@ h_STORE64_STVAL:
     memcpy(&r[code->slot[code->block->ops[ip->c].b]], st + ip->b, 8);
     goto slow;
 slow:
-    if (generic(in, code, ip->c, st, mem, exit, addr, 1)) return 0;
+    if (generic(in, code, ip->c, st, mem, exit, addr, 1)) goto finish_exit;
     NEXT();
 #define IR_ARITH_HANDLERS(bits)                                                                    \
     h_ADD##bits : D = ir_op_add(IR_I##bits, A, B);                                                 \
@@ -1137,6 +1190,13 @@ static int grow(void **p, uint32_t *cap, uint32_t need, size_t size) {
     return 0;
 }
 
+static int can_alias_zext(const IrBlock *b, uint32_t i) {
+    const IrOp *op = &b->ops[i];
+    if (op->op != IR_ZEXT || op->a == IR_NONE || op->a >= i) return 0;
+    if ((op->flags & IR_OP_COLD) || (b->ops[op->a].flags & IR_OP_COLD)) return 0;
+    return ir_type_index((IrType)op->ty) >= 0 && ir_type_index((IrType)op->sty) >= 0;
+}
+
 int ir_interp_prepare(IrInterpCode *code, const IrBlock *b) {
     uint32_t n = b->nops;
     code->block = b;
@@ -1146,8 +1206,12 @@ int ir_interp_prepare(IrInterpCode *code, const IrBlock *b) {
     uint32_t slots = 0;
     for (uint32_t i = 0; i < n; ++i) {
         IrType ty = (IrType)b->ops[i].ty;
-        code->slot[i] = slots;
-        if (ty != IR_VOID) slots += ty == IR_V128 ? 2 : 1;
+        if (can_alias_zext(b, i)) {
+            code->slot[i] = code->slot[b->ops[i].a];
+        } else {
+            code->slot[i] = slots;
+            if (ty != IR_VOID) slots += ty == IR_V128 ? 2 : 1;
+        }
         if (b->ops[i].flags & IR_OP_COLD) code->cold = 1;
     }
     code->nslots = slots ? slots : 1;
@@ -1162,6 +1226,11 @@ int ir_interp_prepare(IrInterpCode *code, const IrBlock *b) {
     for (uint32_t i = n; i-- > 0;) {
         const IrOp *op = &b->ops[i];
         if (op->op == IR_NOP || (!uses[i] && !has_effect(op))) {
+            uses[i] = 0;
+            continue;
+        }
+        if (can_alias_zext(b, i)) {
+            uses[op->a] += uses[i];
             uses[i] = 0;
             continue;
         }
@@ -1184,7 +1253,7 @@ int ir_interp_prepare(IrInterpCode *code, const IrBlock *b) {
     }
 #if IR_THREADED
     const void *const *labels;
-    run(NULL, NULL, NULL, NULL, NULL, &labels);
+    run(NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL, &labels);
 #define IR_HANDLER(h) ((uintptr_t)labels[h])
 #else
 #define IR_HANDLER(h) ((uintptr_t)(h))
@@ -1206,6 +1275,9 @@ int ir_interp_prepare(IrInterpCode *code, const IrBlock *b) {
     free(uses);
     if (t->kind == IR_TERM_JUMP && t->insn <= 65535)
         *out = (IrInterpInsn){.h = H_JUMP, .a = (uint16_t)t->insn, .b = t->hint, .imm = t->pc};
+    else if (t->kind == IR_TERM_JUMP_IND && t->target < n && code->slot[t->target] <= 65535 && t->insn <= 65535)
+        *out = (IrInterpInsn){.h = H_JUMP_IND, .a = (uint16_t)code->slot[t->target], .b = t->hint,
+                              .c = (uint16_t)t->insn};
     else if (t->kind == IR_TERM_BRANCH && code->slot[t->cond] <= 65535)
         *out = (IrInterpInsn){.h = H_BRANCH, .a = (uint16_t)code->slot[t->cond]};
     else
@@ -1253,6 +1325,12 @@ int ir_interp_prepare(IrInterpCode *code, const IrBlock *b) {
                 else if (cur.h == H_NE64) cur = (IrInterpInsn){.h = H_BR_NE64, .a = cur.a, .b = cur.b}, ++r;
                 else if (cur.h == H_LTU64) cur = (IrInterpInsn){.h = H_BR_LTU64, .a = cur.a, .b = cur.b}, ++r;
                 else if (cur.h == H_LTS64) cur = (IrInterpInsn){.h = H_BR_LTS64, .a = cur.a, .b = cur.b}, ++r;
+                else if (cur.h == H_EQI32) cur = (IrInterpInsn){.h = H_BR_EQI32, .a = cur.a, .imm = cur.imm}, ++r;
+                else if (cur.h == H_NEI32) cur = (IrInterpInsn){.h = H_BR_NEI32, .a = cur.a, .imm = cur.imm}, ++r;
+                else if (cur.h == H_LTU32) cur = (IrInterpInsn){.h = H_BR_LTU32, .a = cur.a, .b = cur.b}, ++r;
+                else if (cur.h == H_LTS32) cur = (IrInterpInsn){.h = H_BR_LTS32, .a = cur.a, .b = cur.b}, ++r;
+                else if (cur.h == H_EQI8) cur = (IrInterpInsn){.h = H_BR_EQI8, .a = cur.a, .imm = cur.imm}, ++r;
+                else if (cur.h == H_NEI8) cur = (IrInterpInsn){.h = H_BR_NEI8, .a = cur.a, .imm = cur.imm}, ++r;
             } else if (nx->h == H_EXIT_IF && nx->a == cur.d) {
                 if (cur.h == H_EQI64)
                     cur = (IrInterpInsn){.h = H_EXIT_EQI64, .a = cur.a, .c = nx->c, .imm = cur.imm}, ++r;
@@ -1294,27 +1372,15 @@ void ir_interp_code_destroy(IrInterpCode *code) {
 int ir_interp_exec_chain(IrInterp *in, const IrInterpCode *code, void *state, const IrMemory *mem, IrExit *exit,
                          int fuel, int *ran, uint64_t *path) {
     if (mem->paged != in->tlb_window) {
-        memset(in->tlb, 0, sizeof in->tlb);
+        memset(in->tlb, 0xff, sizeof in->tlb);
         in->tlb_window = mem->paged;
     }
     if (fuel < 1) fuel = 1;
-    int executed = 0;
-    for (;;) {
-        if (code->nslots > in->capacity && grow((void **)&in->values, &in->capacity, code->nslots, sizeof *in->values)) {
-            if (ran) *ran = executed;
-            return -1;
-        }
-        run(in, code, state, mem, exit, NULL);
-        if (path) path[executed] = code->block->pc;
-        ++executed;
-        if (executed >= fuel || exit->kind != IR_EXIT_JUMP || code->block->term.no_chain) break;
-        uint64_t npc = exit->pc;
-        const IrInterpLink *lk = &in->links[(npc ^ (npc >> 12)) & (IR_INTERP_LINKS - 1)];
-        if (!lk->code || !lk->code->block || lk->pc != npc || lk->code->block->pc != npc) break;
-        code = lk->code;
+    if (code->nslots > in->capacity && grow((void **)&in->values, &in->capacity, code->nslots, sizeof *in->values)) {
+        if (ran) *ran = 0;
+        return -1;
     }
-    if (ran) *ran = executed;
-    return 0;
+    return run(in, code, state, mem, exit, fuel, ran, path, NULL);
 }
 
 int ir_interp_exec(IrInterp *in, const IrInterpCode *code, void *state, const IrMemory *mem, IrExit *exit) {

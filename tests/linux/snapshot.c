@@ -489,6 +489,25 @@ static int mapped(const char *path) {
     return counter(60);
 }
 
+static int mapped_ro(const char *path, const char *go) {
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0 || ftruncate(fd, 4096) || pwrite(fd, "ro-mapped-snapshot-ok", 22, 0) != 22)
+        return fail("cannot create the read-only file to map");
+    close(fd);
+    fd = open(path, O_RDONLY);
+    if (fd < 0) return fail("cannot reopen read-only file");
+    char *page = mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0);
+    if (page == MAP_FAILED) return fail("cannot map the read-only file shared");
+    close(fd);
+    dprintf(1, "ready\n");
+    while (access(go, F_OK)) pause_ms(10);
+    if (memcmp(page, "ro-mapped-snapshot-ok", 22) != 0) return fail("read-only mapped bytes changed");
+    if (!mprotect(page, 4096, PROT_READ | PROT_WRITE) || errno != EACCES)
+        return fail("read-only shared mapping became writable");
+    dprintf(1, "PASSED\n");
+    return 0;
+}
+
 static int shm(const char *go) {
     if (mkdir("/dev/shm/dir", 0750) && errno != EEXIST) return fail("cannot make /dev/shm/dir");
     int file = open("/dev/shm/dir/file", O_RDWR | O_CREAT | O_TRUNC, 0640);
@@ -746,6 +765,7 @@ int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "signal")) return signal_frame(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "names")) return names(atoi(argv[2]));
     if (argc == 3 && !strcmp(argv[1], "mapped")) return mapped(argv[2]);
+    if (argc == 4 && !strcmp(argv[1], "mapped-ro")) return mapped_ro(argv[2], argv[3]);
     if (argc == 3 && !strcmp(argv[1], "shm")) return shm(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "sysv")) return sysv(argv[2]);
     if (argc == 4 && !strcmp(argv[1], "locks")) return locks(argv[2], argv[3]);

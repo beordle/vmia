@@ -194,6 +194,9 @@ typedef struct {
     // dump in its wait status (kernel_ptable_exit; refactor/90-known-defects.md, "Core dumps").
     uint64_t core_limit[2];
     uint32_t dumpable;
+    int8_t nice; // scheduling priority (-20..19, default 0; inherited across fork)
+    uint32_t rlimits_set; // bitmask of resources 0..15 stored in rlimits[]
+    uint64_t rlimits[16][2]; // per-process resource limits (soft, hard); RLIMIT_CORE uses core_limit
     int16_t oom_score_adj, oom_score_adj_min; // signal_struct values shared by a thread group
     uint32_t exiting; // signal delivery has stopped, but object teardown still precedes wait
     // Process: the signal whose default action ends it, as the kernel decided before its host
@@ -378,7 +381,7 @@ typedef struct {
     // Restarted by PTRACE_LISTEN from a stop in a job-control stop: it stays stopped, and stops for
     // its tracer again as the job-control stop ends (Linux's JOBCTL_LISTENING, TRAP_NOTIFY).
     uint8_t listening;
-    uint8_t reserved;
+    uint8_t step;          // restarted by PTRACE_SINGLESTEP: single-step one instruction
     uint64_t event_message;
     // The system call `event` came in, which the thread is in until that stop has been reported and
     // its exit stop made, -1 for none: an execve's, whose new program may run in another worker.
@@ -765,6 +768,7 @@ int kernel_ptable_set_host(KernelProcessTable *table, int32_t id, int64_t host, 
 void kernel_ptable_discard(KernelProcessTable *table, int32_t pid);
 // A thread other than the first ended: its record goes.
 void kernel_ptable_remove_thread(KernelProcessTable *table, int32_t tid);
+void kernel_ptable_remove_thread_status(KernelProcessTable *table, int32_t tid, int32_t status);
 // Process `pid` runs a new program: `comm` (its name's last component; NULL keeps it), the
 // executable's path `exe`, and its arguments, kept as far as they fit (KernelPidProgram).
 // 0 or -ESRCH.
@@ -802,10 +806,18 @@ void kernel_ptable_dying(KernelProcessTable *table, int32_t pid, int signal);
 // (kernel_ptable_dying), its host process is gone (kernel_ptable_host_exited, under way), or its
 // first thread ended with no other thread left (kernel_ptable_remove_thread): its host process
 // ends next; KERNEL_PID_LIVE otherwise, a process whose first thread ended while others run
-// included. An ending process becomes a zombie (or a freed record) by itself, and both
+// included. An ending process becomes a zombie (or a freed record) by itself, or once its parent's
+// worker takes in the end of its host process (kernel_ptable_collect), and both
 // kernel_process_exit and kernel_instance_process_gone then notify Instance.task_exits.
 typedef enum { KERNEL_PID_LIVE = 0, KERNEL_PID_ENDING = 1, KERNEL_PID_SETTLED = 2 } KernelPidEnding;
 KernelPidEnding kernel_ptable_ending(KernelProcessTable *table, int32_t pid);
+// Tells the table what this host process knows of the ends of its children and has not told it yet
+// (KernelProcessTableHost.collect), as a wait does before it looks. A host takes them in on a
+// thread of its own as well (Linux: the reaper; macOS: the relay, darwin_guest_service_children),
+// but a snapshot's freeze holds macOS's relay back in every member, and an ending child whose end
+// only its parent's worker takes in becomes a zombie only through this meanwhile
+// (refactor/11-snapshot.md, "正在退出的成员等它成为僵尸").
+void kernel_ptable_collect(KernelProcessTable *table);
 // Save a host CPU sample before the worker exits, without publishing its wait status.
 void kernel_ptable_exit_usage(KernelProcessTable *table, int32_t pid, uint64_t user_ns, uint64_t system_ns);
 // The host process `host` ended with `status` (its host wait status, which is Linux's): what the
@@ -830,6 +842,14 @@ int kernel_ptable_flag(KernelProcessTable *table, int32_t pid, unsigned flag, in
 // raised hard limit unless `may_raise` (CAP_SYS_RESOURCE). 0, or -ESRCH.
 int kernel_ptable_core_limit(KernelProcessTable *table, int32_t pid, const uint64_t limit[2], uint64_t old[2],
                              int may_raise);
+// Per-process resource limits (getrlimit / setrlimit / prlimit64) for `target_pid` (0 = caller).
+int kernel_ptable_rlimit(KernelProcessTable *table, int32_t caller_pid, const KernelCredentials *caller_cred,
+                         int32_t target_pid, uint32_t resource, const uint64_t limit[2], uint64_t old[2],
+                         uint64_t default_stack, uint64_t default_nofile, uint64_t max_nofile);
+// Process scheduling priority (getpriority / setpriority): returns 20 - nice (1..40) on getpriority.
+int kernel_ptable_getpriority(KernelProcessTable *table, int32_t caller_pid, int which, int32_t who);
+int kernel_ptable_setpriority(KernelProcessTable *table, int32_t caller_pid, const KernelCredentials *caller_cred,
+                              int which, int32_t who, int nice);
 // Whether process `pid` is dumpable (PR_GET_DUMPABLE), after it is set to `set` unless that is
 // negative (PR_SET_DUMPABLE). -ESRCH.
 int kernel_ptable_oom_adj(KernelProcessTable *table, int32_t tid, uint64_t identity, int *value,
@@ -872,10 +892,11 @@ int kernel_ptable_ptrace_get(KernelProcessTable *table, int32_t tracer, int32_t 
 void kernel_ptable_ptrace_done(KernelProcessTable *table);
 // How a tracer restarts a stopped thread (kernel_ptable_ptrace_resume).
 enum {
-    KERNEL_PTRACE_CONT,    // it runs on (PTRACE_CONT)
-    KERNEL_PTRACE_SYSCALLS, // and stops at its next system call's entry or exit (PTRACE_SYSCALL)
-    KERNEL_PTRACE_LISTEN,  // it stays stopped in its job-control stop (PTRACE_LISTEN)
-    KERNEL_PTRACE_DETACH,  // it runs on, traced no more (PTRACE_DETACH)
+    KERNEL_PTRACE_CONT,       // it runs on (PTRACE_CONT)
+    KERNEL_PTRACE_SYSCALLS,   // and stops at its next system call's entry or exit (PTRACE_SYSCALL)
+    KERNEL_PTRACE_SINGLESTEP, // it runs one instruction and stops with SIGTRAP (PTRACE_SINGLESTEP)
+    KERNEL_PTRACE_LISTEN,     // it stays stopped in its job-control stop (PTRACE_LISTEN)
+    KERNEL_PTRACE_DETACH,     // it runs on, traced no more (PTRACE_DETACH)
 };
 // Restarts stopped thread `target` of `tracer` as `how` says (KERNEL_PTRACE_CONT, ...), with
 // `signal` (0: none) passed on. 0, -ESRCH (kernel_ptable_ptrace_get), or for KERNEL_PTRACE_LISTEN

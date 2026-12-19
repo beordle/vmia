@@ -1313,6 +1313,10 @@ static int memory_plan_build(MemoryPlan *plan, KernelSnapshotSave *save) {
             int err = save->mapped_file(save->host, &region, path, sizeof(path), &file);
             if (err) {
                 if (darwin_proc) external = false;
+                else if (err == -LINUX_ENOTSUP && !(region.permissions & GUEST_SHARED_NO_WRITE))
+                    return FAIL(save, -LINUX_ENOTSUP,
+                                "a shared file mapping at 0x%llx: only shared mappings of tmpfs files are saved",
+                                (unsigned long long)region.start.value);
                 else return FAIL(save, err, "cannot identify the shared file mapping at 0x%llx",
                                  (unsigned long long)region.start.value);
             }

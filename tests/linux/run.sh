@@ -489,6 +489,12 @@ expect_line shadow-fault-trace stderr 'vmia-x86-shadow: guest fault tid=[0-9][0-
 # threads, fork, exec, signals and faults included, with no translator.
 expect shadow-interp-smoke 0 timeout 120 $run --debug interp --cpu x86-64-v2 -e SMOKE_ENV=yes --root / "$out/smoke"
 expect_line shadow-interp-smoke stdout PASSED
+# A kick that comes before a thread has its registers, between its attach to the engine and its
+# start (worker/linux_x86_64.c, run_on_dispatch_stack): --debug attach-kick sends one to every
+# thread, and each goes on, its safe point answering it. The engine once took the state for one in
+# translated code and ended the worker with SIGSEGV (refactor/05-engine.md, "附着之后的踢").
+expect shadow-attach-kick-smoke 0 $run --debug attach-kick -e SMOKE_ENV=yes --root / "$out/smoke"
+expect_line shadow-attach-kick-smoke stdout PASSED
 # The x87 (x87.c): natively, as the shadow engine runs it (natively too), and through the IR's
 # helpers (arch/x86_64/x87.h): arithmetic, the transcendental functions, #MF and its frame.
 expect x87-host 0 "$out/x87"
@@ -1506,6 +1512,50 @@ if selected shadow-cred-root; then
     # The set-ID bits the guest gave are in records: no host file has one.
     expect "shadow-cred-no-host-setid" 0 no_host_setid "$dir"
 fi
+# A guest's extended attributes of files in host directories (cred xattr): the descriptor, path and
+# l* calls, values and lists larger than one of the broker's messages, and, where the host lets this
+# user (root), security.capability. The worker's seccomp cage has no attribute calls: the broker
+# makes them (refactor/45-sandbox.md, BIO_XATTR). Natively first, the oracle: each run prints what
+# the native one did, on the same kind of file system. Under --root / the worker's walk goes through
+# the broker (no Landlock for the host's whole root); under another root, with Landlock where the
+# host has it; and in a host tmpfs (/dev/shm), which takes values ext4 refuses, as a volume.
+xattr_caps=0
+[ "$(id -u)" = 0 ] && xattr_caps=1
+xattr_case() { # name native-dir command...: the native run, then the guest's command, compared
+    xattr_name=$1 xattr_native=$2
+    shift 2
+    rm -rf "$xattr_native"
+    mkdir -m 755 "$xattr_native"
+    expect "$xattr_name-native" 0 "$out/cred" xattr "$xattr_native" "$xattr_caps"
+    expect "$xattr_name" 0 "$@"
+    expect_same "$xattr_name" "$out/$xattr_name-native.out"
+}
+if selected shadow-cred-xattr; then
+    dir=$cred_base/cred-xattr
+    rm -rf "$dir"
+    mkdir -m 755 "$dir" "$dir/guest" "$dir/uncaged"
+    xattr_case shadow-cred-xattr "$dir/native" cred -- xattr "$dir/guest" "$xattr_caps"
+    expect shadow-cred-xattr-uncaged 0 cred --debug no-seccomp -- xattr "$dir/uncaged" "$xattr_caps"
+    expect_same shadow-cred-xattr-uncaged "$out/shadow-cred-xattr-native.out"
+fi
+if selected shadow-cred-xattr-rootfs && [ -n "${VMIA_TEST_ROOTFS:-}" ]; then
+    dir=$cred_base/cred-xattr-rootfs
+    rm -rf "$dir"
+    mkdir -m 755 "$dir" "$dir/guest" "$dir/bin"
+    cp "$out/cred" "$dir/bin/cred" # a file of its own: $out/cred may be a link to a host path
+    xattr_case shadow-cred-xattr-rootfs "$dir/native" $run --root "$VMIA_TEST_ROOTFS:ro" -v "$dir/guest:/mnt/xattr" \
+        -v "$dir/bin:/mnt/bin:ro" /mnt/bin/cred xattr /mnt/xattr "$xattr_caps"
+elif selected shadow-cred-xattr-rootfs; then
+    printf 'shadow-cred-xattr-rootfs: skipped (no VMIA_TEST_ROOTFS)\n'
+fi
+if selected shadow-cred-xattr-tmpfs && [ -d /dev/shm ] && [ -w /dev/shm ]; then
+    dir=$(mktemp -d /dev/shm/vmia-xattr.XXXXXX)
+    mkdir -m 755 "$dir/guest"
+    xattr_case shadow-cred-xattr-tmpfs "$dir/native" cred -v "$dir/guest:/mnt/xattr" -- xattr /mnt/xattr "$xattr_caps"
+    rm -rf "$dir"
+elif selected shadow-cred-xattr-tmpfs; then
+    printf 'shadow-cred-xattr-tmpfs: skipped (no writable /dev/shm)\n'
+fi
 # The CI runner's service runs with systemd's RestrictSUIDSGID=yes, as an ordinary user: a host call
 # that would give a file a set-ID bit is EPERM. As root, the worker drops to nobody and runs under
 # the same filter (restrict_suid.c), and the checks above must pass all the same.
@@ -2031,6 +2081,13 @@ for program in snapshot snapshot_dynamic; do
         failed="$failed $test_name-continued"
     fi
 done
+# The same, kicked between its attach to the engine and the restore of its registers, as a busy host
+# now and then delivers the SIGWINCH a restored terminal sends (vmia restore of the browser page's
+# Save, check H): it once ended the worker with SIGSEGV before the guest ran.
+test_name=shadow-snapshot-counter-attach-kick
+expect "$test_name" 0 $restore --debug attach-kick --root / "$out/shadow-snapshot-counter.snap"
+expect_line "$test_name" stdout 'count 59'
+expect_line "$test_name" stdout done
 # One instance has one monotonic clock, which the restore sets (core/task/clock.h): a process that
 # joins the restored instance by itself (`vmia exec`, which a worker of the zygote's runs) and a
 # program the restored process starts with posix_spawn (also a worker of the zygote's, forked before
@@ -2259,10 +2316,17 @@ expect_line "$test_name" stdout PASSED
 # refused as "the instance has another process", nor a refusal: the snapshot waits for its zombie
 # and keeps it, and the restored parent's wait reaps it (refactor/11-snapshot.md, "成员是冻结之后的
 # 进程"). --debug snapshot-exit-hold holds the child there until the snapshot has listed it.
-test_name=snapshot-member-exiting
+# snapshot-member-exiting-held: the same with the reaper held back while the snapshot is under way
+# (--debug snapshot-hold-ends), as a macOS worker's relay is, which takes a child's end in there and
+# which the freeze quiesces: the child becomes a zombie only as the snapshot collects its end
+# (kernel_ptable_collect). Without that it timed out with "stuck: N(st=6)" (macOS 15, st=5).
+for test_name in snapshot-member-exiting snapshot-member-exiting-held; do
 if selected "$test_name"; then
+    hold=
+    [ "$test_name" = snapshot-member-exiting ] || hold='--debug snapshot-hold-ends'
     for kind in .snap -run.out -run.err -snapshot.out -snapshot.err; do rm -f "$out/$test_name$kind"; done
-    $run --name "$test_name" --debug snapshot-exit-hold --cpu x86-64-v2 --root / "$out/snapshot" exit-held \
+    # shellcheck disable=SC2086 # $hold is empty or two words
+    $run --name "$test_name" --debug snapshot-exit-hold $hold --cpu x86-64-v2 --root / "$out/snapshot" exit-held \
         >"$out/$test_name-run.out" 2>"$out/$test_name-run.err" </dev/null &
     guest=$!
     if wait_line "$out/$test_name-run.err" 'snapshot-exit-hold: waiting'; then
@@ -2276,6 +2340,7 @@ fi
 expect "$test_name" 0 $restore --root / "$out/$test_name.snap"
 expect_line "$test_name" stdout 'child 7'
 expect_line "$test_name" stdout PASSED
+done
 # What a snapshot cannot hold is refused, and the guest goes on: a shared file mapping, and the
 # host's own CPU unless the snapshot may restore only on this CPU.
 test_name=snapshot-host-cpu
@@ -2284,6 +2349,17 @@ expect_line "$test_name-snapshot" stderr 'vmia: no snapshot: the guest sees the 
 test_name=snapshot-shared-file
 snapshot_run "$test_name" 'count 5' --cpu x86-64-v2 --root / "$out/snapshot" mapped "$out/$test_name.map"
 expect_line "$test_name-snapshot" stderr 'vmia: no snapshot: a shared file mapping at 0x[0-9a-f]*: only shared mappings of tmpfs files are saved'
+# A read-only shared mapping of a host file opened O_RDONLY (such as glibc's gconv-modules.cache)
+# is saved by path + offset + identity + SHA-256, restored as read-only shared, and refused if changed.
+test_name=snapshot-shared-file-ro
+rm -f "$out/$test_name.go" "$out/$test_name.map"
+snapshot_run "$test_name" ready --cpu x86-64-v2 --root / "$out/snapshot" mapped-ro "$out/$test_name.map" "$out/$test_name.go"
+touch "$out/$test_name.go"
+expect "$test_name" 0 $restore --root / "$out/$test_name.snap"
+expect_line "$test_name" stdout PASSED
+printf 'mutated' >"$out/$test_name.map"
+expect "$test_name-stale" 125 $restore --root / "$out/$test_name.snap"
+expect_line "$test_name-stale" stderr 'vmia: cannot restore .*: mapped file .* changed since capture'
 # /dev/shm's files are in the snapshot, and its shared mappings and open files are its files again,
 # an unlinked one's included.
 test_name=shadow-snapshot-shm
@@ -2606,6 +2682,8 @@ expect worker-usage 2 "$vmia" run
 expect worker-missing-program 125 $run --root / "$out/does-not-exist"
 expect irjit-aarch64-closure 0 $run --root / "$out/cross_aarch64" "$out"
 expect_line irjit-aarch64-closure stdout 'AARCH64_ON_X86_64_LINUX_OK'
+expect wasm32-cli-parity 0 sh "$here/../cli/wasm32_cli_parity.sh" "$vmia"
+expect_line wasm32-cli-parity stdout 'WASM32_CLI_PARITY_OK'
 
 flaky_done
 if [ -n "$failed" ]; then

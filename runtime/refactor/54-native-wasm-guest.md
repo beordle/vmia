@@ -74,6 +74,14 @@
 
 代价：线程不能为了负载均衡换 worker；一个 worker 上钉了两个忙的线程时，它们分时，别的 worker 可能空着。要搬，得先把上面那些 JavaScript 状态挪进 core 的 `WasmThread`，见第 4 节。
 
+### 2.8 自己一个 worker 的线程：futex 全在 JavaScript 里
+
+SDK 的 musl 先用 `0x564d0006`（`VNR_VMIA_THREAD_SPAWN`）建线程：`vmia.mjs` 给它一个专门的 worker（`native_wasm_mt_worker.mjs`），线程在里面一口气跑完，不经 M:N 调度（2.7 是另一条路：`CLONE_THREAD`）。这样的线程等 futex 是在 guest 线性内存上 `Atomics.wait`，core 的 futex（`core/event/futex.c`）里没有它；主线程在有这种 worker 时也一样。所以凡是叫醒或搬动等待者的操作都得在 `handleSharedFutex` 里答，送进 core 的那一个找不到人，等待者就永远睡着：`FUTEX_WAIT`/`WAIT_BITSET`、`FUTEX_WAKE`/`WAKE_BITSET`、`FUTEX_REQUEUE`、`FUTEX_CMP_REQUEUE`、`FUTEX_WAKE_OP`。`Atomics` 不能把等待者挪到另一个字上，所以要被 requeue 的等待者改为直接叫醒：这是 futex 等待者本来就得容忍的虚假唤醒，结果和 Linux 一样（`FUTEX_REQUEUE` 返回叫醒的个数，`FUTEX_CMP_REQUEUE` 加上搬走的个数）。`FUTEX_WAKE_OP` 用 `Atomics` 的原子操作改第二个字，比较和 Linux 的 `futex_atomic_op_inuser` 一样（移位超过 31 取低 5 位，未知的操作和比较是 `ENOSYS`）。
+
+修之前（2026-12-16 查清）：只有 WAIT 和 WAKE 在 JavaScript 里，其余送进 core。musl 的 `pthread_cond_broadcast` 只放第一个等待者，每个醒来的等待者拿到互斥锁后用 `FUTEX_REQUEUE` 把下一个挪到锁上；core 里没有等待者，下一个就一直睡在自己的 barrier 上（值已是 0），`join` 它的主线程也跟着睡。`native_wasm_mt_pthread.mjs` 的 C++ 用例在 8 个并行时 1320 次里挂 10 次（C++ 运行时里两个线程同时等同一个条件变量时才走到 requeue），CI 的 `vmia:ci-linux-3` 曾挂一个多小时。现在用例 `c_cond_broadcast_mt` 每轮广播给 3 个等待者，300 轮；改前 3 次挂 3 次。
+
+优先级继承的操作（`LOCK_PI`、`WAIT_REQUEUE_PI` 等）的状态在 core，仍送进去：专门 worker 里的线程在 core 里阻塞不了（`vmia_native_wasm_syscall_on` 不处理 `KERNEL_PARK`），见第 4 节。
+
 ## 3. 实测结果
 
 测试环境：macOS Apple Silicon，Node v24.3.0，`zig 0.15.2`。
@@ -91,5 +99,6 @@
 - **纯计算不让出**（2.6）：不做系统调用的循环会挡住同一实例的所有进程和页面；
 - **`argv`/`envp` 传递与 `vmia-musl` SDK**：当前原型 `_start()` 未接收 `argv`/`envp`，正式 `vmia-musl` 工具链将在后续提交中独立落地；
 - **线程不换 worker**（2.7）：`vmia-mt.wasm` 上一个线程钉在第一次跑它的 worker 上；要能搬，线程停下时的 JavaScript 状态（`parkedCall`、要重做的调用）得先归 core 的 `WasmThread`；
+- **专门 worker 里的线程不能在 core 里阻塞**（2.8）：`vmia_native_wasm_syscall_on` 不处理 `KERNEL_PARK`，所以这种线程的优先级继承 futex（`LOCK_PI` 等）和其他会阻塞的系统调用还不对；
 - **跨端快照**：原生宿主 WASM JIT 的跨端快照保存/恢复将在后续迭代中补齐；
 - **未在浏览器和原生 Linux/Windows 宿主上运行**：本次仅在 macOS 上的 Node v24 中实测验证。

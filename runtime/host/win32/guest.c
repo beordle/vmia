@@ -443,6 +443,8 @@ static unsigned __stdcall enter_child(void *argument) {
                                self->process.pid);
         if (thread->at_program) set_entry_state(self, thread, thread->entry, thread->sp);
     }
+    if (engine->first_safe_point && kernel_signal_deliverable(&thread->guest.task))
+        engine->first_safe_point(thread->engine);
     engine->run(thread->engine);
 }
 
@@ -1470,6 +1472,7 @@ static _Noreturn void exit_guest_thread(unsigned status) {
     WorkerProcess *self = worker_process(task->process);
     int alone = ends_alone(self);
     kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
+    task->exit_code = (int32_t)status;
     kernel_task_exit(task); // its robust list first, as Linux's mm_release
     windows_thread_clear_tid(&thread->guest, &self->futex);
     unsigned left = windows_thread_remove(&thread->guest);
@@ -1969,7 +1972,7 @@ int windows_run_fork(HANDLE section) {
     if (error) return error;
     WorkerProcess *self = new_root();
     WindowsSnapshotView view;
-    gdb_rsp_fork_child(); // a debugger's session stays with the parent, whose switches name its port
+    (void)gdb_rsp_fork_child(); // a debugger's session stays with the parent (follow-fork child entry stop: x86-64 only)
     if (windows_snapshot_open(section, &view)) return reject("invalid fork snapshot");
     worker.share = WINDOWS_GUEST_SHARE_JOIN; // the instance's banks, where its first process made them
     // The parent's switches, before anything reads one.
@@ -2014,6 +2017,8 @@ int windows_run_fork(HANDLE section) {
         return reject("fork snapshot with a thread this engine cannot take");
     windows_snapshot_close(&view);
     if ((error = start_control(INVALID_HANDLE_VALUE))) return error;
+    if (engine->first_safe_point && kernel_signal_deliverable(&active->guest.task))
+        engine->first_safe_point(active->engine);
     return enter_guest();
 }
 

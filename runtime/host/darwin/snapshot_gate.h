@@ -32,6 +32,15 @@ typedef struct {
     int diagnostic_fd; // where the gate says what only the worker can tell
 } DarwinSnapshotEngine;
 
+// Registers optional live VMIAWASM snapshot hooks for native Wasm32 guests running inside a Darwin worker.
+typedef struct {
+    int (*is_active)(void);
+    int (*take)(int (*emit)(void *context, const void *data, size_t size), void *context, char *message, size_t capacity);
+    void (*resume)(int end);
+} DarwinWasm32SnapshotHooks;
+
+void darwin_snapshot_gate_set_wasm32_hooks(const DarwinWasm32SnapshotHooks *hooks);
+
 // Starts the thread that answers the gate, which the worker says it has (process.h: only a macOS
 // worker's descriptors are laid out so). Once, as the process's guest code is about to run (its
 // start, or its restore). 0, or -1.

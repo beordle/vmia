@@ -63,7 +63,11 @@ vendored third_party/zstd/lib
 # compiled through vmia/units/.
 vendored third_party/virglrenderer/src third_party/virglrenderer/vmia/generated
 from arch/aarch64: arch/aarch64 arch/ir arch/*.h abi
-from engine: engine arch abi core/linux_errno.h core/task/task.h core/task/sys_signal.h core/event/kernel_lock.h core/guest.h core/task/clock.h core/host_sync.h core/host_rsp.h core/task/exec_hooks.h core/util/sha256.h core/util/debug_options.h core/no_vector.h core/syscall_fast.h
+# The GDB server pokes guest memory for the debugger through the ptrace FOLL_FORCE path
+# (core/task/remote.h), so it may write a read-only page and read a guard page. The access needs a
+# host, so engine/shadow/gdb_rsp_remote.c, linked only by a build with one (sources.txt
+# [shadow-debug-host]), includes remote.h to register it with gdb_rsp.c.
+from engine: engine arch abi core/linux_errno.h core/task/task.h core/task/sys_signal.h core/task/remote.h core/event/kernel_lock.h core/guest.h core/task/clock.h core/host_sync.h core/host_rsp.h core/task/exec_hooks.h core/util/sha256.h core/util/debug_options.h core/no_vector.h core/syscall_fast.h
 from host/common: host/common core abi
 from host/posix: host/posix host/common core abi
 from host/linux: host/linux host/posix host/gles host/vulkan core abi arch engine
