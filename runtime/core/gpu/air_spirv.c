@@ -875,6 +875,32 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
         spv_push(&body, id_var_vout);
         spv_push(&body, ld_uv);
     } else if (stage == AIR_FUNC_FRAGMENT) {
+        if (has_tex && !sampled_tex) {
+            uint32_t ld_img = next_id++;
+            uint32_t ld_smp = next_id++;
+            uint32_t comb = next_id++;
+            uint32_t res = next_id++;
+            spv_op(&body, SPV_OP_LOAD, 4);
+            spv_push(&body, id_img_ty);
+            spv_push(&body, ld_img);
+            spv_push(&body, id_var_img);
+            spv_op(&body, SPV_OP_LOAD, 4);
+            spv_push(&body, id_smp_ty);
+            spv_push(&body, ld_smp);
+            spv_push(&body, id_var_smp);
+            spv_op(&body, SPV_OP_SAMPLED_IMAGE, 5);
+            spv_push(&body, id_simg_ty);
+            spv_push(&body, comb);
+            spv_push(&body, ld_img);
+            spv_push(&body, ld_smp);
+            spv_op(&body, SPV_OP_IMAGE_SAMPLE_IMPLICIT_LOD, 5);
+            spv_push(&body, id_vec4);
+            spv_push(&body, res);
+            spv_push(&body, comb);
+            spv_push(&body, id_frag_uv);
+            cur_vec4 = res;
+            sampled_tex = 1;
+        }
         if (sampled_tex) {
             spv_op(&body, SPV_OP_STORE, 3);
             spv_push(&body, id_var_out);

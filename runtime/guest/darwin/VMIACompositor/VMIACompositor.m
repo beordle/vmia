@@ -661,7 +661,14 @@ static void vmia_swizzled_sendEvent(NSApplication *self, SEL _cmd, NSEvent *even
     if (event && event.type == NSEventTypeKeyDown &&
         !(event.modifierFlags & NSEventModifierFlagCommand) &&
         ![self keyWindow] && evWin && evWin.isVisible) {
-        [evWin sendEvent:event];
+        NSString *chars = event.characters;
+        if ([evWin.firstResponder isKindOfClass:[NSTextView class]] && chars.length > 0 &&
+            [chars characterAtIndex:0] >= 0x20) {
+            [(NSTextView *)evWin.firstResponder insertText:chars replacementRange:NSMakeRange(NSNotFound, 0)];
+            [(NSTextView *)evWin.firstResponder setNeedsDisplay:YES];
+        } else {
+            [evWin sendEvent:event];
+        }
     } else {
         ((void (*)(id, SEL, NSEvent *))g_orig_sendEvent)(self, _cmd, event);
     }

@@ -553,6 +553,16 @@ static int64_t map(WorkerProcess *self, GuestFdTable *table, const uint64_t args
 }
 
 #if defined(__aarch64__)
+typedef struct {
+    uint64_t base;
+    uint64_t size;
+    uint64_t offset;
+    int fd;
+} LinuxSharedObjSlot;
+
+static LinuxSharedObjSlot linux_shared_obj_ring[64];
+static _Atomic uint32_t linux_shared_obj_cursor;
+
 static int64_t linux_map_shared_object(const MmSource *source, uint64_t offset, uint64_t size, unsigned protection) {
     KernelTask *task = kernel_current;
     if (!task || !source) return -LINUX_EINVAL;
@@ -562,7 +572,61 @@ static int64_t linux_map_shared_object(const MmSource *source, uint64_t offset, 
     unsigned held = kernel_lock_widen(task, KSYS_LOCK_MM_WRITE);
     int64_t mapped = mm_map_backing(&call, args, source);
     kernel_lock_narrow(task, held);
+    if (mapped >= 0 && source->host_file >= 0) {
+        uint32_t slot = atomic_fetch_add_explicit(&linux_shared_obj_cursor, 1, memory_order_relaxed) & 63u;
+        linux_shared_obj_ring[slot] = (LinuxSharedObjSlot){
+            .base = (uint64_t)mapped,
+            .size = size,
+            .offset = offset,
+            .fd = (int)source->host_file,
+        };
+    }
     return mapped;
+}
+
+static int linux_darwin_remap_shared(const GuestMemory *memory, uint64_t target, uint64_t source, uint64_t size,
+                                     uint32_t *maximum) {
+    if (!memory || size == 0) return 0;
+    void *dst_ptr = guest_memory_data(memory, target);
+    void *src_ptr = guest_memory_data(memory, source);
+    if (!dst_ptr || !src_ptr) return DARWIN_KERN_NO_SPACE;
+
+    // 1. If source came from linux_map_shared_object (e.g. mach_make_memory_entry memfd),
+    //    MAP_SHARED|MAP_FIXED the exact same memfd onto target so both share physical pages.
+    for (uint32_t i = 0; i < 64u; ++i) {
+        LinuxSharedObjSlot s = linux_shared_obj_ring[i];
+        if (s.fd >= 0 && s.size > 0 && source >= s.base && source - s.base <= s.size &&
+            size <= s.size - (source - s.base)) {
+            uint64_t foff = s.offset + (source - s.base);
+            void *r = mmap(dst_ptr, (size_t)size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, s.fd, (off_t)foff);
+            if (r != MAP_FAILED) {
+                if (maximum) *maximum = 7u; // READ|WRITE|EXEC
+                return 0;
+            }
+        }
+    }
+
+    // 2. Otherwise promote anonymous source+target onto a fresh shared memfd so both aliases stay coherent.
+    int fd = memfd_create("vmia-remap", MFD_CLOEXEC);
+    if (fd >= 0 && ftruncate(fd, (off_t)size) == 0) {
+        void *tmp = mmap(NULL, (size_t)size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (tmp != MAP_FAILED) {
+            memcpy(tmp, src_ptr, (size_t)size);
+            munmap(tmp, (size_t)size);
+            void *r1 = mmap(src_ptr, (size_t)size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0);
+            void *r2 = mmap(dst_ptr, (size_t)size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0);
+            close(fd);
+            if (r1 != MAP_FAILED && r2 != MAP_FAILED) {
+                if (maximum) *maximum = 7u;
+                return 0;
+            }
+        } else {
+            close(fd);
+        }
+    } else if (fd >= 0) {
+        close(fd);
+    }
+    return DARWIN_KERN_NO_SPACE;
 }
 
 static int64_t start_thread(WorkerThread *child);
@@ -750,6 +814,7 @@ static const DarwinHost *linux_darwin_host(void) {
         DarwinHost overrides = {
             .spawn = linux_darwin_spawn,
             .map_shared_object = linux_map_shared_object,
+            .remap_shared = linux_darwin_remap_shared,
             .thread_start = linux_darwin_thread_start,
             .thread_rendezvous = linux_darwin_thread_rendezvous,
         };
@@ -4005,6 +4070,13 @@ int instance_run(const RunSpec *spec) {
 #else
         (void)target_machine;
         if (!error) error = kernel_program_prepare_darwin(&self->kernel_files, &prepared->program);
+        if (!error && prepared->program.darwin_macho && !guest_window_active(&self->space.window.view)) {
+            // macOS arm64 MACH_VM_MAX_ADDRESS is 0x70_0000_0000 (39-bit); SwiftUI / AttributeGraph
+            // pack enum spare bits above bit 38, so keep the Darwin guest arena in [32 GiB, 40 GiB).
+            self->space.arena_low = UINT64_C(0x0800000000);
+            self->space.arena_end = UINT64_C(0x0a00000000);
+            self->space.high = UINT64_C(0x7000000000);
+        }
 #endif
         if (error) {
             fprintf(stderr, "vmia: cannot run %s: %s\n", path, strerror(-error));
