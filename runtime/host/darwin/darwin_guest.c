@@ -194,7 +194,6 @@ const DarwinHost *darwin_guest_mach_host(void) {
             // worker's own process execution & VM primitives (no macOS host bridge).
             DarwinHost local_exec = {
                 .spawn = given->mach->spawn,
-                .map_shared_cache = given->mach->map_shared_cache,
                 .map_shared_object = given->mach->map_shared_object,
                 .reserve_guard_at = given->mach->reserve_guard_at,
                 .release_guard_at = given->mach->release_guard_at,

@@ -4,6 +4,7 @@
 #include "core/task/darwin_portable_host.h"
 #include "abi/darwin/cache.h"
 #include "core/event/futex.h"
+#include "core/fd/files.h"
 #include "core/host.h"
 #include "core/host_sync.h"
 #include "core/linux_errno.h"
@@ -12,6 +13,7 @@
 #include "core/task/task.h"
 
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -353,18 +355,195 @@ static int portable_remap_shared(const GuestMemory *memory, uint64_t target, uin
 typedef struct {
     CacheMapping mapping;
     int32_t fd;
+    uint64_t template_off;
 } PortableCacheSeg;
 
-static int cmp_cache_seg(const void *a, const void *b) {
-    uint64_t la = ((const PortableCacheSeg *)a)->mapping.address;
-    uint64_t lb = ((const PortableCacheSeg *)b)->mapping.address;
-    return (la > lb) - (la < lb);
+enum { DSC_SLIDE_MAGIC = 0x564d494144534331ULL }; // "VMIADSC1"
+
+typedef struct {
+    uint64_t magic;
+    uint64_t cache_key;
+    uint64_t chosen_base;
+    uint64_t total_size;
+    uint32_t slid_count;
+    uint32_t page_size;
+} DscSlideHeader;
+
+static uint64_t dsc_fnv1a(uint64_t h, const void *data, size_t len) {
+    const unsigned char *p = data;
+    for (size_t i = 0; i < len; ++i) {
+        h ^= p[i];
+        h *= UINT64_C(1099511628211);
+    }
+    return h;
 }
 
 static uint64_t darwin_prot_to_linux(uint32_t p) {
     return ((p & 1u) ? PORTABLE_PROT_READ : 0u) |
            ((p & 2u) ? PORTABLE_PROT_WRITE : 0u) |
            ((p & 4u) ? PORTABLE_PROT_EXEC : 0u);
+}
+
+static int dsc_pwrite_all(const GuestFdResource *res, const void *buf, size_t len, int64_t off) {
+    if (!res || !res->ops || !res->ops->pwrite) return -1;
+    const unsigned char *p = buf;
+    size_t done = 0;
+    while (done < len) {
+        int64_t n = res->ops->pwrite(res->metadata, p + done, len - done, off + (int64_t)done);
+        if (n <= 0) return -1;
+        done += (size_t)n;
+    }
+    return 0;
+}
+
+static int dsc_pread_all(const GuestFdResource *res, void *buf, size_t len, int64_t off) {
+    if (!res || !res->ops || !res->ops->pread) return -1;
+    unsigned char *p = buf;
+    size_t done = 0;
+    while (done < len) {
+        int64_t n = res->ops->pread(res->metadata, p + done, len - done, off + (int64_t)done);
+        if (n <= 0) return -1;
+        done += (size_t)n;
+    }
+    return 0;
+}
+
+// Try to map all slid segments directly from a pre-slid template file in guest /tmp.
+// Returns 1 on full cache hit, 0 on cache miss (leaving slid segments untouched).
+static int dsc_try_map_template(KernelTask *task, const HostMem *mem,
+                                const PortableCacheSeg *segs, size_t mapping_count,
+                                uint64_t first, uint64_t chosen, uint64_t cache_key,
+                                uint64_t total_size, uint32_t slid_count, uint32_t page_size,
+                                const char *final_path) {
+    if (!mem->map || !slid_count || !task->process->files || !task->process->files->table) return 0;
+    KernelPath kp;
+    if (kernel_path_resolve(task->process->files, KERNEL_AT_FDCWD, final_path, 0, &kp) != 0)
+        return 0;
+    int hit = 0;
+    if (kp.mount && kp.mount->ops && kp.mount->ops->open) {
+        KernelOpened opened = {0};
+        if (kp.mount->ops->open(kp.mount->fs, kp.node, kp.rest, KOPEN_RDONLY, 0, NULL, &opened) == 0) {
+            const GuestFdResource *res = kernel_opened_resource(&opened);
+            DscSlideHeader hdr = {0};
+            if (res && dsc_pread_all(res, &hdr, sizeof(hdr), 0) == 0 &&
+                hdr.magic == DSC_SLIDE_MAGIC && hdr.cache_key == cache_key &&
+                hdr.chosen_base == chosen && hdr.total_size == total_size &&
+                hdr.slid_count == slid_count && hdr.page_size == page_size) {
+                int tfd = kernel_files_install(task->process->files->table, &opened,
+                                               KOPEN_RDONLY | KOPEN_CLOEXEC);
+                if (tfd >= 0) {
+                    int ok = 1;
+                    for (size_t i = 0; i < mapping_count; ++i) {
+                        const CacheMapping *m = &segs[i].mapping;
+                        if (!m->slide_size) continue;
+                        uint64_t dest = chosen + (m->address - first);
+                        uint64_t prot = darwin_prot_to_linux(m->init_prot);
+                        uint64_t args[6] = {
+                            dest, m->size, prot, PORTABLE_MAP_PRIVATE | PORTABLE_MAP_FIXED,
+                            (uint64_t)tfd, segs[i].template_off,
+                        };
+                        if (mem->map(task, args) < 0) {
+                            ok = 0;
+                            break;
+                        }
+                    }
+                    guest_fd_close(task->process->files->table, tfd);
+                    hit = ok;
+                } else {
+                    kernel_opened_release(&opened);
+                }
+            } else {
+                kernel_opened_release(&opened);
+            }
+        }
+    }
+    kernel_path_release(&kp);
+    return hit;
+}
+
+// Persist rebased slid segments to a cross-process template file and immediately remap them
+// with MAP_PRIVATE|MAP_FIXED so even the first process drops its 300+ MB COW dirty footprint.
+static int dsc_publish_and_remap_template(KernelTask *task, const GuestMemory *memory,
+                                          const HostMem *mem, const PortableCacheSeg *segs,
+                                          size_t mapping_count, uint64_t first, uint64_t chosen,
+                                          uint64_t cache_key, uint64_t total_size,
+                                          uint32_t slid_count, uint32_t page_size,
+                                          const char *final_path) {
+    if (!mem->map || !slid_count || !task->process->files || !task->process->files->table) return 0;
+    char tmp_path[128];
+    snprintf(tmp_path, sizeof(tmp_path), "/tmp/.vmia-dsc-%016llx.%d.tmp",
+             (unsigned long long)cache_key, (int)task->process->pid);
+    KernelPath tmp_kp;
+    if (kernel_path_resolve(task->process->files, KERNEL_AT_FDCWD, tmp_path, KERNEL_PATH_ENTRY, &tmp_kp) != 0)
+        return 0;
+    int wrote = 0;
+    if (tmp_kp.mount && tmp_kp.mount->ops && tmp_kp.mount->ops->open && tmp_kp.mount->ops->rename) {
+        KernelOpened opened = {0};
+        if (tmp_kp.mount->ops->open(tmp_kp.mount->fs, tmp_kp.node, tmp_kp.rest,
+                                    KOPEN_RDWR | KOPEN_CREAT | KOPEN_TRUNC, 0644, NULL, &opened) == 0) {
+            const GuestFdResource *res = kernel_opened_resource(&opened);
+            DscSlideHeader hdr = {
+                .magic = DSC_SLIDE_MAGIC,
+                .cache_key = cache_key,
+                .chosen_base = chosen,
+                .total_size = total_size,
+                .slid_count = slid_count,
+                .page_size = page_size,
+            };
+            enum { CHUNK = 262144 };
+            unsigned char *stage = malloc(CHUNK);
+            if (res && stage && dsc_pwrite_all(res, &hdr, sizeof(hdr), 0) == 0) {
+                wrote = 1;
+                for (size_t i = 0; i < mapping_count && wrote; ++i) {
+                    const CacheMapping *m = &segs[i].mapping;
+                    if (!m->slide_size) continue;
+                    uint64_t src = chosen + (m->address - first);
+                    for (uint64_t off = 0; off < m->size;) {
+                        size_t n = (m->size - off) < CHUNK ? (size_t)(m->size - off) : CHUNK;
+                        if (guest_copy_in(memory, src + off, stage, n) ||
+                            dsc_pwrite_all(res, stage, n, (int64_t)(segs[i].template_off + off)) != 0) {
+                            wrote = 0;
+                            break;
+                        }
+                        off += n;
+                    }
+                }
+            }
+            free(stage);
+            kernel_opened_release(&opened);
+            if (wrote) {
+                KernelPath dst_kp;
+                if (kernel_path_resolve(task->process->files, KERNEL_AT_FDCWD, final_path,
+                                        KERNEL_PATH_ENTRY, &dst_kp) == 0) {
+                    if (dst_kp.mount == tmp_kp.mount &&
+                        tmp_kp.mount->ops->rename(tmp_kp.mount->fs, tmp_kp.node, tmp_kp.rest,
+                                                  dst_kp.node, dst_kp.rest, 0) == 0) {
+                        kernel_path_changed(&tmp_kp);
+                        kernel_path_changed(&dst_kp);
+                    } else {
+                        wrote = 0;
+                    }
+                    kernel_path_release(&dst_kp);
+                } else {
+                    wrote = 0;
+                }
+            }
+            if (!wrote && tmp_kp.mount->ops->unlink) {
+                (void)tmp_kp.mount->ops->unlink(tmp_kp.mount->fs, tmp_kp.node, tmp_kp.rest, 0);
+                kernel_path_changed(&tmp_kp);
+            }
+        }
+    }
+    kernel_path_release(&tmp_kp);
+    if (!wrote) return 0;
+    return dsc_try_map_template(task, mem, segs, mapping_count, first, chosen, cache_key,
+                                total_size, slid_count, page_size, final_path);
+}
+
+static int cmp_cache_seg(const void *a, const void *b) {
+    uint64_t la = ((const PortableCacheSeg *)a)->mapping.address;
+    uint64_t lb = ((const PortableCacheSeg *)b)->mapping.address;
+    return (la > lb) - (la < lb);
 }
 
 typedef struct {
@@ -431,8 +610,10 @@ static int portable_map_shared_cache(GuestMemory *memory, const CacheFile *files
     }
     uint64_t span = last_end - first;
 
+    // Prefer a stable virtual hint address so multiple launches and processes share the
+    // same pre-slid dyld_shared_cache template file (no MAP_FIXED: falls back if occupied).
     uint64_t reserve_args[6] = {
-        0, span, 0, PORTABLE_MAP_PRIVATE | PORTABLE_MAP_ANONYMOUS, (uint64_t)-1, 0,
+        UINT64_C(0x7800000000), span, 0, PORTABLE_MAP_PRIVATE | PORTABLE_MAP_ANONYMOUS, (uint64_t)-1, 0,
     };
     int64_t chosen = mem->map(task, reserve_args);
     if (chosen < 0) {
@@ -440,14 +621,20 @@ static int portable_map_shared_cache(GuestMemory *memory, const CacheFile *files
         return (int)chosen;
     }
 
-    // Pass 1: map every cache segment (and copy inline data for fd == -1).
+    // Pass 1a: map all non-slid segments (__TEXT, __LINKEDIT, __OBJC_RO, inline regions).
+    uint32_t slid_count = 0;
+    uint64_t template_cursor = memory->page_size;
     for (size_t i = 0; i < mapping_count; ++i) {
         const CacheMapping *m = &segs[i].mapping;
+        if (m->slide_size) {
+            segs[i].template_off = template_cursor;
+            template_cursor += (m->size + mask) & ~mask;
+            ++slid_count;
+            continue;
+        }
         uint64_t dest = (uint64_t)chosen + (m->address - first);
         uint64_t prot = darwin_prot_to_linux(m->init_prot);
-        uint64_t map_prot = (m->slide_size || segs[i].fd < 0)
-                                ? (prot | PORTABLE_PROT_READ | PORTABLE_PROT_WRITE)
-                                : prot;
+        uint64_t map_prot = (segs[i].fd < 0) ? (prot | PORTABLE_PROT_READ | PORTABLE_PROT_WRITE) : prot;
         uint64_t flags = PORTABLE_MAP_PRIVATE | PORTABLE_MAP_FIXED |
                          (segs[i].fd < 0 ? PORTABLE_MAP_ANONYMOUS : 0u);
         uint64_t args[6] = {
@@ -475,8 +662,49 @@ static int portable_map_shared_cache(GuestMemory *memory, const CacheFile *files
         }
     }
 
+    // Compute deterministic template key from (chosen, first, span, cache header, slid layout).
+    uint64_t cache_key = UINT64_C(14695981039346656037);
+    char template_path[128] = {0};
+    int template_hit = 0;
+    if (!err && slid_count > 0) {
+        uint64_t meta[4] = {(uint64_t)chosen, first, span, (uint64_t)mapping_count};
+        cache_key = dsc_fnv1a(cache_key, meta, sizeof(meta));
+        unsigned char dsc_hdr[64] = {0};
+        if (guest_copy_in(memory, (uint64_t)chosen, dsc_hdr, sizeof(dsc_hdr)) == 0)
+            cache_key = dsc_fnv1a(cache_key, dsc_hdr, sizeof(dsc_hdr));
+        for (size_t i = 0; i < mapping_count; ++i) {
+            if (!segs[i].mapping.slide_size) continue;
+            cache_key = dsc_fnv1a(cache_key, &segs[i].mapping, sizeof(segs[i].mapping));
+        }
+        snprintf(template_path, sizeof(template_path), "/tmp/.vmia-dsc-%016llx.slide",
+                 (unsigned long long)cache_key);
+        template_hit = dsc_try_map_template(task, mem, segs, mapping_count, first, (uint64_t)chosen,
+                                            cache_key, template_cursor, slid_count,
+                                            (uint32_t)memory->page_size, template_path);
+    }
+
+    // Pass 1b + Pass 2 (cold cache miss only): map slid segments RW and rebase them.
+    for (size_t i = 0; !err && !template_hit && i < mapping_count; ++i) {
+        const CacheMapping *m = &segs[i].mapping;
+        if (!m->slide_size) continue;
+        uint64_t dest = (uint64_t)chosen + (m->address - first);
+        uint64_t prot = darwin_prot_to_linux(m->init_prot) | PORTABLE_PROT_READ | PORTABLE_PROT_WRITE;
+        uint64_t flags = PORTABLE_MAP_PRIVATE | PORTABLE_MAP_FIXED |
+                         (segs[i].fd < 0 ? PORTABLE_MAP_ANONYMOUS : 0u);
+        uint64_t args[6] = {
+            dest, m->size, prot, flags,
+            segs[i].fd < 0 ? (uint64_t)-1 : (uint64_t)segs[i].fd,
+            segs[i].fd < 0 ? 0 : m->file_offset,
+        };
+        int64_t res = mem->map(task, args);
+        if (res < 0) {
+            err = (int)res;
+            break;
+        }
+    }
+
     // Pass 2: rebase slid segments (slide_address lies in one of the mapped LINKEDIT segments).
-    for (size_t i = 0; !err && i < mapping_count; ++i) {
+    for (size_t i = 0; !err && !template_hit && i < mapping_count; ++i) {
         const CacheMapping *m = &segs[i].mapping;
         if (!m->slide_size) continue;
         if (m->slide_address < first || m->slide_address - first > span ||
@@ -507,9 +735,16 @@ static int portable_map_shared_cache(GuestMemory *memory, const CacheFile *files
         free(info_buf);
     }
 
-    // Pass 3: restore final segment protections.
+    if (!err && !template_hit && slid_count > 0 && template_path[0]) {
+        template_hit = dsc_publish_and_remap_template(
+            task, memory, mem, segs, mapping_count, first, (uint64_t)chosen, cache_key,
+            template_cursor, slid_count, (uint32_t)memory->page_size, template_path);
+    }
+
+    // Pass 3: restore final segment protections for any segment not already mapped with final prot.
     for (size_t i = 0; !err && i < mapping_count; ++i) {
         const CacheMapping *m = &segs[i].mapping;
+        if (m->slide_size && template_hit) continue;
         if (!m->slide_size && segs[i].fd >= 0) continue;
         uint64_t dest = (uint64_t)chosen + (m->address - first);
         uint64_t prot = darwin_prot_to_linux(m->init_prot);
