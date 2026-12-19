@@ -204,6 +204,8 @@ const DarwinHost *darwin_guest_mach_host(void) {
                 .thread_start = given->mach->thread_start,
                 .thread_rendezvous = given->mach->thread_rendezvous,
                 .futex_wait_until = given->mach->futex_wait_until,
+                .absolute_ticks = given->mach->absolute_ticks,
+                .timebase = given->mach->timebase,
                 .gpu_backend = given->mach->gpu_backend,
                 .service_trace_enabled = given->mach->service_trace_enabled,
                 .trace_stderr = given->mach->trace_stderr,

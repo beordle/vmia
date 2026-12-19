@@ -111,6 +111,7 @@ int kernel_darwin_windowserver_pop_event(DarwinVirtualEvent *out);
 size_t kernel_darwin_windowserver_event_count(void);
 void kernel_darwin_windowserver_clear_events(void);
 void kernel_darwin_windowserver_script_events(const char *spec);
+const char *kernel_darwin_windowserver_e2e_dir(void);
 
 // Poll virtual input queue and inject a wakeup Mach message onto the guest's
 // SkyLight event receive port (recorded from SLSNewConnection) when events are pending.

@@ -125,7 +125,7 @@ static VmiaWindowSlot *vmia_find_or_alloc_slot(NSInteger win_num) {
     return NULL;
 }
 
-static BOOL vmia_ensure_surface(VmiaWindowSlot *slot, uint32_t pw, uint32_t ph,
+static BOOL vmia_ensure_surface(VmiaWindowSlot *slot, uint32_t pw, uint32_t ph, uint32_t scale_int,
                                 BOOL is_popup, int32_t sx, int32_t sy,
                                 NSInteger popup_parent, int32_t px, int32_t py) {
     if (slot->surface && slot->width == pw && slot->height == ph &&
@@ -142,6 +142,7 @@ static BOOL vmia_ensure_surface(VmiaWindowSlot *slot, uint32_t pw, uint32_t ph,
         (id)kIOSurfaceAllocSize: @((uint64_t)bpr * (uint64_t)ph),
         (id)kIOSurfacePixelFormat: @(0x42475241u), // 'BGRA'
         @"VMIAWindowID": @((uint32_t)slot->window_number),
+        @"VMIAScale": @(scale_int),
         @"VMIAScreenX": @(sx),
         @"VMIAScreenY": @(sy),
     }];
@@ -381,7 +382,7 @@ static void vmia_compositor_tick(void) {
                 if (ph > 2160) ph = 2160;
 
                 VmiaWindowSlot *slot = vmia_find_or_alloc_slot(win.windowNumber);
-                if (!slot || !vmia_ensure_surface(slot, pw, ph, isPopup, sx, sy, popupParent, px, py))
+                if (!slot || !vmia_ensure_surface(slot, pw, ph, (uint32_t)llround(scale), isPopup, sx, sy, popupParent, px, py))
                     continue;
                 if (!vmia_render_gpu(rootView.layer, slot, b.size.width, b.size.height, pw, ph)) {
                     vmia_render_cpu(win, rootView, slot, b.size.width, b.size.height, pw, ph);

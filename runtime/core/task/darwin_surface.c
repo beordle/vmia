@@ -281,6 +281,11 @@ uint32_t kernel_darwin_surface_create(KernelTask *task, const DarwinHost *darwin
         kernel_objects_unlisted(memory, backing.object);
         kernel_instance_reap_darwin_backings(instance);
     } else if (layout->window_id) {
+        if (layout->scale >= 1 && layout->scale <= 3 &&
+            layout->width >= layout->scale && layout->height >= layout->scale) {
+            kernel_darwin_windowserver_set_window_logical_size(
+                layout->window_id, layout->width / layout->scale, layout->height / layout->scale);
+        }
         kernel_darwin_windowserver_set_window_origin(layout->window_id, layout->screen_x, layout->screen_y);
         if (layout->popup_parent_wid) {
             kernel_darwin_windowserver_set_popup(layout->window_id, layout->popup_parent_wid,

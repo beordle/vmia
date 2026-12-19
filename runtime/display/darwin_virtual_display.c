@@ -5,7 +5,12 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32) && !defined(__wasm__)
+#include <pthread.h>
+#include <unistd.h>
+#endif
 
 enum { VDISP_MAX_WINDOWS = 32 };
 
@@ -21,6 +26,13 @@ typedef struct {
     double last_x;
     double last_y;
     uint32_t buttons_held;
+    uint64_t frame_count;
+    uint32_t minimize_count;
+#if !defined(_WIN32) && !defined(__wasm__)
+    uint8_t *e2e_bgra;
+    uint32_t e2e_pw;
+    uint32_t e2e_ph;
+#endif
     char title[256];
 } VirtualDisplayWindow;
 
@@ -31,6 +43,12 @@ typedef struct {
     VirtualDisplayWindow wins[VDISP_MAX_WINDOWS];
     HostDisplayCallbacks inner_cb;
     int has_inner_cb;
+#if !defined(_WIN32) && !defined(__wasm__)
+    int e2e_running;
+    _Atomic int e2e_stop;
+    pthread_t e2e_thread;
+    char e2e_dir[256];
+#endif
 } VirtualDisplayState;
 
 static VirtualDisplayState vdisp = {.lock = ATOMIC_FLAG_INIT};
@@ -64,6 +82,10 @@ static VirtualDisplayWindow *vdisp_find_win_locked(uint32_t host_win_id, int cre
     }
     return NULL;
 }
+
+#if !defined(_WIN32) && !defined(__wasm__)
+static void vdisp_e2e_maybe_start_locked(void);
+#endif
 
 static void vdisp_present_frame(void *ctx, uint32_t window_id, uint32_t surface_id,
                                 uint32_t width, uint32_t height,
@@ -122,6 +144,25 @@ static void vdisp_present_frame(void *ctx, uint32_t window_id, uint32_t surface_
             w->popup_y = py;
         }
     }
+    ++w->frame_count;
+#if !defined(_WIN32) && !defined(__wasm__)
+    vdisp_e2e_maybe_start_locked();
+    if (vdisp.e2e_running && width <= 3840 && height <= 2160) {
+        size_t need = (size_t)width * (size_t)height * 4u;
+        if (!w->e2e_bgra || w->e2e_pw != width || w->e2e_ph != height) {
+            free(w->e2e_bgra);
+            w->e2e_bgra = (uint8_t *)malloc(need);
+            w->e2e_pw = w->e2e_bgra ? width : 0;
+            w->e2e_ph = w->e2e_bgra ? height : 0;
+        }
+        if (w->e2e_bgra) {
+            const uint8_t *src = (const uint8_t *)pixels;
+            for (uint32_t row = 0; row < height; ++row) {
+                memcpy(w->e2e_bgra + (size_t)row * width * 4u, src + (size_t)row * stride, (size_t)width * 4u);
+            }
+        }
+    }
+#endif
     vdisp_unlock();
 
     if (need_create && hal.win_create) {
@@ -167,7 +208,12 @@ static void vdisp_on_destroy(void *ctx, uint32_t wid) {
     VirtualDisplayWindow *w = vdisp_find_win_locked(host_win_id, 0);
     int was_open = vdisp.attached && w && w->open;
     HostDisplayHal hal = vdisp.hal;
-    if (w) memset(w, 0, sizeof(*w));
+    if (w) {
+#if !defined(_WIN32) && !defined(__wasm__)
+        free(w->e2e_bgra);
+#endif
+        memset(w, 0, sizeof(*w));
+    }
     vdisp_unlock();
     if (was_open && hal.win_destroy) hal.win_destroy(hal.ctx, host_win_id);
 }
@@ -178,6 +224,7 @@ static void vdisp_on_minimize(void *ctx, uint32_t wid) {
     vdisp_lock();
     VirtualDisplayWindow *w = vdisp_find_win_locked(host_win_id, 0);
     int is_open = vdisp.attached && w && w->open;
+    if (w) ++w->minimize_count;
     HostDisplayHal hal = vdisp.hal;
     vdisp_unlock();
     if (is_open && hal.win_minimize) hal.win_minimize(hal.ctx, host_win_id);
@@ -204,6 +251,151 @@ static void vdisp_clip_set(void *ctx, const char *utf8, size_t len) {
         hal.clipboard_set_text(hal.ctx, utf8 ? utf8 : "", len);
 }
 
+#if !defined(_WIN32) && !defined(__wasm__)
+static void cb_pointer_motion(void *ctx, uint32_t win_id, double x, double y, uint32_t time_ms);
+static void cb_pointer_button(void *ctx, uint32_t win_id, uint32_t linux_button, uint32_t pressed, uint32_t time_ms);
+static void cb_key(void *ctx, uint32_t win_id, uint32_t linux_keycode, uint32_t pressed,
+                   uint32_t mods_depressed, uint32_t mods_latched, uint32_t mods_locked, uint32_t time_ms);
+
+static void *vdisp_e2e_thread_fn(void *arg) {
+    (void)arg;
+    char cmd_path[320], tmp_path[320], resp_path[320];
+    snprintf(cmd_path, sizeof(cmd_path), "%s/cmd.txt", vdisp.e2e_dir);
+    snprintf(tmp_path, sizeof(tmp_path), "%s/resp.tmp", vdisp.e2e_dir);
+    snprintf(resp_path, sizeof(resp_path), "%s/resp.json", vdisp.e2e_dir);
+    uint32_t t_ms = 1000;
+    while (!atomic_load_explicit(&vdisp.e2e_stop, memory_order_acquire)) {
+        FILE *f = fopen(cmd_path, "r");
+        if (!f) {
+            usleep(25000);
+            continue;
+        }
+        char line[256] = {0};
+        (void)fgets(line, sizeof(line), f);
+        fclose(f);
+        unlink(cmd_path);
+
+        FILE *out = fopen(tmp_path, "w");
+        if (strncmp(line, "windows", 7) == 0) {
+            if (out) {
+                fprintf(out, "[");
+                int first = 1;
+                vdisp_lock();
+                for (size_t i = 0; i < VDISP_MAX_WINDOWS; ++i) {
+                    const VirtualDisplayWindow *w = &vdisp.wins[i];
+                    if (!w->in_use || !w->open) continue;
+                    if (!first) fprintf(out, ",");
+                    first = 0;
+                    uint32_t gwid = (w->host_win_id >= DARWIN_VDISP_WIN_BASE)
+                                        ? (w->host_win_id - DARWIN_VDISP_WIN_BASE)
+                                        : 0;
+                    fprintf(out,
+                            "{\"host_win_id\":%u,\"guest_wid\":%u,\"is_popup\":%d,"
+                            "\"w\":%d,\"h\":%d,\"px\":%d,\"py\":%d,"
+                            "\"frames\":%llu,\"minimizes\":%u}",
+                            w->host_win_id, gwid, w->is_popup,
+                            w->width, w->height, w->popup_x, w->popup_y,
+                            (unsigned long long)w->frame_count, w->minimize_count);
+                }
+                vdisp_unlock();
+                fprintf(out, "]\n");
+            }
+        } else if (strncmp(line, "click ", 6) == 0) {
+            unsigned wid = 0;
+            double x = 0.0, y = 0.0;
+            if (sscanf(line + 6, "%u %lf %lf", &wid, &x, &y) == 3) {
+                t_ms += 20;
+                cb_pointer_motion(NULL, wid, x, y, t_ms);
+                usleep(20000);
+                t_ms += 20;
+                cb_pointer_button(NULL, wid, DISPLAY_BTN_LEFT, 1, t_ms);
+                usleep(60000);
+                t_ms += 60;
+                cb_pointer_button(NULL, wid, DISPLAY_BTN_LEFT, 0, t_ms);
+            }
+            if (out) fprintf(out, "{\"ok\":true}\n");
+        } else if (strncmp(line, "move ", 5) == 0) {
+            unsigned wid = 0;
+            double x = 0.0, y = 0.0;
+            if (sscanf(line + 5, "%u %lf %lf", &wid, &x, &y) == 3) {
+                t_ms += 20;
+                cb_pointer_motion(NULL, wid, x, y, t_ms);
+            }
+            if (out) fprintf(out, "{\"ok\":true}\n");
+        } else if (strncmp(line, "key ", 4) == 0) {
+            unsigned wid = 0, kc = 0, mods = 0;
+            if (sscanf(line + 4, "%u %u %u", &wid, &kc, &mods) >= 2) {
+                t_ms += 20;
+                cb_key(NULL, wid, kc, 1, mods, 0, 0, t_ms);
+                usleep(40000);
+                t_ms += 40;
+                cb_key(NULL, wid, kc, 0, mods, 0, 0, t_ms);
+            }
+            if (out) fprintf(out, "{\"ok\":true}\n");
+        } else if (strncmp(line, "shot ", 5) == 0) {
+            unsigned wid = 0;
+            char out_path[256] = {0};
+            int ok = 0;
+            if (sscanf(line + 5, "%u %255s", &wid, out_path) == 2 && out_path[0]) {
+                uint8_t *copy = NULL;
+                uint32_t pw = 0, ph = 0;
+                vdisp_lock();
+                VirtualDisplayWindow *w = vdisp_find_win_locked(wid, 0);
+                if (w && w->e2e_bgra && w->e2e_pw > 0 && w->e2e_ph > 0) {
+                    size_t sz = (size_t)w->e2e_pw * (size_t)w->e2e_ph * 4u;
+                    copy = (uint8_t *)malloc(sz);
+                    if (copy) {
+                        memcpy(copy, w->e2e_bgra, sz);
+                        pw = w->e2e_pw;
+                        ph = w->e2e_ph;
+                    }
+                }
+                vdisp_unlock();
+                if (copy) {
+                    FILE *pf = fopen(out_path, "wb");
+                    if (pf) {
+                        fprintf(pf, "P6\n%u %u\n255\n", pw, ph);
+                        size_t n = (size_t)pw * (size_t)ph;
+                        uint8_t *rgb = (uint8_t *)malloc(n * 3u);
+                        if (rgb) {
+                            for (size_t i = 0; i < n; ++i) {
+                                rgb[i * 3u + 0u] = copy[i * 4u + 2u]; // R
+                                rgb[i * 3u + 1u] = copy[i * 4u + 1u]; // G
+                                rgb[i * 3u + 2u] = copy[i * 4u + 0u]; // B
+                            }
+                            fwrite(rgb, 1, n * 3u, pf);
+                            free(rgb);
+                            ok = 1;
+                        }
+                        fclose(pf);
+                    }
+                    free(copy);
+                }
+            }
+            if (out) fprintf(out, "{\"ok\":%s}\n", ok ? "true" : "false");
+        } else {
+            if (out) fprintf(out, "{\"ok\":false}\n");
+        }
+        if (out) {
+            fclose(out);
+            rename(tmp_path, resp_path);
+        }
+    }
+    return NULL;
+}
+
+static void vdisp_e2e_maybe_start_locked(void) {
+    if (vdisp.e2e_running) return;
+    const char *e2e = kernel_darwin_windowserver_e2e_dir();
+    if (!e2e || !*e2e) return;
+    snprintf(vdisp.e2e_dir, sizeof(vdisp.e2e_dir), "%s", e2e);
+    atomic_store_explicit(&vdisp.e2e_stop, 0, memory_order_release);
+    if (pthread_create(&vdisp.e2e_thread, NULL, vdisp_e2e_thread_fn, NULL) == 0) {
+        vdisp.e2e_running = 1;
+    }
+}
+#endif
+
 void darwin_virtual_display_attach(const HostDisplayHal *hal) {
     if (!hal) return;
     int32_t scale = hal->get_scale ? hal->get_scale(hal->ctx) : 1;
@@ -229,9 +421,21 @@ void darwin_virtual_display_attach(const HostDisplayHal *hal) {
         .set_text = vdisp_clip_set,
     };
     kernel_darwin_windowserver_set_clipboard_ops(&cops);
+#if !defined(_WIN32) && !defined(__wasm__)
+    vdisp_lock();
+    vdisp_e2e_maybe_start_locked();
+    vdisp_unlock();
+#endif
 }
 
 void darwin_virtual_display_detach(void) {
+#if !defined(_WIN32) && !defined(__wasm__)
+    if (vdisp.e2e_running) {
+        atomic_store_explicit(&vdisp.e2e_stop, 1, memory_order_release);
+        pthread_join(vdisp.e2e_thread, NULL);
+        vdisp.e2e_running = 0;
+    }
+#endif
     kernel_darwin_windowserver_set_sink(NULL, NULL);
     kernel_darwin_windowserver_set_window_ops(NULL);
     kernel_darwin_windowserver_set_clipboard_ops(NULL);
@@ -243,6 +447,10 @@ void darwin_virtual_display_detach(void) {
         for (size_t i = 0; i < VDISP_MAX_WINDOWS; ++i) {
             if (vdisp.wins[i].in_use && vdisp.wins[i].open)
                 to_destroy[n_destroy++] = vdisp.wins[i].host_win_id;
+#if !defined(_WIN32) && !defined(__wasm__)
+            free(vdisp.wins[i].e2e_bgra);
+            vdisp.wins[i].e2e_bgra = NULL;
+#endif
         }
     }
     vdisp.attached = 0;

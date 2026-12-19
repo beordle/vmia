@@ -14,6 +14,7 @@
 static DarwinVirtualFrameSink ws_frame_sink = NULL;
 static void *ws_frame_sink_ctx = NULL;
 static char ws_frame_dump_path[512];
+static char ws_e2e_dir[256];
 static _Atomic uint32_t ws_current_wid = 0;
 static _Atomic int32_t ws_display_scale = 2;
 
@@ -103,8 +104,6 @@ void kernel_darwin_windowserver_set_window_logical_size(uint32_t wid, uint32_t l
 }
 
 static int32_t ws_infer_frame_scale(uint32_t wid, uint32_t pixel_w, uint32_t pixel_h) {
-    int32_t host_scale = kernel_darwin_windowserver_scale();
-    if (host_scale <= 1 || (pixel_w & 1u) || (pixel_h & 1u)) return 1;
     uint32_t lw = 0, lh = 0;
     ws_ops_acquire();
     for (size_t i = 0; i < WS_LOGICAL_CAP; ++i) {
@@ -115,14 +114,15 @@ static int32_t ws_infer_frame_scale(uint32_t wid, uint32_t pixel_w, uint32_t pix
         }
     }
     ws_ops_release();
-    // Only mark as 2x Retina when the pixel buffer is at least ~1.8x the logical
-    // window size (so 1x IOSurfaces on a 2x host stay 1:1 in logical points).
-    // When no logical size is registered yet for this wid (e.g. a transient menu/popover
-    // bumped ws_active_wid), preserve host_scale instead of doubling the window to 1x.
+    // Use the exact logical size registered by VMIACompositor/SkyLight first, even when
+    // the host display is 1x (e.g. an external 1080p monitor), so 2x Retina IOSurfaces
+    // never blow up to 2x logical size on mode switches or across monitors.
     if (lw > 0 && lh > 0) {
         if (pixel_w >= lw * 2u - 4u && pixel_h >= lh * 2u - 64u) return 2;
         return 1;
     }
+    int32_t host_scale = kernel_darwin_windowserver_scale();
+    if (host_scale <= 1 || (pixel_w & 1u) || (pixel_h & 1u)) return 1;
     return host_scale;
 }
 
@@ -435,8 +435,16 @@ static size_t ws_decode_utf8_cp(const char *s, uint32_t *out_cp) {
     return 1;
 }
 
+const char *kernel_darwin_windowserver_e2e_dir(void) {
+    return ws_e2e_dir[0] ? ws_e2e_dir : NULL;
+}
+
 void kernel_darwin_windowserver_script_events(const char *spec) {
     if (!spec || !*spec) return;
+    if (strncmp(spec, "e2e:", 4) == 0) {
+        snprintf(ws_e2e_dir, sizeof(ws_e2e_dir), "%s", spec + 4);
+        return;
+    }
     const char *p = spec;
     uint32_t target_win_id = 0;
     while (*p) {
