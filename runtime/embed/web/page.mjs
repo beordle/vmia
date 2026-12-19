@@ -736,11 +736,15 @@ let wvObscured = false;
 let wvUserAgent = '';
 
 function syncWebviewName(entry) {
-  entry.iframe.name = JSON.stringify({
+  const payload = JSON.stringify({
     vmiaWv: entry.id,
     ua: wvUserAgent,
     scripts: entry.userScripts,
   });
+  entry.iframe.name = payload;
+  try {
+    if (entry.iframe.contentWindow) entry.iframe.contentWindow.name = payload;
+  } catch {}
 }
 
 function applyWebviewRect(entry) {
