@@ -8,6 +8,7 @@
 
 #include "unix_socket.h"
 #include "../linux_errno.h"
+#include "core/fd/fasync.h"
 #include "core/fd/fd_events.h"
 #include "core/fd/files.h"
 #include "core/task/shared_file.h"
@@ -516,8 +517,9 @@ static void get_unix_creds(SnapshotReader *in, KernelUnixCredentials *c) {
     c->gid = snapshot_get_u32(in);
 }
 
-// The record of an AF_UNIX socket in a snapshot: version 1 added its SOL_SOCKET flags.
-enum { UNIX_SNAPSHOT_VERSION = 1 };
+// The record of an AF_UNIX socket in a snapshot: version 1 added its SOL_SOCKET flags, version 2
+// its open file's signal-driven I/O (fcntl F_SETOWN, O_ASYNC: a u8 whether set, then the record).
+enum { UNIX_SNAPSHOT_VERSION = 2 };
 
 static int unix_snapshot(void *obj, struct SnapshotWriter *out) {
     UnixFile *file = obj;
@@ -575,6 +577,13 @@ static int unix_snapshot(void *obj, struct SnapshotWriter *out) {
     snapshot_put_u64(out, ep->name.inode);
     if (ep->name.length) snapshot_put_bytes(out, ep->name.bytes, ep->name.length);
     snapshot_put_u16(out, ep->sock_flags); // version 1
+    int has_async = kernel_fasync_set_up(&ep->async); // version 2
+    snapshot_put_u8(out, (uint8_t)has_async);
+    if (has_async) {
+        uint8_t record[KERNEL_FASYNC_RECORD];
+        kernel_fasync_encode(&ep->async, record);
+        snapshot_put_bytes(out, record, sizeof(record));
+    }
 
     snapshot_put_u32(out, ep->queue_count);
     for (uint32_t idx = ep->head; idx && !out->error; idx = op.area->messages[idx - 1].next) {
@@ -613,6 +622,8 @@ typedef struct {
     KernelTimeval receive_timeout, send_timeout;
     KernelUnixName name;
     uint16_t sock_flags;
+    int has_async;
+    GuestFileAsync async;
 } UnixSnapshotHeader;
 
 static int read_unix_header(SnapshotReader *in, uint32_t version, UnixSnapshotHeader *h) {
@@ -648,6 +659,13 @@ static int read_unix_header(SnapshotReader *in, uint32_t version, UnixSnapshotHe
         h->name.bytes[h->name.length] = 0;
     }
     if (version >= 1) h->sock_flags = snapshot_get_u16(in) & KERNEL_UNIX_SOCK_FLAGS;
+    if (version >= 2) h->has_async = snapshot_get_u8(in) != 0;
+    if (h->has_async) {
+        uint8_t record[KERNEL_FASYNC_RECORD];
+        snapshot_get_bytes(in, record, sizeof(record));
+        int error = in->error ? in->error : kernel_fasync_decode(record, 1, &h->async);
+        if (error) return error;
+    }
     return in->error;
 }
 
@@ -802,6 +820,11 @@ static int unix_snapshot_link(KernelSnapshotRestore *restore, uint32_t version, 
         }
         kernel_transport_enqueue(&op, ep, msg_index);
     }
+    // After the queue: the messages it restored are no news to the owner, as no SIGIO said so.
+    if (!error && h.has_async) {
+        kernel_fasync_restore_owner(restore->process->instance->processes, &h.async, 0);
+        ep->async = h.async;
+    }
     kernel_transport_end(&op);
     return error;
 }
@@ -831,8 +854,17 @@ static int unix_socket_error(void *obj, int error) {
 
 // The endpoint's state is the instance's, under its area's lock (core/net/unix.c), and the
 // process's own under locals_lock or atomic: threads of a process use one socket at once.
+// An AF_UNIX socket sends its own signal-driven I/O (core/net/transport.c, kernel_transport_signal):
+// its endpoint, in the instance's memory as its open file description is, keeps the description's
+// owner, signal and O_ASYNC for every process that holds it.
+static void unix_async_state(void *obj, GuestFileAsync *state, unsigned fields) {
+    UnixFile *file = obj;
+    kernel_transport_async_state(file->view, file->ref, state, fields);
+}
+
 static const KernelFileOps unix_file_ops = {
     .scope = KSCOPE_INSTANCE,
+    .async_state = unix_async_state,
     .concurrent = 1,
     .after_fork = unix_after_fork,
     .fork_prepare = unix_fork_prepare,

@@ -91,12 +91,42 @@ static int64_t socket_call(KernelTask *task, KernelSocketCall op, const uint64_t
     return guest_socket_operation(&current, op, args);
 }
 
+// RLIMIT_MEMLOCK of the calling process as the locking calls take it (core/mm/mm.h): unlimited
+// for a caller with CAP_IPC_LOCK, or where there is no process table to keep limits. The table's
+// lock is a leaf: it is taken here under the memory's, which the locking calls hold.
+static uint64_t memlock_limit(KernelTask *task) {
+    enum { LINUX_RLIMIT_MEMLOCK = 8 };
+    const KernelCredentials *cred = kernel_task_cred(task);
+    KernelProcessTable *table = kernel_process_table(task->process);
+    uint64_t limit[2];
+    if (!table || (cred && kernel_cred_capable(cred, KERNEL_CAP_IPC_LOCK)) ||
+        kernel_ptable_rlimit(table, task->process->pid, cred, 0, LINUX_RLIMIT_MEMLOCK, NULL, limit, 0, 0, 0))
+        return MM_LOCK_UNLIMITED;
+    return limit[0];
+}
+
+// A mapping made locked, by MAP_LOCKED or after mlockall(MCL_FUTURE), as Linux's do_mmap holds it
+// to RLIMIT_MEMLOCK: EPERM for MAP_LOCKED where it is 0 (can_do_mlock), EAGAIN where the mapping
+// would lock more than it lets (mlock_future_ok). 0 where it may be made.
+static int64_t map_lock_check(KernelTask *task, const uint64_t args[6]) {
+    enum { LINUX_MAP_LOCKED = 0x2000 };
+    const GuestMemory *memory = task->process->memory;
+    int asked = (args[3] & LINUX_MAP_LOCKED) != 0;
+    if (!asked && !(memory->default_flags & GUEST_LOCKED)) return 0;
+    uint64_t limit = memlock_limit(task), mask = memory->page_size - 1;
+    if (asked && !limit) return -LINUX_EPERM;
+    if (args[1] > UINT64_MAX - mask) return 0; // the mapping's own checks refuse it
+    return mm_lock_future_ok(memory, (args[1] + mask) & ~mask, limit) ? 0 : -LINUX_EAGAIN;
+}
+
 // The mapping calls, the worker's (HostMem).
 // mmap: of a file, what Linux's do_mmap asks of the open file first (kernel_files_map_check); a
 // file whose mapping is anonymous memory (/dev/zero) maps as MAP_ANONYMOUS, private or shared.
 static int64_t mmap_guest(KernelTask *task, const uint64_t args[6]) {
     const HostMem *mem = mem_of(task);
     if (!mem->map) return -LINUX_ENOSYS;
+    int64_t locked = map_lock_check(task, args);
+    if (locked) return locked;
     if (args[3] & LINUX_MAP_ANONYMOUS) return mem->map(task, args);
     int fd = (int)(uint32_t)args[4];
     int kind = kernel_files_map_check(files_of(task), fd, args[2], args[3]);
@@ -122,9 +152,19 @@ static int64_t mprotect_guest(KernelTask *task, const uint64_t args[6]) {
     return mem->protect ? mem->protect(task, args[0], args[1], args[2]) : -LINUX_ENOSYS;
 }
 
+// mremap: a locked mapping that grows locks what it grows by, which RLIMIT_MEMLOCK holds as for a
+// new locked mapping (Linux's vma_to_resize: EAGAIN). The arguments' own errors are the worker's.
 static int64_t mremap_guest(KernelTask *task, const uint64_t args[6]) {
     const HostMem *mem = mem_of(task);
-    return mem->remap ? mem->remap(task, args) : -LINUX_ENOSYS;
+    if (!mem->remap) return -LINUX_ENOSYS;
+    const GuestMemory *memory = task->process->memory;
+    uint64_t old_size, new_size;
+    unsigned permissions;
+    if (!mm_validate_mremap(memory, args[0], args[1], args[2], args[3], args[4], &old_size, &new_size, &permissions) &&
+        (permissions & GUEST_LOCKED) && new_size > old_size &&
+        !mm_lock_future_ok(memory, new_size - old_size, memlock_limit(task)))
+        return -LINUX_EAGAIN;
+    return mem->remap(task, args);
 }
 
 static int64_t madvise_guest(KernelTask *task, const uint64_t args[6]) {
@@ -169,22 +209,25 @@ static int64_t host_prlimit(KernelTask *task, const uint64_t args[6]) {
 }
 
 // mlock, munlock, mlock2, mlockall and munlockall: the arguments as Linux checks them, then core's
-// marks on the process's memory (core/mm/mm.h, mm_lock), which the table holds for writing.
+// marks on the process's memory (core/mm/mm.h, mm_lock), which the table holds for writing, held
+// to the process's RLIMIT_MEMLOCK (memlock_limit).
 enum { MLOCK, MUNLOCK, MLOCK2, MLOCKALL, MUNLOCKALL };
 static int64_t lock_memory(KernelTask *task, int call, const uint64_t args[6]) {
     GuestMemory *memory = task->process->memory;
     enum { MLOCK_ONFAULT = 1 };
     switch (call) {
-    case MLOCK2: if (args[2] & ~(uint64_t)MLOCK_ONFAULT) return -LINUX_EINVAL; // fall through
-    case MLOCK: return mm_lock(memory, args[0], args[1], 1);
-    case MUNLOCK: return mm_lock(memory, args[0], args[1], 0);
+    case MLOCK2:
+        if (args[2] & ~(uint64_t)MLOCK_ONFAULT) return -LINUX_EINVAL;
+        return mm_lock(memory, args[0], args[1], MM_LOCK_CURRENT | (args[2] ? MM_LOCK_ONFAULT : 0),
+                       memlock_limit(task));
+    case MLOCK: return mm_lock(memory, args[0], args[1], MM_LOCK_CURRENT, memlock_limit(task));
+    case MUNLOCK: return mm_lock(memory, args[0], args[1], 0, MM_LOCK_UNLIMITED);
     case MLOCKALL: {
         const uint64_t all = MM_LOCK_CURRENT | MM_LOCK_FUTURE | MM_LOCK_ONFAULT;
         if (!args[0] || (args[0] & ~all) || args[0] == MM_LOCK_ONFAULT) return -LINUX_EINVAL;
-        mm_lock_all(memory, args[0]);
-        return 0;
+        return mm_lock_all(memory, args[0], memlock_limit(task));
     }
-    default: mm_lock_all(memory, 0); return 0;
+    default: return mm_lock_all(memory, 0, MM_LOCK_UNLIMITED);
     }
 }
 
@@ -419,18 +462,8 @@ static int64_t clone3_syscall(KernelTask *task, const uint64_t args[6]) {
 // file that is not KernelFileOps.concurrent sends the call back to run with the tables alone.
 
 // read, write and their vector forms may park (core/event/park.h) where they wait for a pipe or
-// another kernel file: until the call is over, the park keeps the open file its waiter is queued
-// on, whatever a close beside it does.
-static void release_file(void *file) { guest_file_release(file); }
-
-static int64_t park_close_file(KernelTask *task, int was_open, GuestFileDescription *file, int64_t result) {
-    kernel_park_close(task, was_open);
-    if (result == KERNEL_PARK) {
-        int error = kernel_park_keep(task, guest_file_retain(file), release_file, NULL);
-        if (error) result = error;
-    }
-    return result;
-}
+// another kernel file: the park keeps the open file, and the run again works on it, whatever a
+// close beside it did (kernel_call_file_use).
 
 static int stream_error(const GuestFdResource *resource, int writing) {
     return writing && resource->ops && resource->ops->no_stream_write ? -LINUX_EINVAL : 0;
@@ -453,7 +486,7 @@ static int64_t read_write(KernelTask *task,
     if (!files_of(task)) return -LINUX_ENOSYS;
     const GuestMemory *memory = task->process->memory;
     GuestFileDescription *file;
-    int64_t result = guest_fd_use(table_of(task), (int)(uint32_t)call->args[0], &file);
+    int64_t result = kernel_call_file_use(task, table_of(task), (int)(uint32_t)call->args[0], 0, &file);
     if (result) return result;
     result = stream_error(guest_file_resource(file), writing);
     if (!result) {
@@ -461,7 +494,7 @@ static int64_t read_write(KernelTask *task,
         size_t requested = call->args[2] > max_count ? max_count : (size_t)call->args[2];
         int was_open = kernel_park_open(task);
         result = transfer_scalar(task, file, (GuestAddress){call->args[1]}, requested, writing);
-        result = park_close_file(task, was_open, file, result);
+        result = kernel_call_file_park(task, was_open, file, result);
     }
     guest_file_release(file);
     return result;
@@ -556,11 +589,11 @@ static int64_t io_vectors(KernelTask *task, const uint64_t args[6], int writing,
                           int64_t offset, uint32_t flags) {
     if (!files_of(task)) return -LINUX_ENOSYS;
     GuestFileDescription *file;
-    int64_t result = guest_fd_use(table_of(task), (int)(uint32_t)args[0], &file);
+    int64_t result = kernel_call_file_use(task, table_of(task), (int)(uint32_t)args[0], 0, &file);
     if (result) return result;
     int was_open = kernel_park_open(task);
     result = file_vectors(task, file, args, writing, offset, flags);
-    result = park_close_file(task, was_open, file, result);
+    result = kernel_call_file_park(task, was_open, file, result);
     guest_file_release(file);
     return result;
 }

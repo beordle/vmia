@@ -130,12 +130,14 @@ static int64_t write_at(NamespaceFile *handle, const void *data, size_t count, i
         if (!positioned) offset = file->position;
         error = -LINUX_EINVAL;
         if (!offset && count && count < limit) {
+            // What was written is a C string, as Linux reads it (memdup_user_nul): a NUL ends it.
+            size_t text = strnlen(data, count);
             if (file->kind == KERNEL_USERNS_SETGROUPS) {
-                int allow = count < 8 ? parse_setgroups(data, count) : -LINUX_EINVAL;
+                int allow = count < 8 ? parse_setgroups(data, text) : -LINUX_EINVAL;
                 error = allow < 0 ? allow : kernel_userns_setgroups(store, file->target, allow);
             } else {
                 KernelIdMap map = {0};
-                error = parse_map(data, count, &map);
+                error = parse_map(data, text, &map);
                 if (!error) error = kernel_userns_write_map(store, file->target,
                     file->kind == KERNEL_USERNS_UID ? KERNEL_UID_MAP : KERNEL_GID_MAP,
                     &file->opener, kernel_cred_current(), &map);

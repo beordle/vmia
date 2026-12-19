@@ -27,6 +27,13 @@ typedef struct {
 } KernelTermios;
 _Static_assert(sizeof(KernelTermios) == 36, "struct termios is 36 bytes");
 
+// struct termios2 (TCGETS2): struct termios, then the input and output speeds in bits a second.
+typedef struct {
+    KernelTermios termios;
+    uint32_t ispeed, ospeed;
+} KernelTermios2;
+_Static_assert(sizeof(KernelTermios2) == 44, "struct termios2 is 44 bytes");
+
 // struct winsize.
 typedef struct {
     uint16_t rows, cols, xpixel, ypixel;
@@ -107,6 +114,10 @@ uint32_t kernel_tty_output_pending(const KernelTtyLine *line);
 
 // TCSETS: the new modes, with what changing ICANON does to the input.
 void kernel_tty_set_termios(KernelTtyLine *line, const KernelTermios *termios);
+// TCGETS2: the modes with the speeds their baud codes say (CBAUD; CIBAUD, else the output's, for
+// the input), as Linux's tty_termios_baud_rate. A speed of its own (BOTHER) is not kept: it reads
+// as 0, the code's.
+void kernel_tty_termios2(const KernelTtyLine *line, KernelTermios2 *out);
 // TCFLSH: forgets the input, the output, or both.
 void kernel_tty_flush(KernelTtyLine *line, int input, int output);
 // TCXONC's TCOOFF and TCOON.

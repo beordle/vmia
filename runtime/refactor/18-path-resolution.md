@@ -461,3 +461,12 @@ io.walk-mt 降到原来的约 22%（比单线程还快，4 个线程真的并行
 规则：**`KernelPath` 不靠挂载表项活过睡眠。** 它记下节点所属的文件系统（`node_ops`、`node_fs`，`kernel_path_release` 只用它们释放节点）和挂载的身份（`KernelMount.mountinfo_id`，项移动时不变），以及当时挂载表的布局号（`KernelFsContext.layout`，每次插入或移除时加一，在挂载表的写锁下）。可能睡眠的操作之后，用到挂载的地方经 `kernel_path_mount` 取：布局没变就是原来的指针，变了就按身份重新找，挂载已经被移除就是 `NULL`（Linux 的打开持有挂载的引用，懒卸载后照样打开成功；这里同样成功，只是不再找下层或 bind 号）。`open_resolved_link` 的下层回退和 bind 号、`kernel_path_changed`、`NO_XDEV` 的 `opened_on` 都这样取。另外 `dir_fs` 只在可能等待的打开（不是 `O_PATH`，`OPEN_WAITS`）时才放锁，`chdir` 这类 `O_PATH` 打开不睡眠，拿到的挂载一直有效。
 
 没有做的：被移除的挂载，它的文件系统对象是否还活着，取决于类型（tmpfs 在还有引用时 `keep_detached`）；一个在睡眠中被卸载并清除、又没有 `keep_detached` 的文件系统，释放节点时会用到已经交还的对象。目前只有 FUSE 和 binfmt_misc 的类型有 `detach`，它们的打开不经 `dir_fs` 睡眠。
+
+## 13. 不存在的目录后面的 `..`
+
+走到一个不存在的中间目录时，只有两种情况还能往下走（变成按字面走，`Resolve.lexical`）：路径通向更深的挂载
+（`leads_to_mount`，挂载可以盖在文件系统没有的名字上），或者挂载的下层回退（`KernelMount.fallback`，如根
+文件系统缺的 `/etc` 默认文件）可能有它，即路径在回退的前缀之下或通向它（`fallback_may_hold`）。别的地方，
+不存在的目录就是不存在，`/不存在/../tmp` 是 `ENOENT`，和 Linux 逐个分量查找一样（gVisor `StatTest.PathNotCleaned`）。
+原来只要挂载有回退就按字面走，根挂载的回退是 `/etc`，于是任何不存在的目录后接 `..` 都被抵消了。
+

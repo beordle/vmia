@@ -819,6 +819,43 @@ macOS 的实现返回两个宿主管道 fd 包成的流对象（取自 `pipe_gue
 - `vmsplice` 没有做；`RLIMIT_FSIZE` 没有实施（`SpliceTest.FromPipeMaxFileSize` 期待 `EFBIG`，worker 下写了进去；`write`、`truncate`、`fallocate` 同样）。
 - 只在 Linux x86-64 worker 上跑过 gVisor 的用例；其他宿主编译通过，没有运行。
 
+### `sendfile` 读到文件末尾
+
+`sendfile` 的源是普通文件时，读短了不算结束：`copy_between` 一直读到某次读不到东西，和 Linux 的
+`splice_direct_to_actor` 一样（同一个文件拷给自己时，它边读边长，gVisor 的 `SendFileToSelf`）。源是
+管道、套接字、终端时，短读仍然结束拷贝，免得在已经拷了东西之后再等。负的长度是 `EINVAL`
+（`rw_verify_area`），目录作源是 `EINVAL`（它没有 `splice_read`），不是读目录的 `EISDIR`。
+
+### 停下的调用拿着它的文件（`kernel_call_file_*`，`core/fd/sys_file.h`）
+
+可以停下（`KERNEL_PARK`，`core/event/park.h`）再从头运行的调用，第二次运行用的是第一次找到的打开文件，
+不再按描述符号找：中间另一个线程 `close` 了这个号、甚至把号给了别的文件，都不改变这次调用作用的对象，
+和 Linux 的 `fdget` 在整个调用期间持有 `struct file` 一样。`kernel_call_file_use(task, table, fd, which, &file)`
+取文件（`which` 0 是唯一的或拷贝的源，1 是拷贝的目标），停下时 `kernel_call_file_park`／`kernel_call_file_keep`
+把引用交给停车（`kernel_park_keep`，按 `which` 的标签），再运行时 `kernel_park_reclaim` 拿回来；调用结束、
+信号打断或进程退出时停车放掉引用。`read`、`write`、`readv`、`writev`（`core/syscall.c`）、`ioctl`、
+`sendfile`、`copy_file_range`、`splice`、`tee` 都走它，原来各自的 `park_close_file`、`ioctl_park_tag` 删掉了。
+
+### 改文件长度去掉 set-user-ID（`drop_setugid`）
+
+`truncate` 和 `ftruncate` 成功后，普通文件的 set-user-ID 位、以及有组执行位时的 set-group-ID 位被去掉，调用者
+有 `CAP_FSETID` 时保留，按 Linux 的 `setattr_should_drop_suidgid`。宿主的文件系统可能已经自己去掉（宿主进程
+没有 `CAP_FSETID` 时），tmpfs 这类内核内存里的文件系统靠这一步。Linux 在同一次属性修改里做，不经属主检查；
+这里是一次 `chmod`，文件系统拒绝时位留着（尽力而为）。`write` 不去：每次写都要多一次 `stat`，没有做。
+
+### `statx` 的挂载号和 `STATX_ATTR_MOUNT_ROOT`
+
+路径解析在 `KernelPath.mount_root` 记下走到的是不是所在挂载的根（剩余路径为空），`statx` 按路径查时报
+`STATX_MNT_ID`（`KernelMount.mountinfo_id`，和 `/proc/self/mountinfo` 的编号相同）和
+`STATX_ATTR_MOUNT_ROOT`。它跟着挂载走，不跟着文件：bind 挂载的源在原处不是根。没有做：按描述符
+（`AT_EMPTY_PATH`）查时两者都不报，打开的描述不记得它的挂载（Linux 的 `f_path`）。
+
+### 目录的 `getdents`、procfs 的 `lseek`
+
+`getdents` 的长度按 `unsigned int` 读，超过 `INT32_MAX` 是 `EINVAL`；缓冲区可写的前缀为 0 是 `EFAULT`，放不下
+一个条目而缓冲区本来更大（只是后面不可写）也是 `EFAULT`，和 Linux 的 `filldir` 一样。procfs 的生成文件
+`SEEK_END` 是 `EINVAL`（`seq_lseek`），目录的 `SEEK_END` 按大小 0 算（`generic_file_llseek`）。
+
 ## 收尾：删除 `GuestOperation`（阶段 4 之后）
 
 3a 到 3d 完成后，文件类的枚举项全部删除；阶段 4 完成后，枚举里只剩 socket 类（`GUEST_SOCKET` 到 `GUEST_RECVMSG`）。它们在两个平台上已经统一交给 `core/net/socket.c` 的 `guest_socket_operation`（mac 2482，win 1119）。

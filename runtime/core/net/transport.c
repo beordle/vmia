@@ -99,24 +99,44 @@ static int same_async(const GuestFileAsync *a, const GuestFileAsync *b) {
 }
 
 void kernel_transport_signal(KernelTransportOp *op, const KernelTransportEndpoint *endpoint, int32_t code, int urgent) {
-    enum { LINUX_POLL_IN = 1, LINUX_POLL_OUT = 2, LINUX_POLL_ERR = 4, LINUX_POLL_HUP = 6 };
-    if (endpoint->domain != KERNEL_TRANSPORT_INET || !endpoint->inet.async.owner) return;
-    if (!urgent && !endpoint->inet.async.async) return;
+    if (!endpoint->async.owner) return;
+    if (!urgent && !endpoint->async.async) return;
     // One signal of a kind for an endpoint in one operation.
     for (unsigned index = 0; index < op->signal_count; ++index) {
         const KernelTransportSignal *signal = &op->signals[index];
-        if (signal->urgent == urgent && signal->code == code && same_async(&signal->async, &endpoint->inet.async))
+        if (signal->urgent == urgent && signal->code == code && same_async(&signal->async, &endpoint->async))
             return;
     }
     if (op->signal_count == KERNEL_TRANSPORT_SIGNALS) return;
     // si_band as Linux's band_table has it for each si_code.
-    uint32_t band = code == LINUX_POLL_IN    ? GUEST_EVENT_IN | GUEST_EVENT_RDNORM | 0x400
-                    : code == LINUX_POLL_OUT ? GUEST_EVENT_OUT | GUEST_EVENT_WRNORM | GUEST_EVENT_WRBAND
-                    : code == LINUX_POLL_ERR ? GUEST_EVENT_ERR
-                    : code == LINUX_POLL_HUP ? GUEST_EVENT_HUP | GUEST_EVENT_ERR
+    uint32_t band = code == KERNEL_POLL_IN    ? GUEST_EVENT_IN | GUEST_EVENT_RDNORM | 0x400
+                    : code == KERNEL_POLL_OUT ? GUEST_EVENT_OUT | GUEST_EVENT_WRNORM | GUEST_EVENT_WRBAND
+                    : code == KERNEL_POLL_ERR ? GUEST_EVENT_ERR
+                    : code == KERNEL_POLL_HUP ? GUEST_EVENT_HUP | GUEST_EVENT_ERR
                                              : 0;
-    op->signals[op->signal_count++] = (KernelTransportSignal){.async = endpoint->inet.async, .code = code,
+    op->signals[op->signal_count++] = (KernelTransportSignal){.async = endpoint->async, .code = code,
                                                               .band = band, .urgent = urgent};
+}
+
+void kernel_transport_set_async(KernelTransport *view, uint32_t ref, const GuestFileAsync *async) {
+    KernelTransportOp op;
+    kernel_transport_begin(&op, view);
+    KernelTransportEndpoint *self = kernel_transport_open(&op, ref);
+    if (self) self->async = *async;
+    kernel_transport_end(&op);
+}
+
+void kernel_transport_async_state(KernelTransport *view, uint32_t ref, GuestFileAsync *state, unsigned fields) {
+    KernelTransportOp op;
+    kernel_transport_begin(&op, view);
+    KernelTransportEndpoint *self = kernel_transport_open(&op, ref);
+    if (self) {
+        kernel_fasync_update(&self->async, state, fields);
+        *state = self->async;
+    } else {
+        *state = (GuestFileAsync){0};
+    }
+    kernel_transport_end(&op);
 }
 
 KernelTransportEndpoint *kernel_transport_lookup(KernelTransportArea *area, uint32_t ref) {
@@ -308,6 +328,9 @@ void kernel_transport_enqueue(KernelTransportOp *op, KernelTransportEndpoint *re
     ++receiver->queue_count;
     receiver->queue_bytes += message->length;
     kernel_transport_wake_in(op, receiver);
+    // AF_UNIX's sk_data_ready: POLL_IN to the receiver's owner. TCP's comes with its window
+    // (inet_local.c), not with each message.
+    if (receiver->domain == KERNEL_TRANSPORT_UNIX) kernel_transport_signal(op, receiver, KERNEL_POLL_IN, 0);
 }
 
 void kernel_transport_unlink_head(KernelTransportOp *op, KernelTransportEndpoint *self) {
@@ -452,6 +475,7 @@ static void release(KernelTransportOp *op, KernelTransportEndpoint *endpoint) {
             if (endpoint->type != KERNEL_UNIX_DGRAM && peer->peer == kernel_transport_ref(op, endpoint)) {
                 peer->shutdown = KERNEL_UNIX_SHUT_BOTH;
                 if (endpoint->head || embryo) peer->error = LINUX_ECONNRESET;
+                kernel_transport_signal(op, peer, KERNEL_POLL_HUP, 0); // unix_release_sock's
             }
             kernel_transport_wake_in(op, peer);
             kernel_transport_wake_out(op, peer);

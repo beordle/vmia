@@ -428,6 +428,26 @@ uint32_t kernel_tty_input_pending(const KernelTtyLine *line) {
 
 // ---- Modes --------------------------------------------------------------------------------------
 
+// What baud code `code` (CBAUD's bits of c_cflag, CBAUDEX's included) stands for.
+static uint32_t baud_rate(uint32_t code) {
+    static const uint32_t rates[] = {
+        0,      50,     75,     110,    134,    150,    200,     300,     600,     1200,    1800,
+        2400,   4800,   9600,   19200,  38400,  0 /* BOTHER */,   57600,   115200,  230400,  460800,
+        500000, 576000, 921600, 1000000, 1152000, 1500000, 2000000, 2500000, 3000000, 3500000, 4000000,
+    };
+    enum { CBAUDEX = 010000 };
+    uint32_t index = (code & 017) + (code & CBAUDEX ? 16 : 0);
+    return rates[index];
+}
+
+void kernel_tty_termios2(const KernelTtyLine *line, KernelTermios2 *out) {
+    enum { CBAUD = 010017, IBSHIFT = 16 };
+    uint32_t cflag = line->termios.cflag, input = (cflag >> IBSHIFT) & CBAUD;
+    out->termios = line->termios;
+    out->ospeed = baud_rate(cflag & CBAUD);
+    out->ispeed = input ? baud_rate(input) : out->ospeed;
+}
+
 void kernel_tty_set_termios(KernelTtyLine *line, const KernelTermios *termios) {
     uint32_t changed = line->termios.lflag ^ termios->lflag;
     line->termios = *termios;

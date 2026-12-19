@@ -395,6 +395,19 @@ open fetches it (`open_backing` in core/fs/fuse/fusefs.c, without release). The 
 its descriptor, or exit, after registering (`tests/linux/fuse.c` closes it at once), which
 removes the defect that the daemon's descriptor was the backing file.
 
+### Signal-driven I/O
+
+`F_SETOWN`, `F_SETSIG` and `O_ASYNC` (`fcntl`, or `FIOSETOWN`/`SIOCSPGRP` and `FIOASYNC` through
+`ioctl`) are kept in the shared endpoint (`KernelTransportEndpoint.async`, for every domain the
+transport carries, AF_UNIX and inet-local alike), changed atomically under the area's lock through
+the file's `async_state` (`kernel_transport_async_state`): the record is the one every holder of
+the socket reads. The signals go out at the end of the transport operation that caused them
+(`kernel_transport_signal` collects, `kernel_transport_end` sends, outside the lock), as Linux's
+`sk_wake_async`: `POLL_IN` to a receiver a message is queued to and to a listener a connection
+comes to, `POLL_IN` to a peer whose reading side the other end shut, `POLL_HUP` to the peer of a
+stream or seqpacket socket that is closed or shut both ways. Not sent: `POLL_OUT` when room comes
+back, which Linux sends only to a writer that found none (`SOCK_NOSPACE`), which is not tracked here.
+
 ## 10. Snapshot
 
 A single-process snapshot saves each `AF_UNIX` socket the process holds (`unix_snapshot`,
@@ -407,7 +420,9 @@ flags set. It refuses, with a message naming the descriptor, what it cannot carr
 message that holds descriptors in flight, a listening socket with connections not yet accepted, and
 an endpoint in any other state than unconnected, listening or connected. check L `snapshot-unix`:
 a `socketpair` with bytes queued in it, restored under the Linux worker, reads them (run on Linux
-6.18 x86-64, 2026-12-11). Not covered by a check: datagram and seqpacket sockets, a pair whose two
+6.18 x86-64, 2026-12-11). Record version 2 adds the endpoint's signal-driven I/O state after the
+flags (a u8, then `kernel_fasync_snapshot`'s record, `core/fd/fasync.h`, the same one the shared
+pipe and the pseudo-terminal write), its owner found again by `kernel_fasync_restore_owner`. Not covered by a check: datagram and seqpacket sockets, a pair whose two
 ends are both held, path bindings.
 
 ## 11. Tests

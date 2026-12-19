@@ -52,7 +52,9 @@ master 那边边读边收，写一次返回 200000（`pty.c` 的 `bulk-output`�
 `TCFLSH`、`TCXONC`、`TCSBRK`/`TCSBRKP`/`TIOCSBRK`/`TIOCCBRK`（无事可做）、`TIOCEXCL`/`TIOCNXCL`
 （接受，不排他）、`TIOCGETD`/`TIOCSETD`（只有 `N_TTY`）、master 上的 `TIOCGPTN`、`TIOCSPTLCK`、
 `TIOCGPTLCK`、`TIOCGPTPEER`（`core/fd/sys_file.c` 调 `kernel_pty_open_peer`，会话首进程不带
-`O_NOCTTY` 时取得它作控制终端）。其余是 `ENOTTY`。
+`O_NOCTTY` 时取得它作控制终端）。`TCGETS2`、`TCSETS2`/`TCSETSW2`/`TCSETSF2` 是 `struct termios2`
+（`KernelTermios2`）：设置只取前面的 `struct termios`，读出的速度按波特率代码算（`kernel_tty_termios2`，
+`CIBAUD` 为 0 时输入速度同输出），`BOTHER` 自定的速度不保存，读出 0。其余是 `ENOTTY`。
 
 信号驱动 I/O（`F_SETOWN`、`F_SETSIG`、`O_ASYNC`，`core/fd/fasync.h`）记在共享的端点里（`KernelPtyEnd.async`）：对端写来可读的东西（replica 的输出、键入成行的输入、回显）时发 `POLL_IN`，读走后有了空间时发 `POLL_OUT`；关闭和挂断不发，和 Linux 的 `pty_close`、`tty_vhangup` 一样（smoke 的 `async-terminal`）。
 
@@ -327,6 +329,9 @@ IndexedDB 来、编译完，shell 启动，翻译器启动和每次构建，运�
   `O_NONBLOCK` 之外的 `TIOCEXCL` 排他。
 - 经 `sendfile`、`splice` 写到 master 的字节照样进行规程（它们走 `write`），但 `copy_between`
   在满时仍然就地等（34 第 13.1 节）。
+- master 写入时行规程的输入满了就是 `EAGAIN`（或等）：Linux 先放进端口的 flip 缓冲区（几十 KiB），行规程
+  有空时再取，所以一次写 4100 字节能成功（gVisor `NoncanonBigWrite`、`SwitchNoncanonToCanon*Big`、`CanonDiscard`）。
+  要做就在 `KernelPty` 里加这一级队列，快照格式随之加一项。
 - 快照：描述符是 core 伪终端的进程不能快照（`vmia snapshot` 说 `descriptor N (/dev/pts/M) cannot be saved`），行规程的状态还没有存的格式。
 - `stat` 的时间是 0。
 

@@ -182,8 +182,12 @@ static int64_t blob_write(void *object, const void *buffer, size_t length, unsig
     return -LINUX_EACCES;
 }
 
+// A /proc file is one of Linux's seq_files, whose seq_lseek takes SEEK_SET and SEEK_CUR only: its
+// end is not known before it is read. A /sys attribute (kernfs) has generic_file_llseek's end.
 static int64_t blob_lseek(void *object, int64_t offset, int whence) {
-    return kernel_text_lseek(&((Blob *)object)->text, offset, whence);
+    Blob *blob = object;
+    if (whence == 2 && blob->fs_magic == LINUX_PROC_SUPER_MAGIC) return -LINUX_EINVAL;
+    return kernel_text_lseek(&blob->text, offset, whence);
 }
 
 static int blob_get_flags(void *object) { return (int)kernel_text_flags(&((Blob *)object)->text); }
@@ -422,8 +426,11 @@ static int64_t listing_getdents(void *object, void *buffer, size_t capacity) {
     return moved < 0 ? moved : (int64_t)written;
 }
 
+// A generated directory's size is 0 (listing_stat), so SEEK_END is SEEK_SET, as Linux's
+// generic_file_llseek has it for /proc and /sys directories.
 static int64_t listing_lseek(void *object, int64_t offset, int whence) {
     Listing *listing = object;
+    if (whence == 2) whence = 0;
     if (whence == 0 && offset >= 0 && (uint64_t)offset <= listing->count) return listing_move(listing, (size_t)offset);
     if (whence == 1 && offset == 0) return listing_tell(listing);
     return -LINUX_EINVAL;

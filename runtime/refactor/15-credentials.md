@@ -256,6 +256,10 @@ need (the default root does), except where the rule still applies to root (execu
 execute bit, sticky directories, chmod and chown of others' files need `CAP_FOWNER`, which root
 has).
 
+A write to `/proc/PID/uid_map`, `gid_map` or `setgroups` (`core/fs/proc_userns.c`) is read as a C
+string, as Linux's `memdup_user_nul`: a NUL ends it, so `write(fd, "deny", sizeof "deny")` is
+`deny` (gVisor `proc_pid_uid_gid_map_test`, all that pass natively).
+
 ## 6. Set-user-ID and set-group-ID programs
 
 Off by default: the bits are kept and shown, and `execve` ignores them, as on a `nosuid` mount.

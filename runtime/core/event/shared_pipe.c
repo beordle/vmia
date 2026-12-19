@@ -505,7 +505,7 @@ static int file_snapshot(void *object, SnapshotWriter *out) {
     unsigned flags = end->flags;
     uint16_t count = (flags & KOPEN_ACCMODE) == KOPEN_WRONLY ? 0 : pipe->data.count;
     const GuestFileAsync *async = &end->async;
-    int has_async = async->async || async->owner || async->owner_type != LINUX_F_OWNER_TID || async->signal;
+    int has_async = kernel_fasync_set_up(async);
     unsigned version = has_async ? PIPE_SNAPSHOT_ASYNC_ID : PIPE_SNAPSHOT_REOPEN;
     snapshot_put_u32(out, KERNEL_SNAPSHOT_KIND(KERNEL_SNAPSHOT_FILE_PIPE, version));
     snapshot_put_u64(out, pipe->inode);
@@ -515,14 +515,9 @@ static int file_snapshot(void *object, SnapshotWriter *out) {
     snapshot_put_u32(out, pipe->gid);
     snapshot_put_u16(out, pipe->mode);
     if (has_async) {
-        snapshot_put_u8(out, (uint8_t)async->async);
-        snapshot_put_u8(out, (uint8_t)async->owner_type);
-        snapshot_put_u8(out, (uint8_t)async->signal);
-        snapshot_put_u32(out, (uint32_t)async->owner);
-        snapshot_put_u32(out, (uint32_t)async->fd);
-        snapshot_put_u32(out, async->owner_uid);
-        snapshot_put_u32(out, async->owner_euid);
-        snapshot_put_u64(out, async->owner_identity);
+        uint8_t record[KERNEL_FASYNC_RECORD];
+        kernel_fasync_encode(async, record);
+        snapshot_put_bytes(out, record, sizeof(record));
     }
     snapshot_put_u16(out, count);
     const uint8_t *bytes = file->instance->pipe_payloads->bytes;
@@ -795,18 +790,11 @@ static int read_pipe_record(SnapshotReader *in, uint32_t version, SharedPipeReco
     record->gid = snapshot_get_u32(in);
     record->mode = version >= PIPE_SNAPSHOT_MODE ? snapshot_get_u16(in) : KERNEL_PIPE_DEFAULT_MODE;
     if (version >= PIPE_SNAPSHOT_ASYNC) {
-        GuestFileAsync *async = &record->async;
-        async->async = snapshot_get_u8(in);
-        async->owner_type = snapshot_get_u8(in);
-        async->signal = snapshot_get_u8(in);
-        uint32_t owner = snapshot_get_u32(in), fd = snapshot_get_u32(in);
-        async->owner_uid = snapshot_get_u32(in);
-        async->owner_euid = snapshot_get_u32(in);
-        if (version >= PIPE_SNAPSHOT_ASYNC_ID) async->owner_identity = snapshot_get_u64(in);
-        if (async->async > 1 || async->owner_type > LINUX_F_OWNER_PGRP || async->signal > 64 ||
-            owner > INT32_MAX || fd >= GUEST_FD_LIMIT) return -LINUX_EINVAL;
-        async->owner = (int32_t)owner;
-        async->fd = (int32_t)fd;
+        int identity = version >= PIPE_SNAPSHOT_ASYNC_ID;
+        uint8_t bytes[KERNEL_FASYNC_RECORD];
+        snapshot_get_bytes(in, bytes, identity ? KERNEL_FASYNC_RECORD : KERNEL_FASYNC_RECORD_OLD);
+        int error = in->error ? in->error : kernel_fasync_decode(bytes, identity, &record->async);
+        if (error) return error;
     }
     return in->error;
 }

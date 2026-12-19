@@ -83,6 +83,20 @@ int kernel_files_pipe(struct Instance *instance, GuestFdTable *files, const Gues
 // dropped while the file waits (KernelFiles.block).
 int64_t kernel_files_transfer(KernelFiles *files, GuestFileDescription *file, const GuestMemory *memory,
                               const GuestIOVec *vectors, size_t count, int writing, int scalar);
+// The open file a system call on descriptor `fd` works on (a reference given back with
+// guest_file_release). A call that parked (core/event/park.h) runs again on the file its first run
+// found, as Linux's fdget holds that file for the whole call: a close or dup2 of the descriptor
+// while the call waits changes nothing for it. `which` tells a call's files apart: 0 for its only
+// one or a copy's source, 1 for a copy's target.
+struct KernelTask;
+int kernel_call_file_use(struct KernelTask *task, GuestFdTable *table, int fd, unsigned which,
+                         GuestFileDescription **out);
+// Has the park keep `file` as the call's file `which`, for its run again.
+int kernel_call_file_keep(struct KernelTask *task, unsigned which, GuestFileDescription *file);
+// After the call ran on its one `file` with the park open since `was_open` (kernel_park_open): a
+// call that parks keeps `file`; `result` back, or an errno if it cannot.
+int64_t kernel_call_file_park(struct KernelTask *task, int was_open, GuestFileDescription *file, int64_t result);
+
 // pread, pwrite, preadv, pwritev and their v2 forms at an offset: the same, at file offset
 // `offset` (not negative), the file's own offset untouched. Check the description before the buffers.
 int kernel_file_positioned_error(const GuestFdResource *resource, int writing);

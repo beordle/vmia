@@ -1142,25 +1142,60 @@ static void mark_all_locked(GuestMemory *memory, unsigned set) {
     memory->stack.permissions = (memory->stack.permissions & ~(unsigned)GUEST_LOCKED) | set;
 }
 
-int mm_lock(GuestMemory *memory, uint64_t start, uint64_t length, int lock) {
+// The bytes of `region` in [start, end) when (its permissions & mask) == value, else 0.
+static uint64_t region_bytes_where(const GuestRegion *region, uint64_t start, uint64_t end, unsigned mask,
+                                   unsigned value) {
+    uint64_t low = region->start.value > start ? region->start.value : start;
+    uint64_t high = region->start.value + region->size < end ? region->start.value + region->size : end;
+    return low < high && (region->permissions & mask) == value ? high - low : 0;
+}
+
+uint64_t mm_bytes_where(const GuestMemory *memory, uint64_t start, uint64_t size, unsigned mask, unsigned value) {
+    uint64_t end = size > UINT64_MAX - start ? UINT64_MAX : start + size;
+    uint64_t bytes = memory->stack.size ? region_bytes_where(&memory->stack, start, end, mask, value) : 0;
+    for (const GuestRegion *r = guest_region_next(memory, NULL); r; r = guest_region_next(memory, r))
+        bytes += region_bytes_where(r, start, end, mask, value);
+    return bytes;
+}
+
+int mm_lock_future_ok(const GuestMemory *memory, uint64_t more, uint64_t limit) {
+    if (limit == MM_LOCK_UNLIMITED) return 1;
+    uint64_t locked = mm_bytes_where(memory, 0, UINT64_MAX, GUEST_LOCKED, GUEST_LOCKED);
+    return more <= limit && locked <= limit - more;
+}
+
+int mm_lock(GuestMemory *memory, uint64_t start, uint64_t length, uint64_t flags, uint64_t limit) {
     uint64_t mask = memory->page_size - 1, first = start & ~mask, extra = start - first;
     if (length > UINT64_MAX - extra - mask) return -LINUX_EINVAL;
     uint64_t size = (length + extra + mask) & ~mask;
     if (size > UINT64_MAX - first) return -LINUX_EINVAL;
+    if (flags && !limit) return -LINUX_EPERM;
     if (!size) return 0;
     if (guest_memory_prefix(memory, (GuestAddress){first}, (size_t)size, 0) != size) return -LINUX_ENOMEM;
-    unsigned set = lock ? GUEST_LOCKED : 0;
+    // What is locked in the range already is not counted twice (count_mm_mlocked_page_nr).
+    if (flags && !mm_lock_future_ok(memory, size - mm_bytes_where(memory, first, size, GUEST_LOCKED, GUEST_LOCKED),
+                                    limit))
+        return -LINUX_ENOMEM;
+    unsigned set = flags ? GUEST_LOCKED : 0;
     int error = record(memory, first, size, RECORD_FLAGS, set, GUEST_LOCKED, no_object, 0, NULL, 0, (GuestMapping){0});
     if (!error && stack_overlap(memory, first, size) > 0)
         memory->stack.permissions = (memory->stack.permissions & ~(unsigned)GUEST_LOCKED) | set;
+    // Populating the range (__mm_populate) fails on a page no access reaches.
+    const unsigned access = GUEST_READ | GUEST_WRITE | GUEST_EXEC;
+    if (!error && (flags & MM_LOCK_CURRENT) && !(flags & MM_LOCK_ONFAULT) && mm_bytes_where(memory, first, size, access, 0))
+        error = -LINUX_ENOMEM;
     return error;
 }
 
-void mm_lock_all(GuestMemory *memory, uint64_t flags) {
+int mm_lock_all(GuestMemory *memory, uint64_t flags, uint64_t limit) {
+    if (flags && !limit) return -LINUX_EPERM;
+    if ((flags & MM_LOCK_CURRENT) && limit != MM_LOCK_UNLIMITED && mm_bytes_where(memory, 0, UINT64_MAX, 0, 0) > limit)
+        return -LINUX_ENOMEM;
     memory->default_flags = (memory->default_flags & ~(unsigned)GUEST_LOCKED) |
                             (flags & MM_LOCK_FUTURE ? GUEST_LOCKED : 0);
-    if (flags == MM_LOCK_FUTURE) return;
+    if (flags == MM_LOCK_FUTURE) return 0;
     mark_all_locked(memory, flags & MM_LOCK_CURRENT ? GUEST_LOCKED : 0);
+    return 0;
 }
 
 void mm_forked(GuestMemory *memory) {

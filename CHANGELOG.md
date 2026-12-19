@@ -75,6 +75,10 @@ The first public development line. Everything below is new to users of this repo
   `sched_setattr`/`sched_getattr`, `ioprio_set`/`ioprio_get`, `personality` and `readahead`; a
   thread's scheduling policy, priority, nice value and CPU affinity are kept per thread (one
   thread can set another's), inherited by its children and saved in snapshots.
+- Signal-driven I/O (`F_SETOWN`, `F_SETSIG`, `O_ASYNC`, and `FIOSETOWN`/`SIOCSPGRP`/`FIOGETOWN`/
+  `SIOCGPGRP` through `ioctl`) on AF_UNIX sockets: `SIGIO` when data or a connection arrives and when
+  the peer shuts down or closes, kept in snapshots. `statx` reports `STATX_MNT_ID` and
+  `STATX_ATTR_MOUNT_ROOT` for a path; terminals answer `TCGETS2` and `TCSETS2`/`TCSETSW2`/`TCSETSF2`.
 
 ### Changed
 
@@ -136,6 +140,18 @@ The first public development line. Everything below is new to users of this repo
   need `CAP_NET_ADMIN`; `SCM_CREDENTIALS` naming a process that does not exist fails with `ESRCH`.
 - A guest no longer crashes vmia when one thread opens a path while another unmounts the file
   system it is on.
+- `RLIMIT_MEMLOCK` is enforced: `mlock`, `mlockall`, `mmap` with `MAP_LOCKED` and growing a locked
+  mapping fail as on Linux for a process without `CAP_IPC_LOCK`; `mlock` of `PROT_NONE` memory fails
+  with `ENOMEM`.
+- `sendfile` copies until the source file ends (a file sent to itself grows as Linux's does), and
+  refuses a negative count and a directory with `EINVAL`.
+- A path through a directory that does not exist fails with `ENOENT` even when `..` follows it
+  (`/missing/../tmp`); `truncate` and `ftruncate` clear the set-user-ID bit on in-memory files;
+  `getdents` with a buffer that is only partly writable fails with `EFAULT`; `lseek(SEEK_END)` on
+  `/proc` files fails with `EINVAL`; a write to `/proc/self/uid_map`, `gid_map` or `setgroups` ends
+  at a NUL.
+- A blocking `read`, `write`, `ioctl`, `sendfile` or `splice` that another thread's `close` races
+  keeps working on the file it started with, as on Linux.
 
 ### Known limitations
 

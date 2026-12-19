@@ -1128,7 +1128,7 @@ static void gap_edges(void) {
     CHECK_EQ(calls.at[2], 6 * PAGE);
     // Bulk flag changes can make regions outside the next edit mergeable.
     CHECK_EQ(mm_record_map(&m, 3 * PAGE, PAGE, RW | GUEST_LOCKED), 0);
-    mm_lock_all(&m, 0);
+    CHECK_EQ(mm_lock_all(&m, 0, MM_LOCK_UNLIMITED), 0);
     CHECK_EQ(mm_record_unmap(&m, 200 * PAGE, PAGE), 0);
     CHECK_EQ(guest_region_at(&m, 0)->size, 2 * PAGE);
     // Loader handoff materializes exactly the in-order sequence.

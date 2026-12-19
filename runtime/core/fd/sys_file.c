@@ -26,6 +26,7 @@
 #include "core/task/clock.h"
 #include "abi/darwin/sandbox.h"
 
+#include <assert.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -39,6 +40,7 @@ enum {
     MODE_DIRECTORY = 0040000,
     MODE_CHARACTER = 0020000,
     MODE_FIFO = 0010000,
+    MODE_SETUID = 04000,
     MODE_SETGID = 02000,
     MODE_SETUGID = 06000,
 };
@@ -204,6 +206,11 @@ static int use_file(KernelFiles *files, int fd, GuestFileDescription **out) {
     return guest_fd_use(files->table, fd, out);
 }
 
+// use_file for a call that may park on the file (kernel_call_file_use): its file `which`.
+static int use_call_file(KernelFiles *files, int fd, unsigned which, GuestFileDescription **out) {
+    return kernel_call_file_use(kernel_current, files->table, fd, which, out);
+}
+
 static int stat_file(KernelFiles *files, int fd, KernelStat *out) {
     GuestFileDescription *file;
     int error = use_file(files, fd, &file);
@@ -213,9 +220,19 @@ static int stat_file(KernelFiles *files, int fd, KernelStat *out) {
     return error;
 }
 
+// Where a stat's file is in the mount tree, for statx: its mount's id (KernelMount.mountinfo_id,
+// as /proc/self/mountinfo numbers it; 0 where it is not known, as of an open file, which keeps no
+// mount) and whether the file is that mount's root (KernelPath.mount_root).
+typedef struct {
+    uint32_t mount_id;
+    int mount_root;
+} StatPlace;
+
 static int stat_name(KernelFiles *files, int dirfd, char name[KERNEL_PATH_MAX], uint64_t flags,
-                     KernelStat *out, const KernelMount **mount, char *absolute, size_t capacity) {
+                     KernelStat *out, const KernelMount **mount, StatPlace *place, char *absolute,
+                     size_t capacity) {
     if (mount) *mount = NULL;
+    if (place) *place = (StatPlace){0};
     if (!*name && (flags & KERNEL_AT_EMPTY_PATH) && dirfd != KERNEL_AT_FDCWD)
         return stat_file(files, dirfd, out);
     KernelPath path;
@@ -236,6 +253,7 @@ again:
     if (!error && path.trailing_slash && !is_directory(out)) error = -LINUX_ENOTDIR;
     if (!error && absolute) error = kernel_path_guest_name(&path, absolute, capacity);
     if (mount) *mount = path.mount;
+    if (place && !error) *place = (StatPlace){path.mountinfo_id, path.mount_root && !*path.rest};
     kernel_path_release(&path);
     return error;
 }
@@ -245,12 +263,12 @@ static int stat_at(KernelFiles *files, const GuestMemory *memory, uint64_t dirfd
     char name[KERNEL_PATH_MAX];
     int error = guest_copy_string(memory, address, name, sizeof(name));
     if (error) return error;
-    return stat_name(files, (int)dirfd, name, flags, out, mount, NULL, 0);
+    return stat_name(files, (int)dirfd, name, flags, out, mount, NULL, NULL, 0);
 }
 
 int kernel_files_stat_named(KernelFiles *files, int dirfd, char name[KERNEL_PATH_MAX], unsigned flags,
                             KernelStat *out, const KernelMount **mount, char *absolute, size_t capacity) {
-    return stat_name(files, dirfd, name, flags, out, mount, absolute, capacity);
+    return stat_name(files, dirfd, name, flags, out, mount, NULL, absolute, capacity);
 }
 
 int kernel_files_stat_at(KernelFiles *files, const GuestMemory *memory, int dirfd, uint64_t address,
@@ -760,13 +778,23 @@ static int64_t sys_statx(KernelFiles *files, const GuestMemory *memory, const ui
                              KERNEL_AT_STATX_SYNC_TYPE)) ||
         (flags & KERNEL_AT_STATX_SYNC_TYPE) == KERNEL_AT_STATX_SYNC_TYPE || (args[3] & UINT64_C(0x80000000)))
         return -LINUX_EINVAL;
+    char name[KERNEL_PATH_MAX];
+    int error = guest_copy_string(memory, args[1], name, sizeof(name));
+    if (error) return error;
     KernelStat status;
-    int error = stat_at(files, memory, args[0], args[1], flags, &status, NULL);
+    StatPlace place;
+    error = stat_name(files, (int)args[0], name, flags, &status, NULL, &place, NULL, 0);
     if (error) return error;
     LinuxStatx value;
     status.uid = kernel_cred_guest_id(kernel_current, KERNEL_UID_MAP, status.uid);
     status.gid = kernel_cred_guest_id(kernel_current, KERNEL_GID_MAP, status.gid);
     abi_encode_statx(&status, &value);
+    if (place.mount_id) { // Linux tells both whatever the mask asks
+        value.stx_mask |= LINUX_STATX_MNT_ID;
+        value.stx_mnt_id = place.mount_id;
+        value.stx_attributes_mask |= LINUX_STATX_ATTR_MOUNT_ROOT;
+        if (place.mount_root) value.stx_attributes |= LINUX_STATX_ATTR_MOUNT_ROOT;
+    }
     return put(memory, args[4], &value, sizeof(value));
 }
 
@@ -1725,19 +1753,25 @@ static int64_t sys_getdents(KernelFiles *files, const GuestMemory *memory, const
         guest_file_release(file);
         return flags;
     }
-    size_t capacity = args[2] < GUEST_STREAM_CHUNK ? (size_t)args[2] : GUEST_STREAM_CHUNK;
+    // The count is an int's worth (Linux's getdents, which counts what is left in an int). Linux
+    // copies record by record and stops at the first it cannot copy: what is writable of the buffer
+    // is what records go in, and a first record that does not fit there for a fault is EFAULT.
+    uint32_t count = (uint32_t)args[2];
+    size_t asked = count < GUEST_STREAM_CHUNK ? count : GUEST_STREAM_CHUNK;
+    size_t capacity = guest_memory_prefix(memory, (GuestAddress){args[1]}, asked, GUEST_WRITE);
     // A C library's usual buffer (musl's 2 KiB, glibc's 32 KiB) on the stack when it is small.
     unsigned char small[4096];
     void *buffer = NULL;
     int64_t result = !resource->ops || !resource->ops->getdents ? -LINUX_ENOTDIR
-                     : guest_memory_prefix(memory, (GuestAddress){args[1]}, capacity, GUEST_WRITE) != capacity
-                         ? -LINUX_EFAULT
+                     : count > INT32_MAX ? -LINUX_EINVAL
+                     : asked && !capacity ? -LINUX_EFAULT
                      : !(buffer = capacity <= sizeof(small) ? small : malloc(capacity)) ? -LINUX_ENOMEM
                                                                                           : 0;
     if (!result) {
         guest_file_position_lock(file);
         result = resource->ops->getdents(resource->metadata, buffer, capacity);
         guest_file_position_unlock(file);
+        if (result == -LINUX_EINVAL && capacity < asked) result = -LINUX_EFAULT;
     }
     guest_file_release(file);
     if (result > 0 && args[3]) old_dirents(buffer, (size_t)result);
@@ -1854,10 +1888,27 @@ static int set_open_flags(const GuestFdResource *resource, unsigned flags) {
     return resource->ops && resource->ops->set_flags ? resource->ops->set_flags(resource->metadata, flags) : 0;
 }
 
+// What a change of a regular file's size takes from it, as Linux's do_truncate does
+// (setattr_should_drop_suidgid): its set-user-ID bit, and its set-group-ID bit where group execute
+// makes it one, unless the caller has CAP_FSETID. A file system with an owner of its own (the
+// host's) may have dropped them itself; one in the kernel's memory (tmpfs) has not. Linux drops
+// them in the change itself, which no owner check stands in front of: a file system that refuses
+// this chmod leaves them (best effort).
+static void drop_setugid(const GuestFdResource *resource) {
+    const KernelFileOps *ops = resource->ops;
+    KernelStat status;
+    if (!ops || !ops->chmod || stat_resource(resource, &status) || (status.mode & MODE_TYPE) != MODE_REGULAR) return;
+    uint32_t drop = (status.mode & MODE_SETUID) | ((status.mode & (MODE_SETGID | 010)) == (MODE_SETGID | 010) ? MODE_SETGID : 0);
+    if (drop && !kernel_cred_capable(caller(), KERNEL_CAP_FSETID))
+        (void)ops->chmod(resource->metadata, status.mode & 07777 & ~drop);
+}
+
 static int64_t sys_ftruncate(KernelFiles *files, const uint64_t args[6]) {
     if ((int64_t)args[1] < 0) return -LINUX_EINVAL;
     WITH_SLOT(files, args[0], ftruncate, -LINUX_EINVAL)
-    return resource->ops->ftruncate(object, (int64_t)args[1]);
+    int64_t result = resource->ops->ftruncate(object, (int64_t)args[1]);
+    if (!result) drop_setugid(resource);
+    return result;
 }
 
 // truncate: the file at the path, opened for writing as Linux requires of it, is cut to length.
@@ -1894,6 +1945,7 @@ static int64_t sys_truncate(KernelFiles *files, const GuestMemory *memory, const
     if (!error)
         error = resource->ops && resource->ops->ftruncate ? resource->ops->ftruncate(resource->metadata, (int64_t)args[1])
                                                           : -LINUX_EINVAL;
+    if (!error) drop_setugid(resource);
     kernel_opened_release(&opened);
     return error;
 }
@@ -2233,25 +2285,49 @@ static int64_t sys_fcntl(KernelFiles *files, const GuestMemory *memory, const ui
 
 static void release_file(void *file);
 
-// A parked device ioctl keeps its original description even if another thread
-// closes or reuses its descriptor while the ioctl is asleep.
-static const char ioctl_park_tag;
+// A socket, of whatever kind: what Linux's sock_ioctl serves (its stat says S_IFSOCK).
+static int is_socket(const GuestFdResource *resource) {
+    KernelStat status;
+    return !stat_resource(resource, &status) && (status.mode & MODE_TYPE) == MODE_SOCKET;
+}
+
+// What the park keeps of a call's open files (kernel_call_file_use): one tag for each.
+static const char call_file_tags[2];
+
+// The call's file `which` that its parked run kept, NULL when it did not park with one.
+static GuestFileDescription *parked_call_file(KernelTask *task, unsigned which) {
+    assert(which < sizeof(call_file_tags));
+    return kernel_park_again(task) ? kernel_park_reclaim(task, &call_file_tags[which]) : NULL;
+}
+
+int kernel_call_file_use(KernelTask *task, GuestFdTable *table, int fd, unsigned which, GuestFileDescription **out) {
+    GuestFileDescription *parked = parked_call_file(task, which);
+    if (parked) {
+        *out = parked; // the reference the park kept
+        return 0;
+    }
+    return guest_fd_use(table, fd, out);
+}
+
+int kernel_call_file_keep(KernelTask *task, unsigned which, GuestFileDescription *file) {
+    assert(which < sizeof(call_file_tags));
+    return kernel_park_keep(task, guest_file_retain(file), release_file, &call_file_tags[which]);
+}
+
+int64_t kernel_call_file_park(KernelTask *task, int was_open, GuestFileDescription *file, int64_t result) {
+    kernel_park_close(task, was_open);
+    if (result != KERNEL_PARK) return result;
+    int error = kernel_call_file_keep(task, 0, file);
+    return error ? error : result;
+}
 
 static int64_t device_ioctl(GuestFileDescription *description, const GuestMemory *memory,
                              uint32_t request, uint64_t argument) {
     KernelTask *task = kernel_current;
     const GuestFdResource *resource = guest_file_resource(description);
     int was_open = kernel_park_open(task);
-    if (kernel_park_may(task)) {
-        int error = kernel_park_keep(task, guest_file_retain(description), release_file, &ioctl_park_tag);
-        if (error) {
-            kernel_park_close(task, was_open);
-            guest_file_release(description);
-            return error;
-        }
-    }
     int64_t result = resource->ops->ioctl_guest(resource->metadata, memory, request, argument);
-    kernel_park_close(task, was_open);
+    result = kernel_call_file_park(task, was_open, description, result);
     guest_file_release(description);
     return result;
 }
@@ -2264,7 +2340,8 @@ static int64_t sys_ioctl(KernelFiles *files, const GuestMemory *memory, const ui
         int output;
     } requests[] = {
         {KERNEL_TCGETS, 36, 1},    {KERNEL_TCSETS, 36, 0},    {KERNEL_TCSETSW, 36, 0},
-        {KERNEL_TCSETSF, 36, 0},   {KERNEL_TIOCGPGRP, 4, 1},  {KERNEL_TIOCSPGRP, 4, 0},
+        {KERNEL_TCSETSF, 36, 0},   {KERNEL_TCGETS2, 44, 1},   {KERNEL_TCSETS2, 44, 0},
+        {KERNEL_TCSETSW2, 44, 0},  {KERNEL_TCSETSF2, 44, 0},  {KERNEL_TIOCGPGRP, 4, 1},  {KERNEL_TIOCSPGRP, 4, 0},
         {KERNEL_TIOCGWINSZ, 8, 1}, {KERNEL_TIOCSWINSZ, 8, 0}, {KERNEL_FIONREAD, 4, 1},
         {KERNEL_SIOCGSTAMP, 16, 1}, {KERNEL_SIOCGSTAMPNS, 16, 1},
         {KERNEL_SIOCGSTAMP_NEW, 16, 1}, {KERNEL_SIOCGSTAMPNS_NEW, 16, 1},
@@ -2287,7 +2364,7 @@ static int64_t sys_ioctl(KernelFiles *files, const GuestMemory *memory, const ui
         {KERNEL_NS_GET_NSTYPE, 0, 0}, {KERNEL_NS_GET_OWNER_UID, 4, 1},
     };
     uint32_t request = (uint32_t)args[1];
-    GuestFileDescription *parked = kernel_current ? kernel_park_reclaim(kernel_current, &ioctl_park_tag) : NULL;
+    GuestFileDescription *parked = parked_call_file(kernel_current, 0);
     if (parked) return device_ioctl(parked, memory, request, args[2]);
     int fd = (int)args[0];
     const GuestFdResource *resource = guest_fd_get(files->table, fd);
@@ -2312,6 +2389,24 @@ static int64_t sys_ioctl(KernelFiles *files, const GuestMemory *memory, const ui
         unsigned flags = enable ? (unsigned)current | KOPEN_FASYNC : (unsigned)current & ~KOPEN_FASYNC;
         return set_open_flags(resource, flags);
     }
+    // A socket's owner by ioctl, as fcntl's F_SETOWN and F_GETOWN (core/fd/fasync.h) set and read it;
+    // on any other file these are not ioctls of its.
+    case KERNEL_FIOSETOWN:
+    case KERNEL_SIOCSPGRP:
+        if (is_socket(resource) && kernel_current) {
+            int32_t owner;
+            if (get(memory, args[2], &owner, sizeof(owner))) return -LINUX_EFAULT;
+            return kernel_fasync_fcntl(kernel_current, files->table, memory, fd, LINUX_F_SETOWN, (uint64_t)(int64_t)owner);
+        }
+        break;
+    case KERNEL_FIOGETOWN:
+    case KERNEL_SIOCGPGRP:
+        if (is_socket(resource) && kernel_current) {
+            // The owner, a group's as its id negated, as F_GETOWN answers it: never an error here.
+            int32_t value = (int32_t)kernel_fasync_fcntl(kernel_current, files->table, memory, fd, LINUX_F_GETOWN, 0);
+            return put(memory, args[2], &value, sizeof(value)) ? -LINUX_EFAULT : 0;
+        }
+        break;
     }
     // Generic descriptor controls and read-only terminal geometry do not require a vnode ioctl grant.
     if (request != KERNEL_FIONREAD && request != KERNEL_TIOCGWINSZ && resource->kind != GUEST_FILE_SOCKET) {
@@ -2356,7 +2451,8 @@ static int64_t sys_ioctl(KernelFiles *files, const GuestMemory *memory, const ui
             return -LINUX_EFAULT;
         return result;
     }
-    case KERNEL_TCSETS: case KERNEL_TCSETSW: case KERNEL_TCSETSF: {
+    case KERNEL_TCSETS: case KERNEL_TCSETSW: case KERNEL_TCSETSF:
+    case KERNEL_TCSETS2: case KERNEL_TCSETSW2: case KERNEL_TCSETSF2: {
         int error = kernel_terminal_access(kernel_current, resource, KERNEL_TERMINAL_CHANGE);
         if (error) return error;
         break;
@@ -2669,6 +2765,11 @@ static int64_t copy_between(const KernelFiles *files, const CopyEnd *from, const
                                          length);
         if (copied != -LINUX_EXDEV) return copied;
     }
+    // A regular file's short read is no end: the copy reads on until a read finds none, as Linux's
+    // splice_direct_to_actor (a file copied into itself grows as it is read). Other sources end it.
+    KernelStat source;
+    int to_end = from->take == COPY_READ && !stat_resource(from->resource, &source) &&
+                 (source.mode & MODE_TYPE) == MODE_REGULAR;
     size_t chunk = length < COPY_CHUNK ? length : COPY_CHUNK, done = 0;
     unsigned char *buffer = kernel_call_alloc(chunk);
     if (!buffer) return -LINUX_ENOMEM;
@@ -2702,7 +2803,7 @@ static int64_t copy_between(const KernelFiles *files, const CopyEnd *from, const
             }
             break;
         }
-        if ((size_t)got < want) break;
+        if ((size_t)got < want && !to_end) break;
     }
     kernel_call_free(buffer);
     return done ? (int64_t)done : error;
@@ -2735,8 +2836,8 @@ static int64_t copy_parking(const KernelFiles *files, const GuestMemory *memory,
     if (task) kernel_park_close(task, was_open);
     if (result == KERNEL_PARK) {
         // The wait may be the source's (a splice from a pipe waits for data): both files stay.
-        int error = kernel_park_keep(task, guest_file_retain(to->file), release_file, NULL);
-        if (!error) error = kernel_park_keep(task, guest_file_retain(from->file), release_file, NULL);
+        int error = kernel_call_file_keep(task, 1, to->file);
+        if (!error) error = kernel_call_file_keep(task, 0, from->file);
         if (!error && offset_at && put(memory, offset_at, from->offset, sizeof(*from->offset))) error = -LINUX_EFAULT;
         // Not parked after all: what was copied is the answer, as a wait a signal ends.
         return error ? (already ? already : error) : KERNEL_PARK;
@@ -2790,9 +2891,9 @@ static int copy_facts(const GuestFdResource *resource, CopyFacts *out) {
 // open file.
 static int64_t sys_sendfile(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
     GuestFileDescription *out_file, *in_file;
-    int64_t result = use_file(files, (int)(uint32_t)args[1], &in_file);
+    int64_t result = use_call_file(files, (int)(uint32_t)args[1], 0, &in_file);
     if (result) return result;
-    if ((result = use_file(files, (int)(uint32_t)args[0], &out_file))) {
+    if ((result = use_call_file(files, (int)(uint32_t)args[0], 1, &out_file))) {
         guest_file_release(in_file);
         return result;
     }
@@ -2803,7 +2904,12 @@ static int64_t sys_sendfile(KernelFiles *files, const GuestMemory *memory, const
     else if ((out_flags & KOPEN_ACCMODE) == KOPEN_RDONLY) result = -LINUX_EBADF;
     else if (out_flags & KOPEN_APPEND) result = -LINUX_EINVAL;
     else if ((result = kernel_file_positioned_error(in, 0))) result = result == -LINUX_EBADF ? result : -LINUX_EINVAL;
+    else if ((int64_t)args[3] < 0) result = -LINUX_EINVAL; // rw_verify_area
     else result = copy_offset(memory, args[2], &offset, -LINUX_EINVAL);
+    // A directory has nothing to splice from (no splice_read): EINVAL, not read's EISDIR.
+    KernelStat in_status;
+    if (!result && !stat_resource(in, &in_status) && (in_status.mode & MODE_TYPE) == MODE_DIRECTORY)
+        result = -LINUX_EINVAL;
     size_t count = args[3] > COPY_MAX ? COPY_MAX : (size_t)args[3];
     if (!result && count) {
         CopyEnd from = {in_file, in, args[2] ? &offset : NULL, COPY_WAITS, COPY_READ},
@@ -2843,9 +2949,9 @@ static int64_t copy_position(const CopyEnd *end) {
 static int64_t sys_copy_file_range(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
     if (args[5]) return -LINUX_EINVAL;
     GuestFileDescription *in_file, *out_file;
-    int64_t result = use_file(files, (int)(uint32_t)args[0], &in_file);
+    int64_t result = use_call_file(files, (int)(uint32_t)args[0], 0, &in_file);
     if (result) return result;
-    if ((result = use_file(files, (int)(uint32_t)args[2], &out_file))) {
+    if ((result = use_call_file(files, (int)(uint32_t)args[2], 1, &out_file))) {
         guest_file_release(in_file);
         return result;
     }
@@ -2925,9 +3031,9 @@ static int64_t sys_splice(KernelFiles *files, const GuestMemory *memory, const u
     if (!args[4]) return 0;
     if (args[5] & ~(uint64_t)SPLICE_F_ALL) return -LINUX_EINVAL;
     GuestFileDescription *in_file, *out_file;
-    int64_t result = use_file(files, (int)(uint32_t)args[0], &in_file);
+    int64_t result = use_call_file(files, (int)(uint32_t)args[0], 0, &in_file);
     if (result) return result;
-    if ((result = use_file(files, (int)(uint32_t)args[2], &out_file))) {
+    if ((result = use_call_file(files, (int)(uint32_t)args[2], 1, &out_file))) {
         guest_file_release(in_file);
         return result;
     }
@@ -2967,9 +3073,9 @@ static int64_t sys_tee(KernelFiles *files, const GuestMemory *memory, const uint
     if (args[3] & ~(uint64_t)SPLICE_F_ALL) return -LINUX_EINVAL;
     if (!args[2]) return 0;
     GuestFileDescription *in_file, *out_file;
-    int64_t result = use_file(files, (int)(uint32_t)args[0], &in_file);
+    int64_t result = use_call_file(files, (int)(uint32_t)args[0], 0, &in_file);
     if (result) return result;
-    if ((result = use_file(files, (int)(uint32_t)args[1], &out_file))) {
+    if ((result = use_call_file(files, (int)(uint32_t)args[1], 1, &out_file))) {
         guest_file_release(in_file);
         return result;
     }
@@ -3305,9 +3411,9 @@ int64_t kernel_files_sendfile_bsd(KernelFiles *files, const GuestMemory *memory,
     if (requested_len < 0) return -LINUX_EINVAL;
 
     GuestFileDescription *in_file = NULL, *out_file = NULL;
-    int64_t result = use_file(files, (int)(uint32_t)args[0], &in_file);
+    int64_t result = use_call_file(files, (int)(uint32_t)args[0], 0, &in_file);
     if (result) return result;
-    if ((result = use_file(files, (int)(uint32_t)args[1], &out_file))) {
+    if ((result = use_call_file(files, (int)(uint32_t)args[1], 1, &out_file))) {
         guest_file_release(in_file);
         return result;
     }

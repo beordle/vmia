@@ -507,6 +507,15 @@ static int leads_to_mount(const KernelFsContext *files, const char *path) {
     return 0;
 }
 
+// Whether the fallback of `mount` (KernelMount.fallback) may make sense of `path`, a directory
+// the mount's own file system lacks: one at or below the fallback's prefix, or on the way to it.
+// Anywhere else the directory is missing, and a walk through it fails as Linux's does (a ".."
+// after it does not make it there).
+static int fallback_may_hold(const KernelMount *mount, const char *path) {
+    const KernelMount *fallback = mount->fallback;
+    return fallback && (kernel_path_below(path, fallback->prefix) || kernel_path_below(fallback->prefix, path));
+}
+
 // `base`, "/" unless it is "" or "/", and `name`, into `out` of KERNEL_PATH_MAX bytes.
 static int join(char *out, const char *base, const char *name) {
     size_t base_length = strlen(base), name_length = strlen(name);
@@ -1047,7 +1056,7 @@ static int walk_path(Resolve *at, const char *path, unsigned flags, int *trailin
         }
         if (error && !last) {
             // Only a lower layer or a deeper mount can still make sense of the rest.
-            if (!at->mount->fallback && !leads_to_mount(at->files, at->absolute)) return error;
+            if (!fallback_may_hold(at->mount, at->absolute) && !leads_to_mount(at->files, at->absolute)) return error;
             at->lexical = 1;
         } else if (!error && !last && type != 0040000) {
             return -LINUX_ENOTDIR;
@@ -1171,6 +1180,7 @@ static int resolve_path(KernelFiles *files, int dirfd, const char *path, unsigne
     out->mount = NULL;
     out->node = (KernelFsNode){0};
     out->node_owned = out->trailing_slash = out->has_id = out->has_status = out->whole = out->magic = 0;
+    out->mount_root = 0;
     out->dentry = NULL;
     out->buffer[0] = 0;
     out->rest = out->buffer;
@@ -1237,6 +1247,7 @@ static int resolve_path(KernelFiles *files, int dirfd, const char *path, unsigne
         out->has_status = at->here.has_status;
         out->whole = at->whole;
         out->magic = at->magic;
+        out->mount_root = at_mount_root(at);
         out->node_ops = at->mount->ops;
         out->node_fs = at->mount->fs;
         out->context = context;

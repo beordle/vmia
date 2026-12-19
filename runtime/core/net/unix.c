@@ -475,6 +475,7 @@ int kernel_unix_connect(KernelUnix *view, uint32_t ref, const KernelUnixName *na
             self->peercred = 1;
             self->credentials = *credentials;
             wake_in(&op, other);
+            kernel_transport_signal(&op, other, KERNEL_POLL_IN, 0); // the listener's sk_data_ready
             wake_out(&op, self);
         }
     }
@@ -525,6 +526,9 @@ int kernel_unix_shutdown(KernelUnix *view, uint32_t ref, int how) {
                                  (mode & KERNEL_UNIX_SHUT_WR ? KERNEL_UNIX_SHUT_RD : 0);
             peer->shutdown |= (uint8_t)peer_mode;
             wake_both(&op, peer);
+            // unix_shutdown's: a hang-up for one shut both ways, else readable (its end of file).
+            if (peer->shutdown == KERNEL_UNIX_SHUT_BOTH) kernel_transport_signal(&op, peer, KERNEL_POLL_HUP, 0);
+            else if (peer_mode & KERNEL_UNIX_SHUT_RD) kernel_transport_signal(&op, peer, KERNEL_POLL_IN, 0);
         }
     }
     end(&op);

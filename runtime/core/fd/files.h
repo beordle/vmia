@@ -184,6 +184,10 @@ typedef struct KernelPath {
     // The last component is a magic link (KERNEL_FS_STAT_OPENED), which opens what it names: a
     // file that may be on another mount than `mount` (openat2's RESOLVE_NO_XDEV looks).
     int magic;
+    // The walk ended on its mount's root, with nothing of the path left (rest empty): what statx
+    // reports as STATX_ATTR_MOUNT_ROOT, which follows the mount, not the file (a bind mount's
+    // source is no root where it is).
+    int mount_root;
     // A call may sleep holding a path without the process's locks (kernel_block_begin: the open of
     // a FIFO waits for its other end), and another thread may change the mount table meanwhile,
     // which moves its entries: `mount` is then not this path's entry any more. So the path keeps

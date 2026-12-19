@@ -4048,7 +4048,7 @@ static int socket_async_changed(void *obj, const GuestFileAsync *state) {
     SocketObject *socket = obj;
     if (!socket_is_local(socket)) return 0;
     KernelInetLocalFile *file = state ? socket_local_file(socket, 0) : NULL;
-    if (file) kernel_inet_local_set_async(file->view, file->ref, state);
+    if (file) kernel_transport_set_async(file->view, file->ref, state);
     return 1;
 }
 
