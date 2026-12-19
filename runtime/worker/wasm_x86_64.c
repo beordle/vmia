@@ -2008,7 +2008,7 @@ static uint32_t aot_function(WasmProcess *self, uint64_t pc, int compat) {
 // The live JIT let go of a module's slots: the embedder's table holds another's there next.
 static void jit_released(uint32_t base, uint32_t functions) {
     for (uint32_t i = base; i < worker.jit_slots && i - base < functions; ++i)
-        if (worker.jit_dispatch[i] != UINT32_MAX) worker.jit_dispatch[i] = 0;
+        worker.jit_dispatch[i] = 0; // a count that stopped at UINT32_MAX too: the slot holds another module next
 }
 
 // What the instance is started with: --debug aot=off, --debug aot-profile, --debug jit-budget. 0, or
