@@ -37,6 +37,12 @@ const char *debug_options_take(int *argc, char ***argv, DebugOptionTables tables
 // The value of `key`: NULL when it is not set, "" when it is set and takes no value.
 const char *debug_option(const char *key);
 
+// The value of `key` as a whole decimal number from `min` to `max` into *value: 1, or 0 when `key` is
+// not set (*value unchanged), or -1 when its value is anything else (a sign, a space, another base,
+// a suffix, out of range), which the caller refuses as a command line it does not understand
+// (exit status 2, naming the switch and the range).
+int debug_option_decimal(const char *key, unsigned long long min, unsigned long long max, unsigned long long *value);
+
 // One line per switch of `tables`.
 void debug_options_print(FILE *out, DebugOptionTables tables);
 

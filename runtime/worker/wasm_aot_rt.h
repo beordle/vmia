@@ -302,6 +302,12 @@ static inline int wasm_aot_visit(WasmAotLiveState *st, WasmAotHitTable *ht, uint
 // Before any jump table: the live code's budget in bytes (0: WASM_AOT_LIVE_BUDGET), and what the
 // worker forgets of a module's slots when it is let go of (or NULL).
 void wasm_aot_live_init(WasmAotGlobalCache *gc, uint64_t budget, void (*released)(uint32_t, uint32_t));
+// wasm_aot_live_init with the budget of --debug jit-budget=MIB: a whole decimal number of MiB up to
+// WASM_AOT_LIVE_BUDGET_MAX_MIB (0, as not giving it: WASM_AOT_LIVE_BUDGET). 0, or -1 for any other
+// value, having said so on stderr after `who` ("vmia"): a command line the instance does not
+// understand, which it refuses with status 2.
+enum { WASM_AOT_LIVE_BUDGET_MAX_MIB = 4096 };
+int wasm_aot_live_start(WasmAotGlobalCache *gc, void (*released)(uint32_t, uint32_t), const char *who);
 // A process's jump table, which may name the live code's slots from now on until it is destroyed.
 void wasm_aot_jumps_attach(WasmAotJumps *j, WasmAotGlobalCache *gc);
 // Room for a module whose encoding has `bytes` (letting go of others, which can take entries out

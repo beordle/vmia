@@ -732,8 +732,42 @@ static void test_debug_options(void) {
     CHECK_STR(debug_options_set(empty_value, 1, tables), "shadow-banks=");
     CHECK_STR(debug_option("shadow-banks"), "8");
 
+    // A number: whole and decimal, within its range, or refused (--debug jit-budget=MIB).
+    unsigned long long n = 7;
+    CHECK_EQ(debug_option_decimal("shadow-stats", 0, 10, &n), -1); // set without a value
+    CHECK_EQ(debug_option_decimal("shadow-banks", 0, 8, &n), 1);
+    CHECK_EQ(n, 8);
+    CHECK_EQ(debug_option_decimal("shadow-banks", 0, 7, &n), -1);
+    CHECK_EQ(debug_option_decimal("shadow-banks", 9, 100, &n), -1);
+    CHECK_EQ(n, 8);
+    static const char *const numbers[][2] = {
+        {"shadow-banks=0", "0"}, {"shadow-banks=4096", "4096"}, {"shadow-banks=0064", "64"},
+        {"shadow-banks=4097", NULL}, {"shadow-banks=-1", NULL}, {"shadow-banks=+4", NULL},
+        {"shadow-banks= 4", NULL}, {"shadow-banks=4 ", NULL}, {"shadow-banks=0x10", NULL},
+        {"shadow-banks=4M", NULL}, {"shadow-banks=1.5", NULL},
+        {"shadow-banks=18446744073709551617", NULL}, {"shadow-banks=99999999999999999999999", NULL},
+    };
+    for (size_t i = 0; i < sizeof numbers / sizeof numbers[0]; ++i) {
+        CHECK(!debug_options_set(&numbers[i][0], 1, tables));
+        n = 7;
+        int got = debug_option_decimal("shadow-banks", 0, 4096, &n);
+        if (numbers[i][1]) {
+            CHECK_EQ(got, 1);
+            CHECK_EQ(n, strtoull(numbers[i][1], NULL, 10));
+        } else {
+            CHECK_EQ(got, -1);
+            CHECK_EQ(n, 7);
+        }
+    }
+    static const char *const huge[] = {"shadow-banks=18446744073709551615"};
+    CHECK(!debug_options_set(huge, 1, tables));
+    CHECK_EQ(debug_option_decimal("shadow-banks", 0, UINT64_MAX, &n), 1);
+    CHECK_EQ(n, UINT64_MAX);
+
     CHECK(!debug_options_set(NULL, 0, tables));
     CHECK(!debug_option("shadow-stats"));
+    CHECK_EQ(debug_option_decimal("shadow-banks", 0, 10, &n), 0);
+    CHECK_EQ(n, UINT64_MAX);
 }
 
 int main(void) {

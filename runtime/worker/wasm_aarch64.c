@@ -1417,9 +1417,7 @@ int instance_start(const RunSpec *spec) {
     const char *aot_opt = debug_option("aot");
     if (aot_opt && !strcmp(aot_opt, "off")) worker.aot_off = 1;
     if (aot_opt && !strcmp(aot_opt, "stats")) worker.aot_stats = 1;
-    const char *budget = debug_option("jit-budget");
-    unsigned long long mib = budget && *budget ? strtoull(budget, NULL, 10) : 0;
-    wasm_aot_live_init(&worker.gcache, mib ? (uint64_t)mib << 20 : 0, NULL);
+    if (wasm_aot_live_start(&worker.gcache, NULL, "vmia-aarch64")) return 2; // a command line not understood
     worker.gcache.wasm_flags |= IR_WASM_F_DETACHED;
     linux_trace_set_mask(linux_trace_parse(run_spec_trace(spec)));
     if (kernel_identity_setup(spec->user, spec->allow_setuid ? "1" : NULL)) return fail("--user is not UID or UID:GID");

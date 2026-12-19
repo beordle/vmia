@@ -51,6 +51,22 @@ const char *debug_option(const char *key) {
     return NULL;
 }
 
+int debug_option_decimal(const char *key, unsigned long long min, unsigned long long max, unsigned long long *value) {
+    const char *text = debug_option(key);
+    if (!text) return 0;
+    unsigned long long n = 0;
+    if (!*text) return -1;
+    for (const char *p = text; *p; ++p) {
+        if (*p < '0' || *p > '9') return -1;
+        unsigned digit = (unsigned)(*p - '0');
+        if (digit > max || n > (max - digit) / 10) return -1; // past max, before it can wrap
+        n = n * 10 + digit;
+    }
+    if (n < min) return -1;
+    *value = n;
+    return 1;
+}
+
 void debug_options_print(FILE *out, DebugOptionTables tables) {
     for (; tables && *tables; ++tables)
         for (const DebugOptionInfo *info = *tables; info->key; ++info) {

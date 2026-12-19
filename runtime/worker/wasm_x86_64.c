@@ -2011,11 +2011,10 @@ static void jit_released(uint32_t base, uint32_t functions) {
         if (worker.jit_dispatch[i] != UINT32_MAX) worker.jit_dispatch[i] = 0;
 }
 
-// What the instance is started with: --debug aot=off, --debug aot-profile, --debug jit-budget.
-static void aot_start(void) {
-    const char *budget = debug_option("jit-budget");
-    unsigned long long mib = budget && *budget ? strtoull(budget, NULL, 10) : 0;
-    wasm_aot_live_init(&worker.live_gcache, mib ? (uint64_t)mib << 20 : 0, jit_released);
+// What the instance is started with: --debug aot=off, --debug aot-profile, --debug jit-budget. 0, or
+// -1 for a value not understood (said on stderr).
+static int aot_start(void) {
+    if (wasm_aot_live_start(&worker.live_gcache, jit_released, "vmia")) return -1;
     worker.live_gcache.wasm_flags |= IR_WASM_F_DETACHED;
     const char *setting = debug_option("aot");
     aot.off = setting && !strcmp(setting, "off");
@@ -2031,6 +2030,7 @@ static void aot_start(void) {
     aot.started = 1;
     for (size_t i = 0; i < aot.image_count; ++i) aot_image_fingerprint(&aot.images[i]);
     ++aot.generation;
+    return 0;
 }
 
 static int aot_process_init(WasmProcess *self) {
@@ -4978,7 +4978,7 @@ int instance_start(const RunSpec *spec) {
     if (guest_cpu_model_check(&worker.cpu, &worker.executes, NULL, NULL))
         return fail("the interpreter runs x86-64-v3-crypto at most: --cpu x86-64-v3-crypto");
     guest_isa_policy_init(&worker.isa, &worker.cpu, &worker.executes, &x86_isa_translator);
-    aot_start();
+    if (aot_start()) return 2; // a command line not understood
     worker.env = (X86CpuEnv){.cpu = &worker.cpu, .host_cpuid = wasm_host_cpuid, .tsc = read_tsc};
     guest_cpu_auxv(&worker.cpu, &worker.cpu_aux);
     wasm_dual_a64_env_init(read_tsc);

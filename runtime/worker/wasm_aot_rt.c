@@ -3,7 +3,9 @@
 #include "wasm_aot_rt.h"
 
 #include "../core/snapshot/lazy.h"
+#include "../core/util/debug_options.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -176,6 +178,17 @@ void wasm_aot_live_init(WasmAotGlobalCache *gc, uint64_t budget, void (*released
 #ifdef __wasm_atomics__
     kernel_mutex_init(&gc->live.lock);
 #endif
+}
+
+int wasm_aot_live_start(WasmAotGlobalCache *gc, void (*released)(uint32_t, uint32_t), const char *who) {
+    unsigned long long mib = 0;
+    if (debug_option_decimal("jit-budget", 0, WASM_AOT_LIVE_BUDGET_MAX_MIB, &mib) < 0) {
+        fprintf(stderr, "%s: --debug jit-budget=%s: not a whole number of MiB from 0 to %d\n", who,
+                debug_option("jit-budget"), WASM_AOT_LIVE_BUDGET_MAX_MIB);
+        return -1;
+    }
+    wasm_aot_live_init(gc, (uint64_t)mib << 20, released);
+    return 0;
 }
 
 void wasm_aot_jumps_attach(WasmAotJumps *j, WasmAotGlobalCache *gc) {

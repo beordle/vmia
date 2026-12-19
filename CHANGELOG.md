@@ -178,6 +178,9 @@ The first public development line. Everything below is new to users of this repo
   evicted and made again when it is hot again; `wineboot`'s heap stays under 25 MB.
 - In the threaded module for AArch64 guests (`vmia-aarch64-mt.wasm`), a thread that moved to
   another worker no longer chains into blocks that worker has since freed.
+- `vmia.wasm`: `--debug jit-budget` takes only a whole decimal number of MiB from 0 to 4096; any
+  other value (`-1`, `0x10`, `64M`, one too large) is refused with status 2 and a message, where it
+  was read as another budget (`-1` as none at all, `0x10` as the default).
 - In the browser page, Node and `--debug interp`, `int n` for a vector a 64-bit process may not
   use reports the kernel's error code (`n << 3 | 2`), `int 4` is SIGSEGV after the instruction and
   `icebp` is SIGTRAP, as on Linux. Wine reads that error code (`dlls/ntdll/unix/signal_x86_64.c`,
