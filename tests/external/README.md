@@ -589,7 +589,7 @@ generated reasons with real ones as failures get understood.
 #    linux-native, the Linux worker and, where wine is present, the Windows x64
 #    worker under wine, against the expectation files. Needs an x86-64 Linux host; skipped on
 #    other machines. Builds the smoke subsets for aarch64 as well. gVisor's guard subset
-#    (about 630 cases across the syscall families) runs on linux-native and the Linux worker only.
+#    (about 850 cases across the syscall families) runs on linux-native and the Linux worker only.
 ```
 
 The smoke subsets (`<suite>/subsets/smoke.txt`, the same pattern syntax as expectations, one per
@@ -602,21 +602,21 @@ wine, the wine cell is reported as skipped, like `S` and `N`.
 ### The guard subset
 
 `gvisor/subsets/guard.txt` guards Linux's syscall semantics against regressions on every push to
-the main branch; it does not measure coverage. It lists 628 gVisor cases, by case id, that pass
+the main branch; it does not measure coverage. It lists 850 gVisor cases, by case id, that pass
 natively and under the Linux worker, a few from each family:
 
 | Family | Cases | Binaries |
 | --- | --- | --- |
-| files and directories | 145 | access, chdir, fchdir, creat, mkdir, fsync, read, readv, preadv2, pwritev2, partial bad buffers, lseek, open, open_create, openat2, stat, statfs, unlink, link, rename and renameat2, truncate, fallocate, mknod, utimes, getdents, operations on an unlinked file |
-| descriptors | 122 | dup, fcntl (flags, owner and signal, POSIX and OFD locks), ioctl (FIONBIO, FIOCLEX, FIOASYNC), pipe, FIFOs, splice and tee, readahead, select, poll, ppoll and pselect's argument checks, epoll, eventfd, timerfd, inotify |
-| memory | 72 | mmap (of a file, a pipe, `/dev/zero`, past a file's end) and mprotect, munmap, mincore, mremap (of a locked mapping too), madvise, msync |
-| processes | 86 | fork and clone3, exit, wait4 and waitid, prctl, execve's failures, uname, arch_prctl, personality, getpriority and setpriority, ioprio, sched_setattr and sched_getattr, CPU affinity, `/proc/self` and `/proc/PID` (thread-self, mem, fd, fdinfo, task, status) |
-| signals | 39 | sigprocmask, kill, tgkill, tkill, rt_sigqueueinfo, sigtimedwait, CPU exceptions, FP state across fork and in nested handlers, iret to a bad handler |
-| clocks | 6 | clock_gettime, clock_nanosleep's argument checks, time's bad address |
-| sockets | 93 | AF_UNIX stream, datagram and seqpacket (socketpair, unbound, filesystem and abstract names, listener close, blocking sendmsg, readv, boolean and forced-buffer `SOL_SOCKET` options), TCP and UDP on loopback |
-| credentials and ownership | 16 | uidgid, prctl's keep-caps, chmod, chown |
-| futex and System V IPC | 31 | futex (wait, wake, wake-op, PI, robust lists), shm, semaphores |
-| terminals | 18 | pseudo-terminals: open, termios input and output flags, canonical mode, window size, controlling terminal, sessions and foreground process group |
+| files and directories | 197 | access, chdir, fchdir, creat, mkdir, fsync, read, readv, preadv, preadv2, pwritev2, fadvise64, copy_file_range, sendfile, partial bad buffers, lseek, open, open_create, openat2, stat, statfs, unlink, link, rename and renameat2, truncate, fallocate, mknod, utimes, getdents, operations on an unlinked file |
+| descriptors | 151 | dup, fcntl (flags, owner and signal, POSIX and OFD locks), ioctl (FIONBIO, FIOCLEX, FIOASYNC), pipe, FIFOs, splice and tee, readahead, select, poll, ppoll and pselect's argument checks, epoll, eventfd, timerfd, inotify |
+| memory | 98 | mmap (of a file, a pipe, `/dev/zero`, past a file's end) and mprotect, munmap, mincore, mremap (of a locked mapping too), madvise, msync, mlock, mlockall and `RLIMIT_MEMLOCK`, process_vm_readv and process_vm_writev |
+| processes | 97 | fork and clone3, exit, wait4 and waitid, prctl, execve's failures, uname, arch_prctl, personality, getpriority and setpriority, ioprio, sched_setattr and sched_getattr, CPU affinity, `/proc/self` and `/proc/PID` (thread-self, mem, fd, fdinfo, task, status) |
+| signals | 44 | sigaction, sigprocmask, kill, tgkill, tkill, rt_sigqueueinfo, sigtimedwait, CPU exceptions, FP state across fork and in nested handlers, iret to a bad handler |
+| clocks | 7 | clock_gettime, clock_nanosleep's argument checks, time's bad address |
+| sockets | 149 | AF_UNIX stream, datagram and seqpacket (socketpair, unbound, filesystem and abstract names, listener close, blocking sendmsg, readv, boolean and forced-buffer `SOL_SOCKET` options), bind and accept, signal-driven I/O, TCP and UDP on loopback, netlink route and `SIOCGIF*` |
+| credentials and ownership | 33 | uidgid, prctl's keep-caps, chmod, chown, `/proc/PID/uid_map` and `gid_map`, rlimits, oom_score |
+| futex and System V IPC | 40 | futex (wait, wake, wake-op, PI, robust lists), shm, semaphores |
+| terminals | 34 | pseudo-terminals: open, termios and termios2, input and output flags, canonical mode, window size, controlling terminal, sessions and foreground process group |
 
 It runs after the gVisor smoke subset, in the same work directory, on `x86_64-linux-native` and
 `x86_64-linux-worker-shadow` only, with its results in `OUT/U/results-guard`; `U` prints its two
@@ -636,7 +636,7 @@ and those that cost seconds (most of `futex_test`'s concurrency cases). Case ids
 five times there with the subset, and the subset alone three times at once with `--repeat 5`
 (fifteen runs of every case under load): no case failed or differed in either cell, so none was
 dropped. Families it does not have: `flock` and `signalfd` (their test binaries do not build
-against musl), rlimits (`rlimits_test` fails under the worker), `wait` (a batch of `wait_test`
+against musl), rlimits beyond two unprivileged cases (`rlimits_test`'s others need `CAP_SYS_RESOURCE`), `wait` (a batch of `wait_test`
 hangs under the worker), POSIX timers (the expectation file lists all of `timers_test` as
 failing, though some cases pass now) and itimers (most of `itimer_test` fails). What that run
 found about `wait_test`, `timers_test` and the expectation file is in `runtime/refactor/TODO.md`.
@@ -722,6 +722,25 @@ the worker, every one passed every time. Left out: `SpliceTest.FromPipeMaxFileSi
 `RLIMIT_FSIZE`), `mmap_test`'s `AccessCOWInvalidatesCachedSegments`, `ExceedLimitAS` and
 `PrivateAndShared`, and `wait_test`'s cases that sleep or clone with `CLONE_VM` but not
 `CLONE_THREAD` (`EINVAL` under the worker). Not run on the CI's runner before the commit.
+
+Grown again by 222 cases on 2026-12-19, the same way: `mlock_test` (18: `RLIMIT_MEMLOCK` for
+`mlock`, `mlockall`, `MAP_LOCKED` and a growing `mremap`), `pty_test` (16: `TCGETS2` and the
+`TCSETS*2` requests), `proc_pid_uid_gid_map_test` (14: a map written without its NUL),
+`socket_unix_pair_test`, `socket_unix_unbound_stream_test` and `ioctl_test` (`FIOSETOWN`,
+`SIOCSPGRP` and `SIGIO` on AF_UNIX sockets), `epoll_test` (10), `stat_test` (7: `statx`'s
+`STATX_MNT_ID` and `STATX_ATTR_MOUNT_ROOT`), `lseek_test` and `getdents_test` (`SEEK_END` on
+`/proc`), `truncate_test` (the set-user-ID bit dropped), `open_test`, `rename_test` and
+`unlink_test` (`ENOENT` through a missing directory followed by `..`), `sendfile_test` (to a
+file's end), and a few each of socket, netlink, IPC and `/proc` cases that already passed but
+were listed as failing. The 341 lines of the expectation file whose cases pass natively and under
+the changed worker are removed; 67 others that pass in a full run stay, as they measure time,
+take minutes or fail natively. The whole-binary lines of `copy_file_range_test`, `fadvise64_test` and
+`process_vm_read_write_test` give way to one line for each case that still fails under the worker. Chosen as the previous growth was: once natively and three times
+under the worker, every one passed every time. Left out: `socket_unix_*`'s `FragmentedSendMsg`
+and `FragmentedRecvMsg` (they pass natively only for this host's large `wmem_max`), pty's
+master-side flip buffer cases, `inotify_test` (inotify is a stub), `mremap`'s copy of a shared
+mapping (`old_size` 0), `statx` of a descriptor with `AT_EMPTY_PATH`, `proc_net_test` and
+`mq_test`. Not run on the CI's runner before the commit.
 
 ### Nightly full matrix
 
