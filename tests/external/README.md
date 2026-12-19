@@ -427,7 +427,8 @@ Exit status as today: 0 all as expected, 1 a regression or unexpected pass, 2 se
 
 ### Matrix dimensions and cell ids
 
-A cell is `<arch>-<backend>[-<engine>][@<cpu>]`; `@host` is the default and is omitted.
+A cell is `<arch>-<backend>[-<engine>][@<cpu>][+<identity>]`; `@host` is the default and is
+omitted, and so is the unprivileged identity ("Identities" below).
 
 | Backend | Arch | Engines | CPU baselines | Status |
 | --- | --- | --- | --- | --- |
@@ -471,12 +472,28 @@ kernel release, so a second run against the same build skips the oracle. `--orac
 native results from a JSON file instead, which is how a macOS or Windows host gets an oracle from
 a Linux machine of the same architecture.
 
-All cells run as the same unprivileged user. When the runner is root, it runs the native and
-`linux-worker` cases as uid/gid 65534 with no supplementary groups (root on the host kernel would
-let LTP's `swapon`, `settimeofday`, `mount` or `reboot` tests change the machine). The wine cell
-runs as the invoking user, since the guest's identity there is the worker's own. A later
-*privileged lane* runs the oracle and the cells as root inside a disposable VM, to validate the
-cases that need root (a large share of LTP).
+### Identities
+
+A cell's guest runs as one of two identities, and the native run it is compared with runs as the
+same one (`backends.py`, `IDENTITIES`):
+
+- **unprivileged** (no suffix): when the runner is root, the native cases run as uid/gid 65534 with
+  no supplementary groups (root on the host kernel would let LTP's `swapon`, `settimeofday`,
+  `mount` or `reboot` tests change the machine), and the worker's guest runs as the same uid and gid
+  (`vmia run --user 65534:65534`); otherwise both run as the invoking user. Before 2026-12-19 the
+  worker's guest was root here (no `--user`) while the native cases ran as nobody: a case that a
+  guest user other than root breaks passed under the worker, and the comparison did not see it.
+- **`+root`**: the guest is root with set-user-ID programs honoured (`vmia run --user 0
+  --allow-setuid`), the worker itself still runs as the unprivileged user on the host, so the guest's
+  root is the kernel's model only, never the host's. The native cell `x86_64-linux-native+root`
+  runs as real root on the host, which only a root runner can do, and only for gVisor (whose root
+  cases make files, namespaces and credentials of their own, and change no machine state LTP's do).
+  On any other runner the native results come from the committed oracle `gvisor/oracle/x86_64+root.txt`,
+  written by a full native run as root with `--update-expectations`.
+
+The wine cell runs as the invoking user, since the guest's identity there is the worker's own, and
+takes no identity suffix. Each identity has its own native cache (`native/<suite>-<arch>+root.jsonl`)
+and its own expectation file (`expectations/<cell>.txt`, the cell id with its suffix).
 
 ### Timeouts and parallelism
 
@@ -589,7 +606,8 @@ generated reasons with real ones as failures get understood.
 #    linux-native, the Linux worker and, where wine is present, the Windows x64
 #    worker under wine, against the expectation files. Needs an x86-64 Linux host; skipped on
 #    other machines. Builds the smoke subsets for aarch64 as well. gVisor's guard subset
-#    (about 850 cases across the syscall families) runs on linux-native and the Linux worker only.
+#    (about 1200 cases across the syscall families) runs on linux-native and the Linux worker
+#    only, and its root guard (about 340) on the same two as root ("Identities").
 ```
 
 The smoke subsets (`<suite>/subsets/smoke.txt`, the same pattern syntax as expectations, one per
@@ -757,6 +775,43 @@ time); left out: `proc_test`'s files that read the host's state (`/proc/stat`, `
 `meminfo`, `cpuinfo`, mounts), cases whose names say they sleep, wait, race or use threads or
 signals, and `exec_binary_test`'s loader corners and `proc_test`'s cases that still fail
 (`runtime/refactor/04-kernel.md`, "msync 和 ELF 头"). Not run on the CI's runner before the commit.
+
+### The root guard
+
+`gvisor/subsets/guard-root.txt` (335 cases) runs the guest as root: `x86_64-linux-native+root`
+against `x86_64-linux-worker-shadow+root` ("Identities"). The guard above cannot see what needs
+root or another user: as nobody those cases skip themselves natively, and before the identities
+were made the same on both sides the worker's guest was root while the native cases ran as nobody.
+Its cases, chosen on 2026-12-19, are of two kinds. 95 pass natively only as root:
+`uidgid_test`'s `UidGidRootTest` (the set*id family, `setfsuid` and its capabilities, the
+parent-death signal a change of identity clears), `capabilities_test`'s ambient set,
+`chown_test` (as root, and refused to another user, pipes included), `chroot_test`,
+`priority_test` (another uid needs `CAP_SYS_NICE`), `sticky_test`, `kill_test`,
+`proc_pid_uid_gid_map_test`'s privileged maps, `proc_test`'s `fdinfo` and `mem` of another user's
+process, System V IPC ownership, `SO_MARK`. The other 240 are the same
+binaries' cases that pass as nobody too and run here as root (`access`, `chmod`, `chown`, `link`,
+`unlink`, `utimes`, `open_create`, `truncate`, `mknod`, `semaphore`, `shm`): root's path through the
+permission checks is the capability override, which the unprivileged guard never takes. Chosen as
+the guard was, from a sweep of these binaries as root: once natively, three times under the worker,
+every one passed every time; left out are names that say they race, sleep, wait or use threads,
+and `AmbientCapabilitiesTest.ClearedOnFilePriv`, which reads a child's `/proc/PID/status` once the
+child's name changes, a moment Linux's `execve` also reaches before it commits the new credentials
+(`begin_new_exec`), and failed once in a loaded run.
+
+What the root sweep found and is not in it: `posix_acl_test` (77 cases: POSIX ACLs are not modelled),
+`mq_test` (POSIX message queues), file capabilities (`security.capability`), device nodes on tmpfs
+(`mknod` of a device with `CAP_MKNOD`), four cases that mount a tmpfs under the harness's long
+work directory (a mount point of 64 bytes or more is `ENAMETOOLONG`, runtime/refactor/90-known-defects.md;
+`statx` on a mount root and a deleted tmpfs directory), the other mount cases (`statfs`'s mount flags, `stat` through bind
+and overlay mounts, `/proc/PID/mounts` after `chroot`, a user and mount namespace together in
+`clone`, overlay), sysfs `rename`, and a job-control case that needs the test to lead no session
+(`runtime/refactor/15-credentials.md`, section 11). The committed native results
+(`gvisor/oracle/x86_64+root.txt`) are a full run as root on the development machine, but for 56
+`socket_inet_loopback_test` cases that wait out their 930 s timeout there (and as nobody too): they
+are listed `not-run`, so they count as invalid, and none is in the root guard. The runner of CI is
+not root, so `U` compares the worker with them there; locally, so compared, the worker passed all
+335. Not run on the CI's runner before the
+commit.
 
 ### Nightly full matrix
 
