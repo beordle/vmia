@@ -3211,7 +3211,7 @@ int kernel_tmpfs_text_move(const GuestFdResource *resource, size_t at, int64_t *
     TmpFile *file = resource->metadata;
     lock(file->fs);
     KernelTmpFileState *state = file_state(file);
-    uint64_t now;
+    uint64_t now = 0; // read whole or not at all (text_count_locked)
     int moved = text_count_locked(file, at, &now);
     if (!moved) {
         moved = state->offset == *offset && now == *count;
