@@ -589,7 +589,7 @@ generated reasons with real ones as failures get understood.
 #    linux-native, the Linux worker and, where wine is present, the Windows x64
 #    worker under wine, against the expectation files. Needs an x86-64 Linux host; skipped on
 #    other machines. Builds the smoke subsets for aarch64 as well. gVisor's guard subset
-#    (about 475 cases across the syscall families) runs on linux-native and the Linux worker only.
+#    (about 630 cases across the syscall families) runs on linux-native and the Linux worker only.
 ```
 
 The smoke subsets (`<suite>/subsets/smoke.txt`, the same pattern syntax as expectations, one per
@@ -602,18 +602,18 @@ wine, the wine cell is reported as skipped, like `S` and `N`.
 ### The guard subset
 
 `gvisor/subsets/guard.txt` guards Linux's syscall semantics against regressions on every push to
-the main branch; it does not measure coverage. It lists 474 gVisor cases, by case id, that pass
+the main branch; it does not measure coverage. It lists 628 gVisor cases, by case id, that pass
 natively and under the Linux worker, a few from each family:
 
 | Family | Cases | Binaries |
 | --- | --- | --- |
-| files and directories | 107 | access, chdir, fchdir, creat, mkdir, fsync, read, readv, preadv2, pwritev2, partial bad buffers, lseek, open, open_create, stat, statfs, unlink, link, rename and renameat2, truncate, fallocate, mknod, utimes, getdents, operations on an unlinked file |
-| descriptors | 98 | dup, fcntl (flags, owner and signal, POSIX and OFD locks), ioctl (FIONBIO, FIOCLEX, FIOASYNC), pipe, FIFOs, tee, select, poll, ppoll and pselect's argument checks, epoll, eventfd, timerfd, inotify |
-| memory | 45 | mmap and mprotect, munmap, mincore, mremap (of a locked mapping too), madvise, msync |
-| processes | 48 | fork and clone3, exit, wait4 and waitid, prctl, execve's failures, uname, arch_prctl, getpriority and setpriority, `/proc/self` and `/proc/PID` (thread-self, mem, fd, fdinfo, task, status) |
+| files and directories | 145 | access, chdir, fchdir, creat, mkdir, fsync, read, readv, preadv2, pwritev2, partial bad buffers, lseek, open, open_create, openat2, stat, statfs, unlink, link, rename and renameat2, truncate, fallocate, mknod, utimes, getdents, operations on an unlinked file |
+| descriptors | 122 | dup, fcntl (flags, owner and signal, POSIX and OFD locks), ioctl (FIONBIO, FIOCLEX, FIOASYNC), pipe, FIFOs, splice and tee, readahead, select, poll, ppoll and pselect's argument checks, epoll, eventfd, timerfd, inotify |
+| memory | 72 | mmap (of a file, a pipe, `/dev/zero`, past a file's end) and mprotect, munmap, mincore, mremap (of a locked mapping too), madvise, msync |
+| processes | 86 | fork and clone3, exit, wait4 and waitid, prctl, execve's failures, uname, arch_prctl, personality, getpriority and setpriority, ioprio, sched_setattr and sched_getattr, CPU affinity, `/proc/self` and `/proc/PID` (thread-self, mem, fd, fdinfo, task, status) |
 | signals | 39 | sigprocmask, kill, tgkill, tkill, rt_sigqueueinfo, sigtimedwait, CPU exceptions, FP state across fork and in nested handlers, iret to a bad handler |
 | clocks | 6 | clock_gettime, clock_nanosleep's argument checks, time's bad address |
-| sockets | 66 | AF_UNIX stream, datagram and seqpacket (socketpair, unbound, filesystem and abstract names, listener close, blocking sendmsg, readv), TCP and UDP on loopback |
+| sockets | 93 | AF_UNIX stream, datagram and seqpacket (socketpair, unbound, filesystem and abstract names, listener close, blocking sendmsg, readv, boolean and forced-buffer `SOL_SOCKET` options), TCP and UDP on loopback |
 | credentials and ownership | 16 | uidgid, prctl's keep-caps, chmod, chown |
 | futex and System V IPC | 31 | futex (wait, wake, wake-op, PI, robust lists), shm, semaphores |
 | terminals | 18 | pseudo-terminals: open, termios input and output flags, canonical mode, window size, controlling terminal, sessions and foreground process group |
@@ -702,6 +702,26 @@ Cost, measured there with a warm zig cache: `U` with the 428 and the 474 cases, 
 48.6 s (it is longer there than on the CI's runner because `U` gives the guard a quarter of the
 CPUs: one job on 4 CPUs). The 14 binaries it adds were already compiled by the selection's runs; the
 first `U` after the change took 297 s, with LTP's smoke subset built from nothing.
+
+Grown by 154 cases on 2026-12-19, by making the kernel answer what these binaries ask rather than by
+choosing among what already passed: `openat2_test` (38, all but the `*Race*` cases, which take
+minutes under the worker), `splice_test` (18), `mmap_test` (27: `/dev/zero`, a pipe, the access
+mode's `EACCES`, `SIGBUS` and `EFAULT` past a file's end, `MAP_32BIT`), `socket_domain_test`,
+`socket_abstract_test` and `socket_filesystem_test` (9 each: the boolean `SOL_SOCKET` options and
+`SO_RCVBUFFORCE`, for stream, datagram and seqpacket), `personality_test` (9), `affinity_test` (9),
+`sched_test` (6), `priority_test` (6), `readahead_test` (6) and `wait_test` (8 more whose children
+exit at once). The expectation file listed 126 of them as failing, most with `ENOSYS`; the other
+28 (`mmap_test`'s cases at a file's end and on a pipe, two of `splice_test`'s errors and the eight
+of `wait_test`) it did not list. From full runs of these binaries and of `sendfile_test` and
+`pipe_test` (whose copies now share `splice`'s code) under the changed worker, the 385 lines of
+the expectation file whose cases now pass are removed: 207 of cases that failed there before the
+change, and 178 (AF_UNIX option cases for the other socket kinds, `sendfile_test`, `pipe_test`)
+that the run of 2026-12-14 had already found passing (`runtime/refactor/TODO.md`). Chosen on the 4-CPU development machine of the
+previous growth (as root, cases as uid 65534): the candidates once natively and three times under
+the worker, every one passed every time. Left out: `SpliceTest.FromPipeMaxFileSize` (no
+`RLIMIT_FSIZE`), `mmap_test`'s `AccessCOWInvalidatesCachedSegments`, `ExceedLimitAS` and
+`PrivateAndShared`, and `wait_test`'s cases that sleep or clone with `CLONE_VM` but not
+`CLONE_THREAD` (`EINVAL` under the worker). Not run on the CI's runner before the commit.
 
 ### Nightly full matrix
 

@@ -158,7 +158,7 @@
 #    and the smoke subsets of LTP and gVisor, built with zig, run on x86-64 linux-native (the
 #    oracle), the Linux worker and, where wine is present, the Windows x64 worker
 #    under wine, against the expectation files; the smoke subsets also build for aarch64. gVisor's
-#    guard subset (about 475 cases across the syscall families) runs on linux-native and the Linux
+#    guard subset (about 630 cases across the syscall families) runs on linux-native and the Linux
 #    worker only. Needs an x86-64 Linux host and python3; skipped on other machines. Builds and the
 #    native results are kept in OUT_DIR/U, so a rerun with the same OUT_DIR is faster. In --full,
 #    not the development level: a cold run builds both suites (minutes). The full matrix (every
@@ -1238,7 +1238,7 @@ check_external_suites() {
             python3 "$suite" --suite "$name" --subset smoke "$@" --work "$out/U" --zig "$zig" --jobs "$u_jobs" \
                 >"$out/U-$name.log" 2>&1 || echo "$name" >>"$out/U-$name.failed"
             if [ "$name" = gvisor ]; then
-                # The guard (gvisor/subsets/guard.txt): about 475 cases across the syscall families that
+                # The guard (gvisor/subsets/guard.txt): about 630 cases across the syscall families that
                 # pass under the Linux worker, against the native run; x86-64 Linux only, no wine.
                 python3 "$suite" --suite gvisor --subset guard --cell x86_64-linux-native \
                     --cell x86_64-linux-worker-shadow --work "$out/U" --results "$out/U/results-guard" \
