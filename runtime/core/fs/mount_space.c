@@ -17,6 +17,7 @@
 #include "core/instance/instance.h"
 
 #include <stdatomic.h>
+#include <stdlib.h>
 #include <string.h>
 
 // ---- The registry -------------------------------------------------------------------------------
@@ -602,9 +603,11 @@ void kernel_files_sync(KernelFiles *state, struct Instance *instance) {
     // dispatcher let it run so only when the table was up to date as it began (kernel_files_current),
     // so it ends as if before the change.
     if (kernel_lock_files_shared(kernel_current)) return;
-    KernelMountRecord records[KERNEL_RUNTIME_MOUNTS];
+    // A copy of the table, off the stack (KERNEL_RUNTIME_MOUNTS records of some 300 bytes each).
+    KernelMountRecord *records = malloc(sizeof(space->records));
+    if (!records) return; // the next change of the table tries again
     lock(instance);
-    memcpy(records, space->records, sizeof(records));
+    memcpy(records, space->records, sizeof(space->records));
     uint32_t generation = atomic_load_explicit(&space->generation, memory_order_relaxed);
     unlock(instance);
 
@@ -658,4 +661,5 @@ void kernel_files_sync(KernelFiles *state, struct Instance *instance) {
         }
     }
     files->space_seen = generation;
+    free(records);
 }

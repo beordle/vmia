@@ -193,6 +193,9 @@ The first public development line. Everything below is new to users of this repo
 - Mount namespaces go with the processes in them: before, each `unshare(CLONE_NEWNS)` of a
   process that then ended kept its namespace for ever, and after about 125 of them no process could
   make one (`ENOSPC`); Android's Zygote does one for every app it starts, so apps stopped starting.
+- A mount namespace holds 64 mounts made at run time and a process 96 mounts in all (were 32 and
+  48): Android's app namespaces have about 31 before Zygote binds `/storage` into them, and that
+  bind failed with `ENOSPC` now and then.
 - Linux host: a process killed while it was reaping a child (a cgroup's processes killed together)
   no longer leaves that child alive forever in the process table and in `cgroup.procs`; Android's
   init no longer waits out its 200 ms retry window after such a kill.

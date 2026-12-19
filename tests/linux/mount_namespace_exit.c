@@ -81,6 +81,40 @@ int main(void) {
         return 1;
     }
     rmdir(dir);
+
+    pid_t many = fork();
+    if (many == 0) {
+        char base[] = "/tmp/mntns-many-XXXXXX", path[96];
+        if (unshare(CLONE_NEWNS) || mount("none", "/", NULL, MS_REC | MS_PRIVATE, NULL) || !mkdtemp(base)) _exit(2);
+        snprintf(path, sizeof(path), "%s/a", base);
+        if (mount("none", base, "tmpfs", 0, NULL) || mkdir(path, 0755)) _exit(3);
+        snprintf(path, sizeof(path), "%s/b", base);
+        if (mkdir(path, 0755)) _exit(3);
+        for (int i = 0; i < 24; ++i) {
+            snprintf(path, sizeof(path), "%s/a/%d", base, i);
+            if (mkdir(path, 0755) || mount("none", path, "tmpfs", 0, NULL)) {
+                printf("FAIL: mount %d: %s\n", i, strerror(errno));
+                _exit(4);
+            }
+        }
+        char from[96], to[96];
+        snprintf(from, sizeof(from), "%s/a", base);
+        snprintf(to, sizeof(to), "%s/b", base);
+        if (mount(from, to, NULL, MS_BIND | MS_REC, NULL)) {
+            printf("FAIL: recursive bind of 24 mounts: %s\n", strerror(errno));
+            _exit(5);
+        }
+        struct statfs inner;
+        snprintf(path, sizeof(path), "%s/b/23", base);
+        int found = statfs(path, &inner) == 0 && inner.f_type == TMPFS_MAGIC;
+        umount2(base, MNT_DETACH);
+        rmdir(base);
+        _exit(found ? 0 : 6);
+    }
+    if (many < 0 || waitpid(many, &status, 0) != many || !WIFEXITED(status) || WEXITSTATUS(status)) {
+        printf("FAIL: a namespace of 49 mounts (status %#x)\n", status);
+        return 1;
+    }
     printf("PASSED\n");
     return 0;
 }

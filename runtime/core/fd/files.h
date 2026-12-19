@@ -28,7 +28,7 @@
 #include "core/fs/fs.h"
 
 // Mounts in one process's table: the worker's start-up mounts and the instance's run-time ones.
-enum { KERNEL_MOUNT_MAX = 48, KERNEL_MOUNT_ROOT_MAX = 192 };
+enum { KERNEL_MOUNT_MAX = 96, KERNEL_MOUNT_ROOT_MAX = 192 }; // a process's mounts: boot's and run time's
 
 // A single probe from the mount root for a regular file, directory or link
 // with searchable ancestors. -LINUX_ENOENT means the name was absent.
