@@ -49,7 +49,7 @@ static void check_framebuffer(int fb, unsigned width, unsigned height, size_t *s
     CHECK(var.xres == width && var.yres == height, "mode %ux%u", var.xres, var.yres);
     CHECK(var.xres_virtual == width && var.yres_virtual == height, "virtual %ux%u", var.xres_virtual, var.yres_virtual);
     CHECK(var.bits_per_pixel == 32, "bpp %u", var.bits_per_pixel);
-    CHECK(var.red.offset == 16 && var.red.length == 8 && var.green.offset == 8 && var.blue.offset == 0,
+    CHECK(var.red.offset == 0 && var.red.length == 8 && var.green.offset == 8 && var.blue.offset == 16,
           "rgb %u/%u %u %u", var.red.offset, var.red.length, var.green.offset, var.blue.offset);
     CHECK(ioctl(fb, FBIOGET_FSCREENINFO, &fix) == 0, "FBIOGET_FSCREENINFO: %s", strerror(errno));
     CHECK(fix.line_length == width * 4, "line_length %u", fix.line_length);
@@ -74,9 +74,9 @@ static void paint(int fb, unsigned width, unsigned height, size_t smem) {
     CHECK(pixels != MAP_FAILED, "mmap: %s", strerror(errno));
     if (pixels == MAP_FAILED) return;
     for (unsigned y = 0; y < height; ++y)
-        for (unsigned x = 0; x < width; ++x) pixels[y * width + x] = x < width / 2 ? 0x00ff0000u : 0x000000ffu;
+        for (unsigned x = 0; x < width; ++x) pixels[y * width + x] = x < width / 2 ? 0x000000ffu : 0x00ff0000u; // R, G, B, X
     unsigned seen = 0;
-    CHECK(pread(fb, &seen, 4, (off_t)(width - 1) * 4) == 4 && seen == 0x000000ffu, "read back %08x", seen);
+    CHECK(pread(fb, &seen, 4, (off_t)(width - 1) * 4) == 4 && seen == 0x00ff0000u, "read back %08x", seen);
     munmap(pixels, smem);
 }
 

@@ -44,8 +44,8 @@ typedef struct {
 
 typedef struct {
     _Atomic uint32_t lock; // kernel_ptable_lock_word: everything below
-    // The framebuffer: 0 width while the instance has none. Its pixels are 32 bits, B, G, R, X in
-    // memory (red at bit 16, as Linux's efifb and simplefb on a little-endian machine say it).
+    // The framebuffer: 0 width while the instance has none. Its pixels are 32 bits, R, G, B, X in
+    // memory (red at bit 0 of a little-endian word, as fbdev's red.offset says).
     uint32_t width, height, line_length;
     uint32_t mount;     // the tmpfs store mount of its pixels (kernel_tmpfs_segment_create)
     uint64_t ino, identity;

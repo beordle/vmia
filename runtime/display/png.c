@@ -29,8 +29,8 @@ static int chunk(FILE *out, const char *type, const unsigned char *data, size_t 
            fwrite(tail, 1, 4, out) != 4;
 }
 
-int display_png_write(const char *path, const void *pixels, int32_t width, int32_t height, int32_t stride) {
-    if (!path || !pixels || width <= 0 || height <= 0 || stride < width * 4) return -1;
+int display_png_write(FILE *out, const void *pixels, int32_t width, int32_t height, int32_t stride) {
+    if (!out || !pixels || width <= 0 || height <= 0 || stride < width * 4) return -1;
     size_t row = 1 + (size_t)width * 3, raw = row * (size_t)height;
     // zlib: a header, stored blocks of at most 65535 bytes (5 bytes of header each), Adler-32.
     size_t blocks = (raw + 65534) / 65535, size = 2 + raw + blocks * 5 + 4;
@@ -61,23 +61,12 @@ int display_png_write(const char *path, const void *pixels, int32_t width, int32
         }
         put_be32(z + at, (b << 16) | a);
         at += 4;
-        size_t path_length = strlen(path);
-        char *temporary = malloc(path_length + 5);
-        FILE *out = NULL;
-        if (temporary) {
-            memcpy(temporary, path, path_length);
-            memcpy(temporary + path_length, ".new", 5);
-            out = fopen(temporary, "wb");
-        }
+        rewind(out);
         unsigned char header[13];
         put_be32(header, (uint32_t)width), put_be32(header + 4, (uint32_t)height);
         header[8] = 8, header[9] = 2, header[10] = 0, header[11] = 0, header[12] = 0; // 8-bit RGB
-        failed = !out || fwrite("\x89PNG\r\n\x1a\n", 1, 8, out) != 8 || chunk(out, "IHDR", header, 13) ||
-                 chunk(out, "IDAT", z, at) || chunk(out, "IEND", NULL, 0);
-        if (out && fclose(out)) failed = 1;
-        if (!failed && rename(temporary, path)) failed = 1;
-        if (failed && temporary) remove(temporary);
-        free(temporary);
+        failed = fwrite("\x89PNG\r\n\x1a\n", 1, 8, out) != 8 || chunk(out, "IHDR", header, 13) ||
+                 chunk(out, "IDAT", z, at) || chunk(out, "IEND", NULL, 0) || fflush(out);
     }
     free(image);
     free(z);

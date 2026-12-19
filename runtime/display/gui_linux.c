@@ -79,8 +79,12 @@ static int wayland_place(struct KernelFiles *files, char *why, size_t why_size) 
     return 0;
 }
 
+void linux_gui_prepare(const RunGui *settings) {
+    if (!*settings->display) x11_display_preload();
+}
+
 LinuxGui *linux_gui_start(const RunGui *settings, struct Instance *instance, struct KernelFiles *files,
-                          int debug, char *why, size_t why_size) {
+                          int debug, FILE *dump_png, char *why, size_t why_size) {
     if (settings->wayland && wayland_place(files, why, why_size)) return NULL;
 
     LinuxGui *g = calloc(1, sizeof(*g));
@@ -106,7 +110,7 @@ LinuxGui *linux_gui_start(const RunGui *settings, struct Instance *instance, str
             free(g);
             return NULL;
         }
-        headless_display_set_dump(g->headless, debug_option("gui-dump-png"));
+        headless_display_set_dump(g->headless, dump_png);
         if (debug_option("gui-tap") && headless_display_set_tap(g->headless, debug_option("gui-tap"))) {
             snprintf(why, why_size, "--debug gui-tap takes X,Y");
             linux_gui_stop(g);

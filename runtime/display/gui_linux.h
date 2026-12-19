@@ -10,6 +10,7 @@
 #include "core/util/debug_options.h"
 
 #include <stddef.h>
+#include <stdio.h>
 
 struct Instance;
 struct KernelFiles;
@@ -18,8 +19,13 @@ typedef struct LinuxGui LinuxGui;
 
 extern const DebugOptionInfo linux_gui_debug_options[];
 
+// `dump_png`: where the headless display writes its frames (--debug gui-dump-png), open before the
+// worker entered its sandbox, or NULL.
 LinuxGui *linux_gui_start(const RunGui *settings, struct Instance *instance, struct KernelFiles *files,
-                          int debug, char *why, size_t why_size);
+                          int debug, FILE *dump_png, char *why, size_t why_size);
+// Before the worker enters its sandbox: loads from the host's files what the display `settings`
+// names will need (libX11 for an X11 window); linux_gui_start then opens no host library.
+void linux_gui_prepare(const RunGui *settings);
 void linux_gui_stop(LinuxGui *gui);
 KernelSnapshotDevice linux_gui_snapshot_device(LinuxGui *gui);
 

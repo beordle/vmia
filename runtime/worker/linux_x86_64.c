@@ -2607,7 +2607,7 @@ static int linux_restore_devices(WorkerProcess *self, KernelSnapshotRestore *res
         char why[160] = "cannot initialize headless display";
         const RunGui headless = {.display = "headless", .wayland = true};
         worker.gui = linux_gui_start(&headless, &worker.instance.instance, &self->kernel_files,
-                                     debug_option("wayland") != NULL, why, sizeof(why));
+                                     debug_option("wayland") != NULL, NULL, why, sizeof(why));
     }
     KernelSnapshotDevices devs;
     kernel_snapshot_devices_init(&devs);
@@ -3727,6 +3727,15 @@ int instance_run(const RunSpec *spec) {
 #if !defined(__aarch64__)
     a64_jit_capture_build();
 #endif
+    // The file --debug gui-dump-png names, opened before the sandbox, which grants no such path.
+    FILE *gui_dump = spec->gui && debug_option("gui-dump-png") ? fopen(debug_option("gui-dump-png"), "wb") : NULL;
+    if (spec->gui && debug_option("gui-dump-png") && !gui_dump) fail("cannot open the file of --debug gui-dump-png");
+    RunGui gui = {0};
+    if (spec->gui) {
+        char why[160] = "cannot initialize display";
+        if (run_gui_parse(spec->gui, &gui, why, sizeof(why))) fail(why);
+        linux_gui_prepare(&gui); // what the display loads from the host's files, before the sandbox
+    }
     enter_linux_sandbox(spec);
     // A restored process has the pid and tids its snapshot recorded (restore_snapshot).
     if (!restore && kernel_process_start(&self->main_thread.task, getpid(), gettid(), NULL))
@@ -3774,13 +3783,11 @@ int instance_run(const RunSpec *spec) {
     }
     if (spec->gui) {
         char why[160] = "cannot initialize display";
-        RunGui gui;
-        if (run_gui_parse(spec->gui, &gui, why, sizeof(why))) fail(why);
         // The screen is the instance's, there before its first program runs (core/instance/screen.h).
         if (gui.screen_width && kernel_screen_create(&worker.instance.instance, gui.screen_width, gui.screen_height))
             fail("cannot make the instance's screen");
         worker.gui = linux_gui_start(&gui, &worker.instance.instance, &self->kernel_files,
-                                     debug_option("wayland") != NULL, why, sizeof(why));
+                                     debug_option("wayland") != NULL, gui_dump, why, sizeof(why));
         if (!worker.gui) fail(why);
     }
 

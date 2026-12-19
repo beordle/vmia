@@ -13,7 +13,7 @@ struct HeadlessDisplay {
     uint32_t frames;
     char *clipboard;
     size_t clipboard_len;
-    const char *dump_png; // --debug gui-dump-png: each frame presented, as PNG
+    FILE *dump_png;       // --debug gui-dump-png: each frame presented, as PNG
     int tap_pending;      // --debug gui-tap: a click still to make, at (tap_x, tap_y)
     double tap_x, tap_y;
 };
@@ -127,7 +127,7 @@ HeadlessDisplay *headless_display_create(int auto_close_after_frame) {
     return d;
 }
 
-void headless_display_set_dump(HeadlessDisplay *d, const char *png) {
+void headless_display_set_dump(HeadlessDisplay *d, FILE *png) {
     if (d) d->dump_png = png;
 }
 

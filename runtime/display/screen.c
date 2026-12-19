@@ -18,7 +18,8 @@ struct DisplayScreen {
     int64_t handle;
     uint64_t size;
     const unsigned char *pixels; // a view of the framebuffer's pixels
-    unsigned char *shown;        // what the window shows: the last frame presented
+    unsigned char *last;         // the framebuffer's bytes as last presented
+    unsigned char *shown;        // what the window shows: those, in the HAL's order
     int presented;
     int down;                    // the left button is down over the window: one finger
     double x, y;                 // the pointer, in the window's pixels
@@ -43,8 +44,9 @@ DisplayScreen *display_screen_create(struct Instance *instance, const HostDispla
     if (!error) {
         screen->pixels = host_memory_map(screen->handle, screen->size);
         screen->shown = malloc((size_t)screen->line_length * height);
+        screen->last = malloc((size_t)screen->line_length * height);
     }
-    if (error || !screen->pixels || !screen->shown) {
+    if (error || !screen->pixels || !screen->shown || !screen->last) {
         snprintf(why, why_size, "cannot see the framebuffer's pixels (%d)", error);
         display_screen_destroy(screen);
         return NULL;
@@ -68,16 +70,24 @@ void display_screen_destroy(DisplayScreen *screen) {
     if (screen->presented && screen->hal.win_destroy) screen->hal.win_destroy(screen->hal.ctx, DISPLAY_SCREEN_WINDOW);
     if (screen->pixels) host_memory_unmap((void *)screen->pixels, screen->size);
     free(screen->shown);
+    free(screen->last);
     free(screen);
 }
 
 int display_screen_refresh(DisplayScreen *screen) {
     size_t bytes = (size_t)screen->line_length * screen->height;
     host_memory_fetch(screen->handle, 0, bytes); // what the guest wrote through its mappings (wasm)
-    if (screen->presented && !memcmp(screen->shown, screen->pixels, bytes)) return REFRESH_MS;
-    // A copy, so that the window keeps a whole frame while the guest writes the next one; the
-    // comparison above is with it too.
-    memcpy(screen->shown, screen->pixels, bytes);
+    if (screen->presented && !memcmp(screen->last, screen->pixels, bytes)) return REFRESH_MS;
+    // A copy, so that the window keeps a whole frame while the guest writes the next one, in the
+    // HAL's order: the framebuffer's R, G, B, X become B, G, R, X. The comparison above is with the
+    // framebuffer's own bytes, kept beside it.
+    memcpy(screen->last, screen->pixels, bytes);
+    for (size_t at = 0; at < bytes; at += 4) {
+        screen->shown[at] = screen->pixels[at + 2];
+        screen->shown[at + 1] = screen->pixels[at + 1];
+        screen->shown[at + 2] = screen->pixels[at];
+        screen->shown[at + 3] = 0xff;
+    }
     screen->presented = 1;
     if (screen->hal.win_present_argb)
         screen->hal.win_present_argb(screen->hal.ctx, DISPLAY_SCREEN_WINDOW, screen->shown, (int32_t)screen->width,

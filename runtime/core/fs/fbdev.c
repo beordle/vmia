@@ -1,6 +1,7 @@
 // /dev/fb0: the instance's framebuffer (core/instance/screen.h), a Linux fbdev device as a firmware
-// framebuffer driver gives it (efifb, simplefb): one mode, fixed at boot, 32 bits a pixel, no
-// panning and no colour map of its own. Its pixels are an unnamed file of the instance's tmpfs,
+// framebuffer driver gives it (efifb, simplefb): one mode, fixed at boot, 32 bits a pixel (R, G, B, X
+// in memory: what Android's SurfaceFlinger composes for a framebuffer, RGBA_8888, whatever the
+// driver's colour offsets say), no panning and no colour map of its own. Its pixels are an unnamed file of the instance's tmpfs,
 // which every mapping of the device maps, and which the host's display reads (display/screen.c).
 
 #include "core/instance/screen.h"
@@ -117,10 +118,10 @@ static void var_of(const KernelScreen *screen, unsigned char var[VAR_SIZE]) {
     put32(var + 8, screen->width);   // xres_virtual
     put32(var + 12, screen->height); // yres_virtual: one screen, no room to pan
     put32(var + 24, 32);             // bits_per_pixel
-    // red, green, blue, transp: {offset, length, msb_right}; X8R8G8B8, no alpha.
-    put32(var + 32, 16), put32(var + 36, 8);
+    // red, green, blue, transp: {offset, length, msb_right}; R, G, B, X in memory, no alpha.
+    put32(var + 32, 0), put32(var + 36, 8);
     put32(var + 44, 8), put32(var + 48, 8);
-    put32(var + 56, 0), put32(var + 60, 8);
+    put32(var + 56, 16), put32(var + 60, 8);
     put32(var + 88, UINT32_MAX);     // height in mm: unknown, as a firmware framebuffer says
     put32(var + 92, UINT32_MAX);     // width in mm
     // pixclock and the margins stay 0: the refresh rate is not known (fbdev users assume 60 Hz).

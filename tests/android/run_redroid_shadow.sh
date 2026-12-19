@@ -12,6 +12,13 @@
 # VMIA_ANDROID_ALLOW_SETUID=0 runs it without, as on a nosuid mount.
 # The state directory it prints keeps boot.log and logcat.log; the copies of the partitions it ran
 # (about 2 GB) go when it ends, unless VMIA_ANDROID_KEEP=1.
+# VMIA_ANDROID_SCREEN=WxH gives the instance a screen (runtime/core/instance/screen.h): /dev/fb0 and
+# the touchscreen /dev/input/event0, shown in a window of the host's display (VMIA_ANDROID_DISPLAY:
+# headless, the default, or x11 for the X server of $DISPLAY). The image's own hwcomposer.redroid
+# sends frames to a socket of ReDroid's, not to a display; the board is then named vmia
+# (androidboot.hardware), which has no hwcomposer module, so that the composer HAL falls back to
+# the gralloc module's framebuffer (HWC2OnFbAdapter) as on a device whose kernel gives fbdev alone,
+# and ro.hardware.gatekeeper keeps the image's gatekeeper. Nothing else of the image changes.
 # VMIA_ANDROID_STATE=DIR is a state directory that outlives the run: the partitions are copied there
 # once and kept, and so are the translations each run keeps as the script stops it
 # (runtime/refactor/30-persistent-translations.md), which the next run with the same DIR takes.
@@ -29,6 +36,20 @@ for value in "$boot_seconds" "$stable"; do
         '' | *[!0-9]*) echo 'invalid VMIA_ANDROID_BOOT_SECONDS or VMIA_ANDROID_STABLE_SECONDS' >&2; exit 2 ;;
     esac
 done
+screen=${VMIA_ANDROID_SCREEN:-}
+board=redroid
+gui=
+if [ -n "$screen" ]; then
+    case "$screen" in
+        *[!0-9x]* | x* | *x | *x*x*) echo 'invalid VMIA_ANDROID_SCREEN (WIDTHxHEIGHT)' >&2; exit 2 ;;
+    esac
+    case "${VMIA_ANDROID_DISPLAY:-headless}" in
+        headless) gui="--gui=headless,screen=$screen,wayland=off" ;;
+        x11) gui="--gui=screen=$screen,wayland=off" ;;
+        *) echo 'invalid VMIA_ANDROID_DISPLAY (headless or x11)' >&2; exit 2 ;;
+    esac
+    board=vmia
+fi
 [ -x "$root/system/bin/app_process64" ] || { echo "not an unpacked ReDroid root: $root" >&2; exit 2; }
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 kept=${VMIA_ANDROID_STATE:-}
@@ -63,9 +84,13 @@ for name in ('default.prop', 'build.prop'):
     path = state / 'vendor' / name
     old = text = path.read_text()
     text = text.replace('ro.product.first_api_level=29', 'ro.product.first_api_level=27')
-    if name == 'build.prop' and 'ro.hardware.egl=swiftshader' not in text: # not yet in a kept state's
-        text += ('\nro.hardware.egl=swiftshader\nro.hardware.gralloc=redroid\n'
-                 'ro.hardware.vulkan=pastel\ndebug.stagefright.ccodec=1\n')
+    if name == 'build.prop':
+        # Each line once, also in a kept state's copy of an older run.
+        for line in ('ro.hardware.egl=swiftshader', 'ro.hardware.gralloc=redroid', 'ro.hardware.vulkan=pastel',
+                     'debug.stagefright.ccodec=1', 'ro.hardware.gatekeeper=redroid'):
+            if line not in text.split('\n'):
+                text += ('' if text.endswith('\n') else '\n') + line + '\n'
+
     if text != old:
         path.write_text(text)
 pack_rootfs(root, state / 'init.pack', ['.'])
@@ -73,9 +98,9 @@ PY
 setuid=--allow-setuid
 [ "${VMIA_ANDROID_ALLOW_SETUID:-1}" = 0 ] && setuid=
 # shellcheck disable=SC2086 # the options are words
-"$vmia" run --name redroid $setuid ${VMIA_ANDROID_RUN_OPTIONS:-} \
+"$vmia" run --name redroid $setuid $gui ${VMIA_ANDROID_RUN_OPTIONS:-} \
     --root "$state/init.pack:rw" -v "$state/system:/system:immutable" -v "$state/vendor:/vendor:immutable" \
-    -v "$state/probe:/boot-probe:ro" /boot-probe/launch-tmpfs-init /init androidboot.hardware=redroid \
+    -v "$state/probe:/boot-probe:ro" /boot-probe/launch-tmpfs-init /init androidboot.hardware=$board \
     >"$state/boot.log" 2>&1 &
 runner=$!
 finish() {
