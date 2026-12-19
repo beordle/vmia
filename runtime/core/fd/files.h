@@ -28,7 +28,9 @@
 #include "core/fs/fs.h"
 
 // Mounts in one process's table: the worker's start-up mounts and the instance's run-time ones.
-enum { KERNEL_MOUNT_MAX = 48, KERNEL_MOUNT_ROOT_MAX = 192 };
+// KERNEL_MOUNT_PREFIX: bytes of the path a mount covers, its NUL included (mount(2) answers
+// ENAMETOOLONG beyond).
+enum { KERNEL_MOUNT_MAX = 48, KERNEL_MOUNT_ROOT_MAX = 192, KERNEL_MOUNT_PREFIX = 256 };
 
 // A single probe from the mount root for a regular file, directory or link
 // with searchable ancestors. -LINUX_ENOENT means the name was absent.
@@ -54,7 +56,7 @@ typedef int (*KernelTreeCross)(void *fs, const char *parent, const struct Kernel
                                const char *suffix, KernelStat *out);
 
 typedef struct KernelMount {
-    char prefix[64];          // where it is mounted, "/" or "/a/b"
+    char prefix[KERNEL_MOUNT_PREFIX]; // where it is mounted, "/" or "/a/b"
     const KernelFsOps *ops;
     void *fs;
     KernelFsNode root;

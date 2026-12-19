@@ -295,15 +295,15 @@ int64_t kernel_mount_space_add_at(Instance *instance, const KernelMountRecord *r
     return id;
 }
 
-int kernel_mount_space_remount_bind(Instance *instance, uint32_t id, unsigned flags) {
+int kernel_mount_space_remount(Instance *instance, uint32_t id, unsigned flags, int bind) {
     int error = lock(instance);
     if (error) return error;
     KernelMountSpace *space = caller_space(instance);
     error = -LINUX_EINVAL;
     for (unsigned i = 0; i < KERNEL_RUNTIME_MOUNTS; ++i) {
         KernelMountRecord *record = &space->records[i];
-        if (record->id != id || (record->type != BIND_TYPE && record->type != TMP_BIND_TYPE &&
-                                record->type != FUSE_BIND_TYPE)) continue;
+        int bound = record->type == BIND_TYPE || record->type == TMP_BIND_TYPE || record->type == FUSE_BIND_TYPE;
+        if (record->id != id || (bind && !bound)) continue;
         if (record->type == BIND_TYPE && !(flags & KERNEL_MOUNT_READ_ONLY)) {
             error = -LINUX_EROFS;
             break;
