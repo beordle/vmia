@@ -56,6 +56,23 @@ static IMP g_orig_sendEvent = NULL;
 static IMP g_orig_nextEvent = NULL;
 static BOOL g_did_activate = NO;
 static BOOL g_app_focused = YES;
+static NSPoint g_mouse_screen_pt = {0.0, 0.0};
+static BOOL g_has_mouse_screen_pt = NO;
+static NSUInteger g_pressed_mouse_buttons = 0;
+static IMP g_orig_mouseLocation = NULL;
+static IMP g_orig_pressedMouseButtons = NULL;
+
+static NSPoint vmia_mouseLocation(id self, SEL _cmd) {
+    if (g_has_mouse_screen_pt) return g_mouse_screen_pt;
+    if (g_orig_mouseLocation) return ((NSPoint (*)(id, SEL))g_orig_mouseLocation)(self, _cmd);
+    return NSZeroPoint;
+}
+
+static NSUInteger vmia_pressedMouseButtons(id self, SEL _cmd) {
+    (void)self;
+    (void)_cmd;
+    return g_pressed_mouse_buttons;
+}
 
 static BOOL vmia_isActive(id self, SEL _cmd) {
     (void)self;
@@ -847,6 +864,12 @@ static NSEvent *vmia_fix_event(NSApplication *app, NSEvent *event, BOOL *consume
                 }
             }
         }
+        if (et == NSEventTypeLeftMouseDown) g_pressed_mouse_buttons |= (1u << 0);
+        else if (et == NSEventTypeLeftMouseUp) g_pressed_mouse_buttons &= ~(NSUInteger)(1u << 0);
+        else if (et == NSEventTypeRightMouseDown) g_pressed_mouse_buttons |= (1u << 1);
+        else if (et == NSEventTypeRightMouseUp) g_pressed_mouse_buttons &= ~(NSUInteger)(1u << 1);
+        else if (et == NSEventTypeOtherMouseDown) g_pressed_mouse_buttons |= (1u << 2);
+        else if (et == NSEventTypeOtherMouseUp) g_pressed_mouse_buttons &= ~(NSUInteger)(1u << 2);
         if (w) {
             NSRect f = w.frame;
             NSPoint loc = event.locationInWindow;
@@ -867,6 +890,8 @@ static NSEvent *vmia_fix_event(NSApplication *app, NSEvent *event, BOOL *consume
                 if (localX >= -4.0 && localX <= f.size.width + 4.0 &&
                     localY >= -4.0 && localY <= f.size.height + 4.0) {
                     NSPoint fixedLoc = NSMakePoint(localX, f.size.height - localY);
+                    g_mouse_screen_pt = NSMakePoint(f.origin.x + fixedLoc.x, f.origin.y + fixedLoc.y);
+                    g_has_mouse_screen_pt = YES;
                     if (fabs(loc.x - fixedLoc.x) > 0.5 || fabs(loc.y - fixedLoc.y) > 0.5) {
                         NSInteger clicks = (et == NSEventTypeMouseMoved) ? 0 : event.clickCount;
                         float press = (et == NSEventTypeMouseMoved) ? 0.0f : event.pressure;
@@ -957,6 +982,10 @@ static void vmia_compositor_start_timer(void) {
     if (mKey) method_setImplementation(mKey, (IMP)vmia_isKeyWindow);
     Method mMain = class_getInstanceMethod([NSWindow class], @selector(isMainWindow));
     if (mMain) method_setImplementation(mMain, (IMP)vmia_isMainWindow);
+    Method mMouseLoc = class_getClassMethod([NSEvent class], @selector(mouseLocation));
+    if (mMouseLoc) g_orig_mouseLocation = method_setImplementation(mMouseLoc, (IMP)vmia_mouseLocation);
+    Method mPressed = class_getClassMethod([NSEvent class], @selector(pressedMouseButtons));
+    if (mPressed) g_orig_pressedMouseButtons = method_setImplementation(mPressed, (IMP)vmia_pressedMouseButtons);
     [[NSNotificationCenter defaultCenter]
         addObserverForName:NSApplicationDidFinishLaunchingNotification
                     object:nil
