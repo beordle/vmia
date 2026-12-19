@@ -260,6 +260,10 @@ static void cb_scroll_phase(void *ctx, uint32_t win_id, double dx, double dy,
                             uint32_t phase, uint32_t momentum_phase, uint32_t time_ms);
 static void cb_gesture_magnify(void *ctx, uint32_t win_id, double magnification, uint32_t phase, uint32_t time_ms);
 static void cb_gesture_rotate(void *ctx, uint32_t win_id, double rotation, uint32_t phase, uint32_t time_ms);
+static void cb_gesture_smart_magnify(void *ctx, uint32_t win_id, uint32_t time_ms);
+static void cb_pointer_leave(void *ctx, uint32_t win_id);
+static void cb_focus(void *ctx, uint32_t win_id, int focused);
+static void cb_ime_commit(void *ctx, uint32_t win_id, const char *utf8);
 
 static void *vdisp_e2e_thread_fn(void *arg) {
     (void)arg;
@@ -417,6 +421,36 @@ static void *vdisp_e2e_thread_fn(void *arg) {
                 usleep(20000);
                 t_ms += 20;
                 cb_gesture_rotate(NULL, wid, 0.0, 8u /* Ended */, t_ms);
+            }
+            if (out) fprintf(out, "{\"ok\":true}\n");
+        } else if (strncmp(line, "smart_magnify ", 14) == 0) {
+            unsigned wid = 0;
+            double x = 0.0, y = 0.0;
+            if (sscanf(line + 14, "%u %lf %lf", &wid, &x, &y) == 3) {
+                t_ms += 20;
+                cb_pointer_motion(NULL, wid, x, y, t_ms);
+                usleep(15000);
+                t_ms += 15;
+                cb_gesture_smart_magnify(NULL, wid, t_ms);
+            }
+            if (out) fprintf(out, "{\"ok\":true}\n");
+        } else if (strncmp(line, "leave ", 6) == 0) {
+            unsigned wid = 0;
+            if (sscanf(line + 6, "%u", &wid) == 1) cb_pointer_leave(NULL, wid);
+            if (out) fprintf(out, "{\"ok\":true}\n");
+        } else if (strncmp(line, "focus ", 6) == 0) {
+            unsigned wid = 0;
+            int foc = 1;
+            if (sscanf(line + 6, "%u %d", &wid, &foc) == 2) cb_focus(NULL, wid, foc);
+            if (out) fprintf(out, "{\"ok\":true}\n");
+        } else if (strncmp(line, "text ", 5) == 0) {
+            unsigned wid = 0;
+            int consumed = 0;
+            if (sscanf(line + 5, "%u %n", &wid, &consumed) == 1 && consumed > 0) {
+                char *txt = line + 5 + consumed;
+                size_t tl = strlen(txt);
+                while (tl > 0 && (txt[tl - 1] == '\n' || txt[tl - 1] == '\r')) txt[--tl] = '\0';
+                if (tl > 0) cb_ime_commit(NULL, wid, txt);
             }
             if (out) fprintf(out, "{\"ok\":true}\n");
         } else if (strncmp(line, "move ", 5) == 0) {
