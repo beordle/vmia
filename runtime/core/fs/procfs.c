@@ -1189,10 +1189,12 @@ static int process_file(const KernelProcFs *fs, const Target *target, ProcessEnt
         break;
     case FILE_SYSCALL: {
         // As Linux's proc_pid_syscall: "running" for a thread that runs; for one that sleeps, the
-        // call it published (kernel_task_sleeping), "-1 SP PC" outside a call.
+        // call it published (kernel_task_sleeping), "-1 SP PC" outside a call; "-1 0x0 0x0" for a
+        // zombie, whose stack Linux has let go of (collect_syscall).
         const KernelPidSleepCall *call = &target->view.call;
-        if (!atomic_load_explicit(&target->view.task.sleeping, memory_order_acquire) ||
-            target->view.task.state == KERNEL_PID_ZOMBIE)
+        if (target->view.task.state == KERNEL_PID_ZOMBIE || target->view.process.state == KERNEL_PID_ZOMBIE)
+            snprintf(line, sizeof(line), "-1 0x0 0x0\n");
+        else if (!atomic_load_explicit(&target->view.task.sleeping, memory_order_acquire))
             snprintf(line, sizeof(line), "running\n");
         else if (call->number < 0)
             snprintf(line, sizeof(line), "%lld 0x%llx 0x%llx\n", (long long)call->number,

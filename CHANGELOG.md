@@ -116,7 +116,9 @@ The first public development line. Everything below is new to users of this repo
   `Unhandled exception 0x80000004` (`EXCEPTION_SINGLE_STEP`) now and then (`tests/linux/pushf_steer.c`).
 - `/proc/PID/syscall` and `/proc/PID/task/TID/syscall` say which system call a sleeping thread
   is in, with its arguments, stack pointer and program counter, as on Linux ("running" for one
-  that runs): how to find what a hung program waits for, from `vmia exec`.
+  that runs): how to find what a hung program waits for, from `vmia exec`. A process stopped by
+  `SIGSTOP` while in a call shows that call, one stopped while it ran shows where it was, and a
+  zombie reads `-1 0x0 0x0`, as on Linux.
 - `/proc/PID/fd` of another process lists every descriptor it has open: it stopped at 4096.
 - An instance can now have 65536 shared open files, 65536 files in flight in `SCM_RIGHTS` and
   262144 holds of them on Linux and macOS (4096, 4096 and 65536 before): Wine's server, which sends

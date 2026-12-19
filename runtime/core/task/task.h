@@ -248,6 +248,9 @@ typedef struct KernelTask {
     // The system call the thread is in, NULL outside one: what a sleep that begins publishes
     // (kernel_task_sleeping, /proc/ID/syscall). Only the thread itself reads or writes it.
     const GuestSyscall *call;
+    // Where that call returns to, kept while its signals are delivered after it (0 otherwise): a
+    // restart moves the PC back before a stop parks the thread, Linux's only after it.
+    uint64_t call_pc;
     int syscall_no_restart; // an interrupted operation with a finite socket timeout
     uint8_t suppress_sigpipe; // Darwin SO_NOSIGPIPE / F_SETNOSIGPIPE active for current write/send
     // Signals (core/task/sys_signal.h): the ones this thread blocks, the ones sent to it, and its
