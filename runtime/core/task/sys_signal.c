@@ -17,6 +17,7 @@
 #include "abi/guest_abi.h"
 
 #include <stdatomic.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -797,7 +798,15 @@ static int enter_handler(KernelTask *task, GuestContext *regs, int signal, const
     // The frame must stay on the alternate stack it goes on (or is on already).
     if (delivery.stack || on_stack) delivery.stack_base = task->altstack.ss_sp;
     int error = process->abi->signal_frame_push(process->memory, regs, &delivery);
-    if (error) return error;
+    if (error) {
+        // Why the thread is about to end with SIGSEGV (force_sigsegv), which nothing else says.
+        if (linux_trace_mask() & TRACE_CAT_SIG)
+            fprintf(stderr, "[trace:sig %d] no frame for signal %d (error %d, sp %#llx, altstack %#llx+%#llx%s): SIGSEGV\n",
+                    task->tid, signal, error, (unsigned long long)process->abi->stack_pointer(regs),
+                    (unsigned long long)task->altstack.ss_sp, (unsigned long long)task->altstack.ss_size,
+                    delivery.stack || on_stack ? ", on it" : "");
+        return error;
+    }
     if (delivery.stack && (task->altstack.ss_flags & SS_AUTODISARM_)) task->altstack = (LinuxStackT){0};
     task->has_saved_mask = 0;
     uint64_t blocked = task->signal_mask | action->mask;

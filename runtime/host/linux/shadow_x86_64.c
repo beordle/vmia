@@ -1109,8 +1109,22 @@ void linux_hybrid_on_fault_c(int signal, siginfo_t *info, void *context) {
     }
     // This handler can interrupt the worker itself. Keep the diagnostic async-signal-safe.
     if (engine.trace_faults && signal == SIGSEGV) {
-        static const char message[] = "vmia-x86-shadow: unhandled host SIGSEGV\n";
-        (void)write(STDERR_FILENO, message, sizeof(message) - 1);
+        // "... at host PC 0x... (0x... into the worker's image), address 0x..., in a guest thread":
+        // formatted by hand. The image's offset is what addr2line takes.
+        extern const char __ehdr_start[];
+        char message[200];
+        size_t n = 0;
+        const char *parts[] = {"vmia-x86-shadow: unhandled host SIGSEGV at host PC ", " (", " into the image), address ",
+                               state ? ", in a guest thread\n" : ", in no guest thread\n"};
+        uint64_t pc = (uint64_t)((const ucontext_t *)context)->uc_mcontext.gregs[REG_RIP];
+        uint64_t values[] = {pc, pc - (uint64_t)(uintptr_t)__ehdr_start, (uint64_t)(uintptr_t)info->si_addr};
+        for (int part = 0; part < 4; ++part) {
+            for (const char *c = parts[part]; *c; ++c) message[n++] = *c;
+            if (part == 3) break;
+            message[n++] = '0', message[n++] = 'x';
+            for (int shift = 60; shift >= 0; shift -= 4) message[n++] = "0123456789abcdef"[(values[part] >> shift) & 15u];
+        }
+        (void)write(STDERR_FILENO, message, n);
     }
     // Not guest code's: the process ends with the signal, once this handler returns.
     struct sigaction action = {.sa_handler = SIG_DFL};
@@ -1179,6 +1193,19 @@ static void safe_point(X86ThreadState *state, const X86ShadowSignal *signal) {
                 lazy ? atomic_load_explicit(&lazy->missing_count, memory_order_acquire) : (size_t)0,
                 lazy ? snapshot_lazy_chunk_ready(lazy, signal->address) : 0,
                 retry->retried && retry->address == signal->address);
+        // The file the faulting code is in, as /proc/PID/maps would name it: its device, inode and
+        // the offset of rip in it. Read without the memory's lock: a report, not a decision.
+        const GuestMemory *memory = &shadow_space_of(state)->space->memory;
+        for (const GuestRegion *region = guest_region_next(memory, NULL); region;
+             region = guest_region_next(memory, region)) {
+            if (regs.rip < region->start.value || regs.rip - region->start.value >= region->size) continue;
+            fprintf(stderr, "vmia-x86-shadow: rip in %#llx-%#llx dev=%#llx ino=%llu offset=%#llx\n",
+                    (unsigned long long)region->start.value,
+                    (unsigned long long)(region->start.value + region->size),
+                    (unsigned long long)region->mapping.dev, (unsigned long long)region->mapping.ino,
+                    (unsigned long long)(region->mapping.offset + regs.rip - region->start.value));
+            break;
+        }
     }
     KernelGuestFault fault;
     if (signal)
