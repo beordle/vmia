@@ -1107,10 +1107,35 @@ void linux_hybrid_on_fault_c(int signal, siginfo_t *info, void *context) {
             return;
         }
     }
-    // This handler can interrupt the worker itself. Keep the diagnostic async-signal-safe.
+    // This handler can interrupt the worker itself. Keep the diagnostic async-signal-safe: where
+    // the host faulted (its PC, the address, the CPU's trap and error code) and whether the
+    // faulting thread runs a guest, to find the fault in the worker's binary (addr2line).
     if (engine.trace_faults && signal == SIGSEGV) {
-        static const char message[] = "vmia-x86-shadow: unhandled host SIGSEGV\n";
-        (void)write(STDERR_FILENO, message, sizeof(message) - 1);
+        const ucontext_t *uc = context;
+        char line[320];
+        size_t n = 0;
+        static const char head[] = "vmia-x86-shadow: unhandled host SIGSEGV";
+        for (const char *c = head; *c; ++c) line[n++] = *c;
+        const struct { const char *name; uint64_t value; } fields[] = {
+            {" pc=", (uint64_t)uc->uc_mcontext.gregs[REG_RIP]},
+            {" address=", (uint64_t)(uintptr_t)info->si_addr},
+            {" code=", (uint64_t)(uint32_t)info->si_code},
+            {" trap=", (uint64_t)uc->uc_mcontext.gregs[REG_TRAPNO]},
+            {" error=", (uint64_t)uc->uc_mcontext.gregs[REG_ERR]},
+            {" guest_thread=", state != NULL},
+            // This handler's own address: pc minus it, plus its address in the binary, is the pc's.
+            {" handler=", (uint64_t)(uintptr_t)&linux_hybrid_on_fault_c},
+        };
+        for (size_t f = 0; f < sizeof fields / sizeof fields[0]; ++f) {
+            for (const char *c = fields[f].name; *c; ++c) line[n++] = *c;
+            line[n++] = '0';
+            line[n++] = 'x';
+            int digits = 1;
+            while (digits < 16 && fields[f].value >> (4 * digits)) ++digits;
+            for (int d = digits - 1; d >= 0; --d) line[n++] = "0123456789abcdef"[(fields[f].value >> (4 * d)) & 15];
+        }
+        line[n++] = '\n';
+        (void)write(STDERR_FILENO, line, n);
     }
     // Not guest code's: the process ends with the signal, once this handler returns.
     struct sigaction action = {.sa_handler = SIG_DFL};
