@@ -78,11 +78,21 @@ static NSInteger vmia_windowNumberAtPoint(id self, SEL _cmd, NSPoint point, NSIn
     (void)self;
     (void)_cmd;
     if (NSApp) {
+        NSWindow *belowRef = (belowWin > 0) ? [NSApp windowWithWindowNumber:belowWin] : nil;
+        if (belowWin > 0 && !belowRef) return 0;
         NSWindow *best = nil;
         for (NSWindow *w in [NSApp windows]) {
-            if (!w || !w.isVisible || w.windowNumber == belowWin || w.alphaValue < 0.05) continue;
+            if (!w || !w.isVisible || w.alphaValue < 0.05) continue;
             if (!NSPointInRect(point, w.frame)) continue;
-            if (!best || w.level > best.level) best = w;
+            if (belowRef) {
+                // Strictly below belowRef in Z-order (prevents 1001 <-> 1000 infinite loop).
+                if (w.level > belowRef.level) continue;
+                if (w.level == belowRef.level && w.windowNumber >= belowWin) continue;
+            }
+            if (!best || w.level > best.level ||
+                (w.level == best.level && w.windowNumber > best.windowNumber)) {
+                best = w;
+            }
         }
         if (best) return best.windowNumber;
     }
