@@ -156,6 +156,10 @@ export class WebGPUGl {
   #memory = null;
   #wake = null;
   #compiler = null; // glsl2wgsl.wasm exports
+  #shaderCache = new Map(); // FNV-1a(vs+fs) -> compiled WGSL + reflection result
+  #shaderCacheDirty = false;
+  #shaderCacheTimer = null;
+  #shaderCacheDir = null;
   #nextId = 1;
   #nextCtx = 1;
   #error = 0;
@@ -305,6 +309,7 @@ export class WebGPUGl {
 
   async initCompiler(url = new URL('./glsl2wgsl.wasm', import.meta.url)) {
     if (this.#compiler) return true;
+    await this.#loadShaderCache();
     try {
       const resp = await fetch(url);
       if (!resp.ok) return false;
@@ -318,7 +323,72 @@ export class WebGPUGl {
     }
   }
 
+  static #shaderKey(vsSrc, fsSrc) {
+    // Dual 32-bit FNV-1a hash + lengths for fast, collision-free cache lookup.
+    let h1 = 0x811c9dc5 >>> 0, h2 = 0x01000193 >>> 0;
+    const mix = s => {
+      for (let i = 0; i < s.length; ++i) {
+        const c = s.charCodeAt(i);
+        h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+        h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b) >>> 0;
+      }
+    };
+    mix(vsSrc);
+    h1 ^= 0xff;
+    mix(fsSrc);
+    return `${vsSrc.length}:${fsSrc.length}:${h1.toString(16)}:${h2.toString(16)}`;
+  }
+
+  async #loadShaderCache() {
+    try {
+      if (!globalThis.navigator?.storage?.getDirectory) return;
+      const root = await navigator.storage.getDirectory();
+      this.#shaderCacheDir = await root.getDirectoryHandle('vmia-shader-cache', {create: true});
+      const fh = await this.#shaderCacheDir.getFileHandle('glsl2wgsl-v1.json');
+      const file = await fh.getFile();
+      const obj = JSON.parse(await file.text());
+      if (obj && typeof obj === 'object') {
+        for (const [k, v] of Object.entries(obj)) {
+          if (v && v.ok) this.#shaderCache.set(k, v);
+        }
+      }
+    } catch {}
+  }
+
+  #scheduleShaderCacheFlush() {
+    if (!this.#shaderCacheDir || this.#shaderCacheTimer) return;
+    this.#shaderCacheDirty = true;
+    this.#shaderCacheTimer = setTimeout(async () => {
+      this.#shaderCacheTimer = null;
+      if (!this.#shaderCacheDirty || !this.#shaderCacheDir) return;
+      this.#shaderCacheDirty = false;
+      try {
+        // Cap persisted shader cache at 256 programs (~1-2 MiB).
+        const entries = [...this.#shaderCache.entries()].slice(-256);
+        const bytes = new TextEncoder().encode(JSON.stringify(Object.fromEntries(entries)));
+        const fh = await this.#shaderCacheDir.getFileHandle('glsl2wgsl-v1.json', {create: true});
+        if (typeof fh.createWritable === 'function') {
+          const w = await fh.createWritable();
+          await w.write(bytes);
+          await w.close();
+        } else if (typeof fh.createSyncAccessHandle === 'function') {
+          const ah = await fh.createSyncAccessHandle();
+          try {
+            ah.truncate(0);
+            ah.write(bytes, {at: 0});
+            ah.flush();
+          } finally {
+            ah.close();
+          }
+        }
+      } catch {}
+    }, 1500);
+  }
+
   #compileProgramWasm(vsSrc, fsSrc) {
+    const key = WebGPUGl.#shaderKey(vsSrc, fsSrc);
+    const hit = this.#shaderCache.get(key);
+    if (hit) return hit;
     if (!this.#compiler) {
       return {ok: false, error: 'glsl2wgsl.wasm not loaded'};
     }
@@ -335,7 +405,12 @@ export class WebGPUGl {
     ex.glsl2wgsl_free(fp, fsBytes.length);
     const rp = ex.glsl2wgsl_result_ptr();
     const json = new TextDecoder().decode(new Uint8Array(ex.memory.buffer, rp, outLen));
-    return JSON.parse(json);
+    const parsed = JSON.parse(json);
+    if (parsed && parsed.ok) {
+      this.#shaderCache.set(key, parsed);
+      this.#scheduleShaderCacheFlush();
+    }
+    return parsed;
   }
 
   get available() { return Boolean(this.#device); }

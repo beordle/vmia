@@ -68,7 +68,7 @@ static unsigned arch_named(const char *name) {
 
 static void usage(void) {
     fprintf(stderr, "usage: vmia-aot-build -o OUT [--target ARCH] [--guest ARCH] [-p PROFILE]... "
-                    "[--elf FILE[@HEXBASE]]... [--cpu BASELINE] [--window MODE] "
+                    "[--elf FILE[@HEXBASE]]... [--shard-blocks N] [--cpu BASELINE] [--window MODE] "
                     "[--opt default|aggressive|max] [--wasm-opt PATH] [--root DIR | FILE...]\n");
     exit(2);
 }
@@ -726,6 +726,7 @@ int main(int argc, char **argv) {
             if (elfs < 64) elf_files[elfs] = spec;
             ++elfs;
         } else if (!strcmp(arg, "--cpu") && i + 1 < argc) options.cpu = argv[++i];
+        else if (!strcmp(arg, "--shard-blocks") && i + 1 < argc) options.shard_blocks = (size_t)strtoull(argv[++i], NULL, 0);
         else if (!strcmp(arg, "--window") && i + 1 < argc) options.window = argv[++i];
         else if (!strcmp(arg, "--wasm-opt") && i + 1 < argc) wasm_opt_ctx.tool = argv[++i];
         else if (!strcmp(arg, "--opt") && i + 1 < argc) {
@@ -801,6 +802,7 @@ int main(int argc, char **argv) {
     for (size_t r = 0; r < region_count; ++r)
         if (region_bytes[r]) regions[kept++] = regions[r];
 
+    if (elfs && !profiles && !options.shard_blocks) options.shard_blocks = 512;
     if (opt_max && target == SHADOW_ARCH_WASM32) {
         options.optimize_module = run_wasm_opt_o3;
         options.optimize_ctx = &wasm_opt_ctx;

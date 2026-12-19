@@ -470,7 +470,9 @@ static int build(const AotOptions *options, const AotRegion *regions, size_t reg
     // command), and a loop only `sha256sum` runs was left out of the page's image, which then ran
     // its first visit 81% ahead of time where it fits whole (refactor/39-aot.md, section 10).
     enum { MAX_HOT_SUPER_MODULES = 8 };
-    int has_hot_seeds = (region_count > 1 && distinct > IR_WASM_MODULE_BLOCKS && wanted[0].freq > 1);
+    size_t mod_limit = (options && options->shard_blocks > 0 && options->shard_blocks < IR_WASM_MODULE_BLOCKS)
+                           ? options->shard_blocks : IR_WASM_MODULE_BLOCKS;
+    int has_hot_seeds = (region_count > 1 && distinct > mod_limit && wanted[0].freq > 1);
     size_t seed_cursor = 0;
     while (!failed) {
         while (seed_cursor < distinct && queued[seed_cursor]) ++seed_cursor;
@@ -481,7 +483,7 @@ static int build(const AotOptions *options, const AotRegion *regions, size_t reg
         size_t held = 0, mod_region_count = 0;
         uint8_t held_compat = wanted[seed_cursor].compat;
         size_t qhead = 0, qtail = 0, scan = seed_cursor;
-        while (held < IR_WASM_MODULE_BLOCKS && !failed) {
+        while (held < mod_limit && !failed) {
             if (qhead == qtail) {
                 qhead = qtail = 0;
                 while (scan < distinct &&
@@ -544,7 +546,7 @@ static int build(const AotOptions *options, const AotRegion *regions, size_t reg
                 if (tm->ic_target) next_pcs[nnext++] = tm->ic_target;
                 if (tm->hint == IR_HINT_CALL && tm->pc_false) next_pcs[nnext++] = tm->pc_false;
             }
-            for (size_t e = 0; e < nnext && qtail < IR_WASM_MODULE_BLOCKS; ++e) {
+            for (size_t e = 0; e < nnext && qtail < mod_limit; ++e) {
                 int64_t to = find_wanted_pc(by_pc, distinct, held_compat, next_pcs[e]);
                 if (to < 0 || queued[to]) continue;
                 if (!region_fits_module(regions, standalone, mod_regions, mod_region_count, wanted[to].region)) continue;

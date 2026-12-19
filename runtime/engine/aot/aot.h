@@ -36,6 +36,7 @@ typedef struct {
     const char *cpu;
     const char *window;
     int aggressive; // opt-in offline aggressive optimization (--opt=aggressive|max)
+    size_t shard_blocks; // optional per-module block cap (0 = translator default, e.g. 4096)
     // Optional host-supplied post-emitter module optimizer (e.g. Binaryen wasm-opt -O3
     // in --opt=max), invoked before the module's SHA-256 is recorded in the AOT index.
     int (*optimize_module)(unsigned char **bytes, size_t *size, void *ctx);
