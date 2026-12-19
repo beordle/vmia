@@ -4692,6 +4692,11 @@ static int loopback_name(SocketObject *socket, int peer, KernelNetSockaddr *out)
     if (socket->state->net.bound || socket->state->net.unhashed) {
         *out = socket->state->net.local;
         udp_zero_peer_local(socket, out);
+        // A connected UDP socket bound to the wildcard has the address it sends from (Linux's
+        // ip4_datagram_connect sets inet_rcv_saddr).
+        if (socket->type == LINUX_DGRAM && socket->state->net.connected &&
+            kernel_net_classify(&out->address) == KERNEL_NET_ANY)
+            out->address = source_for(&out->address, &socket->state->net.peer.address);
         return 0;
     }
     // Outside, or not bound: the host's port, on the guest's own address rather than the host's.
@@ -4704,6 +4709,25 @@ static int loopback_name(SocketObject *socket, int peer, KernelNetSockaddr *out)
         out->address = wildcard(socket->family);
     udp_zero_peer_local(socket, out);
     return 0;
+}
+
+// What sock_diag reports of the calling process's own internet socket: its state's, with the names
+// getsockname and getpeername give, which a socket connected outside the instance has on the host.
+int guest_socket_diag(GuestFdResource resource, KernelSocketDiag *out) {
+    if (!guest_socket_resource(resource)) return -LINUX_ENOENT;
+    SocketObject *socket = resource.metadata;
+    if (socket->family != LINUX_AF_INET && socket->family != LINUX_AF_INET6) return -LINUX_ENOENT;
+    socket_state_lock(socket);
+    KernelNetSockaddr name;
+    // A UDP socket may have a port the host gave it when it first sent outside the instance.
+    int port = socket->type == LINUX_DGRAM && !loopback_name(socket, 0, &name) && name.port;
+    int error = kernel_socket_state_diag(socket->instance, socket->state, port, out);
+    if (!error) {
+        if (!loopback_name(socket, 0, &name)) out->local = name;
+        if (out->state != 10 && out->state != 7 && !loopback_name(socket, 1, &name)) out->peer = name;
+    }
+    socket_state_unlock(socket);
+    return error;
 }
 
 // SO_REUSEADDR, SO_REUSEPORT and IPV6_V6ONLY of a socket of the instance are the guest's names'

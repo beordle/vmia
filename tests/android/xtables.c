@@ -214,7 +214,8 @@ int main(void) {
     struct xt_standard_target *jump = (void *)(dst + offset + entry->target_offset);
     jump->verdict = offset;
     CHECK(setsockopt(fd, IPPROTO_IP, IPT_SO_SET_REPLACE, set, size) < 0 && errno == ELOOP);
-    jump->verdict = -NF_DROP - 1;
+    // A verdict Linux takes but the instance cannot keep: there is no queue to hand a packet to.
+    jump->verdict = -NF_QUEUE - 1;
     CHECK(setsockopt(fd, IPPROTO_IP, IPT_SO_SET_REPLACE, set, size) < 0 && errno == EOPNOTSUPP);
     jump->verdict = rule.target.verdict;
     ((struct ipt_entry *)(dst + offset))->next_offset = 0;

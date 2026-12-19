@@ -109,6 +109,10 @@ fi
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/kmsg.c" -o "$out/kmsg"
 # personality(2) and arch_prctl's CPUID codes (runtime/refactor/57-ia32.md, "personality").
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/personality.c" -o "$out/personality"
+# Generic netlink's controller and sock_diag's inet_diag (runtime/refactor/10-network.md, "Generic
+# netlink", "Socket diagnostics").
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/genetlink.c" -o "$out/genetlink"
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/sock_diag.c" -o "$out/sock_diag"
 # IA-32 programs in an x86-64 process (runtime/refactor/57-ia32.md): IA-32's own calls and
 # structures (ia32.c), and park.c, spawn.c and exec_wait.c built for it.
 "$zig" cc -target x86-linux-musl -O1 -static "$here/ia32.c" -o "$out/ia32"
@@ -1306,6 +1310,28 @@ fi
 expect kmsg-native 0 "$out/kmsg"
 expect shadow-kmsg 0 $run --user 0 --root / "$out/kmsg" overtake
 expect_line shadow-kmsg stdout PASSED
+# NETLINK_GENERIC's nlctrl and NETLINK_SOCK_DIAG's answers as the host kernel's (tests/linux/genetlink.c,
+# sock_diag.c): the families and sockets the programs ask about are their own, the same on both.
+for diag in genetlink sock_diag; do
+    expect shadow-$diag-native 0 "$out/$diag"
+    expect shadow-$diag 0 $run --root / "$out/$diag"
+    expect_line shadow-$diag stdout PASSED
+    expect_same shadow-$diag "$out/shadow-$diag-native.out"
+done
+# iptables-restore of the rules Android's netd installs, and of rules x_tables refuses
+# (tests/linux/xtables_restore.sh, with the host's iptables-legacy), as the host kernel takes them:
+# natively in a network namespace of its own (root and unshare -n), under the worker in the
+# instance's own tables (runtime/refactor/10-network.md, "Socket accounting").
+if [ "$(id -u)" = 0 ] && command -v unshare >/dev/null 2>&1 && unshare -n true 2>/dev/null; then
+    expect shadow-xtables-restore-native 0 unshare -n sh "$here/xtables_restore.sh"
+    expect shadow-xtables-restore 0 $run --root / /bin/sh "$here/xtables_restore.sh"
+    expect_same shadow-xtables-restore "$out/shadow-xtables-restore-native.out"
+    if selected shadow-xtables-restore && grep -q SKIPPED "$out/shadow-xtables-restore.out"; then
+        printf 'shadow-xtables-restore: skipped (no iptables-legacy-restore on the host)\n'
+    fi
+elif selected shadow-xtables-restore; then
+    printf 'shadow-xtables-restore: skipped (the native run needs root and unshare -n)\n'
+fi
 expect personality-native 0 "$out/personality"
 expect personality 0 $run --root / "$out/personality"
 expect_line personality stdout PASSED

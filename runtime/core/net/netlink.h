@@ -7,6 +7,8 @@ enum {
     LINUX_AF_NETLINK            = 16,
     LINUX_NETLINK_NFLOG         = 5,
     LINUX_NETLINK_ROUTE         = 0,
+    LINUX_NETLINK_SOCK_DIAG     = 4,
+    LINUX_NETLINK_GENERIC       = 16,
     LINUX_NETLINK_NETFILTER     = 12,
     LINUX_NETLINK_KOBJECT_UEVENT = 15,
 };
