@@ -170,6 +170,10 @@ The first public development line. Everything below is new to users of this repo
 - `mov %cs, ...` and `mov %ss, ...` in 64-bit code run at native speed: each was executed by the
   worker, about 500 times slower than the instruction. Wine stores both on every Windows system
   call, so a Windows program under Wine spends less time in the worker (`tests/linux/segment_read.c`).
+- A program started by another program of the same instance (a shell's commands, every process
+  of Wine or of a Chromium-based application) no longer calls functions of libraries that an
+  earlier process ran through the worker each time: such a call took about 90 times as long as
+  natively, for good, and now runs linked as in the first process (`tests/linux/shared_link.c`).
 - `--debug shadow-perfmap` no longer kills the guest with `SIGSYS` in the worker's system call
   filter: the map is opened before the filter is installed, and the instance's processes all write it.
 - `/proc/PID/fd` of another process lists every descriptor it has open: it stopped at 4096.

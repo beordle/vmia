@@ -157,6 +157,7 @@ fi
 # PUSHF while signals come: the engine's TF of a step to a safe point is not in its image.
 "$zig" cc -target x86_64-linux-musl -O1 -static -pthread "$here/pushf_steer.c" -o "$out/pushf_steer"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/segment_read.c" -o "$out/segment_read"
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/shared_link.c" -o "$out/shared_link"
 # connect(2) of an AF_INET6 datagram socket to an AF_INET address: its IPv4-mapped peer, as glibc's
 # getaddrinfo needs to order its answers. Self-checking; the native kernel is its oracle.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/udp6_mapped.c" -o "$out/udp6_mapped"
@@ -465,6 +466,20 @@ expect_line() { # name stdout|stderr pattern
         printf '%s: attempt 1 failed (no %s line "%s")\n' "$1" "$2" "$3"
         sed 's/^/    /' "$out/$1.out" "$out/$1.err" | tail -n 30
         recheck "$1" "$1-$2" has_line "$@"
+    fi
+}
+# Whether the last run of test NAME wrote no line matching PATTERN.
+lacks_line() { # name stdout|stderr pattern
+    ! has_line "$@"
+}
+expect_no_line() { # name stdout|stderr pattern
+    selected "$1" || return 0
+    if lacks_line "$@"; then
+        passed=$((passed + 1))
+    else
+        printf '%s: attempt 1 failed (a %s line "%s")\n' "$1" "$2" "$3"
+        grep -x -- "$3" "$out/$1.$(test "$2" = stdout && echo out || echo err)" | sed 's/^/    /' | head -n 10
+        recheck "$1" "$1-$2" lacks_line "$@"
     fi
 }
 
@@ -1268,6 +1283,14 @@ expect_line shadow-segment_read stdout "segment_read ok"
 # ... as constant moves, not the engine's traps (05-engine.md, "段寄存器的读").
 expect shadow-segment_read-traps 0 $run --debug shadow-stats --root / "$out/segment_read" bench 1000
 expect_line shadow-segment_read-traps stderr "vmia-x86-shadow: stats .* traps=0 .*"
+# A branch to a block another process translated, which the lookup table had from a prefill: it is
+# linked once, not left to the engine each time (05-engine.md, "预填的共享块"). No engine exit is
+# taken a million times; a million calls took 90 ns each before (1 ns natively).
+expect shared_link-native 0 "$out/shared_link" 1000000
+expect_line shared_link-native stdout "shared_link ok"
+expect shadow-shared_link 0 $run --debug shadow-trap-sites=0 --root / "$out/shared_link" 1000000
+expect_line shadow-shared_link stdout "shared_link ok"
+expect_no_line shadow-shared_link stderr ".* exit:[a-z:]* *[0-9]\{6,\} .*"
 expect shadow-segment_read-window 0 $run --debug window=linear --root / "$out/segment_read"
 expect_line shadow-segment_read-window stdout "segment_read ok"
 # An IPv4 address on an AF_INET6 datagram socket: the worker refused it with EINVAL, and glibc's
