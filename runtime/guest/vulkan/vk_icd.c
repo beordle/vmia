@@ -864,8 +864,9 @@ static void vkFreeMemory_impl(VmiaDevice *dev, VkHandle64 mh, const void *alloc)
     vk_free(m);
 }
 
+static void sync_memory_bindings(VmiaDevice *dev, VmiaMemory *m);
+
 static VkResult vkBindBufferMemory_impl(VmiaDevice *dev, VkHandle64 bh, VkHandle64 mh, VkDeviceSize off) {
-    (void)dev;
     VmiaBuffer *b = h64_to_ptr(bh);
     VmiaMemory *m = h64_to_ptr(mh);
     if (!b || !m) return VK_SUCCESS;
@@ -874,6 +875,9 @@ static VkResult vkBindBufferMemory_impl(VmiaDevice *dev, VkHandle64 bh, VkHandle
     b->has_hashes = 0;
     m->bound_buf = b;
     m->bound_offset = off;
+    // Vulkan allows writing & unmapping VkDeviceMemory before vkBindBufferMemory (e.g. Sascha
+    // Willems' VulkanDevice::createBuffer); upload any pre-populated host_shadow immediately.
+    if (dev && m->host_shadow) sync_memory_bindings(dev, m);
     return VK_SUCCESS;
 }
 

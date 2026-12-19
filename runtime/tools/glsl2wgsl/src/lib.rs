@@ -2097,9 +2097,28 @@ fn sanitize_spv_extensions_and_barriers(spv_bytes: &[u8]) -> Option<Vec<u8>> {
         } else if op == 16 && wc >= 3 && words[pc + 2] == 11 {
             // OpExecutionMode %ep Xfb(11)
             drop_inst = true;
-        } else if op == 71 && wc >= 3 && matches!(words[pc + 2], 36 | 37) {
-            // OpDecorate %var XfbBuffer(36) / XfbStride(37)
+        } else if op == 71 && wc >= 3 && matches!(words[pc + 2], 1 | 36 | 37) {
+            // OpDecorate %var SpecId(1) / XfbBuffer(36) / XfbStride(37)
             drop_inst = true;
+        } else if matches!(op, 48 | 49 | 50 | 51) && wc >= 3 {
+            // Lower SPIR-V Specialization Constants to regular OpConstant* because Naga 24's
+            // WGSL writer rejects pipeline overrides (`Pipeline constants are not yet supported`).
+            // 48 OpSpecConstantTrue -> 41 OpConstantTrue
+            // 49 OpSpecConstantFalse -> 42 OpConstantFalse
+            // 50 OpSpecConstant -> 43 OpConstant
+            // 51 OpSpecConstantComposite -> 44 OpConstantComposite
+            let new_op = match op {
+                48 => 41u32,
+                49 => 42u32,
+                50 => 43u32,
+                _ => 44u32,
+            };
+            let mut patched: Vec<u32> = words[pc..pc + wc].to_vec();
+            patched[0] = ((wc as u32) << 16) | new_op;
+            out.extend_from_slice(&patched);
+            changed = true;
+            pc += wc;
+            continue;
         } else if op == 72 && wc >= 4 && matches!(words[pc + 3], 36 | 37) {
             // OpMemberDecorate %struct member XfbBuffer(36) / XfbStride(37)
             drop_inst = true;
