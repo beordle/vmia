@@ -1,7 +1,8 @@
 // The bands of a paged guest address space (core/mm/guest_paged_bands.h): found by base however many
 // there are, made and gone as things are mapped and unmapped in them, their numbers kept dense, the
 // tables of one that went zero for the next; found by other threads while one makes them and they
-// go (vmia-mt.wasm's readers on their way past translated code); and guest_paged_map_unmapped
+// go (vmia-mt.wasm's readers on their way past translated code), which a second build of the bands
+// without find's retry shows the test does exercise; and guest_paged_map_unmapped
 // (core/mm/guest_paged.h), which maps the pages an inaccessible reservation left out of the tables,
 // all or none of them.
 
@@ -13,6 +14,29 @@
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+
+// The bands once more, renamed, their find without its retry (GUEST_PAGED_BANDS_FIND_ONCE): the
+// concurrent case must see its readers miss with them, or it does not test what the retry is for.
+// Its static functions (home) are this file's too.
+#define guest_paged_bands_init once_init
+#define guest_paged_bands_find once_find
+#define guest_paged_band_base once_base
+#define guest_paged_bands_make once_make
+#define guest_paged_bands_settle once_settle
+#define guest_paged_bands_count once_count
+#define guest_paged_bands_at once_at
+#define guest_paged_bands_clear once_clear
+#define GUEST_PAGED_BANDS_FIND_ONCE
+#include "core/mm/guest_paged_bands.c" // NOLINT(bugprone-suspicious-include): the second build, renamed
+#undef GUEST_PAGED_BANDS_FIND_ONCE
+#undef guest_paged_bands_init
+#undef guest_paged_bands_find
+#undef guest_paged_band_base
+#undef guest_paged_bands_make
+#undef guest_paged_bands_settle
+#undef guest_paged_bands_count
+#undef guest_paged_bands_at
+#undef guest_paged_bands_clear
 
 enum { SHIFT = 16, CHUNK = 1 << SHIFT, PAGE = 4096, BAND_SHIFT = 20, BAND = 1 << BAND_SHIFT, POOL = 8 };
 
@@ -73,50 +97,108 @@ static int in_use(void) {
     return count;
 }
 
-// Other threads find the bands that stay while one thread makes bands among them and lets them go,
-// over and over, and the table grows: a band that goes closes up its run in the table, which moves
-// those after it, and a reader then must not miss one that was there all along.
-enum { STAYING = 256, READERS = 3 };
+// Other threads find bands while one thread takes bands out and makes them, over and over, and the
+// table grows: a band that goes closes up its run in the table, which moves those after it back, and
+// a reader must not miss one that was there all the time it looked. All the bands share one home
+// slot (keys chosen so for any table up to HOME_SLOTS), so they are one run of RUN, and the band
+// that goes is always the first of it: each time, every other band moves, while the readers walk
+// that run. A band's `epoch` is odd while it is not there; a reader counts a miss only where it was
+// there, the same epoch, before and after the lookup.
+enum { RUN = 192, READERS = 3, HOME_SLOTS = 4096, ROUNDS = 20000 };
+
+typedef struct {
+    const char *name;
+    void (*init)(GuestPagedBands *, const GuestPagedHost *, unsigned, unsigned);
+    GuestPagedBand *(*find)(const GuestPagedBands *, uint64_t);
+    uint64_t (*base)(const GuestPagedBands *, const GuestPagedBand *);
+    GuestPagedBand *(*make)(GuestPagedBands *, uint64_t);
+    int (*settle)(GuestPagedBands *, GuestPagedBand *);
+    size_t (*count)(const GuestPagedBands *);
+    GuestPagedBand *(*at)(const GuestPagedBands *, size_t);
+    void (*clear)(GuestPagedBands *);
+} Bands;
+
+static const Bands retried = {"with the retry",       guest_paged_bands_init,   guest_paged_bands_find,
+                              guest_paged_band_base,  guest_paged_bands_make,   guest_paged_bands_settle,
+                              guest_paged_bands_count, guest_paged_bands_at,    guest_paged_bands_clear};
+static const Bands unretried = {"without the retry", once_init, once_find,  once_base, once_make,
+                                once_settle,         once_count, once_at, once_clear};
+
+static const Bands *crowd_of;
 static GuestPagedBands crowd;
+static uint64_t run_base[RUN];
+static unsigned epoch[RUN];
 static int writing;
 static unsigned long missed, looked;
 
 static void *reader(void *unused) {
     (void)unused;
-    unsigned long miss = 0, look = 0;
+    const Bands *ops = crowd_of;
+    unsigned long look = 0;
     while (__atomic_load_n(&writing, __ATOMIC_ACQUIRE)) {
-        for (unsigned i = 0; i < STAYING; ++i, ++look) {
-            const GuestPagedBand *band = guest_paged_bands_find(&crowd, base_of(2 * i) + PAGE);
-            miss += !band || band->base != base_of(2 * i);
+        for (unsigned i = RUN; i-- > 0;) { // the far end of the run first: the longest walks
+            unsigned before = __atomic_load_n(&epoch[i], __ATOMIC_SEQ_CST);
+            if (before & 1) continue;
+            const GuestPagedBand *band = ops->find(&crowd, run_base[i] + PAGE);
+            int wrong = !band || ops->base(&crowd, band) != run_base[i];
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            if (__atomic_load_n(&epoch[i], __ATOMIC_SEQ_CST) != before) continue;
+            ++look;
+            if (wrong) __atomic_fetch_add(&missed, 1, __ATOMIC_RELAXED);
         }
-        size_t count = guest_paged_bands_count(&crowd);
-        for (size_t n = 0; n < count; ++n) (void)guest_paged_bands_at(&crowd, n);
+        size_t count = ops->count(&crowd);
+        for (size_t n = 0; n < count; ++n) (void)ops->at(&crowd, n);
     }
-    __atomic_fetch_add(&missed, miss, __ATOMIC_RELAXED);
     __atomic_fetch_add(&looked, look, __ATOMIC_RELAXED);
     return NULL;
 }
 
-static void concurrent(void) {
-    guest_paged_bands_init(&crowd, &host, SHIFT, BAND_SHIFT);
-    for (unsigned i = 0; i < STAYING; ++i) CHECK(guest_paged_bands_make(&crowd, base_of(2 * i)) != NULL);
+// Takes the first band of the run out and makes it again (at the end of the run), `rounds` times,
+// or until a reader missed when `until_missed`. How many lookups missed.
+static unsigned long churn(const Bands *ops, unsigned long rounds, int until_missed) {
+    crowd_of = ops;
+    missed = looked = 0;
+    ops->init(&crowd, &host, SHIFT, BAND_SHIFT);
+    for (unsigned i = 0; i < RUN; ++i) epoch[i] = 1;
     writing = 1;
     pthread_t threads[READERS];
     for (int i = 0; i < READERS; ++i) CHECK_EQ(pthread_create(&threads[i], NULL, reader, NULL), 0);
-    // The bands that come and go lie between those that stay (base_of(2 * i + 1)): in their runs.
-    for (unsigned round = 0; round < 400; ++round) {
-        unsigned many = round < 8 ? 64u << round : 512; // the table grows meanwhile
-        if (many > 4096) many = 4096;
-        for (unsigned i = 0; i < many; ++i) CHECK(guest_paged_bands_make(&crowd, base_of(2 * i + 1)) != NULL);
-        for (unsigned i = 0; i < many; ++i)
-            CHECK_EQ(guest_paged_bands_settle(&crowd, guest_paged_bands_find(&crowd, base_of(2 * i + 1))), 1);
+    for (unsigned i = 0; i < RUN; ++i) { // the table grows 16 -> 512 slots meanwhile
+        CHECK(ops->make(&crowd, run_base[i]) != NULL);
+        __atomic_fetch_add(&epoch[i], 1, __ATOMIC_SEQ_CST);
+    }
+    unsigned long round = 0;
+    for (; round < rounds && !(until_missed && __atomic_load_n(&missed, __ATOMIC_RELAXED)); ++round) {
+        unsigned first = (unsigned)(round % RUN);
+        __atomic_fetch_add(&epoch[first], 1, __ATOMIC_SEQ_CST);
+        CHECK_EQ(ops->settle(&crowd, ops->find(&crowd, run_base[first])), 1);
+        CHECK(ops->make(&crowd, run_base[first]) != NULL);
+        __atomic_fetch_add(&epoch[first], 1, __ATOMIC_SEQ_CST);
     }
     __atomic_store_n(&writing, 0, __ATOMIC_RELEASE);
     for (int i = 0; i < READERS; ++i) pthread_join(threads[i], NULL);
+    CHECK_EQ(ops->count(&crowd), RUN);
+    CHECK(2 * RUN <= crowd.table->slots && crowd.table->slots <= HOME_SLOTS);
+    printf("bands %s: %lu rounds, %lu of %lu lookups missed\n", ops->name, round, missed, looked);
+    ops->clear(&crowd);
+    return missed;
+}
+
+static void concurrent(void) {
+    // RUN bases above 4 GiB whose keys all have the home slot of the first in a table of HOME_SLOTS
+    // (and so in every smaller one).
+    uint32_t key = UINT32_C(1) << (32 - BAND_SHIFT);
+    size_t want = home(HOME_SLOTS, key);
+    for (unsigned i = 0; i < RUN; ++key)
+        if (home(HOME_SLOTS, key) == want) run_base[i++] = (uint64_t)key << BAND_SHIFT;
+    // Without the retry the readers miss (they walk the run as it moves), which shows the case
+    // exercises the race; with it, never. A machine where the readers happen not to miss in as many
+    // rounds as the retried run has goes on until they do, or says it could not show it.
+    unsigned long without = churn(&unretried, ROUNDS, 0);
+    if (!without) without = churn(&unretried, 100 * ROUNDS, 1);
+    CHECK(without > 0);
+    CHECK_EQ(churn(&retried, ROUNDS, 0), 0);
     CHECK(looked > 0);
-    CHECK_EQ(missed, 0);
-    CHECK_EQ(guest_paged_bands_count(&crowd), STAYING);
-    guest_paged_bands_clear(&crowd);
 }
 
 int main(void) {
@@ -137,7 +219,7 @@ int main(void) {
         GuestPagedBand *band = guest_paged_bands_make(&bands, base_of(i) + (i % BAND));
         CHECK(band != NULL);
         if (!band) return 1;
-        CHECK_EQ(band->base, base_of(i));
+        CHECK_EQ(guest_paged_band_base(&bands, band), base_of(i));
         CHECK_EQ(band->number, i);
         CHECK(guest_paged_empty(&band->paged));
     }
@@ -146,7 +228,8 @@ int main(void) {
     int found = 0;
     for (unsigned i = 0; i < COUNT; ++i) {
         GuestPagedBand *band = guest_paged_bands_find(&bands, base_of(i) + BAND - 1);
-        found += band && band->base == base_of(i) && guest_paged_bands_at(&bands, band->number) == band;
+        found += band && guest_paged_band_base(&bands, band) == base_of(i) &&
+                 guest_paged_bands_at(&bands, band->number) == band;
         found -= guest_paged_bands_find(&bands, base_of(i) + BAND) != NULL; // the gap after it: none
     }
     CHECK_EQ(found, COUNT);
@@ -178,7 +261,7 @@ int main(void) {
     for (unsigned i = 0; i < COUNT; ++i) {
         GuestPagedBand *it = guest_paged_bands_find(&bands, base_of(i));
         if (i % 3 == 0 || i == 5) missing += !it;
-        else found += it && it->base == base_of(i);
+        else found += it && guest_paged_band_base(&bands, it) == base_of(i);
     }
     CHECK_EQ(missing, COUNT / 3 + 1);
     CHECK_EQ(found, COUNT - COUNT / 3 - 1);
@@ -187,7 +270,7 @@ int main(void) {
     CHECK(dense);
     // The next band takes a spare one's tables, zero.
     GuestPagedBand *again = guest_paged_bands_make(&bands, base_of(3));
-    CHECK(again != NULL && again->base == base_of(3));
+    CHECK(again != NULL && guest_paged_band_base(&bands, again) == base_of(3));
     CHECK(guest_paged_empty(&again->paged));
 
     // An inaccessible reservation left out of the tables, brought in: what was mapped stays as it

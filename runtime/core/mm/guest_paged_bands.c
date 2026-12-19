@@ -15,34 +15,48 @@ void guest_paged_bands_init(GuestPagedBands *bands, const GuestPagedHost *host, 
     *bands = (GuestPagedBands){.host = host, .chunk_shift = chunk_shift, .band_shift = band_shift};
 }
 
-static size_t home(const GuestPagedBands *bands, size_t slots, uint64_t base) {
-    uint64_t number = base >> bands->band_shift;
-    return (size_t)((number * UINT64_C(0x9e3779b97f4a7c15)) >> 32) & (slots - 1);
+// A band's key, its base >> band_shift: written while other threads may read it (guest_paged_bands.h).
+static uint32_t key_of(const GuestPagedBand *band) { return __atomic_load_n(&band->key, __ATOMIC_RELAXED); }
+
+static size_t home(size_t slots, uint32_t key) {
+    return (size_t)(((uint64_t)key * UINT64_C(0x9e3779b97f4a7c15)) >> 32) & (slots - 1);
 }
 
-static GuestPagedBand *probe(const GuestPagedBands *bands, const GuestPagedBandTable *table, uint64_t base) {
+static GuestPagedBand *probe(const GuestPagedBandTable *table, uint32_t key) {
     size_t mask = table->slots - 1;
-    for (size_t at = home(bands, table->slots, base), seen = 0; seen <= mask; at = (at + 1) & mask, ++seen) {
+    for (size_t at = home(table->slots, key), seen = 0; seen <= mask; at = (at + 1) & mask, ++seen) {
         GuestPagedBand *band = LOAD(&table->slot[at]);
-        if (!band || band->base == base) return band;
+        if (!band || key_of(band) == key) return band;
     }
     return NULL; // only a reader that raced the table's change goes round it: it looks again
 }
 
 GuestPagedBand *guest_paged_bands_find(const GuestPagedBands *bands, uint64_t guest) {
-    uint64_t base = guest & ~((UINT64_C(1) << bands->band_shift) - 1);
+    if (guest >> bands->band_shift > UINT32_MAX) return NULL; // no band is there (guest_paged_bands_make)
+    uint32_t key = (uint32_t)(guest >> bands->band_shift);
+#ifdef GUEST_PAGED_BANDS_FIND_ONCE
+    // What find would be without its sequence lock: tests/core/test_guest_paged_bands.c builds the
+    // bands so too, and sees its readers miss bands that were there all along.
+    const GuestPagedBandTable *table = LOAD(&bands->table);
+    return table ? probe(table, key) : NULL;
+#else
     for (;;) {
         unsigned before = LOAD(&bands->changes);
         const GuestPagedBandTable *table = LOAD(&bands->table);
-        GuestPagedBand *band = table && !(before & 1) ? probe(bands, table, base) : NULL;
+        GuestPagedBand *band = table && !(before & 1) ? probe(table, key) : NULL;
         if (band) return band;
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         if (!(before & 1) && __atomic_load_n(&bands->changes, __ATOMIC_RELAXED) == before) return NULL;
     }
+#endif
 }
 
-static void place(const GuestPagedBands *bands, GuestPagedBandTable *table, GuestPagedBand *band) {
-    size_t mask = table->slots - 1, at = home(bands, table->slots, band->base);
+uint64_t guest_paged_band_base(const GuestPagedBands *bands, const GuestPagedBand *band) {
+    return (uint64_t)key_of(band) << bands->band_shift;
+}
+
+static void place(GuestPagedBandTable *table, GuestPagedBand *band) {
+    size_t mask = table->slots - 1, at = home(table->slots, key_of(band));
     while (table->slot[at]) at = (at + 1) & mask;
     STORE(&table->slot[at], band);
 }
@@ -58,7 +72,7 @@ static int room(GuestPagedBands *bands) {
         if (!grown) return -1;
         grown->slots = slots;
         grown->retired = table;
-        for (size_t i = 0; i < bands->count; ++i) place(bands, grown, bands->list->band[i]);
+        for (size_t i = 0; i < bands->count; ++i) place(grown, bands->list->band[i]);
         STORE(&bands->table, grown);
     }
     GuestPagedBandList *list = bands->list;
@@ -75,6 +89,7 @@ static int room(GuestPagedBands *bands) {
 }
 
 GuestPagedBand *guest_paged_bands_make(GuestPagedBands *bands, uint64_t guest) {
+    if (guest >> bands->band_shift > UINT32_MAX) return NULL; // past what a key holds
     GuestPagedBand *band = guest_paged_bands_find(bands, guest);
     if (band) return band;
     if (room(bands)) return NULL;
@@ -91,13 +106,14 @@ GuestPagedBand *guest_paged_bands_make(GuestPagedBands *bands, uint64_t guest) {
             return NULL;
         }
     }
-    band->base = guest & ~(size - 1);
+    // A spare band may still be looked at (guest_paged_bands.h): its key changes atomically.
+    __atomic_store_n(&band->key, (uint32_t)(guest >> bands->band_shift), __ATOMIC_RELAXED);
     band->next_spare = NULL;
     guest_paged_init(&band->paged, bands->host, bands->chunk_shift, size, band->tables);
     band->number = bands->count;
     STORE(&bands->list->band[bands->count], band);
     STORE(&bands->count, bands->count + 1); // after the list that has room for it (room)
-    place(bands, bands->table, band);
+    place(bands->table, band);
     return band;
 }
 
@@ -105,13 +121,13 @@ GuestPagedBand *guest_paged_bands_make(GuestPagedBands *bands, uint64_t guest) {
 // (deletion without tombstones), with `changes` odd meanwhile.
 static void take_out(GuestPagedBands *bands, const GuestPagedBand *band) {
     GuestPagedBandTable *table = bands->table;
-    size_t mask = table->slots - 1, hole = home(bands, table->slots, band->base);
+    size_t mask = table->slots - 1, hole = home(table->slots, key_of(band));
     while (table->slot[hole] != band) hole = (hole + 1) & mask;
     __atomic_store_n(&bands->changes, bands->changes + 1, __ATOMIC_RELAXED);
     __atomic_thread_fence(__ATOMIC_RELEASE);
     STORE(&table->slot[hole], NULL);
     for (size_t at = (hole + 1) & mask; table->slot[at]; at = (at + 1) & mask) {
-        size_t want = home(bands, table->slots, table->slot[at]->base);
+        size_t want = home(table->slots, key_of(table->slot[at]));
         // It may fill the hole when the hole lies between where it wants to be and where it is.
         if (((at - want) & mask) >= ((at - hole) & mask)) {
             STORE(&table->slot[hole], table->slot[at]);

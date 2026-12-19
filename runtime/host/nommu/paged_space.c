@@ -37,7 +37,7 @@ static GuestPaged *window_for(NommuSpace *space, uint64_t guest, int create, uin
     GuestPagedBand *found = create ? guest_paged_bands_make(&space->bands, guest)
                                    : guest_paged_bands_find(&space->bands, guest);
     if (!found) return NULL;
-    *base = found->base;
+    *base = guest_paged_band_base(&space->bands, found);
     *band = found;
     return &found->paged;
 }
@@ -516,7 +516,7 @@ int nommu_space_find_high_band(const NommuSpace *space, uint64_t guest, uint64_t
     if (!space || !space->config || guest < space->config->low_bytes) return 0;
     const GuestPagedBand *band = guest_paged_bands_find(&space->bands, guest);
     if (!band) return 0;
-    if (base) *base = band->base;
+    if (base) *base = guest_paged_band_base(&space->bands, band);
     if (load) *load = band->paged.view.load;
     if (store) *store = band->paged.view.store;
     return 1;
@@ -528,7 +528,7 @@ int nommu_space_high_band_at(const NommuSpace *space, size_t index, uint64_t *ba
                              const uintptr_t **load, const uintptr_t **store) {
     const GuestPagedBand *band = space ? guest_paged_bands_at(&space->bands, index) : NULL;
     if (!band) return 0;
-    if (base) *base = band->base;
+    if (base) *base = guest_paged_band_base(&space->bands, band);
     if (load) *load = band->paged.view.load;
     if (store) *store = band->paged.view.store;
     return 1;
@@ -537,7 +537,7 @@ int nommu_space_high_band_at(const NommuSpace *space, size_t index, uint64_t *ba
 GuestPaged *nommu_space_high_paged_at(NommuSpace *space, size_t index, uint64_t *base) {
     GuestPagedBand *band = space ? guest_paged_bands_at(&space->bands, index) : NULL;
     if (!band) return NULL;
-    if (base) *base = band->base;
+    if (base) *base = guest_paged_band_base(&space->bands, band);
     return &band->paged;
 }
 

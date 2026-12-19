@@ -21,6 +21,15 @@
 //   - A band that goes closes up the run of the table it was in (no tombstones), which moves the
 //     bands after it: a reader that finds nothing while that happened (`changes`, odd meanwhile, a
 //     sequence lock) looks again, so that it never misses a band that was there all along.
+//     tests/core/test_guest_paged_bands.c builds the bands a second time without that retry
+//     (GUEST_PAGED_BANDS_FIND_ONCE) and sees its readers miss then.
+//   - A reader may still hold a table that a larger one replaced: nothing changes in it any more, so
+//     what it finds there may be a band that has gone since (its tables zero, as below), or one that
+//     is spare by now; never a band of another base, as a band's `key` is what a probe compares.
+//   - A band's key is written when a spare band is taken for another base while readers may be
+//     looking at it (a band that went, found in an old table or a moment before it went): it is read
+//     and written atomically, and a reader that wants the band's base reads it with
+//     guest_paged_band_base, once, as the base of what it found.
 //   - A band that goes is kept, its tables zero (guest_paged.h), for the next band to take: what
 //     read its tables a moment before reads zeroes there, and goes the slow way, until the next band
 //     takes it. A thread that reaches the old band's addresses after that, through a cache of bands
@@ -34,7 +43,7 @@
 #include <stdint.h>
 
 typedef struct GuestPagedBand {
-    uint64_t base;  // aligned to the band's size
+    uint32_t key;   // its base >> band_shift (atomic: above); guest_paged_band_base
     GuestPaged paged;
     void *tables;   // guest_paged_table_bytes of the band, zero while nothing is mapped
     size_t number;  // its place in the list
@@ -70,8 +79,11 @@ void guest_paged_bands_init(GuestPagedBands *bands, const GuestPagedHost *host, 
                             unsigned band_shift);
 // The band that holds `guest`, or NULL where there is none. Any thread.
 GuestPagedBand *guest_paged_bands_find(const GuestPagedBands *bands, uint64_t guest);
+// Where `band` starts. Any thread (one that the bands change under may see the base of the band that
+// took a spare one it held: above).
+uint64_t guest_paged_band_base(const GuestPagedBands *bands, const GuestPagedBand *band);
 // The band that holds `guest`, made (nothing mapped in it) where there was none: NULL when there is
-// no memory for it.
+// no memory for it, or `guest` lies past 2^(32 + band_shift), which no key holds.
 GuestPagedBand *guest_paged_bands_make(GuestPagedBands *bands, uint64_t guest);
 // `band` goes where nothing is mapped in it any more (guest_paged_empty). Whether it went.
 int guest_paged_bands_settle(GuestPagedBands *bands, GuestPagedBand *band);
