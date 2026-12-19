@@ -39,11 +39,14 @@
 //                    which the host changes once /ready appears, to fail to open with ESTALE
 //   smoke mount-fork as root, in a mount namespace of its own: mount a proc file system at run
 //                    time, open /dev/null and that mount's version file, and hand both to a fork
-//                    child and to a vfork child's execve (smoke mount-fork-child FD FD), which
-//                    each check them: /dev/null writes, version reads "Linux version". A
+//                    child and to a vfork child's execve (smoke mount-fork-child FD FD NS), which
+//                    each check them: /dev/null writes, version reads "Linux version", and the
+//                    exec'd child's ns/mnt is NS, the parent's. A
 //                    descriptor of a mount the process started with keeps its mount when the later
 //                    one comes before it in the process's table, and one of the later mount
-//                    finds it in the child
+//                    finds it in the child. The fork child is in the parent's namespace: it opens
+//                    the version file by name, its ns/mnt is the parent's, and a tmpfs it mounts
+//                    is the parent's (ok mount-fork-shared)
 
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -3222,6 +3225,39 @@ static int mount_fork_files(int null, int version) {
            pread(version, text, sizeof(text) - 1, 0) > 0 && !strncmp(text, "Linux version", 13);
 }
 
+// fork-sparse: a fork child of a process with 512 MiB of private memory it wrote two pages of has
+// them, and zeros elsewhere. With PATH, the child says "fork-sparse child ready" and stays until
+// PATH exists, for the host to see what its memory costs (runtime/tools/wine_smoke.sh).
+static int run_fork_sparse(const char *path) {
+    alarm(240);
+    size_t size = (size_t)512 << 20;
+    unsigned char *memory = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (memory == MAP_FAILED) {
+        printf("FAIL fork-sparse: mmap: %s\n", strerror(errno));
+        return 1;
+    }
+    memory[12345] = 7;
+    memory[size - 1] = 9;
+    pid_t child = fork();
+    if (child == 0) {
+        int failed = memory[12345] != 7 || memory[size - 1] != 9 || memory[size / 2] || memory[0];
+        for (size_t at = 4096; !failed && at < size - 4096; at += 4096 * 997) failed = memory[at] != 0;
+        if (path) {
+            printf("fork-sparse child ready\n");
+            fflush(stdout);
+            while (access(path, F_OK)) usleep(100000);
+        }
+        _exit(failed);
+    }
+    int status = 0;
+    if (child < 0 || waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status)) {
+        printf("FAIL fork-sparse: child status %#x\n", (unsigned)status);
+        return 1;
+    }
+    printf("PASSED\n");
+    return 0;
+}
+
 // stack-teardown: a thread unmaps the stack it runs on and ends without touching it, as bionic's
 // __exit_with_stack_teardown does (munmap, then exit(0), from registers alone; musl's __unmapself
 // is the same with other instructions). The process goes on, and its CLONE_CHILD_CLEARTID word is
@@ -3337,8 +3373,10 @@ static int run_remote_waiters(void) {
     return 0;
 }
 
-static int run_mount_fork_child(const char *null, const char *version) {
-    return mount_fork_files(atoi(null), atoi(version)) ? 0 : 1;
+static int run_mount_fork_child(const char *null, const char *version, const char *ns) {
+    char mine[64] = "";
+    int same = readlink("/proc/self/ns/mnt", mine, sizeof(mine) - 1) > 0 && !strcmp(mine, ns);
+    return (mount_fork_files(atoi(null), atoi(version)) ? 0 : 1) | (same ? 0 : 4);
 }
 
 static int run_mount_fork(const char *self) {
@@ -3359,19 +3397,41 @@ static int run_mount_fork(const char *self) {
         printf("FAIL mount-fork: the files: %s\n", strerror(errno));
         return 1;
     }
+    // A fork child is in its parent's namespace: it finds the mount by name, its ns/mnt is the
+    // parent's, and a mount it makes is the parent's too (here, on `other`).
+    char other[] = "/tmp/smoke-mount-fork-b-XXXXXX", ns[64] = "", child_ns[64] = "";
+    struct stat before, after;
+    if (!mkdtemp(other) || stat(other, &before) || readlink("/proc/self/ns/mnt", ns, sizeof(ns) - 1) <= 0) {
+        printf("FAIL mount-fork: %s: %s\n", other, strerror(errno));
+        return 1;
+    }
     int failed = 0, status = 0;
     pid_t child = fork();
-    if (child == 0) _exit(mount_fork_files(null, version) ? 0 : 1);
+    if (child == 0) {
+        int by_name = open(path, O_RDONLY);
+        int same = readlink("/proc/self/ns/mnt", child_ns, sizeof(child_ns) - 1) > 0 && !strcmp(ns, child_ns);
+        int mounted = !mount("tmpfs", other, "tmpfs", 0, NULL);
+        _exit((mount_fork_files(null, version) ? 0 : 1) | (by_name < 0 ? 2 : 0) | (same ? 0 : 4) |
+              (mounted ? 0 : 8));
+    }
     if (child < 0 || waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status)) {
         printf("FAIL mount-fork-fork: child status %#x\n", (unsigned)status);
         failed = 1;
     } else {
         printf("ok mount-fork-fork\n");
     }
+    if (stat(other, &after) || after.st_dev == before.st_dev) {
+        printf("FAIL mount-fork-shared: the child's mount on %s is not the parent's\n", other);
+        failed = 1;
+    } else {
+        printf("ok mount-fork-shared\n");
+    }
+    if (after.st_dev != before.st_dev) umount(other);
+    rmdir(other);
     char null_number[16], version_number[16];
     snprintf(null_number, sizeof(null_number), "%d", null);
     snprintf(version_number, sizeof(version_number), "%d", version);
-    char *const args[] = {(char *)self, "mount-fork-child", null_number, version_number, NULL};
+    char *const args[] = {(char *)self, "mount-fork-child", null_number, version_number, ns, NULL};
     child = vfork();
     if (child == 0) {
         execv(self, args);
@@ -5316,7 +5376,8 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "mount-fork")) return run_mount_fork(argv[0]);
     if (argc == 2 && !strcmp(argv[1], "remote-waiters")) return run_remote_waiters();
     if (argc == 2 && !strcmp(argv[1], "stack-teardown")) return run_stack_teardown();
-    if (argc == 4 && !strcmp(argv[1], "mount-fork-child")) return run_mount_fork_child(argv[2], argv[3]);
+    if ((argc == 2 || argc == 3) && !strcmp(argv[1], "fork-sparse")) return run_fork_sparse(argc == 3 ? argv[2] : NULL);
+    if (argc == 5 && !strcmp(argv[1], "mount-fork-child")) return run_mount_fork_child(argv[2], argv[3], argv[4]);
     if (argc == 3 && !strcmp(argv[1], "overlay-lower")) return make_overlay_lower(argv[2]);
     if (argc == 2 && !strcmp(argv[1], "overlay")) {
         check_overlay();

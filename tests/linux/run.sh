@@ -1802,6 +1802,14 @@ if selected shadow-stack-teardown; then
     expect shadow-stack-teardown 0 $run --root / "$out/smoke" stack-teardown
     expect_line shadow-stack-teardown stdout PASSED
 fi
+# A fork child of a process with much private memory it never wrote has what it wrote and zeros
+# elsewhere (smoke fork-sparse; on Windows, what the child costs: host/win32/fork.c).
+if selected shadow-fork-sparse; then
+    expect shadow-fork-sparse-native 0 "$out/smoke" fork-sparse
+    expect_line shadow-fork-sparse-native stdout PASSED
+    expect shadow-fork-sparse 0 $run --root / "$out/smoke" fork-sparse
+    expect_line shadow-fork-sparse stdout PASSED
+fi
 # Threads of one process that sleep at once on the process table (/proc/PID/cmdline reads of
 # processes that come and go, their own children's ends): none misses its wake-up (smoke
 # remote-waiters; on Windows host/win32/children.c).

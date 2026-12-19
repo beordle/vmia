@@ -328,10 +328,18 @@ static int get_file(SnapshotReader *in, KernelFiles *files, KernelProcess *proce
 }
 
 // The mount namespace the stream's process is in: this worker joins it and attaches its mounts.
+// The process's record says so again (KernelPidRecord.mount_ns_inode): the worker published the
+// namespace its files were in when it took its pid, before it joined this one, and what holds a
+// namespace (kernel_mount_space_process_gone) and /proc/PID/ns/mnt read the record.
 static int get_mounts(SnapshotReader *in, KernelFiles *files, KernelProcess *process) {
     uint32_t index = snapshot_get_u32(in), inode = snapshot_get_u32(in);
     if (in->error) return in->error;
-    return process && process->instance ? kernel_mount_space_join(files, process->instance, index, inode) : 0;
+    if (!process || !process->instance) return 0;
+    int error = kernel_mount_space_join(files, process->instance, index, inode);
+    KernelProcessTable *table = kernel_process_table(process);
+    if (!error && table && process->pid > 0)
+        kernel_ptable_set_mountns(table, process->pid, kernel_mount_space_inode(files));
+    return error;
 }
 
 static int get_descriptor(SnapshotReader *in, KernelFiles *files, KernelProcess *process, const KernelHandoffFiles *host,

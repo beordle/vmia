@@ -751,6 +751,35 @@ if [ "$status" -ne 0 ] || ! grep -qx PASSED "$out/stack-teardown.out"; then
     problems=1
 fi
 
+# A fork child of a process with 512 MiB of private memory it wrote two pages of (smoke
+# fork-sparse): the child has them, and its host process does not hold the rest
+# (host/win32/fork.c: a readable region's pages that are all zero are not copied). It stays until
+# the file appears, while its resident size is read here; copied whole it was above 512 MiB.
+sparse_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
+sparse_command="$sparse_command '$wine' '$worker' run $programs scratch $guest fork-sparse /t/fork-sparse.done"
+rm -f "$out/fork-sparse.done"
+(cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$sparse_command") >"$out/fork-sparse.raw" 2>&1 </dev/null &
+sparse=$!
+sparse_rss=
+for _ in $(seq 1 1200); do
+    if grep -q 'fork-sparse child ready' "$out/fork-sparse.raw" 2>/dev/null; then
+        sparse_rss=$(ps -eo rss=,args= | grep -F -- "--fork" | grep -F "$worker" | awk '$1 >= max { max = $1; seen = 1 } END { if (seen) print max }')
+        break
+    fi
+    kill -0 "$sparse" 2>/dev/null || break
+    sleep 0.1
+done
+: >"$out/fork-sparse.done"
+status=0
+wait "$sparse" || status=$?
+tr -d '\r' <"$out/fork-sparse.raw" >"$out/fork-sparse.out"
+if [ "$status" -ne 0 ] || ! grep -qx PASSED "$out/fork-sparse.out" || [ -z "$sparse_rss" ] ||
+    [ "$sparse_rss" -gt 262144 ]; then
+    printf 'wine smoke: fork-sparse failed (status %s, child resident %s KiB):\n' "$status" "${sparse_rss:-unknown}"
+    tail -n 20 "$out/fork-sparse.out" | sed 's/^/    /'
+    problems=1
+fi
+
 # Threads of one process that sleep at once on the process table, each woken through an event of
 # its own, while the processes they read come and go (smoke remote-waiters, host/win32/children.c).
 waiters_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"

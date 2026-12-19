@@ -361,6 +361,7 @@ typedef struct KernelCloneArgs {
 - 部分 `munmap`：剩下的页仍在某个视图里时，解除的页设成 `PAGE_NOACCESS`；整个粒度都不再用时，解除视图，按剩下的连续粒度各映射一个新视图（复制 section 句柄），保护恢复原样。
 - `mremap`：缩小原地进行；增长和搬移要 `MmHost.move`，Windows 没有，返回 `ENOMEM`（Linux 也可能这样回答，调用者会退回 `munmap` 加 `mmap`）。
 - `fork`：子进程继承 section 和文件句柄（`windows_snapshot_inherit`），在同一地址映射同一 section（`windows_allocations_adopt`），所以父子看到同一份内存；快照不再拷贝共享区域的内容（`windows/fork.c` 的 `copied`）。
+- `fork` 的私有内存只拷贝不全为零的页：可读的私有区域在映射时整片提交（`host/win32/memory.c`），原先快照逐字节拷贝整片，子进程再整片写回，于是 ART 的堆（数百 MiB 的预留，几乎没写过）在 zygote 的每个子进程里都占满工作集，ReDroid 在 wine 下 system_server 常驻 3.7 GiB，被宿主的内存上限杀掉。现在 `CONTENTS` 和 `HIDDEN` 一样是 `{offset, size}` 加字节的一串（`host/win32/fork.c` 的 `each_written`、`prepare_contents`），子进程提交整片（读为零）后只写这些。测试 `smoke fork-sparse`（L 原生与 Linux worker 检查内容；S 在 wine 下看子进程的常驻大小：旧 worker 约 565 MiB，现在约 32 MiB，界限 256 MiB）。父进程仍要读一遍整片（原先的拷贝也读）：在真正的 Windows 上读一个从未写过的已提交页会给它分配一个零页（Linux 映射共享零页，wine 因此不显示这一点），所以那里父进程自己的工作集仍会长到它的提交量，只有一次；要免掉它，得知道哪些页写过（`MEM_WRITE_WATCH`），未做。没有在真正的 Windows 上运行。
 - 文件比映射短：Windows 的视图不能越过 section，越过文件末尾的整页不映射，访问是 `SIGSEGV` 而不是 Linux 的 `SIGBUS`。文件的 section 按字节结束，视图请求的大小不能超过它（否则 `STATUS_INVALID_VIEW_SIZE`，Win32 报为 `ERROR_ACCESS_DENIED`），所以 `view_map` 只请求 section 剩下的字节（`WindowsAllocation.section_size`），Windows 把视图补满最后一页，文件末尾之后是零，同 Linux。映射之后文件变长，新的部分不会出现在已有的映射里。
 - `ftruncate`：变长可以；有 section 打开时（映射着，或 fork 出的子进程还持有句柄）缩短文件，Windows 拒绝（`ERROR_USER_MAPPED_FILE`），guest 得到 `EBUSY`。
 - 与粒度不兼容的组合是 `EINVAL`：`MAP_FIXED` 的共享映射与已有视图共用一个粒度但不在同一个视图里的位置；地址与偏移对 64K 不同余；私有映射放进有共享视图的粒度。

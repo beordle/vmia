@@ -688,7 +688,10 @@ static int64_t spawn_child(KernelTask *task, int32_t pid, const GuestContext *re
     if (saved) return saved;
     WorkerProcess *self = worker_process(task->process);
     WindowsImage *image = &self->image;
-    KernelFiles *kernel_files = task->process->files;
+    // Linux gives the child a copy of the forking thread's files, which are its own, not its
+    // process's, once it unshared them (CLONE_FS, CLONE_FILES, a mount namespace: sys_task.h): the
+    // child's descriptors, cwd, umask and namespace are written from those.
+    KernelFiles *kernel_files = kernel_task_files(task);
     WindowsSnapshot *snapshot = windows_snapshot_new();
     static ForkProcess process; // big, and only the forking thread writes it, under KSYS_LOCK_ALL
     int error = snapshot ? snapshot_worker(snapshot, &process, pid) : -LINUX_ENOMEM;
