@@ -314,6 +314,15 @@ void kernel_signal_queue_clear(KernelSignalQueue *queue) {
         if (atomic_load(&queue->extra[index].state) != ENTRY_FREE) atomic_store(&queue->extra[index].state, ENTRY_FREE);
 }
 
+unsigned kernel_signal_queue_count(const KernelSignalQueue *queue) {
+    if (!kernel_signal_queue_pending(queue)) return 0;
+    unsigned count = 0;
+    for (size_t index = 0; index < 64; ++index) count += atomic_load(&queue->slot[index].state) == ENTRY_PENDING;
+    for (size_t index = 0; index < KERNEL_SIGNAL_QUEUE_EXTRA; ++index)
+        count += atomic_load(&queue->extra[index].state) == ENTRY_PENDING;
+    return count;
+}
+
 void kernel_signal_queue_each(const KernelSignalQueue *queue,
                               void (*each)(void *context, uint64_t order, const LinuxSignalfdSiginfo *info),
                               void *context) {

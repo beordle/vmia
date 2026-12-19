@@ -159,29 +159,75 @@ static int describe_open_file(const KernelProcFs *fs, const KernelFiles *files, 
     return fs->describe_host_fd ? fs->describe_host_fd(*resource, out, size) : -LINUX_ENOENT;
 }
 
+// One line of /proc/PID/maps: the mapping, then its file's name (`name`, `name_length` bytes), or
+// " [stack]" for the main thread's stack without one, as Linux's show_map_vma.
+static int map_text(Text *text, const KernelMapRecord *map, const char *name, size_t name_length) {
+    // Decode the guest's Linux st_dev, even on hosts using another dev_t layout.
+    unsigned major = (map->dev >> 8) & 0xfff;
+    unsigned minor = (map->dev & 0xff) | ((map->dev >> 12) & 0xfff00);
+    if (text_append(text, "%012llx-%012llx %c%c%c%c %08llx %02x:%02x %llu", (unsigned long long)map->start,
+                    (unsigned long long)map->end, map->permissions & GUEST_READ ? 'r' : '-',
+                    map->permissions & GUEST_WRITE ? 'w' : '-', map->permissions & GUEST_EXEC ? 'x' : '-',
+                    map->permissions & GUEST_SHARED ? 's' : 'p', (unsigned long long)map->offset, major, minor,
+                    (unsigned long long)map->ino)) return -1;
+    if (!(map->flags & KERNEL_MAP_NAMED)) return text_append(text, "%s\n", map->flags & KERNEL_MAP_STACK ? " [stack]" : "");
+    // A newline is the only escaped character in a Linux maps pathname.
+    if (text_append(text, " ")) return -1;
+    for (size_t at = 0; at < name_length;) {
+        const char *newline = memchr(name + at, '\n', name_length - at);
+        size_t part = newline ? (size_t)(newline - (name + at)) : name_length - at;
+        if (text_append(text, "%.*s%s", (int)part, name + at, newline ? "\\012" : "")) return -1;
+        at += part + (newline ? 1 : 0);
+    }
+    return text_append(text, "\n");
+}
+
 static int map_line(Text *text, const KernelProcFs *fs, const KernelFiles *files, GuestRegion region, int stack) {
     GuestMapping mapping = region.mapping;
-    // Decode the guest's Linux st_dev, even on hosts using another dev_t layout.
-    unsigned major = (mapping.dev >> 8) & 0xfff;
-    unsigned minor = (mapping.dev & 0xff) | ((mapping.dev >> 12) & 0xfff00);
-    if (text_append(text, "%012llx-%012llx %c%c%c%c %08llx %02x:%02x %llu",
-                    (unsigned long long)region.start.value, (unsigned long long)(region.start.value + region.size),
-                    region.permissions & GUEST_READ ? 'r' : '-', region.permissions & GUEST_WRITE ? 'w' : '-',
-                    region.permissions & GUEST_EXEC ? 'x' : '-', region.permissions & GUEST_SHARED ? 's' : 'p',
-                    (unsigned long long)mapping.offset, major, minor, (unsigned long long)mapping.ino)) return -1;
-    if (!mapping.file) return text_append(text, "%s\n", stack ? " [stack]" : "");
+    KernelMapRecord map = {.start = region.start.value, .end = region.start.value + region.size,
+                           .offset = mapping.offset, .dev = mapping.dev, .ino = mapping.ino,
+                           .permissions = region.permissions, .flags = stack && !mapping.file ? KERNEL_MAP_STACK : 0};
+    if (!mapping.file) return map_text(text, &map, NULL, 0);
     char name[KERNEL_PATH_MAX];
     int error = describe_open_file(fs, files, guest_file_resource(mapping.file), name, sizeof(name));
     if (error == KERNEL_RESTART_EXCLUSIVE) return error;
-    if (error) return text_append(text, "\n");
-    // A newline is the only escaped character in a Linux maps pathname.
-    const char *part = name, *newline;
-    if (text_append(text, " ")) return -1;
-    while ((newline = strchr(part, '\n'))) {
-        if (text_append(text, "%.*s\\012", (int)(newline - part), part)) return -1;
-        part = newline + 1;
+    if (!error) map.flags |= KERNEL_MAP_NAMED;
+    return map_text(text, &map, name, error ? 0 : strlen(name));
+}
+
+// Another process's map, from the records its relay sends (kernel_remote_maps): 0 with *data, or a
+// negative errno.
+static int remote_maps(int32_t pid, char **data, size_t *length) {
+    unsigned char *block = malloc(KERNEL_TRANSFER_BLOCK);
+    Text text;
+    if (!block || !text_start(&text)) {
+        free(block);
+        return -LINUX_ENOMEM;
     }
-    return text_append(text, "%s\n", part);
+    int failed = 0;
+    uint64_t cursor = 0;
+    for (;;) {
+        int64_t got = kernel_remote_maps(kernel_current, pid, cursor, block, KERNEL_TRANSFER_BLOCK);
+        if (got < 0) failed = got == -LINUX_ESRCH ? 0 : (int)got; // one that ended has no map left
+        if (got <= 0) break;
+        size_t at = 0, end = (size_t)got;
+        int last = 0;
+        while (!failed && !last && at + sizeof(KernelMapRecord) <= end) {
+            KernelMapRecord map;
+            memcpy(&map, block + at, sizeof(map));
+            if ((last = map.flags & KERNEL_MAP_END)) break;
+            size_t size = kernel_map_record_size(&map);
+            if (size > end - at) break;
+            failed = map_text(&text, &map, (const char *)block + at + sizeof(map), map.name_length) ? -LINUX_ENOMEM : 0;
+            cursor = map.start + 1;
+            at += size;
+        }
+        if (failed || last || !at) break;
+    }
+    free(block);
+    *data = text_finish(&text, failed, length);
+    if (failed) return failed;
+    return *data ? 0 : -LINUX_ENOMEM;
 }
 
 static int maps(const KernelProcFs *fs, char **data, size_t *length) {
@@ -849,9 +895,10 @@ static int64_t next_socket(void *context, KernelLoopbackName *cursor, KernelLoop
 // process table (core/instance/process_table.h): ids, parents, groups, sessions, states, names, and the
 // program each published (KernelPidProgram). What lives only in a process's own memory (its
 // address space, environment, descriptors, working directory) is shown to that process alone;
-// another process gets EACCES, as Linux gives for a process that is not dumpable. Its descriptors
-// are the exception: a process ptrace's READ_FSCREDS lets look (Linux's proc_fd_access_allowed)
-// lists them and reads their links, asking the process itself (core/task/remote.h). Without a
+// another process gets EACCES, as Linux gives for a process that is not dumpable. Its descriptors,
+// environment and map (maps) are the exceptions: a process ptrace's READ_FSCREDS lets look (Linux's
+// proc_fd_access_allowed, proc_maps_open) lists and reads them, asking the process itself
+// (core/task/remote.h); its signals, umask and size (status, stat, statm) it tells anyone. Without a
 // table, the process sees its own task records.
 
 enum {
@@ -892,8 +939,8 @@ static const struct {
 } process_entries[] = {
     {"stat", FILE_STAT, KERNEL_DT_REG, 0},       {"status", FILE_STATUS, KERNEL_DT_REG, 0},
     {"cmdline", FILE_CMDLINE, KERNEL_DT_REG, 0}, {"comm", FILE_COMM, KERNEL_DT_REG, 0},
-    {"environ", FILE_ENVIRON, KERNEL_DT_REG, 0}, {"maps", FILE_MAPS, KERNEL_DT_REG, 1},
-    {"statm", FILE_STATM, KERNEL_DT_REG, 1},     {"limits", FILE_LIMITS, KERNEL_DT_REG, 1},
+    {"environ", FILE_ENVIRON, KERNEL_DT_REG, 0}, {"maps", FILE_MAPS, KERNEL_DT_REG, 0},
+    {"statm", FILE_STATM, KERNEL_DT_REG, 0},     {"limits", FILE_LIMITS, KERNEL_DT_REG, 1},
     {"auxv", FILE_AUXV, KERNEL_DT_REG, 1},       {"oom_score_adj", FILE_OOM_SCORE_ADJ, KERNEL_DT_REG, 0},
     {"exe", LINK_EXE, KERNEL_DT_LNK, 0},         {"cwd", LINK_CWD, KERNEL_DT_LNK, 1},
     {"fd", DIR_FD, KERNEL_DT_DIR, 0},            {"task", DIR_TASK, KERNEL_DT_DIR, 0},
@@ -1140,7 +1187,17 @@ static char *process_stat(const KernelProcFs *fs, const Target *target, size_t *
     size_t page = fs->memory && fs->memory->page_size ? fs->memory->page_size : 4096;
     unsigned long long resident = target->view.resident / page;
     const GuestMemory *memory = target->own ? own_memory(fs) : NULL;
-    unsigned long long size = virtual_size(memory);
+    // What only the process knows: its size, and the first 31 signals' masks, which are all this
+    // file shows of them, as Linux's do_task_stat. Its own process's; not another's, which only its
+    // relay could tell (kernel_remote_task_status, some ten times the cost of the file without it),
+    // and which programs read often and for other fields (a CPU tracker reads every process's).
+    KernelTaskStatus status;
+    int known = target->own && process->state != KERNEL_PID_ZOMBIE && kernel_current &&
+                !kernel_remote_task_status(kernel_current, process->id, task->id, &status);
+    if (!known) status = (KernelTaskStatus){0};
+    unsigned long long size = known ? status.vm_size : virtual_size(memory);
+    const KernelSignalStatus *signals = &status.signals;
+    const uint64_t low = 0x7fffffffu;
     unsigned long long start_stack = memory ? memory->start_stack.value : 0;
     uint64_t user_ns = task->user_ns, system_ns = task->system_ns;
     if (target->own && task->id == process->id && fs->local_cpu_times)
@@ -1150,27 +1207,56 @@ static char *process_stat(const KernelProcFs *fs, const Target *target, size_t *
     int failed = text_append(
         &text,
         "%d (%s) %c %d %d %d 0 %d 0 0 0 0 0 %llu %llu 0 0 20 0 %d 0 %llu %llu %llu 18446744073709551615 "
-        "0 0 %llu 0 0 0 0 0 0 0 0 0 %d 0 0 0 0 0 0 0 0 0 %llu %llu %llu %llu %d\n",
+        "0 0 %llu 0 0 %llu %llu %llu %llu 0 0 0 %d 0 0 0 0 0 0 0 0 0 %llu %llu %llu %llu %d\n",
         task->id, task->comm, state, process->parent, process->pgid, process->sid, target->view.foreground,
         (unsigned long long)(user_ns / CLOCK_TICK_NS), (unsigned long long)(system_ns / CLOCK_TICK_NS),
         target->view.threads, (unsigned long long)(task->start_ns / CLOCK_TICK_NS), size, resident, start_stack,
-        process->exit_signal, (unsigned long long)(memory ? memory->arg_start : 0),
+        (unsigned long long)(signals->pending & low), (unsigned long long)(signals->blocked & low),
+        (unsigned long long)(signals->ignored & low), (unsigned long long)(signals->caught & low), process->exit_signal, (unsigned long long)(memory ? memory->arg_start : 0),
         (unsigned long long)(memory ? memory->arg_end : 0), (unsigned long long)(memory ? memory->env_start : 0),
         (unsigned long long)(memory ? memory->env_end : 0), process->state == KERNEL_PID_ZOMBIE ? process->status : 0);
     return text_finish(&text, failed, length);
 }
 
+// A CPU mask of `count` CPUs, all set, as Linux's %*pb prints one: hex, most significant first, a
+// comma between groups of 32 bits.
+static int cpu_mask(Text *text, int count) {
+    int digits = (count + 3) / 4, failed = 0;
+    for (int digit = digits - 1; !failed && digit >= 0; --digit) {
+        int bits = count - digit * 4;
+        failed = text_append(text, "%x", bits >= 4 ? 0xf : (1 << bits) - 1);
+        if (!failed && digit && digit % 8 == 0) failed = text_append(text, ",");
+    }
+    return failed;
+}
+
+// What /proc/ID/status shows of process or thread `target`, as Linux's proc_pid_status: what the
+// table has, and what only the process knows (its signals, umask, address space and seccomp filters:
+// kernel_remote_task_status), in Linux's order.
 static char *process_status(const KernelProcFs *fs, const Target *target, size_t *length) {
     const KernelPidRecord *task = &target->view.task, *process = &target->view.process;
     const char *name;
     char state = state_of(target, &name);
     const KernelCredentials *cred = &task->cred; // the thread's, as its process table record has them
+    int zombie = process->state == KERNEL_PID_ZOMBIE;
+    KernelTaskStatus status = {.umask = UINT32_MAX};
+    int known = !zombie && kernel_current &&
+                !kernel_remote_task_status(kernel_current, process->id, task->id, &status);
+    if (!known) status = (KernelTaskStatus){.umask = UINT32_MAX};
+    KernelProcessTable *table = process_table(fs);
+    uint64_t sigpending[2] = {UINT64_MAX, UINT64_MAX};
+    enum { RLIMIT_SIGPENDING_ = 11 };
+    if (table) kernel_ptable_rlimit(table, process->id, NULL, process->id, RLIMIT_SIGPENDING_, NULL, sigpending, 0, 0, 0);
     Text text;
     if (!text_start(&text)) return NULL;
-    int failed = text_append(&text,
-                             "Name:\t%s\nState:\t%c (%s)\nTgid:\t%d\nNgid:\t0\nPid:\t%d\nPPid:\t%d\nTracerPid:\t0\n"
-                             "Uid:\t%u\t%u\t%u\t%u\nGid:\t%u\t%u\t%u\t%u\nFDSize:\t%d\n",
-                             task->comm, state, name, process->id, task->id, process->parent,
+    int failed = text_append(&text, "Name:\t%s\n", task->comm);
+    if (!failed && status.umask != UINT32_MAX) failed = text_append(&text, "Umask:\t%04o\n", status.umask);
+    if (!failed)
+        failed = text_append(&text,
+                             "State:\t%c (%s)\nTgid:\t%d\nNgid:\t0\nPid:\t%d\nPPid:\t%d\nTracerPid:\t%d\n"
+                             "Uid:\t%u\t%u\t%u\t%u\nGid:\t%u\t%u\t%u\t%u\nFDSize:\t%d\nGroups:\t",
+                             state, name, process->id, task->id, process->parent,
+                             zombie ? 0 : kernel_ptable_tracer(table, task->id),
                              kernel_cred_guest_id(kernel_current, KERNEL_UID_MAP, cred->uid),
                              kernel_cred_guest_id(kernel_current, KERNEL_UID_MAP, cred->euid),
                              kernel_cred_guest_id(kernel_current, KERNEL_UID_MAP, cred->suid),
@@ -1179,6 +1265,10 @@ static char *process_status(const KernelProcFs *fs, const Target *target, size_t
                              kernel_cred_guest_id(kernel_current, KERNEL_GID_MAP, cred->egid),
                              kernel_cred_guest_id(kernel_current, KERNEL_GID_MAP, cred->sgid),
                              kernel_cred_guest_id(kernel_current, KERNEL_GID_MAP, cred->fsgid), GUEST_FD_LIMIT);
+    for (uint32_t index = 0; !failed && index < cred->ngroups && index < KERNEL_CRED_GROUPS; ++index)
+        failed = text_append(&text, "%u ", kernel_cred_guest_id(kernel_current, KERNEL_GID_MAP,
+                                                                cred->groups[index]));
+    if (!failed) failed = text_append(&text, "\n");
     const char *labels[] = {"NStgid", "NSpid", "NSpgid", "NSsid"};
     const uint16_t *ids[] = {process->ns_pid, task->ns_pid, process->ns_pgid, process->ns_sid};
     const int32_t root[] = {process->id, task->id, process->pgid, process->sid};
@@ -1188,21 +1278,36 @@ static char *process_status(const KernelProcFs *fs, const Target *target, size_t
             failed = text_append(&text, "\t%u", ids[i][depth]);
         if (!failed) failed = text_append(&text, "\n");
     }
-    if (!failed) failed = text_append(&text, "Groups:\t");
-    for (uint32_t index = 0; !failed && index < cred->ngroups && index < KERNEL_CRED_GROUPS; ++index)
-        failed = text_append(&text, "%u ", kernel_cred_guest_id(kernel_current, KERNEL_GID_MAP,
-                                                                cred->groups[index]));
+    if (!failed) failed = text_append(&text, "Kthread:\t0\n");
+    if (!failed && known)
+        failed = text_append(&text, "VmSize:\t%8llu kB\nVmLck:\t%8llu kB\n", (unsigned long long)(status.vm_size / 1024),
+                             (unsigned long long)(status.vm_locked / 1024));
+    if (!failed && !zombie)
+        failed = text_append(&text, "VmRSS:\t%8llu kB\n", (unsigned long long)(target->view.resident / 1024));
+    const KernelSignalStatus *signals = &status.signals;
     if (!failed)
-        failed = text_append(&text, "\nCapInh:\t%016llx\nCapPrm:\t%016llx\nCapEff:\t%016llx\nCapBnd:\t%016llx\n"
-                                    "CapAmb:\t%016llx\nNoNewPrivs:\t%u\n",
+        failed = text_append(&text,
+                             "Threads:\t%d\nSigQ:\t%u/%llu\nSigPnd:\t%016llx\nShdPnd:\t%016llx\nSigBlk:\t%016llx\n"
+                             "SigIgn:\t%016llx\nSigCgt:\t%016llx\n",
+                             target->view.threads, signals->queued, (unsigned long long)sigpending[0],
+                             (unsigned long long)signals->pending, (unsigned long long)signals->shared,
+                             (unsigned long long)signals->blocked, (unsigned long long)signals->ignored,
+                             (unsigned long long)signals->caught);
+    if (!failed)
+        failed = text_append(&text, "CapInh:\t%016llx\nCapPrm:\t%016llx\nCapEff:\t%016llx\nCapBnd:\t%016llx\n"
+                                    "CapAmb:\t%016llx\nNoNewPrivs:\t%u\nSeccomp:\t%u\nSeccomp_filters:\t%u\n",
                              (unsigned long long)cred->cap_inheritable, (unsigned long long)cred->cap_permitted,
                              (unsigned long long)cred->cap_effective, (unsigned long long)cred->cap_bounding,
-                             (unsigned long long)cred->cap_ambient, (unsigned)cred->no_new_privs);
-    if (!failed && target->own && target->view.process.state != KERNEL_PID_ZOMBIE)
-        failed = text_append(&text, "VmSize:\t%llu kB\n", (unsigned long long)(virtual_size(own_memory(fs)) / 1024));
-    if (!failed && target->view.process.state != KERNEL_PID_ZOMBIE)
-        failed = text_append(&text, "VmRSS:\t%llu kB\n", (unsigned long long)(target->view.resident / 1024));
-    if (!failed) failed = text_append(&text, "Threads:\t%d\n", target->view.threads);
+                             (unsigned long long)cred->cap_ambient, (unsigned)cred->no_new_privs, status.seccomp,
+                             status.seccomp_filters);
+    // Every CPU the guest is shown, as sched_getaffinity answers, and one memory node.
+    int cpus = kernel_online_cpus();
+    if (!failed) failed = text_append(&text, "Cpus_allowed:\t");
+    if (!failed) failed = cpu_mask(&text, cpus);
+    if (!failed)
+        failed = cpus > 1 ? text_append(&text, "\nCpus_allowed_list:\t0-%d\n", cpus - 1)
+                          : text_append(&text, "\nCpus_allowed_list:\t0\n");
+    if (!failed) failed = text_append(&text, "Mems_allowed:\t1\nMems_allowed_list:\t0\n");
     return text_finish(&text, failed, length);
 }
 
@@ -1369,11 +1474,25 @@ static int process_file(const KernelProcFs *fs, const Target *target, ProcessEnt
         if (!read) *data = copy_text("", length);
         break;
     }
-    case FILE_MAPS: return maps(fs, data, length);
+    case FILE_MAPS: {
+        if (target->own) return maps(fs, data, length);
+        // Another's to whoever may read its memory (Linux's proc_maps_open: PTRACE_MODE_READ_FSCREDS);
+        // a zombie has none.
+        KernelTask *task = kernel_current;
+        if (!task || kernel_ptrace_may_access(task, target->view.process.id, KERNEL_PTRACE_FSCREDS))
+            return -LINUX_EACCES;
+        if (target->view.process.state != KERNEL_PID_ZOMBIE) return remote_maps(target->view.process.id, data, length);
+        *data = copy_text("", length);
+        break;
+    }
     case FILE_STATM: {
         const GuestMemory *memory = own_memory(fs);
         size_t page = memory && memory->page_size ? memory->page_size : 4096;
         uint64_t size = target->own ? virtual_size(memory) : 0;
+        KernelTaskStatus status;
+        if (!target->own && target->view.process.state != KERNEL_PID_ZOMBIE && kernel_current &&
+            !kernel_remote_task_status(kernel_current, target->view.process.id, target->view.process.id, &status))
+            size = status.vm_size;
         // No per-page file/anonymous breakdown is published by the worker.
         snprintf(line, sizeof(line), "%llu %llu 0 0 0 0 0\n", (unsigned long long)(size / page),
                  (unsigned long long)(target->view.resident / page));
@@ -2611,6 +2730,10 @@ static int procfs_stat(void *instance, KernelFsNode dir, const char *relative, i
         return directory_stat(out, process_ino(id, what), 0120777u, 1), 0;
     case LINK_CWD: return directory_stat(out, process_ino(id, what), 0120777u, 1), 0;
     case FILE_MEM: return directory_stat(out, process_ino(id, what), 0100600u, 1), 0;
+    case FILE_MAPS:
+        // Another's is read at open, by whoever may (process_file): its size is 0, as Linux's.
+        if (!target.own) return directory_stat(out, process_ino(id, what), 0100444u, 1), 0;
+        break;
     default: break;
     }
     if (forbidden(&target, entry)) {

@@ -163,6 +163,49 @@ ActivityManager 都靠 `/proc/PID/cmdline` 认进程。以前别的进程看到�
 覆盖的 cmdline，子进程改过的 environ，stat 的三个地址。ReDroid 上 ps 列出的是包名，`pidof
 com.android.settings` 找得到。
 
+## /proc/PID/status 与别的进程的 maps
+
+ActivityManager、`ps`、`dumpsys` 和 libprocessgroup 读 `/proc/PID/status`（信号行、`Umask`、`TracerPid`、
+`VmSize`）和别的进程的 `/proc/PID/maps`。以前 status 没有信号行，字段顺序也不对；别的进程的 maps、statm
+一律 EACCES，root 也一样。
+
+- **status** 照 Linux 的 `proc_pid_status`，字段和顺序同原生：`Name`、`Umask`、`State` … `Groups`、`NStgid` …
+  `NSsid`、`Kthread`、`VmSize`、`VmLck`、`VmRSS`、`Threads`、`SigQ`、`SigPnd`、`ShdPnd`、`SigBlk`、`SigIgn`、
+  `SigCgt`、`Cap*`、`NoNewPrivs`、`Seccomp`、`Seccomp_filters`、`Cpus_allowed(_list)`、`Mems_allowed(_list)`。
+  进程表里有的（身份、状态、凭据、线程数）照旧从表里取；只有进程自己知道的（线程的挂起信号与屏蔽字、
+  进程的共享挂起信号、忽略与捕获的处置、umask、地址空间大小与 mlock 的部分、seccomp 模式与过滤器数）
+  由 `kernel_remote_task_status`（`core/task/remote.h`）取：自己进程的就地读（别的线程要先拿 SIGNAL 类锁，
+  它排在打开文件的调用所持的锁之后），别的进程的由它的 relay 答（`KERNEL_REMOTE_STATUS`）。
+  `SigPnd` 是 `/proc/ID` 所指线程自己的，`ShdPnd` 是进程的；忽略与捕获照 `collect_sigign_sigcatch`。
+  `SigQ` 的第二个数是目标进程的 `RLIMIT_SIGPENDING` 软限制（vmia 默认无限，与它的 `getrlimit` 一致）；
+  第一个数 Linux 按用户计（该用户所有进程排队的信号），这里只计目标进程（线程与进程两个队列，每个排队的
+  实时信号各算一个）。`TracerPid` 是进程表的 ptrace 记录（`kernel_ptable_tracer`）。`Cpus_allowed` 是
+  `sched_getaffinity` 给的在线 CPU，内存节点只有一个。
+- **stat** 的第 31–34 项（`signal`、`blocked`、`sigignore`、`sigcatch`，前 31 个信号）和 `vsize`：只填自己进程的。
+  别的进程的仍为 0：relay 往返一次约 70 µs（4 核机器上测：别的进程的 stat 由 6 µs 变成 71 µs），而 stat 是
+  CPU 统计每隔几秒逐个进程读的文件。
+- **maps**（以及 `task/TID/maps`）：别的进程的照 `proc_maps_open` 在打开时检查 ptrace 的 READ_FSCREDS
+  （`kernel_ptrace_may_access`，与 environ 相同），不允许是 EACCES；允许时由 relay 按地址顺序把映射编成记录
+  （`KernelMapRecord`，`KERNEL_REMOTE_MAPS`），每次一个传输块，从上次最后一条的起始地址之后接着要，最后一块
+  带 `KERNEL_MAP_END`。文件名照它的描述符的名字（`kernel_files_describe_file`），和进程自己读到的逐字相同。
+  僵尸进程的 maps 为空。`stat` 一个别的进程的 maps 不生成内容（大小 0，模式 0444，同 Linux）。
+- **statm**：别的进程的第一项（大小）同 status 的 `VmSize`。
+- 修了一个相连的错：实例的第一个进程（以及 `vmia exec` 起的进程）以前不可 dump——它的凭据从记录里的空凭据
+  "变成"起始凭据，被 `kernel_ptable_set_cred` 当作身份改变清了 dumpable；fork 出的子进程继承了它，于是
+  `--user 1000` 下同一用户的进程互相读不了 environ、maps。现在 `kernel_cred_begin` 照 exec 的规则设
+  （euid 等于 uid、egid 等于 gid 就可 dump）。
+
+尚未做：`VmPeak`、`VmHWM`、`RssAnon`、`VmData`、`VmStk`、`VmExe`、`VmLib`、`VmPTE` 等内存细分，
+`voluntary_ctxt_switches`、`Speculation_*` 行（宿主没有交给 core 的数据，就不写）；`smaps`、`smaps_rollup`、
+`pagemap`、`numa_maps` 不存在（每个区间的驻留页要宿主给）；别的进程的 `limits`、`auxv`、`cwd`、`fdinfo` 仍是
+EACCES；僵尸进程的信号行为 0（它的处置随宿主进程没了，Linux 的僵尸还留着）。pid 都按根命名空间显示，
+与 `PPid` 一致。
+
+检查在 `tests/linux/proc_status.c`（L 的 `proc-status`：原生一遍，vmia 下以 root 和 `--user 1000` 各一遍）：
+自己、另一个线程（`task/TID/status`、`/proc/TID/status`）、子进程的信号行和 umask，子进程的 maps 与它自己读到
+的逐字相同（1000 个映射，超过一个传输块），statm 与 `VmSize`，被跟踪进程的 `TracerPid`，换了用户的进程读
+maps 得 EACCES，stat 的四个信号项，以及第一个进程可 dump。原生通过；旧 vmia 失败 30 项（以 root）。
+
 ## /dev/kmsg
 
 实例有一个内核日志环（`core/fs/kmsg.c`，放在实例共享内存里，`HOST_KMSG_BYTES`，默认 128 KiB），所有宿主共用。

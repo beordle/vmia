@@ -89,10 +89,20 @@ void kernel_cred_commit(KernelTask *task, const KernelCredentials *cred) {
     task->has_cred = 1;
 }
 
+void kernel_cred_begin(KernelTask *task, const KernelCredentials *cred) {
+    kernel_cred_commit(task, cred);
+    // Not a change of identity (which kernel_ptable_set_cred takes it for, coming from the record's
+    // root): its program is as one a launcher with these credentials ran, dumpable unless they are
+    // set-ID ones, as Linux's begin_new_exec makes it.
+    KernelProcessTable *table = kernel_process_table(task->process);
+    if (table && task->process->pid > 0)
+        kernel_ptable_dumpable(table, task->process->pid, cred->euid == cred->uid && cred->egid == cred->gid);
+}
+
 void kernel_cred_start(KernelTask *task) {
     KernelProcessTable *table = kernel_process_table(task->process);
     if (table) kernel_ptable_set_identity(table, kernel_identity());
-    kernel_cred_commit(task, kernel_cred_initial());
+    kernel_cred_begin(task, kernel_cred_initial());
 }
 
 void kernel_cred_adopt(KernelTask *task) {

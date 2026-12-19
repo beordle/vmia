@@ -2194,6 +2194,16 @@ int kernel_ptable_ptrace_attach(KernelProcessTable *table, int32_t tracer, int32
     return result;
 }
 
+int32_t kernel_ptable_tracer(KernelProcessTable *table, int32_t tid) {
+    if (!table) return 0;
+    KernelPidTable *records = table->records;
+    lock(table);
+    KernelPidRecord *tracee = find(records, tid);
+    int32_t tracer = tracee ? trace_at(records, tracee)->tracer : 0;
+    unlock(table);
+    return tracer;
+}
+
 int kernel_ptable_ptrace_get(KernelProcessTable *table, int32_t tracer, int32_t target, int stopped,
                              KernelPtraceRecord **out) {
     KernelPidTable *records = table->records;
