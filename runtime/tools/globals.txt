@@ -48,6 +48,7 @@ core/task/cred.c initial instance  the credentials of the instance's identity
 core/task/signalfd.c watches_lock host  the lock of the lists that tie the signalfds of this host process to the processes they read for
 core/task/vdso.c keeper host  the vDSO clock page's refresh: one guest process's page (refactor/22-single-process.md, 15.6)
 core/trace.c trace_active_mask host  tracing settings, from the run (vmia run --trace)
+core/trace.c syscall_stats_period_ns host  how often threads report their system calls, from the run (--debug syscall-stats)
 core/util/debug_options.c set_count host  how many --debug switches this host process was given
 core/util/debug_options.c set_settings host  the --debug switches this host process was given
 core/util/sha256.c sha host  the instructions SHA-256 runs with, probed once

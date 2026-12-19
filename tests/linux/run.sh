@@ -1226,6 +1226,9 @@ expect_line shared_link-native stdout "shared_link ok"
 expect shadow-shared_link 0 $run --debug shadow-trap-sites=0 --root / "$out/shared_link" 1000000
 expect_line shadow-shared_link stdout "shared_link ok"
 expect_no_line shadow-shared_link stderr ".* exit:[a-z:]* *[0-9]\{6,\} .*"
+# --debug syscall-stats: each thread's calls, as strace -c (tracing.md); 0: as the thread ends.
+expect shadow-syscall-stats 0 $run --debug syscall-stats=0 --root / "$out/segment_read"
+expect_line shadow-syscall-stats stderr "vmia-syscalls: pid [0-9]* tid [0-9]* in [0-9.]* s: [0-9]* calls; .*writev 1 .*"
 expect shadow-segment_read-window 0 $run --debug window=linear --root / "$out/segment_read"
 expect_line shadow-segment_read-window stdout "segment_read ok"
 # An IPv4 address on an AF_INET6 datagram socket: the worker refused it with EINVAL, and glibc's
