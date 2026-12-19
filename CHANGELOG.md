@@ -135,6 +135,9 @@ The first public development line. Everything below is new to users of this repo
 
 ### Fixed
 
+- On Linux and macOS, a guest thread no longer starves for one of a process's kernel locks while
+  another thread lets it go and takes it again in a loop (a thread that mounts and unmounts beside
+  one that opens files hung on a busy many-CPU host): a waiter that keeps losing it is handed it.
 - Opening `/proc/self/exe` or `/proc/self/fd/N` gives a new open file description, as on Linux:
   a second open of the running program no longer starts reading where the first left off.
 - A vfork child's `execve` of a program on a `tmpfs` the guest mounted no longer ends in `SIGSEGV`.
