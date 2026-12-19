@@ -1948,6 +1948,53 @@ static int emit_rewritten(X86Emit *e, const unsigned char *raw, const X86Decoded
     return 1;
 }
 
+// MOV r/m, CS and MOV r/m, SS (8C /1, /2) in 64-bit code, as the move of a constant: 64-bit code
+// runs with Linux's __USER_CS, and SS is always __USER_DS (the engine loads no other: MOV SS and
+// POP SS take only it, sigreturn and ptrace keep it; engine/shadow/x86_64_system.c,
+// load_segment). Wine's system call dispatcher stores both on every call, each a trap of the
+// engine's before (05-engine.md, "段寄存器的读"). A register takes the selector as MOV r, imm
+// of the operand size (16 bits keep the rest of the register, 32 and 64 bits clear it); memory
+// takes 16 bits whatever the operand size, as MOV r/m16, imm16 (66 C7 /0) with the guest's
+// prefixes, REX (without W) and address, which then faults as the guest's would. A LOCK (#UD),
+// F2 or F3 prefix goes to the engine as before. Returns 0 with `out` and `out_d`, or -1.
+static int lower_segment_read(const unsigned char *raw, const X86Decoded *d, unsigned char out[16], X86Decoded *out_d) {
+    enum { USER_CS = 0x33, USER_DS = 0x2b }; // engine/shadow/x86_64_internal.h: X86_USER_CS, X86_USER_DS
+    unsigned segment = (d->modrm >> 3) & 7u;
+    if (d->compat || d->has_vex || d->map != 0 || d->opcode != 0x8cu || !d->has_modrm || (segment != 1 && segment != 2))
+        return -1;
+    for (size_t i = 0; i < d->prefix_end; ++i)
+        if (raw[i] == 0xf0u || raw[i] == 0xf2u || raw[i] == 0xf3u) return -1;
+    uint16_t selector = segment == 1 ? USER_CS : USER_DS;
+    size_t n = 0;
+    if (d->modrm >> 6 == 3) {
+        unsigned target = (d->modrm & 7u) | (d->ext & 1u) << 3;
+        int narrow = d->has_66 && !(d->ext & 8u);
+        if (narrow) out[n++] = 0x66u;
+        if (target >= 8) out[n++] = 0x41u;
+        out[n++] = (unsigned char)(0xb8u + (target & 7u));
+        out[n++] = (unsigned char)selector;
+        out[n++] = (unsigned char)(selector >> 8);
+        if (!narrow) {
+            out[n++] = 0;
+            out[n++] = 0;
+        }
+    } else {
+        for (size_t i = 0; i < d->prefix_end; ++i)
+            if (raw[i] != 0x66u) out[n++] = raw[i];
+        out[n++] = 0x66u;
+        if (d->has_rex) out[n++] = (unsigned char)(d->rex & ~8u);
+        out[n++] = 0xc7u;
+        out[n++] = (unsigned char)(d->modrm & 0xc7u);
+        size_t rest = d->len - d->modrm_pos - 1; // SIB and displacement: 8C has no immediate
+        if (n + rest + 2 > 15) return -1;
+        memcpy(out + n, raw + d->modrm_pos + 1, rest);
+        n += rest;
+        out[n++] = (unsigned char)selector;
+        out[n++] = (unsigned char)(selector >> 8);
+    }
+    return x86_decode(out, n, out_d) || out_d->len != n ? -1 : 0;
+}
+
 // Whether the instruction names the fs or gs segment among its prefixes.
 static int has_fs_gs_prefix(const unsigned char *raw, const X86Decoded *d) {
     for (size_t i = 0; i < d->prefix_end; ++i)
@@ -2496,9 +2543,15 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
             }
             raw = lowered;
             d = lowered_d;
+        } else {
+            X86Decoded lowered_d;
+            if (!lower_segment_read(raw, &d, lowered, &lowered_d)) { // MOV r/m, CS or SS: a constant
+                raw = lowered;
+                d = lowered_d;
+            }
         }
-        // From here on, d.len is the length of the instruction as translated, which may be shorter
-        // than the guest's (g_next is where the guest's ends).
+        // From here on, d.len is the length of the instruction as translated, which may differ
+        // from the guest's (g_next is where the guest's ends).
         unsigned char normalized[16];
         // INT3 (CC) is copied as it is, its segment prefixes too (they do nothing there): its trap is
         // reported after it, which the engine finds only past a translation as long as the guest's

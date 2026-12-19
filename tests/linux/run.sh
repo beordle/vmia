@@ -156,6 +156,7 @@ fi
 "$zig" cc -target x86_64-linux-musl -O1 -static -pthread "$here/proc_syscall.c" -o "$out/proc_syscall"
 # PUSHF while signals come: the engine's TF of a step to a safe point is not in its image.
 "$zig" cc -target x86_64-linux-musl -O1 -static -pthread "$here/pushf_steer.c" -o "$out/pushf_steer"
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/segment_read.c" -o "$out/segment_read"
 # connect(2) of an AF_INET6 datagram socket to an AF_INET address: its IPv4-mapped peer, as glibc's
 # getaddrinfo needs to order its answers. Self-checking; the native kernel is its oracle.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/udp6_mapped.c" -o "$out/udp6_mapped"
@@ -1260,6 +1261,15 @@ expect pushf_steer-native 0 "$out/pushf_steer"
 expect_line pushf_steer-native stdout "pushf_steer ok"
 expect shadow-pushf_steer 0 $run --root / "$out/pushf_steer"
 expect_line shadow-pushf_steer stdout "pushf_steer ok"
+expect segment_read-native 0 "$out/segment_read"
+expect_line segment_read-native stdout "segment_read ok"
+expect shadow-segment_read 0 $run --root / "$out/segment_read"
+expect_line shadow-segment_read stdout "segment_read ok"
+# ... as constant moves, not the engine's traps (05-engine.md, "段寄存器的读").
+expect shadow-segment_read-traps 0 $run --debug shadow-stats --root / "$out/segment_read" bench 1000
+expect_line shadow-segment_read-traps stderr "vmia-x86-shadow: stats .* traps=0 .*"
+expect shadow-segment_read-window 0 $run --debug window=linear --root / "$out/segment_read"
+expect_line shadow-segment_read-window stdout "segment_read ok"
 # An IPv4 address on an AF_INET6 datagram socket: the worker refused it with EINVAL, and glibc's
 # getaddrinfo then put every IPv6 answer before the IPv4 ones on a host with no IPv6 route.
 # A host with no IPv6 sockets (a container's) has nothing to test, and the worker has none either:
