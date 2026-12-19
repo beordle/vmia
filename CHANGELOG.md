@@ -126,6 +126,11 @@ The first public development line. Everything below is new to users of this repo
   worker) no longer crash now and then in vmia itself when code they run is dropped and its memory
   reclaimed while another thread is between a call and its return: a thread could return into
   translated code that had already been freed.
+- In WebAssembly (`vmia.wasm` in Node or the browser page), a large reservation of address space
+  that allows nothing (`mmap` with `PROT_NONE`, as V8's 1 TiB sandbox, Go's and Java's heaps make)
+  costs nothing until a part of it is made accessible: a 1 TiB reservation took 2.4 s and about
+  450 MiB of the module's memory, each fork of the process about 30 s, and 16 of them at once ran
+  the module out of memory (`memory access out of bounds`).
 - A multithreaded native WebAssembly guest on `vmia-mt.wasm` no longer hangs after
   `pthread_cond_broadcast` wakes several waiters: `FUTEX_REQUEUE`, `FUTEX_CMP_REQUEUE` and
   `FUTEX_WAKE_OP` now reach threads that wait in their own worker.

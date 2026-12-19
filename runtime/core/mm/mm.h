@@ -237,8 +237,8 @@ typedef struct {
     int (*share)(const MmSpace *space, uint64_t start, uint64_t size, unsigned access, const MmSpace *from,
                  uint64_t from_start);
     // Optional (NULL: mm_fork_copy copies the bytes, with `untouched` and `unwritten` below). For
-    // mm_fork_copy: [start, start + size) of `space`, a private mapping `map` has just made there,
-    // holds from now on what [start, start + size) of `from` holds, whatever either allows, as a copy
+    // mm_fork_copy: [start, start + size) of `space`, a private mapping `map` has just made there
+    // with the region's own access (a host without `copy` gets it mapped writable), holds from now on what [start, start + size) of `from` holds, whatever either allows, as a copy
     // (what either writes afterwards the other does not see), which the host may make as late as it
     // likes (copy on write). 0, or a negative Linux errno.
     int (*copy)(const MmSpace *space, uint64_t start, uint64_t size, const MmSpace *from);

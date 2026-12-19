@@ -477,6 +477,7 @@ tests/linux/loopback.c              LN
 tests/linux/scope*                  ILS
 tests/linux/dlopen.c                LKS
 tests/linux/share.c                 LS
+tests/linux/big_reservation.c       V
 tests/linux/known_failures.sh       LS
 tests/linux/chain_owner.c           V
 tests/linux/*                       LK

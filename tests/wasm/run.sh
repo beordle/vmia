@@ -234,6 +234,9 @@ mkdir -p "$out/written"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$repo/tests/linux/mixed_chunks.c" -o "$out/written/mixed_chunks"
 # Code made hot without end, as a JIT makes it (tests/wasm/jit_churn.c; refactor/39-aot.md, section 10.14).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$repo/tests/wasm/jit_churn.c" -o "$out/written/jit_churn"
+# Reservations of terabytes that allow nothing, held at once, used in part, forked and moved
+# (tests/linux/big_reservation.c; refactor/34-wasm.md, section 4.0: no band until a page is used).
+"$zig" cc -target x86_64-linux-musl -O1 -static "$repo/tests/linux/big_reservation.c" -o "$out/written/big_reservation"
 mkdir -p "$out/written/tmp" # where it makes its file
 # A file it maps, over several chunks and not a whole number of them, in the image (read in place).
 python3 -c 'import random, sys; random.seed(7); open(sys.argv[1], "wb").write(random.randbytes(1048576 + 12345))' "$out/written/big"
@@ -248,13 +251,15 @@ if "$out/written/jit_churn" >"$out/want-churn" 2>/dev/null; then churn_want=$out
 if "$out/written/written" >"$out/want" 2>&1 && "$out/written/sse_float" >"$out/want-sse" 2>&1 &&
     "$out/written/int_gates" >"$out/want-gates" 2>&1 &&
     "$out/written/page_protection" >"$out/want-protection" 2>&1 &&
-    "$out/written/lazy_memory" >"$out/want-lazy" 2>&1 && "$out/written/mixed_chunks" >"$out/want-mixed" 2>&1; then
+    "$out/written/lazy_memory" >"$out/want-lazy" 2>&1 && "$out/written/mixed_chunks" >"$out/want-mixed" 2>&1 &&
+    "$out/written/big_reservation" >"$out/want-reservation" 2>&1; then
     for mode in '' profile; do check 'code written over' 0 "$out/want" /dev/null -- run written /written; done
     check 'sse floating point' 0 "$out/want-sse" /dev/null -- run written /sse_float
     check 'interrupt gates' 0 "$out/want-gates" /dev/null -- run written /int_gates
     check 'page protection' 0 "$out/want-protection" /dev/null -- run written /page_protection
     check 'memory not written, copy on write' 0 "$out/want-lazy" /dev/null -- run written /lazy_memory
     check 'shared and private pages in one chunk' 0 "$out/want-mixed" /dev/null -- run written /mixed_chunks
+    check 'terabytes reserved' 0 "$out/want-reservation" /dev/null -- run written /big_reservation
     build_image written "$out/written"
     mode=aot
     check 'code written over' 0 "$out/want" /dev/null -- run written /written
@@ -263,6 +268,7 @@ if "$out/written/written" >"$out/want" 2>&1 && "$out/written/sse_float" >"$out/w
     check 'page protection' 0 "$out/want-protection" /dev/null -- run written /page_protection
     check 'memory not written, copy on write' 0 "$out/want-lazy" /dev/null -- run written /lazy_memory
     check 'shared and private pages in one chunk' 0 "$out/want-mixed" /dev/null -- run written /mixed_chunks
+    check 'terabytes reserved' 0 "$out/want-reservation" /dev/null -- run written /big_reservation
 else
     printf '%s\n' 'wasm: code written over: does not run natively here, skipped'
 fi

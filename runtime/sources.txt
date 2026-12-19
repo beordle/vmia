@@ -74,6 +74,7 @@ core/instance/record_mm.c
 core/mm/guest_window.c
 core/mm/guest_paged.c
 core/mm/guest_paged_apart.c
+core/mm/guest_paged_bands.c
 core/mm/pager.c
 core/task/exec_hooks.c
 core/syscall.c
@@ -245,6 +246,7 @@ worker/external_aarch64.c
 host/nommu/paged_space.c
 core/mm/guest_paged.c
 core/mm/guest_paged_apart.c
+core/mm/guest_paged_bands.c
 
 # What a test built for wasm32 needs beyond the sections it tests (tests/wasm/ir_diff.sh).
 [wasm-test-support]
@@ -261,6 +263,7 @@ core/mm/guest_memory.c
 core/instance/record_mm.c
 core/mm/guest_paged.c
 core/mm/guest_paged_apart.c
+core/mm/guest_paged_bands.c
 core/mm/guest_window.c
 core/mm/mm.c
 core/mm/placement.c

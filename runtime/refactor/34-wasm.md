@@ -199,6 +199,47 @@ shell 循环的 AOT 在三轮里 3.6 到 4.7 s 之间跳，按需分配不改快
 文件私有映射（文件的字节、写了是自己的、fork 里是父进程的、从一页处映射）；之前在 wasm 上共享内存那几行与原生不同
 （后一行搬家时直接崩溃），现在逐行相同。
 
+**4 GiB 以上：段，和不占东西的不可访问预留**（`core/mm/guest_paged_bands.{h,c}`、`host/nommu/paged_space.c`；
+ESP32 共用）。47 位的 core 布局（`wasm_space_enable_64bit`，默认开）里，低 4 GiB 是上面的平表，往上每个对齐的
+64 MiB 是一个**段**：自己一套上面的表（每段 28 KiB），有东西的段才有。
+- **不可访问的私有匿名映射不进表**（`map_anonymous`）：`mmap(PROT_NONE)` 只在 core 的区域表里有，表里这些页
+  是没映射（页字节 0），所在的段不存在就不建；那里原来有的东西照样没了（`MAP_FIXED` 盖上去是新内存）。所以规则是：
+  **区域表说有映射、表里没映射的页，就是没碰过的不可访问预留，内容是零**。出错时区域表说有映射，照样是
+  `SEGV_ACCERR`。V8 的 1 TiB 沙箱、4 GiB 指针压缩笼子、Go 和 Java 的堆预留都是这种。
+- **变成可访问时才进表**：`MmHost.protect` 给出任何权限时，先把区域里表没有的页按 `PROT_NONE` 映射进来
+  （`guest_paged_map_unmapped`：全部或者一页都不，出错时已映射的那几段取消），再改权限；改成 `PROT_NONE` 不碰没进表
+  的页。读写过再改成 `PROT_NONE` 的页留着块和字节（与 Linux 相同），不会退回"没进表"。
+- **fork**：core 的 `fork_region` 对有 `MmHost.copy` 的宿主按区域自己的权限映射子进程（以前一律先映射成可读写、
+  拷完再改权限，1 TiB 的预留在子进程里要建 16384 个段）；`paged_fork` 只看父进程表里有的页：父进程那一段没有，
+  子进程也不建；有，子进程把自己没进表的那些页先按 `PROT_NONE` 映射进来，再像别的内存一样共享块、写时复制。
+- **mremap**：整段都没进表就直接"搬"（新位置也不进表，旧位置取消）；有一部分进了表，就先把整段映射进表，再照常搬
+  （这一步的代价和预留一样大，只在搬一个碰过一部分的大预留时出现）。
+- **找段是常数时间**：按段基址的开放寻址散列（线性探查，最多半满，删除时后移、不留墓碑），另有按出现顺序的稠密
+  列表给按序号遍历的人（AOT 上下文的段缓存 `wasm_aot_ctx_prepare`、ESP32 的换出扫描）；以前是线性扫一遍段数组，
+  解释器和 AOT 的慢路径每次未命中都要扫。翻译出的代码的段缓存（`IrWasmContext.bands`，`arch/ir/wasm.h` 的
+  `IR_WASM_BAND_SHIFT`，8 项直接映射）不变：映射一变（`exec_invalidate`）就按当时的段重建，未命中走 `vmia.access`
+  再填。
+- **段里什么都没映射时段就走**（`guest_paged_bands_settle`：所有块都还给了宿主），在取消映射、`PROT_NONE` 盖上、
+  失败回退之后。走了的段连同它全零的表留在这个地址空间的备用链表里给下一个段用，`exec`/退出时才真正释放：别的
+  线程（vmia-mt.wasm）的翻译出的代码在看到映射变了之前，读到的是一张全零的表（走慢路径），不是已经给了别人的内存。
+- **快照**：保存本来就跳过不可访问的区域（`put_pages_tier_delta`），恢复时这样的区域按 `PROT_NONE` 映射，也就不进表；
+  懒恢复只布防有页的区域，不变。
+
+实测（Node，x86-64 Linux 容器，`vmia.wasm` 默认方式（`node.mjs run`），旧新交替：预留和逐页写两行 3 轮，fork 和整个测试各 1 轮；RSS 是 node
+进程的峰值）：
+
+| 负载 | 之前 | 之后 | 原生 |
+| --- | --- | --- | --- |
+| 预留 1 TiB `PROT_NONE`（调用本身） | 2.38–2.47 s，峰值 RSS 569 MiB | 0.001 s，113 MiB（不预留时 112 MiB） | |
+| 预留 1 TiB 后 20 次 fork | 587.8 s | 0.10 s（不预留时 0.10 s） | 0.003 s |
+| 16 段 8 MiB、中间隔 128 MiB `PROT_NONE`，每页写 20 遍 | 0.33 s；先预留 1 TiB：0.51 s | 0.30 s；先预留 1 TiB：0.31 s | 0.077 s |
+| `tests/linux/big_reservation.c`（同时 16 个 1 TiB 预留，再用、fork、mremap、64 次 4 TiB） | 141 s 后模块 `memory access out of bounds`，3.7 GiB | 0.63 s，151 MiB，与原生逐行相同 | 0.04 s |
+
+`tests/linux/big_reservation.c` 在检查 V 里与原生逐行对比（解释器和 AOT）；`tests/core/test_guest_paged_bands.c`
+（检查 E，ASan）测段的散列（3000 段、每隔两段删一段后其余仍找得到、序号稠密、备用的表全零）和
+`guest_paged_map_unmapped` 的全有或全无。没验证的：真的 Chromium/Electron/V8 没跑过；vmia-mt.wasm 下另一个线程
+恰好在段走的同时访问它的情况没有专门的测试；ESP32 只编译了。
+
 **还没做**（按顺序）：
 1. **换出到 OPFS 或 IndexedDB**：块池满了时把冷块写出去，`slot` 置 0；访问时读回。这只能压住峰值，wasm 内存只增
    不减，已经长出来的不会还给浏览器。
@@ -246,7 +287,7 @@ shell 循环的 AOT 在三轮里 3.6 到 4.7 s 之间跳，按需分配不改快
 | 层 | 现在 | 要补 | 改动 |
 | --- | --- | --- | --- |
 | 契约 `arch/window.h` | 线性和分块，所有翻译器共用 | ① 写明恒等是 delta 全 0 的分块；② 分块表今天是 2^32 项的平表，靠缺页懒建（`guest_window_table_fault`），wasm 没有缺页，加一种两级表的布局；③ "没有块的地址"今天靠硬件出错（`GUEST_WINDOW_NO_CHUNK` 是不规范地址），改成"怎么停由翻译器决定"，wasm 翻译器显式比较 | 小，契约改动 |
-| 表管理 `core/mm/guest_window.c` | 与宿主无关，宿主经 `GuestWindowHost` 给原语 | 两级表；wasm 宿主实现原语；**块变成可访问时才分配位置**（今天是映射时就分配：`guest_window_give_slots`），否则 V8 的 4 GiB 笼子这类不可访问的预留会撑满 wasm 内存 | 小到中 |
+| 表管理 `core/mm/guest_window.c` | 与宿主无关，宿主经 `GuestWindowHost` 给原语 | 两级表；wasm 宿主实现原语；**块变成可访问时才分配位置**（今天是映射时就分配：`guest_window_give_slots`），否则 V8 的 4 GiB 笼子这类不可访问的预留会撑满 wasm 内存。分页窗口已做到（第 4.0 节"4 GiB 以上"：不可访问的预留不进表，变成可访问时才进） | 小到中 |
 | 布局 `core/mm` | 原生布局把 guest 内存放在 16–80 TiB（`MM_ARENA`，`core/mm/mm.h:105`）；已有在窗口里布局的变体（`MmSpace.use_window_arena`） | 布局命名，记进快照（第 9 节）；默认档放在 4 GiB 内 | 小 |
 | 引擎 | 模式在进程启动时定（`window_mode`，`engine/shadow/x86_64.c:1004`），运行中不变 | 运行中升档：作废全部翻译，在安全点切换。快照的冻结（`kernel_signal_stop_others`）和翻译作废都已有 | 中，最大的一块 |
 | core 访问 guest 内存 | `guest_memory_data()` 直接拿指针 **78 处、17 个文件**（futex、epoll、socket、文件 I/O、mm、快照等）；`guest_copy_in/out` 126 处 | 内核和 guest 不在同一块内存时，指针不能跨内存用：78 处收口到访问函数。跨内存拷贝有 multi-memory 时用 `memory.copy`，没有时经 JS 在两个 ArrayBuffer 之间拷。单线程下 futex 的比较直接读 | 中。收口本身也是分块窗口需要的（一段 guest 地址在宿主上可能分几段，`guest_window_each_piece`） |
@@ -267,7 +308,7 @@ wasm 没有 `mprotect`。恒等映射还带来两个额外的问题：地址 0 �
 | 程序 | 默认档 | 原因 |
 | --- | --- | --- |
 | Node.js 官方构建 | 能跑 | 官方构建据我所知默认不开指针压缩，也没有 1 TB 的 V8 沙箱（未核实）。V8 自己生成的代码要不断作废重翻，慢多少要测。`--jitless` 对我们最友好：V8 只解释，没有作废抖动 |
-| Chromium、Electron、CEF | **不能**，严格档能 | 指针压缩的 4 GiB 笼子加约 1 TB 的沙箱预留，都是不可访问的预留；恒等映射放不下，分块窗口在"块可访问时才分配"之后放得下。V8 执行 wasm 时还用 guard 区加 SIGSEGV 做越界检查，要严格档的读检查 |
+| Chromium、Electron、CEF | **不能**，严格档能 | 指针压缩的 4 GiB 笼子加约 1 TB 的沙箱预留，都是不可访问的预留；恒等映射放不下，分页窗口里不可访问的预留不占东西（第 4.0 节"4 GiB 以上"），放得下，真的 V8 没跑过。V8 执行 wasm 时还用 guard 区加 SIGSEGV 做越界检查，要严格档的读检查 |
 | Java、Go | 看情况 | 大的堆预留；用 SIGSEGV 做空指针检查 |
 
 V8 用 `mprotect` 在可写和可执行之间切换代码页，这给了作废翻译的明确时机。原生 vmia 已经在跑 Bun（JavaScriptCore，`perf-jsc.md`）和 Electron（26-shared-images 开头）。

@@ -5,6 +5,7 @@
 #include "core/linux_errno.h"
 
 #include <assert.h>
+#include <stdlib.h>
 #include <string.h>
 
 enum {
@@ -260,6 +261,49 @@ int guest_paged_map(GuestPaged *window, uint64_t start, uint64_t size, unsigned 
     }
     if (error) guest_paged_unmap(window, start, size);
     return error;
+}
+
+int guest_paged_map_unmapped(GuestPaged *window, uint64_t start, uint64_t size, unsigned access) {
+    uint64_t first = start / PAGE, end = (start + size) / PAGE;
+    uint8_t *was = NULL; // which pages it mapped, to unmap again where one run fails
+    for (uint64_t page = first; page < end;) {
+        if (window->pages[page]) {
+            ++page;
+            continue;
+        }
+        uint64_t run = page;
+        while (run < end && !window->pages[run]) ++run;
+        if (!was) {
+            was = calloc((size_t)((end - first + 7) / 8), 1);
+            if (!was) return -LINUX_ENOMEM;
+        }
+        int error = guest_paged_map(window, page * PAGE, (run - page) * PAGE, access);
+        if (error) {
+            for (uint64_t back = first; back < page;) {
+                if (!(was[(back - first) / 8] & (1u << ((back - first) % 8)))) {
+                    ++back;
+                    continue;
+                }
+                uint64_t stop = back;
+                while (stop < page && (was[(stop - first) / 8] & (1u << ((stop - first) % 8)))) ++stop;
+                guest_paged_unmap(window, back * PAGE, (stop - back) * PAGE);
+                back = stop;
+            }
+            free(was);
+            return error;
+        }
+        for (uint64_t i = page; i < run; ++i) was[(i - first) / 8] |= (uint8_t)(1u << ((i - first) % 8));
+        page = run;
+    }
+    free(was);
+    return 0;
+}
+
+int guest_paged_empty(const GuestPaged *window) {
+    if (window->apart) return 0;
+    for (uint64_t chunk = 0; chunk < window->chunks; ++chunk)
+        if (window->slot[chunk]) return 0;
+    return 1;
 }
 
 void guest_paged_protect(GuestPaged *window, uint64_t start, uint64_t size, unsigned access) {

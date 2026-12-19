@@ -1420,7 +1420,11 @@ static int fork_region(const MmSpace *child, const MmSpace *parent, GuestRegion 
         else if (!error) error = copy_hidden(child, parent, region, COPY_WRITTEN);
         if (!error && access != (GUEST_READ | GUEST_WRITE)) error = child->host->protect(child, start, size, access);
     } else {
-        error = child->host->map(child, start, size, GUEST_READ | GUEST_WRITE, MM_REPLACE, NULL, 0);
+        // A host that copies (MmHost.copy) copies whatever either allows: the region is mapped as it
+        // is, so that a reservation that allows nothing (a terabyte of V8's) stays one in the child.
+        // Else it is mapped writable for the copy, then given its access.
+        const unsigned first = child->host->copy ? access : GUEST_READ | GUEST_WRITE;
+        error = child->host->map(child, start, size, first, MM_REPLACE, NULL, 0);
         int kind = stack || (region.permissions & GUEST_ANONYMOUS) ? COPY_TOUCHED : COPY_ALL;
         if (!error && !(region.permissions & GUEST_WIPEONFORK) && child->host->copy)
             error = child->host->copy(child, start, size, parent);
@@ -1428,7 +1432,7 @@ static int fork_region(const MmSpace *child, const MmSpace *parent, GuestRegion 
             copy_bytes(child, parent, start, size, kind);
         else if (!error && !(region.permissions & GUEST_WIPEONFORK))
             error = copy_hidden(child, parent, region, kind);
-        if (!error && access != (GUEST_READ | GUEST_WRITE)) error = child->host->protect(child, start, size, access);
+        if (!error && access != first) error = child->host->protect(child, start, size, access);
         region.file = NULL; // the child's is anonymous memory
     }
     if (error) return error;
