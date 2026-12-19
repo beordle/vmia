@@ -10,12 +10,15 @@
 # none of, so the whole root is one rootfs pack (runtime/tools/pack_rootfs.py: owners, modes and links
 # in its records), with the changes in memory (--root PACK:rw). Run as tests/android/run_redroid_shadow.sh
 # runs the Linux worker otherwise: --allow-setuid, init with a tmpfs on /data, and the same changes to
-# the vendor partition's properties.
+# the vendor partition's properties. The Windows worker runs no IA-32 program (57-ia32.md section 7),
+# so, as tests/android/run_redroid_hv.sh, the image gets a 64-bit zygote alone (ro.zygote=zygote64,
+# no 32-bit ABI), whose zygote_secondary would exit 127 and restart zygote with it.
 # VMIA_ANDROID_BOOT_SECONDS bounds the wait for sys.boot_completed (default 600).
 # VMIA_ANDROID_STABLE_SECONDS reads it again after this many seconds (default 20).
 # VMIA_ANDROID_RUN_OPTIONS adds options to the instance's `vmia run`.
 # VMIA_ANDROID_STATE=DIR is a state directory that outlives the run: the pack is made there once.
 # WINE is the wine to run (default: wine on PATH), WINEPREFIX its prefix (default: STATE/wineprefix),
+# whose graphics driver the script sets to wine's null driver (see below), WINESERVER its server,
 # ZIG the zig that builds the helper.
 # The state directory it prints keeps boot.log, kmsg.log (what init writes to /dev/kmsg, from the
 # start: tests/android/launch_tmpfs_init.c --kmsg) and logcat.log; the pack (about 2 GB) goes when it ends,
@@ -56,17 +59,28 @@ vmia() {
     env -i HOME="$HOME" PATH=/usr/bin:/bin WINEPREFIX="$prefix" WINEDEBUG=-all \
         VMIA_HOME="$(windows_path "$state/home")" "$wine" "$exe" "$@"
 }
+# Wine makes windows through a display driver, and with no X display (env -i, as here) it has none:
+# no window can be made, so the broker cannot hear of changes of the wall clock (WM_TIMECHANGE,
+# host/win32/broker.c), timerfd's TFD_TIMER_CANCEL_ON_SET is EOPNOTSUPP, and Android's AlarmManager
+# falls back to a handler that ends system_server (a NullPointerException in AlarmHandler) at its
+# first alarm. Wine's null driver makes windows without a display; Windows itself always can. The
+# prefix's desktop (explorer.exe) reads the driver as it starts, which `wine reg` itself starts, so the
+# change counts once the prefix's wine server has ended (wineserver -w).
+env -i HOME="$HOME" PATH=/usr/bin:/bin WINEPREFIX="$prefix" WINEDEBUG=-all \
+    "$wine" reg add 'HKCU\Software\Wine\Drivers' /v Graphics /d null /f >"$state/wine-reg.log" 2>&1
+env -i HOME="$HOME" PATH=/usr/bin:/bin WINEPREFIX="$prefix" timeout 120 "${WINESERVER:-wineserver}" -w ||
+    { echo "wine's server for $prefix did not end: is something else running in it?" >&2; exit 1; }
 "${ZIG:-zig}" cc -target x86_64-linux-musl -static -fPIE -pie -O2 -Wall -Wextra -Werror \
     "$here/launch_tmpfs_init.c" -o "$state/probe/launch-tmpfs-init"
 if [ ! -f "$state/redroid.pack" ]; then
     # A copy of the tree whose files are the image's own (hard links where they can be), but for the
-    # two property files it changes, which are new files.
+    # property files it changes, which are new files.
     rm -rf "$state/root"
     cp -al "$root" "$state/root" 2>/dev/null || { rm -rf "$state/root"; cp -a "$root" "$state/root"; }
-    for name in default.prop build.prop; do
-        cp "$state/root/vendor/$name" "$state/$name"
-        rm "$state/root/vendor/$name"
-        mv "$state/$name" "$state/root/vendor/$name"
+    for name in vendor/default.prop vendor/build.prop system/build.prop; do
+        cp "$state/root/$name" "$state/changed.prop"
+        rm "$state/root/$name"
+        mv "$state/changed.prop" "$state/root/$name"
     done
     python3 -I -B - "$state" "$here/../../runtime/tools" <<'PY'
 from pathlib import Path
@@ -76,15 +90,22 @@ from pack_rootfs import pack_rootfs
 
 state = Path(sys.argv[1])
 root = state / 'root'
-for name in ('default.prop', 'build.prop'):
-    path = root / 'vendor' / name
+for name in ('vendor/default.prop', 'vendor/build.prop', 'system/build.prop'):
+    path = root / name
     old = text = path.read_text()
     text = text.replace('ro.product.first_api_level=29', 'ro.product.first_api_level=27')
-    if name == 'build.prop' and 'ro.hardware.egl=swiftshader' not in text:
+    text = text.replace('ro.zygote=zygote64_32', 'ro.zygote=zygote64')
+    for key in ('ro.product.cpu', 'ro.vendor.product.cpu'):
+        text = text.replace(f'{key}.abilist=x86_64,x86\n', f'{key}.abilist=x86_64\n')
+        text = text.replace(f'{key}.abilist32=x86\n', f'{key}.abilist32=\n')
+    if name == 'vendor/build.prop' and 'ro.hardware.egl=swiftshader' not in text:
         text += ('\nro.hardware.egl=swiftshader\nro.hardware.gralloc=redroid\n'
                  'ro.hardware.vulkan=pastel\ndebug.stagefright.ccodec=1\n')
     if text != old:
         path.write_text(text)
+primary = (root / 'init.zygote64_32.rc').read_text().split('service zygote_secondary ', 1)[0]
+(root / 'init.zygote64.rc').unlink(missing_ok=True)  # a hard link to the image's own, if it had one
+(root / 'init.zygote64.rc').write_text(primary)
 pack_rootfs(root, state / 'redroid.pack.part', ['.'])
 PY
     mv "$state/redroid.pack.part" "$state/redroid.pack"

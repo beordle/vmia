@@ -202,18 +202,40 @@ immutable 挂载，而是 overlay 根的一部分；脚本对 vendor 属性的�
   线程的栈（栈指针以下）时推迟到线程结束（`guest.c`，`mem_unmap`，`exit_guest_thread`），对客体报告成功；
   在那之前这些页仍映射着，Linux 在那里会出错。测试 `smoke stack-teardown`（L 原生与 Linux worker，S）：
   原生和 Linux worker 通过，旧 Windows worker 整个进程以 0 结束、没有输出，现在通过。
+- **system_server 绑 `/storage` 是 `EBUSY`**（`MountEmulatedStorage` 的 `mount(/mnt/runtime/default, /storage,
+  MS_BIND|MS_REC|MS_SLAVE)`，JNI FatalError，zygote 随之退出）：zygote 在 fork 前 `unshare(CLONE_NEWNS)`，
+  这使线程有了自己的文件上下文（`KernelTask.private_files`）；Windows 的 fork 从进程的文件（`task->process->files`）
+  写交接，子进程于是回到 init 的命名空间，system_server 的 bind 进了 init 的命名空间，下一个就 `EBUSY`。
+  Linux 给子进程的是 fork 线程的文件：现在从 `kernel_task_files(task)` 写（`host/win32/guest.c` 的
+  `spawn_child`），和 Linux worker 的 fork 一样。同时，交接后加入命名空间的新 worker 在进程表的记录里重新发布
+  它的命名空间（`exec_record.c` 的 `get_mounts`）：它取 pid 时发布的是加入前的那个，`/proc/PID/ns/mnt` 和
+  `kernel_mount_space_process_gone` 读的是记录；这一点在 Linux worker 上也错（vfork+exec 的子进程的
+  `ns/mnt` 不是父进程的）。测试 `smoke mount-fork` 加了三项：fork 子进程按名字打开父进程挂的文件、
+  `ns/mnt` 与父进程相同、它挂的 tmpfs 父进程看得见（`ok mount-fork-shared`），exec 后的子进程 `ns/mnt` 与父进程
+  相同。原生通过；旧 Windows worker fork 子进程状态 0x600、`mount-fork-shared` 失败；旧 Linux worker exec 子进程
+  状态 0x400；现在都通过（L、S）。
+- **system_server 在第一个闹钟处以 NullPointerException 结束**（`AlarmManagerService$AlarmHandler`）：
+  `AlarmManagerService` 的 native 初始化用 `TFD_TIMER_CANCEL_ON_SET` 的 timerfd 监视墙上时钟的改动，得到
+  `EOPNOTSUPP` 后退回到"没有闹钟驱动"的处理器路径，那条路径对监听者闹钟调用 `operation.send()`。Windows 上
+  `CANCEL_ON_SET` 靠 broker 的隐藏窗口收 `WM_TIMECHANGE`（`host/win32/broker.c`）；wine 没有 X 显示（脚本以
+  `env -i` 启动它）时没有显示驱动，建不了窗口（`nodrv_CreateWindow`），broker 就不声称监视实时钟。这是 wine 的
+  运行环境，不是 Windows 的：脚本把它的 wine 前缀的图形驱动设为 wine 的 null 驱动
+  （`HKCU\Software\Wine\Drivers`，`Graphics=null`），窗口就建得出来。产品代码不变。
+- **zygote 的子进程各占它的整个堆**（system_server 常驻 3.7 GiB，被宿主内存上限的 OOM killer 以 `SIGKILL` 杀掉，
+  zygote 重启）：Windows 的 fork 逐字节拷贝可读的私有区域，见 04-kernel.md"`fork` 的私有内存只拷贝不全为零的页"。
 
 现在的进度（wine 9.0，本机 4 个 vCPU）：init 两个阶段、ueventd、apexd、logd、servicemanager、hwservicemanager、
 vndservicemanager、keystore、vold、netd 等起来，`vmia exec` 能运行 `getprop` 和 toybox；`zygote_secondary`
 （`app_process32`）以 127 退出：Windows worker 不运行 IA-32 程序（57-ia32.md 第 7 节），而它的 `onrestart`
 重启 64 位 zygote，于是 zygote、surfaceflinger、audioserver 等一直重启，没有 system_server，没有
 `sys.boot_completed`。其余 32 位服务（OMX、cas、drm、mediadrm、cameraserver、mediaserver）同样以 127 退出。
-以上修过之后，logd 应答，`logcat -d` 可用，surfaceflinger 一直运行，zygote64（实验中把 `ro.zygote` 改成
-`zygote64`、不启动 `zygote_secondary`，同 `run_redroid_hv.sh`）预加载完成并 fork 出 system_server；
-system_server 在 `MountEmulatedStorage` 中 `mount(/mnt/runtime/default, /storage, MS_BIND|MS_REC|MS_SLAVE)` 得到
-`EBUSY`，zygote 随之退出、重启。原因已查到一半：Windows 上 fork 的子进程不在父进程 `unshare(CLONE_NEWNS)`
-之后的命名空间里，而回到实例最初的那个（`readlink /proc/self/ns/mnt`，原生与 Linux worker 子进程同父进程），
-所以 system_server 的 bind 传进了 init 的命名空间，下一次就 `EBUSY`。尚未修。rootfs 包没有文件 capabilities（`security.capability` 只在宿主目录的
+以上修过之后，logd 应答，`logcat -d` 可用，surfaceflinger 一直运行。脚本因此像 `run_redroid_hv.sh` 一样只给
+64 位 zygote（`ro.zygote=zygote64`，去掉 32 位 ABI，`init.zygote64.rc` 是 `init.zygote64_32.rc` 去掉
+`zygote_secondary`）。zygote64 预加载完成，fork 出 system_server，system_server 启动各服务和 SystemUI、
+Settings、Phone 等应用，init 开机约 130 秒后 `sys.boot_completed=1`（wine 9.0，本机 4 个 vCPU，与另一个
+ReDroid 共用）；`vmia exec redroid /system/bin/sh` 可用（`id`、`getprop`、`service list` 155 个服务、
+`dumpsys window displays` 720x1280）。dex2oat 是 32 位程序（`Exec format error`），所以应用不做提前编译，
+用解释器和 JIT 运行；其余 32 位服务仍以 127 退出。rootfs 包没有文件 capabilities（`security.capability` 只在宿主目录的
 `user.vmia.capability` 和 tmpfs 里），所以 surfaceflinger 在包根上没有 `CAP_SYS_NICE`。只在 wine 下运行过，
 真正的 Windows 没有运行过。
 
