@@ -22,6 +22,10 @@ The first public development line. Everything below is new to users of this repo
 - `--debug gdb-follow-fork`: with `--debug gdb=PORT`, a fork's child serves its own GDB/LLDB
   session on a fresh loopback port it prints, so a controller can debug every process of a
   multi-process guest; an attached but idle session now runs at full speed.
+- Syscall User Dispatch (`prctl(PR_SET_SYSCALL_USER_DISPATCH)`): a guest thread can redirect its
+  own system calls to a user handler, blocking out-of-range calls with SIGSYS unless a selector
+  byte allows them. Modern Wine uses it so a Windows program's syscall stubs reach Wine's
+  dispatcher; glibc and some sandboxes use it too.
 - `vmia shell`: a login shell in an Alpine Linux 3.21.3 root that vmia downloads, checks and keeps
   itself, with packages installed by `apk` kept between runs; `vmia import` installs that root from
   a file when offline.

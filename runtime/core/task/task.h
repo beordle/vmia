@@ -318,6 +318,14 @@ typedef struct KernelTask {
     KernelPerfTask perf;
     _Atomic unsigned seccomp_sync_nnp;
     LinuxSignalfdSiginfo seccomp_trap;
+    // Syscall User Dispatch (prctl PR_SET_SYSCALL_USER_DISPATCH, core/task/syscall_user_dispatch.c).
+    // When `sud_on`, a syscall whose instruction pointer is outside [sud_offset, sud_offset+sud_len)
+    // is blocked with SIGSYS unless the one-byte selector at `sud_selector` reads ALLOW; a zero
+    // selector blocks every out-of-range syscall. Per thread, set only for the calling thread, read
+    // only by it as it runs each call. The kernel turns it off on any fork or exec of the process
+    // (kernel_syscall_user_dispatch_reset, called from the fork and exec hooks in sys_signal.c).
+    uint8_t sud_on;
+    uint64_t sud_offset, sud_len, sud_selector;
     // The buffer the thread's reads and writes copy through (core/fd/file_io.c), kept from one
     // call to the next, `transfer_capacity` bytes; `transfer_busy` while a call uses it. The task
     // owns it, not the call: a thread that another forks away from (it is not in the child) leaves

@@ -43,7 +43,9 @@ uint32_t kernel_observe_refresh(KernelTask *task) {
     if (linux_trace_mask() || task->record.log) work |= KERNEL_WORK_TRACE;
     if (kernel_perf_observes(task)) work |= KERNEL_WORK_PERF;
     if (kernel_ptrace_traced(task)) work |= KERNEL_WORK_PTRACE;
-    const uint32_t mine = KERNEL_WORK_SECCOMP | KERNEL_WORK_PERF | KERNEL_WORK_TRACE | KERNEL_WORK_PTRACE;
+    if (task->sud_on) work |= KERNEL_WORK_SYSCALL_USER_DISPATCH;
+    const uint32_t mine = KERNEL_WORK_SECCOMP | KERNEL_WORK_PERF | KERNEL_WORK_TRACE | KERNEL_WORK_PTRACE |
+                          KERNEL_WORK_SYSCALL_USER_DISPATCH;
     uint32_t old = atomic_load_explicit(task->work, memory_order_relaxed);
     while (!atomic_compare_exchange_weak_explicit(task->work, &old, (old & ~mine) | work, memory_order_acq_rel,
                                                   memory_order_relaxed)) {}

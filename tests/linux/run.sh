@@ -105,6 +105,10 @@ fi
 "${CC:-cc}" -O1 "$here/timers.c" -o "$out/timers"
 # Clocks, sleeps, getrandom, pipe2, timerfd and sched_yield, which core answers on every host.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/clocks.c" -o "$out/clocks"
+# Syscall User Dispatch (prctl PR_SET_SYSCALL_USER_DISPATCH, core/task/syscall_user_dispatch.c): how
+# Wine's PE ntdll reaches its dispatcher (refactor/57-windows.md). Self-checking; the native kernel
+# is its oracle.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/sud.c" -o "$out/sud"
 # Blocking reads and writes that wait and are woken (runtime/refactor/34-wasm.md, section 7).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/park.c" -o "$out/park"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/net_park.c" -o "$out/net_park"
@@ -1031,6 +1035,16 @@ expect stop-stress-host 0 timeout 60 "$out/stop_stress_host"
 expect_line stop-stress-host stdout PASSED
 expect "shadow-stop-stress" 0 timeout 120 $run --root / "$out/stop_stress"
 expect_line "shadow-stop-stress" stdout PASSED
+
+# Syscall User Dispatch (prctl PR_SET_SYSCALL_USER_DISPATCH, core/task/syscall_user_dispatch.c): the
+# program arms it, then checks that an out-of-range syscall blocks with SIGSYS (si_code
+# SYS_USER_DISPATCH) while the selector reads BLOCK, that an in-range one runs, and that disarming
+# restores normal dispatch. It exits 0 only when the behaviour matches the native kernel, so it is
+# run natively first (the oracle) and then under the worker.
+expect sud-native 0 "$out/sud"
+expect_line sud-native stdout "sud ok"
+expect "shadow-sud" 0 $run --root / "$out/sud"
+expect_line "shadow-sud" stdout "sud ok"
 
 # The worker's system call filter (host/linux/syscall_filter.h): 32-bit and x32 system calls end the
 # process. Every process of the instance has it, the broker too, unless --debug no-seccomp.

@@ -187,6 +187,7 @@ core/task/ptrace.c
 core/task/remote.c
 core/task/observe.c
 core/task/seccomp.c
+core/task/syscall_user_dispatch.c
 core/fs/binfmt_misc.c
 core/fs/cloudfs.c
 core/fs/vmia_ctl.c
@@ -285,6 +286,7 @@ core/task/clock.c
 core/task/sys_task.c
 core/task/observe.c
 core/task/seccomp.c
+core/task/syscall_user_dispatch.c
 core/instance/record.c
 
 # Exactly one host section goes into every build that compiles core/: the host's primitives for

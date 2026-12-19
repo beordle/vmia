@@ -28,6 +28,7 @@
 #include "core/task/task.h"
 #include "core/task/call_memory.h"
 #include "core/task/seccomp.h"
+#include "core/task/syscall_user_dispatch.h"
 #include "core/task/observe.h"
 #include "core/task/ptrace.h"
 #include "core/task/remote.h"
@@ -1711,7 +1712,11 @@ static __attribute__((noinline)) GuestSyscallResult run_observed(KernelTask *tas
     // again (core/task/ptrace.h).
     if ((work & KERNEL_WORK_PTRACE) && call->regs && kernel_ptrace_syscall_enter(task, call->number, call->args))
         return (GuestSyscallResult){.value = -LINUX_ENOSYS};
-    if ((work & KERNEL_WORK_SECCOMP) && !call->seccomp_checked && kernel_seccomp_check(task, machine, call, &result)) {
+    if ((work & KERNEL_WORK_SYSCALL_USER_DISPATCH) &&
+        kernel_syscall_user_dispatch_check(task, machine, call, &result)) {
+        // Blocked (SIGSYS) or a bad selector (SIGSEGV): the call does not run. Checked before
+        // seccomp, as the kernel checks it in syscall entry before the filters (57-windows.md).
+    } else if ((work & KERNEL_WORK_SECCOMP) && !call->seccomp_checked && kernel_seccomp_check(task, machine, call, &result)) {
         result.seccomp_blocked = 1;
     } else if ((work & KERNEL_WORK_PTRACE) && call->regs && kernel_ptrace_syscall_run(task, call->number, call->args)) {
         return (GuestSyscallResult){.value = -LINUX_ENOSYS}; // stops first, and runs again
