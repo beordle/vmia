@@ -37,6 +37,12 @@ typedef uint64_t VkRenderPass;
 typedef uint64_t VkPipeline;
 typedef uint64_t VkPipelineCache;
 typedef uint64_t VkFence;
+typedef uint64_t VkDeviceMemory;
+typedef uint64_t VkBuffer;
+typedef uint64_t VkImage;
+typedef uint64_t VkImageView;
+typedef uint64_t VkSampler;
+typedef uint64_t VkFramebuffer;
 
 enum {
     VK_SUCCESS = 0,
@@ -45,6 +51,10 @@ enum {
     VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO = 2,
     VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO = 3,
     VK_STRUCTURE_TYPE_SUBMIT_INFO = 4,
+    VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO = 5,
+    VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO = 12,
+    VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO = 14,
+    VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO = 15,
     VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO = 16,
     VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO = 18,
     VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO = 19,
@@ -57,20 +67,46 @@ enum {
     VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO = 28,
     VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO = 29,
     VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO = 30,
+    VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO = 31,
     VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO = 32,
+    VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO = 37,
     VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO = 38,
     VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO = 39,
     VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO = 40,
     VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO = 42,
+    VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO = 43,
+    VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER = 45,
     VK_QUEUE_GRAPHICS_BIT = 0x1,
     VK_QUEUE_COMPUTE_BIT = 0x2,
+    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT = 0x2,
+    VK_MEMORY_PROPERTY_HOST_COHERENT_BIT = 0x4,
+    VK_BUFFER_USAGE_TRANSFER_SRC_BIT = 0x1,
+    VK_BUFFER_USAGE_TRANSFER_DST_BIT = 0x2,
+    VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT = 0x10,
+    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT = 0x20,
+    VK_BUFFER_USAGE_INDEX_BUFFER_BIT = 0x40,
+    VK_BUFFER_USAGE_VERTEX_BUFFER_BIT = 0x80,
+    VK_IMAGE_USAGE_TRANSFER_SRC_BIT = 0x1,
+    VK_IMAGE_USAGE_TRANSFER_DST_BIT = 0x2,
+    VK_IMAGE_USAGE_SAMPLED_BIT = 0x4,
+    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT = 0x10,
+    VK_IMAGE_ASPECT_COLOR_BIT = 0x1,
+    VK_IMAGE_LAYOUT_UNDEFINED = 0,
+    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL = 2,
+    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL = 6,
     VK_SHADER_STAGE_VERTEX_BIT = 0x1,
     VK_SHADER_STAGE_FRAGMENT_BIT = 0x10,
     VK_SHADER_STAGE_COMPUTE_BIT = 0x20,
     VK_PIPELINE_BIND_POINT_GRAPHICS = 0,
     VK_PIPELINE_BIND_POINT_COMPUTE = 1,
+    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT = 0x400,
+    VK_PIPELINE_STAGE_TRANSFER_BIT = 0x1000,
+    VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT = 0x100,
+    VK_ACCESS_TRANSFER_READ_BIT = 0x800,
+    VK_DYNAMIC_STATE_VIEWPORT = 0,
+    VK_DYNAMIC_STATE_SCISSOR = 1,
+    VK_FORMAT_R8G8B8A8_UNORM = 37,
     VK_FORMAT_B8G8R8A8_UNORM = 44,
-    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL = 2,
 };
 
 typedef struct {
@@ -347,6 +383,178 @@ typedef struct {
 } VkGraphicsPipelineCreateInfo;
 
 typedef struct {
+    uint32_t sType;
+    const void *pNext;
+    VkFlags flags;
+    uint32_t dynamicStateCount;
+    const uint32_t *pDynamicStates;
+} VkPipelineDynamicStateCreateInfo;
+
+typedef struct {
+    VkDeviceSize size;
+    VkDeviceSize alignment;
+    uint32_t memoryTypeBits;
+} VkMemoryRequirements;
+
+typedef struct {
+    uint32_t propertyFlags;
+    uint32_t heapIndex;
+} VkMemoryType;
+
+typedef struct {
+    VkDeviceSize size;
+    uint32_t flags;
+} VkMemoryHeap;
+
+typedef struct {
+    uint32_t memoryTypeCount;
+    VkMemoryType memoryTypes[32];
+    uint32_t memoryHeapCount;
+    VkMemoryHeap memoryHeaps[16];
+} VkPhysicalDeviceMemoryProperties;
+
+typedef struct {
+    uint32_t sType;
+    const void *pNext;
+    VkDeviceSize allocationSize;
+    uint32_t memoryTypeIndex;
+} VkMemoryAllocateInfo;
+
+typedef struct {
+    uint32_t sType;
+    const void *pNext;
+    VkFlags flags;
+    VkDeviceSize size;
+    uint32_t usage;
+    uint32_t sharingMode;
+    uint32_t queueFamilyIndexCount;
+    const uint32_t *pQueueFamilyIndices;
+} VkBufferCreateInfo;
+
+typedef struct {
+    uint32_t width, height, depth;
+} VkExtent3D;
+
+typedef struct {
+    int32_t x, y, z;
+} VkOffset3D;
+
+typedef struct {
+    uint32_t sType;
+    const void *pNext;
+    VkFlags flags;
+    uint32_t imageType;
+    uint32_t format;
+    VkExtent3D extent;
+    uint32_t mipLevels;
+    uint32_t arrayLayers;
+    uint32_t samples;
+    uint32_t tiling;
+    uint32_t usage;
+    uint32_t sharingMode;
+    uint32_t queueFamilyIndexCount;
+    const uint32_t *pQueueFamilyIndices;
+    uint32_t initialLayout;
+} VkImageCreateInfo;
+
+typedef struct {
+    uint32_t aspectMask;
+    uint32_t baseMipLevel;
+    uint32_t levelCount;
+    uint32_t baseArrayLayer;
+    uint32_t layerCount;
+} VkImageSubresourceRange;
+
+typedef struct {
+    uint32_t aspectMask;
+    uint32_t mipLevel;
+    uint32_t baseArrayLayer;
+    uint32_t layerCount;
+} VkImageSubresourceLayers;
+
+typedef struct {
+    uint32_t sType;
+    const void *pNext;
+    VkFlags flags;
+    VkImage image;
+    uint32_t viewType;
+    uint32_t format;
+    uint32_t components[4];
+    VkImageSubresourceRange subresourceRange;
+} VkImageViewCreateInfo;
+
+typedef struct {
+    uint32_t sType;
+    const void *pNext;
+    VkFlags flags;
+    uint32_t magFilter;
+    uint32_t minFilter;
+    uint32_t mipmapMode;
+    uint32_t addressModeU;
+    uint32_t addressModeV;
+    uint32_t addressModeW;
+    float mipLodBias;
+    uint32_t anisotropyEnable;
+    float maxAnisotropy;
+    uint32_t compareEnable;
+    uint32_t compareOp;
+    float minLod;
+    float maxLod;
+    uint32_t borderColor;
+    uint32_t unnormalizedCoordinates;
+} VkSamplerCreateInfo;
+
+typedef struct {
+    uint32_t sType;
+    const void *pNext;
+    VkFlags flags;
+    VkRenderPass renderPass;
+    uint32_t attachmentCount;
+    const VkImageView *pAttachments;
+    uint32_t width;
+    uint32_t height;
+    uint32_t layers;
+} VkFramebufferCreateInfo;
+
+typedef union {
+    float float32[4];
+    int32_t int32[4];
+    uint32_t uint32[4];
+} VkClearValue;
+
+typedef struct {
+    uint32_t sType;
+    const void *pNext;
+    VkRenderPass renderPass;
+    VkFramebuffer framebuffer;
+    VkRect2D renderArea;
+    uint32_t clearValueCount;
+    const VkClearValue *pClearValues;
+} VkRenderPassBeginInfo;
+
+typedef struct {
+    uint32_t sType;
+    const void *pNext;
+    uint32_t srcAccessMask;
+    uint32_t dstAccessMask;
+    uint32_t oldLayout;
+    uint32_t newLayout;
+    uint32_t srcQueueFamilyIndex;
+    uint32_t dstQueueFamilyIndex;
+    VkImage image;
+    VkImageSubresourceRange subresourceRange;
+} VkImageMemoryBarrier;
+
+typedef struct {
+    VkDeviceSize bufferOffset;
+    uint32_t bufferRowLength;
+    uint32_t bufferImageHeight;
+    VkImageSubresourceLayers imageSubresource;
+    VkOffset3D imageOffset;
+    VkExtent3D imageExtent;
+} VkBufferImageCopy;
+
+typedef struct {
     uint32_t apiVersion;
     uint32_t driverVersion;
     uint32_t vendorID;
@@ -383,6 +591,32 @@ typedef VkResult (*PFN_vkCreateComputePipelines)(VkDevice, VkPipelineCache, uint
 typedef void (*PFN_vkDestroyPipeline)(VkDevice, VkPipeline, const void *);
 typedef void (*PFN_vkCmdBindPipeline)(VkCommandBuffer, uint32_t, VkPipeline);
 typedef void (*PFN_vkCmdDispatch)(VkCommandBuffer, uint32_t, uint32_t, uint32_t);
+typedef void (*PFN_vkGetPhysicalDeviceMemoryProperties)(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties *);
+typedef VkResult (*PFN_vkAllocateMemory)(VkDevice, const VkMemoryAllocateInfo *, const void *, VkDeviceMemory *);
+typedef void (*PFN_vkFreeMemory)(VkDevice, VkDeviceMemory, const void *);
+typedef VkResult (*PFN_vkMapMemory)(VkDevice, VkDeviceMemory, VkDeviceSize, VkDeviceSize, VkFlags, void **);
+typedef void (*PFN_vkUnmapMemory)(VkDevice, VkDeviceMemory);
+typedef VkResult (*PFN_vkCreateBuffer)(VkDevice, const VkBufferCreateInfo *, const void *, VkBuffer *);
+typedef void (*PFN_vkDestroyBuffer)(VkDevice, VkBuffer, const void *);
+typedef void (*PFN_vkGetBufferMemoryRequirements)(VkDevice, VkBuffer, VkMemoryRequirements *);
+typedef VkResult (*PFN_vkBindBufferMemory)(VkDevice, VkBuffer, VkDeviceMemory, VkDeviceSize);
+typedef VkResult (*PFN_vkCreateImage)(VkDevice, const VkImageCreateInfo *, const void *, VkImage *);
+typedef void (*PFN_vkDestroyImage)(VkDevice, VkImage, const void *);
+typedef void (*PFN_vkGetImageMemoryRequirements)(VkDevice, VkImage, VkMemoryRequirements *);
+typedef VkResult (*PFN_vkBindImageMemory)(VkDevice, VkImage, VkDeviceMemory, VkDeviceSize);
+typedef VkResult (*PFN_vkCreateImageView)(VkDevice, const VkImageViewCreateInfo *, const void *, VkImageView *);
+typedef void (*PFN_vkDestroyImageView)(VkDevice, VkImageView, const void *);
+typedef VkResult (*PFN_vkCreateSampler)(VkDevice, const VkSamplerCreateInfo *, const void *, VkSampler *);
+typedef void (*PFN_vkDestroySampler)(VkDevice, VkSampler, const void *);
+typedef VkResult (*PFN_vkCreateFramebuffer)(VkDevice, const VkFramebufferCreateInfo *, const void *, VkFramebuffer *);
+typedef void (*PFN_vkDestroyFramebuffer)(VkDevice, VkFramebuffer, const void *);
+typedef void (*PFN_vkCmdBeginRenderPass)(VkCommandBuffer, const VkRenderPassBeginInfo *, uint32_t);
+typedef void (*PFN_vkCmdEndRenderPass)(VkCommandBuffer);
+typedef void (*PFN_vkCmdSetViewport)(VkCommandBuffer, uint32_t, uint32_t, const VkViewport *);
+typedef void (*PFN_vkCmdSetScissor)(VkCommandBuffer, uint32_t, uint32_t, const VkRect2D *);
+typedef void (*PFN_vkCmdDraw)(VkCommandBuffer, uint32_t, uint32_t, uint32_t, uint32_t);
+typedef void (*PFN_vkCmdCopyImageToBuffer)(VkCommandBuffer, VkImage, uint32_t, VkBuffer, uint32_t, const VkBufferImageCopy *);
+typedef void (*PFN_vkCmdPipelineBarrier)(VkCommandBuffer, uint32_t, uint32_t, uint32_t, uint32_t, const void *, uint32_t, const void *, uint32_t, const VkImageMemoryBarrier *);
 typedef VkResult (*PFN_vkQueueSubmit)(VkQueue, uint32_t, const VkSubmitInfo *, VkFence);
 typedef VkResult (*PFN_vkQueueWaitIdle)(VkQueue);
 
@@ -395,6 +629,7 @@ typedef struct {
     VkCommandPool cmd_pool;
     VkPipelineLayout empty_layout;
     VkRenderPass default_rp;
+    VkPhysicalDeviceMemoryProperties mem_props;
     uint32_t queue_family;
     char device_name[128];
 
@@ -402,6 +637,24 @@ typedef struct {
     PFN_vkDestroyDevice destroy_device;
     PFN_vkCreateShaderModule create_shader_module;
     PFN_vkDestroyShaderModule destroy_shader_module;
+    PFN_vkAllocateMemory alloc_mem;
+    PFN_vkFreeMemory free_mem;
+    PFN_vkMapMemory map_mem;
+    PFN_vkUnmapMemory unmap_mem;
+    PFN_vkCreateBuffer create_buf;
+    PFN_vkDestroyBuffer destroy_buf;
+    PFN_vkGetBufferMemoryRequirements get_buf_mem_req;
+    PFN_vkBindBufferMemory bind_buf_mem;
+    PFN_vkCreateImage create_img;
+    PFN_vkDestroyImage destroy_img;
+    PFN_vkGetImageMemoryRequirements get_img_mem_req;
+    PFN_vkBindImageMemory bind_img_mem;
+    PFN_vkCreateImageView create_img_view;
+    PFN_vkDestroyImageView destroy_img_view;
+    PFN_vkCreateSampler create_sampler;
+    PFN_vkDestroySampler destroy_sampler;
+    PFN_vkCreateFramebuffer create_fb;
+    PFN_vkDestroyFramebuffer destroy_fb;
     PFN_vkDestroyCommandPool destroy_cmd_pool;
     PFN_vkAllocateCommandBuffers alloc_cmd_bufs;
     PFN_vkFreeCommandBuffers free_cmd_bufs;
@@ -413,7 +666,14 @@ typedef struct {
     PFN_vkCreateComputePipelines create_comp_pipelines;
     PFN_vkDestroyPipeline destroy_pipeline;
     PFN_vkCmdBindPipeline cmd_bind_pipeline;
+    PFN_vkCmdBeginRenderPass cmd_begin_rp;
+    PFN_vkCmdEndRenderPass cmd_end_rp;
+    PFN_vkCmdSetViewport cmd_set_vp;
+    PFN_vkCmdSetScissor cmd_set_scissor;
+    PFN_vkCmdDraw cmd_draw;
     PFN_vkCmdDispatch cmd_dispatch;
+    PFN_vkCmdCopyImageToBuffer cmd_copy_img_to_buf;
+    PFN_vkCmdPipelineBarrier cmd_barrier;
     PFN_vkQueueSubmit queue_submit;
     PFN_vkQueueWaitIdle queue_wait_idle;
 
@@ -424,6 +684,28 @@ typedef struct {
 typedef struct {
     VkPipeline pipeline;
 } VkGpuPipeline;
+
+typedef struct {
+    VkBuffer buf;
+    VkDeviceMemory mem;
+    void *soft_buf;
+} VkGpuBuffer;
+
+typedef struct {
+    VkImage img;
+    VkDeviceMemory img_mem;
+    VkImageView view;
+    VkFramebuffer fb;
+    VkBuffer readback_buf;
+    VkDeviceMemory readback_mem;
+    uint32_t width, height, bytes_per_row;
+    uint8_t *host_pixels; // borrowed shared IOSurface VA if present
+    void *soft_tex;
+} VkGpuTexture;
+
+typedef struct {
+    VkSampler sampler;
+} VkGpuSampler;
 
 typedef struct {
     AirMtlb mtlb;
@@ -587,6 +869,24 @@ static void *vk_context_create(void) {
     c->destroy_device = destroy_dev;
     c->create_shader_module = create_sm;
     c->destroy_shader_module = destroy_sm;
+    c->alloc_mem = (PFN_vkAllocateMemory)gipa(inst, "vkAllocateMemory");
+    c->free_mem = (PFN_vkFreeMemory)gipa(inst, "vkFreeMemory");
+    c->map_mem = (PFN_vkMapMemory)gipa(inst, "vkMapMemory");
+    c->unmap_mem = (PFN_vkUnmapMemory)gipa(inst, "vkUnmapMemory");
+    c->create_buf = (PFN_vkCreateBuffer)gipa(inst, "vkCreateBuffer");
+    c->destroy_buf = (PFN_vkDestroyBuffer)gipa(inst, "vkDestroyBuffer");
+    c->get_buf_mem_req = (PFN_vkGetBufferMemoryRequirements)gipa(inst, "vkGetBufferMemoryRequirements");
+    c->bind_buf_mem = (PFN_vkBindBufferMemory)gipa(inst, "vkBindBufferMemory");
+    c->create_img = (PFN_vkCreateImage)gipa(inst, "vkCreateImage");
+    c->destroy_img = (PFN_vkDestroyImage)gipa(inst, "vkDestroyImage");
+    c->get_img_mem_req = (PFN_vkGetImageMemoryRequirements)gipa(inst, "vkGetImageMemoryRequirements");
+    c->bind_img_mem = (PFN_vkBindImageMemory)gipa(inst, "vkBindImageMemory");
+    c->create_img_view = (PFN_vkCreateImageView)gipa(inst, "vkCreateImageView");
+    c->destroy_img_view = (PFN_vkDestroyImageView)gipa(inst, "vkDestroyImageView");
+    c->create_sampler = (PFN_vkCreateSampler)gipa(inst, "vkCreateSampler");
+    c->destroy_sampler = (PFN_vkDestroySampler)gipa(inst, "vkDestroySampler");
+    c->create_fb = (PFN_vkCreateFramebuffer)gipa(inst, "vkCreateFramebuffer");
+    c->destroy_fb = (PFN_vkDestroyFramebuffer)gipa(inst, "vkDestroyFramebuffer");
     c->destroy_cmd_pool = (PFN_vkDestroyCommandPool)gipa(inst, "vkDestroyCommandPool");
     c->alloc_cmd_bufs = (PFN_vkAllocateCommandBuffers)gipa(inst, "vkAllocateCommandBuffers");
     c->free_cmd_bufs = (PFN_vkFreeCommandBuffers)gipa(inst, "vkFreeCommandBuffers");
@@ -598,9 +898,20 @@ static void *vk_context_create(void) {
     c->create_comp_pipelines = (PFN_vkCreateComputePipelines)gipa(inst, "vkCreateComputePipelines");
     c->destroy_pipeline = (PFN_vkDestroyPipeline)gipa(inst, "vkDestroyPipeline");
     c->cmd_bind_pipeline = (PFN_vkCmdBindPipeline)gipa(inst, "vkCmdBindPipeline");
+    c->cmd_begin_rp = (PFN_vkCmdBeginRenderPass)gipa(inst, "vkCmdBeginRenderPass");
+    c->cmd_end_rp = (PFN_vkCmdEndRenderPass)gipa(inst, "vkCmdEndRenderPass");
+    c->cmd_set_vp = (PFN_vkCmdSetViewport)gipa(inst, "vkCmdSetViewport");
+    c->cmd_set_scissor = (PFN_vkCmdSetScissor)gipa(inst, "vkCmdSetScissor");
+    c->cmd_draw = (PFN_vkCmdDraw)gipa(inst, "vkCmdDraw");
     c->cmd_dispatch = (PFN_vkCmdDispatch)gipa(inst, "vkCmdDispatch");
+    c->cmd_copy_img_to_buf = (PFN_vkCmdCopyImageToBuffer)gipa(inst, "vkCmdCopyImageToBuffer");
+    c->cmd_barrier = (PFN_vkCmdPipelineBarrier)gipa(inst, "vkCmdPipelineBarrier");
     c->queue_submit = (PFN_vkQueueSubmit)gipa(inst, "vkQueueSubmit");
     c->queue_wait_idle = (PFN_vkQueueWaitIdle)gipa(inst, "vkQueueWaitIdle");
+
+    PFN_vkGetPhysicalDeviceMemoryProperties get_mp =
+        (PFN_vkGetPhysicalDeviceMemoryProperties)gipa(inst, "vkGetPhysicalDeviceMemoryProperties");
+    if (get_mp) get_mp(chosen, &c->mem_props);
 
     PFN_vkGetDeviceQueue get_q = (PFN_vkGetDeviceQueue)gipa(inst, "vkGetDeviceQueue");
     if (get_q) get_q(dev, qf_idx, 0, &c->queue);
@@ -769,9 +1080,45 @@ static void *vk_function_create(void *ctx, const KernelGpuContext *gctx, const V
     return fn;
 }
 
+static int vk_find_mem_type(const VkGpuCtx *c, uint32_t type_bits, uint32_t req_flags, uint32_t *out_idx) {
+    for (uint32_t i = 0; i < c->mem_props.memoryTypeCount && i < 32; ++i) {
+        if ((type_bits & (1u << i)) != 0 && (c->mem_props.memoryTypes[i].propertyFlags & req_flags) == req_flags) {
+            *out_idx = i;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static void vk_object_destroy(void *ctx, uint32_t kind, void *backend_obj) {
     VkGpuCtx *c = (VkGpuCtx *)ctx;
     if (!backend_obj) return;
+    if (kind == VMIA_GPU_OBJ_BUFFER) {
+        VkGpuBuffer *b = (VkGpuBuffer *)backend_obj;
+        if (b->buf && c && c->device && c->destroy_buf) c->destroy_buf(c->device, b->buf, NULL);
+        if (b->mem && c && c->device && c->free_mem) c->free_mem(c->device, b->mem, NULL);
+        if (b->soft_buf) kernel_gpu_soft_backend.object_destroy(c ? c->soft_ctx : NULL, kind, b->soft_buf);
+        free(b);
+        return;
+    }
+    if (kind == VMIA_GPU_OBJ_TEXTURE) {
+        VkGpuTexture *t = (VkGpuTexture *)backend_obj;
+        if (t->fb && c && c->device && c->destroy_fb) c->destroy_fb(c->device, t->fb, NULL);
+        if (t->view && c && c->device && c->destroy_img_view) c->destroy_img_view(c->device, t->view, NULL);
+        if (t->img && c && c->device && c->destroy_img) c->destroy_img(c->device, t->img, NULL);
+        if (t->img_mem && c && c->device && c->free_mem) c->free_mem(c->device, t->img_mem, NULL);
+        if (t->readback_buf && c && c->device && c->destroy_buf) c->destroy_buf(c->device, t->readback_buf, NULL);
+        if (t->readback_mem && c && c->device && c->free_mem) c->free_mem(c->device, t->readback_mem, NULL);
+        if (t->soft_tex) kernel_gpu_soft_backend.object_destroy(c ? c->soft_ctx : NULL, kind, t->soft_tex);
+        free(t);
+        return;
+    }
+    if (kind == VMIA_GPU_OBJ_SAMPLER) {
+        VkGpuSampler *s = (VkGpuSampler *)backend_obj;
+        if (s->sampler && c && c->device && c->destroy_sampler) c->destroy_sampler(c->device, s->sampler, NULL);
+        free(s);
+        return;
+    }
     if (kind == VMIA_GPU_OBJ_LIBRARY) {
         VkGpuLibrary *lib = (VkGpuLibrary *)backend_obj;
         if (lib->has_mtlb) air_mtlb_destroy(&lib->mtlb);
@@ -800,12 +1147,130 @@ static void vk_object_destroy(void *ctx, uint32_t kind, void *backend_obj) {
 
 static void *vk_buffer_create(void *ctx, void *va, uint64_t len, uint32_t opts) {
     VkGpuCtx *c = (VkGpuCtx *)ctx;
-    return kernel_gpu_soft_backend.buffer_create(c ? c->soft_ctx : NULL, va, len, opts);
+    VkGpuBuffer *b = calloc(1, sizeof(*b));
+    if (!b) return NULL;
+    b->soft_buf = kernel_gpu_soft_backend.buffer_create(c ? c->soft_ctx : NULL, va, len, opts);
+    if (c && c->device && c->create_buf && c->get_buf_mem_req && c->alloc_mem && c->bind_buf_mem && len > 0) {
+        VkBufferCreateInfo bci = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            .size = len,
+            .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                     VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                     VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+        };
+        if (c->create_buf(c->device, &bci, NULL, &b->buf) == VK_SUCCESS && b->buf) {
+            VkMemoryRequirements req;
+            memset(&req, 0, sizeof(req));
+            c->get_buf_mem_req(c->device, b->buf, &req);
+            uint32_t mt = 0;
+            if (vk_find_mem_type(c, req.memoryTypeBits,
+                                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &mt)) {
+                VkMemoryAllocateInfo mai = {
+                    .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                    .allocationSize = req.size,
+                    .memoryTypeIndex = mt,
+                };
+                if (c->alloc_mem(c->device, &mai, NULL, &b->mem) == VK_SUCCESS && b->mem) {
+                    (void)c->bind_buf_mem(c->device, b->buf, b->mem, 0);
+                }
+            }
+        }
+    }
+    return b;
 }
 
 static void *vk_texture_create(void *ctx, const KernelGpuContext *gctx, const VmiaGpuTextureDesc *d, void *va) {
     VkGpuCtx *c = (VkGpuCtx *)ctx;
-    return kernel_gpu_soft_backend.texture_create(c ? c->soft_ctx : NULL, gctx, d, va);
+    VkGpuTexture *t = calloc(1, sizeof(*t));
+    if (!t) return NULL;
+    t->soft_tex = kernel_gpu_soft_backend.texture_create(c ? c->soft_ctx : NULL, gctx, d, va);
+    t->host_pixels = (uint8_t *)va;
+    if (d) {
+        t->width = d->width ? d->width : 1;
+        t->height = d->height ? d->height : 1;
+        t->bytes_per_row = d->bytes_per_row ? d->bytes_per_row : t->width * 4u;
+    }
+    if (c && c->device && c->create_img && c->get_img_mem_req && c->alloc_mem && c->bind_img_mem &&
+        c->create_img_view && d && t->width <= 8192 && t->height <= 8192) {
+        uint32_t vk_fmt = (d->pixel_format == 70u || d->pixel_format == 71u)
+                              ? VK_FORMAT_R8G8B8A8_UNORM
+                              : VK_FORMAT_B8G8R8A8_UNORM;
+        VkImageCreateInfo ici = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .imageType = 1, // 2D
+            .format = vk_fmt,
+            .extent = {t->width, t->height, 1},
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = 1,
+            .tiling = 0, // OPTIMAL
+            .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                     VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+        };
+        if (c->create_img(c->device, &ici, NULL, &t->img) == VK_SUCCESS && t->img) {
+            VkMemoryRequirements req;
+            memset(&req, 0, sizeof(req));
+            c->get_img_mem_req(c->device, t->img, &req);
+            uint32_t mt = 0;
+            if (vk_find_mem_type(c, req.memoryTypeBits, 0, &mt)) {
+                VkMemoryAllocateInfo mai = {
+                    .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                    .allocationSize = req.size,
+                    .memoryTypeIndex = mt,
+                };
+                if (c->alloc_mem(c->device, &mai, NULL, &t->img_mem) == VK_SUCCESS && t->img_mem) {
+                    (void)c->bind_img_mem(c->device, t->img, t->img_mem, 0);
+                    VkImageViewCreateInfo vci = {
+                        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                        .image = t->img,
+                        .viewType = 1, // 2D
+                        .format = vk_fmt,
+                        .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+                    };
+                    if (c->create_img_view(c->device, &vci, NULL, &t->view) == VK_SUCCESS && t->view &&
+                        c->create_fb && c->default_rp) {
+                        VkFramebufferCreateInfo fci = {
+                            .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+                            .renderPass = c->default_rp,
+                            .attachmentCount = 1,
+                            .pAttachments = &t->view,
+                            .width = t->width,
+                            .height = t->height,
+                            .layers = 1,
+                        };
+                        (void)c->create_fb(c->device, &fci, NULL, &t->fb);
+                    }
+                }
+            }
+        }
+        // Host-visible readback staging buffer for syncing Vulkan renders into shared IOSurface VA.
+        uint64_t rb_size = (uint64_t)t->width * (uint64_t)t->height * 4ull;
+        if (t->fb && c->create_buf && c->get_buf_mem_req && c->bind_buf_mem && rb_size > 0 && rb_size <= 64ull * 1024ull * 1024ull) {
+            VkBufferCreateInfo bci = {
+                .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                .size = rb_size,
+                .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            };
+            if (c->create_buf(c->device, &bci, NULL, &t->readback_buf) == VK_SUCCESS && t->readback_buf) {
+                VkMemoryRequirements req;
+                memset(&req, 0, sizeof(req));
+                c->get_buf_mem_req(c->device, t->readback_buf, &req);
+                uint32_t mt = 0;
+                if (vk_find_mem_type(c, req.memoryTypeBits,
+                                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &mt)) {
+                    VkMemoryAllocateInfo mai = {
+                        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                        .allocationSize = req.size,
+                        .memoryTypeIndex = mt,
+                    };
+                    if (c->alloc_mem(c->device, &mai, NULL, &t->readback_mem) == VK_SUCCESS && t->readback_mem) {
+                        (void)c->bind_buf_mem(c->device, t->readback_buf, t->readback_mem, 0);
+                    }
+                }
+            }
+        }
+    }
+    return t;
 }
 
 static void *vk_render_pipeline_create(void *ctx, const KernelGpuContext *gctx, const VmiaGpuRenderPipelineDesc *d) {
@@ -858,6 +1323,12 @@ static void *vk_render_pipeline_create(void *ctx, const KernelGpuContext *gctx, 
                 .attachmentCount = 1,
                 .pAttachments = &cba,
             };
+            static const uint32_t kDynStates[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+            VkPipelineDynamicStateCreateInfo ds = {
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+                .dynamicStateCount = 2,
+                .pDynamicStates = kDynStates,
+            };
             VkGraphicsPipelineCreateInfo gpci = {
                 .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
                 .stageCount = 2,
@@ -868,6 +1339,7 @@ static void *vk_render_pipeline_create(void *ctx, const KernelGpuContext *gctx, 
                 .pRasterizationState = &rs,
                 .pMultisampleState = &ms,
                 .pColorBlendState = &cb,
+                .pDynamicState = &ds,
                 .layout = c->empty_layout,
                 .renderPass = c->default_rp,
                 .basePipelineIndex = -1,
@@ -915,7 +1387,18 @@ static void vk_pipeline_get_info(void *ctx, uint32_t kind, void *pso, VmiaGpuPip
 
 static void *vk_sampler_create(void *ctx, const VmiaGpuSamplerDesc *d) {
     VkGpuCtx *c = (VkGpuCtx *)ctx;
-    return kernel_gpu_soft_backend.sampler_create(c ? c->soft_ctx : NULL, d);
+    VkGpuSampler *s = calloc(1, sizeof(*s));
+    if (!s) return NULL;
+    if (c && c->device && c->create_sampler && d) {
+        VkSamplerCreateInfo sci = {
+            .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+            .magFilter = d->mag_filter ? 1u : 0u,
+            .minFilter = d->min_filter ? 1u : 0u,
+            .maxLod = 16.0f,
+        };
+        (void)c->create_sampler(c->device, &sci, NULL, &s->sampler);
+    }
+    return s;
 }
 
 static void *vk_depth_stencil_create(void *ctx, const VmiaGpuDepthStencilDesc *d) {
@@ -960,36 +1443,140 @@ static void *vk_icb_create(void *ctx, const VmiaGpuIcbDesc *d) {
 
 static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, size_t len, uint64_t *fence) {
     VkGpuCtx *c = (VkGpuCtx *)ctx;
-    // Execute any bound real Vulkan compute pipelines on the host VkQueue if available.
+    int vk_rendered = 0;
+    // Execute bound real Vulkan Graphics RenderPasses & Compute dispatches on the host VkQueue.
     if (c && c->device && c->queue && c->cmd_pool && c->alloc_cmd_bufs && c->begin_cmd && c->end_cmd &&
-        c->cmd_bind_pipeline && c->cmd_dispatch && c->queue_submit && c->queue_wait_idle && cmd && len >= sizeof(VmiaGpuCmdHeader)) {
+        c->cmd_bind_pipeline && c->queue_submit && c->queue_wait_idle && cmd && len >= sizeof(VmiaGpuCmdHeader)) {
         const uint8_t *p = (const uint8_t *)cmd;
         const uint8_t *end = p + len;
         VkPipeline cur_comp = 0;
+        VkPipeline cur_gfx = 0;
+        VkGpuTexture *cur_rt = NULL;
+        int in_rp = 0;
         VkCommandBuffer cb = NULL;
+
         while (p + sizeof(VmiaGpuCmdHeader) <= end) {
             VmiaGpuCmdHeader hdr;
             memcpy(&hdr, p, sizeof(hdr));
             if (hdr.size < sizeof(VmiaGpuCmdHeader) || hdr.size > (size_t)(end - p)) break;
-            if (hdr.op == VMIA_GPU_CMD_SET_COMPUTE_PIPELINE && hdr.size >= sizeof(VmiaGpuCmdHeader) + 4 && gctx) {
-                uint32_t handle = 0;
-                memcpy(&handle, p + sizeof(VmiaGpuCmdHeader), 4);
-                VkGpuPipeline *pso = (VkGpuPipeline *)kernel_gpu_lookup(gctx, handle, VMIA_GPU_OBJ_COMPUTE_PIPELINE);
+
+            if (hdr.op == VMIA_GPU_CMD_BEGIN_RENDER_PASS && hdr.size >= sizeof(VmiaGpuCmdBeginRenderPass) && gctx &&
+                c->cmd_begin_rp && c->default_rp) {
+                VmiaGpuCmdBeginRenderPass rp;
+                memcpy(&rp, p, sizeof(rp));
+                if (rp.color_count > 0 && rp.colors[0].texture) {
+                    VkGpuTexture *rt =
+                        (VkGpuTexture *)kernel_gpu_lookup(gctx, rp.colors[0].texture, VMIA_GPU_OBJ_TEXTURE);
+                    if (rt && rt->fb) {
+                        if (!cb) {
+                            VkCommandBufferAllocateInfo cbai = {
+                                .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                                .commandPool = c->cmd_pool,
+                                .commandBufferCount = 1,
+                            };
+                            if (c->alloc_cmd_bufs(c->device, &cbai, &cb) == VK_SUCCESS && cb) {
+                                VkCommandBufferBeginInfo bi = {
+                                    .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                                    .flags = 0x1,
+                                };
+                                (void)c->begin_cmd(cb, &bi);
+                            }
+                        }
+                        if (cb) {
+                            VkClearValue cv = {.float32 = {
+                                (float)rp.colors[0].clear_r, (float)rp.colors[0].clear_g,
+                                (float)rp.colors[0].clear_b, (float)rp.colors[0].clear_a,
+                            }};
+                            VkRenderPassBeginInfo rpbi = {
+                                .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+                                .renderPass = c->default_rp,
+                                .framebuffer = rt->fb,
+                                .renderArea = {0, 0, rt->width, rt->height},
+                                .clearValueCount = 1,
+                                .pClearValues = &cv,
+                            };
+                            c->cmd_begin_rp(cb, &rpbi, 0);
+                            if (c->cmd_set_vp) {
+                                VkViewport vp = {0.0f, 0.0f, (float)rt->width, (float)rt->height, 0.0f, 1.0f};
+                                c->cmd_set_vp(cb, 0, 1, &vp);
+                            }
+                            if (c->cmd_set_scissor) {
+                                VkRect2D sc = {0, 0, rt->width, rt->height};
+                                c->cmd_set_scissor(cb, 0, 1, &sc);
+                            }
+                            cur_rt = rt;
+                            in_rp = 1;
+                        }
+                    }
+                }
+            } else if (hdr.op == VMIA_GPU_CMD_SET_RENDER_PIPELINE && hdr.size >= sizeof(VmiaGpuCmdHandle) && gctx) {
+                VmiaGpuCmdHandle h;
+                memcpy(&h, p, sizeof(h));
+                VkGpuPipeline *pso = (VkGpuPipeline *)kernel_gpu_lookup(gctx, h.handle, VMIA_GPU_OBJ_RENDER_PIPELINE);
+                cur_gfx = pso ? pso->pipeline : 0;
+                if (cb && in_rp && cur_gfx) c->cmd_bind_pipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, cur_gfx);
+            } else if (hdr.op == VMIA_GPU_CMD_SET_VIEWPORT && hdr.size >= sizeof(VmiaGpuCmdViewport) && cb && in_rp &&
+                       c->cmd_set_vp) {
+                VmiaGpuCmdViewport v;
+                memcpy(&v, p, sizeof(v));
+                VkViewport vp = {(float)v.origin_x, (float)v.origin_y, (float)v.width, (float)v.height,
+                                 (float)v.znear, (float)v.zfar};
+                c->cmd_set_vp(cb, 0, 1, &vp);
+            } else if (hdr.op == VMIA_GPU_CMD_SET_SCISSOR && hdr.size >= sizeof(VmiaGpuCmdScissor) && cb && in_rp &&
+                       c->cmd_set_scissor) {
+                VmiaGpuCmdScissor s;
+                memcpy(&s, p, sizeof(s));
+                VkRect2D sc = {(int32_t)s.x, (int32_t)s.y, s.width, s.height};
+                c->cmd_set_scissor(cb, 0, 1, &sc);
+            } else if (hdr.op == VMIA_GPU_CMD_DRAW_PRIMITIVES && hdr.size >= sizeof(VmiaGpuCmdDrawPrimitives) &&
+                       cb && in_rp && cur_gfx && c->cmd_draw) {
+                VmiaGpuCmdDrawPrimitives dr;
+                memcpy(&dr, p, sizeof(dr));
+                c->cmd_draw(cb, dr.vertex_count, dr.instance_count ? dr.instance_count : 1,
+                            dr.vertex_start, dr.base_instance);
+            } else if (hdr.op == VMIA_GPU_CMD_END_RENDER_PASS && cb && in_rp && c->cmd_end_rp) {
+                c->cmd_end_rp(cb);
+                in_rp = 0;
+                if (cur_rt && cur_rt->img && cur_rt->readback_buf && c->cmd_barrier && c->cmd_copy_img_to_buf) {
+                    VkImageMemoryBarrier bar = {
+                        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                        .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                        .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+                        .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                        .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                        .srcQueueFamilyIndex = ~0u,
+                        .dstQueueFamilyIndex = ~0u,
+                        .image = cur_rt->img,
+                        .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+                    };
+                    c->cmd_barrier(cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                   0, 0, NULL, 0, NULL, 1, &bar);
+                    VkBufferImageCopy bic = {
+                        .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                        .imageExtent = {cur_rt->width, cur_rt->height, 1},
+                    };
+                    c->cmd_copy_img_to_buf(cb, cur_rt->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                           cur_rt->readback_buf, 1, &bic);
+                }
+            } else if (hdr.op == VMIA_GPU_CMD_SET_COMPUTE_PIPELINE && hdr.size >= sizeof(VmiaGpuCmdHandle) && gctx) {
+                VmiaGpuCmdHandle h;
+                memcpy(&h, p, sizeof(h));
+                VkGpuPipeline *pso = (VkGpuPipeline *)kernel_gpu_lookup(gctx, h.handle, VMIA_GPU_OBJ_COMPUTE_PIPELINE);
                 cur_comp = pso ? pso->pipeline : 0;
-            } else if (hdr.op == VMIA_GPU_CMD_DISPATCH_THREADGROUPS && cur_comp && hdr.size >= sizeof(VmiaGpuCmdDispatch)) {
+            } else if (hdr.op == VMIA_GPU_CMD_DISPATCH_THREADGROUPS && cur_comp && c->cmd_dispatch &&
+                       hdr.size >= sizeof(VmiaGpuCmdDispatch)) {
                 VmiaGpuCmdDispatch d;
                 memcpy(&d, p, sizeof(d));
                 if (!cb) {
                     VkCommandBufferAllocateInfo cbai = {
                         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
                         .commandPool = c->cmd_pool,
-                        .level = 0,
                         .commandBufferCount = 1,
                     };
                     if (c->alloc_cmd_bufs(c->device, &cbai, &cb) == VK_SUCCESS && cb) {
                         VkCommandBufferBeginInfo bi = {
                             .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-                            .flags = 0x1, // ONE_TIME_SUBMIT
+                            .flags = 0x1,
                         };
                         (void)c->begin_cmd(cb, &bi);
                     }
@@ -1002,6 +1589,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
             p += hdr.size;
         }
         if (cb) {
+            if (in_rp && c->cmd_end_rp) c->cmd_end_rp(cb);
             (void)c->end_cmd(cb);
             VkSubmitInfo si = {
                 .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
@@ -1010,9 +1598,28 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
             };
             if (c->queue_submit(c->queue, 1, &si, 0) == VK_SUCCESS) {
                 (void)c->queue_wait_idle(c->queue);
+                vk_rendered = 1;
+                // Copy rendered Vulkan framebuffer pixels back into shared IOSurface host memory.
+                if (cur_rt && cur_rt->readback_mem && cur_rt->host_pixels && c->map_mem && c->unmap_mem) {
+                    void *mapped = NULL;
+                    uint64_t rb_size = (uint64_t)cur_rt->width * (uint64_t)cur_rt->height * 4ull;
+                    if (c->map_mem(c->device, cur_rt->readback_mem, 0, rb_size, 0, &mapped) == VK_SUCCESS && mapped) {
+                        const uint8_t *src = (const uint8_t *)mapped;
+                        uint32_t row_bytes = cur_rt->width * 4u;
+                        for (uint32_t y = 0; y < cur_rt->height; ++y) {
+                            memcpy(cur_rt->host_pixels + (uint64_t)y * cur_rt->bytes_per_row,
+                                   src + (uint64_t)y * row_bytes, row_bytes);
+                        }
+                        c->unmap_mem(c->device, cur_rt->readback_mem);
+                    }
+                }
             }
             if (c->free_cmd_bufs) c->free_cmd_bufs(c->device, c->cmd_pool, 1, &cb);
         }
+    }
+    if (vk_rendered) {
+        if (fence) *fence = 1;
+        return 0;
     }
     return kernel_gpu_soft_backend.submit(c ? c->soft_ctx : NULL, gctx, cmd, len, fence);
 }
@@ -1024,12 +1631,14 @@ static int vk_wait_fence(void *ctx, uint64_t fence) {
 
 static int vk_texture_upload(void *ctx, void *tex, const VmiaGpuTexUploadDesc *d, const void *px) {
     VkGpuCtx *c = (VkGpuCtx *)ctx;
-    return kernel_gpu_soft_backend.texture_upload(c ? c->soft_ctx : NULL, tex, d, px);
+    VkGpuTexture *t = (VkGpuTexture *)tex;
+    return kernel_gpu_soft_backend.texture_upload(c ? c->soft_ctx : NULL, t ? t->soft_tex : NULL, d, px);
 }
 
 static int vk_texture_read(void *ctx, void *tex, const VmiaGpuTexUploadDesc *d, void *out) {
     VkGpuCtx *c = (VkGpuCtx *)ctx;
-    return kernel_gpu_soft_backend.texture_read(c ? c->soft_ctx : NULL, tex, d, out);
+    VkGpuTexture *t = (VkGpuTexture *)tex;
+    return kernel_gpu_soft_backend.texture_read(c ? c->soft_ctx : NULL, t ? t->soft_tex : NULL, d, out);
 }
 
 const KernelGpuBackend kernel_gpu_vulkan_backend = {
