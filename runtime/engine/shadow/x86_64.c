@@ -1744,8 +1744,10 @@ static X86Block *translate_locked(X86ShadowSpace *engine, X86ThreadState *state,
     req.cell_top = space->cells + share_shift(engine, bank_idx);
     req.max_code_bytes = space->code_end - space->code;
     unsigned char source[X86_CHECK_MAX_GUEST_BYTES];
+    // The bytes it is translated from, a copy for a checked page: those of the request, the copy
+    // across into the next region included, whose block checks them all.
     if (checked) {
-        req.max_bytes = avail < sizeof(source) ? avail : sizeof(source);
+        if (req.max_bytes > sizeof(source)) req.max_bytes = sizeof(source);
         memcpy(source, req.bytes, req.max_bytes);
         req.bytes = source;
     }

@@ -571,7 +571,7 @@ expect_same shadow-interp-int-gates "$out/int_gates.want"
 # Length before validity, and the page fault of an instruction cut short (insn_fetch.c): the shadow
 # engine's fetch (engine/shadow/x86_64_system.c, fetch_instruction; x86_64.c across mappings), the IR's
 # (arch/x86_64/lift.c, x86_cpu_fetch_fault); runtime/refactor/37-ir.md, section 3.2.
-expect shadow-insn-fetch 0 $run --root / "$out/insn_fetch"
+expect shadow-insn-fetch 0 timeout 120 $run --root / "$out/insn_fetch"
 expect_same shadow-insn-fetch "$out/insn_fetch.want"
 expect shadow-interp-insn-fetch 0 timeout 120 $run --debug interp --cpu x86-64-v2 --root / "$out/insn_fetch"
 expect_same shadow-interp-insn-fetch "$out/insn_fetch.want"

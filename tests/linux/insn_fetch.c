@@ -8,8 +8,9 @@
 // First, encodings an Intel CPU refuses, after 8 to 15 CS prefixes, so that the line where #UD
 // becomes #GP says how long the CPU takes each to be (runtime/arch/x86_64/decode.c says what it
 // found). Then instructions at the end of a page, the next one not mapped, PROT_NONE, readable or
-// executable (another mapping), and jumps into such pages. The native run is what every engine must
-// print (tests/linux/run.sh, tests/wasm/run.sh; runtime/refactor/37-ir.md, section 3.2).
+// executable (another mapping), the last also from a page of code and data written often, and
+// jumps into such pages. The native run is what every engine must print (tests/linux/run.sh,
+// tests/wasm/run.sh; runtime/refactor/37-ir.md, section 3.2).
 //
 // The lengths of encodings a CPU refuses are its vendor's: those here were measured on Intel's, which
 // the decoder follows, so where CPUID leaf 0 names another vendor (natively and in the guest, which
@@ -163,6 +164,7 @@ int main(void) {
         "48 c5 f8 77",          // REX before VEX: the REX, then VEX's length
         "48 c4 e2 79 00 c0",
         "48 8f e8 78 00 c0 00", // REX before what would be XOP: pop r/m
+        "66 48 9a 00 00 00 00 00 00", // REX.W over 66: ptr16:32 all the same
     };
     for (unsigned i = 0; intel && i < sizeof refused / sizeof *refused; ++i)
         for (int prefixes = 8; prefixes <= 15; ++prefixes) {
@@ -226,6 +228,26 @@ int main(void) {
         mprotect(pages + page_size, (size_t)page_size, PROT_READ | PROT_WRITE | PROT_EXEC);
         snprintf(name, sizeof name, "across, made rwx: %s | %s", across[i].first, across[i].rest);
         show(name, at, call(at));
+    }
+
+    // The same from a page of code that is written too, as a JIT's code and data share one (read,
+    // write and execute), into a next one that may only be read and executed: before and after the
+    // page has been written and run often (where an engine stops watching the page for writes and
+    // checks its code instead, as the shadow engine does after 10).
+    for (int rounds = 0; rounds <= 16; rounds += 16) {
+        unsigned char *next = pages + page_size;
+        mprotect(pages, 2 * (size_t)page_size, PROT_READ | PROT_WRITE);
+        memset(pages, 0xc3, 2 * (size_t)page_size);
+        size_t n = parse("48 b8 11", pages + page_size - 3);
+        parse("22 33 44 55 66 77 88", next);
+        mprotect(next, (size_t)page_size, PROT_READ | PROT_EXEC);
+        mprotect(pages, (size_t)page_size, PROT_READ | PROT_WRITE | PROT_EXEC);
+        for (int i = 0; i < rounds; ++i) {
+            pages[256] = (unsigned char)i; // data beside the code
+            call(pages);                   // a RET
+        }
+        snprintf(name, sizeof name, "across from rwx, %d writes before, into r-x: 48 b8 11 | 22 33 44 55 66 77 88", rounds);
+        show(name, next - n, call(next - n));
     }
 
     // Jumps into a page that cannot be executed.

@@ -133,9 +133,12 @@ int x86_is_legacy_prefix(uint8_t b) {
 
 // Whether the bytes at `buf` start an XOP prefix rather than POP r/m (8F /0): XOP's map field,
 // where POP has the low bits of its ModRM, is 8, 9 or 10. With another map an AMD CPU raises #UD;
-// the length is then POP's, as an Intel CPU, which has no XOP, decodes all of them.
+// the length is then POP's, as an Intel CPU, which has no XOP, decodes all of them. The byte after
+// 8F decides, whatever follows it: bytes that end before an XOP instruction does make it cut short
+// (decode), never POP, so that the bytes up to the end of a page or a 15-byte window decode as the
+// whole block's do (the shadow engine decodes an instruction both ways: X86_SYSTEM_FETCH).
 static int is_xop(const unsigned char *buf, size_t max_len) {
-    return max_len > 3 && buf[0] == 0x8fu && (buf[1] & 0x1fu) >= 8 && (buf[1] & 0x1fu) <= 10;
+    return max_len > 1 && buf[0] == 0x8fu && (buf[1] & 0x1fu) >= 8 && (buf[1] & 0x1fu) <= 10;
 }
 
 // Takes the register fields of a three-byte VEX, XOP or EVEX prefix: `rxb` is the byte with the
@@ -292,6 +295,7 @@ static int decode(const unsigned char *buf, size_t max_len, X86Decoded *d, int c
         else flags = F_MODRM | F_IMM8, invalid = 1; // map 7
     } else if (!d->has_rex && is_xop(buf + pos, max_len - pos)) {
         // XOP (AMD): map 8 takes an imm8, map 9 none, map 10 an imm32 (BEXTR, LWPINS, LWPVAL).
+        if (pos + 3 >= max_len) return CUT;
         d->has_vex = 3;
         decode_vex_fields(d, buf[pos + 1], buf[pos + 2]);
         d->map = buf[pos + 1] & 0x1fu;
@@ -386,7 +390,10 @@ static int decode(const unsigned char *buf, size_t max_len, X86Decoded *d, int c
 
     // 4. Immediate
     d->imm_pos = pos;
-    if ((flags & (F_IMM32 | F_IMM16)) == (F_IMM32 | F_IMM16)) d->imm_size = d->has_66 ? 4 : 6; // ptr16:16, ptr16:32
+    // ptr16:16 with 66, ptr16:32 without, or with REX.W, which overrides 66 here as it does elsewhere
+    // (66 48 9A is 9 bytes on an Intel CPU).
+    if ((flags & (F_IMM32 | F_IMM16)) == (F_IMM32 | F_IMM16))
+        d->imm_size = d->has_66 && !(d->has_rex && (d->rex & 8u)) ? 4 : 6;
     else if (flags & F_IMM8) d->imm_size = 1;
     else if (flags & F_IMM16) d->imm_size = 2;
     else if (flags & F_IMM32)

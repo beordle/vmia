@@ -106,6 +106,7 @@ static const struct {
     {-1, {0xd5, 0x10, 0x8b, 0x00}},                                    // APX: mov eax, [r16]
     {-1, {0xd4, 0x0a}},                                                // aam: #UD in 64-bit mode
     {-1, {0x0f, 0xa7, 0xc0}},                                          // xstore-rng (VIA)
+    {9, {0x66, 0x48, 0x9a, 0, 0, 0, 0, 0, 0}},                         // call ptr16:32: REX.W over 66
 };
 
 static uint64_t rng;
@@ -286,6 +287,49 @@ int main(void) {
         if (refused_lengths[i].len > 1)
             CHECK_EQ(x86_decode(refused_lengths[i].bytes, refused_lengths[i].len - 1u, &d), X86_DECODE_CUT);
     }
+    // A decode does not depend on the bytes after the instruction (decode.h): with fewer bytes than
+    // it has it is cut short (too long from 15 on), with any more the same. The shadow engine decodes
+    // a first instruction from its block's bytes and again from 15 (X86_SYSTEM_FETCH), and two
+    // answers translated it again for ever: 8F with an XOP map then fewer than 3 bytes was POP's
+    // ModRM and #UD, with them XOP and too long. Prefixes before mutated seeds (and before XOP with
+    // each map), and random bytes after them, in 64-bit and 32-bit code.
+    rng = 0x2545f4914f6cdd1dull;
+    size_t windows_bad = 0;
+    for (size_t i = 0; i < 200000; ++i) {
+        unsigned char b[SLOT];
+        for (size_t k = 0; k < SLOT; ++k) b[k] = (unsigned char)next();
+        size_t prefix_count = below(15);
+        for (size_t k = 0; k < prefix_count; ++k) b[k] = below(2) ? 0x2eu : prefixes[below(sizeof prefixes)];
+        if (below(8)) {
+            unsigned char insn[MAX_INSN];
+            memset(insn, 0x90, sizeof insn);
+            size_t len = mutate(insn);
+            memcpy(b + prefix_count, insn, len < SLOT - prefix_count ? len : SLOT - prefix_count);
+        } else {
+            b[prefix_count] = 0x8fu; // XOP, or POP r/m
+            if (prefix_count + 1 < SLOT) b[prefix_count + 1] = (unsigned char)((next() & 0xe0u) | (8u + below(3)));
+        }
+        for (int compat = 0; compat < 2; ++compat) {
+            int (*decode)(const unsigned char *, size_t, X86Decoded *) = compat ? x86_decode_compat : x86_decode;
+            X86Decoded whole, part;
+            int status = decode(b, SLOT, &whole);
+            int settled = 0;
+            for (size_t n = 1; n <= SLOT; ++n) {
+                int got = decode(b, n, &part);
+                int same = got == status && (status || part.len == whole.len);
+                // Cut short until it is the whole one's, then the whole one's.
+                int ok = settled ? same : same || (got == X86_DECODE_CUT && n < MAX_INSN);
+                settled |= same;
+                if (!ok && ++windows_bad <= MAX_REPORTS) {
+                    fprintf(stderr, "%s: %d with %zu bytes, %d with %d:", compat ? "compat" : "64-bit", got, n, status, SLOT);
+                    for (int k = 0; k < MAX_INSN + 2; ++k) fprintf(stderr, " %02x", b[k]);
+                    fprintf(stderr, "\n");
+                }
+                if (!ok) break;
+            }
+        }
+    }
+    CHECK_EQ(windows_bad, 0);
     if (system("objdump --version >/dev/null 2>&1") != 0) {
         printf("decoder fuzzing skipped: no objdump\n");
         return 0;

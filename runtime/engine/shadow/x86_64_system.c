@@ -1282,9 +1282,11 @@ static int locked(const Insn *insn) { return memchr(insn->raw, 0xf0, insn->d.pre
 // X86_SYSTEM_FETCH: the instruction at `rip` as the CPU fetches it, from up to 15 bytes of
 // executable guest memory, across mappings. Longer than 15 bytes: #GP(0), before the CPU looks at
 // what the bytes are. Cut short: a page fault at the first byte that cannot be executed, as Linux
-// reports it (x86_cpu_fetch_fault says the same for the IR's). Else the memory after it became
-// executable since the translation: translated again, alone, from what is there now
-// (X86ThreadState.single_rip, the engine's translate_locked).
+// reports it (x86_cpu_fetch_fault says the same for the IR's). Invalid: #UD, as the translator's
+// ud2 would be. Else the memory after it became executable, or changed, since the translation:
+// translated again, alone, from what is there now (X86ThreadState.single_rip, the engine's
+// translate_locked), which decodes it as here (decode.h: a decode does not depend on the bytes
+// after the instruction), so that it does not come back here.
 static void fetch_instruction(Insn *insn, uint64_t rip) {
     X86ThreadState *state = insn->state;
     const GuestMemory *memory = x86_shadow_host(state)->memory;
@@ -1304,6 +1306,8 @@ static void fetch_instruction(Insn *insn, uint64_t rip) {
                                                   .code = access < 0 ? LINUX_SEGV_MAPERR : LINUX_SEGV_ACCERR,
                                                   .address = rip + n, .has_trap = 1, .trapno = 14,
                                                   .error = 0x14u | (access > 0 ? 1u : 0u)});
+    } else if (status) {
+        invalid_opcode(insn); // what is there now is no instruction (or none the translator takes)
     } else {
         state->saved_rip = rip;
         state->single_rip = compat ? x86_compat_id(rip) : rip;

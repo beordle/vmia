@@ -67,6 +67,10 @@ int x86_is_legacy_prefix(uint8_t b);
 //   X86_DECODE_CUT: the `max_len` bytes, fewer than 15, end before the instruction does. Where
 //     they end at memory the guest cannot execute, that is the CPU's page fault there, also where
 //     the bytes it has are no instruction.
+// The result never depends on bytes past the instruction's end: fewer bytes than that give CUT
+// (TOO_LONG from 15 on), and any more give the same result and length. The shadow engine relies on
+// it, decoding an instruction once from its block's bytes and again from 15 (X86_SYSTEM_FETCH):
+// two different answers would translate it again for ever. test_decode_fuzz checks it.
 enum { X86_DECODE_TOO_LONG = -2, X86_DECODE_CUT = -3 };
 
 // Decodes the instruction at `buf`, of which `max_len` bytes are readable. Returns 0,
