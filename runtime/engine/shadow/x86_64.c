@@ -2584,10 +2584,7 @@ enum {
 
 // Whether guest memory at `address` is mapped at all.
 static int guest_mapped(X86ShadowSpace *engine, uint64_t address) {
-    const GuestMemory *memory = engine->host.memory;
-    for (size_t i = 0; i < memory->region_count; ++i)
-        if (address - guest_region_at(memory, i)->start.value < guest_region_at(memory, i)->size) return 1;
-    return 0;
+    return guest_region_holding(engine->host.memory, address) != NULL;
 }
 
 // Hands a synchronous signal of the guest instruction at state->saved_rip, whose registers the
@@ -3481,14 +3478,9 @@ static void trace_fault(X86ShadowSpace *engine, const X86ThreadState *state, uin
     uint64_t page = signal->address & ~(uint64_t)(X86_PAGE_SIZE - 1);
     x86_shadow_lock(engine);
     int watch = shadow_watch_page_state(&engine->watch, page), watched = watch == 1, released = watch == 2;
-    const GuestMemory *memory = engine->host.memory;
-    unsigned permissions = 0;
-    int mapped = 0;
-    for (size_t i = 0; i < memory->region_count && !mapped; ++i)
-        if (signal->address - guest_region_at(memory, i)->start.value < guest_region_at(memory, i)->size) {
-            mapped = 1;
-            permissions = guest_region_at(memory, i)->permissions;
-        }
+    const GuestRegion *holding = guest_region_holding(engine->host.memory, signal->address);
+    unsigned permissions = holding ? holding->permissions : 0;
+    int mapped = holding != NULL;
     x86_shadow_unlock(engine);
     fprintf(stderr,
             "vmia-x86-shadow: fault: signal %d code %d address %#llx at host PC %#llx, guest RIP %#llx%s; "
@@ -3847,9 +3839,10 @@ enum { HOLDS_CODE = 1, HOLDS_FIXED_CODE = 2 };
 static unsigned holds_code(X86ShadowSpace *engine, uint64_t start, size_t size) {
     const GuestMemory *memory = engine->host.memory;
     unsigned holds = 0;
-    for (size_t i = 0; i < memory->region_count; ++i) {
-        const GuestRegion *r = guest_region_at(memory, i);
-        if ((r->permissions & GUEST_EXEC) && r->start.value < start + size && start < r->start.value + r->size) {
+    int ordered;
+    // The regions of the range alone, found in the ordered list: every change of memory asks.
+    GUEST_REGIONS_OVERLAPPING(memory, r, start, start + size, ordered) {
+        if (r->permissions & GUEST_EXEC) {
             holds |= HOLDS_CODE;
             if (!(r->permissions & (GUEST_WRITE | GUEST_SHARED))) return HOLDS_CODE | HOLDS_FIXED_CODE;
         }

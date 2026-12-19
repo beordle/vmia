@@ -862,10 +862,11 @@ static int page_is_immutable(AArch64ShadowSpace *engine, const GuestMemory *memo
     // Shared code can change through another mapping, which the engine watches for only with
     // protect_shared.
     unsigned shared = engine->host->protect_shared ? GUEST_SHARED : 0;
-    for (size_t i = 0; i < memory->region_count; ++i) {
-        GuestRegion r = *guest_region_at(memory, i);
+    int ordered;
+    GUEST_REGIONS_OVERLAPPING(memory, p, guest_page, guest_page + 1, ordered) {
+        GuestRegion r = *p;
         uint64_t off = guest_page - r.start.value;
-        if (off < r.size && FN_CODE_SIZE <= r.size - off) {
+        if (FN_CODE_SIZE <= r.size - off) {
             // A code digest alone does not grant a data read. Reject
             // execute-only mappings, shared aliases and retained files.
             *literal_data = !r.file && (r.permissions & (GUEST_READ | GUEST_SHARED | GUEST_SYSV_SHARED)) == GUEST_READ;

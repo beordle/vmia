@@ -118,6 +118,21 @@ static inline const GuestRegion *guest_region_at(const GuestMemory *memory, size
 // Start with NULL. Do not keep a cursor across an edit.
 const GuestRegion *guest_region_next(const GuestMemory *memory, const GuestRegion *current);
 
+// Where a walk of the regions that overlap [start, end) begins, as Linux finds a change's VMAs in its
+// tree rather than in a walk of them all: in a list MM has verified (in address order), the first
+// region that ends above `start`, found by a search, and *ordered is 1: the walk goes on with
+// guest_region_next and ends at the first region that starts at `end` or above. In a list in no
+// known order (a loader's, small or unverified: region_index.h), the first region of all, and
+// *ordered is 0: the walk looks at every region. GUEST_REGIONS_OVERLAPPING is that walk.
+const GuestRegion *guest_region_from(const GuestMemory *memory, uint64_t start, int *ordered);
+#define GUEST_REGIONS_OVERLAPPING(memory, p, from, to, ordered)                                                  \
+    for (const GuestRegion *p = guest_region_from((memory), (from), &(ordered));                                   \
+         p && (!(ordered) || p->start.value < (to)); p = guest_region_next((memory), p))                           \
+        if (p->start.value < (to) && (from) < p->start.value + p->size)
+
+// The region that holds `address`, or NULL; the stack (GuestMemory.stack) is not one.
+const GuestRegion *guest_region_holding(const GuestMemory *memory, uint64_t address);
+
 // VMA counts, not process holds. An inherited writable view must
 // satisfy both conditions on the same mapping.
 typedef struct {

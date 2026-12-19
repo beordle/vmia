@@ -83,10 +83,7 @@ void shadow_watch_init(ShadowWatch *w, const ShadowWatchOps *ops, void *engine, 
 
 // The region of guest memory that holds `address`, or NULL.
 static const GuestRegion *region_at(const ShadowWatch *w, uint64_t address) {
-    const GuestMemory *memory = w->memory;
-    for (size_t i = 0; i < memory->region_count; ++i)
-        if (address - guest_region_at(memory, i)->start.value < guest_region_at(memory, i)->size) return guest_region_at(memory, i);
-    return NULL;
+    return guest_region_holding(w->memory, address);
 }
 
 // The record of `page`, protected (or left released in a host write scope). NULL without memory, or
@@ -529,11 +526,10 @@ void shadow_watch_changed(ShadowWatch *w, uint64_t start, uint64_t size, int res
         // where it maps something new, whose object it does not say, all objects do.
         const GuestMemory *memory = w->memory;
         uint64_t covered = 0;
-        int all = 0;
-        for (size_t i = 0; i < memory->region_count && !all; ++i) {
-            const GuestRegion *r = guest_region_at(memory, i);
+        int all = 0, ordered;
+        GUEST_REGIONS_OVERLAPPING(memory, r, start, end, ordered) {
+            if (all) break;
             uint64_t r_end = r->start.value + r->size;
-            if (r->start.value >= end || r_end <= start) continue;
             uint64_t lo = r->start.value > start ? r->start.value : start, hi = r_end < end ? r_end : end;
             covered += hi - lo;
             if (r->permissions & GUEST_SHARED) {
