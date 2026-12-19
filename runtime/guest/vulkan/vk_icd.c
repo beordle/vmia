@@ -542,7 +542,7 @@ static void vkGetPhysicalDeviceProperties_impl(VmiaPhysDev *pd, void *props_out)
     lim_u32 = 2048;
     vk_memcpy(p + 432, &lim_u32, 4); // maxVertexInputAttributeOffset
     vk_memcpy(p + 436, &lim_u32, 4); // maxVertexInputBindingStride
-    lim_u32 = 64;
+    lim_u32 = 128;
     vk_memcpy(p + 440, &lim_u32, 4); // maxVertexOutputComponents
     lim_u32 = 4;
     vk_memcpy(p + 476, &lim_u32, 4); // maxGeometryShaderInvocations
@@ -553,7 +553,7 @@ static void vkGetPhysicalDeviceProperties_impl(VmiaPhysDev *pd, void *props_out)
     vk_memcpy(p + 488, &lim_u32, 4); // maxGeometryOutputVertices
     lim_u32 = 1024;
     vk_memcpy(p + 492, &lim_u32, 4); // maxGeometryTotalOutputComponents
-    lim_u32 = 64;
+    lim_u32 = 128;
     vk_memcpy(p + 496, &lim_u32, 4); // maxFragmentInputComponents
     lim_u32 = 8;
     vk_memcpy(p + 500, &lim_u32, 4); // maxFragmentOutputAttachments
@@ -2766,12 +2766,13 @@ static VkResult vkCreateSampler_impl(VmiaDevice *d, const void *ci_raw, const vo
     VmiaSampler *s = vk_alloc(sizeof(VmiaSampler));
     if (!s) return VK_ERROR_OUT_OF_HOST_MEMORY;
     s->id = d->inst->transport.next_id++;
-    uint32_t mag = 1, min = 1, au = 0, av = 0, aw = 0, cmp_en = 0, cmp_op = 3;
+    uint32_t mag = 1, min = 1, mip = 1, au = 0, av = 0, aw = 0, cmp_en = 0, cmp_op = 3;
     if (ci_raw) {
         const unsigned char *ci = ci_raw;
         size_t off_mag = sizeof(void *) == 4 ? 12 : 20;
         vk_memcpy(&mag, ci + off_mag + 0, 4);
         vk_memcpy(&min, ci + off_mag + 4, 4);
+        vk_memcpy(&mip, ci + off_mag + 8, 4);
         vk_memcpy(&au, ci + off_mag + 12, 4);
         vk_memcpy(&av, ci + off_mag + 16, 4);
         vk_memcpy(&aw, ci + off_mag + 20, 4);
@@ -2783,7 +2784,7 @@ static VkResult vkCreateSampler_impl(VmiaDevice *d, const void *ci_raw, const vo
         uint32_t min_lod_u = min_lod <= 0.0f ? 0u : (min_lod >= 32.0f ? 32u : (uint32_t)(min_lod + 0.5f));
         uint32_t max_lod_u = max_lod <= 0.0f ? 0u : (max_lod >= 32.0f ? 32u : (uint32_t)(max_lod + 0.5f));
         mag = (mag & 0xFu) | (cmp_en ? (1u << 8) : 0u) | ((cmp_op & 0xFu) << 12);
-        min = (min & 0xFu) | ((min_lod_u & 0xFFu) << 8) | ((max_lod_u & 0xFFu) << 16) | (1u << 24);
+        min = (min & 0xFu) | ((mip & 0xFu) << 4) | ((min_lod_u & 0xFFu) << 8) | ((max_lod_u & 0xFFu) << 16) | (1u << 24) | (1u << 25);
         au = (au & 0xFFu) | ((aw & 0xFFu) << 8);
     }
     unsigned char *p = transport_begin(&d->inst->transport, VK_OP_CREATE_SAMPLER, 20);
@@ -2996,6 +2997,19 @@ static VkResult vkCreateGraphicsPipelines_impl(VmiaDevice *d, VkHandle64 cache, 
                 if (db_en) {
                     vk_memcpy(&desc.depth_bias_const, rs_st + off_cm + 12, 4);
                     vk_memcpy(&desc.depth_bias_slope, rs_st + off_cm + 20, 4);
+                }
+                const unsigned char *rs_pnext = NULL;
+                vk_memcpy(&rs_pnext, rs_st + (sizeof(void *) == 4 ? 4 : 8), sizeof(rs_pnext));
+                while (rs_pnext) {
+                    uint32_t stype = 0;
+                    vk_memcpy(&stype, rs_pnext, 4);
+                    if (stype == 1000254001u) { // VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT
+                        uint32_t pv_mode = 0;
+                        vk_memcpy(&pv_mode, rs_pnext + (sizeof(void *) == 4 ? 8 : 16), 4);
+                        if (pv_mode == 1u) desc.flags |= 65536u; // bit16 = VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT
+                        break;
+                    }
+                    vk_memcpy(&rs_pnext, rs_pnext + (sizeof(void *) == 4 ? 4 : 8), sizeof(rs_pnext));
                 }
             }
             // Parse pMultisampleState (32-bit offset 40, 64-bit offset 72)
