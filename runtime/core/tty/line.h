@@ -58,6 +58,9 @@ enum {
 // taken. Counters run free; an index is a counter modulo the buffer's size.
 typedef struct {
     KernelTermios termios;
+    // The input and output speeds in bits a second, Linux's c_ispeed and c_ospeed: what the baud
+    // codes say, or a speed of its own where a code is BOTHER (TCSETS2).
+    uint32_t ispeed, ospeed;
     KernelWinsize size;
     // Input: [read_tail, canon_head) is whole lines in canonical mode, [canon_head, read_head) the
     // line being edited; in noncanonical mode all of [read_tail, read_head) is there to read.
@@ -112,11 +115,14 @@ int kernel_tty_write_room(const KernelTtyLine *line);
 size_t kernel_tty_take_output(KernelTtyLine *line, uint8_t *out, size_t count);
 uint32_t kernel_tty_output_pending(const KernelTtyLine *line);
 
-// TCSETS: the new modes, with what changing ICANON does to the input.
+// TCSETS2: the new modes, with what changing ICANON does to the input, and the speeds as Linux's
+// set_termios keeps them (tty_termios_baud_rate, tty_termios_input_baud_rate): the output's is its
+// code's (CBAUD), or `termios`'s own where the code is BOTHER; the input's its code's (CIBAUD), the
+// output's where that code is B0, or its own where BOTHER.
+void kernel_tty_set_termios2(KernelTtyLine *line, const KernelTermios2 *termios);
+// TCSETS: the same with the speeds the line has, which a BOTHER code keeps.
 void kernel_tty_set_termios(KernelTtyLine *line, const KernelTermios *termios);
-// TCGETS2: the modes with the speeds their baud codes say (CBAUD; CIBAUD, else the output's, for
-// the input), as Linux's tty_termios_baud_rate. A speed of its own (BOTHER) is not kept: it reads
-// as 0, the code's.
+// TCGETS2: the modes and the speeds.
 void kernel_tty_termios2(const KernelTtyLine *line, KernelTermios2 *out);
 // TCFLSH: forgets the input, the output, or both.
 void kernel_tty_flush(KernelTtyLine *line, int input, int output);

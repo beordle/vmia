@@ -38,6 +38,7 @@ void kernel_tty_line_init(KernelTtyLine *line) {
                  KTTY_IEXTEN,
         .cc = {3, 034, 0177, 025, 4, 0, 1, 0, 021, 023, 032, 0, 022, 017, 027, 026, 0},
     };
+    line->ispeed = line->ospeed = 38400;
 }
 
 // ---- Output -------------------------------------------------------------------------------------
@@ -428,27 +429,43 @@ uint32_t kernel_tty_input_pending(const KernelTtyLine *line) {
 
 // ---- Modes --------------------------------------------------------------------------------------
 
-// What baud code `code` (CBAUD's bits of c_cflag, CBAUDEX's included) stands for.
-static uint32_t baud_rate(uint32_t code) {
+enum { CBAUD = 010017, CBAUDEX = 010000, BOTHER = 010000, IBSHIFT = 16 };
+
+static void set_modes(KernelTtyLine *line, const KernelTermios *termios);
+
+// What baud code `code` (CBAUD's bits of c_cflag, CBAUDEX's included) stands for, or `own` for
+// BOTHER, a speed of its own.
+static uint32_t baud_rate(uint32_t code, uint32_t own) {
     static const uint32_t rates[] = {
         0,      50,     75,     110,    134,    150,    200,     300,     600,     1200,    1800,
         2400,   4800,   9600,   19200,  38400,  0 /* BOTHER */,   57600,   115200,  230400,  460800,
         500000, 576000, 921600, 1000000, 1152000, 1500000, 2000000, 2500000, 3000000, 3500000, 4000000,
     };
-    enum { CBAUDEX = 010000 };
-    uint32_t index = (code & 017) + (code & CBAUDEX ? 16 : 0);
-    return rates[index];
+    if (code == BOTHER) return own;
+    return rates[(code & 017) + (code & CBAUDEX ? 16 : 0)];
 }
 
-void kernel_tty_termios2(const KernelTtyLine *line, KernelTermios2 *out) {
-    enum { CBAUD = 010017, IBSHIFT = 16 };
-    uint32_t cflag = line->termios.cflag, input = (cflag >> IBSHIFT) & CBAUD;
-    out->termios = line->termios;
-    out->ospeed = baud_rate(cflag & CBAUD);
-    out->ispeed = input ? baud_rate(input) : out->ospeed;
+void kernel_tty_set_termios2(KernelTtyLine *line, const KernelTermios2 *termios) {
+    uint32_t cflag = termios->termios.cflag, input = (cflag >> IBSHIFT) & CBAUD;
+    uint32_t ospeed = baud_rate(cflag & CBAUD, termios->ospeed);
+    line->ispeed = input ? baud_rate(input, termios->ispeed) : ospeed;
+    line->ospeed = ospeed;
+    set_modes(line, &termios->termios);
 }
 
 void kernel_tty_set_termios(KernelTtyLine *line, const KernelTermios *termios) {
+    KernelTermios2 with_speeds = {*termios, line->ispeed, line->ospeed};
+    kernel_tty_set_termios2(line, &with_speeds);
+}
+
+void kernel_tty_termios2(const KernelTtyLine *line, KernelTermios2 *out) {
+    out->termios = line->termios;
+    out->ispeed = line->ispeed;
+    out->ospeed = line->ospeed;
+}
+
+// The modes, with what changing ICANON does to the input.
+static void set_modes(KernelTtyLine *line, const KernelTermios *termios) {
     uint32_t changed = line->termios.lflag ^ termios->lflag;
     line->termios = *termios;
     if (changed & KTTY_ICANON) {

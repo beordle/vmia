@@ -53,8 +53,12 @@ master 那边边读边收，写一次返回 200000（`pty.c` 的 `bulk-output`�
 （接受，不排他）、`TIOCGETD`/`TIOCSETD`（只有 `N_TTY`）、master 上的 `TIOCGPTN`、`TIOCSPTLCK`、
 `TIOCGPTLCK`、`TIOCGPTPEER`（`core/fd/sys_file.c` 调 `kernel_pty_open_peer`，会话首进程不带
 `O_NOCTTY` 时取得它作控制终端）。`TCGETS2`、`TCSETS2`/`TCSETSW2`/`TCSETSF2` 是 `struct termios2`
-（`KernelTermios2`）：设置只取前面的 `struct termios`，读出的速度按波特率代码算（`kernel_tty_termios2`，
-`CIBAUD` 为 0 时输入速度同输出），`BOTHER` 自定的速度不保存，读出 0。其余是 `ENOTTY`。
+（`KernelTermios2`）：线路像 Linux 的 `ktermios` 一样存着输入、输出速度（`KernelTtyLine.ispeed`、`ospeed`），
+设置时按 Linux 的 `set_termios` 算（`kernel_tty_set_termios2`）：输出取 `CBAUD` 代码的速度，代码是 `BOTHER`
+时取 `TCSETS2` 给的；输入取 `CIBAUD` 的，为 `B0` 时同输出，为 `BOTHER` 时取给的。旧的 `TCSETS` 用线路已有的
+速度走同一条路，所以保留 `BOTHER` 代码时速度不变（`tests/linux/pty.c` 的 `speeds-*`，本机与 worker 一致；
+`tests/core/test_tty.c` 的 `test_speeds`）。速度随线路进快照（伪终端记录的版本 1；版本 0 的记录按代码算出速度）。
+其余是 `ENOTTY`。
 
 信号驱动 I/O（`F_SETOWN`、`F_SETSIG`、`O_ASYNC`，`core/fd/fasync.h`）记在共享的端点里（`KernelPtyEnd.async`）：对端写来可读的东西（replica 的输出、键入成行的输入、回显）时发 `POLL_IN`，读走后有了空间时发 `POLL_OUT`；关闭和挂断不发，和 Linux 的 `pty_close`、`tty_vhangup` 一样（smoke 的 `async-terminal`）。
 
