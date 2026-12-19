@@ -626,6 +626,16 @@ int kernel_generated_owns(const KernelFsOps *fs_ops, const void *fs, const Guest
     return 0;
 }
 
+int kernel_blob_claim(GuestFdResource *file, const KernelFsOps *fs_ops, const void *fs, int64_t *fs_magic) {
+    if (file->ops != &blob_ops) return 0;
+    Blob *blob = file->metadata;
+    if (blob->fs_ops) return 0;
+    blob->fs_ops = fs_ops;
+    blob->fs = fs;
+    if (fs_magic) *fs_magic = blob->fs_magic;
+    return 1;
+}
+
 int kernel_generated_adopt(const KernelFsOps *fs_ops, const void *fs, struct Instance *instance, KernelObjectId id,
                            uint64_t identity, int64_t fs_magic, GuestFdResource *out) {
     if (identity & GENERATED_DIRECTORY)

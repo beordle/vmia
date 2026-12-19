@@ -74,6 +74,10 @@ int kernel_blob_open(const KernelFsOps *fs_ops, const void *fs, char *data, size
 // `id` whose identity is `identity` (KernelFileOps.share), for a process of `instance` that holds
 // it; `fs` is then what its directories answer kernel_generated_node_of for.
 int kernel_generated_owns(const KernelFsOps *fs_ops, const void *fs, const GuestFdResource *file);
+// A blob opened for no file system (kernel_blob_open's fs_ops NULL) that a mount at `fs` of `fs_ops`
+// serves (core/fs/filemount.h) becomes that mount's, so that it travels as its other files do. 1
+// when `file` is such a blob, now the mount's; 0 for any other file. *fs_magic: its file system's.
+int kernel_blob_claim(GuestFdResource *file, const KernelFsOps *fs_ops, const void *fs, int64_t *fs_magic);
 int kernel_generated_adopt(const KernelFsOps *fs_ops, const void *fs, struct Instance *instance, KernelObjectId id,
                            uint64_t identity, int64_t fs_magic, GuestFdResource *out);
 // Its snapshot kind (core/snapshot/snapshot.h): the text as it was opened, read as far as it was.

@@ -124,6 +124,10 @@ fi
 # image, calling into its next page: the hybrid engine runs no page natively there
 # (refactor/44-hybrid-native.md). Self-checking; the native kernel is its oracle.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/hybrid_high.c" -o "$out/hybrid_high"
+# SCM_RIGHTS of the files the instance generates (/etc/hosts and the other identity files, /proc's,
+# /sys's) as of a regular file: one open file description, its offset shared. Wine's server passes
+# a program's files so. Self-checking; the native kernel is its oracle.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/scm_files.c" -o "$out/scm_files"
 # open(O_CREAT) at RLIMIT_NOFILE: EMFILE, and no file made. Self-checking; the native kernel is its
 # oracle.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/emfile_create.c" -o "$out/emfile_create"
@@ -1105,6 +1109,15 @@ if selected shadow-hybrid_high-hybrid; then
         printf 'shadow-hybrid_high-hybrid: native path skipped (this host CPU runs no guest code natively)\n'
     fi
 fi
+# Generated files in flight: natively first (the oracle), then with the host as the root and
+# with the processes of a guest window in one host process. The worker refused
+# /etc/hosts with EOPNOTSUPP, and Wine's server then killed the process that opened it.
+expect scm_files-native 0 "$out/scm_files"
+expect_line scm_files-native stdout "scm_files ok"
+expect shadow-scm_files 0 $run --root / "$out/scm_files"
+expect_line shadow-scm_files stdout "scm_files ok"
+expect shadow-scm_files-window 0 $run --debug window=chunked --root / "$out/scm_files"
+expect_line shadow-scm_files-window stdout "scm_files ok"
 # open(O_CREAT) with the descriptor table full: the worker made the file and then failed with EMFILE,
 # and each anonymous mapping Wine's server failed to make so left an empty file behind.
 expect emfile_create-native 0 "$out/emfile_create"
