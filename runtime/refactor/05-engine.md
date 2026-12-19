@@ -644,7 +644,7 @@ typedef struct ShadowUnit {
 | 按 guest 范围失效 | x86：扫全部块；aarch64：逐页或扫表 | 上文的按页单元索引 |
 | 统计 | 各自的结构 | 公共前缀（单元数、回填、失效、写故障、银行字节），各自再加字段 |
 
-> 进度：写监视一行已做，是 `engine/shadow/watch.{h,c}`（不叫 `shadow_watch.c`）：页记录的散列表、宿主作用域计数、页大小作参数，共享代码改为按对象页登记（`GuestRegion.object`），没有对象的内存保留原来"武装全部、写一处丢全部"的做法。两边的 `WatchPage`/`Watch`、`arm_shared_locked`/`drop_shared_locked` 都删了。另外加了写的重放：宿主给出第二个可写视图（`write_guest`）时，故障的存储指令由 `arch/*/store_decode.c` 解码后经该视图写入，页保持只读，只丢被写字节的翻译；见 perf-shadow.md"JIT 和自修改代码"。x86 引擎按页索引会变的块（`CodePage`），一次写不再扫全部块。 aarch64 另有"信任页"：guest 用 `IC IVAU` 说明改了哪些代码（翻译器在线程状态里攒范围，DSB/ISB 时交给引擎），每页的状态机（写监视、确认计数、信任、审计后撤销信任）也在 `watch.c`，x86 不调用它。
+> 进度：写监视一行已做，是 `engine/shadow/watch.{h,c}`（不叫 `shadow_watch.c`）：页记录的散列表、宿主作用域计数、页大小作参数，共享代码改为按对象页登记（`GuestRegion.object`），没有对象的内存保留原来"武装全部、写一处丢全部"的做法。两边的 `WatchPage`/`Watch`、`arm_shared_locked`/`drop_shared_locked` 都删了。另外加了写的重放：宿主给出第二个可写视图（`write_guest`）时，故障的存储指令由 `arch/*/store_decode.c` 解码后经该视图写入，页保持只读，只丢被写字节的翻译；见 perf-shadow.md"JIT 和自修改代码"。x86 引擎按页索引会变的块（`CodePage`），一次写不再扫全部块。 aarch64 另有"信任页"：guest 用 `IC IVAU` 说明改了哪些代码（翻译器在线程状态里攒范围，DSB/ISB 时交给引擎），每页的状态机（写监视、确认计数、信任、审计后撤销信任）也在 `watch.c`，x86 不调用它。 一个对象页的可写视图只在它第一次有代码被翻译时找一遍、写保护一遍（`ShadowSharedPage.armed`），同一页的其余块不再遍历全部区域：ART 的 JIT 代码页上每个块原先都要走一遍几千个区域。凡是可能让"可写视图都已被监视"不再成立的事都会连同记录一起拿走：对象的映射变化或新映射（`shadow_watch_changed`）、视图被放开（写故障、`shadow_watch_release`）、全部放开（`shadow_watch_release_all`，宿主写作用域；作用域内建的记录不算 armed）。测试：`tests/linux/jit.c` 的 `dual-page`（L 的 `shadow-jit-dual-page`），一页 64 个函数，经第一个可写视图、临时映射的第二个可写视图、改保护前后改写其中之一。
 
 **不共用的**：快表及其发布和淘汰（布局由各自的汇编决定）、单元记录里汇编可见的部分、翻译请求和结果、aarch64 的版本复用和 generation、x86 的格子。
 

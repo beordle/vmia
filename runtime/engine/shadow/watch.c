@@ -31,7 +31,15 @@ struct ShadowSharedPage {
     uint64_t offset;
     uint64_t code_page;
     ShadowSharedPage *next;
+    // The object page's writable views are watched, as the memory is now (arm_shared). What could
+    // make that untrue takes the record away with it: a change of a mapping of the object, or a new
+    // mapping (shadow_watch_changed), a view released (fault, shadow_watch_release), every page
+    // released (shadow_watch_release_all, a host write scope).
+    uint8_t armed;
 };
+
+static void drop_object_page(ShadowWatch *w, KernelObjectId object, uint64_t offset, uint64_t in_page, uint64_t size,
+                             int forget);
 
 static uint64_t page_of(const ShadowWatch *w, uint64_t address) { return address & ~(w->page_size - 1); }
 
@@ -139,6 +147,9 @@ int shadow_watch_release(ShadowWatch *w, uint64_t page) {
         return 0;
     }
     if (!p->protected_) return 0;
+    // A view of shared code no longer watched: the object page's code goes with its records, as a
+    // write that releases it does (fault).
+    if (p->alias) drop_object_page(w, p->object, p->object_offset, 0, w->page_size, 1);
     if (protect(w, p, 1)) return -1;
     p->protected_ = 0;
     return 0;
@@ -344,6 +355,8 @@ int shadow_watch_arm_shared(ShadowWatch *w, uint64_t address) {
     return result;
 }
 
+static int arm_views(ShadowWatch *w, KernelObjectId object, uint64_t offset);
+
 static int arm_shared(ShadowWatch *w, uint64_t address) {
     const GuestRegion *code = region_at(w, address);
     if (!code || !(code->permissions & GUEST_SHARED)) return 0;
@@ -355,6 +368,9 @@ static int arm_shared(ShadowWatch *w, uint64_t address) {
     ShadowSharedPage *s = *slot;
     while (s && !(s->code_page == page && s->offset == offset && kernel_object_same(s->object, code->object)))
         s = s->next;
+    // Each block of the page asks again; the walk below is done once (ShadowSharedPage.armed), not for
+    // every block: ART's JIT code is such a page, and its process has thousands of mappings.
+    if (s && s->armed) return 0;
     if (!s) {
         s = malloc(sizeof(*s));
         if (!s) return -1;
@@ -362,13 +378,24 @@ static int arm_shared(ShadowWatch *w, uint64_t address) {
         *slot = s;
         ++w->shared_count;
     }
-    // Its writable views, wherever they are mapped: none where no view of the object may be
-    // writable (core's count of its mappings, without a walk).
+    if (arm_views(w, code->object, offset)) {
+        // Not armed: the record goes, so that the next translation of the page tries again.
+        drop_object_page(w, code->object, offset, 0, w->page_size, 1);
+        return -1;
+    }
+    // In a host write scope nothing is protected (watch): armed only outside one.
+    s->armed = !w->host_writers;
+    return 0;
+}
+
+// Watches the writable views of (object, offset), wherever they are mapped: none where no view of the
+// object may be writable (core's count of its mappings, without a walk). 0, or -1 when one cannot be.
+static int arm_views(ShadowWatch *w, KernelObjectId object, uint64_t offset) {
     const GuestMemory *memory = w->memory;
-    if (!guest_object_refs(memory, code->object).writable) return 0;
+    if (!guest_object_refs(memory, object).writable) return 0;
     for (const GuestRegion *view = guest_region_next(memory, NULL); view; view = guest_region_next(memory, view)) {
         if ((view->permissions & (GUEST_SHARED | GUEST_WRITE)) != (GUEST_SHARED | GUEST_WRITE) ||
-            !kernel_object_same(view->object, code->object) || offset < view->offset ||
+            !kernel_object_same(view->object, object) || offset < view->offset ||
             offset - view->offset >= view->size)
             continue;
         uint64_t alias = view->start.value + (offset - view->offset);
@@ -376,7 +403,7 @@ static int arm_shared(ShadowWatch *w, uint64_t address) {
         ShadowWatchPage *p = watch(w, alias, 1, &added);
         if (!p) return -1;
         p->alias = 1;
-        p->object = code->object;
+        p->object = object;
         p->object_offset = offset;
         p->burst = 0;
     }

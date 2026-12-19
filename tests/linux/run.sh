@@ -1029,6 +1029,8 @@ expect "shadow-jit-burst" 0 $run --root / "$out/jit" burst
 expect_line "shadow-jit-burst" stdout 'ok burst 2000'
 expect "shadow-jit-dual" 0 $run --root / "$out/jit" dual 5000
 expect_line "shadow-jit-dual" stdout 'ok dual 5000'
+expect "shadow-jit-dual-page" 0 $run --root / "$out/jit" dual-page
+expect_line shadow-jit-dual-page stdout "ok dual-page 2000"
 # More blocks than the lookup table holds, translated while three threads call ones already run:
 # the misses look in the block buckets without the engine's lock while they double.
 expect "shadow-jit-grow" 0 $run --debug shadow-stats --root / "$out/jit" grow
