@@ -910,8 +910,11 @@ static uint32_t directory(const KernelTmpFs *fs, KernelFsNode handle) {
     return node->mount == fs->mount + 1 && node->generation == (uint32_t)(handle.handle >> 32) ? index : 0;
 }
 
+// The handle is 64 bits on every host (KernelFsNode): never through uintptr_t, which on a 32-bit
+// one (wasm32) would drop the generation, and a directory whose node was used before (a removed
+// file's) would then lead nowhere.
 static KernelFsNode handle_of_node(const KernelTmpFs *fs, uint32_t index) {
-    return (KernelFsNode){.handle = (uintptr_t)((uint64_t)node_at(fs, index)->generation << 32 | index)};
+    return (KernelFsNode){.handle = (uint64_t)node_at(fs, index)->generation << 32 | index};
 }
 
 // ---- Lookup -----------------------------------------------------------------------------------
@@ -2925,7 +2928,7 @@ int kernel_tmpfs_bind(KernelTmpFs *fs, KernelFsNode start, const char *path, uin
 int kernel_tmpfs_attach_bind(Instance *instance, uint32_t slot, uint64_t handle, void **out, KernelFsNode *root) {
     if (slot >= KERNEL_TMPFS_MOUNTS) return -LINUX_ESTALE;
     KernelTmpFs view = {.store = instance->tmpfs, .table = instance->processes, .instance = instance, .mount = slot};
-    KernelFsNode node = {.handle = (uintptr_t)handle};
+    KernelFsNode node = {.handle = handle};
     lock(&view);
     uint32_t inode = directory(&view, node);
     if (inode) {
@@ -2958,7 +2961,7 @@ void kernel_tmpfs_bind_reference(void *object, KernelFsNode root, int retain) {
 
 void kernel_tmpfs_release_bind(Instance *instance, uint32_t slot, uint64_t handle) {
     KernelTmpFs view = {.store = instance->tmpfs, .table = instance->processes, .instance = instance, .mount = slot};
-    kernel_tmpfs_bind_reference(&view, (KernelFsNode){.handle = (uintptr_t)handle}, 0);
+    kernel_tmpfs_bind_reference(&view, (KernelFsNode){.handle = handle}, 0);
 }
 
 static int tmp_type_keep_detached(void *object, KernelFsNode root) {

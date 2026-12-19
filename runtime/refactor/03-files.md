@@ -248,7 +248,7 @@ int (*host_mapping)(void *obj, HostMapSource *out);         // 阶段 4e 的 mem
 
 `KernelFsOps`、`KernelFsNode`、`KernelMount` 的定义见 [ARCHITECTURE.md](ARCHITECTURE.md)。要点：
 
-- `KernelFsNode { uintptr_t handle; uint32_t aux; }` 是某个文件系统里的一个目录位置，内容由该文件系统解释。
+- `KernelFsNode { uint64_t handle; uint32_t aux; }` 是某个文件系统里的一个目录位置，内容由该文件系统解释。句柄在每个宿主上都是 64 位（32 位的 wasm32 也是）：文件系统放进去的数（tmpfs 的"代数 << 32 | 下标"）不能先经过 `uintptr_t`（34-wasm.md 第 12 节）。
 - 每个操作的参数是"目录位置加相对路径"。这个粒度与 macOS 代理的请求一一对应，保证一次 syscall 仍然只有一次 IPC。
 - `open` 成功时返回带 `KernelFileOps` 的资源，尚未装入 FD 表。传入的 `mode` 已经应用过 umask。
 - 某个文件系统不支持的操作，函数指针留空，`core/` 统一返回 `-EROFS`（只读挂载上的修改类操作）或 `-EPERM`。

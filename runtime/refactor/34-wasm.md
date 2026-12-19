@@ -589,10 +589,12 @@ errno 这一层挡住了后面所有的错误。
 | 位置 | 问题 | 改法 |
 | --- | --- | --- |
 | `arch/window.h` | 宿主地址按 47 位算，`uintptr_t` 右移 47 位在 32 位宿主上未定义 | `GUEST_WINDOW_HOST_BITS` 在 32 位宿主上是 32，移位先转成 `uint64_t` |
-| `core/fs/fs.h` 的 `KernelFsNode.handle` | `uintptr_t`，tmpfs 把"代数 << 32 \| 下标"放进去，32 位宿主上丢掉代数 | 改成 `uint64_t`，各宿主一样 |
+| `core/fs/fs.h` 的 `KernelFsNode.handle` | `uintptr_t`，tmpfs 把"代数 << 32 \| 下标"放进去，32 位宿主上丢掉代数 | 改成 `uint64_t`，各宿主一样。但 `core/fs/tmpfs.c` 的 `handle_of_node`（以及 `kernel_tmpfs_attach_bind`、`kernel_tmpfs_release_bind`）还先转成 `uintptr_t` 再放进去，代数照样丢了，见下 |
 | `core/fs/procfs.c` | 为了 CPU 数包含宿主的 `<unistd.h>`；wasi-libc 的 `lseek` 是宏，撞上 `ops->lseek(` | CPU 数由宿主给（`host_online_cpus`，`core/host_sync.h`），wasm 宿主是 1；`procfs.c` 不再包含 `<unistd.h>` |
 
 剩下的一个是 `core/net/socket.c`：它就是宿主的 socket 实现（BSD socket、`poll`、WSA），放错了地方，要按 06-hosts 第 6.1 节移到宿主层。**决定放到 M4 再拆**：那时有第三种实现（浏览器经 WebSocket 的中继），接口按三种实现来定。在那之前它在 `sources.txt` 的 `[core-host-sockets]` 一节，除 wasm 之外的目标都带它，`wasm32-core` 不带，所以 M0 按"`core/` 除 socket 外全部编译通过"收尾。M4 的第一步已经拆开（06-hosts 6.1）：宿主调用在 `core/net/host_net.h` 的原语表后面，`socket.c` 回到 `[core]`，也按 wasm32 编译；中继的实现还没有。编译通过不等于 32 位上行为正确：把指针放进 64 位整数再取回、按 64 位假设的结构体大小，要等能运行之后由测试发现。
+
+运行之后发现的一处：tmpfs 的目录句柄（`KernelFsNode.handle`，"代数 << 32 | 下标"）在构造时经过了 `(uintptr_t)`，wasm32 上高 32 位的代数被截掉，句柄里的代数总是 0。tmpfs 的节点记录删掉后会再用（`node_alloc`，代数加一），所以在删过文件或目录的 tmpfs（vmia.wasm 的根就是镜像上的内存 tmpfs）里新建的目录，如果落在用过的记录上，它的句柄就对不上（`directory()` 比代数）：按路径 `stat` 它没问题（答案来自父目录或目录项缓存），而经过它的句柄做的一切（在里面建文件、`mkdir`、列目录、`chdir` 之后的相对路径、`openat`）都是 `ENOENT`，并且一直如此。`wine wineboot -i` 在全新前缀上因此装不上 `C:\windows\system32\drivers` 里的驱动（`drivers` 落在 wineboot 之前删过的文件用过的记录上）；起初怀疑是目录项缓存（`core/fs/dcache.h`）的负目录项或跨进程日志，实际与它们无关：同一个现象只要 `mkdir a; rmdir a; mkdir b; touch b/f` 就出现，一个进程就够。原生 Linux worker（64 位）不受影响。改法：三处去掉 `uintptr_t` 的转换，句柄按 `uint64_t` 构造。检查：`tests/linux/reused_node.c`（先删 64 个文件和目录腾出记录，再 8 轮：一个进程先找目录里的文件（`ENOENT`），另一个进程建目录和文件，第一个进程再按路径、按描述符、作为工作目录建文件、建子目录、列目录），在检查 V（`tests/wasm/run.sh`，"a directory in a reused tmpfs node"）里与原生输出比较；修之前 vmia.wasm 上 8 轮全是 `ENOENT`。检查 L（`shadow-reused-node`）在 Linux worker 的 pack 根（同样是镜像上的内存 tmpfs）上跑同一个程序，那里 64 位，修之前也通过，它守的是语义。`vmia-mt.wasm` 是同一份代码，没有单独跑这个程序。
 
 ## 13. 顺序
 

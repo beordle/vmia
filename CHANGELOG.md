@@ -100,6 +100,10 @@ The first public development line. Everything below is new to users of this repo
   address: two programs loaded at one base, or a fork that wrote other code where its parent's
   was, could take turns running each other's, most often with `--debug aot=off`; wineserver and
   the Wine client died of SIGSEGV within seconds so, and `wine cmd /c ver` now runs there.
+- In `vmia.wasm` (Node and the browser page), a directory made in the in-memory root (or any
+  tmpfs) after files had been removed there no longer refuses everything inside it with
+  `No such file or directory` while `stat` of it works: `wine wineboot -i` left
+  `C:\windows\system32\drivers` so, and no driver could be installed.
 - On Linux x86-64, a guest whose code jumps into code it mapped at an address of its own above
   vmia's arena (`0x5000_0000_0000`), or writes and runs code there, no longer ends with vmia's own
   SIGSEGV (or hangs): Wine 12 maps a Windows program's image there, and Bambu Connect (an Electron

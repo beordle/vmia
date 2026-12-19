@@ -281,6 +281,20 @@ else
     printf '%s\n' 'wasm: links between blocks: does not run natively here, skipped'
 fi
 
+# A directory made in the record of removed tmpfs nodes and used by its handle, in the in-memory
+# tmpfs over the image (tests/linux/reused_node.c; core/fs/tmpfs.c): wasm32 once dropped the
+# handle's generation, and nothing could be made in such a directory (Wine's system32/drivers).
+mkdir -p "$out/reused/tmp" "$out/reused-native"
+"$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror "$repo/tests/linux/reused_node.c" \
+    -o "$out/reused/reused_node"
+python3 "$runtime/tools/pack_rootfs.py" "$out/reused" "$out/reused.pack" >/dev/null
+image=reused pack=$out/reused.pack mode=
+if "$out/reused/reused_node" "$out/reused-native" >"$out/want" 2>&1; then
+    check 'a directory in a reused tmpfs node' 0 "$out/want" /dev/null -- run reused /reused_node
+else
+    printf '%s\n' 'wasm: a directory in a reused tmpfs node: does not run natively here, skipped'
+fi
+
 # A terminal (-t; refactor/39-terminals.md, section 4): the guest's standard streams are a
 # pseudo-terminal of the module's, of the size asked, that is the session's controlling terminal;
 # what the embedder hands over is typed at it. Its output modes end lines with CR LF, as Linux's;

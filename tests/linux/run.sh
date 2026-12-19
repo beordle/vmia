@@ -99,6 +99,8 @@ fi
 "$zig" cc -target x86_64-linux-musl -O1 -static -fno-PIE -no-pie "$here/window_fault.c" -o "$out/window_fault"
 "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$here/window_fault.c" -o "$out/window_fault_pie"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/tmpfile.c" -o "$out/tmpfile"
+# A tmpfs directory made in a removed node's record, used by its handle (tests/linux/reused_node.c).
+"$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror "$here/reused_node.c" -o "$out/reused_node"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/rw_whole.c" -o "$out/rw_whole"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/sparse.c" -o "$out/sparse"
 "${CC:-cc}" -O1 "$here/copy.c" -o "$out/copy"
@@ -1255,6 +1257,26 @@ if selected shadow-tmpfile && ! cmp -s "$out/shadow-tmpfile-native.out" "$out/sh
     printf 'shadow-tmpfile: FAILED (output differs from the host kernel'"'"'s)\n'
     diff "$out/shadow-tmpfile-native.out" "$out/shadow-tmpfile.out" | head -n 10 | sed 's/^/    /'
     failed="$failed shadow-tmpfile-output"
+fi
+# A directory made in the record of removed ones and used by its handle (tests/linux/reused_node.c),
+# in the in-memory tmpfs over a pack root (core/fs/root.h) as vmia.wasm has it (check V runs it
+# there too), against the host kernel's lines.
+if selected shadow-reused-node; then
+    reused=$out/reused-node-root
+    rm -rf "$reused" "$out/reused-node-native" "$out/reused-node.pack"
+    mkdir -p "$reused/tmp" "$out/reused-node-native"
+    cp "$out/reused_node" "$reused/reused_node"
+    if python3 "$runtime/tools/pack_rootfs.py" "$reused" "$out/reused-node.pack" >/dev/null; then
+        expect shadow-reused-node-native 0 "$out/reused_node" "$out/reused-node-native"
+        expect shadow-reused-node 0 $run --root "$out/reused-node.pack" /reused_node
+        if ! cmp -s "$out/shadow-reused-node-native.out" "$out/shadow-reused-node.out"; then
+            printf 'shadow-reused-node: FAILED (output differs from the host kernel'"'"'s)\n'
+            diff "$out/shadow-reused-node-native.out" "$out/shadow-reused-node.out" | head -n 10 | sed 's/^/    /'
+            failed="$failed shadow-reused-node-output"
+        fi
+    else
+        printf '%s\n' 'shadow-reused-node: skipped (no python3 to make the pack root)'
+    fi
 fi
 # How much one read or write moves where Linux moves it all (tests/linux/rw_whole.c): devices,
 # regular files and a blocking pipe write, against the host kernel's answer.
