@@ -144,6 +144,8 @@ fi
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/jobserver.c" -o "$out/jobserver"
 # The vDSO's clocks against the system calls (core/task/vdso.h).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/vdso_clock.c" -o "$out/vdso_clock"
+# --debug tsc-hz=HZ ticks the emulated RDTSC at HZ (refactor/56-virtual-time.md).
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/tsc_hz.c" -o "$out/tsc_hz"
 # A program that loads a library with dlopen, and the library.
 "${CC:-cc}" -O1 "$here/dlopen.c" -o "$out/dlopen" -ldl
 "${CC:-cc}" -O1 -shared -fPIC -DLIBRARY_VALUE=2 "$here/dlopen.c" -o "$out/libdlopen.so"
@@ -985,6 +987,12 @@ for policy in emulate forbid; do
     expect "shadow-vdso-clock-$policy" 0 $run --insn-policy rdtsc=$policy --root / "$out/vdso_clock"
     expect_line "shadow-vdso-clock-$policy" stdout PASSED
 done
+
+# --debug tsc-hz=HZ ticks the emulated RDTSC at HZ, while the vDSO's wall clock stays true
+# (refactor/56-virtual-time.md). Emulated-but-default reports the nanosecond count (1 GHz); tsc-hz
+# forces emulation and rescales to the chosen rate.
+expect "shadow-tsc-hz-default" 0 $run --insn-policy rdtsc=emulate,rdtscp=emulate --root / "$out/tsc_hz" 1000000000
+expect "shadow-tsc-hz-100M" 0 $run --debug tsc-hz=100000000 --root / "$out/tsc_hz" 100000000
 
 # Terminal job control (core/task/sys_process.h, "Terminals"): on pseudo-terminals the guest makes
 # (tests/linux/tty.c), and on the terminal the worker runs on, which pty_expect.py makes the

@@ -19,6 +19,9 @@ The first public development line. Everything below is new to users of this repo
 - `vmia run`: unmodified Linux ELF programs as ordinary user processes on Linux x86-64 and Windows
   x64, with no virtual machine and no administrator rights; `--root`, `--upper`, `-v`, `-e`, `-w`,
   `--user`, `-p`, `--egress`, `--cpu`, `--trace` and `--debug gdb=PORT` (a GDB/LLDB server).
+- `--debug tsc-hz=HZ`: report the guest's TSC (the emulated RDTSC/RDTSCP and the vDSO's clocks) at a
+  chosen constant rate, so the cycle-timing checks in anti-tamper programs stay believable under
+  translation while the wall clock is unaffected (`runtime/refactor/56-virtual-time.md`).
 - `--debug gdb-follow-fork`: with `--debug gdb=PORT`, a fork's child serves its own GDB/LLDB
   session on a fresh loopback port it prints, so a controller can debug every process of a
   multi-process guest; an attached but idle session now runs at full speed.
