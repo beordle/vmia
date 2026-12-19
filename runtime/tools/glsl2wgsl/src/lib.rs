@@ -2214,6 +2214,233 @@ fn sanitize_spv_extensions_and_barriers(spv_bytes: &[u8]) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+/// Lower SPIR-V storage image arrays (`OpTypeArray` of `OpTypeImage` with `Sampled == 2`)
+/// into N scalar `OpVariable`s with flattened Vulkan bindings (`vk_flat_binding`) before Naga
+/// parses SPIR-V, because Naga's SPIR-V parser rejects `OpImageWrite` through an `OpAccessChain`
+/// on an image array (`InvalidImage`). Handles both constant and dynamic indices (via `OpSwitch`).
+fn lower_storage_image_arrays_spirv(spv_bytes: &[u8]) -> Option<Vec<u8>> {
+    if spv_bytes.len() < 20 || (spv_bytes.len() & 3) != 0 {
+        return None;
+    }
+    let words: Vec<u32> = spv_bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    if words[0] != 0x0723_0203 {
+        return None;
+    }
+    let mut img_tys: Vec<u32> = Vec::new();
+    let mut int_tys: Vec<u32> = Vec::new();
+    let mut const_u32: HashMap<u32, u32> = HashMap::new();
+    let mut arr_of_img: HashMap<u32, (u32, u32)> = HashMap::new(); // arr_ty -> (img_ty, N)
+    let mut ptr_to_arr: HashMap<u32, u32> = HashMap::new(); // ptr_ty -> arr_ty
+    let mut existing_img_ptr: HashMap<u32, u32> = HashMap::new(); // img_ty -> ptr_ty (UniformConstant)
+    let mut var_set: HashMap<u32, u32> = HashMap::new();
+    let mut var_bind: HashMap<u32, u32> = HashMap::new();
+    let mut var_extra_decs: HashMap<u32, Vec<Vec<u32>>> = HashMap::new();
+    let mut raw_vars: Vec<(u32, u32)> = Vec::new(); // (var_id, arr_ty)
+    let mut pc0 = 5usize;
+    while pc0 < words.len() {
+        let wc = (words[pc0] >> 16) as usize;
+        let op = words[pc0] & 0xffff;
+        if wc == 0 || pc0 + wc > words.len() {
+            return None;
+        }
+        if op == 21 && wc >= 4 && words[pc0 + 2] == 32 {
+            int_tys.push(words[pc0 + 1]);
+        } else if op == 25 && wc >= 9 && words[pc0 + 7] == 2 {
+            img_tys.push(words[pc0 + 1]);
+        } else if op == 43 && wc >= 4 && int_tys.contains(&words[pc0 + 1]) {
+            const_u32.insert(words[pc0 + 2], words[pc0 + 3]);
+        } else if op == 28 && wc >= 4 && img_tys.contains(&words[pc0 + 2]) {
+            if let Some(&n) = const_u32.get(&words[pc0 + 3]) {
+                if (1..=16).contains(&n) {
+                    arr_of_img.insert(words[pc0 + 1], (words[pc0 + 2], n));
+                }
+            }
+        } else if op == 32 && wc >= 4 && words[pc0 + 2] == 0 {
+            if arr_of_img.contains_key(&words[pc0 + 3]) {
+                ptr_to_arr.insert(words[pc0 + 1], words[pc0 + 3]);
+            } else if img_tys.contains(&words[pc0 + 3]) {
+                existing_img_ptr.insert(words[pc0 + 3], words[pc0 + 1]);
+            }
+        } else if op == 59 && wc >= 4 && words[pc0 + 3] == 0 {
+            if let Some(&arr_ty) = ptr_to_arr.get(&words[pc0 + 1]) {
+                raw_vars.push((words[pc0 + 2], arr_ty));
+            }
+        } else if op == 71 && wc >= 3 {
+            let tgt = words[pc0 + 1];
+            let dec = words[pc0 + 2];
+            if dec == 34 && wc >= 4 {
+                var_set.insert(tgt, words[pc0 + 3]);
+            } else if dec == 33 && wc >= 4 {
+                var_bind.insert(tgt, words[pc0 + 3]);
+            } else if matches!(dec, 23 | 24 | 25) {
+                var_extra_decs.entry(tgt).or_default().push(words[pc0 + 2..pc0 + wc].to_vec());
+            }
+        }
+        pc0 += wc;
+    }
+    if raw_vars.is_empty() {
+        return None;
+    }
+    let mut next_id = words[3];
+    // var_id -> (img_ty, N, set, bind, img_ptr_ty, need_ptr_ty, scalar_var_ids)
+    let mut img_arr_vars: HashMap<u32, (u32, u32, u32, u32, u32, bool, Vec<u32>)> = HashMap::new();
+    for (vid, arr_ty) in raw_vars {
+        let (img_ty, n) = arr_of_img[&arr_ty];
+        let set = var_set.get(&vid).copied().unwrap_or(0);
+        let bind = var_bind.get(&vid).copied().unwrap_or(0);
+        let (ptr_ty, need_ptr) = if let Some(&ep) = existing_img_ptr.get(&img_ty) {
+            (ep, false)
+        } else {
+            let pid = next_id; next_id += 1;
+            existing_img_ptr.insert(img_ty, pid);
+            (pid, true)
+        };
+        let mut svs = Vec::with_capacity(n as usize);
+        for _ in 0..n {
+            svs.push(next_id);
+            next_id += 1;
+        }
+        img_arr_vars.insert(vid, (img_ty, n, set, bind, ptr_ty, need_ptr, svs));
+    }
+    let vk_flat_binding = |b: u32, elem: u32| -> u32 {
+        if elem == 0 { b } else if b < 16 { 32 + b * 24 + elem } else { b + elem }
+    };
+    let mut out: Vec<u32> = Vec::with_capacity(words.len() + 128);
+    out.extend_from_slice(&words[..5]);
+    let mut emitted_decs = false;
+    let mut emitted_vars = false;
+    let mut ac_map: HashMap<u32, (u32, u32)> = HashMap::new(); // ac_id -> (arr_var_id, idx_id)
+    let mut dyn_load: HashMap<u32, (u32, u32)> = HashMap::new(); // loaded_img_id -> (arr_var_id, idx_id)
+    let mut pc = 5usize;
+    while pc < words.len() {
+        let wc = (words[pc] >> 16) as usize;
+        let op = words[pc] & 0xffff;
+        if wc == 0 || pc + wc > words.len() {
+            return None;
+        }
+        if !emitted_decs && ((19..=59).contains(&op) || op == 54) {
+            emitted_decs = true;
+            for (&vid, &(_, _, set, bind, _, _, ref svs)) in &img_arr_vars {
+                let extras = var_extra_decs.get(&vid);
+                for (k, &sv) in svs.iter().enumerate() {
+                    let fb = vk_flat_binding(bind, k as u32);
+                    out.extend_from_slice(&[(4 << 16) | 71, sv, 34, set]);
+                    out.extend_from_slice(&[(4 << 16) | 71, sv, 33, fb]);
+                    if let Some(ex) = extras {
+                        for d in ex {
+                            out.push((((2 + d.len()) as u32) << 16) | 71);
+                            out.push(sv);
+                            out.extend_from_slice(d);
+                        }
+                    }
+                }
+            }
+        }
+        if !emitted_vars && op == 54 {
+            emitted_vars = true;
+            for (_, &(img_ty, _, _, _, ptr_ty, need_ptr, ref svs)) in &img_arr_vars {
+                if need_ptr {
+                    out.extend_from_slice(&[(4 << 16) | 32, ptr_ty, 0, img_ty]);
+                }
+                for &sv in svs {
+                    out.extend_from_slice(&[(4 << 16) | 59, ptr_ty, sv, 0]);
+                }
+            }
+        }
+        if op == 15 && wc >= 4 {
+            // OpEntryPoint: replace dropped array var IDs with their scalar var IDs (SPIR-V 1.4+ lists UniformConstant)
+            let mut name_end = pc + 3;
+            while name_end < pc + wc {
+                let w = words[name_end];
+                name_end += 1;
+                if (w & 0xff) == 0 || ((w >> 8) & 0xff) == 0 || ((w >> 16) & 0xff) == 0 || ((w >> 24) & 0xff) == 0 {
+                    break;
+                }
+            }
+            let mut new_ep: Vec<u32> = words[pc..name_end].to_vec();
+            for &iface in &words[name_end..pc + wc] {
+                if let Some(&(_, _, _, _, _, _, ref svs)) = img_arr_vars.get(&iface) {
+                    new_ep.extend_from_slice(svs);
+                } else {
+                    new_ep.push(iface);
+                }
+            }
+            new_ep[0] = ((new_ep.len() as u32) << 16) | 15u32;
+            out.extend_from_slice(&new_ep);
+            pc += wc;
+            continue;
+        }
+        if op == 71 && wc >= 3 && img_arr_vars.contains_key(&words[pc + 1]) {
+            pc += wc;
+            continue;
+        }
+        if op == 59 && wc >= 4 && img_arr_vars.contains_key(&words[pc + 2]) {
+            pc += wc;
+            continue;
+        }
+        if (op == 65 || op == 66) && wc >= 5 && img_arr_vars.contains_key(&words[pc + 3]) {
+            ac_map.insert(words[pc + 2], (words[pc + 3], words[pc + 4]));
+            pc += wc;
+            continue;
+        }
+        if op == 61 && wc >= 4 {
+            if let Some(&(arr_vid, idx_id)) = ac_map.get(&words[pc + 3]) {
+                let &(_, n, _, _, _, _, ref svs) = &img_arr_vars[&arr_vid];
+                if let Some(&k) = const_u32.get(&idx_id) {
+                    let sv = svs[(k as usize).min((n as usize).saturating_sub(1))];
+                    out.extend_from_slice(&[(4 << 16) | 61, words[pc + 1], words[pc + 2], sv]);
+                } else {
+                    dyn_load.insert(words[pc + 2], (arr_vid, idx_id));
+                }
+                pc += wc;
+                continue;
+            }
+        }
+        if op == 99 && wc >= 4 {
+            if let Some(&(arr_vid, idx_id)) = dyn_load.get(&words[pc + 1]) {
+                let &(img_ty, _, _, _, _, _, ref svs) = &img_arr_vars[&arr_vid];
+                let merge_lbl = next_id; next_id += 1;
+                let mut case_lbls = Vec::with_capacity(svs.len());
+                for _ in 0..svs.len() {
+                    case_lbls.push(next_id);
+                    next_id += 1;
+                }
+                out.extend_from_slice(&[(3 << 16) | 247, merge_lbl, 0]); // OpSelectionMerge
+                out.push((((3 + svs.len() * 2) as u32) << 16) | 251); // OpSwitch
+                out.push(idx_id);
+                out.push(merge_lbl);
+                for (k, &cl) in case_lbls.iter().enumerate() {
+                    out.push(k as u32);
+                    out.push(cl);
+                }
+                for (k, &sv) in svs.iter().enumerate() {
+                    let tmp_img = next_id; next_id += 1;
+                    out.extend_from_slice(&[(2 << 16) | 248, case_lbls[k]]); // OpLabel
+                    out.extend_from_slice(&[(4 << 16) | 61, img_ty, tmp_img, sv]); // OpLoad
+                    out.push(words[pc]); // OpImageWrite header
+                    out.push(tmp_img);
+                    out.extend_from_slice(&words[pc + 2..pc + wc]);
+                    out.extend_from_slice(&[(2 << 16) | 249, merge_lbl]); // OpBranch
+                }
+                out.extend_from_slice(&[(2 << 16) | 248, merge_lbl]); // OpLabel merge
+                pc += wc;
+                continue;
+            }
+        }
+        out.extend_from_slice(&words[pc..pc + wc]);
+        pc += wc;
+    }
+    out[3] = next_id;
+    let mut bytes = Vec::with_capacity(out.len() * 4);
+    for w in out {
+        bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    Some(bytes)
+}
+
 pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
     let vs_input_comps = extract_vs_input_components(spv_bytes);
     let step0 = sanitize_spv_extensions_and_barriers(spv_bytes);
@@ -2232,7 +2459,9 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
     let (step6, cube_storage_bindings) = lower_cube_storage_to_2d_array(after5);
     let after6 = step6.as_deref().unwrap_or(after5);
     let step7 = ensure_array_image_coord_types(after6);
-    let parse_bytes = step7.as_deref().unwrap_or(after6);
+    let after7 = step7.as_deref().unwrap_or(after6);
+    let step8 = lower_storage_image_arrays_spirv(after7);
+    let parse_bytes = step8.as_deref().unwrap_or(after7);
     let (mut min_signed_q, mut max_signed_q) = collect_atomic_minmax_signedness(parse_bytes);
     let opts = naga::front::spv::Options {
         adjust_coordinate_space: false,
@@ -2655,6 +2884,78 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                         }
                     }
                     patch_block_emits_and_uses(&mut func.body, &val_repls);
+                }
+                // Lower dynamic Statement::Store to flattened SSBO arrays (e.g. `data[idx].val = x`)
+                // into a conditional branch chain over 0..count.
+                {
+                    fn lower_dyn_stores(
+                        block: &mut naga::Block,
+                        exprs: &mut naga::Arena<naga::Expression>,
+                        dyn_accesses: &[(naga::Handle<naga::Expression>, Vec<naga::Handle<naga::GlobalVariable>>, naga::Handle<naga::Expression>)],
+                    ) -> bool {
+                        let mut changed = false;
+                        let old = std::mem::take(block);
+                        for (stmt, span) in old.span_into_iter() {
+                            match stmt {
+                                naga::Statement::Store { pointer, value } => {
+                                    if let Some(di) = find_dyn_dep(pointer, exprs, dyn_accesses) {
+                                        let count = dyn_accesses[di].1.len();
+                                        let idx_h = dyn_accesses[di].2;
+                                        if count > 1 {
+                                            let idx_u32 = exprs.append(
+                                                naga::Expression::As { expr: idx_h, kind: naga::ScalarKind::Uint, convert: Some(4) },
+                                                span,
+                                            );
+                                            block.push(naga::Statement::Emit(naga::Range::new_from_bounds(idx_u32, idx_u32)), span);
+                                            for k in 0..count {
+                                                let mut em = Vec::new();
+                                                let pk = clone_chain(pointer, k, exprs, dyn_accesses, &mut em);
+                                                let lit_k = exprs.append(naga::Expression::Literal(naga::Literal::U32(k as u32)), span);
+                                                let cond = exprs.append(
+                                                    naga::Expression::Binary { op: naga::BinaryOperator::Equal, left: idx_u32, right: lit_k },
+                                                    span,
+                                                );
+                                                block.push(naga::Statement::Emit(naga::Range::new_from_bounds(cond, cond)), span);
+                                                let mut acc = naga::Block::new();
+                                                for nh in em {
+                                                    acc.push(naga::Statement::Emit(naga::Range::new_from_bounds(nh, nh)), span);
+                                                }
+                                                acc.push(naga::Statement::Store { pointer: pk, value }, span);
+                                                block.push(naga::Statement::If { condition: cond, accept: acc, reject: naga::Block::new() }, span);
+                                            }
+                                            changed = true;
+                                            continue;
+                                        }
+                                    }
+                                    block.push(naga::Statement::Store { pointer, value }, span);
+                                }
+                                naga::Statement::Block(mut b) => {
+                                    changed |= lower_dyn_stores(&mut b, exprs, dyn_accesses);
+                                    block.push(naga::Statement::Block(b), span);
+                                }
+                                naga::Statement::If { condition, mut accept, mut reject } => {
+                                    changed |= lower_dyn_stores(&mut accept, exprs, dyn_accesses);
+                                    changed |= lower_dyn_stores(&mut reject, exprs, dyn_accesses);
+                                    block.push(naga::Statement::If { condition, accept, reject }, span);
+                                }
+                                naga::Statement::Switch { selector, mut cases } => {
+                                    for c in &mut cases { changed |= lower_dyn_stores(&mut c.body, exprs, dyn_accesses); }
+                                    block.push(naga::Statement::Switch { selector, cases }, span);
+                                }
+                                naga::Statement::Loop { mut body, mut continuing, break_if } => {
+                                    changed |= lower_dyn_stores(&mut body, exprs, dyn_accesses);
+                                    changed |= lower_dyn_stores(&mut continuing, exprs, dyn_accesses);
+                                    block.push(naga::Statement::Loop { body, continuing, break_if }, span);
+                                }
+                                other => block.push(other, span),
+                            }
+                        }
+                        changed
+                    }
+                    let mut body = std::mem::take(&mut func.body);
+                    let store_changed = lower_dyn_stores(&mut body, &mut func.expressions, &dyn_accesses);
+                    func.body = body;
+                    if !val_repls.is_empty() || store_changed {
                     // Topologically sort func.expressions so substituted Select chains never
                     // introduce ForwardDependency errors in Naga validation.
                     fn visit_expr_deps(
@@ -2856,6 +3157,7 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                     }
                     for item in dyn_accesses.iter_mut() {
                         if let Some(nh) = old_to_new[item.0.index()] { item.0 = nh; }
+                    }
                     }
                 }
                 // Replace any remaining dynamic access handle with elems[0] so no dead Access on
@@ -5398,5 +5700,46 @@ mod tests {
         assert!(dst.contains("vec2<f32>(_vmia_nan_f32(), _vmia_ninf_f32())"));
         assert!(dst.contains("let info = _vmia_pinf_f32();"));
         assert!(dst.contains("let nan_x = _vmia_nan_f32();"));
+    }
+
+    #[test]
+    fn test_lower_storage_image_array() {
+        let mut w = vec![0x07230203u32, 0x00010300, 0, 30, 0];
+        push_op(&mut w, 17, &[1]); // OpCapability Shader
+        push_op(&mut w, 14, &[0, 1]); // OpMemoryModel Logical GLSL450
+        push_op(&mut w, 15, &[5, 4, u32::from_le_bytes(*b"main"), 0]); // OpEntryPoint GLCompute %4 "main"
+        push_op(&mut w, 16, &[4, 17, 1, 1, 1]); // LocalSize 1 1 1
+        push_op(&mut w, 71, &[12, 34, 0]); // DescriptorSet 0
+        push_op(&mut w, 71, &[12, 33, 0]); // Binding 0
+        push_op(&mut w, 71, &[12, 25]); // NonReadable
+        push_op(&mut w, 19, &[1]); // %1 = void
+        push_op(&mut w, 33, &[2, 1]); // %2 = fn() -> void
+        push_op(&mut w, 22, &[5, 32]); // %5 = f32
+        push_op(&mut w, 23, &[6, 5, 4]); // %6 = vec4<f32>
+        push_op(&mut w, 21, &[7, 32, 1]); // %7 = i32
+        push_op(&mut w, 23, &[8, 7, 2]); // %8 = ivec2
+        push_op(&mut w, 25, &[10, 5, 1, 0, 0, 0, 2, 0]); // %10 = image2D Sampled=2 Unknown(0)
+        push_op(&mut w, 43, &[7, 18, 2]); // %18 = const 2
+        push_op(&mut w, 28, &[19, 10, 18]); // %19 = array<image2D, 2>
+        push_op(&mut w, 32, &[11, 0, 19]); // %11 = ptr UniformConstant array<image2D, 2>
+        push_op(&mut w, 59, &[11, 12, 0]); // %12 = var %11
+        push_op(&mut w, 32, &[20, 0, 10]); // %20 = ptr UniformConstant image2D
+        push_op(&mut w, 43, &[7, 13, 0]); // %13 = const 0
+        push_op(&mut w, 43, &[7, 21, 1]); // %21 = const 1
+        push_op(&mut w, 44, &[8, 14, 13, 13]); // %14 = ivec2(0,0)
+        push_op(&mut w, 43, &[5, 15, 0x3f800000]); // %15 = 1.0
+        push_op(&mut w, 44, &[6, 16, 15, 15, 15, 15]); // %16 = vec4(1)
+        push_op(&mut w, 54, &[1, 4, 0, 2]); // OpFunction
+        push_op(&mut w, 248, &[3]); // OpLabel
+        push_op(&mut w, 65, &[20, 22, 12, 21]); // %22 = OpAccessChain %20 %12 %21
+        push_op(&mut w, 61, &[10, 17, 22]); // %17 = OpLoad %10 %22
+        push_op(&mut w, 99, &[17, 14, 16]); // OpImageWrite %17 %14 %16
+        push_op(&mut w, 253, &[]);
+        push_op(&mut w, 56, &[]);
+        let bytes: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let res = compile_spirv(&bytes);
+        assert!(res.ok, "expected ok, got error: {:?}", res.error);
+        let wgsl = res.wgsl.expect("wgsl");
+        assert!(wgsl.contains("@binding(33)"), "expected flattened binding 33 in:\n{}", wgsl);
     }
 }
