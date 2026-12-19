@@ -394,7 +394,10 @@ size_t darwin_windowserver_encode_sls_event(const DarwinVirtualEvent *ev, uint32
     case DARWIN_VEV_WINDOW_CLOSE: sls_type = 10; break; // Cmd+W keyDown
     case DARWIN_VEV_WINDOW_RESIZE: sls_type = 15; break; // NSEventTypeApplicationDefined (resize)
     case DARWIN_VEV_FOCUS: sls_type = 15; break;         // NSEventTypeApplicationDefined (focus)
-    case DARWIN_VEV_TEXT_INPUT: sls_type = 10; break; // kCGEventKeyDown with Unicode char (IME)
+    case DARWIN_VEV_TEXT_INPUT: sls_type = 10; break;    // kCGEventKeyDown with Unicode char (IME)
+    case DARWIN_VEV_MAGNIFY: sls_type = 30; break;       // NSEventTypeMagnify (pinch-to-zoom)
+    case DARWIN_VEV_ROTATE: sls_type = 18; break;        // NSEventTypeRotate (two-finger rotate)
+    case DARWIN_VEV_SMART_MAGNIFY: sls_type = 32; break; // NSEventTypeSmartMagnify (two-finger double-tap)
     default: return 0;
     }
     uint32_t flags = 0x100u; // non-coalesced
@@ -457,13 +460,57 @@ size_t darwin_windowserver_encode_sls_event(const DarwinVirtualEvent *ev, uint32
 
     if (ev->kind == DARWIN_VEV_MOUSE_DOWN || ev->kind == DARWIN_VEV_MOUSE_UP ||
         ev->kind == DARWIN_VEV_MOUSE_MOVE || ev->kind == DARWIN_VEV_MOUSE_DRAG) {
+        static uint64_t ws_last_click_ns = 0;
+        static double ws_last_click_x = 0.0, ws_last_click_y = 0.0;
+        static uint32_t ws_last_click_btn = 0, ws_last_click_wid = 0, ws_click_state = 1;
+        static int ws_last_ptr_valid = 0;
+        static double ws_last_ptr_x = 0.0, ws_last_ptr_y = 0.0;
+        static uint32_t ws_last_ptr_wid = 0;
+
         uint32_t ev_num = (uint32_t)((ev->kind == DARWIN_VEV_MOUSE_DOWN) ? ++ws_mouse_event_num : ws_mouse_event_num);
         off = tlv_i32(out, off, 0x00, ev_num);
-        if (ev->kind == DARWIN_VEV_MOUSE_DOWN || ev->kind == DARWIN_VEV_MOUSE_UP)
-            off = tlv_i32(out, off, 0x01, 1u);          // click state
+        if (ev->kind == DARWIN_VEV_MOUSE_DOWN) {
+            if (ev->click_count > 0) {
+                ws_click_state = ev->click_count;
+            } else {
+                double dcx = ev->x - ws_last_click_x;
+                double dcy = ev->y - ws_last_click_y;
+                if (dcx < 0.0) dcx = -dcx;
+                if (dcy < 0.0) dcy = -dcy;
+                uint64_t dt = (time_ns >= ws_last_click_ns) ? (time_ns - ws_last_click_ns) : UINT64_MAX;
+                if (ws_last_click_wid == wid && ws_last_click_btn == ev->button &&
+                    dt <= UINT64_C(500000000) && dcx <= 4.0 && dcy <= 4.0) {
+                    ws_click_state = (ws_click_state < 3u) ? (ws_click_state + 1u) : 3u;
+                } else {
+                    ws_click_state = 1u;
+                }
+            }
+            ws_last_click_ns = time_ns;
+            ws_last_click_x = ev->x;
+            ws_last_click_y = ev->y;
+            ws_last_click_btn = ev->button;
+            ws_last_click_wid = wid;
+            off = tlv_i32(out, off, 0x01, ws_click_state);
+        } else if (ev->kind == DARWIN_VEV_MOUSE_UP) {
+            uint32_t cc = ev->click_count ? ev->click_count : (ws_click_state ? ws_click_state : 1u);
+            off = tlv_i32(out, off, 0x01, cc);
+        }
         if (ev->kind == DARWIN_VEV_MOUSE_DOWN || ev->kind == DARWIN_VEV_MOUSE_DRAG)
             off = tlv_i32(out, off, 0x02, 0xffu);       // pressure
         off = tlv_i32(out, off, 0x03, ev->button);      // button number
+        if (ev->kind == DARWIN_VEV_MOUSE_MOVE || ev->kind == DARWIN_VEV_MOUSE_DRAG) {
+            double rdx = ev->dx, rdy = ev->dy;
+            if (rdx == 0.0 && rdy == 0.0 && ws_last_ptr_valid && ws_last_ptr_wid == wid) {
+                rdx = ev->x - ws_last_ptr_x;
+                rdy = ev->y - ws_last_ptr_y;
+            }
+            off = tlv_i32(out, off, 0x04, (uint32_t)(int32_t)rdx); // deltaX
+            off = tlv_i32(out, off, 0x05, (uint32_t)(int32_t)rdy); // deltaY
+        }
+        ws_last_ptr_valid = 1;
+        ws_last_ptr_x = ev->x;
+        ws_last_ptr_y = ev->y;
+        ws_last_ptr_wid = wid;
         off = tlv_i32(out, off, 0x5b, wid);             // window under mouse pointer
     } else if (ev->kind == DARWIN_VEV_KEY_DOWN || ev->kind == DARWIN_VEV_KEY_UP ||
                ev->kind == DARWIN_VEV_WINDOW_CLOSE || ev->kind == DARWIN_VEV_TEXT_INPUT) {
@@ -484,6 +531,21 @@ size_t darwin_windowserver_encode_sls_event(const DarwinVirtualEvent *ev, uint32
         off = tlv_i32(out, off, 0x0b, (uint32_t)dy);    // delta axis 1 (Y)
         off = tlv_i32(out, off, 0x0c, (uint32_t)dx);    // delta axis 2 (X)
         off = tlv_i32(out, off, 0x58, 1u);              // is_continuous
+        off = tlv_i32(out, off, 0x60, (uint32_t)dy);    // point delta axis 1 (Y)
+        off = tlv_i32(out, off, 0x61, (uint32_t)dx);    // point delta axis 2 (X)
+        if (ev->scroll_phase) off = tlv_i32(out, off, 0x63, ev->scroll_phase);
+        if (ev->momentum_phase) off = tlv_i32(out, off, 0x7b, ev->momentum_phase);
+        off = tlv_i32(out, off, 0x5b, wid);
+    } else if (ev->kind == DARWIN_VEV_MAGNIFY || ev->kind == DARWIN_VEV_ROTATE) {
+        uint32_t phase = ev->scroll_phase ? ev->scroll_phase : 4u; // NSEventPhaseChanged
+        float val_f = (float)ev->dx;
+        uint32_t val_bits = 0;
+        memcpy(&val_bits, &val_f, sizeof(val_bits));
+        off = tlv_i32(out, off, 0x6e, phase);           // gesture phase
+        off = tlv_i32(out, off, 0x71, val_bits);        // magnification / rotation float
+        off = tlv_i32(out, off, 0x5b, wid);
+    } else if (ev->kind == DARWIN_VEV_SMART_MAGNIFY) {
+        off = tlv_i32(out, off, 0x5b, wid);
     }
     return off;
 }

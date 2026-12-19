@@ -236,8 +236,24 @@ def main():
                   len(popups_after) == 0 and 420 <= main_v["w"] <= 560 and 440 <= main_v["h"] <= 600,
                   f"popups={len(popups_after)} size={main_v['w']}x{main_v['h']}")
 
-        # 5. Click yellow minimize button (exact center: x=49, y=26)
+        # 5. Virtual mouse (dblclick, rclick, drag) & virtual trackpad (phased scroll, pinch, rotate)
         hw = main_v["host_win_id"]
+        e2e_cmd(e2e_dir, f"dblclick {hw} 120.0 100.0")
+        time.sleep(0.15)
+        e2e_cmd(e2e_dir, f"drag {hw} 120.0 100.0 180.0 100.0")
+        time.sleep(0.15)
+        e2e_cmd(e2e_dir, f"scroll {hw} 200.0 200.0 0.0 40.0")
+        time.sleep(0.15)
+        e2e_cmd(e2e_dir, f"pinch {hw} 200.0 200.0 0.25")
+        time.sleep(0.15)
+        e2e_cmd(e2e_dir, f"rotate {hw} 200.0 200.0 15.0")
+        time.sleep(0.2)
+        vwins = e2e_cmd(e2e_dir, "windows")
+        check("5. Virtual mouse & trackpad gestures keep app responsive",
+              len(vwins) >= 1 and proc.poll() is None,
+              f"vwins={len(vwins)} alive={proc.poll() is None}")
+
+        # 6. Click yellow minimize button (exact center: x=49, y=26)
         e2e_cmd(e2e_dir, f"click {hw} 49.0 26.0")
         for _ in range(15):
             time.sleep(0.2)
@@ -245,17 +261,17 @@ def main():
             main_v = [item for item in vwins if not item["is_popup"]][0]
             if main_v["minimizes"] >= 1:
                 break
-        check("5. Yellow minimize button triggers HostDisplayHal.win_minimize",
+        check("6. Yellow minimize button triggers HostDisplayHal.win_minimize",
               main_v["minimizes"] >= 1 and proc.poll() is None,
               f"minimizes={main_v['minimizes']} alive={proc.poll() is None}")
 
-        # 6. Idle CPU check
+        # 7. Idle CPU check
         time.sleep(1.0)
         pids = find_tree_pids(proc.pid)
         cpu_out = subprocess.check_output(
             ["ps", "-o", "pid=,%cpu=", "-p", ",".join(str(p) for p in pids)], text=True)
         max_cpu = max((float(line.split()[1]) for line in cpu_out.splitlines() if len(line.split()) == 2), default=0.0)
-        check("6. Idle CPU low (<25%)", max_cpu < 25.0, f"max_cpu={max_cpu:.1f}%")
+        check("7. Idle CPU low (<25%)", max_cpu < 25.0, f"max_cpu={max_cpu:.1f}%")
 
         print(f"\nHeadless screenshots saved to {args.out_dir}")
         if failures:

@@ -385,13 +385,37 @@ static void release_frame_slot_locked(VmiaFrameSlot *slot) {
 - (void)otherMouseUp:(NSEvent *)e   { [self sendButton:DISPLAY_BTN_MIDDLE pressed:0 event:e]; }
 
 - (void)scrollWheel:(NSEvent *)e {
-    if (!_display || !_display->cb.on_pointer_axis) return;
+    if (!_display) return;
     uint32_t t = cocoa_now_ms();
     double mul = e.hasPreciseScrollingDeltas ? 1.0 : 12.0;
+    if (_display->cb.on_scroll_phase &&
+        (e.phase != NSEventPhaseNone || e.momentumPhase != NSEventPhaseNone)) {
+        _display->cb.on_scroll_phase(_display->cb.ctx, _winId,
+                                     -e.scrollingDeltaX * mul, -e.scrollingDeltaY * mul,
+                                     (uint32_t)e.phase, (uint32_t)e.momentumPhase, t);
+        return;
+    }
+    if (!_display->cb.on_pointer_axis) return;
     if (e.scrollingDeltaY != 0.0)
         _display->cb.on_pointer_axis(_display->cb.ctx, _winId, DISPLAY_AXIS_VERTICAL, -e.scrollingDeltaY * mul, t);
     if (e.scrollingDeltaX != 0.0)
         _display->cb.on_pointer_axis(_display->cb.ctx, _winId, DISPLAY_AXIS_HORIZONTAL, -e.scrollingDeltaX * mul, t);
+}
+
+- (void)magnifyWithEvent:(NSEvent *)e {
+    if (_display && _display->cb.on_gesture_magnify)
+        _display->cb.on_gesture_magnify(_display->cb.ctx, _winId, e.magnification, (uint32_t)e.phase, cocoa_now_ms());
+}
+
+- (void)rotateWithEvent:(NSEvent *)e {
+    if (_display && _display->cb.on_gesture_rotate)
+        _display->cb.on_gesture_rotate(_display->cb.ctx, _winId, e.rotation, (uint32_t)e.phase, cocoa_now_ms());
+}
+
+- (void)smartMagnifyWithEvent:(NSEvent *)e {
+    (void)e;
+    if (_display && _display->cb.on_gesture_smart_magnify)
+        _display->cb.on_gesture_smart_magnify(_display->cb.ctx, _winId, cocoa_now_ms());
 }
 
 - (void)sendRawKey:(NSEvent *)e pressed:(uint32_t)pressed {

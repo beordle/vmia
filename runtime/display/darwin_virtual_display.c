@@ -256,6 +256,10 @@ static void cb_pointer_motion(void *ctx, uint32_t win_id, double x, double y, ui
 static void cb_pointer_button(void *ctx, uint32_t win_id, uint32_t linux_button, uint32_t pressed, uint32_t time_ms);
 static void cb_key(void *ctx, uint32_t win_id, uint32_t linux_keycode, uint32_t pressed,
                    uint32_t mods_depressed, uint32_t mods_latched, uint32_t mods_locked, uint32_t time_ms);
+static void cb_scroll_phase(void *ctx, uint32_t win_id, double dx, double dy,
+                            uint32_t phase, uint32_t momentum_phase, uint32_t time_ms);
+static void cb_gesture_magnify(void *ctx, uint32_t win_id, double magnification, uint32_t phase, uint32_t time_ms);
+static void cb_gesture_rotate(void *ctx, uint32_t win_id, double rotation, uint32_t phase, uint32_t time_ms);
 
 static void *vdisp_e2e_thread_fn(void *arg) {
     (void)arg;
@@ -312,6 +316,107 @@ static void *vdisp_e2e_thread_fn(void *arg) {
                 usleep(60000);
                 t_ms += 60;
                 cb_pointer_button(NULL, wid, DISPLAY_BTN_LEFT, 0, t_ms);
+            }
+            if (out) fprintf(out, "{\"ok\":true}\n");
+        } else if (strncmp(line, "rclick ", 7) == 0) {
+            unsigned wid = 0;
+            double x = 0.0, y = 0.0;
+            if (sscanf(line + 7, "%u %lf %lf", &wid, &x, &y) == 3) {
+                t_ms += 20;
+                cb_pointer_motion(NULL, wid, x, y, t_ms);
+                usleep(20000);
+                t_ms += 20;
+                cb_pointer_button(NULL, wid, DISPLAY_BTN_RIGHT, 1, t_ms);
+                usleep(60000);
+                t_ms += 60;
+                cb_pointer_button(NULL, wid, DISPLAY_BTN_RIGHT, 0, t_ms);
+            }
+            if (out) fprintf(out, "{\"ok\":true}\n");
+        } else if (strncmp(line, "dblclick ", 9) == 0) {
+            unsigned wid = 0;
+            double x = 0.0, y = 0.0;
+            if (sscanf(line + 9, "%u %lf %lf", &wid, &x, &y) == 3) {
+                t_ms += 20;
+                cb_pointer_motion(NULL, wid, x, y, t_ms);
+                for (int k = 0; k < 2; ++k) {
+                    usleep(20000);
+                    t_ms += 20;
+                    cb_pointer_button(NULL, wid, DISPLAY_BTN_LEFT, 1, t_ms);
+                    usleep(40000);
+                    t_ms += 40;
+                    cb_pointer_button(NULL, wid, DISPLAY_BTN_LEFT, 0, t_ms);
+                }
+            }
+            if (out) fprintf(out, "{\"ok\":true}\n");
+        } else if (strncmp(line, "drag ", 5) == 0) {
+            unsigned wid = 0;
+            double x1 = 0.0, y1 = 0.0, x2 = 0.0, y2 = 0.0;
+            if (sscanf(line + 5, "%u %lf %lf %lf %lf", &wid, &x1, &y1, &x2, &y2) == 5) {
+                t_ms += 20;
+                cb_pointer_motion(NULL, wid, x1, y1, t_ms);
+                usleep(20000);
+                t_ms += 20;
+                cb_pointer_button(NULL, wid, DISPLAY_BTN_LEFT, 1, t_ms);
+                for (int s = 1; s <= 6; ++s) {
+                    usleep(20000);
+                    t_ms += 20;
+                    double f = (double)s / 6.0;
+                    cb_pointer_motion(NULL, wid, x1 + (x2 - x1) * f, y1 + (y2 - y1) * f, t_ms);
+                }
+                usleep(20000);
+                t_ms += 20;
+                cb_pointer_button(NULL, wid, DISPLAY_BTN_LEFT, 0, t_ms);
+            }
+            if (out) fprintf(out, "{\"ok\":true}\n");
+        } else if (strncmp(line, "scroll ", 7) == 0) {
+            unsigned wid = 0;
+            double x = 0.0, y = 0.0, dx = 0.0, dy = 0.0;
+            if (sscanf(line + 7, "%u %lf %lf %lf %lf", &wid, &x, &y, &dx, &dy) == 5) {
+                t_ms += 20;
+                cb_pointer_motion(NULL, wid, x, y, t_ms);
+                usleep(15000);
+                t_ms += 15;
+                cb_scroll_phase(NULL, wid, dx * 0.25, dy * 0.25, 1u /* Began */, 0u, t_ms);
+                usleep(20000);
+                t_ms += 20;
+                cb_scroll_phase(NULL, wid, dx * 0.75, dy * 0.75, 4u /* Changed */, 0u, t_ms);
+                usleep(20000);
+                t_ms += 20;
+                cb_scroll_phase(NULL, wid, 0.0, 0.0, 8u /* Ended */, 0u, t_ms);
+            }
+            if (out) fprintf(out, "{\"ok\":true}\n");
+        } else if (strncmp(line, "pinch ", 6) == 0) {
+            unsigned wid = 0;
+            double x = 0.0, y = 0.0, mag = 0.0;
+            if (sscanf(line + 6, "%u %lf %lf %lf", &wid, &x, &y, &mag) == 4) {
+                t_ms += 20;
+                cb_pointer_motion(NULL, wid, x, y, t_ms);
+                usleep(15000);
+                t_ms += 15;
+                cb_gesture_magnify(NULL, wid, 0.0, 1u /* Began */, t_ms);
+                usleep(20000);
+                t_ms += 20;
+                cb_gesture_magnify(NULL, wid, mag, 4u /* Changed */, t_ms);
+                usleep(20000);
+                t_ms += 20;
+                cb_gesture_magnify(NULL, wid, 0.0, 8u /* Ended */, t_ms);
+            }
+            if (out) fprintf(out, "{\"ok\":true}\n");
+        } else if (strncmp(line, "rotate ", 7) == 0) {
+            unsigned wid = 0;
+            double x = 0.0, y = 0.0, deg = 0.0;
+            if (sscanf(line + 7, "%u %lf %lf %lf", &wid, &x, &y, &deg) == 4) {
+                t_ms += 20;
+                cb_pointer_motion(NULL, wid, x, y, t_ms);
+                usleep(15000);
+                t_ms += 15;
+                cb_gesture_rotate(NULL, wid, 0.0, 1u /* Began */, t_ms);
+                usleep(20000);
+                t_ms += 20;
+                cb_gesture_rotate(NULL, wid, deg, 4u /* Changed */, t_ms);
+                usleep(20000);
+                t_ms += 20;
+                cb_gesture_rotate(NULL, wid, 0.0, 8u /* Ended */, t_ms);
             }
             if (out) fprintf(out, "{\"ok\":true}\n");
         } else if (strncmp(line, "move ", 5) == 0) {
@@ -663,7 +768,16 @@ static void cb_pointer_axis(void *ctx, uint32_t win_id, uint32_t axis, double va
 
 static void cb_pointer_leave(void *ctx, uint32_t win_id) {
     (void)ctx;
-    if (is_vdisp_win(win_id)) return;
+    if (is_vdisp_win(win_id)) {
+        DarwinVirtualEvent ev = {
+            .kind = DARWIN_VEV_MOUSE_MOVE,
+            .win_id = win_id,
+            .x = -1.0,
+            .y = -1.0,
+        };
+        kernel_darwin_windowserver_push_event(&ev);
+        return;
+    }
     if (vdisp.has_inner_cb && vdisp.inner_cb.on_pointer_leave)
         vdisp.inner_cb.on_pointer_leave(vdisp.inner_cb.ctx, win_id);
 }
@@ -810,6 +924,110 @@ static void cb_clipboard_changed(void *ctx) {
         vdisp.inner_cb.on_clipboard_changed(vdisp.inner_cb.ctx);
 }
 
+static void cb_scroll_phase(void *ctx, uint32_t win_id, double dx, double dy,
+                            uint32_t phase, uint32_t momentum_phase, uint32_t time_ms) {
+    (void)ctx;
+    if (is_vdisp_win(win_id)) {
+        double x = 0.0, y = 0.0;
+        vdisp_lock();
+        VirtualDisplayWindow *w = vdisp_find_win_locked(win_id, 0);
+        if (w) {
+            x = w->last_x;
+            y = w->last_y;
+        }
+        vdisp_unlock();
+        DarwinVirtualEvent ev = {
+            .kind = DARWIN_VEV_SCROLL,
+            .win_id = win_id,
+            .x = x,
+            .y = y,
+            .scroll_x = dx,
+            .scroll_y = dy,
+            .scroll_phase = phase,
+            .momentum_phase = momentum_phase,
+            .time_ms = time_ms,
+        };
+        kernel_darwin_windowserver_push_event(&ev);
+        return;
+    }
+    if (vdisp.has_inner_cb && vdisp.inner_cb.on_scroll_phase) {
+        vdisp.inner_cb.on_scroll_phase(vdisp.inner_cb.ctx, win_id, dx, dy, phase, momentum_phase, time_ms);
+    } else if (vdisp.has_inner_cb && vdisp.inner_cb.on_pointer_axis) {
+        if (dy != 0.0) vdisp.inner_cb.on_pointer_axis(vdisp.inner_cb.ctx, win_id, DISPLAY_AXIS_VERTICAL, dy, time_ms);
+        if (dx != 0.0) vdisp.inner_cb.on_pointer_axis(vdisp.inner_cb.ctx, win_id, DISPLAY_AXIS_HORIZONTAL, dx, time_ms);
+    }
+}
+
+static void cb_gesture_magnify(void *ctx, uint32_t win_id, double magnification, uint32_t phase, uint32_t time_ms) {
+    (void)ctx;
+    if (is_vdisp_win(win_id)) {
+        double x = 0.0, y = 0.0;
+        vdisp_lock();
+        VirtualDisplayWindow *w = vdisp_find_win_locked(win_id, 0);
+        if (w) { x = w->last_x; y = w->last_y; }
+        vdisp_unlock();
+        DarwinVirtualEvent ev = {
+            .kind = DARWIN_VEV_MAGNIFY,
+            .win_id = win_id,
+            .x = x,
+            .y = y,
+            .dx = magnification,
+            .scroll_phase = phase,
+            .time_ms = time_ms,
+        };
+        kernel_darwin_windowserver_push_event(&ev);
+        return;
+    }
+    if (vdisp.has_inner_cb && vdisp.inner_cb.on_gesture_magnify)
+        vdisp.inner_cb.on_gesture_magnify(vdisp.inner_cb.ctx, win_id, magnification, phase, time_ms);
+}
+
+static void cb_gesture_rotate(void *ctx, uint32_t win_id, double rotation, uint32_t phase, uint32_t time_ms) {
+    (void)ctx;
+    if (is_vdisp_win(win_id)) {
+        double x = 0.0, y = 0.0;
+        vdisp_lock();
+        VirtualDisplayWindow *w = vdisp_find_win_locked(win_id, 0);
+        if (w) { x = w->last_x; y = w->last_y; }
+        vdisp_unlock();
+        DarwinVirtualEvent ev = {
+            .kind = DARWIN_VEV_ROTATE,
+            .win_id = win_id,
+            .x = x,
+            .y = y,
+            .dx = rotation,
+            .scroll_phase = phase,
+            .time_ms = time_ms,
+        };
+        kernel_darwin_windowserver_push_event(&ev);
+        return;
+    }
+    if (vdisp.has_inner_cb && vdisp.inner_cb.on_gesture_rotate)
+        vdisp.inner_cb.on_gesture_rotate(vdisp.inner_cb.ctx, win_id, rotation, phase, time_ms);
+}
+
+static void cb_gesture_smart_magnify(void *ctx, uint32_t win_id, uint32_t time_ms) {
+    (void)ctx;
+    if (is_vdisp_win(win_id)) {
+        double x = 0.0, y = 0.0;
+        vdisp_lock();
+        VirtualDisplayWindow *w = vdisp_find_win_locked(win_id, 0);
+        if (w) { x = w->last_x; y = w->last_y; }
+        vdisp_unlock();
+        DarwinVirtualEvent ev = {
+            .kind = DARWIN_VEV_SMART_MAGNIFY,
+            .win_id = win_id,
+            .x = x,
+            .y = y,
+            .time_ms = time_ms,
+        };
+        kernel_darwin_windowserver_push_event(&ev);
+        return;
+    }
+    if (vdisp.has_inner_cb && vdisp.inner_cb.on_gesture_smart_magnify)
+        vdisp.inner_cb.on_gesture_smart_magnify(vdisp.inner_cb.ctx, win_id, time_ms);
+}
+
 void darwin_virtual_display_wrap_callbacks(const HostDisplayCallbacks *inner, HostDisplayCallbacks *out) {
     if (!out) return;
     vdisp_lock();
@@ -835,5 +1053,9 @@ void darwin_virtual_display_wrap_callbacks(const HostDisplayCallbacks *inner, Ho
         .on_configure = cb_configure,
         .on_close = cb_close,
         .on_clipboard_changed = cb_clipboard_changed,
+        .on_scroll_phase = cb_scroll_phase,
+        .on_gesture_magnify = cb_gesture_magnify,
+        .on_gesture_rotate = cb_gesture_rotate,
+        .on_gesture_smart_magnify = cb_gesture_smart_magnify,
     };
 }

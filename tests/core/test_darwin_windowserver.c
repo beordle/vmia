@@ -20,6 +20,10 @@ typedef struct {
     uint32_t ev_num;
     uint32_t click_state;
     uint32_t button;
+    int32_t delta_x, delta_y;
+    uint32_t scroll_phase, momentum_phase;
+    uint32_t gesture_phase;
+    float gesture_val;
     float sx, sy;
     float wx, wy;
     int has_ev_num;
@@ -60,6 +64,12 @@ static int decode_sls_tlv(const unsigned char *buf, size_t len, DecodedSlsEvent 
             else if (field == 0x00) { out->ev_num = v; out->has_ev_num = 1; }
             else if (field == 0x01) out->click_state = v;
             else if (field == 0x03) out->button = v;
+            else if (field == 0x04) out->delta_x = (int32_t)v;
+            else if (field == 0x05) out->delta_y = (int32_t)v;
+            else if (field == 0x63) out->scroll_phase = v;
+            else if (field == 0x7b) out->momentum_phase = v;
+            else if (field == 0x6e) out->gesture_phase = v;
+            else if (field == 0x71) memcpy(&out->gesture_val, &v, sizeof(out->gesture_val));
             off += 4;
         } else if (kind == 0x00 && count == 1) {
             if (off + 8 > len) return 0;
@@ -579,6 +589,71 @@ static void test_popup_click_screen_origin_and_unregister(void) {
     kernel_darwin_windowserver_notify_destroy(1000);
 }
 
+static void test_virtual_mouse_multiclick_deltas_and_trackpad_gestures(void) {
+    unsigned char raw[248];
+    DecodedSlsEvent dec;
+
+    // 1. Auto multi-click detection: 3 rapid clicks within 500ms and <= 4px -> click_state 1, 2, 3.
+    DarwinVirtualEvent md = {.kind = DARWIN_VEV_MOUSE_DOWN, .x = 120.0, .y = 80.0, .button = 0};
+    DarwinVirtualEvent mu = {.kind = DARWIN_VEV_MOUSE_UP, .x = 120.0, .y = 80.0, .button = 0};
+    uint64_t t = UINT64_C(10000000000);
+    size_t n = darwin_windowserver_encode_sls_event(&md, 1000, 0x564d, t, raw);
+    CHECK(n > 0 && decode_sls_tlv(raw, n, &dec) && dec.click_state == 1);
+    n = darwin_windowserver_encode_sls_event(&mu, 1000, 0x564d, t + 40000000ULL, raw);
+    CHECK(n > 0 && decode_sls_tlv(raw, n, &dec) && dec.click_state == 1);
+
+    n = darwin_windowserver_encode_sls_event(&md, 1000, 0x564d, t + 150000000ULL, raw);
+    CHECK(n > 0 && decode_sls_tlv(raw, n, &dec) && dec.click_state == 2);
+    n = darwin_windowserver_encode_sls_event(&mu, 1000, 0x564d, t + 190000000ULL, raw);
+    CHECK(n > 0 && decode_sls_tlv(raw, n, &dec) && dec.click_state == 2);
+
+    n = darwin_windowserver_encode_sls_event(&md, 1000, 0x564d, t + 320000000ULL, raw);
+    CHECK(n > 0 && decode_sls_tlv(raw, n, &dec) && dec.click_state == 3);
+
+    // >500ms gap resets click_state back to 1.
+    n = darwin_windowserver_encode_sls_event(&md, 1000, 0x564d, t + 1200000000ULL, raw);
+    CHECK(n > 0 && decode_sls_tlv(raw, n, &dec) && dec.click_state == 1);
+
+    // 2. Relative pointer motion deltas (0x04 / 0x05) on drag.
+    DarwinVirtualEvent drag = {.kind = DARWIN_VEV_MOUSE_DRAG, .x = 135.0, .y = 92.0, .button = 0};
+    n = darwin_windowserver_encode_sls_event(&drag, 1000, 0x564d, t + 1220000000ULL, raw);
+    CHECK(n > 0 && decode_sls_tlv(raw, n, &dec));
+    CHECK_EQ(dec.sls_type, 6);
+    CHECK_EQ(dec.delta_x, 15);
+    CHECK_EQ(dec.delta_y, 12);
+
+    // 3. Trackpad scroll with Began/Changed/Momentum phases.
+    DarwinVirtualEvent scr = {
+        .kind = DARWIN_VEV_SCROLL, .x = 135.0, .y = 92.0,
+        .scroll_x = -6.0, .scroll_y = 24.0,
+        .scroll_phase = 4u, .momentum_phase = 1u,
+    };
+    n = darwin_windowserver_encode_sls_event(&scr, 1000, 0x564d, t + 1300000000ULL, raw);
+    CHECK(n > 0 && decode_sls_tlv(raw, n, &dec));
+    CHECK_EQ(dec.sls_type, 22);
+    CHECK_EQ(dec.scroll_phase, 4u);
+    CHECK_EQ(dec.momentum_phase, 1u);
+
+    // 4. Trackpad gestures: Magnify (30), Rotate (18), SmartMagnify (32).
+    DarwinVirtualEvent mag = {.kind = DARWIN_VEV_MAGNIFY, .x = 100.0, .y = 100.0, .dx = 0.25, .scroll_phase = 4u};
+    n = darwin_windowserver_encode_sls_event(&mag, 1000, 0x564d, t + 1400000000ULL, raw);
+    CHECK(n > 0 && decode_sls_tlv(raw, n, &dec));
+    CHECK_EQ(dec.sls_type, 30);
+    CHECK_EQ(dec.gesture_phase, 4u);
+    CHECK(fabsf(dec.gesture_val - 0.25f) < 0.001f);
+
+    DarwinVirtualEvent rot = {.kind = DARWIN_VEV_ROTATE, .x = 100.0, .y = 100.0, .dx = -15.0, .scroll_phase = 4u};
+    n = darwin_windowserver_encode_sls_event(&rot, 1000, 0x564d, t + 1450000000ULL, raw);
+    CHECK(n > 0 && decode_sls_tlv(raw, n, &dec));
+    CHECK_EQ(dec.sls_type, 18);
+    CHECK(fabsf(dec.gesture_val - (-15.0f)) < 0.01f);
+
+    DarwinVirtualEvent sm = {.kind = DARWIN_VEV_SMART_MAGNIFY, .x = 100.0, .y = 100.0};
+    n = darwin_windowserver_encode_sls_event(&sm, 1000, 0x564d, t + 1500000000ULL, raw);
+    CHECK(n > 0 && decode_sls_tlv(raw, n, &dec));
+    CHECK_EQ(dec.sls_type, 32);
+}
+
 int main(void) {
     test_click_event_number_pairing();
     test_motion_coalescing_preserves_clicks();
@@ -593,5 +668,6 @@ int main(void) {
     test_text_input_and_keypad_encoding();
     test_window_resize_sentinel_encoding();
     test_popup_click_screen_origin_and_unregister();
+    test_virtual_mouse_multiclick_deltas_and_trackpad_gestures();
     return check_result();
 }

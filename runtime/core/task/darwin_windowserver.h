@@ -88,6 +88,9 @@ typedef enum {
     DARWIN_VEV_MOUSE_DRAG = 9,
     DARWIN_VEV_WINDOW_RESIZE = 10,
     DARWIN_VEV_TEXT_INPUT = 11,
+    DARWIN_VEV_MAGNIFY = 12,
+    DARWIN_VEV_ROTATE = 13,
+    DARWIN_VEV_SMART_MAGNIFY = 14,
 } DarwinVirtualEventKind;
 
 typedef struct {
@@ -95,9 +98,14 @@ typedef struct {
     uint32_t win_id;
     double x;             // cursor x (or resize width for WINDOW_RESIZE)
     double y;             // cursor y (or resize height for WINDOW_RESIZE)
+    double dx;            // relative mouse deltaX (or magnification / rotation degrees for gestures)
+    double dy;            // relative mouse deltaY
     double scroll_x;      // horizontal scroll delta (Wayland/Linux convention)
     double scroll_y;      // vertical scroll delta (Wayland/Linux convention)
     uint32_t button;      // 0=left, 1=right, 2=middle
+    uint32_t click_count; // 0=auto-detect 1..3, >=1 explicit multi-click count
+    uint32_t scroll_phase;// NSEventPhase bitmask (scroll or trackpad gesture phase)
+    uint32_t momentum_phase; // NSEventPhase momentum bitmask
     uint32_t keycode;     // macOS Carbon virtual keycode (kVK_*)
     uint32_t modifiers;   // DISPLAY_MOD_* bitmask
     uint32_t time_ms;
