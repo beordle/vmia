@@ -1759,6 +1759,46 @@ if selected shadow-cred-xattr-tmpfs && [ -d /dev/shm ] && [ -w /dev/shm ]; then
 elif selected shadow-cred-xattr-tmpfs; then
     printf 'shadow-cred-xattr-tmpfs: skipped (no writable /dev/shm)\n'
 fi
+# File capabilities (cred fcaps; refactor/15-credentials.md, section 26): setxattr's checks, a user's
+# execve of a file with capabilities, and their removal by a write, a truncation and a chown. As root,
+# natively first, the oracle: in a host directory and a tmpfs, where they count, and in a nosuid
+# tmpfs, where they do not. Under vmia they count with --allow-setuid and on a mount without nosuid,
+# in a host directory (caged and not) and in the guest's tmpfs. The guest's capabilities of a host
+# file are vmia's record, never the host's own security.capability.
+host_caps() { # FILE: the guest's capabilities are in vmia's record, and the host's attribute is not set
+    python3 -I -c 'import os, sys
+names = os.listxattr(sys.argv[1])
+sys.exit(0 if "user.vmia.capability" in names and "security.capability" not in names else 1)' "$1"
+}
+if selected shadow-cred-fcaps; then
+    dir=$cred_base/cred-fcaps
+    rm -rf "$dir"
+    mkdir -m 755 "$dir"
+    cp "$out/cred" "$dir/cred" # a file of its own, in a directory every user may search
+    chmod 755 "$dir/cred"
+    for case in native native-tmpfs native-nosuid on off tmpfs nosuid uncaged; do mkdir -m 755 "$dir/$case"; done
+    if [ "$(id -u)" = 0 ]; then
+        expect shadow-cred-fcaps-native 0 "$dir/cred" fcaps "$dir/native" 1 none
+        expect_line shadow-cred-fcaps-native stdout PASSED
+        if mount -t tmpfs fcaps-probe "$dir/native-tmpfs" 2>/dev/null && umount "$dir/native-tmpfs"; then
+            expect shadow-cred-fcaps-native-tmpfs 0 "$dir/cred" fcaps "$dir/native-tmpfs" 1 tmpfs
+            expect shadow-cred-fcaps-native-nosuid 0 "$dir/cred" fcaps "$dir/native-nosuid" 0 tmpfs-nosuid
+        else
+            printf 'shadow-cred-fcaps-native-tmpfs: skipped (the host does not let root mount a tmpfs)\n'
+        fi
+    else
+        printf 'shadow-cred-fcaps-native: skipped (needs root to set file capabilities natively)\n'
+    fi
+    expect shadow-cred-fcaps-on 0 cred --allow-setuid -- fcaps "$dir/on" 1 none
+    expect_line shadow-cred-fcaps-on stdout 'ok fcaps-exec-honored'
+    expect shadow-cred-fcaps-off 0 cred -- fcaps "$dir/off" 0 none
+    expect_line shadow-cred-fcaps-off stdout 'ok fcaps-exec-ignored'
+    expect shadow-cred-fcaps-uncaged 0 cred --allow-setuid --debug no-seccomp -- fcaps "$dir/uncaged" 1 none
+    expect shadow-cred-fcaps-tmpfs 0 cred --allow-setuid -- fcaps "$dir/tmpfs" 1 tmpfs
+    expect shadow-cred-fcaps-nosuid 0 cred --allow-setuid -- fcaps "$dir/nosuid" 0 tmpfs-nosuid
+    expect shadow-cred-fcaps-host-record 0 host_caps "$dir/on/fcaps-data"
+    rm -rf "$dir"
+fi
 # The CI runner's service runs with systemd's RestrictSUIDSGID=yes, as an ordinary user: a host call
 # that would give a file a set-ID bit is EPERM. As root, the worker drops to nobody and runs under
 # the same filter (restrict_suid.c), and the checks above must pass all the same.

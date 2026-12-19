@@ -6,6 +6,7 @@
 #include "core/linux_errno.h"
 #include "core/guest.h"
 #include "core/fd/sys_file.h"
+#include "core/task/sys_cred.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -104,6 +105,32 @@ static int prepend(KernelExec *exec, size_t count, char *const front[], size_t d
     return 0;
 }
 
+// get_file_caps: the capabilities of the ELF file exec->file, read only where they may count (the
+// instance honors set-ID bits and file capabilities, and the mount is not nosuid), and whether
+// execve may go on with them. 0, or the error execve fails with: -LINUX_EINVAL for a value Linux
+// cannot read, -LINUX_EPERM for capabilities the bounding set withholds from a program that relies
+// on its effective bit. Linux fails on any other error reading the attribute too; here the host's
+// errors (a file whose attribute the host cannot read) leave the file without capabilities.
+static int exec_caps(KernelExec *exec) {
+    exec->has_caps = 0;
+    if (!kernel_identity()->allow_setuid || exec->nosuid) return 0;
+    const GuestFdResource *resource = guest_file_resource(exec->file);
+    unsigned char value[64];
+    int64_t got = -LINUX_EOPNOTSUPP;
+    if (resource && resource->ops && resource->ops->getxattr)
+        got = resource->ops->getxattr(resource->metadata, KERNEL_FILE_CAPS_XATTR, value, sizeof(value));
+    else if (resource && resource->ops && resource->ops->xattr)
+        got = resource->ops->xattr(resource->metadata, KXATTR_GET, KERNEL_FILE_CAPS_XATTR, value, sizeof(value), 0);
+    if (got == -LINUX_ERANGE) return -LINUX_EINVAL; // larger than any revision
+    if (got < 0) return 0;
+    int owned = kernel_cred_file_caps(kernel_current, value, (size_t)got, &exec->caps);
+    if (owned <= 0) return owned;
+    exec->has_caps = 1;
+    KernelStat status;
+    if (kernel_file_stat(exec->file, &status)) return 0;
+    return kernel_cred_exec_check(kernel_current, &status, exec->nosuid, &exec->caps);
+}
+
 // Reads the file at exec->path, or exec->file when it is already open, then each "#!"
 // interpreter in turn, until a binary. Authorize the retained file before reading it.
 static int load(KernelFiles *files, KernelExec *exec) {
@@ -132,6 +159,7 @@ static int load(KernelFiles *files, KernelExec *exec) {
                                  &has_argument)) {
             exec->darwin_release_policy = release_policy;
             exec->nosuid = (kernel_files_mount_flags(files, guest_file_resource(exec->file)) & KERNEL_MOUNT_NOSUID) != 0;
+            if ((error = exec_caps(exec))) return error;
             // A file opened here is named as Linux names it, by the path its links lead to: that of
             // /bin/busybox for /bin/sh, of the program itself for /proc/self/exe.
             char named[KERNEL_PATH_MAX];

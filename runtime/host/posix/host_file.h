@@ -135,6 +135,9 @@ void host_file_set_futimens_broker(int (*fn)(int fd, const struct timespec times
 // vmia's own attributes (the owner record, the probe, Darwin's directory flags and storage labels)
 // are under this prefix: the guest never sees, sets or removes one.
 #define HOST_INTERNAL_XATTR_PREFIX "user.vmia."
+// The guest's security.capability of a host file (host_xattr_at; refactor/15-credentials.md,
+// section 26): the record, which the guest sees as security.capability, in place of the host's own.
+#define HOST_FILE_CAPS_XATTR "user.vmia.capability"
 int host_xattr_is_internal(const char *name);
 typedef ssize_t (*HostXattrBroker)(int dir, const char *name, int nofollow, KernelXattrOperation op,
                                    const char *attribute, void *value, size_t size, unsigned flags);

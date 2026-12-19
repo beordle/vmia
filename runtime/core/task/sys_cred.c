@@ -118,19 +118,100 @@ void kernel_cred_adopt(KernelTask *task) {
     }
 }
 
-void kernel_cred_on_exec(KernelTask *task, const KernelStat *file, int nosuid) {
+// The program's stat as `task`'s user namespace sees it: a set-ID bit whose id it does not map
+// does not count.
+static const KernelStat *exec_view(KernelTask *task, const KernelStat *file, KernelStat *status) {
+    if (!file || !kernel_task_cred(task)->user_namespace) return file;
+    *status = *file;
+    if (translate_id(task, KERNEL_UID_MAP, status->uid, 1) == UINT32_MAX) status->mode &= ~04000u;
+    if (translate_id(task, KERNEL_GID_MAP, status->gid, 1) == UINT32_MAX) status->mode &= ~02000u;
+    return status;
+}
+
+int kernel_cred_exec_check(KernelTask *task, const KernelStat *file, int nosuid, const KernelFileCaps *caps) {
+    KernelCredentials cred = *kernel_task_cred(task);
+    KernelStat status;
+    int secure = 0;
+    return kernel_cred_exec(&cred, exec_view(task, file, &status), caps, kernel_cred_canonical_id(task, KERNEL_UID_MAP, 0),
+                            nosuid, &secure);
+}
+
+void kernel_cred_on_exec(KernelTask *task, const KernelStat *file, int nosuid, const KernelFileCaps *caps) {
     KernelCredentials cred = *kernel_task_cred(task);
     int secure = 0;
     KernelStat status;
-    if (file && cred.user_namespace) {
-        status = *file;
-        if (translate_id(task, KERNEL_UID_MAP, status.uid, 1) == UINT32_MAX) status.mode &= ~04000u;
-        if (translate_id(task, KERNEL_GID_MAP, status.gid, 1) == UINT32_MAX) status.mode &= ~02000u;
-        file = &status;
-    }
-    kernel_cred_exec(&cred, file, kernel_cred_canonical_id(task, KERNEL_UID_MAP, 0), nosuid, &secure);
+    // kernel_cred_exec_check said yes; should it not now, the file runs without its capabilities.
+    if (kernel_cred_exec(&cred, exec_view(task, file, &status), caps, kernel_cred_canonical_id(task, KERNEL_UID_MAP, 0),
+                         nosuid, &secure))
+        (void)kernel_cred_exec(&cred, exec_view(task, file, &status), NULL,
+                               kernel_cred_canonical_id(task, KERNEL_UID_MAP, 0), nosuid, &secure);
     task->secure_exec = secure;
     kernel_cred_commit(task, &cred);
+}
+
+// ---- File capabilities (security.capability) -------------------------------------------------------
+
+// rootid_owns_currentns, for `task`.
+static int root_owns(const KernelTask *task, uint32_t rootid) {
+    KernelUserNamespaceId ns = kernel_task_cred(task)->user_namespace;
+    if (!ns) return rootid == 0;
+    KernelProcessTable *table = kernel_process_table(task->process);
+    if (!table) return 0;
+    kernel_ptable_lock_word(table, &table->records->lock);
+    int owns = kernel_userns_root_owns(&table->records->user_namespaces, ns, rootid);
+    kernel_ptable_unlock_word(&table->records->lock);
+    return owns;
+}
+
+int kernel_cred_file_caps(KernelTask *task, const void *value, size_t size, KernelFileCaps *out) {
+    int error = kernel_file_caps_decode(value, size, out);
+    if (error) return error;
+    return root_owns(task, out->rootid);
+}
+
+// capable_wrt_inode_uidgid(CAP_SETFCAP): the capability in the caller's user namespace, and the
+// file's owner and group mapped there.
+static int may_set_caps(KernelTask *task, const KernelStat *file) {
+    if (!kernel_cred_effective_cap(kernel_task_cred(task), KERNEL_CAP_SETFCAP)) return 0;
+    return translate_id(task, KERNEL_UID_MAP, file->uid, 1) != UINT32_MAX &&
+           translate_id(task, KERNEL_GID_MAP, file->gid, 1) != UINT32_MAX;
+}
+
+int kernel_cred_file_caps_set(KernelTask *task, const KernelStat *file, unsigned char *value, size_t *size) {
+    if (!kernel_file_caps_settable(value, *size)) return -LINUX_EINVAL;
+    if (!may_set_caps(task, file)) return -LINUX_EPERM;
+    // The initial user namespace's root writes revision 2 as it is.
+    if (*size == KERNEL_FILE_CAPS_SIZE_2 && !kernel_task_cred(task)->user_namespace) return 0;
+    KernelFileCaps caps;
+    if (kernel_file_caps_decode(value, *size, &caps)) return -LINUX_EINVAL;
+    // The rootid the caller names (0 for revision 2) is its namespace's: the file keeps it canonical.
+    uint32_t rootid = kernel_cred_canonical_id(task, KERNEL_UID_MAP, caps.rootid);
+    if (rootid == UINT32_MAX) return -LINUX_EINVAL;
+    caps.revision = KERNEL_VFS_CAP_REVISION_3;
+    caps.rootid = rootid;
+    *size = kernel_file_caps_encode(&caps, value);
+    return 0;
+}
+
+int kernel_cred_file_caps_remove(KernelTask *task, const KernelStat *file) {
+    return may_set_caps(task, file) ? 0 : -LINUX_EPERM;
+}
+
+int64_t kernel_cred_file_caps_get(KernelTask *task, unsigned char *value, size_t size) {
+    KernelFileCaps caps;
+    if (kernel_file_caps_decode(value, size, &caps) || caps.revision == KERNEL_VFS_CAP_REVISION_1)
+        return -LINUX_EINVAL;
+    // A root the reader maps, other than its own root, is shown as revision 3 with that uid.
+    uint32_t mapped = translate_id(task, KERNEL_UID_MAP, caps.rootid, 1);
+    if (mapped != UINT32_MAX && mapped != 0) {
+        caps.revision = KERNEL_VFS_CAP_REVISION_3;
+        caps.rootid = mapped;
+        return (int64_t)kernel_file_caps_encode(&caps, value);
+    }
+    if (!root_owns(task, caps.rootid)) return -LINUX_EOVERFLOW;
+    caps.revision = KERNEL_VFS_CAP_REVISION_2;
+    caps.rootid = 0;
+    return (int64_t)kernel_file_caps_encode(&caps, value);
 }
 
 // ---- Ids ------------------------------------------------------------------------------------------

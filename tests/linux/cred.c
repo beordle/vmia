@@ -32,6 +32,18 @@
 //   cred set-owner-attribute FILE UID GID
 //                        run natively: waits for FILE.ready, then writes the owner attribute
 //                        user.vmia.owner of FILE as UID:GID itself
+//   cred fcaps DIR HONORED MOUNT
+//                        file capabilities (security.capability), as root, in DIR (MOUNT "none"), or
+//                        in a tmpfs mounted on DIR (MOUNT "tmpfs", or "tmpfs-nosuid" with MS_NOSUID):
+//                        setxattr's checks of a value and of CAP_SETFCAP, the revision 3 rootid, and
+//                        what a non-root user's execve of a copy of this program gets (CapPrm,
+//                        CapEff and AT_SECURE): with HONORED 1 the file's capabilities (Linux on a
+//                        mount without nosuid; vmia with --allow-setuid), with 0 none (nosuid;
+//                        vmia without --allow-setuid). Then that a write, a truncation and a chown
+//                        remove them, and that a write by a user without CAP_FSETID removes the
+//                        set-user-ID bit. DIR/fcaps-data keeps capabilities after (MOUNT "none")
+//   cred capstatus       print "prm=P eff=E secure=A", the capability sets in hex (from
+//                        /proc/self/status) and AT_SECURE
 //   cred xattr DIR CAPS  extended attributes of DIR/attributes (made) and of a symbolic link to it:
 //                        the descriptor calls (f*xattr), the path calls and the l* calls, with
 //                        user.* names, values of 3000 and 60000 bytes (what the file system takes),
@@ -49,6 +61,7 @@
 #include <string.h>
 #include <sys/auxv.h>
 #include <sys/fsuid.h>
+#include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -75,7 +88,8 @@ static int finish(void) {
 
 // ---- Capabilities, as the system calls take them -------------------------------------------------
 
-enum { CAP_V3 = 0x20080522, CAP_CHOWN = 0, CAP_DAC_OVERRIDE = 1, CAP_KILL = 5, CAP_SETUID = 7, CAP_NET_RAW = 13 };
+enum { CAP_V3 = 0x20080522, CAP_CHOWN = 0, CAP_DAC_OVERRIDE = 1, CAP_KILL = 5, CAP_SETUID = 7, CAP_NET_RAW = 13,
+       CAP_SYS_NICE = 23, CAP_SETFCAP = 31 };
 
 typedef struct {
     uint32_t version;
@@ -812,6 +826,205 @@ static int run_setuid_exec(const char *where, int secure) {
     return finish();
 }
 
+// ---- File capabilities ------------------------------------------------------------------------------
+
+static unsigned long long status_hex(const char *key) {
+    FILE *status = fopen("/proc/self/status", "r");
+    char line[256];
+    unsigned long long value = ~0ull;
+    size_t length = strlen(key);
+    while (status && fgets(line, sizeof(line), status))
+        if (!strncmp(line, key, length) && line[length] == ':') value = strtoull(line + length + 1, NULL, 16);
+    if (status) fclose(status);
+    return value;
+}
+
+static int run_capstatus(void) {
+    printf("prm=%llx eff=%llx secure=%lu\n", status_hex("CapPrm"), status_hex("CapEff"), getauxval(AT_SECURE));
+    return 0;
+}
+
+enum { EXEC_AS_USER = 2000, NO_NEW_PRIVS = 1, DROP_SYS_NICE = 2 };
+
+// Runs `program capstatus` as uid and gid 2000, without supplementary groups (`how`: NO_NEW_PRIVS,
+// and DROP_SYS_NICE from the bounding set first). Its line in `line`; returns its exit status, or
+// 100 + errno when execve failed.
+static int exec_capstatus(const char *program, int how, char *line, size_t size) {
+    int pipe_fds[2];
+    line[0] = 0;
+    if (pipe(pipe_fds)) return -1;
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid == 0) {
+        dup2(pipe_fds[1], 1);
+        if ((how & DROP_SYS_NICE) && prctl(PR_CAPBSET_DROP, CAP_SYS_NICE, 0, 0, 0)) _exit(98);
+        if (setgroups(0, NULL) || setgid(EXEC_AS_USER) || setuid(EXEC_AS_USER)) _exit(99);
+        if ((how & NO_NEW_PRIVS) && prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) _exit(97);
+        execl(program, program, "capstatus", (char *)NULL);
+        _exit(100 + errno);
+    }
+    close(pipe_fds[1]);
+    ssize_t got = read(pipe_fds[0], line, size - 1);
+    line[got > 0 ? got : 0] = 0;
+    close(pipe_fds[0]);
+    int status = 0;
+    waitpid(pid, &status, 0);
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 200;
+}
+
+// Runs `child` as uid and gid 2000 (in_child's report).
+static int as_user(void) { return setgroups(0, NULL) || setgid(EXEC_AS_USER) || setuid(EXEC_AS_USER) ? -1 : 0; }
+
+static const char *fcaps_file;
+
+static int child_fcaps_unprivileged(const char *value) {
+    if (as_user()) return 9;
+    unsigned char back[32];
+    // Reading needs no privilege; writing needs CAP_SETFCAP, the file's owner or not.
+    if (getxattr(fcaps_file, "security.capability", back, sizeof(back)) != 20) return 1;
+    if (setxattr(fcaps_file, "security.capability", value, 20, 0) != -1 || errno != EPERM) return 2;
+    if (removexattr(fcaps_file, "security.capability") != -1 || errno != EPERM) return 3;
+    return 0;
+}
+
+static int child_fcaps_no_setfcap(const char *value) {
+    Caps caps;
+    if (get_caps(0, &caps)) return 9;
+    caps.effective &= ~BIT(CAP_SETFCAP);
+    if (set_caps(&caps)) return 8;
+    if (setxattr(fcaps_file, "security.capability", value, 20, 0) != -1 || errno != EPERM) return 1;
+    return 0;
+}
+
+static int child_fcaps_write(const char *unused) {
+    (void)unused;
+    if (as_user()) return 9;
+    int fd = open(fcaps_file, O_WRONLY | O_APPEND);
+    return fd >= 0 && write(fd, "", 1) == 1 && !close(fd) ? 0 : 1;
+}
+
+static int has_caps(const char *file) {
+    unsigned char back[32];
+    errno = 0;
+    return getxattr(file, "security.capability", back, sizeof(back)) > 0 ? 1 : errno == ENODATA ? 0 : -1;
+}
+
+static int run_fcaps(const char *where, int honored, const char *mount_kind) {
+    int mounted = strcmp(mount_kind, "none") != 0;
+    if (mounted && mount("fcaps", where, "tmpfs", !strcmp(mount_kind, "tmpfs-nosuid") ? MS_NOSUID : 0, "mode=755")) {
+        report("fcaps-mount", 0, mount_kind);
+        return finish();
+    }
+    char program[600], data[600], line[200], want[200];
+    snprintf(program, sizeof(program), "%s/fcaps-prog", where);
+    snprintf(data, sizeof(data), "%s/fcaps-data", where);
+    unlink(program);
+    unlink(data);
+    fcaps_file = program;
+    const uint64_t granted = BIT(CAP_SYS_NICE) | BIT(CAP_NET_RAW);
+    // Revision 2, effective; revision 2 without the effective bit; revision 3 with rootids 0 and 1000.
+    uint32_t v2[5] = {0x02000001, (uint32_t)granted, 0, 0, 0}, v2_quiet[5] = {0x02000000, (uint32_t)granted, 0, 0, 0};
+    uint32_t v3_root[6] = {0x03000001, (uint32_t)granted, 0, 0, 0, 0}, v3_other[6] = {0x03000001, (uint32_t)granted, 0, 0, 0, 1000};
+    uint32_t v1[3] = {0x01000001, (uint32_t)granted, 0}, v4[5] = {0x04000001, (uint32_t)granted, 0, 0, 0};
+    unsigned char back[64];
+    int fd = open(data, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    report("fcaps-made", !copy_self(program) && fd >= 0 && write(fd, "data", 4) == 4 && !close(fd), "copy");
+
+    // setxattr: what it takes, and what it gives back.
+    report("fcaps-set", !setxattr(program, "security.capability", v2, sizeof(v2), 0), "setxattr");
+    report("fcaps-get", getxattr(program, "security.capability", back, sizeof(back)) == 20 && !memcmp(back, v2, 20),
+           "getxattr");
+    report("fcaps-get-size", getxattr(program, "security.capability", NULL, 0) == 20, "getxattr size");
+    report("fcaps-get-erange", getxattr(program, "security.capability", back, 19) < 0 && errno == ERANGE, "getxattr small");
+    static char list[4096];
+    ssize_t listed = listxattr(program, list, sizeof(list));
+    report("fcaps-listed", listed > 0 && list_has(list, listed, "security.capability"), "listxattr");
+    report("fcaps-bad-short", setxattr(program, "security.capability", v2, 3, 0) < 0 && errno == EINVAL, "3 bytes");
+    report("fcaps-bad-v1", setxattr(program, "security.capability", v1, sizeof(v1), 0) < 0 && errno == EINVAL, "revision 1");
+    uint32_t v2_long[6] = {v2[0], v2[1], 0, 0, 0, 0};
+    report("fcaps-bad-size", setxattr(program, "security.capability", v2_long, sizeof(v2_long), 0) < 0 && errno == EINVAL,
+           "revision 2 of 24 bytes");
+    report("fcaps-bad-revision", setxattr(program, "security.capability", v4, sizeof(v4), 0) < 0 && errno == EINVAL,
+           "revision 4");
+    // Revision 3 with the initial namespace's root reads back as revision 2; another rootid as itself.
+    report("fcaps-v3-root", !setxattr(program, "security.capability", v3_root, sizeof(v3_root), 0) &&
+                                getxattr(program, "security.capability", back, sizeof(back)) == 20 && !memcmp(back, v2, 20),
+           "revision 3, rootid 0");
+    report("fcaps-v3-other", !setxattr(program, "security.capability", v3_other, sizeof(v3_other), 0) &&
+                                 getxattr(program, "security.capability", back, sizeof(back)) == 24 &&
+                                 !memcmp(back, v3_other, 24),
+           "revision 3, rootid 1000");
+    // Capabilities whose root is not this namespace's root count for no one.
+    int status = exec_capstatus(program, 0, line, sizeof(line));
+    report("fcaps-exec-other-root", !status && !strcmp(line, "prm=0 eff=0 secure=0\n"), line);
+
+    // A user's execve of the file: its capabilities where they count.
+    report("fcaps-set-again", !setxattr(program, "security.capability", v2, sizeof(v2), 0), "setxattr");
+    status = exec_capstatus(program, 0, line, sizeof(line));
+    if (honored) snprintf(want, sizeof(want), "prm=%llx eff=%llx secure=1\n", (unsigned long long)granted,
+                          (unsigned long long)granted);
+    else snprintf(want, sizeof(want), "prm=0 eff=0 secure=0\n");
+    report(honored ? "fcaps-exec-honored" : "fcaps-exec-ignored", !status && !strcmp(line, want), line);
+    // Without the effective bit: permitted, not effective, and secure all the same.
+    report("fcaps-set-quiet", !setxattr(program, "security.capability", v2_quiet, sizeof(v2_quiet), 0), "setxattr");
+    status = exec_capstatus(program, 0, line, sizeof(line));
+    if (honored) snprintf(want, sizeof(want), "prm=%llx eff=0 secure=1\n", (unsigned long long)granted);
+    report("fcaps-exec-not-effective", !status && !strcmp(line, want), line);
+    // no_new_privs: nothing gained, but the effective bit still makes it a secure exec.
+    report("fcaps-set-nnp", !setxattr(program, "security.capability", v2, sizeof(v2), 0), "setxattr");
+    status = exec_capstatus(program, NO_NEW_PRIVS, line, sizeof(line));
+    report("fcaps-exec-no-new-privs", !status && !strcmp(line, honored ? "prm=0 eff=0 secure=1\n" : want), line);
+    // A capability the bounding set withholds from a program relying on its effective bit: no execve.
+    status = exec_capstatus(program, DROP_SYS_NICE, line, sizeof(line));
+    snprintf(want, sizeof(want), "status %d: %s", status, line);
+    report("fcaps-exec-bounding", honored ? status == 100 + EPERM : !status && !strcmp(line, "prm=0 eff=0 secure=0\n"),
+           want);
+
+    // Who may set them: CAP_SETFCAP, not the file's owner.
+    if (chown(program, EXEC_AS_USER, EXEC_AS_USER)) report("fcaps-chown", 0, "chown");
+    report("fcaps-chown-removes", has_caps(program) == 0, "still there after chown");
+    report("fcaps-set-owned", !setxattr(program, "security.capability", v2, sizeof(v2), 0), "setxattr");
+    in_child("fcaps-unprivileged", child_fcaps_unprivileged, (const char *)v2);
+    in_child("fcaps-no-setfcap", child_fcaps_no_setfcap, (const char *)v2);
+
+    // A write removes them, a read does not; so do a truncation and an O_TRUNC open.
+    fd = open(program, O_RDONLY);
+    report("fcaps-read-keeps", fd >= 0 && read(fd, back, 16) == 16 && !close(fd) && has_caps(program) == 1, "read");
+    in_child("fcaps-write", child_fcaps_write, NULL);
+    report("fcaps-write-removes", has_caps(program) == 0, "still there after the owner's write");
+    report("fcaps-set-root-write", !setxattr(program, "security.capability", v2, sizeof(v2), 0), "setxattr");
+    fd = open(program, O_WRONLY | O_APPEND);
+    report("fcaps-root-write-removes", fd >= 0 && write(fd, "", 1) == 1 && !close(fd) && has_caps(program) == 0,
+           "still there after root's write");
+    report("fcaps-set-data", !setxattr(data, "security.capability", v2, sizeof(v2), 0), "setxattr");
+    fd = open(data, O_WRONLY);
+    report("fcaps-ftruncate-removes", fd >= 0 && !ftruncate(fd, 2) && !close(fd) && has_caps(data) == 0, "ftruncate");
+    report("fcaps-set-data-again", !setxattr(data, "security.capability", v2, sizeof(v2), 0), "setxattr");
+    fd = open(data, O_WRONLY | O_TRUNC);
+    report("fcaps-o-trunc-removes", fd >= 0 && !close(fd) && has_caps(data) == 0, "O_TRUNC");
+    report("fcaps-remove", !setxattr(data, "security.capability", v2, sizeof(v2), 0) &&
+                               !removexattr(data, "security.capability") && has_caps(data) == 0 &&
+                               removexattr(data, "security.capability") < 0 && errno == ENODATA,
+           "removexattr");
+
+    // should_remove_suid: a write by a user without CAP_FSETID takes the set-user-ID bit; root's does not.
+    struct stat st;
+    report("fcaps-setuid-made", !chown(program, EXEC_AS_USER, EXEC_AS_USER) && !chmod(program, 04755), "chmod");
+    fd = open(program, O_WRONLY | O_APPEND);
+    report("fcaps-setuid-root-write-keeps", fd >= 0 && write(fd, "", 1) == 1 && !close(fd) && !stat(program, &st) &&
+                                                (st.st_mode & 07777) == 04755,
+           "root's write");
+    in_child("fcaps-setuid-write", child_fcaps_write, NULL);
+    report("fcaps-setuid-write-removes", !stat(program, &st) && (st.st_mode & 07777) == 0755, "the user's write");
+
+    unlink(program);
+    // In a host directory, a file that keeps its capabilities, for the host's side of the check (run.sh).
+    if (mounted) unlink(data);
+    else report("fcaps-kept", !setxattr(data, "security.capability", v2, sizeof(v2), 0), "setxattr");
+    if (mounted && umount(where)) report("fcaps-umount", 0, where);
+    return finish();
+}
+
 static int run_unreadable(const char *file) {
     if (getuid() == 0 && (setgroups(0, NULL) || setgid(1000) || setuid(1000))) return 1;
     errno = 0;
@@ -834,6 +1047,8 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "chown-refused") && argc == 3) return run_chown_refused(argv[2]);
     if (!strcmp(mode, "setuid-exec") && argc == 4) return run_setuid_exec(argv[2], atoi(argv[3]));
     if (!strcmp(mode, "whoami")) return run_whoami();
+    if (!strcmp(mode, "capstatus")) return run_capstatus();
+    if (!strcmp(mode, "fcaps") && argc == 5) return run_fcaps(argv[2], atoi(argv[3]), argv[4]);
     if (!strcmp(mode, "xattr") && argc == 4) return run_xattr(argv[2], atoi(argv[3]));
     if (!strcmp(mode, "unreadable") && argc == 3) return run_unreadable(argv[2]);
     if (!strcmp(mode, "owner-cache") && argc == 5)

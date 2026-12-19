@@ -264,6 +264,44 @@ int kernel_files_stat_at(KernelFiles *files, const GuestMemory *memory, int dirf
 
 static const KernelCredentials *caller(void) { return kernel_cred_current(); }
 
+// file_remove_privs, before a write or a truncation changes a regular file's bytes through the open
+// file `resource`: should_remove_suid takes the set-user-ID bit, and the set-group-ID bit with
+// group execute, from a writer without CAP_FSETID; security_inode_killpriv takes the file's
+// capabilities (security.capability) from any writer, root too, as Linux's commoncap does. The
+// file system's own primitives change the file: the writer needs no permission beyond its write.
+// Errors are not the write's (a file system without attributes has no capabilities to remove).
+static void remove_privileges(const GuestFdResource *resource) {
+    // Only a description that may write: another's write or truncation fails, changing nothing.
+    int flags = guest_resource_open_flags(resource);
+    if (flags < 0 || (flags & KOPEN_PATH) || (flags & KOPEN_ACCMODE) == KOPEN_RDONLY) return;
+    KernelStat status;
+    if (!resource->ops || !resource->ops->stat || resource->ops->stat(resource->metadata, &status) ||
+        (status.mode & MODE_TYPE) != MODE_REGULAR)
+        return;
+    uint32_t kill = status.mode & 04000u;
+    if ((status.mode & 02010u) == 02010u) kill |= 02000u;
+    int changed = 0;
+    if (kill && resource->ops->chmod && !kernel_cred_capable(caller(), KERNEL_CAP_FSETID))
+        changed = !resource->ops->chmod(resource->metadata, status.mode & 07777u & ~kill);
+    if (resource->ops->xattr &&
+        resource->ops->xattr(resource->metadata, KXATTR_GET, KERNEL_FILE_CAPS_XATTR, NULL, 0, 0) >= 0)
+        changed |= !resource->ops->xattr(resource->metadata, KXATTR_REMOVE, KERNEL_FILE_CAPS_XATTR, NULL, 0, 0);
+    if (changed) kernel_files_file_changed(&status);
+}
+
+static int any_bytes(const GuestIOVec *vectors, size_t count) {
+    for (size_t index = 0; index < count; ++index)
+        if (vectors[index].length) return 1;
+    return 0;
+}
+
+// The same, once per open file description: its first write. A set-ID bit or a capability that
+// another description gives the file afterwards stays through this one's later writes (Linux's
+// S_NOSEC is the inode's; refactor/90-known-defects.md).
+static void remove_privileges_once(GuestFileDescription *file) {
+    if (!guest_file_privileges_removed(file)) remove_privileges(guest_file_resource(file));
+}
+
 int kernel_files_pipe(Instance *instance, GuestFdTable *files, const GuestMemory *memory,
                       uint64_t output, uint64_t flags) {
     if (flags & ~(uint64_t)(KOPEN_NONBLOCK | KOPEN_CLOEXEC)) return -LINUX_EINVAL;
@@ -649,6 +687,10 @@ again:
         kernel_opened_release(&opened);
         return error;
     }
+    // An existing file that O_TRUNC cut (handle_truncate, not for a file the open made) loses its
+    // set-ID bits and capabilities.
+    if ((kflags & KOPEN_TRUNC) && !creating)
+        remove_privileges(kernel_opened_resource(&opened));
     // A session leader without a controlling terminal takes the terminal it opens. What opened
     // with O_DIRECTORY is a directory: no need to ask (a host fstat per opendir).
     if (!opened.existing && !(kflags & (KOPEN_NOCTTY | KOPEN_PATH | KOPEN_DIRECTORY)))
@@ -1361,6 +1403,9 @@ static int64_t sys_fchown(KernelFiles *files, const uint64_t args[6]) {
     if ((error = chown_ids(args[1], args[2], &uid, &gid))) return error;
     if ((error = kernel_cred_may_chown(caller(), &status, &uid, &gid, &mode))) return error;
     error = resource->ops->chown(resource->metadata, uid, gid, mode);
+    // chown_common's ATTR_KILL_PRIV: a file that is not a directory loses its capabilities.
+    if (!error && !is_directory(&status) && resource->ops->xattr)
+        (void)resource->ops->xattr(resource->metadata, KXATTR_REMOVE, KERNEL_FILE_CAPS_XATTR, NULL, 0, 0);
     if (!error) kernel_files_file_changed(&status);
     return error;
 }
@@ -1401,6 +1446,10 @@ static int64_t sys_fchownat(KernelFiles *files, const GuestMemory *memory, const
     if (!error)
         error = mount->ops->chown ? mount->ops->chown(mount->fs, path.node, path.rest, uid, gid, mode, nofollow)
                                   : -LINUX_EPERM;
+    // chown_common's ATTR_KILL_PRIV, as fchown; a FUSE daemon decides for itself.
+    if (!error && !is_directory(&status) && (status.mode & MODE_TYPE) != MODE_LINK && !decides_itself(&path) &&
+        mount->ops->removexattr)
+        (void)mount->ops->removexattr(mount->fs, path.node, path.rest, nofollow, KERNEL_FILE_CAPS_XATTR);
     if (!error) kernel_path_changed(&path);
     kernel_path_release(&path);
     return error;
@@ -1688,6 +1737,7 @@ static int64_t transfer_at(const GuestMemory *memory, GuestFdResource resource, 
 
 int64_t kernel_files_transfer_at(GuestFileDescription *file, const GuestMemory *memory, const GuestIOVec *vectors,
                                  size_t count, int writing, int64_t offset) {
+    if (writing && any_bytes(vectors, count)) remove_privileges_once(file);
     int atomic = guest_file_atomic_position(file) & KERNEL_POSITION_PREAD;
     if (atomic) guest_file_position_lock(file);
     int64_t result = transfer_at(memory, *guest_file_resource(file), vectors, count, writing, offset);
@@ -1759,6 +1809,8 @@ static int set_open_flags(const GuestFdResource *resource, unsigned flags) {
 static int64_t sys_ftruncate(KernelFiles *files, const uint64_t args[6]) {
     if ((int64_t)args[1] < 0) return -LINUX_EINVAL;
     WITH_SLOT(files, args[0], ftruncate, -LINUX_EINVAL)
+    // Not through a descriptor that cannot write (ftruncate's EINVAL, the file system's to say).
+    remove_privileges(resource);
     return resource->ops->ftruncate(object, (int64_t)args[1]);
 }
 
@@ -1793,6 +1845,7 @@ static int64_t sys_truncate(KernelFiles *files, const GuestMemory *memory, const
     int was_open = kernel_park_open(kernel_current);
     error = kernel_lease_break(kernel_current, resource, KOPEN_WRONLY);
     kernel_park_close(kernel_current, was_open);
+    if (!error) remove_privileges(resource);
     if (!error)
         error = resource->ops && resource->ops->ftruncate ? resource->ops->ftruncate(resource->metadata, (int64_t)args[1])
                                                           : -LINUX_EINVAL;
@@ -2364,6 +2417,17 @@ static int xattr_name(const GuestMemory *memory, uint64_t address, char *out) {
     return error;
 }
 
+// What a read of security.capability reads (more than any revision holds: a larger value is
+// -ERANGE, which no revision is), and what a write's value has room for.
+enum { FILE_CAPS_ROOM = 64 };
+
+// A setxattr or removexattr of security.capability on the file with stat `status`: CAP_SETFCAP
+// over it, and a set's value as the file system keeps it (kernel_cred_file_caps_set).
+static int file_caps_write(KernelFileCall op, const KernelStat *status, unsigned char *value, size_t *size) {
+    return op == KFILE_SETXATTR ? kernel_cred_file_caps_set(kernel_current, status, value, size)
+                                : kernel_cred_file_caps_remove(kernel_current, status);
+}
+
 static int64_t sys_xattr(KernelFiles *files, const GuestMemory *memory, KernelFileCall op, const uint64_t args[6]) {
     char name[KXATTR_NAME_MAX + 1] = "";
     int error = op == KFILE_LISTXATTR ? 0 : xattr_name(memory, args[1], name);
@@ -2375,11 +2439,22 @@ static int64_t sys_xattr(KernelFiles *files, const GuestMemory *memory, KernelFi
     if (op == KFILE_SETXATTR && (args[4] & ~(uint64_t)(KXATTR_CREATE | KXATTR_REPLACE)))
         return -LINUX_EINVAL;
     if (op != KFILE_SETXATTR && size > KXATTR_VALUE_MAX) size = KXATTR_VALUE_MAX;
-    unsigned char *buffer = op == KFILE_REMOVEXATTR ? NULL : malloc(size ? size : 1);
+    // File capabilities (core/task/sys_cred.h): a value is checked and rewritten for the file
+    // system on its way in, and as the reader sees it on its way out, which can change its size: a
+    // read reads the kept value whole, and `asked` is what the guest's buffer holds.
+    const int caps = op != KFILE_LISTXATTR && !strcmp(name, KERNEL_FILE_CAPS_XATTR);
+    const size_t asked = size;
+    if (caps && op == KFILE_GETXATTR) size = FILE_CAPS_ROOM;
+    size_t room = caps && op == KFILE_SETXATTR && size < FILE_CAPS_ROOM ? FILE_CAPS_ROOM : size;
+    unsigned char *buffer = op == KFILE_REMOVEXATTR ? NULL : malloc(room ? room : 1);
     if (op != KFILE_REMOVEXATTR && !buffer) return -LINUX_ENOMEM;
     if (op == KFILE_SETXATTR && size && get(memory, address, buffer, size)) {
         free(buffer);
         return -LINUX_EFAULT;
+    }
+    if (caps && op == KFILE_SETXATTR && !kernel_file_caps_settable(buffer, size)) {
+        free(buffer);
+        return -LINUX_EINVAL;
     }
     // The attribute that records a host file's owner is the kernel's, not the guest's (core/fd/owner.h).
     // Rootless storage labels can only be applied via the sandbox MAC syscall, not set/removed directly.
@@ -2413,6 +2488,11 @@ static int64_t sys_xattr(KernelFiles *files, const GuestMemory *memory, KernelFi
                                                          : KERNEL_DARWIN_SANDBOX_READ_XATTR, file, NULL, name);
         if (!result && restricted_acl)
             result = sandbox_open_file_access(files, KERNEL_DARWIN_SANDBOX_WRITE_ACL, file, NULL, NULL);
+        if (!result && caps && writing && file->ops && file->ops->xattr) {
+            KernelStat status;
+            result = stat_resource(file, &status);
+            if (!result) result = file_caps_write(op, &status, buffer, &size);
+        }
         if (result) goto finish;
         if (file->ops && file->ops->xattr) {
             KernelXattrOperation operation = op == KFILE_SETXATTR ? KXATTR_SET : op == KFILE_GETXATTR ? KXATTR_GET
@@ -2439,6 +2519,16 @@ static int64_t sys_xattr(KernelFiles *files, const GuestMemory *memory, KernelFi
     const KernelFsOps *ops = path.mount->ops;
     void *fs = path.mount->fs;
     result = -LINUX_EOPNOTSUPP;
+    if (caps && writing && !read_only(&path)) {
+        KernelStat status;
+        result = stat_resolved(&path, nofollow, &status);
+        if (!result) result = file_caps_write(op, &status, buffer, &size);
+        if (result) {
+            kernel_path_release(&path);
+            goto finish;
+        }
+        result = -LINUX_EOPNOTSUPP;
+    }
     switch (op) {
     case KFILE_SETXATTR:
         if (read_only(&path)) result = -LINUX_EROFS;
@@ -2457,6 +2547,10 @@ static int64_t sys_xattr(KernelFiles *files, const GuestMemory *memory, KernelFi
     }
     kernel_path_release(&path);
 finish:
+    if (caps && op == KFILE_GETXATTR) {
+        if (result >= 0) result = kernel_cred_file_caps_get(kernel_current, buffer, (size_t)result);
+        size = asked;
+    }
     if (result > 0 && size && (op == KFILE_GETXATTR || op == KFILE_LISTXATTR)) {
         if ((size_t)result > size) result = -LINUX_ERANGE;
         else if (put(memory, address, buffer, (size_t)result)) result = -LINUX_EFAULT;
@@ -2828,6 +2922,7 @@ int64_t kernel_files_transfer(KernelFiles *files, GuestFileDescription *file, co
     // A background group's read or write on its terminal (core/task/sys_process.h, "Terminals").
     int error = kernel_terminal_access(kernel_current, &resource, writing ? KERNEL_TERMINAL_WRITE : KERNEL_TERMINAL_READ);
     if (error) return error;
+    if (writing && any_bytes(vectors, count)) remove_privileges_once(file);
     int atomic = guest_file_atomic_position(file) & KERNEL_POSITION_ATOMIC;
     if (atomic) guest_file_position_lock(file);
     int64_t result = transfer_at_position(files, resource, memory, vectors, count, writing, scalar);

@@ -197,13 +197,13 @@ static void test_exec(void) {
     // Set-ID bits count only with --allow-setuid.
     CHECK_EQ(kernel_identity_setup(NULL, NULL), 0);
     KernelCredentials cred = user(1000);
-    kernel_cred_exec(&cred, &program, 0, 0, &secure);
+    kernel_cred_exec(&cred, &program, NULL, 0, 0, &secure);
     CHECK_EQ(cred.euid, 1000);
     CHECK_EQ(secure, 0);
 
     CHECK_EQ(kernel_identity_setup(NULL, "1"), 0);
     cred = user(1000);
-    kernel_cred_exec(&cred, &program, 0, 0, &secure);
+    kernel_cred_exec(&cred, &program, NULL, 0, 0, &secure);
     CHECK_EQ(cred.uid, 1000);
     CHECK_EQ(cred.euid, 0);
     CHECK_EQ(cred.suid, 0);
@@ -212,18 +212,18 @@ static void test_exec(void) {
 
     // Not on a nosuid mount, nor with no_new_privs.
     cred = user(1000);
-    kernel_cred_exec(&cred, &program, 0, 1, &secure);
+    kernel_cred_exec(&cred, &program, NULL, 0, 1, &secure);
     CHECK_EQ(cred.euid, 1000);
     CHECK_EQ(secure, 0);
     cred = user(1000);
     cred.no_new_privs = 1;
-    kernel_cred_exec(&cred, &program, 0, 0, &secure);
+    kernel_cred_exec(&cred, &program, NULL, 0, 0, &secure);
     CHECK_EQ(cred.euid, 1000);
 
     // Set-group-ID needs the group execute bit.
     KernelStat sgid = file(0102755, 0, 50);
     cred = user(1000);
-    kernel_cred_exec(&cred, &sgid, 0, 0, &secure);
+    kernel_cred_exec(&cred, &sgid, NULL, 0, 0, &secure);
     CHECK_EQ(cred.egid, 50);
     CHECK_EQ(cred.sgid, 50);
     CHECK_EQ(secure, 1);
@@ -231,13 +231,123 @@ static void test_exec(void) {
     // root running an ordinary file keeps its capabilities; the saved ids follow the effective.
     cred = root();
     KernelStat plain = file(0100755, 1000, 1000);
-    kernel_cred_exec(&cred, &plain, 0, 0, &secure);
+    kernel_cred_exec(&cred, &plain, NULL, 0, 0, &secure);
     CHECK_EQ(cred.cap_effective, KERNEL_CAP_FULL);
     CHECK_EQ(secure, 0);
     // A user's ambient-less exec leaves no capabilities.
     cred = user(1000);
-    kernel_cred_exec(&cred, &plain, 0, 0, &secure);
+    kernel_cred_exec(&cred, &plain, NULL, 0, 0, &secure);
     CHECK_EQ(cred.cap_permitted, 0);
+    CHECK_EQ(kernel_identity_setup(NULL, NULL), 0);
+}
+
+// File capabilities (security/commoncap.c): the attribute's revisions, and execve's arithmetic.
+static void test_file_caps(void) {
+    const uint64_t nice = KERNEL_CAP_BIT(KERNEL_CAP_SYS_NICE), raw = KERNEL_CAP_BIT(KERNEL_CAP_NET_RAW),
+                   high = KERNEL_CAP_BIT(KERNEL_CAP_SYSLOG);
+    KernelFileCaps caps;
+    unsigned char value[KERNEL_FILE_CAPS_SIZE_3];
+    // Revision 2: both words of each set, the effective bit.
+    caps = (KernelFileCaps){.revision = KERNEL_VFS_CAP_REVISION_2, .effective = 1, .permitted = nice | high,
+                            .inheritable = raw};
+    CHECK_EQ(kernel_file_caps_encode(&caps, value), 20);
+    CHECK_EQ(value[0], 1); // VFS_CAP_FLAGS_EFFECTIVE
+    CHECK_EQ(value[3], 2);
+    CHECK(kernel_file_caps_settable(value, 20));
+    CHECK(!kernel_file_caps_settable(value, 24)); // a revision of the wrong size
+    KernelFileCaps back;
+    CHECK_EQ(kernel_file_caps_decode(value, 20, &back), 0);
+    CHECK_EQ(back.permitted, nice | high);
+    CHECK_EQ(back.inheritable, raw);
+    CHECK_EQ(back.effective, 1);
+    CHECK_EQ(back.rootid, 0);
+    CHECK_EQ(kernel_file_caps_decode(value, 24, &back), -LINUX_EINVAL);
+    CHECK_EQ(kernel_file_caps_decode(value, 3, &back), -LINUX_EINVAL);
+    // Revision 3 carries its root; revision 1 has one word, and setxattr no longer takes it.
+    caps.revision = KERNEL_VFS_CAP_REVISION_3;
+    caps.rootid = 100000;
+    CHECK_EQ(kernel_file_caps_encode(&caps, value), 24);
+    CHECK(kernel_file_caps_settable(value, 24));
+    CHECK_EQ(kernel_file_caps_decode(value, 24, &back), 0);
+    CHECK_EQ(back.rootid, 100000);
+    caps.revision = KERNEL_VFS_CAP_REVISION_1;
+    CHECK_EQ(kernel_file_caps_encode(&caps, value), 12);
+    CHECK(!kernel_file_caps_settable(value, 12));
+    CHECK_EQ(kernel_file_caps_decode(value, 12, &back), 0);
+    CHECK_EQ(back.permitted, nice); // the high word is not there
+    value[3] = 4; // no such revision
+    CHECK_EQ(kernel_file_caps_decode(value, 12, &back), -LINUX_EINVAL);
+
+    KernelStat program = file(0100755, 0, 0);
+    KernelFileCaps granted = {.revision = KERNEL_VFS_CAP_REVISION_2, .effective = 1, .permitted = nice | raw};
+    int secure = -1;
+    // Ignored where set-ID bits are: without --allow-setuid, and on a nosuid mount.
+    CHECK_EQ(kernel_identity_setup(NULL, NULL), 0);
+    KernelCredentials cred = user(1000);
+    CHECK_EQ(kernel_cred_exec(&cred, &program, &granted, 0, 0, &secure), 0);
+    CHECK_EQ(cred.cap_permitted, 0);
+    CHECK_EQ(secure, 0);
+    CHECK_EQ(kernel_identity_setup(NULL, "1"), 0);
+    cred = user(1000);
+    CHECK_EQ(kernel_cred_exec(&cred, &program, &granted, 0, 1, &secure), 0);
+    CHECK_EQ(cred.cap_permitted, 0);
+    // pP' = (X & fP) | (pI & fI), pE' = pP' with the effective bit, and AT_SECURE.
+    cred = user(1000);
+    CHECK_EQ(kernel_cred_exec(&cred, &program, &granted, 0, 0, &secure), 0);
+    CHECK_EQ(cred.cap_permitted, nice | raw);
+    CHECK_EQ(cred.cap_effective, nice | raw);
+    CHECK_EQ(cred.euid, 1000);
+    CHECK_EQ(secure, 1);
+    // Without the effective bit the effective set is the ambient one.
+    KernelFileCaps quiet = granted;
+    quiet.effective = 0;
+    cred = user(1000);
+    CHECK_EQ(kernel_cred_exec(&cred, &program, &quiet, 0, 0, &secure), 0);
+    CHECK_EQ(cred.cap_permitted, nice | raw);
+    CHECK_EQ(cred.cap_effective, 0);
+    CHECK_EQ(secure, 1);
+    // The inheritable set passes only what the file's inheritable set names.
+    KernelFileCaps inherits = {.revision = KERNEL_VFS_CAP_REVISION_2, .inheritable = raw};
+    cred = user(1000);
+    cred.cap_inheritable = raw | nice;
+    CHECK_EQ(kernel_cred_exec(&cred, &program, &inherits, 0, 0, &secure), 0);
+    CHECK_EQ(cred.cap_permitted, raw);
+    CHECK_EQ(cred.cap_effective, 0);
+    // File capabilities cancel the ambient set.
+    cred = user(1000);
+    cred.cap_inheritable = cred.cap_permitted = cred.cap_ambient = high;
+    CHECK_EQ(kernel_cred_exec(&cred, &program, &quiet, 0, 0, &secure), 0);
+    CHECK_EQ(cred.cap_ambient, 0);
+    CHECK_EQ(cred.cap_permitted, nice | raw);
+    // The bounding set withholds one the effective bit relies on: execve fails, nothing changed.
+    cred = user(1000);
+    cred.cap_bounding &= ~nice;
+    KernelCredentials before = cred;
+    CHECK_EQ(kernel_cred_exec(&cred, &program, &granted, 0, 0, &secure), -LINUX_EPERM);
+    CHECK(!memcmp(&cred, &before, sizeof(cred)));
+    // ...but only then: without the bit, the file runs with what is left.
+    CHECK_EQ(kernel_cred_exec(&cred, &program, &quiet, 0, 0, &secure), 0);
+    CHECK_EQ(cred.cap_permitted, raw);
+    // no_new_privs: nothing gained, a secure exec all the same.
+    cred = user(1000);
+    cred.no_new_privs = 1;
+    CHECK_EQ(kernel_cred_exec(&cred, &program, &granted, 0, 0, &secure), 0);
+    CHECK_EQ(cred.cap_permitted, 0);
+    CHECK_EQ(cred.cap_effective, 0);
+    CHECK_EQ(secure, 1);
+    // Root gets everything whatever the file says; a set-user-ID-root file with capabilities, run
+    // by another user, only what the capabilities give.
+    cred = root();
+    CHECK_EQ(kernel_cred_exec(&cred, &program, &quiet, 0, 0, &secure), 0);
+    CHECK_EQ(cred.cap_effective, KERNEL_CAP_FULL);
+    CHECK_EQ(secure, 0);
+    KernelStat setuid_root = file(0104755, 0, 0);
+    cred = user(1000);
+    CHECK_EQ(kernel_cred_exec(&cred, &setuid_root, &quiet, 0, 0, &secure), 0);
+    CHECK_EQ(cred.euid, 0);
+    CHECK_EQ(cred.cap_permitted, nice | raw);
+    CHECK_EQ(cred.cap_effective, 0);
+    CHECK_EQ(secure, 1);
     CHECK_EQ(kernel_identity_setup(NULL, NULL), 0);
 }
 
@@ -425,6 +535,7 @@ int main(void) {
     test_fsuid();
     test_capabilities();
     test_exec();
+    test_file_caps();
     test_permission();
     test_owner_record();
     return check_result();

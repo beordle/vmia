@@ -264,7 +264,8 @@ Off by default: the bits are kept and shown, and `execve` ignores them, as on a 
 group execute the new effective gid the file's group, and `AT_SECURE` is 1 when the effective ids
 differ from the real ones afterwards or the program gained capabilities. A thread with
 `no_new_privs` ignores the bits. The setting is a flag of the process table's header, so every
-process of the instance sees it and a snapshot keeps it.
+process of the instance sees it and a snapshot keeps it. The same switch governs file capabilities
+(`security.capability`, section 26), as Linux's `nosuid` governs both.
 
 ## 7. Identities shown elsewhere
 
@@ -320,8 +321,8 @@ table's header, whatever the restoring worker's `--user` says.
 
 ## 11. What is left
 
-- The `nosuid` mount flag does not reach `execve` (`kernel_cred_on_exec` passes 0): a set-ID file
-  on a `nosuid` mount counts, with `--allow-setuid`.
+- File capabilities: what section 26 leaves out (a traced `execve`, writes through `mmap`, the
+  per-description memory of a removal, rootfs packs and Windows host directories without them).
 - A file the standard user owns without special bits has no record, so after the instance's
   standard user changes (another `--user`), those files change owner with it. That is the design
   (section 4), but a host directory shared by instances with different `--user` sees it.
@@ -914,3 +915,149 @@ Mach events remained pending on its workloop. `BiomeAgent` was restarting
 with exit code 133. The reserved-port correction removes a false crash and
 allows the graphical login prompt, but the desktop and Finder are not yet
 verified.
+
+## 26. 文件能力（`security.capability`）
+
+Linux 给程序特权的第二条路是文件能力：可执行文件的 `security.capability` 扩展属性
+（`struct vfs_cap_data`，小端）。ReDroid 10 的镜像靠它：`/system/bin/surfaceflinger` 以 system 用户运行，
+由文件能力得到 `CAP_SYS_NICE`；`run-as` 和 `simpleperf_app_runner` 得到 `CAP_SETUID|CAP_SETGID`。
+此前 vmia 的 `execve` 把每个文件都当作没有文件能力。现在 core/ 一次实现 Linux 的语义，每个宿主都一样。
+
+### 26.1 属性的格式（`core/task/cred.h`）
+
+| 版本 | 大小 | 内容 |
+| --- | --- | --- |
+| `VFS_CAP_REVISION_1` (0x01000000) | 12 | magic、permitted 低 32 位、inheritable 低 32 位 |
+| `VFS_CAP_REVISION_2` (0x02000000) | 20 | magic、两组 {permitted, inheritable}（低字、高字） |
+| `VFS_CAP_REVISION_3` (0x03000000) | 24 | 同 2，后跟 `rootid`：这组能力属于哪个用户命名空间的 root |
+
+magic 的最低位 `VFS_CAP_FLAGS_EFFECTIVE` 是文件的 effective 位。`kernel_file_caps_decode` 按
+`get_vfs_caps_from_disk` 读：版本未知或大小与版本不符是 `-EINVAL`，两组集合只留 Linux 有的位。
+`kernel_file_caps_settable` 是 `cap_convert_nscap` 的 `validheader`：`setxattr` 只收 20 字节的版本 2
+和 24 字节的版本 3（版本 1 读得出、写不进，同 Linux）。
+
+### 26.2 `execve`（`kernel_cred_exec`，`cap_bprm_creds_from_file`）
+
+`core/task/sys_exec.c` 在找到最终的 ELF 文件（脚本已换成解释器）之后、不可回头点之前读它的
+`security.capability`（`exec_caps`），并把能用的结果放进 `KernelExec.caps`；不可回头之后
+`exec_credentials` 交给 `kernel_cred_on_exec`。算法逐条照 `security/commoncap.c`：
+
+- 读的条件同 `get_file_caps`：`mnt_may_suid`。vmia 的 `mnt_may_suid` 是 `--allow-setuid` 且挂载不是
+  `nosuid`（第 6 节：不加 `--allow-setuid` 时 vmia 像整个实例都在 `nosuid` 挂载上；Linux 的 `nosuid`
+  同时管 set-ID 位和文件能力，所以文件能力跟着同一个开关）。不满足时根本不读，属性坏了也不影响 `execve`。
+- `rootid` 必须是调用者用户命名空间或某个祖先命名空间的 root（`rootid_owns_currentns`,
+  `kernel_userns_root_owns`），否则当作没有（`-ENODATA`）。版本 1、2 的 rootid 是 0。
+- `pP' = (X & fP) | (pI & fI)`；文件的 effective 位要求的 fP 有被边界集拦下的，`execve` 失败 `EPERM`
+  （`bprm_caps_from_vfs_caps`；在 `kernel_cred_exec_check` 里、不可回头之前判）。属性读得出但格式不对，
+  `execve` 失败 `EINVAL`，同 Linux。
+- `handle_privileged_root`：real 或 effective uid 是 root 时 `pP'` 是 bounding|inheritable，effective uid
+  是 root 时 effective 位为真；例外是带文件能力的 set-user-ID-root 程序被非 root 运行，只拿文件能力给的。
+- `no_new_privs`：有所得（ids 变了或 `pP'` 不是旧 `pP` 的子集）时 euid/egid 退回 real，`pP' &= pP`。
+  被跟踪（ptrace）时 Linux 的同样降级没有实现，set-ID 也没有（90-known-defects.md）。
+- 有文件能力或 ids 变了时 ambient 清空；`pP' |= pA'`；`pE' = fE ? pP' : pA'`。
+- `AT_SECURE`：ids 变了、euid/egid 不等于旧的 real，或者非 root 的 real uid 且（effective 位为真或
+  `pP'` 超出 `pA'`）。
+
+/proc 的 `CapPrm`、`CapEff` 和 `AT_SECURE` 就是这些值。
+
+### 26.3 `setxattr`、`getxattr`、`removexattr`（`core/fd/sys_file.c` 的 `sys_xattr`）
+
+名字是 `security.capability` 时，core/ 在文件系统之前做 Linux commoncap 做的事
+（`core/task/sys_cred.h`），文件系统只存值：
+
+- 写：值不是 20 字节版本 2 或 24 字节版本 3 是 `EINVAL`；没有 `CAP_SETFCAP`（调用者命名空间里的
+  effective 能力，且文件的 owner、group 在那里有映射，`capable_wrt_inode_uidgid`）是 `EPERM`，文件属主
+  也一样。初始命名空间里写版本 2 原样存；其余一律存成版本 3，rootid 换成规范 uid
+  （`cap_convert_nscap`）。rootid 没有映射是 `EINVAL`。
+- 删：同样要 `CAP_SETFCAP`。
+- 读：不要特权（VFS 对 `security.*` 不查文件权限）。存的值按读者改写（`cap_inode_getsecurity`）：rootid
+  在读者命名空间里映射到非 0 的 uid 时给版本 3 和那个 uid，属于读者的 root 时给版本 2，否则
+  `EOVERFLOW`；版本 1 是 `EINVAL`。所以读出的大小可能与存的不同：core/ 读进自己的缓冲再按调用者的
+  大小给（大小 0 是查询，不够是 `ERANGE`）。
+
+### 26.4 写入、截断、chown 去掉特权（`file_remove_privs`）
+
+Linux 在改文件内容之前（`write`、`pwrite`、`truncate`、`ftruncate`、`O_TRUNC` 打开已有的文件）调
+`file_remove_privs`：没有 `CAP_FSETID` 的写者去掉 set-user-ID 位，以及带组执行位时的 set-group-ID 位
+（`should_remove_suid`）；`security.capability` 不论谁写（root 也一样）都去掉
+（`security_inode_killpriv`）。`chown`（非目录）也去掉它（`ATTR_KILL_PRIV`）。vmia 此前两样都没做：
+chown 已经清 set-ID 位（`kernel_cred_may_chown`），写入什么都不清。
+
+现在 `remove_privileges`（`core/fd/sys_file.c`）用文件系统自己的原语（打开文件的 `stat`、`chmod`、
+`xattr`）做这两件事，不再查写者的权限；只对能写的描述（不是 `O_RDONLY`、`O_PATH`）、普通文件。
+Linux 用 inode 的 `S_NOSEC` 记住"已经没有可去的了"；vmia 每个打开的文件描述只在第一次非空写时查一次
+（`guest_file_privileges_removed`），省去每次写的 stat 和属性读（宿主文件上是系统调用，受困的 worker
+是经纪进程的往返）。`ftruncate`、`truncate`、`O_TRUNC` 每次都查。`fchown`、`chown`、`lchown` 之后删
+`security.capability`；FUSE 的守护进程自己决定。经 `mmap` 的写入、`copy_file_range`/`sendfile` 的目标
+不去特权（Linux 前者在缺页时、后者在 `file_modified` 里做）。
+
+### 26.5 存放：各文件系统
+
+| 文件系统 | 存在哪 |
+| --- | --- |
+| tmpfs | 节点的属性表，名字 `security.capability`（此前只收 `user.*`、`trusted.*`、`security.selinux`）；VFS 对 `security.*` 不查节点权限，tmpfs 也不查；快照带着属性 |
+| 宿主目录（Linux、macOS，`host/posix/host_file.c` 的 `host_xattr_at`） | vmia 的记录 `user.vmia.capability`，规则见下 |
+| overlayfs | 文件所在的层；向上复制（copy-up）把下层的 `security.capability` 复制到上层（`copy_file_caps`），chmod 一个下层程序不丢它的能力；以截断方式的复制不复制（写入马上会去掉）。其余属性仍不随复制上来（90-known-defects.md） |
+| rootfs 包（ELFROOT3，imagefs） | 不带扩展属性：包里的文件没有文件能力；`--upper` 之上设的在上层 |
+| Windows 宿主目录 | 没有来宾扩展属性（EA 只存 `VMIA.OWNER`）：`setxattr` 是 `EOPNOTSUPP`，文件没有文件能力 |
+| FUSE | 守护进程的 |
+
+**宿主目录的规则。** 来宾的 `security.capability` 永远不写进宿主文件自己的 `security.capability`，而写进
+vmia 的记录 `user.vmia.capability`（`HOST_FILE_CAPS_XATTR`，在 vmia 的隐藏前缀 `user.vmia.` 之下，
+来宾看不见、不能直接改）：
+
+1. 有记录时，记录就是来宾看到的值；空记录表示"没有"。
+2. 没有记录时，宿主文件自己的 `security.capability` 是来宾看到的值（只读）：`--root /` 下宿主给
+   `/usr/bin/ping` 的 `cap_net_raw+ep`，来宾照样看到、用 `--allow-setuid` 执行时照样得到——在来宾里。
+3. 写一律写记录（`XATTR_CREATE`、`XATTR_REPLACE` 按来宾看到的值判断）。删：宿主文件有自己的属性时把记录
+   写成空的（遮住宿主的），否则删记录。
+4. 列表：有记录时把它列成 `security.capability`（空记录不列），并隐去宿主自己的那一项；没有记录时列宿主的。
+
+为什么不在宿主允许时（以 root 运行 vmia）直接写宿主的属性：那样来宾给的能力就成了宿主给宿主程序的
+能力，和第 4 节"宿主文件从不带来宾给的 set-ID 位"是同一个问题；来宾的特权只在来宾里。代价是宿主工具
+（`getcap`）看不到来宾设的能力，宿主上直接执行那个文件也得不到——这正是要的。宿主内核在写入时
+去掉宿主自己的属性（它自己的 killpriv），来宾的去特权去掉记录，两边一致。
+
+记录是 `user.*` 属性，和属主记录一样要宿主用户对文件有写权限（读要读权限）：宿主用户拥有文件而缺这一位时
+借用一下属主的位（`lend_permission`）。受困的 worker 经经纪进程（`host/linux/broker.c` 的 `BIO_XATTR`）
+做属性调用，经纪进程照旧拒绝 `user.vmia.*` 名字：来宾的名字是 `security.capability`，映射发生在两边共用的
+`host_xattr_at` 里，所以受困与否行为相同（`shadow-cred-fcaps-uncaged`）。macOS 用同一份代码（编译过，
+没有运行）。
+
+`tests/android/unpack_layer.py` 把层的 tar 头 `SCHILY.xattr.security.capability` 写成这个记录，`cp -a`
+（`run_redroid_shadow.sh` 复制分区时）保留它。
+
+### 26.6 `nosuid` 找到 tmpfs 和 overlay
+
+`kernel_files_mount_flags` 原先只问挂载的 `owns`，tmpfs、overlay 没有，所以它们的 `nosuid`（来宾自己
+`mount -o nosuid` 的 tmpfs）从未到达 `execve`。现在找不到时用 `kernel_files_describe_file_mount` 的挂载：
+set-ID 位和文件能力在 `nosuid` 的 tmpfs 上都不算。
+
+### 26.7 检查
+
+- `tests/core/test_cred.c` `test_file_caps`：三个版本的编码、解码和 `settable`；`execve` 的算术：不开
+  `--allow-setuid`、`nosuid` 时忽略，fP 与边界集、fI 与 pI、effective 位、ambient 清空、边界集拦下时
+  `EPERM` 且凭据不变、`no_new_privs`、root、带文件能力的 set-user-ID-root。
+- `tests/linux/cred.c fcaps DIR HONORED MOUNT`（`run.sh` 的 `shadow-cred-fcaps-*`）：先以 root 在本机跑
+  （宿主目录、tmpfs、`nosuid` 的 tmpfs），作为基准；再在 vmia 里跑：宿主目录加/不加 `--allow-setuid`、
+  不受困、来宾 tmpfs、来宾 `nosuid` tmpfs。内容：`setxattr` 收什么、拒什么（3 字节、版本 1、24 字节的
+  版本 2、版本 4 都是 `EINVAL`），版本 3 的 rootid（0 读回版本 2；1000 读回原样且不给 uid 2000 任何能力），
+  uid 2000 执行时的 `CapPrm`、`CapEff`、`AT_SECURE`（有/无 effective 位、`no_new_privs`、边界集去掉
+  `CAP_SYS_NICE` 时 `EPERM`），没有 `CAP_SETFCAP` 的 `setxattr`/`removexattr` 是 `EPERM`（属主也是），
+  读不变、写（属主的和 root 的）、`ftruncate`、`O_TRUNC`、chown 去掉，没有 `CAP_FSETID` 的写去掉
+  set-user-ID 位而 root 的写不去。最后 `shadow-cred-fcaps-host-record` 在宿主上查：来宾设的能力在
+  `user.vmia.capability`，宿主的 `security.capability` 没有。
+- 已有的 `shadow-cred-xattr*`（以 root 时的 `security.capability` 读写删，与本机输出比较）不变地通过。
+
+### 26.8 ReDroid
+
+用新的 `unpack_layer.py` 解开的根、`--allow-setuid` 启动（`run_redroid_shadow.sh` 现在默认带它，
+`VMIA_ANDROID_ALLOW_SETUID=0` 不带）：`sys.boot_completed=1`，`/proc/$(pidof surfaceflinger)/status` 是
+`Uid 1000`、`CapPrm`/`CapEff` `0000000000800000`（`CAP_SYS_NICE`）；旧的构建同一个根是 0。默认带
+`--allow-setuid` 的理由：这个镜像是给会认 set-ID 位和文件能力的内核做的（还有 `/system/xbin/su` 4750），
+来宾的 init 本来就是 root，在来宾里认这些位不给来宾任何它的 root 没有的东西，也不给宿主任何东西。
+
+surfaceflinger 不再报 SCHED_FIFO 失败这一点没法用 logcat 比较：vmia 的 `sched_setscheduler`
+（`core/syscall.c`）对任何请求都返回 0、不查 `CAP_SYS_NICE`、仍是 `SCHED_OTHER`，所以旧构建也从未记过
+"Couldn't set SCHED_FIFO"；新旧两次启动的 logcat 在调度、能力相关的行上没有差别。`CAP_SYS_NICE` 现在
+实际起作用的地方是 `setpriority` 降 nice 和改别人的 CPU 亲和（`core/instance/process_table.c`）。
