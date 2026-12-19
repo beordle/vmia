@@ -2260,9 +2260,11 @@ static void vkGetPhysicalDeviceFormatProperties_impl(VmiaPhysDev *pd, uint32_t f
     // vkCmdCopyBufferToImage / vkCmdCopyImageToBuffer.
     uint32_t buf_feats = all & ~0x0038u;
     if (fmt == 107u || fmt == 108u || fmt == 109u) buf_feats |= 0x0008u;
-    // WebGPU core does not support 16-bit UNORM/SNORM textures (only vertex buffer formats);
-    // advertise 0 image tiling features so Mesa Zink promotes GL_R16/RG16/RGBA16 to a supported format.
-    if (fmt == 70u || fmt == 71u || fmt == 77u || fmt == 78u ||
+    // WebGPU core does not support 16-bit packed (4444/565/5551 = 1..8) or 16-bit UNORM/SNORM
+    // textures (only vertex buffer formats); advertise 0 image tiling features so Mesa Zink
+    // promotes GL_RGBA4/RGB5_A1/RGB565/R16/RG16/RGBA16 to a supported format.
+    if ((fmt >= 1u && fmt <= 8u) ||
+        fmt == 70u || fmt == 71u || fmt == 77u || fmt == 78u ||
         fmt == 84u || fmt == 85u || fmt == 91u || fmt == 92u) {
         p[0] = 0u;
         p[1] = 0u;

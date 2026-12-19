@@ -900,7 +900,7 @@ export class WebGPUVk {
         ? texture.createView({dimension: 'cube'})
         : arrayLayers > 1
           ? texture.createView({dimension: '2d-array'})
-          : (isDepth && format.includes('stencil'))
+          : (format.startsWith('depth') && format.includes('stencil'))
             ? texture.createView({aspect: 'depth-only'})
             : texture.createView();
     const isSampledDepth = isDepth && sampleCount === 1 && ((usageBits & 0x4) !== 0);
@@ -1408,6 +1408,38 @@ export class WebGPUVk {
               `fn _vmia_uf11(u: u32) -> f32 { let e = (u >> 6u) & 31u; let m = u & 63u; if (e == 0u) { return f32(m) * exp2(-20.0); } if (e == 31u) { return bitcast<f32>((255u << 23u) | (m << 17u)); } return bitcast<f32>(((e + 112u) << 23u) | (m << 17u)); }\n` +
               `fn _vmia_uf10(u: u32) -> f32 { let e = (u >> 5u) & 31u; let m = u & 31u; if (e == 0u) { return f32(m) * exp2(-19.0); } if (e == 31u) { return bitcast<f32>((255u << 23u) | (m << 18u)); } return bitcast<f32>(((e + 112u) << 23u) | (m << 18u)); }\n`;
             vsCode = helper + vsCode.replace(vsFnMatch[0], `${vsFnMatch[1]}${newP}${vsFnMatch[3]}\n${lets.join('\n')}\n`);
+            vsMod = this.#device.createShaderModule({code: vsCode});
+          }
+        }
+      }
+      // 6b2. Convert Vulkan USCALED/SSCALED integer vertex formats to f32 in VS (WebGPU has no *scaled formats)
+      if (desc.scaledVertLocs && desc.scaledVertLocs.length > 0 && vsCode) {
+        const scMap = new Map(desc.scaledVertLocs.map(x => [x.loc, x]));
+        const vsFnMatch = vsCode.match(/(@vertex\s+fn\s+\w+\s*\()([\s\S]*?)(\)\s*(?:->[\s\S]*?)?\{)/);
+        if (vsFnMatch) {
+          const lets = [];
+          const newP = vsFnMatch[2].replace(
+            /@location\((\d+)\)\s*(\w+)\s*:\s*(vec[234]<f32>|f32)/g,
+            (full, locStr, pname, ptype) => {
+              const info = scMap.get(Number(locStr));
+              if (!info) return full;
+              const raw = `_vmia_sc_${pname}`;
+              const sc = info.signed ? 'i32' : 'u32';
+              const inTy = info.comps <= 2 ? `vec2<${sc}>` : `vec4<${sc}>`;
+              const x = `f32(${raw}.x)`;
+              const y = info.comps >= 2 ? `f32(${raw}.y)` : '0.0';
+              const z = info.comps >= 3 ? `f32(${raw}.z)` : '0.0';
+              const w = info.comps >= 4 ? `f32(${raw}.w)` : '1.0';
+              const expr = ptype === 'vec4<f32>' ? `vec4<f32>(${x}, ${y}, ${z}, ${w})`
+                : ptype === 'vec3<f32>' ? `vec3<f32>(${x}, ${y}, ${z})`
+                : ptype === 'vec2<f32>' ? `vec2<f32>(${x}, ${y})`
+                : x;
+              lets.push(`    let ${pname}: ${ptype} = ${expr};`);
+              return `@location(${locStr}) ${raw}: ${inTy}`;
+            },
+          );
+          if (lets.length > 0) {
+            vsCode = vsCode.replace(vsFnMatch[0], `${vsFnMatch[1]}${newP}${vsFnMatch[3]}\n${lets.join('\n')}\n`);
             vsMod = this.#device.createShaderModule({code: vsCode});
           }
         }
@@ -2360,7 +2392,7 @@ export class WebGPUVk {
       @fragment fn fs(in: VSOut) -> @location(0) vec4<f32> {
         return textureSampleLevel(srcTex, srcSamp, vec3<f32>(in.uv, rect.zslice.x), 0.0);
       }
-    ` : (format.endsWith('uint') || format.endsWith('sint')) ? (() => {
+    ` : (format.endsWith('uint') || format.endsWith('sint') || format === 'stencil8') ? (() => {
       const sc = format.endsWith('sint') ? 'i32' : 'u32';
       return `
       struct BlitRect { uv: vec4<f32> };
@@ -2625,7 +2657,7 @@ export class WebGPUVk {
     }
     const uvRect = new Float32Array([flipX ? u1 : u0, flipY ? v1 : v0, flipX ? u0 : u1, flipY ? v0 : v1]);
     this.#device.queue.writeBuffer(this.#blitUbo, 0, uvRect);
-    const isIntDst = dst.format.endsWith('uint') || dst.format.endsWith('sint');
+    const isIntDst = dst.format.endsWith('uint') || dst.format.endsWith('sint') || dst.format === 'stencil8';
     const bgEntries = [
       {binding: 0, resource: {buffer: this.#blitUbo}},
       {binding: 1, resource: srcView},
@@ -3936,18 +3968,26 @@ export class WebGPUVk {
           switch (f) {
             case 9:   return 'unorm8x2'; // VK_FORMAT_R8_UNORM (padded)
             case 10:  return 'snorm8x2'; // VK_FORMAT_R8_SNORM (padded)
+            case 11:  return 'uint8x2';  // VK_FORMAT_R8_USCALED (converted in VS)
+            case 12:  return 'sint8x2';  // VK_FORMAT_R8_SSCALED (converted in VS)
             case 13:  return 'uint8x2';  // VK_FORMAT_R8_UINT (padded)
             case 14:  return 'sint8x2';  // VK_FORMAT_R8_SINT (padded)
             case 16:  return 'unorm8x2';
             case 17:  return 'snorm8x2';
+            case 18:  return 'uint8x2';  // VK_FORMAT_R8G8_USCALED (converted in VS)
+            case 19:  return 'sint8x2';  // VK_FORMAT_R8G8_SSCALED (converted in VS)
             case 20:  return 'uint8x2';
             case 21:  return 'sint8x2';
             case 23:  return 'unorm8x4'; // VK_FORMAT_R8G8B8_UNORM (3B stride repacked to 4B)
             case 24:  return 'snorm8x4'; // VK_FORMAT_R8G8B8_SNORM
+            case 25:  return 'uint8x4';  // VK_FORMAT_R8G8B8_USCALED (converted in VS)
+            case 26:  return 'sint8x4';  // VK_FORMAT_R8G8B8_SSCALED (converted in VS)
             case 27:  return 'uint8x4';  // VK_FORMAT_R8G8B8_UINT
             case 28:  return 'sint8x4';  // VK_FORMAT_R8G8B8_SINT
             case 37:  return 'unorm8x4';
             case 38:  return 'snorm8x4';
+            case 39:  return 'uint8x4';  // VK_FORMAT_R8G8B8A8_USCALED (converted in VS)
+            case 40:  return 'sint8x4';  // VK_FORMAT_R8G8B8A8_SSCALED (converted in VS)
             case 41:  return 'uint8x4';
             case 42:  return 'sint8x4';
             case 44:  return 'unorm8x4'; // VK_FORMAT_B8G8R8A8_UNORM (swizzled .bgra in VS)
@@ -3955,21 +3995,29 @@ export class WebGPUVk {
             case 65:  return 'uint32'; // VK_FORMAT_A2B10G10R10_SNORM_PACK32 (unpacked in VS)
             case 70:  return 'unorm16x2'; // VK_FORMAT_R16_UNORM (padded)
             case 71:  return 'snorm16x2'; // VK_FORMAT_R16_SNORM
+            case 72:  return 'uint16x2';  // VK_FORMAT_R16_USCALED (converted in VS)
+            case 73:  return 'sint16x2';  // VK_FORMAT_R16_SSCALED (converted in VS)
             case 74:  return 'uint16x2';  // VK_FORMAT_R16_UINT
             case 75:  return 'sint16x2';  // VK_FORMAT_R16_SINT
             case 76:  return 'float16x2'; // VK_FORMAT_R16_SFLOAT
             case 77:  return 'unorm16x2';
             case 78:  return 'snorm16x2';
+            case 79:  return 'uint16x2';  // VK_FORMAT_R16G16_USCALED (converted in VS)
+            case 80:  return 'sint16x2';  // VK_FORMAT_R16G16_SSCALED (converted in VS)
             case 81:  return 'uint16x2';
             case 82:  return 'sint16x2';
             case 83:  return 'float16x2';
             case 84:  return 'unorm16x4'; // VK_FORMAT_R16G16B16_UNORM (6B stride repacked to 8B)
             case 85:  return 'snorm16x4'; // VK_FORMAT_R16G16B16_SNORM
+            case 86:  return 'uint16x4';  // VK_FORMAT_R16G16B16_USCALED (converted in VS)
+            case 87:  return 'sint16x4';  // VK_FORMAT_R16G16B16_SSCALED (converted in VS)
             case 88:  return 'uint16x4';  // VK_FORMAT_R16G16B16_UINT
             case 89:  return 'sint16x4';  // VK_FORMAT_R16G16B16_SINT
             case 90:  return 'float16x4'; // VK_FORMAT_R16G16B16_SFLOAT
             case 91:  return 'unorm16x4';
             case 92:  return 'snorm16x4';
+            case 93:  return 'uint16x4';  // VK_FORMAT_R16G16B16A16_USCALED (converted in VS)
+            case 94:  return 'sint16x4';  // VK_FORMAT_R16G16B16A16_SSCALED (converted in VS)
             case 95:  return 'uint16x4';
             case 96:  return 'sint16x4';
             case 97:  return 'float16x4';
@@ -4000,6 +4048,18 @@ export class WebGPUVk {
         const bgraVertLocs = [];
         const snorm10VertLocs = [];
         const ufloat11VertLocs = [];
+        const scaledVertLocs = [];
+        const scaledInfo = f => (
+          f === 11 || f === 72 ? {signed: false, comps: 1}
+          : f === 12 || f === 73 ? {signed: true, comps: 1}
+          : f === 18 || f === 79 ? {signed: false, comps: 2}
+          : f === 19 || f === 80 ? {signed: true, comps: 2}
+          : f === 25 || f === 86 ? {signed: false, comps: 3}
+          : f === 26 || f === 87 ? {signed: true, comps: 3}
+          : f === 39 || f === 93 ? {signed: false, comps: 4}
+          : f === 40 || f === 94 ? {signed: true, comps: 4}
+          : null
+        );
         for (let i = 0; i < numVA; ++i) {
           const a = p + 136 + i * 16;
           const loc = view.getUint32(a + 0, true);
@@ -4009,6 +4069,8 @@ export class WebGPUVk {
           if (fmt === 44) bgraVertLocs.push(loc);
           if (fmt === 65) snorm10VertLocs.push(loc);
           if (fmt === 122) ufloat11VertLocs.push(loc);
+          const si = scaledInfo(fmt);
+          if (si) scaledVertLocs.push({loc, ...si});
           let entry = bySlot.get(slot);
           if (!entry) {
             entry = {arrayStride: 16, stepMode: 'vertex', attributes: []};
@@ -4084,6 +4146,7 @@ export class WebGPUVk {
           bgraVertLocs: bgraVertLocs.length > 0 ? bgraVertLocs : null,
           snorm10VertLocs: snorm10VertLocs.length > 0 ? snorm10VertLocs : null,
           ufloat11VertLocs: ufloat11VertLocs.length > 0 ? ufloat11VertLocs : null,
+          scaledVertLocs: scaledVertLocs.length > 0 ? scaledVertLocs : null,
         });
       },
       vk_begin_render_pass: rpPtr => {
