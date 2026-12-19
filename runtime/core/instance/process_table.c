@@ -1841,7 +1841,8 @@ int32_t kernel_ptable_thread_group(KernelProcessTable *table, int32_t tid) {
     lock(table);
     const KernelPidRecord *thread = find(table->records, tid);
     int32_t group = thread ? thread->tgid : 0;
-    const KernelPidRecord *process = group > 0 ? live_process(table->records, group) : NULL;
+    // A zombie too, until it is waited for, as Linux's find_task_by_vpid finds it.
+    const KernelPidRecord *process = group > 0 ? find_process(table->records, group) : NULL;
     unlock(table);
     return process ? group : -LINUX_ESRCH;
 }
@@ -1859,7 +1860,9 @@ int kernel_ptable_rlimit(KernelProcessTable *table, int32_t caller_pid, const Ke
     if (resource >= RLIM_NLIMITS_ || target_pid < 0) return -LINUX_EINVAL;
     int32_t pid = target_pid ? target_pid : caller_pid;
     lock(table);
-    KernelPidRecord *process = live_process(table->records, pid);
+    // A zombie keeps its limits until it is waited for: Linux's do_prlimit reads and sets them in its
+    // signal_struct, which lives as long.
+    KernelPidRecord *process = find_process(table->records, pid);
     int result = 0;
     if (!process) {
         result = -LINUX_ESRCH;

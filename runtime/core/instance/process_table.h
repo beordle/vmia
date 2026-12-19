@@ -865,8 +865,8 @@ int kernel_ptable_process_nofile(KernelProcessTable *table, int32_t pid, uint64_
 // gives it) in `out`; else 0.
 int kernel_ptable_take_nofile_change(KernelProcessTable *table, int32_t pid, uint64_t out[2]);
 // The process thread `tid` belongs to (Linux's find_task_by_vpid, then its thread group): `tid`
-// itself for a process, its group's pid for another thread. -ESRCH when there is no such thread,
-// or its process ended.
+// itself for a process, its group's pid for another thread, a zombie's own until it is waited for.
+// -ESRCH when there is no such thread.
 int32_t kernel_ptable_thread_group(KernelProcessTable *table, int32_t tid);
 // Per-process resource limits (getrlimit / setrlimit / prlimit64) for `target_pid` (0 = caller).
 int kernel_ptable_rlimit(KernelProcessTable *table, int32_t caller_pid, const KernelCredentials *caller_cred,

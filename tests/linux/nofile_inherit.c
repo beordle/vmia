@@ -6,13 +6,15 @@
    than that and one higher alike. Python's subprocess (vfork), posix_spawn and Rust's Command start
    their children so; Wine's server and a service's manager raise a soft limit so. prlimit takes
    any thread's id for its process (Linux's find_task_by_vpid): another process's second thread
-   and the caller's own second thread name their processes.
+   and the caller's own second thread name their processes, and a child that ended but was not yet
+   waited for (a zombie) still has limits to read and set; one waited for has none (ESRCH).
 
    Usage: nofile_inherit. Self-checking; the native kernel is its oracle. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <signal.h>
 #include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -176,6 +178,30 @@ static int by_thread(unsigned long soft, int own) {
     return wait_for(how, soft, pid);
 }
 
+// prlimit on a child that has ended and not been waited for: Linux still finds it (find_task_by_vpid)
+// and reads and sets its limits; once waited for, it is gone.
+static int zombie(void) {
+    struct rlimit limit, seen;
+    if (getrlimit(RLIMIT_NOFILE, &limit)) return perror("getrlimit"), 1;
+    pid_t pid = fork();
+    if (!pid) _exit(0);
+    siginfo_t info;
+    if (pid < 0 || waitid(P_PID, (id_t)pid, &info, WEXITED | WNOWAIT)) return perror("zombie"), 1;
+    struct rlimit wanted = {LOW, limit.rlim_max};
+    int failed = 0;
+    if (prlimit(pid, RLIMIT_NOFILE, NULL, &seen) || seen.rlim_cur != limit.rlim_cur)
+        printf("prlimit(zombie): reading gives %s, %lu\n", strerror(errno), (unsigned long)seen.rlim_cur), failed = 1;
+    if (prlimit(pid, RLIMIT_NOFILE, &wanted, NULL)) printf("prlimit(zombie): setting gives %s\n", strerror(errno)), failed = 1;
+    if (prlimit(pid, RLIMIT_NOFILE, NULL, &seen) || seen.rlim_cur != LOW)
+        printf("prlimit(zombie): then reading gives %s, %lu\n", strerror(errno), (unsigned long)seen.rlim_cur), failed = 1;
+    int status;
+    if (waitpid(pid, &status, 0) != pid) return perror("waitpid"), 1;
+    errno = 0;
+    if (!prlimit(pid, RLIMIT_NOFILE, NULL, &seen) || errno != ESRCH)
+        printf("prlimit(waited for): %s, not ESRCH\n", strerror(errno)), failed = 1;
+    return failed;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0); // nothing buffered for a fork child to write again
     if (argc == 4 && !strcmp(argv[1], "child")) return child(argv[2], strtoul(argv[3], NULL, 10));
@@ -196,6 +222,7 @@ int main(int argc, char **argv) {
         failed |= by_thread(limits[l], 0);
         failed |= by_thread(limits[l], 1);
     }
+    failed |= zombie();
     if (failed) return 1;
     puts("nofile_inherit ok");
     return 0;

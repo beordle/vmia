@@ -114,7 +114,9 @@ The first public development line. Everything below is new to users of this repo
   and `prlimit` of another process's `RLIMIT_NOFILE` takes effect there from its next system call,
   as on Linux, on every host (the WebAssembly worker's too): such a process could open only 1024
   descriptors (or its old limit) while `getrlimit` said more. `prlimit` also takes the id of any
-  thread for its process, the caller's own threads included, where it said `ESRCH`.
+  thread for its process, the caller's own threads included, where it said `ESRCH`, and reads and
+  sets the limits of a child that has ended but not yet been waited for, as Linux does (it said
+  `ESRCH`, or `EPERM`).
 - A restored process has the resource limits it had when the snapshot was taken, its
   `RLIMIT_NOFILE` no higher than the restoring `vmia` itself was given, a limit another process
   had just set with `prlimit` included: its hard limit came back as 524288 and its other limits as

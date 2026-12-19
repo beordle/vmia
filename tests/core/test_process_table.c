@@ -1480,6 +1480,20 @@ static void check_priority_and_rlimit(void) {
     CHECK_EQ(kernel_ptable_thread_group(&table, child), child);
     CHECK_EQ(kernel_ptable_thread_group(&table, 1), 1);
     CHECK_EQ(kernel_ptable_thread_group(&table, 999), -LINUX_ESRCH);
+    // A zombie has its limits until it is waited for (Linux's do_prlimit on its signal_struct).
+    int32_t ended = fork_of(&table, 1);
+    CHECK(ended > 1);
+    kernel_ptable_exit(&table, ended, EXITED_0);
+    CHECK_EQ(kernel_ptable_thread_group(&table, ended), ended);
+    CHECK_EQ(kernel_ptable_rlimit(&table, 1, &user, ended, 7, NULL, old, 8 << 20, 1024, 1024), 0);
+    CHECK_EQ(old[0], 200u);
+    CHECK_EQ(kernel_ptable_rlimit(&table, 1, &user, ended, 7, lower, NULL, 8 << 20, 1024, 1024), 0);
+    CHECK_EQ(kernel_ptable_rlimit(&table, 1, &user, ended, 7, NULL, old, 8 << 20, 1024, 1024), 0);
+    CHECK_EQ(old[0], 100u);
+    KernelWaitResult got;
+    CHECK_EQ(kernel_ptable_wait_once(&table, 1, ended, KERNEL_WEXITED, &got, NULL), ended);
+    CHECK_EQ(kernel_ptable_thread_group(&table, ended), -LINUX_ESRCH);
+    CHECK_EQ(kernel_ptable_rlimit(&table, 1, &user, ended, 7, NULL, old, 8 << 20, 1024, 1024), -LINUX_ESRCH);
 
     // Cross-process setpriority / getpriority (priority-other).
     CHECK_EQ(kernel_ptable_getpriority(&table, 1, 0, child), 20); // nice 0 -> 20
