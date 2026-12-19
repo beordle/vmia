@@ -124,6 +124,8 @@ The first public development line. Everything below is new to users of this repo
   that runs): how to find what a hung program waits for, from `vmia exec`. A process stopped by
   `SIGSTOP` while in a call shows that call, one stopped while it ran shows where it was, and a
   zombie reads `-1 0x0 0x0`, as on Linux.
+- `--debug shadow-perfmap` no longer kills the guest with `SIGSYS` in the worker's system call
+  filter: the map is opened before the filter is installed, and the instance's processes all write it.
 - `/proc/PID/fd` of another process lists every descriptor it has open: it stopped at 4096.
 - An instance can now have 65536 shared open files, 65536 files in flight in `SCM_RIGHTS` and
   262144 holds of them on Linux and macOS (4096, 4096 and 65536 before): Wine's server, which sends
