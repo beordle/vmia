@@ -47,7 +47,9 @@ typedef struct KernelHostReadyLocal {
     // instance's (its host_requests moved past `requests_seen`), a source registered or the
     // process resumed (`kick`), or the recheck time `next_ns` (-1: none). Not at every ring of the
     // doorbell: a process holding many watched host descriptors (a server's) would ask the host
-    // about each of them for every wake another process sends it. Read and written by the relay.
+    // about each of them for every wake another process sends it. `requests_seen` and `next_ns`
+    // are read and written by the relay's thread alone; a guest thread that needs a fresh look
+    // samples without the gate (kernel_host_ready_sample_selected).
     uint32_t requests_seen;
     _Atomic int kick;
     int64_t next_ns;

@@ -143,8 +143,8 @@ The first public development line. Everything below is new to users of this repo
   cost about what they cost with a few, as on Linux: each looked at every mapping the process had,
   twice in the kernel's checks and once more, through a search per mapping, in the translator's,
   and took milliseconds. A Windows program under Wine makes that many (Chromium's renderer in Bambu
-  Connect spent most of its time there): with 32768 mappings a change took 8.6 ms and now takes
-  about 11 us.
+  Connect spent most of its time there): with 32768 mappings a change took about 17 ms and now takes
+  about 17 us, against about 14 us with 64 (`tests/linux/regions_many.c`, in a 4-vCPU container).
 - `epoll_wait` in a process that watches hundreds of idle pipes and sockets now costs about what
   it costs with a few, as on Linux: every wait looked at every watched descriptor, under two
   instance-wide locks, and every wake from another process looked at every wait point the process

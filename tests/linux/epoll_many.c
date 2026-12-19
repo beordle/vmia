@@ -9,7 +9,11 @@
 // and one request pipe; a client process does round trips through it. The test measures the
 // server's CPU time per round trip with FEW idle descriptors and with MANY, and fails when it is
 // more than RATIO times as much with many. Each measure is the best of a few, interleaved, so
-// that a busy machine does not fail it.
+// that a busy machine does not fail it: on a loaded machine a round trip under the worker is now
+// about 3 us, now 15 to 35 us, with few idle descriptors as with many (a mode whose cost does not
+// grow from 300 to 1050 idle descriptors; not explained yet, refactor/21-object-scope.md 5.4), so
+// it takes at least MIN_TRIES and at most TRIES, and stops once the best with many is within
+// RATIO of the best with few. A failure prints every try.
 #define _GNU_SOURCE
 #include <netinet/in.h>
 #include <stdio.h>
@@ -21,7 +25,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-enum { FEW = 4, MANY_TCP = 300, MANY_PAIRS = 150, MANY_PIPES = 600, ROUNDS = 1500, TRIES = 5 };
+enum { FEW = 4, MANY_TCP = 300, MANY_PAIRS = 150, MANY_PIPES = 600, ROUNDS = 1500, MIN_TRIES = 5, TRIES = 20 };
 static const double RATIO = 2.5;
 
 static double cpu_us(void) {
@@ -129,20 +133,28 @@ int main(void) {
     rlim_t want = 2 * (MANY_TCP + MANY_PAIRS + MANY_PIPES) + 64;
     if (limit.rlim_cur != RLIM_INFINITY && limit.rlim_cur < want) scale = (double)(limit.rlim_cur - 64) / (want - 64);
     int tcp = (int)(MANY_TCP * scale), pairs = (int)(MANY_PAIRS * scale), pipes = (int)(MANY_PIPES * scale);
-    double few = 0, many = 0;
-    for (int try = 0; try < TRIES; ++try) {
+    double few = 0, many = 0, tries[TRIES][2];
+    int try = 0;
+    while (try < TRIES) {
         double a = measure(FEW, FEW, FEW), b = measure(tcp, pairs, pipes);
         if (a < 0 || b < 0) {
             fprintf(stderr, "epoll_many: a server failed\n");
             return 1;
         }
+        tries[try][0] = a;
+        tries[try][1] = b;
         if (try == 0 || a < few) few = a;
         if (try == 0 || b < many) many = b;
+        ++try;
+        // The clock's grain: a round trip that costs less than 1 us is cheap enough.
+        if (try >= MIN_TRIES && many <= RATIO * (few < 1 ? 1 : few)) break;
     }
-    if (few < 1) few = 1; // the clock's grain: a round trip that costs less is cheap enough
-    printf("epoll_many: %.1f us per round trip with %d idle, %.1f with %d\n", few, 3 * FEW, many, tcp + pairs + pipes);
+    if (few < 1) few = 1;
+    printf("epoll_many: %.1f us per round trip with %d idle, %.1f with %d (%d tries)\n", few, 3 * FEW, many,
+           tcp + pairs + pipes, try);
     if (many > RATIO * few) {
         printf("epoll_many: %.1f times as much with many idle descriptors\n", many / few);
+        for (int i = 0; i < try; ++i) printf("epoll_many: try %d: %.1f us with few, %.1f with many\n", i, tries[i][0], tries[i][1]);
         return 1;
     }
     printf("epoll_many ok\n");

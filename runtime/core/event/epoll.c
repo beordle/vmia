@@ -2018,8 +2018,10 @@ static int shared_epoll_readable(SharedEpollScan *scan, uint32_t slot, KernelObj
 
 static int epoll_poll_ready(KernelEpoll *ep, int64_t *deadline, KernelHostReadyLocal *sampled) {
     Instance *instance = ep->shared->instance;
+    // Sampled now, whatever the relay's schedule (kernel_host_ready_sample's gate and its fields
+    // are the relay's own).
     if (instance->host_ready && instance->host_ready != sampled)
-        kernel_host_ready_sample(instance->host_ready);
+        kernel_host_ready_sample_selected(instance->host_ready, NULL);
     SharedEpollScan scan;
     event_lock(ep->shared);
     shared_epoll_scan_init(&scan, instance, deadline, instance->events->record_pool.used);
@@ -2045,10 +2047,6 @@ static int64_t epoll_poll_deadline(void *obj, uint32_t interest) {
 // watches on a FIFO or an eventfd, the waiter registered so that one wake is delivered once.
 enum { EPOLL_WAIT_PRECISE = 1, EPOLL_WAIT_BROADCAST = 2, EPOLL_WAIT_SELECTIVE = 4 };
 
-// The wake point that moves at every rise of a watch's readiness, where its source has one the
-// scan may read without another lock: a FIFO's queue (KernelSharedFifos.changed), an eventfd's
-// record. Under the events lock. Not for EPOLLEXCLUSIVE, whose readiness is what source_notify
-// queued for it, nor for timers, whose readiness is the clock's.
 // Whether a watch that is not ready may wait, unlooked at, for its source to tell of a change
 // (source_notify): a source that tells of every change that can make it ready. A pipe, an eventfd
 // and a socket's readiness to read, its errors and hang-up do. Whether a socket can write does not
