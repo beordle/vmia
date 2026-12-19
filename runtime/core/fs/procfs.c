@@ -560,11 +560,13 @@ static int proc_sysctl_open(KernelProcFs *fs, unsigned setting, uint64_t flags, 
 }
 
 // PSI measures time spent in guest reclaim, not host load or time off CPU.
-// A resident guest has no swap pager, direct reclaim or reclaim workers.
-// Its stall totals stay zero, so an armed trigger cannot generate POLLPRI.
-// Do not advertise this model for a pager that can actually stall.
+// A guest whose memory has no pager of the instance's (every engine but ESP32's swap) has no swap
+// pager, direct reclaim or reclaim workers: nothing in the instance reclaims (the host's paging of
+// the worker's memory is the host's, as its CPU queueing is). Its stall totals stay zero, so an
+// armed trigger cannot generate POLLPRI. Do not advertise this model for a pager that can actually
+// stall.
 static int resident_pressure(const KernelProcFs *fs) {
-    return fs->memory && !fs->memory->swap && fs->memory->window && fs->memory->window->subpages;
+    return fs->memory && !fs->memory->swap;
 }
 
 typedef struct {
@@ -1539,21 +1541,161 @@ static int descriptor_number(const char *text) {
     return (int)value;
 }
 
+// ---- The instance's memory: /proc/meminfo, /proc/zoneinfo, /proc/vmstat ---------------------------
+//
+// One model, which sysinfo(2) shares (core/sys_misc.h): the guest's RAM is KERNEL_RAM_KB, in one zone
+// (Normal, node 0) of 4 KiB pages; what is used is the resident memory the instance's processes
+// publish (kernel_ptable_usage), all of it anonymous and active; the rest is free. The instance keeps
+// no page cache, slab, swap or kernel stacks of its own (the host's are the host's), so those are 0,
+// as are the event counters (page faults, reclaim scans): nothing in the instance reclaims. The
+// zone's watermarks are Linux's for its size (mm/page_alloc.c: min_free_kbytes = sqrt(16 * lowmem
+// kB), then low and high a watermark_scale_factor of 10 apart), so that lmkd's reserve is as on a
+// machine of that memory.
+enum { MEMORY_MEMINFO, MEMORY_ZONEINFO, MEMORY_VMSTAT };
+
+typedef struct {
+    uint64_t total, used, free; // in 4 KiB pages
+    uint64_t min, low, high;
+} MemoryModel;
+
+static MemoryModel memory_model(const KernelProcFs *fs) {
+    uint64_t resident;
+    kernel_ptable_usage(process_table(fs), &resident);
+    MemoryModel m = {.total = (uint64_t)KERNEL_RAM_KB / 4, .free = kernel_free_kb(resident) / 4};
+    m.used = m.total - m.free;
+    uint64_t min_kb = 0;
+    while ((min_kb + 1) * (min_kb + 1) <= (uint64_t)KERNEL_RAM_KB * 16) ++min_kb; // int_sqrt
+    if (min_kb < 128) min_kb = 128;
+    if (min_kb > 262144) min_kb = 262144;
+    m.min = min_kb / 4;
+    uint64_t step = m.total * 10 / 10000;
+    if (step < m.min / 4) step = m.min / 4;
+    m.low = m.min + step;
+    m.high = m.low + step;
+    return m;
+}
+
+static char *memory_report(const KernelProcFs *fs, int which, size_t *length) {
+    MemoryModel m = memory_model(fs);
+    unsigned long long total = m.total, used = m.used, free_pages = m.free;
+    size_t size = 16384;
+    char *text = malloc(size);
+    if (!text) return NULL;
+    size_t n = 0;
+#define PUT(...) (n += (size_t)snprintf(text + n, n < size ? size - n : 0, __VA_ARGS__))
+    if (which == MEMORY_MEMINFO) {
+        // fs/proc/meminfo.c's lines, in its order, as x86-64 has them.
+        PUT("MemTotal:       %8llu kB\nMemFree:        %8llu kB\nMemAvailable:   %8llu kB\n", total * 4,
+            free_pages * 4, free_pages * 4);
+        PUT("Buffers:        %8d kB\nCached:         %8d kB\nSwapCached:     %8d kB\n", 0, 0, 0);
+        PUT("Active:         %8llu kB\nInactive:       %8d kB\n", used * 4, 0);
+        PUT("Active(anon):   %8llu kB\nInactive(anon): %8d kB\n", used * 4, 0);
+        PUT("Active(file):   %8d kB\nInactive(file): %8d kB\n", 0, 0);
+        PUT("Unevictable:    %8d kB\nMlocked:        %8d kB\n", 0, 0);
+        PUT("SwapTotal:      %8d kB\nSwapFree:       %8d kB\n", 0, 0);
+        PUT("Dirty:          %8d kB\nWriteback:      %8d kB\n", 0, 0);
+        PUT("AnonPages:      %8llu kB\nMapped:         %8d kB\nShmem:          %8d kB\n", used * 4, 0, 0);
+        PUT("KReclaimable:   %8d kB\nSlab:           %8d kB\nSReclaimable:   %8d kB\nSUnreclaim:     %8d kB\n",
+            0, 0, 0, 0);
+        PUT("KernelStack:    %8d kB\nPageTables:     %8d kB\n", 0, 0);
+        PUT("NFS_Unstable:   %8d kB\nBounce:         %8d kB\nWritebackTmp:   %8d kB\n", 0, 0, 0);
+        PUT("CommitLimit:    %8llu kB\nCommitted_AS:   %8llu kB\n", total * 4 / 2, used * 4);
+        PUT("VmallocTotal:   %8llu kB\nVmallocUsed:    %8d kB\nVmallocChunk:   %8d kB\n", 34359738367ull, 0, 0);
+        PUT("Percpu:         %8d kB\nHardwareCorrupted: %5d kB\n", 0, 0);
+        PUT("AnonHugePages:  %8d kB\nShmemHugePages: %8d kB\nShmemPmdMapped: %8d kB\n", 0, 0, 0);
+        PUT("FileHugePages:  %8d kB\nFilePmdMapped:  %8d kB\n", 0, 0);
+        PUT("HugePages_Total:   %5d\nHugePages_Free:    %5d\nHugePages_Rsvd:    %5d\nHugePages_Surp:    %5d\n",
+            0, 0, 0, 0);
+        PUT("Hugepagesize:   %8d kB\nHugetlb:        %8d kB\n", 2048, 0);
+    } else if (which == MEMORY_ZONEINFO) {
+        // mm/vmstat.c's zoneinfo_show_print for the one zone; its per-node stats are the node's.
+        PUT("Node 0, zone   Normal\n  per-node stats\n");
+        PUT("      nr_inactive_anon 0\n      nr_active_anon %llu\n      nr_inactive_file 0\n"
+            "      nr_active_file 0\n      nr_unevictable 0\n      nr_slab_reclaimable 0\n"
+            "      nr_slab_unreclaimable 0\n      nr_isolated_anon 0\n      nr_isolated_file 0\n"
+            "      workingset_nodes 0\n      workingset_refault_anon 0\n      workingset_refault_file 0\n"
+            "      workingset_activate_anon 0\n      workingset_activate_file 0\n"
+            "      workingset_restore_anon 0\n      workingset_restore_file 0\n      workingset_nodereclaim 0\n"
+            "      nr_anon_pages %llu\n      nr_mapped    0\n      nr_file_pages 0\n      nr_dirty     0\n"
+            "      nr_writeback 0\n      nr_writeback_temp 0\n      nr_shmem     0\n      nr_shmem_hugepages 0\n"
+            "      nr_shmem_pmdmapped 0\n      nr_file_hugepages 0\n      nr_file_pmdmapped 0\n"
+            "      nr_anon_transparent_hugepages 0\n      nr_vmscan_write 0\n"
+            "      nr_vmscan_immediate_reclaim 0\n      nr_dirtied   0\n      nr_written   0\n"
+            "      nr_kernel_misc_reclaimable 0\n      nr_kernel_stack 0\n      nr_page_table_pages 0\n"
+            "      nr_swapcached 0\n", used, used);
+        PUT("  pages free     %llu\n        boost    0\n        min      %llu\n        low      %llu\n"
+            "        high     %llu\n        spanned  %llu\n        present  %llu\n        managed  %llu\n"
+            "        cma      0\n        protection: (0, 0, 0, 0, 0)\n",
+            free_pages, (unsigned long long)m.min, (unsigned long long)m.low, (unsigned long long)m.high, total,
+            total, total);
+        PUT("      nr_free_pages %llu\n      nr_zone_inactive_anon 0\n      nr_zone_active_anon %llu\n"
+            "      nr_zone_inactive_file 0\n      nr_zone_active_file 0\n      nr_zone_unevictable 0\n"
+            "      nr_zone_write_pending 0\n      nr_mlock     0\n      nr_bounce    0\n      nr_zspages   0\n"
+            "      nr_free_cma  0\n      numa_hit     0\n      numa_miss    0\n      numa_foreign 0\n"
+            "      numa_interleave 0\n      numa_local   0\n      numa_other   0\n  pagesets\n",
+            free_pages, used);
+        for (int cpu = 0; cpu < kernel_online_cpus() && n < size; ++cpu)
+            PUT("    cpu: %d\n              count: 0\n              high:  0\n              batch: 1\n"
+                "  vm stats threshold: 0\n", cpu);
+        PUT("  node_unreclaimable:  0\n  start_pfn:           %llu\n", 1048576ull);
+    } else {
+        // mm/vmstat.c's vmstat_text: the zone, node and event counters Linux has.
+        PUT("nr_free_pages %llu\nnr_zone_inactive_anon 0\nnr_zone_active_anon %llu\nnr_zone_inactive_file 0\n"
+            "nr_zone_active_file 0\nnr_zone_unevictable 0\nnr_zone_write_pending 0\nnr_mlock 0\nnr_bounce 0\n"
+            "nr_zspages 0\nnr_free_cma 0\nnuma_hit 0\nnuma_miss 0\nnuma_foreign 0\nnuma_interleave 0\n"
+            "numa_local 0\nnuma_other 0\n", free_pages, used);
+        PUT("nr_inactive_anon 0\nnr_active_anon %llu\nnr_inactive_file 0\nnr_active_file 0\nnr_unevictable 0\n"
+            "nr_slab_reclaimable 0\nnr_slab_unreclaimable 0\nnr_isolated_anon 0\nnr_isolated_file 0\n"
+            "workingset_nodes 0\nworkingset_refault_anon 0\nworkingset_refault_file 0\n"
+            "workingset_activate_anon 0\nworkingset_activate_file 0\nworkingset_restore_anon 0\n"
+            "workingset_restore_file 0\nworkingset_nodereclaim 0\nnr_anon_pages %llu\nnr_mapped 0\n"
+            "nr_file_pages 0\nnr_dirty 0\nnr_writeback 0\nnr_writeback_temp 0\nnr_shmem 0\n"
+            "nr_shmem_hugepages 0\nnr_shmem_pmdmapped 0\nnr_file_hugepages 0\nnr_file_pmdmapped 0\n"
+            "nr_anon_transparent_hugepages 0\nnr_vmscan_write 0\nnr_vmscan_immediate_reclaim 0\nnr_dirtied 0\n"
+            "nr_written 0\nnr_kernel_misc_reclaimable 0\nnr_kernel_stack 0\nnr_page_table_pages 0\n"
+            "nr_swapcached 0\n", used, used);
+        // vm_dirty_thresholds: dirty_background_ratio 10 and dirty_ratio 20 of what is free.
+        PUT("nr_dirty_threshold %llu\nnr_dirty_background_threshold %llu\n", free_pages / 5, free_pages / 10);
+        static const char *const events[] = {
+            "pgpgin", "pgpgout", "pswpin", "pswpout", "pgalloc_dma", "pgalloc_dma32", "pgalloc_normal",
+            "pgalloc_movable", "allocstall_dma", "allocstall_dma32", "allocstall_normal", "allocstall_movable",
+            "pgskip_dma", "pgskip_dma32", "pgskip_normal", "pgskip_movable", "pgfree", "pgactivate",
+            "pgdeactivate", "pglazyfree", "pgfault", "pgmajfault", "pglazyfreed", "pgrefill", "pgreuse",
+            "pgsteal_kswapd", "pgsteal_direct", "pgscan_kswapd", "pgscan_direct", "pgscan_direct_throttle",
+            "pgscan_anon", "pgscan_file", "pgsteal_anon", "pgsteal_file", "pginodesteal", "slabs_scanned",
+            "kswapd_inodesteal", "kswapd_low_wmark_hit_quickly", "kswapd_high_wmark_hit_quickly", "pageoutrun",
+            "pgrotated", "drop_pagecache", "drop_slab", "oom_kill", "pgmigrate_success", "pgmigrate_fail",
+            "compact_stall", "compact_fail", "compact_success", "unevictable_pgs_culled",
+            "unevictable_pgs_scanned", "unevictable_pgs_rescued", "unevictable_pgs_mlocked",
+            "unevictable_pgs_munlocked", "unevictable_pgs_cleared", "unevictable_pgs_stranded",
+            "thp_fault_alloc", "thp_fault_fallback", "swap_ra", "swap_ra_hit",
+        };
+        for (size_t i = 0; i < sizeof(events) / sizeof(events[0]); ++i) PUT("%s 0\n", events[i]);
+    }
+#undef PUT
+    if (n >= size) {
+        free(text);
+        return NULL;
+    }
+    *length = n;
+    return text;
+}
+
 // The contents of the regular file at `path` outside the process directories, or NULL with *ino
 // 0 when there is none.
 static char *generate(const KernelProcFs *fs, const char *path, size_t *length, uint64_t *ino) {
     *ino = 0;
     if (!strcmp(path, "meminfo")) {
         *ino = 1002;
-        uint64_t resident;
-        kernel_ptable_usage(process_table(fs), &resident);
-        unsigned long long free_kb = kernel_free_kb(resident);
-        char report[512];
-        snprintf(report, sizeof(report),
-                 "MemTotal:       %8d kB\nMemFree:        %8llu kB\nMemAvailable:   %8llu kB\n"
-                 "Buffers:               0 kB\nCached:                0 kB\nSwapTotal:             0 kB\n"
-                 "SwapFree:              0 kB\n", KERNEL_RAM_KB, free_kb, free_kb);
-        return copy_text(report, length);
+        return memory_report(fs, MEMORY_MEMINFO, length);
+    }
+    if (!strcmp(path, "zoneinfo")) {
+        *ino = 1013;
+        return memory_report(fs, MEMORY_ZONEINFO, length);
+    }
+    if (!strcmp(path, "vmstat")) {
+        *ino = 1014;
+        return memory_report(fs, MEMORY_VMSTAT, length);
     }
     if (!strcmp(path, QTAG_DIR "/stats")) *ino = QTAG_STATS;
     else if (!strcmp(path, QTAG_DIR "/iface_stat_all")) *ino = QTAG_ALL;
@@ -1709,6 +1851,7 @@ static int root_entries(const KernelProcFs *fs, KernelDirEntry **entries, size_t
         {"stat", 1006, KERNEL_DT_REG}, {"net", 1200, KERNEL_DT_DIR}, {"sys", 1300, KERNEL_DT_DIR},
         {"filesystems", 1010, KERNEL_DT_REG}, {"cgroups", 1012, KERNEL_DT_REG},
         {"sysvipc", 1400, KERNEL_DT_DIR}, {"binder", 1500, KERNEL_DT_DIR},
+        {"zoneinfo", 1013, KERNEL_DT_REG}, {"vmstat", 1014, KERNEL_DT_REG},
         {"kmsg", 1011, KERNEL_DT_REG}, {"pressure", 1600, KERNEL_DT_DIR}, // optional, these two
     };
     if (!(*entries = malloc(sizeof(root)))) return -LINUX_ENOMEM;
