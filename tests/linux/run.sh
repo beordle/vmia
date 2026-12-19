@@ -154,6 +154,8 @@ fi
 # arguments, stack pointer and program counter, of this process's threads and of another
 # process's; "running" for one that runs. Self-checking; the native kernel is its oracle.
 "$zig" cc -target x86_64-linux-musl -O1 -static -pthread "$here/proc_syscall.c" -o "$out/proc_syscall"
+# PUSHF while signals come: the engine's TF of a step to a safe point is not in its image.
+"$zig" cc -target x86_64-linux-musl -O1 -static -pthread "$here/pushf_steer.c" -o "$out/pushf_steer"
 # connect(2) of an AF_INET6 datagram socket to an AF_INET address: its IPv4-mapped peer, as glibc's
 # getaddrinfo needs to order its answers. Self-checking; the native kernel is its oracle.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/udp6_mapped.c" -o "$out/udp6_mapped"
@@ -1254,6 +1256,10 @@ expect proc_syscall-native 0 "$out/proc_syscall"
 expect_line proc_syscall-native stdout "proc_syscall ok"
 expect shadow-proc_syscall 0 $run --root / "$out/proc_syscall"
 expect_line shadow-proc_syscall stdout "proc_syscall ok"
+expect pushf_steer-native 0 "$out/pushf_steer"
+expect_line pushf_steer-native stdout "pushf_steer ok"
+expect shadow-pushf_steer 0 $run --root / "$out/pushf_steer"
+expect_line shadow-pushf_steer stdout "pushf_steer ok"
 # An IPv4 address on an AF_INET6 datagram socket: the worker refused it with EINVAL, and glibc's
 # getaddrinfo then put every IPv6 answer before the IPv4 ones on a host with no IPv6 route.
 # A host with no IPv6 sockets (a container's) has nothing to test, and the worker has none either:

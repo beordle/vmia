@@ -785,6 +785,7 @@ void x86_shadow_thread_clone(X86ThreadState *child, const X86ThreadState *parent
     if (rsp) x86_set_guest_rsp(child, rsp); // in the parent's window
     // What the parent was asked to stop for is the parent's, and so is its place in the list.
     child->safe_point = child->stepping = child->diverted = 0;
+    child->step_pc = 0;
     child->fault_pc = 0;
     child->running = 0;
     child->next_thread = NULL;
@@ -3050,6 +3051,37 @@ static void stop_at(X86ThreadState *state, GuestContext *regs, uint64_t guest_ri
     regs->rbx = (uintptr_t)state;
 }
 
+// The length of the PUSHF at `pc` (legacy prefixes and a REX, then 9C), 0 for another instruction.
+static size_t pushf_length(const unsigned char *pc) {
+    size_t n = 0;
+    for (; n < 14; ++n) {
+        unsigned char b = pc[n];
+        if (b != 0x66 && b != 0x67 && b != 0xf0 && b != 0xf2 && b != 0xf3 && b != 0x2e && b != 0x36 &&
+            b != 0x3e && b != 0x26 && b != 0x64 && b != 0x65 && (b & 0xf0) != 0x40)
+            break;
+    }
+    return pc[n] == 0x9c ? n + 1 : 0;
+}
+
+// The step that brought the thread to `regs` ran the instruction at state->step_pc. Translated code
+// runs the guest's PUSHF as the CPU's (and 32-bit code's through a slot of the thread state,
+// shadow_emit.c, X86_COMPAT_PUSHF), whose image has the TF of this step: the guest's own TF is
+// never on in translated code, so a TF there would be the engine's, and the POPF that takes the
+// image back would turn the guest's single-stepping on (a SIGTRAP after its next instruction). The
+// image is at RSP, 8 bytes or, with 66, 2: TF (bit 8) is in the first two either way. The thread
+// is past the PUSHF only when RIP follows it: a fault would have left it there.
+static void step_past(X86ThreadState *state, const GuestContext *regs) {
+    uintptr_t from = state->step_pc;
+    state->step_pc = 0;
+    if (!state->stepping || !from) return;
+    size_t length = pushf_length((const unsigned char *)from);
+    if (!length || regs->rip != from + length) return;
+    uint16_t image;
+    memcpy(&image, (const void *)(uintptr_t)regs->rsp, sizeof(image));
+    image &= (uint16_t)~RFLAGS_TF;
+    memcpy((void *)(uintptr_t)regs->rsp, &image, sizeof(image));
+}
+
 // Mirror: arch/aarch64/shadow_emit.c:aarch64_shadow_guest_pc_exact
 int x86_shadow_steer(X86ThreadState *state, GuestContext *regs) {
     X86ShadowSpace *engine = state->engine;
@@ -3057,6 +3089,7 @@ int x86_shadow_steer(X86ThreadState *state, GuestContext *regs) {
     // started or been restored (x86_shadow_thread_init, which also clears it for a moment). A kick
     // there has nothing to steer: the host asks for the safe point as the thread enters.
     if (!engine) return 0;
+    step_past(state, regs);
     uintptr_t pc = regs->rip;
     uint64_t guest_rip;
     // The last two instructions of an indirect branch (or of the dispatcher's return into
@@ -3071,6 +3104,7 @@ int x86_shadow_steer(X86ThreadState *state, GuestContext *regs) {
         } else {
             regs->rflags |= RFLAGS_TF;
             state->stepping = 1;
+            state->step_pc = pc;
         }
         return 1;
     }

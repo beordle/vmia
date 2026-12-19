@@ -203,6 +203,9 @@ typedef struct X86ThreadState {
     // (X86_RESTORE_HOLD), and in a reg window (x86_window_reg_slot) its guest r15 while it runs
     // translated code; NULL otherwise. The host's to set before the thread enters translated code.
     uint64_t *window_words;
+    // While it steps: the host PC of the instruction the step runs, to see in the step's trap what
+    // it was (engine/shadow/x86_64.c, x86_shadow_steer: a PUSHF's image loses the step's TF).
+    uintptr_t step_pc;
 } X86ThreadState;
 
 // The guest's stack pointer, a guest address (in a window, saved_rsp is the host's), which whatever
