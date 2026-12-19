@@ -3,6 +3,7 @@
 
 #include "core/event/wake.h"
 #include "core/instance/object.h"
+#include "core/net/file_right.h"
 
 struct Instance;
 
@@ -81,14 +82,12 @@ typedef struct {
     uint8_t state, clear_pending, orphan;
 } KernelBinderDeath;
 
+// A descriptor a transaction carries (BINDER_TYPE_FD, or one of a BINDER_TYPE_FDA): the file in
+// flight (core/net/file_right.h), held by the transaction from its send until it is installed in
+// the receiver or the transaction fails, and where in the payload its number goes.
 typedef struct {
-    union {
-        int64_t broker_hold;
-        uint32_t endpoint;
-    };
-    KernelObjectId description;
-    uint32_t offset, flags;
-    uint8_t kind;
+    KernelFileRight right;
+    uint32_t offset;
     uint8_t array;
 } KernelBinderFd;
 

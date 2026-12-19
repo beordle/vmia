@@ -122,6 +122,10 @@ The first public development line. Everything below is new to users of this repo
   SIGWINCH the restored terminal sends), could reach the thread before it had its registers, and
   the x86-64 engine then read the state it had not yet set up. A new program's threads had the same
   window, rarely hit.
+- Android's Binder (`/dev/binder`) now carries every kind of file that `SCM_RIGHTS` carries:
+  a transaction that passes `/dev/null`, an eventfd, an epoll or a TCP or UDP socket no longer
+  fails as a whole, so Android's `cmd package list packages </dev/null` no longer ends with
+  "Failed transaction".
 
 ### Known limitations
 

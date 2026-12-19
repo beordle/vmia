@@ -44,19 +44,19 @@ static int release_hold(void *context, int64_t hold) {
 // references on its next lookup or file operation under the store lock.
 static void reap_unix_descriptions(void *context, unsigned retired_rights) {
     Instance *instance = context;
-    if (retired_rights & (1u << KERNEL_UNIX_RIGHT_SOCKET)) {
+    if (retired_rights & (1u << KERNEL_FILE_RIGHT_SOCKET)) {
         if (instance->reap_sockets) instance->reap_sockets(instance);
         kernel_udp_reap(instance);
         // A TCP socket's endpoint is its description's: a description a dropped message carried
         // ended without a close.
         if (instance->unix_sockets) kernel_transport_sweep_owners(instance->unix_sockets);
     }
-    if (retired_rights & (1u << KERNEL_UNIX_RIGHT_FIFO)) kernel_shared_fifo_reap(instance);
-    if (retired_rights & ((1u << KERNEL_UNIX_RIGHT_SOCKET) | (1u << KERNEL_UNIX_RIGHT_EVENT) |
-                          (1u << KERNEL_UNIX_RIGHT_FIFO) | (1u << KERNEL_UNIX_RIGHT_HANDLE)))
+    if (retired_rights & (1u << KERNEL_FILE_RIGHT_FIFO)) kernel_shared_fifo_reap(instance);
+    if (retired_rights & ((1u << KERNEL_FILE_RIGHT_SOCKET) | (1u << KERNEL_FILE_RIGHT_EVENT) |
+                          (1u << KERNEL_FILE_RIGHT_FIFO) | (1u << KERNEL_FILE_RIGHT_HANDLE)))
         kernel_shared_epoll_reap(instance);
-    if (retired_rights & ((1u << KERNEL_UNIX_RIGHT_TMPFS) | (1u << KERNEL_UNIX_RIGHT_FIFO) |
-                          (1u << KERNEL_UNIX_RIGHT_ENDPOINT)))
+    if (retired_rights & ((1u << KERNEL_FILE_RIGHT_TMPFS) | (1u << KERNEL_FILE_RIGHT_FIFO) |
+                          (1u << KERNEL_FILE_RIGHT_ENDPOINT)))
         kernel_instance_file_locks_reap(instance, 0);
 }
 

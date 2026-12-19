@@ -163,20 +163,20 @@ static int autobind(Op *op, KernelUnixEndpoint *endpoint) {
 
 // ---- Messages -----------------------------------------------------------------------------------
 
-// A right that carries an open file description (KernelUnixRight.description).
-static int description_right(const KernelUnixRight *right) {
-    return right->kind != KERNEL_UNIX_RIGHT_ENDPOINT && kernel_object_valid(right->description);
+// A right that carries an open file description (KernelFileRight.description).
+static int description_right(const KernelFileRight *right) {
+    return right->kind != KERNEL_FILE_RIGHT_ENDPOINT && kernel_object_valid(right->description);
 }
 
 // A broker handle carrying an INET description also owns its transport endpoint.
 // Dropping the last queued reference must wake the peer just like closing the last fd.
-static unsigned retired_kinds(const KernelUnixRight *right) {
+static unsigned retired_kinds(const KernelFileRight *right) {
     unsigned mask = 1u << right->kind;
-    if (right->kind == KERNEL_UNIX_RIGHT_HANDLE && right->inet) mask |= 1u << KERNEL_UNIX_RIGHT_SOCKET;
+    if (right->kind == KERNEL_FILE_RIGHT_HANDLE && right->inet) mask |= 1u << KERNEL_FILE_RIGHT_SOCKET;
     return mask;
 }
 
-static void drop_description_right(Op *op, const KernelUnixRight *right) {
+static void drop_description_right(Op *op, const KernelFileRight *right) {
     if (kernel_object_inflight_drop(op->view->objects, right->description))
         op->retired_rights |= retired_kinds(right);
 }
@@ -186,7 +186,7 @@ static void drop_right(Op *op, uint32_t index) {
     KernelUnixRightRecord *record = &area->rights[index - 1];
     KernelUnixUser *user = user_of(area, record->uid, 0);
     if (user && user->inflight) --user->inflight;
-    if (record->right.kind == KERNEL_UNIX_RIGHT_ENDPOINT) {
+    if (record->right.kind == KERNEL_FILE_RIGHT_ENDPOINT) {
         KernelUnixEndpoint *target = lookup(area, record->right.endpoint);
         if (target && target->inflight) {
             --target->inflight;
@@ -197,8 +197,8 @@ static void drop_right(Op *op, uint32_t index) {
         area->free_right = index;
     } else {
         if (description_right(&record->right)) drop_description_right(op, &record->right);
-        if (record->right.kind == KERNEL_UNIX_RIGHT_HANDLE ||
-            record->right.kind == KERNEL_UNIX_RIGHT_LOCAL_DESC) { // the hold goes once the lock is released (end)
+        if (record->right.kind == KERNEL_FILE_RIGHT_HANDLE ||
+            record->right.kind == KERNEL_FILE_RIGHT_LOCAL_DESC) { // the hold goes once the lock is released (end)
             record->next = area->release;
             area->release = index;
         } else {
@@ -233,7 +233,7 @@ static int same_message_credentials(const KernelUnixMessage *message, const Kern
 // its name leaves the index, and endpoints in flight may be collectable now.
 void kernel_unix_endpoint_released(Op *op, KernelUnixEndpoint *endpoint) {
     remove_name(op, endpoint);
-    op->retired_rights |= 1u << KERNEL_UNIX_RIGHT_ENDPOINT;
+    op->retired_rights |= 1u << KERNEL_FILE_RIGHT_ENDPOINT;
     if (op->area->endpoint_rights) op->collect = 1;
 }
 
@@ -247,8 +247,8 @@ static void each_right(Op *op, KernelUnixEndpoint *endpoint, RightVisitor visit,
     for (KernelUnixEndpoint *queue = endpoint; queue;) {
         for (uint32_t message = queue->head; message; message = area->messages[message - 1].next) {
             for (uint32_t right = area->messages[message - 1].rights; right; right = area->rights[right - 1].next) {
-                const KernelUnixRight *value = &area->rights[right - 1].right;
-                if (value->kind != KERNEL_UNIX_RIGHT_ENDPOINT) continue;
+                const KernelFileRight *value = &area->rights[right - 1].right;
+                if (value->kind != KERNEL_FILE_RIGHT_ENDPOINT) continue;
                 KernelUnixEndpoint *target = lookup(area, value->endpoint);
                 if (target) visit(op, target, stack, depth);
             }
@@ -678,7 +678,7 @@ int kernel_unix_linger(KernelUnix *view, uint32_t ref, const KernelSocketLinger 
 // ---- Sending ------------------------------------------------------------------------------------
 
 // Puts the rights on `message`, charged to their sender's user. 0, or an error with nothing taken.
-static int attach_rights(Op *op, KernelUnixMessage *message, const KernelUnixRight *rights, unsigned count,
+static int attach_rights(Op *op, KernelUnixMessage *message, const KernelFileRight *rights, unsigned count,
                          uint32_t sender_uid, unsigned limit) {
     if (!count) return 0;
     KernelUnixArea *area = op->area;
@@ -686,7 +686,7 @@ static int attach_rights(Op *op, KernelUnixMessage *message, const KernelUnixRig
     if (!user) return -LINUX_ETOOMANYREFS;
     if (sender_uid && user->inflight + count > limit) return -LINUX_ETOOMANYREFS;
     for (unsigned index = 0; index < count; ++index) {
-        if (rights[index].kind == KERNEL_UNIX_RIGHT_ENDPOINT && !live(op, rights[index].endpoint)) return -LINUX_EBADF;
+        if (rights[index].kind == KERNEL_FILE_RIGHT_ENDPOINT && !live(op, rights[index].endpoint)) return -LINUX_EBADF;
     }
     uint32_t first = 0, *link = &first;
     for (unsigned index = 0; index < count; ++index) {
@@ -714,7 +714,7 @@ static int attach_rights(Op *op, KernelUnixMessage *message, const KernelUnixRig
         link = &area->rights[record - 1].next;
     }
     for (unsigned index = 0; index < count; ++index) {
-        if (rights[index].kind != KERNEL_UNIX_RIGHT_ENDPOINT) continue;
+        if (rights[index].kind != KERNEL_FILE_RIGHT_ENDPOINT) continue;
         ++live(op, rights[index].endpoint)->inflight;
         ++area->endpoint_rights;
     }
@@ -779,7 +779,7 @@ static void detach_rights(Op *op, KernelUnixMessage *message) {
         uint32_t next = record->next;
         KernelUnixUser *user = user_of(area, record->uid, 0);
         if (user && user->inflight) --user->inflight;
-        if (record->right.kind == KERNEL_UNIX_RIGHT_ENDPOINT) {
+        if (record->right.kind == KERNEL_FILE_RIGHT_ENDPOINT) {
             KernelUnixEndpoint *target = lookup(area, record->right.endpoint);
             if (target && target->inflight) --target->inflight;
             --area->endpoint_rights;
@@ -804,7 +804,7 @@ static const KernelUnixCredentials *capture_credentials(const KernelUnixEndpoint
 
 // A stream's send: as much of `total` as the sender's buffer has room for.
 static int64_t stream_send(Op *op, KernelUnixEndpoint *self, const KernelUnixName *to, const KernelUnixIovec *vectors,
-                           size_t count, size_t total, const KernelUnixRight *rights, unsigned right_count,
+                           size_t count, size_t total, const KernelFileRight *rights, unsigned right_count,
                            const KernelUnixSendIdentity *identity, unsigned limit) {
     uint32_t ref = ref_of(op, self);
     KernelUnixEndpoint *peer = live(op, self->peer);
@@ -844,7 +844,7 @@ static int64_t stream_send(Op *op, KernelUnixEndpoint *self, const KernelUnixNam
 
 // A datagram's or seqpacket's send: all of it, or nothing.
 static int64_t datagram_send(Op *op, KernelUnixEndpoint *self, const KernelUnixName *to,
-                             const KernelUnixIovec *vectors, size_t count, size_t total, const KernelUnixRight *rights,
+                             const KernelUnixIovec *vectors, size_t count, size_t total, const KernelFileRight *rights,
                              unsigned right_count, const KernelUnixSendIdentity *identity, unsigned limit,
                              uint32_t *wait) {
     KernelUnixEndpoint *other = NULL;
@@ -870,7 +870,7 @@ static int64_t datagram_send(Op *op, KernelUnixEndpoint *self, const KernelUnixN
 }
 
 int64_t kernel_unix_send(KernelUnix *view, uint32_t ref, const KernelUnixName *to, const KernelUnixIovec *vectors,
-                         size_t count, size_t total, const KernelUnixRight *rights, unsigned right_count,
+                         size_t count, size_t total, const KernelFileRight *rights, unsigned right_count,
                          const KernelUnixSendIdentity *identity, unsigned limit, uint32_t *wait) {
     if (right_count > KERNEL_UNIX_SCM_MAX) return -LINUX_EINVAL;
     if (total > INT32_MAX) total = INT32_MAX;
@@ -891,7 +891,7 @@ int64_t kernel_unix_send(KernelUnix *view, uint32_t ref, const KernelUnixName *t
 
 // Hands the rights of `message` to the caller, as many as `capacity` holds; with `peek` they stay
 // in the message too. Those beyond are dropped (consumed) or left (peek).
-static void take_rights(Op *op, KernelUnixMessage *message, int peek, KernelUnixRight *rights, unsigned capacity,
+static void take_rights(Op *op, KernelUnixMessage *message, int peek, KernelFileRight *rights, unsigned capacity,
                         KernelUnixReceived *out) {
     KernelUnixArea *area = op->area;
     int32_t self = op->view->table->self;
@@ -900,16 +900,16 @@ static void take_rights(Op *op, KernelUnixMessage *message, int peek, KernelUnix
         KernelUnixRightRecord *record = &area->rights[right - 1];
         uint32_t next = record->next;
         int fits = given < capacity;
-        KernelUnixEndpoint *target = record->right.kind == KERNEL_UNIX_RIGHT_ENDPOINT
+        KernelUnixEndpoint *target = record->right.kind == KERNEL_FILE_RIGHT_ENDPOINT
                                          ? lookup(area, record->right.endpoint) : NULL;
-        if (fits && record->right.kind == KERNEL_UNIX_RIGHT_ENDPOINT && (!target || add_hold(op, target, self)))
+        if (fits && record->right.kind == KERNEL_FILE_RIGHT_ENDPOINT && (!target || add_hold(op, target, self)))
             fits = 0;
         if (fits && description_right(&record->right) &&
             kernel_object_receipt_take(op->view->objects, record->right.description)) fits = 0;
         if (fits) rights[given++] = record->right;
         else out->flags |= KERNEL_UNIX_MSG_CTRUNC;
         if (!peek) {
-            if (fits && record->right.kind == KERNEL_UNIX_RIGHT_ENDPOINT) {
+            if (fits && record->right.kind == KERNEL_FILE_RIGHT_ENDPOINT) {
                 // The hold just taken replaces the right's count.
                 KernelUnixUser *user = user_of(area, record->uid, 0);
                 if (user && user->inflight) --user->inflight;
@@ -918,8 +918,8 @@ static void take_rights(Op *op, KernelUnixMessage *message, int peek, KernelUnix
                 --area->endpoint_rights;
                 record->next = area->free_right;
                 area->free_right = right;
-            } else if (fits && (record->right.kind == KERNEL_UNIX_RIGHT_HANDLE ||
-                                record->right.kind == KERNEL_UNIX_RIGHT_LOCAL_DESC)) {
+            } else if (fits && (record->right.kind == KERNEL_FILE_RIGHT_HANDLE ||
+                                record->right.kind == KERNEL_FILE_RIGHT_LOCAL_DESC)) {
                 // A broker/local hold: the caller fetches and lets go of it; its description's receipt
                 // stands in for the queue's reference.
                 KernelUnixUser *user = user_of(area, record->uid, 0);
@@ -949,7 +949,7 @@ static void describe_received(KernelUnixArea *area, const KernelUnixMessage *mes
 }
 
 int64_t kernel_unix_receive(KernelUnix *view, uint32_t ref, const KernelUnixIovec *vectors, size_t count,
-                            size_t total, unsigned flags, KernelUnixRight *rights, unsigned capacity,
+                            size_t total, unsigned flags, KernelFileRight *rights, unsigned capacity,
                             const KernelUnixReceived *previous, KernelUnixReceived *out) {
     memset(out, 0, sizeof(*out));
     int peek = (flags & KERNEL_UNIX_MSG_PEEK) != 0;
@@ -1027,16 +1027,16 @@ int64_t kernel_unix_receive(KernelUnix *view, uint32_t ref, const KernelUnixIove
     return result;
 }
 
-void kernel_unix_right_drop(KernelUnix *view, const KernelUnixRight *right, int hold_taken) {
-    if (right->kind == KERNEL_UNIX_RIGHT_ENDPOINT) {
+void kernel_unix_right_drop(KernelUnix *view, const KernelFileRight *right, int hold_taken) {
+    if (right->kind == KERNEL_FILE_RIGHT_ENDPOINT) {
         kernel_unix_drop(view, right->endpoint, view->table->self);
         return;
     }
     if (description_right(right) && kernel_object_receipt_drop(view->objects, right->description) &&
         view->reap_descriptions)
         view->reap_descriptions(view->context, retired_kinds(right));
-    if (right->kind == KERNEL_UNIX_RIGHT_HANDLE && !hold_taken && view->release_hold)
+    if (right->kind == KERNEL_FILE_RIGHT_HANDLE && !hold_taken && view->release_hold)
         view->release_hold(view->context, right->hold);
-    else if (right->kind == KERNEL_UNIX_RIGHT_LOCAL_DESC && !hold_taken)
+    else if (right->kind == KERNEL_FILE_RIGHT_LOCAL_DESC && !hold_taken)
         guest_file_release((GuestFileDescription *)(uintptr_t)right->hold);
 }

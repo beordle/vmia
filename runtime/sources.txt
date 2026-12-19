@@ -168,6 +168,7 @@ core/net/inet_local_socket.c
 core/net/inet_local_udp.c
 core/net/unix.c
 core/net/unix_socket.c
+core/net/file_right.c
 core/net/sockopt.c
 # TCP and UDP over the host's sockets: Linux's semantics here, the host's primitives behind
 # core/net/host_net.h (host/posix/host_net.c, host/win32/host_net.c, host/wasm/host_net.c, and

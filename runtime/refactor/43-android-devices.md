@@ -4,7 +4,7 @@ devfs 提供 `/dev/ashmem`、`/dev/binder`、`/dev/hwbinder` 和 `/dev/vndbinder
 
 ashmem 在 tmpfs 的匿名 inode 上保存区域大小、名称和保护掩码。每次打开新区域，复制描述符或传递 FD 时共享原有的区域。映射保留第一次创建时允许的访问权限，已有的可写映射可以继续写。支持 pin、unpin 和管理员显式清除未 pin 的页。尚未接宿主内存压力回收。
 
-Binder 的三个 context 分开注册 context manager。每个打开文件对应一份事务缓冲区和实例内的 endpoint。工作进程通过实例共享表投递事务和通知，接收方把数据写入自己的缓冲区，guest 以只读映射访问。实现覆盖 64 位协议、同步调用及回复、单向调用、标准 Binder 对象和句柄转换、FD 传递、节点强弱引用、死亡通知及 looper 线程池扩展。FD 复用 tmpfs 与实例内 pipe 的描述符传递、实例 broker 的句柄保留，也可转交实例内的 Unix socket 端点。事务描述符池有 4096 个槽，Parcel 数据使用独立的 64 MiB 共享区，单笔最多 256 KiB。投递时即在目标进程的映射中预留缓冲区；单向事务占用目标映射的一半作为配额，含缓冲区元数据，直至接收方发送 `BC_FREE_BUFFER` 才释放。scatter-gather 支持间接缓冲区、父缓冲区指针修正及 FD 数组。SELinux transaction context、binderfs 和活动设备的快照恢复尚未支持。
+Binder 的三个 context 分开注册 context manager。每个打开文件对应一份事务缓冲区和实例内的 endpoint。工作进程通过实例共享表投递事务和通知，接收方把数据写入自己的缓冲区，guest 以只读映射访问。实现覆盖 64 位协议、同步调用及回复、单向调用、标准 Binder 对象和句柄转换、FD 传递、节点强弱引用、死亡通知及 looper 线程池扩展。FD 与 `SCM_RIGHTS` 共用同一个"在途文件"模块（`core/net/file_right.{h,c}`，`KernelFileRight`；14-unix-sockets.md 第 6 节）：凡是 AF_UNIX 能传的文件 Binder 都能传，包括实例造的设备（`/dev/null`、`/dev/zero`、`/dev/urandom` 等，`STATUS`）、eventfd/epoll/timerfd/signalfd（`EVENT`）、实例内 pipe 与 FIFO、tmpfs 文件与 memfd、宿主文件（broker 句柄保留）、TCP/UDP socket、dma-buf 和实例内的 Unix socket 端点。以前 Binder 有一份只认 tmpfs、FIFO、Unix 端点和宿主句柄的副本，`/dev/null` 之类得到 `EOPNOTSUPP`，整笔事务失败（Android 的 `cmd package list packages </dev/null` 报 "Failed transaction"）。发送时从发送方取下文件并由事务自己持有（端点记在 `KERNEL_TRANSPORT_OWNER_PID` 名下，描述记为在途），投递 `BR_TRANSACTION`/`BR_REPLY` 时装入接收方（FDA 原地改写），装入后或事务失败、线程退出时释放；描述在途时结束的，按 AF_UNIX 丢弃队列的方式回收。Binder 的共享状态不进快照（打开 Binder 的实例不能快照），因此 `KernelBinderFd` 变大（每项 48 字节）不涉及快照格式。事务描述符池有 4096 个槽，Parcel 数据使用独立的 64 MiB 共享区，单笔最多 256 KiB。投递时即在目标进程的映射中预留缓冲区；单向事务占用目标映射的一半作为配额，含缓冲区元数据，直至接收方发送 `BC_FREE_BUFFER` 才释放。scatter-gather 支持间接缓冲区、父缓冲区指针修正及 FD 数组。SELinux transaction context、binderfs 和活动设备的快照恢复尚未支持。
 
 节点的强弱引用分别计数。导出 Binder 对象时，节点通知固定投递到导出线程的待办队列；读取先清该线程队列，再读进程队列。仍被持有的强弱引用对应的 `BR_INCREFS`、`BR_ACQUIRE` 会先于同一导出线程的事务完成通知交给用户态；若最后一个强引用在通知送达前释放，Linux 会合并这次尚未送达的获取与释放。`BC_INCREFS_DONE` 和 `BC_ACQUIRE_DONE` 才撤销已送达通知阶段的引用保护。事务缓冲区持有翻译后的对象和目标节点引用，`BC_FREE_BUFFER` 或失败回滚时才释放。进程死亡按目标句柄投递 `BR_DEAD_BINDER`；清除通知若与死亡通知交错，则等 `BC_DEAD_BINDER_DONE` 后投递 `BR_CLEAR_DEATH_NOTIFICATION_DONE`。`tests/android/devices.c` 检查多对象顺序、完成通知、引用释放、失败回滚、死亡通知及线程池扩展。引用生命周期和通知队列对照 [Linux Binder 驱动](https://android.googlesource.com/kernel/common/+/refs/heads/android-mainline/drivers/android/binder.c)。
 
@@ -21,7 +21,7 @@ Linux ARM64 用 `--debug aarch64-4k` 运行需要 4 KiB 页的 guest。Apple Sil
 
 Hypervisor.framework 固定宿主文件页时要求宿主映射可写。immutable 文件的内容在实例的生命周期内固定，因此只读共享映射可以在宿主用私有视图，guest 仍保留它的共享映射标志及文件身份。可写共享映射继续直接使用后备文件。
 
-`tests/android/devices.c` 由 Linux guest 测试编译运行，检查 ashmem 跨映射读写、pin/purge 和 Binder 跨进程往返、单个 FD 与 FD 数组传递。`tests/android/servicemanager.sh` 另外使用 rootfs 中的 Android `servicemanager` 和 `service list` 检查实际 Bionic 客户端与服务端。ReDroid 10 ARM64 的 `system/apex` 已展开，运行前在 `/apex` 下按模块名链接；`com.android.runtime.debug` 应对应 `/apex/com.android.runtime`。
+`tests/android/devices.c` 由 Linux guest 测试编译运行，检查 ashmem 跨映射读写、pin/purge 和 Binder 跨进程往返、单个 FD 与 FD 数组传递，以及一笔事务里传 `/dev/null`、eventfd 和 UDP socket（`binder_file_kinds`：接收方写 `/dev/null`，读写同一个 eventfd 计数，用收到的 socket 发给它自己，发送方从自己的描述符读到）。`tests/android/servicemanager.sh` 另外使用 rootfs 中的 Android `servicemanager` 和 `service list` 检查实际 Bionic 客户端与服务端。ReDroid 10 ARM64 的 `system/apex` 已展开，运行前在 `/apex` 下按模块名链接；`com.android.runtime.debug` 应对应 `/apex/com.android.runtime`。
 
 ## init 使用的文件系统
 
