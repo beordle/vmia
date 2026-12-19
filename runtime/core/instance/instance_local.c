@@ -138,7 +138,7 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
                      .fifos = &shared->fifos, .ptys = &shared->ptys,
                      .snapshot_coord = &shared->snapshot_coord, .fifo_inodes = &kernel_tmpfs_fifo_inodes,
                      .pipe_payloads = &shared->pipe_payloads, .inet_sockets = &shared->inet_sockets,
-                     .camera = &shared->camera, .binder = &shared->binder, .power = &shared->power,
+                     .camera = &shared->camera, .screen = &shared->screen, .binder = &shared->binder, .power = &shared->power,
                      .pressure_attr = &shared->pressure_attr, .proc_options = &shared->proc_options, .mmap_rnd_bits = &shared->mmap_rnd_bits,
                      .mmap_rnd_compat_bits = &shared->mmap_rnd_compat_bits,
                      .clock = &shared->clock,

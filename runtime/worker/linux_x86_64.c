@@ -2605,7 +2605,8 @@ static int linux_restore_devices(WorkerProcess *self, KernelSnapshotRestore *res
     if (!worker.dev_inbox.count) return 0;
     if (!worker.gui && kernel_snapshot_device_inbox_has_type(&worker.dev_inbox, "display.wayland")) {
         char why[160] = "cannot initialize headless display";
-        worker.gui = linux_gui_start("headless", &worker.instance.instance, &self->kernel_files,
+        const RunGui headless = {.display = "headless", .wayland = true};
+        worker.gui = linux_gui_start(&headless, &worker.instance.instance, &self->kernel_files,
                                      debug_option("wayland") != NULL, why, sizeof(why));
     }
     KernelSnapshotDevices devs;
@@ -3526,10 +3527,12 @@ const DebugOptionInfo linux_worker_debug_options[] = {
 const DebugOptionInfo *const instance_debug_options[] = {
 #if defined(__aarch64__)
     aarch64_shadow_debug_options, gdb_rsp_debug_options, linux_shadow_debug_options, linux_syscall_filter_debug_options,
-    host_file_debug_options, snapshot_session_debug_options, linux_worker_debug_options, window_debug_options, NULL,
+    host_file_debug_options, snapshot_session_debug_options, linux_worker_debug_options, window_debug_options,
+    linux_gui_debug_options, NULL,
 #else
     x86_shadow_debug_options, gdb_rsp_debug_options, linux_shadow_debug_options, linux_interp_debug_options, linux_syscall_filter_debug_options,
-    host_file_debug_options, snapshot_session_debug_options, linux_worker_debug_options, window_debug_options, NULL,
+    host_file_debug_options, snapshot_session_debug_options, linux_worker_debug_options, window_debug_options,
+    linux_gui_debug_options, NULL,
 #endif
 };
 
@@ -3537,7 +3540,7 @@ static const char *const sandboxes[] = {"none", NULL};
 const RunHost instance_host = {
     .platform = LINUX_GUEST_PLATFORM, .sandboxes = sandboxes, .empty_root = true, .pack_root = true, .cache_policy = true,
     .publish = true, .names = true, .detach = true,
-    .exec = true, .serial = true, .snapshot = true, .gui = true, .gpu = true, .audio = true,
+    .exec = true, .serial = true, .snapshot = true, .gui = true, .gpu = true, .audio = true, .gui_screen = true,
 };
 
 // The worker is a fork of this process (host/linux/zygote.h), never this executable started anew.
@@ -3771,7 +3774,12 @@ int instance_run(const RunSpec *spec) {
     }
     if (spec->gui) {
         char why[160] = "cannot initialize display";
-        worker.gui = linux_gui_start(spec->gui, &worker.instance.instance, &self->kernel_files,
+        RunGui gui;
+        if (run_gui_parse(spec->gui, &gui, why, sizeof(why))) fail(why);
+        // The screen is the instance's, there before its first program runs (core/instance/screen.h).
+        if (gui.screen_width && kernel_screen_create(&worker.instance.instance, gui.screen_width, gui.screen_height))
+            fail("cannot make the instance's screen");
+        worker.gui = linux_gui_start(&gui, &worker.instance.instance, &self->kernel_files,
                                      debug_option("wayland") != NULL, why, sizeof(why));
         if (!worker.gui) fail(why);
     }

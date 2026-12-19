@@ -149,6 +149,8 @@ core/fs/trace.c
 core/fs/rtc.c
 core/fs/binder.c
 core/fs/camera.c
+core/fs/fbdev.c
+core/fs/evdev.c
 core/audio/dsp.c
 core/gpu/virtgpu.c
 core/fs/sysfs.c
@@ -1242,6 +1244,7 @@ worker/wasm_aarch64.c
 [display-kernel]
 display/wayland.c
 display/wayland_kernel.c
+display/screen.c
 
 # The WebAssembly host's display: windows and pixels to the embedder, input from it.
 [display-wasm]
@@ -1250,6 +1253,7 @@ display/display_wasm.c
 # OS-independent offscreen display (--gui=headless / --gui=headless-once).
 [display-headless]
 display/display_headless.c
+display/png.c
 
 # macOS --gui runner (display/gui_darwin.c) and native Cocoa display (display/display_cocoa.m,
 # linked on macOS builds with Xcode SDK).

@@ -13,6 +13,7 @@
 #include "core/gpu/virtgpu.h"
 #include "core/instance/camera.h"
 #include "core/instance/instance.h"
+#include "core/instance/screen.h"
 #include "core/task/sys_process.h"
 #include "core/task/task.h"
 #include "core/tty/pty.h"
@@ -96,6 +97,16 @@ static int dri_path(const char *name) {
     return !strcmp(name, "dri") ? 1 : !strcmp(name, KERNEL_GPU_NODE) ? 2 : 0;
 }
 
+// The instance's screen (core/instance/screen.h), while it has one: 1 for its framebuffer fb0, 2 for
+// the directory input, 3 for the touchscreen input/event0. Where devtmpfs puts them: ueventd's
+// /dev/graphics/fb0 is a name of its own making.
+enum { INPUT_DIRECTORY_INO = 521 };
+static int screen_path(const char *name) {
+    struct Instance *instance = current_instance();
+    if (!instance || !kernel_screen_present(instance, NULL, NULL)) return 0;
+    return !strcmp(name, "fb0") ? 1 : !strcmp(name, "input") ? 2 : !strcmp(name, "input/event0") ? 3 : 0;
+}
+
 static int dsp_path(const char *name) {
     struct Instance *instance = current_instance();
     return instance && instance->audio && !strcmp(name, KERNEL_AUDIO_NODE);
@@ -159,7 +170,7 @@ static int devfs_hides(void *instance, const char *path) {
 // them, are the host's devices.
 static int defines(const KernelDevFs *fs, const char *name) {
     uint32_t number;
-    return !*name || !strcmp(name, "ashmem") || binder_domain(name) >= 0 || device_index(fs, name) >= 0 || magic_link(name) != -1 || tun_path(name) || fuse_path(name) || vmia_ctl_path(name) || dri_path(name) ||
+    return !*name || !strcmp(name, "ashmem") || binder_domain(name) >= 0 || device_index(fs, name) >= 0 || magic_link(name) != -1 || tun_path(name) || fuse_path(name) || vmia_ctl_path(name) || dri_path(name) || screen_path(name) ||
            (pts_path(fs, name, &number) && pts_path(fs, name, &number) != 3);
 }
 
@@ -425,9 +436,10 @@ static int devfs_open(void *instance, KernelFsNode dir, const char *relative, ui
         for (unsigned port = 1; port <= KERNEL_SERIAL_PORTS; ++port)
             serial_count += kernel_serial_has(fs->serial.ports, port);
         bool camera = kernel_camera_generation(current_instance()) != 0, dri = dri_path("dri") != 0,
-             dsp = dsp_path(KERNEL_AUDIO_NODE) != 0;
+             dsp = dsp_path(KERNEL_AUDIO_NODE) != 0, screen = screen_path("fb0") != 0;
         KernelDirEntry *entries =
             malloc((count + serial_count + (unsigned)camera + (unsigned)dri + (unsigned)dsp + (unsigned)pts +
+                    2 * (unsigned)screen +
                     (fs->write_console != NULL)) * sizeof(*entries));
         if (!entries) return -LINUX_ENOMEM;
         memcpy(entries, fixed, sizeof(fixed));
@@ -451,6 +463,12 @@ static int devfs_open(void *instance, KernelFsNode dir, const char *relative, ui
             entries[count++] = (KernelDirEntry){"video0", info.ino, KERNEL_DT_CHR};
         }
         if (dri) entries[count++] = (KernelDirEntry){"dri", DRI_DIRECTORY_INO, KERNEL_DT_DIR};
+        if (screen) {
+            KernelStat info;
+            kernel_fb_stat(&info);
+            entries[count++] = (KernelDirEntry){"fb0", info.ino, KERNEL_DT_CHR};
+            entries[count++] = (KernelDirEntry){"input", INPUT_DIRECTORY_INO, KERNEL_DT_DIR};
+        }
         if (dsp) {
             KernelStat info;
             kernel_audio_stat(&info);
@@ -495,6 +513,26 @@ static int devfs_open(void *instance, KernelFsNode dir, const char *relative, ui
         if ((kflags & (KOPEN_CREAT | KOPEN_EXCL)) == (KOPEN_CREAT | KOPEN_EXCL)) return -LINUX_EEXIST;
         *out = (KernelOpened){0};
         return kernel_gpu_open(current_instance(), (unsigned)kflags, &out->resource);
+    }
+    switch (screen_path(name)) {
+    case 2: {
+        KernelStat node;
+        kernel_evdev_stat(&node);
+        KernelDirEntry *entries = malloc(3 * sizeof(*entries));
+        if (!entries) return -LINUX_ENOMEM;
+        entries[0] = (KernelDirEntry){".", INPUT_DIRECTORY_INO, KERNEL_DT_DIR};
+        entries[1] = (KernelDirEntry){"..", 10, KERNEL_DT_DIR};
+        entries[2] = (KernelDirEntry){"event0", node.ino, KERNEL_DT_CHR};
+        return kernel_listing_open(&kernel_devfs_ops, fs, name, entries, 3, INPUT_DIRECTORY_INO, LINUX_TMPFS_MAGIC, kflags, out);
+    }
+    case 1:
+    case 3:
+        if (kflags & KOPEN_DIRECTORY) return -LINUX_ENOTDIR;
+        if (kflags & KOPEN_PATH) return -LINUX_EOPNOTSUPP;
+        if ((kflags & (KOPEN_CREAT | KOPEN_EXCL)) == (KOPEN_CREAT | KOPEN_EXCL)) return -LINUX_EEXIST;
+        *out = (KernelOpened){0};
+        return screen_path(name) == 1 ? kernel_fb_open(current_instance(), (unsigned)kflags, &out->resource)
+                                      : kernel_evdev_open(current_instance(), (unsigned)kflags, &out->resource);
     }
     if (dsp_path(name)) {
         if (kflags & KOPEN_DIRECTORY) return -LINUX_ENOTDIR;
@@ -653,6 +691,15 @@ static int devfs_stat(void *instance, KernelFsNode dir, const char *relative, in
     if (dri_path(name) == 2) {
         kernel_gpu_stat(out);
         return 0;
+    }
+    switch (screen_path(name)) {
+    case 1: kernel_fb_stat(out); return 0;
+    case 2:
+        out->ino = INPUT_DIRECTORY_INO;
+        out->mode = 0040755u;
+        out->nlink = 2;
+        return 0;
+    case 3: kernel_evdev_stat(out); return 0;
     }
     if (dsp_path(name)) {
         kernel_audio_stat(out);

@@ -15,6 +15,7 @@
 #include "abi/cpu_model.h"
 #include "core/instance/channel.h"
 #include "core/instance/camera.h"
+#include "core/instance/screen.h"
 #include "core/instance/binder_state.h"
 #include "core/instance/code_share.h"
 #include "core/ipc/sysvipc.h"
@@ -229,6 +230,7 @@ struct Instance {
     // (host/darwin/instance_jobs.c). On restore the logical PID stays bound to that worker.
     KernelProcessTable *processes;
     KernelCamera *camera;
+    KernelScreen *screen; // the framebuffer and its touchscreen (core/instance/screen.h)
     KernelBinder *binder;
     KernelPower *power;
     KernelAttribute *pressure_attr;
@@ -456,6 +458,7 @@ typedef struct {
     KernelPtyArea ptys; // transient: a snapshot refuses while a terminal is open
     KernelSharedSockets inet_sockets;
     KernelCamera camera;
+    KernelScreen screen; // transient: a snapshot refuses while one of its files is open
     KernelBinder binder;
     int64_t boot_mono_ns, boot_continuous_ns;
     KernelClockShare clock; // host state too: the offset a restore set (core/task/clock.h)
