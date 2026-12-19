@@ -520,10 +520,12 @@ int64_t kernel_exec_record_start(KernelTask *task, const KernelProgram *program,
     KernelHandoff local;
     KernelHandoff *record = start ? &start->record : &local;
     if (!start) kernel_handoff_init(record, host);
-    GuestFdTable *shared = kernel_vfork_unshare_files(child);
+    GuestFdTable *shared;
     // What can fail without the host comes first: until the point of no return, the host may still
-    // carry out the execve its own way.
-    int error = kernel_handoff_put_files(record, &child->kernel_files, how | KERNEL_HANDOFF_EXEC);
+    // carry out the execve its own way. Without memory for its own table, execve is ENOMEM, as
+    // Linux's unshare_files makes it.
+    int error = kernel_vfork_unshare_files(child, &shared);
+    if (!error) error = kernel_handoff_put_files(record, &child->kernel_files, how | KERNEL_HANDOFF_EXEC);
     if (!error) error = put_program(record, &child->kernel_files, &program->exec);
     if (error) {
         if (start) start = kernel_park_reclaim(task, &start_tag);

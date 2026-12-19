@@ -1181,7 +1181,10 @@ static void become_child_process(KernelTask *task, int32_t pid) {
     self->live_threads = 1;
     KernelVforkChild *child = kernel_vfork_child(task->process);
     if (child) {
-        kernel_vfork_unshare_files(child);
+        // Its own table already (fork_process made it before the host's fork, where a failure was
+        // the call's): nothing to copy, and nothing that can fail.
+        GuestFdTable *shared;
+        if (kernel_vfork_unshare_files(child, &shared)) fail("cannot copy the descriptors of a fork child");
         guest_fd_table_restore(&self->files, &child->files);
         kernel_files_move(&self->kernel_files, &child->kernel_files, &self->files);
     }
@@ -1219,9 +1222,18 @@ static int64_t fork_process(KernelTask *task, const uint64_t args[6]) {
     if (error) return error;
     if (request.flags & KERNEL_CLONE_VM) return start_vfork(task, &request);
     if (worker.multi) return fork_inprocess(task, &request, (int32_t)args[5]);
+    // A vfork child that shares its parent's descriptors (CLONE_FILES) forks a copy of them, made
+    // here so that without memory for it fork fails with ENOMEM (Linux's dup_fd); the new process
+    // keeps it (become_child_process), and this one goes back to the parent's.
+    KernelVforkChild *vforked = kernel_vfork_child(task->process);
+    GuestFdTable *shared = NULL;
+    if (vforked && (error = kernel_vfork_unshare_files(vforked, &shared))) return error;
     pid_t pid = fork_child(task, (int32_t)args[5], request.flags);
-    if (pid < 0) return -errno;
-    if (pid) return pid;
+    if (pid) {
+        int forked = pid < 0 ? -errno : pid;
+        if (vforked) kernel_vfork_rejoin_files(vforked, shared);
+        return forked;
+    }
     become_child_process(task, (int32_t)args[5]);
     keep_shared_memory(self); // inherited (a vfork child's execve starts with none)
     if (request.flags & KERNEL_CLONE_SETTLS) thread->guest_fs = request.tls;

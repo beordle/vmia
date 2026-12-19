@@ -2620,7 +2620,8 @@ static void become_inline_exec_worker(KernelTask *caller, int32_t guest) {
         }
     }
     KernelVforkChild *child = kernel_vfork_child(caller->process);
-    kernel_vfork_unshare_files(child);
+    GuestFdTable *shared; // its own table already (fork_inline_exec): nothing that can fail
+    if (kernel_vfork_unshare_files(child, &shared)) _exit(125);
     guest_fd_table_restore(&root.files, &child->files);
     kernel_files_move(&root.kernel_files, &child->kernel_files, &root.files);
     kernel_seccomp_after_fork(&root.process, caller);
@@ -2639,8 +2640,18 @@ static int64_t fork_inline_exec(KernelTask *caller, KernelFiles *files, int *ins
     int32_t guest = caller->process->pid;
     int error = prepare_fork_poll_descriptions(files->table);
     if (error) return error;
+    // The vfork child's own copy of the descriptors it shares (CLONE_FILES), made here, where
+    // without memory for it the call fails with ENOMEM, rather than in the host's fork child, which
+    // could only lose them; this process goes back to the shared table once the child is made.
+    KernelVforkChild *vforked = kernel_vfork_child(caller->process);
+    GuestFdTable *shared = NULL;
+    if (vforked && (error = kernel_vfork_unshare_files(vforked, &shared))) return error;
     int ready[2];
-    if (socketpair(AF_UNIX, SOCK_STREAM, 0, ready)) return -darwin_linux_errno(errno);
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, ready)) {
+        error = -darwin_linux_errno(errno);
+        if (vforked) kernel_vfork_rejoin_files(vforked, shared);
+        return error;
+    }
     error = kernel_files_fork_prepare(files, guest, 0);
     int files_prepared = !error;
     if (!error) error = kernel_objects_fork(current()->memory, guest, 0);
@@ -2678,10 +2689,12 @@ static int64_t fork_inline_exec(KernelTask *caller, KernelFiles *files, int *ins
         }
         if (memory_prepared) kernel_objects_fork(current()->memory, guest, 1);
         if (files_prepared) kernel_files_fork_prepare(files, guest, 1);
+        if (vforked) kernel_vfork_rejoin_files(vforked, shared);
         return error;
     }
     kernel_ptable_set_host(table, guest, host, 0);
     kernel_files_after_fork(files, 0);
+    if (vforked) kernel_vfork_rejoin_files(vforked, shared);
     byte = 1;
     // Once registered, the native child owns the completion. If it dies
     // before installing the image, its wait status is still for this PID.
