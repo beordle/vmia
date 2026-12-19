@@ -226,7 +226,22 @@ export class AotStore {
   // The images the page made, of this translator.
   async images() {
     const range = IDBKeyRange.bound(this.#prefix, `${this.#prefix}￿`);
-    return done(this.#db.transaction('images').objectStore('images').getAll(range));
+    const all = await done(this.#db.transaction('images').objectStore('images').getAll(range));
+    return all.filter(r => r && r.index);
+  }
+
+  // Working-set hot module names recorded for a shipped image manifest digest.
+  async hotModules(key) {
+    if (!key) return [];
+    const rec = await done(this.#db.transaction('images').objectStore('images').get(`${this.#prefix}hot:${key}`));
+    return Array.isArray(rec?.hot) ? rec.hot : [];
+  }
+
+  async putHotModules(key, names) {
+    if (!key || !Array.isArray(names) || !names.length) return;
+    const transaction = this.#db.transaction('images', 'readwrite');
+    transaction.objectStore('images').put({hot: names, made: Date.now()}, `${this.#prefix}hot:${key}`);
+    await finished(transaction);
   }
 
   // The image the page made of `region`, or undefined.

@@ -147,7 +147,7 @@ const integrity = digest => `sha256-${btoa(String.fromCharCode(...digest.match(/
 
 // The module named `name` (its SHA-256), compiled: from the store, or else fetched from `url` (the
 // browser checking its digest) and kept, as a Blob (store.mjs). One promise a name.
-function moduleLoader(store, url) {
+function moduleLoader(store, url, onUse = null) {
   const loading = new Map();
   const load = async name => {
     const kept = await store?.module(name).catch(() => undefined);
@@ -168,7 +168,8 @@ function moduleLoader(store, url) {
     return module;
   };
   const compiled = new Map(); // what came: given as it is, so that the instance takes it at once
-  return name => {
+  return (name, preload = false) => {
+    if (!preload) onUse?.(name);
     if (compiled.has(name)) return compiled.get(name);
     if (!loading.has(name)) loading.set(name, load(name).then(module => {
       compiled.set(name, module);
@@ -801,13 +802,41 @@ async function takeImages(wasm, manifest) {
   const began = performance.now();
   const store = await AotStore.open(vmia.translator());
   if (store) trail(`AOT cache: ${store.backend}`);
-  const load = moduleLoader(store, name => new URL(`rootfs.aot.d/${name}.wasm`, import.meta.url));
+  const resolvedManifest = await manifest;
+  const manifestSha = resolvedManifest?.sha256 || '';
+  const HOT_PRELOAD_LIMIT = 96;
+  const usedShards = new Set();
+  const shippedSet = new Set();
+  let saveHotTimer = null;
+  const recordHotShard = name => {
+    if (!manifestSha || !shippedSet.has(name) || usedShards.has(name) || usedShards.size >= HOT_PRELOAD_LIMIT) return;
+    usedShards.add(name);
+    if (!saveHotTimer) {
+      saveHotTimer = setTimeout(() => {
+        saveHotTimer = null;
+        store?.putHotModules(manifestSha, [...usedShards]).catch(() => {});
+      }, 1500);
+    }
+  };
+  const load = moduleLoader(store, name => new URL(`rootfs.aot.d/${name}.wasm`, import.meta.url), recordHotShard);
   const modules = [];
-  const index = await shippedIndex(store, await manifest);
+  const bgPreload = [];
+  const index = await shippedIndex(store, resolvedManifest);
   if (index) {
     const number = vmia.aot(index, load);
     const names = number >= 0 ? vmia.aotModules(number).map(module => module.name) : [];
-    if (aot.preload) for (const name of names) modules.push(load(name));
+    for (const name of names) shippedSet.add(name);
+    if (aot.preload) {
+      for (const name of names) modules.push(load(name, true));
+    } else if (manifestSha && names.length) {
+      const hot = await store?.hotModules(manifestSha).catch(() => []) ?? [];
+      for (const name of hot) {
+        if (shippedSet.has(name)) {
+          usedShards.add(name);
+          bgPreload.push(name);
+        }
+      }
+    }
     aot.shipped = names.length;
   }
   const regions = new Map(); // a region's `region` line -> the number of the image the page made of it
@@ -816,9 +845,27 @@ async function takeImages(wasm, manifest) {
     if (number < 0) continue;
     regions.set(image.region, number);
     ++aot.made.loaded;
-    for (const {name} of vmia.aotModules(number)) if (aot.preload) modules.push(load(name));
+    for (const {name} of vmia.aotModules(number)) {
+      if (aot.preload) modules.push(load(name, true));
+      else bgPreload.push(name);
+    }
   }
   await Promise.allSettled(modules);
+  if (bgPreload.length) {
+    // Non-blocking working-set precompile (bounded concurrency = 6) so Instant-Boot is not delayed
+    // while hot shipped shards + OPFS runtime-JIT modules are ready before the first UI interaction.
+    const queue = bgPreload.slice(0, HOT_PRELOAD_LIMIT + 32);
+    trail(`AOT working-set preload: ${queue.length} hot modules in background`);
+    const workers = Math.min(6, queue.length);
+    for (let w = 0; w < workers; ++w) {
+      (async () => {
+        while (queue.length) {
+          const name = queue.shift();
+          try { await load(name, true); } catch {}
+        }
+      })();
+    }
+  }
   aot.takeMs = performance.now() - began;
   vmia.aotRecord();
   return {

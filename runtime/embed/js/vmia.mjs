@@ -405,7 +405,10 @@ export class Vmia {
   #guestPoolCount = 0;
   #guestPoolGen = 0;
   #mtWakeWord = null; // Int32Array on a tiny SharedArrayBuffer for sub-ms Atomics.notify wakeups
-  #workerAotAcks = new Map(); // module number -> {remaining, resolve}
+  #workerAotAcks = new Map(); // module number or batch key -> {remaining, resolve}
+  #aotBatch = []; // queued MT AOT modules waiting for batched broadcast
+  #aotBatchTimer = null;
+  #aotBatchSeq = 1;
   #output;
   #table; // the blocks of the modules made ahead of time
   #aotLoaders = []; // aot()'s loads, by image
@@ -2811,9 +2814,10 @@ export class Vmia {
     const workerUrl = new URL('./mt_worker.mjs', import.meta.url);
     const onWorkerMsg = msg => {
       if (msg && msg.type === 'aot_ack') {
-        const entry = this.#workerAotAcks.get(msg.number);
+        const key = msg.batchId !== undefined ? `b:${msg.batchId}` : msg.number;
+        const entry = this.#workerAotAcks.get(key);
         if (entry && --entry.remaining <= 0) {
-          this.#workerAotAcks.delete(msg.number);
+          this.#workerAotAcks.delete(key);
           entry.resolve();
         }
         return;
@@ -2841,6 +2845,9 @@ export class Vmia {
   }
 
   async #stopMtWorkers() {
+    if (this.#aotBatchTimer) { clearTimeout(this.#aotBatchTimer); this.#aotBatchTimer = null; }
+    this.#aotBatch = [];
+    this.#workerAotAcks.clear();
     const list = this.#workers;
     this.#workers = [];
     const pool = this.#guestPool;
@@ -3927,6 +3934,30 @@ export class Vmia {
   }
 
   // The import "aot_load": module `number` of image `image`, whose name is the SHA-256 at `sha256`,
+  #flushAotBatch() {
+    if (this.#aotBatchTimer) {
+      clearTimeout(this.#aotBatchTimer);
+      this.#aotBatchTimer = null;
+    }
+    if (!this.#aotBatch.length) return;
+    const batch = this.#aotBatch;
+    this.#aotBatch = [];
+    if (!this.#workers.length) {
+      for (const it of batch) it.resolve(it.base);
+      return;
+    }
+    const batchId = this.#aotBatchSeq++;
+    const items = batch.map(({number, compiled, base, functions}) => ({number, compiled, base, functions}));
+    this.#workerAotAcks.set(`b:${batchId}`, {
+      remaining: this.#workers.length,
+      resolve: () => {
+        for (const it of batch) it.resolve(it.base);
+      },
+    });
+    for (const w of this.#workers) w.postMessage({type: 'aot_batch', batchId, items});
+    this.#exports.vmia_mt_request_sync?.();
+  }
+
   // of `functions` blocks, into the blocks' table. Where its first block went, or 0 when it comes
   // later (vmia_aot_ready), or -1.
   #aotLoad(number, sha256, functions, image) {
@@ -3942,12 +3973,14 @@ export class Vmia {
     const told = state => this.#output.aotModule?.(name, functions, state);
     const broadcastMt = (compiled, base) => {
       if (!this.#workers.length) return base;
-      const done = new Promise(resolve => {
-        this.#workerAotAcks.set(number, {remaining: this.#workers.length, resolve});
+      return new Promise(resolve => {
+        this.#aotBatch.push({number, compiled, base, functions, resolve});
+        if (this.#aotBatch.length >= 8) {
+          this.#flushAotBatch();
+        } else if (!this.#aotBatchTimer) {
+          this.#aotBatchTimer = setTimeout(() => this.#flushAotBatch(), 8);
+        }
       });
-      for (const w of this.#workers) w.postMessage({type: 'aot_module', number, compiled, base, functions});
-      this.#exports.vmia_mt_request_sync?.();
-      return done.then(() => base);
     };
     const place = compiled => {
       const base = this.#table.grow(functions);

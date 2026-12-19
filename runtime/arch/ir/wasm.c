@@ -480,57 +480,6 @@ static void emit_bulk_rep(Fn *f, const IrBulkRep *b) {
     op(f, OP_END);
 }
 
-// Returns 1 if block `b` unconditionally overwrites every byte of [off, off + bytes)
-// with an IR_PUT before any instruction that could read [off, off + bytes) or exit/fault.
-static int block_overwrites_before_use(const IrBlock *b, uint32_t off, uint32_t bytes) {
-    if (!bytes || bytes > 16) return 0;
-    uint32_t covered = 0;
-    uint32_t want = (bytes == 16) ? 0xffffu : ((1u << bytes) - 1u);
-    for (uint32_t i = 0; i < b->nops; ++i) {
-        const IrOp *o = &b->ops[i];
-        switch ((IrOpcode)o->op) {
-        case IR_GET: {
-            uint32_t goff = (uint32_t)o->imm, gbytes = state_bytes((IrType)o->ty);
-            if (!(goff + gbytes <= off || off + bytes <= goff)) return 0;
-            break;
-        }
-        case IR_PUT: {
-            uint32_t poff = (uint32_t)o->imm, pbytes = state_bytes((IrType)o->sty);
-            if (!(poff + pbytes <= off || off + bytes <= poff)) {
-                uint32_t lo = poff > off ? poff : off;
-                uint32_t hi = (poff + pbytes < off + bytes) ? (poff + pbytes) : (off + bytes);
-                for (uint32_t p = lo; p < hi; ++p) covered |= 1u << (p - off);
-                if (covered == want) return 1;
-            }
-            break;
-        }
-        case IR_LOAD: case IR_STORE: case IR_ATOMIC_RMW: case IR_CMPXCHG:
-        case IR_EXIT_IF: case IR_CALL: case IR_CALL_IF:
-        case IR_LOAD_STATE: case IR_STORE_STATE:
-            return 0;
-        default:
-            break;
-        }
-    }
-    return 0;
-}
-
-static void def_flush_latch(Fn *f, const IrBlock *header) {
-    for (uint32_t i = 0; i < f->ndef; ++i) {
-        if (!f->def[i].dirty) continue;
-        if (block_overwrites_before_use(header, f->def[i].off, f->def[i].bytes)) continue;
-        get(f, f->state);
-        get(f, f->def[i].local);
-        switch ((IrType)f->def[i].ty) {
-        case IR_I8: mem(f, OP_I32_STORE8, f->def[i].off); break;
-        case IR_I16: mem(f, OP_I32_STORE16, f->def[i].off); break;
-        case IR_I64: mem(f, OP_I64_STORE, f->def[i].off); break;
-        default: mem(f, OP_I32_STORE, f->def[i].off); break;
-        }
-        f->def[i].dirty = 0;
-    }
-}
-
 static void def_flush(Fn *f, int clear) {
     for (uint32_t i = 0; i < f->ndef; ++i) {
         if (!f->def[i].dirty) continue;
@@ -2794,8 +2743,8 @@ static void terminator(Fn *f) {
         if (f->self_loop) {
             uint64_t back_pc = f->self_loop_inv ? t->pc_false : t->pc;
             uint64_t exit_pc = f->self_loop_inv ? t->pc : t->pc_false;
+            def_flush(f, 1);
             if (f->charge_at_latch) {
-                def_flush_latch(f, f->block);
                 // Single back-edge branch: continue while (loop_cond && --fuel > 0); fuel==0 exit is
                 // hoisted out of OP_LOOP so no cold hot_flush/leave path pollutes the hot loop.
                 // Spin-wait loops burn a larger fuel stride (M:1 yields almost immediately; M:N spins briefly).
@@ -2830,7 +2779,6 @@ static void terminator(Fn *f) {
                 jump_to(f, exit_pc, IR_HINT_NONE, t->insn);
                 break;
             }
-            def_flush(f, 1);
             value_as(f, t->cond, IR_I32);
             if (f->self_loop_inv) op(f, OP_I32_EQZ);
             op(f, OP_BR_IF);

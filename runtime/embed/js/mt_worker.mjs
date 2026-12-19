@@ -444,26 +444,34 @@ async function runHelper({module, memory, workerId, stackTop, tlsBase, hostfsCon
   const drainAot = () => {
     while (pendingAot.length) {
       const msg = pendingAot.shift();
-      const need = msg.base + msg.functions;
-      if (table.length < need) table.grow(need - table.length);
-      try {
-        new WebAssembly.Instance(msg.compiled, {vmia: {
-          memory,
-          table,
-          base: new WebAssembly.Global({value: 'i32', mutable: false}, msg.base),
-          helper: exports.vmia_aot_helper,
-          op: exports.vmia_aot_op,
-          access: exports.vmia_aot_access,
-        }});
-      } catch {
-        // Ignore instantiation errors on helper; Worker 0 handles readiness.
+      const items = msg.type === 'aot_batch' ? msg.items : [msg];
+      let maxNeed = table.length;
+      for (const it of items) {
+        const need = it.base + it.functions;
+        if (need > maxNeed) maxNeed = need;
       }
-      postMsg({type: 'aot_ack', number: msg.number, workerId});
+      if (table.length < maxNeed) table.grow(maxNeed - table.length);
+      for (const it of items) {
+        try {
+          new WebAssembly.Instance(it.compiled, {vmia: {
+            memory,
+            table,
+            base: new WebAssembly.Global({value: 'i32', mutable: false}, it.base),
+            helper: exports.vmia_aot_helper,
+            op: exports.vmia_aot_op,
+            access: exports.vmia_aot_access,
+          }});
+        } catch {
+          // Ignore instantiation errors on helper; Worker 0 handles readiness.
+        }
+      }
+      if (msg.type === 'aot_batch') postMsg({type: 'aot_ack', batchId: msg.batchId, workerId});
+      else postMsg({type: 'aot_ack', number: msg.number, workerId});
     }
   };
 
   onMsg(msg => {
-    if (msg && msg.type === 'aot_module') {
+    if (msg && (msg.type === 'aot_module' || msg.type === 'aot_batch')) {
       pendingAot.push(msg);
       poke();
     } else if (msg && msg.type === 'image_source' && msg.url && msg.size) {
