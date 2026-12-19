@@ -789,10 +789,8 @@ int darwin_windowserver_rpc(KernelTask *task, uint64_t send_address,
             double rect[4] = {0};
             if (!guest_copy_in(memory, send_address + 32, rect, sizeof(rect)) &&
                 rect[2] > 0.0 && rect[3] > 0.0) {
-                double top_y = 1080.0 - (rect[1] + rect[3]);
-                if (top_y < 0.0) top_y = 0.0;
                 ws_win_x = rect[0];
-                ws_win_y = top_y;
+                ws_win_y = rect[1];
                 ws_win_w = rect[2];
                 ws_win_h = rect[3];
                 // Match the window this rect belongs to: prefer the earliest uninitialized
@@ -808,7 +806,7 @@ int darwin_windowserver_rpc(KernelTask *task, uint64_t send_address,
                 else win = ws_find_window(ws_active_wid);
                 if (win) {
                     win->x = rect[0];
-                    win->y = top_y;
+                    win->y = rect[1];
                     win->w = rect[2];
                     win->h = rect[3];
                     kernel_darwin_windowserver_set_window_logical_size(win->wid, (uint32_t)rect[2], (uint32_t)rect[3]);

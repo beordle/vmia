@@ -104,11 +104,13 @@ static int32_t ws_infer_frame_scale(uint32_t wid, uint32_t pixel_w, uint32_t pix
     ws_ops_release();
     // Only mark as 2x Retina when the pixel buffer is at least ~1.8x the logical
     // window size (so 1x IOSurfaces on a 2x host stay 1:1 in logical points).
+    // When no logical size is registered yet for this wid (e.g. a transient menu/popover
+    // bumped ws_active_wid), preserve host_scale instead of doubling the window to 1x.
     if (lw > 0 && lh > 0) {
         if (pixel_w >= lw * 2u - 4u && pixel_h >= lh * 2u - 64u) return 2;
         return 1;
     }
-    return 1;
+    return host_scale;
 }
 
 void kernel_darwin_windowserver_set_window_ops(const DarwinVirtualWindowOps *ops) {

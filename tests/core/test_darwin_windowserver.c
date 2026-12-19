@@ -13,6 +13,8 @@ typedef struct {
     uint32_t sls_type;
     uint32_t wid;
     uint32_t cid;
+    uint32_t flags;
+    uint32_t keycode;
     uint32_t ev_num;
     uint32_t click_state;
     uint32_t button;
@@ -50,6 +52,8 @@ static int decode_sls_tlv(const unsigned char *buf, size_t len, DecodedSlsEvent 
             if (field == 0x37) out->sls_type = v;
             else if (field == 0x33) out->wid = v;
             else if (field == 0x34) out->cid = v;
+            else if (field == 0x3b) out->flags = v;
+            else if (field == 0x09) out->keycode = v;
             else if (field == 0x00) { out->ev_num = v; out->has_ev_num = 1; }
             else if (field == 0x01) out->click_state = v;
             else if (field == 0x03) out->button = v;
@@ -212,11 +216,148 @@ static void test_retina_scale_default(void) {
     CHECK_EQ(kernel_darwin_windowserver_scale(), 2);
 }
 
+static int32_t g_last_sink_scale = 0;
+static uint32_t g_last_sink_w = 0, g_last_sink_h = 0;
+static void test_sink_cb(void *ctx, uint32_t window_id, uint32_t surface_id,
+                         uint32_t width, uint32_t height, uint32_t bpr,
+                         uint32_t pixel_format, int32_t scale,
+                         const void *pixels, size_t size) {
+    (void)ctx; (void)window_id; (void)surface_id; (void)bpr;
+    (void)pixel_format; (void)pixels; (void)size;
+    g_last_sink_scale = scale;
+    g_last_sink_w = width;
+    g_last_sink_h = height;
+}
+
+static void test_multi_window_scale_and_resize_state_machine(void) {
+    static unsigned char pixels[1160 * 816 * 4] __attribute__((aligned(4096)));
+    uint64_t base = (uint64_t)(uintptr_t)pixels;
+    GuestRegion region = {
+        .start = {base},
+        .size = sizeof(pixels),
+        .permissions = GUEST_READ | GUEST_WRITE,
+    };
+    GuestMemory mem = {.regions = &region, .region_count = 1, .page_size = 4096};
+    kernel_darwin_windowserver_set_scale(2);
+    kernel_darwin_windowserver_set_sink(test_sink_cb, NULL);
+
+    // 1. Basic mode: wid=1000 logical 230x408, Retina 460x816 -> scale=2.
+    kernel_darwin_windowserver_set_window_logical_size(1000, 230, 408);
+    g_last_sink_scale = 0;
+    kernel_darwin_windowserver_present_window(&mem, 1000, 1, 460, 816, 460 * 4, 0x42475241u,
+                                              base, 460 * 816 * 4);
+    CHECK_EQ(g_last_sink_scale, 2);
+
+    // 2. Explicit 1x IOSurface (230x408 pixels for 230x408 logical) -> scale=1.
+    g_last_sink_scale = 0;
+    kernel_darwin_windowserver_present_window(&mem, 1000, 1, 230, 408, 230 * 4, 0x42475241u,
+                                              base, 230 * 408 * 4);
+    CHECK_EQ(g_last_sink_scale, 1);
+
+    // 3. Secondary/menu window (wid=1001) without registered logical size:
+    //    must preserve host_scale=2 instead of blowing up 460x816 to 1x.
+    g_last_sink_scale = 0;
+    kernel_darwin_windowserver_present_window(&mem, 1001, 2, 460, 816, 460 * 4, 0x42475241u,
+                                              base, 460 * 816 * 4);
+    CHECK_EQ(g_last_sink_scale, 2);
+    CHECK_EQ(g_last_sink_w, 460);
+    CHECK_EQ(g_last_sink_h, 816);
+
+    // 4. Scientific mode resize: wid=1000 logical 580x408, Retina 1160x816 -> scale=2.
+    kernel_darwin_windowserver_set_window_logical_size(1000, 580, 408);
+    g_last_sink_scale = 0;
+    kernel_darwin_windowserver_present_window(&mem, 1000, 3, 1160, 816, 1160 * 4, 0x42475241u,
+                                              base, 1160 * 816 * 4);
+    CHECK_EQ(g_last_sink_scale, 2);
+    CHECK_EQ(g_last_sink_w, 1160);
+    CHECK_EQ(g_last_sink_h, 816);
+
+    kernel_darwin_windowserver_set_sink(NULL, NULL);
+}
+
+static void test_drag_coalescing_and_button_types(void) {
+    kernel_darwin_windowserver_clear_events();
+
+    // Drag sequence: 50 consecutive LEFT drags coalesce to 1 with latest coords.
+    DarwinVirtualEvent down = {.kind = DARWIN_VEV_MOUSE_DOWN, .win_id = 0x400003e8u, .x = 10.0, .y = 10.0, .button = 0};
+    kernel_darwin_windowserver_push_event(&down);
+    for (int i = 0; i < 50; ++i) {
+        DarwinVirtualEvent dr = {.kind = DARWIN_VEV_MOUSE_DRAG, .win_id = 0x400003e8u,
+                                 .x = 10.0 + i, .y = 10.0 + i, .button = 0};
+        kernel_darwin_windowserver_push_event(&dr);
+    }
+    DarwinVirtualEvent up = {.kind = DARWIN_VEV_MOUSE_UP, .win_id = 0x400003e8u, .x = 59.0, .y = 59.0, .button = 0};
+    kernel_darwin_windowserver_push_event(&up);
+    CHECK_EQ(kernel_darwin_windowserver_event_count(), 3);
+
+    DarwinVirtualEvent e0 = {0}, e1 = {0}, e2 = {0};
+    CHECK_EQ(kernel_darwin_windowserver_pop_event(&e0), 1);
+    CHECK_EQ(kernel_darwin_windowserver_pop_event(&e1), 1);
+    CHECK_EQ(kernel_darwin_windowserver_pop_event(&e2), 1);
+    CHECK_EQ(e0.kind, DARWIN_VEV_MOUSE_DOWN);
+    CHECK_EQ(e1.kind, DARWIN_VEV_MOUSE_DRAG);
+    CHECK(fabs(e1.x - 59.0) < 0.01 && fabs(e1.y - 59.0) < 0.01);
+    CHECK_EQ(e2.kind, DARWIN_VEV_MOUSE_UP);
+
+    // Right and middle button SLS types + eventNumber pairing.
+    unsigned char raw[248];
+    DecodedSlsEvent rd, ru, md, mu;
+    DarwinVirtualEvent rdown = {.kind = DARWIN_VEV_MOUSE_DOWN, .x = 20.0, .y = 30.0, .button = 1};
+    DarwinVirtualEvent rup = {.kind = DARWIN_VEV_MOUSE_UP, .x = 20.0, .y = 30.0, .button = 1};
+    size_t n = darwin_windowserver_encode_sls_event(&rdown, 1000, 0x564d, 10, raw);
+    CHECK(n > 0 && decode_sls_tlv(raw, n, &rd));
+    CHECK_EQ(rd.sls_type, 3);
+    CHECK_EQ(rd.button, 1);
+    n = darwin_windowserver_encode_sls_event(&rup, 1000, 0x564d, 20, raw);
+    CHECK(n > 0 && decode_sls_tlv(raw, n, &ru));
+    CHECK_EQ(ru.sls_type, 4);
+    CHECK_EQ(ru.ev_num, rd.ev_num);
+
+    DarwinVirtualEvent mdown = {.kind = DARWIN_VEV_MOUSE_DOWN, .x = 20.0, .y = 30.0, .button = 2};
+    DarwinVirtualEvent mup = {.kind = DARWIN_VEV_MOUSE_UP, .x = 20.0, .y = 30.0, .button = 2};
+    n = darwin_windowserver_encode_sls_event(&mdown, 1000, 0x564d, 30, raw);
+    CHECK(n > 0 && decode_sls_tlv(raw, n, &md));
+    CHECK_EQ(md.sls_type, 25);
+    CHECK_EQ(md.button, 2);
+    n = darwin_windowserver_encode_sls_event(&mup, 1000, 0x564d, 40, raw);
+    CHECK(n > 0 && decode_sls_tlv(raw, n, &mu));
+    CHECK_EQ(mu.sls_type, 26);
+    CHECK_EQ(mu.ev_num, md.ev_num);
+}
+
+static void test_modifier_shortcuts_and_window_close(void) {
+    unsigned char raw[248];
+    DecodedSlsEvent cmd2, close_ev;
+
+    // Cmd+2 (Scientific Calculator mode shortcut): DISPLAY_MOD_META (1<<6) -> 0x100000
+    DarwinVirtualEvent ev_cmd2 = {
+        .kind = DARWIN_VEV_KEY_DOWN,
+        .keycode = 0x13u, // kVK_ANSI_2
+        .modifiers = (1u << 6),
+    };
+    size_t n = darwin_windowserver_encode_sls_event(&ev_cmd2, 1000, 0x564d, 100, raw);
+    CHECK(n > 0 && decode_sls_tlv(raw, n, &cmd2));
+    CHECK_EQ(cmd2.sls_type, 10);
+    CHECK_EQ(cmd2.keycode, 0x13u);
+    CHECK((cmd2.flags & 0x100000u) != 0);
+
+    // DARWIN_VEV_WINDOW_CLOSE encodes Cmd+W (kVK_ANSI_W = 0x0d, Command flag 0x100000).
+    DarwinVirtualEvent ev_close = {.kind = DARWIN_VEV_WINDOW_CLOSE};
+    n = darwin_windowserver_encode_sls_event(&ev_close, 1000, 0x564d, 200, raw);
+    CHECK(n > 0 && decode_sls_tlv(raw, n, &close_ev));
+    CHECK_EQ(close_ev.sls_type, 10);
+    CHECK_EQ(close_ev.keycode, 0x0du);
+    CHECK((close_ev.flags & 0x100000u) != 0);
+}
+
 int main(void) {
     test_click_event_number_pairing();
     test_motion_coalescing_preserves_clicks();
     test_focus_event_encoding();
     test_script_events_state_machine();
     test_retina_scale_default();
+    test_multi_window_scale_and_resize_state_machine();
+    test_drag_coalescing_and_button_types();
+    test_modifier_shortcuts_and_window_close();
     return check_result();
 }
