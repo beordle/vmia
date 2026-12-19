@@ -814,6 +814,23 @@ static NSEvent *vmia_fix_event(NSApplication *app, NSEvent *event, BOOL *consume
             if (consumed) *consumed = YES;
             return nil;
         }
+        if (raw.x == -2000.0) {
+            NSPoint sz = event.locationInWindow;
+            if (sz.x >= 64.0 && sz.y >= 64.0) {
+                NSWindow *rw = [app windowWithWindowNumber:event.windowNumber];
+                if (rw && rw.isVisible && rw.level == NSNormalWindowLevel) {
+                    NSScreen *scr = rw.screen ?: [NSScreen mainScreen];
+                    CGFloat screenH = (scr && scr.frame.size.height > 0.0) ? scr.frame.size.height : 900.0;
+                    NSRect target = NSMakeRect(0.0, screenH - sz.y, sz.x, sz.y);
+                    if (fabs(rw.frame.size.width - sz.x) > 1.0 || fabs(rw.frame.size.height - sz.y) > 1.0) {
+                        [rw setFrame:target display:YES];
+                        vmia_schedule_tick(YES);
+                    }
+                }
+            }
+            if (consumed) *consumed = YES;
+            return nil;
+        }
     }
     NSEventType et = event.type;
     if (et == NSEventTypeLeftMouseDown || et == NSEventTypeLeftMouseUp ||

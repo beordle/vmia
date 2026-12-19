@@ -398,7 +398,11 @@ static void release_frame_slot_locked(VmiaFrameSlot *slot) {
     if (!_display || !_display->cb.on_key) return;
     uint32_t lkc = mac_keycode_to_linux(e.keyCode);
     if (!lkc) return;
-    int map_cmd = ((e.modifierFlags & NSEventModifierFlagCommand) &&
+    // Remap Cmd+C/V/X/A/Z/W to Ctrl only for Linux/Wayland guest windows; macOS guest
+    // windows (win_id >= 0x40000000) expect native Command shortcuts.
+    int is_darwin_guest = (_winId >= 0x40000000u);
+    int map_cmd = (!is_darwin_guest &&
+                   (e.modifierFlags & NSEventModifierFlagCommand) &&
                    !(e.modifierFlags & NSEventModifierFlagControl) &&
                    mac_cmd_maps_to_ctrl(e.keyCode)) ? 1 : 0;
     if (pressed && e.keyCode == 0x09 &&

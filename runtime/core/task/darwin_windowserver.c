@@ -199,12 +199,96 @@ static uint16_t ws_macos_key_to_char(uint32_t keycode, uint32_t mods) {
     case 0x1c: return shift ? '*' : '8';
     case 0x19: return shift ? '(' : '9';
     case 0x1d: return shift ? ')' : '0';
+    case 0x1b: return shift ? '_' : '-';
+    case 0x18: return shift ? '+' : '=';
+    case 0x21: return shift ? '{' : '[';
+    case 0x1e: return shift ? '}' : ']';
+    case 0x2a: return shift ? '|' : '\\';
+    case 0x29: return shift ? ':' : ';';
+    case 0x27: return shift ? '"' : '\'';
+    case 0x2b: return shift ? '<' : ',';
+    case 0x2f: return shift ? '>' : '.';
+    case 0x2c: return shift ? '?' : '/';
+    case 0x32: return shift ? '~' : '`';
+    case 0x41: return '.';  // Keypad Decimal
+    case 0x43: return '*';  // Keypad Multiply
+    case 0x45: return '+';  // Keypad Plus
+    case 0x4b: return '/';  // Keypad Divide
+    case 0x4c: return '\r'; // Keypad Enter
+    case 0x4e: return '-';  // Keypad Minus
+    case 0x51: return '=';  // Keypad Equals
+    case 0x52: return '0';  // Keypad 0..9
+    case 0x53: return '1';
+    case 0x54: return '2';
+    case 0x55: return '3';
+    case 0x56: return '4';
+    case 0x57: return '5';
+    case 0x58: return '6';
+    case 0x59: return '7';
+    case 0x5b: return '8';
+    case 0x5c: return '9';
     case 0x24: return '\r'; // Return
     case 0x30: return '\t'; // Tab
     case 0x31: return ' ';  // Space
     case 0x33: return 0x7f; // Backspace/Delete
     case 0x35: return 0x1b; // Escape
     default: return 0;
+    }
+}
+
+static uint32_t ws_char_to_macos_keycode(uint32_t ch) {
+    switch (ch) {
+    case 'a': case 'A': return 0x00;
+    case 's': case 'S': return 0x01;
+    case 'd': case 'D': return 0x02;
+    case 'f': case 'F': return 0x03;
+    case 'h': case 'H': return 0x04;
+    case 'g': case 'G': return 0x05;
+    case 'z': case 'Z': return 0x06;
+    case 'x': case 'X': return 0x07;
+    case 'c': case 'C': return 0x08;
+    case 'v': case 'V': return 0x09;
+    case 'b': case 'B': return 0x0b;
+    case 'q': case 'Q': return 0x0c;
+    case 'w': case 'W': return 0x0d;
+    case 'e': case 'E': return 0x0e;
+    case 'r': case 'R': return 0x0f;
+    case 'y': case 'Y': return 0x10;
+    case 't': case 'T': return 0x11;
+    case '1': case '!': return 0x12;
+    case '2': case '@': return 0x13;
+    case '3': case '#': return 0x14;
+    case '4': case '$': return 0x15;
+    case '6': case '^': return 0x16;
+    case '5': case '%': return 0x17;
+    case '=': case '+': return 0x18;
+    case '9': case '(': return 0x19;
+    case '7': case '&': return 0x1a;
+    case '-': case '_': return 0x1b;
+    case '8': case '*': return 0x1c;
+    case '0': case ')': return 0x1d;
+    case ']': case '}': return 0x1e;
+    case 'o': case 'O': return 0x1f;
+    case 'u': case 'U': return 0x20;
+    case '[': case '{': return 0x21;
+    case 'i': case 'I': return 0x22;
+    case 'p': case 'P': return 0x23;
+    case '\r': case '\n': return 0x24;
+    case 'l': case 'L': return 0x25;
+    case 'j': case 'J': return 0x26;
+    case '\'': case '"': return 0x27;
+    case 'k': case 'K': return 0x28;
+    case ';': case ':': return 0x29;
+    case '\\': case '|': return 0x2a;
+    case ',': case '<': return 0x2b;
+    case '/': case '?': return 0x2c;
+    case 'n': case 'N': return 0x2d;
+    case 'm': case 'M': return 0x2e;
+    case '.': case '>': return 0x2f;
+    case '\t': return 0x30;
+    case ' ': return 0x31;
+    case '`': case '~': return 0x32;
+    default: return 0xff;
     }
 }
 
@@ -300,8 +384,12 @@ size_t darwin_windowserver_encode_sls_event(const DarwinVirtualEvent *ev, uint32
     double oy = (win && win->w > 0.0 && win->h > 0.0) ? win->y : ws_win_y;
     double wx = (ev->kind == DARWIN_VEV_FOCUS) ? -1000.0 : ev->x;
     double wy = (ev->kind == DARWIN_VEV_FOCUS) ? (ev->focused ? 1.0 : 0.0) : ev->y;
-    double sx = (ev->kind == DARWIN_VEV_WINDOW_RESIZE || ev->kind == DARWIN_VEV_FOCUS) ? wx : (ev->x + ox);
-    double sy = (ev->kind == DARWIN_VEV_WINDOW_RESIZE || ev->kind == DARWIN_VEV_FOCUS) ? wy : (ev->y + oy);
+    double sx = (ev->kind == DARWIN_VEV_FOCUS)
+                    ? wx
+                    : ((ev->kind == DARWIN_VEV_WINDOW_RESIZE) ? -2000.0 : (ev->x + ox));
+    double sy = (ev->kind == DARWIN_VEV_FOCUS)
+                    ? wy
+                    : ((ev->kind == DARWIN_VEV_WINDOW_RESIZE) ? (double)(ev->focused ? 1 : 0) : (ev->y + oy));
 
     // Modern SkyLight event wire format (_SLEventRecordCreateWithBytesModern):
     // 4-byte big-endian version (2) followed by big-endian TLV fields.
@@ -331,7 +419,7 @@ size_t darwin_windowserver_encode_sls_event(const DarwinVirtualEvent *ev, uint32
         uint32_t ch = (ev->kind == DARWIN_VEV_TEXT_INPUT)
                           ? (ev->unicode & 0xffffu)
                           : ws_macos_key_to_char(eff_keycode, eff_mods);
-        uint32_t kc = (ev->kind == DARWIN_VEV_TEXT_INPUT) ? 0u : eff_keycode;
+        uint32_t kc = (ev->kind == DARWIN_VEV_TEXT_INPUT) ? ws_char_to_macos_keycode(ch) : eff_keycode;
         off = tlv_i32(out, off, 0x09, kc);              // keycode (kVK_*)
         off = tlv_i32(out, off, 0x08, 0u);              // autorepeat
         off = tlv_i32(out, off, 0x4c, 0xfcu);           // char_set

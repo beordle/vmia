@@ -585,8 +585,9 @@ int kernel_darwin_surface_present_object_for_window(KernelTask *task, KernelObje
     const GuestMemory *memory = task->process->memory;
     for (const DarwinSurface *s = state->surfaces; s; s = s->next) {
         if (!kernel_object_same(object, s->object)) continue;
+        uint32_t eff_wid = s->layout.window_id ? s->layout.window_id : window_id;
         kernel_darwin_windowserver_present_window(
-            memory, window_id, surface_id(s), s->layout.width, s->layout.height,
+            memory, eff_wid, surface_id(s), s->layout.width, s->layout.height,
             s->layout.bytes_per_row, s->layout.pixel_format,
             s->mapping + memory->page_size, s->layout.size);
         return 0;
@@ -605,6 +606,10 @@ int kernel_darwin_surface_present_dirty(KernelTask *task, uint32_t window_id) {
     kernel_gpu_flush(&state->gpu);
     int presented = 0;
     for (DarwinSurface *s = state->surfaces; s; s = s->next) {
+        // Compositor-owned surfaces carry an explicit VMIAWindowID and present directly
+        // on IOSurfaceUnlock; skip them here so CARenderServer commits for other windows
+        // never cross-contaminate or duplicate frames.
+        if (s->layout.window_id) continue;
         if (!s->users || s->layout.width < 64 || s->layout.height < 64) continue;
         if (s->layout.pixel_format != 0x42475241u && s->layout.pixel_format != 0x42475258u &&
             s->layout.pixel_format != 0x52474241u) continue;

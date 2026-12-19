@@ -16,6 +16,7 @@ typedef struct {
     uint32_t cid;
     uint32_t flags;
     uint32_t keycode;
+    uint32_t char_code;
     uint32_t ev_num;
     uint32_t click_state;
     uint32_t button;
@@ -55,6 +56,7 @@ static int decode_sls_tlv(const unsigned char *buf, size_t len, DecodedSlsEvent 
             else if (field == 0x34) out->cid = v;
             else if (field == 0x3b) out->flags = v;
             else if (field == 0x09) out->keycode = v;
+            else if (field == 0x4d) out->char_code = v;
             else if (field == 0x00) { out->ev_num = v; out->has_ev_num = 1; }
             else if (field == 0x01) out->click_state = v;
             else if (field == 0x03) out->button = v;
@@ -462,6 +464,64 @@ static void test_surface_layout_vmia_window_keys(void) {
     CHECK_EQ(layout.popup_y, 48);
 }
 
+static void test_text_input_and_keypad_encoding(void) {
+    unsigned char raw[248];
+    DecodedSlsEvent dec;
+
+    // Text input '7', '+', '.', and non-ASCII '中' must NOT send keycode=0 (kVK_ANSI_A).
+    DarwinVirtualEvent ev7 = {.kind = DARWIN_VEV_TEXT_INPUT, .unicode = '7'};
+    size_t n = darwin_windowserver_encode_sls_event(&ev7, 1000, 0x564d, 100, raw);
+    CHECK(n > 0 && decode_sls_tlv(raw, n, &dec));
+    CHECK_EQ(dec.sls_type, 10);
+    CHECK_EQ(dec.keycode, 0x1au);
+    CHECK_EQ(dec.char_code, '7');
+
+    DarwinVirtualEvent ev_plus = {.kind = DARWIN_VEV_TEXT_INPUT, .unicode = '+'};
+    n = darwin_windowserver_encode_sls_event(&ev_plus, 1000, 0x564d, 110, raw);
+    CHECK(n > 0 && decode_sls_tlv(raw, n, &dec));
+    CHECK_EQ(dec.keycode, 0x18u);
+    CHECK_EQ(dec.char_code, '+');
+
+    DarwinVirtualEvent ev_dot = {.kind = DARWIN_VEV_TEXT_INPUT, .unicode = '.'};
+    n = darwin_windowserver_encode_sls_event(&ev_dot, 1000, 0x564d, 120, raw);
+    CHECK(n > 0 && decode_sls_tlv(raw, n, &dec));
+    CHECK_EQ(dec.keycode, 0x2fu);
+    CHECK_EQ(dec.char_code, '.');
+
+    DarwinVirtualEvent ev_cjk = {.kind = DARWIN_VEV_TEXT_INPUT, .unicode = 0x4e2du};
+    n = darwin_windowserver_encode_sls_event(&ev_cjk, 1000, 0x564d, 130, raw);
+    CHECK(n > 0 && decode_sls_tlv(raw, n, &dec));
+    CHECK_EQ(dec.keycode, 0xffu);
+    CHECK_EQ(dec.char_code, 0x4e2du);
+
+    // Keypad keys map to ASCII characters cleanly.
+    DarwinVirtualEvent kp7 = {.kind = DARWIN_VEV_KEY_DOWN, .keycode = 0x59u};
+    n = darwin_windowserver_encode_sls_event(&kp7, 1000, 0x564d, 140, raw);
+    CHECK(n > 0 && decode_sls_tlv(raw, n, &dec));
+    CHECK_EQ(dec.char_code, '7');
+
+    DarwinVirtualEvent kp_plus = {.kind = DARWIN_VEV_KEY_DOWN, .keycode = 0x45u};
+    n = darwin_windowserver_encode_sls_event(&kp_plus, 1000, 0x564d, 150, raw);
+    CHECK(n > 0 && decode_sls_tlv(raw, n, &dec));
+    CHECK_EQ(dec.char_code, '+');
+}
+
+static void test_window_resize_sentinel_encoding(void) {
+    unsigned char raw[248];
+    DecodedSlsEvent dec;
+    DarwinVirtualEvent ev_res = {
+        .kind = DARWIN_VEV_WINDOW_RESIZE,
+        .x = 580.0,
+        .y = 408.0,
+        .focused = 1,
+    };
+    size_t n = darwin_windowserver_encode_sls_event(&ev_res, 1000, 0x564d, 200, raw);
+    CHECK(n > 0 && decode_sls_tlv(raw, n, &dec));
+    CHECK_EQ(dec.sls_type, 15);
+    CHECK(dec.has_screen_pt && fabsf(dec.sx - (-2000.0f)) < 0.01f && fabsf(dec.sy - 1.0f) < 0.01f);
+    CHECK(dec.has_win_pt && fabsf(dec.wx - 580.0f) < 0.01f && fabsf(dec.wy - 408.0f) < 0.01f);
+}
+
 int main(void) {
     test_click_event_number_pairing();
     test_motion_coalescing_preserves_clicks();
@@ -473,5 +533,7 @@ int main(void) {
     test_modifier_shortcuts_and_window_close();
     test_explicit_wid_isolation_and_popup_lifecycle();
     test_surface_layout_vmia_window_keys();
+    test_text_input_and_keypad_encoding();
+    test_window_resize_sentinel_encoding();
     return check_result();
 }

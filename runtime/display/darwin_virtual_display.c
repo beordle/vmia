@@ -300,6 +300,7 @@ uint32_t darwin_virtual_display_linux_key_to_macos(uint32_t k) {
     case 52: return 0x2f;  // KEY_DOT
     case 53: return 0x2c;  // KEY_SLASH
     case 54: return 0x3c;  // KEY_RIGHTSHIFT -> kVK_RightShift
+    case 55: return 0x43;  // KEY_KPASTERISK -> kVK_ANSI_KeypadMultiply
     case 56: return 0x3a;  // KEY_LEFTALT -> kVK_Option
     case 57: return 0x31;  // KEY_SPACE -> kVK_Space
     case 58: return 0x39;  // KEY_CAPSLOCK -> kVK_CapsLock
@@ -313,9 +314,24 @@ uint32_t darwin_virtual_display_linux_key_to_macos(uint32_t k) {
     case 66: return 0x64;  // KEY_F8
     case 67: return 0x65;  // KEY_F9
     case 68: return 0x6d;  // KEY_F10
+    case 71: return 0x59;  // KEY_KP7 -> kVK_ANSI_Keypad7
+    case 72: return 0x5b;  // KEY_KP8 -> kVK_ANSI_Keypad8
+    case 73: return 0x5c;  // KEY_KP9 -> kVK_ANSI_Keypad9
+    case 74: return 0x4e;  // KEY_KPMINUS -> kVK_ANSI_KeypadMinus
+    case 75: return 0x56;  // KEY_KP4 -> kVK_ANSI_Keypad4
+    case 76: return 0x57;  // KEY_KP5 -> kVK_ANSI_Keypad5
+    case 77: return 0x58;  // KEY_KP6 -> kVK_ANSI_Keypad6
+    case 78: return 0x45;  // KEY_KPPLUS -> kVK_ANSI_KeypadPlus
+    case 79: return 0x53;  // KEY_KP1 -> kVK_ANSI_Keypad1
+    case 80: return 0x54;  // KEY_KP2 -> kVK_ANSI_Keypad2
+    case 81: return 0x55;  // KEY_KP3 -> kVK_ANSI_Keypad3
+    case 82: return 0x52;  // KEY_KP0 -> kVK_ANSI_Keypad0
+    case 83: return 0x41;  // KEY_KPDOT -> kVK_ANSI_KeypadDecimal
     case 87: return 0x67;  // KEY_F11
     case 88: return 0x6f;  // KEY_F12
+    case 96: return 0x4c;  // KEY_KPENTER -> kVK_ANSI_KeypadEnter
     case 97: return 0x3e;  // KEY_RIGHTCTRL -> kVK_RightControl
+    case 98: return 0x4b;  // KEY_KPSLASH -> kVK_ANSI_KeypadDivide
     case 100: return 0x3d; // KEY_RIGHTALT -> kVK_RightOption
     case 102: return 0x73; // KEY_HOME
     case 103: return 0x7e; // KEY_UP -> kVK_UpArrow
@@ -326,6 +342,7 @@ uint32_t darwin_virtual_display_linux_key_to_macos(uint32_t k) {
     case 108: return 0x7d; // KEY_DOWN -> kVK_DownArrow
     case 109: return 0x79; // KEY_PAGEDOWN
     case 111: return 0x75; // KEY_DELETE -> kVK_ForwardDelete
+    case 117: return 0x51; // KEY_KPEQUAL -> kVK_ANSI_KeypadEquals
     case 125: return 0x37; // KEY_LEFTMETA -> kVK_Command
     case 126: return 0x36; // KEY_RIGHTMETA -> kVK_RightCommand
     default: return 0xff;
@@ -340,14 +357,17 @@ static void cb_pointer_motion(void *ctx, uint32_t win_id, double x, double y, ui
     (void)ctx;
     if (is_vdisp_win(win_id)) {
         uint32_t held = 0;
+        int same_pos = 0;
         vdisp_lock();
         VirtualDisplayWindow *w = vdisp_find_win_locked(win_id, 1);
         if (w) {
+            same_pos = (w->last_x == x && w->last_y == y);
             w->last_x = x;
             w->last_y = y;
             held = w->buttons_held;
         }
         vdisp_unlock();
+        if (held && same_pos) return; // avoid spurious 0px MOUSE_DRAG emitted before mouseUp
         DarwinVirtualEvent ev = {
             .kind = held ? DARWIN_VEV_MOUSE_DRAG : DARWIN_VEV_MOUSE_MOVE,
             .win_id = win_id,
