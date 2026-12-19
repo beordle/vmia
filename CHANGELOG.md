@@ -125,6 +125,10 @@ The first public development line. Everything below is new to users of this repo
 
 ### Changed
 
+- Binder finds a thread's next work as Linux's driver does, from per-process and per-thread
+  queues, instead of scanning the instance's tables on every read: a round trip between two
+  processes takes about a third of the CPU time it did. One-way calls that waited for a node's
+  previous call now come in the order the earlier buffers were freed, as on Linux.
 - The play.wisp.me page and the installers it serves are deployed from release tags, the same
   version as the archives, no longer from `main`.
 - The macOS archive's `vmia` is universal: AArch64 guests natively on Apple Silicon, x86-64 guests
