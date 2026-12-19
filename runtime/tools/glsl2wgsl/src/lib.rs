@@ -3590,12 +3590,41 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
             }
         }
     }
-    // WebGPU/WGSL forbids write-only storage buffers (`NonReadable` on StorageBuffer).
-    // Upgrade `StorageAccess::STORE` to `LOAD | STORE` (`read_write`).
+    // WebGPU/WGSL forbids write-only / non-readable storage buffers (`NonReadable` on StorageBuffer).
+    // Ensure every Storage global has `StorageAccess::LOAD`.
     for (_, gv) in module.global_variables.iter_mut() {
         if let AddressSpace::Storage { ref mut access } = gv.space {
-            if *access == naga::StorageAccess::STORE {
-                *access = naga::StorageAccess::LOAD | naga::StorageAccess::STORE;
+            if !access.contains(naga::StorageAccess::LOAD) {
+                *access |= naga::StorageAccess::LOAD;
+            }
+        }
+    }
+    // Record (struct_name, field_name, scalar_wgsl) for std140 scalar arrays (stride == 16 on 4-byte scalar)
+    // so we can wrap them in `struct _vmia_s16_<T> { @size(16) v: <T>, }` in WGSL output.
+    let mut s16_fields: Vec<(String, String, &'static str)> = Vec::new();
+    for (_, ty) in module.types.iter() {
+        if let TypeInner::Struct { ref members, .. } = ty.inner {
+            let sname = ty.name.clone().unwrap_or_default();
+            for (mi, m) in members.iter().enumerate() {
+                if let TypeInner::Array { base, stride: 16, .. } = module.types[m.ty].inner {
+                    if let TypeInner::Scalar(s) = module.types[base].inner {
+                        if s.width == 4 {
+                            let sc = match s.kind {
+                                naga::ScalarKind::Uint => Some("u32"),
+                                naga::ScalarKind::Sint => Some("i32"),
+                                naga::ScalarKind::Float => Some("f32"),
+                                _ => None,
+                            };
+                            if let Some(sc_str) = sc {
+                                let fname = match &m.name {
+                                    Some(n) if !n.is_empty() => n.clone(),
+                                    _ => if mi == 0 { "member".to_string() } else { format!("member_{}", mi) },
+                                };
+                                s16_fields.push((sname.clone(), fname, sc_str));
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -5516,6 +5545,53 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
             kind: "uniform".to_string(),
             name: "_vmia_draw_params".to_string(),
         });
+    }
+    if !s16_fields.is_empty() {
+        let mut hdr = String::new();
+        let mut need_u = false;
+        let mut need_i = false;
+        let mut need_f = false;
+        for (_, fname, sc) in &s16_fields {
+            let wrap = match *sc {
+                "u32" => { need_u = true; "_vmia_s16_u32" }
+                "i32" => { need_i = true; "_vmia_s16_i32" }
+                _ => { need_f = true; "_vmia_s16_f32" }
+            };
+            // Replace `<fname>: array<<sc>` (both fixed and runtime arrays) with `<fname>: array<<wrap>`
+            let pat_decl = format!("{}: array<{}", fname, sc);
+            let rep_decl = format!("{}: array<{}", fname, wrap);
+            if wgsl_out.contains(&pat_decl) {
+                wgsl_out = wgsl_out.replace(&pat_decl, &rep_decl);
+                // Append `.v` after every `.<fname>[...]` indexing expression
+                let pat_acc = format!(".{}[", fname);
+                let mut out = String::with_capacity(wgsl_out.len() + 64);
+                let bytes = wgsl_out.as_bytes();
+                let mut pos = 0usize;
+                while let Some(rel) = wgsl_out[pos..].find(&pat_acc) {
+                    let abs = pos + rel;
+                    let mut idx = abs + pat_acc.len();
+                    let mut depth = 1i32;
+                    while idx < bytes.len() && depth > 0 {
+                        if bytes[idx] == b'[' { depth += 1; }
+                        else if bytes[idx] == b']' { depth -= 1; }
+                        idx += 1;
+                    }
+                    out.push_str(&wgsl_out[pos..idx]);
+                    if depth == 0 && !wgsl_out[idx..].starts_with(".v") {
+                        out.push_str(".v");
+                    }
+                    pos = idx;
+                }
+                out.push_str(&wgsl_out[pos..]);
+                wgsl_out = out;
+            }
+        }
+        if need_u { hdr.push_str("struct _vmia_s16_u32 { @size(16) v: u32, }\n"); }
+        if need_i { hdr.push_str("struct _vmia_s16_i32 { @size(16) v: i32, }\n"); }
+        if need_f { hdr.push_str("struct _vmia_s16_f32 { @size(16) v: f32, }\n"); }
+        if !hdr.is_empty() {
+            wgsl_out = format!("{}{}", hdr, wgsl_out);
+        }
     }
     if has_clip_distance {
         wgsl_out = format!("/*_vmia_clip*/\n{}", wgsl_out);
