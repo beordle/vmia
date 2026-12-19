@@ -145,6 +145,10 @@ fi
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/nofile_many.c" -o "$out/nofile_many"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/nofile_inherit.c" -o "$out/nofile_inherit"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/memfd_many.c" -o "$out/memfd_many"
+# mmap, mprotect, madvise and munmap among 32768 mappings cost what they cost among 64: the region
+# list's and the engine's hooks find the mappings a change touches, not all of them. Self-checking
+# (a ratio of its own times); the native kernel is its oracle.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/regions_many.c" -o "$out/regions_many"
 # connect(2) of an AF_INET6 datagram socket to an AF_INET address: its IPv4-mapped peer, as glibc's
 # getaddrinfo needs to order its answers. Self-checking; the native kernel is its oracle.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/udp6_mapped.c" -o "$out/udp6_mapped"
@@ -1228,6 +1232,15 @@ else
     expect shadow-memfd_many-window 0 $run --debug window=chunked --root / "$out/memfd_many"
     expect_line shadow-memfd_many-window stdout "memfd_many ok ([0-9]* memfds)"
 fi
+# Tens of thousands of mappings, as a Windows program under Wine makes: each change of memory walked
+# them all, in core (touches) and in the engine (holds_code), and cost milliseconds
+# (refactor/04-kernel.md, "区域查询索引").
+expect regions_many-native 0 "$out/regions_many"
+expect_line regions_many-native stdout "regions_many ok"
+expect shadow-regions_many 0 $run --root / "$out/regions_many"
+expect_line shadow-regions_many stdout "regions_many ok"
+expect shadow-regions_many-window 0 $run --debug window=chunked --root / "$out/regions_many"
+expect_line shadow-regions_many-window stdout "regions_many ok"
 # An IPv4 address on an AF_INET6 datagram socket: the worker refused it with EINVAL, and glibc's
 # getaddrinfo then put every IPv6 answer before the IPv4 ones on a host with no IPv6 route.
 # A host with no IPv6 sockets (a container's) has nothing to test, and the worker has none either:

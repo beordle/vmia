@@ -118,11 +118,11 @@ int mm_validate_mremap(const GuestMemory *memory,
 void mm_copy_readable(const GuestMemory *memory, void *dst_host, uint64_t src_guest, uint64_t bytes) {
     unsigned char *dst = (unsigned char *)dst_host;
     uint64_t end = src_guest + bytes;
-    for (const GuestRegion *p = guest_region_next(memory, NULL); p; p = guest_region_next(memory, p)) {
+    int ordered;
+    GUEST_REGIONS_OVERLAPPING(memory, p, src_guest, end, ordered) {
         GuestRegion r = *p;
         if (!(r.permissions & GUEST_READ)) continue;
         uint64_t rl = r.start.value, rh = rl + r.size;
-        if (rl >= end || rh <= src_guest) continue;
         uint64_t from = rl > src_guest ? rl : src_guest;
         uint64_t to = rh < end ? rh : end;
         guest_memory_read(memory, from, dst + (from - src_guest), (size_t)(to - from));
@@ -1168,10 +1168,9 @@ int64_t mm_remap(const MmSpace *space, const uint64_t args[6]) {
 
 // Whether a region with `flag` overlaps [start, start + size).
 static int touches(const GuestMemory *memory, uint64_t start, uint64_t size, unsigned flag) {
-    for (const GuestRegion *p = guest_region_next(memory, NULL); p; p = guest_region_next(memory, p)) {
-        GuestRegion region = *p;
-        if ((region.permissions & flag) && region.start.value < start + size && start < region.start.value + region.size)
-            return 1;
+    int ordered;
+    GUEST_REGIONS_OVERLAPPING(memory, p, start, start + size, ordered) {
+        if (p->permissions & flag) return 1;
     }
     return 0;
 }
@@ -1186,11 +1185,9 @@ static int fork_advice(const MmSpace *space, uint64_t start, uint64_t size, uint
     int stack = stack_overlap(memory, start, size);
     if (stack < 0) return -LINUX_EINVAL;
     if (advice == MADV_WIPEONFORK) {
-        for (const GuestRegion *p = guest_region_next(memory, NULL); p; p = guest_region_next(memory, p)) {
-            GuestRegion region = *p;
-            if (region.start.value < start + size && start < region.start.value + region.size &&
-                (region.permissions & (GUEST_ANONYMOUS | GUEST_SHARED)) != GUEST_ANONYMOUS)
-                return -LINUX_EINVAL;
+        int ordered;
+        GUEST_REGIONS_OVERLAPPING(memory, p, start, start + size, ordered) {
+            if ((p->permissions & (GUEST_ANONYMOUS | GUEST_SHARED)) != GUEST_ANONYMOUS) return -LINUX_EINVAL;
         }
     }
     int error = space->host->advise(space, start, size, advice);
@@ -1378,11 +1375,11 @@ int mm_sync(const MmSpace *space, uint64_t start, uint64_t length, uint64_t flag
     if (!space->host->sync) return 0;
     // Only shared file mappings have anything to write back.
     uint64_t end = start + size;
-    for (const GuestRegion *p = guest_region_next(memory, NULL); p; p = guest_region_next(memory, p)) {
+    int ordered;
+    GUEST_REGIONS_OVERLAPPING(memory, p, start, end, ordered) {
         GuestRegion region = *p;
         uint64_t low = region.start.value, high = low + region.size;
-        if ((region.permissions & (GUEST_SHARED | GUEST_ANONYMOUS)) != GUEST_SHARED || low >= end || high <= start)
-            continue;
+        if ((region.permissions & (GUEST_SHARED | GUEST_ANONYMOUS)) != GUEST_SHARED) continue;
         uint64_t from = low > start ? low : start, to = high < end ? high : end;
         int error = space->host->sync(space, from, to - from, flags);
         if (error) return error;

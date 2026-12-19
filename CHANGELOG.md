@@ -139,6 +139,12 @@ The first public development line. Everything below is new to users of this repo
 
 ### Fixed
 
+- `mmap`, `mprotect`, `madvise` and `munmap` in a process with tens of thousands of mappings now
+  cost about what they cost with a few, as on Linux: each looked at every mapping the process had,
+  twice in the kernel's checks and once more, through a search per mapping, in the translator's,
+  and took milliseconds. A Windows program under Wine makes that many (Chromium's renderer in Bambu
+  Connect spent most of its time there): with 32768 mappings a change took 8.6 ms and now takes
+  about 11 us.
 - `/proc/PID/fd` of another process lists every descriptor it has open: it stopped at 4096.
 - An instance can now have 65536 shared open files, 65536 files in flight in `SCM_RIGHTS` and
   262144 holds of them on Linux and macOS (4096, 4096 and 65536 before): Wine's server, which sends
