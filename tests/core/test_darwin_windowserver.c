@@ -740,6 +740,110 @@ static void test_all_modifier_combinations_and_special_keys(void) {
     }
 }
 
+static void test_multi_window_focus_switching_and_independent_clicks(void) {
+    unsigned char raw[248];
+    DecodedSlsEvent f1, d1, u1, f2, d2, u2;
+
+    // 3 simultaneous top-level windows (like Stickies): focus + click on wid 2001 then wid 2002.
+    DarwinVirtualEvent ev_f1 = {.kind = DARWIN_VEV_FOCUS, .win_id = 0x400007d1u, .focused = 1};
+    DarwinVirtualEvent ev_d1 = {.kind = DARWIN_VEV_MOUSE_DOWN, .win_id = 0x400007d1u, .x = 80.0, .y = 90.0, .button = 0};
+    DarwinVirtualEvent ev_u1 = {.kind = DARWIN_VEV_MOUSE_UP, .win_id = 0x400007d1u, .x = 80.0, .y = 90.0, .button = 0};
+    DarwinVirtualEvent ev_f2 = {.kind = DARWIN_VEV_FOCUS, .win_id = 0x400007d2u, .focused = 1};
+    DarwinVirtualEvent ev_d2 = {.kind = DARWIN_VEV_MOUSE_DOWN, .win_id = 0x400007d2u, .x = 120.0, .y = 140.0, .button = 0};
+    DarwinVirtualEvent ev_u2 = {.kind = DARWIN_VEV_MOUSE_UP, .win_id = 0x400007d2u, .x = 120.0, .y = 140.0, .button = 0};
+
+    size_t n = darwin_windowserver_encode_sls_event(&ev_f1, 2001, 0x564d, 1000, raw);
+    CHECK(n > 0 && decode_sls_tlv(raw, n, &f1));
+    CHECK_EQ(f1.wid, 2001u);
+
+    n = darwin_windowserver_encode_sls_event(&ev_d1, 2001, 0x564d, 1010, raw);
+    CHECK(n > 0 && decode_sls_tlv(raw, n, &d1));
+    n = darwin_windowserver_encode_sls_event(&ev_u1, 2001, 0x564d, 1020, raw);
+    CHECK(n > 0 && decode_sls_tlv(raw, n, &u1));
+    CHECK_EQ(d1.wid, 2001u);
+    CHECK_EQ(u1.wid, 2001u);
+    CHECK_EQ(d1.ev_num, u1.ev_num);
+
+    n = darwin_windowserver_encode_sls_event(&ev_f2, 2002, 0x564d, 1030, raw);
+    CHECK(n > 0 && decode_sls_tlv(raw, n, &f2));
+    CHECK_EQ(f2.wid, 2002u);
+
+    n = darwin_windowserver_encode_sls_event(&ev_d2, 2002, 0x564d, 1040, raw);
+    CHECK(n > 0 && decode_sls_tlv(raw, n, &d2));
+    n = darwin_windowserver_encode_sls_event(&ev_u2, 2002, 0x564d, 1050, raw);
+    CHECK(n > 0 && decode_sls_tlv(raw, n, &u2));
+    CHECK_EQ(d2.wid, 2002u);
+    CHECK_EQ(u2.wid, 2002u);
+    CHECK_EQ(d2.ev_num, u2.ev_num);
+    CHECK(d2.ev_num != d1.ev_num);
+    CHECK_EQ(d2.click_state, 1); // cross-window click resets click_state to 1
+}
+
+static void test_slider_drag_smooth_coalescing_and_deltas(void) {
+    unsigned char raw[248];
+    DecodedSlsEvent dec;
+    // Horizontal slider drag (e.g. Digital Color Meter Aperture Size): dx positive, dy zero.
+    DarwinVirtualEvent dr = {
+        .kind = DARWIN_VEV_MOUSE_DRAG,
+        .win_id = 0x400003e8u,
+        .x = 72.0,
+        .y = 182.0,
+        .dx = 12.5,
+        .dy = 0.0,
+        .button = 0,
+    };
+    size_t n = darwin_windowserver_encode_sls_event(&dr, 1000, 0x564d, 2000, raw);
+    CHECK(n > 0 && decode_sls_tlv(raw, n, &dec));
+    CHECK_EQ(dec.sls_type, 6); // kCGEventLeftMouseDragged
+    CHECK_EQ(dec.delta_x, 12);
+    CHECK_EQ(dec.delta_y, 0);
+}
+
+static void test_trackpad_momentum_scroll_and_cancel_phase(void) {
+    unsigned char raw[248];
+    DecodedSlsEvent dec;
+    const uint32_t phases[4] = {1u /* Began */, 4u /* Changed */, 8u /* Ended */, 16u /* Cancelled */};
+    for (int i = 0; i < 4; ++i) {
+        DarwinVirtualEvent sc = {
+            .kind = DARWIN_VEV_SCROLL,
+            .win_id = 0x400003e8u,
+            .x = 200.0,
+            .y = 200.0,
+            .scroll_x = 0.0,
+            .scroll_y = (i == 2 || i == 3) ? 0.0 : -15.0,
+            .scroll_phase = phases[i],
+            .momentum_phase = (i == 2) ? 1u : 0u,
+        };
+        size_t n = darwin_windowserver_encode_sls_event(&sc, 1000, 0x564d, (uint64_t)(3000 + i), raw);
+        CHECK(n > 0 && decode_sls_tlv(raw, n, &dec));
+        CHECK_EQ(dec.sls_type, 22);
+        CHECK_EQ(dec.scroll_phase, phases[i]);
+        CHECK_EQ(dec.momentum_phase, (i == 2) ? 1u : 0u);
+    }
+}
+
+static void test_minimize_and_destroy_multi_window_isolation(void) {
+    kernel_darwin_windowserver_set_window_origin(3001, 100, 100);
+    kernel_darwin_windowserver_set_window_origin(3002, 200, 200);
+    kernel_darwin_windowserver_set_window_origin(3003, 300, 300);
+    kernel_darwin_windowserver_set_window_logical_size(3003, 472, 351);
+    kernel_darwin_windowserver_set_popup(3004, 3003, 50, 40);
+
+    // Destroy 3002 and unregister 3001; 3003 + its popup 3004 must remain intact.
+    kernel_darwin_windowserver_notify_destroy(3002);
+    darwin_windowserver_unregister_window(3001);
+
+    uint32_t parent = 0;
+    int32_t px = 0, py = 0;
+    CHECK_EQ(kernel_darwin_windowserver_get_popup(3004, &parent, &px, &py), 1);
+    CHECK_EQ(parent, 3003u);
+    CHECK_EQ(px, 50);
+    CHECK_EQ(py, 40);
+
+    darwin_windowserver_unregister_window(3004);
+    darwin_windowserver_unregister_window(3003);
+}
+
 int main(void) {
     test_click_event_number_pairing();
     test_motion_coalescing_preserves_clicks();
@@ -758,5 +862,9 @@ int main(void) {
     test_cross_window_multiclick_reset_and_slot_churn();
     test_high_frequency_mixed_input_flood_preserves_clicks();
     test_all_modifier_combinations_and_special_keys();
+    test_multi_window_focus_switching_and_independent_clicks();
+    test_slider_drag_smooth_coalescing_and_deltas();
+    test_trackpad_momentum_scroll_and_cancel_phase();
+    test_minimize_and_destroy_multi_window_isolation();
     return check_result();
 }

@@ -77,7 +77,7 @@ from host/virgl: host/virgl core/host_gpu.h third_party/virglrenderer/src
 # Host-independent GLES 3.0 command-stream decoder (refactor/42-gles.md).
 from host/gles: host/gles core/host_gpu.h core/linux_errno.h
 # Host-independent Vulkan command-stream decoder (HOST_GPU_CAPSET_VULKAN).
-from host/vulkan: host/vulkan core/host_gpu.h core/linux_errno.h
+from host/vulkan: host/vulkan core/host_gpu.h core/linux_errno.h core/gpu
 # Bare-syscall guest GLES/EGL driver (refactor/42-gles.md): only itself and the wire protocol.
 from guest/darwin: core/gpu/gpu.h guest/darwin/sim_screen.h abi/darwin/iokit.h
 from guest/gles: guest/gles host/gles/gles_proto.h

@@ -1,0 +1,184 @@
+#ifndef VMIA_CORE_GPU_AIR_SPIRV_H
+#define VMIA_CORE_GPU_AIR_SPIRV_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+// Pure standard C (zero LLVM, zero host headers) Apple Metal metallib (MTLB / Fat 0xCAFEBABE)
+// container parser, LLVM Bitcode (AIR) decoder, and AIR -> SPIR-V 1.3 translator.
+
+typedef enum {
+    AIR_FUNC_VERTEX = 0,
+    AIR_FUNC_FRAGMENT = 1,
+    AIR_FUNC_KERNEL = 2,
+    AIR_FUNC_UNQUALIFIED = 3,
+    AIR_FUNC_VISIBLE = 4,
+    AIR_FUNC_EXTERN = 5,
+    AIR_FUNC_INTERSECTION = 6,
+    AIR_FUNC_MESH = 7,
+    AIR_FUNC_OBJECT = 8,
+    AIR_FUNC_UNKNOWN = 255,
+} AirFuncType;
+
+typedef struct {
+    char *name;
+    AirFuncType type;
+    uint64_t bitcode_offset; // relative to MTLB slice start
+    uint64_t bitcode_size;
+    uint16_t air_major;
+    uint16_t air_minor;
+    uint16_t lang_major;
+    uint16_t lang_minor;
+} AirMtlbFunction;
+
+typedef struct {
+    uint8_t *owned_buf; // NULL if borrowing caller buffer
+    const uint8_t *slice;
+    size_t slice_size;
+    uint64_t bitcode_base; // relative to slice
+    uint64_t bitcode_total;
+    AirMtlbFunction *funcs;
+    size_t func_count;
+} AirMtlb;
+
+// Parse a raw MTLB or Fat (0xCAFEBABE) metallib buffer.
+// If copy_buf != 0, makes an owned copy of the selected MTLB slice so caller may free data.
+// Returns 0 on success, <0 on malformed/unsupported input.
+int air_mtlb_parse(AirMtlb *out, const void *data, size_t size, int copy_buf);
+void air_mtlb_destroy(AirMtlb *lib);
+const AirMtlbFunction *air_mtlb_find(const AirMtlb *lib, const char *name);
+
+// Decoded LLVM Bitcode (AIR) module representation.
+typedef enum {
+    AIR_TY_VOID = 0,
+    AIR_TY_HALF = 1,
+    AIR_TY_FLOAT = 2,
+    AIR_TY_DOUBLE = 3,
+    AIR_TY_INT = 4,      // bitwidth in `bits` (1, 8, 16, 32, 64)
+    AIR_TY_PTR = 5,      // elem_type, addrspace in `bits`
+    AIR_TY_VEC = 6,      // elem_type, lane count in `count`
+    AIR_TY_ARRAY = 7,    // elem_type, length in `count`
+    AIR_TY_STRUCT = 8,   // field_types[0..count-1], optional name
+    AIR_TY_FUNC = 9,     // ret_type in `elem_type`, param_types[0..count-1]
+    AIR_TY_METADATA = 10,
+    AIR_TY_LABEL = 11,
+    AIR_TY_OPAQUE = 12,
+} AirTypeKind;
+
+typedef struct {
+    AirTypeKind kind;
+    uint32_t bits;      // INT bitwidth, or PTR address space
+    uint32_t count;     // VEC/ARRAY/STRUCT/FUNC element or param count
+    uint32_t elem_type; // VEC/ARRAY/PTR element type index, or FUNC return type index
+    uint32_t *subtypes; // STRUCT fields or FUNC param types
+    char *name;         // STRUCT name (e.g. "struct._texture_2d_t")
+} AirType;
+
+typedef enum {
+    AIR_OP_NOP = 0,
+    AIR_OP_BINOP = 1,
+    AIR_OP_CAST = 2,
+    AIR_OP_CMP = 3,
+    AIR_OP_SELECT = 4,
+    AIR_OP_EXTRACTVAL = 5,
+    AIR_OP_INSERTVAL = 6,
+    AIR_OP_EXTRACTELT = 7,
+    AIR_OP_INSERTELT = 8,
+    AIR_OP_SHUFFLEVEC = 9,
+    AIR_OP_LOAD = 10,
+    AIR_OP_STORE = 11,
+    AIR_OP_GEP = 12,
+    AIR_OP_ALLOCA = 13,
+    AIR_OP_CALL = 14,
+    AIR_OP_BR = 15,
+    AIR_OP_RET = 16,
+    AIR_OP_PHI = 17,
+    AIR_OP_UNOP = 18,
+} AirOpcode;
+
+typedef struct {
+    AirOpcode op;
+    uint32_t subop;
+    uint32_t type_idx;
+    uint32_t bb_idx;
+    uint32_t callee_func_idx; // for AIR_OP_CALL (index into mod->funcs, UINT32_MAX if indirect)
+    uint32_t ops[8];
+    uint32_t op_count;
+} AirInst;
+
+typedef struct {
+    uint32_t type_idx;
+    uint8_t is_float;
+    uint8_t is_null;
+    uint8_t is_undef;
+    uint64_t bits; // raw integer or IEEE754 float/half bits
+} AirConst;
+
+typedef struct {
+    char *name;
+    uint32_t func_type_idx;
+    uint8_t is_proto; // 1 = declaration (e.g. air.* intrinsic), 0 = definition
+} AirBcFuncDecl;
+
+typedef struct {
+    AirType *types;
+    size_t type_count;
+    AirBcFuncDecl *funcs;
+    size_t func_count;
+    AirConst *consts;
+    size_t const_count;
+    AirInst *insts;
+    size_t inst_count;
+    uint32_t num_bbs;
+    uint32_t entry_func_idx; // index into funcs[] of the defined entry function (UINT32_MAX if none)
+    uint32_t air_intrinsic_count;
+    uint32_t llvm_intrinsic_count;
+} AirBcModule;
+
+// Decode a single LLVM Bitcode module (raw BC\xc0\xde or 0x0B17C0DE wrapper).
+// Returns 0 on success, <0 on malformed/unsupported input.
+int air_bc_parse(AirBcModule *out, const void *bc_data, size_t bc_size);
+void air_bc_destroy(AirBcModule *mod);
+
+// SPIR-V binary output + reflection metadata for Vulkan / WebGPU pipeline creation.
+typedef enum {
+    AIR_RES_BUFFER = 0,
+    AIR_RES_TEXTURE_2D = 1,
+    AIR_RES_TEXTURE_CUBE = 2,
+    AIR_RES_SAMPLER = 3,
+    AIR_RES_STORAGE_IMAGE_2D = 4,
+} AirResourceKind;
+
+typedef struct {
+    uint32_t set;
+    uint32_t binding;
+    AirResourceKind kind;
+    uint32_t metal_index; // [[buffer(N)]] / [[texture(N)]] / [[sampler(N)]]
+} AirSpirvBinding;
+
+typedef struct {
+    uint32_t *words;
+    size_t word_count;
+    AirFuncType stage;
+    char entry_name[128];
+    AirSpirvBinding bindings[32];
+    uint32_t binding_count;
+    uint32_t translated_insts;
+    uint32_t lowered_intrinsics;
+    uint32_t fallback_intrinsics;
+} AirSpirvModule;
+
+// Translate a decoded AIR bitcode module into a valid Vulkan 1.1 / SPIR-V 1.3 binary.
+// Returns 0 on success, <0 on error.
+int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stage, const char *entry_name);
+
+// Convenience: parse function `name` from `lib` and emit SPIR-V in one call.
+int air_mtlb_translate_to_spirv(const AirMtlb *lib, const char *name, AirSpirvModule *out);
+
+// Structural validator for generated SPIR-V (magic, version, bound, section order, instruction bounds).
+// Returns 0 if valid, <0 with reason code if invalid.
+int air_spirv_validate_basic(const uint32_t *words, size_t word_count);
+
+void air_spirv_destroy(AirSpirvModule *spv);
+
+#endif

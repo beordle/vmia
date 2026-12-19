@@ -1,3 +1,4 @@
+#include "core/gpu/air_spirv.h"
 #include "core/gpu/gpu.h"
 
 #include <stdatomic.h>
@@ -32,6 +33,17 @@ typedef struct {
 typedef struct {
     uint32_t dummy;
 } SoftOpaque;
+
+typedef struct {
+    AirMtlb mtlb;
+    int has_mtlb;
+} SoftLibrary;
+
+typedef struct {
+    AirSpirvModule spv;
+    int has_spv;
+    AirFuncType stage;
+} SoftFunction;
 
 static uint32_t soft_bpp(uint32_t mtl_fmt) {
     switch (mtl_fmt) {
@@ -178,10 +190,14 @@ static void *soft_opaque_new(void) {
 
 static void *soft_library_create(void *ctx, const void *data, size_t size, int is_source) {
     (void)ctx;
-    (void)data;
-    (void)size;
-    (void)is_source;
-    return soft_opaque_new();
+    SoftLibrary *lib = calloc(1, sizeof(*lib));
+    if (!lib) return NULL;
+    if (!is_source && data && size >= 0x58) {
+        if (air_mtlb_parse(&lib->mtlb, data, size, 1) == 0) {
+            lib->has_mtlb = 1;
+        }
+    }
+    return lib;
 }
 
 static void *soft_library_create_opts(void *ctx, const void *data, size_t size, int is_source,
@@ -193,16 +209,44 @@ static void *soft_library_create_opts(void *ctx, const void *data, size_t size, 
 
 static int soft_library_get_functions(void *ctx, void *lib_obj, char *out_buf, size_t out_cap, size_t *out_len) {
     (void)ctx;
-    (void)lib_obj;
-    (void)out_buf;
-    (void)out_cap;
-    if (out_len) *out_len = 0;
+    SoftLibrary *lib = (SoftLibrary *)lib_obj;
+    if (!lib || !lib->has_mtlb || !out_buf || out_cap == 0) {
+        if (out_len) *out_len = 0;
+        return 0;
+    }
+    size_t pos = 0;
+    for (size_t i = 0; i < lib->mtlb.func_count; ++i) {
+        const char *name = lib->mtlb.funcs[i].name;
+        if (!name) continue;
+        size_t nlen = strlen(name);
+        if (pos + nlen + 1 > out_cap) break;
+        memcpy(out_buf + pos, name, nlen + 1);
+        pos += nlen + 1;
+    }
+    if (out_len) *out_len = pos;
     return 0;
+}
+
+static uint32_t soft_air_to_mtl_type(AirFuncType t) {
+    switch (t) {
+    case AIR_FUNC_VERTEX: return 1u;   // MTLFunctionTypeVertex
+    case AIR_FUNC_FRAGMENT: return 2u; // MTLFunctionTypeFragment
+    case AIR_FUNC_KERNEL: return 3u;   // MTLFunctionTypeKernel
+    case AIR_FUNC_VISIBLE: return 5u;  // MTLFunctionTypeVisible
+    case AIR_FUNC_INTERSECTION: return 6u;
+    case AIR_FUNC_MESH: return 7u;
+    case AIR_FUNC_OBJECT: return 8u;
+    default: return 1u;
+    }
 }
 
 static uint32_t soft_get_function_type(void *ctx, void *lib_obj, const char *name) {
     (void)ctx;
-    (void)lib_obj;
+    SoftLibrary *lib = (SoftLibrary *)lib_obj;
+    if (lib && lib->has_mtlb && name) {
+        const AirMtlbFunction *fn = air_mtlb_find(&lib->mtlb, name);
+        if (fn) return soft_air_to_mtl_type(fn->type);
+    }
     if (!name) return 1u;
     if (strstr(name, "frag") || strstr(name, "Frag") || strstr(name, "fs_")) return 2u; // MTLFunctionTypeFragment
     if (strstr(name, "comp") || strstr(name, "kern") || strstr(name, "cs_")) return 3u; // MTLFunctionTypeKernel
@@ -211,11 +255,21 @@ static uint32_t soft_get_function_type(void *ctx, void *lib_obj, const char *nam
 
 static void *soft_function_create(void *ctx, const KernelGpuContext *gctx, const VmiaGpuFunctionDesc *desc,
                                   size_t desc_bytes, uint32_t *out_func_type) {
-    (void)ctx;
-    (void)gctx;
     (void)desc_bytes;
-    if (out_func_type) *out_func_type = soft_get_function_type(ctx, NULL, desc ? desc->name : NULL);
-    return soft_opaque_new();
+    SoftLibrary *lib = (gctx && desc)
+                           ? (SoftLibrary *)kernel_gpu_lookup(gctx, desc->library, VMIA_GPU_OBJ_LIBRARY)
+                           : NULL;
+    SoftFunction *fn = calloc(1, sizeof(*fn));
+    if (!fn) return NULL;
+    uint32_t mtl_type = soft_get_function_type(ctx, lib, desc ? desc->name : NULL);
+    if (out_func_type) *out_func_type = mtl_type;
+    if (lib && lib->has_mtlb && desc && desc->name[0]) {
+        if (air_mtlb_translate_to_spirv(&lib->mtlb, desc->name, &fn->spv) == 0) {
+            fn->has_spv = 1;
+            fn->stage = fn->spv.stage;
+        }
+    }
+    return fn;
 }
 
 static void *soft_render_pipeline_create(void *ctx, const KernelGpuContext *gctx,
@@ -354,6 +408,14 @@ static void soft_object_destroy(void *ctx, uint32_t kind, void *backend_obj) {
         SoftTexture *t = (SoftTexture *)backend_obj;
         if (t->owned) free(t->pixels);
         free(t);
+    } else if (kind == VMIA_GPU_OBJ_LIBRARY) {
+        SoftLibrary *lib = (SoftLibrary *)backend_obj;
+        if (lib->has_mtlb) air_mtlb_destroy(&lib->mtlb);
+        free(lib);
+    } else if (kind == VMIA_GPU_OBJ_FUNCTION) {
+        SoftFunction *fn = (SoftFunction *)backend_obj;
+        if (fn->has_spv) air_spirv_destroy(&fn->spv);
+        free(fn);
     } else {
         free(backend_obj);
     }
