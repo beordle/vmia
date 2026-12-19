@@ -431,8 +431,9 @@ static void set_cpu(const GuestCpuModel *cpu, const GuestIsaPolicy *isa) {
     arm.isa = *isa;
 }
 
-static WindowsEngineSpace *space_open(KernelProcess *process, WindowsInstance *instance, WindowsGuestShare share) {
-    (void)instance, (void)share; // the engine shares no translations on Windows yet
+static WindowsEngineSpace *space_open(KernelProcess *process, WindowsInstance *instance, WindowsGuestShare share,
+                                      const char **why) {
+    (void)instance, (void)share, (void)why; // the engine shares no translations on Windows yet
     if (arm.space.process) return NULL; // one guest process (no space_fork)
     // A guest window's (window_memory.h): its code, its threads' x27 and SP, its faults.
     shadow_host.memory = process->memory;

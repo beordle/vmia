@@ -162,7 +162,8 @@ vmia run [选项] --root $VMIA_HOME/images/default/rootfs:ro --upper $VMIA_HOME/
 格式说不出的，是读它的层查的范围和组合，不对时各层的结果不同，照实列出：`jit-budget`（`vmia.wasm`，0 到 4096，
 39-aot.md 10.14）以 2 结束；`window` 的范围（`linear:GIB` 是 4 的倍数、`SHIFT` 是 21 到 40、至多 65536 GiB，
 `window_setting_parse`）和 `shadow-banks` 的范围（`COUNT` 2 到 256，`BYTES` 16528 到 64 MiB，shadow 引擎创建时）
-以 125 结束，和 worker 不接受的别的设置（`-p`、`--user`）一样，是起 worker 之后才知道的；macOS 的 `hv-vcpus`
+以 125 结束，和 worker 不接受的别的设置（`-p`、`--user`）一样，是起 worker 之后才知道的（`shadow-banks` 的原因由引擎
+给出，`x86_shadow_init_why`，Linux、macOS 和 Windows x64 的 worker 都把它打在 stderr 上；Windows 的那一处只编过，没跑）；macOS 的 `hv-vcpus`
 超出 1 到 16 时被忽略，用默认值（只编过，没跑）。起初只有未知的键和缺值、多值是 2：`gdb=abc`、`gdb=99999999`
 要到 shadow 引擎起来时才被拒，以 125 结束；`translation-cache-limit=abc`、`aot=bogus` 不报错，当作默认值；
 `window=bogus` 以 125 结束，`shadow-banks=abc` 被忽略；`aot-jit` 不给值反而被拒。检查 E（`tests/cli/test_command.c`

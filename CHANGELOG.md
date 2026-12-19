@@ -192,7 +192,8 @@ The first public development line. Everything below is new to users of this repo
   understand), where it was 125 or the value was taken as the default or ignored. `--debug aot-jit`
   without a value (the default threshold) is taken, where it was refused.
 - `--debug shadow-banks=COUNT[:BYTES]` out of its range (COUNT 2 to 256, BYTES 16528 to 64 MiB)
-  ends `vmia` with status 125 and says so, where the engine ignored it.
+  ends `vmia` with status 125 and says so (on Linux, macOS and Windows x64), where the engine
+  ignored it.
 - In `vmia-mt.wasm` and `vmia-aarch64-mt.wasm`, a thread that maps, protects or unmaps memory no
   longer makes the process's other threads die of a false SIGSEGV or SIGBUS, two threads' first
   writes to fresh memory no longer lose one of them, and such a thread no longer leaves the other

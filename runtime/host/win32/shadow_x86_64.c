@@ -957,7 +957,8 @@ uintptr_t x86_shadow_host_syscall(X86ThreadState *state, uint64_t next_rip) {
 // WindowsGuestEngine.space_open: one a process that ended closed (x86_shadow_rebind), or a new one,
 // which the root's is, with the instance's shared banks (shared_banks; a view of them for the others
 // is not there yet, refactor/22-single-process.md, section 16).
-static WindowsEngineSpace *space_open(KernelProcess *process, WindowsInstance *instance, WindowsGuestShare share) {
+static WindowsEngineSpace *space_open(KernelProcess *process, WindowsInstance *instance, WindowsGuestShare share,
+                                      const char **why) {
     GuestMemory *memory = process->memory;
     const GuestWindow *window = memory->window;
     AcquireSRWLockExclusive(&x86.engines_lock);
@@ -1008,7 +1009,7 @@ static WindowsEngineSpace *space_open(KernelProcess *process, WindowsInstance *i
         .trace = windows_guest_tracing(),
         .shared = share != WINDOWS_GUEST_SHARE_NONE ? shared_banks() : NULL,
     };
-    if (!(engine->shadow = x86_shadow_init(&shadow_host))) {
+    if (!(engine->shadow = x86_shadow_init_why(&shadow_host, why))) {
         free(engine);
         return NULL;
     }

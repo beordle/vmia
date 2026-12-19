@@ -86,9 +86,12 @@ typedef struct {
     const char *(*window_check)(const GuestWindow *window);
     const char *(*window_start)(void);
 
-    // The engine of a guest process's address space (process->memory): NULL without memory.
-    // `instance` is the one it shares translations in, as `share` says.
-    WindowsEngineSpace *(*space_open)(KernelProcess *process, WindowsInstance *instance, WindowsGuestShare share);
+    // The engine of a guest process's address space (process->memory): NULL without memory, or
+    // with what refused it in `*why` (left as it is when there is no more to say: a --debug value
+    // out of its range, as the Linux and macOS workers say it). `instance` is the one it shares
+    // translations in, as `share` says.
+    WindowsEngineSpace *(*space_open)(KernelProcess *process, WindowsInstance *instance, WindowsGuestShare share,
+                                      const char **why);
     void (*space_close)(WindowsEngineSpace *space); // the process ended: no thread of it is left
     // Once, as the host process's first engine runs: its handlers, its threads of its own. NULL, or
     // what failed.
