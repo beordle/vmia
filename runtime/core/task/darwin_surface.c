@@ -56,6 +56,11 @@ KernelObjectId kernel_darwin_surface_find(const DarwinAbiState *state, uint32_t 
     return surface && surface->users ? surface->object : (KernelObjectId){0};
 }
 
+uint32_t kernel_darwin_surface_window_id(const DarwinAbiState *state, uint32_t connection, uint32_t id) {
+    const DarwinSurface *surface = find_surface(state, connection, id);
+    return surface ? surface->layout.window_id : 0;
+}
+
 // A send right may outlive the creator's mapping. Read the original layout from
 // the backing's private metadata page, never from the guest's control page.
 int kernel_darwin_surface_send(KernelTask *task, const DarwinHost *darwin, KernelObjectId object,

@@ -6,6 +6,7 @@
 #include "core/audio/dsp.h"
 #include "core/task/darwin_devices.h"
 #include "core/task/darwin_surface.h"
+#include "core/task/darwin_windowserver.h"
 #include "core/linux_errno.h"
 #include "core/event/waiter.h"
 #include "core/host_memory.h"
@@ -991,6 +992,29 @@ static int darwin_surface_client_rpc(KernelTask *task, const DarwinHost *darwin,
         return darwin_surface_info_rpc(task, darwin, port->name, address, capacity, header, &request);
     if (request.selector == DARWIN_SURFACE_EXPORT_PORT)
         return darwin_surface_export_rpc(task, darwin, port->name, address, capacity, header, &request);
+    if (request.selector == 9) { // kIOSurfaceMethodSetValue
+        if (request.input && request.input_size >= 8) {
+            static const char k_min[] = "VMIAMinimize";
+            const size_t k_min_len = sizeof(k_min) - 1;
+            const uint8_t *buf = request.input + 8;
+            size_t len = request.input_size - 8;
+            int is_min = 0;
+            for (size_t i = 0; i + k_min_len <= len; ++i) {
+                if (memcmp(buf + i, k_min, k_min_len) == 0) {
+                    is_min = 1;
+                    break;
+                }
+            }
+            if (is_min) {
+                uint32_t sid = 0;
+                memcpy(&sid, request.input, sizeof(sid));
+                uint32_t wid = kernel_darwin_surface_window_id(&task->process->darwin, port->name, sid);
+                if (!wid) wid = kernel_darwin_windowserver_active_wid();
+                if (wid) kernel_darwin_windowserver_notify_minimize(wid);
+            }
+        }
+        return darwin_iokit_reply(memory, address, capacity, header, 0, NULL, 0);
+    }
     if (request.selector == 36) { // IOSurfaceSharedEventCreate
         if (request.output_scalars < 2 || request.output_scalars > 16)
             return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_BAD_ARGUMENT, NULL, 0);

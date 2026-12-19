@@ -172,6 +172,17 @@ static void vdisp_on_destroy(void *ctx, uint32_t wid) {
     if (was_open && hal.win_destroy) hal.win_destroy(hal.ctx, host_win_id);
 }
 
+static void vdisp_on_minimize(void *ctx, uint32_t wid) {
+    (void)ctx;
+    uint32_t host_win_id = vdisp_host_win_id(wid);
+    vdisp_lock();
+    VirtualDisplayWindow *w = vdisp_find_win_locked(host_win_id, 0);
+    int is_open = vdisp.attached && w && w->open;
+    HostDisplayHal hal = vdisp.hal;
+    vdisp_unlock();
+    if (is_open && hal.win_minimize) hal.win_minimize(hal.ctx, host_win_id);
+}
+
 static char *vdisp_clip_get(void *ctx, size_t *out_len) {
     (void)ctx;
     if (out_len) *out_len = 0;
@@ -209,6 +220,7 @@ void darwin_virtual_display_attach(const HostDisplayHal *hal) {
         .ctx = NULL,
         .on_title = vdisp_on_title,
         .on_destroy = vdisp_on_destroy,
+        .on_minimize = vdisp_on_minimize,
     };
     kernel_darwin_windowserver_set_window_ops(&wops);
     DarwinVirtualClipboardOps cops = {
@@ -531,7 +543,15 @@ static void cb_focus(void *ctx, uint32_t win_id, int focused) {
 
 static void cb_minimized(void *ctx, uint32_t win_id, int minimized) {
     (void)ctx;
-    if (is_vdisp_win(win_id)) return;
+    if (is_vdisp_win(win_id)) {
+        DarwinVirtualEvent ev = {
+            .kind = DARWIN_VEV_FOCUS,
+            .win_id = win_id,
+            .focused = minimized ? 0 : 1,
+        };
+        kernel_darwin_windowserver_push_event(&ev);
+        return;
+    }
     if (vdisp.has_inner_cb && vdisp.inner_cb.on_minimized)
         vdisp.inner_cb.on_minimized(vdisp.inner_cb.ctx, win_id, minimized);
 }

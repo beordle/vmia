@@ -332,6 +332,16 @@ void win32_display_set_callbacks(Win32Display *d, const HostDisplayCallbacks *cb
     if (d && cb) d->cb = *cb;
 }
 
+static void w32_win_minimize(void *ctx, uint32_t id) {
+    Win32Display *d = ctx;
+    if (!d || !d->ShowWindow) return;
+    EnterCriticalSection(&d->lock);
+    Win32Win *w = find_by_id(d, id);
+    HWND hwnd = w ? w->hwnd : NULL;
+    LeaveCriticalSection(&d->lock);
+    if (hwnd) d->ShowWindow(hwnd, SW_MINIMIZE);
+}
+
 HostDisplayHal win32_display_hal(Win32Display *d) {
     return (HostDisplayHal){
         .ctx = d,
@@ -343,7 +353,7 @@ HostDisplayHal win32_display_hal(Win32Display *d) {
         .win_set_position = w32_noop_pos,
         .win_begin_move = w32_noop_u32,
         .win_begin_resize = w32_noop_u32_u32,
-        .win_minimize = w32_noop_u32,
+        .win_minimize = w32_win_minimize,
         .win_set_maximized = w32_noop_u32_int,
         .win_set_fullscreen = w32_noop_u32_int,
         .win_set_ime_cursor_rect = w32_noop_ime,

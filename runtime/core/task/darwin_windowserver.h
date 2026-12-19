@@ -57,10 +57,12 @@ typedef struct {
     void *ctx;
     void (*on_title)(void *ctx, uint32_t wid, const char *title);
     void (*on_destroy)(void *ctx, uint32_t wid);
+    void (*on_minimize)(void *ctx, uint32_t wid);
 } DarwinVirtualWindowOps;
 void kernel_darwin_windowserver_set_window_ops(const DarwinVirtualWindowOps *ops);
 void kernel_darwin_windowserver_notify_title(uint32_t wid, const char *title);
 void kernel_darwin_windowserver_notify_destroy(uint32_t wid);
+void kernel_darwin_windowserver_notify_minimize(uint32_t wid);
 
 // Bidirectional host clipboard hooks (registered by runtime/display/ HostDisplayHal).
 typedef struct {

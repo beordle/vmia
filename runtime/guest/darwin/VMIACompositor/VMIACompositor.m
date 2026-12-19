@@ -64,6 +64,7 @@ static BOOL g_use_gpu = NO;
 static NSTimer *g_timer = nil;
 
 static IMP g_orig_orderWindow = NULL;
+static IMP g_orig_miniaturize = NULL;
 static IMP g_orig_nextEvent = NULL;
 static IMP g_orig_sendEvent = NULL;
 static IMP g_orig_mouseLocation = NULL;
@@ -459,6 +460,19 @@ static NSInteger vmia_windowNumberAtPoint(id self, SEL _cmd, NSPoint point, NSIn
     return best ? best.windowNumber : 0;
 }
 
+static void vmia_swizzled_miniaturize(NSWindow *self, SEL _cmd, id sender) {
+    (void)_cmd;
+    (void)sender;
+    g_pressed_buttons &= ~(NSUInteger)(1u << 0);
+    for (int i = 0; i < VMIA_MAX_WINDOWS; ++i) {
+        if (g_slots[i].surface && g_slots[i].window_number == self.windowNumber) {
+            IOSurfaceSetValue(g_slots[i].surface, CFSTR("VMIAMinimize"), kCFBooleanTrue);
+            return;
+        }
+    }
+    if (g_orig_miniaturize) ((void (*)(id, SEL, id))g_orig_miniaturize)(self, _cmd, sender);
+}
+
 static void vmia_swizzled_orderWindow(NSWindow *self, SEL _cmd, NSWindowOrderingMode place, NSInteger otherWin) {
     ((void (*)(id, SEL, NSWindowOrderingMode, NSInteger))g_orig_orderWindow)(self, _cmd, place, otherWin);
     if (place != NSWindowOut) {
@@ -593,6 +607,8 @@ static void vmia_compositor_start(void) {
     Method m;
     if ((m = class_getInstanceMethod([NSWindow class], @selector(orderWindow:relativeTo:))))
         g_orig_orderWindow = method_setImplementation(m, (IMP)vmia_swizzled_orderWindow);
+    if ((m = class_getInstanceMethod([NSWindow class], @selector(miniaturize:))))
+        g_orig_miniaturize = method_setImplementation(m, (IMP)vmia_swizzled_miniaturize);
     if ((m = class_getInstanceMethod([NSApplication class], @selector(nextEventMatchingMask:untilDate:inMode:dequeue:))))
         g_orig_nextEvent = method_setImplementation(m, (IMP)vmia_swizzled_nextEvent);
     if ((m = class_getInstanceMethod([NSApplication class], @selector(sendEvent:))))

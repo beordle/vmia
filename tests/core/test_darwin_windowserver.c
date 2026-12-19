@@ -356,9 +356,14 @@ static void test_modifier_shortcuts_and_window_close(void) {
 }
 
 static uint32_t g_last_destroyed_wid = 0;
+static uint32_t g_last_minimized_wid = 0;
 static void test_on_destroy_cb(void *ctx, uint32_t wid) {
     (void)ctx;
     g_last_destroyed_wid = wid;
+}
+static void test_on_minimize_cb(void *ctx, uint32_t wid) {
+    (void)ctx;
+    g_last_minimized_wid = wid;
 }
 
 static void test_explicit_wid_isolation_and_popup_lifecycle(void) {
@@ -372,7 +377,7 @@ static void test_explicit_wid_isolation_and_popup_lifecycle(void) {
     GuestMemory mem = {.regions = &region, .region_count = 1, .page_size = 4096};
     kernel_darwin_windowserver_set_scale(2);
     kernel_darwin_windowserver_set_sink(test_sink_cb, NULL);
-    DarwinVirtualWindowOps wops = {.on_destroy = test_on_destroy_cb};
+    DarwinVirtualWindowOps wops = {.on_destroy = test_on_destroy_cb, .on_minimize = test_on_minimize_cb};
     kernel_darwin_windowserver_set_window_ops(&wops);
 
     // Register main window 1000 and popup menu 1001; switch active_wid to 1001.
@@ -408,6 +413,10 @@ static void test_explicit_wid_isolation_and_popup_lifecycle(void) {
     CHECK_EQ(parent, 1000);
     CHECK_EQ(px, -16);
     CHECK_EQ(py, 52);
+
+    g_last_minimized_wid = 0;
+    kernel_darwin_windowserver_notify_minimize(1000);
+    CHECK_EQ(g_last_minimized_wid, 1000);
 
     g_last_destroyed_wid = 0;
     kernel_darwin_windowserver_notify_destroy(1001);

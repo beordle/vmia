@@ -157,6 +157,7 @@ struct X11Display {
                                    unsigned long, unsigned long);
     int (*XDestroyWindow)(XDisplay *, XWindow);
     int (*XMapWindow)(XDisplay *, XWindow);
+    int (*XIconifyWindow)(XDisplay *, XWindow, int);
     int (*XSelectInput)(XDisplay *, XWindow, long);
     int (*XStoreName)(XDisplay *, XWindow, const char *);
     int (*XResizeWindow)(XDisplay *, XWindow, unsigned int, unsigned int);
@@ -253,6 +254,18 @@ static void x11_win_set_content_size(void *ctx, uint32_t win_id, int32_t width, 
         w->width = width;
         w->height = height;
         d->XResizeWindow(d->dpy, w->win, (unsigned int)width, (unsigned int)height);
+        d->XFlush(d->dpy);
+    }
+    pthread_mutex_unlock(&d->lock);
+}
+
+static void x11_win_minimize(void *ctx, uint32_t win_id) {
+    X11Display *d = ctx;
+    if (!d || !d->XIconifyWindow) return;
+    pthread_mutex_lock(&d->lock);
+    X11Win *w = find_by_id(d, win_id);
+    if (w) {
+        d->XIconifyWindow(d->dpy, w->win, d->screen);
         d->XFlush(d->dpy);
     }
     pthread_mutex_unlock(&d->lock);
@@ -403,6 +416,7 @@ X11Display *x11_display_create(char *why, size_t why_size) {
     LOAD_SYM(XNextEvent, "XNextEvent");
     LOAD_SYM(XInternAtom, "XInternAtom");
     LOAD_SYM(XSetWMProtocols, "XSetWMProtocols");
+    *(void **)(&d->XIconifyWindow) = dlsym(d->lib, "XIconifyWindow");
 
     d->dpy = d->XOpenDisplay(NULL);
     if (!d->dpy) {
@@ -433,7 +447,7 @@ HostDisplayHal x11_display_hal(X11Display *d) {
         .win_set_position = x11_noop_pos,
         .win_begin_move = x11_noop_u32,
         .win_begin_resize = x11_noop_u32_u32,
-        .win_minimize = x11_noop_u32,
+        .win_minimize = x11_win_minimize,
         .win_set_maximized = x11_noop_u32_int,
         .win_set_fullscreen = x11_noop_u32_int,
         .win_set_ime_cursor_rect = x11_noop_ime,

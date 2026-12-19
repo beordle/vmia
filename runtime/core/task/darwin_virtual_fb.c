@@ -237,6 +237,14 @@ void kernel_darwin_windowserver_notify_destroy(uint32_t wid) {
     if (ops.on_destroy) ops.on_destroy(ops.ctx, wid);
 }
 
+void kernel_darwin_windowserver_notify_minimize(uint32_t wid) {
+    if (!wid) return;
+    ws_ops_acquire();
+    DarwinVirtualWindowOps ops = ws_win_ops;
+    ws_ops_release();
+    if (ops.on_minimize) ops.on_minimize(ops.ctx, wid);
+}
+
 void kernel_darwin_windowserver_set_clipboard_ops(const DarwinVirtualClipboardOps *ops) {
     ws_ops_acquire();
     if (ops) ws_clip_ops = *ops;
