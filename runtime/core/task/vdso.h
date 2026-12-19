@@ -50,6 +50,15 @@ int guest_vdso_build(void *page, size_t page_size, GuestMachine machine, uint32_
 // (core/task/clock.h).
 void guest_vdso_set_clock(void *page, uint64_t freq_hz, uint64_t base_cnt,
                           uint64_t mono_ns, uint64_t rt_ns);
+// IA-32's page (refactor/57-ia32.md): an ELF32 image whose functions enter the kernel with
+// int $0x80 and IA-32's numbers, as Linux's vdso32 does without its fast clocks:
+// __kernel_vsyscall (AT_SYSINFO, guest_vdso_ia32_entry), __kernel_sigreturn,
+// __kernel_rt_sigreturn and the __vdso_ clock functions.
+int guest_vdso_build_ia32(void *page, size_t page_size);
+GuestAddress guest_vdso_ia32_entry(GuestAddress base);
+// The restorers of IA-32's signal frames, in the page at `base`.
+GuestAddress guest_vdso_ia32_sigreturn(GuestAddress base);
+GuestAddress guest_vdso_ia32_rt_sigreturn(GuestAddress base);
 int guest_vdso_trap(GuestAddress base, GuestMachine machine, uintptr_t pc);
 GuestAddress guest_vdso_arm64_sigreturn(GuestAddress base);
 

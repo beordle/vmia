@@ -282,6 +282,8 @@ int kernel_signal_hold(KernelTask *task, GuestContext *regs, KernelHoldWait *wai
 // rt_sigreturn: the registers as the signal frame at the stack pointer saved them, with the mask
 // and alternate stack it saved. Returns what the interrupted code's result register held.
 int64_t kernel_sigreturn(KernelTask *task);
+// IA-32's sigreturn (GuestAbi.signal_frame_pop_legacy): the same from a frame without SA_SIGINFO.
+int64_t kernel_sigreturn_legacy(KernelTask *task);
 // sigaltstack(ss, old_ss).
 int64_t kernel_sigaltstack(KernelTask *task, uint64_t ss, uint64_t old_ss);
 // rt_sigsuspend(mask, sigsetsize): waits with `mask` until a signal is deliverable.

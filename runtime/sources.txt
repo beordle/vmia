@@ -77,6 +77,7 @@ core/mm/guest_paged_apart.c
 core/mm/pager.c
 core/task/exec_hooks.c
 core/syscall.c
+core/syscall_ia32.c
 core/syscall_fast.c
 core/trace.c
 core/instance/record.c
@@ -432,6 +433,7 @@ arch/aarch64/threaded_exec.S
 # sets KernelProcess.abi.
 [abi-x86_64]
 abi/x86_64/signal_frame.c
+abi/x86_64/ia32.c
 abi/x86_64/ptrace.c
 
 [abi-aarch64]

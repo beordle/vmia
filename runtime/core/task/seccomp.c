@@ -301,7 +301,9 @@ int kernel_seccomp_check(KernelTask *task, GuestMachine machine, const GuestSysc
     if (look == KERNEL_PTRACE_FILTERS_PASSED) return 0;
     FilterInput input = {
         .nr = (int32_t)call->number,
-        .arch = machine == GUEST_AARCH64 ? UINT32_C(0xc00000b7) : UINT32_C(0xc000003e),
+        .arch = machine == GUEST_AARCH64 ? UINT32_C(0xc00000b7)
+                : machine == GUEST_I386   ? UINT32_C(0x40000003) // AUDIT_ARCH_I386: IA-32's numbers
+                                          : UINT32_C(0xc000003e),
     };
     if (call->regs && task->process->abi && task->process->abi->program_counter)
         input.ip = task->process->abi->program_counter(call->regs);

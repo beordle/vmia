@@ -8,6 +8,7 @@
 #include "core/event/futex.h"
 #include "core/instance/instance.h"
 #include "core/task/signal.h"
+#include "abi/guest_abi.h"
 #include "core/task/sys_signal.h"
 #include "core/task/vfork.h"
 #include "core/task/sys_exec.h"
@@ -597,7 +598,10 @@ int64_t kernel_process_signal(KernelTask *sender, HostSignalTarget kind, int32_t
 
 // ---- Futexes whose words hold tids --------------------------------------------------------------
 
-enum { ROBUST_LIST_HEAD_SIZE = 24 }; // struct robust_list_head of a 64-bit guest
+// struct robust_list_head: three pointer-wide words (IA-32's compat_robust_list_head 12 bytes).
+static size_t robust_width(const KernelProcess *process) {
+    return process->abi && process->abi->machine == GUEST_I386 ? 4 : 8;
+}
 
 KernelFutexWords *kernel_futex_words(const KernelProcess *process) {
     return kernel_process_table(process) ? process->futex_words : NULL;
@@ -612,7 +616,7 @@ int64_t kernel_futex_pi_call(KernelTask *task, const uint64_t args[6]) {
 }
 
 int64_t kernel_set_robust_list(KernelTask *task, uint64_t head, uint64_t size) {
-    if (size != ROBUST_LIST_HEAD_SIZE) return -LINUX_EINVAL;
+    if (size != 3 * (kernel_compat_call(task) ? 4 : 8)) return -LINUX_EINVAL;
     return kernel_ptable_set_robust_list(kernel_process_table(task->process), task->tid, head);
 }
 
@@ -631,9 +635,10 @@ int64_t kernel_get_robust_list(KernelTask *task, int32_t tid, uint64_t head_out,
         (mine->uid != theirs->uid || mine->uid != theirs->euid || mine->uid != theirs->suid ||
          mine->gid != theirs->gid || mine->gid != theirs->egid || mine->gid != theirs->sgid))
         return -LINUX_EPERM;
-    uint64_t size = ROBUST_LIST_HEAD_SIZE;
-    if (guest_copy_out(process->memory, size_out, &size, sizeof(size)) ||
-        guest_copy_out(process->memory, head_out, &target.robust_list, sizeof(target.robust_list)))
+    size_t width = kernel_compat_call(task) ? 4 : 8;
+    uint64_t size = 3 * width;
+    if (guest_copy_out(process->memory, size_out, &size, width) ||
+        guest_copy_out(process->memory, head_out, &target.robust_list, width))
         return -LINUX_EFAULT;
     return 0;
 }
@@ -644,13 +649,14 @@ static void robust_exit(KernelTask *task) {
     KernelFutexWords *words = kernel_futex_words(process);
     KernelPidRecord record;
     if (!words || kernel_ptable_get(kernel_process_table(process), task->tid, &record) || !record.robust_list) return;
-    kernel_futex_exit_robust_list(words, process->memory, record.robust_list, (uint32_t)task->tid);
+    kernel_futex_exit_robust_list(words, process->memory, record.robust_list, (uint32_t)task->tid,
+                                  robust_width(process));
     kernel_ptable_set_robust_list(kernel_process_table(process), task->tid, 0);
 }
 
 static void robust_list_ends(void *context, int32_t tid, uint64_t head) {
     KernelProcess *process = context;
-    kernel_futex_exit_robust_list(process->futex_words, process->memory, head, (uint32_t)tid);
+    kernel_futex_exit_robust_list(process->futex_words, process->memory, head, (uint32_t)tid, robust_width(process));
 }
 
 void kernel_process_robust_exit(KernelProcess *process) {
@@ -810,16 +816,13 @@ int kernel_process_fork_state(KernelTask *task, KernelProcess *child, KernelTask
     }
     kernel_signal_inherit_actions(child, parent);
     if (flags & KERNEL_CLONE_CLEAR_SIGHAND) kernel_signal_clear_actions(child->actions);
-    child->machine = parent->machine;
-    child->abi = parent->abi;
+    kernel_process_inherit_kind(child, parent);
     child->host = parent->host;
     child->instance = parent->instance;
     child->mn_sched = parent->mn_sched;
     child->sched = parent->sched; // the same host process, on the same scheduler
     // A host that keeps a process's futex words with its own futex table gave the child its own.
     if (!child->futex_words) child->futex_words = parent->futex_words;
-    child->vdso_sigreturn = parent->vdso_sigreturn;
-    child->signal_layout = parent->signal_layout;
     atomic_store(&child->ignored, atomic_load(&parent->ignored));
     atomic_store(&child->ignored_caught, atomic_load(&parent->ignored_caught));
     kernel_task_clone(child_task, task, 0);

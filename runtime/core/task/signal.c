@@ -75,6 +75,86 @@ void kernel_siginfo_encode(const LinuxSignalfdSiginfo *in, LinuxSigInfo *out) {
     }
 }
 
+void kernel_siginfo_to_ia32(const LinuxSigInfo *in, LinuxSigInfo32 *out, int child_event) {
+    memset(out, 0, sizeof(*out));
+    out->signo = in->signo;
+    out->error = in->error;
+    out->code = in->code;
+    switch (child_event ? SIGINFO_CHILD : layout_of(in->signo, in->code)) {
+    case SIGINFO_CHILD:
+        out->child.pid = in->child.pid;
+        out->child.uid = in->child.uid;
+        out->child.status = in->child.status;
+        out->child.utime = (int32_t)in->child.utime;
+        out->child.stime = (int32_t)in->child.stime;
+        break;
+    case SIGINFO_SYS:
+        out->sigsys.address = (uint32_t)in->sigsys.address;
+        out->sigsys.nr = in->sigsys.nr;
+        out->sigsys.arch = in->sigsys.arch;
+        break;
+    case SIGINFO_FAULT: out->fault.address = (uint32_t)in->fault.address; break;
+    case SIGINFO_TIMER:
+        out->timer.timer = in->timer.timer;
+        out->timer.overrun = in->timer.overrun;
+        out->timer.value = (uint32_t)in->timer.value;
+        break;
+    case SIGINFO_QUEUE:
+        out->queue.pid = in->queue.pid;
+        out->queue.uid = in->queue.uid;
+        out->queue.value = (uint32_t)in->queue.value;
+        break;
+    case SIGINFO_POLL:
+        out->poll.band = (int32_t)in->poll.band;
+        out->poll.fd = in->poll.fd;
+        break;
+    case SIGINFO_KILL:
+        out->kill.pid = in->kill.pid;
+        out->kill.uid = in->kill.uid;
+        break;
+    }
+}
+
+void kernel_siginfo_from_ia32(const LinuxSigInfo32 *in, LinuxSigInfo *out, int child_event) {
+    memset(out, 0, sizeof(*out));
+    out->signo = in->signo;
+    out->error = in->error;
+    out->code = in->code;
+    switch (child_event ? SIGINFO_CHILD : layout_of(in->signo, in->code)) {
+    case SIGINFO_CHILD:
+        out->child.pid = in->child.pid;
+        out->child.uid = in->child.uid;
+        out->child.status = in->child.status;
+        out->child.utime = in->child.utime;
+        out->child.stime = in->child.stime;
+        break;
+    case SIGINFO_SYS:
+        out->sigsys.address = in->sigsys.address;
+        out->sigsys.nr = in->sigsys.nr;
+        out->sigsys.arch = in->sigsys.arch;
+        break;
+    case SIGINFO_FAULT: out->fault.address = in->fault.address; break;
+    case SIGINFO_TIMER:
+        out->timer.timer = in->timer.timer;
+        out->timer.overrun = in->timer.overrun;
+        out->timer.value = in->timer.value;
+        break;
+    case SIGINFO_QUEUE:
+        out->queue.pid = in->queue.pid;
+        out->queue.uid = in->queue.uid;
+        out->queue.value = in->queue.value;
+        break;
+    case SIGINFO_POLL:
+        out->poll.band = in->poll.band;
+        out->poll.fd = in->poll.fd;
+        break;
+    case SIGINFO_KILL:
+        out->kill.pid = in->kill.pid;
+        out->kill.uid = in->kill.uid;
+        break;
+    }
+}
+
 void kernel_siginfo_decode(const LinuxSigInfo *in, LinuxSignalfdSiginfo *out, int child_event) {
     memset(out, 0, sizeof(*out));
     out->ssi_signo = (uint32_t)in->signo;

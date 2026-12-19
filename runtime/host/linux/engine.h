@@ -29,6 +29,7 @@
 #else
 #include "../../arch/x86_64/insn_policy.h"
 #include "../../abi/x86_64/context.h"
+#include "../../core/abi_wire.h"
 #include "../../arch/x86_64/shadow_abi.h"
 #include "../../core/guest.h"
 #include "../../engine/shadow/x86_64.h"
@@ -124,6 +125,7 @@ typedef struct {
 // A program loaded into guest memory, ready to start (worker.c, and execve).
 typedef struct {
     uint64_t entry, sp, vdso;
+    int ia32; // an IA-32 program, which starts in compatibility mode (refactor/57-ia32.md)
 } LinuxProgram;
 
 // The engine of one guest address space (LinuxEngine.open): what it made of the code in that
@@ -196,6 +198,9 @@ typedef struct {
     // (HostTask.thread_bases); the FS base set is its guest_fs afterwards.
     void (*thread_bases)(LinuxGuestThread *thread, int set, uint64_t base[2]);
 #if !defined(__aarch64__)
+    // set_thread_area (`set`) and get_thread_area of `thread`: its IA-32 TLS entries
+    // (x86_shadow_tls_area), the descriptor already copied in. Returns what the call returns.
+    int64_t (*tls_area)(LinuxGuestThread *thread, int set, LinuxUserDesc *desc);
     // Optional: an executable private mapping of a file was made (linux_shadow_mapped_file).
     void (*mapped_file)(LinuxEngineSpace *engine, uint64_t start, uint64_t size, uint64_t offset,
                         const X86FileIdentity *file);

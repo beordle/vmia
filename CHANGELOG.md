@@ -29,6 +29,11 @@ The first public development line. Everything below is new to users of this repo
   do: one reader whose reads take the records, `READ_ALL` and the clear, `kernel.dmesg_restrict`.
 - `ioprio_set` and `ioprio_get`: a thread's I/O priority as Linux keeps it (per thread, inherited
   by new threads and fork children, read back by thread, process group or user).
+- 32-bit x86 (IA-32) Linux programs in an x86-64 instance on the Linux host, as Linux's
+  `IA32_EMULATION` runs them: `int $0x80` system calls with IA-32 numbers and structures converted
+  once in core, IA-32 signal frames and vDSO, TLS through `set_thread_area`; an Android image's
+  32-bit half (`zygote_secondary`, the media services) runs. Not yet on macOS, Windows or
+  WebAssembly, and a snapshot is refused while one runs (`runtime/refactor/57-ia32.md`).
 - The instance's own system clock: a guest with `CAP_SYS_TIME` sets the wall clock
   (`clock_settime`, `settimeofday`) and the time zone for every process of its instance, never the
   host's; an RTC (`/dev/rtc0`, `/sys/class/rtc/rtc0`) with `RTC_RD_TIME` and `RTC_SET_TIME`; the

@@ -37,9 +37,10 @@ int kernel_exec_search(KernelFiles *files, const char *name, size_t argc, char *
 // show.
 int kernel_exec_file(KernelFiles *files, GuestFileDescription *file, const char *path, size_t argc,
                      char *const argv[], size_t envc, char *const envp[], KernelExec *out);
-// From guest memory: execve(path, argv, envp). Returns 0 or a negative Linux errno.
+// From guest memory: execve(path, argv, envp), whose vectors hold `pointer_bytes`-wide pointers
+// (8; IA-32's call 4). Returns 0 or a negative Linux errno.
 int kernel_exec_copy(KernelFiles *files, const GuestMemory *memory, uint64_t path, uint64_t argv, uint64_t envp,
-                     KernelExec *out);
+                     size_t pointer_bytes, KernelExec *out);
 void kernel_exec_release(KernelExec *exec);
 
 // A "#!" line at the start of a file, `head` its first bytes: the interpreter and its optional

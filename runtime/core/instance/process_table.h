@@ -194,6 +194,10 @@ typedef struct {
     // dump in its wait status (kernel_ptable_exit; refactor/90-known-defects.md, "Core dumps").
     uint64_t core_limit[2];
     uint32_t dumpable;
+    // Process: its execution domain, personality(2): PER_LINUX (0) and flags such as
+    // ADDR_NO_RANDOMIZE; its creator's at fork, kept by exec but for the flags Linux clears there
+    // (kernel_ptable_exec). PER_LINUX32 makes uname's machine the 32-bit one (uname_guest).
+    uint32_t personality;
     int8_t nice; // the thread's scheduling priority (-20..19, default 0; its creator's at clone and fork)
     uint16_t ioprio; // the thread's I/O priority as ioprio_set set it (0: none; its creator's at clone and fork)
     // The thread's cgroup in each hierarchy (core/fs/cgroup.h): its node + 1, 0 for the hierarchy's
@@ -870,6 +874,9 @@ int kernel_ptable_ioprio_set(KernelProcessTable *table, int32_t caller_tid, cons
 int kernel_ptable_oom_adj(KernelProcessTable *table, int32_t tid, uint64_t identity, int *value,
                           int write, int privileged);
 int kernel_ptable_dumpable(KernelProcessTable *table, int32_t pid, int set);
+// Process `pid`'s personality before it is set to `set`, unless that is 0xffffffff (personality(2),
+// which takes any value). -ESRCH.
+int64_t kernel_ptable_personality(KernelProcessTable *table, int32_t pid, uint32_t set);
 // What a process gets that starts without a parent (or from a snapshot that does not say): no
 // core dumps, but a hard limit any process may raise its soft one to, as Linux's init_task.
 enum { KERNEL_PID_DUMPABLE_DEFAULT = 1 };

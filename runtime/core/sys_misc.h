@@ -7,6 +7,8 @@
 #include "guest.h"
 #include "core/task/task.h"
 
+// personality(2): the process's execution domain, set unless `persona` is 0xffffffff.
+int64_t personality_guest(struct KernelTask *task, uint64_t persona);
 int64_t uname_guest(struct KernelTask *task, GuestAddress address, const char *machine);
 // Guest RAM budget. Charge mapped guest pages once per address space.
 // Shared pages can occur in several resident sets. This is not host PSS.

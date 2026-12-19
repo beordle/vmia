@@ -22,6 +22,7 @@
 #include "core/task/timer.h"
 #include "core/task/sys_task.h"
 #include "core/task/sys_signal.h"
+#include "core/syscall_ia32.h"
 #include "core/task/pidfd.h"
 #include "core/task/signalfd.h"
 #include "syscall_table.h"
@@ -146,6 +147,12 @@ static int64_t execve_guest(KernelTask *task, const uint64_t args[6]) {
 }
 
 static int64_t arch_prctl_guest(KernelTask *task, const uint64_t args[6]) {
+    // do_arch_prctl_common's CPUID codes, the same for every engine: CPUID always executes, as on a
+    // CPU without CPUID faulting, which cannot turn it off (ENODEV). The FS and GS bases are the
+    // engine's (HostTask.arch_prctl).
+    enum { ARCH_GET_CPUID = 0x1011, ARCH_SET_CPUID = 0x1012 };
+    if (args[0] == ARCH_GET_CPUID) return 1;
+    if (args[0] == ARCH_SET_CPUID) return args[1] ? 0 : -LINUX_ENODEV;
     const HostTask *tasks = tasks_of(task);
     return tasks->arch_prctl ? tasks->arch_prctl(task, args[0], args[1]) : -LINUX_ENOSYS;
 }
@@ -1228,6 +1235,7 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task,
     case 158: return (GuestSyscallResult){.value = kernel_sys_getgroups(task, args[0], args[1])};
     case 159: return (GuestSyscallResult){.value = kernel_sys_setgroups(task, args[0], args[1])};
     case 160: return (GuestSyscallResult){.value = uname_guest(task, (GuestAddress){args[0]}, "aarch64")};
+    case 92: return (GuestSyscallResult){.value = personality_guest(task, args[0])};
     case 163: { // getrlimit
         if ((uint32_t)args[0] == LINUX_RLIMIT_CORE && kernel_process_table(task->process))
             return (GuestSyscallResult){.value = core_limit(task, 0, args[1])};
@@ -1433,6 +1441,7 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task,
     case 311: return (GuestSyscallResult){.value = kernel_sys_process_vm(task, args, 1)};
     case 62: return (GuestSyscallResult){.value = kernel_kill(task, args[0], args[1])};
     case 63: return (GuestSyscallResult){.value = uname_guest(task, (GuestAddress){args[0]}, "x86_64")};
+    case 135: return (GuestSyscallResult){.value = personality_guest(task, args[0])};
     case 72: return (GuestSyscallResult){.value = fcntl_guest(task, GUEST_X86_64, args)};
     case 73: return (GuestSyscallResult){.value = file_call(task, KFILE_FLOCK, args)};
     case 74: case 75: return (GuestSyscallResult){.value = file_call(task, KFILE_FSYNC, args)};
@@ -1813,4 +1822,13 @@ GuestSyscallResult linux_aarch64_syscall(KernelTask *task, const GuestSyscall *c
 
 GuestSyscallResult linux_x86_64_syscall(KernelTask *task, const GuestSyscall *call) {
     return run_any(task, call, GUEST_X86_64, dispatch_x86_64);
+}
+
+// IA-32's int $0x80 (core/syscall_ia32.c): its numbers, under the locks of the x86-64 calls they are.
+GuestSyscallResult linux_ia32_syscall(KernelTask *task, const GuestSyscall *call) {
+    return run_any(task, call, GUEST_I386, kernel_ia32_dispatch);
+}
+
+GuestSyscallResult kernel_x86_64_dispatch(KernelTask *task, const GuestSyscall *call) {
+    return dispatch_x86_64(task, call);
 }

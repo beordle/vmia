@@ -8,6 +8,15 @@ typedef struct {
     int64_t tv_sec;
     int64_t tv_nsec;
 } LinuxTimespec;
+
+// IA-32's struct user_desc (set_thread_area, get_thread_area, CLONE_SETTLS of an IA-32 process),
+// its bit fields packed in `flags` as Linux lays them out: seg_32bit, contents (2 bits),
+// read_exec_only, limit_in_pages, seg_not_present, useable.
+typedef struct {
+    int32_t entry;
+    uint32_t base, limit, flags;
+} LinuxUserDesc;
+_Static_assert(sizeof(LinuxUserDesc) == 16, "Linux struct user_desc layout");
 _Static_assert(sizeof(LinuxTimespec) == 16, "Linux timespec layout");
 
 // Linux AArch64 (asm-generic/stat.h): 128 bytes

@@ -206,7 +206,7 @@ int kernel_exec_file(KernelFiles *files, GuestFileDescription *file, const char 
 }
 
 int kernel_exec_copy(KernelFiles *files, const GuestMemory *memory, uint64_t path, uint64_t argv, uint64_t envp,
-                     KernelExec *out) {
+                     size_t pointer_bytes, KernelExec *out) {
     char name[KERNEL_PATH_MAX];
     int error = guest_copy_string(memory, path, name, sizeof(name));
     if (error) return error;
@@ -217,9 +217,9 @@ int kernel_exec_copy(KernelFiles *files, const GuestMemory *memory, uint64_t pat
     size_t argc = 0, envc = 0, remaining = ARGUMENT_BYTES;
     char *cursor = buffer;
     error = buffer && arguments && environment ? 0 : -LINUX_ENOMEM;
-    if (!error) error = guest_copy_string_vector(memory, argv, arguments, ARGUMENT_SLOTS, &cursor, &remaining, &argc);
+    if (!error) error = guest_copy_string_vector(memory, argv, pointer_bytes, arguments, ARGUMENT_SLOTS, &cursor, &remaining, &argc);
     if (!error)
-        error = guest_copy_string_vector(memory, envp, environment, ARGUMENT_SLOTS, &cursor, &remaining, &envc);
+        error = guest_copy_string_vector(memory, envp, pointer_bytes, environment, ARGUMENT_SLOTS, &cursor, &remaining, &envc);
     if (!error) {
         const char *oslog = getenv("ELFRUN_OSLOG_STDERR");
         if (oslog && *oslog && (!strcmp(oslog, "*") || strstr(name, oslog)) && envc + 1 < ARGUMENT_SLOTS) {

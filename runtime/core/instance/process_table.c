@@ -946,6 +946,7 @@ static int32_t add_process(KernelProcessTable *table, int32_t pid, int32_t creat
             record->core_limit[0] = creator->core_limit[0];
             record->core_limit[1] = creator->core_limit[1];
             record->dumpable = creator->dumpable;
+            record->personality = creator->personality;
             record->nice = thread->nice; // the creating thread's (copy_process)
             record->ioprio = thread->ioprio; // copy_io: the creating thread's
             memcpy(record->cgroup, thread->cgroup, sizeof(record->cgroup)); // cgroup_fork
@@ -1783,6 +1784,10 @@ int32_t kernel_ptable_exec(KernelProcessTable *table, int32_t pid, int32_t tid, 
         // Linux's begin_new_exec: dumpable again, unless the program runs with another identity
         // than its caller's (kernel_ptable_set_cred clears it as the credentials change after).
         process->dumpable = process->cred.euid == process->cred.uid && process->cred.egid == process->cred.gid;
+        // SET_PERSONALITY of an x86-64, IA-32 or AArch64 program clears READ_IMPLIES_EXEC. (Linux
+        // clears PER_CLEAR_ON_SETID too for a set-user-ID program, which exec here never runs as.)
+        enum { READ_IMPLIES_EXEC = 0x0400000 };
+        process->personality &= ~(uint32_t)READ_IMPLIES_EXEC;
         // The first thread's record is the caller's now, which runs (an ended first thread may
         // have gone while it slept).
         atomic_store_explicit(&process->sleeping, 0, memory_order_release);
@@ -2037,6 +2042,15 @@ int kernel_ptable_dumpable(KernelProcessTable *table, int32_t pid, int set) {
     KernelPidRecord *process = live_process(table->records, pid);
     if (process && set >= 0) process->dumpable = (uint32_t)set;
     int result = process ? (int)process->dumpable : -LINUX_ESRCH;
+    unlock(table);
+    return result;
+}
+
+int64_t kernel_ptable_personality(KernelProcessTable *table, int32_t pid, uint32_t set) {
+    lock(table);
+    KernelPidRecord *process = live_process(table->records, pid);
+    int64_t result = process ? (int64_t)process->personality : -LINUX_ESRCH;
+    if (process && set != UINT32_MAX) process->personality = set;
     unlock(table);
     return result;
 }

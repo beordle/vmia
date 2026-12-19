@@ -26,6 +26,28 @@ void linux_memory_init(LinuxAddressSpace *space, size_t page_size, uint64_t low,
                                  .shared_low = shared_low, .lock = lock};
 }
 
+void linux_memory_set_ia32(LinuxAddressSpace *space, int ia32) {
+    if (!ia32 == !space->ia32) return;
+    if (ia32) {
+        space->wide.high = space->high;
+        space->wide.arena_low = space->arena_low;
+        space->wide.arena_end = space->arena_end;
+        space->wide.lib_hint_low = space->lib_hint_low;
+        space->wide.lib_hint_high = space->lib_hint_high;
+        space->high = LINUX_IA32_TASK_SIZE;
+        space->arena_end = LINUX_IA32_TASK_SIZE - LINUX_IA32_STACK_GAP;
+        space->arena_low = space->low;
+        space->lib_hint_low = space->lib_hint_high = 0;
+    } else {
+        space->high = space->wide.high;
+        space->arena_low = space->wide.arena_low;
+        space->arena_end = space->wide.arena_end;
+        space->lib_hint_low = space->wide.lib_hint_low;
+        space->lib_hint_high = space->wide.lib_hint_high;
+    }
+    space->ia32 = ia32;
+}
+
 void linux_memory_read_lock(LinuxAddressSpace *space) { kernel_rwlock_read_lock(space->lock); }
 void linux_memory_read_unlock(LinuxAddressSpace *space) { kernel_rwlock_read_unlock(space->lock); }
 int linux_memory_try_read_lock(LinuxAddressSpace *space) { return kernel_rwlock_try_read_lock(space->lock); }
@@ -292,7 +314,10 @@ int64_t linux_memory_map_stack(LinuxAddressSpace *space, uint64_t size) {
     change_begin(space);
     MmSpace memory = view(space);
     const unsigned permissions = GUEST_READ | GUEST_WRITE;
-    int64_t address = mm_place(&memory, 0, size, permissions, 0);
+    // An IA-32 program's at the top of its 4 GiB, in the gap above the arena (linux_memory_set_ia32),
+    // as Linux's STACK_TOP; others' at the top of the arena.
+    int ia32 = space->ia32 && space->high - space->arena_end >= size;
+    int64_t address = mm_place(&memory, ia32 ? space->high - size : 0, size, permissions, ia32);
     // GuestMemory keeps the stack apart from the region list.
     int error = address < 0 ? 0 : mm_record_unmap(&space->memory, (uint64_t)address, size);
     if (error) address = error;

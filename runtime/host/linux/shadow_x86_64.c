@@ -1372,6 +1372,7 @@ static const char *shadow_open(LinuxAddressSpace *space, LinuxEngineSpace **open
         .hybrid_all = debug_option("shadow-hybrid") && !strcmp(debug_option("shadow-hybrid"), "all"),
         .write_guest = engine.write_guest ? write_guest : NULL,
         .fault = fault,
+        .ia32_syscalls = 1, // core/syscall_ia32.c
         .safe_point = engine.safe_point ? safe_point : NULL,
         .kick = engine.safe_point ? shadow_kick_state : NULL,
         .policy = engine.insn_policy,
@@ -1510,6 +1511,7 @@ static int shadow_attach(LinuxGuestThread *thread, LinuxEngineSpace *space, void
 static void shadow_start(LinuxGuestThread *thread, const LinuxProgram *program, GuestContext *regs) {
     ShadowThread *shadow = shadow_of(thread);
     x86_shadow_thread_init(shadow->space->shadow, &shadow->state, shadow->dispatch_top, program->entry, program->sp);
+    if (program->ia32) x86_shadow_thread_ia32(&shadow->state);
     if (atomic_load(&thread->interrupted)) x86_shadow_request_safe_point(&shadow->state);
     shadow->state.fs_base = thread->guest_fs;
     shadow->state.task = thread->task;
@@ -1582,6 +1584,16 @@ uintptr_t x86_shadow_host_syscall(X86ThreadState *state, uint64_t next_rip) {
                  state->saved_r10, state->saved_r8, state->saved_r9},
         .regs = &regs,
     };
+    if (state->ia32_call) { // int $0x80: IA-32's number in eax, its arguments in ebx, ecx, edx, esi, edi, ebp
+        state->ia32_call = 0;
+        call = (GuestSyscall){
+            .number = (uint32_t)state->saved_rax,
+            .args = {(uint32_t)state->saved_rbx, (uint32_t)state->saved_rcx, (uint32_t)state->saved_rdx,
+                     (uint32_t)state->saved_rsi, (uint32_t)state->saved_rdi, (uint32_t)state->saved_rbp},
+            .abi = GUEST_I386,
+            .regs = &regs,
+        };
+    }
     if (engine.print_stats && call.number == SYS_exit_group) x86_shadow_print_stats(state->engine);
     engine.handler(thread, &call);
     engine_context(state, thread, &regs);
@@ -1610,6 +1622,13 @@ static int64_t shadow_arch_prctl(LinuxGuestThread *thread, uint64_t code, uint64
     state->fs_base = thread->guest_fs;
     int64_t result = x86_shadow_arch_prctl(state, code, argument);
     thread->guest_fs = state->fs_base;
+    return result;
+}
+
+static int64_t shadow_tls_area(LinuxGuestThread *thread, int set, LinuxUserDesc *desc) {
+    X86TlsDescriptor tls = {.entry = desc->entry, .base = desc->base, .limit = desc->limit, .flags = desc->flags};
+    int64_t result = x86_shadow_tls_area(&shadow_of(thread)->state, set, &tls);
+    *desc = (LinuxUserDesc){.entry = tls.entry, .base = tls.base, .limit = tls.limit, .flags = tls.flags};
     return result;
 }
 
@@ -1647,6 +1666,7 @@ const LinuxEngine linux_shadow_engine = {
     .signal_frame = shadow_signal_frame,
     .arch_prctl = shadow_arch_prctl,
     .thread_bases = shadow_thread_bases,
+    .tls_area = shadow_tls_area,
     .mapped_file = linux_shadow_mapped_file,
 };
 

@@ -1,4 +1,5 @@
 #include "syscall_table.h"
+#include "core/syscall_ia32.h"
 
 // Every system call core/syscall.c dispatches, once, by name:
 //   BOTH(name, x86-64 number, aarch64 number, lock class, flags)
@@ -184,6 +185,7 @@
     BOTH(process_vm_writev, 311, 271, MMR, BLOCK)                                  \
     BOTH(waitid, 247, 95, PATH, BLOCK)                                             \
     BOTH(uname, 63, 160, MMR, 0)                                                   \
+    BOTH(personality, 135, 92, NONE, 0)                                            \
     X86(getrlimit, 97, MMR, 0)                                                     \
     X86(setrlimit, 160, MMR, 0)                                                    \
     A64(getrlimit, 163, MMR, 0)                                                    \
@@ -313,6 +315,8 @@ static const KernelSyscallInfo x86_64_syscalls[SYSCALL_NUMBERS] = {SYSCALLS(BOTH
 static const KernelSyscallInfo aarch64_syscalls[SYSCALL_NUMBERS] = {SYSCALLS(BOTH_A64, SKIP, ONE)};
 
 KernelSyscallInfo kernel_syscall_info(GuestMachine machine, uint64_t number) {
+    // IA-32's calls are the x86-64 calls Linux's IA32_EMULATION makes of them (core/syscall_ia32.c).
+    if (machine == GUEST_I386) machine = GUEST_X86_64, number = kernel_ia32_x86_number(number);
     if (number >= SYSCALL_NUMBERS) return (KernelSyscallInfo){0};
     return machine == GUEST_X86_64 ? x86_64_syscalls[number] : aarch64_syscalls[number];
 }

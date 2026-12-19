@@ -188,6 +188,10 @@ typedef struct X86ThreadState {
     // back and does not check the guest's alignment (Linux would, with SIGBUS); while it is set the
     // thread's instructions run one at a time, so that a PUSHF among them reads it.
     uint32_t guest_ac;
+    // An int $0x80 the host answers as Linux's IA-32 system call (X86ShadowHost.ia32_syscalls):
+    // set by the instruction, which is done (saved_rip after it), for the trap's way out to hand the
+    // call to x86_shadow_host_syscall, which clears it.
+    uint32_t ia32_call;
     // The guest window the thread runs in (arch/window.h), NULL for none: saved_rsp is then the host
     // address of the guest's stack pointer, whose guest address GuestContext has
     // (engine/shadow/x86_64.c, x86_shadow_save_context).

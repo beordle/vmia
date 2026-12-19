@@ -718,6 +718,14 @@ X86ShadowSpace *x86_shadow_init_why(const X86ShadowHost *host, const char **why)
     return engine;
 }
 
+void x86_shadow_thread_ia32(X86ThreadState *state) {
+    state->segment_selectors[0] = X86_USER_DS;
+    state->segment_selectors[1] = X86_USER32_CS;
+    state->segment_selectors[2] = X86_USER_DS;
+    state->segment_selectors[3] = X86_USER_DS;
+    state->segment_selectors[4] = state->segment_selectors[5] = 0;
+}
+
 void x86_shadow_thread_init(X86ShadowSpace *engine, X86ThreadState *state, void *dispatch_sp, uint64_t rip,
                             uint64_t rsp) {
     // A state the engine lists (execve) stays listed, and a safe point asked of it stays asked.
@@ -2952,6 +2960,8 @@ uintptr_t x86_64_shadow_handle_trap(X86ThreadState *state, uint64_t guest_rip, u
     }
     if (x86_trap_class(info) == X86_TRAP_SYSTEM) {
         x86_shadow_system(state, guest_rip, info);
+        // int $0x80 that the host answers: its system call, as SYSCALL's (the vector state is saved).
+        if (state->ia32_call) return x86_shadow_host_syscall(state, state->saved_rip);
         return continue_at(engine, state, 0);
     }
     if (x86_insn_emulate(&engine->host.policy, &engine->host.insn, info, state)) {
@@ -4173,6 +4183,7 @@ void x86_shadow_save_context(GuestContext *regs, X86ThreadState *state) {
         .rip = state->saved_rip, .rflags = state->saved_rflags | (state->guest_tf ? RFLAGS_TF : 0) | (state->guest_ac ? RFLAGS_AC : 0),
         .cs = state->segment_selectors[1], .ss = state->segment_selectors[2],
         .fs = state->segment_selectors[4], .gs = state->segment_selectors[5],
+        .ds = state->segment_selectors[3], .es = state->segment_selectors[0],
         .compat_mode = 1,
         .xsave = x86_xsave_area(state), .xsave_size = X86_XSAVE_BYTES, .xsave_features = state->xsave_mask,
     };
@@ -4205,18 +4216,26 @@ void x86_shadow_load_context(X86ThreadState *state, const GuestContext *regs) {
     state->saved_rflags = regs->rflags & ~(uint64_t)(RFLAGS_TF | RFLAGS_AC);
     if (regs->cs) state->segment_selectors[1] = regs->cs;
     if (regs->ss) state->segment_selectors[2] = regs->ss;
+    if (regs->ds) state->segment_selectors[3] = regs->ds;
+    if (regs->es) state->segment_selectors[0] = regs->es;
     state->segment_selectors[4] = regs->fs;
     state->segment_selectors[5] = regs->gs;
     if (state->segment_selectors[1] == X86_USER32_CS) memcpy(state->compat_high, &regs->r8, sizeof(state->compat_high));
 }
 
 // The registers of a thread interrupted in translated code (regs, the host's): its general
-// registers and RFLAGS, but not its code segment, which is the host's 64-bit one there; nor, in
-// 32-bit code, r8 to r15, which hold the translation's values (compat_high keeps the guest's).
+// registers and RFLAGS, but not its segment registers, which are the host's there (the guest's
+// are the engine's: IA-32's GS names its TLS entry); nor, in 32-bit code, r8 to r15, which hold
+// the translation's values (compat_high keeps the guest's).
 static void load_host_registers(X86ThreadState *state, const GuestContext *regs) {
     uint16_t cs = state->segment_selectors[1];
     GuestContext guest = *regs;
     guest.cs = cs;
+    guest.ss = state->segment_selectors[2];
+    guest.ds = state->segment_selectors[3];
+    guest.es = state->segment_selectors[0];
+    guest.fs = state->segment_selectors[4];
+    guest.gs = state->segment_selectors[5];
     // The machine's RSP is the host's (X86ThreadState.window); in a reg window its r15 the base, the
     // guest's in its word.
     guest.rsp = state->window ? guest_window_guest(state->window, (uintptr_t)regs->rsp) : regs->rsp;

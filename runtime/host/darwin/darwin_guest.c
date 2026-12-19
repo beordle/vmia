@@ -821,7 +821,7 @@ static int prepare_program(KernelFiles *files, KernelProgram *program) {
 static int64_t exec_guest(KernelTask *caller, const uint64_t args[6], const DarwinSpawnRequest *set_exec) {
     KernelProgram program = {0};
     KernelFiles *files = caller->process->files;
-    int64_t result = kernel_exec_copy(files, current()->memory, args[0], args[1], args[2], &program.exec);
+    int64_t result = kernel_exec_copy(files, current()->memory, args[0], args[1], args[2], 8, &program.exec);
     if (!result)
         result = root.process.machine == GUEST_AARCH64
                      ? prepare_program(files, &program)

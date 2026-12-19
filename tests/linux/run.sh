@@ -107,6 +107,14 @@ fi
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/clocks.c" -o "$out/clocks"
 # /dev/kmsg, the kernel's log (core/fs/kmsg.h).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/kmsg.c" -o "$out/kmsg"
+# personality(2) and arch_prctl's CPUID codes (runtime/refactor/57-ia32.md, "personality").
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/personality.c" -o "$out/personality"
+# IA-32 programs in an x86-64 process (runtime/refactor/57-ia32.md): IA-32's own calls and
+# structures (ia32.c), and park.c, spawn.c and exec_wait.c built for it.
+"$zig" cc -target x86-linux-musl -O1 -static "$here/ia32.c" -o "$out/ia32"
+"$zig" cc -target x86-linux-musl -O1 -static "$here/park.c" -o "$out/ia32_park"
+"$zig" cc -target x86-linux-musl -O1 -static "$here/spawn.c" -o "$out/ia32_spawn"
+"$zig" cc -target x86-linux-musl -O1 -static "$here/exec_wait.c" -o "$out/ia32_exec_wait"
 # Blocking reads and writes that wait and are woken (runtime/refactor/34-wasm.md, section 7).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/park.c" -o "$out/park"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/net_park.c" -o "$out/net_park"
@@ -1279,6 +1287,14 @@ fi
 expect kmsg-native 0 "$out/kmsg"
 expect shadow-kmsg 0 $run --user 0 --root / "$out/kmsg" overtake
 expect_line shadow-kmsg stdout PASSED
+expect personality-native 0 "$out/personality"
+expect personality 0 $run --root / "$out/personality"
+expect_line personality stdout PASSED
+if selected personality && ! cmp -s "$out/personality-native.out" "$out/personality.out"; then
+    printf 'personality: FAILED (output differs from the host kernel'"'"'s)\n'
+    diff "$out/personality-native.out" "$out/personality.out" | head -n 10 | sed 's/^/    /'
+    failed="$failed personality-output"
+fi
 # The clocks, sleeps and getrandom (tests/linux/clocks.c) answer as the host kernel does.
 expect shadow-clocks-native 0 "$out/clocks"
 expect shadow-clocks 0 $run --root / "$out/clocks"
@@ -1296,6 +1312,33 @@ if selected park && ! cmp -s "$out/park-native.out" "$out/park.out"; then
     diff "$out/park-native.out" "$out/park.out" | head -n 10 | sed 's/^/    /'
     failed="$failed park-output"
 fi
+# IA-32 programs (runtime/refactor/57-ia32.md), compared with the host's IA32_EMULATION. A host
+# kernel without it runs none natively (126): the guests' runs are then checked on their own.
+ia32_native=0
+if selected ia32; then
+    ia32_status=0
+    "$out/ia32" >/dev/null 2>&1 || ia32_status=$?
+    [ "$ia32_status" -lt 126 ] && ia32_native=1
+fi
+expect ia32 0 $run --root / "$out/ia32"
+expect_line ia32 stdout PASSED
+for test_name in ia32 ia32-park ia32-exec-wait; do
+    binary=$(printf '%s' "$test_name" | tr - _)
+    [ "$test_name" = ia32 ] || expect "$test_name" 0 $run --root / "$out/$binary"
+    selected "$test_name" || continue
+    if [ "$ia32_native" = 0 ]; then
+        printf '%s-native: SKIPPED (the host kernel runs no IA-32 program)\n' "$test_name"
+        continue
+    fi
+    expect "$test_name-native" 0 "$out/$binary"
+    if ! cmp -s "$out/$test_name-native.out" "$out/$test_name.out"; then
+        printf '%s: FAILED (output differs from the host kernel'"'"'s)\n' "$test_name"
+        diff "$out/$test_name-native.out" "$out/$test_name.out" | head -n 10 | sed 's/^/    /'
+        failed="$failed $test_name-output"
+    fi
+done
+expect ia32-spawn 0 $run --root / "$out/ia32_spawn"
+expect_line ia32-spawn stdout PASSED
 # Blocking accept, connect, send and receive of host TCP and UDP sockets, woken, cut short by
 # signals (with and without SA_RESTART) and timed out (tests/linux/net_park.c), as the host kernel
 # does them.

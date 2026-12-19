@@ -702,33 +702,51 @@ static void restore_extended_state(Insn *insn) {
     state->saved_rip = insn->next;
 }
 
-// Linux's i386 set_thread_area ABI. Descriptors stay in the guest thread state.
+int64_t x86_shadow_tls_area(X86ThreadState *state, int set, X86TlsDescriptor *desc) {
+    int64_t slot = desc->entry - (int64_t)X86_TLS_FIRST;
+    if (!set) {
+        if (slot < 0 || slot >= 3) return -LINUX_EINVAL;
+        *desc = (X86TlsDescriptor){.entry = desc->entry, .base = state->compat_tls[slot][0],
+                                   .limit = state->compat_tls[slot][1],
+                                   .flags = state->compat_tls[slot][2] ? state->compat_tls[slot][2] : 0x28};
+        return 0;
+    }
+    int allocate = desc->entry == -1;
+    if (allocate) {
+        for (slot = 0; slot < 3 && state->compat_tls[slot][2]; ++slot) {}
+        if (slot == 3) return -LINUX_ESRCH;
+    }
+    int empty = !desc->base && !desc->limit && (desc->flags == 0 || desc->flags == 0x28);
+    if (slot < 0 || slot >= 3 ||
+        (!empty && (!(desc->flags & 1u) || (desc->flags & ~0x7fu) || (desc->flags & 0x26u))))
+        return -LINUX_EINVAL;
+    desc->entry = X86_TLS_FIRST + (int32_t)slot;
+    state->compat_tls[slot][0] = desc->base;
+    state->compat_tls[slot][1] = desc->limit;
+    state->compat_tls[slot][2] = empty ? 0 : desc->flags;
+    // As Linux's set_tls_desc and its reload of the segments: an FS or GS that names the entry
+    // takes its new base now (a clone child's GS, which CLONE_SETTLS gives its own descriptor).
+    for (unsigned index = 4; index <= 5; ++index) {
+        uint16_t selector = state->segment_selectors[index];
+        if ((selector & 4u) || (selector >> 3) != (unsigned)desc->entry) continue;
+        uint64_t base = empty ? 0 : desc->base;
+        if (index == 4) state->fs_base = base;
+        else state->gs_base = base;
+    }
+    return 0;
+}
+
+// Linux's i386 set_thread_area, for a host that leaves int $0x80 to the engine
+// (X86ShadowHost.ia32_syscalls 0). Descriptors stay in the guest thread state.
 static int64_t set_thread_area(X86ThreadState *state, uint32_t address) {
     const GuestMemory *memory = x86_shadow_host(state)->memory;
-    struct { int32_t entry; uint32_t base, limit, flags; } desc;
+    X86TlsDescriptor desc;
     int64_t result = -LINUX_EFAULT;
     lock_memory(state);
     if (guest_copy_in(memory, address, &desc, sizeof(desc))) goto out;
-    int64_t slot = desc.entry - (int64_t)X86_TLS_FIRST;
     int allocate = desc.entry == -1;
-    if (allocate) {
-        for (slot = 0; slot < 3 && state->compat_tls[slot][2]; ++slot) {}
-        if (slot == 3) { result = -LINUX_ESRCH; goto out; }
-    }
-    int empty = !desc.base && !desc.limit && (desc.flags == 0 || desc.flags == 0x28);
-    if (slot < 0 || slot >= 3 ||
-        (!empty && (!(desc.flags & 1u) || (desc.flags & ~0x7fu) || (desc.flags & 0x26u)))) {
-        result = -LINUX_EINVAL;
-        goto out;
-    }
-    if (allocate) {
-        desc.entry = X86_TLS_FIRST + slot;
-        if (guest_copy_out(memory, address, &desc.entry, sizeof(desc.entry))) goto out;
-    }
-    state->compat_tls[slot][0] = desc.base;
-    state->compat_tls[slot][1] = desc.limit;
-    state->compat_tls[slot][2] = empty ? 0 : desc.flags;
-    result = 0;
+    result = x86_shadow_tls_area(state, 1, &desc);
+    if (!result && allocate && guest_copy_out(memory, address, &desc.entry, sizeof(desc.entry))) result = -LINUX_EFAULT;
 out:
     unlock_memory(state);
     return result;
@@ -782,8 +800,9 @@ static void interrupt(Insn *insn) {
     case 4: raise_trap(insn, TRAP_OF, 1); return;
     case 0x80: // as SYSCALL, no single-step trap after it (x86_64_shadow_handle_syscall)
         insn->state->step_pending = 0;
-        insn->state->saved_rax = x86_shadow_compat_syscall(insn->state);
         insn->state->saved_rip = insn->next;
+        if (insn->state->engine->host.ia32_syscalls) insn->state->ia32_call = 1; // the host's (handle_trap)
+        else insn->state->saved_rax = x86_shadow_compat_syscall(insn->state);
         return;
     default: // a gate user mode may not use: #GP whose error code names the IDT entry
         insn->state->saved_rip = insn->rip;
