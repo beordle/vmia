@@ -104,6 +104,12 @@ The first public development line. Everything below is new to users of this repo
   tmpfs) after files had been removed there no longer refuses everything inside it with
   `No such file or directory` while `stat` of it works: `wine wineboot -i` left
   `C:\windows\system32\drivers` so, and no driver could be installed.
+- `vmia.wasm` (Node and the browser page): the memory of the code it makes while it runs is now
+  bounded. Each batch of hot blocks was a WebAssembly module that was never let go of, and Node 22
+  kept a copy of the whole function table for each: Wine's `wineboot` grew the JavaScript heap to
+  about 3.7 GB and a program that keeps making new code ran out of heap. Code no process can reach
+  any more is let go of, and beyond a budget (`--debug jit-budget=MIB`, default 64) the oldest is
+  evicted and made again when it is hot again; `wineboot`'s heap stays under 25 MB.
 - On Linux x86-64, a guest whose code jumps into code it mapped at an address of its own above
   vmia's arena (`0x5000_0000_0000`), or writes and runs code there, no longer ends with vmia's own
   SIGSEGV (or hangs): Wine 12 maps a Windows program's image there, and Bambu Connect (an Electron

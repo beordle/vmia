@@ -7,7 +7,23 @@
 #include <stdlib.h>
 #include <string.h>
 
-void wasm_aot_jumps_clear(WasmAotJumps *j) {
+static void live_lock(WasmAotGlobalCache *gc) {
+#ifdef __wasm_atomics__
+    if (gc) kernel_mutex_lock(&gc->live.lock);
+#else
+    (void)gc;
+#endif
+}
+
+static void live_unlock(WasmAotGlobalCache *gc) {
+#ifdef __wasm_atomics__
+    if (gc) kernel_mutex_unlock(&gc->live.lock);
+#else
+    (void)gc;
+#endif
+}
+
+static void jumps_clear(WasmAotJumps *j) {
     if (!j->entries) return;
     for (uint32_t i = 0; i <= j->mask; ++i) {
         j->entries[i].pc = ir_wasm_jump_empty(i);
@@ -21,13 +37,19 @@ void wasm_aot_jumps_clear(WasmAotJumps *j) {
     ++j->alloc_gen;
 }
 
-void wasm_aot_jumps_invalidate_range(WasmAotJumps *j, uint64_t start, uint64_t size) {
+void wasm_aot_jumps_clear(WasmAotJumps *j) {
+    live_lock(j->owner);
+    jumps_clear(j);
+    live_unlock(j->owner);
+}
+
+static void jumps_invalidate_range(WasmAotJumps *j, uint64_t start, uint64_t size) {
     if (!j->entries || !j->count || !size) return;
     uint64_t end = start + size;
     if (end < start) end = UINT64_MAX;
     for (uint32_t i = 0; j->deps && i < j->deps->count; ++i) {
         if (start < j->deps->maps[i].end && end > j->deps->maps[i].start) {
-            wasm_aot_jumps_clear(j);
+            jumps_clear(j);
             return;
         }
     }
@@ -37,14 +59,20 @@ void wasm_aot_jumps_invalidate_range(WasmAotJumps *j, uint64_t start, uint64_t s
         if (!j->entries[i].function) continue;
         uint64_t pc = j->entries[i].pc;
         if (pc >= lo && pc < end) {
-            wasm_aot_jumps_clear(j);
+            jumps_clear(j);
             return;
         }
     }
 }
 
-void wasm_aot_jumps_clone(WasmAotJumps *dst, const WasmAotJumps *src) {
-    if (!src || !src->entries || !src->count) return;
+void wasm_aot_jumps_invalidate_range(WasmAotJumps *j, uint64_t start, uint64_t size) {
+    live_lock(j->owner);
+    jumps_invalidate_range(j, start, size);
+    live_unlock(j->owner);
+}
+
+static void jumps_clone(WasmAotJumps *dst, const WasmAotJumps *src) {
+    if (!src->entries || !src->count) return;
     size_t cap = (size_t)src->mask + 1u;
     IrWasmJump *nj = malloc(cap * sizeof(*nj));
     if (!nj) return;
@@ -69,7 +97,23 @@ void wasm_aot_jumps_clone(WasmAotJumps *dst, const WasmAotJumps *src) {
     ++dst->alloc_gen;
 }
 
+void wasm_aot_jumps_clone(WasmAotJumps *dst, const WasmAotJumps *src) {
+    if (!src || !src->entries || !src->count) return;
+    live_lock(dst->owner);
+    jumps_clone(dst, src);
+    live_unlock(dst->owner);
+}
+
 void wasm_aot_jumps_destroy(WasmAotJumps *j) {
+    WasmAotGlobalCache *gc = j->owner;
+    live_lock(gc);
+    if (gc) {
+        if (j->owner_prev) j->owner_prev->owner_next = j->owner_next;
+        else gc->live.tables = j->owner_next;
+        if (j->owner_next) j->owner_next->owner_prev = j->owner_prev;
+        j->owner = NULL;
+        j->owner_prev = j->owner_next = NULL;
+    }
     free(j->entries);
     j->entries = NULL;
     j->mask = 0;
@@ -79,6 +123,7 @@ void wasm_aot_jumps_destroy(WasmAotJumps *j) {
     j->min_pc = UINT64_MAX;
     j->max_pc = 0;
     ++j->alloc_gen;
+    live_unlock(gc);
 }
 
 static int jumps_ensure(WasmAotJumps *j) {
@@ -86,7 +131,7 @@ static int jumps_ensure(WasmAotJumps *j) {
     j->entries = calloc(WASM_AOT_JUMP_INIT, sizeof(*j->entries));
     if (!j->entries) return -1;
     j->mask = WASM_AOT_JUMP_INIT - 1u;
-    wasm_aot_jumps_clear(j);
+    jumps_clear(j);
     return 0;
 }
 
@@ -121,6 +166,157 @@ void wasm_aot_jumps_put(WasmAotJumps *j, uint64_t pc, uint32_t fn) {
     j->entries[s].function = fn;
     if (pc < j->min_pc) j->min_pc = pc;
     if (pc > j->max_pc) j->max_pc = pc;
+}
+
+// ---- The live code's modules (refactor/39-aot.md, section 10.14) ----------------------------------
+
+void wasm_aot_live_init(WasmAotGlobalCache *gc, uint64_t budget, void (*released)(uint32_t, uint32_t)) {
+    gc->live.budget = budget ? budget : WASM_AOT_LIVE_BUDGET;
+    gc->live.released = released;
+#ifdef __wasm_atomics__
+    kernel_mutex_init(&gc->live.lock);
+#endif
+}
+
+void wasm_aot_jumps_attach(WasmAotJumps *j, WasmAotGlobalCache *gc) {
+    if (j->owner) return;
+    live_lock(gc);
+    j->owner = gc;
+    j->owner_prev = NULL;
+    j->owner_next = gc->live.tables;
+    if (gc->live.tables) gc->live.tables->owner_prev = j;
+    gc->live.tables = j;
+    live_unlock(gc);
+}
+
+static int by_base(const void *x, const void *y) {
+    uint32_t a = (*(WasmAotLiveMod *const *)x)->base, b = (*(WasmAotLiveMod *const *)y)->base;
+    return (a > b) - (a < b);
+}
+
+// The module whose slots hold `function`, or NULL (a module made ahead of time, or none).
+static WasmAotLiveMod *live_owner(WasmAotLiveMod *const *sorted, uint32_t n, uint32_t function) {
+    uint32_t low = 0, high = n;
+    while (low < high) {
+        uint32_t middle = low + (high - low) / 2;
+        if (sorted[middle]->base <= function) low = middle + 1;
+        else high = middle;
+    }
+    if (!low) return NULL;
+    WasmAotLiveMod *m = sorted[low - 1];
+    return function - m->base < m->count ? m : NULL;
+}
+
+enum { LIVE_UNNAMED = 0, LIVE_NAMED = 1, LIVE_EVICTED = 2 };
+
+// Every module that no jump table names goes; and while the rest and `need` more would not fit in
+// three quarters of the budget, the oldest named ones too, out of every jump table first. A jump
+// table is the only place a module's slot is read from to be called (arch/ir/wasm.c, lookup), and
+// no live code is on the stack here, so a slot let go of is never called again until it holds the
+// module the embedder puts there next.
+static void live_reclaim(WasmAotGlobalCache *gc, uint64_t need) {
+    WasmAotLiveCode *live = &gc->live;
+    uint32_t n = live->count;
+    if (!n) return;
+    WasmAotLiveMod **sorted = malloc(n * sizeof *sorted);
+    if (!sorted) return;
+    for (uint32_t i = 0; i < n; ++i) {
+        live->mods[i].mark = LIVE_UNNAMED;
+        sorted[i] = &live->mods[i];
+    }
+    qsort(sorted, n, sizeof *sorted, by_base);
+    for (WasmAotJumps *t = live->tables; t; t = t->owner_next) {
+        for (uint32_t i = 0; t->entries && i <= t->mask; ++i) {
+            WasmAotLiveMod *m = t->entries[i].function ? live_owner(sorted, n, t->entries[i].function) : NULL;
+            if (m) m->mark = LIVE_NAMED;
+        }
+    }
+    uint64_t kept = 0, target = live->budget - live->budget / 4;
+    for (uint32_t i = 0; i < n; ++i)
+        if (live->mods[i].mark == LIVE_NAMED) kept += live->mods[i].bytes;
+    uint32_t evicted = 0;
+    for (uint32_t i = 0; i < n && kept + need > target; ++i) {
+        if (live->mods[i].mark != LIVE_NAMED) continue;
+        live->mods[i].mark = LIVE_EVICTED;
+        kept -= live->mods[i].bytes;
+        ++evicted;
+    }
+    if (evicted) {
+        for (WasmAotJumps *t = live->tables; t; t = t->owner_next) {
+            int changed = 0;
+            for (uint32_t i = 0; t->entries && i <= t->mask; ++i) {
+                IrWasmJump *e = &t->entries[i];
+                WasmAotLiveMod *m = e->function ? live_owner(sorted, n, e->function) : NULL;
+                if (!m || m->mark != LIVE_EVICTED) continue;
+                *e = (IrWasmJump){.pc = ir_wasm_jump_empty(i)};
+                --t->count;
+                changed = 1;
+            }
+            // A new serial for the hotness of its blocks (wasm_aot_visit): an evicted block is
+            // compiled again once it is hot again.
+            if (changed) ++t->alloc_gen;
+        }
+    }
+    // The cache of modules to install in other processes forgets them too.
+    uint32_t kept_mods = 0;
+    for (uint32_t k = 0; k < gc->count; ++k) {
+        WasmAotLiveMod *m = live_owner(sorted, n, gc->mods[k].base);
+        if (m && m->mark != LIVE_NAMED) {
+            free(gc->mods[k].pcs);
+            continue;
+        }
+        gc->mods[kept_mods++] = gc->mods[k];
+    }
+    if (kept_mods != gc->count) {
+        memset(&gc->mods[kept_mods], 0, (gc->count - kept_mods) * sizeof gc->mods[0]);
+        gc->count = kept_mods;
+        gc->next_slot = 0;
+    }
+    free(sorted);
+    uint32_t left = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        WasmAotLiveMod m = live->mods[i];
+        if (m.mark == LIVE_NAMED) {
+            live->mods[left++] = m;
+            continue;
+        }
+        live->bytes -= m.bytes;
+        if (m.mark == LIVE_EVICTED) ++live->evicted;
+        else ++live->collected;
+        if (live->released) live->released(m.base, m.count);
+        wasm_aot_jit_free_import(m.base, m.count);
+    }
+    live->count = left;
+    ++live->reclaims;
+}
+
+void wasm_aot_live_reserve(WasmAotGlobalCache *gc, uint64_t bytes) {
+    bytes += WASM_AOT_LIVE_MODULE;
+    live_lock(gc);
+    if (gc->live.budget && gc->live.bytes + bytes > gc->live.budget) live_reclaim(gc, bytes);
+    live_unlock(gc);
+}
+
+void wasm_aot_live_add(WasmAotGlobalCache *gc, uint32_t base, uint32_t functions, uint64_t bytes) {
+    WasmAotLiveCode *live = &gc->live;
+    bytes += WASM_AOT_LIVE_MODULE;
+    live_lock(gc);
+    if (live->count == live->capacity) {
+        uint32_t capacity = live->capacity ? 2 * live->capacity : 256;
+        WasmAotLiveMod *mods = realloc(live->mods, capacity * sizeof *mods);
+        if (!mods) {
+            // Not let go of before the instance ends, as before this record existed.
+            live_unlock(gc);
+            return;
+        }
+        live->mods = mods;
+        live->capacity = capacity;
+    }
+    live->mods[live->count++] = (WasmAotLiveMod){.base = base, .count = functions, .bytes = (uint32_t)bytes};
+    live->bytes += bytes;
+    if (live->bytes > live->peak) live->peak = live->bytes;
+    ++live->made;
+    live_unlock(gc);
 }
 
 static void scan_arena_run(const uintptr_t *load, const uintptr_t *store, size_t nchunks, uint64_t base_va,
@@ -301,6 +497,7 @@ static void wasm_aot_global_record(WasmAotGlobalCache *gc, void *ctx, const Wasm
         free(pcs);
         return;
     }
+    live_lock(gc);
     uint32_t slot;
     if (gc->count < WASM_AOT_GLOBAL_MAX_MODS) {
         slot = gc->count++;
@@ -326,16 +523,23 @@ static void wasm_aot_global_record(WasmAotGlobalCache *gc, void *ctx, const Wasm
         .full_hash = full_hash,
         .is_super = is_super,
     };
+    live_unlock(gc);
 }
 
 void wasm_aot_global_destroy(WasmAotGlobalCache *gc) {
     if (!gc) return;
     for (uint32_t i = 0; i < gc->count; ++i) free(gc->mods[i].pcs);
+    free(gc->live.mods);
+#ifdef __wasm_atomics__
+    kernel_mutex_destroy(&gc->live.lock);
+#endif
     memset(gc, 0, sizeof *gc);
 }
 
-void wasm_aot_global_preload(const WasmAotGlobalCache *gc, WasmAotJumps *jumps, void *ctx, const WasmAotLiftOps *ops) {
+void wasm_aot_global_preload(WasmAotGlobalCache *gc, WasmAotJumps *jumps, void *ctx, const WasmAotLiftOps *ops) {
     if (!gc || !ops->fetch || gc->count == 0) return;
+    // An execve on another thread: no module goes while this installs its slots.
+    live_lock(gc);
     // Install non-super modules first, then super-modules last so consolidated modules win.
     for (int pass = 0; pass < 2; ++pass) {
         for (uint32_t i = 0; i < gc->count; ++i) {
@@ -344,6 +548,7 @@ void wasm_aot_global_preload(const WasmAotGlobalCache *gc, WasmAotJumps *jumps, 
             if (cached_mod_matches(m, ctx, ops)) cached_mod_install(m, jumps);
         }
     }
+    live_unlock(gc);
 }
 
 static int wasm_aot_global_lookup_and_install(const WasmAotGlobalCache *gc, WasmAotJumps *jumps, void *ctx,
@@ -374,6 +579,7 @@ static int wasm_aot_global_lookup_and_install(const WasmAotGlobalCache *gc, Wasm
 static uint32_t publish_live(WasmAotGlobalCache *gc, void *ctx, const IrBlock *blocks, uint32_t count,
                              const unsigned char *bytes, uint32_t size) {
     if (gc) {
+        wasm_aot_live_reserve(gc, size);
         gc->emitter = ctx;
         gc->emitting = blocks;
         gc->emitting_count = count;
@@ -383,6 +589,7 @@ static uint32_t publish_live(WasmAotGlobalCache *gc, void *ctx, const IrBlock *b
         gc->emitter = NULL;
         gc->emitting = NULL;
         gc->emitting_count = 0;
+        if (base) wasm_aot_live_add(gc, base, count, size);
     }
     return base;
 }

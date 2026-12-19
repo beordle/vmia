@@ -229,6 +229,8 @@ mkdir -p "$out/written"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$repo/tests/linux/lazy_memory.c" -o "$out/written/lazy_memory"
 # Shared and private memory in one chunk (tests/linux/mixed_chunks.c; core/mm/guest_paged_apart.h).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$repo/tests/linux/mixed_chunks.c" -o "$out/written/mixed_chunks"
+# Code made hot without end, as a JIT makes it (tests/wasm/jit_churn.c; refactor/39-aot.md, section 10.14).
+"$zig" cc -target x86_64-linux-musl -O1 -static "$repo/tests/wasm/jit_churn.c" -o "$out/written/jit_churn"
 mkdir -p "$out/written/tmp" # where it makes its file
 # A file it maps, over several chunks and not a whole number of them, in the image (read in place).
 python3 -c 'import random, sys; random.seed(7); open(sys.argv[1], "wb").write(random.randbytes(1048576 + 12345))' "$out/written/big"
@@ -237,6 +239,9 @@ pack_rootfs(Path(sys.argv[2]), Path(sys.argv[3]).resolve(), (".",))' "$runtime/t
 image=written pack=$out/written.pack
 "$node" "$repo/tests/wasm/aot_large_mapping.mjs" "$out/vmia.wasm" "$pack"
 "$node" "$repo/tests/wasm/jit_reuse.mjs" "$out/vmia.wasm" "$pack" "$out/rootfs.pack"
+# The live JIT's memory: the native run decides the output; elsewhere the interpreter does.
+if "$out/written/jit_churn" >"$out/want-churn" 2>/dev/null; then churn_want=$out/want-churn; else churn_want=-; fi
+"$node" "$repo/tests/wasm/jit_churn.mjs" "$out/vmia.wasm" "$pack" "$churn_want"
 if "$out/written/written" >"$out/want" 2>&1 && "$out/written/sse_float" >"$out/want-sse" 2>&1 &&
     "$out/written/page_protection" >"$out/want-protection" 2>&1 &&
     "$out/written/lazy_memory" >"$out/want-lazy" 2>&1 && "$out/written/mixed_chunks" >"$out/want-mixed" 2>&1; then

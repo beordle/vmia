@@ -192,6 +192,7 @@ static const DebugOptionInfo aarch64_debug_options[] = {
     {"wayland", NULL, "with --gui: trace Wayland protocol messages"},
     {"unimpl", NULL, "print unimplemented/illegal AArch64 instruction words on SIGILL"},
     {"aot", "off|stats", "off: run every block in the interpreter; stats: print AOT vs interpreter block counts"},
+    {"jit-budget", "MIB", "the live JIT keeps modules of at most this many MiB of WebAssembly (default 64), letting go of the oldest beyond"},
     {NULL, NULL, NULL},
 };
 const DebugOptionInfo *const instance_debug_options[] = {aarch64_debug_options, NULL};
@@ -717,6 +718,7 @@ static WasmA64Process *make_process(void) {
         free(self);
         return NULL;
     }
+    wasm_aot_jumps_attach(&self->jumps, &worker.gcache);
     self->serial = ++worker.processes_made;
     self->space.memory.objects = worker.instance.instance.objects;
     exec_hooks_set(&self->space.memory, &exec_hooks, self);
@@ -1417,6 +1419,10 @@ int instance_start(const RunSpec *spec) {
     const char *aot_opt = debug_option("aot");
     if (aot_opt && !strcmp(aot_opt, "off")) worker.aot_off = 1;
     if (aot_opt && !strcmp(aot_opt, "stats")) worker.aot_stats = 1;
+    const char *budget = debug_option("jit-budget");
+    unsigned long long mib = budget && *budget ? strtoull(budget, NULL, 10) : 0;
+    wasm_aot_live_init(&worker.gcache, mib ? (uint64_t)mib << 20 : 0, NULL);
+    worker.gcache.wasm_flags |= IR_WASM_F_DETACHED;
     linux_trace_set_mask(linux_trace_parse(run_spec_trace(spec)));
     if (kernel_identity_setup(spec->user, spec->allow_setuid ? "1" : NULL)) return fail("--user is not UID or UID:GID");
 

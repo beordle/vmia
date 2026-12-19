@@ -2005,8 +2005,18 @@ static uint32_t aot_function(WasmProcess *self, uint64_t pc, int compat) {
     return 0;
 }
 
-// What the instance is started with: --debug aot=off, --debug aot-profile.
+// The live JIT let go of a module's slots: the embedder's table holds another's there next.
+static void jit_released(uint32_t base, uint32_t functions) {
+    for (uint32_t i = base; i < worker.jit_slots && i - base < functions; ++i)
+        if (worker.jit_dispatch[i] != UINT32_MAX) worker.jit_dispatch[i] = 0;
+}
+
+// What the instance is started with: --debug aot=off, --debug aot-profile, --debug jit-budget.
 static void aot_start(void) {
+    const char *budget = debug_option("jit-budget");
+    unsigned long long mib = budget && *budget ? strtoull(budget, NULL, 10) : 0;
+    wasm_aot_live_init(&worker.live_gcache, mib ? (uint64_t)mib << 20 : 0, jit_released);
+    worker.live_gcache.wasm_flags |= IR_WASM_F_DETACHED;
     const char *setting = debug_option("aot");
     aot.off = setting && !strcmp(setting, "off");
     aot.stats = setting && !strcmp(setting, "stats");
@@ -2024,6 +2034,7 @@ static void aot_start(void) {
 }
 
 static int aot_process_init(WasmProcess *self) {
+    wasm_aot_jumps_attach(&self->live_jumps, &worker.live_gcache);
     // Lazy jumps[] allocation: short-lived fork()+exit() children pay 0 bytes / 0 memset.
     self->jumps = NULL;
     self->jump_slots = 0;
@@ -2146,6 +2157,13 @@ static void aot_finish(void) {
         for (unsigned i = 1; i < MUSL_COUNT; ++i)
             fprintf(stderr, " %s=%llu", musl_names[i], (unsigned long long)aot.musl_hits[i]);
         fputs(")\n", stderr);
+        const WasmAotLiveCode *live = &worker.live_gcache.live;
+        fprintf(stderr, "vmia: jit: %llu modules made, %u kept (%llu bytes, at most %llu of %llu), %llu let go of"
+                        " unnamed, %llu evicted, in %llu passes\n",
+                (unsigned long long)live->made, live->count, (unsigned long long)live->bytes,
+                (unsigned long long)live->peak, (unsigned long long)live->budget,
+                (unsigned long long)live->collected, (unsigned long long)live->evicted,
+                (unsigned long long)live->reclaims);
     }
 }
 
@@ -2370,7 +2388,9 @@ static uint32_t jit_on_miss(WasmProcess *p, uint64_t pc) {
 
 // Request a fresh table binding only after validating the entire module
 // against current memory, never installing a partial match.
-WASM_EXPORT("vmia_jit_replay") int vmia_jit_replay(const JitReceipt *m, uint32_t size, uint32_t functions) {
+// `bytes`: the size of the module's encoding, what the live code's budget counts.
+WASM_EXPORT("vmia_jit_replay") int vmia_jit_replay(const JitReceipt *m, uint32_t size, uint32_t functions,
+                                                   uint32_t bytes) {
     WasmProcess *p = worker.first;
     if (!jit_eligible(p) || !jit_receipt_valid(m, size, functions)) return 0;
     WasmAotJumps *jumps = &p->live_jumps;
@@ -2378,8 +2398,10 @@ WASM_EXPORT("vmia_jit_replay") int vmia_jit_replay(const JitReceipt *m, uint32_t
     unsigned char digest[SHA256_DIGEST_BYTES];
     if (!jit_digest(p, m, functions, &deps, digest) || memcmp(m->digest, digest, sizeof digest)) return 0;
     if (!jumps->deps && !(jumps->deps = calloc(1, sizeof *jumps->deps))) return 0;
+    wasm_aot_live_reserve(&worker.live_gcache, bytes);
     uint32_t base = wasm_aot_jit_import(NULL, 0, functions);
     if (!base) return 0;
+    wasm_aot_live_add(&worker.live_gcache, base, functions, bytes);
     for (uint32_t i = 0; i < m->count; ++i)
         if (m->ranges[i].entry) wasm_aot_jumps_put(jumps, m->ranges[i].pc, base++);
     if (!jumps->entries) return 0;
@@ -5274,6 +5296,7 @@ static const DebugOptionInfo wasm_debug_options[] = {
     {"aot-profile", NULL, "record which blocks of which files the interpreter ran that no image made ahead of time has, for vmia-aot-build (vmia_aot_profile)"},
     {"aot-profile-hot", NULL, "record paths selected by the live x86-64 JIT for vmia-aot-build"},
     {"aot-jit", "[N]", "record hot blocks after N interpreter executions (default 16), including anonymous executable pages"},
+    {"jit-budget", "MIB", "the live JIT keeps modules of at most this many MiB of WebAssembly (default 64), letting go of the oldest beyond"},
     {"core-layout", NULL, "use 47-bit core address layout (MM_ARENA..MM_ARENA_END) for 64-bit snapshot compatibility"},
     {"wayland", NULL, "with --gui: trace the display's Wayland requests on stderr"},
     {NULL, NULL, NULL},

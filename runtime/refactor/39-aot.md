@@ -665,3 +665,96 @@ node runtime/embed/js/node.mjs --wasm vmia.wasm --image b=guest.pack \
 检查 V 的 `tests/wasm/aot_large_mapping.mjs` 用 17 MiB 映射验证首窗口和短尾窗口、
 热点采集、命令行导出、内容改变后只装入未变化的窗口。缓存扩缩和显式上限由
 `tests/wasm/jit_reuse.mjs` 验证。在 macOS arm64 的 Node 上测试过，浏览器和多线程画像尚未测量。
+
+### 10.14 在线 JIT 的内存有上限
+
+**问题。** `vmia.wasm` 的在线 JIT（`embed/js/vmia.mjs` 的 `#aotJit`）每编一批热块就做一个
+`WebAssembly.Module`、实例化，并把共用的函数表（table 0）加长；模块和表项从不释放。10.9 的
+`VmiaJitCache` 的预算只管跨实例的持久缓存，不管活着的代码。Node 里 Wine 的 `wineboot` 跑 5 分钟，
+JS 的 `heapUsed` 到 3.4–3.7 GB（两次），RSS 约 4 GB；Bambu Connect 107 秒时 `JavaScript heap out of
+memory`。
+
+**根因不只是"不释放"。** 在 Node 22（V8 12.4）上逐项量过（独立的小实验，不经 vmia）：
+
+- 一个实例只要**导入**了一张 funcref 表，V8 就把它登记进表的 dispatch tables（强引用），并给它一份
+  与表等长的间接调用表。于是内存和时间是 O(实例数 × 表长)：只增不减时，2 万个以内的 24 函数模块就
+  用尽约 8 GB 的堆。即使每次把旧实例的表项清掉、复用同一段表（表长不变），5000 个实例后堆 477 MB，
+  1 万个 950 MB，实例永远不会被回收。只导入表而不 `call_indirect` 也一样。
+- 不导入表、由 JS 把模块导出的函数 `table.set` 进去：堆一直 5 MB 左右，旧实例在表项清掉后被回收。
+- Node 24（V8 13.6）没有这个问题（48 万个表项 65 MB；复用时恒定 3–4 MB）。但 Node 22 是现在的
+  LTS，Chromium 的版本也各不相同，所以设计不依赖它。
+- 每个模块 V8 另有约 4 KiB 的本地内存，机器码约为 wasm 字节的 5 倍（RSS）。
+
+所以只回收不够：在线 JIT 的模块必须不导入 table 0。
+
+**分离的模块（`IR_WASM_F_DETACHED`，`arch/ir/wasm.h`）。** 在线 JIT（x86-64 和 AArch64 的 wasm
+worker）的模块带这个标志：
+
+- 不导入 table 0。模块自己的 table 0 放它的块（元素段从 0 起），导出为 `t`；`#aotJit` 实例化后把
+  `t` 的每一项 `table.set` 进共用表的 `base` 处。模块内部的跳转仍是自己 table 0 上的
+  `return_call_indirect`（下标 `fn - base`）。
+- 到别的模块的块，经一个导入的函数：有 `IR_WASM_F_CROSS_TAIL` 时导入 `tail`（`return_call`
+  它，它再 `return_call_indirect` 共用表），否则导入 `jump`（`call` 它，它再 `call_indirect`；
+  WebKit 的写法，10.7 节）。两者都在 `JIT_GATE`（`vmia.mjs`，90 字节）里，整个 `Vmia` 只有一个实例
+  导入共用表（另外是 `AOT_TRAMPOLINE` 和离线做的模块）。
+- 导入的函数多了一个，块的函数号整体后移一位（`imported_functions()`）。跳转缓存的快路径（直接
+  `return_call` 已知的本模块块）在分离模块里不用，改走表。
+- 代价：跨模块多一次经 `tail` 的转移。微基准（Node 22）：导入表上的 `return_call_indirect` 每次
+  2.66 ns，经导入函数 5.1 ns。下面量到的整体速度在噪声里。
+
+**谁还用着一个模块。** 编出来的代码只从线性内存里的跳转表（`WasmAotJumps`，`arch/ir/wasm.c` 的
+`lookup()`）读别的模块的函数号，从不把它当常量编进去；返回地址栈的全局变量是模块私有的。所以
+"一个模块还活着"等价于"某张跳转表里有一项落在它的 `[base, base+count)` 里"。
+
+`WasmAotGlobalCache` 里加了一份登记（`WasmAotLiveCode`，`worker/wasm_aot_rt.c`）：
+
+- 每个在线模块的 `base`、`count`、计价字节（wasm 编码的字节数加每模块 4096，`WASM_AOT_LIVE_MODULE`）；
+- 挂在它上面的每张跳转表（`wasm_aot_jumps_attach`；进程的表销毁时摘下）。
+
+编下一批之前（`wasm_aot_live_reserve`），若已计字节加上新的超过预算，回收一次（`live_reclaim`）：
+
+1. 扫所有挂着的跳转表，标出被引用的模块；没被引用的（进程退出了、块失效了、表项被新的覆盖了）放掉。
+2. 被引用的仍超过预算的 3/4 时，从最早做的开始逐出，直到不超过；它们在每张表里的项清掉，表的
+   `alloc_gen` 加一，于是这些块的热度从头计，再热了再编。
+3. 跨进程安装用的缓存（`gc->mods`）里指向放掉的模块的项一并删掉。
+4. 对每个放掉的模块调用新的导入 `aot_jit_free(base, count)`：`vmia.mjs` 把这些表项置 `null`，
+   从 `#jitCandidates`（10.9）里去掉，把这段表放进按 `base` 排序、相邻合并的空闲表；下一个模块
+   首次适配，找不到才 `table.grow`。表项清空后 V8 可以回收那个实例和模块。
+
+回收只在调度循环里、编译之前发生：在线代码只在 0 号 worker 上跑、也只在那里编（MT 构建），
+此时栈上没有在线代码的帧；即便有，wasm 实例在被执行时也不会被回收，而它的表项已不会再被查到。
+MT 构建里登记与跳转表的挂、摘、清、失效、克隆、预载、记录、回收都在一个 `KernelMutex` 下。
+
+**预算。** `--debug jit-budget=MIB`（不给或给 0 时是 64），对新编的模块和 10.9 重放的模块一样，
+按计价字节算，不是 V8 实际的内存（后者约为 wasm 字节的 5 倍加每模块 4 KiB）。`--debug aot=stats`
+在结束时多印一行：做了多少模块、留下多少（字节、峰值、预算）、放掉多少没被引用的、逐出多少、回收几次。
+
+**检查。** 检查 V 的 `tests/wasm/jit_churn.c` 先写 6000 个各 32 字节的不同函数，每个调 400 次，
+再 1500 轮"映射一页、写 4 个函数、调、解除映射"；`tests/wasm/jit_churn.mjs` 在同一个 Node 进程里
+跑它，每 25 ms 采一次 `heapUsed`，输出须与原生的相同，做的模块须多于 5000，峰值不超过预算，默认
+预算下堆不超过 112 MiB、`jit-budget=4` 时不超过 32 MiB 且须有逐出。`ir_wasm_diff`（`ir_diff.sh`）
+的片段调用模式加了分离模块的 4 种。
+
+**数字**（x86-64 Linux，Node 22.x，2026-12-19）：
+
+| | 改前 | 改后 |
+| --- | --- | --- |
+| `jit_churn`（默认参数） | 堆用尽（约 8 GB）退出 | 7.7–8.0 秒，堆至多 42–51 MiB，RSS 至多 686 MiB；做 17838 个模块，放掉 11461 个没被引用的 |
+| `jit_churn`，`jit-budget=4` | — | 7.7 秒，堆至多 12 MiB；另逐出 5887 个 |
+| `jit_churn` 1000 个常驻函数、不轮换 | 1.1 秒，堆 233 MiB | 0.4 秒，7 MiB |
+| `jit_churn` 1000 轮轮换、无常驻 | 33.1 秒，堆 1544 MiB | 2.5 秒，24 MiB |
+| `wineboot`（wine.pack，跑满 300 秒） | 堆 1263 MB（40 秒）、2968（60 秒）、峰值 3444/3697 MB；用户态 CPU 75.7 秒 | 堆至多 24 MB（稳定 14 MB），RSS 1.4–1.55 GB（几乎都是 1.54 GB 的线性内存）；用户态 CPU 61.0 秒；2170 个模块、留 698 个（27.9 MB 计价），没有逐出 |
+| busybox `sh` 30 万次循环，交错各 3 次 | 13.50、13.44、12.77 秒 | 12.70、13.34、13.28 秒 |
+| `md5sum` 64 MiB 加 `sha256sum` `/lib/*`，交错各 3 次 | 0.98、0.96、0.96 秒 | 1.04、0.99、0.96 秒 |
+
+两边的 `wineboot` 都以 53 结束、没有建出 `system32`，那是这次的 Wine 环境的问题，与本节无关。
+
+**没有做的、没有验证的。**
+
+- 检查 H 在 Playwright 的 Chromium 158、Firefox 155、WebKit 26.6（Linux）里都过了，但页面的工作负载主要跑映像里的代码，在线 JIT 的上限和逐出在浏览器里没有专门测、堆没有量；iPhone 上分离模块的 `jump` 路径没有在设备上跑过。
+- 离线做的模块（映像、10.9 之外的 AOT 索引）仍导入 table 0：Node 22 上每个这样的实例仍有一份与表
+  等长的间接调用表。它们数量有限（按映像），没有改。
+- 逐出按做出的先后（FIFO），没有用热度；被逐出又热起来的块要重编。
+- 预算按 wasm 字节计，不是 V8 的实际内存；RSS 只在 Node 22/Linux 上量过，Node 24 和 Chromium
+  的堆没有量。
+- `vmia-mt.wasm`：在 Node 里手工跑过 `nproc`、fork+exec、`tests/wasm/native_wasm_mt.mjs` 和 `jit-budget=4` 的 `jit_churn`（输出与原生相同，逐出 5881 个），不在检查 V 里；在线代码只在 0 号 worker 上跑，锁的争用没有测。AArch64 guest 的 wasm worker（`vmia-aarch64.wasm`）过了 `tests/wasm/run_aarch64.sh`（在线 JIT 做 1 个分离模块），回收和逐出在那里没有跑到过。

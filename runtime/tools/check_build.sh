@@ -89,7 +89,9 @@
 #    (tests/wasm/run.sh), OCI image packaging and file-backed execution (tests/wasm/image_tool.py),
 #    adaptive and path-guided JIT, translation cache sizing and executable
 #    fetch boundaries (tests/wasm/jit_policy.c), bounded JIT tiers, first-use L2, archive pruning and invalidation
-#    (tests/wasm/jit_reuse.mjs), large restored AOT windows and hot profile export
+#    (tests/wasm/jit_reuse.mjs), the live JIT's memory bounded while a guest keeps making code
+#    hot, its modules let go of and their table slots used again (tests/wasm/jit_churn.c,
+#    tests/wasm/jit_churn.mjs), large restored AOT windows and hot profile export
 #    (tests/wasm/aot_large_mapping.mjs, tests/wasm/aot_large_mapping.c), direct memory spans
 #    (tests/wasm/direct_span.c), musl fast paths including sscanf, fallback and SSE in both tiers
 #    (tests/wasm/decimal.c, tests/wasm/libc.c, tests/wasm/simd.c), snapshot pack identity (tests/wasm/snapshot_digest.mjs),
@@ -102,7 +104,7 @@
 #    on PATH) or a root file system it only builds; and the IR's WebAssembly back end agrees with the
 #    IR interpreter on random IR and on x86-64 blocks lifted from VMIA_TEST_ROOTFS's busybox
 #    and checks SSE arithmetic, comparisons, shuffles, conversions, dot products and square roots,
-#    mixed-module calls, returns, shared memory-access templates, edge registers, measured branch
+#    mixed-module calls (also of the live JIT's detached modules), returns, shared memory-access templates, edge registers, measured branch
 #    specialization, profile isolation, scratch-only helper writes, cold SSA recovery and code size
 #    (tests/wasm/ir_diff.sh, tests/wasm/ir_wasm_diff.c,
 #    refactor/39-aot.md). With Node 22+ and npm, install the SDK offline
