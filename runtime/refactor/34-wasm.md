@@ -212,16 +212,28 @@ ESP32 共用）。47 位的 core 布局（`wasm_space_enable_64bit`，默认开�
 - **fork**：core 的 `fork_region` 对有 `MmHost.copy` 的宿主按区域自己的权限映射子进程（以前一律先映射成可读写、
   拷完再改权限，1 TiB 的预留在子进程里要建 16384 个段）；`paged_fork` 只看父进程表里有的页：父进程那一段没有，
   子进程也不建；有，子进程把自己没进表的那些页先按 `PROT_NONE` 映射进来，再像别的内存一样共享块、写时复制。
-- **mremap**：整段都没进表就直接"搬"（新位置也不进表，旧位置取消）；有一部分进了表，就先把整段映射进表，再照常搬
-  （这一步的代价和预留一样大，只在搬一个碰过一部分的大预留时出现）。
+- **mremap**（`host_move`）：不可访问的私有映射只搬表里有的页：新位置先整段取消，旧位置表里有的那几段在新位置按
+  `PROT_NONE` 映射进来、拷字节，其余在新位置照样不进表（4 TiB 的预留碰过 1 MiB，搬它只建 1 个段）；原地增长什么都不做，
+  `MREMAP_DONTUNMAP` 把旧位置表里有的页清零。跨段搬可访问的映射也一样一块一块地拷（`move_bytes`，宿主堆上最多一块），
+  从没写过的块（零块）不拷。以前跨段搬是 `malloc(kept)` 整段的缓冲：wasm32 的 `size_t` 把 4 GiB 以上截掉，
+  6 GiB 的映射一搬 vmia 就 `abort`（这个提交之前就有）；碰过一部分的大预留要先整段进表（4 TiB 是 65536 个段），
+  模块内存用完，或者截断之后字节丢了（审查时找到，见下面的测试）。
 - **找段是常数时间**：按段基址的开放寻址散列（线性探查，最多半满，删除时后移、不留墓碑），另有按出现顺序的稠密
   列表给按序号遍历的人（AOT 上下文的段缓存 `wasm_aot_ctx_prepare`、ESP32 的换出扫描）；以前是线性扫一遍段数组，
-  解释器和 AOT 的慢路径每次未命中都要扫。翻译出的代码的段缓存（`IrWasmContext.bands`，`arch/ir/wasm.h` 的
+  解释器和 AOT 的慢路径每次未命中都要扫。
+- **别的线程不加锁地找段**（vmia-mt.wasm）：改段的只有拿着进程内存写锁（`MMW`）的那一个线程，别的线程在翻译出的
+  代码的慢路径上找段不拿锁。所以：读者可能拿着的东西（段、散列表、列表）在 `exec`/退出（`guest_paged_bands_clear`）
+  之前都不释放，表和列表长大时新的建好了再发布（release），旧的挂在 `retired` 上；删除一段时同一串里后面的段会往前
+  挪，挪的时候 `changes` 是奇数（顺序锁），没找到的读者看到它变过就重找一遍，不会漏掉一直都在的段。审查时补的：原来
+  删除先把位置清空再挪后面的段，另一个线程这时找同一串里别的段会落空（慢路径把它当成没映射，区域表说有映射，于是
+  `SIGBUS`）；散列表长大时 `free` 旧表，正在探查旧表的线程读的是已释放的内存（以前的段数组 `realloc` 也是这样）。翻译出的代码的段缓存（`IrWasmContext.bands`，`arch/ir/wasm.h` 的
   `IR_WASM_BAND_SHIFT`，8 项直接映射）不变：映射一变（`exec_invalidate`）就按当时的段重建，未命中走 `vmia.access`
   再填。
 - **段里什么都没映射时段就走**（`guest_paged_bands_settle`：所有块都还给了宿主），在取消映射、`PROT_NONE` 盖上、
   失败回退之后。走了的段连同它全零的表留在这个地址空间的备用链表里给下一个段用，`exec`/退出时才真正释放：别的
   线程（vmia-mt.wasm）的翻译出的代码在看到映射变了之前，读到的是一张全零的表（走慢路径），不是已经给了别人的内存。
+  备用的段被下一个段拿去之后，还拿着旧段缓存（`IrWasmContext.bands`）的线程访问旧段的地址会落到新段的内存上：只有
+  一个线程在别的线程取消映射的同时还在用那块内存的 guest 会这样，和翻译出的代码的 TLB 留着的块一样，没有处理。
 - **快照**：保存本来就跳过不可访问的区域（`put_pages_tier_delta`），恢复时这样的区域按 `PROT_NONE` 映射，也就不进表；
   懒恢复只布防有页的区域，不变。
 
@@ -235,10 +247,16 @@ ESP32 共用）。47 位的 core 布局（`wasm_space_enable_64bit`，默认开�
 | 16 段 8 MiB、中间隔 128 MiB `PROT_NONE`，每页写 20 遍 | 0.33 s；先预留 1 TiB：0.51 s | 0.30 s；先预留 1 TiB：0.31 s | 0.077 s |
 | `tests/linux/big_reservation.c`（同时 16 个 1 TiB 预留，再用、fork、mremap、64 次 4 TiB） | 141 s 后模块 `memory access out of bounds`，3.7 GiB | 0.63 s，151 MiB，与原生逐行相同 | 0.04 s |
 
-`tests/linux/big_reservation.c` 在检查 V 里与原生逐行对比（解释器和 AOT）；`tests/core/test_guest_paged_bands.c`
-（检查 E，ASan）测段的散列（3000 段、每隔两段删一段后其余仍找得到、序号稠密、备用的表全零）和
-`guest_paged_map_unmapped` 的全有或全无。没验证的：真的 Chromium/Electron/V8 没跑过；vmia-mt.wasm 下另一个线程
-恰好在段走的同时访问它的情况没有专门的测试；ESP32 只编译了。
+`tests/linux/big_reservation.c` 在检查 V 里与原生逐行对比（解释器和 AOT）；审查时加了三段：4 TiB 的预留碰过 1 MiB
+后整段 `MREMAP_FIXED` 搬走再长到 5 TiB（之前：28 s 后模块内存用完；单独跑这一段时 21 s、搬过去的字节是零），
+`MREMAP_DONTUNMAP`，6 GiB 可访问映射跨段搬（之前 vmia `abort`，这个提交之前也是）。现在整个测试 0.65 s（vmia.wasm）、
+1.3 s（vmia-mt.wasm），与原生逐行相同。`tests/core/test_guest_paged_bands.c`（检查 E，ASan）测段的散列（3000 段、
+每隔两段删一段后其余仍找得到、序号稠密、备用的表全零）、`guest_paged_map_unmapped` 的全有或全无，以及 3 个读者线程
+不停地找 256 个一直在的段、同时一个线程在它们中间建段删段二十多万次、表跟着长：一次都不能落空（去掉重找时每次跑
+落空 13 万到 32 万次）。没验证的：真的 Chromium/Electron/V8 没跑过；vmia-mt.wasm 下 guest 一级的并发测试没法用：
+一个线程 `mprotect` 时别的线程在几百个区域的进程里会收到假的 `SIGSEGV`（与段无关，这个提交之前就有，
+90-known-defects.md）；ESP32 只编译了（主机编译器 `-fsyntax-only`）；gdb 的强制读（`FOLL_FORCE`，经 `mm_protect`
+把那一页带进表）没跑过。
 
 **还没做**（按顺序）：
 1. **换出到 OPFS 或 IndexedDB**：块池满了时把冷块写出去，`slot` 置 0；访问时读回。这只能压住峰值，wasm 内存只增

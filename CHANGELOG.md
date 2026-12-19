@@ -131,6 +131,9 @@ The first public development line. Everything below is new to users of this repo
   costs nothing until a part of it is made accessible: a 1 TiB reservation took 2.4 s and about
   450 MiB of the module's memory, each fork of the process about 30 s, and 16 of them at once ran
   the module out of memory (`memory access out of bounds`).
+- In WebAssembly, `mremap` that moves a mapping to another 64 MiB of address space above 4 GiB no
+  longer loses its bytes or stops vmia: a mapping of more than 4 GiB is copied a piece at a time
+  (vmia aborted), and a large reservation of which a part was used moves only that part.
 - A multithreaded native WebAssembly guest on `vmia-mt.wasm` no longer hangs after
   `pthread_cond_broadcast` wakes several waiters: `FUTEX_REQUEUE`, `FUTEX_CMP_REQUEUE` and
   `FUTEX_WAKE_OP` now reach threads that wait in their own worker.

@@ -56,6 +56,7 @@
 | macOS ARM64 的 ELF 直接映射只交叉编译过（check B、G） | `host/darwin/fixed_native.c` 的 `fill_segment` | 在 Mac 上跑一遍：动态程序、固定地址程序、按 4K 链接的程序（应退回复制）、checkpoint 模式；看 `vmmap` 里段是文件页 |
 | ~~Windows x64 不采用竞技场之外的 `mmap` 提示地址；竞技场之外的 `MAP_FIXED`、`munmap` 可能覆盖或拆掉 worker 自己的私有内存（`reserve` 把任何私有保留当作 guest 的，失败时的清理拆整段）~~ | `host/win32/memory.c`、`core/mm/mm.c` | 已消除：Windows 的窗口在 arena 上下都与 worker 共用（`MmSpace.shared_high`、`shared_low`，04-kernel.md），`smoke` 的 `mmap-high-hint` 在 wine 下通过，`tests/windows/test_memory.c` |
 | vmia-aarch64-mt.wasm 的冒烟测试在 CI 上一次 `calloc` 越界（`ir_cache_init` 里，worker 线程，2026-12-16，main 6b8d2bc7） | `host/nommu/host_sync.c` 的 mt 分配器；`host/wasm/memory.c` | 原因未定，本地串行 25 次、8 路并行 40 次都没复现。已排除：分配器没锁（mt 构建用的是带锁的那个）、worker 的栈和 TLS（各自一份，先于 C 设好）、IR 缓存共用（每 worker 一个）。查到并修了：块池没有任何保护（34-wasm.md 块池一节），它可能让分配器给出坏指针，但没能对上这一次的 128 KiB 块。另一个疑点：Node 22 的 V8 在别的线程长了共享内存之后，本线程有时看到旧的大小，`memory.fill` 越界（独立的小模块里复现过，经我们的分配器复现不出）。再出现时看日志里是哪一种 |
+| vmia-mt.wasm：一个线程反复 `mprotect` 时，同一进程里别的线程（在跑自己的循环，不碰那些页）收到假的 `SIGSEGV`（`SEGV_MAPERR`，地址是它正在执行的指令），进程有几百个区域时几乎每次都出现 | 怀疑区域表（`core/mm`）在 `MMW` 下改的时候别的线程不拿锁地查（取指的 `guest_memory_prefix(GUEST_EXEC)`），没查实 | 2026-12-19 审查 eef6ff715 时找到，与高地址的段无关：58ae620d0 上就有。复现：3 个线程读同一页，主线程在 1 MiB 里交替 256 个只读页之间把可写页 `mprotect` 来回 2 万次，3 次里 3 次死（区域少时 3 次都过）。待查 |
 | 区域表不合并相邻区域 | `macos/darwin_guest.c`、`fixed_native.c` | 阶段 4e 消除。Linux 和 Windows 已消除：`mm_record_*` 之后相邻同权限的区域合为一个，跨越多个映射的 `mremap` 因此按 Linux 返回 `EFAULT` |
 
 ## 线程和进程

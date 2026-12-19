@@ -1,13 +1,16 @@
 // The bands of a paged guest address space (core/mm/guest_paged_bands.h): found by base however many
 // there are, made and gone as things are mapped and unmapped in them, their numbers kept dense, the
-// tables of one that went zero for the next; and guest_paged_map_unmapped (core/mm/guest_paged.h),
-// which maps the pages an inaccessible reservation left out of the tables, all or none of them.
+// tables of one that went zero for the next; found by other threads while one makes them and they
+// go (vmia-mt.wasm's readers on their way past translated code); and guest_paged_map_unmapped
+// (core/mm/guest_paged.h), which maps the pages an inaccessible reservation left out of the tables,
+// all or none of them.
 
 #include "check.h"
 #include "core/linux_errno.h"
 #include "core/mm/guest_paged.h"
 #include "core/mm/guest_paged_bands.h"
 
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -70,6 +73,52 @@ static int in_use(void) {
     return count;
 }
 
+// Other threads find the bands that stay while one thread makes bands among them and lets them go,
+// over and over, and the table grows: a band that goes closes up its run in the table, which moves
+// those after it, and a reader then must not miss one that was there all along.
+enum { STAYING = 256, READERS = 3 };
+static GuestPagedBands crowd;
+static int writing;
+static unsigned long missed, looked;
+
+static void *reader(void *unused) {
+    (void)unused;
+    unsigned long miss = 0, look = 0;
+    while (__atomic_load_n(&writing, __ATOMIC_ACQUIRE)) {
+        for (unsigned i = 0; i < STAYING; ++i, ++look) {
+            const GuestPagedBand *band = guest_paged_bands_find(&crowd, base_of(2 * i) + PAGE);
+            miss += !band || band->base != base_of(2 * i);
+        }
+        size_t count = guest_paged_bands_count(&crowd);
+        for (size_t n = 0; n < count; ++n) (void)guest_paged_bands_at(&crowd, n);
+    }
+    __atomic_fetch_add(&missed, miss, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&looked, look, __ATOMIC_RELAXED);
+    return NULL;
+}
+
+static void concurrent(void) {
+    guest_paged_bands_init(&crowd, &host, SHIFT, BAND_SHIFT);
+    for (unsigned i = 0; i < STAYING; ++i) CHECK(guest_paged_bands_make(&crowd, base_of(2 * i)) != NULL);
+    writing = 1;
+    pthread_t threads[READERS];
+    for (int i = 0; i < READERS; ++i) CHECK_EQ(pthread_create(&threads[i], NULL, reader, NULL), 0);
+    // The bands that come and go lie between those that stay (base_of(2 * i + 1)): in their runs.
+    for (unsigned round = 0; round < 400; ++round) {
+        unsigned many = round < 8 ? 64u << round : 512; // the table grows meanwhile
+        if (many > 4096) many = 4096;
+        for (unsigned i = 0; i < many; ++i) CHECK(guest_paged_bands_make(&crowd, base_of(2 * i + 1)) != NULL);
+        for (unsigned i = 0; i < many; ++i)
+            CHECK_EQ(guest_paged_bands_settle(&crowd, guest_paged_bands_find(&crowd, base_of(2 * i + 1))), 1);
+    }
+    __atomic_store_n(&writing, 0, __ATOMIC_RELEASE);
+    for (int i = 0; i < READERS; ++i) pthread_join(threads[i], NULL);
+    CHECK(looked > 0);
+    CHECK_EQ(missed, 0);
+    CHECK_EQ(guest_paged_bands_count(&crowd), STAYING);
+    guest_paged_bands_clear(&crowd);
+}
+
 int main(void) {
     pool = aligned_alloc(CHUNK, (size_t)POOL * CHUNK);
     zero = aligned_alloc(CHUNK, CHUNK);
@@ -93,7 +142,7 @@ int main(void) {
         CHECK(guest_paged_empty(&band->paged));
     }
     CHECK_EQ(bands.count, COUNT);
-    CHECK(2 * bands.count <= bands.slots);
+    CHECK(2 * bands.count <= bands.table->slots);
     int found = 0;
     for (unsigned i = 0; i < COUNT; ++i) {
         GuestPagedBand *band = guest_paged_bands_find(&bands, base_of(i) + BAND - 1);
@@ -179,6 +228,10 @@ int main(void) {
     CHECK_EQ(guest_paged_map_unmapped(w, 0, 2 * CHUNK, RW), 0);
     CHECK_EQ(((unsigned char *)w->slot[1])[0], 5);
     CHECK(all_zero((const void *)(w->slot[1] + 2 * PAGE), PAGE));
+
+    guest_paged_bands_clear(&bands);
+    CHECK_EQ(in_use(), 0);
+    concurrent();
 
     guest_paged_bands_clear(&bands);
     CHECK_EQ(bands.count, 0);

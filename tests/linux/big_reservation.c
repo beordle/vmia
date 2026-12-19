@@ -161,6 +161,57 @@ int main(void) {
         printf("  keeps its bytes: %d\n", has_pattern(e, MIB));
     }
 
+    // A reservation of terabytes with bytes in a piece of it moves whole: the piece with its bytes,
+    // the rest still nothing at the new place (no copy of terabytes, nor tables for them).
+    char *whole = reserve(4 * TIB), *dest = reserve(4 * TIB);
+    if (whole && dest) {
+        unsigned char *piece = (unsigned char *)whole + 3 * TIB;
+        mprotect(piece, MIB, PROT_READ | PROT_WRITE);
+        fill(piece, MIB);
+        mprotect(piece, MIB, PROT_NONE);
+        char *at = mremap(whole, 4 * TIB, 4 * TIB, MREMAP_MAYMOVE | MREMAP_FIXED, dest);
+        printf("4 TiB with bytes moved: %d\n", at == dest);
+        char *grown = at == dest ? mremap(dest, 4 * TIB, 5 * TIB, MREMAP_MAYMOVE) : MAP_FAILED;
+        printf("  and grown: %d\n", grown != MAP_FAILED);
+        if (grown == MAP_FAILED) grown = dest;
+        unsigned char *now = (unsigned char *)grown + 3 * TIB;
+        mprotect(now - MIB, 3 * MIB, PROT_READ);
+        printf("  keeps its bytes: %d %d %d\n", has_pattern(now, MIB), all_zero(now - MIB, MIB), all_zero(now + MIB, MIB));
+        printf("  old place: %s\n", read_at((unsigned char *)whole + 3 * TIB));
+        munmap(grown, grown == dest ? 4 * TIB : 5 * TIB);
+    }
+    // MREMAP_DONTUNMAP: the bytes go, the old place stays, zero.
+    char *kept = reserve(GIB);
+    if (kept) {
+        unsigned char *piece = (unsigned char *)kept + GIB / 2;
+        mprotect(piece, MIB, PROT_READ | PROT_WRITE);
+        fill(piece, MIB);
+        mprotect(piece, MIB, PROT_NONE);
+        char *to = mremap(kept, GIB, GIB, MREMAP_MAYMOVE | MREMAP_DONTUNMAP);
+        printf("moved, the old place kept: %d\n", to != MAP_FAILED && to != kept);
+        if (to != MAP_FAILED) {
+            mprotect(to + GIB / 2, MIB, PROT_READ);
+            mprotect(piece, MIB, PROT_READ);
+            printf("  bytes at the new place, zero at the old: %d %d\n", has_pattern((unsigned char *)to + GIB / 2, MIB),
+                   all_zero(piece, MIB));
+            munmap(to, GIB);
+        }
+        munmap(kept, GIB);
+    }
+
+    // An accessible mapping of more than 4 GiB moves with its bytes (the host copies it a piece at a
+    // time, not through one buffer of its size, and not what was never written).
+    char *large = mmap(NULL, 6 * GIB, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    char *there = reserve(6 * GIB);
+    if (large != MAP_FAILED && there) {
+        fill((unsigned char *)large + 5 * GIB, MIB);
+        large[1] = 9;
+        char *at = mremap(large, 6 * GIB, 6 * GIB, MREMAP_MAYMOVE | MREMAP_FIXED, there);
+        printf("6 GiB moved: %d %d %d %d\n", at == there, at == there && has_pattern((unsigned char *)there + 5 * GIB, MIB),
+               at == there && there[1] == 9, at == there && all_zero((unsigned char *)there + 2 * GIB, MIB));
+        munmap(there, 6 * GIB);
+    }
+
     // Reserve and give back many times, and the whole of it at the end.
     int again = 0;
     for (int i = 0; i < 64; ++i) {
