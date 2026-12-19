@@ -126,6 +126,10 @@ enum {
     GLOBAL_CURSOR_SHAPE = 15,
     GLOBAL_POINTER_GESTURES = 16,
     GLOBAL_LAYER_SHELL = 17,
+    GLOBAL_PRIMARY_SELECTION = 18,
+    GLOBAL_XDG_ACTIVATION = 19,
+    GLOBAL_TOPLEVEL_ICON = 20,
+    GLOBAL_IDLE_INHIBIT = 21,
 };
 
 #ifdef OBJ_REGION
@@ -179,6 +183,16 @@ typedef enum {
     OBJ_SWIPE_GESTURE,
     OBJ_LAYER_SHELL,
     OBJ_LAYER_SURFACE,
+    OBJ_PRIMARY_SELECTION_MGR,
+    OBJ_PRIMARY_SELECTION_DEVICE,
+    OBJ_PRIMARY_SELECTION_SOURCE,
+    OBJ_PRIMARY_SELECTION_OFFER,
+    OBJ_XDG_ACTIVATION,
+    OBJ_XDG_ACTIVATION_TOKEN,
+    OBJ_TOPLEVEL_ICON_MGR,
+    OBJ_TOPLEVEL_ICON,
+    OBJ_IDLE_INHIBIT_MGR,
+    OBJ_IDLE_INHIBITOR,
 } WlObjKind;
 
 typedef struct WlClient WlClient;
@@ -333,6 +347,8 @@ struct WlClient {
     size_t text_input_count;
     uint32_t data_device_ids[8];
     size_t data_device_count;
+    uint32_t primary_device_ids[8];
+    size_t primary_device_count;
     uint32_t next_server_id;
     uint32_t output_ids[4];
     size_t output_count;
@@ -362,6 +378,8 @@ typedef enum {
     EV_CONFIGURE,
     EV_CLOSE,
     EV_CLIPBOARD_CHANGED,
+    EV_DROP_FILES,
+    EV_SCALE_CHANGED,
 } HostEvKind;
 
 typedef struct {
@@ -384,6 +402,13 @@ struct WaylandCompositor {
     int64_t keymap_fd; // WaylandIo's file of kUsQwertyKeymap, -1 for none
     uint32_t keymap_size;
     WlClipRead clip_read;
+    char clip_read_mime[64];
+    WlClipRead primary_read;
+    char *primary_text;
+    size_t primary_len;
+    char *dnd_uri_list;
+    size_t dnd_uri_len;
+    uint32_t idle_inhibitors;
 
     HostEvent ev_queue[WL_EVENT_QUEUE];
     size_t ev_head;
@@ -617,7 +642,20 @@ static void obj_destroy_data(WlClient *c, WlObject *o) {
                 c->data_device_ids[i] = c->data_device_ids[--c->data_device_count];
                 break;
             }
-    } else if (o->kind == OBJ_DATA_SOURCE || o->kind == OBJ_XDG_POSITIONER) {
+    } else if (o->kind == OBJ_PRIMARY_SELECTION_DEVICE) {
+        for (size_t i = 0; i < c->primary_device_count; ++i)
+            if (c->primary_device_ids[i] == o->id) {
+                c->primary_device_ids[i] = c->primary_device_ids[--c->primary_device_count];
+                break;
+            }
+    } else if (o->kind == OBJ_IDLE_INHIBITOR) {
+        if (c->comp->idle_inhibitors > 0) {
+            c->comp->idle_inhibitors--;
+            if (c->comp->idle_inhibitors == 0 && c->comp->hal.set_idle_inhibit)
+                c->comp->hal.set_idle_inhibit(c->comp->hal.ctx, 0);
+        }
+    } else if (o->kind == OBJ_DATA_SOURCE || o->kind == OBJ_PRIMARY_SELECTION_SOURCE ||
+               o->kind == OBJ_XDG_POSITIONER) {
         free(o->data);
     }
     o->data = NULL;
@@ -711,8 +749,29 @@ static void screen_size(const WaylandCompositor *comp, int32_t *width, int32_t *
 static uint32_t send_xdg_configure(WlClient *c, WlSurface *s, int32_t width, int32_t height,
                                    int activated, int maximized, int resizing) {
     if (s->xdg_toplevel_id) {
-        // A fullscreen window has the screen, whatever else it is asked to be.
-        if (s->fullscreen) screen_size(c->comp, &width, &height);
+        WlObject *to = obj_find(c, s->xdg_toplevel_id);
+        uint32_t tver = to ? to->version : 1;
+        // xdg_toplevel v5: advertise supported WM capabilities once before initial configure.
+        if (tver >= 5 && !s->xdg_configured) {
+            WlMsg cap;
+            msg_begin(&cap, s->xdg_toplevel_id, 3); // xdg_toplevel.wm_capabilities
+            static const uint32_t kCaps[] = {1, 2, 3, 4}; // window_menu, maximize, fullscreen, minimize
+            msg_array(&cap, kCaps, sizeof(kCaps));
+            client_send(c, &cap);
+        }
+        // xdg_toplevel v4+: advertise current host viewport bounds so dialogs/windows fit cleanly.
+        if (tver >= 4) {
+            int32_t bw = 0, bh = 0;
+            screen_size(c->comp, &bw, &bh);
+            WlMsg bnd;
+            msg_begin(&bnd, s->xdg_toplevel_id, 2); // xdg_toplevel.configure_bounds
+            msg_i32(&bnd, bw);
+            msg_i32(&bnd, bh);
+            client_send(c, &bnd);
+        }
+        // A fullscreen or initially-maximized window takes the screen size when no explicit size is given.
+        if (s->fullscreen || (maximized && width <= 0 && height <= 0))
+            screen_size(c->comp, &width, &height);
         WlMsg m;
         msg_begin(&m, s->xdg_toplevel_id, 0); // xdg_toplevel.configure
         msg_i32(&m, width);
@@ -755,8 +814,8 @@ static void send_registry_globals(WlClient *c, uint32_t reg_id) {
     static const struct { uint32_t name; const char *iface; uint32_t ver; } globals[] = {
         {GLOBAL_COMPOSITOR,    "wl_compositor",                 4},
         {GLOBAL_SHM,           "wl_shm",                        1},
-        {GLOBAL_XDG_WM_BASE,   "xdg_wm_base",                   3},
-        {GLOBAL_SEAT,          "wl_seat",                       5},
+        {GLOBAL_XDG_WM_BASE,   "xdg_wm_base",                   5},
+        {GLOBAL_SEAT,          "wl_seat",                       8},
         {GLOBAL_OUTPUT,        "wl_output",                     3},
         {GLOBAL_SUBCOMP,       "wl_subcompositor",              1},
         {GLOBAL_DATA_MGR,      "wl_data_device_manager",        3},
@@ -770,6 +829,10 @@ static void send_registry_globals(WlClient *c, uint32_t reg_id) {
         {GLOBAL_CURSOR_SHAPE,  "wp_cursor_shape_manager_v1",    1},
         {GLOBAL_POINTER_GESTURES, "zwp_pointer_gestures_v1",    1},
         {GLOBAL_LAYER_SHELL,   "zwlr_layer_shell_v1",           4},
+        {GLOBAL_PRIMARY_SELECTION, "zwp_primary_selection_device_manager_v1", 1},
+        {GLOBAL_XDG_ACTIVATION, "xdg_activation_v1",            1},
+        {GLOBAL_TOPLEVEL_ICON, "xdg_toplevel_icon_manager_v1",  1},
+        {GLOBAL_IDLE_INHIBIT,  "zwp_idle_inhibit_manager_v1",   1},
     };
     for (size_t i = 0; i < sizeof(globals) / sizeof(globals[0]); ++i) {
         WlMsg m;
@@ -1160,13 +1223,63 @@ static void clip_read_reset(WaylandCompositor *comp, WlClipRead *cr) {
     cr->cap = 0;
 }
 
+static void advertise_primary_selection(WaylandCompositor *comp, WlClient *c) {
+    if (!c || c->dead || c->primary_device_count == 0) return;
+    for (size_t i = 0; i < c->primary_device_count; ++i) {
+        uint32_t pdid = c->primary_device_ids[i];
+        if (!comp->primary_text || comp->primary_len == 0) {
+            WlMsg m;
+            msg_begin(&m, pdid, 1); // zwp_primary_selection_device_v1.selection(NULL)
+            msg_u32(&m, 0);
+            client_send(c, &m);
+            continue;
+        }
+        uint32_t offer_id = 0xff000000u + (c->next_server_id++);
+        obj_add(c, offer_id, OBJ_PRIMARY_SELECTION_OFFER, 1, NULL);
+        WlMsg m;
+        msg_begin(&m, pdid, 0); // zwp_primary_selection_device_v1.data_offer(new_id)
+        msg_u32(&m, offer_id);
+        client_send(c, &m);
+        static const char *const kMimes[] = {
+            "text/plain;charset=utf-8",
+            "UTF8_STRING",
+            "text/plain",
+        };
+        for (size_t mi = 0; mi < sizeof(kMimes) / sizeof(kMimes[0]); ++mi) {
+            msg_begin(&m, offer_id, 0); // zwp_primary_selection_offer_v1.offer(mime_type)
+            msg_str(&m, kMimes[mi]);
+            client_send(c, &m);
+        }
+        msg_begin(&m, pdid, 1); // zwp_primary_selection_device_v1.selection(offer)
+        msg_u32(&m, offer_id);
+        client_send(c, &m);
+    }
+    client_flush(c);
+}
+
+static void broadcast_primary_selection(WaylandCompositor *comp) {
+    for (size_t ci = 0; ci < WL_MAX_CLIENTS; ++ci) {
+        if (comp->clients[ci] && !comp->clients[ci]->dead)
+            advertise_primary_selection(comp, comp->clients[ci]);
+    }
+}
+
 static void advertise_host_clipboard(WaylandCompositor *comp, WlClient *c) {
-    if (!c || c->dead || c->data_device_count == 0 || !comp->hal.clipboard_get_text) return;
-    size_t len = 0;
-    char *txt = comp->hal.clipboard_get_text(comp->hal.ctx, &len);
-    int has_text = (txt && len > 0);
-    free(txt);
-    if (!has_text) return;
+    if (!c || c->dead || c->data_device_count == 0) return;
+    int has_text = 0, has_png = 0;
+    if (comp->hal.clipboard_get_text) {
+        size_t len = 0;
+        char *txt = comp->hal.clipboard_get_text(comp->hal.ctx, &len);
+        has_text = (txt && len > 0);
+        free(txt);
+    }
+    if (comp->hal.clipboard_get_mime) {
+        size_t plen = 0;
+        void *png = comp->hal.clipboard_get_mime(comp->hal.ctx, "image/png", &plen);
+        has_png = (png && plen > 0);
+        free(png);
+    }
+    if (!has_text && !has_png) return;
     for (size_t i = 0; i < c->data_device_count; ++i) {
         uint32_t ddid = c->data_device_ids[i];
         uint32_t offer_id = 0xff000000u + (c->next_server_id++);
@@ -1176,14 +1289,21 @@ static void advertise_host_clipboard(WaylandCompositor *comp, WlClient *c) {
         msg_u32(&m, offer_id);
         client_send(c, &m);
 
-        static const char *const kMimes[] = {
-            "text/plain;charset=utf-8",
-            "UTF8_STRING",
-            "text/plain",
-        };
-        for (size_t mi = 0; mi < sizeof(kMimes) / sizeof(kMimes[0]); ++mi) {
-            msg_begin(&m, offer_id, 0); // wl_data_offer.offer(mime_type)
-            msg_str(&m, kMimes[mi]);
+        if (has_text) {
+            static const char *const kMimes[] = {
+                "text/plain;charset=utf-8",
+                "UTF8_STRING",
+                "text/plain",
+            };
+            for (size_t mi = 0; mi < sizeof(kMimes) / sizeof(kMimes[0]); ++mi) {
+                msg_begin(&m, offer_id, 0); // wl_data_offer.offer(mime_type)
+                msg_str(&m, kMimes[mi]);
+                client_send(c, &m);
+            }
+        }
+        if (has_png) {
+            msg_begin(&m, offer_id, 0); // wl_data_offer.offer("image/png")
+            msg_str(&m, "image/png");
             client_send(c, &m);
         }
         msg_begin(&m, ddid, 5); // wl_data_device.selection(offer)
@@ -1310,6 +1430,21 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
                 obj_add(c, new_id, OBJ_POINTER_GESTURES, 1, NULL);
             } else if (name == GLOBAL_LAYER_SHELL && !strcmp(iface, "zwlr_layer_shell_v1")) {
                 obj_add(c, new_id, OBJ_LAYER_SHELL, ver > 4 ? 4 : ver, NULL);
+            } else if (name == GLOBAL_PRIMARY_SELECTION && ver == 1 &&
+                       !strcmp(iface, "zwp_primary_selection_device_manager_v1")) {
+                obj_add(c, new_id, OBJ_PRIMARY_SELECTION_MGR, 1, NULL);
+            } else if (name == GLOBAL_XDG_ACTIVATION && ver == 1 &&
+                       !strcmp(iface, "xdg_activation_v1")) {
+                obj_add(c, new_id, OBJ_XDG_ACTIVATION, 1, NULL);
+            } else if (name == GLOBAL_TOPLEVEL_ICON && ver == 1 &&
+                       !strcmp(iface, "xdg_toplevel_icon_manager_v1")) {
+                obj_add(c, new_id, OBJ_TOPLEVEL_ICON_MGR, 1, NULL);
+                WlMsg m;
+                msg_begin(&m, new_id, 1); msg_i32(&m, 32); client_send(c, &m); // icon_size(32)
+                msg_begin(&m, new_id, 0); client_send(c, &m);                  // done()
+            } else if (name == GLOBAL_IDLE_INHIBIT && ver == 1 &&
+                       !strcmp(iface, "zwp_idle_inhibit_manager_v1")) {
+                obj_add(c, new_id, OBJ_IDLE_INHIBIT_MGR, 1, NULL);
             }
             if (wl_debug_enabled())
                 fprintf(stderr, "[wl] bind %s v%u -> id=%u\n", iface, ver, new_id);
@@ -1923,6 +2058,7 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
         }
         break;
 
+
     case OBJ_LAYER_SURFACE: {
         WlObject *so = o->aux_id ? obj_find(c, o->aux_id) : NULL;
         WlSurface *surf = (so && so->kind == OBJ_SURFACE) ? so->data : NULL;
@@ -2168,17 +2304,24 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
             if (rd_u32(&r, &src_id) == 0 && rd_u32(&r, &serial) == 0 && src_id != 0) {
                 WlObject *so = obj_find(c, src_id);
                 WlDataSource *ds = (so && so->kind == OBJ_DATA_SOURCE) ? so->data : NULL;
-                if (ds && c->comp->hal.clipboard_set_text) {
+                if (ds && (c->comp->hal.clipboard_set_text || c->comp->hal.clipboard_set_mime)) {
                     const char *chosen = NULL;
-                    for (size_t i = 0; i < ds->mime_count; ++i) {
-                        if (!strcmp(ds->mimes[i], "text/plain;charset=utf-8")) { chosen = ds->mimes[i]; break; }
-                    }
-                    if (!chosen) {
+                    if (c->comp->hal.clipboard_set_text) {
                         for (size_t i = 0; i < ds->mime_count; ++i) {
-                            if (!strcmp(ds->mimes[i], "UTF8_STRING") || !strcmp(ds->mimes[i], "text/plain")) {
-                                chosen = ds->mimes[i];
-                                break;
+                            if (!strcmp(ds->mimes[i], "text/plain;charset=utf-8")) { chosen = ds->mimes[i]; break; }
+                        }
+                        if (!chosen) {
+                            for (size_t i = 0; i < ds->mime_count; ++i) {
+                                if (!strcmp(ds->mimes[i], "UTF8_STRING") || !strcmp(ds->mimes[i], "text/plain")) {
+                                    chosen = ds->mimes[i];
+                                    break;
+                                }
                             }
+                        }
+                    }
+                    if (!chosen && c->comp->hal.clipboard_set_mime) {
+                        for (size_t i = 0; i < ds->mime_count; ++i) {
+                            if (!strcmp(ds->mimes[i], "image/png")) { chosen = ds->mimes[i]; break; }
                         }
                     }
                     if (chosen) {
@@ -2187,6 +2330,7 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
                         if (io->pipe(io->ctx, pfd) == 0) {
                             clip_read_reset(c->comp, &c->comp->clip_read);
                             c->comp->clip_read.file = pfd[0];
+                            snprintf(c->comp->clip_read_mime, sizeof(c->comp->clip_read_mime), "%s", chosen);
                             WlMsg m;
                             msg_begin(&m, src_id, 1); // wl_data_source.send(mime_type, fd)
                             msg_str(&m, chosen);
@@ -2211,16 +2355,45 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
             obj_remove(c, obj_id, 1);
         }
         break;
+
     }
 
     case OBJ_DATA_OFFER:
-        if (opcode == 1) { // receive(string mime_type, fd)
+        if (opcode == 0) { // accept(uint serial, string mime_type)
+            uint32_t serial = 0;
+            char mime[128];
+            (void)rd_u32(&r, &serial);
+            (void)rd_str(&r, mime, sizeof(mime));
+        } else if (opcode == 1) { // receive(string mime_type, fd)
             char mime[128];
             int64_t fd = client_pop_fd(c);
             const WaylandIo *io = &c->comp->io;
             (void)rd_str(&r, mime, sizeof(mime));
             if (fd >= 0) {
-                if (c->comp->hal.clipboard_get_text) {
+                if (o->data == (void *)(uintptr_t)1) {
+                    const char *uri = c->comp->dnd_uri_list;
+                    size_t ulen = c->comp->dnd_uri_len;
+                    if (uri && ulen > 0) {
+                        size_t off = 0;
+                        while (off < ulen) {
+                            int64_t wr = io->write(io->ctx, fd, uri + off, ulen - off);
+                            if (wr > 0) off += (size_t)wr;
+                            else break;
+                        }
+                    }
+                } else if (!strcmp(mime, "image/png") && c->comp->hal.clipboard_get_mime) {
+                    size_t plen = 0;
+                    uint8_t *png = c->comp->hal.clipboard_get_mime(c->comp->hal.ctx, "image/png", &plen);
+                    if (png && plen > 0) {
+                        size_t off = 0;
+                        while (off < plen) {
+                            int64_t wr = io->write(io->ctx, fd, png + off, plen - off);
+                            if (wr > 0) off += (size_t)wr;
+                            else break;
+                        }
+                    }
+                    free(png);
+                } else if (c->comp->hal.clipboard_get_text) {
                     size_t len = 0;
                     char *txt = c->comp->hal.clipboard_get_text(c->comp->hal.ctx, &len);
                     if (txt && len > 0) {
@@ -2236,6 +2409,197 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
                 io->close(io->ctx, fd);
             }
         } else if (opcode == 2) { // destroy
+            obj_remove(c, obj_id, 1);
+        } else if (opcode == 3) { // finish
+            // Client completed reading DnD payload.
+        } else if (opcode == 4) { // set_actions(uint dnd_actions, uint preferred_action)
+            uint32_t actions = 0, preferred = 0;
+            if (rd_u32(&r, &actions) == 0 && rd_u32(&r, &preferred) == 0 && o->version >= 3) {
+                uint32_t chosen = (actions & 1u) ? 1u : (preferred ? preferred : 0u);
+                WlMsg act;
+                msg_begin(&act, obj_id, 2); // wl_data_offer.action
+                msg_u32(&act, chosen);
+                client_send(c, &act);
+            }
+        }
+        break;
+
+    case OBJ_PRIMARY_SELECTION_MGR:
+        if (opcode == 0) { // create_source(new_id)
+            uint32_t sid = 0;
+            if (rd_u32(&r, &sid) == 0) {
+                WlDataSource *ds = calloc(1, sizeof(*ds));
+                if (ds) {
+                    ds->obj_id = sid;
+                    if (!obj_add(c, sid, OBJ_PRIMARY_SELECTION_SOURCE, 1, ds)) free(ds);
+                }
+            }
+        } else if (opcode == 1) { // get_device(new_id, seat)
+            uint32_t did = 0, seat = 0;
+            if (rd_u32(&r, &did) == 0 && rd_u32(&r, &seat) == 0) {
+                obj_add(c, did, OBJ_PRIMARY_SELECTION_DEVICE, 1, NULL);
+                if (c->primary_device_count < 8) c->primary_device_ids[c->primary_device_count++] = did;
+                if (c->comp->primary_text && c->comp->primary_len > 0)
+                    advertise_primary_selection(c->comp, c);
+            }
+        } else if (opcode == 2) { // destroy
+            obj_remove(c, obj_id, 1);
+        }
+        break;
+
+    case OBJ_PRIMARY_SELECTION_DEVICE:
+        if (opcode == 0) { // set_selection(object source, uint serial)
+            uint32_t src_id = 0, serial = 0;
+            if (rd_u32(&r, &src_id) == 0 && rd_u32(&r, &serial) == 0) {
+                if (src_id == 0) {
+                    clip_read_reset(c->comp, &c->comp->primary_read);
+                    free(c->comp->primary_text);
+                    c->comp->primary_text = NULL;
+                    c->comp->primary_len = 0;
+                    broadcast_primary_selection(c->comp);
+                } else {
+                    WlObject *so = obj_find(c, src_id);
+                    WlDataSource *ds = (so && so->kind == OBJ_PRIMARY_SELECTION_SOURCE) ? so->data : NULL;
+                    if (ds) {
+                        const char *chosen = NULL;
+                        for (size_t i = 0; i < ds->mime_count; ++i) {
+                            if (!strcmp(ds->mimes[i], "text/plain;charset=utf-8")) { chosen = ds->mimes[i]; break; }
+                        }
+                        if (!chosen) {
+                            for (size_t i = 0; i < ds->mime_count; ++i) {
+                                if (!strcmp(ds->mimes[i], "UTF8_STRING") || !strcmp(ds->mimes[i], "text/plain")) {
+                                    chosen = ds->mimes[i];
+                                    break;
+                                }
+                            }
+                        }
+                        if (chosen) {
+                            int64_t pfd[2];
+                            const WaylandIo *io = &c->comp->io;
+                            if (io->pipe(io->ctx, pfd) == 0) {
+                                clip_read_reset(c->comp, &c->comp->primary_read);
+                                c->comp->primary_read.file = pfd[0];
+                                WlMsg m;
+                                msg_begin(&m, src_id, 0); // zwp_primary_selection_source_v1.send(mime_type, fd)
+                                msg_str(&m, chosen);
+                                client_send_with_fd(c, &m, pfd[1]);
+                                io->close(io->ctx, pfd[1]);
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (opcode == 1) { // destroy
+            obj_remove(c, obj_id, 1);
+        }
+        break;
+
+
+    case OBJ_PRIMARY_SELECTION_SOURCE: {
+        WlDataSource *ds = o->data;
+        if (opcode == 0) { // offer(string mime_type)
+            char mime[64];
+            if (rd_str(&r, mime, sizeof(mime)) == 0 && ds && ds->mime_count < 16)
+                snprintf(ds->mimes[ds->mime_count++], sizeof(ds->mimes[0]), "%s", mime);
+        } else if (opcode == 1) { // destroy
+            obj_remove(c, obj_id, 1);
+        }
+        break;
+
+    }
+
+    case OBJ_PRIMARY_SELECTION_OFFER:
+        if (opcode == 0) { // receive(string mime_type, fd)
+            char mime[128];
+            int64_t fd = client_pop_fd(c);
+            const WaylandIo *io = &c->comp->io;
+            (void)rd_str(&r, mime, sizeof(mime));
+            if (fd >= 0) {
+                const char *txt = c->comp->primary_text;
+                size_t tlen = c->comp->primary_len;
+                if (txt && tlen > 0) {
+                    size_t off = 0;
+                    while (off < tlen) {
+                        int64_t wr = io->write(io->ctx, fd, txt + off, tlen - off);
+                        if (wr > 0) off += (size_t)wr;
+                        else break;
+                    }
+                }
+                io->close(io->ctx, fd);
+            }
+        } else if (opcode == 1) { // destroy
+            obj_remove(c, obj_id, 1);
+        }
+        break;
+
+    case OBJ_XDG_ACTIVATION:
+        if (opcode == 0) { // destroy
+            obj_remove(c, obj_id, 1);
+        } else if (opcode == 1) { // get_activation_token(new_id)
+            uint32_t tid = 0;
+            if (rd_u32(&r, &tid) == 0)
+                obj_add(c, tid, OBJ_XDG_ACTIVATION_TOKEN, 1, NULL);
+        } else if (opcode == 2) { // activate(string token, object surface)
+            char token[128];
+            uint32_t sid = 0;
+            if (rd_str(&r, token, sizeof(token)) == 0 && rd_u32(&r, &sid) == 0) {
+                WlObject *so = obj_find(c, sid);
+                WlSurface *s = (so && so->kind == OBJ_SURFACE) ? so->data : NULL;
+                if (s && s->xdg_toplevel_id && !s->activated) {
+                    s->activated = 1;
+                    int sized = s->maximized || s->resizing;
+                    if (!s->minimized) configure_toplevel(c, s, sized ? s->width : 0, sized ? s->height : 0);
+                }
+            }
+        }
+        break;
+
+    case OBJ_XDG_ACTIVATION_TOKEN:
+        if (opcode == 3) { // commit()
+            char tok[48];
+            snprintf(tok, sizeof(tok), "vmia-act-%u", ++c->comp->next_serial);
+            WlMsg dm;
+            msg_begin(&dm, obj_id, 0); // xdg_activation_token_v1.done(token)
+            msg_str(&dm, tok);
+            client_send(c, &dm);
+        } else if (opcode == 4) { // destroy
+            obj_remove(c, obj_id, 1);
+        }
+        break;
+
+    case OBJ_TOPLEVEL_ICON_MGR:
+        if (opcode == 0) { // destroy
+            obj_remove(c, obj_id, 1);
+        } else if (opcode == 1) { // create_icon(new_id)
+            uint32_t iid = 0;
+            if (rd_u32(&r, &iid) == 0)
+                obj_add(c, iid, OBJ_TOPLEVEL_ICON, 1, NULL);
+        }
+        break;
+
+    case OBJ_TOPLEVEL_ICON:
+        if (opcode == 0) { // destroy
+            obj_remove(c, obj_id, 1);
+        }
+        break;
+
+    case OBJ_IDLE_INHIBIT_MGR:
+        if (opcode == 0) { // destroy
+            obj_remove(c, obj_id, 1);
+        } else if (opcode == 1) { // create_inhibitor(new_id, surface)
+            uint32_t iid = 0, sid = 0;
+            if (rd_u32(&r, &iid) == 0 && rd_u32(&r, &sid) == 0) {
+                if (obj_add(c, iid, OBJ_IDLE_INHIBITOR, 1, NULL)) {
+                    c->comp->idle_inhibitors++;
+                    if (c->comp->idle_inhibitors == 1 && c->comp->hal.set_idle_inhibit)
+                        c->comp->hal.set_idle_inhibit(c->comp->hal.ctx, 1);
+                }
+            }
+        }
+        break;
+
+    case OBJ_IDLE_INHIBITOR:
+        if (opcode == 0) { // destroy
             obj_remove(c, obj_id, 1);
         }
         break;
@@ -2336,6 +2700,44 @@ static void dispatch_host_event(WaylandCompositor *comp, const HostEvent *ev) {
         for (size_t ci = 0; ci < WL_MAX_CLIENTS; ++ci) {
             if (comp->clients[ci] && !comp->clients[ci]->dead)
                 advertise_host_clipboard(comp, comp->clients[ci]);
+        }
+        return;
+    }
+    if (ev->kind == EV_SCALE_CHANGED) {
+        int32_t scale = ev->u1 >= 1u ? (int32_t)ev->u1 : 1;
+        int32_t sw = ev->w, sh = ev->h;
+        if (sw <= 0 || sh <= 0) screen_size(comp, &sw, &sh);
+        for (size_t ci = 0; ci < WL_MAX_CLIENTS; ++ci) {
+            WlClient *cl = comp->clients[ci];
+            if (!cl || cl->dead) continue;
+            for (size_t oi = 0; oi < cl->output_count; ++oi) {
+                uint32_t oid = cl->output_ids[oi];
+                WlObject *oo = obj_find(cl, oid);
+                uint32_t over = oo ? oo->version : 1;
+                WlMsg m;
+                msg_begin(&m, oid, 1); // wl_output.mode
+                msg_u32(&m, 3u); // CURRENT | PREFERRED
+                msg_i32(&m, sw * scale);
+                msg_i32(&m, sh * scale);
+                msg_i32(&m, 60000);
+                client_send(cl, &m);
+                if (over >= 2) {
+                    msg_begin(&m, oid, 3); // wl_output.scale
+                    msg_i32(&m, scale);
+                    client_send(cl, &m);
+                    msg_begin(&m, oid, 2); // wl_output.done
+                    client_send(cl, &m);
+                }
+            }
+            for (size_t i = 0; i < cl->object_count; ++i) {
+                if (cl->objects[i].kind == OBJ_FRACTIONAL_SCALE) {
+                    WlMsg fs;
+                    msg_begin(&fs, cl->objects[i].id, 0); // wp_fractional_scale_v1.preferred_scale
+                    msg_u32(&fs, (uint32_t)(scale * 120));
+                    client_send(cl, &fs);
+                }
+            }
+            client_flush(cl);
         }
         return;
     }
@@ -2461,6 +2863,17 @@ static void dispatch_host_event(WaylandCompositor *comp, const HostEvent *ev) {
     case EV_POINTER_AXIS:
         for (size_t i = 0; i < c->pointer_count; ++i) {
             uint32_t pid = c->pointer_ids[i];
+            WlObject *po = obj_find(c, pid);
+            if (po && po->version >= 8) {
+                int32_t v120 = (int32_t)llround(ev->x * 8.0);
+                if (v120 != 0) {
+                    WlMsg m120;
+                    msg_begin(&m120, pid, 10); // wl_pointer.axis_value120
+                    msg_u32(&m120, ev->u1);
+                    msg_i32(&m120, v120);
+                    client_send(c, &m120);
+                }
+            }
             WlMsg m;
             msg_begin(&m, pid, 4); // axis
             msg_u32(&m, ev->time_ms);
@@ -2499,6 +2912,17 @@ static void dispatch_host_event(WaylandCompositor *comp, const HostEvent *ev) {
             msg_u32(&ms, src);
             client_send(c, &ms);
             if (ev->y != 0.0) {
+                WlObject *po = obj_find(c, pid);
+                if (po && po->version >= 8 && !ev->u3) {
+                    int32_t v120 = (int32_t)llround(ev->y * 8.0);
+                    if (v120 != 0) {
+                        WlMsg m120;
+                        msg_begin(&m120, pid, 10); // wl_pointer.axis_value120
+                        msg_u32(&m120, DISPLAY_AXIS_VERTICAL);
+                        msg_i32(&m120, v120);
+                        client_send(c, &m120);
+                    }
+                }
                 WlMsg m;
                 msg_begin(&m, pid, 4); // vertical axis
                 msg_u32(&m, ev->time_ms);
@@ -2507,6 +2931,17 @@ static void dispatch_host_event(WaylandCompositor *comp, const HostEvent *ev) {
                 client_send(c, &m);
             }
             if (ev->x != 0.0) {
+                WlObject *po = obj_find(c, pid);
+                if (po && po->version >= 8 && !ev->u3) {
+                    int32_t v120 = (int32_t)llround(ev->x * 8.0);
+                    if (v120 != 0) {
+                        WlMsg m120;
+                        msg_begin(&m120, pid, 10); // wl_pointer.axis_value120
+                        msg_u32(&m120, DISPLAY_AXIS_HORIZONTAL);
+                        msg_i32(&m120, v120);
+                        client_send(c, &m120);
+                    }
+                }
                 WlMsg m;
                 msg_begin(&m, pid, 4); // horizontal axis
                 msg_u32(&m, ev->time_ms);
@@ -2621,7 +3056,11 @@ static void dispatch_host_event(WaylandCompositor *comp, const HostEvent *ev) {
             int sized = s->maximized || s->resizing;
             if (!s->minimized) configure_toplevel(c, s, sized ? s->width : 0, sized ? s->height : 0);
         }
-        if (ev->u1) advertise_host_clipboard(comp, c);
+        if (ev->u1) {
+            advertise_host_clipboard(comp, c);
+            if (comp->primary_text && comp->primary_len > 0)
+                advertise_primary_selection(comp, c);
+        }
         break;
 
     case EV_IME_PREEDIT:
@@ -2737,7 +3176,71 @@ static void dispatch_host_event(WaylandCompositor *comp, const HostEvent *ev) {
         break;
 
     case EV_CLIPBOARD_CHANGED:
+    case EV_SCALE_CHANGED:
         break;
+
+    case EV_DROP_FILES: {
+        if (!ev->text[0] || c->data_device_count == 0) break;
+        size_t ulen = strlen(ev->text);
+        char *copy = malloc(ulen + 1);
+        if (!copy) break;
+        memcpy(copy, ev->text, ulen + 1);
+        free(comp->dnd_uri_list);
+        comp->dnd_uri_list = copy;
+        comp->dnd_uri_len = ulen;
+        uint32_t serial = ++comp->next_serial;
+        uint32_t tms = ev->time_ms ? ev->time_ms : now_ms();
+        for (size_t i = 0; i < c->data_device_count; ++i) {
+            uint32_t ddid = c->data_device_ids[i];
+            WlObject *ddo = obj_find(c, ddid);
+            uint32_t ddver = ddo ? ddo->version : 1;
+            uint32_t offer_id = 0xff000000u + (c->next_server_id++);
+            obj_add(c, offer_id, OBJ_DATA_OFFER, ddver, (void *)(uintptr_t)1);
+
+            WlMsg m;
+            msg_begin(&m, ddid, 0); // wl_data_device.data_offer(new_id)
+            msg_u32(&m, offer_id);
+            client_send(c, &m);
+
+            msg_begin(&m, offer_id, 0); // wl_data_offer.offer("text/uri-list")
+            msg_str(&m, "text/uri-list");
+            client_send(c, &m);
+
+            msg_begin(&m, offer_id, 0); // wl_data_offer.offer("text/plain;charset=utf-8")
+            msg_str(&m, "text/plain;charset=utf-8");
+            client_send(c, &m);
+
+            if (ddver >= 3) {
+                msg_begin(&m, offer_id, 1); // wl_data_offer.source_actions(copy = 1)
+                msg_u32(&m, 1u);
+                client_send(c, &m);
+                msg_begin(&m, offer_id, 2); // wl_data_offer.action(copy = 1)
+                msg_u32(&m, 1u);
+                client_send(c, &m);
+            }
+
+            msg_begin(&m, ddid, 1); // wl_data_device.enter(serial, surface, x, y, offer)
+            msg_u32(&m, serial);
+            msg_u32(&m, s->obj_id);
+            msg_i32(&m, wl_fixed(ev->x));
+            msg_i32(&m, wl_fixed(ev->y));
+            msg_u32(&m, offer_id);
+            client_send(c, &m);
+
+            msg_begin(&m, ddid, 3); // wl_data_device.motion(time, x, y)
+            msg_u32(&m, tms);
+            msg_i32(&m, wl_fixed(ev->x));
+            msg_i32(&m, wl_fixed(ev->y));
+            client_send(c, &m);
+
+            msg_begin(&m, ddid, 4); // wl_data_device.drop()
+            client_send(c, &m);
+
+            msg_begin(&m, ddid, 2); // wl_data_device.leave()
+            client_send(c, &m);
+        }
+        break;
+    }
     }
     client_flush(c);
 }
@@ -2869,6 +3372,19 @@ static void cb_clipboard_changed(void *ctx) {
     push_event(ctx, &ev);
 }
 
+static void cb_drop_files(void *ctx, uint32_t win_id, double x, double y, const char *uri_list) {
+    if (!uri_list || !*uri_list) return;
+    HostEvent ev = {.kind = EV_DROP_FILES, .win_id = win_id, .x = x, .y = y, .time_ms = now_ms()};
+    snprintf(ev.text, sizeof(ev.text), "%s", uri_list);
+    push_event(ctx, &ev);
+}
+
+static void cb_scale_changed(void *ctx, int32_t scale, int32_t width, int32_t height) {
+    if (scale < 1) scale = 1;
+    HostEvent ev = {.kind = EV_SCALE_CHANGED, .u1 = (uint32_t)scale, .w = width, .h = height};
+    push_event(ctx, &ev);
+}
+
 // ============================================================================
 // Public Compositor API
 // ============================================================================
@@ -2881,6 +3397,7 @@ WaylandCompositor *wayland_compositor_new(const HostDisplayHal *hal, const Wayla
     comp->io = *io;
     comp->hal = *hal;
     comp->clip_read.file = -1;
+    comp->primary_read.file = -1;
     comp->legacy_wine_popups = options && options->legacy_wine_popups;
     wl_debug = options && options->debug;
     comp->keymap_fd = create_keymap_fd(&comp->io, &comp->keymap_size);
@@ -2905,6 +3422,8 @@ void wayland_compositor_callbacks(WaylandCompositor *comp, HostDisplayCallbacks 
         .on_configure         = cb_configure,
         .on_close             = cb_close,
         .on_clipboard_changed = cb_clipboard_changed,
+        .on_drop_files        = cb_drop_files,
+        .on_scale_changed     = cb_scale_changed,
     };
 }
 
@@ -2954,15 +3473,24 @@ static int flush_due_frame_callbacks(WaylandCompositor *comp) {
     return min_wait;
 }
 
+static void finish_clip_read(WaylandCompositor *comp, WlClipRead *cr) {
+    if (cr->len > 0) {
+        if (!strcmp(comp->clip_read_mime, "image/png") && comp->hal.clipboard_set_mime)
+            comp->hal.clipboard_set_mime(comp->hal.ctx, "image/png", cr->buf, cr->len);
+        else if (comp->hal.clipboard_set_text)
+            comp->hal.clipboard_set_text(comp->hal.ctx, cr->buf, cr->len);
+    }
+    comp->clip_read_mime[0] = 0;
+    clip_read_reset(comp, cr);
+}
+
 static void handle_clip_read(WaylandCompositor *comp) {
     WlClipRead *cr = &comp->clip_read;
     if (cr->file < 0) return;
     for (;;) {
         if (cr->len + 4096 > cr->cap) {
-            if (cr->cap >= 4u * 1024u * 1024u) {
-                if (comp->hal.clipboard_set_text && cr->len > 0)
-                    comp->hal.clipboard_set_text(comp->hal.ctx, cr->buf, cr->len);
-                clip_read_reset(comp, cr);
+            if (cr->cap >= 16u * 1024u * 1024u) {
+                finish_clip_read(comp, cr);
                 return;
             }
             size_t ncap = cr->cap ? cr->cap * 2 : 8192;
@@ -2975,9 +3503,45 @@ static void handle_clip_read(WaylandCompositor *comp) {
         if (n > 0) {
             cr->len += (size_t)n;
         } else if (n == 0) {
-            if (comp->hal.clipboard_set_text && cr->len > 0)
-                comp->hal.clipboard_set_text(comp->hal.ctx, cr->buf, cr->len);
+            finish_clip_read(comp, cr);
+            return;
+        } else {
+            if (n != WAYLAND_IO_AGAIN) clip_read_reset(comp, cr);
+            return;
+        }
+    }
+}
+
+static void handle_primary_read(WaylandCompositor *comp) {
+    WlClipRead *cr = &comp->primary_read;
+    if (cr->file < 0) return;
+    for (;;) {
+        if (cr->len + 4096 > cr->cap) {
+            if (cr->cap >= 4u * 1024u * 1024u) {
+                free(comp->primary_text);
+                comp->primary_text = cr->buf;
+                comp->primary_len = cr->len;
+                cr->buf = NULL;
+                clip_read_reset(comp, cr);
+                broadcast_primary_selection(comp);
+                return;
+            }
+            size_t ncap = cr->cap ? cr->cap * 2 : 8192;
+            char *nb = realloc(cr->buf, ncap);
+            if (!nb) { clip_read_reset(comp, cr); return; }
+            cr->buf = nb;
+            cr->cap = ncap;
+        }
+        int64_t n = comp->io.read(comp->io.ctx, cr->file, cr->buf + cr->len, cr->cap - cr->len);
+        if (n > 0) {
+            cr->len += (size_t)n;
+        } else if (n == 0) {
+            free(comp->primary_text);
+            comp->primary_text = cr->buf;
+            comp->primary_len = cr->len;
+            cr->buf = NULL;
             clip_read_reset(comp, cr);
+            broadcast_primary_selection(comp);
             return;
         } else {
             if (n != WAYLAND_IO_AGAIN) clip_read_reset(comp, cr);
@@ -3002,6 +3566,7 @@ int wayland_compositor_dispatch(WaylandCompositor *comp) {
         dispatch_host_event(comp, &ev);
     }
     handle_clip_read(comp);
+    handle_primary_read(comp);
     for (size_t ci = 0; ci < WL_MAX_CLIENTS; ++ci) {
         WlClient *c = comp->clients[ci];
         if (!c) continue;
@@ -3020,6 +3585,8 @@ size_t wayland_compositor_watched(const WaylandCompositor *comp, WaylandWatch *o
     size_t count = 0;
     if (comp->clip_read.file >= 0 && count < capacity)
         out[count++] = (WaylandWatch){.file = comp->clip_read.file};
+    if (comp->primary_read.file >= 0 && count < capacity)
+        out[count++] = (WaylandWatch){.file = comp->primary_read.file};
     for (size_t i = 0; i < WL_MAX_CLIENTS && count < capacity; ++i) {
         const WlClient *c = comp->clients[i];
         if (c) out[count++] = (WaylandWatch){.file = c->conn, .writing = c->out_len > 0};
@@ -3030,6 +3597,11 @@ size_t wayland_compositor_watched(const WaylandCompositor *comp, WaylandWatch *o
 void wayland_compositor_free(WaylandCompositor *comp) {
     if (!comp) return;
     clip_read_reset(comp, &comp->clip_read);
+    clip_read_reset(comp, &comp->primary_read);
+    free(comp->primary_text);
+    comp->primary_text = NULL;
+    free(comp->dnd_uri_list);
+    comp->dnd_uri_list = NULL;
     for (size_t i = 0; i < WL_MAX_CLIENTS; ++i) {
         if (comp->clients[i]) {
             client_destroy(comp->clients[i]);
@@ -3098,15 +3670,15 @@ static const WlObjIfaceSpec kWlObjIfaces[] = {
     {OBJ_SHM,                  "wl_shm",                          1},
     {OBJ_SHM_POOL,             "wl_shm_pool",                     1},
     {OBJ_BUFFER,               "wl_buffer",                       1},
-    {OBJ_XDG_WM_BASE,          "xdg_wm_base",                     3},
-    {OBJ_XDG_POSITIONER,       "xdg_positioner",                  3},
-    {OBJ_XDG_SURFACE,          "xdg_surface",                     3},
-    {OBJ_XDG_TOPLEVEL,         "xdg_toplevel",                    3},
-    {OBJ_XDG_POPUP,            "xdg_popup",                       3},
-    {OBJ_SEAT,                 "wl_seat",                         5},
-    {OBJ_POINTER,              "wl_pointer",                      5},
-    {OBJ_KEYBOARD,             "wl_keyboard",                     5},
-    {OBJ_TOUCH,                "wl_touch",                        5},
+    {OBJ_XDG_WM_BASE,          "xdg_wm_base",                     5},
+    {OBJ_XDG_POSITIONER,       "xdg_positioner",                  5},
+    {OBJ_XDG_SURFACE,          "xdg_surface",                     5},
+    {OBJ_XDG_TOPLEVEL,         "xdg_toplevel",                    5},
+    {OBJ_XDG_POPUP,            "xdg_popup",                       5},
+    {OBJ_SEAT,                 "wl_seat",                         8},
+    {OBJ_POINTER,              "wl_pointer",                      8},
+    {OBJ_KEYBOARD,             "wl_keyboard",                     8},
+    {OBJ_TOUCH,                "wl_touch",                        8},
     {OBJ_OUTPUT,               "wl_output",                       3},
     {OBJ_SUBCOMPOSITOR,        "wl_subcompositor",                1},
     {OBJ_SUBSURFACE,           "wl_subsurface",                   1},
@@ -3135,6 +3707,16 @@ static const WlObjIfaceSpec kWlObjIfaces[] = {
     {OBJ_SWIPE_GESTURE,        "zwp_pointer_gesture_swipe_v1",    1},
     {OBJ_LAYER_SHELL,          "zwlr_layer_shell_v1",             4},
     {OBJ_LAYER_SURFACE,        "zwlr_layer_surface_v1",           4},
+    {OBJ_PRIMARY_SELECTION_MGR,    "zwp_primary_selection_device_manager_v1", 1},
+    {OBJ_PRIMARY_SELECTION_DEVICE, "zwp_primary_selection_device_v1",         1},
+    {OBJ_PRIMARY_SELECTION_SOURCE, "zwp_primary_selection_source_v1",         1},
+    {OBJ_PRIMARY_SELECTION_OFFER,  "zwp_primary_selection_offer_v1",          1},
+    {OBJ_XDG_ACTIVATION,           "xdg_activation_v1",                       1},
+    {OBJ_XDG_ACTIVATION_TOKEN,     "xdg_activation_token_v1",                 1},
+    {OBJ_TOPLEVEL_ICON_MGR,        "xdg_toplevel_icon_manager_v1",            1},
+    {OBJ_TOPLEVEL_ICON,            "xdg_toplevel_icon_v1",                    1},
+    {OBJ_IDLE_INHIBIT_MGR,         "zwp_idle_inhibit_manager_v1",             1},
+    {OBJ_IDLE_INHIBITOR,           "zwp_idle_inhibitor_v1",                   1},
 };
 
 static const WlObjIfaceSpec *wl_iface_by_kind(WlObjKind kind) {

@@ -100,6 +100,18 @@ export class Desktop {
       } else {
         window.x = owner.x + x, window.y = owner.y + y;
       }
+    } else if ((width >= this.#width - 8 && height >= this.#height - 8) ||
+               (width >= 600 && height >= 400 && (width >= this.#width * 0.75 || height >= this.#height * 0.75))) {
+      window.x = 0;
+      window.y = 0;
+      window.state = 'maximize';
+      if (width !== this.#width || height !== this.#height) {
+        this.#vmia.configure(id, this.#width, this.#height, true, false);
+      }
+    } else if (this.#windows.size > 0) {
+      // Center secondary toplevel dialogs/splash windows in the viewport so their titlebar is never clipped.
+      window.x = Math.max(0, Math.round((this.#width - width) / 2));
+      window.y = Math.max(0, Math.round((this.#height - height) / 2));
     } else {
       const step = 32 * (this.#next++ % 8);
       window.x = Math.max(0, Math.min(this.#width - width, 48 + step));
@@ -175,6 +187,52 @@ export class Desktop {
 
   clipboard() {}
 
+  #wvOriginX = null;
+  #wvOriginY = null;
+  #wvObscured = false;
+
+  #syncWebviewOrigin() {
+    let topIdx = -1;
+    let top = null;
+    for (let i = this.#order.length - 1; i >= 0; --i) {
+      const w = this.#windows.get(this.#order[i]);
+      if (w && w.shown && !w.parent) { top = w; topIdx = i; break; }
+    }
+    if (!top) return;
+    const ox = Math.round(top.x || 0), oy = Math.round(top.y || 0);
+    if (ox !== this.#wvOriginX || oy !== this.#wvOriginY) {
+      this.#wvOriginX = ox;
+      this.#wvOriginY = oy;
+      postMessage({type: 'webview_cmd', json: JSON.stringify({op: 'origin', x: ox, y: oy})});
+    }
+    // Hide native <iframe> overlays whenever a dialog, popup, or dropdown menu is stacked above
+    // the main toplevel window so modal dialogs are never hidden behind z-index:2 iframes.
+    let obscured = false;
+    for (let i = topIdx + 1; i < this.#order.length; ++i) {
+      const w = this.#windows.get(this.#order[i]);
+      if (w && w.shown && !w.isGpuSubsurface) { obscured = true; break; }
+    }
+    // Also hide if a second separate toplevel dialog is shown above the primary window.
+    if (!obscured && this.#windows.size > 1) {
+      for (let i = 0; i < topIdx; ++i) {
+        const w = this.#windows.get(this.#order[i]);
+        if (w && w.shown && !w.parent && w.width >= 600 && w.height >= 400) {
+          // `top` itself is a smaller dialog/popup above the main app window.
+          if (top.width < w.width || top.height < w.height) { obscured = true; break; }
+        }
+      }
+    }
+    if (obscured !== this.#wvObscured) {
+      this.#wvObscured = obscured;
+      postMessage({type: 'webview_cmd', json: JSON.stringify({op: 'obscured', obscured: obscured ? 1 : 0})});
+    }
+  }
+
+  webviewCmd(json) {
+    this.#syncWebviewOrigin();
+    postMessage({type: 'webview_cmd', json});
+  }
+
   imeCursor(id, rect) {
     const window = this.#windows.get(id);
     if (!window || !rect) return null;
@@ -214,6 +272,11 @@ export class Desktop {
     if (texture && this.#screen?.presentGpuTexture) {
       window.frame = null; // the texture is the frame
       this.#screen.presentGpuTexture(id, texture, width, height, alpha);
+    } else if (this.#screen?.presentGpuCanvas && this.#gl?.blitExportedToCanvas) {
+      const srcCanvas = this.#gl.blitExportedToCanvas(resource, width, height);
+      if (!srcCanvas) return;
+      window.frame = null;
+      this.#screen.presentGpuCanvas(id, srcCanvas, width, height, alpha);
     } else if (this.#gl?.readExportedPixels) {
       const pixels = this.#gl.readExportedPixels(resource, width, height);
       if (!pixels) return;
@@ -235,7 +298,17 @@ export class Desktop {
     case 'screen': {
       this.#width = message.width, this.#height = message.height, this.#ratio = message.ratio || 1;
       for (const window of this.#windows.values()) {
-        if (window.state === 'maximize') this.#vmia.configure(window.id, this.#width, this.#height, true, false);
+        if (window.parent) continue;
+        if (window.state === 'maximize' ||
+            (window.shown && window.width >= 600 && window.height >= 400)) {
+          window.x = 0;
+          window.y = 0;
+          window.state = 'maximize';
+          this.#vmia.configure(window.id, this.#width, this.#height, true, false);
+        } else {
+          window.x = Math.max(0, Math.min(window.x, Math.max(0, this.#width - window.width)));
+          window.y = Math.max(0, Math.min(window.y, Math.max(0, this.#height - window.height)));
+        }
       }
       this.#redraw();
       break;
@@ -289,6 +362,19 @@ export class Desktop {
         if (text) this.#vmia.imeCommit(this.#focus, text);
       }
       break;
+    case 'drop_files': {
+      const x = Number(message.x) || 0;
+      const y = Number(message.y) || 0;
+      const target = this.#under(x, y) || this.#focus || this.#hover;
+      const uriList = String(message.uriList || '');
+      if (target && uriList && typeof this.#vmia.dropFiles === 'function') {
+        const win = this.#windows.get(target);
+        const wx = win ? Math.max(0, x - win.x) : x;
+        const wy = win ? Math.max(0, y - win.y) : y;
+        this.#vmia.dropFiles(target, wx, wy, uriList);
+      }
+      break;
+    }
     }
   }
 
@@ -392,6 +478,7 @@ export class Desktop {
 
   // Draws soon, once however many frames came, at most every 16 ms.
   #redraw() {
+    this.#syncWebviewOrigin();
     if (this.#due) return;
     this.#due = true;
     const draw = () => {

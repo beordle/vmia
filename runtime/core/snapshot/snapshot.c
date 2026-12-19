@@ -1207,7 +1207,7 @@ static void memory_plan_destroy(MemoryPlan *plan) {
 static int memory_plan_build(MemoryPlan *plan, KernelSnapshotSave *save) {
     memset(plan, 0, sizeof(*plan));
     plan->tier_save = *save;
-    if (save->compress_blocks && !save->heat) {
+    if (save->compress_blocks && !save->heat && !save->stream_direct) {
         snapshot_heat_static_init(&plan->default_heat, save, &plan->default_policy);
         plan->tier_save.heat = &plan->default_policy;
     }
@@ -1260,6 +1260,22 @@ static int memory_plan_build(MemoryPlan *plan, KernelSnapshotSave *save) {
             (obj_key.kind == KERNEL_OBJECT_DARWIN_MEMORY || obj_key.kind == KERNEL_OBJECT_DARWIN_SURFACE) &&
             save->process && save->process->instance && save->process->instance->fetch_handle) {
             PlannedRegion item = {.region = region, .kind = REGION_DARWIN_BACKING};
+            int err = memory_plan_push(plan, &item);
+            if (err) return FAIL(save, err, "out of memory planning snapshot regions");
+            continue;
+        }
+        if (!stack && !tmpfs && (region.permissions & GUEST_SHARED) &&
+            kernel_object_valid(region.object) && memory->objects &&
+            !kernel_object_key(memory->objects, region.object, &obj_key) &&
+            obj_key.kind == KERNEL_OBJECT_TMPFS_NODE && (obj_key.key[0] >> 48) == 0xfffeU) {
+            // Virtio-GPU GEM/dma-buf backing (core/gpu/virtgpu.c BACKING_IDENTITY): the DRM fd
+            // itself is retired on restore (KERNEL_SNAPSHOT_FILE_GPU -> -ENODEV / EGL_CONTEXT_LOST);
+            // preserve the mapped VA as private anonymous memory so guest pointers remain valid
+            // until the graphics stack recreates its context.
+            GuestRegion retired = region;
+            retired.permissions = (region.permissions & ~GUEST_SHARED) | GUEST_ANONYMOUS;
+            retired.object = (KernelObjectId){0, 0};
+            PlannedRegion item = {.region = retired, .kind = REGION_MEMORY, .stack = 0, .has_pages = 1};
             int err = memory_plan_push(plan, &item);
             if (err) return FAIL(save, err, "out of memory planning snapshot regions");
             continue;

@@ -69,6 +69,11 @@ typedef struct HostGlesApi {
     void (*uniform3f)(void *ctx, int32_t loc, float v0, float v1, float v2);
     void (*uniform4f)(void *ctx, int32_t loc, float v0, float v1, float v2, float v3);
     void (*uniform_matrix4fv)(void *ctx, int32_t loc, int32_t count, uint8_t transpose, const float *val);
+    void (*uniform_matrix3fv)(void *ctx, int32_t loc, int32_t count, uint8_t transpose, const float *val);
+    void (*depth_mask)(void *ctx, uint8_t flag);
+    void (*color_mask)(void *ctx, uint8_t r, uint8_t g, uint8_t b, uint8_t a);
+    void (*vertex_attrib_divisor)(void *ctx, uint32_t index, uint32_t divisor);
+    void (*draw_elements_instanced)(void *ctx, uint32_t mode, int32_t count, uint32_t type, uint64_t offset, int32_t primcount);
 
     void (*gen_buffers)(void *ctx, int32_t n, uint32_t *ids);
     void (*delete_buffers)(void *ctx, int32_t n, const uint32_t *ids);
@@ -99,6 +104,9 @@ typedef struct HostGlesApi {
     int (*async_pending)(void *ctx);
     // Optional: associates a host renderbuffer with a virtio-gpu resource id for zero-copy Wayland dmabuf presentation.
     void (*export_renderbuffer)(void *ctx, uint32_t host_rb_id, uint32_t gpu_res_id);
+    void (*blit_framebuffer)(void *ctx, int32_t sx0, int32_t sy0, int32_t sx1, int32_t sy1,
+                             int32_t dx0, int32_t dy0, int32_t dx1, int32_t dy1,
+                             uint32_t mask, uint32_t filter);
 } HostGlesApi;
 
 typedef struct HostGles HostGles;

@@ -1496,6 +1496,25 @@ static void text_add(Text *text, const char *format, ...) {
     text->text[text->length] = 0;
 }
 
+int kernel_sysv_shm_open_resource(Instance *instance, int32_t id, int writable,
+                                  GuestFdResource *out_file, size_t *out_size) {
+    if (!instance || id < 0 || !out_file) return -LINUX_EINVAL;
+    Space space;
+    if (space_of(instance, &space)) return -LINUX_ENOSYS;
+    lock(&space);
+    reap_segments(&space);
+    KernelSysvSegment *segment = segment_of(&space, id);
+    uint32_t mount = segment ? segment->mount : 0;
+    uint64_t node = segment ? segment->node : 0;
+    uint64_t size = segment ? segment->ds.shm_segsz : 0;
+    unlock(&space);
+    if (!segment) return -LINUX_EINVAL;
+    int err = kernel_tmpfs_segment_open(instance, mount, node, writable, out_file);
+    if (err) return err == -LINUX_ENOENT ? -LINUX_EIDRM : err;
+    if (out_size) *out_size = (size_t)size;
+    return 0;
+}
+
 char *kernel_sysv_render_proc(Instance *instance, unsigned kind, size_t *length) {
     Space space;
     if (space_of(instance, &space)) return NULL;

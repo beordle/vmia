@@ -15,7 +15,7 @@ const decoder = new TextDecoder();
 // `wake` steps the module.
 export function netImports(network, memory, wake) {
   if (network) network.wake = wake;
-  const bytes = (at, size) => new Uint8Array(memory(), at, size);
+  const bytes = (at, size) => new Uint8Array(memory(), at >>> 0, size >>> 0);
   const text = (at, size) => decoder.decode(bytes(at, size).slice());
   return {
     net_open: (id, url, urlSize, host, hostSize, port) =>

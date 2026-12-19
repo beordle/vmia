@@ -44,10 +44,13 @@ WASM_IMPORT("display_present_gpu") void display_present_gpu(uint32_t id, uint32_
                                                             int32_t height, int32_t scale, int32_t alpha);
 WASM_IMPORT("display_request") void display_request(uint32_t id, uint32_t what, uint32_t argument);
 WASM_IMPORT("display_clipboard") void display_clipboard(const char *text, uint32_t length);
+WASM_IMPORT("display_clipboard_png") void display_clipboard_png(const void *data, uint32_t length);
+WASM_IMPORT("display_idle_inhibit") void display_idle_inhibit(uint32_t active);
 WASM_IMPORT("display_ime_cursor") void display_ime_cursor(uint32_t id, int32_t x, int32_t y, int32_t w, int32_t h);
 WASM_IMPORT("display_cursor_shape") void display_cursor_shape(uint32_t id, uint32_t shape);
 WASM_IMPORT("display_pointer_lock") void display_pointer_lock(uint32_t id, uint32_t locked);
 WASM_IMPORT("display_policy") void display_policy(uint32_t id, int32_t min_w, int32_t min_h, int32_t max_w, int32_t max_h);
+WASM_IMPORT("display_webview_cmd") void display_webview_cmd(const char *json, uint32_t length);
 
 static struct {
     HostDisplayCallbacks callbacks;
@@ -55,6 +58,8 @@ static struct {
     int32_t width, height, scale;
     char *clipboard;
     size_t clipboard_length;
+    uint8_t *clipboard_png;
+    size_t clipboard_png_length;
 } display = {.width = 1024, .height = 768, .scale = 1};
 
 static uint32_t now_ms(void) {
@@ -133,6 +138,28 @@ static char *clipboard_get_text(void *ctx, size_t *length) {
     *length = display.clipboard_length;
     return copy;
 }
+static void clipboard_set_mime(void *ctx, const char *mime, const void *data, size_t length) {
+    (void)ctx;
+    if (mime && !strcmp(mime, "image/png") && data && length > 0)
+        display_clipboard_png(data, (uint32_t)length);
+}
+static void *clipboard_get_mime(void *ctx, const char *mime, size_t *length) {
+    (void)ctx;
+    if (!mime || strcmp(mime, "image/png") != 0 || !display.clipboard_png || display.clipboard_png_length == 0)
+        return NULL;
+    void *copy = malloc(display.clipboard_png_length);
+    if (!copy) return NULL;
+    memcpy(copy, display.clipboard_png, display.clipboard_png_length);
+    *length = display.clipboard_png_length;
+    return copy;
+}
+static void set_idle_inhibit(void *ctx, int active) {
+    (void)ctx, display_idle_inhibit(active ? 1u : 0u);
+}
+static void webview_cmd(void *ctx, const char *json, size_t len) {
+    (void)ctx;
+    if (json && len > 0) display_webview_cmd(json, (uint32_t)len);
+}
 
 HostDisplayHal wasm_display_hal(void) {
     return (HostDisplayHal){
@@ -147,6 +174,9 @@ HostDisplayHal wasm_display_hal(void) {
         .win_present_gpu = win_present_gpu, .get_scale = get_scale,
         .get_screen_size = get_screen_size, .clipboard_set_text = clipboard_set_text,
         .clipboard_get_text = clipboard_get_text,
+        .clipboard_set_mime = clipboard_set_mime, .clipboard_get_mime = clipboard_get_mime,
+        .set_idle_inhibit = set_idle_inhibit,
+        .webview_cmd = webview_cmd,
     };
 }
 
@@ -165,8 +195,18 @@ void wasm_display_attach(const HostDisplayCallbacks *callbacks) {
 // The screen's size in logical pixels and its scale: what a new output tells clients, and what a
 // window that fills the screen (a nested desktop) is configured to. Before the instance starts.
 WASM_EXPORT("vmia_display_screen") void vmia_display_screen(int32_t width, int32_t height, int32_t scale) {
-    if (width > 0 && height > 0) display.width = width, display.height = height;
-    if (scale > 0) display.scale = scale;
+    int changed = 0;
+    if (width > 0 && height > 0 && (display.width != width || display.height != height)) {
+        display.width = width;
+        display.height = height;
+        changed = 1;
+    }
+    if (scale > 0 && display.scale != scale) {
+        display.scale = scale;
+        changed = 1;
+    }
+    if (changed && display.attached)
+        CALL(on_scale_changed, display.scale, display.width, display.height);
 }
 
 WASM_EXPORT("vmia_display_motion") void vmia_display_motion(uint32_t id, double x, double y) {
@@ -216,6 +256,11 @@ WASM_EXPORT("vmia_display_configure") void vmia_display_configure(uint32_t id, i
 
 WASM_EXPORT("vmia_display_close") void vmia_display_close(uint32_t id) { CALL(on_close, id); }
 
+WASM_EXPORT("vmia_display_webview_event") void vmia_display_webview_event(char *json, uint32_t length) {
+    if (json && length > 0) CALL(on_webview_event, json, length);
+    free(json);
+}
+
 // Text the host's clipboard has now (`length` bytes of UTF-8 at `text`, vmia_alloc's, the module's).
 WASM_EXPORT("vmia_display_clipboard") void vmia_display_clipboard(char *text, uint32_t length) {
     char *copy = malloc((size_t)length + 1);
@@ -254,4 +299,35 @@ WASM_EXPORT("vmia_display_ime_commit") void vmia_display_ime_commit(uint32_t id,
         free(copy);
     }
     free(text);
+}
+
+// Host PNG image clipboard (`length` bytes at `data`, vmia_alloc's, freed here).
+WASM_EXPORT("vmia_display_clipboard_png") void vmia_display_clipboard_png(uint8_t *data, uint32_t length) {
+    free(display.clipboard_png);
+    display.clipboard_png = NULL;
+    display.clipboard_png_length = 0;
+    if (data && length > 0) {
+        uint8_t *copy = malloc(length);
+        if (copy) {
+            memcpy(copy, data, length);
+            display.clipboard_png = copy;
+            display.clipboard_png_length = length;
+        }
+    }
+    free(data);
+    if (display.attached && display.callbacks.on_clipboard_changed)
+        display.callbacks.on_clipboard_changed(display.callbacks.ctx);
+}
+
+// Host file drop (RFC 2483 text/uri-list, `length` bytes at `uri_list`, vmia_alloc's, freed here).
+WASM_EXPORT("vmia_display_drop_files") void vmia_display_drop_files(uint32_t id, double x, double y,
+                                                                    char *uri_list, uint32_t length) {
+    char *copy = malloc((size_t)length + 1);
+    if (copy) {
+        if (length) memcpy(copy, uri_list, length);
+        copy[length] = 0;
+        CALL(on_drop_files, id, x, y, copy);
+        free(copy);
+    }
+    free(uri_list);
 }

@@ -80,6 +80,7 @@ async function webgpuScreen(canvas) {
   });
   const sampler = device.createSampler({magFilter: 'nearest', minFilter: 'nearest'});
   const textures = new Map(); // id -> {texture, uniform, group, width, height, owned}
+  const ubuf = new Float32Array(8);
   const adapterInfo = adapter.info
     ? [adapter.info.vendor, adapter.info.architecture, adapter.info.description].filter(Boolean).join(' ')
     : 'WebGPU';
@@ -93,7 +94,7 @@ async function webgpuScreen(canvas) {
     lose() { device.destroy(); },
     upload(id, pixels, width, height, stride, alpha, damage = null) {
       let entry = textures.get(id);
-      const resized = !entry || !entry.owned || entry.width !== width || entry.height !== height;
+      const resized = !entry || !entry.owned || entry.isCanvas || entry.width !== width || entry.height !== height;
       if (resized) {
         if (entry?.owned) entry.texture.destroy();
         const texture = device.createTexture({
@@ -104,16 +105,18 @@ async function webgpuScreen(canvas) {
         const group = device.createBindGroup({layout: pipeline.getBindGroupLayout(0), entries: [
           {binding: 0, resource: {buffer: uniform}}, {binding: 1, resource: texture.createView()}, {binding: 2, resource: sampler},
         ]});
-        entry = {texture, uniform, group, width, height, owned: true};
+        entry = {texture, uniform, group, width, height, owned: true, isCanvas: false};
         textures.set(id, entry);
       }
       entry.alpha = alpha;
       if (!resized && damage) {
         const {x: dx, y: dy, width: dw, height: dh} = damage;
+        const off = dy * stride + dx * 4;
+        const span = (dh - 1) * stride + dw * 4;
         device.queue.writeTexture(
           {texture: entry.texture, origin: [dx, dy, 0]},
-          pixels,
-          {offset: dy * stride + dx * 4, bytesPerRow: stride, rowsPerImage: height},
+          pixels.subarray(off, off + span),
+          {offset: 0, bytesPerRow: stride, rowsPerImage: dh},
           [dw, dh]
         );
       } else {
@@ -128,12 +131,30 @@ async function webgpuScreen(canvas) {
         const group = device.createBindGroup({layout: pipeline.getBindGroupLayout(0), entries: [
           {binding: 0, resource: {buffer: uniform}}, {binding: 1, resource: texture.createView()}, {binding: 2, resource: sampler},
         ]});
-        entry = {texture, uniform, group, width, height, owned: false};
+        entry = {texture, uniform, group, width, height, owned: false, isCanvas: false};
         textures.set(id, entry);
       }
       entry.width = width;
       entry.height = height;
       entry.alpha = alpha;
+    },
+    presentGpuCanvas(id, sourceCanvas, width, height, alpha) {
+      let entry = textures.get(id);
+      if (!entry || !entry.owned || !entry.isCanvas || entry.width !== width || entry.height !== height) {
+        if (entry?.owned) entry.texture.destroy();
+        const texture = device.createTexture({
+          size: [width, height], format: 'rgba8unorm',
+          usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
+        });
+        const uniform = entry?.uniform ?? device.createBuffer({size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST});
+        const group = device.createBindGroup({layout: pipeline.getBindGroupLayout(0), entries: [
+          {binding: 0, resource: {buffer: uniform}}, {binding: 1, resource: texture.createView()}, {binding: 2, resource: sampler},
+        ]});
+        entry = {texture, uniform, group, width, height, owned: true, isCanvas: true};
+        textures.set(id, entry);
+      }
+      entry.alpha = alpha;
+      device.queue.copyExternalImageToTexture({source: sourceCanvas}, {texture: entry.texture}, [width, height]);
     },
     remove(id) {
       const entry = textures.get(id);
@@ -153,7 +174,13 @@ async function webgpuScreen(canvas) {
       for (const window of windows) {
         const entry = textures.get(window.id);
         if (!entry) continue;
-        device.queue.writeBuffer(entry.uniform, 0, new Float32Array([...clipRect(window, width, height), entry.alpha ? 0 : 1, 0, 0, 0]));
+        ubuf[0] = (2 * window.x) / width - 1;
+        ubuf[1] = 1 - (2 * window.y) / height;
+        ubuf[2] = (2 * window.width) / width;
+        ubuf[3] = (-2 * window.height) / height;
+        ubuf[4] = entry.alpha ? 0 : 1;
+        ubuf[5] = 0; ubuf[6] = 0; ubuf[7] = 0;
+        device.queue.writeBuffer(entry.uniform, 0, ubuf);
         pass.setBindGroup(0, entry.group);
         pass.draw(4);
       }
@@ -184,10 +211,12 @@ const FRAGMENT = `#version 300 es
 precision mediump float;
 uniform sampler2D frame;
 uniform bool opaque;
+uniform bool swizzle;
 in vec2 uv;
 out vec4 color;
 void main() {
-  color = texture(frame, uv).bgra; // the frame's bytes are B, G, R, A
+  vec4 c = texture(frame, uv);
+  color = swizzle ? c.bgra : c;
   if (opaque) color.a = 1.0;
 }`;
 
@@ -208,6 +237,7 @@ function webgl2Screen(canvas) {
   if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program));
   const rect = gl.getUniformLocation(program, 'rect');
   const opaque = gl.getUniformLocation(program, 'opaque');
+  const swizzle = gl.getUniformLocation(program, 'swizzle');
   gl.useProgram(program);
   gl.bindVertexArray(gl.createVertexArray());
   gl.enable(gl.BLEND);
@@ -251,6 +281,30 @@ function webgl2Screen(canvas) {
       }
       gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
       entry.alpha = alpha;
+      entry.swizzle = true;
+    },
+    presentGpuCanvas(id, sourceCanvas, width, height, alpha) {
+      let entry = textures.get(id);
+      if (!entry) {
+        const texture = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_2D, texture);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        entry = {texture, width: 0, height: 0, swizzle: false};
+        textures.set(id, entry);
+      }
+      gl.bindTexture(gl.TEXTURE_2D, entry.texture);
+      if (entry.width !== width || entry.height !== height) {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, sourceCanvas);
+        entry.width = width;
+        entry.height = height;
+      } else {
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, sourceCanvas);
+      }
+      entry.alpha = alpha;
+      entry.swizzle = false;
     },
     remove(id) {
       const entry = textures.get(id);
@@ -265,8 +319,10 @@ function webgl2Screen(canvas) {
         const entry = textures.get(window.id);
         if (!entry) continue;
         gl.bindTexture(gl.TEXTURE_2D, entry.texture);
-        gl.uniform4fv(rect, clipRect(window, width, height));
+        gl.uniform4f(rect, (2 * window.x) / width - 1, 1 - (2 * window.y) / height,
+                     (2 * window.width) / width, (-2 * window.height) / height);
         gl.uniform1i(opaque, entry.alpha ? 0 : 1);
+        gl.uniform1i(swizzle, entry.swizzle ? 1 : 0);
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
       }
     },

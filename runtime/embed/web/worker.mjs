@@ -28,6 +28,7 @@ onmessage = ({data}) => beforeLoaded.push(data);
 const [
   {Vmia, AotTier2Scheduler, compileRuntime, connectPostCopyWs, WispNetwork},
   {AotStore},
+  {AppInstaller},
   {WebGL2Gl},
   {WebGPUGl},
   {WebGPUVk},
@@ -36,6 +37,7 @@ const [
 ] = await Promise.all([
   import('./sdk.mjs'),
   import('./store.mjs'),
+  import('./installer.mjs'),
   import('./gl.mjs'),
   import('./webgpu_gl.mjs'),
   import('./webgpu_vk.mjs'),
@@ -49,6 +51,11 @@ const [
 postMessage({type: 'started'});
 
 const TRANSLATE_EVERY_MS = 1000; // how often the interpreter's new blocks go to the translator
+// Parallel AOT translator worker pool: 2-3 workers on multi-core hosts cut cold-start translation
+// latency by 2-3x while leaving remaining cores for vmia-mt.wasm guest compute. Each worker is
+// lazily spawned and terminates independently after TRANSLATOR_IDLE_MS to return memory to the browser.
+const TRANSLATOR_POOL_SIZE = Math.min(3, Math.max(1, (navigator.hardwareConcurrency || 4) >= 8 ? 3
+  : (navigator.hardwareConcurrency || 4) >= 4 ? 2 : 1));
 // How long the translator worker stays without a request before it ends. A wasm memory never
 // shrinks while its module lives, and the translator's instance grows with what it translated: a
 // worker that ends gives the browser all of it back, and the next request starts another (the
@@ -177,6 +184,8 @@ function moduleLoader(store, url) {
 let vmia = null;
 let desktop = null;
 let screen = null; // the desktop's screen (screen.mjs), whichever kind draws now
+let appInstaller = null;
+let currentAppKey = null;
 const early = []; // input and sizes that came before the instance started
 
 // A screen that can be lost (screen.mjs, `lost`: WebGPU's device, WebGL2's context) is followed:
@@ -404,7 +413,8 @@ onmessage = async ({data}) => {
     const useLazyRoot = Boolean(data.restore || data.lazyRoot === '1' || data.lazyRoot === true) && data.lazyRoot !== 'off';
     const pack = useLazyRoot || data.load ? null : fetchPack(rootfsPath, 'the root file system');
     const manifest = aot.enabled && !data.restore && !data.load ? fetchJson('rootfs.aot.json').catch(() => null) : null;
-    const canMt = typeof SharedArrayBuffer !== 'undefined' &&
+    const mtDisabled = data.mt === '0' || data.mt === 'off' || data.mt === 'false';
+    const canMt = !mtDisabled && typeof SharedArrayBuffer !== 'undefined' &&
       (typeof crossOriginIsolated === 'undefined' || crossOriginIsolated);
     const wasm = canMt
       ? await compileRuntime({threads: true}).catch(() => compileRuntime())
@@ -474,6 +484,7 @@ onmessage = async ({data}) => {
       const proxy = new Proxy({}, {get: (_, name) => (...args) => vmia[name](...args)});
       const texResolver = (output.gl || output.vk) ? {
         getExportedTexture: id => output.gl?.getExportedTexture?.(id) || output.vk?.getExportedTexture?.(id) || null,
+        blitExportedToCanvas: (id, w, h) => output.gl?.blitExportedToCanvas?.(id, w, h) || null,
         readExportedPixels: (id, w, h) => output.gl?.readExportedPixels?.(id, w, h) || null,
       } : null;
       desktop = isDesktop
@@ -591,7 +602,56 @@ onmessage = async ({data}) => {
       return;
     }
     const aotFlag = aot.enabled ? [] : ['--debug', 'aot=off'];
+    appInstaller = await AppInstaller.open(vmia.translator());
+    currentAppKey = AppInstaller.appKey({
+      gui: isDesktop ? data.gui : null,
+      command: Array.isArray(data.command) && data.command.length ? data.command : null,
+      rootfsUrl: rootfsPath,
+      gpu: data.gpu,
+    });
+    const skipWarm = data.noWarm === '1' || data.noWarm === 'true' || data.noWarm === true;
+    const warm = !skipWarm && appInstaller.available
+      ? await appInstaller.loadWarmSnapshot(currentAppKey)
+      : null;
+    postMessage({
+      type: 'install_state',
+      available: appInstaller.available,
+      installed: Boolean(warm),
+      size: warm?.size || 0,
+      meta: warm?.meta || null,
+      appKey: currentAppKey,
+    });
     if (isDesktop) {
+      if (warm) {
+        const readWarm = fileSource(warm.file);
+        if (readWarm) vmia.snapshotSource(warm.size, readWarm);
+        else {
+          vmia.snapshotSourceAsync(warm.size, async (off, len) =>
+            new Uint8Array(await warm.file.slice(off, off + len).arrayBuffer()), {blockSize: 65536});
+        }
+        const restoreArgs = ['restore', '--lazy', '--gui', ...gpu, ...audio, ...egressOf(data),
+                             ...sourceOf(data), ...aotFlag, '--remap', '/', '--remap', '/tmp',
+                             '--root', 'rootfs', 'opfs://warm'];
+        trail(`instant-booting from warm OPFS snapshot (${(warm.size / 1048576).toFixed(1)} MiB)`);
+        const running = vmia.run(restoreArgs);
+        startAotSchedulers();
+        const kind = screen?.kind ?? 'nothing yet';
+        const bootMs = (performance.now() - began).toFixed(0);
+        postMessage({
+          type: 'ready',
+          warmRestored: true,
+          bootMs: Number(bootMs),
+          text: `Instant-Boot (${bootMs} ms, ${(warm.size / 1048576).toFixed(1)} MiB warm snapshot): ${data.gui.join(' ')} (${kind}${gpuBackend})${networkOf(data)}`,
+          screen: screen?.kind,
+        });
+        const status = await running;
+        if (status !== 0 && (performance.now() - began) < 4000) {
+          await appInstaller.clearWarmSnapshot(currentAppKey);
+          postMessage({type: 'install_state', available: appInstaller.available, installed: false, size: 0, meta: null, appKey: currentAppKey});
+        }
+        postMessage({type: 'exit', status});
+        return;
+      }
       const args = ['run', '--gui', ...gpu, ...audio, ...egressOf(data), ...sourceOf(data), ...aotFlag,
                     '-w', '/root', 'rootfs', ...data.gui];
       trail('starting desktop');
@@ -691,6 +751,7 @@ async function shippedIndex(store, manifest) {
 async function takeImages(wasm, manifest) {
   const began = performance.now();
   const store = await AotStore.open(vmia.translator());
+  if (store) trail(`AOT cache: ${store.backend}`);
   const load = moduleLoader(store, name => new URL(`rootfs.aot.d/${name}.wasm`, import.meta.url));
   const modules = [];
   const index = await shippedIndex(store, await manifest);
@@ -711,92 +772,195 @@ async function takeImages(wasm, manifest) {
   await Promise.allSettled(modules);
   aot.takeMs = performance.now() - began;
   vmia.aotRecord();
-  return {wasm, regions, tier2: new AotTier2Scheduler(), lastReq: null, superResolve: null, translator: null, idle: 0};
+  return {
+    wasm, regions, tier2: new AotTier2Scheduler(),
+    pool: [], inFlight: new Set(), deferred: [],
+  };
 }
 
-// The translator worker (translator.mjs), started for a request and ended when it has had none for
-// TRANSLATOR_IDLE_MS: its instance's memory then goes back to the browser.
-function translatorOf(images) {
-  clearTimeout(images.idle);
-  if (images.translator) return images.translator;
-  trail('translator started');
-  const translator = images.translator = new Worker(new URL('translator.mjs', import.meta.url), {type: 'module'});
-  translator.postMessage({type: 'start', module: images.wasm});
-  translator.onmessage = ({data}) => {
-    aot.pending = false;
-    images.idle = setTimeout(() => {
-      translator.terminate();
-      if (images.translator === translator) images.translator = null;
+let activeImages = null;
+function updatePendingFlag(images) {
+  aot.pending = images.pool.some(s => s.busy);
+  aot.busySuper = images.pool.some(s => s.busy && s.superResolve);
+  if (vmia) report();
+}
+
+// Lazily start (or reuse) a translator worker slot. Each slot tracks its own `knownRegions`
+// cache and idle timer so cold-start bursts fan out across TRANSLATOR_POOL_SIZE workers and
+// idle workers release their Wasm linear memory independently.
+function ensureSlotWorker(images, slot) {
+  clearTimeout(slot.idle);
+  if (slot.worker) return slot.worker;
+  trail(`translator #${slot.id} started`);
+  const worker = slot.worker = new Worker(new URL('translator.mjs', import.meta.url), {type: 'module'});
+  worker.postMessage({type: 'start', module: images.wasm});
+  worker.onmessage = ({data}) => {
+    slot.busy = false;
+    if (slot.activeRegion) {
+      images.inFlight.delete(slot.activeRegion);
+      slot.activeRegion = null;
+    }
+    updatePendingFlag(images);
+    slot.idle = setTimeout(() => {
+      if (slot.busy) return;
+      worker.terminate();
+      if (slot.worker === worker) {
+        slot.worker = null;
+        slot.knownRegions.clear();
+      }
     }, TRANSLATOR_IDLE_MS);
+    if (Array.isArray(data.cached)) slot.knownRegions = new Set(data.cached);
     if (data.type === 'built_super') {
       const compiled = new Map(data.modules.map(m => [m.name, m.module]));
       const number = vmia.aot(data.index, name => compiled.get(name));
-      trail(`translator built Tier-2 super-module (${data.blocks} blocks, ${data.modules.length} mod, ${data.ms.toFixed(0)}ms)`);
+      trail(`translator #${slot.id} built Tier-2 super-module (${data.blocks} blocks, ${data.modules.length} mod, ${data.ms.toFixed(0)}ms)`);
       ++aot.made.built;
+      aot.superBuilt = (aot.superBuilt || 0) + 1;
       aot.made.blocks += data.blocks;
       aot.made.translateMs += data.ms;
-      const resolve = images.superResolve;
-      images.superResolve = null;
+      const resolve = slot.superResolve;
+      slot.superResolve = null;
       resolve?.({imageNumber: number, blocks: data.blocks, modules: data.modules.length});
       report();
+      setTimeout(() => translateMore(images), 50);
       return;
     }
     if (data.type !== 'built') {
       ++aot.made.failed;
+      if (data.region) slot.knownRegions.delete(data.region);
+      if (String(data.text || '').includes('missing bytes')) slot.knownRegions.clear();
       console.warn(`vmia: no translation of ${data.region}: ${data.text}`);
-      const resolve = images.superResolve;
-      images.superResolve = null;
+      const resolve = slot.superResolve;
+      slot.superResolve = null;
       resolve?.(null);
+      setTimeout(() => translateMore(images), 50);
       return;
     }
-    trail(`translator built ${data.blocks} blocks of ${String(data.region ?? '').split(' ').pop()}`);
+    trail(`translator #${slot.id} built ${data.blocks} blocks of ${String(data.region ?? '').split(' ').pop()}`);
     const compiled = new Map(data.modules.map(m => [m.name, m.module]));
     const number = vmia.aot(data.index, name => compiled.get(name));
     if (number < 0) return;
     if (images.regions.has(data.region)) vmia.retire(images.regions.get(data.region));
     images.regions.set(data.region, number);
-    if (images.lastReq && images.lastReq.region === data.region) {
-      images.tier2.recordTier1(images.lastReq, number);
-      images.lastReq = null;
+    if (slot.lastReq && slot.lastReq.region === data.region) {
+      images.tier2.recordTier1(slot.lastReq, number);
+      slot.lastReq = null;
     }
     ++aot.made.built;
     aot.made.blocks += data.blocks;
     aot.made.translateMs += data.ms;
     report();
+    setTimeout(() => translateMore(images), 50);
   };
-  translator.onerror = event => {
-    console.warn(`vmia: the translator: ${event.message}`);
-    aot.pending = false;
-    translator.terminate();
-    if (images.translator === translator) images.translator = null;
+  worker.onerror = event => {
+    console.warn(`vmia: translator #${slot.id}: ${event.message}`);
+    slot.busy = false;
+    if (slot.activeRegion) {
+      images.inFlight.delete(slot.activeRegion);
+      slot.activeRegion = null;
+    }
+    updatePendingFlag(images);
+    worker.terminate();
+    if (slot.worker === worker) {
+      slot.worker = null;
+      slot.knownRegions.clear();
+    }
   };
-  return translator;
+  return worker;
 }
 
-// What the interpreter ran since, of the region with the most of it, to the translator: one request
-// at a time.
-function translateMore(images) {
-  if (aot.pending) return;
-  if (!images.knownRegions) images.knownRegions = new Set();
-  const request = vmia.aotPending(1, images.knownRegions);
-  if (request) {
-    aot.pending = true;
-    // Translator caches region bytes in Wasm linear memory, so main worker keeps only metadata + profile.
-    images.lastReq = {region: request.region, profile: request.profile, bytes: null, cpu: request.cpu, owner: request.owner};
-    trail(`to the translator: ${String(request.region ?? '').split(' ').pop()}`);
-    if (request.bytes)
-      translatorOf(images).postMessage({type: 'build', request}, [request.bytes.buffer]);
-    else
-      translatorOf(images).postMessage({type: 'build', request});
-    return;
+function acquireFreeSlot(images, preferRegion = null) {
+  if (preferRegion) {
+    const affine = images.pool.find(s => !s.busy && s.worker && s.knownRegions.has(preferRegion));
+    if (affine) return affine;
   }
-  if (images.tier2.shouldConsolidate(vmia)) {
-    aot.pending = true;
-    void images.tier2.consolidate(vmia, (requests, roRegions, hotProfile) => new Promise(resolve => {
-      images.superResolve = resolve;
-      trail(`to the translator: Tier-2 super-module (${requests.length} regions, ${roRegions.length} RO)`);
-      translatorOf(images).postMessage({type: 'build_super', requests, roRegions, hotProfile});
-    }));
+  const idleLive = images.pool.find(s => !s.busy && s.worker);
+  if (idleLive) return idleLive;
+  const idleCold = images.pool.find(s => !s.busy);
+  if (idleCold) return idleCold;
+  if (images.pool.length < TRANSLATOR_POOL_SIZE) {
+    const slot = {id: images.pool.length, worker: null, busy: false, idle: 0,
+      knownRegions: new Set(), lastReq: null, activeRegion: null, superResolve: null};
+    images.pool.push(slot);
+    return slot;
+  }
+  return null;
+}
+
+function dispatchBuild(images, slot, request) {
+  slot.busy = true;
+  slot.activeRegion = request.region;
+  if (request.region) images.inFlight.add(request.region);
+  updatePendingFlag(images);
+  // Translator caches region bytes in Wasm linear memory, so main worker keeps only metadata + profile.
+  slot.lastReq = {region: request.region, profile: request.profile, bytes: null, cpu: request.cpu, owner: request.owner};
+  trail(`to translator #${slot.id}: ${String(request.region ?? '').split(' ').pop()}`);
+  const worker = ensureSlotWorker(images, slot);
+  if (request.bytes)
+    worker.postMessage({type: 'build', request}, [request.bytes.buffer]);
+  else
+    worker.postMessage({type: 'build', request});
+}
+
+// Drain pending hot regions across up to TRANSLATOR_POOL_SIZE parallel translator workers.
+// Checks Tier-2 super-module consolidation first on the richest idle slot so continuous
+// Tier-1 tail blocks never starve cross-module inlining.
+function translateMore(images, forceSuper = false) {
+  activeImages = images;
+  // 1. Tier-2 super-module consolidation on the idle slot with the most cached regions.
+  if (forceSuper || images.tier2.shouldConsolidate(vmia)) {
+    const bestSlot = images.pool
+      .filter(s => !s.busy && s.worker && s.knownRegions.size >= 2)
+      .sort((a, b) => b.knownRegions.size - a.knownRegions.size)[0];
+    if (bestSlot) {
+      bestSlot.busy = true;
+      void images.tier2.consolidate(vmia, (requests, roRegions, hotProfile) => {
+        const cached = requests.filter(r => bestSlot.knownRegions.has(r.region) && !images.inFlight.has(r.region));
+        if (cached.length < 2) {
+          bestSlot.busy = false;
+          updatePendingFlag(images);
+          return Promise.resolve(null);
+        }
+        return new Promise(resolve => {
+          bestSlot.superResolve = resolve;
+          updatePendingFlag(images);
+          trail(`to translator #${bestSlot.id}: Tier-2 super-module (${cached.length} regions, ${roRegions.length} RO)`);
+          ensureSlotWorker(images, bestSlot).postMessage({type: 'build_super', requests: cached, roRegions, hotProfile});
+        });
+      });
+    }
+  }
+
+  // 2. Drain any deferred requests whose regions are no longer in flight.
+  for (let i = 0; i < images.deferred.length; ) {
+    const req = images.deferred[i];
+    if (images.inFlight.has(req.region)) { ++i; continue; }
+    const slot = acquireFreeSlot(images, req.region);
+    if (!slot) break;
+    images.deferred.splice(i, 1);
+    if (!req.bytes && !slot.knownRegions.has(req.region)) {
+      // Region bytes weren't cached on this slot; let aotPending re-fetch them next cycle.
+      continue;
+    }
+    if (req.region) slot.knownRegions.add(req.region);
+    dispatchBuild(images, slot, req);
+  }
+
+  // 3. Fan out newly hot regions across all remaining idle translator slots in parallel.
+  const minBlocks = aot.made.built < 20 ? 4 : 16;
+  for (let guard = 0; guard < TRANSLATOR_POOL_SIZE; ++guard) {
+    const slot = acquireFreeSlot(images);
+    if (!slot) break;
+    const hadRegion = new Set(slot.knownRegions);
+    const request = vmia.aotPending(minBlocks, slot.knownRegions);
+    if (!request) break;
+    if (request.region && images.inFlight.has(request.region)) {
+      // Same region is already compiling on a sibling worker: defer without duplicating work.
+      if (!hadRegion.has(request.region)) slot.knownRegions.delete(request.region);
+      images.deferred.push(request);
+      continue;
+    }
+    dispatchBuild(images, slot, request);
   }
 }
 
@@ -806,7 +970,89 @@ function report() {
   postMessage({type: 'aot', aot});
 }
 
+async function runAppInstall() {
+  if (!vmia || !appInstaller || !currentAppKey) return;
+  const drainAot = async onStep => {
+    if (!activeImages || !aot.enabled || !aot.translate) return;
+    const deadline = performance.now() + 20000;
+    let forcedSuper = false;
+    translateMore(activeImages, true);
+    for (let tick = 0; performance.now() < deadline; ++tick) {
+      const busy = activeImages.pool.some(s => s.busy);
+      const counts = vmia.aotCounts();
+      const total = (counts.aot || 0) + (counts.interpreted || 0);
+      const pct = total > 0 ? ((counts.aot / total) * 100).toFixed(1) : '0.0';
+      onStep?.({
+        done: Math.min(1, (tick + 1) / 16),
+        detail: `AOT: ${aot.made.built} mods, Tier-2×${aot.superBuilt || 0} (${pct}% compiled)…`,
+      });
+      if (!busy) {
+        if (!forcedSuper) {
+          forcedSuper = true;
+          translateMore(activeImages, true);
+          if (activeImages.pool.some(s => s.busy)) {
+            await new Promise(r => setTimeout(r, 250));
+            continue;
+          }
+        }
+        break;
+      }
+      await new Promise(r => setTimeout(r, 250));
+    }
+  };
+  const captureSnapshot = async () => {
+    const blob = await vmia.snapshotAsync('rootfs', {blob: true});
+    if (!blob || !blob.size) throw new Error(vmia.snapshotError || 'snapshot unavailable');
+    return {blob, size: blob.size};
+  };
+  const result = await appInstaller.install({
+    appKey: currentAppKey,
+    drainAot,
+    captureSnapshot,
+    getAotStats: () => ({built: aot.made.built, superBuilt: aot.superBuilt || 0}),
+    onProgress: progress => postMessage({type: 'install_progress', ...progress}),
+  });
+  if (result.ok && result.snapSaved) {
+    postMessage({
+      type: 'install_state',
+      available: appInstaller.available,
+      installed: true,
+      size: result.snapSize,
+      meta: {aotBuilt: aot.made.built, superBuilt: aot.superBuilt || 0, installedAt: Date.now()},
+      appKey: currentAppKey,
+    });
+  }
+}
+
 function apply(message) {
+  if (message.type === 'install_app') {
+    void runAppInstall();
+    return;
+  }
+  if (message.type === 'uninstall_app') {
+    if (appInstaller && currentAppKey) {
+      void appInstaller.clearWarmSnapshot(currentAppKey).then(() => {
+        postMessage({
+          type: 'install_state',
+          available: appInstaller.available,
+          installed: false,
+          size: 0,
+          meta: null,
+          appKey: currentAppKey,
+        });
+      });
+    }
+    return;
+  }
+  if (message.type === 'optimize_now') {
+    if (activeImages) translateMore(activeImages, true);
+    if (!aot.busySuper && vmia) report();
+    return;
+  }
+  if (message.type === 'webview_event') {
+    vmia?.webviewEvent?.(message.json);
+    return;
+  }
   if (message.type === 'drop_file') {
     const safeName = String(message.name || 'dropped.bin').replace(/[^A-Za-z0-9._-]/g, '_');
     const bytes = new Uint8Array(message.bytes);

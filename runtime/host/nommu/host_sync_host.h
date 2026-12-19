@@ -97,7 +97,14 @@ static inline void kernel_rwlock_read_lock(KernelRwLock *l) {
 static inline void kernel_rwlock_read_unlock(KernelRwLock *l) {
     uint32_t before = atomic_fetch_sub_explicit(&l->word, 1, memory_order_release);
     if ((before & WASM_RWLOCK_READERS) == 1 && (before & WASM_RWLOCK_SLEEPERS)) {
-        atomic_fetch_and_explicit(&l->word, ~WASM_RWLOCK_SLEEPERS, memory_order_relaxed);
+        // Only clear SLEEPERS if no writer/reader has already acquired the lock;
+        // unconditional fetch_and(~SLEEPERS) can wipe a new writer's SLEEPERS bit and lose its wakeup.
+        uint32_t cur = atomic_load_explicit(&l->word, memory_order_relaxed);
+        while ((cur & (WASM_RWLOCK_READERS | WASM_RWLOCK_WRITER)) == 0 && (cur & WASM_RWLOCK_SLEEPERS)) {
+            if (atomic_compare_exchange_weak_explicit(&l->word, &cur, cur & ~WASM_RWLOCK_SLEEPERS,
+                                                      memory_order_relaxed, memory_order_relaxed))
+                break;
+        }
         __builtin_wasm_memory_atomic_notify((int *)&l->word, INT32_MAX);
     }
 }

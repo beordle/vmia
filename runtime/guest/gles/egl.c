@@ -411,6 +411,103 @@ EGL_EXPORT EGLBoolean eglDestroyContext(EGLDisplay dpy, EGLContext ctx) {
     return EGL_TRUE;
 }
 
+EGL_EXPORT EGLBoolean eglQueryContext(EGLDisplay dpy, EGLContext ctx, EGLint attribute, EGLint *value) {
+    (void)dpy;
+    if (!ctx) {
+        last_error = EGL_BAD_CONTEXT;
+        return EGL_FALSE;
+    }
+    if (!value) {
+        last_error = EGL_BAD_PARAMETER;
+        return EGL_FALSE;
+    }
+    switch (attribute) {
+    case 0x3028: /* EGL_CONFIG_ID */
+        *value = 1;
+        break;
+    case 0x3097: /* EGL_CONTEXT_CLIENT_TYPE */
+        *value = EGL_OPENGL_ES_API;
+        break;
+    case 0x3098: /* EGL_CONTEXT_CLIENT_VERSION */
+        *value = 3;
+        break;
+    case 0x3086: /* EGL_RENDER_BUFFER */
+        *value = 0x3084; /* EGL_BACK_BUFFER */
+        break;
+    default:
+        *value = 0;
+        break;
+    }
+    last_error = EGL_SUCCESS;
+    return EGL_TRUE;
+}
+
+EGL_EXPORT EGLBoolean eglQuerySurface(EGLDisplay dpy, EGLSurface surface, EGLint attribute, EGLint *value) {
+    (void)dpy;
+    if (!surface) {
+        last_error = 0x300D; /* EGL_BAD_SURFACE */
+        return EGL_FALSE;
+    }
+    if (!value) {
+        last_error = EGL_BAD_PARAMETER;
+        return EGL_FALSE;
+    }
+    VmiaEglSurface *ws = as_win_surface(surface);
+    switch (attribute) {
+    case 0x3057: /* EGL_WIDTH */
+        *value = ws ? ws->w : 1;
+        break;
+    case 0x3056: /* EGL_HEIGHT */
+        *value = ws ? ws->h : 1;
+        break;
+    case 0x3028: /* EGL_CONFIG_ID */
+        *value = 1;
+        break;
+    case 0x3086: /* EGL_RENDER_BUFFER */
+        *value = 0x3084; /* EGL_BACK_BUFFER */
+        break;
+    default:
+        *value = 0;
+        break;
+    }
+    last_error = EGL_SUCCESS;
+    return EGL_TRUE;
+}
+
+EGL_EXPORT EGLenum eglQueryAPI(void) {
+    return EGL_OPENGL_ES_API;
+}
+
+EGL_EXPORT EGLDisplay eglGetCurrentDisplay(void) {
+    return current_egl_context ? (EGLDisplay)(uintptr_t)1 : NULL;
+}
+
+EGL_EXPORT EGLSurface eglGetCurrentSurface(EGLint readdraw) {
+    (void)readdraw;
+    return current_draw_surface;
+}
+
+EGL_EXPORT EGLBoolean eglWaitClient(void) {
+    last_error = EGL_SUCCESS;
+    return EGL_TRUE;
+}
+
+EGL_EXPORT EGLBoolean eglWaitGL(void) {
+    last_error = EGL_SUCCESS;
+    return EGL_TRUE;
+}
+
+EGL_EXPORT EGLBoolean eglWaitNative(EGLint engine) {
+    (void)engine;
+    last_error = EGL_SUCCESS;
+    return EGL_TRUE;
+}
+
+EGL_EXPORT EGLBoolean eglReleaseThread(void) {
+    last_error = EGL_SUCCESS;
+    return EGL_TRUE;
+}
+
 EGL_EXPORT EGLBoolean eglMakeCurrent(EGLDisplay dpy, EGLSurface draw, EGLSurface read, EGLContext ctx) {
     (void)dpy, (void)read;
     if (!vmia_gles_ctx_make_current((VmiaGlesCtx *)ctx)) {

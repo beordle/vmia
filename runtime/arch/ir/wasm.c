@@ -2912,8 +2912,67 @@ static const IrBlock *path_successor(Fn *f) {
     return NULL;
 }
 
+// Detects a structured if-then, if-else, or if-then-else diamond rooted at `blocks[index]`,
+// optionally wrapped in a loop when B_join branches back to B0 (`loop = 1`).
+// Emits pure structured Wasm OP_IF / OP_ELSE / OP_END (+ OP_LOOP) with zero br_table overhead,
+// enabling V8 TurboFan cross-branch register allocation and loop-invariant TLB/register promotion
+// even when hot C++ loops contain conditional branches inside the loop body.
+typedef struct {
+    int kind; // 0 = none, 1 = if-then, 2 = if-else, 3 = if-then-else
+    int loop; // 1 when B_join ends in IR_TERM_BRANCH(B0->pc, exit)
+    const IrBlock *b0;
+    const IrBlock *b_then;
+    const IrBlock *b_else;
+    const IrBlock *b_join;
+} CfgDiamond;
+
+static int cfg_diamond_block_ok(const IrBlock *b) {
+    return b && b->bulk.kind == IR_BULK_NONE && !b->native_fn && !b->compat && !b->spin_hint;
+}
+
+static int detect_cfg_diamond(const Fn *f, size_t index, CfgDiamond *d) {
+    memset(d, 0, sizeof(*d));
+    const IrBlock *b0 = f->blocks[index];
+    if (!cfg_diamond_block_ok(b0) || b0->term.kind != IR_TERM_BRANCH) return 0;
+    int64_t t_idx = block_at(f, b0->term.pc);
+    int64_t f_idx = block_at(f, b0->term.pc_false);
+    if (t_idx < 0 || f_idx < 0 || t_idx == f_idx || (size_t)t_idx == index || (size_t)f_idx == index) return 0;
+    const IrBlock *bt = f->blocks[t_idx];
+    const IrBlock *bf = f->blocks[f_idx];
+    if (!cfg_diamond_block_ok(bt) || !cfg_diamond_block_ok(bf)) return 0;
+
+    int kind = 0;
+    const IrBlock *b_then = NULL, *b_else = NULL, *b_join = NULL;
+    if (bt->term.kind == IR_TERM_JUMP && bt->term.hint != IR_HINT_CALL && bt->term.pc == bf->pc) {
+        kind = 1; b_then = bt; b_join = bf;
+    } else if (bf->term.kind == IR_TERM_JUMP && bf->term.hint != IR_HINT_CALL && bf->term.pc == bt->pc) {
+        kind = 2; b_else = bf; b_join = bt;
+    } else if (bt->term.kind == IR_TERM_JUMP && bt->term.hint != IR_HINT_CALL &&
+               bf->term.kind == IR_TERM_JUMP && bf->term.hint != IR_HINT_CALL &&
+               bt->term.pc == bf->term.pc) {
+        int64_t j_idx = block_at(f, bt->term.pc);
+        if (j_idx >= 0 && (size_t)j_idx != index && j_idx != t_idx && j_idx != f_idx &&
+            cfg_diamond_block_ok(f->blocks[j_idx])) {
+            kind = 3; b_then = bt; b_else = bf; b_join = f->blocks[j_idx];
+        }
+    }
+    if (!kind || !b_join) return 0;
+    uint32_t total = b0->nops + (b_then ? b_then->nops : 0) + (b_else ? b_else->nops : 0) + b_join->nops;
+    if (total > 256) return 0;
+    int loop = (b_join->term.kind == IR_TERM_BRANCH && b_join->term.pc == b0->pc &&
+                !has_side_exit(b0) && (!b_then || !has_side_exit(b_then)) &&
+                (!b_else || !has_side_exit(b_else)) && !has_side_exit(b_join));
+    d->kind = kind;
+    d->loop = loop;
+    d->b0 = b0;
+    d->b_then = b_then;
+    d->b_else = b_else;
+    d->b_join = b_join;
+    return kind;
+}
+
 // The body of block `index`'s function into `out`: either a structured 2-level nested OP_LOOP,
-// a multi-block loop CFG (OP_LOOP + OP_BR_TABLE), or up to TRACE_MAX fused intra-module JUMP blocks.
+// a structured diamond/triangle CFG (optionally wrapped in OP_LOOP), or up to TRACE_MAX fused JUMP blocks.
 static int function(const IrBlock *const *blocks, const uint32_t *order, size_t count, size_t index,
                     const uint32_t *hot, const uint8_t *hot_is32, uint32_t nhot, uint32_t flags,
                     IrWasmPaths *paths, Buffer *out, const char **why) {
@@ -2929,9 +2988,17 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
     uint16_t cold_at[COLD_LIMIT];
     const IrBlock *trace[TRACE_MAX];
     size_t ntrace = 1, total_nops = 0;
+    CfgDiamond diamond;
+    memset(&diamond, 0, sizeof(diamond));
     int nested_loop = detect_nested_loop(&f, index, trace);
     if (nested_loop) {
         ntrace = 3;
+    } else if (detect_cfg_diamond(&f, index, &diamond)) {
+        ntrace = 0;
+        trace[ntrace++] = diamond.b0;
+        if (diamond.b_then) trace[ntrace++] = diamond.b_then;
+        if (diamond.b_else) trace[ntrace++] = diamond.b_else;
+        trace[ntrace++] = diamond.b_join;
     } else {
         trace[0] = blocks[index];
         while (ntrace < TRACE_MAX) {
@@ -2948,11 +3015,11 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
             trace[ntrace++] = next;
         }
     }
-    int self_loop = !nested_loop && trace[ntrace - 1]->term.kind == IR_TERM_BRANCH &&
+    int self_loop = !nested_loop && !diamond.kind && trace[ntrace - 1]->term.kind == IR_TERM_BRANCH &&
                     trace[ntrace - 1]->term.pc == trace[0]->pc;
     // A straight-line successor already has a function. Tail-call it instead of
-    // cloning its body at every predecessor. Keep fusion for structured loops.
-    if (!nested_loop && !self_loop) {
+    // cloning its body at every predecessor. Keep fusion for structured loops and diamonds.
+    if (!nested_loop && !diamond.kind && !self_loop) {
         ntrace = 1;
         const IrBlock *next = path_successor(&f);
         if (next) trace[ntrace++] = next;
@@ -2986,7 +3053,7 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
     // Wasm locals across OP_LOOP so tight loops keep all live registers in hardware CPU registers.
     uint32_t nloop_hot = f.nhot - f.mod_nhot;
     uint32_t loop_written_mask = 0;
-    if (self_loop || nested_loop) {
+    if (self_loop || nested_loop || diamond.kind) {
         struct { uint32_t off, hits; uint8_t written; } lcand[64];
         uint32_t nlc = 0;
         uint32_t pc_off = (uint32_t)trace[0]->guest->pc_offset;
@@ -3027,11 +3094,11 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
             ++nloop_hot;
         }
     }
-    int has_loop_tlb = (self_loop || nested_loop) && (uses_load || uses_store);
+    int has_loop_tlb = (self_loop || nested_loop || diamond.loop) && (uses_load || uses_store);
     f.has_loop_tlb = has_loop_tlb;
     uint32_t loop_ld_slots = has_loop_tlb ? (load_ops >= 2 ? 2u : 1u) : 0u;
     f.loop_ld_slots = loop_ld_slots;
-    int has_arena = (uses_load || uses_store) && (self_loop || nested_loop || load_ops + store_ops >= 2);
+    int has_arena = (uses_load || uses_store) && (self_loop || nested_loop || diamond.kind || load_ops + store_ops >= 2);
     f.has_arena = has_arena;
     uint32_t addr_slots = (load_ops + store_ops >= 2) ? ADDR_CACHE : 0;
     uint32_t n32 = 5 + (has_loop_tlb ? (loop_ld_slots + 1u) : 0u) + (has_arena ? 1u : 0u) + 2u * addr_slots + TEMP32;
@@ -3195,6 +3262,117 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
                 op(&f, OP_END);
                 jump_to(&f, trace[2]->term.pc_false, IR_HINT_NONE, trace[2]->term.insn);
                 op(&f, OP_END); // end function
+            }
+        }
+    } else if (diamond.kind) {
+        // Structured If-Then / If-Else / If-Then-Else diamond CFG (optionally wrapped in OP_LOOP).
+        size_t off0 = 0;
+        size_t off_t = diamond.b0->nops;
+        size_t off_e = off_t + (diamond.b_then ? diamond.b_then->nops : 0);
+        size_t off_j = off_e + (diamond.b_else ? diamond.b_else->nops : 0);
+        f.charge_at_latch = 0;
+        if (diamond.loop) {
+            get(&f, L_FUEL), op(&f, OP_I32_EQZ);
+            if_(&f, T_EMPTY);
+            exit_begin(&f, diamond.b0->pc, 0, 0);
+            i64c(&f, 0);
+            exit_end(&f, IR_EXIT_JUMP, 0, 0, 0, 0);
+            op(&f, OP_END);
+            f.hot_dirty |= ((1u << f.mod_nhot) - 1u) | loop_written_mask;
+            op(&f, OP_LOOP), put(out, T_EMPTY);
+        } else {
+            get(&f, L_FUEL), op(&f, OP_I32_EQZ);
+            if_(&f, T_EMPTY);
+            exit_begin(&f, diamond.b0->pc, 0, 0);
+            i64c(&f, 0);
+            exit_end(&f, IR_EXIT_JUMP, 0, 0, 0, 0);
+            op(&f, OP_END);
+        }
+        // Emit B0 (diamond header)
+        get(&f, L_FUEL), i32c(&f, 1), op(&f, OP_I32_SUB), set(&f, L_FUEL);
+        f.block = diamond.b0, f.local = local + off0, f.state_n = 0, f.ndef = 0;
+        prepare_block(&f, cold_at);
+        for (uint32_t i = 0; i < diamond.b0->nops && !failed; ++i) failed = operation(&f, i) != 0;
+        if (!failed) {
+            def_flush(&f, 1);
+            uint32_t pre_dirty = f.hot_dirty;
+            uint32_t then_dirty = pre_dirty, else_dirty = pre_dirty;
+            value_as(&f, diamond.b0->term.cond, IR_I32);
+            if (diamond.kind == 2) op(&f, OP_I32_EQZ);
+            if_(&f, T_EMPTY);
+            const IrBlock *first_arm = diamond.kind == 2 ? diamond.b_else : diamond.b_then;
+            size_t first_off = diamond.kind == 2 ? off_e : off_t;
+            // Charge first arm block
+            get(&f, L_FUEL), op(&f, OP_I32_EQZ);
+            if_(&f, T_EMPTY);
+            exit_begin(&f, first_arm->pc, 0, 0);
+            i64c(&f, 0);
+            exit_end(&f, IR_EXIT_JUMP, 0, 0, 0, 0);
+            op(&f, OP_END);
+            get(&f, L_FUEL), i32c(&f, 1), op(&f, OP_I32_SUB), set(&f, L_FUEL);
+            f.block = first_arm, f.local = local + first_off, f.state_n = 0, f.ndef = 0;
+            prepare_block(&f, cold_at);
+            for (uint32_t i = 0; i < first_arm->nops && !failed; ++i) failed = operation(&f, i) != 0;
+            if (!failed) {
+                def_flush(&f, 1);
+                if (diamond.kind == 2) else_dirty = f.hot_dirty;
+                else then_dirty = f.hot_dirty;
+            }
+            if (!failed && diamond.kind == 3) {
+                op(&f, OP_ELSE);
+                f.hot_dirty = pre_dirty;
+                get(&f, L_FUEL), op(&f, OP_I32_EQZ);
+                if_(&f, T_EMPTY);
+                exit_begin(&f, diamond.b_else->pc, 0, 0);
+                i64c(&f, 0);
+                exit_end(&f, IR_EXIT_JUMP, 0, 0, 0, 0);
+                op(&f, OP_END);
+                get(&f, L_FUEL), i32c(&f, 1), op(&f, OP_I32_SUB), set(&f, L_FUEL);
+                f.block = diamond.b_else, f.local = local + off_e, f.state_n = 0, f.ndef = 0;
+                prepare_block(&f, cold_at);
+                for (uint32_t i = 0; i < diamond.b_else->nops && !failed; ++i) failed = operation(&f, i) != 0;
+                if (!failed) {
+                    def_flush(&f, 1);
+                    else_dirty = f.hot_dirty;
+                }
+            }
+            if (!failed) {
+                op(&f, OP_END); // end diamond OP_IF
+                f.hot_dirty = diamond.kind == 1 ? (pre_dirty | then_dirty)
+                            : diamond.kind == 2 ? (pre_dirty | else_dirty)
+                                                : (then_dirty | else_dirty);
+                // Emit B_join (merge block)
+                get(&f, L_FUEL), op(&f, OP_I32_EQZ);
+                if_(&f, T_EMPTY);
+                exit_begin(&f, diamond.b_join->pc, 0, 0);
+                i64c(&f, 0);
+                exit_end(&f, IR_EXIT_JUMP, 0, 0, 0, 0);
+                op(&f, OP_END);
+                get(&f, L_FUEL), i32c(&f, 1), op(&f, OP_I32_SUB), set(&f, L_FUEL);
+                f.block = diamond.b_join, f.local = local + off_j, f.state_n = 0, f.ndef = 0;
+                prepare_block(&f, cold_at);
+                for (uint32_t i = 0; i < diamond.b_join->nops && !failed; ++i) failed = operation(&f, i) != 0;
+                if (!failed) {
+                    def_flush(&f, 1);
+                    if (diamond.loop) {
+                        get(&f, L_FUEL), i32c(&f, 0), op(&f, OP_I32_NE);
+                        value_as(&f, diamond.b_join->term.cond, IR_I32), i32c(&f, 0), op(&f, OP_I32_NE), tee(&f, f.t32[0]);
+                        op(&f, OP_I32_AND);
+                        op(&f, OP_BR_IF), uleb(out, 0);
+                        op(&f, OP_END); // end diamond OP_LOOP
+                        get(&f, f.t32[0]);
+                        if_(&f, T_EMPTY);
+                        exit_begin(&f, diamond.b0->pc, 0, 0);
+                        i64c(&f, 0);
+                        exit_end(&f, IR_EXIT_JUMP, 0, 0, 0, 0);
+                        op(&f, OP_END);
+                        jump_to(&f, diamond.b_join->term.pc_false, IR_HINT_NONE, diamond.b_join->term.insn);
+                        op(&f, OP_END); // end function
+                    } else {
+                        terminator(&f);
+                        op(&f, OP_END); // end function
+                    }
+                }
             }
         }
     } else {

@@ -89,6 +89,8 @@ typedef struct {
     uint32_t capset;  // 0 for legacy implicit context, or VIRTGPU_CONTEXT_INIT capset id
     uint32_t *handles; // resource ids, by handle - 1; 0 is free
     uint32_t handle_count;
+    void *cmd_buf;     // reusable scratch buffer for EXECBUFFER (avoids per-submit malloc/free)
+    size_t cmd_cap;
 } GpuFile;
 
 // A buffer a PRIME export made: holds its resource.
@@ -329,6 +331,7 @@ static void gpu_file_close(void *object) {
         if (file->context) gpu->host.context_destroy(gpu->host.ctx, file->context);
         kernel_mutex_unlock(&gpu->lock);
     }
+    free(file->cmd_buf);
     free(file->handles);
     free(file);
 }
@@ -648,8 +651,16 @@ static int execbuffer(GpuFile *file, const GuestMemory *memory, const unsigned c
     if (size > COMMANDS_MAX || count > HANDLES_MAX) return -LINUX_EINVAL;
     int error = context_of(file);
     if (error) return error;
-    uint32_t *handles = count ? malloc(count * sizeof(*handles)) : NULL;
-    void *commands = malloc(size ? size : 1);
+    uint32_t stack_handles[16];
+    uint32_t *handles = NULL;
+    if (count > 0) handles = (count <= 16u) ? stack_handles : malloc(count * sizeof(*handles));
+    size_t need = size ? (size_t)size : 1u;
+    if (need > file->cmd_cap) {
+        size_t ncap = need < 65536u ? 65536u : need;
+        void *nb = realloc(file->cmd_buf, ncap);
+        if (nb) { file->cmd_buf = nb; file->cmd_cap = ncap; }
+    }
+    void *commands = (need <= file->cmd_cap) ? file->cmd_buf : NULL;
     if ((count && !handles) || !commands) error = -LINUX_ENOMEM;
     if (!error && count && guest_copy_in(memory, u64(arg, 16), handles, count * sizeof(*handles))) error = -LINUX_EFAULT;
     if (!error && guest_copy_in(memory, u64(arg, 8), commands, size)) error = -LINUX_EFAULT;
@@ -667,8 +678,7 @@ static int execbuffer(GpuFile *file, const GuestMemory *memory, const unsigned c
             host_memory_publish(res->handle, 0, res->size);
         }
     }
-    free(handles);
-    free(commands);
+    if (handles && handles != stack_handles) free(handles);
     return error;
 }
 

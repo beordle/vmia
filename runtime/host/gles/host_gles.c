@@ -479,6 +479,55 @@ static int exec_one(HostGles *g, GlesContext *c, uint32_t op, CmdReader *r) {
         if (a->uniform_matrix4fv) a->uniform_matrix4fv(actx, loc, count, (uint8_t)(transpose != 0), (const float *)v);
         return 0;
     }
+    case GLES_OP_UNIFORM_MATRIX3FV: {
+        int32_t loc, count;
+        uint32_t transpose;
+        if (rd_i32(r, &loc) || rd_i32(r, &count) || rd_u32(r, &transpose) || count < 0 || count > 256)
+            return -LINUX_EINVAL;
+        const unsigned char *v = rd_view(r, (size_t)count * 9 * sizeof(float));
+        if (!v) return -LINUX_EINVAL;
+        if (a->uniform_matrix3fv) a->uniform_matrix3fv(actx, loc, count, (uint8_t)(transpose != 0), (const float *)v);
+        return 0;
+    }
+    case GLES_OP_DEPTH_MASK: {
+        uint32_t flag;
+        if (rd_u32(r, &flag)) return -LINUX_EINVAL;
+        if (a->depth_mask) a->depth_mask(actx, (uint8_t)(flag != 0));
+        return 0;
+    }
+    case GLES_OP_COLOR_MASK: {
+        uint32_t cr, cg, cb, ca;
+        if (rd_u32(r, &cr) || rd_u32(r, &cg) || rd_u32(r, &cb) || rd_u32(r, &ca)) return -LINUX_EINVAL;
+        if (a->color_mask) a->color_mask(actx, (uint8_t)(cr != 0), (uint8_t)(cg != 0), (uint8_t)(cb != 0), (uint8_t)(ca != 0));
+        return 0;
+    }
+    case GLES_OP_VERTEX_ATTRIB_DIVISOR: {
+        uint32_t idx, div;
+        if (rd_u32(r, &idx) || rd_u32(r, &div)) return -LINUX_EINVAL;
+        if (a->vertex_attrib_divisor) a->vertex_attrib_divisor(actx, idx, div);
+        return 0;
+    }
+    case GLES_OP_DRAW_ELEMENTS_INSTANCED: {
+        uint32_t mode, type;
+        int32_t count, primcount;
+        uint64_t offset;
+        if (rd_u32(r, &mode) || rd_i32(r, &count) || rd_u32(r, &type) || rd_u64(r, &offset) || rd_i32(r, &primcount))
+            return -LINUX_EINVAL;
+        if (a->draw_elements_instanced) a->draw_elements_instanced(actx, mode, count, type, offset, primcount);
+        else if (a->draw_elements && primcount >= 1) a->draw_elements(actx, mode, count, type, offset);
+        return 0;
+    }
+    case GLES_OP_BLIT_FRAMEBUFFER: {
+        int32_t sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1;
+        uint32_t mask, filter;
+        if (rd_i32(r, &sx0) || rd_i32(r, &sy0) || rd_i32(r, &sx1) || rd_i32(r, &sy1) ||
+            rd_i32(r, &dx0) || rd_i32(r, &dy0) || rd_i32(r, &dx1) || rd_i32(r, &dy1) ||
+            rd_u32(r, &mask) || rd_u32(r, &filter))
+            return -LINUX_EINVAL;
+        if (a->blit_framebuffer)
+            a->blit_framebuffer(actx, sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, mask, filter);
+        return 0;
+    }
     case GLES_OP_GEN_BUFFERS: return exec_gen_ids(r, &c->buffers, actx, a->gen_buffers);
     case GLES_OP_DELETE_BUFFERS: return exec_del_ids(r, &c->buffers, actx, a->delete_buffers);
     case GLES_OP_BIND_BUFFER: {

@@ -84,6 +84,12 @@ typedef struct {
     void (*on_configure)(void *ctx, uint32_t win_id, int32_t width, int32_t height, int maximized, int resizing);
     void (*on_close)(void *ctx, uint32_t win_id);
     void (*on_clipboard_changed)(void *ctx);
+    // Optional: deliver a host file drop (text/uri-list, CRLF-separated) via wl_data_device DnD.
+    void (*on_drop_files)(void *ctx, uint32_t win_id, double x, double y, const char *uri_list);
+    // Optional: notify all clients of a host display DPI/scale or screen-size change.
+    void (*on_scale_changed)(void *ctx, int32_t scale, int32_t width, int32_t height);
+    // Optional: deliver a host-offloaded WebView event (UTF-8 JSON) back to the guest shim.
+    void (*on_webview_event)(void *ctx, const char *json, size_t len);
 } HostDisplayCallbacks;
 
 typedef struct {
@@ -135,8 +141,15 @@ typedef struct {
     // Bidirectional host clipboard (UTF-8). clipboard_get_text returns heap buffer caller frees.
     void (*clipboard_set_text)(void *ctx, const char *utf8, size_t len);
     char *(*clipboard_get_text)(void *ctx, size_t *out_len);
+    // Optional: bidirectional rich clipboard (e.g. "image/png"). clipboard_get_mime returns heap buffer caller frees.
+    void (*clipboard_set_mime)(void *ctx, const char *mime, const void *data, size_t len);
+    void *(*clipboard_get_mime)(void *ctx, const char *mime, size_t *out_len);
+    // Optional: zwp_idle_inhibit_manager_v1 active state (1 = prevent display sleep, 0 = allow).
+    void (*set_idle_inhibit)(void *ctx, int active);
     // Optional: open an external HTTP/HTTPS URL on the host when running with a GUI.
     void (*open_url)(void *ctx, const char *url);
+    // Optional: forward a guest-originated WebView command (UTF-8 JSON) to the host browser iframe manager.
+    void (*webview_cmd)(void *ctx, const char *json, size_t len);
 } HostDisplayHal;
 
 #ifdef __cplusplus

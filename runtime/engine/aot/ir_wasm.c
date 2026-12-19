@@ -105,7 +105,7 @@ void x86_64_wasm_translator(unsigned char digest[32]) {
     guest_cpu_model_init(&cpu, GUEST_X86_64, GUEST_CPU_X86_64_V2, NULL, NULL);
     guest_isa_policy_init(&isa, &cpu, &cpu, &x86_isa_translator);
     X86LiftSource source = {NULL, probe_fetch};
-    X86LiftOptions options = {.policy = &isa, .inline_float = 1, .no_optimize = 1};
+    X86LiftOptions options = {.policy = &isa, .inline_float = 1, .superblock = 1, .stop_at_call = 1, .no_optimize = 1};
     IrBlock blocks[sizeof(probe_code)];
     const IrBlock *list[sizeof(probe_code)];
     size_t count = 0;
@@ -272,7 +272,11 @@ static int region_fits_module(const AotRegion *regions, const uint8_t *standalon
 
 // Whether the block can be made ahead of time: all of it in its region, its every byte read.
 static int whole(const IrBlock *block, const AotRegion *region) {
-    if (block->pc + block->len > region->key.end) return 0;
+    if (block->pc < region->key.start || block->pc + block->len > region->key.end) return 0;
+    for (uint32_t r = 0; r < block->nranges; ++r) {
+        if (block->ranges[r].pc < region->key.start || block->ranges[r].pc + block->ranges[r].len > region->key.end)
+            return 0;
+    }
     if (block->term.kind == IR_TERM_TRAP && block->term.trap == IR_TRAP_FETCH) return 0;
     for (uint32_t i = 0; i < block->nops; ++i)
         if (block->ops[i].op == IR_EXIT_IF && block->ops[i].aux == IR_TRAP_FETCH) return 0;
@@ -415,7 +419,7 @@ static int build(const AotOptions *options, const AotRegion *regions, size_t reg
     ShadowShareFingerprint fingerprint;
     x86_64_wasm_fingerprint(&isa, &fingerprint);
     uint32_t fingerprint_number = shadow_aot_writer_fingerprint(&writer, &fingerprint);
-    X86LiftOptions lift = {.policy = &isa, .inline_float = 1}; // compiled: SSE floating point inline (lift.h)
+    X86LiftOptions lift = {.policy = &isa, .inline_float = 1, .superblock = 1, .stop_at_call = 1}; // superblock + inline SSE float
     IrBlock *blocks = malloc(IR_WASM_MODULE_BLOCKS * sizeof(*blocks));
     const IrBlock **list = malloc(IR_WASM_MODULE_BLOCKS * sizeof(*list));
     uint32_t *block_regions = malloc(IR_WASM_MODULE_BLOCKS * sizeof(*block_regions));
@@ -455,7 +459,7 @@ static int build(const AotOptions *options, const AotRegion *regions, size_t reg
     // is not cold where each profile is another command (tools/aot_wasm_image.sh records one per
     // command), and a loop only `sha256sum` runs was left out of the page's image, which then ran
     // its first visit 81% ahead of time where it fits whole (refactor/39-aot.md, section 10).
-    enum { MAX_HOT_SUPER_MODULES = 4 };
+    enum { MAX_HOT_SUPER_MODULES = 8 };
     int has_hot_seeds = (region_count > 1 && distinct > IR_WASM_MODULE_BLOCKS && wanted[0].freq > 1);
     size_t seed_cursor = 0;
     while (!failed) {

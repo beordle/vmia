@@ -83,6 +83,7 @@ if [ "$arch" = "x86_64" ]; then
         "$build_dir/guest-gles/x86_64/libEGL.so.1" \
         "$build_dir/guest-gles/x86_64/libGLESv2.so.2" \
         "$build_dir/guest-gles/x86_64/libvulkan_vmia.so" \
+        "$build_dir/guest-gles/x86_64/libGL.so.1" \
         "$build_dir/guest_gles_embed.c"
     mkdir -p "$obj_dir"
     # shellcheck disable=SC2086
