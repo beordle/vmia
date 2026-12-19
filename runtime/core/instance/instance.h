@@ -36,6 +36,7 @@
 #include "core/net/socket_state.h"
 #include "core/net/unix.h"
 #include "core/net/uevent.h"
+#include "core/fs/kmsg.h"
 #include "core/instance/object.h"
 #include "core/instance/image_table.h"
 #include "core/instance/process_table.h"
@@ -251,6 +252,7 @@ struct Instance {
     struct KernelCloudFs *workspace;
     KernelUevents *uevents;
     KernelNetlinkShared *netlink; // its netlink sockets (core/net/uevent.h)
+    KernelKmsg *kmsg;             // the kernel's log, /dev/kmsg's (core/fs/kmsg.h)
     // One operation on the instance's loopback network (core/net/loopback.h), which the
     // implementation applies to its table (kernel_loopback_apply) under its lock. NULL where the
     // instance has none: internet sockets are then the host's as they are, on its loopback.
@@ -464,6 +466,7 @@ typedef struct {
     KernelDarwinFileports darwin_fileports; // transient path-describable Darwin fileports
     KernelUevents uevents;
     KernelNetlinkShared netlink; // transient, as the uevents
+    KernelKmsg kmsg;             // transient: the kernel's log (core/fs/kmsg.h)
     KernelPerfShared perf; // transient: a snapshot refuses while it holds an event
     KernelCodeShare code_share; // host state too: the engine's shared translations (core/instance/code_share.h)
     KernelSysvArea sysv;        // System V IPC (core/ipc/sysvipc.h)

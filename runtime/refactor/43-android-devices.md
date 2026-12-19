@@ -59,6 +59,23 @@ ARM64 Linux 和 Apple Silicon macOS 的设备测试已通过。ARM64 Linux 使�
 
 较早版本的图形检查中，实际 `screencap` 得到 720×1280 纯黑图像，用户 0 为 `RUNNING_LOCKED`。ReDroid 10 的 OMX HAL 和 `mediaserver` 都是 32 位 ARM 可执行文件，当前 Apple Silicon HV 的 64 位 guest 路径无法执行。SystemUI 等待 `media.player` 并触发 ANR。启动脚本仅在克隆的 `/system/lib64/android.hardware.media.omx@1.0.so` 中把 `IOmxStore::getService` 的重试参数改为 false，令已有的缺失服务处理返回，避免该等待永久阻塞；这不提供 OMX 或 `media.player`。脚本也在克隆的 vold 中恢复 SIGCHLD 的正常处理，以便 FUSE helper 可以被回收。两处补丁都检查原始指令字节，不能匹配时立即失败；原镜像保持不变。
 
+## /dev/kmsg
+
+实例有一个内核日志环（`core/fs/kmsg.c`，放在实例共享内存里，`HOST_KMSG_BYTES`，默认 128 KiB），所有宿主共用。
+语义对照 Linux 的 `printk/printk.c` 与 `devkmsg_*`：
+
+- 一次 write 是一条记录，最多 1024 字节；`<N>` 前缀给出级别（`N & 7`）和设施（`N >> 3`，0 时为 `LOG_USER`），
+  无前缀时级别 4；去掉一个结尾换行。没有换行的记录尚未结束，读者等到下一条记录到来才看到它。
+- 读出格式 `pri,seq,usec,-;text\n`，小于 0x20、大于等于 127 的字节与 `\\` 写成 `\xNN`。缓冲区不够时 `EINVAL`，
+  读位置仍越过这条记录。读者落后到记录被覆盖时返回一次 `EPIPE` 并跳到最旧的记录；此时 `poll` 报 `POLLERR`，
+  以及调用方请求了的 `POLLPRI`。
+- 读位置是打开文件的（fork 共享），`lseek` 只接受偏移 0 的 `SEEK_SET`、`SEEK_DATA`、`SEEK_END`，其余 `ESPIPE`。
+  阻塞读在实例的唤醒点上等新记录，可由其他宿主进程的写入唤醒。
+
+尚未做：每个打开文件的限速（原生 `printk.devkmsg=ratelimit`）、控制台输出、`syslog(2)`、`/proc/kmsg`、
+`dmesg_restrict`。检查在 `tests/linux/kmsg.c`（L：原生一遍、`--user 0` 的 vmia 一遍；覆盖部分只在参数 `overtake`
+下跑，以免刷满宿主日志）。
+
 ## Watchdog 与启动复查
 
 Binder 的等待点属于打开的设备端点。事务、回复、对象通知、线程退出后的工作转交、释放单向事务缓冲区都在锁内标记目的端点，解锁后逐一通知。同一轮可以唤醒多个端点。槽位被复用时保留等待点的序号和监听位，读者被唤醒后仍要检查本线程是否可以取得工作。

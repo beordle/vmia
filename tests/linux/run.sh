@@ -105,6 +105,8 @@ fi
 "${CC:-cc}" -O1 "$here/timers.c" -o "$out/timers"
 # Clocks, sleeps, getrandom, pipe2, timerfd and sched_yield, which core answers on every host.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/clocks.c" -o "$out/clocks"
+# /dev/kmsg, the kernel's log (core/fs/kmsg.h).
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/kmsg.c" -o "$out/kmsg"
 # Blocking reads and writes that wait and are woken (runtime/refactor/34-wasm.md, section 7).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/park.c" -o "$out/park"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/net_park.c" -o "$out/net_park"
@@ -1223,6 +1225,12 @@ if selected shadow-timers && ! cmp -s "$out/shadow-timers-native.out" "$out/shad
     diff "$out/shadow-timers-native.out" "$out/shadow-timers.out" | head -n 10 | sed 's/^/    /'
     failed="$failed shadow-timers-output"
 fi
+# /dev/kmsg (tests/linux/kmsg.c) as the host kernel's: natively only where the host's log may be
+# written (root; it says SKIPPED otherwise), and under the worker as the guest's root, where it is
+# the instance's own log, which it also overruns (natively that writes a megabyte to the host's).
+expect kmsg-native 0 "$out/kmsg"
+expect shadow-kmsg 0 $run --user 0 --root / "$out/kmsg" overtake
+expect_line shadow-kmsg stdout PASSED
 # The clocks, sleeps and getrandom (tests/linux/clocks.c) answer as the host kernel does.
 expect shadow-clocks-native 0 "$out/clocks"
 expect shadow-clocks 0 $run --root / "$out/clocks"

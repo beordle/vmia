@@ -16,6 +16,9 @@ The first public development line. Everything below is new to users of this repo
 
 ### Added
 
+- `/dev/kmsg` in every instance: the instance's own kernel log ring, written and read with
+  Linux's record format, sequence numbers, `EPIPE` for a reader overtaken and `poll` (Android's
+  `init` and `logd` log there).
 - `vmia run`: unmodified Linux ELF programs as ordinary user processes on Linux x86-64 and Windows
   x64, with no virtual machine and no administrator rights; `--root`, `--upper`, `-v`, `-e`, `-w`,
   `--user`, `-p`, `--egress`, `--cpu`, `--trace` and `--debug gdb=PORT` (a GDB/LLDB server).
