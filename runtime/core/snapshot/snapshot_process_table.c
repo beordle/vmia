@@ -31,7 +31,8 @@ static void put_record(SnapshotWriter *out, uint32_t version, const KernelPidRec
     snapshot_put_u8(out, record->state);
     snapshot_put_u8(out, record->kind);
     snapshot_put_u8(out, record->exit_signal);
-    // A change of RLIMIT_NOFILE not yet taken is taken by the restore (snapshot.c, finish_nofile).
+    // The mark of a change of RLIMIT_NOFILE not yet taken is not kept: the process took it as it
+    // wrote its PROCESS section (snapshot.c, put_process), whose soft limit is the record's then.
     snapshot_put_u8(out, record->flags & (uint8_t)~(KERNEL_PID_HOST_GONE | KERNEL_PID_NOFILE_CHANGED));
     snapshot_put_u32(out, (uint32_t)record->status);
     snapshot_put_u64(out, record->user_ns);
@@ -142,8 +143,9 @@ static void put_user_namespaces(SnapshotWriter *out, const KernelUserNamespaces 
 
 uint32_t kernel_snapshot_process_table_version(const KernelPidTable *table) {
     // The instance's RLIMIT_NOFILE alone (the Linux worker always gives it, from its caller) does not
-    // need version 10: a reader of 9 gives a process that set no limit its own caller's, and its
-    // soft limit is its PROCESS section's (snapshot.c, finish_nofile). A limit a process set does.
+    // need version 10: each process's soft limit is in its PROCESS section and its hard one in its
+    // LIMITS section, which a restore gives it (snapshot.c, finish_nofile), and a reader of 9 that
+    // does not know LIMITS gives it its own caller's hard limit. A limit a process set does.
     for (size_t i = 0; i < KERNEL_PID_SLOTS; ++i)
         if (table->records[i].state != KERNEL_PID_FREE && table->records[i].rlimits_set) return 10;
     for (size_t i = 0; i < KERNEL_PID_SLOTS; ++i)

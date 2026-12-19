@@ -74,6 +74,14 @@
 //                           process's limits must be what it had, the hard RLIMIT_NOFILE at most
 //                           that, the soft at most the hard, and descriptors given up to the soft
 //                           one: prints "limits own ok", "limits inherited ok" and "PASSED"
+//   snapshot limits-prlimit GO_FILE  forks a child that sleeps 3 s in one nanosleep; prlimit sets
+//                           its RLIMIT_NOFILE to 64 and its hard one, and prints "ready" before the
+//                           child makes another call. Then, once GO_FILE (as for limits) is there,
+//                           the child's limit must be 64, the hard one at most GO_FILE's, and its
+//                           last descriptor 63: prints "limits prlimit ok" and "PASSED"
+//   snapshot limits-none GO_FILE  sets no limit: prints "ready", and once GO_FILE (as for limits)
+//                           is there its RLIMIT_NOFILE must be what it started with, the hard one at
+//                           most GO_FILE's: prints "limits none ok" and "PASSED"
 //
 // Output goes straight to descriptor 1 (dprintf), so that no stdio buffer is in a snapshot.
 
@@ -828,6 +836,40 @@ static int limits(const char *go) {
     return ok ? 0 : 1;
 }
 
+// prlimit on a child blocked in one call: what it changed is the child's after a restore too, though
+// the child made no call between the two.
+static int limits_prlimit(const char *go) {
+    struct rlimit start;
+    if (getrlimit(RLIMIT_NOFILE, &start)) return 1;
+    struct rlimit want = {64, start.rlim_max};
+    pid_t child = fork();
+    if (child == 0) {
+        struct timespec sleep = {3, 0};
+        while (nanosleep(&sleep, &sleep) && errno == EINTR) continue;
+        _exit(limits_kept("prlimit", want, wait_cap(go), NULL) ? 0 : 1);
+    }
+    pause_ms(200); // the child is in nanosleep() by now
+    if (child < 0 || prlimit(child, RLIMIT_NOFILE, &want, NULL)) {
+        dprintf(1, "limits-prlimit: cannot set up (%s)\n", strerror(errno));
+        return 1;
+    }
+    dprintf(1, "ready\n");
+    int status, ok = 1;
+    if (waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status)) ok = 0;
+    if (ok) dprintf(1, "PASSED\n");
+    return ok ? 0 : 1;
+}
+
+// A process that set no limit keeps the ones it started with, the instance's.
+static int limits_none(const char *go) {
+    struct rlimit start;
+    if (getrlimit(RLIMIT_NOFILE, &start)) return 1;
+    dprintf(1, "ready\n");
+    int ok = limits_kept("none", start, wait_cap(go), NULL);
+    if (ok) dprintf(1, "PASSED\n");
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
     last_ns = monotonic_ns();
     if (argc == 2 && !strcmp(argv[1], "lazy-readers")) return lazy_readers();
@@ -848,6 +890,8 @@ int main(int argc, char **argv) {
     if (argc == 4 && !strcmp(argv[1], "fork-later")) return fork_later(argv[2], argv[3]);
     if (argc == 2 && !strcmp(argv[1], "exit-held")) return exit_held();
     if (argc == 3 && !strcmp(argv[1], "limits")) return limits(argv[2]);
+    if (argc == 3 && !strcmp(argv[1], "limits-prlimit")) return limits_prlimit(argv[2]);
+    if (argc == 3 && !strcmp(argv[1], "limits-none")) return limits_none(argv[2]);
     dprintf(2, "usage: snapshot counter N | snapshot lazy-readers | snapshot state GO_FILE | snapshot signal GO_FILE | snapshot names N |"
                " snapshot mapped FILE | snapshot shm GO_FILE | snapshot pipe-capacity GO_FILE SIZE |"
                " snapshot pipe-slots GO_FILE\n");

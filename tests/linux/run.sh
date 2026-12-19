@@ -2464,6 +2464,34 @@ expect_line "$test_name" stdout PASSED
 echo 200 >"$out/$test_name.go"
 expect "$test_name-lower" 0 sh -c 'ulimit -n 200 && exec "$@"' sh $restore --root / "$out/$test_name.snap"
 expect_line "$test_name-lower" stdout PASSED
+# prlimit of a child that waits in one call, snapshotted before it makes another: the restore kept
+# the child's old soft limit, as it had not taken the new one yet.
+echo 0 >"$out/snapshot-limits-prlimit-native.go"
+expect snapshot-limits-prlimit-native 0 "$out/snapshot" limits-prlimit "$out/snapshot-limits-prlimit-native.go"
+expect_line snapshot-limits-prlimit-native stdout PASSED
+test_name=shadow-snapshot-limits-prlimit
+rm -f "$out/$test_name.go"
+snapshot_run "$test_name" ready --cpu x86-64-v2 --root / "$out/snapshot" limits-prlimit "$out/$test_name.go"
+echo 0 >"$out/$test_name.go"
+expect "$test_name" 0 $restore --root / "$out/$test_name.snap"
+expect_line "$test_name" stdout PASSED
+# A process that never set a limit, started under lower limits (1000/4000) than the restore's: the
+# snapshot's process table is of version 9, which has no limits, and the restore gave the process
+# the restorer's hard limit. Its PROCESS section has its own, which the restore keeps now.
+test_name=shadow-snapshot-limits-none
+if [ "$(ulimit -Hn)" != unlimited ] && [ "$(ulimit -Hn)" -le 4000 ]; then
+    selected "$test_name" && printf '%s: skipped (RLIMIT_NOFILE hard limit %s, not above 4000)\n' "$test_name" "$(ulimit -Hn)"
+else
+    rm -f "$out/$test_name.go"
+    (ulimit -Sn 1000 && ulimit -Hn 4000 &&
+        snapshot_run "$test_name" ready --cpu x86-64-v2 --root / "$out/snapshot" limits-none "$out/$test_name.go")
+    echo 0 >"$out/$test_name.go"
+    expect "$test_name" 0 $restore --root / "$out/$test_name.snap"
+    expect_line "$test_name" stdout PASSED
+    echo 200 >"$out/$test_name.go"
+    expect "$test_name-lower" 0 sh -c 'ulimit -n 200 && exec "$@"' sh $restore --root / "$out/$test_name.snap"
+    expect_line "$test_name-lower" stdout PASSED
+fi
 test_name=shadow-snapshot-pipe-capacity
 rm -f "$out/$test_name.go"
 snapshot_run "$test_name" 'ready: capacity 4096' --cpu x86-64-v2 --root / "$out/snapshot" \

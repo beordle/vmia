@@ -100,6 +100,10 @@ enum {
     // string prefix, string url. A restore ignores it; `vmia restore` without --root fetches a root
     // pack from it (refactor/11-snapshot.md, "根从哪里来").
     SNAPSHOT_ROOT_SOURCE = 33,
+    // Optional, after SNAPSHOT_PROCESS: u64 the process's hard RLIMIT_NOFILE (its record's, else the
+    // instance's), which a process table of version 9 does not carry. A reader without it gives the
+    // process its own caller's.
+    SNAPSHOT_LIMITS = 34,
     // Section 14 is the first record in a session envelope, or the System V
     // namespace inside a process image, which always starts with SNAPSHOT_HEADER.
     SNAPSHOT_SYSV_IPC = 14,
