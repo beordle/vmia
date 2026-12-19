@@ -107,6 +107,9 @@ The first public development line. Everything below is new to users of this repo
 
 ### Fixed
 
+- An overlay root (`--upper`, a rootfs pack written to): `chmod` of `/proc/self/fd/N` for an `O_PATH`
+  descriptor of a directory changes the directory, as bionic's `fchmodat(AT_SYMLINK_NOFOLLOW)` does it
+  (it failed with EBADF, and Android's libprocessgroup could not set up `/acct`).
 - x86-64 guests on Linux: a thread that unmaps its own stack and then exits (Android's bionic
   `pthread_exit`) no longer crashes vmia; `setpriority(PRIO_PROCESS, tid)` now sets that thread's
   nice value, as on Linux; an FS- or GS-relative operand with a 32-bit address size (`67` prefix)

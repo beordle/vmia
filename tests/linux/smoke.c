@@ -373,7 +373,27 @@ static void check_transaction(void) {
     report("code-xbegin-abort", ok, "an aborted transaction did not go on at its fallback");
 }
 
+// chmod of a directory through its O_PATH descriptor, as bionic's fchmodat(AT_SYMLINK_NOFOLLOW) does
+// it (Android's libprocessgroup on /acct): fchmod itself is EBADF, chmod of /proc/self/fd/N changes
+// the directory. Leaves its mode as it was.
+static int path_chmod_works(const char *dir) {
+    struct stat before, after;
+    int fd = open(dir, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0 || stat(dir, &before)) return 0;
+    char link[40];
+    snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+    errno = 0;
+    int ok = syscall(SYS_fchmod, fd, 0700) == -1 && errno == EBADF && chmod(link, 0700) == 0 && stat(dir, &after) == 0 &&
+             (after.st_mode & 07777) == 0700 && chmod(link, before.st_mode & 07777) == 0;
+    close(fd);
+    return ok;
+}
+
 static void check_files(void) {
+    char opath[64];
+    snprintf(opath, sizeof(opath), "/tmp/smoke-opath-%d", (int)getpid());
+    report("path-chmod", mkdir(opath, 0755) == 0 && path_chmod_works(opath) && rmdir(opath) == 0,
+           "chmod /proc/self/fd/N of an O_PATH directory");
     int fds[2];
     report("pipe", pipe(fds) == 0, "pipe");
     char buffer[16] = {0};
@@ -744,6 +764,7 @@ static void check_overlay_children(void) {
 static void check_overlay(void) {
     struct statfs root;
     report("overlay-statfs", statfs("/", &root) == 0 && root.f_type == 0x794c7630, "statfs of /");
+    report("overlay-path-chmod", path_chmod_works("/usr"), "chmod /proc/self/fd/N of an O_PATH lower directory");
     struct stat before, after;
     int have_etc = stat("/etc", &before) == 0;
     // Open before the copy-up, it goes on reading the lower file.

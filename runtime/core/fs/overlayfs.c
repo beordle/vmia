@@ -1973,9 +1973,10 @@ static int overlay_set_dir_attribute(void *instance, KernelFsNode node, unsigned
 
 static int directory_statfs(void *object, KernelStatfs *out) { return statfs_upper(((OverlayDir *)object)->fs, out); }
 
+// fchmod's EBADF for an O_PATH descriptor is the system call's (core/fd/sys_file.c); a chmod through
+// /proc/self/fd/N reaches the directory through just such a descriptor.
 static int directory_chmod(void *object, uint32_t mode) {
-    OverlayDir *dir = object;
-    return dir->open_flags & KOPEN_PATH ? -LINUX_EBADF : change_directory(dir, &(Change){.kind = 0, .mode = mode});
+    return change_directory(object, &(Change){.kind = 0, .mode = mode});
 }
 
 static int directory_chown(void *object, uint32_t uid, uint32_t gid, uint32_t mode) {
