@@ -158,6 +158,7 @@ fi
 "$zig" cc -target x86_64-linux-musl -O1 -static -pthread "$here/pushf_steer.c" -o "$out/pushf_steer"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/segment_read.c" -o "$out/segment_read"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/shared_link.c" -o "$out/shared_link"
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/pipe_wake.c" -o "$out/pipe_wake"
 # connect(2) of an AF_INET6 datagram socket to an AF_INET address: its IPv4-mapped peer, as glibc's
 # getaddrinfo needs to order its answers. Self-checking; the native kernel is its oracle.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/udp6_mapped.c" -o "$out/udp6_mapped"
@@ -1291,6 +1292,16 @@ expect_line shared_link-native stdout "shared_link ok"
 expect shadow-shared_link 0 $run --debug shadow-trap-sites=0 --root / "$out/shared_link" 1000000
 expect_line shadow-shared_link stdout "shared_link ok"
 expect_no_line shadow-shared_link stderr ".* exit:[a-z:]* *[0-9]\{6,\} .*"
+# A thread asleep for a pipe another process writes is woken by that process itself, not by its
+# own process's relay thread (14-unix-sockets.md, 7.1): many sleepers, epoll and poll, signals,
+# timeouts, stops; and round trips between two processes (about 2.5 times native's before, 1.2
+# after; the Wine server's calls are such).
+expect pipe_wake-native 0 "$out/pipe_wake" all
+expect_line pipe_wake-native stdout "pipe_wake ok"
+expect shadow-pipe_wake 0 $run --root / "$out/pipe_wake" all
+expect_line shadow-pipe_wake stdout "pipe_wake ok"
+expect shadow-pipe_wake-rt 0 $run --root / "$out/pipe_wake" rt 5000
+expect_line shadow-pipe_wake-rt stdout "rt epoll [0-9]* ns"
 # --debug syscall-stats: each thread's calls, as strace -c (tracing.md); 0: as the thread ends.
 expect shadow-syscall-stats 0 $run --debug syscall-stats=0 --root / "$out/segment_read"
 expect_line shadow-syscall-stats stderr "vmia-syscalls: pid [0-9]* tid [0-9]* in [0-9.]* s: [0-9]* calls; .*writev 1 .*"

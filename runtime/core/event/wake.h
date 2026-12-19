@@ -24,12 +24,26 @@
 #include "core/sched/sched.h"
 
 #include <stdatomic.h>
+#include <stddef.h>
 #include <stdint.h>
 
 typedef struct {
     _Atomic uint32_t in, out;
     _Atomic uint64_t watchers[KERNEL_WAKE_DOORBELLS / 64];
 } KernelWakePoint;
+
+// A guest thread of the doorbell's process that sleeps by itself for what another process notifies
+// (kernel_wake_direct_wait), which that notifier wakes without the relay. `key` is 0 when the slot
+// is free; else the point it sleeps for (its offset in the instance's memory, plus 1), or
+// KERNEL_WAKE_DIRECT_ANY for any point of this process's; a notifier that takes the slot sets
+// KERNEL_WAKE_DIRECT_TAKEN and the key of the point it notified. `seq` is what the sleeper sleeps
+// on, `sleeping` says it does.
+enum { KERNEL_WAKE_DIRECT = 4 };
+#define KERNEL_WAKE_DIRECT_TAKEN UINT32_C(0x80000000)
+#define KERNEL_WAKE_DIRECT_ANY UINT32_C(0x7fffffff)
+typedef struct {
+    _Atomic uint32_t key, seq, sleeping, reserved;
+} KernelWakeDirect;
 
 typedef struct {
     _Atomic int32_t pid; // the guest process it belongs to; 0 when free, -1 while claiming
@@ -38,6 +52,8 @@ typedef struct {
     _Atomic uint32_t ring;
     _Atomic uint32_t sleeping;
     _Atomic uint32_t fanouts, events_seen, waiters_signaled, scheduler_notifies;
+    KernelWakeDirect direct[KERNEL_WAKE_DIRECT];
+    _Atomic uint32_t direct_wakes; // notifications handed to a direct sleeper, the relay skipped
 } KernelWakeDoorbell;
 
 // In the instance's shared memory (core/instance/instance.h). Pointer-free; zeroed is formatted.
@@ -63,11 +79,17 @@ typedef struct {
     // Wakes whoever of host process `host` sleeps on `word` (a doorbell's ring).
     void (*wake)(void *context, int64_t host, _Atomic uint32_t *word);
     // Optional single wait on a shared word by a guest thread. May return
-    // early. Negative duration means no deadline. Uses the same wake as above.
-    void (*wait_ns)(void *context, _Atomic uint32_t *word, uint32_t seen, int64_t duration);
+    // early. Negative duration means no deadline. Uses the same wake as above. Nonzero when the
+    // wait ended for a kick of the calling guest thread (HostThread.host_call's EINTR): the thread
+    // is wanted back in its engine, and the wait is to end, not to sleep again.
+    int (*wait_ns)(void *context, _Atomic uint32_t *word, uint32_t seen, int64_t duration);
     // Runs start->run(start->argument) on a new host thread that takes no guest signal and never
     // ends; `start` is the caller's, for good. 0 or a negative Linux errno.
     int (*thread)(void *context, const KernelWakeThread *start);
+    // Whether guest threads may sleep for a point directly (kernel_wake_direct_wait): `wait_ns`
+    // is a guest thread's sleep, a guest signal ends it, and `wake` wakes any word of the
+    // instance's memory, not only a doorbell's ring.
+    uint8_t direct;
 } KernelWakeHost;
 
 // One watched point in this process.
@@ -82,6 +104,13 @@ typedef struct KernelWakeWatch {
 // The host's default provider (host/linux/host_wake.c and host/win32/wake.c).
 // Darwin supplies its provider explicitly when the worker joins the shared instance.
 const KernelWakeHost *kernel_wake_host(void);
+
+// What the blocker of a direct sleeper calls back with (kernel_wake_direct_wait).
+typedef struct {
+    void *wake; // the KernelWake
+    KernelWakeDoorbell *bell;
+    KernelWakeDirect *slot;
+} KernelWakeDirectSleep;
 
 // A process's view. Only the local index uses addresses, never the shared area.
 enum {
@@ -136,6 +165,14 @@ typedef struct {
     KernelSched *notify_sched;
     KernelSchedWatch relay_watch;
     KernelSchedTimer relay_timer;
+    // The instance's memory, where every point that a direct sleep names lives at the same offset
+    // in each process (kernel_wake_set_shared); size 0: no direct sleep.
+    const char *shared_base;
+    size_t shared_size;
+    // What the wake callback of a direct sleeper's blocker (kernel_wake_direct_wait) is given, one
+    // per slot of this process's doorbell: here, not on the sleeper's stack, since a signaler may
+    // call the callback just after the sleeper has taken it off its blocker.
+    KernelWakeDirectSleep direct_sleeps[KERNEL_WAKE_DIRECT];
 } KernelWake;
 
 void kernel_wake_init(KernelWake *wake, KernelWakeArea *area, KernelProcessTable *table, const KernelWakeHost *host,
@@ -209,6 +246,20 @@ void kernel_wake_unwatch_and_disarm(KernelWake *wake, KernelWakeWatch *watch);
 void kernel_wake_arm(KernelWake *wake, KernelWakePoint *point);
 // This process no longer needs notifications from `point`.
 void kernel_wake_disarm(KernelWake *wake, KernelWakePoint *point);
+// The instance's memory is [base, base + size) in this process, laid out alike in every process of
+// the instance: a point in it can be named across processes (kernel_wake_direct_wait).
+void kernel_wake_set_shared(KernelWake *wake, const void *base, size_t size);
+// A guest thread whose wait is for `point` (its blocker on that point's watch's queue, and maybe on
+// queues of this process; armed, and found not ready), or with `point` NULL for points of the
+// instance's and maybe this process's queues, sleeps here rather than on `blocker`, so that a
+// notifier in another process wakes it itself: one host wake-up, as Linux's, where the relay makes
+// two (refactor/14-unix-sockets.md, 7.1). With the wake the notifier hands it the relay's part for
+// the point it notified, which it does here: that point's queues in this process hear of it, its
+// own blocker's among them. 1 when the wait is over: `blocker` signaled, a signal for the thread,
+// or `deadline_ns` passed; 0 when it was not taken, or not for long (a slot is held a few
+// milliseconds at most): the caller sleeps on `blocker` as it would have.
+int kernel_wake_direct_wait(KernelWake *wake, KernelWakePoint *point, KernelThreadBlocker *blocker,
+                            int64_t deadline_ns);
 // What waiters of `point` wait for changed: GUEST_EVENT_IN, _HUP, _RDHUP and _ERR are the
 // readers' side, GUEST_EVENT_OUT (and _HUP, _ERR) the writers'. Call with no lock held but the
 // caller's own file locks.

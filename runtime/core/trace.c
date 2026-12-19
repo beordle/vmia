@@ -1,5 +1,7 @@
 // Tracing of system calls (--trace) and the names of the system calls it shows.
 #include "guest.h"
+#include "core/event/wake.h"
+#include "core/instance/instance.h"
 #include "core/instance/record.h"
 #include "core/task/clock.h"
 #include "core/task/task.h"
@@ -57,6 +59,13 @@ static void stats_print(const KernelTask *task, GuestMachine machine, KernelSysc
             n += snprintf(line + n, sizeof(line) - (size_t)n, " %s %u %.1fms", linux_syscall_name(machine, best, &category),
                           s->calls[best], (double)s->ns[best] / 1e6);
     }
+    // How its process was woken from other processes: by the relay (fan-outs), or directly.
+    KernelWake *wake = task->process && task->process->instance ? task->process->instance->wake : NULL;
+    int bell = wake && wake->area ? atomic_load(&wake->doorbell) : -1;
+    if (bell >= 0 && n > 0 && (size_t)n < sizeof(line))
+        n += snprintf(line + n, sizeof(line) - (size_t)n, "; doorbell rings %u fan-outs %u direct %u",
+                      atomic_load(&wake->area->doorbells[bell].ring), atomic_load(&wake->area->doorbells[bell].fanouts),
+                      atomic_load(&wake->area->doorbells[bell].direct_wakes));
     if (n > 0 && (size_t)n >= sizeof(line) - 1) n = (int)sizeof(line) - 2;
     if (n > 0) {
         line[n] = '\n';
