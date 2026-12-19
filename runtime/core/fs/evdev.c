@@ -1,10 +1,10 @@
 // /dev/input/event0: the touchscreen over the instance's framebuffer (core/instance/screen.h), as
 // Linux's input core and evdev give a multi-touch screen to user space. Its driver reports fingers
 // with the slots of protocol B (input_mt_slot, input_mt_report_slot_state) and the single-touch
-// pointer that input_mt_report_pointer_emulation derives (BTN_TOUCH, ABS_X, ABS_Y); the input core
-// passes on only what changed, and a frame (ended by SYN_REPORT) only when something did. Every
+// pointer that input_mt_report_pointer_emulation derives (LINUX_BTN_TOUCH, LINUX_ABS_X, LINUX_ABS_Y); the input core
+// passes on only what changed, and a frame (ended by LINUX_SYN_REPORT) only when something did. Every
 // open file is a client of its own: it reads what was reported after it opened, from a cursor in
-// the instance's ring of events, and gets SYN_DROPPED when it fell a ring behind.
+// the instance's ring of events, and gets LINUX_SYN_DROPPED when it fell a ring behind.
 
 #include "core/instance/screen.h"
 #include "core/instance/instance.h"
@@ -18,20 +18,21 @@
 #include <string.h>
 
 enum {
-    EV_SYN = 0x00, EV_KEY = 0x01, EV_ABS = 0x03, EV_MAX = 0x1f,
-    SYN_REPORT = 0, SYN_DROPPED = 3,
-    BTN_TOUCH = 0x14a, KEY_MAX = 0x2ff,
-    ABS_X = 0x00, ABS_Y = 0x01, ABS_MT_SLOT = 0x2f, ABS_MT_POSITION_X = 0x35, ABS_MT_POSITION_Y = 0x36,
-    ABS_MT_TRACKING_ID = 0x39, ABS_MAX = 0x3f,
-    REL_MAX = 0x0f, MSC_MAX = 0x07, SW_MAX = 0x10, LED_MAX = 0x0f, SND_MAX = 0x07, FF_MAX = 0x7f,
-    INPUT_PROP_DIRECT = 0x01, INPUT_PROP_MAX = 0x1f,
-    BUS_VIRTUAL = 0x06,
-    EV_VERSION = 0x010001,
-    TRKID_MAX = 0xffff,
-    IOC_READ = 2u, IOC_WRITE = 1u,
+    LINUX_EV_SYN = 0x00, LINUX_EV_KEY = 0x01, LINUX_EV_ABS = 0x03, LINUX_EV_MAX = 0x1f,
+    LINUX_SYN_REPORT = 0, LINUX_SYN_DROPPED = 3,
+    LINUX_BTN_TOUCH = 0x14a, LINUX_KEY_MAX = 0x2ff,
+    LINUX_ABS_X = 0x00, LINUX_ABS_Y = 0x01, LINUX_ABS_MT_SLOT = 0x2f,
+    LINUX_ABS_MT_POSITION_X = 0x35, LINUX_ABS_MT_POSITION_Y = 0x36, LINUX_ABS_MT_TRACKING_ID = 0x39, LINUX_ABS_MAX = 0x3f,
+    LINUX_REL_MAX = 0x0f, LINUX_MSC_MAX = 0x07, LINUX_SW_MAX = 0x10, LINUX_LED_MAX = 0x0f, LINUX_SND_MAX = 0x07,
+    LINUX_FF_MAX = 0x7f,
+    LINUX_INPUT_PROP_DIRECT = 0x01, LINUX_INPUT_PROP_MAX = 0x1f,
+    LINUX_BUS_VIRTUAL = 0x06,
+    LINUX_EV_VERSION = 0x010001,
+    LINUX_TRKID_MAX = 0xffff,
+    EVDEV_IOC_READ = 2u, EVDEV_IOC_WRITE = 1u,
 };
 
-#define IOC(dir, nr, size) (((uint32_t)(dir) << 30) | ((uint32_t)(size) << 16) | (0x45u << 8) | (uint32_t)(nr))
+#define EVDEV_IOC(dir, nr, size) (((uint32_t)(dir) << 30) | ((uint32_t)(size) << 16) | (0x45u << 8) | (uint32_t)(nr))
 
 static const char device_name[] = "VMIA touchscreen";
 
@@ -48,16 +49,16 @@ static KernelScreen *lock_screen(Instance *instance) {
 
 static void unlock_screen(KernelScreen *screen) { kernel_ptable_unlock_word(&screen->lock); }
 
-static int is_mt_axis(uint16_t code) { return code == ABS_MT_POSITION_X || code == ABS_MT_POSITION_Y || code == ABS_MT_TRACKING_ID; }
+static int is_mt_axis(uint16_t code) { return code == LINUX_ABS_MT_POSITION_X || code == LINUX_ABS_MT_POSITION_Y || code == LINUX_ABS_MT_TRACKING_ID; }
 
 // The axes the touchscreen has, with their ranges (struct input_absinfo's minimum and maximum).
 static int axis_range(const KernelScreen *screen, uint16_t code, int32_t *minimum, int32_t *maximum) {
     *minimum = 0;
     switch (code) {
-    case ABS_X: case ABS_MT_POSITION_X: *maximum = (int32_t)screen->width - 1; return 1;
-    case ABS_Y: case ABS_MT_POSITION_Y: *maximum = (int32_t)screen->height - 1; return 1;
-    case ABS_MT_SLOT: *maximum = KERNEL_TOUCH_SLOTS - 1; return 1;
-    case ABS_MT_TRACKING_ID: *maximum = TRKID_MAX; return 1;
+    case LINUX_ABS_X: case LINUX_ABS_MT_POSITION_X: *maximum = (int32_t)screen->width - 1; return 1;
+    case LINUX_ABS_Y: case LINUX_ABS_MT_POSITION_Y: *maximum = (int32_t)screen->height - 1; return 1;
+    case LINUX_ABS_MT_SLOT: *maximum = KERNEL_TOUCH_SLOTS - 1; return 1;
+    case LINUX_ABS_MT_TRACKING_ID: *maximum = LINUX_TRKID_MAX; return 1;
     }
     return 0;
 }
@@ -73,27 +74,27 @@ static void queue(KernelScreen *screen, uint16_t type, uint16_t code, int32_t va
 static int handle_event(KernelScreen *screen, uint16_t type, uint16_t code, int32_t value, int64_t now) {
     int32_t minimum, maximum;
     switch (type) {
-    case EV_KEY:
-        if (code != BTN_TOUCH || (value != 0 && value != 1) || screen->touching == (uint8_t)value) return 0;
+    case LINUX_EV_KEY:
+        if (code != LINUX_BTN_TOUCH || (value != 0 && value != 1) || screen->touching == (uint8_t)value) return 0;
         screen->touching = (uint8_t)value;
         break;
-    case EV_ABS:
+    case LINUX_EV_ABS:
         if (!axis_range(screen, code, &minimum, &maximum)) return 0;
-        if (code == ABS_MT_SLOT) {
+        if (code == LINUX_ABS_MT_SLOT) {
             // A slot out of range is ignored, as input_handle_abs_event ignores it.
             if (value < 0 || value >= KERNEL_TOUCH_SLOTS || value == screen->slot) return 0;
             screen->slot = value;
             break;
         }
         if (is_mt_axis(code)) {
-            int32_t *at = code == ABS_MT_TRACKING_ID ? &screen->tracking[screen->slot]
-                          : code == ABS_MT_POSITION_X ? &screen->slot_x[screen->slot]
+            int32_t *at = code == LINUX_ABS_MT_TRACKING_ID ? &screen->tracking[screen->slot]
+                          : code == LINUX_ABS_MT_POSITION_X ? &screen->slot_x[screen->slot]
                                                       : &screen->slot_y[screen->slot];
             if (*at == value) return 0;
             *at = value;
             break;
         }
-        int32_t *at = code == ABS_X ? &screen->abs_x : &screen->abs_y;
+        int32_t *at = code == LINUX_ABS_X ? &screen->abs_x : &screen->abs_y;
         if (*at == value) return 0;
         *at = value;
         break;
@@ -122,30 +123,30 @@ int kernel_touch_report(Instance *instance, const KernelTouchPoint *points, unsi
             int32_t y = clamp(points[slot].y, (int32_t)screen->height - 1);
             moved = !was_down || screen->slot_x[slot] != x || screen->slot_y[slot] != y;
             if (!moved) continue;
-            changed |= handle_event(screen, EV_ABS, ABS_MT_SLOT, (int32_t)slot, now);
+            changed |= handle_event(screen, LINUX_EV_ABS, LINUX_ABS_MT_SLOT, (int32_t)slot, now);
             if (!was_down) {
                 int32_t id = screen->next_tracking;
-                screen->next_tracking = (screen->next_tracking + 1) & TRKID_MAX;
-                changed |= handle_event(screen, EV_ABS, ABS_MT_TRACKING_ID, id, now);
+                screen->next_tracking = (screen->next_tracking + 1) & LINUX_TRKID_MAX;
+                changed |= handle_event(screen, LINUX_EV_ABS, LINUX_ABS_MT_TRACKING_ID, id, now);
             }
-            changed |= handle_event(screen, EV_ABS, ABS_MT_POSITION_X, x, now);
-            changed |= handle_event(screen, EV_ABS, ABS_MT_POSITION_Y, y, now);
+            changed |= handle_event(screen, LINUX_EV_ABS, LINUX_ABS_MT_POSITION_X, x, now);
+            changed |= handle_event(screen, LINUX_EV_ABS, LINUX_ABS_MT_POSITION_Y, y, now);
         } else {
-            changed |= handle_event(screen, EV_ABS, ABS_MT_SLOT, (int32_t)slot, now);
-            changed |= handle_event(screen, EV_ABS, ABS_MT_TRACKING_ID, -1, now);
+            changed |= handle_event(screen, LINUX_EV_ABS, LINUX_ABS_MT_SLOT, (int32_t)slot, now);
+            changed |= handle_event(screen, LINUX_EV_ABS, LINUX_ABS_MT_TRACKING_ID, -1, now);
         }
     }
-    // input_mt_report_pointer_emulation: BTN_TOUCH while any finger is down, and the first one's
-    // position as ABS_X and ABS_Y.
+    // input_mt_report_pointer_emulation: LINUX_BTN_TOUCH while any finger is down, and the first one's
+    // position as LINUX_ABS_X and LINUX_ABS_Y.
     int first = -1;
     for (unsigned slot = 0; slot < KERNEL_TOUCH_SLOTS && first < 0; ++slot)
         if (screen->tracking[slot] >= 0) first = (int)slot;
-    changed |= handle_event(screen, EV_KEY, BTN_TOUCH, first >= 0, now);
+    changed |= handle_event(screen, LINUX_EV_KEY, LINUX_BTN_TOUCH, first >= 0, now);
     if (first >= 0) {
-        changed |= handle_event(screen, EV_ABS, ABS_X, screen->slot_x[first], now);
-        changed |= handle_event(screen, EV_ABS, ABS_Y, screen->slot_y[first], now);
+        changed |= handle_event(screen, LINUX_EV_ABS, LINUX_ABS_X, screen->slot_x[first], now);
+        changed |= handle_event(screen, LINUX_EV_ABS, LINUX_ABS_Y, screen->slot_y[first], now);
     }
-    if (changed) queue(screen, EV_SYN, SYN_REPORT, 0, now);
+    if (changed) queue(screen, LINUX_EV_SYN, LINUX_SYN_REPORT, 0, now);
     unlock_screen(screen);
     if (changed && instance->wake) kernel_wake_notify(instance->wake, &screen->changed, GUEST_EVENT_IN);
     return 0;
@@ -212,9 +213,9 @@ static int64_t evdev_read(void *object, void *buffer, size_t length, unsigned op
     while (done + size <= length && pending(file, screen, &dropped)) {
         if (dropped) {
             // evdev's __pass_event: the client's queue overflowed, the newest event stays after
-            // SYN_DROPPED.
+            // LINUX_SYN_DROPPED.
             file->cursor = screen->head - 1;
-            put_event(file, (unsigned char *)buffer + done, size, kernel_clock_monotonic_ns(), EV_SYN, SYN_DROPPED, 0);
+            put_event(file, (unsigned char *)buffer + done, size, kernel_clock_monotonic_ns(), LINUX_EV_SYN, LINUX_SYN_DROPPED, 0);
         } else {
             const KernelInputEvent *event = &screen->events[file->cursor % KERNEL_TOUCH_EVENTS];
             put_event(file, (unsigned char *)buffer + done, size, event->time_ns, event->type, event->code,
@@ -247,12 +248,12 @@ static int64_t evdev_write(void *object, const void *buffer, size_t length, unsi
         memcpy(&type, at + size - 8, 2);
         memcpy(&code, at + size - 6, 2);
         memcpy(&value, at + size - 4, 4);
-        if (type == EV_SYN && code == SYN_REPORT) {
+        if (type == LINUX_EV_SYN && code == LINUX_SYN_REPORT) {
             // input_handle_event passes a report on only after something to report.
             uint64_t last = screen->head ? screen->head - 1 : 0;
-            if (screen->head && !(screen->events[last % KERNEL_TOUCH_EVENTS].type == EV_SYN &&
-                                  screen->events[last % KERNEL_TOUCH_EVENTS].code == SYN_REPORT)) {
-                queue(screen, EV_SYN, SYN_REPORT, 0, now);
+            if (screen->head && !(screen->events[last % KERNEL_TOUCH_EVENTS].type == LINUX_EV_SYN &&
+                                  screen->events[last % KERNEL_TOUCH_EVENTS].code == LINUX_SYN_REPORT)) {
+                queue(screen, LINUX_EV_SYN, LINUX_SYN_REPORT, 0, now);
                 queued = 1;
             }
         } else {
@@ -314,64 +315,64 @@ static int64_t evdev_ioctl(void *object, const GuestMemory *memory, uint32_t req
     int32_t value = 0, info[6] = {0};
     int32_t slots[1 + KERNEL_TOUCH_SLOTS] = {0};
     enum { NONE, BITS, INT, ABSINFO, SLOTS, NAME, NOSTRING } reply = NONE;
-    if (dir == IOC_READ && nr == 0x01 && size == 4) {
-        value = EV_VERSION;
+    if (dir == EVDEV_IOC_READ && nr == 0x01 && size == 4) {
+        value = LINUX_EV_VERSION;
         reply = INT;
-    } else if (dir == IOC_READ && nr == 0x02 && size == 8) {
-        uint16_t id[4] = {BUS_VIRTUAL, 0, 0, 0};
+    } else if (dir == EVDEV_IOC_READ && nr == 0x02 && size == 8) {
+        uint16_t id[4] = {LINUX_BUS_VIRTUAL, 0, 0, 0};
         memcpy(info, id, sizeof(id));
         reply = ABSINFO, size = 8;
-    } else if (dir == IOC_READ && nr == 0x03 && size == 8) {
+    } else if (dir == EVDEV_IOC_READ && nr == 0x03 && size == 8) {
         result = -LINUX_ENOSYS; // EVIOCGREP: no autorepeat (EV_REP)
-    } else if (dir == IOC_READ && nr == 0x06) {
+    } else if (dir == EVDEV_IOC_READ && nr == 0x06) {
         reply = NAME;
-    } else if (dir == IOC_READ && (nr == 0x07 || nr == 0x08)) {
+    } else if (dir == EVDEV_IOC_READ && (nr == 0x07 || nr == 0x08)) {
         reply = NOSTRING; // EVIOCGPHYS, EVIOCGUNIQ: the driver gives none
-    } else if (dir == IOC_READ && nr == 0x09) {
-        set_bit(bits, INPUT_PROP_DIRECT);
-        max = INPUT_PROP_MAX, reply = BITS;
-    } else if (dir == IOC_READ && nr == 0x0a) {
+    } else if (dir == EVDEV_IOC_READ && nr == 0x09) {
+        set_bit(bits, LINUX_INPUT_PROP_DIRECT);
+        max = LINUX_INPUT_PROP_MAX, reply = BITS;
+    } else if (dir == EVDEV_IOC_READ && nr == 0x0a) {
         // EVIOCGMTSLOTS: the code asked for, then each slot's value of it.
         if (size < 4) result = -LINUX_EINVAL;
         else reply = SLOTS;
-    } else if (dir == IOC_READ && nr == 0x18) {
-        if (screen->touching) set_bit(bits, BTN_TOUCH);
-        max = KEY_MAX, reply = BITS;
-    } else if (dir == IOC_READ && (nr == 0x19 || nr == 0x1a || nr == 0x1b)) {
-        max = nr == 0x19 ? LED_MAX : nr == 0x1a ? SND_MAX : SW_MAX, reply = BITS; // none on
-    } else if (dir == IOC_READ && nr >= 0x20 && nr < 0x20 + EV_MAX + 1) {
+    } else if (dir == EVDEV_IOC_READ && nr == 0x18) {
+        if (screen->touching) set_bit(bits, LINUX_BTN_TOUCH);
+        max = LINUX_KEY_MAX, reply = BITS;
+    } else if (dir == EVDEV_IOC_READ && (nr == 0x19 || nr == 0x1a || nr == 0x1b)) {
+        max = nr == 0x19 ? LINUX_LED_MAX : nr == 0x1a ? LINUX_SND_MAX : LINUX_SW_MAX, reply = BITS; // none on
+    } else if (dir == EVDEV_IOC_READ && nr >= 0x20 && nr < 0x20 + LINUX_EV_MAX + 1) {
         switch (nr - 0x20) {
-        case 0: set_bit(bits, EV_SYN), set_bit(bits, EV_KEY), set_bit(bits, EV_ABS), max = EV_MAX; break;
-        case EV_KEY: set_bit(bits, BTN_TOUCH), max = KEY_MAX; break;
-        case EV_ABS:
-            set_bit(bits, ABS_X), set_bit(bits, ABS_Y), set_bit(bits, ABS_MT_SLOT);
-            set_bit(bits, ABS_MT_POSITION_X), set_bit(bits, ABS_MT_POSITION_Y), set_bit(bits, ABS_MT_TRACKING_ID);
-            max = ABS_MAX;
+        case 0: set_bit(bits, LINUX_EV_SYN), set_bit(bits, LINUX_EV_KEY), set_bit(bits, LINUX_EV_ABS), max = LINUX_EV_MAX; break;
+        case LINUX_EV_KEY: set_bit(bits, LINUX_BTN_TOUCH), max = LINUX_KEY_MAX; break;
+        case LINUX_EV_ABS:
+            set_bit(bits, LINUX_ABS_X), set_bit(bits, LINUX_ABS_Y), set_bit(bits, LINUX_ABS_MT_SLOT);
+            set_bit(bits, LINUX_ABS_MT_POSITION_X), set_bit(bits, LINUX_ABS_MT_POSITION_Y), set_bit(bits, LINUX_ABS_MT_TRACKING_ID);
+            max = LINUX_ABS_MAX;
             break;
-        case 0x02: max = REL_MAX; break;
-        case 0x04: max = MSC_MAX; break;
-        case 0x05: max = SW_MAX; break;
-        case 0x11: max = LED_MAX; break;
-        case 0x12: max = SND_MAX; break;
-        case 0x15: max = FF_MAX; break;
+        case 0x02: max = LINUX_REL_MAX; break;
+        case 0x04: max = LINUX_MSC_MAX; break;
+        case 0x05: max = LINUX_SW_MAX; break;
+        case 0x11: max = LINUX_LED_MAX; break;
+        case 0x12: max = LINUX_SND_MAX; break;
+        case 0x15: max = LINUX_FF_MAX; break;
         default: max = 0; break;
         }
         reply = BITS;
-        if (nr - 0x20 != 0 && nr - 0x20 != EV_KEY && nr - 0x20 != EV_ABS && !max) result = -LINUX_EINVAL;
+        if (nr - 0x20 != 0 && nr - 0x20 != LINUX_EV_KEY && nr - 0x20 != LINUX_EV_ABS && !max) result = -LINUX_EINVAL;
         if (result == -LINUX_EINVAL) reply = NONE;
-    } else if (dir == IOC_READ && nr >= 0x40 && nr <= 0x40 + ABS_MAX && size >= 24) {
+    } else if (dir == EVDEV_IOC_READ && nr >= 0x40 && nr <= 0x40 + LINUX_ABS_MAX && size >= 24) {
         uint16_t code = (uint16_t)(nr - 0x40);
         int32_t minimum, maximum;
         if (!axis_range(screen, code, &minimum, &maximum)) {
             result = -LINUX_EINVAL;
         } else {
             // The value of an MT axis but the slot is not the device's: it is each slot's.
-            info[0] = code == ABS_X ? screen->abs_x : code == ABS_Y ? screen->abs_y
-                      : code == ABS_MT_SLOT ? screen->slot : 0;
+            info[0] = code == LINUX_ABS_X ? screen->abs_x : code == LINUX_ABS_Y ? screen->abs_y
+                      : code == LINUX_ABS_MT_SLOT ? screen->slot : 0;
             info[1] = minimum, info[2] = maximum;
             reply = ABSINFO, size = 24;
         }
-    } else if (dir == IOC_WRITE && nr == 0x90 && size == 4) { // EVIOCGRAB
+    } else if (dir == EVDEV_IOC_WRITE && nr == 0x90 && size == 4) { // EVIOCGRAB
         if (argument) {
             result = screen->grab ? -LINUX_EBUSY : 0;
             if (!result) screen->grab = file->id;
@@ -379,13 +380,13 @@ static int64_t evdev_ioctl(void *object, const GuestMemory *memory, uint32_t req
             result = screen->grab == file->id ? 0 : -LINUX_EINVAL;
             if (!result) screen->grab = 0;
         }
-    } else if (dir == IOC_WRITE && nr == 0x91 && size == 4) { // EVIOCREVOKE
+    } else if (dir == EVDEV_IOC_WRITE && nr == 0x91 && size == 4) { // EVIOCREVOKE
         result = argument ? -LINUX_EINVAL : 0;
         if (!result) {
             if (screen->grab == file->id) screen->grab = 0;
             file->revoked = 1;
         }
-    } else if (dir == IOC_WRITE && nr == 0xa0 && size == 4) {
+    } else if (dir == EVDEV_IOC_WRITE && nr == 0xa0 && size == 4) {
         reply = NONE;
         result = 1; // EVIOCSCLOCKID: read below, without the lock
     }
@@ -395,14 +396,14 @@ static int64_t evdev_ioctl(void *object, const GuestMemory *memory, uint32_t req
         if (guest_copy_in(memory, argument, &code, 4)) return -LINUX_EFAULT;
         screen = lock_screen(file->instance);
         if (!screen) return -LINUX_ENODEV;
-        if (code < ABS_MT_POSITION_X || !is_mt_axis((uint16_t)code)) {
+        if (code < LINUX_ABS_MT_POSITION_X || !is_mt_axis((uint16_t)code)) {
             unlock_screen(screen);
             return -LINUX_EINVAL;
         }
         slots[0] = (int32_t)code;
         for (unsigned slot = 0; slot < KERNEL_TOUCH_SLOTS; ++slot)
-            slots[1 + slot] = code == ABS_MT_TRACKING_ID ? screen->tracking[slot]
-                              : code == ABS_MT_POSITION_X ? screen->slot_x[slot] : screen->slot_y[slot];
+            slots[1 + slot] = code == LINUX_ABS_MT_TRACKING_ID ? screen->tracking[slot]
+                              : code == LINUX_ABS_MT_POSITION_X ? screen->slot_x[slot] : screen->slot_y[slot];
     }
     unlock_screen(screen);
     switch (reply) {
@@ -417,7 +418,7 @@ static int64_t evdev_ioctl(void *object, const GuestMemory *memory, uint32_t req
     }
     case NONE: break;
     }
-    if (dir == IOC_WRITE && nr == 0xa0 && size == 4) {
+    if (dir == EVDEV_IOC_WRITE && nr == 0xa0 && size == 4) {
         int32_t clock;
         if (guest_copy_in(memory, argument, &clock, 4)) return -LINUX_EFAULT;
         if (clock != KERNEL_CLOCK_REALTIME && clock != KERNEL_CLOCK_MONOTONIC && clock != KERNEL_CLOCK_BOOTTIME)
