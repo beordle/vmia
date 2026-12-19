@@ -81,19 +81,21 @@ int kernel_text_share_directory(KernelGeneratedText *text, const char *path, con
 int kernel_text_adopt_directory(KernelGeneratedText *text, struct Instance *instance, KernelObjectId id, char *path,
                                 size_t cap, KernelDirectoryName *name);
 // Where the description is: its position (the text's offset) and how many times any of its holders
-// read it from position 0 (`rewinds`), which a holder that lists the directory for itself compares
+// read it on from position 0 (`rewinds`), which a holder that lists the directory for itself compares
 // with the count it listed at (Linux's overlayfs lists a directory again at position 0, for every
-// holder of the struct file). Read together; with `rewind`, the count is raised first (a read from
-// position 0). An unshared text's count is 0: its process is its one reader.
+// holder of the struct file). Read together. An unshared text's count is 0: its process is its one
+// reader.
 typedef struct {
     int64_t position;
     uint64_t rewinds;
 } KernelDirectoryMark;
-int kernel_text_directory_mark(KernelGeneratedText *text, int rewind, KernelDirectoryMark *out);
+int kernel_text_directory_mark(KernelGeneratedText *text, KernelDirectoryMark *out);
 // The position becomes `next` if the mark is still *expected, at once for every holder of the
-// description, as getdents moves it under Linux's f_pos_lock: 1; 0 with *expected the mark now,
-// where another holder moved it or read from 0 meanwhile (the caller reads again from there); or a
-// negative errno.
+// description, as getdents moves it under Linux's f_pos_lock, and a move from position 0 counts one
+// rewind more in the same step (expected->rewinds: the new count): 1; 0 with *expected the mark
+// now, where another holder moved it or read on from 0 meanwhile (the caller reads again from
+// there); or a negative errno. Of holders that read from 0 at once, one moves and the others read on
+// after it, as under f_pos_lock: none undoes another's read.
 int kernel_text_move(KernelGeneratedText *text, KernelDirectoryMark *expected, int64_t next);
 // F_SETFL of such a directory, as Linux's setfl: O_APPEND, O_NONBLOCK and O_NOATIME change, the rest
 // stays; O_DIRECT is EINVAL (a directory has no direct I/O).
@@ -102,6 +104,11 @@ int kernel_text_directory_set_flags(KernelGeneratedText *text, unsigned flags);
 // acted at the open alone (O_CREAT, O_EXCL, O_NOCTTY, O_TRUNC, O_CLOEXEC), O_LARGEFILE as a 64-bit
 // kernel forces it; with O_PATH, O_DIRECTORY and O_NOFOLLOW alone.
 unsigned kernel_directory_status_flags(uint64_t kflags);
+// Whether a directory may be opened with `kflags`, as Linux decides it (do_open, may_open,
+// do_dentry_open): -EISDIR to write it, truncate it (O_TRUNC asks for write access, even with
+// O_RDONLY) or create it, then -EINVAL for O_DIRECT, which no directory can do; 0 otherwise and for
+// O_PATH, which takes none of these.
+int kernel_directory_open_error(uint64_t kflags);
 // KernelFileOps.share's identity of such a directory.
 enum { KERNEL_SHARED_DIRECTORY = 1 };
 // Snapshot: the file as a generated file (KERNEL_SNAPSHOT_FILE_GENERATED): its text, read as far as

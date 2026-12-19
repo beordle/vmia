@@ -1244,14 +1244,15 @@ static int directory_stat(void *object, KernelStat *out) {
 // same in every listing, whatever names were made or removed between them: a name that stays is
 // read once, as on Linux, whichever holder reads on. (Linux's overlayfs keeps one merged listing
 // on the struct file and counts in it; the processes here have no memory in common for one.)
-// Linux lists again at position 0 (ovl_iterate), so every read from the start, by any holder,
-// counts one more rewind in the description's shared text under the instance tmpfs's lock
-// (kernel_text_directory_mark), and a process whose listing was taken at an older count lists
-// again before it reads on: no holder reads on from a listing older than the last rewind, so a
-// name removed before it is never read. A holder that only reads on where another left the
-// position does not list again (the names that stay are where they were, by cookie); names made
-// since that holder's listing may then be missed, which POSIX leaves open (readdir). The
-// cookie is a hash of the name, as ext4's d_off is: two names of one cookie are never parted by
+// Linux lists again at position 0 (ovl_iterate), so a holder at position 0 lists afresh, and its
+// move from 0 counts one more rewind in the description's shared text, in the same step under the
+// instance tmpfs's lock (kernel_text_move); a process whose listing was taken at an older count
+// lists again before it reads on: no holder reads on from a listing older than the last rewind, so
+// a name removed before it is never read. Holders that read from 0 at once do not undo each other:
+// one moves, and the others, whose moves fail, read on after it, as under f_pos_lock. A holder
+// that only reads on where another left the position does not list again (the names that stay are
+// where they were, by cookie); names made since that holder's listing may then be missed, which
+// POSIX leaves open (readdir). The cookie is a hash of the name, as ext4's d_off is: two names of one cookie are never parted by
 // the end of a getdents but the first's (refactor/14-unix-sockets.md, section 6).
 
 static int64_t name_cookie(const char *name) {
@@ -1352,18 +1353,14 @@ static int64_t read_directory_locked(OverlayDir *dir, void *buffer, size_t capac
     if (directory_flags_locked(dir) & KOPEN_PATH) return -LINUX_EBADF;
     if (!dir->node) return -LINUX_ENOENT; // removed, as Linux's IS_DEADDIR
     KernelDirectoryMark mark;
-    int error = kernel_text_directory_mark(&dir->text, 0, &mark);
+    int error = kernel_text_directory_mark(&dir->text, &mark);
     for (;;) {
         if (error) return error;
-        if (!mark.position) {
+        if (!mark.position || (dir->listed && mark.rewinds != dir->rewinds)) {
             // A read from the start, by whichever holder of the description: the directory as it
-            // is now, for every holder (Linux's overlayfs lists it again at position 0, ovl_iterate).
-            if ((error = kernel_text_directory_mark(&dir->text, 1, &mark))) return error;
-            if (mark.position) continue; // another holder read meanwhile
-            listing_free(&dir->listing);
-            dir->listed = 0;
-        } else if (dir->listed && mark.rewinds != dir->rewinds) {
-            // Another holder read from the start since this one listed it.
+            // is now (Linux's overlayfs lists it again at position 0, ovl_iterate), which the move
+            // from 0 counts for every holder. Or another holder read on from the start since this
+            // one listed it.
             listing_free(&dir->listing);
             dir->listed = 0;
         }
@@ -1381,6 +1378,7 @@ static int64_t read_directory_locked(OverlayDir *dir, void *buffer, size_t capac
         // As under Linux's f_pos_lock, whichever holder of the description reads: from where it
         // is, which another process may have moved (or read from the start) since it was read.
         int moved = kernel_text_move(&dir->text, &mark, next);
+        if (moved > 0) dir->rewinds = mark.rewinds; // counted one more if it read on from 0
         if (moved) return moved < 0 ? moved : written;
     }
 }
@@ -1443,11 +1441,14 @@ static int directory_set_flags(void *object, unsigned flags) {
     return error;
 }
 
-// Where directory `node` is now, "" for the root; -ENOENT once it has no name (removed), with the
-// last path this process knew it by. A directory that can have moved has an upper layer (only upper
-// directories are renamed, and what is below one is upper too), which knows where it is, or that
-// it has no name any more (KernelFsOps.describe), whether or not this process has heard of the move
-// yet (refresh waits for the cache's generation).
+// Where directory `node` is now, "" for the root; -ENOENT once it has no name (removed), with its
+// last path. A directory that can have moved has an upper layer (only upper directories are
+// renamed, and what is below one is upper too), which knows where it is (KernelFsOps.describe),
+// whether or not this process has heard of the move yet (refresh waits for the cache's
+// generation), and, by its status (no link left), whether its name was removed. Removal is the
+// layer's status, never guessed from the path: a host directory removed is described by its last
+// name and the host's " (deleted)", which is no part of a path, but a live directory may have a
+// name that ends so.
 static int path_now(KernelOverlayFs *fs, OverlayNode *node, char out[KERNEL_PATH_MAX]) {
     View view;
     int error = view_load(fs, node, &view);
@@ -1457,7 +1458,13 @@ static int path_now(KernelOverlayFs *fs, OverlayNode *node, char out[KERNEL_PATH
                                                         : -LINUX_ENOTSUP;
     if (!error) {
         if (out[0] == '/') memmove(out, out + 1, strlen(out));
-        return 0;
+        KernelStat status;
+        if (!at->ops->stat || at->ops->stat(at->fs, view.layers[0], "", 1, &status) || status.nlink) return 0;
+        static const char deleted[] = " (deleted)";
+        size_t length = strlen(out);
+        if (length >= sizeof(deleted) - 1 && !strcmp(out + length - (sizeof(deleted) - 1), deleted))
+            out[length - (sizeof(deleted) - 1)] = 0;
+        return -LINUX_ENOENT;
     }
     int length = snprintf(out, KERNEL_PATH_MAX, "%s", view.path);
     if (length < 0 || length >= KERNEL_PATH_MAX) return -LINUX_ENAMETOOLONG;
@@ -1527,6 +1534,7 @@ static void directory_close(void *object) {
 }
 
 static const KernelFileOps directory_ops = {
+    .no_fasync = 1,
     .scope = KSCOPE_PROCESS,
     .read = directory_read,
     .lseek = directory_lseek,
@@ -1669,8 +1677,8 @@ static int open_entry(void *instance, KernelFsNode node, const char *path, uint6
         error = -LINUX_EEXIST;
     } else if (is_directory(status)) {
         // core/ checked that the caller may (core/fd/sys_file.c, "Permissions").
-        if (!path_only && (access != KOPEN_RDONLY || create)) error = -LINUX_EISDIR;
-        else error = open_directory(fs, at.full, at.generation, &found, kflags, out);
+        if (!(error = kernel_directory_open_error(kflags)))
+            error = open_directory(fs, at.full, at.generation, &found, kflags, out);
     } else if (kflags & KOPEN_DIRECTORY) {
         error = -LINUX_ENOTDIR;
     } else {

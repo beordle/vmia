@@ -2866,6 +2866,20 @@ static void check_async_io(void) {
         close(channel[1]);
     }
 
+    // A file without a fasync operation never has O_ASYNC (Linux's setfl leaves FASYNC to
+    // ->fasync): F_SETFL keeps it clear, and FIOASYNC to set it is ENOTTY, to clear it 0. An
+    // eventfd, an epoll file and a generated file of /proc.
+    int none[3] = {eventfd(0, 0), epoll_create1(0), open("/proc/self/status", O_RDONLY)};
+    int no_async = 1;
+    for (int index = 0; index < 3; ++index) {
+        int flags = none[index] >= 0 ? fcntl(none[index], F_GETFL) : -1;
+        no_async = no_async && flags >= 0 && fcntl(none[index], F_SETFL, flags | O_ASYNC) == 0 &&
+                   fcntl(none[index], F_GETFL) == flags && ioctl(none[index], FIOASYNC, &one) == -1 &&
+                   errno == ENOTTY && ioctl(none[index], FIOASYNC, &zero) == 0 && fcntl(none[index], F_GETFL) == flags;
+        if (none[index] >= 0) close(none[index]);
+    }
+    report("async-none", no_async, "O_ASYNC set on an eventfd, an epoll file or /proc/self/status");
+
     // A pipe a child writes to: its reader gets F_SETSIG's signal with the reader's descriptor.
     int on = fcntl(ends[0], F_SETOWN, getpid()) == 0 && fcntl(ends[0], F_SETSIG, SIGIO) == 0 &&
              fcntl(ends[0], F_SETFL, fcntl(ends[0], F_GETFL) | O_ASYNC) == 0 &&

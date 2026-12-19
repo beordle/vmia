@@ -981,11 +981,7 @@ static int describe_fd(const DirFs *fs, int fd, char *out, size_t cap) {
     return 0;
 }
 
-// A directory removed since (no link left: the host's mark of it in /proc, " (deleted)", is no
-// part of a path) has no path: -ENOENT, which the host's status says, not its name.
 static int fs_describe(void *opaque, KernelFsNode node, char *out, size_t cap) {
-    struct stat status;
-    if (!fstat((int)node.handle, &status) && status.st_nlink == 0) return -LINUX_ENOENT;
     return describe_fd(opaque, (int)node.handle, out, cap);
 }
 

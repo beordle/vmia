@@ -275,11 +275,11 @@ int kernel_tmpfs_text_create(struct Instance *instance, const void *text, size_t
 // the new). 0 or a negative errno.
 int kernel_tmpfs_text_write(const GuestFdResource *resource, size_t at, const void *text, size_t size);
 // Its description's offset and the count the text holds at byte `at` (a uint64_t of the host's), read
-// together, the count raised by one first with `bump`: at once for every process that holds the
-// description. 0 or a negative errno.
-int kernel_tmpfs_text_mark(const GuestFdResource *resource, size_t at, int bump, int64_t *offset, uint64_t *count);
-// Its description's offset becomes `next` if it is still *offset and the count at `at` still *count:
-// 1; 0 with both as they are now; or a negative errno.
+// together, at once for every process that holds the description. 0 or a negative errno.
+int kernel_tmpfs_text_mark(const GuestFdResource *resource, size_t at, int64_t *offset, uint64_t *count);
+// Its description's offset becomes `next` if it is still *offset and the count at `at` still *count,
+// and a move from offset 0 raises the count by one in the same step (*count: the new count): 1; 0
+// with both as they are now; or a negative errno.
 int kernel_tmpfs_text_move(const GuestFdResource *resource, size_t at, int64_t *offset, uint64_t *count, int64_t next);
 // ---- System V shared memory (core/ipc/sysvipc.h) ------------------------------------------------
 //

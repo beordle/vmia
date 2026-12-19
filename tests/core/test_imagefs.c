@@ -307,7 +307,11 @@ static void test_open_flags(void) {
     CHECK_EQ(open_errno("etc/passwd", KOPEN_CREAT), 0); // nothing to create
     CHECK_EQ(open_errno("etc", KOPEN_WRONLY), -LINUX_EISDIR);
     CHECK_EQ(open_errno("etc", KOPEN_CREAT), -LINUX_EISDIR);
-    CHECK_EQ(open_errno("etc", KOPEN_RDONLY | KOPEN_TRUNC), 0);
+    // O_TRUNC asks to write, which no directory may (Linux's may_open: EISDIR, before EROFS), and
+    // no directory has direct I/O (EINVAL).
+    CHECK_EQ(open_errno("etc", KOPEN_RDONLY | KOPEN_TRUNC), -LINUX_EISDIR);
+    CHECK_EQ(open_errno("etc", KOPEN_RDONLY | KOPEN_DIRECT), -LINUX_EINVAL);
+    CHECK_EQ(open_errno("etc", KOPEN_PATH | KOPEN_TRUNC | KOPEN_DIRECT), 0);
     CHECK_EQ(open_errno("etc/passwd", KOPEN_DIRECTORY), -LINUX_ENOTDIR);
     CHECK_EQ(open_errno("etc/up", KOPEN_DIRECTORY), 0);
     CHECK_EQ(open_errno("bin/sh", KOPEN_NOFOLLOW), -LINUX_ELOOP);

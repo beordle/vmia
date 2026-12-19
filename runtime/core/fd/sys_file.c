@@ -617,7 +617,14 @@ again:
         error = check_open(&path, open_flags, !follow || (open_flags & KOPEN_NOFOLLOW), search, &creating, &dir,
                            &have_dir);
     if (!error && read_only(&path)) {
-        if ((kflags & KOPEN_ACCMODE) != KOPEN_RDONLY || (kflags & KOPEN_TRUNC) || create_only) error = -LINUX_EROFS;
+        // A directory is refused for writing, truncating or creating as it is anywhere (EISDIR, Linux's
+        // do_open and may_open), before the mount's being read-only is asked (EROFS, for the rest).
+        KernelStat status;
+        int writes = (open_access(kflags) & KERNEL_MAY_WRITE) || (kflags & KOPEN_CREAT) || create_only;
+        if (writes && !(kflags & KOPEN_PATH) && !exclusive &&
+            !stat_resolved(&path, !follow || (kflags & KOPEN_NOFOLLOW), &status) && is_directory(&status))
+            error = -LINUX_EISDIR;
+        else if ((kflags & KOPEN_ACCMODE) != KOPEN_RDONLY || (kflags & KOPEN_TRUNC) || create_only) error = -LINUX_EROFS;
         else if (kflags & KOPEN_CREAT) {
             // Only an existing file opens; creating one would need write access.
             error = open_resolved(&path, open_flags & ~(uint64_t)(KOPEN_CREAT | KOPEN_EXCL), &opened);
@@ -2084,6 +2091,9 @@ static int64_t fcntl_pipe_capacity(const GuestFdResource *resource, int resize, 
     return resource->ops->pipe_capacity(resource->metadata, capacity);
 }
 
+// Whether the file has no fasync operation, so that O_ASYNC is never set on it (KernelFileOps.no_fasync).
+static int no_fasync(const GuestFdResource *resource) { return resource->ops && resource->ops->no_fasync; }
+
 // File-level fcntl commands. core/syscall.c handles descriptor duplication and FD flags.
 static int64_t sys_fcntl(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
     enum { GETFL = 3, SETFL = 4, SETPIPE_SZ = 1031, GETPIPE_SZ = 1032 };
@@ -2105,9 +2115,12 @@ static int64_t sys_fcntl(KernelFiles *files, const GuestMemory *memory, const ui
     switch (args[1]) {
     case SETFL: {
         unsigned changeable = KOPEN_APPEND | KOPEN_NONBLOCK | KOPEN_FASYNC | KOPEN_DIRECT | KOPEN_NOATIME;
-        // O_ASYNC: signal-driven I/O (core/fd/fasync.h), which the file's own flags need not keep.
+        // O_ASYNC: signal-driven I/O (core/fd/fasync.h), which the file's own flags need not keep;
+        // never set on a file without it (KernelFileOps.no_fasync), as Linux's setfl ignores it.
         int async = (args[2] & KOPEN_FASYNC) != 0;
-        if (kernel_current) {
+        if (no_fasync(resource)) {
+            changeable &= ~(unsigned)KOPEN_FASYNC;
+        } else if (kernel_current) {
             int error = kernel_fasync_set(kernel_current, files->table, fd, async);
             if (error) return error;
         }
@@ -2214,6 +2227,8 @@ static int64_t sys_ioctl(KernelFiles *files, const GuestMemory *memory, const ui
     case KERNEL_FIOASYNC: { // O_ASYNC, as fcntl's F_SETFL sets it (nginx's channels to its workers)
         int32_t enable;
         if (get(memory, args[2], &enable, sizeof(enable))) return -LINUX_EFAULT;
+        // A file without fasync never has O_ASYNC: setting it is ENOTTY (Linux's ioctl_fioasync).
+        if (no_fasync(resource)) return enable ? -LINUX_ENOTTY : 0;
         if (kernel_current) {
             int error = kernel_fasync_set(kernel_current, files->table, fd, enable != 0);
             if (error) return error;

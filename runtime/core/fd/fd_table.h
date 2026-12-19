@@ -211,6 +211,13 @@ typedef struct KernelFileOps {
     int (*get_flags)(void *obj);
     // Open a new description of the same inode through a procfs descriptor link.
     int (*reopen)(void *obj, uint64_t flags, GuestFdResource *out);
+    // The file has no fasync operation (Linux's file_operations.fasync is NULL: a directory, a
+    // generated file, an eventfd, a timerfd, an epoll file): signal-driven I/O is never set on it.
+    // F_SETFL leaves O_ASYNC clear and F_GETFL never shows it, FIOASYNC to set it fails with
+    // ENOTTY (core/fd/sys_file.c), as Linux's setfl and ioctl_fioasync, which leave FASYNC to
+    // ->fasync. 0: the file may be signal-driven (a pipe, a socket, a terminal, a host file the
+    // host watches, core/fd/fasync.h).
+    uint8_t no_fasync;
     // For shared descriptions, atomically apply the selected fields and return the current state.
     // An enable only records the fd when it changes from off to on.
     void (*async_state)(void *obj, GuestFileAsync *state, unsigned fields);

@@ -178,9 +178,14 @@ The first public development line. Everything below is new to users of this repo
   gives it: `getdents` says `ENOENT`; one renamed between the send and the receive arrives so
   too, where Linux still gives the directory), a program `posix_spawn` starts no longer dies of
   SIGSEGV when it inherits a removed one, `F_GETFL` and `F_SETFL` on such a directory give and
-  change what Linux's do (also in `vmia.wasm`), two processes reading one such directory while
-  names come and go read each remaining name once, and none reads a name removed before another
-  read it again from the start. A snapshot of a process part way through listing such a directory
+  change what Linux's do, `O_ASYNC` included (never set: a directory has no signal-driven I/O; also
+  in `vmia.wasm`), opening one for writing, with `O_TRUNC` or `O_CREAT` is `EISDIR` and with
+  `O_DIRECT` `EINVAL` (`EISDIR` before `EROFS` on any read-only root), two processes reading one
+  such directory while names come and go read each remaining name once, none reads a name removed
+  before another read it again from the start, and several reading it from the start at once no
+  longer slow each other down many times over. `F_SETFL(O_ASYNC)` no longer sets `O_ASYNC` on an
+  eventfd, a timerfd, a signalfd, an epoll file or a file of `/proc`, and `FIOASYNC` there is
+  `ENOTTY`, as on Linux. A snapshot of a process part way through listing such a directory
   restores in this vmia; one an earlier vmia took is refused when its position cannot be carried
   over exactly, rather than reading names twice or not at all.
 - On Linux x86-64, a guest whose code jumps into code it mapped at an address of its own above

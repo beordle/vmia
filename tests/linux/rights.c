@@ -662,22 +662,53 @@ static void moving(const char *program) {
     rmdir("moved-b");
 }
 
-// F_GETFL of the root directory opened in several ways, then after F_SETFL of O_APPEND and
-// O_NONBLOCK (which a directory keeps) and of O_DIRECT (which it refuses): one line, which the
-// callers compare with Linux's whole. By "/.": "/" ends as a name with a slash does, which the
+// ".." of a directory whose name was removed is still its parent, from the working directory
+// (chdir) and from a descriptor (openat), as Linux keeps a removed dentry's parent: what a walk
+// starts at has no path, and finds its way up all the same. `work` is the working directory.
+static void removed_dotdot(const char *work) {
+    int before = failures;
+    char removed[PATH_MAX + 64];
+    snprintf(removed, sizeof(removed), "%s/gone-dotdot", work);
+    struct stat here, up;
+    CHECK(stat(".", &here) == 0 && mkdir(removed, 0755) == 0);
+    int fd = open(removed, O_RDONLY | O_DIRECTORY);
+    CHECK(fd >= 0 && chdir(removed) == 0 && rmdir(removed) == 0);
+    int parent = fd >= 0 ? openat(fd, "..", O_RDONLY | O_DIRECTORY) : -1;
+    CHECK(parent >= 0 && fstat(parent, &up) == 0 && up.st_ino == here.st_ino && up.st_dev == here.st_dev);
+    CHECK(fd >= 0 && fstatat(fd, "..", &up, 0) == 0 && up.st_ino == here.st_ino && up.st_dev == here.st_dev);
+    CHECK(chdir("..") == 0 && stat(".", &up) == 0 && up.st_ino == here.st_ino && up.st_dev == here.st_dev);
+    if (parent >= 0) close(parent);
+    if (fd >= 0) close(fd);
+    if (chdir(work)) {
+        printf("FAIL parent: back to %s: %s\n", work, strerror(errno));
+        failures++;
+    }
+    passed("removed-dotdot", before);
+}
+
+// F_GETFL of the root directory opened in several ways (writing, O_TRUNC and O_CREAT refused with
+// EISDIR, on a read-only root too, and O_DIRECT with EINVAL), then after F_SETFL of O_APPEND and
+// O_NONBLOCK (which a directory keeps), of O_ASYNC and O_SYNC (the first never set: a directory has
+// no fasync; the second not one F_SETFL changes) and of O_DIRECT (which it refuses): one line, which
+// the callers compare with Linux's whole. By "/.": "/" ends as a name with a slash does, which the
 // worker still records as O_DIRECTORY (refactor/90-known-defects.md).
 static void root_flags(void) {
     static const int modes[] = {O_RDONLY, O_RDONLY | O_DIRECTORY, O_RDONLY | O_DIRECTORY | O_NOFOLLOW,
-                                O_RDONLY | O_NONBLOCK, O_PATH, O_PATH | O_DIRECTORY, O_RDONLY | O_DIRECTORY | O_CLOEXEC};
+                                O_RDONLY | O_NONBLOCK, O_PATH, O_PATH | O_DIRECTORY, O_RDONLY | O_DIRECTORY | O_CLOEXEC,
+                                O_RDONLY | O_DIRECT, O_RDONLY | O_DIRECTORY | O_DIRECT, O_RDONLY | O_TRUNC,
+                                O_RDONLY | O_DIRECT | O_TRUNC, O_PATH | O_TRUNC | O_DIRECT, O_RDONLY | O_CREAT,
+                                O_WRONLY, O_RDWR | O_DIRECT};
     printf("root-flags");
     for (size_t index = 0; index < sizeof(modes) / sizeof(modes[0]); ++index) {
-        int fd = open("/.", modes[index]);
+        int fd = open("/.", modes[index], 0);
         printf(" %#x", fd < 0 ? -errno : fcntl(fd, F_GETFL));
         if (fd >= 0) close(fd);
     }
     int fd = open("/.", O_RDONLY | O_DIRECTORY);
     int set = fd < 0 ? -1 : fcntl(fd, F_SETFL, O_APPEND | O_NONBLOCK);
     printf(" setfl %d %#x", set ? -errno : 0, fd < 0 ? -1 : fcntl(fd, F_GETFL));
+    set = fd < 0 ? -1 : fcntl(fd, F_SETFL, O_ASYNC | O_SYNC);
+    printf(" async %d %#x", set ? -errno : 0, fd < 0 ? -1 : fcntl(fd, F_GETFL));
     errno = 0;
     set = fd < 0 ? -1 : fcntl(fd, F_SETFL, O_DIRECT);
     printf(" direct %d %#x\n", set ? -errno : 0, fd < 0 ? -1 : fcntl(fd, F_GETFL));
@@ -861,6 +892,7 @@ int main(int argc, char **argv) {
             failures++;
         } else {
             moving(program);
+            removed_dotdot(work);
             if (chdir("/") == 0) rmdir(work);
         }
     }

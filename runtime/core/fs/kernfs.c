@@ -245,9 +245,15 @@ unsigned kernel_directory_status_flags(uint64_t kflags) {
     return (unsigned)(kflags & ~at_open) | KOPEN_LARGEFILE;
 }
 
-int kernel_text_directory_mark(KernelGeneratedText *text, int rewind, KernelDirectoryMark *out) {
+int kernel_directory_open_error(uint64_t kflags) {
+    if (kflags & KOPEN_PATH) return 0;
+    if ((kflags & KOPEN_ACCMODE) != KOPEN_RDONLY || (kflags & (KOPEN_TRUNC | KOPEN_CREAT))) return -LINUX_EISDIR;
+    return kflags & KOPEN_DIRECT ? -LINUX_EINVAL : 0;
+}
+
+int kernel_text_directory_mark(KernelGeneratedText *text, KernelDirectoryMark *out) {
     if (kernel_text_shared(text))
-        return kernel_tmpfs_text_mark(&text->shared, offsetof(DirectoryHeader, rewinds), rewind, &out->position,
+        return kernel_tmpfs_text_mark(&text->shared, offsetof(DirectoryHeader, rewinds), &out->position,
                                       &out->rewinds);
     *out = (KernelDirectoryMark){.position = text->offset}; // its process's alone: nobody else lists it
     return 0;
@@ -403,6 +409,7 @@ static unsigned position_in_object(void *object) {
 }
 
 static const KernelFileOps blob_ops = {
+    .no_fasync = 1,
     .concurrent = 1,
     .atomic_position = position_in_object,
     .scope = KSCOPE_PROCESS,
@@ -622,6 +629,7 @@ static int listing_after_fork(void *object, int in_child) {
 }
 
 static const KernelFileOps listing_ops = {
+    .no_fasync = 1,
     .concurrent = 1,
     .atomic_position = position_in_object,
     .scope = KSCOPE_PROCESS,

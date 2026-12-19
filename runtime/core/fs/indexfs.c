@@ -376,7 +376,7 @@ static int64_t directory_getdents(void *object, void *buffer, size_t capacity) {
     if (error) return error;
     kernel_mutex_lock(&file->lock);
     KernelDirectoryMark mark;
-    int64_t written = kernel_text_directory_mark(&file->text, 0, &mark);
+    int64_t written = kernel_text_directory_mark(&file->text, &mark);
     while (!written) {
         int64_t next;
         written = fill_records(file, contents, mark.position, buffer, capacity, &next);
@@ -486,6 +486,7 @@ static void directory_close(void *object) {
 // the tables alone: F_SETFL); what it lists is the index's. Its getdents may fill the directory
 // from the source: an index whose source does not allow threads at once has the serial ones.
 static const KernelFileOps directory_ops = {
+    .no_fasync = 1,
     .scope = KSCOPE_PROCESS,
     .read = directory_read,
     .lseek = directory_lseek,
@@ -504,6 +505,7 @@ static const KernelFileOps directory_ops = {
 };
 
 static const KernelFileOps serial_directory_ops = {
+    .no_fasync = 1,
     .scope = KSCOPE_PROCESS,
     .read = directory_read,
     .lseek = directory_lseek,
@@ -545,7 +547,7 @@ static int indexfs_open(void *instance, KernelFsNode node, const char *path, uin
     int directory = is_directory(entry), link = is_type(entry->status.mode, MODE_LINK);
     if (link && !(kflags & KOPEN_PATH)) return -LINUX_ELOOP;
     if ((kflags & KOPEN_DIRECTORY) && !directory) return -LINUX_ENOTDIR;
-    if (directory && (writes || create)) return -LINUX_EISDIR;
+    if (directory && (error = kernel_directory_open_error(kflags))) return error;
     int regular = is_type(entry->status.mode, MODE_REGULAR);
     if (regular && (writes || ((kflags & KOPEN_TRUNC) && !(kflags & KOPEN_PATH)))) return -LINUX_EROFS;
     if (!directory) {

@@ -3192,15 +3192,11 @@ static int text_count_locked(TmpFile *file, size_t at, uint64_t *count) {
     return read == (int64_t)sizeof(*count) ? 0 : read < 0 ? (int)read : -LINUX_EINVAL;
 }
 
-int kernel_tmpfs_text_mark(const GuestFdResource *resource, size_t at, int bump, int64_t *offset, uint64_t *count) {
+int kernel_tmpfs_text_mark(const GuestFdResource *resource, size_t at, int64_t *offset, uint64_t *count) {
     if (resource->ops != &file_ops) return -LINUX_EINVAL;
     TmpFile *file = resource->metadata;
     lock(file->fs);
     int error = text_count_locked(file, at, count);
-    if (!error && bump) {
-        ++*count;
-        error = text_write_locked(file, at, count, sizeof(*count));
-    }
     *offset = file_state(file)->offset;
     unlock(file->fs);
     return error;
@@ -3215,8 +3211,16 @@ int kernel_tmpfs_text_move(const GuestFdResource *resource, size_t at, int64_t *
     int moved = text_count_locked(file, at, &now);
     if (!moved) {
         moved = state->offset == *offset && now == *count;
-        if (moved) state->offset = next;
-        else *offset = state->offset, *count = now;
+        if (!moved) {
+            *offset = state->offset, *count = now;
+        } else if (*offset == 0) {
+            // A move from the start counts, in the same step: no two holders' moves both do.
+            ++now;
+            moved = text_write_locked(file, at, &now, sizeof(now));
+            if (!moved) state->offset = next, *count = now, moved = 1;
+        } else {
+            state->offset = next;
+        }
     }
     unlock(file->fs);
     return moved;
