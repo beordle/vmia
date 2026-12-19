@@ -84,7 +84,12 @@ typedef struct KernelWakeWatch {
 const KernelWakeHost *kernel_wake_host(void);
 
 // A process's view. Only the local index uses addresses, never the shared area.
-enum { KERNEL_WAKE_BUCKET_BITS = 8, KERNEL_WAKE_BUCKETS = 1 << KERNEL_WAKE_BUCKET_BITS };
+enum {
+    KERNEL_WAKE_BUCKET_BITS = 8,
+    KERNEL_WAKE_BUCKETS = 1 << KERNEL_WAKE_BUCKET_BITS,
+    KERNEL_WAKE_ARMED = 512,
+    KERNEL_WAKE_ARMED_SLOTS = 2 * KERNEL_WAKE_ARMED,
+};
 typedef struct {
     KernelWakeArea *area;
     KernelProcessTable *table; // who this process is (its `self`, and its record's host process)
@@ -99,6 +104,18 @@ typedef struct {
     // the threads of a process do beside each other (a send on one socket, a receive on another).
     KernelRwLock lock;
     KernelWakeWatch *watches[KERNEL_WAKE_BUCKETS]; // watches of the same point are adjacent
+    // The points this process armed (kernel_wake_arm), which are what a ring of its doorbell can be
+    // about: the relay's pass looks at their watches, not at every watch of the process (a server
+    // watches thousands of points, and a client's ring is about one). A set: open addressing over
+    // KERNEL_WAKE_ARMED_SLOTS, at most KERNEL_WAKE_ARMED points. An arm lists its point whether its
+    // bit was set or not: a doorbell taken over from a process that is gone finds bits that one
+    // left set. An entry may be stale (its bit cleared, its watch gone); `armed_full` says some
+    // were left out, and the next pass looks at every watch and lists them again. Under
+    // `armed_lock`, which is taken last.
+    KernelMutex armed_lock;
+    KernelWakePoint *armed[KERNEL_WAKE_ARMED_SLOTS];
+    uint32_t armed_count;
+    uint8_t armed_full;
     // An optional process-local service on the same relay. The callback returns the delay until
     // its next check, or -1 when it only needs to run on the next notification.
     KernelWakePoint *service_point;

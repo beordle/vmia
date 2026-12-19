@@ -11,6 +11,9 @@ enum {
     KERNEL_HOST_READY_STREAM, KERNEL_HOST_READY_DATAGRAM, KERNEL_HOST_READY_SERIAL,
 };
 typedef uint32_t (*KernelHostReadyPoll)(uintptr_t native, unsigned kind);
+// The same for `count` handles at once (one host call): masks[i] is natives[i]'s readiness.
+typedef void (*KernelHostReadyPollMany)(const uintptr_t *natives, const unsigned *kinds, uint32_t *masks,
+                                        size_t count);
 typedef uint32_t (*KernelHostReadyFilter)(uintptr_t native, uint32_t sampled, void *context);
 typedef int (*KernelHostReadyPrepare)(void *context);
 
@@ -38,7 +41,16 @@ typedef struct KernelHostReadyLocal {
     struct Instance *instance;
     KernelMutex lock;
     KernelHostReadyPoll poll;
+    KernelHostReadyPollMany poll_many; // optional
     struct KernelHostReadySource *sources;
+    // When the relay's service samples every source (kernel_host_ready_sample): a request of the
+    // instance's (its host_requests moved past `requests_seen`), a source registered or the
+    // process resumed (`kick`), or the recheck time `next_ns` (-1: none). Not at every ring of the
+    // doorbell: a process holding many watched host descriptors (a server's) would ask the host
+    // about each of them for every wake another process sends it. Read and written by the relay.
+    uint32_t requests_seen;
+    _Atomic int kick;
+    int64_t next_ns;
 } KernelHostReadyLocal;
 
 // A weak, local observation of a native handle. The wrapper removes it before closing the
@@ -60,6 +72,7 @@ typedef struct KernelHostReadySource {
 
 void kernel_host_ready_init(KernelHostReadyLocal *local, struct Instance *instance);
 void kernel_host_ready_set_poll(KernelHostReadyLocal *local, KernelHostReadyPoll poll);
+void kernel_host_ready_set_poll_many(KernelHostReadyLocal *local, KernelHostReadyPollMany poll_many);
 void kernel_host_ready_forked(KernelHostReadyLocal *local);
 void kernel_host_ready_resume(KernelHostReadyLocal *local);
 void kernel_host_ready_register(struct Instance *instance, KernelHostReadySource *source, KernelObjectId id,

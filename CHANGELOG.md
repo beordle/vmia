@@ -145,6 +145,13 @@ The first public development line. Everything below is new to users of this repo
   and took milliseconds. A Windows program under Wine makes that many (Chromium's renderer in Bambu
   Connect spent most of its time there): with 32768 mappings a change took 8.6 ms and now takes
   about 11 us.
+- `epoll_wait` in a process that watches hundreds of idle pipes and sockets now costs about what
+  it costs with a few, as on Linux: every wait looked at every watched descriptor, under two
+  instance-wide locks, and every wake from another process looked at every wait point the process
+  had ever watched. A Windows program's server under Wine (wineserver) watches each client's pipes
+  and sockets: with 1050 idle descriptors a round trip through a server's epoll took 6 to 28 times
+  what it took with 12, and now takes the same. A wake no longer polls every host descriptor the
+  process holds, one system call each.
 - `/proc/PID/fd` of another process lists every descriptor it has open: it stopped at 4096.
 - An instance can now have 65536 shared open files, 65536 files in flight in `SCM_RIGHTS` and
   262144 holds of them on Linux and macOS (4096, 4096 and 65536 before): Wine's server, which sends
