@@ -1611,9 +1611,10 @@ export class WebGPUVk {
       : (f.startsWith('float32') || f.startsWith('uint32') || f.startsWith('sint32') ? 4 : 2));
     const safeVBufs = (desc.vertexBuffers || []).map(vb => {
       if (!vb || !vb.arrayStride || !vb.attributes) return vb;
+      const paddedStride = (vb.arrayStride & 3) !== 0 ? ((vb.arrayStride + 3) & ~3) : vb.arrayStride;
       const attrs = [];
       for (const a of vb.attributes) {
-        const avail = vb.arrayStride - a.offset;
+        const avail = paddedStride - a.offset;
         if (avail < 2) continue;
         let fmt = a.format;
         if (vFmtBytes(fmt) > avail) {
@@ -1623,7 +1624,7 @@ export class WebGPUVk {
         }
         attrs.push({...a, format: fmt});
       }
-      return {...vb, attributes: attrs};
+      return {...vb, arrayStride: paddedStride, attributes: attrs};
     });
     const rawTopology = vkTopologyToWebGPU(desc.topology ?? 3);
     const isWireframe = Boolean(desc.polygonModeLine && rawTopology === 'triangle-list');
@@ -3192,8 +3193,46 @@ export class WebGPUVk {
     return this.#fanIb;
   }
 
-  #bindVertexBuffer(slot, b, off) {
+  #bindVertexBuffer(slot, b, off, vm = null) {
     if (!b) return;
+    const origStride = vm?.stride || 0;
+    const paddedStride = (origStride > 0 && (origStride & 3) !== 0) ? ((origStride + 3) & ~3) : origStride;
+    if (paddedStride !== origStride && b.shadow && off < b.shadow.byteLength) {
+      const avail = b.shadow.byteLength - off;
+      const vCount = Math.min(65536, Math.max(1, Math.floor((avail + origStride - 1) / origStride)));
+      const alignedLen = Math.max(4, (vCount * paddedStride + 3) & ~3);
+      if (!this.#unalignedVbGpu || this.#unalignedVbPos + alignedLen > this.#unalignedVbSize) {
+        if (this.#unalignedVbGpu) {
+          const old = this.#unalignedVbGpu;
+          if (typeof this.#device.queue.onSubmittedWorkDone === 'function') {
+            this.#device.queue.onSubmittedWorkDone().then(() => old.destroy());
+          } else {
+            old.destroy();
+          }
+        }
+        this.#unalignedVbSize = Math.max(262144, alignedLen);
+        this.#unalignedVbGpu = this.#device.createBuffer({
+          size: this.#unalignedVbSize,
+          usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+        });
+        this.#unalignedVbPos = 0;
+      }
+      const pos = this.#unalignedVbPos;
+      this.#unalignedVbPos += alignedLen;
+      const tmp = new Uint8Array(alignedLen);
+      const src = b.shadow;
+      const maxEnd = src.byteLength;
+      for (let v = 0; v < vCount; ++v) {
+        const s0 = off + v * origStride;
+        const d0 = v * paddedStride;
+        const n = Math.min(origStride, maxEnd - s0);
+        if (n <= 0) break;
+        tmp.set(src.subarray(s0, s0 + n), d0);
+      }
+      this.#device.queue.writeBuffer(this.#unalignedVbGpu, pos, tmp);
+      this.#activePass.setVertexBuffer(slot, this.#unalignedVbGpu, pos);
+      return;
+    }
     if ((off & 3) !== 0 && b.shadow && off < b.shadow.byteLength) {
       const avail = b.shadow.byteLength - off;
       const alignedLen = Math.max(4, (avail + 3) & ~3);
@@ -3296,7 +3335,7 @@ export class WebGPUVk {
             const idx = vm.divisor > 1 ? Math.floor(absInst / vm.divisor) : absInst;
             stepOff = idx * vm.stride;
           }
-          this.#bindVertexBuffer(i, b, baseOff + stepOff);
+          this.#bindVertexBuffer(i, b, baseOff + stepOff, vm);
         }
         this.#activePass.draw(6, vertexCount, 0, firstVertex);
       }
@@ -3308,7 +3347,7 @@ export class WebGPUVk {
       const id = typeof vb === 'object' && vb !== null ? vb.id : vb;
       const off = typeof vb === 'object' && vb !== null ? (vb.offset || 0) : 0;
       const b = this.#buffers.get(id);
-      if (b) this.#bindVertexBuffer(i, b, off);
+      if (b) this.#bindVertexBuffer(i, b, off, p.vbMeta?.[i]);
     }
     if (p.isTriangleFan && vertexCount >= 3) {
       const fanIb = this.#getTriangleFanIndexBuffer(vertexCount);
@@ -3342,7 +3381,7 @@ export class WebGPUVk {
             const idx = vm.divisor > 1 ? Math.floor(absInst / vm.divisor) : absInst;
             stepOff = idx * vm.stride;
           }
-          this.#bindVertexBuffer(i, b, baseOff + stepOff);
+          this.#bindVertexBuffer(i, b, baseOff + stepOff, vm);
         }
         this.#activePass.draw(vertexCount, 1, firstVertex, 0);
       }
@@ -3419,7 +3458,7 @@ export class WebGPUVk {
       const id = typeof vb === 'object' && vb !== null ? vb.id : vb;
       const off = typeof vb === 'object' && vb !== null ? (vb.offset || 0) : 0;
       const b = this.#buffers.get(id);
-      if (b) this.#bindVertexBuffer(i, b, off);
+      if (b) this.#bindVertexBuffer(i, b, off, p.vbMeta?.[i]);
     }
     if (pipeObj.ptExpanded) {
       this.#activePass.draw(6, vertexCount * Math.max(1, instanceCount), 0, firstVertex);
@@ -3472,7 +3511,7 @@ export class WebGPUVk {
             const idx = vm.divisor > 1 ? Math.floor(absInst / vm.divisor) : absInst;
             stepOff = idx * vm.stride;
           }
-          this.#bindVertexBuffer(i, b, baseOff + stepOff);
+          this.#bindVertexBuffer(i, b, baseOff + stepOff, vm);
         }
         this.#activePass.drawIndexed(indexCount, 1, firstIndex, vertexOffset, 0);
       }
@@ -3580,7 +3619,7 @@ export class WebGPUVk {
       const id = typeof vb === 'object' && vb !== null ? vb.id : vb;
       const off = typeof vb === 'object' && vb !== null ? (vb.offset || 0) : 0;
       const b = this.#buffers.get(id);
-      if (b) this.#bindVertexBuffer(i, b, off);
+      if (b) this.#bindVertexBuffer(i, b, off, p.vbMeta?.[i]);
     }
     if (pipeObj.ptExpanded) {
       this.#activePass.draw(6, vertexCount * Math.max(1, instanceCount), 0, firstVertex);
@@ -3671,7 +3710,7 @@ export class WebGPUVk {
       const id = typeof vb === 'object' && vb !== null ? vb.id : vb;
       const off = typeof vb === 'object' && vb !== null ? (vb.offset || 0) : 0;
       const b = this.#buffers.get(id);
-      if (b) this.#bindVertexBuffer(i, b, off);
+      if (b) this.#bindVertexBuffer(i, b, off, p.vbMeta?.[i]);
     }
     if (pipeObj.ptExpanded) {
       this.#activePass.draw(6, vertexCount * Math.max(1, instanceCount), 0, firstVertex);
@@ -3895,10 +3934,18 @@ export class WebGPUVk {
         const numVA = Math.min(view.getUint32(p + 36, true), 16);
         const vkVertFmt = f => {
           switch (f) {
+            case 9:   return 'unorm8x2'; // VK_FORMAT_R8_UNORM (padded)
+            case 10:  return 'snorm8x2'; // VK_FORMAT_R8_SNORM (padded)
+            case 13:  return 'uint8x2';  // VK_FORMAT_R8_UINT (padded)
+            case 14:  return 'sint8x2';  // VK_FORMAT_R8_SINT (padded)
             case 16:  return 'unorm8x2';
             case 17:  return 'snorm8x2';
             case 20:  return 'uint8x2';
             case 21:  return 'sint8x2';
+            case 23:  return 'unorm8x4'; // VK_FORMAT_R8G8B8_UNORM (3B stride repacked to 4B)
+            case 24:  return 'snorm8x4'; // VK_FORMAT_R8G8B8_SNORM
+            case 27:  return 'uint8x4';  // VK_FORMAT_R8G8B8_UINT
+            case 28:  return 'sint8x4';  // VK_FORMAT_R8G8B8_SINT
             case 37:  return 'unorm8x4';
             case 38:  return 'snorm8x4';
             case 41:  return 'uint8x4';
@@ -3906,11 +3953,21 @@ export class WebGPUVk {
             case 44:  return 'unorm8x4'; // VK_FORMAT_B8G8R8A8_UNORM (swizzled .bgra in VS)
             case 64:  return 'unorm10-10-10-2';
             case 65:  return 'uint32'; // VK_FORMAT_A2B10G10R10_SNORM_PACK32 (unpacked in VS)
+            case 70:  return 'unorm16x2'; // VK_FORMAT_R16_UNORM (padded)
+            case 71:  return 'snorm16x2'; // VK_FORMAT_R16_SNORM
+            case 74:  return 'uint16x2';  // VK_FORMAT_R16_UINT
+            case 75:  return 'sint16x2';  // VK_FORMAT_R16_SINT
+            case 76:  return 'float16x2'; // VK_FORMAT_R16_SFLOAT
             case 77:  return 'unorm16x2';
             case 78:  return 'snorm16x2';
             case 81:  return 'uint16x2';
             case 82:  return 'sint16x2';
             case 83:  return 'float16x2';
+            case 84:  return 'unorm16x4'; // VK_FORMAT_R16G16B16_UNORM (6B stride repacked to 8B)
+            case 85:  return 'snorm16x4'; // VK_FORMAT_R16G16B16_SNORM
+            case 88:  return 'uint16x4';  // VK_FORMAT_R16G16B16_UINT
+            case 89:  return 'sint16x4';  // VK_FORMAT_R16G16B16_SINT
+            case 90:  return 'float16x4'; // VK_FORMAT_R16G16B16_SFLOAT
             case 91:  return 'unorm16x4';
             case 92:  return 'snorm16x4';
             case 95:  return 'uint16x4';
