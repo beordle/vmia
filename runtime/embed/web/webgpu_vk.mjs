@@ -1147,16 +1147,16 @@ export class WebGPUVk {
 
   createGraphicsPipeline(id, desc) {
     const vs = this.#shaders.get(desc.vsShaderId);
-    const fs = this.#shaders.get(desc.fsShaderId);
-    if (!vs || !fs) return -22;
+    const fs = desc.fsShaderId ? this.#shaders.get(desc.fsShaderId) : null;
+    if (!vs || (desc.fsShaderId && !fs)) return -22;
     // WebGPU strictly requires VS outputs and FS inputs at each @location(N) to match in
     // presence, component count, and @interpolate qualifier, whereas Vulkan/OpenGL allow
     // wider VS outputs (e.g. vec4 -> vec3), differing flat qualifiers, or unlinked FS inputs.
     let vsMod = vs.module;
-    let fsMod = fs.module;
+    let fsMod = fs ? fs.module : null;
     let vsCode = vs.wgsl;
-    let fsWgsl = fs.wgsl; // the fragment shader's WGSL as each step below has patched it
-    if (vs.wgsl && fs.wgsl) {
+    let fsWgsl = fs ? fs.wgsl : ''; // the fragment shader's WGSL as each step below has patched it
+    if (vs.wgsl && fs && fs.wgsl) {
       let fsCode = fs.wgsl;
       // 1. Collect VS outputs: loc -> { type, flat }
       const vsOuts = new Map();
@@ -1500,7 +1500,7 @@ export class WebGPUVk {
         }
       }
     }
-    const isDepthOnly = Boolean(desc.depthOnly && desc.depthFormat);
+    const isDepthOnly = Boolean((desc.depthOnly || !fsMod) && desc.depthFormat);
     const colorCount = isDepthOnly ? 0 : Math.max(1, Math.min(4, desc.colorCount || 1));
     // Check which @location(N) outputs the fragment shader actually writes and their base scalar type;
     // WebGPU requires writeMask: 0 on unmatched targets, forbids blending on int formats, and
@@ -1787,11 +1787,13 @@ export class WebGPUVk {
         entryPoint: desc.vsEntry || 'main',
         buffers: ptVsMod ? safeVBufs.map(vb => (vb ? {...vb, stepMode: 'instance'} : vb)) : safeVBufs,
       },
-      fragment: {
-        module: fsMod,
-        entryPoint: desc.fsEntry || 'main',
-        targets,
-      },
+      ...(fsMod ? {
+        fragment: {
+          module: fsMod,
+          entryPoint: desc.fsEntry || 'main',
+          targets,
+        },
+      } : {}),
       primitive: {
         topology,
         frontFace: desc.frontFace === 1 ? 'cw' : 'ccw',
@@ -1829,6 +1831,7 @@ export class WebGPUVk {
     const cmpSampBindings = new Set();
     const arrayLenStorageBindings = new Set();
     const writableStorageBindings = new Set();
+    const storageTexBindings = new Set();
     const fsTexVars = new Map(); // "g:b" -> { name, scalar: 'f32'|'u32'|'i32' }
     for (const src of [vsCode || vs.wgsl, fsWgsl]) {
       if (!src) continue;
@@ -1841,6 +1844,7 @@ export class WebGPUVk {
         usedBindings.set(`${m[1]}:${m[2]}`, kind);
         if (kind === 'storage' && space.includes('read_write')) writableStorageBindings.add(`${m[1]}:${m[2]}`);
         if (kind === 'texture') {
+          if (ty.startsWith('texture_storage_')) storageTexBindings.add(`${m[1]}:${m[2]}`);
           if (ty.startsWith('texture_depth_')) depthTexBindings.add(`${m[1]}:${m[2]}`);
           if (ty.includes('<u32>')) uintTexBindings.add(`${m[1]}:${m[2]}`);
           if (ty.includes('<i32>')) sintTexBindings.add(`${m[1]}:${m[2]}`);
@@ -1868,8 +1872,8 @@ export class WebGPUVk {
     const constAlphaColor = Boolean(desc.blendStates && desc.blendStates.some(bs => bs && bs.blendEnable &&
       (bs.srcColorFactor === 12 || bs.srcColorFactor === 13 || bs.dstColorFactor === 12 || bs.dstColorFactor === 13)));
     this.#pipelines.set(id, {
-      id, pipeline, backFacePipeline, splitStencilBack, kind: 'graphics', usedBindings, texDims, depthTexBindings, uintTexBindings, sintTexBindings, cmpSampBindings, arrayLenStorageBindings, writableStorageBindings,
-      strictBindings: Boolean(vs.fromSpirv || fs.fromSpirv),
+      id, pipeline, backFacePipeline, splitStencilBack, kind: 'graphics', usedBindings, texDims, depthTexBindings, uintTexBindings, sintTexBindings, cmpSampBindings, arrayLenStorageBindings, writableStorageBindings, storageTexBindings,
+      strictBindings: Boolean(vs.fromSpirv || (fs && fs.fromSpirv)),
       isTriangleFan: (desc.topology ?? 3) === 5,
       cullAll: (desc.cullMode === 3),
       isWireframe,
@@ -3405,10 +3409,11 @@ export class WebGPUVk {
               view = this.#getFilterableDepthView(img, wantDim);
               tag = `IFD${imgId}:${wantDim || ''}`;
             }
-          } else if (wantSrgb || wantLinear || baseMip > 0 || baseLayer > 0 || (mipCount > 0 && mipCount < (img.mipLevelCount || 1)) || (wantDim && !img.is3D && ((wantDim === '2d-array' && (img.isCube || img.arrayLayers === 1)) || (wantDim === '2d' && (img.isCube || img.arrayLayers > 1)) || (wantDim === 'cube-array' && (img.arrayLayers || 1) >= 6) || (wantDim === 'cube' && !img.isCube && (img.arrayLayers || 1) >= 6)))) {
+          } else if (wantSrgb || wantLinear || baseMip > 0 || baseLayer > 0 || (mipCount > 0 && mipCount < (img.mipLevelCount || 1)) || (pipeObj.storageTexBindings?.has(`${g}:${slot}`) && (img.mipLevelCount || 1) > 1) || (wantDim && !img.is3D && ((wantDim === '2d-array' && (img.isCube || img.arrayLayers === 1)) || (wantDim === '2d' && (img.isCube || img.arrayLayers > 1)) || (wantDim === 'cube-array' && (img.arrayLayers || 1) >= 6) || (wantDim === 'cube' && !img.isCube && (img.arrayLayers || 1) >= 6)))) {
             const bm = Math.min(baseMip, Math.max(0, (img.mipLevelCount || 1) - 1));
             const maxMc = Math.max(1, (img.mipLevelCount || 1) - bm);
-            const mc = mipCount > 0 ? Math.min(mipCount, maxMc) : undefined;
+            const isStorageTex = Boolean(pipeObj.storageTexBindings?.has(`${g}:${slot}`));
+            const mc = isStorageTex ? 1 : (mipCount > 0 ? Math.min(mipCount, maxMc) : undefined);
             const bl = Math.min(baseLayer, Math.max(0, (img.arrayLayers || 1) - 1));
             const dim = img.is3D ? '3d' : (wantDim || (img.isCube ? 'cube' : (img.arrayLayers > 1 ? '2d-array' : '2d')));
             const fmt = wantSrgb ? `${img.format}-srgb` : (wantLinear ? img.format.replace(/-srgb$/, '') : undefined);
@@ -3495,7 +3500,23 @@ export class WebGPUVk {
         }
       } else if (b.imgId) {
         const img = this.#images.get(b.imgId);
-        if (img) { img.boundInBg = true; addEntry(g, slot, img.sampleView || img.view, `I${b.imgId}`); }
+        if (img) {
+          img.boundInBg = true;
+          const isStorageTex = Boolean(pipeObj.storageTexBindings?.has(`${g}:${slot}`));
+          if (isStorageTex && (img.mipLevelCount || 1) > 1) {
+            const dim = img.is3D ? '3d' : (img.arrayLayers > 1 ? '2d-array' : '2d');
+            const sk = `st:${dim}:0:1:0`;
+            if (!img.subViews) img.subViews = new Map();
+            let sv = img.subViews.get(sk);
+            if (!sv) {
+              sv = img.texture.createView({dimension: dim, baseMipLevel: 0, mipLevelCount: 1, baseArrayLayer: 0, ...(dim === '2d' ? {arrayLayerCount: 1} : {})});
+              img.subViews.set(sk, sv);
+            }
+            addEntry(g, slot, sv, `I${b.imgId}:${sk}`);
+          } else {
+            addEntry(g, slot, img.sampleView || img.view, `I${b.imgId}`);
+          }
+        }
       } else if (b.samplerId) {
         const samp = this.#samplers.get(b.samplerId);
         if (samp) addEntry(g, slot, samp, `S${b.samplerId}`);
@@ -4132,6 +4153,7 @@ export class WebGPUVk {
     const texDims = new Map();
     const uintTexBindings = new Set();
     const arrayLenStorageBindings = new Set();
+    const storageTexBindings = new Set();
     if (sh.wgsl) {
       for (const m of sh.wgsl.matchAll(/@group\((\d+)\)\s+@binding\((\d+)\)\s+var(?:<([^>]+)>)?\s+(\w+)\s*:\s*([^;]+);/g)) {
         const refs = sh.wgsl.match(new RegExp(`\\b${m[4]}\\b`, 'g'));
@@ -4141,6 +4163,7 @@ export class WebGPUVk {
         const kind = ty.startsWith('texture_') ? 'texture' : ty.startsWith('sampler') ? 'sampler' : space.startsWith('uniform') ? 'uniform' : 'storage';
         usedBindings.set(`${m[1]}:${m[2]}`, kind);
         if (kind === 'texture') {
+          if (ty.startsWith('texture_storage_')) storageTexBindings.add(`${m[1]}:${m[2]}`);
           if (ty.includes('<u32>')) uintTexBindings.add(`${m[1]}:${m[2]}`);
           const dm = ty.match(/^texture_(?:depth_|multisampled_|storage_)?(2d_array|cube_array|cube|3d|2d|1d)\b/);
           if (dm) texDims.set(`${m[1]}:${m[2]}`, dm[1].replace('_', '-'));
@@ -4149,7 +4172,7 @@ export class WebGPUVk {
         }
       }
     }
-    this.#pipelines.set(id, {id, pipeline, kind: 'compute', usedBindings, texDims, uintTexBindings, arrayLenStorageBindings, strictBindings: Boolean(sh.fromSpirv)});
+    this.#pipelines.set(id, {id, pipeline, kind: 'compute', usedBindings, texDims, uintTexBindings, arrayLenStorageBindings, storageTexBindings, strictBindings: Boolean(sh.fromSpirv)});
     return 0;
   }
 

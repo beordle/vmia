@@ -1878,6 +1878,7 @@ fn sanitize_spv_extensions_and_barriers(spv_bytes: &[u8]) -> Option<Vec<u8>> {
     let mut f32_tys: Vec<u32> = Vec::new();
     let mut i32_tys: Vec<u32> = Vec::new();
     let mut u32_tys: Vec<u32> = Vec::new();
+    let mut const_vals: HashMap<u32, u32> = HashMap::new();
     let mut vec_lens: HashMap<u32, usize> = HashMap::new();
     let mut need_uvec_mask = [false; 5];
     let mut pos_inf_ids: Vec<u32> = Vec::new();
@@ -1910,9 +1911,18 @@ fn sanitize_spv_extensions_and_barriers(spv_bytes: &[u8]) -> Option<Vec<u8>> {
             f32_tys.push(words[pc0 + 1]);
         } else if op == 23 && wc >= 4 {
             vec_lens.insert(words[pc0 + 1], words[pc0 + 3] as usize);
-        } else if op == 43 && wc >= 4 && f32_tys.contains(&words[pc0 + 1]) && words[pc0 + 3] == 0x7F80_0000 {
-            pos_inf_ids.push(words[pc0 + 2]);
-            has_isnan_inf = true;
+        } else if op == 41 || op == 48 {
+            if wc >= 3 { const_vals.insert(words[pc0 + 2], 1); }
+        } else if op == 42 || op == 49 {
+            if wc >= 3 { const_vals.insert(words[pc0 + 2], 0); }
+        } else if op == 43 || op == 50 {
+            if wc >= 4 {
+                const_vals.insert(words[pc0 + 2], words[pc0 + 3]);
+                if op == 43 && f32_tys.contains(&words[pc0 + 1]) && words[pc0 + 3] == 0x7F80_0000 {
+                    pos_inf_ids.push(words[pc0 + 2]);
+                    has_isnan_inf = true;
+                }
+            }
         } else if op == 71 && wc >= 4 && words[pc0 + 2] == 11 && words[pc0 + 3] == 19 {
             // OpDecorate %var BuiltIn SamplePosition(19)
             sample_pos_vars.push(words[pc0 + 1]);
@@ -2100,6 +2110,48 @@ fn sanitize_spv_extensions_and_barriers(spv_bytes: &[u8]) -> Option<Vec<u8>> {
         } else if op == 71 && wc >= 3 && matches!(words[pc + 2], 1 | 36 | 37) {
             // OpDecorate %var SpecId(1) / XfbBuffer(36) / XfbStride(37)
             drop_inst = true;
+        } else if op == 52 && wc >= 5 {
+            // OpSpecConstantOp(52): [hdr, res_ty, res_id, sub_op, arg0, arg1?]
+            // Evaluate constant specialization expression so Naga 24 can parse it as OpConstant*.
+            let res_ty = words[pc + 1];
+            let res_id = words[pc + 2];
+            let sub_op = words[pc + 3];
+            let a = const_vals.get(&words[pc + 4]).copied().unwrap_or(0);
+            let b = if wc >= 6 { const_vals.get(&words[pc + 5]).copied().unwrap_or(0) } else { 0 };
+            let (is_bool, val) = match sub_op {
+                168 => (true, if a == 0 { 1u32 } else { 0u32 }), // OpLogicalNot
+                170 => (true, if a == b { 1 } else { 0 }),       // OpIEqual
+                171 => (true, if a != b { 1 } else { 0 }),       // OpINotEqual
+                172 => (true, if a > b { 1 } else { 0 }),        // OpUGreaterThan
+                173 => (true, if (a as i32) > (b as i32) { 1 } else { 0 }), // OpSGreaterThan
+                174 => (true, if a >= b { 1 } else { 0 }),       // OpUGreaterThanEqual
+                175 => (true, if (a as i32) >= (b as i32) { 1 } else { 0 }), // OpSGreaterThanEqual
+                176 => (true, if a < b { 1 } else { 0 }),        // OpULessThan
+                177 => (true, if (a as i32) < (b as i32) { 1 } else { 0 }), // OpSLessThan
+                178 => (true, if a <= b { 1 } else { 0 }),       // OpULessThanEqual
+                179 => (true, if (a as i32) <= (b as i32) { 1 } else { 0 }), // OpSLessThanEqual
+                128 => (false, a.wrapping_add(b)),               // OpIAdd
+                130 => (false, a.wrapping_sub(b)),               // OpISub
+                132 => (false, a.wrapping_mul(b)),               // OpIMul
+                134 => (false, if b != 0 { a / b } else { 0 }),  // OpUDiv
+                135 => (false, if b != 0 { ((a as i32).wrapping_div(b as i32)) as u32 } else { 0 }), // OpSDiv
+                194 => (false, a.wrapping_shr(b)),               // OpShiftRightLogical
+                196 => (false, a.wrapping_shl(b)),               // OpShiftLeftLogical
+                197 => (false, a | b),                           // OpBitwiseOr
+                198 => (false, a ^ b),                           // OpBitwiseXor
+                199 => (false, a & b),                           // OpBitwiseAnd
+                _ => (false, a),
+            };
+            const_vals.insert(res_id, val);
+            if is_bool {
+                let bop = if val != 0 { 41u32 } else { 42u32 };
+                out.extend_from_slice(&[(3 << 16) | bop, res_ty, res_id]);
+            } else {
+                out.extend_from_slice(&[(4 << 16) | 43u32, res_ty, res_id, val]);
+            }
+            changed = true;
+            pc += wc;
+            continue;
         } else if matches!(op, 48 | 49 | 50 | 51) && wc >= 3 {
             // Lower SPIR-V Specialization Constants to regular OpConstant* because Naga 24's
             // WGSL writer rejects pipeline overrides (`Pipeline constants are not yet supported`).
@@ -3614,13 +3666,135 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                     inner: TypeInner::Struct { members: new_members, span: new_span },
                 };
                 module.types.replace(th, new_ty);
+                // Keep any global_expressions Compose initializers for `th` valid after patching the
+                // ClipDistance member type. Using ZeroValue(th) avoids Arena ForwardDependency errors
+                // that would occur if an earlier Compose referenced a newly appended ZeroValue.
+                for (_, ge) in module.global_expressions.iter_mut() {
+                    if let naga::Expression::Compose { ty, .. } = ge {
+                        if *ty == th {
+                            *ge = naga::Expression::ZeroValue(th);
+                        }
+                    }
+                }
+                // When arr_len == 1, member `mi` changed from `array<f32, 1>` to scalar `f32`.
+                // Any function indexing `perVertex.gl_ClipDistance[0]` now has an extra
+                // `AccessIndex { base: e_mem, index: 0 }` on a scalar `f32` pointer; collapse it
+                // directly to `e_mem`.
+                if arr_len == 1 {
+                    let gv_of_th: Vec<Handle<naga::GlobalVariable>> = module
+                        .global_variables
+                        .iter()
+                        .filter_map(|(gh, gv)| if gv.ty == th { Some(gh) } else { None })
+                        .collect();
+                    fn replace_expr_in_block(block: &mut naga::Block, old_h: Handle<naga::Expression>, new_h: Handle<naga::Expression>) {
+                        for stmt in block.iter_mut() {
+                            match stmt {
+                                naga::Statement::Store { pointer, value } => {
+                                    if *pointer == old_h { *pointer = new_h; }
+                                    if *value == old_h { *value = new_h; }
+                                }
+                                naga::Statement::Block(b) => replace_expr_in_block(b, old_h, new_h),
+                                naga::Statement::If { condition, accept, reject } => {
+                                    if *condition == old_h { *condition = new_h; }
+                                    replace_expr_in_block(accept, old_h, new_h);
+                                    replace_expr_in_block(reject, old_h, new_h);
+                                }
+                                naga::Statement::Switch { selector, cases } => {
+                                    if *selector == old_h { *selector = new_h; }
+                                    for c in cases.iter_mut() { replace_expr_in_block(&mut c.body, old_h, new_h); }
+                                }
+                                naga::Statement::Loop { body, continuing, break_if } => {
+                                    replace_expr_in_block(body, old_h, new_h);
+                                    replace_expr_in_block(continuing, old_h, new_h);
+                                    if let Some(bi) = break_if { if *bi == old_h { *bi = new_h; } }
+                                }
+                                naga::Statement::Return { value: Some(v) } => {
+                                    if *v == old_h { *v = new_h; }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    let collapse_fn = |func: &mut naga::Function| {
+                        let mut mem_exprs: Vec<Handle<naga::Expression>> = Vec::new();
+                        for (eh, expr) in func.expressions.iter() {
+                            if let naga::Expression::AccessIndex { base, index } = *expr {
+                                if index == mi as u32 {
+                                    let is_th = match func.expressions[base] {
+                                        naga::Expression::GlobalVariable(gh) => gv_of_th.contains(&gh),
+                                        naga::Expression::LocalVariable(lh) => func.local_variables[lh].ty == th,
+                                        _ => false,
+                                    };
+                                    if is_th {
+                                        mem_exprs.push(eh);
+                                    }
+                                }
+                            }
+                        }
+                        if mem_exprs.is_empty() { return; }
+                        let mut remaps: Vec<(Handle<naga::Expression>, Handle<naga::Expression>)> = Vec::new();
+                        for (eh, expr) in func.expressions.iter() {
+                            match *expr {
+                                naga::Expression::AccessIndex { base, .. } | naga::Expression::Access { base, .. } => {
+                                    if mem_exprs.contains(&base) {
+                                        remaps.push((eh, base));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        for (old_h, new_h) in remaps {
+                            for (_, expr) in func.expressions.iter_mut() {
+                                match expr {
+                                    naga::Expression::Load { pointer } => {
+                                        if *pointer == old_h { *pointer = new_h; }
+                                    }
+                                    naga::Expression::Compose { components, .. } => {
+                                        for c in components.iter_mut() { if *c == old_h { *c = new_h; } }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            replace_expr_in_block(&mut func.body, old_h, new_h);
+                            func.expressions[old_h] = naga::Expression::Literal(naga::Literal::F32(0.0));
+                        }
+                    };
+                    for (_, func) in module.functions.iter_mut() {
+                        collapse_fn(func);
+                    }
+                    for ep in module.entry_points.iter_mut() {
+                        collapse_fn(&mut ep.function);
+                    }
+                }
                 if arr_len >= 1 {
                     for ep in module.entry_points.iter_mut() {
                         let mut to_fix: Vec<(Handle<naga::Expression>, Handle<naga::Expression>)> = Vec::new();
                         for (eh, expr) in ep.function.expressions.iter() {
                             if let naga::Expression::Compose { ty: cty, ref components } = *expr {
                                 if cty == th && mi < components.len() {
-                                    to_fix.push((eh, components[mi]));
+                                    // If `arr_len == 1` and `components[mi]` loads member `mi` of a
+                                    // GlobalVariable whose type is already the patched struct `th`,
+                                    // the loaded value is already scalar `f32` and needs no indexing.
+                                    let is_gv_patched = |h: Handle<naga::Expression>| -> bool {
+                                        matches!(
+                                            ep.function.expressions[h],
+                                            naga::Expression::GlobalVariable(gh) if clip_struct_patches.iter().any(|&(pth, _)| module.global_variables[gh].ty == pth)
+                                        )
+                                    };
+                                    let already_scalar = arr_len == 1 && match ep.function.expressions[components[mi]] {
+                                        naga::Expression::Load { pointer } => matches!(
+                                            ep.function.expressions[pointer],
+                                            naga::Expression::AccessIndex { base, .. } if is_gv_patched(base)
+                                        ),
+                                        naga::Expression::AccessIndex { base, .. } => {
+                                            is_gv_patched(base)
+                                                || matches!(ep.function.expressions[base], naga::Expression::Load { pointer } if is_gv_patched(pointer))
+                                        }
+                                        _ => false,
+                                    };
+                                    if !already_scalar {
+                                        to_fix.push((eh, components[mi]));
+                                    }
                                 }
                             }
                         }
@@ -5186,17 +5360,31 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
     // WebGPU core only allows `read_write` storage texture access on r32uint/r32sint/r32float.
     // If a non-r32 storage texture is declared `read_write` (GLSL `image2D` without `writeonly`)
     // but is never passed to `textureLoad(...)`, downgrade its access mode to `write`.
-    if wgsl_out.contains(", read_write>") {
+    if wgsl_out.contains("read_write>") {
         let mut new_lines = Vec::new();
         for line in wgsl_out.lines() {
-            if line.contains("texture_storage_") && line.contains(", read_write>")
-                && !line.contains("<r32uint,") && !line.contains("<r32sint,") && !line.contains("<r32float,")
-            {
-                let var_name = line.split("var ").nth(1).and_then(|s| s.split(':').next()).map(|s| s.trim());
-                if let Some(vn) = var_name {
-                    if !wgsl_out.contains(&format!("textureLoad({}", vn)) {
-                        new_lines.push(line.replace(", read_write>", ", write>"));
-                        continue;
+            let rw_pat = if line.contains(", read_write>") {
+                Some(", read_write>")
+            } else if line.contains(",read_write>") {
+                Some(",read_write>")
+            } else {
+                None
+            };
+            if let Some(pat) = rw_pat {
+                if line.contains("texture_storage_")
+                    && !line.contains("<r32uint,") && !line.contains("<r32sint,") && !line.contains("<r32float,")
+                {
+                    let var_name = line.split("var ").nth(1).and_then(|s| s.split(':').next()).map(|s| s.trim());
+                    if let Some(vn) = var_name {
+                        let has_load = wgsl_out.contains(&format!("textureLoad({}", vn));
+                        let has_store = wgsl_out.contains(&format!("textureStore({}", vn));
+                        if !has_load {
+                            new_lines.push(line.replace(pat, ", write>"));
+                            continue;
+                        } else if !has_store {
+                            new_lines.push(line.replace(pat, ", read>"));
+                            continue;
+                        }
                     }
                 }
             }
