@@ -851,6 +851,7 @@ static void open_instance(WorkerProcess *self) {
     worker.instance.instance.record = recording;
     processes()->lock_host = getpid();
     kernel_host_ready_set_poll(&worker.instance.host_ready, host_events_poll_ready);
+    kernel_host_ready_set_poll_many(&worker.instance.host_ready, host_events_poll_ready_many);
     if (worker.multi) {
         linux_broker_start_inprocess(&worker.instance.instance, worker.spec->egress, linux_signals_stop_host);
     } else {

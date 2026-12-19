@@ -149,6 +149,36 @@ static void free_shared_watch(KernelSharedEvents *events, uint32_t *link) {
     events->watches_free = index;
 }
 
+// Watch `index`, on `record`'s idle list, goes back to the front of its watch list.
+static void wake_idle_watch(KernelSharedEvents *events, KernelEventRecord *record, uint32_t index) {
+    KernelSharedEpollWatch *watch = &events->watches[index - 1];
+    uint32_t prev = watch->idle_prev, next = watch->next;
+    if (prev) events->watches[prev - 1].next = next;
+    else record->idle_head = next;
+    if (next) events->watches[next - 1].idle_prev = prev;
+    watch->idle = 0;
+    watch->idle_prev = 0;
+    watch->next = record->watch_head;
+    record->watch_head = index;
+}
+
+// Every idle watch of `record` back on its watch list: for what looks at all of them.
+static void wake_idle_watches(KernelSharedEvents *events, KernelEventRecord *record) {
+    while (record->idle_head) wake_idle_watch(events, record, record->idle_head);
+}
+
+// The watch at `link` on `record`'s watch list goes to its idle list.
+static void idle_watch(KernelSharedEvents *events, KernelEventRecord *record, uint32_t *link) {
+    uint32_t index = *link;
+    KernelSharedEpollWatch *watch = &events->watches[index - 1];
+    *link = watch->next;
+    watch->idle = 1;
+    watch->idle_prev = 0;
+    watch->next = record->idle_head;
+    if (record->idle_head) events->watches[record->idle_head - 1].idle_prev = index;
+    record->idle_head = index;
+}
+
 static void free_shared_wait(KernelSharedEvents *events, uint32_t *link) {
     uint32_t index = *link;
     KernelSharedEpollWait *wait = &events->waits[index - 1];
@@ -159,6 +189,7 @@ static void free_shared_wait(KernelSharedEvents *events, uint32_t *link) {
 
 static void retire_event_record_locked(KernelSharedEvents *events, uint32_t slot) {
     KernelEventRecord *record = &events->records[slot - 1u];
+    wake_idle_watches(events, record);
     while (record->watch_head) free_shared_watch(events, &record->watch_head);
     while (record->wait_head) free_shared_wait(events, &record->wait_head);
     *record = (KernelEventRecord){0};
@@ -176,6 +207,7 @@ void kernel_shared_epoll_reap(Instance *instance) {
             retire_event_record_locked(events, slot);
             continue;
         }
+        wake_idle_watches(events, record);
         if (!record->watch_head && !record->wait_head) continue;
         for (uint32_t *link = &record->wait_head; *link;) {
             KernelSharedEpollWait *wait = &events->waits[*link - 1];
@@ -340,6 +372,8 @@ static void source_notify_depth(Instance *instance, KernelEpollSourceList *sourc
         if (!watch->epoll_slot || watch->epoll_slot > KERNEL_EVENTS) continue;
         KernelEventRecord *epoll = &events->records[watch->epoll_slot - 1u];
         uint32_t interest = watch->event.flags | GUEST_EVENT_HUP | GUEST_EVENT_ERR;
+        if (watch->idle && kernel_object_same(epoll->id, watch->epoll)) // its epoll looks at it again
+            wake_idle_watch(events, epoll, (uint32_t)(watch - events->watches) + 1u);
         if (!watch->exclusive || !ready) {
             if ((direction & interest) && watch->armed && kernel_object_same(epoll->id, watch->epoll))
                 wake_epoll(instance, epoll, depth);
@@ -915,6 +949,7 @@ struct KernelEpoll {
     EpollWatch *watches;
     size_t watch_count;
     KernelEvent *shared;
+    int64_t swept_ns; // when shared_epoll_collect last looked at every watch, idle ones too
 };
 
 static const KernelFileOps epoll_ops;
@@ -1030,8 +1065,15 @@ static uint32_t *shared_watch_link(KernelEvent *ep, KernelObjectId target, int f
             free_shared_watch(events, link);
             continue;
         }
-        if (watch->fd == fd && kernel_object_same(watch->target, target)) break;
+        if (watch->fd == fd && kernel_object_same(watch->target, target)) return link;
         link = &watch->next;
+    }
+    // An idle one goes back to the watch list, whose links the caller changes.
+    for (uint32_t index = ep->record->idle_head; index; index = events->watches[index - 1].next) {
+        const KernelSharedEpollWatch *watch = &events->watches[index - 1];
+        if (watch->fd != fd || !kernel_object_same(watch->target, target)) continue;
+        wake_idle_watch(events, ep->record, index);
+        return &ep->record->watch_head;
     }
     return link;
 }
@@ -1109,6 +1151,7 @@ static int shared_snapshot(KernelEpoll *ep, SnapshotWriter *out) {
     KernelEvent *shared = ep->shared;
     KernelSharedEvents *events = shared->instance->events;
     event_lock(shared);
+    wake_idle_watches(events, shared->record);
     shared_watch_link(shared, (KernelObjectId){0}, -1); // remove departed targets before counting
     uint32_t count = 0;
     for (const EpollWatch *w = ep->watches; w; w = w->next)
@@ -1999,14 +2042,51 @@ static int64_t epoll_poll_deadline(void *obj, uint32_t interest) {
 // watches on a FIFO or an eventfd, the waiter registered so that one wake is delivered once.
 enum { EPOLL_WAIT_PRECISE = 1, EPOLL_WAIT_BROADCAST = 2, EPOLL_WAIT_SELECTIVE = 4 };
 
+// The wake point that moves at every rise of a watch's readiness, where its source has one the
+// scan may read without another lock: a FIFO's queue (KernelSharedFifos.changed), an eventfd's
+// record. Under the events lock. Not for EPOLLEXCLUSIVE, whose readiness is what source_notify
+// queued for it, nor for timers, whose readiness is the clock's.
+// Whether a watch that is not ready may wait, unlooked at, for its source to tell of a change
+// (source_notify): a source that tells of every change that can make it ready. A pipe, an eventfd
+// and a socket's readiness to read, its errors and hang-up do. Whether a socket can write does not
+// always (a shared pool of buffers that frees), nor does a timer's or a host descriptor's
+// readiness, nor an EPOLLEXCLUSIVE watch's, which goes by what its source queued for it.
+static int watch_may_idle(Instance *instance, const KernelSharedEpollWatch *watch) {
+    if (!watch->linked || watch->selective) return 0;
+    if (watch->target_kind == KERNEL_EPOLL_FIFO) return 1;
+    if (watch->target_kind == KERNEL_EPOLL_UNIX)
+        return !(watch->event.flags & (GUEST_EVENT_OUT | GUEST_EVENT_WRNORM | GUEST_EVENT_WRBAND));
+    if (watch->target_kind == KERNEL_EPOLL_EVENT && watch->target_slot && watch->target_slot <= KERNEL_EVENTS) {
+        const KernelEventRecord *record = &instance->events->records[watch->target_slot - 1u];
+        return record->kind == KERNEL_EVENT_COUNTER && kernel_object_same(record->id, watch->target);
+    }
+    return 0;
+}
+
+// Once a second an epoll's collect looks at its idle watches too: one whose target was closed
+// and told no one is let go of then (free_shared_watch). Not every so many collects: that costs a
+// share of every watch at each wait, what the idle mark is there to save.
+enum { EPOLL_IDLE_SWEEP_NS = 1000000000 };
+
+// What is ready among an epoll's watches. A watch that was not ready, and whose source has told
+// of no change since (KernelSharedEpollWatch.idle), is not looked at: Linux's epoll_wait costs
+// what is ready, not what is watched, and a server's epoll watches every client's pipe.
 static size_t shared_epoll_collect(KernelEpoll *epoll, GuestFdEvent *out, size_t capacity, int64_t *deadline,
                                    unsigned *wait_sources) {
     KernelEvent *ep = epoll->shared;
-    KernelSharedEvents *events = ep->instance->events;
+    Instance *instance = ep->instance;
+    KernelSharedEvents *events = instance->events;
     SharedEpollScan scan;
     size_t count = 0;
     event_lock(ep);
-    shared_epoll_scan_init(&scan, ep->instance, deadline, events->record_pool.used);
+    int64_t now = kernel_clock_monotonic_ns();
+    int sweep = now - epoll->swept_ns >= EPOLL_IDLE_SWEEP_NS;
+    if (sweep) {
+        epoll->swept_ns = now;
+        wake_idle_watches(events, ep->record);
+    }
+    if (ep->record->idle_head) *wait_sources |= EPOLL_WAIT_PRECISE;
+    shared_epoll_scan_init(&scan, instance, deadline, events->record_pool.used);
     uint32_t *link = &ep->record->watch_head;
     while (*link && count < capacity) {
         KernelSharedEpollWatch *watch = &events->watches[*link - 1];
@@ -2015,9 +2095,13 @@ static size_t shared_epoll_collect(KernelEpoll *epoll, GuestFdEvent *out, size_t
             free_shared_watch(events, link);
             continue;
         }
-        link = &watch->next;
         *wait_sources |= (watch->linked ? EPOLL_WAIT_PRECISE : EPOLL_WAIT_BROADCAST) |
                          (watch->selective ? EPOLL_WAIT_SELECTIVE : 0);
+        if (!ready && watch->armed && watch_may_idle(instance, watch)) {
+            idle_watch(events, ep->record, link);
+            continue;
+        }
+        link = &watch->next;
         if (ready) {
             out[count++] = (GuestFdEvent){.flags = ready, .data = watch->event.data};
             watch->initial_edge = 0;
