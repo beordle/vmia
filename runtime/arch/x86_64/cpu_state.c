@@ -353,6 +353,20 @@ static void trap(X86CpuState *s, uint64_t signal, uint64_t code, uint64_t addr, 
     s->exit_info[3] = trapno | error << 32;
 }
 
+int x86_cpu_fetch_faulted(const X86CpuState *s) {
+    return s->exit_kind == X86_EXIT_TRAP && (uint32_t)s->exit_info[3] == TRAP_PF && (s->exit_info[3] >> 32) & PF_INSTR;
+}
+
+// Linux's si_code: SEGV_ACCERR where a mapping covers the address, whatever it allows. The error
+// code's P bit is the page table's: set for a mapping the guest may access somehow, not for
+// PROT_NONE's, whose pages Linux keeps not present (on an Intel CPU, a mapping that may be read
+// but was never touched has it set too: tests/linux/insn_fetch.c).
+void x86_cpu_fetch_fault(X86CpuState *s, int access) {
+    if (!x86_cpu_fetch_faulted(s)) return;
+    s->exit_info[1] = access < 0 ? SEGV_MAPERR_ : SEGV_ACCERR_;
+    s->exit_info[3] = TRAP_PF | (uint64_t)(PF_USER | PF_INSTR | (access > 0 ? PF_PROT : 0)) << 32;
+}
+
 int x86_cpu_run_block(X86CpuState *s, IrInterp *in, const IrBlock *b, const IrMemory *mem) {
     IrExit exit;
     if (ir_interp_run(in, b, s, mem, &exit)) return -1;

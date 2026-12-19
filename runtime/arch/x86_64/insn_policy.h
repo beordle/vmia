@@ -107,9 +107,12 @@ typedef enum {
     // XLAT (D7), INS and OUTS (6C to 6F) with an FS or GS prefix, whose operand has no ModRM for the
     // translator to rewrite.
     X86_SYSTEM_SEGMENT_STRING,
-    // An instruction longer than 15 bytes (X86_DECODE_TOO_LONG): #GP(0) at it. The translator's, not
-    // x86_insn_system's; its length in the trap's info is 15.
-    X86_SYSTEM_TOO_LONG,
+    // A block's first instruction that the CPU cannot fetch: longer than 15 bytes
+    // (X86_DECODE_TOO_LONG), #GP(0) at it, or cut short by the end of the bytes the translator had
+    // (X86_DECODE_CUT), a page fault at the first byte the guest cannot execute. The translator's,
+    // not x86_insn_system's; its length in the trap's info is the bytes it had (at most 15). The
+    // engine reads them again and decides.
+    X86_SYSTEM_FETCH,
 } X86SystemOp;
 
 // Byte-offset sweep across `page_bytes` (with `max_scan >= page_bytes` bytes readable, extending up

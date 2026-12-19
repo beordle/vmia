@@ -224,6 +224,9 @@ mkdir -p "$out/written"
 # INT n for every n, INT3, ICEBP and INTO (tests/linux/int_gates.c): the signal, its trap number and
 # error code as the kernel sends them (refactor/37-ir.md, section 3.1).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$repo/tests/linux/int_gates.c" -o "$out/written/int_gates"
+# Length before validity, and an instruction cut short by a page (tests/linux/insn_fetch.c;
+# refactor/37-ir.md, section 3.2): #GP(0) past 15 bytes, the page fault at the first byte not executable.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$repo/tests/linux/insn_fetch.c" -o "$out/written/insn_fetch"
 # Page protection and the kernel's copies across chunks (tests/linux/page_protection.c; refactor/34-wasm.md,
 # section 4.4): what each access did, as Linux does it.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$repo/tests/linux/page_protection.c" -o "$out/written/page_protection"
@@ -281,6 +284,7 @@ written_check() { # name want program [argument...]: vmia.wasm, in this $mode, a
 written_native "$out/want" "$out/written/written"
 written_native "$out/want-sse" "$out/written/sse_float"
 written_native "$out/want-gates" "$out/written/int_gates"
+written_native "$out/want-fetch" "$out/written/insn_fetch"
 written_native "$out/want-protection" "$out/written/page_protection"
 written_native "$out/want-lazy" "$out/written/lazy_memory"
 written_native "$out/want-mixed" "$out/written/mixed_chunks"
@@ -295,6 +299,7 @@ done
 written_others() { # the rest, in this $mode
     written_check 'sse floating point' "$out/want-sse" /sse_float
     written_check 'interrupt gates' "$out/want-gates" /int_gates
+    written_check 'instruction fetch' "$out/want-fetch" /insn_fetch
     written_check 'page protection' "$out/want-protection" /page_protection
     written_check 'memory not written, copy on write' "$out/want-lazy" /lazy_memory
     written_check 'shared and private pages in one chunk' "$out/want-mixed" /mixed_chunks

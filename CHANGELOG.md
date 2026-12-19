@@ -191,6 +191,14 @@ The first public development line. Everything below is new to users of this repo
   no longer ends vmia with SIGTRAP, an FS prefix, a REX and another segment prefix before an
   instruction no longer end it with "translation failed", and REX prefixes one after another are
   one instruction's (SIGILL in the browser page, Node and `--debug interp`).
+- On every engine, an instruction is measured before it is checked, as the CPU does: one longer
+  than 15 bytes is SIGSEGV (#GP) also where its opcode is one the CPU refuses (SIGILL before), and
+  one cut short by memory that cannot be executed is the page fault at the first byte that cannot,
+  with Linux's `si_code` and error code (the shadow engine gave SIGILL, the browser page, Node and
+  `--debug interp` always `SEGV_MAPERR`). An instruction that goes on into another executable
+  mapping runs on the shadow engine (SIGILL before), and the interpreter no longer keeps faulting
+  there once that page has been made executable. Translations made ahead of time for the browser
+  page by an earlier build are not used (the translator's digest changed).
 - Passing a directory over an AF_UNIX socket (`SCM_RIGHTS`) no longer fails with `EOPNOTSUPP`
   when the root is a rootfs pack, an overlay (`--upper`, as in `vmia shell`) or immutable: Wine's
   wineserver sends one, so Wine did not start there (`Protocol error: sendmsg: Not supported`).

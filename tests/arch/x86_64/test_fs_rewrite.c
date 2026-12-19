@@ -214,8 +214,8 @@ static void test_rex_before_dropped_prefix(void) {
 
 // INT3 is copied with its prefixes, segment overrides too: the engine finds where its trap is
 // reported (after it) only past a copy as long as the guest's (tests/linux/int_gates.c). A block
-// that starts with an instruction longer than 15 bytes is a trap to the engine
-// (X86_SYSTEM_TOO_LONG), not the translator's ud2.
+// that starts with an instruction longer than 15 bytes, or one the bytes there are end before
+// (tests/linux/insn_fetch.c), is a trap to the engine (X86_SYSTEM_FETCH), not the translator's ud2.
 static void test_int3_and_too_long(void) {
     static const unsigned char int3[] = {0x64, 0x65, 0x2e, 0xcc};
     X86TranslateResult result;
@@ -234,6 +234,14 @@ static void test_int3_and_too_long(void) {
     if (entry) {
         CHECK(!(entry[0] == 0x0f && entry[1] == 0x0b));
         CHECK_EQ(result.guest_bytes, 15);
+        free(result.code);
+    }
+    static const unsigned char cut[] = {0x48, 0xb8, 0x11, 0x22}; // mov rax, imm64: 6 bytes short
+    entry = translate(cut, sizeof cut, GUEST_RIP, &result);
+    CHECK(entry != NULL);
+    if (entry) {
+        CHECK(!(entry[0] == 0x0f && entry[1] == 0x0b));
+        CHECK_EQ(result.guest_bytes, sizeof cut);
         free(result.code);
     }
 }

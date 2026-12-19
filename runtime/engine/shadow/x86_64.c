@@ -1715,9 +1715,30 @@ static X86Block *translate_locked(X86ShadowSpace *engine, X86ThreadState *state,
     // An instruction restarted after it wrote the code after it in its block: it runs alone, once.
     int single = state->single_rip == guest_rip;
     if (single) state->single_rip = 0, transient = 1;
+    // A first instruction that goes on past its region's end, into another that may be executed
+    // (a mapping of other permissions, which Linux keeps apart): the translator takes it from a
+    // copy of the bytes the CPU would fetch there, alone and transient (one that ends within its
+    // region is translated as any other, the block ending before the one that does not). Where
+    // those bytes end before the instruction does, the translation raises the page fault there
+    // (X86_SYSTEM_FETCH, which translates it again alone when the memory after it became
+    // executable since).
+    unsigned char across[X86_LONGEST_INSN];
+    size_t across_bytes = 0;
+    if (!shared && avail < X86_LONGEST_INSN) {
+        size_t reach = guest_memory_prefix(engine->host.memory, (GuestAddress){start}, sizeof(across), GUEST_EXEC);
+        if (reach > avail) {
+            guest_memory_read(engine->host.memory, start, across, reach);
+            X86Decoded first;
+            if ((x86_rip_compat(guest_rip) ? x86_decode_compat : x86_decode)(across, avail, &first) == X86_DECODE_CUT) {
+                across_bytes = reach;
+                single = transient = 1;
+            }
+        }
+    }
     X86CodeSpace *space = shared ? &state->shared_space : &state->space;
     size_t bank_idx = space->bank;
     X86TranslateRequest req = block_request(engine, bank_idx, space->code, guest_rip, avail, immutable, checked);
+    if (across_bytes) req.bytes = across, req.max_bytes = across_bytes;
     req.single_instruction = single;
     req.step = single && (state->guest_tf || state->guest_ac);
     req.cell_top = space->cells + share_shift(engine, bank_idx);
@@ -1729,7 +1750,7 @@ static X86Block *translate_locked(X86ShadowSpace *engine, X86ThreadState *state,
         req.bytes = source;
     }
     ShadowTranslation self;
-    shadow_translation_begin(&engine->translations, &self, guest_rip, start, start + avail);
+    shadow_translation_begin(&engine->translations, &self, guest_rip, start, start + (across_bytes ? across_bytes : avail));
     kernel_mutex_unlock(&engine->lock);
     X86TranslateResult res = {0};
     int bad = x86_64_translate_block(&req, &res);
@@ -2894,12 +2915,13 @@ static uintptr_t continue_learning(X86ShadowSpace *engine, X86ThreadState *state
         ++engine->stats.lookups;
         if (engine->host.safe_point && !find_block(engine, rip) &&
             !exec_region(engine, rip, &avail, &permissions)) {
-            int mapped = guest_mapped(engine, state->saved_rip);
+            int access = guest_memory_access_at(engine->host.memory, state->saved_rip);
             x86_shadow_unlock(engine);
-            // A page fault of the instruction fetch: user mode, I/D, present when mapped.
+            // A page fault of the instruction fetch: user mode, I/D, present for a mapping the guest
+            // may access somehow (x86_cpu_fetch_fault says why).
             raise_guest_signal(engine, state, (X86ShadowSignal){
-                .signal = LINUX_SIGSEGV, .code = mapped ? LINUX_SEGV_ACCERR : LINUX_SEGV_MAPERR,
-                .address = state->saved_rip, .has_trap = 1, .trapno = 14, .error = 0x14u | (mapped ? 1u : 0)});
+                .signal = LINUX_SIGSEGV, .code = access < 0 ? LINUX_SEGV_MAPERR : LINUX_SEGV_ACCERR,
+                .address = state->saved_rip, .has_trap = 1, .trapno = 14, .error = 0x14u | (access > 0 ? 1u : 0)});
             patch_site = learn_jump = 0; // the thread continues in its handler now
             continue;
         }

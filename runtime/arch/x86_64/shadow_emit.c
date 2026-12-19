@@ -2413,13 +2413,16 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
         X86Decoded d;
         int status = (e.compat ? x86_decode_compat : x86_decode)(req->bytes + pos, max_bytes - pos, &d);
         if (status) {
-            // Unrecognized or truncated at buffer edge: stop block here (if we emitted anything), else emit ud2.
-            if (insn_count == 0 && status == X86_DECODE_TOO_LONG) {
-                // Longer than 15 bytes: #GP(0) at the instruction, the engine's (X86_SYSTEM_TOO_LONG).
+            // Unrecognized or cut short by the bytes there are: stop block here (if we emitted
+            // anything). As the first instruction: longer than 15 bytes (#GP(0)) or cut short (a
+            // page fault where the guest's memory cannot be executed), the engine's
+            // (X86_SYSTEM_FETCH); invalid, ud2.
+            if (insn_count == 0 && (status == X86_DECODE_TOO_LONG || status == X86_DECODE_CUT)) {
+                size_t had = max_bytes < 15 ? max_bytes : 15;
                 if (req->boundaries) req->boundaries[boundary_count++] = (X86InsnBoundary){0, (uint16_t)e.len};
-                emit_trap_exit(&e, guest_start, x86_trap_info_system(15, X86_SYSTEM_TOO_LONG));
-                pos += 15;
-                source_bytes = 15;
+                emit_trap_exit(&e, guest_start, x86_trap_info_system((unsigned)had, X86_SYSTEM_FETCH));
+                pos += had;
+                source_bytes = had;
                 terminated = 1;
             } else if (insn_count == 0) {
                 // SIGILL at the guest instruction, as the CPU would raise it.

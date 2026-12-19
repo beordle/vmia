@@ -12,8 +12,10 @@
 //                SIGTRAP (TRAP_BRKPT) after it, si_addr the next instruction. Their other prefixes
 //                do nothing.
 //   LOCK         before any of these: SIGILL (#UD) at the instruction, before anything else.
-//   longer than 15 bytes (X86_SYSTEM_TOO_LONG)
-//                SIGSEGV (#GP, error code 0) at the instruction, whatever it is.
+//   an instruction the CPU cannot fetch (X86_SYSTEM_FETCH), read again here, up to 15 bytes of
+//                executable memory: longer than 15 bytes, SIGSEGV (#GP, error code 0) at the
+//                instruction, whatever it is; cut short, SIGSEGV (#PF) at the first byte that
+//                cannot be executed, SEGV_MAPERR or SEGV_ACCERR as Linux finds the memory there.
 //   SYSENTER     SIGSEGV at the instruction, as on a kernel without IA32 emulation (Intel), and
 //                SYSEXIT, SYSRET (privileged): the same.
 //   far CALL, far JMP, RETF, IRET
@@ -184,10 +186,6 @@ static int decode_at(Insn *insn, uint64_t rip, size_t length, X86SystemOp op) {
     unlock_memory(insn->state);
     int compat = in_compat(insn->state);
     int status = readable ? (compat ? x86_decode_compat : x86_decode)(insn->raw, length, &insn->d) : -1;
-    if (op == X86_SYSTEM_TOO_LONG) {
-        insn->rip = rip;
-        return status == X86_DECODE_TOO_LONG ? 0 : -1;
-    }
     if (status || insn->d.len != length) return -1;
     insn->rip = rip;
     insn->next = compat ? (uint32_t)(rip + length) : rip + length;
@@ -1281,16 +1279,47 @@ static void push_or_pop_flags(Insn *insn, int pop) {
 // Whether the instruction has a LOCK prefix, which none of the system instructions may have.
 static int locked(const Insn *insn) { return memchr(insn->raw, 0xf0, insn->d.prefix_end) != NULL; }
 
+// X86_SYSTEM_FETCH: the instruction at `rip` as the CPU fetches it, from up to 15 bytes of
+// executable guest memory, across mappings. Longer than 15 bytes: #GP(0), before the CPU looks at
+// what the bytes are. Cut short: a page fault at the first byte that cannot be executed, as Linux
+// reports it (x86_cpu_fetch_fault says the same for the IR's). Else the memory after it became
+// executable since the translation: translated again, alone, from what is there now
+// (X86ThreadState.single_rip, the engine's translate_locked).
+static void fetch_instruction(Insn *insn, uint64_t rip) {
+    X86ThreadState *state = insn->state;
+    const GuestMemory *memory = x86_shadow_host(state)->memory;
+    int compat = in_compat(state);
+    lock_memory(state);
+    size_t n = guest_memory_prefix(memory, (GuestAddress){rip}, 15, GUEST_EXEC);
+    if (n) guest_memory_read(memory, rip, insn->raw, n);
+    int access = n < 15 ? guest_memory_access_at(memory, rip + n) : 0;
+    unlock_memory(state);
+    insn->rip = rip;
+    int status = (compat ? x86_decode_compat : x86_decode)(insn->raw, n, &insn->d);
+    if (status == X86_DECODE_TOO_LONG) {
+        general_protection_error(insn, 0);
+    } else if (status == X86_DECODE_CUT) {
+        state->saved_rip = rip;
+        x86_shadow_raise(state, (X86ShadowSignal){.signal = LINUX_SIGSEGV,
+                                                  .code = access < 0 ? LINUX_SEGV_MAPERR : LINUX_SEGV_ACCERR,
+                                                  .address = rip + n, .has_trap = 1, .trapno = 14,
+                                                  .error = 0x14u | (access > 0 ? 1u : 0u)});
+    } else {
+        state->saved_rip = rip;
+        state->single_rip = compat ? x86_compat_id(rip) : rip;
+    }
+}
+
 void x86_shadow_system(X86ThreadState *state, uint64_t guest_rip, uint64_t info) {
     Insn insn = {.state = state};
     X86SystemOp op = (X86SystemOp)x86_trap_op(info);
+    if (op == X86_SYSTEM_FETCH) {
+        fetch_instruction(&insn, guest_rip);
+        return;
+    }
     if (decode_at(&insn, guest_rip, x86_trap_length(info), op)) {
         // The code changed since it was translated (or went away): start over at the instruction.
         state->saved_rip = guest_rip;
-        return;
-    }
-    if (op == X86_SYSTEM_TOO_LONG) { // #GP(0), which the CPU raises before it looks at the prefixes
-        general_protection_error(&insn, 0);
         return;
     }
     // LOCK where it may not be: #UD, which the CPU raises when it decodes the instruction.

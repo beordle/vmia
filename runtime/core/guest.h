@@ -327,6 +327,11 @@ void guest_memory_fill(const GuestMemory *memory, uint64_t address, int byte, si
 // near the last one again and again (an engine translating code, block after block of one library)
 // and keeps *index between calls. 1 with *index the region's, or 0 when no region covers it.
 int guest_memory_region_near(const GuestMemory *memory, uint64_t address, size_t *index);
+// What a page fault at `address` finds there, as Linux tells the guest: -1 when no mapping covers
+// it (SEGV_MAPERR), else the mapping's GUEST_READ, GUEST_WRITE and GUEST_EXEC bits (SEGV_ACCERR;
+// 0 for PROT_NONE). An engine's instruction fetch that runs into memory the guest cannot execute
+// asks it for the signal (arch/x86_64/cpu_state.h, x86_cpu_fetch_fault).
+int guest_memory_access_at(const GuestMemory *memory, uint64_t address);
 // `size` bytes from or to guest memory, all of them readable or writable. 0 or -EFAULT.
 int guest_copy_in(const GuestMemory *memory, uint64_t address, void *out, size_t size);
 int guest_copy_out(const GuestMemory *memory, uint64_t address, const void *data, size_t size);

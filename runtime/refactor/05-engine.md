@@ -226,8 +226,9 @@ the whole of it, and what is still missing:
   `INT1`, `SYSENTER`/`SYSEXIT`/`SYSRET`, far `CALL`/`JMP`, `RETF`, `IRETQ`, loads of FS and GS,
   FSGSBASE, `RDPKRU`/`WRPKRU` and `XRSTOR` end their block, and `engine/shadow/x86_64_system.c`
   does what Linux does for a 64-bit process, precisely, in the engine both workers share; with a
-  LOCK prefix each is #UD there first, and an instruction longer than 15 bytes is the engine's #GP(0)
-  (`X86_SYSTEM_TOO_LONG`; 37-ir.md section 3.2). Segment overrides other than an effective FS are
+  LOCK prefix each is #UD there first, and an instruction longer than 15 bytes is the engine's #GP(0),
+  one cut short by memory that cannot be executed its page fault (`X86_SYSTEM_FETCH`; 37-ir.md
+  sections 3.2 and 3.3). Segment overrides other than an effective FS are
   dropped, with the REX bytes among them (the CPU ignores those, and they must not reach the
   opcode), but INT3's: its trap is reported after it, and the engine finds the guest's instruction
   only after a copy as long as the guest's. PKRU is virtual (`X86ThreadState.pkru`). MOV

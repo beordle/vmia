@@ -197,9 +197,12 @@ const IrInterpCode *ir_cache_block(IrCache *cache, const IrCacheHost *host, uint
         h->code = code, h->code_size = total;
         count(cache, h);
     }
-    // The bytes as the block was made from them: a block that ends in a fetch trap covers fewer
-    // than it read, and is compared over what it covers; one whose bytes cannot be read again
-    // runs once and is not kept.
+    // A block that ends in a fetch trap runs once and is not kept: the memory after the bytes it
+    // covers may become executable while they stay the same (an mprotect of the next page), and
+    // the instruction is then whole.
+    if (b->term.kind == IR_TERM_TRAP && b->term.trap == IR_TRAP_FETCH) return &h->prepared;
+    // The bytes as the block was made from them: one whose bytes cannot be read again runs once
+    // and is not kept.
     unsigned char *code = h->code;
     for (uint32_t r = 0; r < b->nranges; ++r) {
         uint32_t len = b->ranges[r].len;

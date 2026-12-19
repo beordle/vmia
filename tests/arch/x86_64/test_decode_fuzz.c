@@ -208,8 +208,8 @@ int main(void) {
         int status = x86_decode(found[i].bytes, MAX_INSN, &d);
         CHECK_EQ(status ? -1 : (int)d.len, found[i].len);
     }
-    // An instruction cut short by max_len is refused, whatever its first bytes would be alone (C4
-    // and C5 were LES and LDS outside 64-bit mode).
+    // An instruction cut short by max_len is X86_DECODE_CUT, whatever its first bytes would be alone
+    // (C4 and C5 were LES and LDS outside 64-bit mode).
     static const struct {
         unsigned char len;
         unsigned char bytes[MAX_INSN];
@@ -222,7 +222,7 @@ int main(void) {
     for (size_t i = 0; i < sizeof whole / sizeof whole[0]; ++i)
         for (size_t cut = 1; cut < whole[i].len; ++cut) {
             X86Decoded d;
-            CHECK_EQ(x86_decode(whole[i].bytes, cut, &d), -1);
+            CHECK_EQ(x86_decode(whole[i].bytes, cut, &d), X86_DECODE_CUT);
         }
     // Prefixes the CPU ignores count toward the 15 bytes: 14 REX then INT3 is INT3, 15 bytes long (a
     // REX followed by another is not right before the opcode); 15 66 then INT3, or 14 then INT n,
@@ -240,7 +240,7 @@ int main(void) {
         b[15] = 0xcc;
         CHECK_EQ(x86_decode(b, 15, &d), X86_DECODE_TOO_LONG);
         CHECK_EQ(x86_decode(b, 16, &d), X86_DECODE_TOO_LONG);
-        CHECK_EQ(x86_decode(b, 14, &d), -1); // cut short: not known to be too long
+        CHECK_EQ(x86_decode(b, 14, &d), X86_DECODE_CUT); // cut short: not known to be too long
         memset(b, 0x66, 14);
         b[14] = 0xcd;
         b[15] = 0x2e;
@@ -249,6 +249,42 @@ int main(void) {
         CHECK_EQ(x86_decode_compat(b, 32, &d), X86_DECODE_TOO_LONG);
         CHECK_EQ(x86_decode(b + 1, 15, &d), 0); // 13 of them: 15 bytes
         CHECK_EQ((int)d.len, 15);
+    }
+    // What a CPU refuses has a length all the same, which it decides first: as many prefixes as
+    // make it 15 bytes, #UD (-1); one more, #GP(0) (X86_DECODE_TOO_LONG). The lengths an Intel
+    // CPU gives them (tests/linux/insn_fetch.c; decode.c).
+    static const struct {
+        unsigned char len;
+        unsigned char bytes[8];
+    } refused_lengths[] = {
+        {2, {0xd4, 0x0a}},                               // aam
+        {2, {0xd5, 0x0a}},                               // aad
+        {3, {0x0f, 0xa6, 0xc0}},                         // PadLock: a ModRM
+        {7, {0x0f, 0xa7, 0x05, 0, 0, 0, 0}},             // ... and its displacement
+        {4, {0x0f, 0x39, 0xc0, 0xc0}},                   // reserved escapes
+        {5, {0x0f, 0x3b, 0xc0, 0xc0, 0xc0}},
+        {2, {0x8f, 0xff}},                               // pop r/m is /0
+        {2, {0xc4, 0xe0, 0x78, 0x00, 0xc0}},             // VEX map 0
+        {5, {0xc4, 0xe5, 0x78, 0x00, 0xc0}},             // VEX map 5: a ModRM
+        {6, {0xc4, 0xe7, 0x78, 0x00, 0xc0, 0x00}},       // VEX map 7: a ModRM and an imm8
+        {2, {0x62, 0xf4, 0x7c, 0x48, 0x10, 0xc0}},       // EVEX map 4
+        {6, {0x62, 0xf9, 0x7c, 0x48, 0x10, 0xc0}},       // EVEX with P0 bit 3 set
+        {4, {0x48, 0xc5, 0xf8, 0x77}},                   // REX before VEX
+        {3, {0x48, 0x8f, 0xe8, 0x78, 0x00, 0xc0, 0x00}}, // REX before XOP: pop r/m
+    };
+    for (size_t i = 0; i < sizeof refused_lengths / sizeof refused_lengths[0]; ++i) {
+        unsigned char b[32];
+        X86Decoded d;
+        for (size_t extra = 0; extra < 2; ++extra) {
+            size_t prefixes = 15 - refused_lengths[i].len + extra;
+            memset(b, 0x2e, prefixes);
+            memcpy(b + prefixes, refused_lengths[i].bytes, sizeof refused_lengths[i].bytes);
+            CHECK_EQ(x86_decode(b, sizeof b, &d), extra ? X86_DECODE_TOO_LONG : -1);
+            CHECK_EQ(x86_decode(b, 15, &d), extra ? X86_DECODE_TOO_LONG : -1);
+        }
+        // Cut short before its end, with fewer than 15 bytes: X86_DECODE_CUT.
+        if (refused_lengths[i].len > 1)
+            CHECK_EQ(x86_decode(refused_lengths[i].bytes, refused_lengths[i].len - 1u, &d), X86_DECODE_CUT);
     }
     if (system("objdump --version >/dev/null 2>&1") != 0) {
         printf("decoder fuzzing skipped: no objdump\n");

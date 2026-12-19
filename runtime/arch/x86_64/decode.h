@@ -58,14 +58,20 @@ typedef struct {
 
 int x86_is_legacy_prefix(uint8_t b);
 
-// x86_decode's result for an instruction longer than 15 bytes, which the CPU refuses with #GP(0)
-// at the instruction whatever its prefixes say (LOCK's #UD included): the first 15 bytes, all
-// readable, do not end it. Prefixes the CPU ignores (legacy ones repeated, a REX followed by
-// another prefix) count.
-enum { X86_DECODE_TOO_LONG = -2 };
+// x86_decode's results other than 0 and -1, as the CPU decides them before whether the
+// instruction is valid (decode.c says how it measures an invalid one's length):
+//   X86_DECODE_TOO_LONG: longer than 15 bytes, which the CPU refuses with #GP(0) at the instruction
+//     whatever its opcode and prefixes say (LOCK's #UD included): the first 15 bytes, all
+//     readable, do not end it. Prefixes the CPU ignores (legacy ones repeated, a REX followed by
+//     another prefix) count.
+//   X86_DECODE_CUT: the `max_len` bytes, fewer than 15, end before the instruction does. Where
+//     they end at memory the guest cannot execute, that is the CPU's page fault there, also where
+//     the bytes it has are no instruction.
+enum { X86_DECODE_TOO_LONG = -2, X86_DECODE_CUT = -3 };
 
 // Decodes the instruction at `buf`, of which `max_len` bytes are readable. Returns 0,
-// X86_DECODE_TOO_LONG, or -1 when it is truncated or not one the translator knows the length of.
+// X86_DECODE_TOO_LONG, X86_DECODE_CUT, or -1 when it is invalid (#UD) or not one the translator
+// knows how to take.
 int x86_decode(const unsigned char *buf, size_t max_len, X86Decoded *d);
 
 // The same for 32-bit code (compatibility mode, CS 0x23), as an IA-32 CPU decodes it: 40 to 4F

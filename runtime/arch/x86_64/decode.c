@@ -132,9 +132,10 @@ int x86_is_legacy_prefix(uint8_t b) {
 }
 
 // Whether the bytes at `buf` start an XOP prefix rather than POP r/m (8F /0): XOP's map field,
-// where POP has the low bits of its ModRM, is 8 or more.
+// where POP has the low bits of its ModRM, is 8, 9 or 10. With another map an AMD CPU raises #UD;
+// the length is then POP's, as an Intel CPU, which has no XOP, decodes all of them.
 static int is_xop(const unsigned char *buf, size_t max_len) {
-    return max_len > 3 && buf[0] == 0x8fu && (buf[1] & 0x1fu) >= 8;
+    return max_len > 3 && buf[0] == 0x8fu && (buf[1] & 0x1fu) >= 8 && (buf[1] & 0x1fu) <= 10;
 }
 
 // Takes the register fields of a three-byte VEX, XOP or EVEX prefix: `rxb` is the byte with the
@@ -163,14 +164,31 @@ static int has_implicit_memory_operand(const X86Decoded *d) {
            op == 0xd7u;
 }
 
+// The length of an instruction is the CPU's first decision, before whether it is valid: one
+// longer than 15 bytes is #GP(0) whatever its opcode, and one cut short by memory the CPU cannot
+// fetch is a page fault there, also where the bytes it has are no instruction. So decode() goes on
+// through an instruction it knows to be invalid (`invalid`) to its end, as the CPU's length decoder
+// does, and says so last. Where that length is not the SDM's, it is what an Intel CPU's is (Xeon,
+// measured with prefixes before each until #UD became #GP; refactor/37-ir.md, section 3.2):
+//   - a VEX or EVEX prefix whose map field has its low two bits 0 (maps 0, 4, 8, ...): 2 bytes, the
+//     prefix's first two; with 1 or 2 there a ModRM follows the opcode, with 3 a ModRM and an imm8;
+//   - an EVEX prefix with a bit that must be 0 set (APX's, in P0) or one that must be 1 clear (P1):
+//     its length as if it had not;
+//   - a REX before VEX or EVEX: the REX, then the VEX instruction's length; before what would be
+//     XOP, POP r/m's (an Intel CPU has no XOP), which is what an 8F with a map XOP does not have
+//     is too (both #UD: POP is /0);
+//   - AAM and AAD (D4, D5) in 64-bit mode: with their imm8; VIA's PadLock (0F A6, 0F A7): a ModRM;
+//     0F 39 and 0F 3B: 4 and 5 bytes, as 0F 38 and 0F 3A with a ModRM that has no displacement.
+
 // decode's result when `max_len` bytes end before the instruction does.
-enum { CUT = -3 };
+enum { CUT = X86_DECODE_CUT };
 
 static int decode(const unsigned char *buf, size_t max_len, X86Decoded *d, int compat) {
     memset(d, 0, sizeof(*d));
     d->compat = (uint8_t)compat;
     size_t pos = 0;
     uint8_t last_rep = X86_PP_NONE;
+    int invalid = 0; // #UD, once the length is known
     // 1. Legacy prefixes. A REX byte followed by one of them or by another REX is not right before
     // the opcode, and the CPU ignores it.
     while (pos < max_len) {
@@ -198,16 +216,34 @@ static int decode(const unsigned char *buf, size_t max_len, X86Decoded *d, int c
         }
     }
     d->prefix_end = pos;
+    // 15 bytes of prefixes, and an opcode after them, whatever it is.
+    if (pos >= 15) return X86_DECODE_TOO_LONG;
     if (pos >= max_len) return CUT;
     if (compat && d->has_67) return -1; // 16-bit addressing
+    // The REX prefix, right before the opcode or a VEX, XOP or EVEX prefix (which it makes #UD).
+    if (!compat && (buf[pos] & 0xf0u) == 0x40u) {
+        d->has_rex = 1;
+        d->rex = buf[pos++];
+        d->ext = d->rex & 15u;
+        if (pos >= max_len) return CUT;
+    }
     // In 32-bit code C4, C5 and 62 are VEX or EVEX only when the next byte's top bits are 11 (what
     // would be LES's, LDS's and BOUND's register operand, which they do not have).
-    int vex_form = !compat || (pos + 1 < max_len && (buf[pos + 1] & 0xc0u) == 0xc0u);
+    uint8_t lead = buf[pos];
+    int vex_lead = lead == 0xc4u || lead == 0xc5u || lead == 0x62u;
+    if (vex_lead && compat && (pos + 1 >= max_len || (buf[pos + 1] & 0xc0u) != 0xc0u)) vex_lead = 0;
+    if (compat && vex_lead == 0 && (lead == 0xc4u || lead == 0xc5u || lead == 0x62u) && pos + 1 >= max_len)
+        return CUT; // VEX, or LES, LDS or BOUND: the next byte says
+    if (vex_lead) {
+        invalid |= d->has_rex;
+        if (pos + 1 >= max_len) return CUT;
+    }
 
     uint8_t flags = F_NONE;
-    // 2. VEX / XOP / EVEX / REX / Opcode
-    if (buf[pos] == 0xc5 && pos + 2 < max_len && vex_form) {
+    // 2. VEX / XOP / EVEX / Opcode
+    if (vex_lead && lead == 0xc5u) {
         // 2-byte VEX (map = 0F): inverted R and vvvv; X and B are 0.
+        if (pos + 2 >= max_len) return CUT;
         uint8_t b1 = buf[pos + 1];
         d->has_vex = 2;
         d->ext = (uint8_t)(((unsigned)~b1 >> 5) & 4u);
@@ -219,8 +255,12 @@ static int decode(const unsigned char *buf, size_t max_len, X86Decoded *d, int c
         d->opcode_pos = pos;
         d->opcode = buf[pos++];
         flags = op2_flags[d->opcode];
-    } else if (buf[pos] == 0xc4 && pos + 3 < max_len && vex_form) {
+    } else if (vex_lead && (buf[pos + 1] & 3u) == 0) {
+        pos += 2; // a VEX or EVEX map with nothing in it: #UD after two bytes
+        invalid = 1;
+    } else if (vex_lead && lead == 0xc4u) {
         // 3-byte VEX
+        if (pos + 3 >= max_len) return CUT;
         d->has_vex = 3;
         decode_vex_fields(d, buf[pos + 1], buf[pos + 2]);
         d->map = buf[pos + 1] & 0x1fu;
@@ -230,25 +270,14 @@ static int decode(const unsigned char *buf, size_t max_len, X86Decoded *d, int c
         if (d->map == 1) flags = op2_flags[d->opcode];
         else if (d->map == 2) flags = F_MODRM;
         else if (d->map == 3) flags = F_MODRM | F_IMM8;
-        else return -1;
-    } else if (is_xop(buf + pos, max_len - pos)) {
-        // XOP (AMD): map 8 takes an imm8, map 9 none, map 10 an imm32 (BEXTR, LWPINS, LWPVAL).
-        d->has_vex = 3;
-        decode_vex_fields(d, buf[pos + 1], buf[pos + 2]);
-        d->map = buf[pos + 1] & 0x1fu;
-        pos += 3;
-        d->opcode_pos = pos;
-        d->opcode = buf[pos++];
-        if (d->map == 8) flags = F_MODRM | F_IMM8;
-        else if (d->map == 9) flags = F_MODRM;
-        else if (d->map == 10) flags = F_MODRM | F_IMM32;
-        else return -1;
-    } else if (buf[pos] == 0x62 && pos + 4 < max_len && vex_form) {
+        else flags = (d->map & 3u) == 3u ? F_MODRM | F_IMM8 : F_MODRM, invalid = 1;
+    } else if (vex_lead) {
         // EVEX (AVX-512): 62 is never BOUND in 64-bit mode. P0 is R X B R' 0 m m m, with the
         // register bits inverted as in VEX; P1 holds W, vvvv and pp, P2 masking and vector
         // length. A disp8 is scaled by the operand size, but it is still one byte.
+        if (pos + 4 >= max_len) return CUT;
         uint8_t p0 = buf[pos + 1], p1 = buf[pos + 2];
-        if ((p0 & 0x08u) || !(p1 & 0x04u)) return -1; // APX's extended EVEX, or not EVEX
+        if ((p0 & 0x08u) || !(p1 & 0x04u)) invalid = 1; // APX's extended EVEX, or not EVEX
         d->has_vex = 4;
         decode_vex_fields(d, p0, p1);
         d->vl = (buf[pos + 3] >> 5) & 3u;
@@ -260,53 +289,57 @@ static int decode(const unsigned char *buf, size_t max_len, X86Decoded *d, int c
         if (d->map == 1) flags = op2_flags[d->opcode];
         else if (d->map == 2 || d->map == 5 || d->map == 6) flags = F_MODRM; // 0F38, and the FP16 maps
         else if (d->map == 3) flags = F_MODRM | F_IMM8;
-        else return -1;
+        else flags = F_MODRM | F_IMM8, invalid = 1; // map 7
+    } else if (!d->has_rex && is_xop(buf + pos, max_len - pos)) {
+        // XOP (AMD): map 8 takes an imm8, map 9 none, map 10 an imm32 (BEXTR, LWPINS, LWPVAL).
+        d->has_vex = 3;
+        decode_vex_fields(d, buf[pos + 1], buf[pos + 2]);
+        d->map = buf[pos + 1] & 0x1fu;
+        pos += 3;
+        d->opcode_pos = pos;
+        d->opcode = buf[pos++];
+        if (d->map == 8) flags = F_MODRM | F_IMM8;
+        else if (d->map == 9) flags = F_MODRM;
+        else flags = F_MODRM | F_IMM32; // map 10
     } else {
-        // C4, C5 and 62 are always VEX or EVEX in 64-bit mode: here one that max_len cuts short.
-        if (vex_form && (buf[pos] == 0xc4u || buf[pos] == 0xc5u || buf[pos] == 0x62u)) return CUT;
-        if (!compat && (buf[pos] & 0xf0u) == 0x40u) {
-            d->has_rex = 1;
-            d->rex = buf[pos++];
-            d->ext = d->rex & 15u;
-            if (pos >= max_len) return CUT;
-            // A REX prefix before VEX, XOP or EVEX makes the instruction invalid (#UD).
-            if (buf[pos] == 0xc4u || buf[pos] == 0xc5u || buf[pos] == 0x62u || is_xop(buf + pos, max_len - pos))
-                return -1;
-        }
         d->opcode_pos = pos;
         d->pp = last_rep != X86_PP_NONE ? last_rep : d->has_66 ? X86_PP_66 : X86_PP_NONE;
         uint8_t op = buf[pos++];
         if (op == 0x0fu) {
             if (pos >= max_len) return CUT;
             uint8_t op2 = buf[pos++];
-            if (op2 == 0x38u) {
+            if (op2 == 0x38u || op2 == 0x39u) {
                 if (pos >= max_len) return CUT;
                 d->map = 2;
                 d->opcode = buf[pos++];
-                flags = F_MODRM;
-            } else if (op2 == 0x3au) {
+                flags = op2 == 0x38u ? F_MODRM : F_IMM8; // 0F 39: reserved
+                invalid |= op2 == 0x39u;
+            } else if (op2 == 0x3au || op2 == 0x3bu) {
                 if (pos >= max_len) return CUT;
                 d->map = 3;
                 d->opcode = buf[pos++];
-                flags = F_MODRM | F_IMM8;
+                flags = op2 == 0x3au ? F_MODRM | F_IMM8 : F_IMM16; // 0F 3B: reserved
+                invalid |= op2 == 0x3bu;
             } else {
-                // VIA's PadLock instructions take a third byte; other CPUs raise #UD.
-                if (op2 == 0xa6u || op2 == 0xa7u) return -1;
                 d->map = 1;
                 d->opcode = op2;
                 flags = op2_flags[op2];
+                // VIA's PadLock instructions; other CPUs raise #UD.
+                if (op2 == 0xa6u || op2 == 0xa7u) flags = F_MODRM, invalid = 1;
             }
         } else {
-            // AAM and AAD are #UD in 64-bit mode, and D5 is APX's REX2 prefix where it is not.
-            if (!compat && (op == 0xd4u || op == 0xd5u)) return -1;
             d->map = 0;
             d->opcode = op;
             flags = op1_flags[op];
             if (compat) {
                 if (op == 0xd4u || op == 0xd5u) flags = F_IMM8;              // AAM, AAD
                 if (op == 0xc4u || op == 0xc5u || op == 0x62u) flags = F_MODRM; // LES, LDS, BOUND
-                if (op == 0x9au || op == 0xeau) flags = F_IMM32 | F_IMM16;   // ptr16:32
             }
+            // AAM and AAD are #UD in 64-bit mode, and D5 is APX's REX2 prefix where it is not.
+            if (!compat && (op == 0xd4u || op == 0xd5u)) flags = F_IMM8, invalid = 1;
+            // POP r/m is /0: the rest of 8F is XOP's (is_xop), or nothing.
+            if (op == 0x8fu && pos < max_len && (buf[pos] & 0x38u)) invalid = 1;
+            if (op == 0x9au || op == 0xeau) flags = F_IMM32 | F_IMM16;       // ptr16:32 (#UD in 64-bit mode)
         }
     }
 
@@ -372,6 +405,7 @@ static int decode(const unsigned char *buf, size_t max_len, X86Decoded *d, int c
     if (pos + d->imm_size > max_len) return CUT;
     pos += d->imm_size;
     if (pos > 15) return X86_DECODE_TOO_LONG;
+    if (invalid) return -1;
     // 32-bit code reads its TEB with MOV and an fs: moffs (64 A1 18 00 00 00): the lowering
     // (compat.c) gives it a ModRM operand, which the segment rewrite handles. 64-bit code's MOV
     // moffs, string instructions, XLAT, INS and OUTS are the engine's (x86_insn_system).
@@ -384,7 +418,7 @@ static int decode(const unsigned char *buf, size_t max_len, X86Decoded *d, int c
 
 // Bytes that end before the instruction does: with 15 of them or more it is longer than 15 bytes.
 static int decoded(int status, size_t max_len) {
-    if (status == CUT) return max_len >= 15 ? X86_DECODE_TOO_LONG : -1;
+    if (status == CUT && max_len >= 15) return X86_DECODE_TOO_LONG;
     return status;
 }
 

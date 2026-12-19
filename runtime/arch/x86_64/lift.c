@@ -1802,7 +1802,9 @@ int x86_lift_block(IrBlock *b, uint64_t pc, const X86LiftSource *src, const X86L
         unsigned char code[16], lowered[16];
         size_t got = src->fetch(src->ctx, cur, code, 15);
         X86Decoded d, ld;
-        int status = got == 0 ? -1 : options->compat ? x86_decode_compat(code, got, &d) : x86_decode(code, got, &d);
+        int status = got == 0             ? X86_DECODE_CUT
+                     : options->compat    ? x86_decode_compat(code, got, &d)
+                                          : x86_decode(code, got, &d);
         int bad = status != 0;
         int rep_string = !bad && is_string(&d) && (memchr(code, 0xf3, d.prefix_end) || memchr(code, 0xf2, d.prefix_end));
         int new_page = ((cur ^ start) >> 12) != 0;
@@ -1821,10 +1823,12 @@ int x86_lift_block(IrBlock *b, uint64_t pc, const X86LiftSource *src, const X86L
         ir_begin_insn(b, cur);
         if (bad) {
             l.pc = cur;
-            // Longer than 15 bytes: #GP(0) at the instruction, whatever its prefixes (LOCK too). Fewer
-            // than 15 readable bytes that do not decode: the next byte cannot be read.
+            // The length first, as the CPU: longer than 15 bytes is #GP(0) at the instruction,
+            // whatever its prefixes (LOCK too); readable bytes that end before it a page fault at
+            // the first one that is not (the worker says what is there, x86_cpu_fetch_fault); and
+            // only then an instruction that is none #UD.
             if (status == X86_DECODE_TOO_LONG) trap(&l, IR_TRAP_GENERAL, cur, 0);
-            else if (got < 15) trap(&l, IR_TRAP_FETCH, cur, cur + got);
+            else if (status == X86_DECODE_CUT) trap(&l, IR_TRAP_FETCH, cur, cur + got);
             else trap(&l, IR_TRAP_ILLEGAL, cur, 0);
             b->ranges[b->nranges - 1].len += (uint32_t)(got ? got : 1);
             break;

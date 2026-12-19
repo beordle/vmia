@@ -86,6 +86,10 @@ fi
 # si_addr and rip the kernel gives each; the native output is what every engine must print.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/int_gates.c" -o "$out/int_gates"
 "$out/int_gates" >"$out/int_gates.want"
+# How an instruction is fetched (insn_fetch.c): one past 15 bytes is #GP(0) whatever its opcode, one
+# cut short by memory that cannot be executed a page fault at the first byte that cannot.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/insn_fetch.c" -o "$out/insn_fetch"
+"$out/insn_fetch" >"$out/insn_fetch.want"
 "${CC:-cc}" -O1 "$here/stop_stress.c" -o "$out/stop_stress_host"
 # The loopback and identity program, for the guest, and for the host to play a host process outside the instance.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/loopback.c" -o "$out/loopback"
@@ -564,6 +568,13 @@ expect shadow-int-gates 0 $run --root / "$out/int_gates"
 expect_same shadow-int-gates "$out/int_gates.want"
 expect shadow-interp-int-gates 0 timeout 120 $run --debug interp --cpu x86-64-v2 --root / "$out/int_gates"
 expect_same shadow-interp-int-gates "$out/int_gates.want"
+# Length before validity, and the page fault of an instruction cut short (insn_fetch.c): the shadow
+# engine's fetch (engine/shadow/x86_64_system.c, fetch_instruction; x86_64.c across mappings), the IR's
+# (arch/x86_64/lift.c, x86_cpu_fetch_fault); runtime/refactor/37-ir.md, section 3.2.
+expect shadow-insn-fetch 0 $run --root / "$out/insn_fetch"
+expect_same shadow-insn-fetch "$out/insn_fetch.want"
+expect shadow-interp-insn-fetch 0 timeout 120 $run --debug interp --cpu x86-64-v2 --root / "$out/insn_fetch"
+expect_same shadow-interp-insn-fetch "$out/insn_fetch.want"
 # The guest's XSAVE family as a v3 CPU has it: the host's XSAVE, and the engine's emulation of it for
 # a host without one (Rosetta 2; --debug shadow-emulate-xsave), which must print the same; glibc's
 # lazy binding saves the vector registers with XSAVE then (runtime/refactor/06-hosts.md 6.4.7).

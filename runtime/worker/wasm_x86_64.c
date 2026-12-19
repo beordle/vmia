@@ -3197,6 +3197,7 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
                 }
             }
         } else if (kind == X86_EXIT_TRAP) {
+            if (x86_cpu_fetch_faulted(&t->s)) x86_cpu_fetch_fault(&t->s, guest_memory_access_at(&self->space.memory, t->s.exit_info[2]));
             int fault[2] = {(int)t->s.exit_info[0], (int32_t)t->s.exit_info[1]};
             end = safe_point(t, fault, t->s.exit_info[2]);
         } else if (kind < 0) {
