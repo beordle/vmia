@@ -157,6 +157,8 @@ The first public development line. Everything below is new to users of this repo
   access: a mapping written and then `mprotect`ed `PROT_NONE`, or the part of a reservation that
   was used and made `PROT_NONE` again, read as zeroes after the restore, where Linux keeps them.
   Only the pages the host holds are saved, so a terabyte reservation still costs nothing to save.
+  Such a snapshot's page sections are of version 1: an earlier vmia refuses to restore it rather
+  than write into memory it cannot write.
 - `mremap` growing a private mapping of a file reads the file in the grown part, as Linux does, in
   WebAssembly (`vmia.wasm`) and for a file of a rootfs pack on Linux: it read zeroes there, whether
   the mapping grew in place or moved.

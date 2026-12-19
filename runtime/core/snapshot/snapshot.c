@@ -783,16 +783,26 @@ static int save_base_ref_intern(SaveBaseRefTable *table, SnapshotWriter *out,
     return out->error;
 }
 
-static void put_pack_run(SnapshotWriter *out, uint64_t start, uint64_t offset, uint64_t length) {
-    begin_section(out, SNAPSHOT_PACK_PAGES);
+// A mapping that allows nothing: PROT_NONE.
+static int inaccessible(GuestRegion region) { return !(region.permissions & (GUEST_READ | GUEST_WRITE | GUEST_EXEC)); }
+
+// A section of a mapping's bytes (PAGES, PAGES_COMPRESSED, PACK_PAGES): of version PAGES_HIDDEN where
+// the mapping allows no access (put_pages_tier_delta), else 0. A reader of version 0 finds no bytes
+// in such a mapping and would write them there as into any (guest_memory_write, a fault on the
+// worker's own access), so a snapshot that has them is one it must refuse; every other snapshot it
+// still reads (sections[]).
+enum { PAGES_HIDDEN = 1 };
+static void begin_pages(SnapshotWriter *out, uint32_t type, GuestRegion region) {
+    snapshot_begin(out, type, SNAPSHOT_REQUIRED | SNAPSHOT_VERSION(inaccessible(region) ? PAGES_HIDDEN : 0));
+}
+
+static void put_pack_run(SnapshotWriter *out, GuestRegion region, uint64_t start, uint64_t offset, uint64_t length) {
+    begin_pages(out, SNAPSHOT_PACK_PAGES, region);
     snapshot_put_u64(out, start);
     snapshot_put_u64(out, offset);
     snapshot_put_u64(out, length);
     snapshot_end(out);
 }
-
-// A mapping that allows nothing: PROT_NONE.
-static int inaccessible(GuestRegion region) { return !(region.permissions & (GUEST_READ | GUEST_WRITE | GUEST_EXEC)); }
 
 // The contents of one mapping, or of a run of its pages, as runs of pages that are not zero. Pages
 // the host says were never touched are not read at all; an unreadable mapping (the run) is made
@@ -971,7 +981,7 @@ static int put_pages_range(KernelSnapshotSave *save, SnapshotWriter *out, Snapsh
             if (offset) save->matched_bytes += page;
 #endif
             if (pack_length && (!offset || offset != pack_offset + pack_length)) {
-                put_pack_run(main_stream, pack_start, pack_offset, pack_length);
+                put_pack_run(main_stream, region, pack_start, pack_offset, pack_length);
                 pack_length = 0;
             }
             if (offset) {
@@ -1001,7 +1011,7 @@ static int put_pages_range(KernelSnapshotSave *save, SnapshotWriter *out, Snapsh
                     save->compressed_input += raw_len;
 #endif
                     if (encoded == 0 && comp_len + 16 < raw_len) {
-                        begin_section(out, SNAPSHOT_PAGES_COMPRESSED);
+                        begin_pages(out, SNAPSHOT_PAGES_COMPRESSED, region);
                         snapshot_put_u64(out, run_start);
                         snapshot_put_u32(out, (uint32_t)raw_len);
                         snapshot_put_u8(out, SNAPSHOT_LAZY_CODEC_LZ4);
@@ -1011,7 +1021,7 @@ static int put_pages_range(KernelSnapshotSave *save, SnapshotWriter *out, Snapsh
                         snapshot_put_bytes(out, comp_buf, comp_len);
                         snapshot_end(out);
                     } else {
-                        begin_section(out, SNAPSHOT_PAGES);
+                        begin_pages(out, SNAPSHOT_PAGES, region);
                         snapshot_put_u64(out, run_start);
                         snapshot_put_bytes(out, run_buf, raw_len);
                         snapshot_end(out);
@@ -1021,7 +1031,7 @@ static int put_pages_range(KernelSnapshotSave *save, SnapshotWriter *out, Snapsh
             } else {
                 if (!zero) {
                     if (!run_pages) {
-                        begin_section(out, SNAPSHOT_PAGES);
+                        begin_pages(out, SNAPSHOT_PAGES, region);
                         snapshot_put_u64(out, address);
                     }
                     snapshot_put_bytes(out, contents, page);
@@ -1036,7 +1046,7 @@ static int put_pages_range(KernelSnapshotSave *save, SnapshotWriter *out, Snapsh
             }
         }
     }
-    if (!error && pack_length) put_pack_run(main_stream, pack_start, pack_offset, pack_length);
+    if (!error && pack_length) put_pack_run(main_stream, region, pack_start, pack_offset, pack_length);
     if (!error) error = main_stream->error;
     if (opened) {
         int restored = space->host->protect(space, region.start.value, region.size, access);
@@ -3877,9 +3887,10 @@ static const struct {
     {SNAPSHOT_HEADER, 3, "header", restore_header},
     {SNAPSHOT_CLOCK, 0, "clock", restore_clock},
     {SNAPSHOT_REGION, 0, "region", restore_region},
-    {SNAPSHOT_PAGES, 0, "pages", restore_pages},
-    {SNAPSHOT_PACK_PAGES, 0, "pinned pack pages", restore_pack_pages},
-    {SNAPSHOT_PAGES_COMPRESSED, 0, "compressed pages", restore_pages_compressed},
+    // PAGES_HIDDEN (1): the bytes of a mapping that allows no access, written only there (begin_pages)
+    {SNAPSHOT_PAGES, PAGES_HIDDEN, "pages", restore_pages},
+    {SNAPSHOT_PACK_PAGES, PAGES_HIDDEN, "pinned pack pages", restore_pack_pages},
+    {SNAPSHOT_PAGES_COMPRESSED, PAGES_HIDDEN, "compressed pages", restore_pages_compressed},
     {SNAPSHOT_BASE_REF, 0, "base reference", restore_base_ref},
     {SNAPSHOT_PAGE_REF, 0, "page reference", restore_page_ref},
     {SNAPSHOT_PROCESS, 0, "process", restore_process},
