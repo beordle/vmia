@@ -26,6 +26,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/auxv.h>
 #include <sys/mman.h>
 #include <ucontext.h>
 #include <unistd.h>
@@ -237,6 +238,12 @@ static void on_fault(int signal, siginfo_t *info, void *context) {
         ucontext_t *uc = (ucontext_t *)context;
         uint64_t guest_pc = 0;
         if (aarch64_shadow_find(space->shadow, (uintptr_t)uc->uc_mcontext.pc, &guest_pc)) {
+            if (debug_option("shadow-faults")) {
+                uint32_t insn = 0;
+                memcpy(&insn, (const void *)(uintptr_t)guest_pc, sizeof(insn));
+                fprintf(stderr, "[shadow-fault] sig=%d code=%d si_addr=%p guest_pc=0x%llx insn=0x%08x\n",
+                        signal, info->si_code, info->si_addr, (unsigned long long)guest_pc, insn);
+            }
             AArch64ThreadState *state = (AArch64ThreadState *)(uintptr_t)uc->uc_mcontext.regs[28];
             aarch64_shadow_defer_fault(state, signal, info->si_code, (uintptr_t)info->si_addr);
             if (signal == SIGBUS && info->si_code == BUS_ADRALN && fault_syndrome(uc) == FN_ESR_SP_ALIGNMENT)
@@ -479,6 +486,21 @@ static void shadow_exec(LinuxEngineSpace *space) {
 static void shadow_start(LinuxGuestThread *thread, const LinuxProgram *program, GuestContext *regs) {
     ShadowThread *st = shadow_of(thread);
     engine.darwin_syscalls = program->darwin_macho ? 1 : 0;
+    const char *pauth_opt = debug_option("shadow-pauth");
+    if (pauth_opt && strcmp(pauth_opt, "soft") == 0) {
+        aarch64_shadow_set_host_pauth(0);
+    } else if (pauth_opt && strcmp(pauth_opt, "hw") == 0) {
+        aarch64_shadow_set_host_pauth(1);
+    } else {
+#ifdef AT_HWCAP
+        // Runtime PAuth environment sensing: passthrough hardware PAC when HWCAP_PACA (1<<30)
+        // is present (Graviton3+, AmpereOne, Apple Silicon Linux VM), else fall back to ARMv8.0
+        // software PAC strip (Raspberry Pi 4/5, Graviton2).
+        aarch64_shadow_set_host_pauth((getauxval(AT_HWCAP) & (1UL << 30)) != 0);
+#else
+        aarch64_shadow_set_host_pauth(0);
+#endif
+    }
     if (program->darwin_macho) engine.isa.enforced = 0;
     memset(&st->arch.saved_v, 0, sizeof(st->arch.saved_v));
     GuestContext initial = {.sp = program->sp, .pc = program->entry};
@@ -626,6 +648,9 @@ const LinuxEngine linux_shadow_engine = {
 };
 
 const DebugOptionInfo linux_shadow_debug_options[] = {
+    {"shadow-pauth", "auto|hw|soft",
+     "control AArch64 PAC handling (auto detects HWCAP_PACA, hw passes through, soft uses ARMv8.0 strip)"},
+    {"shadow-faults", NULL, "log synchronous guest faults caught by the AArch64 shadow engine"},
     {NULL, NULL, NULL},
 };
 

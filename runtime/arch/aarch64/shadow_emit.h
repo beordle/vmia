@@ -332,6 +332,11 @@ typedef struct {
     size_t exit_count;
 } AArch64TranslateResult;
 
+// Configure whether the host CPU supports hardware FEAT_PAuth (PAC/AUT/XPAC/LDRAA/BLRAA/RETAA).
+// When non-zero, PAC instructions pass through to hardware; when zero (e.g. Raspberry Pi 4/5,
+// Graviton2), PAC* is lowered to NOP and AUT*/XPAC*/LDRAA/RETAA strip upper 16 PAC tag bits.
+void aarch64_shadow_set_host_pauth(int supported);
+
 // Assembly entrypoints provided by shadow_entry.S
 extern void aarch64_shadow_enter_asm(AArch64ThreadState *state, uintptr_t shadow_pc) __attribute__((noreturn));
 extern const unsigned char aarch64_shadow_bank_indirect[], aarch64_shadow_bank_direct[], aarch64_shadow_bank_hit[],
