@@ -297,6 +297,73 @@ static int frame_pop_legacy(const GuestMemory *memory, const GuestSignalLayout *
     return 0;
 }
 
+// ---- ptrace's view (arch/x86/kernel/ptrace.c, getreg32 and putreg32) ---------------------------
+
+// The flags a tracer may change (Linux's FLAG_MASK): CF, PF, AF, ZF, SF, TF, DF, OF, RF, AC.
+#define IA32_FLAG_MASK (0x1u | 0x4u | 0x10u | 0x40u | 0x80u | 0x100u | 0x400u | 0x800u | 0x10000u | 0x40000u)
+
+typedef struct {
+    uint32_t ebx, ecx, edx, esi, edi, ebp, eax, ds, es, fs, gs, orig_eax, eip, cs, eflags, esp, ss;
+} LinuxIa32PtraceRegs; // struct user_regs_struct32: each selector a 16-bit field and 16 of padding
+
+// struct user_i387_ia32_struct (the i387 header without its status word); struct user32, and where
+// its u_debugreg are.
+enum { IA32_I387_BYTES = 108, IA32_USER_BYTES = 284, IA32_USER_DEBUGREG = 252 };
+_Static_assert(sizeof(LinuxIa32PtraceRegs) == 68, "user_regs_struct32");
+
+static void ptrace_regs_get(const GuestContext *regs, const uint64_t bases[2], int64_t syscall, void *out) {
+    (void)bases; // IA-32's thread pointers are its segments' bases
+    LinuxIa32PtraceRegs view = {
+        .ebx = (uint32_t)regs->rbx, .ecx = (uint32_t)regs->rcx, .edx = (uint32_t)regs->rdx,
+        .esi = (uint32_t)regs->rsi, .edi = (uint32_t)regs->rdi, .ebp = (uint32_t)regs->rbp,
+        .eax = (uint32_t)regs->rax, .ds = regs->ds ? regs->ds : USER32_DS, .es = regs->es ? regs->es : USER32_DS,
+        .fs = regs->fs, .gs = regs->gs, .orig_eax = (uint32_t)syscall, .eip = (uint32_t)regs->rip,
+        .cs = regs->cs ? regs->cs : USER32_CS, .eflags = (uint32_t)regs->rflags, .esp = (uint32_t)regs->rsp,
+        .ss = regs->ss ? regs->ss : USER32_DS,
+    };
+    memcpy(out, &view, sizeof(view));
+}
+
+// A selector a user task may load (Linux's invalid_selector): the null one, or one of privilege 3.
+static int user_selector(uint32_t value) { return value <= 0xffff && (!value || (value & 3) == 3); }
+
+static int ptrace_regs_set(GuestContext *regs, uint64_t bases[2], int64_t *syscall, const void *in) {
+    (void)bases;
+    LinuxIa32PtraceRegs view;
+    memcpy(&view, in, sizeof(view));
+    uint32_t cs = regs->cs ? regs->cs : USER32_CS, ss = regs->ss ? regs->ss : USER32_DS;
+    // A data selector changes as putreg32 lets it (FS and GS bring their bases as the thread's
+    // context is loaded again); CS and SS stay what they are: another code segment would be another
+    // mode, which the engine does not switch to (refactor/57-ia32.md).
+    if (view.cs != cs || view.ss != ss || !user_selector(view.ds) || !user_selector(view.es) ||
+        !user_selector(view.fs) || !user_selector(view.gs))
+        return -LINUX_EIO;
+    regs->rbx = view.ebx, regs->rcx = view.ecx, regs->rdx = view.edx, regs->rsi = view.esi;
+    regs->rdi = view.edi, regs->rbp = view.ebp, regs->rax = view.eax;
+    regs->ds = (uint16_t)view.ds, regs->es = (uint16_t)view.es, regs->fs = (uint16_t)view.fs;
+    regs->gs = (uint16_t)view.gs;
+    regs->rip = view.eip, regs->rsp = view.esp;
+    regs->rflags = (regs->rflags & ~(uint64_t)IA32_FLAG_MASK) | (view.eflags & IA32_FLAG_MASK);
+    *syscall = (int32_t)view.orig_eax; // sign-extended, as putreg32 has it
+    return 0;
+}
+
+static void ptrace_fpregs_get(const GuestContext *regs, void *out) {
+    unsigned char header[FREGS_BYTES], empty[512] = {0};
+    empty[0] = 0x7f, empty[1] = 0x03; // an FXSAVE image of a fresh x87 (FCW 0x37f)
+    const unsigned char *fx = regs->xsave && regs->xsave_size >= sizeof(empty) ? regs->xsave : empty;
+    fregs_header(regs, fx, header);
+    memcpy(out, header, IA32_I387_BYTES);
+}
+
+static int ptrace_fpregs_set(GuestContext *regs, const void *in) {
+    if (!regs->xsave || regs->xsave_size < 512) return -LINUX_EIO;
+    unsigned char header[FREGS_BYTES] = {0};
+    memcpy(header, in, IA32_I387_BYTES);
+    fregs_restore(regs, header);
+    return 0;
+}
+
 const GuestAbi guest_abi_ia32 = {
     .machine = GUEST_I386,
     .page_size = PAGE_SIZE,
@@ -318,16 +385,17 @@ const GuestAbi guest_abi_ia32 = {
     .signal_frame_pop_legacy = frame_pop_legacy,
     .context_encode = guest_x86_context_encode,
     .context_decode = guest_x86_context_decode,
-    // A 64-bit tracer's view of the tracee: x86-64's regsets, as Linux gives them (refactor/57-ia32.md
-    // says what a 32-bit tracer would see and is not done).
-    .ptrace_regs_bytes = sizeof(LinuxX86PtraceRegs),
-    .ptrace_fpregs_bytes = LINUX_X86_FPREGS_BYTES,
-    .ptrace_user_bytes = LINUX_X86_USER_BYTES,
-    .ptrace_user_debug = LINUX_X86_USER_DEBUGREG,
-    .ptrace_regs_get = guest_x86_ptrace_regs_get,
-    .ptrace_regs_set = guest_x86_ptrace_regs_set,
-    .ptrace_fpregs_get = guest_x86_ptrace_fpregs_get,
-    .ptrace_fpregs_set = guest_x86_ptrace_fpregs_set,
+    // IA-32's view (user_regs_struct32, user_i387_ia32_struct, struct user32): a tracer sees it
+    // through PTRACE_GETREGSET, and a 32-bit tracer through GETREGS and PEEKUSER too; a 64-bit one
+    // sees x86-64's there (ptrace_other).
+    .ptrace_regs_bytes = sizeof(LinuxIa32PtraceRegs),
+    .ptrace_fpregs_bytes = IA32_I387_BYTES,
+    .ptrace_user_bytes = IA32_USER_BYTES,
+    .ptrace_user_debug = IA32_USER_DEBUGREG,
+    .ptrace_regs_get = ptrace_regs_get,
+    .ptrace_regs_set = ptrace_regs_set,
+    .ptrace_fpregs_get = ptrace_fpregs_get,
+    .ptrace_fpregs_set = ptrace_fpregs_set,
     .ptrace_xstate_get = guest_x86_xstate_regset_get,
     .ptrace_xstate_set = guest_x86_xstate_regset_set,
     .ptrace_single_step = guest_x86_ptrace_single_step,
@@ -336,4 +404,5 @@ const GuestAbi guest_abi_ia32 = {
     .syscall_entry_view = syscall_entry_view,
     .syscall_rerun = syscall_rerun,
     .audit_arch = 0x40000003, // AUDIT_ARCH_I386
+    .ptrace_other = &guest_abi_x86_64,
 };

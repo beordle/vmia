@@ -19,6 +19,9 @@ The first public development line. Everything below is new to users of this repo
 - `/proc/PID/cmdline` and `environ` read the process's memory as it is now, as Linux does: a
   program that renames itself by writing over its arguments (Android's zygote, setproctitle) shows
   the new name to `ps` and `pidof`. `/proc/PID/cgroup` and `/proc/cgroups`.
+- ptrace between IA-32 and x86-64 programs as Linux has it: a 32-bit tracer (Android's
+  crash_dump32) sees registers, words, siginfo and `struct user` in its own layout, GETREGSET is in
+  the tracee's; `struct user` of x86-64 is 928 bytes.
 - Control groups: the `cgroup` (v1), `cgroup2` and `cpuset` file systems as Linux's, one set of
   hierarchies per instance. `cgroup.procs` and `tasks` list and move processes and threads, an exited
   process leaves its cgroup at once (Android's init no longer waits 200 ms each time a service ends),

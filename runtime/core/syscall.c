@@ -1823,7 +1823,7 @@ static __attribute__((noinline)) GuestSyscallResult run_observed(KernelTask *tas
         return (GuestSyscallResult){.value = -LINUX_ENOSYS};
     if ((work & KERNEL_WORK_SECCOMP) && !call->seccomp_checked && kernel_seccomp_check(task, machine, call, &result)) {
         result.seccomp_blocked = 1;
-    } else if ((work & KERNEL_WORK_PTRACE) && call->regs && kernel_ptrace_syscall_run(task, call->number, call->args)) {
+    } else if ((work & KERNEL_WORK_PTRACE) && call->regs && kernel_ptrace_syscall_run(task, machine, call->number, call->args)) {
         return (GuestSyscallResult){.value = -LINUX_ENOSYS}; // stops first, and runs again
     } else {
         int counted = (work & KERNEL_WORK_PERF) != 0;

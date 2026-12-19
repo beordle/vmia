@@ -126,6 +126,10 @@ typedef struct GuestAbi {
     // with the registers its tracer left (syscall_rerun). audit_arch is PTRACE_GET_SYSCALL_INFO's
     // `arch` (AUDIT_ARCH_*).
     void (*syscall_entry_view)(GuestContext *regs);
+    // The other ABI a process of this machine may run (x86-64's is IA-32, IA-32's x86-64), or NULL.
+    // ptrace shows a tracee's registers as the tracer's ABI has them for PTRACE_GETREGS and PEEKUSER,
+    // and as the tracee's own for PTRACE_GETREGSET (Linux's task_user_regset_view of one or the other).
+    const struct GuestAbi *ptrace_other;
     void (*syscall_rerun)(GuestContext *regs, uint64_t number);
     uint32_t audit_arch;
 } GuestAbi;

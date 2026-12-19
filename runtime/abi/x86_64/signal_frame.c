@@ -558,6 +558,7 @@ const GuestAbi guest_abi_x86_64 = {
     .ptrace_single_step = guest_x86_ptrace_single_step,
     .ptrace_debugreg_get = guest_x86_ptrace_debugreg_get,
     .ptrace_debugreg_set = guest_x86_ptrace_debugreg_set,
+    .ptrace_other = &guest_abi_ia32,
     .syscall_entry_view = syscall_entry_view,
     .syscall_rerun = syscall_rerun,
     .audit_arch = 0xc000003e, // AUDIT_ARCH_X86_64

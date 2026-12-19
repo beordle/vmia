@@ -118,6 +118,9 @@ fi
 # modify_ldt and LDT selectors (ART's x86 thread register), for both kinds of program.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/ldt.c" -o "$out/ldt"
 "$zig" cc -target x86-linux-musl -O1 -static "$here/ldt.c" -o "$out/ia32_ldt"
+# ptrace between IA-32 and x86-64 programs: each build traces both (ptrace_views.c).
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/ptrace_views.c" -o "$out/ptrace_views_64"
+"$zig" cc -target x86-linux-musl -O1 -static "$here/ptrace_views.c" -o "$out/ptrace_views_32"
 # /proc/PID/cmdline and environ from the process's memory (zygote's renamed apps, setproctitle).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/cmdline.c" -o "$out/cmdline"
 # ashmem and binder from a 32-bit program: ashmem's compat ioctl numbers (no host kernel has
@@ -1356,6 +1359,25 @@ for test_name in ia32 ia32-park ia32-exec-wait ia32-ldt; do
         continue
     fi
     expect "$test_name-native" 0 "$out/$binary"
+    if ! cmp -s "$out/$test_name-native.out" "$out/$test_name.out"; then
+        printf '%s: FAILED (output differs from the host kernel'"'"'s)\n' "$test_name"
+        diff "$out/$test_name-native.out" "$out/$test_name.out" | head -n 10 | sed 's/^/    /'
+        failed="$failed $test_name-output"
+    fi
+done
+# ptrace across IA-32 and x86-64 (runtime/refactor/57-ia32.md, "ptrace"): the tracee's view in
+# GETREGSET, the tracer's in GETREGS and PEEKUSER, words of the tracer's size; as the host shows it.
+for pair in 64-64 64-32 32-64 32-32; do
+    tracer=${pair%-*} tracee=${pair#*-}
+    test_name=ptrace-views-$pair
+    expect "$test_name" 0 timeout 30 $run --root / "$out/ptrace_views_$tracer" "$out/ptrace_views_$tracee"
+    expect_line "$test_name" stdout PASSED
+    selected "$test_name" || continue
+    if [ "$ia32_native" = 0 ] && [ "$pair" != 64-64 ]; then
+        printf '%s-native: SKIPPED (the host kernel runs no IA-32 program)\n' "$test_name"
+        continue
+    fi
+    expect "$test_name-native" 0 timeout 30 "$out/ptrace_views_$tracer" "$out/ptrace_views_$tracee"
     if ! cmp -s "$out/$test_name-native.out" "$out/$test_name.out"; then
         printf '%s: FAILED (output differs from the host kernel'"'"'s)\n' "$test_name"
         diff "$out/$test_name-native.out" "$out/$test_name.out" | head -n 10 | sed 's/^/    /'

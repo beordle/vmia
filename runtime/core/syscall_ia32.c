@@ -1279,6 +1279,7 @@ static GuestSyscallResult prctl_ia32(Ia32 *c) {
     CONV(19, lseek, 8)                                                                                \
     SAME(20, getpid, 39, 0)                                                                           \
     SAME(21, mount, 165, 0)                                                                           \
+    SAME(26, ptrace, 101, S(0) | S(1))                                                                \
     SAME(27, alarm, 37, 0)                                                                            \
     SAME(29, pause, 34, 0)                                                                            \
     SAME(33, access, 21, 0)                                                                           \
