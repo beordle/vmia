@@ -552,7 +552,7 @@ function updateAotPill(info) {
   const c = info.counts || {aot: 0, interpreted: 0};
   const total = (c.aot || 0) + (c.interpreted || 0);
   const pct = total > 0 ? ((c.aot / total) * 100).toFixed(1) : '0.0';
-  const built = info.made?.built || 0;
+  const built = (info.made?.built || 0) + (info.made?.kept || 0);
   const sup = info.superBuilt || 0;
   aotPill.hidden = false;
   if (info.busySuper) {
