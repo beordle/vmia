@@ -2,7 +2,8 @@
 // there are, made and gone as things are mapped and unmapped in them, their numbers kept dense, the
 // tables of one that went zero for the next; found by other threads while one makes them and they
 // go (vmia-mt.wasm's readers on their way past translated code), which a second build of the bands
-// without find's retry shows the test does exercise; and guest_paged_map_unmapped
+// without find's retry shows the test does exercise, and while the table grows under the readers
+// to 16384 slots, again and again; and guest_paged_map_unmapped
 // (core/mm/guest_paged.h), which maps the pages an inaccessible reservation left out of the tables,
 // all or none of them.
 
@@ -184,6 +185,63 @@ static unsigned long churn(const Bands *ops, unsigned long rounds, int until_mis
     return missed;
 }
 
+// Other threads find bands that stay while one thread makes bands among them and lets them go, more
+// each time, so that the table grows from 16 slots to 16384 meanwhile, again and again (a crowd of
+// its own each time): readers that loaded a table before it was retired look in it, and those that
+// loaded the next look in that, while the run they walk closes up behind bands that go. A band that
+// stays was there all along: never missed. The bands that come and go lie between those that stay
+// (base_of(2 * i + 1)), in their runs.
+enum { STAYING = 256, GROWTHS = 6, GROWTH_ROUNDS = 12, MOST = 4096 };
+static GuestPagedBands growing;
+static int growing_on;
+static unsigned long growing_missed, growing_looked;
+
+static void *growing_reader(void *unused) {
+    (void)unused;
+    unsigned long miss = 0, look = 0;
+    while (__atomic_load_n(&growing_on, __ATOMIC_ACQUIRE)) {
+        for (unsigned i = 0; i < STAYING; ++i, ++look) {
+            const GuestPagedBand *band = guest_paged_bands_find(&growing, base_of(2 * i) + PAGE);
+            miss += !band || guest_paged_band_base(&growing, band) != base_of(2 * i);
+        }
+        size_t count = guest_paged_bands_count(&growing);
+        for (size_t n = 0; n < count; ++n) (void)guest_paged_bands_at(&growing, n);
+    }
+    __atomic_fetch_add(&growing_missed, miss, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&growing_looked, look, __ATOMIC_RELAXED);
+    return NULL;
+}
+
+static void grow_under_readers(void) {
+    unsigned retired_most = 0;
+    for (unsigned growth = 0; growth < GROWTHS; ++growth) {
+        guest_paged_bands_init(&growing, &host, SHIFT, BAND_SHIFT);
+        for (unsigned i = 0; i < STAYING; ++i) CHECK(guest_paged_bands_make(&growing, base_of(2 * i)) != NULL);
+        growing_on = 1;
+        pthread_t threads[READERS];
+        for (int i = 0; i < READERS; ++i) CHECK_EQ(pthread_create(&threads[i], NULL, growing_reader, NULL), 0);
+        for (unsigned round = 0; round < GROWTH_ROUNDS; ++round) {
+            unsigned many = round < 7 ? 64u << round : MOST; // 64 to 4096: 512 slots to 16384
+            if (many > MOST) many = MOST;
+            for (unsigned i = 0; i < many; ++i) CHECK(guest_paged_bands_make(&growing, base_of(2 * i + 1)) != NULL);
+            for (unsigned i = 0; i < many; ++i)
+                CHECK_EQ(guest_paged_bands_settle(&growing, guest_paged_bands_find(&growing, base_of(2 * i + 1))), 1);
+        }
+        __atomic_store_n(&growing_on, 0, __ATOMIC_RELEASE);
+        for (int i = 0; i < READERS; ++i) pthread_join(threads[i], NULL);
+        CHECK_EQ(guest_paged_bands_count(&growing), STAYING);
+        CHECK_EQ(growing.table->slots, 16384u);
+        unsigned retired = 0;
+        for (const GuestPagedBandTable *t = growing.table->retired; t; t = t->retired) ++retired;
+        if (retired > retired_most) retired_most = retired;
+        guest_paged_bands_clear(&growing);
+    }
+    printf("bands growing: %u times to 16384 slots (%u tables retired each), %lu of %lu lookups missed\n", GROWTHS,
+           retired_most, growing_missed, growing_looked);
+    CHECK(growing_looked > 0);
+    CHECK_EQ(growing_missed, 0);
+}
+
 static void concurrent(void) {
     // RUN bases above 4 GiB whose keys all have the home slot of the first in a table of HOME_SLOTS
     // (and so in every smaller one).
@@ -199,6 +257,7 @@ static void concurrent(void) {
     CHECK(without > 0);
     CHECK_EQ(churn(&retried, ROUNDS, 0), 0);
     CHECK(looked > 0);
+    grow_under_readers();
 }
 
 int main(void) {
