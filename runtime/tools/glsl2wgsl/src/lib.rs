@@ -924,11 +924,14 @@ fn split_combined_image_samplers(spv_bytes: &[u8]) -> Option<Vec<u8>> {
     }
 
     let mut si_to_img: HashMap<u32, u32> = HashMap::new();
+    let mut arr_to_elem: HashMap<u32, (u32, u32)> = HashMap::new();
     let mut ptr_to_pointee: HashMap<u32, (u32, u32)> = HashMap::new();
     let mut var_set: HashMap<u32, u32> = HashMap::new();
     let mut var_binding: HashMap<u32, u32> = HashMap::new();
     // var_id -> (ptr_ty, si_ty, img_ty)
     let mut combined_vars: HashMap<u32, (u32, u32, u32)> = HashMap::new();
+    // var_id -> (ptr_ty, arr_ty, si_ty, img_ty, len_id)
+    let mut combined_arr_vars: HashMap<u32, (u32, u32, u32, u32, u32)> = HashMap::new();
 
     let mut pc = 5usize;
     while pc < words.len() {
@@ -942,6 +945,10 @@ fn split_combined_image_samplers(spv_bytes: &[u8]) -> Option<Vec<u8>> {
             27 if len >= 3 => {
                 // OpTypeSampledImage [res, img_ty]
                 si_to_img.insert(words[pc + 1], words[pc + 2]);
+            }
+            28 if len >= 4 => {
+                // OpTypeArray [res, elem_ty, len_id]
+                arr_to_elem.insert(words[pc + 1], (words[pc + 2], words[pc + 3]));
             }
             32 if len >= 4 => {
                 // OpTypePointer [res, storage_class, pointee]
@@ -961,9 +968,13 @@ fn split_combined_image_samplers(spv_bytes: &[u8]) -> Option<Vec<u8>> {
                 let var_id = words[pc + 2];
                 let sc = words[pc + 3];
                 if sc == 0 {
-                    if let Some(&(0, si_ty)) = ptr_to_pointee.get(&ptr_ty) {
-                        if let Some(&img_ty) = si_to_img.get(&si_ty) {
-                            combined_vars.insert(var_id, (ptr_ty, si_ty, img_ty));
+                    if let Some(&(0, pt)) = ptr_to_pointee.get(&ptr_ty) {
+                        if let Some(&img_ty) = si_to_img.get(&pt) {
+                            combined_vars.insert(var_id, (ptr_ty, pt, img_ty));
+                        } else if let Some(&(elem_ty, len_id)) = arr_to_elem.get(&pt) {
+                            if let Some(&img_ty) = si_to_img.get(&elem_ty) {
+                                combined_arr_vars.insert(var_id, (ptr_ty, pt, elem_ty, img_ty, len_id));
+                            }
                         }
                     }
                 }
@@ -973,7 +984,7 @@ fn split_combined_image_samplers(spv_bytes: &[u8]) -> Option<Vec<u8>> {
         pc += len;
     }
 
-    if combined_vars.is_empty() {
+    if combined_vars.is_empty() && combined_arr_vars.is_empty() {
         return None;
     }
 
@@ -990,8 +1001,15 @@ fn split_combined_image_samplers(spv_bytes: &[u8]) -> Option<Vec<u8>> {
     for (&var_id, _) in &combined_vars {
         var_remap.insert(var_id, (alloc(), alloc()));
     }
+    // var_id -> (img_arr_ty, ptr_img_arr_ty, ptr_img_elem_ty, samp_arr_ty, ptr_samp_arr_ty, samp_var_id)
+    let mut arr_remap: HashMap<u32, (u32, u32, u32, u32, u32, u32)> = HashMap::new();
+    for (&var_id, _) in &combined_arr_vars {
+        arr_remap.insert(var_id, (alloc(), alloc(), alloc(), alloc(), alloc(), alloc()));
+    }
+    // ac_id -> (samp_ac_id, si_ty, img_ty)
+    let mut ac_to_samp: HashMap<u32, (u32, u32, u32)> = HashMap::new();
 
-    let mut out: Vec<u32> = Vec::with_capacity(words.len() + 64);
+    let mut out: Vec<u32> = Vec::with_capacity(words.len() + 128);
     out.extend_from_slice(&words[..5]);
     let mut emitted_samp_ty = false;
 
@@ -1002,14 +1020,18 @@ fn split_combined_image_samplers(spv_bytes: &[u8]) -> Option<Vec<u8>> {
         let len = (w >> 16) as usize;
         let inst = &words[pc..pc + len];
 
-        if op == 71 && len >= 4 && inst[2] == 33 && var_remap.contains_key(&inst[1]) {
-            // Keep original OpDecorate [var_id, Binding, B], and emit Set/Binding+1 for samp_var_id
+        if op == 71 && len >= 4 && inst[2] == 33 && (var_remap.contains_key(&inst[1]) || arr_remap.contains_key(&inst[1])) {
+            // Keep original OpDecorate [var_id, Binding, B], and emit Set/Binding+512 for samp_var_id
             out.extend_from_slice(inst);
-            let (_, samp_var) = var_remap[&inst[1]];
+            let samp_var = if let Some(&(_, sv)) = var_remap.get(&inst[1]) {
+                sv
+            } else {
+                arr_remap[&inst[1]].5
+            };
             let set = var_set.get(&inst[1]).copied().unwrap_or(0);
             let bind = inst[3];
             out.extend_from_slice(&[(4 << 16) | 71, samp_var, 34, set]);
-            out.extend_from_slice(&[(4 << 16) | 71, samp_var, 33, bind + 256]);
+            out.extend_from_slice(&[(4 << 16) | 71, samp_var, 33, bind + 512]);
         } else if op == 27 && len >= 3 {
             out.extend_from_slice(inst);
             if !emitted_samp_ty {
@@ -1024,6 +1046,35 @@ fn split_combined_image_samplers(spv_bytes: &[u8]) -> Option<Vec<u8>> {
             out.extend_from_slice(&[(4 << 16) | 32, ptr_img_ty, 0, img_ty]);
             out.extend_from_slice(&[(4 << 16) | 59, ptr_img_ty, var_id, 0]);
             out.extend_from_slice(&[(4 << 16) | 59, ptr_samp_ty, samp_var, 0]);
+        } else if op == 59 && len >= 4 && arr_remap.contains_key(&inst[2]) {
+            let var_id = inst[2];
+            let (_, _, _, img_ty, len_id) = combined_arr_vars[&var_id];
+            let (img_arr_ty, ptr_img_arr_ty, ptr_img_elem_ty, samp_arr_ty, ptr_samp_arr_ty, samp_var) = arr_remap[&var_id];
+            out.extend_from_slice(&[(4 << 16) | 28, img_arr_ty, img_ty, len_id]);
+            out.extend_from_slice(&[(4 << 16) | 32, ptr_img_arr_ty, 0, img_arr_ty]);
+            out.extend_from_slice(&[(4 << 16) | 32, ptr_img_elem_ty, 0, img_ty]);
+            out.extend_from_slice(&[(4 << 16) | 28, samp_arr_ty, samp_ty, len_id]);
+            out.extend_from_slice(&[(4 << 16) | 32, ptr_samp_arr_ty, 0, samp_arr_ty]);
+            out.extend_from_slice(&[(4 << 16) | 59, ptr_img_arr_ty, var_id, 0]);
+            out.extend_from_slice(&[(4 << 16) | 59, ptr_samp_arr_ty, samp_var, 0]);
+        } else if op == 65 && len >= 5 && combined_arr_vars.contains_key(&inst[3]) {
+            // OpAccessChain [ptr_si_ty, ac_id, var_id, idx...]
+            let ac_id = inst[2];
+            let var_id = inst[3];
+            let (_, _, si_ty, img_ty, _) = combined_arr_vars[&var_id];
+            let (_, _, ptr_img_elem_ty, _, _, samp_var) = arr_remap[&var_id];
+            let samp_ac_id = alloc();
+            out.push(inst[0]);
+            out.push(ptr_img_elem_ty);
+            out.push(ac_id);
+            out.push(var_id);
+            out.extend_from_slice(&inst[4..]);
+            out.push(inst[0]);
+            out.push(ptr_samp_ty);
+            out.push(samp_ac_id);
+            out.push(samp_var);
+            out.extend_from_slice(&inst[4..]);
+            ac_to_samp.insert(ac_id, (samp_ac_id, si_ty, img_ty));
         } else if op == 61 && len >= 4 && combined_vars.contains_key(&inst[3]) {
             // OpLoad [si_ty, res_id, var_id] -> OpLoad img + OpLoad samp + OpSampledImage
             let si_ty = inst[1];
@@ -1035,6 +1086,16 @@ fn split_combined_image_samplers(spv_bytes: &[u8]) -> Option<Vec<u8>> {
             let tmp_samp = alloc();
             out.extend_from_slice(&[(4 << 16) | 61, img_ty, tmp_img, var_id]);
             out.extend_from_slice(&[(4 << 16) | 61, samp_ty, tmp_samp, samp_var]);
+            out.extend_from_slice(&[(5 << 16) | 86, si_ty, res_id, tmp_img, tmp_samp]); // OpSampledImage
+        } else if op == 61 && len >= 4 && ac_to_samp.contains_key(&inst[3]) {
+            // OpLoad [si_ty, res_id, ac_id] -> OpLoad img + OpLoad samp + OpSampledImage
+            let res_id = inst[2];
+            let ac_id = inst[3];
+            let (samp_ac_id, si_ty, img_ty) = ac_to_samp[&ac_id];
+            let tmp_img = alloc();
+            let tmp_samp = alloc();
+            out.extend_from_slice(&[(4 << 16) | 61, img_ty, tmp_img, ac_id]);
+            out.extend_from_slice(&[(4 << 16) | 61, samp_ty, tmp_samp, samp_ac_id]);
             out.extend_from_slice(&[(5 << 16) | 86, si_ty, res_id, tmp_img, tmp_samp]); // OpSampledImage
         } else {
             out.extend_from_slice(inst);
@@ -1318,8 +1379,8 @@ fn lower_image_query_lod(spv_bytes: &[u8]) -> Option<Vec<u8>> {
 /// Extract non-zero SPIR-V `OpDecorate %var Component <c>` (decoration 31) on Vertex Shader
 /// `Input` variables (storage class 1) keyed by their `Location` (decoration 30). Naga ignores
 /// `Component` on VS inputs, causing scalar/subvector attributes at Component > 0 to read `.x`.
-fn extract_vs_input_components(spv_bytes: &[u8]) -> HashMap<u32, u32> {
-    let mut out = HashMap::new();
+fn extract_vs_input_components(spv_bytes: &[u8]) -> HashMap<u32, Vec<u32>> {
+    let mut out: HashMap<u32, Vec<u32>> = HashMap::new();
     if spv_bytes.len() < 20 || (spv_bytes.len() & 3) != 0 {
         return out;
     }
@@ -1348,7 +1409,7 @@ fn extract_vs_input_components(spv_bytes: &[u8]) -> HashMap<u32, u32> {
             let dec = words[pc + 2];
             if dec == 30 {
                 locs.insert(id, words[pc + 3]);
-            } else if dec == 31 && words[pc + 3] > 0 && words[pc + 3] <= 3 {
+            } else if dec == 31 && words[pc + 3] <= 3 {
                 comps.insert(id, words[pc + 3]);
             }
         } else if op == 59 && wc >= 4 && words[pc + 3] == 1 {
@@ -1356,19 +1417,21 @@ fn extract_vs_input_components(spv_bytes: &[u8]) -> HashMap<u32, u32> {
         }
         pc += wc;
     }
-    if !is_vertex || comps.is_empty() {
+    if !is_vertex {
         return out;
     }
     for id in input_vars {
-        if let (Some(&loc), Some(&comp)) = (locs.get(&id), comps.get(&id)) {
-            out.insert(loc, comp);
+        if let Some(&loc) = locs.get(&id) {
+            let comp = comps.get(&id).copied().unwrap_or(0);
+            out.entry(loc).or_default().push(comp);
         }
     }
+    out.retain(|_, v| v.len() > 1 || v.iter().any(|&c| c > 0));
     out
 }
 
-fn apply_vs_input_components(wgsl: &str, comps: &HashMap<u32, u32>) -> String {
-    if comps.is_empty() {
+fn apply_vs_input_components(wgsl: &str, remaps: &HashMap<u32, (u32, u32)>) -> String {
+    if remaps.is_empty() {
         return wgsl.to_string();
     }
     let Some(v_idx) = wgsl.find("@vertex") else { return wgsl.to_string(); };
@@ -1393,14 +1456,15 @@ fn apply_vs_input_components(wgsl: &str, comps: &HashMap<u32, u32>) -> String {
     let parts = split_wgsl_args(params_str);
     let mut new_params: Vec<String> = Vec::with_capacity(parts.len());
     let mut injected: Vec<String> = Vec::new();
+    let mut emitted_orig_locs: Vec<u32> = Vec::new();
     let mut changed = false;
     for raw in parts {
         let p = raw.trim();
         if let Some(li) = p.find("@location(") {
             let after_l = &p[li + 10..];
             if let Some(rp) = after_l.find(')') {
-                if let Ok(loc) = after_l[..rp].trim().parse::<u32>() {
-                    if let Some(&comp) = comps.get(&loc) {
+                if let Ok(emitted_loc) = after_l[..rp].trim().parse::<u32>() {
+                    if let Some(&(orig_loc, comp)) = remaps.get(&emitted_loc) {
                         let rest = after_l[rp + 1..].trim();
                         if let Some(ci) = rest.find(':') {
                             let pname = rest[..ci].trim();
@@ -1409,8 +1473,12 @@ fn apply_vs_input_components(wgsl: &str, comps: &HashMap<u32, u32>) -> String {
                             let scalar = if ptype.contains("u32") { "u32" } else if ptype.contains("i32") { "i32" } else { "f32" };
                             if comp + nc <= 4 {
                                 let swz = &"xyzw"[comp as usize..(comp + nc) as usize];
-                                new_params.push(format!("@location({}) _vmia_vc_{}: vec4<{}>", loc, pname, scalar));
-                                injected.push(format!("    let {}: {} = _vmia_vc_{}.{};", pname, ptype, pname, swz));
+                                let merged_name = format!("_vmia_vc_loc{}", orig_loc);
+                                if !emitted_orig_locs.contains(&orig_loc) {
+                                    emitted_orig_locs.push(orig_loc);
+                                    new_params.push(format!("@location({}) {}: vec4<{}>", orig_loc, merged_name, scalar));
+                                }
+                                injected.push(format!("    let {}: {} = {}.{};", pname, ptype, merged_name, swz));
                                 changed = true;
                                 continue;
                             }
@@ -1437,7 +1505,7 @@ fn apply_vs_input_components(wgsl: &str, comps: &HashMap<u32, u32>) -> String {
 /// Lower SPIR-V `OpImageGather` (opcode 96, unsupported by Naga's SPV frontend) to
 /// `OpImageSampleImplicitLod` (opcode 87) so Naga parses it cleanly, returning the gathered
 /// component index (0..3) so the post-write WGSL pass upgrades `textureSample` -> `textureGather`.
-fn lower_image_gather(spv_bytes: &[u8]) -> Option<(Vec<u8>, u32)> {
+fn lower_image_gather(spv_bytes: &[u8]) -> Option<(Vec<u8>, Vec<u32>)> {
     if spv_bytes.len() < 20 || (spv_bytes.len() & 3) != 0 {
         return None;
     }
@@ -1449,8 +1517,9 @@ fn lower_image_gather(spv_bytes: &[u8]) -> Option<(Vec<u8>, u32)> {
         return None;
     }
     let mut int_consts: HashMap<u32, u32> = HashMap::new();
-    let mut found_gather = false;
-    let mut gather_comp = 0u32;
+    let mut f32_ty: u32 = 0;
+    let mut gather_comps: Vec<u32> = Vec::new();
+    let mut found_dref_gather = false;
     let mut pc = 5usize;
     while pc < words.len() {
         let wc = (words[pc] >> 16) as usize;
@@ -1458,19 +1527,23 @@ fn lower_image_gather(spv_bytes: &[u8]) -> Option<(Vec<u8>, u32)> {
         if wc == 0 || pc + wc > words.len() {
             return None;
         }
-        if op == 43 && wc >= 4 {
+        if op == 22 && wc >= 3 && words[pc + 2] == 32 && f32_ty == 0 {
+            f32_ty = words[pc + 1];
+        } else if op == 43 && wc >= 4 {
             // OpConstant %ty %id val
             int_consts.insert(words[pc + 2], words[pc + 3]);
         } else if op == 96 && wc >= 6 {
-            found_gather = true;
-            gather_comp = *int_consts.get(&words[pc + 5]).unwrap_or(&0) & 3;
+            gather_comps.push(*int_consts.get(&words[pc + 5]).unwrap_or(&0) & 3);
+        } else if op == 97 && wc >= 6 {
+            found_dref_gather = true;
         }
         pc += wc;
     }
-    if !found_gather {
+    if gather_comps.is_empty() && !found_dref_gather {
         return None;
     }
-    let mut out: Vec<u32> = Vec::with_capacity(words.len());
+    let mut next_id = words[3];
+    let mut out: Vec<u32> = Vec::with_capacity(words.len() + 32);
     out.extend_from_slice(&words[0..5]);
     pc = 5;
     while pc < words.len() {
@@ -1488,16 +1561,28 @@ fn lower_image_gather(spv_bytes: &[u8]) -> Option<(Vec<u8>, u32)> {
             if wc > 6 {
                 out.extend_from_slice(&words[pc + 6..pc + wc]);
             }
+        } else if op == 97 && wc >= 6 && f32_ty != 0 {
+            // OpImageDrefGather: [res_ty(vec4), res_id, sampled_img, coord, dref, ...operands]
+            // -> OpImageSampleDrefImplicitLod (89): [f32_ty, tmp, sampled_img, coord, dref, ...operands]
+            //  + OpCompositeConstruct (80): [res_ty, res_id, tmp, tmp, tmp, tmp]
+            let tmp_id = next_id;
+            next_id += 1;
+            out.push(((wc as u32) << 16) | 89u32);
+            out.push(f32_ty);
+            out.push(tmp_id);
+            out.extend_from_slice(&words[pc + 3..pc + wc]);
+            out.extend_from_slice(&[(7 << 16) | 80u32, words[pc + 1], words[pc + 2], tmp_id, tmp_id, tmp_id, tmp_id]);
         } else {
             out.extend_from_slice(&words[pc..pc + wc]);
         }
         pc += wc;
     }
+    out[3] = next_id;
     let mut bytes = Vec::with_capacity(out.len() * 4);
     for w in out {
         bytes.extend_from_slice(&w.to_le_bytes());
     }
-    Some((bytes, gather_comp))
+    Some((bytes, gather_comps))
 }
 
 /// Lower SPIR-V `OpImageFetch` (opcode 95) with `ConstOffset` (0x08) or `Offset` (0x10)
@@ -1668,21 +1753,787 @@ fn ensure_array_image_coord_types(spv_bytes: &[u8]) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+/// Collect per-op signedness queues for `OpAtomicSMin`(236)/`OpAtomicUMin`(237) and
+/// `OpAtomicSMax`(238)/`OpAtomicUMax`(239) in the SPIR-V stream so Naga IR lowering can
+/// distinguish signed vs unsigned `AtomicFunction::Min`/`Max` on `atomic<u32>` SSBOs.
+fn collect_atomic_minmax_signedness(spv_bytes: &[u8]) -> (Vec<bool>, Vec<bool>) {
+    let mut min_signed = Vec::new();
+    let mut max_signed = Vec::new();
+    if spv_bytes.len() < 20 || (spv_bytes.len() & 3) != 0 {
+        return (min_signed, max_signed);
+    }
+    let words: Vec<u32> = spv_bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    if words[0] != 0x0723_0203 {
+        return (min_signed, max_signed);
+    }
+    let mut pc = 5usize;
+    while pc < words.len() {
+        let wc = (words[pc] >> 16) as usize;
+        let op = words[pc] & 0xffff;
+        if wc == 0 || pc + wc > words.len() {
+            break;
+        }
+        match op {
+            236 => min_signed.push(true),  // OpAtomicSMin
+            237 => min_signed.push(false), // OpAtomicUMin
+            238 => max_signed.push(true),  // OpAtomicSMax
+            239 => max_signed.push(false), // OpAtomicUMax
+            _ => {}
+        }
+        pc += wc;
+    }
+    (min_signed, max_signed)
+}
+
+/// Lower SPIR-V Cube storage images (`OpTypeImage` with `Dim=Cube(3), Sampled=2`) to
+/// `2DArray` (`Dim=2D(1), Arrayed=1`) before Naga parsing, because WebGPU WGSL has no
+/// `texture_storage_cube`. Returns the patched SPIR-V plus the `(set, binding)` pairs
+/// of converted image variables so `imageSize(imageCube)` keeps returning `vec2` instead
+/// of being expanded to `vec3` by the 2D-array size pass.
+fn lower_cube_storage_to_2d_array(spv_bytes: &[u8]) -> (Option<Vec<u8>>, Vec<(u32, u32)>) {
+    let mut converted_bindings = Vec::new();
+    if spv_bytes.len() < 20 || (spv_bytes.len() & 3) != 0 {
+        return (None, converted_bindings);
+    }
+    let mut words: Vec<u32> = spv_bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    if words[0] != 0x0723_0203 {
+        return (None, converted_bindings);
+    }
+    let mut cube_img_tys: Vec<u32> = Vec::new();
+    let mut ptr_to_img: HashMap<u32, u32> = HashMap::new();
+    let mut var_to_ty: HashMap<u32, u32> = HashMap::new();
+    let mut var_set: HashMap<u32, u32> = HashMap::new();
+    let mut var_bind: HashMap<u32, u32> = HashMap::new();
+    let mut pc = 5usize;
+    while pc < words.len() {
+        let wc = (words[pc] >> 16) as usize;
+        let op = words[pc] & 0xffff;
+        if wc == 0 || pc + wc > words.len() {
+            return (None, converted_bindings);
+        }
+        // OpTypeImage(25): [hdr, id, sampled_ty, dim, depth, arrayed, ms, sampled, fmt]
+        if op == 25 && wc >= 9 && words[pc + 3] == 3 && words[pc + 7] == 2 {
+            words[pc + 3] = 1; // Dim = 2D
+            words[pc + 5] = 1; // Arrayed = 1
+            cube_img_tys.push(words[pc + 1]);
+        } else if op == 32 && wc >= 4 {
+            // OpTypePointer: [hdr, id, storage_class, pointee]
+            ptr_to_img.insert(words[pc + 1], words[pc + 3]);
+        } else if op == 59 && wc >= 4 {
+            // OpVariable: [hdr, ty_id, id, storage_class]
+            var_to_ty.insert(words[pc + 2], words[pc + 1]);
+        } else if op == 71 && wc >= 4 {
+            // OpDecorate: [hdr, target, dec, val]
+            if words[pc + 2] == 34 {
+                var_set.insert(words[pc + 1], words[pc + 3]);
+            } else if words[pc + 2] == 33 {
+                var_bind.insert(words[pc + 1], words[pc + 3]);
+            }
+        }
+        pc += wc;
+    }
+    if cube_img_tys.is_empty() {
+        return (None, converted_bindings);
+    }
+    for (vid, pty) in var_to_ty {
+        if let Some(&img_ty) = ptr_to_img.get(&pty) {
+            if cube_img_tys.contains(&img_ty) {
+                let s = var_set.get(&vid).copied().unwrap_or(0);
+                let b = var_bind.get(&vid).copied().unwrap_or(0);
+                converted_bindings.push((s, b));
+            }
+        }
+    }
+    let mut bytes = Vec::with_capacity(words.len() * 4);
+    for w in words {
+        bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    (Some(bytes), converted_bindings)
+}
+
+/// Strip SPIR-V instructions unsupported by Naga 24:
+/// - `OpExtension "SPV_EXT_shader_viewport_index_layer"` and `OpCapability ShaderViewportIndexLayerEXT (5254)`
+/// - Standalone `OpMemoryBarrier` (225) (in GLSL `memoryBarrierShared(); barrier();`, `OpControlBarrier`
+///   already emits WGSL `workgroupBarrier()`).
+fn sanitize_spv_extensions_and_barriers(spv_bytes: &[u8]) -> Option<Vec<u8>> {
+    if spv_bytes.len() < 20 || (spv_bytes.len() & 3) != 0 {
+        return None;
+    }
+    let words: Vec<u32> = spv_bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    if words[0] != 0x0723_0203 {
+        return None;
+    }
+    let mut has_isnan_inf = false;
+    let mut existing_u32_ty: Option<u32> = None;
+    let mut existing_bool_ty: Option<u32> = None;
+    let mut f32_tys: Vec<u32> = Vec::new();
+    let mut i32_tys: Vec<u32> = Vec::new();
+    let mut u32_tys: Vec<u32> = Vec::new();
+    let mut const_vals: HashMap<u32, u32> = HashMap::new();
+    let mut vec_lens: HashMap<u32, usize> = HashMap::new();
+    let mut need_uvec_mask = [false; 5];
+    let mut pos_inf_ids: Vec<u32> = Vec::new();
+    let mut sample_pos_vars: Vec<u32> = Vec::new();
+    let mut helper_inv_vars: Vec<u32> = Vec::new();
+    let mut pc0 = 5usize;
+    while pc0 < words.len() {
+        let wc = (words[pc0] >> 16) as usize;
+        let op = words[pc0] & 0xffff;
+        if wc == 0 || pc0 + wc > words.len() {
+            return None;
+        }
+        if op == 156 || op == 157 {
+            has_isnan_inf = true;
+            if wc >= 4 {
+                if let Some(&n) = vec_lens.get(&words[pc0 + 1]) {
+                    if (2..=4).contains(&n) {
+                        need_uvec_mask[n] = true;
+                    }
+                }
+            }
+        } else if op == 20 && wc >= 2 {
+            existing_bool_ty = Some(words[pc0 + 1]);
+        } else if op == 21 && wc >= 4 && words[pc0 + 2] == 32 && words[pc0 + 3] == 0 {
+            existing_u32_ty = Some(words[pc0 + 1]);
+            u32_tys.push(words[pc0 + 1]);
+        } else if op == 21 && wc >= 4 && words[pc0 + 2] == 32 && words[pc0 + 3] == 1 {
+            i32_tys.push(words[pc0 + 1]);
+        } else if op == 22 && wc >= 3 && words[pc0 + 2] == 32 {
+            f32_tys.push(words[pc0 + 1]);
+        } else if op == 23 && wc >= 4 {
+            vec_lens.insert(words[pc0 + 1], words[pc0 + 3] as usize);
+        } else if op == 41 || op == 48 {
+            if wc >= 3 { const_vals.insert(words[pc0 + 2], 1); }
+        } else if op == 42 || op == 49 {
+            if wc >= 3 { const_vals.insert(words[pc0 + 2], 0); }
+        } else if op == 43 || op == 50 {
+            if wc >= 4 {
+                const_vals.insert(words[pc0 + 2], words[pc0 + 3]);
+                if op == 43 && f32_tys.contains(&words[pc0 + 1]) && words[pc0 + 3] == 0x7F80_0000 {
+                    pos_inf_ids.push(words[pc0 + 2]);
+                    has_isnan_inf = true;
+                }
+            }
+        } else if op == 71 && wc >= 4 && words[pc0 + 2] == 11 && words[pc0 + 3] == 19 {
+            // OpDecorate %var BuiltIn SamplePosition(19)
+            sample_pos_vars.push(words[pc0 + 1]);
+        } else if op == 71 && wc >= 4 && words[pc0 + 2] == 11 && words[pc0 + 3] == 23 {
+            // OpDecorate %var BuiltIn HelperInvocation(23)
+            helper_inv_vars.push(words[pc0 + 1]);
+        }
+        pc0 += wc;
+    }
+
+    let mut next_id = words[3];
+    let mut u32_ty = existing_u32_ty.unwrap_or(0);
+    let mut need_u32_ty = false;
+    let mut bool_ty_hi = existing_bool_ty.unwrap_or(0);
+    let mut need_bool_ty_hi = false;
+    let mut c_exp_mask = 0u32;
+    let mut c_frac_mask = 0u32;
+    let mut c_abs_mask = 0u32;
+    let mut c_zero = 0u32;
+    let mut uvec_tys = [0u32; 5];
+    let mut v_exp_mask = [0u32; 5];
+    let mut v_frac_mask = [0u32; 5];
+    let mut v_abs_mask = [0u32; 5];
+    let mut v_zero = [0u32; 5];
+    let mut c_half_f32 = 0u32;
+    let mut c_false_hi = 0u32;
+    if has_isnan_inf {
+        if u32_ty == 0 {
+            u32_ty = next_id;
+            next_id += 1;
+            need_u32_ty = true;
+        }
+        c_exp_mask = next_id; next_id += 1;
+        c_frac_mask = next_id; next_id += 1;
+        c_abs_mask = next_id; next_id += 1;
+        c_zero = next_id; next_id += 1;
+        for n in 2..=4 {
+            if need_uvec_mask[n] {
+                uvec_tys[n] = next_id; next_id += 1;
+                v_exp_mask[n] = next_id; next_id += 1;
+                v_frac_mask[n] = next_id; next_id += 1;
+                v_abs_mask[n] = next_id; next_id += 1;
+                v_zero[n] = next_id; next_id += 1;
+            }
+        }
+    }
+    if !sample_pos_vars.is_empty() && !f32_tys.is_empty() {
+        c_half_f32 = next_id; next_id += 1;
+    }
+    if !helper_inv_vars.is_empty() {
+        if bool_ty_hi == 0 {
+            bool_ty_hi = next_id;
+            next_id += 1;
+            need_bool_ty_hi = true;
+        }
+        c_false_hi = next_id; next_id += 1;
+    }
+
+    let mut out: Vec<u32> = Vec::with_capacity(words.len() + 64);
+    out.extend_from_slice(&words[..5]);
+    let mut changed = false;
+    let mut emitted_isnan_consts = false;
+    let mut emitted_spos_const = false;
+    let mut emitted_hi_const = false;
+    let mut spos_acs: Vec<u32> = Vec::new();
+    let mut glsl_ext_id: u32 = 0;
+    let mut pc = 5usize;
+    while pc < words.len() {
+        let wc = (words[pc] >> 16) as usize;
+        let op = words[pc] & 0xffff;
+        if wc == 0 || pc + wc > words.len() {
+            return None;
+        }
+        if c_half_f32 != 0 && !emitted_spos_const && op == 54 {
+            out.extend_from_slice(&[(4 << 16) | 43, f32_tys[0], c_half_f32, 0x3F00_0000]); // 0.5f
+            emitted_spos_const = true;
+            changed = true;
+        }
+        if c_false_hi != 0 && !emitted_hi_const && op == 54 {
+            if need_bool_ty_hi {
+                out.extend_from_slice(&[(2 << 16) | 20, bool_ty_hi]);
+            }
+            out.extend_from_slice(&[(3 << 16) | 42, bool_ty_hi, c_false_hi]); // OpConstantFalse
+            emitted_hi_const = true;
+            changed = true;
+        }
+        if !sample_pos_vars.is_empty() || !helper_inv_vars.is_empty() {
+            if op == 15 && wc >= 4 {
+                // OpEntryPoint: strip lowered BuiltIn vars from interface list
+                let mut name_end = pc + 3;
+                while name_end < pc + wc {
+                    let w = words[name_end];
+                    name_end += 1;
+                    if (w & 0xff) == 0 || ((w >> 8) & 0xff) == 0 || ((w >> 16) & 0xff) == 0 || ((w >> 24) & 0xff) == 0 {
+                        break;
+                    }
+                }
+                let mut new_ep: Vec<u32> = words[pc..name_end].to_vec();
+                for &iface in &words[name_end..pc + wc] {
+                    if !sample_pos_vars.contains(&iface) && !helper_inv_vars.contains(&iface) {
+                        new_ep.push(iface);
+                    } else {
+                        changed = true;
+                    }
+                }
+                new_ep[0] = ((new_ep.len() as u32) << 16) | 15u32;
+                out.extend_from_slice(&new_ep);
+                pc += wc;
+                continue;
+            } else if op == 71 && wc >= 3 && (sample_pos_vars.contains(&words[pc + 1]) || helper_inv_vars.contains(&words[pc + 1])) {
+                changed = true; pc += wc; continue;
+            } else if op == 59 && wc >= 4 && (sample_pos_vars.contains(&words[pc + 2]) || helper_inv_vars.contains(&words[pc + 2])) {
+                changed = true; pc += wc; continue;
+            } else if op == 65 && wc >= 5 && sample_pos_vars.contains(&words[pc + 3]) {
+                spos_acs.push(words[pc + 2]);
+                changed = true; pc += wc; continue;
+            } else if op == 61 && wc >= 4 && sample_pos_vars.contains(&words[pc + 3]) && c_half_f32 != 0 {
+                // OpLoad %vec2 %res %spos -> OpCompositeConstruct %vec2 %res 0.5 0.5
+                out.extend_from_slice(&[(5 << 16) | 80u32, words[pc + 1], words[pc + 2], c_half_f32, c_half_f32]);
+                changed = true; pc += wc; continue;
+            } else if op == 61 && wc >= 4 && spos_acs.contains(&words[pc + 3]) && c_half_f32 != 0 {
+                // OpLoad %f32 %res %ac -> OpCopyObject %f32 %res 0.5
+                out.extend_from_slice(&[(4 << 16) | 83u32, words[pc + 1], words[pc + 2], c_half_f32]);
+                changed = true; pc += wc; continue;
+            } else if op == 61 && wc >= 4 && helper_inv_vars.contains(&words[pc + 3]) && c_false_hi != 0 {
+                // OpLoad %bool %res %helper_inv -> OpCopyObject %bool %res %c_false
+                out.extend_from_slice(&[(4 << 16) | 83u32, words[pc + 1], words[pc + 2], c_false_hi]);
+                changed = true; pc += wc; continue;
+            }
+        }
+        if has_isnan_inf && !emitted_isnan_consts && op == 54 {
+            // Emit u32 type + IEEE-754 masks right before the first OpFunction(54)
+            if need_u32_ty {
+                out.extend_from_slice(&[(4 << 16) | 21, u32_ty, 32, 0]);
+            }
+            out.extend_from_slice(&[(4 << 16) | 43, u32_ty, c_exp_mask, 0x7F80_0000]);
+            out.extend_from_slice(&[(4 << 16) | 43, u32_ty, c_frac_mask, 0x007F_FFFF]);
+            out.extend_from_slice(&[(4 << 16) | 43, u32_ty, c_abs_mask, 0x7FFF_FFFF]);
+            out.extend_from_slice(&[(4 << 16) | 43, u32_ty, c_zero, 0]);
+            for n in 2..=4 {
+                if need_uvec_mask[n] {
+                    out.extend_from_slice(&[(4 << 16) | 23, uvec_tys[n], u32_ty, n as u32]); // OpTypeVector
+                    for &(cid, sc) in &[(v_exp_mask[n], c_exp_mask), (v_frac_mask[n], c_frac_mask), (v_abs_mask[n], c_abs_mask), (v_zero[n], c_zero)] {
+                        out.push((((3 + n) as u32) << 16) | 44u32); // OpConstantComposite
+                        out.push(uvec_tys[n]);
+                        out.push(cid);
+                        for _ in 0..n { out.push(sc); }
+                    }
+                }
+            }
+            emitted_isnan_consts = true;
+        }
+        let mut drop_inst = false;
+        if op == 11 && wc >= 3 {
+            // OpExtInstImport: [hdr, id, "GLSL.std.450\0"...]
+            let mut sbytes = Vec::with_capacity((wc - 2) * 4);
+            for &w in &words[pc + 2..pc + wc] {
+                sbytes.extend_from_slice(&w.to_le_bytes());
+            }
+            if let Some(nul) = sbytes.iter().position(|&b| b == 0) {
+                sbytes.truncate(nul);
+            }
+            if sbytes.as_slice() == b"GLSL.std.450" {
+                glsl_ext_id = words[pc + 1];
+            }
+        } else if op == 10 && wc >= 2 {
+            // OpExtension: null-terminated UTF-8 string in words[pc+1..pc+wc]
+            let mut sbytes = Vec::with_capacity((wc - 1) * 4);
+            for &w in &words[pc + 1..pc + wc] {
+                sbytes.extend_from_slice(&w.to_le_bytes());
+            }
+            if let Some(nul) = sbytes.iter().position(|&b| b == 0) {
+                sbytes.truncate(nul);
+            }
+            if sbytes.as_slice() == b"SPV_EXT_shader_viewport_index_layer" {
+                drop_inst = true;
+            }
+        } else if op == 17 && wc >= 2 && matches!(words[pc + 1], 5254 | 53 | 55 | 56) {
+            // OpCapability ShaderViewportIndexLayerEXT(5254), TransformFeedback(53),
+            // StorageImageReadWithoutFormat(55), StorageImageWriteWithoutFormat(56)
+            drop_inst = true;
+        } else if op == 16 && wc >= 3 && words[pc + 2] == 11 {
+            // OpExecutionMode %ep Xfb(11)
+            drop_inst = true;
+        } else if op == 71 && wc >= 3 && matches!(words[pc + 2], 1 | 36 | 37) {
+            // OpDecorate %var SpecId(1) / XfbBuffer(36) / XfbStride(37)
+            drop_inst = true;
+        } else if op == 52 && wc >= 5 {
+            // OpSpecConstantOp(52): [hdr, res_ty, res_id, sub_op, arg0, arg1?]
+            // Evaluate constant specialization expression so Naga 24 can parse it as OpConstant*.
+            let res_ty = words[pc + 1];
+            let res_id = words[pc + 2];
+            let sub_op = words[pc + 3];
+            let a = const_vals.get(&words[pc + 4]).copied().unwrap_or(0);
+            let b = if wc >= 6 { const_vals.get(&words[pc + 5]).copied().unwrap_or(0) } else { 0 };
+            let (is_bool, val) = match sub_op {
+                168 => (true, if a == 0 { 1u32 } else { 0u32 }), // OpLogicalNot
+                170 => (true, if a == b { 1 } else { 0 }),       // OpIEqual
+                171 => (true, if a != b { 1 } else { 0 }),       // OpINotEqual
+                172 => (true, if a > b { 1 } else { 0 }),        // OpUGreaterThan
+                173 => (true, if (a as i32) > (b as i32) { 1 } else { 0 }), // OpSGreaterThan
+                174 => (true, if a >= b { 1 } else { 0 }),       // OpUGreaterThanEqual
+                175 => (true, if (a as i32) >= (b as i32) { 1 } else { 0 }), // OpSGreaterThanEqual
+                176 => (true, if a < b { 1 } else { 0 }),        // OpULessThan
+                177 => (true, if (a as i32) < (b as i32) { 1 } else { 0 }), // OpSLessThan
+                178 => (true, if a <= b { 1 } else { 0 }),       // OpULessThanEqual
+                179 => (true, if (a as i32) <= (b as i32) { 1 } else { 0 }), // OpSLessThanEqual
+                128 => (false, a.wrapping_add(b)),               // OpIAdd
+                130 => (false, a.wrapping_sub(b)),               // OpISub
+                132 => (false, a.wrapping_mul(b)),               // OpIMul
+                134 => (false, if b != 0 { a / b } else { 0 }),  // OpUDiv
+                135 => (false, if b != 0 { ((a as i32).wrapping_div(b as i32)) as u32 } else { 0 }), // OpSDiv
+                194 => (false, a.wrapping_shr(b)),               // OpShiftRightLogical
+                196 => (false, a.wrapping_shl(b)),               // OpShiftLeftLogical
+                197 => (false, a | b),                           // OpBitwiseOr
+                198 => (false, a ^ b),                           // OpBitwiseXor
+                199 => (false, a & b),                           // OpBitwiseAnd
+                _ => (false, a),
+            };
+            const_vals.insert(res_id, val);
+            if is_bool {
+                let bop = if val != 0 { 41u32 } else { 42u32 };
+                out.extend_from_slice(&[(3 << 16) | bop, res_ty, res_id]);
+            } else {
+                out.extend_from_slice(&[(4 << 16) | 43u32, res_ty, res_id, val]);
+            }
+            changed = true;
+            pc += wc;
+            continue;
+        } else if matches!(op, 48 | 49 | 50 | 51) && wc >= 3 {
+            // Lower SPIR-V Specialization Constants to regular OpConstant* because Naga 24's
+            // WGSL writer rejects pipeline overrides (`Pipeline constants are not yet supported`).
+            // 48 OpSpecConstantTrue -> 41 OpConstantTrue
+            // 49 OpSpecConstantFalse -> 42 OpConstantFalse
+            // 50 OpSpecConstant -> 43 OpConstant
+            // 51 OpSpecConstantComposite -> 44 OpConstantComposite
+            let new_op = match op {
+                48 => 41u32,
+                49 => 42u32,
+                50 => 43u32,
+                _ => 44u32,
+            };
+            let mut patched: Vec<u32> = words[pc..pc + wc].to_vec();
+            patched[0] = ((wc as u32) << 16) | new_op;
+            out.extend_from_slice(&patched);
+            changed = true;
+            pc += wc;
+            continue;
+        } else if op == 72 && wc >= 4 && matches!(words[pc + 3], 36 | 37) {
+            // OpMemberDecorate %struct member XfbBuffer(36) / XfbStride(37)
+            drop_inst = true;
+        } else if op == 25 && wc >= 9 && words[pc + 7] == 2 && words[pc + 8] == 0 {
+            // OpTypeImage with Sampled=2 (storage image) and ImageFormat=Unknown(0) (e.g. GLSL 4.30
+            // `writeonly uniform image2D tex;`). Naga parses Unknown format as ImageClass::Sampled
+            // and rejects OpImageWrite with InvalidImageStore; assign concrete format by sampled type.
+            let mut patched: Vec<u32> = words[pc..pc + wc].to_vec();
+            patched[8] = if i32_tys.contains(&words[pc + 2]) {
+                21u32 // Rgba32i
+            } else if u32_tys.contains(&words[pc + 2]) {
+                14u32 // Rgba32ui
+            } else {
+                4u32 // Rgba8
+            };
+            out.extend_from_slice(&patched);
+            changed = true;
+            pc += wc;
+            continue;
+        } else if op == 225 {
+            // OpMemoryBarrier
+            drop_inst = true;
+        } else if op == 12 && wc >= 6 && glsl_ext_id != 0 && words[pc + 3] == glsl_ext_id
+            && matches!(words[pc + 4], 76 | 77 | 78)
+        {
+            // GLSL.std.450 InterpolateAtCentroid(76)/Sample(77)/Offset(78) -> OpLoad(61) of interpolant
+            out.extend_from_slice(&[(4 << 16) | 61, words[pc + 1], words[pc + 2], words[pc + 5]]);
+            changed = true;
+            pc += wc;
+            continue;
+        } else if op == 157 && wc >= 4 {
+            // OpIsInf(157): [hdr, bool_ty, res, x] -> (bitcast<u32/uvecN>(x) & 0x7FFFFFFF) == 0x7F800000
+            let bool_ty = words[pc + 1];
+            let res_id = words[pc + 2];
+            let x_id = words[pc + 3];
+            let vn = vec_lens.get(&bool_ty).copied().unwrap_or(1);
+            let (uty, em, am) = if (2..=4).contains(&vn) && uvec_tys[vn] != 0 {
+                (uvec_tys[vn], v_exp_mask[vn], v_abs_mask[vn])
+            } else {
+                (u32_ty, c_exp_mask, c_abs_mask)
+            };
+            let bits_id = next_id; next_id += 1;
+            let abs_id = next_id; next_id += 1;
+            out.extend_from_slice(&[(4 << 16) | 124, uty, bits_id, x_id]); // OpBitcast
+            out.extend_from_slice(&[(5 << 16) | 199, uty, abs_id, bits_id, am]); // OpBitwiseAnd
+            out.extend_from_slice(&[(5 << 16) | 170, bool_ty, res_id, abs_id, em]); // OpIEqual
+            changed = true;
+            pc += wc;
+            continue;
+        } else if matches!(op, 180 | 182 | 183 | 184) && wc >= 5 && !pos_inf_ids.is_empty()
+            && (pos_inf_ids.contains(&words[pc + 4]) || (op != 184 && pos_inf_ids.contains(&words[pc + 3])))
+        {
+            // Compare f32 against +INFINITY constant (which WGSL cannot represent as a literal):
+            // x == +INF -> bitcast<u32>(x) == 0x7F800000
+            // x != +INF -> bitcast<u32>(x) != 0x7F800000
+            // x <  +INF -> bitcast<u32>(x) <  0x7F800000 (for non-negative abs(x), e.g. frexp)
+            let bool_ty = words[pc + 1];
+            let res_id = words[pc + 2];
+            let x_id = if pos_inf_ids.contains(&words[pc + 4]) { words[pc + 3] } else { words[pc + 4] };
+            let bits_id = next_id; next_id += 1;
+            let cmp_op = match op {
+                180 => 170u32, // OpIEqual
+                182 | 183 => 171u32, // OpINotEqual
+                _ => 176u32, // OpULessThan
+            };
+            out.extend_from_slice(&[(4 << 16) | 124, u32_ty, bits_id, x_id]); // OpBitcast
+            out.extend_from_slice(&[(5 << 16) | cmp_op, bool_ty, res_id, bits_id, c_exp_mask]);
+            changed = true;
+            pc += wc;
+            continue;
+        } else if op == 156 && wc >= 4 {
+            // OpIsNan(156): [hdr, bool_ty, res, x] -> ((bits & 0x7F800000) == 0x7F800000) && ((bits & 0x007FFFFF) != 0)
+            let bool_ty = words[pc + 1];
+            let res_id = words[pc + 2];
+            let x_id = words[pc + 3];
+            let vn = vec_lens.get(&bool_ty).copied().unwrap_or(1);
+            let (uty, em, fm, zm) = if (2..=4).contains(&vn) && uvec_tys[vn] != 0 {
+                (uvec_tys[vn], v_exp_mask[vn], v_frac_mask[vn], v_zero[vn])
+            } else {
+                (u32_ty, c_exp_mask, c_frac_mask, c_zero)
+            };
+            let bits_id = next_id; next_id += 1;
+            let exp_id = next_id; next_id += 1;
+            let is_exp = next_id; next_id += 1;
+            let frac_id = next_id; next_id += 1;
+            let is_frac = next_id; next_id += 1;
+            out.extend_from_slice(&[(4 << 16) | 124, uty, bits_id, x_id]); // OpBitcast
+            out.extend_from_slice(&[(5 << 16) | 199, uty, exp_id, bits_id, em]); // OpBitwiseAnd
+            out.extend_from_slice(&[(5 << 16) | 170, bool_ty, is_exp, exp_id, em]); // OpIEqual
+            out.extend_from_slice(&[(5 << 16) | 199, uty, frac_id, bits_id, fm]); // OpBitwiseAnd
+            out.extend_from_slice(&[(5 << 16) | 171, bool_ty, is_frac, frac_id, zm]); // OpINotEqual
+            out.extend_from_slice(&[(5 << 16) | 167, bool_ty, res_id, is_exp, is_frac]); // OpLogicalAnd
+            changed = true;
+            pc += wc;
+            continue;
+        }
+        if drop_inst {
+            changed = true;
+        } else {
+            out.extend_from_slice(&words[pc..pc + wc]);
+        }
+        pc += wc;
+    }
+    if !changed {
+        return None;
+    }
+    out[3] = next_id;
+    let mut bytes = Vec::with_capacity(out.len() * 4);
+    for w in out {
+        bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    Some(bytes)
+}
+
+/// Lower SPIR-V storage image arrays (`OpTypeArray` of `OpTypeImage` with `Sampled == 2`)
+/// into N scalar `OpVariable`s with flattened Vulkan bindings (`vk_flat_binding`) before Naga
+/// parses SPIR-V, because Naga's SPIR-V parser rejects `OpImageWrite` through an `OpAccessChain`
+/// on an image array (`InvalidImage`). Handles both constant and dynamic indices (via `OpSwitch`).
+fn lower_storage_image_arrays_spirv(spv_bytes: &[u8]) -> Option<Vec<u8>> {
+    if spv_bytes.len() < 20 || (spv_bytes.len() & 3) != 0 {
+        return None;
+    }
+    let words: Vec<u32> = spv_bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    if words[0] != 0x0723_0203 {
+        return None;
+    }
+    let mut img_tys: Vec<u32> = Vec::new();
+    let mut int_tys: Vec<u32> = Vec::new();
+    let mut const_u32: HashMap<u32, u32> = HashMap::new();
+    let mut arr_of_img: HashMap<u32, (u32, u32)> = HashMap::new(); // arr_ty -> (img_ty, N)
+    let mut ptr_to_arr: HashMap<u32, u32> = HashMap::new(); // ptr_ty -> arr_ty
+    let mut existing_img_ptr: HashMap<u32, u32> = HashMap::new(); // img_ty -> ptr_ty (UniformConstant)
+    let mut var_set: HashMap<u32, u32> = HashMap::new();
+    let mut var_bind: HashMap<u32, u32> = HashMap::new();
+    let mut var_extra_decs: HashMap<u32, Vec<Vec<u32>>> = HashMap::new();
+    let mut raw_vars: Vec<(u32, u32)> = Vec::new(); // (var_id, arr_ty)
+    let mut pc0 = 5usize;
+    while pc0 < words.len() {
+        let wc = (words[pc0] >> 16) as usize;
+        let op = words[pc0] & 0xffff;
+        if wc == 0 || pc0 + wc > words.len() {
+            return None;
+        }
+        if op == 21 && wc >= 4 && words[pc0 + 2] == 32 {
+            int_tys.push(words[pc0 + 1]);
+        } else if op == 25 && wc >= 9 && words[pc0 + 7] == 2 {
+            img_tys.push(words[pc0 + 1]);
+        } else if op == 43 && wc >= 4 && int_tys.contains(&words[pc0 + 1]) {
+            const_u32.insert(words[pc0 + 2], words[pc0 + 3]);
+        } else if op == 28 && wc >= 4 && img_tys.contains(&words[pc0 + 2]) {
+            if let Some(&n) = const_u32.get(&words[pc0 + 3]) {
+                if (1..=16).contains(&n) {
+                    arr_of_img.insert(words[pc0 + 1], (words[pc0 + 2], n));
+                }
+            }
+        } else if op == 32 && wc >= 4 && words[pc0 + 2] == 0 {
+            if arr_of_img.contains_key(&words[pc0 + 3]) {
+                ptr_to_arr.insert(words[pc0 + 1], words[pc0 + 3]);
+            } else if img_tys.contains(&words[pc0 + 3]) {
+                existing_img_ptr.insert(words[pc0 + 3], words[pc0 + 1]);
+            }
+        } else if op == 59 && wc >= 4 && words[pc0 + 3] == 0 {
+            if let Some(&arr_ty) = ptr_to_arr.get(&words[pc0 + 1]) {
+                raw_vars.push((words[pc0 + 2], arr_ty));
+            }
+        } else if op == 71 && wc >= 3 {
+            let tgt = words[pc0 + 1];
+            let dec = words[pc0 + 2];
+            if dec == 34 && wc >= 4 {
+                var_set.insert(tgt, words[pc0 + 3]);
+            } else if dec == 33 && wc >= 4 {
+                var_bind.insert(tgt, words[pc0 + 3]);
+            } else if matches!(dec, 23 | 24 | 25) {
+                var_extra_decs.entry(tgt).or_default().push(words[pc0 + 2..pc0 + wc].to_vec());
+            }
+        }
+        pc0 += wc;
+    }
+    if raw_vars.is_empty() {
+        return None;
+    }
+    let mut next_id = words[3];
+    // var_id -> (img_ty, N, set, bind, img_ptr_ty, need_ptr_ty, scalar_var_ids)
+    let mut img_arr_vars: HashMap<u32, (u32, u32, u32, u32, u32, bool, Vec<u32>)> = HashMap::new();
+    for (vid, arr_ty) in raw_vars {
+        let (img_ty, n) = arr_of_img[&arr_ty];
+        let set = var_set.get(&vid).copied().unwrap_or(0);
+        let bind = var_bind.get(&vid).copied().unwrap_or(0);
+        let (ptr_ty, need_ptr) = if let Some(&ep) = existing_img_ptr.get(&img_ty) {
+            (ep, false)
+        } else {
+            let pid = next_id; next_id += 1;
+            existing_img_ptr.insert(img_ty, pid);
+            (pid, true)
+        };
+        let mut svs = Vec::with_capacity(n as usize);
+        for _ in 0..n {
+            svs.push(next_id);
+            next_id += 1;
+        }
+        img_arr_vars.insert(vid, (img_ty, n, set, bind, ptr_ty, need_ptr, svs));
+    }
+    let vk_flat_binding = |b: u32, elem: u32| -> u32 {
+        if elem == 0 { b } else if b < 16 { 32 + b * 24 + elem } else { b + elem }
+    };
+    let mut out: Vec<u32> = Vec::with_capacity(words.len() + 128);
+    out.extend_from_slice(&words[..5]);
+    let mut emitted_decs = false;
+    let mut emitted_vars = false;
+    let mut ac_map: HashMap<u32, (u32, u32)> = HashMap::new(); // ac_id -> (arr_var_id, idx_id)
+    let mut dyn_load: HashMap<u32, (u32, u32)> = HashMap::new(); // loaded_img_id -> (arr_var_id, idx_id)
+    let mut pc = 5usize;
+    while pc < words.len() {
+        let wc = (words[pc] >> 16) as usize;
+        let op = words[pc] & 0xffff;
+        if wc == 0 || pc + wc > words.len() {
+            return None;
+        }
+        if !emitted_decs && ((19..=59).contains(&op) || op == 54) {
+            emitted_decs = true;
+            for (&vid, &(_, _, set, bind, _, _, ref svs)) in &img_arr_vars {
+                let extras = var_extra_decs.get(&vid);
+                for (k, &sv) in svs.iter().enumerate() {
+                    let fb = vk_flat_binding(bind, k as u32);
+                    out.extend_from_slice(&[(4 << 16) | 71, sv, 34, set]);
+                    out.extend_from_slice(&[(4 << 16) | 71, sv, 33, fb]);
+                    if let Some(ex) = extras {
+                        for d in ex {
+                            out.push((((2 + d.len()) as u32) << 16) | 71);
+                            out.push(sv);
+                            out.extend_from_slice(d);
+                        }
+                    }
+                }
+            }
+        }
+        if !emitted_vars && op == 54 {
+            emitted_vars = true;
+            for (_, &(img_ty, _, _, _, ptr_ty, need_ptr, ref svs)) in &img_arr_vars {
+                if need_ptr {
+                    out.extend_from_slice(&[(4 << 16) | 32, ptr_ty, 0, img_ty]);
+                }
+                for &sv in svs {
+                    out.extend_from_slice(&[(4 << 16) | 59, ptr_ty, sv, 0]);
+                }
+            }
+        }
+        if op == 15 && wc >= 4 {
+            // OpEntryPoint: replace dropped array var IDs with their scalar var IDs (SPIR-V 1.4+ lists UniformConstant)
+            let mut name_end = pc + 3;
+            while name_end < pc + wc {
+                let w = words[name_end];
+                name_end += 1;
+                if (w & 0xff) == 0 || ((w >> 8) & 0xff) == 0 || ((w >> 16) & 0xff) == 0 || ((w >> 24) & 0xff) == 0 {
+                    break;
+                }
+            }
+            let mut new_ep: Vec<u32> = words[pc..name_end].to_vec();
+            for &iface in &words[name_end..pc + wc] {
+                if let Some(&(_, _, _, _, _, _, ref svs)) = img_arr_vars.get(&iface) {
+                    new_ep.extend_from_slice(svs);
+                } else {
+                    new_ep.push(iface);
+                }
+            }
+            new_ep[0] = ((new_ep.len() as u32) << 16) | 15u32;
+            out.extend_from_slice(&new_ep);
+            pc += wc;
+            continue;
+        }
+        if op == 71 && wc >= 3 && img_arr_vars.contains_key(&words[pc + 1]) {
+            pc += wc;
+            continue;
+        }
+        if op == 59 && wc >= 4 && img_arr_vars.contains_key(&words[pc + 2]) {
+            pc += wc;
+            continue;
+        }
+        if (op == 65 || op == 66) && wc >= 5 && img_arr_vars.contains_key(&words[pc + 3]) {
+            ac_map.insert(words[pc + 2], (words[pc + 3], words[pc + 4]));
+            pc += wc;
+            continue;
+        }
+        if op == 61 && wc >= 4 {
+            if let Some(&(arr_vid, idx_id)) = ac_map.get(&words[pc + 3]) {
+                let &(_, n, _, _, _, _, ref svs) = &img_arr_vars[&arr_vid];
+                if let Some(&k) = const_u32.get(&idx_id) {
+                    let sv = svs[(k as usize).min((n as usize).saturating_sub(1))];
+                    out.extend_from_slice(&[(4 << 16) | 61, words[pc + 1], words[pc + 2], sv]);
+                } else {
+                    dyn_load.insert(words[pc + 2], (arr_vid, idx_id));
+                }
+                pc += wc;
+                continue;
+            }
+        }
+        if op == 99 && wc >= 4 {
+            if let Some(&(arr_vid, idx_id)) = dyn_load.get(&words[pc + 1]) {
+                let &(img_ty, _, _, _, _, _, ref svs) = &img_arr_vars[&arr_vid];
+                let merge_lbl = next_id; next_id += 1;
+                let mut case_lbls = Vec::with_capacity(svs.len());
+                for _ in 0..svs.len() {
+                    case_lbls.push(next_id);
+                    next_id += 1;
+                }
+                out.extend_from_slice(&[(3 << 16) | 247, merge_lbl, 0]); // OpSelectionMerge
+                out.push((((3 + svs.len() * 2) as u32) << 16) | 251); // OpSwitch
+                out.push(idx_id);
+                out.push(merge_lbl);
+                for (k, &cl) in case_lbls.iter().enumerate() {
+                    out.push(k as u32);
+                    out.push(cl);
+                }
+                for (k, &sv) in svs.iter().enumerate() {
+                    let tmp_img = next_id; next_id += 1;
+                    out.extend_from_slice(&[(2 << 16) | 248, case_lbls[k]]); // OpLabel
+                    out.extend_from_slice(&[(4 << 16) | 61, img_ty, tmp_img, sv]); // OpLoad
+                    out.push(words[pc]); // OpImageWrite header
+                    out.push(tmp_img);
+                    out.extend_from_slice(&words[pc + 2..pc + wc]);
+                    out.extend_from_slice(&[(2 << 16) | 249, merge_lbl]); // OpBranch
+                }
+                out.extend_from_slice(&[(2 << 16) | 248, merge_lbl]); // OpLabel merge
+                pc += wc;
+                continue;
+            }
+        }
+        out.extend_from_slice(&words[pc..pc + wc]);
+        pc += wc;
+    }
+    out[3] = next_id;
+    let mut bytes = Vec::with_capacity(out.len() * 4);
+    for w in out {
+        bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    Some(bytes)
+}
+
 pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
     let vs_input_comps = extract_vs_input_components(spv_bytes);
-    let step1 = split_combined_image_samplers(spv_bytes);
-    let after1 = step1.as_deref().unwrap_or(spv_bytes);
+    let step0 = sanitize_spv_extensions_and_barriers(spv_bytes);
+    let after0 = step0.as_deref().unwrap_or(spv_bytes);
+    let step1 = split_combined_image_samplers(after0);
+    let after1 = step1.as_deref().unwrap_or(after0);
     let step2 = lower_texel_buffers(after1);
     let after2 = step2.as_deref().unwrap_or(after1);
     let step3 = lower_image_query_lod(after2);
     let after3 = step3.as_deref().unwrap_or(after2);
     let step4 = lower_image_gather(after3);
-    let gather_comp = step4.as_ref().map(|(_, c)| *c);
+    let gather_comps: Vec<u32> = step4.as_ref().map(|(_, c)| c.clone()).unwrap_or_default();
     let after4 = step4.as_ref().map(|(b, _)| b.as_slice()).unwrap_or(after3);
     let step5 = lower_image_fetch_offset(after4);
     let after5 = step5.as_deref().unwrap_or(after4);
-    let step6 = ensure_array_image_coord_types(after5);
-    let parse_bytes = step6.as_deref().unwrap_or(after5);
+    let (step6, cube_storage_bindings) = lower_cube_storage_to_2d_array(after5);
+    let after6 = step6.as_deref().unwrap_or(after5);
+    let step7 = ensure_array_image_coord_types(after6);
+    let after7 = step7.as_deref().unwrap_or(after6);
+    let step8 = lower_storage_image_arrays_spirv(after7);
+    let parse_bytes = step8.as_deref().unwrap_or(after7);
+    let (mut min_signed_q, mut max_signed_q) = collect_atomic_minmax_signedness(parse_bytes);
     let opts = naga::front::spv::Options {
         adjust_coordinate_space: false,
         strict_capabilities: false,
@@ -1714,14 +2565,14 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
             };
             if let Some((base_ty, size)) = arr_info {
                 let count = match size {
-                    naga::ArraySize::Constant(n) => n.get().min(32),
+                    naga::ArraySize::Constant(n) => n.get().min(24),
                     naga::ArraySize::Dynamic | naga::ArraySize::Pending(_) => {
                         let mut max_idx = 0u32;
                         let scan_fn = |f: &naga::Function, max_i: &mut u32| {
                             for (_, expr) in f.expressions.iter() {
                                 if let naga::Expression::AccessIndex { base, index } = *expr {
                                     if let naga::Expression::GlobalVariable(g) = f.expressions[base] {
-                                        if g == gv_h && index < 32 && index > *max_i {
+                                        if g == gv_h && index < 24 && index > *max_i {
                                             *max_i = index;
                                         }
                                     }
@@ -1734,7 +2585,7 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                         for ep in module.entry_points.iter() {
                             scan_fn(&ep.function, &mut max_idx);
                         }
-                        (max_idx + 1).min(32)
+                        (max_idx + 1).min(24)
                     }
                 };
                 array_gvs.push((gv_h, base_ty, count.max(1)));
@@ -1756,9 +2607,14 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
             }
             let mut elems = vec![gv_h];
             for k in 1..count {
-                let new_binding = orig_binding.as_ref().map(|rb| naga::ResourceBinding {
-                    group: rb.group,
-                    binding: rb.binding + k,
+                let new_binding = orig_binding.as_ref().map(|rb| {
+                    let is_split_samp = rb.binding >= 512;
+                    let base = if is_split_samp { rb.binding - 512 } else { rb.binding };
+                    let slot = if base < 16 { 32 + base * 24 + k } else { base + k };
+                    naga::ResourceBinding {
+                        group: rb.group,
+                        binding: if is_split_samp { slot + 512 } else { slot },
+                    }
                 });
                 let new_name = orig_name.as_ref().map(|n| format!("{}_{}", n, k));
                 let new_gv = naga::GlobalVariable {
@@ -1854,37 +2710,538 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
         let rewrite_fn = |func: &mut naga::Function,
                           constants: &naga::Arena<naga::Constant>,
                           global_exprs: &naga::Arena<naga::Expression>| {
-            let mut replacements: Vec<(naga::Handle<naga::Expression>, naga::Handle<naga::GlobalVariable>)> = Vec::new();
+            // Identify constant vs dynamic accesses into flattened descriptor arrays.
+            let mut const_repls: Vec<(naga::Handle<naga::Expression>, naga::Handle<naga::GlobalVariable>)> = Vec::new();
+            let mut dyn_accesses: Vec<(naga::Handle<naga::Expression>, Vec<naga::Handle<naga::GlobalVariable>>, naga::Handle<naga::Expression>)> = Vec::new();
             for (eh, expr) in func.expressions.iter() {
-                let (be, elem_idx) = match *expr {
-                    naga::Expression::AccessIndex { base, index } => (base, index as usize),
+                match *expr {
+                    naga::Expression::AccessIndex { base, index } => {
+                        if let naga::Expression::GlobalVariable(gvh) = func.expressions[base] {
+                            if let Some((_, elems)) = split_map.iter().find(|(g, _)| *g == gvh) {
+                                const_repls.push((eh, elems[(index as usize).min(elems.len() - 1)]));
+                            }
+                        }
+                    }
                     naga::Expression::Access { base, index } => {
-                        let k = match func.expressions[index] {
-                            naga::Expression::Literal(naga::Literal::U32(v)) => v as usize,
-                            naga::Expression::Literal(naga::Literal::I32(v)) if v >= 0 => v as usize,
-                            naga::Expression::Constant(ch) => match global_exprs[constants[ch].init] {
-                                naga::Expression::Literal(naga::Literal::U32(v)) => v as usize,
-                                naga::Expression::Literal(naga::Literal::I32(v)) if v >= 0 => v as usize,
-                                _ => 0,
-                            },
-                            _ => 0,
-                        };
-                        (base, k)
+                        if let naga::Expression::GlobalVariable(gvh) = func.expressions[base] {
+                            if let Some((_, elems)) = split_map.iter().find(|(g, _)| *g == gvh) {
+                                let const_k = match func.expressions[index] {
+                                    naga::Expression::Literal(naga::Literal::U32(v)) => Some(v as usize),
+                                    naga::Expression::Literal(naga::Literal::I32(v)) if v >= 0 => Some(v as usize),
+                                    naga::Expression::Constant(ch) => match global_exprs[constants[ch].init] {
+                                        naga::Expression::Literal(naga::Literal::U32(v)) => Some(v as usize),
+                                        naga::Expression::Literal(naga::Literal::I32(v)) if v >= 0 => Some(v as usize),
+                                        _ => None,
+                                    },
+                                    _ => None,
+                                };
+                                if let Some(k) = const_k {
+                                    const_repls.push((eh, elems[k.min(elems.len() - 1)]));
+                                } else {
+                                    dyn_accesses.push((eh, elems.clone(), index));
+                                }
+                            }
+                        }
                     }
-                    _ => continue,
-                };
-                if let naga::Expression::GlobalVariable(gvh) = func.expressions[be] {
-                    if let Some((_, elems)) = split_map.iter().find(|(g, _)| *g == gvh) {
-                        let target_gv = elems[elem_idx.min(elems.len() - 1)];
-                        replacements.push((eh, target_gv));
-                    }
+                    _ => {}
                 }
             }
-            if replacements.is_empty() {
+            // Lower dynamic descriptor-array Loads and ImageSamples/ImageLoads via a chained
+            // Select over all N flattened bindings so dynamic indexing (arr[n][m], ssbo[idx],
+            // sampler[idx]) evaluates the true runtime element instead of clamping to index 0.
+            if !dyn_accesses.is_empty() {
+                // Find root dyn_access index for any pointer/handle chain (Access/AccessIndex/Load).
+                fn find_dyn_dep(
+                    h: naga::Handle<naga::Expression>,
+                    exprs: &naga::Arena<naga::Expression>,
+                    dyn_accesses: &[(naga::Handle<naga::Expression>, Vec<naga::Handle<naga::GlobalVariable>>, naga::Handle<naga::Expression>)],
+                ) -> Option<usize> {
+                    if let Some(pos) = dyn_accesses.iter().position(|(dh, _, _)| *dh == h) {
+                        return Some(pos);
+                    }
+                    match exprs[h] {
+                        naga::Expression::Access { base, .. }
+                        | naga::Expression::AccessIndex { base, .. } => find_dyn_dep(base, exprs, dyn_accesses),
+                        _ => None,
+                    }
+                }
+                fn clone_chain(
+                    h: naga::Handle<naga::Expression>,
+                    k: usize,
+                    exprs: &mut naga::Arena<naga::Expression>,
+                    dyn_accesses: &[(naga::Handle<naga::Expression>, Vec<naga::Handle<naga::GlobalVariable>>, naga::Handle<naga::Expression>)],
+                    emitted: &mut Vec<naga::Handle<naga::Expression>>,
+                ) -> naga::Handle<naga::Expression> {
+                    if let Some((_, elems, _)) = dyn_accesses.iter().find(|(dh, _, _)| *dh == h) {
+                        let gv = elems[k.min(elems.len() - 1)];
+                        return exprs.append(naga::Expression::GlobalVariable(gv), naga::Span::UNDEFINED);
+                    }
+                    let cloned = match exprs[h].clone() {
+                        naga::Expression::Access { base, index } => {
+                            let nb = clone_chain(base, k, exprs, dyn_accesses, emitted);
+                            naga::Expression::Access { base: nb, index }
+                        }
+                        naga::Expression::AccessIndex { base, index } => {
+                            let nb = clone_chain(base, k, exprs, dyn_accesses, emitted);
+                            naga::Expression::AccessIndex { base: nb, index }
+                        }
+                        naga::Expression::Load { pointer } => {
+                            let np = clone_chain(pointer, k, exprs, dyn_accesses, emitted);
+                            naga::Expression::Load { pointer: np }
+                        }
+                        naga::Expression::ImageSample { image, sampler, gather, coordinate, array_index, offset, level, depth_ref } => {
+                            let ni = clone_chain(image, k, exprs, dyn_accesses, emitted);
+                            let ns = clone_chain(sampler, k, exprs, dyn_accesses, emitted);
+                            naga::Expression::ImageSample { image: ni, sampler: ns, gather, coordinate, array_index, offset, level, depth_ref }
+                        }
+                        naga::Expression::ImageLoad { image, coordinate, array_index, sample, level } => {
+                            let ni = clone_chain(image, k, exprs, dyn_accesses, emitted);
+                            naga::Expression::ImageLoad { image: ni, coordinate, array_index, sample, level }
+                        }
+                        _ => return h,
+                    };
+                    let nh = exprs.append(cloned, naga::Span::UNDEFINED);
+                    emitted.push(nh);
+                    nh
+                }
+                let orig_expr_count = func.expressions.len();
+                let mut val_repls: Vec<(naga::Handle<naga::Expression>, naga::Handle<naga::Expression>, Vec<naga::Handle<naga::Expression>>)> = Vec::new();
+                let target_exprs: Vec<(naga::Handle<naga::Expression>, usize)> = func.expressions.iter().filter_map(|(eh, e)| {
+                    if eh.index() >= orig_expr_count { return None; }
+                    match *e {
+                        naga::Expression::Load { pointer } => {
+                            find_dyn_dep(pointer, &func.expressions, &dyn_accesses).map(|di| (eh, di))
+                        }
+                        naga::Expression::ImageSample { image, sampler, .. } => {
+                            find_dyn_dep(image, &func.expressions, &dyn_accesses)
+                                .or_else(|| find_dyn_dep(sampler, &func.expressions, &dyn_accesses))
+                                .map(|di| (eh, di))
+                        }
+                        naga::Expression::ImageLoad { image, .. } => {
+                            find_dyn_dep(image, &func.expressions, &dyn_accesses).map(|di| (eh, di))
+                        }
+                        _ => None,
+                    }
+                }).collect();
+                for (eh, di) in target_exprs {
+                    let count = dyn_accesses[di].1.len();
+                    let idx_h = dyn_accesses[di].2;
+                    if count <= 1 { continue; }
+                    let mut emitted = Vec::new();
+                    let idx_u32 = func.expressions.append(
+                        naga::Expression::As { expr: idx_h, kind: naga::ScalarKind::Uint, convert: Some(4) },
+                        naga::Span::UNDEFINED,
+                    );
+                    emitted.push(idx_u32);
+                    let mut acc = clone_chain(eh, 0, &mut func.expressions, &dyn_accesses, &mut emitted);
+                    for k in 1..count {
+                        let vk = clone_chain(eh, k, &mut func.expressions, &dyn_accesses, &mut emitted);
+                        let lit_k = func.expressions.append(
+                            naga::Expression::Literal(naga::Literal::U32(k as u32)),
+                            naga::Span::UNDEFINED,
+                        );
+                        let cond = func.expressions.append(
+                            naga::Expression::Binary { op: naga::BinaryOperator::Equal, left: idx_u32, right: lit_k },
+                            naga::Span::UNDEFINED,
+                        );
+                        let sel = func.expressions.append(
+                            naga::Expression::Select { condition: cond, accept: vk, reject: acc },
+                            naga::Span::UNDEFINED,
+                        );
+                        emitted.push(cond);
+                        emitted.push(sel);
+                        acc = sel;
+                    }
+                    val_repls.push((eh, acc, emitted));
+                }
+                if !val_repls.is_empty() {
+                    let subst_map: Vec<(naga::Handle<naga::Expression>, naga::Handle<naga::Expression>)> =
+                        val_repls.iter().map(|&(old_h, new_h, _)| (old_h, new_h)).collect();
+                    let sub_h = |h: &mut naga::Handle<naga::Expression>| {
+                        if let Some(&(_, nh)) = subst_map.iter().find(|&&(oh, _)| oh == *h) {
+                            *h = nh;
+                        }
+                    };
+                    // Substitute uses of replaced Load/ImageSample handles in expressions & statements.
+                    let all_new_set: Vec<naga::Handle<naga::Expression>> = val_repls.iter().flat_map(|v| v.2.iter().copied()).collect();
+                    for (eh, e) in func.expressions.iter_mut() {
+                        if all_new_set.contains(&eh) || subst_map.iter().any(|&(oh, _)| oh == eh) { continue; }
+                        match e {
+                            naga::Expression::Compose { components, .. } => { for c in components.iter_mut() { sub_h(c); } }
+                            naga::Expression::Access { base, index } => { sub_h(base); sub_h(index); }
+                            naga::Expression::AccessIndex { base, .. } => { sub_h(base); }
+                            naga::Expression::Splat { value, .. } => { sub_h(value); }
+                            naga::Expression::Swizzle { vector, .. } => { sub_h(vector); }
+                            naga::Expression::Load { pointer } => { sub_h(pointer); }
+                            naga::Expression::Unary { expr, .. } => { sub_h(expr); }
+                            naga::Expression::Binary { left, right, .. } => { sub_h(left); sub_h(right); }
+                            naga::Expression::Select { condition, accept, reject } => { sub_h(condition); sub_h(accept); sub_h(reject); }
+                            naga::Expression::Relational { argument, .. } => { sub_h(argument); }
+                            naga::Expression::Math { arg, arg1, arg2, arg3, .. } => {
+                                sub_h(arg);
+                                if let Some(a) = arg1 { sub_h(a); }
+                                if let Some(a) = arg2 { sub_h(a); }
+                                if let Some(a) = arg3 { sub_h(a); }
+                            }
+                            naga::Expression::As { expr, .. } => { sub_h(expr); }
+                            naga::Expression::ImageSample { image, sampler, coordinate, array_index, offset, level, depth_ref, .. } => {
+                                sub_h(image); sub_h(sampler); sub_h(coordinate);
+                                if let Some(a) = array_index { sub_h(a); }
+                                if let Some(o) = offset { sub_h(o); }
+                                if let Some(d) = depth_ref { sub_h(d); }
+                                match level {
+                                    naga::SampleLevel::Exact(x) | naga::SampleLevel::Bias(x) => sub_h(x),
+                                    naga::SampleLevel::Gradient { x, y } => { sub_h(x); sub_h(y); }
+                                    _ => {}
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    fn patch_block_emits_and_uses(
+                        block: &mut naga::Block,
+                        val_repls: &[(naga::Handle<naga::Expression>, naga::Handle<naga::Expression>, Vec<naga::Handle<naga::Expression>>)],
+                    ) {
+                        let sub = |h: &mut naga::Handle<naga::Expression>| {
+                            if let Some(&(_, nh, _)) = val_repls.iter().find(|&&(oh, _, _)| oh == *h) {
+                                *h = nh;
+                            }
+                        };
+                        let old = std::mem::take(block);
+                        for (mut stmt, span) in old.span_into_iter() {
+                            match &mut stmt {
+                                naga::Statement::Emit(range) => {
+                                    let mut cur_s: Option<naga::Handle<naga::Expression>> = None;
+                                    let mut cur_e: Option<naga::Handle<naga::Expression>> = None;
+                                    for h in range.clone() {
+                                        if let Some((_, _, emitted)) = val_repls.iter().find(|&&(oh, _, _)| oh == h) {
+                                            if let (Some(s), Some(e)) = (cur_s.take(), cur_e.take()) {
+                                                block.push(naga::Statement::Emit(naga::Range::new_from_bounds(s, e)), span);
+                                            }
+                                            for &nh in emitted {
+                                                block.push(naga::Statement::Emit(naga::Range::new_from_bounds(nh, nh)), span);
+                                            }
+                                        } else {
+                                            if cur_s.is_none() { cur_s = Some(h); }
+                                            cur_e = Some(h);
+                                        }
+                                    }
+                                    if let (Some(s), Some(e)) = (cur_s, cur_e) {
+                                        block.push(naga::Statement::Emit(naga::Range::new_from_bounds(s, e)), span);
+                                    }
+                                    continue;
+                                }
+                                naga::Statement::Block(b) => patch_block_emits_and_uses(b, val_repls),
+                                naga::Statement::If { condition, accept, reject } => {
+                                    sub(condition);
+                                    patch_block_emits_and_uses(accept, val_repls);
+                                    patch_block_emits_and_uses(reject, val_repls);
+                                }
+                                naga::Statement::Switch { selector, cases } => {
+                                    sub(selector);
+                                    for c in cases.iter_mut() { patch_block_emits_and_uses(&mut c.body, val_repls); }
+                                }
+                                naga::Statement::Loop { body, continuing, break_if } => {
+                                    patch_block_emits_and_uses(body, val_repls);
+                                    patch_block_emits_and_uses(continuing, val_repls);
+                                    if let Some(b) = break_if { sub(b); }
+                                }
+                                naga::Statement::Store { pointer, value } => { sub(pointer); sub(value); }
+                                naga::Statement::Return { value: Some(v) } => { sub(v); }
+                                naga::Statement::Call { arguments, .. } => { for a in arguments.iter_mut() { sub(a); } }
+                                _ => {}
+                            }
+                            block.push(stmt, span);
+                        }
+                    }
+                    patch_block_emits_and_uses(&mut func.body, &val_repls);
+                }
+                // Lower dynamic Statement::Store to flattened SSBO arrays (e.g. `data[idx].val = x`)
+                // into a conditional branch chain over 0..count.
+                {
+                    fn lower_dyn_stores(
+                        block: &mut naga::Block,
+                        exprs: &mut naga::Arena<naga::Expression>,
+                        dyn_accesses: &[(naga::Handle<naga::Expression>, Vec<naga::Handle<naga::GlobalVariable>>, naga::Handle<naga::Expression>)],
+                    ) -> bool {
+                        let mut changed = false;
+                        let old = std::mem::take(block);
+                        for (stmt, span) in old.span_into_iter() {
+                            match stmt {
+                                naga::Statement::Store { pointer, value } => {
+                                    if let Some(di) = find_dyn_dep(pointer, exprs, dyn_accesses) {
+                                        let count = dyn_accesses[di].1.len();
+                                        let idx_h = dyn_accesses[di].2;
+                                        if count > 1 {
+                                            let idx_u32 = exprs.append(
+                                                naga::Expression::As { expr: idx_h, kind: naga::ScalarKind::Uint, convert: Some(4) },
+                                                span,
+                                            );
+                                            block.push(naga::Statement::Emit(naga::Range::new_from_bounds(idx_u32, idx_u32)), span);
+                                            for k in 0..count {
+                                                let mut em = Vec::new();
+                                                let pk = clone_chain(pointer, k, exprs, dyn_accesses, &mut em);
+                                                let lit_k = exprs.append(naga::Expression::Literal(naga::Literal::U32(k as u32)), span);
+                                                let cond = exprs.append(
+                                                    naga::Expression::Binary { op: naga::BinaryOperator::Equal, left: idx_u32, right: lit_k },
+                                                    span,
+                                                );
+                                                block.push(naga::Statement::Emit(naga::Range::new_from_bounds(cond, cond)), span);
+                                                let mut acc = naga::Block::new();
+                                                for nh in em {
+                                                    acc.push(naga::Statement::Emit(naga::Range::new_from_bounds(nh, nh)), span);
+                                                }
+                                                acc.push(naga::Statement::Store { pointer: pk, value }, span);
+                                                block.push(naga::Statement::If { condition: cond, accept: acc, reject: naga::Block::new() }, span);
+                                            }
+                                            changed = true;
+                                            continue;
+                                        }
+                                    }
+                                    block.push(naga::Statement::Store { pointer, value }, span);
+                                }
+                                naga::Statement::Block(mut b) => {
+                                    changed |= lower_dyn_stores(&mut b, exprs, dyn_accesses);
+                                    block.push(naga::Statement::Block(b), span);
+                                }
+                                naga::Statement::If { condition, mut accept, mut reject } => {
+                                    changed |= lower_dyn_stores(&mut accept, exprs, dyn_accesses);
+                                    changed |= lower_dyn_stores(&mut reject, exprs, dyn_accesses);
+                                    block.push(naga::Statement::If { condition, accept, reject }, span);
+                                }
+                                naga::Statement::Switch { selector, mut cases } => {
+                                    for c in &mut cases { changed |= lower_dyn_stores(&mut c.body, exprs, dyn_accesses); }
+                                    block.push(naga::Statement::Switch { selector, cases }, span);
+                                }
+                                naga::Statement::Loop { mut body, mut continuing, break_if } => {
+                                    changed |= lower_dyn_stores(&mut body, exprs, dyn_accesses);
+                                    changed |= lower_dyn_stores(&mut continuing, exprs, dyn_accesses);
+                                    block.push(naga::Statement::Loop { body, continuing, break_if }, span);
+                                }
+                                other => block.push(other, span),
+                            }
+                        }
+                        changed
+                    }
+                    let mut body = std::mem::take(&mut func.body);
+                    let store_changed = lower_dyn_stores(&mut body, &mut func.expressions, &dyn_accesses);
+                    func.body = body;
+                    if !val_repls.is_empty() || store_changed {
+                    // Topologically sort func.expressions so substituted Select chains never
+                    // introduce ForwardDependency errors in Naga validation.
+                    fn visit_expr_deps(
+                        h: naga::Handle<naga::Expression>,
+                        exprs: &naga::Arena<naga::Expression>,
+                        vis: &mut [u8],
+                        order: &mut Vec<naga::Handle<naga::Expression>>,
+                    ) {
+                        if vis[h.index()] != 0 { return; }
+                        vis[h.index()] = 1;
+                        match &exprs[h] {
+                            naga::Expression::Compose { components, .. } => {
+                                for &c in components { visit_expr_deps(c, exprs, vis, order); }
+                            }
+                            naga::Expression::Access { base, index } => {
+                                visit_expr_deps(*base, exprs, vis, order);
+                                visit_expr_deps(*index, exprs, vis, order);
+                            }
+                            naga::Expression::AccessIndex { base, .. }
+                            | naga::Expression::Splat { value: base, .. }
+                            | naga::Expression::Swizzle { vector: base, .. }
+                            | naga::Expression::Load { pointer: base }
+                            | naga::Expression::Unary { expr: base, .. }
+                            | naga::Expression::Relational { argument: base, .. }
+                            | naga::Expression::As { expr: base, .. }
+                            | naga::Expression::Derivative { expr: base, .. }
+                            | naga::Expression::ArrayLength(base) => {
+                                visit_expr_deps(*base, exprs, vis, order);
+                            }
+                            naga::Expression::Binary { left, right, .. } => {
+                                visit_expr_deps(*left, exprs, vis, order);
+                                visit_expr_deps(*right, exprs, vis, order);
+                            }
+                            naga::Expression::Select { condition, accept, reject } => {
+                                visit_expr_deps(*condition, exprs, vis, order);
+                                visit_expr_deps(*accept, exprs, vis, order);
+                                visit_expr_deps(*reject, exprs, vis, order);
+                            }
+                            naga::Expression::Math { arg, arg1, arg2, arg3, .. } => {
+                                visit_expr_deps(*arg, exprs, vis, order);
+                                if let Some(a) = arg1 { visit_expr_deps(*a, exprs, vis, order); }
+                                if let Some(a) = arg2 { visit_expr_deps(*a, exprs, vis, order); }
+                                if let Some(a) = arg3 { visit_expr_deps(*a, exprs, vis, order); }
+                            }
+                            naga::Expression::ImageSample { image, sampler, coordinate, array_index, offset, level, depth_ref, .. } => {
+                                visit_expr_deps(*image, exprs, vis, order);
+                                visit_expr_deps(*sampler, exprs, vis, order);
+                                visit_expr_deps(*coordinate, exprs, vis, order);
+                                if let Some(a) = array_index { visit_expr_deps(*a, exprs, vis, order); }
+                                if let Some(o) = offset { visit_expr_deps(*o, exprs, vis, order); }
+                                if let Some(d) = depth_ref { visit_expr_deps(*d, exprs, vis, order); }
+                                match level {
+                                    naga::SampleLevel::Exact(x) | naga::SampleLevel::Bias(x) => visit_expr_deps(*x, exprs, vis, order),
+                                    naga::SampleLevel::Gradient { x, y } => {
+                                        visit_expr_deps(*x, exprs, vis, order);
+                                        visit_expr_deps(*y, exprs, vis, order);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            naga::Expression::ImageLoad { image, coordinate, array_index, sample, level } => {
+                                visit_expr_deps(*image, exprs, vis, order);
+                                visit_expr_deps(*coordinate, exprs, vis, order);
+                                if let Some(a) = array_index { visit_expr_deps(*a, exprs, vis, order); }
+                                if let Some(s) = sample { visit_expr_deps(*s, exprs, vis, order); }
+                                if let Some(l) = level { visit_expr_deps(*l, exprs, vis, order); }
+                            }
+                            naga::Expression::ImageQuery { image, query } => {
+                                visit_expr_deps(*image, exprs, vis, order);
+                                if let naga::ImageQuery::Size { level: Some(l) } = query {
+                                    visit_expr_deps(*l, exprs, vis, order);
+                                }
+                            }
+                            _ => {}
+                        }
+                        vis[h.index()] = 2;
+                        order.push(h);
+                    }
+                    let n_expr = func.expressions.len();
+                    let mut vis = vec![0u8; n_expr];
+                    let mut order = Vec::with_capacity(n_expr);
+                    for (eh, _) in func.expressions.iter() {
+                        visit_expr_deps(eh, &func.expressions, &mut vis, &mut order);
+                    }
+                    let mut new_exprs = naga::Arena::new();
+                    let mut old_to_new: Vec<Option<naga::Handle<naga::Expression>>> = vec![None; n_expr];
+                    let remap_h = |h: &mut naga::Handle<naga::Expression>, m: &[Option<naga::Handle<naga::Expression>>]| {
+                        if let Some(nh) = m[h.index()] { *h = nh; }
+                    };
+                    for &oh in &order {
+                        let span = func.expressions.get_span(oh);
+                        let mut e = func.expressions[oh].clone();
+                        match &mut e {
+                            naga::Expression::Compose { components, .. } => { for c in components.iter_mut() { remap_h(c, &old_to_new); } }
+                            naga::Expression::Access { base, index } => { remap_h(base, &old_to_new); remap_h(index, &old_to_new); }
+                            naga::Expression::AccessIndex { base, .. }
+                            | naga::Expression::Splat { value: base, .. }
+                            | naga::Expression::Swizzle { vector: base, .. }
+                            | naga::Expression::Load { pointer: base }
+                            | naga::Expression::Unary { expr: base, .. }
+                            | naga::Expression::Relational { argument: base, .. }
+                            | naga::Expression::As { expr: base, .. }
+                            | naga::Expression::Derivative { expr: base, .. }
+                            | naga::Expression::ArrayLength(base) => { remap_h(base, &old_to_new); }
+                            naga::Expression::Binary { left, right, .. } => { remap_h(left, &old_to_new); remap_h(right, &old_to_new); }
+                            naga::Expression::Select { condition, accept, reject } => {
+                                remap_h(condition, &old_to_new); remap_h(accept, &old_to_new); remap_h(reject, &old_to_new);
+                            }
+                            naga::Expression::Math { arg, arg1, arg2, arg3, .. } => {
+                                remap_h(arg, &old_to_new);
+                                if let Some(a) = arg1 { remap_h(a, &old_to_new); }
+                                if let Some(a) = arg2 { remap_h(a, &old_to_new); }
+                                if let Some(a) = arg3 { remap_h(a, &old_to_new); }
+                            }
+                            naga::Expression::ImageSample { image, sampler, coordinate, array_index, offset, level, depth_ref, .. } => {
+                                remap_h(image, &old_to_new); remap_h(sampler, &old_to_new); remap_h(coordinate, &old_to_new);
+                                if let Some(a) = array_index { remap_h(a, &old_to_new); }
+                                if let Some(o) = offset { remap_h(o, &old_to_new); }
+                                if let Some(d) = depth_ref { remap_h(d, &old_to_new); }
+                                match level {
+                                    naga::SampleLevel::Exact(x) | naga::SampleLevel::Bias(x) => remap_h(x, &old_to_new),
+                                    naga::SampleLevel::Gradient { x, y } => { remap_h(x, &old_to_new); remap_h(y, &old_to_new); }
+                                    _ => {}
+                                }
+                            }
+                            naga::Expression::ImageLoad { image, coordinate, array_index, sample, level } => {
+                                remap_h(image, &old_to_new); remap_h(coordinate, &old_to_new);
+                                if let Some(a) = array_index { remap_h(a, &old_to_new); }
+                                if let Some(s) = sample { remap_h(s, &old_to_new); }
+                                if let Some(l) = level { remap_h(l, &old_to_new); }
+                            }
+                            naga::Expression::ImageQuery { image, query } => {
+                                remap_h(image, &old_to_new);
+                                if let naga::ImageQuery::Size { level: Some(l) } = query { remap_h(l, &old_to_new); }
+                            }
+                            _ => {}
+                        }
+                        let nh = new_exprs.append(e, span);
+                        old_to_new[oh.index()] = Some(nh);
+                    }
+                    func.expressions = new_exprs;
+                    let mut new_named = naga::FastIndexMap::default();
+                    for (oh, name) in std::mem::take(&mut func.named_expressions) {
+                        if let Some(nh) = old_to_new[oh.index()] { new_named.insert(nh, name); }
+                    }
+                    func.named_expressions = new_named;
+                    fn remap_body_topo(block: &mut naga::Block, m: &[Option<naga::Handle<naga::Expression>>]) {
+                        let r = |h: &mut naga::Handle<naga::Expression>| {
+                            if let Some(nh) = m[h.index()] { *h = nh; }
+                        };
+                        let old = std::mem::take(block);
+                        for (mut stmt, span) in old.span_into_iter() {
+                            match &mut stmt {
+                                naga::Statement::Emit(range) => {
+                                    for h in range.clone() {
+                                        if let Some(nh) = m[h.index()] {
+                                            block.push(naga::Statement::Emit(naga::Range::new_from_bounds(nh, nh)), span);
+                                        }
+                                    }
+                                    continue;
+                                }
+                                naga::Statement::Block(b) => remap_body_topo(b, m),
+                                naga::Statement::If { condition, accept, reject } => {
+                                    r(condition); remap_body_topo(accept, m); remap_body_topo(reject, m);
+                                }
+                                naga::Statement::Switch { selector, cases } => {
+                                    r(selector);
+                                    for c in cases.iter_mut() { remap_body_topo(&mut c.body, m); }
+                                }
+                                naga::Statement::Loop { body, continuing, break_if } => {
+                                    remap_body_topo(body, m); remap_body_topo(continuing, m);
+                                    if let Some(b) = break_if { r(b); }
+                                }
+                                naga::Statement::Store { pointer, value } => { r(pointer); r(value); }
+                                naga::Statement::ImageStore { image, coordinate, array_index, value } => {
+                                    r(image); r(coordinate);
+                                    if let Some(a) = array_index { r(a); }
+                                    r(value);
+                                }
+                                naga::Statement::Atomic { pointer, value, fun, result } => {
+                                    r(pointer); r(value);
+                                    if let naga::AtomicFunction::Exchange { compare: Some(c) } = fun { r(c); }
+                                    if let Some(res) = result { r(res); }
+                                }
+                                naga::Statement::Return { value: Some(v) } => { r(v); }
+                                naga::Statement::Call { arguments, result, .. } => {
+                                    for a in arguments.iter_mut() { r(a); }
+                                    if let Some(res) = result { r(res); }
+                                }
+                                _ => {}
+                            }
+                            block.push(stmt, span);
+                        }
+                    }
+                    remap_body_topo(&mut func.body, &old_to_new);
+                    // Update const_repls & dyn_accesses handles through old_to_new
+                    for pair in const_repls.iter_mut() {
+                        if let Some(nh) = old_to_new[pair.0.index()] { pair.0 = nh; }
+                    }
+                    for item in dyn_accesses.iter_mut() {
+                        if let Some(nh) = old_to_new[item.0.index()] { item.0 = nh; }
+                    }
+                    }
+                }
+                // Replace any remaining dynamic access handle with elems[0] so no dead Access on
+                // the removed array global survives validation.
+                for (dh, elems, _) in dyn_accesses {
+                    const_repls.push((dh, elems[0]));
+                }
+            }
+            if const_repls.is_empty() {
                 return;
             }
-            let replaced_handles: Vec<naga::Handle<naga::Expression>> = replacements.iter().map(|&(eh, _)| eh).collect();
-            for (eh, target_gv) in replacements {
+            let replaced_handles: Vec<naga::Handle<naga::Expression>> = const_repls.iter().map(|&(eh, _)| eh).collect();
+            for (eh, target_gv) in const_repls {
                 func.expressions[eh] = naga::Expression::GlobalVariable(target_gv);
             }
             strip_emits_from_block(&mut func.body, &replaced_handles);
@@ -1904,6 +3261,218 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
         naga::Type { name: None, inner: TypeInner::Scalar(naga::Scalar::U32) },
         naga::Span::UNDEFINED,
     );
+    // Eliminate pointer-typed LocalVariables (synthesized by Naga SPV-in for loop OpPhi of
+    // storage/uniform buffer pointers, e.g. when iterating over a std430 SSBO array).
+    {
+        fn strip_ptr_lv_stores(block: &mut naga::Block, ptr_lvs: &[Handle<naga::LocalVariable>], exprs: &naga::Arena<naga::Expression>) {
+            let old = std::mem::take(block);
+            for (stmt, span) in old.span_into_iter() {
+                match stmt {
+                    naga::Statement::Store { pointer, .. } => {
+                        if let naga::Expression::LocalVariable(lv) = exprs[pointer] {
+                            if ptr_lvs.contains(&lv) {
+                                continue;
+                            }
+                        }
+                        block.push(stmt, span);
+                    }
+                    naga::Statement::Block(mut b) => {
+                        strip_ptr_lv_stores(&mut b, ptr_lvs, exprs);
+                        block.push(naga::Statement::Block(b), span);
+                    }
+                    naga::Statement::If { condition, mut accept, mut reject } => {
+                        strip_ptr_lv_stores(&mut accept, ptr_lvs, exprs);
+                        strip_ptr_lv_stores(&mut reject, ptr_lvs, exprs);
+                        block.push(naga::Statement::If { condition, accept, reject }, span);
+                    }
+                    naga::Statement::Loop { mut body, mut continuing, break_if } => {
+                        strip_ptr_lv_stores(&mut body, ptr_lvs, exprs);
+                        strip_ptr_lv_stores(&mut continuing, ptr_lvs, exprs);
+                        block.push(naga::Statement::Loop { body, continuing, break_if }, span);
+                    }
+                    naga::Statement::Switch { selector, mut cases } => {
+                        for c in cases.iter_mut() {
+                            strip_ptr_lv_stores(&mut c.body, ptr_lvs, exprs);
+                        }
+                        block.push(naga::Statement::Switch { selector, cases }, span);
+                    }
+                    other => block.push(other, span),
+                }
+            }
+        }
+        fn collect_ptr_lv_vals(block: &naga::Block, ptr_lvs: &[Handle<naga::LocalVariable>], exprs: &naga::Arena<naga::Expression>, out: &mut HashMap<Handle<naga::LocalVariable>, Handle<naga::Expression>>) {
+            for stmt in block.iter() {
+                match stmt {
+                    naga::Statement::Store { pointer, value } => {
+                        if let naga::Expression::LocalVariable(lv) = exprs[*pointer] {
+                            if ptr_lvs.contains(&lv) {
+                                // Prefer a non-Load (e.g. GlobalVariable) source over self-Load
+                                if !matches!(exprs[*value], naga::Expression::Load { .. }) || !out.contains_key(&lv) {
+                                    out.insert(lv, *value);
+                                }
+                            }
+                        }
+                    }
+                    naga::Statement::Block(b) => collect_ptr_lv_vals(b, ptr_lvs, exprs, out),
+                    naga::Statement::If { accept, reject, .. } => {
+                        collect_ptr_lv_vals(accept, ptr_lvs, exprs, out);
+                        collect_ptr_lv_vals(reject, ptr_lvs, exprs, out);
+                    }
+                    naga::Statement::Loop { body, continuing, .. } => {
+                        collect_ptr_lv_vals(body, ptr_lvs, exprs, out);
+                        collect_ptr_lv_vals(continuing, ptr_lvs, exprs, out);
+                    }
+                    naga::Statement::Switch { cases, .. } => {
+                        for c in cases.iter() {
+                            collect_ptr_lv_vals(&c.body, ptr_lvs, exprs, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let fix_ptr_lvs = |func: &mut naga::Function, types: &naga::UniqueArena<naga::Type>, u32_h: Handle<naga::Type>| {
+            let mut ptr_lvs: Vec<Handle<naga::LocalVariable>> = Vec::new();
+            for (lvh, lv) in func.local_variables.iter() {
+                if matches!(types[lv.ty].inner, TypeInner::Pointer { .. }) {
+                    ptr_lvs.push(lvh);
+                }
+            }
+            if ptr_lvs.is_empty() {
+                return;
+            }
+            let mut lv_vals: HashMap<Handle<naga::LocalVariable>, Handle<naga::Expression>> = HashMap::new();
+            collect_ptr_lv_vals(&func.body, &ptr_lvs, &func.expressions, &mut lv_vals);
+            let mut load_repl: Vec<(Handle<naga::Expression>, naga::Expression)> = Vec::new();
+            for (eh, expr) in func.expressions.iter() {
+                if let naga::Expression::Load { pointer } = *expr {
+                    if let naga::Expression::LocalVariable(lv) = func.expressions[pointer] {
+                        if let Some(&src_h) = lv_vals.get(&lv) {
+                            load_repl.push((eh, func.expressions[src_h].clone()));
+                        }
+                    }
+                }
+            }
+            let mut replaced_e: Vec<Handle<naga::Expression>> = Vec::new();
+            for (eh, new_e) in load_repl {
+                if matches!(new_e, naga::Expression::GlobalVariable(_) | naga::Expression::FunctionArgument(_) | naga::Expression::LocalVariable(_)) {
+                    replaced_e.push(eh);
+                }
+                func.expressions[eh] = new_e;
+            }
+            strip_ptr_lv_stores(&mut func.body, &ptr_lvs, &func.expressions);
+            if !replaced_e.is_empty() {
+                fn strip_emits_lv(block: &mut naga::Block, repl: &[Handle<naga::Expression>]) {
+                    let old = std::mem::take(block);
+                    for (stmt, span) in old.span_into_iter() {
+                        match stmt {
+                            naga::Statement::Emit(range) => {
+                                let mut s: Option<Handle<naga::Expression>> = None;
+                                let mut e: Option<Handle<naga::Expression>> = None;
+                                for h in range {
+                                    if repl.contains(&h) {
+                                        if let (Some(a), Some(b)) = (s.take(), e.take()) {
+                                            block.push(naga::Statement::Emit(naga::Range::new_from_bounds(a, b)), span);
+                                        }
+                                    } else {
+                                        if s.is_none() { s = Some(h); }
+                                        e = Some(h);
+                                    }
+                                }
+                                if let (Some(a), Some(b)) = (s, e) {
+                                    block.push(naga::Statement::Emit(naga::Range::new_from_bounds(a, b)), span);
+                                }
+                            }
+                            naga::Statement::Block(mut b) => { strip_emits_lv(&mut b, repl); block.push(naga::Statement::Block(b), span); }
+                            naga::Statement::If { condition, mut accept, mut reject } => {
+                                strip_emits_lv(&mut accept, repl); strip_emits_lv(&mut reject, repl);
+                                block.push(naga::Statement::If { condition, accept, reject }, span);
+                            }
+                            naga::Statement::Loop { mut body, mut continuing, break_if } => {
+                                strip_emits_lv(&mut body, repl); strip_emits_lv(&mut continuing, repl);
+                                block.push(naga::Statement::Loop { body, continuing, break_if }, span);
+                            }
+                            naga::Statement::Switch { selector, mut cases } => {
+                                for c in cases.iter_mut() { strip_emits_lv(&mut c.body, repl); }
+                                block.push(naga::Statement::Switch { selector, cases }, span);
+                            }
+                            other => block.push(other, span),
+                        }
+                    }
+                }
+                strip_emits_lv(&mut func.body, &replaced_e);
+            }
+            for lvh in ptr_lvs {
+                func.local_variables[lvh].ty = u32_h;
+                func.local_variables[lvh].init = None;
+            }
+        };
+        for (_, func) in module.functions.iter_mut() {
+            fix_ptr_lvs(func, &module.types, u32_ty_sm);
+        }
+        for ep in module.entry_points.iter_mut() {
+            fix_ptr_lvs(&mut ep.function, &module.types, u32_ty_sm);
+        }
+    }
+    // Lower BuiltIn::SampleMask entry-point INPUT arguments (gl_SampleMaskIn[0]: array<i32/u32, 1>)
+    // to scalar `u32` (required by WGSL `@builtin(sample_mask)`), wrapping the scalar back into
+    // `array<i32/u32, 1>` at any `Store` into the SPV-in backing private global.
+    for ep in module.entry_points.iter_mut() {
+        let mut sm_in_args: Vec<(u32, Handle<naga::Type>, bool, bool)> = Vec::new();
+        for (ai, arg) in ep.function.arguments.iter_mut().enumerate() {
+            if matches!(arg.binding, Some(naga::Binding::BuiltIn(naga::BuiltIn::SampleMask))) {
+                let orig_ty = arg.ty;
+                match module.types[orig_ty].inner {
+                    TypeInner::Array { base, .. } => {
+                        let is_sint = matches!(module.types[base].inner, TypeInner::Scalar(s) if s.kind == naga::ScalarKind::Sint);
+                        arg.ty = u32_ty_sm;
+                        sm_in_args.push((ai as u32, orig_ty, true, is_sint));
+                    }
+                    TypeInner::Scalar(s) if s.kind == naga::ScalarKind::Sint => {
+                        arg.ty = u32_ty_sm;
+                        sm_in_args.push((ai as u32, orig_ty, false, true));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !sm_in_args.is_empty() {
+            let mut new_body = naga::Block::new();
+            for (stmt, span) in std::mem::take(&mut ep.function.body).span_into_iter() {
+                if let naga::Statement::Store { pointer, value } = stmt {
+                    if let naga::Expression::FunctionArgument(ai) = ep.function.expressions[value] {
+                        if let Some(&(_, orig_ty, is_arr, is_sint)) = sm_in_args.iter().find(|&&(a, _, _, _)| a == ai) {
+                            let cast_h = if is_sint {
+                                ep.function.expressions.append(
+                                    naga::Expression::As { expr: value, kind: naga::ScalarKind::Sint, convert: None },
+                                    span,
+                                )
+                            } else {
+                                value
+                            };
+                            let (emit_start, store_val) = if is_arr {
+                                let comp_h = ep.function.expressions.append(
+                                    naga::Expression::Compose { ty: orig_ty, components: vec![cast_h] },
+                                    span,
+                                );
+                                (if is_sint { cast_h } else { comp_h }, comp_h)
+                            } else {
+                                (cast_h, cast_h)
+                            };
+                            new_body.push(
+                                naga::Statement::Emit(naga::Range::new_from_bounds(emit_start, store_val)),
+                                span,
+                            );
+                            new_body.push(naga::Statement::Store { pointer, value: store_val }, span);
+                            continue;
+                        }
+                    }
+                }
+                new_body.push(stmt, span);
+            }
+            ep.function.body = new_body;
+        }
+    }
     for (_, gv) in module.global_variables.iter_mut() {
         if let Some(init_h) = gv.init {
             if matches!(module.global_expressions[init_h], naga::Expression::Literal(naga::Literal::U32(_)))
@@ -2021,48 +3590,270 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
             }
         }
     }
-    // Lower BuiltIn::ClipDistance (array<f32, N>) on VS output structs to @location(12) f32
-    // (extracting clip[0]) so WGSL emits valid inter-stage output and webgpu_vk.mjs can discard.
+    // WebGPU/WGSL forbids write-only / non-readable storage buffers (`NonReadable` on StorageBuffer).
+    // Ensure every Storage global has `StorageAccess::LOAD`.
+    for (_, gv) in module.global_variables.iter_mut() {
+        if let AddressSpace::Storage { ref mut access } = gv.space {
+            if !access.contains(naga::StorageAccess::LOAD) {
+                *access |= naga::StorageAccess::LOAD;
+            }
+        }
+    }
+    // Record (struct_name, field_name, scalar_wgsl) for std140 scalar arrays (stride == 16 on 4-byte scalar)
+    // so we can wrap them in `struct _vmia_s16_<T> { @size(16) v: <T>, }` in WGSL output.
+    let mut s16_fields: Vec<(String, String, &'static str)> = Vec::new();
+    for (_, ty) in module.types.iter() {
+        if let TypeInner::Struct { ref members, .. } = ty.inner {
+            let sname = ty.name.clone().unwrap_or_default();
+            for (mi, m) in members.iter().enumerate() {
+                if let TypeInner::Array { base, stride: 16, .. } = module.types[m.ty].inner {
+                    if let TypeInner::Scalar(s) = module.types[base].inner {
+                        if s.width == 4 {
+                            let sc = match s.kind {
+                                naga::ScalarKind::Uint => Some("u32"),
+                                naga::ScalarKind::Sint => Some("i32"),
+                                naga::ScalarKind::Float => Some("f32"),
+                                _ => None,
+                            };
+                            if let Some(sc_str) = sc {
+                                let fname = match &m.name {
+                                    Some(n) if !n.is_empty() => n.clone(),
+                                    _ => if mi == 0 { "member".to_string() } else { format!("member_{}", mi) },
+                                };
+                                s16_fields.push((sname.clone(), fname, sc_str));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Lower BuiltIn::ClipDistance / BuiltIn::CullDistance (array<f32, N>) on VS output structs
+    // to @location(12/13) (ClipDistance) or @location(10/11) (CullDistance) so WGSL emits valid
+    // inter-stage outputs and webgpu_vk.mjs can perform fragment discard.
     let mut has_clip_distance = false;
+    let mut has_cull_distance = false;
     let f32_ty = module.types.insert(
         naga::Type { name: None, inner: TypeInner::Scalar(naga::Scalar::F32) },
         naga::Span::UNDEFINED,
     );
-    let mut clip_struct_patches: Vec<(Handle<naga::Type>, usize)> = Vec::new();
+    let mut clip_struct_patches: Vec<(Handle<naga::Type>, usize, bool)> = Vec::new();
     for (th, ty) in module.types.iter() {
         if let TypeInner::Struct { ref members, .. } = ty.inner {
             for (mi, m) in members.iter().enumerate() {
                 if matches!(m.binding, Some(naga::Binding::BuiltIn(naga::BuiltIn::ClipDistance))) {
-                    clip_struct_patches.push((th, mi));
+                    clip_struct_patches.push((th, mi, false));
+                } else if matches!(m.binding, Some(naga::Binding::BuiltIn(naga::BuiltIn::CullDistance))) {
+                    clip_struct_patches.push((th, mi, true));
                 }
             }
         }
     }
     if !clip_struct_patches.is_empty() {
-        has_clip_distance = true;
-        for &(th, mi) in &clip_struct_patches {
+        for &(th, mi, is_cull) in &clip_struct_patches {
+            if is_cull { has_cull_distance = true; } else { has_clip_distance = true; }
             if let TypeInner::Struct { ref members, span } = module.types[th].inner {
                 let mut new_members = members.clone();
-                let is_arr = matches!(module.types[new_members[mi].ty].inner, TypeInner::Array { .. });
-                new_members[mi].ty = f32_ty;
+                let total_len: u32 = match module.types[new_members[mi].ty].inner {
+                    TypeInner::Array { size: naga::ArraySize::Constant(n), .. } => n.get().min(8),
+                    TypeInner::Array { .. } => 1,
+                    _ => 0,
+                };
+                let arr_len = total_len.min(4);
+                let extra_len = total_len.saturating_sub(4);
+                let find_ty_before = |m: &naga::Module, before: Handle<naga::Type>, inner: TypeInner| -> Option<Handle<naga::Type>> {
+                    m.types.iter().find(|(h, t)| *h < before && t.inner == inner).map(|(h, _)| h)
+                };
+                let vec4_f32_before = find_ty_before(
+                    &module,
+                    th,
+                    TypeInner::Vector { size: naga::VectorSize::Quad, scalar: naga::Scalar::F32 },
+                );
+                let make_clip_ty = |m: &mut naga::Module, len: u32| -> (Handle<naga::Type>, u32) {
+                    let want = match len {
+                        2 => Some((TypeInner::Vector { size: naga::VectorSize::Bi, scalar: naga::Scalar::F32 }, 2u32)),
+                        3 => Some((TypeInner::Vector { size: naga::VectorSize::Tri, scalar: naga::Scalar::F32 }, 3u32)),
+                        4 => Some((TypeInner::Vector { size: naga::VectorSize::Quad, scalar: naga::Scalar::F32 }, 4u32)),
+                        _ => None,
+                    };
+                    if let Some((inner, n)) = want {
+                        if let Some(h) = m.types.iter().find(|(h, t)| *h < th && t.inner == inner).map(|(h, _)| h) {
+                            return (h, n);
+                        }
+                        // Avoid Type Arena ForwardDependency: reuse existing vec4<f32> (< th) and pad unused lanes with 1.0.
+                        if let Some(v4) = vec4_f32_before {
+                            return (v4, 4);
+                        }
+                        return (m.types.insert(naga::Type { name: None, inner }, naga::Span::UNDEFINED), n);
+                    }
+                    (f32_ty, 1)
+                };
+                let (clip_ty, clip_lanes) = make_clip_ty(&mut module, arr_len);
+                let (clip2_ty, clip2_lanes) = if extra_len > 0 {
+                    let (t2, l2) = make_clip_ty(&mut module, extra_len);
+                    (Some(t2), l2)
+                } else {
+                    (None, 0)
+                };
+                let loc1 = if is_cull { 10 } else { 12 };
+                let loc2 = if is_cull { 11 } else { 13 };
+                new_members[mi].ty = clip_ty;
                 new_members[mi].binding = Some(naga::Binding::Location {
-                    location: 12,
+                    location: loc1,
                     interpolation: Some(naga::Interpolation::Perspective),
                     sampling: None,
                     second_blend_source: false,
                 });
+                let new_span = if let Some(c2_ty) = clip2_ty {
+                    new_members.push(naga::StructMember {
+                        name: Some(if is_cull { "_vmia_cull2" } else { "_vmia_clip2" }.to_string()),
+                        ty: c2_ty,
+                        binding: Some(naga::Binding::Location {
+                            location: loc2,
+                            interpolation: Some(naga::Interpolation::Perspective),
+                            sampling: None,
+                            second_blend_source: false,
+                        }),
+                        offset: span,
+                    });
+                    span + 16
+                } else {
+                    span
+                };
                 let new_ty = naga::Type {
                     name: module.types[th].name.clone(),
-                    inner: TypeInner::Struct { members: new_members, span },
+                    inner: TypeInner::Struct { members: new_members, span: new_span },
                 };
                 module.types.replace(th, new_ty);
-                if is_arr {
+                // Keep any global_expressions Compose initializers for `th` valid after patching the
+                // ClipDistance member type. Using ZeroValue(th) avoids Arena ForwardDependency errors
+                // that would occur if an earlier Compose referenced a newly appended ZeroValue.
+                for (_, ge) in module.global_expressions.iter_mut() {
+                    if let naga::Expression::Compose { ty, .. } = ge {
+                        if *ty == th {
+                            *ge = naga::Expression::ZeroValue(th);
+                        }
+                    }
+                }
+                // When arr_len == 1, member `mi` changed from `array<f32, 1>` to scalar `f32`.
+                // Any function indexing `perVertex.gl_ClipDistance[0]` now has an extra
+                // `AccessIndex { base: e_mem, index: 0 }` on a scalar `f32` pointer; collapse it
+                // directly to `e_mem`.
+                if arr_len == 1 {
+                    let gv_of_th: Vec<Handle<naga::GlobalVariable>> = module
+                        .global_variables
+                        .iter()
+                        .filter_map(|(gh, gv)| if gv.ty == th { Some(gh) } else { None })
+                        .collect();
+                    fn replace_expr_in_block(block: &mut naga::Block, old_h: Handle<naga::Expression>, new_h: Handle<naga::Expression>) {
+                        for stmt in block.iter_mut() {
+                            match stmt {
+                                naga::Statement::Store { pointer, value } => {
+                                    if *pointer == old_h { *pointer = new_h; }
+                                    if *value == old_h { *value = new_h; }
+                                }
+                                naga::Statement::Block(b) => replace_expr_in_block(b, old_h, new_h),
+                                naga::Statement::If { condition, accept, reject } => {
+                                    if *condition == old_h { *condition = new_h; }
+                                    replace_expr_in_block(accept, old_h, new_h);
+                                    replace_expr_in_block(reject, old_h, new_h);
+                                }
+                                naga::Statement::Switch { selector, cases } => {
+                                    if *selector == old_h { *selector = new_h; }
+                                    for c in cases.iter_mut() { replace_expr_in_block(&mut c.body, old_h, new_h); }
+                                }
+                                naga::Statement::Loop { body, continuing, break_if } => {
+                                    replace_expr_in_block(body, old_h, new_h);
+                                    replace_expr_in_block(continuing, old_h, new_h);
+                                    if let Some(bi) = break_if { if *bi == old_h { *bi = new_h; } }
+                                }
+                                naga::Statement::Return { value: Some(v) } => {
+                                    if *v == old_h { *v = new_h; }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    let collapse_fn = |func: &mut naga::Function| {
+                        let mut mem_exprs: Vec<Handle<naga::Expression>> = Vec::new();
+                        for (eh, expr) in func.expressions.iter() {
+                            if let naga::Expression::AccessIndex { base, index } = *expr {
+                                if index == mi as u32 {
+                                    let is_th = match func.expressions[base] {
+                                        naga::Expression::GlobalVariable(gh) => gv_of_th.contains(&gh),
+                                        naga::Expression::LocalVariable(lh) => func.local_variables[lh].ty == th,
+                                        _ => false,
+                                    };
+                                    if is_th {
+                                        mem_exprs.push(eh);
+                                    }
+                                }
+                            }
+                        }
+                        if mem_exprs.is_empty() { return; }
+                        let mut remaps: Vec<(Handle<naga::Expression>, Handle<naga::Expression>)> = Vec::new();
+                        for (eh, expr) in func.expressions.iter() {
+                            match *expr {
+                                naga::Expression::AccessIndex { base, .. } | naga::Expression::Access { base, .. } => {
+                                    if mem_exprs.contains(&base) {
+                                        remaps.push((eh, base));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        for (old_h, new_h) in remaps {
+                            for (_, expr) in func.expressions.iter_mut() {
+                                match expr {
+                                    naga::Expression::Load { pointer } => {
+                                        if *pointer == old_h { *pointer = new_h; }
+                                    }
+                                    naga::Expression::Compose { components, .. } => {
+                                        for c in components.iter_mut() { if *c == old_h { *c = new_h; } }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            replace_expr_in_block(&mut func.body, old_h, new_h);
+                            func.expressions[old_h] = naga::Expression::Literal(naga::Literal::F32(0.0));
+                        }
+                    };
+                    for (_, func) in module.functions.iter_mut() {
+                        collapse_fn(func);
+                    }
+                    for ep in module.entry_points.iter_mut() {
+                        collapse_fn(&mut ep.function);
+                    }
+                }
+                if arr_len >= 1 {
                     for ep in module.entry_points.iter_mut() {
                         let mut to_fix: Vec<(Handle<naga::Expression>, Handle<naga::Expression>)> = Vec::new();
                         for (eh, expr) in ep.function.expressions.iter() {
                             if let naga::Expression::Compose { ty: cty, ref components } = *expr {
                                 if cty == th && mi < components.len() {
-                                    to_fix.push((eh, components[mi]));
+                                    // If `arr_len == 1` and `components[mi]` loads member `mi` of a
+                                    // GlobalVariable whose type is already the patched struct `th`,
+                                    // the loaded value is already scalar `f32` and needs no indexing.
+                                    let is_gv_patched = |h: Handle<naga::Expression>| -> bool {
+                                        matches!(
+                                            ep.function.expressions[h],
+                                            naga::Expression::GlobalVariable(gh) if clip_struct_patches.iter().any(|&(pth, _, _)| module.global_variables[gh].ty == pth)
+                                        )
+                                    };
+                                    let already_scalar = arr_len == 1 && match ep.function.expressions[components[mi]] {
+                                        naga::Expression::Load { pointer } => matches!(
+                                            ep.function.expressions[pointer],
+                                            naga::Expression::AccessIndex { base, .. } if is_gv_patched(base)
+                                        ),
+                                        naga::Expression::AccessIndex { base, .. } => {
+                                            is_gv_patched(base)
+                                                || matches!(ep.function.expressions[base], naga::Expression::Load { pointer } if is_gv_patched(pointer))
+                                        }
+                                        _ => false,
+                                    };
+                                    if !already_scalar {
+                                        to_fix.push((eh, components[mi]));
+                                    }
                                 }
                             }
                         }
@@ -2077,17 +3868,71 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                                 base: arr_h,
                                 index: 0,
                             };
-                            new_comps[mi] = eh;
+                            let (mut first_emit, clip_val_eh) = if arr_len == 1 {
+                                (None, eh)
+                            } else {
+                                let mut elems = vec![eh];
+                                let mut first_new: Option<Handle<naga::Expression>> = None;
+                                for k in 1..arr_len {
+                                    let ek = ep.function.expressions.append(
+                                        naga::Expression::AccessIndex { base: arr_h, index: k },
+                                        naga::Span::UNDEFINED,
+                                    );
+                                    if first_new.is_none() { first_new = Some(ek); }
+                                    elems.push(ek);
+                                }
+                                for _ in arr_len..clip_lanes {
+                                    let pad = ep.function.expressions.append(
+                                        naga::Expression::Literal(naga::Literal::F32(1.0)),
+                                        naga::Span::UNDEFINED,
+                                    );
+                                    elems.push(pad);
+                                }
+                                let vec_eh = ep.function.expressions.append(
+                                    naga::Expression::Compose { ty: clip_ty, components: elems },
+                                    naga::Span::UNDEFINED,
+                                );
+                                (first_new.or(Some(vec_eh)), vec_eh)
+                            };
+                            new_comps[mi] = clip_val_eh;
+                            if let Some(c2_ty) = clip2_ty {
+                                let mut elems2 = Vec::with_capacity(clip2_lanes as usize);
+                                for k in 0..extra_len {
+                                    let ek = ep.function.expressions.append(
+                                        naga::Expression::AccessIndex { base: arr_h, index: 4 + k },
+                                        naga::Span::UNDEFINED,
+                                    );
+                                    if first_emit.is_none() { first_emit = Some(ek); }
+                                    elems2.push(ek);
+                                }
+                                for _ in extra_len..clip2_lanes {
+                                    let pad = ep.function.expressions.append(
+                                        naga::Expression::Literal(naga::Literal::F32(1.0)),
+                                        naga::Span::UNDEFINED,
+                                    );
+                                    elems2.push(pad);
+                                }
+                                let clip2_val_eh = if clip2_lanes == 1 {
+                                    elems2[0]
+                                } else {
+                                    ep.function.expressions.append(
+                                        naga::Expression::Compose { ty: c2_ty, components: elems2 },
+                                        naga::Span::UNDEFINED,
+                                    )
+                                };
+                                new_comps.push(clip2_val_eh);
+                            }
                             let new_eh = ep.function.expressions.append(
                                 naga::Expression::Compose { ty: th, components: new_comps },
                                 naga::Span::UNDEFINED,
                             );
+                            let emit_start = first_emit.unwrap_or(new_eh);
                             let mut new_body = naga::Block::new();
                             for (stmt, span) in std::mem::take(&mut ep.function.body).span_into_iter() {
                                 if let naga::Statement::Return { value: Some(rv) } = stmt {
                                     if rv == eh {
                                         new_body.push(
-                                            naga::Statement::Emit(naga::Range::new_from_bounds(new_eh, new_eh)),
+                                            naga::Statement::Emit(naga::Range::new_from_bounds(emit_start, new_eh)),
                                             span,
                                         );
                                         new_body.push(naga::Statement::Return { value: Some(new_eh) }, span);
@@ -2172,6 +4017,7 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
     for (th, new_ty) in patched_types {
         module.types.replace(th, new_ty);
     }
+    let mut vs_loc_remaps: HashMap<u32, (u32, u32)> = HashMap::new();
     for ep in module.entry_points.iter_mut() {
         let mut seen_arg_locs: Vec<u32> = Vec::new();
         for arg in ep.function.arguments.iter() {
@@ -2182,6 +4028,7 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
             }
         }
         let mut used_arg_locs: Vec<u32> = Vec::new();
+        let mut loc_occ_idx: HashMap<u32, usize> = HashMap::new();
         for arg in ep.function.arguments.iter_mut() {
             if matches!(arg.binding, Some(naga::Binding::BuiltIn(naga::BuiltIn::PointCoord))) {
                 arg.binding = Some(naga::Binding::Location {
@@ -2192,6 +4039,7 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                 });
             }
             if let Some(naga::Binding::Location { ref mut location, .. }) = arg.binding {
+                let orig_loc = *location;
                 if used_arg_locs.contains(location) {
                     let mut next = 13u32;
                     while next > 0 && (seen_arg_locs.contains(&next) || used_arg_locs.contains(&next)) {
@@ -2201,6 +4049,14 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                     seen_arg_locs.push(next);
                 }
                 used_arg_locs.push(*location);
+                if ep.stage == naga::ShaderStage::Vertex {
+                    if let Some(comp_list) = vs_input_comps.get(&orig_loc) {
+                        let occ = loc_occ_idx.entry(orig_loc).or_insert(0);
+                        let comp = comp_list.get(*occ).copied().unwrap_or(0);
+                        *occ += 1;
+                        vs_loc_remaps.insert(*location, (orig_loc, comp));
+                    }
+                }
             }
         }
     }
@@ -2391,8 +4247,10 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
     fn lower_int_image_samples(
         func: &mut naga::Function,
         types: &naga::UniqueArena<naga::Type>,
+        constants: &naga::Arena<naga::Constant>,
         globals: &naga::Arena<naga::GlobalVariable>,
         vec3_u32_ty: Handle<naga::Type>,
+        cube_storage_bindings: &[(u32, u32)],
     ) {
         let mut targets = Vec::new();
         let mut arr_size_targets = Vec::new();
@@ -2412,15 +4270,49 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                 }
             } else if let naga::Expression::ImageQuery { image, query: naga::ImageQuery::Size { .. } } = expr {
                 if let naga::Expression::GlobalVariable(gv) = &func.expressions[*image] {
-                    if let TypeInner::Image { dim: naga::ImageDimension::D2, arrayed: true, .. } =
-                        types[globals[*gv].ty].inner
-                    {
-                        arr_size_targets.push(h);
+                    let is_cube_storage = globals[*gv]
+                        .binding
+                        .as_ref()
+                        .map_or(false, |rb| cube_storage_bindings.contains(&(rb.group, rb.binding)));
+                    if !is_cube_storage {
+                        if let TypeInner::Image { dim: naga::ImageDimension::D2, arrayed: true, .. } =
+                            types[globals[*gv].ty].inner
+                        {
+                            arr_size_targets.push(h);
+                        }
                     }
                 }
             }
         }
-        if targets.is_empty() && arr_size_targets.is_empty() {
+        let mut bit_cmp_targets = false;
+        for (_, expr) in func.expressions.iter() {
+            if let naga::Expression::Binary { left, right, .. } = expr {
+                let bm = |eh: naga::Handle<naga::Expression>| {
+                    matches!(
+                        func.expressions[eh],
+                        naga::Expression::Math {
+                            fun: naga::MathFunction::FirstTrailingBit
+                                | naga::MathFunction::FirstLeadingBit
+                                | naga::MathFunction::CountOneBits,
+                            ..
+                        }
+                    )
+                };
+                let si = |eh: naga::Handle<naga::Expression>| match func.expressions[eh] {
+                    naga::Expression::Literal(naga::Literal::I32(_))
+                    | naga::Expression::As { kind: naga::ScalarKind::Sint, .. } => true,
+                    naga::Expression::Constant(ch) => {
+                        types[constants[ch].ty].inner == naga::TypeInner::Scalar(naga::Scalar::I32)
+                    }
+                    _ => false,
+                };
+                if (bm(*left) && si(*right)) || (bm(*right) && si(*left)) {
+                    bit_cmp_targets = true;
+                    break;
+                }
+            }
+        }
+        if targets.is_empty() && arr_size_targets.is_empty() && !bit_cmp_targets {
             return;
         }
         let old_exprs = std::mem::take(&mut func.expressions);
@@ -2489,6 +4381,55 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                         naga::Span::UNDEFINED,
                     );
                     extra_emits.push((new_h, naga::Range::new_from_bounds(qsize, icoord)));
+                    map.push(new_h);
+                    continue;
+                }
+            }
+            if let naga::Expression::Binary { op, left, right } = old_e {
+                let is_bit_math = |eh: naga::Handle<naga::Expression>| -> bool {
+                    matches!(
+                        old_exprs[eh],
+                        naga::Expression::Math {
+                            fun: naga::MathFunction::FirstTrailingBit
+                                | naga::MathFunction::FirstLeadingBit
+                                | naga::MathFunction::CountOneBits,
+                            ..
+                        }
+                    )
+                };
+                let is_sint_like = |eh: naga::Handle<naga::Expression>| -> bool {
+                    match old_exprs[eh] {
+                        naga::Expression::Literal(naga::Literal::I32(_)) => true,
+                        naga::Expression::As { kind: naga::ScalarKind::Sint, .. } => true,
+                        naga::Expression::Constant(ch) => {
+                            types[constants[ch].ty].inner == naga::TypeInner::Scalar(naga::Scalar::I32)
+                        }
+                        _ => false,
+                    }
+                };
+                if (is_bit_math(left) && is_sint_like(right)) || (is_bit_math(right) && is_sint_like(left)) {
+                    let mut ml = r(&map, left);
+                    let mut mr = r(&map, right);
+                    let cast_h = if is_bit_math(left) && is_sint_like(right) {
+                        let c = new_exprs.append(
+                            naga::Expression::As { expr: ml, kind: naga::ScalarKind::Sint, convert: None },
+                            naga::Span::UNDEFINED,
+                        );
+                        ml = c;
+                        c
+                    } else {
+                        let c = new_exprs.append(
+                            naga::Expression::As { expr: mr, kind: naga::ScalarKind::Sint, convert: None },
+                            naga::Span::UNDEFINED,
+                        );
+                        mr = c;
+                        c
+                    };
+                    let new_h = new_exprs.append(
+                        naga::Expression::Binary { op, left: ml, right: mr },
+                        naga::Span::UNDEFINED,
+                    );
+                    extra_emits.push((new_h, naga::Range::new_from_bounds(cast_h, cast_h)));
                     map.push(new_h);
                     continue;
                 }
@@ -2716,12 +4657,354 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
     for (_, func) in module.functions.iter_mut() {
         sanitize_non_finite_exprs(func);
         lower_vec_logical_ops(func, &module.types, &module.global_variables);
-        lower_int_image_samples(func, &module.types, &module.global_variables, vec3_u32_ty);
+        lower_int_image_samples(func, &module.types, &module.constants, &module.global_variables, vec3_u32_ty, &cube_storage_bindings);
     }
     for ep in module.entry_points.iter_mut() {
         sanitize_non_finite_exprs(&mut ep.function);
         lower_vec_logical_ops(&mut ep.function, &module.types, &module.global_variables);
-        lower_int_image_samples(&mut ep.function, &module.types, &module.global_variables, vec3_u32_ty);
+        lower_int_image_samples(&mut ep.function, &module.types, &module.constants, &module.global_variables, vec3_u32_ty, &cube_storage_bindings);
+    }
+    // Fix two Naga 24 SPIR-V frontend atomic issues before Emit deduplication:
+    // 1. OpAtomicCompareExchange appends AccessIndex(atomic_result, 0) BEFORE calling
+    //    emitter.start(), leaving the extracted old_value un-emitted (NotInScope).
+    // 2. OpAtomicSMin/OpAtomicSMax on uint[] SSBOs (Mesa Zink) lower to AtomicFunction::Min/Max
+    //    on atomic<u32>, which performs UNSIGNED comparison in WGSL. Expand those tagged
+    //    signed min/max ops into an exact signed-bitcast CAS loop on atomic<u32>.
+    {
+        let u32_ty_opt = module
+            .types
+            .iter()
+            .find(|(_, t)| t.inner == naga::TypeInner::Scalar(naga::Scalar::U32))
+            .map(|(h, _)| h);
+        let cas_u32_ty = module.generate_predeclared_type(
+            naga::PredeclaredType::AtomicCompareExchangeWeakResult(naga::Scalar::U32),
+        );
+        fn fix_atomics_block(
+            block: &mut naga::Block,
+            exprs: &mut naga::Arena<naga::Expression>,
+            locals: &mut naga::Arena<naga::LocalVariable>,
+            min_signed_q: &mut Vec<bool>,
+            max_signed_q: &mut Vec<bool>,
+            u32_ty_opt: Option<naga::Handle<naga::Type>>,
+            cas_u32_ty: naga::Handle<naga::Type>,
+            types: &naga::UniqueArena<naga::Type>,
+            substs: &mut Vec<(naga::Handle<naga::Expression>, naga::Handle<naga::Expression>)>,
+        ) {
+            let old = std::mem::take(block);
+            for (stmt, span) in old.span_into_iter() {
+                match stmt {
+                    naga::Statement::Atomic { pointer, fun, value, result } => {
+                        let op_is_signed = match fun {
+                            naga::AtomicFunction::Min => {
+                                if !min_signed_q.is_empty() { min_signed_q.remove(0) } else { false }
+                            }
+                            naga::AtomicFunction::Max => {
+                                if !max_signed_q.is_empty() { max_signed_q.remove(0) } else { false }
+                            }
+                            _ => false,
+                        };
+                        let is_signed_u32_minmax = op_is_signed
+                            && matches!(
+                                fun,
+                                naga::AtomicFunction::Min | naga::AtomicFunction::Max
+                            )
+                            && result.map_or(false, |rh| {
+                                matches!(
+                                    exprs[rh],
+                                    naga::Expression::AtomicResult { ty, comparison: false }
+                                    if types[ty].inner == naga::TypeInner::Scalar(naga::Scalar::U32)
+                                )
+                            });
+                        if is_signed_u32_minmax {
+                            if let (Some(res_h), Some(u32_ty)) = (result, u32_ty_opt) {
+                                let math_fun = if matches!(fun, naga::AtomicFunction::Min) {
+                                    naga::MathFunction::Min
+                                } else {
+                                    naga::MathFunction::Max
+                                };
+                                let lv = locals.append(
+                                    naga::LocalVariable {
+                                        name: Some("_vmia_satom".to_string()),
+                                        ty: u32_ty,
+                                        init: None,
+                                    },
+                                    span,
+                                );
+                                let p_lv = exprs.append(naga::Expression::LocalVariable(lv), span);
+                                let init_load = exprs.append(naga::Expression::Load { pointer }, span);
+                                block.push(
+                                    naga::Statement::Emit(naga::Range::new_from_bounds(init_load, init_load)),
+                                    span,
+                                );
+                                block.push(
+                                    naga::Statement::Store { pointer: p_lv, value: init_load },
+                                    span,
+                                );
+                                let mut loop_body = naga::Block::new();
+                                let cur = exprs.append(naga::Expression::Load { pointer: p_lv }, span);
+                                let cur_i = exprs.append(
+                                    naga::Expression::As {
+                                        expr: cur,
+                                        kind: naga::ScalarKind::Sint,
+                                        convert: None,
+                                    },
+                                    span,
+                                );
+                                let val_i = exprs.append(
+                                    naga::Expression::As {
+                                        expr: value,
+                                        kind: naga::ScalarKind::Sint,
+                                        convert: None,
+                                    },
+                                    span,
+                                );
+                                let best_i = exprs.append(
+                                    naga::Expression::Math {
+                                        fun: math_fun,
+                                        arg: cur_i,
+                                        arg1: Some(val_i),
+                                        arg2: None,
+                                        arg3: None,
+                                    },
+                                    span,
+                                );
+                                let best_u = exprs.append(
+                                    naga::Expression::As {
+                                        expr: best_i,
+                                        kind: naga::ScalarKind::Uint,
+                                        convert: None,
+                                    },
+                                    span,
+                                );
+                                let no_change = exprs.append(
+                                    naga::Expression::Binary {
+                                        op: naga::BinaryOperator::Equal,
+                                        left: best_u,
+                                        right: cur,
+                                    },
+                                    span,
+                                );
+                                loop_body.push(
+                                    naga::Statement::Emit(naga::Range::new_from_bounds(cur, no_change)),
+                                    span,
+                                );
+                                let mut early_brk = naga::Block::new();
+                                early_brk.push(naga::Statement::Break, span);
+                                loop_body.push(
+                                    naga::Statement::If {
+                                        condition: no_change,
+                                        accept: early_brk,
+                                        reject: naga::Block::new(),
+                                    },
+                                    span,
+                                );
+                                let cas_res = exprs.append(
+                                    naga::Expression::AtomicResult {
+                                        ty: cas_u32_ty,
+                                        comparison: true,
+                                    },
+                                    span,
+                                );
+                                loop_body.push(
+                                    naga::Statement::Atomic {
+                                        pointer,
+                                        fun: naga::AtomicFunction::Exchange { compare: Some(cur) },
+                                        value: best_u,
+                                        result: Some(cas_res),
+                                    },
+                                    span,
+                                );
+                                let cas_old = exprs.append(
+                                    naga::Expression::AccessIndex { base: cas_res, index: 0 },
+                                    span,
+                                );
+                                let cas_ok = exprs.append(
+                                    naga::Expression::AccessIndex { base: cas_res, index: 1 },
+                                    span,
+                                );
+                                loop_body.push(
+                                    naga::Statement::Emit(naga::Range::new_from_bounds(cas_old, cas_ok)),
+                                    span,
+                                );
+                                loop_body.push(
+                                    naga::Statement::Store { pointer: p_lv, value: cas_old },
+                                    span,
+                                );
+                                let mut brk = naga::Block::new();
+                                brk.push(naga::Statement::Break, span);
+                                loop_body.push(
+                                    naga::Statement::If {
+                                        condition: cas_ok,
+                                        accept: brk,
+                                        reject: naga::Block::new(),
+                                    },
+                                    span,
+                                );
+                                block.push(
+                                    naga::Statement::Loop {
+                                        body: loop_body,
+                                        continuing: naga::Block::new(),
+                                        break_if: None,
+                                    },
+                                    span,
+                                );
+                                // Append Load(p_lv) after p_lv to preserve topological expression order,
+                                // neutralise the old AtomicResult slot, and substitute any uses of res_h.
+                                let res_load = exprs.append(naga::Expression::Load { pointer: p_lv }, span);
+                                block.push(
+                                    naga::Statement::Emit(naga::Range::new_from_bounds(res_load, res_load)),
+                                    span,
+                                );
+                                exprs[res_h] = naga::Expression::Literal(naga::Literal::U32(0));
+                                substs.push((res_h, res_load));
+                                continue;
+                            }
+                        }
+                        block.push(naga::Statement::Atomic { pointer, fun, value, result }, span);
+                        if let Some(res_h) = result {
+                            if matches!(exprs[res_h], naga::Expression::AtomicResult { comparison: true, .. }) {
+                                let accs: Vec<naga::Handle<naga::Expression>> = exprs
+                                    .iter()
+                                    .filter_map(|(eh, e)| match *e {
+                                        naga::Expression::AccessIndex { base, .. } if base == res_h => Some(eh),
+                                        _ => None,
+                                    })
+                                    .collect();
+                                for acc_h in accs {
+                                    block.push(
+                                        naga::Statement::Emit(naga::Range::new_from_bounds(acc_h, acc_h)),
+                                        span,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    naga::Statement::Block(mut b) => {
+                        fix_atomics_block(&mut b, exprs, locals, min_signed_q, max_signed_q, u32_ty_opt, cas_u32_ty, types, substs);
+                        block.push(naga::Statement::Block(b), span);
+                    }
+                    naga::Statement::If { condition, mut accept, mut reject } => {
+                        fix_atomics_block(&mut accept, exprs, locals, min_signed_q, max_signed_q, u32_ty_opt, cas_u32_ty, types, substs);
+                        fix_atomics_block(&mut reject, exprs, locals, min_signed_q, max_signed_q, u32_ty_opt, cas_u32_ty, types, substs);
+                        block.push(naga::Statement::If { condition, accept, reject }, span);
+                    }
+                    naga::Statement::Switch { selector, mut cases } => {
+                        for c in &mut cases {
+                            fix_atomics_block(&mut c.body, exprs, locals, min_signed_q, max_signed_q, u32_ty_opt, cas_u32_ty, types, substs);
+                        }
+                        block.push(naga::Statement::Switch { selector, cases }, span);
+                    }
+                    naga::Statement::Loop { mut body, mut continuing, break_if } => {
+                        fix_atomics_block(&mut body, exprs, locals, min_signed_q, max_signed_q, u32_ty_opt, cas_u32_ty, types, substs);
+                        fix_atomics_block(&mut continuing, exprs, locals, min_signed_q, max_signed_q, u32_ty_opt, cas_u32_ty, types, substs);
+                        block.push(naga::Statement::Loop { body, continuing, break_if }, span);
+                    }
+                    other => block.push(other, span),
+                }
+            }
+        }
+        let apply_substs = |func: &mut naga::Function, substs: &[(naga::Handle<naga::Expression>, naga::Handle<naga::Expression>)]| {
+            if substs.is_empty() {
+                return;
+            }
+            let sub = |h: &mut naga::Handle<naga::Expression>| {
+                if let Some(&(_, to)) = substs.iter().find(|&&(from, _)| from == *h) {
+                    *h = to;
+                }
+            };
+            for (_, e) in func.expressions.iter_mut() {
+                match e {
+                    naga::Expression::Compose { components, .. } => {
+                        for c in components.iter_mut() { sub(c); }
+                    }
+                    naga::Expression::Access { base, index } => { sub(base); sub(index); }
+                    naga::Expression::AccessIndex { base, .. } => { sub(base); }
+                    naga::Expression::Splat { value, .. } => { sub(value); }
+                    naga::Expression::Swizzle { vector, .. } => { sub(vector); }
+                    naga::Expression::Load { pointer } => { sub(pointer); }
+                    naga::Expression::Unary { expr, .. } => { sub(expr); }
+                    naga::Expression::Binary { left, right, .. } => { sub(left); sub(right); }
+                    naga::Expression::Select { condition, accept, reject } => { sub(condition); sub(accept); sub(reject); }
+                    naga::Expression::Relational { argument, .. } => { sub(argument); }
+                    naga::Expression::Math { arg, arg1, arg2, arg3, .. } => {
+                        sub(arg);
+                        if let Some(a) = arg1 { sub(a); }
+                        if let Some(a) = arg2 { sub(a); }
+                        if let Some(a) = arg3 { sub(a); }
+                    }
+                    naga::Expression::As { expr, .. } => { sub(expr); }
+                    _ => {}
+                }
+            }
+            fn sub_block(block: &mut naga::Block, substs: &[(naga::Handle<naga::Expression>, naga::Handle<naga::Expression>)]) {
+                let sub = |h: &mut naga::Handle<naga::Expression>| {
+                    if let Some(&(_, to)) = substs.iter().find(|&&(from, _)| from == *h) {
+                        *h = to;
+                    }
+                };
+                for stmt in block.iter_mut() {
+                    match stmt {
+                        naga::Statement::Block(b) => sub_block(b, substs),
+                        naga::Statement::If { condition, accept, reject } => {
+                            sub(condition);
+                            sub_block(accept, substs);
+                            sub_block(reject, substs);
+                        }
+                        naga::Statement::Switch { selector, cases } => {
+                            sub(selector);
+                            for c in cases.iter_mut() { sub_block(&mut c.body, substs); }
+                        }
+                        naga::Statement::Loop { body, continuing, break_if } => {
+                            sub_block(body, substs);
+                            sub_block(continuing, substs);
+                            if let Some(b) = break_if { sub(b); }
+                        }
+                        naga::Statement::Store { pointer, value } => { sub(pointer); sub(value); }
+                        naga::Statement::Return { value: Some(v) } => { sub(v); }
+                        naga::Statement::Atomic { pointer, value, fun, .. } => {
+                            sub(pointer);
+                            sub(value);
+                            if let naga::AtomicFunction::Exchange { compare: Some(c) } = fun { sub(c); }
+                        }
+                        naga::Statement::Call { arguments, .. } => {
+                            for a in arguments.iter_mut() { sub(a); }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            sub_block(&mut func.body, substs);
+        };
+        for (_, func) in module.functions.iter_mut() {
+            let mut substs = Vec::new();
+            fix_atomics_block(
+                &mut func.body,
+                &mut func.expressions,
+                &mut func.local_variables,
+                &mut min_signed_q,
+                &mut max_signed_q,
+                u32_ty_opt,
+                cas_u32_ty,
+                &module.types,
+                &mut substs,
+            );
+            apply_substs(func, &substs);
+        }
+        for ep in module.entry_points.iter_mut() {
+            let mut substs = Vec::new();
+            fix_atomics_block(
+                &mut ep.function.body,
+                &mut ep.function.expressions,
+                &mut ep.function.local_variables,
+                &mut min_signed_q,
+                &mut max_signed_q,
+                u32_ty_opt,
+                cas_u32_ty,
+                &module.types,
+                &mut substs,
+            );
+            apply_substs(&mut ep.function, &substs);
+        }
     }
     // Deduplicate Statement::Emit ranges so Naga's validator never fails with
     // ExpressionAlreadyInScope when SPIR-V CFG merges or our IR passes leave an
@@ -2861,11 +5144,205 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
         for ep in module.entry_points.iter() {
             collect_written_gvs(&ep.function, &ep.function.body, &mut written_gvs);
         }
+        fn ty_has_atomic(types: &naga::UniqueArena<naga::Type>, th: naga::Handle<naga::Type>) -> bool {
+            match types[th].inner {
+                naga::TypeInner::Atomic(_) => true,
+                naga::TypeInner::Array { base, .. } => ty_has_atomic(types, base),
+                naga::TypeInner::Struct { ref members, .. } => {
+                    members.iter().any(|m| ty_has_atomic(types, m.ty))
+                }
+                _ => false,
+            }
+        }
         for (gv_h, gv) in module.global_variables.iter_mut() {
             if let AddressSpace::Storage { ref mut access } = gv.space {
-                if access.contains(naga::StorageAccess::STORE) && !written_gvs.contains(&gv_h) {
+                if access.contains(naga::StorageAccess::STORE)
+                    && !written_gvs.contains(&gv_h)
+                    && !ty_has_atomic(&module.types, gv.ty)
+                {
                     *access = naga::StorageAccess::LOAD;
                 }
+            }
+        }
+    }
+    // Lower large fixed-size trailing arrays inside Storage buffer structs (> 64 KiB) to runtime-sized
+    // arrays (AFTER descriptor-array flattening) so WebGPU's strict minBindingSize stays at `stride` bytes.
+    {
+        let mut large_ssbo_patches: Vec<(naga::Handle<naga::GlobalVariable>, naga::Handle<naga::Type>, naga::Handle<naga::Type>, u32)> = Vec::new();
+        for (gv_h, gv) in module.global_variables.iter() {
+            if !matches!(gv.space, AddressSpace::Storage { .. }) {
+                continue;
+            }
+            if let TypeInner::Struct { ref members, .. } = module.types[gv.ty].inner {
+                if let Some(last) = members.last() {
+                    if let TypeInner::Array { base, size: naga::ArraySize::Constant(n), stride } = module.types[last.ty].inner {
+                        if (n.get() as u64).saturating_mul(stride as u64) > 65536 {
+                            large_ssbo_patches.push((gv_h, gv.ty, base, stride));
+                        }
+                    }
+                }
+            }
+        }
+        for (gv_h, st_ty_h, elem_ty, stride) in large_ssbo_patches {
+            let dyn_arr_h = module.types.insert(
+                naga::Type {
+                    name: None,
+                    inner: TypeInner::Array { base: elem_ty, size: naga::ArraySize::Dynamic, stride },
+                },
+                naga::Span::UNDEFINED,
+            );
+            if let TypeInner::Struct { ref members, .. } = module.types[st_ty_h].inner {
+                let mut new_members = members.clone();
+                let last_off = new_members.last().map(|m| m.offset).unwrap_or(0);
+                if let Some(last) = new_members.last_mut() {
+                    last.ty = dyn_arr_h;
+                }
+                let new_st_h = module.types.insert(
+                    naga::Type {
+                        name: module.types[st_ty_h].name.clone().map(|s| format!("{}_dyn", s)),
+                        inner: TypeInner::Struct { members: new_members, span: last_off + stride },
+                    },
+                    naga::Span::UNDEFINED,
+                );
+                module.global_variables[gv_h].ty = new_st_h;
+            }
+        }
+    }
+    // SPIR-V integer ops (OpIAdd, OpPhi, FindILsb/FindUMsb, OpIAddCarry, OpUMulExtended) are
+    // sign-agnostic, so Naga SPV-in can produce Statement::Store where pointer points to i32
+    // while value has type u32 (or vice versa). Bitcast value to match pointer's scalar kind.
+    {
+        fn resolve_pointee_scalar(
+            ty: &TypeInner,
+            types: &naga::UniqueArena<naga::Type>,
+        ) -> Option<(Option<naga::VectorSize>, naga::Scalar)> {
+            match *ty {
+                TypeInner::Pointer { base, .. } => match types[base].inner {
+                    TypeInner::Scalar(s) => Some((None, s)),
+                    TypeInner::Vector { size, scalar } => Some((Some(size), scalar)),
+                    _ => None,
+                },
+                TypeInner::ValuePointer { size, scalar, .. } => Some((size, scalar)),
+                _ => None,
+            }
+        }
+        fn resolve_val_scalar(ty: &TypeInner) -> Option<(Option<naga::VectorSize>, naga::Scalar)> {
+            match *ty {
+                TypeInner::Scalar(s) => Some((None, s)),
+                TypeInner::Vector { size, scalar } => Some((Some(size), scalar)),
+                _ => None,
+            }
+        }
+        fn fix_block_stores(
+            block: &mut naga::Block,
+            exprs: &mut naga::Arena<naga::Expression>,
+            typifier: &naga::front::Typifier,
+            types: &naga::UniqueArena<naga::Type>,
+        ) {
+            let old = std::mem::take(block);
+            for (stmt, span) in old.span_into_iter() {
+                match stmt {
+                    naga::Statement::Store { pointer, value } => {
+                        let ptr_ty = typifier.get(pointer, types);
+                        let val_ty = typifier.get(value, types);
+                        if let (Some((psz, ps)), Some((vsz, vs))) =
+                            (resolve_pointee_scalar(ptr_ty, types), resolve_val_scalar(val_ty))
+                        {
+                            if psz == vsz
+                                && ps.width == vs.width
+                                && ps.kind != vs.kind
+                                && matches!(ps.kind, naga::ScalarKind::Sint | naga::ScalarKind::Uint)
+                                && matches!(vs.kind, naga::ScalarKind::Sint | naga::ScalarKind::Uint)
+                            {
+                                let cast_h = exprs.append(
+                                    naga::Expression::As {
+                                        expr: value,
+                                        kind: ps.kind,
+                                        convert: None,
+                                    },
+                                    span,
+                                );
+                                block.push(
+                                    naga::Statement::Emit(naga::Range::new_from_bounds(cast_h, cast_h)),
+                                    span,
+                                );
+                                block.push(
+                                    naga::Statement::Store { pointer, value: cast_h },
+                                    span,
+                                );
+                                continue;
+                            }
+                        }
+                        block.push(naga::Statement::Store { pointer, value }, span);
+                    }
+                    naga::Statement::Block(mut b) => {
+                        fix_block_stores(&mut b, exprs, typifier, types);
+                        block.push(naga::Statement::Block(b), span);
+                    }
+                    naga::Statement::If { condition, mut accept, mut reject } => {
+                        fix_block_stores(&mut accept, exprs, typifier, types);
+                        fix_block_stores(&mut reject, exprs, typifier, types);
+                        block.push(naga::Statement::If { condition, accept, reject }, span);
+                    }
+                    naga::Statement::Loop { mut body, mut continuing, break_if } => {
+                        fix_block_stores(&mut body, exprs, typifier, types);
+                        fix_block_stores(&mut continuing, exprs, typifier, types);
+                        block.push(naga::Statement::Loop { body, continuing, break_if }, span);
+                    }
+                    naga::Statement::Switch { selector, mut cases } => {
+                        for c in cases.iter_mut() {
+                            fix_block_stores(&mut c.body, exprs, typifier, types);
+                        }
+                        block.push(naga::Statement::Switch { selector, cases }, span);
+                    }
+                    other => block.push(other, span),
+                }
+            }
+        }
+        let f_handles: Vec<_> = module.functions.iter().map(|(h, _)| h).collect();
+        for fh in f_handles {
+            let mut typifier = naga::front::Typifier::new();
+            let ctx = naga::proc::ResolveContext::with_locals(
+                &module,
+                &module.functions[fh].local_variables,
+                &module.functions[fh].arguments,
+            );
+            let mut ok = true;
+            for (eh, _) in module.functions[fh].expressions.iter() {
+                if typifier.grow(eh, &module.functions[fh].expressions, &ctx).is_err() {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                let mut body = std::mem::take(&mut module.functions[fh].body);
+                let mut exprs = std::mem::take(&mut module.functions[fh].expressions);
+                fix_block_stores(&mut body, &mut exprs, &typifier, &module.types);
+                module.functions[fh].body = body;
+                module.functions[fh].expressions = exprs;
+            }
+        }
+        let n_eps = module.entry_points.len();
+        for ei in 0..n_eps {
+            let mut typifier = naga::front::Typifier::new();
+            let ctx = naga::proc::ResolveContext::with_locals(
+                &module,
+                &module.entry_points[ei].function.local_variables,
+                &module.entry_points[ei].function.arguments,
+            );
+            let mut ok = true;
+            for (eh, _) in module.entry_points[ei].function.expressions.iter() {
+                if typifier.grow(eh, &module.entry_points[ei].function.expressions, &ctx).is_err() {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                let mut body = std::mem::take(&mut module.entry_points[ei].function.body);
+                let mut exprs = std::mem::take(&mut module.entry_points[ei].function.expressions);
+                fix_block_stores(&mut body, &mut exprs, &typifier, &module.types);
+                module.entry_points[ei].function.body = body;
+                module.entry_points[ei].function.expressions = exprs;
             }
         }
     }
@@ -2892,6 +5369,101 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
             entry_points: vec![],
             bindings: vec![],
         };
+    }
+    // Mesa Zink's frexp/ldexp lowering emits `bitcast<T>(select(ZERO_F, bitcast<FT>(INT_EXPR), COND))`
+    // (for scalar and vec2/vec3/vec4) where `bitcast<f32>(-126i)` has NaN bits (0xFFFFFF82) and fails
+    // Tint's compile-time const check. Rewrite to `select(ZERO_I, INT_EXPR, COND)`.
+    for &(bc_prefix, zero_lit) in &[
+        ("bitcast<i32>(select(0f, bitcast<f32>(", "0i"),
+        ("bitcast<u32>(select(0f, bitcast<f32>(", "0u"),
+        ("bitcast<vec2<i32>>(select(vec2(0f), bitcast<vec2<f32>>(", "vec2(0i)"),
+        ("bitcast<vec2<u32>>(select(vec2(0f), bitcast<vec2<f32>>(", "vec2(0u)"),
+        ("bitcast<vec3<i32>>(select(vec3(0f), bitcast<vec3<f32>>(", "vec3(0i)"),
+        ("bitcast<vec3<u32>>(select(vec3(0f), bitcast<vec3<f32>>(", "vec3(0u)"),
+        ("bitcast<vec4<i32>>(select(vec4(0f), bitcast<vec4<f32>>(", "vec4(0i)"),
+        ("bitcast<vec4<u32>>(select(vec4(0f), bitcast<vec4<f32>>(", "vec4(0u)"),
+    ] {
+        let mut search_from = 0usize;
+        while let Some(rel) = wgsl_out[search_from..].find(bc_prefix) {
+            let pos = search_from + rel;
+            let after = &wgsl_out[pos + bc_prefix.len()..];
+            // Find matching ')' for the inner bitcast<...>(...) handling nested parens like vec2(-126i)
+            let mut depth = 1usize;
+            let mut close_int = None;
+            for (idx, b) in after.bytes().enumerate() {
+                if b == b'(' { depth += 1; }
+                else if b == b')' {
+                    depth -= 1;
+                    if depth == 0 { close_int = Some(idx); break; }
+                }
+            }
+            if let Some(ci) = close_int {
+                let int_lit = &after[..ci];
+                let rest = &after[ci + 1..];
+                if let Some(rest_after_comma) = rest.strip_prefix(", ") {
+                    // Find matching "))" for select(...) and outer bitcast<...>(...)
+                    let mut d2 = 1usize;
+                    let mut close_sel = None;
+                    for (idx, b) in rest_after_comma.bytes().enumerate() {
+                        if b == b'(' { d2 += 1; }
+                        else if b == b')' {
+                            d2 -= 1;
+                            if d2 == 0 { close_sel = Some(idx); break; }
+                        }
+                    }
+                    if let Some(cs) = close_sel {
+                        if rest_after_comma[cs..].starts_with("))") {
+                            let cond = &rest_after_comma[..cs];
+                            let total_len = bc_prefix.len() + ci + 1 + 2 + cs + 2;
+                            let repl = format!("select({}, {}, {})", zero_lit, int_lit, cond);
+                            wgsl_out.replace_range(pos..pos + total_len, &repl);
+                            search_from = pos + repl.len();
+                            continue;
+                        }
+                    }
+                }
+            }
+            search_from = pos + bc_prefix.len();
+        }
+    }
+    // WebGPU WGSL forbids literal `nan` / `-nan` / `inf` / `-inf` (e.g. from SPIR-V OpConstant
+    // in frexp/ldexp/IEEE-754 tests). Replace standalone non-finite float literals with runtime
+    // bitcast helpers so Tint does not reject them during const evaluation.
+    wgsl_out = replace_wgsl_nonfinite_literals(&wgsl_out);
+    // WebGPU core only allows `read_write` storage texture access on r32uint/r32sint/r32float.
+    // If a non-r32 storage texture is declared `read_write` (GLSL `image2D` without `writeonly`)
+    // but is never passed to `textureLoad(...)`, downgrade its access mode to `write`.
+    if wgsl_out.contains("read_write>") {
+        let mut new_lines = Vec::new();
+        for line in wgsl_out.lines() {
+            let rw_pat = if line.contains(", read_write>") {
+                Some(", read_write>")
+            } else if line.contains(",read_write>") {
+                Some(",read_write>")
+            } else {
+                None
+            };
+            if let Some(pat) = rw_pat {
+                if line.contains("texture_storage_")
+                    && !line.contains("<r32uint,") && !line.contains("<r32sint,") && !line.contains("<r32float,")
+                {
+                    let var_name = line.split("var ").nth(1).and_then(|s| s.split(':').next()).map(|s| s.trim());
+                    if let Some(vn) = var_name {
+                        let has_load = wgsl_out.contains(&format!("textureLoad({}", vn));
+                        let has_store = wgsl_out.contains(&format!("textureStore({}", vn));
+                        if !has_load {
+                            new_lines.push(line.replace(pat, ", write>"));
+                            continue;
+                        } else if !has_store {
+                            new_lines.push(line.replace(pat, ", read>"));
+                            continue;
+                        }
+                    }
+                }
+            }
+            new_lines.push(line.to_string());
+        }
+        wgsl_out = new_lines.join("\n") + "\n";
     }
     // WebGPU WGSL forbids `var<storage, read_write>` in vertex shaders (only `read` is allowed).
     // Mesa Zink declares SSBOs (e.g. Blender's object-matrix `ssbos32_`) as read_write in SPIR-V
@@ -2934,11 +5506,22 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
             });
         }
     }
-    if !vs_input_comps.is_empty() {
-        wgsl_out = apply_vs_input_components(&wgsl_out, &vs_input_comps);
+    if !vs_loc_remaps.is_empty() {
+        wgsl_out = apply_vs_input_components(&wgsl_out, &vs_loc_remaps);
     }
-    if let Some(comp) = gather_comp {
-        wgsl_out = wgsl_out.replace("textureSample(", &format!("textureGather({}i, ", comp));
+    if !gather_comps.is_empty() {
+        let mut rebuilt = String::with_capacity(wgsl_out.len() + gather_comps.len() * 8);
+        let mut rest = wgsl_out.as_str();
+        let mut gi = 0usize;
+        while let Some(pos) = rest.find("textureSample(") {
+            rebuilt.push_str(&rest[..pos]);
+            let comp = gather_comps.get(gi).copied().unwrap_or(*gather_comps.last().unwrap_or(&0));
+            gi += 1;
+            rebuilt.push_str(&format!("textureGather({}i, ", comp));
+            rest = &rest[pos + "textureSample(".len()..];
+        }
+        rebuilt.push_str(rest);
+        wgsl_out = rebuilt;
     }
     if has_draw_params {
         let decl = "@group(0) @binding(253) var<uniform> _vmia_draw_params: vec4<u32>;\n";
@@ -2963,8 +5546,58 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
             name: "_vmia_draw_params".to_string(),
         });
     }
+    if !s16_fields.is_empty() {
+        let mut hdr = String::new();
+        let mut need_u = false;
+        let mut need_i = false;
+        let mut need_f = false;
+        for (_, fname, sc) in &s16_fields {
+            let wrap = match *sc {
+                "u32" => { need_u = true; "_vmia_s16_u32" }
+                "i32" => { need_i = true; "_vmia_s16_i32" }
+                _ => { need_f = true; "_vmia_s16_f32" }
+            };
+            // Replace `<fname>: array<<sc>` (both fixed and runtime arrays) with `<fname>: array<<wrap>`
+            let pat_decl = format!("{}: array<{}", fname, sc);
+            let rep_decl = format!("{}: array<{}", fname, wrap);
+            if wgsl_out.contains(&pat_decl) {
+                wgsl_out = wgsl_out.replace(&pat_decl, &rep_decl);
+                // Append `.v` after every `.<fname>[...]` indexing expression
+                let pat_acc = format!(".{}[", fname);
+                let mut out = String::with_capacity(wgsl_out.len() + 64);
+                let bytes = wgsl_out.as_bytes();
+                let mut pos = 0usize;
+                while let Some(rel) = wgsl_out[pos..].find(&pat_acc) {
+                    let abs = pos + rel;
+                    let mut idx = abs + pat_acc.len();
+                    let mut depth = 1i32;
+                    while idx < bytes.len() && depth > 0 {
+                        if bytes[idx] == b'[' { depth += 1; }
+                        else if bytes[idx] == b']' { depth -= 1; }
+                        idx += 1;
+                    }
+                    out.push_str(&wgsl_out[pos..idx]);
+                    if depth == 0 && !wgsl_out[idx..].starts_with(".v") {
+                        out.push_str(".v");
+                    }
+                    pos = idx;
+                }
+                out.push_str(&wgsl_out[pos..]);
+                wgsl_out = out;
+            }
+        }
+        if need_u { hdr.push_str("struct _vmia_s16_u32 { @size(16) v: u32, }\n"); }
+        if need_i { hdr.push_str("struct _vmia_s16_i32 { @size(16) v: i32, }\n"); }
+        if need_f { hdr.push_str("struct _vmia_s16_f32 { @size(16) v: f32, }\n"); }
+        if !hdr.is_empty() {
+            wgsl_out = format!("{}{}", hdr, wgsl_out);
+        }
+    }
     if has_clip_distance {
         wgsl_out = format!("/*_vmia_clip*/\n{}", wgsl_out);
+    }
+    if has_cull_distance {
+        wgsl_out = format!("/*_vmia_cull*/\n{}", wgsl_out);
     }
     if wgsl_out.contains("texture_1d<") || wgsl_out.contains("texture_storage_1d<") {
         wgsl_out = lower_d1_textures_in_wgsl(&wgsl_out);
@@ -3147,6 +5780,66 @@ pub extern "C" fn glsl2wgsl_result_ptr() -> *const u8 {
     unsafe { (*std::ptr::addr_of!(LAST_RESULT)).as_ptr() }
 }
 
+fn is_wgsl_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn replace_wgsl_nonfinite_literals(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let n = bytes.len();
+    let mut out = String::with_capacity(n + 64);
+    let mut i = 0usize;
+    let mut need_nan = false;
+    let mut need_pinf = false;
+    let mut need_ninf = false;
+    while i < n {
+        let prev_ok = i == 0 || !is_wgsl_ident_byte(bytes[i - 1]);
+        if prev_ok {
+            if i + 4 <= n && &bytes[i..i + 4] == b"-nan" && (i + 4 == n || !is_wgsl_ident_byte(bytes[i + 4])) {
+                out.push_str("_vmia_nan_f32()");
+                need_nan = true;
+                i += 4;
+                continue;
+            }
+            if i + 3 <= n && &bytes[i..i + 3] == b"nan" && (i + 3 == n || !is_wgsl_ident_byte(bytes[i + 3])) {
+                out.push_str("_vmia_nan_f32()");
+                need_nan = true;
+                i += 3;
+                continue;
+            }
+            if i + 4 <= n && &bytes[i..i + 4] == b"-inf" && (i + 4 == n || !is_wgsl_ident_byte(bytes[i + 4])) {
+                out.push_str("_vmia_ninf_f32()");
+                need_ninf = true;
+                i += 4;
+                continue;
+            }
+            if i + 3 <= n && &bytes[i..i + 3] == b"inf" && (i + 3 == n || !is_wgsl_ident_byte(bytes[i + 3])) {
+                out.push_str("_vmia_pinf_f32()");
+                need_pinf = true;
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    if !need_nan && !need_pinf && !need_ninf {
+        return src.to_string();
+    }
+    let mut header = String::new();
+    if need_nan {
+        header.push_str("fn _vmia_nan_f32() -> f32 { var u: u32 = 0x7fc00000u; return bitcast<f32>(u); }\n");
+    }
+    if need_pinf {
+        header.push_str("fn _vmia_pinf_f32() -> f32 { var u: u32 = 0x7f800000u; return bitcast<f32>(u); }\n");
+    }
+    if need_ninf {
+        header.push_str("fn _vmia_ninf_f32() -> f32 { var u: u32 = 0xff800000u; return bitcast<f32>(u); }\n");
+    }
+    header.push_str(&out);
+    header
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3205,8 +5898,8 @@ mod tests {
         assert!(res.ok, "expected ok, got error: {:?}", res.error);
         let wgsl = res.wgsl.expect("wgsl");
         assert!(wgsl.contains("@group(1) @binding(10)"), "missing @binding(10) in:\n{}", wgsl);
-        assert!(wgsl.contains("@group(1) @binding(11)"), "missing @binding(11) in:\n{}", wgsl);
-        assert!(wgsl.contains("@group(1) @binding(12)"), "missing @binding(12) in:\n{}", wgsl);
+        assert!(wgsl.contains("@group(1) @binding(273)"), "missing @binding(273) in:\n{}", wgsl);
+        assert!(wgsl.contains("@group(1) @binding(274)"), "missing @binding(274) in:\n{}", wgsl);
         assert!(!wgsl.contains(", 3>"), "array<S, 3> should have been flattened in:\n{}", wgsl);
     }
 
@@ -3247,5 +5940,136 @@ mod tests {
         let wgsl = res.wgsl.expect("wgsl");
         assert!(wgsl.contains("texture_2d<f32>"), "expected texture_2d<f32> in:\n{}", wgsl);
         assert!(!wgsl.contains("texture_1d<"), "texture_1d should be lowered to texture_2d in:\n{}", wgsl);
+    }
+
+    #[test]
+    fn test_signed_atomic_minmax_on_u32_ssbo() {
+        // Minimal SPIR-V compute shader executing OpAtomicSMin (236) on a uint[] SSBO
+        let mut w = vec![0x07230203u32, 0x00010300, 0, 30, 0];
+        push_op(&mut w, 17, &[1]); // OpCapability Shader
+        push_op(&mut w, 14, &[0, 1]); // OpMemoryModel Logical GLSL450
+        push_op(&mut w, 15, &[5, 4, u32::from_le_bytes(*b"main"), 0]); // OpEntryPoint GLCompute %4 "main"
+        push_op(&mut w, 16, &[4, 17, 1, 1, 1]); // OpExecutionMode %4 LocalSize 1 1 1
+        push_op(&mut w, 71, &[12, 6, 4]); // OpDecorate %12 ArrayStride 4
+        push_op(&mut w, 71, &[13, 2]); // OpDecorate %13 Block
+        push_op(&mut w, 72, &[13, 0, 35, 0]); // OpMemberDecorate %13 0 Offset 0
+        push_op(&mut w, 71, &[15, 34, 0]); // OpDecorate %15 DescriptorSet 0
+        push_op(&mut w, 71, &[15, 33, 0]); // OpDecorate %15 Binding 0
+        push_op(&mut w, 19, &[1]); // %1 = OpTypeVoid
+        push_op(&mut w, 33, &[2, 1]); // %2 = OpTypeFunction %1
+        push_op(&mut w, 21, &[10, 32, 0]); // %10 = OpTypeInt 32 0 (u32)
+        push_op(&mut w, 21, &[11, 32, 1]); // %11 = OpTypeInt 32 1 (i32)
+        push_op(&mut w, 29, &[12, 10]); // %12 = OpTypeRuntimeArray %10
+        push_op(&mut w, 30, &[13, 12]); // %13 = OpTypeStruct %12
+        push_op(&mut w, 32, &[14, 12, 13]); // %14 = OpTypePointer StorageBuffer %13
+        push_op(&mut w, 59, &[14, 15, 12]); // %15 = OpVariable %14 StorageBuffer
+        push_op(&mut w, 32, &[16, 12, 10]); // %16 = OpTypePointer StorageBuffer %10
+        push_op(&mut w, 43, &[10, 17, 0]); // %17 = OpConstant %10 0 (u32)
+        push_op(&mut w, 43, &[10, 18, 1]); // %18 = OpConstant %10 1 (device scope)
+        push_op(&mut w, 43, &[10, 19, 0xFFFFFE0Cu32]); // %19 = OpConstant %10 -500i as u32
+        push_op(&mut w, 54, &[1, 4, 0, 2]); // OpFunction
+        push_op(&mut w, 248, &[3]); // OpLabel
+        push_op(&mut w, 65, &[16, 20, 15, 17, 17]); // %20 = OpAccessChain %16 %15 0 0
+        push_op(&mut w, 236, &[10, 21, 20, 18, 17, 19]); // %21 = OpAtomicSMin %10 %20 %18 %17 %19
+        push_op(&mut w, 253, &[]); // OpReturn
+        push_op(&mut w, 56, &[]); // OpFunctionEnd
+
+        let bytes: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let res = compile_spirv(&bytes);
+        assert!(res.ok, "expected ok, got error: {:?}", res.error);
+        let wgsl = res.wgsl.expect("wgsl");
+        assert!(wgsl.contains("bitcast<i32>"), "expected signed bitcast CAS in:\n{}", wgsl);
+        assert!(wgsl.contains("atomicCompareExchangeWeak"), "expected CAS loop in:\n{}", wgsl);
+    }
+
+    #[test]
+    fn test_lower_cube_storage_to_2d_array() {
+        // Minimal SPIR-V compute shader writing to imageCube (Dim=3, Sampled=2, Rgba8=4)
+        let mut w = vec![0x07230203u32, 0x00010300, 0, 30, 0];
+        push_op(&mut w, 17, &[1]); // OpCapability Shader
+        push_op(&mut w, 14, &[0, 1]); // OpMemoryModel Logical GLSL450
+        push_op(&mut w, 15, &[5, 4, u32::from_le_bytes(*b"main"), 0]); // OpEntryPoint GLCompute %4 "main"
+        push_op(&mut w, 16, &[4, 17, 1, 1, 1]); // OpExecutionMode %4 LocalSize 1 1 1
+        push_op(&mut w, 71, &[12, 34, 0]); // OpDecorate %12 DescriptorSet 0
+        push_op(&mut w, 71, &[12, 33, 0]); // OpDecorate %12 Binding 0
+        push_op(&mut w, 71, &[12, 25]); // OpDecorate %12 NonReadable
+        push_op(&mut w, 19, &[1]); // %1 = OpTypeVoid
+        push_op(&mut w, 33, &[2, 1]); // %2 = OpTypeFunction %1
+        push_op(&mut w, 22, &[5, 32]); // %5 = OpTypeFloat 32
+        push_op(&mut w, 23, &[6, 5, 4]); // %6 = OpTypeVector %5 4
+        push_op(&mut w, 21, &[7, 32, 1]); // %7 = OpTypeInt 32 1 (i32)
+        push_op(&mut w, 23, &[8, 7, 3]); // %8 = OpTypeVector %7 3 (ivec3)
+        push_op(&mut w, 25, &[10, 5, 3, 0, 0, 0, 2, 4]); // %10 = OpTypeImage %5 Cube(3) depth=0 arrayed=0 ms=0 sampled=2 Rgba8(4)
+        push_op(&mut w, 32, &[11, 0, 10]); // %11 = OpTypePointer UniformConstant %10
+        push_op(&mut w, 59, &[11, 12, 0]); // %12 = OpVariable %11 UniformConstant
+        push_op(&mut w, 43, &[7, 13, 0]); // %13 = OpConstant %7 0
+        push_op(&mut w, 44, &[8, 14, 13, 13, 13]); // %14 = OpConstantComposite %8 0 0 0
+        push_op(&mut w, 43, &[5, 15, 0x3f800000]); // %15 = OpConstant %5 1.0
+        push_op(&mut w, 44, &[6, 16, 15, 15, 15, 15]); // %16 = OpConstantComposite %6 1 1 1 1
+        push_op(&mut w, 54, &[1, 4, 0, 2]); // OpFunction
+        push_op(&mut w, 248, &[3]); // OpLabel
+        push_op(&mut w, 61, &[10, 17, 12]); // %17 = OpLoad %10 %12
+        push_op(&mut w, 99, &[17, 14, 16]); // OpImageWrite %17 %14 %16
+        push_op(&mut w, 253, &[]); // OpReturn
+        push_op(&mut w, 56, &[]); // OpFunctionEnd
+
+        let bytes: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let res = compile_spirv(&bytes);
+        assert!(res.ok, "expected ok, got error: {:?}", res.error);
+        let wgsl = res.wgsl.expect("wgsl");
+        assert!(wgsl.contains("texture_storage_2d_array"), "expected 2d_array in:\n{}", wgsl);
+    }
+
+    #[test]
+    fn test_replace_wgsl_nonfinite_literals() {
+        let src = "let a = vec2<f32>(nan, -inf); let info = inf; let nan_x = -nan;";
+        let dst = replace_wgsl_nonfinite_literals(src);
+        assert!(dst.contains("fn _vmia_nan_f32() -> f32"));
+        assert!(dst.contains("fn _vmia_pinf_f32() -> f32"));
+        assert!(dst.contains("fn _vmia_ninf_f32() -> f32"));
+        assert!(dst.contains("vec2<f32>(_vmia_nan_f32(), _vmia_ninf_f32())"));
+        assert!(dst.contains("let info = _vmia_pinf_f32();"));
+        assert!(dst.contains("let nan_x = _vmia_nan_f32();"));
+    }
+
+    #[test]
+    fn test_lower_storage_image_array() {
+        let mut w = vec![0x07230203u32, 0x00010300, 0, 30, 0];
+        push_op(&mut w, 17, &[1]); // OpCapability Shader
+        push_op(&mut w, 14, &[0, 1]); // OpMemoryModel Logical GLSL450
+        push_op(&mut w, 15, &[5, 4, u32::from_le_bytes(*b"main"), 0]); // OpEntryPoint GLCompute %4 "main"
+        push_op(&mut w, 16, &[4, 17, 1, 1, 1]); // LocalSize 1 1 1
+        push_op(&mut w, 71, &[12, 34, 0]); // DescriptorSet 0
+        push_op(&mut w, 71, &[12, 33, 0]); // Binding 0
+        push_op(&mut w, 71, &[12, 25]); // NonReadable
+        push_op(&mut w, 19, &[1]); // %1 = void
+        push_op(&mut w, 33, &[2, 1]); // %2 = fn() -> void
+        push_op(&mut w, 22, &[5, 32]); // %5 = f32
+        push_op(&mut w, 23, &[6, 5, 4]); // %6 = vec4<f32>
+        push_op(&mut w, 21, &[7, 32, 1]); // %7 = i32
+        push_op(&mut w, 23, &[8, 7, 2]); // %8 = ivec2
+        push_op(&mut w, 25, &[10, 5, 1, 0, 0, 0, 2, 0]); // %10 = image2D Sampled=2 Unknown(0)
+        push_op(&mut w, 43, &[7, 18, 2]); // %18 = const 2
+        push_op(&mut w, 28, &[19, 10, 18]); // %19 = array<image2D, 2>
+        push_op(&mut w, 32, &[11, 0, 19]); // %11 = ptr UniformConstant array<image2D, 2>
+        push_op(&mut w, 59, &[11, 12, 0]); // %12 = var %11
+        push_op(&mut w, 32, &[20, 0, 10]); // %20 = ptr UniformConstant image2D
+        push_op(&mut w, 43, &[7, 13, 0]); // %13 = const 0
+        push_op(&mut w, 43, &[7, 21, 1]); // %21 = const 1
+        push_op(&mut w, 44, &[8, 14, 13, 13]); // %14 = ivec2(0,0)
+        push_op(&mut w, 43, &[5, 15, 0x3f800000]); // %15 = 1.0
+        push_op(&mut w, 44, &[6, 16, 15, 15, 15, 15]); // %16 = vec4(1)
+        push_op(&mut w, 54, &[1, 4, 0, 2]); // OpFunction
+        push_op(&mut w, 248, &[3]); // OpLabel
+        push_op(&mut w, 65, &[20, 22, 12, 21]); // %22 = OpAccessChain %20 %12 %21
+        push_op(&mut w, 61, &[10, 17, 22]); // %17 = OpLoad %10 %22
+        push_op(&mut w, 99, &[17, 14, 16]); // OpImageWrite %17 %14 %16
+        push_op(&mut w, 253, &[]);
+        push_op(&mut w, 56, &[]);
+        let bytes: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let res = compile_spirv(&bytes);
+        assert!(res.ok, "expected ok, got error: {:?}", res.error);
+        let wgsl = res.wgsl.expect("wgsl");
+        assert!(wgsl.contains("@binding(33)"), "expected flattened binding 33 in:\n{}", wgsl);
     }
 }
