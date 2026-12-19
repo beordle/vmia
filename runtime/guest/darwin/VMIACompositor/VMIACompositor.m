@@ -57,6 +57,8 @@ static BOOL g_tick_scheduled = NO;
 static BOOL g_force_redraw = NO;
 static BOOL g_did_activate = NO;
 static BOOL g_app_focused = YES;
+static NSInteger g_key_window_number = 0;
+static BOOL g_making_key = NO;
 
 static NSPoint g_mouse_screen_pt = {0.0, 0.0};
 static BOOL g_has_mouse_screen_pt = NO;
@@ -447,12 +449,18 @@ static BOOL vmia_isActive(id self, SEL _cmd) {
 
 static BOOL vmia_isKeyWindow(NSWindow *self, SEL _cmd) {
     (void)_cmd;
-    return g_app_focused && self.isVisible;
+    if (g_making_key || !g_app_focused || !self.isVisible) return NO;
+    if (g_key_window_number > 0 && self.level == NSNormalWindowLevel) {
+        return self.windowNumber == g_key_window_number;
+    }
+    return YES;
 }
 
 static BOOL vmia_isMainWindow(NSWindow *self, SEL _cmd) {
     (void)_cmd;
-    return g_app_focused && self.isVisible && self.level == NSNormalWindowLevel;
+    if (!g_app_focused || !self.isVisible || self.level != NSNormalWindowLevel) return NO;
+    if (g_key_window_number > 0) return self.windowNumber == g_key_window_number;
+    return YES;
 }
 
 static NSPoint vmia_mouseLocation(id self, SEL _cmd) {
@@ -521,6 +529,7 @@ static void vmia_swizzled_orderWindow(NSWindow *self, SEL _cmd, NSWindowOrdering
                                                                 object:NSApp];
         }
         if (self.level == NSNormalWindowLevel) {
+            g_key_window_number = self.windowNumber;
             [[NSNotificationCenter defaultCenter] postNotificationName:NSWindowDidBecomeKeyNotification object:self];
             [[NSNotificationCenter defaultCenter] postNotificationName:NSWindowDidBecomeMainNotification object:self];
         }
@@ -538,6 +547,20 @@ static BOOL vmia_handle_control_event(NSApplication *app, NSEvent *event) {
         BOOL focused = (event.subtype == 0x5646)
                            ? (event.data1 != 0)
                            : ((raw.x == -1000.0) ? (raw.y != 0.0) : (event.locationInWindow.y != 0.0));
+        NSWindow *targetWin = (focused && event.windowNumber > 0)
+                                  ? [app windowWithWindowNumber:event.windowNumber]
+                                  : nil;
+        if (targetWin && targetWin.isVisible && targetWin.level == NSNormalWindowLevel &&
+            g_key_window_number != targetWin.windowNumber) {
+            NSInteger prev = g_key_window_number;
+            g_key_window_number = targetWin.windowNumber;
+            if (prev > 0) {
+                NSWindow *pw = [app windowWithWindowNumber:prev];
+                if (pw) [[NSNotificationCenter defaultCenter] postNotificationName:NSWindowDidResignKeyNotification object:pw];
+            }
+            [[NSNotificationCenter defaultCenter] postNotificationName:NSWindowDidBecomeKeyNotification object:targetWin];
+            vmia_schedule_tick(YES);
+        }
         if (g_app_focused != focused) {
             g_app_focused = focused;
             NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
@@ -623,7 +646,25 @@ static NSEvent *vmia_swizzled_nextEvent(NSApplication *self, SEL _cmd, NSEventMa
 }
 
 static void vmia_swizzled_sendEvent(NSApplication *self, SEL _cmd, NSEvent *event) {
-    ((void (*)(id, SEL, NSEvent *))g_orig_sendEvent)(self, _cmd, event);
+    NSWindow *evWin = nil;
+    if (event) {
+        evWin = event.window;
+        if (!evWin && event.windowNumber > 0) evWin = [self windowWithWindowNumber:event.windowNumber];
+        if (!evWin && g_key_window_number > 0) evWin = [self windowWithWindowNumber:g_key_window_number];
+        if ((event.type == NSEventTypeLeftMouseDown || event.type == NSEventTypeKeyDown) &&
+            evWin && evWin.isVisible && evWin.level == NSNormalWindowLevel &&
+            evWin.windowNumber != g_key_window_number) {
+            g_key_window_number = evWin.windowNumber;
+            [[NSNotificationCenter defaultCenter] postNotificationName:NSWindowDidBecomeKeyNotification object:evWin];
+        }
+    }
+    if (event && event.type == NSEventTypeKeyDown &&
+        !(event.modifierFlags & NSEventModifierFlagCommand) &&
+        ![self keyWindow] && evWin && evWin.isVisible) {
+        [evWin sendEvent:event];
+    } else {
+        ((void (*)(id, SEL, NSEvent *))g_orig_sendEvent)(self, _cmd, event);
+    }
     if (event && (event.type == NSEventTypeLeftMouseDown || event.type == NSEventTypeLeftMouseUp ||
                   event.type == NSEventTypeKeyDown || event.type == NSEventTypeMouseMoved)) {
         vmia_schedule_tick(YES);

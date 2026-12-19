@@ -672,6 +672,77 @@ static int64_t linux_darwin_spawn(KernelTask *caller, const DarwinSpawnRequest *
     return received == sizeof(error) ? error : -LINUX_EIO;
 }
 
+static void linux_copy_file_simple(const char *src, const char *dst, mode_t mode) {
+    int in = open(src, O_RDONLY | O_CLOEXEC);
+    if (in < 0) return;
+    int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
+    if (out < 0) { close(in); return; }
+    char buf[16384];
+    ssize_t n;
+    while ((n = read(in, buf, sizeof(buf))) > 0) {
+        ssize_t w = 0;
+        while (w < n) {
+            ssize_t r = write(out, buf + w, (size_t)(n - w));
+            if (r <= 0) { close(in); close(out); return; }
+            w += r;
+        }
+    }
+    close(in);
+    close(out);
+}
+
+static void linux_mkdir_p(const char *path) {
+    char tmp[PATH_MAX];
+    if (snprintf(tmp, sizeof(tmp), "%s", path) >= (int)sizeof(tmp)) return;
+    for (char *p = tmp + 1; *p; ++p) {
+        if (*p == '/') {
+            *p = '\0';
+            (void)mkdir(tmp, 0755);
+            *p = '/';
+        }
+    }
+    (void)mkdir(tmp, 0755);
+}
+
+// Auto-stage VMIACompositor.dylib & VMIAMetal.bundle beside the Linux ARM64 vmia binary into
+// spec->upper so Darwin GUI apps run with zero manual cp / DYLD_INSERT_LIBRARIES boilerplate.
+static int linux_stage_darwin_gui_plugins(const RunSpec *spec) {
+    if (!spec || !spec->gui || !spec->upper || !spec->upper[0]) return 0;
+    char exe[PATH_MAX];
+    ssize_t elen = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+    if (elen <= 0) return 0;
+    exe[elen] = '\0';
+    char *slash = strrchr(exe, '/');
+    if (!slash) return 0;
+    *slash = '\0';
+
+    int staged_comp = 0;
+    char src[PATH_MAX], dst_dir[PATH_MAX], dst[PATH_MAX];
+    if (snprintf(src, sizeof(src), "%s/VMIACompositor.dylib", exe) < (int)sizeof(src) &&
+        access(src, R_OK) == 0 &&
+        snprintf(dst_dir, sizeof(dst_dir), "%s/run/vmia", spec->upper) < (int)sizeof(dst_dir) &&
+        snprintf(dst, sizeof(dst), "%s/VMIACompositor.dylib", dst_dir) < (int)sizeof(dst)) {
+        linux_mkdir_p(dst_dir);
+        linux_copy_file_simple(src, dst, 0755);
+        staged_comp = 1;
+    }
+
+    const char *gpu_opt = debug_option("darwin-gpu");
+    if ((!gpu_opt || strcmp(gpu_opt, "soft") != 0) &&
+        snprintf(src, sizeof(src), "%s/VMIAMetal.bundle/Contents/MacOS/VMIAMetal", exe) < (int)sizeof(src) &&
+        access(src, R_OK) == 0 &&
+        snprintf(dst_dir, sizeof(dst_dir), "%s/System/Library/Extensions/VMIAMetal.bundle/Contents/MacOS", spec->upper) < (int)sizeof(dst_dir) &&
+        snprintf(dst, sizeof(dst), "%s/VMIAMetal", dst_dir) < (int)sizeof(dst)) {
+        linux_mkdir_p(dst_dir);
+        linux_copy_file_simple(src, dst, 0755);
+        if (snprintf(src, sizeof(src), "%s/VMIAMetal.bundle/Contents/Info.plist", exe) < (int)sizeof(src) &&
+            snprintf(dst, sizeof(dst), "%s/System/Library/Extensions/VMIAMetal.bundle/Contents/Info.plist", spec->upper) < (int)sizeof(dst)) {
+            linux_copy_file_simple(src, dst, 0644);
+        }
+    }
+    return staged_comp;
+}
+
 static const DarwinHost *linux_darwin_host(void) {
     static DarwinHost resolved;
     static int ready = 0;
@@ -3796,6 +3867,9 @@ int instance_run(const RunSpec *spec) {
         worker.instance.instance.audio = kernel_audio_new(linux_audio_host(audio));
         if (!worker.instance.instance.audio) fail("cannot initialize /dev/dsp");
     }
+#if defined(__aarch64__)
+    int darwin_gui_compositor_staged = linux_stage_darwin_gui_plugins(spec);
+#endif
     if (spec->gui) {
         char why[160] = "cannot initialize display";
         worker.gui = linux_gui_start(spec->gui, &worker.instance.instance, &self->kernel_files,
@@ -3907,6 +3981,18 @@ int instance_run(const RunSpec *spec) {
         LinuxPreparedProgram *prepared = &self->current_program;
         RunStrings environment;
         if (run_spec_environment(spec, environ, &environment)) fail("cannot allocate the guest's environment");
+#if defined(__aarch64__)
+        if (darwin_gui_compositor_staged) {
+            int has_insert = 0;
+            for (size_t i = 0; i < environment.count; ++i) {
+                if (environment.items[i] && strncmp(environment.items[i], "DYLD_INSERT_LIBRARIES=", 22) == 0) {
+                    has_insert = 1;
+                    break;
+                }
+            }
+            if (!has_insert) (void)run_strings_add(&environment, "DYLD_INSERT_LIBRARIES=/run/vmia/VMIACompositor.dylib");
+        }
+#endif
         // The guest starts in the directory the caller is in when the root is the host's own.
         if (spec->cwd && kernel_files_chdir(&self->kernel_files, spec->cwd)) fail_setting("-w", "is not a directory of the guest");
         int error = kernel_exec_search(&self->kernel_files, path, spec->argv.count, (char *const *)spec->argv.items,

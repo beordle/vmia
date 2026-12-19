@@ -524,6 +524,7 @@ size_t darwin_windowserver_encode_sls_event(const DarwinVirtualEvent *ev, uint32
         off = tlv_i32(out, off, 0x4d, ch);              // char_code
         off = tlv_i32(out, off, 0x4e, ch);              // orig_char_code
         off = tlv_i32(out, off, 0x52, ch);              // unicode_char
+        if (wid) off = tlv_i32(out, off, 0x5b, wid);    // target window id
     } else if (ev->kind == DARWIN_VEV_SCROLL) {
         // Negate Wayland/Linux convention (positive = down/right) to macOS CGEvent (positive = up/left).
         int32_t dy = (int32_t)(-ev->scroll_y);
