@@ -211,7 +211,21 @@ typedef struct {
     uint64_t backing_dev, backing_ino;
 } KernelStat;
 
-enum { KERNEL_FILE_NOUNLINK = 1, KERNEL_FILE_DATAVAULT = 2, KERNEL_FILE_BACKING_ID = 4 };
+// KERNEL_FILE_ACL: the file has an access ACL, which its file system gives as the attribute
+// system.posix_acl_access (core/fs/posix_acl.h; kernel_fs_permission asks for it).
+enum { KERNEL_FILE_NOUNLINK = 1, KERNEL_FILE_DATAVAULT = 2, KERNEL_FILE_BACKING_ID = 4, KERNEL_FILE_ACL = 8 };
+
+// A device number as mknod(2) takes it, Linux's 32-bit encoding (new_decode_dev): 12 bits of
+// major, 20 of minor.
+static inline uint32_t kernel_dev_major(uint64_t dev) { return (uint32_t)((dev >> 8) & 0xfffu); }
+static inline uint32_t kernel_dev_minor(uint64_t dev) { return (uint32_t)((dev & 0xffu) | ((dev >> 12) & 0xfff00u)); }
+
+// The device a special file is: st_rdev (huge_encode_dev) and statx's pair.
+static inline void kernel_stat_set_rdev(KernelStat *out, uint32_t major, uint32_t minor) {
+    out->rdev_major = major;
+    out->rdev_minor = minor;
+    out->rdev = (uint64_t)(minor & 0xffu) | ((uint64_t)major << 8) | ((uint64_t)(minor & ~0xffu) << 12);
+}
 
 typedef struct {
     int64_t f_type;

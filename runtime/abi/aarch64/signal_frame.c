@@ -109,10 +109,10 @@ static GuestRestart restart_kind(uint64_t number) {
         return GUEST_RESTART_NEVER;
     // fcntl, ioctl, flock, openat, read, write, readv, writev, pread64, pwrite64, preadv, pwritev,
     // waitid, futex, accept, connect, sendto, recvfrom, sendmsg, recvmsg, accept4, recvmmsg, wait4, sendmmsg,
-    // truncate
+    // truncate, mq_timedsend, mq_timedreceive
     case 25: case 29: case 32: case 56: case 63: case 64: case 65: case 66: case 67: case 68: case 69: case 70:
     case 95: case 98: case 202: case 203: case 206: case 207: case 211: case 212: case 242: case 243: case 260: case 269:
-    case 45:
+    case 45: case 182: case 183:
         return GUEST_RESTART_SA_RESTART;
     default:
         return GUEST_RESTART_NO_HANDLER; // ppoll, pselect6, nanosleep, epoll_pwait, rt_sigsuspend, ...

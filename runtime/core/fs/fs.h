@@ -92,6 +92,7 @@ struct Instance;
 // an overlay's own entries), whose files are the file system's default owner's.
 typedef struct {
     uint32_t uid, gid;
+    uint32_t umask; // the caller's, for a file system with KernelFsOps.posix_acl; 0 for another
 } KernelNewOwner;
 
 typedef struct KernelFsOps {
@@ -240,6 +241,11 @@ typedef struct KernelFsOps {
     // about an open file) runs again holding the tables alone (core/fd/files.h,
     // kernel_files_may_use); the calls that do not reach it are not affected.
     uint8_t concurrent;
+    // Nonzero: its files may have POSIX ACLs (Linux's SB_POSIXACL; core/fs/posix_acl.h). core/
+    // then gives a call that makes a file the mode without the caller's umask, and the umask in
+    // KernelNewOwner: the file system takes it off unless the directory's default ACL decides the
+    // new file's permissions (posix_acl_create).
+    uint8_t posix_acl;
 } KernelFsOps;
 
 // A file system with the node of the directory that stands for its root: a layer of an overlay
@@ -290,6 +296,14 @@ const char *kernel_path_below(const char *path, const char *prefix);
 // the thread's file-system ids, groups and capabilities (core/task/cred.h). Returns 0 or -LINUX_EACCES.
 enum { KERNEL_ACCESS_EXECUTE = 1, KERNEL_ACCESS_WRITE = 2, KERNEL_ACCESS_READ = 4 };
 int kernel_fs_permitted(uint32_t mode, uint32_t uid, uint32_t gid, unsigned access);
+
+// generic_permission for core/: whether `status`, the stat of `path` under `dir` of the file system
+// `ops` and `fs`, grants `cred` every access in `access` (KERNEL_MAY_*), by its mode or, where the
+// file system reports an access ACL (KERNEL_FILE_ACL), by the ACL it gives as getxattr's
+// system.posix_acl_access, which it is asked for only then. 0 or -LINUX_EACCES.
+struct KernelCredentials;
+int kernel_fs_permission(const struct KernelCredentials *cred, const KernelFsOps *ops, void *fs, KernelFsNode dir,
+                         const char *path, int nofollow, const KernelStat *status, unsigned access);
 
 // Walking a path inside a file system, the part every file system that follows symbolic links
 // shares (KernelFsOps: links are the file system's to follow). The walk hands out the

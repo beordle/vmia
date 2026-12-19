@@ -933,7 +933,7 @@ static int read_address(const GuestSockets *sockets, uint64_t address, uint64_t 
 int kernel_unix_path_node(const KernelPath *path, uint32_t umask, int bind, KernelStat *status) {
     const KernelMount *mount = path->mount;
     if (bind) {
-        int error = kernel_files_mknod(path, MODE_SOCKET | (0777 & ~umask), 0);
+        int error = kernel_files_mknod(path, MODE_SOCKET | 0777, 0, umask);
         if (error) return error == -LINUX_EEXIST ? -LINUX_EADDRINUSE : error;
     }
     if (!mount->ops->stat) return -LINUX_ENOENT;

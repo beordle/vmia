@@ -343,7 +343,7 @@ int64_t kernel_path_resolve(KernelTask *task, int dirfd, uint64_t path_address, 
 | `sys_statfs` | 经 `abi->encode_statfs` 编码 | `statfs`，**针对目标路径**（mac 现在用的是 cwd，891 行） |
 | `sys_readlinkat` | 结果截断不加终止符。`/proc/self/exe`、`/proc/self/fd/N` 由 procfs 自己实现，后者用文件的 `ops->describe` | `readlink` |
 | `sys_mkdirat` | 应用 umask | `mkdir` |
-| `sys_mknodat` | 应用 umask；普通文件模式改走 `open(O_CREAT|O_EXCL)`（mac 现在返回 `EPERM`）；FIFO 交给文件系统；字符设备和块设备返回 `EPERM` | `mknod` |
+| `sys_mknodat` | 普通文件模式改走 `open(O_CREAT|O_EXCL)`；FIFO、套接字交给文件系统；字符设备和块设备要 `CAP_MKNOD`（0:0 的字符设备是 overlayfs 的 whiteout，不要），文件系统能存设备号时成功（tmpfs，第 15 节），否则 `EPERM`。umask 由 core 扣掉，或交给记 ACL 的文件系统（`KernelFsOps.posix_acl`） | `mknod` |
 | `sys_unlinkat` | 标志校验 | `unlink` |
 | `sys_renameat2` | 标志校验；两端不在同一个挂载返回 `EXDEV` | `rename` |
 | `sys_linkat` | 标志校验；两端不在同一个挂载返回 `EXDEV` | `link` |
@@ -908,11 +908,34 @@ worker 一致；改之前 worker 按描述符查时不报挂载号。
 时重新打开，自然得到挂载；经 bind 挂载打开的 tmpfs 文件恢复后记成该 tmpfs 自己的挂载。路径解析里对缺失目录的
 字面回退（`fallback_may_hold`）是挂载点下没有目录时的需要，与文件的挂载无关，没有动。
 
+### 魔术链接打开新的打开描述（`open_link_target`，`core/fs/procfs.c`）
+
+Linux 里打开 `/proc/PID/exe`、`/proc/PID/fd/N` 是沿链接走到它的 `struct path`，再 `do_dentry_open` 一个
+**新的** `struct file`：文件位置、状态标志各自独立。原来这里把链接指向的打开描述本身（`.existing`）交回
+去，于是两次打开 `/proc/self/exe` 共用一个文件位置：第二次读从第一次读完的地方开始（复制自己的程序
+读到 0 字节，再 `execve` 它得 `ENOEXEC`），`/proc/self/fd/N` 打开的宿主文件也一样。
+
+现在 procfs 的 `open_link_target` 先问文件自己的 `KernelFileOps.reopen`（从同一个对象打开一个新的打开描
+述，带新的标志），挂载号和是否挂载根照抄；socket 没有新的打开可言，仍得 `O_PATH` 一样的描述；没有
+`reopen` 的文件退回原来的共用。`/proc/PID/exe` 带 `O_NOFOLLOW` 打开得到链接本身，仍是共用。
+
+宿主文件的 `reopen`（`host/posix/host_file.c` 的 `reopen_file`，原来只给无名管道用）对普通文件和管道都打开
+宿主的 `/proc/self/fd/<fd>`：宿主内核做的正是 Linux 自己的那一步，权限也照它的规则（只读打开的文件不能
+借此以写方式打开）。属主记录、`read_owner`、挂载前缀随新描述复制；普通文件去掉 `O_CREAT`、`O_EXCL`。
+worker 被关进笼子而自己不开路径时（没有 Landlock，45-sandbox.md），这一步由 broker 做（`BIO_REOPEN`）。
+目录、设备和其它类型答 `ENOSYS`，退回共用。macOS 和 Windows 没有 `reopen`，仍共用（与以前相同）。
+
+check L 的 `shadow-file-mount` 测 `exe-new-description`、`fd-link-new-description`。
+
 ### 目录的 `getdents`、procfs 的 `lseek`
 
 `getdents` 的长度按 `unsigned int` 读，超过 `INT32_MAX` 是 `EINVAL`；缓冲区可写的前缀为 0 是 `EFAULT`，放不下
 一个条目而缓冲区本来更大（只是后面不可写）也是 `EFAULT`，和 Linux 的 `filldir` 一样。procfs 的生成文件
 `SEEK_END` 是 `EINVAL`（`seq_lseek`），目录的 `SEEK_END` 按大小 0 算（`generic_file_llseek`）。
+
+### 描述符关闭时的 `flush`
+
+`KernelFileOps.flush` 对应 Linux 的 `f_op->flush`：每关掉一个描述符就调用一次，不论这个打开描述还有没有别的描述符或进程引用它（`close` 只在最后一个引用走时调用）。`fd_table.c` 里关描述符的三处（`close`、`dup2` 覆盖、`exec` 的 `CLOEXEC`）都经过 `descriptor_closed`，它先放掉这个进程在该文件上的记录锁（POSIX 锁在任何一次关闭时都放，原来就是这样），再调 `flush`。目前只有 POSIX 消息队列用它：登记了 `mq_notify` 的进程关掉队列的任何一个描述符，登记就撤销（28-sysv-ipc.md 5.3）。
 
 ## 收尾：删除 `GuestOperation`（阶段 4 之后）
 

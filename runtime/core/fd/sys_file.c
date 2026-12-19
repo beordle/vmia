@@ -333,6 +333,15 @@ enum { NO_PARENT = 1 };
 // The stat of the directory that holds the last component of `path`: 0, an error, or NO_PARENT
 // for a path that names its start directory itself (a mount's root), whose parent core/ does not
 // know here.
+// The directory that holds `path`'s last component, relative to path->node, into `out`
+// (KERNEL_PATH_MAX): "" when it is path->node itself.
+static void parent_rest(const KernelPath *path, char *out) {
+    strcpy(out, path->rest);
+    char *slash = strrchr(out, '/');
+    if (slash) *slash = 0;
+    else out[0] = 0;
+}
+
 static int stat_parent(const KernelPath *path, KernelStat *out) {
     if (!*path->rest) return NO_PARENT;
     if (path->has_status && !strchr(path->rest, '/')) {
@@ -345,10 +354,7 @@ static int stat_parent(const KernelPath *path, KernelStat *out) {
     *parent = *path;
     parent->node_owned = 0;
     parent->trailing_slash = 0;
-    strcpy(parent->buffer, path->rest);
-    char *slash = strrchr(parent->buffer, '/');
-    if (slash) *slash = 0;
-    else parent->buffer[0] = 0;
+    parent_rest(path, parent->buffer);
     parent->rest = parent->buffer;
     int error = stat_resolved(parent, 0, out);
     free(parent);
@@ -357,6 +363,16 @@ static int stat_parent(const KernelPath *path, KernelStat *out) {
 
 // Whether a file the caller makes is the standard user's anyway, whatever its directory: the
 // common case of the instance's own user making files (kernel_cred_new_owner).
+// Permission `access` (KERNEL_MAY_*) in the directory `dir` that holds `path`'s last component,
+// its access ACL included (kernel_fs_permission).
+static int dir_permission(const KernelPath *path, const KernelStat *dir, unsigned access) {
+    if (!(dir->file_flags & KERNEL_FILE_ACL))
+        return kernel_cred_permission(caller(), dir->mode, dir->uid, dir->gid, access);
+    char rest[KERNEL_PATH_MAX];
+    parent_rest(path, rest);
+    return kernel_fs_permission(caller(), path->mount->ops, path->mount->fs, path->node, rest, 0, dir, access);
+}
+
 static int plain_owner(const KernelCredentials *cred) {
     const KernelIdentity *standard = kernel_identity();
     return cred->fsuid == standard->uid && cred->fsgid == standard->gid;
@@ -375,7 +391,7 @@ static int check_create(const KernelPath *path, KernelStat *dir, int *have_dir) 
     if (error) return error;
     *have_dir = 1;
     if (kernel_cred_overrides(cred)) return 0;
-    error = kernel_cred_may_create(cred, dir);
+    error = dir_permission(path, dir, KERNEL_MAY_WRITE | KERNEL_MAY_EXECUTE);
     // An entry that is there already is the call's to report (EEXIST for mkdir, as Linux finds it
     // before it checks the directory: `mkdir -p /tmp/x` by a user who cannot write /).
     KernelStat existing;
@@ -387,7 +403,17 @@ static int check_create(const KernelPath *path, KernelStat *dir, int *have_dir) 
 // group (kernel_cred_new_owner), which may also set or clear the set-group-ID bit of *mode (a type
 // and permission bits). The file system makes the file with it, as Linux's inode_init_owner.
 static void new_owner(const KernelStat *dir, int have_dir, uint32_t *mode, KernelNewOwner *out) {
+    out->umask = 0;
     kernel_cred_new_owner(caller(), have_dir ? dir : NULL, mode, &out->uid, &out->gid);
+}
+
+// The permission bits a call that makes a file gives the file system (vfs_prepare_mode): `mode`
+// without the caller's `umask`, but where the file system keeps ACLs, which takes it off itself
+// unless the directory's default ACL decides (KernelFsOps.posix_acl); `owner` then carries it.
+static uint32_t prepare_mode(const KernelPath *path, uint32_t mode, uint32_t umask, KernelNewOwner *owner) {
+    if (!path->mount->ops->posix_acl) return mode & ~(umask & 0777);
+    owner->umask = umask & 0777;
+    return mode;
 }
 
 // stamp_owner of a file made with no name (open(O_TMPFILE)) with `made` (07777), through the open
@@ -414,8 +440,9 @@ static int check_delete(const KernelPath *path) {
     int error = stat_parent(path, &dir);
     if (error == NO_PARENT) return 0;
     if (error) return error == -LINUX_ENOENT ? 0 : error;
-    if (stat_resolved(path, 1, &victim)) return kernel_cred_may_create(caller(), &dir);
-    return kernel_cred_may_delete(caller(), &dir, &victim);
+    error = dir_permission(path, &dir, KERNEL_MAY_WRITE | KERNEL_MAY_EXECUTE);
+    if (error || stat_resolved(path, 1, &victim)) return error;
+    return kernel_cred_sticky(caller(), &dir, &victim);
 }
 
 // A NULL entry checks whether the operation can be restricted by the current policy.
@@ -531,7 +558,11 @@ static int check_open(const KernelPath *path, uint64_t kflags, int nofollow, int
                       int *have_dir) {
     *creating = *have_dir = 0;
     // A whole path is resolved for a caller that needs no check (core/fd/files.c, "Whole paths").
-    if (path->whole || decides_itself(path) || (!(kflags & KOPEN_CREAT) && unchecked(path, 0))) return 0;
+    if (path->whole || decides_itself(path)) return 0;
+    unsigned access = search ? KERNEL_MAY_EXECUTE : open_access(kflags);
+    // A device node on a nodev mount opens no device, whoever asks (may_open; O_PATH asks nothing).
+    int nodev = (path->mount->flags & KERNEL_MOUNT_NODEV) && access && !search;
+    if (!nodev && !(kflags & KOPEN_CREAT) && unchecked(path, 0)) return 0;
     KernelStat status;
     int error = stat_resolved(path, nofollow, &status);
     if (error == -LINUX_ENOENT && (kflags & KOPEN_CREAT)) {
@@ -541,18 +572,20 @@ static int check_open(const KernelPath *path, uint64_t kflags, int nofollow, int
     if (error == KERNEL_RESTART_EXCLUSIVE) return error;
     if (error) return 0; // the open reports it
     if ((kflags & (KOPEN_CREAT | KOPEN_EXCL)) == (KOPEN_CREAT | KOPEN_EXCL)) return 0; // EEXIST
-    unsigned access = search ? KERNEL_MAY_EXECUTE : open_access(kflags);
     if (!access) return 0;
     uint32_t type = status.mode & MODE_TYPE;
     if (type == MODE_DIRECTORY && (access & KERNEL_MAY_WRITE)) return 0; // EISDIR, the open's
     if (type == MODE_LINK) return 0; // O_NOFOLLOW: ELOOP, the open's
+    if (nodev && (type == MODE_CHARACTER || type == MODE_BLOCK)) return -LINUX_EACCES;
+    if (!(kflags & KOPEN_CREAT) && unchecked(path, 0)) return 0;
     if (path->mount->ops->access) {
         // The file system decides, as Linux's inode permission does in generic_permission's place.
         int decided = path->mount->ops->access(path->mount->fs, path->node, path->rest, nofollow, access);
         if (decided != KERNEL_FS_ACCESS_BY_MODE) return decided;
     }
     if (kernel_cred_overrides(caller())) return 0;
-    return kernel_cred_permission(caller(), status.mode, status.uid, status.gid, access);
+    return kernel_fs_permission(caller(), path->mount->ops, path->mount->fs, path->node, path->rest, nofollow, &status,
+                                access);
 }
 
 // ---- Calls by path ------------------------------------------------------------------------------
@@ -614,8 +647,7 @@ int64_t kernel_files_openat_guarded(KernelFiles *files, const GuestMemory *memor
     if (kflags & KOPEN_TMPFILE_BIT)
         return path_flags ? -LINUX_EOPNOTSUPP : open_tmpfile(files, memory, args);
     if (kflags & KOPEN_PATH) kflags &= KOPEN_PATH | KOPEN_DIRECTORY | KOPEN_NOFOLLOW | KOPEN_CLOEXEC;
-    uint32_t mode = kflags & KOPEN_CREAT
-        ? sandbox_creation_mode((uint32_t)args[3] & 07777 & ~kernel_files_umask(files)) : 0;
+    uint32_t mode = kflags & KOPEN_CREAT ? sandbox_creation_mode((uint32_t)args[3] & 07777) : 0;
     // O_CREAT with O_EXCL makes the name, so a link there is not followed, as O_NOFOLLOW.
     int exclusive = (kflags & (KOPEN_CREAT | KOPEN_EXCL)) == (KOPEN_CREAT | KOPEN_EXCL);
     unsigned follow = (kflags & KOPEN_NOFOLLOW) || exclusive ? 0 : KERNEL_PATH_FOLLOW;
@@ -681,7 +713,10 @@ again:
     // Whoever an O_CREAT makes the file for, from the moment it has its name (KernelNewOwner).
     KernelNewOwner owner;
     uint32_t made = KERNEL_S_IFREG | mode;
-    if (open_flags & KOPEN_CREAT) new_owner(&dir, have_dir, &made, &owner);
+    if (open_flags & KOPEN_CREAT) {
+        new_owner(&dir, have_dir, &made, &owner);
+        made = KERNEL_S_IFREG | prepare_mode(&path, made & 07777, kernel_files_umask(files), &owner);
+    }
     if (!error && create_only) {
         error = open_new_file(&path, open_flags, made & 07777, &owner, &opened);
     } else if (!error) {
@@ -856,7 +891,9 @@ static int sandbox_access_data(KernelFiles *files, int fd, const char *name, uin
     return error;
 }
 
-static int access_by_mode(const KernelMount *mount, const KernelStat *status, unsigned mode, uint64_t flags) {
+// access(2)'s answer for `status`, of `path` (NULL: a file without one, AT_EMPTY_PATH's).
+static int access_by_mode(const KernelPath *path, const KernelMount *mount, const KernelStat *status, unsigned mode,
+                          uint64_t flags) {
     if ((mode & ACCESS_WRITE) && mount && (mount->flags & KERNEL_MOUNT_READ_ONLY)) return -LINUX_EROFS;
     // access(2) asks with the real ids, and the capabilities they bring, unless AT_EACCESS
     // (faccessat's access_override_creds).
@@ -866,7 +903,9 @@ static int access_by_mode(const KernelMount *mount, const KernelStat *status, un
         cred.fsgid = cred.gid;
         if (!(cred.securebits & KERNEL_SECBIT_NOROOT)) cred.cap_effective = cred.uid ? 0 : cred.cap_permitted;
     }
-    return kernel_cred_permission(&cred, status->mode, status->uid, status->gid, (unsigned)mode);
+    if (!path) return kernel_cred_permission(&cred, status->mode, status->uid, status->gid, (unsigned)mode);
+    return kernel_fs_permission(&cred, path->mount->ops, path->mount->fs, path->node, path->rest,
+                                (flags & KERNEL_AT_SYMLINK_NOFOLLOW) != 0, status, mode);
 }
 
 static int64_t sys_accessat(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
@@ -901,7 +940,12 @@ static int64_t sys_accessat(KernelFiles *files, const GuestMemory *memory, const
                                                       (args[3] & KERNEL_AT_SYMLINK_NOFOLLOW) != 0, (unsigned)mode);
             } else if (leaf.mode) {
                 result = path.trailing_slash && !is_directory(&leaf) ? -LINUX_ENOTDIR :
-                         access_by_mode(path.mount, &leaf, (unsigned)mode, args[3]);
+                         access_by_mode(&path, path.mount, &leaf, (unsigned)mode, args[3]);
+            } else if (!stat_resolved(&path, (args[3] & KERNEL_AT_SYMLINK_NOFOLLOW) != 0, &leaf) &&
+                       (leaf.file_flags & KERNEL_FILE_ACL)) {
+                // An access ACL is the file system's to give, through the path.
+                result = path.trailing_slash && !is_directory(&leaf) ? -LINUX_ENOTDIR :
+                         access_by_mode(&path, path.mount, &leaf, (unsigned)mode, args[3]);
             }
             kernel_path_release(&path);
             if (result != KERNEL_FS_ACCESS_BY_MODE) return result;
@@ -911,7 +955,7 @@ static int64_t sys_accessat(KernelFiles *files, const GuestMemory *memory, const
     const KernelMount *mount;
     int error = stat_at(files, memory, args[0], args[1], args[3], &status, &mount);
     if (error || !mode) return error;
-    return access_by_mode(mount, &status, (unsigned)mode, args[3]);
+    return access_by_mode(NULL, mount, &status, (unsigned)mode, args[3]);
 }
 
 static int64_t sys_statfs(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
@@ -978,7 +1022,7 @@ static int resolve_change(KernelFiles *files, const GuestMemory *memory, uint64_
     return error;
 }
 
-int kernel_files_mkdir(const KernelPath *path, uint32_t mode) {
+int kernel_files_mkdir(const KernelPath *path, uint32_t mode, uint32_t umask) {
     const KernelMount *mount = path->mount;
     KernelStat dir;
     int have_dir;
@@ -989,6 +1033,7 @@ int kernel_files_mkdir(const KernelPath *path, uint32_t mode) {
     mode = MODE_DIRECTORY | sandbox_creation_mode(mode & 01777);
     KernelNewOwner owner;
     new_owner(&dir, have_dir, &mode, &owner);
+    mode = (mode & ~07777u) | prepare_mode(path, mode & 07777, umask, &owner);
     if (!error)
         error = mount->ops->mkdir ? mount->ops->mkdir(mount->fs, path->node, path->rest, mode & 07777, &owner)
                                   : -LINUX_EPERM;
@@ -1000,12 +1045,12 @@ static int64_t sys_mkdirat(KernelFiles *files, const GuestMemory *memory, const 
     KernelPath path;
     int error = resolve_change(files, memory, args[0], args[1], KERNEL_PATH_ENTRY, &path);
     if (error) return error == -LINUX_EBUSY ? -LINUX_EEXIST : error;
-    error = kernel_files_mkdir(&path, (uint32_t)args[2] & 07777 & ~kernel_files_umask(files));
+    error = kernel_files_mkdir(&path, (uint32_t)args[2] & 07777, kernel_files_umask(files));
     kernel_path_release(&path);
     return error;
 }
 
-int kernel_files_mknod(const KernelPath *path, uint32_t mode, uint64_t device) {
+int kernel_files_mknod(const KernelPath *path, uint32_t mode, uint64_t device, uint32_t umask) {
     const KernelMount *mount = path->mount;
     if (read_only(path)) return -LINUX_EROFS;
     if (!*path->rest && path->node.handle == mount->root.handle) return -LINUX_EEXIST;
@@ -1019,6 +1064,7 @@ int kernel_files_mknod(const KernelPath *path, uint32_t mode, uint64_t device) {
     }
     KernelNewOwner owner;
     new_owner(&dir, have_dir, &mode, &owner);
+    mode = (mode & ~07777u) | prepare_mode(path, mode & 07777, umask, &owner);
     if (!error)
         error = mount->ops->mknod ? mount->ops->mknod(mount->fs, path->node, path->rest, mode, device, &owner)
                                   : -LINUX_EPERM;
@@ -1028,7 +1074,7 @@ int kernel_files_mknod(const KernelPath *path, uint32_t mode, uint64_t device) {
 
 static int64_t sys_mknodat(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
     uint32_t type = (uint32_t)args[2] & MODE_TYPE;
-    uint32_t mode = (uint32_t)args[2] & 07777 & ~kernel_files_umask(files);
+    uint32_t mode = (uint32_t)args[2] & 07777;
     switch (type) {
     case 0:
     case MODE_REGULAR: {
@@ -1041,14 +1087,17 @@ static int64_t sys_mknodat(KernelFiles *files, const GuestMemory *memory, const 
         break;
     case MODE_CHARACTER:
     case MODE_BLOCK:
-        return -LINUX_EPERM;
+        // A device node asks CAP_MKNOD (vfs_mknod), but overlayfs's whiteout, the character device 0:0.
+        if ((type == MODE_BLOCK || (uint32_t)args[3]) && !kernel_cred_capable(caller(), KERNEL_CAP_MKNOD))
+            return -LINUX_EPERM;
+        break;
     default:
         return -LINUX_EINVAL;
     }
     KernelPath path;
     int error = resolve_change(files, memory, args[0], args[1], KERNEL_PATH_ENTRY, &path);
     if (error) return error == -LINUX_EBUSY ? -LINUX_EEXIST : error;
-    error = kernel_files_mknod(&path, type | mode, args[3]);
+    error = kernel_files_mknod(&path, type | mode, args[3], kernel_files_umask(files));
     kernel_path_release(&path);
     return error;
 }
@@ -1938,16 +1987,17 @@ static int set_open_flags(const GuestFdResource *resource, unsigned flags) {
 // (kernel_mode_without_privs), unless the caller has CAP_FSETID, for a file system that does not
 // do it itself in the change (KernelFileOps.removes_privs): a host's file, whose mode the host
 // orders and core/ cannot change in the same step. Linux drops them in the change itself, which no
-// owner check stands in front of: a file system that refuses this chmod leaves them.
+// owner check stands in front of: a file system that refuses this chmod leaves them. The file's
+// capabilities go too, whoever the caller (security_inode_killpriv, ATTR_KILL_PRIV).
 static void remove_privs(const GuestFdResource *resource) {
     const KernelFileOps *ops = resource->ops;
     KernelStat status;
-    if (!ops || ops->removes_privs || !ops->chmod || stat_resource(resource, &status) ||
-        (status.mode & MODE_TYPE) != MODE_REGULAR)
+    if (!ops || ops->removes_privs || stat_resource(resource, &status) || (status.mode & MODE_TYPE) != MODE_REGULAR)
         return;
     uint32_t mode = kernel_mode_without_privs(status.mode);
-    if (mode != (status.mode & 07777) && !kernel_cred_capable(caller(), KERNEL_CAP_FSETID))
+    if (ops->chmod && mode != (status.mode & 07777) && !kernel_cred_capable(caller(), KERNEL_CAP_FSETID))
         (void)ops->chmod(resource->metadata, mode);
+    if (ops->xattr) (void)ops->xattr(resource->metadata, KXATTR_REMOVE, KERNEL_FCAPS_XATTR, NULL, 0, 0);
 }
 
 static int64_t sys_ftruncate(KernelFiles *files, const uint64_t args[6]) {
@@ -2607,6 +2657,123 @@ static int xattr_name(const GuestMemory *memory, uint64_t address, char *out) {
     return error;
 }
 
+// An attribute call on the file args[0] names (a descriptor, or a path with args[5]), with its
+// name and value or list already in core's memory (`buffer`, `size`).
+static int64_t xattr_at(KernelFiles *files, const GuestMemory *memory, KernelFileCall op, const uint64_t args[6],
+                        const char *name, unsigned char *buffer, size_t size) {
+    int64_t result;
+    const int writing = op == KFILE_SETXATTR || op == KFILE_REMOVEXATTR;
+    const int restricted = writing && sandbox_named_path_access(KERNEL_DARWIN_SANDBOX_WRITE_XATTR, NULL, 0, name);
+    const int restricted_list = op == KFILE_LISTXATTR && sandbox_path_access(KERNEL_DARWIN_SANDBOX_READ_XATTR, NULL, 0);
+    // These attributes may change an ACL on the filesystem backing the guest path.
+    const int acl = writing && (!strcmp(name, "com.apple.system.Security") ||
+        !strcmp(name, "system.posix_acl_access") || !strcmp(name, "system.posix_acl_default"));
+    const int restricted_acl = acl && sandbox_path_access(KERNEL_DARWIN_SANDBOX_WRITE_ACL, NULL, 0);
+    if (args[5] == KFILE_XATTR_FD) {
+        const GuestFdResource *file = guest_fd_get(files->table, (int)args[0]);
+        if (!file) return -LINUX_EBADF;
+        if (op == KFILE_GETXATTR && file->ops && file->ops->getxattr)
+            return get_open_xattr(files, file, name, buffer, size);
+        result = sandbox_open_file_access(files, writing ? KERNEL_DARWIN_SANDBOX_WRITE_XATTR
+                                                         : KERNEL_DARWIN_SANDBOX_READ_XATTR, file, NULL, name);
+        if (!result && restricted_acl)
+            result = sandbox_open_file_access(files, KERNEL_DARWIN_SANDBOX_WRITE_ACL, file, NULL, NULL);
+        if (result) return result;
+        if (file->ops && file->ops->xattr) {
+            KernelXattrOperation operation = op == KFILE_SETXATTR ? KXATTR_SET : op == KFILE_GETXATTR ? KXATTR_GET
+                                           : op == KFILE_LISTXATTR ? KXATTR_LIST : KXATTR_REMOVE;
+            return file->ops->xattr(file->metadata, operation, name, buffer, size, (unsigned)args[4]);
+        }
+    }
+    KernelPath path;
+    int nofollow;
+    int error = xattr_file(files, memory, args, &path, &nofollow);
+    if (error) return error;
+    if (restricted) error = sandbox_metadata_path(KERNEL_DARWIN_SANDBOX_WRITE_XATTR, &path, &nofollow, name);
+    if (!error && restricted_acl) error = sandbox_metadata_path(KERNEL_DARWIN_SANDBOX_WRITE_ACL, &path, &nofollow, NULL);
+    if (!error && restricted_list) error = sandbox_metadata_path(KERNEL_DARWIN_SANDBOX_READ_XATTR, &path, &nofollow, NULL);
+    if (error) {
+        kernel_path_release(&path);
+        return error;
+    }
+    const KernelFsOps *ops = path.mount->ops;
+    void *fs = path.mount->fs;
+    result = -LINUX_EOPNOTSUPP;
+    switch (op) {
+    case KFILE_SETXATTR:
+        if (read_only(&path)) result = -LINUX_EROFS;
+        else if (ops->setxattr) result = ops->setxattr(fs, path.node, path.rest, nofollow, name, buffer, size, (int)args[4]);
+        break;
+    case KFILE_GETXATTR:
+        result = get_path_xattr(files, &path, name, buffer, size);
+        break;
+    case KFILE_LISTXATTR:
+        if (ops->listxattr) result = ops->listxattr(fs, path.node, path.rest, nofollow, (char *)buffer, size);
+        break;
+    default:
+        if (read_only(&path)) result = -LINUX_EROFS;
+        else if (ops->removexattr) result = ops->removexattr(fs, path.node, path.rest, nofollow, name);
+        break;
+    }
+    kernel_path_release(&path);
+    return result;
+}
+
+// security.capability (core/task/cred.h), as Linux's commoncap does it around every file system:
+// a value is taken only from a caller with CAP_SETFCAP, revision 2 or 3, and kept with its root id
+// canonical (cap_convert_nscap): revision 2 as it is from the initial user namespace, otherwise
+// revision 3 with the root id the caller named (0 for revision 2) seen from the initial one. Read
+// back (cap_inode_getsecurity), a revision 3 value whose root id is the reader's root reads as
+// revision 2, one whose root id the reader sees as another id with that id, and one the reader
+// cannot see as stored. Removing it takes CAP_SETFCAP too (cap_inode_removexattr).
+static int fcaps_convert_set(unsigned char *value, size_t *size) {
+    if (!kernel_cred_capable(caller(), KERNEL_CAP_SETFCAP)) return -LINUX_EPERM;
+    KernelFileCaps caps;
+    if (kernel_fcaps_decode(value, *size, &caps)) return -LINUX_EINVAL;
+    KernelTask *task = kernel_current;
+    int namespaced = task && kernel_task_cred(task)->user_namespace;
+    if (*size == KERNEL_FCAPS_SIZE_V2 && !namespaced) return 0;
+    uint32_t rootid = task ? kernel_cred_canonical_id(task, KERNEL_UID_MAP, caps.rootid) : caps.rootid;
+    if (rootid == UINT32_MAX) return -LINUX_EINVAL;
+    *size = kernel_fcaps_encode(&caps, 0, rootid, value);
+    return 0;
+}
+
+static size_t fcaps_convert_get(unsigned char *value, size_t size) {
+    KernelFileCaps caps;
+    if (kernel_fcaps_decode(value, size, &caps) || size != KERNEL_FCAPS_SIZE_V3) return size;
+    KernelTask *task = kernel_current;
+    uint32_t root = task ? kernel_cred_canonical_id(task, KERNEL_UID_MAP, 0) : 0;
+    if (caps.rootid == root) return kernel_fcaps_encode(&caps, 1, 0, value);
+    uint32_t seen = task ? kernel_cred_guest_id(task, KERNEL_UID_MAP, caps.rootid) : caps.rootid;
+    if (seen == KERNEL_OVERFLOW_ID && kernel_cred_canonical_id(task, KERNEL_UID_MAP, seen) != caps.rootid)
+        return size; // not an id of the reader's namespace
+    return kernel_fcaps_encode(&caps, 0, seen, value);
+}
+
+static int64_t fcaps_xattr(KernelFiles *files, const GuestMemory *memory, KernelFileCall op, const uint64_t args[6],
+                           unsigned char *buffer, size_t size) {
+    if (op == KFILE_REMOVEXATTR)
+        return kernel_cred_capable(caller(), KERNEL_CAP_SETFCAP)
+                   ? xattr_at(files, memory, op, args, KERNEL_FCAPS_XATTR, buffer, size) : -LINUX_EPERM;
+    if (op == KFILE_SETXATTR) {
+        unsigned char value[KERNEL_FCAPS_MAX];
+        if (size > sizeof(value)) return -LINUX_EINVAL;
+        memcpy(value, buffer, size);
+        int error = fcaps_convert_set(value, &size);
+        return error ? error : xattr_at(files, memory, op, args, KERNEL_FCAPS_XATTR, value, size);
+    }
+    // Read whole, converted, then as much as the caller asked for.
+    unsigned char value[KERNEL_FCAPS_MAX];
+    int64_t got = xattr_at(files, memory, op, args, KERNEL_FCAPS_XATTR, value, sizeof(value));
+    if (got == -LINUX_ERANGE) got = -LINUX_EINVAL; // a stored value longer than any revision
+    if (got < 0) return got;
+    size_t length = fcaps_convert_get(value, (size_t)got);
+    if (size && length > size) return -LINUX_ERANGE;
+    if (size) memcpy(buffer, value, length);
+    return (int64_t)length;
+}
+
 static int64_t sys_xattr(KernelFiles *files, const GuestMemory *memory, KernelFileCall op, const uint64_t args[6]) {
     char name[KXATTR_NAME_MAX + 1] = "";
     int error = op == KFILE_LISTXATTR ? 0 : xattr_name(memory, args[1], name);
@@ -2634,72 +2801,8 @@ static int64_t sys_xattr(KernelFiles *files, const GuestMemory *memory, KernelFi
         free(buffer);
         return -LINUX_EPERM;
     }
-    int64_t result;
-    const int writing = op == KFILE_SETXATTR || op == KFILE_REMOVEXATTR;
-    const int restricted = writing && sandbox_named_path_access(KERNEL_DARWIN_SANDBOX_WRITE_XATTR, NULL, 0, name);
-    const int restricted_list = op == KFILE_LISTXATTR && sandbox_path_access(KERNEL_DARWIN_SANDBOX_READ_XATTR, NULL, 0);
-    // These attributes may change an ACL on the filesystem backing the guest path.
-    const int acl = writing && (!strcmp(name, "com.apple.system.Security") ||
-        !strcmp(name, "system.posix_acl_access") || !strcmp(name, "system.posix_acl_default"));
-    const int restricted_acl = acl && sandbox_path_access(KERNEL_DARWIN_SANDBOX_WRITE_ACL, NULL, 0);
-    if (args[5] == KFILE_XATTR_FD) {
-        const GuestFdResource *file = guest_fd_get(files->table, (int)args[0]);
-        if (!file) {
-            result = -LINUX_EBADF;
-            goto finish;
-        }
-        if (op == KFILE_GETXATTR && file->ops && file->ops->getxattr) {
-            result = get_open_xattr(files, file, name, buffer, size);
-            goto finish;
-        }
-        result = sandbox_open_file_access(files, writing ? KERNEL_DARWIN_SANDBOX_WRITE_XATTR
-                                                         : KERNEL_DARWIN_SANDBOX_READ_XATTR, file, NULL, name);
-        if (!result && restricted_acl)
-            result = sandbox_open_file_access(files, KERNEL_DARWIN_SANDBOX_WRITE_ACL, file, NULL, NULL);
-        if (result) goto finish;
-        if (file->ops && file->ops->xattr) {
-            KernelXattrOperation operation = op == KFILE_SETXATTR ? KXATTR_SET : op == KFILE_GETXATTR ? KXATTR_GET
-                                           : op == KFILE_LISTXATTR ? KXATTR_LIST : KXATTR_REMOVE;
-            result = file->ops->xattr(file->metadata, operation, name, buffer, size, (unsigned)args[4]);
-            goto finish;
-        }
-    }
-    KernelPath path;
-    int nofollow;
-    error = xattr_file(files, memory, args, &path, &nofollow);
-    if (error) {
-        free(buffer);
-        return error;
-    }
-    if (restricted) error = sandbox_metadata_path(KERNEL_DARWIN_SANDBOX_WRITE_XATTR, &path, &nofollow, name);
-    if (!error && restricted_acl) error = sandbox_metadata_path(KERNEL_DARWIN_SANDBOX_WRITE_ACL, &path, &nofollow, NULL);
-    if (!error && restricted_list) error = sandbox_metadata_path(KERNEL_DARWIN_SANDBOX_READ_XATTR, &path, &nofollow, NULL);
-    if (error) {
-        kernel_path_release(&path);
-        free(buffer);
-        return error;
-    }
-    const KernelFsOps *ops = path.mount->ops;
-    void *fs = path.mount->fs;
-    result = -LINUX_EOPNOTSUPP;
-    switch (op) {
-    case KFILE_SETXATTR:
-        if (read_only(&path)) result = -LINUX_EROFS;
-        else if (ops->setxattr) result = ops->setxattr(fs, path.node, path.rest, nofollow, name, buffer, size, (int)args[4]);
-        break;
-    case KFILE_GETXATTR:
-        result = get_path_xattr(files, &path, name, buffer, size);
-        break;
-    case KFILE_LISTXATTR:
-        if (ops->listxattr) result = ops->listxattr(fs, path.node, path.rest, nofollow, (char *)buffer, size);
-        break;
-    default:
-        if (read_only(&path)) result = -LINUX_EROFS;
-        else if (ops->removexattr) result = ops->removexattr(fs, path.node, path.rest, nofollow, name);
-        break;
-    }
-    kernel_path_release(&path);
-finish:
+    int64_t result = !strcmp(name, KERNEL_FCAPS_XATTR) ? fcaps_xattr(files, memory, op, args, buffer, size)
+                                                        : xattr_at(files, memory, op, args, name, buffer, size);
     if (result > 0 && size && (op == KFILE_GETXATTR || op == KFILE_LISTXATTR)) {
         if ((size_t)result > size) result = -LINUX_ERANGE;
         else if (put(memory, address, buffer, (size_t)result)) result = -LINUX_EFAULT;
@@ -3355,6 +3458,19 @@ static int64_t transfer_at_position(KernelFiles *files, GuestFdResource resource
 int kernel_file_stat(const GuestFileDescription *file, KernelStat *out) {
     const GuestFdResource *resource = guest_file_resource(file);
     return resource ? stat_resource(resource, out) : -LINUX_EBADF;
+}
+
+int kernel_file_caps(const GuestFileDescription *file, KernelFileCaps *out) {
+    const GuestFdResource *resource = guest_file_resource(file);
+    if (!resource || !resource->ops) return -LINUX_EBADF;
+    unsigned char value[KERNEL_FCAPS_MAX];
+    int64_t size = resource->ops->getxattr
+                       ? resource->ops->getxattr(resource->metadata, KERNEL_FCAPS_XATTR, value, sizeof(value))
+                   : resource->ops->xattr
+                       ? resource->ops->xattr(resource->metadata, KXATTR_GET, KERNEL_FCAPS_XATTR, value, sizeof(value), 0)
+                       : -LINUX_ENODATA;
+    if (size < 0) return (int)size;
+    return kernel_fcaps_decode(value, (size_t)size, out);
 }
 
 int kernel_file_load(GuestFileDescription *file, KernelFileBytes *bytes) {

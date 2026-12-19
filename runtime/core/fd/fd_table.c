@@ -370,6 +370,13 @@ static void release_file(GuestFileDescription *file, void (*final_close)(GuestFd
 
 void guest_file_release(GuestFileDescription *file) { release_file(file, NULL); }
 
+// A descriptor of `resource` is closed (or replaced), whatever others still name it: the process's
+// record locks on its file go (Linux's locks_remove_posix), and the file hears of it (its flush).
+static void descriptor_closed(GuestFdTable *table, const GuestFdResource *resource) {
+    if (table->posix_lock_pid) kernel_file_locks_close_fd(table, resource);
+    if (resource->kind == GUEST_FILE_KERNEL && resource->ops && resource->ops->flush) resource->ops->flush(resource->metadata);
+}
+
 static int close_where(GuestFdTable *table, int fd, int concurrent_only, void (*final_close)(GuestFdResource),
                        int user, const uint64_t *guard) {
     if (!in_range(fd)) return -LINUX_EBADF;
@@ -394,7 +401,7 @@ static int close_where(GuestFdTable *table, int fd, int concurrent_only, void (*
     }
     table_unlock(table);
     if (!file) return -LINUX_EBADF;
-    if (table->posix_lock_pid) kernel_file_locks_close_fd(table, &file->resource);
+    descriptor_closed(table, &file->resource);
     release_file(file, final_close);
     return 0;
 }
@@ -431,7 +438,7 @@ static int install(GuestFdTable *table, int fd, GuestFileDescription *file, unsi
     GuestFileDescription *before = publish(table, fd, file, flags);
     table_unlock(table);
     if (before) {
-        if (table->posix_lock_pid) kernel_file_locks_close_fd(table, &before->resource);
+        descriptor_closed(table, &before->resource);
         guest_file_release(before);
     }
     return fd;
@@ -557,8 +564,7 @@ void guest_fd_table_commit_copy(GuestFdTable *table, GuestFdTable *copy,
         GuestFileDescription *before = publish(table, fd, next.file, next.flags);
         table_unlock(table);
         if (before) {
-            if (before != next.file && table->posix_lock_pid)
-                kernel_file_locks_close_fd(table, &before->resource);
+            if (before != next.file) descriptor_closed(table, &before->resource);
             guest_file_release(before);
         }
     }

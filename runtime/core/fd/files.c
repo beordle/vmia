@@ -729,6 +729,16 @@ static int go_up(Resolve *at) {
 }
 
 // What component `name` of the directory the walk is in is.
+// Search permission in directory `name` of the walk's directory, whose stat is `status`, its
+// access ACL included (kernel_fs_permission).
+static int search_permission(Resolve *at, const char *name, const KernelStat *status) {
+    if (!(status->file_flags & KERNEL_FILE_ACL))
+        return kernel_cred_permission(kernel_cred_current(), status->mode, status->uid, status->gid, KERNEL_MAY_EXECUTE);
+    if (join(at->scratch, at->sub, name)) return -LINUX_ENAMETOOLONG;
+    return kernel_fs_permission(kernel_cred_current(), at->mount->ops, at->mount->fs, at->here.node, at->scratch, 0,
+                                status, KERNEL_MAY_EXECUTE);
+}
+
 static int ask_stat(Resolve *at, const char *name, int nofollow, KernelStat *out) {
     if (join(at->scratch, at->sub, name)) return -LINUX_ENAMETOOLONG;
     return at->mount->ops->stat(at->mount->fs, at->here.node, at->scratch, nofollow, out);
@@ -1039,8 +1049,7 @@ static int walk_path(Resolve *at, const char *path, unsigned flags, int *trailin
         if (probe && (type == KERNEL_S_IFDIR || type == KERNEL_S_IFREG)) *leaf = status;
         if (by_node && !error && !last && type == 0040000) {
             // Search permission in the directory the walk goes on in.
-            if ((error = kernel_cred_permission(kernel_cred_current(), status.mode, status.uid, status.gid,
-                                                KERNEL_MAY_EXECUTE))) {
+            if ((error = search_permission(at, name, &status))) {
                 release_level(at->mount, &child);
                 return error;
             }
@@ -1069,8 +1078,7 @@ static int walk_path(Resolve *at, const char *path, unsigned flags, int *trailin
             at->lexical = 1;
         } else if (!error && !last && type != 0040000) {
             return -LINUX_ENOTDIR;
-        } else if (!error && !last && (error = kernel_cred_permission(kernel_cred_current(), status.mode, status.uid,
-                                                                      status.gid, KERNEL_MAY_EXECUTE))) {
+        } else if (!error && !last && (error = search_permission(at, name, &status))) {
             return error; // search permission in the directory the walk goes on in
         }
         // The last component, missing or not, is the call's to deal with.

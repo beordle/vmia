@@ -185,10 +185,6 @@ fail  mmap18  -- baseline 2026-12-04: TBROK: pthread_create(ADDR,ADDR,ADDR,ADDR)
 fail  mmap20  -- baseline 2026-12-04: TFAIL: mmap() is successful, but it should have failed: EACCES (N)
 fail  mmap24  -- baseline 2026-12-04: TFAIL: failed to map any chunk with MAP_32BIT
 fail  mprotect01  -- baseline 2026-12-03: TBROK: mmap failed
-fail  mq_notify01  -- baseline 2026-12-04: TBROK: mq_open(/test_mqueue_3,N,N,N) failed: ENOSYS (N)
-fail  mq_notify02  -- baseline 2026-12-04: TFAIL: mq_notify(N, &(test->sevp)) expected EINVAL: ENOSYS (N)
-fail  mq_timedreceive01  -- baseline 2026-12-04: TBROK: mq_open(/test_mqueue_3,N,N,N) failed: ENOSYS (N)
-fail  mq_timedsend01  -- baseline 2026-12-04: TBROK: mq_open(/test_mqueue_3,N,N,N) failed: ENOSYS (N)
 fail  mremap01  -- baseline 2026-12-04: TFAIL: mremap failed: ENOMEM (N)
 fail  mremap06  -- baseline 2026-12-04: TBROK: mremap() failed
 fail  mremap07  -- baseline 2026-12-04: TBROK: Cannot parse kernel .config
@@ -311,7 +307,6 @@ flaky  shmctl01  -- 2026-12-06: it reads shm_nattch once its children show S in 
 fail  shmctl05  -- 2026-12-06: remap_file_pages is not implemented (ENOSYS), not System V
 fail  shutdown01  -- baseline 2026-12-04: TBROK: bind(N, socket, N) failed: EPERM (N)
 fail  sigsuspend01  -- baseline 2026-12-04: timeout
-fail  socket01  -- baseline 2026-12-04: TFAIL: expected EINVAL(N): ESOCKTNOSUPPORT (N)
 fail  socketpair01  -- baseline 2026-12-04: TFAIL: expected EINVAL(N): EAFNOSUPPORT (N)
 fail  sockioctl01  -- baseline 2026-12-03: TBROK: Could not create test - errno: Operation not permitted
 fail  splice01  -- baseline 2026-12-04: TBROK: splice(fd_in, pipe) failed: EINVAL (N)

@@ -12,6 +12,7 @@
 #include "core/fs/indexfs.h"
 #include "core/fs/tmpfs.h"
 #include "core/fs/power.h"
+#include "core/ipc/mqueue.h"
 #include "core/instance/instance.h"
 
 #include <stdatomic.h>
@@ -30,7 +31,8 @@ static const KernelFsType tmp_bind_type = {
     .root_reference = kernel_tmpfs_bind_reference,
 };
 static const KernelFsType *const types[] = {&kernel_fuse_fs_type, &kernel_binfmt_fs_type, &kernel_tmpfs_type,
-                                             &kernel_debugfs_type, &bind_type, &tmp_bind_type, &kernel_fuse_bind_type};
+                                             &kernel_debugfs_type, &kernel_mqueue_type, &bind_type, &tmp_bind_type,
+                                             &kernel_fuse_bind_type};
 enum { TYPE_COUNT = sizeof(types) / sizeof(types[0]), BIND_TYPE = TYPE_COUNT - 3,
        TMP_BIND_TYPE = TYPE_COUNT - 2, FUSE_BIND_TYPE = TYPE_COUNT - 1 };
 
@@ -295,15 +297,15 @@ int64_t kernel_mount_space_add_at(Instance *instance, const KernelMountRecord *r
     return id;
 }
 
-int kernel_mount_space_remount_bind(Instance *instance, uint32_t id, unsigned flags) {
+int kernel_mount_space_remount(Instance *instance, uint32_t id, unsigned flags, int bind) {
     int error = lock(instance);
     if (error) return error;
     KernelMountSpace *space = caller_space(instance);
     error = -LINUX_EINVAL;
     for (unsigned i = 0; i < KERNEL_RUNTIME_MOUNTS; ++i) {
         KernelMountRecord *record = &space->records[i];
-        if (record->id != id || (record->type != BIND_TYPE && record->type != TMP_BIND_TYPE &&
-                                record->type != FUSE_BIND_TYPE)) continue;
+        int bound = record->type == BIND_TYPE || record->type == TMP_BIND_TYPE || record->type == FUSE_BIND_TYPE;
+        if (record->id != id || (bind && !bound)) continue;
         if (record->type == BIND_TYPE && !(flags & KERNEL_MOUNT_READ_ONLY)) {
             error = -LINUX_EROFS;
             break;

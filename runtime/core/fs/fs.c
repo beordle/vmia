@@ -3,6 +3,7 @@
 #include "fs.h"
 #include "core/fs/dcache.h"
 #include "core/linux_errno.h"
+#include "core/fs/posix_acl.h"
 #include "core/task/sys_cred.h"
 
 #include <stdio.h>
@@ -78,6 +79,18 @@ void kernel_files_node_changed(KernelNodeId dir) { kernel_dcache_changed_node(ke
 
 int kernel_fs_permitted(uint32_t mode, uint32_t uid, uint32_t gid, unsigned access) {
     return kernel_cred_permission(kernel_cred_current(), mode, uid, gid, access);
+}
+
+int kernel_fs_permission(const KernelCredentials *cred, const KernelFsOps *ops, void *fs, KernelFsNode dir,
+                         const char *path, int nofollow, const KernelStat *status, unsigned access) {
+    KernelAcl acl = {0};
+    if ((status->file_flags & KERNEL_FILE_ACL) && ops->getxattr && (status->mode & 070)) {
+        unsigned char value[KERNEL_ACL_MAX_BYTES];
+        int64_t size = ops->getxattr(fs, dir, path, nofollow, KERNEL_ACL_ACCESS, value, sizeof(value));
+        // One changed since the stat: it is read as it is now; one gone is none.
+        if (size <= 0 || kernel_acl_decode(value, (size_t)size, &acl) || kernel_acl_valid(&acl)) acl.count = 0;
+    }
+    return kernel_cred_permission_acl(cred, status->mode, status->uid, status->gid, &acl, access);
 }
 
 int kernel_walk_init(KernelWalk *walk, const char *path) {

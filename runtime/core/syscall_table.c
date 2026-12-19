@@ -261,6 +261,12 @@
     BOTH(shmctl, 31, 195, MMR, 0)                                                  \
     BOTH(shmat, 30, 196, MMW, 0)                                                   \
     BOTH(shmdt, 67, 197, MMW, 0)                                                   \
+    BOTH(mq_open, 240, 180, FD, 0)                                                 \
+    BOTH(mq_unlink, 241, 181, MMR, 0)                                              \
+    BOTH(mq_timedsend, 242, 182, FILE, BLOCK)                                      \
+    BOTH(mq_timedreceive, 243, 183, FILE, BLOCK)                                   \
+    BOTH(mq_notify, 244, 184, FD, 0)                                               \
+    BOTH(mq_getsetattr, 245, 185, FILE, 0)                                         \
     /* Time */                                                                     \
     BOTH(nanosleep, 35, 101, MMR, BLOCK)                                           \
     BOTH(getitimer, 36, 102, MMR, 0)                                               \
