@@ -6,7 +6,8 @@
 # VMIA_ANDROID_BOOT_SECONDS bounds the wait for sys.boot_completed (default 300).
 # VMIA_ANDROID_STABLE_SECONDS reads it again after this many seconds (default 20).
 # VMIA_ANDROID_RUN_OPTIONS adds options to the instance's `vmia run` (--debug shadow-perfmap, ...).
-# The state directory it prints keeps boot.log, logcat.log and the copies it ran.
+# The state directory it prints keeps boot.log and logcat.log; the copies of the partitions it ran
+# (about 2 GB) go when it ends, unless VMIA_ANDROID_KEEP=1.
 set -eu
 if [ "$#" -ne 2 ]; then
     echo 'usage: run_redroid_shadow.sh VMIA REDROID_ROOTFS' >&2
@@ -59,7 +60,12 @@ PY
     -v "$state/probe:/boot-probe:ro" /boot-probe/launch-tmpfs-init /init androidboot.hardware=redroid \
     >"$state/boot.log" 2>&1 &
 runner=$!
-trap '"$vmia" stop redroid >"$state/stop.log" 2>&1 || true; wait "$runner" 2>/dev/null || true' EXIT
+finish() {
+    "$vmia" stop redroid >"$state/stop.log" 2>&1 || true
+    wait "$runner" 2>/dev/null || true
+    [ "${VMIA_ANDROID_KEEP:-0}" = 1 ] || rm -rf "$state/system" "$state/vendor" "$state/root" "$state/init.pack" "$state/cache"
+}
+trap finish EXIT
 getprop() {
     timeout -s KILL 20 "$vmia" exec redroid /system/bin/getprop "$1" 2>>"$state/exec.err" || true
 }
