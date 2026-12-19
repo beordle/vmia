@@ -1774,7 +1774,12 @@ static int put_path_file(KernelSnapshotSave *save, SnapshotWriter *out, const Gu
     int64_t offset = ops->lseek ? ops->lseek(file->metadata, 0, LINUX_SEEK_CUR) : -1;
     uint64_t record, key;
     int image = kernel_imagefs_description(file, &record, &key);
-    snapshot_put_u32(out, image ? KERNEL_SNAPSHOT_FILE_IMAGE : KERNEL_SNAPSHOT_FILE_PATH);
+    // An overlay's merged directory past its first name is at a name's cookie, which version 0
+    // read as the number of an entry: version 1 says so (path_kind), and a build that reads
+    // version 0 alone refuses it. Elsewhere the two are one, and the record stays version 0.
+    KernelNodeId merged;
+    unsigned version = offset > 2 && kernel_overlayfs_directory_id(file, &merged) ? 1 : 0;
+    snapshot_put_u32(out, image ? KERNEL_SNAPSHOT_FILE_IMAGE : KERNEL_SNAPSHOT_KIND(KERNEL_SNAPSHOT_FILE_PATH, version));
     snapshot_put_string(out, path);
     snapshot_put_u64(out, flags < 0 ? KOPEN_RDONLY : (uint64_t)flags);
     snapshot_put_u64(out, (uint64_t)(offset < 0 ? -1 : offset));
@@ -3188,8 +3193,11 @@ static const KernelSnapshotFileKind *find_kind(const KernelSnapshotRestore *rest
 }
 
 // A file by its path, at its offset, with its flags: put_path_file's record, which core reads
-// itself (restore_path_file); the kind says which version of it this build reads.
-static const KernelSnapshotFileKind path_kind = {KERNEL_SNAPSHOT_FILE_PATH, 0, NULL, NULL};
+// itself (restore_path_file); the kind says which version of it this build reads. Version 1 has
+// the fields of version 0; its offset of an overlay's merged directory is the directory's position
+// as it is now, a name's cookie (core/fs/overlayfs.c, "Positions"), where version 0's counted the
+// directory's entries (refactor/11-snapshot.md, "打开的文件").
+static const KernelSnapshotFileKind path_kind = {KERNEL_SNAPSHOT_FILE_PATH, 1, NULL, NULL};
 
 // The index of the most specific mount that holds `path`, or -1: so that a remapped or rebound
 // root cannot bypass the checks for a nested mount.
@@ -3220,8 +3228,8 @@ static int file_identity_kept(const KernelSnapshotRestore *restore, const Restor
     return restore->session || !remapped(restore->remap, restore->files->fs->mounts[mount].prefix);
 }
 
-static int restore_path_file(KernelSnapshotRestore *restore, const RestoreState *state, SnapshotReader *in,
-                             GuestFileDescription **out) {
+static int restore_path_file(KernelSnapshotRestore *restore, const RestoreState *state, uint32_t version,
+                             SnapshotReader *in, GuestFileDescription **out) {
     char path[KERNEL_PATH_MAX];
     snapshot_get_string(in, path, sizeof(path));
     uint64_t flags = snapshot_get_u64(in);
@@ -3255,9 +3263,21 @@ static int restore_path_file(KernelSnapshotRestore *restore, const RestoreState 
         (!darwin_boot && file_identity_kept(restore, state, path) && (identity.dev != device || identity.ino != inode))) {
         error = FAIL(restore, -LINUX_ESTALE, "the open file %s changed identity", path);
     } else if (offset >= 0 && file->ops->lseek) {
-        int64_t at = file->ops->lseek(file->metadata, offset, LINUX_SEEK_SET);
-        if (at != offset) error = FAIL(restore, at < 0 ? (int)at : -LINUX_EIO, "cannot seek %s back to %lld", path,
-                                       (long long)offset);
+        int64_t position = offset;
+        if (!version) {
+            // An overlay's merged directory, counted by its entries: the same place by its names' cookies,
+            // when one position is that place.
+            position = kernel_overlayfs_position_of_entry(file, offset);
+            if (position == -LINUX_ENOTDIR) position = offset;
+            else if (position < 0)
+                error = FAIL(restore, -LINUX_ENOTSUP,
+                             "the directory %s was open part way through its listing (entry %lld) in a snapshot of an "
+                             "earlier vmia, which counted entries: no position here goes on from that entry exactly",
+                             path, (long long)offset);
+        }
+        int64_t at = error ? position : file->ops->lseek(file->metadata, position, LINUX_SEEK_SET);
+        if (!error && at != position)
+            error = FAIL(restore, at < 0 ? (int)at : -LINUX_EIO, "cannot seek %s back to %lld", path, (long long)offset);
     }
     if (error) {
         guest_file_release(*out);
@@ -3292,7 +3312,7 @@ static int restore_description(KernelSnapshotRestore *restore, RestoreState *sta
         }
     }
     if (kind == &path_kind) {
-        if ((error = restore_path_file(restore, state, in, &restored->file))) return error;
+        if ((error = restore_path_file(restore, state, kind_version, in, &restored->file))) return error;
     } else {
         GuestFdResource resource;
         if ((error = kind->restore(restore, kind_version, in, &resource))) {

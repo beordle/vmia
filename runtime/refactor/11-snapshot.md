@@ -365,7 +365,7 @@ MOUNT 记录：string 前缀，u32 标志，string 种类，string 身份，u8 �
 
 | 种类 | 编号 | 保存 | 恢复 |
 | --- | --- | --- | --- |
-| PATH | 1 | 挂载表里的路径（`describe_file`）、偏移、打开标志，和文件的类型、设备号、inode 号 | 经挂载表重新打开（去掉 `O_CREAT`、`O_EXCL`、`O_TRUNC`），再 seek 回去；已删除的文件（` (deleted)`）拒绝。类型必须相同。设备号和 inode 号只在同一个文件系统里可比：挂载点是拍摄时那个（身份相同）时必须相同，否则拒绝（"changed identity"：文件在拍摄之后被换掉了）；挂载点被重新绑定到另一个目录时（身份不同，包括另一种宿主看到的同一个目录：Linux 的 `st_dev`、`st_ino` 和 Windows 的卷序列号、文件 ID 对每个文件都不同）不比，和 `--remap` 一样按路径找（`RestoreState.rebound`，`tests/linux/run.sh` 的 `shadow-snapshot-rebound`、`shadow-snapshot-replaced`） |
+| PATH | 1 | 挂载表里的路径（`describe_file`）、偏移、打开标志，和文件的类型、设备号、inode 号 | 经挂载表重新打开（去掉 `O_CREAT`、`O_EXCL`、`O_TRUNC`），再 seek 回去；已删除的文件（` (deleted)`）拒绝。类型必须相同。设备号和 inode 号只在同一个文件系统里可比：挂载点是拍摄时那个（身份相同）时必须相同，否则拒绝（"changed identity"：文件在拍摄之后被换掉了）；挂载点被重新绑定到另一个目录时（身份不同，包括另一种宿主看到的同一个目录：Linux 的 `st_dev`、`st_ino` 和 Windows 的卷序列号、文件 ID 对每个文件都不同）不比，和 `--remap` 一样按路径找（`RestoreState.rebound`，`tests/linux/run.sh` 的 `shadow-snapshot-rebound`、`shadow-snapshot-replaced`）。第 1 版：overlay 的合并目录读到中途（位置过了第一个名字）时，偏移是名字的 cookie，不再是条目序号（14-unix-sockets.md 第 6 节“目录的位置”）；其它 PATH 记录仍写第 0 版，旧构建照样读。恢复第 0 版的合并目录时，序号（0 “.”、1 “..”、之后按名字字节序的第几个）换成同一处的 cookie（`kernel_overlayfs_position_of_entry`）：已读的名字都排在未读的之前时正好，否则拒绝（"the directory ... was open part way through its listing (entry N) in a snapshot of an earlier vmia, which counted entries: no position here goes on from that entry exactly"），而不是重复或漏掉名字。旧构建拒绝第 1 版（"newer than this worker reads (0)"） |
 | CLOSED | 2 | 没有快照钩子的 socket，包括 loopback 映射的 socket | 一个读、写、收发、`connect`、`bind`、`getsockname` 都返回 `ECONNRESET`、poll 报告出错的描述：连接不跨恢复存在（10-network.md）。`listen` 和 `accept` 得到 `EOPNOTSUPP`，因为 `core/net/socket.c` 不把它们转给内核 socket |
 | EVENTFD | 3 | 计数值、semaphore 标志、打开标志 | 同值重建 |
 | TIMERFD | 4 | 时钟、是否启动、到期时间（guest 时钟上的）、间隔 | 同值重建；因为 guest 单调时钟接得上，到期时间不需要换算 |
@@ -616,7 +616,7 @@ wine elfrun-engine-test.exe run --rootfs 'Z:\...\alpine.bin' --rootfs-upper 'Z:\
    - 宿主能不能运行某种 guest，只看它的页能否拼成 guest 的页（`guest_abi_check_host_page`：宿主页整除 guest 页，每个 guest 页由整数个宿主页组成，一起映射、取消和改权限）。所以快照能去的地方由 guest 决定：aarch64 guest（16K）在 4K 和 16K 的宿主上都能恢复；x86-64 guest（4K）在 16K 宿主（Apple Silicon）上不行。
    - 将来跨指令集翻译要在 16K 宿主上运行 x86-64 guest，必须在软件里给出 4 KiB 的语义（一个宿主页里权限不同的几个 guest 页由翻译器处理），而不是改 guest 的页大小。
    - 将来某个后端（例如虚拟化后端）能给同一指令集另一种页大小时，那是另一种 guest ABI：页大小照样写进 HEADER，恢复它的宿主给不出就拒绝。任何构建都不许在恢复时悄悄换页大小。
-6. **测试。** check_build 的 R 项运行[旧格式拒绝测试](#旧格式拒绝测试)。
+6. **测试。** check_build 的 R 项运行[旧格式拒绝测试](#旧格式拒绝测试)。跨版本的文件记录：`tests/linux/run.sh` 的 `shadow-snapshot-listing` 在包根下把一个读到中途（24 项）的 overlay 目录拍下、恢复、读完，每个名字恰好一次；设了 `VMIA_PREVIOUS`（一个旧构建的 `vmia`，如 77d2a6b9b）时，`shadow-snapshot-listing-previous-{2,24,60}` 用它拍、用本构建恢复（2 和读完时接着读完，24 时拒绝），`shadow-snapshot-listing-to-previous` 反过来（旧构建拒绝）；没设时说跳过。`tests/core/test_overlayfs.c` 的 `test_position_of_entry` 核对序号换 cookie 的正好与拒绝。
 
 改一节的格式时：在 `core/snapshot/snapshot.c` 的 `sections[]` 里升它的版本，读者保留旧版本的分支，`tests/core` 里加旧形式的读取测试，并为退役流版本添加合成的拒绝测试。改一种文件记录时同样升 `KernelSnapshotFileKind.version`。改容器层（前言、目录、块索引、编码）时同样加合成样本，并在 `tests/core/test_snapshot_format.c` 里加旧形式的读取测试。
 

@@ -375,19 +375,20 @@ static int64_t directory_getdents(void *object, void *buffer, size_t capacity) {
     int error = contents_of(file->fs, file->dir, &contents);
     if (error) return error;
     kernel_mutex_lock(&file->lock);
-    int64_t at = kernel_text_lseek(&file->text, 0, 1), written = at;
-    while (at >= 0) {
+    KernelDirectoryMark mark;
+    int64_t written = kernel_text_directory_mark(&file->text, 0, &mark);
+    while (!written) {
         int64_t next;
-        written = fill_records(file, contents, at, buffer, capacity, &next);
-        if (written <= 0 || next == at) break;
+        written = fill_records(file, contents, mark.position, buffer, capacity, &next);
+        if (written <= 0 || next == mark.position) break;
         // As under Linux's f_pos_lock, whichever holder of the description reads: from where it is,
-        // which another process may have moved since it was read (the entries are the same in each).
-        int moved = kernel_text_move(&file->text, &at, next);
-        if (moved < 0) written = moved;
-        if (moved) break;
+        // which another process may have moved since it was read (the entries are the same in each,
+        // and never change: a read from the start needs no new listing).
+        int moved = kernel_text_move(&file->text, &mark, next);
+        if (moved <= 0) written = moved; // 0: another holder moved it, read again from there
     }
     kernel_mutex_unlock(&file->lock);
-    return at < 0 ? at : written;
+    return written;
 }
 
 static int64_t directory_lseek(void *object, int64_t offset, int whence) {
@@ -428,7 +429,7 @@ static int directory_get_flags(void *object) {
 static int directory_set_flags(void *object, unsigned flags) {
     IndexFile *file = object;
     kernel_mutex_lock(&file->lock);
-    int error = kernel_text_set_flags(&file->text, flags); // O_NONBLOCK only
+    int error = kernel_text_directory_set_flags(&file->text, flags);
     kernel_mutex_unlock(&file->lock);
     return error;
 }
@@ -561,7 +562,7 @@ static int indexfs_open(void *instance, KernelFsNode node, const char *path, uin
     *file = (IndexFile){
         .fs = fs,
         .dir = entry->dir,
-        .text.flags = (unsigned)(kflags & KOPEN_NONBLOCK) | KOPEN_DIRECTORY,
+        .text.flags = kernel_directory_status_flags(kflags) & ~(unsigned)KOPEN_PATH,
         .path_only = (unsigned)(kflags & KOPEN_PATH),
     };
     kernel_mutex_init(&file->lock);

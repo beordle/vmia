@@ -89,11 +89,17 @@
 //                           descriptor is given (EMFILE), and the second's soft limit rises to 5
 //                           and gives descriptor 4: prints "limits {0, 0} ok", "limits {0, 5} ok"
 //                           and "PASSED"
+//   snapshot listing DIR COUNT GO_FILE  reads COUNT entries of DIR, one getdents each, prints "ready"
+//                           and waits for GO_FILE; then reads on to the end and compares what it
+//                           read, before and after, with DIR's names: "listing kept" when it read
+//                           each once (a directory part way through its listing in a snapshot
+//                           goes on from where it was), else which it read how often
 //
 // Output goes straight to descriptor 1 (dprintf), so that no stdio buffer is in a snapshot.
 
 #define _GNU_SOURCE
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
@@ -948,6 +954,44 @@ static int limits_zero(const char *go) {
     return ok ? 0 : 1;
 }
 
+// One entry of `fd` per getdents (the smallest buffer it fits): 1 with its name, 0 at the end.
+static int listing_next(int fd, char name[256]) {
+    char buffer[24 + 256];
+    long count = -1;
+    errno = EINVAL;
+    for (size_t size = 24; size <= sizeof(buffer) && count < 0 && errno == EINVAL; size += 8)
+        count = syscall(SYS_getdents64, fd, buffer, size);
+    if (count <= 0) return count < 0 ? -1 : 0;
+    snprintf(name, 256, "%.255s", buffer + 19);
+    return 1;
+}
+
+enum { LISTING_MAX = 256 };
+static char listing_read[LISTING_MAX][256];
+
+static int listing(const char *directory, int count, const char *go) {
+    int fd = open(directory, O_RDONLY | O_DIRECTORY), read_count = 0, got;
+    if (fd < 0) return fail("open the directory");
+    while (read_count < count && (got = listing_next(fd, listing_read[read_count])) == 1) ++read_count;
+    dprintf(1, "read %d, ready\n", read_count);
+    while (access(go, F_OK)) pause_ms(10);
+    while (read_count < LISTING_MAX && (got = listing_next(fd, listing_read[read_count])) == 1) ++read_count;
+    if (got < 0) return fail("getdents");
+    DIR *names = opendir(directory);
+    if (!names) return fail("opendir");
+    int wrong = 0, total = 0;
+    for (struct dirent *entry; (entry = readdir(names));) {
+        int seen = 0;
+        for (int at = 0; at < read_count; ++at) seen += !strcmp(listing_read[at], entry->d_name);
+        if (seen != 1) dprintf(1, "listing: %s read %d times\n", entry->d_name, seen), wrong = 1;
+        ++total;
+    }
+    closedir(names);
+    if (total != read_count) dprintf(1, "listing: %d read, %d names\n", read_count, total), wrong = 1;
+    if (!wrong) dprintf(1, "listing kept\n");
+    return wrong;
+}
+
 int main(int argc, char **argv) {
     last_ns = monotonic_ns();
     if (argc == 2 && !strcmp(argv[1], "lazy-readers")) return lazy_readers();
@@ -971,6 +1015,7 @@ int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "limits-prlimit")) return limits_prlimit(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "limits-none")) return limits_none(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "limits-zero")) return limits_zero(argv[2]);
+    if (argc == 5 && !strcmp(argv[1], "listing")) return listing(argv[2], atoi(argv[3]), argv[4]);
     dprintf(2, "usage: snapshot counter N | snapshot lazy-readers | snapshot state GO_FILE | snapshot signal GO_FILE | snapshot names N |"
                " snapshot mapped FILE | snapshot shm GO_FILE | snapshot pipe-capacity GO_FILE SIZE |"
                " snapshot pipe-slots GO_FILE\n");

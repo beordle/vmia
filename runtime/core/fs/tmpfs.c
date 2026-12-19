@@ -1417,10 +1417,13 @@ static int file_get_flags(void *object) {
     return (int)flags;
 }
 
+// F_SETFL: what it can change, as Linux's setfl; the rest stays as the open left it.
 static int file_set_flags(void *object, unsigned flags) {
     TmpFile *file = object;
+    const unsigned settable = KOPEN_NONBLOCK | KOPEN_APPEND | KOPEN_NOATIME;
     lock(file->fs);
-    file_state(file)->flags = file->access_flags | (flags & (KOPEN_NONBLOCK | KOPEN_APPEND));
+    KernelTmpFileState *state = file_state(file);
+    state->flags = file->access_flags | (state->flags & ~settable) | (flags & settable);
     unlock(file->fs);
     return 0;
 }
@@ -3162,31 +3165,59 @@ int kernel_tmpfs_text_create(Instance *instance, const void *text, size_t size, 
     return 1;
 }
 
-int kernel_tmpfs_text_write(const GuestFdResource *resource, const void *text, size_t size) {
-    if (resource->ops != &file_ops) return -LINUX_EINVAL;
-    TmpFile *file = resource->metadata;
-    lock(file->fs);
+// A write of a text's bytes from `at`, under the lock: its seals are against the guest, which never
+// holds it; its size stays.
+static int text_write_locked(TmpFile *file, size_t at, const void *bytes, size_t size) {
     Node *node = node_at(file->fs, file->node);
-    int64_t written = -LINUX_EINVAL;
-    if (node->memfd && size <= node->size) {
-        // Its seals are against the guest, which never holds it; the size stays.
-        unsigned seals = node->seals;
-        node->seals &= ~(unsigned)(SEAL_WRITE | SEAL_FUTURE_WRITE);
-        written = file_pwrite_locked(file, text, size, 0);
-        node->seals = seals;
-    }
-    unlock(file->fs);
+    if (!node->memfd || at > node->size || size > node->size - at) return -LINUX_EINVAL;
+    unsigned seals = node->seals;
+    node->seals &= ~(unsigned)(SEAL_WRITE | SEAL_FUTURE_WRITE);
+    int64_t written = file_pwrite_locked(file, bytes, size, (int64_t)at);
+    node->seals = seals;
     return written < 0 ? (int)written : 0;
 }
 
-int kernel_tmpfs_text_move(const GuestFdResource *resource, int64_t *expected, int64_t next) {
+int kernel_tmpfs_text_write(const GuestFdResource *resource, size_t at, const void *text, size_t size) {
+    if (resource->ops != &file_ops) return -LINUX_EINVAL;
+    TmpFile *file = resource->metadata;
+    lock(file->fs);
+    int error = text_write_locked(file, at, text, size);
+    unlock(file->fs);
+    return error;
+}
+
+// The count at byte `at` of the text, under the lock.
+static int text_count_locked(TmpFile *file, size_t at, uint64_t *count) {
+    int64_t read = file_pread_locked(file, count, sizeof(*count), (int64_t)at);
+    return read == (int64_t)sizeof(*count) ? 0 : read < 0 ? (int)read : -LINUX_EINVAL;
+}
+
+int kernel_tmpfs_text_mark(const GuestFdResource *resource, size_t at, int bump, int64_t *offset, uint64_t *count) {
+    if (resource->ops != &file_ops) return -LINUX_EINVAL;
+    TmpFile *file = resource->metadata;
+    lock(file->fs);
+    int error = text_count_locked(file, at, count);
+    if (!error && bump) {
+        ++*count;
+        error = text_write_locked(file, at, count, sizeof(*count));
+    }
+    *offset = file_state(file)->offset;
+    unlock(file->fs);
+    return error;
+}
+
+int kernel_tmpfs_text_move(const GuestFdResource *resource, size_t at, int64_t *offset, uint64_t *count, int64_t next) {
     if (resource->ops != &file_ops || next < 0) return -LINUX_EINVAL;
     TmpFile *file = resource->metadata;
     lock(file->fs);
     KernelTmpFileState *state = file_state(file);
-    int moved = state->offset == *expected;
-    if (moved) state->offset = next;
-    else *expected = state->offset;
+    uint64_t now;
+    int moved = text_count_locked(file, at, &now);
+    if (!moved) {
+        moved = state->offset == *offset && now == *count;
+        if (moved) state->offset = next;
+        else *offset = state->offset, *count = now;
+    }
     unlock(file->fs);
     return moved;
 }

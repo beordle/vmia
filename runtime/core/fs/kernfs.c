@@ -11,6 +11,7 @@
 #include "core/task/task.h"
 
 #include <stdio.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -103,13 +104,16 @@ unsigned kernel_text_flags(const KernelGeneratedText *text) {
     return kernel_text_shared(text) ? (unsigned)text->shared.ops->get_flags(text->shared.metadata) : text->flags;
 }
 
-int kernel_text_set_flags(KernelGeneratedText *text, unsigned flags) {
-    unsigned kept = kernel_text_flags(text) & ~(unsigned)KOPEN_NONBLOCK;
-    flags = kept | (flags & KOPEN_NONBLOCK);
+// The flags `settable` of `flags`, the rest as they are.
+static int text_set_flags(KernelGeneratedText *text, unsigned flags, unsigned settable) {
+    unsigned kept = kernel_text_flags(text) & ~settable;
+    flags = kept | (flags & settable);
     if (kernel_text_shared(text)) return text->shared.ops->set_flags(text->shared.metadata, flags);
     text->flags = flags;
     return 0;
 }
+
+int kernel_text_set_flags(KernelGeneratedText *text, unsigned flags) { return text_set_flags(text, flags, KOPEN_NONBLOCK); }
 
 int kernel_text_share(KernelGeneratedText *text, int create, KernelObjectId *id) {
     if (!kernel_text_shared(text)) {
@@ -162,8 +166,11 @@ int kernel_text_adopt(KernelGeneratedText *text, struct Instance *instance, Kern
 
 // The start of such a directory's text; its path follows, with its terminating zero, in a text of
 // DIRECTORY_TEXT bytes whatever the path's length, so that a holder that sends the description on
-// writes it again in place (kernel_tmpfs_text_write) and a reader reads it whole, old or new.
+// writes it again in place (kernel_tmpfs_text_write, from `tag` on) and a reader reads it whole, old
+// or new. `rewinds` counts the reads from position 0 (kernel_text_directory_mark): the holders'
+// one memory of when the directory was last listed anew.
 typedef struct {
+    uint64_t rewinds;
     uint32_t tag; // DIRECTORY_TAG
     uint32_t path_length;
     uint64_t dev, ino;
@@ -172,7 +179,7 @@ typedef struct {
     KernelStat status;
 } DirectoryHeader;
 
-enum { DIRECTORY_TAG = 0x32494456, DIRECTORY_TEXT = sizeof(DirectoryHeader) + KERNEL_PATH_MAX }; // "VDI2"
+enum { DIRECTORY_TAG = 0x33494456, DIRECTORY_TEXT = sizeof(DirectoryHeader) + KERNEL_PATH_MAX }; // "VDI3"
 
 int kernel_text_share_directory(KernelGeneratedText *text, const char *path, const KernelDirectoryName *name,
                                 int create, KernelObjectId *id) {
@@ -189,7 +196,8 @@ int kernel_text_share_directory(KernelGeneratedText *text, const char *path, con
     memcpy(data + sizeof(header), path, length + 1);
     if (shared) {
         // Where it is now, for the processes that open it again from here on.
-        int error = kernel_tmpfs_text_write(&text->shared, data, DIRECTORY_TEXT);
+        const size_t kept = offsetof(DirectoryHeader, tag); // the count goes on
+        int error = kernel_tmpfs_text_write(&text->shared, kept, data + kept, DIRECTORY_TEXT - kept);
         free(data);
         return error ? error : kernel_text_share(text, 1, id);
     }
@@ -226,11 +234,32 @@ int kernel_text_adopt_directory(KernelGeneratedText *text, struct Instance *inst
     return 0;
 }
 
-int kernel_text_move(KernelGeneratedText *text, int64_t *expected, int64_t next) {
-    if (kernel_text_shared(text)) return kernel_tmpfs_text_move(&text->shared, expected, next);
+int kernel_text_directory_set_flags(KernelGeneratedText *text, unsigned flags) {
+    if (flags & KOPEN_DIRECT) return -LINUX_EINVAL;
+    return text_set_flags(text, flags, KOPEN_APPEND | KOPEN_NONBLOCK | KOPEN_NOATIME);
+}
+
+unsigned kernel_directory_status_flags(uint64_t kflags) {
+    if (kflags & KOPEN_PATH) return (unsigned)(kflags & (KOPEN_PATH | KOPEN_DIRECTORY | KOPEN_NOFOLLOW));
+    const uint64_t at_open = KOPEN_CREAT | KOPEN_EXCL | KOPEN_NOCTTY | KOPEN_TRUNC | KOPEN_CLOEXEC;
+    return (unsigned)(kflags & ~at_open) | KOPEN_LARGEFILE;
+}
+
+int kernel_text_directory_mark(KernelGeneratedText *text, int rewind, KernelDirectoryMark *out) {
+    if (kernel_text_shared(text))
+        return kernel_tmpfs_text_mark(&text->shared, offsetof(DirectoryHeader, rewinds), rewind, &out->position,
+                                      &out->rewinds);
+    *out = (KernelDirectoryMark){.position = text->offset}; // its process's alone: nobody else lists it
+    return 0;
+}
+
+int kernel_text_move(KernelGeneratedText *text, KernelDirectoryMark *expected, int64_t next) {
+    if (kernel_text_shared(text))
+        return kernel_tmpfs_text_move(&text->shared, offsetof(DirectoryHeader, rewinds), &expected->position,
+                                      &expected->rewinds, next);
     if (next < 0) return -LINUX_EINVAL;
-    if (text->offset != *expected) {
-        *expected = text->offset;
+    if (text->offset != expected->position || expected->rewinds) {
+        *expected = (KernelDirectoryMark){.position = text->offset};
         return 0;
     }
     text->offset = next;

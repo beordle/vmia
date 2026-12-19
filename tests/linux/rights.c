@@ -18,8 +18,11 @@
 //              stays is read once, by one of them), F_SETFL on it (O_DIRECTORY stays), one removed
 //              before it is sent, one renamed by the receiver after its first send and sent again,
 //              and both, a removed one and one read into, inherited by a program posix_spawn
-//              starts (an exec's handoff). Prints "check NAME" for each group that held, then
-//              PASSED or FAILED.
+//              starts (an exec's handoff); a rewind by the other holder after names were removed
+//              (the reader reads on in the directory as it is since); and a live directory whose
+//              name ends in " (deleted)". Prints "check NAME" for each group that held, the
+//              status flags of directories ("directory-flags", "root-flags": the callers compare
+//              these lines with Linux's), then PASSED or FAILED.
 //   rights --inherited GONE LIVE AT
 //              what posix_spawn starts: GONE a removed directory's descriptor, LIVE one at AT.
 #define _GNU_SOURCE
@@ -264,7 +267,7 @@ static void child(int pair, const char *socket_path, const char *file_name) {
 
 // ---- Directories that change while they travel ------------------------------------------------
 
-enum { NAMES_PER_TURN = 7, STAYING = 30, MOVING = 20, MAX_READ = 256 };
+enum { NAMES_PER_TURN = 7, STAYING = 30, MOVING = 20, MAX_READ = 256, STALE_NAMES = 40, STALE_READ = 12 };
 
 typedef struct {
     int count;
@@ -343,18 +346,45 @@ static void moving_child(int pair) {
     if (byte != 'F') _exit(1);
     // After each group, how many of its checks failed here.
     int before = failures, group;
-    // F_SETFL through the received description: the directory stays one, for both.
-    int flags = fcntl(list, F_GETFL);
+    // F_SETFL through the received description: the directory stays one, for both. The parent
+    // prints the flags, which are compared with Linux's whole.
+    int flags = fcntl(list, F_GETFL), report[3];
+    report[1] = flags;
     CHECK(flags >= 0 && (flags & O_DIRECTORY));
     CHECK(fcntl(list, F_SETFL, flags | O_NONBLOCK) == 0);
     flags = fcntl(list, F_GETFL);
+    report[2] = flags;
     CHECK(flags >= 0 && (flags & O_DIRECTORY) && (flags & O_NONBLOCK));
+    report[0] = failures - before;
+    CHECK(write_all(pair, report, sizeof(report)) == 0);
+
+    // A rewind here, read back to where the parent is, after the parent removed names: what the
+    // parent reads on is the directory as it was at the rewind (Linux lists it again at position 0
+    // for every holder of the description, od->cache).
+    int stale;
+    if (receive_fds(pair, &stale, 1, 'S')) _exit(1);
+    CHECK(read_all(pair, &byte, 1) == 0 && byte == 'W');
+    char name[256];
+    CHECK(lseek(stale, 0, SEEK_SET) == 0);
+    for (int index = 0; index < STALE_READ; ++index) CHECK(next_name(stale, name) == 1);
+    off_t stale_at = offset(stale);
+    close(stale);
+    CHECK(write_all(pair, &stale_at, sizeof(stale_at)) == 0);
+
+    // A live directory whose name ends as a removed one's mark does: it is the directory.
+    int named;
+    if (receive_fds(pair, &named, 1, 'D')) _exit(1);
+    before = failures;
+    struct stat status, where;
+    CHECK(fstat(named, &status) == 0 && S_ISDIR(status.st_mode) && status.st_nlink >= 2);
+    CHECK(stat("x (deleted)", &where) == 0 && where.st_ino == status.st_ino && where.st_dev == status.st_dev);
+    CHECK(fstatat(named, "inner", &where, 0) == 0 && S_ISREG(where.st_mode));
+    close(named);
     group = failures - before;
     CHECK(write_all(pair, &group, sizeof(group)) == 0);
 
     // A directory removed before it was sent: it arrives, and is a removed directory.
     if (receive_fds(pair, &gone, 1, 'G')) _exit(1);
-    struct stat status;
     before = failures;
     CHECK(fstat(gone, &status) == 0 && S_ISDIR(status.st_mode) && status.st_nlink == 0);
     CHECK(is_empty_dir_gone(gone));
@@ -372,7 +402,6 @@ static void moving_child(int pair) {
     CHECK(rename("moved-a", "moved-b") == 0);
     CHECK(write_all(pair, "r", 1) == 0);
     if (receive_fds(pair, &again, 1, 'N')) _exit(1);
-    struct stat where;
     CHECK(fstat(again, &status) == 0 && stat("moved-b", &where) == 0 && status.st_ino == where.st_ino &&
           status.st_dev == where.st_dev);
     CHECK(fstatat(again, "inner", &where, 0) == 0 && S_ISREG(where.st_mode));
@@ -487,16 +516,78 @@ static void moving(const char *program) {
         passed("positions-at-once", before);
 
         before = failures;
-        int child_failures = 0;
+        int child_failures = 0, report[3] = {-1, -1, -1};
         CHECK(write_all(pair[0], "F", 1) == 0);
-        CHECK(read_all(pair[0], &child_failures, sizeof(child_failures)) == 0 && !child_failures);
-        int flags = fcntl(list, F_GETFL);
+        CHECK(read_all(pair[0], report, sizeof(report)) == 0 && !report[0]);
+        int flags = fcntl(list, F_GETFL), shared = flags;
         CHECK(flags >= 0 && (flags & O_DIRECTORY) && (flags & O_NONBLOCK));
         // And here, where the description was made: still a directory.
         CHECK(fcntl(list, F_SETFL, flags & ~O_NONBLOCK) == 0);
         flags = fcntl(list, F_GETFL);
         CHECK(flags >= 0 && (flags & O_DIRECTORY) && !(flags & O_NONBLOCK));
+        printf("directory-flags received %#x set %#x here %#x reset %#x\n", report[1], report[2], shared, flags);
         passed("directory-flags", before);
+
+        // A rewind by the child (back to where this side is) after this side removed names it had
+        // not read: this side reads on in the directory as it is since, not in its own older listing.
+        before = failures;
+        CHECK(mkdir("stale", 0755) == 0);
+        for (int index = 0; index < STALE_NAMES; ++index) {
+            snprintf(name, sizeof(name), "stale/f%02d", index);
+            int fd = open(name, O_WRONLY | O_CREAT, 0644);
+            CHECK(fd >= 0);
+            close(fd);
+        }
+        int stale = open("stale", O_RDONLY | O_DIRECTORY);
+        CHECK(stale >= 0 && send_fds(pair[0], &stale, 1, 'S') == 0);
+        static char kept[STALE_READ][64];
+        for (int index = 0; index < STALE_READ; ++index) {
+            CHECK(next_name(stale, name) == 1);
+            snprintf(kept[index], sizeof(kept[0]), "%.63s", name);
+        }
+        for (int index = 0; index < STALE_NAMES; ++index) {
+            char file[16];
+            snprintf(file, sizeof(file), "f%02d", index);
+            int read_it = 0;
+            for (int at = 0; at < STALE_READ; ++at) read_it |= !strcmp(kept[at], file);
+            if (!read_it) CHECK(unlinkat(stale, file, 0) == 0);
+        }
+        // The child reads as many entries as this side did: where positions are names' cookies (ext4,
+        // an overlay here) it stops where this side is, which this side cannot tell from its own move.
+        off_t child_at = -1;
+        CHECK(write_all(pair[0], "W", 1) == 0 && read_all(pair[0], &child_at, sizeof(child_at)) == 0);
+        for (int got; (got = next_name(stale, name)) != 0;) {
+            CHECK(got == 1);
+            if (got != 1) break;
+            struct stat status;
+            if (strcmp(name, ".") && strcmp(name, "..") && fstatat(stale, name, &status, AT_SYMLINK_NOFOLLOW)) {
+                printf("FAIL parent: %s, removed before the rewind, read after it\n", name);
+                failures++;
+            }
+        }
+        for (int index = 0; index < STALE_NAMES; ++index) {
+            snprintf(name, sizeof(name), "f%02d", index);
+            unlinkat(stale, name, 0);
+        }
+        close(stale);
+        CHECK(rmdir("stale") == 0);
+        passed("rewound-elsewhere", before);
+
+        // A directory whose name ends as a removed one's does in /proc (" (deleted)") is no
+        // removed directory: it arrives as itself, beside the directory of the shorter name.
+        before = failures;
+        CHECK(mkdir("x (deleted)", 0755) == 0 && mkdir("x", 0755) == 0);
+        int inner_file = open("x (deleted)/inner", O_WRONLY | O_CREAT, 0644);
+        CHECK(inner_file >= 0);
+        close(inner_file);
+        int named = open("x (deleted)", O_RDONLY | O_DIRECTORY);
+        CHECK(named >= 0 && send_fds(pair[0], &named, 1, 'D') == 0);
+        CHECK(read_all(pair[0], &child_failures, sizeof(child_failures)) == 0 && !child_failures);
+        close(named);
+        unlink("x (deleted)/inner");
+        rmdir("x (deleted)");
+        rmdir("x");
+        passed("deleted-in-name", before);
 
         before = failures;
         CHECK(mkdir("gone", 0755) == 0);
@@ -569,6 +660,28 @@ static void moving(const char *program) {
     rmdir("list");
     unlink("moved-b/inner");
     rmdir("moved-b");
+}
+
+// F_GETFL of the root directory opened in several ways, then after F_SETFL of O_APPEND and
+// O_NONBLOCK (which a directory keeps) and of O_DIRECT (which it refuses): one line, which the
+// callers compare with Linux's whole. By "/.": "/" ends as a name with a slash does, which the
+// worker still records as O_DIRECTORY (refactor/90-known-defects.md).
+static void root_flags(void) {
+    static const int modes[] = {O_RDONLY, O_RDONLY | O_DIRECTORY, O_RDONLY | O_DIRECTORY | O_NOFOLLOW,
+                                O_RDONLY | O_NONBLOCK, O_PATH, O_PATH | O_DIRECTORY, O_RDONLY | O_DIRECTORY | O_CLOEXEC};
+    printf("root-flags");
+    for (size_t index = 0; index < sizeof(modes) / sizeof(modes[0]); ++index) {
+        int fd = open("/.", modes[index]);
+        printf(" %#x", fd < 0 ? -errno : fcntl(fd, F_GETFL));
+        if (fd >= 0) close(fd);
+    }
+    int fd = open("/.", O_RDONLY | O_DIRECTORY);
+    int set = fd < 0 ? -1 : fcntl(fd, F_SETFL, O_APPEND | O_NONBLOCK);
+    printf(" setfl %d %#x", set ? -errno : 0, fd < 0 ? -1 : fcntl(fd, F_GETFL));
+    errno = 0;
+    set = fd < 0 ? -1 : fcntl(fd, F_SETFL, O_DIRECT);
+    printf(" direct %d %#x\n", set ? -errno : 0, fd < 0 ? -1 : fcntl(fd, F_GETFL));
+    if (fd >= 0) close(fd);
 }
 
 static int inherited(char **argv) {
@@ -733,6 +846,7 @@ int main(int argc, char **argv) {
     if (sent) CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
     unlink(path);
     unlink(socket_path);
+    root_flags();
     {
         // The second part works in a directory of its own, by relative names.
         char work[PATH_MAX + 64], program[PATH_MAX + 64];

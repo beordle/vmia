@@ -323,7 +323,7 @@ static int read_session(const SnapshotSource *source, SnapshotSessionSource *out
             if ((err = source->read(source->context, pos, sizeof(prefix), prefix))) goto fail;
             uint32_t file_kind = session_le32(prefix + 4);
             if (session_le32(prefix) != SNAPSHOT_FILE ||
-                (file_kind != KERNEL_SNAPSHOT_FILE_PATH && file_kind != KERNEL_SNAPSHOT_FILE_IMAGE))
+                (kernel_snapshot_kind_id(file_kind) != KERNEL_SNAPSHOT_FILE_PATH && file_kind != KERNEL_SNAPSHOT_FILE_IMAGE))
                 take = sizeof(prefix);
             else if (take > KERNEL_PATH_MAX + 64) { err = -LINUX_EINVAL; goto fail; }
         }

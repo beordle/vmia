@@ -197,7 +197,7 @@ payload is sent normally and an empty list does not end a stream read.
 | --- | --- |
 | an `AF_UNIX` socket | by reference: the endpoint's in-flight count rises at send; at receive it becomes a hold of the receiving process, under the lock, so it never drops to zero in between |
 | a host file (`GUEST_FILE_NATIVE`: host files, host pipes, host directories) | through the broker: at send the broker takes a copy (`HOLD`) and the right records the hold; at receive the receiver takes its own copy (`FETCH`, with release unless `MSG_PEEK`) and wraps it as an open file (`Instance.open_handle`). The sender may have exited meanwhile. A host directory's position is the host descriptor's, which both copies share: on a Linux host the listing reads no further ahead than the guest asks (`KernelListingSource.tell`, `core/fs/listing.h`), so that it stays the guest's; macOS and Windows still read ahead, and a receiver starts where the host's position is, past what the sender was given |
-| a directory of an overlay (the root of `--root PACK`, of `--upper DIR`) or of an index (`--root PACK:ro`, `DIR:immutable`, `-v ...:immutable`) | 它没有宿主描述符（层可能在内存里：包、实例的 tmpfs），节点归各自进程所有：作为共享的打开文件描述传递（`KERNEL_REMADE_BY_MOUNT`，`core/task/shared_file.h`）。第一次共享时，位置和状态标志移入实例 tmpfs 的一段生成文本（`kernel_text_share_directory`，`core/fs/kernfs.h`），文本里写着这个目录：它在文件系统里的路径、最底层的设备号和 inode、O_PATH，以及它当时的 `fstat`（已删除时 nlink 为 0）。之后每次发送（`SCM_RIGHTS`、exec 的移交）发送方都把这段文本就地重写为目录**现在**的路径和状态：overlay 里能移动的目录都有上层，上层知道它现在在哪（`path_now`），不必等本进程的目录项缓存听说改名。接收方同一文件系统的挂载（`KernelFsOps.owns`、`.adopt_description`）按路径重新打开并核对身份；找不到（已删除，或在途中被改名）时仍然交付，同 Linux：一个“已不在原处”的目录，`fstat` 给发送时的状态（nlink 0），`getdents` 和 `*at` 调用给 `ENOENT`（同 Linux 的 `IS_DEADDIR`），位置和标志照常共享；所以 exec 移交过了不归点之后也不会因它失败。位置的含义见下文“目录的位置” |
+| a directory of an overlay (the root of `--root PACK`, of `--upper DIR`) or of an index (`--root PACK:ro`, `DIR:immutable`, `-v ...:immutable`) | 它没有宿主描述符（层可能在内存里：包、实例的 tmpfs），节点归各自进程所有：作为共享的打开文件描述传递（`KERNEL_REMADE_BY_MOUNT`，`core/task/shared_file.h`）。第一次共享时，位置和状态标志移入实例 tmpfs 的一段生成文本（`kernel_text_share_directory`，`core/fs/kernfs.h`），文本里写着这个目录：它在文件系统里的路径、最底层的设备号和 inode、O_PATH，以及它当时的 `fstat`（已删除时 nlink 为 0）。之后每次发送（`SCM_RIGHTS`、exec 的移交）发送方都把这段文本就地重写为目录**现在**的路径和状态：overlay 里能移动的目录都有上层，上层知道它现在在哪（`path_now`）：上层的 `describe` 给出它现在的名字，名字已被删掉（或移出了这个文件系统）时给 `ENOENT`（`KernelFsOps.describe` 的约定，`core/fs/fs.h`；POSIX 主机目录按 `fstat` 的 nlink 为 0 判断，`host/posix/dir_fs.c`），不从名字字符串猜：名字本身以 " (deleted)" 结尾的活目录照常按名字找到。不必等本进程的目录项缓存听说改名。接收方同一文件系统的挂载（`KernelFsOps.owns`、`.adopt_description`）按路径重新打开并核对身份；找不到时仍然交付一个“已不在原处”的目录：`fstat` 给发送时的状态（nlink 0），`getdents` 和 `*at` 调用给 `ENOENT`（同 Linux 的 `IS_DEADDIR`），位置和标志照常共享；所以 exec 移交过了不归点之后也不会因它失败。已删除的目录这样交付，同 Linux。**在途中被改名的目录不同于 Linux**：发送之后、接收之前（或 exec 移交之后、新程序取用之前）被改名，接收方按发送时的路径找不到，收到的也是这样一个“已删除”的目录，而 Linux 上它仍是那个目录，可以列表和查找（90-known-defects.md，“Directories in flight: what is left”）。位置的含义见下文“目录的位置” |
 | regular files on the instance tmpfs, including memfd | the right names the same open description used by fork. It keeps the inode and its original name alive and shares offset and status flags across all holders |
 | Internet sockets on macOS | the broker holds the data handle together with a reference to the instance socket description. The receiver reuses its existing wrapper or adopts the handle with that description. Marks, UID/tag bindings and guest names stay shared even if the socket was created after fork |
 | TCP listeners, established TCP and UDP on Windows x64 | the right names the instance's socket description. The broker pins a Winsock data socket under that ID and duplicates it for an authenticated receiving worker. UDP control socket pins are separate |
@@ -225,11 +225,37 @@ Linux 的 `f_pos_lock` 下读完再移动它。这里：
   一次增删，序号就指向别的名字，未动过的名字会被跳过或读两遍。位置因此是名字的 cookie
   （`name_cookie`：名字的 64 位散列映到 2 到 2^62+1，同 ext4 的散列 `d_off`）：列表按 cookie
   排序，位置 p 表示“cookie 不小于 p 的第一个名字”，条目的 `d_off` 是 cookie + 1。不论两次读
-  之间增删了什么，每个进程里同一位置指同一处，未动过的名字只读到一次。进程在发现位置不是自己
-  上次留下的（别的持有者读过或倒回过）时重新列表，因此新近增加的名字也会出现（POSIX 对
-  opendir/rewinddir 之后增删的名字不作规定）。两个名字 cookie 相同时，一次 `getdents` 不会在
-  它们之间结束，除非这组名字从该次调用的第一条开始且装不下（同 ext4 的冲突，概率约
-  n²/2^63）。代价：两个进程交替读同一目录时，每次换手都要重新列表一次。
+  之间增删了什么，每个进程里同一位置指同一处，未动过的名字只读到一次。两个名字 cookie 相同时，
+  一次 `getdents` 不会在它们之间结束，除非这组名字从该次调用的第一条开始且装不下（同 ext4 的
+  冲突，概率约 n²/2^63）。
+- 倒回：Linux 的 overlayfs 在位置 0 上重新列表（`ovl_iterate`），之后每个持有者读到的都不早于
+  这次倒回。这里生成文本的头部有一个倒回计数（`DirectoryHeader.rewinds`，`core/fs/kernfs.c`）：
+  任何持有者从位置 0 读，都在实例 tmpfs 的锁下把它加一并重新列表
+  （`kernel_text_directory_mark`，`kernel_tmpfs_text_mark`）；每个进程记下自己的列表是在哪个
+  计数时取的，读时计数不同就先重新列表。`kernel_text_move` 把位置和计数一起比较并交换，所以
+  一次读不会把位置移过别人的倒回。于是一个持有者倒回后，另一个持有者不会再从倒回之前的列表
+  读出已删除的名字。只是接着另一个持有者留下的位置读时不重新列表（保留的名字仍在原 cookie
+  处）：这期间新建的名字可能读不到，POSIX 对 opendir/rewinddir 之后增删的名字不作规定。
+  `lseek` 到 0 只丢掉本进程的列表，计数在接下来从 0 读时加。
+- 状态标志：`F_GETFL` 给 Linux 的 `f_flags`：打开时的访问方式和标志，去掉 `O_CREAT`、`O_EXCL`、
+  `O_NOCTTY`、`O_TRUNC`、`O_CLOEXEC`，加上 64 位 Linux 的 `O_LARGEFILE`；`O_DIRECTORY` 只在
+  打开时给了才有；`O_PATH` 打开的只留 `O_PATH`、`O_DIRECTORY`、`O_NOFOLLOW`
+  （`kernel_directory_status_flags`，`core/fs/kernfs.c`）。`F_SETFL` 同 Linux 的 `setfl`，只改
+  `O_APPEND`、`O_NONBLOCK`、`O_NOATIME`，目录上的 `O_DIRECT` 为 `EINVAL`
+  （`kernel_text_directory_set_flags`）；实例 tmpfs 的文件上同样只改这三个
+  （`core/fs/tmpfs.c` 的 `file_set_flags`）。check L 在 `--upper`、`:immutable`、包、包加
+  `--upper`、包 `:ro` 下把 `rights` 打印的 `root-flags`、`directory-flags` 行与本机输出逐字比较。
+
+**快照。** 读到中途的 overlay 目录的位置是 cookie，记录的版本为 1（11-snapshot.md，
+“打开的文件”）：早先的 vmia 写的版本 0 记录里是序号，恢复时换成同一处的 cookie，换不准就拒绝，
+早先的 vmia 拒绝版本 1 的记录。
+
+**macOS。** `KernelFsOps.owns` 现在认出 overlay 和 index 的目录，所以 `core/task/darwin_syscall.c`
+的 `darwin_file_mount`（`fstat`、`fstatfs`、`fgetattrlist`、`getattrlistbulk` 的设备号、卷和 FSID）对这样的目录
+直接找到它的挂载，不再先调 `kernel_files_describe_file_mount`。按代码，两条路找到同一个挂载：
+overlay 和 index 对自己的目录的 `describe_file` 总是成功（已删除的给 “… (deleted)”），而且都按
+`bind_mount_id` 选挂载；只是 `darwin_file_mount` 跳过已分离（`umount -l`）的挂载，那时调用方仍
+回到 `describe_file_mount`，同以前。只编译过，没有在 macOS 上运行。
 
 Receive installs the files in order while `msg_controllen` has room for their descriptors
 (after `SCM_CREDENTIALS` when that is delivered); the rest are released and `MSG_CTRUNC` is set.
@@ -449,10 +475,14 @@ ends are both held, path bindings.
   that the offset, the directory position and the status flags are one. 第二部分（另一个子进程）
   测在途中变化的目录：两个进程轮流各读几项、每轮之间删多建少（每个保留的名字恰好读到一次，
   所有名字至多一次），两个进程同时从同一位置读到底（并集恰为目录内容、无重复），在接收方和创建方
-  各做一次 `F_SETFL`（`O_DIRECTORY` 保留），删除后再发送的目录（`fstat` 的 nlink 为 0、
-  `getdents` 和 `openat` 为 `ENOENT`），接收方第一次收到后改名、再次发送的目录（按新位置找到，
-  `fstatat` 其中的文件），以及 `posix_spawn` 的程序继承一个已删除的目录和一个读到中途的目录
-  （exec 的移交；位置相同，并接着移动）。
+  各做一次 `F_SETFL` 并打印双方看到的 `F_GETFL`（`directory-flags` 行，与本机逐字比较），删除后
+  再发送的目录（`fstat` 的 nlink 为 0、`getdents` 和 `openat` 为 `ENOENT`），接收方第一次收到后
+  改名、再次发送的目录（按新位置找到，`fstatat` 其中的文件），读到中途后删掉未读的名字、由另一个
+  持有者倒回并读几项、再接着读的目录（`rewound-elsewhere`：读不到已删除的名字），名字以
+  " (deleted)" 结尾的活目录（`deleted-in-name`：接收方得到的是它，nlink 不为 0、能查找其中的
+  名字），以及 `posix_spawn` 的程序继承一个已删除的目录和一个读到中途的目录（exec 的移交；位置
+  相同，并接着移动）。两部分之间，`root-flags` 行打印以各种方式打开 `/.` 的 `F_GETFL`，以及
+  `F_SETFL` 之后的结果和 `O_DIRECT` 的 `EINVAL`。
 - A real program: python3 from an Alpine rootfs (`tests/linux/unix_demo.py`, run by
   `tests/linux/run.sh` when `VMIA_TEST_PYROOTFS` names one): a server on a path and a forked
   client, `SO_PEERCRED`, `socket.send_fds`/`recv_fds` of a pipe, and `socketserver`.

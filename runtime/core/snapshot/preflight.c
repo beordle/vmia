@@ -182,9 +182,10 @@ static int description(Member *m, SnapshotReader in, int reference) {
     }
     unsigned kind = snapshot_get_u32(&in);
     file->image = kind == KERNEL_SNAPSHOT_FILE_IMAGE;
-    if (!file->image && (kind & 0xffff) != KERNEL_SNAPSHOT_FILE_PATH) return !in.error && kind != 0;
+    if (!file->image && kernel_snapshot_kind_id(kind) != KERNEL_SNAPSHOT_FILE_PATH) return !in.error && kind != 0;
+    // A path's record: version 0, or 1, whose fields are the same (core/snapshot/snapshot.c, path_kind).
     char path[KERNEL_PATH_MAX];
-    if ((!file->image && kind != KERNEL_SNAPSHOT_FILE_PATH) || !string(&in, path, sizeof(path))) return 0;
+    if ((!file->image && kernel_snapshot_kind_version(kind) > 1) || !string(&in, path, sizeof(path))) return 0;
     snapshot_get_view(&in, 20); // flags, offset, mode
     file->dev = snapshot_get_u64(&in);
     file->ino = snapshot_get_u64(&in);
@@ -270,7 +271,7 @@ static int walk(Member *m, const SnapshotSource *src) {
             if (take < 16 || src->read(src->context, pos, 16, header)) return 0;
             in.position = 12;
             unsigned kind = snapshot_get_u32(&in);
-            if (kind != KERNEL_SNAPSHOT_FILE_PATH && kind != KERNEL_SNAPSHOT_FILE_IMAGE) take = 16;
+            if (kernel_snapshot_kind_id(kind) != KERNEL_SNAPSHOT_FILE_PATH && kind != KERNEL_SNAPSHOT_FILE_IMAGE) take = 16;
             break;
         case SNAPSHOT_FILE_LOCK: take = 8; break;
         case SNAPSHOT_PROCESS:

@@ -143,6 +143,14 @@ uint64_t kernel_overlayfs_root_device(const KernelOverlayFs *fs);
 // The immutable backing identity of an open overlay directory, if it is one.
 int kernel_overlayfs_directory_id(const GuestFdResource *file, KernelNodeId *out);
 
+// For the restore of a snapshot whose record of an open merged directory has a position of the
+// form before positions were names' cookies (its FILE record's version 0, refactor/11-snapshot.md):
+// 0 ".", 1 "..", 2 + i the i-th of the merged names in the order of the names. The position in
+// `file`, such a directory as it is now, from which the names after that one come, and no other:
+// -LINUX_ERANGE where there is none (the names before it and those after it interleave by cookie);
+// -LINUX_ENOTDIR for a file that is not such a directory.
+int64_t kernel_overlayfs_position_of_entry(const GuestFdResource *file, int64_t entry);
+
 // As getdents, with the original volume inode numbers for merged directories.
 // The caller holds the file position lock and has checked for getdents.
 int64_t kernel_overlayfs_volume_dirents(const GuestFdResource *file, void *buffer, size_t capacity);

@@ -175,9 +175,14 @@ The first public development line. Everything below is new to users of this repo
   wineserver sends one, so Wine did not start there (`Protocol error: sendmsg: Not supported`).
   The receiver shares the sender's directory position, also for a host directory on Linux.
   Such a directory removed or renamed before it is sent still arrives (a removed one as Linux
-  gives it: `getdents` says `ENOENT`), a program `posix_spawn` starts no longer dies of SIGSEGV
-  when it inherits a removed one, `F_SETFL` keeps `O_DIRECTORY` (also in `vmia.wasm`), and two
-  processes reading one such directory while names come and go read each remaining name once.
+  gives it: `getdents` says `ENOENT`; one renamed between the send and the receive arrives so
+  too, where Linux still gives the directory), a program `posix_spawn` starts no longer dies of
+  SIGSEGV when it inherits a removed one, `F_GETFL` and `F_SETFL` on such a directory give and
+  change what Linux's do (also in `vmia.wasm`), two processes reading one such directory while
+  names come and go read each remaining name once, and none reads a name removed before another
+  read it again from the start. A snapshot of a process part way through listing such a directory
+  restores in this vmia; one an earlier vmia took is refused when its position cannot be carried
+  over exactly, rather than reading names twice or not at all.
 - On Linux x86-64, a guest whose code jumps into code it mapped at an address of its own above
   vmia's arena (`0x5000_0000_0000`), or writes and runs code there, no longer ends with vmia's own
   SIGSEGV (or hangs): Wine 12 maps a Windows program's image there, and Bambu Connect (an Electron

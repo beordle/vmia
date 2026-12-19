@@ -17,6 +17,8 @@
 # process. LINUX_TEST_RUN_OPTIONS adds options to every guest's `vmia run` (below, where $run is set).
 # LINUX_TEST_ONLY="NAME ..." runs only the tests named (and builds everything): how a failure's
 # reproduction command runs one test alone (a test that reads what another wrote needs both named).
+# VMIA_PREVIOUS names the vmia of an earlier build (77d2a6b9b or before) for the snapshot tests
+# that cross versions (shadow-snapshot-listing-previous-*); without it they say that they skipped.
 # LINUX_TEST_SHARD=I/N runs only the I-th of N shards of the tests (and builds everything), so that
 # N machines share them (tests/linux/shard.sh). A test's shard follows from its family, the first
 # word of its name after the engine's prefix (shadow-compat-fuzz-smc, compat; park-native, park):
@@ -2371,6 +2373,75 @@ if selected "$test_name"; then
         echo "$test_name: skipped (python3 is needed to pack the guest)"
     fi
 fi
+# A directory read part way when the snapshot is taken reads on from there after the restore: each
+# name once (refactor/11-snapshot.md, "FILE 记录"). An overlay's merged directory (a pack's here) is
+# at a name's cookie, which the FILE record's version 1 says. Checked on the host kernel first.
+# VMIA_PREVIOUS may name a vmia whose positions counted entries (77d2a6b9b or before): then its
+# snapshots part way are refused with the reason, those at the start or the end go on, and it refuses
+# this one's (which it would misread).
+listing_root=$out/listing-root
+listing_make() { # the directory the guest reads, 40 names, and the pack of its root
+    rm -rf "$listing_root" "$out/listing-go" "$out/listing-native"
+    mkdir -p "$listing_root/data/list" "$out/listing-go" "$out/listing-native/list"
+    cp "$out/snapshot" "$listing_root/snapshot"
+    for index in $(seq 10 49); do : >"$listing_root/data/list/f$index" && : >"$out/listing-native/list/f$index"; done
+    python3 "$runtime/tools/pack_rootfs.py" "$listing_root" "$out/listing.pack" >/dev/null
+}
+listing_snapshot() { # name count: the guest read COUNT entries in, snapshotted (it exits)
+    rm -f "$out/listing-go/go"
+    snapshot_options=--exit
+    snapshot_run "$1" ready --cpu x86-64-v2 --root "$out/listing.pack" -v "$out/listing-go:/go" /snapshot listing \
+        /data/list "$2" /go/go
+    snapshot_options=
+    touch "$out/listing-go/go"
+}
+test_name=snapshot-listing-host
+if selected "$test_name" || selected shadow-snapshot-listing; then
+    if command -v python3 >/dev/null 2>&1; then
+        listing_make
+        : >"$out/listing-native/go"
+        expect "$test_name" 0 "$out/snapshot" listing "$out/listing-native/list" 24 "$out/listing-native/go"
+        expect_line "$test_name" stdout 'listing kept'
+        test_name=shadow-snapshot-listing
+        if selected "$test_name"; then
+            listing_snapshot "$test_name" 24
+            expect "$test_name" 0 $restore --root "$out/listing.pack" -v "$out/listing-go:/go" "$out/$test_name.snap"
+            expect_line "$test_name" stdout 'listing kept'
+            if [ -z "${VMIA_PREVIOUS:-}" ]; then
+                echo "$test_name-previous: skipped (VMIA_PREVIOUS names no vmia of an earlier build)"
+            else
+                ours_run=$run ours_vmia=$vmia ours_home=$VMIA_HOME
+                previous_restore="$VMIA_PREVIOUS restore --debug no-translation-cache"
+                for count in 2 24 60; do
+                    test_name=shadow-snapshot-listing-previous-$count
+                    run="$VMIA_PREVIOUS run --debug no-translation-cache" vmia=$VMIA_PREVIOUS
+                    VMIA_HOME=$out/previous-home
+                    listing_snapshot "$test_name" "$count"
+                    run=$ours_run vmia=$ours_vmia VMIA_HOME=$ours_home
+                    if [ "$count" = 24 ]; then
+                        expect "$test_name" 125 $restore --root "$out/listing.pack" -v "$out/listing-go:/go" \
+                            "$out/$test_name.snap"
+                        expect_line "$test_name" stderr \
+                            'vmia: cannot restore .*: the directory /data/list was open part way through its listing (entry 24) .*'
+                    else
+                        expect "$test_name" 0 $restore --root "$out/listing.pack" -v "$out/listing-go:/go" \
+                            "$out/$test_name.snap"
+                        expect_line "$test_name" stdout 'listing kept'
+                    fi
+                done
+                test_name=shadow-snapshot-listing-to-previous
+                VMIA_HOME=$out/previous-home
+                expect "$test_name" 125 $previous_restore --root "$out/listing.pack" -v "$out/listing-go:/go" \
+                    "$out/shadow-snapshot-listing.snap"
+                VMIA_HOME=$ours_home
+                expect_line "$test_name" stderr \
+                    'vmia: cannot restore .*: the snapshot has an open file of kind 1 in a record of version 1, newer than this worker reads (0)'
+            fi
+        fi
+    else
+        echo "$test_name: skipped (python3 is needed to pack the guest)"
+    fi
+fi
 # The host processes of a run: the first and all its descendants.
 test_name=shadow-stop-continue
 if selected "$test_name"; then
@@ -2745,15 +2816,41 @@ expect rights-host 0 "$out/rights" "$out/rights-host-dir"
 expect shadow-rights 0 $run --root "$rights" /rights /data
 expect shadow-rights-upper 0 $run --root "$rights:ro" --upper "$out/rights-upper" /rights /data
 expect shadow-rights-immutable 0 $run --root "$rights:immutable" -v "$out/rights-volume:/data" /rights /data
+# The status flags the program prints are Linux's whole: those of the host kernel's run, made again
+# here, in this part's own directory. The root's (root-flags) where it is an overlay or an index; a
+# host directory's F_GETFL still differs (90-known-defects.md).
+rights_native=
+rights_any=
+for test_name in shadow-rights shadow-rights-upper shadow-rights-immutable shadow-rights-pack shadow-rights-pack-upper \
+    shadow-rights-pack-ro; do
+    selected "$test_name" && rights_any=1
+done
+if [ -n "$rights_any" ]; then
+    rm -rf "$out/rights-native-dir"
+    mkdir -p "$out/rights-native-dir"
+    "$out/rights" "$out/rights-native-dir" >"$out/rights-native.out" 2>&1 || :
+    rights_native=$out/rights-native.out
+fi
+rights_flags() { # name [root]: the flags lines of test NAME are the native run's
+    for kind in directory-flags ${2:-}; do
+        expect_line "$1" stdout "$(grep "^$kind " "$rights_native")"
+    done
+}
 for test_name in rights-host shadow-rights shadow-rights-upper shadow-rights-immutable; do
     expect_line "$test_name" stdout PASSED
 done
+if [ -n "$rights_native" ]; then
+    rights_flags shadow-rights
+    rights_flags shadow-rights-upper root-flags
+    rights_flags shadow-rights-immutable root-flags
+fi
 if command -v python3 >/dev/null 2>&1 && python3 "$runtime/tools/pack_rootfs.py" "$rights" "$out/rights.pack" >/dev/null; then
     expect shadow-rights-pack 0 $run --root "$out/rights.pack" /rights /data
     expect shadow-rights-pack-upper 0 $run --root "$out/rights.pack:ro" --upper "$out/rights-pack-upper" /rights /data
     expect shadow-rights-pack-ro 0 $run --root "$out/rights.pack:ro" -v "$out/rights-volume:/data" /rights /data
     for test_name in shadow-rights-pack shadow-rights-pack-upper shadow-rights-pack-ro; do
         expect_line "$test_name" stdout PASSED
+        [ -z "$rights_native" ] || rights_flags "$test_name" root-flags
     done
 else
     printf '%s\n' 'shadow-rights-pack: skipped (no python3 to make the pack)'

@@ -1195,7 +1195,7 @@ typedef struct {
     KernelMutex lock;
     Listing listing;   // taken at the first getdents, and again after a rewind; by cookie
     int listed;
-    int64_t left;      // the position this process left it at last (its getdents, its lseek)
+    uint64_t rewinds;  // the description's count of reads from position 0 when it was taken
     // Its position (the text's offset: 0 is ".", 1 is "..", else the cookie of the next entry,
     // name_cookie) and status flags but O_PATH; once shared, the instance's, with what the
     // directory is. Under `lock`, which also orders a share against every other reader of `text`.
@@ -1243,10 +1243,14 @@ static int directory_stat(void *object, KernelStat *out) {
 // description lists the directory for itself (its nodes are its own), and a position means the
 // same in every listing, whatever names were made or removed between them: a name that stays is
 // read once, as on Linux, whichever holder reads on. (Linux's overlayfs keeps one merged listing
-// on the struct file and counts in it; the processes here have no memory in common for one.) A
-// process lists again when the position is not where it left it (another holder read or rewound
-// since), so that what it reads on from is no older than that holder's; names made since the
-// last rewind may then show, which POSIX leaves open (readdir). The
+// on the struct file and counts in it; the processes here have no memory in common for one.)
+// Linux lists again at position 0 (ovl_iterate), so every read from the start, by any holder,
+// counts one more rewind in the description's shared text under the instance tmpfs's lock
+// (kernel_text_directory_mark), and a process whose listing was taken at an older count lists
+// again before it reads on: no holder reads on from a listing older than the last rewind, so a
+// name removed before it is never read. A holder that only reads on where another left the
+// position does not list again (the names that stay are where they were, by cookie); names made
+// since that holder's listing may then be missed, which POSIX leaves open (readdir). The
 // cookie is a hash of the name, as ext4's d_off is: two names of one cookie are never parted by
 // the end of a getdents but the first's (refactor/14-unix-sockets.md, section 6).
 
@@ -1271,6 +1275,30 @@ static void order_by_cookie(Listing *listing) {
     for (size_t index = 0; index < listing->count; ++index)
         listing->entries[index].cookie = name_cookie(listing->entries[index].name);
     if (listing->count) qsort(listing->entries, listing->count, sizeof(*listing->entries), by_cookie);
+}
+
+int64_t kernel_overlayfs_position_of_entry(const GuestFdResource *file, int64_t entry) {
+    if (!file || file->ops != &directory_ops) return -LINUX_ENOTDIR;
+    if (entry <= 2) return entry; // ".", "..", the first name: the same in both forms
+    OverlayDir *dir = file->metadata;
+    if (!dir->node) return -LINUX_ENOENT;
+    View view;
+    Listing listing;
+    int error = view_load(dir->fs, dir->node, &view);
+    // In the order of the names, as the entries were counted.
+    if (!error) error = list_merged(dir->fs, view.layers, view.merge, &listing);
+    if (error) return error;
+    size_t passed = (uint64_t)(entry - 2) < listing.count ? (size_t)(entry - 2) : listing.count;
+    int64_t last = 1, first = INT64_MAX; // the highest cookie passed over, the lowest still to come
+    for (size_t index = 0; index < listing.count; ++index) {
+        int64_t cookie = name_cookie(listing.entries[index].name);
+        if (index < passed && cookie > last) last = cookie;
+        if (index >= passed && cookie < first) first = cookie;
+    }
+    int end = passed == listing.count;
+    listing_free(&listing);
+    if (end) return last + 1;
+    return last < first ? first : -LINUX_ERANGE;
 }
 
 // The first entry at `position` (2 or more) or after it.
@@ -1323,30 +1351,36 @@ static int64_t fill_records(OverlayDir *dir, int64_t position, void *buffer, siz
 static int64_t read_directory_locked(OverlayDir *dir, void *buffer, size_t capacity, int backing) {
     if (directory_flags_locked(dir) & KOPEN_PATH) return -LINUX_EBADF;
     if (!dir->node) return -LINUX_ENOENT; // removed, as Linux's IS_DEADDIR
-    int64_t at = kernel_text_lseek(&dir->text, 0, 1);
+    KernelDirectoryMark mark;
+    int error = kernel_text_directory_mark(&dir->text, 0, &mark);
     for (;;) {
-        if (at < 0) return at;
-        // A rewind, here or by another process that holds the description, or a position another
-        // moved: the directory as it is now.
-        if (dir->listed && (!at || at != dir->left)) {
+        if (error) return error;
+        if (!mark.position) {
+            // A read from the start, by whichever holder of the description: the directory as it
+            // is now, for every holder (Linux's overlayfs lists it again at position 0, ovl_iterate).
+            if ((error = kernel_text_directory_mark(&dir->text, 1, &mark))) return error;
+            if (mark.position) continue; // another holder read meanwhile
+            listing_free(&dir->listing);
+            dir->listed = 0;
+        } else if (dir->listed && mark.rewinds != dir->rewinds) {
+            // Another holder read from the start since this one listed it.
             listing_free(&dir->listing);
             dir->listed = 0;
         }
         if (!dir->listed) {
             View view;
-            int error = view_load(dir->fs, dir->node, &view);
+            error = view_load(dir->fs, dir->node, &view);
             if (!error) error = list_merged(dir->fs, view.layers, view.merge, &dir->listing);
             if (error) return error;
             order_by_cookie(&dir->listing);
             dir->listed = 1;
+            dir->rewinds = mark.rewinds;
         }
-        dir->left = at;
-        int64_t next, written = fill_records(dir, at, buffer, capacity, backing, &next);
-        if (written <= 0 || next == at) return written;
+        int64_t next, written = fill_records(dir, mark.position, buffer, capacity, backing, &next);
+        if (written <= 0 || next == mark.position) return written;
         // As under Linux's f_pos_lock, whichever holder of the description reads: from where it
-        // is, which another process may have moved since it was read.
-        int moved = kernel_text_move(&dir->text, &at, next);
-        if (moved > 0) dir->left = next;
+        // is, which another process may have moved (or read from the start) since it was read.
+        int moved = kernel_text_move(&dir->text, &mark, next);
         if (moved) return moved < 0 ? moved : written;
     }
 }
@@ -1375,7 +1409,6 @@ static int64_t directory_lseek(void *object, int64_t offset, int whence) {
     // One step of the description's (an offset past the end, or not positive, is EINVAL).
     int64_t next = directory_flags_locked(dir) & KOPEN_PATH ? -LINUX_EBADF
                                                              : kernel_text_lseek(&dir->text, offset, whence);
-    if (next >= 0) dir->left = next;
     if (!next && dir->listed) {
         // rewinddir: the next getdents lists the directory as it is then.
         listing_free(&dir->listing);
@@ -1405,30 +1438,30 @@ static int directory_get_flags(void *object) { return (int)directory_flags(objec
 static int directory_set_flags(void *object, unsigned flags) {
     OverlayDir *dir = object;
     kernel_mutex_lock(&dir->lock);
-    int error = kernel_text_set_flags(&dir->text, flags); // O_NONBLOCK only
+    int error = kernel_text_directory_set_flags(&dir->text, flags);
     kernel_mutex_unlock(&dir->lock);
     return error;
 }
 
-// Where directory `node` is now, "" for the root: a directory that can have moved has an upper
-// layer (only upper directories are renamed, and what is below one is upper too), which knows,
-// whether or not this process has heard of the move yet (refresh waits for the cache's generation).
+// Where directory `node` is now, "" for the root; -ENOENT once it has no name (removed), with the
+// last path this process knew it by. A directory that can have moved has an upper layer (only upper
+// directories are renamed, and what is below one is upper too), which knows where it is, or that
+// it has no name any more (KernelFsOps.describe), whether or not this process has heard of the move
+// yet (refresh waits for the cache's generation).
 static int path_now(KernelOverlayFs *fs, OverlayNode *node, char out[KERNEL_PATH_MAX]) {
     View view;
     int error = view_load(fs, node, &view);
     if (error) return error;
     const KernelFsLayer *at = upper(fs);
-    if ((view.merge & bit(0)) && at->ops->describe && !at->ops->describe(at->fs, view.layers[0], out, KERNEL_PATH_MAX)) {
+    error = (view.merge & bit(0)) && at->ops->describe ? at->ops->describe(at->fs, view.layers[0], out, KERNEL_PATH_MAX)
+                                                        : -LINUX_ENOTSUP;
+    if (!error) {
         if (out[0] == '/') memmove(out, out + 1, strlen(out));
-        // A removed one's last name, without the host's mark of it (its status says so).
-        static const char deleted[] = " (deleted)";
-        size_t length = strlen(out);
-        if (length >= sizeof(deleted) - 1 && !strcmp(out + length - (sizeof(deleted) - 1), deleted))
-            out[length - (sizeof(deleted) - 1)] = 0;
         return 0;
     }
     int length = snprintf(out, KERNEL_PATH_MAX, "%s", view.path);
-    return length < 0 || length >= KERNEL_PATH_MAX ? -LINUX_ENAMETOOLONG : 0;
+    if (length < 0 || length >= KERNEL_PATH_MAX) return -LINUX_ENAMETOOLONG;
+    return error == -LINUX_ENOENT ? error : 0;
 }
 
 // KernelFileOps.share: the text says which directory the description is, so that another
@@ -1444,6 +1477,11 @@ static int directory_share(void *object, int create, KernelObjectId *id, uint64_
     if (path) {
         directory_stat(dir, &name.status);
         shared = path_now(dir->fs, dir->node, path);
+        if (shared == -LINUX_ENOENT) {
+            // It has no name: it arrives removed, by the last one this process knew.
+            name.status.nlink = 0;
+            shared = 0;
+        }
     }
     if (!shared) {
         kernel_mutex_lock(&dir->lock);
@@ -1528,7 +1566,7 @@ static int open_directory(KernelOverlayFs *fs, const char *path, uint64_t genera
     }
     dir->fs = fs;
     fill_stat(fs, found, &dir->status);
-    dir->text.flags = (unsigned)(kflags & KOPEN_NONBLOCK) | KOPEN_DIRECTORY;
+    dir->text.flags = kernel_directory_status_flags(kflags) & ~(unsigned)KOPEN_PATH;
     dir->path_only = (unsigned)(kflags & KOPEN_PATH);
     kernel_mutex_init(&dir->lock);
     *out = (KernelOpened){.resource = {.metadata = dir, .kind = GUEST_FILE_KERNEL, .ops = &directory_ops}};
