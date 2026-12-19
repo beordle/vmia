@@ -195,6 +195,7 @@ typedef struct {
     uint64_t core_limit[2];
     uint32_t dumpable;
     int8_t nice; // the thread's scheduling priority (-20..19, default 0; its creator's at clone and fork)
+    uint16_t ioprio; // the thread's I/O priority as ioprio_set set it (0: none; its creator's at clone and fork)
     uint32_t rlimits_set; // bitmask of resources 0..15 stored in rlimits[]
     uint64_t rlimits[16][2]; // per-process resource limits (soft, hard); RLIMIT_CORE uses core_limit
     int16_t oom_score_adj, oom_score_adj_min; // signal_struct values shared by a thread group
@@ -852,6 +853,13 @@ int kernel_ptable_rlimit(KernelProcessTable *table, int32_t caller_pid, const Ke
 int kernel_ptable_getpriority(KernelProcessTable *table, int32_t caller_tid, int which, int32_t who);
 int kernel_ptable_setpriority(KernelProcessTable *table, int32_t caller_tid, const KernelCredentials *caller_cred,
                               int which, int32_t who, int nice);
+// I/O priority (ioprio_get / ioprio_set), Linux's per thread: IOPRIO_WHO_PROCESS (1) reads one
+// thread's as it was set, IOPRIO_WHO_PGRP (2) and IOPRIO_WHO_USER (3) the best in effect of those
+// named (the class NONE in effect is best effort at the nice value's level). Returns the value, 0
+// or a negative Linux errno.
+int kernel_ptable_ioprio_get(KernelProcessTable *table, int32_t caller_tid, int which, int32_t who);
+int kernel_ptable_ioprio_set(KernelProcessTable *table, int32_t caller_tid, const KernelCredentials *caller_cred,
+                             int which, int32_t who, int value);
 // Whether process `pid` is dumpable (PR_GET_DUMPABLE), after it is set to `set` unless that is
 // negative (PR_SET_DUMPABLE). -ESRCH.
 int kernel_ptable_oom_adj(KernelProcessTable *table, int32_t tid, uint64_t identity, int *value,

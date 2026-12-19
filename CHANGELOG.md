@@ -16,6 +16,8 @@ The first public development line. Everything below is new to users of this repo
 
 ### Added
 
+- `ioprio_set` and `ioprio_get`: a thread's I/O priority as Linux keeps it (per thread, inherited
+  by new threads and fork children, read back by thread, process group or user).
 - The instance's own system clock: a guest with `CAP_SYS_TIME` sets the wall clock
   (`clock_settime`, `settimeofday`) and the time zone for every process of its instance, never the
   host's; an RTC (`/dev/rtc0`, `/sys/class/rtc/rtc0`) with `RTC_RD_TIME` and `RTC_SET_TIME`; the

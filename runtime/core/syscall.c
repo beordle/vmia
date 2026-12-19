@@ -757,6 +757,14 @@ static int64_t setpriority_guest(KernelTask *task, const uint64_t args[6]) {
                                      (int32_t)args[1], (int)(int32_t)args[2]);
 }
 
+static int64_t ioprio_guest(KernelTask *task, int set, const uint64_t args[6]) {
+    KernelProcessTable *table = kernel_process_table(task->process);
+    if (!table) return 0; // a process alone: the class NONE, which it keeps
+    if (!set) return kernel_ptable_ioprio_get(table, task->tid, (int)(int32_t)args[0], (int32_t)args[1]);
+    return kernel_ptable_ioprio_set(table, task->tid, kernel_task_cred(task), (int)(int32_t)args[0],
+                                    (int32_t)args[1], (int)(int32_t)args[2]);
+}
+
 static int64_t epoll_control(KernelTask *task,
                              const uint64_t args[6], size_t data_offset) {
     const GuestMemory *memory = task->process->memory;
@@ -1125,6 +1133,8 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task,
     case 109: return (GuestSyscallResult){.value = kernel_sys_timer_getoverrun(task, args[0])};
     case 110: return (GuestSyscallResult){.value = kernel_sys_timer_settime(task, args[0], args[1], args[2], args[3])};
     case 111: return (GuestSyscallResult){.value = kernel_sys_timer_delete(task, args[0])};
+    case 30: return (GuestSyscallResult){.value = ioprio_guest(task, 1, args)};
+    case 31: return (GuestSyscallResult){.value = ioprio_guest(task, 0, args)};
     case 112: return (GuestSyscallResult){.value = kernel_clock_settime_guest(task, args)};
     case 113: return (GuestSyscallResult){.value = kernel_clock_call(task, KERNEL_CLOCK_GETTIME, args)};
     case 114: return (GuestSyscallResult){.value = kernel_clock_call(task, KERNEL_CLOCK_GETRES, args)};
@@ -1497,6 +1507,8 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task,
     case 218: return (GuestSyscallResult){.value = set_tid_address(task, args)};
     case 247: return (GuestSyscallResult){.value = kernel_waitid(task, table_of(task), args)};
     case 227: return (GuestSyscallResult){.value = kernel_clock_settime_guest(task, args)};
+    case 251: return (GuestSyscallResult){.value = ioprio_guest(task, 1, args)};
+    case 252: return (GuestSyscallResult){.value = ioprio_guest(task, 0, args)};
     case 228: return (GuestSyscallResult){.value = kernel_clock_call(task, KERNEL_CLOCK_GETTIME, args)};
     case 229: return (GuestSyscallResult){.value = kernel_clock_call(task, KERNEL_CLOCK_GETRES, args)};
     case 230: return (GuestSyscallResult){.value = sleep_guest(task, args, 1)};

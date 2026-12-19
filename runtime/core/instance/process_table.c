@@ -947,6 +947,7 @@ static int32_t add_process(KernelProcessTable *table, int32_t pid, int32_t creat
             record->core_limit[1] = creator->core_limit[1];
             record->dumpable = creator->dumpable;
             record->nice = thread->nice; // the creating thread's (copy_process)
+            record->ioprio = thread->ioprio; // copy_io: the creating thread's
             record->rlimits_set = creator->rlimits_set;
             memcpy(record->rlimits, creator->rlimits, sizeof(record->rlimits));
             memcpy(record->comm, creator->comm, sizeof(record->comm));
@@ -1006,6 +1007,7 @@ int32_t kernel_ptable_add_thread(KernelProcessTable *table, int32_t tgid, int32_
         memcpy(record->ns_pid, ids, sizeof(ids));
         memcpy(record->comm, process->comm, sizeof(record->comm));
         record->nice = creator->nice; // the creating thread's (copy_process)
+        record->ioprio = creator->ioprio; // copy_io
     }
     unlock(table);
     return tid;
@@ -1933,6 +1935,76 @@ int kernel_ptable_setpriority(KernelProcessTable *table, int32_t caller_tid, con
             continue;
         }
         p->nice = (int8_t)nice;
+    }
+    unlock(table);
+    return error ? error : found ? 0 : -LINUX_ESRCH;
+}
+
+// I/O priority (ioprio_set / ioprio_get, Linux's block/ioprio.c), per thread as Linux's
+// io_context: IOPRIO_WHO_PROCESS (1) names a thread by its tid, IOPRIO_WHO_PGRP (2) every thread of
+// a process group, IOPRIO_WHO_USER (3) every thread whose real uid is the one named; 0 is the
+// caller's. A value is the class in bits 13-15 and the level in bits 0-2.
+enum { IOPRIO_CLASS_SHIFT = 13, IOPRIO_CLASS_NONE = 0, IOPRIO_CLASS_RT = 1, IOPRIO_CLASS_BE = 2,
+       IOPRIO_CLASS_IDLE = 3 };
+
+static int ioprio_which(int which) { return which >= 1 && which <= 3 ? which - 1 : -1; } // as PRIO_*
+
+// The priority a thread has in effect: what it set, or for NONE the best-effort class at the level
+// of its nice value (__get_task_ioprio; the instance has no real-time scheduling policy).
+static int ioprio_effective(const KernelPidRecord *p) {
+    if ((p->ioprio >> IOPRIO_CLASS_SHIFT) != IOPRIO_CLASS_NONE) return p->ioprio;
+    return IOPRIO_CLASS_BE << IOPRIO_CLASS_SHIFT | (p->nice + 20) / 5;
+}
+
+int kernel_ptable_ioprio_get(KernelProcessTable *table, int32_t caller_tid, int which, int32_t who) {
+    int kind = ioprio_which(which);
+    if (kind < 0) return -LINUX_EINVAL;
+    lock(table);
+    int error = priority_who(table->records, caller_tid, kind, &who);
+    int result = -LINUX_ESRCH;
+    for (size_t i = 0; !error && i < KERNEL_PID_SLOTS; ++i) {
+        const KernelPidRecord *p = &table->records->records[i];
+        if (!priority_matches(table->records, p, kind, who)) continue;
+        // One thread's as it was set (get_task_raw_ioprio); the best of a group's or a user's.
+        int value = kind == 0 ? p->ioprio : ioprio_effective(p);
+        result = result == -LINUX_ESRCH || value < result ? value : result;
+    }
+    unlock(table);
+    return error ? error : result;
+}
+
+int kernel_ptable_ioprio_set(KernelProcessTable *table, int32_t caller_tid, const KernelCredentials *caller_cred,
+                             int which, int32_t who, int value) {
+    // ioprio_check_cap: the class and level a thread may have.
+    int class = (value >> IOPRIO_CLASS_SHIFT) & 7, level = value & 7;
+    int cap_nice = !caller_cred || kernel_cred_capable(caller_cred, KERNEL_CAP_SYS_NICE);
+    switch (class) {
+    case IOPRIO_CLASS_RT:
+        if (!cap_nice && !kernel_cred_capable(caller_cred, KERNEL_CAP_SYS_ADMIN)) return -LINUX_EPERM;
+        break;
+    case IOPRIO_CLASS_BE:
+    case IOPRIO_CLASS_IDLE: break;
+    case IOPRIO_CLASS_NONE:
+        if (level) return -LINUX_EINVAL;
+        break;
+    default: return -LINUX_EINVAL;
+    }
+    int kind = ioprio_which(which);
+    if (kind < 0) return -LINUX_EINVAL;
+    lock(table);
+    int error = priority_who(table->records, caller_tid, kind, &who);
+    int found = 0;
+    for (size_t i = 0; !error && i < KERNEL_PID_SLOTS; ++i) {
+        KernelPidRecord *p = &table->records->records[i];
+        if (!priority_matches(table->records, p, kind, who)) continue;
+        found = 1;
+        // set_task_ioprio: the thread's real uid is the caller's real or effective uid, or
+        // CAP_SYS_NICE; the first thread refused ends the call.
+        if (!cap_nice && p->cred.uid != caller_cred->euid && p->cred.uid != caller_cred->uid) {
+            error = -LINUX_EPERM;
+            break;
+        }
+        p->ioprio = (uint16_t)value;
     }
     unlock(table);
     return error ? error : found ? 0 : -LINUX_ESRCH;

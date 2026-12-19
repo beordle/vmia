@@ -89,9 +89,21 @@ system_server。一路修的都是 Linux 人格本身，每项先有原生通过
 另一次手动运行时 `dumpsys activity processes` 有 34 个进程记录，`service list` 有 149 个服务，当前用户为 0。
 脚本要下载的镜像不在 CI 里，它和 `run_redroid_hv.sh` 一样手动运行。32 位 x86 的 zygote 与应用没有运行过。
 
-尚未做：`reboot(2)` 结束实例、libprocessgroup 杀进程组时的 cgroup `cgroup.procs`、`ioprio_set`、
+尚未做：`reboot(2)` 结束实例、libprocessgroup 杀进程组时的 cgroup `cgroup.procs`、
 `/dev/cpuset`、`syslog(2)` 与 `/proc/kmsg`、lmkd。macOS x86_64、Windows 和
 WebAssembly 上这些修复只编译过，未运行 ReDroid。
+
+## I/O 优先级
+
+libcutils 的 `set_sched_policy` 和 ActivityManager 用 `ioprio_set`、`ioprio_get`（原来是 ENOSYS）。语义照
+Linux 的 `block/ioprio.c`，放在进程表里（`kernel_ptable_ioprio_get/set`，`KernelPidRecord.ioprio`）：优先级属于
+线程（Linux 的 io_context），新线程和 fork 的子进程取创建它的线程的值（`copy_io`）；`IOPRIO_WHO_PROCESS`
+按 tid 读写一个线程，读出的是设的原值（从未设过为 0，即 NONE 类），`IOPRIO_WHO_PGRP`、`IOPRIO_WHO_USER`
+读各线程生效的值（NONE 生效为 best-effort、级别 `(nice + 20) / 5`；实例没有实时调度策略）中最好的一个；
+值的检查同 `ioprio_check_cap`（RT 类要 `CAP_SYS_NICE` 或 `CAP_SYS_ADMIN`，NONE 类带级别、类 4–7 是
+EINVAL），改别人的线程要求它的实际 uid 等于调用者的实际或有效 uid，或有 `CAP_SYS_NICE`。I/O 本身不按它
+调度（宿主的 I/O 不分优先级），快照不保存它（nice 也不保存）。测试：`tests/android/ioprio.c`（L：原生一遍，
+vmia 下 root 和普通用户各一遍）。
 
 ## RTC 与系统时钟
 
