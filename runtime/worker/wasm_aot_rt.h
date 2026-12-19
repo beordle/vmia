@@ -320,7 +320,15 @@ void wasm_aot_jumps_clear(WasmAotJumps *j);
 void wasm_aot_jumps_invalidate_range(WasmAotJumps *j, uint64_t start, uint64_t size);
 void wasm_aot_jumps_clone(WasmAotJumps *dst, const WasmAotJumps *src);
 void wasm_aot_jumps_destroy(WasmAotJumps *j);
+// The table's entries change under the lock of the live code it is attached to (refactor/39-aot.md,
+// section 10.14): from a helper worker of vmia-mt.wasm a fork clones it and an munmap or execve
+// clears it while worker 0 adds to it. They are read without the lock on worker 0 alone, where
+// they are added and their memory let go of.
 void wasm_aot_jumps_put(WasmAotJumps *j, uint64_t pc, uint32_t fn);
+// The table's dependencies (cross-instance replay, refactor/39-aot.md section 10.9): a copy of
+// them into *copy, made first if there are none (0, or -1 without memory); and set to *deps.
+int wasm_aot_jumps_deps(WasmAotJumps *j, WasmJitDeps *copy);
+void wasm_aot_jumps_set_deps(WasmAotJumps *j, const WasmJitDeps *deps);
 
 void wasm_aot_global_destroy(WasmAotGlobalCache *gc);
 void wasm_aot_global_preload(WasmAotGlobalCache *gc, WasmAotJumps *jumps, void *ctx, const WasmAotLiftOps *ops);

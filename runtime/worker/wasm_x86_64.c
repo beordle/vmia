@@ -2394,10 +2394,10 @@ WASM_EXPORT("vmia_jit_replay") int vmia_jit_replay(const JitReceipt *m, uint32_t
     WasmProcess *p = worker.first;
     if (!jit_eligible(p) || !jit_receipt_valid(m, size, functions)) return 0;
     WasmAotJumps *jumps = &p->live_jumps;
-    WasmJitDeps deps = jumps->deps ? *jumps->deps : (WasmJitDeps){0};
+    WasmJitDeps deps;
+    if (wasm_aot_jumps_deps(jumps, &deps)) return 0;
     unsigned char digest[SHA256_DIGEST_BYTES];
     if (!jit_digest(p, m, functions, &deps, digest) || memcmp(m->digest, digest, sizeof digest)) return 0;
-    if (!jumps->deps && !(jumps->deps = calloc(1, sizeof *jumps->deps))) return 0;
     wasm_aot_live_reserve(&worker.live_gcache, bytes);
     uint32_t base = wasm_aot_jit_import(NULL, 0, functions);
     if (!base) return 0;
@@ -2405,7 +2405,7 @@ WASM_EXPORT("vmia_jit_replay") int vmia_jit_replay(const JitReceipt *m, uint32_t
     for (uint32_t i = 0; i < m->count; ++i)
         if (m->ranges[i].entry) wasm_aot_jumps_put(jumps, m->ranges[i].pc, base++);
     if (!jumps->entries) return 0;
-    *jumps->deps = deps;
+    wasm_aot_jumps_set_deps(jumps, &deps);
     p->live_aot.compiled_blocks += functions;
     ++aot.loaded;
     return 1;

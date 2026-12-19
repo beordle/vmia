@@ -724,7 +724,26 @@ worker）的模块带这个标志：
 
 回收只在调度循环里、编译之前发生：在线代码只在 0 号 worker 上跑、也只在那里编（MT 构建），
 此时栈上没有在线代码的帧；即便有，wasm 实例在被执行时也不会被回收，而它的表项已不会再被查到。
-MT 构建里登记与跳转表的挂、摘、清、失效、克隆、预载、记录、回收都在一个 `KernelMutex` 下。
+MT 构建里登记与跳转表的挂、摘、清、失效、克隆、预载、记录、回收，以及往表里加项（`jumps_put`：
+新编的模块、超块、10.9 的重放、从 `gc->mods` 安装别的进程编好的模块）和重放的依赖（`deps`），
+都在跳转表所属的 `KernelMutex`（`j->owner` 的 `live.lock`）下。
+
+以前加项不加锁：0 号 worker 上 `wasm_aot_jumps_put` 在表半满或槽冲突时 `jumps_grow`，分配新数组、
+`free` 旧的；同一进程在辅助 worker 上的另一个线程这时可能正在锁下 `fork`（`jumps_clone` 读父进程的
+`entries`）或 `munmap`、`mprotect`（`jumps_invalidate_range` 扫、写 `entries`），读写的就是已释放的
+数组；0 号 worker 上的 `live_reclaim` 扫所有挂着的表也一样（它与加项同在 0 号 worker，本身不并发）。
+现在所有改 `entries` 的都在锁下。不加锁的只剩读：0 号 worker 上的调度器查表（`wasm_aot_jumps_lookup`）、
+在线代码经 `IrWasmContext.jumps` 查表、超块收集表里的 PC。它们与 `jumps_grow` 的 `free` 在同一个
+worker 上，而 0 号 worker 上的线程是协作调度的，不会在 `free` 的中途读；辅助 worker 不跑在线代码、
+不查这张表（`use_aot`、`live_eligible` 都要求 0 号 worker）。辅助 worker 在锁下对表的原地修改
+（清项）与 0 号 worker 的无锁读是良性的数据竞争：读到的要么是旧项要么是空项，旧项的模块在
+回收前一直有效（回收也在 0 号 worker、栈上没有在线代码时）。没有做成 RCU 式的发布：唯一会
+释放数组的写者和所有读者已在同一个线程上。
+
+`wasm_aot_global_lookup_and_install` 不在锁下比对模块的代码，比对通过后才拿锁安装：比对要读 guest
+内存、哈希整段代码，而辅助 worker 是在系统调用里（内核锁下）为 `munmap`、`fork` 拿这把锁的，持着它
+做这么长、还可能等别的东西的事，既拖住它们，也多出一个锁序；`gc->mods` 只在 0 号 worker 上改，比对
+时不会变。`wasm_aot_global_preload`（`execve`）照旧整个在锁下。
 
 **预算。** `--debug jit-budget=MIB`（不给或给 0 时是 64；只收 0 到 4096 的十进制整数，别的——负号、
 空格、`0x`、后缀、小数、越界——实例不启动、以 2 结束并说明是哪个值，`wasm_aot_live_start`、

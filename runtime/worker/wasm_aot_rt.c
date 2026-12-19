@@ -155,7 +155,10 @@ static void jumps_grow(WasmAotJumps *j) {
     ++j->alloc_gen;
 }
 
-void wasm_aot_jumps_put(WasmAotJumps *j, uint64_t pc, uint32_t fn) {
+// Under the lock of the table's owner (live_lock(j->owner)): jumps_grow frees the entries that a
+// helper worker's thread of the same process may be cloning (fork) or clearing (munmap, execve),
+// and live_reclaim reads every attached table (refactor/39-aot.md, section 10.14).
+static void jumps_put(WasmAotJumps *j, uint64_t pc, uint32_t fn) {
     if (jumps_ensure(j) < 0) return;
     if (j->count * 2u >= j->mask && (j->mask + 1u) < WASM_AOT_JUMP_MAX) jumps_grow(j);
     uint32_t s = ir_wasm_jump_slot(pc, j->mask);
@@ -168,6 +171,34 @@ void wasm_aot_jumps_put(WasmAotJumps *j, uint64_t pc, uint32_t fn) {
     j->entries[s].function = fn;
     if (pc < j->min_pc) j->min_pc = pc;
     if (pc > j->max_pc) j->max_pc = pc;
+}
+
+void wasm_aot_jumps_put(WasmAotJumps *j, uint64_t pc, uint32_t fn) {
+    live_lock(j->owner);
+    jumps_put(j, pc, fn);
+    live_unlock(j->owner);
+}
+
+// The entries of a module just made: block i at function base + i.
+static void jumps_put_module(WasmAotJumps *j, const IrBlock *blocks, size_t nblocks, uint32_t base) {
+    live_lock(j->owner);
+    for (size_t i = 0; i < nblocks; ++i) jumps_put(j, blocks[i].pc, base + (uint32_t)i);
+    live_unlock(j->owner);
+}
+
+int wasm_aot_jumps_deps(WasmAotJumps *j, WasmJitDeps *copy) {
+    int status = 0;
+    live_lock(j->owner);
+    if (!j->deps && !(j->deps = calloc(1, sizeof *j->deps))) status = -1;
+    else *copy = *j->deps;
+    live_unlock(j->owner);
+    return status;
+}
+
+void wasm_aot_jumps_set_deps(WasmAotJumps *j, const WasmJitDeps *deps) {
+    live_lock(j->owner);
+    if (j->deps) *j->deps = *deps;
+    live_unlock(j->owner);
 }
 
 // ---- The live code's modules (refactor/39-aot.md, section 10.14) ----------------------------------
@@ -493,8 +524,9 @@ static int cached_mod_matches(const WasmAotCachedMod *m, void *ctx, const WasmAo
     return all_ro && h == m->full_hash;
 }
 
+// Under live_lock(jumps->owner), as jumps_put.
 static void cached_mod_install(const WasmAotCachedMod *m, WasmAotJumps *jumps) {
-    for (uint32_t i = 0; i < m->nblocks; ++i) wasm_aot_jumps_put(jumps, m->pcs[i], m->base + i);
+    for (uint32_t i = 0; i < m->nblocks; ++i) jumps_put(jumps, m->pcs[i], m->base + i);
 }
 
 static void wasm_aot_global_record(WasmAotGlobalCache *gc, void *ctx, const WasmAotLiftOps *ops, const IrBlock *blocks,
@@ -580,8 +612,13 @@ static int wasm_aot_global_lookup_and_install(const WasmAotGlobalCache *gc, Wasm
                 }
             }
             if (!has_seed) continue;
+            // Matched without the lock, which helper workers take in system calls (munmap, fork):
+            // gc->mods changes only on this worker (0, where the live code is made and reclaimed),
+            // and hashing guest code is long, and reads guest memory.
             if (cached_mod_matches(m, ctx, ops)) {
+                live_lock(jumps->owner);
                 cached_mod_install(m, jumps);
+                live_unlock(jumps->owner);
                 return 1;
             }
         }
@@ -661,7 +698,7 @@ void wasm_aot_live_consolidate(WasmAotJumps *jumps, WasmAotLiveState *st, WasmAo
             uint32_t base = publish_live(gcache, ctx, blocks, (uint32_t)nblocks, wasm_bytes, (uint32_t)wasm_size);
             free(wasm_bytes);
             if (base != 0) {
-                for (size_t i = 0; i < nblocks; ++i) wasm_aot_jumps_put(jumps, blocks[i].pc, base + (uint32_t)i);
+                jumps_put_module(jumps, blocks, nblocks, base);
                 wasm_aot_global_record(gcache, ctx, ops, blocks, nblocks, base, 1);
                 if (total_modules) ++(*total_modules);
             }
@@ -778,7 +815,7 @@ void wasm_aot_live_compile_hot(WasmAotJumps *jumps, WasmAotLiveState *st, WasmAo
             uint32_t base = publish_live(gcache, ctx, blocks, (uint32_t)nblocks, wasm_bytes, (uint32_t)wasm_size);
             free(wasm_bytes);
             if (base != 0) {
-                for (size_t i = 0; i < nblocks; ++i) wasm_aot_jumps_put(jumps, blocks[i].pc, base + (uint32_t)i);
+                jumps_put_module(jumps, blocks, nblocks, base);
                 wasm_aot_global_record(gcache, ctx, ops, blocks, nblocks, base, 0);
                 ++st->modules;
                 st->compiled_blocks += nblocks;
