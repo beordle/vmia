@@ -23,7 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { VMIA_COMP_MAX_WINDOWS = 16 };
+enum { VMIA_COMP_MAX_WINDOWS = 32 };
 
 typedef struct {
     NSInteger window_number;
@@ -152,7 +152,7 @@ static VmiaCompWindow *find_or_alloc_slot(NSInteger win_num) {
             return &g_windows[i];
         }
     }
-    return &g_windows[0];
+    return NULL;
 }
 
 static BOOL ensure_surface(VmiaCompWindow *slot, uint32_t w, uint32_t h,
@@ -749,7 +749,7 @@ static void vmia_compositor_tick(void) {
             if (pw > 3840) pw = 3840;
             if (ph > 2160) ph = 2160;
             VmiaCompWindow *slot = find_or_alloc_slot(win.windowNumber);
-            if (!ensure_surface(slot, pw, ph, isPopup, popupParent, popupX, popupY)) continue;
+            if (!slot || !ensure_surface(slot, pw, ph, isPopup, popupParent, popupX, popupY)) continue;
             if (!render_window_gpu(rootView.layer, slot, b.size.width, b.size.height, pw, ph)) {
                 render_window_cpu(win, rootView, slot, b.size.width, b.size.height, pw, ph);
             }
@@ -837,7 +837,7 @@ static NSEvent *vmia_fix_event(NSApplication *app, NSEvent *event, BOOL *consume
         et == NSEventTypeLeftMouseDragged || et == NSEventTypeRightMouseDown ||
         et == NSEventTypeRightMouseUp || et == NSEventTypeRightMouseDragged ||
         et == NSEventTypeOtherMouseDown || et == NSEventTypeOtherMouseUp ||
-        et == NSEventTypeMouseMoved) {
+        et == NSEventTypeOtherMouseDragged || et == NSEventTypeMouseMoved) {
         NSWindow *w = [app windowWithWindowNumber:event.windowNumber];
         if (!w) {
             for (NSWindow *cand in [app windows]) {
@@ -853,9 +853,20 @@ static NSEvent *vmia_fix_event(NSApplication *app, NSEvent *event, BOOL *consume
             CGEventRef cgEv = event.CGEvent;
             if (cgEv) {
                 CGPoint raw = CGEventGetLocation(cgEv);
-                if (raw.x >= -4.0 && raw.x <= f.size.width + 4.0 &&
-                    raw.y >= -4.0 && raw.y <= f.size.height + 4.0) {
-                    NSPoint fixedLoc = NSMakePoint(raw.x, f.size.height - raw.y);
+                // Convert virtual-screen top-left CGEvent coordinates into window-local top-left
+                // coordinates so both normal windows at (0, 0) and floating popups/menus at (px, py)
+                // map cleanly into Cocoa bottom-left locationInWindow.
+                NSScreen *scr = w.screen ?: [NSScreen mainScreen];
+                CGFloat screenH = (scr && scr.frame.size.height > 0.0) ? scr.frame.size.height : 900.0;
+                CGFloat winTopLeftX = (w.level == NSNormalWindowLevel) ? 0.0 : f.origin.x;
+                CGFloat winTopLeftY = (w.level == NSNormalWindowLevel)
+                                          ? 0.0
+                                          : (screenH - (f.origin.y + f.size.height));
+                CGFloat localX = raw.x - winTopLeftX;
+                CGFloat localY = raw.y - winTopLeftY;
+                if (localX >= -4.0 && localX <= f.size.width + 4.0 &&
+                    localY >= -4.0 && localY <= f.size.height + 4.0) {
+                    NSPoint fixedLoc = NSMakePoint(localX, f.size.height - localY);
                     if (fabs(loc.x - fixedLoc.x) > 0.5 || fabs(loc.y - fixedLoc.y) > 0.5) {
                         NSInteger clicks = (et == NSEventTypeMouseMoved) ? 0 : event.clickCount;
                         float press = (et == NSEventTypeMouseMoved) ? 0.0f : event.pressure;

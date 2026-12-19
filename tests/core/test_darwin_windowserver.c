@@ -522,6 +522,34 @@ static void test_window_resize_sentinel_encoding(void) {
     CHECK(dec.has_win_pt && fabsf(dec.wx - 580.0f) < 0.01f && fabsf(dec.wy - 408.0f) < 0.01f);
 }
 
+static void test_popup_click_screen_origin_and_unregister(void) {
+    unsigned char raw[248];
+    DecodedSlsEvent dec;
+
+    kernel_darwin_windowserver_set_active_wid(1001);
+    kernel_darwin_windowserver_set_popup(1001, 1000, 140, 50);
+
+    // Click at window-local (40, 60) inside popup wid=1001 at (140, 50):
+    // screen location (0x38) must be (180, 110), window location (0x39) must be (40, 60).
+    DarwinVirtualEvent ev_pop = {.kind = DARWIN_VEV_MOUSE_DOWN, .x = 40.0, .y = 60.0, .button = 0};
+    size_t n = darwin_windowserver_encode_sls_event(&ev_pop, 1001, 0x564d, 300, raw);
+    CHECK(n > 0 && decode_sls_tlv(raw, n, &dec));
+    CHECK_EQ(dec.wid, 1001);
+    CHECK(dec.has_screen_pt && fabsf(dec.sx - 180.0f) < 0.01f && fabsf(dec.sy - 110.0f) < 0.01f);
+    CHECK(dec.has_win_pt && fabsf(dec.wx - 40.0f) < 0.01f && fabsf(dec.wy - 60.0f) < 0.01f);
+
+    // Click at (40, 60) on normal window wid=1000: screen location equals (40, 60) with zero offset.
+    n = darwin_windowserver_encode_sls_event(&ev_pop, 1000, 0x564d, 310, raw);
+    CHECK(n > 0 && decode_sls_tlv(raw, n, &dec));
+    CHECK_EQ(dec.wid, 1000);
+    CHECK(dec.has_screen_pt && fabsf(dec.sx - 40.0f) < 0.01f && fabsf(dec.sy - 60.0f) < 0.01f);
+
+    // Unregistering popup 1001 restores active_wid fallback to 1000 and clears popup entry.
+    darwin_windowserver_unregister_window(1001);
+    kernel_darwin_windowserver_notify_destroy(1001);
+    CHECK_EQ(kernel_darwin_windowserver_get_popup(1001, NULL, NULL, NULL), 0);
+}
+
 int main(void) {
     test_click_event_number_pairing();
     test_motion_coalescing_preserves_clicks();
@@ -535,5 +563,6 @@ int main(void) {
     test_surface_layout_vmia_window_keys();
     test_text_input_and_keypad_encoding();
     test_window_resize_sentinel_encoding();
+    test_popup_click_screen_origin_and_unregister();
     return check_result();
 }

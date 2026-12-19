@@ -90,7 +90,45 @@ static WsWindow *ws_register_window(uint32_t wid) {
             return &ws_windows[i];
         }
     }
+    // Table full: evict the oldest non-primary slot (lowest wid > 1000 that isn't active)
+    // so long-running sessions opening 32+ transient menus/tooltips never drop input.
+    size_t victim = WS_MAX_WINDOWS;
+    uint32_t min_wid = UINT32_MAX;
+    for (size_t i = 0; i < WS_MAX_WINDOWS; ++i) {
+        if (ws_windows[i].wid == 1000 || ws_windows[i].wid == ws_active_wid) continue;
+        if (ws_windows[i].wid < min_wid) {
+            min_wid = ws_windows[i].wid;
+            victim = i;
+        }
+    }
+    if (victim < WS_MAX_WINDOWS) {
+        memset(&ws_windows[victim], 0, sizeof(ws_windows[victim]));
+        ws_windows[victim].active = 1;
+        ws_windows[victim].wid = wid;
+        return &ws_windows[victim];
+    }
     return NULL;
+}
+
+void darwin_windowserver_unregister_window(uint32_t wid) {
+    if (!wid) return;
+    for (size_t i = 0; i < WS_MAX_WINDOWS; ++i) {
+        if (ws_windows[i].active && ws_windows[i].wid == wid) {
+            memset(&ws_windows[i], 0, sizeof(ws_windows[i]));
+            break;
+        }
+    }
+    if (ws_active_wid == wid) {
+        uint32_t fallback = 1000;
+        for (size_t i = 0; i < WS_MAX_WINDOWS; ++i) {
+            if (ws_windows[i].active) {
+                fallback = ws_windows[i].wid;
+                break;
+            }
+        }
+        ws_active_wid = fallback;
+        kernel_darwin_windowserver_set_active_wid(fallback);
+    }
 }
 
 static void ca_record_client(uint32_t port, uint32_t client_id) {
@@ -380,8 +418,16 @@ size_t darwin_windowserver_encode_sls_event(const DarwinVirtualEvent *ev, uint32
         }
         kernel_darwin_windowserver_set_window_logical_size(wid, (uint32_t)ev->x, (uint32_t)ev->y);
     }
-    double ox = (win && win->w > 0.0 && win->h > 0.0) ? win->x : ws_win_x;
-    double oy = (win && win->w > 0.0 && win->h > 0.0) ? win->y : ws_win_y;
+    // For popup/menu windows, screen origin is the exact popup offset relative to the
+    // top-left-aligned main window. For normal windows, VMIACompositor aligns top-left to (0, 0).
+    double ox = 0.0;
+    double oy = 0.0;
+    uint32_t pop_parent = 0;
+    int32_t pop_x = 0, pop_y = 0;
+    if (kernel_darwin_windowserver_get_popup(wid, &pop_parent, &pop_x, &pop_y) && pop_parent != 0) {
+        ox = (double)pop_x;
+        oy = (double)pop_y;
+    }
     double wx = (ev->kind == DARWIN_VEV_FOCUS) ? -1000.0 : ev->x;
     double wy = (ev->kind == DARWIN_VEV_FOCUS) ? (ev->focused ? 1.0 : 0.0) : ev->y;
     double sx = (ev->kind == DARWIN_VEV_FOCUS)

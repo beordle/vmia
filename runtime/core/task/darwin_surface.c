@@ -505,7 +505,10 @@ uint32_t kernel_darwin_surface_drop(KernelTask *task, uint32_t connection, uint3
                     break;
                 }
             }
-            if (!still_referenced) kernel_darwin_windowserver_notify_destroy(dropped_wid);
+            if (!still_referenced) {
+                darwin_windowserver_unregister_window(dropped_wid);
+                kernel_darwin_windowserver_notify_destroy(dropped_wid);
+            }
         }
         if (id) return 0;
     }
