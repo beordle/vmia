@@ -118,6 +118,9 @@ The first public development line. Everything below is new to users of this repo
   ELF executable whose header has no size or version, or whose program headers lie outside its
   loaded segments, as Linux does.
 
+- `--debug syscall-stats=SECONDS`: each guest thread counts its system calls and the time spent
+  in them, and prints the most frequent every SECONDS and as it ends, as `strace -c` does for a
+  process.
 - `--debug shadow-trap-sites=SECONDS` (x86-64 guests): which instructions the worker executes for
   the guest, and how often, per guest address, with the instruction's bytes; also where signals
   stopped threads and where self-modifying code wrote. Printed when a process ends, and every

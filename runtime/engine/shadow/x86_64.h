@@ -482,6 +482,8 @@ void x86_shadow_load_context(X86ThreadState *state, const GuestContext *regs);
 
 typedef struct {
     uint64_t blocks_translated; // when the guest first jumped there (--debug shadow-trace lists them)
+    // Host time the translator took for the blocks translate_locked asked of it (outside the lock).
+    uint64_t translate_ns;
     uint64_t direct_patches;
     uint64_t invalidations;
     // Writes that faulted on a watched page; of those, the ones replayed, and the pages a burst of

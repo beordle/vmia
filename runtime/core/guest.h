@@ -393,6 +393,16 @@ int guest_copy_string_vector(const GuestMemory *memory, uint64_t address, char *
 unsigned linux_trace_parse(const char *setting);
 void linux_trace_set_mask(unsigned mask);
 unsigned linux_trace_mask(void);
+// --debug syscall-stats=SECONDS (the worker's switch): each thread counts its system calls and the
+// time they took, by number, and every `period_ns` says so on stderr, one line for the period
+// (linux_syscall_stats_note), and once more as it goes (INT64_MAX: only then). 0, the default:
+// none. Set before any guest thread runs.
+void linux_syscall_stats_set(int64_t period_ns);
+int64_t linux_syscall_stats_period(void);
+struct KernelTask;
+// A call of `task` that took `ns` ended (not one that parked: its run again ends it).
+void linux_syscall_stats_note(struct KernelTask *task, GuestMachine machine, uint64_t number, int64_t ns);
+void linux_syscall_stats_release(struct KernelTask *task); // as the thread goes
 // The effective uid and gid of the thread whose system call runs now (core/task/sys_cred.h).
 uint32_t guest_effective_uid(void);
 uint32_t guest_effective_gid(void);
