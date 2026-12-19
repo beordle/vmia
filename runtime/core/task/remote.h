@@ -30,6 +30,7 @@ enum {
                                // (kernel_signal_trap): PTRACE_INTERRUPT
     KERNEL_REMOTE_FD_LINK,     // describe fd `address` of target process into output (NUL-terminated)
     KERNEL_REMOTE_FD_LIST,     // list open int32_t fd numbers of target process into output
+    KERNEL_REMOTE_MM_AREAS,    // its arguments' and environment's addresses (KernelMmAreas)
     KERNEL_REMOTE_THREAD_OPS = 16,
 };
 
@@ -51,6 +52,14 @@ int64_t kernel_remote_read(struct KernelTask *task, int32_t pid, uint32_t space,
 int64_t kernel_remote_write(struct KernelTask *task, int32_t pid, uint32_t space, uint64_t address,
                             const void *buffer, size_t size, int force);
 int64_t kernel_remote_fd_link(struct KernelTask *task, int32_t pid, int fd, char *out, size_t capacity);
+
+// Where process `pid`'s memory holds its arguments and environment, as Linux's mm has them
+// (GuestMemory.arg_start and the rest): its own, or what its relay answers. 0, or a negative Linux
+// errno. All four are 0 where they are not known (a memory restored from a snapshot).
+typedef struct {
+    uint64_t arg_start, arg_end, env_start, env_end;
+} KernelMmAreas;
+int kernel_remote_mm_areas(struct KernelTask *task, int32_t pid, KernelMmAreas *out);
 int64_t kernel_remote_fd_list(struct KernelTask *task, int32_t pid, int32_t *fds, size_t max_fds);
 
 // The relay of `process`'s host process (`relay`, its stand-in task, holding the SIGNAL class's

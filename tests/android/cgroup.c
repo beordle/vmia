@@ -162,6 +162,33 @@ static void reap(pid_t child) {
     CHECK(waitpid(child, &status, 0) == child);
 }
 
+// Whether /proc/`who`/cgroup has a line "ID:`controllers`:`path`" (Linux's proc_cgroup_show), its
+// ID a hierarchy's (above 0 for v1, 0 for v2).
+static int in_cgroup(const char *who, const char *controllers, const char *where) {
+    char file[96], line[512];
+    snprintf(file, sizeof(file), "/proc/%s/cgroup", who);
+    FILE *in = fopen(file, "r");
+    if (!in) return 0;
+    int found = 0;
+    while (!found && fgets(line, sizeof(line), in)) {
+        char *colon = strchr(line, ':'), *second = colon ? strchr(colon + 1, ':') : NULL;
+        if (!second) continue;
+        long id = atol(line);
+        *second = 0;
+        line[strcspn(line, "\n")] = 0;
+        second[1 + strcspn(second + 1, "\n")] = 0;
+        found = !strcmp(colon + 1, controllers) && !strcmp(second + 1, where) && (*controllers ? id > 0 : id == 0);
+    }
+    fclose(in);
+    return found;
+}
+
+static int pid_in_cgroup(long pid, const char *controllers, const char *where) {
+    char who[32];
+    snprintf(who, sizeof(who), "%ld", pid);
+    return in_cgroup(who, controllers, where);
+}
+
 static void v1_named(void) {
     char options[64];
     snprintf(options, sizeof(options), "none,name=vmiatest%d", (int)getpid());
@@ -194,6 +221,10 @@ static void v1_named(void) {
     CHECK(put_int("v1/a", "cgroup.procs", child) == 0);
     CHECK(listed("v1/a", "cgroup.procs", child) && !listed("v1", "cgroup.procs", child));
     CHECK(lines("v1/a", "cgroup.procs") == 1 && lines("v1/a", "tasks") == 2);
+    // /proc/PID/cgroup: the hierarchy's line names it and the cgroup, for each of its threads.
+    char named[40];
+    snprintf(named, sizeof(named), "name=vmiatest%d", (int)getpid());
+    CHECK(pid_in_cgroup(child, named, "/a") && pid_in_cgroup(getpid(), named, "/"));
     CHECK(put_int("v1/a", "cgroup.procs", 99999999) == -ESRCH);
     CHECK(put("v1/a", "cgroup.procs", "abc") == -EINVAL);
 
@@ -220,6 +251,10 @@ static void v1_named(void) {
     CHECK(put_int("v1/c", "tasks", second) == 0);
     CHECK(listed("v1/c", "tasks", second) && listed("v1/c", "cgroup.procs", child));
     CHECK(listed("v1/a", "cgroup.procs", child) && lines("v1/a", "tasks") == 1);
+    // A thread's own: /proc/TID/cgroup and /proc/PID/task/TID/cgroup (libprocessgroup reads the first).
+    char task[64];
+    snprintf(task, sizeof(task), "%ld/task/%ld", (long)child, second);
+    CHECK(pid_in_cgroup(second, named, "/c") && in_cgroup(task, named, "/c") && pid_in_cgroup(child, named, "/a"));
 
     // rmdir: EBUSY with members or children; files are not removed.
     CHECK(remove_dir("v1/a") == -EBUSY);
@@ -264,6 +299,7 @@ static void v2(void) {
     pid_t child = waiter();
     CHECK(put_int("v2/vmiatest", "cgroup.procs", child) == 0);
     CHECK(lines("v2/vmiatest", "cgroup.procs") == 1 && lines("v2/vmiatest", "cgroup.threads") == 2);
+    CHECK(pid_in_cgroup(child, "", "/vmiatest"));
     CHECK(strncmp(get("v2/vmiatest", "cgroup.events"), "populated 1\n", 12) == 0);
     CHECK(remove_dir("v2/vmiatest") == -EBUSY);
     CHECK(put("v2/vmiatest", "cgroup.subtree_control", "+nonesuch") == -EINVAL);

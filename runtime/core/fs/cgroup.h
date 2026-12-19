@@ -23,12 +23,13 @@
 // Not done: v2 controller files (cgroup.subtree_control is kept, its controllers show no files),
 // threaded v2 cgroups, delegation's ancestor check of a v2 move, the eventfd signal at the removal of
 // a cgroup with registered events (cgroup.event_control checks a registration and keeps none: no
-// event it can ask for happens in the instance), release agents, /proc/PID/cgroup,
-// /proc/cgroups, renames. A snapshot of an instance that has a cgroup mounted is refused.
+// event it can ask for happens in the instance), release agents, cgroup namespaces, renames. A
+// snapshot of an instance that has a cgroup mounted is refused.
 
 #include "core/instance/instance_limits.h"
 
 #include <stdatomic.h>
+#include <stddef.h>
 #include <stdint.h>
 
 enum {
@@ -81,5 +82,16 @@ typedef struct KernelCgroups {
 
 struct KernelFsType;
 extern const struct KernelFsType kernel_cgroup_fs_type, kernel_cgroup2_fs_type, kernel_cpuset_fs_type;
+
+struct Instance;
+// /proc/PID/cgroup of a thread whose cgroups are `cgroup` (KernelPidRecord.cgroup), as Linux's
+// proc_cgroup_show: "ID:CONTROLLERS:PATH" for each v1 hierarchy, the newest first (its ID its slot +
+// 1, CONTROLLERS its controllers and name=), then "0::PATH" for the v2 one once it is mounted.
+// NULL without memory; *length its bytes.
+char *kernel_cgroup_proc_show(struct Instance *instance, const uint16_t cgroup[KERNEL_CGROUP_HIERARCHIES],
+                              size_t *length);
+// /proc/cgroups: each controller, its v1 hierarchy's ID (0: none), how many cgroups that one has
+// (the v2 hierarchy's for a controller no v1 one took), and 1 for enabled.
+char *kernel_cgroup_proc_list(struct Instance *instance, size_t *length);
 
 #endif

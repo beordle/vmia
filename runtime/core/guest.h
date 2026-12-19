@@ -73,6 +73,9 @@ typedef struct GuestMemory {
     GuestRegion stack;
     GuestAddress start_stack; // the stack pointer published at exec, for /proc/PID/stat
     uint64_t start_stack_size; // usable size established by the loader
+    // Where exec put the argument and environment strings, as Linux's mm keeps them: what
+    // /proc/PID/cmdline and environ read, from this memory, as it is now (core/fs/procfs.c).
+    uint64_t arg_start, arg_end, env_start, env_end;
     size_t page_size;
     // Fixed-address ELF pages share one reserved host span at a different address.
     // Other mappings use the same address on both sides.

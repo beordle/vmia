@@ -118,6 +118,8 @@ fi
 # modify_ldt and LDT selectors (ART's x86 thread register), for both kinds of program.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/ldt.c" -o "$out/ldt"
 "$zig" cc -target x86-linux-musl -O1 -static "$here/ldt.c" -o "$out/ia32_ldt"
+# /proc/PID/cmdline and environ from the process's memory (zygote's renamed apps, setproctitle).
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/cmdline.c" -o "$out/cmdline"
 # ashmem and binder from a 32-bit program: ashmem's compat ioctl numbers (no host kernel has
 # ashmem to compare with, as for android-devices).
 "$zig" cc -target x86-linux-musl -O1 -static "$here/../android/devices.c" -o "$out/ia32_android_devices"
@@ -1329,6 +1331,14 @@ if selected ia32; then
 fi
 expect ia32 0 $run --root / "$out/ia32"
 expect_line ia32 stdout PASSED
+expect cmdline-native 0 "$out/cmdline"
+expect cmdline 0 $run --root / "$out/cmdline"
+expect_line cmdline stdout PASSED
+if selected cmdline && ! cmp -s "$out/cmdline-native.out" "$out/cmdline.out"; then
+    printf 'cmdline: FAILED (output differs from the host kernel'"'"'s)\n'
+    diff "$out/cmdline-native.out" "$out/cmdline.out" | head -n 10 | sed 's/^/    /'
+    failed="$failed cmdline-output"
+fi
 expect ldt-native 0 "$out/ldt"
 expect ldt 0 $run --root / "$out/ldt"
 expect_line ldt stdout PASSED

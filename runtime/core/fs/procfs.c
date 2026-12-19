@@ -8,6 +8,7 @@
 #include "core/fs/proc_mem.h"
 #include "core/fs/proc_userns.h"
 #include "core/fs/binder.h"
+#include "core/fs/cgroup.h"
 #include <ctype.h>
 #include "../abi_wire.h"
 #include "../linux_errno.h"
@@ -879,7 +880,7 @@ typedef enum {
     FILE_AUXV, FILE_OOM_SCORE_ADJ, LINK_EXE, LINK_CWD, DIR_FD, DIR_TASK, DIR_FDINFO,
     FILE_UID_MAP, FILE_GID_MAP, FILE_SETGROUPS, DIR_NAMESPACES, LINK_USER_NAMESPACE,
     // LINK_USER_NAMESPACE + 1 and + 2 are the pid namespace links' inodes.
-    FILE_MEM = LINK_USER_NAMESPACE + 3, LINK_MOUNT_NAMESPACE, FILE_MOUNTINFO, FILE_MOUNTS,
+    FILE_MEM = LINK_USER_NAMESPACE + 3, LINK_MOUNT_NAMESPACE, FILE_MOUNTINFO, FILE_MOUNTS, FILE_CGROUP,
 } ProcessEntry;
 
 // What a process's directory holds. `own`: only the process itself may read it.
@@ -891,7 +892,7 @@ static const struct {
 } process_entries[] = {
     {"stat", FILE_STAT, KERNEL_DT_REG, 0},       {"status", FILE_STATUS, KERNEL_DT_REG, 0},
     {"cmdline", FILE_CMDLINE, KERNEL_DT_REG, 0}, {"comm", FILE_COMM, KERNEL_DT_REG, 0},
-    {"environ", FILE_ENVIRON, KERNEL_DT_REG, 1}, {"maps", FILE_MAPS, KERNEL_DT_REG, 1},
+    {"environ", FILE_ENVIRON, KERNEL_DT_REG, 0}, {"maps", FILE_MAPS, KERNEL_DT_REG, 1},
     {"statm", FILE_STATM, KERNEL_DT_REG, 1},     {"limits", FILE_LIMITS, KERNEL_DT_REG, 1},
     {"auxv", FILE_AUXV, KERNEL_DT_REG, 1},       {"oom_score_adj", FILE_OOM_SCORE_ADJ, KERNEL_DT_REG, 0},
     {"exe", LINK_EXE, KERNEL_DT_LNK, 0},         {"cwd", LINK_CWD, KERNEL_DT_LNK, 1},
@@ -902,6 +903,7 @@ static const struct {
     {"ns", DIR_NAMESPACES, KERNEL_DT_DIR, 0},
     {"mountinfo", FILE_MOUNTINFO, KERNEL_DT_REG, 0}, {"mounts", FILE_MOUNTS, KERNEL_DT_REG, 0},
     {"mem", FILE_MEM, KERNEL_DT_REG, 0}, // whoever may trace it (core/fs/proc_mem.h)
+    {"cgroup", FILE_CGROUP, KERNEL_DT_REG, 0}, // the thread's (core/fs/cgroup.h)
 };
 
 static int userns_entry(ProcessEntry entry) {
@@ -1148,11 +1150,13 @@ static char *process_stat(const KernelProcFs *fs, const Target *target, size_t *
     int failed = text_append(
         &text,
         "%d (%s) %c %d %d %d 0 %d 0 0 0 0 0 %llu %llu 0 0 20 0 %d 0 %llu %llu %llu 18446744073709551615 "
-        "0 0 %llu 0 0 0 0 0 0 0 0 0 %d 0 0 0 0 0 0 0 0 0 0 0 0 0 %d\n",
+        "0 0 %llu 0 0 0 0 0 0 0 0 0 %d 0 0 0 0 0 0 0 0 0 %llu %llu %llu %llu %d\n",
         task->id, task->comm, state, process->parent, process->pgid, process->sid, target->view.foreground,
         (unsigned long long)(user_ns / CLOCK_TICK_NS), (unsigned long long)(system_ns / CLOCK_TICK_NS),
         target->view.threads, (unsigned long long)(task->start_ns / CLOCK_TICK_NS), size, resident, start_stack,
-        process->exit_signal, process->state == KERNEL_PID_ZOMBIE ? process->status : 0);
+        process->exit_signal, (unsigned long long)(memory ? memory->arg_start : 0),
+        (unsigned long long)(memory ? memory->arg_end : 0), (unsigned long long)(memory ? memory->env_start : 0),
+        (unsigned long long)(memory ? memory->env_end : 0), process->state == KERNEL_PID_ZOMBIE ? process->status : 0);
     return text_finish(&text, failed, length);
 }
 
@@ -1283,6 +1287,48 @@ static char *mounts_text(const KernelProcFs *fs, int info, size_t *length) {
     return text_finish(&text, failed, length);
 }
 
+// /proc/PID/cmdline (or, with `env`, environ) from the process's memory as it is now, as
+// Linux's get_mm_cmdline and environ_read: the arguments [arg_start, arg_end); when their last
+// byte is no longer a NUL (setproctitle), what was written there, on into the environment but
+// no further, to the first NUL within a page; the environment [env_start, env_end). 1 with *data,
+// 0 where the process's memory does not say where they are (a memory restored from a snapshot, a
+// process that cannot answer), or a negative errno.
+enum { PROC_ARGS_MAX = 1 << 20 }; // what of a process's arguments and environment is read at most
+static int memory_strings(const KernelProcFs *fs, const Target *target, int env, char **data,
+                          size_t *length) {
+    KernelTask *task = kernel_current;
+    int32_t pid = target->view.process.id;
+    KernelMmAreas areas;
+    if (!task || !task->process || kernel_remote_mm_areas(task, pid, &areas) || !areas.arg_end) return 0;
+    uint64_t start = env ? areas.env_start : areas.arg_start, end = env ? areas.env_end : areas.arg_end;
+    int title = 0;
+    if (!env) {
+        // The arguments run on into the environment only where it follows them.
+        uint64_t env_start = areas.env_start, env_end = areas.env_end;
+        if (env_start != areas.arg_end || env_end < env_start) env_end = areas.arg_end;
+        char last = 0;
+        if (start < end && kernel_remote_read(task, pid, 0, end - 1, &last, 1, 0) == 1 && last) {
+            size_t page = fs->memory && fs->memory->page_size ? fs->memory->page_size : 4096;
+            end = env_end - start < page ? env_end : start + page;
+            title = 1;
+        }
+    }
+    size_t size = start < end ? (size_t)(end - start) : 0;
+    if (size > PROC_ARGS_MAX) size = PROC_ARGS_MAX;
+    char *bytes = malloc(size + 1);
+    if (!bytes) return -LINUX_ENOMEM;
+    int64_t got = size ? kernel_remote_read(task, pid, 0, start, bytes, size, 0) : 0;
+    size_t count = got > 0 ? (size_t)got : 0;
+    if (title) {
+        size_t text = strnlen(bytes, count);
+        count = text < count ? text + 1 : count; // its NUL too, when there is one
+    }
+    bytes[count] = 0;
+    *data = bytes;
+    *length = count;
+    return 1;
+}
+
 // The contents of file `what` of `target`'s directory: 0 with *data, or a negative errno.
 static int process_file(const KernelProcFs *fs, const Target *target, ProcessEntry what, char **data,
                         size_t *length) {
@@ -1299,14 +1345,30 @@ static int process_file(const KernelProcFs *fs, const Target *target, ProcessEnt
         // another process of the same host process (refactor/22-single-process.md, section 15),
         // for the file system's are the process's it was made with. A zombie has none left, as on
         // Linux.
+        // Its memory says first (memory_strings); what the process published at exec stands in
+        // where it cannot.
+        if (target->view.process.state == KERNEL_PID_ZOMBIE) {
+            *data = copy_text("", length);
+            break;
+        } else {
+            int read = memory_strings(fs, target, 0, data, length);
+            if (read) return read < 0 ? read : 0;
+        }
         if (target->own && made_for_caller(fs))
             *data = fs->cmdline_len ? copy_bytes(fs->cmdline, fs->cmdline_len, length) : copy_bytes("vmia", 5, length);
-        else if (target->view.process.state == KERNEL_PID_ZOMBIE)
-            *data = copy_text("", length);
         else
             *data = copy_bytes(target->view.program.cmdline, target->view.program.cmdline_length, length);
         break;
-    case FILE_ENVIRON: *data = copy_text("", length); break;
+    case FILE_ENVIRON: {
+        // Another's to whoever may read its memory (Linux's PTRACE_MODE_READ_FSCREDS).
+        KernelTask *task = kernel_current;
+        if (!target->own && (!task || kernel_ptrace_may_access(task, target->view.process.id, KERNEL_PTRACE_FSCREDS)))
+            return -LINUX_EACCES;
+        int read = target->view.process.state == KERNEL_PID_ZOMBIE ? 0 : memory_strings(fs, target, 1, data, length);
+        if (read < 0) return read;
+        if (!read) *data = copy_text("", length);
+        break;
+    }
     case FILE_MAPS: return maps(fs, data, length);
     case FILE_STATM: {
         const GuestMemory *memory = own_memory(fs);
@@ -1319,6 +1381,7 @@ static int process_file(const KernelProcFs *fs, const Target *target, ProcessEnt
         break;
     }
     case FILE_OOM_SCORE_ADJ: *data = copy_text("0\n", length); break;
+    case FILE_CGROUP: *data = kernel_cgroup_proc_show(fs->instance, target->view.task.cgroup, length); break;
     case FILE_MOUNTINFO: case FILE_MOUNTS:
         *data = mounts_text(fs, what == FILE_MOUNTINFO, length);
         break;
@@ -1416,6 +1479,7 @@ static char *generate(const KernelProcFs *fs, const char *path, size_t *length, 
             return kernel_sysv_render_proc(fs->instance, kind, length);
         }
     if (!strcmp(path, "filesystems")) return *ino = 1010, filesystems(length);
+    if (!strcmp(path, "cgroups")) return *ino = 1012, kernel_cgroup_proc_list(fs->instance, length);
     if (!strcmp(path, "cpuinfo")) return *ino = 1001, cpuinfo(fs, length);
     if (!strcmp(path, "uptime")) return *ino = 1003, uptime(length);
     return NULL;
@@ -1522,7 +1586,7 @@ static int root_entries(const KernelProcFs *fs, KernelDirEntry **entries, size_t
         {"cpuinfo", 1001, KERNEL_DT_REG}, {"meminfo", 1002, KERNEL_DT_REG},
         {"uptime", 1003, KERNEL_DT_REG}, {"version", 1004, KERNEL_DT_REG}, {"loadavg", 1005, KERNEL_DT_REG},
         {"stat", 1006, KERNEL_DT_REG}, {"net", 1200, KERNEL_DT_DIR}, {"sys", 1300, KERNEL_DT_DIR},
-        {"filesystems", 1010, KERNEL_DT_REG},
+        {"filesystems", 1010, KERNEL_DT_REG}, {"cgroups", 1012, KERNEL_DT_REG},
         {"sysvipc", 1400, KERNEL_DT_DIR}, {"binder", 1500, KERNEL_DT_DIR},
         {"kmsg", 1011, KERNEL_DT_REG}, {"pressure", 1600, KERNEL_DT_DIR}, // optional, these two
     };

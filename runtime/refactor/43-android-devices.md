@@ -145,6 +145,24 @@ RTC；设时间时（`SystemClock.setCurrentTimeMillis`）先 `settimeofday` 再
 `dev/char/254:0` 链到。POSIX 定时器的 id 是 `timer_t`（int），寄存器的高 32 位不算（原来 vmia 按 64 位
 查找，`timer_delete` 等对高位不为零的参数返回 `EINVAL`）。
 
+## 进程名：/proc/PID/cmdline 与 environ
+
+zygote 给每个应用改名的办法是把自己的 argv 区清零，再把包名写在 argv[0] 处；ps、pidof、`am` 和
+ActivityManager 都靠 `/proc/PID/cmdline` 认进程。以前别的进程看到的是 exec 时发布的副本
+（`KernelPidProgram`），每个应用都叫 `app_process64`。
+
+现在按 Linux 的 `get_mm_cmdline` 从进程的内存现读：exec 把参数和环境字符串的位置记在地址空间里
+（`GuestMemory.arg_start/arg_end/env_start/env_end`，fork 复制，exec 重设），别的进程通过 relay 问到这四个
+地址（`KERNEL_REMOTE_MM_AREAS`），再用 `kernel_remote_read` 读字节。参数区最后一个字节不再是 NUL 时
+（setproctitle），读到的是写进去的内容，可以延伸进环境区，到一页之内的第一个 NUL 为止。`environ` 读
+`[env_start, env_end)`，别的进程要有 ptrace 的 READ_FSCREDS 权限（以前一律 EACCES）。`/proc/PID/stat`
+的第 48–51 项是自己地址空间的这四个地址（别的进程的仍为 0）。问不到地址时（快照恢复的内存没有它们，
+对方答不了）退回发布的副本。
+
+`tests/linux/cmdline.c`（L 的 `cmdline`，与原生逐行比对）：自己的、改名后的子进程的、setproctitle 式
+覆盖的 cmdline，子进程改过的 environ，stat 的三个地址。ReDroid 上 ps 列出的是包名，`pidof
+com.android.settings` 找得到。
+
 ## /dev/kmsg
 
 实例有一个内核日志环（`core/fs/kmsg.c`，放在实例共享内存里，`HOST_KMSG_BYTES`，默认 128 KiB），所有宿主共用。
@@ -238,9 +256,17 @@ ENODEV，`/acct` 下的目录是 tmpfs 里的普通目录，`cgroup.procs` 是�
 跳过并说明），vmia 一遍带参数 `strict`，三部分都必须挂上。它覆盖移动、继承、`tasks` 移动单个线程、
 killProcessGroup 式的 kill 循环、rmdir、cpuset 的各个错误码和 `O_PATH` chmod。
 
-尚未做：v2 控制器自己的文件、threaded cgroup、v2 移动时的祖先权限检查、release agent、`/proc/PID/cgroup` 和
-`/proc/cgroups`、重命名、Android 内核自有的 schedtune 控制器（Linux 主线也没有，挂载 EINVAL）。挂着 cgroup 的
-实例不能快照。
+`/proc/PID/cgroup`（也有 `/proc/PID/task/TID/cgroup`、`/proc/TID/cgroup`）按 Linux 的 `proc_cgroup_show`：
+每个 v1 层级一行 `ID:控制器,name=名字:路径`，新建的在前，ID 是层级的槽位 + 1；挂过 cgroup2 之后最后一行
+`0::路径`。`/proc/cgroups` 列出每个控制器、它的 v1 层级 ID（没有为 0）、那个层级的 cgroup 数和 1。
+libprocessgroup 的 `getCGroupSubsys` 从 `/proc/TID/cgroup` 找线程的 cpuset，以前每次都失败
+（"SchedPolicy: Failed to find cgroup for tid"，一次开机 246 条），现在 0 条。`cgroup.c` 检查子进程、线程、
+`task/TID` 三种路径和 v2 那一行。原生的那一半在这个开发容器里不稳定：宿主的 cgroup 状态（以前的运行留下
+的具名层级）让测试原有的“进程起初在根上”一项也失败，与这次的改动无关；在干净的宿主上原生通过过一次。
+
+尚未做：v2 控制器自己的文件、threaded cgroup、v2 移动时的祖先权限检查、release agent、cgroup 命名空间
+（路径总是从层级的根算起）、重命名、Android 内核自有的 schedtune 控制器（Linux 主线也没有，挂载 EINVAL）。
+层级 ID 是槽位，不是 Linux 按创建顺序分的 ID。挂着 cgroup 的实例不能快照。
 
 ### memcg 的事件接口（lmkd）
 

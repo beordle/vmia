@@ -151,6 +151,25 @@ int64_t kernel_remote_fd_link(KernelTask *task, int32_t pid, int fd, char *out, 
     return r;
 }
 
+static KernelMmAreas areas_of(const GuestMemory *memory) {
+    return memory ? (KernelMmAreas){memory->arg_start, memory->arg_end, memory->env_start, memory->env_end}
+                  : (KernelMmAreas){0};
+}
+
+int kernel_remote_mm_areas(KernelTask *task, int32_t pid, KernelMmAreas *out) {
+    *out = (KernelMmAreas){0};
+    if (!task || !task->process) return -LINUX_ESRCH;
+    if (pid == task->process->pid) {
+        *out = areas_of(task->process->memory);
+        return 0;
+    }
+    KernelRemoteRequest request = {.answerer = KERNEL_REMOTE_MEMORY, .op = KERNEL_REMOTE_MM_AREAS, .target = pid,
+                                   .length = sizeof(*out)};
+    int64_t result = kernel_remote_call(task, &request, NULL, out, sizeof(*out));
+    if (result >= 0 && request.size != sizeof(*out)) *out = (KernelMmAreas){0};
+    return result < 0 ? (int)result : 0;
+}
+
 int64_t kernel_remote_fd_list(KernelTask *task, int32_t pid, int32_t *fds, size_t max_fds) {
     if (!task || !fds || !max_fds) return -LINUX_EINVAL;
     size_t cap = max_fds * sizeof(int32_t);
@@ -198,6 +217,11 @@ static void serve_for(KernelProcessTable *table, KernelTask *relay, int64_t host
                 out = strlen((char *)bytes) + 1;
                 result = (int64_t)(out - 1);
             }
+        } else if (request.op == KERNEL_REMOTE_MM_AREAS) {
+            KernelMmAreas areas = areas_of(process->memory);
+            memcpy(bytes, &areas, sizeof(areas));
+            out = sizeof(areas);
+            result = 0;
         } else if (request.op == KERNEL_REMOTE_FD_LIST) {
             size_t max_n = KERNEL_TRANSFER_BLOCK / sizeof(int32_t);
             int32_t *dst = (int32_t *)bytes;

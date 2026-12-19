@@ -1093,6 +1093,81 @@ static int path_of(const KernelCgroups *cg, int node, char *out, size_t cap) {
     return length < 0 || (size_t)length >= cap ? -LINUX_ENAMETOOLONG : 0;
 }
 
+// ---- /proc ---------------------------------------------------------------------------------------
+
+static int nodes_of(const KernelCgroups *cg, unsigned slot) {
+    int count = 0;
+    for (unsigned n = 0; n < KERNEL_CGROUP_NODES; ++n) count += cg->nodes[n].hierarchy == slot + 1;
+    return count;
+}
+
+char *kernel_cgroup_proc_show(Instance *instance, const uint16_t cgroup[KERNEL_CGROUP_HIERARCHIES], size_t *length) {
+    Text text = {0};
+    KernelCgroups *cg = instance ? instance->cgroups : NULL;
+    if (cg) lock(instance);
+    int v2 = -1;
+    for (unsigned s = KERNEL_CGROUP_HIERARCHIES; cg && s-- > 0;) {
+        const KernelCgroupHierarchy *h = hierarchy_of(cg, s);
+        if (!h->used) continue;
+        if (h->version == V2) {
+            v2 = (int)s;
+            continue;
+        }
+        add(&text, "%u:", s + 1);
+        int first = 1;
+        for (int c = 0; c < C_COUNT; ++c) {
+            if (!(h->controllers & (1u << c))) continue;
+            add(&text, "%s%s", first ? "" : ",", controller_names[c]);
+            first = 0;
+        }
+        if (h->name[0]) add(&text, "%sname=%s", first ? "" : ",", h->name);
+        char where[KERNEL_PATH_MAX];
+        if (path_of(cg, cgroup[s] ? cgroup[s] - 1 : h->root, where, sizeof(where))) snprintf(where, sizeof(where), "/");
+        add(&text, ":%s\n", where);
+    }
+    if (v2 >= 0) {
+        char where[KERNEL_PATH_MAX];
+        unsigned s = (unsigned)v2;
+        if (path_of(cg, cgroup[s] ? cgroup[s] - 1 : hierarchy_of(cg, s)->root, where, sizeof(where)))
+            snprintf(where, sizeof(where), "/");
+        add(&text, "0::%s\n", where);
+    }
+    if (cg) unlock(instance);
+    if (!text.text) add(&text, "%s", "");
+    if (text.failed) {
+        free(text.text);
+        return NULL;
+    }
+    *length = text.length;
+    return text.text;
+}
+
+char *kernel_cgroup_proc_list(Instance *instance, size_t *length) {
+    Text text = {0};
+    KernelCgroups *cg = instance ? instance->cgroups : NULL;
+    add(&text, "#subsys_name\thierarchy\tnum_cgroups\tenabled\n");
+    if (cg) lock(instance);
+    int v2 = -1;
+    for (unsigned s = 0; cg && s < KERNEL_CGROUP_HIERARCHIES; ++s)
+        if (hierarchy_of(cg, s)->used && hierarchy_of(cg, s)->version == V2) v2 = (int)s;
+    for (int c = 0; c < C_COUNT; ++c) {
+        int slot = -1;
+        for (unsigned s = 0; cg && s < KERNEL_CGROUP_HIERARCHIES; ++s) {
+            const KernelCgroupHierarchy *h = hierarchy_of(cg, s);
+            if (h->used && h->version == V1 && (h->controllers & (1u << c))) slot = (int)s;
+        }
+        int count = slot >= 0 ? nodes_of(cg, (unsigned)slot) : v2 >= 0 ? nodes_of(cg, (unsigned)v2) : 1;
+        add(&text, "%s\t%d\t%d\t1\n", controller_names[c], slot + 1, count);
+    }
+    if (cg) unlock(instance);
+    if (text.failed) {
+        free(text.text);
+        return NULL;
+    }
+    *length = text.length;
+    return text.text;
+}
+
 static int cg_describe_file(void *fs, const GuestFdResource *file, char *out, size_t cap) {
     if (!cg_owns(fs, file)) return -LINUX_ENOENT;
     const CgroupOpen *open = file->metadata;

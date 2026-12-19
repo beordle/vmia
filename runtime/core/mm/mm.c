@@ -1448,6 +1448,10 @@ int mm_fork_copy(const MmSpace *child, const MmSpace *parent) {
     const GuestMemory *memory = parent->memory;
     child->memory->start_stack = memory->start_stack;
     child->memory->start_stack_size = memory->start_stack_size;
+    child->memory->arg_start = memory->arg_start;
+    child->memory->arg_end = memory->arg_end;
+    child->memory->env_start = memory->env_start;
+    child->memory->env_end = memory->env_end;
     // A window that grows (MmHost.grow) is as large as the parent's first.
     MmSpace larger;
     if (child->host->grow && child->high < parent->high) {
@@ -1471,4 +1475,5 @@ void mm_reset(const MmSpace *space) {
     space->memory->stack = (GuestRegion){0};
     space->memory->start_stack = (GuestAddress){0};
     space->memory->start_stack_size = 0;
+    space->memory->arg_start = space->memory->arg_end = space->memory->env_start = space->memory->env_end = 0;
 }
