@@ -265,10 +265,7 @@ fail  pty_test:JobControlTest.ProcStatControllingTTY  -- baseline 2026-12-04: Va
 fail  pty_test:JobControlTest.ProcStatControllingTTYMaster  -- baseline 2026-12-04: Value of: res Expected: is OK Actual: PosixError(errno=ENXIO N) process returned (of type gvisor::testing::PosixError)
 fail  pty_test:JobControlTest.SetTTYDifferentSession  -- baseline 2026-12-04: ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN))
 fail  pty_test:JobControlTest.SetTTYMaster  -- baseline 2026-12-04: Value of: res Expected: is OK Actual: PosixError(errno=ENXIO N) process returned (of type gvisor::testing::PosixError)
-fail  pty_test:JobControlTest.SigwinchOnWindowSizeChange  -- baseline 2026-12-04: Value of: ReadFd(sync_pipe[N], &c, N) Expected: is equal to N Actual: N (of type long)
 fail  pty_test:PtyTest.TCFLSHReplicaReportsPacketModeStatus  -- baseline 2026-12-04: Value of: ioctl(master_.get(), ADDR, &mode) Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=ENOTTY N) pty.cc:N: Failure Value of: ioctl(replica_.get(), ADDR, N)
-fail  pty_test:PtyTest.TCFLSHWakesMasterWriteAfterReplicaInputFlush  -- baseline 2026-12-04: Value of: ioctl(replica_.get(), ADDR, N) Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=ENOTTY N)
-fail  pty_test:PtyTest.TCFLSHWakesReplicaPolloutAfterMasterInputFlush  -- baseline 2026-12-04: Value of: ioctl(master_.get(), ADDR, N) Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=ENOTTY N)
 fail  readv_test:ReadvTestNoFixture.TruncatedAtMax  -- baseline 2026-12-04: Value of: _expr_result Expected: is OK Actual: PosixError(errno=ENOSYS N) setitimer failed
 fail  rlimits_test:RlimitTest.ParseProcPidLimits  -- baseline 2026-12-04: Expected equality of these values: entries.size() Which is: N LimitTypes.size() Which is: N
 fail  select_test:SelectTest.NoTimeout  -- baseline 2026-12-04: timeout
@@ -835,9 +832,6 @@ fail  splice_test:SpliceTest.FromPipeWithConcurrentIo  -- baseline 2026-12-04: V
 fail  splice_test:TeeTest.Blocking  -- baseline 2026-12-04: Value of: splice(rfd1.get(), nullptr, wfd2.get(), nullptr, kPageSize, N) Expected: is equal to N Actual: -N (of type long), with errno PosixError(errno=ENOSYS N)
 fail  splice_test:TeeTest.BlockingWrite  -- baseline 2026-12-04: Value of: splice(rfd1.get(), nullptr, wfd2.get(), nullptr, kPageSize, N) Expected: is equal to N Actual: -N (of type long), with errno PosixError(errno=ENOSYS N)
 fail  splice_test:TeeTest.NonBlocking  -- baseline 2026-12-04: Value of: splice(rfd1.get(), nullptr, wfd2.get(), nullptr, kPageSize, N) Expected: is equal to N Actual: -N (of type long), with errno PosixError(errno=ENOSYS N)
-fail  stat_test:All/StatxMountRootTest.EmptyPathFd/Proc  -- baseline 2026-12-04: !IsRunningOnGvisor() && !StatxSupportsMountRoot()
-fail  stat_test:All/StatxMountRootTest.EmptyPathFd/Sysfs  -- baseline 2026-12-04: !IsRunningOnGvisor() && !StatxSupportsMountRoot()
-fail  stat_test:StatTest.PathNotCleaned  -- baseline 2026-12-04: Value of: lstat(bad_path.c_str(), &buf) Expected: -N (failure), with errno PosixError(errno=ENOENT N) Actual: N (of type int)
 fail  sync_file_range_test:SyncFileRangeTest.BadArgs  -- baseline 2026-12-04: Value of: sync_file_range(fd, -N, N, N) Expected: -N (failure), with errno PosixError(errno=EINVAL N) Actual: -N (of type int), with errno PosixError(errno=ENOSYS N) sync_file_range.cc:N: Failure Value of: sync_file_range(fd, N, -N, N)
 fail  sync_file_range_test:SyncFileRangeTest.CannotSyncFileRangeOnUnopenedFd  -- baseline 2026-12-04: Value of: (!((status) & ADDR)) Actual: false Expected: true
 fail  sync_file_range_test:SyncFileRangeTest.TempFileSucceeds  -- baseline 2026-12-04: Value of: sync_file_range(fd, N, N, N) Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=ENOSYS N) sync_file_range.cc:N: Failure Value of: sync_file_range(fd, N, N, N)

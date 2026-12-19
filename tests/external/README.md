@@ -602,21 +602,21 @@ wine, the wine cell is reported as skipped, like `S` and `N`.
 ### The guard subset
 
 `gvisor/subsets/guard.txt` guards Linux's syscall semantics against regressions on every push to
-the main branch; it does not measure coverage. It lists 850 gVisor cases, by case id, that pass
+the main branch; it does not measure coverage. It lists 1176 gVisor cases, by case id, that pass
 natively and under the Linux worker, a few from each family:
 
 | Family | Cases | Binaries |
 | --- | --- | --- |
-| files and directories | 197 | access, chdir, fchdir, creat, mkdir, fsync, read, readv, preadv, preadv2, pwritev2, fadvise64, copy_file_range, sendfile, partial bad buffers, lseek, open, open_create, openat2, stat, statfs, unlink, link, rename and renameat2, truncate, fallocate, mknod, utimes, getdents, operations on an unlinked file |
-| descriptors | 151 | dup, fcntl (flags, owner and signal, POSIX and OFD locks), ioctl (FIONBIO, FIOCLEX, FIOASYNC), pipe, FIFOs, splice and tee, readahead, select, poll, ppoll and pselect's argument checks, epoll, eventfd, timerfd, inotify |
-| memory | 98 | mmap (of a file, a pipe, `/dev/zero`, past a file's end) and mprotect, munmap, mincore, mremap (of a locked mapping too), madvise, msync, mlock, mlockall and `RLIMIT_MEMLOCK`, process_vm_readv and process_vm_writev |
-| processes | 97 | fork and clone3, exit, wait4 and waitid, prctl, execve's failures, uname, arch_prctl, personality, getpriority and setpriority, ioprio, sched_setattr and sched_getattr, CPU affinity, `/proc/self` and `/proc/PID` (thread-self, mem, fd, fdinfo, task, status) |
+| files and directories | 258 | access, chdir, fchdir, creat, mkdir, fsync, read, readv, preadv, preadv2, pwritev2, fadvise64, copy_file_range, sendfile, partial bad buffers, lseek, open, open_create, openat2, stat, statfs, unlink, link, rename and renameat2, truncate, fallocate, mknod, utimes, getdents, operations on an unlinked file |
+| descriptors | 176 | dup, fcntl (flags, owner and signal, POSIX and OFD locks), ioctl (FIONBIO, FIOCLEX, FIOASYNC), pipe, FIFOs, splice and tee, readahead, select, poll, ppoll and pselect's argument checks, epoll, eventfd, timerfd, inotify |
+| memory | 193 | mmap (of a file, a pipe, `/dev/zero`, past a file's end) and mprotect, munmap, mincore, mremap (of a locked mapping too), madvise, msync, mlock, mlockall and `RLIMIT_MEMLOCK`, process_vm_readv and process_vm_writev |
+| processes | 189 | fork and clone3, exit, wait4 and waitid, prctl, execve's failures, uname, arch_prctl, personality, getpriority and setpriority, ioprio, sched_setattr and sched_getattr, CPU affinity, `/proc/self` and `/proc/PID` (thread-self, mem, fd, fdinfo, task, status, another process's environ, cwd and root, auxv, ns), `/proc/sys` and `max_user_namespaces`, `execve` of hand-written ELF files |
 | signals | 44 | sigaction, sigprocmask, kill, tgkill, tkill, rt_sigqueueinfo, sigtimedwait, CPU exceptions, FP state across fork and in nested handlers, iret to a bad handler |
 | clocks | 7 | clock_gettime, clock_nanosleep's argument checks, time's bad address |
-| sockets | 149 | AF_UNIX stream, datagram and seqpacket (socketpair, unbound, filesystem and abstract names, listener close, blocking sendmsg, readv, boolean and forced-buffer `SOL_SOCKET` options), bind and accept, signal-driven I/O, TCP and UDP on loopback, netlink route and `SIOCGIF*` |
+| sockets | 187 | AF_UNIX stream, datagram and seqpacket (socketpair, unbound, filesystem and abstract names, listener close, blocking sendmsg, readv, boolean and forced-buffer `SOL_SOCKET` options), bind and accept, signal-driven I/O, TCP and UDP on loopback, netlink route and `SIOCGIF*` |
 | credentials and ownership | 33 | uidgid, prctl's keep-caps, chmod, chown, `/proc/PID/uid_map` and `gid_map`, rlimits, oom_score |
 | futex and System V IPC | 40 | futex (wait, wake, wake-op, PI, robust lists), shm, semaphores |
-| terminals | 34 | pseudo-terminals: open, termios and termios2, input and output flags, canonical mode, window size, controlling terminal, sessions and foreground process group |
+| terminals | 49 | pseudo-terminals: open, termios and termios2, input and output flags, canonical mode, window size, controlling terminal, sessions and foreground process group |
 
 It runs after the gVisor smoke subset, in the same work directory, on `x86_64-linux-native` and
 `x86_64-linux-worker-shadow` only, with its results in `OUT/U/results-guard`; `U` prints its two
@@ -741,6 +741,22 @@ and `FragmentedRecvMsg` (they pass natively only for this host's large `wmem_max
 master-side flip buffer cases, `inotify_test` (inotify is a stub), `mremap`'s copy of a shared
 mapping (`old_size` 0), `statx` of a descriptor with `AT_EMPTY_PATH`, `proc_net_test` and
 `mq_test`. Not run on the CI's runner before the commit.
+
+Grown a third time by 326 cases on 2026-12-19, the same way: `proc_test` (71: another process's
+`environ`, `maps`, `auxv`, `cwd` and `root`, rendered by that process and fetched through its relay;
+`/proc/cmdline`, `/proc/devices`, `/proc/sys/kernel/random/uuid`, `cap_last_cap`, the overflow ids,
+`randomize_va_space`, three of `/proc/sys/vm`, and `/proc/sys/user/max_user_namespaces` with its
+per-namespace charge; the initial namespaces' links in `/proc/PID/ns`; the task directory),
+`msync_test` (40: a `PROT_NONE` mapping is mapped), `exec_binary_test` (21: ELF headers without
+`e_ehsize` or `e_version`, program headers outside the loaded segments), and a few each of
+`fcntl_test`, `mmap_test`, `mremap_test`, `process_vm_read_write_test`, `open_test`, `readv_test`,
+`stat_test`, `pty_test`, `posix_acl_test`, netlink route and AF_UNIX datagram and seqpacket cases
+that the earlier fixes had made pass. The six lines of the expectation file whose cases now pass
+are removed. Chosen as before (once natively and three times under the worker, all passed every
+time); left out: `proc_test`'s files that read the host's state (`/proc/stat`, `loadavg`,
+`meminfo`, `cpuinfo`, mounts), cases whose names say they sleep, wait, race or use threads or
+signals, and `exec_binary_test`'s loader corners and `proc_test`'s cases that still fail
+(`runtime/refactor/04-kernel.md`, "msync 和 ELF 头"). Not run on the CI's runner before the commit.
 
 ### Nightly full matrix
 
