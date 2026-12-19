@@ -37,6 +37,7 @@
 #include "core/net/unix.h"
 #include "core/net/uevent.h"
 #include "core/fs/kmsg.h"
+#include "core/fs/trace.h"
 #include "core/instance/object.h"
 #include "core/instance/image_table.h"
 #include "core/instance/process_table.h"
@@ -254,6 +255,7 @@ struct Instance {
     KernelUevents *uevents;
     KernelNetlinkShared *netlink; // its netlink sockets (core/net/uevent.h)
     KernelKmsg *kmsg;             // the kernel's log, /dev/kmsg's (core/fs/kmsg.h)
+    KernelTrace *trace;           // tracefs's ring buffer (core/fs/trace.h)
     // One operation on the instance's loopback network (core/net/loopback.h), which the
     // implementation applies to its table (kernel_loopback_apply) under its lock. NULL where the
     // instance has none: internet sockets are then the host's as they are, on its loopback.
@@ -470,6 +472,7 @@ typedef struct {
     KernelUevents uevents;
     KernelNetlinkShared netlink; // transient, as the uevents
     KernelKmsg kmsg;             // transient: the kernel's log (core/fs/kmsg.h)
+    KernelTrace trace;           // transient: tracefs's ring buffer (core/fs/trace.h)
     KernelPerfShared perf; // transient: a snapshot refuses while it holds an event
     KernelCodeShare code_share; // host state too: the engine's shared translations (core/instance/code_share.h)
     KernelSysvArea sysv;        // System V IPC (core/ipc/sysvipc.h)
@@ -574,6 +577,14 @@ void kernel_instance_kept(Instance *instance, int64_t host, int64_t keeper);
 // calls it first, then reaps, then reports the death (kernel_instance_process_gone): until then
 // the id stays the dead process's, so nothing the keeper reads is another's.
 void kernel_instance_process_ending(Instance *instance, int64_t host);
+
+// Host process `reaper`, which reaps its own host children, is about to reap host child `child`,
+// which ended with host wait status `status`, and to report it (kernel_instance_process_gone);
+// kernel_instance_reap_end once it has. Should `reaper` be killed between the two (a cgroup's
+// processes are killed together), the report of its own end finishes the child's
+// (kernel_ptable_reap_begin): reaped, the child's host process can be seen ending by no one else.
+void kernel_instance_reap_begin(Instance *instance, int64_t reaper, int64_t child, int status);
+void kernel_instance_reap_end(Instance *instance, int64_t reaper);
 
 // The host process of live guest process `pid` (not a zombie, its host process not gone), as a
 // broker request names it: 0 with *host, or -ESRCH. What every import_handle starts with.

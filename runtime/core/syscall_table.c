@@ -238,7 +238,7 @@
     BOTH(sched_setscheduler, 144, 119, NONE, 0)                                    \
     BOTH(sched_getscheduler, 145, 120, NONE, 0)                                    \
     BOTH(sched_getparam, 143, 121, MMR, 0)                                         \
-    BOTH(sched_setaffinity, 203, 122, NONE, 0)                                     \
+    BOTH(sched_setaffinity, 203, 122, MMR, 0)                                      \
     BOTH(sched_getaffinity, 204, 123, MMR, 0)                                      \
     BOTH(sched_yield, 24, 124, NONE, 0)                                            \
     BOTH(getcpu, 309, 168, MMR, 0)                                                 \

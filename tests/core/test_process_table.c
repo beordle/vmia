@@ -145,8 +145,8 @@ static void check_exit_and_wait(void) {
     kernel_ptable_begin_exit(&table, other);
     kernel_ptable_exit_usage(&table, other, 3000000000, 500);
     CHECK_EQ(kernel_ptable_wait_once(&table, 1, other, KERNEL_WEXITED | KERNEL_WNOHANG, &got, NULL), 0);
-    CHECK_EQ(kernel_ptable_host_exited(&table, 4242, KILLED_9, 2000000000, 1000, NULL, NULL), other);
-    CHECK_EQ(kernel_ptable_host_exited(&table, 4242, KILLED_9, 0, 0, NULL, NULL), 0); // once
+    CHECK_EQ(kernel_ptable_host_exited(&table, 4242, KILLED_9, 2000000000, 1000, NULL, NULL, NULL), other);
+    CHECK_EQ(kernel_ptable_host_exited(&table, 4242, KILLED_9, 0, 0, NULL, NULL, NULL), 0); // once
     CHECK_EQ(kernel_ptable_wait_once(&table, 1, 0, KERNEL_WEXITED, &got, NULL), other);
     CHECK_EQ(got.status, KILLED_9);
     CHECK_EQ(got.code, 2); // CLD_KILLED
@@ -156,10 +156,43 @@ static void check_exit_and_wait(void) {
     int32_t third = fork_of(&table, 1);
     kernel_ptable_set_host(&table, third, 4343, 4343);
     kernel_ptable_exit(&table, third, EXITED_0);
-    CHECK_EQ(kernel_ptable_host_exited(&table, 4343, KILLED_9, 5, 6, NULL, NULL), third);
+    CHECK_EQ(kernel_ptable_host_exited(&table, 4343, KILLED_9, 5, 6, NULL, NULL, NULL), third);
     CHECK_EQ(kernel_ptable_wait_once(&table, 1, third, KERNEL_WEXITED, &got, NULL), third);
     CHECK_EQ(got.status, EXITED_0);
     CHECK_EQ(got.system_ns, 6);
+    // A reaper killed between reaping its host child and reporting it (kernel_ptable_reap_begin):
+    // the report of its own end hands out the child's, which then ends; and what the child was
+    // reaping in turn. One that reported in time hands out nothing.
+    {
+        int32_t reaper = fork_of(&table, 1), child = fork_of(&table, reaper), grandchild = fork_of(&table, child);
+        kernel_ptable_set_host(&table, reaper, 5001, 5001);
+        kernel_ptable_set_host(&table, child, 5002, 5002);
+        kernel_ptable_set_host(&table, grandchild, 5003, 5003);
+        kernel_ptable_reap_begin(&table, 5002, 5003, KILLED_9);
+        kernel_ptable_reap_begin(&table, 5001, 5002, KILLED_9);
+        KernelPidReaping unfinished;
+        CHECK_EQ(kernel_ptable_host_exited(&table, 5001, KILLED_9, 0, 0, NULL, NULL, &unfinished), reaper);
+        CHECK_EQ(unfinished.pid, child);
+        CHECK_EQ(unfinished.host, 5002);
+        KernelPidReaping next;
+        CHECK_EQ(kernel_ptable_reaped_exited(&table, &unfinished, NULL, NULL, &next), child);
+        CHECK_EQ(next.pid, grandchild);
+        CHECK_EQ(kernel_ptable_reaped_exited(&table, &unfinished, NULL, NULL, &next), 0); // once
+        CHECK_EQ(next.pid, 0);
+        CHECK_EQ(kernel_ptable_host_exited(&table, 5002, KILLED_9, 0, 0, NULL, NULL, &next), 0); // taken in
+        CHECK_EQ(kernel_ptable_ending(&table, child), KERNEL_PID_SETTLED);
+        CHECK_EQ(kernel_ptable_ending(&table, grandchild), KERNEL_PID_LIVE);
+        kernel_ptable_reap_begin(&table, 5003, 5004, EXITED_0); // a host child no guest's: nothing
+        kernel_ptable_reap_end(&table, 5003);
+        CHECK_EQ(kernel_ptable_host_exited(&table, 5003, KILLED_9, 0, 0, NULL, NULL, &next), grandchild);
+        CHECK_EQ(next.pid, 0);
+        CHECK_EQ(kernel_ptable_ending(&table, grandchild), KERNEL_PID_SETTLED);
+        CHECK_EQ(kernel_ptable_wait_once(&table, 1, reaper, KERNEL_WEXITED, &got, NULL), reaper);
+        CHECK_EQ(got.status, KILLED_9);
+        CHECK_EQ(kernel_ptable_wait_once(&table, 1, child, KERNEL_WEXITED, &got, NULL), child); // reparented
+        CHECK_EQ(got.status, KILLED_9);
+        CHECK_EQ(kernel_ptable_wait_once(&table, 1, grandchild, KERNEL_WEXITED, &got, NULL), grandchild);
+    }
     // A "clone" child (another exit signal) is seen only by __WCLONE or __WALL waits.
     int32_t clone = kernel_ptable_add_process(&table, 0, 1, 0, 0, 0, NULL);
     kernel_ptable_exit(&table, clone, EXITED_0);
@@ -935,7 +968,7 @@ static void check_dead_holder(void) {
     _Atomic uint32_t object_lock = 0;
     kernel_ptable_lock_word(&child, &object_lock);
     seen.dead = child.lock_host;
-    CHECK_EQ(kernel_ptable_host_exited(&table, child.lock_host, KILLED_9, 0, 0, NULL, NULL), child.self);
+    CHECK_EQ(kernel_ptable_host_exited(&table, child.lock_host, KILLED_9, 0, 0, NULL, NULL, NULL), child.self);
     KernelPidRecord gone;
     CHECK_EQ(kernel_ptable_get(&table, child.self, &gone), -LINUX_ESRCH);
     CHECK(!kernel_ptable_try_lock_word(&table, &object_lock));
@@ -1064,7 +1097,7 @@ static void check_notice_pending(void) {
     record_of(records, stuck)->flags |= KERNEL_PID_NOTICE_PENDING;
     CHECK_EQ(kernel_ptable_wait_once(&table, 1, -1, KERNEL_WEXITED | KERNEL_WNOHANG, &got, NULL), 0);
     seen.count = 0;
-    CHECK_EQ(kernel_ptable_host_exited(&table, 4444, KILLED_9, 0, 0, NULL, NULL), stuck);
+    CHECK_EQ(kernel_ptable_host_exited(&table, 4444, KILLED_9, 0, 0, NULL, NULL, NULL), stuck);
     CHECK_EQ(seen.count, 2);
     CHECK_EQ(seen.notices[0].signal, SIGCHLD_);
     CHECK_EQ(seen.notices[0].info.ssi_status, 0);
@@ -1151,7 +1184,7 @@ static void check_core_dumps(void) {
     CHECK_EQ(kernel_ptable_core_limit(&table, 1, limit, NULL, 0), 0);
     child = fork_of(&table, 1);
     kernel_ptable_set_host(&table, child, 4242, 4242);
-    CHECK_EQ(kernel_ptable_host_exited(&table, 4242, SIGQUIT_, 0, 0, NULL, NULL), child);
+    CHECK_EQ(kernel_ptable_host_exited(&table, 4242, SIGQUIT_, 0, 0, NULL, NULL, NULL), child);
     CHECK_EQ(kernel_ptable_wait_once(&table, 1, child, KERNEL_WEXITED, &got, NULL), child);
     CHECK_EQ(got.status, SIGQUIT_ | CORE);
     CHECK_EQ(got.code, 3); // CLD_DUMPED
@@ -1190,14 +1223,14 @@ static void check_kernel_verdict(void) {
     int32_t child = fork_of(&table, 1);
     kernel_ptable_set_host(&table, child, 4545, 4545);
     kernel_ptable_dying(&table, child, SIGABRT_);
-    CHECK_EQ(kernel_ptable_host_exited(&table, 4545, (128 + SIGABRT_) << 8, 0, 0, NULL, NULL), child);
+    CHECK_EQ(kernel_ptable_host_exited(&table, 4545, (128 + SIGABRT_) << 8, 0, 0, NULL, NULL, NULL), child);
     CHECK_EQ(kernel_ptable_wait_once(&table, 1, child, KERNEL_WEXITED, &got, NULL), child);
     CHECK_EQ(got.status, SIGABRT_ | CORE);
     CHECK_EQ(got.code, 3); // CLD_DUMPED
     // Without a verdict the host's word stands: an exit is an exit.
     child = fork_of(&table, 1);
     kernel_ptable_set_host(&table, child, 4646, 4646);
-    CHECK_EQ(kernel_ptable_host_exited(&table, 4646, (128 + SIGABRT_) << 8, 0, 0, NULL, NULL), child);
+    CHECK_EQ(kernel_ptable_host_exited(&table, 4646, (128 + SIGABRT_) << 8, 0, 0, NULL, NULL, NULL), child);
     CHECK_EQ(kernel_ptable_wait_once(&table, 1, child, KERNEL_WEXITED, &got, NULL), child);
     CHECK_EQ(got.status, (128 + SIGABRT_) << 8);
     free(records);

@@ -93,5 +93,12 @@ char *kernel_cgroup_proc_show(struct Instance *instance, const uint16_t cgroup[K
 // /proc/cgroups: each controller, its v1 hierarchy's ID (0: none), how many cgroups that one has
 // (the v2 hierarchy's for a controller no v1 one took), and 1 for enabled.
 char *kernel_cgroup_proc_list(struct Instance *instance, size_t *length);
+// The CPUs thread `tid` may run on, as its cpuset says (Linux's cpuset_cpus_allowed): its cpuset's
+// cpus in the v1 hierarchy with the cpuset controller, every online CPU without one.
+// sched_setaffinity's mask is cut down to them (EINVAL when nothing is left), and what
+// sched_getaffinity shows is the asked mask within them, or all of them when the two do not meet:
+// as Linux keeps the asked mask (user_cpus_ptr) across a move to another cpuset or a change of
+// its cpus (core/sys_misc.c).
+uint64_t kernel_cgroup_cpus_allowed(struct Instance *instance, int32_t tid);
 
 #endif

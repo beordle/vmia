@@ -15,6 +15,7 @@
 #include "core/task/sys_process.h"
 #include "core/task/sys_task.h"
 #include "core/host_sync.h"
+#include "core/fs/cgroup.h"
 
 #include <stdatomic.h>
 #include <stdio.h>
@@ -187,18 +188,48 @@ int64_t prctl_task(KernelTask *task, const uint64_t args[6]) {
     return prctl_guest(args);
 }
 
-// sched_getaffinity (pid, len, mask): every CPU the guest is shown (kernel_online_cpus), in a mask
-// of one 64-bit word, as a kernel with 64 CPU ids would write it.
-int64_t sched_getaffinity_guest(const GuestMemory *memory, const uint64_t args[6]) {
+// sched_getaffinity (pid, len, mask) and sched_setaffinity (pid, len, mask), with CPU masks of one
+// 64-bit word, as a kernel with 64 CPU ids. A thread runs on the CPUs it asked for within those of
+// its cpuset (core/fs/cgroup.h, kernel_cgroup_cpus_allowed), or on all of its cpuset's when the two
+// do not meet: what sched_getaffinity shows, of the CPUs online. sched_setaffinity keeps the mask as
+// asked (KernelPidRecord.affinity), and refuses one that meets none of the cpuset's online CPUs
+// (EINVAL). The host's own threads are not bound to the mask.
+static int64_t sched_affinity(KernelTask *task, int set, const uint64_t args[6]) {
+    const GuestMemory *memory = task->process->memory;
     size_t len = (size_t)args[1];
-    if (len < sizeof(uint64_t) || len % sizeof(uint64_t)) return -LINUX_EINVAL;
-    if (guest_memory_prefix(memory, (GuestAddress){args[2]}, sizeof(uint64_t), GUEST_WRITE) != sizeof(uint64_t))
-        return -LINUX_EFAULT;
+    uint64_t asked = 0;
+    if (set) { // get_user_cpu_mask: what fits of the caller's bytes, the rest none
+        size_t n = len < sizeof(asked) ? len : sizeof(asked);
+        if (n && guest_memory_prefix(memory, (GuestAddress){args[2]}, n, GUEST_READ) != n) return -LINUX_EFAULT;
+        if (n) guest_memory_read(memory, args[2], &asked, n);
+    } else if (len < sizeof(uint64_t) || len % sizeof(uint64_t)) {
+        return -LINUX_EINVAL;
+    }
     int cpus = kernel_online_cpus();
-    uint64_t mask = cpus >= 64 ? UINT64_MAX : (UINT64_C(1) << cpus) - 1;
-    guest_memory_write(memory, args[2], &mask, sizeof(mask));
-    return (int64_t)sizeof(uint64_t);
+    uint64_t online = cpus >= 64 ? UINT64_MAX : (UINT64_C(1) << cpus) - 1, mask = 0;
+    KernelProcessTable *table = kernel_process_table(task->process);
+    int32_t pid = (int32_t)args[0], tid = task->tid;
+    uint64_t allowed = online;
+    if (pid < 0) return -LINUX_ESRCH;
+    if (table) {
+        int error = kernel_ptable_affinity(table, task->tid, set ? kernel_task_cred(task) : NULL, pid, &tid, &mask);
+        if (error) return error;
+        allowed = kernel_cgroup_cpus_allowed(task->process->instance, tid) & online;
+    }
+    if (set) {
+        if (!(asked & allowed)) return -LINUX_EINVAL;
+        if (table) kernel_ptable_set_affinity(table, tid, asked);
+        return 0;
+    }
+    uint64_t effective = mask & allowed ? mask & allowed : allowed;
+    if (guest_memory_prefix(memory, (GuestAddress){args[2]}, sizeof(effective), GUEST_WRITE) != sizeof(effective))
+        return -LINUX_EFAULT;
+    guest_memory_write(memory, args[2], &effective, sizeof(effective));
+    return (int64_t)sizeof(effective);
 }
+
+int64_t sched_getaffinity_guest(KernelTask *task, const uint64_t args[6]) { return sched_affinity(task, 0, args); }
+int64_t sched_setaffinity_guest(KernelTask *task, const uint64_t args[6]) { return sched_affinity(task, 1, args); }
 
 // sched_getparam (pid, param): priority 0, SCHED_OTHER's.
 int64_t sched_getparam_guest(const GuestMemory *memory, uint64_t address) {
