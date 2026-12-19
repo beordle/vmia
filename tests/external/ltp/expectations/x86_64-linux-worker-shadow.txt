@@ -231,7 +231,6 @@ fail  settimeofday02  -- baseline 2026-12-04: TFAIL: settimeofday(&tc->tv, NULL)
 flaky  shmctl01  -- 2026-12-06: it reads shm_nattch once its children show S in /proc/PID/stat, which a signal clears only once the child runs (Linux: as the sender wakes it), so it may count children that have not yet shmdt
 fail  shmctl05  -- 2026-12-06: remap_file_pages is not implemented (ENOSYS), not System V
 fail  sigsuspend01  -- baseline 2026-12-04: timeout
-fail  socket01  -- baseline 2026-12-04: TFAIL: expected EINVAL(N): ESOCKTNOSUPPORT (N)
 fail  socketpair01  -- baseline 2026-12-04: TFAIL: expected EINVAL(N): EAFNOSUPPORT (N)
 fail  sockioctl01  -- baseline 2026-12-04: TFAIL: invalid option buffer ; returned -N (expected -N), errno ENOTTY (expected N)
 fail  splice01  -- baseline 2026-12-04: TBROK: splice(fd_in, pipe) failed: EINVAL (N)

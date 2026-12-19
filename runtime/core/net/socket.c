@@ -791,6 +791,11 @@ static int make_socket(const GuestSockets *sockets, uint32_t family, uint32_t ty
         int error = socket_sandbox(DARWIN_SANDBOX_SYSTEM_SOCKET, NULL, DARWIN_SANDBOX_SOCKET_OTHER);
         return error ? error : kernel_xt_socket(sockets, family, type);
     }
+    if (kind == 3u) {
+        // SOCK_RAW: no raw protocol is the wildcard's (inet_create), and opening one asks CAP_NET_RAW.
+        if (!protocol) return -LINUX_EPROTONOSUPPORT;
+        if (!kernel_cred_capable(kernel_cred_current(), KERNEL_CAP_NET_RAW)) return -LINUX_EPERM;
+    }
     if (kind != LINUX_DGRAM && kind != LINUX_STREAM) return -94;
     if (protocol && protocol != (uint32_t)inet_protocol(kind)) return -93;
     NativeSocket handle;
@@ -5868,7 +5873,21 @@ static int64_t receive_socket_batch(const GuestSockets *sockets, const GuestFdRe
     return received;
 }
 
+// What Linux's __sock_create checks before any family sees the call: the family is one Linux
+// numbers (< NPROTO), the type's flags are SOCK_NONBLOCK and SOCK_CLOEXEC alone, and its kind is
+// below SOCK_MAX.
+static int socket_create_valid(uint64_t family, uint64_t type) {
+    if (family >= 46u) return -LINUX_EAFNOSUPPORT; // NPROTO
+    if ((uint32_t)type & ~(0xfu | GUEST_EVENT_NONBLOCK | GUEST_EVENT_CLOEXEC)) return -LINUX_EINVAL;
+    if (((uint32_t)type & 0xfu) >= 11u) return -LINUX_EINVAL; // SOCK_MAX
+    return 0;
+}
+
 int64_t guest_socket_operation(const GuestSockets *sockets, KernelSocketCall op, const uint64_t args[6]) {
+    if (op == KSOCK_SOCKET || op == KSOCK_SOCKETPAIR) {
+        int invalid = socket_create_valid(args[0], args[1]);
+        if (invalid) return invalid;
+    }
     KernelUnix *local = (op == KSOCK_SOCKET || op == KSOCK_SOCKETPAIR) && args[0] == LINUX_AF_UNIX ? unix_sockets() : NULL;
     if (op == KSOCK_SOCKET)
         return local ? kernel_unix_socket(sockets, local, (uint32_t)args[1], (uint32_t)args[2])

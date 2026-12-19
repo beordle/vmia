@@ -311,7 +311,6 @@ flaky  shmctl01  -- 2026-12-06: it reads shm_nattch once its children show S in 
 fail  shmctl05  -- 2026-12-06: remap_file_pages is not implemented (ENOSYS), not System V
 fail  shutdown01  -- baseline 2026-12-04: TBROK: bind(N, socket, N) failed: EPERM (N)
 fail  sigsuspend01  -- baseline 2026-12-04: timeout
-fail  socket01  -- baseline 2026-12-04: TFAIL: expected EINVAL(N): ESOCKTNOSUPPORT (N)
 fail  socketpair01  -- baseline 2026-12-04: TFAIL: expected EINVAL(N): EAFNOSUPPORT (N)
 fail  sockioctl01  -- baseline 2026-12-03: TBROK: Could not create test - errno: Operation not permitted
 fail  splice01  -- baseline 2026-12-04: TBROK: splice(fd_in, pipe) failed: EINVAL (N)
