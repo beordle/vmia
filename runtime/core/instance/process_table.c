@@ -1806,13 +1806,15 @@ void kernel_ptable_set_nofile(KernelProcessTable *table, uint64_t soft, uint64_t
     lock(table);
     table->records->nofile[0] = soft;
     table->records->nofile[1] = hard < soft ? soft : hard;
+    table->records->nofile_given = 1;
     unlock(table);
 }
 
 void kernel_ptable_nofile(const KernelProcessTable *table, uint64_t out[2]) {
-    const uint64_t *set = table && table->records ? table->records->nofile : NULL;
-    out[0] = set && set[1] ? set[0] : GUEST_FD_DEFAULT_SOFT;
-    out[1] = set && set[1] ? set[1] : GUEST_FD_DEFAULT_HARD;
+    const KernelPidTable *records = table ? table->records : NULL;
+    int given = records && records->nofile_given;
+    out[0] = given ? records->nofile[0] : GUEST_FD_DEFAULT_SOFT;
+    out[1] = given ? records->nofile[1] : GUEST_FD_DEFAULT_HARD;
 }
 
 int kernel_ptable_process_nofile(KernelProcessTable *table, int32_t pid, uint64_t out[2]) {

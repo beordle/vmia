@@ -224,9 +224,10 @@ void kernel_snapshot_put_process_table(SnapshotWriter *out, const KernelPidTable
             snapshot_put_string(out, table->darwin_containers[i].path);
         }
     }
-    if (version >= 10) { // the RLIMIT_NOFILE a process that set none has, the instance's
-        snapshot_put_u64(out, table->nofile[0]);
-        snapshot_put_u64(out, table->nofile[1]);
+    if (version >= 10) { // the RLIMIT_NOFILE a process that set none has, the instance's, where given
+        snapshot_put_u8(out, table->nofile_given ? 1 : 0);
+        snapshot_put_u64(out, table->nofile_given ? table->nofile[0] : 0);
+        snapshot_put_u64(out, table->nofile_given ? table->nofile[1] : 0);
     }
 }
 
@@ -657,9 +658,12 @@ int kernel_snapshot_get_process_table(SnapshotReader *in, uint32_t version, Kern
         else atomic_store_explicit(&table->darwin_container_count, count, memory_order_release);
     }
     if (!error && version >= 10) {
+        uint8_t given = snapshot_get_u8(in);
         table->nofile[0] = snapshot_get_u64(in);
         table->nofile[1] = snapshot_get_u64(in);
-        if (in->error || table->nofile[0] > table->nofile[1]) {
+        table->nofile_given = given;
+        if (in->error || given > 1 || table->nofile[0] > table->nofile[1] ||
+            (!given && (table->nofile[0] || table->nofile[1]))) {
             *why = "its RLIMIT_NOFILE is damaged";
             return -LINUX_EINVAL;
         }

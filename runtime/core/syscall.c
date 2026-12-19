@@ -631,7 +631,8 @@ static int64_t fcntl_guest(KernelTask *task, GuestMachine machine, const uint64_
     case LINUX_F_DUPFD:
     case LINUX_F_DUPFD_CLOEXEC:
         if (!guest_fd_get(table_of(task), fd)) return -LINUX_EBADF;
-        if (args[2] >= GUEST_FD_LIMIT) return -LINUX_EINVAL;
+        // At or above RLIMIT_NOFILE, a soft limit of 0 too, as Linux's f_dupfd.
+        if (args[2] >= (uint64_t)guest_fd_soft_limit(table_of(task))) return -LINUX_EINVAL;
         return guest_fd_dup(table_of(task), fd, (int)args[2],
                             args[1] == LINUX_F_DUPFD_CLOEXEC ? GUEST_FD_CLOEXEC : 0);
     case LINUX_F_GETFD: return guest_fd_get_flags(table_of(task), fd);

@@ -374,7 +374,7 @@ struct GuestFdTable {
     GuestFdChunk *more[GUEST_FD_CHUNKS]; // [0] is never set: `first` is chunk 0
     uint32_t chunks_end; // 1 + the highest chunk made (atomic): no descriptor lies above it
     uint32_t lock;
-    int soft_limit; // RLIMIT_NOFILE soft cap (0 or > GUEST_FD_LIMIT means GUEST_FD_LIMIT)
+    int soft_limit; // RLIMIT_NOFILE's soft limit, 0 to GUEST_FD_LIMIT (no more than a table holds): 0 gives none
     int32_t posix_lock_pid; // the table owner, when POSIX locks may exist through this table
     int32_t shared_owner_pid; // the process retaining the table for synchronous CLONE_FILES children
     struct KernelEpollRegistry *epolls;
@@ -401,6 +401,8 @@ void guest_fd_table_init(GuestFdTable *table);
 void guest_fd_table_forked(GuestFdTable *table);
 // In a native fork's private copy, the new process starts without its parent's POSIX locks.
 void guest_fd_table_after_fork(GuestFdTable *table);
+// Sets RLIMIT_NOFILE's soft limit, brought within [0, GUEST_FD_LIMIT]: 0 is a limit (no descriptor
+// is given), not its absence.
 void guest_fd_set_limit(GuestFdTable *table, int limit);
 // RLIMIT_NOFILE's soft limit as the table keeps it: no descriptor is given at or above it.
 int guest_fd_soft_limit(const GuestFdTable *table);
@@ -577,6 +579,9 @@ int guest_file_nosigpipe(const GuestFileDescription *file);
 void guest_file_set_nosigpipe(GuestFileDescription *file, int enabled);
 int guest_fd_add_guarded(GuestFdTable *table, GuestFdResource resource, uint64_t guard, unsigned guard_flags);
 int guest_fd_replace(GuestFdTable *table, int fd, GuestFdResource resource);
+// The lowest free descriptor `first` or above, below RLIMIT_NOFILE, made to name what `fd` names:
+// -LINUX_EMFILE where there is none, as dup's alloc_fd (F_DUPFD's EINVAL for a `first` at or above
+// the limit is its caller's: Linux's f_dupfd).
 int guest_fd_dup(GuestFdTable *table, int fd, int first, unsigned flags);
 int guest_fd_dup_exact(GuestFdTable *table, int fd, int target, unsigned flags);
 

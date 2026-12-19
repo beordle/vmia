@@ -123,6 +123,10 @@ The first public development line. Everything below is new to users of this repo
   unlimited. Older `vmia` refuses a snapshot in which a process set a limit of its own
   (`setrlimit`, `prlimit`, or one restored so) or inherited one; a snapshot of processes that never
   did still restores there, each process's hard `RLIMIT_NOFILE` then being that `vmia`'s.
+- A soft `RLIMIT_NOFILE` of 0 gives no descriptor, as on Linux (`open`, `dup` and `pipe` fail with
+  `EMFILE`, `F_DUPFD` with `EINVAL`, `dup2` with `EBADF`): it was read as no limit at all. A process
+  at `{0, 0}` (as OpenSSH's sandboxed preauth child sets it) or `{0, 5}` keeps those limits through a
+  snapshot: the restore refused the first as damaged and gave the second `{5, 5}`.
 - `fork` from a `vfork` child that shares its parent's descriptors fails with `ENOMEM` when there is
   no memory for its own copy of them, as on Linux: the new process went on with no descriptors.
 - `readlink` of `/proc/PID/fd/N` names most files vmia makes as Linux does (`/etc/hosts`,

@@ -2492,6 +2492,20 @@ else
     expect "$test_name-lower" 0 sh -c 'ulimit -n 200 && exec "$@"' sh $restore --root / "$out/$test_name.snap"
     expect_line "$test_name-lower" stdout PASSED
 fi
+# A soft RLIMIT_NOFILE of 0 and a hard one of 0 too (OpenSSH's preauth child sets {0, 0}): no
+# descriptor is given, before the snapshot or after. The restore refused the LIMITS section of
+# {0, 0} as damaged, and gave a process at {0, 5} {5, 5}, since a soft limit of 0 was no limit.
+echo 0 >"$out/snapshot-limits-zero-native.go"
+expect snapshot-limits-zero-native 0 "$out/snapshot" limits-zero "$out/snapshot-limits-zero-native.go"
+expect_line snapshot-limits-zero-native stdout PASSED
+test_name=shadow-snapshot-limits-zero
+rm -f "$out/$test_name.go"
+snapshot_run "$test_name" ready --cpu x86-64-v2 --root / "$out/snapshot" limits-zero "$out/$test_name.go"
+echo 0 >"$out/$test_name.go"
+expect "$test_name" 0 $restore --root / "$out/$test_name.snap"
+for line in 'limits {0, 0} ok' 'limits {0, 5} ok' PASSED; do
+    expect_line "$test_name" stdout "$line"
+done
 test_name=shadow-snapshot-pipe-capacity
 rm -f "$out/$test_name.go"
 snapshot_run "$test_name" 'ready: capacity 4096' --cpu x86-64-v2 --root / "$out/snapshot" \

@@ -18712,7 +18712,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
             GuestFdTable *files = kernel_process_fds(task->process);
             const GuestFileDescription *source = guest_fd_file(files, (int)args[0]);
             if (source && !(guest_file_guard_flags(source) & GUEST_FD_GUARD_DUP) &&
-                (!files->soft_limit || args[1] < (uint64_t)files->soft_limit))
+                args[1] < (uint64_t)guest_fd_soft_limit(files))
                 darwin_kevent_detach(task, (int)args[1], NULL);
             call.args[2] = 0;
             call.number = 24;                // dup3

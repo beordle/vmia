@@ -45,8 +45,10 @@
 // Version 8 appends registered Darwin app container paths and canonical owners.
 // No executable trust is restored with the directory restrictions.
 // Version 10 appends each record's resource limits (a mask of those it set or inherited, then each
-// one's soft and hard) and the table's RLIMIT_NOFILE (KernelPidTable.nofile). An older table has
-// none: a process restored from it has the restoring worker's (refactor/11-snapshot.md).
+// one's soft and hard) and the table's RLIMIT_NOFILE: u8 whether the instance was given one
+// (KernelPidTable.nofile_given), then u64 soft and hard (KernelPidTable.nofile; both 0 where not
+// given, and {0, 0} where given is that limit). An older table has none: a process restored from it
+// has the restoring worker's (refactor/11-snapshot.md).
 enum { SNAPSHOT_PROCESS_TABLE_VERSION = 10 };
 
 // Tables that have never held a user namespace can still be read by a version 1 worker.

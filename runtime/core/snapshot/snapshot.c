@@ -2216,7 +2216,8 @@ typedef struct {
     bool pinned_root;
     bool rebound[KERNEL_MOUNT_MAX];
     char root_path[KERNEL_PATH_MAX]; // deferred chroot path, applied after all files are reopened
-    uint64_t nofile_hard; // the LIMITS section's hard RLIMIT_NOFILE, 0 without one (finish_nofile)
+    uint64_t nofile_hard; // the LIMITS section's hard RLIMIT_NOFILE (0 is a limit), where has_limits
+    bool has_limits;      // there was a LIMITS section (finish_nofile)
     LazyTocEntry *lazy_toc;
     size_t lazy_toc_count;
     KernelTask **tasks;
@@ -2927,7 +2928,10 @@ static void clamp_limit(uint64_t limit[2], uint64_t hard) {
 }
 
 static void clamp_nofile(KernelPidTable *saved, const uint64_t here[2]) {
-    if (!saved->nofile[1]) memcpy(saved->nofile, here, sizeof(saved->nofile));
+    if (!saved->nofile_given) {
+        memcpy(saved->nofile, here, sizeof(saved->nofile));
+        saved->nofile_given = 1;
+    }
     clamp_limit(saved->nofile, here[1]);
     for (size_t i = 0; i < KERNEL_PID_SLOTS; ++i)
         if (saved->records[i].state != KERNEL_PID_FREE && (saved->records[i].rlimits_set & (1u << 7)))
@@ -2971,8 +2975,10 @@ static int restore_process_table(KernelSnapshotRestore *restore, RestoreState *s
 // The process's hard RLIMIT_NOFILE (SNAPSHOT_LIMITS), which finish_nofile gives it.
 static int restore_limits(KernelSnapshotRestore *restore, RestoreState *state, uint32_t version, SnapshotReader *in) {
     (void)version;
+    // 0 is a hard limit like any other (OpenSSH's preauth child sets {0, 0}).
     state->nofile_hard = snapshot_get_u64(in);
-    if (in->error || !state->nofile_hard) return FAIL(restore, -LINUX_EINVAL, "the snapshot's resource limits are damaged");
+    if (in->error) return FAIL(restore, -LINUX_EINVAL, "the snapshot's resource limits are damaged");
+    state->has_limits = true;
     return 0;
 }
 
@@ -3406,7 +3412,7 @@ static void finish_nofile(KernelSnapshotRestore *restore, const RestoreState *st
     GuestFdTable *fds = restore->files ? restore->files->table : NULL;
     uint64_t limit[2];
     if (!table || !fds || kernel_ptable_process_nofile(table, process->pid, limit)) return;
-    uint64_t hard = state->nofile_hard && state->nofile_hard < limit[1] ? state->nofile_hard : limit[1];
+    uint64_t hard = state->has_limits && state->nofile_hard < limit[1] ? state->nofile_hard : limit[1];
     uint64_t soft = (uint64_t)guest_fd_soft_limit(fds);
     if (soft > hard) soft = hard;
     if (soft != limit[0] || hard != limit[1]) {

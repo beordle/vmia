@@ -491,9 +491,11 @@ typedef struct {
     uint32_t darwin_file_extension_next;
     KernelDarwinFileExtension darwin_file_extensions[KERNEL_DARWIN_FILE_EXTENSIONS];
     // RLIMIT_NOFILE (soft, hard) of a process that has not set its own: the instance's first
-    // process's, which it had from whoever started the instance (kernel_ptable_set_nofile). Zero
-    // where nobody set it: Linux's defaults then (kernel_ptable_nofile).
+    // process's, which it had from whoever started the instance (kernel_ptable_set_nofile), where
+    // `nofile_given`; Linux's defaults where nobody gave one (kernel_ptable_nofile). {0, 0} is a
+    // limit like any other (a caller at {0, 0} gives it), not its absence.
     uint64_t nofile[2];
+    uint32_t nofile_given;
 } KernelPidTable;
 
 enum {

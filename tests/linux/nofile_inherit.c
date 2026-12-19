@@ -7,7 +7,11 @@
    their children so; Wine's server and a service's manager raise a soft limit so. prlimit takes
    any thread's id for its process (Linux's find_task_by_vpid): another process's second thread
    and the caller's own second thread name their processes, and a child that ended but was not yet
-   waited for (a zombie) still has limits to read and set; one waited for has none (ESRCH).
+   waited for (a zombie) still has limits to read and set; one waited for has none (ESRCH). A soft
+   limit of 0 (OpenSSH's sandboxed preauth child sets {0, 0}) gives no descriptor at all: open, dup
+   and pipe fail with EMFILE, F_DUPFD with EINVAL and dup2 with EBADF, as Linux's alloc_fd, f_dupfd
+   and ksys_dup3 find nothing below it; the descriptors the process has stay, and with {0, 5} the
+   soft limit may rise to 5 again.
 
    Usage: nofile_inherit. Self-checking; the native kernel is its oracle. */
 #define _GNU_SOURCE
@@ -202,6 +206,59 @@ static int zombie(void) {
     return failed;
 }
 
+// A child at `limit` (soft 0): nothing is given, what it has stays; then, where the hard limit is
+// above 0, the soft one rises to it and descriptors up to it less one are given again.
+static int zero_child(struct rlimit limit) {
+    struct rlimit seen;
+    const char *what = limit.rlim_max ? "{0, 5}" : "{0, 0}";
+    if (setrlimit(RLIMIT_NOFILE, &limit) || getrlimit(RLIMIT_NOFILE, &seen) || seen.rlim_cur != limit.rlim_cur ||
+        seen.rlim_max != limit.rlim_max)
+        return printf("%s: setrlimit %s, then %lu/%lu\n", what, strerror(errno), (unsigned long)seen.rlim_cur,
+                      (unsigned long)seen.rlim_max), 1;
+    int failed = 0, ends[2], fd;
+    errno = 0;
+    if ((fd = open("/dev/null", O_RDONLY)) >= 0 || errno != EMFILE)
+        printf("%s: open gives %d (%s), not EMFILE\n", what, fd, strerror(errno)), failed = 1;
+    errno = 0;
+    if ((fd = dup(1)) >= 0 || errno != EMFILE) printf("%s: dup gives %d (%s), not EMFILE\n", what, fd, strerror(errno)), failed = 1;
+    errno = 0;
+    if (!pipe(ends) || errno != EMFILE) printf("%s: pipe gives %s, not EMFILE\n", what, strerror(errno)), failed = 1;
+    errno = 0;
+    if ((fd = fcntl(1, F_DUPFD, 0)) >= 0 || errno != EINVAL)
+        printf("%s: F_DUPFD gives %d (%s), not EINVAL\n", what, fd, strerror(errno)), failed = 1;
+    errno = 0;
+    if ((fd = dup2(1, 3)) >= 0 || errno != EBADF)
+        printf("%s: dup2 gives %d (%s), not EBADF\n", what, fd, strerror(errno)), failed = 1;
+    if (!limit.rlim_max) return failed;
+    limit.rlim_cur = limit.rlim_max;
+    if (setrlimit(RLIMIT_NOFILE, &limit)) return printf("%s: raising the soft limit: %s\n", what, strerror(errno)), 1;
+    int last = -1, error = 0;
+    for (;;) {
+        if ((fd = open("/dev/null", O_RDONLY)) < 0) {
+            error = errno;
+            break;
+        }
+        last = fd;
+        if (fd > 16) break;
+    }
+    if (last != (int)limit.rlim_cur - 1 || error != EMFILE)
+        printf("%s, then {5, 5}: the last descriptor %d, then %s\n", what, last, error ? strerror(error) : "none"), failed = 1;
+    return failed;
+}
+
+static int zero(void) {
+    const struct rlimit limits[] = {{0, 0}, {0, 5}};
+    int failed = 0;
+    for (size_t i = 0; i < 2; ++i) {
+        pid_t pid = fork();
+        if (!pid) _exit(zero_child(limits[i]));
+        int status;
+        if (pid < 0 || waitpid(pid, &status, 0) != pid) return perror("zero"), 1;
+        if (!WIFEXITED(status) || WEXITSTATUS(status)) failed = 1;
+    }
+    return failed;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0); // nothing buffered for a fork child to write again
     if (argc == 4 && !strcmp(argv[1], "child")) return child(argv[2], strtoul(argv[3], NULL, 10));
@@ -223,6 +280,7 @@ int main(int argc, char **argv) {
         failed |= by_thread(limits[l], 1);
     }
     failed |= zombie();
+    failed |= zero();
     if (failed) return 1;
     puts("nofile_inherit ok");
     return 0;

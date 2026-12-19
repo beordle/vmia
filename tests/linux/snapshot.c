@@ -82,6 +82,13 @@
 //   snapshot limits-none GO_FILE  sets no limit: prints "ready", and once GO_FILE (as for limits)
 //                           is there its RLIMIT_NOFILE must be what it started with, the hard one at
 //                           most GO_FILE's: prints "limits none ok" and "PASSED"
+//   snapshot limits-zero GO_FILE  forks two children that set RLIMIT_NOFILE to {0, 0} (as OpenSSH's
+//                           preauth child does) and {0, 5}, and prints "ready" once both have.
+//                           Once GO_FILE is there (what it holds is not read), the parent sends
+//                           each child SIGUSR1; then each child's limits must be what it set, no
+//                           descriptor is given (EMFILE), and the second's soft limit rises to 5
+//                           and gives descriptor 4: prints "limits {0, 0} ok", "limits {0, 5} ok"
+//                           and "PASSED"
 //
 // Output goes straight to descriptor 1 (dprintf), so that no stdio buffer is in a snapshot.
 
@@ -870,6 +877,77 @@ static int limits_none(const char *go) {
     return ok ? 0 : 1;
 }
 
+// A child at `want` (soft 0) whose descriptors are 0, 1 and 2: once its parent has sent SIGUSR1,
+// which stays blocked and pending (it looks with sigpending: no descriptor is needed), its limits
+// are still `want`, no descriptor is given, and where the hard limit is above 0 the soft one rises to
+// it and gives descriptors up to it less one again.
+static int limits_zero_child(struct rlimit want) {
+    char who[32];
+    snprintf(who, sizeof(who), "{%lu, %lu}", (unsigned long)want.rlim_cur, (unsigned long)want.rlim_max);
+    for (sigset_t pending; sigpending(&pending) || !sigismember(&pending, SIGUSR1);) pause_ms(10);
+    struct rlimit seen;
+    if (getrlimit(RLIMIT_NOFILE, &seen) || seen.rlim_cur != want.rlim_cur || seen.rlim_max != want.rlim_max) {
+        dprintf(1, "limits %s: RLIMIT_NOFILE %lu/%lu\n", who, (unsigned long)seen.rlim_cur, (unsigned long)seen.rlim_max);
+        return 1;
+    }
+    int fd = open("/dev/null", O_RDONLY);
+    if (fd >= 0 || errno != EMFILE) {
+        dprintf(1, "limits %s: open gives %d (%s), not EMFILE\n", who, fd, fd < 0 ? strerror(errno) : "");
+        return 1;
+    }
+    if (want.rlim_max) {
+        want.rlim_cur = want.rlim_max;
+        if (setrlimit(RLIMIT_NOFILE, &want)) {
+            dprintf(1, "limits %s: raising the soft limit: %s\n", who, strerror(errno));
+            return 1;
+        }
+        int last = -1, error = 0;
+        while ((fd = open("/dev/null", O_RDONLY)) >= 0 && fd < 64) last = fd;
+        error = fd < 0 ? errno : 0;
+        if (last != (int)want.rlim_cur - 1 || error != EMFILE) {
+            dprintf(1, "limits %s: the last descriptor %d, then %s\n", who, last, error ? strerror(error) : "none");
+            return 1;
+        }
+    }
+    dprintf(1, "limits %s ok\n", who);
+    return 0;
+}
+
+// RLIMIT_NOFILE with a soft limit of 0, and a hard one of 0 too: Linux allows both.
+static int limits_zero(const char *go) {
+    const struct rlimit limits[] = {{0, 0}, {0, 5}};
+    pid_t children[2];
+    sigset_t signals;
+    sigemptyset(&signals);
+    sigaddset(&signals, SIGUSR1);
+    if (sigprocmask(SIG_BLOCK, &signals, NULL)) return 1;
+    for (int i = 0; i < 2; ++i) {
+        children[i] = fork();
+        if (children[i] == 0) {
+            for (int fd = 3; fd < 100; ++fd) close(fd);
+            _exit(setrlimit(RLIMIT_NOFILE, &limits[i]) ? 1 : limits_zero_child(limits[i]));
+        }
+        // Ready once the child's limit is set, which prlimit reads.
+        struct rlimit seen = {1, 1};
+        while (children[i] > 0 && !prlimit(children[i], RLIMIT_NOFILE, NULL, &seen) &&
+               (seen.rlim_cur != limits[i].rlim_cur || seen.rlim_max != limits[i].rlim_max))
+            pause_ms(10);
+        if (children[i] < 0 || seen.rlim_cur != limits[i].rlim_cur || seen.rlim_max != limits[i].rlim_max) {
+            dprintf(1, "limits-zero: cannot set up (%s)\n", strerror(errno));
+            return 1;
+        }
+    }
+    dprintf(1, "ready\n");
+    while (access(go, F_OK)) pause_ms(10);
+    int ok = 1;
+    for (int i = 0; i < 2; ++i) {
+        int status;
+        if (kill(children[i], SIGUSR1) || waitpid(children[i], &status, 0) != children[i] || !WIFEXITED(status) || WEXITSTATUS(status)) ok = 0;
+    }
+    if (ok) dprintf(1, "PASSED\n");
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
     last_ns = monotonic_ns();
     if (argc == 2 && !strcmp(argv[1], "lazy-readers")) return lazy_readers();
@@ -892,6 +970,7 @@ int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "limits")) return limits(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "limits-prlimit")) return limits_prlimit(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "limits-none")) return limits_none(argv[2]);
+    if (argc == 3 && !strcmp(argv[1], "limits-zero")) return limits_zero(argv[2]);
     dprintf(2, "usage: snapshot counter N | snapshot lazy-readers | snapshot state GO_FILE | snapshot signal GO_FILE | snapshot names N |"
                " snapshot mapped FILE | snapshot shm GO_FILE | snapshot pipe-capacity GO_FILE SIZE |"
                " snapshot pipe-slots GO_FILE\n");

@@ -94,10 +94,10 @@ static void table_unlock(GuestFdTable *table) { __atomic_store_n(&table->lock, 0
 
 // The soft limit is stored by whichever thread of the process sets it (setrlimit, or the first to
 // call after another process's prlimit: kernel_observe_refresh) while the others allocate, as
-// Linux's rlimit(): a word, read without a lock.
+// Linux's rlimit(): a word, read without a lock. 0 is a limit like any other, under which no
+// descriptor is given (Linux's alloc_fd); guest_fd_set_limit keeps it within [0, GUEST_FD_LIMIT].
 static inline int effective_limit(const GuestFdTable *table) {
-    int limit = __atomic_load_n(&table->soft_limit, __ATOMIC_RELAXED);
-    return limit > 0 && limit < GUEST_FD_LIMIT ? limit : GUEST_FD_LIMIT;
+    return __atomic_load_n(&table->soft_limit, __ATOMIC_RELAXED);
 }
 
 // Under `lock`: publishes a new chunk `c`.
@@ -791,7 +791,7 @@ int guest_fd_change_guard(GuestFdTable *table, int fd,
 
 int guest_fd_dup(GuestFdTable *table, int fd, int first, unsigned flags) {
     if (!guest_fd_file(table, fd)) return -LINUX_EBADF;
-    if (first < 0 || first >= effective_limit(table)) return -LINUX_EINVAL;
+    if (first < 0) return -LINUX_EINVAL;
     GuestFileDescription *file = guest_fd_acquire(table, fd);
     if (guest_file_guard_flags(file) & GUEST_FD_GUARD_DUP) {
         guest_file_release(file);
