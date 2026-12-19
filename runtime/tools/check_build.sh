@@ -930,7 +930,9 @@ check_V() {
         check_step "$out/V.log" run env ZIG="$zig" sh "$runtime/../tests/wasm/run.sh" "$out/V" &&
         check_step "$out/V.log" ir_diff env ZIG="$zig" sh "$runtime/../tests/wasm/ir_diff.sh" "$out/V-ir" &&
         check_step "$out/V.log" sdk check_wasm_sdk; then
-        grep -E '^(wasm|ir_diff): no ' "$out/V.log" | sed 's/^/    /' || :
+        # What did not run says so in the verdict: each check a step skipped, and why (not one
+        # that passed, as 'wasm: no program ok').
+        grep -E '^(wasm|ir_diff): (no |.*skipped)' "$out/V.log" | grep -v ' ok$' | sed 's/^/    /' || :
         pass V
     else
         # A failed case's lines may be far above the end: those of the guests' checks that did not
