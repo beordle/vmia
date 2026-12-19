@@ -76,11 +76,28 @@ export class AppInstaller {
   async loadWarmSnapshot(appKey) {
     if (!this.#dir || !appKey) return null;
     try {
-      const fh = await this.#dir.getFileHandle(this.#snapName(appKey));
+      const meta = await this.getWarmMeta(appKey);
+      const snapName = (meta && typeof meta.snapFile === 'string' && meta.snapFile) || this.#snapName(appKey);
+      const fh = await this.#dir.getFileHandle(snapName);
+      let handle = null;
+      if (typeof fh.createSyncAccessHandle === 'function') {
+        try {
+          handle = await fh.createSyncAccessHandle({mode: 'read-only'});
+        } catch {
+          handle = null;
+        }
+      }
+      if (handle) {
+        const size = handle.getSize();
+        if (size < 64) {
+          try { handle.close(); } catch {}
+          return null;
+        }
+        return {file: null, handle, size, meta};
+      }
       const file = await fh.getFile();
       if (!file || file.size < 64) return null;
-      const meta = await this.getWarmMeta(appKey);
-      return {file, size: file.size, meta};
+      return {file, handle: null, size: file.size, meta};
     } catch {
       return null;
     }
@@ -88,7 +105,11 @@ export class AppInstaller {
 
   async saveWarmSnapshot(appKey, blobOrBytes, meta = {}) {
     if (!this.#dir || !appKey) return false;
-    const snapName = this.#snapName(appKey);
+    const prevMeta = await this.getWarmMeta(appKey);
+    const prevSnapName = (prevMeta && typeof prevMeta.snapFile === 'string' && prevMeta.snapFile) || this.#snapName(appKey);
+    // Write to a fresh versioned filename so other open tabs running --lazy from the previous
+    // snapshot never have their File/SyncAccessHandle invalidated in place.
+    const snapName = `warm-${appKey}-${Date.now().toString(36)}.snap`;
     const metaName = this.#metaName(appKey);
     const data = blobOrBytes instanceof Blob ? blobOrBytes : new Blob([blobOrBytes]);
     try {
@@ -113,6 +134,7 @@ export class AppInstaller {
       const mfh = await this.#dir.getFileHandle(metaName, {create: true});
       const metaBytes = new TextEncoder().encode(JSON.stringify({
         ...meta,
+        snapFile: snapName,
         size: data.size,
         installedAt: Date.now(),
       }));
@@ -130,14 +152,24 @@ export class AppInstaller {
           mah.close();
         }
       }
+      // Best-effort cleanup of the previous snapshot; if another tab holds a read-only
+      // SyncAccessHandle to it, OPFS rejects removal without disturbing that tab.
+      if (prevSnapName && prevSnapName !== snapName) {
+        await this.#dir.removeEntry(prevSnapName).catch(() => {});
+      }
       return true;
     } catch {
+      await this.#dir.removeEntry(snapName).catch(() => {});
       return false;
     }
   }
 
   async clearWarmSnapshot(appKey) {
     if (!this.#dir || !appKey) return;
+    const meta = await this.getWarmMeta(appKey);
+    if (meta && typeof meta.snapFile === 'string' && meta.snapFile) {
+      await this.#dir.removeEntry(meta.snapFile).catch(() => {});
+    }
     await this.#dir.removeEntry(this.#snapName(appKey)).catch(() => {});
     await this.#dir.removeEntry(this.#metaName(appKey)).catch(() => {});
   }

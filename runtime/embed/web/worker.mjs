@@ -317,14 +317,44 @@ let stopped = false; // saved with `stop`: the page ends this worker
 // (a pack by its SHA-256, refactor/11-snapshot.md "跨主机迁移"); a snapshot whose root was another
 // kind (a host directory) is tried again with `--remap /`, its files then found by path in the
 // page's pack, and the page says so. A restore that fails says core's reason.
+function syncHandleSource(handle, size) {
+  if (!handle) return null;
+  // SharedArrayBuffer views cannot be passed directly to SyncAccessHandle.read();
+  // use a reusable non-shared scratch buffer when `into.buffer` is shared.
+  let scratch = null;
+  return (offset, length, into) => {
+    const at = Number(offset);
+    if (at < 0 || at + length > size) return -5; // -EIO
+    try {
+      let target = into;
+      const isShared = typeof SharedArrayBuffer === 'function' && into.buffer instanceof SharedArrayBuffer;
+      if (isShared) {
+        if (!scratch || scratch.byteLength < length) scratch = new Uint8Array(Math.max(65536, length));
+        target = scratch.subarray(0, length);
+      }
+      const n = handle.read(target, {at});
+      if (n !== length) return -5; // -EIO
+      if (isShared) into.set(target);
+      return 0;
+    } catch {
+      return -5; // -EIO
+    }
+  };
+}
+
 function fileSource(file) {
+  if (!file) return null;
   if (typeof FileReaderSync === 'function') {
     const reader = new FileReaderSync();
     return (offset, length, into) => {
       const at = Number(offset);
       if (at < 0 || at + length > file.size) return -5; // -EIO
-      into.set(new Uint8Array(reader.readAsArrayBuffer(file.slice(at, at + length))));
-      return 0;
+      try {
+        into.set(new Uint8Array(reader.readAsArrayBuffer(file.slice(at, at + length))));
+        return 0;
+      } catch {
+        return -5; // -EIO
+      }
     };
   }
   return null;
@@ -641,9 +671,9 @@ onmessage = async ({data}) => {
     });
     if (isDesktop) {
       if (warm) {
-        const readWarm = fileSource(warm.file);
+        const readWarm = syncHandleSource(warm.handle, warm.size) || fileSource(warm.file);
         if (readWarm) vmia.snapshotSource(warm.size, readWarm);
-        else {
+        else if (warm.file) {
           vmia.snapshotSourceAsync(warm.size, async (off, len) =>
             new Uint8Array(await warm.file.slice(off, off + len).arrayBuffer()), {blockSize: 65536});
         }
