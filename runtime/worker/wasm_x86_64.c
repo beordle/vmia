@@ -2394,18 +2394,33 @@ WASM_EXPORT("vmia_jit_replay") int vmia_jit_replay(const JitReceipt *m, uint32_t
     WasmProcess *p = worker.first;
     if (!jit_eligible(p) || !jit_receipt_valid(m, size, functions)) return 0;
     WasmAotJumps *jumps = &p->live_jumps;
+    uint64_t *pcs = malloc(functions * sizeof *pcs);
+    if (!pcs) return 0;
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < m->count; ++i) {
+        if (!m->ranges[i].entry) continue;
+        if (n < functions) pcs[n] = m->ranges[i].pc;
+        ++n;
+    }
+    // The code compared, the module bound and its entries and dependencies put in as one step with
+    // respect to an mmap, munmap or mprotect of another thread (refactor/39-aot.md, section 10.14).
     WasmJitDeps deps;
-    if (wasm_aot_jumps_deps(jumps, &deps)) return 0;
-    unsigned char digest[SHA256_DIGEST_BYTES];
-    if (!jit_digest(p, m, functions, &deps, digest) || memcmp(m->digest, digest, sizeof digest)) return 0;
-    wasm_aot_live_reserve(&worker.live_gcache, bytes);
-    uint32_t base = wasm_aot_jit_import(NULL, 0, functions);
-    if (!base) return 0;
-    wasm_aot_live_add(&worker.live_gcache, base, functions, bytes);
-    for (uint32_t i = 0; i < m->count; ++i)
-        if (m->ranges[i].entry) wasm_aot_jumps_put(jumps, m->ranges[i].pc, base++);
-    if (!jumps->entries) return 0;
-    wasm_aot_jumps_set_deps(jumps, &deps);
+    WasmAotReading reading;
+    int done = 0;
+    if (n == functions && !wasm_aot_reading_begin(&reading, jumps, &p->process, &deps)) {
+        unsigned char digest[SHA256_DIGEST_BYTES];
+        if (jit_digest(p, m, functions, &deps, digest) && !memcmp(m->digest, digest, sizeof digest)) {
+            wasm_aot_live_reserve(&worker.live_gcache, bytes);
+            uint32_t base = wasm_aot_jit_import(NULL, 0, functions);
+            if (base) {
+                wasm_aot_live_add(&worker.live_gcache, base, functions, bytes);
+                done = wasm_aot_jumps_install(jumps, pcs, functions, base, &deps);
+            }
+        }
+        wasm_aot_reading_end(&reading);
+    }
+    free(pcs);
+    if (!done) return 0;
     p->live_aot.compiled_blocks += functions;
     ++aot.loaded;
     return 1;
@@ -2892,8 +2907,11 @@ static int lift_live(void *ctx, IrBlock *b, uint64_t pc) {
     return rc;
 }
 
+static KernelProcess *live_process(void *ctx) { return &((WasmProcess *)ctx)->process; }
+
 static const WasmAotLiftOps x86_live_lift_ops = {
     .guest = &x86_ir_guest,
+    .process = live_process,
     .lift = lift_live,
     .writable = writable,
     .fetch = fetch,
@@ -2903,6 +2921,7 @@ static const WasmAotLiftOps x86_live_lift_ops = {
 static WasmAotLiftOps a64_live_lift_ops(void) {
     return (WasmAotLiftOps){
         .guest = wasm_dual_a64_ir_guest(),
+        .process = live_process,
         .lift = lift_a64,
         .writable = writable,
         .align_mask = 3u,
@@ -2950,7 +2969,7 @@ WASM_IMPORT("native_wasm_run") int32_t native_wasm_run_import(uint32_t proc, uin
 WASM_IMPORT("native_wasm_resume") void native_wasm_resume_import(uint32_t proc, uint32_t tid, int64_t ret_value);
 WASM_IMPORT("native_wasm_drop") void native_wasm_drop_import(uint32_t proc);
 
-static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
+static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
     (void)context;
     WasmThread *t = (WasmThread *)thread;
     WasmProcess *self = t->process;
@@ -3206,6 +3225,16 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
     if (end != KERNEL_SLICE_GONE) t->host.cpu_ns += (uint64_t)(kernel_clock_monotonic_ns() - began);
     kernel_current = NULL;
     return end < 0 ? KERNEL_SLICE_YIELD : (KernelSliceEnd)end;
+}
+
+// Worker 0 reads the jump tables without their lock while it runs a slice: an entries array let go
+// of meanwhile waits for the slice's end (wasm_aot_live_enter, refactor/39-aot.md section 10.14).
+static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
+    if (tls_worker_id != 0) return run_slice_on(context, thread);
+    wasm_aot_live_enter(&worker.live_gcache);
+    KernelSliceEnd end = run_slice_on(context, thread);
+    wasm_aot_live_leave(&worker.live_gcache);
+    return end;
 }
 
 // ---- What the host asks of the worker (host/wasm/host_system.h) --------------------------------

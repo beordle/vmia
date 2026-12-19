@@ -251,8 +251,11 @@ static size_t fetch_code(void *ctx, uint64_t pc, unsigned char *out, size_t max)
 static int writable_code(void *ctx, uint64_t pc, size_t len);
 static int lift_a64(void *ctx, IrBlock *b, uint64_t pc);
 
+static KernelProcess *live_process(void *ctx);
+
 static const WasmAotLiftOps a64_lift_ops = {
     .guest = &aarch64_ir_guest,
+    .process = live_process,
     .lift = lift_a64,
     .writable = writable_code,
     .fetch = fetch_code,
@@ -369,6 +372,8 @@ static size_t fetch_code(void *ctx, uint64_t pc, unsigned char *out, size_t max)
 static int writable_code(void *ctx, uint64_t pc, size_t len) {
     return nommu_aarch64_code_writable(&((WasmA64Process *)ctx)->space.memory, pc, len);
 }
+
+static KernelProcess *live_process(void *ctx) { return &((WasmA64Process *)ctx)->process; }
 
 static void invalidate(void *backend, uint64_t start, size_t size) {
     WasmA64Process *self = backend;
@@ -502,7 +507,7 @@ static int safe_point(WasmA64Thread *t, const int fault[2], uint64_t address) {
     return -1;
 }
 
-static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
+static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
     (void)context;
     WasmA64Thread *t = (WasmA64Thread *)thread;
     WasmA64Process *self = t->process;
@@ -610,6 +615,16 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
     if (end != KERNEL_SLICE_GONE) t->host.cpu_ns += (uint64_t)(kernel_clock_monotonic_ns() - began);
     kernel_current = NULL;
     return end < 0 ? KERNEL_SLICE_YIELD : (KernelSliceEnd)end;
+}
+
+// Worker 0 reads the jump tables without their lock while it runs a slice: an entries array let go
+// of meanwhile waits for the slice's end (wasm_aot_live_enter, refactor/39-aot.md section 10.14).
+static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
+    if (tls_worker_id != 0) return run_slice_on(context, thread);
+    wasm_aot_live_enter(&worker.gcache);
+    KernelSliceEnd end = run_slice_on(context, thread);
+    wasm_aot_live_leave(&worker.gcache);
+    return end;
 }
 
 // ---- Host / Scheduler / Inprocess wiring ----------------------------------------------------------

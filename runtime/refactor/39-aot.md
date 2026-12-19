@@ -724,26 +724,56 @@ worker）的模块带这个标志：
 
 回收只在调度循环里、编译之前发生：在线代码只在 0 号 worker 上跑、也只在那里编（MT 构建），
 此时栈上没有在线代码的帧；即便有，wasm 实例在被执行时也不会被回收，而它的表项已不会再被查到。
-MT 构建里登记与跳转表的挂、摘、清、失效、克隆、预载、记录、回收，以及往表里加项（`jumps_put`：
-新编的模块、超块、10.9 的重放、从 `gc->mods` 安装别的进程编好的模块）和重放的依赖（`deps`），
-都在跳转表所属的 `KernelMutex`（`j->owner` 的 `live.lock`）下。
+**多线程模块里谁改、谁读跳转表**（`vmia-mt.wasm`、`vmia-aarch64-mt.wasm`）。登记与跳转表的挂、摘、清、
+失效、克隆、预载、记录、回收，往表里加项（新编的模块、超块、10.9 的重放、从 `gc->mods` 安装别的进程
+编好的模块、`execve` 的预载）和重放的依赖（`deps`），都在跳转表所属的 `KernelMutex`（`j->owner` 的
+`live.lock`）下，在哪个 worker 上都一样。以前加项不加锁：`jumps_put` 在表半满或槽冲突时
+`jumps_grow`，分配新数组、`free` 旧的；同一进程在辅助 worker 上的线程这时可能正在锁下 `fork`
+（`jumps_clone` 读父进程的 `entries`）或 `munmap`、`mprotect`（`jumps_invalidate_range` 扫、写
+`entries`），读写的就是已释放的数组。
 
-以前加项不加锁：0 号 worker 上 `wasm_aot_jumps_put` 在表半满或槽冲突时 `jumps_grow`，分配新数组、
-`free` 旧的；同一进程在辅助 worker 上的另一个线程这时可能正在锁下 `fork`（`jumps_clone` 读父进程的
-`entries`）或 `munmap`、`mprotect`（`jumps_invalidate_range` 扫、写 `entries`），读写的就是已释放的
-数组；0 号 worker 上的 `live_reclaim` 扫所有挂着的表也一样（它与加项同在 0 号 worker，本身不并发）。
-现在所有改 `entries` 的都在锁下。不加锁的只剩读：0 号 worker 上的调度器查表（`wasm_aot_jumps_lookup`）、
-在线代码经 `IrWasmContext.jumps` 查表、超块收集表里的 PC。它们与 `jumps_grow` 的 `free` 在同一个
-worker 上，而 0 号 worker 上的线程是协作调度的，不会在 `free` 的中途读；辅助 worker 不跑在线代码、
-不查这张表（`use_aot`、`live_eligible` 都要求 0 号 worker）。辅助 worker 在锁下对表的原地修改
-（清项）与 0 号 worker 的无锁读是良性的数据竞争：读到的要么是旧项要么是空项，旧项的模块在
-回收前一直有效（回收也在 0 号 worker、栈上没有在线代码时）。没有做成 RCU 式的发布：唯一会
-释放数组的写者和所有读者已在同一个线程上。
+不加锁的只有读，而且只在 0 号 worker 上：调度器查表（`wasm_aot_jumps_lookup`）、在线代码经
+`IrWasmContext.jumps` 查表、超块收集表里的 PC、编译时跳过已有的块。辅助 worker 不跑在线代码、不查表
+（`use_aot`、`live_eligible` 都要求 0 号 worker）。这些读不能都拿锁（在线代码是编出来的 wasm），
+所以数组的寿命另有规矩。上一版说"唯一会 `free` 数组的写者和所有读者同在 0 号 worker 上"，这不对：
+辅助 worker 上的 `execve` 经 `exec_replace` → `wasm_aot_global_preload` → `jumps_put` 也会
+`jumps_grow`、`free`；`fork` 的 `jumps_clone` 和进程结束时的 `wasm_aot_jumps_destroy` 也在任意
+worker 上 `free`。当时并没有出错，靠的是另一个没写下来的前提（`execve` 先结束同进程的其他线程，
+`fork` 的子进程还没有线程），换个次序（比如预载挪到结束线程之前）就会出错。
 
-`wasm_aot_global_lookup_and_install` 不在锁下比对模块的代码，比对通过后才拿锁安装：比对要读 guest
-内存、哈希整段代码，而辅助 worker 是在系统调用里（内核锁下）为 `munmap`、`fork` 拿这把锁的，持着它
-做这么长、还可能等别的东西的事，既拖住它们，也多出一个锁序；`gc->mods` 只在 0 号 worker 上改，比对
-时不会变。`wasm_aot_global_preload`（`execve`）照旧整个在锁下。
+现在是延迟回收：0 号 worker 每跑一个时间片，前后各调一次 `wasm_aot_live_enter`、
+`wasm_aot_live_leave`（`run_slice` 外面包一层），在片里才无锁地读表。表换下或扔掉的 `entries`
+数组（`jumps_grow`、`jumps_clone`、`destroy`）一律经 `jumps_retire`：持锁把数组挂到
+`live.retired` 上，然后看 `live.reading`；0 号 worker 不在片里就当场全部释放，在片里就留给它离片时
+释放。0 号 worker 先置 `reading` 再读表，退休的一方先换上新数组再看 `reading`，两边之间都有
+`seq_cst` 的栅栏，所以两者至少有一个看见对方的写：要么 0 号 worker 读到的是新数组，要么退休的一方
+看见它在片里、把旧数组留下。离片时先清 `reading` 再看 `retired`，与退休的一方"先挂再看
+`reading`"同理，挂上的数组总有一方释放，不会留到下一片之后。链表的指针放在每个数组前面多分配的一项里
+（`entries_new`），读者从不读那一项，所以退休不需要内存，也不会因为没有内存而泄漏。代价：0 号 worker
+每个时间片多一次原子写、两次栅栏，退休时多一次原子读；时间片有几千个块，量不出来。单线程的
+`vmia.wasm` 没有这些，退休就是 `free`。
+
+**读代码、做模块、装进表是一步。** 以前 `wasm_aot_global_lookup_and_install` 在锁外比对模块的代码、
+比对通过后才拿锁安装；`vmia_jit_replay` 先拷依赖、在锁外摘要，再逐项加锁 `put`，最后另起一次锁写
+`deps`；`compile_hot` 和超块在锁外提升，编完再装。这几个窗口里，同一进程在辅助 worker 上的线程可以
+`munmap` 再 `mmap` 别的代码（或只是 `munmap` 一个依赖的只读区）：它的 `jumps_invalidate_range`
+看到的还是旧的表和旧的 `deps`，没有可清的，随后 0 号 worker 装进按旧代码编的模块。`execve`、
+`mmap`、`munmap`、`mprotect`、`mremap`、`madvise`、`brk`、`shmat`、`shmdt` 在系统调用的分派里拿着
+地址空间锁（`KernelLocks.mm`）的写端，`exec_invalidate`（清表）和映射的改变都在里面，而且是先清表、
+后改映射。所以现在编译的一方在读代码之前拿这把锁的读端（`wasm_aot_reading_begin`，
+`WasmAotLiftOps.process` 给出进程），一直拿到模块装进表（`wasm_aot_jumps_install`：一个模块的所有项
+和重放的 `deps` 在一次 `live.lock` 里写）、`gc->mods` 记下之后才放（`wasm_aot_reading_end`）：读、
+编、装的整段里不会夹着别的线程的映射改动；改动要么在读之前整个完成（读到的是新代码），要么在装好
+之后才开始（它的清表看得见新装的项和 `deps`）。比对、摘要、提升、`gc->mods` 的哈希和 10.9 的收据
+（`vmia_jit_record` 在编译时读 guest 内存）都在这一段里，`writable`、`jit_digest` 读的映射表也不会在
+读的中途被改。读端只试不等（`kernel_rwlock_try_read_lock`）：拿不到说明别的线程正在改映射，这次就不编
+（块照旧解释，再热了再编；重放返回 0）；0 号 worker 从不因此等辅助 worker。写的一方最多等 0 号
+worker 编完一批（同步的 `WebAssembly.Module`，毫秒级），在线 JIT 不广播给辅助 worker，所以拿着读端
+时不会等别的 worker。锁序是地址空间锁在前、`live.lock` 在后，与 `munmap` 里 `exec_invalidate` 的
+次序一样。`execve` 的预载照旧整个在 `live.lock` 下，地址空间由 `execve` 自己写锁着。
+
+`gc->mods` 只在 0 号 worker 上改，比对时不会变，所以比对本身仍不拿 `live.lock`（哈希整段代码，而
+辅助 worker 在系统调用里为 `munmap`、`fork` 拿这把锁）。
 
 **预算。** `--debug jit-budget=MIB`（不给或给 0 时是 64；只收 0 到 4096 的十进制整数，别的——负号、
 空格、`0x`、后缀、小数、越界——实例不启动、以 2 结束并说明是哪个值，`wasm_aot_live_start`、
@@ -779,4 +809,5 @@ worker 上，而 0 号 worker 上的线程是协作调度的，不会在 `free` 
 - 逐出按做出的先后（FIFO），没有用热度；被逐出又热起来的块要重编。
 - 预算按 wasm 字节计，不是 V8 的实际内存；RSS 只在 Node 22/Linux 上量过，Node 24 和 Chromium
   的堆没有量。
+- 延迟回收和"读、编、装是一步"都没有用 guest 复现过修之前的错误：输掉竞争要辅助 worker 的 `execve`、`fork` 或 `munmap` 正好落在 0 号 worker 读表或编译的中途，而 wasm 的内存释放后仍可读，读到旧数组或装上旧模块多半没有症状；没有确定性的测法。读端拿不到而放弃编译的次数没有统计。
 - `vmia-mt.wasm`：在 Node 里手工跑过 `nproc`、fork+exec、`tests/wasm/native_wasm_mt.mjs` 和 `jit-budget=4` 的 `jit_churn`（输出与原生相同，逐出 5881 个），不在检查 V 里；在线代码只在 0 号 worker 上跑，锁的争用没有测。AArch64 guest 的 wasm worker（`vmia-aarch64.wasm`）过了 `tests/wasm/run_aarch64.sh`（在线 JIT 做 1 个分离模块），回收和逐出在那里没有跑到过。

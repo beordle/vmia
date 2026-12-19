@@ -165,8 +165,12 @@ typedef struct WasmAotLiveState {
     uint64_t compiled_blocks;
 } WasmAotLiveState;
 
+struct KernelProcess;
 typedef struct WasmAotLiftOps {
     const IrGuest *guest;
+    // The guest process whose code ctx reads, whose address space's lock (KernelLocks.mm) keeps
+    // the code as it is while it is read (wasm_aot_reading_begin).
+    struct KernelProcess *(*process)(void *ctx);
     int (*lift)(void *ctx, IrBlock *b, uint64_t pc);
     int (*writable)(void *ctx, uint64_t pc, size_t len);
     size_t (*fetch)(void *ctx, uint64_t pc, unsigned char *out, size_t max);
@@ -206,6 +210,11 @@ typedef struct WasmAotLiveCode {
     void (*released)(uint32_t base, uint32_t functions); // the worker's records of those slots
 #ifdef __wasm_atomics__
     KernelMutex lock; // jump tables of other threads' processes (fork, execve, munmap)
+    // Worker 0 runs a slice (wasm_aot_live_enter), in which it reads the attached jump tables'
+    // entries without the lock; and the entries arrays the tables let go of meanwhile, freed once
+    // it is out of it (refactor/39-aot.md, section 10.14).
+    _Atomic int reading;
+    IrWasmJump *_Atomic retired;
 #endif
 } WasmAotLiveCode;
 
@@ -316,19 +325,36 @@ void wasm_aot_jumps_attach(WasmAotJumps *j, WasmAotGlobalCache *gc);
 void wasm_aot_live_reserve(WasmAotGlobalCache *gc, uint64_t bytes);
 void wasm_aot_live_add(WasmAotGlobalCache *gc, uint32_t base, uint32_t functions, uint64_t bytes);
 
+// Worker 0 around each slice it runs: between the two it may read any attached jump table's
+// entries without the lock (wasm_aot_jumps_lookup, the live code through IrWasmContext.jumps). An
+// entries array a table lets go of while worker 0 is in a slice is freed when it leaves it; one let
+// go of outside a slice at once (refactor/39-aot.md, section 10.14).
+void wasm_aot_live_enter(WasmAotGlobalCache *gc);
+void wasm_aot_live_leave(WasmAotGlobalCache *gc);
+
+// A table's entries change under the lock of the live code it is attached to (refactor/39-aot.md,
+// section 10.14), on any worker: from a helper worker of vmia-mt.wasm a fork clones it, an munmap
+// or execve clears it, an execve adds to it, while worker 0 adds to it too.
 void wasm_aot_jumps_clear(WasmAotJumps *j);
 void wasm_aot_jumps_invalidate_range(WasmAotJumps *j, uint64_t start, uint64_t size);
 void wasm_aot_jumps_clone(WasmAotJumps *dst, const WasmAotJumps *src);
 void wasm_aot_jumps_destroy(WasmAotJumps *j);
-// The table's entries change under the lock of the live code it is attached to (refactor/39-aot.md,
-// section 10.14): from a helper worker of vmia-mt.wasm a fork clones it and an munmap or execve
-// clears it while worker 0 adds to it. They are read without the lock on worker 0 alone, where
-// they are added and their memory let go of.
-void wasm_aot_jumps_put(WasmAotJumps *j, uint64_t pc, uint32_t fn);
-// The table's dependencies (cross-instance replay, refactor/39-aot.md section 10.9): a copy of
-// them into *copy, made first if there are none (0, or -1 without memory); and set to *deps.
-int wasm_aot_jumps_deps(WasmAotJumps *j, WasmJitDeps *copy);
-void wasm_aot_jumps_set_deps(WasmAotJumps *j, const WasmJitDeps *deps);
+
+// Guest code read, made into a module and put into a jump table, as one step with respect to what
+// the address space maps (refactor/39-aot.md, section 10.14): the address space of `process` held
+// as it is, the read side of its lock, which every mmap, munmap, mprotect and execve holds for
+// writing around the invalidation of the table and the change. `deps` (or NULL) gets a copy of the
+// table's replay dependencies (section 10.9). 0; or -1, taking nothing, when the lock is not free
+// now (never waited for) or there is no memory for the dependencies. Until wasm_aot_reading_end.
+typedef struct WasmAotReading {
+    void *lock; // the KernelRwLock taken, or NULL where the caller held it already
+} WasmAotReading;
+int wasm_aot_reading_begin(WasmAotReading *r, WasmAotJumps *j, struct KernelProcess *process, WasmJitDeps *deps);
+void wasm_aot_reading_end(WasmAotReading *r);
+// Within a reading: pcs[i] to function base + i for i < count, and the replay dependencies to
+// *deps (unless NULL), at once under the lock. 1 when put in (0: no memory).
+int wasm_aot_jumps_install(WasmAotJumps *j, const uint64_t *pcs, uint32_t count, uint32_t base,
+                           const WasmJitDeps *deps);
 
 void wasm_aot_global_destroy(WasmAotGlobalCache *gc);
 void wasm_aot_global_preload(WasmAotGlobalCache *gc, WasmAotJumps *jumps, void *ctx, const WasmAotLiftOps *ops);

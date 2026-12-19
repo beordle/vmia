@@ -181,9 +181,10 @@ The first public development line. Everything below is new to users of this repo
 - `vmia.wasm`: `--debug jit-budget` takes only a whole decimal number of MiB from 0 to 4096; any
   other value (`-1`, `0x10`, `64M`, one too large) is refused with status 2 and a message, where it
   was read as another budget (`-1` as none at all, `0x10` as the default).
-- In the threaded module (`vmia-mt.wasm`), a `fork`, `munmap` or `execve` on one thread of a
-  process while another thread made code no longer reads or writes the process's jump table after
-  it was freed.
+- In the threaded modules (`vmia-mt.wasm`, `vmia-aarch64-mt.wasm`), a `fork`, `munmap` or `execve`
+  on one thread of a process while another thread made code no longer reads or writes the
+  process's jump table after it was freed, and no thread reads a jump table another worker let go
+  of; code made while another thread unmapped or remapped it is no longer kept.
 - In the browser page, Node and `--debug interp`, `int n` for a vector a 64-bit process may not
   use reports the kernel's error code (`n << 3 | 2`), `int 4` is SIGSEGV after the instruction and
   `icebp` is SIGTRAP, as on Linux. Wine reads that error code (`dlls/ntdll/unix/signal_x86_64.c`,
