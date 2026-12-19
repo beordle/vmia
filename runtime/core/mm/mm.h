@@ -96,11 +96,14 @@ uint64_t mm_find_free(const GuestMemory *memory, uint64_t low, uint64_t high, ui
 // - What the guest leaves to the kernel goes in the arena, top-down from its end, in the order it
 //   is asked for: the stack, then whatever the loader places without an address of its own (the
 //   interpreter, the vDSO), then mmap without MAP_FIXED, and mremap's moves. A hint is taken
-//   when its range is free and in the arena, or above it in the part of the window the host
-//   shares (MmSpace.shared_low), where the host may still have memory: the mapping then goes where
-//   the layout puts it. Below the arena a hint is not taken: the hosts' own memory is there on
-//   Windows, and the layout is the same on every host. MAP_32BIT memory goes below 2 GiB instead,
-//   where the worker's window has room for it (Linux; none on Windows).
+//   as Linux takes one, when its range is free anywhere in the worker's window (MmSpace), below
+//   the arena too: ART maps its boot image at the address it was linked for, 0x70000000 on
+//   Android's x86-64. In the parts of the window the host shares (MmSpace.shared_high,
+//   shared_low) the host's own memory may be there, and refuses it; a refused hint goes where the
+//   layout puts it. A hint is the guest's own choice, so where it lands still depends only on
+//   what the guest did, but a host whose memory lies at the hint (Windows below the arena) puts
+//   it elsewhere. MAP_32BIT memory goes below 2 GiB instead, where the worker's window has room
+//   for it (Linux; none on Windows).
 // - A position-independent program goes at MM_ARENA_PROGRAMS, when that is free; its heap (brk)
 //   grows from its end. In a guest window's arena it goes two thirds of the way up the window, as
 //   Linux puts one (ELF_ET_DYN_BASE), its heap growing up into the room that what is placed

@@ -242,7 +242,7 @@ static void system_calls(void) {
 // addresses, so that a snapshot of either restores on the other.
 // A window that the host shares below the arena and above it (MmSpace.shared_high, shared_low), as
 // the Windows worker's does: the host's own memory there is never replaced or unmapped, a MAP_FIXED
-// over it fails with ENOMEM, and a hint above the arena is taken where it is free.
+// over it fails with ENOMEM, and a hint is taken where it is free.
 static const uint64_t HOST_BELOW = MM_ARENA - 0x100000, HOST_ABOVE = MM_ARENA_END + 0x100000, HOST_BYTES = 0x10000;
 static uint64_t trespasses; // host calls that would have replaced or unmapped the host's memory
 
@@ -291,14 +291,17 @@ static void shared_window(void) {
     CHECK_EQ(mm_map(&space, fixed, NULL), -LINUX_ENOMEM);
     fixed[3] = ANONYMOUS_PRIVATE | NOREPLACE;
     CHECK_EQ(mm_map(&space, fixed, NULL), -LINUX_EEXIST);
-    // A hint above the arena is taken where it is free; over the host's memory, and below the
-    // arena, the mapping goes where the layout puts it.
+    // A hint is taken where it is free, above the arena and below it; over the host's memory the
+    // mapping goes where the layout puts it.
     uint64_t hinted[6] = {HOST_ABOVE + HOST_BYTES, PAGE, PROT_RW, ANONYMOUS_PRIVATE, 0, 0};
     CHECK_EQ(mm_map(&space, hinted, NULL), HOST_ABOVE + HOST_BYTES);
     hinted[0] = HOST_ABOVE;
     int64_t placed = mm_map(&space, hinted, NULL);
     CHECK(placed >= (int64_t)MM_ARENA && placed < (int64_t)MM_ARENA_END);
     hinted[0] = HOST_BELOW - 0x100000;
+    CHECK_EQ(mm_map(&space, hinted, NULL), HOST_BELOW - 0x100000);
+    CHECK_EQ(mm_unmap(&space, HOST_BELOW - 0x100000, PAGE), 0);
+    hinted[0] = HOST_BELOW;
     placed = mm_map(&space, hinted, NULL);
     CHECK(placed >= (int64_t)MM_ARENA && placed < (int64_t)MM_ARENA_END);
     // mremap may not move a mapping onto the host's memory.
@@ -334,10 +337,10 @@ static void layout(void) {
         uint64_t below_stack = MM_ARENA_END - stack_bytes;
         uint64_t args[6] = {0, PAGE, PROT_RW, ANONYMOUS_PRIVATE, 0, 0};
         CHECK_EQ(mm_map(space, args, NULL), below_stack - PAGE);
-        // A hint is taken in the arena, and not below it, where Windows has no room.
+        // A hint is taken where it is free (below the arena too: where the windows differ, below).
         args[0] = MM_ARENA + 0x100000;
         CHECK_EQ(mm_map(space, args, NULL), MM_ARENA + 0x100000);
-        args[0] = 0x10000000;
+        args[0] = 0;
         CHECK_EQ(mm_map(space, args, NULL), below_stack - 2 * PAGE);
 
         // A shared mapping the kernel places starts on a granule and keeps the rest of it free:
@@ -387,12 +390,17 @@ static void layout(void) {
     }
     CHECK_EQ(arena_memory.region_count, wide_memory.region_count);
 
-    // Where the windows differ: a fixed-address program and MAP_32BIT need room below the arena.
+    // Where the windows differ: a fixed-address program, MAP_32BIT and a hint below the arena need
+    // room there, which only the wide window has; in the other the hint goes where the layout puts it.
     CHECK_EQ(mm_place(&wide, 0x400000, 0x10000, RX, 1), 0x400000);
     CHECK_EQ(mm_place(&arena, 0x400000, 0x10000, RX, 1), -LINUX_ENOMEM);
     uint64_t low[6] = {0, PAGE, PROT_RW, ANONYMOUS_PRIVATE | MAP_32BIT, 0, 0};
     CHECK_EQ(mm_map(&wide, low, NULL), 0x80000000 - PAGE);
     CHECK_EQ(mm_map(&arena, low, NULL), -LINUX_ENOMEM);
+    uint64_t hinted[6] = {0x10000000, PAGE, PROT_RW, ANONYMOUS_PRIVATE, 0, 0};
+    CHECK_EQ(mm_map(&wide, hinted, NULL), 0x10000000);
+    int64_t placed = mm_map(&arena, hinted, NULL);
+    CHECK(placed >= (int64_t)MM_ARENA && placed < (int64_t)MM_ARENA_END);
 
     // A loader without an MmSpace (Windows) gets the same places, skipping what the host has.
     GuestMemory loader = empty();

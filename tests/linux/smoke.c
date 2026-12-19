@@ -166,6 +166,25 @@ static void check_memory_high(void) {
            "MAP_FIXED past the end of the user address space");
 }
 
+// Addresses the program names low in the address space, below where the kernel places what it
+// is left to place: Linux takes a hint wherever its range is free, there too. ART maps its boot
+// image at the address the image was linked for (0x70000000 on Android's x86-64), a file mapping
+// with a hint, and falls back to running without one when the hint is not taken.
+static void check_memory_low(const char *self) {
+    size_t size = 1 << 16;
+    void *want = (void *)(uintptr_t)0x6ff00000;
+    unsigned char *hinted = mmap(want, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    report("mmap-low-hint", hinted == want, "a free hint low in the address space was not taken");
+    if (hinted != MAP_FAILED) munmap(hinted, size);
+    int fd = open(self, O_RDONLY | O_CLOEXEC);
+    void *file_at = (void *)(uintptr_t)0x6fe00000;
+    unsigned char *file = fd < 0 ? MAP_FAILED : mmap(file_at, 4096, PROT_READ, MAP_PRIVATE, fd, 0);
+    report("mmap-low-hint-file", file == file_at && !memcmp(file, "\177ELF", 4),
+           "a free hint low in the address space was not taken for a file");
+    if (file != MAP_FAILED) munmap(file, 4096);
+    if (fd >= 0) close(fd);
+}
+
 static void check_memory(void) {
     char *small = malloc(100);
     char *large = malloc(1 << 20);
@@ -5056,6 +5075,7 @@ int main(int argc, char **argv) {
     check_startup(argc, argv);
     check_memory();
     check_memory_high();
+    check_memory_low(argv[0]);
     check_code();
     check_transaction();
     check_files();

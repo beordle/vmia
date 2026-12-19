@@ -630,17 +630,17 @@ static void release_unowned(const MmSpace *space, uint64_t start, uint64_t size)
     if (reaches_shared(space, start, size)) each_shared_piece(space, start, size, 0, host_unmap_piece, NULL);
 }
 
-// The address space sets the policy. A guest window can accept hints above
-// the arena, as can the upper range shared with the host. Exact requests and
-// MAP_32BIT must stay within their own bounds even when the window is larger.
+// The address space sets the policy. A hint is taken where its range is free anywhere in the
+// window, as Linux takes one (mm.h): below the arena and above it too, where in the parts the host
+// shares the host's own memory refuses it (MmHost.map). A guest window's hints start at the
+// arena. MAP_32BIT (allow_upper 0) stays within its own bounds even when the window is larger.
 static int64_t place(const MmSpace *space, MmPlacement request, int allow_upper, unsigned access,
                      unsigned flags, const MmSource *source, uint64_t offset) {
     NewMapping mapping = {space, access, flags, source, offset};
     if (allow_upper && space->use_window_arena)
         request.hints = (MmInterval){request.arena.low, space->high};
-    else if (allow_upper && space->shared_low && request.hint >= space->shared_low &&
-             request.hint >= request.arena.high)
-        request.hints = (MmInterval){space->shared_low, space->high};
+    else if (allow_upper)
+        request.hints = (MmInterval){space->low, space->high};
     return mm_allocate(space->memory, request, take_new, &mapping);
 }
 
