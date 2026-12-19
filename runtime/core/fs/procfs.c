@@ -2351,6 +2351,31 @@ static int open_fd_path(void *object, uint64_t flags, GuestFdResource *out) {
     return 0;
 }
 
+// What opening a magic link that names open file `file` gives (it takes the reference): as Linux,
+// a new description of the same file with these flags (KernelFileOps.reopen, at the same mount);
+// a socket's O_PATH-like file; and, where the file system cannot open its file again, the
+// description itself, shared.
+static int open_link_target(GuestFileDescription *file, uint64_t flags, KernelOpened *out) {
+    const GuestFdResource *resource = guest_file_resource(file);
+    int error = resource->ops && resource->ops->reopen ? resource->ops->reopen(resource->metadata, flags, &out->resource)
+                                                       : -LINUX_ENOSYS;
+    if (!error) { // a new description of the same file, at the same place (GuestFdResource.mount_id)
+        out->resource.mount_id = resource->mount_id;
+        out->resource.mount_root = resource->mount_root;
+    }
+    if (error == -LINUX_ENOSYS) {
+        ProcFdPath path = {0};
+        if (!kernel_file_stat(file, &path.status) && (path.status.mode & 0170000u) == 0140000u) {
+            error = open_fd_path(&path, flags, &out->resource);
+        } else {
+            *out = (KernelOpened){.existing = file};
+            return 0;
+        }
+    }
+    guest_file_release(file);
+    return error;
+}
+
 static int open_descriptor(KernelProcFs *fs, int32_t pid, int fd, uint64_t flags, KernelOpened *out) {
     GuestFileDescription *file = fd < 0 ? NULL : guest_fd_acquire(proc_fds(fs), fd);
     if (!file) return -LINUX_ENOENT;
@@ -2364,22 +2389,7 @@ static int open_descriptor(KernelProcFs *fs, int32_t pid, int fd, uint64_t flags
         directory_stat(&path.status, process_ino(pid, INO_DESCRIPTORS + (unsigned)fd), 0120700u, 1);
         error = open_fd_path(&path, flags, &out->resource);
     } else {
-        const GuestFdResource *resource = guest_file_resource(file);
-        error = resource->ops && resource->ops->reopen ? resource->ops->reopen(resource->metadata, flags, &out->resource)
-                                                        : -LINUX_ENOSYS;
-        if (!error) { // a new description of the same file, at the same place (GuestFdResource.mount_id)
-            out->resource.mount_id = resource->mount_id;
-            out->resource.mount_root = resource->mount_root;
-        }
-        if (error == -LINUX_ENOSYS) {
-            ProcFdPath path = {0};
-            if (!kernel_file_stat(file, &path.status) && (path.status.mode & 0170000u) == 0140000u) {
-                error = open_fd_path(&path, flags, &out->resource);
-            } else {
-                *out = (KernelOpened){.existing = file};
-                return 0;
-            }
-        }
+        return open_link_target(file, flags, out);
     }
     guest_file_release(file);
     return error;
@@ -2570,8 +2580,11 @@ static int procfs_open(void *instance, KernelFsNode dir, const char *relative, u
     if (what == LINK_EXE && target.own && made_for_caller(fs)) {
         // Another magic link: the executable itself, wherever its path now leads.
         if (!fs->exe_file) return -LINUX_ENOENT;
-        *out = (KernelOpened){.existing = guest_file_retain(fs->exe_file)};
-        return 0;
+        if (kflags & KOPEN_NOFOLLOW) { // the link itself
+            *out = (KernelOpened){.existing = guest_file_retain(fs->exe_file)};
+            return 0;
+        }
+        return open_link_target(guest_file_retain(fs->exe_file), kflags, out);
     }
     // The other links are followed by path (procfs_readlink); nothing else is left to open.
     if (what == LINK_EXE || what == LINK_CWD || what == LINK_ROOT) return -LINUX_ELOOP;

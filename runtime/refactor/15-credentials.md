@@ -1008,3 +1008,58 @@ and for a character device whose number no driver has; the numbers of `/dev`'s m
 (1:3 null, 1:5 zero, 1:7 full, 1:8 random, 1:9 urandom) open devfs's driver for them
 (`kernel_chrdev_open`). `O_PATH` opens no driver. `mount(MS_REMOUNT)` changes a mount's flags,
 `nodev` among them (`do_remount`). Test: `tests/linux/cred.c` `devnode` (check L).
+
+## 28. File capabilities
+
+Linux's `security/commoncap.c` for `security.capability`, once, in `core/`.
+
+**The value.** `kernel_fcaps_decode` and `kernel_fcaps_encode` (`core/task/cred.h`) read and write
+`vfs_cap_data`/`vfs_ns_cap_data`: revision 2 (20 bytes) or revision 3 (24, with the root id of
+the user namespace it was set in), the effective bit in the magic word. Anything else is `EINVAL`.
+
+**Setting and reading it** (`core/fd/sys_file.c`, `fcaps_xattr`, under `xattr_at`, which every
+form of the call reaches: `f*`, the path calls and `l*`). A set needs `CAP_SETFCAP`
+(`cap_inode_setxattr`) and is converted as `cap_convert_nscap` converts it: revision 2 from the
+initial user namespace is kept as it is; anything else is stored as revision 3 with the
+namespace's root as the instance's canonical id (`kernel_cred_canonical_id`). A read converts back
+as `cap_inode_getsecurity` does: a revision 3 whose root is the reader's namespace's root reads as
+revision 2, one whose root the namespace maps reads as revision 3 with the mapped id, and one it
+does not map reads as stored. Then the caller's size applies (`ERANGE`). A removal needs
+`CAP_SETFCAP` too.
+
+**Where it is kept.** tmpfs keeps it in the node's attribute table, beside the ACLs, under the
+store's lock. A host file keeps it in its owner record (`core/fd/owner.h`, version 3, 52 bytes:
+the length at offset 24, the value at 28), never in the host's own `security.capability`: that
+would act on the host's `execve`, and an unprivileged host user could not set it. The host's own
+attribute is hidden from the guest's list. `host_owner_fcaps_at` (`host/posix/host_file.c`) does
+the four operations through the record's reader and writer, so a caged worker's broker
+(`BIO_OWNER`) keeps it the same way; a file without a record gets the standard user's record.
+
+**What takes it away** (`ATTR_KILL_PRIV`, for any caller): `chown` of a non-directory, even to the
+same owner (tmpfs's `set_owner`; a host file's `kernel_owner_update`), a change of size (core's
+`remove_privs` after `truncate`, `ftruncate` and a growing `fallocate`, through the file's
+`xattr` op; tmpfs's own `remove_privs`), and on tmpfs every write. A `chmod` keeps it.
+
+**What an exec gains** (`kernel_cred_exec`, `cap_bprm_creds_from_file`): pP' = (fP & X) | (fI &
+pI) | pA'; pE' is pP' when the file's effective bit is set, pA' otherwise; a file with
+capabilities, or a set-ID exec, clears the ambient set. Root keeps X | pI and, by its effective
+uid, an effective set, unless it is a set-user-ID-root program with file capabilities run by
+someone else (`handle_privileged_root`). Under `no_new_privs` nothing is gained but what is held
+stays, and the exec is still secure when the file's effective bit is set (`secureexec` looks at
+the bit). `AT_SECURE` is 1 when the ids changed, or for a caller who is not root with an
+effective file or a permitted set beyond its ambient one. `exec_credentials`
+(`core/task/sys_process.c`) reads the value of the program's open file (`kernel_file_caps`), not
+on a `nosuid` mount; `kernel_cred_on_exec` counts it only when its root is 0 or the current
+namespace's root. Like set-ID bits (section 6), file capabilities count only with
+`--allow-setuid`: an instance without it is as a `nosuid` mount everywhere.
+
+**Not done.** A write to a host file does not take it away (only a change of size and `chown`
+do): Linux caches that the inode has none (`S_NOSEC`), and core/ would have to read the record
+at each write. The root id is checked against the current namespace only, not against each
+ancestor between it and the initial one. `execve` does not fail with `EPERM` when the effective
+set would be less than the permitted (`cap_bprm_creds_from_file`'s check for a capability-dumb
+program). Overlays and images keep none. On Windows the record is the EA `VMIA.OWNER`, now up to
+52 bytes: compiled only. Tests: `tests/core/test_cred.c` (`test_file_caps`), `tests/linux/cred.c`
+`filecaps` (check L: natively as root, and under the worker with `--allow-setuid`, on a host
+directory and on two tmpfs mounts, one `nosuid`), and `chown_test`'s
+`ChownRemovesSecurityCapability` in check U's root guard.

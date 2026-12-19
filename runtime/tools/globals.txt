@@ -102,6 +102,7 @@ host/posix/host_file.c known host  host facts probed once
 host/posix/host_file.c missing host  host facts probed once
 host/posix/host_file.c serial_ports instance  the instance's serial ports (--serial), set once before its first process runs
 host/posix/host_file.c host_file_caged instance  whether the worker is seccomp-caged (disables path-based xattr/procfs calls)
+host/posix/host_file.c reopen_broker instance  brokered reopen of a descriptor's file (a magic link's open) when the cage opens no paths itself
 host/posix/host_file.c fchmod_broker instance  brokered fchmod() hook enforcing :ro immutability in caged mode
 host/posix/host_file.c fchmodat_broker instance  brokered fchmodat() hook of a caged worker
 host/posix/host_file.c futimens_broker instance  brokered futimens() hook of a caged worker

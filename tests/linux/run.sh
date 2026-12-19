@@ -1418,6 +1418,16 @@ if [ "$(id -u)" = 0 ] && selected cred-host-root; then
     expect cred-host-root 0 "$out/cred" root "$cred_base/cred-host"
     expect_line cred-host-root stdout PASSED
 fi
+# File capabilities (security.capability) as the host kernel keeps them: the oracle of
+# shadow-cred-filecaps.
+[ "$(id -u)" = 0 ] || ! selected cred-filecaps-host-root || printf 'cred-filecaps-host-root: skipped (needs root)\n'
+if [ "$(id -u)" = 0 ] && selected cred-filecaps-host-root; then
+    rm -rf "$cred_base/filecaps-host"
+    mkdir -m 755 "$cred_base/filecaps-host"
+    expect cred-filecaps-host-root 0 "$out/cred" filecaps "$cred_base/filecaps-host"
+    expect_line cred-filecaps-host-root stdout PASSED
+    umount "$cred_base/filecaps-host/tmpfs" "$cred_base/filecaps-host/nosuid" 2>/dev/null || : # what a failed run left mounted
+fi
 # A root whose records the host refuses the worker's user (the host's own "/" for a user who does
 # not own it, as on a CI runner): another guest user's FIFOs and sockets are theirs all the same,
 # marker files that every open in the mount looks for (core/fs/hostfs.h, KernelHostfsLower.may_record).
@@ -1490,6 +1500,12 @@ if selected shadow-cred-root; then
     mkdir -m 755 "$dir/devnode"
     expect "shadow-cred-devnode" 0 cred -- devnode "$dir/devnode"
     expect_line "shadow-cred-devnode" stdout PASSED
+    # File capabilities on a host directory and on tmpfs mounts (one nosuid): what setxattr takes and
+    # getxattr gives, CAP_SETFCAP, what chown, truncate and a write take, and what an exec by a plain
+    # user gains (they count only with --allow-setuid, as set-ID bits do).
+    mkdir -m 755 "$dir/filecaps"
+    expect "shadow-cred-filecaps" 0 cred --allow-setuid -- filecaps "$dir/filecaps"
+    expect_line "shadow-cred-filecaps" stdout PASSED
     # POSIX ACLs on a tmpfs the guest mounts: set and get, the mode, a named user, chmod, inheritance.
     mkdir -m 755 "$dir/acl"
     expect "shadow-cred-acl" 0 cred -- acl "$dir/acl"

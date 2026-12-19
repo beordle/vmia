@@ -88,6 +88,7 @@ chown_test:ChownTest.FchownatEmptyPath
 chown_test:ChownTest.FchownatWithOpath
 chown_test:ChownTest.FchownatWithOpathEmtpyPath
 chown_test:ChownTest.SetGroupIdBitDeniedWithoutCapFsetIdOrRelevantGroup
+chown_test:ChownTest.ChownRemovesSecurityCapability
 
 # chroot_test
 chroot_test:ChrootTest.CreatesNewRoot

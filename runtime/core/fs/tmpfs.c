@@ -814,6 +814,8 @@ static int64_t xattr_node(KernelTmpFs *fs, uint32_t index, KernelXattrOperation 
         error = node_permission(fs, index, write ? KERNEL_MAY_WRITE : KERNEL_MAY_READ);
     } else if (!strncmp(name, "trusted.", 8) && name[8]) {
         if (!privileged) return write ? -LINUX_EPERM : -LINUX_ENODATA;
+    } else if (!strcmp(name, KERNEL_FCAPS_XATTR)) {
+        // Checked and converted where the call is (core/fd/sys_file.c); kept as given.
     } else if (!strcmp(name, "security.selinux")) {
         // Without an LSM these labels are inode metadata. No policy decisions use their contents.
         if (write && !privileged) return -LINUX_EPERM;
@@ -1206,11 +1208,26 @@ static int set_mode(Node *node, uint32_t mode) {
 // file_remove_privs and ATTR_KILL_SUID. Under the lock, from the guest's calls only (file_pwrite,
 // file_write, file_ftruncate): a file core/ fills for itself (kernfs text, a restored unlinked
 // file) keeps its mode.
-static void remove_privs(Node *node) {
-    uint32_t mode = kernel_mode_without_privs(node->mode);
-    if (mode == (node->mode & 07777) || !is_type(node, MODE_REGULAR)) return;
+// The file capabilities go too, whoever the caller (Linux's ATTR_KILL_PRIV: security_inode_killpriv),
+// as they do with a chown of anything but a directory (set_owner).
+static void remove_fcaps(KernelTmpFs *fs, uint32_t index) {
+    if (!node_at(fs, index)->xattrs) return;
+    for (unsigned i = 0; i < KERNEL_TMPFS_XATTRS; ++i) {
+        KernelTmpXattr *attr = &fs->store->xattrs[i];
+        if (attr->node == index && !strcmp(attr->name, KERNEL_FCAPS_XATTR)) {
+            xattr_erase(fs->store, attr);
+            return;
+        }
+    }
+}
+
+static void remove_privs(KernelTmpFs *fs, uint32_t index) {
+    Node *node = node_at(fs, index);
     const KernelCredentials *cred = kernel_cred_current();
-    if (cred && !kernel_cred_capable(cred, KERNEL_CAP_FSETID)) (void)set_mode(node, mode);
+    if (!is_type(node, MODE_REGULAR) || !cred) return;
+    remove_fcaps(fs, index);
+    uint32_t mode = kernel_mode_without_privs(node->mode);
+    if (mode != (node->mode & 07777) && !kernel_cred_capable(cred, KERNEL_CAP_FSETID)) (void)set_mode(node, mode);
 }
 
 static void set_times(Node *node, const KernelTimespec times[2]) {
@@ -1219,7 +1236,9 @@ static void set_times(Node *node, const KernelTimespec times[2]) {
     node->ctime = now();
 }
 
-static void set_owner(Node *node, uint32_t uid, uint32_t gid, uint32_t mode) {
+static void set_owner(KernelTmpFs *fs, uint32_t index, uint32_t uid, uint32_t gid, uint32_t mode) {
+    Node *node = node_at(fs, index);
+    if (!is_directory(node)) remove_fcaps(fs, index);
     node->uid = uid;
     node->gid = gid;
     node->mode = (node->mode & MODE_TYPE) | (mode & 07777);
@@ -1270,7 +1289,7 @@ static int fifo_inode_chown(Instance *instance, KernelObjectId id, uint32_t uid,
     KernelTmpFs fs = fifo_store_view(instance);
     lock(&fs);
     uint32_t node = fifo_inode_locked(&fs, id);
-    if (node) set_owner(node_at(&fs, node), uid, gid, mode);
+    if (node) set_owner(&fs, node, uid, gid, mode);
     unlock(&fs);
     return node ? 0 : -LINUX_ESTALE;
 }
@@ -1355,7 +1374,7 @@ static int64_t file_pwrite(void *object, const void *buffer, size_t length, int6
     if (offset < 0) return -LINUX_EINVAL;
     lock(file->fs);
     int64_t result = file_pwrite_locked(file, buffer, length, offset);
-    if (result > 0) remove_privs(node_at(file->fs, file->node));
+    if (result > 0) remove_privs(file->fs, file->node);
     unlock(file->fs);
     return result;
 }
@@ -1383,7 +1402,7 @@ static int64_t file_write(void *object, const void *buffer, size_t length, unsig
     int64_t count = file_pwrite_locked(file, buffer, length, position);
     if (count > 0) {
         state->offset = position + count;
-        remove_privs(node_at(file->fs, file->node));
+        remove_privs(file->fs, file->node);
     }
     unlock(file->fs);
     return count;
@@ -1497,7 +1516,7 @@ static int file_ftruncate(void *object, int64_t length) {
                 : (((uint64_t)length < node->size && (node->seals & SEAL_SHRINK)) ||
                    ((uint64_t)length > node->size && (node->seals & SEAL_GROW))) ? -LINUX_EPERM
                 : resize(file->fs, file->node, (uint64_t)length);
-    if (!error && !shm) remove_privs(node);
+    if (!error && !shm) remove_privs(file->fs, file->node);
     if (!error) changed(node);
     unlock(file->fs);
     return error;
@@ -1548,7 +1567,7 @@ static int file_chown(void *object, uint32_t uid, uint32_t gid, uint32_t mode) {
     TmpFile *file = object;
     if (is_darwin_shm(file->fs)) return -LINUX_EINVAL;
     lock(file->fs);
-    set_owner(node_at(file->fs, file->node), uid, gid, mode);
+    set_owner(file->fs, file->node, uid, gid, mode);
     unlock(file->fs);
     return 0;
 }
@@ -2685,7 +2704,7 @@ static int tmpfs_chown(void *instance, KernelFsNode dir, const char *path, uint3
     int error = lookup(fs, dir, path, !nofollow, &found);
     if (!error) {
         Node *node = node_at(fs, found.node);
-        set_owner(node, uid, gid, is_type(node, MODE_LINK) ? 0777 : mode);
+        set_owner(fs, found.node, uid, gid, is_type(node, MODE_LINK) ? 0777 : mode);
     }
     unlock(fs);
     return error;

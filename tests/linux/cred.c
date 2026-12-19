@@ -39,6 +39,14 @@
 //                        it: root), security.capability. Prints the same natively and under vmia
 //   cred acl DIR         as root: a tmpfs mounted on DIR keeps POSIX ACLs: set, get, the mode they
 //                        give, a named user's access, chmod, a default ACL's inheritance
+//   cred filecaps DIR    as root, with --allow-setuid under vmia: file capabilities
+//                        (security.capability) on DIR/host (a host directory, made) and on tmpfs
+//                        mounts on DIR/tmpfs and DIR/nosuid: the values setxattr takes (revisions 2
+//                        and 3; EINVAL for others), what getxattr reads back, EPERM without
+//                        CAP_SETFCAP, chown and truncate (and, on tmpfs, write) dropping them, and
+//                        what an exec by uid 2000 gains: the permitted set, effective by the file's
+//                        bit, AT_SECURE; nothing on a nosuid mount or under no_new_privs
+//   cred capsof          print "prm=P eff=E secure=A" (hexadecimal capability sets)
 //   cred devnode DIR     as root: a tmpfs mounted on DIR (an empty directory) holds device nodes:
 //                        mknod of 1:3 and 1:5 reports the number, opens /dev/null's and
 //                        /dev/zero's driver, a number no driver has is ENXIO, a nodev mount opens
@@ -860,6 +868,158 @@ static int run_setuid_exec(const char *where, int secure) {
     return finish();
 }
 
+// ---- File capabilities -----------------------------------------------------------------------
+
+enum { FCAP_V2 = 0x02000000, FCAP_V3 = 0x03000000, FCAP_EFFECTIVE = 1, NET_BIND = 10 };
+
+static void put32(unsigned char *at, uint32_t value) {
+    for (int i = 0; i < 4; ++i) at[i] = (unsigned char)(value >> (8 * i));
+}
+
+// A security.capability value: revision 2 (20 bytes) or 3 (24, with ROOTID).
+static size_t fcap_value(unsigned char out[24], uint32_t revision, int effective, uint64_t permitted, uint32_t rootid) {
+    memset(out, 0, 24);
+    put32(out, revision | (effective ? FCAP_EFFECTIVE : 0));
+    put32(out + 4, (uint32_t)permitted);
+    put32(out + 12, (uint32_t)(permitted >> 32));
+    if (revision == FCAP_V2) return 20;
+    put32(out + 20, rootid);
+    return 24;
+}
+
+static int run_capsof(void) {
+    Caps caps;
+    if (get_caps(0, &caps)) return 1;
+    printf("prm=%llx eff=%llx secure=%lu\n", (unsigned long long)caps.permitted, (unsigned long long)caps.effective,
+           getauxval(AT_SECURE));
+    return 0;
+}
+
+// What `program` run by uid 2000 (no_new_privs with NNP) prints as capsof.
+static void exec_capsof(const char *program, int nnp, char *line, size_t size) {
+    int pipe_fds[2];
+    line[0] = 0;
+    if (pipe(pipe_fds)) return;
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid == 0) {
+        dup2(pipe_fds[1], 1);
+        if ((nnp && prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) || setgroups(0, NULL) || setgid(2000) || setuid(2000))
+            _exit(9);
+        execl(program, program, "capsof", (char *)NULL);
+        _exit(8);
+    }
+    close(pipe_fds[1]);
+    ssize_t got = read(pipe_fds[0], line, size - 1);
+    line[got > 0 ? got : 0] = 0;
+    close(pipe_fds[0]);
+    int status;
+    waitpid(pid, &status, 0);
+}
+
+static int has_fcaps(const char *path) {
+    unsigned char back[32];
+    return getxattr(path, "security.capability", back, sizeof(back)) > 0;
+}
+
+// The checks on one directory; TMPFS says whether a write drops the capabilities (Linux's
+// file_remove_privs, which vmia does on tmpfs and not on a host's file).
+static void filecaps_in(const char *dir, const char *tag, int tmpfs, int nosuid) {
+    char program[600], name[100], line[200];
+    unsigned char value[24], back[32];
+    snprintf(program, sizeof(program), "%s/prog", dir);
+#define NAME(what) (snprintf(name, sizeof(name), "filecaps-%s-%s", tag, what), name)
+    report(NAME("made"), !copy_self(program), "copy");
+    // The revisions setxattr takes.
+    errno = 0;
+    report(NAME("short"), setxattr(program, "security.capability", value, 3, 0) < 0 && errno == EINVAL, "3 bytes");
+    memset(value, 0, sizeof(value));
+    put32(value, 0x01000000);
+    errno = 0;
+    report(NAME("v1"), setxattr(program, "security.capability", value, 12, 0) < 0 && errno == EINVAL, "revision 1");
+    size_t size = fcap_value(value, FCAP_V2, 0, BIT(NET_BIND), 0);
+    errno = 0;
+    report(NAME("v2-wrong-size"), setxattr(program, "security.capability", value, 24, 0) < 0 && errno == EINVAL,
+           "revision 2 in 24 bytes");
+    // Revision 3 with root 0, set from the initial namespace, reads back as revision 2.
+    size = fcap_value(value, FCAP_V3, 1, BIT(NET_BIND), 0);
+    report(NAME("v3-set"), !setxattr(program, "security.capability", value, size, 0), "setxattr");
+    ssize_t got = getxattr(program, "security.capability", back, sizeof(back));
+    size = fcap_value(value, FCAP_V2, 1, BIT(NET_BIND), 0);
+    report(NAME("v3-reads-v2"), got == (ssize_t)size && !memcmp(back, value, size), "getxattr");
+    errno = 0;
+    report(NAME("get-small"), getxattr(program, "security.capability", back, 4) < 0 && errno == ERANGE, "ERANGE");
+    char list[4096];
+    got = listxattr(program, list, sizeof(list));
+    int listed = 0;
+    for (ssize_t at = 0; at < got; at += (ssize_t)strlen(list + at) + 1)
+        listed |= !strcmp(list + at, "security.capability");
+    report(NAME("listed"), listed, "listxattr");
+    // An exec by a plain user gains the permitted set, effective by the file's bit.
+    exec_capsof(program, 0, line, sizeof(line));
+    report(NAME("exec-effective"),
+           !strcmp(line, nosuid ? "prm=0 eff=0 secure=0\n" : "prm=400 eff=400 secure=1\n"), line);
+    // no_new_privs: nothing gained, yet the file's effective bit still makes it secure (Linux's
+    // secureexec looks at the bit, not at what was granted).
+    exec_capsof(program, 1, line, sizeof(line));
+    report(NAME("exec-no-new-privs"), !strcmp(line, nosuid ? "prm=0 eff=0 secure=0\n" : "prm=0 eff=0 secure=1\n"), line);
+    size = fcap_value(value, FCAP_V2, 0, BIT(NET_BIND), 0);
+    report(NAME("replace"), !setxattr(program, "security.capability", value, size, XATTR_REPLACE), "XATTR_REPLACE");
+    exec_capsof(program, 0, line, sizeof(line));
+    report(NAME("exec-permitted"), !strcmp(line, nosuid ? "prm=0 eff=0 secure=0\n" : "prm=400 eff=0 secure=1\n"),
+           line);
+    // Without CAP_SETFCAP: EPERM, even on the caller's own file.
+    report(NAME("chown-user"), !chown(program, 2000, 2000) && !has_fcaps(program), "chown drops them");
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid == 0) {
+        Caps caps;
+        if (get_caps(0, &caps)) _exit(9);
+        caps.effective &= ~BIT(31); // CAP_SETFCAP
+        if (set_caps(&caps)) _exit(8);
+        errno = 0;
+        _exit(setxattr(program, "security.capability", value, size, 0) < 0 && errno == EPERM ? 0 : 1);
+    }
+    int status;
+    waitpid(pid, &status, 0);
+    report(NAME("no-setfcap"), WIFEXITED(status) && !WEXITSTATUS(status), "EPERM without CAP_SETFCAP");
+    // chown, even to the same owner, and truncate drop them; a write on tmpfs.
+    report(NAME("set-again"), !setxattr(program, "security.capability", value, size, 0), "setxattr");
+    report(NAME("chown-same"), !chown(program, 2000, 2000) && !has_fcaps(program), "chown to the same owner");
+    report(NAME("set-truncate"), !setxattr(program, "security.capability", value, size, 0) && !truncate(program, 100000) &&
+                                     !has_fcaps(program),
+           "truncate");
+    if (tmpfs) {
+        int fd = open(program, O_WRONLY);
+        report(NAME("set-write"), fd >= 0 && !setxattr(program, "security.capability", value, size, 0) &&
+                                      pwrite(fd, "x", 1, 0) == 1 && !has_fcaps(program),
+               "write");
+        if (fd >= 0) close(fd);
+    }
+    report(NAME("remove"), !setxattr(program, "security.capability", value, size, 0) &&
+                               !removexattr(program, "security.capability") && !has_fcaps(program),
+           "removexattr");
+    errno = 0;
+    report(NAME("remove-none"), removexattr(program, "security.capability") < 0 && errno == ENODATA, "ENODATA");
+#undef NAME
+}
+
+static int run_filecaps(const char *where) {
+    char host[512], tmp[512], nosuid[512];
+    snprintf(host, sizeof(host), "%s/host", where);
+    snprintf(tmp, sizeof(tmp), "%s/tmpfs", where);
+    snprintf(nosuid, sizeof(nosuid), "%s/nosuid", where);
+    report("filecaps-dirs", !mkdir(host, 0755) && !mkdir(tmp, 0755) && !mkdir(nosuid, 0755), "mkdir");
+    report("filecaps-mount", !mount("tmpfs", tmp, "tmpfs", 0, "mode=755") &&
+                                 !mount("tmpfs", nosuid, "tmpfs", MS_NOSUID, "mode=755"),
+           "mount");
+    filecaps_in(host, "host", 0, 0);
+    filecaps_in(tmp, "tmpfs", 1, 0);
+    filecaps_in(nosuid, "nosuid", 1, 1);
+    report("filecaps-umount", !umount(tmp) && !umount(nosuid), "umount");
+    return finish();
+}
+
 static int run_unreadable(const char *file) {
     if (getuid() == 0 && (setgroups(0, NULL) || setgid(1000) || setuid(1000))) return 1;
     errno = 0;
@@ -1057,6 +1217,8 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "chown-refused") && argc == 3) return run_chown_refused(argv[2]);
     if (!strcmp(mode, "setuid-exec") && argc == 4) return run_setuid_exec(argv[2], atoi(argv[3]));
     if (!strcmp(mode, "whoami")) return run_whoami();
+    if (!strcmp(mode, "capsof")) return run_capsof();
+    if (!strcmp(mode, "filecaps") && argc == 3) return run_filecaps(argv[2]);
     if (!strcmp(mode, "devnode") && argc == 3) return run_devnode(argv[2]);
     if (!strcmp(mode, "acl") && argc == 3) return run_acl(argv[2]);
     if (!strcmp(mode, "xattr") && argc == 4) return run_xattr(argv[2], atoi(argv[3]));

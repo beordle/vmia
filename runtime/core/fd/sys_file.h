@@ -11,6 +11,7 @@
 #include "core/fd/file_lock.h"
 #include "core/fd/files.h"
 #include "core/guest.h"
+#include "core/task/cred.h"
 
 // The calls, by what kernel_files_operation does.
 typedef enum {
@@ -158,6 +159,9 @@ int kernel_file_load(GuestFileDescription *file, KernelFileBytes *bytes);
 void kernel_file_bytes_release(KernelFileBytes *bytes);
 // The stat of an open file, as fstat reports it.
 int kernel_file_stat(const GuestFileDescription *file, KernelStat *out);
+// The file capabilities of `file` (security.capability, core/task/cred.h): 0 with *out, or a
+// negative Linux errno (-LINUX_ENODATA: none, -LINUX_EINVAL: a value that is not one).
+int kernel_file_caps(const GuestFileDescription *file, KernelFileCaps *out);
 // As stat_at, with a writable path buffer for whole-path retries. Optionally return
 // the absolute name reached by the same walk (including symlink resolution).
 int kernel_files_stat_named(KernelFiles *files, int dirfd, char name[KERNEL_PATH_MAX], unsigned flags,

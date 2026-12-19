@@ -113,9 +113,16 @@ void kernel_cred_adopt(KernelTask *task) {
     }
 }
 
-void kernel_cred_on_exec(KernelTask *task, const KernelStat *file, int nosuid) {
+// A file's capabilities count when their root id is root of the caller's user namespace or of
+// the initial one (rootid_owns_currentns; the namespaces between are not looked at).
+static int fcaps_count(const KernelTask *task, const KernelFileCaps *fcaps) {
+    return !fcaps->rootid || fcaps->rootid == kernel_cred_canonical_id(task, KERNEL_UID_MAP, 0);
+}
+
+void kernel_cred_on_exec(KernelTask *task, const KernelStat *file, const KernelFileCaps *fcaps, int nosuid) {
     KernelCredentials cred = *kernel_task_cred(task);
     int secure = 0;
+    if (fcaps && !fcaps_count(task, fcaps)) fcaps = NULL;
     KernelStat status;
     if (file && cred.user_namespace) {
         status = *file;
@@ -123,7 +130,7 @@ void kernel_cred_on_exec(KernelTask *task, const KernelStat *file, int nosuid) {
         if (translate_id(task, KERNEL_GID_MAP, status.gid, 1) == UINT32_MAX) status.mode &= ~02000u;
         file = &status;
     }
-    kernel_cred_exec(&cred, file, kernel_cred_canonical_id(task, KERNEL_UID_MAP, 0), nosuid, &secure);
+    kernel_cred_exec(&cred, file, fcaps, kernel_cred_canonical_id(task, KERNEL_UID_MAP, 0), nosuid, &secure);
     task->secure_exec = secure;
     kernel_cred_commit(task, &cred);
 }

@@ -103,6 +103,10 @@ The first public development line. Everything below is new to users of this repo
   `mq_unlink`) shared by all of an instance's processes, the `mqueue` file system and
   `/proc/sys/fs/mqueue`; a blocking `recv` on a netlink socket now waits for a message. A snapshot
   is refused while a queue exists.
+- File capabilities (`security.capability`, v2 and v3) on host directories and in-memory file
+  systems: `execve` gives a program the capabilities its file carries, as Linux's rules do, with
+  `--allow-setuid` (without it every mount is `nosuid`); setting one needs `CAP_SETFCAP`, and
+  `chown`, `truncate` and writes remove it.
 - Device nodes on in-memory file systems: `mknod` of a character or block device with `CAP_MKNOD`;
   `/dev`'s memory devices (null, zero, full, random, urandom) open by their numbers, any other is
   `ENXIO`, and none opens on a `nodev` mount. `mount(MS_REMOUNT)` changes a mount's flags.
@@ -131,6 +135,9 @@ The first public development line. Everything below is new to users of this repo
 
 ### Fixed
 
+- Opening `/proc/self/exe` or `/proc/self/fd/N` gives a new open file description, as on Linux:
+  a second open of the running program no longer starts reading where the first left off.
+- A vfork child's `execve` of a program on a `tmpfs` the guest mounted no longer ends in `SIGSEGV`.
 - On Linux, a guest's extended-attribute calls (`setxattr`, `getxattr`, `listxattr`, `removexattr`
   and their `l` and `f` forms) on files in host directories no longer end the whole instance with
   `SIGSYS` (status 159): `apk add` of a package that sets a file capability

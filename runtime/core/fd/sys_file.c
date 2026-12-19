@@ -1987,16 +1987,17 @@ static int set_open_flags(const GuestFdResource *resource, unsigned flags) {
 // (kernel_mode_without_privs), unless the caller has CAP_FSETID, for a file system that does not
 // do it itself in the change (KernelFileOps.removes_privs): a host's file, whose mode the host
 // orders and core/ cannot change in the same step. Linux drops them in the change itself, which no
-// owner check stands in front of: a file system that refuses this chmod leaves them.
+// owner check stands in front of: a file system that refuses this chmod leaves them. The file's
+// capabilities go too, whoever the caller (security_inode_killpriv, ATTR_KILL_PRIV).
 static void remove_privs(const GuestFdResource *resource) {
     const KernelFileOps *ops = resource->ops;
     KernelStat status;
-    if (!ops || ops->removes_privs || !ops->chmod || stat_resource(resource, &status) ||
-        (status.mode & MODE_TYPE) != MODE_REGULAR)
+    if (!ops || ops->removes_privs || stat_resource(resource, &status) || (status.mode & MODE_TYPE) != MODE_REGULAR)
         return;
     uint32_t mode = kernel_mode_without_privs(status.mode);
-    if (mode != (status.mode & 07777) && !kernel_cred_capable(caller(), KERNEL_CAP_FSETID))
+    if (ops->chmod && mode != (status.mode & 07777) && !kernel_cred_capable(caller(), KERNEL_CAP_FSETID))
         (void)ops->chmod(resource->metadata, mode);
+    if (ops->xattr) (void)ops->xattr(resource->metadata, KXATTR_REMOVE, KERNEL_FCAPS_XATTR, NULL, 0, 0);
 }
 
 static int64_t sys_ftruncate(KernelFiles *files, const uint64_t args[6]) {
@@ -2656,6 +2657,123 @@ static int xattr_name(const GuestMemory *memory, uint64_t address, char *out) {
     return error;
 }
 
+// An attribute call on the file args[0] names (a descriptor, or a path with args[5]), with its
+// name and value or list already in core's memory (`buffer`, `size`).
+static int64_t xattr_at(KernelFiles *files, const GuestMemory *memory, KernelFileCall op, const uint64_t args[6],
+                        const char *name, unsigned char *buffer, size_t size) {
+    int64_t result;
+    const int writing = op == KFILE_SETXATTR || op == KFILE_REMOVEXATTR;
+    const int restricted = writing && sandbox_named_path_access(KERNEL_DARWIN_SANDBOX_WRITE_XATTR, NULL, 0, name);
+    const int restricted_list = op == KFILE_LISTXATTR && sandbox_path_access(KERNEL_DARWIN_SANDBOX_READ_XATTR, NULL, 0);
+    // These attributes may change an ACL on the filesystem backing the guest path.
+    const int acl = writing && (!strcmp(name, "com.apple.system.Security") ||
+        !strcmp(name, "system.posix_acl_access") || !strcmp(name, "system.posix_acl_default"));
+    const int restricted_acl = acl && sandbox_path_access(KERNEL_DARWIN_SANDBOX_WRITE_ACL, NULL, 0);
+    if (args[5] == KFILE_XATTR_FD) {
+        const GuestFdResource *file = guest_fd_get(files->table, (int)args[0]);
+        if (!file) return -LINUX_EBADF;
+        if (op == KFILE_GETXATTR && file->ops && file->ops->getxattr)
+            return get_open_xattr(files, file, name, buffer, size);
+        result = sandbox_open_file_access(files, writing ? KERNEL_DARWIN_SANDBOX_WRITE_XATTR
+                                                         : KERNEL_DARWIN_SANDBOX_READ_XATTR, file, NULL, name);
+        if (!result && restricted_acl)
+            result = sandbox_open_file_access(files, KERNEL_DARWIN_SANDBOX_WRITE_ACL, file, NULL, NULL);
+        if (result) return result;
+        if (file->ops && file->ops->xattr) {
+            KernelXattrOperation operation = op == KFILE_SETXATTR ? KXATTR_SET : op == KFILE_GETXATTR ? KXATTR_GET
+                                           : op == KFILE_LISTXATTR ? KXATTR_LIST : KXATTR_REMOVE;
+            return file->ops->xattr(file->metadata, operation, name, buffer, size, (unsigned)args[4]);
+        }
+    }
+    KernelPath path;
+    int nofollow;
+    int error = xattr_file(files, memory, args, &path, &nofollow);
+    if (error) return error;
+    if (restricted) error = sandbox_metadata_path(KERNEL_DARWIN_SANDBOX_WRITE_XATTR, &path, &nofollow, name);
+    if (!error && restricted_acl) error = sandbox_metadata_path(KERNEL_DARWIN_SANDBOX_WRITE_ACL, &path, &nofollow, NULL);
+    if (!error && restricted_list) error = sandbox_metadata_path(KERNEL_DARWIN_SANDBOX_READ_XATTR, &path, &nofollow, NULL);
+    if (error) {
+        kernel_path_release(&path);
+        return error;
+    }
+    const KernelFsOps *ops = path.mount->ops;
+    void *fs = path.mount->fs;
+    result = -LINUX_EOPNOTSUPP;
+    switch (op) {
+    case KFILE_SETXATTR:
+        if (read_only(&path)) result = -LINUX_EROFS;
+        else if (ops->setxattr) result = ops->setxattr(fs, path.node, path.rest, nofollow, name, buffer, size, (int)args[4]);
+        break;
+    case KFILE_GETXATTR:
+        result = get_path_xattr(files, &path, name, buffer, size);
+        break;
+    case KFILE_LISTXATTR:
+        if (ops->listxattr) result = ops->listxattr(fs, path.node, path.rest, nofollow, (char *)buffer, size);
+        break;
+    default:
+        if (read_only(&path)) result = -LINUX_EROFS;
+        else if (ops->removexattr) result = ops->removexattr(fs, path.node, path.rest, nofollow, name);
+        break;
+    }
+    kernel_path_release(&path);
+    return result;
+}
+
+// security.capability (core/task/cred.h), as Linux's commoncap does it around every file system:
+// a value is taken only from a caller with CAP_SETFCAP, revision 2 or 3, and kept with its root id
+// canonical (cap_convert_nscap): revision 2 as it is from the initial user namespace, otherwise
+// revision 3 with the root id the caller named (0 for revision 2) seen from the initial one. Read
+// back (cap_inode_getsecurity), a revision 3 value whose root id is the reader's root reads as
+// revision 2, one whose root id the reader sees as another id with that id, and one the reader
+// cannot see as stored. Removing it takes CAP_SETFCAP too (cap_inode_removexattr).
+static int fcaps_convert_set(unsigned char *value, size_t *size) {
+    if (!kernel_cred_capable(caller(), KERNEL_CAP_SETFCAP)) return -LINUX_EPERM;
+    KernelFileCaps caps;
+    if (kernel_fcaps_decode(value, *size, &caps)) return -LINUX_EINVAL;
+    KernelTask *task = kernel_current;
+    int namespaced = task && kernel_task_cred(task)->user_namespace;
+    if (*size == KERNEL_FCAPS_SIZE_V2 && !namespaced) return 0;
+    uint32_t rootid = task ? kernel_cred_canonical_id(task, KERNEL_UID_MAP, caps.rootid) : caps.rootid;
+    if (rootid == UINT32_MAX) return -LINUX_EINVAL;
+    *size = kernel_fcaps_encode(&caps, 0, rootid, value);
+    return 0;
+}
+
+static size_t fcaps_convert_get(unsigned char *value, size_t size) {
+    KernelFileCaps caps;
+    if (kernel_fcaps_decode(value, size, &caps) || size != KERNEL_FCAPS_SIZE_V3) return size;
+    KernelTask *task = kernel_current;
+    uint32_t root = task ? kernel_cred_canonical_id(task, KERNEL_UID_MAP, 0) : 0;
+    if (caps.rootid == root) return kernel_fcaps_encode(&caps, 1, 0, value);
+    uint32_t seen = task ? kernel_cred_guest_id(task, KERNEL_UID_MAP, caps.rootid) : caps.rootid;
+    if (seen == KERNEL_OVERFLOW_ID && kernel_cred_canonical_id(task, KERNEL_UID_MAP, seen) != caps.rootid)
+        return size; // not an id of the reader's namespace
+    return kernel_fcaps_encode(&caps, 0, seen, value);
+}
+
+static int64_t fcaps_xattr(KernelFiles *files, const GuestMemory *memory, KernelFileCall op, const uint64_t args[6],
+                           unsigned char *buffer, size_t size) {
+    if (op == KFILE_REMOVEXATTR)
+        return kernel_cred_capable(caller(), KERNEL_CAP_SETFCAP)
+                   ? xattr_at(files, memory, op, args, KERNEL_FCAPS_XATTR, buffer, size) : -LINUX_EPERM;
+    if (op == KFILE_SETXATTR) {
+        unsigned char value[KERNEL_FCAPS_MAX];
+        if (size > sizeof(value)) return -LINUX_EINVAL;
+        memcpy(value, buffer, size);
+        int error = fcaps_convert_set(value, &size);
+        return error ? error : xattr_at(files, memory, op, args, KERNEL_FCAPS_XATTR, value, size);
+    }
+    // Read whole, converted, then as much as the caller asked for.
+    unsigned char value[KERNEL_FCAPS_MAX];
+    int64_t got = xattr_at(files, memory, op, args, KERNEL_FCAPS_XATTR, value, sizeof(value));
+    if (got == -LINUX_ERANGE) got = -LINUX_EINVAL; // a stored value longer than any revision
+    if (got < 0) return got;
+    size_t length = fcaps_convert_get(value, (size_t)got);
+    if (size && length > size) return -LINUX_ERANGE;
+    if (size) memcpy(buffer, value, length);
+    return (int64_t)length;
+}
+
 static int64_t sys_xattr(KernelFiles *files, const GuestMemory *memory, KernelFileCall op, const uint64_t args[6]) {
     char name[KXATTR_NAME_MAX + 1] = "";
     int error = op == KFILE_LISTXATTR ? 0 : xattr_name(memory, args[1], name);
@@ -2683,72 +2801,8 @@ static int64_t sys_xattr(KernelFiles *files, const GuestMemory *memory, KernelFi
         free(buffer);
         return -LINUX_EPERM;
     }
-    int64_t result;
-    const int writing = op == KFILE_SETXATTR || op == KFILE_REMOVEXATTR;
-    const int restricted = writing && sandbox_named_path_access(KERNEL_DARWIN_SANDBOX_WRITE_XATTR, NULL, 0, name);
-    const int restricted_list = op == KFILE_LISTXATTR && sandbox_path_access(KERNEL_DARWIN_SANDBOX_READ_XATTR, NULL, 0);
-    // These attributes may change an ACL on the filesystem backing the guest path.
-    const int acl = writing && (!strcmp(name, "com.apple.system.Security") ||
-        !strcmp(name, "system.posix_acl_access") || !strcmp(name, "system.posix_acl_default"));
-    const int restricted_acl = acl && sandbox_path_access(KERNEL_DARWIN_SANDBOX_WRITE_ACL, NULL, 0);
-    if (args[5] == KFILE_XATTR_FD) {
-        const GuestFdResource *file = guest_fd_get(files->table, (int)args[0]);
-        if (!file) {
-            result = -LINUX_EBADF;
-            goto finish;
-        }
-        if (op == KFILE_GETXATTR && file->ops && file->ops->getxattr) {
-            result = get_open_xattr(files, file, name, buffer, size);
-            goto finish;
-        }
-        result = sandbox_open_file_access(files, writing ? KERNEL_DARWIN_SANDBOX_WRITE_XATTR
-                                                         : KERNEL_DARWIN_SANDBOX_READ_XATTR, file, NULL, name);
-        if (!result && restricted_acl)
-            result = sandbox_open_file_access(files, KERNEL_DARWIN_SANDBOX_WRITE_ACL, file, NULL, NULL);
-        if (result) goto finish;
-        if (file->ops && file->ops->xattr) {
-            KernelXattrOperation operation = op == KFILE_SETXATTR ? KXATTR_SET : op == KFILE_GETXATTR ? KXATTR_GET
-                                           : op == KFILE_LISTXATTR ? KXATTR_LIST : KXATTR_REMOVE;
-            result = file->ops->xattr(file->metadata, operation, name, buffer, size, (unsigned)args[4]);
-            goto finish;
-        }
-    }
-    KernelPath path;
-    int nofollow;
-    error = xattr_file(files, memory, args, &path, &nofollow);
-    if (error) {
-        free(buffer);
-        return error;
-    }
-    if (restricted) error = sandbox_metadata_path(KERNEL_DARWIN_SANDBOX_WRITE_XATTR, &path, &nofollow, name);
-    if (!error && restricted_acl) error = sandbox_metadata_path(KERNEL_DARWIN_SANDBOX_WRITE_ACL, &path, &nofollow, NULL);
-    if (!error && restricted_list) error = sandbox_metadata_path(KERNEL_DARWIN_SANDBOX_READ_XATTR, &path, &nofollow, NULL);
-    if (error) {
-        kernel_path_release(&path);
-        free(buffer);
-        return error;
-    }
-    const KernelFsOps *ops = path.mount->ops;
-    void *fs = path.mount->fs;
-    result = -LINUX_EOPNOTSUPP;
-    switch (op) {
-    case KFILE_SETXATTR:
-        if (read_only(&path)) result = -LINUX_EROFS;
-        else if (ops->setxattr) result = ops->setxattr(fs, path.node, path.rest, nofollow, name, buffer, size, (int)args[4]);
-        break;
-    case KFILE_GETXATTR:
-        result = get_path_xattr(files, &path, name, buffer, size);
-        break;
-    case KFILE_LISTXATTR:
-        if (ops->listxattr) result = ops->listxattr(fs, path.node, path.rest, nofollow, (char *)buffer, size);
-        break;
-    default:
-        if (read_only(&path)) result = -LINUX_EROFS;
-        else if (ops->removexattr) result = ops->removexattr(fs, path.node, path.rest, nofollow, name);
-        break;
-    }
-    kernel_path_release(&path);
-finish:
+    int64_t result = !strcmp(name, KERNEL_FCAPS_XATTR) ? fcaps_xattr(files, memory, op, args, buffer, size)
+                                                        : xattr_at(files, memory, op, args, name, buffer, size);
     if (result > 0 && size && (op == KFILE_GETXATTR || op == KFILE_LISTXATTR)) {
         if ((size_t)result > size) result = -LINUX_ERANGE;
         else if (put(memory, address, buffer, (size_t)result)) result = -LINUX_EFAULT;
@@ -3404,6 +3458,19 @@ static int64_t transfer_at_position(KernelFiles *files, GuestFdResource resource
 int kernel_file_stat(const GuestFileDescription *file, KernelStat *out) {
     const GuestFdResource *resource = guest_file_resource(file);
     return resource ? stat_resource(resource, out) : -LINUX_EBADF;
+}
+
+int kernel_file_caps(const GuestFileDescription *file, KernelFileCaps *out) {
+    const GuestFdResource *resource = guest_file_resource(file);
+    if (!resource || !resource->ops) return -LINUX_EBADF;
+    unsigned char value[KERNEL_FCAPS_MAX];
+    int64_t size = resource->ops->getxattr
+                       ? resource->ops->getxattr(resource->metadata, KERNEL_FCAPS_XATTR, value, sizeof(value))
+                   : resource->ops->xattr
+                       ? resource->ops->xattr(resource->metadata, KXATTR_GET, KERNEL_FCAPS_XATTR, value, sizeof(value), 0)
+                       : -LINUX_ENODATA;
+    if (size < 0) return (int)size;
+    return kernel_fcaps_decode(value, (size_t)size, out);
 }
 
 int kernel_file_load(GuestFileDescription *file, KernelFileBytes *bytes) {

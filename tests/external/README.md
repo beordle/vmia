@@ -778,7 +778,7 @@ signals, and `exec_binary_test`'s loader corners and `proc_test`'s cases that st
 
 ### The root guard
 
-`gvisor/subsets/guard-root.txt` (335 cases) runs the guest as root: `x86_64-linux-native+root`
+`gvisor/subsets/guard-root.txt` (390 cases) runs the guest as root: `x86_64-linux-native+root`
 against `x86_64-linux-worker-shadow+root` ("Identities"). The guard above cannot see what needs
 root or another user: as nobody those cases skip themselves natively, and before the identities
 were made the same on both sides the worker's guest was root while the native cases ran as nobody.
@@ -811,8 +811,8 @@ and overlay mounts, `/proc/PID/mounts` after `chroot`, a user and mount namespac
 `socket_inet_loopback_test` cases that wait out their 930 s timeout there (and as nobody too): they
 are listed `not-run`, so they count as invalid, and none is in the root guard. The runner of CI is
 not root, so `U` compares the worker with them there; locally, so compared, the worker passed all
-335. Not run on the CI's runner before the
-commit.
+390 (the cases added since the first 335 were each run once natively and three times under the
+worker). Not run on the CI's runner before the commit.
 
 ### Nightly full matrix
 
