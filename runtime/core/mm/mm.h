@@ -365,10 +365,6 @@ typedef int (*MmDiscard)(const MmSpace *space, uint64_t start, uint64_t size, un
                          void *context);
 int mm_advise_discarding(const MmSpace *space, uint64_t start, uint64_t size, uint64_t advice, MmDiscard discard,
                          void *context);
-// The bytes of [start, start + size) that are mapped with (permissions & mask) == value, the
-// main thread's stack included: Linux's total_vm (mask 0) or locked_vm (GUEST_LOCKED) over the
-// whole space (0, UINT64_MAX), or what of a range is PROT_NONE (GUEST_READ | GUEST_WRITE | GUEST_EXEC, 0).
-uint64_t mm_bytes_where(const GuestMemory *memory, uint64_t start, uint64_t size, unsigned mask, unsigned value);
 // RLIMIT_MEMLOCK as the locking calls take it: the soft limit in bytes, MM_LOCK_UNLIMITED for a
 // caller with CAP_IPC_LOCK (whom no limit binds, as Linux's capable() checks).
 #define MM_LOCK_UNLIMITED UINT64_MAX

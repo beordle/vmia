@@ -135,6 +135,11 @@ int guest_next_object(const GuestMemory *memory, size_t *cursor, GuestObjectRefs
 // Legacy bulk loaders can request a writable flat table with room to append.
 void guest_regions_dispose(GuestMemory *memory);
 void guest_regions_copy(const GuestMemory *memory, GuestRegion *out);
+// Linux's total_vm and locked_vm: the bytes mapped, the main thread's stack included, and of them
+// those GUEST_LOCKED. A tree keeps both as sums of its subtrees (MmGapNode), so either costs no
+// walk there; a flat list (short, or a loader's) is summed.
+uint64_t guest_total_vm(const GuestMemory *memory);
+uint64_t guest_locked_vm(const GuestMemory *memory);
 GuestRegion *guest_regions_reserve(GuestMemory *memory, size_t capacity);
 
 typedef struct GuestSwapOps {

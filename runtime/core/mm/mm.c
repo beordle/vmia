@@ -1139,6 +1139,7 @@ static void mark_all_locked(GuestMemory *memory, unsigned set) {
             memory->regions_indexed |= REGION_RECOALESCE;
         *perms = (*perms & ~(unsigned)GUEST_LOCKED) | set;
     }
+    mm_refresh_sums(memory->region_root); // the marks changed in place, under the tree's sums
     memory->stack.permissions = (memory->stack.permissions & ~(unsigned)GUEST_LOCKED) | set;
 }
 
@@ -1150,17 +1151,24 @@ static uint64_t region_bytes_where(const GuestRegion *region, uint64_t start, ui
     return low < high && (region->permissions & mask) == value ? high - low : 0;
 }
 
-uint64_t mm_bytes_where(const GuestMemory *memory, uint64_t start, uint64_t size, unsigned mask, unsigned value) {
+// The bytes of [start, start + size) mapped with (permissions & mask) == value, the main thread's
+// stack included. An ordered list is entered at the first region that ends above `start` and left
+// at the first that begins at `end` or above, so that a range costs what it touches; a loader's
+// unordered list is walked whole.
+static uint64_t range_bytes_where(const GuestMemory *memory, uint64_t start, uint64_t size, unsigned mask,
+                                  unsigned value) {
     uint64_t end = size > UINT64_MAX - start ? UINT64_MAX : start + size;
     uint64_t bytes = memory->stack.size ? region_bytes_where(&memory->stack, start, end, mask, value) : 0;
-    for (const GuestRegion *r = guest_region_next(memory, NULL); r; r = guest_region_next(memory, r))
+    int ordered = region_ordered(memory);
+    const GuestRegion *r = ordered ? region_bound(memory, start, NULL, NULL) : guest_region_next(memory, NULL);
+    for (; r && !(ordered && r->start.value >= end); r = guest_region_next(memory, r))
         bytes += region_bytes_where(r, start, end, mask, value);
     return bytes;
 }
 
 int mm_lock_future_ok(const GuestMemory *memory, uint64_t more, uint64_t limit) {
     if (limit == MM_LOCK_UNLIMITED) return 1;
-    uint64_t locked = mm_bytes_where(memory, 0, UINT64_MAX, GUEST_LOCKED, GUEST_LOCKED);
+    uint64_t locked = guest_locked_vm(memory);
     return more <= limit && locked <= limit - more;
 }
 
@@ -1173,7 +1181,7 @@ int mm_lock(GuestMemory *memory, uint64_t start, uint64_t length, uint64_t flags
     if (!size) return 0;
     if (guest_memory_prefix(memory, (GuestAddress){first}, (size_t)size, 0) != size) return -LINUX_ENOMEM;
     // What is locked in the range already is not counted twice (count_mm_mlocked_page_nr).
-    if (flags && !mm_lock_future_ok(memory, size - mm_bytes_where(memory, first, size, GUEST_LOCKED, GUEST_LOCKED),
+    if (flags && !mm_lock_future_ok(memory, size - range_bytes_where(memory, first, size, GUEST_LOCKED, GUEST_LOCKED),
                                     limit))
         return -LINUX_ENOMEM;
     unsigned set = flags ? GUEST_LOCKED : 0;
@@ -1182,14 +1190,14 @@ int mm_lock(GuestMemory *memory, uint64_t start, uint64_t length, uint64_t flags
         memory->stack.permissions = (memory->stack.permissions & ~(unsigned)GUEST_LOCKED) | set;
     // Populating the range (__mm_populate) fails on a page no access reaches.
     const unsigned access = GUEST_READ | GUEST_WRITE | GUEST_EXEC;
-    if (!error && (flags & MM_LOCK_CURRENT) && !(flags & MM_LOCK_ONFAULT) && mm_bytes_where(memory, first, size, access, 0))
+    if (!error && (flags & MM_LOCK_CURRENT) && !(flags & MM_LOCK_ONFAULT) && range_bytes_where(memory, first, size, access, 0))
         error = -LINUX_ENOMEM;
     return error;
 }
 
 int mm_lock_all(GuestMemory *memory, uint64_t flags, uint64_t limit) {
     if (flags && !limit) return -LINUX_EPERM;
-    if ((flags & MM_LOCK_CURRENT) && limit != MM_LOCK_UNLIMITED && mm_bytes_where(memory, 0, UINT64_MAX, 0, 0) > limit)
+    if ((flags & MM_LOCK_CURRENT) && limit != MM_LOCK_UNLIMITED && guest_total_vm(memory) > limit)
         return -LINUX_ENOMEM;
     memory->default_flags = (memory->default_flags & ~(unsigned)GUEST_LOCKED) |
                             (flags & MM_LOCK_FUTURE ? GUEST_LOCKED : 0);

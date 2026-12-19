@@ -1010,12 +1010,7 @@ static char state_of(const Target *target, const char **name) {
     return *name = "running", 'R';
 }
 
-static uint64_t virtual_size(const GuestMemory *memory) {
-    if (!memory) return 0;
-    uint64_t size = memory->stack.size;
-    for (size_t m = 0; m < memory->region_count; ++m) size += guest_region_at(memory, m)->size;
-    return size;
-}
+static uint64_t virtual_size(const GuestMemory *memory) { return memory ? guest_total_vm(memory) : 0; }
 
 static char *process_stat(const KernelProcFs *fs, const Target *target, size_t *length) {
     const KernelPidRecord *task = &target->view.task, *process = &target->view.process;
@@ -1081,7 +1076,9 @@ static char *process_status(const KernelProcFs *fs, const Target *target, size_t
                              (unsigned long long)cred->cap_effective, (unsigned long long)cred->cap_bounding,
                              (unsigned long long)cred->cap_ambient, (unsigned)cred->no_new_privs);
     if (!failed && target->own && target->view.process.state != KERNEL_PID_ZOMBIE)
-        failed = text_append(&text, "VmSize:\t%llu kB\n", (unsigned long long)(virtual_size(own_memory(fs)) / 1024));
+        failed = text_append(&text, "VmSize:\t%llu kB\nVmLck:\t%llu kB\n",
+                             (unsigned long long)(virtual_size(own_memory(fs)) / 1024),
+                             (unsigned long long)(own_memory(fs) ? guest_locked_vm(own_memory(fs)) / 1024 : 0));
     if (!failed && target->view.process.state != KERNEL_PID_ZOMBIE)
         failed = text_append(&text, "VmRSS:\t%llu kB\n", (unsigned long long)(target->view.resident / 1024));
     if (!failed) failed = text_append(&text, "Threads:\t%d\n", target->view.threads);
