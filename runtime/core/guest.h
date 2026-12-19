@@ -121,6 +121,17 @@ static inline const GuestRegion *guest_region_at(const GuestMemory *memory, size
 // Start with NULL. Do not keep a cursor across an edit.
 const GuestRegion *guest_region_next(const GuestMemory *memory, const GuestRegion *current);
 
+// The regions that meet [start, end), one after another: start with NULL, pass the last one back,
+// NULL when there are no more. Where MM keeps the regions ordered (every Linux and Windows worker)
+// they come in address order, the first found by a descent of the tree (or a binary search of the
+// flat list) and each next one in a step, so a range costs its own regions and a logarithm, not the
+// whole list; an unordered list (some Darwin and wasm32 spaces) is walked whole. Under the MM
+// lock, as guest_region_next; do not keep a cursor across an edit.
+const GuestRegion *guest_region_overlapping(const GuestMemory *memory, uint64_t start, uint64_t end,
+                                            const GuestRegion *current);
+// The region that holds `address`, or NULL (guest_region_overlapping of its byte).
+const GuestRegion *guest_region_find(const GuestMemory *memory, uint64_t address);
+
 // VMA counts, not process holds. An inherited writable view must
 // satisfy both conditions on the same mapping.
 typedef struct {

@@ -305,7 +305,7 @@ static void check_pi(void) {
     guest.entries[2] = (__typeof__(guest.entries[2])){.word = OWNER};
     guest.head = (__typeof__(guest.head)){.next = (uintptr_t)&guest.entries[0], .offset = offset,
                                           .pending = (uintptr_t)&guest.entries[2]};
-    kernel_futex_exit_robust_list(&pi_words, &memory, head, OTHER);
+    kernel_futex_exit_robust_list(&pi_words, &memory, head, OTHER, 8);
     CHECK_EQ(guest.entries[0].word, KERNEL_FUTEX_OWNER_DIED);
     CHECK_EQ(guest.entries[1].word, KERNEL_FUTEX_OWNER_DIED | KERNEL_FUTEX_WAITERS);
     CHECK_EQ(guest.entries[2].word, (uint32_t)OWNER);

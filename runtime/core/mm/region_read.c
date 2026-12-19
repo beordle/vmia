@@ -1,7 +1,7 @@
 // The region list's readers that core/guest.h declares (guest_region_at, guest_region_next,
-// guest_regions_copy): they walk the tree gap_tree.c keeps, and need nothing of its edits, so that
+// guest_region_overlapping, guest_region_find, guest_regions_copy): they walk the tree gap_tree.c keeps, and need nothing of its edits, so that
 // a reader of guest memory (the shadow engines, their tests) links them without core/mm's allocator.
-#include "core/mm/gap_tree.h"
+#include "core/mm/region_index.h"
 
 #include <string.h>
 
@@ -24,4 +24,23 @@ void guest_regions_copy(const GuestMemory *memory, GuestRegion *out) {
     if (memory->region_root) {
         for (const MmGapNode *p = gap_at(memory->region_root, 0); p; p = p->next) *out++ = p->region;
     } else if (memory->region_count) memcpy(out, memory->regions, memory->region_count * sizeof(*out));
+}
+
+const GuestRegion *guest_region_overlapping(const GuestMemory *memory, uint64_t start, uint64_t end,
+                                            const GuestRegion *current) {
+    if (start >= end) return NULL;
+    if (region_ordered(memory)) {
+        // The first region whose end lies above `start`; after it, the list in order until one
+        // starts at or past `end`.
+        const GuestRegion *r = current ? guest_region_next(memory, current) : region_bound(memory, start, NULL, NULL);
+        return r && r->start.value < end ? r : NULL;
+    }
+    for (const GuestRegion *r = guest_region_next(memory, current); r; r = guest_region_next(memory, r))
+        if (r->start.value < end && r->start.value + r->size > start) return r;
+    return NULL;
+}
+
+const GuestRegion *guest_region_find(const GuestMemory *memory, uint64_t address) {
+    const GuestRegion *r = guest_region_overlapping(memory, address, address == UINT64_MAX ? address : address + 1, NULL);
+    return r && address - r->start.value < r->size ? r : NULL;
 }

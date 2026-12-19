@@ -5,6 +5,7 @@
 # links and the owners (runtime/refactor/43-android-devices.md, "x86-64 ReDroid 在 Linux shadow 上").
 # VMIA_ANDROID_BOOT_SECONDS bounds the wait for sys.boot_completed (default 300).
 # VMIA_ANDROID_STABLE_SECONDS reads it again after this many seconds (default 20).
+# VMIA_ANDROID_RUN_OPTIONS adds options to the instance's `vmia run` (--debug shadow-perfmap, ...).
 # The state directory it prints keeps boot.log, logcat.log and the copies it ran.
 set -eu
 if [ "$#" -ne 2 ]; then
@@ -52,7 +53,8 @@ for name in ('default.prop', 'build.prop'):
     path.write_text(text)
 pack_rootfs(root, state / 'init.pack', ['.'])
 PY
-"$vmia" run --name redroid \
+# shellcheck disable=SC2086 # the options are words
+"$vmia" run --name redroid ${VMIA_ANDROID_RUN_OPTIONS:-} \
     --root "$state/init.pack:rw" -v "$state/system:/system:immutable" -v "$state/vendor:/vendor:immutable" \
     -v "$state/probe:/boot-probe:ro" /boot-probe/launch-tmpfs-init /init androidboot.hardware=redroid \
     >"$state/boot.log" 2>&1 &

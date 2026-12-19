@@ -327,7 +327,7 @@ typedef struct KernelCloneArgs {
 
 **区域查询索引（[`region_index.h`](../core/mm/region_index.h)）。** 合并时校验区域有序、不重叠、长度非零且末端不回绕。验证通过的区域按末端严格递增。`region_bound` 一次查找首个末端大于目标地址的区域及其序号，调用方再核对起点和权限。独立栈先单独检查。重叠的加载器条目仍逐项检查，前一项权限不足时后面可能有可用映射。
 
-小表使用数组。已验证的表达到 16 项时转为 AVL 树，直到清空或显式交还批量加载器。首次建树分配失败时保留数组，对已验证的大数组仍可二分。用 `guest_region_at` 按序号查找，用 `guest_region_next` 顺序遍历。指针仅在持锁且未发生编辑时有效。需要连续存储的加载器通过 `guest_regions_reserve` 取得未验证的数组，快照和跨进程传输只复制映射内容，不传树链接。
+小表使用数组。已验证的表达到 16 项时转为 AVL 树，直到清空或显式交还批量加载器。首次建树分配失败时保留数组，对已验证的大数组仍可二分。用 `guest_region_at` 按序号查找，用 `guest_region_next` 顺序遍历。按地址找区域用 `guest_region_find`，找与一段范围相交的区域用 `guest_region_overlapping`（`core/mm/region_read.c`）：表有序时先经 `region_bound` 下降一次，之后沿后继逐项，到范围末端为止，代价是 O(log n + 命中数)；无序表（部分 Darwin 与 wasm32 空间）逐项检查，结果相同。core 之外（影子引擎的写监视、失效、故障报告）不再自己按序号扫描整个表：以前 `for (i < region_count) guest_region_at(i)` 在树上每取一项就是一次 O(log n) 下降，ReDroid 开机时（ART 进程有两千多个映射）这一项占实例 CPU 的 13.6%，主要来自每次学习共享代码块时的 `shadow_watch_arm_shared` 和每次 `mprotect`/`munmap`/`mmap` 的失效；换成上面两个查询后降到 1.2%（`perf record -a` 全系统采样，4 核共用机器）。共享代码页找对象的可写视图前，先看 core 的对象引用计数（`guest_object_refs`，哈希表）：没有可能可写的视图就不遍历。指针仅在持锁且未发生编辑时有效。需要连续存储的加载器通过 `guest_regions_reserve` 取得未验证的数组，快照和跨进程传输只复制映射内容，不传树链接。
 
 **通用虚拟地址分配器（[`placement.h`](../core/mm/placement.h)、[`placement.c`](../core/mm/placement.c)）。** `mm_allocate` 在调用方持有的地址空间锁下读取区域表和独立栈。它只分配虚拟地址范围，物理页、页表和批量映射由后端管理。
 

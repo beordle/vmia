@@ -1091,6 +1091,60 @@ static void external_regions(void) {
     CHECK(m.regions_index_disabled);
 }
 
+// guest_region_overlapping and guest_region_find against a walk of every region, on the three
+// forms a region list takes: MM's tree, a short ordered flat list, and a list MM does not order.
+static void check_queries(const GuestMemory *m, uint64_t limit) {
+    for (uint64_t start = 0; start < limit; start += PAGE / 2)
+        for (uint64_t length = 1; length <= 6 * PAGE; length += PAGE / 2 + 1) {
+            uint64_t end = start + length;
+            size_t expected = 0, seen = 0;
+            for (const GuestRegion *r = guest_region_next(m, NULL); r; r = guest_region_next(m, r))
+                expected += r->start.value < end && r->start.value + r->size > start;
+            uint64_t last = 0;
+            for (const GuestRegion *r = guest_region_overlapping(m, start, end, NULL); r;
+                 r = guest_region_overlapping(m, start, end, r)) {
+                CHECK(r->start.value < end && r->start.value + r->size > start);
+                if (m->regions_indexed) CHECK(r->start.value >= last); // address order
+                last = r->start.value;
+                ++seen;
+            }
+            CHECK_EQ(seen, expected);
+        }
+    for (uint64_t at = 0; at < limit; at += PAGE / 4) {
+        const GuestRegion *holder = NULL;
+        for (const GuestRegion *r = guest_region_next(m, NULL); r && !holder; r = guest_region_next(m, r))
+            if (at - r->start.value < r->size) holder = r;
+        CHECK(guest_region_find(m, at) == holder);
+    }
+    CHECK(!guest_region_overlapping(m, 5 * PAGE, 5 * PAGE, NULL));
+}
+
+static void region_queries(void) {
+    GuestMemory tree = empty();
+    for (unsigned i = 0; i < 40; ++i)
+        CHECK_EQ(mm_record_map(&tree, (3 * i + 1) * PAGE, (i % 3 + 1) * PAGE, i % 2 ? RW : RX), 0);
+    CHECK(tree.region_root != NULL);
+    check_queries(&tree, 125 * PAGE);
+    guest_regions_dispose(&tree);
+
+    GuestMemory flat = empty();
+    for (unsigned i = 0; i < 4; ++i) CHECK_EQ(mm_record_map(&flat, (4 * i + 2) * PAGE, 2 * PAGE, RW), 0);
+    check_queries(&flat, 20 * PAGE);
+    guest_regions_dispose(&flat);
+
+    GuestMemory loose = empty();
+    loose.regions_index_disabled = 1;
+    for (unsigned i = 0; i < 20; ++i) CHECK_EQ(mm_record_map(&loose, (2 * i + 1) * PAGE, PAGE, RW), 0);
+    if (loose.regions) {
+        GuestRegion first = loose.regions[0];
+        loose.regions[0] = loose.regions[19];
+        loose.regions[19] = first;
+    }
+    CHECK(!loose.regions_indexed);
+    check_queries(&loose, 42 * PAGE);
+    guest_regions_dispose(&loose);
+}
+
 static void dense_search(void) {
     GuestMemory m = empty();
     for (int i = 0; i < 128; ++i)
@@ -1390,6 +1444,7 @@ static void shared_library_hints(void) {
 
 int main(void) {
     mapping_lifetime();
+    region_queries();
     GuestMemory memory = empty();
 
     // A map over a hole adds one region.

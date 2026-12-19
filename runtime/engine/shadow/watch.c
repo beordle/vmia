@@ -83,10 +83,7 @@ void shadow_watch_init(ShadowWatch *w, const ShadowWatchOps *ops, void *engine, 
 
 // The region of guest memory that holds `address`, or NULL.
 static const GuestRegion *region_at(const ShadowWatch *w, uint64_t address) {
-    const GuestMemory *memory = w->memory;
-    for (size_t i = 0; i < memory->region_count; ++i)
-        if (address - guest_region_at(memory, i)->start.value < guest_region_at(memory, i)->size) return guest_region_at(memory, i);
-    return NULL;
+    return guest_region_find(w->memory, address);
 }
 
 // The record of `page`, protected (or left released in a host write scope). NULL without memory, or
@@ -301,15 +298,16 @@ static int arm_anonymous(ShadowWatch *w) {
     if (w->anonymous_armed || w->host_writers) return 0;
     const GuestMemory *memory = w->memory;
     size_t count = 0;
-    for (size_t i = 0; i < memory->region_count; ++i) count += !!(guest_region_at(memory, i)->permissions & GUEST_SHARED);
+    for (const GuestRegion *r = guest_region_next(memory, NULL); r; r = guest_region_next(memory, r))
+        count += !!(r->permissions & GUEST_SHARED);
     GuestRegion *list = realloc(w->anonymous_shared, (count ? count : 1) * sizeof(*list));
     if (!list) return -1;
     w->anonymous_shared = list;
     w->anonymous_shared_count = 0;
-    for (size_t i = 0; i < memory->region_count; ++i)
-        if (guest_region_at(memory, i)->permissions & GUEST_SHARED) {
+    for (const GuestRegion *r = guest_region_next(memory, NULL); r; r = guest_region_next(memory, r))
+        if (r->permissions & GUEST_SHARED) {
             assert(w->anonymous_shared_count < count); // the regions counted just above
-            list[w->anonymous_shared_count++] = *guest_region_at(memory, i);
+            list[w->anonymous_shared_count++] = *r;
         }
     protect_regions(w, list, w->anonymous_shared_count, 0);
     w->anonymous_armed = 1;
@@ -364,10 +362,11 @@ static int arm_shared(ShadowWatch *w, uint64_t address) {
         *slot = s;
         ++w->shared_count;
     }
-    // Its writable views, wherever they are mapped.
+    // Its writable views, wherever they are mapped: none where no view of the object may be
+    // writable (core's count of its mappings, without a walk).
     const GuestMemory *memory = w->memory;
-    for (size_t i = 0; i < memory->region_count; ++i) {
-        const GuestRegion *view = guest_region_at(memory, i);
+    if (!guest_object_refs(memory, code->object).writable) return 0;
+    for (const GuestRegion *view = guest_region_next(memory, NULL); view; view = guest_region_next(memory, view)) {
         if ((view->permissions & (GUEST_SHARED | GUEST_WRITE)) != (GUEST_SHARED | GUEST_WRITE) ||
             !kernel_object_same(view->object, code->object) || offset < view->offset ||
             offset - view->offset >= view->size)
@@ -530,10 +529,9 @@ void shadow_watch_changed(ShadowWatch *w, uint64_t start, uint64_t size, int res
         const GuestMemory *memory = w->memory;
         uint64_t covered = 0;
         int all = 0;
-        for (size_t i = 0; i < memory->region_count && !all; ++i) {
-            const GuestRegion *r = guest_region_at(memory, i);
+        for (const GuestRegion *r = guest_region_overlapping(memory, start, end, NULL); r && !all;
+             r = guest_region_overlapping(memory, start, end, r)) {
             uint64_t r_end = r->start.value + r->size;
-            if (r->start.value >= end || r_end <= start) continue;
             uint64_t lo = r->start.value > start ? r->start.value : start, hi = r_end < end ? r_end : end;
             covered += hi - lo;
             if (r->permissions & GUEST_SHARED) {

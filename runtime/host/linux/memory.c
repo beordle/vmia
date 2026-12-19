@@ -254,8 +254,8 @@ void linux_memory_reset(LinuxAddressSpace *space) {
 }
 
 int linux_memory_shared(const LinuxAddressSpace *space) {
-    for (size_t i = 0; i < space->memory.region_count; ++i)
-        if (guest_region_at(&space->memory, i)->permissions & GUEST_SHARED) return 1;
+    for (const GuestRegion *r = guest_region_next(&space->memory, NULL); r; r = guest_region_next(&space->memory, r))
+        if (r->permissions & GUEST_SHARED) return 1;
     return 0;
 }
 
