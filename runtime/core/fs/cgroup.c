@@ -630,7 +630,7 @@ static int store(const View *view, int node, unsigned f, const char *text) {
         return 0;
     case K_MAX:
         if (!strcmp(text, "max")) value = INT64_MAX;
-        else if ((error = parse_integer(text, &value)) || value < 0) return -LINUX_EINVAL;
+        else if (parse_integer(text, &value) || value < 0) return -LINUX_EINVAL;
         n->values[file->slot] = value;
         return 0;
     case K_CPUS:
@@ -683,10 +683,10 @@ static int64_t cg_pread(void *object, void *buffer, size_t length, int64_t offse
         return -LINUX_EINVAL;
     if (!offset || !open->text) { // seq_file: a read from the start generates the text anew
         lock(open->view.instance);
-        char *text = still_there(open) ? show(&open->view, open->node, (unsigned)open->file, &open->length) : NULL;
-        int gone = !still_there(open);
+        int there = still_there(open);
+        char *text = there ? show(&open->view, open->node, (unsigned)open->file, &open->length) : NULL;
         unlock(open->view.instance);
-        if (gone) return -LINUX_ENODEV;
+        if (!there) return -LINUX_ENODEV;
         if (!text) return -LINUX_ENOMEM;
         free(open->text);
         open->text = text;

@@ -925,9 +925,15 @@ static int sync_request(const KernelBinderTransaction *tx) { return !tx->one_way
 static int in_flight(uint8_t state) { return state == TX_QUEUED || state == TX_DELIVERED; }
 
 // One-way calls to a node, or to the context manager's handle, wait in its asynchronous queue
-// while another one is queued or its buffer is live (Linux's has_async_transaction).
-static KernelBinderNode *async_node(KernelBinder *binder, const KernelBinderTransaction *tx) {
-    return tx->node ? &binder->nodes[tx->node - 1] : NULL;
+// while another one is queued or its buffer is live (Linux's has_async_transaction): the node's,
+// or the target process's for the context manager (tx->node 0). Chosen by tx->node, not by
+// whether a node's address is NULL, which an element of the table never is.
+static uint8_t *async_busy(KernelBinder *binder, const KernelBinderTransaction *tx) {
+    return tx->node ? &binder->nodes[tx->node - 1].async_busy : &binder->procs[tx->to - 1].async_busy;
+}
+
+static KernelBinderList *async_queue(KernelBinder *binder, const KernelBinderTransaction *tx) {
+    return tx->node ? &binder->nodes[tx->node - 1].async : &binder->procs[tx->to - 1].async;
 }
 
 static void queue_work(KernelBinder *binder, KernelBinderTransaction *tx) {
@@ -939,11 +945,9 @@ static void queue_work(KernelBinder *binder, KernelBinderTransaction *tx) {
         return;
     }
     if (tx->one_way) {
-        KernelBinderNode *node = async_node(binder, tx);
-        uint8_t *busy = node ? &node->async_busy : &binder->procs[tx->to - 1].async_busy;
+        uint8_t *busy = async_busy(binder, tx);
         if (*busy) {
-            uint32_t list = node ? BINDER_REF(LIST_NODE_ASYNC, (uint32_t)(node - binder->nodes))
-                                 : BINDER_REF(LIST_PROC_ASYNC, tx->to - 1);
+            uint32_t list = tx->node ? BINDER_REF(LIST_NODE_ASYNC, tx->node - 1) : BINDER_REF(LIST_PROC_ASYNC, tx->to - 1);
             work_insert(binder, list, ref);
             return;
         }
@@ -956,14 +960,11 @@ static void queue_work(KernelBinder *binder, KernelBinderTransaction *tx) {
 // The one-way call that kept its target's queue busy is gone: the next one goes to the end of the
 // process's todo, as binder_free_buf moves the head of async_todo.
 static void async_release(KernelBinder *binder, KernelBinderTransaction *tx) {
-    KernelBinderNode *node = async_node(binder, tx);
     KernelBinderProc *proc = &binder->procs[tx->to - 1];
-    KernelBinderList *queue = node ? &node->async : &proc->async;
-    uint32_t next = queue->head;
+    uint32_t next = async_queue(binder, tx)->head;
     tx->async_holder = 0;
     if (!next) {
-        if (node) node->async_busy = 0;
-        else proc->async_busy = 0;
+        *async_busy(binder, tx) = 0;
         return;
     }
     work_remove(binder, next);

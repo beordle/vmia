@@ -1111,7 +1111,8 @@ void linux_hybrid_on_fault_c(int signal, siginfo_t *info, void *context) {
     if (engine.trace_faults && signal == SIGSEGV) {
         // "... at host PC 0x... (0x... into the worker's image), address 0x..., in a guest thread":
         // formatted by hand. The image's offset is what addr2line takes.
-        extern const char __ehdr_start[];
+        // The linker defines it (the image's ELF header); its name is the linker's, not one to choose.
+        extern const char __ehdr_start[]; // NOLINT(bugprone-reserved-identifier): defined by the linker
         char message[200];
         size_t n = 0;
         const char *parts[] = {"vmia-x86-shadow: unhandled host SIGSEGV at host PC ", " (", " into the image), address ",
