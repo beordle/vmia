@@ -23,6 +23,13 @@ The first public development line. Everything below is new to users of this repo
   `hidepid=` (0, 1, 2, 4, or `off`, `noaccess`, `invisible`, `ptraceable`) and `gid=`: other users'
   processes are unreadable or invisible unless the reader is in that group or may ptrace them; the
   options show in `/proc/mounts` and `mountinfo`.
+- `/proc/zoneinfo` and `/proc/vmstat`, and `/proc/meminfo` with all of Linux's lines, from the
+  instance's memory (8 GiB in one zone, with Linux's watermarks for that size): Android's lmkd can
+  read free memory when a pressure event comes. `/proc/pressure/memory` (PSI triggers) is there on
+  every engine without a pager of the instance's, the shadow engine's included; nothing in the
+  instance reclaims, so its totals stay 0 and no trigger fires.
+- debugfs's `tracing` directory is tracefs, as Linux's automount makes it: Android 10's atrace
+  (libcutils), which opens only `/sys/kernel/debug/tracing/trace_marker`, finds it.
 - `/proc/PID/root`, the magic link to the process's root directory, as Linux has it: a path
   through it is resolved from the root, through the mount table.
 - File capabilities (`security.capability`), as Linux has them: with `--allow-setuid` (vmia's

@@ -736,15 +736,26 @@ static int trace_ring_file(const char *full) {
     return instance && instance->trace ? kernel_trace_file_named(full) : -1;
 }
 
-static int tracefs_open(void *fs, KernelFsNode dir, const char *path, uint64_t flags, uint32_t mode,
-                        const KernelNewOwner *owner, KernelOpened *out) {
-    (void)owner; // a file system that keeps no owners of its own
-    (void)fs; (void)mode;
-    char full[KERNEL_PATH_MAX], text[2048];
-    int error = kernel_generated_path(dir, path, full, sizeof(full));
-    if (error) return error;
+// The listing of a directory of tracefs, made as file system `fs_ops` at `fs` makes it: at `path`
+// there, which is `inside` (the path in tracefs) below `base` ("" for tracefs itself).
+static int trace_listing(const KernelFsOps *fs_ops, const void *fs, const char *base, const char *inside,
+                         KernelDirEntry *entries, size_t count, uint64_t ino, uint64_t flags, KernelOpened *out) {
+    char path[KERNEL_PATH_MAX];
+    int length = snprintf(path, sizeof(path), "%s%s%s", base, *base && *inside ? "/" : "", inside);
+    if (length < 0 || (size_t)length >= sizeof(path)) {
+        free(entries);
+        return -LINUX_ENAMETOOLONG;
+    }
+    return kernel_listing_open(fs_ops, fs, path, entries, count, ino, TRACEFS_MAGIC, flags, out);
+}
+
+// tracefs's file `full` (its path in tracefs), whose directories are `fs_ops`'s at `fs` below `base`:
+// tracefs's own (base "") or debugfs's "tracing" (kernel_tracefs_open_below).
+static int trace_open_in(const KernelFsOps *fs_ops, const void *fs, const char *base, const char *full,
+                         uint64_t flags, KernelOpened *out) {
+    char text[2048];
     int ring = trace_ring_file(full);
-    if (ring >= 0) return kernel_trace_open(trace_instance(), ring, flags, out);
+    if (ring >= 0) return kernel_trace_open_below(trace_instance(), ring, flags, *base != 0, out);
     if (!*full) { // the top directory lists what it has
         if (flags & KOPEN_CREAT) return -LINUX_EISDIR;
         static const KernelDirEntry entries[] = {{".", 3500, KERNEL_DT_DIR}, {"..", 3500, KERNEL_DT_DIR},
@@ -755,13 +766,28 @@ static int tracefs_open(void *fs, KernelFsNode dir, const char *path, uint64_t f
         KernelDirEntry *listing = calloc(count, sizeof(*listing));
         if (!listing) return -LINUX_ENOMEM;
         memcpy(listing, entries, count * sizeof(*listing));
-        return kernel_listing_open(&kernel_tracefs_ops, trace_entries, full, listing, count, 3500, TRACEFS_MAGIC, flags,
-                                   out);
+        return trace_listing(fs_ops, fs, base, full, listing, count, 3500, flags, out);
     }
     size_t length;
     uint64_t ino;
-    if (syscall_format(full, text, &length, &ino))
-        return open_entry(&kernel_tracefs_ops, trace_entries, TRACE_COUNT, TRACEFS_MAGIC, dir, path, flags, out);
+    if (syscall_format(full, text, &length, &ino)) {
+        const Entry *entry = NULL;
+        for (size_t i = 0; i < TRACE_COUNT && !entry; ++i)
+            if (!strcmp(trace_entries[i].path, full)) entry = &trace_entries[i];
+        if (!entry) return -LINUX_ENOENT;
+        if (flags & KOPEN_CREAT) return -LINUX_EACCES;
+        if (entry->generate) {
+            char *data = entry->generate(&length);
+            if (!data) return -LINUX_ENOMEM;
+            return kernel_blob_open(&kernel_tracefs_ops, NULL, data, length, entry->ino, TRACEFS_MAGIC, flags, out);
+        }
+        // Directories are only stat'ed and used as a dirfd; their listing is empty.
+        KernelDirEntry *listing = calloc(2, sizeof(*listing));
+        if (!listing) return -LINUX_ENOMEM;
+        listing[0] = (KernelDirEntry){".", entry->ino, KERNEL_DT_DIR};
+        listing[1] = (KernelDirEntry){"..", entry->ino, KERNEL_DT_DIR};
+        return trace_listing(fs_ops, fs, base, full, listing, 2, entry->ino, flags, out);
+    }
     if (flags & KOPEN_CREAT) return -LINUX_EACCES;
     if (!length) {
         KernelDirEntry *listing = calloc(3, sizeof(*listing));
@@ -769,10 +795,25 @@ static int tracefs_open(void *fs, KernelFsNode dir, const char *path, uint64_t f
         listing[0] = (KernelDirEntry){".", ino, KERNEL_DT_DIR};
         listing[1] = (KernelDirEntry){"..", 3509, KERNEL_DT_DIR};
         listing[2] = (KernelDirEntry){"format", ino + 1, KERNEL_DT_REG};
-        return kernel_listing_open(&kernel_tracefs_ops, trace_entries, full, listing, 3, ino, TRACEFS_MAGIC, flags, out);
+        return trace_listing(fs_ops, fs, base, full, listing, 3, ino, flags, out);
     }
     char *data = copy_text(text, &length);
     return data ? kernel_blob_open(&kernel_tracefs_ops, NULL, data, length, ino, TRACEFS_MAGIC, flags, out) : -LINUX_ENOMEM;
+}
+
+static int tracefs_open(void *fs, KernelFsNode dir, const char *path, uint64_t flags, uint32_t mode,
+                        const KernelNewOwner *owner, KernelOpened *out) {
+    (void)owner; // a file system that keeps no owners of its own
+    (void)fs; (void)mode;
+    char full[KERNEL_PATH_MAX];
+    int error = kernel_generated_path(dir, path, full, sizeof(full));
+    if (error) return error;
+    return trace_open_in(&kernel_tracefs_ops, trace_entries, "", full, flags, out);
+}
+
+int kernel_tracefs_open_below(const KernelFsOps *fs_ops, const void *fs, const char *base, const char *path,
+                              uint64_t flags, KernelOpened *out) {
+    return trace_open_in(fs_ops, fs, base, path, flags, out);
 }
 
 static int tracefs_stat(void *fs, KernelFsNode dir, const char *path, int nofollow, KernelStat *out) {
@@ -824,7 +865,8 @@ static int tracefs_node_of(void *fs, const GuestFdResource *file, KernelFsNode *
 
 static int tracefs_describe_file(void *fs, const GuestFdResource *file, char *out, size_t cap) {
     (void)fs;
-    return kernel_generated_describe_file((void *)trace_entries, file, out, cap);
+    int error = kernel_generated_describe_file((void *)trace_entries, file, out, cap);
+    return error == -LINUX_ENOENT ? kernel_trace_describe(file, 0, out, cap) : error;
 }
 
 // Nothing of its own to keep, as sysfs: every file is made from the system call table when opened.

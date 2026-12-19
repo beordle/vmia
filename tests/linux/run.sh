@@ -207,7 +207,10 @@ fi
 "$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror "$here/../android/reboot.c" -o "$out/android-reboot"
 "$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror -pthread "$here/../android/cgroup.c" -o "$out/android-cgroup"
 "$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror "$here/../android/tracefs.c" -o "$out/android-tracefs"
+"$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror "$here/../android/debugfs_tracing.c" -o "$out/android-debugfs-tracing"
 "$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror "$here/../android/memcg_events.c" -o "$out/android-memcg-events"
+"$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror "$here/../android/memory_report.c" -o "$out/android-memory-report"
+"$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror "$here/../android/psi_memory.c" -o "$out/android-psi-memory"
 "$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror "$here/clock_set.c" -o "$out/clock_set"
 "$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror "$here/../android/clone_process_shared.c" -o "$out/android-clone-process-shared"
 "$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror -pthread "$here/../android/futex_private_process.c" -o "$out/android-futex-private-process"
@@ -486,7 +489,13 @@ expect ioprio-host 0 timeout 30 "$out/android-ioprio"
 expect cgroup-host 0 timeout 30 "$out/android-cgroup"
 # Root on the host mounts tracefs of its own and writes markers into the machine's buffer; otherwise it skips.
 expect tracefs-host 0 timeout 30 "$out/android-tracefs"
+# Root on the host mounts debugfs of its own; its "tracing" is tracefs (the machine's buffer).
+expect debugfs-tracing-host 0 timeout 30 "$out/android-debugfs-tracing"
 expect memcg-events-host 0 timeout 30 "$out/android-memcg-events"
+# lmkd's view of memory: meminfo, zoneinfo, vmstat and PSI triggers (a root without
+# CAP_SYS_RESOURCE, a container's, is checked as unprivileged).
+expect memory-report-host 0 timeout 30 "$out/android-memory-report"
+expect psi-memory-host 0 timeout 30 "$out/android-psi-memory"
 # The host's own log is only read: "own" (reading it away, clearing it) is the instance's alone.
 expect syslog-host 0 timeout 30 "$out/android-syslog"
 # Natively only PID namespaces of its own reboot (their init ends as by SIGHUP or SIGINT).
@@ -524,8 +533,14 @@ expect shadow-android-cgroup 0 timeout 60 $run --user 0 --root / "$out/android-c
 expect_line shadow-android-cgroup stdout PASSED
 expect shadow-android-tracefs 0 timeout 60 $run --user 0 --root / "$out/android-tracefs" strict
 expect_line shadow-android-tracefs stdout PASSED
+expect shadow-android-debugfs-tracing 0 timeout 60 $run --user 0 --root / "$out/android-debugfs-tracing" strict
+expect_line shadow-android-debugfs-tracing stdout PASSED
 expect shadow-android-memcg-events 0 timeout 60 $run --user 0 --root / "$out/android-memcg-events" strict
 expect_line shadow-android-memcg-events stdout PASSED
+expect shadow-android-memory-report 0 timeout 60 $run --root / "$out/android-memory-report"
+expect_line shadow-android-memory-report stdout PASSED
+expect shadow-android-psi-memory 0 timeout 60 $run --user 0 --root / "$out/android-psi-memory"
+expect_line shadow-android-psi-memory stdout PASSED
 expect shadow-android-reboot 0 timeout 30 $run --user 0 --root / "$out/android-reboot"
 expect_line shadow-android-reboot stdout PASSED
 # A reboot of the instance's own namespace ends the instance as its init: by SIGINT (a power off,

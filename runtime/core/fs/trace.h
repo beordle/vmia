@@ -24,8 +24,9 @@
 //
 // Not done: events (but the syscall formats sysfs.c's tracefs shows for perf), tracers, ftrace,
 // trace_pipe, per_cpu, instances, options, buffer_size_kb (the ring is KERNEL_TRACE_BYTES for
-// the whole instance) and trace_marker_raw; tracefs at /sys/kernel/debug/tracing (Linux mounts it
-// there inside debugfs by itself). A snapshot does not record the ring.
+// the whole instance) and trace_marker_raw. debugfs's "tracing" is tracefs (core/fs/power.c),
+// as Linux's automount makes it, but without a mount of its own in mountinfo. A snapshot does not
+// record the ring.
 
 #include "core/fs/fs.h"
 
@@ -61,6 +62,12 @@ struct Instance;
 int kernel_trace_file_named(const char *name);
 // Opens file `file` of the instance's ring with open(2)'s flags.
 int kernel_trace_open(struct Instance *instance, int file, uint64_t flags, KernelOpened *out);
+// The same, opened below debugfs's "tracing" (`below` nonzero, core/fs/power.c) or at tracefs's top.
+int kernel_trace_open_below(struct Instance *instance, int file, uint64_t flags, int below, KernelOpened *out);
+// The path of `file`, if it is one of the ring's files opened as `below` says: "/NAME" inside tracefs,
+// "/tracing/NAME" inside debugfs (KernelFsOps.describe_file, what /proc/PID/fd names it by, which
+// zygote checks against its list of files a fork may keep open). -LINUX_ENOENT for any other.
+int kernel_trace_describe(const GuestFdResource *file, int below, char *out, size_t cap);
 int kernel_trace_stat(struct Instance *instance, int file, KernelStat *out);
 // chmod (`change_owner` 0) or chown of file `file`.
 int kernel_trace_change(struct Instance *instance, int file, uint32_t uid, uint32_t gid, uint32_t mode,

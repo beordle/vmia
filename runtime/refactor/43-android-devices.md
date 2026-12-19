@@ -409,12 +409,27 @@ file: No such file or directory (2)"。`atrace.rc` 还要 chmod 0222 这两个�
 
 没做：事件（`events/` 下只有原来系统调用的 format）、跟踪器（`current_tracer`、ftrace）、`trace_pipe`、
 `per_cpu/`、`options/`、`buffer_size_kb`、`trace_marker_raw`、`snapshot`、实例（`instances/`）；记录里的
-命令名总是 `<...>`，CPU 总是 0，标志列总是 `.....`。debugfs 没有：`/sys/kernel/debug/tracing` 仍不存在
-（Linux 在 debugfs 里自动挂 tracefs），atrace 找第一个路径即可。环在实例共享内存里，是 transient 的：快照不保存其中的记录（恢复后为空，`tracing_on` 回到 1）。
+命令名总是 `<...>`，CPU 总是 0，标志列总是 `.....`。
+
+debugfs 的 `tracing` 目录就是 tracefs（`core/fs/power.c`），照 Linux 的 `tracing_init_dentry`
+（`debugfs_create_automount("tracing", ...)`）：debugfs 顶层列出它，它下面的打开、stat、statfs
+（`TRACEFS_MAGIC`）、chmod、chown 和作为 dirfd 的 openat 都交给 tracefs，环是同一个。ReDroid 10 的
+libcutils 只开 `/sys/kernel/debug/tracing/trace_marker`（`libcutils.so` 里只有这一个路径），原来每个用到
+atrace 的进程一条 "cutils-trace: Error opening trace file: No such file or directory (2)"，一次开机
+35 条（`--trace=fs` 里每个进程恰好一个 `openat(..., O_WRONLY|O_CLOEXEC) = -2`，并不是只有开机早期）；
+现在 0 条。环的三个文件在 `/proc/PID/fd` 里按打开它的路径显示（`kernel_trace_describe`，原来不论从哪里
+打开都是 `anon_inode:[fd-N]`）：zygote fork 前检查打开的描述符，`/sys/kernel/debug/tracing/trace_marker`
+在它的白名单里，anon_inode 不在，会 "Not whitelisted" 中止。和 Linux 不同的是：Linux 第一次查找时真的挂上 tracefs，mountinfo 里多一行
+`tracefs .../tracing`，这里没有这个挂载，st_dev 也是 debugfs 的。
+
+环在实例共享内存里，是 transient 的：快照不保存其中的记录（恢复后为空，`tracing_on` 回到 1）。
 
 检查在 `tests/android/tracefs.c`（L，`tracefs-host`、`shadow-android-tracefs`）：原生以 root 挂一个 tracefs
 （写进宿主机器自己的环，开头保存、结尾恢复 `tracing_on`），vmia 一遍带 `strict`，并且还写 `/sys/kernel/tracing`。
-原生通过；旧的 vmia "mount tracefs: No such device"；现在通过。
+原生通过；旧的 vmia "mount tracefs: No such device"；现在通过。`tests/android/debugfs_tracing.c`（L，
+`debugfs-tracing-host`、`shadow-android-debugfs-tracing`）挂一个自己的 debugfs，查 `tracing` 在顶层列出、
+是 tracefs、按路径和按 dirfd 都能写 trace_marker、记录在 trace 里（strict 时也在 `/sys/kernel/tracing/trace`
+里）。原生通过；旧的 vmia 在“顶层列出 tracing”一项失败；现在通过。
 
 ### memcg 的事件接口（lmkd）
 
@@ -437,18 +452,72 @@ memory 控制器现在有这三个文件，语义照 Linux 的 memcontrol.c：
 
 实例没有内存回收、没有 OOM 状态、用量恒为 0，这些事件都不会发生，所以注册通过检查后不保存任何东西，eventfd
 永远不会被通知。Linux 在删除带注册的 cgroup 时会通知一次 eventfd，这里没有做。lmkd 收到的是"从来没有内存压力"，
-不会杀进程；HV 模型下的 PSI 见下一节。
+不会杀进程；PSI 见下一小节。
 
 检查在 `tests/android/memcg_events.c`（L）：原生以 root 挂宿主的 memory 层级（宿主拒绝时跳过），vmia 一遍带
 `strict`。在 ReDroid 10 上（手工运行一次）lmkd 打印 "Using vmpressure for memory pressure detection" 后一直在，
 ActivityManager 连上了它（"lmkd data connection established"，不再有 "socket open failed"），这次
 SurfaceFlinger 报 "Boot is finished (13159 ms)"（上一次没有 lmkd 时为 91111 ms，都只跑了一次）。
 
+### lmkd 的内存视图：meminfo、zoneinfo、vmstat 与 PSI
+
+Android 10 的 lmkd（`system/core/lmkd/lmkd.c`）先试 PSI（`ro.lmk.use_psi` 默认真）：libpsi 打开
+`/proc/pressure/memory`，写 `"some 70000 1000000"`、`"some 100000 1000000"`、`"full 70000 1000000"`
+（带结尾的 NUL），每个文件用 epoll 等 `EPOLLPRI`；打不开（"No kernel psi monitor support"）才退回上节的
+vmpressure。收到压力事件后 `mp_event_common` 读 `/proc/meminfo` 和 `/proc/zoneinfo`，任何一个读不了或解析
+失败就 "Failed to get free memory!" 并放弃这次事件；`use_minfree_levels` 时用
+`MemFree − Σ(区的 high + 最大 protection)` 和 `Cached − Shmem − Unevictable − SwapCached` 比
+`sys.lmk.minfree_levels`，决定杀哪个 oom_score_adj 以上的进程（`/proc/PID/statm` 选最大的，
+`kill_heaviest_task`）。原来 shadow 上没有 `/proc/zoneinfo`、`/proc/vmstat`，`/proc/pressure` 只在 4 KiB HV
+上有，meminfo 只有 7 行：lmkd 起得来、注册得上，但任何一次事件都会在读 zoneinfo 时失败。
+
+实例的内存模型（`core/fs/procfs.c` 的 `memory_model`，`sysinfo(2)` 共用 `KERNEL_RAM_KB`）：
+
+- 内存是 8 GiB，一个区（node 0 的 Normal），4 KiB 页；用掉的是各进程发布的驻留量之和
+  （`kernel_ptable_usage`，现在只有 Darwin HV 发布），全算匿名、活跃页；其余是空闲。实例没有自己的页缓存、
+  slab、交换、内核栈（宿主的是宿主的），这些都是 0；事件计数（缺页、回收扫描、oom_kill）也是 0，因为实例里
+  没有东西回收。
+- 区的水位照 Linux 的 `__setup_per_zone_wmarks`：`min_free_kbytes = int_sqrt(16 × lowmem kB)`（限在 128 kB 到
+  256 MiB），low、high 各再加 `max(min/4, managed × 10/10000)`；8 GiB 时 min 2896、low 4993、high 7090 页，
+  protection 全 0。lmkd 的保留量因此和一台 8 GiB 的机器一样。
+- `/proc/meminfo` 是 x86-64 Linux 的全部行（同序），`/proc/zoneinfo` 是 `zoneinfo_show_print` 的格式（per-node
+  stats、水位、`protection:`、区计数、每个 CPU 的 pagesets），`/proc/vmstat` 是 `vmstat_text` 的区、节点和事件
+  计数（`nr_dirty_threshold` 照 `vm_dirty_thresholds` 的 20%/10%）。
+
+PSI：`/proc/pressure/memory` 现在在所有没有实例自己的换页器（`GuestMemory.swap`，只有 ESP32 有）的引擎上都有，
+包括 shadow；模型和 HV 一样：实例里没有回收和交换等待，累计值恒为 0，已注册的触发器永远不会 POLLPRI。宿主对
+worker 内存的换页、宿主内存的压力不算（和宿主 CPU 排队不算进 CPU 压力一样）。写触发器的规则照 Linux 6.6
+（`--debug psi-5.10` 只在 HV worker 上有）：没有 `CAP_SYS_RESOURCE` 的窗口必须是 2 秒的倍数。所以 ReDroid 的
+lmkd（lmkd.rc 给了 SYS_RESOURCE）注册成功，打印 "Using psi monitors for memory pressure detection"；
+system_server 的 LowMemDetector 用 1 秒窗口，"Failed to register psi trigger"，和在 6.5 以后的 Linux 上原生
+运行一样。
+
+这不是一个会产生压力的模型：在 shadow 上，进程不发布驻留量，`MemFree` 恒等于 `MemTotal`，lmkd 永远收不到
+事件，也就永远不杀进程；在 HV 上用量来自页表估算，但也没有压力事件。诚实的压力来源只能是宿主：例如 Linux 宿主
+的 `/proc/pressure/memory`（实例的进程就是宿主的进程，它们真的会因宿主回收而停顿）和每个 worker 的 PSS
+（`/proc/PID/smaps_rollup`）。没做：被关在 seccomp 里的 Linux worker 不能自己打开 `/proc`（要经 broker，
+`host/linux/broker.c`），而且读驻留量的时机（系统调用的快路径上不宜加时钟检查）还没有设计；`/proc/PID/fd`
+里 `/proc` 下的文件（包括 `/proc/pressure/memory`）仍显示为 `anon_inode:[fd-N]`，procfs 没有 `describe_file`。
+
+检查（L）：`tests/android/memory_report.c`（`memory-report-host`、`shadow-android-memory-report`）照 lmkd 的
+解析器读 zoneinfo（每行能解析、每区水位 min ≤ low ≤ high、managed ≤ present ≤ spanned、`nr_free_pages` 等于
+`pages free`、各区 managed 之和是 MemTotal），meminfo 有 lmkd 读的每个字段，vmstat 有 Linux 的计数，
+zoneinfo、vmstat、sysinfo 和 MemFree 的空闲量相差不到内存的 5%（原生是分几次读的）。原生通过；旧的 vmia
+在 meminfo 缺 `SwapCached:` 失败（zoneinfo、vmstat 也没有）；现在通过。`tests/android/psi_memory.c`
+（`psi-memory-host`、`shadow-android-psi-memory`，以 root）读两行格式，没有触发器时 poll 是 POLLERR|POLLPRI，
+注册 lmkd 的三个触发器并加进 epoll，同一文件再写 EBUSY，阈值为 0、大于窗口、窗口超过 10 秒、格式不对都
+EINVAL，放弃 root 的子进程 1 秒窗口 EINVAL、2 秒窗口成功。这个容器里的原生 root 没有 `CAP_SYS_RESOURCE`，
+测试按它的能力位走无特权的分支；vmia 里的 root 有，走有特权的分支。原生通过；旧的 vmia（shadow）打不开
+`/proc/pressure/memory`；现在通过。
+
+在 ReDroid 10（shadow，手工运行一次）：lmkd 打印 "Using psi monitors for memory pressure detection"，
+"lmkd data connection established"，启动后 90 秒仍在（`init.svc.lmkd` running），`sys.boot_completed` 为 1。
+
 ## Watchdog 与启动复查
 
 Binder 的等待点属于打开的设备端点。事务、回复、对象通知、线程退出后的工作转交、释放单向事务缓冲区都在锁内标记目的端点，解锁后逐一通知。同一轮可以唤醒多个端点。槽位被复用时保留等待点的序号和监听位，读者被唤醒后仍要检查本线程是否可以取得工作。
 
-ReDroid 的 lmkd 缺少压力监控接口时会退出。ActivityManager 每次更新 OOM 优先级都可能在持锁期间重试连接约 3 秒，权限控制器启动时会累积多次等待。4 KiB HV 的驻留内存模型提供 `/proc/pressure/memory`，每个打开文件描述独立注册 some 或 full 阈值，dup 共享注册，重复写入返回 EBUSY。该模型没有 guest 页面回收和交换等待，累计值为零，已注册的监控不会产生压力事件。宿主 CPU 排队不计入内存压力。这里没有建模宿主内存压力、低内存杀进程或带交换的 guest。
+ReDroid 的 lmkd 缺少压力监控接口时会退出。ActivityManager 每次更新 OOM 优先级都可能在持锁期间重试连接约 3 秒，权限控制器启动时会累积多次等待。没有实例换页器的引擎（4 KiB HV、shadow 等，见“lmkd 的内存视图”）都提供 `/proc/pressure/memory`，每个打开文件描述独立注册 some 或 full 阈值，dup 共享注册，重复写入返回 EBUSY。该模型没有 guest 页面回收和交换等待，累计值为零，已注册的监控不会产生压力事件。宿主 CPU 排队不计入内存压力。这里没有建模宿主内存压力、低内存杀进程或带交换的 guest。
 
 使用展开的 ReDroid 10 目录，保留 OCI 层中的空目录、符号链接和权限。非 root 属主通过 VMIA 的 `user.vmia.owner` 记录，见 15-credentials.md。例如 `/system/bin/logd` 需要保留 1036:1036。避免直接把丢失所有属主的目录用于日志诊断。
 

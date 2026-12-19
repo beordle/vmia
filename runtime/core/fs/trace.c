@@ -178,6 +178,7 @@ static char *show_trace(Instance *instance, size_t *length) {
 typedef struct {
     Instance *instance;
     int file;
+    int below; // opened below debugfs's "tracing" (kernel_trace_open_below), not tracefs's top
     unsigned flags;
     int64_t offset;
     char *text; // what a read from offset 0 generated
@@ -322,12 +323,24 @@ static const KernelFileOps trace_file_ops = {
     .close = tr_close,
 };
 
+int kernel_trace_describe(const GuestFdResource *file, int below, char *out, size_t cap) {
+    if (file->kind != GUEST_FILE_KERNEL || file->ops != &trace_file_ops) return -LINUX_ENOENT;
+    const TraceOpen *open = file->metadata;
+    if (open->below != below) return -LINUX_ENOENT;
+    int length = snprintf(out, cap, "%s/%s", below ? "/tracing" : "", trace_files[open->file].name);
+    return length < 0 || (size_t)length >= cap ? -LINUX_ENAMETOOLONG : 0;
+}
+
 int kernel_trace_open(Instance *instance, int file, uint64_t flags, KernelOpened *out) {
+    return kernel_trace_open_below(instance, file, flags, 0, out);
+}
+
+int kernel_trace_open_below(Instance *instance, int file, uint64_t flags, int below, KernelOpened *out) {
     if (!instance || !instance->trace || file < 0 || file >= KERNEL_TRACE_FILES) return -LINUX_ENOENT;
     if (flags & KOPEN_DIRECTORY) return -LINUX_ENOTDIR;
     TraceOpen *open = calloc(1, sizeof(*open));
     if (!open) return -LINUX_ENOMEM;
-    *open = (TraceOpen){.instance = instance, .file = file, .flags = (unsigned)flags};
+    *open = (TraceOpen){.instance = instance, .file = file, .below = below != 0, .flags = (unsigned)flags};
     // tracing_open: opened for writing with O_TRUNC, the ring empties.
     if (file == KERNEL_TRACE_FILE_TRACE && (flags & KOPEN_ACCMODE) && (flags & KOPEN_TRUNC)) {
         lock(instance);

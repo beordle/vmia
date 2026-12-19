@@ -231,6 +231,11 @@ extern const KernelFsOps kernel_sysfs_ops;
 extern const KernelFsOps kernel_tracefs_ops;
 // mount -t tracefs (core/fs/trace.h).
 extern const struct KernelFsType kernel_tracefs_type;
+// tracefs's file at `path` (its path in tracefs) where tracefs is directory `base` of the generated
+// file system `fs_ops` at `fs` (debugfs's "tracing", core/fs/power.c): its directories are listings
+// of that file system at `base`/`path`, and its ring files say they were opened there.
+int kernel_tracefs_open_below(const KernelFsOps *fs_ops, const void *fs, const char *base, const char *path,
+                              uint64_t flags, KernelOpened *out);
 // resolv.conf and hosts, for a root file system that lacks them (KernelMount.fallback).
 // The default /etc files that make up the guest's network identity (core/net/identity.h): their
 // names, NULL-terminated, and the open of one of them as the source of a file mount
