@@ -68,7 +68,7 @@ static unsigned arch_named(const char *name) {
 
 static void usage(void) {
     fprintf(stderr, "usage: vmia-aot-build -o OUT [--target ARCH] [--guest ARCH] [-p PROFILE]... "
-                    "[--elf FILE[@HEXBASE]]... [--shard-blocks N] [--cpu BASELINE] [--window MODE] "
+                    "[--elf FILE[@HEXBASE]]... [--shard-blocks N] [--jobs N] [--cpu BASELINE] [--window MODE] "
                     "[--opt default|aggressive|max] [--wasm-opt PATH] [--root DIR | FILE...]\n");
     exit(2);
 }
@@ -619,102 +619,158 @@ typedef struct {
     size_t bytes_after;
 } WasmOptCtx;
 
-// Runs Binaryen `wasm-opt -O3` on one emitted Wasm module (for --opt=max), replacing *bytes/*size.
-static int run_wasm_opt_o3(unsigned char **bytes, size_t *size, void *opaque) {
-    WasmOptCtx *ctx = (WasmOptCtx *)opaque;
-    char in_path[] = "/tmp/vmia-aot-in-XXXXXX";
-    char out_path[] = "/tmp/vmia-aot-out-XXXXXX";
-    int in_fd = mkstemp(in_path);
-    if (in_fd < 0) {
-        fprintf(stderr, "vmia-aot-build: mkstemp: %s\n", strerror(errno));
-        return -1;
+// Runs Binaryen `wasm-opt -O3` in parallel across up to `jobs` workers on all emitted Wasm modules
+// in `made`, updating each module's bytes/size/sha256 and patching ShadowAotModule in `made->image`.
+static int optimize_modules_parallel(AotOutput *made, AotStats *stats, WasmOptCtx *ctx, int jobs) {
+    if (!made->module_count) return 0;
+    if (jobs < 1) {
+#ifdef _SC_NPROCESSORS_ONLN
+        long n = sysconf(_SC_NPROCESSORS_ONLN);
+        jobs = (n > 1 && n <= 32) ? (int)n : 8;
+#else
+        jobs = 8;
+#endif
     }
-    int out_fd = mkstemp(out_path);
-    if (out_fd < 0) {
-        close(in_fd);
-        unlink(in_path);
-        fprintf(stderr, "vmia-aot-build: mkstemp: %s\n", strerror(errno));
-        return -1;
+    if ((size_t)jobs > made->module_count) jobs = (int)made->module_count;
+
+    // Locate the ShadowAotModule table inside made->image so we can patch sha256 + bytes in place.
+    const ShadowAotHeader *hdr = (const ShadowAotHeader *)made->image;
+    size_t mod_off = sizeof(*hdr) + (size_t)hdr->fingerprint_count * sizeof(ShadowShareFingerprint) +
+                     (size_t)hdr->region_count * sizeof(ShadowShareRegionKey) +
+                     (size_t)hdr->entry_count * sizeof(ShadowShareEntry);
+    if (mod_off + made->module_count * sizeof(ShadowAotModule) > made->image_size) return -1;
+    ShadowAotModule *mod_table = (ShadowAotModule *)(made->image + mod_off);
+
+    typedef struct {
+        pid_t pid;
+        size_t idx;
+        char in_path[64];
+        char out_path[64];
+    } Slot;
+    Slot *slots = calloc((size_t)jobs, sizeof(*slots));
+    if (!slots) return -1;
+
+    size_t next = 0, running = 0;
+    int failed = 0;
+    while (!failed && (next < made->module_count || running > 0)) {
+        while (!failed && running < (size_t)jobs && next < made->module_count) {
+            int s = 0;
+            while (s < jobs && slots[s].pid != 0) ++s;
+            size_t m = next++;
+            strcpy(slots[s].in_path, "/tmp/vmia-aot-in-XXXXXX");
+            strcpy(slots[s].out_path, "/tmp/vmia-aot-out-XXXXXX");
+            int in_fd = mkstemp(slots[s].in_path);
+            int out_fd = in_fd >= 0 ? mkstemp(slots[s].out_path) : -1;
+            if (in_fd < 0 || out_fd < 0) {
+                if (in_fd >= 0) { close(in_fd); unlink(slots[s].in_path); }
+                if (out_fd >= 0) { close(out_fd); unlink(slots[s].out_path); }
+                failed = 1;
+                break;
+            }
+            close(out_fd);
+            FILE *in_f = fdopen(in_fd, "wb");
+            if (!in_f || fwrite(made->modules[m].bytes, 1, made->modules[m].size, in_f) != made->modules[m].size ||
+                fclose(in_f)) {
+                if (in_f) fclose(in_f); else close(in_fd);
+                unlink(slots[s].in_path);
+                unlink(slots[s].out_path);
+                failed = 1;
+                break;
+            }
+            pid_t pid = fork();
+            if (pid < 0) {
+                unlink(slots[s].in_path);
+                unlink(slots[s].out_path);
+                failed = 1;
+                break;
+            }
+            if (pid == 0) {
+                char *argv[] = {
+                    (char *)ctx->tool, "-O3",
+                    "--enable-simd", "--enable-tail-call", "--enable-threads", "--enable-reference-types",
+                    "--enable-bulk-memory", "--enable-sign-ext", "--enable-mutable-globals",
+                    "--enable-nontrapping-float-to-int", "--enable-multivalue",
+                    slots[s].in_path, "-o", slots[s].out_path, NULL,
+                };
+                execvp(ctx->tool, argv);
+                fprintf(stderr, "vmia-aot-build: cannot run %s: %s\n", ctx->tool, strerror(errno));
+                _exit(127);
+            }
+            slots[s].pid = pid;
+            slots[s].idx = m;
+            ++running;
+        }
+        if (running > 0) {
+            int status = 0;
+            pid_t done = waitpid(-1, &status, 0);
+            if (done < 0) {
+                if (errno == EINTR) continue;
+                failed = 1;
+                break;
+            }
+            int s = 0;
+            while (s < jobs && slots[s].pid != done) ++s;
+            if (s < jobs) {
+                size_t m = slots[s].idx;
+                unlink(slots[s].in_path);
+                if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+                    unlink(slots[s].out_path);
+                    fprintf(stderr, "vmia-aot-build: %s -O3 failed on module %zu (status %d)\n", ctx->tool, m,
+                            WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+                    failed = 1;
+                } else {
+                    struct stat st;
+                    FILE *out_f = fopen(slots[s].out_path, "rb");
+                    if (!out_f || fstat(fileno(out_f), &st) || st.st_size <= 0) {
+                        if (out_f) fclose(out_f);
+                        unlink(slots[s].out_path);
+                        failed = 1;
+                    } else {
+                        size_t nsz = (size_t)st.st_size;
+                        unsigned char *nbuf = malloc(nsz);
+                        if (!nbuf || fread(nbuf, 1, nsz, out_f) != nsz) {
+                            free(nbuf);
+                            fclose(out_f);
+                            unlink(slots[s].out_path);
+                            failed = 1;
+                        } else {
+                            fclose(out_f);
+                            unlink(slots[s].out_path);
+                            ctx->modules++;
+                            ctx->bytes_before += made->modules[m].size;
+                            ctx->bytes_after += nsz;
+                            stats->code_bytes = stats->code_bytes - made->modules[m].size + nsz;
+                            free(made->modules[m].bytes);
+                            made->modules[m].bytes = nbuf;
+                            made->modules[m].size = nsz;
+                            sha256(nbuf, nsz, made->modules[m].sha256);
+                            memcpy(mod_table[m].sha256, made->modules[m].sha256, 32);
+                            mod_table[m].bytes = nsz;
+                        }
+                    }
+                }
+                slots[s].pid = 0;
+                --running;
+            }
+        }
     }
-    close(out_fd);
-    FILE *in_f = fdopen(in_fd, "wb");
-    if (!in_f || fwrite(*bytes, 1, *size, in_f) != *size || fclose(in_f)) {
-        if (in_f) fclose(in_f);
-        else close(in_fd);
-        unlink(in_path);
-        unlink(out_path);
-        return -1;
+    for (int s = 0; s < jobs; ++s) {
+        if (slots[s].pid > 0) {
+            int st = 0;
+            while (waitpid(slots[s].pid, &st, 0) < 0 && errno == EINTR) {}
+            unlink(slots[s].in_path);
+            unlink(slots[s].out_path);
+        }
     }
-    pid_t pid = fork();
-    if (pid < 0) {
-        unlink(in_path);
-        unlink(out_path);
-        fprintf(stderr, "vmia-aot-build: fork: %s\n", strerror(errno));
-        return -1;
-    }
-    if (pid == 0) {
-        char *argv[] = {
-            (char *)ctx->tool,
-            "-O3",
-            "--enable-simd",
-            "--enable-tail-call",
-            "--enable-threads",
-            "--enable-reference-types",
-            "--enable-bulk-memory",
-            "--enable-sign-ext",
-            "--enable-mutable-globals",
-            "--enable-nontrapping-float-to-int",
-            "--enable-multivalue",
-            in_path,
-            "-o",
-            out_path,
-            NULL,
-        };
-        execvp(ctx->tool, argv);
-        fprintf(stderr, "vmia-aot-build: cannot run %s: %s (install binaryen or pass --wasm-opt PATH)\n", ctx->tool,
-                strerror(errno));
-        _exit(127);
-    }
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-    unlink(in_path);
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-        unlink(out_path);
-        fprintf(stderr, "vmia-aot-build: %s -O3 failed (status %d)\n", ctx->tool,
-                WIFEXITED(status) ? WEXITSTATUS(status) : -1);
-        return -1;
-    }
-    struct stat st;
-    FILE *out_f = fopen(out_path, "rb");
-    if (!out_f || fstat(fileno(out_f), &st) || st.st_size <= 0) {
-        if (out_f) fclose(out_f);
-        unlink(out_path);
-        return -1;
-    }
-    size_t nsz = (size_t)st.st_size;
-    unsigned char *nbuf = malloc(nsz);
-    if (!nbuf || fread(nbuf, 1, nsz, out_f) != nsz) {
-        free(nbuf);
-        fclose(out_f);
-        unlink(out_path);
-        return -1;
-    }
-    fclose(out_f);
-    unlink(out_path);
-    ctx->modules++;
-    ctx->bytes_before += *size;
-    ctx->bytes_after += nsz;
-    free(*bytes);
-    *bytes = nbuf;
-    *size = nsz;
-    return 0;
+    free(slots);
+    return failed ? -1 : 0;
 }
 
 int main(int argc, char **argv) {
     const char *out = NULL, *root = NULL;
     AotOptions options = {0};
     WasmOptCtx wasm_opt_ctx = {.tool = "wasm-opt"};
-    int opt_max = 0;
+    int opt_max = 0, jobs = 0;
     unsigned target = SHADOW_ARCH_AARCH64, guest = 0;
     int profiles = 0, elfs = 0, first_file = argc;
     const char *elf_files[64];
@@ -729,6 +785,7 @@ int main(int argc, char **argv) {
             ++elfs;
         } else if (!strcmp(arg, "--cpu") && i + 1 < argc) options.cpu = argv[++i];
         else if (!strcmp(arg, "--shard-blocks") && i + 1 < argc) options.shard_blocks = (size_t)strtoull(argv[++i], NULL, 0);
+        else if (!strcmp(arg, "--jobs") && i + 1 < argc) jobs = atoi(argv[++i]);
         else if (!strcmp(arg, "--window") && i + 1 < argc) options.window = argv[++i];
         else if (!strcmp(arg, "--wasm-opt") && i + 1 < argc) wasm_opt_ctx.tool = argv[++i];
         else if (!strcmp(arg, "--opt") && i + 1 < argc) {
@@ -809,10 +866,6 @@ int main(int argc, char **argv) {
         options.discover_cfg = 1;
         if (!options.shard_blocks) options.shard_blocks = 512;
     }
-    if (opt_max && target == SHADOW_ARCH_WASM32) {
-        options.optimize_module = run_wasm_opt_o3;
-        options.optimize_ctx = &wasm_opt_ctx;
-    }
 
     AotOutput made = {0};
     AotStats stats = {0};
@@ -821,6 +874,12 @@ int main(int argc, char **argv) {
     if (built != AOT_BUILT) {
         fprintf(stderr, "vmia-aot-build: %s: %s\n", translator->name, why ? why : "failed");
         return built == AOT_BAD_OPTION ? 2 : 1;
+    }
+    if (opt_max && target == SHADOW_ARCH_WASM32 && made.module_count) {
+        if (optimize_modules_parallel(&made, &stats, &wasm_opt_ctx, jobs)) {
+            aot_output_destroy(&made);
+            return 1;
+        }
     }
     if (write_file(out, made.image, made.image_size) || (made.module_count && write_modules(out, &made))) return 1;
     printf("vmia-aot-build: %s: %s: %zu of %zu regions found in %zu files; %zu units, %zu translated, %zu refused, "
