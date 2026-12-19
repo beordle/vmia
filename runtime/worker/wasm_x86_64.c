@@ -5259,9 +5259,57 @@ static int restored_window_matches(const GuestMemory *mem, const GuestRegion *re
     return !memcmp(actual.identity, key->identity, sizeof(actual.identity));
 }
 
+static int restored_exe_matches(WasmProcess *self, const GuestRegion *reg, const ShadowShareRegionKey *key,
+                                int *exe_hashed, ShadowContentIdentity *exe_id) {
+    if (key->kind != SHADOW_SHARE_CONTENT) return 0;
+    uint64_t start = reg->start.value, end = start + reg->size;
+    if (key->start != start || key->end != end || !key->identity[0]) return 0;
+    if (*exe_hashed == 0) {
+        *exe_hashed = -1;
+        const char *exe = worker.mounts.vfs.proc.exe_path;
+        if (exe[0]) {
+            GuestFileDescription *desc = NULL;
+            if (kernel_files_open(&self->kernel_files, exe, KOPEN_RDONLY, &desc) == 0) {
+                const GuestFdResource *res = guest_file_resource(desc);
+                KernelStat st = {0};
+                if (res && res->ops && res->ops->stat && res->ops->pread &&
+                    res->ops->stat(res->metadata, &st) == 0 && st.size > 0 &&
+                    (uint64_t)st.size == key->identity[0]) {
+                    Sha256 sha;
+                    sha256_init(&sha);
+                    unsigned char *buf = malloc(65536);
+                    if (buf) {
+                        uint64_t off = 0, total = (uint64_t)st.size;
+                        while (off < total) {
+                            size_t want = (total - off) < 65536u ? (size_t)(total - off) : 65536u;
+                            int64_t n = res->ops->pread(res->metadata, buf, want, (int64_t)off);
+                            if (n <= 0) break;
+                            sha256_update(&sha, buf, (size_t)n);
+                            off += (uint64_t)n;
+                        }
+                        free(buf);
+                        if (off == total) {
+                            exe_id->size = total;
+                            sha256_final(&sha, exe_id->sha256);
+                            *exe_hashed = 1;
+                        }
+                    }
+                }
+                guest_file_release(desc);
+            }
+        }
+    }
+    if (*exe_hashed != 1 || exe_id->size != key->identity[0]) return 0;
+    ShadowShareRegionKey actual = shadow_share_content_key(exe_id, start, reg->size, start - key->origin);
+    actual.identity[5] = key->identity[5];
+    return !memcmp(actual.identity, key->identity, sizeof(actual.identity));
+}
+
 static void aot_attach_restored(WasmProcess *self) {
     if (aot.off || !aot.image_count) return;
     const GuestMemory *mem = &self->space.memory;
+    int exe_hashed = 0;
+    ShadowContentIdentity exe_id = {0};
     for (size_t r = 0; r < mem->region_count; ++r) {
         GuestRegion reg = *guest_region_at(mem, r);
         if (!(reg.permissions & GUEST_EXEC) || (reg.permissions & GUEST_WRITE)) continue;
@@ -5279,7 +5327,9 @@ static void aot_attach_restored(WasmProcess *self) {
                         dup = 1;
                 }
                 if (dup) continue;
-                if (!restored_window_matches(mem, &reg, k)) continue;
+                if (!restored_window_matches(mem, &reg, k) &&
+                    !restored_exe_matches(self, &reg, k, &exe_hashed, &exe_id))
+                    continue;
                 if (self->aot_map_count == self->aot_map_capacity) {
                     size_t cap = self->aot_map_capacity ? self->aot_map_capacity * 2 : 8;
                     AotMapping *grown = realloc(self->aot_maps, cap * sizeof(*grown));
