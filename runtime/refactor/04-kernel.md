@@ -312,6 +312,12 @@ typedef struct KernelCloneArgs {
 
 **进展。** `core/mm/mm.c` 已有 `MmSpace` 和七个系统调用（`mm_map`、`mm_unmap`、`mm_protect`、`mm_remap`、`mm_advise`、`mm_mincore`、`mm_brk`），加上给加载器的 `mm_place`：参数校验、地址选择（提示地址、`MAP_FIXED`、`MAP_FIXED_NOREPLACE`、`MAP_32BIT`、自顶向下）、区域表（合并相邻同权限区域）、失效通知都在 core；宿主只实现 `MmHost` 的 `map`、`unmap`、`protect`、`advise`，可选的 `move`（Linux 用 `mremap`，没有时 core 映射新区、拷贝、解除旧区）。`mremap` 按 Linux：原地缩小只解除尾部，其余要求旧范围在一个映射内（否则 `EFAULT`），支持 `MREMAP_DONTUNMAP`。Linux worker（`linux/memory.c`）和 Windows 两个 worker（`windows/memory.c`）用它；Windows 的保留粒度（64K）在 `windows/memory.c` 内处理：一个区域可以跨多个保留，`windows/fork.c` 的快照按区域覆盖的每个保留记录。guest 放在哪里由 core 的布局规则决定（见下一段），Windows 和 Linux worker 共用。macOS 和 Windows ARM64 的 `brk` 还没接入。`msync` 是 core 的 `mm_sync`：校验参数（未知标志、未对齐、`MS_ASYNC|MS_SYNC` 为 `EINVAL`，范围里有未映射的页为 `ENOMEM`），再对每个共享文件映射的区域调用可选的 `MmHost.sync`。共享文件映射见下面的“Windows 的共享文件映射”。单元测试在 `tests/core/test_mm.c`。
 
+**`mremap` 增长私有文件映射（`core/mm/mm.c` 的 `fill_grown`）。** Linux 上增长的部分接着映射文件（从旧部分结束处的文件偏移起），不是零。哪些宿主的增长本来就是文件，由宿主说：`MmHost.move_grows_files` 表示它的 `move` 增长一个按 `MmSource.host_file` 映射（没有 `contents` 拷贝）的私有映射时，新部分就是文件（Linux 的两个宿主：`mremap` 接着映射同一个描述符的文件）。core 在登记这样的映射时给区域打上 `GUEST_FILE_PAGES`（`mm_record_map_file`、`record_source`；跨地址空间 fork 按子进程自己的映射重新判断；不写进快照，恢复出来的区域是恢复自己的），增长时对它一个字节都不读、不写：写了这些页就成了进程自己的，`mprotect` 再把那一段 VMA 切开，之后对整个映射的 `mremap` 会 `EFAULT`。其他情况新部分是零：增长的是字节的拷贝（WebAssembly 和 ESP32 的私有文件映射全是拷贝，Linux 上镜像（pack）里的文件也是），或者宿主没有 `move`（core 映射新区拷贝）。这时 core 经客户文件的 `pread` 按 `GuestMapping` 读出新部分对应的文件字节（每次 64 KiB），把不全是零的页写进去，要写时先把新部分临时改成可读写，完了恢复原来的权限（`PROT_NONE` 的映射在 WebAssembly 上因此进表，字节留着）。原地增长和搬移都是在登记之前填：填失败（缓冲区或拷贝没有内存、宿主拒绝改权限）时映射保持原样，像 Linux 的 `mremap` 失败那样——原地增长的新部分拆掉、不再改为搬移；拷贝的目标拆掉、旧区没动；宿主搬走的映射搬回原处（`MREMAP_FIXED` 的目标留空，与 Linux 相同）；只有搬回也失败时映射留在新地址、新部分是零、`mremap` 成功。`tests/core/test_mm.c` 的 `grown_files` 用一个拒绝加写权限的宿主检查这几种失败，并检查 `move_grows_files` 的宿主不读文件。
+
+代价：`--root /` 下 Linux worker 增长按句柄映射的宿主文件，什么也不做（x86-64 容器，4 核 Intel Xeon 2.30GHz，交替 3 次，每次 3 轮取最好：4 KiB 增长到 512 MiB，原生 2 µs，`fill_grown` 不分宿主时 0.21 s，现在 3–4 µs；到 4096 MiB，原生 2–3 µs，之前 1.70 s，现在 4 µs）。pack 里的镜像文件仍要读：64 MiB 的增长 25 ms（之前逐字节比较 33 ms），与文件大小成正比，原生是按需缺页的 0。
+
+不处理：共享映射和匿名映射；设备之类非普通文件（`GuestMapping.file` 为空，快照恢复出来的映射也是）；`pread` 会挪文件位置的宿主（Windows，`KERNEL_POSITION_PREAD`，和 `is_elf_et_dyn` 一样不读，仍是零，见 90-known-defects.md）；文件结尾之后（Linux 访问那里是 `SIGBUS`，这里是零）；读不出来的文件也留零。读文件的时刻是 `mremap` 那一刻，之后文件再变，拷贝看不到（与 WebAssembly 上 `mmap` 私有映射时拷贝的语义相同，Linux 上没写过的页会看到）。测试：`tests/linux/remap_file.c`（原地增长、`MREMAP_MAYMOVE` 被迫搬走且旧部分写过、`MREMAP_FIXED`、`PROT_NONE` 增长再搬再改成可读，各对给定文件和自己写的文件），检查 L 在 `--root /` 和 pack 根上与原生输出比较（`shadow-remap-file`、`shadow-remap-file-pack`），检查 V 在 vmia.wasm 上（解释器、profile、AOT）比较。修之前 vmia.wasm 上八种情况全错（新部分第一个字节是 0），Linux worker 的 pack 根上给定文件的四种错；`--root /` 本来就对。
+
 **Darwin 工作队列。** `core/task/darwin_workqueue.c` 在挑选有状态字的工作循环请求时，按请求掩码复查入队标记（位 0）和队列角色（位 37、38）。同步执行队列的线程可能没有绑定工作循环。状态字的位 2 至 31 仍记录所有者时，保留已入队的请求，先处理其他工作。所有者释放后，单独的 QoS 变化不影响投递。检查 E 的 `test_darwin_workqueue` 覆盖占用、释放和角色变化。
 
 **Darwin `mincore`。** 系统调用 78 在 `core/task/darwin_syscall.c` 中按 Darwin 语义处理非对齐起点、跨页范围和空洞。空范围不写结果。非空范围每个覆盖页返回一个字节，映射中的页按 VMIA 的常驻模型设置 `MINCORE_INCORE`，空洞清除此位。匿名映射、栈和空洞设置 `MINCORE_ANONYMOUS`。结果只使用客体映射表，不读取被查询页，不跟踪引用、修改或换出历史。检查 I 的 `darwin_mincore.c` 在 macOS 和 Shadow 上验证页边界、空洞、保护属性和错误返回。
@@ -359,23 +365,7 @@ typedef struct KernelCloneArgs {
 - 匿名共享内存和 rootfs 镜像（imagefs）里的文件映射为页文件的 section；后者是内容的拷贝（镜像里的文件不会变，拷贝与文件一致），只能只读，`PROT_WRITE` 是 `EACCES`，同 Linux 上只读打开的文件。tmpfs、overlay 上层和其他不在宿主上的文件：`ENODEV`。`O_WRONLY` 的文件 `EACCES`；`O_RDONLY` 的文件可以只读共享映射，`PROT_WRITE` 是 `EACCES`（`mprotect` 加写同样）。
 - `msync`：`MS_SYNC` 是 `FlushViewOfFile` 加 `FlushFileBuffers`；`MS_ASYNC`、`MS_INVALIDATE` 不用做事（视图和文件缓存是同一份页）。
 - 部分 `munmap`：剩下的页仍在某个视图里时，解除的页设成 `PAGE_NOACCESS`；整个粒度都不再用时，解除视图，按剩下的连续粒度各映射一个新视图（复制 section 句柄），保护恢复原样。
-- `mremap`：缩小原地进行；增长和搬移要 `MmHost.move`，Windows 没有，返回 `ENOMEM`（Linux 也可能这样回答，调用者会退回 `munmap` 加 `mmap`）。
-- `mremap` 增长私有文件映射：Linux 上增长的部分接着映射文件（从旧部分结束处的文件偏移起），不是零。宿主的
-  `move` 用 Linux 自己的 `mremap` 增长按句柄映射的宿主文件时，新部分本来就是文件；增长的是字节的拷贝时（WebAssembly
-  和 ESP32 的私有文件映射全是拷贝，Linux 上镜像（pack）里的文件也是），以及没有 `move` 的宿主（core 映射新区拷贝），
-  新部分是零。所以 core 在增长之后（原地和搬移都是）补上：`core/mm/mm.c` 的 `fill_grown` 按映射的 `GuestMapping`
-  经客户文件的 `pread` 读出新部分对应的文件字节，和新部分现有的字节比较，只写不同的那些（按 64 KiB 一段）。宿主已经
-  是文件页的地方一个字节都不写：写了这些页就成了进程自己的，Linux 宿主上那一段 VMA 会和前面分开，之后对整个映射的
-  `mremap` 会 `EFAULT`（第一版按“宿主是否保留了 `MmFile`”决定写不写，`--root /` 下就是这样坏的，测试抓到了）。
-  不可读的映射先临时改成可读，要写时再改成可读写，完了恢复原来的权限；`PROT_NONE` 的映射在 WebAssembly 上因此
-  进表，字节留着（同上面的快照）。不处理：共享映射和匿名映射；设备之类非普通文件（`GuestMapping.file` 为空）；
-  `pread` 会挪文件位置的宿主（Windows，`KERNEL_POSITION_PREAD`，和 `is_elf_et_dyn` 一样不读，仍是零）；文件结尾
-  之后（Linux 访问那里是 `SIGBUS`，这里是宿主给的零）；读不出来的文件也留零。读文件的时刻是 `mremap` 那一刻，
-  之后文件再变，拷贝看不到（与 WebAssembly 上 `mmap` 私有映射时拷贝的语义相同，Linux 上没写过的页会看到）。
-  测试：`tests/linux/remap_file.c`（原地增长、`MREMAP_MAYMOVE` 被迫搬走且旧部分写过、`MREMAP_FIXED`、
-  `PROT_NONE` 增长再搬再改成可读，各对给定文件和自己写的文件），检查 L 在 `--root /` 和 pack 根上与原生输出比较
-  （`shadow-remap-file`、`shadow-remap-file-pack`），检查 V 在 vmia.wasm 上（解释器、profile、AOT）比较。修之前
-  vmia.wasm 上八种情况全错（新部分第一个字节是 0），Linux worker 的 pack 根上给定文件的四种错；`--root /` 本来就对。
+- `mremap`：缩小原地进行；共享映射的增长和搬移要 `MmHost.move`，Windows 没有，返回 `ENOMEM`（Linux 也可能这样回答，调用者会退回 `munmap` 加 `mmap`）。私有映射的增长和搬移由 core 映射新区、拷贝、解除旧区（`core/mm/mm.c` 的 `relocate`），能成功；增长宿主文件（`KERNEL_POSITION_PREAD`）的私有映射时新部分仍是零，见上面的“`mremap` 增长私有文件映射”和 90-known-defects.md。
 - `fork`：子进程继承 section 和文件句柄（`windows_snapshot_inherit`），在同一地址映射同一 section（`windows_allocations_adopt`），所以父子看到同一份内存；快照不再拷贝共享区域的内容（`windows/fork.c` 的 `copied`）。
 - 文件比映射短：Windows 的视图不能越过 section，越过文件末尾的整页不映射，访问是 `SIGSEGV` 而不是 Linux 的 `SIGBUS`。文件的 section 按字节结束，视图请求的大小不能超过它（否则 `STATUS_INVALID_VIEW_SIZE`，Win32 报为 `ERROR_ACCESS_DENIED`），所以 `view_map` 只请求 section 剩下的字节（`WindowsAllocation.section_size`），Windows 把视图补满最后一页，文件末尾之后是零，同 Linux。映射之后文件变长，新的部分不会出现在已有的映射里。
 - `ftruncate`：变长可以；有 section 打开时（映射着，或 fork 出的子进程还持有句柄）缩短文件，Windows 拒绝（`ERROR_USER_MAPPED_FILE`），guest 得到 `EBUSY`。

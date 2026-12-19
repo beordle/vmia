@@ -145,6 +145,7 @@ static int host_held(const MmSpace *space, uint64_t start, uint64_t size, uint64
 static const MmHost linux_host = {
     .map = host_map, .unmap = host_unmap, .protect = host_protect, .advise = host_advise, .move = host_move,
     .sync = host_sync, .held = host_held, .file_granule = PAGE_BYTES,
+    .move_grows_files = 1, // mremap of a mapping of the file's descriptor goes on in the file
 };
 
 static MmSpace view(LinuxAddressSpace *space) {

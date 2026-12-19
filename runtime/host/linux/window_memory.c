@@ -255,6 +255,7 @@ const MmHost linux_window_host = {
     .map = window_map, .unmap = window_unmap, .protect = window_protect, .advise = window_advise,
     .move = window_move, .sync = window_sync, .share = window_share, .untouched = window_untouched, .held = window_held,
     .file_keep = window_file_keep, .file_drop = window_file_drop, .unwritten = window_unwritten,
+    .move_grows_files = 1, // map_piece maps a descriptor's file, which window_move's mremap goes on in
 };
 
 // ---- The windows ---------------------------------------------------------------------------------

@@ -255,33 +255,51 @@ image=written pack=$out/written.pack
 # The live JIT's memory: the native run decides the output; elsewhere the interpreter does.
 if "$out/written/jit_churn" >"$out/want-churn" 2>/dev/null; then churn_want=$out/want-churn; else churn_want=-; fi
 "$node" "$repo/tests/wasm/jit_churn.mjs" "$out/vmia.wasm" "$pack" "$churn_want"
-if "$out/written/written" >"$out/want" 2>&1 && "$out/written/sse_float" >"$out/want-sse" 2>&1 &&
-    "$out/written/int_gates" >"$out/want-gates" 2>&1 &&
-    "$out/written/page_protection" >"$out/want-protection" 2>&1 &&
-    "$out/written/lazy_memory" >"$out/want-lazy" 2>&1 && "$out/written/mixed_chunks" >"$out/want-mixed" 2>&1 &&
-    "$out/written/big_reservation" >"$out/want-reservation" 2>&1 &&
-    "$out/written/remap_file" "$out/written/big" "$out/written/tmp" >"$out/want-remap" 2>&1; then
-    for mode in '' profile; do check 'code written over' 0 "$out/want" /dev/null -- run written /written; done
-    check 'sse floating point' 0 "$out/want-sse" /dev/null -- run written /sse_float
-    check 'interrupt gates' 0 "$out/want-gates" /dev/null -- run written /int_gates
-    check 'page protection' 0 "$out/want-protection" /dev/null -- run written /page_protection
-    check 'memory not written, copy on write' 0 "$out/want-lazy" /dev/null -- run written /lazy_memory
-    check 'shared and private pages in one chunk' 0 "$out/want-mixed" /dev/null -- run written /mixed_chunks
-    check 'terabytes reserved' 0 "$out/want-reservation" /dev/null -- run written /big_reservation
-    check 'a file mapping grown' 0 "$out/want-remap" /dev/null -- run written /remap_file /big /tmp
-    build_image written "$out/written"
-    mode=aot
-    check 'code written over' 0 "$out/want" /dev/null -- run written /written
-    check 'sse floating point' 0 "$out/want-sse" /dev/null -- run written /sse_float
-    check 'interrupt gates' 0 "$out/want-gates" /dev/null -- run written /int_gates
-    check 'page protection' 0 "$out/want-protection" /dev/null -- run written /page_protection
-    check 'memory not written, copy on write' 0 "$out/want-lazy" /dev/null -- run written /lazy_memory
-    check 'shared and private pages in one chunk' 0 "$out/want-mixed" /dev/null -- run written /mixed_chunks
-    check 'terabytes reserved' 0 "$out/want-reservation" /dev/null -- run written /big_reservation
-    check 'a file mapping grown' 0 "$out/want-remap" /dev/null -- run written /remap_file /big /tmp
-else
-    printf '%s\n' 'wasm: code written over: does not run natively here, skipped'
-fi
+# Each program runs natively first, the oracle: what vmia.wasm must print. One that does not run
+# natively here is skipped, by its own name; the others run all the same.
+written_native() { # want program [argument...]: the oracle in `want`, and `want`.ran once it ran
+    written_want=$1
+    shift
+    rm -f "$written_want.ran"
+    if "$@" >"$written_want" 2>&1; then : >"$written_want.ran"; fi
+}
+written_check() { # name want program [argument...]: vmia.wasm, in this $mode, against the oracle
+    written_name=$1 written_want=$2
+    shift 2
+    if [ -e "$written_want.ran" ]; then
+        check "$written_name" 0 "$written_want" /dev/null -- run written "$@"
+    else
+        printf 'wasm: %s: does not run natively here, skipped\n' "$written_name"
+    fi
+}
+written_native "$out/want" "$out/written/written"
+written_native "$out/want-sse" "$out/written/sse_float"
+written_native "$out/want-gates" "$out/written/int_gates"
+written_native "$out/want-protection" "$out/written/page_protection"
+written_native "$out/want-lazy" "$out/written/lazy_memory"
+written_native "$out/want-mixed" "$out/written/mixed_chunks"
+written_native "$out/want-reservation" "$out/written/big_reservation"
+written_native "$out/want-remap" "$out/written/remap_file" "$out/written/big" "$out/written/tmp"
+# In the interpreter and with the profile: code written over, and a file mapping's growth, which the
+# interpreter and the profiling run both read through core (core/mm/mm.c, fill_grown).
+for mode in '' profile; do
+    written_check 'code written over' "$out/want" /written
+    written_check 'a file mapping grown' "$out/want-remap" /remap_file /big /tmp
+done
+written_others() { # the rest, in this $mode
+    written_check 'sse floating point' "$out/want-sse" /sse_float
+    written_check 'interrupt gates' "$out/want-gates" /int_gates
+    written_check 'page protection' "$out/want-protection" /page_protection
+    written_check 'memory not written, copy on write' "$out/want-lazy" /lazy_memory
+    written_check 'shared and private pages in one chunk' "$out/want-mixed" /mixed_chunks
+    written_check 'terabytes reserved' "$out/want-reservation" /big_reservation
+}
+written_others
+build_image written "$out/written"
+mode=aot
+written_check 'code written over' "$out/want" /written
+written_check 'a file mapping grown' "$out/want-remap" /remap_file /big /tmp
+written_others
 # Bytes written into memory that then allows nothing (mprotect PROT_NONE, a terabyte-sized reservation's
 # part that was used) through a snapshot, restored at once and lazily (refactor/34-wasm.md, section
 # 4.0, "快照"): what the native run printed after "ready".

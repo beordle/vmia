@@ -9,7 +9,8 @@
 #include "core/fd/fd_table.h"
 #include "core/fd/fd_events.h"
 
-// A region's permissions. Recorded in snapshots (core/snapshot/snapshot.h, SNAPSHOT_REGION): never renumber them.
+// A region's permissions. Recorded in snapshots (core/snapshot/snapshot.h, SNAPSHOT_REGION), but
+// GUEST_FILE_PAGES: never renumber them.
 enum { GUEST_EXEC = 1, GUEST_WRITE = 2, GUEST_READ = 4 };
 // GUEST_SHARED: a shared mapping (MAP_SHARED), which takes the whole granules it touches (core/mm/mm.h).
 // GUEST_LOCKED: locked memory (MAP_LOCKED, mlock, mlockall; Linux's VM_LOCKED), which
@@ -25,6 +26,11 @@ enum {
     GUEST_MAY_NOT_SHIFT = 12,   // shifted GUEST_READ/WRITE/EXEC that mprotect cannot add
     GUEST_IMAGE_COPY = 32768,   // shared, immutable image bytes with no external backing to reopen
     GUEST_PERMANENT = 65536,    // permanent kernel-owned mapping (commpage/vDSO): immutable and non-unmappable
+    // A private mapping the host maps from the file itself (MmSource.host_file, no copy of its bytes),
+    // on a host whose MmHost.move grows such a mapping in the file (MmHost.move_grows_files): what
+    // mremap's growth adds reads the file already (core/mm/mm.c, fill_grown). Core's own: never
+    // written to a snapshot, never read from one (a restored mapping is the restore's own).
+    GUEST_FILE_PAGES = 131072,
 };
 
 // Guest file identity and byte position at the start of a VMA. Independent of the

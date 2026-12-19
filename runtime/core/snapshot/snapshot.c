@@ -1489,7 +1489,7 @@ static int put_memory_regions(KernelSnapshotSave *save, SnapshotWriter *out, con
         begin_section(out, SNAPSHOT_REGION);
         snapshot_put_u64(out, region.start.value);
         snapshot_put_u64(out, region.size);
-        snapshot_put_u32(out, region.permissions);
+        snapshot_put_u32(out, region.permissions & ~(unsigned)GUEST_FILE_PAGES); // how this host maps it
         snapshot_put_u8(out, item->stack);
         switch (item->kind) {
         case REGION_RO_FILE_REBASED:
@@ -2681,7 +2681,7 @@ static int restore_region(KernelSnapshotRestore *restore, RestoreState *state, u
     // One field at a time: the stream's order.
     region.start.value = snapshot_get_u64(in);
     region.size = snapshot_get_u64(in);
-    region.permissions = snapshot_get_u32(in);
+    region.permissions = snapshot_get_u32(in) & ~(uint32_t)GUEST_FILE_PAGES; // the restore's own (guest.h)
     int stack = snapshot_get_u8(in) != 0;
     const MmSpace *space = restore->memory;
     size_t page = space->memory->page_size;

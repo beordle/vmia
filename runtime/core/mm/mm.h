@@ -222,7 +222,7 @@ typedef struct {
     // and its kind (anonymous, file, shared). `to` == `old` grows it in place, where the region
     // list shows the tail free. Otherwise [to, to + new_size) does not overlap the old range,
     // and whatever is mapped there is replaced. With MM_KEEP_OLD the old range stays mapped,
-    // zero-filled.
+    // zero-filled. What a growth adds reads zero, but where move_grows_files says otherwise.
     int (*move)(const MmSpace *space, uint64_t old, uint64_t old_size, uint64_t to, uint64_t new_size,
                 unsigned flags);
     // Optional (NULL: nothing to do). msync(2) on [start, start + size), part of one shared file
@@ -266,6 +266,12 @@ typedef struct {
     // What `map` of a private file mapping takes: the offset and the address a multiple of this many
     // bytes (a page on a host that maps files page by page; 64 KiB on Windows). 0: none at all.
     uint64_t file_granule;
+    // Whether `move` grows a private mapping that `map` made of a source's host_file (no `contents`)
+    // in the file, as Linux's mremap does: what it adds reads the file's bytes on from there (zero
+    // past its end). Core marks such regions (GUEST_FILE_PAGES) and leaves what their growth adds
+    // alone; elsewhere it reads the guest's file into it (mm_remap). 0: the host copies a file's
+    // bytes (WebAssembly's), or has no move.
+    int move_grows_files;
     // Whether `map` reads the bytes of a source whose bytes last (MmSource.lasting) where they are,
     // until the guest writes them, rather than copying them (WebAssembly's): a program loader then
     // maps an image's file from them (kernel_image_fill).
