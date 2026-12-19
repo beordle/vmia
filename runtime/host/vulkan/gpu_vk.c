@@ -1536,7 +1536,17 @@ static void *vk_render_pipeline_create(void *ctx, const KernelGpuContext *gctx, 
                 .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
                 .rasterizationSamples = 1,
             };
-            VkPipelineColorBlendAttachmentState cba = {.colorWriteMask = 0xFu};
+            // Metal CARenderer composites layers with premultiplied alpha (ONE, ONE_MINUS_SRC_ALPHA).
+            VkPipelineColorBlendAttachmentState cba = {
+                .blendEnable = 1,
+                .srcColorBlendFactor = 1, // VK_BLEND_FACTOR_ONE
+                .dstColorBlendFactor = 7, // VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA
+                .colorBlendOp = 0,        // VK_BLEND_OP_ADD
+                .srcAlphaBlendFactor = 1, // VK_BLEND_FACTOR_ONE
+                .dstAlphaBlendFactor = 7, // VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA
+                .alphaBlendOp = 0,        // VK_BLEND_OP_ADD
+                .colorWriteMask = 0xFu,
+            };
             VkPipelineColorBlendStateCreateInfo cb = {
                 .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
                 .attachmentCount = 1,
@@ -1726,7 +1736,8 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                             };
                             c->cmd_begin_rp(cb, &rpbi, 0);
                             if (c->cmd_set_vp) {
-                                VkViewport vp = {0.0f, 0.0f, (float)rt->width, (float)rt->height, 0.0f, 1.0f};
+                                // Vulkan 1.1 negative viewport height matches Metal's +Y-up NDC.
+                                VkViewport vp = {0.0f, (float)rt->height, (float)rt->width, -(float)rt->height, 0.0f, 1.0f};
                                 c->cmd_set_vp(cb, 0, 1, &vp);
                             }
                             if (c->cmd_set_scissor) {
@@ -1814,7 +1825,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                        c->cmd_set_vp) {
                 VmiaGpuCmdViewport v;
                 memcpy(&v, p, sizeof(v));
-                VkViewport vp = {(float)v.origin_x, (float)v.origin_y, (float)v.width, (float)v.height,
+                VkViewport vp = {(float)v.origin_x, (float)(v.origin_y + v.height), (float)v.width, -(float)v.height,
                                  (float)v.znear, (float)v.zfar};
                 c->cmd_set_vp(cb, 0, 1, &vp);
             } else if (hdr.op == VMIA_GPU_CMD_SET_SCISSOR && hdr.size >= sizeof(VmiaGpuCmdScissor) && cb && in_rp &&
