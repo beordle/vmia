@@ -75,7 +75,7 @@ static const unsigned char probe_code[] = {
     0x2e, 0x2e, 0x2e, 0x2e, 0x2e, 0x2e, 0x2e,
     0x66, 0x48, 0x9a, 0, 0, 0, 0, 0, 0, // 7 x cs, call ptr16:32 (REX.W over 66): 16 bytes, #GP(0)
     0x48, 0xb8, 0x00,             // mov rax, imm64 cut short: a page fault after it
-    0x8f, 0xe8,                   // XOP cut short (not POP r/m /5): a page fault after it
+    0x8f, 0xe8,                   // 8F with an XOP map, at the end: POP r/m /5, #UD (the IR has no XOP)
 };
 #define PROBE_PC UINT64_C(0x400000)
 

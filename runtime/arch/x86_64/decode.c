@@ -131,14 +131,17 @@ int x86_is_legacy_prefix(uint8_t b) {
            b == 0x64 || b == 0x65 || b == 0x66 || b == 0x67;
 }
 
-// Whether the bytes at `buf` start an XOP prefix rather than POP r/m (8F /0): XOP's map field,
-// where POP has the low bits of its ModRM, is 8, 9 or 10. With another map an AMD CPU raises #UD;
-// the length is then POP's, as an Intel CPU, which has no XOP, decodes all of them. The byte after
-// 8F decides, whatever follows it: bytes that end before an XOP instruction does make it cut short
-// (decode), never POP, so that the bytes up to the end of a page or a 15-byte window decode as the
-// whole block's do (the shadow engine decodes an instruction both ways: X86_SYSTEM_FETCH).
-static int is_xop(const unsigned char *buf, size_t max_len) {
-    return max_len > 1 && buf[0] == 0x8fu && (buf[1] & 0x1fu) >= 8 && (buf[1] & 0x1fu) <= 10;
+// Whether the bytes at `buf` start an XOP prefix rather than POP r/m (8F /0), on an AMD CPU
+// (X86_DECODE_AS_AMD): XOP's map field, where POP has the low bits of its ModRM, is 8, 9 or 10. With
+// another map an AMD CPU raises #UD; the length is then POP's. An Intel CPU has no XOP: all of 8F
+// is POP r/m there, and with any reg but 0 (which XOP's maps all have) #UD at POP's length. The
+// byte after 8F decides, whatever follows it: bytes that end before an XOP instruction does make it
+// cut short (decode), never POP, so that the bytes up to the end of a page or a 15-byte window
+// decode as the whole block's do (the shadow engine decodes an instruction both ways:
+// X86_SYSTEM_FETCH).
+static int is_xop(const unsigned char *buf, size_t max_len, unsigned mode) {
+    return (mode & X86_DECODE_AS_AMD) && max_len > 1 && buf[0] == 0x8fu && (buf[1] & 0x1fu) >= 8 &&
+           (buf[1] & 0x1fu) <= 10;
 }
 
 // Takes the register fields of a three-byte VEX, XOP or EVEX prefix: `rxb` is the byte with the
@@ -177,18 +180,21 @@ static int has_implicit_memory_operand(const X86Decoded *d) {
 //     prefix's first two; with 1 or 2 there a ModRM follows the opcode, with 3 a ModRM and an imm8;
 //   - an EVEX prefix with a bit that must be 0 set (APX's, in P0) or one that must be 1 clear (P1):
 //     its length as if it had not;
-//   - a REX before VEX or EVEX: the REX, then the VEX instruction's length; before what would be
-//     XOP, POP r/m's (an Intel CPU has no XOP), which is what an 8F with a map XOP does not have
-//     is too (both #UD: POP is /0);
+//   - a REX before VEX or EVEX: the REX, then the VEX instruction's length;
+//   - 8F with an XOP map after it (8 to 10): POP r/m's, #UD as its reg is not 0. An Intel CPU has no
+//     XOP; an AMD one's is a prefix (is_xop), which the decoder takes only for a guest of AMD's
+//     (X86_DECODE_AS_AMD), and not after a REX, where it keeps POP's (not measured on AMD);
 //   - AAM and AAD (D4, D5) in 64-bit mode: with their imm8; VIA's PadLock (0F A6, 0F A7): a ModRM;
 //     0F 39 and 0F 3B: 4 and 5 bytes, as 0F 38 and 0F 3A with a ModRM that has no displacement.
 
 // decode's result when `max_len` bytes end before the instruction does.
 enum { CUT = X86_DECODE_CUT };
 
-static int decode(const unsigned char *buf, size_t max_len, X86Decoded *d, int compat) {
+static int decode(const unsigned char *buf, size_t max_len, X86Decoded *d, unsigned mode) {
     memset(d, 0, sizeof(*d));
+    int compat = (mode & X86_DECODE_AS_COMPAT) != 0;
     d->compat = (uint8_t)compat;
+    d->amd = (mode & X86_DECODE_AS_AMD) != 0;
     size_t pos = 0;
     uint8_t last_rep = X86_PP_NONE;
     int invalid = 0; // #UD, once the length is known
@@ -293,7 +299,7 @@ static int decode(const unsigned char *buf, size_t max_len, X86Decoded *d, int c
         else if (d->map == 2 || d->map == 5 || d->map == 6) flags = F_MODRM; // 0F38, and the FP16 maps
         else if (d->map == 3) flags = F_MODRM | F_IMM8;
         else flags = F_MODRM | F_IMM8, invalid = 1; // map 7
-    } else if (!d->has_rex && is_xop(buf + pos, max_len - pos)) {
+    } else if (!d->has_rex && is_xop(buf + pos, max_len - pos, mode)) {
         // XOP (AMD): map 8 takes an imm8, map 9 none, map 10 an imm32 (BEXTR, LWPINS, LWPVAL).
         if (pos + 3 >= max_len) return CUT;
         d->has_vex = 3;
@@ -341,7 +347,7 @@ static int decode(const unsigned char *buf, size_t max_len, X86Decoded *d, int c
             }
             // AAM and AAD are #UD in 64-bit mode, and D5 is APX's REX2 prefix where it is not.
             if (!compat && (op == 0xd4u || op == 0xd5u)) flags = F_IMM8, invalid = 1;
-            // POP r/m is /0: the rest of 8F is XOP's (is_xop), or nothing.
+            // POP r/m is /0: the rest of 8F is XOP's on AMD's CPUs (is_xop), or nothing.
             if (op == 0x8fu && pos < max_len && (buf[pos] & 0x38u)) invalid = 1;
             if (op == 0x9au || op == 0xeau) flags = F_IMM32 | F_IMM16;       // ptr16:32 (#UD in 64-bit mode)
         }
@@ -429,10 +435,22 @@ static int decoded(int status, size_t max_len) {
     return status;
 }
 
+int x86_decode_as(const unsigned char *buf, size_t max_len, X86Decoded *d, unsigned mode) {
+    return decoded(decode(buf, max_len, d, mode), max_len);
+}
+
+unsigned x86_decode_mode(const X86Decoded *d) {
+    return (d->compat ? X86_DECODE_AS_COMPAT : 0u) | (d->amd ? X86_DECODE_AS_AMD : 0u);
+}
+
+int x86_decode_like(const unsigned char *buf, size_t max_len, X86Decoded *d, const X86Decoded *like) {
+    return x86_decode_as(buf, max_len, d, x86_decode_mode(like) & X86_DECODE_AS_AMD);
+}
+
 int x86_decode(const unsigned char *buf, size_t max_len, X86Decoded *d) {
-    return decoded(decode(buf, max_len, d, 0), max_len);
+    return x86_decode_as(buf, max_len, d, 0);
 }
 
 int x86_decode_compat(const unsigned char *buf, size_t max_len, X86Decoded *d) {
-    return decoded(decode(buf, max_len, d, 1), max_len);
+    return x86_decode_as(buf, max_len, d, X86_DECODE_AS_COMPAT);
 }

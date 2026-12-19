@@ -22,8 +22,9 @@ typedef struct {
     size_t imm_pos;      // index of imm (if imm_size > 0)
     uint8_t rex;         // the REX byte itself, when has_rex
     uint8_t has_rex;
-    // 2 or 3: a VEX prefix of that many bytes (C5, C4), or with 3 also AMD's XOP (8F), which has
-    // the layout of the three-byte VEX; 4: EVEX (62 P0 P1 P2).
+    // 2 or 3: a VEX prefix of that many bytes (C5, C4), or with 3 also AMD's XOP (8F, decoded as
+    // AMD's CPUs do: X86_DECODE_AS_AMD), which has the layout of the three-byte VEX; 4: EVEX (62 P0
+    // P1 P2).
     uint8_t has_vex;
     // The W, R, X and B bits as REX has them (8, 4, 2, 1), whichever prefix carries them: REX, or
     // the (inverted) fields of a VEX, XOP or EVEX prefix. Everything that needs a register number
@@ -54,6 +55,8 @@ typedef struct {
     // Decoded as 32-bit code (x86_decode_compat): mod 00 r/m 101 is then an absolute disp32, not
     // RIP-relative, and 40 to 4F are INC and DEC.
     uint8_t compat;
+    // Decoded as an AMD CPU does (X86_DECODE_AS_AMD): 8F with an XOP map after it is XOP.
+    uint8_t amd;
 } X86Decoded;
 
 int x86_is_legacy_prefix(uint8_t b);
@@ -83,5 +86,19 @@ int x86_decode(const unsigned char *buf, size_t max_len, X86Decoded *d);
 // D5 take an imm8, 9A and EA a ptr16:32, and B8 to BF an imm32. An address-size prefix (16-bit
 // addressing) is not one the translator knows (-1).
 int x86_decode_compat(const unsigned char *buf, size_t max_len, X86Decoded *d);
+
+// How x86_decode_as decodes: as 32-bit code (x86_decode_compat), and as an AMD CPU does where an
+// Intel one decodes otherwise: 8F followed by a byte with an XOP map field (8 to 10) is AMD's XOP
+// prefix, and on an Intel CPU, which has no XOP, POP r/m with a reg that is not 0 (#UD, a ModRM's
+// length). x86_decode and x86_decode_compat decode as an Intel CPU does. The shadow engine decodes
+// as its guest's vendor (GuestCpuModel), the IR, whose CPUs have no XOP, always as Intel's; an
+// instruction decoded once is decoded again in its mode (x86_decode_mode), so that its rewritten
+// forms have its length.
+enum { X86_DECODE_AS_COMPAT = 1u, X86_DECODE_AS_AMD = 2u };
+int x86_decode_as(const unsigned char *buf, size_t max_len, X86Decoded *d, unsigned mode);
+unsigned x86_decode_mode(const X86Decoded *d);
+// 64-bit code, decoded as `like`'s vendor decoded it (`like` may be `d`): the rewritten or lowered
+// form of an instruction decoded before.
+int x86_decode_like(const unsigned char *buf, size_t max_len, X86Decoded *d, const X86Decoded *like);
 
 #endif

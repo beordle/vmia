@@ -1651,7 +1651,7 @@ static void emit_indirect_target(X86Emit *e, const unsigned char *raw, const X86
         load[n] = (uint8_t)((load[n] & 0xc7u) | reg << 3);
         n += d->len - d->modrm_pos;
         X86Decoded loaded;
-        if (n > 15 || x86_decode(load, n, &loaded) || loaded.len != n) {
+        if (n > 15 || x86_decode_like(load, n, &loaded, d) || loaded.len != n) {
             e->overflow = 1; // (never: one byte longer at most, a REX for FF's none)
             return;
         }
@@ -1940,7 +1940,7 @@ static int emit_rewritten(X86Emit *e, const unsigned char *raw, const X86Decoded
     memcpy(bytes + n, raw + from, d->len - from);
     n += d->len - from;
     X86Decoded rewritten;
-    if (x86_decode(bytes, n, &rewritten)) {
+    if (x86_decode_like(bytes, n, &rewritten, d)) {
         e->overflow = 1;
         return 0;
     }
@@ -1969,7 +1969,7 @@ static int drop_segment_overrides(const unsigned char *raw, X86Decoded *d, unsig
             continue;
         bytes[n++] = b;
     }
-    return x86_decode(bytes, n, d);
+    return x86_decode_like(bytes, n, d, d);
 }
 
 // ---- 32-bit code (compat.h) --------------------------------------------------------------------
@@ -2032,7 +2032,7 @@ static int emit_operand32(X86Emit *e, const unsigned char *raw, const X86Decoded
     memcpy(fake + n, raw + d->disp_pos, d->disp_size);
     n += d->disp_size;
     X86Decoded fd, ld;
-    if (x86_decode_compat(fake, n, &fd) || x86_compat_lower(fake, &fd, lowered, &ld)) return -1;
+    if (x86_decode_as(fake, n, &fd, x86_decode_mode(d)) || x86_compat_lower(fake, &fd, lowered, &ld)) return -1;
     // REX.R for r8 to r15, right before the opcode.
     size_t m = 0;
     memcpy(bytes, lowered, ld.opcode_pos);
@@ -2041,7 +2041,7 @@ static int emit_operand32(X86Emit *e, const unsigned char *raw, const X86Decoded
     memcpy(bytes + m, lowered + ld.opcode_pos, ld.len - ld.opcode_pos);
     m += ld.len - ld.opcode_pos;
     X86Decoded bd;
-    if (x86_decode(bytes, m, &bd) || bd.len != m) return -1;
+    if (x86_decode_like(bytes, m, &bd, &ld) || bd.len != m) return -1;
     emit_plain(e, bytes, &bd, guest_next);
     return 0;
 }
@@ -2294,7 +2294,7 @@ static int emit_rep_iteration(X86Emit *e, const unsigned char *raw, const X86Dec
     }
     if (!rep) return 0;
     X86Decoded once;
-    if ((e->compat ? x86_decode_compat : x86_decode)(bytes, n, &once)) return 0;
+    if (x86_decode_as(bytes, n, &once, x86_decode_mode(d))) return 0;
     assert(once.prefix_end <= once.len && once.len <= n); // the decoder reads no more than it is given
     const unsigned char *code = bytes;
     if (e->compat) {
@@ -2368,6 +2368,8 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
         .fixups = req->fixups,
         .compat = x86_rip_compat(req->guest_rip),
     };
+    // As the guest's CPU decodes: 32-bit code or 64-bit, and AMD's XOP (decode.h).
+    unsigned decode_mode = (e.compat ? X86_DECODE_AS_COMPAT : 0u) | (e.vendor_amd ? X86_DECODE_AS_AMD : 0u);
     // Where the guest's bytes are: the block's RIP, or its EIP.
     uint64_t guest_start = x86_rip_address(req->guest_rip);
 
@@ -2411,7 +2413,7 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
             if (hit_bp) break;
         }
         X86Decoded d;
-        int status = (e.compat ? x86_decode_compat : x86_decode)(req->bytes + pos, max_bytes - pos, &d);
+        int status = x86_decode_as(req->bytes + pos, max_bytes - pos, &d, decode_mode);
         if (status) {
             // Unrecognized or cut short by the bytes there are: stop block here (if we emitted
             // anything). As the first instruction: longer than 15 bytes (#GP(0)) or cut short (a

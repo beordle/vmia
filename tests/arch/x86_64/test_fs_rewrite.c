@@ -323,7 +323,8 @@ static void test_segment_strings(void) {
 }
 
 // Bytes the translator only has to copy, as one instruction each: XOP (8F with a map of 8 or
-// more, not POP), and EVEX 0F 7A, which has a ModRM. Followed by a nop, they translate whole.
+// more, not POP, for a guest of AMD's), and EVEX 0F 7A, which has a ModRM. Followed by a nop, they
+// translate whole.
 static void check_copied(const unsigned char *insns, size_t len) {
     X86TranslateResult result;
     unsigned char *entry = translate(insns, len, GUEST_RIP, &result);
@@ -335,17 +336,33 @@ static void check_copied(const unsigned char *insns, size_t len) {
     free(result.code);
 }
 
+// Bytes an Intel CPU refuses as the block's first instruction: ud2, of the guest's one.
+static void check_refused(const unsigned char *insns, size_t len) {
+    X86TranslateResult result;
+    unsigned char *entry = translate(insns, len, GUEST_RIP, &result);
+    CHECK(entry != NULL);
+    if (!entry) return;
+    CHECK(entry[0] == 0x0f && entry[1] == 0x0b);
+    free(result.code);
+}
+
 static void test_decoded_lengths(void) {
+    test_vendor_amd = 1;
     check_copied(BYTES(0x8f, 0xe8, 0x78, 0xc0, 0xca, 0xc3, 0x90));       // vprotb xmm1, xmm2, 0xc3
+    test_vendor_amd = 0;
+    check_refused(BYTES(0x8f, 0xe8, 0x78, 0xc0, 0xca, 0xc3, 0x90));      // pop r/m /5 on Intel's CPUs
     check_copied(BYTES(0x62, 0xf1, 0x7e, 0x08, 0x7a, 0xca, 0x90));       // vcvtudq2pd xmm1, xmm2
 }
 
 // Byte checks only: no host this runs on needs to have XOP or 3DNow!.
-// vpcmov xmm1, xmm2, fs:[rbx + r10*2 + 0x10], xmm4: XOP's B bit names the scratch register r11.
+// vpcmov xmm1, xmm2, fs:[rbx + r10*2 + 0x10], xmm4 for a guest of AMD's: XOP's B bit names the
+// scratch register r11, and the rewritten instruction is decoded as AMD's still (x86_decode_like).
 // pfadd mm0, fs:[rsi]: the 3DNow! opcode is an immediate after the operand, which stays.
 static void test_xop_and_3dnow(void) {
+    test_vendor_amd = 1;
     translate_and_run(BYTES(0x64, 0x8f, 0xa8, 0x68, 0xa2, 0x4c, 0x53, 0x10, 0x40), GUEST_RIP,
                       BYTES(0x8f, 0x88, 0x68, 0xa2, 0x4c, 0x53, 0x10, 0x40), 0);
+    test_vendor_amd = 0;
     translate_and_run(BYTES(0x64, 0x0f, 0x0f, 0x06, 0x9e), GUEST_RIP, BYTES(0x0f, 0x0f, 0x07, 0x9e), 0);
 }
 

@@ -1280,7 +1280,7 @@ static int hybrid_decode_page_from(X86ShadowSpace *engine, const unsigned char *
             continue;
         }
         X86Decoded d;
-        if (x86_decode(bytes + pos, max_scan - pos, &d)) return 0;
+        if (x86_decode_as(bytes + pos, max_scan - pos, &d, x86_shadow_decode_mode(&engine->host, 0))) return 0;
         if (d.has_gs || (d.has_fs && !engine->host.hybrid_enter_tramp)) {
             ++engine->stats.hybrid_fs_rejects;
             return 0;
@@ -3746,7 +3746,7 @@ static void window_fault_address(X86ShadowSpace *engine, X86ThreadState *state, 
     if (length) guest_memory_read(memory, state->saved_rip, raw, length);
     if (engine->host.unlock_memory) engine->host.unlock_memory(engine->host.context);
     X86Decoded d;
-    if (!length || x86_decode(raw, length, &d)) return;
+    if (!length || x86_decode_as(raw, length, &d, x86_shadow_decode_mode(&engine->host, 0))) return;
     uint64_t address;
     if (!implicit_operand_address(engine, &d, raw, state, &address)) {
         if (!d.has_modrm || (d.modrm >> 6) == 3) return;

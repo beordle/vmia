@@ -185,7 +185,8 @@ static int decode_at(Insn *insn, uint64_t rip, size_t length, X86SystemOp op) {
     if (readable) guest_memory_read(memory, rip, insn->raw, length);
     unlock_memory(insn->state);
     int compat = in_compat(insn->state);
-    int status = readable ? (compat ? x86_decode_compat : x86_decode)(insn->raw, length, &insn->d) : -1;
+    unsigned mode = x86_shadow_decode_mode(x86_shadow_host(insn->state), compat);
+    int status = readable ? x86_decode_as(insn->raw, length, &insn->d, mode) : -1;
     if (status || insn->d.len != length) return -1;
     insn->rip = rip;
     insn->next = compat ? (uint32_t)(rip + length) : rip + length;
@@ -1297,7 +1298,7 @@ static void fetch_instruction(Insn *insn, uint64_t rip) {
     int access = n < 15 ? guest_memory_access_at(memory, rip + n) : 0;
     unlock_memory(state);
     insn->rip = rip;
-    int status = (compat ? x86_decode_compat : x86_decode)(insn->raw, n, &insn->d);
+    int status = x86_decode_as(insn->raw, n, &insn->d, x86_shadow_decode_mode(x86_shadow_host(state), compat));
     if (status == X86_DECODE_TOO_LONG) {
         general_protection_error(insn, 0);
     } else if (status == X86_DECODE_CUT) {

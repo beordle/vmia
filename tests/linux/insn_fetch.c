@@ -16,9 +16,13 @@
 // the decoder follows, so where CPUID leaf 0 names another vendor (natively and in the guest, which
 // is shown the host's) those checks print that they were skipped rather than another CPU's lengths.
 //
-// Left out: XOP (8F with maps 8 to 10) and 3DNow! (0F 0F), which the decoder takes as AMD's CPUs
-// that have them do, where an Intel CPU's length is POP's and 2 bytes; and AVX encodings at 15
-// bytes or fewer, which run natively and are #UD under --cpu x86-64-v2.
+// 8F with an XOP map after it (8 to 10) is POP r/m with a reg that is not 0 on an Intel CPU, #UD
+// at POP's length, also where the next page cannot be executed; on an AMD one it is XOP's prefix,
+// which the shadow engine decodes for a guest of AMD's (decode.h, X86_DECODE_AS_AMD).
+//
+// Left out: 3DNow! (0F 0F), which the decoder takes as AMD's CPUs that have it do, where an Intel
+// CPU's length is 2 bytes; and AVX encodings at 15 bytes or fewer, which run natively and are #UD
+// under --cpu x86-64-v2.
 #define _GNU_SOURCE
 #include <cpuid.h>
 #include <signal.h>
@@ -164,6 +168,9 @@ int main(void) {
         "48 c5 f8 77",          // REX before VEX: the REX, then VEX's length
         "48 c4 e2 79 00 c0",
         "48 8f e8 78 00 c0 00", // REX before what would be XOP: pop r/m
+        "8f e8 78 00 c0 00",    // XOP map 8 on AMD's CPUs: pop r/m, /5 on Intel's
+        "8f c9 78 00 c0",       // map 9: /1
+        "8f 0a 78 00 c0 00 00 00 00", // map 10: /1 with a memory operand
         "66 48 9a 00 00 00 00 00 00", // REX.W over 66: ptr16:32 all the same
     };
     for (unsigned i = 0; intel && i < sizeof refused / sizeof *refused; ++i)
@@ -182,6 +189,7 @@ int main(void) {
     static const char *const cut[] = {
         "f0", "48", "0f", "f0 cd", "0f 38", "c5", "c4 e2", "62 f1", "8f", "cd", "d4", "0f a6", "8b 04",
         "b8 00 00", "48 b8 00 00 00 00", "e8 00 00", "41 48", "06", "0f 0b",
+        "8f c8", "8f e8", "8f 08", "8f c9 78", "8f ca 78", // XOP's maps after 8F: pop r/m on Intel's CPUs
         "66 66 66 66 66 66 66 66 66 66 66 66 66",       // 13 prefixes
         "66 66 66 66 66 66 66 66 66 66 66 66 66 66",    // 14
         "66 66 66 66 66 66 66 66 66 66 66 66 66 66 66", // 15: #GP, nothing to fetch
@@ -199,7 +207,8 @@ int main(void) {
     };
     for (unsigned w = 0; w < sizeof next / sizeof *next; ++w)
         for (unsigned i = 0; i < sizeof cut / sizeof *cut; ++i) {
-            if (!intel && (!strcmp(cut[i], "d4") || !strcmp(cut[i], "0f a6"))) continue; // the vendor's length
+            if (!intel && (!strcmp(cut[i], "d4") || !strcmp(cut[i], "0f a6") || !strncmp(cut[i], "8f ", 3)))
+                continue; // the vendor's length
             size_t n = parse(cut[i], bytes);
             const unsigned char *at = at_end(bytes, n, "", next[w].how, next[w].prot);
             snprintf(name, sizeof name, "end, next %s: %s", next[w].how, cut[i]);

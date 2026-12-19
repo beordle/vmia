@@ -1007,7 +1007,7 @@ static void lift_insn(Lift *l) {
     }
     case 0x8f: {
         if (modrm_op(l) != 0) {
-            lift_unimplemented(l); // XOP
+            lift_unimplemented(l); // (never: the decoder refuses 8F /1 to /7, XOP or not)
             return;
         }
         unsigned size = stack_size(l);

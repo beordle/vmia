@@ -204,9 +204,11 @@ static int run_objdump(const char *bin, size_t count, Reference *ref) {
 }
 
 int main(void) {
+    // As an AMD CPU decodes them, which differs from an Intel one only in XOP (decode.h), as objdump
+    // takes it; an Intel CPU's is POP r/m, refused (below).
     for (size_t i = 0; i < sizeof found / sizeof found[0]; ++i) {
         X86Decoded d;
-        int status = x86_decode(found[i].bytes, MAX_INSN, &d);
+        int status = x86_decode_as(found[i].bytes, MAX_INSN, &d, X86_DECODE_AS_AMD);
         CHECK_EQ(status ? -1 : (int)d.len, found[i].len);
     }
     // An instruction cut short by max_len is X86_DECODE_CUT, whatever its first bytes would be alone
@@ -272,6 +274,9 @@ int main(void) {
         {6, {0x62, 0xf9, 0x7c, 0x48, 0x10, 0xc0}},       // EVEX with P0 bit 3 set
         {4, {0x48, 0xc5, 0xf8, 0x77}},                   // REX before VEX
         {3, {0x48, 0x8f, 0xe8, 0x78, 0x00, 0xc0, 0x00}}, // REX before XOP: pop r/m
+        {2, {0x8f, 0xe8, 0x78, 0x00, 0xc0, 0x00}},       // XOP map 8 on AMD's CPUs: pop r/m /5
+        {2, {0x8f, 0xc9, 0x78, 0x00, 0xc0}},             // map 9: /1
+        {2, {0x8f, 0x0a, 0x78, 0x00, 0xc0, 0, 0, 0}},    // map 10: /1, a memory operand
     };
     for (size_t i = 0; i < sizeof refused_lengths / sizeof refused_lengths[0]; ++i) {
         unsigned char b[32];
@@ -287,12 +292,41 @@ int main(void) {
         if (refused_lengths[i].len > 1)
             CHECK_EQ(x86_decode(refused_lengths[i].bytes, refused_lengths[i].len - 1u, &d), X86_DECODE_CUT);
     }
+    // 8F and an XOP map: on an Intel CPU POP r/m, #UD with POP's length also where the bytes end
+    // there (at the end of a page: SIGILL, not a page fault after it); on an AMD one XOP, cut short.
+    {
+        static const unsigned char xop[][6] = {
+            {0x8f, 0xe8, 0x78, 0xc0, 0xc1, 0x03}, // vprotb xmm0, xmm1, 3: 6 bytes on AMD's
+            {0x8f, 0xc9, 0x78, 0x90, 0xc1, 0x00}, // map 9: 5
+            {0x8f, 0x0a, 0x78, 0x10, 0xc0, 0x00}, // map 10, an imm32: 9
+        };
+        static const unsigned char amd_len[] = {6, 5, 9};
+        for (size_t i = 0; i < sizeof xop / sizeof xop[0]; ++i) {
+            unsigned char b[16] = {0};
+            memcpy(b, xop[i], sizeof xop[i]);
+            X86Decoded d;
+            for (size_t n = 2; n <= sizeof b; ++n) {
+                CHECK_EQ(x86_decode(b, n, &d), -1);
+                CHECK_EQ(x86_decode_compat(b, n, &d), -1);
+                int amd = x86_decode_as(b, n, &d, X86_DECODE_AS_AMD);
+                CHECK_EQ(amd, n < amd_len[i] ? X86_DECODE_CUT : 0);
+                if (!amd) CHECK_EQ(d.len, amd_len[i]);
+                CHECK_EQ(x86_decode_as(b, n, &d, X86_DECODE_AS_AMD | X86_DECODE_AS_COMPAT),
+                         n < amd_len[i] ? X86_DECODE_CUT : 0);
+            }
+            // Decoded again as it was: the mode goes with it.
+            CHECK_EQ(x86_decode_as(b, sizeof b, &d, X86_DECODE_AS_AMD), 0);
+            CHECK_EQ(x86_decode_mode(&d), X86_DECODE_AS_AMD);
+            CHECK_EQ(x86_decode_like(b, sizeof b, &d, &d), 0);
+            CHECK_EQ(d.len, amd_len[i]);
+        }
+    }
     // A decode does not depend on the bytes after the instruction (decode.h): with fewer bytes than
     // it has it is cut short (too long from 15 on), with any more the same. The shadow engine decodes
     // a first instruction from its block's bytes and again from 15 (X86_SYSTEM_FETCH), and two
     // answers translated it again for ever: 8F with an XOP map then fewer than 3 bytes was POP's
     // ModRM and #UD, with them XOP and too long. Prefixes before mutated seeds (and before XOP with
-    // each map), and random bytes after them, in 64-bit and 32-bit code.
+    // each map), and random bytes after them, in 64-bit and 32-bit code, as Intel's and AMD's CPUs.
     rng = 0x2545f4914f6cdd1dull;
     size_t windows_bad = 0;
     for (size_t i = 0; i < 200000; ++i) {
@@ -309,19 +343,20 @@ int main(void) {
             b[prefix_count] = 0x8fu; // XOP, or POP r/m
             if (prefix_count + 1 < SLOT) b[prefix_count + 1] = (unsigned char)((next() & 0xe0u) | (8u + below(3)));
         }
-        for (int compat = 0; compat < 2; ++compat) {
-            int (*decode)(const unsigned char *, size_t, X86Decoded *) = compat ? x86_decode_compat : x86_decode;
+        for (unsigned mode = 0; mode < 4; ++mode) {
+            int compat = (mode & X86_DECODE_AS_COMPAT) != 0;
             X86Decoded whole, part;
-            int status = decode(b, SLOT, &whole);
+            int status = x86_decode_as(b, SLOT, &whole, mode);
             int settled = 0;
             for (size_t n = 1; n <= SLOT; ++n) {
-                int got = decode(b, n, &part);
+                int got = x86_decode_as(b, n, &part, mode);
                 int same = got == status && (status || part.len == whole.len);
                 // Cut short until it is the whole one's, then the whole one's.
                 int ok = settled ? same : same || (got == X86_DECODE_CUT && n < MAX_INSN);
                 settled |= same;
                 if (!ok && ++windows_bad <= MAX_REPORTS) {
-                    fprintf(stderr, "%s: %d with %zu bytes, %d with %d:", compat ? "compat" : "64-bit", got, n, status, SLOT);
+                    fprintf(stderr, "%s%s: %d with %zu bytes, %d with %d:", compat ? "compat" : "64-bit",
+                            mode & X86_DECODE_AS_AMD ? ", AMD" : "", got, n, status, SLOT);
                     for (int k = 0; k < MAX_INSN + 2; ++k) fprintf(stderr, " %02x", b[k]);
                     fprintf(stderr, "\n");
                 }
@@ -380,7 +415,7 @@ int main(void) {
         size_t first = 0;
         while (first < MAX_INSN && (x86_is_legacy_prefix(insn[first]) || (insn[first] & 0xf0u) == 0x40u)) ++first;
         if (first < MAX_INSN && insn[first] == 0x9bu) continue;
-        if (x86_decode(insn, MAX_INSN, &d) != 0) {
+        if (x86_decode_as(insn, MAX_INSN, &d, X86_DECODE_AS_AMD) != 0) { // objdump's XOP
             ++refused;
             continue;
         }
