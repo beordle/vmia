@@ -700,11 +700,17 @@ static void test_compile_and_others(void) {
 
 static const DebugOptionInfo engine_options[] = {
     {"shadow-stats", NULL, "print the engine's counters when the process ends"},
-    {"shadow-banks", "N", "how many banks of translated code a thread may hold"},
+    {"shadow-banks", "COUNT", "how many banks of translated code a thread may hold"}, // not checked here
+    {"gdb", "PORT", "serve a debugger"},
+    {"vcpus", "N", "processors"},
+    {"limit", "BYTES", "bytes of translated code"},
+    {"aot", "off|stats", "the code made ahead of time"},
+    {"engine", "jit|threaded-only", "the engine"},
     {NULL, NULL, NULL},
 };
 static const DebugOptionInfo host_options[] = {
     {"no-seccomp", NULL, "run without the system call filter"},
+    {"engine", "hv", "the host's engine"}, // a key two layers declare
     {NULL, NULL, NULL},
 };
 static const DebugOptionInfo *const tables[] = {engine_options, host_options, NULL};
@@ -763,6 +769,26 @@ static void test_debug_options(void) {
     CHECK(!debug_options_set(huge, 1, tables));
     CHECK_EQ(debug_option_decimal("shadow-banks", 0, UINT64_MAX, &n), 1);
     CHECK_EQ(n, UINT64_MAX);
+
+    // A value its declaration says what it is of is checked as it is set (debug_options.h).
+    static const char *const typed[][2] = {
+        {"gdb=1", "ok"}, {"gdb=65535", "ok"}, {"gdb=1234", "ok"}, {"gdb=0", NULL}, {"gdb=65536", NULL},
+        {"gdb=99999999", NULL}, {"gdb=abc", NULL}, {"gdb=0x10", NULL}, {"gdb=-1", NULL}, {"gdb= 80", NULL},
+        {"vcpus=0", "ok"}, {"vcpus=18446744073709551615", "ok"}, {"vcpus=18446744073709551616", NULL},
+        {"vcpus=4x", NULL}, {"vcpus=+4", NULL},
+        {"limit=33554432", "ok"}, {"limit=0x2000000", "ok"}, {"limit=0X2000000", "ok"}, {"limit=0", "ok"},
+        {"limit=0755", "ok"}, {"limit=08", NULL}, {"limit=0x", NULL}, {"limit=abc", NULL}, {"limit=32M", NULL},
+        {"limit=-1", NULL}, {"limit=0x1ffffffffffffffff", NULL},
+        {"aot=off", "ok"}, {"aot=stats", "ok"}, {"aot=bogus", NULL}, {"aot=of", NULL}, {"aot=offf", NULL},
+        {"aot=off|stats", NULL}, {"aot=OFF", NULL},
+        {"engine=jit", "ok"}, {"engine=threaded-only", "ok"}, {"engine=hv", "ok"}, {"engine=threaded", NULL},
+        {"shadow-banks=4:65536", "ok"},
+    };
+    for (size_t i = 0; i < sizeof typed / sizeof typed[0]; ++i) {
+        const char *refused = debug_options_set(&typed[i][0], 1, tables);
+        if (typed[i][1]) CHECK(!refused);
+        else CHECK_STR(refused, typed[i][0]);
+    }
 
     CHECK(!debug_options_set(NULL, 0, tables));
     CHECK(!debug_option("shadow-stats"));

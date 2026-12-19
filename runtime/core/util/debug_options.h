@@ -13,9 +13,16 @@
 #include <stddef.h>
 #include <stdio.h>
 
+// What a switch's value is (`value`), which debug_options_set checks for these, and leaves to the
+// layer that reads it for any other ("FILE", "COUNT[:BYTES]"):
+//   PORT      a decimal number from 1 to 65535
+//   N, MIB    a decimal number (the reader checks its range)
+//   BYTES     a number as C writes one: decimal, 0x hexadecimal or 0 octal
+//   a|b|c     one of these words (lower-case letters, digits and '-')
+// None takes a sign, a space or a suffix.
 typedef struct DebugOptionInfo {
     const char *key;
-    const char *value; // what the value is, such as "N" or "FILE"; NULL for a switch without one
+    const char *value; // what the value is (above); NULL for a switch without one
     const char *help;  // one line
 } DebugOptionInfo;
 
@@ -24,7 +31,8 @@ typedef const DebugOptionInfo *const *DebugOptionTables;
 
 // Takes `count` settings, each "KEY" or "KEY=VALUE", which must outlive the process's use of
 // them. Returns NULL, or the first setting whose key no table has, or that has a value where its
-// key takes none or lacks one where it takes one.
+// key takes none, lacks one where it takes one, or has one its key does not take (above). A key
+// that two tables have takes what either entry takes.
 const char *debug_options_set(const char *const *settings, size_t count, DebugOptionTables tables);
 
 // For a worker that a launcher of its host spawns as a program of its own, with its switches as

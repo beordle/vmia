@@ -2270,11 +2270,16 @@ expect default-engine 0 $run --insn-policy $emulate --root / "$out/smoke" insn
 expect_line default-engine stdout 'cpuid-1-ecx 0'
 expect bad-policy 125 $run --insn-policy rdtsc=sometimes --root / "$out/smoke" insn
 expect bad-cpu 125 $run --cpu armv8 --root / "$out/smoke" insn
-# A --debug switch vmia does not know, or one without the value it takes, is a command line vmia
-# does not understand: 2, not the instance's failure (refactor/31-cli.md, section 3).
+# A --debug switch vmia does not know, one without the value it takes, or with a value it does not
+# take (core/util/debug_options.h: a PORT is a number from 1 to 65535), is a command line vmia does
+# not understand: 2, not the instance's failure (refactor/31-cli.md, section 3).
 expect debug-unknown 2 $run --debug no-such-switch --root / "$out/smoke"
-expect_line debug-unknown stderr 'vmia: --debug no-such-switch: no such switch, or its value is missing or not wanted (--debug help lists them)'
+expect_line debug-unknown stderr 'vmia: --debug no-such-switch: no such switch, or its value is missing, not wanted or not one it takes (--debug help lists them)'
 expect debug-missing-value 2 $run --debug gdb --root / "$out/smoke"
+expect debug-not-a-port 2 $run --debug gdb=abc --root / "$out/smoke"
+expect_line debug-not-a-port stderr 'vmia: --debug gdb=abc: no such switch, or its value is missing, not wanted or not one it takes (--debug help lists them)'
+expect debug-port-too-large 2 $run --debug gdb=99999999 --root / "$out/smoke"
+expect debug-not-bytes 2 $run --debug translation-cache-limit=abc --root / "$out/smoke"
 
 # Guest sockets through the instance's egress handler (runtime/core/net/egress.h), with a SOCKS5
 # server (tests/net/run.sh).

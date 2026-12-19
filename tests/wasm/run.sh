@@ -120,12 +120,14 @@ checks
 
 # A --debug switch the module does not know or that lacks its value, and a value its layer does not
 # take, are a command line vmia does not understand: 2 (refactor/31-cli.md, section 3).
-printf '%s\n' 'vmia: --debug no-such-switch: no such switch, or its value is missing or not wanted' >"$out/want"
+printf '%s\n' 'vmia: --debug no-such-switch: no such switch, or its value is missing, not wanted or not one it takes' >"$out/want"
 check 'debug-unknown' 2 "$out/want" /dev/null -- run --debug no-such-switch alpine /bin/busybox true
-printf '%s\n' 'vmia: --debug jit-budget: no such switch, or its value is missing or not wanted' >"$out/want"
+printf '%s\n' 'vmia: --debug jit-budget: no such switch, or its value is missing, not wanted or not one it takes' >"$out/want"
 check 'debug-missing-value' 2 "$out/want" /dev/null -- run --debug jit-budget alpine /bin/busybox true
 printf '%s\n' 'vmia: --debug jit-budget=4097: not a whole number of MiB from 0 to 4096' >"$out/want"
 check 'debug-jit-budget-too-large' 2 "$out/want" /dev/null -- run --debug jit-budget=4097 alpine /bin/busybox true
+printf '%s\n' 'vmia: --debug aot=bogus: no such switch, or its value is missing, not wanted or not one it takes' >"$out/want"
+check 'debug-not-one-of' 2 "$out/want" /dev/null -- run --debug aot=bogus alpine /bin/busybox true
 
 # The same with code made ahead of time: a profile of each, vmia-aot-build's image of them all
 # (tools/aot_build.sh, with the host's C compiler), each again with it. Then a program that writes

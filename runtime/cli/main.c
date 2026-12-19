@@ -108,7 +108,7 @@ static int start(RunSpec *spec, const char *state_dir) {
     }
     const char *unknown = debug_options_set(spec->debug.items, spec->debug.count, instance_debug_options);
     if (unknown) {
-        fprintf(stderr, "vmia: --debug %s: no such switch, or its value is missing or not wanted (--debug help lists them)\n",
+        fprintf(stderr, "vmia: --debug %s: no such switch, or its value is missing, not wanted or not one it takes (--debug help lists them)\n",
                 unknown);
         return EXIT_USAGE; // a command line vmia does not understand, whichever layer reads the switch
     }
