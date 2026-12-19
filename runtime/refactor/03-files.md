@@ -878,7 +878,8 @@ Linux 的 `struct file` 带着 `f_path`（挂载和目录项），打开时定�
   `KernelMount.fallback`）打开的文件记上层的挂载，和 Linux 的 overlayfs 一样；魔术链接（`KernelPath.magic`）
   打开的是它指向的文件，不改写；procfs 经 `/proc/PID/fd/N` 重新打开（`KernelFileOps.reopen`）得到的新描述
   沿用原文件的。别的进程经 `SCM_RIGHTS` 送来、在这里按挂载重新接手的文件（`kernel_files_adopt*`）记接手
-  的挂载；快照自己重建的文件（tmpfs、映像）记持有它的文件系统的挂载。
+  的挂载；快照自己重建的文件记它所在的文件系统的挂载（tmpfs 文件记该 tmpfs 的挂载，映像文件记根挂载）。
+  单元测试里模拟打开的辅助函数也同样调用 `kernel_path_stamp`。
 - **只在一处查。** `kernel_files_file_mount` 按 `mount_id` 找挂载表项（同号时取没有卸下的那个，和
   `kernel_path_mount` 一样）；`mount_id` 为 0 的文件（管道、socket、匿名文件，没有路径）才按
   `KernelFsOps.owns` 问哪个挂上的文件系统认领它。目录描述符取节点（`directory_of`）、`/proc/PID/fd` 的
@@ -900,7 +901,7 @@ worker 一致；改之前 worker 按描述符查时不报挂载号。
 没有做：文件只记挂载，不记目录项。文件的名字仍由各文件系统自己记（`KernelFsOps.describe_file`：宿主
 文件系统记宿主路径，tmpfs 的节点记父节点），所以 `rename` 之后 `/proc/self/fd` 的路径对不对取决于文件系
 统；inotify 需要的"文件在哪个目录、叫什么名字"仍要在这之上建。快照不记 `mount_id`：按路径保存的文件恢复
-时重新打开，自然得到挂载；bind 挂载上的 tmpfs 文件恢复后记成持有它的第一个挂载。路径解析里对缺失目录的
+时重新打开，自然得到挂载；经 bind 挂载打开的 tmpfs 文件恢复后记成该 tmpfs 自己的挂载。路径解析里对缺失目录的
 字面回退（`fallback_may_hold`）是挂载点下没有目录时的需要，与文件的挂载无关，没有动。
 
 ### 目录的 `getdents`、procfs 的 `lseek`

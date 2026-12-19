@@ -63,6 +63,7 @@ static int64_t try_open(const char *path, int dir_required, uint64_t kflags, uin
     const KernelMount *mount = resolved.mount;
     error = mount->ops->open ? mount->ops->open(mount->fs, resolved.node, resolved.rest, kflags, mode, NULL, &opened)
                              : -LINUX_EPERM;
+    if (!error) kernel_path_stamp(&resolved, &opened.resource); // as the kernel's open does
     kernel_path_release(&resolved);
     return error ? error : kernel_files_install(files.table, &opened, kflags);
 }
