@@ -809,13 +809,17 @@ macOS 的实现返回两个宿主管道 fd 包成的流对象（取自 `pipe_gue
 
 等待复用 `core/event/pipe.c` 的阻塞传输：`kernel_file_transfer` 把读、写、看、问空间四种操作（`KernelFileTransfer`）放进同一个"试一次，`EAGAIN` 就挂在文件的等待队列上，能停下（park）就停下、否则放开进程锁睡"的循环里，`kernel_file_read`、`kernel_file_write` 只是它的两个特例。停下时调用保留两端的文件（等的可能是源管道的队列）。
 
-锁：`splice`、`tee` 和 `sendfile` 一样是 `FILE` 类、`BLOCK`（`core/syscall_table.c`），睡眠时经 `KernelBlockHooks` 放开进程锁；管道的看、取、问空间各自只在管道自己的锁里，不跨两个管道持锁，因此两个管道互相 splice 不会有锁顺序问题。
+锁：`splice`、`tee` 和 `sendfile` 一样是 `FILE` 类、`BLOCK`（`core/syscall_table.c`），睡眠时经 `KernelBlockHooks` 放开进程锁。
+
+两个同类管道之间（`tee` 总是如此，`splice` 两端都是管道时）不走"看、写、取"三步，而是像 Linux 的 `link_pipe`、`splice_pipe_to_pipe`：先像管道端那样等源里有数据、再等目标有空间（`copy_linked`），然后一次 `KernelFileOps.pipe_link` 在两个管道的锁下按缓冲区复制（`tee`）或搬走（`splice`），数据层是 `kernel_pipe_link`。这样源的另一个读者、目标的另一个写者插不到"看到"和"搬走"之间：之前 `tee` 的第二块从"已拷字节之后"看，读者在两块之间取走数据时，目标里就缺了一段（`tests/linux/copy.c` 的 `tee beside a reader`，旧 worker 每次都有一百多处断口）。等完以后被别人抢先（`EAGAIN`）就再等一轮，与 Linux 在 prep 之后再 prep 相同。锁：实例共享的管道全在实例的 FIFO 锁下，一次拿到两个；进程内的环按地址顺序拿两把环锁（第 5 级，别的路径不会同时持两把）。两类管道之间（进程内的 FIFO 和共享管道）没有共同的锁序，仍走三步；客体 `pipe()` 建的都是共享管道。
+
+管道的一次 `read`、`write` 不再被 64 KiB 的流分块截短：`guest_stream_limit` 取管道当前容量（`pipe_capacity(obj, 0)`）和分块中较大的，`F_SETPIPE_SZ` 扩大的管道一次读能拿走全部（Linux 的 `pipe_read`；`copy.c` 的 `large pipe`）。
 
 检查和错误按 Linux：`len` 为 0 返回 0；未知标志 `EINVAL`；管道一端给了偏移 `ESPIPE`；读端只写、写端只读 `EBADF`；两端都不是管道、同一个管道两端、目录、没有 `pread`/`pwrite` 的文件给了偏移、`O_APPEND` 的目标、偏移加长度越过 `INT64_MAX`（`rw_verify_area`）都是 `EINVAL`。检查 U 的 gVisor `splice_test`。
 
 没有做的：
 
-- 从管道看到写出、再取走之间不持管道锁：同一个管道另有读者并发读时，两边可能读到同样的字节（Linux 在整个 splice 中持 `pipe_lock`）。问空间和写入之间另有写者时，从套接字读出而管道放不下的字节会丢。
+- 管道和普通文件、套接字之间的 `splice` 仍是"看、写出、再取走"：写普通文件可能要停下（park），不能在管道锁里做。同一个管道另有读者并发读时，两边可能读到同样的字节（Linux 在整个 splice 中持睡眠锁 `pipe_lock`）。问空间和写入之间另有写者时，从套接字读出而管道放不下的字节会丢。两类管道之间同样。
 - `vmsplice` 没有做；`RLIMIT_FSIZE` 没有实施（`SpliceTest.FromPipeMaxFileSize` 期待 `EFBIG`，worker 下写了进去；`write`、`truncate`、`fallocate` 同样）。
 - 只在 Linux x86-64 worker 上跑过 gVisor 的用例；其他宿主编译通过，没有运行。
 

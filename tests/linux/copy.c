@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <sys/sendfile.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static char directory[512];
@@ -119,6 +120,63 @@ static void splices(void) {
     unlink(at("splice-in")), unlink(at("splice-out"));
 }
 
+// One read of a pipe takes all it holds up to the count asked, beyond 64 KiB too where
+// F_SETPIPE_SZ made it larger (Linux's pipe_read).
+static void pipe_read_whole(void) {
+    enum { HELD = 300000 };
+    static unsigned char bytes[2 * HELD];
+    int p[2];
+    if (pipe(p)) return;
+    long grown = fcntl(p[1], F_SETPIPE_SZ, 1 << 20);
+    long written = write(p[1], bytes, HELD);
+    printf("large pipe: %d, wrote %ld, one read takes %ld\n", grown >= HELD, written, (long)read(p[0], bytes, sizeof(bytes)));
+    close(p[0]), close(p[1]);
+}
+
+// tee beside a reader of the same pipe: each tee copies one run of what the pipe holds at that
+// moment, so what it puts in its target follows the stream without a gap, however the reader takes
+// bytes from the source meanwhile (Linux's link_pipe holds both pipes). A writer and a reader of
+// the source are other processes.
+static void tee_beside_reader(void) {
+    enum { TOTAL = 4 << 20, WAY = 251 };
+    int a[2], b[2];
+    if (pipe(a) || pipe(b)) return;
+    fcntl(a[0], F_SETPIPE_SZ, 1 << 20);
+    fcntl(b[0], F_SETPIPE_SZ, 1 << 20);
+    pid_t writer = fork();
+    if (writer == 0) {
+        static unsigned char chunk[WAY * 64];
+        for (size_t i = 0; i < sizeof(chunk); ++i) chunk[i] = (unsigned char)(i % WAY);
+        for (long sent = 0; sent < TOTAL; sent += (long)sizeof(chunk))
+            if (write(a[1], chunk, sizeof(chunk)) != (ssize_t)sizeof(chunk)) _exit(1);
+        _exit(0);
+    }
+    pid_t reader = fork();
+    if (reader == 0) {
+        close(a[1]);
+        static unsigned char sink[61];
+        while (read(a[0], sink, sizeof(sink)) > 0) {}
+        _exit(0);
+    }
+    close(a[1]);
+    static unsigned char copied[1 << 20];
+    long tees = 0, gaps = 0;
+    for (;;) {
+        long n = tee(a[0], b[1], sizeof(copied), 0);
+        if (n <= 0) break;
+        ++tees;
+        long r = 0;
+        for (long got; r < n && (got = read(b[0], copied + r, (size_t)(n - r))) > 0;) r += got;
+        if (r != n) break;
+        for (long i = 1; i < n; ++i)
+            if (copied[i] != (copied[i - 1] + 1) % WAY) ++gaps;
+    }
+    waitpid(writer, NULL, 0);
+    waitpid(reader, NULL, 0);
+    printf("tee beside a reader: %s\n", tees && !gaps ? "every run follows the stream" : "a run skips bytes");
+    close(a[0]), close(b[0]), close(b[1]);
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
     snprintf(directory, sizeof(directory), "%s/copy.XXXXXX", argv[1]);
@@ -171,6 +229,8 @@ int main(int argc, char **argv) {
     result("sendfile to appending", sendfile(appending, source, NULL, 4));
 
     splices();
+    pipe_read_whole();
+    tee_beside_reader();
 
     // posix_fadvise returns the error itself.
     printf("fadvise: %s\n", strerrorname_np(posix_fadvise(in, 0, 100, POSIX_FADV_SEQUENTIAL)) ?: "0");

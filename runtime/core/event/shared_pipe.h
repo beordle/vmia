@@ -51,6 +51,12 @@ int64_t kernel_pipe_put(KernelPipeData *data, const KernelPipeStorage *storage, 
 int64_t kernel_pipe_peek(const KernelPipeData *data, const KernelPipeStorage *storage, int writers, void *out,
                          size_t size, size_t skip);
 int64_t kernel_pipe_room(const KernelPipeData *data, int readers);
+// Linux's link_pipe and splice_pipe_to_pipe on two queues their callers hold locked: up to `size`
+// bytes from the front of `from` to the back of `to`, buffer by buffer with the bounds each has,
+// copied, and taken from `from` too where `move`. Does not wait: -EPIPE without readers of `to`,
+// 0 at the end of `from` (no writers), -EAGAIN while `from` is empty or `to` full.
+int64_t kernel_pipe_link(KernelPipeData *from, const KernelPipeStorage *from_storage, int writers, KernelPipeData *to,
+                         const KernelPipeStorage *to_storage, int readers, size_t size, int move);
 // Adds one buffer with the given bounds to a queue that has room for it.
 int kernel_pipe_append_buffer(KernelPipeData *data, const KernelPipeStorage *storage, uint16_t begin, uint16_t end,
                               const void *bytes);

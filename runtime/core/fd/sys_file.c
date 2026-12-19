@@ -2751,6 +2751,24 @@ static int64_t copy_bound(const KernelFiles *files, const CopyEnd *from, const C
     return 0;
 }
 
+// Two pipes of one kind (KernelFileOps.pipe_link): Linux's do_tee and splice_pipe_to_pipe. It waits,
+// as the pipe ends wait, for bytes in the source and then for room in the target, and links what
+// both allow under both pipes' locks at once: no reader or writer of either comes between what it
+// sees and what it moves. One between the waits and the link can leave it nothing to do (EAGAIN):
+// it waits again, as Linux's does after its own prep, unless an end does not wait.
+static int64_t copy_linked(const KernelFiles *files, const CopyEnd *from, const CopyEnd *to, size_t length) {
+    const GuestFdResource *source = from->resource, *target = to->resource;
+    for (;;) {
+        unsigned char probe;
+        int64_t ready = kernel_file_transfer(*source, KERNEL_FILE_PEEK, &probe, 1, copy_waits(from, 0), files->block);
+        if (ready <= 0) return ready;
+        ready = kernel_file_transfer(*target, KERNEL_FILE_ROOM, NULL, 0, copy_waits(to, 0), files->block);
+        if (ready < 0) return ready;
+        int64_t linked = source->ops->pipe_link(source->metadata, target->metadata, length, from->take == COPY_PEEK_DROP);
+        if (linked != -LINUX_EAGAIN || !copy_waits(from, 0) || !copy_waits(to, 0)) return linked;
+    }
+}
+
 // Copies up to `length` bytes, in the host where it can, else chunk by chunk: what was copied, or
 // the error of the first chunk. Stops at the end of the source, at a short write (a nonblocking
 // pipe or socket that is full), and between chunks for a signal to deliver.
@@ -2767,6 +2785,8 @@ static int64_t copy_between(const KernelFiles *files, const CopyEnd *from, const
                                          length);
         if (copied != -LINUX_EXDEV) return copied;
     }
+    if (from->take != COPY_READ && ops == to->resource->ops && ops->pipe_link)
+        return copy_linked(files, from, to, length);
     // A regular file's short read is no end: the copy reads on until a read finds none, as Linux's
     // splice_direct_to_actor (a file copied into itself grows as it is read). Other sources end it.
     KernelStat source;

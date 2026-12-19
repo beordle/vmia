@@ -265,6 +265,13 @@ typedef struct KernelFileOps {
     int (*maps_anonymous)(void *obj);
     int64_t (*pipe_peek)(void *obj, void *out, size_t size, size_t skip);
     int64_t (*pipe_drop)(void *obj, size_t size);
+    // Linux's link_pipe (tee) and splice_pipe_to_pipe (splice): up to `size` bytes from the front
+    // of this pipe (a read end) to the back of `to`, a write end of a pipe with the same
+    // KernelFileOps, copied, and taken from this one too where `move`, under both pipes' locks at
+    // once, so that no reader or writer of either comes between (kernel_pipe_link). Does not wait:
+    // -EAGAIN while this one is empty or `to` full, 0 at this one's end, -EPIPE (with SIGPIPE)
+    // without readers of `to`. Optional: pipes of two kinds copy as other files do.
+    int64_t (*pipe_link)(void *obj, void *to, size_t size, int move);
     int64_t (*pipe_room)(void *obj);
     int (*shutdown)(void *obj, int how);
     int (*sendto)(void *obj, const void *buf, size_t len, uint32_t flags,

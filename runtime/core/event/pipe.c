@@ -204,6 +204,25 @@ int64_t kernel_pipe_room(const KernelPipeData *data, int readers) {
     return (int64_t)(kernel_pipe_data_capacity(data) / KERNEL_PIPE_BUF - data->count) * KERNEL_PIPE_BUF;
 }
 
+int64_t kernel_pipe_link(KernelPipeData *from, const KernelPipeStorage *from_storage, int writers, KernelPipeData *to,
+                         const KernelPipeStorage *to_storage, int readers, size_t size, int move) {
+    if (!readers) return -LINUX_EPIPE;
+    if (!from->used) return writers ? -LINUX_EAGAIN : 0;
+    size_t linked = 0;
+    int error = -LINUX_EAGAIN;
+    for (unsigned i = 0; i < from->count && linked < size && !kernel_pipe_data_full(to); ++i) {
+        const KernelPipeBuffer *buf = &from->buffers[pipe_buffer_at(from, i)];
+        size_t chunk = buf->end - buf->begin;
+        if (chunk > size - linked) chunk = size - linked;
+        error = kernel_pipe_append_buffer(to, to_storage, buf->begin, (uint16_t)(buf->begin + chunk),
+                                          from_storage->bytes + (size_t)buf->page * KERNEL_PIPE_BUF + buf->begin);
+        if (error) break;
+        linked += chunk;
+    }
+    if (move && linked) kernel_pipe_take(from, from_storage, writers, NULL, linked);
+    return linked ? (int64_t)linked : error;
+}
+
 int64_t kernel_pipe_take(KernelPipeData *data, const KernelPipeStorage *storage, int writers, void *dst, size_t size) {
     if (!data->used) return writers ? -LINUX_EAGAIN : 0;
     size_t count = data->used < size ? data->used : size;
@@ -311,6 +330,29 @@ static int64_t pipe_peek(void *obj, void *buf, size_t len, size_t skip) {
 }
 
 static int64_t pipe_drop(void *obj, size_t len) { return pipe_read(obj, NULL, len, 0); }
+
+// Two rings' locks are taken in the order of their addresses: no other path holds two (Level 5).
+static int64_t pipe_link(void *obj, void *target, size_t size, int move) {
+    PipeEnd *from = obj, *to = target;
+    if (from->is_write == 1 || to->is_write == 0) return -LINUX_EBADF;
+    PipeRing *source = from->ring, *sink = to->ring;
+    if (source == sink) return -LINUX_EINVAL;
+    PipeRing *first = (uintptr_t)source < (uintptr_t)sink ? source : sink;
+    PipeRing *second = first == source ? sink : source;
+    kernel_mutex_lock(&first->lock);
+    kernel_mutex_lock(&second->lock);
+    const KernelPipeStorage from_storage = ring_storage(source), to_storage = ring_storage(sink);
+    int was_full = kernel_pipe_data_full(&source->data);
+    int64_t linked = kernel_pipe_link(&source->data, &from_storage, source->writers, &sink->data, &to_storage,
+                                      sink->readers, size, move);
+    int wake_writer = was_full && !kernel_pipe_data_full(&source->data);
+    kernel_mutex_unlock(&second->lock);
+    kernel_mutex_unlock(&first->lock);
+    if (linked > 0) kernel_wq_notify(&sink->waiters, GUEST_EVENT_IN);
+    if (wake_writer) kernel_wq_notify(&source->waiters, GUEST_EVENT_OUT);
+    if (linked == -LINUX_EPIPE) kernel_signal_broken_pipe(kernel_current);
+    return linked;
+}
 
 static int64_t pipe_room(void *obj) {
     PipeEnd *end = obj;
@@ -462,6 +504,7 @@ static const KernelFileOps pipe_ops = {
     .write = pipe_write,
     .pipe_peek = pipe_peek,
     .pipe_drop = pipe_drop,
+    .pipe_link = pipe_link,
     .pipe_room = pipe_room,
     .ioctl = pipe_ioctl,
     .poll_mask = pipe_poll_mask,

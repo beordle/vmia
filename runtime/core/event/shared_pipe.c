@@ -264,6 +264,45 @@ static int64_t file_peek(void *object, void *out, size_t size, size_t skip) {
 
 static int64_t file_drop(void *object, size_t size) { return file_read(object, NULL, size, 0); }
 
+// Every shared pipe of the instance is under its one FIFO lock: both queues are held at once. What
+// each side tells its waiters, pollers and O_ASYNC owners is a read's (the source, where `move`) and
+// a write's (the target).
+static int64_t file_link(void *object, void *target, size_t size, int move) {
+    FifoFile *file = object, *other = target;
+    Instance *instance = file->instance;
+    if (other->instance != instance) return -LINUX_EINVAL;
+    lock(instance);
+    KernelSharedFifo *source = pipe_of(file), *sink = pipe_of(other);
+    KernelObjectId from = pipe_source(instance->fifos, source), to = pipe_source(instance->fifos, sink);
+    int64_t linked = -LINUX_EBADF;
+    int wake_writer = 0, notify_writer = 0, notify_reader = 0;
+    if ((end_of(file)->flags & KOPEN_ACCMODE) != KOPEN_WRONLY && (end_of(other)->flags & KOPEN_ACCMODE) != KOPEN_RDONLY) {
+        const KernelPipeStorage storage = pipe_storage(instance);
+        int was_full = kernel_pipe_data_full(&source->data);
+        linked = source == sink ? -LINUX_EINVAL
+                                : kernel_pipe_link(&source->data, &storage, source->writers != 0, &sink->data, &storage,
+                                                   sink->readers != 0, size, move);
+        if (linked > 0) {
+            ++sink->read_generation;
+            notify_reader = sink->async_head != 0;
+            notify_writer = move && source->async_head;
+            wake_writer = move && was_full && !kernel_pipe_data_full(&source->data);
+            if (wake_writer) ++source->write_generation;
+        }
+    }
+    unlock(instance);
+    if (linked > 0) {
+        if (move) kernel_shared_epoll_fifo_changed(instance, from, wake_writer ? GUEST_EVENT_OUT : 0, 0);
+        kernel_shared_epoll_fifo_changed(instance, to, GUEST_EVENT_IN, 0);
+        changed(instance, to, GUEST_EVENT_IN);
+    }
+    if (wake_writer) changed(instance, from, GUEST_EVENT_OUT);
+    if (notify_writer) notify_async(instance, from, 0);
+    if (notify_reader) notify_async(instance, to, 1);
+    if (linked == -LINUX_EPIPE) kernel_signal_broken_pipe(kernel_current);
+    return linked;
+}
+
 static int64_t file_room(void *object) {
     FifoFile *file = object;
     Instance *instance = file->instance;
@@ -538,7 +577,7 @@ static const KernelFileOps fifo_ops = {
     // Under the instance's FIFO lock: threads of a process use one end at once.
     .scope = KSCOPE_INSTANCE, .concurrent = 1, .description_created = file_description_created,
     .fork_prepare = file_fork_prepare, .read = file_read, .write = file_write,
-    .pipe_peek = file_peek, .pipe_drop = file_drop, .pipe_room = file_room,
+    .pipe_peek = file_peek, .pipe_drop = file_drop, .pipe_link = file_link, .pipe_room = file_room,
     .ioctl = file_ioctl, .poll_mask = file_poll, .wait_queue = file_wait_queue, .set_flags = file_set_flags,
     .get_flags = file_get_flags, .stat = file_stat, .statfs = file_statfs, .chmod = file_chmod,
     .describe = file_describe, .close = file_close,
