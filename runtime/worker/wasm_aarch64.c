@@ -390,13 +390,26 @@ static int lift_a64(void *ctx, IrBlock *b, uint64_t pc) {
     return aarch64_lift_block(b, pc, &src, &opt);
 }
 
-// The block cache of the worker this thread runs on now (vmia-aarch64-mt.wasm: each helper worker
-// has its own); a thread may run on another one at its next step.
+// The block cache of the worker this thread runs on now: worker 0's, or a helper worker's own
+// (vmia-mt.wasm), which it has before it runs a guest thread (helper_ready); a thread may run on
+// another worker at its next step.
 static IrCache *thread_cache(void) {
     uint32_t wid = tls_worker_id;
-    return wid > 0 && wid < MAX_WASM_WORKERS && worker.helper_cache_ready[wid] ? &worker.helper_caches[wid]
-                                                                               : &worker.cache;
+    return wid ? &worker.helper_caches[wid] : &worker.cache;
 }
+
+#ifdef __wasm_atomics__
+// Whether helper worker `id` may run guest threads: only with a block cache of its own, never
+// worker 0's, which worker 0 lifts into and lets go of blocks of without a lock. One it has no
+// memory for it asks for again at its next step; until then it takes no thread, and the other
+// workers run them (any worker takes any runnable thread, core/sched/sched.h).
+static int helper_ready(uint32_t id) {
+    if (!worker.helper_cache_ready[id] &&
+        ir_cache_init(&worker.helper_caches[id], HELPER_CACHE_BITS, HELPER_CACHE_BUDGET) == 0)
+        worker.helper_cache_ready[id] = 1;
+    return worker.helper_cache_ready[id];
+}
+#endif
 
 static const IrInterpCode *block_at(WasmA64Process *self, IrCache *cache, uint64_t pc) {
     const IrCacheHost host = {self, &aarch64_ir_guest, fetch_code, NULL, lift_a64, &self->generation,
@@ -1567,10 +1580,7 @@ int vmia_mt_worker_step(uint32_t worker_id) {
     tls_worker_id = worker_id;
     if (atomic_load_explicit(&worker.finished, memory_order_acquire)) return 1;
     if (!atomic_load_explicit(&worker.mt_ready, memory_order_acquire)) return 2;
-    if (!worker.helper_cache_ready[worker_id]) {
-        if (ir_cache_init(&worker.helper_caches[worker_id], HELPER_CACHE_BITS, HELPER_CACHE_BUDGET) == 0)
-            worker.helper_cache_ready[worker_id] = 1;
-    }
+    if (!helper_ready(worker_id)) return 2;
     uint32_t sync0 = atomic_load_explicit(&worker.mt_aot_sync_gen, memory_order_acquire);
     for (int i = 0; i < 256; ++i) {
         if (atomic_load_explicit(&worker.finished, memory_order_acquire)) return 1;
@@ -1599,10 +1609,8 @@ void vmia_mt_worker_run(uint32_t worker_id) {
     }
     kernel_mutex_unlock(&worker.mt_lock);
     if (atomic_load_explicit(&worker.finished, memory_order_acquire)) return;
-    if (!worker.helper_cache_ready[worker_id]) {
-        if (ir_cache_init(&worker.helper_caches[worker_id], HELPER_CACHE_BITS, HELPER_CACHE_BUDGET) == 0)
-            worker.helper_cache_ready[worker_id] = 1;
-    }
+    // This loop cannot ask again: without its cache the worker ends, and the others run the threads.
+    if (!helper_ready(worker_id)) return;
     kernel_sched_run_worker(&worker.sched, worker_id);
 #else
     (void)worker_id;

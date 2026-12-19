@@ -184,7 +184,8 @@ The first public development line. Everything below is new to users of this repo
 - In the threaded modules (`vmia-mt.wasm`, `vmia-aarch64-mt.wasm`), a `fork`, `munmap` or `execve`
   on one thread of a process while another thread made code no longer reads or writes the
   process's jump table after it was freed, and no thread reads a jump table another worker let go
-  of; code made while another thread unmapped or remapped it is no longer kept.
+  of; code made while another thread unmapped or remapped it is no longer kept, and a worker
+  without memory for its own block cache no longer shares worker 0's.
 - In the browser page, Node and `--debug interp`, `int n` for a vector a 64-bit process may not
   use reports the kernel's error code (`n << 3 | 2`), `int 4` is SIGSEGV after the instruction and
   `icebp` is SIGTRAP, as on Linux. Wine reads that error code (`dlls/ntdll/unix/signal_x86_64.c`,
