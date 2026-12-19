@@ -778,7 +778,7 @@ signals, and `exec_binary_test`'s loader corners and `proc_test`'s cases that st
 
 ### The root guard
 
-`gvisor/subsets/guard-root.txt` (335 cases) runs the guest as root: `x86_64-linux-native+root`
+`gvisor/subsets/guard-root.txt` (390 cases) runs the guest as root: `x86_64-linux-native+root`
 against `x86_64-linux-worker-shadow+root` ("Identities"). The guard above cannot see what needs
 root or another user: as nobody those cases skip themselves natively, and before the identities
 were made the same on both sides the worker's guest was root while the native cases ran as nobody.
@@ -798,11 +798,12 @@ and `AmbientCapabilitiesTest.ClearedOnFilePriv`, which reads a child's `/proc/PI
 child's name changes, a moment Linux's `execve` also reaches before it commits the new credentials
 (`begin_new_exec`), and failed once in a loaded run.
 
-What the root sweep found and is not in it: `posix_acl_test` (77 cases: POSIX ACLs are not modelled),
-`mq_test` (POSIX message queues), file capabilities (`security.capability`), device nodes on tmpfs
-(`mknod` of a device with `CAP_MKNOD`), four cases that mount a tmpfs under the harness's long
-work directory (a mount point of 64 bytes or more is `ENAMETOOLONG`, runtime/refactor/90-known-defects.md;
-`statx` on a mount root and a deleted tmpfs directory), the other mount cases (`statfs`'s mount flags, `stat` through bind
+Since then it has also `posix_acl_test`'s tmpfs cases (POSIX ACLs, runtime/refactor/15-credentials.md
+section 26), `mknod_test`'s device cases (section 27) and `statx` on tmpfs mount roots under the
+harness's long work directory (mount points of up to 255 bytes), and `mq_test` (17: POSIX message
+queues and the `mqueue` file system, runtime/refactor/28-sysv-ipc.md section 5; the guard has the
+10 that run as nobody; `ChangeIpcNamespace` needs IPC namespaces, not there). What the root sweep found and is
+not in it: `posix_acl_test` on overlays (a guest cannot mount an overlay), file capabilities (`security.capability`), the other mount cases (`statfs`'s mount flags, `stat` through bind
 and overlay mounts, `/proc/PID/mounts` after `chroot`, a user and mount namespace together in
 `clone`, overlay), sysfs `rename`, and a job-control case that needs the test to lead no session
 (`runtime/refactor/15-credentials.md`, section 11). The committed native results
@@ -810,8 +811,8 @@ and overlay mounts, `/proc/PID/mounts` after `chroot`, a user and mount namespac
 `socket_inet_loopback_test` cases that wait out their 930 s timeout there (and as nobody too): they
 are listed `not-run`, so they count as invalid, and none is in the root guard. The runner of CI is
 not root, so `U` compares the worker with them there; locally, so compared, the worker passed all
-335. Not run on the CI's runner before the
-commit.
+390 (the cases added since the first 335 were each run once natively and three times under the
+worker). Not run on the CI's runner before the commit.
 
 ### Nightly full matrix
 

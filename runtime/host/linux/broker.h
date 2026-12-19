@@ -94,6 +94,9 @@ int linux_broker_symlinkat(const char *target, int dir_fd, const char *name);
 int linux_broker_renameat2(int from_dir, const char *from_name, int to_dir, const char *to_name, unsigned flags);
 int linux_broker_linkat(int from_dir, const char *from_name, int to_dir, const char *to_name, int flags);
 ssize_t linux_broker_fdpath(int fd, char *out, size_t cap);
+// A new open of descriptor `fd`'s file (a regular file or a pipe) with host open flags `flags`, as
+// /proc/self/fd/N's (BIO_REOPEN): the descriptor, or -1 with errno.
+int linux_broker_reopen(int fd, int flags);
 int linux_broker_socket(int domain, int type, int protocol);
 void linux_broker_forget_dir(int dir_fd);
 int linux_broker_fchmod(int fd, unsigned mode);

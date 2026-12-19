@@ -37,7 +37,7 @@ void kernel_cred_adopt(KernelTask *task);
 
 // The thread's credentials for the program execve starts, once past the point of no return: the
 // set-ID bits of `file` (the program's stat) and the capability sets (kernel_cred_exec).
-void kernel_cred_on_exec(KernelTask *task, const KernelStat *file, int nosuid);
+void kernel_cred_on_exec(KernelTask *task, const KernelStat *file, const KernelFileCaps *fcaps, int nosuid);
 
 enum { KERNEL_GETUID, KERNEL_GETEUID, KERNEL_GETGID, KERNEL_GETEGID };
 int64_t kernel_sys_getid(KernelTask *task, int which);

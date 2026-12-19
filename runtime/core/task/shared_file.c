@@ -3,6 +3,7 @@
 #include "core/linux_errno.h"
 #include "core/fs/imagefs.h"
 #include "core/instance/instance.h"
+#include "core/ipc/mqueue.h"
 #include "core/net/netlink.h"
 #include "core/task/signalfd.h"
 #include "core/tty/pty.h"
@@ -28,6 +29,7 @@ int kernel_shared_file_adopt(const KernelFiles *files, KernelProcess *process, c
     case KERNEL_REMADE_BY_SIGNALFD: return kernel_signalfd_adopt(process, file->id, out);
     case KERNEL_REMADE_BY_NETLINK: return kernel_netlink_adopt(process->instance, file->id, out);
     case KERNEL_REMADE_BY_PTY: return kernel_pty_adopt(process->instance, file->id, out);
+    case KERNEL_REMADE_BY_MQUEUE: return kernel_mqueue_adopt(process->instance, file->id, out);
     default: return -LINUX_ESTALE;
     }
 }

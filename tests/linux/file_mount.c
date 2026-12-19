@@ -2,7 +2,9 @@
 // (runtime/refactor/03-files.md, "打开的文件记得它的挂载"): statx of the descriptor
 // (AT_EMPTY_PATH) and /proc/self/fdinfo report that mount's id, a bind mount's own and not its
 // source's, whether the file is the mount's root, and the same after a lazy unmount took the
-// mount out of the tree. Runs as root (it mounts); the host kernel runs it natively too.
+// mount out of the tree. A magic link (/proc/self/exe, /proc/self/fd/N) opens its file anew, with
+// an offset of its own, and a vfork child runs a program from a tmpfs mounted after the instance
+// began. Runs as root (it mounts); the host kernel runs it natively too.
 // Prints "ok NAME" or "FAIL NAME: DETAIL" per check, then PASSED when all held.
 
 #define _GNU_SOURCE
@@ -76,7 +78,68 @@ static void same_place(const char *name, Place by_path, Place by_fd) {
     check(name, by_path.known && by_fd.known && by_path.id == by_fd.id, detail);
 }
 
-int main(void) {
+// Bytes read from `fd` to its end.
+static long read_all(int fd) {
+    char buffer[65536];
+    long total = 0;
+    ssize_t got;
+    while ((got = read(fd, buffer, sizeof(buffer))) > 0) total += got;
+    return got < 0 ? -1 : total;
+}
+
+// A magic link names an open file, and opening it opens that file again: a new open file
+// description, at offset 0 with the flags asked for, not the one the link names.
+static void magic_link_opens(const char *dir) {
+    int first = open("/proc/self/exe", O_RDONLY), second = -1;
+    long whole = first < 0 ? -1 : read_all(first);
+    if (first >= 0) second = open("/proc/self/exe", O_RDONLY);
+    check("exe-new-description", whole > 0 && second >= 0 && lseek(second, 0, SEEK_CUR) == 0 && read_all(second) == whole,
+          "a second open of /proc/self/exe shares the first's offset");
+    if (first >= 0) close(first);
+    if (second >= 0) close(second);
+    char path[256], magic[64];
+    snprintf(path, sizeof(path), "%s/linked", dir);
+    int fd = open(path, O_CREAT | O_RDWR | O_TRUNC, 0644);
+    check("fd-link-made", fd >= 0 && write(fd, "0123456789", 10) == 10, "write");
+    snprintf(magic, sizeof(magic), "/proc/self/fd/%d", fd);
+    int again = open(magic, O_RDONLY);
+    char byte = 0;
+    check("fd-link-new-description",
+          again >= 0 && lseek(fd, 0, SEEK_CUR) == 10 && read(again, &byte, 1) == 1 && byte == '0' &&
+              lseek(fd, 0, SEEK_CUR) == 10 && (fcntl(again, F_GETFL) & O_ACCMODE) == O_RDONLY,
+          "opening /proc/self/fd/N shares the open file");
+    if (again >= 0) close(again);
+    if (fd >= 0) close(fd);
+    unlink(path);
+}
+
+// A vfork child execs a program on a tmpfs mounted after the instance began (a worker that starts
+// the program for it must know that mount).
+static void vfork_exec_from_tmpfs(const char *dir) {
+    char program[256];
+    snprintf(program, sizeof(program), "%s/program", dir);
+    int in = open("/proc/self/exe", O_RDONLY), out = open(program, O_CREAT | O_WRONLY | O_TRUNC, 0755);
+    char buffer[65536];
+    ssize_t got;
+    int copied = in >= 0 && out >= 0;
+    while (copied && (got = read(in, buffer, sizeof(buffer))) > 0) copied = write(out, buffer, (size_t)got) == got;
+    if (in >= 0) close(in);
+    if (out >= 0) close(out);
+    check("vfork-program-copied", copied, "copy");
+    fflush(stdout);
+    pid_t child = vfork();
+    if (child == 0) {
+        execl(program, program, "child", (char *)NULL);
+        _exit(127);
+    }
+    int status = 0;
+    waitpid(child, &status, 0);
+    check("vfork-exec-tmpfs", WIFEXITED(status) && WEXITSTATUS(status) == 0, "the program on the tmpfs did not run");
+    unlink(program);
+}
+
+int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "child")) return 0;
     char top[] = "/tmp/file-mount-XXXXXX";
     if (!mkdtemp(top)) return perror("mkdtemp"), 1;
     char source[128], bound[128], file[128], through[128];
@@ -139,6 +202,9 @@ int main(void) {
     char magic[64];
     snprintf(magic, sizeof(magic), "/proc/self/fd/%d", fd);
     same_place("magic-link", file_place, place_of(AT_FDCWD, magic, 0));
+
+    magic_link_opens(top);
+    vfork_exec_from_tmpfs(bound);
 
     // A mount of its own, not a bind, detached the same way; a child that fork made sees it too.
     close(by_bind);

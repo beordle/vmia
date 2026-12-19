@@ -88,6 +88,7 @@ chown_test:ChownTest.FchownatEmptyPath
 chown_test:ChownTest.FchownatWithOpath
 chown_test:ChownTest.FchownatWithOpathEmtpyPath
 chown_test:ChownTest.SetGroupIdBitDeniedWithoutCapFsetIdOrRelevantGroup
+chown_test:ChownTest.ChownRemovesSecurityCapability
 
 # chroot_test
 chroot_test:ChrootTest.CreatesNewRoot
@@ -150,6 +151,8 @@ mknod_test:MknodTest.MknodOnExistingPathFails
 mknod_test:MknodTest.RegularFile
 mknod_test:MknodTest.RegularFilePermissions
 mknod_test:MknodTest.Socket
+mknod_test:MknodTest.CharacterDeviceRequiresCapMknod
+mknod_test:MknodTest.BlockDeviceRequiresCapMknod
 
 # open_create_test
 open_create_test:CreateTest.ChmodReadToWriteBetweenOpens
@@ -166,6 +169,39 @@ open_create_test:CreateTest.ExistingFile
 open_create_test:CreateTest.HonorsUmask
 open_create_test:CreateTest.OpenCreateROThenRW
 open_create_test:CreateTest.TmpFile
+
+# posix_acl_test
+posix_acl_test:All/PosixACLTest.SetGetAccessACL/Tmpfs
+posix_acl_test:All/PosixACLTest.GetAccessACLSize/Tmpfs
+posix_acl_test:All/PosixACLTest.GetAccessACLNoData/Tmpfs
+posix_acl_test:All/PosixACLTest.AccessACLUpdatesMode/Tmpfs
+posix_acl_test:All/PosixACLTest.MinimalAccessACLFoldsToMode/Tmpfs
+posix_acl_test:All/PosixACLTest.ListAndRemoveAccessACL/Tmpfs
+posix_acl_test:All/PosixACLTest.DefaultACLOnFileFails/Tmpfs
+posix_acl_test:All/PosixACLTest.SetGetDefaultACLOnDir/Tmpfs
+posix_acl_test:All/PosixACLTest.DefaultACLInheritance/Tmpfs
+posix_acl_test:All/PosixACLTest.ChmodUpdate/Tmpfs
+posix_acl_test:All/PosixACLTest.NamedUserEnforcement/Tmpfs
+posix_acl_test:All/PosixACLTest.NamedGroupEnforcement/Tmpfs
+posix_acl_test:All/PosixACLTest.UserObjLocksSelfOutEnforcement/Tmpfs
+posix_acl_test:All/PosixACLTest.NamedUserLocksSelfOutEnforcement/Tmpfs
+posix_acl_test:All/PosixACLTest.SetACLRequiresOwnership/Tmpfs
+posix_acl_test:All/PosixACLTest.ClearDefaultACLNonOwner/Tmpfs
+posix_acl_test:All/PosixACLTest.SetAccessACLSymlink/Tmpfs
+posix_acl_test:All/PosixACLTest.SetDefaultACLSymlink/Tmpfs
+posix_acl_test:All/PosixACLTest.SetACLUpdatesCTime/Tmpfs
+posix_acl_test:All/PosixACLTest.RemoveACLUpdatesCTime/Tmpfs
+posix_acl_test:All/PosixACLTest.SetACLClearsSGID/Tmpfs
+posix_acl_test:All/PosixACLTest.RemoveACLClearsSGID/Tmpfs
+posix_acl_test:All/PosixACLTest.SetACLEmpty/Tmpfs
+posix_acl_test:All/PosixACLTest.SetACLEmptyHeaderOnly/Tmpfs
+posix_acl_test:All/PosixACLTest.SetACLIncompleteHeader/Tmpfs
+posix_acl_test:All/PosixACLTest.SetACLNonWholeNumberEntries/Tmpfs
+posix_acl_test:All/PosixACLTest.SetACLInvalidPermissionBits/Tmpfs
+posix_acl_test:All/PosixACLTest.SetACLMultipleObj/Tmpfs
+posix_acl_test:All/PosixACLTest.SetACLNonUniqueID/Tmpfs
+posix_acl_test:All/PosixACLTest.SetACLNoObj/Tmpfs
+posix_acl_test:All/PosixACLTest.SetACLNoMask/Tmpfs
 
 # prctl_setuid_test
 prctl_setuid_test:PrctlKeepCapsSetuidTest.NoKeepCapsAfterExec
@@ -299,6 +335,12 @@ shm_test:ShmTest.ShmInfo
 socket_capability_test:SocketTest.SetMarkNeedsNetAdminOrRaw
 socket_capability_test:SocketTest.UnixConnectNeedsWritePerm
 
+# stat_test
+stat_test:All/StatxMountRootTest.SetOnMountRoot/Tmpfs
+stat_test:All/StatxMountRootTest.ClearBelowMountRoot/Tmpfs
+stat_test:All/StatxMountRootTest.EmptyPathFd/Sysfs
+stat_test:All/StatxMountRootTest.EmptyPathFd/Tmpfs
+
 # sticky_test
 sticky_test:StickyTest.StickyBitCapFOWNER
 sticky_test:StickyTest.StickyBitPermDenied
@@ -389,3 +431,21 @@ utimes_test:UtimensatTest.OnRelPath
 utimes_test:UtimesTest.MissingPath
 utimes_test:UtimesTest.OnDir
 utimes_test:UtimesTest.OnFile
+# mq_test
+mq_test:MqTest.CreateAlreadyExists
+mq_test:MqTest.ModeWithFileType
+mq_test:MqTest.Mount
+mq_test:MqTest.MountSeveral
+mq_test:MqTest.NoQueueExists
+mq_test:MqTest.Open
+mq_test:MqTest.OpenAfterUnlink
+mq_test:MqTest.OpenAsFile
+mq_test:MqTest.OpenNoAccess
+mq_test:MqTest.OpenReadAccess
+mq_test:MqTest.OpenWithDacOverride
+mq_test:MqTest.OpenWithDacReadSearch
+mq_test:MqTest.OpenWriteAccess
+mq_test:MqTest.PollEmpty
+mq_test:MqTest.ReadEmpty
+mq_test:MqTest.UnlinkAsFile
+mq_test:MqTest.UnlinkOtherUserQueue

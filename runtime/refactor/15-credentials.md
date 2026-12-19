@@ -367,14 +367,13 @@ table's header, whatever the restoring worker's `--user` says.
   passes through are.
 - An image unpacked by an earlier vmia keeps the owners it lost until it is imported again
   (section 4, "Images").
-- POSIX ACLs (`system.posix_acl_access`, `system.posix_acl_default`) are not modelled:
-  `setxattr` of one is `EOPNOTSUPP`, so `posix_acl_test` (77 cases that pass natively as root) fails.
-  A model is an ACL per inode beside the owner record, `kernel_cred_permission` reading it as
-  `acl_permission_check`, and a default ACL applied at creation.
+- POSIX ACLs are kept by tmpfs only (section 26): on a host directory, an image or an overlay
+  `setxattr` of one is still `EOPNOTSUPP`, and a guest cannot mount an overlay yet, so the 69
+  `posix_acl_test` cases on overlays fail.
 - File capabilities (`security.capability`) are not modelled: `execve` treats every file as having
   none, and `chown` has none to clear (`ChownTest.ChownRemovesSecurityCapability`).
-- Device nodes: `mknod` of a character or block device succeeds with `CAP_MKNOD` only where the
-  file system can hold one; tmpfs holds no device numbers yet (`MknodTest.*DeviceRequiresCapMknod`).
+- Device nodes: tmpfs holds them (section 27); a host directory and an overlay's upper layer on
+  one still refuse a character or block device but the whiteout (`EPERM`).
 - The Windows EA primitives are compiled and linked but not run here: Wine has no EAs, so only
   their fallback (standard user, `EPERM` for another owner) is tested.
 - System V IPC objects check permissions (ipcperms) and `IPC_SET`/`IPC_RMID` ownership, but the
@@ -955,3 +954,112 @@ Mach events remained pending on its workloop. `BiomeAgent` was restarting
 with exit code 133. The reserved-port correction removes a false crash and
 allows the graphical login prompt, but the desktop and Finder are not yet
 verified.
+
+## 26. POSIX ACLs
+
+Linux's `fs/posix_acl.c`, once, in `core/fs/posix_acl.c`: the value of `system.posix_acl_access`
+and `system.posix_acl_default` (`posix_acl_xattr_header`: version 2, then tag, permission and id
+of 8 bytes each), what checks it (`posix_acl_from_xattr` in `kernel_acl_decode`, `posix_acl_valid`
+in `kernel_acl_valid`), the mode an access ACL stands for (`posix_acl_equiv_mode`), what `chmod`
+does to one (`__posix_acl_chmod`), what a new file gets from its directory's default ACL
+(`__posix_acl_create`) and the permission one grants (`posix_acl_permission`).
+
+**Who decides.** `kernel_cred_permission_acl` is `acl_permission_check`: the owner by the mode's
+bits, anyone else by the access ACL when the file has one and its group class grants anything,
+then the same capability overrides as before. core/ asks a file system for the ACL only when its
+stat says the file has one (`KERNEL_FILE_ACL` in `file_flags`, Linux's cached `i_acl`), through its
+`getxattr` (`kernel_fs_permission`, `core/fs/fs.h`): the open, `access(2)`, the directory a name is
+made in or taken from, and the search of each directory a walk passes through. A file without one
+costs nothing more, and the tree probes and cached walks stay as they were.
+
+**Where an ACL lives.** A file system that keeps them says so (`KernelFsOps.posix_acl`, Linux's
+`SB_POSIXACL`). tmpfs is the one: a node's ACLs are two entries of the store's attribute table, kept
+in `kernel_acl_encode`'s form, so every process sharing the store and a snapshot see them, under
+the store's lock like the mode. Setting one (`acl_xattr` in `tmpfs.c`, Linux's `set_posix_acl` and
+`simple_set_acl`) checks the value's form, refuses a default ACL with entries on a non-directory
+(`EACCES`; clearing one succeeds), wants the owner or `CAP_FOWNER` (`EPERM`), checks the entries,
+then folds an access ACL that says no more than a mode into the mode (`posix_acl_update_mode`,
+clearing set-group-ID for a caller outside the group without `CAP_FSETID`) and updates ctime.
+Reading one asks no permission. A symbolic link has none (`EOPNOTSUPP`). Removing one that is not
+there succeeds, as on Linux's tmpfs. `chmod` rewrites the access ACL's owner, mask (or owning
+group) and other entries. An `XATTR_CREATE`/`XATTR_REPLACE` flag is ignored, as Linux ignores it
+for ACLs.
+
+**New files.** For a file system with ACLs, core/ passes the mode as the call asked and the umask
+in `KernelNewOwner.umask` (`vfs_prepare_mode`); tmpfs takes the umask off unless the directory has
+a default ACL, which then decides the new file's access ACL and permissions, and which a new
+directory also inherits (`acl_inherit`). Other file systems get the mode without the umask, as
+before. `open(O_TMPFILE)` gets it masked, without inheritance.
+
+**Not done.** Host directories, images and overlays keep no ACLs: their `setxattr` of one stays
+`EOPNOTSUPP` (a host directory would need the host's own ACLs, or a record like the owner's). A
+guest cannot mount an overlay (`mount -t overlay`), so `posix_acl_test`'s overlay cases fail; when
+it can, copy-up must copy the ACLs and must not apply the upper directory's default ACL. An
+`ACL_USER` id is not mapped through a user namespace. Tests: `tests/linux/cred.c` `acl` (check L,
+natively and under the worker), and `posix_acl_test`'s tmpfs cases in check U's root guard.
+
+## 27. Device nodes
+
+`mknod` of a character or block device needs `CAP_MKNOD` (`vfs_mknod`), but for the character
+device 0:0 that is overlayfs's whiteout. tmpfs keeps the number (`Node.rdev_major`/`rdev_minor`;
+a snapshot keeps it in the record's size, so the format did not change) and stat reports it.
+Opening one (`may_open`, `chrdev_open`) is `EACCES` on a `nodev` mount, `ENXIO` for a block device
+and for a character device whose number no driver has; the numbers of `/dev`'s memory devices
+(1:3 null, 1:5 zero, 1:7 full, 1:8 random, 1:9 urandom) open devfs's driver for them
+(`kernel_chrdev_open`). `O_PATH` opens no driver. `mount(MS_REMOUNT)` changes a mount's flags,
+`nodev` among them (`do_remount`). Test: `tests/linux/cred.c` `devnode` (check L).
+
+## 28. File capabilities
+
+Linux's `security/commoncap.c` for `security.capability`, once, in `core/`.
+
+**The value.** `kernel_fcaps_decode` and `kernel_fcaps_encode` (`core/task/cred.h`) read and write
+`vfs_cap_data`/`vfs_ns_cap_data`: revision 2 (20 bytes) or revision 3 (24, with the root id of
+the user namespace it was set in), the effective bit in the magic word. Anything else is `EINVAL`.
+
+**Setting and reading it** (`core/fd/sys_file.c`, `fcaps_xattr`, under `xattr_at`, which every
+form of the call reaches: `f*`, the path calls and `l*`). A set needs `CAP_SETFCAP`
+(`cap_inode_setxattr`) and is converted as `cap_convert_nscap` converts it: revision 2 from the
+initial user namespace is kept as it is; anything else is stored as revision 3 with the
+namespace's root as the instance's canonical id (`kernel_cred_canonical_id`). A read converts back
+as `cap_inode_getsecurity` does: a revision 3 whose root is the reader's namespace's root reads as
+revision 2, one whose root the namespace maps reads as revision 3 with the mapped id, and one it
+does not map reads as stored. Then the caller's size applies (`ERANGE`). A removal needs
+`CAP_SETFCAP` too.
+
+**Where it is kept.** tmpfs keeps it in the node's attribute table, beside the ACLs, under the
+store's lock. A host file keeps it in its owner record (`core/fd/owner.h`, version 3, 52 bytes:
+the length at offset 24, the value at 28), never in the host's own `security.capability`: that
+would act on the host's `execve`, and an unprivileged host user could not set it. The host's own
+attribute is hidden from the guest's list. `host_owner_fcaps_at` (`host/posix/host_file.c`) does
+the four operations through the record's reader and writer, so a caged worker's broker
+(`BIO_OWNER`) keeps it the same way; a file without a record gets the standard user's record.
+
+**What takes it away** (`ATTR_KILL_PRIV`, for any caller): `chown` of a non-directory, even to the
+same owner (tmpfs's `set_owner`; a host file's `kernel_owner_update`), a change of size (core's
+`remove_privs` after `truncate`, `ftruncate` and a growing `fallocate`, through the file's
+`xattr` op; tmpfs's own `remove_privs`), and on tmpfs every write. A `chmod` keeps it.
+
+**What an exec gains** (`kernel_cred_exec`, `cap_bprm_creds_from_file`): pP' = (fP & X) | (fI &
+pI) | pA'; pE' is pP' when the file's effective bit is set, pA' otherwise; a file with
+capabilities, or a set-ID exec, clears the ambient set. Root keeps X | pI and, by its effective
+uid, an effective set, unless it is a set-user-ID-root program with file capabilities run by
+someone else (`handle_privileged_root`). Under `no_new_privs` nothing is gained but what is held
+stays, and the exec is still secure when the file's effective bit is set (`secureexec` looks at
+the bit). `AT_SECURE` is 1 when the ids changed, or for a caller who is not root with an
+effective file or a permitted set beyond its ambient one. `exec_credentials`
+(`core/task/sys_process.c`) reads the value of the program's open file (`kernel_file_caps`), not
+on a `nosuid` mount; `kernel_cred_on_exec` counts it only when its root is 0 or the current
+namespace's root. Like set-ID bits (section 6), file capabilities count only with
+`--allow-setuid`: an instance without it is as a `nosuid` mount everywhere.
+
+**Not done.** A write to a host file does not take it away (only a change of size and `chown`
+do): Linux caches that the inode has none (`S_NOSEC`), and core/ would have to read the record
+at each write. The root id is checked against the current namespace only, not against each
+ancestor between it and the initial one. `execve` does not fail with `EPERM` when the effective
+set would be less than the permitted (`cap_bprm_creds_from_file`'s check for a capability-dumb
+program). Overlays and images keep none. On Windows the record is the EA `VMIA.OWNER`, now up to
+52 bytes: compiled only. Tests: `tests/core/test_cred.c` (`test_file_caps`), `tests/linux/cred.c`
+`filecaps` (check L: natively as root, and under the worker with `--allow-setuid`, on a host
+directory and on two tmpfs mounts, one `nosuid`), and `chown_test`'s
+`ChownRemovesSecurityCapability` in check U's root guard.

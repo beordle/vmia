@@ -71,7 +71,7 @@ static int64_t bind_mount(Instance *instance, KernelFiles *files, const GuestMem
     }
     if (flags & MS_REMOUNT) {
         error = *target.rest || !parent->bind_origin ? -LINUX_EINVAL
-                    : kernel_mount_space_remount_bind(instance, parent->runtime_id, mount_flags(flags));
+                    : kernel_mount_space_remount(instance, parent->runtime_id, mount_flags(flags), 1);
         kernel_path_release(&target);
         if (!error) kernel_files_sync(files, instance);
         return error;
@@ -226,7 +226,21 @@ int64_t kernel_sys_mount(KernelFiles *files, const GuestMemory *memory, const ui
         kernel_path_release(&path);
         return error;
     }
-    if (flags & (MS_REMOUNT | MS_MOVE)) return -LINUX_EINVAL;
+    if (flags & MS_MOVE) return -LINUX_EINVAL;
+    if (flags & MS_REMOUNT) {
+        // do_remount: the flags of the mount at its root; its file system's options stay as mounted.
+        if (!kernel_cred_capable(kernel_cred_current(), KERNEL_CAP_SYS_ADMIN)) return -LINUX_EPERM;
+        KernelPath path;
+        char prefix[sizeof(((KernelMount *)0)->prefix)];
+        int error = target_of(files, memory, args[1], KERNEL_PATH_FOLLOW, &path, prefix, sizeof(prefix));
+        if (error) return error;
+        error = *path.rest || !path.mount->runtime_id
+                    ? -LINUX_EINVAL
+                    : kernel_mount_space_remount(instance, path.mount->runtime_id, mount_flags(flags), 0);
+        kernel_path_release(&path);
+        if (!error) kernel_files_sync(files, instance);
+        return error;
+    }
     const uint64_t known = MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_SYNCHRONOUS | MS_MANDLOCK | MS_DIRSYNC |
                            MS_NOSYMFOLLOW | MS_NOATIME | MS_NODIRATIME | MS_REC | MS_SILENT | MS_RELATIME |
                            MS_STRICTATIME | MS_LAZYTIME;

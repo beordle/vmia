@@ -9,6 +9,7 @@
 #include "core/event/futex.h"
 #include "core/perf/perf.h"
 #include "core/instance/instance.h"
+#include "core/ipc/mqueue.h"
 #include "core/ipc/sysvipc.h"
 #include "core/mm/mm.h"
 #include "core/fs/mount_space.h"
@@ -1256,6 +1257,8 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task,
     case 190: case 191: case 192: case 193: // semget, semctl, semtimedop, semop
     case 194: case 195: case 196: case 197: // shmget, shmctl, shmat, shmdt
         return (GuestSyscallResult){.value = sysv(task, (unsigned)(call->number - 186), args)};
+    case 180: case 181: case 182: case 183: case 184: case 185: // mq_open ... mq_getsetattr
+        return (GuestSyscallResult){.value = kernel_mqueue_call(task, table_of(task), (unsigned)(call->number - 180), args)};
     case 198: return (GuestSyscallResult){.value = socket_call(task, KSOCK_SOCKET, args)};
     case 199: return (GuestSyscallResult){.value = socket_call(task, KSOCK_SOCKETPAIR, args)};
     case 200: return (GuestSyscallResult){.value = socket_call(task, KSOCK_BIND, args)};
@@ -1357,6 +1360,8 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task,
     case 70: return (GuestSyscallResult){.value = sysv(task, KERNEL_SYSV_MSGRCV, args)};
     case 71: return (GuestSyscallResult){.value = sysv(task, KERNEL_SYSV_MSGCTL, args)};
     case 220: return (GuestSyscallResult){.value = sysv(task, KERNEL_SYSV_SEMTIMEDOP, args)};
+    case 240: case 241: case 242: case 243: case 244: case 245: // mq_open ... mq_getsetattr
+        return (GuestSyscallResult){.value = kernel_mqueue_call(task, table_of(task), (unsigned)(call->number - 240), args)};
     case 13: return (GuestSyscallResult){.value = kernel_sigaction(task, args[0], args[1], args[2], args[3])};
     case 14: return (GuestSyscallResult){.value = kernel_sigprocmask(task, args[0], args[1], args[2], args[3])};
     case 15: return (GuestSyscallResult){.value = kernel_sigreturn(task)};

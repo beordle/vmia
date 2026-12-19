@@ -223,7 +223,10 @@ typedef struct KernelFileOps {
     // file_remove_privs in write_iter, setattr's ATTR_KILL_SUID: kernel_mode_without_privs), as
     // tmpfs does. Otherwise core/ does it after a truncate, ftruncate or fallocate that grows the
     // file, from its stat and through chmod (core/fd/sys_file.c, remove_privs): a host's file,
-    // whose host drops its own bits on write.
+    // whose host drops its own bits on write. The privileges include the file's capabilities
+    // (security.capability, core/task/cred.h), which go for any caller; core/ takes them through
+    // xattr's KXATTR_REMOVE, after the change and not in each write (core/task/cred.h's
+    // KernelFileCaps names what that leaves open).
     unsigned removes_privs;
     // Change the inode's mode. The caller of fchmod filters O_PATH; pathname operations can
     // reach the inode through a magic link or with fchmodat2(AT_EMPTY_PATH).
@@ -330,6 +333,10 @@ typedef struct KernelFileOps {
     // file's pages instead of copying them (the loader, core/task/image.h, kernel_image_fill). A handle
     // MmSource.host_file takes, valid while the open file is. Optional: NULL, or -LINUX_ENODEV.
     int (*backing)(void *obj, int64_t *host_file, uint64_t *offset, uint64_t *size);
+    // Each descriptor of it that a process closes or replaces, before the description goes if it
+    // was the last (Linux's f_op->flush): what the closing process keeps of it, it lets go of.
+    // Called in the closing process, without the table's lock. Optional.
+    void (*flush)(void *obj);
     void (*close)(void *obj);
 } KernelFileOps;
 

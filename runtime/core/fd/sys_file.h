@@ -11,6 +11,7 @@
 #include "core/fd/file_lock.h"
 #include "core/fd/files.h"
 #include "core/guest.h"
+#include "core/task/cred.h"
 
 // The calls, by what kernel_files_operation does.
 typedef enum {
@@ -124,10 +125,12 @@ int64_t kernel_files_chroot(KernelFiles *files, const GuestMemory *memory, uint6
 int kernel_files_chroot_path(KernelFiles *files, const char *name);
 
 // Create a special inode at an already resolved entry, applying the guest's permissions and owner.
-int kernel_files_mknod(const KernelPath *path, uint32_t mode, uint64_t device);
-// A directory at an already resolved entry, of permissions `mode` (the umask applied), owned as
-// mkdir(2) makes it.
-int kernel_files_mkdir(const KernelPath *path, uint32_t mode);
+// `mode` is as the call asked; `umask` is taken off it, or by a file system that keeps POSIX ACLs
+// only where the directory has no default ACL (vfs_prepare_mode).
+int kernel_files_mknod(const KernelPath *path, uint32_t mode, uint64_t device, uint32_t umask);
+// A directory at an already resolved entry, of permissions `mode` less `umask` as for mknod,
+// owned as mkdir(2) makes it.
+int kernel_files_mkdir(const KernelPath *path, uint32_t mode, uint32_t umask);
 
 // Opens guest path `path` (a host string) for the host itself, with open flags `kflags`: the open
 // file, with a reference, in *file. Returns 0 or a negative errno.
@@ -156,6 +159,9 @@ int kernel_file_load(GuestFileDescription *file, KernelFileBytes *bytes);
 void kernel_file_bytes_release(KernelFileBytes *bytes);
 // The stat of an open file, as fstat reports it.
 int kernel_file_stat(const GuestFileDescription *file, KernelStat *out);
+// The file capabilities of `file` (security.capability, core/task/cred.h): 0 with *out, or a
+// negative Linux errno (-LINUX_ENODATA: none, -LINUX_EINVAL: a value that is not one).
+int kernel_file_caps(const GuestFileDescription *file, KernelFileCaps *out);
 // As stat_at, with a writable path buffer for whole-path retries. Optionally return
 // the absolute name reached by the same walk (including symlink resolution).
 int kernel_files_stat_named(KernelFiles *files, int dirfd, char name[KERNEL_PATH_MAX], unsigned flags,

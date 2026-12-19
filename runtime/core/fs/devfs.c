@@ -312,6 +312,15 @@ static const KernelFileOps device_ops = {
 
 // ---- KernelFsOps ------------------------------------------------------------------------------
 
+static void device_open(int index, const KernelDevFs *fs, uint64_t kflags, Device *device, KernelOpened *out) {
+    *device = (Device){.index = index, .fs = fs};
+    kernel_shared_status_init(&device->status,
+                              (unsigned)(kflags & (kflags & KOPEN_PATH ? KOPEN_PATH | KOPEN_NOFOLLOW
+                                                                     : KOPEN_ACCMODE | KOPEN_NONBLOCK)),
+                              (uint64_t)index);
+    *out = (KernelOpened){.resource = {.metadata = device, .kind = GUEST_FILE_KERNEL, .ops = &device_ops}};
+}
+
 static int devfs_open(void *instance, KernelFsNode dir, const char *relative, uint64_t kflags, uint32_t mode,
                       const KernelNewOwner *owner, KernelOpened *out) {
     KernelDevFs *fs = instance;
@@ -499,13 +508,20 @@ static int devfs_open(void *instance, KernelFsNode dir, const char *relative, ui
     if (kflags & KOPEN_DIRECTORY) return -LINUX_ENOTDIR;
     Device *device = calloc(1, sizeof(*device));
     if (!device) return -LINUX_ENOMEM;
-    *device = (Device){.index = index, .fs = fs};
-    kernel_shared_status_init(&device->status,
-                              (unsigned)(kflags & (kflags & KOPEN_PATH ? KOPEN_PATH | KOPEN_NOFOLLOW
-                                                                     : KOPEN_ACCMODE | KOPEN_NONBLOCK)),
-                              (uint64_t)index);
-    *out = (KernelOpened){.resource = {.metadata = device, .kind = GUEST_FILE_KERNEL, .ops = &device_ops}};
+    device_open(index, fs, kflags, device, out);
     return 0;
+}
+
+int kernel_chrdev_open(uint32_t major, uint32_t minor, uint64_t kflags, KernelOpened *out) {
+    for (int index = 0; index < DEVICE_COUNT; ++index) {
+        if (devices[index].kind == DEVICE_CONSOLE || devices[index].major != major || devices[index].minor != minor)
+            continue;
+        Device *device = calloc(1, sizeof(*device));
+        if (!device) return -LINUX_ENOMEM;
+        device_open(index, NULL, kflags, device, out);
+        return 0;
+    }
+    return -LINUX_ENXIO;
 }
 
 static int devfs_stat(void *instance, KernelFsNode dir, const char *relative, int nofollow, KernelStat *out) {

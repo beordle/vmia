@@ -680,6 +680,13 @@ expect shm-host 0 "$out/shm"
 expect "shadow-shm" 0 $run --root / "$out/shm"
 expect_line "shadow-shm" stdout PASSED
 
+# POSIX message queues (refactor/28-sysv-ipc.md, section 9): names, priority order, blocking calls
+# woken from another process, a description shared by fork, mq_notify by signal and by thread.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/mqueue.c" -o "$out/mqueue"
+expect mqueue-host 0 "$out/mqueue"
+expect "shadow-mqueue" 0 $run --root / "$out/mqueue"
+expect_line "shadow-mqueue" stdout PASSED
+
 # Objects that Linux shares between processes (runtime/refactor/21-object-scope.md): each check
 # holds on the host kernel; with the worker, the checks that fail must be the known gaps
 # (scope_expected_failures.txt), which stay visible there.
@@ -1411,6 +1418,16 @@ if [ "$(id -u)" = 0 ] && selected cred-host-root; then
     expect cred-host-root 0 "$out/cred" root "$cred_base/cred-host"
     expect_line cred-host-root stdout PASSED
 fi
+# File capabilities (security.capability) as the host kernel keeps them: the oracle of
+# shadow-cred-filecaps.
+[ "$(id -u)" = 0 ] || ! selected cred-filecaps-host-root || printf 'cred-filecaps-host-root: skipped (needs root)\n'
+if [ "$(id -u)" = 0 ] && selected cred-filecaps-host-root; then
+    rm -rf "$cred_base/filecaps-host"
+    mkdir -m 755 "$cred_base/filecaps-host"
+    expect cred-filecaps-host-root 0 "$out/cred" filecaps "$cred_base/filecaps-host"
+    expect_line cred-filecaps-host-root stdout PASSED
+    umount "$cred_base/filecaps-host/tmpfs" "$cred_base/filecaps-host/nosuid" 2>/dev/null || : # what a failed run left mounted
+fi
 # A root whose records the host refuses the worker's user (the host's own "/" for a user who does
 # not own it, as on a CI runner): another guest user's FIFOs and sockets are theirs all the same,
 # marker files that every open in the mount looks for (core/fs/hostfs.h, KernelHostfsLower.may_record).
@@ -1479,6 +1496,20 @@ if selected shadow-cred-root; then
     # root by default: set*id, capabilities, prctl, groups, DAC, the sticky bit and kill.
     expect "shadow-cred-root" 0 cred -- root "$dir/root"
     expect_line "shadow-cred-root" stdout PASSED
+    # Device nodes on a tmpfs the guest mounts: their numbers, their drivers, nodev and CAP_MKNOD.
+    mkdir -m 755 "$dir/devnode"
+    expect "shadow-cred-devnode" 0 cred -- devnode "$dir/devnode"
+    expect_line "shadow-cred-devnode" stdout PASSED
+    # File capabilities on a host directory and on tmpfs mounts (one nosuid): what setxattr takes and
+    # getxattr gives, CAP_SETFCAP, what chown, truncate and a write take, and what an exec by a plain
+    # user gains (they count only with --allow-setuid, as set-ID bits do).
+    mkdir -m 755 "$dir/filecaps"
+    expect "shadow-cred-filecaps" 0 cred --allow-setuid -- filecaps "$dir/filecaps"
+    expect_line "shadow-cred-filecaps" stdout PASSED
+    # POSIX ACLs on a tmpfs the guest mounts: set and get, the mode, a named user, chmod, inheritance.
+    mkdir -m 755 "$dir/acl"
+    expect "shadow-cred-acl" 0 cred -- acl "$dir/acl"
+    expect_line "shadow-cred-acl" stdout PASSED
     expect "shadow-cred-whoami" 0 cred -- whoami
     expect_line "shadow-cred-whoami" stdout 'uid=0 euid=0 suid=0 gid=0 egid=0 secure=0'
     # --user: a plain user, without capabilities, owning the host's files and what it makes.

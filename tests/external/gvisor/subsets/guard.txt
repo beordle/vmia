@@ -1200,3 +1200,15 @@ pty_test:PtyTest.TermiosIGNCR
 pty_test:PtyTest.TermiosONOCR
 pty_test:PtyTest.WriteInvalidUTF8
 pty_test:PtyTrunc.Truncate
+
+# POSIX message queues (refactor/28-sysv-ipc.md, section 9)
+mq_test:MqTest.CreateAlreadyExists
+mq_test:MqTest.ModeWithFileType
+mq_test:MqTest.NoQueueExists
+mq_test:MqTest.Open
+mq_test:MqTest.OpenAfterUnlink
+mq_test:MqTest.OpenNoAccess
+mq_test:MqTest.OpenReadAccess
+mq_test:MqTest.OpenWriteAccess
+mq_test:MqTest.PollEmpty
+mq_test:MqTest.ReadEmpty

@@ -197,13 +197,13 @@ static void test_exec(void) {
     // Set-ID bits count only with --allow-setuid.
     CHECK_EQ(kernel_identity_setup(NULL, NULL), 0);
     KernelCredentials cred = user(1000);
-    kernel_cred_exec(&cred, &program, 0, 0, &secure);
+    kernel_cred_exec(&cred, &program, NULL, 0, 0, &secure);
     CHECK_EQ(cred.euid, 1000);
     CHECK_EQ(secure, 0);
 
     CHECK_EQ(kernel_identity_setup(NULL, "1"), 0);
     cred = user(1000);
-    kernel_cred_exec(&cred, &program, 0, 0, &secure);
+    kernel_cred_exec(&cred, &program, NULL, 0, 0, &secure);
     CHECK_EQ(cred.uid, 1000);
     CHECK_EQ(cred.euid, 0);
     CHECK_EQ(cred.suid, 0);
@@ -212,18 +212,18 @@ static void test_exec(void) {
 
     // Not on a nosuid mount, nor with no_new_privs.
     cred = user(1000);
-    kernel_cred_exec(&cred, &program, 0, 1, &secure);
+    kernel_cred_exec(&cred, &program, NULL, 0, 1, &secure);
     CHECK_EQ(cred.euid, 1000);
     CHECK_EQ(secure, 0);
     cred = user(1000);
     cred.no_new_privs = 1;
-    kernel_cred_exec(&cred, &program, 0, 0, &secure);
+    kernel_cred_exec(&cred, &program, NULL, 0, 0, &secure);
     CHECK_EQ(cred.euid, 1000);
 
     // Set-group-ID needs the group execute bit.
     KernelStat sgid = file(0102755, 0, 50);
     cred = user(1000);
-    kernel_cred_exec(&cred, &sgid, 0, 0, &secure);
+    kernel_cred_exec(&cred, &sgid, NULL, 0, 0, &secure);
     CHECK_EQ(cred.egid, 50);
     CHECK_EQ(cred.sgid, 50);
     CHECK_EQ(secure, 1);
@@ -231,13 +231,88 @@ static void test_exec(void) {
     // root running an ordinary file keeps its capabilities; the saved ids follow the effective.
     cred = root();
     KernelStat plain = file(0100755, 1000, 1000);
-    kernel_cred_exec(&cred, &plain, 0, 0, &secure);
+    kernel_cred_exec(&cred, &plain, NULL, 0, 0, &secure);
     CHECK_EQ(cred.cap_effective, KERNEL_CAP_FULL);
     CHECK_EQ(secure, 0);
     // A user's ambient-less exec leaves no capabilities.
     cred = user(1000);
-    kernel_cred_exec(&cred, &plain, 0, 0, &secure);
+    kernel_cred_exec(&cred, &plain, NULL, 0, 0, &secure);
     CHECK_EQ(cred.cap_permitted, 0);
+    CHECK_EQ(kernel_identity_setup(NULL, NULL), 0);
+}
+
+// File capabilities: the value's revisions, and what execve gives (gVisor exec_test's FileCaps*).
+static void test_file_caps(void) {
+    enum { NET_BIND = 10, CHOWN = 0 };
+    const uint64_t bind = UINT64_C(1) << NET_BIND, chown_cap = UINT64_C(1) << CHOWN;
+    unsigned char bytes[KERNEL_FCAPS_MAX];
+    KernelFileCaps caps = {.permitted = bind, .effective = 1}, back;
+    size_t size = kernel_fcaps_encode(&caps, 1, 0, bytes);
+    CHECK_EQ(size, KERNEL_FCAPS_SIZE_V2);
+    CHECK_EQ(kernel_fcaps_decode(bytes, size, &back), 0);
+    CHECK_EQ(back.permitted, bind);
+    CHECK_EQ(back.effective, 1);
+    CHECK_EQ(kernel_fcaps_decode(bytes, KERNEL_FCAPS_SIZE_V3, &back), -LINUX_EINVAL); // revision 2, 24 bytes
+    CHECK_EQ(kernel_fcaps_decode(bytes, 12, &back), -LINUX_EINVAL);                    // revision 1
+    size = kernel_fcaps_encode(&caps, 0, 1000, bytes);
+    CHECK_EQ(size, KERNEL_FCAPS_SIZE_V3);
+    CHECK_EQ(kernel_fcaps_decode(bytes, size, &back), 0);
+    CHECK_EQ(back.rootid, 1000);
+
+    KernelStat plain = file(0100755, 0, 0);
+    int secure = -1;
+    // Without --allow-setuid an exec gains none, as on a nosuid mount.
+    CHECK_EQ(kernel_identity_setup(NULL, NULL), 0);
+    KernelCredentials cred = user(1000);
+    kernel_cred_exec(&cred, &plain, &caps, 0, 0, &secure);
+    CHECK_EQ(cred.cap_permitted, 0);
+    CHECK_EQ(secure, 0);
+    CHECK_EQ(kernel_identity_setup(NULL, "1"), 0);
+    // A user gains the file's permitted set, effective with the file's bit, in secure mode.
+    cred = user(1000);
+    kernel_cred_exec(&cred, &plain, &caps, 0, 0, &secure);
+    CHECK_EQ(cred.cap_permitted, bind);
+    CHECK_EQ(cred.cap_effective, bind);
+    CHECK_EQ(secure, 1);
+    // Not on a nosuid mount.
+    cred = user(1000);
+    kernel_cred_exec(&cred, &plain, &caps, 0, 1, &secure);
+    CHECK_EQ(cred.cap_permitted, 0);
+    // no_new_privs: not gained (FileCapsNotGainedWithNoNewPrivs), but what is held stays
+    // (FileCapsAlreadyHeldKeptWithNoNewPrivs).
+    cred = user(1000);
+    cred.no_new_privs = 1;
+    kernel_cred_exec(&cred, &plain, &caps, 0, 0, &secure);
+    CHECK_EQ(cred.cap_permitted, 0);
+    cred = user(1000);
+    cred.no_new_privs = 1;
+    cred.cap_permitted = cred.cap_effective = bind;
+    kernel_cred_exec(&cred, &plain, &caps, 0, 0, &secure);
+    CHECK_EQ(cred.cap_permitted, bind);
+    CHECK_EQ(cred.cap_effective, bind);
+    // A file with capabilities clears the ambient set (FileCapsClearAmbient).
+    cred = user(1000);
+    cred.cap_permitted = cred.cap_inheritable = cred.cap_ambient = chown_cap;
+    kernel_cred_exec(&cred, &plain, &caps, 0, 0, &secure);
+    CHECK_EQ(cred.cap_ambient, 0);
+    CHECK_EQ(cred.cap_permitted, bind);
+    // The inheritable sets meet: fI & pI.
+    KernelFileCaps inherit = {.inheritable = chown_cap};
+    cred = user(1000);
+    cred.cap_inheritable = chown_cap;
+    kernel_cred_exec(&cred, &plain, &inherit, 0, 0, &secure);
+    CHECK_EQ(cred.cap_permitted, chown_cap);
+    CHECK_EQ(cred.cap_effective, 0);
+    // The bounding set limits fP.
+    cred = user(1000);
+    cred.cap_bounding &= ~bind;
+    kernel_cred_exec(&cred, &plain, &caps, 0, 0, &secure);
+    CHECK_EQ(cred.cap_permitted, 0);
+    // root keeps everything whatever the file says.
+    cred = root();
+    kernel_cred_exec(&cred, &plain, &inherit, 0, 0, &secure);
+    CHECK_EQ(cred.cap_effective, KERNEL_CAP_FULL);
+    CHECK_EQ(secure, 0);
     CHECK_EQ(kernel_identity_setup(NULL, NULL), 0);
 }
 
@@ -425,6 +500,7 @@ int main(void) {
     test_fsuid();
     test_capabilities();
     test_exec();
+    test_file_caps();
     test_permission();
     test_owner_record();
     return check_result();

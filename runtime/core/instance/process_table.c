@@ -1892,7 +1892,7 @@ static int may_access_rlimit(const KernelCredentials *caller, const KernelCreden
 int kernel_ptable_rlimit(KernelProcessTable *table, int32_t caller_pid, const KernelCredentials *caller_cred,
                          int32_t target_pid, uint32_t resource, const uint64_t limit[2], uint64_t old[2],
                          uint64_t default_stack, uint64_t default_nofile, uint64_t max_nofile) {
-    enum { RLIMIT_STACK_ = 3, RLIMIT_CORE_ = 4, RLIMIT_NOFILE_ = 7, RLIM_NLIMITS_ = 16 };
+    enum { RLIMIT_STACK_ = 3, RLIMIT_CORE_ = 4, RLIMIT_NOFILE_ = 7, RLIMIT_MSGQUEUE_ = 12, RLIM_NLIMITS_ = 16 };
     if (resource >= RLIM_NLIMITS_ || target_pid < 0) return -LINUX_EINVAL;
     int32_t pid = target_pid ? target_pid : caller_pid;
     lock(table);
@@ -1916,6 +1916,8 @@ int kernel_ptable_rlimit(KernelProcessTable *table, int32_t caller_pid, const Ke
         } else if (resource == RLIMIT_NOFILE_) {
             cur[0] = default_nofile;
             cur[1] = max_nofile;
+        } else if (resource == RLIMIT_MSGQUEUE_) {
+            cur[0] = cur[1] = 819200; // Linux's MQ_BYTES_MAX: the bytes a user's queues may take
         } else {
             cur[0] = cur[1] = UINT64_MAX;
         }

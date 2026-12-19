@@ -180,16 +180,6 @@ fail  mmap_test:MMapTest.AccessCOWInvalidatesCachedSegments  -- baseline 2026-12
 fail  mmap_test:MMapTest.ExceedLimitAS  -- baseline 2026-12-04: Value of: Map(N, kAllocBytes, N, ADDR | ADDR, -N, N) Expected: -N (failure), with errno PosixError(errno=ENOMEM N) Actual: N (of type unsigned long)
 fail  mmap_test:MMapTest.PrivateAndShared  -- baseline 2026-12-04: Value of: Map(N, kPageSize, N, ADDR | ADDR | ADDR, -N, N) Expected: -N (failure), with errno PosixError(errno=EINVAL N) Actual: N (of type unsigned long)
 fail  mount_fd_test:OpenTreeTest.OpenTreeNoCloneSuccess  -- baseline 2026-12-04: Value of: fd Expected: not -N (success) Actual: -N (of type int), with errno PosixError(errno=ENOSYS N)
-fail  mq_test:MqTest.CreateAlreadyExists  -- baseline 2026-12-04: Value of: _expr_result Expected: is OK Actual: PosixError(errno=ENOSYS N) mq_open(N)
-fail  mq_test:MqTest.ModeWithFileType  -- baseline 2026-12-04: Value of: MqOpen(N | N | N, N | N, nullptr) Expected: is OK Actual: PosixError(errno=ENOSYS N) mq_open(N)
-fail  mq_test:MqTest.NoQueueExists  -- baseline 2026-12-04: Value of: MqOpen("/gvisor-mq-test-nonexistent-queue", N) Expected: has an errno value that is equal to N, and has an error message that is anything Actual: PosixError(errno=ENOSYS N) mq_open(/gvisor-mq-test-nonexistent-queue, N)
-fail  mq_test:MqTest.Open  -- baseline 2026-12-04: Value of: MqOpen(N | N | N, N, nullptr) Expected: is OK Actual: PosixError(errno=ENOSYS N) mq_open(N)
-fail  mq_test:MqTest.OpenAfterUnlink  -- baseline 2026-12-04: Value of: _expr_result Expected: is OK Actual: PosixError(errno=ENOSYS N) mq_open(N)
-fail  mq_test:MqTest.OpenNoAccess  -- baseline 2026-12-04: Value of: _expr_result Expected: is OK Actual: PosixError(errno=ENOSYS N) mq_open(N)
-fail  mq_test:MqTest.OpenReadAccess  -- baseline 2026-12-04: Value of: _expr_result Expected: is OK Actual: PosixError(errno=ENOSYS N) mq_open(N)
-fail  mq_test:MqTest.OpenWriteAccess  -- baseline 2026-12-04: Value of: _expr_result Expected: is OK Actual: PosixError(errno=ENOSYS N) mq_open(N)
-fail  mq_test:MqTest.PollEmpty  -- baseline 2026-12-04: Value of: _expr_result Expected: is OK Actual: PosixError(errno=ENOSYS N) mq_open(N)
-fail  mq_test:MqTest.ReadEmpty  -- baseline 2026-12-04: Value of: _expr_result Expected: is OK Actual: PosixError(errno=ENOSYS N) mq_open(N)
 fail  mremap_test:MremapTest.InPlace_Copy  -- baseline 2026-12-04: Value of: Mremap(m.ptr(), N, kPageSize, N, nullptr) Expected: has an errno value that is equal to N, and has an error message that is anything Actual: PosixError(errno=EINVAL N) mremap failed
 fail  mremap_test:MremapTest.MayMove_Copy  -- baseline 2026-12-04: Value of: InForkedProcess(rest) Expected: is OK and has a value that is equal to N Actual: No Error, has a value N
 fail  mremap_test:MremapTest.MustMove_Copy  -- baseline 2026-12-04: Value of: InForkedProcess(rest) Expected: is OK and has a value that is equal to N Actual: No Error, has a value N

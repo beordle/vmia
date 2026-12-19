@@ -96,6 +96,20 @@ The first public development line. Everything below is new to users of this repo
   set-user-ID and set-group-ID bits (Alpine's `/etc/shadow` is `root:shadow` again), and every guest
   user, not only root, can list `vmia shell`'s `/`. Images imported before keep their old view until
   imported again.
+- POSIX ACLs on in-memory file systems (`tmpfs`, `/dev/shm`): `system.posix_acl_access` and
+  `system.posix_acl_default` are kept, decide who may open, search, make and remove files, change
+  with `chmod`, and a directory's default ACL gives new files their permissions instead of the umask.
+- POSIX message queues (`mq_open`, `mq_send`, `mq_receive`, `mq_notify` by signal or by thread,
+  `mq_unlink`) shared by all of an instance's processes, the `mqueue` file system and
+  `/proc/sys/fs/mqueue`; a blocking `recv` on a netlink socket now waits for a message. A snapshot
+  is refused while a queue exists.
+- File capabilities (`security.capability`, v2 and v3) on host directories and in-memory file
+  systems: `execve` gives a program the capabilities its file carries, as Linux's rules do, with
+  `--allow-setuid` (without it every mount is `nosuid`); setting one needs `CAP_SETFCAP`, and
+  `chown`, `truncate` and writes remove it.
+- Device nodes on in-memory file systems: `mknod` of a character or block device with `CAP_MKNOD`;
+  `/dev`'s memory devices (null, zero, full, random, urandom) open by their numbers, any other is
+  `ENXIO`, and none opens on a `nodev` mount. `mount(MS_REMOUNT)` changes a mount's flags.
 - `msync`, `mincore`, `mlock` and `madvise` treat a `PROT_NONE` mapping as mapped; `execve` takes an
   ELF executable whose header has no size or version, or whose program headers lie outside its
   loaded segments, as Linux does.
@@ -121,6 +135,9 @@ The first public development line. Everything below is new to users of this repo
 
 ### Fixed
 
+- Opening `/proc/self/exe` or `/proc/self/fd/N` gives a new open file description, as on Linux:
+  a second open of the running program no longer starts reading where the first left off.
+- A vfork child's `execve` of a program on a `tmpfs` the guest mounted no longer ends in `SIGSEGV`.
 - On Linux, a guest's extended-attribute calls (`setxattr`, `getxattr`, `listxattr`, `removexattr`
   and their `l` and `f` forms) on files in host directories no longer end the whole instance with
   `SIGSYS` (status 159): `apk add` of a package that sets a file capability
@@ -170,6 +187,9 @@ The first public development line. Everything below is new to users of this repo
   `getdents` with a buffer that is only partly writable fails with `EFAULT`; `lseek(SEEK_END)` on
   `/proc` files fails with `EINVAL`; a write to `/proc/self/uid_map`, `gid_map` or `setgroups` ends
   at a NUL.
+- `mount(2)` takes mount points of up to 255 bytes, not 63; `socket` and `socketpair` refuse an
+  unknown family (`EAFNOSUPPORT`), type or flag (`EINVAL`) as Linux does, and a raw socket wants
+  `CAP_NET_RAW` and a protocol.
 - A blocking `read`, `write`, `ioctl`, `sendfile` or `splice` that another thread's `close` races
   keeps working on the file it started with, as on Linux.
 - A `write` to an in-memory file by a process without `CAP_FSETID` clears its set-user-ID bit (and
