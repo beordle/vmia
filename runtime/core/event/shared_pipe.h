@@ -45,6 +45,12 @@ uint32_t kernel_pipe_write_ready(const KernelPipeData *data, int readers);
 
 int64_t kernel_pipe_take(KernelPipeData *data, const KernelPipeStorage *storage, int writers, void *out, size_t size);
 int64_t kernel_pipe_put(KernelPipeData *data, const KernelPipeStorage *storage, int readers, const void *in, size_t size);
+// splice's and tee's view of the queue: up to `size` bytes from `skip` bytes into it, left where
+// they are (EAGAIN while there are writers and nothing past `skip`, 0 at the end); and the bytes a
+// write may put in it now, in whole buffers (EAGAIN while it is full, EPIPE without readers).
+int64_t kernel_pipe_peek(const KernelPipeData *data, const KernelPipeStorage *storage, int writers, void *out,
+                         size_t size, size_t skip);
+int64_t kernel_pipe_room(const KernelPipeData *data, int readers);
 // Adds one buffer with the given bounds to a queue that has room for it.
 int kernel_pipe_append_buffer(KernelPipeData *data, const KernelPipeStorage *storage, uint16_t begin, uint16_t end,
                               const void *bytes);

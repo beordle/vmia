@@ -467,6 +467,19 @@ typedef struct KernelExecImage {
 
 还没有做：`pidfd_getfd`；`NSpid:` 中更深层命名空间的 pid；线程结束后的 `PIDFD_INFO_EXIT`（Linux 也给线程留退出码，这里不留）；超过 `KERNEL_PID_EXITS` 个、或快照之前回收的进程的退出状态。
 
+### 调度属性
+
+`core/task/sys_sched.c`。guest 能看到的线程调度属性：策略和实时优先级（`sched_setscheduler`、`sched_setparam`、`sched_setattr` 及其读取）、nice（`setpriority`，按线程）、CPU 亲和性（`sched_setaffinity`、`getcpu`）和 I/O 优先级（`ioprio_set`）。它们都不到达宿主：worker 的线程由宿主调度，guest 分辨不出差别，所以这里只是 Linux 的记账，按规则检查、按值保存、读回来一致。
+
+- **在哪里。** 每个线程一份 `KernelPidSched`（`core/instance/process_table.h`）：亲和性掩码（0 表示全部 CPU）、策略、实时优先级、`SCHED_RESET_ON_FORK`、nice、ioprio，放在它的进程表记录里（实例共享内存）。实例里任何进程都按 tid 在进程表的锁下读写它，所以 `sched_setaffinity(其他进程的 tid)` 和 `/proc` 看到的是同一份；不需要别的锁，也不进进程自己的锁（这些调用的锁类是 MMR：只读写调用者的内存）。原来进程级的 `nice` 字段并入其中，`getpriority`/`setpriority` 的 `PRIO_PROCESS` 和 Linux 一样按线程。
+- **继承。** 新进程（`add_process`）和新线程（`kernel_ptable_add_thread`，`kernel_clone_task` 里 `kernel_ptable_inherit_sched` 取创建它的那个线程）都拷贝创建者的，经 `sched_forked`：带 `SCHED_RESET_ON_FORK` 时实时策略和 `SCHED_IDLE` 回到 `SCHED_OTHER`、优先级 0，负的 nice 回到 0，标志清掉，与 Linux 的 `sched_fork` 一致。
+- **权限**（`sched_permitted`，Linux 的 `__sched_setscheduler` 和 `set_one_prio`）。有 `CAP_SYS_NICE` 都可以。没有时：目标的 uid 或 euid 必须等于调用者的 euid；不能设实时策略，不能离开 `SCHED_IDLE`，不能清 `RESET_ON_FORK`，不能降低 nice。ioprio 的规则另算（`ioprio_check_cap`）：`IOPRIO_CLASS_RT` 要 `CAP_SYS_NICE` 或 `CAP_SYS_ADMIN`，BE 的级别小于 8，`NONE` 的级别必须为 0；目标要和调用者同一个 uid。
+- **sched_setattr/getattr。** 结构体按 `copy_struct_from_user` 读（`guest_copy_struct_in`；size 0 即第一版 48 字节，不认识的部分非零时写回自己的大小并 `E2BIG`），未知标志 `EINVAL`，`UTIL_CLAMP` 是 `EOPNOTSUPP`，`SCHED_DEADLINE` 参数不合法 `EINVAL`、合法时有权限 `EBUSY`（没有可接纳的带宽）无权限 `EPERM`。`getattr` 按调用者给的大小截断并写回。
+- **亲和性。** 可见的 CPU 是 `kernel_online_cpus()`（最多 64 个）；设成全集就存 0，读回全集。设的掩码与在线 CPU 无交集是 `EINVAL`；`getcpu` 报掩码里最低的那个 CPU。
+- **快照。** 进程表快照第 10 版在每条记录后追加这些字段（`core/snapshot/snapshot_process_table.c`）；全部是默认值时仍写第 9 版，旧的 worker 可以读。
+
+没有做的：真的按亲和性或优先级调度（M:N 调度器 `core/sched/` 也不看它们）；`SCHED_DEADLINE` 的带宽接纳；超过 64 个 CPU 的掩码；cgroup 的 cpuset 限制。musl 的 `sched_getparam`/`sched_getscheduler` 在库里直接返回 `ENOSYS`，gVisor 的这几个用例在原生上就失败，不算。
+
 ## 本阶段完成后的状态
 
 - `GuestOperation`、`GuestHost`、`core/linux.c` 的两个 `switch` 都不存在了。描述表是 syscall 的唯一登记处。

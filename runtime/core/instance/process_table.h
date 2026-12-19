@@ -126,6 +126,9 @@ typedef struct {
 
 enum { KERNEL_DARWIN_REMOTE_MAPS = 8 };
 
+// personality(2)'s flag that an execve takes away (KernelPidRecord.personality).
+enum { KERNEL_PER_READ_IMPLIES_EXEC = 0x0400000 };
+
 enum {
     KERNEL_PID_EXECED = 1,       // called execve: its parent may no longer move it to a group
     KERNEL_PID_SUBREAPER = 2,    // PR_SET_CHILD_SUBREAPER: orphans below it come to it
@@ -150,6 +153,24 @@ typedef struct {
     uint32_t role;
     uint32_t suppression[9];
 } KernelDarwinTaskPolicy;
+
+// What the guest sees of a thread's scheduling (core/task/sys_sched.c): what it set, and what any
+// process of the instance reads back by tid. The host schedules the worker's threads as it always
+// does; no guest can tell which host CPU runs it, or at what priority. A new thread or process
+// takes its creator's (Linux's sched_fork), but for what SCHED_RESET_ON_FORK resets.
+enum { KERNEL_SCHED_OTHER = 0, KERNEL_SCHED_FIFO = 1, KERNEL_SCHED_RR = 2, KERNEL_SCHED_BATCH = 3,
+       KERNEL_SCHED_IDLE = 5 };
+typedef struct {
+    // CPU affinity (sched_setaffinity), CPU n as bit n, already cut to the CPUs the guest is shown;
+    // 0 for all of them, the default, which stays all of them on a machine with another count (a
+    // restored snapshot).
+    uint64_t cpus;
+    uint16_t ioprio;       // ioprio_set: class << 13 | level; 0 for IOPRIO_CLASS_NONE, the default
+    uint8_t policy;        // KERNEL_SCHED_*
+    uint8_t priority;      // sched_priority: 1..99 under SCHED_FIFO and SCHED_RR, else 0
+    uint8_t reset_on_fork; // SCHED_RESET_ON_FORK
+    int8_t nice;           // -20..19, default 0 (setpriority, sched_setattr)
+} KernelPidSched;
 
 // One process or thread. A process record stands for the thread group and for its first
 // thread (whose tid is the pid); the other threads have records of their own.
@@ -194,7 +215,8 @@ typedef struct {
     // dump in its wait status (kernel_ptable_exit; refactor/90-known-defects.md, "Core dumps").
     uint64_t core_limit[2];
     uint32_t dumpable;
-    int8_t nice; // scheduling priority (-20..19, default 0; inherited across fork)
+    KernelPidSched sched; // the thread's scheduling as the guest set it (core/task/sys_sched.c)
+    uint32_t personality; // the thread's personality(2): what fork and clone copy, and execve keeps
     uint32_t rlimits_set; // bitmask of resources 0..15 stored in rlimits[]
     uint64_t rlimits[16][2]; // per-process resource limits (soft, hard); RLIMIT_CORE uses core_limit
     int16_t oom_score_adj, oom_score_adj_min; // signal_struct values shared by a thread group
@@ -615,7 +637,8 @@ enum {
 // The creator supplies the inherited process state, even if the child has a different parent.
 int32_t kernel_ptable_add_child(KernelProcessTable *table, int32_t pid, int32_t creator_tid, int exit_signal,
                                 int64_t host, unsigned options);
-// A new thread of process `tgid`: its tid, or -EAGAIN, -ESRCH.
+// A new thread of process `tgid`, with its process's first thread's scheduling: its tid, or
+// -EAGAIN, -ESRCH.
 int32_t kernel_ptable_add_thread(KernelProcessTable *table, int32_t tgid, int64_t host_thread);
 enum { KERNEL_SIGCHLD_IGNORE = 1, KERNEL_SIGCHLD_AUTOREAP = 2, KERNEL_SIGCHLD_NOSTOP = 4 };
 void kernel_ptable_sigchld(KernelProcessTable *table, int32_t pid, unsigned policy);
@@ -626,6 +649,10 @@ int kernel_ptable_child_receiver(KernelProcessTable *table, int32_t pid, int64_t
 // (`thread`, may be NULL), emptying the mailbox: 1, or 0 when it is empty.
 int kernel_ptable_take_child_signal(KernelProcessTable *table, int32_t pid, LinuxSignalfdSiginfo *info,
                                     int32_t *thread);
+
+// Whether `visible` names a task in the pid namespace of `caller_tid` (its threads and processes,
+// zombies too): Linux's find_get_pid, which a pid given in SCM_CREDENTIALS must pass.
+int kernel_ptable_task_exists(KernelProcessTable *table, int32_t caller_tid, int32_t visible);
 
 // Create a namespace for a new child before its first instruction. IDs supplied to the
 // process table are canonical. These lookups translate at guest ABI boundaries.
@@ -846,10 +873,40 @@ int kernel_ptable_core_limit(KernelProcessTable *table, int32_t pid, const uint6
 int kernel_ptable_rlimit(KernelProcessTable *table, int32_t caller_pid, const KernelCredentials *caller_cred,
                          int32_t target_pid, uint32_t resource, const uint64_t limit[2], uint64_t old[2],
                          uint64_t default_stack, uint64_t default_nofile, uint64_t max_nofile);
-// Process scheduling priority (getpriority / setpriority): returns 20 - nice (1..40) on getpriority.
-int kernel_ptable_getpriority(KernelProcessTable *table, int32_t caller_pid, int which, int32_t who);
-int kernel_ptable_setpriority(KernelProcessTable *table, int32_t caller_pid, const KernelCredentials *caller_cred,
+// Scheduling priority (getpriority / setpriority), PRIO_PROCESS (0), PRIO_PGRP (1) or PRIO_USER (2)
+// with `who` 0 for the calling thread's own: getpriority returns 20 - nice (1..40).
+int kernel_ptable_getpriority(KernelProcessTable *table, int32_t caller_tid, int which, int32_t who);
+int kernel_ptable_setpriority(KernelProcessTable *table, int32_t caller_tid, const KernelCredentials *caller_cred,
                               int which, int32_t who, int nice);
+// ioprio_get (`set` negative: the best, the lowest value, of those `which` and `who` name, as for
+// getpriority) and ioprio_set (to `set`, which the caller checked: 0, as kernel_ptable_set_sched
+// lets `caller`). -EINVAL, -ESRCH, -EPERM.
+int kernel_ptable_ioprio(KernelProcessTable *table, int32_t caller_tid, const KernelCredentials *caller, int which,
+                         int32_t who, int set);
+// The scheduling (KernelPidSched) of thread `tid` as `caller_tid` names it (0: the caller), live
+// or a zombie not yet reaped: 0, or -ESRCH.
+int kernel_ptable_get_sched(KernelProcessTable *table, int32_t caller_tid, int32_t tid, KernelPidSched *out);
+// Which fields of KernelPidSched kernel_ptable_set_sched changes.
+enum {
+    KERNEL_SCHED_SET_CPUS = 1,
+    KERNEL_SCHED_SET_POLICY = 2, // policy, priority and reset_on_fork
+    KERNEL_SCHED_SET_NICE = 4,
+    KERNEL_SCHED_SET_IOPRIO = 8,
+};
+// Sets the `fields` of thread `tid`'s scheduling to those of `want`, all or none, as `caller` may
+// (NULL: the kernel itself, which may do anything). Linux's checks, without CAP_SYS_NICE: the
+// caller's effective uid is the target's real or effective one (check_same_owner; ioprio_set's
+// set_task_ioprio: its real or effective uid is the target's real one); no real-time policy and no
+// lower nice value (RLIMIT_RTPRIO and RLIMIT_NICE are 0), and no way out of SCHED_IDLE. Values
+// are the caller's to check. 0, or -ESRCH, -EPERM.
+int kernel_ptable_set_sched(KernelProcessTable *table, int32_t caller_tid, const KernelCredentials *caller,
+                            int32_t tid, const KernelPidSched *want, unsigned fields);
+// A new thread `child` takes the scheduling and personality of thread `creator` that made it, not
+// its process's (kernel_ptable_add_thread's default): kernel_clone_task. Ids are the instance's own.
+int kernel_ptable_inherit_thread(KernelProcessTable *table, int32_t child, int32_t creator);
+// personality(2) of thread `tid`: the old persona, then `persona` set unless it is 0xffffffff (a
+// query). Linux keeps any value and acts on none of its flags here. -ESRCH for no such thread.
+int64_t kernel_ptable_personality(KernelProcessTable *table, int32_t tid, uint32_t persona);
 // Whether process `pid` is dumpable (PR_GET_DUMPABLE), after it is set to `set` unless that is
 // negative (PR_SET_DUMPABLE). -ESRCH.
 int kernel_ptable_oom_adj(KernelProcessTable *table, int32_t tid, uint64_t identity, int *value,

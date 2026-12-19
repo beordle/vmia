@@ -248,6 +248,17 @@ typedef struct KernelFileOps {
     // A pipe's queue capacity. Zero queries it; a nonzero value requests that rounded size.
     // Returns the resulting capacity or a negative Linux errno.
     int64_t (*pipe_capacity)(void *obj, uint32_t size);
+    // A pipe's queue as splice and tee use it (core/fd/sys_file.c), each a try that does not wait:
+    // pipe_peek copies up to `size` bytes from `skip` bytes into it and leaves them there (-EAGAIN
+    // while it has writers and no more, 0 at its end); pipe_drop takes `size` bytes from its front,
+    // as a read that keeps none; pipe_room is how many bytes a write may put in it now (-EAGAIN
+    // while it is full, -EPIPE, with SIGPIPE, without readers). A file that has them is a pipe.
+    // Whether mmap(2) of the file makes anonymous memory, private or shared as asked, rather than a
+    // view of the file: /dev/zero's (Linux's mmap_zero). NULL: it does not.
+    int (*maps_anonymous)(void *obj);
+    int64_t (*pipe_peek)(void *obj, void *out, size_t size, size_t skip);
+    int64_t (*pipe_drop)(void *obj, size_t size);
+    int64_t (*pipe_room)(void *obj);
     int (*shutdown)(void *obj, int how);
     int (*sendto)(void *obj, const void *buf, size_t len, uint32_t flags,
                   const void *addr, uint32_t addrlen);

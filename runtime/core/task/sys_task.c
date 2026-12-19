@@ -105,19 +105,9 @@ int kernel_clone3_decode(const GuestMemory *memory, uint64_t task_size, uint64_t
                          KernelCloneArgs *out) {
     if (size > memory->page_size) return -LINUX_E2BIG;
     if (size < offsetof(LinuxClone3Args, set_tid)) return -LINUX_EINVAL;
-    if (size > UINT64_MAX - address) return -LINUX_EFAULT;
-    LinuxClone3Args args = {0};
-    // Longer versions are accepted when every byte beyond this implementation is zero.
-    for (size_t offset = sizeof(args); offset < size;) {
-        unsigned char tail[64];
-        static const unsigned char zero[sizeof(tail)];
-        size_t count = size - offset < sizeof(tail) ? (size_t)(size - offset) : sizeof(tail);
-        if (guest_copy_in(memory, address + offset, tail, count)) return -LINUX_EFAULT;
-        if (memcmp(tail, zero, count)) return -LINUX_E2BIG;
-        offset += count;
-    }
-    size_t known = size < sizeof(args) ? (size_t)size : sizeof(args);
-    if (guest_copy_in(memory, address, &args, known)) return -LINUX_EFAULT;
+    LinuxClone3Args args;
+    int error = guest_copy_struct_in(memory, address, size, &args, sizeof(args));
+    if (error) return error;
     if (args.flags & (KERNEL_CSIGNAL | KERNEL_CLONE_DETACHED)) return -LINUX_EINVAL;
     const uint64_t conflicting = KERNEL_CLONE_SIGHAND | KERNEL_CLONE_CLEAR_SIGHAND;
     if ((args.flags & conflicting) == conflicting) return -LINUX_EINVAL;

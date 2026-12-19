@@ -100,6 +100,7 @@ fi
 "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$here/window_fault.c" -o "$out/window_fault_pie"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/tmpfile.c" -o "$out/tmpfile"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/rw_whole.c" -o "$out/rw_whole"
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/mount_race.c" -o "$out/mount_race"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/sparse.c" -o "$out/sparse"
 "${CC:-cc}" -O1 "$here/copy.c" -o "$out/copy"
 "${CC:-cc}" -O1 "$here/timers.c" -o "$out/timers"
@@ -1202,6 +1203,11 @@ if selected shadow-rw-whole && ! cmp -s "$out/shadow-rw-whole-native.out" "$out/
     diff "$out/shadow-rw-whole-native.out" "$out/shadow-rw-whole.out" | head -n 10 | sed 's/^/    /'
     failed="$failed shadow-rw-whole-output"
 fi
+# Opens by a directory descriptor while another thread mounts and unmounts a tmpfs
+# (tests/linux/mount_race.c): an open that sleeps without the locks finds its mount again
+# (core/fd/files.h, KernelPath). The guest is root under the worker; natively it would need root.
+expect shadow-mount-race 0 timeout 120 $run --root / "$out/mount_race"
+expect_line shadow-mount-race stdout PASSED
 # Files of terabytes that hold a few bytes, in tmpfs (tests/linux/sparse.c): they cost what they
 # hold, and what a shrink took reads as zero again, against the host kernel's answer.
 expect shadow-sparse-native 0 "$out/sparse"

@@ -89,6 +89,17 @@ pagefile-backed and its commit is charged once.
 Per socket, as Linux: `SO_SNDBUF`/`SO_RCVBUF` default to 212992 and are set to twice the value
 given (at least 4608 and 2304, at most twice 212992). A message is charged 256 bytes plus its
 chunks (1 KiB each) to its sender's bytes in flight until it is read or dropped.
+`SO_SNDBUFFORCE`/`SO_RCVBUFFORCE` set the same sizes past that ceiling (twice the value, at most
+`INT32_MAX`) and need `CAP_NET_ADMIN` in the initial user namespace (`kernel_cred_capable`), else
+`EPERM`.
+
+The boolean `SOL_SOCKET` options an AF_UNIX socket only keeps and reports back (`SO_DEBUG`,
+`SO_REUSEADDR`, `SO_DONTROUTE`, `SO_BROADCAST`, `SO_KEEPALIVE`, `SO_OOBINLINE`, `SO_NO_CHECK`:
+`KERNEL_UNIX_SOCK_FLAGS`, option n as bit n) are bits of
+`KernelTransportEndpoint.sock_flags`, in the endpoint's shared record, so every process holding
+the socket reads what one set. `kernel_unix_sock_flag` reads and sets one under the endpoint's
+lock, as every other field of the record. Setting `SO_DEBUG` to nonzero without `CAP_NET_ADMIN`
+is `EACCES`, as Linux. `SO_REUSEPORT` and `SO_PRIORITY` are accepted and not kept.
 
 `TIOCOUTQ` reports this send-buffer charge. `FIONREAD` reports all queued payload bytes on stream
 and seqpacket sockets, and the next packet's length on datagram sockets. A listening socket
@@ -388,8 +399,11 @@ removes the defect that the daemon's descriptor was the backing file.
 
 A single-process snapshot saves each `AF_UNIX` socket the process holds (`unix_snapshot`,
 core/net/unix_socket.c, since 274880a9): its endpoint (type, state, shutdown, peer, credentials,
-buffer sizes, timeouts, its name) and the messages queued to it, and the restore makes them anew in
-the instance's area. It refuses, with a message naming the descriptor, what it cannot carry: a
+buffer sizes, timeouts, its name, and from record version 1 the `SOL_SOCKET` flags kept in
+`KernelTransportEndpoint.sock_flags`) and the messages queued to it, and the restore makes them anew in
+the instance's area. The version is in the kind word (`KERNEL_SNAPSHOT_KIND`) and in
+`kernel_unix_snapshot_kind`, which the restore checks first; a version 0 record restores with no
+flags set. It refuses, with a message naming the descriptor, what it cannot carry: a
 message that holds descriptors in flight, a listening socket with connections not yet accepted, and
 an endpoint in any other state than unconnected, listening or connected. check L `snapshot-unix`:
 a `socketpair` with bytes queued in it, restored under the Linux worker, reads them (run on Linux

@@ -27,6 +27,12 @@ typedef enum {
     KFILE_SETXATTR, KFILE_GETXATTR, KFILE_LISTXATTR, KFILE_REMOVEXATTR,
     // sendfile(2), copy_file_range(2) and fadvise64(2), with Linux's arguments.
     KFILE_SENDFILE, KFILE_COPY_FILE_RANGE, KFILE_FADVISE,
+    // openat2(2), with Linux's arguments: struct open_how in the guest's encoding of O_* flags.
+    KFILE_OPENAT2,
+    // splice(2) and tee(2), with Linux's arguments.
+    KFILE_SPLICE, KFILE_TEE,
+    // readahead(2), with Linux's arguments.
+    KFILE_READAHEAD,
 } KernelFileCall;
 
 enum { KFILE_XATTR_PATH, KFILE_XATTR_LINK, KFILE_XATTR_FD };
@@ -53,6 +59,11 @@ int64_t kernel_files_unlinkat(KernelFiles *files, const GuestMemory *memory, con
 
 // Checks the guest's policy before making a new executable mapping of an open file.
 int kernel_files_check_exec_map(const KernelFiles *files, int fd);
+// What mmap(2) asks of the open file `fd` before it maps it, as Linux's do_mmap: EBADF; EACCES for
+// a file not open for reading, or for writing where a shared mapping may write; EINVAL for an
+// unknown mapping type. 1 where the mapping is anonymous memory instead (KernelFileOps.
+// maps_anonymous: /dev/zero), else 0: the host maps the file, or answers ENODEV.
+int kernel_files_map_check(const KernelFiles *files, int fd, uint64_t prot, uint64_t flags);
 // Checks execution of the retained program or a script's retained interpreter.
 int kernel_files_check_exec(const KernelFiles *files, const GuestFileDescription *file, int interpreter,
                             uint16_t *release_policy);

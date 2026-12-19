@@ -70,6 +70,11 @@ The first public development line. Everything below is new to users of this repo
   paired with block-local SSA `IR_V128` vector register allocation (`v16..v31` / `xmm4..xmm15`) and
   intra-block vector state forwarding, and native host lowering for packed integer/media SIMD,
   256-bit AVX/AVX2, FMA3, and hardware `CRC32C` / AES-NI / `PCLMULQDQ` instructions.
+- Linux system calls a guest could not make before: `openat2` (with `RESOLVE_*` scoping),
+  `splice` and `tee` (between pipes, files and sockets, without copying through the guest),
+  `sched_setattr`/`sched_getattr`, `ioprio_set`/`ioprio_get`, `personality` and `readahead`; a
+  thread's scheduling policy, priority, nice value and CPU affinity are kept per thread (one
+  thread can set another's), inherited by its children and saved in snapshots.
 
 ### Changed
 
@@ -122,6 +127,15 @@ The first public development line. Everything below is new to users of this repo
   SIGWINCH the restored terminal sends), could reach the thread before it had its registers, and
   the x86-64 engine then read the state it had not yet set up. A new program's threads had the same
   window, rarely hit.
+- `mmap` of `/dev/zero` gives anonymous memory, and a mapping the descriptor's access mode does
+  not allow (a shared writable mapping of a read-only file, any mapping of a write-only one) fails
+  with `EACCES`; a system call's copy past the end of a private file mapping fails with `EFAULT`,
+  as with a shared one.
+- AF_UNIX sockets keep `SO_DEBUG`, `SO_REUSEADDR`, `SO_DONTROUTE`, `SO_BROADCAST`, `SO_KEEPALIVE`,
+  `SO_OOBINLINE` and `SO_NO_CHECK` as set (and in snapshots), and `SO_SNDBUFFORCE`/`SO_RCVBUFFORCE`
+  need `CAP_NET_ADMIN`; `SCM_CREDENTIALS` naming a process that does not exist fails with `ESRCH`.
+- A guest no longer crashes vmia when one thread opens a path while another unmounts the file
+  system it is on.
 
 ### Known limitations
 

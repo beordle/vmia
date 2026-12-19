@@ -5,6 +5,7 @@
 #include "core/fd/fd_events.h"
 #include "core/fd/fd_table.h"
 #include "core/instance/object.h"
+#include "core/instance/process_table.h"
 #include "../guest.h"
 #include "core/task/sys_cred.h"
 #include "core/task/task.h"
@@ -331,6 +332,10 @@ int kernel_unix_credentials_allowed(const KernelUnixCredentials *given) {
     if (given->gid != cred->gid && given->gid != cred->egid && given->gid != cred->sgid &&
         !kernel_cred_capable(cred, KERNEL_CAP_SETGID))
         return -LINUX_EPERM;
+    // The pid must name a task, as Linux's __scm_send asks (find_get_pid): one reaped is gone.
+    KernelProcessTable *table = task && task->process ? kernel_cred_table(task->process) : NULL;
+    if (given->pid != pid && table && !kernel_ptable_task_exists(table, task->tid, given->pid))
+        return -LINUX_ESRCH;
     return 0;
 }
 
@@ -628,14 +633,16 @@ int kernel_unix_set_option(KernelUnix *view, uint32_t ref, unsigned option, int6
     int error = self ? 0 : -LINUX_EBADF;
     if (self) {
         int buffer = option == KERNEL_UNIX_OPTION_SNDBUF || option == KERNEL_UNIX_OPTION_RCVBUF;
+        int forced = option == KERNEL_UNIX_OPTION_SNDBUF_FORCE || option == KERNEL_UNIX_OPTION_RCVBUF_FORCE;
         if (value < 0) value = 0;
         if (buffer && value > UNIX_BUFFER_MAX) value = UNIX_BUFFER_MAX; // net.core.wmem_max and rmem_max
+        if (forced && value > INT32_MAX / 2) value = INT32_MAX / 2;
         switch (option) {
-        case KERNEL_UNIX_OPTION_SNDBUF:
+        case KERNEL_UNIX_OPTION_SNDBUF: case KERNEL_UNIX_OPTION_SNDBUF_FORCE:
             self->sndbuf = (uint32_t)value * 2 < UNIX_SNDBUF_MIN ? UNIX_SNDBUF_MIN : (uint32_t)value * 2;
             wake_out(&op, self);
             break;
-        case KERNEL_UNIX_OPTION_RCVBUF:
+        case KERNEL_UNIX_OPTION_RCVBUF: case KERNEL_UNIX_OPTION_RCVBUF_FORCE:
             self->rcvbuf = (uint32_t)value * 2 < UNIX_RCVBUF_MIN ? UNIX_RCVBUF_MIN : (uint32_t)value * 2;
             break;
         case KERNEL_UNIX_OPTION_PASSCRED: self->passcred = value != 0; break;
@@ -646,6 +653,21 @@ int kernel_unix_set_option(KernelUnix *view, uint32_t ref, unsigned option, int6
     }
     end(&op);
     return error;
+}
+
+int kernel_unix_sock_flag(KernelUnix *view, uint32_t ref, unsigned option, int value) {
+    assert(option < 16 && (KERNEL_UNIX_SOCK_FLAGS & (1u << option)));
+    Op op;
+    begin(&op, view);
+    KernelUnixEndpoint *self = live(&op, ref);
+    int result = -LINUX_EBADF;
+    if (self) {
+        uint16_t bit = (uint16_t)(1u << option);
+        result = (self->sock_flags & bit) != 0;
+        if (value >= 0) self->sock_flags = value ? self->sock_flags | bit : self->sock_flags & (uint16_t)~bit;
+    }
+    end(&op);
+    return result;
 }
 
 int kernel_unix_timeout(KernelUnix *view, uint32_t ref, int writing, const KernelTimeval *replacement,

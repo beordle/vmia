@@ -33,9 +33,12 @@ typedef struct {
     GuestFileDescription *file;
     uint64_t offset, dev, ino;
     // Where `file` ends now (its size), UINT64_MAX when it cannot say: what the file layer that made
-    // the mapping (mm_file_mapping) gives, so that guest memory's checks stop a shared mapping at the
-    // end of its file without knowing files (guest_memory.c, within_file). NULL with no file.
+    // the mapping (mm_file_mapping) gives, so that guest memory's checks stop a mapping at the end of
+    // its file without knowing files (guest_memory.c, within_file). NULL with no file.
     uint64_t (*end)(const GuestFileDescription *file);
+    // Its size when it was mapped: below it, a private mapping's pages were the file's, and a copy
+    // from them asks `end` nothing.
+    uint64_t mapped_size;
 } GuestMapping;
 
 typedef struct {
@@ -324,6 +327,11 @@ int guest_memory_region_near(const GuestMemory *memory, uint64_t address, size_t
 // `size` bytes from or to guest memory, all of them readable or writable. 0 or -EFAULT.
 int guest_copy_in(const GuestMemory *memory, uint64_t address, void *out, size_t size);
 int guest_copy_out(const GuestMemory *memory, uint64_t address, const void *data, size_t size);
+// An extensible structure (clone3's, openat2's, sched_setattr's) of `size` bytes the guest gave,
+// into `out` of `known` bytes, as Linux's copy_struct_from_user: a shorter one is zero past its
+// end; of a longer one, what the kernel does not know must be zero (else -E2BIG). The bounds of
+// `size` are the system call's. 0, -EFAULT or -E2BIG.
+int guest_copy_struct_in(const GuestMemory *memory, uint64_t address, uint64_t size, void *out, size_t known);
 // Copy the writable prefix under the process lock, informing the execution backend of each write.
 size_t guest_copy_out_prefix(const GuestMemory *memory, GuestAddress start, const void *data, size_t size);
 // Whether the host may store into writable guest memory as it is, without the execution backend's

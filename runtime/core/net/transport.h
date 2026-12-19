@@ -145,7 +145,8 @@ typedef struct {
     uint8_t queued;    // an embryo on its listener's accept queue
     uint8_t gc;        // AF_UNIX's collector's marks
     uint8_t domain;    // KERNEL_TRANSPORT_UNIX or _INET
-    uint8_t reserved_domain[3];
+    uint8_t reserved_domain;
+    uint16_t sock_flags; // AF_UNIX: the SOL_SOCKET flags set (bit n: option n, KERNEL_UNIX_SOCK_FLAGS)
     int32_t error;     // a pending error (positive errno): SO_ERROR, the next read's ECONNRESET
     uint32_t peer;     // a reference, 0 for none
     uint32_t listener; // EMBRYO, CONNECTING: the listener it waits on

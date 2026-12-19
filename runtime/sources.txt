@@ -81,6 +81,7 @@ core/syscall_fast.c
 core/trace.c
 core/instance/record.c
 core/sys_misc.c
+core/task/sys_sched.c
 core/task/clock.c
 core/task/timer.c
 core/snapshot/snapshot.c

@@ -289,6 +289,8 @@ static void device_close(void *object) {
     free(object);
 }
 
+static int device_maps_anonymous(void *object) { return devices[((Device *)object)->index].kind == DEVICE_ZERO; }
+
 static const KernelFileOps device_ops = {
     .concurrent = 1,
     .whole_transfers = 1,
@@ -300,6 +302,7 @@ static const KernelFileOps device_ops = {
     .get_flags = device_get_flags,
     .set_flags = device_set_flags,
     .stat = device_stat,
+    .maps_anonymous = device_maps_anonymous,
     .description_created = device_description_created,
     .fork_prepare = device_fork_prepare,
     .share = device_share,

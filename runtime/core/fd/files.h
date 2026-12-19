@@ -113,6 +113,9 @@ typedef struct KernelFsContext {
     uint32_t umask;
     // The generation of the instance's mount namespace this table last took in (kernel_files_sync).
     uint32_t space_seen;
+    // Changes whenever entries of `mounts` move (a mount put in, one taken out), under the table's
+    // lock for writing: what a KernelPath kept across a sleep compares (kernel_path_mount).
+    uint32_t layout;
     struct Instance *mount_instance;
     struct KernelMountSpace *mount_space;
     uint32_t next_mountinfo_id;
@@ -178,6 +181,18 @@ typedef struct KernelPath {
     // (kernel_path_relink). KERNEL_PATH_OPEN_READ uses the mount's tree
     // probes. A definitive EACCES from open_tree ends the request.
     int whole;
+    // The last component is a magic link (KERNEL_FS_STAT_OPENED), which opens what it names: a
+    // file that may be on another mount than `mount` (openat2's RESOLVE_NO_XDEV looks).
+    int magic;
+    // A call may sleep holding a path without the process's locks (kernel_block_begin: the open of
+    // a FIFO waits for its other end), and another thread may change the mount table meanwhile,
+    // which moves its entries: `mount` is then not this path's entry any more. So the path keeps
+    // the file system node is of, which kernel_path_release lets go of it through, and who its
+    // mount is (KernelMount.mountinfo_id), by which kernel_path_mount finds the entry again.
+    const KernelFsOps *node_ops;
+    void *node_fs;
+    const KernelFsContext *context;
+    uint32_t layout, mountinfo_id;
     char buffer[KERNEL_PATH_MAX];
 } KernelPath;
 
@@ -198,6 +213,17 @@ enum {
     KERNEL_PATH_NO_SYMLINKS = 16,
     KERNEL_PATH_OPEN_READ = 32, // allow open_tree (see KernelTreeOpen)
     KERNEL_PATH_ACCESS = 64, // keep the parent and final name for a filesystem access callback
+    // openat2's RESOLVE_* (0x100 is KERNEL_OPEN_SEARCH's): the walk stays below where it starts,
+    // its scope, and fails with EXDEV where it would leave it (BENEATH: "..", absolute paths and
+    // links, magic links), or takes the scope as its root (IN_ROOT: "/" and ".." there stay in
+    // it); it crosses no mount (NO_XDEV); it follows no magic link (NO_MAGICLINKS: ELOOP). Each
+    // turns the shortcuts of whole paths off: the walk goes component by component.
+    KERNEL_PATH_BENEATH = 0x200,
+    KERNEL_PATH_IN_ROOT = 0x400,
+    KERNEL_PATH_NO_XDEV = 0x800,
+    KERNEL_PATH_NO_MAGICLINKS = 0x1000,
+    KERNEL_PATH_SCOPED = KERNEL_PATH_BENEATH | KERNEL_PATH_IN_ROOT,
+    KERNEL_PATH_RESOLVE = KERNEL_PATH_SCOPED | KERNEL_PATH_NO_XDEV | KERNEL_PATH_NO_MAGICLINKS,
 };
 
 // The guest path to resolve next for a whole path (KernelPath.whole) whose last component is a
@@ -317,6 +343,10 @@ int kernel_path_resolve_stat(KernelFiles *files, int dirfd, const char *path, un
 int kernel_path_resolve_readlink(KernelFiles *files, int dirfd, const char *path, KernelPath *out,
                                  char target[KERNEL_PATH_MAX]);
 void kernel_path_release(KernelPath *path);
+// The entry of `path`'s mount as the table holds it now: path->mount, unless the call slept and
+// the table moved meanwhile (KernelPath.layout), when it is found again; NULL when it is gone. For
+// what a call does with the mount after an operation that may sleep (an open).
+const KernelMount *kernel_path_mount(const KernelPath *path);
 // After a call that changed the entry `path` names (made, removed or renamed it, or changed its
 // mode, owner or attributes), once its file system made the change: what the directory entry
 // cache (core/fs/dcache.h) knew of it is forgotten, in this process and, through the instance's

@@ -180,15 +180,15 @@ Everything here is compiled only: nothing of the shared `vmia` has run on a Mac 
 | --- | --- | --- |
 | 资源和计时 | `setrlimit`（`getitimer`、`setitimer`、`alarm` 和两个架构的 `timer_create` 一族已在 core，31-timers.md；`getrusage`、`sysinfo`、`getpriority`、`setpriority` 已路由，见"应用矩阵"） | `times`、`clock_settime`、`clock_adjtime`、`settimeofday`、`adjtimex` |
 | 调度和内存 | `modify_ldt`、`set_thread_area`、`get_thread_area`（`mlock` 一族和两个架构的 `mlock2` 已在 core：`core/mm/mm.h` 的 `mm_lock`） | `sched_rr_get_interval`、`sched_setattr`、`sched_getattr`、`mbind`、`set_mempolicy`、`get_mempolicy`、`migrate_pages`、`move_pages`、`remap_file_pages`、`pkey_*`、`mseal`、`map_shadow_stack` |
-| 线程和进程 | `set_robust_list`、`get_robust_list`、`capget`、`capset` | `execveat`、`pidfd_getfd`、`kcmp`、`unshare`、`setns`、`futex_waitv`、`futex_wait`、`futex_wake`、`futex_requeue`、`restart_syscall`、`seccomp`、`setfsuid`、`setfsgid`、`personality`；aarch64 另缺 `setregid` |
-| 文件 | — | `sendfile`、`vmsplice`、`copy_file_range`、`close_range`、`sync`、`syncfs`、`sync_file_range`、`readahead`、`fadvise64`、`name_to_handle_at`、`open_by_handle_at`、`fanotify_*`、`*xattrat`、`cachestat` |
+| 线程和进程 | `set_robust_list`、`get_robust_list`、`capget`、`capset` | `execveat`、`pidfd_getfd`、`kcmp`、`unshare`、`setns`、`futex_waitv`、`futex_wait`、`futex_wake`、`futex_requeue`、`restart_syscall`、`seccomp`、`setfsuid`、`setfsgid`；aarch64 另缺 `setregid` |
+| 文件 | — | `sendfile`、`vmsplice`、`copy_file_range`、`close_range`、`sync`、`syncfs`、`sync_file_range`、`fadvise64`、`name_to_handle_at`、`open_by_handle_at`、`fanotify_*`、`*xattrat`、`cachestat` |
 | I/O 和事件 | — | `epoll_pwait2`、`io_setup` 一族、`io_uring_*` |
 | IPC | SysV 的 `shm*`、`sem*`、`msg*` | `mq_*` |
 | 挂载、模块和系统管理 | `ustat`、`sysfs`、`_sysctl`、`iopl`、`ioperm` 和已废弃的号码 | `mount`、`umount2`、`pivot_root`、`open_tree`、`move_mount`、`fs*`、`mount_setattr`、`statmount`、`listmount`、`swapon`、`swapoff`、`reboot`、`sethostname`、`setdomainname`、`syslog`、`acct`、`quotactl`、`*_module`、`kexec_*`、`bpf`、`userfaultfd`、`landlock_*`、`lsm_*`、`keyctl` 一族 |
 
 `preadv2`、`pwritev2` 接受 `RWF_HIPRI`、`RWF_DSYNC`、`RWF_SYNC`（后两者写完后 `fsync`），其余标志（`RWF_NOWAIT`、`RWF_APPEND`、`RWF_NOAPPEND`）返回 `EOPNOTSUPP`。
 
-`splice`、`tee` 有表项，对任何一对有效的描述符都回答 `EINVAL`（Linux 对不能 splice 的描述符的回答），调用方于是改用 read/write 复制（见"应用矩阵"）。
+`splice`、`tee` 已在 core（03-files.md，"`splice` 和 `tee`"），不能 splice 的描述符照 Linux 回答 `EINVAL`；`vmsplice` 没有。`personality` 由进程表按线程保存（fork、clone 继承，execve 去掉 `READ_IMPLIES_EXEC`），不据此改变任何行为；`readahead` 照 Linux 检查后什么也不做。
 
 处理：只缺 x86-64 的调用多数已有 aarch64 的处理函数，补一行号表即可；两个架构都缺的按需要逐个立项。
 
@@ -538,7 +538,7 @@ The Linux x86-64, Windows x64 and macOS x86-64 workers run `KERNEL_LOCKS_FINE` (
 | ~~SysV IPC（`shm*`、`sem*`、`msg*`）和 itimer~~ | postgres（`initdb` 的 `shmget`） | `could not create shared memory segment: Function not implemented` | SysV IPC 已在 core（28-sysv-ipc.md），`ITIMER_REAL` 和 POSIX 定时器也在 core（31-timers.md），三个 worker 共用；`ITIMER_VIRTUAL`、`ITIMER_PROF` 未做（31-timers.md，2.5） |
 | `io_setup` 一族（Linux AIO） | nginx（只记日志） | `io_setup() failed (38)`，nginx 照常工作 | 不需要 |
 | tmpfs 挂载 | Go 的 `os/exec` 测试 `TestFindExecutableVsNoexec`（矩阵里跳过） | `mount("tmpfs")` 失败 | 随挂载的工作 |
-| 真正的 `splice`/`tee`/`vmsplice` | 无（调用方在 `EINVAL` 后自己复制） | — | 需要时再做 |
+| `vmsplice` | 无 | — | 需要时再做（`splice`、`tee` 已做） |
 | 阻塞读写在睡眠时持有的描述引用 | 尚未遇到 | 与 `epoll-sleep-fork` 同类：`host/posix/host_file.c` 阻塞的 read/write 睡眠时持有描述，宿主 fork 后子进程里不会归还 | 若出现，用同样的登记表 |
 | AF_UNIX socketpair 的边沿触发 `EPOLLOUT` | 无 | 偶有多余的 `EPOLLOUT` | 小问题 |
 

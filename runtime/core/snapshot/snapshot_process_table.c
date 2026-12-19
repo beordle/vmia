@@ -79,6 +79,16 @@ static void put_record(SnapshotWriter *out, uint32_t version, const KernelPidRec
             snapshot_put_u16(out, (uint16_t)(record->oom_score_adj + 1000));
             snapshot_put_u16(out, (uint16_t)(record->oom_score_adj_min + 1000));
         }
+        if (version >= 10) {
+            const KernelPidSched *sched = &record->sched;
+            snapshot_put_u64(out, sched->cpus);
+            snapshot_put_u16(out, sched->ioprio);
+            snapshot_put_u8(out, sched->policy);
+            snapshot_put_u8(out, sched->priority);
+            snapshot_put_u8(out, sched->reset_on_fork);
+            snapshot_put_u8(out, (uint8_t)(sched->nice + 20));
+            snapshot_put_u32(out, record->personality);
+        }
     } else {
         if (record->parent_tid || record->leader_exited || record->children_user_ns || record->children_system_ns) {
             snapshot_put_u32(out, (uint32_t)record->parent_tid);
@@ -131,6 +141,12 @@ static void put_user_namespaces(SnapshotWriter *out, const KernelUserNamespaces 
 }
 
 uint32_t kernel_snapshot_process_table_version(const KernelPidTable *table) {
+    for (size_t i = 0; i < KERNEL_PID_SLOTS; ++i) {
+        const KernelPidSched *sched = &table->records[i].sched;
+        if (sched->cpus || sched->ioprio || sched->policy || sched->priority || sched->reset_on_fork || sched->nice ||
+            table->records[i].personality)
+            return 10;
+    }
     for (size_t i = 0; i < KERNEL_PID_SLOTS; ++i)
         if (table->records[i].oom_score_adj || table->records[i].oom_score_adj_min) return 9;
     if (atomic_load_explicit(&table->darwin_container_count, memory_order_acquire)) return 8;
@@ -295,6 +311,18 @@ static void get_record(SnapshotReader *in, uint32_t version, KernelPidRecord *re
                 if (adj > 1000 || min > adj) in->error = -LINUX_EINVAL;
                 record->oom_score_adj = (int16_t)adj;
                 record->oom_score_adj_min = (int16_t)min;
+            }
+            if (version >= 10) {
+                KernelPidSched *sched = &record->sched;
+                sched->cpus = snapshot_get_u64(in);
+                sched->ioprio = snapshot_get_u16(in);
+                sched->policy = snapshot_get_u8(in);
+                sched->priority = snapshot_get_u8(in);
+                sched->reset_on_fork = snapshot_get_u8(in);
+                int nice = (int)snapshot_get_u8(in) - 20;
+                if (nice > 19 || sched->priority > 99 || sched->reset_on_fork > 1) in->error = -LINUX_EINVAL;
+                sched->nice = (int8_t)nice;
+                record->personality = snapshot_get_u32(in);
             }
         } else {
             if (snapshot_more(in)) {

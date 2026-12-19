@@ -798,6 +798,27 @@ macOS 的实现返回两个宿主管道 fd 包成的流对象（取自 `pipe_gue
 
 **完成标准。** `PIPE`、`MEMFD_CREATE` 及 socket 类之外的所有枚举项删除。
 
+### `splice` 和 `tee`
+
+`core/fd/sys_file.c` 的 `sys_splice`、`sys_tee`，每个宿主共用，和 `sendfile`、`copy_file_range` 用同一个拷贝引擎 `copy_between`（`copy_parking` 在写管道、终端要等空间时停下，`copy_positions` 持有没有偏移的一端的位置锁）。管道不再是"一读一写"之外的东西，而是多了三个文件操作（`KernelFileOps.pipe_peek`、`pipe_drop`、`pipe_room`，`core/fd/fd_table.h`），两种管道实现各一份：实例共享的管道（`core/event/shared_pipe.c`，在实例的 FIFO 锁下）和进程内的管道（`core/event/pipe.c`，在环的锁下）；它们都调 `KernelPipeData` 一层的 `kernel_pipe_peek`、`kernel_pipe_room`。有这三个操作的文件就是 splice 意义上的管道（Linux 的 `get_pipe_info`）。
+
+拷贝的两端（`CopyEnd`）多了两件事：
+
+- `take`：源是管道时，字节先看（peek）、写出去以后才从管道取走（`COPY_PEEK_DROP`），写短了，没写出去的仍在管道里，和 Linux 搬动管道缓冲区的结果相同；`tee` 只看不取（`COPY_PEEK`），后续的块从已拷的字节之后看。源不是管道又不能退回（套接字、终端）而目标是管道时，每块先问管道的空间（`copy_bound`），只读这么多，与 Linux 读进管道空闲缓冲区一样，读出来的字节总能放下。
+- `wait`：管道一端只在还没拷任何东西时等一次数据或空间（`COPY_WAITS_FIRST`），`SPLICE_F_NONBLOCK` 或管道自己的 `O_NONBLOCK` 时不等（`COPY_NO_WAIT`；两个管道之间任一端的 `O_NONBLOCK` 都算，同 Linux 的 `do_splice`）；另一端照它自己的读写那样等（`COPY_WAITS`）。
+
+等待复用 `core/event/pipe.c` 的阻塞传输：`kernel_file_transfer` 把读、写、看、问空间四种操作（`KernelFileTransfer`）放进同一个"试一次，`EAGAIN` 就挂在文件的等待队列上，能停下（park）就停下、否则放开进程锁睡"的循环里，`kernel_file_read`、`kernel_file_write` 只是它的两个特例。停下时调用保留两端的文件（等的可能是源管道的队列）。
+
+锁：`splice`、`tee` 和 `sendfile` 一样是 `FILE` 类、`BLOCK`（`core/syscall_table.c`），睡眠时经 `KernelBlockHooks` 放开进程锁；管道的看、取、问空间各自只在管道自己的锁里，不跨两个管道持锁，因此两个管道互相 splice 不会有锁顺序问题。
+
+检查和错误按 Linux：`len` 为 0 返回 0；未知标志 `EINVAL`；管道一端给了偏移 `ESPIPE`；读端只写、写端只读 `EBADF`；两端都不是管道、同一个管道两端、目录、没有 `pread`/`pwrite` 的文件给了偏移、`O_APPEND` 的目标、偏移加长度越过 `INT64_MAX`（`rw_verify_area`）都是 `EINVAL`。检查 U 的 gVisor `splice_test`。
+
+没有做的：
+
+- 从管道看到写出、再取走之间不持管道锁：同一个管道另有读者并发读时，两边可能读到同样的字节（Linux 在整个 splice 中持 `pipe_lock`）。问空间和写入之间另有写者时，从套接字读出而管道放不下的字节会丢。
+- `vmsplice` 没有做；`RLIMIT_FSIZE` 没有实施（`SpliceTest.FromPipeMaxFileSize` 期待 `EFBIG`，worker 下写了进去；`write`、`truncate`、`fallocate` 同样）。
+- 只在 Linux x86-64 worker 上跑过 gVisor 的用例；其他宿主编译通过，没有运行。
+
 ## 收尾：删除 `GuestOperation`（阶段 4 之后）
 
 3a 到 3d 完成后，文件类的枚举项全部删除；阶段 4 完成后，枚举里只剩 socket 类（`GUEST_SOCKET` 到 `GUEST_RECVMSG`）。它们在两个平台上已经统一交给 `core/net/socket.c` 的 `guest_socket_operation`（mac 2482，win 1119）。

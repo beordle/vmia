@@ -122,6 +122,9 @@ static int open_resolved_link(const KernelPath *path, uint64_t kflags, uint32_t 
     if (path->whole) return mount->ops->open_whole(mount->fs, path->node, path->rest, kflags, out, link);
     if (!mount->ops->open) return -LINUX_ENOENT;
     int error = mount->ops->open(mount->fs, path->node, path->rest, kflags, mode, owner, out);
+    // The open may have slept (a FIFO's), and the table moved meanwhile: a mount taken out since
+    // has no lower layer or bind to see to (Linux's open keeps the file of a lazy unmount).
+    if (!(mount = kernel_path_mount(path))) return error;
     const KernelMount *lower = mount->fallback;
     if (error == -LINUX_ENOENT && lower && lower->ops->open && !(kflags & KOPEN_CREAT)) {
         char inside[KERNEL_PATH_MAX];
@@ -549,6 +552,17 @@ static int64_t open_tmpfile(KernelFiles *files, const GuestMemory *memory, const
     return error ? error : kernel_files_install(files->table, &opened, kflags);
 }
 
+// Whether what a magic link opened is a file of the mount that holds the link: RESOLVE_NO_XDEV's
+// question, which Linux's nd_jump_link asks of the link's target. The mount's file system opened
+// it (KernelFsOps.owns: a pipe or a socket is no mount's), through this mount and not another bind
+// of it (GuestFdResource.bind_mount_id).
+static int opened_on(const KernelPath *path, const KernelOpened *opened) {
+    const KernelMount *mount = kernel_path_mount(path);
+    const GuestFdResource *file = kernel_opened_resource(opened);
+    return mount && mount->ops->owns && mount->ops->owns(mount->fs, file) &&
+           file->bind_mount_id == (mount->bind_origin ? mount->mountinfo_id : 0);
+}
+
 int64_t kernel_files_openat_guarded(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6],
                                     unsigned path_flags, uint64_t guard, unsigned guard_flags) {
     int search = (path_flags & KERNEL_OPEN_SEARCH) != 0;
@@ -640,6 +654,10 @@ again:
         }
     }
     if (resolve_again(&path, error, &link, name, &whole, &links, walked)) goto again;
+    if (!error && (path_flags & KERNEL_PATH_NO_XDEV) && path.magic && !opened_on(&path, &opened)) {
+        kernel_opened_release(&opened);
+        error = -LINUX_EXDEV;
+    }
     if (create_denied && error == -LINUX_ENOENT) error = -LINUX_EPERM;
     if (!error && (kflags & KOPEN_CREAT)) kernel_path_changed(&path);
     kernel_path_release(&path);
@@ -668,6 +686,63 @@ int64_t kernel_files_openat(KernelFiles *files, const GuestMemory *memory, const
 
 static int64_t sys_openat(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
     return kernel_files_openat(files, memory, args, 0);
+}
+
+// openat2(dirfd, path, how, size): openat with struct open_how, whose flags it checks where openat
+// ignores what it does not know (Linux's build_open_flags), and RESOLVE_* rules for the walk.
+typedef struct {
+    uint64_t flags, mode, resolve;
+} LinuxOpenHow;
+
+enum {
+    LINUX_RESOLVE_NO_XDEV = 0x01,
+    LINUX_RESOLVE_NO_MAGICLINKS = 0x02,
+    LINUX_RESOLVE_NO_SYMLINKS = 0x04,
+    LINUX_RESOLVE_BENEATH = 0x08,
+    LINUX_RESOLVE_IN_ROOT = 0x10,
+    LINUX_RESOLVE_CACHED = 0x20,
+    LINUX_OPEN_HOW_SIZE_VER0 = 24,
+};
+
+static const uint64_t KOPEN_VALID = KOPEN_ACCMODE | KOPEN_CREAT | KOPEN_EXCL | KOPEN_NOCTTY | KOPEN_TRUNC |
+                                    KOPEN_APPEND | KOPEN_NONBLOCK | KOPEN_DSYNC | KOPEN_FASYNC | KOPEN_DIRECTORY |
+                                    KOPEN_NOFOLLOW | KOPEN_DIRECT | KOPEN_LARGEFILE | KOPEN_NOATIME |
+                                    KOPEN_CLOEXEC | KOPEN_SYNC | KOPEN_PATH | KOPEN_TMPFILE;
+
+static int64_t sys_openat2(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
+    uint64_t size = args[3];
+    if (size < LINUX_OPEN_HOW_SIZE_VER0) return -LINUX_EINVAL;
+    if (size > memory->page_size) return -LINUX_E2BIG;
+    LinuxOpenHow how;
+    int error = guest_copy_struct_in(memory, args[2], size, &how, sizeof(how));
+    if (error) return error;
+    // The flags come in the guest's encoding, which differs on x86-64 only by where four known
+    // bits are: what is unknown in one is unknown in the other.
+    uint64_t flags = how.flags >> 32 ? how.flags : kernel_open_flags_from_arch(files->machine, how.flags);
+    if (flags & ~KOPEN_VALID) return -LINUX_EINVAL;
+    if (how.resolve & ~(uint64_t)(LINUX_RESOLVE_CACHED * 2 - 1)) return -LINUX_EINVAL;
+    if ((how.resolve & LINUX_RESOLVE_BENEATH) && (how.resolve & LINUX_RESOLVE_IN_ROOT)) return -LINUX_EINVAL;
+    if (flags & (KOPEN_CREAT | KOPEN_TMPFILE_BIT)) {
+        if (how.mode & ~(uint64_t)07777) return -LINUX_EINVAL;
+    } else if (how.mode) {
+        return -LINUX_EINVAL;
+    }
+    if ((flags & (KOPEN_CREAT | KOPEN_DIRECTORY)) == (KOPEN_CREAT | KOPEN_DIRECTORY)) return -LINUX_EINVAL;
+    if (flags & KOPEN_TMPFILE_BIT) {
+        if ((flags & KOPEN_TMPFILE) != KOPEN_TMPFILE || !(flags & KOPEN_ACCMODE)) return -LINUX_EINVAL;
+    } else if ((flags & KOPEN_PATH) &&
+               (flags & ~(uint64_t)(KOPEN_PATH | KOPEN_DIRECTORY | KOPEN_NOFOLLOW | KOPEN_CLOEXEC))) {
+        return -LINUX_EINVAL;
+    }
+    // A walk that never waits on a file system is not one this kernel can promise: Linux's answer
+    // when it cannot, which callers take as "ask again without".
+    if (how.resolve & LINUX_RESOLVE_CACHED) return -LINUX_EAGAIN;
+    unsigned path_flags = (how.resolve & LINUX_RESOLVE_NO_XDEV ? KERNEL_PATH_NO_XDEV : 0) |
+                          (how.resolve & LINUX_RESOLVE_NO_MAGICLINKS ? KERNEL_PATH_NO_MAGICLINKS : 0) |
+                          (how.resolve & LINUX_RESOLVE_NO_SYMLINKS ? KERNEL_PATH_NO_SYMLINKS : 0) |
+                          (how.resolve & LINUX_RESOLVE_BENEATH ? KERNEL_PATH_BENEATH : 0) |
+                          (how.resolve & LINUX_RESOLVE_IN_ROOT ? KERNEL_PATH_IN_ROOT : 0);
+    return kernel_files_openat(files, memory, (const uint64_t[6]){args[0], args[1], flags, how.mode}, path_flags);
 }
 
 
@@ -1596,6 +1671,29 @@ static int opened_file_flags(const GuestFdResource *resource) {
     return flags >= 0 && (flags & KOPEN_PATH) ? -LINUX_EBADF : flags;
 }
 
+int kernel_files_map_check(const KernelFiles *files, int fd, uint64_t prot, uint64_t flags) {
+    enum { MAP_SHARED = 1, MAP_PRIVATE = 2, MAP_SHARED_VALIDATE = 3, MAP_TYPE = 0xf, PROT_WRITE = 2 };
+    GuestFileDescription *file = files ? guest_fd_acquire(files->table, fd) : NULL;
+    if (!file) return -LINUX_EBADF;
+    const GuestFdResource *resource = guest_file_resource(file);
+    int open_flags = opened_file_flags(resource), result = 0;
+    unsigned access = open_flags < 0 ? 0 : (unsigned)open_flags & KOPEN_ACCMODE;
+    switch (flags & MAP_TYPE) {
+    case MAP_SHARED: case MAP_SHARED_VALIDATE:
+        if ((prot & PROT_WRITE) && access == KOPEN_RDONLY) result = -LINUX_EACCES;
+        // fall through
+    case MAP_PRIVATE:
+        if (!result && access == KOPEN_WRONLY) result = -LINUX_EACCES;
+        break;
+    default: result = -LINUX_EINVAL;
+    }
+    if (open_flags < 0) result = open_flags;
+    if (!result && resource->ops && resource->ops->maps_anonymous)
+        result = resource->ops->maps_anonymous(resource->metadata) != 0;
+    guest_file_release(file);
+    return result;
+}
+
 // The records getdents64 wrote (linux_dirent64), rewritten in place as the old getdents writes
 // them (linux_dirent): the name one byte earlier, and the type in the record's last byte. Each
 // record keeps its length: both layouts take 8 + 8 + 2 bytes, the name, its NUL and the type,
@@ -2479,36 +2577,80 @@ enum {
     COPY_MAX = 0x7ffff000, // Linux's MAX_RW_COUNT: the most one call moves
 };
 
-static int64_t stream_transfer(const void *context, GuestFdResource resource, void *buffer, size_t count,
-                               int writing);
-
 // One end of a copy: an open file, and where in it: at *offset (moved on by what is copied), or,
 // with no offset, at its position, which the copy holds (guest_file_position_lock) where Linux does.
+//
+// splice and tee say more of an end. `wait`: whether it waits for its file, as a read or write of it
+// does (COPY_WAITS), only before the copy has moved anything (COPY_WAITS_FIRST: the pipe end of a
+// splice, which waits for data or room once), or never (COPY_NO_WAIT). `take`, of a source that is
+// a pipe: its bytes stay in it until written (COPY_PEEK_DROP), so that a short write leaves the rest
+// where it was, as Linux's splice moves the pipe's buffers; or stay there (COPY_PEEK: tee).
+typedef enum { COPY_WAITS, COPY_WAITS_FIRST, COPY_NO_WAIT } CopyWait;
+typedef enum { COPY_READ, COPY_PEEK_DROP, COPY_PEEK } CopyTake;
+
 typedef struct {
     GuestFileDescription *file;
     const GuestFdResource *resource;
     int64_t *offset;
+    CopyWait wait;
+    CopyTake take;
 } CopyEnd;
 
-static int64_t copy_read(const KernelFiles *files, const CopyEnd *from, void *buffer, size_t length) {
-    if (!from->offset) return kernel_file_read(*from->resource, buffer, length, files->block);
-    int64_t done = from->resource->ops->pread(from->resource->metadata, buffer, length, *from->offset);
-    if (done > 0) *from->offset += done;
-    return done;
+static int copy_waits(const CopyEnd *end, size_t done) {
+    return end->wait == COPY_WAITS || (end->wait == COPY_WAITS_FIRST && !done);
 }
 
-static int64_t copy_write(const KernelFiles *files, const CopyEnd *to, const void *buffer, size_t length) {
-    if (!to->offset) return stream_transfer(files, *to->resource, (void *)buffer, length, 1);
-    int64_t done = to->resource->ops->pwrite(to->resource->metadata, buffer, length, *to->offset);
-    if (done > 0) *to->offset += done;
-    return done;
+// Reads from the source what comes after the `done` bytes the copy has moved.
+static int64_t copy_read(const KernelFiles *files, const CopyEnd *from, void *buffer, size_t length, size_t done) {
+    const GuestFdResource *resource = from->resource;
+    if (from->take == COPY_PEEK && done) // tee's later chunks: past what it copied, without a wait
+        return resource->ops->pipe_peek(resource->metadata, buffer, length, done);
+    if (from->take != COPY_READ)
+        return kernel_file_transfer(*resource, KERNEL_FILE_PEEK, buffer, length, copy_waits(from, done),
+                                    files->block);
+    if (!from->offset)
+        return kernel_file_transfer(*resource, KERNEL_FILE_READ, buffer, length, copy_waits(from, done),
+                                    files->block);
+    int64_t got = resource->ops->pread(resource->metadata, buffer, length, *from->offset);
+    if (got > 0) *from->offset += got;
+    return got;
+}
+
+static int64_t copy_write(const KernelFiles *files, const CopyEnd *to, const void *buffer, size_t length,
+                          size_t done) {
+    if (!to->offset) {
+        int64_t written = kernel_file_transfer(*to->resource, KERNEL_FILE_WRITE, (void *)buffer, length,
+                                               copy_waits(to, done), files->block);
+        // What a pseudo-terminal's master types may signal its foreground group.
+        if (written > 0) kernel_terminal_typed(kernel_current, to->resource, buffer, (size_t)written);
+        return written;
+    }
+    int64_t put_count = to->resource->ops->pwrite(to->resource->metadata, buffer, length, *to->offset);
+    if (put_count > 0) *to->offset += put_count;
+    return put_count;
 }
 
 // Read `back` bytes that were not written: the source's offset or position goes back by them, so
-// that it has moved by what the copy moved, as Linux's.
+// that it has moved by what the copy moved, as Linux's. A pipe's bytes were never taken.
 static void copy_unread(const CopyEnd *from, size_t back) {
+    if (from->take != COPY_READ) return;
     if (from->offset) *from->offset -= (int64_t)back;
     else if (from->resource->ops->lseek) from->resource->ops->lseek(from->resource->metadata, -(int64_t)back, 1);
+}
+
+// How much of a chunk the copy may read: into a pipe, from a source that cannot put back what the
+// pipe does not take (a socket, a terminal), no more than the pipe has room for, as Linux's splice
+// reads into the pipe's free buffers. A source with an offset or a position puts back; a pipe's
+// bytes stay where they were (COPY_PEEK_DROP). 0 or the room's error (EAGAIN: full, EPIPE).
+static int64_t copy_bound(const KernelFiles *files, const CopyEnd *from, const CopyEnd *to, size_t *want,
+                          size_t done) {
+    const KernelFileOps *ops = to->resource->ops;
+    if (!ops->pipe_room || from->take != COPY_READ || from->offset || from->resource->ops->lseek) return 0;
+    int64_t room = kernel_file_transfer(*to->resource, KERNEL_FILE_ROOM, NULL, 0, copy_waits(to, done),
+                                        files->block);
+    if (room < 0) return room;
+    if ((uint64_t)room < *want) *want = (size_t)room;
+    return 0;
 }
 
 // Copies up to `length` bytes, in the host where it can, else chunk by chunk: what was copied, or
@@ -2534,20 +2676,22 @@ static int64_t copy_between(const KernelFiles *files, const CopyEnd *from, const
     while (done < length) {
         if (done && kernel_current && kernel_signal_deliverable(kernel_current)) break;
         size_t want = length - done < chunk ? length - done : chunk;
-        int64_t got = copy_read(files, from, buffer, want);
+        if ((error = copy_bound(files, from, to, &want, done))) break;
+        int64_t got = copy_read(files, from, buffer, want, done);
         if (got <= 0) {
             error = got;
             break;
         }
         size_t put_count = 0;
         while (put_count < (size_t)got) {
-            int64_t wrote = copy_write(files, to, buffer + put_count, (size_t)got - put_count);
+            int64_t wrote = copy_write(files, to, buffer + put_count, (size_t)got - put_count, done + put_count);
             if (wrote <= 0) {
                 error = wrote;
                 break;
             }
             put_count += (size_t)wrote;
         }
+        if (from->take == COPY_PEEK_DROP && put_count) from->resource->ops->pipe_drop(from->resource->metadata, put_count);
         done += put_count;
         if (put_count < (size_t)got) {
             copy_unread(from, (size_t)got - put_count);
@@ -2590,7 +2734,9 @@ static int64_t copy_parking(const KernelFiles *files, const GuestMemory *memory,
     int64_t result = copy_between(files, from, to, length - (size_t)already, already);
     if (task) kernel_park_close(task, was_open);
     if (result == KERNEL_PARK) {
+        // The wait may be the source's (a splice from a pipe waits for data): both files stay.
         int error = kernel_park_keep(task, guest_file_retain(to->file), release_file, NULL);
+        if (!error) error = kernel_park_keep(task, guest_file_retain(from->file), release_file, NULL);
         if (!error && offset_at && put(memory, offset_at, from->offset, sizeof(*from->offset))) error = -LINUX_EFAULT;
         // Not parked after all: what was copied is the answer, as a wait a signal ends.
         return error ? (already ? already : error) : KERNEL_PARK;
@@ -2660,7 +2806,8 @@ static int64_t sys_sendfile(KernelFiles *files, const GuestMemory *memory, const
     else result = copy_offset(memory, args[2], &offset, -LINUX_EINVAL);
     size_t count = args[3] > COPY_MAX ? COPY_MAX : (size_t)args[3];
     if (!result && count) {
-        CopyEnd from = {in_file, in, args[2] ? &offset : NULL}, to = {out_file, out, NULL};
+        CopyEnd from = {in_file, in, args[2] ? &offset : NULL, COPY_WAITS, COPY_READ},
+                to = {out_file, out, NULL, COPY_WAITS, COPY_READ};
         copy_positions(&from, &to, 1);
         result = copy_parking(files, memory, &from, &to, count, args[2]);
         copy_positions(&from, &to, 0);
@@ -2712,7 +2859,8 @@ static int64_t sys_copy_file_range(KernelFiles *files, const GuestMemory *memory
     if (!result) result = copy_offset(memory, args[3], &out_offset, -LINUX_EOVERFLOW);
     size_t length = args[4] > COPY_MAX ? COPY_MAX : (size_t)args[4];
     if (!result && length) {
-        CopyEnd from = {in_file, in, args[1] ? &in_offset : NULL}, to = {out_file, out, args[3] ? &out_offset : NULL};
+        CopyEnd from = {in_file, in, args[1] ? &in_offset : NULL, COPY_WAITS, COPY_READ},
+                to = {out_file, out, args[3] ? &out_offset : NULL, COPY_WAITS, COPY_READ};
         copy_positions(&from, &to, 1);
         // Within one file, the two ranges may not overlap.
         if (a.status.dev == b.status.dev && a.status.ino == b.status.ino) {
@@ -2726,6 +2874,113 @@ static int64_t sys_copy_file_range(KernelFiles *files, const GuestMemory *memory
         if (result > 0 && ((args[1] && put(memory, args[1], &in_offset, sizeof(in_offset))) ||
                            (args[3] && put(memory, args[3], &out_offset, sizeof(out_offset)))))
             result = -LINUX_EFAULT;
+    }
+    guest_file_release(out_file);
+    guest_file_release(in_file);
+    return result;
+}
+
+// splice and tee, as Linux's do_splice and do_tee: one end, or both, a pipe (KernelFileOps.pipe_peek);
+// the other any open file splice can read or write, at its offset or position. The copy is
+// copy_between's: a pipe's bytes leave it only once written (COPY_PEEK_DROP), tee's never
+// (COPY_PEEK); the pipe end waits for data or room once, unless SPLICE_F_NONBLOCK or its own
+// O_NONBLOCK, and the other end as its own reads and writes do.
+enum { SPLICE_F_NONBLOCK = 2, SPLICE_F_ALL = 15 }; // MOVE, NONBLOCK, MORE, GIFT: hints but NONBLOCK
+
+static int splice_pipe(const GuestFdResource *resource) {
+    return resource->ops && resource->ops->pipe_peek && resource->ops->pipe_drop && resource->ops->pipe_room;
+}
+
+// The two ends of a splice or tee, once their descriptors are looked up: EBADF where Linux's
+// f_mode says so, EINVAL for the same pipe at both ends.
+static int64_t splice_ends(const GuestFdResource *in, CopyFacts *a, const GuestFdResource *out, CopyFacts *b) {
+    int64_t result = copy_facts(in, a);
+    if (!result) result = copy_facts(out, b);
+    if (result) return result;
+    if ((a->flags & KOPEN_ACCMODE) == KOPEN_WRONLY || (b->flags & KOPEN_ACCMODE) == KOPEN_RDONLY)
+        return -LINUX_EBADF;
+    if (splice_pipe(in) && splice_pipe(out) && a->status.dev == b->status.dev && a->status.ino == b->status.ino)
+        return -LINUX_EINVAL;
+    return 0;
+}
+
+static CopyWait splice_pipe_wait(uint64_t flags, int nonblock) {
+    return (flags & SPLICE_F_NONBLOCK) || nonblock ? COPY_NO_WAIT : COPY_WAITS_FIRST;
+}
+
+// The end of a splice that is not a pipe: EINVAL where splice cannot read or write it (a directory,
+// an offset into a file without one, appending, a range past the largest offset: Linux's
+// rw_verify_area), else 0. `offset`: the guest's, or NULL.
+static int64_t splice_file_checks(const GuestFdResource *resource, const CopyFacts *facts, int writing,
+                                  const int64_t *offset, size_t length) {
+    if ((facts->status.mode & MODE_TYPE) == MODE_DIRECTORY) return -LINUX_EINVAL;
+    if (offset && (writing ? !resource->ops->pwrite : !resource->ops->pread)) return -LINUX_EINVAL;
+    if (writing && (facts->flags & KOPEN_APPEND)) return -LINUX_EINVAL;
+    if (offset && (uint64_t)*offset + length > (uint64_t)INT64_MAX) return -LINUX_EINVAL;
+    return 0;
+}
+
+// splice(fd_in, off_in, fd_out, off_out, len, flags).
+static int64_t sys_splice(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
+    if (!args[4]) return 0;
+    if (args[5] & ~(uint64_t)SPLICE_F_ALL) return -LINUX_EINVAL;
+    GuestFileDescription *in_file, *out_file;
+    int64_t result = use_file(files, (int)(uint32_t)args[0], &in_file);
+    if (result) return result;
+    if ((result = use_file(files, (int)(uint32_t)args[2], &out_file))) {
+        guest_file_release(in_file);
+        return result;
+    }
+    const GuestFdResource *in = guest_file_resource(in_file), *out = guest_file_resource(out_file);
+    int in_pipe = splice_pipe(in), out_pipe = splice_pipe(out);
+    int64_t in_offset = 0, out_offset = 0;
+    CopyFacts a, b;
+    if ((in_pipe && args[1]) || (out_pipe && args[3])) result = -LINUX_ESPIPE;
+    if (!result) result = copy_offset(memory, args[1], &in_offset, -LINUX_EINVAL);
+    if (!result) result = copy_offset(memory, args[3], &out_offset, -LINUX_EINVAL);
+    if (!result) result = splice_ends(in, &a, out, &b);
+    if (!result && !in_pipe && !out_pipe) result = -LINUX_EINVAL;
+    size_t length = args[4] > COPY_MAX ? COPY_MAX : (size_t)args[4];
+    if (!result && !in_pipe) result = splice_file_checks(in, &a, 0, args[1] ? &in_offset : NULL, length);
+    if (!result && !out_pipe) result = splice_file_checks(out, &b, 1, args[3] ? &out_offset : NULL, length);
+    if (!result) {
+        // Linux's: of two pipes, either one's O_NONBLOCK; else the pipe end's.
+        int nonblock = ((in_pipe ? a.flags : 0) | (out_pipe ? b.flags : 0)) & KOPEN_NONBLOCK;
+        CopyEnd from = {in_file, in, args[1] ? &in_offset : NULL, COPY_WAITS, COPY_READ},
+                to = {out_file, out, args[3] ? &out_offset : NULL, COPY_WAITS, COPY_READ};
+        if (in_pipe) from.wait = splice_pipe_wait(args[5], nonblock), from.take = COPY_PEEK_DROP;
+        if (out_pipe) to.wait = splice_pipe_wait(args[5], nonblock);
+        copy_positions(&from, &to, 1);
+        result = copy_parking(files, memory, &from, &to, length, 0);
+        copy_positions(&from, &to, 0);
+        if (result >= 0 && ((args[1] && put(memory, args[1], &in_offset, sizeof(in_offset))) ||
+                            (args[3] && put(memory, args[3], &out_offset, sizeof(out_offset)))))
+            result = -LINUX_EFAULT;
+    }
+    guest_file_release(out_file);
+    guest_file_release(in_file);
+    return result;
+}
+
+// tee(fd_in, fd_out, len, flags): from one pipe into another, leaving the bytes in the first.
+static int64_t sys_tee(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
+    if (args[3] & ~(uint64_t)SPLICE_F_ALL) return -LINUX_EINVAL;
+    if (!args[2]) return 0;
+    GuestFileDescription *in_file, *out_file;
+    int64_t result = use_file(files, (int)(uint32_t)args[0], &in_file);
+    if (result) return result;
+    if ((result = use_file(files, (int)(uint32_t)args[1], &out_file))) {
+        guest_file_release(in_file);
+        return result;
+    }
+    const GuestFdResource *in = guest_file_resource(in_file), *out = guest_file_resource(out_file);
+    CopyFacts a, b;
+    result = splice_ends(in, &a, out, &b);
+    if (!result && (!splice_pipe(in) || !splice_pipe(out))) result = -LINUX_EINVAL;
+    if (!result) {
+        CopyWait wait = splice_pipe_wait(args[3], (a.flags | b.flags) & KOPEN_NONBLOCK);
+        CopyEnd from = {in_file, in, NULL, wait, COPY_PEEK}, to = {out_file, out, NULL, wait, COPY_READ};
+        result = copy_parking(files, memory, &from, &to, args[2] > COPY_MAX ? COPY_MAX : (size_t)args[2], 0);
     }
     guest_file_release(out_file);
     guest_file_release(in_file);
@@ -2748,6 +3003,24 @@ static int64_t sys_fadvise(KernelFiles *files, const uint64_t args[6]) {
     return result;
 }
 
+// readahead(fd, offset, count): fadvise's POSIX_FADV_WILLNEED, which every file takes as given, of
+// a file open for reading (else EBADF) that has pages to read ahead: a regular file or a block
+// device (else EINVAL), as Linux's ksys_readahead.
+static int64_t sys_readahead(KernelFiles *files, const uint64_t args[6]) {
+    GuestFileDescription *file;
+    int64_t result = use_file(files, (int)(uint32_t)args[0], &file);
+    if (result) return result;
+    CopyFacts facts;
+    result = copy_facts(guest_file_resource(file), &facts);
+    if (!result) {
+        uint32_t type = facts.status.mode & MODE_TYPE;
+        if ((facts.flags & KOPEN_ACCMODE) == KOPEN_WRONLY) result = -LINUX_EBADF;
+        else if ((type != MODE_REGULAR && type != MODE_BLOCK) || (int64_t)args[2] < 0) result = -LINUX_EINVAL;
+    }
+    guest_file_release(file);
+    return result;
+}
+
 // ---- Entry points -----------------------------------------------------------------------------------
 
 int64_t kernel_files_operation(KernelFiles *files, const GuestMemory *memory, KernelFileCall op,
@@ -2761,6 +3034,12 @@ int64_t kernel_files_operation(KernelFiles *files, const GuestMemory *memory, Ke
         kernel_park_close(kernel_current, was_open);
         return result;
     }
+    case KFILE_OPENAT2: {
+        int was_open = kernel_park_open(kernel_current);
+        int64_t result = sys_openat2(files, memory, args);
+        kernel_park_close(kernel_current, was_open);
+        return result;
+    }
     case KFILE_FSTAT: return sys_fstat(files, memory, args);
     case KFILE_STATAT: return sys_statat(files, memory, args);
     case KFILE_STATX: return sys_statx(files, memory, args);
@@ -2770,7 +3049,10 @@ int64_t kernel_files_operation(KernelFiles *files, const GuestMemory *memory, Ke
     case KFILE_PWRITE: return sys_pread_pwrite(files, memory, args, 1);
     case KFILE_SENDFILE: return sys_sendfile(files, memory, args);
     case KFILE_COPY_FILE_RANGE: return sys_copy_file_range(files, memory, args);
+    case KFILE_SPLICE: return sys_splice(files, memory, args);
+    case KFILE_TEE: return sys_tee(files, memory, args);
     case KFILE_FADVISE: return sys_fadvise(files, args);
+    case KFILE_READAHEAD: return sys_readahead(files, args);
     case KFILE_FCHMOD: return sys_fchmod(files, args);
     case KFILE_LSEEK: return sys_lseek(files, args);
     case KFILE_FCNTL: return sys_fcntl(files, memory, args);
@@ -3068,7 +3350,7 @@ int64_t kernel_files_sendfile_bsd(KernelFiles *files, const GuestMemory *memory,
         int64_t file_off = offset;
         while (remaining > 0) {
             size_t chunk = remaining > COPY_MAX ? COPY_MAX : (size_t)remaining;
-            CopyEnd from = {in_file, in, &file_off}, to = {out_file, out, NULL};
+            CopyEnd from = {.file = in_file, .resource = in, .offset = &file_off}, to = {.file = out_file, .resource = out};
             int64_t done = copy_between(files, &from, &to, chunk, 0);
             if (done > 0) {
                 total_sent += done;
@@ -3211,8 +3493,8 @@ int64_t kernel_files_clonefileat(KernelFiles *files, const GuestMemory *memory,
             if (!error) {
                 const GuestFdResource *dst_res = kernel_opened_resource(&dst_opened);
                 int64_t src_off = 0, dst_off = 0;
-                CopyEnd from = {NULL, src_res, &src_off};
-                CopyEnd to = {NULL, dst_res, dst_res->ops->pwrite ? &dst_off : NULL};
+                CopyEnd from = {.resource = src_res, .offset = &src_off};
+                CopyEnd to = {.resource = dst_res, .offset = dst_res->ops->pwrite ? &dst_off : NULL};
                 for (;;) {
                     int64_t copied = copy_between(files, &from, &to, COPY_MAX, 0);
                     if (copied < 0) {

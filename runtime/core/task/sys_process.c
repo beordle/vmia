@@ -156,6 +156,8 @@ int64_t kernel_clone_task(KernelTask *task, GuestFdTable *files, const KernelClo
     if (!kernel_ptrace_inherit(task, id, event)) event = 0;
     // The child's credentials are the calling thread's, which may differ from its process's.
     int error = kernel_ptable_set_cred(table, id, kernel_task_cred(task));
+    // So is a thread's scheduling (a process's came with it, from this thread).
+    if (!error && thread) error = kernel_ptable_inherit_thread(table, id, task->tid);
     if (!error && (flags & KERNEL_CLONE_NEWUSER)) {
         KernelCredentials child;
         error = kernel_ptable_new_user_namespace(table, id, &child);

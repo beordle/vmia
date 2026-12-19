@@ -1,5 +1,5 @@
 // System calls small enough to need no subsystem of their own: uname, sysinfo, prctl and the
-// process's name, sched_getaffinity, sched_getparam, getcpu, getrandom, splice's answer, chroot,
+// process's name, getrandom, personality, chroot,
 // signalfd's arguments, and inotify's stand-in (sys_misc.h).
 #include "sys_misc.h"
 #include "abi/darwin/sandbox.h"
@@ -176,49 +176,12 @@ int64_t prctl_task(KernelTask *task, const uint64_t args[6]) {
     return prctl_guest(args);
 }
 
-// sched_getaffinity (pid, len, mask): every CPU the guest is shown (kernel_online_cpus), in a mask
-// of one 64-bit word, as a kernel with 64 CPU ids would write it.
-int64_t sched_getaffinity_guest(const GuestMemory *memory, const uint64_t args[6]) {
-    size_t len = (size_t)args[1];
-    if (len < sizeof(uint64_t) || len % sizeof(uint64_t)) return -LINUX_EINVAL;
-    if (guest_memory_prefix(memory, (GuestAddress){args[2]}, sizeof(uint64_t), GUEST_WRITE) != sizeof(uint64_t))
-        return -LINUX_EFAULT;
-    int cpus = kernel_online_cpus();
-    uint64_t mask = cpus >= 64 ? UINT64_MAX : (UINT64_C(1) << cpus) - 1;
-    guest_memory_write(memory, args[2], &mask, sizeof(mask));
-    return (int64_t)sizeof(uint64_t);
-}
-
-// sched_getparam (pid, param): priority 0, SCHED_OTHER's.
-int64_t sched_getparam_guest(const GuestMemory *memory, uint64_t address) {
-    int32_t zero = 0;
-    if (guest_memory_prefix(memory, (GuestAddress){address}, sizeof(zero), GUEST_WRITE) != sizeof(zero))
-        return -LINUX_EFAULT;
-    guest_memory_write(memory, address, &zero, sizeof(zero));
-    return 0;
-}
-
-// getcpu (cpu, node, cache): CPU 0 of node 0. The guest's threads are not tied to a CPU it could
-// name, and callers (the JVM, allocators with per-CPU caches) want any valid id.
-int64_t getcpu_guest(const GuestMemory *memory, const uint64_t args[6]) {
-    uint32_t zero = 0;
-    for (int i = 0; i < 2; ++i) {
-        if (!args[i]) continue;
-        if (guest_memory_prefix(memory, (GuestAddress){args[i]}, sizeof(zero), GUEST_WRITE) != sizeof(zero))
-            return -LINUX_EFAULT;
-        guest_memory_write(memory, args[i], &zero, sizeof(zero));
-    }
-    return 0;
-}
-
-// splice and tee: Linux's answer for descriptors it cannot splice (EINVAL), for every pair, after
-// EBADF. Callers then copy by read and write: Go's io.Copy between sockets tries splice first and
-// takes any error but EINVAL as the copy's own (ENOSYS broke every TCP proxy written in Go).
-int64_t splice_guest(KernelTask *task, uint64_t fd_in, uint64_t fd_out) {
-    GuestFdTable *files = kernel_task_files(task)->table;
-    if (!guest_fd_get(files, (int)(uint32_t)fd_in) || !guest_fd_get(files, (int)(uint32_t)fd_out))
-        return -LINUX_EBADF;
-    return -LINUX_EINVAL;
+// personality(2): the calling thread's persona, kept by the process table (KernelPidRecord.personality).
+// Without one, the thread is PER_LINUX and stays so.
+int64_t personality_guest(KernelTask *task, uint64_t persona) {
+    KernelProcessTable *table = kernel_process_table(task->process);
+    if (!table) return (uint32_t)persona == UINT32_MAX || !(uint32_t)persona ? 0 : -LINUX_EINVAL;
+    return kernel_ptable_personality(table, task->tid, (uint32_t)persona);
 }
 
 int64_t signalfd_guest(KernelTask *task, const uint64_t args[6], int has_flags) {

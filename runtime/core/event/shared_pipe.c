@@ -246,6 +246,39 @@ static int64_t file_write(void *object, const void *in, size_t size, unsigned fl
     return put;
 }
 
+static int64_t file_peek(void *object, void *out, size_t size, size_t skip) {
+    FifoFile *file = object;
+    Instance *instance = file->instance;
+    if (!size) return 0;
+    lock(instance);
+    const KernelSharedFifo *pipe = pipe_of(file);
+    int64_t got = -LINUX_EBADF;
+    if ((end_of(file)->flags & KOPEN_ACCMODE) != KOPEN_WRONLY) {
+        const KernelPipeStorage storage = pipe_storage(instance);
+        got = kernel_pipe_peek(&pipe->data, &storage, pipe->writers != 0, out, size, skip);
+        if (got == -LINUX_EAGAIN) arm(file);
+    }
+    unlock(instance);
+    return got;
+}
+
+static int64_t file_drop(void *object, size_t size) { return file_read(object, NULL, size, 0); }
+
+static int64_t file_room(void *object) {
+    FifoFile *file = object;
+    Instance *instance = file->instance;
+    lock(instance);
+    const KernelSharedFifo *pipe = pipe_of(file);
+    int64_t room = -LINUX_EBADF;
+    if ((end_of(file)->flags & KOPEN_ACCMODE) != KOPEN_RDONLY) {
+        room = kernel_pipe_room(&pipe->data, pipe->readers != 0);
+        if (room == -LINUX_EAGAIN) arm(file);
+    }
+    unlock(instance);
+    if (room == -LINUX_EPIPE) kernel_signal_broken_pipe(kernel_current);
+    return room;
+}
+
 static uint32_t fifo_read_mask(const KernelSharedFifo *pipe, const KernelSharedFifoEnd *end) {
     int saw_writer = end ? (end->had_writer || pipe->writer_opens != end->writer_opens)
                          : (pipe->anonymous || pipe->writer_opens != 0);
@@ -510,6 +543,7 @@ static const KernelFileOps fifo_ops = {
     // Under the instance's FIFO lock: threads of a process use one end at once.
     .scope = KSCOPE_INSTANCE, .concurrent = 1, .description_created = file_description_created,
     .fork_prepare = file_fork_prepare, .read = file_read, .write = file_write,
+    .pipe_peek = file_peek, .pipe_drop = file_drop, .pipe_room = file_room,
     .ioctl = file_ioctl, .poll_mask = file_poll, .wait_queue = file_wait_queue, .set_flags = file_set_flags,
     .get_flags = file_get_flags, .stat = file_stat, .statfs = file_statfs, .chmod = file_chmod,
     .describe = file_describe, .close = file_close,

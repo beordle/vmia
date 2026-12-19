@@ -481,6 +481,7 @@ static void remove_entry(KernelFsContext *files, unsigned index) {
     if (gone->type && gone->type->detach) gone->type->detach(gone->fs);
     memmove(gone, gone + 1, (files->mount_count - index - 1) * sizeof(KernelMount));
     --files->mount_count;
+    ++files->layout; // what a sleeping call's KernelPath kept moved (kernel_path_mount)
     for (unsigned i = 0; i < files->mount_count; ++i) {
         KernelMount *mount = &files->mounts[i];
         if (mount->fallback > gone && mount->fallback <= &files->mounts[files->mount_count]) --mount->fallback;

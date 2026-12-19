@@ -145,7 +145,7 @@ GuestMapping mm_file_mapping(GuestFileDescription *file, uint64_t offset) {
     // the lifetime of a driver endpoint just to describe that view.
     int regular = (st.mode & 0170000) == 0100000;
     return (GuestMapping){.file = regular ? file : NULL, .offset = offset, .dev = st.dev, .ino = st.ino,
-                          .end = regular ? guest_file_end : NULL};
+                          .end = regular ? guest_file_end : NULL, .mapped_size = st.size > 0 ? (uint64_t)st.size : 0};
 }
 
 int64_t mm_map_backing(void *context, const uint64_t args[6], const MmSource *source) {

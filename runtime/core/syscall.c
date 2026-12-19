@@ -17,6 +17,7 @@
 #include "core/task/sys_cred.h"
 #include "core/fd/sys_file.h"
 #include "sys_misc.h"
+#include "core/task/sys_sched.h"
 #include "core/task/sys_process.h"
 #include "core/task/timer.h"
 #include "core/task/sys_task.h"
@@ -91,13 +92,24 @@ static int64_t socket_call(KernelTask *task, KernelSocketCall op, const uint64_t
 }
 
 // The mapping calls, the worker's (HostMem).
+// mmap: of a file, what Linux's do_mmap asks of the open file first (kernel_files_map_check); a
+// file whose mapping is anonymous memory (/dev/zero) maps as MAP_ANONYMOUS, private or shared.
 static int64_t mmap_guest(KernelTask *task, const uint64_t args[6]) {
     const HostMem *mem = mem_of(task);
-    if (!(args[3] & LINUX_MAP_ANONYMOUS) && (args[2] & mm_linux_prot_from_perms(GUEST_EXEC))) {
-        int error = kernel_files_check_exec_map(files_of(task), (int)(uint32_t)args[4]);
+    if (!mem->map) return -LINUX_ENOSYS;
+    if (args[3] & LINUX_MAP_ANONYMOUS) return mem->map(task, args);
+    int fd = (int)(uint32_t)args[4];
+    int kind = kernel_files_map_check(files_of(task), fd, args[2], args[3]);
+    if (kind < 0) return kind;
+    if (kind) {
+        const uint64_t anonymous[6] = {args[0], args[1], args[2], args[3] | LINUX_MAP_ANONYMOUS, (uint64_t)-1, 0};
+        return mem->map(task, anonymous);
+    }
+    if (args[2] & mm_linux_prot_from_perms(GUEST_EXEC)) {
+        int error = kernel_files_check_exec_map(files_of(task), fd);
         if (error) return error;
     }
-    return mem->map ? mem->map(task, args) : -LINUX_ENOSYS;
+    return mem->map(task, args);
 }
 
 static int64_t munmap_guest(KernelTask *task, uint64_t address, uint64_t size) {
@@ -747,13 +759,13 @@ static int64_t prlimit_guest(KernelTask *task, const uint64_t args[6]) {
 static int64_t getpriority_guest(KernelTask *task, const uint64_t args[6]) {
     KernelProcessTable *table = kernel_process_table(task->process);
     if (!table) return 20;
-    return kernel_ptable_getpriority(table, task->process->pid, (int)(int32_t)args[0], (int32_t)args[1]);
+    return kernel_ptable_getpriority(table, task->tid, (int)(int32_t)args[0], (int32_t)args[1]);
 }
 
 static int64_t setpriority_guest(KernelTask *task, const uint64_t args[6]) {
     KernelProcessTable *table = kernel_process_table(task->process);
     if (!table) return 0;
-    return kernel_ptable_setpriority(table, task->process->pid, kernel_task_cred(task), (int)(int32_t)args[0],
+    return kernel_ptable_setpriority(table, task->tid, kernel_task_cred(task), (int)(int32_t)args[0],
                                      (int32_t)args[1], (int)(int32_t)args[2]);
 }
 
@@ -1128,11 +1140,16 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task,
     case 113: return (GuestSyscallResult){.value = kernel_clock_call(task, KERNEL_CLOCK_GETTIME, args)};
     case 114: return (GuestSyscallResult){.value = kernel_clock_call(task, KERNEL_CLOCK_GETRES, args)};
     case 115: return (GuestSyscallResult){.value = sleep_guest(task, args, 1)};
-    case 118: case 119: return (GuestSyscallResult){.value = 0}; // sched_setparam / sched_setscheduler
-    case 120: return (GuestSyscallResult){.value = 0}; // sched_getscheduler (SCHED_OTHER)
-    case 121: return (GuestSyscallResult){.value = sched_getparam_guest(memory, args[1])};
-    case 122: return (GuestSyscallResult){.value = 0}; // sched_setaffinity
-    case 123: return (GuestSyscallResult){.value = sched_getaffinity_guest(memory, args)};
+    case 118: return (GuestSyscallResult){.value = kernel_sched_setscheduler(task, (int32_t)args[0], 0, args[1], 1)};
+    case 119: return (GuestSyscallResult){.value = kernel_sched_setscheduler(task, (int32_t)args[0], (int32_t)args[1], args[2], 0)};
+    case 120: return (GuestSyscallResult){.value = kernel_sched_getscheduler(task, (int32_t)args[0])};
+    case 121: return (GuestSyscallResult){.value = kernel_sched_getparam(task, (int32_t)args[0], args[1])};
+    case 122: return (GuestSyscallResult){.value = kernel_sched_setaffinity(task, args)};
+    case 123: return (GuestSyscallResult){.value = kernel_sched_getaffinity(task, args)};
+    case 274: return (GuestSyscallResult){.value = kernel_sched_setattr(task, args)};
+    case 275: return (GuestSyscallResult){.value = kernel_sched_getattr(task, args)};
+    case 30: return (GuestSyscallResult){.value = kernel_ioprio_set(task, args)};
+    case 31: return (GuestSyscallResult){.value = kernel_ioprio_get(task, args)};
     case 124: return (GuestSyscallResult){.value = sched_yield_guest(task)};
     case 125: return (GuestSyscallResult){.value = (args[0] == 1 || args[0] == 2) ? 99 : 0}; // sched_get_priority_max
     case 126: return (GuestSyscallResult){.value = (args[0] == 1 || args[0] == 2) ? 1 : 0};  // sched_get_priority_min
@@ -1185,7 +1202,7 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task,
     case 166: return (GuestSyscallResult){.value = file_call(task, KFILE_UMASK, args)};
     case 167: return (GuestSyscallResult){.value = prctl_task(task, args)};
     case 277: return (GuestSyscallResult){.value = kernel_seccomp(task, (uint32_t)args[0], (uint32_t)args[1], args[2])};
-    case 168: return (GuestSyscallResult){.value = getcpu_guest(memory, args)};
+    case 168: return (GuestSyscallResult){.value = kernel_getcpu(task, args)};
     case 169: return (GuestSyscallResult){.value = kernel_clock_call(task, KERNEL_GETTIMEOFDAY, args)};
     case 172: return (GuestSyscallResult){.value = kernel_getpid(task)};
     case 173: return (GuestSyscallResult){.value = kernel_getppid(task)};
@@ -1195,11 +1212,13 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task,
     case 177: return (GuestSyscallResult){.value = kernel_sys_getid(task, KERNEL_GETEGID)};
     case 178: return (GuestSyscallResult){.value = kernel_gettid(task)};
     case 179: return (GuestSyscallResult){.value = sysinfo_guest(memory, args[0])};
-    case 76: return (GuestSyscallResult){.value = splice_guest(task, args[0], args[2])}; // splice
-    case 77: return (GuestSyscallResult){.value = splice_guest(task, args[0], args[1])}; // tee
+    case 76: return (GuestSyscallResult){.value = file_call(task, KFILE_SPLICE, args)};
+    case 77: return (GuestSyscallResult){.value = file_call(task, KFILE_TEE, args)};
     case 71: return (GuestSyscallResult){.value = file_call(task, KFILE_SENDFILE, args)};
     case 285: return (GuestSyscallResult){.value = file_call(task, KFILE_COPY_FILE_RANGE, args)};
     case 223: return (GuestSyscallResult){.value = file_call(task, KFILE_FADVISE, args)};
+    case 213: return (GuestSyscallResult){.value = file_call(task, KFILE_READAHEAD, args)};
+    case 92: return (GuestSyscallResult){.value = personality_guest(task, args[0])};
     case 186: case 187: case 188: case 189: // msgget, msgctl, msgrcv, msgsnd
     case 190: case 191: case 192: case 193: // semget, semctl, semtimedop, semop
     case 194: case 195: case 196: case 197: // shmget, shmctl, shmat, shmdt
@@ -1260,12 +1279,12 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task,
     case 436: return (GuestSyscallResult){.value = close_range_guest(task, args)};
     case 439: return (GuestSyscallResult){.value = file_call(task, KFILE_ACCESSAT, args)};
     case 441: return (GuestSyscallResult){.value = epoll_wait_guest(task, args, 8, EPOLL_PWAIT2)};
+    case 437: return (GuestSyscallResult){.value = file_call(task, KFILE_OPENAT2, args)};
     case 452: return (GuestSyscallResult){.value = file_call(task, KFILE_FCHMODAT, args)};
     // Explicitly unsupported modern syscalls with safe libc fallbacks:
     case 283: // membarrier
     case 293: // rseq
     case 425: // io_uring_setup
-    case 437: // openat2
     default:
         return (GuestSyscallResult){.value = -LINUX_ENOSYS};
     }
@@ -1456,24 +1475,31 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task,
     case 138: return (GuestSyscallResult){.value = file_call(task, KFILE_FSTATFS, args)};
     case 157: return (GuestSyscallResult){.value = prctl_task(task, args)};
     case 317: return (GuestSyscallResult){.value = kernel_seccomp(task, (uint32_t)args[0], (uint32_t)args[1], args[2])};
-    // Scheduling, as on aarch64: one policy (SCHED_OTHER, nice 0), which the guest cannot change,
-    // and every CPU it is shown.
+    // Scheduling, as on aarch64: what the guest set, kept per thread in the process table
+    // (core/task/sys_sched.h).
     case 140: return (GuestSyscallResult){.value = getpriority_guest(task, args)}; // getpriority
     case 141: return (GuestSyscallResult){.value = setpriority_guest(task, args)}; // setpriority
-    case 142: case 144: return (GuestSyscallResult){.value = 0}; // sched_setparam / sched_setscheduler
-    case 143: return (GuestSyscallResult){.value = sched_getparam_guest(memory, args[1])};
-    case 145: return (GuestSyscallResult){.value = 0}; // sched_getscheduler (SCHED_OTHER)
+    case 142: return (GuestSyscallResult){.value = kernel_sched_setscheduler(task, (int32_t)args[0], 0, args[1], 1)};
+    case 144: return (GuestSyscallResult){.value = kernel_sched_setscheduler(task, (int32_t)args[0], (int32_t)args[1], args[2], 0)};
+    case 143: return (GuestSyscallResult){.value = kernel_sched_getparam(task, (int32_t)args[0], args[1])};
+    case 145: return (GuestSyscallResult){.value = kernel_sched_getscheduler(task, (int32_t)args[0])};
     case 146: return (GuestSyscallResult){.value = (args[0] == 1 || args[0] == 2) ? 99 : 0}; // sched_get_priority_max
     case 147: return (GuestSyscallResult){.value = (args[0] == 1 || args[0] == 2) ? 1 : 0};  // sched_get_priority_min
-    case 203: return (GuestSyscallResult){.value = 0}; // sched_setaffinity
-    case 204: return (GuestSyscallResult){.value = sched_getaffinity_guest(memory, args)};
-    case 309: return (GuestSyscallResult){.value = getcpu_guest(memory, args)};
+    case 203: return (GuestSyscallResult){.value = kernel_sched_setaffinity(task, args)};
+    case 204: return (GuestSyscallResult){.value = kernel_sched_getaffinity(task, args)};
+    case 309: return (GuestSyscallResult){.value = kernel_getcpu(task, args)};
+    case 314: return (GuestSyscallResult){.value = kernel_sched_setattr(task, args)};
+    case 315: return (GuestSyscallResult){.value = kernel_sched_getattr(task, args)};
+    case 251: return (GuestSyscallResult){.value = kernel_ioprio_set(task, args)};
+    case 252: return (GuestSyscallResult){.value = kernel_ioprio_get(task, args)};
     case 99: return (GuestSyscallResult){.value = sysinfo_guest(memory, args[0])};
-    case 275: return (GuestSyscallResult){.value = splice_guest(task, args[0], args[2])}; // splice
-    case 276: return (GuestSyscallResult){.value = splice_guest(task, args[0], args[1])}; // tee
+    case 275: return (GuestSyscallResult){.value = file_call(task, KFILE_SPLICE, args)};
+    case 276: return (GuestSyscallResult){.value = file_call(task, KFILE_TEE, args)};
     case 40: return (GuestSyscallResult){.value = file_call(task, KFILE_SENDFILE, args)};
     case 326: return (GuestSyscallResult){.value = file_call(task, KFILE_COPY_FILE_RANGE, args)};
     case 221: return (GuestSyscallResult){.value = file_call(task, KFILE_FADVISE, args)};
+    case 187: return (GuestSyscallResult){.value = file_call(task, KFILE_READAHEAD, args)};
+    case 135: return (GuestSyscallResult){.value = personality_guest(task, args[0])};
     case 158: return (GuestSyscallResult){.value = arch_prctl_guest(task, args)};
     case 165: return (GuestSyscallResult){.value = file_call(task, KFILE_MOUNT, args)};
     case 166: return (GuestSyscallResult){.value = file_call(task, KFILE_UMOUNT, args)};
@@ -1570,12 +1596,12 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task,
     case 226: return (GuestSyscallResult){.value = kernel_sys_timer_delete(task, args[0])};
     case 439: return (GuestSyscallResult){.value = file_call(task, KFILE_ACCESSAT, args)};
     case 441: return (GuestSyscallResult){.value = epoll_wait_guest(task, args, 4, EPOLL_PWAIT2)};
+    case 437: return (GuestSyscallResult){.value = file_call(task, KFILE_OPENAT2, args)};
     case 452: return (GuestSyscallResult){.value = file_call(task, KFILE_FCHMODAT, args)};
     // Explicitly unsupported modern syscalls with safe libc fallbacks:
     case 324: // membarrier
     case 334: // rseq
     case 425: // io_uring_setup
-    case 437: // openat2
     default:
         return (GuestSyscallResult){.value = -LINUX_ENOSYS};
     }
