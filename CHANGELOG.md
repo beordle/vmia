@@ -127,6 +127,9 @@ The first public development line. Everything below is new to users of this repo
   `EMFILE`, `F_DUPFD` with `EINVAL`, `dup2` with `EBADF`): it was read as no limit at all. A process
   at `{0, 0}` (as OpenSSH's sandboxed preauth child sets it) or `{0, 5}` keeps those limits through a
   snapshot: the restore refused the first as damaged and gave the second `{5, 5}`.
+- `SCM_RIGHTS` refuses a message with `ETOOMANYREFS` only when the sender's user already has more
+  files in flight than its soft `RLIMIT_NOFILE`, as on Linux: the message's own files were counted
+  too, so a process at a soft limit of 1 could not send two in one message.
 - `fork` from a `vfork` child that shares its parent's descriptors fails with `ENOMEM` when there is
   no memory for its own copy of them, as on Linux: the new process went on with no descriptors.
 - `readlink` of `/proc/PID/fd/N` names most files vmia makes as Linux does (`/etc/hosts`,

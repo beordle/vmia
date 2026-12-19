@@ -1173,7 +1173,8 @@ fi
 # another process: a child that execve started through the zygote (an exec record) had the
 # instance's first process's soft limit in its table, whatever getrlimit said, and prlimit on another
 # process changed what getrlimit said alone; prlimit on a thread's id (another process's second
-# thread, the caller's own) said ESRCH (refactor/03-files.md, "描述符表有多大"). Check V runs it in
+# thread, the caller's own) said ESRCH (refactor/03-files.md, "描述符表有多大"). An unprivileged
+# process at {0, 0} could send no descriptor over SCM_RIGHTS (its `rights`). Check V runs it in
 # vmia.wasm too.
 if ! { selected nofile_inherit-native || selected shadow-nofile_inherit || selected shadow-nofile_inherit-window; }; then
     :

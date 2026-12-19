@@ -11,7 +11,11 @@
    limit of 0 (OpenSSH's sandboxed preauth child sets {0, 0}) gives no descriptor at all: open, dup
    and pipe fail with EMFILE, F_DUPFD with EINVAL and dup2 with EBADF, as Linux's alloc_fd, f_dupfd
    and ksys_dup3 find nothing below it; the descriptors the process has stay, and with {0, 5} the
-   soft limit may rise to 5 again.
+   soft limit may rise to 5 again. SCM_RIGHTS bounds what a user has in flight by the sender's soft
+   limit as Linux's too_many_unix_fds does: refused (ETOOMANYREFS) only when what is in flight
+   already is above it, before the message's own descriptors are counted. So an unprivileged
+   process at {0, 0} still sends one descriptor, and the next is refused; at {1, 1} one message
+   with two goes, and the next is refused.
 
    Usage: nofile_inherit. Self-checking; the native kernel is its oracle. */
 #define _GNU_SOURCE
@@ -24,6 +28,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -259,6 +264,59 @@ static int zero(void) {
     return failed;
 }
 
+// Sends `count` (1 or 2) of the standard descriptors over `socket` in one message: its result, or -errno.
+static int send_rights(int socket, int count) {
+    int fds[2] = {0, 1};
+    union {
+        char buffer[CMSG_SPACE(sizeof(fds))];
+        struct cmsghdr align;
+    } control;
+    memset(&control, 0, sizeof(control));
+    struct iovec vector = {.iov_base = "r", .iov_len = 1};
+    struct msghdr message = {.msg_iov = &vector, .msg_iovlen = 1, .msg_control = control.buffer,
+                             .msg_controllen = CMSG_SPACE(sizeof(int) * (size_t)count)};
+    struct cmsghdr *header = CMSG_FIRSTHDR(&message);
+    header->cmsg_level = SOL_SOCKET;
+    header->cmsg_type = SCM_RIGHTS;
+    header->cmsg_len = CMSG_LEN(sizeof(int) * (size_t)count);
+    memcpy(CMSG_DATA(header), fds, sizeof(int) * (size_t)count);
+    ssize_t sent = sendmsg(socket, &message, 0);
+    return sent < 0 ? -errno : (int)sent;
+}
+
+// An unprivileged child at {soft, soft} sends `first` descriptors in one message: that goes; then
+// one more, with `first` in flight, above the limit: ETOOMANYREFS.
+static int rights_child(unsigned long soft, int first) {
+    int ends[2];
+    if (socketpair(AF_UNIX, SOCK_DGRAM, 0, ends)) return perror("socketpair"), 1;
+    if (!getuid() && setuid(65534)) return perror("setuid"), 1;
+    struct rlimit limit = {soft, soft};
+    if (setrlimit(RLIMIT_NOFILE, &limit)) return perror("setrlimit"), 1;
+    int failed = 0, result;
+    if ((result = send_rights(ends[0], first)) != 1)
+        printf("SCM_RIGHTS at {%lu, %lu}: %d descriptors give %d, not 1\n", soft, soft, first, result), failed = 1;
+    if ((result = send_rights(ends[0], 1)) != -ETOOMANYREFS)
+        printf("SCM_RIGHTS at {%lu, %lu}, %d in flight: one more gives %d, not -ETOOMANYREFS (%d)\n", soft, soft,
+               first, result, -ETOOMANYREFS), failed = 1;
+    return failed;
+}
+
+static int rights(void) {
+    const struct {
+        unsigned long soft;
+        int first;
+    } cases[] = {{0, 1}, {1, 2}};
+    int failed = 0;
+    for (size_t i = 0; i < 2; ++i) {
+        pid_t pid = fork();
+        if (!pid) _exit(rights_child(cases[i].soft, cases[i].first));
+        int status;
+        if (pid < 0 || waitpid(pid, &status, 0) != pid) return perror("rights"), 1;
+        if (!WIFEXITED(status) || WEXITSTATUS(status)) failed = 1;
+    }
+    return failed;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0); // nothing buffered for a fork child to write again
     if (argc == 4 && !strcmp(argv[1], "child")) return child(argv[2], strtoul(argv[3], NULL, 10));
@@ -281,6 +339,7 @@ int main(int argc, char **argv) {
     }
     failed |= zombie();
     failed |= zero();
+    failed |= rights();
     if (failed) return 1;
     puts("nofile_inherit ok");
     return 0;

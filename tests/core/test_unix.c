@@ -270,11 +270,14 @@ static void check_rights(void) {
     CHECK_EQ(kernel_unix_count(&view), 4);
     kernel_unix_drop(&view, carried[1], 1);
     CHECK_EQ(kernel_unix_count(&view), 2); // collected
-    // The per-user limit on files in flight.
+    // The per-user limit on files in flight, as Linux's too_many_unix_fds: refused only when more
+    // than the sender's soft RLIMIT_NOFILE are in flight already, so a sender at 0 sends one message.
     rights[0].endpoint = pair[0];
     const KernelUnixCredentials claimed = {.pid = alice.pid, .uid = 0, .gid = alice.gid};
     identity.claimed = &claimed;
+    CHECK_EQ(kernel_unix_send(&view, pair[0], NULL, &vector, 1, 1, rights, 1, &identity, 0, &wait), 1);
     CHECK_EQ(kernel_unix_send(&view, pair[0], NULL, &vector, 1, 1, rights, 1, &identity, 0, &wait), -LINUX_ETOOMANYREFS);
+    CHECK_EQ(kernel_unix_send(&view, pair[0], NULL, &vector, 1, 1, rights, 1, &identity, 1, &wait), 1);
     kernel_unix_drop(&view, pair[0], 1);
     kernel_unix_drop(&view, pair[1], 1);
     CHECK_EQ(kernel_unix_count(&view), 0);

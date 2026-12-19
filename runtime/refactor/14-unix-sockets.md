@@ -243,8 +243,11 @@ description or opens a local wrapper by ID. After the last open, queued or tempo
 goes, the broker releases a socket's pins, epoll frees the description's interest slots, or
 tmpfs reaps a regular description's inode and directory entry references on its next operation.
 
-**Limits.** Per user, as Linux: rights in flight beyond the sender's `RLIMIT_NOFILE` are
-`ETOOMANYREFS`.
+**Limits.** Per user, as Linux's `too_many_unix_fds`: an unprivileged sender whose user already
+has more rights in flight than its soft `RLIMIT_NOFILE` gets `ETOOMANYREFS`. The message's own
+rights are counted after the check, so a sender at a soft limit of 0 still sends one message, and
+one at 1 sends two rights in one message (`attach_rights`; `tests/linux/nofile_inherit.c`,
+`rights`).
 
 **Cycles.** An endpoint with no holder and rights in flight is a candidate. Whenever an
 endpoint's last holder goes while any endpoint right is in flight, the area is collected as
