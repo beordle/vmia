@@ -80,6 +80,10 @@ fi
 # SSE floating point (sse_float.c), whose native output is what every engine must print.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/sse_float.c" -o "$out/sse_float"
 "$out/sse_float" >"$out/sse_float.want"
+# INT n for every n, INT3, ICEBP and INTO (int_gates.c): the signal, si_code, trap number, error code,
+# si_addr and rip the kernel gives each; the native output is what every engine must print.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/int_gates.c" -o "$out/int_gates"
+"$out/int_gates" >"$out/int_gates.want"
 "${CC:-cc}" -O1 "$here/stop_stress.c" -o "$out/stop_stress_host"
 # The loopback and identity program, for the guest, and for the host to play a host process outside the instance.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/loopback.c" -o "$out/loopback"
@@ -534,6 +538,13 @@ expect shadow-sse-float 0 $run --root / "$out/sse_float"
 expect_same shadow-sse-float "$out/sse_float.want"
 expect shadow-interp-sse-float 0 timeout 300 $run --debug interp --cpu x86-64-v2 --root / "$out/sse_float"
 expect_same shadow-interp-sse-float "$out/sse_float.want"
+# The gates of the IDT as Linux sets them up for a 64-bit process (int_gates.c): the shadow engine's
+# emulation of INT n and ICEBP (engine/shadow/x86_64_system.c), the IR's (arch/x86_64/lift.c and
+# cpu_state.c; runtime/refactor/37-ir.md, section 3.1).
+expect shadow-int-gates 0 $run --root / "$out/int_gates"
+expect_same shadow-int-gates "$out/int_gates.want"
+expect shadow-interp-int-gates 0 timeout 120 $run --debug interp --cpu x86-64-v2 --root / "$out/int_gates"
+expect_same shadow-interp-int-gates "$out/int_gates.want"
 # The guest's XSAVE family as a v3 CPU has it: the host's XSAVE, and the engine's emulation of it for
 # a host without one (Rosetta 2; --debug shadow-emulate-xsave), which must print the same; glibc's
 # lazy binding saves the vector registers with XSAVE then (runtime/refactor/06-hosts.md 6.4.7).

@@ -1133,16 +1133,19 @@ static void lift_insn(Lift *l) {
         return;
     }
     case 0xcc:
-        trap(l, IR_TRAP_BREAKPOINT, l->next, 0);
+        trap(l, IR_TRAP_BREAKPOINT, l->next, 3);
         return;
-    case 0xcd: {
+    case 0xcd: { // INT n through the IDT as Linux sets it up for a 64-bit process (cpu_state.c, x86_cpu_exit)
         uint64_t vec = field(l, d->imm_pos, 1);
-        if (vec == 3) trap(l, IR_TRAP_BREAKPOINT, l->next, 0);
-        else if (vec == 0x80) {
+        if (vec == 3 || vec == 4) { // gates open to user mode: #BP, #OF, after the instruction
+            trap(l, IR_TRAP_BREAKPOINT, l->next, vec);
+        } else if (vec == 0x80) {
             flush(l);
             ir_term_syscall(l->b, l->next);
             l->ended = 1;
-        } else lift_general(l);
+        } else { // a gate user mode may not use: #GP whose error code names the IDT entry (IDT bit)
+            trap(l, IR_TRAP_GENERAL, l->pc, vec << 3 | 2);
+        }
         return;
     }
     case 0xd7: { // XLAT
@@ -1171,6 +1174,9 @@ static void lift_insn(Lift *l) {
         return;
     case 0xe9: case 0xeb:
         jump(l, l->next + imm(l));
+        return;
+    case 0xf1: // INT1 (ICEBP): #DB after the instruction
+        trap(l, IR_TRAP_BREAKPOINT, l->next, 1);
         return;
     case 0xf4: case 0xfa: case 0xfb: case 0x6c: case 0x6d: case 0x6e: case 0x6f:
     case 0xe4: case 0xe5: case 0xe6: case 0xe7: case 0xec: case 0xed: case 0xee: case 0xef:
@@ -1245,7 +1251,7 @@ static void lift_insn(Lift *l) {
     }
     // 06, 07, 0E, 16, 17, 1E, 1F, 27, 2F, 37, 3F, 60-62, 82, 9A, C4, C5, CE, D4-D6, EA: not in
     // 64-bit mode (the decoder refuses some first). The rest: segment registers, ENTER, far
-    // returns, IRET, ICEBP and x87.
+    // returns, IRET and x87.
     if (op == 0x60 || op == 0x61 || op == 0x62 || op == 0x82 || op == 0x9a || op == 0xce || op == 0xd6 || op == 0xea)
         lift_illegal(l);
     else

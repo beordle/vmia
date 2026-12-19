@@ -221,6 +221,9 @@ mkdir -p "$out/written"
 # SSE floating point (tests/linux/sse_float.c): the interpreter runs it through the helper, the
 # image's code inline behind guards (refactor/37-ir.md, section 5); both print what the CPU does.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$repo/tests/linux/sse_float.c" -o "$out/written/sse_float"
+# INT n for every n, INT3, ICEBP and INTO (tests/linux/int_gates.c): the signal, its trap number and
+# error code as the kernel sends them (refactor/37-ir.md, section 3.1).
+"$zig" cc -target x86_64-linux-musl -O1 -static "$repo/tests/linux/int_gates.c" -o "$out/written/int_gates"
 # Page protection and the kernel's copies across chunks (tests/linux/page_protection.c; refactor/34-wasm.md,
 # section 4.4): what each access did, as Linux does it.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$repo/tests/linux/page_protection.c" -o "$out/written/page_protection"
@@ -243,10 +246,12 @@ image=written pack=$out/written.pack
 if "$out/written/jit_churn" >"$out/want-churn" 2>/dev/null; then churn_want=$out/want-churn; else churn_want=-; fi
 "$node" "$repo/tests/wasm/jit_churn.mjs" "$out/vmia.wasm" "$pack" "$churn_want"
 if "$out/written/written" >"$out/want" 2>&1 && "$out/written/sse_float" >"$out/want-sse" 2>&1 &&
+    "$out/written/int_gates" >"$out/want-gates" 2>&1 &&
     "$out/written/page_protection" >"$out/want-protection" 2>&1 &&
     "$out/written/lazy_memory" >"$out/want-lazy" 2>&1 && "$out/written/mixed_chunks" >"$out/want-mixed" 2>&1; then
     for mode in '' profile; do check 'code written over' 0 "$out/want" /dev/null -- run written /written; done
     check 'sse floating point' 0 "$out/want-sse" /dev/null -- run written /sse_float
+    check 'interrupt gates' 0 "$out/want-gates" /dev/null -- run written /int_gates
     check 'page protection' 0 "$out/want-protection" /dev/null -- run written /page_protection
     check 'memory not written, copy on write' 0 "$out/want-lazy" /dev/null -- run written /lazy_memory
     check 'shared and private pages in one chunk' 0 "$out/want-mixed" /dev/null -- run written /mixed_chunks
@@ -254,6 +259,7 @@ if "$out/written/written" >"$out/want" 2>&1 && "$out/written/sse_float" >"$out/w
     mode=aot
     check 'code written over' 0 "$out/want" /dev/null -- run written /written
     check 'sse floating point' 0 "$out/want-sse" /dev/null -- run written /sse_float
+    check 'interrupt gates' 0 "$out/want-gates" /dev/null -- run written /int_gates
     check 'page protection' 0 "$out/want-protection" /dev/null -- run written /page_protection
     check 'memory not written, copy on write' 0 "$out/want-lazy" /dev/null -- run written /lazy_memory
     check 'shared and private pages in one chunk' 0 "$out/want-mixed" /dev/null -- run written /mixed_chunks

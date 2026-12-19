@@ -8,7 +8,8 @@
 //   INT n        n = 3: SIGTRAP; n = 4: SIGSEGV, both reported after the instruction (their IDT gates
 //                are open to user mode); n = 0x80: Linux i386 set_thread_area when the backend
 //                has compatibility mode, -ENOSYS for other i386 calls. Any other n: SIGSEGV
-//                (#GP), at the instruction. INT1 (ICEBP): SIGTRAP after it.
+//                (#GP), at the instruction, whose error code names the IDT entry. INT1 (ICEBP):
+//                SIGTRAP (TRAP_BRKPT) after it, si_addr the next instruction.
 //   SYSENTER     SIGSEGV at the instruction, as on a kernel without IA32 emulation (Intel), and
 //                SYSEXIT, SYSRET (privileged): the same.
 //   far CALL, far JMP, RETF, IRET
@@ -1278,7 +1279,7 @@ void x86_shadow_system(X86ThreadState *state, uint64_t guest_rip, uint64_t info)
     }
     switch (op) {
     case X86_SYSTEM_INT: interrupt(&insn); return;
-    case X86_SYSTEM_INT1: raise_at(&insn, LINUX_SIGTRAP, LINUX_TRAP_BRKPT, 0, 1); return;
+    case X86_SYSTEM_INT1: raise_at(&insn, LINUX_SIGTRAP, LINUX_TRAP_BRKPT, insn.next, 1); return; // send_sigtrap
     case X86_SYSTEM_SYSENTER: general_protection(&insn); return;
     case X86_SYSTEM_FAR_CALL: far_call_or_jump(&insn, 1); return;
     case X86_SYSTEM_FAR_JMP: far_call_or_jump(&insn, 0); return;

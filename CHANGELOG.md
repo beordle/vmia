@@ -110,6 +110,9 @@ The first public development line. Everything below is new to users of this repo
   about 3.7 GB and a program that keeps making new code ran out of heap. Code no process can reach
   any more is let go of, and beyond a budget (`--debug jit-budget=MIB`, default 64) the oldest is
   evicted and made again when it is hot again; `wineboot`'s heap stays under 25 MB.
+- In the browser page, Node and `--debug interp`, `int n` for a vector a 64-bit process may not
+  use reports the kernel's error code (`n << 3 | 2`, so Wine raises the Windows exception it
+  raises natively), `int 4` is SIGSEGV after the instruction and `icebp` is SIGTRAP, as on Linux.
 - On Linux x86-64, a guest whose code jumps into code it mapped at an address of its own above
   vmia's arena (`0x5000_0000_0000`), or writes and runs code there, no longer ends with vmia's own
   SIGSEGV (or hangs): Wine 12 maps a Windows program's image there, and Bambu Connect (an Electron
