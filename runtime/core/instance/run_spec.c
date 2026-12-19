@@ -180,6 +180,7 @@ int run_spec_environment(const RunSpec *spec, char *const *caller, RunStrings *o
     if (spec->gui && strcmp(spec->gui, "host") && !failed) {
         failed = set(out, "XDG_RUNTIME_DIR=" RUN_DISPLAY_RUNTIME_DIR);
         if (!failed) failed = set(out, "WAYLAND_DISPLAY=" RUN_DISPLAY_WAYLAND);
+        if (!failed) failed = set(out, "DISPLAY=:0");
     }
     if (spec->gpu && !failed) failed = set(out, "LD_LIBRARY_PATH=/usr/lib/vmia");
     for (size_t i = 0; i < spec->env.count && !failed; ++i) {

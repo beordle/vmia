@@ -65,6 +65,7 @@ enum {
 typedef struct {
     void *ctx;
     void (*on_pointer_motion)(void *ctx, uint32_t win_id, double x, double y, uint32_t time_ms);
+    void (*on_pointer_relative)(void *ctx, uint32_t win_id, double dx, double dy, uint32_t time_ms);
     void (*on_pointer_button)(void *ctx, uint32_t win_id, uint32_t linux_button, uint32_t pressed, uint32_t time_ms);
     void (*on_pointer_axis)(void *ctx, uint32_t win_id, uint32_t axis, double value, uint32_t time_ms);
     void (*on_scroll_precise)(void *ctx, uint32_t win_id, double dx, double dy, uint32_t phase,
@@ -83,6 +84,12 @@ typedef struct {
     void (*on_configure)(void *ctx, uint32_t win_id, int32_t width, int32_t height, int maximized, int resizing);
     void (*on_close)(void *ctx, uint32_t win_id);
     void (*on_clipboard_changed)(void *ctx);
+    // Optional: deliver a host file drop (text/uri-list, CRLF-separated) via wl_data_device DnD.
+    void (*on_drop_files)(void *ctx, uint32_t win_id, double x, double y, const char *uri_list);
+    // Optional: notify all clients of a host display DPI/scale or screen-size change.
+    void (*on_scale_changed)(void *ctx, int32_t scale, int32_t width, int32_t height);
+    // Optional: deliver a host-offloaded WebView event (UTF-8 JSON) back to the guest shim.
+    void (*on_webview_event)(void *ctx, const char *json, size_t len);
 } HostDisplayCallbacks;
 
 typedef struct {
@@ -112,11 +119,20 @@ typedef struct {
     // Optional: the window has the whole screen (its content is the screen's size), or no longer.
     void (*win_set_fullscreen)(void *ctx, uint32_t win_id, int fullscreen);
     void (*win_set_ime_cursor_rect)(void *ctx, uint32_t win_id, int32_t x, int32_t y, int32_t w, int32_t h);
+    // Optional: Wayland wp_cursor_shape_device_v1::shape (0 = hide cursor, 1 = default, 9 = text/I-beam, etc.).
+    void (*win_set_cursor_shape)(void *ctx, uint32_t win_id, uint32_t shape);
+    // Optional: zwp_pointer_constraints_v1 pointer lock/confine state (1 = locked, 0 = unlocked).
+    void (*win_set_pointer_lock)(void *ctx, uint32_t win_id, int locked);
     // Pixels are little-endian ARGB8888 (memory order B, G, R, A) or XRGB8888 (B, G, R, X).
     // `scale` is the Wayland buffer_scale (1 or 2 for Retina HiDPI).
     void (*win_present_argb)(void *ctx, uint32_t win_id, const void *pixels,
                              int32_t width, int32_t height, int32_t stride,
                              int32_t scale, int has_alpha);
+    // Optional: same as win_present_argb, plus clamped buffer-space damage rect (dx, dy, dw, dh).
+    void (*win_present_argb_damage)(void *ctx, uint32_t win_id, const void *pixels,
+                                    int32_t width, int32_t height, int32_t stride,
+                                    int32_t scale, int has_alpha,
+                                    int32_t dx, int32_t dy, int32_t dw, int32_t dh);
     // Optional: zero-copy presentation of a virtio-gpu resource (from zwp_linux_dmabuf_v1).
     void (*win_present_gpu)(void *ctx, uint32_t win_id, uint32_t gpu_resource,
                             int32_t width, int32_t height, int32_t scale, int has_alpha);
@@ -125,8 +141,15 @@ typedef struct {
     // Bidirectional host clipboard (UTF-8). clipboard_get_text returns heap buffer caller frees.
     void (*clipboard_set_text)(void *ctx, const char *utf8, size_t len);
     char *(*clipboard_get_text)(void *ctx, size_t *out_len);
+    // Optional: bidirectional rich clipboard (e.g. "image/png"). clipboard_get_mime returns heap buffer caller frees.
+    void (*clipboard_set_mime)(void *ctx, const char *mime, const void *data, size_t len);
+    void *(*clipboard_get_mime)(void *ctx, const char *mime, size_t *out_len);
+    // Optional: zwp_idle_inhibit_manager_v1 active state (1 = prevent display sleep, 0 = allow).
+    void (*set_idle_inhibit)(void *ctx, int active);
     // Optional: open an external HTTP/HTTPS URL on the host when running with a GUI.
     void (*open_url)(void *ctx, const char *url);
+    // Optional: forward a guest-originated WebView command (UTF-8 JSON) to the host browser iframe manager.
+    void (*webview_cmd)(void *ctx, const char *json, size_t len);
 } HostDisplayHal;
 
 #ifdef __cplusplus

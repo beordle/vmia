@@ -350,6 +350,7 @@ host/nommu/paged_space.c
 include host/wasm
 host/wasm/memory.c
 host/wasm/host_net.c
+host/wasm/hostfs.c
 host/common/offline_net.c
 host/wasm/audio.c
 
@@ -930,12 +931,16 @@ host/win32/audio_winmm.c
 
 target guest-glesv2: guest-glesv2
 target guest-egl: guest-egl
+target guest-gl: guest-gl
 
 [guest-glesv2]
 guest/gles/gles2.c
 
 [guest-egl]
 guest/gles/egl.c
+
+[guest-gl]
+guest/gles/glx.c
 
 [virglrenderer]
 include third_party/virglrenderer
@@ -1224,6 +1229,8 @@ worker/wasm_aarch64.c
 [display-kernel]
 display/wayland.c
 display/wayland_kernel.c
+display/x11.c
+display/x11_kernel.c
 
 # The WebAssembly host's display: windows and pixels to the embedder, input from it.
 [display-wasm]

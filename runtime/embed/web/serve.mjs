@@ -41,14 +41,22 @@ const types = {
   '.sh': 'text/plain; charset=utf-8',
   '.ps1': 'text/plain; charset=utf-8',
   '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
   '.svg': 'image/svg+xml',
   '.ico': 'image/x-icon',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.ttf': 'font/ttf',
+  '.otf': 'font/otf',
 };
 
-const usage = 'usage: node serve.mjs DIR [--port PORT] [--host HOST] [--cos DIR] [--shared DIR] [--no-isolation] ' +
+const usage = 'usage: node serve.mjs DIR [--port PORT] [--host HOST] [--cos DIR] [--guest-fs DIR] [--shared DIR] [--no-isolation] ' +
   '[--ticket-secret-file FILE] [--site-json FILE]';
 const args = process.argv.slice(2);
-let root = null, cosDir = null, sharedDir = null, port = 8080, host = '127.0.0.1', isolation = true;
+let root = null, cosDir = null, guestFsDir = null, sharedDir = null, port = 8080, host = '127.0.0.1', isolation = true;
 let ticketSecret = null, siteJson = null;
 while (args.length) {
   const word = args.shift();
@@ -56,6 +64,7 @@ while (args.length) {
   else if (word === '--shared') sharedDir = resolve(args.shift());
   else if (word === '--host') host = args.shift();
   else if (word === '--cos') cosDir = resolve(args.shift());
+  else if (word === '--guest-fs') guestFsDir = resolve(args.shift());
   else if (word === '--no-isolation') isolation = false;
   else if (word === '--ticket-secret-file') ticketSecret = readFileSync(args.shift(), 'utf8').trim();
   else if (word === '--site-json') siteJson = resolve(args.shift());
@@ -218,6 +227,55 @@ const server = createServer((request, response) => {
   if (path === '/site.json' && siteJson) {
     const stat = statSync(siteJson);
     return serveFileWithRange(request, response, headers, siteJson, stat, types['.json']);
+  }
+
+  // Host-offloaded WebView same-origin static files: /guest-fs/<abs-guest-path>
+  if (path.startsWith('/guest-fs/') && guestFsDir) {
+    const rel = path.slice('/guest-fs/'.length);
+    const full = resolve(guestFsDir, rel);
+    if (full !== guestFsDir && !full.startsWith(guestFsDir + sep)) return fail(403, 'forbidden');
+    let stat;
+    try { stat = statSync(full); } catch { return fail(404, 'not found'); }
+    if (!stat.isFile()) return fail(404, 'not found');
+    const ext = extname(full).toLowerCase();
+    const mime = types[ext] ?? 'application/octet-stream';
+    const wvHeaders = {
+      'Cache-Control': 'no-cache',
+      'Content-Type': mime,
+      'Cross-Origin-Resource-Policy': 'same-origin',
+      'Content-Security-Policy': "default-src * 'unsafe-inline' 'unsafe-eval' data: blob:; frame-ancestors 'self'",
+    };
+    if (isolation) {
+      wvHeaders['Cross-Origin-Opener-Policy'] = 'same-origin';
+      wvHeaders['Cross-Origin-Embedder-Policy'] = 'require-corp';
+    }
+    if (ext === '.html' || ext === '.htm') {
+      const shim = `<script>(function(){var cfg={};try{cfg=JSON.parse(window.name||'{}');}catch{}` +
+        `var vid=cfg.vmiaWv|0;if(!vid){var m=/^vmia-wv-(\\d+)$/.exec(window.name||'');vid=m?+m[1]:0;}` +
+        `var parentPost=window.parent.postMessage.bind(window.parent);` +
+        `function setUa(u){if(!u)return;try{Object.defineProperty(navigator,'userAgent',{get:function(){return u;},configurable:true});}catch{}}` +
+        `if(cfg.ua)setUa(cfg.ua);` +
+        `Object.defineProperty(window,'__vmiaSetUa',{value:setUa,configurable:true});` +
+        `function mk(h){return{postMessage:function(v){var isObj=v!==null&&typeof v==='object';` +
+        `var s=isObj?JSON.stringify(v):String(v==null?'':v);` +
+        `parentPost({type:'vmia-wv-msg',id:vid,handler:h,isObj:isObj?1:0,val:s},'*');}};}` +
+        `var handlers=new Proxy({},{get:function(t,k){if(typeof k==='string'&&!(k in t))t[k]=mk(k);return t[k];}});` +
+        `window.webkit={messageHandlers:handlers};` +
+        `function runEval(req,code){var res,isObj=0;try{res=(0,eval)(code);}catch(err){res='';}` +
+        `if(res!==null&&typeof res==='object'){isObj=1;try{res=JSON.stringify(res);}catch{res='';}}else{res=res==null?'':String(res);}` +
+        `if(req)parentPost({type:'vmia-wv-res',req:req,isObj:isObj,val:res},'*');}` +
+        `Object.defineProperty(window,'__vmiaEval',{value:runEval,configurable:true});` +
+        `if(Array.isArray(cfg.scripts)){for(var i=0;i<cfg.scripts.length;++i){try{(0,eval)(cfg.scripts[i]);}catch{}}}` +
+        `window.addEventListener('message',function(e){var d=e.data;if(!d||d.type!=='vmia-wv-eval')return;runEval(d.req,d.code);});})();</script>`;
+      let html = readFileSync(full, 'utf8');
+      if (/<head[^>]*>/i.test(html)) html = html.replace(/<head[^>]*>/i, m => m + shim);
+      else html = shim + html;
+      const body = Buffer.from(html, 'utf8');
+      wvHeaders['Content-Length'] = body.length;
+      response.writeHead(200, wvHeaders);
+      return response.end(body);
+    }
+    return serveFileWithRange(request, response, wvHeaders, full, stat, mime);
   }
 
   if (path === '/s' || path.startsWith('/s/')) {

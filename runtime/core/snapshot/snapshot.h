@@ -431,6 +431,9 @@ typedef struct KernelSnapshotSave {
     // When nonzero, compress 64 KiB page runs with built-in LZ4 (SNAPSHOT_PAGES_COMPRESSED)
     // whenever compression shrinks the section; falls back to RAW SNAPSHOT_PAGES otherwise.
     int compress_blocks;
+    // When nonzero, stream compressed/raw page sections directly to the writer without
+    // buffering all Tier-1/2 cold pages in an in-memory SnapshotBuffer (avoids wasm32 OOM).
+    int stream_direct;
 #ifdef VMIA_HANDOFF_PROFILE
     long long match_ns, compress_ns, matched_bytes, compressed_input, reused_bytes;
 #endif

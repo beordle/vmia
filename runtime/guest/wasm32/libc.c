@@ -49,6 +49,9 @@
 __attribute__((import_module("vmia"), import_name("syscall")))
 extern int64_t vmia_syscall(int64_t nr, int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5);
 
+__attribute__((import_module("vmia"), import_name("syscall_noblock")))
+extern int64_t vmia_syscall_noblock(int64_t nr, int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5);
+
 // Linux asm-generic / aarch64 syscall numbers (shared with VMIA core/ via GUEST_AARCH64).
 enum {
     NR_GETCWD = 17,
@@ -567,14 +570,14 @@ int openat(int dirfd, const char *path, int flags, ...) {
     if (flags & O_CREAT) {
         va_list ap; va_start(ap, flags); mode = (mode_t)va_arg(ap, unsigned); va_end(ap);
     }
-    return (int)sys_ret(vmia_syscall(NR_OPENAT, dirfd, (int64_t)(uintptr_t)path, flags, mode, 0, 0));
+    return (int)sys_ret(vmia_syscall_noblock(NR_OPENAT, dirfd, (int64_t)(uintptr_t)path, flags, mode, 0, 0));
 }
 int open(const char *path, int flags, ...) {
     mode_t mode = 0;
     if (flags & O_CREAT) {
         va_list ap; va_start(ap, flags); mode = (mode_t)va_arg(ap, unsigned); va_end(ap);
     }
-    return (int)sys_ret(vmia_syscall(NR_OPENAT, AT_FDCWD, (int64_t)(uintptr_t)path, flags, mode, 0, 0));
+    return (int)sys_ret(vmia_syscall_noblock(NR_OPENAT, AT_FDCWD, (int64_t)(uintptr_t)path, flags, mode, 0, 0));
 }
 ssize_t read(int fd, void *buf, size_t count) {
     return (ssize_t)sys_ret(vmia_syscall(NR_READ, fd, (int64_t)(uintptr_t)buf, (int64_t)count, 0, 0, 0));
@@ -589,7 +592,7 @@ ssize_t pwrite(int fd, const void *buf, size_t count, off_t offset) {
     return (ssize_t)sys_ret(vmia_syscall(NR_PWRITE64, fd, (int64_t)(uintptr_t)buf, (int64_t)count, offset, 0, 0));
 }
 int ftruncate(int fd, off_t length) {
-    return (int)sys_ret(vmia_syscall(NR_FTRUNCATE, fd, length, 0, 0, 0, 0));
+    return (int)sys_ret(vmia_syscall_noblock(NR_FTRUNCATE, fd, length, 0, 0, 0, 0));
 }
 int fcntl(int fd, int cmd, ...) {
     int64_t arg = 0;
@@ -599,7 +602,7 @@ int fcntl(int fd, int cmd, ...) {
         arg = va_arg(ap, intptr_t);
         va_end(ap);
     }
-    return (int)sys_ret(vmia_syscall(NR_FCNTL, fd, cmd, arg, 0, 0, 0));
+    return (int)sys_ret(vmia_syscall_noblock(NR_FCNTL, fd, cmd, arg, 0, 0, 0));
 }
 int ioctl(int fd, unsigned long request, ...) {
     va_list ap;
@@ -903,17 +906,17 @@ int unsetenv(const char *name) {
     }
     return 0;
 }
-int close(int fd) { return (int)sys_ret(vmia_syscall(NR_CLOSE, fd, 0, 0, 0, 0, 0)); }
+int close(int fd) { return (int)sys_ret(vmia_syscall_noblock(NR_CLOSE, fd, 0, 0, 0, 0, 0)); }
 off_t lseek(int fd, off_t offset, int whence) {
-    return (off_t)sys_ret(vmia_syscall(NR_LSEEK, fd, offset, whence, 0, 0, 0));
+    return (off_t)sys_ret(vmia_syscall_noblock(NR_LSEEK, fd, offset, whence, 0, 0, 0));
 }
-int dup(int oldfd) { return (int)sys_ret(vmia_syscall(NR_DUP, oldfd, 0, 0, 0, 0, 0)); }
+int dup(int oldfd) { return (int)sys_ret(vmia_syscall_noblock(NR_DUP, oldfd, 0, 0, 0, 0, 0)); }
 int dup2(int oldfd, int newfd) {
     if (oldfd == newfd) {
         if (fcntl(oldfd, F_GETFL) < 0) { errno = EBADF; return -1; }
         return newfd;
     }
-    return (int)sys_ret(vmia_syscall(NR_DUP3, oldfd, newfd, 0, 0, 0, 0));
+    return (int)sys_ret(vmia_syscall_noblock(NR_DUP3, oldfd, newfd, 0, 0, 0, 0));
 }
 typedef struct {
     uint64_t st_dev;
@@ -959,27 +962,27 @@ static void vmia_copy_stat(struct stat *dst, const vmia_linux_stat64_t *src) {
 
 int stat(const char *path, struct stat *st) {
     vmia_linux_stat64_t kst;
-    int r = (int)sys_ret(vmia_syscall(NR_NEWFSTATAT, AT_FDCWD, (int64_t)(uintptr_t)path, (int64_t)(uintptr_t)&kst, 0, 0, 0));
+    int r = (int)sys_ret(vmia_syscall_noblock(NR_NEWFSTATAT, AT_FDCWD, (int64_t)(uintptr_t)path, (int64_t)(uintptr_t)&kst, 0, 0, 0));
     if (r == 0 && st) vmia_copy_stat(st, &kst);
     return r;
 }
 int lstat(const char *path, struct stat *st) {
     vmia_linux_stat64_t kst;
-    int r = (int)sys_ret(vmia_syscall(NR_NEWFSTATAT, AT_FDCWD, (int64_t)(uintptr_t)path, (int64_t)(uintptr_t)&kst, AT_SYMLINK_NOFOLLOW, 0, 0));
+    int r = (int)sys_ret(vmia_syscall_noblock(NR_NEWFSTATAT, AT_FDCWD, (int64_t)(uintptr_t)path, (int64_t)(uintptr_t)&kst, AT_SYMLINK_NOFOLLOW, 0, 0));
     if (r == 0 && st) vmia_copy_stat(st, &kst);
     return r;
 }
 int fstat(int fd, struct stat *st) {
     vmia_linux_stat64_t kst;
-    int r = (int)sys_ret(vmia_syscall(NR_FSTAT, fd, (int64_t)(uintptr_t)&kst, 0, 0, 0, 0));
+    int r = (int)sys_ret(vmia_syscall_noblock(NR_FSTAT, fd, (int64_t)(uintptr_t)&kst, 0, 0, 0, 0));
     if (r == 0 && st) vmia_copy_stat(st, &kst);
     return r;
 }
 int mkdir(const char *path, mode_t mode) {
-    return (int)sys_ret(vmia_syscall(NR_MKDIRAT, AT_FDCWD, (int64_t)(uintptr_t)path, mode, 0, 0, 0));
+    return (int)sys_ret(vmia_syscall_noblock(NR_MKDIRAT, AT_FDCWD, (int64_t)(uintptr_t)path, mode, 0, 0, 0));
 }
 int chmod(const char *path, mode_t mode) {
-    return (int)sys_ret(vmia_syscall(NR_FCHMODAT, AT_FDCWD, (int64_t)(uintptr_t)path, mode, 0, 0, 0));
+    return (int)sys_ret(vmia_syscall_noblock(NR_FCHMODAT, AT_FDCWD, (int64_t)(uintptr_t)path, mode, 0, 0, 0));
 }
 mode_t umask(mode_t mask) {
     static mode_t g_umask = 022;
@@ -1005,13 +1008,13 @@ char *mkdtemp(char *tmpl) {
     return NULL;
 }
 int rmdir(const char *path) {
-    return (int)sys_ret(vmia_syscall(NR_UNLINKAT, AT_FDCWD, (int64_t)(uintptr_t)path, AT_REMOVEDIR, 0, 0, 0));
+    return (int)sys_ret(vmia_syscall_noblock(NR_UNLINKAT, AT_FDCWD, (int64_t)(uintptr_t)path, AT_REMOVEDIR, 0, 0, 0));
 }
 int unlink(const char *path) {
-    return (int)sys_ret(vmia_syscall(NR_UNLINKAT, AT_FDCWD, (int64_t)(uintptr_t)path, 0, 0, 0, 0));
+    return (int)sys_ret(vmia_syscall_noblock(NR_UNLINKAT, AT_FDCWD, (int64_t)(uintptr_t)path, 0, 0, 0, 0));
 }
 int rename(const char *oldpath, const char *newpath) {
-    return (int)sys_ret(vmia_syscall(NR_RENAMEAT, AT_FDCWD, (int64_t)(uintptr_t)oldpath,
+    return (int)sys_ret(vmia_syscall_noblock(NR_RENAMEAT, AT_FDCWD, (int64_t)(uintptr_t)oldpath,
                                      AT_FDCWD, (int64_t)(uintptr_t)newpath, 0, 0));
 }
 int remove(const char *path) {
@@ -1020,19 +1023,19 @@ int remove(const char *path) {
 }
 int chdir(const char *path) { return (int)sys_ret(vmia_syscall(NR_CHDIR, (int64_t)(uintptr_t)path, 0, 0, 0, 0, 0)); }
 char *getcwd(char *buf, size_t size) {
-    int64_t r = sys_ret(vmia_syscall(NR_GETCWD, (int64_t)(uintptr_t)buf, (int64_t)size, 0, 0, 0, 0));
+    int64_t r = sys_ret(vmia_syscall_noblock(NR_GETCWD, (int64_t)(uintptr_t)buf, (int64_t)size, 0, 0, 0, 0));
     return r < 0 ? NULL : buf;
 }
 int access(const char *path, int mode) {
-    return (int)sys_ret(vmia_syscall(NR_FACCESSAT, AT_FDCWD, (int64_t)(uintptr_t)path, mode, 0, 0, 0));
+    return (int)sys_ret(vmia_syscall_noblock(NR_FACCESSAT, AT_FDCWD, (int64_t)(uintptr_t)path, mode, 0, 0, 0));
 }
-pid_t getpid(void) { return (pid_t)vmia_syscall(NR_GETPID, 0, 0, 0, 0, 0, 0); }
+pid_t getpid(void) { return (pid_t)vmia_syscall_noblock(NR_GETPID, 0, 0, 0, 0, 0, 0); }
 pid_t fork(void) { return (pid_t)sys_ret(vmia_syscall(NR_CLONE, SIGCHLD, 0, 0, 0, 0, 0)); }
 int pipe(int fds[2]) { return (int)sys_ret(vmia_syscall(NR_PIPE2, (int64_t)(uintptr_t)fds, 0, 0, 0, 0, 0)); }
 pid_t waitpid(pid_t pid, int *status, int options) {
     return (pid_t)sys_ret(vmia_syscall(NR_WAIT4, pid, (int64_t)(uintptr_t)status, options, 0, 0, 0));
 }
-int uname(struct utsname *buf) { return (int)sys_ret(vmia_syscall(NR_UNAME, (int64_t)(uintptr_t)buf, 0, 0, 0, 0, 0)); }
+int uname(struct utsname *buf) { return (int)sys_ret(vmia_syscall_noblock(NR_UNAME, (int64_t)(uintptr_t)buf, 0, 0, 0, 0, 0)); }
 // WASI <time.h> defines CLOCK_REALTIME / CLOCK_MONOTONIC as pointers to these globals.
 // Mapping them here allows unmodified C++ code (e.g. std::chrono) compiled with wasm32-wasi
 // headers to call clock_gettime() cleanly on VMIA's Linux core without any WASI runtime.
@@ -1048,7 +1051,7 @@ int clock_gettime(clockid_t clk_id, struct timespec *tp) {
     else if ((uintptr_t)clk_id == (uintptr_t)&_CLOCK_PROCESS_CPUTIME_ID) linux_clk = 2;
     else if ((uintptr_t)clk_id == (uintptr_t)&_CLOCK_THREAD_CPUTIME_ID) linux_clk = 3;
     vmia_linux_timespec64_t kts = {0, 0};
-    int r = (int)sys_ret(vmia_syscall(NR_CLOCK_GETTIME, linux_clk, (int64_t)(uintptr_t)&kts, 0, 0, 0, 0));
+    int r = (int)sys_ret(vmia_syscall_noblock(NR_CLOCK_GETTIME, linux_clk, (int64_t)(uintptr_t)&kts, 0, 0, 0, 0));
     if (r == 0 && tp) {
         tp->tv_sec = kts.tv_sec;
         tp->tv_nsec = (long)kts.tv_nsec;
@@ -1766,15 +1769,15 @@ FILE *tmpfile(void) {
 }
 
 int link(const char *oldpath, const char *newpath) {
-    return (int)sys_ret(vmia_syscall(NR_LINKAT, AT_FDCWD, (int64_t)(uintptr_t)oldpath, AT_FDCWD, (int64_t)(uintptr_t)newpath, 0, 0));
+    return (int)sys_ret(vmia_syscall_noblock(NR_LINKAT, AT_FDCWD, (int64_t)(uintptr_t)oldpath, AT_FDCWD, (int64_t)(uintptr_t)newpath, 0, 0));
 }
 
 int symlink(const char *target, const char *linkpath) {
-    return (int)sys_ret(vmia_syscall(NR_SYMLINKAT, (int64_t)(uintptr_t)target, AT_FDCWD, (int64_t)(uintptr_t)linkpath, 0, 0, 0));
+    return (int)sys_ret(vmia_syscall_noblock(NR_SYMLINKAT, (int64_t)(uintptr_t)target, AT_FDCWD, (int64_t)(uintptr_t)linkpath, 0, 0, 0));
 }
 
 ssize_t readlink(const char *pathname, char *buf, size_t bufsiz) {
-    return (ssize_t)sys_ret(vmia_syscall(NR_READLINKAT, AT_FDCWD, (int64_t)(uintptr_t)pathname, (int64_t)(uintptr_t)buf, (int64_t)bufsiz, 0, 0));
+    return (ssize_t)sys_ret(vmia_syscall_noblock(NR_READLINKAT, AT_FDCWD, (int64_t)(uintptr_t)pathname, (int64_t)(uintptr_t)buf, (int64_t)bufsiz, 0, 0));
 }
 
 char *realpath(const char *path, char *resolved_path) {
@@ -2490,7 +2493,7 @@ int kill(pid_t pid, int sig) {
 
 int fstatat(int dirfd, const char *path, struct stat *st, int flags) {
     uint8_t kst[128];
-    int64_t r = sys_ret(vmia_syscall(NR_NEWFSTATAT, dirfd, (int64_t)(uintptr_t)path, (int64_t)(uintptr_t)kst, flags, 0, 0));
+    int64_t r = sys_ret(vmia_syscall_noblock(NR_NEWFSTATAT, dirfd, (int64_t)(uintptr_t)path, (int64_t)(uintptr_t)kst, flags, 0, 0));
     if (r < 0) return -1;
     if (st) {
         memset(st, 0, sizeof(*st));
@@ -2515,11 +2518,11 @@ int fstatat(int dirfd, const char *path, struct stat *st, int flags) {
     return 0;
 }
 
-pid_t getppid(void) { return (pid_t)sys_ret(vmia_syscall(NR_GETPPID, 0, 0, 0, 0, 0, 0)); }
-uid_t getuid(void)  { return (uid_t)sys_ret(vmia_syscall(NR_GETUID, 0, 0, 0, 0, 0, 0)); }
-uid_t geteuid(void) { return (uid_t)sys_ret(vmia_syscall(NR_GETEUID, 0, 0, 0, 0, 0, 0)); }
-gid_t getgid(void)  { return (gid_t)sys_ret(vmia_syscall(NR_GETGID, 0, 0, 0, 0, 0, 0)); }
-gid_t getegid(void) { return (gid_t)sys_ret(vmia_syscall(NR_GETEGID, 0, 0, 0, 0, 0, 0)); }
+pid_t getppid(void) { return (pid_t)sys_ret(vmia_syscall_noblock(NR_GETPPID, 0, 0, 0, 0, 0, 0)); }
+uid_t getuid(void)  { return (uid_t)sys_ret(vmia_syscall_noblock(NR_GETUID, 0, 0, 0, 0, 0, 0)); }
+uid_t geteuid(void) { return (uid_t)sys_ret(vmia_syscall_noblock(NR_GETEUID, 0, 0, 0, 0, 0, 0)); }
+gid_t getgid(void)  { return (gid_t)sys_ret(vmia_syscall_noblock(NR_GETGID, 0, 0, 0, 0, 0, 0)); }
+gid_t getegid(void) { return (gid_t)sys_ret(vmia_syscall_noblock(NR_GETEGID, 0, 0, 0, 0, 0, 0)); }
 int isatty(int fd) {
     if (fd < 0) { errno = EBADF; return 0; }
     unsigned char termios_buf[64];

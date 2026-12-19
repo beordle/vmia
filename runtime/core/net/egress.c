@@ -169,9 +169,9 @@ static void route_of(const KernelEgressConfig *config, KernelEgressTransport tra
                      KernelEgressRoute *route, int audited) {
     const KernelNetEndpoint asked = *destination;
     *route = (KernelEgressRoute){.action = config->action, .error = config->error, .proxy = &config->proxy};
-    // An HTTP proxy carries TCP connections only: UDP has no route outside through it. Nor through
-    // a Wisp relay, whose UDP streams the host does not open (refactor/40-wisp.md).
-    if (route->action == KERNEL_EGRESS_PROXY && config->proxy.kind != KERNEL_PROXY_SOCKS5 &&
+    // An HTTP proxy carries TCP connections only: UDP has no route outside through it.
+    // SOCKS5 (UDP ASSOCIATE) and Wisp (stream type 0x02) carry outbound UDP datagrams.
+    if (route->action == KERNEL_EGRESS_PROXY && config->proxy.kind == KERNEL_PROXY_HTTP &&
         transport == KERNEL_EGRESS_DATAGRAM)
         *route = (KernelEgressRoute){.action = KERNEL_EGRESS_REFUSE, .error = LINUX_ENETUNREACH};
     KernelDnsMapping mapping = {.address = kernel_net_endpoint_address(destination)};

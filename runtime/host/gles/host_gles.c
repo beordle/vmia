@@ -55,11 +55,26 @@ typedef struct {
 } GlesResource;
 
 typedef struct {
+    uint32_t target;
+    uint8_t *cmd;
+    size_t len;
+    size_t cap;
+} GlesSavedCmd;
+
+typedef struct {
     uint32_t id;
     int is_gles;
     uintptr_t gl_handle;
     uint32_t reply_res_id;
     GlesNameMap buffers, textures, renderbuffers, framebuffers, vaos, programs;
+    uint32_t bound_array_buf, bound_elem_buf, bound_tex_2d;
+    GlesSavedCmd *buf_cmds;
+    size_t buf_cmds_cap;
+    GlesSavedCmd *tex_cmds;
+    size_t tex_cmds_cap;
+    uint8_t *journal;
+    size_t journal_len, journal_cap;
+    int replaying;
 } GlesContext;
 
 struct HostGles {
@@ -111,6 +126,7 @@ static const unsigned char *rd_view(CmdReader *r, size_t n) {
 }
 
 static int write_reply(HostGles *g, GlesContext *c, const void *data, size_t len) {
+    if (c->replaying) return 0;
     GlesResource *res = find_resource(g, c->reply_res_id);
     if (!res || !res->backing || len > res->size) return -LINUX_EINVAL;
     memcpy(res->backing, data, len);
@@ -118,6 +134,7 @@ static int write_reply(HostGles *g, GlesContext *c, const void *data, size_t len
 }
 
 static int write_reply_u32_bytes(HostGles *g, GlesContext *c, const void *data, uint32_t len) {
+    if (c->replaying) return 0;
     GlesResource *res = find_resource(g, c->reply_res_id);
     if (!res || !res->backing || (uint64_t)len + 4 > res->size) return -LINUX_EINVAL;
     memcpy(res->backing, &len, 4);
@@ -479,6 +496,55 @@ static int exec_one(HostGles *g, GlesContext *c, uint32_t op, CmdReader *r) {
         if (a->uniform_matrix4fv) a->uniform_matrix4fv(actx, loc, count, (uint8_t)(transpose != 0), (const float *)v);
         return 0;
     }
+    case GLES_OP_UNIFORM_MATRIX3FV: {
+        int32_t loc, count;
+        uint32_t transpose;
+        if (rd_i32(r, &loc) || rd_i32(r, &count) || rd_u32(r, &transpose) || count < 0 || count > 256)
+            return -LINUX_EINVAL;
+        const unsigned char *v = rd_view(r, (size_t)count * 9 * sizeof(float));
+        if (!v) return -LINUX_EINVAL;
+        if (a->uniform_matrix3fv) a->uniform_matrix3fv(actx, loc, count, (uint8_t)(transpose != 0), (const float *)v);
+        return 0;
+    }
+    case GLES_OP_DEPTH_MASK: {
+        uint32_t flag;
+        if (rd_u32(r, &flag)) return -LINUX_EINVAL;
+        if (a->depth_mask) a->depth_mask(actx, (uint8_t)(flag != 0));
+        return 0;
+    }
+    case GLES_OP_COLOR_MASK: {
+        uint32_t cr, cg, cb, ca;
+        if (rd_u32(r, &cr) || rd_u32(r, &cg) || rd_u32(r, &cb) || rd_u32(r, &ca)) return -LINUX_EINVAL;
+        if (a->color_mask) a->color_mask(actx, (uint8_t)(cr != 0), (uint8_t)(cg != 0), (uint8_t)(cb != 0), (uint8_t)(ca != 0));
+        return 0;
+    }
+    case GLES_OP_VERTEX_ATTRIB_DIVISOR: {
+        uint32_t idx, div;
+        if (rd_u32(r, &idx) || rd_u32(r, &div)) return -LINUX_EINVAL;
+        if (a->vertex_attrib_divisor) a->vertex_attrib_divisor(actx, idx, div);
+        return 0;
+    }
+    case GLES_OP_DRAW_ELEMENTS_INSTANCED: {
+        uint32_t mode, type;
+        int32_t count, primcount;
+        uint64_t offset;
+        if (rd_u32(r, &mode) || rd_i32(r, &count) || rd_u32(r, &type) || rd_u64(r, &offset) || rd_i32(r, &primcount))
+            return -LINUX_EINVAL;
+        if (a->draw_elements_instanced) a->draw_elements_instanced(actx, mode, count, type, offset, primcount);
+        else if (a->draw_elements && primcount >= 1) a->draw_elements(actx, mode, count, type, offset);
+        return 0;
+    }
+    case GLES_OP_BLIT_FRAMEBUFFER: {
+        int32_t sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1;
+        uint32_t mask, filter;
+        if (rd_i32(r, &sx0) || rd_i32(r, &sy0) || rd_i32(r, &sx1) || rd_i32(r, &sy1) ||
+            rd_i32(r, &dx0) || rd_i32(r, &dy0) || rd_i32(r, &dx1) || rd_i32(r, &dy1) ||
+            rd_u32(r, &mask) || rd_u32(r, &filter))
+            return -LINUX_EINVAL;
+        if (a->blit_framebuffer)
+            a->blit_framebuffer(actx, sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, mask, filter);
+        return 0;
+    }
     case GLES_OP_GEN_BUFFERS: return exec_gen_ids(r, &c->buffers, actx, a->gen_buffers);
     case GLES_OP_DELETE_BUFFERS: return exec_del_ids(r, &c->buffers, actx, a->delete_buffers);
     case GLES_OP_BIND_BUFFER: {
@@ -664,6 +730,7 @@ static int gpu_capset(void *ctx, uint32_t id, uint32_t version, void *out, uint3
 
 static int gpu_context_create(void *ctx, uint32_t context, uint32_t capset, const char *name) {
     HostGles *g = ctx;
+    if (find_context(g, context)) return 0;
     if (g->context_count == g->context_cap) {
         size_t next = g->context_cap ? g->context_cap * 2 : 8;
         GlesContext *grown = realloc(g->contexts, next * sizeof(*grown));
@@ -703,6 +770,17 @@ static void gpu_context_destroy(void *ctx, uint32_t context) {
             name_map_free(&c->framebuffers);
             name_map_free(&c->vaos);
             name_map_free(&c->programs);
+            for (size_t k = 0; k < c->buf_cmds_cap; ++k) free(c->buf_cmds[k].cmd);
+            free(c->buf_cmds);
+            c->buf_cmds = NULL;
+            c->buf_cmds_cap = 0;
+            for (size_t k = 0; k < c->tex_cmds_cap; ++k) free(c->tex_cmds[k].cmd);
+            free(c->tex_cmds);
+            c->tex_cmds = NULL;
+            c->tex_cmds_cap = 0;
+            free(c->journal);
+            c->journal = NULL;
+            c->journal_len = c->journal_cap = 0;
         } else if (g->has_fallback) {
             g->fallback.context_destroy(g->fallback.ctx, context);
         }
@@ -768,6 +846,224 @@ static int gpu_transfer(void *ctx, uint32_t context, uint32_t resource, int to_h
     return 0;
 }
 
+static void saved_cmd_replace(GlesSavedCmd **arr, size_t *cap, uint32_t gid, uint32_t target,
+                              const unsigned char *cmd, uint32_t len) {
+    if (!gid || gid > (1u << 18) || !len || len > (32u << 20)) return;
+    if (gid >= *cap) {
+        size_t next = *cap ? *cap * 2 : 64;
+        while (next <= gid) next *= 2;
+        if (next > (1u << 18)) next = (size_t)gid + 1;
+        GlesSavedCmd *grown = realloc(*arr, next * sizeof(*grown));
+        if (!grown) return;
+        memset(grown + *cap, 0, (next - *cap) * sizeof(*grown));
+        *arr = grown;
+        *cap = next;
+    }
+    uint8_t *copy = malloc(len);
+    if (!copy) return;
+    memcpy(copy, cmd, len);
+    free((*arr)[gid].cmd);
+    (*arr)[gid].target = target;
+    (*arr)[gid].cmd = copy;
+    (*arr)[gid].len = len;
+    (*arr)[gid].cap = len;
+}
+
+static void saved_cmd_append(GlesSavedCmd **arr, size_t *cap, uint32_t gid, uint32_t target,
+                             const unsigned char *cmd, uint32_t len) {
+    enum { MAX_SAVED_CMD_BYTES = 16u << 20 };
+    if (!gid || gid >= *cap || !(*arr)[gid].cmd || !len || (*arr)[gid].len > MAX_SAVED_CMD_BYTES - len) return;
+    size_t need = (*arr)[gid].len + len;
+    if (need > (*arr)[gid].cap) {
+        size_t next = (*arr)[gid].cap ? (*arr)[gid].cap * 2 : 4096;
+        while (next < need) next *= 2;
+        if (next > MAX_SAVED_CMD_BYTES) next = MAX_SAVED_CMD_BYTES;
+        uint8_t *grown = realloc((*arr)[gid].cmd, next);
+        if (!grown) return;
+        (*arr)[gid].cmd = grown;
+        (*arr)[gid].cap = next;
+    }
+    memcpy((*arr)[gid].cmd + (*arr)[gid].len, cmd, len);
+    (*arr)[gid].len = need;
+    if (!(*arr)[gid].target) (*arr)[gid].target = target;
+}
+
+static void saved_cmd_clear(GlesSavedCmd *arr, size_t cap, uint32_t gid) {
+    if (!arr || !gid || gid >= cap) return;
+    free(arr[gid].cmd);
+    arr[gid].cmd = NULL;
+    arr[gid].len = 0;
+    arr[gid].cap = 0;
+    arr[gid].target = 0;
+}
+
+static int gles_op_is_persistent(uint32_t op) {
+    switch (op) {
+    case GLES_OP_GET_STRING:
+    case GLES_OP_GET_ERROR:
+    case GLES_OP_GET_INTEGERV:
+    case GLES_OP_FLUSH:
+    case GLES_OP_FINISH:
+    case GLES_OP_VIEWPORT:
+    case GLES_OP_SCISSOR:
+    case GLES_OP_ENABLE:
+    case GLES_OP_DISABLE:
+    case GLES_OP_CLEAR_COLOR:
+    case GLES_OP_CLEAR_DEPTHF:
+    case GLES_OP_CLEAR_STENCIL:
+    case GLES_OP_CLEAR:
+    case GLES_OP_BLEND_FUNC:
+    case GLES_OP_DEPTH_FUNC:
+    case GLES_OP_CULL_FACE:
+    case GLES_OP_DEPTH_MASK:
+    case GLES_OP_COLOR_MASK:
+    case GLES_OP_ACTIVE_TEXTURE:
+    case GLES_OP_USE_PROGRAM:
+    case GLES_OP_CHECK_FRAMEBUFFER_STATUS:
+    case GLES_OP_GET_SHADERIV:
+    case GLES_OP_GET_SHADER_INFO_LOG:
+    case GLES_OP_GET_PROGRAMIV:
+    case GLES_OP_GET_PROGRAM_INFO_LOG:
+    case GLES_OP_GET_ATTRIB_LOCATION:
+    case GLES_OP_UNIFORM1I:
+    case GLES_OP_UNIFORM1F:
+    case GLES_OP_UNIFORM2F:
+    case GLES_OP_UNIFORM3F:
+    case GLES_OP_UNIFORM4F:
+    case GLES_OP_UNIFORM_MATRIX4FV:
+    case GLES_OP_UNIFORM_MATRIX3FV:
+    case GLES_OP_BUFFER_DATA:
+    case GLES_OP_BUFFER_SUB_DATA:
+    case GLES_OP_TEX_IMAGE_2D:
+    case GLES_OP_TEX_SUB_IMAGE_2D:
+    case GLES_OP_DRAW_ARRAYS:
+    case GLES_OP_DRAW_ELEMENTS:
+    case GLES_OP_DRAW_ELEMENTS_INSTANCED:
+    case GLES_OP_READ_PIXELS:
+    case GLES_OP_BLIT_FRAMEBUFFER:
+        return 0;
+    default:
+        return 1;
+    }
+}
+
+static void gles_track_bulk_op(GlesContext *c, uint32_t op, const unsigned char *cmd, uint32_t cmd_len) {
+    if (c->replaying || cmd_len < GLES_CMD_HEADER_BYTES) return;
+    const unsigned char *pay = cmd + GLES_CMD_HEADER_BYTES;
+    size_t plen = cmd_len - GLES_CMD_HEADER_BYTES;
+    switch (op) {
+    case GLES_OP_BIND_BUFFER:
+        if (plen >= 8) {
+            uint32_t target = 0, gid = 0;
+            memcpy(&target, pay, 4);
+            memcpy(&gid, pay + 4, 4);
+            if (target == 0x8892u) c->bound_array_buf = gid;
+            else if (target == 0x8893u) c->bound_elem_buf = gid;
+        }
+        break;
+    case GLES_OP_BIND_TEXTURE:
+        if (plen >= 8) {
+            uint32_t target = 0, gid = 0;
+            memcpy(&target, pay, 4);
+            memcpy(&gid, pay + 4, 4);
+            if (target == 0x0DE1u) c->bound_tex_2d = gid;
+        }
+        break;
+    case GLES_OP_BUFFER_DATA:
+        if (plen >= 16) {
+            uint32_t target = 0;
+            memcpy(&target, pay, 4);
+            uint32_t gid = target == 0x8892u ? c->bound_array_buf : (target == 0x8893u ? c->bound_elem_buf : 0);
+            if (gid) saved_cmd_replace(&c->buf_cmds, &c->buf_cmds_cap, gid, target, cmd, cmd_len);
+        }
+        break;
+    case GLES_OP_BUFFER_SUB_DATA:
+        if (plen >= 12) {
+            uint32_t target = 0, off = 0, sz = 0;
+            memcpy(&target, pay, 4);
+            memcpy(&off, pay + 4, 4);
+            memcpy(&sz, pay + 8, 4);
+            uint32_t gid = target == 0x8892u ? c->bound_array_buf : (target == 0x8893u ? c->bound_elem_buf : 0);
+            if (gid && gid < c->buf_cmds_cap && c->buf_cmds[gid].cmd && 12u + sz <= plen) {
+                GlesSavedCmd *sc = &c->buf_cmds[gid];
+                // Patch saved BUFFER_DATA payload in place if it already carries inline bytes.
+                if (sc->len >= GLES_CMD_HEADER_BYTES + 16u) {
+                    uint32_t bsz = 0, has_data = 0;
+                    memcpy(&bsz, sc->cmd + GLES_CMD_HEADER_BYTES + 4u, 4);
+                    memcpy(&has_data, sc->cmd + GLES_CMD_HEADER_BYTES + 12u, 4);
+                    if (has_data && (uint64_t)off + sz <= bsz &&
+                        sc->len >= GLES_CMD_HEADER_BYTES + 16u + (size_t)off + sz) {
+                        memcpy(sc->cmd + GLES_CMD_HEADER_BYTES + 16u + off, pay + 12u, sz);
+                        break;
+                    }
+                }
+                saved_cmd_append(&c->buf_cmds, &c->buf_cmds_cap, gid, target, cmd, cmd_len);
+            }
+        }
+        break;
+    case GLES_OP_DELETE_BUFFERS:
+        if (plen >= 4) {
+            uint32_t count = 0;
+            memcpy(&count, pay, 4);
+            for (uint32_t i = 0; i < count && 4u + (size_t)(i + 1) * 4u <= plen; ++i) {
+                uint32_t gid = 0;
+                memcpy(&gid, pay + 4u + i * 4u, 4);
+                saved_cmd_clear(c->buf_cmds, c->buf_cmds_cap, gid);
+                if (c->bound_array_buf == gid) c->bound_array_buf = 0;
+                if (c->bound_elem_buf == gid) c->bound_elem_buf = 0;
+            }
+        }
+        break;
+    case GLES_OP_TEX_IMAGE_2D:
+        if (plen >= 36) {
+            uint32_t target = 0;
+            memcpy(&target, pay, 4);
+            if (target == 0x0DE1u && c->bound_tex_2d)
+                saved_cmd_replace(&c->tex_cmds, &c->tex_cmds_cap, c->bound_tex_2d, target, cmd, cmd_len);
+        }
+        break;
+    case GLES_OP_TEX_SUB_IMAGE_2D:
+        if (plen >= 36) {
+            uint32_t target = 0;
+            memcpy(&target, pay, 4);
+            if (target == 0x0DE1u && c->bound_tex_2d)
+                saved_cmd_append(&c->tex_cmds, &c->tex_cmds_cap, c->bound_tex_2d, target, cmd, cmd_len);
+        }
+        break;
+    case GLES_OP_DELETE_TEXTURES:
+        if (plen >= 4) {
+            uint32_t count = 0;
+            memcpy(&count, pay, 4);
+            for (uint32_t i = 0; i < count && 4u + (size_t)(i + 1) * 4u <= plen; ++i) {
+                uint32_t gid = 0;
+                memcpy(&gid, pay + 4u + i * 4u, 4);
+                saved_cmd_clear(c->tex_cmds, c->tex_cmds_cap, gid);
+                if (c->bound_tex_2d == gid) c->bound_tex_2d = 0;
+            }
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+static void gles_journal_append(GlesContext *c, const unsigned char *cmd, uint32_t len) {
+    enum { MAX_JOURNAL_BYTES = 16u << 20 };
+    if (c->replaying || !len || len > MAX_JOURNAL_BYTES || c->journal_len > MAX_JOURNAL_BYTES - len) return;
+    size_t need = c->journal_len + len;
+    if (need > c->journal_cap) {
+        size_t next = c->journal_cap ? c->journal_cap * 2 : 65536;
+        while (next < need) next *= 2;
+        if (next > MAX_JOURNAL_BYTES) next = MAX_JOURNAL_BYTES;
+        uint8_t *grown = realloc(c->journal, next);
+        if (!grown) return;
+        c->journal = grown;
+        c->journal_cap = next;
+    }
+    memcpy(c->journal + c->journal_len, cmd, len);
+    c->journal_len = need;
+}
+
 static int gpu_submit(void *ctx, uint32_t context, const void *commands, uint32_t size, uint64_t fence) {
     HostGles *g = ctx;
     GlesContext *c = find_context(g, context);
@@ -790,6 +1086,10 @@ static int gpu_submit(void *ctx, uint32_t context, const void *commands, uint32_
         CmdReader r = {.p = p + pos + GLES_CMD_HEADER_BYTES, .len = cmd_len - GLES_CMD_HEADER_BYTES, .pos = 0};
         int err = exec_one(g, c, op, &r);
         if (err) return err;
+        if (!c->replaying) {
+            gles_track_bulk_op(c, op, p + pos, cmd_len);
+            if (gles_op_is_persistent(op)) gles_journal_append(c, p + pos, cmd_len);
+        }
         pos += cmd_len;
     }
     if (fence > g->retired_fence) g->retired_fence = fence;
@@ -843,3 +1143,105 @@ void host_gles_free(HostGles *g) {
 }
 
 const HostGpu *host_gles_gpu(HostGles *g) { return g ? &g->gpu : NULL; }
+
+// ---- Snapshot Serialization (display.gpu) -------------------------------------------------------
+
+static size_t context_saved_journal_size(const GlesContext *c) {
+    size_t sz = c->journal_len;
+    for (size_t k = 1; k < c->buf_cmds_cap; ++k)
+        if (c->buf_cmds[k].cmd && c->buf_cmds[k].len) sz += 16u + c->buf_cmds[k].len;
+    for (size_t k = 1; k < c->tex_cmds_cap; ++k)
+        if (c->tex_cmds[k].cmd && c->tex_cmds[k].len) sz += 16u + c->tex_cmds[k].len;
+    return sz;
+}
+
+static void emit_bind_cmd(uint8_t *dst, uint32_t op, uint32_t target, uint32_t gid) {
+    uint32_t hdr[4] = {op, 16u, target, gid};
+    memcpy(dst, hdr, 16u);
+}
+
+int host_gles_snapshot_save(HostGles *g, uint8_t **out_buf, size_t *out_len) {
+    if (!g || !out_buf || !out_len) return -LINUX_EINVAL;
+    *out_buf = NULL;
+    *out_len = 0;
+    uint32_t n = 0;
+    size_t total = 4;
+    for (size_t i = 0; i < g->context_count; ++i) {
+        if (!g->contexts[i].is_gles) continue;
+        ++n;
+        total += 12 + context_saved_journal_size(&g->contexts[i]);
+    }
+    uint8_t *buf = malloc(total);
+    if (!buf) return -LINUX_ENOMEM;
+    size_t pos = 0;
+    memcpy(buf + pos, &n, 4); pos += 4;
+    for (size_t i = 0; i < g->context_count; ++i) {
+        const GlesContext *c = &g->contexts[i];
+        if (!c->is_gles) continue;
+        uint32_t jlen = (uint32_t)context_saved_journal_size(c);
+        memcpy(buf + pos, &c->id, 4); pos += 4;
+        memcpy(buf + pos, &c->reply_res_id, 4); pos += 4;
+        memcpy(buf + pos, &jlen, 4); pos += 4;
+        if (c->journal_len) {
+            memcpy(buf + pos, c->journal, c->journal_len);
+            pos += c->journal_len;
+        }
+        for (size_t k = 1; k < c->buf_cmds_cap; ++k) {
+            if (!c->buf_cmds[k].cmd || !c->buf_cmds[k].len) continue;
+            emit_bind_cmd(buf + pos, GLES_OP_BIND_BUFFER, c->buf_cmds[k].target, (uint32_t)k);
+            pos += 16u;
+            memcpy(buf + pos, c->buf_cmds[k].cmd, c->buf_cmds[k].len);
+            pos += c->buf_cmds[k].len;
+        }
+        for (size_t k = 1; k < c->tex_cmds_cap; ++k) {
+            if (!c->tex_cmds[k].cmd || !c->tex_cmds[k].len) continue;
+            emit_bind_cmd(buf + pos, GLES_OP_BIND_TEXTURE, c->tex_cmds[k].target, (uint32_t)k);
+            pos += 16u;
+            memcpy(buf + pos, c->tex_cmds[k].cmd, c->tex_cmds[k].len);
+            pos += c->tex_cmds[k].len;
+        }
+    }
+    *out_buf = buf;
+    *out_len = pos;
+    return 0;
+}
+
+int host_gles_snapshot_restore(HostGles *g, const uint8_t *buf, size_t len) {
+    if (!g || (!buf && len)) return -LINUX_EINVAL;
+    if (len < 4) return -LINUX_EINVAL;
+    size_t pos = 0;
+    uint32_t n = 0;
+    memcpy(&n, buf + pos, 4); pos += 4;
+    if (n > 1024) return -LINUX_EINVAL;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (len - pos < 12) return -LINUX_EINVAL;
+        uint32_t cid = 0, reply_res_id = 0, jlen = 0;
+        memcpy(&cid, buf + pos, 4); pos += 4;
+        memcpy(&reply_res_id, buf + pos, 4); pos += 4;
+        memcpy(&jlen, buf + pos, 4); pos += 4;
+        if (jlen > (64u << 20) || jlen > len - pos) return -LINUX_EINVAL;
+        uint8_t *jbuf = jlen ? malloc(jlen) : NULL;
+        if (jlen && !jbuf) return -LINUX_ENOMEM;
+        if (jlen) {
+            memcpy(jbuf, buf + pos, jlen);
+            pos += jlen;
+        }
+        int err = gpu_context_create(g, cid, HOST_GPU_CAPSET_GLES, "gles-restore");
+        if (err) { free(jbuf); return err; }
+        GlesContext *c = find_context(g, cid);
+        if (c && c->is_gles) {
+            c->reply_res_id = reply_res_id;
+            if (jlen) {
+                c->replaying = 1;
+                (void)gpu_submit(g, cid, jbuf, jlen, 0);
+                c->replaying = 0;
+                free(c->journal);
+                c->journal = jbuf;
+                c->journal_len = c->journal_cap = jlen;
+                jbuf = NULL;
+            }
+        }
+        free(jbuf);
+    }
+    return 0;
+}

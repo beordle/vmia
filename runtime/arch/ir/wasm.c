@@ -480,6 +480,57 @@ static void emit_bulk_rep(Fn *f, const IrBulkRep *b) {
     op(f, OP_END);
 }
 
+// Returns 1 if block `b` unconditionally overwrites every byte of [off, off + bytes)
+// with an IR_PUT before any instruction that could read [off, off + bytes) or exit/fault.
+static int block_overwrites_before_use(const IrBlock *b, uint32_t off, uint32_t bytes) {
+    if (!bytes || bytes > 16) return 0;
+    uint32_t covered = 0;
+    uint32_t want = (bytes == 16) ? 0xffffu : ((1u << bytes) - 1u);
+    for (uint32_t i = 0; i < b->nops; ++i) {
+        const IrOp *o = &b->ops[i];
+        switch ((IrOpcode)o->op) {
+        case IR_GET: {
+            uint32_t goff = (uint32_t)o->imm, gbytes = state_bytes((IrType)o->ty);
+            if (!(goff + gbytes <= off || off + bytes <= goff)) return 0;
+            break;
+        }
+        case IR_PUT: {
+            uint32_t poff = (uint32_t)o->imm, pbytes = state_bytes((IrType)o->sty);
+            if (!(poff + pbytes <= off || off + bytes <= poff)) {
+                uint32_t lo = poff > off ? poff : off;
+                uint32_t hi = (poff + pbytes < off + bytes) ? (poff + pbytes) : (off + bytes);
+                for (uint32_t p = lo; p < hi; ++p) covered |= 1u << (p - off);
+                if (covered == want) return 1;
+            }
+            break;
+        }
+        case IR_LOAD: case IR_STORE: case IR_ATOMIC_RMW: case IR_CMPXCHG:
+        case IR_EXIT_IF: case IR_CALL: case IR_CALL_IF:
+        case IR_LOAD_STATE: case IR_STORE_STATE:
+            return 0;
+        default:
+            break;
+        }
+    }
+    return 0;
+}
+
+static void def_flush_latch(Fn *f, const IrBlock *header) {
+    for (uint32_t i = 0; i < f->ndef; ++i) {
+        if (!f->def[i].dirty) continue;
+        if (block_overwrites_before_use(header, f->def[i].off, f->def[i].bytes)) continue;
+        get(f, f->state);
+        get(f, f->def[i].local);
+        switch ((IrType)f->def[i].ty) {
+        case IR_I8: mem(f, OP_I32_STORE8, f->def[i].off); break;
+        case IR_I16: mem(f, OP_I32_STORE16, f->def[i].off); break;
+        case IR_I64: mem(f, OP_I64_STORE, f->def[i].off); break;
+        default: mem(f, OP_I32_STORE, f->def[i].off); break;
+        }
+        f->def[i].dirty = 0;
+    }
+}
+
 static void def_flush(Fn *f, int clear) {
     for (uint32_t i = 0; i < f->ndef; ++i) {
         if (!f->def[i].dirty) continue;
@@ -910,7 +961,14 @@ enum {
     G_TLS_CHUNK = 11,
     G_TLS_BASE = 12,
     G_PAGE_GEN = 13,
+    G_MEM_R_CHUNK = 14,
+    G_MEM_R_BASE = 15,
+    G_MEM_W_CHUNK = 16,
+    G_MEM_W_BASE = 17,
     STACK_SLOW_TLS = 1 << 17,
+    STACK_SLOW_MEM_R = 1 << 18,
+    STACK_SLOW_MEM_W = 1 << 19,
+    STACK_SLOW_MASK = STACK_SLOW_TLS | STACK_SLOW_MEM_R | STACK_SLOW_MEM_W,
     PC_LOOKUP_LEAF = 64,
 };
 
@@ -1346,6 +1404,44 @@ static void host_address(Fn *f, const IrOp *o, uint32_t address, IrValue addr_va
         }
         get(f, address), op(f, OP_I32_WRAP_I64), get(f, f->arena_delta), op(f, OP_I32_ADD);
         op(f, OP_ELSE);
+    }
+
+    // Cross-function general heap/data MRU Global Software-TLB (G_MEM_R_* for loads, G_MEM_W_* for stores):
+    // eliminates full 2-level page-table walks on C++ heap objects, arrays, and .rodata across function calls.
+    // Both globals are invalidated in stub_function() whenever page_gen == 0 or changes (COW/mprotect/switch).
+    if (f->mod_nhot && !f->has_loop_tlb && !f->block->compat) {
+        uint32_t g_chunk = store ? G_MEM_W_CHUNK : G_MEM_R_CHUNK;
+        uint32_t g_base = store ? G_MEM_W_BASE : G_MEM_R_BASE;
+        uint32_t slow_flag = store ? STACK_SLOW_MEM_W : STACK_SLOW_MEM_R;
+        get(f, address), op(f, OP_I32_WRAP_I64), i32c(f, (1 << IR_WASM_CHUNK_SHIFT) - 1), op(f, OP_I32_AND);
+        set(f, f->off);
+        get(f, address), i64c(f, ~((UINT64_C(1) << IR_WASM_CHUNK_SHIFT) - 1)), op(f, OP_I64_AND);
+        op(f, OP_GLOBAL_GET), uleb(f->b, g_chunk);
+        op(f, OP_I64_EQ);
+        if (size > 1)
+            get(f, f->off), i32c(f, (1 << IR_WASM_CHUNK_SHIFT) - (int64_t)size), op(f, OP_I32_LE_U), op(f, OP_I32_AND);
+        if_(f, T_I32);
+        if (record_slot >= 0) {
+            op(f, OP_GLOBAL_GET), uleb(f->b, g_base), set(f, f->addr_base[record_slot]);
+            get(f, f->off), set(f, f->addr_off[record_slot]);
+        }
+        op(f, OP_GLOBAL_GET), uleb(f->b, g_base), get(f, f->off), op(f, OP_I32_ADD);
+        op(f, OP_ELSE);
+        if (record_slot >= 0) i32c(f, 0x100000), set(f, f->addr_off[record_slot]);
+        get(f, L_CONTEXT);
+        get(f, address);
+        i32c(f, (int32_t)(size | (store ? IR_WASM_ACCESS_STORE : 0) | slow_flag));
+        op(f, OP_CALL);
+        uleb(f->b, fn_stack_slow(f));
+        tee(f, f->slot);
+        op(f, OP_I32_EQZ);
+        if_(f, T_EMPTY);
+        fault(f, o, IR_FAULT_MAPERR, write_outside, address);
+        op(f, OP_END);
+        get(f, f->slot);
+        op(f, OP_END);
+        if (f->has_arena) op(f, OP_END);
+        return;
     }
 
     // Keep arena hits inline. Only the caller knows the fault PC and live state.
@@ -2248,7 +2344,8 @@ static int emit_operation(Fn *f, uint32_t i) {
             state_invalidate(f, (uint32_t)o->imm, bytes);
             return 0;
         }
-        if (hm == 0 && (sty == IR_I8 || sty == IR_I16 || sty == IR_I32 || (f->aggressive && sty == IR_I64)) &&
+        if (hm == 0 && (sty == IR_I8 || sty == IR_I16 || sty == IR_I32 ||
+                        ((f->aggressive || f->charge_at_latch) && sty == IR_I64)) &&
             o->a != IR_NONE && (IrType)f->block->ops[o->a].ty == sty) {
             uint32_t off = (uint32_t)o->imm;
             uint32_t slot = UINT32_MAX;
@@ -2697,8 +2794,8 @@ static void terminator(Fn *f) {
         if (f->self_loop) {
             uint64_t back_pc = f->self_loop_inv ? t->pc_false : t->pc;
             uint64_t exit_pc = f->self_loop_inv ? t->pc : t->pc_false;
-            def_flush(f, 1);
             if (f->charge_at_latch) {
+                def_flush_latch(f, f->block);
                 // Single back-edge branch: continue while (loop_cond && --fuel > 0); fuel==0 exit is
                 // hoisted out of OP_LOOP so no cold hot_flush/leave path pollutes the hot loop.
                 // Spin-wait loops burn a larger fuel stride (M:1 yields almost immediately; M:N spins briefly).
@@ -2733,6 +2830,7 @@ static void terminator(Fn *f) {
                 jump_to(f, exit_pc, IR_HINT_NONE, t->insn);
                 break;
             }
+            def_flush(f, 1);
             value_as(f, t->cond, IR_I32);
             if (f->self_loop_inv) op(f, OP_I32_EQZ);
             op(f, OP_BR_IF);
@@ -3625,6 +3723,8 @@ static void stub_function(size_t count, size_t index, const uint32_t *hot, const
     if_(&f, T_EMPTY);
     i64c(&f, ~UINT64_C(0)), op(&f, OP_GLOBAL_SET), uleb(out, G_STK_CHUNK);
     i64c(&f, ~UINT64_C(0)), op(&f, OP_GLOBAL_SET), uleb(out, G_TLS_CHUNK);
+    i64c(&f, ~UINT64_C(0)), op(&f, OP_GLOBAL_SET), uleb(out, G_MEM_R_CHUNK);
+    i64c(&f, ~UINT64_C(0)), op(&f, OP_GLOBAL_SET), uleb(out, G_MEM_W_CHUNK);
     i32c(&f, -1), op(&f, OP_GLOBAL_SET), uleb(out, G_RAS_FN0);
     i32c(&f, -1), op(&f, OP_GLOBAL_SET), uleb(out, G_RAS_FN1);
     i32c(&f, -1), op(&f, OP_GLOBAL_SET), uleb(out, G_RAS_FN2);
@@ -3771,7 +3871,7 @@ static void mem_slow(Buffer *out) {
     uleb(out, 2);
     uleb(out, 3), put(out, T_I32); // TLB_PTR, SLOT, SZ
     uleb(out, 1), put(out, T_I64); // PAGE
-    get(&f, FLAGS), i32c(&f, IR_WASM_ACCESS_STORE - 1), op(&f, OP_I32_AND), set(&f, SZ);
+    get(&f, FLAGS), i32c(&f, 0xffff), op(&f, OP_I32_AND), set(&f, SZ);
     get(&f, ADDR), op(&f, OP_I32_WRAP_I64), i32c(&f, 0xfff), op(&f, OP_I32_AND);
     i32c(&f, 4096), get(&f, SZ), op(&f, OP_I32_SUB), op(&f, OP_I32_LE_U);
     if_(&f, T_EMPTY);
@@ -3897,13 +3997,30 @@ static void stack_slow(size_t count, Buffer *out) {
     uleb(out, 2);
     uleb(out, 3), put(out, T_I32); // OFF, SLOT, SZ
     uleb(out, 1), put(out, T_I64); // CHUNK
-    get(&f, FLAGS), i32c(&f, IR_WASM_ACCESS_STORE - 1), op(&f, OP_I32_AND), set(&f, SZ);
+    get(&f, FLAGS), i32c(&f, 0xffff), op(&f, OP_I32_AND), set(&f, SZ);
     get(&f, ADDR), op(&f, OP_I32_WRAP_I64), i32c(&f, (1 << IR_WASM_CHUNK_SHIFT) - 1), op(&f, OP_I32_AND), set(&f, OFF);
     get(&f, ADDR), i64c(&f, ~((UINT64_C(1) << IR_WASM_CHUNK_SHIFT) - 1)), op(&f, OP_I64_AND), set(&f, CHUNK);
 
+    // Always query the store table (STORE_DELTA) so only already-owned private writable chunks
+    // enter G_MEM_R/G_MEM_W/G_STK/G_TLS (immune to COW/zero-page replacement on concurrent threads).
     get(&f, CONTEXT), get(&f, ADDR), i32c(&f, STORE_DELTA);
     op(&f, OP_CALL), uleb(out, fn_chunk(&f)), tee(&f, SLOT);
     if_(&f, T_EMPTY);
+    get(&f, FLAGS), i32c(&f, STACK_SLOW_MEM_R), op(&f, OP_I32_AND);
+    if_(&f, T_EMPTY);
+    get(&f, CHUNK), op(&f, OP_GLOBAL_SET), uleb(out, G_MEM_R_CHUNK);
+    get(&f, SLOT), op(&f, OP_GLOBAL_SET), uleb(out, G_MEM_R_BASE);
+    op(&f, OP_ELSE);
+    get(&f, FLAGS), i32c(&f, STACK_SLOW_MEM_W), op(&f, OP_I32_AND);
+    if_(&f, T_EMPTY);
+    get(&f, CHUNK), op(&f, OP_GLOBAL_SET), uleb(out, G_MEM_W_CHUNK);
+    get(&f, SLOT), op(&f, OP_GLOBAL_SET), uleb(out, G_MEM_W_BASE);
+    // Keep G_MEM_R coherent if it cached a pre-COW base for the same chunk.
+    get(&f, CHUNK), op(&f, OP_GLOBAL_GET), uleb(out, G_MEM_R_CHUNK), op(&f, OP_I64_EQ);
+    if_(&f, T_EMPTY);
+    get(&f, SLOT), op(&f, OP_GLOBAL_SET), uleb(out, G_MEM_R_BASE);
+    op(&f, OP_END);
+    op(&f, OP_ELSE);
     get(&f, FLAGS), i32c(&f, STACK_SLOW_TLS), op(&f, OP_I32_AND);
     if_(&f, T_EMPTY);
     get(&f, CHUNK), op(&f, OP_GLOBAL_SET), uleb(out, G_TLS_CHUNK);
@@ -3912,6 +4029,8 @@ static void stack_slow(size_t count, Buffer *out) {
     get(&f, CHUNK), op(&f, OP_GLOBAL_SET), uleb(out, G_STK_CHUNK);
     get(&f, SLOT), op(&f, OP_GLOBAL_SET), uleb(out, G_STK_BASE);
     op(&f, OP_END);
+    op(&f, OP_END);
+    op(&f, OP_END);
     get(&f, OFF), i32c(&f, 1 << IR_WASM_CHUNK_SHIFT), get(&f, SZ), op(&f, OP_I32_SUB), op(&f, OP_I32_LE_U);
     if_(&f, T_EMPTY);
     get(&f, SLOT), get(&f, OFF), op(&f, OP_I32_ADD);
@@ -3919,8 +4038,12 @@ static void stack_slow(size_t count, Buffer *out) {
     op(&f, OP_END);
     op(&f, OP_END);
 
+    // Slow path (FN_ACCESS) may COW-copy a shared/zero chunk or fault in a lazy chunk,
+    // invalidating any previously cached read/write base in this module.
+    i64c(&f, ~UINT64_C(0)), op(&f, OP_GLOBAL_SET), uleb(out, G_MEM_R_CHUNK);
+    i64c(&f, ~UINT64_C(0)), op(&f, OP_GLOBAL_SET), uleb(out, G_MEM_W_CHUNK);
     get(&f, CONTEXT), get(&f, ADDR);
-    get(&f, FLAGS), i32c(&f, ~STACK_SLOW_TLS), op(&f, OP_I32_AND);
+    get(&f, FLAGS), i32c(&f, ~STACK_SLOW_MASK), op(&f, OP_I32_AND);
     op(&f, OP_RETURN_CALL);
     uleb(out, fn_mem_slow(&f)); // mem_slow (same module)
     op(&f, OP_END);
@@ -4100,11 +4223,10 @@ int ir_wasm_module_paths(const IrBlock *const *blocks, size_t count, uint32_t fl
         put(&body, T_FUNCREF), put(&body, 0x01), uleb(&body, count), uleb(&body, count);
         section(&module, 4, &body);
 
-        // Section 6: 13 module-private mutable globals: 4-deep RAS (pc0..3, fn0..3) +
-        // cross-function stack chunk cache (stk_chunk, stk_base) + TLS chunk cache (tls_chunk, tls_base)
-        // + page_gen guard (page_gen).
+        // Section 6: 17 module-private mutable globals: 4-deep RAS (pc0..3, fn0..3) +
+        // cross-function stack/TLS/heap-read/heap-write chunk caches + page_gen guard.
         body.size = 0;
-        uleb(&body, 13);
+        uleb(&body, 17);
         for (int r = 0; r < 4; ++r) {
             put(&body, T_I64), put(&body, 0x01), put(&body, OP_I64_CONST), sleb(&body, -1), put(&body, OP_END);
             put(&body, T_I32), put(&body, 0x01), put(&body, OP_I32_CONST), sleb(&body, -1), put(&body, OP_END);
@@ -4113,6 +4235,10 @@ int ir_wasm_module_paths(const IrBlock *const *blocks, size_t count, uint32_t fl
         put(&body, T_I32), put(&body, 0x01), put(&body, OP_I32_CONST), sleb(&body, 0), put(&body, OP_END);
         put(&body, T_I64), put(&body, 0x01), put(&body, OP_I64_CONST), sleb(&body, -1), put(&body, OP_END);
         put(&body, T_I32), put(&body, 0x01), put(&body, OP_I32_CONST), sleb(&body, 0), put(&body, OP_END);
+        put(&body, T_I32), put(&body, 0x01), put(&body, OP_I32_CONST), sleb(&body, 0), put(&body, OP_END);
+        put(&body, T_I64), put(&body, 0x01), put(&body, OP_I64_CONST), sleb(&body, -1), put(&body, OP_END);
+        put(&body, T_I32), put(&body, 0x01), put(&body, OP_I32_CONST), sleb(&body, 0), put(&body, OP_END);
+        put(&body, T_I64), put(&body, 0x01), put(&body, OP_I64_CONST), sleb(&body, -1), put(&body, OP_END);
         put(&body, T_I32), put(&body, 0x01), put(&body, OP_I32_CONST), sleb(&body, 0), put(&body, OP_END);
         section(&module, 6, &body);
     }
