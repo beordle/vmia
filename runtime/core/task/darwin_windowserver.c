@@ -418,13 +418,18 @@ size_t darwin_windowserver_encode_sls_event(const DarwinVirtualEvent *ev, uint32
         }
         kernel_darwin_windowserver_set_window_logical_size(wid, (uint32_t)ev->x, (uint32_t)ev->y);
     }
-    // For popup/menu windows, screen origin is the exact popup offset relative to the
-    // top-left-aligned main window. For normal windows, VMIACompositor aligns top-left to (0, 0).
+    // Single source of truth for virtual-screen top-left origin:
+    // use the window's exact registered virtual-screen origin (VMIAScreenX/Y),
+    // falling back to popup offset for unit tests that only call set_popup().
     double ox = 0.0;
     double oy = 0.0;
+    int32_t win_sx = 0, win_sy = 0;
     uint32_t pop_parent = 0;
     int32_t pop_x = 0, pop_y = 0;
-    if (kernel_darwin_windowserver_get_popup(wid, &pop_parent, &pop_x, &pop_y) && pop_parent != 0) {
+    if (kernel_darwin_windowserver_get_window_origin(wid, &win_sx, &win_sy)) {
+        ox = (double)win_sx;
+        oy = (double)win_sy;
+    } else if (kernel_darwin_windowserver_get_popup(wid, &pop_parent, &pop_x, &pop_y) && pop_parent != 0) {
         ox = (double)pop_x;
         oy = (double)pop_y;
     }

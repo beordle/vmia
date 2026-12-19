@@ -275,9 +275,12 @@ uint32_t kernel_darwin_surface_create(KernelTask *task, const DarwinHost *darwin
         if (host_ref && darwin->surface_release_host) darwin->surface_release_host(host_ref);
         kernel_objects_unlisted(memory, backing.object);
         kernel_instance_reap_darwin_backings(instance);
-    } else if (layout->window_id && layout->popup_parent_wid) {
-        kernel_darwin_windowserver_set_popup(layout->window_id, layout->popup_parent_wid,
-                                             layout->popup_x, layout->popup_y);
+    } else if (layout->window_id) {
+        kernel_darwin_windowserver_set_window_origin(layout->window_id, layout->screen_x, layout->screen_y);
+        if (layout->popup_parent_wid) {
+            kernel_darwin_windowserver_set_popup(layout->window_id, layout->popup_parent_wid,
+                                                 layout->popup_x, layout->popup_y);
+        }
     }
     return status;
 }

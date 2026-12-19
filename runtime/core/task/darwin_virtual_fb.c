@@ -26,6 +26,12 @@ static struct {
 
 static struct {
     uint32_t wid;
+    int32_t screen_x;
+    int32_t screen_y;
+} ws_window_origins[WS_LOGICAL_CAP];
+
+static struct {
+    uint32_t wid;
     uint32_t parent_wid;
     int32_t x;
     int32_t y;
@@ -135,6 +141,44 @@ void kernel_darwin_windowserver_notify_title(uint32_t wid, const char *title) {
     if (ops.on_title) ops.on_title(ops.ctx, wid, title);
 }
 
+void kernel_darwin_windowserver_set_window_origin(uint32_t wid, int32_t screen_x, int32_t screen_y) {
+    if (!wid) return;
+    ws_ops_acquire();
+    size_t empty = WS_LOGICAL_CAP;
+    for (size_t i = 0; i < WS_LOGICAL_CAP; ++i) {
+        if (ws_window_origins[i].wid == wid) {
+            ws_window_origins[i].screen_x = screen_x;
+            ws_window_origins[i].screen_y = screen_y;
+            ws_ops_release();
+            return;
+        }
+        if (ws_window_origins[i].wid == 0 && empty == WS_LOGICAL_CAP) empty = i;
+    }
+    if (empty < WS_LOGICAL_CAP) {
+        ws_window_origins[empty].wid = wid;
+        ws_window_origins[empty].screen_x = screen_x;
+        ws_window_origins[empty].screen_y = screen_y;
+    }
+    ws_ops_release();
+}
+
+int kernel_darwin_windowserver_get_window_origin(uint32_t wid, int32_t *screen_x, int32_t *screen_y) {
+    if (screen_x) *screen_x = 0;
+    if (screen_y) *screen_y = 0;
+    if (!wid) return 0;
+    ws_ops_acquire();
+    for (size_t i = 0; i < WS_LOGICAL_CAP; ++i) {
+        if (ws_window_origins[i].wid == wid) {
+            if (screen_x) *screen_x = ws_window_origins[i].screen_x;
+            if (screen_y) *screen_y = ws_window_origins[i].screen_y;
+            ws_ops_release();
+            return 1;
+        }
+    }
+    ws_ops_release();
+    return 0;
+}
+
 void kernel_darwin_windowserver_set_popup(uint32_t wid, uint32_t parent_wid, int32_t x, int32_t y) {
     if (!wid) return;
     ws_ops_acquire();
@@ -184,6 +228,7 @@ int kernel_darwin_windowserver_get_popup(uint32_t wid, uint32_t *parent_wid, int
 void kernel_darwin_windowserver_notify_destroy(uint32_t wid) {
     ws_ops_acquire();
     for (size_t i = 0; i < WS_LOGICAL_CAP; ++i) {
+        if (ws_window_origins[i].wid == wid) memset(&ws_window_origins[i], 0, sizeof(ws_window_origins[i]));
         if (ws_popups[i].wid == wid) memset(&ws_popups[i], 0, sizeof(ws_popups[i]));
         if (ws_logical_sizes[i].wid == wid) memset(&ws_logical_sizes[i], 0, sizeof(ws_logical_sizes[i]));
     }

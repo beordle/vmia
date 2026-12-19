@@ -441,7 +441,7 @@ static void test_surface_layout_vmia_window_keys(void) {
     memset(blob, 0, sizeof(blob));
     size_t off = 0;
     off = append_u32_le(blob, off, IO_SIG);
-    off = append_u32_le(blob, off, IO_END | IO_DICT | 10u);
+    off = append_u32_le(blob, off, IO_END | IO_DICT | 12u);
     off = append_io_kv_u32(blob, off, "IOSurfaceWidth", 320, 0);
     off = append_io_kv_u32(blob, off, "IOSurfaceHeight", 360, 0);
     off = append_io_kv_u32(blob, off, "IOSurfaceBytesPerElement", 4, 0);
@@ -449,6 +449,8 @@ static void test_surface_layout_vmia_window_keys(void) {
     off = append_io_kv_u32(blob, off, "IOSurfaceAllocSize", 1280u * 360u, 0);
     off = append_io_kv_u32(blob, off, "IOSurfacePixelFormat", 0x42475241u, 0);
     off = append_io_kv_u32(blob, off, "VMIAWindowID", 1001, 0);
+    off = append_io_kv_u32(blob, off, "VMIAScreenX", 182, 0);
+    off = append_io_kv_u32(blob, off, "VMIAScreenY", 82, 0);
     off = append_io_kv_u32(blob, off, "VMIAPopupParent", 1000, 0);
     off = append_io_kv_u32(blob, off, "VMIAPopupX", (uint32_t)(int32_t)-24, 0);
     off = append_io_kv_u32(blob, off, "VMIAPopupY", 48, 1);
@@ -459,6 +461,8 @@ static void test_surface_layout_vmia_window_keys(void) {
     CHECK_EQ(layout.width, 320);
     CHECK_EQ(layout.height, 360);
     CHECK_EQ(layout.window_id, 1001);
+    CHECK_EQ(layout.screen_x, 182);
+    CHECK_EQ(layout.screen_y, 82);
     CHECK_EQ(layout.popup_parent_wid, 1000);
     CHECK_EQ(layout.popup_x, -24);
     CHECK_EQ(layout.popup_y, 48);
@@ -544,10 +548,26 @@ static void test_popup_click_screen_origin_and_unregister(void) {
     CHECK_EQ(dec.wid, 1000);
     CHECK(dec.has_screen_pt && fabsf(dec.sx - 40.0f) < 0.01f && fabsf(dec.sy - 60.0f) < 0.01f);
 
-    // Unregistering popup 1001 restores active_wid fallback to 1000 and clears popup entry.
+    // Explicit screen origin (Single Source of Truth): normal window at (0, 34) under menu bar,
+    // popup menu at (182, 82). Both encode exact virtual-screen top-left coordinates.
+    kernel_darwin_windowserver_set_window_origin(1000, 0, 34);
+    kernel_darwin_windowserver_set_window_origin(1001, 182, 82);
+    n = darwin_windowserver_encode_sls_event(&ev_pop, 1000, 0x564d, 320, raw);
+    CHECK(n > 0 && decode_sls_tlv(raw, n, &dec));
+    CHECK(dec.has_screen_pt && fabsf(dec.sx - 40.0f) < 0.01f && fabsf(dec.sy - 94.0f) < 0.01f);
+    CHECK(dec.has_win_pt && fabsf(dec.wx - 40.0f) < 0.01f && fabsf(dec.wy - 60.0f) < 0.01f);
+
+    n = darwin_windowserver_encode_sls_event(&ev_pop, 1001, 0x564d, 330, raw);
+    CHECK(n > 0 && decode_sls_tlv(raw, n, &dec));
+    CHECK(dec.has_screen_pt && fabsf(dec.sx - 222.0f) < 0.01f && fabsf(dec.sy - 142.0f) < 0.01f);
+    CHECK(dec.has_win_pt && fabsf(dec.wx - 40.0f) < 0.01f && fabsf(dec.wy - 60.0f) < 0.01f);
+
+    // Unregistering popup 1001 restores active_wid fallback to 1000 and clears origin/popup entries.
     darwin_windowserver_unregister_window(1001);
     kernel_darwin_windowserver_notify_destroy(1001);
     CHECK_EQ(kernel_darwin_windowserver_get_popup(1001, NULL, NULL, NULL), 0);
+    CHECK_EQ(kernel_darwin_windowserver_get_window_origin(1001, NULL, NULL), 0);
+    kernel_darwin_windowserver_notify_destroy(1000);
 }
 
 int main(void) {

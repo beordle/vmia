@@ -180,14 +180,14 @@ static int parse_plane_dict(const uint8_t **bytes, size_t *size, DarwinBinaryTab
 
 uint32_t darwin_iokit_surface_layout(const uint8_t *bytes, size_t size, uint64_t page, DarwinSurfaceLayout *out) {
     enum { WIDTH, HEIGHT, ELEMENT, ROW, ALLOCATION, FORMAT, NAME, CASTING, PLANES,
-           WINDOW_ID, POPUP_PARENT, POPUP_X, POPUP_Y, KEYS };
+           WINDOW_ID, SCREEN_X, SCREEN_Y, POPUP_PARENT, POPUP_X, POPUP_Y, KEYS };
     static const char *const keys[KEYS] = {
         [WIDTH] = "IOSurfaceWidth", [HEIGHT] = "IOSurfaceHeight", [ELEMENT] = "IOSurfaceBytesPerElement",
         [ROW] = "IOSurfaceBytesPerRow", [ALLOCATION] = "IOSurfaceAllocSize", [FORMAT] = "IOSurfacePixelFormat",
         [NAME] = "IOSurfaceName", [CASTING] = "IOSurfacePixelSizeCastingAllowed",
         [PLANES] = "IOSurfacePlaneInfo",
-        [WINDOW_ID] = "VMIAWindowID", [POPUP_PARENT] = "VMIAPopupParent",
-        [POPUP_X] = "VMIAPopupX", [POPUP_Y] = "VMIAPopupY",
+        [WINDOW_ID] = "VMIAWindowID", [SCREEN_X] = "VMIAScreenX", [SCREEN_Y] = "VMIAScreenY",
+        [POPUP_PARENT] = "VMIAPopupParent", [POPUP_X] = "VMIAPopupX", [POPUP_Y] = "VMIAPopupY",
     };
     uint32_t signature, dictionary;
     if (size < 8) return DARWIN_IO_RETURN_BAD_ARGUMENT;
@@ -308,6 +308,8 @@ uint32_t darwin_iokit_surface_layout(const uint8_t *bytes, size_t size, uint64_t
         .pixel_format = (uint32_t)values[FORMAT], .size = (allocation + page - 1) & ~(page - 1),
         .pixel_size_casting_allowed = (uint8_t)values[CASTING],
         .window_id = (uint32_t)values[WINDOW_ID],
+        .screen_x = (int32_t)values[SCREEN_X],
+        .screen_y = (int32_t)values[SCREEN_Y],
         .popup_parent_wid = (uint32_t)values[POPUP_PARENT],
         .popup_x = (int32_t)values[POPUP_X],
         .popup_y = (int32_t)values[POPUP_Y],
