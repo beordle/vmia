@@ -339,29 +339,109 @@ int64_t kernel_cred_prctl(KernelCredentials *cred, int option, const uint64_t ar
     return 0;
 }
 
-void kernel_cred_exec(KernelCredentials *cred, const KernelStat *file, uint32_t root_uid, int nosuid, int *secure) {
-    KernelCredentials new = *cred;
-    new.securebits &= ~(uint32_t)KERNEL_SECBIT_KEEP_CAPS;
-    int setid = 0;
-    if (identity.allow_setuid && !nosuid && !cred->no_new_privs && file && (file->mode & MODE_TYPE) == MODE_REGULAR) {
-        if ((file->mode & MODE_SETUID) && file->uid != new.euid) new.euid = file->uid, setid = 1;
-        if ((file->mode & MODE_SETGID) && (file->mode & MODE_GROUP_EXECUTE) && file->gid != new.egid)
-            new.egid = file->gid, setid = 1;
+// ---- File capabilities ----------------------------------------------------------------------------
+
+static uint32_t le32(const unsigned char *in) {
+    return (uint32_t)in[0] | (uint32_t)in[1] << 8 | (uint32_t)in[2] << 16 | (uint32_t)in[3] << 24;
+}
+
+static void put_le32(unsigned char *out, uint32_t value) {
+    for (int i = 0; i < 4; ++i) out[i] = (unsigned char)(value >> (8 * i));
+}
+
+int kernel_file_caps_decode(const void *value, size_t size, KernelFileCaps *out) {
+    const unsigned char *in = value;
+    if (!value || size < 4) return -LINUX_EINVAL;
+    uint32_t magic = le32(in), revision = magic & KERNEL_VFS_CAP_REVISION_MASK;
+    size_t want = revision == KERNEL_VFS_CAP_REVISION_1   ? KERNEL_FILE_CAPS_SIZE_1
+                  : revision == KERNEL_VFS_CAP_REVISION_2 ? KERNEL_FILE_CAPS_SIZE_2
+                  : revision == KERNEL_VFS_CAP_REVISION_3 ? KERNEL_FILE_CAPS_SIZE_3
+                                                          : 0;
+    if (!want || size != want) return -LINUX_EINVAL;
+    KernelFileCaps caps = {.revision = revision, .effective = (magic & KERNEL_VFS_CAP_FLAGS_EFFECTIVE) != 0};
+    // data[0] is the low word of each set; revision 1 had no other.
+    caps.permitted = le32(in + 4);
+    caps.inheritable = le32(in + 8);
+    if (revision != KERNEL_VFS_CAP_REVISION_1) {
+        caps.permitted |= (uint64_t)le32(in + 12) << 32;
+        caps.inheritable |= (uint64_t)le32(in + 16) << 32;
     }
-    // cap_bprm_creds_from_file, for a file without file capabilities: root (by the real or the
-    // effective uid) gets the bounding and inheritable sets, everyone the ambient one, which a
-    // set-ID program loses.
-    if (setid) new.cap_ambient = 0;
-    int root = !(new.securebits & KERNEL_SECBIT_NOROOT) && (new.euid == root_uid || new.uid == root_uid);
-    new.cap_permitted = new.cap_ambient;
-    if (root) new.cap_permitted |= (cred->cap_bounding | cred->cap_inheritable) & KERNEL_CAP_FULL;
-    new.cap_effective = root && new.euid == root_uid ? new.cap_permitted : new.cap_ambient;
+    if (revision == KERNEL_VFS_CAP_REVISION_3) caps.rootid = le32(in + 20);
+    caps.permitted &= KERNEL_CAP_FULL;
+    caps.inheritable &= KERNEL_CAP_FULL;
+    *out = caps;
+    return 0;
+}
+
+size_t kernel_file_caps_encode(const KernelFileCaps *caps, unsigned char out[KERNEL_FILE_CAPS_SIZE_3]) {
+    put_le32(out, caps->revision | (caps->effective ? KERNEL_VFS_CAP_FLAGS_EFFECTIVE : 0));
+    put_le32(out + 4, (uint32_t)caps->permitted);
+    put_le32(out + 8, (uint32_t)caps->inheritable);
+    if (caps->revision == KERNEL_VFS_CAP_REVISION_1) return KERNEL_FILE_CAPS_SIZE_1;
+    put_le32(out + 12, (uint32_t)(caps->permitted >> 32));
+    put_le32(out + 16, (uint32_t)(caps->inheritable >> 32));
+    if (caps->revision != KERNEL_VFS_CAP_REVISION_3) return KERNEL_FILE_CAPS_SIZE_2;
+    put_le32(out + 20, caps->rootid);
+    return KERNEL_FILE_CAPS_SIZE_3;
+}
+
+int kernel_file_caps_settable(const void *value, size_t size) {
+    if (!value || size < 4) return 0;
+    uint32_t revision = le32(value) & KERNEL_VFS_CAP_REVISION_MASK;
+    return (size == KERNEL_FILE_CAPS_SIZE_2 && revision == KERNEL_VFS_CAP_REVISION_2) ||
+           (size == KERNEL_FILE_CAPS_SIZE_3 && revision == KERNEL_VFS_CAP_REVISION_3);
+}
+
+// ---- execve -----------------------------------------------------------------------------------------
+
+int kernel_cred_exec(KernelCredentials *cred, const KernelStat *file, const KernelFileCaps *caps, uint32_t root_uid,
+                     int nosuid, int *secure) {
+    KernelCredentials new = *cred;
+    // mnt_may_suid, which --allow-setuid stands for on every mount (section 6).
+    int may_suid = identity.allow_setuid && !nosuid && file && (file->mode & MODE_TYPE) == MODE_REGULAR;
+    // bprm_fill_uid: not under no_new_privs.
+    if (may_suid && !cred->no_new_privs) {
+        if (file->mode & MODE_SETUID) new.euid = file->uid;
+        if ((file->mode & MODE_SETGID) && (file->mode & MODE_GROUP_EXECUTE)) new.egid = file->gid;
+    }
+    // get_file_caps and bprm_caps_from_vfs_caps: pP' = (X & fP) | (pI & fI).
+    int effective = 0, has_fcap = 0;
+    new.cap_permitted = 0;
+    if (may_suid && caps) {
+        effective = caps->effective;
+        has_fcap = 1;
+        new.cap_permitted = (cred->cap_bounding & caps->permitted) | (cred->cap_inheritable & caps->inheritable);
+        // A program that relies on its effective bit gets every capability it names, or does not run.
+        if (effective && (caps->permitted & ~new.cap_permitted)) return -LINUX_EPERM;
+    }
+    // handle_privileged_root: root (by the real or the effective uid) gets the bounding and
+    // inheritable sets, and the effective set with an effective uid of root; not a set-user-ID-root
+    // program that also has file capabilities, run by someone else.
+    if (!(new.securebits & KERNEL_SECBIT_NOROOT) && !(has_fcap && new.uid != root_uid && new.euid == root_uid)) {
+        if (new.euid == root_uid || new.uid == root_uid)
+            new.cap_permitted = (cred->cap_bounding | cred->cap_inheritable) & KERNEL_CAP_FULL;
+        if (new.euid == root_uid) effective = 1;
+    }
+    int gained = !subset(new.cap_permitted, cred->cap_permitted);
+    int id_changed = new.euid != cred->euid || !kernel_cred_in_group(cred, new.egid);
+    // no_new_privs: no more than it had (a tracer's unsafe exec is not modelled; section 26).
+    if ((id_changed || gained) && cred->no_new_privs) {
+        new.euid = new.uid;
+        new.egid = new.gid;
+        new.cap_permitted &= cred->cap_permitted;
+    }
     new.suid = new.fsuid = new.euid;
     new.sgid = new.fsgid = new.egid;
-    // secureexec: the ids differ, or a program not run by root gained capabilities.
-    *secure = new.euid != new.uid || new.egid != new.gid ||
-              (new.uid != root_uid && !subset(new.cap_permitted, cred->cap_permitted));
+    // File capabilities or a change of ids cancel the ambient set; pP' |= pA'; pE' = fE ? pP' : pA'.
+    if (has_fcap || id_changed) new.cap_ambient = 0;
+    new.cap_permitted |= new.cap_ambient;
+    new.cap_effective = effective ? new.cap_permitted : new.cap_ambient;
+    new.securebits &= ~(uint32_t)KERNEL_SECBIT_KEEP_CAPS;
+    // secureexec: the ids changed, or a program not run by root gained capabilities.
+    *secure = id_changed || new.euid != cred->uid || new.egid != cred->gid ||
+              (new.uid != root_uid && (effective || !subset(new.cap_permitted, new.cap_ambient)));
     *cred = new;
+    return 0;
 }
 
 // ---- Permissions ----------------------------------------------------------------------------------

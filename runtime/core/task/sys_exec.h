@@ -8,6 +8,7 @@
 #include "core/fd/files.h"
 #include "core/fd/sys_file.h"
 #include "core/guest.h"
+#include "core/task/cred.h"
 
 typedef struct {
     // The path execve was given, for AT_EXECFN; and the absolute guest path of the ELF file that
@@ -21,6 +22,10 @@ typedef struct {
     char **argv, **envp; // NULL-terminated, each string malloc'ed
     uint16_t darwin_release_policy; // active policy slot to release when this image is installed
     int nosuid; // mount of the executed binary has KERNEL_MOUNT_NOSUID
+    // The ELF file's capabilities (its security.capability attribute), when it has some that count
+    // for the caller (kernel_cred_file_caps).
+    int has_caps;
+    KernelFileCaps caps;
 } KernelExec;
 
 // From host strings: the first program of a process.

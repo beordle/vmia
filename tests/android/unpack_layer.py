@@ -9,6 +9,12 @@ groups and set-ID bits the host directory cannot hold for the guest are written 
 record (user.vmia.owner, runtime/core/fd/owner.h; refactor/15-credentials.md), so for example
 /system/bin/logd keeps 1036:1036 whoever runs the unpack. Links carry no record: Linux keeps no
 user attributes on them, and the guest's lstat of a link shows root, as vmia's host files do.
+
+A file's capabilities (the tar header SCHILY.xattr.security.capability: surfaceflinger's
+CAP_SYS_NICE, run-as's CAP_SETUID and CAP_SETGID) are written as vmia's record of them
+(user.vmia.capability, runtime/host/posix/host_file.h; refactor/15-credentials.md, section 26), which
+the guest sees as security.capability and execve honors with --allow-setuid. The host's own
+security.capability is never written: they are the guest's capabilities, not the host's.
 """
 import os
 import struct
@@ -16,6 +22,8 @@ import sys
 import tarfile
 
 OWNER_XATTR = 'user.vmia.owner'
+CAPS_XATTR = 'user.vmia.capability'
+CAPS_HEADER = 'SCHILY.xattr.security.capability'
 FULL_MODE = 1
 
 
@@ -68,12 +76,17 @@ def main():
                 # Device nodes and FIFOs: the guest's /dev is vmia's devfs.
                 print(f'skipped {member.name} (type {member.type!r})', file=sys.stderr)
                 continue
-            records.append((path, member.uid, member.gid, member.mode, member.mtime))
+            caps = member.pax_headers.get(CAPS_HEADER) if member.isreg() else None
+            # tarfile gives a header's bytes as text, the bytes that are not UTF-8 escaped.
+            caps = caps.encode('utf-8', 'surrogateescape') if caps is not None else None
+            records.append((path, member.uid, member.gid, member.mode, member.mtime, caps))
     # Directories last-to-first, so writing a child does not disturb a parent's times.
-    for path, uid, gid, mode, mtime in reversed(records):
+    for path, uid, gid, mode, mtime, caps in reversed(records):
         os.chmod(path, (mode & 0o777) | 0o200 | (0o100 if os.path.isdir(path) else 0))
         if uid or gid or mode & 0o7000 or (mode & 0o777) != (os.lstat(path).st_mode & 0o777):
             os.setxattr(path, OWNER_XATTR, owner_record(uid, gid, mode))
+        if caps:
+            os.setxattr(path, CAPS_XATTR, caps)
         os.utime(path, (mtime, mtime))
     return 0
 

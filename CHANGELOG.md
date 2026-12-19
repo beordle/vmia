@@ -18,7 +18,15 @@ The first public development line. Everything below is new to users of this repo
 
 - `/proc/PID/root`, the magic link to the process's root directory, as Linux has it: a path
   through it is resolved from the root, through the mount table.
-
+- File capabilities (`security.capability`), as Linux has them: with `--allow-setuid` (vmia's
+  `nosuid` switch, which governs them as it does set-ID bits) `execve` gives a program the
+  capabilities its file names (`CapPrm`, `CapEff`, `AT_SECURE`; revisions 1 to 3, the revision 3
+  root checked against the user namespace); setting them needs `CAP_SETFCAP` and a valid value;
+  a write, a truncation or a chown removes them, and a write by a user without `CAP_FSETID` now
+  removes a set-user-ID bit. tmpfs keeps them, overlay copy-up carries them, and a host directory
+  keeps the guest's in vmia's record `user.vmia.capability`, never in the host file's own
+  attribute. ReDroid's surfaceflinger runs with `CAP_SYS_NICE`; `tests/android/unpack_layer.py`
+  carries the image's capabilities, and the boot script passes `--allow-setuid`.
 - `/proc/PID/status` shows Linux's fields in Linux's order, the signal lines (`SigQ`, `SigPnd`,
   `ShdPnd`, `SigBlk`, `SigIgn`, `SigCgt`), `Umask`, `TracerPid` and `Seccomp` among them, of any
   process or thread; another process's `maps` and `statm` are readable to whoever ptrace's

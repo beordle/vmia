@@ -252,12 +252,12 @@ int kernel_exec_prepared(KernelTask *task, KernelProgram *program) {
 
 static void robust_exit(KernelTask *task);
 
-// The credentials the new program runs with (kernel_cred_on_exec), from the set-ID bits of the
-// file that runs.
+// The credentials the new program runs with (kernel_cred_on_exec), from the set-ID bits and the
+// capabilities of the file that runs.
 static void exec_credentials(KernelTask *task, const KernelExec *program) {
     KernelStat file = {0};
     if (program->file && kernel_file_stat(program->file, &file)) file = (KernelStat){0};
-    kernel_cred_on_exec(task, &file, program->nosuid);
+    kernel_cred_on_exec(task, &file, program->nosuid, program->has_caps ? &program->caps : NULL);
 }
 
 void kernel_process_exec(KernelTask *task, const KernelExec *program) {

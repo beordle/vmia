@@ -689,10 +689,14 @@ static int64_t xattr_node(KernelTmpFs *fs, uint32_t index, KernelXattrOperation 
     } else if (!strcmp(name, "security.selinux")) {
         // Without an LSM these labels are inode metadata. No policy decisions use their contents.
         if (write && !privileged) return -LINUX_EPERM;
-    } else {
+    } else if (strcmp(name, KERNEL_FILE_CAPS_XATTR)) {
         return -LINUX_EOPNOTSUPP;
     }
-    int error = kernel_cred_permission(cred, node->mode, node->uid, node->gid, write ? KERNEL_ACCESS_WRITE : KERNEL_ACCESS_READ);
+    // File capabilities: core/ has checked CAP_SETFCAP (core/task/sys_cred.h), and the VFS asks no
+    // permission of the file for security.* (xattr_permission); the kernel removes them itself on
+    // a write (core/fd/sys_file.c).
+    int error = !strcmp(name, KERNEL_FILE_CAPS_XATTR) ? 0
+        : kernel_cred_permission(cred, node->mode, node->uid, node->gid, write ? KERNEL_ACCESS_WRITE : KERNEL_ACCESS_READ);
     if (error) return error;
     KernelTmpXattr *attr = NULL, *free_slot = NULL;
     for (unsigned i = 0; i < KERNEL_TMPFS_XATTRS; ++i) {

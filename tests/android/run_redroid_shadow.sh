@@ -6,6 +6,10 @@
 # VMIA_ANDROID_BOOT_SECONDS bounds the wait for sys.boot_completed (default 300).
 # VMIA_ANDROID_STABLE_SECONDS reads it again after this many seconds (default 20).
 # VMIA_ANDROID_RUN_OPTIONS adds options to the instance's `vmia run` (--debug shadow-perfmap, ...).
+# The instance runs with --allow-setuid, as the image expects of a kernel: its programs' file
+# capabilities count (surfaceflinger's CAP_SYS_NICE, run-as's CAP_SETUID and CAP_SETGID), and so does
+# the set-user-ID bit of /system/xbin/su (runtime/refactor/15-credentials.md, section 26).
+# VMIA_ANDROID_ALLOW_SETUID=0 runs it without, as on a nosuid mount.
 # The state directory it prints keeps boot.log and logcat.log; the copies of the partitions it ran
 # (about 2 GB) go when it ends, unless VMIA_ANDROID_KEEP=1.
 # VMIA_ANDROID_STATE=DIR is a state directory that outlives the run: the partitions are copied there
@@ -66,8 +70,10 @@ for name in ('default.prop', 'build.prop'):
         path.write_text(text)
 pack_rootfs(root, state / 'init.pack', ['.'])
 PY
+setuid=--allow-setuid
+[ "${VMIA_ANDROID_ALLOW_SETUID:-1}" = 0 ] && setuid=
 # shellcheck disable=SC2086 # the options are words
-"$vmia" run --name redroid ${VMIA_ANDROID_RUN_OPTIONS:-} \
+"$vmia" run --name redroid $setuid ${VMIA_ANDROID_RUN_OPTIONS:-} \
     --root "$state/init.pack:rw" -v "$state/system:/system:immutable" -v "$state/vendor:/vendor:immutable" \
     -v "$state/probe:/boot-probe:ro" /boot-probe/launch-tmpfs-init /init androidboot.hardware=redroid \
     >"$state/boot.log" 2>&1 &

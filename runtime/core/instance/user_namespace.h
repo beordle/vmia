@@ -83,6 +83,10 @@ uint32_t kernel_userns_from_canonical(const KernelUserNamespaces *store, KernelU
                                      KernelIdType type, uint32_t value);
 int kernel_userns_capable(const KernelUserNamespaces *store, const KernelCredentials *cred,
                           KernelUserNamespaceId target, int capability);
+// rootid_owns_currentns: whether canonical uid `rootid` is root (uid 0) of namespace `id` or of
+// one of its ancestors, the initial namespace's being canonical uid 0. File capabilities count only
+// for such a root (refactor/15-credentials.md, section 26).
+int kernel_userns_root_owns(const KernelUserNamespaces *store, KernelUserNamespaceId id, uint32_t rootid);
 
 // The open file pins the target and records the opener's credentials. Privileged
 // map writes require authority both when opening and when writing the file.

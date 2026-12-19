@@ -808,8 +808,8 @@ static ssize_t path_xattr(const OwnerName *file, KernelXattrOperation op, const 
 #endif
 }
 
-ssize_t host_xattr_at(int dir, const char *name, int nofollow, KernelXattrOperation op, const char *attribute,
-                      void *value, size_t size, unsigned flags) {
+static ssize_t raw_xattr_at(int dir, const char *name, int nofollow, KernelXattrOperation op, const char *attribute,
+                            void *value, size_t size, unsigned flags) {
     if (op != KXATTR_GET && op != KXATTR_SET && op != KXATTR_LIST && op != KXATTR_REMOVE) {
         errno = EINVAL;
         return -1;
@@ -838,6 +838,128 @@ ssize_t host_xattr_at(int dir, const char *name, int nofollow, KernelXattrOperat
     if (owner_name(dir, name, nofollow, &file)) return -1;
     ssize_t result = path_xattr(&file, op, attribute, value, size, host_flags);
     return op == KXATTR_SET || op == KXATTR_REMOVE ? (result ? -1 : 0) : result;
+}
+
+// ---- The guest's file capabilities (refactor/15-credentials.md, section 26) ------------------------
+//
+// The guest's security.capability of a host file is kept in the file's HOST_FILE_CAPS_XATTR record,
+// never in the host's own security.capability: a capability the guest gives must not be one the host
+// gives its programs, as a set-ID bit the guest gives is never the host file's. The rule:
+//
+//   - with a record, the record is the guest's value; an empty record stands for none (it hides
+//     the host's own attribute after the guest removed it);
+//   - without one, the host's own security.capability is the guest's (a host program the host gave
+//     capabilities, under --root /), read-only: a write makes a record;
+//   - a removal removes the record, or, where the host has its own attribute, makes it empty.
+//
+// The record is a user attribute: like the owner record, it needs the host user's write permission
+// on the file, lent for the call where the host user owns the file and lacks it.
+
+// A call on the record, lending the host owner's permission bit where the host refuses it.
+static ssize_t caps_record(int dir, const char *name, int nofollow, KernelXattrOperation op, void *value, size_t size) {
+    ssize_t result = raw_xattr_at(dir, name, nofollow, op, HOST_FILE_CAPS_XATTR, value, size, 0);
+    OwnerName file;
+    mode_t restore;
+    if (result >= 0 || errno != EACCES || owner_name(dir, name ? name : ".", name ? nofollow : 0, &file) ||
+        !lend_permission(&file, op == KXATTR_GET ? S_IRUSR : S_IWUSR, &restore))
+        return result;
+    result = raw_xattr_at(dir, name, nofollow, op, HOST_FILE_CAPS_XATTR, value, size, 0);
+    int saved = errno;
+    (void)chmod(file.path, restore);
+    errno = saved;
+    return result;
+}
+
+// The guest's value: its size, or -1 with ENODATA (none) or another errno.
+static ssize_t guest_caps(int dir, const char *name, int nofollow, void *value, size_t size) {
+    ssize_t got = caps_record(dir, name, nofollow, KXATTR_GET, value, size);
+    if (got > 0) return got;
+    if (got == 0) {
+        errno = ENODATA; // emptied: none
+        return -1;
+    }
+    if (!no_such_attribute(errno)) return -1;
+    got = raw_xattr_at(dir, name, nofollow, KXATTR_GET, KERNEL_FILE_CAPS_XATTR, value, size, 0);
+    if (got < 0 && (no_such_attribute(errno) || errno == ENOTSUP || errno == EOPNOTSUPP)) errno = ENODATA; // NOLINT(misc-redundant-expression)
+    return got;
+}
+
+static ssize_t caps_xattr_at(int dir, const char *name, int nofollow, KernelXattrOperation op, void *value,
+                             size_t size, unsigned flags) {
+    if (op == KXATTR_GET) return guest_caps(dir, name, nofollow, value, size);
+    ssize_t had = guest_caps(dir, name, nofollow, NULL, 0);
+    if (had < 0 && errno != ENODATA) return -1;
+    if (op == KXATTR_SET) {
+        if (had >= 0 && (flags & KXATTR_CREATE)) return errno = EEXIST, -1;
+        if (had < 0 && (flags & KXATTR_REPLACE)) return errno = ENODATA, -1;
+        if (!size) return errno = EINVAL, -1; // an empty record is "none"; no revision is empty
+        return caps_record(dir, name, nofollow, KXATTR_SET, value, size) < 0 ? -1 : 0;
+    }
+    if (had < 0) return -1; // ENODATA
+    int host_has = raw_xattr_at(dir, name, nofollow, KXATTR_GET, KERNEL_FILE_CAPS_XATTR, NULL, 0, 0) >= 0;
+    ssize_t done = host_has ? caps_record(dir, name, nofollow, KXATTR_SET, "", 0)
+                            : caps_record(dir, name, nofollow, KXATTR_REMOVE, NULL, 0);
+    return done < 0 ? -1 : 0;
+}
+
+// The list as the guest sees it: the record (a vmia name, which every lister drops) as
+// security.capability when it is not empty, and the host's own security.capability only where
+// there is no record. Never longer than the host's list.
+static ssize_t list_with_caps(int dir, const char *name, int nofollow, char *out, size_t size) {
+    ssize_t total = raw_xattr_at(dir, name, nofollow, KXATTR_LIST, NULL, NULL, 0, 0);
+    if (total <= 0) return total;
+    char *raw = malloc((size_t)total);
+    if (!raw) return errno = ENOMEM, -1;
+    ssize_t got = raw_xattr_at(dir, name, nofollow, KXATTR_LIST, NULL, raw, (size_t)total, 0);
+    if (got < 0) {
+        int saved = errno; // ERANGE: it grew meanwhile, as Linux's own list may answer
+        free(raw);
+        errno = saved;
+        return -1;
+    }
+    int recorded = 0;
+    for (ssize_t at = 0; at < got; at += (ssize_t)strnlen(raw + at, (size_t)(got - at)) + 1)
+        if (!strcmp(raw + at, HOST_FILE_CAPS_XATTR)) recorded = 1;
+    if (!recorded) { // the host's list as it is
+        if (size && (size_t)got > size) {
+            free(raw);
+            return errno = ERANGE, -1;
+        }
+        if (size) memcpy(out, raw, (size_t)got);
+        free(raw);
+        return got;
+    }
+    int shown = caps_record(dir, name, nofollow, KXATTR_GET, NULL, 0) > 0;
+    size_t kept = 0;
+    for (ssize_t at = 0; at < got;) {
+        size_t entry = strnlen(raw + at, (size_t)(got - at)) + 1;
+        const char *emit = raw + at;
+        if (!strcmp(emit, KERNEL_FILE_CAPS_XATTR)) emit = NULL;
+        else if (!strcmp(emit, HOST_FILE_CAPS_XATTR)) emit = shown ? KERNEL_FILE_CAPS_XATTR : NULL;
+        if (emit) {
+            size_t length = strlen(emit) + 1;
+            if (size && kept + length > size) {
+                free(raw);
+                return errno = ERANGE, -1;
+            }
+            if (size) memcpy(out + kept, emit, length);
+            kept += length;
+        }
+        at += (ssize_t)entry;
+    }
+    free(raw);
+    return (ssize_t)kept;
+}
+
+ssize_t host_xattr_at(int dir, const char *name, int nofollow, KernelXattrOperation op, const char *attribute,
+                      void *value, size_t size, unsigned flags) {
+    if (op == KXATTR_LIST) return list_with_caps(dir, name, nofollow, value, size);
+    if (attribute && !strcmp(attribute, KERNEL_FILE_CAPS_XATTR) &&
+        (op == KXATTR_GET || op == KXATTR_SET || op == KXATTR_REMOVE)) {
+        if (op == KXATTR_SET && (flags & ~(unsigned)(KXATTR_CREATE | KXATTR_REPLACE))) return errno = EINVAL, -1;
+        return caps_xattr_at(dir, name, nofollow, op, value, size, flags);
+    }
+    return raw_xattr_at(dir, name, nofollow, op, attribute, value, size, flags);
 }
 
 int64_t host_file_xattr_at(int dir, const char *name, int nofollow, KernelXattrOperation op, const char *attribute,

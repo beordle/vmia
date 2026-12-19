@@ -1363,6 +1363,11 @@ uint32_t kernel_files_mount_flags(const KernelFiles *files, const GuestFdResourc
         if (!mount->detached && mount->ops->owns && mount->ops->owns(mount->fs, file))
             return mount->flags;
     }
+    // A file system that names its open files instead (a tmpfs, an overlay): the mount that names it.
+    const KernelMount *owner = NULL;
+    char name[KERNEL_PATH_MAX];
+    if (context && file && !kernel_files_describe_file_mount(files, file, name, sizeof(name), &owner) && owner)
+        return owner->flags;
     return 0;
 }
 
