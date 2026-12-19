@@ -132,6 +132,7 @@ fi
 # oracle.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/emfile_create.c" -o "$out/emfile_create"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/nofile_many.c" -o "$out/nofile_many"
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/memfd_many.c" -o "$out/memfd_many"
 # connect(2) of an AF_INET6 datagram socket to an AF_INET address: its IPv4-mapped peer, as glibc's
 # getaddrinfo needs to order its answers. Self-checking; the native kernel is its oracle.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/udp6_mapped.c" -o "$out/udp6_mapped"
@@ -1146,6 +1147,21 @@ else
     expect_line shadow-nofile_many stdout "nofile_many ok"
     expect shadow-nofile_many-window 0 $run --debug window=chunked --root / "$out/nofile_many" "$nofile_soft" "$nofile_hard"
     expect_line shadow-nofile_many-window stdout "nofile_many ok"
+fi
+# Thousands of memfds sent with SCM_RIGHTS to a child that maps each shared, as Wine's server sends
+# its sections: the instance's tables of shared descriptions, objects and files in flight
+# (host/posix/host_instance_limits.h) ran out first (refactor/03-files.md, "描述符表有多大").
+if ! { selected memfd_many-native || selected shadow-memfd_many || selected shadow-memfd_many-window; }; then
+    :
+elif "$out/memfd_many" | grep -q '^memfd_many skipped'; then
+    printf 'memfd_many: skipped (RLIMIT_NOFILE hard limit %s)\n' "$nofile_hard"
+else
+    expect memfd_many-native 0 "$out/memfd_many"
+    expect_line memfd_many-native stdout "memfd_many ok ([0-9]* memfds)"
+    expect shadow-memfd_many 0 $run --root / "$out/memfd_many"
+    expect_line shadow-memfd_many stdout "memfd_many ok ([0-9]* memfds)"
+    expect shadow-memfd_many-window 0 $run --debug window=chunked --root / "$out/memfd_many"
+    expect_line shadow-memfd_many-window stdout "memfd_many ok ([0-9]* memfds)"
 fi
 # An IPv4 address on an AF_INET6 datagram socket: the worker refused it with EINVAL, and glibc's
 # getaddrinfo then put every IPv6 answer before the IPv4 ones on a host with no IPv6 route.

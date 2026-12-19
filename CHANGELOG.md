@@ -96,6 +96,10 @@ The first public development line. Everything below is new to users of this repo
 
 ### Fixed
 
+- An instance can now have 65536 shared open files, 65536 files in flight in `SCM_RIGHTS` and
+  262144 holds of them on Linux and macOS (4096, 4096 and 65536 before): Wine's server, which sends
+  each section a process maps as a memfd, got `ENFILE` ("Too many open files in system") under
+  Chromium once processes could open more than 4096 descriptors.
 - A guest process's descriptor table now grows as Linux's does, up to `fs.nr_open` (`1 << 20`),
   and `RLIMIT_NOFILE` starts as the limits `vmia` itself was started with (soft 1024, hard 524288
   where the host has none), so a program can raise its soft limit to the hard one and open as many

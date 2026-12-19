@@ -77,7 +77,7 @@ the socket's buffer), never across a sleep, a broker call or a notification.
 | endpoint: type, state, flags, peer, peer credentials, own credentials (listen), name, receive queue (head, tail, bytes, messages), accept queue, backlog, `sndbuf`, `rcvbuf`, bytes in flight it sent, pending error, shutdown bits, holder count, in-flight count, wake point | `KERNEL_UNIX_ENDPOINTS` = 1024 | `socket`, `socketpair`, `accept`: `ENFILE`; `connect` (its server end): `ENOBUFS` |
 | message: next, length, read offset, first and last chunk, sender endpoint and its charge, credentials (pid, uid, gid), first right and count | `KERNEL_UNIX_MESSAGES` = 8192 | `ENOBUFS` |
 | chunk: 1 KiB of data, chained by an index array | `KERNEL_UNIX_CHUNKS` = 16384 (16 MiB in `KernelUnixData`) | `ENOBUFS` |
-| right (a file in flight): kind, open flags, endpoint or broker hold, next | `KERNEL_UNIX_RIGHTS` = 4096 | `ENOBUFS`; per user beyond `RLIMIT_NOFILE`: `ETOOMANYREFS`; more than 253 in one message: `EINVAL` (`SCM_MAX_FD`) |
+| right (a file in flight): kind, open flags, endpoint or broker hold, next | `KERNEL_UNIX_RIGHTS` = 65536 on Linux and macOS (4096 elsewhere; Wine's server has thousands of memfds in flight under Chromium) | `ENOBUFS`; per user beyond `RLIMIT_NOFILE`: `ETOOMANYREFS`; more than 253 in one message: `EINVAL` (`SCM_MAX_FD`) |
 | hold: (endpoint, guest pid, count) | `KERNEL_UNIX_HOLDS` = 4096 | `ENFILE`; at fork the child's descriptors of that socket close |
 | in-flight count per user (uid) | `KERNEL_UNIX_USERS` = 16 | `ETOOMANYREFS` |
 | name index (abstract names, and path names by node identity) | `KERNEL_UNIX_NAME_BUCKETS` = 256 hash heads, chained through the endpoints | none |
