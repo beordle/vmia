@@ -231,7 +231,8 @@ int kernel_exec_copy(KernelFiles *files, const GuestMemory *memory, uint64_t pat
     }
     if (!error) error = kernel_exec_open(files, name, argc, arguments, envc, environment, out);
     if (linux_trace_mask() & TRACE_CAT_PROC)
-        fprintf(stderr, "[trace:proc] execve path=\"%s\" argc=%zu -> %d\n", name, argc, error);
+        fprintf(stderr, "[trace:proc %d] execve path=\"%s\" argc=%zu -> %d\n",
+                kernel_current ? (int)kernel_current->tid : 0, name, argc, error);
     free(environment);
     free(arguments);
     free(buffer);

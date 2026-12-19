@@ -289,11 +289,12 @@ static const struct {
 _Static_assert(KERNEL_PID_MAX == 32768, "/proc/sys/kernel/pid_max shows KERNEL_PID_MAX");
 _Static_assert(KERNEL_INET_BUFFER_MAX == 212992, "/proc/sys/net/core/[rw]mem_max show KERNEL_INET_BUFFER_MAX");
 
-enum { SYSCTL_MMAP_RND, SYSCTL_MMAP_COMPAT, SYSCTL_KPTR_RESTRICT,
+enum { SYSCTL_MMAP_RND, SYSCTL_MMAP_COMPAT, SYSCTL_KPTR_RESTRICT, SYSCTL_RANDOMIZE_VA,
        SYSCTL_DISABLE_IPV6, SYSCTL_USE_TEMPADDR, SYSCTL_TCP_RMEM, SYSCTL_TCP_WMEM,
        SYSCTL_ARP_RETRANS, SYSCTL_ARP_UCAST, SYSCTL_ND_RETRANS, SYSCTL_ND_UCAST, SYSCTL_LIMIT };
 static const char *const sysctl_names[SYSCTL_LIMIT] = {
     "sys/vm/mmap_rnd_bits", "sys/vm/mmap_rnd_compat_bits", "sys/kernel/kptr_restrict",
+    "sys/kernel/randomize_va_space",
     "sys/net/ipv6/conf/eth0/disable_ipv6", "sys/net/ipv6/conf/eth0/use_tempaddr",
     "sys/net/ipv4/tcp_rmem", "sys/net/ipv4/tcp_wmem",
     "sys/net/ipv4/neigh/eth0/retrans_time_ms", "sys/net/ipv4/neigh/eth0/ucast_solicit",
@@ -304,6 +305,8 @@ typedef struct {
     Instance *instance;
     unsigned setting, flags;
     size_t position;
+    KernelAslrRange aslr;
+    int randomized;
 } ProcSysctl;
 
 static int proc_sysctl_find(const KernelProcFs *fs, const char *path) {
@@ -313,10 +316,25 @@ static int proc_sysctl_find(const KernelProcFs *fs, const char *path) {
         if (i == SYSCTL_TCP_RMEM || i == SYSCTL_TCP_WMEM)
             return fs->instance->unix_sockets && fs->instance->unix_sockets->area ? i : -1;
         if (i >= SYSCTL_DISABLE_IPV6) return fs->instance->netlink ? i : -1;
-        return fs->memory && fs->memory->window && fs->memory->window->subpages &&
-               fs->instance->mmap_rnd_bits ? i : -1;
+        if (i == SYSCTL_MMAP_RND) return fs->instance->mmap_rnd_bits ? i : -1;
+        if (i == SYSCTL_MMAP_COMPAT) return fs->instance->mmap_rnd_compat_bits ? i : -1;
+        return i;
     }
     return -1;
+}
+
+// Whether the guest's memory layout is randomized: macOS's 4 KiB window places a program's
+// mappings by vm.mmap_rnd_bits at each exec (host/darwin/window_memory.c). Everywhere else core
+// places memory where its layout says (core/mm/mm.h), the same on every run, as Linux does with
+// kernel.randomize_va_space 0; the ASLR sysctls are then the instance's policy, held and shown as
+// Linux holds them, which nothing applies.
+static int layout_randomized(const KernelProcFs *fs) {
+    return fs->memory && fs->memory->window && fs->memory->window->subpages;
+}
+
+static KernelAslrRange guest_aslr_range(const KernelProcFs *fs) {
+    GuestMachine machine = kernel_current && kernel_current->process ? kernel_current->process->machine : fs->machine;
+    return kernel_aslr_range(machine == GUEST_AARCH64);
 }
 
 static void proc_sysctl_status(unsigned setting, KernelStat *out) {
@@ -347,11 +365,14 @@ static int32_t proc_sysctl_get(const ProcSysctl *file) {
     case SYSCTL_USE_TEMPADDR: return atomic_load(&file->instance->netlink->uplink_use_tempaddr);
     case SYSCTL_MMAP_RND: {
         unsigned bits = atomic_load(file->instance->mmap_rnd_bits);
-        return bits ? bits : KERNEL_ASLR_BITS_DEFAULT;
+        return (int32_t)(bits ? bits : file->aslr.min);
     }
-    // The AArch64-only worker keeps the compat policy fixed. Procfs never
-    // exposes guest kernel addresses, which fixes the kptr policy at 2.
-    case SYSCTL_MMAP_COMPAT: return 16;
+    case SYSCTL_MMAP_COMPAT: {
+        unsigned bits = atomic_load(file->instance->mmap_rnd_compat_bits);
+        return (int32_t)(bits ? bits : file->aslr.compat_min);
+    }
+    case SYSCTL_RANDOMIZE_VA: return file->randomized ? 2 : 0;
+    // Procfs never exposes guest kernel addresses, which fixes the kptr policy at 2.
     default: return 2;
     }
 }
@@ -441,8 +462,11 @@ static int64_t proc_sysctl_write(void *object, const void *bytes, size_t length,
         // RFC 4941 preference for future autoconfiguration. No SLAAC prefix is advertised.
         atomic_store(&file->instance->netlink->uplink_use_tempaddr, (int32_t)number);
     } else if (file->setting == SYSCTL_MMAP_RND) {
-        if (number < KERNEL_ASLR_BITS_DEFAULT || number > KERNEL_ASLR_BITS_MAX) return -LINUX_EINVAL;
+        if (number < file->aslr.min || number > file->aslr.max) return -LINUX_EINVAL;
         atomic_store(file->instance->mmap_rnd_bits, (uint32_t)number);
+    } else if (file->setting == SYSCTL_MMAP_COMPAT) {
+        if (number < file->aslr.compat_min || number > file->aslr.compat_max) return -LINUX_EINVAL;
+        atomic_store(file->instance->mmap_rnd_compat_bits, (uint32_t)number);
     } else if (number != proc_sysctl_get(file)) {
         return -LINUX_EINVAL;
     }
@@ -477,7 +501,8 @@ static int proc_sysctl_open(KernelProcFs *fs, unsigned setting, uint64_t flags, 
     if (flags & KOPEN_DIRECTORY) return -LINUX_ENOTDIR;
     ProcSysctl *file = malloc(sizeof(*file));
     if (!file) return -LINUX_ENOMEM;
-    *file = (ProcSysctl){.instance = fs->instance, .setting = setting, .flags = (unsigned)flags};
+    *file = (ProcSysctl){.instance = fs->instance, .setting = setting, .flags = (unsigned)flags,
+                         .aslr = guest_aslr_range(fs), .randomized = layout_randomized(fs)};
     *out = (KernelOpened){.resource = {.kind = GUEST_FILE_KERNEL, .ops = &proc_sysctl_ops, .metadata = file}};
     return 0;
 }

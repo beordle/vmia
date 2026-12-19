@@ -1,6 +1,7 @@
 // Tracing of system calls (--trace) and the names of the system calls it shows.
 #include "guest.h"
 #include "core/instance/record.h"
+#include "core/task/task.h"
 
 #include <stdatomic.h>
 #include <stdio.h>
@@ -375,8 +376,11 @@ GuestSyscallResult linux_trace_syscall(GuestMachine machine, const GuestSyscall 
         unsigned cat = TRACE_CAT_SYS;
         const char *name = linux_syscall_name(machine, call->number, &cat);
         if (mask & cat) {
-            fprintf(stderr, "[trace:%s] %s(#%llu)(%#llx,%#llx,%#llx,%#llx,%#llx,%#llx) = %lld\n",
-                    trace_cat_tag(cat), name, (unsigned long long)call->number,
+            // The calling thread's guest id, as strace -f shows it: an instance's processes and
+            // threads write to the same stream.
+            fprintf(stderr, "[trace:%s %d] %s(#%llu)(%#llx,%#llx,%#llx,%#llx,%#llx,%#llx) = %lld\n",
+                    trace_cat_tag(cat), kernel_current ? (int)kernel_current->tid : 0, name,
+                    (unsigned long long)call->number,
                     (unsigned long long)call->args[0], (unsigned long long)call->args[1],
                     (unsigned long long)call->args[2], (unsigned long long)call->args[3],
                     (unsigned long long)call->args[4], (unsigned long long)call->args[5],

@@ -206,7 +206,19 @@ typedef struct {
 // the host's functions are NULL where no broker serves them, and the loopback network and egress
 // where the instance has none.
 typedef struct Instance Instance;
+// vm.mmap_rnd_bits and vm.mmap_rnd_compat_bits (core/fs/procfs.c): the instance's policy, as
+// Linux's sysctls hold it, in the range Linux's configuration gives the guest's architecture
+// (CONFIG_ARCH_MMAP_RND_[COMPAT_]BITS_MIN and _MAX). Its minimum is what it reads before anyone
+// writes it. AArch64 is 4 KiB pages' with a 48-bit address space; its minimum is the most macOS's
+// window (host/darwin/window_memory.c) keeps, which is what honours it. x86-64's is Linux's.
 enum { KERNEL_ASLR_BITS_DEFAULT = 24, KERNEL_ASLR_BITS_MAX = 33 };
+typedef struct {
+    uint32_t min, max, compat_min, compat_max;
+} KernelAslrRange;
+static inline KernelAslrRange kernel_aslr_range(int aarch64) {
+    return aarch64 ? (KernelAslrRange){KERNEL_ASLR_BITS_DEFAULT, KERNEL_ASLR_BITS_MAX, 16, 16}
+                   : (KernelAslrRange){28, 32, 8, 16};
+}
 struct Instance {
     struct KernelRecording *record;
     // Instance membership and the owners of shared objects (core/instance/process_table.h).
@@ -219,6 +231,7 @@ struct Instance {
     KernelAttribute *pressure_attr;
     int psi_legacy; // pre-5.16 Linux PSI trigger windows
     _Atomic uint32_t *mmap_rnd_bits; // system-wide ASLR policy, or the default when zero
+    _Atomic uint32_t *mmap_rnd_compat_bits; // the same for 32-bit programs
     KernelClockShare *clock; // the instance's clock offset, which a restore publishes (core/task/clock.h)
     KernelDarwinScanout *darwin_scanout;
     _Atomic uint64_t *darwin_pointer; // x, y, buttons and scroll deltas
@@ -439,6 +452,7 @@ typedef struct {
     KernelPower power;
     KernelAttribute pressure_attr;
     _Atomic uint32_t mmap_rnd_bits;
+    _Atomic uint32_t mmap_rnd_compat_bits;
     KernelDarwinScanout darwin_scanout; // transient display contents
     _Atomic uint64_t darwin_pointer;   // transient virtual HID input state
     _Atomic uint64_t darwin_keyboard;  // transient virtual USB HID keyboard report

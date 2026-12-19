@@ -139,6 +139,7 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
                      .pipe_payloads = &shared->pipe_payloads, .inet_sockets = &shared->inet_sockets,
                      .camera = &shared->camera, .binder = &shared->binder, .power = &shared->power,
                      .pressure_attr = &shared->pressure_attr, .mmap_rnd_bits = &shared->mmap_rnd_bits,
+                     .mmap_rnd_compat_bits = &shared->mmap_rnd_compat_bits,
                      .clock = &shared->clock,
                      .uevents = &shared->uevents,
                      .darwin_scanout = &shared->darwin_scanout, .darwin_pointer = &shared->darwin_pointer,
