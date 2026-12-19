@@ -3599,26 +3599,30 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
             }
         }
     }
-    // Lower BuiltIn::ClipDistance (array<f32, N>) on VS output structs to @location(12) f32
-    // (extracting clip[0]) so WGSL emits valid inter-stage output and webgpu_vk.mjs can discard.
+    // Lower BuiltIn::ClipDistance / BuiltIn::CullDistance (array<f32, N>) on VS output structs
+    // to @location(12/13) (ClipDistance) or @location(10/11) (CullDistance) so WGSL emits valid
+    // inter-stage outputs and webgpu_vk.mjs can perform fragment discard.
     let mut has_clip_distance = false;
+    let mut has_cull_distance = false;
     let f32_ty = module.types.insert(
         naga::Type { name: None, inner: TypeInner::Scalar(naga::Scalar::F32) },
         naga::Span::UNDEFINED,
     );
-    let mut clip_struct_patches: Vec<(Handle<naga::Type>, usize)> = Vec::new();
+    let mut clip_struct_patches: Vec<(Handle<naga::Type>, usize, bool)> = Vec::new();
     for (th, ty) in module.types.iter() {
         if let TypeInner::Struct { ref members, .. } = ty.inner {
             for (mi, m) in members.iter().enumerate() {
                 if matches!(m.binding, Some(naga::Binding::BuiltIn(naga::BuiltIn::ClipDistance))) {
-                    clip_struct_patches.push((th, mi));
+                    clip_struct_patches.push((th, mi, false));
+                } else if matches!(m.binding, Some(naga::Binding::BuiltIn(naga::BuiltIn::CullDistance))) {
+                    clip_struct_patches.push((th, mi, true));
                 }
             }
         }
     }
     if !clip_struct_patches.is_empty() {
-        has_clip_distance = true;
-        for &(th, mi) in &clip_struct_patches {
+        for &(th, mi, is_cull) in &clip_struct_patches {
+            if is_cull { has_cull_distance = true; } else { has_clip_distance = true; }
             if let TypeInner::Struct { ref members, span } = module.types[th].inner {
                 let mut new_members = members.clone();
                 let total_len: u32 = match module.types[new_members[mi].ty].inner {
@@ -3628,38 +3632,55 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                 };
                 let arr_len = total_len.min(4);
                 let extra_len = total_len.saturating_sub(4);
-                let make_clip_ty = |m: &mut naga::Module, len: u32| -> Handle<naga::Type> {
-                    match len {
-                        2 => m.types.insert(
-                            naga::Type { name: None, inner: TypeInner::Vector { size: naga::VectorSize::Bi, scalar: naga::Scalar::F32 } },
-                            naga::Span::UNDEFINED,
-                        ),
-                        3 => m.types.insert(
-                            naga::Type { name: None, inner: TypeInner::Vector { size: naga::VectorSize::Tri, scalar: naga::Scalar::F32 } },
-                            naga::Span::UNDEFINED,
-                        ),
-                        4 => m.types.insert(
-                            naga::Type { name: None, inner: TypeInner::Vector { size: naga::VectorSize::Quad, scalar: naga::Scalar::F32 } },
-                            naga::Span::UNDEFINED,
-                        ),
-                        _ => f32_ty,
-                    }
+                let find_ty_before = |m: &naga::Module, before: Handle<naga::Type>, inner: TypeInner| -> Option<Handle<naga::Type>> {
+                    m.types.iter().find(|(h, t)| *h < before && t.inner == inner).map(|(h, _)| h)
                 };
-                let clip_ty = make_clip_ty(&mut module, arr_len);
-                let clip2_ty = if extra_len > 0 { Some(make_clip_ty(&mut module, extra_len)) } else { None };
+                let vec4_f32_before = find_ty_before(
+                    &module,
+                    th,
+                    TypeInner::Vector { size: naga::VectorSize::Quad, scalar: naga::Scalar::F32 },
+                );
+                let make_clip_ty = |m: &mut naga::Module, len: u32| -> (Handle<naga::Type>, u32) {
+                    let want = match len {
+                        2 => Some((TypeInner::Vector { size: naga::VectorSize::Bi, scalar: naga::Scalar::F32 }, 2u32)),
+                        3 => Some((TypeInner::Vector { size: naga::VectorSize::Tri, scalar: naga::Scalar::F32 }, 3u32)),
+                        4 => Some((TypeInner::Vector { size: naga::VectorSize::Quad, scalar: naga::Scalar::F32 }, 4u32)),
+                        _ => None,
+                    };
+                    if let Some((inner, n)) = want {
+                        if let Some(h) = m.types.iter().find(|(h, t)| *h < th && t.inner == inner).map(|(h, _)| h) {
+                            return (h, n);
+                        }
+                        // Avoid Type Arena ForwardDependency: reuse existing vec4<f32> (< th) and pad unused lanes with 1.0.
+                        if let Some(v4) = vec4_f32_before {
+                            return (v4, 4);
+                        }
+                        return (m.types.insert(naga::Type { name: None, inner }, naga::Span::UNDEFINED), n);
+                    }
+                    (f32_ty, 1)
+                };
+                let (clip_ty, clip_lanes) = make_clip_ty(&mut module, arr_len);
+                let (clip2_ty, clip2_lanes) = if extra_len > 0 {
+                    let (t2, l2) = make_clip_ty(&mut module, extra_len);
+                    (Some(t2), l2)
+                } else {
+                    (None, 0)
+                };
+                let loc1 = if is_cull { 10 } else { 12 };
+                let loc2 = if is_cull { 11 } else { 13 };
                 new_members[mi].ty = clip_ty;
                 new_members[mi].binding = Some(naga::Binding::Location {
-                    location: 12,
+                    location: loc1,
                     interpolation: Some(naga::Interpolation::Perspective),
                     sampling: None,
                     second_blend_source: false,
                 });
                 let new_span = if let Some(c2_ty) = clip2_ty {
                     new_members.push(naga::StructMember {
-                        name: Some("_vmia_clip2".to_string()),
+                        name: Some(if is_cull { "_vmia_cull2" } else { "_vmia_clip2" }.to_string()),
                         ty: c2_ty,
                         binding: Some(naga::Binding::Location {
-                            location: 13,
+                            location: loc2,
                             interpolation: Some(naga::Interpolation::Perspective),
                             sampling: None,
                             second_blend_source: false,
@@ -3787,7 +3808,7 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                                     let is_gv_patched = |h: Handle<naga::Expression>| -> bool {
                                         matches!(
                                             ep.function.expressions[h],
-                                            naga::Expression::GlobalVariable(gh) if clip_struct_patches.iter().any(|&(pth, _)| module.global_variables[gh].ty == pth)
+                                            naga::Expression::GlobalVariable(gh) if clip_struct_patches.iter().any(|&(pth, _, _)| module.global_variables[gh].ty == pth)
                                         )
                                     };
                                     let already_scalar = arr_len == 1 && match ep.function.expressions[components[mi]] {
@@ -3831,6 +3852,13 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                                     if first_new.is_none() { first_new = Some(ek); }
                                     elems.push(ek);
                                 }
+                                for _ in arr_len..clip_lanes {
+                                    let pad = ep.function.expressions.append(
+                                        naga::Expression::Literal(naga::Literal::F32(1.0)),
+                                        naga::Span::UNDEFINED,
+                                    );
+                                    elems.push(pad);
+                                }
                                 let vec_eh = ep.function.expressions.append(
                                     naga::Expression::Compose { ty: clip_ty, components: elems },
                                     naga::Span::UNDEFINED,
@@ -3839,7 +3867,7 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                             };
                             new_comps[mi] = clip_val_eh;
                             if let Some(c2_ty) = clip2_ty {
-                                let mut elems2 = Vec::with_capacity(extra_len as usize);
+                                let mut elems2 = Vec::with_capacity(clip2_lanes as usize);
                                 for k in 0..extra_len {
                                     let ek = ep.function.expressions.append(
                                         naga::Expression::AccessIndex { base: arr_h, index: 4 + k },
@@ -3848,7 +3876,14 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                                     if first_emit.is_none() { first_emit = Some(ek); }
                                     elems2.push(ek);
                                 }
-                                let clip2_val_eh = if extra_len == 1 {
+                                for _ in extra_len..clip2_lanes {
+                                    let pad = ep.function.expressions.append(
+                                        naga::Expression::Literal(naga::Literal::F32(1.0)),
+                                        naga::Span::UNDEFINED,
+                                    );
+                                    elems2.push(pad);
+                                }
+                                let clip2_val_eh = if clip2_lanes == 1 {
                                     elems2[0]
                                 } else {
                                     ep.function.expressions.append(
@@ -5484,6 +5519,9 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
     }
     if has_clip_distance {
         wgsl_out = format!("/*_vmia_clip*/\n{}", wgsl_out);
+    }
+    if has_cull_distance {
+        wgsl_out = format!("/*_vmia_cull*/\n{}", wgsl_out);
     }
     if wgsl_out.contains("texture_1d<") || wgsl_out.contains("texture_storage_1d<") {
         wgsl_out = lower_d1_textures_in_wgsl(&wgsl_out);

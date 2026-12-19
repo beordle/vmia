@@ -495,6 +495,7 @@ export class WebGPUVk {
   #drawParamsSlot = 0;
   #pendingFsStorageReads = new Map();
   #pendingReinterpWritebacks = [];
+  #dummyStorageTex = new Map();
   #wake = null;
   #depthCopyPipe = null;
   #depthUploadPipes = new Map();
@@ -1265,22 +1266,26 @@ export class WebGPUVk {
           }
           newParams.push(pp.raw);
         }
-        // If VS lowered BuiltIn::ClipDistance to @location(12) (+ optional @location(13) for [4..7]), inject fragment discard check.
-        if (vsCode.includes('/*_vmia_clip*/')) {
-          if (!fsCode.includes('@location(12)')) {
-            const clipOut = vsOuts.get(12);
-            if (clipOut) {
-              newParams.push(`@location(12) _vmia_clip: ${clipOut.type}`);
-              const cond = clipOut.type.startsWith('vec') ? `any(_vmia_clip < ${clipOut.type}(0.0))` : '_vmia_clip < 0.0';
+        // If VS lowered BuiltIn::ClipDistance (12/13) or BuiltIn::CullDistance (10/11), inject fragment discard checks.
+        for (const [marker, l1, l2, pfx] of [
+          ['/*_vmia_clip*/', 12, 13, '_vmia_clip'],
+          ['/*_vmia_cull*/', 10, 11, '_vmia_cull'],
+        ]) {
+          if (!vsCode.includes(marker)) continue;
+          if (!fsCode.includes(`@location(${l1})`)) {
+            const cOut = vsOuts.get(l1);
+            if (cOut) {
+              newParams.push(`@location(${l1}) ${pfx}: ${cOut.type}`);
+              const cond = cOut.type.startsWith('vec') ? `any(${pfx} < ${cOut.type}(0.0))` : `${pfx} < 0.0`;
               injectedLets.push(`    if (${cond}) { discard; }`);
               fsChanged = true;
             }
           }
-          if (!fsCode.includes('@location(13)')) {
-            const clipOut2 = vsOuts.get(13);
-            if (clipOut2) {
-              newParams.push(`@location(13) _vmia_clip2: ${clipOut2.type}`);
-              const cond2 = clipOut2.type.startsWith('vec') ? `any(_vmia_clip2 < ${clipOut2.type}(0.0))` : '_vmia_clip2 < 0.0';
+          if (!fsCode.includes(`@location(${l2})`)) {
+            const cOut2 = vsOuts.get(l2);
+            if (cOut2) {
+              newParams.push(`@location(${l2}) ${pfx}2: ${cOut2.type}`);
+              const cond2 = cOut2.type.startsWith('vec') ? `any(${pfx}2 < ${cOut2.type}(0.0))` : `${pfx}2 < 0.0`;
               injectedLets.push(`    if (${cond2}) { discard; }`);
               fsChanged = true;
             }
@@ -3301,6 +3306,27 @@ export class WebGPUVk {
     if (strict && used && used.size === 0) return;
     const activeGroups = this.#bgActiveGroups;
     activeGroups.length = 0;
+    const seenStorageTex = new Set();
+    const dedupStorageView = (g, slot, img, view, tag) => {
+      if (!pipeObj.storageTexBindings?.has(`${g}:${slot}`)) return {view, tag};
+      if (!seenStorageTex.has(img.texture)) {
+        seenStorageTex.add(img.texture);
+        return {view, tag};
+      }
+      const dk = `${img.format}:${img.dimension}:${g}:${slot}`;
+      let dv = this.#dummyStorageTex.get(dk);
+      if (!dv) {
+        const dt = this.#device.createTexture({
+          dimension: img.dimension === '3d' ? '3d' : '2d',
+          size: img.dimension === '3d' ? [1, 1, 1] : [1, 1],
+          format: img.format,
+          usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
+        });
+        dv = dt.createView({dimension: img.dimension === '3d' ? '3d' : '2d'});
+        this.#dummyStorageTex.set(dk, dv);
+      }
+      return {view: dv, tag: `DS:${dk}`};
+    };
     const addEntry = (g, slot, resource, tag) => {
       let grp = this.#bgGroupPool[g];
       if (!grp) { grp = {entries: [], key: '', active: false}; this.#bgGroupPool[g] = grp; }
@@ -3442,7 +3468,8 @@ export class WebGPUVk {
               }
               view = re.view;
               tag = `IR${imgId}:${rk}`;
-              addEntry(g, slot, view, tag);
+              const dv = dedupStorageView(g, slot, img, view, tag);
+          addEntry(g, slot, dv.view, dv.tag);
             }
           }
           if (!view) {
@@ -3523,7 +3550,8 @@ export class WebGPUVk {
           } else {
             view = img.sampleView || img.view;
           }
-          addEntry(g, slot, view, tag);
+          const dv = dedupStorageView(g, slot, img, view, tag);
+          addEntry(g, slot, dv.view, dv.tag);
           }
         }
         const getSamp = (grpIdx, slotIdx) => {
