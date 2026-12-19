@@ -557,6 +557,10 @@ extern void x86_64_shadow_interrupt_trampoline(void);
 // a block entry.
 extern const unsigned char x86_64_shadow_restore_check[], x86_64_shadow_restore_guest_flags[],
     x86_64_shadow_restore_end[];
+// From restore_stage to restore_staged the return stages its target below the guest's red zone
+// with rbx still the state and every other guest register live: a fault there (no stack there)
+// is finished without it (x86_shadow_catch_fault).
+extern const unsigned char x86_64_shadow_restore_stage[], x86_64_shadow_restore_staged[];
 // Saves the guest's vector registers into `state` while they are live after the syscall
 // trampoline (X86ThreadState.vector_live), nothing otherwise: the no-vector zone's way out
 // (core/no_vector.h). Uses only what a C call may change.

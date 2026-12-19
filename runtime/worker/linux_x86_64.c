@@ -123,7 +123,6 @@
 #define LINUX_ISA_TRANSLATOR aarch64_isa_translator
 #else
 #include "../abi/x86_64/context.h"
-#include "../abi/x86_64/unmap_exit.h"
 #include "arch/ir/emit_x86_64.h"
 #include "worker/cross_aarch64_elf.h"
 #define LINUX_GUEST_MACHINE GUEST_X86_64
@@ -1572,10 +1571,6 @@ static void handle_syscall(LinuxGuestThread *thread, GuestSyscall *call) {
     GuestSyscallResult result = task->process->machine == GUEST_AARCH64
                                     ? linux_aarch64_syscall(task, call)
                                     : LINUX_GUEST_SYSCALL(task, call);
-    if (task->process->machine == GUEST_X86_64 &&
-        call->number == 11 && result.value == 0 && !result.seccomp_blocked && !result.exited &&
-        x86_unmap_exits_thread(task->process->memory, call))
-        result.exited = GUEST_EXIT_THREAD;
 #else
     GuestSyscallResult result = LINUX_GUEST_SYSCALL(task, call);
 #endif

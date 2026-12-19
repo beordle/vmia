@@ -3057,9 +3057,26 @@ int x86_shadow_steer(X86ThreadState *state, GuestContext *regs) {
     return 1;
 }
 
+// The dispatcher's return into translated code faulted while it staged its target below the
+// guest's red zone (shadow_entry.S, restore_stage): Linux promises the guest nothing there, and
+// a thread that unmapped its own stack to exit has nothing there. The return is finished here
+// as the rest of it would have: the guest's rax, rbx and rsp from the state, and the target.
+static int finish_restore(X86ThreadState *state, GuestContext *regs) {
+    uintptr_t pc = regs->rip;
+    if (pc < (uintptr_t)x86_64_shadow_restore_stage || pc >= (uintptr_t)x86_64_shadow_restore_staged ||
+        regs->rbx != (uintptr_t)state)
+        return 0;
+    regs->rax = state->saved_rax;
+    regs->rbx = state->saved_rbx;
+    regs->rsp = state->saved_rsp;
+    regs->rip = state->scratch[3];
+    return 1;
+}
+
 int x86_shadow_catch_fault(X86ThreadState *state, GuestContext *regs, const X86ShadowSignal *signal) {
     X86ShadowSpace *engine = state->engine;
     uintptr_t pc = regs->rip;
+    if (signal->signal == LINUX_SIGSEGV && finish_restore(state, regs)) return 1;
     if (!engine || !engine->host.safe_point || (!in_bank(engine, pc) && !(engine->host.protect_exec && pc < engine->host.hybrid_arena_end)))
         return 0;
     state->fault_pc = pc;
