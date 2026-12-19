@@ -462,10 +462,10 @@ static int64_t proc_sysctl_write(void *object, const void *bytes, size_t length,
         // RFC 4941 preference for future autoconfiguration. No SLAAC prefix is advertised.
         atomic_store(&file->instance->netlink->uplink_use_tempaddr, (int32_t)number);
     } else if (file->setting == SYSCTL_MMAP_RND) {
-        if (number < file->aslr.min || number > file->aslr.max) return -LINUX_EINVAL;
+        if (number < (long)file->aslr.min || number > (long)file->aslr.max) return -LINUX_EINVAL;
         atomic_store(file->instance->mmap_rnd_bits, (uint32_t)number);
     } else if (file->setting == SYSCTL_MMAP_COMPAT) {
-        if (number < file->aslr.compat_min || number > file->aslr.compat_max) return -LINUX_EINVAL;
+        if (number < (long)file->aslr.compat_min || number > (long)file->aslr.compat_max) return -LINUX_EINVAL;
         atomic_store(file->instance->mmap_rnd_compat_bits, (uint32_t)number);
     } else if (number != proc_sysctl_get(file)) {
         return -LINUX_EINVAL;
