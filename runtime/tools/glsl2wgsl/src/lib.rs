@@ -3590,6 +3590,15 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
             }
         }
     }
+    // WebGPU/WGSL forbids write-only storage buffers (`NonReadable` on StorageBuffer).
+    // Upgrade `StorageAccess::STORE` to `LOAD | STORE` (`read_write`).
+    for (_, gv) in module.global_variables.iter_mut() {
+        if let AddressSpace::Storage { ref mut access } = gv.space {
+            if *access == naga::StorageAccess::STORE {
+                *access = naga::StorageAccess::LOAD | naga::StorageAccess::STORE;
+            }
+        }
+    }
     // Lower BuiltIn::ClipDistance (array<f32, N>) on VS output structs to @location(12) f32
     // (extracting clip[0]) so WGSL emits valid inter-stage output and webgpu_vk.mjs can discard.
     let mut has_clip_distance = false;

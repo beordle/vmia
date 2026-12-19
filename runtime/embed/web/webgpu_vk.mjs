@@ -1109,8 +1109,14 @@ export class WebGPUVk {
         usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
       });
     }
+    const copySrc = {texture: img.texture, origin: [ox, oy, 0]};
+    if (img.format === 'depth24plus-stencil8') {
+      copySrc.aspect = 'stencil-only';
+    } else if (img.format === 'depth32float-stencil8') {
+      copySrc.aspect = (bytesPerRow > 0 && bytesPerRow < w * 4) ? 'stencil-only' : 'depth-only';
+    }
     enc.copyTextureToBuffer(
-      {texture: img.texture, origin: [ox, oy, 0]},
+      copySrc,
       {buffer: stage, bytesPerRow: alignedBpr, rowsPerImage: h},
       [w, h, 1],
     );

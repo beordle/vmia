@@ -315,6 +315,8 @@ typedef struct {
 
 typedef struct {
     uint32_t id;
+    int has_static_vp;
+    float static_vp[6];
 } VmiaPipeline;
 
 struct VmiaImage {
@@ -661,7 +663,7 @@ static void vkGetPhysicalDeviceFeatures_impl(VmiaPhysDev *pd, void *features_out
     f[11] = 1; // depthClamp
     f[12] = 1; // depthBiasClamp
     f[13] = 1; // fillModeNonSolid (emulated via line-list wireframe expansion in webgpu_vk.mjs)
-    f[14] = 1; // depthBounds
+    f[14] = 0; // depthBounds (not supported in WebGPU)
     f[15] = 1; // wideLines
     f[16] = 1; // largePoints (emulated via point-sprite quad expansion in webgpu_vk.mjs)
     f[17] = 1; // alphaToOne
@@ -759,6 +761,7 @@ static VkResult vkCreateBuffer_impl(VmiaDevice *dev, const void *ci, const void 
     size_t off_sz = sizeof(void *) == 4 ? 16 : 24;
     vk_memcpy(&size, c + off_sz, 8);
     vk_memcpy(&usage, c + off_sz + 8, 4);
+    if (size == 0 || size > (1ULL << 36)) return (VkResult)-2; // VK_ERROR_OUT_OF_DEVICE_MEMORY
     VmiaBuffer *b = vk_alloc(sizeof(*b));
     if (!b) return VK_ERROR_OUT_OF_HOST_MEMORY;
     vk_memset(b, 0, sizeof(*b));
@@ -1682,9 +1685,19 @@ static VkResult vkBeginCommandBuffer_impl(VmiaCmdBuf *cb, const void *bi) {
 
 static VkResult vkEndCommandBuffer_impl(VmiaCmdBuf *cb) { (void)cb; return VK_SUCCESS; }
 
+static VmiaRecordedOp *cb_push_op(VmiaCmdBuf *cb);
+
 static void vkCmdBindPipeline_impl(VmiaCmdBuf *cb, uint32_t bp, VkHandle64 pipe_h) {
     uint32_t idx = (bp == 1u) ? 1u : 0u;
-    cb->bound_pipe[idx] = h64_to_ptr(pipe_h);
+    VmiaPipeline *pipe = h64_to_ptr(pipe_h);
+    cb->bound_pipe[idx] = pipe;
+    if (idx == 0u && pipe && pipe->has_static_vp) {
+        VmiaRecordedOp *op = cb_push_op(cb);
+        if (op) {
+            op->kind = 8;
+            vk_memcpy(op->viewport, pipe->static_vp, 24);
+        }
+    }
 }
 
 static void vkCmdBindDescriptorSets_impl(VmiaCmdBuf *cb, uint32_t bp, VkHandle64 layout, uint32_t first, uint32_t count,
@@ -2976,6 +2989,42 @@ static VkResult vkCreateGraphicsPipelines_impl(VmiaDevice *d, VkHandle64 cache, 
             if (ia) {
                 size_t off_topo = sizeof(void *) == 4 ? 12 : 20;
                 vk_memcpy(&desc.topology, ia + off_topo, 4);
+            }
+            // Parse pViewportState (32-bit offset 32, 64-bit offset 56) for static viewports
+            // (when VK_DYNAMIC_STATE_VIEWPORT is not enabled in pDynamicState).
+            {
+                int dyn_vp = 0;
+                size_t off_dyn = sizeof(void *) == 4 ? 52 : 96;
+                const unsigned char *dyn_st = NULL;
+                vk_memcpy(&dyn_st, ci + off_dyn, sizeof(dyn_st));
+                if (dyn_st) {
+                    size_t off_dc = sizeof(void *) == 4 ? 12 : 20;
+                    size_t off_dp = sizeof(void *) == 4 ? 16 : 24;
+                    uint32_t dcnt = 0; const uint32_t *dstates = NULL;
+                    vk_memcpy(&dcnt, dyn_st + off_dc, 4);
+                    vk_memcpy(&dstates, dyn_st + off_dp, sizeof(dstates));
+                    if (dstates) {
+                        for (uint32_t di = 0; di < dcnt; ++di) {
+                            if (dstates[di] == 0u) { dyn_vp = 1; break; }
+                        }
+                    }
+                }
+                if (!dyn_vp) {
+                    size_t off_vp = sizeof(void *) == 4 ? 32 : 56;
+                    const unsigned char *vp_st = NULL;
+                    vk_memcpy(&vp_st, ci + off_vp, sizeof(vp_st));
+                    if (vp_st) {
+                        size_t off_vc = sizeof(void *) == 4 ? 12 : 20;
+                        size_t off_vp_arr = sizeof(void *) == 4 ? 16 : 24;
+                        uint32_t vcnt = 0; const float *vps = NULL;
+                        vk_memcpy(&vcnt, vp_st + off_vc, 4);
+                        vk_memcpy(&vps, vp_st + off_vp_arr, sizeof(vps));
+                        if (vcnt >= 1u && vps) {
+                            pl->has_static_vp = 1;
+                            vk_memcpy(pl->static_vp, vps, 24);
+                        }
+                    }
+                }
             }
             // Parse pRasterizationState (32-bit offset 36, 64-bit offset 64)
             size_t off_rs = sizeof(void *) == 4 ? 36 : 64;
