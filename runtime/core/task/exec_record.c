@@ -204,7 +204,7 @@ int kernel_handoff_put_files(KernelHandoff *handoff, const KernelFiles *files, u
     } *written = NULL;
     size_t count = 0, capacity = 0;
     int error = 0;
-    for (int fd = 0; !error && fd < GUEST_FD_LIMIT; ++fd) {
+    for (int fd = guest_fd_next(table, 0); !error && fd >= 0; fd = guest_fd_next(table, fd + 1)) {
         const GuestFileDescription *file = guest_fd_file(table, fd);
         if (!file) continue;
         int flags = guest_fd_get_flags(table, fd);

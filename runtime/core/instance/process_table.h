@@ -487,6 +487,10 @@ typedef struct {
     uint32_t reserved_remote;
     uint32_t darwin_file_extension_next;
     KernelDarwinFileExtension darwin_file_extensions[KERNEL_DARWIN_FILE_EXTENSIONS];
+    // RLIMIT_NOFILE (soft, hard) of a process that has not set its own: the instance's first
+    // process's, which it had from whoever started the instance (kernel_ptable_set_nofile). Zero
+    // where nobody set it: Linux's defaults then (kernel_ptable_nofile).
+    uint64_t nofile[2];
 } KernelPidTable;
 
 enum {
@@ -842,6 +846,12 @@ int kernel_ptable_flag(KernelProcessTable *table, int32_t pid, unsigned flag, in
 // raised hard limit unless `may_raise` (CAP_SYS_RESOURCE). 0, or -ESRCH.
 int kernel_ptable_core_limit(KernelProcessTable *table, int32_t pid, const uint64_t limit[2], uint64_t old[2],
                              int may_raise);
+// RLIMIT_NOFILE the instance's processes start with: the first sets it, from what it was given
+// (a native child inherits its parent's limits), before it forks; `hard` at least `soft`.
+void kernel_ptable_set_nofile(KernelProcessTable *table, uint64_t soft, uint64_t hard);
+// What kernel_ptable_set_nofile set, or Linux's defaults (GUEST_FD_DEFAULT_SOFT and _HARD) where
+// nothing did.
+void kernel_ptable_nofile(const KernelProcessTable *table, uint64_t out[2]);
 // Per-process resource limits (getrlimit / setrlimit / prlimit64) for `target_pid` (0 = caller).
 int kernel_ptable_rlimit(KernelProcessTable *table, int32_t caller_pid, const KernelCredentials *caller_cred,
                          int32_t target_pid, uint32_t resource, const uint64_t limit[2], uint64_t old[2],

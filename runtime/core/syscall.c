@@ -607,9 +607,10 @@ static int64_t close_range_guest(KernelTask *task, const uint64_t args[6]) {
         if (files->shared_owner_pid || (process->tasks && (process->tasks != task || task->next_task)))
             return -LINUX_ENOMEM;
     }
-    for (uint32_t fd = first; fd <= last && fd < GUEST_FD_LIMIT; ++fd) {
-        int flags = guest_fd_get_flags(files, (int)fd);
-        if (flags < 0) continue; // not open
+    if (first >= GUEST_FD_LIMIT) return 0;
+    for (int fd = guest_fd_next(files, (int)first); fd >= 0 && (uint32_t)fd <= last; fd = guest_fd_next(files, fd + 1)) {
+        int flags = guest_fd_get_flags(files, fd);
+        if (flags < 0) continue; // closed meanwhile
         if (args[2] & CLOSE_RANGE_CLOEXEC) guest_fd_set_flags(files, (int)fd, (unsigned)flags | GUEST_FD_CLOEXEC);
         else guest_socket_close_fd(files, (int)fd);
     }
@@ -662,7 +663,8 @@ static int64_t get_limit(const GuestMemory *memory, uint32_t resource, uint64_t 
         limits[1] = UINT64_MAX;
         break;
     case 7: // RLIMIT_NOFILE
-        limits[0] = limits[1] = GUEST_FD_LIMIT;
+        limits[0] = GUEST_FD_DEFAULT_SOFT;
+        limits[1] = GUEST_FD_DEFAULT_HARD;
         break;
     case 0: case 1: case 2: case 4: case 5: case 6: case 8: case 9:
     case 10: case 11: case 12: case 13: case 14: case 15:
@@ -718,10 +720,19 @@ static int64_t prlimit_guest(KernelTask *task, const uint64_t args[6]) {
         uint64_t def_stack = memory->start_stack_size ? memory->start_stack_size : memory->stack.size;
         int self = !pid || pid == task->process->pid;
         GuestFdTable *fds = self ? table_of(task) : NULL;
-        uint64_t def_nofile = fds && fds->soft_limit >= 0 ? (uint64_t)fds->soft_limit : (uint64_t)GUEST_FD_LIMIT;
+        // RLIMIT_NOFILE of a process that never set it: the instance's (kernel_ptable_nofile), the
+        // soft one as its table has it, which a restore brings back.
+        uint64_t nofile[2];
+        kernel_ptable_nofile(table, nofile);
+        if (fds && fds->soft_limit > 0) nofile[0] = (uint64_t)fds->soft_limit;
+        if (nofile[1] < nofile[0]) nofile[1] = nofile[0];
+        // No RLIMIT_NOFILE above fs.nr_open, which is what a table holds (Linux's do_prlimit).
+        if (args[2] && resource == LINUX_RLIMIT_NOFILE && new_lim[1] > (uint64_t)GUEST_FD_LIMIT &&
+            new_lim[0] <= new_lim[1])
+            return -LINUX_EPERM;
         int error = kernel_ptable_rlimit(table, task->process->pid, kernel_task_cred(task), pid, resource,
-                                         args[2] ? new_lim : NULL, args[3] ? old_lim : NULL, def_stack, def_nofile,
-                                         GUEST_FD_LIMIT);
+                                         args[2] ? new_lim : NULL, args[3] ? old_lim : NULL, def_stack, nofile[0],
+                                         nofile[1]);
         if (error) return error;
         if (args[2] && self && resource == LINUX_RLIMIT_NOFILE && fds) {
             int soft = new_lim[0] > (uint64_t)GUEST_FD_LIMIT ? GUEST_FD_LIMIT : (int)new_lim[0];
@@ -803,6 +814,9 @@ static void write_relative_timeout(const GuestMemory *memory, uint64_t address, 
 
 typedef enum { EPOLL_WAIT, EPOLL_PWAIT, EPOLL_PWAIT2 } EpollWaitKind;
 
+// The most events one epoll_wait gathers (epoll_wait_guest).
+enum { EPOLL_WAIT_BATCH = 4096 };
+
 static int64_t epoll_wait_guest(KernelTask *task, const uint64_t args[6],
                                 size_t data_offset, EpollWaitKind kind) {
     const GuestMemory *memory = task->process->memory;
@@ -827,7 +841,9 @@ static int64_t epoll_wait_guest(KernelTask *task, const uint64_t args[6],
     size_t size = data_offset + sizeof(uint64_t);
     int limit = (int)(uint32_t)args[2];
     if (limit <= 0 || (size_t)limit > INT32_MAX / size) return -LINUX_EINVAL;
-    if (limit > GUEST_FD_LIMIT) limit = GUEST_FD_LIMIT;
+    // At most so many at a time (Linux's own bound is INT_MAX / sizeof(struct epoll_event)): fewer
+    // than asked is what any wait may return.
+    if (limit > EPOLL_WAIT_BATCH) limit = EPOLL_WAIT_BATCH;
     GuestAddress address = {args[1]};
     if (guest_memory_prefix(memory, address, size, GUEST_WRITE) != size) return -LINUX_EFAULT;
     GuestFdEvent stack_events[64];
@@ -883,7 +899,8 @@ static int64_t poll_guest(KernelTask *task,
 
     _Static_assert(sizeof(GuestPollFd) == 8, "Linux pollfd layout");
     uint32_t count = (uint32_t)args[1];
-    if (count > GUEST_FD_LIMIT) return -LINUX_EINVAL;
+    // More than RLIMIT_NOFILE entries are EINVAL, as Linux's do_sys_poll.
+    if (count > (uint32_t)guest_fd_soft_limit(table_of(task))) return -LINUX_EINVAL;
     GuestAddress address = {args[0]};
     size_t bytes = count * sizeof(GuestPollFd);
     GuestPollFd stack_fds[64];
@@ -932,21 +949,34 @@ static int64_t select_fds(KernelTask *task, const uint64_t args[6], int64_t *rem
     if (!events_of(task) || !events_of(task)->poll) return -LINUX_ENOSYS;
     int32_t nfds = (int32_t)args[0];
     if (nfds < 0) return -LINUX_EINVAL;
-    if (nfds > GUEST_FD_LIMIT) nfds = GUEST_FD_LIMIT; // no descriptor lies above it
+    // No descriptor lies above the table's end (Linux's fdt->max_fds, to which it cuts nfds).
+    int32_t end = guest_fd_table_end(table_of(task));
+    if (nfds > end) nfds = end;
 
-    // The native 64-bit ABI copies whole fd-set words even if nfds ends inside one.
-    size_t set_bytes = ((size_t)nfds + 63) / 64 * sizeof(uint64_t);
-    uint64_t in_sets[3][GUEST_FD_BITMAP_WORDS] = {0};
-    uint64_t out_sets[3][GUEST_FD_BITMAP_WORDS] = {0};
+    // The native 64-bit ABI copies whole fd-set words even if nfds ends inside one. The three sets
+    // in, then the three out.
+    size_t words = ((size_t)nfds + 63) / 64, set_bytes = words * sizeof(uint64_t);
+    uint64_t stack_sets[6 * 64];
+    uint64_t *sets = words <= 64 ? stack_sets : kernel_call_alloc(6 * set_bytes);
+    if (!sets) return -LINUX_ENOMEM;
+    memset(sets, 0, 6 * set_bytes);
+    uint64_t *in_sets[3] = {sets, sets + words, sets + 2 * words};
+    uint64_t *out_sets[3] = {sets + 3 * words, sets + 4 * words, sets + 5 * words};
     for (int s = 0; s < 3; ++s) {
         if (!args[1 + s] || !set_bytes) continue;
         int error = guest_copy_in(memory, args[1 + s], in_sets[s], set_bytes);
-        if (error) return error;
+        if (error) {
+            if (sets != stack_sets) kernel_call_free(sets);
+            return error;
+        }
     }
 
     GuestPollFd stack_fds[64];
     GuestPollFd *fds = nfds <= 64 ? stack_fds : kernel_call_alloc((size_t)nfds * sizeof(*fds));
-    if (!fds) return -LINUX_ENOMEM;
+    if (!fds) {
+        if (sets != stack_sets) kernel_call_free(sets);
+        return -LINUX_ENOMEM;
+    }
     uint32_t count = 0;
     for (int32_t fd = 0; fd < nfds; ++fd) {
         uint64_t bit = UINT64_C(1) << (fd % 64);
@@ -965,6 +995,7 @@ static int64_t select_fds(KernelTask *task, const uint64_t args[6], int64_t *rem
     if (mask) kernel_signal_wait_mask_end(task, result);
     if (result < 0) {
         if (fds != stack_fds) kernel_call_free(fds);
+        if (sets != stack_sets) kernel_call_free(sets);
         return result;
     }
 
@@ -972,6 +1003,7 @@ static int64_t select_fds(KernelTask *task, const uint64_t args[6], int64_t *rem
     for (uint32_t i = 0; i < count; ++i) {
         if (fds[i].revents & 0x020) {
             if (fds != stack_fds) kernel_call_free(fds);
+            if (sets != stack_sets) kernel_call_free(sets);
             return -LINUX_EBADF; // POLLNVAL
         }
         int32_t fd = fds[i].fd;
@@ -991,12 +1023,11 @@ static int64_t select_fds(KernelTask *task, const uint64_t args[6], int64_t *rem
         }
     }
     if (fds != stack_fds) kernel_call_free(fds);
-    for (int s = 0; s < 3; ++s) {
-        if (!args[1 + s] || !set_bytes) continue;
-        int error = guest_copy_out(memory, args[1 + s], out_sets[s], set_bytes);
-        if (error) return error;
-    }
-    return ready_bits;
+    int error = 0;
+    for (int s = 0; s < 3 && !error; ++s)
+        if (args[1 + s] && set_bytes) error = guest_copy_out(memory, args[1 + s], out_sets[s], set_bytes);
+    if (sets != stack_sets) kernel_call_free(sets);
+    return error ? error : ready_bits;
 }
 
 static int64_t select_guest(KernelTask *task, const uint64_t args[6]) {

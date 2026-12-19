@@ -93,7 +93,8 @@ static void use_descriptors(KernelVforkChild *child, GuestFdTable *table) {
 GuestFdTable *kernel_vfork_unshare_files(KernelVforkChild *child) {
     GuestFdTable *shared = child->kernel_files.table;
     if (shared == &child->files) return NULL;
-    guest_fd_table_copy(shared, &child->files);
+    // Without memory for its own copy the child goes on with the parent's descriptors.
+    if (guest_fd_table_copy(shared, &child->files)) return NULL;
     use_descriptors(child, &child->files);
     return shared;
 }
@@ -131,8 +132,11 @@ int kernel_vfork_start(KernelTask *task, KernelVforkChild *child, uint64_t flags
     }
     if (flags & KERNEL_CLONE_FILES) {
         table->shared_owner_pid = guest_fd_lock_owner(table, parent->pid);
-    } else {
-        guest_fd_table_copy(files->table, table);
+    } else if ((error = guest_fd_table_copy(files->table, table))) {
+        kernel_files_release(&child->kernel_files);
+        kernel_signal_unshare_actions(process);
+        release_record(record);
+        return error;
     }
     child->sockets = *parent->sockets;
     child->sockets.kernel_files = &child->kernel_files;

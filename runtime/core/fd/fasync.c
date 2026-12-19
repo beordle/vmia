@@ -265,8 +265,8 @@ static void send_changes(KernelTask *task, GuestFdTable *table, KernelFasyncMatc
     Sending *sendings = NULL;
     GuestFileDescription **seen = NULL;
     size_t count = 0, capacity = 0;
-    for (int fd = 0; fd < GUEST_FD_LIMIT; ++fd) {
-        GuestFileDescription *file = table->entries[fd].file;
+    for (int fd = guest_fd_next(table, 0); fd >= 0; fd = guest_fd_next(table, fd + 1)) {
+        GuestFileDescription *file = guest_fd_file(table, fd);
         const GuestFdResource *resource = guest_file_resource(file);
         if (!resource || signals_itself(resource) || (match && !match(resource, context))) continue;
         int again = 0;

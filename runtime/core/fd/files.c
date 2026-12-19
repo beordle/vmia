@@ -64,7 +64,10 @@ int kernel_files_unshare_table(KernelFiles *files) {
     if (!copy) return -LINUX_ENOMEM;
     atomic_store(&copy->refs, 1);
     guest_fd_table_init(&copy->table);
-    guest_fd_table_copy(&old->table, &copy->table);
+    if (guest_fd_table_copy(&old->table, &copy->table)) {
+        free(copy);
+        return -LINUX_ENOMEM;
+    }
     copy->table.posix_lock_pid = old->table.posix_lock_pid;
     copy->table.shared_owner_pid = old->table.shared_owner_pid;
     files->table = &copy->table;

@@ -1876,16 +1876,25 @@ static int put_file_locks(KernelSnapshotSave *save, SnapshotWriter *out, uint32_
 
 static int put_files(KernelSnapshotSave *save, SnapshotWriter *out) {
     GuestFdTable *table = save->files->table;
-    const GuestFileDescription **seen = calloc(GUEST_FD_LIMIT, sizeof(*seen));
-    if (!seen) return -LINUX_ENOMEM;
-    uint32_t count = 0;
+    const GuestFileDescription **seen = NULL;
+    uint32_t count = 0, capacity = 0;
     int error = 0;
-    for (int fd = 0; fd < GUEST_FD_LIMIT && !error; ++fd) {
+    for (int fd = guest_fd_next(table, 0); fd >= 0 && !error; fd = guest_fd_next(table, fd + 1)) {
         const GuestFileDescription *file = guest_fd_file(table, fd);
         if (!file) continue;
         uint32_t index = 0;
         while (index < count && seen[index] != file) ++index;
         if (index == count) {
+            if (count == capacity) {
+                uint32_t grown_capacity = capacity ? capacity * 2 : 64;
+                const GuestFileDescription **grown = realloc(seen, grown_capacity * sizeof(*grown));
+                if (!grown) {
+                    error = -LINUX_ENOMEM;
+                    break;
+                }
+                seen = grown;
+                capacity = grown_capacity;
+            }
             seen[count++] = file;
             if ((error = put_file(save, out, index, fd, guest_file_resource(file))) ||
                 (error = put_file_locks(save, out, index, fd, file)))
@@ -3347,8 +3356,9 @@ static int finish_files(KernelSnapshotRestore *restore, RestoreState *state) {
     for (size_t i = 0; i < state->file_count; ++i) {
         RestoredFile *restored = &state->files[i];
         if (!error && ((restored->kind && restored->kind->link) || restored->lock_count)) {
-            int fd = 0;
-            while (fd < GUEST_FD_LIMIT && guest_fd_file(table, fd) != restored->file) ++fd;
+            int fd = guest_fd_next(table, 0);
+            while (fd >= 0 && guest_fd_file(table, fd) != restored->file) fd = guest_fd_next(table, fd + 1);
+            if (fd < 0) fd = GUEST_FD_LIMIT;
             if (restored->kind && restored->kind->link && fd < GUEST_FD_LIMIT &&
                 (error = restored->kind->link(restore, restored->version, &restored->record, fd)) &&
                 !restore->message[0])

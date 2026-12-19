@@ -218,7 +218,7 @@ void kernel_signal_swap_mask(KernelTask *task, uint64_t new_mask, uint64_t *old_
 
 | 操作 | 现状 | 做什么 |
 | --- | --- | --- |
-| `RLIMIT` | aarch64 先调平台，返回 `ENOSYS` 时退回 `linux.c:627` 的 `get_limit` 和 649 的 `prlimit_guest`；x86-64 完全在 `linux.c` 里（1346、1434），没有 `setrlimit`。macOS 用 `task.rlimits`（2705） | 表已在 `KernelProcess.rlimits`。`core/` 统一实现 `getrlimit`、`setrlimit`、`prlimit64`，两个架构共用。`RLIMIT_NOFILE` 的变化同步到 `guest_fd_set_limit` |
+| `RLIMIT` | aarch64 先调平台，返回 `ENOSYS` 时退回 `linux.c:627` 的 `get_limit` 和 649 的 `prlimit_guest`；x86-64 完全在 `linux.c` 里（1346、1434），没有 `setrlimit`。macOS 用 `task.rlimits`（2705） | 表已在 `KernelProcess.rlimits`。`core/` 统一实现 `getrlimit`、`setrlimit`、`prlimit64`，两个架构共用。`RLIMIT_NOFILE` 的变化同步到 `guest_fd_set_limit`；它的初值和描述符表的大小见 03-files.md“描述符表有多大” |
 | `CAPGET`、`CAPSET` | 只有 macOS（2495、2496） | 移到 `core/`，状态在 `KernelProcess.cap_*` |
 | `GETRUSAGE` | 只有 macOS（2494 → 2396） | 结构体编码移到 `core/`，新增宿主原语取 CPU 时间和最大驻留集；Windows 实现可以只填时间 |
 | `TIMERFD_*` | macOS 用 kqueue（`macos/fd_events.c:580`、`647`、`637`）；Windows 用 `core/epoll.c` 的 `kernel_timerfd_*`，另有 `windows_timerfd_settime_guest` 等做 guest 内存拷贝（`win_hal.c:93`、`108`） | guest 内存拷贝和参数校验移到 `core/`。两种后端按决策 D2 保留：`core/` 通过 `GuestFdEventOps` 之类的接口调用 |

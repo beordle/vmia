@@ -5,6 +5,7 @@
 #include <assert.h>
 #include <pthread.h>
 #include <stddef.h>
+#include <stdlib.h>
 #include <stdatomic.h>
 #include <unistd.h>
 
@@ -184,14 +185,40 @@ int main(void) {
     assert(finalizers == 2 && closes == 2 && last_closed == 0 && guest_fd_get(&files, 5)->handle == 2);
     assert(guest_fd_close(&files, 5) == 0);
 
-    for (int fd = 0; fd < GUEST_FD_LIMIT; ++fd)
+    // A new table holds Linux's default soft limit, 1024, in its first chunk.
+    assert(guest_fd_soft_limit(&files) == GUEST_FD_DEFAULT_SOFT && guest_fd_table_end(&files) == GUEST_FD_CHUNK);
+    for (int fd = 0; fd < GUEST_FD_DEFAULT_SOFT; ++fd)
         assert(guest_fd_add(&files, resource((uintptr_t)fd, NULL), 0) == fd);
-    assert(guest_fd_add(&files, resource(GUEST_FD_LIMIT, NULL), 0) == -24);
-    assert(last_closed == GUEST_FD_LIMIT);
-    assert(guest_fd_dup(&files, 0, GUEST_FD_LIMIT - 1, 0) == -24);
+    assert(guest_fd_add(&files, resource(GUEST_FD_DEFAULT_SOFT, NULL), 0) == -24);
+    assert(last_closed == GUEST_FD_DEFAULT_SOFT);
+    assert(guest_fd_dup(&files, 0, GUEST_FD_DEFAULT_SOFT - 1, 0) == -24);
     // The resource that found no descriptor was an open file already, which went as it failed.
     assert(finalizers == closes);
-    for (int fd = 0; fd < GUEST_FD_LIMIT; ++fd) assert(guest_fd_close(&files, fd) == 0);
+    // Raised, the table grows a chunk at a time as descriptors are added past the first.
+    enum { RAISED = 3 * GUEST_FD_CHUNK + 5 };
+    guest_fd_set_limit(&files, RAISED);
+    for (int fd = GUEST_FD_DEFAULT_SOFT; fd < RAISED; ++fd)
+        assert(guest_fd_add(&files, resource((uintptr_t)fd, NULL), 0) == fd);
+    assert(guest_fd_table_end(&files) == 4 * GUEST_FD_CHUNK);
+    assert(guest_fd_add(&files, resource(RAISED, NULL), 0) == -24);
+    int seen = 0;
+    for (int fd = guest_fd_next(&files, 0); fd >= 0; fd = guest_fd_next(&files, fd + 1)) assert(fd == seen++);
+    assert(seen == RAISED);
+    // A fork's copy holds every chunk that has a descriptor.
+    GuestFdTable *copy = calloc(1, sizeof(*copy));
+    assert(copy && guest_fd_table_copy(&files, copy) == 0);
+    assert(guest_fd_file(copy, RAISED - 1) && guest_fd_file(copy, RAISED - 1) == guest_fd_file(&files, RAISED - 1));
+    assert(guest_fd_table_end(copy) == 4 * GUEST_FD_CHUNK && guest_fd_soft_limit(copy) == RAISED);
+    guest_fd_table_close_all(copy);
+    free(copy);
+    // Lowered, descriptors above stay open but none is added there.
+    guest_fd_set_limit(&files, GUEST_FD_DEFAULT_SOFT);
+    assert(guest_fd_close(&files, 7) == 0 && guest_fd_close(&files, 2 * GUEST_FD_CHUNK) == 0);
+    assert(guest_fd_add(&files, resource(7, NULL), 0) == 7);
+    assert(guest_fd_add(&files, resource(GUEST_FD_LIMIT, NULL), 0) == -24);
+    assert(guest_fd_get(&files, RAISED - 1));
+    guest_fd_table_close_all(&files);
+    assert(guest_fd_table_end(&files) <= GUEST_FD_CHUNK && !guest_fd_get(&files, RAISED - 1));
     assert(finalizers == closes);
     check_threads();
     return 0;

@@ -96,6 +96,13 @@ The first public development line. Everything below is new to users of this repo
 
 ### Fixed
 
+- A guest process's descriptor table now grows as Linux's does, up to `fs.nr_open` (`1 << 20`),
+  and `RLIMIT_NOFILE` starts as the limits `vmia` itself was started with (soft 1024, hard 524288
+  where the host has none), so a program can raise its soft limit to the hard one and open as many
+  descriptors as on Linux: the table was a fixed 4096 with both limits at 4096, and Wine's server,
+  which keeps a memfd for each section a Windows process maps, ran out under Chromium (Bambu
+  Connect stayed on its spinner). `/proc/PID/limits` and `FDSize` say so; on macOS the Darwin
+  guest keeps 4096.
 - An `AF_INET6` UDP socket now takes an IPv4 address in `connect`, `sendto` and `sendmsg` as its
   IPv4-mapped address (`::ffff:a.b.c.d`), as Linux does (`IPV6_V6ONLY` still refuses it): vmia
   refused it with `EINVAL`, so glibc's `getaddrinfo`, which tries such a connection to sort its

@@ -3,6 +3,7 @@
 
 #include "core/fs/mount_space.h"
 #include "core/instance/process_table.h"
+#include "core/fd/fd_table.h"
 #include "abi/darwin/sandbox.h"
 #include "core/linux_errno.h"
 #include "core/event/park.h"
@@ -1799,6 +1800,19 @@ int kernel_ptable_core_limit(KernelProcessTable *table, int32_t pid, const uint6
     }
     unlock(table);
     return result;
+}
+
+void kernel_ptable_set_nofile(KernelProcessTable *table, uint64_t soft, uint64_t hard) {
+    lock(table);
+    table->records->nofile[0] = soft;
+    table->records->nofile[1] = hard < soft ? soft : hard;
+    unlock(table);
+}
+
+void kernel_ptable_nofile(const KernelProcessTable *table, uint64_t out[2]) {
+    const uint64_t *set = table && table->records ? table->records->nofile : NULL;
+    out[0] = set && set[1] ? set[0] : GUEST_FD_DEFAULT_SOFT;
+    out[1] = set && set[1] ? set[1] : GUEST_FD_DEFAULT_HARD;
 }
 
 static int may_access_rlimit(const KernelCredentials *caller, const KernelCredentials *target) {

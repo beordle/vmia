@@ -187,7 +187,10 @@ int kernel_task_clone_files(KernelTask *child, const KernelTask *parent, uint64_
         if (!private) return -LINUX_ENOMEM;
         atomic_store(&private->refs, 1);
         guest_fd_table_init(&private->table);
-        guest_fd_table_copy(source->table, &private->table);
+        if (guest_fd_table_copy(source->table, &private->table)) {
+            free(private);
+            return -LINUX_ENOMEM;
+        }
         table = &private->table;
     }
     KernelFiles copy = {0};

@@ -794,7 +794,21 @@ static void receive_signals(KernelProcess *process) {
 static void authorize_serial_ports(const RunSpec *spec);
 static const char *translation_cache(const RunSpec *spec, char *out, size_t size);
 
+// RLIMIT_NOFILE as this process had it from its caller, before the broker raises its own (a
+// native child inherits its parent's): what the instance's processes start with, at most what a
+// descriptor table holds (fs.nr_open).
+static void caller_nofile(uint64_t out[2]) {
+    struct rlimit files;
+    out[0] = GUEST_FD_DEFAULT_SOFT;
+    out[1] = GUEST_FD_DEFAULT_HARD;
+    if (getrlimit(RLIMIT_NOFILE, &files)) return;
+    out[1] = files.rlim_max == RLIM_INFINITY || files.rlim_max > GUEST_FD_LIMIT ? GUEST_FD_LIMIT : files.rlim_max;
+    out[0] = files.rlim_cur == RLIM_INFINITY || files.rlim_cur > out[1] ? out[1] : files.rlim_cur;
+}
+
 static void open_instance(WorkerProcess *self) {
+    uint64_t nofile[2];
+    caller_nofile(nofile);
     KernelRecording *recording = NULL;
     if (worker.spec->record) {
         int output;
@@ -833,6 +847,7 @@ static void open_instance(WorkerProcess *self) {
     if (kernel_local_instance_init(&worker.instance, shared, worker.multi, &linux_process_table_host,
                                    kernel_wake_host(), &worker.process_host))
         fail("cannot open the process table");
+    kernel_ptable_set_nofile(processes(), nofile[0], nofile[1]);
     worker.instance.instance.record = recording;
     processes()->lock_host = getpid();
     kernel_host_ready_set_poll(&worker.instance.host_ready, host_events_poll_ready);
@@ -3665,6 +3680,9 @@ int instance_run(const RunSpec *spec) {
     // Setting up the process takes no lock: no other thread runs yet, and without a current task
     // (kernel_current) the block hooks have nothing to let go of.
     guest_fd_table_init(&self->files);
+    uint64_t nofile[2];
+    kernel_ptable_nofile(processes(), nofile);
+    guest_fd_set_limit(&self->files, (int)nofile[0]);
     host_events_init(&self->files, &kernel_block_hooks);
     configure_egress();
     mount_file_systems(self);

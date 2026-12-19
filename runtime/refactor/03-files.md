@@ -231,6 +231,25 @@ int (*host_mapping)(void *obj, HostMapSource *out);         // 阶段 4e 的 mem
 
 因此这段互斥区保持外层锁，不能跨越 `kernel_block_begin` 与 `kernel_block_end`。只保护共享描述的操作，不改变事务的描述符回滚或 `CLOEXEC` 规则。`tests/core/test_fd_table.c` 用并发接收和文件表读锁探测复现反向取锁条件。
 
+### 描述符表有多大
+
+**Linux 的样子。** 每个进程的描述符表按需增长（`expand_files`），上限是 `RLIMIT_NOFILE` 的软限制，而软限制最多到硬限制，硬限制最多到 `fs.nr_open`（默认 `1 << 20`）。systemd 下登录会话的默认值是软 1024、硬 524288；子进程继承父进程的。Wine 的 wineserver 和每个 Wine 进程启动时都把软限制提到硬限制：wineserver 为每个客户端的每个节（section）留一个 memfd（"wine-mapping"），再经 `SCM_RIGHTS` 发给客户端，Chromium 装一页时同时开着几千个。
+
+**原先。** `GuestFdTable` 是定长的 `entries[4096]`，`RLIMIT_NOFILE` 软硬都是 4096，提不上去。Bambu Connect（Electron 33）在 Wine 下装欢迎页时，wineserver 在 4096 处 `EMFILE`（日志 "Too many open files"），渲染进程收不到节的描述符，窗口一直停在转圈的那一帧；只把上限改成 65536 的诊断构建就画出了欢迎页。原生在同一台机器上渲染进程的描述符峰值约 3100、wineserver 约 3700（其中约 2950 个是 memfd），几十秒后降下来；在 vmia 里它们在 4096 处卡住，此后的请求一直失败，所以计数不再下降。
+
+**现在**（`core/fd/fd_table.h`）：
+
+- 表分块，每块 1024 项（`GuestFdChunk`：项和这块的占用位图）。第一块在表里，其余的指针在 `more[]` 里，第一次装入那一段时 `calloc`（锁外分配，锁内发布，竞争输了就释放），以后不缩，到 `guest_fd_table_close_all` 才释放。最多 `GUEST_FD_LIMIT = 1 << 20` 项，即 `fs.nr_open`。找空位时没分配的块整块算空的；遍历用 `guest_fd_next`，只走已分配的块。fork（`guest_fd_table_copy`）只复制有占用的块；复制要分配，失败时 fork、vfork、`unshare(CLONE_FILES)` 返回 `ENOMEM`。
+- `RLIMIT_NOFILE`：Linux worker 在 broker 把它自己的宿主限制提到硬限制（`host/linux/broker.c` 的 `raise_file_limit`）之前读调用者的（`worker/linux_x86_64.c` 的 `caller_nofile`），存进进程表（`kernel_ptable_set_nofile`），实例的每个进程从它开始，与原生子进程继承父进程的一样；`RLIM_INFINITY` 和超过 `1 << 20` 的都记成 `1 << 20`。没有调用者限制的宿主（Windows、WebAssembly、ESP32）用 Linux 的默认值，软 1024、硬 524288（`GUEST_FD_DEFAULT_*`）。macOS 的 Darwin guest 仍是 4096（`DARWIN_FD_LIMIT`，`host/darwin/darwin_guest.c`），它的 spawn 文件动作也以此为界。
+- `setrlimit`/`prlimit64` 按 Linux 的 `do_prlimit`：软大于硬是 `EINVAL`，然后硬大于 `nr_open` 是 `EPERM`；非特权进程提高硬限制是 `EPERM`。降低软限制不关已开的高号描述符，只是此后 `dup2` 到它以上 `EBADF`、`F_DUPFD` 以上 `EINVAL`、新开 `EMFILE`。
+- 用到上限的地方改为读表：`poll` 的 `nfds` 超过软限制是 `EINVAL`（`do_sys_poll`）；`select` 把 `nfds` 截到表现在的大小（`fdt->max_fds`），集合按 `nfds` 分配，不再是栈上的 4096 位；`epoll_wait` 一次最多收 4096 个事件（少于要的是任何一次等待都可能的结果）；`close_range` 只走开着的描述符；`SCM_RIGHTS` 在途数以发送者的软限制为界（`ETOOMANYREFS`，`unix_scm_inflight`）。
+- `/proc/PID/status` 的 `FDSize` 是表现在的大小，`/proc/PID/limits` 的 "Max open files" 是进程的限制（它设过的，否则实例的）。`/proc/PID` 下的 inode 号由 `pid << 16 | what` 改为 `pid << 32 | what`，因为描述符链接和 fdinfo 的号要放得下 `1 << 20` 个描述符。
+- 快照：每个进程的软限制本来就在快照里（`snapshot.c`），硬限制不在，恢复后是恢复者的调用者的（不低于软限制）。快照的写入和预检（`session_format.c`、`preflight.c`）不再有按 `GUEST_FD_LIMIT` 定长的栈数组：每个成员的描述符引用按记录的顺序增长，重复的描述符号用一个位图拒绝。
+
+**宿主描述符。** Linux worker 里一个开着宿主文件的客体描述符占一个宿主描述符，宿主进程的上限是 broker 提到的硬限制；`--debug window=` 让几个客体进程共一个宿主进程时，它们共用这个上限，所以单个客体进程未必能开到自己的软限制，这时是 `EMFILE` 或 `ENFILE`。实例共享的表（tmpfs 描述、对象、broker 的持有）另有容量，见 `instance_limits.h`。
+
+**没做的。** 表只在 `close_all` 时缩；硬限制不进快照；Darwin guest 没改；Windows x64、WebAssembly 的默认值变成了软 1024（原先 4096），只编译，Windows 未在本机运行。测试：`tests/linux/nofile_many.c`（check L，`nofile_many-native`、`shadow-nofile_many`、`shadow-nofile_many-window`，取本脚本的 `ulimit -Sn`、`ulimit -Hn`；硬限制小于 8448 时说跳过）：限制与调用者的相同，软提到硬后开到 2 万个描述符、`/proc/self/fd` 的数目、`dup2` 到 `nr_open - 1` 以下最高处成功而再高 `EBADF`、`F_DUPFD` 在最高处 `EMFILE`、fork 子进程看得到全部、降低软限制后 `EMFILE` 而高号仍开着、`close_range` 清空、之后最低空位。
+
 ## 3c 挂载表，收回按路径的操作
 
 **涉及的操作。** `OPENAT`、`ACCESSAT`、`STATAT`、`STATX`、`STATFS`、`READLINKAT`、`MKDIRAT`、`MKNODAT`、`UNLINKAT`、`RENAMEAT`、`LINKAT`、`SYMLINKAT`、`FCHMODAT`、`UTIMENSAT`、`CHDIR`、`FCHDIR`、`GETCWD`、`UMASK`。

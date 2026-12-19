@@ -14914,7 +14914,10 @@ int kernel_darwin_spawn_apply(KernelTask *task, const DarwinSpawnRequest *reques
         if (request->set_exec) {
             GuestFdTable *staged = calloc(1, sizeof(*staged));
             if (!staged) return -LINUX_ENOMEM;
-            guest_fd_table_copy((task->process->files ? task->process->files->table : NULL), staged);
+            if (guest_fd_table_copy((task->process->files ? task->process->files->table : NULL), staged)) {
+                free(staged);
+                return -LINUX_ENOMEM;
+            }
             // SETEXEC runs in the caller. A later failed action must not
             // leave it in a different directory or with altered descriptors.
             KernelFiles *current = task->process->files;
@@ -14924,7 +14927,8 @@ int kernel_darwin_spawn_apply(KernelTask *task, const DarwinSpawnRequest *reques
                     change_dir = 1;
             KernelFiles files = {0};
             error = kernel_files_inherit(current, &files, staged, !change_dir);
-            uint64_t replaced[GUEST_FD_BITMAP_WORDS] = {0};
+            uint64_t *replaced = calloc(GUEST_FD_BITMAP_WORDS, sizeof(*replaced));
+            if (!error && !replaced) error = -LINUX_ENOMEM;
             if (!error) error = darwin_spawn_files(&files, request, replaced);
             if (!error && !current) error = -LINUX_EBADF; // no table to commit the actions to
             if (error) guest_fd_table_close_all(staged);
@@ -14937,6 +14941,7 @@ int kernel_darwin_spawn_apply(KernelTask *task, const DarwinSpawnRequest *reques
                 }
             }
             kernel_files_release(&files);
+            free(replaced);
             free(staged);
         } else {
             error = darwin_spawn_files(task->process->files, request, NULL);
@@ -15901,7 +15906,10 @@ static int64_t darwin_spawn(KernelTask *task, const DarwinHost *darwin, const ui
         uint64_t address = descriptor[FILE_ACTIONS].address;
         if (descriptor[FILE_ACTIONS].size < sizeof(header)) return -LINUX_EINVAL;
         if (guest_copy_in(memory, address, &header, sizeof(header))) return -LINUX_EFAULT;
-        if (header.count > header.allocated || header.count > GUEST_FD_LIMIT ||
+        /* Each action holds a path: the bound is the Darwin guest's descriptor limit (4096,
+           host/darwin/darwin_guest.c), not the table's, which would let a request allocate a
+           gigabyte. */
+        if (header.count > header.allocated || header.count > 4096 ||
             descriptor[FILE_ACTIONS].size != sizeof(header) + (uint64_t)header.count * sizeof(*request.files))
             return -LINUX_EINVAL;
         if (header.count) {

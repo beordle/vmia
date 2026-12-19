@@ -741,23 +741,23 @@ static int64_t next_socket(void *context, KernelLoopbackName *cursor, KernelLoop
 
 enum {
     CLOCK_TICK_NS = 1000000000 / KERNEL_USER_HZ,
-    // Inode numbers below a process's directory: (id << 16) | what. Its files are below
-    // INO_DESCRIPTORS, its descriptor links from there up.
+    // Inode numbers below a process's directory: (id << 32) | what. Its files are below
+    // INO_DESCRIPTORS, its descriptor links from there up, then their fdinfo files.
     INO_DIRECTORY = 1,
     INO_DESCRIPTORS = 0x1000,
     INO_FDINFO = INO_DESCRIPTORS + GUEST_FD_LIMIT,
 };
 
-static uint64_t process_ino(int32_t id, unsigned what) { return (uint64_t)(uint32_t)id << 16 | what; }
+static uint64_t process_ino(int32_t id, unsigned what) { return (uint64_t)(uint32_t)id << 32 | what; }
 
 int32_t kernel_procfs_process_directory(const GuestFdResource *file, uint64_t *identity) {
     KernelStat status;
     // Only a top-level directory has a subject (procfs_open).
     if (!kernel_generated_owns(&kernel_procfs_ops, NULL, file) || !(*identity = kernel_listing_subject_of(file)) ||
-        !file->ops->stat || file->ops->stat(file->metadata, &status) || (status.ino & 0xffff) != INO_DIRECTORY ||
-        status.ino >> 16 > INT32_MAX)
+        !file->ops->stat || file->ops->stat(file->metadata, &status) || (status.ino & 0xffffffffu) != INO_DIRECTORY ||
+        status.ino >> 32 > INT32_MAX)
         return 0;
-    return (int32_t)(status.ino >> 16);
+    return (int32_t)(status.ino >> 32);
 }
 
 typedef enum {
@@ -1042,6 +1042,11 @@ static char *process_stat(const KernelProcFs *fs, const Target *target, size_t *
     return text_finish(&text, failed, length);
 }
 
+static GuestFdTable *proc_fds(const KernelProcFs *fs);
+
+// FDSize: the descriptors the table has room for now (Linux's fdt->max_fds).
+static int fd_size(const GuestFdTable *table) { return table ? guest_fd_table_end(table) : GUEST_FD_CHUNK; }
+
 static char *process_status(const KernelProcFs *fs, const Target *target, size_t *length) {
     const KernelPidRecord *task = &target->view.task, *process = &target->view.process;
     const char *name;
@@ -1060,7 +1065,8 @@ static char *process_status(const KernelProcFs *fs, const Target *target, size_t
                              kernel_cred_guest_id(kernel_current, KERNEL_GID_MAP, cred->gid),
                              kernel_cred_guest_id(kernel_current, KERNEL_GID_MAP, cred->egid),
                              kernel_cred_guest_id(kernel_current, KERNEL_GID_MAP, cred->sgid),
-                             kernel_cred_guest_id(kernel_current, KERNEL_GID_MAP, cred->fsgid), GUEST_FD_LIMIT);
+                             kernel_cred_guest_id(kernel_current, KERNEL_GID_MAP, cred->fsgid),
+                             fd_size(proc_fds(fs)));
     const char *labels[] = {"NStgid", "NSpid", "NSpgid", "NSsid"};
     const uint16_t *ids[] = {process->ns_pid, task->ns_pid, process->ns_pgid, process->ns_sid};
     const int32_t root[] = {process->id, task->id, process->pgid, process->sid};
@@ -1208,13 +1214,19 @@ static int process_file(const KernelProcFs *fs, const Target *target, ProcessEnt
     case FILE_MOUNTINFO: case FILE_MOUNTS:
         *data = mounts_text(fs, what == FILE_MOUNTINFO, length);
         break;
-    case FILE_LIMITS:
+    case FILE_LIMITS: {
+        // The process's own where it set them, else the instance's (kernel_ptable_nofile).
+        const KernelPidRecord *process = &target->view.process;
+        uint64_t nofile[2];
+        kernel_ptable_nofile(process_table(fs), nofile);
+        if (process->rlimits_set & (1u << 7)) memcpy(nofile, process->rlimits[7], sizeof(nofile));
         snprintf(line, sizeof(line),
-                 "Limit                     Soft Limit           Hard Limit           Units\n"
-                 "Max open files            %d                 %d                 files\n",
-                 GUEST_FD_LIMIT, GUEST_FD_LIMIT);
+                 "Limit                     Soft Limit           Hard Limit           Units     \n"
+                 "Max open files            %-20llu %-20llu files     \n",
+                 (unsigned long long)nofile[0], (unsigned long long)nofile[1]);
         *data = copy_text(line, length);
         break;
+    }
     case FILE_AUXV: {
         // AT_PAGESZ and AT_CLKTCK followed by AT_NULL.
         uint64_t auxv[6] = {0}, *end = auxv;
@@ -1986,14 +1998,16 @@ static int fdinfo_open(KernelProcFs *fs, int32_t pid, uintptr_t tag, int live, c
         if (!live || view_of(fs, pid, &target.view)) return -LINUX_ENOENT;
         return open_fdinfo(fs, &target, descriptor_number(name), flags, out);
     }
-    KernelDirEntry *entries = calloc(live ? GUEST_FD_LIMIT + 2u : 2u, sizeof(*entries));
+    GuestFdTable *fds = proc_fds(fs);
+    size_t available = 2;
+    for (int fd = live ? guest_fd_next(fds, 0) : -1; fd >= 0; fd = guest_fd_next(fds, fd + 1)) ++available;
+    KernelDirEntry *entries = calloc(available, sizeof(*entries));
     if (!entries) return -LINUX_ENOMEM;
     size_t count = 2;
     entries[0] = (KernelDirEntry){".", ino, KERNEL_DT_DIR};
     entries[1] = (KernelDirEntry){"..", live ? process_ino(pid, INO_DIRECTORY) : ino, KERNEL_DT_DIR};
-    GuestFdTable *fds = proc_fds(fs);
-    for (int fd = 0; live && fd < GUEST_FD_LIMIT; ++fd) {
-        if (!guest_fd_get(fds, fd)) continue;
+    // Descriptors another thread opens after they were counted are left out (process_fd_entries).
+    for (int fd = live ? guest_fd_next(fds, 0) : -1; fd >= 0 && count < available; fd = guest_fd_next(fds, fd + 1)) {
         KernelDirEntry *entry = &entries[count++];
         *entry = (KernelDirEntry){.ino = process_ino(pid, INO_FDINFO + (unsigned)fd), .type = KERNEL_DT_REG};
         snprintf(entry->name, sizeof(entry->name), "%d", fd);

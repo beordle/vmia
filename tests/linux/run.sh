@@ -131,6 +131,7 @@ fi
 # open(O_CREAT) at RLIMIT_NOFILE: EMFILE, and no file made. Self-checking; the native kernel is its
 # oracle.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/emfile_create.c" -o "$out/emfile_create"
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/nofile_many.c" -o "$out/nofile_many"
 # connect(2) of an AF_INET6 datagram socket to an AF_INET address: its IPv4-mapped peer, as glibc's
 # getaddrinfo needs to order its answers. Self-checking; the native kernel is its oracle.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/udp6_mapped.c" -o "$out/udp6_mapped"
@@ -1129,6 +1130,23 @@ expect shadow-emfile_create 0 $run --root / "$out/emfile_create"
 expect_line shadow-emfile_create stdout "emfile_create ok"
 expect shadow-emfile_create-window 0 $run --debug window=chunked --root / "$out/emfile_create"
 expect_line shadow-emfile_create-window stdout "emfile_create ok"
+# RLIMIT_NOFILE is the caller's, and the descriptor table grows to it: the worker's was a fixed
+# 4096 entries, cur = max, and Wine's server, which holds a memfd for each section of each client,
+# ran out of descriptors under Chromium (refactor/03-files.md, "描述符表有多大"). The test is told
+# the limits this script runs with; under a hard limit too small to show the table grow, it skips.
+nofile_soft=$(ulimit -Sn) nofile_hard=$(ulimit -Hn)
+if ! { selected nofile_many-native || selected shadow-nofile_many || selected shadow-nofile_many-window; }; then
+    :
+elif "$out/nofile_many" "$nofile_soft" "$nofile_hard" | grep -q '^nofile_many skipped'; then
+    printf 'nofile_many: skipped (RLIMIT_NOFILE hard limit %s)\n' "$nofile_hard"
+else
+    expect nofile_many-native 0 "$out/nofile_many" "$nofile_soft" "$nofile_hard"
+    expect_line nofile_many-native stdout "nofile_many ok"
+    expect shadow-nofile_many 0 $run --root / "$out/nofile_many" "$nofile_soft" "$nofile_hard"
+    expect_line shadow-nofile_many stdout "nofile_many ok"
+    expect shadow-nofile_many-window 0 $run --debug window=chunked --root / "$out/nofile_many" "$nofile_soft" "$nofile_hard"
+    expect_line shadow-nofile_many-window stdout "nofile_many ok"
+fi
 # An IPv4 address on an AF_INET6 datagram socket: the worker refused it with EINVAL, and glibc's
 # getaddrinfo then put every IPv6 answer before the IPv4 ones on a host with no IPv6 route.
 # A host with no IPv6 sockets (a container's) has nothing to test, and the worker has none either:

@@ -801,10 +801,13 @@ int kernel_process_fork_state(KernelTask *task, KernelProcess *child, KernelTask
     if (flags & KERNEL_CLONE_FILES) error = kernel_files_share_table(parent_files);
     if (error) return error;
     GuestFdTable *child_table = flags & KERNEL_CLONE_FILES ? parent_files->table : table;
+    if (!(flags & KERNEL_CLONE_FILES) && (error = guest_fd_table_copy(parent_files->table, table))) return error;
     error = kernel_files_inherit(parent_files, files, child_table, !!(flags & KERNEL_CLONE_FS));
-    if (error) return error;
+    if (error) {
+        guest_fd_table_close_all(table);
+        return error;
+    }
     if (!(flags & KERNEL_CLONE_FILES)) {
-        guest_fd_table_copy(parent_files->table, table);
         for (int fd = guest_fd_next(table, 0); fd >= 0; fd = guest_fd_next(table, fd + 1))
             if (kernel_pidfd_cloning(guest_fd_get(table, fd))) guest_fd_close(table, fd);
     }
