@@ -61,12 +61,12 @@ int display_png_write(FILE *out, const void *pixels, int32_t width, int32_t heig
         }
         put_be32(z + at, (b << 16) | a);
         at += 4;
-        rewind(out);
         unsigned char header[13];
         put_be32(header, (uint32_t)width), put_be32(header + 4, (uint32_t)height);
         header[8] = 8, header[9] = 2, header[10] = 0, header[11] = 0, header[12] = 0; // 8-bit RGB
-        failed = fwrite("\x89PNG\r\n\x1a\n", 1, 8, out) != 8 || chunk(out, "IHDR", header, 13) ||
-                 chunk(out, "IDAT", z, at) || chunk(out, "IEND", NULL, 0) || fflush(out);
+        // Each frame over the last (the same size: a screen's frames do not change it).
+        failed = fseek(out, 0, SEEK_SET) != 0 || fwrite("\x89PNG\r\n\x1a\n", 1, 8, out) != 8 ||
+                 chunk(out, "IHDR", header, 13) || chunk(out, "IDAT", z, at) || chunk(out, "IEND", NULL, 0) || fflush(out);
     }
     free(image);
     free(z);
