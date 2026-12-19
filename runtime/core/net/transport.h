@@ -16,6 +16,7 @@
 
 #include "core/instance/instance_limits.h"
 #include "core/fd/fd_table.h"
+#include "core/net/file_right.h"
 #include "core/net/identity.h"
 #include "core/net/socket_options.h"
 #include "core/instance/process_table.h"
@@ -102,37 +103,7 @@ typedef struct {
     char bytes[KERNEL_UNIX_PATH + 1];
 } KernelUnixName;
 
-// A file in flight.
-enum {
-    KERNEL_UNIX_RIGHT_ENDPOINT = 1,
-    KERNEL_UNIX_RIGHT_HANDLE = 2,
-    KERNEL_UNIX_RIGHT_SOCKET = 3,
-    KERNEL_UNIX_RIGHT_TMPFS = 4,
-    KERNEL_UNIX_RIGHT_EVENT = 5,
-    KERNEL_UNIX_RIGHT_FIFO = 6,
-    // A file that is nothing but what it is and its status flags (core/fd/shared_status.h).
-    KERNEL_UNIX_RIGHT_STATUS = 7,
-    // A virtio-gpu PRIME dma-buf fd (core/gpu/virtgpu.h): endpoint holds the GPU resource id.
-    KERNEL_UNIX_RIGHT_DMABUF = 8,
-    // A retained GuestFileDescription* in a single-host-process instance (no cross-process handle).
-    KERNEL_UNIX_RIGHT_LOCAL_DESC = 9,
-};
-typedef struct {
-    uint8_t kind;
-    uint8_t maker;       // STATUS: what makes the file again (KERNEL_REMADE_BY_*)
-    uint8_t inet;        // HANDLE: adopt the shared INET state together with the broker handle
-    uint8_t reserved;
-    uint32_t open_flags; // the open file's status flags (O_ACCMODE, O_APPEND, O_NONBLOCK)
-    uint32_t endpoint;   // ENDPOINT: the socket
-    // HANDLE, STATUS: the mount whose file system opened it (kernel_files_mount_key), or 0
-    uint32_t mount;
-    int64_t hold;               // HANDLE: the broker's hold (core/instance/broker.h)
-    // The open file description the file is, which the queue holds a reference to while the right
-    // is in flight: every instance-backed object's, and a host file's (HANDLE) whose description is
-    // the instance's (KernelFileOps.description); {0, 0} for none.
-    KernelObjectId description;
-    uint64_t identity; // STATUS: what the file is, where its description does not say (KernelFileOps.share)
-} KernelUnixRight;
+// A file in flight: core/net/file_right.h (KernelFileRight).
 
 // ---- The shared records -----------------------------------------------------------------------
 
@@ -201,7 +172,7 @@ typedef struct {
 typedef struct {
     uint32_t next;
     uint32_t uid; // whose in-flight count it is on
-    KernelUnixRight right;
+    KernelFileRight right;
 } KernelUnixRightRecord;
 
 typedef struct {

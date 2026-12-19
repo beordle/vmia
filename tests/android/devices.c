@@ -6,14 +6,17 @@
 #include <sys/syscall.h>
 #include <fcntl.h>
 #include <linux/android/binder.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -294,6 +297,80 @@ static void binder(int delay_reply) {
     binder_send(fd, BC_REPLY, &tx, sizeof(tx));
     int status;
     CHECK(waitpid(child, &status, 0) == child && status == 0);
+    close(fd);
+}
+
+// Files of every kind travel in a transaction, as in SCM_RIGHTS: a device the instance makes
+// (/dev/null), an eventfd and a host UDP socket. The receiver's descriptors are of the same open
+// files: the eventfd's count and the socket's queue are the sender's too.
+typedef struct {
+    struct binder_fd_object null, event, inet;
+} KindsParcel;
+
+static void binder_file_kinds(void) {
+    int fd = binder_open();
+    CHECK(ioctl(fd, BINDER_SET_CONTEXT_MGR, 0) == 0);
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        fd = binder_open();
+        int null = open("/dev/null", O_WRONLY | O_CLOEXEC);
+        int event = eventfd(5, EFD_CLOEXEC);
+        int inet = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+        CHECK(null >= 0 && event >= 0 && inet >= 0);
+        struct sockaddr_in address = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+        CHECK(!bind(inet, (struct sockaddr *)&address, sizeof(address)));
+        const KindsParcel parcel = {
+            .null = {.hdr.type = BINDER_TYPE_FD, .fd = (uint32_t)null},
+            .event = {.hdr.type = BINDER_TYPE_FD, .fd = (uint32_t)event},
+            .inet = {.hdr.type = BINDER_TYPE_FD, .fd = (uint32_t)inet},
+        };
+        const binder_size_t offsets[] = {offsetof(KindsParcel, null), offsetof(KindsParcel, event),
+                                         offsetof(KindsParcel, inet)};
+        struct binder_transaction_data tx = {.code = 22, .data_size = sizeof(parcel), .offsets_size = sizeof(offsets),
+                                              .data.ptr.buffer = (uintptr_t)&parcel,
+                                              .data.ptr.offsets = (uintptr_t)offsets};
+        binder_send(fd, BC_TRANSACTION, &tx, sizeof(tx));
+        binder_receive(fd, BR_REPLY, &tx);
+        CHECK(tx.data_size == 0);
+        binder_send(fd, BC_FREE_BUFFER, &tx.data.ptr.buffer, sizeof(tx.data.ptr.buffer));
+        uint64_t value;
+        CHECK(read(event, &value, sizeof(value)) == sizeof(value) && value == 7);
+        struct pollfd ready = {.fd = inet, .events = POLLIN};
+        char byte;
+        CHECK(poll(&ready, 1, 5000) == 1 && recv(inet, &byte, 1, 0) == 1 && byte == 'u');
+        _exit(0);
+    }
+    binder_send(fd, BC_ENTER_LOOPER, NULL, 0);
+    struct pollfd pfd = {.fd = fd, .events = POLLIN};
+    CHECK(poll(&pfd, 1, 5000) == 1 && (pfd.revents & POLLIN));
+    struct binder_transaction_data tx;
+    binder_receive(fd, BR_TRANSACTION, &tx);
+    CHECK(tx.code == 22 && tx.sender_pid == child && tx.data_size == sizeof(KindsParcel));
+    const KindsParcel *parcel = (const void *)(uintptr_t)tx.data.ptr.buffer;
+    CHECK(parcel->null.hdr.type == BINDER_TYPE_FD && parcel->event.hdr.type == BINDER_TYPE_FD &&
+          parcel->inet.hdr.type == BINDER_TYPE_FD);
+    int null = (int)parcel->null.fd, event = (int)parcel->event.fd, inet = (int)parcel->inet.fd;
+    CHECK(fcntl(null, F_GETFD) == FD_CLOEXEC && fcntl(event, F_GETFD) == FD_CLOEXEC &&
+          fcntl(inet, F_GETFD) == FD_CLOEXEC);
+    struct stat status;
+    CHECK(!fstat(null, &status) && S_ISCHR(status.st_mode) && status.st_rdev == makedev(1, 3));
+    CHECK((fcntl(null, F_GETFL) & O_ACCMODE) == O_WRONLY && write(null, "gone", 4) == 4);
+    uint64_t value;
+    CHECK(read(event, &value, sizeof(value)) == sizeof(value) && value == 5);
+    value = 7;
+    CHECK(write(event, &value, sizeof(value)) == sizeof(value));
+    struct sockaddr_in address;
+    socklen_t length = sizeof(address);
+    CHECK(!getsockname(inet, (struct sockaddr *)&address, &length) && address.sin_family == AF_INET &&
+          address.sin_port != 0 && address.sin_addr.s_addr == htonl(INADDR_LOOPBACK));
+    CHECK(sendto(inet, "u", 1, 0, (struct sockaddr *)&address, length) == 1);
+    CHECK(!close(null) && !close(event) && !close(inet));
+    binder_send(fd, BC_FREE_BUFFER, &tx.data.ptr.buffer, sizeof(tx.data.ptr.buffer));
+    tx = (struct binder_transaction_data){0};
+    binder_send(fd, BC_REPLY, &tx, sizeof(tx));
+    int child_status;
+    CHECK(waitpid(child, &child_status, 0) == child && child_status == 0);
     close(fd);
 }
 
@@ -645,6 +722,7 @@ int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "--exit")) return 0; // devices_pseudothread's child
     ashmem();
     binder(argc > 1 && !strcmp(argv[1], "--delay-reply"));
+    binder_file_kinds();
     binder_refs();
     binder_capacity();
     binder_thread_order();

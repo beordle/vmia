@@ -5,7 +5,6 @@
 
 #include "core/event/kernel_lock.h"
 #include "core/event/park.h"
-#include "core/event/shared_pipe.h"
 #include "core/fd/fd_events.h"
 #include "core/fd/files.h"
 #include "core/host_memory.h"
@@ -15,7 +14,8 @@
 #include "core/instance/record_ring.h"
 #include "core/linux_errno.h"
 #include "core/mm/mm.h"
-#include "core/net/unix_socket.h"
+#include "core/net/file_right.h"
+#include "core/net/socket.h"
 #include "core/task/sys_cred.h"
 #include "core/task/sys_task.h"
 #include "core/task/task.h"
@@ -58,7 +58,6 @@ enum {
     BINDER_BUFFER_HAS_PARENT = 1,
     TF_ONE_WAY = 1, TF_ACCEPT_FDS = 0x10, TF_CLEAR_BUF = 0x20, FLAT_ACCEPTS_FDS = 0x100,
     TX_QUEUED = 1, TX_DELIVERED, TX_REPLIED,
-    RIGHT_TMPFS = 1, RIGHT_HOST, RIGHT_UNIX, RIGHT_FIFO,
     PROC_MAPPED = 1,
     NODE_HAS_WEAK = 1, NODE_HAS_STRONG = 2, NODE_PENDING_WEAK = 4, NODE_PENDING_STRONG = 8,
     DEATH_ARMED = 1, DEATH_QUEUED, DEATH_DELIVERED, DEATH_CLEAR_QUEUED,
@@ -673,58 +672,39 @@ static KernelBinderNode *lookup_node(KernelBinder *binder, uint32_t owner, uint6
     return NULL;
 }
 
-static void release_right(Instance *instance, const KernelBinderFd *right) {
-    if (right->kind == RIGHT_TMPFS || right->kind == RIGHT_FIFO)
-        kernel_object_inflight_drop(instance->objects, right->description);
-    if (right->kind == RIGHT_HOST) instance->release_handle(instance, right->broker_hold);
-    if (right->kind == RIGHT_UNIX)
-        kernel_unix_drop(instance->unix_sockets, right->endpoint, KERNEL_TRANSPORT_OWNER_PID);
-}
-
 static void release_rights(Instance *instance, KernelBinderTransaction *tx) {
-    for (unsigned i = 0; i < tx->fd_count; ++i) release_right(instance, &tx->fds[i]);
+    for (unsigned i = 0; i < tx->fd_count; ++i) kernel_file_right_release(instance, &tx->fds[i].right);
     tx->fd_count = 0;
 }
 
+// The calling process's descriptors and mounts, where a file is taken from or installed.
+static KernelFilePlace file_place(Instance *instance, GuestSockets *sockets) {
+    KernelTask *task = kernel_current;
+    const GuestSockets *own = task->process->sockets;
+    *sockets = own ? *own : (GuestSockets){0};
+    sockets->files = kernel_task_files(task)->table;
+    sockets->kernel_files = kernel_task_files(task);
+    return (KernelFilePlace){.instance = instance, .sockets = sockets, .unix_view = instance->unix_sockets};
+}
+
+// A descriptor the transaction carries, as SCM_RIGHTS would carry it: the file is taken from the
+// sender now and held by the transaction (Linux's binder_translate_fd takes the struct file).
 static int hold_fd(BinderFile *file, KernelBinderTransaction *tx, uint32_t offset, int fd, int array) {
     if (tx->fd_count == KERNEL_BINDER_FDS) return -LINUX_EMFILE;
-    GuestFdTable *table = kernel_task_files(kernel_current)->table;
-    GuestFileDescription *description = guest_fd_acquire(table, fd);
-    if (!description) return -LINUX_EBADF;
-    const GuestFdResource *resource = guest_file_resource(description);
     Instance *instance = file->instance;
-    KernelBinderFd right = {.offset = offset, .array = !!array};
-    uint32_t endpoint;
-    unsigned open_flags;
-    int unix_socket = instance->unix_sockets && kernel_unix_file(resource, &endpoint, &open_flags);
-    int fifo = kernel_shared_fifo_file_id(resource, &right.description);
-    int status = unix_socket || fifo ? 0 : kernel_tmpfs_share_file(resource, NULL, 0, &right.description);
-    if (unix_socket) {
-        right.kind = RIGHT_UNIX;
-        right.endpoint = endpoint;
-        right.flags = open_flags;
-        status = kernel_unix_hold(instance->unix_sockets, endpoint, KERNEL_TRANSPORT_OWNER_PID);
-    } else if (fifo) {
-        right.kind = RIGHT_FIFO;
-        status = kernel_object_inflight_take(instance->objects, right.description);
-    } else if (status > 0) {
-        right.kind = RIGHT_TMPFS;
-        status = kernel_object_inflight_take(instance->objects, right.description);
-    } else if (!status) {
-        int64_t native = instance->unix_host_handle ? instance->unix_host_handle(resource)
-                       : resource->kind == GUEST_FILE_NATIVE ? (int64_t)resource->handle : -1;
-        if (native < 0 || !instance->hold_handle || !instance->fetch_handle || !instance->open_handle ||
-            !instance->release_handle) status = -LINUX_EOPNOTSUPP;
-        else {
-            int flags = resource->ops && resource->ops->get_flags
-                      ? resource->ops->get_flags(resource->metadata) : KOPEN_RDWR;
-            right.kind = RIGHT_HOST;
-            right.flags = flags < 0 ? KOPEN_RDWR : (unsigned)flags;
-            status = instance->hold_handle(instance, native, &right.broker_hold);
-        }
+    GuestSockets sockets;
+    const KernelFilePlace place = file_place(instance, &sockets);
+    GuestFileDescription *description = guest_fd_acquire(sockets.files, fd);
+    if (!description) return -LINUX_EBADF;
+    KernelBinderFd carried = {.offset = offset, .array = !!array};
+    int keep;
+    int status = kernel_file_right_take(&place, description, &carried.right, &keep);
+    if (!status) {
+        status = kernel_file_right_hold(instance, &carried.right);
+        if (status) kernel_file_right_untake(instance, &carried.right);
     }
     guest_file_release(description);
-    if (!status) tx->fds[tx->fd_count++] = right;
+    if (!status) tx->fds[tx->fd_count++] = carried;
     return status;
 }
 
@@ -1415,39 +1395,11 @@ static uint64_t buffer_offset(KernelBinder *binder, uint32_t proc, uint64_t size
     return UINT64_MAX;
 }
 
-static int receive_fifo(Instance *instance, GuestFdTable *table, KernelObjectId id) {
-    if (!instance->description_files) return -LINUX_EOPNOTSUPP;
-    guest_description_adopt_lock(instance->description_files);
-    GuestFileDescription *wrapper = guest_description_find(instance->description_files, id.index);
-    int fd;
-    if (wrapper) fd = guest_fd_add_file(table, wrapper, GUEST_FD_CLOEXEC);
-    else {
-        fd = kernel_object_hold(instance->objects, id, instance->processes->self, 0);
-        if (!fd) {
-            GuestFdResource resource;
-            fd = kernel_shared_fifo_adopt(instance, id, &resource);
-            if (fd) kernel_object_put(instance->objects, id);
-            else fd = guest_fd_add(table, resource, GUEST_FD_CLOEXEC);
-        }
-    }
-    guest_description_adopt_unlock(instance->description_files);
-    return fd;
-}
-
-static int receive_fd(BinderFile *file, const KernelBinderFd *right) {
-    Instance *instance = file->instance;
-    GuestFdTable *table = kernel_task_files(kernel_current)->table;
-    if (right->kind == RIGHT_TMPFS)
-        return kernel_tmpfs_install_right(instance, table, right->description, GUEST_FD_CLOEXEC);
-    if (right->kind == RIGHT_FIFO) return receive_fifo(instance, table, right->description);
-    if (right->kind == RIGHT_UNIX)
-        return kernel_unix_install_right(instance->unix_sockets, table, right->endpoint, right->flags, 1);
-    int64_t handle;
-    int error = instance->fetch_handle(instance, right->broker_hold, 0, &handle);
-    if (error) return error;
-    GuestFdResource resource;
-    error = instance->open_handle(instance, handle, right->flags, &resource);
-    return error ? error : guest_fd_add(table, resource, GUEST_FD_CLOEXEC);
+static int receive_fd(BinderFile *file, const KernelBinderFd *carried) {
+    GuestSockets sockets;
+    const KernelFilePlace place = file_place(file->instance, &sockets);
+    int hold_taken;
+    return kernel_file_right_install(&place, &carried->right, GUEST_FD_CLOEXEC, 0, &hold_taken);
 }
 
 static int32_t sender_pid(const BinderFile *file, const KernelBinderTransaction *tx) {
