@@ -181,7 +181,7 @@ static int64_t proc_file_piece(KernelProcess *process, const KernelRemoteRequest
     memcpy(&what, bytes, sizeof(what));
     char *data;
     size_t length;
-    int error = kernel_procfs_private(process->memory, process->files, (KernelProcPrivate)what, &data, &length);
+    int error = kernel_procfs_private(process, what, &data, &length);
     if (error) return error;
     size_t piece = 0;
     if (request->address < length) {

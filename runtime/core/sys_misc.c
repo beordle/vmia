@@ -107,7 +107,7 @@ int64_t sysinfo_guest(const GuestMemory *memory, uint64_t address) {
 int64_t prctl_guest(const uint64_t args[6]) {
     int opt = (int)(uint32_t)args[0];
     switch (opt) {
-    case 1: // PR_SET_PDEATHSIG
+    case 1: // PR_SET_PDEATHSIG, without a process table (prctl_task keeps it with one)
     case 4: // PR_SET_DUMPABLE
     case 29: // PR_SET_TIMERSLACK
     case 0x53564d41: // PR_SET_VMA (PartitionAlloc)
@@ -144,11 +144,33 @@ static int64_t thread_name(KernelTask *task, int setting, uint64_t address) {
     return 0;
 }
 
+// PR_SET_MM, as prctl_set_mm checks it: stray arguments are EINVAL, then a caller without
+// CAP_SYS_RESOURCE gets EPERM. None of its options is implemented (the checkpoint tools' maps of
+// PR_SET_MM_MAP neither), so a capable caller gets EINVAL, Linux's answer to an unknown option.
+static int64_t set_mm(const uint64_t args[6]) {
+    enum { PR_SET_MM_AUXV = 12, PR_SET_MM_MAP = 14, PR_SET_MM_MAP_SIZE = 15 };
+    uint64_t option = args[1];
+    if (args[4] || (args[3] && option != PR_SET_MM_AUXV && option != PR_SET_MM_MAP && option != PR_SET_MM_MAP_SIZE))
+        return -LINUX_EINVAL;
+    if (!kernel_cred_capable(kernel_cred_current(), KERNEL_CAP_SYS_RESOURCE)) return -LINUX_EPERM;
+    return -LINUX_EINVAL;
+}
+
+// PR_SET_PDEATHSIG and PR_GET_PDEATHSIG: the calling thread's parent death signal, which the process
+// table keeps (KernelPidRecord.pdeath_signal) and sends when the thread that made this process ends.
+static int64_t parent_death_signal(KernelTask *task, KernelProcessTable *table, int setting, uint64_t value) {
+    if (setting) return value > KERNEL_PDEATH_SIGNAL_MAX ? -LINUX_EINVAL : kernel_ptable_pdeath_signal(table, task->tid, (int)value);
+    int signal = kernel_ptable_pdeath_signal(table, task->tid, -1);
+    if (signal < 0) return signal;
+    int32_t word = signal;
+    return guest_copy_out(task->process->memory, value, &word, sizeof(word)) ? -LINUX_EFAULT : 0;
+}
+
 // prctl: the credential options are core/task/sys_cred.h's, the subreaper the process table's, the rest
 // prctl_guest's.
 int64_t prctl_task(KernelTask *task, const uint64_t args[6]) {
-    enum { PR_GET_DUMPABLE = 3, PR_SET_DUMPABLE = 4, PR_SET_NAME = 15, PR_GET_NAME = 16, PR_SET_CHILD_SUBREAPER = 36,
-           PR_GET_CHILD_SUBREAPER = 37 };
+    enum { PR_SET_PDEATHSIG = 1, PR_GET_PDEATHSIG = 2, PR_GET_DUMPABLE = 3, PR_SET_DUMPABLE = 4, PR_SET_NAME = 15, PR_GET_NAME = 16, PR_SET_MM = 35,
+           PR_SET_CHILD_SUBREAPER = 36, PR_GET_CHILD_SUBREAPER = 37 };
     int option = (int)(uint32_t)args[0];
     if (option == 21) return kernel_seccomp_mode(task); // PR_GET_SECCOMP
     if (option == 22) { // PR_SET_SECCOMP
@@ -173,6 +195,9 @@ int64_t prctl_task(KernelTask *task, const uint64_t args[6]) {
     if ((option == PR_SET_CHILD_SUBREAPER || option == PR_GET_CHILD_SUBREAPER) && kernel_process_table(task->process))
         return kernel_child_subreaper(task, option == PR_SET_CHILD_SUBREAPER, args[1]);
     if (option == PR_SET_NAME || option == PR_GET_NAME) return thread_name(task, option == PR_SET_NAME, args[1]);
+    if ((option == PR_SET_PDEATHSIG || option == PR_GET_PDEATHSIG) && table && task->tid > 0)
+        return parent_death_signal(task, table, option == PR_SET_PDEATHSIG, args[1]);
+    if (option == PR_SET_MM) return set_mm(args);
     return prctl_guest(args);
 }
 

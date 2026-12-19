@@ -161,6 +161,10 @@ int kernel_cred_overrides(const KernelCredentials *cred);
 int kernel_cred_owns(const KernelCredentials *cred, uint32_t uid);
 // Making an entry in directory `dir`: write and search. 0 or -EACCES.
 int kernel_cred_may_create(const KernelCredentials *cred, const KernelStat *dir);
+// Making a hard link to `source` under fs.protected_hardlinks, which the instance always has
+// (Linux's may_linkat): its owner and CAP_FOWNER may; anyone else only to a regular file without
+// set-user-ID or executable set-group-ID that they may read and write. 0 or -LINUX_EPERM.
+int kernel_cred_may_link(const KernelCredentials *cred, const KernelStat *source);
 // Removing (or replacing) `victim` from `dir`: write and search, and the sticky bit's rule.
 // 0, -EACCES or -EPERM.
 int kernel_cred_may_delete(const KernelCredentials *cred, const KernelStat *dir, const KernelStat *victim);

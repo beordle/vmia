@@ -1137,8 +1137,17 @@ static int fifo_inode_chmod(Instance *instance, KernelObjectId id, uint32_t mode
     return error;
 }
 
+static int fifo_inode_chown(Instance *instance, KernelObjectId id, uint32_t uid, uint32_t gid, uint32_t mode) {
+    KernelTmpFs fs = fifo_store_view(instance);
+    lock(&fs);
+    uint32_t node = fifo_inode_locked(&fs, id);
+    if (node) set_owner(node_at(&fs, node), uid, gid, mode);
+    unlock(&fs);
+    return node ? 0 : -LINUX_ESTALE;
+}
+
 const KernelFifoInodeOps kernel_tmpfs_fifo_inodes = {
-    .stat = fifo_inode_stat, .statfs = fifo_inode_statfs, .chmod = fifo_inode_chmod,
+    .stat = fifo_inode_stat, .statfs = fifo_inode_statfs, .chmod = fifo_inode_chmod, .chown = fifo_inode_chown,
 };
 
 // ---- Open files -------------------------------------------------------------------------------

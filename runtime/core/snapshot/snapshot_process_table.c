@@ -89,6 +89,7 @@ static void put_record(SnapshotWriter *out, uint32_t version, const KernelPidRec
             snapshot_put_u8(out, (uint8_t)(sched->nice + 20));
             snapshot_put_u32(out, record->personality);
         }
+        if (version >= 12) snapshot_put_u8(out, record->pdeath_signal);
     } else {
         if (record->parent_tid || record->leader_exited || record->children_user_ns || record->children_system_ns) {
             snapshot_put_u32(out, (uint32_t)record->parent_tid);
@@ -186,6 +187,8 @@ static int get_user_namespace_limits(SnapshotReader *in, KernelUserNamespaces *s
 }
 
 uint32_t kernel_snapshot_process_table_version(const KernelPidTable *table) {
+    for (size_t i = 0; i < KERNEL_PID_SLOTS; ++i)
+        if (table->records[i].pdeath_signal) return 12;
     if (user_namespace_limits_written(&table->user_namespaces)) return 11;
     for (size_t i = 0; i < KERNEL_PID_SLOTS; ++i) {
         const KernelPidSched *sched = &table->records[i].sched;
@@ -370,6 +373,10 @@ static void get_record(SnapshotReader *in, uint32_t version, KernelPidRecord *re
                 if (nice > 19 || sched->priority > 99 || sched->reset_on_fork > 1) in->error = -LINUX_EINVAL;
                 sched->nice = (int8_t)nice;
                 record->personality = snapshot_get_u32(in);
+            }
+            if (version >= 12) {
+                record->pdeath_signal = snapshot_get_u8(in);
+                if (record->pdeath_signal > KERNEL_PDEATH_SIGNAL_MAX) in->error = -LINUX_EINVAL;
             }
         } else {
             if (snapshot_more(in)) {

@@ -50,7 +50,9 @@
 // others.
 // Version 11 appends each user namespace's max_user_namespaces, the initial one's first, written
 // only by a table where one was written.
-enum { SNAPSHOT_PROCESS_TABLE_VERSION = 11 };
+// Version 12 appends each record's parent death signal (KernelPidRecord.pdeath_signal), written only
+// by a table where a thread has one.
+enum { SNAPSHOT_PROCESS_TABLE_VERSION = 12 };
 
 // Tables that have never held a user namespace can still be read by a version 1 worker.
 uint32_t kernel_snapshot_process_table_version(const KernelPidTable *table);

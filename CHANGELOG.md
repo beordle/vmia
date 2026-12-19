@@ -86,6 +86,12 @@ The first public development line. Everything below is new to users of this repo
   allows), `/proc/cmdline`, `/proc/devices`, `/proc/sys/kernel/random/uuid`, `cap_last_cap`,
   `overflowuid`/`overflowgid` and other read-only sysctls, and `/proc/sys/user/max_user_namespaces`,
   which `unshare(CLONE_NEWUSER)` and `clone` obey per namespace as Linux does (`ENOSPC`).
+- A guest running as a user other than root now behaves as Linux does for that user: it stays
+  dumpable from its first instruction (other processes of the same user read its `/proc/PID`
+  files), it reads another process's `/proc/PID/fdinfo` when ptrace would let it, it may write
+  `/proc/sys/user/max_user_namespaces` inside a user namespace it made, and `link` follows
+  `protected_hardlinks`. `PR_SET_PDEATHSIG`, `/proc/PID/oom_score`, the scheduling columns of
+  `/proc/PID/stat` and `fchown` of a pipe are new.
 - `vmia import` and the image `vmia shell` downloads keep the archive's owners, groups and
   set-user-ID and set-group-ID bits (Alpine's `/etc/shadow` is `root:shadow` again), and every guest
   user, not only root, can list `vmia shell`'s `/`. Images imported before keep their old view until

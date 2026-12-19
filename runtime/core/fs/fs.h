@@ -216,10 +216,12 @@ typedef struct KernelFsOps {
                     size_t size, int flags);
     int64_t (*listxattr)(void *fs, KernelFsNode dir, const char *path, int nofollow, char *out, size_t cap);
     int (*removexattr)(void *fs, KernelFsNode dir, const char *path, int nofollow, const char *name);
-    // access(2) of the file at `path` for `mode` (KERNEL_ACCESS_*, not 0), for a file system that
-    // decides it itself (FUSE without default_permissions asks its daemon): 0 or a negative errno,
-    // or KERNEL_FS_ACCESS_BY_MODE to leave it to core/, which decides from what stat says, as it
-    // does for every file system without this slot. A read-only mount was checked already.
+    // The permission of the file at `path` for `mode` (KERNEL_ACCESS_*, not 0), Linux's
+    // inode_operations.permission, for a file system that decides it itself: FUSE without
+    // default_permissions asks its daemon, procfs's sysctls answer by capability (proc_sys_permission).
+    // access(2) and open ask it; 0 or a negative errno, or KERNEL_FS_ACCESS_BY_MODE to leave it to
+    // core/, which decides from what stat says, as it does for every file system without this slot.
+    // A read-only mount was checked already.
     int (*access)(void *fs, KernelFsNode dir, const char *path, int nofollow, unsigned mode);
     // Whether this mount decides every permission itself (FUSE without default_permissions):
     // core/ then checks none of open, create, remove, chmod, chown and utimes for it. NULL: no.

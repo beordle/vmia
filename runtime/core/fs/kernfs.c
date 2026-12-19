@@ -9,6 +9,8 @@
 #include "core/fd/shared_status.h"
 #include "core/instance/instance.h"
 #include "core/task/task.h"
+#include "core/task/cred.h"
+#include "core/task/sys_cred.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -168,6 +170,8 @@ typedef struct {
     const void *fs;
 } Blob;
 
+#define BLOB_MODE 0100444u
+
 static int64_t blob_pread(void *object, void *buffer, size_t length, int64_t offset) {
     return kernel_text_pread(&((Blob *)object)->text, buffer, length, offset);
 }
@@ -177,9 +181,10 @@ static int64_t blob_read(void *object, void *buffer, size_t length, unsigned ope
     return kernel_text_read(&((Blob *)object)->text, buffer, length);
 }
 
+// A file with no write method, as vfs_write finds it: EINVAL.
 static int64_t blob_write(void *object, const void *buffer, size_t length, unsigned open_flags) {
     (void)object; (void)buffer; (void)length; (void)open_flags;
-    return -LINUX_EACCES;
+    return -LINUX_EINVAL;
 }
 
 // A /proc file is one of Linux's seq_files, whose seq_lseek takes SEEK_SET and SEEK_CUR only: its
@@ -198,7 +203,7 @@ static int blob_stat(void *object, KernelStat *out) {
     Blob *blob = object;
     memset(out, 0, sizeof(*out));
     out->ino = blob->ino;
-    out->mode = 0100444u;
+    out->mode = BLOB_MODE;
     out->nlink = 1; // root's, as the kernel's files are
     out->size = (int64_t)blob->text.size;
     out->blksize = 4096;
@@ -321,7 +326,11 @@ static const KernelFileOps blob_ops = {
 int kernel_blob_open(const KernelFsOps *fs_ops, const void *fs, char *data, size_t size, uint64_t ino,
                      int64_t fs_magic, uint64_t kflags, KernelOpened *out) {
     int error = 0;
-    if ((kflags & KOPEN_ACCMODE) != KOPEN_RDONLY && !(kflags & KOPEN_PATH)) error = -LINUX_EACCES;
+    // Its mode is root's 0444 (blob_stat), which generic_permission lets a writer past only with
+    // CAP_DAC_OVERRIDE; such an open succeeds, and its writes fail (blob_write).
+    if ((kflags & KOPEN_ACCMODE) != KOPEN_RDONLY && !(kflags & KOPEN_PATH) &&
+        (!kernel_current || kernel_cred_permission(kernel_cred_current(), BLOB_MODE, 0, 0, KERNEL_MAY_WRITE)))
+        error = -LINUX_EACCES;
     else if (kflags & KOPEN_DIRECTORY) error = -LINUX_ENOTDIR;
     Blob *blob = error ? NULL : calloc(1, sizeof(*blob));
     if (!error && !blob) error = -LINUX_ENOMEM;

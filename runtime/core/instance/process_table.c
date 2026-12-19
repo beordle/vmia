@@ -56,6 +56,7 @@ typedef struct {
     unsigned hangup_count;
     int32_t namespace_members[KERNEL_PID_SLOTS]; // what the end of a namespace's init kills
     unsigned namespace_member_count;
+    int parent_deaths; // some thread's parent death signal is due (KernelPidRecord.pdeath_pending)
     int lifecycle;
 } Notices;
 
@@ -802,12 +803,41 @@ static void notice_parent(KernelProcessTable *table, Notices *notices, int32_t p
 // The notices of a change, sent once the lock is released. Then the zombies they announce become
 // waitable, and their parents' waits look again: a wait never returns a child before the signal
 // its end sent has gone out to the parent.
+// The parent death signals that are due, as Linux's group_send_sig_info(SEND_SIG_NOINFO) from the
+// ending thread, a batch at a time: each is taken off its thread's record under the lock and sent
+// after it, as a zombie's pending notice is.
+static void send_parent_deaths(KernelProcessTable *table) {
+    struct {
+        int32_t pid, from;
+        uint32_t uid, signal;
+    } batch[SIGNAL_BATCH];
+    for (unsigned count = SIGNAL_BATCH; count == SIGNAL_BATCH;) {
+        count = 0;
+        lock(table);
+        KernelPidTable *records = table->records;
+        for (unsigned index = 0; index < used_slots(records) && count < SIGNAL_BATCH; ++index) {
+            KernelPidRecord *thread = &records->records[index];
+            if (thread->state == KERNEL_PID_FREE || !thread->pdeath_pending) continue;
+            thread->pdeath_pending = 0;
+            batch[count++] = (__typeof__(batch[0])){thread->tgid, thread->pdeath_from, thread->pdeath_uid,
+                                                    thread->pdeath_signal};
+        }
+        unlock(table);
+        for (unsigned i = 0; i < count; ++i) {
+            const LinuxSignalfdSiginfo info = {.ssi_signo = batch[i].signal, .ssi_code = SI_USER_,
+                                               .ssi_pid = (uint32_t)batch[i].from, .ssi_uid = batch[i].uid};
+            kernel_ptable_queue_signal(table, batch[i].pid, 0, &info);
+        }
+    }
+}
+
 static void deliver(KernelProcessTable *table, const Notices *notices) {
     wake_lifecycle(table, notices->lifecycle);
     // SIGKILL from the kernel, for the processes of a namespace whose init ended.
     const LinuxSignalfdSiginfo kill = {.ssi_signo = 9, .ssi_code = SI_KERNEL_};
     for (unsigned i = 0; i < notices->namespace_member_count; ++i)
         kernel_ptable_queue_signal(table, notices->namespace_members[i], 0, &kill);
+    if (notices->parent_deaths) send_parent_deaths(table);
     int notify = table->host && table->host->notify;
     for (unsigned index = 0; index < notices->count; ++index) {
         const KernelPidNotice *notice = &notices->notices[index];
@@ -1661,6 +1691,34 @@ static int32_t surviving_thread(KernelPidTable *records, int32_t pid) {
     return first ? first->id : pid;
 }
 
+// Child process `child` lost the thread that made it, of process `from` whose real uid is `uid`,
+// which ended: each of the child's threads that asked for a parent death signal has it sent to the
+// process (Linux's forget_original_parent, on every such end, the thread a child moves to
+// included).
+static void parent_died(KernelPidTable *records, Notices *notices, const KernelPidRecord *child, int32_t from,
+                        uint32_t uid) {
+    if (child->state == KERNEL_PID_ZOMBIE) return;
+    for (unsigned index = 0; index < used_slots(records); ++index) {
+        KernelPidRecord *thread = &records->records[index];
+        if (thread->state == KERNEL_PID_FREE || thread->tgid != child->id || !thread->pdeath_signal) continue;
+        // A second end before the first is sent sends one: a signal pending twice is pending once.
+        thread->pdeath_pending = 1;
+        thread->pdeath_from = from;
+        thread->pdeath_uid = uid;
+        notices->parent_deaths = 1;
+    }
+}
+
+int kernel_ptable_pdeath_signal(KernelProcessTable *table, int32_t tid, int signal) {
+    if (signal < -1 || signal > KERNEL_PDEATH_SIGNAL_MAX) return -LINUX_EINVAL;
+    lock(table);
+    KernelPidRecord *record = find(table->records, tid);
+    int result = record ? (signal < 0 ? record->pdeath_signal : 0) : -LINUX_ESRCH;
+    if (record && signal >= 0) record->pdeath_signal = (uint8_t)signal;
+    unlock(table);
+    return result;
+}
+
 void kernel_ptable_remove_thread(KernelProcessTable *table, int32_t tid) {
     kernel_ptable_remove_thread_status(table, tid, 0);
 }
@@ -1672,6 +1730,7 @@ void kernel_ptable_remove_thread_status(KernelProcessTable *table, int32_t tid, 
     KernelPidRecord *record = find(records, tid);
     if (record) {
         int32_t pid = record->tgid;
+        uint32_t uid = record->cred.uid; // the sender of its children's parent death signals
         detach_tracees(table, &notices, tid, 0); // the thread traced them, not its process
         trace_ends(records, &notices, record, 0);
         if (record->kind == KERNEL_PID_THREAD && !thread_exit_traced(table, &notices, record, status))
@@ -1683,6 +1742,7 @@ void kernel_ptable_remove_thread_status(KernelProcessTable *table, int32_t tid, 
             if (child->parent != pid || wait_parent_tid(child) != tid || next == tid) continue;
             child->parent_tid = next == pid ? 0 : next;
             moved = 1;
+            parent_died(records, &notices, child, pid, uid);
         }
         if (moved) wake_parent(records, &notices, pid);
     }
@@ -2834,6 +2894,7 @@ static void end_process(KernelProcessTable *table, KernelPidRecord *process, int
     unsigned group_count = 0;
     FOR_EACH_PROCESS(records, child) {
         if (child->parent != process->id) continue;
+        parent_died(records, notices, child, process->id, process->cred.uid);
         child->parent = reaper;
         child->parent_tid = reaper_tid == reaper ? 0 : reaper_tid;
         // The process doing the adopting has not agreed to the old parent's exit signal.
@@ -4262,7 +4323,7 @@ int kernel_ptable_open_userns_file(KernelProcessTable *table, int32_t pid, const
     return result;
 }
 
-int kernel_ptable_set_cred(KernelProcessTable *table, int32_t id, const KernelCredentials *cred) {
+static int put_cred(KernelProcessTable *table, int32_t id, const KernelCredentials *cred, int change) {
     lock(table);
     KernelPidRecord *record = find(table->records, id);
     int result = record ? 0 : -LINUX_ESRCH;
@@ -4273,16 +4334,26 @@ int kernel_ptable_set_cred(KernelProcessTable *table, int32_t id, const KernelCr
         // no longer dumpable (suid_dumpable, 0).
         const KernelCredentials *old = &record->cred;
         KernelPidRecord *process = live_process(table->records, record->tgid);
-        if (process && (old->euid != cred->euid || old->egid != cred->egid || old->fsuid != cred->fsuid ||
+        if (change && process && (old->euid != cred->euid || old->egid != cred->egid || old->fsuid != cred->fsuid ||
                         old->fsgid != cred->fsgid || old->user_namespace != cred->user_namespace ||
-                        (cred->cap_permitted & ~old->cap_permitted)))
+                        (cred->cap_permitted & ~old->cap_permitted))) {
             process->dumpable = 0;
+            record->pdeath_signal = 0; // and has no parent death signal (commit_creds)
+        }
         if (old->user_namespace != cred->user_namespace)
             kernel_userns_release(&table->records->user_namespaces, old->user_namespace);
         record->cred = *cred;
     }
     unlock(table);
     return result;
+}
+
+int kernel_ptable_set_cred(KernelProcessTable *table, int32_t id, const KernelCredentials *cred) {
+    return put_cred(table, id, cred, 1);
+}
+
+int kernel_ptable_establish_cred(KernelProcessTable *table, int32_t id, const KernelCredentials *cred) {
+    return put_cred(table, id, cred, 0);
 }
 
 void kernel_ptable_set_identity(KernelProcessTable *table, const KernelIdentity *identity) {

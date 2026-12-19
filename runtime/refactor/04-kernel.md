@@ -496,6 +496,18 @@ typedef struct KernelExecImage {
 - **`user/max_user_namespaces`**：Linux 的 `ucounts` 上限按用户命名空间分层。每个用户命名空间（`core/instance/user_namespace.h`）存自己的 `max_user_namespaces`（新建的是 `INT32_MAX`），初始命名空间的上限在表头（默认 `KERNEL_USERNS_MAX`）。`kernel_userns_create` 沿父链向上，每一层数一遍该层之下、同一 uid 创建的活着的命名空间（`kernel_userns_charged`），任何一层到上限就是 `ENOSPC`，和 Linux 的 `inc_ucount` 一致。不存计数而是现数，所以失败、退出和快照恢复都不需要退还。写这个文件要在打开者的命名空间里有 `CAP_SYS_RESOURCE`。全在进程表的锁下。
 - **初始命名空间的链接**：`/proc/PID/ns/` 下的 `net`、`uts`、`ipc`、`cgroup`、`time`、`time_for_children` 指向初始命名空间（固定 inode，`KERNEL_INITNS_HANDLE`），`NS_GET_NSTYPE` 答对应的类型。实例还没有这些命名空间的 `unshare`。
 - **快照**：进程表第 11 版在第 10 版之后追加上限（u8 是否设过、u32 初始上限，然后每个用户命名空间一个 u32）；都是默认值时仍写旧版本。
+- **写的权限**（Linux 的 `proc_sys_permission`）：这个文件写得进去，看的是打开者在它所在的用户命名空间里有没有 `CAP_SYS_RESOURCE`（`kernel/ucount.c` 的 `set_permissions`），不看 uid 和 stat 里的 0644。所以 nobody `unshare(CLONE_NEWUSER)` 之后能写自己那层的上限。决定由 procfs 的 `KernelFsOps.access` 给出，`open` 和 `access(2)` 都先问它（15-credentials.md 第 5 节），不在打开路径里为这个文件开特例。
+
+### 多 UID：别的用户看到的 /proc
+
+gVisor 以前只以 nobody 跑（原生和 worker 两边都是），worker 里的 guest 却是 root，两边身份并不对称，要 root 的用例在两边都被跳过。现在 cell 带一个身份维度（`tests/external/README.md` 的"Identities"），以 root 跑一遍量出的差距在这里补上：
+
+- **`/proc/PID/fdinfo`**：`fdinfo` 目录是 0555（`fd` 仍是 0500），同一用户、能 ptrace 读的进程可以看别的进程的 `fdinfo/N`。内容和 `maps` 一样经 `KERNEL_REMOTE_PROC_FILE` 由目标进程渲染：请求字的低 8 位是种类（`KERNEL_PROC_PRIVATE_FDINFO`），其上是 fd 号（`kernel_proc_private_request`）；渲染和读自己的共用 `render_fdinfo`。打开时就取回内容，之后读的是这份。
+- **`/proc/PID/stat`**：第 18、19、40、41 列是调度属性给出的优先级、nice、实时优先级和策略（实时为 `-1 - priority`，否则 `20 + nice`）。
+- **`/proc/PID/oom_score`**：按 Linux 的 `oom_badness` 算：`oom_score_adj` 为 -1000 时是 0，否则 `resident + adj × total / 1000`，`total` 取 `KERNEL_RAM_KB / 4` 页，再换到 0..1000 的分数（`proc_oom_score` 的 `× 1000 / total` 再乘 2/3）。`resident` 是目标的驻留页数。
+- **`/proc/sys/fs/protected_hardlinks`** 为 1，`link` 照此检查（15-credentials.md 第 5 节）。
+- **只读的生成文件**（`kernel_blob_open`）：以写方式打开先按 0444 检查权限（非 root 是 `EACCES`），root 打开得了、写是 `EINVAL`，和 Linux 对只读 proc 文件的回答一样。
+- **管道的 `fchown`**：匿名管道和 FIFO 记着创建者的 uid、gid 和权限（快照已经存它们），`fchown` 在实例锁下改它们；tmpfs 上的 FIFO 交给 tmpfs 的 inode（`KernelFifoInodeOps.chown`，在 tmpfs 的 store 锁下）。
 
 ### msync 和 ELF 头
 

@@ -542,10 +542,16 @@ static int check_open(const KernelPath *path, uint64_t kflags, int nofollow, int
     if (error) return 0; // the open reports it
     if ((kflags & (KOPEN_CREAT | KOPEN_EXCL)) == (KOPEN_CREAT | KOPEN_EXCL)) return 0; // EEXIST
     unsigned access = search ? KERNEL_MAY_EXECUTE : open_access(kflags);
-    if (!access || kernel_cred_overrides(caller())) return 0;
+    if (!access) return 0;
     uint32_t type = status.mode & MODE_TYPE;
     if (type == MODE_DIRECTORY && (access & KERNEL_MAY_WRITE)) return 0; // EISDIR, the open's
     if (type == MODE_LINK) return 0; // O_NOFOLLOW: ELOOP, the open's
+    if (path->mount->ops->access) {
+        // The file system decides, as Linux's inode permission does in generic_permission's place.
+        int decided = path->mount->ops->access(path->mount->fs, path->node, path->rest, nofollow, access);
+        if (decided != KERNEL_FS_ACCESS_BY_MODE) return decided;
+    }
+    if (kernel_cred_overrides(caller())) return 0;
     return kernel_cred_permission(caller(), status.mode, status.uid, status.gid, access);
 }
 
@@ -1201,6 +1207,7 @@ static int link_open_file(KernelFiles *files, const GuestMemory *memory, const u
     if (!error && !stat_resource(file, &status)) {
         mode = status.mode & MODE_TYPE;
         if (is_directory(&status)) error = -LINUX_EPERM;
+        else error = kernel_cred_may_link(caller(), &status);
     }
     if (!error) error = sandbox_check_create(&to, mode);
     if (!error) error = mount->ops->link_file ? mount->ops->link_file(mount->fs, file, to.node, to.rest) : -LINUX_EPERM;
@@ -1259,10 +1266,16 @@ static int64_t sys_linkat(KernelFiles *files, const GuestMemory *memory, const u
     const KernelMount *mount = from.mount;
     KernelStat dir;
     int have_dir;
-    // As Linux: the new name first (EEXIST), then whether both are of one mount.
-    KernelStat existing;
-    error = to.trailing_slash ? -LINUX_ENOENT : check_create(&to, &dir, &have_dir);
-    if (!error && from.mount != to.mount) error = stat_resolved(&to, 1, &existing) ? -LINUX_EXDEV : -LINUX_EEXIST;
+    // As Linux's do_linkat: the new name first (filename_create: EEXIST), then whether both are of
+    // one mount (EXDEV), then protected_hardlinks on what the old name is (may_linkat), and only
+    // then whether the caller may write the new name's directory (vfs_link's may_create).
+    KernelStat existing, source;
+    error = to.trailing_slash ? -LINUX_ENOENT : 0;
+    if (!error && !stat_resolved(&to, 1, &existing)) error = -LINUX_EEXIST;
+    if (!error && from.mount != to.mount) error = -LINUX_EXDEV;
+    if (!error && !unchecked(&from, 1) && !stat_resolved(&from, !follow, &source))
+        error = kernel_cred_may_link(caller(), &source);
+    if (!error) error = check_create(&to, &dir, &have_dir);
     if (!error) error = sandbox_check_create(&to, 0); // A pathname source may change before the link runs.
     if (!error)
         error = mount->ops->link ? mount->ops->link(mount->fs, from.node, from.rest, to.node, to.rest, follow)
@@ -1643,6 +1656,22 @@ int kernel_files_chdir(KernelFiles *files, const char *name) {
                                 : -LINUX_ENOTDIR;
     kernel_opened_release(&opened);
     return error ? error : kernel_files_set_cwd(files, mount, node, 1);
+}
+
+// fchdir: the same search permission as chdir asks of the directory (Linux's fchdir,
+// file_permission(MAY_EXEC | MAY_CHDIR)), checked on the open directory's stat.
+static int64_t sys_fchdir(KernelFiles *files, int fd) {
+    if (!kernel_cred_overrides(caller())) {
+        GuestFileDescription *file = guest_fd_acquire(files->table, fd);
+        if (!file) return -LINUX_EBADF;
+        KernelStat status;
+        int error = kernel_file_stat(file, &status);
+        guest_file_release(file);
+        if (!error && (status.mode & 0170000) == 0040000 &&
+            (error = kernel_cred_permission(caller(), status.mode, status.uid, status.gid, KERNEL_MAY_EXECUTE)))
+            return error;
+    }
+    return kernel_files_fchdir(files, fd);
 }
 
 static int64_t sys_chdir(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
@@ -3207,7 +3236,7 @@ int64_t kernel_files_operation(KernelFiles *files, const GuestMemory *memory, Ke
     case KFILE_ACCESSAT: return sys_accessat(files, memory, args);
     case KFILE_GETCWD: return sys_getcwd(files, memory, args);
     case KFILE_CHDIR: return sys_chdir(files, memory, args);
-    case KFILE_FCHDIR: return kernel_files_fchdir(files, (int)args[0]);
+    case KFILE_FCHDIR: return sys_fchdir(files, (int)args[0]);
     case KFILE_UNLINKAT: return kernel_files_unlinkat(files, memory, args, 0);
     case KFILE_MKDIRAT: return sys_mkdirat(files, memory, args);
     case KFILE_MKNODAT: return sys_mknodat(files, memory, args);

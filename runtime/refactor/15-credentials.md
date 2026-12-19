@@ -105,12 +105,12 @@ tables of `core/linux.c`:
 | `setuid` | 105 | 146 | with `CAP_SETUID` all three uids, else only `euid`, to `uid` or `suid` |
 | `setgid` | 106 | 144 | the same with `CAP_SETGID` |
 | `setreuid` `setregid` | 113 114 | 145 143 | `-1` keeps; real may become real or effective, effective any of the three; `suid` follows the new `euid` when the real id is set or the effective one changes to other than the old real one |
-| `setresuid` `setresgid` | 117 119 | 147 149 | `-1` keeps; each new id must be one of the current three, unless capable |
+| `setresuid` `setresgid` | 117 119 | 147 149 | `-1` keeps; each new id must be one of the current three, unless capable; a call that changes nothing changes nothing else either (no fix-ups, no new file-system id), as Linux returns early |
 | `getresuid` `getresgid` | 118 120 | 148 150 | three words |
 | `setfsuid` `setfsgid` | 122 123 | 151 152 | returns the old value always; changes it when it is one of the four ids or the caller is capable |
 | `getgroups` `setgroups` | 115 116 | 158 159 | `setgroups` needs `CAP_SETGID`, at most 32 |
 | `capget` `capset` | 125 126 | 90 91 | versions 1, 2 and 3; `capset` only on the caller (`pid` 0 or its tid) |
-| `prctl` | 157 | 167 | `PR_GET/SET_KEEPCAPS`, `PR_CAPBSET_READ/DROP`, `PR_GET/SET_NO_NEW_PRIVS`, `PR_GET/SET_SECUREBITS`, `PR_CAP_AMBIENT` |
+| `prctl` | 157 | 167 | `PR_GET/SET_KEEPCAPS`, `PR_CAPBSET_READ/DROP`, `PR_GET/SET_NO_NEW_PRIVS`, `PR_GET/SET_SECUREBITS`, `PR_CAP_AMBIENT`, `PR_GET/SET_PDEATHSIG`; `PR_SET_MM` is `EPERM` without `CAP_SYS_RESOURCE` and `EINVAL` with it (no field of the memory map is settable) |
 
 Every change of an id also sets the file-system id to the new effective one. The capability
 fix-ups of `cap_emulate_setxuid` follow every uid change (not under `SECBIT_NO_SETUID_FIXUP`):
@@ -131,6 +131,25 @@ the capability sets as `cap_bprm_creds_from_file` does for a file without file c
 process whose real or effective uid becomes 0 gets permitted = bounding | inheritable and, with
 effective uid 0, effective = permitted; any other gets permitted = effective = ambient. A set-ID
 transition clears ambient.
+
+**Committing and establishing.** A thread's credentials reach the process table in one of two ways
+(`core/task/sys_cred.c`, `core/instance/process_table.c`). `kernel_cred_commit` and
+`kernel_ptable_set_cred` are Linux's `commit_creds`: an identity that changes (any uid or gid, or
+permitted capabilities lost) makes the process not dumpable (`/proc/PID` files become root's,
+`PR_GET_DUMPABLE` 0) and clears the parent-death signal. `kernel_cred_establish` and
+`kernel_ptable_establish_cred` only record credentials a thread starts with: the first process of
+an instance under `--user`, a clone child, a thread a host creates. None of them changed identity,
+so none loses dumpable or its parent-death signal; before the two were told apart, a guest started
+as `--user 65534` was not dumpable from its first instruction, and other processes of the same user
+could not read its `/proc/PID` files.
+
+**Parent-death signal.** `PR_SET_PDEATHSIG` is a byte of the thread's record in the process table
+(snapshot v12). When a thread exits, every thread whose parent it was and that has a signal is
+marked pending in its record, with the dying thread's pid and real uid, under the table lock; once
+the lock is dropped, `deliver` sends them, a batch of 64 taken under the lock at a time, as
+`SI_USER` from that pid and uid. The pending mark lives in the records, not in a per-exit array, so
+an exit costs no stack for the instance's 4096 slots and a batch that a later exit adds to is found
+by the same rescan.
 
 ## 4. File ownership
 
@@ -250,10 +269,12 @@ lose their own checks). `kernel_fs_permitted(mode, uid, gid, access)` stays, as 
 | --- | --- | --- |
 | `generic_permission` | `kernel_cred_permission` | owner bits when `fsuid` is the owner, group bits when `fsgid` or a supplementary group is the group, else other bits; then `CAP_DAC_OVERRIDE` grants read and write, and execute when the file is a directory or has an execute bit; `CAP_DAC_READ_SEARCH` grants read of anything and search of directories |
 | path lookup | `kernel_path_resolve` | search (execute) permission on each directory a path passes through |
-| `open` | `sys_openat` | read and/or write on the file by its access mode (and write for `O_TRUNC`); creating needs write and search on the directory. A file system that decides for itself (FUSE without `default_permissions`, `KernelFsOps.access`) is asked instead |
+| `open` | `sys_openat` | read and/or write on the file by its access mode (and write for `O_TRUNC`); creating needs write and search on the directory. A file system that decides for itself (`KernelFsOps.access`, Linux's `inode_operations.permission`) is asked first, and its answer stands unless it leaves the file to its mode: FUSE without `default_permissions` (whose `decides_permissions` skips the check altogether), procfs's `/proc/sys/user/max_user_namespaces`, writable by whoever has `CAP_SYS_RESOURCE` in the user namespace it is in, whatever its uid, as `kernel/ucount.c`'s `set_permissions` |
 | `access`, `faccessat2` | `sys_accessat` | the same with real ids, or effective ones with `AT_EACCESS`, as Linux's `access_override_creds` (real uid 0 keeps all capabilities) |
 | `execve` | `kernel_file_load` | execute permission and a regular file; a mount with `noexec` is `EACCES` |
 | create, `mkdir`, `mknod`, `symlink`, `link`, `rename` target | `may_create` | write and search on the directory |
+| `link`, `linkat` | `kernel_cred_may_link` | `fs.protected_hardlinks` (1, `/proc/sys/fs/protected_hardlinks`): the source's owner, `CAP_FOWNER`, or a regular file that is not set-user-ID, nor set-group-ID and group-executable, and that the caller may read and write. The order is `do_linkat`'s: a trailing slash `ENOENT`, an existing target `EEXIST`, two mounts `EXDEV`, then this, then the directory |
+| `chdir`, `fchdir` | path lookup, `sys_fchdir` | search permission on the directory; `fchdir` checks the open directory's stat |
 | `unlink`, `rmdir`, `rename` source and target | `may_delete` | write and search on the directory; in a sticky directory, only the file's owner, the directory's owner, or `CAP_FOWNER` |
 | `chmod` | `kernel_cred_may_chmod` | the owner or `CAP_FOWNER`; set-group-ID is dropped when the caller is not in the file's group and lacks `CAP_FSETID` |
 | `chown` | `kernel_cred_may_chown` | changing the owner needs `CAP_CHOWN`; the group, the owner who is a member of the new group, or `CAP_CHOWN`; a non-directory loses set-user-ID, and set-group-ID when group-executable |
@@ -335,8 +356,6 @@ table's header, whatever the restoring worker's `--user` says.
 
 ## 11. What is left
 
-- The `nosuid` mount flag does not reach `execve` (`kernel_cred_on_exec` passes 0): a set-ID file
-  on a `nosuid` mount counts, with `--allow-setuid`.
 - A file the standard user owns without special bits has no record, so after the instance's
   standard user changes (another `--user`), those files change owner with it. That is the design
   (section 4), but a host directory shared by instances with different `--user` sees it.
@@ -346,9 +365,16 @@ table's header, whatever the restoring worker's `--user` says.
   path copy up.
 - The starting working directory and the root are not search-checked: only directories a path
   passes through are.
-- `vmia import` and `vmia pull` extract a tar archive with the host's tar, as the host user: the
-  archive's owners are lost (the files show the standard user). `windows/build.py pack_rootfs_tar`
-  keeps them in an `ELFROOT3` image; the macOS CLI has no such path yet.
+- An image unpacked by an earlier vmia keeps the owners it lost until it is imported again
+  (section 4, "Images").
+- POSIX ACLs (`system.posix_acl_access`, `system.posix_acl_default`) are not modelled:
+  `setxattr` of one is `EOPNOTSUPP`, so `posix_acl_test` (77 cases that pass natively as root) fails.
+  A model is an ACL per inode beside the owner record, `kernel_cred_permission` reading it as
+  `acl_permission_check`, and a default ACL applied at creation.
+- File capabilities (`security.capability`) are not modelled: `execve` treats every file as having
+  none, and `chown` has none to clear (`ChownTest.ChownRemovesSecurityCapability`).
+- Device nodes: `mknod` of a character or block device succeeds with `CAP_MKNOD` only where the
+  file system can hold one; tmpfs holds no device numbers yet (`MknodTest.*DeviceRequiresCapMknod`).
 - The Windows EA primitives are compiled and linked but not run here: Wine has no EAs, so only
   their fallback (standard user, `EPERM` for another owner) is tested.
 - System V IPC objects check permissions (ipcperms) and `IPC_SET`/`IPC_RMID` ownership, but the

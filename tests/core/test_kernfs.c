@@ -228,7 +228,19 @@ static void check_procfs(GuestFdTable *table) {
     CHECK(length > 0);
     buffer[length > 0 ? length : 0] = 0;
     CHECK(strstr(buffer, "Name:\tapp\n") && strstr(buffer, "Pid:\t42\n"));
-    CHECK_EQ(try_open("/proc/self/status", 0, KOPEN_WRONLY, 0), -LINUX_EACCES);
+    // Root's 0444 file: CAP_DAC_OVERRIDE lets root open it for writing, as Linux does, and the
+    // write is EINVAL; another user's open is EACCES.
+    int writer = (int)try_open("/proc/self/status", 0, KOPEN_WRONLY, 0);
+    CHECK(writer >= 0);
+    CHECK_EQ(write_fd(table, writer, "x"), -LINUX_EINVAL);
+    guest_fd_close(table, writer);
+    {
+        KernelTask *self = kernel_current;
+        KernelTask user = {.process = self->process, .has_cred = 1, .cred = kernel_cred_make(1000, 1000)};
+        kernel_current = &user;
+        CHECK_EQ(try_open("/proc/self/status", 0, KOPEN_WRONLY, 0), -LINUX_EACCES);
+        kernel_current = self;
+    }
 
     int cmdline = (int)try_open("/proc/self/cmdline", 0, KOPEN_RDONLY, 0);
     CHECK_EQ(read_fd(table, cmdline, buffer, sizeof(buffer)), 9);

@@ -111,6 +111,8 @@ typedef struct KernelFifoInodeOps {
     int (*stat)(struct Instance *instance, KernelObjectId id, KernelStat *out);
     int (*statfs)(struct Instance *instance, KernelObjectId id, KernelStatfs *out);
     int (*chmod)(struct Instance *instance, KernelObjectId id, uint32_t mode);
+    // uid, gid and mode (07777) as kernel_cred_may_chown decided them.
+    int (*chown)(struct Instance *instance, KernelObjectId id, uint32_t uid, uint32_t gid, uint32_t mode);
 } KernelFifoInodeOps;
 
 int kernel_shared_pipe_pair(struct Instance *instance, uint32_t capacity, unsigned flags, uint32_t uid, uint32_t gid,

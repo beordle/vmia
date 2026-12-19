@@ -475,6 +475,20 @@ static int file_chmod(void *object, uint32_t mode) {
     return 0;
 }
 
+// A pipe's inode is pipefs's, owned by its creator's fsuid and fsgid (KernelSharedFifo.uid, .gid);
+// sys_fchown has checked CAP_CHOWN or ownership. A named FIFO's owner is its file system's.
+static int file_chown(void *object, uint32_t uid, uint32_t gid, uint32_t mode) {
+    FifoFile *file = object;
+    if (file->named == FIFO_TMPFS) return file->instance->fifo_inodes->chown(file->instance, file->id, uid, gid, mode);
+    lock(file->instance);
+    KernelSharedFifo *pipe = pipe_of(file);
+    pipe->uid = uid;
+    pipe->gid = gid;
+    pipe->mode = (uint16_t)(mode & 07777u);
+    unlock(file->instance);
+    return 0;
+}
+
 static int file_fork_prepare(void *object, int32_t child, int undo) {
     FifoFile *file = object;
     return kernel_object_hold(file->instance->objects, file->id, child, undo);
@@ -579,7 +593,7 @@ static const KernelFileOps fifo_ops = {
     .fork_prepare = file_fork_prepare, .read = file_read, .write = file_write,
     .pipe_peek = file_peek, .pipe_drop = file_drop, .pipe_link = file_link, .pipe_room = file_room,
     .ioctl = file_ioctl, .poll_mask = file_poll, .wait_queue = file_wait_queue, .set_flags = file_set_flags,
-    .get_flags = file_get_flags, .stat = file_stat, .statfs = file_statfs, .chmod = file_chmod,
+    .get_flags = file_get_flags, .stat = file_stat, .statfs = file_statfs, .chmod = file_chmod, .chown = file_chown,
     .describe = file_describe, .close = file_close,
     .pipe_capacity = file_capacity, .snapshot = file_snapshot, .reopen = reopen_pipe,
     .async_state = file_async_state, .lock_description = file_lock_description,

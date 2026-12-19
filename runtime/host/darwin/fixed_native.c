@@ -2227,7 +2227,7 @@ static int64_t start_inline_vfork(DarwinThread *state, GuestContext *regs, const
     KernelProcessTable *table = kernel_process_table(parent);
     unsigned options = request->flags & KERNEL_CLONE_CLEAR_SIGHAND ? KERNEL_CHILD_CLEAR_SIGHAND : 0;
     int32_t pid = kernel_ptable_add_child(table, 0, task->tid, (int)(request->flags & KERNEL_CSIGNAL), 0, options);
-    error = pid < 0 ? pid : kernel_ptable_set_cred(table, pid, kernel_task_cred(task));
+    error = pid < 0 ? pid : kernel_ptable_establish_cred(table, pid, kernel_task_cred(task));
     // The child runs on this thread, in this host process, which is its host (core/task/vfork.h).
     KernelPidRecord self;
     if (!error) error = kernel_ptable_get(table, parent->pid, &self);

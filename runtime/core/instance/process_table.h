@@ -234,6 +234,16 @@ typedef struct {
     uint32_t pid_namespace;
     uint32_t mount_ns_inode;
     uint8_t sigchld_policy;
+    // The thread's parent death signal (PR_SET_PDEATHSIG; 0 for none, at most
+    // KERNEL_PDEATH_SIGNAL_MAX): what its process gets each time the thread that made the process
+    // ends (Linux's forget_original_parent). A new thread or process starts without one; a change
+    // of identity clears it (kernel_ptable_set_cred).
+    uint8_t pdeath_signal;
+    // That signal is due, from process `pdeath_from` whose real uid is `pdeath_uid`: set under the
+    // table's lock as the thread ends, and sent once the lock is dropped (process_table.c, deliver).
+    uint8_t pdeath_pending;
+    int32_t pdeath_from;
+    uint32_t pdeath_uid;
     uint8_t pidfd;     // process: a pidfd names it, so its wait status outlives its reaping (KernelPidExit)
     uint64_t caught_signals; // guest handlers, used to enforce namespace-init signal rules
     int64_t child_receiver; // native wake target for this process's child signal mailbox
@@ -1083,9 +1093,20 @@ int32_t kernel_ptable_pid_of_host(const KernelProcessTable *table, int64_t host)
 
 // ---- Credentials --------------------------------------------------------------------------------
 
+// PR_SET_PDEATHSIG and PR_GET_PDEATHSIG of thread `tid` (KernelPidRecord.pdeath_signal): with
+// `signal` 0..KERNEL_PDEATH_SIGNAL_MAX sets it and returns 0, with -1 returns it; -LINUX_EINVAL for
+// another signal, -LINUX_ESRCH without the record.
+enum { KERNEL_PDEATH_SIGNAL_MAX = 64 };
+int kernel_ptable_pdeath_signal(KernelProcessTable *table, int32_t tid, int signal);
+
 // Thread `id` has credentials `cred` now (kernel_cred_commit). The table holds
-// the namespace reference, and a failed update leaves the old credentials in place.
+// the namespace reference, and a failed update leaves the old credentials in place. A change is
+// Linux's commit_creds: a process whose identity changes, or that gains capabilities, is no longer
+// dumpable, and the thread loses its parent death signal.
 int kernel_ptable_set_cred(KernelProcessTable *table, int32_t id, const KernelCredentials *cred);
+// Thread `id`, just made, starts with `cred` (Linux's copy_creds for a clone, or the identity an
+// instance or `vmia exec` starts its first process with): what it was born with, no change.
+int kernel_ptable_establish_cred(KernelProcessTable *table, int32_t id, const KernelCredentials *cred);
 // Moves a process with only one task into a newly created child user namespace.
 // The returned credentials are a copy of the committed process record.
 int kernel_ptable_new_user_namespace(KernelProcessTable *table, int32_t pid, KernelCredentials *out);
