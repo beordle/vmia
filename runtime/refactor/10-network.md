@@ -330,7 +330,7 @@ is no host raw socket or host firewall access. The control descriptor is process
   POSTROUTING. Marks carry across these hooks for accounting. There is no second
   route lookup after a MARK at transfer commit. Enforcing DROP and REJECT, connection tracking
   and NAT remain undone. Check: `tests/linux/xtables_restore.sh` (check L,
-  `xtables-restore-native` and `shadow-xtables-restore`) restores netd's rules with the host's
+  `shadow-xtables-restore-native` and `shadow-xtables-restore`) restores netd's rules with the host's
   iptables-legacy, and rules x_tables refuses, natively in a network namespace and under the
   worker, and compares what iptables-save reads back.
 * A quota stays live across table replacement while any family or table still references it.
@@ -1172,7 +1172,7 @@ Not done: `CTRL_CMD_GETPOLICY` (Linux 5.10 and later list it among nlctrl's oper
 is not listed, and is `EOPNOTSUPP`); the controller's notifications on group `notify` (no family
 comes or goes); extended acknowledgements (`NETLINK_EXT_ACK`'s attributes) and
 `NETLINK_CAP_ACK` (an error's acknowledgement carries the request's header alone, as with
-`NETLINK_CAP_ACK` set). Check: `tests/linux/genetlink.c` (check L, `genetlink-native` and
+`NETLINK_CAP_ACK` set). Check: `tests/linux/genetlink.c` (check L, `shadow-genetlink-native` and
 `shadow-genetlink`, which must print the same).
 
 ## Socket diagnostics
@@ -1225,7 +1225,7 @@ such a socket of another process that is in the table has the names its state re
 local port for an outside connection); `INET_DIAG_INFO` (`tcp_info`), `INET_DIAG_CONG`,
 `INET_DIAG_CGROUP_ID` and `INET_DIAG_SOCKOPT` are not given; timers, retransmits, and a
 listener's accept queue are 0; `TCP_BOUND_INACTIVE` (bound-only TCP sockets, Linux 6.8) is not
-dumped; `SOCK_DESTROY`; unix_diag. Check: `tests/linux/sock_diag.c` (check L, `sock_diag-native`
+dumped; `SOCK_DESTROY`; unix_diag. Check: `tests/linux/sock_diag.c` (check L, `shadow-sock_diag-native`
 and `shadow-sock_diag`, which must print the same: a listener, a connection and the one it
 accepted, a peer's `FIN` (`CLOSE_WAIT`), bound and connected UDP, a child's listener, state and
 port filters, bytecode, a lookup, errors).
