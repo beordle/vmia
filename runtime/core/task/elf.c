@@ -4,6 +4,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+// ELFCLASS64, little-endian: the one layout of every guest ABI.
+static int elf_header_is_ours(const ElfHeader *header) {
+    return !memcmp(header->ident, "\177ELF\2\1", 6);
+}
+
 static const char *check_dynamic(const unsigned char *bytes, size_t size,
                                  const ElfProgramHeader *segment, int *has_dependencies) {
     enum { DT_NULL = 0, DT_NEEDED = 1, DYNAMIC_ENTRY_SIZE = 16 };
@@ -23,8 +28,6 @@ static const char *plan_segments(const unsigned char *bytes, size_t size,
                                  const ElfHeader *header, ElfImage *image, int library) {
     uint64_t table_size = (uint64_t)header->phnum * sizeof(ElfProgramHeader);
     int found_phdr = 0;
-    int found_entry = 0;
-    size_t entry_size = header->machine == GUEST_AARCH64 ? 4 : 1;
     int has_dependencies = 0;
     for (size_t index = 0; index < header->phnum; ++index) {
         ElfProgramHeader segment;
@@ -75,14 +78,12 @@ static const char *plan_segments(const unsigned char *bytes, size_t size,
                 found_phdr = 1;
             }
         }
-        if ((permissions & GUEST_EXEC) && header->entry >= segment.vaddr) {
-            uint64_t displacement = header->entry - segment.vaddr;
-            if (displacement <= segment.filesz && segment.filesz - displacement >= entry_size)
-                found_entry = 1;
-        }
     }
-    if (!found_phdr) return "ELF program headers are outside readable PT_LOAD segments";
-    if (!library && !found_entry) return "ELF entry is outside file-backed executable bytes";
+    // A program whose program headers no PT_LOAD maps, or whose entry is not in its executable
+    // bytes, runs as on Linux (load_elf_binary): AT_PHDR is then the load bias (image->phdr stays
+    // 0), and a bad entry faults when it runs, not at execve. A library's headers are what the
+    // loader reads them from.
+    if (library && !found_phdr) return "ELF program headers are outside readable PT_LOAD segments";
     if (!library && has_dependencies && !image->interpreter)
         return "ELF dependencies without an interpreter are not supported";
     return NULL;
@@ -101,9 +102,14 @@ static const char *plan_image(const unsigned char *bytes, size_t size, GuestMach
     ElfHeader header;
     if (size < sizeof(header)) return "truncated ELF header";
     memcpy(&header, bytes, sizeof(header));
-    if (memcmp(header.ident, "\177ELF\2\1\1", 7) || header.version != 1 ||
-        header.machine != machine || (header.type != ELF_DYN && !(fixed_allowed && header.type == ELF_EXEC)) ||
-        header.ehsize != sizeof(header) || (machine == GUEST_AARCH64 && (header.entry & 3)))
+    // What Linux's load_elf_binary checks of the header: the magic, the class and byte order this
+    // ABI has, the type and the machine. e_version, EI_VERSION and e_ehsize are not read by Linux,
+    // and a program that leaves them 0 runs. One more: an AArch64 entry that is not a whole
+    // instruction, which Linux lets fault at the first fetch, is refused here, before the
+    // translator would have to decode it.
+    if (!elf_header_is_ours(&header) || header.machine != machine ||
+        (header.type != ELF_DYN && !(fixed_allowed && header.type == ELF_EXEC)) ||
+        (machine == GUEST_AARCH64 && (header.entry & 3)))
         return machine == GUEST_AARCH64 ? "expected a little-endian AArch64 PIE"
                                         : "expected a little-endian x86-64 PIE";
     if (header.phentsize != sizeof(ElfProgramHeader) || !header.phnum ||
@@ -128,7 +134,7 @@ int elf_machine(const unsigned char *bytes, size_t size, GuestMachine *machine) 
     ElfHeader header;
     if (size < sizeof(header)) return -1;
     memcpy(&header, bytes, sizeof(header));
-    if (memcmp(header.ident, "\177ELF\2\1\1", 7) || header.version != 1) return -1;
+    if (!elf_header_is_ours(&header)) return -1;
     if (header.machine != GUEST_X86_64 && header.machine != GUEST_AARCH64) return -1;
     *machine = (GuestMachine)header.machine;
     return 0;
