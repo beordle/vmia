@@ -83,10 +83,11 @@ system_server。一路修的都是 Linux 人格本身，每项先有原生通过
   Watchdog 等它不到而杀死自己（`devices.c` 的 `binder_death_order` 第二遍）。
 - `/dev/kmsg`（下节）：init 和 logd 的内核日志。
 
-在本机（x86-64 Linux 容器）上 `getprop sys.boot_completed` 于启动后约 110 秒返回 `1`，20 秒后复读仍为 `1`；
-此时 `dumpsys activity processes` 有 34 个进程记录，`service list` 有 149 个服务，当前用户为 0。启动命令是
-`vmia run --root INIT.pack:rw -v SYSTEM:/system:immutable -v VENDOR:/vendor:immutable ... /init androidboot.hardware=redroid`，
-其中 init 的 ramdisk 由 `tests/android/launch_tmpfs_init.c` 搭起；还没有把它做成仓库里的脚本和检查。
+`sh tests/android/run_redroid_shadow.sh BUILD_DIR/vmia REDROID_ROOTFS` 重现：它复制解包的根，把 init 的 ramdisk
+打成 pack（`/system`、`/vendor` 仍是 immutable 的宿主目录），只启用 64 位 zygote，不改任何二进制，然后等
+`getprop sys.boot_completed`。在本机（x86-64 Linux 容器）上它于启动后约 107 秒返回 `1`，20 秒后复读仍为 `1`；
+另一次手动运行时 `dumpsys activity processes` 有 34 个进程记录，`service list` 有 149 个服务，当前用户为 0。
+脚本要下载的镜像不在 CI 里，它和 `run_redroid_hv.sh` 一样手动运行。32 位 x86 的 zygote 与应用没有运行过。
 
 尚未做：`reboot(2)` 结束实例、libprocessgroup 杀进程组时的 cgroup `cgroup.procs`、`ioprio_set`、
 `CLOCK_BOOTTIME_ALARM` 的 timerfd、`/dev/cpuset`、`syslog(2)` 与 `/proc/kmsg`、lmkd。macOS x86_64、Windows 和
