@@ -353,6 +353,7 @@ function vkFormatToWebGPU(vkFmt) {
   case 124: return 'depth16unorm';       // VK_FORMAT_D16_UNORM
   case 125: return 'depth24plus';        // VK_FORMAT_X8_D24_UNORM_PACK32
   case 126: return 'depth32float';       // VK_FORMAT_D32_SFLOAT
+  case 127: return 'stencil8';           // VK_FORMAT_S8_UINT
   case 129: return 'depth24plus-stencil8'; // VK_FORMAT_D24_UNORM_S8_UINT
   case 130: return 'depth32float-stencil8'; // VK_FORMAT_D32_SFLOAT_S8_UINT
   case 131: case 133: return 'bc1-rgba-unorm';       // VK_FORMAT_BC1_RGB/RGBA_UNORM_BLOCK
@@ -607,7 +608,11 @@ export class WebGPUVk {
         'texture-compression-bc',
       ];
       const requiredFeatures = wantFeatures.filter(f => adapter.features.has(f));
-      const device = await adapter.requestDevice({requiredFeatures});
+      const requiredLimits = {};
+      if (adapter.limits?.maxBufferSize) requiredLimits.maxBufferSize = adapter.limits.maxBufferSize;
+      if (adapter.limits?.maxStorageBufferBindingSize) requiredLimits.maxStorageBufferBindingSize = adapter.limits.maxStorageBufferBindingSize;
+      if (adapter.limits?.maxColorAttachmentBytesPerSample) requiredLimits.maxColorAttachmentBytesPerSample = adapter.limits.maxColorAttachmentBytesPerSample;
+      const device = await adapter.requestDevice({requiredFeatures, requiredLimits});
       return new WebGPUVk(device, adapter.info ?? null);
     } catch {
       return null;
@@ -649,7 +654,8 @@ export class WebGPUVk {
     const aligned = Math.max(16, (Number(size) + 15) & ~15);
     // Add 64 KiB GPU-side slack so suballocated Vulkan UBO/SSBO ranges near buffer tail still
     // satisfy WebGPU's strict minBindingSize against fixed-size shader arrays (up to 64 KiB).
-    const gpuSize = aligned + 65536;
+    const maxBuf = this.#device.limits?.maxBufferSize || 268435456;
+    const gpuSize = Math.min(aligned + 65536, maxBuf);
     const gpu = this.#device.createBuffer({
       size: gpuSize,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.UNIFORM | GPUBufferUsage.VERTEX |
@@ -747,7 +753,18 @@ export class WebGPUVk {
     d.encGen = this.#encGen;
     const aSrc = sOff & ~3, aDst = dOff & ~3;
     const aLen = Math.min((len + 3) & ~3, (s.gpuSize ?? s.size) - aSrc, (d.gpuSize ?? d.size) - aDst) & ~3;
-    if (aLen > 0) this.#activeEnc.copyBufferToBuffer(s.gpu, aSrc, d.gpu, aDst, aLen);
+    if (aLen > 0) {
+      if (srcId === dstId) {
+        const tmp = this.#device.createBuffer({size: aLen, usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST});
+        this.#activeEnc.copyBufferToBuffer(s.gpu, aSrc, tmp, 0, aLen);
+        this.#activeEnc.copyBufferToBuffer(tmp, 0, d.gpu, aDst, aLen);
+        if (typeof this.#device.queue.onSubmittedWorkDone === 'function') {
+          this.#device.queue.onSubmittedWorkDone().then(() => tmp.destroy());
+        }
+      } else {
+        this.#activeEnc.copyBufferToBuffer(s.gpu, aSrc, d.gpu, aDst, aLen);
+      }
+    }
     if (s.gpuWritten && !shadowCopied && len > 0) {
       d.gpuWritten = true;
       d.lastCpuStart = 0; d.lastCpuEnd = 0;
@@ -827,7 +844,7 @@ export class WebGPUVk {
     if (format === 'depth32float-stencil8' && !this.#device.features?.has('depth32float-stencil8')) {
       format = 'depth24plus-stencil8';
     }
-    const isDepth = format.startsWith('depth');
+    const isDepth = format.startsWith('depth') || format === 'stencil8';
     const sampleCount = ((usageBits >>> 28) & 0xf) > 1 ? 4 : 1;
     // All VK_IMAGE_TYPE_1D textures are backed by 2D textures of height=1 (with glsl2wgsl
     // lowering ImageDimension::D1 -> D2) so RenderAttachment, blit, and 1D sampling all work.
@@ -1544,13 +1561,16 @@ export class WebGPUVk {
     let depthStencil;
     let splitStencilBack = null;
     if (dsFormat) {
+      const dsHasDepth = dsFormat.startsWith('depth');
       const depthCompare = desc.depthTest
         ? (desc.depthCompareOp != null ? vkCompareOpToWebGPU(desc.depthCompareOp) : 'less-equal')
         : 'always';
       depthStencil = {
         format: dsFormat,
-        depthWriteEnabled: Boolean(desc.depthWrite),
-        depthCompare,
+        ...(dsHasDepth ? {
+          depthWriteEnabled: Boolean(desc.depthWrite),
+          depthCompare,
+        } : {}),
         ...(desc.depthBiasConst ? {depthBias: Math.round(desc.depthBiasConst)} : {}),
         ...(desc.depthBiasSlope ? {depthBiasSlopeScale: desc.depthBiasSlope} : {}),
       };
@@ -1804,13 +1824,16 @@ export class WebGPUVk {
     this.#activeDepthFormat = depthImg ? depthImg.format : null;
     this.#activeSampleCount = refImg.sampleCount || 1;
     if (depthImg) {
+      const hasDepth = depthImg.format.startsWith('depth');
       const hasStencil = depthImg.format.includes('stencil');
       const dClear = (clearDepth !== null && Number.isFinite(clearDepth)) ? Math.max(0, Math.min(1, clearDepth)) : 1.0;
       passDesc.depthStencilAttachment = {
         view: this.#getRtView(depthImg, dMip, dLayer),
-        depthLoadOp: clearDepth !== null ? 'clear' : 'load',
-        depthStoreOp: 'store',
-        depthClearValue: dClear,
+        ...(hasDepth ? {
+          depthLoadOp: clearDepth !== null ? 'clear' : 'load',
+          depthStoreOp: 'store',
+          depthClearValue: dClear,
+        } : {}),
         ...(hasStencil ? {
           stencilLoadOp: clearStencil !== null ? 'clear' : 'load',
           stencilStoreOp: 'store',
@@ -1824,7 +1847,7 @@ export class WebGPUVk {
       ...(passDesc.depthStencilAttachment ? {
         depthStencilAttachment: {
           ...passDesc.depthStencilAttachment,
-          depthLoadOp: 'load',
+          ...(passDesc.depthStencilAttachment.depthLoadOp ? {depthLoadOp: 'load'} : {}),
           ...(passDesc.depthStencilAttachment.stencilLoadOp ? {stencilLoadOp: 'load'} : {}),
         },
       } : {}),
@@ -2987,7 +3010,7 @@ export class WebGPUVk {
             } else {
               view = this.#getFilterableDepthView(img);
             }
-          } else if (wantSrgb || wantLinear || baseMip > 0 || baseLayer > 0 || (mipCount > 0 && mipCount < (img.mipLevelCount || 1)) || (wantDim && !img.is3D && ((wantDim === '2d-array' && (img.isCube || img.arrayLayers === 1)) || (wantDim === '2d' && (img.isCube || img.arrayLayers > 1))))) {
+          } else if (wantSrgb || wantLinear || baseMip > 0 || baseLayer > 0 || (mipCount > 0 && mipCount < (img.mipLevelCount || 1)) || (wantDim && !img.is3D && ((wantDim === '2d-array' && (img.isCube || img.arrayLayers === 1)) || (wantDim === '2d' && (img.isCube || img.arrayLayers > 1)) || (wantDim === 'cube-array' && (img.arrayLayers || 1) >= 6) || (wantDim === 'cube' && !img.isCube && (img.arrayLayers || 1) >= 6)))) {
             const bm = Math.min(baseMip, Math.max(0, (img.mipLevelCount || 1) - 1));
             const maxMc = Math.max(1, (img.mipLevelCount || 1) - bm);
             const mc = mipCount > 0 ? Math.min(mipCount, maxMc) : undefined;

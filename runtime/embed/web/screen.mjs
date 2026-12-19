@@ -67,7 +67,11 @@ async function webgpuScreen(canvas) {
     'texture-compression-bc',
   ];
   const requiredFeatures = wantFeatures.filter(f => adapter.features.has(f));
-  const device = await adapter.requestDevice({requiredFeatures});
+  const requiredLimits = {};
+  if (adapter.limits?.maxBufferSize) requiredLimits.maxBufferSize = adapter.limits.maxBufferSize;
+  if (adapter.limits?.maxStorageBufferBindingSize) requiredLimits.maxStorageBufferBindingSize = adapter.limits.maxStorageBufferBindingSize;
+  if (adapter.limits?.maxColorAttachmentBytesPerSample) requiredLimits.maxColorAttachmentBytesPerSample = adapter.limits.maxColorAttachmentBytesPerSample;
+  const device = await adapter.requestDevice({requiredFeatures, requiredLimits});
   device.addEventListener('uncapturederror', event => console.error(`screen (WebGPU): ${event.error.message}`));
   const context = canvas.getContext('webgpu');
   if (!context) return null;
