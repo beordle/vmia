@@ -2,6 +2,7 @@
 // Exercises eventNumber pairing, 120Hz pointer coalescing without dropping clicks,
 // focus event TLV encoding, and scripted input transitions.
 
+#include "abi/darwin/iokit.h"
 #include "check.h"
 #include "core/task/darwin_windowserver.h"
 
@@ -217,13 +218,15 @@ static void test_retina_scale_default(void) {
 }
 
 static int32_t g_last_sink_scale = 0;
+static uint32_t g_last_sink_wid = 0;
 static uint32_t g_last_sink_w = 0, g_last_sink_h = 0;
 static void test_sink_cb(void *ctx, uint32_t window_id, uint32_t surface_id,
                          uint32_t width, uint32_t height, uint32_t bpr,
                          uint32_t pixel_format, int32_t scale,
                          const void *pixels, size_t size) {
-    (void)ctx; (void)window_id; (void)surface_id; (void)bpr;
+    (void)ctx; (void)surface_id; (void)bpr;
     (void)pixel_format; (void)pixels; (void)size;
+    g_last_sink_wid = window_id;
     g_last_sink_scale = scale;
     g_last_sink_w = width;
     g_last_sink_h = height;
@@ -350,6 +353,115 @@ static void test_modifier_shortcuts_and_window_close(void) {
     CHECK((close_ev.flags & 0x100000u) != 0);
 }
 
+static uint32_t g_last_destroyed_wid = 0;
+static void test_on_destroy_cb(void *ctx, uint32_t wid) {
+    (void)ctx;
+    g_last_destroyed_wid = wid;
+}
+
+static void test_explicit_wid_isolation_and_popup_lifecycle(void) {
+    static unsigned char pixels[460 * 816 * 4] __attribute__((aligned(4096)));
+    uint64_t base = (uint64_t)(uintptr_t)pixels;
+    GuestRegion region = {
+        .start = {base},
+        .size = sizeof(pixels),
+        .permissions = GUEST_READ | GUEST_WRITE,
+    };
+    GuestMemory mem = {.regions = &region, .region_count = 1, .page_size = 4096};
+    kernel_darwin_windowserver_set_scale(2);
+    kernel_darwin_windowserver_set_sink(test_sink_cb, NULL);
+    DarwinVirtualWindowOps wops = {.on_destroy = test_on_destroy_cb};
+    kernel_darwin_windowserver_set_window_ops(&wops);
+
+    // Register main window 1000 and popup menu 1001; switch active_wid to 1001.
+    kernel_darwin_windowserver_set_window_logical_size(1000, 230, 408);
+    kernel_darwin_windowserver_set_active_wid(1001);
+    kernel_darwin_windowserver_set_popup(1001, 1000, 140, 48);
+
+    // Presenting main window with explicit window_id=1000 must stay on wid=1000
+    // (must NOT duplicate into active_wid=1001).
+    g_last_sink_wid = 0;
+    kernel_darwin_windowserver_present_window(&mem, 1000, 1, 460, 816, 460 * 4, 0x42475241u,
+                                              base, 460 * 816 * 4);
+    CHECK_EQ(g_last_sink_wid, 1000);
+    CHECK_EQ(g_last_sink_scale, 2);
+
+    // Presenting popup menu with explicit window_id=1001 routes to wid=1001 at 2x scale.
+    g_last_sink_wid = 0;
+    kernel_darwin_windowserver_present_window(&mem, 1001, 2, 320, 360, 320 * 4, 0x42475241u,
+                                              base, 320 * 360 * 4);
+    CHECK_EQ(g_last_sink_wid, 1001);
+    CHECK_EQ(g_last_sink_scale, 2);
+
+    // Popup metadata get/update (including signed negative X) + destroy cleanup.
+    uint32_t parent = 0;
+    int32_t px = 0, py = 0;
+    CHECK_EQ(kernel_darwin_windowserver_get_popup(1001, &parent, &px, &py), 1);
+    CHECK_EQ(parent, 1000);
+    CHECK_EQ(px, 140);
+    CHECK_EQ(py, 48);
+
+    kernel_darwin_windowserver_set_popup(1001, 1000, -16, 52);
+    CHECK_EQ(kernel_darwin_windowserver_get_popup(1001, &parent, &px, &py), 1);
+    CHECK_EQ(parent, 1000);
+    CHECK_EQ(px, -16);
+    CHECK_EQ(py, 52);
+
+    g_last_destroyed_wid = 0;
+    kernel_darwin_windowserver_notify_destroy(1001);
+    CHECK_EQ(g_last_destroyed_wid, 1001);
+    CHECK_EQ(kernel_darwin_windowserver_get_popup(1001, &parent, &px, &py), 0);
+
+    kernel_darwin_windowserver_set_window_ops(NULL);
+    kernel_darwin_windowserver_set_sink(NULL, NULL);
+}
+
+static size_t append_u32_le(uint8_t *buf, size_t off, uint32_t v) {
+    memcpy(buf + off, &v, 4);
+    return off + 4;
+}
+
+static size_t append_io_kv_u32(uint8_t *buf, size_t off, const char *key, uint32_t val, int is_last) {
+    enum { IO_SYMBOL = 0x08000000u, IO_NUMBER = 0x04000000u, IO_END = 0x80000000u };
+    uint32_t klen = (uint32_t)strlen(key) + 1u;
+    off = append_u32_le(buf, off, IO_SYMBOL | klen);
+    memcpy(buf + off, key, klen);
+    off += (klen + 3u) & ~3u;
+    off = append_u32_le(buf, off, (is_last ? IO_END : 0u) | IO_NUMBER | 32u);
+    off = append_u32_le(buf, off, val);
+    off = append_u32_le(buf, off, 0);
+    return off;
+}
+
+static void test_surface_layout_vmia_window_keys(void) {
+    enum { IO_SIG = 0x000000d3u, IO_DICT = 0x01000000u, IO_END = 0x80000000u };
+    uint8_t blob[512];
+    memset(blob, 0, sizeof(blob));
+    size_t off = 0;
+    off = append_u32_le(blob, off, IO_SIG);
+    off = append_u32_le(blob, off, IO_END | IO_DICT | 10u);
+    off = append_io_kv_u32(blob, off, "IOSurfaceWidth", 320, 0);
+    off = append_io_kv_u32(blob, off, "IOSurfaceHeight", 360, 0);
+    off = append_io_kv_u32(blob, off, "IOSurfaceBytesPerElement", 4, 0);
+    off = append_io_kv_u32(blob, off, "IOSurfaceBytesPerRow", 1280, 0);
+    off = append_io_kv_u32(blob, off, "IOSurfaceAllocSize", 1280u * 360u, 0);
+    off = append_io_kv_u32(blob, off, "IOSurfacePixelFormat", 0x42475241u, 0);
+    off = append_io_kv_u32(blob, off, "VMIAWindowID", 1001, 0);
+    off = append_io_kv_u32(blob, off, "VMIAPopupParent", 1000, 0);
+    off = append_io_kv_u32(blob, off, "VMIAPopupX", (uint32_t)(int32_t)-24, 0);
+    off = append_io_kv_u32(blob, off, "VMIAPopupY", 48, 1);
+
+    DarwinSurfaceLayout layout = {0};
+    uint32_t kr = darwin_iokit_surface_layout(blob, off, 4096, &layout);
+    CHECK_EQ(kr, 0);
+    CHECK_EQ(layout.width, 320);
+    CHECK_EQ(layout.height, 360);
+    CHECK_EQ(layout.window_id, 1001);
+    CHECK_EQ(layout.popup_parent_wid, 1000);
+    CHECK_EQ(layout.popup_x, -24);
+    CHECK_EQ(layout.popup_y, 48);
+}
+
 int main(void) {
     test_click_event_number_pairing();
     test_motion_coalescing_preserves_clicks();
@@ -359,5 +471,7 @@ int main(void) {
     test_multi_window_scale_and_resize_state_machine();
     test_drag_coalescing_and_button_types();
     test_modifier_shortcuts_and_window_close();
+    test_explicit_wid_isolation_and_popup_lifecycle();
+    test_surface_layout_vmia_window_keys();
     return check_result();
 }

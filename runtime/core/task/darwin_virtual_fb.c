@@ -24,6 +24,13 @@ static struct {
     uint32_t h;
 } ws_logical_sizes[WS_LOGICAL_CAP];
 
+static struct {
+    uint32_t wid;
+    uint32_t parent_wid;
+    int32_t x;
+    int32_t y;
+} ws_popups[WS_LOGICAL_CAP];
+
 static atomic_flag ws_ops_lock = ATOMIC_FLAG_INIT;
 static DarwinVirtualWindowOps ws_win_ops = {0};
 static DarwinVirtualClipboardOps ws_clip_ops = {0};
@@ -128,8 +135,58 @@ void kernel_darwin_windowserver_notify_title(uint32_t wid, const char *title) {
     if (ops.on_title) ops.on_title(ops.ctx, wid, title);
 }
 
+void kernel_darwin_windowserver_set_popup(uint32_t wid, uint32_t parent_wid, int32_t x, int32_t y) {
+    if (!wid) return;
+    ws_ops_acquire();
+    size_t empty = WS_LOGICAL_CAP;
+    for (size_t i = 0; i < WS_LOGICAL_CAP; ++i) {
+        if (ws_popups[i].wid == wid) {
+            if (!parent_wid) {
+                memset(&ws_popups[i], 0, sizeof(ws_popups[i]));
+            } else {
+                ws_popups[i].parent_wid = parent_wid;
+                ws_popups[i].x = x;
+                ws_popups[i].y = y;
+            }
+            ws_ops_release();
+            return;
+        }
+        if (ws_popups[i].wid == 0 && empty == WS_LOGICAL_CAP) empty = i;
+    }
+    if (parent_wid && empty < WS_LOGICAL_CAP) {
+        ws_popups[empty].wid = wid;
+        ws_popups[empty].parent_wid = parent_wid;
+        ws_popups[empty].x = x;
+        ws_popups[empty].y = y;
+    }
+    ws_ops_release();
+}
+
+int kernel_darwin_windowserver_get_popup(uint32_t wid, uint32_t *parent_wid, int32_t *x, int32_t *y) {
+    if (parent_wid) *parent_wid = 0;
+    if (x) *x = 0;
+    if (y) *y = 0;
+    if (!wid) return 0;
+    ws_ops_acquire();
+    for (size_t i = 0; i < WS_LOGICAL_CAP; ++i) {
+        if (ws_popups[i].wid == wid && ws_popups[i].parent_wid != 0) {
+            if (parent_wid) *parent_wid = ws_popups[i].parent_wid;
+            if (x) *x = ws_popups[i].x;
+            if (y) *y = ws_popups[i].y;
+            ws_ops_release();
+            return 1;
+        }
+    }
+    ws_ops_release();
+    return 0;
+}
+
 void kernel_darwin_windowserver_notify_destroy(uint32_t wid) {
     ws_ops_acquire();
+    for (size_t i = 0; i < WS_LOGICAL_CAP; ++i) {
+        if (ws_popups[i].wid == wid) memset(&ws_popups[i], 0, sizeof(ws_popups[i]));
+        if (ws_logical_sizes[i].wid == wid) memset(&ws_logical_sizes[i], 0, sizeof(ws_logical_sizes[i]));
+    }
     DarwinVirtualWindowOps ops = ws_win_ops;
     ws_ops_release();
     if (ops.on_destroy) ops.on_destroy(ops.ctx, wid);

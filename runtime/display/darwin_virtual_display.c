@@ -12,9 +12,12 @@ enum { VDISP_MAX_WINDOWS = 32 };
 typedef struct {
     int in_use;
     int open;
+    int is_popup;
     uint32_t host_win_id;
     int32_t width;
     int32_t height;
+    int32_t popup_x;
+    int32_t popup_y;
     double last_x;
     double last_y;
     uint32_t buttons_held;
@@ -82,6 +85,11 @@ static void vdisp_present_frame(void *ctx, uint32_t window_id, uint32_t surface_
     uint32_t host_win_id = vdisp_host_win_id(window_id);
     char title_buf[256] = "VMIA Virtual Desktop";
 
+    uint32_t parent_wid = 0;
+    int32_t px = 0, py = 0;
+    int is_popup = window_id && kernel_darwin_windowserver_get_popup(window_id, &parent_wid, &px, &py) &&
+                   parent_wid != 0 && parent_wid != window_id;
+
     vdisp_lock();
     if (!vdisp.attached || !vdisp.hal.win_present_argb) {
         vdisp_unlock();
@@ -95,27 +103,45 @@ static void vdisp_present_frame(void *ctx, uint32_t window_id, uint32_t surface_
     }
     int need_create = !w->open;
     int need_resize = w->open && (w->width != logical_w || w->height != logical_h);
+    int need_reposition = w->open && is_popup && (w->popup_x != px || w->popup_y != py);
     if (need_create) {
         w->open = 1;
+        w->is_popup = is_popup;
         w->width = logical_w;
         w->height = logical_h;
+        w->popup_x = px;
+        w->popup_y = py;
         if (w->title[0]) snprintf(title_buf, sizeof(title_buf), "%s", w->title);
-    } else if (need_resize) {
-        w->width = logical_w;
-        w->height = logical_h;
+    } else {
+        if (need_resize) {
+            w->width = logical_w;
+            w->height = logical_h;
+        }
+        if (need_reposition) {
+            w->popup_x = px;
+            w->popup_y = py;
+        }
     }
     vdisp_unlock();
 
     if (need_create && hal.win_create) {
         HostPopupPlacement popup = {0};
-        HostWindowPolicy policy = {.native_resize = 1};
+        if (is_popup) {
+            popup.parent_id = vdisp_host_win_id(parent_wid);
+            popup.x = px;
+            popup.y = py;
+        }
+        HostWindowPolicy policy = {.native_resize = is_popup ? 0 : 1};
         // Guest macOS apps render their own native titlebar, traffic lights, and rounded alpha
         // corners; present them borderless so the host displays transparent rounded windows
         // without double titlebars on any HostDisplayHal (Cocoa, Wayland/X11, Win32, Wasm).
         (void)hal.win_create(hal.ctx, host_win_id, logical_w, logical_h,
                              title_buf, 1, popup, policy);
-    } else if (need_resize && hal.win_set_content_size) {
-        hal.win_set_content_size(hal.ctx, host_win_id, logical_w, logical_h);
+    } else {
+        if (need_resize && hal.win_set_content_size)
+            hal.win_set_content_size(hal.ctx, host_win_id, logical_w, logical_h);
+        if (need_reposition && hal.win_set_position)
+            hal.win_set_position(hal.ctx, host_win_id, px, py);
     }
     hal.win_present_argb(hal.ctx, host_win_id, pixels,
                          (int32_t)width, (int32_t)height, (int32_t)stride, eff_scale, 1);

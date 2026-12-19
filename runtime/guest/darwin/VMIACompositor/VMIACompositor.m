@@ -27,6 +27,10 @@ enum { VMIA_COMP_MAX_WINDOWS = 16 };
 
 typedef struct {
     NSInteger window_number;
+    NSInteger popup_parent;
+    int32_t popup_x;
+    int32_t popup_y;
+    BOOL is_popup;
     IOSurfaceRef surface;
     uint32_t width;
     uint32_t height;
@@ -66,7 +70,7 @@ static BOOL vmia_isKeyWindow(NSWindow *self, SEL _cmd) {
 
 static BOOL vmia_isMainWindow(NSWindow *self, SEL _cmd) {
     (void)_cmd;
-    return g_app_focused && self.isVisible;
+    return g_app_focused && self.isVisible && self.level == NSNormalWindowLevel;
 }
 
 static void vmia_compositor_tick(void);
@@ -89,9 +93,13 @@ static void vmia_swizzled_orderWindow(NSWindow *self, SEL _cmd, NSWindowOrdering
             [[NSNotificationCenter defaultCenter] postNotificationName:NSApplicationDidBecomeActiveNotification
                                                                 object:NSApp];
         }
-        [[NSNotificationCenter defaultCenter] postNotificationName:NSWindowDidBecomeKeyNotification object:self];
-        [[NSNotificationCenter defaultCenter] postNotificationName:NSWindowDidBecomeMainNotification object:self];
+        if (self.level == NSNormalWindowLevel) {
+            [[NSNotificationCenter defaultCenter] postNotificationName:NSWindowDidBecomeKeyNotification object:self];
+            [[NSNotificationCenter defaultCenter] postNotificationName:NSWindowDidBecomeMainNotification object:self];
+        }
         vmia_compositor_tick();
+    } else {
+        vmia_schedule_tick(NO);
     }
 }
 
@@ -113,30 +121,7 @@ static uint64_t hash_sample(const uint8_t *buf, uint32_t bpr, uint32_t w, uint32
     return hash;
 }
 
-static VmiaCompWindow *find_or_alloc_slot(NSInteger win_num) {
-    for (int i = 0; i < VMIA_COMP_MAX_WINDOWS; ++i) {
-        if (g_windows[i].surface && g_windows[i].window_number == win_num) return &g_windows[i];
-    }
-    for (int i = 0; i < VMIA_COMP_MAX_WINDOWS; ++i) {
-        if (!g_windows[i].surface) {
-            g_windows[i].window_number = win_num;
-            g_windows[i].surface = NULL;
-            g_windows[i].width = 0;
-            g_windows[i].height = 0;
-            g_windows[i].bpr = 0;
-            g_windows[i].last_hash = 0;
-            g_windows[i].rendered_frames = 0;
-            g_windows[i].mtl_tex = nil;
-            g_windows[i].ca_renderer = nil;
-            g_windows[i].ca_wrapper = nil;
-            return &g_windows[i];
-        }
-    }
-    return &g_windows[0];
-}
-
-static BOOL ensure_surface(VmiaCompWindow *slot, uint32_t w, uint32_t h) {
-    if (slot->surface && slot->width == w && slot->height == h) return YES;
+static void release_slot(VmiaCompWindow *slot) {
     slot->ca_renderer = nil;
     slot->ca_wrapper = nil;
     slot->mtl_tex = nil;
@@ -144,24 +129,77 @@ static BOOL ensure_surface(VmiaCompWindow *slot, uint32_t w, uint32_t h) {
         CFRelease(slot->surface);
         slot->surface = NULL;
     }
+    slot->window_number = 0;
+    slot->popup_parent = 0;
+    slot->popup_x = 0;
+    slot->popup_y = 0;
+    slot->is_popup = NO;
+    slot->width = 0;
+    slot->height = 0;
+    slot->bpr = 0;
+    slot->last_hash = 0;
+    slot->rendered_frames = 0;
+}
+
+static VmiaCompWindow *find_or_alloc_slot(NSInteger win_num) {
+    for (int i = 0; i < VMIA_COMP_MAX_WINDOWS; ++i) {
+        if (g_windows[i].surface && g_windows[i].window_number == win_num) return &g_windows[i];
+    }
+    for (int i = 0; i < VMIA_COMP_MAX_WINDOWS; ++i) {
+        if (!g_windows[i].surface) {
+            release_slot(&g_windows[i]);
+            g_windows[i].window_number = win_num;
+            return &g_windows[i];
+        }
+    }
+    return &g_windows[0];
+}
+
+static BOOL ensure_surface(VmiaCompWindow *slot, uint32_t w, uint32_t h,
+                           BOOL is_popup, NSInteger popup_parent, int32_t popup_x, int32_t popup_y) {
+    if (slot->surface && slot->width == w && slot->height == h &&
+        slot->is_popup == is_popup && slot->popup_parent == popup_parent &&
+        slot->popup_x == popup_x && slot->popup_y == popup_y) {
+        return YES;
+    }
     uint32_t bpr = (w * 4u + 63u) & ~63u;
-    NSDictionary *props = @{
+    NSMutableDictionary *props = [NSMutableDictionary dictionaryWithDictionary:@{
         (id)kIOSurfaceWidth: @(w),
         (id)kIOSurfaceHeight: @(h),
         (id)kIOSurfaceBytesPerElement: @(4),
         (id)kIOSurfaceBytesPerRow: @(bpr),
         (id)kIOSurfaceAllocSize: @((uint64_t)bpr * (uint64_t)h),
         (id)kIOSurfacePixelFormat: @(0x42475241u), // 'BGRA'
-    };
-    slot->surface = IOSurfaceCreate((__bridge CFDictionaryRef)props);
-    if (!slot->surface) {
+        @"VMIAWindowID": @((uint32_t)slot->window_number),
+    }];
+    if (is_popup && popup_parent > 0) {
+        props[@"VMIAPopupParent"] = @((uint32_t)popup_parent);
+        props[@"VMIAPopupX"] = @(popup_x);
+        props[@"VMIAPopupY"] = @(popup_y);
+    }
+    // Create the new surface BEFORE releasing the old one so kernel_darwin_surface_drop()
+    // sees the replacement surface for the same window_id and keeps the host window alive on resize.
+    IOSurfaceRef newSurf = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+    if (!newSurf) {
         if (g_log) fprintf(stderr, "[VMIACompositor] IOSurfaceCreate FAILED %ux%u bpr=%u\n", w, h, bpr);
         return NO;
     }
-    if (g_log) {
-        fprintf(stderr, "[VMIACompositor] IOSurfaceCreate OK %ux%u bpr=%u id=%u\n",
-                w, h, (uint32_t)IOSurfaceGetBytesPerRow(slot->surface), (unsigned)IOSurfaceGetID(slot->surface));
+    slot->ca_renderer = nil;
+    slot->ca_wrapper = nil;
+    slot->mtl_tex = nil;
+    if (slot->surface) {
+        CFRelease(slot->surface);
     }
+    slot->surface = newSurf;
+    if (g_log) {
+        fprintf(stderr, "[VMIACompositor] IOSurfaceCreate OK wid=%ld %ux%u bpr=%u id=%u popup=%d\n",
+                (long)slot->window_number, w, h, (uint32_t)IOSurfaceGetBytesPerRow(slot->surface),
+                (unsigned)IOSurfaceGetID(slot->surface), (int)is_popup);
+    }
+    slot->is_popup = is_popup;
+    slot->popup_parent = popup_parent;
+    slot->popup_x = popup_x;
+    slot->popup_y = popup_y;
     slot->width = w;
     slot->height = h;
     slot->bpr = (uint32_t)IOSurfaceGetBytesPerRow(slot->surface);
@@ -221,7 +259,7 @@ static BOOL render_window_gpu(CALayer *rootLayer, VmiaCompWindow *slot,
         wrap.bounds = CGRectMake(0, 0, lw, lh);
         wrap.position = CGPointMake((CGFloat)pw * 0.5, (CGFloat)ph * 0.5);
         wrap.transform = CATransform3DMakeScale(scale, -scale, 1.0);
-        wrap.cornerRadius = (lw >= 160.0 && lh >= 160.0) ? 26.0 : 12.0;
+        wrap.cornerRadius = slot->is_popup ? 12.0 : ((lw >= 160.0 && lh >= 160.0) ? 26.0 : 12.0);
         if (rootLayer.superlayer != wrap) {
             [wrap addSublayer:rootLayer];
         }
@@ -655,22 +693,46 @@ static void vmia_compositor_tick(void) {
                         w.title ? w.title.UTF8String : "(nil)");
             }
         }
+        NSWindow *mainNormal = nil;
+        for (NSWindow *cand in wins) {
+            if (cand && cand.contentView && cand.isVisible &&
+                cand.level == NSNormalWindowLevel &&
+                cand.frame.size.width >= 32.0 && cand.frame.size.height >= 32.0) {
+                mainNormal = cand;
+                break;
+            }
+        }
+        NSInteger seen_wids[VMIA_COMP_MAX_WINDOWS];
+        int n_seen = 0;
         for (NSWindow *win in wins) {
-            if (!win || !win.contentView) continue;
+            if (!win || !win.contentView || !win.isVisible) continue;
             NSRect frame = win.frame;
             if (frame.size.width < 32.0 || frame.size.height < 32.0) continue;
-            // Skip hidden/offscreen helper windows and transient popup/menu windows;
-            // render only visible normal-level application windows.
-            if (!win.isVisible || win.level != NSNormalWindowLevel) continue;
-            // Align the guest NSWindow's top-left corner with virtual screen (0, 0) so
-            // SkyLight window-local pointer coordinates match NSEvent.locationInWindow,
-            // [NSEvent mouseLocation], and SwiftUI/NSGestureRecognizer hit-testing natively.
-            NSScreen *scr = win.screen ?: [NSScreen mainScreen];
-            CGFloat screenH = (scr && scr.frame.size.height > 0.0) ? scr.frame.size.height : 900.0;
-            NSPoint wantOrigin = NSMakePoint(0.0, screenH - frame.size.height);
-            if (fabs(frame.origin.x - wantOrigin.x) > 0.5 || fabs(frame.origin.y - wantOrigin.y) > 0.5) {
-                [win setFrameOrigin:wantOrigin];
-                frame = win.frame;
+            BOOL isNormal = (win.level == NSNormalWindowLevel);
+            BOOL isPopup = (!isNormal && win.level > NSNormalWindowLevel &&
+                            win.level <= NSPopUpMenuWindowLevel &&
+                            win.alphaValue >= 0.05 &&
+                            frame.size.width <= 1200.0 && frame.size.height <= 1000.0);
+            if (!isNormal && !isPopup) continue;
+            if (isNormal) {
+                // Align normal guest NSWindow top-left with virtual screen (0, 0) so
+                // SkyLight window-local pointer coordinates match NSEvent.locationInWindow,
+                // [NSEvent mouseLocation], and SwiftUI/NSGestureRecognizer hit-testing natively.
+                NSScreen *scr = win.screen ?: [NSScreen mainScreen];
+                CGFloat screenH = (scr && scr.frame.size.height > 0.0) ? scr.frame.size.height : 900.0;
+                NSPoint wantOrigin = NSMakePoint(0.0, screenH - frame.size.height);
+                if (fabs(frame.origin.x - wantOrigin.x) > 0.5 || fabs(frame.origin.y - wantOrigin.y) > 0.5) {
+                    [win setFrameOrigin:wantOrigin];
+                    frame = win.frame;
+                }
+            }
+            NSInteger popupParent = 0;
+            int32_t popupX = 0, popupY = 0;
+            if (isPopup && mainNormal && mainNormal != win) {
+                NSRect mf = mainNormal.frame;
+                popupParent = mainNormal.windowNumber;
+                popupX = (int32_t)llround(frame.origin.x - mf.origin.x);
+                popupY = (int32_t)llround((mf.origin.y + mf.size.height) - (frame.origin.y + frame.size.height));
             }
             NSView *rootView = win.contentView.superview ?: win.contentView;
             NSRect b = rootView.bounds;
@@ -679,6 +741,7 @@ static void vmia_compositor_tick(void) {
                 b = rootView.bounds;
             }
             if (b.size.width < 32.0 || b.size.height < 32.0) continue;
+            if (n_seen < VMIA_COMP_MAX_WINDOWS) seen_wids[n_seen++] = win.windowNumber;
             CGFloat scale = win.backingScaleFactor;
             if (scale < 2.0 || scale > 3.0) scale = 2.0;
             uint32_t pw = (uint32_t)(b.size.width * scale + 0.5);
@@ -686,10 +749,32 @@ static void vmia_compositor_tick(void) {
             if (pw > 3840) pw = 3840;
             if (ph > 2160) ph = 2160;
             VmiaCompWindow *slot = find_or_alloc_slot(win.windowNumber);
-            if (!ensure_surface(slot, pw, ph)) continue;
+            if (!ensure_surface(slot, pw, ph, isPopup, popupParent, popupX, popupY)) continue;
             if (!render_window_gpu(rootView.layer, slot, b.size.width, b.size.height, pw, ph)) {
                 render_window_cpu(win, rootView, slot, b.size.width, b.size.height, pw, ph);
             }
+        }
+        // Reap slots for closed/hidden windows (e.g. dismissed NSMenu/NSPopover) so
+        // releasing their IOSurface immediately closes the corresponding host popup window.
+        for (int i = 0; i < VMIA_COMP_MAX_WINDOWS; ++i) {
+            if (!g_windows[i].surface) continue;
+            NSInteger wid = g_windows[i].window_number;
+            BOOL alive = NO;
+            for (int j = 0; j < n_seen; ++j) {
+                if (seen_wids[j] == wid) {
+                    alive = YES;
+                    break;
+                }
+            }
+            if (!alive) {
+                for (NSWindow *w in wins) {
+                    if (w && w.windowNumber == wid && w.isMiniaturized) {
+                        alive = YES;
+                        break;
+                    }
+                }
+            }
+            if (!alive) release_slot(&g_windows[i]);
         }
         } @finally {
             g_force_redraw = NO;

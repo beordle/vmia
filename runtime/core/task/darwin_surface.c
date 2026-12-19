@@ -275,6 +275,9 @@ uint32_t kernel_darwin_surface_create(KernelTask *task, const DarwinHost *darwin
         if (host_ref && darwin->surface_release_host) darwin->surface_release_host(host_ref);
         kernel_objects_unlisted(memory, backing.object);
         kernel_instance_reap_darwin_backings(instance);
+    } else if (layout->window_id && layout->popup_parent_wid) {
+        kernel_darwin_windowserver_set_popup(layout->window_id, layout->popup_parent_wid,
+                                             layout->popup_x, layout->popup_y);
     }
     return status;
 }
@@ -489,10 +492,21 @@ uint32_t kernel_darwin_surface_drop(KernelTask *task, uint32_t connection, uint3
         uint32_t status = reclaim(task, surface);
         if (status) return status;
         *entry = surface->next;
+        uint32_t dropped_wid = surface->layout.window_id;
         if (surface->host_ref && surface->release_host) surface->release_host(surface->host_ref);
         kernel_object_receipt_drop(task->process->memory->objects, surface->object);
         free(surface);
         kernel_instance_reap_darwin_backings(task->process->instance);
+        if (dropped_wid) {
+            int still_referenced = 0;
+            for (const DarwinSurface *other = task->process->darwin.surfaces; other; other = other->next) {
+                if (other->layout.window_id == dropped_wid) {
+                    still_referenced = 1;
+                    break;
+                }
+            }
+            if (!still_referenced) kernel_darwin_windowserver_notify_destroy(dropped_wid);
+        }
         if (id) return 0;
     }
     return id ? DARWIN_IO_RETURN_NOT_FOUND : 0;
@@ -556,8 +570,8 @@ uint32_t kernel_darwin_surface_trap(KernelTask *task, uint32_t connection,
         if (!read_only && *locks == 0 &&
             surface->layout.bytes_per_element == 4 &&
             surface->layout.pixel_format == UINT32_C(0x42475241)) {
-            kernel_darwin_windowserver_present(
-                memory, id, surface->layout.width, surface->layout.height,
+            kernel_darwin_windowserver_present_window(
+                memory, surface->layout.window_id, id, surface->layout.width, surface->layout.height,
                 surface->layout.bytes_per_row, surface->layout.pixel_format,
                 surface->mapping + memory->page_size, surface->layout.size);
         }

@@ -39,6 +39,8 @@ uint32_t kernel_darwin_windowserver_active_wid(void);
 void kernel_darwin_windowserver_set_scale(int32_t scale);
 int32_t kernel_darwin_windowserver_scale(void);
 void kernel_darwin_windowserver_set_window_logical_size(uint32_t wid, uint32_t logical_w, uint32_t logical_h);
+void kernel_darwin_windowserver_set_popup(uint32_t wid, uint32_t parent_wid, int32_t x, int32_t y);
+int kernel_darwin_windowserver_get_popup(uint32_t wid, uint32_t *parent_wid, int32_t *x, int32_t *y);
 void kernel_darwin_windowserver_present_window(const GuestMemory *memory, uint32_t window_id,
                                                uint32_t surface_id, uint32_t width, uint32_t height,
                                                uint32_t bytes_per_row, uint32_t pixel_format,
