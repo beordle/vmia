@@ -184,6 +184,7 @@ enum {
     BC_BLK_MODULE = 8,
     BC_BLK_CONSTANTS = 11,
     BC_BLK_FUNCTION = 12,
+    BC_BLK_METADATA = 15,
     BC_BLK_TYPE_NEW = 17,
     BC_BLK_STRTAB = 23,
 };
@@ -279,6 +280,21 @@ static uint8_t bc_decode_char6(uint64_t v) {
     return (uint8_t)kChar6[v & 63u];
 }
 
+typedef enum {
+    MD_NONE = 0,
+    MD_STR = 1,
+    MD_VAL = 2,
+    MD_NODE = 3,
+} BcMdKind;
+
+typedef struct {
+    BcMdKind kind;
+    char *str;
+    uint32_t val_id; // for MD_VAL: module value table index
+    uint32_t *elems; // for MD_NODE: 1-based metadata slot indices
+    uint32_t count;
+} BcMdSlot;
+
 typedef struct {
     AirBcModule *mod;
     BcBitReader br;
@@ -306,7 +322,18 @@ typedef struct {
     size_t inst_cap;
     uint32_t cur_bb;
     int seen_fn_body;
-    uint32_t global_val_count; // globals + functions + module constants before function body
+    int in_fn_body;
+    uint32_t global_val_count; // globals + functions before module constants
+    uint32_t mod_val_count;    // globals + functions + module constants
+    uint32_t fn_ssa_next;      // current SSA value index inside FUNCTION_BLOCK
+    uint32_t *fn_val_to_func;  // maps global value ID -> funcs[] index (UINT32_MAX if not a func)
+    size_t fn_val_map_cap;
+
+    // METADATA_BLOCK (15) slots & named nodes
+    BcMdSlot *md_slots;
+    size_t md_count;
+    size_t md_cap;
+    char *md_last_name;
 } BcParser;
 
 static void bc_abbrev_free(BcAbbrev *a) {
@@ -527,10 +554,22 @@ static void bc_handle_type_record(BcParser *p, uint32_t code, const uint64_t *v,
     }
 }
 
+static void bc_record_global_val(BcParser *p, uint32_t func_idx) {
+    if (p->global_val_count >= p->fn_val_map_cap) {
+        size_t ncap = p->fn_val_map_cap ? p->fn_val_map_cap * 2 : 64;
+        uint32_t *nm = realloc(p->fn_val_to_func, ncap * sizeof(uint32_t));
+        if (!nm) return;
+        p->fn_val_to_func = nm;
+        p->fn_val_map_cap = ncap;
+    }
+    p->fn_val_to_func[p->global_val_count++] = func_idx;
+    p->mod_val_count = p->global_val_count;
+}
+
 static void bc_handle_module_record(BcParser *p, uint32_t code, const uint64_t *v, size_t n) {
     AirBcModule *m = p->mod;
     if (code == 7) { // MODULE_CODE_GLOBALVAR
-        p->global_val_count++;
+        bc_record_global_val(p, UINT32_MAX);
         return;
     }
     if (code == 8 && n >= 6) { // MODULE_CODE_FUNCTION [strtab_off, strtab_len, type, callingconv, isproto, linkage, ...]
@@ -556,7 +595,7 @@ static void bc_handle_module_record(BcParser *p, uint32_t code, const uint64_t *
         if (!m->funcs[idx].is_proto && m->entry_func_idx == UINT32_MAX) {
             m->entry_func_idx = (uint32_t)idx;
         }
-        p->global_val_count++;
+        bc_record_global_val(p, (uint32_t)idx);
     }
 }
 
@@ -572,7 +611,218 @@ static AirConst *bc_add_const(BcParser *p) {
     AirConst *c = &m->consts[m->const_count++];
     memset(c, 0, sizeof(*c));
     c->type_idx = p->cur_const_type;
+    if (p->in_fn_body) {
+        p->fn_ssa_next++;
+    } else {
+        p->mod_val_count++;
+    }
     return c;
+}
+
+static uint32_t bc_resolve_rel_val(const BcParser *p, uint64_t rel) {
+    if (rel <= p->fn_ssa_next) return (uint32_t)(p->fn_ssa_next - rel);
+    return (uint32_t)rel;
+}
+
+static int bc_const_u32(const BcParser *p, uint32_t val_id, uint32_t *out) {
+    if (val_id < p->global_val_count) return 0;
+    uint32_t cidx = val_id - p->global_val_count;
+    if (cidx >= p->mod->const_count) return 0;
+    *out = (uint32_t)p->mod->consts[cidx].bits;
+    return 1;
+}
+
+static BcMdSlot *bc_add_md_slot(BcParser *p) {
+    if (p->md_count == p->md_cap) {
+        size_t ncap = p->md_cap ? p->md_cap * 2 : 128;
+        BcMdSlot *ns = realloc(p->md_slots, ncap * sizeof(*ns));
+        if (!ns) return NULL;
+        p->md_slots = ns;
+        p->md_cap = ncap;
+    }
+    BcMdSlot *s = &p->md_slots[p->md_count++];
+    memset(s, 0, sizeof(*s));
+    return s;
+}
+
+static const BcMdSlot *bc_md_get(const BcParser *p, uint32_t idx_1based) {
+    if (idx_1based == 0 || idx_1based > p->md_count) return NULL;
+    return &p->md_slots[idx_1based - 1];
+}
+
+static void bc_parse_air_binding_node(BcParser *p, const BcMdSlot *node, int is_output, int is_fragment) {
+    AirBcModule *m = p->mod;
+    if (!node || node->kind != MD_NODE || m->binding_count >= 64) return;
+    AirBindingDesc b;
+    memset(&b, 0, sizeof(b));
+    b.arg_index = UINT32_MAX;
+    int matched = 0;
+
+    for (uint32_t i = 0; i < node->count; ++i) {
+        const BcMdSlot *el = bc_md_get(p, node->elems[i]);
+        if (!el) continue;
+        if (i == 0 && !is_output && el->kind == MD_VAL) {
+            uint32_t ai = 0;
+            if (bc_const_u32(p, el->val_id, &ai)) b.arg_index = ai;
+            continue;
+        }
+        if (el->kind != MD_STR || !el->str) continue;
+        const char *s = el->str;
+        if (strcmp(s, "air.buffer") == 0) {
+            b.kind = AIR_BIND_BUFFER;
+            matched = 1;
+        } else if (strcmp(s, "air.texture") == 0) {
+            b.kind = AIR_BIND_TEXTURE_2D;
+            matched = 1;
+        } else if (strcmp(s, "air.sampler") == 0) {
+            b.kind = AIR_BIND_SAMPLER;
+            matched = 1;
+        } else if (strcmp(s, "air.vertex_input") == 0) {
+            b.kind = AIR_BIND_VERTEX_INPUT;
+            matched = 1;
+        } else if (strcmp(s, "air.vertex_output") == 0) {
+            b.kind = AIR_BIND_VERTEX_OUTPUT;
+            matched = 1;
+        } else if (strcmp(s, "air.fragment_input") == 0) {
+            b.kind = AIR_BIND_FRAGMENT_INPUT;
+            matched = 1;
+        } else if (strcmp(s, "air.position") == 0) {
+            b.kind = is_output ? AIR_BIND_POSITION_OUT : AIR_BIND_FRAGMENT_INPUT;
+            matched = 1;
+        } else if (strcmp(s, "air.render_target") == 0) {
+            b.kind = AIR_BIND_COLOR_OUT;
+            matched = 1;
+        } else if (strcmp(s, "air.write") == 0 && b.kind == AIR_BIND_TEXTURE_2D) {
+            b.kind = AIR_BIND_STORAGE_IMAGE_2D;
+        } else if (strcmp(s, "texturecube") == 0 && b.kind == AIR_BIND_TEXTURE_2D) {
+            b.kind = AIR_BIND_TEXTURE_CUBE;
+        } else if (strcmp(s, "air.location_index") == 0 && i + 1 < node->count) {
+            const BcMdSlot *nv = bc_md_get(p, node->elems[i + 1]);
+            if (nv && nv->kind == MD_VAL) (void)bc_const_u32(p, nv->val_id, &b.location_index);
+        } else if (strcmp(s, "air.buffer_size") == 0 && i + 1 < node->count) {
+            const BcMdSlot *nv = bc_md_get(p, node->elems[i + 1]);
+            if (nv && nv->kind == MD_VAL) (void)bc_const_u32(p, nv->val_id, &b.buffer_size);
+        } else if (strcmp(s, "air.address_space") == 0 && i + 1 < node->count) {
+            const BcMdSlot *nv = bc_md_get(p, node->elems[i + 1]);
+            if (nv && nv->kind == MD_VAL) (void)bc_const_u32(p, nv->val_id, &b.addr_space);
+        } else if (strcmp(s, "air.arg_name") == 0 && i + 1 < node->count) {
+            const BcMdSlot *ns = bc_md_get(p, node->elems[i + 1]);
+            if (ns && ns->kind == MD_STR && ns->str) {
+                size_t len = strlen(ns->str);
+                if (len >= sizeof(b.name)) len = sizeof(b.name) - 1;
+                memcpy(b.name, ns->str, len);
+                b.name[len] = '\0';
+            }
+        }
+    }
+    if (matched) {
+        if (is_fragment && b.kind == AIR_BIND_VERTEX_OUTPUT) b.kind = AIR_BIND_COLOR_OUT;
+        m->bindings[m->binding_count++] = b;
+    }
+}
+
+static void bc_handle_metadata_record(BcParser *p, uint32_t code, const uint64_t *v, size_t n,
+                                      const uint8_t *blob, size_t blob_len) {
+    if (code == 35 && blob && n >= 2) { // METADATA_STRINGS [count, offset, blob]
+        uint64_t cnt = v[0];
+        uint64_t off0 = v[1];
+        if (cnt > 65536 || off0 > blob_len) return;
+        BcBitReader lbr = {.buf = blob, .nbytes = (size_t)off0, .bitpos = 0, .nbits = off0 * 8ull};
+        uint64_t *lens = malloc((size_t)cnt * sizeof(uint64_t));
+        if (!lens) return;
+        for (uint64_t i = 0; i < cnt; ++i) lens[i] = br_vbr(&lbr, 6);
+        size_t spos = (size_t)off0;
+        for (uint64_t i = 0; i < cnt && !lbr.err; ++i) {
+            if (lens[i] > blob_len - spos) break;
+            BcMdSlot *s = bc_add_md_slot(p);
+            if (s) {
+                s->kind = MD_STR;
+                s->str = air_strdup_n((const char *)(blob + spos), (size_t)lens[i]);
+            }
+            spos += (size_t)lens[i];
+        }
+        free(lens);
+        return;
+    }
+    if (code == 1) { // METADATA_STRING_OLD
+        BcMdSlot *s = bc_add_md_slot(p);
+        if (s) {
+            s->kind = MD_STR;
+            s->str = malloc(n + 1);
+            if (s->str) {
+                for (size_t i = 0; i < n; ++i) s->str[i] = (char)(v[i] & 0xFFu);
+                s->str[n] = '\0';
+            }
+        }
+        return;
+    }
+    if (code == 2 && n >= 2) { // METADATA_VALUE [type, val_id]
+        BcMdSlot *s = bc_add_md_slot(p);
+        if (s) {
+            s->kind = MD_VAL;
+            s->val_id = (uint32_t)v[1];
+        }
+        return;
+    }
+    if (code == 3) { // METADATA_NODE [md_idx_1based...]
+        BcMdSlot *s = bc_add_md_slot(p);
+        if (s) {
+            s->kind = MD_NODE;
+            if (n > 0) {
+                s->elems = malloc(n * sizeof(uint32_t));
+                if (s->elems) {
+                    s->count = (uint32_t)n;
+                    for (size_t i = 0; i < n; ++i) s->elems[i] = (uint32_t)v[i];
+                }
+            }
+        }
+        return;
+    }
+    if (code == 4) { // METADATA_NAME
+        free(p->md_last_name);
+        if (blob && blob_len > 0) {
+            p->md_last_name = air_strdup_n((const char *)blob, blob_len);
+        } else {
+            p->md_last_name = malloc(n + 1);
+            if (p->md_last_name) {
+                for (size_t i = 0; i < n; ++i) p->md_last_name[i] = (char)(v[i] & 0xFFu);
+                p->md_last_name[n] = '\0';
+            }
+        }
+        return;
+    }
+    if (code == 10 && p->md_last_name) { // METADATA_NAMED_NODE [md_idx_0based...]
+        int is_vert = (strcmp(p->md_last_name, "air.vertex") == 0);
+        int is_frag = (strcmp(p->md_last_name, "air.fragment") == 0);
+        int is_kern = (strcmp(p->md_last_name, "air.kernel") == 0);
+        if (is_vert || is_frag || is_kern) {
+            for (size_t i = 0; i < n; ++i) {
+                const BcMdSlot *entry = bc_md_get(p, (uint32_t)v[i] + 1);
+                if (!entry || entry->kind != MD_NODE) continue;
+                // entry = (func_val, outputs_node, inputs_node)
+                if (entry->count >= 2) {
+                    const BcMdSlot *outs = bc_md_get(p, entry->elems[1]);
+                    if (outs && outs->kind == MD_NODE) {
+                        for (uint32_t j = 0; j < outs->count; ++j) {
+                            bc_parse_air_binding_node(p, bc_md_get(p, outs->elems[j]), 1, is_frag);
+                        }
+                    }
+                }
+                if (entry->count >= 3) {
+                    const BcMdSlot *ins = bc_md_get(p, entry->elems[2]);
+                    if (ins && ins->kind == MD_NODE) {
+                        for (uint32_t j = 0; j < ins->count; ++j) {
+                            bc_parse_air_binding_node(p, bc_md_get(p, ins->elems[j]), 0, is_frag);
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+    if (code != 38 && code != 39 && code != 27 && code != 29) {
+        (void)bc_add_md_slot(p);
+    }
 }
 
 static void bc_handle_const_record(BcParser *p, uint32_t code, const uint64_t *v, size_t n) {
@@ -624,10 +874,11 @@ static void bc_handle_func_record(BcParser *p, uint32_t code, const uint64_t *v,
         if (n >= 3) {
             AirInst *ins = bc_add_inst(p, AIR_OP_BINOP, (uint32_t)v[2]);
             if (ins) {
-                ins->ops[0] = (uint32_t)v[0];
-                ins->ops[1] = (uint32_t)v[1];
+                ins->ops[0] = bc_resolve_rel_val(p, v[0]);
+                ins->ops[1] = bc_resolve_rel_val(p, v[1]);
                 ins->op_count = 2;
             }
+            p->fn_ssa_next++;
         }
         break;
     }
@@ -635,10 +886,11 @@ static void bc_handle_func_record(BcParser *p, uint32_t code, const uint64_t *v,
         if (n >= 3) {
             AirInst *ins = bc_add_inst(p, AIR_OP_CAST, (uint32_t)v[2]);
             if (ins) {
-                ins->ops[0] = (uint32_t)v[0];
+                ins->ops[0] = bc_resolve_rel_val(p, v[0]);
                 ins->type_idx = (uint32_t)v[1];
                 ins->op_count = 1;
             }
+            p->fn_ssa_next++;
         }
         break;
     }
@@ -649,9 +901,10 @@ static void bc_handle_func_record(BcParser *p, uint32_t code, const uint64_t *v,
             ins->type_idx = (uint32_t)v[1];
             uint32_t cnt = (uint32_t)(n - 2);
             if (cnt > 8) cnt = 8;
-            for (uint32_t i = 0; i < cnt; ++i) ins->ops[i] = (uint32_t)v[2 + i];
+            for (uint32_t i = 0; i < cnt; ++i) ins->ops[i] = bc_resolve_rel_val(p, v[2 + i]);
             ins->op_count = cnt;
         }
+        p->fn_ssa_next++;
         break;
     }
     case 5: // SELECT
@@ -659,11 +912,12 @@ static void bc_handle_func_record(BcParser *p, uint32_t code, const uint64_t *v,
         if (n >= 3) {
             AirInst *ins = bc_add_inst(p, AIR_OP_SELECT, 0);
             if (ins) {
-                ins->ops[0] = (uint32_t)v[0];
-                ins->ops[1] = (uint32_t)v[1];
-                ins->ops[2] = (uint32_t)v[2];
+                ins->ops[0] = bc_resolve_rel_val(p, v[0]);
+                ins->ops[1] = bc_resolve_rel_val(p, v[1]);
+                ins->ops[2] = bc_resolve_rel_val(p, v[2]);
                 ins->op_count = 3;
             }
+            p->fn_ssa_next++;
         }
         break;
     }
@@ -671,10 +925,11 @@ static void bc_handle_func_record(BcParser *p, uint32_t code, const uint64_t *v,
         if (n >= 2) {
             AirInst *ins = bc_add_inst(p, AIR_OP_EXTRACTELT, 0);
             if (ins) {
-                ins->ops[0] = (uint32_t)v[0];
-                ins->ops[1] = (uint32_t)v[1];
+                ins->ops[0] = bc_resolve_rel_val(p, v[0]);
+                ins->ops[1] = bc_resolve_rel_val(p, v[1]);
                 ins->op_count = 2;
             }
+            p->fn_ssa_next++;
         }
         break;
     }
@@ -682,11 +937,12 @@ static void bc_handle_func_record(BcParser *p, uint32_t code, const uint64_t *v,
         if (n >= 3) {
             AirInst *ins = bc_add_inst(p, AIR_OP_INSERTELT, 0);
             if (ins) {
-                ins->ops[0] = (uint32_t)v[0];
-                ins->ops[1] = (uint32_t)v[1];
-                ins->ops[2] = (uint32_t)v[2];
+                ins->ops[0] = bc_resolve_rel_val(p, v[0]);
+                ins->ops[1] = bc_resolve_rel_val(p, v[1]);
+                ins->ops[2] = bc_resolve_rel_val(p, v[2]);
                 ins->op_count = 3;
             }
+            p->fn_ssa_next++;
         }
         break;
     }
@@ -694,18 +950,19 @@ static void bc_handle_func_record(BcParser *p, uint32_t code, const uint64_t *v,
         if (n >= 3) {
             AirInst *ins = bc_add_inst(p, AIR_OP_SHUFFLEVEC, 0);
             if (ins) {
-                ins->ops[0] = (uint32_t)v[0];
-                ins->ops[1] = (uint32_t)v[1];
-                ins->ops[2] = (uint32_t)v[2];
+                ins->ops[0] = bc_resolve_rel_val(p, v[0]);
+                ins->ops[1] = bc_resolve_rel_val(p, v[1]);
+                ins->ops[2] = bc_resolve_rel_val(p, v[2]);
                 ins->op_count = 3;
             }
+            p->fn_ssa_next++;
         }
         break;
     }
     case 10: { // FUNC_CODE_INST_RET [opval?]
         AirInst *ins = bc_add_inst(p, AIR_OP_RET, 0);
         if (ins && n >= 1) {
-            ins->ops[0] = (uint32_t)v[0];
+            ins->ops[0] = bc_resolve_rel_val(p, v[0]);
             ins->op_count = 1;
         }
         p->cur_bb++;
@@ -716,6 +973,7 @@ static void bc_handle_func_record(BcParser *p, uint32_t code, const uint64_t *v,
         if (ins) {
             uint32_t cnt = n > 3 ? 3 : (uint32_t)n;
             for (uint32_t i = 0; i < cnt; ++i) ins->ops[i] = (uint32_t)v[i];
+            if (cnt == 3) ins->ops[2] = bc_resolve_rel_val(p, v[2]);
             ins->op_count = cnt;
         }
         p->cur_bb++;
@@ -726,28 +984,31 @@ static void bc_handle_func_record(BcParser *p, uint32_t code, const uint64_t *v,
         if (ins && n >= 1) {
             ins->type_idx = (uint32_t)v[0];
         }
+        p->fn_ssa_next++;
         break;
     }
     case 19: { // ALLOCA
         AirInst *ins = bc_add_inst(p, AIR_OP_ALLOCA, 0);
         if (ins && n >= 1) ins->type_idx = (uint32_t)v[0];
+        p->fn_ssa_next++;
         break;
     }
     case 20: { // LOAD [ptr, ty, align, vol]
         AirInst *ins = bc_add_inst(p, AIR_OP_LOAD, 0);
         if (ins && n >= 2) {
-            ins->ops[0] = (uint32_t)v[0];
+            ins->ops[0] = bc_resolve_rel_val(p, v[0]);
             ins->type_idx = (uint32_t)v[1];
             ins->op_count = 1;
         }
+        p->fn_ssa_next++;
         break;
     }
     case 24: // STORE_OLD
     case 44: { // STORE [ptr, val, align, vol]
         AirInst *ins = bc_add_inst(p, AIR_OP_STORE, 0);
         if (ins && n >= 2) {
-            ins->ops[0] = (uint32_t)v[0];
-            ins->ops[1] = (uint32_t)v[1];
+            ins->ops[0] = bc_resolve_rel_val(p, v[0]);
+            ins->ops[1] = bc_resolve_rel_val(p, v[1]);
             ins->op_count = 2;
         }
         break;
@@ -755,30 +1016,33 @@ static void bc_handle_func_record(BcParser *p, uint32_t code, const uint64_t *v,
     case 26: { // EXTRACTVAL [agg, idx...]
         AirInst *ins = bc_add_inst(p, AIR_OP_EXTRACTVAL, 0);
         if (ins && n >= 2) {
-            ins->ops[0] = (uint32_t)v[0];
+            ins->ops[0] = bc_resolve_rel_val(p, v[0]);
             ins->ops[1] = (uint32_t)v[1];
             ins->op_count = 2;
         }
+        p->fn_ssa_next++;
         break;
     }
     case 27: { // INSERTVAL [agg, elt, idx...]
         AirInst *ins = bc_add_inst(p, AIR_OP_INSERTVAL, 0);
         if (ins && n >= 3) {
-            ins->ops[0] = (uint32_t)v[0];
-            ins->ops[1] = (uint32_t)v[1];
+            ins->ops[0] = bc_resolve_rel_val(p, v[0]);
+            ins->ops[1] = bc_resolve_rel_val(p, v[1]);
             ins->ops[2] = (uint32_t)v[2];
             ins->op_count = 3;
         }
+        p->fn_ssa_next++;
         break;
     }
     case 28: { // CMP2 [lhs, rhs, pred]
         if (n >= 3) {
             AirInst *ins = bc_add_inst(p, AIR_OP_CMP, (uint32_t)v[2]);
             if (ins) {
-                ins->ops[0] = (uint32_t)v[0];
-                ins->ops[1] = (uint32_t)v[1];
+                ins->ops[0] = bc_resolve_rel_val(p, v[0]);
+                ins->ops[1] = bc_resolve_rel_val(p, v[1]);
                 ins->op_count = 2;
             }
+            p->fn_ssa_next++;
         }
         break;
     }
@@ -792,19 +1056,19 @@ static void bc_handle_func_record(BcParser *p, uint32_t code, const uint64_t *v,
                 arg_start = 4;
             }
             if (arg_start - 1 < n) {
-                // Relative value ID for callee; record raw operand for resolution
-                uint32_t raw_callee = (uint32_t)v[arg_start - 1];
-                ins->subop = raw_callee;
-                // Map direct function reference when within declared function table
-                if (raw_callee < m->func_count) {
-                    ins->callee_func_idx = raw_callee;
+                uint32_t abs_callee = bc_resolve_rel_val(p, v[arg_start - 1]);
+                ins->subop = abs_callee;
+                if (abs_callee < p->global_val_count && p->fn_val_to_func &&
+                    p->fn_val_to_func[abs_callee] < m->func_count) {
+                    ins->callee_func_idx = p->fn_val_to_func[abs_callee];
                 }
             }
             uint32_t cnt = 0;
             for (size_t i = arg_start; i < n && cnt < 8; ++i) {
-                ins->ops[cnt++] = (uint32_t)v[i];
+                ins->ops[cnt++] = bc_resolve_rel_val(p, v[i]);
             }
             ins->op_count = cnt;
+            p->fn_ssa_next++;
         }
         break;
     }
@@ -812,9 +1076,10 @@ static void bc_handle_func_record(BcParser *p, uint32_t code, const uint64_t *v,
         if (n >= 2) {
             AirInst *ins = bc_add_inst(p, AIR_OP_UNOP, (uint32_t)v[1]);
             if (ins) {
-                ins->ops[0] = (uint32_t)v[0];
+                ins->ops[0] = bc_resolve_rel_val(p, v[0]);
                 ins->op_count = 1;
             }
+            p->fn_ssa_next++;
         }
         break;
     }
@@ -862,13 +1127,28 @@ static int bc_parse_block(BcParser *p, uint32_t block_id, uint32_t abbrev_w, int
             uint64_t send = p->br.bitpos + slen_bits;
             int parse_it = (sid == BC_BLK_BLOCKINFO || sid == BC_BLK_MODULE ||
                             sid == BC_BLK_TYPE_NEW || sid == BC_BLK_CONSTANTS ||
-                            sid == BC_BLK_STRTAB || (sid == BC_BLK_FUNCTION && !p->seen_fn_body));
+                            sid == BC_BLK_METADATA || sid == BC_BLK_STRTAB ||
+                            (sid == BC_BLK_FUNCTION && !p->seen_fn_body));
             if (parse_it) {
-                if (sid == BC_BLK_FUNCTION) p->seen_fn_body = 1;
+                if (sid == BC_BLK_FUNCTION) {
+                    p->seen_fn_body = 1;
+                    p->in_fn_body = 1;
+                    uint32_t argc = 0;
+                    if (p->mod->entry_func_idx < p->mod->func_count) {
+                        uint32_t fty = p->mod->funcs[p->mod->entry_func_idx].func_type_idx;
+                        if (fty < p->mod->type_count && p->mod->types[fty].kind == AIR_TY_FUNC) {
+                            argc = p->mod->types[fty].count;
+                        }
+                    }
+                    p->mod->global_val_base = p->global_val_count;
+                    p->mod->func_arg_count = argc;
+                    p->fn_ssa_next = p->mod_val_count + argc;
+                }
                 uint64_t saved_nbits = p->br.nbits;
                 p->br.nbits = send;
                 int rc = bc_parse_block(p, sid, saw, depth + 1);
                 p->br.nbits = saved_nbits;
+                if (sid == BC_BLK_FUNCTION) p->in_fn_body = 0;
                 if (rc != 0) goto fail;
             }
             p->br.bitpos = send;
@@ -972,6 +1252,8 @@ static int bc_parse_block(BcParser *p, uint32_t block_id, uint32_t abbrev_w, int
             bc_handle_module_record(p, rec_code, vals, nvals);
         } else if (block_id == BC_BLK_CONSTANTS) {
             bc_handle_const_record(p, rec_code, vals, nvals);
+        } else if (block_id == BC_BLK_METADATA) {
+            bc_handle_metadata_record(p, rec_code, vals, nvals, blob, blob_len);
         } else if (block_id == BC_BLK_FUNCTION) {
             bc_handle_func_record(p, rec_code, vals, nvals);
         }
@@ -1063,6 +1345,13 @@ int air_bc_parse(AirBcModule *out, const void *bc_data, size_t bc_size) {
     free(p.bi);
     free(p.fn_spans);
     free(p.pending_struct_name);
+    free(p.fn_val_to_func);
+    for (size_t i = 0; i < p.md_count; ++i) {
+        free(p.md_slots[i].str);
+        free(p.md_slots[i].elems);
+    }
+    free(p.md_slots);
+    free(p.md_last_name);
 
     if (rc != 0) {
         air_bc_destroy(out);

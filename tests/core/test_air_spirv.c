@@ -130,7 +130,7 @@ static void test_system_metallib(const char *label, const char *path, size_t min
     CHECK(lib.func_count >= min_funcs);
 
     size_t translated = 0;
-    uint64_t total_lowered = 0, total_fallback = 0, total_words = 0;
+    uint64_t total_lowered = 0, total_fallback = 0, total_words = 0, total_bindings = 0;
     for (size_t i = 0; i < lib.func_count; ++i) {
         if (!lib.funcs[i].name) continue;
         AirSpirvModule spv;
@@ -142,14 +142,18 @@ static void test_system_metallib(const char *label, const char *path, size_t min
             total_lowered += spv.lowered_intrinsics;
             total_fallback += spv.fallback_intrinsics;
             total_words += spv.word_count;
+            total_bindings += spv.binding_count;
             air_spirv_destroy(&spv);
         }
     }
     CHECK_EQ(translated, lib.func_count);
     CHECK(total_lowered > 0);
-    fprintf(stderr, "  [AIR->SPIR-V] %s: %zu/%zu shaders -> valid SPIR-V (%llu words, lowered=%llu, fallback=%llu)\n",
+    CHECK(total_bindings > 100);
+    fprintf(stderr,
+            "  [AIR->SPIR-V] %s: %zu/%zu shaders -> valid SPIR-V (%llu words, bindings=%llu, lowered=%llu, fallback=%llu)\n",
             label, translated, lib.func_count,
             (unsigned long long)total_words,
+            (unsigned long long)total_bindings,
             (unsigned long long)total_lowered,
             (unsigned long long)total_fallback);
 

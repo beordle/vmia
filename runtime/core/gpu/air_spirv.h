@@ -120,6 +120,28 @@ typedef struct {
     uint8_t is_proto; // 1 = declaration (e.g. air.* intrinsic), 0 = definition
 } AirBcFuncDecl;
 
+typedef enum {
+    AIR_BIND_BUFFER = 0,
+    AIR_BIND_TEXTURE_2D = 1,
+    AIR_BIND_TEXTURE_CUBE = 2,
+    AIR_BIND_SAMPLER = 3,
+    AIR_BIND_VERTEX_INPUT = 4,
+    AIR_BIND_VERTEX_OUTPUT = 5,
+    AIR_BIND_FRAGMENT_INPUT = 6,
+    AIR_BIND_POSITION_OUT = 7,
+    AIR_BIND_COLOR_OUT = 8,
+    AIR_BIND_STORAGE_IMAGE_2D = 9,
+} AirBindingKind;
+
+typedef struct {
+    AirBindingKind kind;
+    uint32_t arg_index;      // entry function parameter index (or UINT32_MAX for outputs)
+    uint32_t location_index; // Metal [[buffer(N)]] / [[texture(N)]] / [[sampler(N)]] / [[attribute(N)]] / [[color(N)]]
+    uint32_t buffer_size;    // from air.buffer_size (bytes, 0 if unsized)
+    uint32_t addr_space;     // 1 = device (SSBO), 2 = constant (UBO)
+    char name[64];
+} AirBindingDesc;
+
 typedef struct {
     AirType *types;
     size_t type_count;
@@ -129,6 +151,10 @@ typedef struct {
     size_t const_count;
     AirInst *insts;
     size_t inst_count;
+    AirBindingDesc bindings[64];
+    uint32_t binding_count;
+    uint32_t global_val_base; // number of global values (globals + funcs) before module constants
+    uint32_t func_arg_count;  // parameter count of entry function
     uint32_t num_bbs;
     uint32_t entry_func_idx; // index into funcs[] of the defined entry function (UINT32_MAX if none)
     uint32_t air_intrinsic_count;
