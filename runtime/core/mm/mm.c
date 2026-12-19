@@ -934,6 +934,58 @@ int mm_protect(const MmSpace *space, uint64_t start, uint64_t length, uint64_t p
     return error;
 }
 
+// What mremap's growth of a private mapping of a file reads in its new part [start, start + size):
+// the file on from `mapping`'s offset, as Linux's mapping goes on in the file, up to its end. A host
+// whose move maps the file there already (Linux's mremap of a mapping of a host file) holds those
+// bytes; one that grew a copy of the bytes (WebAssembly's, an image file's copy on Linux) or that has
+// no move holds zeroes. So the file is read and only the bytes that differ are written: none where the
+// host holds the file's own pages, which stay the file's (a write would make them the process's and
+// cut the host's mapping in two, which a later mremap would refuse). The part is made readable, and
+// writable where a write is needed, meanwhile. Nothing for a shared or anonymous mapping, one of no
+// regular file (a device's), and a file whose pread moves its position (Windows,
+// KERNEL_POSITION_PREAD), as the mapping's other readers here do not read one. Past the file's end it
+// stays what the host made it; a file that cannot be read leaves it so too, where Linux would fault
+// (SIGBUS). 0, or a negative Linux errno.
+static int fill_grown(const MmSpace *space, uint64_t start, uint64_t size, unsigned permissions, GuestMapping mapping) {
+    enum { CHUNK = 64 << 10 };
+    const MmHost *host = space->host;
+    if (!size || (permissions & (GUEST_SHARED | GUEST_ANONYMOUS)) || !mapping.file) return 0;
+    const GuestFdResource *resource = guest_file_resource(mapping.file);
+    if (!resource || !resource->ops || !resource->ops->pread ||
+        (guest_file_atomic_position(mapping.file) & KERNEL_POSITION_PREAD))
+        return 0;
+    unsigned char *file = malloc(CHUNK), *held = malloc(CHUNK);
+    if (!file || !held) {
+        free(file);
+        free(held);
+        return -LINUX_ENOMEM;
+    }
+    GuestMemory *memory = space->memory;
+    const unsigned access = mm_host_access(permissions), writable = GUEST_READ | GUEST_WRITE;
+    unsigned now = access;
+    int error = 0;
+    if (!(now & GUEST_READ) && !(error = host->protect(space, start, size, GUEST_READ))) now = GUEST_READ;
+    for (uint64_t done = 0; !error && done < size && mapping.offset + done <= (uint64_t)INT64_MAX;) {
+        size_t want = size - done < CHUNK ? (size_t)(size - done) : CHUNK;
+        int64_t count = resource->ops->pread(resource->metadata, file, want, (int64_t)(mapping.offset + done));
+        if (count <= 0) break; // the file's end
+        guest_memory_read(memory, start + done, held, (size_t)count);
+        if (memcmp(file, held, (size_t)count)) {
+            if ((now & writable) != writable && !(error = host->protect(space, start, size, writable))) now = writable;
+            if (!error) error = guest_memory_own(memory, start + done, (size_t)count);
+            if (!error) guest_memory_write(memory, start + done, file, (size_t)count);
+        }
+        done += (uint64_t)count;
+    }
+    if (now != access) {
+        int restored = host->protect(space, start, size, access);
+        if (!error) error = restored;
+    }
+    free(file);
+    free(held);
+    return error;
+}
+
 // Moves the mapping [old, old + old_size), one region with `permissions`, to `target` (MREMAP_FIXED:
 // replacing what is there) or else to a free range, and records the move. Returns the new address
 // or a negative Linux errno. A private mapping of `file` (NULL: none) from `file_offset` on stays one
@@ -1005,6 +1057,12 @@ static int64_t relocate(const MmSpace *space, uint64_t old, uint64_t old_size, u
     if (!host->move)
         error = keep ? host->map(space, old, old_size, access, MM_REPLACE, NULL, 0) : host->unmap(space, old, old_size);
     if (!error && !keep) error = mm_record_unmap(memory, old, old_size);
+    // The grown part, from the file where the host did not grow it so. Failing that (no memory for
+    // it), the new mapping goes, as a new mapping would not be made.
+    if (!error && new_size > old_size &&
+        (error = fill_grown(space, destination + old_size, new_size - old_size, permissions,
+                            advanced(mapping, old_size))))
+        unmap_range(space, destination, new_size);
     return error ? error : result;
 }
 
@@ -1043,6 +1101,9 @@ int64_t mm_remap(const MmSpace *space, const uint64_t args[6]) {
         if (in_window(space, tail, grow) && mm_range_free(memory, tail, grow)) {
             error = space->host->move ? space->host->move(space, old, old_size, old, new_size, 0)
                                       : space->host->map(space, tail, grow, mm_host_access(permissions), 0, NULL, 0);
+            // The grown part holds the file's bytes where the host did not grow it from the file.
+            if (!error && (error = fill_grown(space, tail, grow, permissions, advanced(mapping, old_size))))
+                space->host->unmap(space, tail, grow);
             if (!error) {
                 // A file mapping the host grew goes on in the file; one it grew with new memory does not.
                 MmFile *file = space->host->move ? region.file : NULL;

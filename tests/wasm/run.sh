@@ -238,6 +238,11 @@ mkdir -p "$out/written"
 # (tests/linux/big_reservation.c; refactor/34-wasm.md, section 4.0: no band until a page is used).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$repo/tests/linux/big_reservation.c" -o "$out/written/big_reservation"
 mkdir -p "$out/written/tmp" # where it makes its file
+# mremap growing a private mapping of a file, in place and moved, what it reads in the grown part
+# (tests/linux/remap_file.c; refactor/34-wasm.md, section 4.0): the file's bytes, of /big and of one it
+# writes in /tmp.
+"$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror "$repo/tests/linux/remap_file.c" \
+    -o "$out/written/remap_file"
 # Snapshots of what a guest holds where vmia.wasm takes them (tests/wasm/snapshot_ready.mjs, below).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$repo/tests/linux/snapshot.c" -o "$out/written/snapshot"
 # A file it maps, over several chunks and not a whole number of them, in the image (read in place).
@@ -254,7 +259,8 @@ if "$out/written/written" >"$out/want" 2>&1 && "$out/written/sse_float" >"$out/w
     "$out/written/int_gates" >"$out/want-gates" 2>&1 &&
     "$out/written/page_protection" >"$out/want-protection" 2>&1 &&
     "$out/written/lazy_memory" >"$out/want-lazy" 2>&1 && "$out/written/mixed_chunks" >"$out/want-mixed" 2>&1 &&
-    "$out/written/big_reservation" >"$out/want-reservation" 2>&1; then
+    "$out/written/big_reservation" >"$out/want-reservation" 2>&1 &&
+    "$out/written/remap_file" "$out/written/big" "$out/written/tmp" >"$out/want-remap" 2>&1; then
     for mode in '' profile; do check 'code written over' 0 "$out/want" /dev/null -- run written /written; done
     check 'sse floating point' 0 "$out/want-sse" /dev/null -- run written /sse_float
     check 'interrupt gates' 0 "$out/want-gates" /dev/null -- run written /int_gates
@@ -262,6 +268,7 @@ if "$out/written/written" >"$out/want" 2>&1 && "$out/written/sse_float" >"$out/w
     check 'memory not written, copy on write' 0 "$out/want-lazy" /dev/null -- run written /lazy_memory
     check 'shared and private pages in one chunk' 0 "$out/want-mixed" /dev/null -- run written /mixed_chunks
     check 'terabytes reserved' 0 "$out/want-reservation" /dev/null -- run written /big_reservation
+    check 'a file mapping grown' 0 "$out/want-remap" /dev/null -- run written /remap_file /big /tmp
     build_image written "$out/written"
     mode=aot
     check 'code written over' 0 "$out/want" /dev/null -- run written /written
@@ -271,6 +278,7 @@ if "$out/written/written" >"$out/want" 2>&1 && "$out/written/sse_float" >"$out/w
     check 'memory not written, copy on write' 0 "$out/want-lazy" /dev/null -- run written /lazy_memory
     check 'shared and private pages in one chunk' 0 "$out/want-mixed" /dev/null -- run written /mixed_chunks
     check 'terabytes reserved' 0 "$out/want-reservation" /dev/null -- run written /big_reservation
+    check 'a file mapping grown' 0 "$out/want-remap" /dev/null -- run written /remap_file /big /tmp
 else
     printf '%s\n' 'wasm: code written over: does not run natively here, skipped'
 fi

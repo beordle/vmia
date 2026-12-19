@@ -360,6 +360,22 @@ typedef struct KernelCloneArgs {
 - `msync`：`MS_SYNC` 是 `FlushViewOfFile` 加 `FlushFileBuffers`；`MS_ASYNC`、`MS_INVALIDATE` 不用做事（视图和文件缓存是同一份页）。
 - 部分 `munmap`：剩下的页仍在某个视图里时，解除的页设成 `PAGE_NOACCESS`；整个粒度都不再用时，解除视图，按剩下的连续粒度各映射一个新视图（复制 section 句柄），保护恢复原样。
 - `mremap`：缩小原地进行；增长和搬移要 `MmHost.move`，Windows 没有，返回 `ENOMEM`（Linux 也可能这样回答，调用者会退回 `munmap` 加 `mmap`）。
+- `mremap` 增长私有文件映射：Linux 上增长的部分接着映射文件（从旧部分结束处的文件偏移起），不是零。宿主的
+  `move` 用 Linux 自己的 `mremap` 增长按句柄映射的宿主文件时，新部分本来就是文件；增长的是字节的拷贝时（WebAssembly
+  和 ESP32 的私有文件映射全是拷贝，Linux 上镜像（pack）里的文件也是），以及没有 `move` 的宿主（core 映射新区拷贝），
+  新部分是零。所以 core 在增长之后（原地和搬移都是）补上：`core/mm/mm.c` 的 `fill_grown` 按映射的 `GuestMapping`
+  经客户文件的 `pread` 读出新部分对应的文件字节，和新部分现有的字节比较，只写不同的那些（按 64 KiB 一段）。宿主已经
+  是文件页的地方一个字节都不写：写了这些页就成了进程自己的，Linux 宿主上那一段 VMA 会和前面分开，之后对整个映射的
+  `mremap` 会 `EFAULT`（第一版按“宿主是否保留了 `MmFile`”决定写不写，`--root /` 下就是这样坏的，测试抓到了）。
+  不可读的映射先临时改成可读，要写时再改成可读写，完了恢复原来的权限；`PROT_NONE` 的映射在 WebAssembly 上因此
+  进表，字节留着（同上面的快照）。不处理：共享映射和匿名映射；设备之类非普通文件（`GuestMapping.file` 为空）；
+  `pread` 会挪文件位置的宿主（Windows，`KERNEL_POSITION_PREAD`，和 `is_elf_et_dyn` 一样不读，仍是零）；文件结尾
+  之后（Linux 访问那里是 `SIGBUS`，这里是宿主给的零）；读不出来的文件也留零。读文件的时刻是 `mremap` 那一刻，
+  之后文件再变，拷贝看不到（与 WebAssembly 上 `mmap` 私有映射时拷贝的语义相同，Linux 上没写过的页会看到）。
+  测试：`tests/linux/remap_file.c`（原地增长、`MREMAP_MAYMOVE` 被迫搬走且旧部分写过、`MREMAP_FIXED`、
+  `PROT_NONE` 增长再搬再改成可读，各对给定文件和自己写的文件），检查 L 在 `--root /` 和 pack 根上与原生输出比较
+  （`shadow-remap-file`、`shadow-remap-file-pack`），检查 V 在 vmia.wasm 上（解释器、profile、AOT）比较。修之前
+  vmia.wasm 上八种情况全错（新部分第一个字节是 0），Linux worker 的 pack 根上给定文件的四种错；`--root /` 本来就对。
 - `fork`：子进程继承 section 和文件句柄（`windows_snapshot_inherit`），在同一地址映射同一 section（`windows_allocations_adopt`），所以父子看到同一份内存；快照不再拷贝共享区域的内容（`windows/fork.c` 的 `copied`）。
 - 文件比映射短：Windows 的视图不能越过 section，越过文件末尾的整页不映射，访问是 `SIGSEGV` 而不是 Linux 的 `SIGBUS`。文件的 section 按字节结束，视图请求的大小不能超过它（否则 `STATUS_INVALID_VIEW_SIZE`，Win32 报为 `ERROR_ACCESS_DENIED`），所以 `view_map` 只请求 section 剩下的字节（`WindowsAllocation.section_size`），Windows 把视图补满最后一页，文件末尾之后是零，同 Linux。映射之后文件变长，新的部分不会出现在已有的映射里。
 - `ftruncate`：变长可以；有 section 打开时（映射着，或 fork 出的子进程还持有句柄）缩短文件，Windows 拒绝（`ERROR_USER_MAPPED_FILE`），guest 得到 `EBUSY`。

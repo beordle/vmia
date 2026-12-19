@@ -218,6 +218,9 @@ ESP32 共用）。47 位的 core 布局（`wasm_space_enable_64bit`，默认开�
   从没写过的块（零块）不拷。以前跨段搬是 `malloc(kept)` 整段的缓冲：wasm32 的 `size_t` 把 4 GiB 以上截掉，
   6 GiB 的映射一搬 vmia 就 `abort`（这个提交之前就有）；碰过一部分的大预留要先整段进表（4 TiB 是 65536 个段），
   模块内存用完，或者截断之后字节丢了（审查时找到，见下面的测试）。
+  增长私有文件映射时 `host_move` 给的新部分是零（可访问的映射新部分按匿名内存进表，`PROT_NONE` 的不进表），而
+  Linux 上那里是文件接下去的字节；现在由 core 补（`core/mm/mm.c` 的 `fill_grown`，04-kernel.md 的 `mremap` 一条），
+  这里不管文件。测试 `tests/linux/remap_file.c`，检查 V 的 `a file mapping grown`。
 - **找段是常数时间**：按段基址的开放寻址散列（线性探查，最多半满，删除时后移、不留墓碑），另有按出现顺序的稠密
   列表给按序号遍历的人（AOT 上下文的段缓存 `wasm_aot_ctx_prepare`、ESP32 的换出扫描）；以前是线性扫一遍段数组，
   解释器和 AOT 的慢路径每次未命中都要扫。

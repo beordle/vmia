@@ -105,6 +105,8 @@ fi
 "$zig" cc -target x86_64-linux-musl -O1 -static -fno-PIE -no-pie "$here/window_fault.c" -o "$out/window_fault"
 "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$here/window_fault.c" -o "$out/window_fault_pie"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/tmpfile.c" -o "$out/tmpfile"
+# mremap growing a private file mapping (tests/linux/remap_file.c): what the grown part reads.
+"$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror "$here/remap_file.c" -o "$out/remap_file"
 # A tmpfs directory made in a removed node's record, used by its handle (tests/linux/reused_node.c).
 "$zig" cc -target x86_64-linux-musl -O1 -static -Wall -Wextra -Werror "$here/reused_node.c" -o "$out/reused_node"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/rw_whole.c" -o "$out/rw_whole"
@@ -1407,6 +1409,26 @@ if selected shadow-reused-node; then
         fi
     else
         printf '%s\n' 'shadow-reused-node: skipped (no python3 to make the pack root)'
+    fi
+fi
+# mremap growing a private mapping of a file, in place and moved, PROT_NONE too (tests/linux/remap_file.c;
+# core/mm/mm.c, fill_grown): the grown part reads the file, as the host kernel's does. Under --root / the
+# host maps the file and grows it so itself; over a pack root an image file's mapping is a copy of its
+# bytes, which vmia grows and fills from the file, and a file of the in-memory tmpfs is a host one.
+if selected shadow-remap-file || selected shadow-remap-file-pack; then
+    remap=$out/remap-file-root
+    rm -rf "$remap" "$out/remap-file-native" "$out/remap-file.pack"
+    mkdir -p "$remap/tmp" "$out/remap-file-native"
+    cp "$out/remap_file" "$remap/remap_file"
+    head -c 100000 "$out/remap_file" >"$remap/given"
+    "$out/remap_file" "$remap/given" "$out/remap-file-native" >"$out/remap_file.want" 2>&1 || true
+    expect shadow-remap-file 0 $run --root / "$out/remap_file" "$remap/given" "$out/remap-file-native"
+    expect_same shadow-remap-file "$out/remap_file.want"
+    if python3 "$runtime/tools/pack_rootfs.py" "$remap" "$out/remap-file.pack" >/dev/null; then
+        expect shadow-remap-file-pack 0 $run --root "$out/remap-file.pack" /remap_file /given /tmp
+        expect_same shadow-remap-file-pack "$out/remap_file.want"
+    else
+        printf '%s\n' 'shadow-remap-file-pack: skipped (no python3 to make the pack root)'
     fi
 fi
 # How much one read or write moves where Linux moves it all (tests/linux/rw_whole.c): devices,
