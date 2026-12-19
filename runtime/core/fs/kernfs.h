@@ -192,6 +192,8 @@ extern const KernelFsOps kernel_devfs_ops;
 // Neither has state: mount them with a NULL instance.
 extern const KernelFsOps kernel_sysfs_ops;
 extern const KernelFsOps kernel_tracefs_ops;
+// mount -t tracefs (core/fs/trace.h).
+extern const struct KernelFsType kernel_tracefs_type;
 // resolv.conf and hosts, for a root file system that lacks them (KernelMount.fallback).
 // The default /etc files that make up the guest's network identity (core/net/identity.h): their
 // names, NULL-terminated, and the open of one of them as the source of a file mount

@@ -24,6 +24,8 @@ The first public development line. Everything below is new to users of this repo
   process leaves its cgroup at once (Android's init no longer waits 200 ms each time a service ends),
   cpuset's `cpus` and `mems` follow Linux's rules and bound what `sched_getaffinity` reports (the
   host does not pin threads); the controllers' other values are kept, not enforced.
+- tracefs with `trace_marker`, `trace` and `tracing_on` (at `/sys/kernel/tracing` and `mount -t
+  tracefs`): Android's atrace markers are recorded instead of failing to open; no events or tracers.
 - The memory controller's event interface of cgroup v1 (`memory.pressure_level`, `memory.oom_control`,
   `cgroup.event_control`), checked as Linux checks a registration: Android's lmkd now starts and stays up.
 - `reboot(2)`: a power off or halt ends the instance as its init killed by SIGINT (`vmia run`

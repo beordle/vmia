@@ -3,6 +3,8 @@
 #include "kernfs.h"
 #include "core/fs/power.h"
 #include "core/fs/rtc.h"
+#include "core/fs/trace.h"
+#include "core/fs/mount_space.h"
 #include "../abi_wire.h"
 #include "core/task/cred.h"
 #include "core/task/sys_cred.h"
@@ -724,6 +726,16 @@ static int syscall_format(const char *path, char text[2048], size_t *length, uin
     return 0;
 }
 
+static Instance *trace_instance(void) {
+    return kernel_current && kernel_current->process ? kernel_current->process->instance : NULL;
+}
+
+// The ring's files (core/fs/trace.h), in the top directory: which one `full` is, or -1.
+static int trace_ring_file(const char *full) {
+    Instance *instance = trace_instance();
+    return instance && instance->trace ? kernel_trace_file_named(full) : -1;
+}
+
 static int tracefs_open(void *fs, KernelFsNode dir, const char *path, uint64_t flags, uint32_t mode,
                         const KernelNewOwner *owner, KernelOpened *out) {
     (void)owner; // a file system that keeps no owners of its own
@@ -731,6 +743,21 @@ static int tracefs_open(void *fs, KernelFsNode dir, const char *path, uint64_t f
     char full[KERNEL_PATH_MAX], text[2048];
     int error = kernel_generated_path(dir, path, full, sizeof(full));
     if (error) return error;
+    int ring = trace_ring_file(full);
+    if (ring >= 0) return kernel_trace_open(trace_instance(), ring, flags, out);
+    if (!*full) { // the top directory lists what it has
+        if (flags & KOPEN_CREAT) return -LINUX_EISDIR;
+        static const KernelDirEntry entries[] = {{".", 3500, KERNEL_DT_DIR}, {"..", 3500, KERNEL_DT_DIR},
+                                                 {"events", 3501, KERNEL_DT_DIR}, {"trace", 3520, KERNEL_DT_REG},
+                                                 {"trace_marker", 3521, KERNEL_DT_REG},
+                                                 {"tracing_on", 3522, KERNEL_DT_REG}};
+        size_t count = trace_ring_file("trace") >= 0 ? 6 : 3;
+        KernelDirEntry *listing = calloc(count, sizeof(*listing));
+        if (!listing) return -LINUX_ENOMEM;
+        memcpy(listing, entries, count * sizeof(*listing));
+        return kernel_listing_open(&kernel_tracefs_ops, trace_entries, full, listing, count, 3500, TRACEFS_MAGIC, flags,
+                                   out);
+    }
     size_t length;
     uint64_t ino;
     if (syscall_format(full, text, &length, &ino))
@@ -753,6 +780,8 @@ static int tracefs_stat(void *fs, KernelFsNode dir, const char *path, int nofoll
     char full[KERNEL_PATH_MAX], text[2048];
     int error = kernel_generated_path(dir, path, full, sizeof(full));
     if (error) return error;
+    int ring = trace_ring_file(full);
+    if (ring >= 0) return kernel_trace_stat(trace_instance(), ring, out);
     size_t length;
     uint64_t ino;
     if (syscall_format(full, text, &length, &ino))
@@ -760,6 +789,27 @@ static int tracefs_stat(void *fs, KernelFsNode dir, const char *path, int nofoll
     *out = (KernelStat){.ino = ino, .blksize = 4096, .mode = length ? 0100444u : 0040555u,
                         .nlink = length ? 1 : 2, .size = (int64_t)length};
     return 0;
+}
+
+// chmod and chown of the ring's files, which keep their mode and owner (core/fs/trace.h); the
+// generated ones keep none.
+static int tracefs_set(KernelFsNode dir, const char *path, uint32_t uid, uint32_t gid, uint32_t mode, int change_owner) {
+    char full[KERNEL_PATH_MAX];
+    int error = kernel_generated_path(dir, path, full, sizeof(full));
+    if (error) return error;
+    int ring = trace_ring_file(full);
+    return ring >= 0 ? kernel_trace_change(trace_instance(), ring, uid, gid, mode, change_owner) : -LINUX_EPERM;
+}
+
+static int tracefs_chmod(void *fs, KernelFsNode dir, const char *path, uint32_t mode, int nofollow) {
+    (void)fs; (void)nofollow;
+    return tracefs_set(dir, path, 0, 0, mode, 0);
+}
+
+static int tracefs_chown(void *fs, KernelFsNode dir, const char *path, uint32_t uid, uint32_t gid, uint32_t mode,
+                         int nofollow) {
+    (void)fs; (void)nofollow;
+    return tracefs_set(dir, path, uid, gid, mode, 1);
 }
 
 static int tracefs_statfs(void *fs, KernelFsNode dir, const char *path, KernelStatfs *out) {
@@ -796,9 +846,39 @@ static int tracefs_adopt(void *fs, struct Instance *instance, KernelObjectId id,
 const KernelFsOps kernel_tracefs_ops = {
     .owns = tracefs_owns, .adopt_description = tracefs_adopt,
     .open = tracefs_open, .stat = tracefs_stat, .statfs = tracefs_statfs,
+    .chmod = tracefs_chmod, .chown = tracefs_chown,
     .node_of = tracefs_node_of, .describe = kernel_generated_describe,
     .describe_file = tracefs_describe_file,
     .node_release = kernel_generated_node_release, .snapshot = tracefs_snapshot,
-    // Stateless: every file is made from the system call table as it is opened.
+    // Stateless: every file is made from the system call table as it is opened, but the ring's,
+    // which keep their state in the instance under its lock (core/fs/trace.h).
     .concurrent = 1,
+};
+
+// mount -t tracefs: the same files wherever it is mounted (Linux's tracefs has one instance); the
+// ring is the instance's (core/fs/trace.h).
+static int tracefs_mount(Instance *instance, GuestFdTable *files, const char *source, const char *data,
+                         KernelMountRecord *record) {
+    (void)files, (void)source, (void)data, (void)record;
+    return instance ? 0 : -LINUX_ENODEV;
+}
+
+static void tracefs_unmount(Instance *instance, const KernelMountRecord *record, int force) {
+    (void)instance, (void)record, (void)force;
+}
+
+static int tracefs_attach(Instance *instance, const KernelMountRecord *record, void **fs, const KernelFsOps **ops,
+                          KernelFsNode *root) {
+    (void)instance, (void)record;
+    *fs = NULL;
+    *ops = &kernel_tracefs_ops;
+    *root = (KernelFsNode){0};
+    return 0;
+}
+
+static void tracefs_detach(void *fs) { (void)fs; }
+
+const KernelFsType kernel_tracefs_type = {
+    .name = "tracefs", .nodev = 1, .mount = tracefs_mount, .unmount = tracefs_unmount, .attach = tracefs_attach,
+    .detach = tracefs_detach,
 };

@@ -37,6 +37,7 @@
 #include "core/net/unix.h"
 #include "core/net/uevent.h"
 #include "core/fs/kmsg.h"
+#include "core/fs/trace.h"
 #include "core/instance/object.h"
 #include "core/instance/image_table.h"
 #include "core/instance/process_table.h"
@@ -254,6 +255,7 @@ struct Instance {
     KernelUevents *uevents;
     KernelNetlinkShared *netlink; // its netlink sockets (core/net/uevent.h)
     KernelKmsg *kmsg;             // the kernel's log, /dev/kmsg's (core/fs/kmsg.h)
+    KernelTrace *trace;           // tracefs's ring buffer (core/fs/trace.h)
     // One operation on the instance's loopback network (core/net/loopback.h), which the
     // implementation applies to its table (kernel_loopback_apply) under its lock. NULL where the
     // instance has none: internet sockets are then the host's as they are, on its loopback.
@@ -470,6 +472,7 @@ typedef struct {
     KernelUevents uevents;
     KernelNetlinkShared netlink; // transient, as the uevents
     KernelKmsg kmsg;             // transient: the kernel's log (core/fs/kmsg.h)
+    KernelTrace trace;           // transient: tracefs's ring buffer (core/fs/trace.h)
     KernelPerfShared perf; // transient: a snapshot refuses while it holds an event
     KernelCodeShare code_share; // host state too: the engine's shared translations (core/instance/code_share.h)
     KernelSysvArea sysv;        // System V IPC (core/ipc/sysvipc.h)

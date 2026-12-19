@@ -286,6 +286,32 @@ libprocessgroup 的 `getCGroupSubsys` 从 `/proc/TID/cgroup` 找线程的 cpuset
 （路径总是从层级的根算起）、重命名、Android 内核自有的 schedtune 控制器（Linux 主线也没有，挂载 EINVAL）。
 层级 ID 是槽位，不是 Linux 按创建顺序分的 ID。挂着 cgroup 的实例不能快照。
 
+## tracefs：trace_marker
+
+Android 的 atrace（libcutils `trace-dev.cpp`）在每个进程里打开 `/sys/kernel/tracing/trace_marker`，不行再试
+`/sys/kernel/debug/tracing/trace_marker`；原来两个都没有，每个进程一条 "cutils-trace: Error opening trace
+file: No such file or directory (2)"。`atrace.rc` 还要 chmod 0222 这两个文件。
+
+现在 tracefs 有一个属于实例的跟踪环（`core/fs/trace.c`，`KernelTrace` 在实例共享内存里，64 KiB），
+`/sys/kernel/tracing` 和 `mount -t tracefs` 都是它（`core/fs/sysfs.c` 的 `kernel_tracefs_type`）：
+
+- `trace_marker`（0220）：一次 write 是一条 `tracing_mark_write` 记录，最多 4054 字节（Linux 默认 4 KiB 页的
+  一条），更长的只取前 4054 字节并返回这个数；末尾没有换行时补一个；长度 0 也记一条；读 EINVAL；
+  `tracing_on` 为 0 时 EBADF。环满时丢最老的。
+- `trace`（0640）：Linux `nop` 跟踪器的头（`entries-in-buffer/entries-written`、`#P:`）和每条
+  `<...>-TID [CPU] ..... 秒.微秒: tracing_mark_write: 文本`；以写方式带 `O_TRUNC` 打开清空环，write 返回长度。
+- `tracing_on`（0640）：读 `1\n` 或 `0\n`，写十进制数（非 0 即开），别的 EINVAL。
+- 这三个文件可以 chmod、chown（属于实例），statfs 的类型是 `TRACEFS_MAGIC`。
+
+没做：事件（`events/` 下只有原来系统调用的 format）、跟踪器（`current_tracer`、ftrace）、`trace_pipe`、
+`per_cpu/`、`options/`、`buffer_size_kb`、`trace_marker_raw`、`snapshot`、实例（`instances/`）；记录里的
+命令名总是 `<...>`，CPU 总是 0，标志列总是 `.....`。debugfs 没有：`/sys/kernel/debug/tracing` 仍不存在
+（Linux 在 debugfs 里自动挂 tracefs），atrace 找第一个路径即可。环在实例共享内存里，是 transient 的：快照不保存其中的记录（恢复后为空，`tracing_on` 回到 1）。
+
+检查在 `tests/android/tracefs.c`（L，`tracefs-host`、`shadow-android-tracefs`）：原生以 root 挂一个 tracefs
+（写进宿主机器自己的环，开头保存、结尾恢复 `tracing_on`），vmia 一遍带 `strict`，并且还写 `/sys/kernel/tracing`。
+原生通过；旧的 vmia "mount tracefs: No such device"；现在通过。
+
 ### memcg 的事件接口（lmkd）
 
 ReDroid 10 的 lmkd 在没有 PSI 时用 memcg v1 的事件接口监控内存压力：打开
