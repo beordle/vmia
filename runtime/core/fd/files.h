@@ -279,6 +279,9 @@ int kernel_files_install(GuestFdTable *table, KernelOpened *opened, uint64_t kfl
 // with the process's files as the child has them. Each open file description is told once,
 // however many descriptors refer to it; in the child, the descriptors of one that fails close.
 void kernel_files_after_fork(KernelFiles *files, int in_child);
+// The same in the parent of a fork by a thread with files of its own (`also`, as
+// kernel_files_fork_prepare_with's).
+void kernel_files_after_fork_with(KernelFiles *files, KernelFiles *also, int in_child);
 // A new process in the same worker retains the context with CLONE_FS. Otherwise
 // it gets private cwd, root, and umask, and reattaches runtime mounts as needed.
 int kernel_files_inherit(const KernelFiles *files, KernelFiles *child, GuestFdTable *table, int share);
@@ -289,6 +292,10 @@ void kernel_files_move(KernelFiles *to, KernelFiles *from, GuestFdTable *own_tab
 // each open file description once. With `undo`, after a fork that failed. 0, or the first
 // failure (-ENFILE: the instance's table of holders is full) with nothing left prepared.
 int kernel_files_fork_prepare(KernelFiles *files, int32_t child, int undo);
+// The same for a fork by a thread whose files are not its process's (`also`, kernel_task_files of
+// a thread made without CLONE_FILES or CLONE_FS): the child takes the thread's, and lets go of the
+// process's (kernel_task_files_become_process), so it holds each description of both until then.
+int kernel_files_fork_prepare_with(KernelFiles *files, KernelFiles *also, int32_t child, int undo);
 // Resolves `path` (a host string) relative to dirfd (KERNEL_AT_FDCWD or a descriptor), following
 // symbolic links before the last component, and in it as `flags` (KERNEL_PATH_*) say, across
 // mounts; more than KERNEL_LINKS_MAX links is ELOOP. The result names the last component, which
