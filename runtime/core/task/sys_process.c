@@ -834,3 +834,72 @@ void kernel_process_fork_release(KernelProcess *child, GuestFdTable *table, Kern
     kernel_signal_unshare_actions(child);
     kernel_signalfd_process_end(child); // no signalfd reads for it now
 }
+
+// ---- reboot(2) ----------------------------------------------------------------------------------
+
+enum {
+    REBOOT_MAGIC1 = 0xfee1dead,
+    REBOOT_MAGIC2 = 672274793,
+    REBOOT_MAGIC2A = 85072278,
+    REBOOT_MAGIC2B = 369367448,
+    REBOOT_MAGIC2C = 537993216,
+    REBOOT_RESTART = 0x01234567,
+    REBOOT_HALT = 0xcdef0123,
+    REBOOT_CAD_ON = 0x89abcdef,
+    REBOOT_CAD_OFF = 0,
+    REBOOT_POWER_OFF = 0x4321fedc,
+    REBOOT_RESTART2 = 0xa1b2c3d4,
+    REBOOT_SW_SUSPEND = 0xd000fce2,
+    REBOOT_KEXEC = 0x45584543,
+    REBOOT_SIGHUP = 1, // a restart: the namespace's init ends as by SIGHUP
+    REBOOT_SIGINT = 2, // a halt or a power off: as by SIGINT
+};
+
+int64_t kernel_reboot(KernelTask *task, const uint64_t args[4]) {
+    KernelProcess *process = task->process;
+    if (!kernel_cred_capable(kernel_task_cred(task), KERNEL_CAP_SYS_BOOT)) return -LINUX_EPERM;
+    uint32_t magic1 = (uint32_t)args[0], magic2 = (uint32_t)args[1], command = (uint32_t)args[2];
+    if (magic1 != REBOOT_MAGIC1 || (magic2 != REBOOT_MAGIC2 && magic2 != REBOOT_MAGIC2A &&
+                                    magic2 != REBOOT_MAGIC2B && magic2 != REBOOT_MAGIC2C))
+        return -LINUX_EINVAL;
+    KernelProcessTable *table = kernel_process_table(process);
+    int nested = table && kernel_ptable_pidns_id(table, process->pid);
+    int signal;
+    switch (command) {
+    case REBOOT_RESTART:
+    case REBOOT_RESTART2: signal = REBOOT_SIGHUP; break;
+    case REBOOT_HALT:
+    case REBOOT_POWER_OFF: signal = REBOOT_SIGINT; break;
+    // Ctrl-Alt-Del reaches no instance: the setting is taken, and does nothing.
+    case REBOOT_CAD_ON:
+    case REBOOT_CAD_OFF: return nested ? -LINUX_EINVAL : 0;
+    case REBOOT_SW_SUSPEND: return nested ? -LINUX_EINVAL : -LINUX_ENOSYS; // no hibernation
+    default: return -LINUX_EINVAL; // KEXEC too: no kernel image is ever loaded
+    }
+    if (!table) return -LINUX_ENOSYS; // a process alone has no namespace to end (refactor/43-android-devices.md)
+    Instance *instance = process->instance;
+    if (!nested) {
+        // The instance's own namespace: the machine, to the guest. Its log says why, as Linux's.
+        char reason[256] = "", line[300];
+        if (command == REBOOT_RESTART2) {
+            int error = guest_copy_string(process->memory, args[3], reason, sizeof(reason));
+            if (error && error != -LINUX_ENAMETOOLONG) return error;
+            reason[sizeof(reason) - 1] = 0;
+        }
+        int length = command == REBOOT_RESTART2
+                         ? snprintf(line, sizeof(line), "reboot: Restarting system with command '%s'", reason)
+                     : command == REBOOT_RESTART ? snprintf(line, sizeof(line), "reboot: Restarting system")
+                     : command == REBOOT_HALT    ? snprintf(line, sizeof(line), "reboot: System halted")
+                                                 : snprintf(line, sizeof(line), "reboot: Power down");
+        if (instance->kmsg) kernel_kmsg_append(instance, 0, 0, line, (size_t)length, 1); // KERN_EMERG
+    }
+    KernelSignalTarget init;
+    int error = kernel_ptable_reboot(table, process->pid, signal, &init);
+    if (error) return error;
+    // Its init goes, and with it the namespace (send_sig(SIGKILL, child_reaper, 1)); the caller
+    // goes too (do_exit(0)).
+    LinuxSignalfdSiginfo info = {.ssi_signo = 9, .ssi_code = (int32_t)LINUX_SI_KERNEL};
+    error = (int)kernel_process_queue_signal(table, task, &init, 0, &info);
+    if (error && error != -LINUX_ESRCH) return error;
+    return KERNEL_REBOOT_EXIT;
+}

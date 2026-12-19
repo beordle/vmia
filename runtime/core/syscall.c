@@ -808,6 +808,12 @@ static int64_t syslog_guest(KernelTask *task, const uint64_t args[6]) {
     return result;
 }
 
+static GuestSyscallResult reboot_guest(KernelTask *task, const uint64_t args[6]) {
+    int64_t result = kernel_reboot(task, args);
+    if (result == KERNEL_REBOOT_EXIT) return (GuestSyscallResult){.value = 0, .exited = GUEST_EXIT_THREAD};
+    return (GuestSyscallResult){.value = result};
+}
+
 static int64_t epoll_control(KernelTask *task,
                              const uint64_t args[6], size_t data_offset) {
     const GuestMemory *memory = task->process->memory;
@@ -1178,6 +1184,7 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task,
     case 111: return (GuestSyscallResult){.value = kernel_sys_timer_delete(task, args[0])};
     case 30: return (GuestSyscallResult){.value = ioprio_guest(task, 1, args)};
     case 116: return (GuestSyscallResult){.value = syslog_guest(task, args)};
+    case 142: return reboot_guest(task, args);
     case 31: return (GuestSyscallResult){.value = ioprio_guest(task, 0, args)};
     case 112: return (GuestSyscallResult){.value = kernel_clock_settime_guest(task, args)};
     case 113: return (GuestSyscallResult){.value = kernel_clock_call(task, KERNEL_CLOCK_GETTIME, args)};
@@ -1552,6 +1559,7 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task,
     case 247: return (GuestSyscallResult){.value = kernel_waitid(task, table_of(task), args)};
     case 227: return (GuestSyscallResult){.value = kernel_clock_settime_guest(task, args)};
     case 103: return (GuestSyscallResult){.value = syslog_guest(task, args)};
+    case 169: return reboot_guest(task, args);
     case 251: return (GuestSyscallResult){.value = ioprio_guest(task, 1, args)};
     case 252: return (GuestSyscallResult){.value = ioprio_guest(task, 0, args)};
     case 228: return (GuestSyscallResult){.value = kernel_clock_call(task, KERNEL_CLOCK_GETTIME, args)};

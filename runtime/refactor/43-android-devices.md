@@ -89,8 +89,7 @@ system_server。一路修的都是 Linux 人格本身，每项先有原生通过
 另一次手动运行时 `dumpsys activity processes` 有 34 个进程记录，`service list` 有 149 个服务，当前用户为 0。
 脚本要下载的镜像不在 CI 里，它和 `run_redroid_hv.sh` 一样手动运行。32 位 x86 的 zygote 与应用没有运行过。
 
-尚未做：`reboot(2)` 结束实例、libprocessgroup 杀进程组时的 cgroup `cgroup.procs`、
-`/dev/cpuset`、lmkd。macOS x86_64、Windows 和
+尚未做：libprocessgroup 杀进程组时的 cgroup `cgroup.procs`、`/dev/cpuset`、lmkd。macOS x86_64、Windows 和
 WebAssembly 上这些修复只编译过，未运行 ReDroid。
 
 ## I/O 优先级
@@ -104,6 +103,36 @@ Linux 的 `block/ioprio.c`，放在进程表里（`kernel_ptable_ioprio_get/set`
 EINVAL），改别人的线程要求它的实际 uid 等于调用者的实际或有效 uid，或有 `CAP_SYS_NICE`。I/O 本身不按它
 调度（宿主的 I/O 不分优先级），快照不保存它（nice 也不保存）。测试：`tests/android/ioprio.c`（L：原生一遍，
 vmia 下 root 和普通用户各一遍）。
+
+## reboot(2)
+
+Android 的 init 关机、重启用 `reboot(2)`（x86-64 169、AArch64 142，原来是 ENOSYS；`RESTART2` 带
+"bootloader"、"recovery" 之类的原因）。语义照 Linux 的 `sys_reboot` 与 `reboot_pid_ns`（`core/task/sys_process.c` 的
+`kernel_reboot`），实例自己的 PID 命名空间当作机器：
+
+- 先查 `CAP_SYS_BOOT`（EPERM），再查两个 magic（`0xfee1dead`，四个日期之一，否则 EINVAL）。
+- `RESTART`、`RESTART2`、`HALT`、`POWER_OFF` 结束调用者所在的 PID 命名空间：记下它的 init 将以哪个信号结束
+  （重启为 SIGHUP，停机与关机为 SIGINT；`KernelPidNamespace.reboot`，实例自己的命名空间在
+  `KernelPidTable.reboot`），以 SIGKILL 杀掉 init（不受 init 的信号保护，同 `send_sig(SIGKILL, child_reaper, 1)`），
+  调用的线程随即结束（`do_exit(0)`）。init 结束时，不管实际是被什么杀的，它的等待状态都是那个信号
+  （`end_process`，同 `zap_pid_ns_processes`），所以嵌套命名空间的父进程看到 init "被 SIGHUP/SIGINT 杀死"。
+- 实例自己的命名空间：pid 1 被杀即实例结束，和 `vmia stop` 走同一条路（broker 收到 pid 1 的结束，结束其余成员，
+  再以 pid 1 的状态结束自己）；`kernel_broker_gone` 把这个状态换成重启或关机的信号，所以 `vmia run` 关机时以
+  130（SIGINT）、重启时以 129（SIGHUP）返回，与 Docker 等容器对容器内 `reboot` 的报告一致。实例不会自己重新
+  启动：重启只是以 129 结束，由调用者决定是否再起。结束前在实例的内核日志里写一行 Linux 的
+  "reboot: Restarting system with command '…'" / "reboot: System halted" / "reboot: Power down"；`RESTART2` 的
+  原因字符串读不到时 EFAULT（读出 255 字节为止）。
+- `CAD_ON`、`CAD_OFF` 在实例的命名空间里返回 0（没有 Ctrl-Alt-Del 能到达实例，所以不起作用），嵌套命名空间里
+  EINVAL；`KEXEC`（从不加载内核镜像）和未知命令 EINVAL；`SW_SUSPEND` 在实例的命名空间里 ENOSYS（没有休眠），
+  嵌套命名空间里 EINVAL。
+- 没有进程表的实例（单个进程）没有命名空间可结束，返回 ENOSYS。
+
+实例结束时的状态替换只在 Linux 的 broker（`host/linux/broker.c`）接上了；Windows 的启动器和 macOS 的 supervisor
+不经 `kernel_broker_gone`，那里实例仍以 pid 1 被 SIGKILL 的状态（137）结束，只编译过。检查在
+`tests/android/reboot.c`（L）：原生和 vmia 下各在自己的 PID 命名空间（`clone(CLONE_NEWPID)`）里试错误、关机、
+停机、重启、`RESTART2`、非 init 进程的重启；参数 `instance-poweroff`、`instance-restart` 只在测试是 pid 1 时
+运行，结束整个实例，期望 130 和 129（只在 vmia 下跑）。`unshare(CLONE_NEWPID)` 在 vmia 里还不支持（只有 clone
+的），与 reboot 无关，未改。会话前面记下的"guest 递归 abort 时 worker 崩溃"这次没有复现，也没有调查。
 
 ## RTC 与系统时钟
 

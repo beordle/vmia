@@ -282,6 +282,7 @@ typedef struct {
     int32_t init; // canonical ID of the reaper, while alive
     uint16_t last;
     uint8_t depth, dead;
+    uint8_t reboot; // reboot(2) in it: the signal its init ends as (Linux's pid_namespace.reboot)
 } KernelPidNamespace;
 
 // The program a process runs, as other processes see it in /proc/PID (core/fs/procfs.c): what
@@ -449,6 +450,7 @@ typedef struct {
     KernelPidProgram programs[KERNEL_PID_SLOTS]; // of the process record in the same slot
     KernelUserNamespaces user_namespaces; // owned by records, with the same interprocess lock
     uint32_t last_pid_namespace;
+    uint32_t reboot; // reboot(2) in the instance's own namespace: the signal pid 1 ends as
     KernelPidNamespace pid_namespaces[KERNEL_PID_NAMESPACES];
     KernelChildSignal child_signals[KERNEL_PID_SLOTS]; // one pending standard SIGCHLD per recipient
     uint64_t darwin_boot_salt[2]; // generated on the first Mach-O exec in the instance
@@ -1107,6 +1109,12 @@ int kernel_ptable_darwin_sandbox_signal(KernelProcessTable *table, int32_t calle
 // `max`), or -ESRCH.
 int kernel_ptable_kill_targets(KernelProcessTable *table, int32_t caller, int32_t pid, KernelSignalTarget *out,
                                int max);
+// reboot(2) in the PID namespace of process `caller` (Linux's reboot_pid_ns; the instance's own
+// namespace is one too, whose init is pid 1): its init will end as killed by `signal`, whatever
+// kills it, and *init is that init, for the caller to kill. 0, or -LINUX_ESRCH when it has none.
+int kernel_ptable_reboot(KernelProcessTable *table, int32_t caller, int signal, KernelSignalTarget *init);
+// The signal a reboot of the instance's own namespace ends pid 1, and the instance, as; 0 for none.
+int kernel_ptable_rebooted(KernelProcessTable *table);
 int kernel_ptable_group_targets(KernelProcessTable *table, int32_t group, KernelSignalTarget *out, int max);
 // The thread tkill(tid) or tgkill(tgid, tid) reaches (`tgid` 0 for any). 0, or -ESRCH.
 int kernel_ptable_thread_target(KernelProcessTable *table, int32_t tgid, int32_t tid, KernelSignalTarget *out);

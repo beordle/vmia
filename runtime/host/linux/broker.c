@@ -2070,7 +2070,7 @@ static void reap_children(void) {
             kernel_ptable_stopped(table, kernel_ptable_pid_of_host(table, pid), WIFSTOPPED(status) ? WSTOPSIG(status) : 0);
             continue;
         }
-        if (kernel_broker_gone(&role, pid, status, time_ns(usage.ru_utime), time_ns(usage.ru_stime)))
+        if (kernel_broker_gone(&role, pid, &status, time_ns(usage.ru_utime), time_ns(usage.ru_stime)))
             end_instance(status);
     }
 }

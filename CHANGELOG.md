@@ -16,6 +16,9 @@ The first public development line. Everything below is new to users of this repo
 
 ### Added
 
+- `reboot(2)`: a power off or halt ends the instance as its init killed by SIGINT (`vmia run`
+  returns 130), a restart as by SIGHUP (129), as a container's runtime reports a reboot inside it;
+  in a PID namespace of the guest's own, only that namespace ends.
 - `syslog(2)` (`dmesg`) and `/proc/kmsg` (Android's logd) read the instance's kernel log as Linux's
   do: one reader whose reads take the records, `READ_ALL` and the clear, `kernel.dmesg_restrict`.
 - `ioprio_set` and `ioprio_get`: a thread's I/O priority as Linux keeps it (per thread, inherited

@@ -246,6 +246,7 @@
     BOTH(ioprio_set, 251, 30, NONE, 0)                                             \
     BOTH(ioprio_get, 252, 31, NONE, 0)                                             \
     BOTH(syslog, 103, 116, MMR, BLOCK)                                             \
+    BOTH(reboot, 169, 142, MMR, 0)                                                 \
     BOTH(msgget, 68, 186, MMR, 0)                                                  \
     BOTH(msgctl, 71, 187, MMR, 0)                                                  \
     BOTH(msgrcv, 70, 188, MMR, BLOCK)                                              \

@@ -2765,6 +2765,10 @@ static int32_t with_core_bit(const KernelPidRecord *process, int32_t status) {
 static void end_process(KernelProcessTable *table, KernelPidRecord *process, int32_t status, Notices *notices) {
     KernelPidTable *records = table->records;
     KernelPidNamespace *ns = pidns_find(records, process->pid_namespace);
+    // An init whose namespace was rebooted ends as the reboot says, whatever killed it (Linux's
+    // zap_pid_ns_processes sets its exit code so).
+    unsigned reboot = ns ? (ns->init == process->id ? ns->reboot : 0) : process->id == 1 ? records->reboot : 0;
+    if (reboot) status = (int32_t)reboot;
     if (ns && ns->init == process->id) {
         int was_dead = ns->dead;
         ns->init = 0;
@@ -4307,6 +4311,30 @@ int kernel_ptable_kill_targets(KernelProcessTable *table, int32_t caller_id, int
     }
     unlock(table);
     return count ? count : -LINUX_ESRCH;
+}
+
+int kernel_ptable_reboot(KernelProcessTable *table, int32_t caller, int signal, KernelSignalTarget *init) {
+    KernelPidTable *records = table->records;
+    lock(table);
+    const KernelPidRecord *self = find_process(records, caller);
+    KernelPidNamespace *ns = self ? pidns_find(records, self->pid_namespace) : NULL;
+    KernelPidRecord *record = find_process(records, ns ? ns->init : 1);
+    int error = -LINUX_ESRCH;
+    if (self && record && record->state != KERNEL_PID_ZOMBIE) {
+        if (ns) ns->reboot = (uint8_t)signal;
+        else records->reboot = (uint32_t)signal;
+        *init = target_of(records, record);
+        error = 0;
+    }
+    unlock(table);
+    return error;
+}
+
+int kernel_ptable_rebooted(KernelProcessTable *table) {
+    lock(table);
+    int signal = (int)table->records->reboot;
+    unlock(table);
+    return signal;
 }
 
 int kernel_ptable_thread_target(KernelProcessTable *table, int32_t tgid, int32_t tid, KernelSignalTarget *out) {
