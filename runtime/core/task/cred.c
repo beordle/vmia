@@ -2,11 +2,12 @@
 
 #include "core/task/cred.h"
 #include "core/linux_errno.h"
+#include "core/task/group_lists.h"
 
 #include <stdlib.h>
 #include <string.h>
 
-_Static_assert(sizeof(KernelCredentials) == 216, "the credentials are part of the process table's layout");
+_Static_assert(sizeof(KernelCredentials) == 224, "the credentials are part of the process table's layout");
 
 enum {
     MODE_TYPE = 0170000,
@@ -85,9 +86,31 @@ int kernel_cred_effective_cap(const KernelCredentials *cred, int capability) {
     return capability >= 0 && capability <= KERNEL_CAP_LAST && (cred->cap_effective & KERNEL_CAP_BIT(capability));
 }
 
+// ---- Supplementary groups ---------------------------------------------------------------------------
+
+static const KernelGroupLists *group_lists; // the instance's, for credentials of many groups
+
+void kernel_cred_group_lists_attach(const KernelGroupLists *lists) { group_lists = lists; }
+
+uint32_t kernel_cred_groups(const KernelCredentials *cred, const uint32_t **groups) {
+    if (!cred->group_list) {
+        *groups = cred->groups;
+        return cred->ngroups <= KERNEL_CRED_GROUPS_INLINE ? cred->ngroups : 0;
+    }
+    *groups = group_lists ? kernel_group_lists_get(group_lists, cred->group_list, cred->ngroups) : NULL;
+    return *groups ? cred->ngroups : 0;
+}
+
+// groups_search: the groups are sorted.
 static int in_groups(const KernelCredentials *cred, uint32_t gid) {
-    for (uint32_t index = 0; index < cred->ngroups && index < KERNEL_CRED_GROUPS; ++index)
-        if (cred->groups[index] == gid) return 1;
+    const uint32_t *groups;
+    uint32_t low = 0, high = kernel_cred_groups(cred, &groups);
+    while (low < high) {
+        uint32_t middle = low + (high - low) / 2;
+        if (groups[middle] == gid) return 1;
+        if (groups[middle] < gid) low = middle + 1;
+        else high = middle;
+    }
     return 0;
 }
 
@@ -234,14 +257,31 @@ static int by_id(const void *left, const void *right) {
     return (a > b) - (a < b);
 }
 
+void kernel_cred_sort_groups(uint32_t *groups, size_t count) {
+    if (count > 1) qsort(groups, count, sizeof(*groups), by_id);
+}
+
 int kernel_cred_setgroups(KernelCredentials *cred, const uint32_t *groups, size_t count) {
-    if (count > KERNEL_CRED_GROUPS) return -LINUX_EINVAL;
+    if (count > KERNEL_NGROUPS_MAX) return -LINUX_EINVAL;
     if (!kernel_cred_effective_cap(cred, KERNEL_CAP_SETGID)) return -LINUX_EPERM;
+    if (count > KERNEL_CRED_GROUPS_INLINE) return -LINUX_ENOMEM;
     KernelCredentials new = *cred;
     memset(new.groups, 0, sizeof(new.groups));
     if (count) memcpy(new.groups, groups, count * sizeof(*groups));
-    qsort(new.groups, count, sizeof(*new.groups), by_id);
+    kernel_cred_sort_groups(new.groups, count);
     new.ngroups = (uint32_t)count;
+    new.group_list = 0;
+    *cred = new;
+    return 0;
+}
+
+int kernel_cred_set_group_list(KernelCredentials *cred, uint32_t list, uint32_t count) {
+    if (count > KERNEL_NGROUPS_MAX || count <= KERNEL_CRED_GROUPS_INLINE || !list) return -LINUX_EINVAL;
+    if (!kernel_cred_effective_cap(cred, KERNEL_CAP_SETGID)) return -LINUX_EPERM;
+    KernelCredentials new = *cred;
+    memset(new.groups, 0, sizeof(new.groups));
+    new.ngroups = count;
+    new.group_list = list;
     *cred = new;
     return 0;
 }

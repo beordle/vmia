@@ -141,6 +141,10 @@ fi
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/exec_wait.c" -o "$out/exec_wait"
 # Credentials, ownership and permissions (runtime/refactor/15-credentials.md).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/cred.c" -o "$out/cred"
+# Supplementary groups up to NGROUPS_MAX (runtime/refactor/15-credentials.md, section 27).
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/groups.c" -o "$out/groups"
+# proc's mount options hidepid= and gid= (runtime/refactor/15-credentials.md, section 28).
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/procmount.c" -o "$out/procmount"
 # systemd's RestrictSUIDSGID=yes for a program, as the CI runner's service has it (restrict_suid.c).
 "${CC:-cc}" -O1 "$here/restrict_suid.c" -o "$out/restrict_suid" ||
     printf 'restrict_suid: not built (the checks that use it say they skipped)\n'
@@ -1694,6 +1698,43 @@ cred() { # [OPTION...] -- MODE ARGS...: the guest program, run with those option
     # shellcheck disable=SC2086 # options without spaces
     $run $options --root / "$out/cred" "$@"
 }
+# Supplementary groups up to Linux's NGROUPS_MAX, 65536 (refactor/15-credentials.md, section 27):
+# 1000 and 65536 groups read back by getgroups, /proc/self/status, a thread, a fork child and an
+# exec'd program, a file read by the last of them, EINVAL at 65537. As root, natively first.
+if selected shadow-cred-groups; then
+    dir=$cred_base/cred-groups
+    rm -rf "$dir"
+    mkdir -m 755 "$dir" "$dir/native" "$dir/shadow"
+    if [ "$(id -u)" = 0 ]; then
+        expect shadow-cred-groups-native 0 "$out/groups" run "$dir/native"
+        expect_line shadow-cred-groups-native stdout PASSED
+    else
+        printf 'shadow-cred-groups-native: skipped (needs root to set groups natively)\n'
+    fi
+    expect shadow-cred-groups 0 $run --root / "$out/groups" run "$dir/shadow"
+    expect_line shadow-cred-groups stdout PASSED
+    rm -rf "$dir"
+fi
+# proc's mount options (refactor/15-credentials.md, section 28): mount -t proc with hidepid= and gid=
+# in a mount namespace of the test's own, remounts, what a user sees of other processes, and the
+# options in /proc/self/mounts and mountinfo. As root, natively first; the remount of the /proc a
+# process starts with only under vmia (natively it would be the host's /proc).
+if selected shadow-cred-procmount; then
+    dir=$cred_base/cred-procmount
+    rm -rf "$dir"
+    mkdir -m 755 "$dir" "$dir/native" "$dir/shadow"
+    if [ "$(id -u)" = 0 ] && unshare -m true 2>/dev/null; then
+        expect shadow-cred-procmount-native 0 "$out/procmount" mount "$dir/native"
+        expect_line shadow-cred-procmount-native stdout PASSED
+    else
+        printf 'shadow-cred-procmount-native: skipped (needs root and a mount namespace natively)\n'
+    fi
+    expect shadow-cred-procmount 0 $run --root / "$out/procmount" mount "$dir/shadow"
+    expect_line shadow-cred-procmount stdout PASSED
+    expect shadow-cred-procmount-builtin 0 $run --root / "$out/procmount" builtin
+    expect_line shadow-cred-procmount-builtin stdout PASSED
+    rm -rf "$dir"
+fi
 if selected shadow-cred-root; then
     dir=$cred_base/cred-shadow
     rm -rf "$dir"

@@ -32,6 +32,7 @@ static const KernelFsType tmp_bind_type = {
     .root_reference = kernel_tmpfs_bind_reference,
 };
 static const KernelFsType *const types[] = {&kernel_fuse_fs_type, &kernel_binfmt_fs_type, &kernel_tmpfs_type,
+                                             &kernel_proc_fs_type,
                                              &kernel_debugfs_type, &kernel_cgroup_fs_type, &kernel_cgroup2_fs_type,
                                              &kernel_cpuset_fs_type,
                                              &kernel_tracefs_type, &bind_type, &tmp_bind_type, &kernel_fuse_bind_type};
@@ -321,6 +322,26 @@ int kernel_mount_space_remount_bind(Instance *instance, uint32_t id, unsigned fl
     return error;
 }
 
+int kernel_mount_space_remount(Instance *instance, uint32_t id, uint32_t type, unsigned flags, const void *options,
+                               size_t size) {
+    if (size > KERNEL_MOUNT_OPTIONS) return -LINUX_EINVAL;
+    int error = lock(instance);
+    if (error) return error;
+    KernelMountSpace *space = caller_space(instance);
+    error = -LINUX_EINVAL;
+    for (unsigned i = 0; i < KERNEL_RUNTIME_MOUNTS; ++i) {
+        KernelMountRecord *record = &space->records[i];
+        if (record->id != id || record->type != type) continue;
+        record->flags = flags;
+        memcpy(record->options, options, size);
+        atomic_fetch_add_explicit(&space->generation, 1, memory_order_release);
+        error = 0;
+        break;
+    }
+    unlock(instance);
+    return error;
+}
+
 int64_t kernel_mount_space_add(Instance *instance, const KernelMountRecord *record) {
     return kernel_mount_space_add_at(instance, record, NULL);
 }
@@ -564,8 +585,12 @@ void kernel_files_sync(KernelFiles *state, struct Instance *instance) {
         KernelMount *mount = &files->mounts[i];
         if (!mount->runtime_id || mount->detached) continue;
         const KernelMountRecord *record = seen(records, mount->runtime_id);
-        if (record) mount->flags = record->flags;
-        else mount->detached = 1;
+        if (record) {
+            mount->flags = record->flags;
+            if (mount->type && mount->type->reconfigure) mount->type->reconfigure(mount->fs, record);
+        } else {
+            mount->detached = 1;
+        }
     }
     purge_detached(state);
 

@@ -517,6 +517,66 @@ static void check_version_8(void) {
     free(records);
 }
 
+// Credentials of more groups than they keep name a list of the table's (core/task/group_lists.h):
+// records hold it, a fork and a thread inherit it, an exec by a thread moves it to the leader, and
+// a snapshot writes the groups themselves, which a restore makes into a list of its own table.
+static void check_group_lists(void) {
+    kernel_identity_configure(&(KernelIdentity){0});
+    KernelProcessTable table;
+    KernelPidTable *records = empty_table();
+    kernel_ptable_attach(&table, records, NULL, NULL);
+    CHECK_EQ(kernel_ptable_add_process(&table, 0, 0, SIGCHLD_, 500, 501, "init"), 1);
+    enum { COUNT = 1000 };
+    static uint32_t groups[COUNT], back[COUNT];
+    for (uint32_t i = 0; i < COUNT; ++i) groups[i] = 5000 + 3 * i;
+    uint32_t list = 0;
+    CHECK_EQ(kernel_ptable_group_list_add(&table, groups, COUNT, &list), 0);
+    KernelCredentials cred = *kernel_cred_initial();
+    CHECK_EQ(kernel_cred_set_group_list(&cred, list, COUNT), 0);
+    CHECK_EQ(kernel_ptable_set_cred(&table, 1, &cred), 0);
+    kernel_ptable_group_list_release(&table, list);
+    const KernelGroupList *held = &records->group_lists.lists[list - 1];
+    CHECK_EQ(held->references, 1);
+    CHECK_EQ(kernel_ptable_add_process(&table, 0, 1, SIGCHLD_, 600, 601, NULL), 2);
+    CHECK_EQ(kernel_ptable_add_thread(&table, 2, 2, 602), 3);
+    CHECK_EQ(held->references, 3);
+    CHECK_EQ(kernel_ptable_cred_groups(&table, 3, back, COUNT), COUNT);
+    CHECK(!memcmp(back, groups, sizeof(back)));
+    CHECK_EQ(kernel_ptable_exec(&table, 2, 3, "exec"), 2); // the thread's list moves to the leader
+    CHECK_EQ(held->references, 2);
+    CHECK_EQ(kernel_ptable_cred_groups(&table, 2, back, COUNT), COUNT);
+    // setgroups back to none: the record lets the list go.
+    KernelCredentials none = *kernel_cred_initial();
+    CHECK_EQ(kernel_ptable_set_cred(&table, 2, &none), 0);
+    CHECK_EQ(held->references, 1);
+
+    Stream stream = {0};
+    SnapshotWriter writer;
+    snapshot_writer_init(&writer, collect, &stream);
+    snapshot_begin(&writer, SECTION, 0);
+    kernel_snapshot_put_process_table(&writer, records);
+    snapshot_end(&writer);
+    CHECK_EQ(snapshot_writer_finish(&writer), 0);
+    snapshot_writer_release(&writer);
+    SnapshotReader reader, payload;
+    uint32_t type, flags;
+    CHECK_EQ(snapshot_reader_init(&reader, stream.data, stream.size), 0);
+    CHECK_EQ(snapshot_next(&reader, &type, &flags, &payload), 1);
+    int error;
+    KernelPidTable *restored_records = read_payload(payload.data, payload.size,
+                                                    kernel_snapshot_process_table_version(records), &error);
+    CHECK_EQ(error, 0);
+    KernelProcessTable restored;
+    kernel_ptable_attach(&restored, restored_records, NULL, NULL);
+    memset(back, 0, sizeof(back));
+    CHECK_EQ(kernel_ptable_cred_groups(&restored, 1, back, COUNT), COUNT);
+    CHECK(!memcmp(back, groups, sizeof(back)));
+    CHECK_EQ(kernel_ptable_cred_groups(&restored, 2, back, COUNT), 0);
+    free(restored_records);
+    free(stream.data);
+    free(records);
+}
+
 int main(void) {
     check_version_8();
     check_version_7();
@@ -524,6 +584,7 @@ int main(void) {
     check_darwin_process_state(1);
     check_oom_adjustment();
     check_version_1();
+    check_group_lists();
     check_version_0(2);
     check_version_0(3);
     return check_result();

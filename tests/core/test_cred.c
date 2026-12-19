@@ -4,6 +4,7 @@
 
 #include "check.h"
 #include "core/task/cred.h"
+#include "core/task/group_lists.h"
 #include "linux_errno.h"
 #include "core/fd/owner.h"
 
@@ -123,8 +124,9 @@ static void test_setgid_groups(void) {
     CHECK_EQ(cred.groups[2], 30);
     CHECK(kernel_cred_in_group(&cred, 20));
     CHECK(!kernel_cred_in_group(&cred, 40));
-    uint32_t many[KERNEL_CRED_GROUPS + 1] = {0};
-    CHECK_EQ(kernel_cred_setgroups(&cred, many, KERNEL_CRED_GROUPS + 1), -LINUX_EINVAL);
+    uint32_t many[KERNEL_CRED_GROUPS_INLINE + 1] = {0};
+    CHECK_EQ(kernel_cred_setgroups(&cred, many, KERNEL_CRED_GROUPS_INLINE + 1), -LINUX_ENOMEM); // a list's
+    CHECK_EQ(kernel_cred_setgroups(&cred, many, KERNEL_NGROUPS_MAX + 1), -LINUX_EINVAL);
     CHECK_EQ(kernel_cred_setgid(&cred, 100), 0);
     CHECK_EQ(cred.gid, 100);
     CHECK_EQ(cred.egid, 100);
@@ -136,6 +138,57 @@ static void test_setgid_groups(void) {
     CHECK_EQ(kernel_cred_setgid(&cred, 0), -LINUX_EPERM);
     CHECK_EQ(kernel_cred_setresgid(&cred, 1000, 1000, 1000), 0);
     CHECK_EQ(kernel_cred_setregid(&cred, KEEP, 5), -LINUX_EPERM);
+}
+
+// More groups than the credentials keep: a list of the instance's (core/task/group_lists.h).
+static void test_group_lists(void) {
+    static KernelGroupLists lists;
+    memset(&lists, 0, sizeof(lists));
+    kernel_cred_group_lists_attach(&lists);
+    enum { COUNT = 1000 };
+    static uint32_t groups[COUNT];
+    for (uint32_t i = 0; i < COUNT; ++i) groups[i] = 100000 + 7 * (COUNT - 1 - i);
+    kernel_cred_sort_groups(groups, COUNT);
+    CHECK_EQ(groups[0], 100000);
+    uint32_t handle = 0, again = 0, other = 0;
+    CHECK_EQ(kernel_group_lists_add(&lists, groups, COUNT, &handle), 0);
+    CHECK_EQ(kernel_group_lists_add(&lists, groups, COUNT, &again), 0); // the same list, shared
+    CHECK_EQ(again, handle);
+    CHECK_EQ(lists.lists[handle - 1].references, 2);
+    KernelCredentials cred = root();
+    CHECK_EQ(kernel_cred_set_group_list(&cred, handle, COUNT), 0);
+    CHECK_EQ(cred.ngroups, COUNT);
+    const uint32_t *seen;
+    CHECK_EQ(kernel_cred_groups(&cred, &seen), COUNT);
+    CHECK_EQ(seen[COUNT - 1], 100000 + 7 * (COUNT - 1));
+    CHECK(kernel_cred_in_group(&cred, 100000 + 7 * 500));
+    CHECK(!kernel_cred_in_group(&cred, 100000 + 7 * 500 + 1));
+    KernelCredentials plain = cred; // a user's, reading by the group
+    plain.uid = plain.euid = plain.suid = plain.fsuid = 1000;
+    plain.cap_effective = plain.cap_permitted = 0;
+    CHECK_EQ(kernel_cred_permission(&plain, 0040, 5, 100000 + 7 * 999, KERNEL_MAY_READ), 0);
+    CHECK_EQ(kernel_cred_permission(&plain, 0040, 5, 100001, KERNEL_MAY_READ), -LINUX_EACCES);
+    // A second list goes after the first; freeing the first leaves a gap the next fills.
+    groups[0] = 1;
+    CHECK_EQ(kernel_group_lists_add(&lists, groups, COUNT, &other), 0);
+    CHECK(other != handle);
+    CHECK_EQ(lists.lists[other - 1].offset, COUNT);
+    kernel_group_lists_release(&lists, handle);
+    kernel_group_lists_release(&lists, handle);
+    CHECK_EQ(lists.lists[handle - 1].count, 0);
+    CHECK_EQ(kernel_cred_groups(&cred, &seen), 0); // a list that is gone reads as none
+    groups[0] = 2;
+    CHECK_EQ(kernel_group_lists_add(&lists, groups, COUNT, &again), 0);
+    CHECK_EQ(lists.lists[again - 1].offset, 0);
+    kernel_group_lists_release(&lists, again);
+    kernel_group_lists_release(&lists, other);
+    CHECK_EQ(lists.first, 0);
+    // Too long for the words left: ENOMEM, as Linux's groups_alloc.
+    CHECK_EQ(kernel_group_lists_add(&lists, groups, KERNEL_GROUP_WORDS + 1, &again), -LINUX_ENOMEM);
+    CHECK_EQ(kernel_cred_set_group_list(&cred, 1, KERNEL_CRED_GROUPS_INLINE), -LINUX_EINVAL);
+    cred = user(1000);
+    CHECK_EQ(kernel_cred_set_group_list(&cred, 1, COUNT), -LINUX_EPERM);
+    kernel_cred_group_lists_attach(NULL);
 }
 
 static void test_fsuid(void) {
@@ -532,6 +585,7 @@ int main(void) {
     test_identity();
     test_setuid();
     test_setgid_groups();
+    test_group_lists();
     test_fsuid();
     test_capabilities();
     test_exec();

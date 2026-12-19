@@ -139,7 +139,7 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
                      .snapshot_coord = &shared->snapshot_coord, .fifo_inodes = &kernel_tmpfs_fifo_inodes,
                      .pipe_payloads = &shared->pipe_payloads, .inet_sockets = &shared->inet_sockets,
                      .camera = &shared->camera, .binder = &shared->binder, .power = &shared->power,
-                     .pressure_attr = &shared->pressure_attr, .mmap_rnd_bits = &shared->mmap_rnd_bits,
+                     .pressure_attr = &shared->pressure_attr, .proc_options = &shared->proc_options, .mmap_rnd_bits = &shared->mmap_rnd_bits,
                      .mmap_rnd_compat_bits = &shared->mmap_rnd_compat_bits,
                      .clock = &shared->clock,
                      .uevents = &shared->uevents,
@@ -158,6 +158,7 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
         .dns_map = {.apply = local_dns_map},
         .dns_cache = {.apply = local_dns_cache}};
     kernel_ptable_attach(&local->processes, &shared->processes, host, context);
+    kernel_cred_group_lists_attach(&shared->processes.group_lists);
     kernel_channels_attach(&local->channels, &shared->channels, &shared->payloads, &local->processes);
     kernel_mutex_init(&local->fuse_devices.lock);
     kernel_wake_init(&local->wake, &shared->wake, &local->processes, wake, context);

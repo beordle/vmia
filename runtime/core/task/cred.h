@@ -15,7 +15,8 @@
 #include <stdint.h>
 
 enum {
-    KERNEL_CRED_GROUPS = 32, // the most supplementary groups a thread has (this kernel's NGROUPS_MAX)
+    KERNEL_NGROUPS_MAX = 65536,     // the most supplementary groups a thread has (Linux's NGROUPS_MAX)
+    KERNEL_CRED_GROUPS_INLINE = 32, // the most kept in the credentials themselves; more are a list
     KERNEL_CAP_LAST = 40,    // CAP_CHECKPOINT_RESTORE
 };
 
@@ -82,9 +83,14 @@ typedef struct KernelCredentials {
     uint32_t securebits;
     uint8_t no_new_privs;
     uint8_t reserved[3];
-    uint32_t ngroups;
+    uint32_t ngroups; // supplementary groups, at most KERNEL_NGROUPS_MAX
     KernelUserNamespaceId user_namespace;
-    uint32_t groups[KERNEL_CRED_GROUPS]; // sorted, the first ngroups
+    // Where the groups are: up to KERNEL_CRED_GROUPS_INLINE, the first ngroups of `groups` (and
+    // group_list 0); more, the instance's list `group_list` (core/task/group_lists.h), which the
+    // process table's record holding these credentials retains (and `groups` all 0). Sorted either way.
+    uint32_t group_list;
+    uint32_t reserved2;
+    uint32_t groups[KERNEL_CRED_GROUPS_INLINE];
 } KernelCredentials;
 
 enum { KERNEL_ID_KEEP = -1 }; // an id argument that leaves the id as it is ((uid_t)-1)
@@ -118,6 +124,14 @@ KernelCredentials kernel_cred_make(uint32_t uid, uint32_t gid);
 // Existing resource checks target the initial user namespace, as Linux's capable() does.
 int kernel_cred_capable(const KernelCredentials *cred, int capability);
 int kernel_cred_effective_cap(const KernelCredentials *cred, int capability);
+// The instance's group lists, which credentials of more than KERNEL_CRED_GROUPS_INLINE groups name:
+// set by each host process as it attaches to the instance's memory (NULL: none, as without a table).
+struct KernelGroupLists;
+void kernel_cred_group_lists_attach(const struct KernelGroupLists *lists);
+// The supplementary groups, sorted: their count, and *groups. The groups of a thread's own
+// credentials, or of a copy taken under the process table's lock while that lock is held
+// (another thread's: kernel_ptable_cred_groups). 0 for a list that is not there.
+uint32_t kernel_cred_groups(const KernelCredentials *cred, const uint32_t **groups);
 // Whether `gid` is the file-system gid or a supplementary group (in_group_p).
 int kernel_cred_in_group(const KernelCredentials *cred, uint32_t gid);
 // The same for the effective gid (in_egroup_p).
@@ -135,8 +149,14 @@ int kernel_cred_setresgid(KernelCredentials *cred, uint32_t rgid, uint32_t egid,
 // setfsuid and setfsgid: return the old id, whatever happens (as Linux).
 uint32_t kernel_cred_setfsuid(KernelCredentials *cred, uint32_t fsuid, uint32_t root);
 uint32_t kernel_cred_setfsgid(KernelCredentials *cred, uint32_t fsgid);
-// setgroups: `count` groups, any order. -EPERM without CAP_SETGID, -EINVAL for too many.
+// setgroups: `count` groups, any order, kept in the credentials themselves. -EPERM without
+// CAP_SETGID, -EINVAL beyond NGROUPS_MAX, -ENOMEM beyond KERNEL_CRED_GROUPS_INLINE: those are made
+// a list of the instance first (kernel_ptable_group_list_add), which kernel_cred_set_group_list takes.
 int kernel_cred_setgroups(KernelCredentials *cred, const uint32_t *groups, size_t count);
+// setgroups of the instance's list `list` of `count` groups, more than KERNEL_CRED_GROUPS_INLINE.
+int kernel_cred_set_group_list(KernelCredentials *cred, uint32_t list, uint32_t count);
+// Sorts groups as the credentials keep them (Linux's groups_sort).
+void kernel_cred_sort_groups(uint32_t *groups, size_t count);
 // capset of the caller's own sets.
 int kernel_cred_capset(KernelCredentials *cred, uint64_t effective, uint64_t permitted, uint64_t inheritable);
 // The credential parts of prctl: PR_GET_KEEPCAPS, PR_SET_KEEPCAPS, PR_CAPBSET_READ,

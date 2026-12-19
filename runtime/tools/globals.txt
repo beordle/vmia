@@ -45,6 +45,7 @@ core/task/clock.c prior_suspend instance  host sleep before the instance's monot
 core/task/clock.c offset instance  the guest clock's offset from the host's, as a snapshot restores it
 core/task/cred.c identity instance  the instance's identity
 core/task/cred.c initial instance  the credentials of the instance's identity
+core/task/cred.c group_lists instance  the instance's group lists, which credentials of more than 32 groups name (in its shared memory)
 core/task/signalfd.c watches_lock host  the lock of the lists that tie the signalfds of this host process to the processes they read for
 core/task/vdso.c keeper host  the vDSO clock page's refresh: one guest process's page (refactor/22-single-process.md, 15.6)
 core/trace.c trace_active_mask host  tracing settings, from the run (vmia run --trace)

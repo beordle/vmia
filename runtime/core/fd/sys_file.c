@@ -1239,7 +1239,7 @@ static const char *sandbox_exec_subject(const KernelFiles *files, char path[KERN
     for (unsigned i = 0; i < files->fs->mount_count; ++i) {
         const KernelMount *mount = &files->fs->mounts[i];
         if (mount->ops != &kernel_procfs_ops) continue;
-        const KernelProcFs *proc = mount->fs;
+        const KernelProcFs *proc = kernel_procfs_process(mount->fs);
         if (!proc->exe_file) break;
         const GuestFdResource *file = guest_file_resource(proc->exe_file);
         KernelStat status;

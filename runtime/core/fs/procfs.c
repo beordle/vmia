@@ -660,7 +660,7 @@ static void pressure_close(void *object) {
 static int pressure_chown(void *context, KernelFsNode dir, const char *path, uint32_t uid,
                           uint32_t gid, uint32_t mode, int nofollow) {
     (void)nofollow;
-    KernelProcFs *fs = context;
+    KernelProcFs *fs = kernel_procfs_process(context);
     char full[KERNEL_PATH_MAX];
     int error = kernel_generated_path(dir, path, full, sizeof(full));
     if (error) return error;
@@ -1115,9 +1115,39 @@ static int process_info_access(const KernelProcFs *fs, int32_t target) {
                                            DARWIN_SANDBOX_PROCESS_PIDINFO);
 }
 
+// hidepid= and gid= (refactor/15-credentials.md, section 28): what the caller may do with process
+// or thread `view` in a procfs of `options`, as Linux's has_pid_permissions decides it for
+// proc_pid_lookup, pid_getattr and proc_pid_permission. `inside`: a path in its directory, or the
+// directory opened, where `inside` 0 is a stat of the directory. 0; -ENOENT where the process is not
+// there for the caller (hidepid=invisible and ptraceable); -EPERM where it is, but not what is in it
+// (noaccess). The caller's own process is always its own; members of the gid= group (root's group
+// when none is given) see every process but under ptraceable; ptrace's read check passes the rest.
+static int hidepid_check(const KernelProcFs *fs, uint64_t options, const KernelPidView *view, int thread_dir,
+                         int inside) {
+    unsigned hide = (unsigned)(options & KERNEL_PROC_HIDEPID_MASK);
+    if (!hide || view->process.id == (int32_t)pid_of(fs)) return 0;
+    if (hide == KERNEL_PROC_HIDEPID_NO_ACCESS && !inside) return 0; // pid_getattr's HIDEPID_INVISIBLE minimum
+    const KernelCredentials *cred = kernel_current ? kernel_task_cred(kernel_current) : kernel_cred_current();
+    uint32_t gid = options & KERNEL_PROC_GID ? (uint32_t)(options >> 32) : 0;
+    if (hide != KERNEL_PROC_HIDEPID_NOT_PTRACEABLE && kernel_cred_in_group(cred, gid)) return 0;
+    // The directory /proc/PID is the process's (its leader's); /proc/TID, the thread's.
+    const KernelPidRecord *task = thread_dir ? &view->process : &view->task;
+    KernelPtraceCredentials target = kernel_ptrace_credentials(&task->cred);
+    if (!kernel_ptrace_may_attach(cred, &target, (int)view->process.dumpable, KERNEL_PTRACE_FSCREDS)) return 0;
+    return hide == KERNEL_PROC_HIDEPID_NO_ACCESS ? -LINUX_EPERM : -LINUX_ENOENT;
+}
+
+// hidepid_check of process `pid` for a path in its directory reached through an open descriptor.
+static int hidepid_of(const KernelProcFs *fs, uint64_t options, int32_t pid) {
+    KernelPidView view;
+    if (!(options & KERNEL_PROC_HIDEPID_MASK) || view_of(fs, pid, &view)) return 0;
+    return hidepid_check(fs, options, &view, 1, 1);
+}
+
 // Whether `path` is in a process's directory: 1 with `target` filled, 0 when it is not, or
-// a negative errno when the named process or thread is unavailable to the caller.
-static int process_target(const KernelProcFs *fs, const char *path, Target *target) {
+// a negative errno when the named process or thread is unavailable to the caller (`getattr`: a
+// stat of the path, which hidepid=noaccess allows of the directory itself).
+static int process_target(const KernelProcFs *fs, uint64_t options, const char *path, int getattr, Target *target) {
     int32_t own = (int32_t)pid_of(fs), id = 0;
     const char *rest = NULL;
     static const char *const links[] = {"self", "thread-self"};
@@ -1140,7 +1170,8 @@ static int process_target(const KernelProcFs *fs, const char *path, Target *targ
             target->sub = *rest ? rest + 1 : "";
         }
     }
-    int error = process_info_access(fs, pid);
+    int error = hidepid_check(fs, options, &target->view, target->thread_dir, *target->sub || !getattr);
+    if (!error) error = process_info_access(fs, pid);
     if (error) return error;
     if (!strncmp(target->sub, "fd/", 3) || !strncmp(target->sub, "fdinfo/", 7)) {
         error = kernel_ptable_darwin_proc_access(process_table(fs), own, pid, DARWIN_SANDBOX_PROCESS_PIDFDINFO);
@@ -1267,10 +1298,22 @@ static char *process_status(const KernelProcFs *fs, const Target *target, size_t
                              kernel_cred_guest_id(kernel_current, KERNEL_GID_MAP, cred->egid),
                              kernel_cred_guest_id(kernel_current, KERNEL_GID_MAP, cred->sgid),
                              kernel_cred_guest_id(kernel_current, KERNEL_GID_MAP, cred->fsgid), GUEST_FD_LIMIT);
-    for (uint32_t index = 0; !failed && index < cred->ngroups && index < KERNEL_CRED_GROUPS; ++index)
-        failed = text_append(&text, "%u ", kernel_cred_guest_id(kernel_current, KERNEL_GID_MAP,
-                                                                cred->groups[index]));
-    if (!failed) failed = text_append(&text, "\n");
+    // The groups as the record has them now: a list of the instance's is read under the table's lock.
+    const uint32_t *groups = NULL;
+    uint32_t *copy = NULL;
+    int64_t count = kernel_cred_groups(cred, &groups);
+    if (table && cred->group_list) {
+        copy = malloc((size_t)cred->ngroups * sizeof(*copy));
+        count = copy ? kernel_ptable_cred_groups(table, task->id, copy, cred->ngroups) : 0;
+        if (count < 0) count = 0;
+        if (count > (int64_t)cred->ngroups) count = cred->ngroups; // grown since: what fit
+        groups = copy;
+    }
+    for (int64_t index = 0; !failed && index < count; ++index)
+        failed = text_append(&text, "%u ", kernel_cred_guest_id(kernel_current, KERNEL_GID_MAP, groups[index]));
+    free(copy);
+    // Each group is followed by a space, and Linux puts one there when there are none too.
+    if (!failed) failed = text_append(&text, count ? "\n" : " \n");
     const char *labels[] = {"NStgid", "NSpid", "NSpgid", "NSsid"};
     const uint16_t *ids[] = {process->ns_pid, task->ns_pid, process->ns_pgid, process->ns_sid};
     const int32_t root[] = {process->id, task->id, process->pgid, process->sid};
@@ -1366,6 +1409,9 @@ static char *mounts_text(const KernelProcFs *fs, int info, size_t *length) {
         KernelFsSnapshot snapshot = {0};
         const char *type = mountinfo_type(mount, &snapshot);
         const char *rw = mount->flags & KERNEL_MOUNT_READ_ONLY ? "ro" : "rw";
+        // The file system's own options (show_options): procfs's hidepid= and gid=.
+        char super[64] = "";
+        if (mount->ops == &kernel_procfs_ops) kernel_proc_options_text(kernel_procfs_options(mount->fs), super, sizeof(super));
         if (info) {
             uint64_t dev = __atomic_load_n(&mount->has_root_id, __ATOMIC_ACQUIRE) == 1 ? mount->root_id.dev : 0;
             failed = text_append(&text, "%u %u %llu:%llu ", mount->mountinfo_id, parent->mountinfo_id,
@@ -1378,15 +1424,15 @@ static char *mounts_text(const KernelProcFs *fs, int info, size_t *length) {
         }
         if (!failed) failed = mountinfo_path(&text, mount->prefix);
         if (!failed && !info) failed = text_append(&text, " %s", type);
-        if (!failed) failed = text_append(&text, " %s%s%s%s", rw,
+        if (!failed) failed = text_append(&text, " %s%s%s%s%s", rw,
                     mount->flags & KERNEL_MOUNT_NOSUID ? ",nosuid" : "",
                     mount->flags & KERNEL_MOUNT_NODEV ? ",nodev" : "",
-                    mount->flags & KERNEL_MOUNT_NOEXEC ? ",noexec" : "");
+                    mount->flags & KERNEL_MOUNT_NOEXEC ? ",noexec" : "", info ? "" : super);
         if (!failed && info) {
             if (peers[i].group == UINT32_MAX) failed = text_append(&text, " unbindable");
             else if (peers[i].group) failed = text_append(&text, " shared:%u", peers[i].group);
             if (!failed && peers[i].master) failed = text_append(&text, " master:%u", peers[i].master);
-            if (!failed) failed = text_append(&text, " - %s %s %s\n", type, type, rw);
+            if (!failed) failed = text_append(&text, " - %s %s %s%s\n", type, type, rw, super);
         } else if (!failed) {
             failed = text_append(&text, " 0 0\n");
         }
@@ -1700,7 +1746,7 @@ static int list_numbers(KernelDirEntry **entries, size_t *count, const int32_t *
 }
 
 // /proc itself: its files, and a directory for each process.
-static int root_entries(const KernelProcFs *fs, KernelDirEntry **entries, size_t *count) {
+static int root_entries(const KernelProcFs *fs, uint64_t options, KernelDirEntry **entries, size_t *count) {
     static const KernelDirEntry root[] = {
         {".", 1000, KERNEL_DT_DIR}, {"..", 1, KERNEL_DT_DIR}, {"self", 1100, KERNEL_DT_LNK},
         {"thread-self", 1101, KERNEL_DT_LNK}, {"mounts", 1102, KERNEL_DT_LNK},
@@ -1724,7 +1770,18 @@ static int root_entries(const KernelProcFs *fs, KernelDirEntry **entries, size_t
     if (kernel_ptable_darwin_proc_access(table, own, 0, DARWIN_SANDBOX_PROCESS_LISTPIDS)) return 0;
     int32_t *ids = malloc(KERNEL_PID_SLOTS * sizeof(*ids));
     if (!ids) return -LINUX_ENOMEM;
-    int error = list_numbers(entries, count, ids, kernel_ptable_list(table, 0, 0, ids, KERNEL_PID_SLOTS));
+    int found = kernel_ptable_list(table, 0, 0, ids, KERNEL_PID_SLOTS);
+    // hidepid=invisible and ptraceable: what the caller may not stat is not listed (proc_pid_readdir).
+    unsigned hide = (unsigned)(options & KERNEL_PROC_HIDEPID_MASK);
+    if (hide == KERNEL_PROC_HIDEPID_INVISIBLE || hide == KERNEL_PROC_HIDEPID_NOT_PTRACEABLE) {
+        int kept = 0;
+        for (int i = 0; i < found; ++i) {
+            KernelPidView view;
+            if (!view_of(fs, ids[i], &view) && !hidepid_check(fs, options, &view, 0, 0)) ids[kept++] = ids[i];
+        }
+        found = kept;
+    }
+    int error = list_numbers(entries, count, ids, found);
     free(ids);
     return error;
 }
@@ -2407,11 +2464,13 @@ static int procfs_open(void *instance, KernelFsNode dir, const char *relative, u
                        const KernelNewOwner *owner, KernelOpened *out) {
     (void)owner; // a file system that keeps no owners of its own
     (void)mode;
-    KernelProcFs *fs = instance;
+    KernelProcFs *fs = kernel_procfs_process(instance);
+    uint64_t options = kernel_procfs_options(instance);
     if (dir.aux) {
         int32_t pid;
         int live = fdinfo_live(fs, dir, &pid);
-        int error = process_info_access(fs, pid);
+        int error = hidepid_of(fs, options, pid);
+        if (!error) error = process_info_access(fs, pid);
         if (error) return error;
         if (*relative) {
             error = kernel_ptable_darwin_proc_access(process_table(fs), (int32_t)pid_of(fs), pid,
@@ -2430,7 +2489,7 @@ static int procfs_open(void *instance, KernelFsNode dir, const char *relative, u
     size_t count = 0;
     uint64_t ino = 1000;
     Target target;
-    int in_process = process_target(fs, path, &target);
+    int in_process = process_target(fs, options, path, (kflags & KOPEN_PATH) != 0, &target);
     if (in_process < 0) return in_process;
     if (!in_process) {
         int setting = proc_sysctl_find(fs, path);
@@ -2461,7 +2520,7 @@ static int procfs_open(void *instance, KernelFsNode dir, const char *relative, u
             {"trace", 1501, KERNEL_DT_REG}, {"stats", 1502, KERNEL_DT_REG},
         };
         if (!*path) {
-            error = root_entries(fs, &entries, &count);
+            error = root_entries(fs, options, &entries, &count);
         } else if (!strcmp(path, "sysvipc")) {
             ino = 1400;
             count = sizeof(sysvipc) / sizeof(sysvipc[0]);
@@ -2594,11 +2653,13 @@ static void directory_stat(KernelStat *out, uint64_t ino, uint32_t mode, uint32_
 }
 
 static int procfs_stat(void *instance, KernelFsNode dir, const char *relative, int nofollow, KernelStat *out) {
-    KernelProcFs *fs = instance;
+    KernelProcFs *fs = kernel_procfs_process(instance);
+    uint64_t options = kernel_procfs_options(instance);
     if (dir.aux) {
         int32_t pid;
         int live = fdinfo_live(fs, dir, &pid);
-        int error = process_info_access(fs, pid);
+        int error = hidepid_of(fs, options, pid);
+        if (!error) error = process_info_access(fs, pid);
         if (error) return error;
         if (*relative) {
             error = kernel_ptable_darwin_proc_access(process_table(fs), (int32_t)pid_of(fs), pid,
@@ -2642,7 +2703,7 @@ static int procfs_stat(void *instance, KernelFsNode dir, const char *relative, i
     int setting = proc_sysctl_find(fs, path);
     if (setting >= 0) return proc_sysctl_status((unsigned)setting, out), 0;
     Target target;
-    int in_process = process_target(fs, path, &target);
+    int in_process = process_target(fs, options, path, 1, &target);
     if (in_process < 0) return in_process;
     if (!in_process) {
         size_t length = 0;
@@ -2761,7 +2822,8 @@ static int64_t copy_link(const char *target, char *out, size_t cap) {
 }
 
 static int64_t procfs_readlink(void *instance, KernelFsNode dir, const char *relative, char *out, size_t cap) {
-    KernelProcFs *fs = instance;
+    KernelProcFs *fs = kernel_procfs_process(instance);
+    uint64_t options = kernel_procfs_options(instance);
     char path[KERNEL_PATH_MAX];
     int error = kernel_generated_path(dir, relative, path, sizeof(path));
     if (error) return error;
@@ -2776,7 +2838,7 @@ static int64_t procfs_readlink(void *instance, KernelFsNode dir, const char *rel
         return copy_link(link, out, cap);
     }
     Target target;
-    int in_process = process_target(fs, path, &target);
+    int in_process = process_target(fs, options, path, 1, &target);
     if (in_process < 0) return in_process;
     if (!in_process) {
         KernelStat status;
@@ -2877,14 +2939,21 @@ static int procfs_snapshot(void *instance, KernelFsSnapshot *out) {
 }
 
 // Its files in another process (core/fs/kernfs.c, "Generated files").
-static int procfs_owns(void *fs, const GuestFdResource *file) {
+// A proc mount(2) made opens its files as the process's own procfs: they are that one's.
+static int procfs_owns(void *view, const GuestFdResource *file) {
+    KernelProcFs *fs = kernel_procfs_process(view);
     return kernel_generated_owns(&kernel_procfs_ops, fs, file) ||
            (file->ops == &fdinfo_ops && ((const ProcFdInfo *)file->metadata)->fs == fs) ||
            kernel_proc_mem_of(file, fs);
 }
 // A generated file's description says its inode; /proc/PID/mem's has none of its own (its
 // description says which process: core/fs/proc_mem.h).
-static int procfs_adopt(void *fs, struct Instance *instance, KernelObjectId id, uint64_t ino, GuestFdResource *out) {
+static int procfs_node_of(void *view, const GuestFdResource *file, KernelFsNode *out) {
+    return kernel_generated_node_of(kernel_procfs_process(view), file, out);
+}
+
+static int procfs_adopt(void *mount_fs, struct Instance *instance, KernelObjectId id, uint64_t ino, GuestFdResource *out) {
+    KernelProcFs *fs = kernel_procfs_process(mount_fs);
     if (ino) return kernel_generated_adopt(&kernel_procfs_ops, fs, instance, id, ino, LINUX_PROC_SUPER_MAGIC, out);
     int32_t pid = kernel_proc_mem_adopt(fs, instance, id, out);
     if (pid < 0) return pid;
@@ -2904,7 +2973,7 @@ const KernelFsOps kernel_procfs_ops = {
     .statfs = procfs_statfs,
     .readlink = procfs_readlink,
     .describe = kernel_generated_describe,
-    .node_of = kernel_generated_node_of,
+    .node_of = procfs_node_of,
     .node_release = kernel_generated_node_release,
     .snapshot = procfs_snapshot,
 };

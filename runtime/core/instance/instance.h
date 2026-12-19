@@ -232,6 +232,9 @@ struct Instance {
     KernelBinder *binder;
     KernelPower *power;
     KernelAttribute *pressure_attr;
+    // The options of the /proc every process starts with (core/fs/kernfs.h, KERNEL_PROC_*): what
+    // mount -o remount of it sets, for every process of the instance.
+    _Atomic uint64_t *proc_options;
     int psi_legacy; // pre-5.16 Linux PSI trigger windows
     _Atomic uint32_t *mmap_rnd_bits; // system-wide ASLR policy, or the default when zero
     _Atomic uint32_t *mmap_rnd_compat_bits; // the same for 32-bit programs
@@ -458,6 +461,7 @@ typedef struct {
     KernelClockShare clock; // host state too: the offset a restore set (core/task/clock.h)
     KernelPower power;
     KernelAttribute pressure_attr;
+    _Atomic uint64_t proc_options; // transient: a snapshot does not keep a remount of /proc
     _Atomic uint32_t mmap_rnd_bits;
     _Atomic uint32_t mmap_rnd_compat_bits;
     KernelDarwinScanout darwin_scanout; // transient display contents

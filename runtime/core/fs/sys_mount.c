@@ -201,6 +201,31 @@ static int sandbox_mount_target(KernelFiles *files, const char *prefix) {
     return error > 0 ? -LINUX_EPERM : error;
 }
 
+// mount -o remount of a mount's root (MS_REMOUNT without MS_BIND): what the file system's options
+// and the mount's flags become. A procfs's only (core/fs/proc_mount.c); another is -EINVAL, as before.
+static int64_t remount(struct Instance *instance, KernelFiles *files, const GuestMemory *memory, const uint64_t args[6],
+                       uint64_t flags) {
+    if (!kernel_cred_capable(kernel_cred_current(), KERNEL_CAP_SYS_ADMIN)) return -LINUX_EPERM;
+    KernelPath path;
+    char prefix[sizeof(((KernelMount *)0)->prefix)];
+    int error = target_of(files, memory, args[1], KERNEL_PATH_FOLLOW, &path, prefix, sizeof(prefix));
+    if (error) return error;
+    const KernelMount *mount = path.mount;
+    int root = !*path.rest && !strcmp(prefix, mount->prefix);
+    kernel_path_release(&path);
+    if (!root || mount->ops != &kernel_procfs_ops) return -LINUX_EINVAL;
+    if ((error = sandbox_mount_target(files, prefix))) return error;
+    char *data = calloc(1, MOUNT_DATA_MAX + 1);
+    if (!data) return -LINUX_ENOMEM;
+    if (args[4]) {
+        error = guest_copy_string(memory, args[4], data, MOUNT_DATA_MAX + 1);
+        if (error == -LINUX_ENAMETOOLONG) error = -LINUX_EINVAL;
+    }
+    if (!error) error = kernel_procfs_remount(instance, files, mount, data, mount_flags(flags));
+    free(data);
+    return error;
+}
+
 int64_t kernel_sys_mount(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
     struct Instance *instance = instance_of_caller();
     uint64_t flags = args[3];
@@ -226,7 +251,8 @@ int64_t kernel_sys_mount(KernelFiles *files, const GuestMemory *memory, const ui
         kernel_path_release(&path);
         return error;
     }
-    if (flags & (MS_REMOUNT | MS_MOVE)) return -LINUX_EINVAL;
+    if (flags & MS_REMOUNT) return remount(instance, files, memory, args, flags);
+    if (flags & MS_MOVE) return -LINUX_EINVAL;
     const uint64_t known = MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_SYNCHRONOUS | MS_MANDLOCK | MS_DIRSYNC |
                            MS_NOSYMFOLLOW | MS_NOATIME | MS_NODIRATIME | MS_REC | MS_SILENT | MS_RELATIME |
                            MS_STRICTATIME | MS_LAZYTIME;
