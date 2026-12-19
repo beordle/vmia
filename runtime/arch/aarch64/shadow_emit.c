@@ -1644,16 +1644,23 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
             if (sysop == 0xd53cfac0u) {
                 RegPlan plan = {0};
                 plan_add(&plan, 0, raw_rd, RU_WRITE);
+#ifdef __APPLE__
                 emit_wrapped_plain(c, insn, &plan);
+#else
+                // Portable ARMv8 fallback: read architectural CNTVCT_EL0 instead of Apple-private sysreg.
+                emit_wrapped_plain(c, 0xd53be040u | raw_rd, &plan);
+#endif
                 return;
             }
             if (sysop == 0xd53ef1a0u) {
-                // Virtualized MRS Xt, S3_6_C15_C1_5 (APRR_EL0): return per-thread guest_aprr
-                // when non-zero, else fall back to host APRR_EL0 so initial reads match host.
+                // Virtualized MRS Xt, S3_6_C15_C1_5 (APRR_EL0): return per-thread guest_aprr.
+                // Only fall back to host APRR_EL0 on Apple Silicon macOS (non-Apple/Linux EL0 traps).
                 if (raw_rd != 31) {
                     emit(c, ldr_x28(26, FN_GUEST_APRR));
+#ifdef __APPLE__
                     emit(c, 0xb5000040u | 26u);        // cbnz x26, +8
                     emit(c, 0xd53ef1a0u | 26u);        // mrs x26, S3_6_c15_c1_5
+#endif
                     int slot = vreg_slot(raw_rd);
                     if (slot >= 0) emit(c, str_x28(26, (unsigned)slot * 8));
                     else emit(c, mov_reg64(raw_rd, 26));
