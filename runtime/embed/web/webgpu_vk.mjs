@@ -486,6 +486,8 @@ export class WebGPUVk {
   #activeSampleCount = 1;
   #occlusionQuerySet = null;
   #queryResolveBuf = null;
+  #occQueryActive = false;
+  #usedOccQueries = new Set();
   #clearAttPipelines = new Map();
   #clearAttUbo = null;
   #clearAttUboOff = 0;
@@ -615,6 +617,12 @@ export class WebGPUVk {
       if (adapter.limits?.maxStorageBufferBindingSize) requiredLimits.maxStorageBufferBindingSize = adapter.limits.maxStorageBufferBindingSize;
       if (adapter.limits?.maxColorAttachmentBytesPerSample) requiredLimits.maxColorAttachmentBytesPerSample = adapter.limits.maxColorAttachmentBytesPerSample;
       if (adapter.limits?.maxVertexBuffers) requiredLimits.maxVertexBuffers = adapter.limits.maxVertexBuffers;
+      if (adapter.limits?.maxComputeInvocationsPerWorkgroup) requiredLimits.maxComputeInvocationsPerWorkgroup = adapter.limits.maxComputeInvocationsPerWorkgroup;
+      if (adapter.limits?.maxComputeWorkgroupSizeX) requiredLimits.maxComputeWorkgroupSizeX = adapter.limits.maxComputeWorkgroupSizeX;
+      if (adapter.limits?.maxComputeWorkgroupSizeY) requiredLimits.maxComputeWorkgroupSizeY = adapter.limits.maxComputeWorkgroupSizeY;
+      if (adapter.limits?.maxComputeWorkgroupSizeZ) requiredLimits.maxComputeWorkgroupSizeZ = adapter.limits.maxComputeWorkgroupSizeZ;
+      if (adapter.limits?.maxComputeWorkgroupStorageSize) requiredLimits.maxComputeWorkgroupStorageSize = adapter.limits.maxComputeWorkgroupStorageSize;
+      if (adapter.limits?.maxComputeWorkgroupsPerDimension) requiredLimits.maxComputeWorkgroupsPerDimension = adapter.limits.maxComputeWorkgroupsPerDimension;
       const device = await adapter.requestDevice({requiredFeatures, requiredLimits});
       return new WebGPUVk(device, adapter.info ?? null);
     } catch {
@@ -2435,13 +2443,23 @@ export class WebGPUVk {
     const r = ref >>> 0;
     if (r & 0x80000000) {
       if (this.#activePass && this.#occlusionQuerySet && typeof this.#activePass.beginOcclusionQuery === 'function') {
-        this.#activePass.beginOcclusionQuery(r & 1023);
+        if (this.#occQueryActive && typeof this.#activePass.endOcclusionQuery === 'function') {
+          this.#activePass.endOcclusionQuery();
+          this.#occQueryActive = false;
+        }
+        const qIdx = r & 1023;
+        if (!this.#usedOccQueries.has(qIdx)) {
+          this.#usedOccQueries.add(qIdx);
+          this.#activePass.beginOcclusionQuery(qIdx);
+          this.#occQueryActive = true;
+        }
       }
       return;
     }
     if (r & 0x40000000) {
-      if (this.#activePass && this.#occlusionQuerySet && typeof this.#activePass.endOcclusionQuery === 'function') {
+      if (this.#activePass && this.#occlusionQuerySet && this.#occQueryActive && typeof this.#activePass.endOcclusionQuery === 'function') {
         this.#activePass.endOcclusionQuery();
+        this.#occQueryActive = false;
       }
       return;
     }
@@ -3059,6 +3077,11 @@ export class WebGPUVk {
 
   endRenderPass() {
     if (this.#activePass) {
+      if (this.#occQueryActive && typeof this.#activePass.endOcclusionQuery === 'function') {
+        this.#activePass.endOcclusionQuery();
+        this.#occQueryActive = false;
+      }
+      this.#usedOccQueries.clear();
       this.#activePass.end();
       this.#activePass = null;
       const dImg = this.#activeDepthImg;

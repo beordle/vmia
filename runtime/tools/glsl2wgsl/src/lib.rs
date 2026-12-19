@@ -1874,9 +1874,15 @@ fn sanitize_spv_extensions_and_barriers(spv_bytes: &[u8]) -> Option<Vec<u8>> {
     }
     let mut has_isnan_inf = false;
     let mut existing_u32_ty: Option<u32> = None;
+    let mut existing_bool_ty: Option<u32> = None;
     let mut f32_tys: Vec<u32> = Vec::new();
+    let mut i32_tys: Vec<u32> = Vec::new();
+    let mut u32_tys: Vec<u32> = Vec::new();
+    let mut vec_lens: HashMap<u32, usize> = HashMap::new();
+    let mut need_uvec_mask = [false; 5];
     let mut pos_inf_ids: Vec<u32> = Vec::new();
     let mut sample_pos_vars: Vec<u32> = Vec::new();
+    let mut helper_inv_vars: Vec<u32> = Vec::new();
     let mut pc0 = 5usize;
     while pc0 < words.len() {
         let wc = (words[pc0] >> 16) as usize;
@@ -1886,16 +1892,33 @@ fn sanitize_spv_extensions_and_barriers(spv_bytes: &[u8]) -> Option<Vec<u8>> {
         }
         if op == 156 || op == 157 {
             has_isnan_inf = true;
+            if wc >= 4 {
+                if let Some(&n) = vec_lens.get(&words[pc0 + 1]) {
+                    if (2..=4).contains(&n) {
+                        need_uvec_mask[n] = true;
+                    }
+                }
+            }
+        } else if op == 20 && wc >= 2 {
+            existing_bool_ty = Some(words[pc0 + 1]);
         } else if op == 21 && wc >= 4 && words[pc0 + 2] == 32 && words[pc0 + 3] == 0 {
             existing_u32_ty = Some(words[pc0 + 1]);
+            u32_tys.push(words[pc0 + 1]);
+        } else if op == 21 && wc >= 4 && words[pc0 + 2] == 32 && words[pc0 + 3] == 1 {
+            i32_tys.push(words[pc0 + 1]);
         } else if op == 22 && wc >= 3 && words[pc0 + 2] == 32 {
             f32_tys.push(words[pc0 + 1]);
+        } else if op == 23 && wc >= 4 {
+            vec_lens.insert(words[pc0 + 1], words[pc0 + 3] as usize);
         } else if op == 43 && wc >= 4 && f32_tys.contains(&words[pc0 + 1]) && words[pc0 + 3] == 0x7F80_0000 {
             pos_inf_ids.push(words[pc0 + 2]);
             has_isnan_inf = true;
         } else if op == 71 && wc >= 4 && words[pc0 + 2] == 11 && words[pc0 + 3] == 19 {
             // OpDecorate %var BuiltIn SamplePosition(19)
             sample_pos_vars.push(words[pc0 + 1]);
+        } else if op == 71 && wc >= 4 && words[pc0 + 2] == 11 && words[pc0 + 3] == 23 {
+            // OpDecorate %var BuiltIn HelperInvocation(23)
+            helper_inv_vars.push(words[pc0 + 1]);
         }
         pc0 += wc;
     }
@@ -1903,11 +1926,19 @@ fn sanitize_spv_extensions_and_barriers(spv_bytes: &[u8]) -> Option<Vec<u8>> {
     let mut next_id = words[3];
     let mut u32_ty = existing_u32_ty.unwrap_or(0);
     let mut need_u32_ty = false;
+    let mut bool_ty_hi = existing_bool_ty.unwrap_or(0);
+    let mut need_bool_ty_hi = false;
     let mut c_exp_mask = 0u32;
     let mut c_frac_mask = 0u32;
     let mut c_abs_mask = 0u32;
     let mut c_zero = 0u32;
+    let mut uvec_tys = [0u32; 5];
+    let mut v_exp_mask = [0u32; 5];
+    let mut v_frac_mask = [0u32; 5];
+    let mut v_abs_mask = [0u32; 5];
+    let mut v_zero = [0u32; 5];
     let mut c_half_f32 = 0u32;
+    let mut c_false_hi = 0u32;
     if has_isnan_inf {
         if u32_ty == 0 {
             u32_ty = next_id;
@@ -1918,9 +1949,26 @@ fn sanitize_spv_extensions_and_barriers(spv_bytes: &[u8]) -> Option<Vec<u8>> {
         c_frac_mask = next_id; next_id += 1;
         c_abs_mask = next_id; next_id += 1;
         c_zero = next_id; next_id += 1;
+        for n in 2..=4 {
+            if need_uvec_mask[n] {
+                uvec_tys[n] = next_id; next_id += 1;
+                v_exp_mask[n] = next_id; next_id += 1;
+                v_frac_mask[n] = next_id; next_id += 1;
+                v_abs_mask[n] = next_id; next_id += 1;
+                v_zero[n] = next_id; next_id += 1;
+            }
+        }
     }
     if !sample_pos_vars.is_empty() && !f32_tys.is_empty() {
         c_half_f32 = next_id; next_id += 1;
+    }
+    if !helper_inv_vars.is_empty() {
+        if bool_ty_hi == 0 {
+            bool_ty_hi = next_id;
+            next_id += 1;
+            need_bool_ty_hi = true;
+        }
+        c_false_hi = next_id; next_id += 1;
     }
 
     let mut out: Vec<u32> = Vec::with_capacity(words.len() + 64);
@@ -1928,6 +1976,7 @@ fn sanitize_spv_extensions_and_barriers(spv_bytes: &[u8]) -> Option<Vec<u8>> {
     let mut changed = false;
     let mut emitted_isnan_consts = false;
     let mut emitted_spos_const = false;
+    let mut emitted_hi_const = false;
     let mut spos_acs: Vec<u32> = Vec::new();
     let mut glsl_ext_id: u32 = 0;
     let mut pc = 5usize;
@@ -1942,9 +1991,17 @@ fn sanitize_spv_extensions_and_barriers(spv_bytes: &[u8]) -> Option<Vec<u8>> {
             emitted_spos_const = true;
             changed = true;
         }
-        if !sample_pos_vars.is_empty() {
+        if c_false_hi != 0 && !emitted_hi_const && op == 54 {
+            if need_bool_ty_hi {
+                out.extend_from_slice(&[(2 << 16) | 20, bool_ty_hi]);
+            }
+            out.extend_from_slice(&[(3 << 16) | 42, bool_ty_hi, c_false_hi]); // OpConstantFalse
+            emitted_hi_const = true;
+            changed = true;
+        }
+        if !sample_pos_vars.is_empty() || !helper_inv_vars.is_empty() {
             if op == 15 && wc >= 4 {
-                // OpEntryPoint: strip sample_pos_vars from interface list
+                // OpEntryPoint: strip lowered BuiltIn vars from interface list
                 let mut name_end = pc + 3;
                 while name_end < pc + wc {
                     let w = words[name_end];
@@ -1955,7 +2012,7 @@ fn sanitize_spv_extensions_and_barriers(spv_bytes: &[u8]) -> Option<Vec<u8>> {
                 }
                 let mut new_ep: Vec<u32> = words[pc..name_end].to_vec();
                 for &iface in &words[name_end..pc + wc] {
-                    if !sample_pos_vars.contains(&iface) {
+                    if !sample_pos_vars.contains(&iface) && !helper_inv_vars.contains(&iface) {
                         new_ep.push(iface);
                     } else {
                         changed = true;
@@ -1965,9 +2022,9 @@ fn sanitize_spv_extensions_and_barriers(spv_bytes: &[u8]) -> Option<Vec<u8>> {
                 out.extend_from_slice(&new_ep);
                 pc += wc;
                 continue;
-            } else if op == 71 && wc >= 3 && sample_pos_vars.contains(&words[pc + 1]) {
+            } else if op == 71 && wc >= 3 && (sample_pos_vars.contains(&words[pc + 1]) || helper_inv_vars.contains(&words[pc + 1])) {
                 changed = true; pc += wc; continue;
-            } else if op == 59 && wc >= 4 && sample_pos_vars.contains(&words[pc + 2]) {
+            } else if op == 59 && wc >= 4 && (sample_pos_vars.contains(&words[pc + 2]) || helper_inv_vars.contains(&words[pc + 2])) {
                 changed = true; pc += wc; continue;
             } else if op == 65 && wc >= 5 && sample_pos_vars.contains(&words[pc + 3]) {
                 spos_acs.push(words[pc + 2]);
@@ -1980,6 +2037,10 @@ fn sanitize_spv_extensions_and_barriers(spv_bytes: &[u8]) -> Option<Vec<u8>> {
                 // OpLoad %f32 %res %ac -> OpCopyObject %f32 %res 0.5
                 out.extend_from_slice(&[(4 << 16) | 83u32, words[pc + 1], words[pc + 2], c_half_f32]);
                 changed = true; pc += wc; continue;
+            } else if op == 61 && wc >= 4 && helper_inv_vars.contains(&words[pc + 3]) && c_false_hi != 0 {
+                // OpLoad %bool %res %helper_inv -> OpCopyObject %bool %res %c_false
+                out.extend_from_slice(&[(4 << 16) | 83u32, words[pc + 1], words[pc + 2], c_false_hi]);
+                changed = true; pc += wc; continue;
             }
         }
         if has_isnan_inf && !emitted_isnan_consts && op == 54 {
@@ -1991,6 +2052,17 @@ fn sanitize_spv_extensions_and_barriers(spv_bytes: &[u8]) -> Option<Vec<u8>> {
             out.extend_from_slice(&[(4 << 16) | 43, u32_ty, c_frac_mask, 0x007F_FFFF]);
             out.extend_from_slice(&[(4 << 16) | 43, u32_ty, c_abs_mask, 0x7FFF_FFFF]);
             out.extend_from_slice(&[(4 << 16) | 43, u32_ty, c_zero, 0]);
+            for n in 2..=4 {
+                if need_uvec_mask[n] {
+                    out.extend_from_slice(&[(4 << 16) | 23, uvec_tys[n], u32_ty, n as u32]); // OpTypeVector
+                    for &(cid, sc) in &[(v_exp_mask[n], c_exp_mask), (v_frac_mask[n], c_frac_mask), (v_abs_mask[n], c_abs_mask), (v_zero[n], c_zero)] {
+                        out.push((((3 + n) as u32) << 16) | 44u32); // OpConstantComposite
+                        out.push(uvec_tys[n]);
+                        out.push(cid);
+                        for _ in 0..n { out.push(sc); }
+                    }
+                }
+            }
             emitted_isnan_consts = true;
         }
         let mut drop_inst = false;
@@ -2018,9 +2090,35 @@ fn sanitize_spv_extensions_and_barriers(spv_bytes: &[u8]) -> Option<Vec<u8>> {
             if sbytes.as_slice() == b"SPV_EXT_shader_viewport_index_layer" {
                 drop_inst = true;
             }
-        } else if op == 17 && wc >= 2 && words[pc + 1] == 5254 {
-            // OpCapability ShaderViewportIndexLayerEXT
+        } else if op == 17 && wc >= 2 && matches!(words[pc + 1], 5254 | 53 | 55 | 56) {
+            // OpCapability ShaderViewportIndexLayerEXT(5254), TransformFeedback(53),
+            // StorageImageReadWithoutFormat(55), StorageImageWriteWithoutFormat(56)
             drop_inst = true;
+        } else if op == 16 && wc >= 3 && words[pc + 2] == 11 {
+            // OpExecutionMode %ep Xfb(11)
+            drop_inst = true;
+        } else if op == 71 && wc >= 3 && matches!(words[pc + 2], 36 | 37) {
+            // OpDecorate %var XfbBuffer(36) / XfbStride(37)
+            drop_inst = true;
+        } else if op == 72 && wc >= 4 && matches!(words[pc + 3], 36 | 37) {
+            // OpMemberDecorate %struct member XfbBuffer(36) / XfbStride(37)
+            drop_inst = true;
+        } else if op == 25 && wc >= 9 && words[pc + 7] == 2 && words[pc + 8] == 0 {
+            // OpTypeImage with Sampled=2 (storage image) and ImageFormat=Unknown(0) (e.g. GLSL 4.30
+            // `writeonly uniform image2D tex;`). Naga parses Unknown format as ImageClass::Sampled
+            // and rejects OpImageWrite with InvalidImageStore; assign concrete format by sampled type.
+            let mut patched: Vec<u32> = words[pc..pc + wc].to_vec();
+            patched[8] = if i32_tys.contains(&words[pc + 2]) {
+                21u32 // Rgba32i
+            } else if u32_tys.contains(&words[pc + 2]) {
+                14u32 // Rgba32ui
+            } else {
+                4u32 // Rgba8
+            };
+            out.extend_from_slice(&patched);
+            changed = true;
+            pc += wc;
+            continue;
         } else if op == 225 {
             // OpMemoryBarrier
             drop_inst = true;
@@ -2033,15 +2131,21 @@ fn sanitize_spv_extensions_and_barriers(spv_bytes: &[u8]) -> Option<Vec<u8>> {
             pc += wc;
             continue;
         } else if op == 157 && wc >= 4 {
-            // OpIsInf(157): [hdr, bool_ty, res, x] -> (bitcast<u32>(x) & 0x7FFFFFFF) == 0x7F800000
+            // OpIsInf(157): [hdr, bool_ty, res, x] -> (bitcast<u32/uvecN>(x) & 0x7FFFFFFF) == 0x7F800000
             let bool_ty = words[pc + 1];
             let res_id = words[pc + 2];
             let x_id = words[pc + 3];
+            let vn = vec_lens.get(&bool_ty).copied().unwrap_or(1);
+            let (uty, em, am) = if (2..=4).contains(&vn) && uvec_tys[vn] != 0 {
+                (uvec_tys[vn], v_exp_mask[vn], v_abs_mask[vn])
+            } else {
+                (u32_ty, c_exp_mask, c_abs_mask)
+            };
             let bits_id = next_id; next_id += 1;
             let abs_id = next_id; next_id += 1;
-            out.extend_from_slice(&[(4 << 16) | 124, u32_ty, bits_id, x_id]); // OpBitcast
-            out.extend_from_slice(&[(5 << 16) | 199, u32_ty, abs_id, bits_id, c_abs_mask]); // OpBitwiseAnd
-            out.extend_from_slice(&[(5 << 16) | 170, bool_ty, res_id, abs_id, c_exp_mask]); // OpIEqual
+            out.extend_from_slice(&[(4 << 16) | 124, uty, bits_id, x_id]); // OpBitcast
+            out.extend_from_slice(&[(5 << 16) | 199, uty, abs_id, bits_id, am]); // OpBitwiseAnd
+            out.extend_from_slice(&[(5 << 16) | 170, bool_ty, res_id, abs_id, em]); // OpIEqual
             changed = true;
             pc += wc;
             continue;
@@ -2071,16 +2175,22 @@ fn sanitize_spv_extensions_and_barriers(spv_bytes: &[u8]) -> Option<Vec<u8>> {
             let bool_ty = words[pc + 1];
             let res_id = words[pc + 2];
             let x_id = words[pc + 3];
+            let vn = vec_lens.get(&bool_ty).copied().unwrap_or(1);
+            let (uty, em, fm, zm) = if (2..=4).contains(&vn) && uvec_tys[vn] != 0 {
+                (uvec_tys[vn], v_exp_mask[vn], v_frac_mask[vn], v_zero[vn])
+            } else {
+                (u32_ty, c_exp_mask, c_frac_mask, c_zero)
+            };
             let bits_id = next_id; next_id += 1;
             let exp_id = next_id; next_id += 1;
             let is_exp = next_id; next_id += 1;
             let frac_id = next_id; next_id += 1;
             let is_frac = next_id; next_id += 1;
-            out.extend_from_slice(&[(4 << 16) | 124, u32_ty, bits_id, x_id]); // OpBitcast
-            out.extend_from_slice(&[(5 << 16) | 199, u32_ty, exp_id, bits_id, c_exp_mask]); // OpBitwiseAnd
-            out.extend_from_slice(&[(5 << 16) | 170, bool_ty, is_exp, exp_id, c_exp_mask]); // OpIEqual
-            out.extend_from_slice(&[(5 << 16) | 199, u32_ty, frac_id, bits_id, c_frac_mask]); // OpBitwiseAnd
-            out.extend_from_slice(&[(5 << 16) | 171, bool_ty, is_frac, frac_id, c_zero]); // OpINotEqual
+            out.extend_from_slice(&[(4 << 16) | 124, uty, bits_id, x_id]); // OpBitcast
+            out.extend_from_slice(&[(5 << 16) | 199, uty, exp_id, bits_id, em]); // OpBitwiseAnd
+            out.extend_from_slice(&[(5 << 16) | 170, bool_ty, is_exp, exp_id, em]); // OpIEqual
+            out.extend_from_slice(&[(5 << 16) | 199, uty, frac_id, bits_id, fm]); // OpBitwiseAnd
+            out.extend_from_slice(&[(5 << 16) | 171, bool_ty, is_frac, frac_id, zm]); // OpINotEqual
             out.extend_from_slice(&[(5 << 16) | 167, bool_ty, res_id, is_exp, is_frac]); // OpLogicalAnd
             changed = true;
             pc += wc;
