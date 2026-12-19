@@ -212,11 +212,60 @@ static void check_rejected(const unsigned char *insn, size_t len) {
 }
 
 static void test_rejected(void) {
-    check_rejected(BYTES(0x64, 0xa4));                                                       // movsb with fs:[rsi]
-    check_rejected(BYTES(0x64, 0x48, 0xa1, 0x28, 0, 0, 0, 0, 0, 0, 0));                      // movabs rax, fs:[0x28]
     check_rejected(BYTES(0x64, 0x66, 0x0f, 0xf7, 0xc1));                                     // maskmovdqu, fs:[rdi]
     check_rejected(BYTES(0x48, 0xc5, 0xf8, 0x77));                                           // REX, then VEX: #UD
     check_rejected(BYTES(0x41, 0x62, 0xf1, 0x7e, 0x08, 0x7a, 0xca));                         // REX, then EVEX: #UD
+}
+
+// A 32-bit address size (67) with fs: the offset, eax + 0x20 here, is cut to 32 bits (the base's
+// high half and the carry out of bit 31 dropped), then the fs base added whole: mov rax, fs:[eax +
+// 0x20] with eax 0xfffffff0 reads fs:[0x10]. The instruction runs on [r11] (with REX, else [rsi]),
+// which holds both.
+static void test_address_size(void) {
+    reset();
+    test_regs_in.gpr[RAX] = 0xdeadbeeffffffff0u;
+    if (translate_and_run(BYTES(0x64, 0x67, 0x48, 0x8b, 0x40, 0x20), GUEST_RIP, BYTES(0x49, 0x8b, 0x03), 1)) {
+        CHECK_EQ(test_regs_out.gpr[RAX], fs_u64(0x10));
+        check_others_kept(1u << RAX);
+    }
+    // mov edx, fs:[eax + ecx*4]: the index is part of the 32-bit offset too.
+    reset();
+    test_regs_in.gpr[RAX] = 0x1111111100000010u;
+    test_regs_in.gpr[RCX] = 0x2222222200000004u;
+    if (translate_and_run(BYTES(0x64, 0x67, 0x8b, 0x14, 0x88), GUEST_RIP, BYTES(0x8b, 0x16), 1)) {
+        CHECK_EQ(test_regs_out.gpr[RDX], fs_u32(0x20));
+        check_others_kept(1u << RDX);
+    }
+}
+
+// MOV moffs, the string instructions, XLAT, INS and OUTS with fs: or gs: in 64-bit code have no
+// ModRM operand to rewrite: they are the engine's (X86_SYSTEM_SEGMENT_STRING). 32-bit code's fs:
+// string instructions are still refused, and its fs: moffs is lowered to a ModRM operand.
+static void test_segment_strings(void) {
+    static const struct { unsigned char bytes[12]; size_t len; } cases[] = {
+        {{0x64, 0xa4}, 2},                                         // movsb, fs:[rsi]
+        {{0x64, 0x48, 0xa1, 0x28, 0, 0, 0, 0, 0, 0, 0}, 11},        // movabs rax, fs:[0x28]
+        {{0x65, 0x67, 0x48, 0xa1, 0x30, 0, 0, 0}, 8},               // mov rax, gs:[0x30] (moffs32)
+        {{0xf3, 0x65, 0x67, 0x48, 0xad}, 5},                        // rep lodsq, gs:[esi]
+        {{0x65, 0xd7}, 2},                                          // xlat, gs:[rbx + al]
+        {{0x64, 0x6e}, 2},                                          // outsb, fs:[rsi]
+    };
+    X86Decoded d;
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
+        CHECK_EQ(x86_decode(cases[i].bytes, cases[i].len, &d), 0);
+        CHECK_EQ(d.len, cases[i].len);
+        CHECK_EQ(x86_insn_system(&d), X86_SYSTEM_SEGMENT_STRING);
+        X86TranslateResult result;
+        unsigned char *entry = translate(cases[i].bytes, cases[i].len, GUEST_RIP, &result);
+        CHECK(entry != NULL);
+        if (!entry) continue;
+        CHECK(!(entry[0] == 0x0f && entry[1] == 0x0b)); // not refused: a trap to the engine
+        free(result.code);
+    }
+    static const unsigned char movsb[] = {0x64, 0xa4}, teb[] = {0x64, 0xa1, 0x18, 0, 0, 0};
+    CHECK(x86_decode_compat(movsb, sizeof movsb, &d) != 0);
+    CHECK_EQ(x86_decode_compat(teb, sizeof teb, &d), 0);
+    CHECK_EQ(x86_insn_system(&d), X86_SYSTEM_NONE);
 }
 
 // Bytes the translator only has to copy, as one instruction each: XOP (8F with a map of 8 or
@@ -332,6 +381,8 @@ int main(void) {
     test_ignored_rex();
     test_no_memory_operand();
     test_rejected();
+    test_address_size();
+    test_segment_strings();
     test_decoded_lengths();
     test_xop_and_3dnow();
     test_far_rip_relative();

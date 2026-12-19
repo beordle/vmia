@@ -652,10 +652,15 @@ static void bit_test(Lift *l, unsigned op, IrValue index, int imm_index) {
         dst.reg = modrm_rm(l);
     } else {
         dst.mem = 1;
-        dst.addr = effective_address(l, 0);
-        if (!imm_index) { // a register's index reaches outside the operand, signed
+        if (imm_index) {
+            dst.addr = effective_address(l, 0);
+        } else {
+            // A register's index reaches outside the operand, signed. Its displacement belongs to
+            // the offset, which an address size of 32 bits cuts before FS/GS's 64-bit base is
+            // added (x86_insn_operand_address); 32-bit code wraps the whole linear address.
             IrValue off = bin(l, IR_SAR, lift_sext(l, index, IR_I64), C64(l, size == 8 ? 6 : size == 4 ? 5 : 4));
-            dst.addr = address_size(l, bin(l, IR_ADD, dst.addr, bin(l, IR_MUL, off, C64(l, size))));
+            IrValue offset = address_size(l, bin(l, IR_ADD, effective_address(l, 1), bin(l, IR_MUL, off, C64(l, size))));
+            dst.addr = l->compat ? address_size(l, segment(l, offset)) : segment(l, offset);
         }
     }
     IrValue n = bin(l, IR_AND, lift_zext(l, index, t), C(l, t, bits - 1));

@@ -126,6 +126,12 @@ The first public development line. Everything below is new to users of this repo
   SIGWINCH the restored terminal sends), could reach the thread before it had its registers, and
   the x86-64 engine then read the state it had not yet set up. A new program's threads had the same
   window, rarely hit.
+- x86-64 guests: an FS or GS memory operand with a 32-bit address size (the `0x67` prefix) now adds
+  the segment base to the 32-bit offset in full, as the CPU does. Windows programs built with mingw
+  read their TEB so (`mov rax, gs:[eax]`), and under Wine 12, which puts the TEB above 4 GiB, they
+  crashed with SIGSEGV. `mov` with a direct address (moffs), the string instructions (`movs`,
+  `lods`, `cmps`, ...) and `xlat` with an FS or GS prefix in 64-bit code now run instead of raising
+  SIGILL, and a fault in `mov reg, fs:[address]` is now the guest's SIGSEGV instead of ending vmia.
 
 ### Known limitations
 

@@ -109,6 +109,11 @@ fi
 # Wine's PE ntdll reaches its dispatcher (refactor/57-windows.md). Self-checking; the native kernel
 # is its oracle.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/sud.c" -o "$out/sud"
+# The address-size override (0x67) with an FS/GS override: the effective address is 32 bits, the
+# segment base is added in full (mingw's TEB read under Wine 12, TEB above 4 GiB); MOV moffs, the
+# string instructions and XLAT with FS/GS (the engine's). Self-checking; the native kernel is its
+# oracle.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/seg_addr32.c" -o "$out/seg_addr32"
 # Blocking reads and writes that wait and are woken (runtime/refactor/34-wasm.md, section 7).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/park.c" -o "$out/park"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/net_park.c" -o "$out/net_park"
@@ -1045,6 +1050,28 @@ expect sud-native 0 "$out/sud"
 expect_line sud-native stdout "sud ok"
 expect "shadow-sud" 0 $run --root / "$out/sud"
 expect_line "shadow-sud" stdout "sud ok"
+# 0x67 with FS/GS: native first (the oracle), then under the worker, in each window variant (the
+# segment page is at 0x6d1f6b0000: a linear window of 1 TiB holds it) and on the IR's interpreter.
+expect seg_addr32-native 0 "$out/seg_addr32"
+expect_line seg_addr32-native stdout "seg_addr32 ok"
+expect "shadow-seg_addr32" 0 $run --root / "$out/seg_addr32"
+expect_line "shadow-seg_addr32" stdout "seg_addr32 ok"
+for window in linear gs-slot gs-reg chunked interp; do
+    case $window in
+    linear) settings="--debug window=linear:1024" ;;
+    gs-slot) settings="--debug window=linear:1024 --debug window-variant=slot" ;;
+    gs-reg) settings="--debug window=linear:1024 --debug window-variant=reg" ;;
+    chunked) settings="--debug window=chunked" ;;
+    interp) settings="--debug interp" ;;
+    esac
+    expect "shadow-seg_addr32-$window" 0 $run $settings --root / "$out/seg_addr32"
+    expect_line "shadow-seg_addr32-$window" stdout "seg_addr32 ok"
+done
+# A gather with 0x67 and GS: the IR's (the shadow engine refuses it, refactor/90-known-defects.md).
+expect seg_addr32-gather-native 0 "$out/seg_addr32" gather
+expect_line seg_addr32-gather-native stdout "seg_addr32 gather ok"
+expect shadow-seg_addr32-gather-interp 0 $run --debug interp --root / "$out/seg_addr32" gather
+expect_line shadow-seg_addr32-gather-interp stdout "seg_addr32 gather ok"
 
 # The worker's system call filter (host/linux/syscall_filter.h): 32-bit and x32 system calls end the
 # process. Every process of the instance has it, the broker too, unless --debug no-seccomp.

@@ -149,8 +149,9 @@ static void decode_vex_fields(X86Decoded *d, uint8_t rxb, uint8_t wvvvv) {
 
 // Whether the instruction addresses memory other than through ModRM, with a segment override
 // that applies to that operand: MOV with moffs, the string instructions, XLAT, MASKMOVQ and
-// (V)MASKMOVDQU, MONITOR, MONITORX and CLZERO. The fs: rewrite (emit_fs_rewritten) only handles a
-// ModRM memory operand, so these are not translated with an fs prefix.
+// (V)MASKMOVDQU, MONITOR, MONITORX and CLZERO. The fs: rewrite (emit_segment_rewritten) only
+// handles a ModRM memory operand: 64-bit code's MOV moffs, string instructions and XLAT with an FS
+// or GS prefix go to the engine (X86_SYSTEM_SEGMENT_STRING), the rest are not translated with one.
 static int has_implicit_memory_operand(const X86Decoded *d) {
     if (d->has_vex == 4 || d->map > 1) return 0;
     if (d->map == 1)
@@ -368,9 +369,11 @@ static int decode(const unsigned char *buf, size_t max_len, X86Decoded *d, int c
     pos += d->imm_size;
     if (pos > 15) return -1;
     // 32-bit code reads its TEB with MOV and an fs: moffs (64 A1 18 00 00 00): the lowering
-    // (compat.c) gives it a ModRM operand, which the segment rewrite handles.
+    // (compat.c) gives it a ModRM operand, which the segment rewrite handles. 64-bit code's MOV
+    // moffs, string instructions, XLAT, INS and OUTS are the engine's (x86_insn_system).
     int moffs = !d->has_vex && d->map == 0 && d->opcode >= 0xa0u && d->opcode <= 0xa3u;
-    if ((d->has_fs || d->has_gs) && has_implicit_memory_operand(d) && !(compat && moffs)) return -1;
+    if ((d->has_fs || d->has_gs) && has_implicit_memory_operand(d) && !(compat && moffs) && !(!compat && d->map == 0))
+        return -1;
     d->len = pos;
     return 0;
 }

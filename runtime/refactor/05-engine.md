@@ -226,7 +226,9 @@ the whole of it, and what is still missing:
   `INT1`, `SYSENTER`/`SYSEXIT`/`SYSRET`, far `CALL`/`JMP`, `RETF`, `IRETQ`, loads of FS and GS,
   FSGSBASE, `RDPKRU`/`WRPKRU` and `XRSTOR` end their block, and `engine/shadow/x86_64_system.c`
   does what Linux does for a 64-bit process, precisely, in the engine both workers share. Segment
-  overrides other than an effective FS are dropped. PKRU is virtual (`X86ThreadState.pkru`).
+  overrides other than an effective FS are dropped. PKRU is virtual (`X86ThreadState.pkru`). MOV
+  moffs, the string instructions, XLAT, INS and OUTS with an FS or GS prefix in 64-bit code, whose
+  operand has no ModRM to rewrite, are `X86_SYSTEM_SEGMENT_STRING` (57-windows.md section 3).
 - **W^X.** A bank's code runs read-execute and is written through a second, never executable view
   of the same memory (`X86ShadowHost.writable_code`): a memfd on Linux, a section on Windows. Cells
   are read-write and never executable, `X86_BANK_CELL_GAP` apart.

@@ -102,6 +102,10 @@ typedef enum {
     // no XSAVE family: the translator's (X86TranslateRequest.emulate_xsave, x86_insn_xsave_family),
     // not x86_insn_system's.
     X86_SYSTEM_XSAVE,
+    // 64-bit code only: MOV with moffs (A0 to A3), the string instructions (A4 to A7, AA to AF),
+    // XLAT (D7), INS and OUTS (6C to 6F) with an FS or GS prefix, whose operand has no ModRM for the
+    // translator to rewrite.
+    X86_SYSTEM_SEGMENT_STRING,
 } X86SystemOp;
 
 // Byte-offset sweep across `page_bytes` (with `max_scan >= page_bytes` bytes readable, extending up

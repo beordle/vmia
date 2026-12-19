@@ -1,6 +1,6 @@
 # Windows：和 Wine 配合，vmia 当更忠实的 Linux 内核
 
-状态：设计 + 第一步代码（M1：Syscall User Dispatch）。Windows 的 guest 在 vmia 上**经 Wine 运行**：
+状态：设计 + 第一步代码（M1：Syscall User Dispatch）+ 一处翻译器修复（第 3 节，Wine 12 的 TEB 读取）。Windows 的 guest 在 vmia 上**经 Wine 运行**：
 vmia 不自己做一套 NT 内核，而是把 Wine（PE 侧的 ntdll.dll、kernel32、user32……和 unix 侧的
 ntdll.so、wineserver）当作 guest 的系统库，像 Linux personality 把 glibc/musl、Darwin personality
 把 dyld/libSystem 当作 guest 的系统库一样。vmia 的职责是**把 Linux 内核这一层做得足够忠实**，让
@@ -87,7 +87,61 @@ Wine 在它上面跑得和在真实 Linux 内核上一样，再对少数跨 Linu
 `execve` 回本程序、新映像里武装状态已清（`exec-resets-sud`，靠"若未清则新映像首个越界调用被 SIGSYS 打死"
 判别，已用临时去掉 exec 复位的 worker 反证过非空转）；关闭后区外照跑。x86-64。
 
-## 3. 范围边界（本路线不做的）
+## 3. Wine 12：带 `0x67` 的 FS/GS 操作数（TEB 在 4 GiB 之上）
+
+在 vmia 上跑 Wine 12 时发现：mingw 的 CRT 用 `65 67 48 8b 00`（`mov rax, gs:[eax]`）读 Windows 的 TEB，
+Wine 12 把 TEB 放在 4 GiB 之上（如 `0x6d1f6ba000`），这条指令在影子引擎里 SIGSEGV；Wine 9.17 的 TEB 在
+`0x7ffc0000`，碰巧不出事。
+
+**语义**（Intel SDM 卷 1 第 3.3.7 节；原生内核为准）：64 位代码里，地址大小前缀 `0x67` 只把**有效地址**
+（基址 + 变址 × 比例 + 位移；RIP 相对变成 EIP 相对）截成 32 位、零扩展；FS/GS 的段基址随后**整个**加上，
+线性地址不截断。基址、变址寄存器的高半不参与。32 位代码不同：段基址在内的整个线性地址在 4 GiB 回绕。
+`insn_policy.c` 的 `x86_insn_operand_address` 和 IR 层的普通操作数（`lift.c` 的 `effective_address`、`segment`）
+本来就对。IR 有两处原先先加段基址再截断，也改了：`bt`/`bts`/`btr`/`btc` 以寄存器给位号时，位号挪出的字节
+偏移属于有效地址（`lift.c` 的 `bit_test`），截断后再加段基址；VSIB 的 gather 每个元素的偏移先截断再加段
+基址（`lift_avx.c`）。两处在 32 位代码里仍整个回绕。
+
+**缺陷**：`shadow_emit.c` 的 `emit_segment_rewritten` 把"段基址 + guest 的 64 位基址寄存器"放进临时寄存器，
+再以它为基址重发原指令、保留 `0x67`，于是宿主 CPU 算的是 `trunc32(段基址 + 基址 + 变址 × 比例 + 位移)`。
+同类的还有：EIP 相对按 64 位算；`mov r64, fs:[disp32]` 的快速路径不看 `0x67`，把 disp32 符号扩展；分块
+窗口按截断后的地址查块、访存时却去掉 `0x67`。另外 64 位代码里带 FS/GS 的 `mov moffs`、串指令和 `xlat`
+（不论有没有 `0x67`）被解码器拒绝，是 SIGILL。
+
+**修复**：
+- `emit_addr32_operand`（64 位代码里带 `0x67` 的 FS/GS 操作数，以及按 delta 寻址的窗口里任何带 `0x67`
+  的操作数）：`tmp2` = 偏移（对 guest 自己寄存器的一条带 `0x67` 的 LEA，CPU 自己截断；窗口里 RSP 当基址时
+  先换回 guest 的 RSP；EIP 相对是翻译时就知道的常数，截成 32 位），`tmp` = 段基址 + `tmp2`（再加窗口的
+  delta），指令以 `[tmp]` 64 位地址执行：没有变址、位移和 `0x67`。EVEX 的压缩 disp8（LEA 不能按元素大小
+  缩放）按原编码保留。32 位代码（`e->compat`）仍走原路径：保留 `0x67` 正好是 4 GiB 回绕。
+- 快速路径加 `!has_67` 条件；它的访存登记了故障修复记录（此前故障时 guest 指令找不到，整个 worker 被
+  SIGSEGV 打死），故障时目的寄存器里是段基址而不是 guest 的原值（它不另存原值：这是每个栈保护的
+  `fs:[0x28]` 加载）。
+- 64 位代码里带 FS/GS 的 `mov moffs`、串指令（`movs`、`cmps`、`stos`、`lods`、`scas`）、`xlat`、`ins`、
+  `outs` 成为系统指令 `X86_SYSTEM_SEGMENT_STRING`，由 `engine/shadow/x86_64_system.c` 的 `segment_string`
+  做：偏移（moffs、RSI、RBX + AL）在 `0x67` 下先截成 32 位再加段基址；STOS、SCAS 和 MOVS、CMPS 的目的
+  是 ES:RDI，不受覆盖；`0x67` 下 RSI、RDI、RCX 按 32 位写回（零扩展，REP 一次也不迭代时也是，和 Intel
+  的 CPU 一致）；REP 每次最多做 4096 次迭代后从本指令重来，信号在批与批之间投递；guest 单步（TF）时
+  每次迭代一个 SIGTRAP；`ins`、`outs` 是 #GP（SIGSEGV），带 LOCK 是 #UD。每个元素一次 `access_guest`，
+  慢，但编译器不生成这些带段前缀的形式。IR 层的串指令本来就做对了，解码器放行后 WebAssembly 也能跑。
+
+**检查**：`tests/linux/seg_addr32.c`（检查 L），原生先跑（oracle），再在 worker 的普通模式、
+`--debug window=linear:1024`、其 `window-variant=slot`、`window-variant=reg`、`--debug window=chunked`
+和 `--debug interp`（IR 解释器）下跑，都要输出 `seg_addr32 ok`：带 `0x67` 的 GS/FS 读、写、`add`、
+`lock xadd`、`movdqu`，高半有值的基址、回绕、带变址、绝对 disp32（含 ≥ `0x80000000` 的零扩展）、EIP
+相对（代码页在 4 GiB 之上），64 位快速路径的故障是 guest 的 SIGSEGV，`moffs`（4 字节和 8 字节，读和写）、
+`lods`（含 DF=1）、`rep movs`、`repe cmpsb`、`xlat`、`stos`/`scas`，以及只有 `0x67` 没有段前缀的读、回绕和 EIP 相对。
+未修的 worker 上，最初的 19 例里 16 例是 SIGSEGV 或 SIGILL；到快速路径故障那一例，worker 自己被 SIGSEGV
+打死（状态 139）。`tests/linux/step.c` 加了一条单步的
+`rep movsb %fs:(%rsi)`，与原生逐行一致。
+
+**没做的、没跑的**：带 FS/GS 和 `0x67` 的 VSIB（gather、scatter）每个元素一个偏移，没有一个基址寄存器能
+表示，翻译成 ud2（SIGILL）；只靠 EVEX 压缩 disp8 越过 4 GiB 的 32 位偏移不回绕；带 FS/GS 的 `maskmovq`、
+`maskmovdqu`、`monitor`、`monitorx`、`clzero` 和 32 位代码里带 FS/GS 的串指令仍是 SIGILL（另记在
+90-known-defects.md）。
+macOS 的分块窗口和 Windows 的槽、reg 变体只是编译过，这里用 Linux worker 的同名 `--debug window` 变体跑了
+同一份代码；真 Windows、macOS 没有跑过。Wine 12 本身没有在修复后重新跑完整流程。
+
+## 4. 范围边界（本路线不做的）
 
 - 不做完整 NT syscall 内核；`NtQueryInformationProcess` 等在 Wine 用户态里算、不经 Linux 系统调用的值，
   vmia 碰不到，也不 hook（要碰它得走"vmia 当 NT 内核"的重路线，仓库所有者未选）。
@@ -95,7 +149,7 @@ Wine 在它上面跑得和在真实 Linux 内核上一样，再对少数跨 Linu
 - 不引入 Windows personality（见 `48-personality.md`：那套是给 Darwin 式"vmia 自己当 guest 内核"的）。
 - Enigma 一类壳里纯用户态的反调试/反篡改判定，若不跨系统调用边界，不在能力范围。
 
-## 4. 没有验证的
+## 5. 没有验证的
 
 - Wine 9.17 实测**不用** SUD（PE 侧仅有的一处非 PLT prctl 传的是魔数 `0x59616d61`、不是 59，没有 raw
   `prctl(59)` 武装）；用 SUD 的是更新的 Wine（10+/staging）、Chrome 沙箱、glibc。M1 的价值要靠"装一个用

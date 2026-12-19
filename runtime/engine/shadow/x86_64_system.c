@@ -289,6 +289,109 @@ static void segment_branch(Insn *insn) {
     state->saved_rip = target;
 }
 
+// Sets the low `width` bytes of a general register as the CPU does: 4 clears the high half.
+static void set_low(uint64_t *reg, uint64_t value, unsigned width) {
+    if (width == 8) *reg = value;
+    else if (width == 4) *reg = (uint32_t)value;
+    else *reg = (*reg & ~((UINT64_C(1) << 8 * width) - 1)) | (value & ((UINT64_C(1) << 8 * width) - 1));
+}
+
+// RFLAGS' CF, PF, AF, ZF, SF and OF of CMP a, b at `width` bytes.
+static uint64_t compare_flags(uint64_t a, uint64_t b, unsigned width) {
+    uint64_t mask = width == 8 ? ~UINT64_C(0) : (UINT64_C(1) << 8 * width) - 1, sign = UINT64_C(1) << (8 * width - 1);
+    a &= mask, b &= mask;
+    uint64_t r = (a - b) & mask, flags = 0;
+    if (a < b) flags |= 0x1;
+    if (!(__builtin_popcount((unsigned)(r & 0xffu)) & 1)) flags |= 0x4;
+    if ((a ^ b ^ r) & 0x10u) flags |= 0x10;
+    if (!r) flags |= 0x40;
+    if (r & sign) flags |= 0x80;
+    if ((a ^ b) & (a ^ r) & sign) flags |= 0x800;
+    return flags;
+}
+
+enum { STRING_BATCH = 4096 };
+
+// MOV with moffs, the string instructions, XLAT, INS and OUTS with an FS or GS prefix in 64-bit
+// code (X86_SYSTEM_SEGMENT_STRING), whose operand the translator has no ModRM to rewrite for. The
+// segment's base is added to the offset (moffs, RSI, RBX + AL), which a 32-bit address size (67)
+// first cuts to 32 bits, as x86_insn_operand_address does a ModRM operand's; STOS, SCAS and the
+// destination of MOVS and CMPS are ES:RDI, which takes no override. With 67 the instruction's
+// RSI, RDI and RCX are 32-bit registers, written zero-extended even when REP runs no iteration (as
+// an Intel CPU does). REP runs STRING_BATCH iterations at most, then the instruction again, so that
+// a signal is taken between batches as the CPU takes an interrupt between iterations; a fault
+// leaves the registers as the iterations done left them, at the instruction. INS and OUTS raise
+// #GP, as without I/O privilege; LOCK #UD. Each element is one access_guest: slow, for
+// instructions compilers do not emit with these prefixes.
+static void segment_string(Insn *insn) {
+    X86ThreadState *state = insn->state;
+    const X86Decoded *d = &insn->d;
+    unsigned op = d->opcode;
+    for (size_t i = 0; i < d->prefix_end; ++i)
+        if (insn->raw[i] == 0xf0u) {
+            invalid_opcode(insn);
+            return;
+        }
+    if (op >= 0x6cu && op <= 0x6fu) {
+        general_protection(insn);
+        return;
+    }
+    uint64_t segment = d->has_gs ? state->gs_base : state->fs_base;
+    uint64_t mask = d->has_67 ? UINT32_MAX : UINT64_MAX;
+    unsigned width = !(op & 1u) || op == 0xd7u ? 1 : d->ext & 8u ? 8 : d->has_66 ? 2 : 4;
+    uint64_t *rax = &state->saved_rax, *rcx = &state->saved_rcx, *rbx = &state->saved_rbx, *rsi = &state->saved_rsi,
+             *rdi = &state->saved_rdi;
+    uint64_t value = 0, other = 0;
+    if (op <= 0xa3u || op == 0xd7u) {
+        uint64_t offset = 0;
+        if (op == 0xd7u) offset = (*rbx + (uint8_t)*rax) & mask;
+        else memcpy(&offset, insn->raw + d->imm_pos, d->imm_size); // 4 bytes with 67, zero-extended
+        if (op == 0xa2u || op == 0xa3u) {
+            if (access_guest(insn, segment + offset, rax, width, 1)) return;
+        } else {
+            if (read_guest(insn, segment + offset, &value, width)) return;
+            set_low(rax, value, width);
+        }
+        state->saved_rip = insn->next;
+        return;
+    }
+    unsigned kind = op & ~1u; // A4 MOVS, A6 CMPS, AA STOS, AC LODS, AE SCAS
+    int source = kind == 0xa4u || kind == 0xa6u || kind == 0xacu, destination = kind != 0xacu;
+    int rep = d->pp == X86_PP_F3 || d->pp == X86_PP_F2;
+    uint64_t step = state->saved_rflags & 0x400u ? (uint64_t)0 - width : width; // DF
+    // A guest that single-steps (guest_tf) has its SIGTRAP after each iteration, at the instruction
+    // until the last, as the CPU raises #DB.
+    unsigned batch = state->guest_tf ? 1 : STRING_BATCH;
+    for (unsigned done = 0; !rep || (*rcx & mask) != 0; ++done) {
+        if (done == batch) {
+            state->saved_rip = insn->rip;
+            return;
+        }
+        uint64_t from = segment + (*rsi & mask), to = *rdi & mask;
+        if (source && read_guest(insn, from, &value, width)) return;
+        if (kind == 0xa4u && access_guest(insn, to, &value, width, 1)) return;
+        if (kind == 0xaau && access_guest(insn, to, rax, width, 1)) return;
+        if ((kind == 0xa6u || kind == 0xaeu) && read_guest(insn, to, &other, width)) return;
+        if (kind == 0xacu) set_low(rax, value, width);
+        if (kind == 0xa6u || kind == 0xaeu) {
+            uint64_t flags = kind == 0xa6u ? compare_flags(value, other, width) : compare_flags(*rax, other, width);
+            state->saved_rflags = (state->saved_rflags & ~(uint64_t)0x8d5u) | flags;
+        }
+        if (source) set_low(rsi, *rsi + step, d->has_67 ? 4 : 8);
+        if (destination) set_low(rdi, *rdi + step, d->has_67 ? 4 : 8);
+        if (!rep) break;
+        set_low(rcx, *rcx - 1, d->has_67 ? 4 : 8);
+        // REPE and REPNE of CMPS and SCAS: on while ZF is set (F3) or clear (F2).
+        if ((kind == 0xa6u || kind == 0xaeu) && !(state->saved_rflags & 0x40u) == (d->pp == X86_PP_F3)) break;
+    }
+    if (d->has_67) {
+        if (source) *rsi = (uint32_t)*rsi;
+        if (destination) *rdi = (uint32_t)*rdi;
+        if (rep) *rcx = (uint32_t)*rcx;
+    }
+    state->saved_rip = insn->next;
+}
+
 static int load_segment(Insn *insn, uint64_t selector, unsigned index) {
     selector &= 0xffffu;
     if (index == 1 || index >= 6) {
@@ -1185,6 +1288,7 @@ void x86_shadow_system(X86ThreadState *state, uint64_t guest_rip, uint64_t info)
     case X86_SYSTEM_RETF: far_return(&insn); return;
     case X86_SYSTEM_IRET: interrupt_return(&insn); return;
     case X86_SYSTEM_SEGMENT_BRANCH: segment_branch(&insn); return;
+    case X86_SYSTEM_SEGMENT_STRING: segment_string(&insn); return;
     case X86_SYSTEM_SEGMENT: segment(&insn); return;
     case X86_SYSTEM_FSGSBASE: invalid_opcode(&insn); return;
     case X86_SYSTEM_RDPKRU: protection_keys(&insn, 0); return;
