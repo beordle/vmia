@@ -71,6 +71,7 @@ async function webgpuScreen(canvas) {
   if (adapter.limits?.maxBufferSize) requiredLimits.maxBufferSize = adapter.limits.maxBufferSize;
   if (adapter.limits?.maxStorageBufferBindingSize) requiredLimits.maxStorageBufferBindingSize = adapter.limits.maxStorageBufferBindingSize;
   if (adapter.limits?.maxColorAttachmentBytesPerSample) requiredLimits.maxColorAttachmentBytesPerSample = adapter.limits.maxColorAttachmentBytesPerSample;
+  if (adapter.limits?.maxVertexBuffers) requiredLimits.maxVertexBuffers = adapter.limits.maxVertexBuffers;
   const device = await adapter.requestDevice({requiredFeatures, requiredLimits});
   device.addEventListener('uncapturederror', event => console.error(`screen (WebGPU): ${event.error.message}`));
   const context = canvas.getContext('webgpu');

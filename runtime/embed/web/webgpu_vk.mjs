@@ -612,6 +612,7 @@ export class WebGPUVk {
       if (adapter.limits?.maxBufferSize) requiredLimits.maxBufferSize = adapter.limits.maxBufferSize;
       if (adapter.limits?.maxStorageBufferBindingSize) requiredLimits.maxStorageBufferBindingSize = adapter.limits.maxStorageBufferBindingSize;
       if (adapter.limits?.maxColorAttachmentBytesPerSample) requiredLimits.maxColorAttachmentBytesPerSample = adapter.limits.maxColorAttachmentBytesPerSample;
+      if (adapter.limits?.maxVertexBuffers) requiredLimits.maxVertexBuffers = adapter.limits.maxVertexBuffers;
       const device = await adapter.requestDevice({requiredFeatures, requiredLimits});
       return new WebGPUVk(device, adapter.info ?? null);
     } catch {
@@ -894,12 +895,13 @@ export class WebGPUVk {
       : arrayLayers > 1
         ? texture.createView({dimension: '2d', baseArrayLayer: 0, arrayLayerCount: 1})
         : texture.createView();
+    const depthOnlyOpt = (format.startsWith('depth') && format.includes('stencil')) ? {aspect: 'depth-only'} : {};
     const sampleView = is3D
       ? view
       : isCube
-        ? texture.createView({dimension: 'cube'})
+        ? texture.createView({dimension: 'cube', ...depthOnlyOpt})
         : arrayLayers > 1
-          ? texture.createView({dimension: '2d-array'})
+          ? texture.createView({dimension: '2d-array', ...depthOnlyOpt})
           : (format.startsWith('depth') && format.includes('stencil'))
             ? texture.createView({aspect: 'depth-only'})
             : texture.createView();
@@ -1586,6 +1588,43 @@ export class WebGPUVk {
         if (patchedFs !== fsWgsl) {
           fsMod = this.#device.createShaderModule({code: patchedFs});
           fsWgsl = patchedFs;
+        }
+      }
+      // Widen narrower @location(0) fragment outputs (e.g. vec3<i32>/vec3<u32>/vec3<f32>) to vec4
+      // when the color target has 4 channels (WebGPU forbids fewer output components than target).
+      if (targets.length === 1 && (targets[0].format.startsWith('rgba') || targets[0].format.startsWith('bgra') || targets[0].format === 'rgb10a2unorm' || targets[0].format === 'rgb10a2uint')) {
+        let wideFs = fsWgsl;
+        const fnIdx = wideFs.indexOf('@fragment');
+        if (!fsRetStructName && fnIdx >= 0) {
+          const head = wideFs.slice(0, fnIdx);
+          let body = wideFs.slice(fnIdx);
+          const m = body.match(/->\s*@location\(0\)\s*(vec[23]<(f32|i32|u32)>|(?:f32|i32|u32)\b)/);
+          if (m) {
+            const fullTy = m[1];
+            const sc = m[2] || fullTy;
+            const one = sc === 'f32' ? '1.0' : sc === 'u32' ? '1u' : '1i';
+            const zero = sc === 'f32' ? '0.0' : sc === 'u32' ? '0u' : '0i';
+            const pad = fullTy.startsWith('vec3') ? `, ${one}` : fullTy.startsWith('vec2') ? `, ${zero}, ${one}` : `, ${zero}, ${zero}, ${one}`;
+            body = body.replace(m[0], `-> @location(0) vec4<${sc}>`);
+            body = body.replace(/return\s+([^;]+);/g, (_, expr) => `return vec4<${sc}>(${expr}${pad});`);
+            wideFs = head + body;
+          }
+        } else if (fsRetStructName) {
+          const sm = wideFs.match(new RegExp(`(struct\\s+${fsRetStructName}\\s*\\{[^}]*@location\\(0\\)[^:]*:\\s*)(vec[23]<(f32|i32|u32)>|(?:f32|i32|u32)\\b)`));
+          if (sm) {
+            const fullTy = sm[2];
+            const sc = sm[3] || fullTy;
+            const one = sc === 'f32' ? '1.0' : sc === 'u32' ? '1u' : '1i';
+            const zero = sc === 'f32' ? '0.0' : sc === 'u32' ? '0u' : '0i';
+            const pad = fullTy.startsWith('vec3') ? `, ${one}` : fullTy.startsWith('vec2') ? `, ${zero}, ${one}` : `, ${zero}, ${zero}, ${one}`;
+            wideFs = wideFs.replace(sm[0], `${sm[1]}vec4<${sc}>`);
+            const retRe = new RegExp(`return\\s+${fsRetStructName}\\(([^,)]+)\\);`, 'g');
+            wideFs = wideFs.replace(retRe, `return ${fsRetStructName}(vec4<${sc}>($1${pad}));`);
+          }
+        }
+        if (wideFs !== fsWgsl) {
+          fsMod = this.#device.createShaderModule({code: wideFs});
+          fsWgsl = wideFs;
         }
       }
     }
@@ -3023,7 +3062,12 @@ export class WebGPUVk {
               }
               tag = `IS${imgId}:${sk}`;
             } else if (wantDepthTex) {
-              const needDimSub = wantDim && ((wantDim === '2d-array' && (img.isCube || img.arrayLayers === 1)) || (wantDim === '2d' && (img.isCube || img.arrayLayers > 1)));
+              const needDimSub = wantDim && (
+                (wantDim === '2d-array' && (img.isCube || img.arrayLayers === 1)) ||
+                (wantDim === '2d' && (img.isCube || img.arrayLayers > 1)) ||
+                (wantDim === 'cube-array' && (img.arrayLayers || 1) >= 6) ||
+                (wantDim === 'cube' && !img.isCube && (img.arrayLayers || 1) >= 6)
+              );
               if (needDimSub) {
                 const sk = `D:${wantDim}:${baseMip}:${baseLayer}`;
                 if (!img.subViews) img.subViews = new Map();
@@ -3962,7 +4006,7 @@ export class WebGPUVk {
         const view = dv();
         const p = descPtr >>> 0;
         const flags = view.getUint32(p + 28, true);
-        const numVB = Math.min(view.getUint32(p + 32, true), 8);
+        const numVB = Math.min(view.getUint32(p + 32, true), 16);
         const numVA = Math.min(view.getUint32(p + 36, true), 16);
         const vkVertFmt = f => {
           switch (f) {
