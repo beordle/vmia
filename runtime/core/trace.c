@@ -303,6 +303,7 @@ const char *linux_syscall_name(GuestMachine machine, uint64_t number, unsigned *
         case 138: name = "fstatfs"; cat = TRACE_CAT_FS; break;
         case 157: name = "prctl"; cat = TRACE_CAT_PROC; break;
         case 158: name = "arch_prctl"; cat = TRACE_CAT_PROC; break;
+        case 154: name = "modify_ldt"; cat = TRACE_CAT_MEM; break;
         case 186: name = "gettid"; cat = TRACE_CAT_PROC; break;
         case 132: name = "utime"; cat = TRACE_CAT_FS; break;
         case 201: name = "time"; cat = TRACE_CAT_SYS; break;

@@ -201,6 +201,9 @@ typedef struct {
     // set_thread_area (`set`) and get_thread_area of `thread`: its IA-32 TLS entries
     // (x86_shadow_tls_area), the descriptor already copied in. Returns what the call returns.
     int64_t (*tls_area)(LinuxGuestThread *thread, int set, LinuxUserDesc *desc);
+    // modify_ldt of `thread`'s address space (x86_shadow_modify_ldt): read up to `size` bytes of
+    // the table into `bytes` (`desc` NULL), or write `desc`. Optional.
+    int64_t (*modify_ldt)(LinuxGuestThread *thread, const LinuxUserDesc *desc, int old_mode, void *bytes, size_t size);
     // Optional: an executable private mapping of a file was made (linux_shadow_mapped_file).
     void (*mapped_file)(LinuxEngineSpace *engine, uint64_t start, uint64_t size, uint64_t offset,
                         const X86FileIdentity *file);

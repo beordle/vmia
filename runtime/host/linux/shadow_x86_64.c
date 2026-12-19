@@ -1172,8 +1172,9 @@ static void worker_context(GuestContext *regs, LinuxGuestThread *thread, X86Thre
 }
 
 static void engine_context(X86ThreadState *state, LinuxGuestThread *thread, const GuestContext *regs) {
-    x86_shadow_load_context(state, regs);
     state->fs_base = thread->guest_fs; // arch_prctl(ARCH_SET_FS)
+    x86_shadow_load_context(state, regs); // an FS selector the context changes brings its base
+    thread->guest_fs = state->fs_base;
 }
 
 static void safe_point(X86ThreadState *state, const X86ShadowSignal *signal) {
@@ -1632,6 +1633,18 @@ static int64_t shadow_tls_area(LinuxGuestThread *thread, int set, LinuxUserDesc 
     return result;
 }
 
+static int64_t shadow_modify_ldt(LinuxGuestThread *thread, const LinuxUserDesc *desc, int old_mode, void *bytes,
+                                 size_t size) {
+    X86ThreadState *state = &shadow_of(thread)->state;
+    X86TlsDescriptor ldt = desc ? (X86TlsDescriptor){.entry = desc->entry, .base = desc->base, .limit = desc->limit,
+                                                      .flags = desc->flags}
+                                : (X86TlsDescriptor){0};
+    state->fs_base = thread->guest_fs;
+    int64_t result = x86_shadow_modify_ldt(state, desc ? &ldt : NULL, old_mode, bytes, size);
+    thread->guest_fs = state->fs_base;
+    return result;
+}
+
 static void shadow_thread_bases(LinuxGuestThread *thread, int set, uint64_t base[2]) {
     X86ThreadState *state = &shadow_of(thread)->state;
     state->fs_base = thread->guest_fs;
@@ -1645,7 +1658,7 @@ void linux_shadow_mapped_file(LinuxEngineSpace *space, uint64_t start, uint64_t 
 }
 
 // LinuxEngine.exec: the program the engine translated goes.
-static void shadow_exec(LinuxEngineSpace *space) { x86_shadow_reset_all(space->shadow); }
+static void shadow_exec(LinuxEngineSpace *space) { x86_shadow_exec(space->shadow); }
 
 const LinuxEngine linux_shadow_engine = {
     .name = "x86-64",
@@ -1667,6 +1680,7 @@ const LinuxEngine linux_shadow_engine = {
     .arch_prctl = shadow_arch_prctl,
     .thread_bases = shadow_thread_bases,
     .tls_area = shadow_tls_area,
+    .modify_ldt = shadow_modify_ldt,
     .mapped_file = linux_shadow_mapped_file,
 };
 

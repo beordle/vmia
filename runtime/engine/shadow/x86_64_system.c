@@ -35,6 +35,7 @@
 #include "../../arch/x86_64/bcd.h"
 #include "../../arch/x86_64/compat.h"
 #include "../../abi/guest_abi.h"
+#include "../../abi/x86_64/user_desc.h"
 
 #include <string.h>
 
@@ -289,6 +290,21 @@ static void segment_branch(Insn *insn) {
     state->saved_rip = target;
 }
 
+int x86_shadow_selector_base(const X86ThreadState *state, uint16_t selector, uint64_t *base) {
+    *base = 0;
+    if (!(selector & 0xfffcu)) return 0; // a null selector
+    switch (selector | 3u) { // any RPL: the segments' DPL is 3
+    case USER32_CS: case USER_DS: case USER_CS: case CPUNODE: return 0;
+    default: break;
+    }
+    // The table bit: the address space's LDT (modify_ldt); else the thread's GDT TLS entries.
+    if (selector & 4u) return x86_shadow_ldt_base(state, (unsigned)selector >> 3, base);
+    unsigned slot = (selector >> 3) - X86_TLS_FIRST;
+    if (slot >= 3 || !state->compat_tls[slot][2]) return -1;
+    *base = state->compat_tls[slot][0];
+    return 0;
+}
+
 static int load_segment(Insn *insn, uint64_t selector, unsigned index) {
     selector &= 0xffffu;
     if (index == 1 || index >= 6) {
@@ -299,22 +315,13 @@ static int load_segment(Insn *insn, uint64_t selector, unsigned index) {
         selector_fault(insn, (uint16_t)selector);
         return -1;
     }
-    if (selector & 0xfffcu) {
-        uint64_t base = 0;
-        switch (selector | 3u) { // any RPL: the segments' DPL is 3
-        case USER32_CS: case USER_DS: case USER_CS: case CPUNODE: break;
-        default: {
-            unsigned slot = (selector >> 3) - X86_TLS_FIRST;
-            if ((selector & 4u) || slot >= 3 || !insn->state->compat_tls[slot][2]) {
-                selector_fault(insn, (uint16_t)selector);
-                return -1;
-            }
-            base = insn->state->compat_tls[slot][0];
-        }
-        }
-        if (index == 4) insn->state->fs_base = base;
-        if (index == 5) insn->state->gs_base = base;
+    uint64_t base;
+    if (x86_shadow_selector_base(insn->state, (uint16_t)selector, &base)) {
+        selector_fault(insn, (uint16_t)selector);
+        return -1;
     }
+    if (index == 4) insn->state->fs_base = base;
+    if (index == 5) insn->state->gs_base = base;
     insn->state->segment_selectors[index] = (uint16_t)selector;
     return 0;
 }
@@ -716,14 +723,13 @@ int64_t x86_shadow_tls_area(X86ThreadState *state, int set, X86TlsDescriptor *de
         for (slot = 0; slot < 3 && state->compat_tls[slot][2]; ++slot) {}
         if (slot == 3) return -LINUX_ESRCH;
     }
-    int empty = !desc->base && !desc->limit && (desc->flags == 0 || desc->flags == 0x28);
-    if (slot < 0 || slot >= 3 ||
-        (!empty && (!(desc->flags & 1u) || (desc->flags & ~0x7fu) || (desc->flags & 0x26u))))
-        return -LINUX_EINVAL;
+    int empty = x86_user_desc_empty(desc->base, desc->limit, desc->flags);
+    if (slot < 0 || slot >= 3 || !x86_user_desc_tls_okay(desc->base, desc->limit, desc->flags)) return -LINUX_EINVAL;
     desc->entry = X86_TLS_FIRST + (int32_t)slot;
     state->compat_tls[slot][0] = desc->base;
     state->compat_tls[slot][1] = desc->limit;
-    state->compat_tls[slot][2] = empty ? 0 : desc->flags;
+    // The fields alone (get_thread_area gives back no padding), and 0 for an empty entry.
+    state->compat_tls[slot][2] = empty ? 0 : desc->flags & X86_DESC_FIELDS;
     // As Linux's set_tls_desc and its reload of the segments: an FS or GS that names the entry
     // takes its new base now (a clone child's GS, which CLONE_SETTLS gives its own descriptor).
     for (unsigned index = 4; index <= 5; ++index) {

@@ -1580,7 +1580,8 @@ static GuestSyscallResult prctl_ia32(Ia32 *c) {
     SAME(386, rseq, 334, 0)                                                                           \
     CONV(421, rt_sigtimedwait_time64, 128)                                                            \
     SAME(441, epoll_pwait2, 441, S(0))                                                                \
-    SAME(452, fchmodat2, 452, S(0))
+    SAME(452, fchmodat2, 452, S(0)) \
+    SAME(123, modify_ldt, 154, S(0))
 
 enum { IA32_NUMBERS = 467 };
 

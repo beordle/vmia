@@ -353,6 +353,17 @@ typedef struct {
 // memory: the caller copied the descriptor in and copies it out. Entry -1 allocates a free entry,
 // whose number set_thread_area writes back to desc->entry. 0, -EINVAL or -ESRCH.
 int64_t x86_shadow_tls_area(X86ThreadState *state, int set, X86TlsDescriptor *desc);
+// modify_ldt(2) on the local descriptor table of the thread's address space, as Linux's
+// arch/x86/kernel/ldt.c, without guest memory. Reading (`desc` NULL) copies up to `size` bytes of
+// the table's descriptors to `bytes` and returns how many there are (0 for no table); the caller
+// fills the rest of the guest's buffer with zeros. Writing installs `desc` (a user_desc, flags as
+// X86TlsDescriptor's, bit 7 `lm`), in the old mode (func 1) or the new (0x11): 0 or -EINVAL. An FS
+// or GS that selects the entry keeps its base until it is loaded again, as on Linux.
+int64_t x86_shadow_modify_ldt(X86ThreadState *state, const X86TlsDescriptor *desc, int old_mode, void *bytes,
+                              size_t size);
+// The guest of the space runs a new program (execve): its translations go, and its LDT, which
+// Linux's new mm does not have.
+void x86_shadow_exec(X86ShadowSpace *engine);
 // The translation of the block at state->saved_rip, translating it first if needed, for the thread
 // to go on there, as after a system call or when it starts: where the guest cannot execute, the
 // host's safe_point gets SIGSEGV for it (when there is one). From then on the engine lists the

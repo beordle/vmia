@@ -188,6 +188,11 @@ typedef struct HostTask {
     // IA-32's set_thread_area (`set`) and get_thread_area on the calling thread's TLS entries, the
     // descriptor copied in by core/ (core/syscall_ia32.c). Returns what the call returns. Optional.
     int64_t (*tls_area)(struct KernelTask *task, int set, LinuxUserDesc *desc);
+    // The calling process's local descriptor table (modify_ldt; core/syscall.c checks the call and
+    // copies guest memory): read up to `size` bytes of its descriptors into `bytes` and return how
+    // many it has (`desc` NULL), or write `desc`, in the old mode (`old_mode`) or the new. Optional:
+    // without it modify_ldt is ENOSYS.
+    int64_t (*modify_ldt)(struct KernelTask *task, const LinuxUserDesc *desc, int old_mode, void *bytes, size_t size);
     // prlimit64(2) of the calling process (pid 0 or its own), for a worker that keeps limits of
     // its own; without it core/ answers as Linux's defaults.
     int64_t (*prlimit)(struct KernelTask *task, const uint64_t args[6]);

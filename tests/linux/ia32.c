@@ -54,7 +54,7 @@ enum {
     NR_get_thread_area = 244, NR_clock_gettime = 265, NR_clock_getres = 266, NR_statfs64 = 268,
     NR_utimes = 271, NR_waitid = 284, NR_fstatat64 = 300, NR_pselect6 = 308, NR_ppoll = 309,
     NR_timerfd_create = 322, NR_timerfd_settime = 325, NR_timerfd_gettime = 326,
-    NR_utime = 30, NR_select = 82, NR_uname = 122, NR_personality = 136, NR_process_vm_readv = 347,
+    NR_clone = 120, NR_exit = 1, NR_utime = 30, NR_select = 82, NR_uname = 122, NR_personality = 136, NR_process_vm_readv = 347,
     NR_preadv2 = 378, NR_arch_prctl = 384, NR_rt_sigtimedwait_time64 = 421,
 };
 
@@ -564,6 +564,32 @@ static void more(void) {
     struct { uint32_t base, len; } local = {(uint32_t)(uintptr_t)copy, 8}, remote = {(uint32_t)(uintptr_t)source, 8};
     check(SYS(NR_process_vm_readv, getpid(), (long)&local, 1, (long)&remote, 1, 0) == 8 && !strcmp(copy, "remote!"),
           "process_vm_readv: 32-bit iovecs");
+
+    // A user_desc's padding above its fields is never read (bionic's __init_user_desc leaves its
+    // stack there), and a data segment that expands down (contents 1) is a TLS entry too.
+    struct { int32_t entry; uint32_t base, limit, flags; } tls = {-1, 0x12345000, 0xfffff, 0xf2e1f053};
+    check(SYS(NR_set_thread_area, (long)&tls) == 0 && tls.entry >= 12 && tls.entry <= 14,
+          "set_thread_area: padding in the flags, contents 1");
+    struct { int32_t entry; uint32_t base, limit, flags; } back = {tls.entry, 0, 0, 0xffffffff};
+    check(SYS(NR_get_thread_area, (long)&back) == 0 && back.base == 0x12345000 && back.limit == 0xfffff &&
+              back.flags == 0x53,
+          "get_thread_area: the fields alone");
+    struct { int32_t entry; uint32_t base, limit, flags; } code = {tls.entry, 0x1000, 0xfffff, 0x55};
+    check(SYS(NR_set_thread_area, (long)&code) == -EINVAL, "set_thread_area: no code segment");
+    // A child of clone(CLONE_SETTLS) with the same padding: without CLONE_VM it runs on as a fork does.
+    tls.base = 0x23456000;
+    long clone_child = SYS(NR_clone, 0x80000 | SIGCHLD, 0, 0, (long)&tls, 0);
+    if (!clone_child) {
+        struct { int32_t entry; uint32_t base, limit, flags; } mine = {tls.entry, 0, 0, 0};
+        SYS(NR_get_thread_area, (long)&mine);
+        SYS(NR_exit, mine.base == 0x23456000 && mine.flags == 0x53 ? 0 : 1);
+    }
+    status = 0;
+    check(clone_child > 0 && waitpid((pid_t)clone_child, &status, 0) == clone_child && WIFEXITED(status) &&
+              !WEXITSTATUS(status),
+          "clone(CLONE_SETTLS): padding in the flags");
+    tls.base = tls.limit = tls.flags = 0;
+    check(SYS(NR_set_thread_area, (long)&tls) == 0, "set_thread_area: an empty descriptor frees the entry");
 
     check(SYS(NR_arch_prctl, 0x1002, 0) == -EINVAL, "arch_prctl: no ARCH_SET_FS for IA-32");
     check(SYS(NR_arch_prctl, 0x1011, 0) == 1, "arch_prctl: ARCH_GET_CPUID");

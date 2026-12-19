@@ -42,25 +42,14 @@ from pack_rootfs import pack_rootfs
 
 state = Path(sys.argv[1])
 root = state / 'root'
-# 64-bit only: the 32-bit zygote and its x86 ABI are not run (refactor/43-android-devices.md).
-system = state / 'system/build.prop'
-text = system.read_text()
-text = text.replace('ro.product.cpu.abilist=x86_64,x86', 'ro.product.cpu.abilist=x86_64')
-text = text.replace('ro.product.cpu.abilist32=x86', 'ro.product.cpu.abilist32=')
-system.write_text(text)
 for name in ('default.prop', 'build.prop'):
     path = state / 'vendor' / name
     text = path.read_text()
-    text = text.replace('ro.zygote=zygote64_32', 'ro.zygote=zygote64')
-    text = text.replace('ro.vendor.product.cpu.abilist=x86_64,x86', 'ro.vendor.product.cpu.abilist=x86_64')
-    text = text.replace('ro.vendor.product.cpu.abilist32=x86', 'ro.vendor.product.cpu.abilist32=')
     text = text.replace('ro.product.first_api_level=29', 'ro.product.first_api_level=27')
     if name == 'build.prop':
         text += ('\nro.hardware.egl=swiftshader\nro.hardware.gralloc=redroid\n'
                  'ro.hardware.vulkan=pastel\ndebug.stagefright.ccodec=1\n')
     path.write_text(text)
-primary = (root / 'init.zygote64_32.rc').read_text().split('service zygote_secondary ', 1)[0]
-(root / 'init.zygote64.rc').write_text(primary)
 pack_rootfs(root, state / 'init.pack', ['.'])
 PY
 "$vmia" run --name redroid \

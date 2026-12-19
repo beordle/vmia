@@ -171,6 +171,7 @@
 #include "core/task/inprocess.h"
 #include "core/task/task.h"
 #include "core/task/timer.h"
+#include "abi/x86_64/user_desc.h"
 #include "core/task/vdso.h"
 #include "../core/fs/builtin.h"
 #include "../host/posix/dir_fs.h"
@@ -898,9 +899,8 @@ static int clone_tls(WorkerProcess *self, const KernelCloneArgs *request, LinuxU
     if (request->flags & KERNEL_CLONE_VFORK) return 0;
     if (guest_copy_in(&self->space.memory, request->tls, desc, sizeof(*desc))) return -LINUX_EFAULT;
     // Linux's child takes the entry the descriptor names; it allocates none (-1 is EINVAL). The
-    // descriptor is one set_thread_area takes (x86_shadow_tls_area): empty, or 32-bit data.
-    int empty = !desc->base && !desc->limit && (desc->flags == 0 || desc->flags == 0x28);
-    if (desc->entry < 12 || desc->entry > 14 || (!empty && (!(desc->flags & 1u) || (desc->flags & ~0x7fu) || (desc->flags & 0x26u))))
+    // descriptor is one set_thread_area takes (x86_shadow_tls_area): Linux's tls_desc_okay.
+    if (desc->entry < 12 || desc->entry > 14 || !x86_user_desc_tls_okay(desc->base, desc->limit, desc->flags))
         return -LINUX_EINVAL;
     *ia32 = 1;
     return 0;
@@ -1573,6 +1573,11 @@ static int64_t task_arch_prctl(KernelTask *task, uint64_t code, uint64_t address
     return worker.engine->arch_prctl(&task_thread(task)->guest, code, address);
 }
 #if !defined(__aarch64__)
+static int64_t task_modify_ldt(KernelTask *task, const LinuxUserDesc *desc, int old_mode, void *bytes, size_t size) {
+    return worker.engine->modify_ldt ? worker.engine->modify_ldt(&task_thread(task)->guest, desc, old_mode, bytes, size)
+                                     : -LINUX_ENOSYS;
+}
+
 static int64_t task_tls_area(KernelTask *task, int set, LinuxUserDesc *desc) {
     return worker.engine->tls_area ? worker.engine->tls_area(&task_thread(task)->guest, set, desc) : -LINUX_ENOSYS;
 }
@@ -1590,6 +1595,7 @@ static const HostTask host_task = {
     .set_tid_address = task_set_tid_address, .arch_prctl = task_arch_prctl, .thread_bases = task_thread_bases,
 #if !defined(__aarch64__)
     .tls_area = task_tls_area,
+    .modify_ldt = task_modify_ldt,
 #endif
     .usage = usage, .test_handle = test_handle, .clone_fs_vfork = 1,
 };

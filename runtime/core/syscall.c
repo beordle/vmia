@@ -157,6 +157,37 @@ static int64_t arch_prctl_guest(KernelTask *task, const uint64_t args[6]) {
     return tasks->arch_prctl ? tasks->arch_prctl(task, args[0], args[1]) : -LINUX_ENOSYS;
 }
 
+// modify_ldt(func, ptr, bytecount), as Linux's arch/x86/kernel/ldt.c: the table is the host's
+// (HostTask.modify_ldt), the checks of the call and guest memory core's. Its result is an int in
+// the register's low half, not sign-extended (Linux's `return (unsigned int)ret`).
+static int64_t modify_ldt_guest(KernelTask *task, const uint64_t args[6]) {
+    enum { LDT_ENTRY_SIZE = 8, LDT_ENTRIES = 8192, READ = 0, WRITE_OLD = 1, READ_DEFAULT = 2, WRITE = 0x11 };
+    const HostTask *tasks = tasks_of(task);
+    const GuestMemory *memory = task->process->memory;
+    int func = (int)(uint32_t)args[0];
+    uint64_t ptr = args[1], count = args[2];
+    int64_t result;
+    if (!tasks->modify_ldt) result = -LINUX_ENOSYS;
+    else if (func == READ) {
+        if (count > LDT_ENTRY_SIZE * LDT_ENTRIES) count = LDT_ENTRY_SIZE * LDT_ENTRIES;
+        unsigned char *table = count ? calloc(1, (size_t)count) : NULL; // what the table lacks reads as zeros
+        int64_t have = count && !table ? -LINUX_ENOMEM : tasks->modify_ldt(task, NULL, 0, table, (size_t)count);
+        if (have <= 0) result = have; // no table: 0, and nothing written
+        else result = guest_copy_out(memory, ptr, table, (size_t)count) ? -LINUX_EFAULT : (int64_t)count;
+        free(table);
+    } else if (func == READ_DEFAULT) {
+        static const unsigned char zeros[128];
+        if (count > sizeof(zeros)) count = sizeof(zeros);
+        result = guest_copy_out(memory, ptr, zeros, (size_t)count) ? -LINUX_EFAULT : (int64_t)count;
+    } else if (func == WRITE_OLD || func == WRITE) {
+        LinuxUserDesc desc;
+        if (count != sizeof(desc)) result = -LINUX_EINVAL;
+        else if (guest_copy_in(memory, ptr, &desc, sizeof(desc))) result = -LINUX_EFAULT;
+        else result = tasks->modify_ldt(task, &desc, func == WRITE_OLD, NULL, 0);
+    } else result = -LINUX_ENOSYS;
+    return (int64_t)(uint32_t)result;
+}
+
 // getrlimit, setrlimit and prlimit64 (`args` as prlimit64's), the worker's where it keeps limits
 // of its own (HostTask.prlimit): -ENOSYS otherwise.
 static int64_t host_prlimit(KernelTask *task, const uint64_t args[6]) {
@@ -1548,6 +1579,7 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task,
     case 326: return (GuestSyscallResult){.value = file_call(task, KFILE_COPY_FILE_RANGE, args)};
     case 221: return (GuestSyscallResult){.value = file_call(task, KFILE_FADVISE, args)};
     case 158: return (GuestSyscallResult){.value = arch_prctl_guest(task, args)};
+    case 154: return (GuestSyscallResult){.value = modify_ldt_guest(task, args)};
     case 165: return (GuestSyscallResult){.value = file_call(task, KFILE_MOUNT, args)};
     case 166: return (GuestSyscallResult){.value = file_call(task, KFILE_UMOUNT, args)};
     case 188: case 189: case 190: case 191: case 192: case 193: case 194: case 195: case 196: case 197:

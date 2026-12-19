@@ -1802,6 +1802,8 @@ enum {
     ASHMEM_SET_PROT = 0x40087705, ASHMEM_GET_PROT = 0x7706,
     ASHMEM_PIN = 0x40087707, ASHMEM_UNPIN = 0x40087708,
     ASHMEM_GET_PIN_STATUS = 0x7709, ASHMEM_PURGE = 0x770a,
+    // A 32-bit process's numbers for the two whose size is a long (Linux's compat_ashmem_ioctl).
+    ASHMEM_SET_SIZE_COMPAT = 0x40047703, ASHMEM_SET_PROT_COMPAT = 0x40047705,
 };
 
 void kernel_ashmem_stat(KernelStat *out) {
@@ -1886,6 +1888,9 @@ int64_t kernel_ashmem_ioctl(const GuestFdResource *resource, const GuestMemory *
                             uint32_t request, uint64_t argument) {
     TmpFile *file = resource->metadata;
     KernelTmpFs *fs = file->fs;
+    if (kernel_compat_call(kernel_current))
+        request = request == ASHMEM_SET_SIZE_COMPAT ? ASHMEM_SET_SIZE
+                : request == ASHMEM_SET_PROT_COMPAT ? ASHMEM_SET_PROT : request;
     // Guest memory is copied before the lock is taken and after it is let go, never under it: a page
     // of a shared mapping of a tmpfs file may be one that is held only once touched, whose fault
     // takes this lock (kernel_tmpfs_touch).

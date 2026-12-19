@@ -115,6 +115,12 @@ fi
 "$zig" cc -target x86-linux-musl -O1 -static "$here/park.c" -o "$out/ia32_park"
 "$zig" cc -target x86-linux-musl -O1 -static "$here/spawn.c" -o "$out/ia32_spawn"
 "$zig" cc -target x86-linux-musl -O1 -static "$here/exec_wait.c" -o "$out/ia32_exec_wait"
+# modify_ldt and LDT selectors (ART's x86 thread register), for both kinds of program.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/ldt.c" -o "$out/ldt"
+"$zig" cc -target x86-linux-musl -O1 -static "$here/ldt.c" -o "$out/ia32_ldt"
+# ashmem and binder from a 32-bit program: ashmem's compat ioctl numbers (no host kernel has
+# ashmem to compare with, as for android-devices).
+"$zig" cc -target x86-linux-musl -O1 -static "$here/../android/devices.c" -o "$out/ia32_android_devices"
 # Blocking reads and writes that wait and are woken (runtime/refactor/34-wasm.md, section 7).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/park.c" -o "$out/park"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/net_park.c" -o "$out/net_park"
@@ -477,6 +483,7 @@ expect shadow-pidfd 0 timeout 60 $run --root / "$out/pidfd"
 expect shadow-ptrace 0 timeout 60 $run --root / "$out/ptrace"
 expect shadow-ptrace-syscall 0 timeout 60 $run --root / "$out/ptrace_syscall"
 expect shadow-android-devices 0 timeout 30 $run --root / "$out/android-devices"
+expect shadow-ia32-android-devices 0 timeout 30 $run --root / "$out/ia32_android_devices"
 expect shadow-android-binder-interrupt 0 timeout 30 $run --root / "$out/android-binder-interrupt"
 expect shadow-android-binder-isolation 0 timeout 30 $run --root / "$out/android-binder-isolation"
 expect shadow-android-clone-thread-files 0 timeout 30 $run --root / "$out/android-clone-thread-files"
@@ -1322,7 +1329,15 @@ if selected ia32; then
 fi
 expect ia32 0 $run --root / "$out/ia32"
 expect_line ia32 stdout PASSED
-for test_name in ia32 ia32-park ia32-exec-wait; do
+expect ldt-native 0 "$out/ldt"
+expect ldt 0 $run --root / "$out/ldt"
+expect_line ldt stdout PASSED
+if selected ldt && ! cmp -s "$out/ldt-native.out" "$out/ldt.out"; then
+    printf 'ldt: FAILED (output differs from the host kernel'"'"'s)\n'
+    diff "$out/ldt-native.out" "$out/ldt.out" | head -n 10 | sed 's/^/    /'
+    failed="$failed ldt-output"
+fi
+for test_name in ia32 ia32-park ia32-exec-wait ia32-ldt; do
     binary=$(printf '%s' "$test_name" | tr - _)
     [ "$test_name" = ia32 ] || expect "$test_name" 0 $run --root / "$out/$binary"
     selected "$test_name" || continue

@@ -204,6 +204,7 @@
     A64(fadvise64, 223, FILE, 0)                                                   \
     BOTH(tee, 276, 77, FD, 0)                                                      \
     X86(arch_prctl, 158, MMR, 0)                                                   \
+    X86(modify_ldt, 154, MMR, 0)                                                   \
     BOTH(set_tid_address, 218, 96, MMR, 0)                                         \
     BOTH(set_robust_list, 273, 99, MMR, 0)                                         \
     BOTH(get_robust_list, 274, 100, MMR, 0)                                        \

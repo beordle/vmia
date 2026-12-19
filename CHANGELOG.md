@@ -32,7 +32,8 @@ The first public development line. Everything below is new to users of this repo
 - 32-bit x86 (IA-32) Linux programs in an x86-64 instance on the Linux host, as Linux's
   `IA32_EMULATION` runs them: `int $0x80` system calls with IA-32 numbers and structures converted
   once in core, IA-32 signal frames and vDSO, TLS through `set_thread_area`; an Android image's
-  32-bit half (`zygote_secondary`, the media services) runs. Not yet on macOS, Windows or
+  32-bit half (`zygote_secondary`, the media services) runs: `modify_ldt` and LDT selectors (32-bit
+  ART's thread register), and ashmem's 32-bit ioctl numbers. Not yet on macOS, Windows or
   WebAssembly, and a snapshot is refused while one runs (`runtime/refactor/57-ia32.md`).
 - The instance's own system clock: a guest with `CAP_SYS_TIME` sets the wall clock
   (`clock_settime`, `settimeofday`) and the time zone for every process of its instance, never the
