@@ -16,12 +16,14 @@ The first public development line. Everything below is new to users of this repo
 
 ### Added
 
-- An instance's screen on Linux: `vmia run --gui=screen=WxH,wayland=off` (with `headless,` or on X11)
-  gives the guest a framebuffer, `/dev/fb0`, shown in a window of the host's display, and a
-  multi-touch screen, `/dev/input/event0` (evdev, protocol B), that the window's pointer drives.
-  ReDroid 10 draws its UI there through its own gralloc and is operated by tapping and swiping, no
-  adb (`tests/android/run_redroid_shadow.sh` with `VMIA_ANDROID_SCREEN=720x1280`). macOS, Windows
-  and the browser page do not have it yet.
+- An instance's screen: `vmia run --gui=screen=WxH,wayland=off` (with `headless,` or on the host's
+  window system) gives the guest a framebuffer, `/dev/fb0`, shown in a window of the host's display,
+  and a multi-touch screen, `/dev/input/event0` (evdev, protocol B), that the window's pointer drives,
+  and on a touchscreen each finger. ReDroid 10 draws its UI there through its own gralloc and is
+  operated by tapping and swiping, no adb (`tests/android/run_redroid_shadow.sh` with
+  `VMIA_ANDROID_SCREEN=720x1280`). On Linux (X11, headless), the browser page
+  (`?gui=COMMAND&gui-settings=screen=WxH,wayland=off`: the page's touches are fingers, a finger keeps
+  its slot), Windows (run under wine only) and macOS (compiled only).
 - Supplementary groups up to Linux's 65536 (`NGROUPS_MAX`), where there were 32: `setgroups`,
   `getgroups`, `/proc/PID/status`, fork, threads, `execve` and snapshots keep them; more than 65536
   is `EINVAL`. `/proc/PID/status` shows `Groups:` as Linux does when there are none (a space).

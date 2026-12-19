@@ -1083,13 +1083,49 @@ python3 -B tests/elf-runtime/ios_navigation.py settings.png general.png back.png
 
 - `--gui=screen=WxH` 给实例一块屏幕（`run_gui_parse`，`core/instance/run_spec.h`：逗号分隔，一个词是显示
   `headless`，`screen=WxH`，`wayland=on|off`；没有 Wayland 的客体用 `wayland=off`，不建 `/run/vmia/wayland-0`，
-  也不设 `WAYLAND_DISPLAY`）。宿主能不能给屏幕由 `RunHost.gui_screen` 说，今天只有 Linux。
-- `display/screen.c`：在宿主的显示上开一个固定大小的窗口（`DISPLAY_SCREEN_WINDOW`），每 16 ms 看一次像素，变了
-  才换成 HAL 的 B,G,R,X 交给 `win_present_argb`；窗口上的左键按下是一根手指，按着移动是滑动，松开或离开窗口是抬起
-  （`kernel_touch_report`）。别的窗口的事件照旧交给 Wayland 合成器。
-- 宿主：Linux 的 X11 显示（`display_x11.c`；libX11 在 worker 进沙箱之前载入，`linux_gui_prepare`）和无头显示
-  （`display_headless.c`：`--debug gui-dump-png=FILE` 把每帧写成 PNG，`--debug gui-tap=X,Y` 在第一帧后点一下，
-  都在沙箱之前打开文件）。
-- 验证：检查 L 的 `shadow-android-screen`（无头）；手动在 Xvfb 上用 XTest 点 ReDroid 的图标打开应用。
-- 没做的：macOS（Cocoa）、Windows、WebAssembly 页面的显示没有接屏幕窗口（只编译过，`gui_screen` 为 false）；
-  多点触摸只能由宿主的触摸事件给，现在的宿主只有指针，所以总是一根手指；窗口不能缩放，HiDPI 没处理。
+  也不设 `WAYLAND_DISPLAY`）。宿主能不能给屏幕由 `RunHost.gui_screen` 说：Linux、WebAssembly（x86-64、AArch64）、
+  Windows（x64、ARM64）、macOS（两个 worker）都给。
+- 分层。`display/gui.c`（`DisplayGui`）是 `--gui` 在任何宿主上给实例的东西，只写一次：按设置建 Wayland 合成器
+  （`/run/vmia` 和 socket）和实例的屏幕（`kernel_screen_create`，在客体运行之前），两者都画到宿主的
+  `HostDisplayHal`；宿主的输入按窗口分路：屏幕窗口（`DISPLAY_SCREEN_WINDOW`）的给屏幕，别的给合成器；
+  `display_gui_dispatch` 是合成器的一轮加屏幕的刷新。宿主的 runner 只挑 HAL、跑循环：`gui_linux.c`（X11、无头）、
+  `gui_win32.c`（Win32、无头，窗口在 runner 自己的线程上建，消息队列属于它）、`gui_darwin.c`（Cocoa、无头、iOS 的
+  外来 HAL）、WebAssembly 的 worker（`wasm_x86_64.c`、`wasm_aarch64.c` 的 `start_display`，每步 `display_gui_dispatch`）。
+  原来四份各自建 `/run/vmia` 和合成器的代码合成了这一份。
+- `display/screen.c`：在宿主的显示上开一个固定大小的窗口，每 16 ms 看一次像素，变了才换成 HAL 的 B,G,R,X 交给
+  `win_present_argb`。手指：宿主触摸屏的每根手指（`HostDisplayCallbacks.on_touch`，`DISPLAY_TOUCH_DOWN/MOTION/UP/
+  CANCEL`，按宿主给的 id）是一根手指，指针的左键按下是另一根（按着移动是滑动，松开或离开窗口是抬起）；每根手指
+  从按下到抬起留在它按下时的槽里（`kernel_touch_report` 的 `points[i]` 就是槽 i）。
+- 手指落在别的窗口（Wayland 客户端的）上：合成器没有 wl_touch，`gui.c` 把第一根手指（没有别的手指按着时按下的
+  那根）当指针（移动、左键），其余的不给。
+- 宿主：
+  - Linux 的 X11 显示（`display_x11.c`；libX11 在 worker 进沙箱之前载入，`linux_gui_prepare`）和无头显示
+    （`display_headless.c`：`--debug gui-dump-png=FILE` 把每帧写成 PNG，`--debug gui-tap=X,Y` 在第一帧后点一下，
+    都在沙箱之前打开文件）。
+  - 浏览器页面：`?gui=COMMAND&gui-settings=SETTINGS` 是 `vmia run --gui=SETTINGS ... COMMAND`，例如
+    `gui-settings=screen=480x800,wayland=off`。屏幕窗口和别的窗口一样由 `desktop.mjs` 摆放（第一个在 48,48）、
+    由 `screen.mjs` 画。输入用 Pointer Events：`pointerType` 是 `touch` 的每个 `pointerId` 是一根手指（`touch`
+    消息，`#screen` 设 `touch-action: none`，浏览器不拿去滚动缩放），鼠标和笔是指针。`desktop.mjs` 把手指交给它
+    按下时所在的窗口（`vmia.touch` → `vmia_display_touch` → `on_touch`）；第一根手指像指针按下一样把窗口提到最前，
+    客户端要求拖动窗口（`xdg_toplevel.move`）时由它拖。
+  - Windows（`display_win32.c`）：鼠标的 `WM_MOUSEMOVE`、按键消息（按下时先报位置，`SetCapture` 让窗口外松开也
+    收到）；触摸屏的手指是 Windows 8 的 `WM_POINTERDOWN/UPDATE/UP`（`GetPointerType` 是 `PT_TOUCH` 的，id 是
+    指针 id，`POINTER_MESSAGE_FLAG_CANCELED` 是 CANCEL），自己处理了 `DefWindowProc` 就不再把它变成鼠标消息；
+    `GetPointerType` 等按名字取，没有时只有鼠标。
+  - macOS（`display_cocoa.m`）：没有改；屏幕窗口是 HAL 的一个普通窗口，鼠标是指针。Mac 没有触摸屏
+    （触控板的 NSTouch 是间接的，不当手指）。
+- 验证：
+  - Linux：检查 L 的 `shadow-android-screen`、`shadow-android-screen-frame`（无头）；手动在 Xvfb 上用 XTest 点
+    ReDroid 的图标打开应用。
+  - 浏览器页面：检查 H 的 `instanceScreen`（`tests/web/page.mjs`，无头 Chromium）：`tests/android/screen.c` 画的
+    红蓝出现在页面上，鼠标点一下是触摸屏上的一次点击（"screen ok"）；用 DevTools 协议的
+    `Input.dispatchTouchEvent` 按下两根手指、先抬第一根再抬第二根，客体看到两个槽、第二根留在原槽（"fingers ok"）。
+    Firefox、WebKit 只跑鼠标那半（发触摸靠 Chromium 的协议）；真触摸屏、Safari 没试过。
+  - Windows：只在 wine 下跑过（检查 S，`tools/wine_smoke.sh`，有 Xvfb 时）：engine-test 版的 worker 在 wine 画进
+    自己的 Xvfb 的 Win32 窗口里显示 `screen.c` 的红蓝（64x48，位置和大小都对），`tests/windows/xscreen.py` 找到红色、
+    用 XTest 点一下，客体收到点击（"screen ok"）。这一条走的是鼠标；`WM_POINTER` 的触摸 wine 不产生，只编译过；真
+    Windows 上没跑过。原来 `--gui` 在实例打开之前启动（`host/win32/guest.c`），合成器那时不碰实例，屏幕要碰：
+    现在在进程加入实例之后（`start_guest`、`restore_guest` 的 `start_display`）。
+  - macOS：只编译过（检查 B、G）；没在 Mac 上跑过。
+- 没做的：窗口不能缩放，HiDPI 没处理（屏幕窗口按 1 倍呈现）；没有按键（返回、音量）；Windows 的触摸、真 Windows、
+  Mac 上的屏幕没有跑过；页面上的屏幕窗口和别的窗口一样摆在 48,48，不按页面大小缩放（大屏幕在小页面上看不全）。

@@ -178,7 +178,10 @@ macOS x86_64、Windows 和 WebAssembly 上这些修复只编译过，未运行 R
   读少于一个事件 EINVAL，空时 EAGAIN 或阻塞，读者落后整个环时先给 `SYN_DROPPED`；写入的事件和宿主的一样
   进事件环（同 Linux 的 `evdev_write`）。事件先过输入核心的过滤（`input_handle_event`：值没变的 ABS/KEY 不发，
   `SYN_REPORT` 只在这一帧有变化时发）。
-- 宿主只交原语：`kernel_touch_report(instance, points, count)`，一帧里按下的点（槽 = 手指序号，跟踪号递增）。
+- 宿主只交原语：`kernel_touch_report(instance, points, count)`，一帧里每个槽的点（`points[i]` 是槽 i，`down` 说有没有
+  手指；跟踪号递增）。手指从按下到抬起留在它按下时的槽里，别的手指来去不动它（同触屏驱动的 `input_mt_assign_slots`），
+  所以第一根抬起、第二根还按着时，第二根的槽和跟踪号不变。单点模拟（`BTN_TOUCH`、`ABS_X/Y`）跟最早按下的手指
+  （跟踪号最小，按其范围取模），同 `input_mt_report_pointer_emulation`。
 
 **设备节点。** devfs 生成 `fb0`、`input/`、`input/event0`（0666，同 `dri/renderD128`），在第一个进程之前就有：VMIA
 的 inotify 还是桩，`ueventd`/EventHub 靠启动时扫描找到它。init 的 `rm -rf /dev/input` 失败无害，随后 `mkdir`
@@ -190,7 +193,8 @@ fb；`ro.hardware.gatekeeper=redroid` 保住 gatekeeper），不改任何二进�
 
 **检查。** `tests/android/screen.c`（L）：原生没有 `/dev/fb0` 时跳过（77；有 fb 的机器不跑，免得画到真屏幕上）；
 vmia 下检查 ioctl、mmap 边界、画左红右蓝、`pread` 读回，evdev 的 ioctl、点击的两帧（位置、结束时跟踪号 -1、
-`CLOCK_MONOTONIC` 时间戳）、多个读者、独占、写入注入和过滤。无头显示把帧写成 PNG（`--debug gui-dump-png`），
+`CLOCK_MONOTONIC` 时间戳）、多个读者、独占、写入注入和过滤。`fingers` 模式（检查 H，浏览器页面的两个触点）：两根手指
+各占一个槽、跟踪号不同，第一根抬起时第二根留在原槽、原跟踪号，单点模拟跟着最早的手指。无头显示把帧写成 PNG（`--debug gui-dump-png`），
 `tests/android/screen_png.py` 读回颜色；`--debug gui-tap=X,Y` 在第一帧出来后点一下，走的是宿主指针的同一条路。
 
 **实测（x86-64 Linux 容器，手动）。** 无头显示和 Xvfb 上的 X11 窗口各启动一次 ReDroid：launcher 和 systemui 画对；
@@ -200,8 +204,8 @@ Home 回桌面，上滑打开应用抽屉，再点 Settings 打开设置。
 **尚未做的。** 快照：屏幕的文件打开时快照拒绝（像素和事件环不保存）。fork 后子进程与父进程共享描述的读游标
 （Linux 的游标属于 `evdev_client`，即打开的文件描述，这一点相同），但游标存在打开描述的进程本地对象里，跨进程
 的共享描述各读各的。没有 sysfs（`/sys/class/input`、`/sys/class/graphics`）和 uevent；没有按键（返回、音量），
-没有鼠标滚轮；只有一块屏幕，大小在启动时定，不能旋转。只接了 Linux worker 的 X11 和无头显示；macOS、Windows、
-WebAssembly 的显示没有接（它们的 `RunHost.gui_screen` 为 false，`--gui=screen=` 被拒绝）。
+没有鼠标滚轮；只有一块屏幕，大小在启动时定，不能旋转。屏幕在每个宿主的显示上都有（`40-display.md` 第 8 节）：
+Linux 的 X11 和无头显示、浏览器页面（检查 H 跑过）、Windows（wine 下的情况见那一节）、macOS（只编译过）。
 
 ## I/O 优先级
 
