@@ -353,7 +353,7 @@ static void scan_eh_frame(const unsigned char *sec, size_t sec_size, uint64_t se
     free(cies);
 }
 
-static int add_elf_units(const char *spec) {
+static int add_elf_units(const char *spec, int window_key) {
     char *path = strdup(spec);
     if (!path) return -1;
     int has_base = 0;
@@ -437,7 +437,21 @@ static int add_elf_units(const char *spec) {
         uint64_t so = p_offset & ~UINT64_C(4095);
         uint64_t sl = ((p_vaddr + p_filesz - sv) + UINT64_C(4095)) & ~UINT64_C(4095);
         uint64_t start = sv + load_bias;
-        ShadowShareRegionKey key = shadow_share_content_key(&content, start, sl, so);
+        ShadowShareRegionKey key;
+        if (window_key) {
+            unsigned char *wbuf = calloc(1, (size_t)sl);
+            if (!wbuf) { free(file); return -1; }
+            if (so < fsize) {
+                uint64_t avail = fsize - so;
+                memcpy(wbuf, file + so, (size_t)(avail < sl ? avail : sl));
+            }
+            ShadowContentIdentity wcontent = {.size = sl};
+            sha256(wbuf, (size_t)sl, wcontent.sha256);
+            free(wbuf);
+            key = shadow_share_content_key(&wcontent, start, sl, 0);
+        } else {
+            key = shadow_share_content_key(&content, start, sl, so);
+        }
         segs[seg_count++] = (ExecSeg){.vaddr = sv, .len = sl, .file_off = so, .key = key};
     }
 
@@ -525,7 +539,12 @@ static void consider(const char *path) {
     struct stat st;
     if (stat(path, &st) || !S_ISREG(st.st_mode)) return;
     int wanted = 0;
-    for (size_t r = 0; r < region_count; ++r) wanted |= !region_bytes[r] && regions[r].key.identity[0] == (uint64_t)st.st_size;
+    for (size_t r = 0; r < region_count; ++r) {
+        if (region_bytes[r]) continue;
+        const ShadowShareRegionKey *k = &regions[r].key;
+        if (k->identity[0] == (uint64_t)st.st_size || (k->origin == k->start && k->identity[0] == k->end - k->start))
+            wanted = 1;
+    }
     if (!wanted) return;
     FILE *in = fopen(path, "rb");
     if (!in) return;
@@ -538,17 +557,51 @@ static void consider(const char *path) {
     int matched = 0;
     for (size_t r = 0; r < region_count; ++r) {
         const ShadowShareRegionKey *key = &regions[r].key;
+        if (region_bytes[r]) continue;
         ShadowShareRegionKey mine = shadow_share_content_key(&content, key->start, key->end - key->start,
                                                              key->start - key->origin);
-        if (region_bytes[r] || !same_region(&mine, key)) continue;
-        // The region as the guest maps it: the file from start - origin, zeros past its end.
-        uint64_t length = key->end - key->start, from = key->start - key->origin;
-        unsigned char *bytes = calloc(1, (size_t)length);
-        if (!bytes) continue;
-        if (from < size) memcpy(bytes, file + from, (size_t)(size - from < length ? size - from : length));
-        region_bytes[r] = bytes;
-        regions[r].bytes = bytes;
-        matched = 1;
+        if (same_region(&mine, key)) {
+            // The region as the guest maps it: the file from start - origin, zeros past its end.
+            uint64_t length = key->end - key->start, from = key->start - key->origin;
+            unsigned char *bytes = calloc(1, (size_t)length);
+            if (!bytes) continue;
+            if (from < size) memcpy(bytes, file + from, (size_t)(size - from < length ? size - from : length));
+            region_bytes[r] = bytes;
+            regions[r].bytes = bytes;
+            matched = 1;
+            continue;
+        }
+        // Match window-keyed ELF PT_LOAD PF_X segments (origin == start, identity[0] == length).
+        if (key->origin == key->start && key->identity[0] == key->end - key->start &&
+            size >= 64 && !memcmp(file, "\x7f" "ELF", 4) && file[4] == 2) {
+            const unsigned char *u = (const unsigned char *)file;
+            uint64_t e_phoff = elf_u64(u + 32);
+            uint16_t e_phentsize = elf_u16(u + 54), e_phnum = elf_u16(u + 56);
+            if (e_phoff && e_phentsize >= 56 && e_phoff <= size && (uint64_t)e_phnum <= (size - e_phoff) / e_phentsize) {
+                uint64_t length = key->end - key->start;
+                for (uint16_t i = 0; i < e_phnum; ++i) {
+                    const unsigned char *ph = u + e_phoff + (size_t)i * e_phentsize;
+                    if (elf_u32(ph) != 1u || !(elf_u32(ph + 4) & 1u)) continue;
+                    uint64_t p_offset = elf_u64(ph + 8), p_vaddr = elf_u64(ph + 16), p_filesz = elf_u64(ph + 32);
+                    uint64_t sv = p_vaddr & ~UINT64_C(4095), so = p_offset & ~UINT64_C(4095);
+                    uint64_t sl = ((p_vaddr + p_filesz - sv) + UINT64_C(4095)) & ~UINT64_C(4095);
+                    if (sl != length) continue;
+                    unsigned char *bytes = calloc(1, (size_t)sl);
+                    if (!bytes) break;
+                    if (so < size) memcpy(bytes, u + so, (size_t)(size - so < sl ? size - so : sl));
+                    ShadowContentIdentity wcontent = {.size = sl};
+                    sha256(bytes, (size_t)sl, wcontent.sha256);
+                    ShadowShareRegionKey wmine = shadow_share_content_key(&wcontent, key->start, sl, 0);
+                    if (same_region(&wmine, key)) {
+                        region_bytes[r] = bytes;
+                        regions[r].bytes = bytes;
+                        matched = 1;
+                        break;
+                    }
+                    free(bytes);
+                }
+            }
+        }
     }
     files_matched += (size_t)matched;
     if (matched) printf("vmia-aot-build: %s\n", path);
@@ -780,7 +833,12 @@ int main(int argc, char **argv) {
         else if (!strcmp(arg, "--root") && i + 1 < argc) root = argv[++i];
         else if (!strcmp(arg, "--elf") && i + 1 < argc) {
             const char *spec = argv[++i];
-            if (add_elf_units(spec)) return 1;
+            if (add_elf_units(spec, 0)) return 1;
+            if (elfs < 64) elf_files[elfs] = spec;
+            ++elfs;
+        } else if (!strcmp(arg, "--elf-window") && i + 1 < argc) {
+            const char *spec = argv[++i];
+            if (add_elf_units(spec, 1)) return 1;
             if (elfs < 64) elf_files[elfs] = spec;
             ++elfs;
         } else if (!strcmp(arg, "--cpu") && i + 1 < argc) options.cpu = argv[++i];

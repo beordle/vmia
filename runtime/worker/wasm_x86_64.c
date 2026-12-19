@@ -740,7 +740,7 @@ static void aot_module_set_ready(AotImage *im, uint32_t local, uint32_t base, in
     im->modules[local].base = base;
     if (base) {
         ++aot.loaded;
-        if (async_ready) {
+        if (async_ready && im != &aot.images[0]) {
             // Async WebAssembly.compile() finished after jumps[] may have been refilled with older
             // Tier-1 fragments: bump generation + retire_gen so the new Tier-2 module takes over.
             ++aot.generation;
@@ -1360,6 +1360,21 @@ static void profile_window(const GuestRegion *r, uint64_t pc, uint64_t *start, s
     }
     *start = r->start.value + offset;
     *length = (size_t)size;
+}
+
+static int aot_images_cover_window(uint64_t pc, int compat) {
+    uint64_t want = compat ? 1 : 0;
+    for (size_t i = aot.image_count; i-- > 0;) {
+        const AotImage *im = &aot.images[i];
+        if (im->retired || !im->fingerprint) continue;
+        for (uint32_t j = 0; j < im->image.header->region_count; ++j) {
+            const ShadowShareRegionKey *k = &im->image.regions[j];
+            if (k->kind == SHADOW_SHARE_CONTENT && k->origin == k->start &&
+                k->identity[5] == want && pc >= k->start && pc < k->end)
+                return 1;
+        }
+    }
+    return 0;
 }
 
 // Registers an anonymous/JIT executable region so its hot blocks can be compiled by AOT/JIT.
@@ -1997,7 +2012,7 @@ static int module_regions_mapped(const WasmProcess *self, AotImage *im, uint32_t
 
 // Bulk-populates empty jump-cache slots for ready modules in `region` of `im` (refactor/30 / 6e6a94af).
 static void aot_prefill_region(WasmProcess *self, AotImage *im, uint32_t region) {
-    if (!region || region > im->image.header->region_count) return;
+    if (!region || region > im->image.header->region_count || im->module_count > 16) return;
     const ShadowShareRegionKey *key = &im->image.regions[region - 1];
     const ShadowShareEntry *entries = im->image.entries;
     size_t n = im->image.header->entry_count;
@@ -2097,6 +2112,10 @@ static uint32_t aot_function(WasmProcess *self, uint64_t pc, int compat) {
         return fn;
     }
     AotMapping *m = mapping_at(self, pc, compat);
+    if (!m && tls_worker_id == 0 && self->space.memory.lazy && aot.image_count &&
+        aot_images_cover_window(pc, compat)) {
+        m = jit_register_region(self, pc, compat);
+    }
     if (!m) {
         aot_mt_unlock();
         return 0;
