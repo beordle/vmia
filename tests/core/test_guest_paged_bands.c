@@ -357,7 +357,7 @@ int main(void) {
     CHECK_EQ(guest_paged_own(o, CHUNK, PAGE), (uint64_t)PAGE);
     ((unsigned char *)o->slot[1])[0] = 5;
     CHECK_EQ(guest_paged_map(w, CHUNK, CHUNK, RW), 0);
-    CHECK_EQ(guest_paged_fork(w, o, CHUNK, CHUNK, 0), 0);
+    CHECK_EQ(guest_paged_fork(w, o, CHUNK, CHUNK), 0);
     CHECK_EQ(w->slot[1], o->slot[1]);
     guest_paged_unmap(w, CHUNK + 2 * PAGE, PAGE);
     limit = in_use();

@@ -480,6 +480,7 @@ tests/linux/share.c                 LS
 tests/linux/big_reservation.c       V
 tests/linux/known_failures.sh       LS
 tests/linux/chain_owner.c           V
+tests/linux/fork_after_write.c      V
 tests/linux/*                       LK
 tests/leak/*                        K
 tests/ubsan/*                       K

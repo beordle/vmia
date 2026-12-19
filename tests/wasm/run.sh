@@ -246,6 +246,9 @@ mkdir -p "$out/written"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$repo/tests/linux/lazy_memory.c" -o "$out/written/lazy_memory"
 # Shared and private memory in one chunk (tests/linux/mixed_chunks.c; core/mm/guest_paged_apart.h).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$repo/tests/linux/mixed_chunks.c" -o "$out/written/mixed_chunks"
+# What the parent writes after fork, clone and clone3 is its own (tests/linux/fork_after_write.c;
+# refactor/34-wasm.md, section 4.0.1: the translations it held before the fork go).
+"$zig" cc -target x86_64-linux-musl -O1 -static "$repo/tests/linux/fork_after_write.c" -o "$out/written/fork_after_write"
 # Code made hot without end, as a JIT makes it (tests/wasm/jit_churn.c; refactor/39-aot.md, section 10.14).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$repo/tests/wasm/jit_churn.c" -o "$out/written/jit_churn"
 # Reservations of terabytes that allow nothing, held at once, used in part, forked and moved
@@ -299,6 +302,7 @@ written_native "$out/want-fetch" "$out/written/insn_fetch"
 written_native "$out/want-protection" "$out/written/page_protection"
 written_native "$out/want-lazy" "$out/written/lazy_memory"
 written_native "$out/want-mixed" "$out/written/mixed_chunks"
+written_native "$out/want-fork-write" "$out/written/fork_after_write"
 written_native "$out/want-reservation" "$out/written/big_reservation"
 written_native "$out/want-remap" "$out/written/remap_file" "$out/written/big" "$out/written/tmp"
 # In the interpreter and with the profile: code written over, and a file mapping's growth, which the
@@ -314,6 +318,7 @@ written_others() { # the rest, in this $mode
     written_check 'page protection' "$out/want-protection" /page_protection
     written_check 'memory not written, copy on write' "$out/want-lazy" /lazy_memory
     written_check 'shared and private pages in one chunk' "$out/want-mixed" /mixed_chunks
+    written_check 'what the parent writes after a fork' "$out/want-fork-write" /fork_after_write
     written_check 'terabytes reserved' "$out/want-reservation" /big_reservation
 }
 written_others

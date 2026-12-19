@@ -1,6 +1,7 @@
 #!/bin/sh
 # Prepares a portable Alpine 3.21.3 rootfs (x86_64 or aarch64) with vmia's bare-syscall
-# libEGL/libGLESv2 drivers (/usr/lib/vmia) and test fixtures (gl_triangle, audio_beep, counter, threads_test, mm_churn).
+# libEGL/libGLESv2 drivers (/usr/lib/vmia) and test fixtures (gl_triangle, audio_beep, counter, threads_test, mm_churn,
+# spawn_big).
 #
 # Usage:
 #   sh tests/matrix/prepare_rootfs.sh OUT_DIR x86_64|aarch64
@@ -80,6 +81,8 @@ cp -a "$OUT/guest-gles/$ARCH/lib"*.so* "$ROOTFS/usr/lib/vmia/"
     "$ROOT/tests/matrix/threads_test.c" -lpthread -o "$ROOTFS/usr/bin/threads_test"
 "$ZIG" cc -target "$TARGET" -fPIE -pie -O2 -Wall -Wextra -Werror \
     "$ROOT/tests/matrix/mm_churn.c" -lpthread -o "$ROOTFS/usr/bin/mm_churn"
+"$ZIG" cc -target "$TARGET" -fPIE -pie -O2 -Wall -Wextra -Werror \
+    "$ROOT/tests/matrix/spawn_big.c" -lpthread -o "$ROOTFS/usr/bin/spawn_big"
 "$ZIG" cc -target "$TARGET" -fPIE -pie -O2 -Wall -Wextra -Werror \
     "$ROOT/tests/wasm/nommu_mmap_test.c" -o "$ROOTFS/usr/bin/nommu_mmap_test"
 "$ZIG" cc -target "$TARGET" -fPIE -pie -O2 -Wall -Wextra -Werror -Wno-sign-compare \

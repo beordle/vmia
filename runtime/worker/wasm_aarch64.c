@@ -105,6 +105,7 @@ typedef struct WasmA64Thread {
     uint64_t clear_child_tid;
     int parked;
     int held;
+    int quiescing; // its fork keeps the process's other threads out of guest code (fork_quiesce)
     struct WasmA64Thread *next_gone;
 } WasmA64Thread;
 
@@ -121,6 +122,7 @@ struct WasmA64Process {
     int ended;
     int exit_code;
     _Atomic uint64_t generation;
+    WasmQuiesce quiesce; // its threads in guest code, and a fork that keeps them out (fork_quiesce)
     uint64_t serial;
     // Dynamic Wasm AOT state (shared worker/wasm_aot_rt.h)
     WasmAotJumps jumps;
@@ -562,6 +564,8 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
     const int slice_limit = use_aot ? AOT_SLICE_BLOCKS : SLICE_BLOCKS;
     for (int blocks = 0; end < 0 && blocks < slice_limit && !atomic_load_explicit(&worker.finished, memory_order_acquire);
          ++blocks) {
+        // In guest code until wasm_guest_leave (worker/wasm_x86_64.c's run_slice_on, fork_quiesce).
+        wasm_guest_enter(&self->quiesce);
         uint64_t pc = t->s.pc;
         IrExit exit;
         int ran = 1;
@@ -628,6 +632,7 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
             }
             if (kind == 0) kind = exit.kind == IR_EXIT_JUMP ? AARCH64_EXIT_MISS : aarch64_cpu_exit(&t->s, &exit);
         }
+        wasm_guest_leave(&self->quiesce);
 
         if (kind == AARCH64_EXIT_SYSCALL) {
             save_regs(t);
@@ -889,15 +894,7 @@ static int64_t fork_process(KernelTask *task, const uint64_t args[6]) {
     };
     if (!task->regs) return -LINUX_ENOSYS;
     save_regs(thread_of(task));
-    WasmA64Process *self = thread_of(task)->process;
-#ifdef __wasm_atomics__
-    // The process's other threads run on, on other workers, with translations of its pages: the
-    // fork leaves the pages it writes as they are (host/nommu/paged_space.h).
-    self->space.fork_keeps_written = self->live_threads > 1;
-#endif
-    int64_t result = kernel_inprocess_fork(&worker.inprocess, task, &request, (int32_t)args[5]);
-    self->space.fork_keeps_written = 0;
-    return result;
+    return kernel_inprocess_fork(&worker.inprocess, task, &request, (int32_t)args[5]);
 }
 
 static int64_t clone_thread(KernelTask *task, const uint64_t args[6]) {
@@ -949,9 +946,30 @@ static int64_t task_futex(KernelTask *task, const uint64_t args[6]) {
     return kernel_futex_op_tid(&self->futexes, &self->space.memory, args, NULL, (uint32_t)task->tid);
 }
 
+// HostTask.fork_quiesce and .fork_resume: as worker/wasm_x86_64.c's (refactor/34-wasm.md 4.0.1).
+static int fork_quiesce(KernelTask *task) {
+    WasmA64Thread *t = thread_of(task);
+    if (t->process->live_threads > 1) {
+        kernel_block_begin(task);
+        wasm_quiesce_begin(&t->process->quiesce);
+        kernel_block_end(task);
+        t->quiescing = 1;
+    }
+    return 1;
+}
+
+static void fork_resume(KernelTask *task) {
+    WasmA64Thread *t = thread_of(task);
+    atomic_fetch_add_explicit(&t->process->generation, 1, memory_order_release);
+    if (t->quiescing) wasm_quiesce_end(&t->process->quiesce);
+    t->quiescing = 0;
+}
+
 static const HostTask host_task = {
     .clone_thread = clone_thread,
     .fork = fork_process,
+    .fork_quiesce = fork_quiesce,
+    .fork_resume = fork_resume,
     .execve = exec_program,
     .futex = task_futex,
     .set_tid_address = task_set_tid_address,

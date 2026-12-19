@@ -386,28 +386,16 @@ static int mapped_outside(const GuestPaged *window, uint64_t chunk, uint64_t low
     return (in_slot(window, chunk, low, high) & GUEST_WINDOW_PAGE_MAPPED) != 0;
 }
 
-int guest_paged_fork(GuestPaged *child, GuestPaged *parent, uint64_t start, uint64_t size, int keep_written) {
+int guest_paged_fork(GuestPaged *child, GuestPaged *parent, uint64_t start, uint64_t size) {
     uint64_t shift = child->view.shift, bytes = chunk_bytes(child), end = start + size;
     for (uint64_t chunk = start >> shift; size && chunk <= (end - 1) >> shift; ++chunk) {
         uint64_t low = chunk << shift, from = start > low ? start : low, to = end < low + bytes ? end : low + bytes;
         uintptr_t theirs = parent->slot[chunk], ours = child->slot[chunk];
         if (theirs == ours || !theirs) continue; // the same chunk already, or nothing to copy
-        // A page the parent writes in place (writable, its own): a translation of it that another
-        // thread of the parent took before would outlive a share, and write the chunk the child
-        // then holds too, or the one it is copied from (guest_paged.h).
-        int kept = keep_written && (in_slot(parent, chunk, 0, 0) & (GUEST_WINDOW_PAGE_WRITE | GUEST_WINDOW_PAGE_COPY)) ==
-                                       GUEST_WINDOW_PAGE_WRITE;
         if (theirs == parent->host->zero) { // zeroes
             int error = zero_range(child, from, to - from);
             if (error) return error;
-        } else if (kept && (!ours || ours == child->host->zero) && !mapped_outside(child, chunk, from, to)) {
-            // The parent's stays as it is; the child has a copy of its own of the whole chunk.
-            uintptr_t copy = child->host->copy(child->host->context, theirs);
-            if (!copy) return -LINUX_ENOMEM;
-            if (ours) let_go(child, ours);
-            child->slot[chunk] = copy;
-            settle(child, chunk);
-        } else if (!kept && (!ours || ours == child->host->zero) && !mapped_outside(child, chunk, from, to)) {
+        } else if ((!ours || ours == child->host->zero) && !mapped_outside(child, chunk, from, to)) {
             // Shared: what the child has of the chunk is all the parent's.
             parent->host->hold(parent->host->context, theirs);
             child->slot[chunk] = theirs;

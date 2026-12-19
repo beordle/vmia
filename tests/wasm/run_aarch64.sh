@@ -4,7 +4,8 @@
 #   2. Live snapshot (--snapshot-out / --snapshot-on-output) and restore (exact state continuation)
 #   3. With --mt: 4-thread parallel M:N execution on vmia-aarch64-mt.wasm (nproc > 1), and threads
 #      that map, protect and unmap memory beside others, and beside forks (tests/matrix/mm_churn.c;
-#      refactor/34-wasm.md section 4.0.1)
+#      refactor/34-wasm.md section 4.0.1), and a process with 1800 MiB written that forks beside a
+#      second thread (tests/matrix/spawn_big.c)
 #
 # Usage:
 #   sh tests/wasm/run_aarch64.sh [WASM_FILE] [--mt]
@@ -173,6 +174,8 @@ EOF
 "$zig" cc -target aarch64-linux-musl -static -O2 "$tmp/mt_test.c" -o "$tmp/root/bin/mt_test"
 "$zig" cc -target aarch64-linux-musl -static -O2 -Wall -Wextra -Werror -pthread "$repo/tests/matrix/mm_churn.c" \
     -o "$tmp/root/bin/mm_churn"
+"$zig" cc -target aarch64-linux-musl -static -O2 -Wall -Wextra -Werror -pthread "$repo/tests/matrix/spawn_big.c" \
+    -o "$tmp/root/bin/spawn_big"
 
 python3 -c "import sys; from pathlib import Path; sys.path.insert(0, '$repo/runtime/tools'); import pack_rootfs; pack_rootfs.pack_rootfs(Path('$tmp/root'), Path('$tmp/test.pack'), ['bin'])"
 
@@ -194,6 +197,10 @@ if [ "$mt" -eq 1 ]; then
         echo "$out_churn"
         test "$out_churn" = "MM_CHURN_OK $1"
     done
+    # 1800 MiB written and a second thread, then forks: shared, not copied (tests/matrix/spawn_big.c).
+    out_big=$(node "$repo/runtime/embed/js/node.mjs" --wasm "$wasm" --image test="$tmp/test.pack" run --root test /bin/spawn_big 1800 3 fork)
+    echo "$out_big"
+    test "$out_big" = "SPAWN_BIG_OK 1800 3"
     echo "PASS: tests/wasm/run_aarch64.sh --mt"
     exit 0
 fi

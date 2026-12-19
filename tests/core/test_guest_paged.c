@@ -174,7 +174,7 @@ int main(void) {
     Space b;
     space_init(&b, 2 * CHUNK, 3 * CHUNK);
     CHECK_EQ(guest_paged_map(&b.paged, 2 * CHUNK, 3 * CHUNK, RW), 0);
-    CHECK_EQ(guest_paged_fork(&b.paged, paged, 2 * CHUNK, 3 * CHUNK, 0), 0);
+    CHECK_EQ(guest_paged_fork(&b.paged, paged, 2 * CHUNK, 3 * CHUNK), 0);
     CHECK_EQ(takes, 3);
     CHECK_EQ(b.paged.slot[2], paged->slot[2]);
     CHECK_EQ(paged->store[2], 0);
@@ -211,44 +211,12 @@ int main(void) {
     guest_paged_destroy(&b.paged);
     free(b.tables);
 
-    // A fork while other threads of the parent run on (keep_written): chunk 2, which the parent
-    // writes in place, stays as it is, store entry and all, for the translations they may hold;
-    // the child has a copy of it now. Chunk 4, which it does not write, is shared as before.
-    space_init(&b, 2 * CHUNK, 3 * CHUNK);
-    CHECK_EQ(guest_paged_map(&b.paged, 2 * CHUNK, CHUNK, RW), 0);
-    CHECK_EQ(guest_paged_map(&b.paged, 4 * CHUNK, CHUNK, GUEST_WINDOW_PAGE_READ), 0);
-    guest_paged_protect(paged, 4 * CHUNK, CHUNK, GUEST_WINDOW_PAGE_READ);
-    uintptr_t kept = paged->slot[2], read_only = paged->slot[4];
-    CHECK_EQ(paged->store[2], kept);
-    CHECK(!copy_bits(paged, 2) && !copy_bits(paged, 4));
-    int taken = takes;
-    CHECK_EQ(guest_paged_fork(&b.paged, paged, 2 * CHUNK, CHUNK, 1), 0);
-    CHECK_EQ(guest_paged_fork(&b.paged, paged, 4 * CHUNK, CHUNK, 1), 0);
-    CHECK_EQ(takes, taken + 1);
-    CHECK_EQ(paged->slot[2], kept);
-    CHECK_EQ(paged->store[2], kept);
-    CHECK(!copy_bits(paged, 2));
-    CHECK(b.paged.slot[2] != kept);
-    CHECK_EQ(b.paged.store[2], b.paged.slot[2]);
-    CHECK(!memcmp((const void *)b.paged.slot[2], (const void *)kept, CHUNK));
-    CHECK_EQ(b.paged.slot[4], read_only);
-    CHECK(copy_bits(paged, 4) && copy_bits(&b.paged, 4));
-    ((unsigned char *)kept)[5] = 11; // a write through a translation taken before: the parent's alone
-    CHECK_EQ(((unsigned char *)b.paged.slot[2])[5], 7);
-    unsigned char seen = 0;
-    CHECK_EQ(guest_copy_in(&b.memory, 2 * CHUNK + 5, &seen, 1), 0);
-    CHECK_EQ(seen, 7);
-    guest_paged_clear(&b.paged);
-    guest_paged_destroy(&b.paged);
-    free(b.tables);
-    guest_paged_protect(paged, 4 * CHUNK, CHUNK, RW);
-
     // A fork whose child has a page of its own in a chunk (outside what is copied): a copy of the part.
     space_init(&b, 2 * CHUNK, 3 * CHUNK);
     CHECK_EQ(guest_paged_map(&b.paged, 2 * CHUNK, PAGE, RW), 0); // the child's own page
     CHECK_EQ(guest_copy_out(&b.memory, 2 * CHUNK, &nine, 1), 0);
     CHECK_EQ(guest_paged_map(&b.paged, 2 * CHUNK + PAGE, CHUNK - PAGE, RW), 0);
-    CHECK_EQ(guest_paged_fork(&b.paged, paged, 2 * CHUNK + PAGE, CHUNK - PAGE, 0), 0);
+    CHECK_EQ(guest_paged_fork(&b.paged, paged, 2 * CHUNK + PAGE, CHUNK - PAGE), 0);
     CHECK(b.paged.slot[2] != paged->slot[2]);
     CHECK_EQ(((unsigned char *)b.paged.slot[2])[0], 9);
     CHECK_EQ(((unsigned char *)b.paged.slot[2])[PAGE], ((unsigned char *)paged->slot[2])[PAGE]);
@@ -347,7 +315,7 @@ int main(void) {
     Space c;
     space_init(&c, 12 * CHUNK, CHUNK);
     CHECK_EQ(guest_paged_map(&c.paged, 12 * CHUNK, 3 * PAGE, RW), 0);
-    CHECK_EQ(guest_paged_fork(&c.paged, &b.paged, 12 * CHUNK, 3 * PAGE, 0), 0);
+    CHECK_EQ(guest_paged_fork(&c.paged, &b.paged, 12 * CHUNK, 3 * PAGE), 0);
     CHECK_EQ(guest_paged_share(&c.paged, &b.paged, 12 * CHUNK + 3 * PAGE, 2 * PAGE, RW), 0);
     CHECK_EQ(guest_window_paged_host(&c.paged.view, 12 * CHUNK + 4 * PAGE), three + 2 * PAGE);
     CHECK_EQ(c.paged.slot[12], b.paged.slot[12]); // the private pages copied on write, as any
@@ -403,7 +371,7 @@ int main(void) {
     CHECK_EQ(takes, took);
     space_init(&b, 2 * CHUNK, CHUNK);
     CHECK_EQ(guest_paged_map(&b.paged, 2 * CHUNK, CHUNK, RW), 0);
-    CHECK_EQ(guest_paged_fork(&b.paged, paged, 2 * CHUNK, CHUNK, 0), 0);
+    CHECK_EQ(guest_paged_fork(&b.paged, paged, 2 * CHUNK, CHUNK), 0);
     CHECK_EQ(b.paged.slot[2], (uintptr_t)file);
     a.region = (GuestRegion){.start = {2 * CHUNK}, .size = CHUNK, .permissions = GUEST_READ | GUEST_WRITE};
     CHECK_EQ(guest_copy_in(&a.memory, 2 * CHUNK + 1000, in, sizeof in), 0);

@@ -351,6 +351,29 @@ void wasm_aot_jumps_destroy(WasmAotJumps *j);
 void *wasm_memory_hold(struct KernelProcess *process);
 void wasm_memory_release(void *held);
 
+// A process's threads in guest code, and a fork that keeps them out of it (refactor/34-wasm.md,
+// section 4.0.1). A thread's translations of guest addresses (the interpreter's TLB, the AOT
+// context's arena, TLB and caches) are checked against the process's generation only as it enters
+// guest code: a fork that shares chunks copy-on-write makes them stale, so it waits until no other
+// thread of the process runs guest code (wasm_quiesce_begin), keeps them out while it copies, and
+// bumps the generation before it lets them in again (wasm_quiesce_end), which they read after they
+// are in. Zeroed is ready. Under M:1 (no __wasm_atomics__) no other thread runs while a system call
+// does: these do nothing.
+typedef struct WasmQuiesce {
+    _Atomic uint32_t running; // threads between wasm_guest_enter and wasm_guest_leave
+    _Atomic uint32_t stopped; // 1 from wasm_quiesce_begin to wasm_quiesce_end
+} WasmQuiesce;
+// Before a thread runs guest code (and reads the process's generation for it): waits while a fork
+// keeps the threads out. Holds no lock; a thread that holds a lock or waits for one of a system
+// call's never calls it. Until wasm_guest_leave, before anything that may wait for a fork: a system
+// call, a signal's delivery, the slice's end.
+void wasm_guest_enter(WasmQuiesce *q);
+void wasm_guest_leave(WasmQuiesce *q);
+// From a system call, holding no lock (kernel_block_begin): one fork at a time; returns once no
+// other thread is in guest code, and keeps them out until wasm_quiesce_end.
+void wasm_quiesce_begin(WasmQuiesce *q);
+void wasm_quiesce_end(WasmQuiesce *q);
+
 // Guest code read, made into a module and put into a jump table, as one step with respect to what
 // the address space maps (refactor/39-aot.md, section 10.14): the address space of `process` held
 // as it is (wasm_memory_hold), the read side of its lock, which every mmap, munmap, mprotect and

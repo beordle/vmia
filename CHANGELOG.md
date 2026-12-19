@@ -199,8 +199,11 @@ The first public development line. Everything below is new to users of this repo
   threads' hot code interpreted (10 to 80 times slower) for the rest of the run.
 - In `vmia-mt.wasm` and `vmia-aarch64-mt.wasm`, a thread of a process whose other thread forks
   no longer loses what it writes to memory the fork shared with the child (seen as a call
-  returning to an earlier return address, `mmap` "returning" 0): a process with more than one
-  thread gives the child a copy of the memory it writes at the fork.
+  returning to an earlier return address, `mmap` "returning" 0): the fork waits until the
+  process's other threads are out of guest code, keeps them out until it returns and then makes
+  them drop what they had translated; the memory is still shared copy-on-write, not copied.
+- In `vmia.wasm` and `vmia-mt.wasm`, what a process writes after a fork made with `clone3` (glibc's
+  `posix_spawn`) is no longer seen by the child.
 - In the browser page, Node and `--debug interp`, `int n` for a vector a 64-bit process may not
   use reports the kernel's error code (`n << 3 | 2`), `int 4` is SIGSEGV after the instruction and
   `icebp` is SIGTRAP, as on Linux. Wine reads that error code (`dlls/ntdll/unix/signal_x86_64.c`,

@@ -284,6 +284,58 @@ void wasm_memory_release(void *held) {
     kernel_rwlock_read_unlock((KernelRwLock *)held);
 }
 
+// ---- A fork that keeps the other threads out of guest code (refactor/34-wasm.md 4.0.1) ----------
+//
+// Dekker's handshake, sequentially consistent on both sides: a thread counts itself in `running`,
+// then looks at `stopped`; a fork sets `stopped`, then looks at `running`. Either the thread sees the
+// fork and leaves again, or the fork sees the thread and waits for it to leave.
+
+void wasm_guest_enter(WasmQuiesce *q) {
+#ifdef __wasm_atomics__
+    for (;;) {
+        atomic_fetch_add_explicit(&q->running, 1, memory_order_seq_cst);
+        if (!atomic_load_explicit(&q->stopped, memory_order_seq_cst)) return;
+        wasm_guest_leave(q);
+        while (atomic_load_explicit(&q->stopped, memory_order_seq_cst))
+            __builtin_wasm_memory_atomic_wait32((int *)&q->stopped, 1, -1);
+    }
+#else
+    (void)q;
+#endif
+}
+
+void wasm_guest_leave(WasmQuiesce *q) {
+#ifdef __wasm_atomics__
+    if (atomic_fetch_sub_explicit(&q->running, 1, memory_order_seq_cst) == 1 &&
+        atomic_load_explicit(&q->stopped, memory_order_seq_cst))
+        __builtin_wasm_memory_atomic_notify((int *)&q->running, 1);
+#else
+    (void)q;
+#endif
+}
+
+void wasm_quiesce_begin(WasmQuiesce *q) {
+#ifdef __wasm_atomics__
+    for (uint32_t idle = 0; !atomic_compare_exchange_strong_explicit(&q->stopped, &idle, 1, memory_order_seq_cst,
+                                                                     memory_order_seq_cst);
+         idle = 0)
+        __builtin_wasm_memory_atomic_wait32((int *)&q->stopped, 1, -1); // another fork's
+    for (uint32_t in; (in = atomic_load_explicit(&q->running, memory_order_seq_cst)) != 0;)
+        __builtin_wasm_memory_atomic_wait32((int *)&q->running, (int)in, -1);
+#else
+    (void)q;
+#endif
+}
+
+void wasm_quiesce_end(WasmQuiesce *q) {
+#ifdef __wasm_atomics__
+    atomic_store_explicit(&q->stopped, 0, memory_order_seq_cst);
+    __builtin_wasm_memory_atomic_notify((int *)&q->stopped, INT32_MAX);
+#else
+    (void)q;
+#endif
+}
+
 // ---- Reading guest code for a module, and putting the module in (section 10.14) ------------------
 
 int wasm_aot_reading_begin(WasmAotReading *r, WasmAotJumps *j, struct KernelProcess *process, WasmJitDeps *deps) {

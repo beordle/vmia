@@ -359,18 +359,31 @@ static int64_t create_task(KernelTask *task, int kind, const uint64_t args[6], v
     return create ? create(task, args) : -LINUX_ENOSYS;
 }
 
+static int64_t clone_checked(KernelTask *task, KernelCloneArgs request, int kind);
+
 // clone, fork and vfork (sys_task.h). The host creates the task (HostTask.clone_thread, .fork
 // with KernelCloneArgs) and core/ writes the tids, the process table's (kernel_clone_task). A new thread runs no guest code before this returns in its parent, so
 // it finds them written; a new process writes its own CHILD_SETTID.
 int64_t kernel_clone_guest(KernelTask *task, KernelCloneArgs request, int kind) {
-    const GuestMemory *memory = task->process->memory;
-    int clone_fs_vfork = tasks_of(task)->clone_fs_vfork;
+    const HostTask *tasks = tasks_of(task);
     // A host that cannot run a child in the parent's memory (HostTask.clone_fs_vfork) runs a
     // vfork as a copy of the process: the child does what a vfork child may do (execve, _exit)
     // in its copy, and only the parent does not wait for it.
     const uint64_t vfork = KERNEL_CLONE_VM | KERNEL_CLONE_VFORK;
-    if (kind == KERNEL_TASK_PROCESS && !clone_fs_vfork && (request.flags & vfork) == vfork)
+    if (kind == KERNEL_TASK_PROCESS && !tasks->clone_fs_vfork && (request.flags & vfork) == vfork)
         request.flags &= ~vfork;
+    // A copy of the address space: the other threads stay out of guest code meanwhile, where the
+    // host needs it (HostTask.fork_quiesce).
+    int quiet = kind == KERNEL_TASK_PROCESS && !(request.flags & KERNEL_CLONE_VM) && tasks->fork_quiesce &&
+                tasks->fork_quiesce(task);
+    int64_t result = clone_checked(task, request, kind);
+    if (quiet) tasks->fork_resume(task);
+    return result;
+}
+
+// kernel_clone_guest's checks and the clone, its vfork flags settled.
+static int64_t clone_checked(KernelTask *task, KernelCloneArgs request, int kind) {
+    const GuestMemory *memory = task->process->memory;
     uint64_t flags = request.flags;
     int error = kernel_clone_check_namespaces(task, flags);
     if (error) return error;

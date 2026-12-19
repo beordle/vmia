@@ -188,6 +188,7 @@ typedef struct WasmThread {
     uint64_t aot_ctx_gen;
     uint32_t aot_jumps_gen;
     int aot_ctx_valid;
+    int quiescing; // its fork keeps the process's other threads out of guest code (fork_quiesce)
     NativeWasmSignal native_wasm_sigs[32];
     uint8_t native_wasm_sig_top;
     int native_wasm_restart;
@@ -222,6 +223,7 @@ struct WasmProcess {
     KernelFutexTable futexes; // its private futexes
     uint64_t serial;          // which process it is to the block cache (IrCacheHost.owner)
     _Atomic uint64_t generation; // the changes of its mappings (exec_invalidate), for the blocks kept
+    WasmQuiesce quiesce;      // its threads in guest code, and a fork that keeps them out (fork_quiesce)
     uint64_t ro_gen;          // bumped only when a mapping change overlaps an active RO dependency
     // Its code that the image made ahead of time has (or a profile records): mappings of files
     // known by their content, and where the blocks of the image are in the table (the jump cache).
@@ -3125,6 +3127,10 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
             atomic_store_explicit(&worker.preempt[wid], 0, memory_order_relaxed);
             break;
         }
+        // In guest code from here to wasm_guest_leave: a fork of another thread of the process waits
+        // for it to leave, and it waits here for such a fork to end, before it reads the generation
+        // its translations are checked against (fork_quiesce).
+        wasm_guest_enter(&self->quiesce);
         int a64 = is_aarch64(self);
         int compat = a64 ? 0 : (t->s.compat != 0);
         if (compat) t->s.rip = (uint32_t)t->s.rip;
@@ -3142,7 +3148,10 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
             int ran = 1;
             kind = aot_run(t, function, SLICE_BLOCKS - blocks, &ran);
             blocks += ran > 0 ? ran - 1 : 0;
-            if (worker.lazy_pending) break;
+            if (worker.lazy_pending) {
+                wasm_guest_leave(&self->quiesce);
+                break;
+            }
         } else if (!aot.off && !compat && tls_worker_id == 0 && !aot.profiling) {
             uint32_t live_fn = wasm_aot_jumps_lookup(&self->live_jumps, cur_pc);
             if (!live_fn && worker.deferred && self == worker.first && !a64)
@@ -3151,7 +3160,10 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
                 int ran = 1;
                 kind = live_aot_run(t, live_fn, WASM_AOT_SLICE_BLOCKS, &ran, a64_fault, &a64_fault_addr);
                 blocks += ran > 0 ? (ran < SLICE_BLOCKS ? ran - 1 : SLICE_BLOCKS - 1) : 0;
-                if (worker.lazy_pending) break;
+                if (worker.lazy_pending) {
+                    wasm_guest_leave(&self->quiesce);
+                    break;
+                }
             }
         }
         if (kind == AOT_INTERPRET) {
@@ -3161,6 +3173,7 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
             IrCache *cache = thread_cache();
             const IrInterpCode *code = block_at(self, cache, pc, compat);
             if (!code) {
+                wasm_guest_leave(&self->quiesce);
                 if (worker.lazy_pending) break;
                 fprintf(stderr, "vmia: no memory for the interpreter's block at %#llx\n", (unsigned long long)pc);
                 abort();
@@ -3223,8 +3236,12 @@ static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
                 kind = a64 ? wasm_dual_a64_exit(t->a64, &exit, a64_fault, &a64_fault_addr)
                            : (exit.kind == IR_EXIT_JUMP ? X86_EXIT_MISS : x86_cpu_exit(&t->s, &exit));
             }
-            if (worker.lazy_pending) break;
+            if (worker.lazy_pending) {
+                wasm_guest_leave(&self->quiesce);
+                break;
+            }
         }
+        wasm_guest_leave(&self->quiesce);
         if (a64) {
             if (kind == WASM_DUAL_A64_SYSCALL) {
                 save_regs(t);
@@ -4093,16 +4110,8 @@ static int64_t fork_process(KernelTask *task, const uint64_t args[6]) {
     KernelCloneArgs request = {.flags = args[0] & ~(uint64_t)(KERNEL_CLONE_VM | KERNEL_CLONE_VFORK),
                                .stack = args[1], .parent_tid = args[2], .child_tid = args[3], .tls = args[4]};
     if (!task->regs) return -LINUX_ENOSYS;
-    WasmProcess *self = thread_of(task)->process;
-    if (!self->native_wasm) save_regs(thread_of(task)); // the parent's registers as the call left them
-#ifdef __wasm_atomics__
-    // The process's other threads run on, on other workers, with translations of its pages: the
-    // fork leaves the pages it writes as they are (host/nommu/paged_space.h).
-    self->space.fork_keeps_written = self->live_threads > 1;
-#endif
-    int64_t result = kernel_inprocess_fork(&worker.inprocess, task, &request, (int32_t)args[5]);
-    self->space.fork_keeps_written = 0;
-    return result;
+    if (!thread_of(task)->process->native_wasm) save_regs(thread_of(task)); // the parent's registers as the call left them
+    return kernel_inprocess_fork(&worker.inprocess, task, &request, (int32_t)args[5]);
 }
 
 // clone of a thread: a new scheduler entry with the caller's registers, clone returning 0 on its
@@ -4171,9 +4180,35 @@ static int64_t task_futex(KernelTask *task, const uint64_t args[6]) {
     return kernel_futex_op_tid(&self->futexes, &self->space.memory, args, NULL, (uint32_t)task->tid);
 }
 
+// HostTask.fork_quiesce and .fork_resume (refactor/34-wasm.md section 4.0.1): the fork shares the
+// chunks the parent writes copy-on-write and clears their store entries, but the process's other
+// threads, on other workers (vmia-mt.wasm), hold translations of them (the interpreter's TLB, the
+// AOT context's arena and TLB) that they check against the generation only as they enter guest
+// code. The fork waits, holding no lock, until none of them runs guest code, keeps them out while
+// it copies, and bumps the generation before it lets them in: they drop what they hold. The
+// forking thread's own go at its next entry the same way, under M:1 too.
+static int fork_quiesce(KernelTask *task) {
+    WasmThread *t = thread_of(task);
+    if (t->process->live_threads > 1) {
+        kernel_block_begin(task);
+        wasm_quiesce_begin(&t->process->quiesce);
+        kernel_block_end(task);
+        t->quiescing = 1;
+    }
+    return 1;
+}
+
+static void fork_resume(KernelTask *task) {
+    WasmThread *t = thread_of(task);
+    atomic_fetch_add_explicit(&t->process->generation, 1, memory_order_release);
+    if (t->quiescing) wasm_quiesce_end(&t->process->quiesce);
+    t->quiescing = 0;
+}
+
 static const HostTask host_task = {
-    .clone_thread = clone_thread, .fork = fork_process, .execve = exec_program, .futex = task_futex,
-    .set_tid_address = task_set_tid_address, .arch_prctl = task_arch_prctl, .thread_bases = task_thread_bases,
+    .clone_thread = clone_thread, .fork = fork_process, .fork_quiesce = fork_quiesce, .fork_resume = fork_resume,
+    .execve = exec_program, .futex = task_futex, .set_tid_address = task_set_tid_address,
+    .arch_prctl = task_arch_prctl, .thread_bases = task_thread_bases,
 };
 
 // ---- The instance ---------------------------------------------------------------------------------

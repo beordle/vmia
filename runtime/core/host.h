@@ -174,6 +174,16 @@ typedef struct HostTask {
     // request, writes the tids and keeps the process table (kernel_clone_task).
     int64_t (*clone_thread)(struct KernelTask *task, const uint64_t args[6]);
     int64_t (*fork)(struct KernelTask *task, const uint64_t args[6]);
+    // Around a fork that copies the address space (a new process without CLONE_VM), from before
+    // core/ checks it to after `fork` returned: for a worker whose translations of guest addresses
+    // outlive a change of the tables they came from (vmia-mt.wasm, refactor/34-wasm.md section
+    // 4.0.1). fork_quiesce keeps the process's other threads out of guest code until fork_resume,
+    // which makes every thread drop the translations it took before, before it runs again. Called
+    // in the system call, with its locks held; it may let go of them while it waits
+    // (kernel_block_begin). fork_resume follows only a fork_quiesce that returned nonzero.
+    // Optional, both or neither.
+    int (*fork_quiesce)(struct KernelTask *task);
+    void (*fork_resume)(struct KernelTask *task);
     int64_t (*execve)(struct KernelTask *task, const uint64_t args[6]);
     // futex(2), but for the PI commands where core/ keeps the futex words (core/event/futex.h).
     int64_t (*futex)(struct KernelTask *task, const uint64_t args[6]);

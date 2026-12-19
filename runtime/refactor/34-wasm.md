@@ -85,8 +85,9 @@ guest 地址空间 4 GiB（`WASM_SPACE_BYTES`），按 64 KiB 的块（一个 wa
   都先 `guest_paged_own`：块不是独有就复制一块（零块的"复制"是拿一块干净的），再填表。
 - fork 不复制内容（`MmHost.copy`，`guest_paged_fork`）：子进程的 `slot` 指父进程的块，块的引用计数加一，两边的
   `store` 都置 0；谁先写谁复制。剩下最后一个持有者时不再复制，下次写只是把 `store` 填回来。子进程在同一块里还有
-  别的映射（比如 `MADV_WIPEONFORK` 的页）时，那一块退回到复制那一段。vmia-mt.wasm 里父进程还有别的线程在跑时，
-  父进程原地写的块不共用，子进程当场拷一份（`keep_written`，4.0.1 节）。
+  别的映射（比如 `MADV_WIPEONFORK` 的页）时，那一块退回到复制那一段。线程手里的翻译（解释器的 TLB、AOT 上下文）
+  在 fork 之后都作废：fork 结束前进程的代数加一；vmia-mt.wasm 里父进程别的线程在 fork 复制期间不跑 guest 代码
+  （`HostTask.fork_quiesce`，4.0.1 节）。
 - `MADV_DONTNEED` 盖住整块就换回零块、还掉原来的块；只盖一部分就清那几页。映射零页也一样。
 - 文件映射：镜像里的文件（`kernel_imagefs_contents`，字节在实例的整个生命期里不动也不变，`MmSource.lasting`）
   映射时，映射整块盖住、又整块在文件里的块直接**借**文件的字节（`guest_paged_borrow`：`slot` 就是文件字节的地址，
@@ -328,13 +329,36 @@ worker 自己也读这些：解释器和翻译出的代码走不了直接路径�
 `ret` 之后寄存器也对；出错的线程在辅助 worker 的解释器上，拷它栈顶那块的是别的线程（有一次是它自己）在
 `mmap` 系统调用里。
 
-现在 vmia-mt.wasm 的 `fork_process`（`worker/wasm_x86_64.c`、`wasm_aarch64.c`）在进程还有别的活线程
-（`live_threads > 1`）时，fork 期间置 `NommuSpace.fork_keeps_written`，`guest_paged_fork` 的 `keep_written`：
-父进程原地写的块（有可写的页、没有 COPY 的）不共用，子进程现在就拷一份，父进程的表一项不改，别的线程手里的写项
-仍然指着父进程自己的块。没有写项的块（只读的、已经 COPY 的；写项只在 `store` 非零时填）照旧共用。不做"通知
-别的线程丢掉翻译再共用"（TLB shootdown），是因为那要 fork 拿着写端去等别的 worker 应答，与上面"等，不试"
-相反，等着读端的 worker 就成环了。代价：多线程进程的 fork 把写过的块当场全拷（单线程进程和 M:1 的 vmia.wasm
-不变）；时间和内存都没有量。
+现在 fork 不拷，照旧共用；让别的线程丢掉翻译的是 fork 自己：复制之前等别的线程都离开 guest 代码，复制期间不让
+它们进来，放它们进来之前把代数加一（`HostTask.fork_quiesce`、`fork_resume`，`core/host.h`：core 的
+`kernel_clone_guest` 对复制地址空间的 fork，即新进程、没有 `CLONE_VM` 的，在检查和复制的前后调用；两个 wasm
+worker 实现，计数在 `worker/wasm_aot_rt.h` 的 `WasmQuiesce`）。
+
+- **进出 guest 代码。** 线程在 `run_slice_on` 的每一轮里，查 AOT 表、提升、跑 AOT 或解释器的链之前
+  `wasm_guest_enter`（进程的 `running` 加一），知道这一轮怎么结束之后、做系统调用和递信号之前 `wasm_guest_leave`。
+  它的翻译只在这中间用，而且进来之后才读进程的代数：解释器比 `tlb_gen`，AOT 的 `prepare_context` 比
+  `aot_ctx_gen`（换了 `page_gen`，模块里缓存栈和 TLS 那几块的全局变量也跟着作废），代数变了就丢掉。
+- **fork 先等别的线程出来。** 进程有别的活线程时，`fork_quiesce` 先 `kernel_block_begin` 放掉这次系统调用拿着的锁，
+  置 `stopped`（一次只有一个 fork 拿得到，另一个线程的 fork 在这里等），等 `running` 降到 0，再 `kernel_block_end`
+  拿回锁；core 这之后才检查参数、复制。走到 `wasm_guest_enter` 的线程在那里等 `stopped` 清零，什么锁都不拿。
+  `fork_resume`（fork 返回之后，成功、失败都调）先把进程的代数加一，再清 `stopped`：线程进来后读到新的代数，
+  丢掉 fork 之前的翻译；fork 的线程自己的也一样，下一轮就丢。两边都是顺序一致的原子操作：线程先加 `running`
+  再看 `stopped`，fork 先置 `stopped` 再看 `running`，总有一边看到另一边。
+- **不成环。** fork 等的时候不拿锁，"等，不试"仍然成立：拿着锁的一方不等别的 worker。还在 guest 代码里的线程
+  可能在等 `mm` 的读端（慢路径）、内核的锁（AOT 里就地做的快系统调用）、`aot_mt_lock`（提升、编译）：拿着它们的
+  是别的线程的系统调用或提升，都是有限的工作，不等 fork。在门口等的线程什么都不拿，只占着它的 worker 直到 fork
+  做完。fork 等的是别的线程跑完手上这一轮：解释器一条链，AOT 一次调用（至多这一片剩下的燃料）。
+- **M:1 的 vmia.wasm** 只有一个 worker，系统调用时没有别的线程在跑，不等；`fork_resume` 照样加代数。以前 fork 之后
+  加代数的只有 worker 在 `fork`、`vfork`、`clone`（57、58、56）之后调的 `invalidate`，没有 `clone3`（435）：
+  `clone3` 做的 fork 之后，父进程自己的 TLB 和 AOT 上下文还留着写项，它接着写的东西写进了子进程也拿着的块，子进程
+  读到的是父进程 fork 之后写的（`tests/linux/fork_after_write.c`，检查 V；改前 vmia-mt.wasm 和 vmia.wasm
+  解释器和 AOT 每次都错：`clone3` 的三轮都读到父进程后写的，vmia.wasm 输出到文件时还多出重复的行，没有查是怎么来的）。glibc 的 `posix_spawn` 用 `clone3`。
+
+上一版（`keep_written`）不这样做：进程有别的活线程时，fork 不共用父进程原地写过的块，当场全拷给子进程，别的线程手里的
+写项就仍然指着父进程自己的块。它让多线程进程的 fork 把写过的内存翻倍：所有进程共用一块 4 GiB 的 wasm 内存，一个
+写了 1800 MiB、另有一个线程的进程 `posix_spawn` 或 `fork`，整个实例就没有内存了（`vmia: no memory for the
+interpreter's block`，125；单线程时同样大小没事）；`posix_spawn` 的子进程马上 `exec`，拷的几乎全白拷。现在
+`tests/matrix/spawn_big.c` 检查这一点（下面）。
 
 **检查。** `tests/matrix/mm_churn.c`（`prepare_rootfs.sh` 编成 `/usr/bin/mm_churn`），在
 `moon run vmia:live-wasm-mt-node` 里与原生的输出逐字比较，三种：3 个线程各 2 万轮"映射 64 KiB、写首尾两个
@@ -355,11 +379,31 @@ worker 自己也读这些：解释器和翻译出的代码走不了直接路径�
 | `mm_churn 2 1` | — | 0，3 次 |
 | 只加读端、没有 `own_lock`，写首尾字节再读回 | — | 5（写的值丢了），2 个线程时每次都是 |
 
-只加读端那一行是加 `own_lock` 之前的中间版本。`3 3` 是后来加的，改前改后是 fork 那一处（`keep_written`）的：
+只加读端那一行是加 `own_lock` 之前的中间版本。`3 3` 是后来加的，改前改后是 fork 那一处的。先是 `keep_written`：
 改前（dbd28985c）与改后交替，改前 40 次里 5 次以 8 结束（`mmap` "返回 0"，打出 `/proc/self/maps`），6 个线程
 10 次里 2 次，2 个线程 10 次里 0 次；改后 50 次都与原生相同。审查的复现（同样 3 个线程、fork 200 次，栈不特意
-摆）改前 30 次里 3 次以 42 结束，改后 20 次 0 次；改后 `3 1`、`4 0`、`3 2` 也照旧过。这个检查只是有时抓得到
-（改前一次大约一成），过了不说明没有这个错。AArch64 的 `run_aarch64.sh --mt` 也跑 `3 3`，改后过了；改前没有量。代价：`vmia.wasm`（M:1，读端从不争用）跑 busybox `sh` 10 万次
+摆）改前 30 次里 3 次以 42 结束，改后 20 次 0 次。换成现在的做法（fork 等别的线程出来）时又量了一遍：没有
+`keep_written` 的 36746b1e6 与现在交替各 20 次，前者 8 次以 8 结束，现在 20 次都与原生相同；`3 1`、`4 0`、`3 2`
+也照旧过。这个检查只是有时抓得到（改前一次大约一成到四成），过了不说明没有这个错。
+
+`tests/matrix/spawn_big.c`（`/usr/bin/spawn_big MIB COUNT [spawn|fork] [THREADS]`）是审查时那个大内存的场景：
+另有一个闲着的线程，原地写满 MIB MiB，再 `posix_spawn` `/bin/true`（或 `fork`，子进程核对几个字节）COUNT 次，
+每次之后父进程改一个字节再改回去，最后逐页核对。`live-wasm-mt-node` 跑 `1800 3` 和 `1800 3 fork`，
+`run_aarch64.sh --mt` 跑 `1800 3 fork`：`keep_written` 时 x86-64 的两种都以 125 结束（`no memory for the interpreter's
+block`；AArch64 那时没有跑），现在都过（x86-64 的 `2048 3 fork` 也过了）。花的时间（guest 里自己量的，三轮交替，Node 22.23.5，4 个 CPU 的
+x86-64 Linux 容器，15 GB 内存；取中位数）：
+
+| `spawn_big` | 原生 | 36746b1e6（共用，没有 `keep_written`） | 3869bc64b（`keep_written`） | 现在 |
+| --- | --- | --- | --- | --- |
+| `512 10`（spawn） | 9 ms | 545 ms | 1559 ms（2.86 倍） | 564 ms（1.03 倍） |
+| `64 50` | 40 ms | 2513 ms | 3190 ms（1.27 倍） | 2498 ms（0.99 倍） |
+| `1000 3` | 3 ms | 192 ms | 976 ms（5.1 倍） | 185 ms（0.96 倍） |
+| `512 10 fork` | 79 ms | 276 ms | 1273 ms（4.6 倍） | 270 ms（0.98 倍） |
+
+倍数都是对 36746b1e6 的。没有 fork 时进出的计数不花什么：busybox `sh` 3 万次循环，36746b1e6 1.97、1.91、1.94 秒，
+现在 1.98、1.94、1.83 秒；`mm_churn 3 1` 两边都在 3.4 到 5.6 秒之间摆，看不出差别。AArch64 的 `run_aarch64.sh --mt` 也跑 `3 3`，改后过了；改前没有量。
+
+读端的代价：`vmia.wasm`（M:1，读端从不争用）跑 busybox `sh` 10 万次
 循环加 `md5sum` 32 MiB，交替各 3 次：改前 5.73、6.00、6.72 秒，改后 5.77、6.07、6.82 秒；`--debug aot=off`
 改前 31.2、31.8、32.1 秒，改后 31.1、32.1、32.1 秒。vmia-mt.wasm 上 39-aot.md 10.14 的 `mmhot` 没有搬页线程时
 改前 0.38–0.48 秒，改后 0.38–0.60 秒（波动之内）。
@@ -368,8 +412,9 @@ AArch64 guest 的 `vmia-aarch64-mt.wasm` 同样加了读端（`worker/wasm_aarch
 （`live-wasm-aarch64-mt-node`）跑同一个 `mm_churn` 的 `3 1`、`4 0`、`3 2`：改前 `3 1`、`4 0` 都是 139（`3 2` 过了），
 改后三种都与原生相同（各 2 到 3 次）。
 
-**没有验证的。** 浏览器里（检查 H 只跑 vmia.wasm 的页面）没有跑 vmia-mt.wasm。别的线程手里的翻译仍然
-没有人让它们丢掉：`munmap`、`mprotect` 收走的写权限、`madvise(MADV_DONTNEED)` 换掉的块，别的线程在下次进链或
+**没有验证的。** 浏览器里（检查 H 只跑 vmia.wasm 的页面）没有跑 vmia-mt.wasm，fork 的等待也就没有在浏览器里跑过。
+fork 等别的线程最多等多久没有量：AOT 一次调用最多跑完一片的燃料，解释器一条链，都没有设上限之外的保证。
+本身是 wasm 的 guest 程序不走 `run_slice_on`，不进出计数，fork 不等它们。fork 之外，别的线程手里的翻译仍然没有人让它们丢掉：`munmap`、`mprotect` 收走的写权限、`madvise(MADV_DONTNEED)` 换掉的块，别的线程在下次进链或
 自己的慢路径之前还用着（4.0 节的那个窗口）；fork 共用的只读块，父进程把它改成可写再写时拷了一份，别的线程手里
 的读项还读旧块。这些没有复现过，也没有检查。审查时 `--debug aot=off` 18 次没有出过 fork 这一处的错，为什么只在
 开着 JIT/AOT 时出现没有查清（出错的线程都在辅助 worker 的解释器上）；审查在 `--trace=mem,proc` 下见过一次
