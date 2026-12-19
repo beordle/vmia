@@ -117,6 +117,7 @@
 #include "core/task/darwin_portable_host.h"
 #include "core/task/darwin_syscall.h"
 #include "core/task/darwin_windowserver.h"
+#include "host/vulkan/gpu_vk.h"
 #endif
 #if defined(__aarch64__)
 #include "../abi/aarch64/context.h"
@@ -681,6 +682,11 @@ static const DarwinHost *linux_darwin_host(void) {
             .thread_start = linux_darwin_thread_start,
             .thread_rendezvous = linux_darwin_thread_rendezvous,
         };
+        const char *gpu_opt = debug_option("darwin-gpu");
+        if (!gpu_opt || strcmp(gpu_opt, "auto") == 0 || strcmp(gpu_opt, "vulkan") == 0) {
+            const KernelGpuBackend *vk = kernel_gpu_vulkan_backend_probe();
+            if (vk) overrides.gpu_backend = vk;
+        }
         kernel_darwin_host_with_defaults(&overrides, &resolved);
         ready = 1;
     }
@@ -1419,7 +1425,7 @@ static int load_program(void *context, KernelInprocessChild *child, void *progra
                                           : 0;
 #if defined(__aarch64__)
         (void)kernel_darwin_activate_process(
-            &self->process, &first->task, &darwin_portable_host, first->start_program.darwin_macho,
+            &self->process, &first->task, linux_darwin_host(), first->start_program.darwin_macho,
             self->current_program.program.exec.envp, self->current_program.program.exec.envc,
             NULL, NULL, 0);
 #endif
@@ -1541,7 +1547,7 @@ static int exec_replace(void *context, KernelTask *task, KernelProgram *program)
         self->process.vdso_sigreturn = start.vdso ? guest_vdso_arm64_sigreturn((GuestAddress){start.vdso}).value : 0;
 #if defined(__aarch64__)
     (void)kernel_darwin_activate_process(
-        &self->process, task, &darwin_portable_host, start.darwin_macho,
+        &self->process, task, linux_darwin_host(), start.darwin_macho,
         self->current_program.program.exec.envp, self->current_program.program.exec.envc,
         NULL, NULL, 0);
 #endif
@@ -3376,7 +3382,7 @@ static void start_record(WorkerProcess *self, const LinuxZygoteStart *start, Lin
     if (!error && self->process.machine == GUEST_AARCH64) {
         self->process.vdso_sigreturn = program->vdso ? guest_vdso_arm64_sigreturn((GuestAddress){program->vdso}).value : 0;
 #if defined(__aarch64__)
-        kernel_darwin_reset(&self->process.darwin, &darwin_portable_host, program->darwin_macho);
+        kernel_darwin_reset(&self->process.darwin, linux_darwin_host(), program->darwin_macho);
         self->process.darwin.active = program->darwin_macho ? 1u : 0u;
         if (program->darwin_macho)
             kernel_darwin_set_env_meta(&self->process.darwin, prepared->program.exec.envp, prepared->program.exec.envc);
@@ -3440,7 +3446,7 @@ static void start_spawn(WorkerProcess *self, const LinuxZygoteStart *start, Linu
                 program->vdso ? guest_vdso_arm64_sigreturn((GuestAddress){program->vdso}).value : 0;
 #if defined(__aarch64__)
             (void)kernel_darwin_activate_process(
-                &self->process, task, &darwin_portable_host, program->darwin_macho,
+                &self->process, task, linux_darwin_host(), program->darwin_macho,
                 prepared->program.exec.envp, prepared->program.exec.envc,
                 NULL, NULL, 0);
 #endif
@@ -3510,6 +3516,7 @@ const DebugOptionInfo linux_worker_debug_options[] = {
     {"aarch64-4k", NULL, "use 4 KiB guest pages for AArch64 Linux binaries"},
     {"darwin-virtual-frame", "PATH", "write latest virtual WindowServer IOSurface frame as PPM"},
     {"darwin-virtual-events", "SPEC", "script virtual WindowServer input events (e.g. click:X,Y;key:0x24)"},
+    {"darwin-gpu", "auto|vulkan|soft", "select Darwin guest GPU backend (vulkan probes host Vulkan/Lavapipe, soft uses core software)"},
 #endif
     {"test-hooks", NULL, "for tests: the guest may ask for a descriptor's host handle"},
     {NULL, NULL, NULL},

@@ -32,6 +32,8 @@ typedef void *VkCommandBuffer;
 typedef uint64_t VkShaderModule;
 typedef uint64_t VkCommandPool;
 typedef uint64_t VkDescriptorSetLayout;
+typedef uint64_t VkDescriptorPool;
+typedef uint64_t VkDescriptorSet;
 typedef uint64_t VkPipelineLayout;
 typedef uint64_t VkRenderPass;
 typedef uint64_t VkPipeline;
@@ -69,6 +71,9 @@ enum {
     VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO = 30,
     VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO = 31,
     VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO = 32,
+    VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO = 33,
+    VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO = 34,
+    VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET = 35,
     VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO = 37,
     VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO = 38,
     VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO = 39,
@@ -93,10 +98,15 @@ enum {
     VK_IMAGE_ASPECT_COLOR_BIT = 0x1,
     VK_IMAGE_LAYOUT_UNDEFINED = 0,
     VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL = 2,
+    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL = 5,
     VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL = 6,
+    VK_DESCRIPTOR_TYPE_SAMPLER = 0,
+    VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE = 2,
+    VK_DESCRIPTOR_TYPE_STORAGE_BUFFER = 7,
     VK_SHADER_STAGE_VERTEX_BIT = 0x1,
     VK_SHADER_STAGE_FRAGMENT_BIT = 0x10,
     VK_SHADER_STAGE_COMPUTE_BIT = 0x20,
+    VK_SHADER_STAGE_ALL = 0x7FFFFFFF,
     VK_PIPELINE_BIND_POINT_GRAPHICS = 0,
     VK_PIPELINE_BIND_POINT_COMPUTE = 1,
     VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT = 0x400,
@@ -555,6 +565,69 @@ typedef struct {
 } VkBufferImageCopy;
 
 typedef struct {
+    uint32_t binding;
+    uint32_t descriptorType;
+    uint32_t descriptorCount;
+    uint32_t stageFlags;
+    const VkSampler *pImmutableSamplers;
+} VkDescriptorSetLayoutBinding;
+
+typedef struct {
+    uint32_t sType;
+    const void *pNext;
+    VkFlags flags;
+    uint32_t bindingCount;
+    const VkDescriptorSetLayoutBinding *pBindings;
+} VkDescriptorSetLayoutCreateInfo;
+
+typedef struct {
+    uint32_t type;
+    uint32_t descriptorCount;
+} VkDescriptorPoolSize;
+
+typedef struct {
+    uint32_t sType;
+    const void *pNext;
+    VkFlags flags;
+    uint32_t maxSets;
+    uint32_t poolSizeCount;
+    const VkDescriptorPoolSize *pPoolSizes;
+} VkDescriptorPoolCreateInfo;
+
+typedef struct {
+    uint32_t sType;
+    const void *pNext;
+    VkDescriptorPool descriptorPool;
+    uint32_t descriptorSetCount;
+    const VkDescriptorSetLayout *pSetLayouts;
+} VkDescriptorSetAllocateInfo;
+
+typedef struct {
+    VkSampler sampler;
+    VkImageView imageView;
+    uint32_t imageLayout;
+} VkDescriptorImageInfo;
+
+typedef struct {
+    VkBuffer buffer;
+    VkDeviceSize offset;
+    VkDeviceSize range;
+} VkDescriptorBufferInfo;
+
+typedef struct {
+    uint32_t sType;
+    const void *pNext;
+    VkDescriptorSet dstSet;
+    uint32_t dstBinding;
+    uint32_t dstArrayElement;
+    uint32_t descriptorCount;
+    uint32_t descriptorType;
+    const VkDescriptorImageInfo *pImageInfo;
+    const VkDescriptorBufferInfo *pBufferInfo;
+    const uint64_t *pTexelBufferView;
+} VkWriteDescriptorSet;
+
+typedef struct {
     uint32_t apiVersion;
     uint32_t driverVersion;
     uint32_t vendorID;
@@ -617,6 +690,14 @@ typedef void (*PFN_vkCmdSetScissor)(VkCommandBuffer, uint32_t, uint32_t, const V
 typedef void (*PFN_vkCmdDraw)(VkCommandBuffer, uint32_t, uint32_t, uint32_t, uint32_t);
 typedef void (*PFN_vkCmdCopyImageToBuffer)(VkCommandBuffer, VkImage, uint32_t, VkBuffer, uint32_t, const VkBufferImageCopy *);
 typedef void (*PFN_vkCmdPipelineBarrier)(VkCommandBuffer, uint32_t, uint32_t, uint32_t, uint32_t, const void *, uint32_t, const void *, uint32_t, const VkImageMemoryBarrier *);
+typedef VkResult (*PFN_vkCreateDescriptorSetLayout)(VkDevice, const VkDescriptorSetLayoutCreateInfo *, const void *, VkDescriptorSetLayout *);
+typedef void (*PFN_vkDestroyDescriptorSetLayout)(VkDevice, VkDescriptorSetLayout, const void *);
+typedef VkResult (*PFN_vkCreateDescriptorPool)(VkDevice, const VkDescriptorPoolCreateInfo *, const void *, VkDescriptorPool *);
+typedef void (*PFN_vkDestroyDescriptorPool)(VkDevice, VkDescriptorPool, const void *);
+typedef VkResult (*PFN_vkAllocateDescriptorSets)(VkDevice, const VkDescriptorSetAllocateInfo *, VkDescriptorSet *);
+typedef void (*PFN_vkUpdateDescriptorSets)(VkDevice, uint32_t, const VkWriteDescriptorSet *, uint32_t, const void *);
+typedef void (*PFN_vkCmdBindDescriptorSets)(VkCommandBuffer, uint32_t, VkPipelineLayout, uint32_t, uint32_t, const VkDescriptorSet *, uint32_t, const uint32_t *);
+typedef void (*PFN_vkCmdBindVertexBuffers)(VkCommandBuffer, uint32_t, uint32_t, const VkBuffer *, const VkDeviceSize *);
 typedef VkResult (*PFN_vkQueueSubmit)(VkQueue, uint32_t, const VkSubmitInfo *, VkFence);
 typedef VkResult (*PFN_vkQueueWaitIdle)(VkQueue);
 
@@ -627,6 +708,9 @@ typedef struct {
     VkDevice device;
     VkQueue queue;
     VkCommandPool cmd_pool;
+    VkDescriptorSetLayout desc_layout;
+    VkDescriptorPool desc_pool;
+    VkDescriptorSet desc_set;
     VkPipelineLayout empty_layout;
     VkRenderPass default_rp;
     VkPhysicalDeviceMemoryProperties mem_props;
@@ -660,6 +744,11 @@ typedef struct {
     PFN_vkFreeCommandBuffers free_cmd_bufs;
     PFN_vkBeginCommandBuffer begin_cmd;
     PFN_vkEndCommandBuffer end_cmd;
+    PFN_vkDestroyDescriptorSetLayout destroy_desc_layout;
+    PFN_vkDestroyDescriptorPool destroy_desc_pool;
+    PFN_vkUpdateDescriptorSets update_desc_sets;
+    PFN_vkCmdBindDescriptorSets cmd_bind_desc_sets;
+    PFN_vkCmdBindVertexBuffers cmd_bind_vbs;
     PFN_vkDestroyPipelineLayout destroy_pipeline_layout;
     PFN_vkDestroyRenderPass destroy_render_pass;
     PFN_vkCreateGraphicsPipelines create_gfx_pipelines;
@@ -688,6 +777,8 @@ typedef struct {
 typedef struct {
     VkBuffer buf;
     VkDeviceMemory mem;
+    void *host_va;
+    uint64_t length;
     void *soft_buf;
 } VkGpuBuffer;
 
@@ -893,6 +984,11 @@ static void *vk_context_create(void) {
     c->begin_cmd = (PFN_vkBeginCommandBuffer)gipa(inst, "vkBeginCommandBuffer");
     c->end_cmd = (PFN_vkEndCommandBuffer)gipa(inst, "vkEndCommandBuffer");
     c->destroy_pipeline_layout = (PFN_vkDestroyPipelineLayout)gipa(inst, "vkDestroyPipelineLayout");
+    c->destroy_desc_layout = (PFN_vkDestroyDescriptorSetLayout)gipa(inst, "vkDestroyDescriptorSetLayout");
+    c->destroy_desc_pool = (PFN_vkDestroyDescriptorPool)gipa(inst, "vkDestroyDescriptorPool");
+    c->update_desc_sets = (PFN_vkUpdateDescriptorSets)gipa(inst, "vkUpdateDescriptorSets");
+    c->cmd_bind_desc_sets = (PFN_vkCmdBindDescriptorSets)gipa(inst, "vkCmdBindDescriptorSets");
+    c->cmd_bind_vbs = (PFN_vkCmdBindVertexBuffers)gipa(inst, "vkCmdBindVertexBuffers");
     c->destroy_render_pass = (PFN_vkDestroyRenderPass)gipa(inst, "vkDestroyRenderPass");
     c->create_gfx_pipelines = (PFN_vkCreateGraphicsPipelines)gipa(inst, "vkCreateGraphicsPipelines");
     c->create_comp_pipelines = (PFN_vkCreateComputePipelines)gipa(inst, "vkCreateComputePipelines");
@@ -926,9 +1022,52 @@ static void *vk_context_create(void) {
         (void)create_cp(dev, &cpci, NULL, &c->cmd_pool);
     }
 
+    PFN_vkCreateDescriptorSetLayout create_dsl =
+        (PFN_vkCreateDescriptorSetLayout)gipa(inst, "vkCreateDescriptorSetLayout");
+    PFN_vkCreateDescriptorPool create_dp = (PFN_vkCreateDescriptorPool)gipa(inst, "vkCreateDescriptorPool");
+    PFN_vkAllocateDescriptorSets alloc_ds = (PFN_vkAllocateDescriptorSets)gipa(inst, "vkAllocateDescriptorSets");
+    if (create_dsl) {
+        VkDescriptorSetLayoutBinding bindings[3] = {
+            {.binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_ALL},
+            {.binding = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_ALL},
+            {.binding = 2, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_ALL},
+        };
+        VkDescriptorSetLayoutCreateInfo dslci = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            .bindingCount = 3,
+            .pBindings = bindings,
+        };
+        if (create_dsl(dev, &dslci, NULL, &c->desc_layout) == VK_SUCCESS && c->desc_layout && create_dp && alloc_ds) {
+            VkDescriptorPoolSize sizes[3] = {
+                {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 16},
+                {VK_DESCRIPTOR_TYPE_SAMPLER, 16},
+                {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 16},
+            };
+            VkDescriptorPoolCreateInfo dpci = {
+                .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+                .maxSets = 16,
+                .poolSizeCount = 3,
+                .pPoolSizes = sizes,
+            };
+            if (create_dp(dev, &dpci, NULL, &c->desc_pool) == VK_SUCCESS && c->desc_pool) {
+                VkDescriptorSetAllocateInfo dsai = {
+                    .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                    .descriptorPool = c->desc_pool,
+                    .descriptorSetCount = 1,
+                    .pSetLayouts = &c->desc_layout,
+                };
+                (void)alloc_ds(dev, &dsai, &c->desc_set);
+            }
+        }
+    }
+
     PFN_vkCreatePipelineLayout create_pl = (PFN_vkCreatePipelineLayout)gipa(inst, "vkCreatePipelineLayout");
     if (create_pl) {
-        VkPipelineLayoutCreateInfo plci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        VkPipelineLayoutCreateInfo plci = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            .setLayoutCount = c->desc_layout ? 1u : 0u,
+            .pSetLayouts = c->desc_layout ? &c->desc_layout : NULL,
+        };
         (void)create_pl(dev, &plci, NULL, &c->empty_layout);
     }
 
@@ -984,6 +1123,8 @@ static void vk_context_destroy(void *ctx) {
     if (c->default_rp && c->device && c->destroy_render_pass) c->destroy_render_pass(c->device, c->default_rp, NULL);
     if (c->empty_layout && c->device && c->destroy_pipeline_layout)
         c->destroy_pipeline_layout(c->device, c->empty_layout, NULL);
+    if (c->desc_pool && c->device && c->destroy_desc_pool) c->destroy_desc_pool(c->device, c->desc_pool, NULL);
+    if (c->desc_layout && c->device && c->destroy_desc_layout) c->destroy_desc_layout(c->device, c->desc_layout, NULL);
     if (c->cmd_pool && c->device && c->destroy_cmd_pool) c->destroy_cmd_pool(c->device, c->cmd_pool, NULL);
     if (c->device && c->destroy_device) c->destroy_device(c->device, NULL);
     if (c->instance && c->destroy_instance) c->destroy_instance(c->instance, NULL);
@@ -1150,6 +1291,8 @@ static void *vk_buffer_create(void *ctx, void *va, uint64_t len, uint32_t opts) 
     VkGpuBuffer *b = calloc(1, sizeof(*b));
     if (!b) return NULL;
     b->soft_buf = kernel_gpu_soft_backend.buffer_create(c ? c->soft_ctx : NULL, va, len, opts);
+    b->host_va = va;
+    b->length = len;
     if (c && c->device && c->create_buf && c->get_buf_mem_req && c->alloc_mem && c->bind_buf_mem && len > 0) {
         VkBufferCreateInfo bci = {
             .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
@@ -1441,6 +1584,15 @@ static void *vk_icb_create(void *ctx, const VmiaGpuIcbDesc *d) {
     return kernel_gpu_soft_backend.icb_create(c ? c->soft_ctx : NULL, d);
 }
 
+static void vk_sync_buffer_host_to_dev(const VkGpuCtx *c, const VkGpuBuffer *b) {
+    if (!c || !b || !b->mem || !b->host_va || b->length == 0 || !c->map_mem || !c->unmap_mem) return;
+    void *mapped = NULL;
+    if (c->map_mem(c->device, b->mem, 0, b->length, 0, &mapped) == VK_SUCCESS && mapped) {
+        memcpy(mapped, b->host_va, (size_t)b->length);
+        c->unmap_mem(c->device, b->mem);
+    }
+}
+
 static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, size_t len, uint64_t *fence) {
     VkGpuCtx *c = (VkGpuCtx *)ctx;
     int vk_rendered = 0;
@@ -1453,6 +1605,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
         VkPipeline cur_gfx = 0;
         VkGpuTexture *cur_rt = NULL;
         int in_rp = 0;
+        int desc_dirty = 0;
         VkCommandBuffer cb = NULL;
 
         while (p + sizeof(VmiaGpuCmdHeader) <= end) {
@@ -1515,6 +1668,72 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 VkGpuPipeline *pso = (VkGpuPipeline *)kernel_gpu_lookup(gctx, h.handle, VMIA_GPU_OBJ_RENDER_PIPELINE);
                 cur_gfx = pso ? pso->pipeline : 0;
                 if (cb && in_rp && cur_gfx) c->cmd_bind_pipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, cur_gfx);
+            } else if (hdr.op == VMIA_GPU_CMD_SET_VERTEX_BUFFER && hdr.size >= sizeof(VmiaGpuCmdBindBuffer) && gctx) {
+                VmiaGpuCmdBindBuffer bb;
+                memcpy(&bb, p, sizeof(bb));
+                VkGpuBuffer *buf = (VkGpuBuffer *)kernel_gpu_lookup(gctx, bb.handle, VMIA_GPU_OBJ_BUFFER);
+                if (buf && buf->buf) {
+                    vk_sync_buffer_host_to_dev(c, buf);
+                    if (cb && in_rp && c->cmd_bind_vbs && bb.index == 0) {
+                        VkDeviceSize off = bb.offset;
+                        c->cmd_bind_vbs(cb, 0, 1, &buf->buf, &off);
+                    }
+                }
+            } else if ((hdr.op == VMIA_GPU_CMD_SET_FRAGMENT_BUFFER || hdr.op == VMIA_GPU_CMD_SET_COMPUTE_BUFFER) &&
+                       hdr.size >= sizeof(VmiaGpuCmdBindBuffer) && gctx && c->desc_set && c->update_desc_sets) {
+                VmiaGpuCmdBindBuffer bb;
+                memcpy(&bb, p, sizeof(bb));
+                VkGpuBuffer *buf = (VkGpuBuffer *)kernel_gpu_lookup(gctx, bb.handle, VMIA_GPU_OBJ_BUFFER);
+                if (buf && buf->buf && bb.index == 0) {
+                    vk_sync_buffer_host_to_dev(c, buf);
+                    VkDescriptorBufferInfo dbi = {buf->buf, bb.offset, buf->length > bb.offset ? buf->length - bb.offset : 0};
+                    VkWriteDescriptorSet w = {
+                        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                        .dstSet = c->desc_set,
+                        .dstBinding = 2,
+                        .descriptorCount = 1,
+                        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                        .pBufferInfo = &dbi,
+                    };
+                    c->update_desc_sets(c->device, 1, &w, 0, NULL);
+                    desc_dirty = 1;
+                }
+            } else if ((hdr.op == VMIA_GPU_CMD_SET_FRAGMENT_TEXTURE || hdr.op == VMIA_GPU_CMD_SET_COMPUTE_TEXTURE) &&
+                       hdr.size >= sizeof(VmiaGpuCmdBindSlot) && gctx && c->desc_set && c->update_desc_sets) {
+                VmiaGpuCmdBindSlot bs;
+                memcpy(&bs, p, sizeof(bs));
+                VkGpuTexture *tex = (VkGpuTexture *)kernel_gpu_lookup(gctx, bs.handle, VMIA_GPU_OBJ_TEXTURE);
+                if (tex && tex->view && bs.index == 0) {
+                    VkDescriptorImageInfo dii = {0, tex->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+                    VkWriteDescriptorSet w = {
+                        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                        .dstSet = c->desc_set,
+                        .dstBinding = 0,
+                        .descriptorCount = 1,
+                        .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                        .pImageInfo = &dii,
+                    };
+                    c->update_desc_sets(c->device, 1, &w, 0, NULL);
+                    desc_dirty = 1;
+                }
+            } else if (hdr.op == VMIA_GPU_CMD_SET_FRAGMENT_SAMPLER && hdr.size >= sizeof(VmiaGpuCmdBindSlot) &&
+                       gctx && c->desc_set && c->update_desc_sets) {
+                VmiaGpuCmdBindSlot bs;
+                memcpy(&bs, p, sizeof(bs));
+                VkGpuSampler *smp = (VkGpuSampler *)kernel_gpu_lookup(gctx, bs.handle, VMIA_GPU_OBJ_SAMPLER);
+                if (smp && smp->sampler && bs.index == 0) {
+                    VkDescriptorImageInfo dii = {smp->sampler, 0, 0};
+                    VkWriteDescriptorSet w = {
+                        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                        .dstSet = c->desc_set,
+                        .dstBinding = 1,
+                        .descriptorCount = 1,
+                        .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER,
+                        .pImageInfo = &dii,
+                    };
+                    c->update_desc_sets(c->device, 1, &w, 0, NULL);
+                    desc_dirty = 1;
+                }
             } else if (hdr.op == VMIA_GPU_CMD_SET_VIEWPORT && hdr.size >= sizeof(VmiaGpuCmdViewport) && cb && in_rp &&
                        c->cmd_set_vp) {
                 VmiaGpuCmdViewport v;
@@ -1530,6 +1749,10 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 c->cmd_set_scissor(cb, 0, 1, &sc);
             } else if (hdr.op == VMIA_GPU_CMD_DRAW_PRIMITIVES && hdr.size >= sizeof(VmiaGpuCmdDrawPrimitives) &&
                        cb && in_rp && cur_gfx && c->cmd_draw) {
+                if (desc_dirty && c->desc_set && c->empty_layout && c->cmd_bind_desc_sets) {
+                    c->cmd_bind_desc_sets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, c->empty_layout, 0, 1, &c->desc_set, 0, NULL);
+                    desc_dirty = 0;
+                }
                 VmiaGpuCmdDrawPrimitives dr;
                 memcpy(&dr, p, sizeof(dr));
                 c->cmd_draw(cb, dr.vertex_count, dr.instance_count ? dr.instance_count : 1,
@@ -1583,6 +1806,10 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 }
                 if (cb) {
                     c->cmd_bind_pipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, cur_comp);
+                    if (desc_dirty && c->desc_set && c->empty_layout && c->cmd_bind_desc_sets) {
+                        c->cmd_bind_desc_sets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->empty_layout, 0, 1, &c->desc_set, 0, NULL);
+                        desc_dirty = 0;
+                    }
                     c->cmd_dispatch(cb, d.gx ? d.gx : 1, d.gy ? d.gy : 1, d.gz ? d.gz : 1);
                 }
             }

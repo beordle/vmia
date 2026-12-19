@@ -21,7 +21,7 @@ target darwin-x86_64-vmia: core abi host-darwin darwin-codesign darwin-guest-ser
 # The iOS worker: a static library an app links (worker/ios_aarch64.h is its interface), every guest
 # process in the app's process (refactor/06-hosts.md, section 6.4). Check G compiles it for
 # aarch64-ios.
-target ios-aarch64-worker: core abi host-darwin darwin-codesign darwin-guest-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-debug shadow-share shadow-aarch64 shadow-aarch64-aot abi-darwin darwin-guest darwin-aarch64 ios-worker gpu-gles-native gpu-ios display-kernel display-headless display-darwin fetch fetch-darwin
+target ios-aarch64-worker: core abi host-darwin darwin-codesign darwin-guest-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-debug shadow-share shadow-aarch64 shadow-aarch64-aot abi-darwin darwin-guest darwin-aarch64 ios-worker gpu-gles-native gpu-vulkan-air gpu-ios display-kernel display-headless display-darwin fetch fetch-darwin
 # Optional: 32-bit (WoW64) code of that worker run on Unicorn, linked in only with VMIA_X86_COMPAT_UNICORN
 # (build_macos_rosetta.sh).
 target darwin-x86_64-compat: macos-x86_64-compat

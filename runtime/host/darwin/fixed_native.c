@@ -84,6 +84,7 @@ const DebugOptionInfo fixed_native_debug_options[] = {
      "write Darwin crash and inspection reports in DIR (default /tmp/vmia-diag), and failed host RPCs to DIR/rpc-errors.log"},
     {"darwin-mig-record", NULL, "record inline host graphics Mach requests and replies on stderr (may contain app data)"},
     {"darwin-portable", NULL, "run Darwin guests via core/ portable host callbacks and synthesized commpage (no macOS host bridge)"},
+    {"darwin-gpu", "auto|vulkan|soft", "select Darwin guest GPU backend (vulkan probes host Vulkan/Lavapipe/MoltenVK, soft uses core software)"},
     {"darwin-virtual-frame", "PATH", "dump unlocked virtual IOSurface frames to PATH (binary PPM)"},
     {"darwin-virtual-events", "SPEC", "script virtual WindowServer input events (e.g. click:X,Y;key:0x24)"},
     {"darwin-service-trace", NULL, "trace external Darwin Mach service lookups and RPCs"},

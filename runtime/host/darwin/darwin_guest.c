@@ -14,6 +14,7 @@
 #include "gui_qos.h"
 #include "core/task/darwin_cfprefsd.h"
 #include "core/task/darwin_portable_host.h"
+#include "host/vulkan/gpu_vk.h"
 #include "core/task/darwin_syscall.h"
 #include "window_memory.h"
 #include "darwin_file.h"
@@ -188,7 +189,15 @@ const DarwinHost *darwin_guest_mach_host(void) {
     static const DarwinHost *resolved_for = NULL;
     static int resolved_portable = -1;
     int portable = debug_option("darwin-portable") != NULL;
+    const char *gpu_opt = debug_option("darwin-gpu");
     if (resolved_for != given->mach || resolved_portable != portable) {
+        const KernelGpuBackend *sel_gpu = given->mach->gpu_backend;
+        if (gpu_opt && strcmp(gpu_opt, "vulkan") == 0) {
+            const KernelGpuBackend *vk = kernel_gpu_vulkan_backend_probe();
+            sel_gpu = vk ? vk : &kernel_gpu_soft_backend;
+        } else if (gpu_opt && strcmp(gpu_opt, "soft") == 0) {
+            sel_gpu = &kernel_gpu_soft_backend;
+        }
         if (portable) {
             // Portable mode: pure core/ darwin_portable_host baseline + only the local
             // worker's own process execution & VM primitives (no macOS host bridge).
@@ -206,13 +215,15 @@ const DarwinHost *darwin_guest_mach_host(void) {
                 .futex_wait_until = given->mach->futex_wait_until,
                 .absolute_ticks = given->mach->absolute_ticks,
                 .timebase = given->mach->timebase,
-                .gpu_backend = given->mach->gpu_backend,
+                .gpu_backend = sel_gpu,
                 .service_trace_enabled = given->mach->service_trace_enabled,
                 .trace_stderr = given->mach->trace_stderr,
             };
             kernel_darwin_host_with_defaults(&local_exec, &resolved);
         } else {
-            kernel_darwin_host_with_defaults(given->mach, &resolved);
+            DarwinHost merged_in = *given->mach;
+            merged_in.gpu_backend = sel_gpu;
+            kernel_darwin_host_with_defaults(&merged_in, &resolved);
         }
         resolved_for = given->mach;
         resolved_portable = portable;
