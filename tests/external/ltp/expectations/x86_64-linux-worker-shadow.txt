@@ -164,7 +164,6 @@ fail  posix_fadvise03  -- baseline 2026-12-04: TFAIL: unexpected return value - 
 fail  posix_fadvise03_64  -- baseline 2026-12-04: TFAIL: unexpected return value - N : ENOSYS, advise N - expected N
 fail  posix_fadvise04  -- baseline 2026-12-04: TFAIL: unexpected return value - N : ENOSYS - expected N
 fail  posix_fadvise04_64  -- baseline 2026-12-04: TFAIL: unexpected return value - N : ENOSYS - expected N
-fail  prctl01  -- baseline 2026-12-04: TFAIL: prctl(PR_GET_PDEATHSIG) failed: EINVAL (N)
 fail  prctl02  -- baseline 2026-12-04: TFAIL: prctl() succeeded unexpectedly
 fail  prctl08  -- baseline 2026-12-04: TFAIL: Min prctl(PR_GET_TIMERSLACK) expected N got N
 fail  prctl10  -- baseline 2026-12-04: TFAIL: prctl(PR_SET_TSC, tc->read_stat) failed: EINVAL (N)

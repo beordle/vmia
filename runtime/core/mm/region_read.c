@@ -25,3 +25,17 @@ void guest_regions_copy(const GuestMemory *memory, GuestRegion *out) {
         for (const MmGapNode *p = gap_at(memory->region_root, 0); p; p = p->next) *out++ = p->region;
     } else if (memory->region_count) memcpy(out, memory->regions, memory->region_count * sizeof(*out));
 }
+
+static uint64_t mapped(const GuestMemory *memory, unsigned locked) {
+    const GuestRegion *stack = &memory->stack;
+    uint64_t bytes = !locked || (stack->permissions & GUEST_LOCKED) ? stack->size : 0;
+    if (memory->region_root) return bytes + (locked ? memory->region_root->locked : memory->region_root->bytes);
+    for (size_t i = 0; i < memory->region_count; ++i) {
+        const GuestRegion *r = &memory->regions[i];
+        if (!locked || (r->permissions & GUEST_LOCKED)) bytes += r->size;
+    }
+    return bytes;
+}
+
+uint64_t guest_total_vm(const GuestMemory *memory) { return mapped(memory, 0); }
+uint64_t guest_locked_vm(const GuestMemory *memory) { return mapped(memory, 1); }

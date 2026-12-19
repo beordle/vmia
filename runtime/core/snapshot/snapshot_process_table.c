@@ -79,6 +79,17 @@ static void put_record(SnapshotWriter *out, uint32_t version, const KernelPidRec
             snapshot_put_u16(out, (uint16_t)(record->oom_score_adj + 1000));
             snapshot_put_u16(out, (uint16_t)(record->oom_score_adj_min + 1000));
         }
+        if (version >= 10) {
+            const KernelPidSched *sched = &record->sched;
+            snapshot_put_u64(out, sched->cpus);
+            snapshot_put_u16(out, sched->ioprio);
+            snapshot_put_u8(out, sched->policy);
+            snapshot_put_u8(out, sched->priority);
+            snapshot_put_u8(out, sched->reset_on_fork);
+            snapshot_put_u8(out, (uint8_t)(sched->nice + 20));
+            snapshot_put_u32(out, record->personality);
+        }
+        if (version >= 12) snapshot_put_u8(out, record->pdeath_signal);
     } else {
         if (record->parent_tid || record->leader_exited || record->children_user_ns || record->children_system_ns) {
             snapshot_put_u32(out, (uint32_t)record->parent_tid);
@@ -130,7 +141,61 @@ static void put_user_namespaces(SnapshotWriter *out, const KernelUserNamespaces 
     }
 }
 
+// Whether some user namespace's max_user_namespaces is not what it was made with.
+static int user_namespace_limits_written(const KernelUserNamespaces *store) {
+    if (store->initial_limit_set) return 1;
+    for (unsigned i = 0; i < KERNEL_USERNS_MAX; ++i)
+        if (store->entries[i].id && store->entries[i].max_user_namespaces != INT32_MAX) return 1;
+    return 0;
+}
+
+// The limits, the initial namespace's and then each namespace's in id order, as
+// put_user_namespaces writes the namespaces.
+static void put_user_namespace_limits(SnapshotWriter *out, const KernelUserNamespaces *store) {
+    snapshot_put_u8(out, (uint8_t)(store->initial_limit_set != 0));
+    snapshot_put_u32(out, (uint32_t)store->initial_limit);
+    for (KernelUserNamespaceId after = 0;;) {
+        const KernelUserNamespace *ns = NULL;
+        for (unsigned i = 0; i < KERNEL_USERNS_MAX; ++i) {
+            const KernelUserNamespace *candidate = &store->entries[i];
+            if (candidate->id > after && (!ns || candidate->id < ns->id)) ns = candidate;
+        }
+        if (!ns) return;
+        snapshot_put_u32(out, (uint32_t)ns->max_user_namespaces);
+        after = ns->id;
+    }
+}
+
+static int get_user_namespace_limits(SnapshotReader *in, KernelUserNamespaces *store) {
+    uint8_t set = snapshot_get_u8(in);
+    int32_t initial = (int32_t)snapshot_get_u32(in);
+    if (set > 1 || initial < 0) return -LINUX_EINVAL;
+    store->initial_limit_set = set;
+    store->initial_limit = set ? initial : 0;
+    for (KernelUserNamespaceId after = 0;;) {
+        KernelUserNamespace *ns = NULL;
+        for (unsigned i = 0; i < KERNEL_USERNS_MAX; ++i) {
+            KernelUserNamespace *candidate = &store->entries[i];
+            if (candidate->id > after && (!ns || candidate->id < ns->id)) ns = candidate;
+        }
+        if (!ns) return in->error;
+        int32_t limit = (int32_t)snapshot_get_u32(in);
+        if (in->error || limit < 0) return -LINUX_EINVAL;
+        ns->max_user_namespaces = limit;
+        after = ns->id;
+    }
+}
+
 uint32_t kernel_snapshot_process_table_version(const KernelPidTable *table) {
+    for (size_t i = 0; i < KERNEL_PID_SLOTS; ++i)
+        if (table->records[i].pdeath_signal) return 12;
+    if (user_namespace_limits_written(&table->user_namespaces)) return 11;
+    for (size_t i = 0; i < KERNEL_PID_SLOTS; ++i) {
+        const KernelPidSched *sched = &table->records[i].sched;
+        if (sched->cpus || sched->ioprio || sched->policy || sched->priority || sched->reset_on_fork || sched->nice ||
+            table->records[i].personality)
+            return 10;
+    }
     for (size_t i = 0; i < KERNEL_PID_SLOTS; ++i)
         if (table->records[i].oom_score_adj || table->records[i].oom_score_adj_min) return 9;
     if (atomic_load_explicit(&table->darwin_container_count, memory_order_acquire)) return 8;
@@ -207,6 +272,7 @@ void kernel_snapshot_put_process_table(SnapshotWriter *out, const KernelPidTable
             snapshot_put_string(out, table->darwin_containers[i].path);
         }
     }
+    if (version >= 11) put_user_namespace_limits(out, &table->user_namespaces);
 }
 
 // A string of at most `capacity - 1` bytes into a fixed field of `capacity`, NUL-padded.
@@ -295,6 +361,22 @@ static void get_record(SnapshotReader *in, uint32_t version, KernelPidRecord *re
                 if (adj > 1000 || min > adj) in->error = -LINUX_EINVAL;
                 record->oom_score_adj = (int16_t)adj;
                 record->oom_score_adj_min = (int16_t)min;
+            }
+            if (version >= 10) {
+                KernelPidSched *sched = &record->sched;
+                sched->cpus = snapshot_get_u64(in);
+                sched->ioprio = snapshot_get_u16(in);
+                sched->policy = snapshot_get_u8(in);
+                sched->priority = snapshot_get_u8(in);
+                sched->reset_on_fork = snapshot_get_u8(in);
+                int nice = (int)snapshot_get_u8(in) - 20;
+                if (nice > 19 || sched->priority > 99 || sched->reset_on_fork > 1) in->error = -LINUX_EINVAL;
+                sched->nice = (int8_t)nice;
+                record->personality = snapshot_get_u32(in);
+            }
+            if (version >= 12) {
+                record->pdeath_signal = snapshot_get_u8(in);
+                if (record->pdeath_signal > KERNEL_PDEATH_SIGNAL_MAX) in->error = -LINUX_EINVAL;
             }
         } else {
             if (snapshot_more(in)) {
@@ -558,6 +640,7 @@ static int get_user_namespaces(SnapshotReader *in, KernelPidTable *table) {
         ns.references = snapshot_get_u32(in);
         ns.parent_could_setfcap = snapshot_get_u8(in);
         ns.setgroups_allowed = snapshot_get_u8(in);
+        ns.max_user_namespaces = INT32_MAX; // version 11 says otherwise (get_user_namespace_limits)
         get_id_map(in, &ns.uid_map);
         get_id_map(in, &ns.gid_map);
         if (in->error || ns.id > last || ns.id <= store->last || kernel_userns_import(store, &ns)) return -LINUX_EINVAL;
@@ -624,6 +707,8 @@ int kernel_snapshot_get_process_table(SnapshotReader *in, uint32_t version, Kern
         if (error) *why = "invalid Darwin app container list";
         else atomic_store_explicit(&table->darwin_container_count, count, memory_order_release);
     }
+    if (!error && version >= 11 && (error = get_user_namespace_limits(in, &table->user_namespaces)))
+        *why = "the user namespaces' limits are damaged";
     if (!error && snapshot_more(in)) {
         *why = "trailing bytes in process table";
         return -LINUX_EINVAL;

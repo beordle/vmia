@@ -181,9 +181,10 @@ typedef struct KernelFsOps {
     // fchdir. Returns 0 with an owned node, or -LINUX_ENOTDIR.
     int (*node_of)(void *fs, const GuestFdResource *file, KernelFsNode *out);
     void (*node_release)(void *fs, KernelFsNode node);
+    // `owns` says whether this file system opened `file`: what a file that no walk of this
+    // process opened (one received from another process) is claimed by (kernel_files_file_mount).
     // A file of this file system that travels between processes of the instance as a host
-    // handle (SCM_RIGHTS, core/net/unix_socket.c): `owns` says whether this file system opened
-    // `file`, and `adopt` makes `handle`, the host's copy of such a file another process sent,
+    // handle (SCM_RIGHTS, core/net/unix_socket.c) is one, and `adopt` makes `handle`, the host's copy of such a file another process sent,
     // this process's open file of the same file system again (it takes `handle`), so that it is
     // the directory, path and file it was there: fchdir, openat and /proc/self/fd answer for it
     // as Linux does. NULL: the file arrives as a plain host file.
@@ -215,10 +216,12 @@ typedef struct KernelFsOps {
                     size_t size, int flags);
     int64_t (*listxattr)(void *fs, KernelFsNode dir, const char *path, int nofollow, char *out, size_t cap);
     int (*removexattr)(void *fs, KernelFsNode dir, const char *path, int nofollow, const char *name);
-    // access(2) of the file at `path` for `mode` (KERNEL_ACCESS_*, not 0), for a file system that
-    // decides it itself (FUSE without default_permissions asks its daemon): 0 or a negative errno,
-    // or KERNEL_FS_ACCESS_BY_MODE to leave it to core/, which decides from what stat says, as it
-    // does for every file system without this slot. A read-only mount was checked already.
+    // The permission of the file at `path` for `mode` (KERNEL_ACCESS_*, not 0), Linux's
+    // inode_operations.permission, for a file system that decides it itself: FUSE without
+    // default_permissions asks its daemon, procfs's sysctls answer by capability (proc_sys_permission).
+    // access(2) and open ask it; 0 or a negative errno, or KERNEL_FS_ACCESS_BY_MODE to leave it to
+    // core/, which decides from what stat says, as it does for every file system without this slot.
+    // A read-only mount was checked already.
     int (*access)(void *fs, KernelFsNode dir, const char *path, int nofollow, unsigned mode);
     // Whether this mount decides every permission itself (FUSE without default_permissions):
     // core/ then checks none of open, create, remove, chmod, chown and utimes for it. NULL: no.

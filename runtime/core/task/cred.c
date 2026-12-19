@@ -154,6 +154,11 @@ int kernel_cred_setreuid(KernelCredentials *cred, uint32_t ruid, uint32_t euid, 
 }
 
 int kernel_cred_setresuid(KernelCredentials *cred, uint32_t ruid, uint32_t euid, uint32_t suid, uint32_t root) {
+    // A call that changes nothing changes nothing, the filesystem id included (Linux 6.3's
+    // __sys_setresuid checks for it first).
+    if ((ruid == KEEP || ruid == cred->uid) && (euid == KEEP || (euid == cred->euid && euid == cred->fsuid)) &&
+        (suid == KEEP || suid == cred->suid))
+        return 0;
     int capable = kernel_cred_effective_cap(cred, KERNEL_CAP_SETUID);
     const uint32_t wanted[3] = {ruid, euid, suid};
     for (int index = 0; index < 3; ++index)
@@ -196,6 +201,9 @@ int kernel_cred_setregid(KernelCredentials *cred, uint32_t rgid, uint32_t egid) 
 }
 
 int kernel_cred_setresgid(KernelCredentials *cred, uint32_t rgid, uint32_t egid, uint32_t sgid) {
+    if ((rgid == KEEP || rgid == cred->gid) && (egid == KEEP || (egid == cred->egid && egid == cred->fsgid)) &&
+        (sgid == KEEP || sgid == cred->sgid))
+        return 0; // as setresuid
     int capable = kernel_cred_effective_cap(cred, KERNEL_CAP_SETGID);
     const uint32_t wanted[3] = {rgid, egid, sgid};
     for (int index = 0; index < 3; ++index)
@@ -392,6 +400,17 @@ int kernel_cred_may_create(const KernelCredentials *cred, const KernelStat *dir)
     return kernel_cred_permission(cred, dir->mode, dir->uid, dir->gid, KERNEL_MAY_WRITE | KERNEL_MAY_EXECUTE);
 }
 
+int kernel_cred_may_link(const KernelCredentials *cred, const KernelStat *source) {
+    if (cred->fsuid == source->uid || kernel_cred_capable(cred, KERNEL_CAP_FOWNER)) return 0;
+    // safe_hardlink_source: a regular file, not set-user-ID nor set-group-ID and group-executable,
+    // that the caller may read and write.
+    uint32_t mode = source->mode;
+    if ((mode & 0170000) != 0100000 || (mode & 04000) || (mode & 02010) == 02010 ||
+        kernel_cred_permission(cred, mode, source->uid, source->gid, KERNEL_MAY_READ | KERNEL_MAY_WRITE))
+        return -LINUX_EPERM;
+    return 0;
+}
+
 int kernel_cred_may_delete(const KernelCredentials *cred, const KernelStat *dir, const KernelStat *victim) {
     int error = kernel_cred_may_create(cred, dir);
     if (error) return error;
@@ -399,6 +418,14 @@ int kernel_cred_may_delete(const KernelCredentials *cred, const KernelStat *dir,
         kernel_cred_capable(cred, KERNEL_CAP_FOWNER))
         return 0;
     return -LINUX_EPERM;
+}
+
+uint32_t kernel_mode_without_privs(uint32_t mode) {
+    uint32_t bits = mode & 07777;
+    if ((mode & MODE_TYPE) == MODE_DIRECTORY) return bits;
+    bits &= ~(uint32_t)MODE_SETUID;
+    if (bits & MODE_GROUP_EXECUTE) bits &= ~(uint32_t)MODE_SETGID;
+    return bits;
 }
 
 int kernel_cred_may_chmod(const KernelCredentials *cred, const KernelStat *file, uint32_t *mode) {
@@ -416,14 +443,9 @@ int kernel_cred_may_chown(const KernelCredentials *cred, const KernelStat *file,
     if (*gid != KEEP && !capable &&
         !(cred->fsuid == file->uid && (new_gid == file->gid || kernel_cred_in_group(cred, new_gid))))
         return -LINUX_EPERM;
-    uint32_t new_mode = file->mode & 07777;
-    if ((file->mode & MODE_TYPE) != MODE_DIRECTORY) {
-        new_mode &= ~(uint32_t)MODE_SETUID;
-        if (new_mode & MODE_GROUP_EXECUTE) new_mode &= ~(uint32_t)MODE_SETGID;
-    }
     *uid = new_uid;
     *gid = new_gid;
-    *mode = new_mode;
+    *mode = kernel_mode_without_privs(file->mode);
     return 0;
 }
 

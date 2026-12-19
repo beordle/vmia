@@ -324,7 +324,7 @@ int32_t darwin_guest_thread_id(const KernelTask *thread) {
     KernelProcessTable *table = kernel_process_table(thread->process);
     int32_t tid = kernel_ptable_add_thread(table, thread->process->pid, 0);
     if (tid < 0) return tid;
-    int error = kernel_ptable_set_cred(table, tid, kernel_task_cred(thread));
+    int error = kernel_ptable_establish_cred(table, tid, kernel_task_cred(thread));
     if (error) kernel_ptable_remove_thread(table, tid);
     return error ? error : tid;
 }

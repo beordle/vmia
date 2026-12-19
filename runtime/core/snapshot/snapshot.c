@@ -644,13 +644,19 @@ static KernelTmpFs *tmpfs_of(const KernelFiles *files, unsigned index) {
     return NULL;
 }
 
-// (core/snapshot/snapshot.h)
-struct KernelTmpFs *kernel_snapshot_tmpfs_named(const KernelFiles *files, const char *name) {
+// The mount of the tmpfs called `name`, or NULL.
+static const KernelMount *tmpfs_mount_named(const KernelFiles *files, const char *name) {
     for (unsigned index = 0; index < files->fs->mount_count; ++index) {
         KernelTmpFs *fs = tmpfs_of(files, index);
-        if (fs && !strcmp(kernel_tmpfs_name(fs), name)) return fs;
+        if (fs && !strcmp(kernel_tmpfs_name(fs), name)) return &files->fs->mounts[index];
     }
     return NULL;
+}
+
+// (core/snapshot/snapshot.h)
+struct KernelTmpFs *kernel_snapshot_tmpfs_named(const KernelFiles *files, const char *name) {
+    const KernelMount *mount = tmpfs_mount_named(files, name);
+    return mount ? tmpfs_of(files, (unsigned)(mount - files->fs->mounts)) : NULL;
 }
 
 void kernel_snapshot_finish_session_tmpfs(const KernelFiles *files) {
@@ -3040,10 +3046,15 @@ static int tmpfs_file_restore(KernelSnapshotRestore *restore, uint32_t version, 
     uint64_t ino = snapshot_get_u64(in), offset = snapshot_get_u64(in);
     unsigned open_flags = snapshot_get_u32(in);
     if (in->error || offset > INT64_MAX) return FAIL(restore, -LINUX_EINVAL, "the snapshot's files are damaged");
-    KernelTmpFs *fs = kernel_snapshot_tmpfs_named(restore->files, name);
-    if (!fs) return FAIL(restore, -LINUX_ENODEV, "the snapshot has a file of the tmpfs %s, which is not mounted here", name);
+    const KernelMount *mount = tmpfs_mount_named(restore->files, name);
+    if (!mount) return FAIL(restore, -LINUX_ENODEV, "the snapshot has a file of the tmpfs %s, which is not mounted here", name);
+    KernelTmpFs *fs = tmpfs_of(restore->files, (unsigned)(mount - restore->files->fs->mounts));
     int error = kernel_tmpfs_open_node(fs, ino, open_flags, (int64_t)offset, out);
-    return error ? FAIL(restore, error, "the snapshot has a file of the tmpfs %s that it does not hold", name) : 0;
+    if (error) return FAIL(restore, error, "the snapshot has a file of the tmpfs %s that it does not hold", name);
+    // A snapshot records the tmpfs, not the mount the file was opened through (a bind of it):
+    // the file is of the tmpfs's own mount (GuestFdResource.mount_id).
+    out->mount_id = mount->mountinfo_id;
+    return 0;
 }
 
 static const KernelSnapshotFileKind tmpfs_file_kind = {KERNEL_SNAPSHOT_FILE_TMPFS, 0, tmpfs_file_restore, NULL};
@@ -3075,7 +3086,11 @@ static int image_file_restore(KernelSnapshotRestore *restore, uint32_t version, 
     snapshot_get_view(in, 16); // the pinned pack record below identifies the file
     uint64_t record = snapshot_get_u64(in);
     if (version || in->error || snapshot_more(in) || flags > UINT32_MAX || type != 0100000) return -LINUX_EINVAL;
-    return kernel_imagefs_restore(restore->process->instance, record, path, (unsigned)flags, offset, out);
+    int error = kernel_imagefs_restore(restore->process->instance, record, path, (unsigned)flags, offset, out);
+    // The image is the root file system: its file is of the root's mount (GuestFdResource.mount_id).
+    const KernelMount *root = error ? NULL : kernel_files_find_mount(restore->files, "/", NULL);
+    if (root) out->mount_id = root->mountinfo_id;
+    return error;
 }
 
 static const KernelSnapshotFileKind image_file_kind = {KERNEL_SNAPSHOT_FILE_IMAGE, 0, image_file_restore, NULL};
@@ -3106,6 +3121,7 @@ static int share_core_file(Instance *instance, unsigned id, int image, GuestFdRe
                   : kernel_tmpfs_adopt_description(instance, object, NULL, &adopted);
     if (error) kernel_object_put(objects, object);
     else {
+        adopted.mount_id = resource->mount_id; // the same file, at the same place
         guest_resource_close(*resource);
         *resource = adopted;
     }

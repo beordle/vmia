@@ -336,7 +336,7 @@ typedef struct KernelCloneArgs {
 3. 提示不适用时，在自动分配区间内选最高的合法起点。普通提示可使用上方窗口，`MAP_32BIT` 和固定地址不允许借用该窗口。只有普通自动分配可以请求扩大已用尽的可增长窗口。
 4. 调用方可只查询地址，或传 `MmTake` 提交可见区间。宿主返回 `-EEXIST` 时放弃该候选，提示失败后仍然搜索它上方的空间，拒绝过的地址不会在同一次分配里重试。其他错误立即返回调用方。区域登记、回滚和对象引用由 `mm.c` 管理。`MAP_FIXED`、`MAP_FIXED_NOREPLACE` 和 `MREMAP_FIXED` 保持独立的替换及冲突检查。
 
-**区域与空洞共用的 AVL 树（[`gap_tree.c`](../core/mm/gap_tree.c)）。** 每个节点拥有一个区域、前驱和后继链接、子树项数和高度，以及紧挨区域之前的可用空洞。最高区域之后的尾部空间单独记录。每个子树缓存按客体页、共享粒度对齐后能容纳的最大长度。先扣除对齐前缀，避免向上取整回绕。
+**区域与空洞共用的 AVL 树（[`gap_tree.c`](../core/mm/gap_tree.c)）。** 每个节点拥有一个区域、前驱和后继链接、子树项数和高度，以及紧挨区域之前的可用空洞。最高区域之后的尾部空间单独记录。每个子树缓存按客体页、共享粒度对齐后能容纳的最大长度。先扣除对齐前缀，避免向上取整回绕。每个子树还缓存其区域的总字节数和其中 `GUEST_LOCKED` 的字节数，即 Linux 的 `total_vm` 和 `locked_vm` 在区域表上的部分；它们与项数一样由每次链接重算，所以 `guest_total_vm`、`guest_locked_vm` 不遍历（再加主线程栈；平坦表短，直接求和）。唯一原地改权限的是 `mlockall` 的批量标记，标完调用 `mm_refresh_sums` 自底向上重算。`RLIMIT_MEMLOCK` 的检查（`mm_lock_future_ok`）因此是常数时间，mlock 范围内已锁定部分只从范围的第一个区域走起。
 
 - 共享映射的粒度填充可能遮住多个相邻空洞。沿链表核对边界粒度中的共享视图，对空洞两端裁剪。空洞被完全遮住时按可见起点保留零长度边界，保持搜索次序。
 - 每个子树维护一个 `holes` 指针，指向查询空洞时第一个需要检查的节点。若本节点空洞为空，且只有一侧有空洞，直接使用该侧的指针。两侧都有空洞时保留分隔节点。旋转、拆分和修复边界时一并更新，无需维护第二棵树。普通页对齐提示按空洞末端定位。更强的对齐仍先定位可见区域，以区分可跳过的共享填充和不可跨过的实际映射。自动选址从高到低，跳过容量不足的子树。常用两种对齐可精确剪枝。更强的自定义对齐只用安全上界，最坏可能逐个试探。独立栈可单独变化，若最高候选撞栈，用栈底收紧上界再查。
@@ -466,6 +466,56 @@ typedef struct KernelExecImage {
 - **fdinfo。** `/proc/self/fdinfo/N` 在通用行之后给出 `Pid:` 和 `NSpid:`（`KernelFileOps.fdinfo`，任何文件都可以用这个钩子追加自己的行）。值是读者看到的 pid（线程 pidfd 是线程的 id）：不在读者的命名空间里为 0，已回收为 -1，僵尸仍然是它的 pid。glibc 的 `pidfd_getpid` 读的就是这一行。`NSpid:` 只给出读者这一层。
 
 还没有做：`pidfd_getfd`；`NSpid:` 中更深层命名空间的 pid；线程结束后的 `PIDFD_INFO_EXIT`（Linux 也给线程留退出码，这里不留）；超过 `KERNEL_PID_EXITS` 个、或快照之前回收的进程的退出状态。
+
+### 调度属性
+
+`core/task/sys_sched.c`。guest 能看到的线程调度属性：策略和实时优先级（`sched_setscheduler`、`sched_setparam`、`sched_setattr` 及其读取）、nice（`setpriority`，按线程）、CPU 亲和性（`sched_setaffinity`、`getcpu`）和 I/O 优先级（`ioprio_set`）。它们都不到达宿主：worker 的线程由宿主调度，guest 分辨不出差别，所以这里只是 Linux 的记账，按规则检查、按值保存、读回来一致。
+
+- **在哪里。** 每个线程一份 `KernelPidSched`（`core/instance/process_table.h`）：亲和性掩码（0 表示全部 CPU）、策略、实时优先级、`SCHED_RESET_ON_FORK`、nice、ioprio，放在它的进程表记录里（实例共享内存）。实例里任何进程都按 tid 在进程表的锁下读写它，所以 `sched_setaffinity(其他进程的 tid)` 和 `/proc` 看到的是同一份；不需要别的锁，也不进进程自己的锁（这些调用的锁类是 MMR：只读写调用者的内存）。原来进程级的 `nice` 字段并入其中，`getpriority`/`setpriority` 的 `PRIO_PROCESS` 和 Linux 一样按线程。
+- **继承。** 新进程（`add_process`）和新线程（`kernel_ptable_add_thread`，`kernel_clone_task` 里 `kernel_ptable_inherit_sched` 取创建它的那个线程）都拷贝创建者的，经 `sched_forked`：带 `SCHED_RESET_ON_FORK` 时实时策略和 `SCHED_IDLE` 回到 `SCHED_OTHER`、优先级 0，负的 nice 回到 0，标志清掉，与 Linux 的 `sched_fork` 一致。
+- **权限**（`sched_permitted`，Linux 的 `__sched_setscheduler` 和 `set_one_prio`）。有 `CAP_SYS_NICE` 都可以。没有时：目标的 uid 或 euid 必须等于调用者的 euid；不能设实时策略，不能离开 `SCHED_IDLE`，不能清 `RESET_ON_FORK`，不能降低 nice。ioprio 的规则另算（`ioprio_check_cap`）：`IOPRIO_CLASS_RT` 要 `CAP_SYS_NICE` 或 `CAP_SYS_ADMIN`，BE 的级别小于 8，`NONE` 的级别必须为 0；目标要和调用者同一个 uid。
+- **sched_setattr/getattr。** 结构体按 `copy_struct_from_user` 读（`guest_copy_struct_in`；size 0 即第一版 48 字节，不认识的部分非零时写回自己的大小并 `E2BIG`），未知标志 `EINVAL`，`UTIL_CLAMP` 是 `EOPNOTSUPP`，`SCHED_DEADLINE` 参数不合法 `EINVAL`、合法时有权限 `EBUSY`（没有可接纳的带宽）无权限 `EPERM`。`getattr` 按调用者给的大小截断并写回。
+- **亲和性。** 可见的 CPU 是 `kernel_online_cpus()`（最多 64 个）；设成全集就存 0，读回全集。设的掩码与在线 CPU 无交集是 `EINVAL`；`getcpu` 报掩码里最低的那个 CPU。
+- **快照。** 进程表快照第 10 版在每条记录后追加这些字段（`core/snapshot/snapshot_process_table.c`）；全部是默认值时仍写第 9 版，旧的 worker 可以读。
+
+没有做的：真的按亲和性或优先级调度（M:N 调度器 `core/sched/` 也不看它们）；`SCHED_DEADLINE` 的带宽接纳；超过 64 个 CPU 的掩码；cgroup 的 cpuset 限制。musl 的 `sched_getparam`/`sched_getscheduler` 在库里直接返回 `ENOSYS`，gVisor 的这几个用例在原生上就失败，不算。
+
+### 别的进程的 /proc 私有文件
+
+`/proc/PID/maps`、`environ`、`auxv` 和 `cwd`、`root` 两个链接说的是目标进程自己的内存和文件表，它们在目标的 worker 里，不在实例共享的进程表里。原先只有进程读自己的才有内容。现在一处渲染（`core/fs/procfs.c` 的 `private_file`，导出为 `kernel_procfs_private`，`core/fs/kernfs.h`），两条路到它：
+
+- **自己的**：直接用本进程的 `GuestMemory` 和 `KernelFiles`。
+- **别的进程的**：先按 Linux 的 `PTRACE_MODE_READ_FSCREDS` 检查（与 `fd` 目录同一个 `may_see_descriptors`），僵尸是 `ENOENT`；然后经远程请求 `KERNEL_REMOTE_PROC_FILE`（`core/task/remote.h`）让目标进程的中继线程在目标那边渲染，按传输块（`KERNEL_TRANSFER_BLOCK`）一段段取回。目标已不在（`ESRCH`）算 `ENOENT`。
+- **锁**：中继线程答这个请求时持 `MM_READ`、`PATH`、`SIGNAL`（`kernel_signal_relay`，按 `kernel_lock.h` 的顺序取），所以渲染时目标的地址空间和文件表不会被同时改。只在进程表说有人在等远程答复时才取这些锁，平时的信号中继只取 `SIGNAL`。
+- **程序的布局**：`environ` 和 `auxv` 要知道初始栈上环境变量字符串的范围和辅助向量。`guest_initial_stack` 把它们记进 `GuestMemory.program`（`GuestProgramLayout`，最多 64 个辅助向量字），fork 拷贝，`execve` 重置后重记。`environ` 读的是那段内存的当前内容，和 Linux 一样；读不出的部分截止。
+- `root` 显示命名空间里的根路径（`kernel_files_root_name`，没有 chroot 时是 `/`）；打开 `/proc/PID/root` 本身是 `ELOOP`（还没有按它进入那个根）。
+
+### /proc/sys 的若干只读值和用户命名空间上限
+
+- `kernel/cap_last_cap`（`KERNEL_CAP_LAST`）、`kernel/overflowuid`/`overflowgid`（`KERNEL_OVERFLOW_ID`）、`kernel/randomize_va_space`（0：布局是确定的，快照要它如此）、`vm/max_map_count`（65530，**不强制**）、`vm/mmap_min_addr`、`vm/overcommit_memory`、`kernel/random/uuid`（每次读一个新的 v4 UUID），以及 `/proc/cmdline` 和 `/proc/devices`（列出实例里真有的字符设备主号）。数值用 `_Static_assert` 绑在 core 的常量上，不会各说各的。
+- **`user/max_user_namespaces`**：Linux 的 `ucounts` 上限按用户命名空间分层。每个用户命名空间（`core/instance/user_namespace.h`）存自己的 `max_user_namespaces`（新建的是 `INT32_MAX`），初始命名空间的上限在表头（默认 `KERNEL_USERNS_MAX`）。`kernel_userns_create` 沿父链向上，每一层数一遍该层之下、同一 uid 创建的活着的命名空间（`kernel_userns_charged`），任何一层到上限就是 `ENOSPC`，和 Linux 的 `inc_ucount` 一致。不存计数而是现数，所以失败、退出和快照恢复都不需要退还。写这个文件要在打开者的命名空间里有 `CAP_SYS_RESOURCE`。全在进程表的锁下。
+- **初始命名空间的链接**：`/proc/PID/ns/` 下的 `net`、`uts`、`ipc`、`cgroup`、`time`、`time_for_children` 指向初始命名空间（固定 inode，`KERNEL_INITNS_HANDLE`），`NS_GET_NSTYPE` 答对应的类型。实例还没有这些命名空间的 `unshare`。
+- **快照**：进程表第 11 版在第 10 版之后追加上限（u8 是否设过、u32 初始上限，然后每个用户命名空间一个 u32）；都是默认值时仍写旧版本。
+- **写的权限**（Linux 的 `proc_sys_permission`）：这个文件写得进去，看的是打开者在它所在的用户命名空间里有没有 `CAP_SYS_RESOURCE`（`kernel/ucount.c` 的 `set_permissions`），不看 uid 和 stat 里的 0644。所以 nobody `unshare(CLONE_NEWUSER)` 之后能写自己那层的上限。决定由 procfs 的 `KernelFsOps.access` 给出，`open` 和 `access(2)` 都先问它（15-credentials.md 第 5 节），不在打开路径里为这个文件开特例。
+
+### 多 UID：别的用户看到的 /proc
+
+gVisor 以前只以 nobody 跑（原生和 worker 两边都是），worker 里的 guest 却是 root，两边身份并不对称，要 root 的用例在两边都被跳过。现在 cell 带一个身份维度（`tests/external/README.md` 的"Identities"），以 root 跑一遍量出的差距在这里补上：
+
+- **`/proc/PID/fdinfo`**：`fdinfo` 目录是 0555（`fd` 仍是 0500），同一用户、能 ptrace 读的进程可以看别的进程的 `fdinfo/N`。内容和 `maps` 一样经 `KERNEL_REMOTE_PROC_FILE` 由目标进程渲染：请求字的低 8 位是种类（`KERNEL_PROC_PRIVATE_FDINFO`），其上是 fd 号（`kernel_proc_private_request`）；渲染和读自己的共用 `render_fdinfo`。打开时就取回内容，之后读的是这份。
+- **`/proc/PID` 下文件的属主**（Linux 的 `task_dump_owner`）：是进程的有效 uid 和 gid；进程不可 dump 时（换过身份，或 `PR_SET_DUMPABLE` 0），除 0555 的目录（`/proc/PID` 本身、`task`、`fdinfo`）外都是 root 的，即进程自己用户命名空间里的 0（id 在这里按命名空间内的值存）。统一在 `procfs_stat` 的 `dump_owner` 一处决定。原先一律是有效 uid，guest 以 root 跑时看不出来；以 65534 跑时又恰好落在 gVisor 允许的 overflow uid 上，直到 CI 的 runner 以 uid 1001 跑才暴露（`ProcPid.RootDumpableOwner`）。
+- **`/proc/PID/stat`**：第 18、19、40、41 列是调度属性给出的优先级、nice、实时优先级和策略（实时为 `-1 - priority`，否则 `20 + nice`）。
+- **`/proc/PID/oom_score`**：按 Linux 的 `oom_badness` 算：`oom_score_adj` 为 -1000 时是 0，否则 `resident + adj × total / 1000`，`total` 取 `KERNEL_RAM_KB / 4` 页，再换到 0..1000 的分数（`proc_oom_score` 的 `× 1000 / total` 再乘 2/3）。`resident` 是目标的驻留页数。
+- **`/proc/sys/fs/protected_hardlinks`** 为 1，`link` 照此检查（15-credentials.md 第 5 节）。
+- **只读的生成文件**（`kernel_blob_open`）：以写方式打开先按 0444 检查权限（非 root 是 `EACCES`），root 打开得了、写是 `EINVAL`，和 Linux 对只读 proc 文件的回答一样。
+- **管道的 `fchown`**：匿名管道和 FIFO 记着创建者的 uid、gid 和权限（快照已经存它们），`fchown` 在实例锁下改它们；tmpfs 上的 FIFO 交给 tmpfs 的 inode（`KernelFifoInodeOps.chown`，在 tmpfs 的 store 锁下）。
+
+### msync 和 ELF 头
+
+- `msync`、`mincore`、`mlock`、`madvise` 判断"范围里有没有未映射的部分"只问 VMA（`mm.c` 的 `mapped`，Linux 的 `find_vma`），不再问宿主页，所以 `PROT_NONE` 的映射算映射了（gVisor `msync_test` 全部 110 例）。
+- ELF 头的检查和 Linux 的 `load_elf_binary` 一样只看魔数、`ELFCLASS64`、小端、机器和类型（`elf_header_is_ours`）；`e_ehsize`、`e_version` 不看（gVisor 的 `exec_binary_test` 写的 `e_ehsize` 是 0）。入口不必在可执行段里，程序头不必在某个 `PT_LOAD` 里（此时 `AT_PHDR` 是装载偏移）。
+
+没有做的：`exec_binary_test` 余下的装载器边角（只有匿名段的 bss 权限、乱序段、解释器错误码 `ELIBBAD`、`MaxRecursion` 的 `ELOOP`）；`/proc/sys/fs/suid_dumpable`；`/proc/PID/task/TID/comm` 的写入；进程的 RSS 统计；快照不带 `GuestMemory.program`，恢复后读 `environ`、`auxv` 是空的（`auxv` 是缺省的 PAGESZ/CLKTCK）。
 
 ## 本阶段完成后的状态
 

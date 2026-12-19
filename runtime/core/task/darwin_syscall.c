@@ -637,13 +637,8 @@ static int32_t darwin_mount_fsid0(const KernelMount *mount, const char *mounted_
 
 // Some generated resources have an owning filesystem but no printable path.
 static const KernelMount *darwin_file_mount(const KernelFiles *files, const GuestFdResource *file) {
-    const KernelFsContext *fs = files ? files->fs : NULL; // a process without descriptors has no mounts
-    for (unsigned i = 0; fs && i < fs->mount_count; ++i) {
-        const KernelMount *mount = &fs->mounts[i];
-        if (mount->detached || (mount->bind_origin ? mount->mountinfo_id : 0) != file->bind_mount_id) continue;
-        if (mount->ops->owns && mount->ops->owns(mount->fs, file)) return mount;
-    }
-    return NULL;
+    const KernelMount *mount = kernel_files_file_mount(files, file); // a process without descriptors has no mounts
+    return mount && !mount->detached ? mount : NULL;
 }
 
 // Volume clients key both directories and files by their backing device.

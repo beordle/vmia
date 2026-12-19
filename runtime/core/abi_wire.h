@@ -86,7 +86,8 @@ typedef struct {
     uint32_t stx_rdev_minor;
     uint32_t stx_dev_major;
     uint32_t stx_dev_minor;
-    uint64_t spare2[14];
+    uint64_t stx_mnt_id;
+    uint64_t spare2[13];
 } LinuxStatx;
 _Static_assert(sizeof(LinuxStatx) == 256, "Linux struct statx size");
 
@@ -151,6 +152,8 @@ _Static_assert(sizeof(LinuxSignalfdSiginfo) == 128, "Linux signalfd_siginfo size
 enum {
     LINUX_STATX_BASIC_STATS = 0x7ffu,
     LINUX_STATX_BTIME       = 0x800u,
+    LINUX_STATX_MNT_ID      = 0x1000u,
+    LINUX_STATX_ATTR_MOUNT_ROOT = 0x2000u, // stx_attributes
     LINUX_TMPFS_MAGIC       = 0x01021994,
     LINUX_DEVPTS_MAGIC      = 0x00001cd1,
     LINUX_EXT4_SUPER_MAGIC  = 0xef53,

@@ -289,6 +289,8 @@ static void device_close(void *object) {
     free(object);
 }
 
+static int device_maps_anonymous(void *object) { return devices[((Device *)object)->index].kind == DEVICE_ZERO; }
+
 static const KernelFileOps device_ops = {
     .concurrent = 1,
     .whole_transfers = 1,
@@ -300,6 +302,7 @@ static const KernelFileOps device_ops = {
     .get_flags = device_get_flags,
     .set_flags = device_set_flags,
     .stat = device_stat,
+    .maps_anonymous = device_maps_anonymous,
     .description_created = device_description_created,
     .fork_prepare = device_fork_prepare,
     .share = device_share,
@@ -646,7 +649,11 @@ static int devfs_describe_file(void *instance, const GuestFdResource *file, char
 }
 
 static int devfs_owns(void *instance, const GuestFdResource *file) {
-    return file->ops == &device_ops || kernel_generated_owns(&kernel_devfs_ops, instance, file);
+    const KernelDevFs *fs = instance;
+    // The files devfs_describe_file names: devices, its generated directories, pseudo-terminals
+    // (one TIOCGPTPEER opens with no walk) and the files of its storage (/dev/shm).
+    return file->ops == &device_ops || kernel_generated_owns(&kernel_devfs_ops, instance, file) ||
+           (fs->pseudo_terminals && kernel_pty_file(file)) || (fs->storage && kernel_tmpfs_ops.owns(fs->storage, file));
 }
 
 // A device file another process shared: the device its description names.

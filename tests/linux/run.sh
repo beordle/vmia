@@ -100,6 +100,8 @@ fi
 "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$here/window_fault.c" -o "$out/window_fault_pie"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/tmpfile.c" -o "$out/tmpfile"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/rw_whole.c" -o "$out/rw_whole"
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/mount_race.c" -o "$out/mount_race"
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/file_mount.c" -o "$out/file_mount"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/sparse.c" -o "$out/sparse"
 "${CC:-cc}" -O1 "$here/copy.c" -o "$out/copy"
 "${CC:-cc}" -O1 "$here/timers.c" -o "$out/timers"
@@ -1202,6 +1204,16 @@ if selected shadow-rw-whole && ! cmp -s "$out/shadow-rw-whole-native.out" "$out/
     diff "$out/shadow-rw-whole-native.out" "$out/shadow-rw-whole.out" | head -n 10 | sed 's/^/    /'
     failed="$failed shadow-rw-whole-output"
 fi
+# Opens by a directory descriptor while another thread mounts and unmounts a tmpfs
+# (tests/linux/mount_race.c): an open that sleeps without the locks finds its mount again
+# (core/fd/files.h, KernelPath). The guest is root under the worker; natively it would need root.
+expect shadow-mount-race 0 timeout 120 $run --root / "$out/mount_race"
+expect_line shadow-mount-race stdout PASSED
+# An open file keeps the mount it was opened through (tests/linux/file_mount.c,
+# GuestFdResource.mount_id): statx of the descriptor and fdinfo name it, a bind's own, through a
+# lazy unmount and a fork. The guest is root under the worker.
+expect shadow-file-mount 0 $run --root / "$out/file_mount"
+expect_line shadow-file-mount stdout PASSED
 # Files of terabytes that hold a few bytes, in tmpfs (tests/linux/sparse.c): they cost what they
 # hold, and what a shrink took reads as zero again, against the host kernel's answer.
 expect shadow-sparse-native 0 "$out/sparse"
@@ -1829,6 +1841,32 @@ with tarfile.open(sys.argv[1], "w") as tar:
         expect shell-import-evil 125 env VMIA_HOME="$out/shell-import-evil-home" "$vmia" import "$out/shell-import-evil.tar"
         expect shell-import-evil-outside 1 test -e "$outside/pwn"
         expect shell-import-evil-nothing-left 1 test -e "$out/shell-import-evil-home/images/default/rootfs"
+        # Owners (refactor/15-credentials.md, section 4): an image keeps the archive's owner, group
+        # and set-ID bits in the owner records, the last entry of a directory named twice holds, and
+        # every guest user can enter the shell's `/` (the upper layer's root).
+        owners_home=$out/shell-import-owners
+        rm -rf "$owners_home"
+        owners_archive() { # the root's archive with three entries of other owners added
+            cp "$out/shell-rootfs.tar" "$out/shell-import-owners.tar" && python3 -c 'import io, sys, tarfile
+with tarfile.open(sys.argv[1], "a") as tar:
+    def add(name, kind, mode, uid, gid, data=b""):
+        entry = tarfile.TarInfo(name); entry.type = kind; entry.mode = mode; entry.uid = uid; entry.gid = gid
+        entry.size = len(data); tar.addfile(entry, io.BytesIO(data) if data else None)
+    add("./srv", tarfile.DIRTYPE, 0o2750, 1234, 42)
+    add("./srv/data", tarfile.REGTYPE, 0o640, 1234, 42, b"data\n")
+    add("./usr/local/bin/setuid", tarfile.REGTYPE, 0o4755, 0, 0, b"x")
+' "$out/shell-import-owners.tar"
+        }
+        expect shell-import-owners-archive 0 owners_archive
+        expect shell-import-owners 0 env VMIA_HOME="$owners_home" "$vmia" import "$out/shell-import-owners.tar"
+        expect shell-import-owners-run 0 env VMIA_HOME="$owners_home" "$vmia" shell -- sh -c '
+            stat -c "%n %u %g %a" /srv /srv/data /usr/local/bin/setuid
+            su -s /bin/sh nobody -c "ls / >/dev/null && echo root listed; cat /srv/data || echo data refused"'
+        expect_line shell-import-owners-run stdout '/srv 1234 42 2750'
+        expect_line shell-import-owners-run stdout '/srv/data 1234 42 640'
+        expect_line shell-import-owners-run stdout '/usr/local/bin/setuid 0 0 4755'
+        expect_line shell-import-owners-run stdout 'root listed'
+        expect_line shell-import-owners-run stdout 'data refused'
     fi
 fi
 

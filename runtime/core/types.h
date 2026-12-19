@@ -29,6 +29,11 @@ enum {
     KERNEL_TCSETS = 0x5402u,
     KERNEL_TCSETSW = 0x5403u,
     KERNEL_TCSETSF = 0x5404u,
+    // The same with struct termios2 (its speeds after it): _IOR('T', 0x2A) and _IOW('T', 0x2B..0x2D).
+    KERNEL_TCGETS2 = 0x802c542au,
+    KERNEL_TCSETS2 = 0x402c542bu,
+    KERNEL_TCSETSW2 = 0x402c542cu,
+    KERNEL_TCSETSF2 = 0x402c542du,
     KERNEL_TCSBRK = 0x5409u,
     KERNEL_TCXONC = 0x540Au,
     KERNEL_TCFLSH = 0x540Bu,
@@ -63,6 +68,11 @@ enum {
     KERNEL_FIONCLEX = 0x5450u,
     KERNEL_FIOCLEX = 0x5451u,
     KERNEL_FIOASYNC = 0x5452u,
+    // A socket's owner, the process or group its SIGIO and SIGURG go to (Linux's sock_ioctl).
+    KERNEL_FIOSETOWN = 0x8901u,
+    KERNEL_SIOCSPGRP = 0x8902u,
+    KERNEL_FIOGETOWN = 0x8903u,
+    KERNEL_SIOCGPGRP = 0x8904u,
     KERNEL_TIOCGPTN = 0x80045430u,
     KERNEL_TIOCSPTLCK = 0x40045431u,
     KERNEL_TIOCGPKT = 0x80045438u,

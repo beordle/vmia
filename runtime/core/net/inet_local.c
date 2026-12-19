@@ -38,8 +38,6 @@ enum {
     INET_SOMAXCONN = 4096,
     // The loopback MSS and initial congestion window determine the send growth target.
     SNDBUF_ESTABLISHED = 2626560,
-    // si_code of signal-driven I/O.
-    POLL_IN = 1, POLL_OUT = 2, POLL_ERR = 4, POLL_HUP = 6,
     // Linux's TCP states (TCP_INFO, the state Linux would show).
     TCP_ESTABLISHED = 1, TCP_SYN_SENT = 2, TCP_FIN_WAIT2 = 5, TCP_CLOSE = 7, TCP_CLOSE_WAIT = 8,
     TCP_LISTEN = 10,
@@ -155,13 +153,13 @@ static void advance(Op *op, Endpoint *receiver) {
             in->urgent_byte = byte_at(op, receiver, in->urgent_seq);
         }
         kernel_transport_wake_in(op, receiver);
-        kernel_transport_signal(op, receiver, POLL_IN, 0);
+        kernel_transport_signal(op, receiver, KERNEL_POLL_IN, 0);
         Endpoint *sender = peer_of(op, receiver);
         if (sender) {
             kernel_transport_wake_out(op, sender);
             if ((sender->inet.flags & KERNEL_INET_NOSPACE) && writable_to(sender, receiver)) {
                 sender->inet.flags &= ~KERNEL_INET_NOSPACE;
-                kernel_transport_signal(op, sender, POLL_OUT, 0); // sk_stream_write_space
+                kernel_transport_signal(op, sender, KERNEL_POLL_OUT, 0); // sk_stream_write_space
             }
         }
     }
@@ -169,7 +167,7 @@ static void advance(Op *op, Endpoint *receiver) {
         in->flags = (in->flags & ~KERNEL_INET_FIN_PENDING) | KERNEL_INET_FIN_RECEIVED; // tcp_fin
         receiver->shutdown |= SHUT_RD;
         wake_both(op, receiver);
-        kernel_transport_signal(op, receiver, receiver->shutdown == SHUT_BOTH ? POLL_HUP : POLL_IN, 0);
+        kernel_transport_signal(op, receiver, receiver->shutdown == SHUT_BOTH ? KERNEL_POLL_HUP : KERNEL_POLL_IN, 0);
     }
 }
 
@@ -188,7 +186,7 @@ static void reset(Op *op, Endpoint *self) {
     self->shutdown = SHUT_BOTH;
     self->peer = 0;
     wake_both(op, self);
-    kernel_transport_signal(op, self, POLL_ERR, 0);
+    kernel_transport_signal(op, self, KERNEL_POLL_ERR, 0);
 }
 
 static void syn_unlink(Op *op, Endpoint *client) {
@@ -219,7 +217,7 @@ static void fail(Op *op, Endpoint *client, int error) {
     client->inet.flags |= KERNEL_INET_FAILED;
     client->shutdown = SHUT_BOTH;
     wake_both(op, client);
-    kernel_transport_signal(op, client, POLL_ERR, 0);
+    kernel_transport_signal(op, client, KERNEL_POLL_ERR, 0);
 }
 
 static void send_fin(Op *op, Endpoint *self) {
@@ -314,7 +312,7 @@ int kernel_inet_local_open(KernelTransport *view, const KernelInetLocalOptions *
             if (from->oobinline) endpoint->inet.flags |= KERNEL_INET_OOBINLINE;
             endpoint->inet.maxseg = from->maxseg;
             endpoint->linger = (KernelSocketLinger){from->abortive != 0, 0};
-            endpoint->inet.async = from->async;
+            endpoint->async = from->async;
         }
         *ref = ref_of(&op, endpoint);
     }
@@ -356,9 +354,9 @@ static int establish(Op *op, Endpoint *client, Endpoint *listener) {
     client->peer = ref_of(op, child);
     client->listener = 0;
     kernel_transport_wake_in(op, listener);
-    kernel_transport_signal(op, listener, POLL_IN, 0);
+    kernel_transport_signal(op, listener, KERNEL_POLL_IN, 0);
     wake_both(op, client);
-    kernel_transport_signal(op, client, POLL_OUT, 0);
+    kernel_transport_signal(op, client, KERNEL_POLL_OUT, 0);
     return 0;
 }
 
@@ -417,7 +415,7 @@ int kernel_inet_local_connect(KernelTransport *view, uint32_t ref, uint32_t list
         self->inet.flags |= KERNEL_INET_FAILED;
         self->shutdown = SHUT_BOTH;
         wake_both(&op, self);
-        kernel_transport_signal(&op, self, POLL_ERR, 0);
+        kernel_transport_signal(&op, self, KERNEL_POLL_ERR, 0);
         error = -LINUX_ECONNREFUSED;
     } else {
         Inet *in = &self->inet;
@@ -939,14 +937,6 @@ int kernel_inet_local_set(KernelTransport *view, uint32_t ref, KernelInetOption 
     }
     kernel_transport_end(&op);
     return error;
-}
-
-void kernel_inet_local_set_async(KernelTransport *view, uint32_t ref, const GuestFileAsync *async) {
-    Op op;
-    kernel_transport_begin(&op, view);
-    Endpoint *self = live(&op, ref);
-    if (self) self->inet.async = *async;
-    kernel_transport_end(&op);
 }
 
 int kernel_inet_local_info(KernelTransport *view, uint32_t ref, void *out, size_t size) {

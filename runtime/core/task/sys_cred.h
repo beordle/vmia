@@ -22,8 +22,11 @@ int kernel_cred_darwin_system_info(const KernelTask *task, const char *type);
 const KernelCredentials *kernel_task_cred(const KernelTask *task);
 // The calling thread's (kernel_current), or the instance's initial ones outside a system call.
 const KernelCredentials *kernel_cred_current(void);
-// Stores `cred` as `task`'s credentials: its copy, and its record in the process table.
+// Stores `cred` as `task`'s credentials: its copy, and its record in the process table; a change
+// (kernel_ptable_set_cred).
 void kernel_cred_commit(KernelTask *task, const KernelCredentials *cred);
+// The same for the identity a task starts with (kernel_ptable_establish_cred).
+void kernel_cred_establish(KernelTask *task, const KernelCredentials *cred);
 
 // The instance's first thread: the initial credentials (kernel_cred_initial), and the instance's
 // identity into the process table's header. kernel_process_start calls it.

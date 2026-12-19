@@ -74,6 +74,9 @@ class Bridge:
     components = ()
     staged = ()               # the parts of a build the guests use, relative to it
     build_version = 1         # raise when the bridge changes how it builds
+    # The guest identities its cases may run as (backends.IDENTITIES; README, "Identities"): ''
+    # alone unless running every case natively as root changes nothing outside the case.
+    identities = ('',)
 
     def build(self, arch, out, zig, patterns=None, jobs=None, log=print):
         """Builds static PIE Linux ELFs for arch into out: for the cases whose ids match one of

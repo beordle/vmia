@@ -1072,6 +1072,18 @@ static int set_mode(Node *node, uint32_t mode) {
     return 0;
 }
 
+// A write or a change of size by a caller without CAP_FSETID takes a regular file's privileges
+// (kernel_mode_without_privs), in the same change, under the lock chmod takes: Linux's
+// file_remove_privs and ATTR_KILL_SUID. Under the lock, from the guest's calls only (file_pwrite,
+// file_write, file_ftruncate): a file core/ fills for itself (kernfs text, a restored unlinked
+// file) keeps its mode.
+static void remove_privs(Node *node) {
+    uint32_t mode = kernel_mode_without_privs(node->mode);
+    if (mode == (node->mode & 07777) || !is_type(node, MODE_REGULAR)) return;
+    const KernelCredentials *cred = kernel_cred_current();
+    if (cred && !kernel_cred_capable(cred, KERNEL_CAP_FSETID)) (void)set_mode(node, mode);
+}
+
 static void set_times(Node *node, const KernelTimespec times[2]) {
     if (times[0].nsec != KERNEL_UTIME_OMIT) node->atime = times[0];
     if (times[1].nsec != KERNEL_UTIME_OMIT) node->mtime = times[1];
@@ -1125,8 +1137,17 @@ static int fifo_inode_chmod(Instance *instance, KernelObjectId id, uint32_t mode
     return error;
 }
 
+static int fifo_inode_chown(Instance *instance, KernelObjectId id, uint32_t uid, uint32_t gid, uint32_t mode) {
+    KernelTmpFs fs = fifo_store_view(instance);
+    lock(&fs);
+    uint32_t node = fifo_inode_locked(&fs, id);
+    if (node) set_owner(node_at(&fs, node), uid, gid, mode);
+    unlock(&fs);
+    return node ? 0 : -LINUX_ESTALE;
+}
+
 const KernelFifoInodeOps kernel_tmpfs_fifo_inodes = {
-    .stat = fifo_inode_stat, .statfs = fifo_inode_statfs, .chmod = fifo_inode_chmod,
+    .stat = fifo_inode_stat, .statfs = fifo_inode_statfs, .chmod = fifo_inode_chmod, .chown = fifo_inode_chown,
 };
 
 // ---- Open files -------------------------------------------------------------------------------
@@ -1205,6 +1226,7 @@ static int64_t file_pwrite(void *object, const void *buffer, size_t length, int6
     if (offset < 0) return -LINUX_EINVAL;
     lock(file->fs);
     int64_t result = file_pwrite_locked(file, buffer, length, offset);
+    if (result > 0) remove_privs(node_at(file->fs, file->node));
     unlock(file->fs);
     return result;
 }
@@ -1230,7 +1252,10 @@ static int64_t file_write(void *object, const void *buffer, size_t length, unsig
     KernelTmpFileState *state = file_state(file);
     int64_t position = (state->flags & KOPEN_APPEND) ? (int64_t)node_at(file->fs, file->node)->size : state->offset;
     int64_t count = file_pwrite_locked(file, buffer, length, position);
-    if (count > 0) state->offset = position + count;
+    if (count > 0) {
+        state->offset = position + count;
+        remove_privs(node_at(file->fs, file->node));
+    }
     unlock(file->fs);
     return count;
 }
@@ -1343,6 +1368,7 @@ static int file_ftruncate(void *object, int64_t length) {
                 : (((uint64_t)length < node->size && (node->seals & SEAL_SHRINK)) ||
                    ((uint64_t)length > node->size && (node->seals & SEAL_GROW))) ? -LINUX_EPERM
                 : resize(file->fs, file->node, (uint64_t)length);
+    if (!error && !shm) remove_privs(node);
     if (!error) changed(node);
     unlock(file->fs);
     return error;
@@ -1981,6 +2007,7 @@ static const KernelFileOps file_ops = {
     .lseek = file_lseek,
     .getdents = file_getdents,
     .ftruncate = file_ftruncate,
+    .removes_privs = 1,
     .get_flags = file_get_flags,
     .reopen = file_reopen,
     .set_flags = file_set_flags,
@@ -2617,6 +2644,11 @@ static int tmpfs_node_of(void *instance, const GuestFdResource *resource, Kernel
 
 static void tmpfs_node_release(void *instance, KernelFsNode node) { (void)instance, (void)node; }
 
+// A file of this tmpfs, however it came to the process: opened here, or received from another
+// process through the instance's view of the store (kernel_tmpfs_adopt_description), which no
+// mount of this process opened (GuestFdResource.mount_id).
+static int tmpfs_owns(void *instance, const GuestFdResource *resource) { return own_file(instance, resource) != NULL; }
+
 // A tmpfs is what its store's mount of its name holds, which a snapshot saves (kernel_tmpfs_snapshot_save):
 // its kind and name are what the restoring worker must mount at the same place.
 static int tmpfs_snapshot(void *instance, KernelFsSnapshot *out) {
@@ -2680,6 +2712,7 @@ const KernelFsOps kernel_tmpfs_ops = {
     .lookup = tmpfs_lookup,
     .cache_policy = tmpfs_cache_policy,
     .node_of = tmpfs_node_of,
+    .owns = tmpfs_owns,
     .node_release = tmpfs_node_release,
     .describe_file = tmpfs_describe_file,
     .tmpfile = tmpfs_tmpfile,

@@ -161,11 +161,19 @@ int kernel_cred_overrides(const KernelCredentials *cred);
 int kernel_cred_owns(const KernelCredentials *cred, uint32_t uid);
 // Making an entry in directory `dir`: write and search. 0 or -EACCES.
 int kernel_cred_may_create(const KernelCredentials *cred, const KernelStat *dir);
+// Making a hard link to `source` under fs.protected_hardlinks, which the instance always has
+// (Linux's may_linkat): its owner and CAP_FOWNER may; anyone else only to a regular file without
+// set-user-ID or executable set-group-ID that they may read and write. 0 or -LINUX_EPERM.
+int kernel_cred_may_link(const KernelCredentials *cred, const KernelStat *source);
 // Removing (or replacing) `victim` from `dir`: write and search, and the sticky bit's rule.
 // 0, -EACCES or -EPERM.
 int kernel_cred_may_delete(const KernelCredentials *cred, const KernelStat *dir, const KernelStat *victim);
 // chmod of a file with stat `file` to *mode (07777): -EPERM for one the caller may not change;
 // drops S_ISGID from *mode where Linux does.
+// The mode bits (07777) of `mode` that a write, a change of size or a chown leaves (Linux's
+// should_remove_suid and setattr_should_drop_sgid): S_ISUID goes, and S_ISGID where group execute
+// is set (without it S_ISGID marks mandatory locking, and stays). A directory keeps both.
+uint32_t kernel_mode_without_privs(uint32_t mode);
 int kernel_cred_may_chmod(const KernelCredentials *cred, const KernelStat *file, uint32_t *mode);
 // chown of a file with stat `file` to *uid and *gid (KERNEL_ID_KEEP keeps one): -EPERM, or 0 with
 // the owner, group and mode (07777) the file gets.
