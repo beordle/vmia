@@ -311,6 +311,8 @@ struct VmiaMemory {
 
 typedef struct {
     uint32_t id;
+    uint32_t *spv_words;
+    size_t spv_len;
 } VmiaShader;
 
 typedef struct {
@@ -1302,9 +1304,18 @@ static VkResult vkCreateShaderModule_impl(VmiaDevice *dev, const void *ci, const
     VmiaShader *s = vk_alloc(sizeof(*s));
     if (!s) return VK_ERROR_OUT_OF_HOST_MEMORY;
     s->id = dev->inst->transport.next_id++;
+    s->spv_words = NULL;
+    s->spv_len = 0;
     uint32_t ulen = (uint32_t)code_size;
+    if (ulen >= 20u && (ulen & 3u) == 0u && code) {
+        s->spv_words = vk_alloc(ulen);
+        if (s->spv_words) {
+            vk_memcpy(s->spv_words, code, ulen);
+            s->spv_len = ulen;
+        }
+    }
     unsigned char *p = transport_begin(&dev->inst->transport, VK_OP_CREATE_SHADER, 8u + ulen);
-    if (!p) { vk_free(s); return VK_ERROR_DEVICE_LOST; }
+    if (!p) { if (s->spv_words) vk_free(s->spv_words); vk_free(s); return VK_ERROR_DEVICE_LOST; }
     vk_memcpy(p + 0, &s->id, 4);
     vk_memcpy(p + 4, &ulen, 4);
     vk_memcpy(p + 8, code, ulen);
@@ -1319,7 +1330,167 @@ static void vkDestroyShaderModule_impl(VmiaDevice *dev, VkHandle64 sh, const voi
     if (!s) return;
     unsigned char *p = transport_begin(&dev->inst->transport, VK_OP_DESTROY_SHADER, 4);
     if (p) { vk_memcpy(p, &s->id, 4); transport_submit(&dev->inst->transport, 0); }
+    if (s->spv_words) vk_free(s->spv_words);
     vk_free(s);
+}
+
+static uint32_t vk_specialize_shader(VmiaDevice *dev, VmiaShader *sh, const void *spec_raw) {
+    if (!sh) return 0;
+    if (!spec_raw || !sh->spv_words || sh->spv_len < 20u) return sh->id;
+    const unsigned char *si = spec_raw;
+    uint32_t nent = 0;
+    const unsigned char *entries = NULL;
+    size_t data_sz = 0;
+    const unsigned char *data = NULL;
+    if (sizeof(void *) == 4) {
+        vk_memcpy(&nent, si + 0, 4);
+        vk_memcpy(&entries, si + 4, 4);
+        vk_memcpy(&data_sz, si + 8, 4);
+        vk_memcpy(&data, si + 12, 4);
+    } else {
+        vk_memcpy(&nent, si + 0, 4);
+        vk_memcpy(&entries, si + 8, 8);
+        vk_memcpy(&data_sz, si + 16, 8);
+        vk_memcpy(&data, si + 24, 8);
+    }
+    if (nent == 0u || !entries || !data || data_sz == 0u) return sh->id;
+    size_t ent_stride = sizeof(void *) == 4 ? 12u : 16u;
+    size_t nwords = sh->spv_len / 4u;
+    if (nwords < 5u || sh->spv_words[0] != 0x07230203u) return sh->id;
+    uint32_t *w = vk_alloc(sh->spv_len);
+    if (!w) return sh->id;
+    vk_memcpy(w, sh->spv_words, sh->spv_len);
+    uint32_t map_res[64];
+    uint32_t map_ent[64];
+    uint32_t nmap = 0;
+    size_t pc = 5u;
+    while (pc < nwords) {
+        uint32_t wc = w[pc] >> 16;
+        uint32_t op = w[pc] & 0xFFFFu;
+        if (wc == 0u || pc + wc > nwords) break;
+        if (op == 71u && wc >= 4u && w[pc + 2] == 1u) { // OpDecorate %target SpecId <cid>
+            uint32_t tid = w[pc + 1], cid = w[pc + 3];
+            for (uint32_t ei = 0; ei < nent; ++ei) {
+                uint32_t ecid = 0;
+                vk_memcpy(&ecid, entries + ei * ent_stride + 0, 4);
+                if (ecid == cid && nmap < 64u) {
+                    map_res[nmap] = tid;
+                    map_ent[nmap] = ei;
+                    nmap++;
+                    break;
+                }
+            }
+        }
+        pc += wc;
+    }
+    int patched = 0;
+    if (nmap > 0u) {
+        pc = 5u;
+        while (pc < nwords) {
+            uint32_t wc = w[pc] >> 16;
+            uint32_t op = w[pc] & 0xFFFFu;
+            if (wc == 0u || pc + wc > nwords) break;
+            if ((op == 48u || op == 49u || op == 50u) && wc >= 3u) {
+                uint32_t rid = w[pc + 2];
+                for (uint32_t mi = 0; mi < nmap; ++mi) {
+                    if (map_res[mi] != rid) continue;
+                    uint32_t eoff = 0; size_t esz = 0;
+                    vk_memcpy(&eoff, entries + map_ent[mi] * ent_stride + 4, 4);
+                    vk_memcpy(&esz, entries + map_ent[mi] * ent_stride + 8, sizeof(esz));
+                    if (eoff + esz <= data_sz) {
+                        if (op == 48u || op == 49u) {
+                            uint32_t bval = 0;
+                            vk_memcpy(&bval, data + eoff, esz >= 4u ? 4u : esz);
+                            w[pc] = (wc << 16) | (bval ? 48u : 49u);
+                            patched = 1;
+                        } else if (op == 50u && wc >= 4u && esz >= 4u) {
+                            uint32_t v0 = 0;
+                            vk_memcpy(&v0, data + eoff, 4);
+                            w[pc + 3] = v0;
+                            if (wc >= 5u && esz >= 8u) {
+                                uint32_t v1 = 0;
+                                vk_memcpy(&v1, data + eoff + 4, 4);
+                                w[pc + 4] = v1;
+                            }
+                            patched = 1;
+                        }
+                    }
+                    break;
+                }
+            }
+            pc += wc;
+        }
+    }
+    if (!patched) {
+        vk_free(w);
+        return sh->id;
+    }
+    // If the shader decorates an OpSpecConstantComposite with BuiltIn WorkgroupSize (25),
+    // sync its specialized (x, y, z) values into OpExecutionMode LocalSize (17) so Naga emits
+    // the specialized @workgroup_size(x, y, z).
+    {
+        uint32_t wg_id = 0;
+        pc = 5u;
+        while (pc < nwords) {
+            uint32_t wc = w[pc] >> 16, op = w[pc] & 0xFFFFu;
+            if (wc == 0u || pc + wc > nwords) break;
+            if (op == 71u && wc >= 4u && w[pc + 2] == 11u && w[pc + 3] == 25u) { // OpDecorate %id BuiltIn WorkgroupSize
+                wg_id = w[pc + 1];
+                break;
+            }
+            pc += wc;
+        }
+        if (wg_id) {
+            uint32_t c_ids[3] = {0, 0, 0};
+            int found_wg = 0;
+            pc = 5u;
+            while (pc < nwords) {
+                uint32_t wc = w[pc] >> 16, op = w[pc] & 0xFFFFu;
+                if (wc == 0u || pc + wc > nwords) break;
+                if ((op == 51u || op == 44u) && wc >= 6u && w[pc + 2] == wg_id) {
+                    c_ids[0] = w[pc + 3]; c_ids[1] = w[pc + 4]; c_ids[2] = w[pc + 5];
+                    found_wg = 1;
+                    break;
+                }
+                pc += wc;
+            }
+            if (found_wg) {
+                uint32_t wg_vals[3] = {1u, 1u, 1u};
+                pc = 5u;
+                while (pc < nwords) {
+                    uint32_t wc = w[pc] >> 16, op = w[pc] & 0xFFFFu;
+                    if (wc == 0u || pc + wc > nwords) break;
+                    if ((op == 50u || op == 43u) && wc >= 4u) {
+                        for (int k = 0; k < 3; ++k) {
+                            if (w[pc + 2] == c_ids[k]) wg_vals[k] = w[pc + 3];
+                        }
+                    }
+                    pc += wc;
+                }
+                pc = 5u;
+                while (pc < nwords) {
+                    uint32_t wc = w[pc] >> 16, op = w[pc] & 0xFFFFu;
+                    if (wc == 0u || pc + wc > nwords) break;
+                    if (op == 16u && wc >= 6u && w[pc + 2] == 17u) { // OpExecutionMode %ep LocalSize x y z
+                        w[pc + 3] = wg_vals[0];
+                        w[pc + 4] = wg_vals[1];
+                        w[pc + 5] = wg_vals[2];
+                    }
+                    pc += wc;
+                }
+            }
+        }
+    }
+    uint32_t spec_id = dev->inst->transport.next_id++;
+    uint32_t ulen = (uint32_t)sh->spv_len;
+    unsigned char *p = transport_begin(&dev->inst->transport, VK_OP_CREATE_SHADER, 8u + ulen);
+    if (!p) { vk_free(w); return sh->id; }
+    vk_memcpy(p + 0, &spec_id, 4);
+    vk_memcpy(p + 4, &ulen, 4);
+    vk_memcpy(p + 8, w, ulen);
+    transport_submit(&dev->inst->transport, 0);
+    vk_free(w);
+    return spec_id;
 }
 
 static VkResult vkCreateDummy_impl(VmiaDevice *dev, const void *ci, const void *alloc, VkHandle64 *out) {
@@ -1343,20 +1514,23 @@ static VkResult vkCreateComputePipelines_impl(VmiaDevice *dev, VkHandle64 cache,
     size_t stride = sizeof(void *) == 4 ? 64u : 96u;
     size_t off_mod = sizeof(void *) == 4 ? 32u : 48u;
     size_t off_name = sizeof(void *) == 4 ? 40u : 56u;
+    size_t off_spec = sizeof(void *) == 4 ? 44u : 64u;
     for (uint32_t i = 0; i < count; ++i) {
         const unsigned char *ci = base + i * stride;
-        VkHandle64 shh = 0; const char *entry = NULL;
+        VkHandle64 shh = 0; const char *entry = NULL; const void *spec = NULL;
         vk_memcpy(&shh, ci + off_mod, 8);
         vk_memcpy(&entry, ci + off_name, sizeof(entry));
+        vk_memcpy(&spec, ci + off_spec, sizeof(spec));
         VmiaShader *sh = h64_to_ptr(shh);
         if (!entry) entry = "main";
         uint32_t elen = (uint32_t)vk_strlen(entry);
         VmiaPipeline *pipe = vk_alloc(sizeof(*pipe));
         if (!pipe) return VK_ERROR_OUT_OF_HOST_MEMORY;
         pipe->id = dev->inst->transport.next_id++;
+        pipe->has_static_vp = 0;
+        uint32_t sid = vk_specialize_shader(dev, sh, spec);
         unsigned char *p = transport_begin(&dev->inst->transport, VK_OP_CREATE_COMPUTE_PIPELINE, 12u + elen);
         if (!p) { vk_free(pipe); return VK_ERROR_DEVICE_LOST; }
-        uint32_t sid = sh ? sh->id : 0;
         vk_memcpy(p + 0, &pipe->id, 4);
         vk_memcpy(p + 4, &sid, 4);
         vk_memcpy(p + 8, &elen, 4);
@@ -2902,16 +3076,20 @@ static VkResult vkCreateGraphicsPipelines_impl(VmiaDevice *d, VkHandle64 cache, 
             vk_memcpy(&scnt, ci + off_sc, 4);
             vk_memcpy(&stages, ci + off_ps, sizeof(stages));
             if (stages) {
+                size_t st_spec = sizeof(void *) == 4 ? 28u : 40u;
                 for (uint32_t s = 0; s < scnt && s < 4; ++s) {
                     const unsigned char *st = stages + s * st_stride;
                     uint32_t flag = 0;
                     VkHandle64 mod_h = 0;
+                    const void *spec = NULL;
                     vk_memcpy(&flag, st + st_stage, 4);
                     vk_memcpy(&mod_h, st + st_mod, 8);
+                    vk_memcpy(&spec, st + st_spec, sizeof(spec));
                     VmiaShader *sh = h64_to_ptr(mod_h);
                     if (sh) {
-                        if (flag & 0x01) desc.vs_shader_id = sh->id;
-                        if (flag & 0x10) desc.fs_shader_id = sh->id;
+                        uint32_t sid = vk_specialize_shader(d, sh, spec);
+                        if (flag & 0x01) desc.vs_shader_id = sid;
+                        if (flag & 0x10) desc.fs_shader_id = sid;
                     }
                 }
             }
