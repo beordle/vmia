@@ -363,8 +363,8 @@ static void release_frame_slot_locked(VmiaFrameSlot *slot) {
     NSPoint p = [self surfacePointForEvent:e];
     _titlebarDownPt = p;
     VmiaWindow *vw = (VmiaWindow *)self.window;
-    _titlebarDragArmed = ((self.window.styleMask & NSWindowStyleMaskBorderless) &&
-                          !(vw && vw->_isPopup) && p.y < 44.0);
+    _titlebarDragArmed = (!(self.window.styleMask & NSWindowStyleMaskTitled) &&
+                          !(vw && vw->_isPopup) && p.y < 52.0);
     if (_display) sync_pasteboard_from_host_main(_display, 0);
     if (self.window.isKeyWindow) [self.window makeFirstResponder:self];
     [self sendButton:DISPLAY_BTN_LEFT pressed:1 event:e];
