@@ -282,7 +282,7 @@ links are lo0 and en0, matching the Darwin device names. The response contains
 host interfaces or multicast memberships.
 
 The Linux 64-bit xtables adapter in `core/net/xtables.c` consumes the same successful
-transfers. Each instance owns separate IPv4 and IPv6 `raw`, `filter` and `mangle` tables and one pool of 64
+transfers. Each instance owns separate IPv4 and IPv6 `raw`, `filter`, `mangle` and `nat` tables and one pool of 64
 named quotas. The control socket requires CAP_NET_RAW and table operations check
 CAP_NET_ADMIN in the initial user namespace. All access stays inside the instance. There
 is no host raw socket or host firewall access. The control descriptor is process-local.
@@ -292,6 +292,21 @@ is no host raw socket or host firewall access. The control descriptor is process
   policies and jumps before swapping a table. Reject cycles, excessive traversal and
   unsupported matches or verdicts. A changed entry count returns EAGAIN. The old counters
   go back to the caller in rule order. Each table holds at most 64 KiB of entries.
+* The matches and targets are a table of what Linux's x_tables registers (`kinds` in
+  `xtables.c`): name, revision, size, families, the protocol a rule must name, the one table and
+  the hooks it may be reached from. Matches: `owner` 1, `mark` 1, `quota2` 3, `policy` 0, `tcp`
+  0, `udp` 0, `icmp` 0 (IPv4), `icmp6` 0 (IPv6), `connmark` 1, `state` 0, `u32` 0. Targets: the
+  standard verdicts and jumps, `ERROR`, `MARK` 2, `CONNMARK` 1 and 2, `NFLOG` 0, `TCPMSS` 0,
+  `REJECT` 0 (each family's). `IPT_SO_GET_REVISION_MATCH`/`_TARGET` return the best revision
+  there is (`xt_find_revision`), `EPROTONOSUPPORT` for another revision of a name there is,
+  `ENOENT` for a name there is none of. A replacement is checked as each extension's checkentry
+  does: a match or target of another protocol than the rule's (`tcp` for `-p udp`) is EINVAL;
+  `tcp`, `udp`, `icmp` and `icmp6`'s inversion flags; `u32`'s test counts; `REJECT` only in
+  `filter`, never with an echo reply, a TCP reset only for TCP; `NFLOG`'s flags and a terminated
+  prefix; `TCPMSS` only after a SYN match, its path-MTU clamping only reached from FORWARD,
+  OUTPUT or POSTROUTING (the hooks each rule is reached from, `check_hooks`, are
+  `mark_source_chains`' comefrom). A verdict other than a jump, ACCEPT, DROP, QUEUE or RETURN is
+  EINVAL; QUEUE is EOPNOTSUPP (there is no queue). A built-in chain's policy stays ACCEPT.
 * INPUT and OUTPUT use the socket owner, interface, protocol and payload length. The
   initial mark for OUTPUT comes from SO_MARK on the open socket description. A mark
   set through a duplicate or SCM_RIGHTS is visible to every holder. Accepted connections
@@ -299,12 +314,25 @@ is no host raw socket or host firewall access. The control descriptor is process
   INPUT starts with zero. MARK changes only the current transfer. The adapter never
   passes marks to host sockets or selects host routing tables.
   The adapter handles chain calls, RETURN, ACCEPT, owner UID and socket existence, local
-  marks, absence of IPsec and named quota2 matches. The transport has no forwarding
+  marks, absence of IPsec and named quota2 matches. A transfer is a flow's data, not a packet:
+  `tcp` matches it when its ports are all ports and its flags test holds for ACK|PSH (never SYN,
+  FIN or RST), `udp` when its ports are all ports, `state` when it names ESTABLISHED, `connmark`
+  against a connection mark of 0; `u32`, `icmp` and `icmp6` never match. `CONNMARK`, `NFLOG` and
+  `TCPMSS` go on to the next rule doing nothing (no connection-tracking entry, no log message, no
+  SYN). DROP and REJECT end the transfer's traversal of every table, as a dropped packet's,
+  but the transfer has already happened at commit: the tables count it and the instance does
+  not drop or refuse traffic (netd's firewall chains, Data Saver's REJECT, StrictMode's
+  penalties are accepted and counted, not enforced). The `nat` table takes rules (its chains,
+  jumps) and no transfer traverses it: there is no address translation. The transport has no forwarding
   path, so FORWARD receives no transfers. Receive traverses raw PREROUTING,
   mangle PREROUTING, mangle INPUT and filter INPUT. Send traverses raw OUTPUT,
   mangle OUTPUT, filter OUTPUT and mangle
   POSTROUTING. Marks carry across these hooks for accounting. There is no second
-  route lookup after a MARK at transfer commit. DROP, REJECT, connection tracking and NAT remain unsupported.
+  route lookup after a MARK at transfer commit. Enforcing DROP and REJECT, connection tracking
+  and NAT remain undone. Check: `tests/linux/xtables_restore.sh` (check L,
+  `xtables-restore-native` and `shadow-xtables-restore`) restores netd's rules with the host's
+  iptables-legacy, and rules x_tables refuses, natively in a network namespace and under the
+  worker, and compares what iptables-save reads back.
 * A quota stays live across table replacement while any family or table still references it.
   The last reference removes `/proc/net/xt_quota/NAME`. A stale descriptor cannot modify
   a new quota of the same name. Crossing zero sends one legacy ULOG notification on

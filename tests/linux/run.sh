@@ -1308,6 +1308,20 @@ for diag in genetlink sock_diag; do
     expect_line shadow-$diag stdout PASSED
     expect_same shadow-$diag "$out/$diag-native.out"
 done
+# iptables-restore of the rules Android's netd installs, and of rules x_tables refuses
+# (tests/linux/xtables_restore.sh, with the host's iptables-legacy), as the host kernel takes them:
+# natively in a network namespace of its own (root and unshare -n), under the worker in the
+# instance's own tables (runtime/refactor/10-network.md, "Socket accounting").
+if [ "$(id -u)" = 0 ] && command -v unshare >/dev/null 2>&1 && unshare -n true 2>/dev/null; then
+    expect xtables-restore-native 0 unshare -n sh "$here/xtables_restore.sh"
+    expect shadow-xtables-restore 0 $run --root / /bin/sh "$here/xtables_restore.sh"
+    expect_same shadow-xtables-restore "$out/xtables-restore-native.out"
+    if selected shadow-xtables-restore && grep -q SKIPPED "$out/shadow-xtables-restore.out"; then
+        printf 'shadow-xtables-restore: skipped (no iptables-legacy-restore on the host)\n'
+    fi
+elif selected shadow-xtables-restore; then
+    printf 'shadow-xtables-restore: skipped (the native run needs root and unshare -n)\n'
+fi
 expect personality-native 0 "$out/personality"
 expect personality 0 $run --root / "$out/personality"
 expect_line personality stdout PASSED

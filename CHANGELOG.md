@@ -23,6 +23,10 @@ The first public development line. Everything below is new to users of this repo
   Linux does (dumps filtered by state, port and filter bytecode, lookups of one socket), for `ss`
   and Android's `netd`; `SOCK_DESTROY` is refused as on a kernel without `CONFIG_INET_DIAG_DESTROY`.
   A connected UDP socket bound to the wildcard now reports the address it sends from.
+- iptables: the `nat` table; the `tcp`, `udp`, `icmp`, `icmp6`, `connmark`, `state` and `u32`
+  matches; the `CONNMARK`, `NFLOG`, `TCPMSS` and `REJECT` targets and the DROP verdict, checked as
+  Linux's x_tables checks them, so that `iptables-restore` takes the rules Android's `netd` installs.
+  The rules are counted; DROP and REJECT do not drop traffic, and `nat` translates nothing.
 - `/proc/PID/cmdline` and `environ` read the process's memory as it is now, as Linux does: a
   program that renames itself by writing over its arguments (Android's zygote, setproctitle) shows
   the new name to `ps` and `pidof`. `/proc/PID/cgroup` and `/proc/cgroups`.
