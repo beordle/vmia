@@ -201,6 +201,32 @@ static int window_untouched(const MmSpace *space, uint64_t start, uint64_t size,
     return linux_memory_untouched(owner(space), start, size, map);
 }
 
+// MmHost.held: the first run of each piece of the window (guest_window_each_piece: a chunk with no
+// slot holds nothing), which goes on into the next piece only where that one's run starts right there.
+typedef struct {
+    uint64_t first, length;
+} HeldRun;
+
+static int held_piece(void *host, uint64_t guest, uint64_t size, void *context) {
+    HeldRun *run = context;
+    uint64_t offset = 0, bytes = 0;
+    int error = linux_memory_held((uintptr_t)host, size, &offset, &bytes);
+    if (error) return error;
+    if (run->length && (!bytes || run->first + run->length != guest + offset)) return 1; // it ended before
+    if (!bytes) return 0;
+    if (!run->length) run->first = guest + offset;
+    run->length += bytes;
+    return offset + bytes < size; // it ends in this piece: 1, the first run found
+}
+
+static int window_held(const MmSpace *space, uint64_t start, uint64_t size, uint64_t *first, uint64_t *length) {
+    HeldRun run = {start, 0};
+    int error = guest_window_each_piece(view_of(space), start, size, held_piece, &run);
+    *first = run.first;
+    *length = run.length;
+    return error < 0 ? error : 0;
+}
+
 // MmHost.file_keep, file_drop, unwritten: a descriptor of the worker's own on a private mapping's file
 // (its dev and ino say which), which a fork child in another window maps the pages the parent never
 // wrote from again; pagemap says which those are.
@@ -227,7 +253,7 @@ static int window_unwritten(const MmSpace *space, uint64_t start, uint64_t size,
 
 const MmHost linux_window_host = {
     .map = window_map, .unmap = window_unmap, .protect = window_protect, .advise = window_advise,
-    .move = window_move, .sync = window_sync, .share = window_share, .untouched = window_untouched,
+    .move = window_move, .sync = window_sync, .share = window_share, .untouched = window_untouched, .held = window_held,
     .file_keep = window_file_keep, .file_drop = window_file_drop, .unwritten = window_unwritten,
 };
 

@@ -2587,6 +2587,20 @@ touch "$out/$test_name.go"
 expect "$test_name" 0 $restore --root / "$out/$test_name.snap"
 expect_line "$test_name" stdout 'capacity after restore: read 4096, write 4096'
 expect_line "$test_name" stdout PASSED
+# Bytes written into memory that then allows nothing (mprotect PROT_NONE, a reservation of which a
+# part was used) are kept, as Linux keeps them (the host's run first: snapshot protnone /, no wait).
+expect protnone-host 0 "$out/snapshot" protnone /
+expect_line protnone-host stdout PASSED
+test_name=shadow-snapshot-protnone
+rm -f "$out/$test_name.go"
+snapshot_run "$test_name" ready --cpu x86-64-v2 --root / "$out/snapshot" protnone "$out/$test_name.go"
+touch "$out/$test_name.go"
+expect "$test_name" 0 $restore --root / "$out/$test_name.snap"
+for line in 'protnone kept' 'reservation kept' 'reservation zero' PASSED; do
+    expect_line "$test_name" stdout "$line"
+done
+expect "$test_name-lazy" 0 $restore --lazy --root / "$out/$test_name.snap"
+expect_line "$test_name-lazy" stdout PASSED
 # An open file of a host directory that the restore binds anew, as another host binds the same
 # directory: here a copy, whose files have other device and inode numbers. The file is found by its
 # path, at its offset. In the directory it was taken in, a file replaced since is refused.

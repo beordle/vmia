@@ -247,6 +247,14 @@ typedef struct {
     // on the host, that was never touched (neither present nor swapped out), and reads as zero. 0, or
     // a negative Linux errno (the caller then copies every page).
     int (*untouched)(const MmSpace *space, uint64_t start, uint64_t size, unsigned char *map);
+    // Optional (NULL: the pages `untouched` does not mark, read page by page; without it, none). For
+    // a snapshot of a mapping that allows no access (a reservation, of which a part was used and made
+    // PROT_NONE again: Linux keeps those bytes): the first run of pages of [start, start + size), part
+    // of that mapping, that hold bytes, in *first and *length (*length 0: none), without going
+    // through the rest page by page. A host without an MMU: the pages its tables have
+    // (host/nommu/paged_space.c, which leaves an untouched reservation out of them). 0, or a
+    // negative Linux errno.
+    int (*held)(const MmSpace *space, uint64_t start, uint64_t size, uint64_t *first, uint64_t *length);
     // Optional snapshot accelerator. After copying verified bytes of a pinned
     // pack, record their provenance on the private allocation. While frozen,
     // fill only proven unchanged pages of the SAME pack into a zeroed array

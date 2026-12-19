@@ -238,6 +238,8 @@ mkdir -p "$out/written"
 # (tests/linux/big_reservation.c; refactor/34-wasm.md, section 4.0: no band until a page is used).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$repo/tests/linux/big_reservation.c" -o "$out/written/big_reservation"
 mkdir -p "$out/written/tmp" # where it makes its file
+# Snapshots of what a guest holds where vmia.wasm takes them (tests/wasm/snapshot_ready.mjs, below).
+"$zig" cc -target x86_64-linux-musl -O1 -static "$repo/tests/linux/snapshot.c" -o "$out/written/snapshot"
 # A file it maps, over several chunks and not a whole number of them, in the image (read in place).
 python3 -c 'import random, sys; random.seed(7); open(sys.argv[1], "wb").write(random.randbytes(1048576 + 12345))' "$out/written/big"
 python3 -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); from pack_rootfs import pack_rootfs
@@ -271,6 +273,15 @@ if "$out/written/written" >"$out/want" 2>&1 && "$out/written/sse_float" >"$out/w
     check 'terabytes reserved' 0 "$out/want-reservation" /dev/null -- run written /big_reservation
 else
     printf '%s\n' 'wasm: code written over: does not run natively here, skipped'
+fi
+# Bytes written into memory that then allows nothing (mprotect PROT_NONE, a terabyte-sized reservation's
+# part that was used) through a snapshot, restored at once and lazily (refactor/34-wasm.md, section
+# 4.0, "快照"): what the native run printed after "ready".
+if "$out/written/snapshot" protnone @0 >"$out/want-protnone" 2>&1; then
+    "$node" "$repo/tests/wasm/snapshot_ready.mjs" "$out/vmia.wasm" "$out/written.pack" "$out/want-protnone" \
+        /snapshot protnone @300 || failures=$((failures + 1))
+else
+    printf '%s\n' 'wasm: memory that allows nothing, through a snapshot: does not run natively here, skipped'
 fi
 
 # Shared mappings (host/wasm/memory.h, "Shared mappings"): a memfd and shared anonymous memory

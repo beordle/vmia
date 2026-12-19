@@ -791,17 +791,18 @@ static void put_pack_run(SnapshotWriter *out, uint64_t start, uint64_t offset, u
     snapshot_end(out);
 }
 
-// The contents of one mapping, as runs of pages that are not zero. Pages the host says were never
-// touched are not read at all; an unreadable mapping is made readable meanwhile. When `filter_tier`
-// >= 0 and `save->heat` is set, only pages whose heat tier equals `filter_tier` are emitted.
-static int put_pages_tier_delta(KernelSnapshotSave *save, SnapshotWriter *out, SnapshotWriter *main_stream,
-                                GuestRegion region, int filter_tier,
-                                uint64_t *emitted_pages, SaveBaseRefTable *base_refs,
-                                const DarwinCacheBacking *rw_cache) {
+// A mapping that allows nothing: PROT_NONE.
+static int inaccessible(GuestRegion region) { return !(region.permissions & (GUEST_READ | GUEST_WRITE | GUEST_EXEC)); }
+
+// The contents of one mapping, or of a run of its pages, as runs of pages that are not zero. Pages
+// the host says were never touched are not read at all; an unreadable mapping (the run) is made
+// readable meanwhile. When `filter_tier` >= 0 and `save->heat` is set, only pages whose heat tier
+// equals `filter_tier` are emitted.
+static int put_pages_range(KernelSnapshotSave *save, SnapshotWriter *out, SnapshotWriter *main_stream,
+                           GuestRegion region, int filter_tier,
+                           uint64_t *emitted_pages, SaveBaseRefTable *base_refs,
+                           const DarwinCacheBacking *rw_cache) {
     unsigned access = region.permissions & (GUEST_READ | GUEST_WRITE | GUEST_EXEC);
-    // PROT_NONE regions (guard reservations, xzone_malloc 24 GiB ranges, dyld_shared_cache
-    // unmapped gaps) contain no accessible pages and must not be faulted in or scanned.
-    if (!access) return 0;
     const MmSpace *space = save->memory;
     const GuestMemory *memory = space->memory;
     size_t page = memory->page_size;
@@ -1052,6 +1053,66 @@ static int put_pages_tier_delta(KernelSnapshotSave *save, SnapshotWriter *out, S
     return error ? error : out->error;
 }
 
+
+// The first run of pages of [start, start + size), part of a mapping that allows no access, that hold
+// bytes: *length 0 where there is none, or where the host cannot say. From MmHost.held, else (or where
+// it fails) from what `untouched` does not mark (`map` holds UNTOUCHED_CHUNK bytes). A host that can
+// say neither saves nothing there, as before either was asked, rather than fail the snapshot: a
+// Linux worker forked under Landlock may not open its own /proc/self/pagemap (sandbox.c allows the
+// first process's; 90-known-defects.md), and its `untouched` fails the same way.
+static int held_run(const KernelSnapshotSave *save, uint64_t start, uint64_t size, unsigned char *map,
+                    uint64_t *first, uint64_t *length) {
+    const MmSpace *space = save->memory;
+    *first = start;
+    *length = 0;
+    if (space->host && space->host->held && !space->host->held(space, start, size, first, length)) return 0;
+    *first = start;
+    *length = 0;
+    if (!save->untouched && !(space->host && space->host->untouched)) return 0;
+    uint64_t page = space->memory->page_size, pages = size / page, begun = pages;
+    for (uint64_t chunk = 0; chunk < pages; chunk += UNTOUCHED_CHUNK) {
+        uint64_t count = pages - chunk < UNTOUCHED_CHUNK ? pages - chunk : UNTOUCHED_CHUNK, at = start + chunk * page;
+        // A host that cannot say what was touched: as before there was a question, nothing.
+        if (save->untouched ? save->untouched(save->host, at, count * page, map)
+                            : space->host->untouched(space, at, count * page, map)) return 0;
+        for (uint64_t i = 0; i < count; ++i) {
+            if (!map[i] && begun == pages) begun = chunk + i;
+            if (map[i] && begun != pages) {
+                *first = start + begun * page;
+                *length = (chunk + i - begun) * page;
+                return 0;
+            }
+        }
+    }
+    if (begun != pages) *first = start + begun * page, *length = (pages - begun) * page;
+    return 0;
+}
+
+// The contents of one mapping (put_pages_range). One that allows no access (a guard, a reservation:
+// V8's terabyte, xzone_malloc's 24 GiB ranges, dyld_shared_cache's gaps) is not read page by page:
+// only the runs of it that hold bytes (held_run) are, those that a reservation used and then made
+// PROT_NONE again holds, which Linux keeps (and CRIU saves).
+static int put_pages_tier_delta(KernelSnapshotSave *save, SnapshotWriter *out, SnapshotWriter *main_stream,
+                                GuestRegion region, int filter_tier,
+                                uint64_t *emitted_pages, SaveBaseRefTable *base_refs,
+                                const DarwinCacheBacking *rw_cache) {
+    if (!inaccessible(region))
+        return put_pages_range(save, out, main_stream, region, filter_tier, emitted_pages, base_refs, rw_cache);
+    unsigned char *map = malloc(UNTOUCHED_CHUNK);
+    if (!map) return -LINUX_ENOMEM;
+    int error = 0;
+    for (uint64_t at = region.start.value, end = at + region.size; at < end && !error;) {
+        uint64_t first, length;
+        if ((error = held_run(save, at, end - at, map, &first, &length)) || !length) break;
+        GuestRegion run = region;
+        run.start.value = first;
+        run.size = length;
+        error = put_pages_range(save, out, main_stream, run, filter_tier, emitted_pages, base_refs, rw_cache);
+        at = first + length;
+    }
+    free(map);
+    return error;
+}
 
 static int mapped_file_digest(const GuestFdResource *file, uint64_t size, uint64_t offset, uint64_t length,
                               unsigned char digest[SHA256_DIGEST_BYTES]) {
@@ -1506,10 +1567,12 @@ static int put_memory_pages(KernelSnapshotSave *save, SnapshotWriter *out, Memor
     // Physically reorder SNAPSHOT_PAGES by heat tier: Tier 0 (Hot Bundle) at head, Tier 1 & 2 in SNAPSHOT_COLD_BLOB at tail.
     for (int tier = 0; tier <= 2; ++tier) {
         uint64_t tier_pages = 0;
-        SnapshotWriter *dst = tier == 0 ? out : &cold_writer;
         for (size_t i = 0; i < plan->item_count; ++i) {
             const PlannedRegion *item = &plan->items[i];
             if (!item->has_pages) continue;
+            // What a mapping that allows no access holds is restored at once, never lazily
+            // (open_inaccessible): not in the cold blob, whose pages a lazy restore only registers.
+            SnapshotWriter *dst = tier == 0 || inaccessible(item->region) ? out : &cold_writer;
             int filter = tier;
             // Remote references always travel in tier 2, even for writable
             // regions. Leave that path and custom heat policies unchanged.
@@ -2704,6 +2767,18 @@ static int region_holds(GuestRegion region, uint64_t start, uint64_t length) {
     return offset <= region.size && length <= region.size - offset;
 }
 
+// The bytes of a mapping that allows no access (put_pages_tier_delta: a reservation used and made
+// PROT_NONE again) are written while their run allows reading and writing, and never lazily: a fault
+// there is the guest's own. finish_memory takes the access back; the host keeps the pages, as Linux
+// does (a host without an MMU: in its tables, inaccessible). 0 for a mapping that allows access.
+static int open_inaccessible(KernelSnapshotRestore *restore, GuestRegion region, uint64_t start, uint64_t size) {
+    if (!inaccessible(region)) return 0;
+    const MmSpace *space = restore->memory;
+    int error = space->host->protect(space, start, size, GUEST_READ | GUEST_WRITE);
+    return error ? FAIL(restore, error, "cannot open the inaccessible memory at 0x%llx for its bytes",
+                        (unsigned long long)start) : 0;
+}
+
 // A later record can overlap previously installed pack bytes. Lazy fills
 // are excluded separately before the pager is armed.
 static void forget_origin(KernelSnapshotRestore *restore, uint64_t start, uint64_t size) {
@@ -2724,10 +2799,12 @@ static int restore_pack_pages(KernelSnapshotRestore *restore, RestoreState *stat
         return FAIL(restore, -LINUX_EINVAL, "invalid pinned pack page reference");
     for (size_t i = 0; i < state->region_count; ++i) {
         GuestRegion region = state->regions[i];
-        if (start < region.start.value || length > region.size || start - region.start.value > region.size - length ||
-            !(region.permissions & (GUEST_READ | GUEST_WRITE | GUEST_EXEC))) continue;
+        if (start < region.start.value || length > region.size || start - region.start.value > region.size - length)
+            continue;
         // MADV_WIPEONFORK regions stay zeroed on restore so cloned snapshots reseed user-space PRNGs.
         if (region.permissions & GUEST_WIPEONFORK) return 0;
+        int error = open_inaccessible(restore, region, start, length);
+        if (error) return error;
         forget_origin(restore, start, length);
         guest_memory_write(memory, start, image->source.bytes + offset, (size_t)length);
         const MmSpace *space = restore->memory;
@@ -2751,7 +2828,7 @@ static int restore_pages(KernelSnapshotRestore *restore, RestoreState *state, ui
         if (region_holds(region, start, bytes)) {
             // MADV_WIPEONFORK regions stay zeroed on restore so cloned snapshots reseed user-space PRNGs.
             if (region.permissions & GUEST_WIPEONFORK) return 0;
-            if (restore->lazy) {
+            if (restore->lazy && !inaccessible(region)) {
                 uint64_t payload_offset = restore->source_base +
                     (uint64_t)((in->data + in->position) - state->stream->data);
                 int shared = (region.permissions & GUEST_SHARED) != 0;
@@ -2761,6 +2838,8 @@ static int restore_pages(KernelSnapshotRestore *restore, RestoreState *state, ui
                                      (unsigned long long)start);
                 return 0;
             }
+            int error = open_inaccessible(restore, region, start, bytes);
+            if (error) return error;
             forget_origin(restore, start, bytes);
             guest_memory_write(restore->memory->memory, start, snapshot_get_view(in, bytes), bytes);
             return 0;
@@ -2788,7 +2867,7 @@ static int restore_pages_compressed(KernelSnapshotRestore *restore, RestoreState
         if (region_holds(region, start, raw_len)) {
             // MADV_WIPEONFORK regions stay zeroed on restore so cloned snapshots reseed user-space PRNGs.
             if (region.permissions & GUEST_WIPEONFORK) return 0;
-            if (restore->lazy) {
+            if (restore->lazy && !inaccessible(region)) {
                 uint64_t payload_offset = restore->source_base +
                     (uint64_t)((in->data + in->position) - state->stream->data);
                 int shared = (region.permissions & GUEST_SHARED) != 0;
@@ -2804,6 +2883,10 @@ static int restore_pages_compressed(KernelSnapshotRestore *restore, RestoreState
             int err = (codec == SNAPSHOT_LAZY_CODEC_LZ4)
                           ? snapshot_lz4_decompress(comp, comp_len, buf, raw_len)
                           : -LINUX_ENOTSUP;
+            if (!err && (err = open_inaccessible(restore, region, start, raw_len))) {
+                free(buf);
+                return err;
+            }
             if (!err) {
                 forget_origin(restore, start, raw_len);
                 guest_memory_write(restore->memory->memory, start, buf, raw_len);
@@ -4118,9 +4201,13 @@ int kernel_snapshot_restore_source(KernelSnapshotRestore *restore, const Snapsho
                 error = FAIL(restore, -LINUX_EINVAL, "the snapshot's compressed memory is damaged");
                 break;
             }
-            int found = 0;
+            int found = 0, eager = 0;
             for (size_t i = 0; i < state.region_count; ++i) {
                 GuestRegion region = state.regions[i];
+                if (region_holds(region, start, raw_len) && inaccessible(region)) {
+                    eager = 1; // restore_pages_compressed writes it now (open_inaccessible)
+                    break;
+                }
                 if (region_holds(region, start, raw_len)) {
                     int shared = (region.permissions & GUEST_SHARED) != 0;
                     uint64_t payload_off = restore->source_base + pos + 16;
@@ -4136,11 +4223,13 @@ int kernel_snapshot_restore_source(KernelSnapshotRestore *restore, const Snapsho
                     break;
                 }
             }
-            if (!found)
-                error = FAIL(restore, -LINUX_EINVAL, "the snapshot has memory at 0x%llx outside its mappings",
-                             (unsigned long long)start);
-            pos += length;
-            continue;
+            if (!eager) {
+                if (!found)
+                    error = FAIL(restore, -LINUX_EINVAL, "the snapshot has memory at 0x%llx outside its mappings",
+                                 (unsigned long long)start);
+                pos += length;
+                continue;
+            }
         }
         if (type == SNAPSHOT_PAGES && restore->lazy && length >= 8) {
             unsigned char sbuf[8];
@@ -4156,9 +4245,13 @@ int kernel_snapshot_restore_source(KernelSnapshotRestore *restore, const Snapsho
                 error = FAIL(restore, -LINUX_EINVAL, "the snapshot's memory is damaged");
                 break;
             }
-            int found = 0;
+            int found = 0, eager = 0;
             for (size_t i = 0; i < state.region_count; ++i) {
                 GuestRegion region = state.regions[i];
+                if (region_holds(region, start, bytes) && inaccessible(region)) {
+                    eager = 1; // restore_pages writes it now (open_inaccessible)
+                    break;
+                }
                 if (region_holds(region, start, bytes)) {
                     int shared = (region.permissions & GUEST_SHARED) != 0;
                     uint64_t payload_off = restore->source_base + pos + 8;
@@ -4174,11 +4267,13 @@ int kernel_snapshot_restore_source(KernelSnapshotRestore *restore, const Snapsho
                     break;
                 }
             }
-            if (!found)
-                error = FAIL(restore, -LINUX_EINVAL, "the snapshot has memory at 0x%llx outside its mappings",
-                             (unsigned long long)start);
-            pos += length;
-            continue;
+            if (!eager) {
+                if (!found)
+                    error = FAIL(restore, -LINUX_EINVAL, "the snapshot has memory at 0x%llx outside its mappings",
+                                 (unsigned long long)start);
+                pos += length;
+                continue;
+            }
         }
         unsigned char *payload = length ? malloc((size_t)length) : NULL;
         if (length && !payload) {

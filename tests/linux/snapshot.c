@@ -63,6 +63,14 @@
 //                           then forks a child that waits for GO_FILE and exits 7, and waits for
 //                           it: prints "child 7" and "PASSED". run.sh makes FORK_FILE while a
 //                           snapshot waits before the freeze (`--debug snapshot-hold`)
+//   snapshot protnone GO_FILE  writes bytes into memory that then allows nothing: a mapping written
+//                           and mprotect'ed PROT_NONE, and part of a 1 GiB PROT_NONE reservation
+//                           made readable and writable, written, and made PROT_NONE again; prints
+//                           "ready" and waits for GO_FILE (@MS: for MS milliseconds of the
+//                           monotonic clock, which a restore goes on with: what tests/wasm's
+//                           snapshot_ready.mjs gives); then makes both readable and finds the
+//                           bytes kept ("protnone kept", "reservation kept"), the reservation's
+//                           other pages zero ("reservation zero"), and prints "PASSED"
 //   snapshot exit-held      forks a child that ends at once with exit (SYS_exit, its only thread:
 //                           not exit_group), and waits for it: prints "child 7" and "PASSED". Under
 //                           `--debug snapshot-exit-hold` the child's worker holds it mid-exit
@@ -771,6 +779,41 @@ static int fork_later(const char *fork_file, const char *go) {
     return !ok;
 }
 
+// Memory that allows nothing keeps what was written into it before (Linux keeps the pages; so must
+// a snapshot).
+static int protnone(const char *go) {
+    enum { SMALL = 16 * 4096, USED = 32 * 4096 };
+    const size_t reserved = (size_t)1 << 30, used_at = (size_t)300 << 20;
+    unsigned char *small = mmap(NULL, SMALL, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    unsigned char *big = mmap(NULL, reserved, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (small == MAP_FAILED || big == MAP_FAILED) return 3;
+    for (size_t i = 0; i < SMALL; ++i) small[i] = (unsigned char)(i * 7 + 1);
+    unsigned char *used = big + used_at;
+    if (mprotect(used, USED, PROT_READ | PROT_WRITE)) return 4;
+    // Every page but the last two written; those stay zero.
+    for (size_t i = 0; i < USED - 2 * 4096; ++i) used[i] = (unsigned char)(i * 13 + 5);
+    if (mprotect(small, SMALL, PROT_NONE) || mprotect(used, USED, PROT_NONE)) return 5;
+    dprintf(1, "ready\n");
+    if (go[0] == '@') {
+        for (int64_t until = monotonic_ns() + atoll(go + 1) * 1000000; monotonic_ns() < until;) pause_ms(10);
+    } else {
+        while (access(go, F_OK)) pause_ms(10);
+    }
+    if (mprotect(small, SMALL, PROT_READ) || mprotect(big, reserved, PROT_READ)) return 6;
+    int small_kept = 1, big_kept = 1, zero = 1;
+    for (size_t i = 0; i < SMALL; ++i) small_kept &= small[i] == (unsigned char)(i * 7 + 1);
+    for (size_t i = 0; i < USED; ++i)
+        big_kept &= used[i] == (i < USED - 2 * 4096 ? (unsigned char)(i * 13 + 5) : 0);
+    for (size_t at = 0; at < reserved; at += (size_t)1 << 20) // a byte of every MiB around the part used
+        if (at < used_at || at >= used_at + USED) zero &= big[at] == 0 && big[at + 4095] == 0;
+    dprintf(1, "protnone %s\n", small_kept ? "kept" : "lost");
+    dprintf(1, "reservation %s\n", big_kept ? "kept" : "lost");
+    dprintf(1, "reservation %s\n", zero ? "zero" : "not zero");
+    int ok = small_kept && big_kept && zero;
+    dprintf(1, ok ? "PASSED\n" : "FAILED\n");
+    return !ok;
+}
+
 static int exit_held(void) {
     pid_t child = fork();
     if (child < 0) return 1;
@@ -1016,6 +1059,7 @@ int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "limits-none")) return limits_none(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "limits-zero")) return limits_zero(argv[2]);
     if (argc == 5 && !strcmp(argv[1], "listing")) return listing(argv[2], atoi(argv[3]), argv[4]);
+    if (argc == 3 && !strcmp(argv[1], "protnone")) return protnone(argv[2]);
     dprintf(2, "usage: snapshot counter N | snapshot lazy-readers | snapshot state GO_FILE | snapshot signal GO_FILE | snapshot names N |"
                " snapshot mapped FILE | snapshot shm GO_FILE | snapshot pipe-capacity GO_FILE SIZE |"
                " snapshot pipe-slots GO_FILE\n");

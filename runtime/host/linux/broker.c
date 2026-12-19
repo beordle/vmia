@@ -26,6 +26,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
@@ -288,6 +289,7 @@ enum {
     BIO_SERIAL = 20,
     BIO_CACHE = 21,
     BIO_XATTR = 22,
+    BIO_HELD = 23,
     BIO_MAX_PAYLOAD = 4352,
     BIO_SHM_SLOTS = 16,
     BIO_SLOT_FREE = 0,
@@ -774,6 +776,68 @@ int linux_broker_pagemap(uint64_t first_page, size_t count, uint64_t *entries) {
         return -1;
     }
     memcpy(entries, rep.data, rep.data_len);
+    return 0;
+}
+
+int linux_broker_held(uint64_t first_page, uint64_t pages, uint64_t *run_first, uint64_t *run_pages) {
+    BrokerIoReply rep;
+    uint64_t range[2] = {first_page, pages}, run[2];
+    if (bio_call(BIO_HELD, 0, 0, 0, range, sizeof(range), NULL, 0, NULL, 0, &rep, sizeof(rep), NULL)) return -1;
+    if (rep.data_len != sizeof(run)) {
+        errno = EIO;
+        return -1;
+    }
+    memcpy(run, rep.data, sizeof(run));
+    *run_first = run[0];
+    *run_pages = run[1];
+    return 0;
+}
+
+// PAGEMAP_SCAN's argument and what it fills (linux/fs.h, Linux 6.7), which the C libraries' headers
+// may not have yet.
+typedef struct {
+    uint64_t start, end, categories;
+} PagemapRegion;
+typedef struct {
+    uint64_t size, flags, start, end, walk_end, vec, vec_len, max_pages, category_inverted, category_mask,
+        category_anyof_mask, return_mask;
+} PagemapScan;
+enum { PAGEMAP_PAGE = 4096, PAGE_IS_PRESENT = 1 << 3, PAGE_IS_SWAPPED = 1 << 4 };
+
+int linux_pagemap_held(int map, uint64_t first_page, uint64_t pages, uint64_t *run_first, uint64_t *run_pages) {
+    *run_first = first_page;
+    *run_pages = 0;
+    if (!pages || first_page > UINT64_MAX / PAGEMAP_PAGE - pages) return pages ? -LINUX_EINVAL : 0;
+    // One region, of pages that are either (any of the mask), which ends where one is neither: the
+    // first run. No category is returned, so that present and swapped pages make one run.
+    PagemapRegion region = {0};
+    PagemapScan scan = {.size = sizeof(scan), .start = first_page * PAGEMAP_PAGE,
+                        .end = (first_page + pages) * PAGEMAP_PAGE, .vec = (uintptr_t)&region, .vec_len = 1,
+                        .category_anyof_mask = PAGE_IS_PRESENT | PAGE_IS_SWAPPED};
+    long found = ioctl(map, _IOWR('f', 16, PagemapScan), &scan); // PAGEMAP_SCAN
+    if (found >= 0) {
+        if (found) *run_first = region.start / PAGEMAP_PAGE, *run_pages = (region.end - region.start) / PAGEMAP_PAGE;
+        return 0;
+    }
+    // Before Linux 6.7 (ENOTTY), or refused: the entries.
+    uint64_t entries[512];
+    for (uint64_t done = 0; done < pages;) {
+        size_t count = pages - done < 512 ? (size_t)(pages - done) : 512;
+        ssize_t got;
+        do got = pread(map, entries, count * sizeof(uint64_t), (off_t)((first_page + done) * sizeof(uint64_t)));
+        while (got < 0 && errno == EINTR);
+        if (got < 0) return linux_error(errno);
+        if ((size_t)got != count * sizeof(uint64_t)) return -LINUX_EIO;
+        for (size_t i = 0; i < count; ++i) {
+            if (entries[i] >> 62) { // bit 62 swapped, 63 present
+                if (!*run_pages) *run_first = first_page + done + i;
+                ++*run_pages;
+            } else if (*run_pages) {
+                return 0;
+            }
+        }
+        done += count;
+    }
     return 0;
 }
 
@@ -1479,7 +1543,7 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
     memcpy(&req, msg, sizeof(req));
     if (req.subop == BIO_FSTATAT) rep_size = offsetof(BrokerIoReply, data) + sizeof(struct stat);
     else if (req.subop == BIO_READLINKAT || req.subop == BIO_FDPATH || req.subop == BIO_OWNER ||
-             req.subop == BIO_FDLOCKS || req.subop == BIO_PAGEMAP || req.subop == BIO_XATTR)
+             req.subop == BIO_FDLOCKS || req.subop == BIO_PAGEMAP || req.subop == BIO_HELD || req.subop == BIO_XATTR)
         rep_size = sizeof(rep);
     if (sizeof(req) + req.len1 + req.len2 != size) {
         rep.base.error = -LINUX_EINVAL;
@@ -1489,7 +1553,8 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
     const unsigned char *d2 = d1 + req.len1;
     char n1[256], n2[256];
     if (req.subop != BIO_SOCKET && req.subop != BIO_FDPATH && req.subop != BIO_REGDIR && req.subop != BIO_FCHMOD &&
-        req.subop != BIO_FDLOCKS && req.subop != BIO_PAGEMAP && req.subop != BIO_SERIAL && req.subop != BIO_CACHE) {
+        req.subop != BIO_FDLOCKS && req.subop != BIO_PAGEMAP && req.subop != BIO_HELD && req.subop != BIO_SERIAL &&
+        req.subop != BIO_CACHE) {
         if (count < 2 || !valid_component((const char *)d1, req.len1)) {
             rep.base.error = -LINUX_EACCES;
             goto send;
@@ -1715,6 +1780,24 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
         }
         if (got < 0) err = got;
         else rep.data_len = (uint32_t)got;
+        break;
+    }
+    case BIO_HELD: {
+        // The first run of the sender's own pages that it holds: first page and count in d1, read only.
+        uint64_t range[2], run[2];
+        err = -LINUX_EINVAL;
+        if (req.len1 == sizeof(range) && !req.len2) {
+            memcpy(range, d1, sizeof(range));
+            char path[64];
+            snprintf(path, sizeof(path), "/proc/%lld/pagemap", (long long)sender);
+            int map = open(path, O_RDONLY | O_CLOEXEC);
+            err = map < 0 ? linux_error(errno) : linux_pagemap_held(map, range[0], range[1], &run[0], &run[1]);
+            if (map >= 0) close(map);
+        }
+        if (!err) {
+            memcpy(rep.data, run, sizeof(run));
+            rep.data_len = sizeof(run);
+        }
         break;
     }
     case BIO_CACHE:

@@ -472,6 +472,32 @@ static int host_move(const MmSpace *view, uint64_t old, uint64_t old_size, uint6
     return 0;
 }
 
+// MmHost.held: the first run of pages of [start, start + size) in the tables (an inaccessible
+// reservation's pages are not, map_anonymous, but for those used before it went PROT_NONE). A piece
+// with no band is skipped whole: a terabyte reservation of which a page was used costs a lookup per
+// band of it.
+static int host_held(const MmSpace *view, uint64_t start, uint64_t size, uint64_t *first, uint64_t *length) {
+    NommuSpace *space = space_of(view);
+    uint64_t begun = 0, run = 0;
+    for (uint64_t done = 0; done < size;) {
+        uint64_t at = start + done, piece = band_piece(space, at, size - done), base = 0;
+        const GuestPaged *window = band_for(space, at, 0, &base);
+        for (uint64_t page = 0; window && page < piece; page += NOMMU_PAGE) {
+            if (window->pages[(at - base + page) / NOMMU_PAGE]) {
+                if (!run) begun = at + page;
+                run += NOMMU_PAGE;
+            } else if (run) {
+                break;
+            }
+        }
+        if (run && (!window || run < at + piece - begun)) break; // the run ended in this piece
+        done += piece;
+    }
+    *first = run ? begun : start;
+    *length = run;
+    return 0;
+}
+
 static const MmHost nommu_mm_host = {
     .map = host_map,
     .unmap = host_unmap,
@@ -480,6 +506,7 @@ static const MmHost nommu_mm_host = {
     .move = host_move,
     .share = host_share,
     .copy = host_copy,
+    .held = host_held,
     .file_granule = NOMMU_PAGE,
     .reads_in_place = 1,
     .file_keep = nommu_file_keep,

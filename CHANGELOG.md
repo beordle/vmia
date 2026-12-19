@@ -153,6 +153,10 @@ The first public development line. Everything below is new to users of this repo
   `RLIMIT_NOFILE` allows now fails with `EMFILE` and makes no file, and `open` of a missing name
   there is `EMFILE`, not `ENOENT`, as on Linux: the file used to be made first, so each anonymous
   mapping Wine's server failed to make for want of a descriptor left an empty temporary file behind.
+- A snapshot (`vmia snapshot`, the browser page's Save) keeps the bytes of memory that allows no
+  access: a mapping written and then `mprotect`ed `PROT_NONE`, or the part of a reservation that
+  was used and made `PROT_NONE` again, read as zeroes after the restore, where Linux keeps them.
+  Only the pages the host holds are saved, so a terabyte reservation still costs nothing to save.
 - In WebAssembly (`vmia.wasm`), a process no longer runs code that another process has at the same
   address: two programs loaded at one base, or a fork that wrote other code where its parent's
   was, could take turns running each other's, most often with `--debug aot=off`; wineserver and

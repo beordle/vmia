@@ -127,5 +127,9 @@ int linux_memory_untouched(const LinuxAddressSpace *space, uint64_t start, uint6
 // MmHost.unwritten: the same, and also the pages present that are the file's own (pagemap's bit 61),
 // of a private file mapping: the pages that read what the file holds.
 int linux_memory_unwritten(const LinuxAddressSpace *space, uint64_t start, uint64_t size, unsigned char *map);
+// MmHost.held: the first run of this process's pages of [host, host + size) (host addresses, in one
+// piece) that are present or swapped out, as its offset from `host` and its bytes (0: none), here or,
+// for a caged worker, by the broker (linux_pagemap_held). 0 or -errno.
+int linux_memory_held(uintptr_t host, uint64_t size, uint64_t *offset, uint64_t *bytes);
 
 #endif

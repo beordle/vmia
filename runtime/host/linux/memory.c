@@ -134,9 +134,17 @@ static int host_sync(const MmSpace *space, uint64_t start, uint64_t size, uint64
     return msync((void *)(uintptr_t)start, (size_t)size, (int)flags) ? -errno : 0;
 }
 
+// MmHost.held: the guest's pages are the host's, in one piece.
+static int host_held(const MmSpace *space, uint64_t start, uint64_t size, uint64_t *first, uint64_t *length) {
+    uint64_t offset = 0;
+    int error = linux_memory_held((uintptr_t)guest_memory_data(space->memory, start), size, &offset, length);
+    *first = start + offset;
+    return error;
+}
+
 static const MmHost linux_host = {
     .map = host_map, .unmap = host_unmap, .protect = host_protect, .advise = host_advise, .move = host_move,
-    .sync = host_sync, .file_granule = PAGE_BYTES,
+    .sync = host_sync, .held = host_held, .file_granule = PAGE_BYTES,
 };
 
 static MmSpace view(LinuxAddressSpace *space) {
@@ -201,6 +209,23 @@ int linux_memory_untouched(const LinuxAddressSpace *space, uint64_t start, uint6
 
 int linux_memory_unwritten(const LinuxAddressSpace *space, uint64_t start, uint64_t size, unsigned char *map) {
     return pagemap(space, start, size, map, 1);
+}
+
+int linux_memory_held(uintptr_t host, uint64_t size, uint64_t *offset, uint64_t *bytes) {
+    uint64_t first = host / PAGE_BYTES, run_first = first, run_pages = 0;
+    int error;
+    if (linux_broker_is_caged()) {
+        error = linux_broker_held(first, size / PAGE_BYTES, &run_first, &run_pages) ? pagemap_failure() : 0;
+    } else {
+        int fd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return pagemap_failure();
+        error = linux_pagemap_held(fd, first, size / PAGE_BYTES, &run_first, &run_pages);
+        close(fd);
+    }
+    if (error) return error;
+    *offset = run_pages ? (run_first - first) * PAGE_BYTES : 0;
+    *bytes = run_pages * PAGE_BYTES;
+    return 0;
 }
 
 // The interface: each change to the address space happens whole under the write lock, which the
