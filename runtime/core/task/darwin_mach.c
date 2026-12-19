@@ -3114,7 +3114,7 @@ int darwin_mach_receive_wait(KernelTask *task, const DarwinHost *darwin,
         kernel_blocker_reset(recv_blocker);
         int64_t sleep_at = wake_at;
         if (darwin_windowserver_has_event_port()) {
-            int64_t vws_poll = kernel_clock_monotonic_ns() + 16000000LL;
+            int64_t vws_poll = kernel_clock_monotonic_ns() + 8000000LL;
             if (sleep_at < 0 || sleep_at > vws_poll) sleep_at = vws_poll;
         }
         if (atomic_load_explicit(&task->process->freezing, memory_order_acquire) ||

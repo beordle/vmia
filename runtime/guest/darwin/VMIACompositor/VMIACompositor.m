@@ -41,6 +41,8 @@ typedef struct {
 static VmiaCompWindow g_windows[VMIA_COMP_MAX_WINDOWS];
 static BOOL g_started = NO;
 static BOOL g_in_tick = NO;
+static BOOL g_tick_scheduled = NO;
+static BOOL g_force_redraw = NO;
 static BOOL g_use_gpu = NO;
 static id<MTLDevice> g_mtl_device = nil;
 static id<MTLCommandQueue> g_mtl_queue = nil;
@@ -68,6 +70,16 @@ static BOOL vmia_isMainWindow(NSWindow *self, SEL _cmd) {
 }
 
 static void vmia_compositor_tick(void);
+
+static void vmia_schedule_tick(BOOL force_redraw) {
+    if (force_redraw) g_force_redraw = YES;
+    if (g_tick_scheduled) return;
+    g_tick_scheduled = YES;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        g_tick_scheduled = NO;
+        vmia_compositor_tick();
+    });
+}
 
 static void vmia_swizzled_orderWindow(NSWindow *self, SEL _cmd, NSWindowOrderingMode place, NSInteger otherWin) {
     ((void (*)(id, SEL, NSWindowOrderingMode, NSInteger))g_orig_orderWindow)(self, _cmd, place, otherWin);
@@ -221,7 +233,15 @@ static BOOL render_window_gpu(CALayer *rootLayer, VmiaCompWindow *slot,
         [CATransaction flush];
         CFTimeInterval now = CACurrentMediaTime();
         [renderer beginFrameAtTime:now timeStamp:NULL];
-        [renderer addUpdateRect:renderer.bounds];
+        BOOL needFull = (slot->rendered_frames < 3 || g_force_redraw);
+        if (needFull) {
+            [renderer addUpdateRect:renderer.bounds];
+        }
+        CGRect dirty = renderer.updateBounds;
+        if (CGRectIsEmpty(dirty) && !needFull) {
+            [renderer endFrame];
+            return YES;
+        }
         [renderer render];
         [renderer endFrame];
         id<MTLCommandBuffer> syncCb = [g_mtl_queue commandBuffer];
@@ -672,6 +692,7 @@ static void vmia_compositor_tick(void) {
             }
         }
         } @finally {
+            g_force_redraw = NO;
             g_in_tick = NO;
         }
     }
@@ -703,7 +724,7 @@ static NSEvent *vmia_fix_event(NSApplication *app, NSEvent *event, BOOL *consume
                                                       : NSWindowDidResignMainNotification)
                                       object:w];
                 }
-                vmia_compositor_tick();
+                vmia_schedule_tick(YES);
             }
             if (consumed) *consumed = YES;
             return nil;
@@ -760,10 +781,9 @@ static NSEvent *vmia_swizzled_nextEvent(NSApplication *self, SEL _cmd, NSEventMa
     BOOL consumed = NO;
     NSEvent *fixed = vmia_fix_event(self, ev, &consumed);
     if (consumed) return nil;
-    if (fixed && (fixed.type == NSEventTypeLeftMouseUp || fixed.type == NSEventTypeLeftMouseDown)) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            vmia_compositor_tick();
-        });
+    if (fixed && (fixed.type == NSEventTypeLeftMouseUp || fixed.type == NSEventTypeLeftMouseDown ||
+                  fixed.type == NSEventTypeKeyDown)) {
+        vmia_schedule_tick(YES);
     }
     return fixed;
 }
@@ -781,9 +801,7 @@ static void vmia_swizzled_sendEvent(NSApplication *self, SEL _cmd, NSEvent *even
     ((void (*)(id, SEL, NSEvent *))g_orig_sendEvent)(self, _cmd, event);
     if (event && (event.type == NSEventTypeLeftMouseDown || event.type == NSEventTypeLeftMouseUp ||
                   event.type == NSEventTypeKeyDown)) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            vmia_compositor_tick();
-        });
+        vmia_schedule_tick(NO);
     }
 }
 
@@ -822,7 +840,7 @@ static void vmia_compositor_start_timer(void) {
                     (void)note;
                     vmia_compositor_tick();
                     if (!g_ns_timer) {
-                        g_ns_timer = [NSTimer timerWithTimeInterval:0.25
+                        g_ns_timer = [NSTimer timerWithTimeInterval:0.033
                                                             repeats:YES
                                                               block:^(NSTimer *t) {
                                                                   (void)t;
@@ -837,12 +855,7 @@ static void vmia_compositor_start_timer(void) {
                      queue:[NSOperationQueue mainQueue]
                 usingBlock:^(NSNotification *note) {
                     (void)note;
-                    static CFAbsoluteTime last_t = 0;
-                    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-                    if (now - last_t >= 0.1) {
-                        last_t = now;
-                        vmia_compositor_tick();
-                    }
+                    vmia_schedule_tick(NO);
                 }];
 }
 

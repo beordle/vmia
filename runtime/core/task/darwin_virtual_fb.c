@@ -229,6 +229,18 @@ static void ws_ev_release(void) {
 void kernel_darwin_windowserver_push_event(const DarwinVirtualEvent *event) {
     if (!event || event->kind == DARWIN_VEV_NONE) return;
     ws_ev_acquire();
+    // Coalesce consecutive pointer motion/drag events for the same window so high-rate
+    // trackpad motion never floods the ring buffer or drops clicks.
+    if (ws_ev_count > 0 &&
+        (event->kind == DARWIN_VEV_MOUSE_MOVE || event->kind == DARWIN_VEV_MOUSE_DRAG)) {
+        size_t last = (ws_ev_tail + WS_EVENT_QUEUE_CAP - 1u) % WS_EVENT_QUEUE_CAP;
+        if (ws_ev_ring[last].kind == event->kind && ws_ev_ring[last].win_id == event->win_id &&
+            ws_ev_ring[last].button == event->button) {
+            ws_ev_ring[last] = *event;
+            ws_ev_release();
+            return;
+        }
+    }
     if (ws_ev_count == WS_EVENT_QUEUE_CAP) {
         // Drop oldest event on overflow so latest input is always preserved.
         ws_ev_head = (ws_ev_head + 1u) % WS_EVENT_QUEUE_CAP;
