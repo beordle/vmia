@@ -637,6 +637,7 @@ static void release(KernelPidTable *records, KernelPidRecord *record) {
         forget_process_watches(records, record->identity);
     }
     if (record->cred.user_namespace) kernel_userns_release(&records->user_namespaces, record->cred.user_namespace);
+    kernel_group_lists_release(&records->group_lists, record->cred.group_list);
     pidns_put(records, record->pid_namespace);
     records->child_signals[record - records->records].info.ssi_signo = 0;
     memset(program_of(records, record), 0, sizeof(KernelPidProgram));
@@ -930,6 +931,7 @@ static int32_t add_process(KernelProcessTable *table, int32_t pid, int32_t creat
                    sizeof(record->darwin_executable_uuid));
             record->terminal = creator->terminal;
             record->cred = creator->cred;
+            kernel_group_lists_retain(&records->group_lists, record->cred.group_list);
             record->pid_namespace = creator->pid_namespace;
             if (options & KERNEL_CHILD_CLEAR_SIGHAND) {
                 record->sigchld_policy = creator->sigchld_policy & KERNEL_SIGCHLD_IGNORE;
@@ -994,16 +996,18 @@ int32_t kernel_ptable_add_thread(KernelProcessTable *table, int32_t tgid, int32_
         int error = pidns_assign(records, process, ids);
         if (error) tid = error, record = NULL;
     }
-    if (record && process->cred.user_namespace) {
-        int error = kernel_userns_retain(&records->user_namespaces, process->cred.user_namespace);
+    // The creating thread's credentials, which its task copied (kernel_task_clone), as copy_creds.
+    if (record && creator->cred.user_namespace) {
+        int error = kernel_userns_retain(&records->user_namespaces, creator->cred.user_namespace);
         if (error) tid = error, record = NULL;
     }
     if (record)
         *record = (KernelPidRecord){.id = tid, .tgid = tgid, .state = KERNEL_PID_RUNNING, .kind = KERNEL_PID_THREAD,
-                                    .host = process->host, .host_thread = host_thread, .cred = process->cred,
+                                    .host = process->host, .host_thread = host_thread, .cred = creator->cred,
                                     .identity = ++records->last_identity, .work = KERNEL_PID_WORK_NEW,
                                     .start_ns = (uint64_t)kernel_clock_monotonic_ns()};
     if (record) {
+        kernel_group_lists_retain(&records->group_lists, record->cred.group_list);
         record->pid_namespace = process->pid_namespace;
         KernelPidNamespace *ns = pidns_find(records, record->pid_namespace);
         if (ns) ++ns->references;
@@ -1752,8 +1756,11 @@ int32_t kernel_ptable_exec(KernelProcessTable *table, int32_t pid, int32_t tid, 
         if (thread && thread->tgid == pid) {
             process->host_thread = thread->host_thread;
             kernel_userns_release(&records->user_namespaces, process->cred.user_namespace);
-            process->cred = thread->cred; // move the namespace reference to the new leader
+            kernel_group_lists_release(&records->group_lists, process->cred.group_list);
+            process->cred = thread->cred; // move the namespace's and group list's references to the new leader
             thread->cred.user_namespace = 0;
+            thread->cred.group_list = 0;
+            thread->cred.ngroups = 0;
             // Move ptrace state from the execing non-leader thread to the leader (pid), as Linux's
             // de_thread() moves ptracer/ptrace onto the surviving group leader.
             KernelPtraceRecord *leader_trace = trace_at(records, process);
@@ -4309,7 +4316,42 @@ int kernel_ptable_set_cred(KernelProcessTable *table, int32_t id, const KernelCr
             process->dumpable = 0;
         if (old->user_namespace != cred->user_namespace)
             kernel_userns_release(&table->records->user_namespaces, old->user_namespace);
+        if (old->group_list != cred->group_list) {
+            kernel_group_lists_retain(&table->records->group_lists, cred->group_list);
+            kernel_group_lists_release(&table->records->group_lists, old->group_list);
+        }
         record->cred = *cred;
+    }
+    unlock(table);
+    return result;
+}
+
+int kernel_ptable_group_list_add(KernelProcessTable *table, const uint32_t *groups, uint32_t count, uint32_t *list) {
+    lock(table);
+    int result = kernel_group_lists_add(&table->records->group_lists, groups, count, list);
+    unlock(table);
+    return result;
+}
+
+void kernel_ptable_group_list_release(KernelProcessTable *table, uint32_t list) {
+    if (!list) return;
+    lock(table);
+    kernel_group_lists_release(&table->records->group_lists, list);
+    unlock(table);
+}
+
+int64_t kernel_ptable_cred_groups(KernelProcessTable *table, int32_t id, uint32_t *out, uint32_t capacity) {
+    lock(table);
+    const KernelPidRecord *record = find(table->records, id);
+    int64_t result = -LINUX_ESRCH;
+    if (record) {
+        const KernelCredentials *cred = &record->cred;
+        const uint32_t *groups = cred->group_list
+                                     ? kernel_group_lists_get(&table->records->group_lists, cred->group_list, cred->ngroups)
+                                     : cred->groups;
+        uint32_t count = groups && (cred->group_list || cred->ngroups <= KERNEL_CRED_GROUPS_INLINE) ? cred->ngroups : 0;
+        if (count) memcpy(out, groups, (size_t)(count < capacity ? count : capacity) * sizeof(*out));
+        result = count;
     }
     unlock(table);
     return result;

@@ -1267,10 +1267,22 @@ static char *process_status(const KernelProcFs *fs, const Target *target, size_t
                              kernel_cred_guest_id(kernel_current, KERNEL_GID_MAP, cred->egid),
                              kernel_cred_guest_id(kernel_current, KERNEL_GID_MAP, cred->sgid),
                              kernel_cred_guest_id(kernel_current, KERNEL_GID_MAP, cred->fsgid), GUEST_FD_LIMIT);
-    for (uint32_t index = 0; !failed && index < cred->ngroups && index < KERNEL_CRED_GROUPS; ++index)
-        failed = text_append(&text, "%u ", kernel_cred_guest_id(kernel_current, KERNEL_GID_MAP,
-                                                                cred->groups[index]));
-    if (!failed) failed = text_append(&text, "\n");
+    // The groups as the record has them now: a list of the instance's is read under the table's lock.
+    const uint32_t *groups = NULL;
+    uint32_t *copy = NULL;
+    int64_t count = kernel_cred_groups(cred, &groups);
+    if (table && cred->group_list) {
+        copy = malloc((size_t)cred->ngroups * sizeof(*copy));
+        count = copy ? kernel_ptable_cred_groups(table, task->id, copy, cred->ngroups) : 0;
+        if (count < 0) count = 0;
+        if (count > (int64_t)cred->ngroups) count = cred->ngroups; // grown since: what fit
+        groups = copy;
+    }
+    for (int64_t index = 0; !failed && index < count; ++index)
+        failed = text_append(&text, "%u ", kernel_cred_guest_id(kernel_current, KERNEL_GID_MAP, groups[index]));
+    free(copy);
+    // Each group is followed by a space, and Linux puts one there when there are none too.
+    if (!failed) failed = text_append(&text, count ? "\n" : " \n");
     const char *labels[] = {"NStgid", "NSpid", "NSpgid", "NSsid"};
     const uint16_t *ids[] = {process->ns_pid, task->ns_pid, process->ns_pgid, process->ns_sid};
     const int32_t root[] = {process->id, task->id, process->pgid, process->sid};

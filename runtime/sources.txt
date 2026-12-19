@@ -209,6 +209,7 @@ core/fd/fd_events.c
 core/net/socket_state.c
 core/instance/process_table.c
 core/task/cred.c
+core/task/group_lists.c
 core/instance/user_namespace.c
 core/task/sys_cred.c
 core/fd/owner.c

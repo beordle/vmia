@@ -25,7 +25,7 @@ Two things never change:
 | --- | --- |
 | `uid`, `euid`, `suid`, `fsuid` | real, effective, saved and file-system user id |
 | `gid`, `egid`, `sgid`, `fsgid` | the same for the group |
-| `ngroups`, `groups[32]` | supplementary groups, sorted; `setgroups` with more than 32 is `EINVAL` (`NGROUPS_MAX` of this kernel) |
+| `ngroups`, `groups[32]`, `group_list` | supplementary groups, sorted, at most 65536 (`NGROUPS_MAX`): up to 32 in `groups`, more in a list of the instance's that `group_list` names (section 27); `setgroups` with more than 65536 is `EINVAL` |
 | `cap_inheritable`, `cap_permitted`, `cap_effective`, `cap_bounding`, `cap_ambient` | the five capability sets, bit N = capability N; capabilities 0 to 40 (`CAP_LAST_CAP` = `CAP_CHECKPOINT_RESTORE`) exist |
 | `securebits` | `SECBIT_KEEP_CAPS` (keepcaps) and the other `SECBIT_*`, as `prctl(PR_SET_SECUREBITS)` sets them |
 | `no_new_privs` | `PR_SET_NO_NEW_PRIVS`: once set, never cleared, inherited by children and across `execve` |
@@ -78,6 +78,14 @@ KernelPidRecord (320 bytes, 8-byte aligned)
 320
 ```
 
+That was table version 3. Since table version 29 the credentials are 224 bytes: `user_namespace`
+took the reserved word at 188, and `group_list` and a reserved word follow it, before `groups[32]`
+(section 27). A snapshot writes the table field by field (section 8), so the layout is the running
+build's alone.
+
+```
+```
+
 The table header's `reserved2` holds the instance's standard user (uid in the low 32 bits, gid in the
 high ones) and `reserved` its flags (`KERNEL_PID_TABLE_SETUID`: `--allow-setuid`), so a snapshot
 restores them with the table.
@@ -108,7 +116,7 @@ tables of `core/linux.c`:
 | `setresuid` `setresgid` | 117 119 | 147 149 | `-1` keeps; each new id must be one of the current three, unless capable |
 | `getresuid` `getresgid` | 118 120 | 148 150 | three words |
 | `setfsuid` `setfsgid` | 122 123 | 151 152 | returns the old value always; changes it when it is one of the four ids or the caller is capable |
-| `getgroups` `setgroups` | 115 116 | 158 159 | `setgroups` needs `CAP_SETGID`, at most 32 |
+| `getgroups` `setgroups` | 115 116 | 158 159 | `setgroups` needs `CAP_SETGID`, at most 65536 (section 27) |
 | `capget` `capset` | 125 126 | 90 91 | versions 1, 2 and 3; `capset` only on the caller (`pid` 0 or its tid) |
 | `prctl` | 157 | 167 | `PR_GET/SET_KEEPCAPS`, `PR_CAPBSET_READ/DROP`, `PR_GET/SET_NO_NEW_PRIVS`, `PR_GET/SET_SECUREBITS`, `PR_CAP_AMBIENT` |
 
@@ -282,8 +290,11 @@ process of the instance sees it and a snapshot keeps it. The same switch governs
 
 ## 8. Snapshots
 
-The credentials are part of the process table's bytes, which a snapshot saves and restores
-whole (11-snapshot.md, PROCESS_TABLE). The restoring worker copies each thread's record into its
+The credentials are part of the process table, which a snapshot writes field by field
+(11-snapshot.md, PROCESS_TABLE; core/snapshot/snapshot_process_table.h). The groups are written as
+they are, however many: a list of the instance's (section 27) becomes, as the snapshot is read, a
+list of the restoring instance's, which the record holds. A build from before section 27 refuses a
+snapshot with more than 32 groups in a thread's credentials. The restoring worker copies each thread's record into its
 `KernelTask` as it starts the thread. The standard user and `--allow-setuid` come back with the
 table's header, whatever the restoring worker's `--user` says.
 
@@ -1061,3 +1072,79 @@ surfaceflinger 不再报 SCHED_FIFO 失败这一点没法用 logcat 比较：vmi
 （`core/syscall.c`）对任何请求都返回 0、不查 `CAP_SYS_NICE`、仍是 `SCHED_OTHER`，所以旧构建也从未记过
 "Couldn't set SCHED_FIFO"；新旧两次启动的 logcat 在调度、能力相关的行上没有差别。`CAP_SYS_NICE` 现在
 实际起作用的地方是 `setpriority` 降 nice 和改别人的 CPU 亲和（`core/instance/process_table.c`）。
+
+## 27. 附属组到 Linux 的上限（`NGROUPS_MAX` = 65536）
+
+以前凭据里固定 32 个附属组（`groups[32]`），`setgroups` 多于 32 个就 `EINVAL`。Linux 的上限是 65536；
+Android 的 zygote 给应用进程的组不多，但 `setgroups` 的语义、`getgroups`、`/proc/PID/status` 的
+`Groups:` 应当和 Linux 一样。
+
+### 27.1 存放：凭据里放少的，多的放进实例的列表（`core/task/group_lists.h`）
+
+凭据是值（第 1 节），而且在进程表里，每个线程一份，表在所有宿主进程共享的内存里。65536 个组是
+256 KiB，不能内联进每个线程的凭据。办法同 Linux 的 `struct group_info`：一份不可变、有引用计数的列表。
+
+- 不多于 32 个（`KERNEL_CRED_GROUPS_INLINE`）：照旧放在凭据的 `groups` 里，`group_list` 为 0。常见的
+  情况一点不变，也不依赖进程表（没有表的宿主照旧）。
+- 多于 32 个：放进实例的列表（`KernelGroupLists`，进程表 `KernelPidTable.group_lists`，和用户命名
+  空间一样受表锁保护）。凭据只记 `ngroups` 和列表的句柄 `group_list`（描述符下标 + 1），`groups` 全 0。
+  `KernelGroupLists` 是 1024 个描述符（组数、在 `words` 里的起点、引用数、按起点排好的下一个）和
+  1M 个字（4 MiB，十六份 65536 个组）；零即空，页在用到时才提交（`HOST_GROUP_LISTS`、`HOST_GROUP_WORDS`
+  由宿主定）。分配是按起点顺序找第一个够大的空隙；内容相同的列表共用一份（`setgroups` 同一组时再加
+  一个引用）。没有描述符或没有空间是 `ENOMEM`，如 Linux 的 `groups_alloc` 失败。
+- 列表不可变，所以一个线程不加锁地读自己的列表：它自己的进程表记录持有引用，没有别的东西会改那些字。
+  `kernel_cred_groups` 给出组和个数，供 `in_group_p`（二分查找，组已排序，如 Linux 的 `groups_search`）
+  和 `getgroups`；它要找到实例的列表，每个宿主进程挂上实例的内存时设一次
+  （`kernel_cred_group_lists_attach`，`instance_local.c`）。别的线程的组由 `kernel_ptable_cred_groups`
+  在表锁下复制（`/proc/PID/status`）。
+
+### 27.2 引用：记录持有
+
+引用的主人是进程表的记录，规则和用户命名空间的引用一样：
+
+- `setgroups` 多于 32 个：`kernel_ptable_group_list_add` 做出（或找到）列表，带一个调用者的引用；
+  `kernel_cred_set_group_list` 算出新凭据；`kernel_cred_commit` 让线程的记录持有它
+  （`kernel_ptable_set_cred`：句柄变了就给新的加、给旧的减）；然后放掉调用者自己的那个引用。没有记录
+  的线程（没有表的宿主，或还没有 tid）多于 32 个是 `ENOMEM`。
+- `fork`/`clone` 的新记录复制创建者的凭据并加一个引用（`add_process`、`add_thread`）。`add_thread`
+  以前复制的是进程首线程的凭据，而新线程的 `KernelTask` 复制的是创建它的线程的：两者不同时任务的副本
+  会指向一个没有记录持有的列表。现在都是创建线程的（Linux 的 `copy_creds`）。
+- 记录释放时减（`release`）；非首线程 `execve` 时，首线程记录放掉自己的列表、接过这个线程的
+  （`kernel_ptable_exec`，同命名空间的引用一起移过去）。
+- 句柄不可信：`kernel_group_lists_get` 检查下标、组数和范围，对不上就当没有组，所以一份过期的副本
+  最坏是读到错的组，不会越界。
+
+### 27.3 系统调用和 `/proc`
+
+- `setgroups`：`size` 大于 65536 或为负是 `EINVAL`（在查 `CAP_SETGID` 之前，如 Linux）；用 `malloc`
+  拷入，映射到规范 id，排序（`groups_sort`）。`getgroups`：`size` 小于组数是 `EINVAL`；按 256 个一块
+  映射回来宾的 id 再拷出。IA-32 的 `setgroups32`/`getgroups32`（206/205）是同一个处理函数；16 位的
+  `setgroups`/`getgroups`（81/80）vmia 的 IA-32 表里本来就没有（所有 16 位 uid 调用都没有）。
+- `/proc/PID/status` 的 `Groups:` 每个组后面一个空格，没有组时也是一个空格（`"Groups:\t \n"`，
+  Linux 的 `seq_putc(m, ' ')`）；以前没有组时少了这个空格。
+
+### 27.4 快照
+
+格式不变（第 8 节）：本来就是 `ngroups` 后跟每个组。读入时多于 32 个的做成恢复方实例的列表，记录持有；
+超过 65536 或比剩下的字节多是 `EINVAL`。旧的构建读到多于 32 个会拒绝。
+
+### 27.5 检查
+
+- `tests/core/test_cred.c` `test_group_lists`：排序、共享同样的列表、二分查找的 `in_group`、按组读文件
+  的权限、空隙的再利用、放完后列表为空、`ENOMEM`、`EPERM`。
+- `tests/core/test_snapshot_process_table.c` `check_group_lists`：记录持有、fork 和线程各加一个、
+  `execve` 移给首线程、`setgroups` 回到 0 放掉、快照写出 1000 个组、读回成恢复方的列表。
+- `tests/linux/groups.c`（`run.sh` 的 `shadow-cred-groups-native`、`shadow-cred-groups`）：先以 root
+  在本机跑，再在 vmia 里：1000 和 65536 个组由 `getgroups`、`/proc/self/status`、一个线程、一个 fork 的
+  子进程、一个 `execve` 的程序读回（排好序）；`getgroups(4)` 是 `EINVAL`；uid 1000 凭第 65536 个组读一个
+  0040 的文件，没有的组读不了；65537 和 -1 是 `EINVAL` 且原来的组不变；回到 3 个、0 个。旧构建在
+  `setgroups(1000)` 就 `EINVAL`。
+
+### 27.6 没做的、没跑的
+
+- 没有表的宿主（macOS 的工作进程、Windows ARM64）多于 32 个组是 `ENOMEM`：没有记录能持有列表。
+- 一个进程的 `KernelTask` 副本和它的记录一致是前提；Darwin 来宾的线程凭据（`darwin.thread_cred`）是
+  另一份副本，只会放不多于 16 个组，但若是从一份多于 32 个组的凭据复制来的，那份列表由记录持有，
+  记录换了列表后副本会读到空（不会越界）。
+- macOS、Windows 的工作进程只编译过。
+

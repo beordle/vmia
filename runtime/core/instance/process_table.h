@@ -34,6 +34,7 @@
 
 #include "core/abi_wire.h"
 #include "core/task/cred.h"
+#include "core/task/group_lists.h"
 #include "core/instance/user_namespace.h"
 
 #include <stdatomic.h>
@@ -70,7 +71,7 @@ enum {
     KERNEL_PID_EXE = 256,         // the longest executable path a process shows others
     KERNEL_PID_CMDLINE = 256,     // what of its arguments it shows others
     KERNEL_PID_TABLE_MAGIC = 0x50544b45, // "EKTP"
-    KERNEL_PID_TABLE_VERSION = 28,
+    KERNEL_PID_TABLE_VERSION = 29,
     KERNEL_DARWIN_CONTAINERS = 1024,
     KERNEL_DARWIN_CONTAINER_TOKEN = 33, // 128 random bits as hex, plus NUL
     KERNEL_DARWIN_FILE_EXTENSIONS = 512,
@@ -472,6 +473,9 @@ typedef struct {
     uint32_t host_index[2048]; // lock-free O(1) hint: hash(host) -> slot + 1
     KernelPidProgram programs[KERNEL_PID_SLOTS]; // of the process record in the same slot
     KernelUserNamespaces user_namespaces; // owned by records, with the same interprocess lock
+    // Supplementary group lists longer than credentials keep (KernelCredentials.group_list): held by
+    // the records whose credentials name them, under the same lock.
+    KernelGroupLists group_lists;
     uint32_t last_pid_namespace;
     uint32_t reboot; // reboot(2) in the instance's own namespace: the signal pid 1 ends as
     KernelPidNamespace pid_namespaces[KERNEL_PID_NAMESPACES];
@@ -1096,6 +1100,15 @@ int32_t kernel_ptable_pid_of_host(const KernelProcessTable *table, int64_t host)
 // Thread `id` has credentials `cred` now (kernel_cred_commit). The table holds
 // the namespace reference, and a failed update leaves the old credentials in place.
 int kernel_ptable_set_cred(KernelProcessTable *table, int32_t id, const KernelCredentials *cred);
+// A list of the instance of `count` sorted groups, for setgroups of more than
+// KERNEL_CRED_GROUPS_INLINE (core/task/group_lists.h): 0 with *list, holding a reference for the caller,
+// which drops it (kernel_ptable_group_list_release) once credentials naming it are committed, or
+// -LINUX_ENOMEM.
+int kernel_ptable_group_list_add(KernelProcessTable *table, const uint32_t *groups, uint32_t count, uint32_t *list);
+void kernel_ptable_group_list_release(KernelProcessTable *table, uint32_t list);
+// The supplementary groups of thread `id` as its record has them now, canonical: the first
+// `capacity` into `out`. Returns how many it has, or -LINUX_ESRCH.
+int64_t kernel_ptable_cred_groups(KernelProcessTable *table, int32_t id, uint32_t *out, uint32_t capacity);
 // Moves a process with only one task into a newly created child user namespace.
 // The returned credentials are a copy of the committed process record.
 int kernel_ptable_new_user_namespace(KernelProcessTable *table, int32_t pid, KernelCredentials *out);

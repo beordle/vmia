@@ -7,6 +7,7 @@
 #include "core/instance/instance.h"
 #include "core/task/vfork.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 // ---- Where credentials live -----------------------------------------------------------------------
@@ -318,39 +319,63 @@ int64_t kernel_sys_setfsgid(KernelTask *task, uint64_t fsgid) {
 }
 
 int64_t kernel_sys_getgroups(KernelTask *task, uint64_t size, uint64_t list) {
-    const KernelCredentials *cred = kernel_task_cred(task);
-    if (cred->ngroups > KERNEL_CRED_GROUPS) return -LINUX_EINVAL;
+    const uint32_t *groups;
+    uint32_t count = kernel_cred_groups(kernel_task_cred(task), &groups);
     if ((int32_t)size < 0) return -LINUX_EINVAL;
-    if (!size) return cred->ngroups;
-    if ((uint32_t)size < cred->ngroups) return -LINUX_EINVAL;
-    uint32_t groups[KERNEL_CRED_GROUPS];
-    for (uint32_t i = 0; i < cred->ngroups; ++i) groups[i] = kernel_cred_guest_id(task, KERNEL_GID_MAP, cred->groups[i]);
-    if (cred->ngroups && guest_copy_out(task->process->memory, list, groups, cred->ngroups * sizeof(uint32_t)))
-        return -LINUX_EFAULT;
-    return cred->ngroups;
+    if (!size) return count;
+    if ((uint32_t)size < count) return -LINUX_EINVAL;
+    // In the guest's ids, a block at a time.
+    enum { BLOCK = 256 };
+    uint32_t block[BLOCK];
+    for (uint32_t done = 0; done < count;) {
+        uint32_t step = count - done < BLOCK ? count - done : BLOCK;
+        for (uint32_t i = 0; i < step; ++i) block[i] = kernel_cred_guest_id(task, KERNEL_GID_MAP, groups[done + i]);
+        if (guest_copy_out(task->process->memory, list + (uint64_t)done * sizeof(uint32_t), block, step * sizeof(uint32_t)))
+            return -LINUX_EFAULT;
+        done += step;
+    }
+    return count;
 }
 
 int64_t kernel_sys_setgroups(KernelTask *task, uint64_t size, uint64_t list) {
-    if ((int32_t)size < 0 || (uint32_t)size > 65536) return -LINUX_EINVAL; // NGROUPS_MAX
+    if ((int32_t)size < 0 || (uint32_t)size > KERNEL_NGROUPS_MAX) return -LINUX_EINVAL;
     const KernelCredentials *current = kernel_task_cred(task);
     if (!kernel_cred_effective_cap(current, KERNEL_CAP_SETGID)) return -LINUX_EPERM;
+    KernelProcessTable *table = kernel_process_table(task->process);
     if (current->user_namespace) {
-        KernelProcessTable *table = kernel_process_table(task->process);
         if (!table) return -LINUX_EPERM;
         kernel_ptable_lock_word(table, &table->records->lock);
         int allowed = kernel_userns_may_setgroups(&table->records->user_namespaces, current->user_namespace);
         kernel_ptable_unlock_word(&table->records->lock);
         if (!allowed) return -LINUX_EPERM;
     }
-    uint32_t groups[KERNEL_CRED_GROUPS];
-    if (size > KERNEL_CRED_GROUPS) return -LINUX_EINVAL;
-    if (size && guest_copy_in(task->process->memory, list, groups, (size_t)size * sizeof(uint32_t)))
-        return -LINUX_EFAULT;
-    for (size_t i = 0; i < size; ++i) {
+    uint32_t inline_groups[KERNEL_CRED_GROUPS_INLINE];
+    uint32_t *groups = size <= KERNEL_CRED_GROUPS_INLINE ? inline_groups : malloc((size_t)size * sizeof(uint32_t));
+    if (!groups) return -LINUX_ENOMEM;
+    int64_t error = 0;
+    if (size && guest_copy_in(task->process->memory, list, groups, (size_t)size * sizeof(uint32_t))) error = -LINUX_EFAULT;
+    for (size_t i = 0; !error && i < size; ++i) {
         groups[i] = kernel_cred_canonical_id(task, KERNEL_GID_MAP, groups[i]);
-        if (groups[i] == UINT32_MAX) return -LINUX_EINVAL;
+        if (groups[i] == UINT32_MAX) error = -LINUX_EINVAL;
     }
-    CHANGE(task, kernel_cred_setgroups(&cred, groups, (size_t)size));
+    KernelCredentials cred = *current;
+    if (!error && size <= KERNEL_CRED_GROUPS_INLINE) {
+        error = kernel_cred_setgroups(&cred, groups, (size_t)size);
+        if (!error) kernel_cred_commit(task, &cred);
+    } else if (!error) {
+        // More than the credentials keep: a list of the instance's, which the thread's record
+        // retains as the credentials are committed, and this call's own reference then goes.
+        uint32_t handle = 0;
+        kernel_cred_sort_groups(groups, (size_t)size);
+        // Without a record to hold it (a host without a table), there is nowhere to keep it.
+        error = table && task->tid > 0 ? kernel_ptable_group_list_add(table, groups, (uint32_t)size, &handle)
+                                       : -LINUX_ENOMEM;
+        if (!error) error = kernel_cred_set_group_list(&cred, handle, (uint32_t)size);
+        if (!error) kernel_cred_commit(task, &cred);
+        if (handle) kernel_ptable_group_list_release(table, handle);
+    }
+    if (groups != inline_groups) free(groups);
+    return error;
 }
 
 // ---- Capabilities ---------------------------------------------------------------------------------
