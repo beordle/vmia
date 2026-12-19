@@ -370,6 +370,8 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
     uint32_t id_ptr_out_vec4 = next_id++;
     uint32_t id_var_in = next_id++;
     uint32_t id_var_out = next_id++;
+    uint32_t id_var_in_uv = (stage == AIR_FUNC_VERTEX) ? next_id++ : 0;
+    uint32_t id_var_vout = (stage == AIR_FUNC_VERTEX) ? next_id++ : 0;
     uint32_t id_c_zero = next_id++;
     uint32_t id_c_one = next_id++;
     uint32_t id_c_half = next_id++;
@@ -443,6 +445,9 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
 
     uint32_t cur_scalar = id_c_half;
     uint32_t cur_vec4 = id_c_vec4_one;
+    uint32_t id_in_vec4 = id_c_vec4_one;
+    uint32_t id_frag_uv = id_c_vec2_half;
+    int sampled_tex = 0;
     if (stage == AIR_FUNC_VERTEX || stage == AIR_FUNC_FRAGMENT) {
         uint32_t ld_in = next_id++;
         spv_op(&body, SPV_OP_LOAD, 4);
@@ -450,6 +455,7 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
         spv_push(&body, ld_in);
         spv_push(&body, id_var_in);
         cur_vec4 = ld_in;
+        id_in_vec4 = ld_in;
         uint32_t in_x = next_id++;
         spv_op(&body, SPV_OP_COMPOSITE_EXTRACT, 5);
         spv_push(&body, id_f32);
@@ -457,6 +463,20 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
         spv_push(&body, ld_in);
         spv_push(&body, 0u);
         cur_scalar = in_x;
+        if (stage == AIR_FUNC_FRAGMENT) {
+            uint32_t in_y = next_id++;
+            spv_op(&body, SPV_OP_COMPOSITE_EXTRACT, 5);
+            spv_push(&body, id_f32);
+            spv_push(&body, in_y);
+            spv_push(&body, ld_in);
+            spv_push(&body, 1u);
+            id_frag_uv = next_id++;
+            spv_op(&body, SPV_OP_COMPOSITE_CONSTRUCT, 5);
+            spv_push(&body, id_vec2);
+            spv_push(&body, id_frag_uv);
+            spv_push(&body, in_x);
+            spv_push(&body, in_y);
+        }
         if (ssa_map) {
             for (uint32_t a = 0; a < mod->func_arg_count && ssa_base_arg + a < ssa_cap; ++a) {
                 ssa_map[ssa_base_arg + a] = in_x;
@@ -790,8 +810,9 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                 spv_push(&body, id_vec4);
                 spv_push(&body, res);
                 spv_push(&body, comb);
-                spv_push(&body, id_c_vec2_half);
+                spv_push(&body, id_frag_uv);
                 cur_vec4 = res;
+                sampled_tex = 1;
                 out->lowered_intrinsics++;
                 out->translated_insts++;
             } else if (ik == AIR_INTRIN_BARRIER && stage == AIR_FUNC_KERNEL) {
@@ -820,18 +841,75 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
         }
     }
 
-    if (stage == AIR_FUNC_VERTEX || stage == AIR_FUNC_FRAGMENT) {
-        uint32_t out_v = next_id++;
+    if (stage == AIR_FUNC_VERTEX) {
+        // Emit real vertex position from location 0 (x, y, 0.0, 1.0) and pass location 1 UV/color to fragment.
+        uint32_t vx = next_id++;
+        uint32_t vy = next_id++;
+        uint32_t pos = next_id++;
+        spv_op(&body, SPV_OP_COMPOSITE_EXTRACT, 5);
+        spv_push(&body, id_f32);
+        spv_push(&body, vx);
+        spv_push(&body, id_in_vec4);
+        spv_push(&body, 0u);
+        spv_op(&body, SPV_OP_COMPOSITE_EXTRACT, 5);
+        spv_push(&body, id_f32);
+        spv_push(&body, vy);
+        spv_push(&body, id_in_vec4);
+        spv_push(&body, 1u);
         spv_op(&body, SPV_OP_COMPOSITE_CONSTRUCT, 7);
         spv_push(&body, id_vec4);
-        spv_push(&body, out_v);
-        spv_push(&body, cur_scalar);
-        spv_push(&body, cur_scalar);
-        spv_push(&body, cur_scalar);
+        spv_push(&body, pos);
+        spv_push(&body, vx);
+        spv_push(&body, vy);
+        spv_push(&body, id_c_zero);
         spv_push(&body, id_c_one);
         spv_op(&body, SPV_OP_STORE, 3);
         spv_push(&body, id_var_out);
-        spv_push(&body, out_v);
+        spv_push(&body, pos);
+        uint32_t ld_uv = next_id++;
+        spv_op(&body, SPV_OP_LOAD, 4);
+        spv_push(&body, id_vec4);
+        spv_push(&body, ld_uv);
+        spv_push(&body, id_var_in_uv);
+        spv_op(&body, SPV_OP_STORE, 3);
+        spv_push(&body, id_var_vout);
+        spv_push(&body, ld_uv);
+    } else if (stage == AIR_FUNC_FRAGMENT) {
+        if (sampled_tex) {
+            spv_op(&body, SPV_OP_STORE, 3);
+            spv_push(&body, id_var_out);
+            spv_push(&body, cur_vec4);
+        } else {
+            uint32_t fr = next_id++;
+            uint32_t fg = next_id++;
+            uint32_t fb = next_id++;
+            uint32_t out_v = next_id++;
+            spv_op(&body, SPV_OP_COMPOSITE_EXTRACT, 5);
+            spv_push(&body, id_f32);
+            spv_push(&body, fr);
+            spv_push(&body, cur_vec4);
+            spv_push(&body, 0u);
+            spv_op(&body, SPV_OP_COMPOSITE_EXTRACT, 5);
+            spv_push(&body, id_f32);
+            spv_push(&body, fg);
+            spv_push(&body, cur_vec4);
+            spv_push(&body, 1u);
+            spv_op(&body, SPV_OP_COMPOSITE_EXTRACT, 5);
+            spv_push(&body, id_f32);
+            spv_push(&body, fb);
+            spv_push(&body, cur_vec4);
+            spv_push(&body, 2u);
+            spv_op(&body, SPV_OP_COMPOSITE_CONSTRUCT, 7);
+            spv_push(&body, id_vec4);
+            spv_push(&body, out_v);
+            spv_push(&body, fr);
+            spv_push(&body, fg);
+            spv_push(&body, fb);
+            spv_push(&body, id_c_one);
+            spv_op(&body, SPV_OP_STORE, 3);
+            spv_push(&body, id_var_out);
+            spv_push(&body, out_v);
+        }
     }
 
     spv_op(&body, SPV_OP_RETURN, 1);
@@ -863,12 +941,17 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
     uint32_t exec_model = SPV_EXEC_FRAGMENT;
     if (stage == AIR_FUNC_VERTEX) exec_model = SPV_EXEC_VERTEX;
     else if (stage == AIR_FUNC_KERNEL) exec_model = SPV_EXEC_GLCOMPUTE;
-    uint16_t iface_cnt = (stage == AIR_FUNC_VERTEX || stage == AIR_FUNC_FRAGMENT) ? 2 : 0;
+    uint16_t iface_cnt = (stage == AIR_FUNC_VERTEX) ? 4 : ((stage == AIR_FUNC_FRAGMENT) ? 2 : 0);
     spv_op(&spv, SPV_OP_ENTRY_POINT, (uint16_t)(3 + spv_str_words(out->entry_name) + iface_cnt));
     spv_push(&spv, exec_model);
     spv_push(&spv, id_main);
     spv_push_str(&spv, out->entry_name);
-    if (iface_cnt) {
+    if (stage == AIR_FUNC_VERTEX) {
+        spv_push(&spv, id_var_in);
+        spv_push(&spv, id_var_out);
+        spv_push(&spv, id_var_in_uv);
+        spv_push(&spv, id_var_vout);
+    } else if (stage == AIR_FUNC_FRAGMENT) {
         spv_push(&spv, id_var_in);
         spv_push(&spv, id_var_out);
     }
@@ -899,6 +982,14 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
         spv_push(&spv, id_var_out);
         spv_push(&spv, SPV_DEC_BUILTIN);
         spv_push(&spv, SPV_BUILTIN_POSITION);
+        spv_op(&spv, SPV_OP_DECORATE, 4);
+        spv_push(&spv, id_var_in_uv);
+        spv_push(&spv, SPV_DEC_LOCATION);
+        spv_push(&spv, 1u);
+        spv_op(&spv, SPV_OP_DECORATE, 4);
+        spv_push(&spv, id_var_vout);
+        spv_push(&spv, SPV_DEC_LOCATION);
+        spv_push(&spv, 0u);
     } else if (stage == AIR_FUNC_FRAGMENT) {
         spv_op(&spv, SPV_OP_DECORATE, 4);
         spv_push(&spv, id_var_out);
@@ -922,7 +1013,7 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
         spv_op(&spv, SPV_OP_DECORATE, 4);
         spv_push(&spv, id_var_smp);
         spv_push(&spv, SPV_DEC_BINDING);
-        spv_push(&spv, 1);
+        spv_push(&spv, 4u);
     }
     if (has_buf) {
         spv_op(&spv, SPV_OP_DECORATE, 4);
@@ -1073,6 +1164,16 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
         spv_push(&spv, id_ptr_out_vec4);
         spv_push(&spv, id_var_out);
         spv_push(&spv, SPV_SC_OUTPUT);
+        if (stage == AIR_FUNC_VERTEX) {
+            spv_op(&spv, SPV_OP_VARIABLE, 4);
+            spv_push(&spv, id_ptr_in_vec4);
+            spv_push(&spv, id_var_in_uv);
+            spv_push(&spv, SPV_SC_INPUT);
+            spv_op(&spv, SPV_OP_VARIABLE, 4);
+            spv_push(&spv, id_ptr_out_vec4);
+            spv_push(&spv, id_var_vout);
+            spv_push(&spv, SPV_SC_OUTPUT);
+        }
     }
     if (has_tex) {
         spv_op(&spv, SPV_OP_VARIABLE, 4);

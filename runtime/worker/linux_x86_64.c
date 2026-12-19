@@ -595,7 +595,7 @@ static int linux_darwin_thread_start(KernelTask *parent, const DarwinThreadStart
         free(child);
         return cred_error;
     }
-    child->task.tid = tid;
+    kernel_task_set_tid(&child->task, tid);
     child->guest.task = &child->task;
     int error = worker.engine->clone(&parent_wt->guest, &child->guest, start->sp);
     if (error) {

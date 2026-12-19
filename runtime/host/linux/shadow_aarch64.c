@@ -255,6 +255,12 @@ static void on_fault(int signal, siginfo_t *info, void *context) {
     }
 
     // Unhandled host fault: restore default and re-raise.
+    if (debug_option("shadow-faults") && context) {
+        ucontext_t *uc = (ucontext_t *)context;
+        fprintf(stderr, "[host-fault] sig=%d code=%d si_addr=%p pc=0x%llx lr=0x%llx\n",
+                signal, info ? info->si_code : 0, info ? info->si_addr : NULL,
+                (unsigned long long)uc->uc_mcontext.pc, (unsigned long long)uc->uc_mcontext.regs[30]);
+    }
     struct sigaction def = {.sa_handler = SIG_DFL};
     sigemptyset(&def.sa_mask);
     sigaction(signal, &def, NULL);
