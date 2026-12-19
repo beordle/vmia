@@ -41,6 +41,10 @@ typedef struct NommuSpace {
     void *watch_context;
     GuestPagedBands bands; // above low_bytes (core/mm/guest_paged_bands.h)
     int full_64bit;
+    // Set while a fork copies this space into another and other threads of its process run on
+    // meanwhile, on other workers (vmia-mt.wasm), with translations of its pages: the fork then
+    // keeps the chunks this space writes as they are (guest_paged_fork's keep_written).
+    int fork_keeps_written;
     const NommuSpaceConfig *config;
 } NommuSpace;
 

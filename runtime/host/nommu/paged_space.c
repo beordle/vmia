@@ -197,7 +197,7 @@ static int paged_fork(NommuSpace *child, NommuSpace *parent, uint64_t start, uin
                 error = guest_paged_map(cband, page * NOMMU_PAGE, (run - page) * NOMMU_PAGE, 0);
             page = run > page ? run : page + 1;
         }
-        if (!error) error = guest_paged_fork(cband, pband, at - cb, piece);
+        if (!error) error = guest_paged_fork(cband, pband, at - cb, piece, parent->fork_keeps_written);
         if (error) {
             settle(child, band);
             return error;

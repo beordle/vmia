@@ -4093,8 +4093,16 @@ static int64_t fork_process(KernelTask *task, const uint64_t args[6]) {
     KernelCloneArgs request = {.flags = args[0] & ~(uint64_t)(KERNEL_CLONE_VM | KERNEL_CLONE_VFORK),
                                .stack = args[1], .parent_tid = args[2], .child_tid = args[3], .tls = args[4]};
     if (!task->regs) return -LINUX_ENOSYS;
-    if (!thread_of(task)->process->native_wasm) save_regs(thread_of(task)); // the parent's registers as the call left them
-    return kernel_inprocess_fork(&worker.inprocess, task, &request, (int32_t)args[5]);
+    WasmProcess *self = thread_of(task)->process;
+    if (!self->native_wasm) save_regs(thread_of(task)); // the parent's registers as the call left them
+#ifdef __wasm_atomics__
+    // The process's other threads run on, on other workers, with translations of its pages: the
+    // fork leaves the pages it writes as they are (host/nommu/paged_space.h).
+    self->space.fork_keeps_written = self->live_threads > 1;
+#endif
+    int64_t result = kernel_inprocess_fork(&worker.inprocess, task, &request, (int32_t)args[5]);
+    self->space.fork_keeps_written = 0;
+    return result;
 }
 
 // clone of a thread: a new scheduler entry with the caller's registers, clone returning 0 on its

@@ -889,7 +889,15 @@ static int64_t fork_process(KernelTask *task, const uint64_t args[6]) {
     };
     if (!task->regs) return -LINUX_ENOSYS;
     save_regs(thread_of(task));
-    return kernel_inprocess_fork(&worker.inprocess, task, &request, (int32_t)args[5]);
+    WasmA64Process *self = thread_of(task)->process;
+#ifdef __wasm_atomics__
+    // The process's other threads run on, on other workers, with translations of its pages: the
+    // fork leaves the pages it writes as they are (host/nommu/paged_space.h).
+    self->space.fork_keeps_written = self->live_threads > 1;
+#endif
+    int64_t result = kernel_inprocess_fork(&worker.inprocess, task, &request, (int32_t)args[5]);
+    self->space.fork_keeps_written = 0;
+    return result;
 }
 
 static int64_t clone_thread(KernelTask *task, const uint64_t args[6]) {

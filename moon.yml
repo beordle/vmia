@@ -1059,6 +1059,10 @@ tasks:
       OUT5="$(node runtime/embed/js/node.mjs --wasm "$WASM" --image "alpine=$PACK" run alpine /usr/bin/mm_churn 3 2)"
       echo "$OUT5"
       test "$OUT5" = 'MM_CHURN_OK 3'
+      # The same while the main thread forks: what the others write stays the parent's (section 4.0.1).
+      OUT6="$(node runtime/embed/js/node.mjs --wasm "$WASM" --image "alpine=$PACK" run alpine /usr/bin/mm_churn 3 3)"
+      echo "$OUT6"
+      test "$OUT6" = 'MM_CHURN_OK 3'
       export ZIG="${ZIG:-$(command -v zig 2>/dev/null || echo "$HOME/.local/bin/zig")}"
       node tests/wasm/native_wasm_mt.mjs "$WASM"
     deps: ['build-wasm-mt', 'pack-rootfs-x86_64']
@@ -1066,6 +1070,7 @@ tasks:
       - 'runtime/core/sched/**/*'
       - 'runtime/core/event/**/*'
       - 'runtime/core/task/**/*'
+      - 'runtime/core/mm/**/*'
       - 'runtime/host/wasm/**/*'
       - 'runtime/host/nommu/**/*'
       - 'runtime/worker/wasm_x86_64.c'
@@ -1105,6 +1110,8 @@ tasks:
       - 'runtime/worker/wasm_aarch64.c'
       - 'runtime/worker/wasm_aot_rt.*'
       - 'runtime/worker/wasm_fast_path.*'
+      - 'runtime/core/mm/**/*'
+      - 'runtime/host/nommu/**/*'
       - 'runtime/embed/js/vmia.mjs'
       - 'runtime/embed/js/mt_worker.mjs'
       - 'runtime/embed/js/node.mjs'

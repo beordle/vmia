@@ -11,7 +11,8 @@
 //     until the guest (or the kernel for it) first writes it: then the window gets a chunk of its
 //     own. Reading memory never written costs no memory.
 //   - A fork shares the parent's chunks with the child (guest_paged_fork); the first of the two to
-//     write a chunk gets a copy, and the last one to hold it has it as its own again.
+//     write a chunk gets a copy, and the last one to hold it has it as its own again. A parent whose
+//     other threads run on meanwhile keeps the chunks it writes, and the child has copies of them.
 //   - A file's bytes that stay where they are (an image's) are read in place until written: the
 //     window borrows them (guest_paged_borrow), a chunk at a time, as it holds the chunk of zeroes.
 //   - Shared memory (MAP_SHARED: GUEST_PAGED_SHARED) is chunks every window that holds it writes in
@@ -130,8 +131,14 @@ int guest_paged_zero(GuestPaged *window, uint64_t start, uint64_t size);
 uint64_t guest_paged_own(GuestPaged *window, uint64_t start, uint64_t size);
 // [start, start + size) of `child`, mapped there, holds what it holds in `parent` from now on, as a
 // copy: each chunk is shared until one of them writes it, where that does not change what the child
-// has mapped besides. 0, or -ENOMEM when a chunk could not be copied.
-int guest_paged_fork(GuestPaged *child, GuestPaged *parent, uint64_t start, uint64_t size);
+// has mapped besides. With `keep_written`, a chunk with a page the parent writes in place (writable,
+// not shared) is not shared: the child gets a copy of it now and the parent's tables stay as they
+// are. That is for a parent whose other threads run on while it forks and may hold translations of
+// such pages (arch/window.h: the interpreter's TLB, translated code's), which no one tells to let go
+// of them: a share would leave them writing the chunk the child holds too, and, once the parent
+// copies it, writes lost to the parent (vmia-mt.wasm, refactor/34-wasm.md section 4.0.1). 0, or
+// -ENOMEM when a chunk could not be copied.
+int guest_paged_fork(GuestPaged *child, GuestPaged *parent, uint64_t start, uint64_t size, int keep_written);
 // [start, start + size) of `child` is the shared memory [start, start + size) of `parent` from now on
 // (a fork's), allowing `access`: what either writes the other reads. 0, -EFAULT where `parent` has no
 // shared memory there, or -ENOMEM (no memory for pages apart).

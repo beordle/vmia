@@ -85,7 +85,8 @@ guest 地址空间 4 GiB（`WASM_SPACE_BYTES`），按 64 KiB 的块（一个 wa
   都先 `guest_paged_own`：块不是独有就复制一块（零块的"复制"是拿一块干净的），再填表。
 - fork 不复制内容（`MmHost.copy`，`guest_paged_fork`）：子进程的 `slot` 指父进程的块，块的引用计数加一，两边的
   `store` 都置 0；谁先写谁复制。剩下最后一个持有者时不再复制，下次写只是把 `store` 填回来。子进程在同一块里还有
-  别的映射（比如 `MADV_WIPEONFORK` 的页）时，那一块退回到复制那一段。
+  别的映射（比如 `MADV_WIPEONFORK` 的页）时，那一块退回到复制那一段。vmia-mt.wasm 里父进程还有别的线程在跑时，
+  父进程原地写的块不共用，子进程当场拷一份（`keep_written`，4.0.1 节）。
 - `MADV_DONTNEED` 盖住整块就换回零块、还掉原来的块；只盖一部分就清那几页。映射零页也一样。
 - 文件映射：镜像里的文件（`kernel_imagefs_contents`，字节在实例的整个生命期里不动也不变，`MmSource.lasting`）
   映射时，映射整块盖住、又整块在文件里的块直接**借**文件的字节（`guest_paged_borrow`：`slot` 就是文件字节的地址，
@@ -316,11 +317,32 @@ worker 自己也读这些：解释器和翻译出的代码走不了直接路径�
 `guest_paged_own` 对低窗口逐块的查和改，后来的线程看到块已经是自己的就不再拷。其余改表的地方都拿着写端。
 `guest_paged_destroy` 放掉它。
 
+第三处，`fork`。`guest_paged_fork` 让子进程与父进程共用块：父进程的块标上 COPY、`store` 项清零，谁先写谁拷一份
+（4.0 节）。父进程的别的线程这时在别的 worker 上照跑，它们手里的翻译（解释器每个线程 256 项的 TLB，
+`IrInterp.tlb`，只在进入链时看进程的代数、或在自己的慢路径上才换）还留着这块的写项，没有谁让它们丢掉：线程照旧
+往这块写，写进了子进程也拿着的块；等父进程拷出自己的一份装上（别的线程的 `mmap` 给新页清零，或慢路径第一次写），
+这个线程再写的还是旧块，父进程看不到了。复现（审查的那个，和下面的 `mm_churn 3 3`）：一个线程的栈顶与别的线程
+反复映射、取消映射的 64 KiB 在同一块里。fork 之后它 `call mprotect` 压的返回地址写进旧块，`ret` 却从新块读到
+`call mmap` 那次留下的返回地址，回到 `mmap` 之后，`rax` 是 `mprotect` 的 0：看上去就是"`mmap` 返回了 0"，
+`SIGSEGV` 在地址 0。插桩（记下每次拷块的线程、worker、`rip`，查完删了）看到：内核的 `mmap` 返回的不是 0，
+`ret` 之后寄存器也对；出错的线程在辅助 worker 的解释器上，拷它栈顶那块的是别的线程（有一次是它自己）在
+`mmap` 系统调用里。
+
+现在 vmia-mt.wasm 的 `fork_process`（`worker/wasm_x86_64.c`、`wasm_aarch64.c`）在进程还有别的活线程
+（`live_threads > 1`）时，fork 期间置 `NommuSpace.fork_keeps_written`，`guest_paged_fork` 的 `keep_written`：
+父进程原地写的块（有可写的页、没有 COPY 的）不共用，子进程现在就拷一份，父进程的表一项不改，别的线程手里的写项
+仍然指着父进程自己的块。没有写项的块（只读的、已经 COPY 的；写项只在 `store` 非零时填）照旧共用。不做"通知
+别的线程丢掉翻译再共用"（TLB shootdown），是因为那要 fork 拿着写端去等别的 worker 应答，与上面"等，不试"
+相反，等着读端的 worker 就成环了。代价：多线程进程的 fork 把写过的块当场全拷（单线程进程和 M:1 的 vmia.wasm
+不变）；时间和内存都没有量。
+
 **检查。** `tests/matrix/mm_churn.c`（`prepare_rootfs.sh` 编成 `/usr/bin/mm_churn`），在
 `moon run vmia:live-wasm-mt-node` 里与原生的输出逐字比较，三种：3 个线程各 2 万轮"映射 64 KiB、写首尾两个
 字节、把第一页设为只读、读回、取消映射"，旁边主线程算 1 亿次（`mm_churn 3 1`）；4 个线程不 `mprotect`
 （`4 0`）；3 个线程不停地读一页，主线程在 256 页里每隔一页只读的映射（几百个区域）里把另一页只读、可写
-来回 2 万次（`3 2`，原来已知缺陷的复现）。Node 22，x86-64 Linux 容器，vmia-mt.wasm，改前（79edde8f1）与
+来回 2 万次（`3 2`，原来已知缺陷的复现）；3 个线程不停地映射、写、只读、取消映射，主线程 fork 600 次、
+每个子进程写一块 `malloc` 来的内存就退出（`3 3`：每个线程先映射一次、等下一个线程的栈建在它下面再取消映射，
+于是每个栈顶上面空着 64 KiB，和栈顶同一块，别的线程正好映射在那里）。Node 22，x86-64 Linux 容器，vmia-mt.wasm，改前（79edde8f1）与
 改后交替：
 
 | | 改前 | 改后 |
@@ -333,7 +355,11 @@ worker 自己也读这些：解释器和翻译出的代码走不了直接路径�
 | `mm_churn 2 1` | — | 0，3 次 |
 | 只加读端、没有 `own_lock`，写首尾字节再读回 | — | 5（写的值丢了），2 个线程时每次都是 |
 
-只加读端那一行是加 `own_lock` 之前的中间版本。代价：`vmia.wasm`（M:1，读端从不争用）跑 busybox `sh` 10 万次
+只加读端那一行是加 `own_lock` 之前的中间版本。`3 3` 是后来加的，改前改后是 fork 那一处（`keep_written`）的：
+改前（dbd28985c）与改后交替，改前 40 次里 5 次以 8 结束（`mmap` "返回 0"，打出 `/proc/self/maps`），6 个线程
+10 次里 2 次，2 个线程 10 次里 0 次；改后 50 次都与原生相同。审查的复现（同样 3 个线程、fork 200 次，栈不特意
+摆）改前 30 次里 3 次以 42 结束，改后 20 次 0 次；改后 `3 1`、`4 0`、`3 2` 也照旧过。这个检查只是有时抓得到
+（改前一次大约一成），过了不说明没有这个错。AArch64 的 `run_aarch64.sh --mt` 也跑 `3 3`，改后过了；改前没有量。代价：`vmia.wasm`（M:1，读端从不争用）跑 busybox `sh` 10 万次
 循环加 `md5sum` 32 MiB，交替各 3 次：改前 5.73、6.00、6.72 秒，改后 5.77、6.07、6.82 秒；`--debug aot=off`
 改前 31.2、31.8、32.1 秒，改后 31.1、32.1、32.1 秒。vmia-mt.wasm 上 39-aot.md 10.14 的 `mmhot` 没有搬页线程时
 改前 0.38–0.48 秒，改后 0.38–0.60 秒（波动之内）。
@@ -342,7 +368,12 @@ AArch64 guest 的 `vmia-aarch64-mt.wasm` 同样加了读端（`worker/wasm_aarch
 （`live-wasm-aarch64-mt-node`）跑同一个 `mm_churn` 的 `3 1`、`4 0`、`3 2`：改前 `3 1`、`4 0` 都是 139（`3 2` 过了），
 改后三种都与原生相同（各 2 到 3 次）。
 
-**没有验证的。** 浏览器里（检查 H 只跑 vmia.wasm 的页面）没有跑 vmia-mt.wasm。本身是 wasm 的 guest 程序那条路（`vmia_native_wasm_chunk`、`native_wasm_ensure_mapped`，
+**没有验证的。** 浏览器里（检查 H 只跑 vmia.wasm 的页面）没有跑 vmia-mt.wasm。别的线程手里的翻译仍然
+没有人让它们丢掉：`munmap`、`mprotect` 收走的写权限、`madvise(MADV_DONTNEED)` 换掉的块，别的线程在下次进链或
+自己的慢路径之前还用着（4.0 节的那个窗口）；fork 共用的只读块，父进程把它改成可写再写时拷了一份，别的线程手里
+的读项还读旧块。这些没有复现过，也没有检查。审查时 `--debug aot=off` 18 次没有出过 fork 这一处的错，为什么只在
+开着 JIT/AOT 时出现没有查清（出错的线程都在辅助 worker 的解释器上）；审查在 `--trace=mem,proc` 下见过一次
+worker 自己越界（`memory access out of bounds`，125），没有再出现过，没有查是不是同一个原因。本身是 wasm 的 guest 程序那条路（`vmia_native_wasm_chunk`、`native_wasm_ensure_mapped`，
 由 JavaScript 嵌入层调用）没有拿读端，没有查过它在多 worker 时会不会与映射的改变赛跑。
 
 ### 4.1 每个进程一块 wasm 内存，默认恒等映射（设计，第 4.0 节是做成的样子）

@@ -197,6 +197,10 @@ The first public development line. Everything below is new to users of this repo
   longer makes the process's other threads die of a false SIGSEGV or SIGBUS, two threads' first
   writes to fresh memory no longer lose one of them, and such a thread no longer leaves the other
   threads' hot code interpreted (10 to 80 times slower) for the rest of the run.
+- In `vmia-mt.wasm` and `vmia-aarch64-mt.wasm`, a thread of a process whose other thread forks
+  no longer loses what it writes to memory the fork shared with the child (seen as a call
+  returning to an earlier return address, `mmap` "returning" 0): a process with more than one
+  thread gives the child a copy of the memory it writes at the fork.
 - In the browser page, Node and `--debug interp`, `int n` for a vector a 64-bit process may not
   use reports the kernel's error code (`n << 3 | 2`), `int 4` is SIGSEGV after the instruction and
   `icebp` is SIGTRAP, as on Linux. Wine reads that error code (`dlls/ntdll/unix/signal_x86_64.c`,

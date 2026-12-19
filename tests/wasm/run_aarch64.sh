@@ -3,8 +3,8 @@
 #   1. Dynamic Wasm AOT & interpreter (--debug aot=off): NEON, fork+COW, pipe, pthread+futex, fast syscall
 #   2. Live snapshot (--snapshot-out / --snapshot-on-output) and restore (exact state continuation)
 #   3. With --mt: 4-thread parallel M:N execution on vmia-aarch64-mt.wasm (nproc > 1), and threads
-#      that map, protect and unmap memory beside others (tests/matrix/mm_churn.c; refactor/34-wasm.md
-#      section 4.0.1)
+#      that map, protect and unmap memory beside others, and beside forks (tests/matrix/mm_churn.c;
+#      refactor/34-wasm.md section 4.0.1)
 #
 # Usage:
 #   sh tests/wasm/run_aarch64.sh [WASM_FILE] [--mt]
@@ -188,7 +188,7 @@ if [ "$mt" -eq 1 ]; then
     printf '%s\n' "$out_mt" | grep -q '^AARCH64_WASM_MT_OK ncpu=[2-9].* sum=400000 threads=4$'
 
     echo "=== [3/3] AArch64-on-Wasm-MT: threads that map, protect and unmap memory ==="
-    for args in "3 1" "4 0" "3 2"; do
+    for args in "3 1" "4 0" "3 2" "3 3"; do
         set -- $args
         out_churn=$(node "$repo/runtime/embed/js/node.mjs" --wasm "$wasm" --image test="$tmp/test.pack" run --root test /bin/mm_churn "$1" "$2")
         echo "$out_churn"
