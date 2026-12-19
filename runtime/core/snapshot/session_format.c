@@ -2,6 +2,7 @@
 #include "core/snapshot/lazy.h"
 #include "core/linux_errno.h"
 
+#include <assert.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -151,6 +152,8 @@ int snapshot_session_write(SnapshotWriter *writer, const SnapshotMember *members
                     unsigned fd = snapshot_get_u32(&record);
                     snapshot_begin(&member, SNAPSHOT_FILE_REFERENCE, SNAPSHOT_REQUIRED);
                     snapshot_put_u32(&member, fd);
+                    // The image is the one the first pass read: a reference for each of its files.
+                    assert(reference < references[i].count);
                     snapshot_put_u32(&member, references[i].object[reference++]);
                     snapshot_end(&member);
                 } else if (type == SNAPSHOT_TMPFS) {

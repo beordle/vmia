@@ -1674,9 +1674,9 @@ static int descriptor_entries(const KernelProcFs *fs, const Target *target, Proc
             }
             int first = n ? fds[n - 1] + 1 : 0;
             int64_t got = kernel_remote_fd_list(kernel_current, target->view.process.id, first, fds + n, REMOTE_BATCH);
-            if (got < 0) {
+            if (got < 0 || got > REMOTE_BATCH) { // more than asked for is a broken answer
                 free(fds);
-                return (int)got;
+                return got < 0 ? (int)got : -LINUX_EIO;
             }
             n += (size_t)got;
             if ((size_t)got < REMOTE_BATCH || n >= GUEST_FD_LIMIT) break;

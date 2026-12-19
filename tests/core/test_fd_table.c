@@ -202,7 +202,7 @@ int main(void) {
     assert(guest_fd_table_end(&files) == 4 * GUEST_FD_CHUNK);
     assert(guest_fd_add(&files, resource(RAISED, NULL), 0) == -24);
     int seen = 0;
-    for (int fd = guest_fd_next(&files, 0); fd >= 0; fd = guest_fd_next(&files, fd + 1)) assert(fd == seen++);
+    for (int fd = guest_fd_next(&files, 0); fd >= 0; fd = guest_fd_next(&files, fd + 1), ++seen) assert(fd == seen);
     assert(seen == RAISED);
     // A fork's copy holds every chunk that has a descriptor.
     GuestFdTable *copy = calloc(1, sizeof(*copy));

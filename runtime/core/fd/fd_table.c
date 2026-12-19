@@ -7,6 +7,7 @@
 #include "core/instance/object.h"
 #include "core/task/task.h"
 
+#include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -36,6 +37,7 @@ static inline int in_range(int fd) {
 
 // Chunk `c` of the table, NULL while none of its descriptors was used (fd_table.h, "Locking").
 static inline GuestFdChunk *chunk_at(const GuestFdTable *table, unsigned c) {
+    assert(table); // chunk 0 is the table's own: never NULL
     return c ? __atomic_load_n(&table->more[c], __ATOMIC_ACQUIRE) : (GuestFdChunk *)&table->first;
 }
 
