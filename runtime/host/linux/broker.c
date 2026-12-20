@@ -994,11 +994,18 @@ ssize_t linux_broker_xattr(int dir, const char *name, int nofollow, KernelXattrO
 
 // A member is a descendant: the broker is every member's nearest subreaper, so a member's parent
 // only ever moves closer to it, and nothing outside its tree enters it.
-static int member(void *context, int64_t process) {
-    (void)context;
+enum { MEMBER_CACHE_SIZE = 128 };
+static struct {
+    pid_t pid;
+    int pidfd;
+} member_cache[MEMBER_CACHE_SIZE];
+static unsigned member_cache_next;
+
+static int alive(int pidfd) { return !syscall(SYS_pidfd_send_signal, pidfd, 0, NULL, 0); }
+
+static int member_walk(pid_t pid) {
     pid_t self = getpid();
-    pid_t pid = (pid_t)process;
-    if (process <= 0 || process != pid || pid == self) return -LINUX_ESRCH;
+    if (pid <= 0 || pid == self) return -LINUX_ESRCH;
     for (unsigned depth = 0; depth < ANCESTRY_LIMIT; ++depth) {
         pid = linux_host_parent(pid);
         if (pid == self) return 0;
@@ -1007,7 +1014,35 @@ static int member(void *context, int64_t process) {
     return -LINUX_ESRCH;
 }
 
-static int alive(int pidfd) { return !syscall(SYS_pidfd_send_signal, pidfd, 0, NULL, 0); }
+static int member(void *context, int64_t process) {
+    (void)context;
+    pid_t pid = (pid_t)process;
+    if (process <= 0 || process != pid) return -LINUX_ESRCH;
+    for (unsigned i = 0; i < MEMBER_CACHE_SIZE; ++i) {
+        if (member_cache[i].pid == pid && member_cache[i].pidfd > 0) {
+            if (alive(member_cache[i].pidfd)) return 0;
+            close(member_cache[i].pidfd);
+            member_cache[i].pid = 0;
+            member_cache[i].pidfd = 0;
+            break;
+        }
+    }
+    if (member_walk(pid)) return -LINUX_ESRCH;
+    int pidfd = (int)syscall(SYS_pidfd_open, pid, 0);
+    if (pidfd >= 0) {
+        // Re-verify ancestry after pidfd_open to close any PID-reuse TOCTOU window.
+        if (!member_walk(pid)) {
+            unsigned slot = member_cache_next++ & (MEMBER_CACHE_SIZE - 1);
+            if (member_cache[slot].pidfd > 0) close(member_cache[slot].pidfd);
+            member_cache[slot].pid = pid;
+            member_cache[slot].pidfd = pidfd;
+        } else {
+            close(pidfd);
+            return -LINUX_ESRCH;
+        }
+    }
+    return 0;
+}
 
 // The descriptor opened anew through /proc, where pidfd_getfd is refused (Yama's scope 2 or 3, or
 // a kernel without it): following /proc/PID/fd/N needs only read access to the process.
@@ -1140,7 +1175,7 @@ static void install_fifo_open_cancel(void) {
 // O_NONBLOCK, which never wait. A guest that swaps a FIFO in after this look only holds up its own
 // instance's broker.
 static int open_may_wait(int dir, const char *name, int flags) {
-    if ((flags & O_NONBLOCK) || (flags & O_PATH) || (flags & O_ACCMODE) == O_RDWR) return 0;
+    if ((flags & (O_NONBLOCK | O_PATH | O_DIRECTORY)) || (flags & O_ACCMODE) == O_RDWR) return 0;
     struct stat status;
     return !fstatat(dir, name, &status, AT_SYMLINK_NOFOLLOW) && S_ISFIFO(status.st_mode);
 }
@@ -1553,10 +1588,10 @@ static int serve_xattr(const BrokerIoRequest *req, const char *name, const unsig
 
 static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t size, const int *fds, size_t count) {
     BrokerIoReply rep;
-    memset(&rep, 0, sizeof(rep));
     int out_fd = -1;
     size_t rep_size = offsetof(BrokerIoReply, data);
     if (member(NULL, sender) || size < sizeof(BrokerIoRequest)) {
+        memset(&rep, 0, rep_size);
         rep.base.error = -LINUX_EPERM;
         goto send;
     }
@@ -1566,6 +1601,7 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
     else if (req.subop == BIO_READLINKAT || req.subop == BIO_FDPATH || req.subop == BIO_OWNER ||
              req.subop == BIO_FDLOCKS || req.subop == BIO_PAGEMAP || req.subop == BIO_HELD || req.subop == BIO_XATTR)
         rep_size = sizeof(rep);
+    memset(&rep, 0, rep_size);
     if (sizeof(req) + req.len1 + req.len2 != size) {
         rep.base.error = -LINUX_EINVAL;
         goto send;

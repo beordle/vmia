@@ -2806,23 +2806,21 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
         return -1;
     }
 
-    *out = (X86TranslateResult){
-        .code = buf,
-        .code_bytes = e.len,
-        .guest_bytes = pos,
-        .exit_count = exit_count,
-        .return_rip = return_rip,
-        .cell_count = e.cell_count,
-        .boundary_count = boundary_count,
-        .fixup_count = e.fixup_count,
-        .lookup_offset = e.lookup_offset,
-        .stub_offset = stub_offset,
-        .inline_learn_offset = e.has_inline_site ? e.inline_site.learn_jump : 0,
-        .inline_link_offset = e.has_inline_site ? e.inline_site.link_jump : 0,
-        .inline_hit_stub_offset = e.has_inline_site && hit_stub ? e.inline_site.hit_stub : 0,
-        .check_offset = check_offset,
-        .check_end = check_end,
-    };
+    out->code = buf;
+    out->code_bytes = e.len;
+    out->guest_bytes = pos;
+    out->exit_count = exit_count;
+    out->return_rip = return_rip;
+    out->cell_count = e.cell_count;
+    out->boundary_count = boundary_count;
+    out->fixup_count = e.fixup_count;
+    out->lookup_offset = e.lookup_offset;
+    out->stub_offset = stub_offset;
+    out->inline_learn_offset = e.has_inline_site ? e.inline_site.learn_jump : 0;
+    out->inline_link_offset = e.has_inline_site ? e.inline_site.link_jump : 0;
+    out->inline_hit_stub_offset = e.has_inline_site && hit_stub ? e.inline_site.hit_stub : 0;
+    out->check_offset = check_offset;
+    out->check_end = check_end;
     for (size_t i = 0; i < exit_count; ++i)
         out->exits[i] = (X86BlockExit){.target_rip = exits[i].target_rip,
                                        .patch_offset = exits[i].rel_pos - X86_BLOCK_HEADER_BYTES,

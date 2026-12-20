@@ -1843,7 +1843,7 @@ static X86Block *translate_locked(X86ShadowSpace *engine, X86ThreadState *state,
     ShadowTranslation self;
     shadow_translation_begin(&engine->translations, &self, guest_rip, start, start + (across_bytes ? across_bytes : avail));
     kernel_mutex_unlock(&engine->lock);
-    X86TranslateResult res = {0};
+    X86TranslateResult res;
     int64_t began = engine->host.monotonic_ns();
     int bad = x86_64_translate_block(&req, &res);
     int64_t took = engine->host.monotonic_ns() - began;
