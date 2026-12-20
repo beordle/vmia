@@ -177,12 +177,20 @@ static void reap_descriptions(KernelTmpFs *fs);
 static void reap_mapped_nodes(KernelTmpFs *fs);
 static int node_mapped(const KernelTmpFs *fs, const Node *node);
 
-static void lock(KernelTmpFs *fs) {
-    if (fs->table) kernel_ptable_lock_word(fs->table, &fs->store->lock);
-    else kernel_mutex_lock(&fs->lock);
+static void drain_deferred(KernelTmpFs *fs);
+
+// What whoever takes the lock does first: what other processes left for it.
+static void locked(KernelTmpFs *fs) {
     sweep(fs);
     reap_descriptions(fs);
     reap_mapped_nodes(fs);
+    drain_deferred(fs);
+}
+
+static void lock(KernelTmpFs *fs) {
+    if (fs->table) kernel_ptable_lock_word(fs->table, &fs->store->lock);
+    else kernel_mutex_lock(&fs->lock);
+    locked(fs);
 }
 
 static void unlock(KernelTmpFs *fs) {
@@ -3139,9 +3147,53 @@ int kernel_tmpfs_attach_bind(Instance *instance, uint32_t slot, uint64_t handle,
     return inode ? 0 : -LINUX_ESTALE;
 }
 
+// The releases kernel_tmpfs_bind_reference left in the store for the lock's next holder. Under the lock.
+static void drain_deferred(KernelTmpFs *fs) {
+    if (!atomic_exchange_explicit(&fs->store->deferred_pending, 0, memory_order_acquire)) return;
+    int any = 0;
+    for (uint32_t i = 0; i < KERNEL_TMPFS_DEFERRED; ++i) {
+        uint32_t node = atomic_exchange_explicit(&fs->store->deferred[i], 0, memory_order_acquire);
+        if (!node) continue;
+        node_unref(fs, node);
+        any = 1;
+    }
+    if (any) reap_mounts(fs);
+}
+
+// Leaves the release of `node`'s hold to the lock's next holder: 1, or 0 when every slot is taken.
+// The hold keeps the node what it is until then.
+static int defer_unref(KernelTmpStore *store, uint32_t node) {
+    for (uint32_t i = 0; i < KERNEL_TMPFS_DEFERRED; ++i) {
+        uint32_t empty = 0;
+        if (atomic_compare_exchange_strong_explicit(&store->deferred[i], &empty, node, memory_order_release,
+                                                    memory_order_relaxed)) {
+            atomic_store_explicit(&store->deferred_pending, 1, memory_order_release);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// A bind mount's hold on its root directory: taken as a process's mount namespace takes the mount,
+// let go of as the last one that has it goes. The broker lets go as a process's namespace goes with
+// it (core/fs/mount_space.c), while it serves the instance's processes, which may be calling it with
+// this store's lock held (an object's hold, fetch or release): it must not wait for that lock, or
+// neither goes on. A release that finds the lock taken is left in the store for whoever takes it
+// next (drain_deferred); it waits for the lock only when every slot there is taken.
 void kernel_tmpfs_bind_reference(void *object, KernelFsNode root, int retain) {
     KernelTmpFs *fs = object;
-    lock(fs);
+    if (!retain && fs->table) {
+        if (kernel_ptable_try_lock_word(fs->table, &fs->store->lock)) {
+            locked(fs);
+        } else {
+            uint32_t node = (uint32_t)root.handle;
+            // The hold being let go of keeps the node, and its generation, until it is drained.
+            if (node && node <= KERNEL_TMPFS_NODES && defer_unref(fs->store, node)) return;
+            lock(fs);
+        }
+    } else {
+        lock(fs);
+    }
     uint32_t node = directory(fs, root);
     if (node) {
         if (retain) ++node_at(fs, node)->refcount;

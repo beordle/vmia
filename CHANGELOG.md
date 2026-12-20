@@ -247,6 +247,9 @@ The first public development line. Everything below is new to users of this repo
 
 ### Fixed
 
+- An instance no longer hangs when a process with a mount namespace ends while another process is in
+  a tmpfs operation that calls the broker: the broker leaves the release of the namespace's tmpfs
+  binds to the next process that takes the store's lock instead of waiting for it.
 - A forked process that made a mount namespace of its own and forked again no longer frees a
   directory bound in its parent's namespace: the child gave back holds its parent had taken, and the
   directory's name came to stand for the next file made (Android's zygote then failed with

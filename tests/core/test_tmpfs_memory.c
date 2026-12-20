@@ -391,6 +391,49 @@ static void test_description_handoff(void) {
     test_instance_unmap(shared);
 }
 
+// A bind mount's hold on its root is let go of by the broker as a process's mount namespace goes,
+// while processes that hold the store's lock may be calling the broker: the release does not wait
+// for the lock but is left in the store, and the lock's next holder does it (kernel_tmpfs_bind_reference).
+static void test_bind_release_while_locked(void) {
+    KernelInstanceShared *shared = test_instance_map();
+    if (!shared) return;
+    static KernelLocalInstance local;
+    static KernelTmpFs view;
+    CHECK_EQ(kernel_local_instance_init(&local, shared, 1, NULL, NULL, NULL), 0);
+    local.processes.self = 1;
+    local.instance.hold_handle = hold_memory;
+    local.instance.fetch_handle = fetch_memory;
+    local.instance.release_handle = release_memory;
+    CHECK_EQ(kernel_tmpfs_attach(&view, &local.instance, "/binds"), 0);
+    CHECK_EQ(kernel_tmpfs_ops.mkdir(&view, (KernelFsNode){0}, "held", 0755, NULL), 0);
+    uint32_t slot = 0;
+    uint64_t handle = 0;
+    CHECK_EQ(kernel_tmpfs_bind(&view, (KernelFsNode){0}, "held", &slot, &handle), 0);
+    CHECK_EQ(kernel_tmpfs_ops.unlink(&view, (KernelFsNode){0}, "held", 1), 0);
+    KernelTmpStore *store = view.store;
+    // Another holder has the lock: the release returns at once, and waits in the store.
+    kernel_ptable_lock_word(&local.processes, &store->lock);
+    kernel_tmpfs_release_bind(&local.instance, slot, handle);
+    CHECK_EQ(atomic_load(&store->deferred_pending), 1);
+    kernel_ptable_unlock_word(&store->lock);
+    // The next to take the lock lets go of it.
+    KernelStat root;
+    CHECK_EQ(kernel_tmpfs_ops.stat(&view, (KernelFsNode){0}, "", 0, &root), 0);
+    CHECK_EQ(atomic_load(&store->deferred_pending), 0);
+    int left = 0;
+    for (unsigned i = 0; i < KERNEL_TMPFS_DEFERRED; ++i) left += atomic_load(&store->deferred[i]) != 0;
+    CHECK_EQ(left, 0);
+    // With the lock free, the release is done there and then.
+    CHECK_EQ(kernel_tmpfs_ops.mkdir(&view, (KernelFsNode){0}, "free", 0755, NULL), 0);
+    CHECK_EQ(kernel_tmpfs_bind(&view, (KernelFsNode){0}, "free", &slot, &handle), 0);
+    kernel_tmpfs_release_bind(&local.instance, slot, handle);
+    CHECK_EQ(atomic_load(&store->deferred_pending), 0);
+    CHECK_EQ(kernel_tmpfs_ops.unlink(&view, (KernelFsNode){0}, "free", 1), 0);
+    CHECK_EQ(kernel_tmpfs_destroy(&view), 0);
+    kernel_local_instance_destroy(&local);
+    test_instance_unmap(shared);
+}
+
 int main(void) {
     static KernelTmpFs fs, restored;
     CHECK_EQ(kernel_tmpfs_attach(&fs, NULL, "/dev/shm"), 0);
@@ -403,5 +446,6 @@ int main(void) {
     test_sparse(&sparse, &sparse_restored);
     test_description_handoff();
     test_memfd_snapshot();
+    test_bind_release_while_locked();
     return check_result();
 }
