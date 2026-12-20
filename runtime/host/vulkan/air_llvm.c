@@ -139,6 +139,12 @@ typedef struct {
     LLVMTypeRef (*elem_type)(LLVMTypeRef);
     unsigned (*ptr_addrspace)(LLVMTypeRef);
     const char *(*struct_name)(LLVMTypeRef);
+    LLVMTypeRef (*gep_src_elem_ty)(LLVMValueRef);
+    unsigned (*count_struct_elems)(LLVMTypeRef);
+    LLVMTypeRef (*struct_elem_at)(LLVMTypeRef, unsigned);
+    int (*is_packed_struct)(LLVMTypeRef);
+    unsigned (*array_len)(LLVMTypeRef);
+    LLVMValueRef (*is_const_int)(LLVMValueRef);
 
     int (*is_const)(LLVMValueRef);
     int (*is_null)(LLVMValueRef);
@@ -240,6 +246,12 @@ static int air_llvm_load(void) {
     LOAD_SYM(elem_type, "LLVMGetElementType");
     LOAD_SYM(ptr_addrspace, "LLVMGetPointerAddressSpace");
     LOAD_SYM(struct_name, "LLVMGetStructName");
+    LOAD_SYM(gep_src_elem_ty, "LLVMGetGEPSourceElementType");
+    LOAD_SYM(count_struct_elems, "LLVMCountStructElementTypes");
+    LOAD_SYM(struct_elem_at, "LLVMStructGetTypeAtIndex");
+    LOAD_SYM(is_packed_struct, "LLVMIsPackedStruct");
+    LOAD_SYM(array_len, "LLVMGetArrayLength");
+    LOAD_SYM(is_const_int, "LLVMIsAConstantInt");
     LOAD_SYM(is_const, "LLVMIsConstant");
     LOAD_SYM(is_null, "LLVMIsNull");
     LOAD_SYM(is_undef, "LLVMIsUndef");
@@ -550,6 +562,122 @@ static AirInst *lower_add_inst(LlvmLowerCtx *lc, AirOpcode op, uint32_t subop, u
     return ins;
 }
 
+static uint32_t align_up_u32(uint32_t v, uint32_t a) {
+    if (a <= 1u) return v;
+    return (v + a - 1u) & ~(a - 1u);
+}
+
+static void llvm_type_size_align(LLVMTypeRef ty, uint32_t *out_sz, uint32_t *out_align, int depth) {
+    if (!ty || depth > 16) { *out_sz = 4u; *out_align = 4u; return; }
+    unsigned tk = g_llvm.type_kind(ty);
+    switch (tk) {
+    case LLVM_TK_HALF: case LLVM_TK_BFLOAT:
+        *out_sz = 2u; *out_align = 2u; return;
+    case LLVM_TK_FLOAT:
+        *out_sz = 4u; *out_align = 4u; return;
+    case LLVM_TK_DOUBLE:
+        *out_sz = 8u; *out_align = 8u; return;
+    case LLVM_TK_INT: {
+        unsigned w = g_llvm.int_width(ty);
+        uint32_t b = (w <= 8u) ? 1u : (w <= 16u) ? 2u : (w <= 32u) ? 4u : 8u;
+        *out_sz = b; *out_align = b; return;
+    }
+    case LLVM_TK_PTR:
+        *out_sz = 8u; *out_align = 8u; return;
+    case LLVM_TK_VEC: {
+        uint32_t esz = 4u, eal = 4u;
+        llvm_type_size_align(g_llvm.elem_type(ty), &esz, &eal, depth + 1);
+        unsigned n = g_llvm.vec_size(ty);
+        if (n == 3u) { *out_sz = esz * 4u; *out_align = esz * 4u; }
+        else { uint32_t s = esz * (n ? n : 1u); *out_sz = s; *out_align = s; }
+        return;
+    }
+    case LLVM_TK_ARRAY: {
+        uint32_t esz = 4u, eal = 4u;
+        llvm_type_size_align(g_llvm.elem_type(ty), &esz, &eal, depth + 1);
+        uint32_t stride = align_up_u32(esz, eal);
+        unsigned n = g_llvm.array_len(ty);
+        *out_sz = stride * n; *out_align = eal; return;
+    }
+    case LLVM_TK_STRUCT: {
+        unsigned nf = g_llvm.count_struct_elems(ty);
+        int packed = g_llvm.is_packed_struct(ty);
+        uint32_t off = 0u, max_al = 1u;
+        for (unsigned i = 0; i < nf && i < 256u; ++i) {
+            uint32_t fsz = 4u, fal = 4u;
+            llvm_type_size_align(g_llvm.struct_elem_at(ty, i), &fsz, &fal, depth + 1);
+            if (!packed) {
+                off = align_up_u32(off, fal);
+                if (fal > max_al) max_al = fal;
+            }
+            off += fsz;
+        }
+        if (!packed) off = align_up_u32(off, max_al);
+        *out_sz = off; *out_align = packed ? 1u : max_al; return;
+    }
+    default:
+        *out_sz = 4u; *out_align = 4u; return;
+    }
+}
+
+static uint32_t llvm_struct_field_offset(LLVMTypeRef st, unsigned field_idx) {
+    unsigned nf = g_llvm.count_struct_elems(st);
+    int packed = g_llvm.is_packed_struct(st);
+    uint32_t off = 0u;
+    for (unsigned i = 0; i < field_idx && i < nf && i < 256u; ++i) {
+        uint32_t fsz = 4u, fal = 4u;
+        llvm_type_size_align(g_llvm.struct_elem_at(st, i), &fsz, &fal, 0);
+        if (!packed) off = align_up_u32(off, fal);
+        off += fsz;
+    }
+    if (!packed && field_idx < nf) {
+        uint32_t fsz = 4u, fal = 4u;
+        llvm_type_size_align(g_llvm.struct_elem_at(st, field_idx), &fsz, &fal, 0);
+        off = align_up_u32(off, fal);
+    }
+    return off;
+}
+
+static void lower_compute_gep_layout(AirInst *ai, LLVMValueRef ins) {
+    LLVMTypeRef cur_ty = g_llvm.gep_src_elem_ty(ins);
+    if (!cur_ty) return;
+    int nop = g_llvm.num_operands(ins);
+    uint32_t const_bytes = 0u;
+    for (int k = 1; k < nop && k < 8; ++k) {
+        LLVMValueRef idxv = g_llvm.get_operand(ins, (unsigned)k);
+        int is_c = (g_llvm.is_const_int(idxv) != NULL);
+        uint32_t cval = is_c ? (uint32_t)g_llvm.const_int_zext(idxv) : 0u;
+        if (k == 1) {
+            uint32_t sz = 4u, al = 4u;
+            llvm_type_size_align(cur_ty, &sz, &al, 0);
+            uint32_t stride = align_up_u32(sz, al);
+            if (is_c) { const_bytes += cval * stride; ai->gep_strides[0] = 0u; }
+            else { ai->gep_strides[0] = stride; }
+        } else {
+            unsigned tk = g_llvm.type_kind(cur_ty);
+            if (tk == LLVM_TK_STRUCT) {
+                unsigned nf = g_llvm.count_struct_elems(cur_ty);
+                if (cval < nf) {
+                    const_bytes += llvm_struct_field_offset(cur_ty, cval);
+                    cur_ty = g_llvm.struct_elem_at(cur_ty, cval);
+                }
+                ai->gep_strides[k - 1] = 0u;
+            } else if (tk == LLVM_TK_ARRAY || tk == LLVM_TK_VEC) {
+                cur_ty = g_llvm.elem_type(cur_ty);
+                uint32_t esz = 4u, eal = 4u;
+                llvm_type_size_align(cur_ty, &esz, &eal, 0);
+                uint32_t stride = (tk == LLVM_TK_VEC) ? esz : align_up_u32(esz, eal);
+                if (is_c) { const_bytes += cval * stride; ai->gep_strides[k - 1] = 0u; }
+                else { ai->gep_strides[k - 1] = stride; }
+            } else {
+                break;
+            }
+        }
+    }
+    ai->gep_const_bytes = const_bytes;
+    ai->subop = 1u;
+}
+
 int air_llvm_bc_parse(AirBcModule *out, const void *bc_data, size_t bc_size, const char *preferred_entry) {
     if (!out || !bc_data || bc_size < 16) return -1;
     if (!air_llvm_load()) return -2;
@@ -752,7 +880,9 @@ int air_llvm_bc_parse(AirBcModule *out, const void *bc_data, size_t bc_size, con
                     }
                     break;
                 case LLVM_OP_GEP:
-                    ai = lower_add_inst(&lc, AIR_OP_GEP, 0, bi); break;
+                    ai = lower_add_inst(&lc, AIR_OP_GEP, 0, bi);
+                    if (ai) lower_compute_gep_layout(ai, ins);
+                    break;
                 case LLVM_OP_ALLOCA:
                     ai = lower_add_inst(&lc, AIR_OP_ALLOCA, 0, bi); break;
                 case LLVM_OP_EXTRACTELT:
