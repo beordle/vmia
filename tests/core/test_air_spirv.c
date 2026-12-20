@@ -224,6 +224,10 @@ int main(void) {
         "/System/Library/Frameworks/QuartzCore.framework/Versions/A/Resources/default.metallib",
         100);
     test_system_metallib(
+        "RenderBox (SwiftUI)",
+        "/System/Library/PrivateFrameworks/RenderBox.framework/Versions/A/Resources/default.metallib",
+        50);
+    test_system_metallib(
         "SceneKit (Chess)",
         "/System/Library/Frameworks/SceneKit.framework/Versions/A/Resources/default.metallib",
         200);

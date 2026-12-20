@@ -101,6 +101,7 @@ typedef struct {
     uint32_t subop;
     uint32_t type_idx;
     uint32_t bb_idx;
+    uint32_t ssa_id;          // exact LLVM SSA value ID (UINT32_MAX for void instructions)
     uint32_t callee_func_idx; // for AIR_OP_CALL (index into mod->funcs, UINT32_MAX if indirect)
     uint32_t ops[8];
     uint32_t op_count;
@@ -131,6 +132,9 @@ typedef enum {
     AIR_BIND_POSITION_OUT = 7,
     AIR_BIND_COLOR_OUT = 8,
     AIR_BIND_STORAGE_IMAGE_2D = 9,
+    AIR_BIND_VERTEX_ID = 10,
+    AIR_BIND_INSTANCE_ID = 11,
+    AIR_BIND_GLOBAL_INVOCATION_ID = 12,
 } AirBindingKind;
 
 typedef struct {
@@ -155,6 +159,8 @@ typedef struct {
     uint32_t binding_count;
     uint32_t global_val_base; // number of global values (globals + funcs) before module constants
     uint32_t func_arg_count;  // parameter count of entry function
+    uint32_t param_types[32]; // AirType indices for entry function parameters
+    uint32_t ret_type_idx;    // AirType index for entry function return type
     uint32_t num_bbs;
     uint32_t entry_func_idx; // index into funcs[] of the defined entry function (UINT32_MAX if none)
     uint32_t air_intrinsic_count;
