@@ -8747,6 +8747,221 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
             fix_row_major_stores_block(&mut ep.function.body, &mut ep.function.expressions, &ep.function.local_variables, &ep.function.arguments, &module.types, &module.global_variables, &module.constants);
         }
     }
+    // #240: Ensure PredeclaredType::ModfResult / FrexpResult are registered in module.special_types
+    // whenever any function uses MathFunction::Modf or MathFunction::Frexp (prevents Naga MissingSpecialType).
+    {
+        let mut need_modf = false;
+        let mut need_frexp = false;
+        for (_, f) in module.functions.iter() {
+            for (_, e) in f.expressions.iter() {
+                if let naga::Expression::Math { fun, .. } = *e {
+                    if fun == naga::MathFunction::Modf { need_modf = true; }
+                    if fun == naga::MathFunction::Frexp { need_frexp = true; }
+                }
+            }
+        }
+        for ep in &module.entry_points {
+            for (_, e) in ep.function.expressions.iter() {
+                if let naga::Expression::Math { fun, .. } = *e {
+                    if fun == naga::MathFunction::Modf { need_modf = true; }
+                    if fun == naga::MathFunction::Frexp { need_frexp = true; }
+                }
+            }
+        }
+        if need_modf || need_frexp {
+            for sz in [None, Some(naga::VectorSize::Bi), Some(naga::VectorSize::Tri), Some(naga::VectorSize::Quad)] {
+                if need_modf {
+                    module.generate_predeclared_type(naga::PredeclaredType::ModfResult { size: sz, scalar: naga::Scalar::F32 });
+                }
+                if need_frexp {
+                    module.generate_predeclared_type(naga::PredeclaredType::FrexpResult { size: sz, scalar: naga::Scalar::F32 });
+                }
+            }
+        }
+    }
+    // #241: Lower scalar f32 Reflect / Refract / FaceForward to vec2<f32>(..., 0.0) + .x
+    // because GLSL/SPIR-V allows scalar float operands while WGSL/Naga requires vectors.
+    {
+        fn lower_scalar_geom_fn(
+            func: &mut naga::Function,
+            vec2_f32_ty: Handle<naga::Type>,
+            scalar_geom_handles: &[Handle<naga::Expression>],
+        ) {
+            fn rh(map: &[Handle<naga::Expression>], h: Handle<naga::Expression>) -> Handle<naga::Expression> { map[h.index()] }
+            fn ro(map: &[Handle<naga::Expression>], o: Option<Handle<naga::Expression>>) -> Option<Handle<naga::Expression>> { o.map(|h| map[h.index()]) }
+            fn rb(first_map: &[Handle<naga::Expression>], val_map: &[Handle<naga::Expression>], block: &mut naga::Block) {
+                for stmt in block.iter_mut() {
+                    match stmt {
+                        naga::Statement::Emit(r) => {
+                            if let Some((f, l)) = r.first_and_last() {
+                                *r = naga::Range::new_from_bounds(first_map[f.index()], val_map[l.index()]);
+                            }
+                        }
+                        naga::Statement::Block(b) => rb(first_map, val_map, b),
+                        naga::Statement::If { condition, accept, reject } => {
+                            *condition = rh(val_map, *condition);
+                            rb(first_map, val_map, accept);
+                            rb(first_map, val_map, reject);
+                        }
+                        naga::Statement::Switch { selector, cases } => {
+                            *selector = rh(val_map, *selector);
+                            for c in cases.iter_mut() { rb(first_map, val_map, &mut c.body); }
+                        }
+                        naga::Statement::Loop { body, continuing, break_if } => {
+                            rb(first_map, val_map, body);
+                            rb(first_map, val_map, continuing);
+                            *break_if = ro(val_map, *break_if);
+                        }
+                        naga::Statement::Return { value } => *value = ro(val_map, *value),
+                        naga::Statement::Store { pointer, value } => {
+                            *pointer = rh(val_map, *pointer);
+                            *value = rh(val_map, *value);
+                        }
+                        naga::Statement::ImageStore { image, coordinate, array_index, value } => {
+                            *image = rh(val_map, *image);
+                            *coordinate = rh(val_map, *coordinate);
+                            *array_index = ro(val_map, *array_index);
+                            *value = rh(val_map, *value);
+                        }
+                        naga::Statement::Atomic { pointer, fun, value, result } => {
+                            *pointer = rh(val_map, *pointer);
+                            if let naga::AtomicFunction::Exchange { compare: Some(c) } = fun { *c = rh(val_map, *c); }
+                            *value = rh(val_map, *value);
+                            *result = ro(val_map, *result);
+                        }
+                        naga::Statement::WorkGroupUniformLoad { pointer, result } => {
+                            *pointer = rh(val_map, *pointer);
+                            *result = rh(val_map, *result);
+                        }
+                        naga::Statement::Call { arguments, result, .. } => {
+                            for a in arguments.iter_mut() { *a = rh(val_map, *a); }
+                            *result = ro(val_map, *result);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let old_arena = std::mem::take(&mut func.expressions);
+            let mut new_arena = naga::Arena::new();
+            let zero_h = new_arena.append(naga::Expression::Literal(naga::Literal::F32(0.0)), naga::Span::UNDEFINED);
+            let mut first_map: Vec<Handle<naga::Expression>> = Vec::with_capacity(old_arena.len());
+            let mut val_map: Vec<Handle<naga::Expression>> = Vec::with_capacity(old_arena.len());
+            for (oh, expr) in old_arena.iter() {
+                let span = old_arena.get_span(oh);
+                if scalar_geom_handles.contains(&oh) {
+                    if let naga::Expression::Math { fun, arg, arg1, arg2, .. } = *expr {
+                        let v0 = new_arena.append(naga::Expression::Compose { ty: vec2_f32_ty, components: vec![rh(&val_map, arg), zero_h] }, span);
+                        let v1 = arg1.map(|a1| new_arena.append(naga::Expression::Compose { ty: vec2_f32_ty, components: vec![rh(&val_map, a1), zero_h] }, span));
+                        let m_arg2 = if fun == naga::MathFunction::FaceForward {
+                            arg2.map(|a2| new_arena.append(naga::Expression::Compose { ty: vec2_f32_ty, components: vec![rh(&val_map, a2), zero_h] }, span))
+                        } else {
+                            ro(&val_map, arg2)
+                        };
+                        let m_res = new_arena.append(naga::Expression::Math { fun, arg: v0, arg1: v1, arg2: m_arg2, arg3: None }, span);
+                        let sx = new_arena.append(naga::Expression::AccessIndex { base: m_res, index: 0 }, span);
+                        first_map.push(v0);
+                        val_map.push(sx);
+                        continue;
+                    }
+                }
+                let mut e = expr.clone();
+                match &mut e {
+                    naga::Expression::Compose { components, .. } => { for c in components.iter_mut() { *c = rh(&val_map, *c); } }
+                    naga::Expression::Access { base, index } => { *base = rh(&val_map, *base); *index = rh(&val_map, *index); }
+                    naga::Expression::AccessIndex { base, .. } => *base = rh(&val_map, *base),
+                    naga::Expression::Splat { value, .. } => *value = rh(&val_map, *value),
+                    naga::Expression::Swizzle { vector, .. } => *vector = rh(&val_map, *vector),
+                    naga::Expression::Load { pointer } => *pointer = rh(&val_map, *pointer),
+                    naga::Expression::ImageSample { image, sampler, coordinate, array_index, offset, level, depth_ref, .. } => {
+                        *image = rh(&val_map, *image); *sampler = rh(&val_map, *sampler); *coordinate = rh(&val_map, *coordinate);
+                        *array_index = ro(&val_map, *array_index); *offset = ro(&val_map, *offset);
+                        match level {
+                            naga::SampleLevel::Exact(h) | naga::SampleLevel::Bias(h) => *h = rh(&val_map, *h),
+                            naga::SampleLevel::Gradient { x, y } => { *x = rh(&val_map, *x); *y = rh(&val_map, *y); }
+                            _ => {}
+                        }
+                        *depth_ref = ro(&val_map, *depth_ref);
+                    }
+                    naga::Expression::ImageLoad { image, coordinate, array_index, sample, level } => {
+                        *image = rh(&val_map, *image); *coordinate = rh(&val_map, *coordinate);
+                        *array_index = ro(&val_map, *array_index); *sample = ro(&val_map, *sample); *level = ro(&val_map, *level);
+                    }
+                    naga::Expression::ImageQuery { image, query } => {
+                        *image = rh(&val_map, *image);
+                        if let naga::ImageQuery::Size { level: Some(l) } = query { *l = rh(&val_map, *l); }
+                    }
+                    naga::Expression::Unary { expr: x, .. } => *x = rh(&val_map, *x),
+                    naga::Expression::Binary { left, right, .. } => { *left = rh(&val_map, *left); *right = rh(&val_map, *right); }
+                    naga::Expression::Select { condition, accept, reject } => {
+                        *condition = rh(&val_map, *condition); *accept = rh(&val_map, *accept); *reject = rh(&val_map, *reject);
+                    }
+                    naga::Expression::Derivative { expr: x, .. } => *x = rh(&val_map, *x),
+                    naga::Expression::Relational { argument, .. } => *argument = rh(&val_map, *argument),
+                    naga::Expression::Math { arg, arg1, arg2, arg3, .. } => {
+                        *arg = rh(&val_map, *arg); *arg1 = ro(&val_map, *arg1); *arg2 = ro(&val_map, *arg2); *arg3 = ro(&val_map, *arg3);
+                    }
+                    naga::Expression::As { expr: x, .. } => *x = rh(&val_map, *x),
+                    naga::Expression::ArrayLength(x) => *x = rh(&val_map, *x),
+                    _ => {}
+                }
+                let nh = new_arena.append(e, span);
+                first_map.push(nh);
+                val_map.push(nh);
+            }
+            func.expressions = new_arena;
+            rb(&first_map, &val_map, &mut func.body);
+            let old_named = std::mem::take(&mut func.named_expressions);
+            for (oh, name) in old_named {
+                func.named_expressions.insert(val_map[oh.index()], name);
+            }
+        }
+        let find_scalar_geom = |m: &naga::Module, func: &naga::Function| -> Vec<Handle<naga::Expression>> {
+            let mut out = Vec::new();
+            let has_geom = func.expressions.iter().any(|(_, e)| matches!(
+                *e,
+                naga::Expression::Math { fun: naga::MathFunction::Refract | naga::MathFunction::Reflect | naga::MathFunction::FaceForward | naga::MathFunction::Normalize, .. }
+            ));
+            if !has_geom { return out; }
+            let mut typifier = naga::front::Typifier::new();
+            let ctx = naga::proc::ResolveContext::with_locals(m, &func.local_variables, &func.arguments);
+            for (eh, e) in func.expressions.iter() {
+                if let naga::Expression::Math {
+                    fun: naga::MathFunction::Refract | naga::MathFunction::Reflect | naga::MathFunction::FaceForward | naga::MathFunction::Normalize,
+                    arg,
+                    ..
+                } = *e {
+                    let is_scalar_f32 = typifier.get(arg, &m.types) == &TypeInner::Scalar(naga::Scalar::F32);
+                    if is_scalar_f32 {
+                        out.push(eh);
+                    }
+                }
+                let _ = typifier.grow(eh, &func.expressions, &ctx);
+            }
+            out
+        };
+        let mut fn_targets: Vec<(Handle<naga::Function>, Vec<Handle<naga::Expression>>)> = Vec::new();
+        for (fh, func) in module.functions.iter() {
+            let v = find_scalar_geom(&module, func);
+            if !v.is_empty() { fn_targets.push((fh, v)); }
+        }
+        let mut ep_targets: Vec<(usize, Vec<Handle<naga::Expression>>)> = Vec::new();
+        for (ei, ep) in module.entry_points.iter().enumerate() {
+            let v = find_scalar_geom(&module, &ep.function);
+            if !v.is_empty() { ep_targets.push((ei, v)); }
+        }
+        if !fn_targets.is_empty() || !ep_targets.is_empty() {
+            let vec2_f32_ty = module.types.insert(
+                naga::Type { name: None, inner: TypeInner::Vector { size: naga::VectorSize::Bi, scalar: naga::Scalar::F32 } },
+                naga::Span::UNDEFINED,
+            );
+            for (fh, v) in fn_targets {
+                lower_scalar_geom_fn(&mut module.functions[fh], vec2_f32_ty, &v);
+            }
+            for (ei, v) in ep_targets {
+                lower_scalar_geom_fn(&mut module.entry_points[ei].function, vec2_f32_ty, &v);
+            }
+        }
+    }
     let mut validator = Validator::new(ValidationFlags::all(), Capabilities::all());
     let info = match validator.validate(&module) {
         Ok(i) => i,
