@@ -953,7 +953,65 @@ int darwin_windowserver_rpc(KernelTask *task, uint64_t send_address,
         put_ndr(reply + 44);
         memcpy(reply + 52, &total, sizeof(total));
         msg_size = 56;
-    } else if (id == 0x76f8 || id == 0x7d36 || id == 0x7158 || id == 0x75e6 ||
+    } else if (id == 0x7158) {
+        // 29016 -> 29116: CGSSessionCopyCurrentDictionary — return active console session plist
+        // so System Settings and other GUI apps see an active console login session.
+        uint32_t audit[8] = {0};
+        darwin_audit_token(task, audit);
+        char plist[768];
+        int plen = snprintf(
+            plist, sizeof(plist),
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+            "<plist version=\"1.0\"><dict>\n"
+            "<key>CGSSessionUniqueSessionUUID</key><string>EEC7F1C6-3F0F-439F-B941-BB9E88F8803E</string>\n"
+            "<key>kCGSSessionAuditIDKey</key><integer>100001</integer>\n"
+            "<key>kCGSSessionGroupIDKey</key><integer>%u</integer>\n"
+            "<key>kCGSSessionLoginwindowSafeLogin</key><false/>\n"
+            "<key>kCGSSessionOnConsoleKey</key><true/>\n"
+            "<key>kCGSSessionSystemSafeBoot</key><false/>\n"
+            "<key>kCGSSessionUserIDKey</key><integer>%u</integer>\n"
+            "<key>kCGSSessionUserNameKey</key><string>root</string>\n"
+            "<key>kCGSessionLoginDoneKey</key><true/>\n"
+            "<key>kCGSessionLongUserNameKey</key><string>System Administrator</string>\n"
+            "<key>kSCSecuritySessionID</key><integer>100001</integer>\n"
+            "</dict></plist>\n",
+            audit[2], audit[1]);
+        uint32_t total = (plen > 0 && (size_t)plen < sizeof(plist)) ? (uint32_t)plen : 0u;
+        uint64_t ool_addr = 0;
+        if (total > 0) {
+            uint64_t alloc_len = (total + memory->page_size - 1) & ~(memory->page_size - 1);
+            GuestSyscall map = {
+                .number = 222,
+                .args = {0, alloc_len, 3, 0x22 /* MAP_PRIVATE | MAP_ANONYMOUS */, UINT64_MAX, 0},
+            };
+            int64_t base = kernel_darwin_linux_syscall(task, &map).value;
+            if (base > 0 && !guest_copy_out(memory, (uint64_t)base, plist, total)) {
+                ool_addr = (uint64_t)base;
+            } else {
+                total = 0;
+            }
+        }
+        DarwinMachHeader hdr = {
+            .bits = 0x80000000u | (18u << 8),
+            .size = 56,
+            .local_port = local,
+            .id = (int32_t)(id + 100),
+        };
+        uint32_t desc_count = 1;
+        DarwinMachOolDescriptor ool = {
+            .address = ool_addr,
+            .deallocate = total ? 1u : 0u,
+            .copy = 1,
+            .type = 1,
+            .size = total,
+        };
+        memcpy(reply, &hdr, sizeof(hdr));
+        memcpy(reply + 24, &desc_count, sizeof(desc_count));
+        memcpy(reply + 28, &ool, sizeof(ool));
+        put_ndr(reply + 44);
+        memcpy(reply + 52, &total, sizeof(total));
+        msg_size = 56;
+    } else if (id == 0x76f8 || id == 0x7d36 || id == 0x75e6 ||
                id == 0x7675 || id == 0x7758) {
         // Complex replies returning an empty OOL buffer (56 bytes, or 64 bytes for 30552).
         msg_size = (id == 0x7758) ? 64u : 56u;

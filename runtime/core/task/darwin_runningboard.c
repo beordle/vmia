@@ -156,10 +156,6 @@ size_t darwin_runningboard_handle_xpc(KernelTask *task, const DarwinHost *darwin
         size_t root = darwin_xpc_begin_container(&xw, DARWIN_XPC_DICTIONARY, 1u);
         darwin_xpc_write_kv_empty_array(&xw, "return-value");
         darwin_xpc_end_container(&xw, root, 1u);
-    } else if (strncmp(selector, "subscribeToProcessDeath", 23) == 0) {
-        size_t root = darwin_xpc_begin_container(&xw, DARWIN_XPC_DICTIONARY, 1u);
-        darwin_xpc_write_kv_bool(&xw, "return-value", 1);
-        darwin_xpc_end_container(&xw, root, 1u);
     } else {
         // Default: empty success dictionary (no __RBSXPCError__).
         size_t root = darwin_xpc_begin_container(&xw, DARWIN_XPC_DICTIONARY, 0u);
