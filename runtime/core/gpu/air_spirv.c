@@ -1286,6 +1286,7 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                     if (oid < ssa_cap && def_bb_tbl[oid] != UINT32_MAX &&
                         (def_bb_tbl[oid] != ins->bb_idx || ins->op == AIR_OP_PHI)) {
                         SpvValKind vk = spv_air_type_to_kind(mod, def_ty_tbl[oid]);
+                        if (vk == SPV_VAL_NONE || vk == SPV_VAL_AGG) vk = SPV_VAL_VEC4;
                         if (vk >= SPV_VAL_F32 && vk <= SPV_VAL_VEC4) {
                             spv_ensure_fn_var(&ctx, ssa_vals, ssa_cap, oid, vk);
                         }
@@ -1941,6 +1942,14 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                     PUB_V(this_val, fk, av->fields[fidx]);
                     if (fk == SPV_VAL_F32) cur_scalar = av->fields[fidx];
                     else if (fk == SPV_VAL_VEC4) cur_vec4 = av->fields[fidx];
+                } else if (av && (av->kind == SPV_VAL_VEC4 || av->kind == SPV_VAL_VEC3 || av->kind == SPV_VAL_VEC2) && av->spv_id) {
+                    // Apple AIR texture sample/read returns struct { vec4 color, i8 residency }; field 0 is the color vector.
+                    if (fidx == 0u) {
+                        PUB_V(this_val, av->kind, av->spv_id);
+                        if (av->kind == SPV_VAL_VEC4) cur_vec4 = av->spv_id;
+                    } else {
+                        PUB_V(this_val, SPV_VAL_U32, id_c_u32_zero);
+                    }
                 } else {
                     PUB_V(this_val, SPV_VAL_F32, cur_scalar);
                 }
@@ -2376,7 +2385,9 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                     uint32_t img_var = id_var_img;
                     uint32_t smp_var = id_var_smp;
                     uint32_t smp_slot = smp_binding;
-                    uint32_t raw_uv = id_frag_uv;
+                    uint32_t raw_uv = 0;
+                    uint32_t uv_f[2] = {0, 0};
+                    int uv_fcnt = 0;
                     for (uint32_t oi = 0; oi < ins->op_count; ++oi) {
                         const SpvVal *ov = READ_V(ins->ops[oi], tv0);
                         if (!ov) continue;
@@ -2387,10 +2398,23 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                                    id_var_smp_slots[ov->res_slot]) {
                             smp_var = id_var_smp_slots[ov->res_slot];
                             smp_slot = (uint32_t)ov->res_slot;
-                        } else if (raw_uv == id_frag_uv && ov->kind == SPV_VAL_VEC2 && ov->spv_id) {
+                        } else if (!raw_uv && ov->kind == SPV_VAL_VEC2 && ov->spv_id) {
                             raw_uv = ov->spv_id;
+                        } else if (!raw_uv && (ov->kind == SPV_VAL_VEC3 || ov->kind == SPV_VAL_VEC4) && ov->spv_id) {
+                            raw_uv = spv_as_vec2(&ctx, ov, id_frag_uv);
+                        } else if (!raw_uv && ov->kind == SPV_VAL_F32 && ov->spv_id && uv_fcnt < 2) {
+                            uv_f[uv_fcnt++] = ov->spv_id;
                         }
                     }
+                    if (!raw_uv && uv_fcnt == 2) {
+                        raw_uv = next_id++;
+                        spv_op(&body, SPV_OP_COMPOSITE_CONSTRUCT, 5);
+                        spv_push(&body, id_vec2);
+                        spv_push(&body, raw_uv);
+                        spv_push(&body, uv_f[0]);
+                        spv_push(&body, uv_f[1]);
+                    }
+                    if (!raw_uv) raw_uv = id_frag_uv;
                     uint32_t ld_img = next_id++;
                     uint32_t ld_smp = next_id++;
                     uint32_t comb = next_id++;
