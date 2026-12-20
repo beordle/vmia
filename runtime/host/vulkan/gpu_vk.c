@@ -891,6 +891,8 @@ typedef struct {
     const void *pData;
 } VkSpecializationInfo;
 
+typedef struct VkGpuFunction VkGpuFunction;
+
 typedef struct {
     VkPipeline pipeline;
     VkPipeline topo_pipes[5]; // 0=POINT, 1=LINE, 2=LINE_STRIP, 3=TRIANGLE, 4=TRIANGLE_STRIP
@@ -898,6 +900,7 @@ typedef struct {
     char fname[64];
     uint32_t na, nb;
     VkShaderModule vmod, fmod;
+    VkGpuFunction *vfn_ref, *ffn_ref; // keeps shader_module & spec_info alive for lazy topo_pipes[]
     VkVertexInputBindingDescription vbinds[16];
     VkVertexInputAttributeDescription vattrs[16];
     uint32_t natt;
@@ -942,14 +945,31 @@ typedef struct {
     int has_mtlb;
 } VkGpuLibrary;
 
-typedef struct {
+struct VkGpuFunction {
+    _Atomic uint32_t refs;
     AirSpirvModule spv;
     int has_spv;
     VkShaderModule shader_module;
     VkSpecializationMapEntry *spec_entries;
     uint32_t *spec_data;
     VkSpecializationInfo spec_info;
-} VkGpuFunction;
+};
+
+static inline void vk_function_retain(VkGpuFunction *fn) {
+    if (fn) atomic_fetch_add(&fn->refs, 1u);
+}
+
+static void vk_function_release(VkGpuCtx *c, VkGpuFunction *fn) {
+    if (!fn) return;
+    if (atomic_fetch_sub(&fn->refs, 1u) != 1u) return;
+    if (fn->shader_module && c && c->device && c->destroy_shader_module) {
+        c->destroy_shader_module(c->device, fn->shader_module, NULL);
+    }
+    if (fn->has_spv) air_spirv_destroy(&fn->spv);
+    free(fn->spec_entries);
+    free(fn->spec_data);
+    free(fn);
+}
 
 static VmiaDlHandle vk_open_runtime(void) {
 #ifdef _WIN32
@@ -1772,6 +1792,7 @@ static void *vk_function_create(void *ctx, const KernelGpuContext *gctx, const V
                             : NULL;
     VkGpuFunction *fn = calloc(1, sizeof(*fn));
     if (!fn) return NULL;
+    atomic_init(&fn->refs, 1u);
     if (out_func_type) *out_func_type = vk_get_function_type(ctx, lib, desc ? desc->name : NULL);
     // Pitfall 7: Capture MTLFunctionConstantValues -> Vulkan VkSpecializationInfo + Route B compile-time folding.
     uint32_t fc_ids[256];
@@ -1899,14 +1920,7 @@ static void vk_object_destroy(void *ctx, uint32_t kind, void *backend_obj) {
         return;
     }
     if (kind == VMIA_GPU_OBJ_FUNCTION) {
-        VkGpuFunction *fn = (VkGpuFunction *)backend_obj;
-        if (fn->shader_module && c && c->device && c->destroy_shader_module) {
-            c->destroy_shader_module(c->device, fn->shader_module, NULL);
-        }
-        if (fn->has_spv) air_spirv_destroy(&fn->spv);
-        free(fn->spec_entries);
-        free(fn->spec_data);
-        free(fn);
+        vk_function_release(c, (VkGpuFunction *)backend_obj);
         return;
     }
     if (kind == VMIA_GPU_OBJ_RENDER_PIPELINE || kind == VMIA_GPU_OBJ_COMPUTE_PIPELINE) {
@@ -1919,6 +1933,8 @@ static void vk_object_destroy(void *ctx, uint32_t kind, void *backend_obj) {
             }
             if (pso->pipeline) c->destroy_pipeline(c->device, pso->pipeline, NULL);
         }
+        vk_function_release(c, pso->vfn_ref);
+        vk_function_release(c, pso->ffn_ref);
         free(pso);
         return;
     }
@@ -2560,6 +2576,10 @@ static void *vk_render_pipeline_create(void *ctx, const KernelGpuContext *gctx, 
             };
             pso->vmod = vfn->shader_module;
             pso->fmod = ffn->shader_module;
+            pso->vfn_ref = vfn;
+            pso->ffn_ref = ffn;
+            vk_function_retain(vfn);
+            vk_function_retain(ffn);
             pso->na = na;
             pso->nb = nb;
             memcpy(pso->vbinds, vbinds, sizeof(vbinds));
