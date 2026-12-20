@@ -3145,6 +3145,7 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
                 aot_mt_lock();
                 profile_block(self, pc, compat);
                 aot_mt_unlock();
+                if (worker.lazy_pending) break;
             }
             uint64_t gen = atomic_load_explicit(&self->generation, memory_order_acquire);
             if (t->interp.tlb_gen != gen) {
@@ -3207,7 +3208,14 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
                 kind = a64 ? wasm_dual_a64_exit(t->a64, &exit, a64_fault, &a64_fault_addr)
                            : (exit.kind == IR_EXIT_JUMP ? X86_EXIT_MISS : x86_cpu_exit(&t->s, &exit));
             }
-            if (worker.lazy_pending) break;
+            if (worker.lazy_pending) {
+                if (kind == X86_EXIT_SYSCALL || (a64 && kind == WASM_DUAL_A64_SYSCALL)) {
+                    save_regs(t);
+                    call_from_regs(t);
+                    t->lazy_retry = 1;
+                }
+                break;
+            }
         }
         if (a64) {
             if (kind == WASM_DUAL_A64_SYSCALL) {
