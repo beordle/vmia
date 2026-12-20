@@ -2825,7 +2825,9 @@ static int restore_pages_compressed(KernelSnapshotRestore *restore, RestoreState
             if (!buf) return FAIL(restore, -LINUX_ENOMEM, "out of memory");
             int err = (codec == SNAPSHOT_LAZY_CODEC_LZ4)
                           ? snapshot_lz4_decompress(comp, comp_len, buf, raw_len)
-                          : -LINUX_ENOTSUP;
+                          : (codec == SNAPSHOT_LAZY_CODEC_ZSTD)
+                                ? snapshot_zstd_decompress(comp, comp_len, buf, raw_len)
+                                : -LINUX_ENOTSUP;
             if (!err) {
                 forget_origin(restore, start, raw_len);
                 guest_memory_write(restore->memory->memory, start, buf, raw_len);
@@ -3590,6 +3592,8 @@ static int restore_page_ref(KernelSnapshotRestore *restore, RestoreState *state,
     if (!err && codec != SNAPSHOT_LAZY_CODEC_RAW) {
         if (codec == SNAPSHOT_LAZY_CODEC_LZ4)
             err = snapshot_lz4_decompress(raw, (size_t)stored_length, buf, (size_t)length);
+        else if (codec == SNAPSHOT_LAZY_CODEC_ZSTD)
+            err = snapshot_zstd_decompress(raw, (size_t)stored_length, buf, (size_t)length);
         else
             err = -LINUX_ENOTSUP;
     }
@@ -3606,6 +3610,17 @@ static int restore_page_ref(KernelSnapshotRestore *restore, RestoreState *state,
     if (buf != raw) free(buf);
     free(raw);
     return err ? FAIL(restore, err, "cannot materialize referenced page at 0x%llx", (unsigned long long)start) : 0;
+}
+
+static int root_image_source_read(void *ctx, uint64_t offset, size_t length, void *out) {
+    const KernelImageFs *image = ctx;
+    if (!image || offset > image->source.size || length > image->source.size - offset) return -LINUX_EINVAL;
+    if (!length) return 0;
+    if (image->source.bytes) {
+        memcpy(out, image->source.bytes + offset, length);
+        return 0;
+    }
+    return image->source.read ? image->source.read(image->source.context, offset, out, length) : -LINUX_ENODEV;
 }
 
 static int restore_lazy_toc(KernelSnapshotRestore *restore, RestoreState *state, uint32_t version, SnapshotReader *in) {
@@ -3635,19 +3650,53 @@ static int restore_lazy_toc(KernelSnapshotRestore *restore, RestoreState *state,
     }
     if (version == 1) {
         const SnapshotSession *sess = restore->session;
-        if (!sess || !sess->cold_pool_size) {
+        const KernelImageFs *root_image =
+            (restore->process && restore->process->instance) ? restore->process->instance->root_image : NULL;
+        int need_pool = 0, need_pack = 0;
+        for (uint32_t i = 0; i < count; ++i) {
+            if (entries[i].codec == SNAPSHOT_LAZY_CODEC_PACK) need_pack = 1;
+            else need_pool = 1;
+        }
+        if (need_pool && (!sess || !sess->cold_pool_size)) {
             free(entries);
             return FAIL(restore, -LINUX_EINVAL, "lazy TOC v1 requires session cold pool");
         }
+        if (need_pack && !root_image) {
+            free(entries);
+            return FAIL(restore, -LINUX_EINVAL, "lazy TOC v1 pack reference requires mounted root image");
+        }
         if (restore->lazy) {
+            int pack_src_idx = -1;
+            if (need_pack) {
+                SnapshotSource pack_src = {
+                    .size = root_image->source.size,
+                    .read = root_image_source_read,
+                    .context = (void *)root_image,
+                };
+                pack_src_idx = snapshot_lazy_add_base(restore->lazy, "rootfs.pack", "", &pack_src, NULL, NULL);
+                if (pack_src_idx < 0) {
+                    free(entries);
+                    return FAIL(restore, pack_src_idx, "cannot register root image source for lazy restore");
+                }
+            }
             for (uint32_t i = 0; i < count; ++i) {
                 const LazyTocEntry *e = &entries[i];
-                if (e->rel_off > sess->cold_pool_size || e->comp_len > sess->cold_pool_size - e->rel_off) {
-                    free(entries);
-                    return FAIL(restore, -LINUX_EINVAL, "lazy TOC v1 entry out of cold pool bounds");
-                }
-                int err = snapshot_lazy_add(restore->lazy, e->start, e->raw_len, sess->cold_pool_offset + e->rel_off,
+                int err;
+                if (e->codec == SNAPSHOT_LAZY_CODEC_PACK) {
+                    if (e->rel_off > root_image->source.size || e->raw_len > root_image->source.size - e->rel_off) {
+                        free(entries);
+                        return FAIL(restore, -LINUX_EINVAL, "lazy TOC v1 pack entry out of root image bounds");
+                    }
+                    err = snapshot_lazy_add_from(restore->lazy, (uint8_t)pack_src_idx, e->start, e->raw_len,
+                                                 e->rel_off, e->raw_len, SNAPSHOT_LAZY_CODEC_RAW, e->shared, NULL);
+                } else {
+                    if (e->rel_off > sess->cold_pool_size || e->comp_len > sess->cold_pool_size - e->rel_off) {
+                        free(entries);
+                        return FAIL(restore, -LINUX_EINVAL, "lazy TOC v1 entry out of cold pool bounds");
+                    }
+                    err = snapshot_lazy_add(restore->lazy, e->start, e->raw_len, sess->cold_pool_offset + e->rel_off,
                                             e->comp_len, e->codec, e->shared, NULL);
+                }
                 if (err) {
                     free(entries);
                     return FAIL(restore, err, "cannot register lazy TOC v1 memory at 0x%llx",
@@ -3662,10 +3711,6 @@ static int restore_lazy_toc(KernelSnapshotRestore *restore, RestoreState *state,
         int err = 0;
         for (uint32_t i = 0; i < count && !err; ++i) {
             const LazyTocEntry *e = &entries[i];
-            if (e->rel_off > sess->cold_pool_size || e->comp_len > sess->cold_pool_size - e->rel_off) {
-                err = FAIL(restore, -LINUX_EINVAL, "lazy TOC v1 entry out of cold pool bounds");
-                break;
-            }
             int wipe = 0, found = 0;
             for (size_t r = 0; r < state->region_count; ++r) {
                 if (region_holds(state->regions[r], e->start, e->raw_len)) {
@@ -3680,6 +3725,26 @@ static int restore_lazy_toc(KernelSnapshotRestore *restore, RestoreState *state,
                 break;
             }
             if (wipe) continue;
+            if (e->codec == SNAPSHOT_LAZY_CODEC_PACK) {
+                if (e->rel_off > root_image->source.size || e->raw_len > root_image->source.size - e->rel_off) {
+                    err = FAIL(restore, -LINUX_EINVAL, "lazy TOC v1 pack entry out of root image bounds");
+                    break;
+                }
+                if (e->raw_len > raw_cap) {
+                    unsigned char *g = realloc(raw_buf, e->raw_len);
+                    if (!g) { err = FAIL(restore, -LINUX_ENOMEM, "out of memory"); break; }
+                    raw_buf = g; raw_cap = e->raw_len;
+                }
+                err = root_image_source_read((void *)root_image, e->rel_off, e->raw_len, raw_buf);
+                if (err) { err = FAIL(restore, err, "cannot read root image pack chunk"); break; }
+                forget_origin(restore, e->start, e->raw_len);
+                guest_memory_write(restore->memory->memory, e->start, raw_buf, e->raw_len);
+                continue;
+            }
+            if (e->rel_off > sess->cold_pool_size || e->comp_len > sess->cold_pool_size - e->rel_off) {
+                err = FAIL(restore, -LINUX_EINVAL, "lazy TOC v1 entry out of cold pool bounds");
+                break;
+            }
             const unsigned char *src_ptr = NULL;
             if (sess->cold_pool_data) {
                 src_ptr = sess->cold_pool_data + e->rel_off;
@@ -3701,13 +3766,15 @@ static int restore_lazy_toc(KernelSnapshotRestore *restore, RestoreState *state,
                 if (e->comp_len != e->raw_len) { err = FAIL(restore, -LINUX_EINVAL, "bad raw cold chunk"); break; }
                 forget_origin(restore, e->start, e->raw_len);
                 guest_memory_write(restore->memory->memory, e->start, src_ptr, e->raw_len);
-            } else if (e->codec == SNAPSHOT_LAZY_CODEC_LZ4) {
+            } else if (e->codec == SNAPSHOT_LAZY_CODEC_LZ4 || e->codec == SNAPSHOT_LAZY_CODEC_ZSTD) {
                 if (e->raw_len > raw_cap) {
                     unsigned char *g = realloc(raw_buf, e->raw_len);
                     if (!g) { err = FAIL(restore, -LINUX_ENOMEM, "out of memory"); break; }
                     raw_buf = g; raw_cap = e->raw_len;
                 }
-                err = snapshot_lz4_decompress(src_ptr, e->comp_len, raw_buf, e->raw_len);
+                err = (e->codec == SNAPSHOT_LAZY_CODEC_LZ4)
+                          ? snapshot_lz4_decompress(src_ptr, e->comp_len, raw_buf, e->raw_len)
+                          : snapshot_zstd_decompress(src_ptr, e->comp_len, raw_buf, e->raw_len);
                 if (err) { err = FAIL(restore, err, "cannot decompress cold pool chunk"); break; }
                 forget_origin(restore, e->start, e->raw_len);
                 guest_memory_write(restore->memory->memory, e->start, raw_buf, e->raw_len);
@@ -3791,6 +3858,10 @@ static int restore_darwin_backings(KernelSnapshotRestore *restore, RestoreState 
                 const void *comp = snapshot_get_view(in, stored_len);
                 if (in->error) { error = in->error; break; }
                 error = snapshot_lz4_decompress(comp, stored_len, view + offset, raw_len);
+            } else if (codec == SNAPSHOT_LAZY_CODEC_ZSTD) {
+                const void *comp = snapshot_get_view(in, stored_len);
+                if (in->error) { error = in->error; break; }
+                error = snapshot_zstd_decompress(comp, stored_len, view + offset, raw_len);
             } else {
                 error = -LINUX_ENOTSUP;
             }

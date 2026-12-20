@@ -88,6 +88,8 @@ core/snapshot/snapshot.c
 core/snapshot/preflight.c
 core/snapshot/device.c
 core/snapshot/lazy.c
+core/util/zstd_decompress.c
+third_party/zstd/zstd_decoder.c
 core/snapshot/postcopy.c
 core/snapshot/session_format.c
 core/snapshot/snapshot_process_table.c
@@ -272,6 +274,8 @@ core/mm/gap_tree.c
 core/mm/region_read.c
 core/mm/region_refs.c
 core/snapshot/lazy.c
+core/util/zstd_decompress.c
+third_party/zstd/zstd_decoder.c
 core/util/debug_options.c
 
 # The ELF suite's native FD table unit, linked with the host section's synchronization code.
@@ -1207,6 +1211,10 @@ engine/aot/ir_wasm.c
 include host/posix
 core/util/sha256.c
 tools/aot_build.c
+
+# Standalone session snapshot slimmer (pack-page back-references + Zstd cold pool).
+[snapshot-slim]
+tools/snapshot_slim.c
 
 # AArch64 worker on the AArch64 shadow engine (tools/build_windows.sh --arch aarch64).
 [windows-arm64]
