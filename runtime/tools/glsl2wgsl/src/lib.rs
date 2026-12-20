@@ -2776,6 +2776,220 @@ fn lower_iaddcarry_isubborrow_spirv(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(out_bytes)
 }
 
+fn lower_mul_extended_spirv(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() < 20 || bytes.len() % 4 != 0 { return None; }
+    let nw = bytes.len() / 4;
+    let words: Vec<u32> = (0..nw)
+        .map(|i| u32::from_le_bytes([bytes[i*4], bytes[i*4+1], bytes[i*4+2], bytes[i*4+3]]))
+        .collect();
+    let mut struct_elem_ty: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+    let mut vec_info: std::collections::HashMap<u32, (u32, u32)> = std::collections::HashMap::new();
+    let mut int_info: std::collections::HashMap<u32, (u32, u32)> = std::collections::HashMap::new(); // ty -> (width, signed)
+    let mut u32_scalar_ty: Option<u32> = None;
+    let mut i32_scalar_ty: Option<u32> = None;
+    let mut first_fn_word = nw;
+    let mut needed_tys: Vec<(u32, bool)> = Vec::new(); // (elem_ty, is_signed)
+    let mut i = 5usize;
+    while i < nw {
+        let w = words[i];
+        let wc = (w >> 16) as usize;
+        let op = w & 0xFFFF;
+        if wc == 0 || i + wc > nw { break; }
+        match op {
+            21 if wc == 4 => {
+                int_info.insert(words[i + 1], (words[i + 2], words[i + 3]));
+                if words[i + 2] == 32 && words[i + 3] == 0 { u32_scalar_ty = Some(words[i + 1]); }
+                if words[i + 2] == 32 && words[i + 3] == 1 { i32_scalar_ty = Some(words[i + 1]); }
+            }
+            23 if wc == 4 => { vec_info.insert(words[i + 1], (words[i + 2], words[i + 3])); }
+            30 if wc >= 4 => { struct_elem_ty.insert(words[i + 1], words[i + 2]); }
+            54 if first_fn_word == nw => { first_fn_word = i; }
+            151 | 152 if wc == 5 => { // OpUMulExtended / OpSMulExtended
+                if let Some(&et) = struct_elem_ty.get(&words[i + 1]) {
+                    let key = (et, op == 152);
+                    if !needed_tys.contains(&key) { needed_tys.push(key); }
+                }
+            }
+            _ => {}
+        }
+        i += wc;
+    }
+    if needed_tys.is_empty() || first_fn_word == nw { return None; }
+
+    let mut next_id = words[3].max(1);
+    let mut alloc_id = || -> u32 { let id = next_id; next_id += 1; id };
+    let mut decl_words: Vec<u32> = Vec::new();
+
+    let u32_ty = match u32_scalar_ty {
+        Some(id) => id,
+        None => {
+            let id = alloc_id();
+            decl_words.push((4u32 << 16) | 21u32); // OpTypeInt %id 32 0
+            decl_words.push(id); decl_words.push(32); decl_words.push(0);
+            id
+        }
+    };
+    let i32_ty = match i32_scalar_ty {
+        Some(id) => id,
+        None => {
+            let id = alloc_id();
+            decl_words.push((4u32 << 16) | 21u32); // OpTypeInt %id 32 1
+            decl_words.push(id); decl_words.push(32); decl_words.push(1);
+            id
+        }
+    };
+    // Emit scalar u32 constants 0xFFFF and 16, and scalar i32 constant 31.
+    let c_u32_ffff = alloc_id();
+    decl_words.push((4u32 << 16) | 43u32); decl_words.push(u32_ty); decl_words.push(c_u32_ffff); decl_words.push(0xFFFFu32);
+    let c_u32_16 = alloc_id();
+    decl_words.push((4u32 << 16) | 43u32); decl_words.push(u32_ty); decl_words.push(c_u32_16); decl_words.push(16u32);
+    let c_i32_31 = alloc_id();
+    decl_words.push((4u32 << 16) | 43u32); decl_words.push(i32_ty); decl_words.push(c_i32_31); decl_words.push(31u32);
+
+    // Per (orig_ty, is_signed): (u_ty, mask_ffff_id, shift_16_id, shift_31_id)
+    let mut uvec_cache: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+    for (&vty, &(ety, cnt)) in &vec_info {
+        if let Some(&(32, 0)) = int_info.get(&ety) {
+            uvec_cache.insert(cnt, vty);
+        }
+    }
+    let mut helpers: std::collections::HashMap<(u32, bool), (u32, u32, u32, u32)> = std::collections::HashMap::new();
+    for &(et, is_signed) in &needed_tys {
+        if let Some(&(_, cnt)) = vec_info.get(&et) {
+            let ut = if !is_signed {
+                et
+            } else {
+                *uvec_cache.entry(cnt).or_insert_with(|| {
+                    let id = alloc_id();
+                    decl_words.push((4u32 << 16) | 23u32); // OpTypeVector %id %u32_ty cnt
+                    decl_words.push(id); decl_words.push(u32_ty); decl_words.push(cnt);
+                    id
+                })
+            };
+            let mask_id = alloc_id();
+            decl_words.push(((3 + cnt) << 16) | 44u32); decl_words.push(ut); decl_words.push(mask_id);
+            for _ in 0..cnt { decl_words.push(c_u32_ffff); }
+            let sh16_id = alloc_id();
+            decl_words.push(((3 + cnt) << 16) | 44u32); decl_words.push(ut); decl_words.push(sh16_id);
+            for _ in 0..cnt { decl_words.push(c_u32_16); }
+            let sh31_id = if is_signed {
+                let id = alloc_id();
+                decl_words.push(((3 + cnt) << 16) | 44u32); decl_words.push(et); decl_words.push(id);
+                for _ in 0..cnt { decl_words.push(c_i32_31); }
+                id
+            } else { 0 };
+            helpers.insert((et, is_signed), (ut, mask_id, sh16_id, sh31_id));
+        } else {
+            let ut = if !is_signed { et } else { u32_ty };
+            helpers.insert((et, is_signed), (ut, c_u32_ffff, c_u32_16, c_i32_31));
+        }
+    }
+
+    let mut out_words: Vec<u32> = Vec::with_capacity(nw + decl_words.len() + 128);
+    out_words.extend_from_slice(&words[..5]);
+    let mut j = 5usize;
+    let mut decls_emitted = false;
+    while j < nw {
+        if !decls_emitted && j >= first_fn_word {
+            decls_emitted = true;
+            out_words.extend_from_slice(&decl_words);
+        }
+        let w = words[j];
+        let wc = (w >> 16) as usize;
+        let op = w & 0xFFFF;
+        if wc == 0 || j + wc > nw {
+            out_words.extend_from_slice(&words[j..]);
+            break;
+        }
+        if (op == 151 || op == 152) && wc == 5 {
+            let is_signed = op == 152;
+            let st_ty = words[j + 1];
+            let res_id = words[j + 2];
+            let a_id = words[j + 3];
+            let b_id = words[j + 4];
+            if let Some(&et) = struct_elem_ty.get(&st_ty) {
+                if let Some(&(ut, mask_id, sh16_id, sh31_id)) = helpers.get(&(et, is_signed)) {
+                    let (ua, ub) = if is_signed {
+                        let ua_id = alloc_id();
+                        let ub_id = alloc_id();
+                        out_words.push((4u32 << 16) | 124u32); // OpBitcast %ut %ua_id %a_id
+                        out_words.push(ut); out_words.push(ua_id); out_words.push(a_id);
+                        out_words.push((4u32 << 16) | 124u32); // OpBitcast %ut %ub_id %b_id
+                        out_words.push(ut); out_words.push(ub_id); out_words.push(b_id);
+                        (ua_id, ub_id)
+                    } else {
+                        (a_id, b_id)
+                    };
+                    let alo = alloc_id(); let ahi = alloc_id();
+                    let blo = alloc_id(); let bhi = alloc_id();
+                    let p0 = alloc_id(); let p1 = alloc_id(); let p2 = alloc_id(); let p3 = alloc_id();
+                    let p0h = alloc_id(); let p1l = alloc_id(); let p1h = alloc_id();
+                    let p2l = alloc_id(); let p2h = alloc_id();
+                    let m1 = alloc_id(); let m2 = alloc_id(); let mh = alloc_id();
+                    let h1 = alloc_id(); let h2 = alloc_id(); let uhi = alloc_id();
+                    let ulo = alloc_id();
+                    // ulo = ua * ub
+                    out_words.push((5u32 << 16) | 132u32); out_words.push(ut); out_words.push(ulo); out_words.push(ua); out_words.push(ub);
+                    // alo = ua & 0xFFFF, ahi = ua >> 16, blo = ub & 0xFFFF, bhi = ub >> 16
+                    out_words.push((5u32 << 16) | 199u32); out_words.push(ut); out_words.push(alo); out_words.push(ua); out_words.push(mask_id);
+                    out_words.push((5u32 << 16) | 194u32); out_words.push(ut); out_words.push(ahi); out_words.push(ua); out_words.push(sh16_id);
+                    out_words.push((5u32 << 16) | 199u32); out_words.push(ut); out_words.push(blo); out_words.push(ub); out_words.push(mask_id);
+                    out_words.push((5u32 << 16) | 194u32); out_words.push(ut); out_words.push(bhi); out_words.push(ub); out_words.push(sh16_id);
+                    // p0..p3
+                    out_words.push((5u32 << 16) | 132u32); out_words.push(ut); out_words.push(p0); out_words.push(alo); out_words.push(blo);
+                    out_words.push((5u32 << 16) | 132u32); out_words.push(ut); out_words.push(p1); out_words.push(alo); out_words.push(bhi);
+                    out_words.push((5u32 << 16) | 132u32); out_words.push(ut); out_words.push(p2); out_words.push(ahi); out_words.push(blo);
+                    out_words.push((5u32 << 16) | 132u32); out_words.push(ut); out_words.push(p3); out_words.push(ahi); out_words.push(bhi);
+                    // mid = (p0 >> 16) + (p1 & 0xFFFF) + (p2 & 0xFFFF)
+                    out_words.push((5u32 << 16) | 194u32); out_words.push(ut); out_words.push(p0h); out_words.push(p0); out_words.push(sh16_id);
+                    out_words.push((5u32 << 16) | 199u32); out_words.push(ut); out_words.push(p1l); out_words.push(p1); out_words.push(mask_id);
+                    out_words.push((5u32 << 16) | 199u32); out_words.push(ut); out_words.push(p2l); out_words.push(p2); out_words.push(mask_id);
+                    out_words.push((5u32 << 16) | 128u32); out_words.push(ut); out_words.push(m1); out_words.push(p0h); out_words.push(p1l);
+                    out_words.push((5u32 << 16) | 128u32); out_words.push(ut); out_words.push(m2); out_words.push(m1); out_words.push(p2l);
+                    out_words.push((5u32 << 16) | 194u32); out_words.push(ut); out_words.push(mh); out_words.push(m2); out_words.push(sh16_id);
+                    // uhi = p3 + (p1 >> 16) + (p2 >> 16) + (mid >> 16)
+                    out_words.push((5u32 << 16) | 194u32); out_words.push(ut); out_words.push(p1h); out_words.push(p1); out_words.push(sh16_id);
+                    out_words.push((5u32 << 16) | 194u32); out_words.push(ut); out_words.push(p2h); out_words.push(p2); out_words.push(sh16_id);
+                    out_words.push((5u32 << 16) | 128u32); out_words.push(ut); out_words.push(h1); out_words.push(p3); out_words.push(p1h);
+                    out_words.push((5u32 << 16) | 128u32); out_words.push(ut); out_words.push(h2); out_words.push(h1); out_words.push(p2h);
+                    out_words.push((5u32 << 16) | 128u32); out_words.push(ut); out_words.push(uhi); out_words.push(h2); out_words.push(mh);
+                    let (final_lo, final_hi) = if is_signed {
+                        let slo = alloc_id(); let shi0 = alloc_id();
+                        let sa = alloc_id(); let sb = alloc_id();
+                        let adj1 = alloc_id(); let adj2 = alloc_id();
+                        let shi1 = alloc_id(); let shi = alloc_id();
+                        out_words.push((4u32 << 16) | 124u32); out_words.push(et); out_words.push(slo); out_words.push(ulo);
+                        out_words.push((4u32 << 16) | 124u32); out_words.push(et); out_words.push(shi0); out_words.push(uhi);
+                        // sa = a >>_arith 31, sb = b >>_arith 31
+                        out_words.push((5u32 << 16) | 195u32); out_words.push(et); out_words.push(sa); out_words.push(a_id); out_words.push(sh31_id);
+                        out_words.push((5u32 << 16) | 195u32); out_words.push(et); out_words.push(sb); out_words.push(b_id); out_words.push(sh31_id);
+                        // shi = shi0 - (sa & b) - (sb & a)
+                        out_words.push((5u32 << 16) | 199u32); out_words.push(et); out_words.push(adj1); out_words.push(sa); out_words.push(b_id);
+                        out_words.push((5u32 << 16) | 199u32); out_words.push(et); out_words.push(adj2); out_words.push(sb); out_words.push(a_id);
+                        out_words.push((5u32 << 16) | 130u32); out_words.push(et); out_words.push(shi1); out_words.push(shi0); out_words.push(adj1);
+                        out_words.push((5u32 << 16) | 130u32); out_words.push(et); out_words.push(shi); out_words.push(shi1); out_words.push(adj2);
+                        (slo, shi)
+                    } else {
+                        (ulo, uhi)
+                    };
+                    out_words.push((5u32 << 16) | 80u32); // OpCompositeConstruct %st_ty %res_id %final_lo %final_hi
+                    out_words.push(st_ty); out_words.push(res_id); out_words.push(final_lo); out_words.push(final_hi);
+                    j += wc;
+                    continue;
+                }
+            }
+        }
+        out_words.extend_from_slice(&words[j..j + wc]);
+        j += wc;
+    }
+    out_words[3] = next_id;
+    let mut out_bytes = Vec::with_capacity(out_words.len() * 4);
+    for w in out_words {
+        out_bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    Some(out_bytes)
+}
+
 pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
     let vs_input_comps = extract_vs_input_components(spv_bytes);
     let step0 = sanitize_spv_extensions_and_barriers(spv_bytes);
@@ -2869,7 +3083,9 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
     let has_qf16 = step10.is_some();
     let after10 = step10.as_deref().unwrap_or(after9);
     let step11 = lower_iaddcarry_isubborrow_spirv(after10);
-    let parse_bytes = step11.as_deref().unwrap_or(after10);
+    let after11 = step11.as_deref().unwrap_or(after10);
+    let step12 = lower_mul_extended_spirv(after11);
+    let parse_bytes = step12.as_deref().unwrap_or(after11);
     let (mut min_signed_q, mut max_signed_q) = collect_atomic_minmax_signedness(parse_bytes);
     let opts = naga::front::spv::Options {
         adjust_coordinate_space: false,
