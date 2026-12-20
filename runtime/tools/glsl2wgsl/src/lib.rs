@@ -4329,7 +4329,7 @@ fn lower_std140_matcx2_spirv(spv_bytes: &[u8]) -> Option<Vec<u8>> {
     let mut ptr_info: HashMap<u32, (u32, u32)> = HashMap::new(); // ptr_ty -> (sc, pointee_ty)
     let mut var_ty: HashMap<u32, u32> = HashMap::new(); // var_id -> ptr_ty
     let mut const_u32: HashMap<u32, u32> = HashMap::new();
-    let mut mat_stride16: HashSet<(u32, u32)> = HashSet::new();
+    let mut mat_stride: HashMap<(u32, u32), u32> = HashMap::new();
     let mut row_major: HashSet<(u32, u32)> = HashSet::new();
     let mut next_id = words[3];
     let mut i = 5usize;
@@ -4373,17 +4373,17 @@ fn lower_std140_matcx2_spirv(spv_bytes: &[u8]) -> Option<Vec<u8>> {
                 let st = words[i + 1];
                 let mi = words[i + 2];
                 let dec = words[i + 3];
-                if dec == 7 && wc >= 5 && words[i + 4] == 16 { mat_stride16.insert((st, mi)); }
+                if dec == 7 && wc >= 5 && (words[i + 4] == 16 || words[i + 4] == 8) { mat_stride.insert((st, mi), words[i + 4]); }
                 else if dec == 4 { row_major.insert((st, mi)); }
             }
             _ => {}
         }
         i += wc;
     }
-    // Collect (struct_ty, member_idx) -> (mat_ty, col_vec_ty, cols, rows, is_row_major, outer_arr_chain)
+    // Collect (struct_ty, member_idx) -> (mat_ty, col_vec_ty, cols, rows, is_row_major, row_width, outer_arr_chain)
     // where outer_arr_chain is outermost-to-innermost Vec<(op, opt_len_val, opt_stride)>
-    let mut patched: HashMap<(u32, u32), (u32, u32, u32, u32, bool, Vec<(u32, Option<u32>, Option<u32>)>)> = HashMap::new();
-    for &(st, mi) in &mat_stride16 {
+    let mut patched: HashMap<(u32, u32), (u32, u32, u32, u32, bool, u32, Vec<(u32, Option<u32>, Option<u32>)>)> = HashMap::new();
+    for (&(st, mi), &stride) in &mat_stride {
         let is_rm = row_major.contains(&(st, mi));
         if let Some(mems) = struct_members.get(&st) {
             if let Some(&mty) = mems.get(mi as usize) {
@@ -4403,8 +4403,10 @@ fn lower_std140_matcx2_spirv(spv_bytes: &[u8]) -> Option<Vec<u8>> {
                 }
                 if ok {
                     if let Some(&(col_vec_ty, cols, rows)) = mat_info.get(&cur) {
-                        if (!is_rm && rows == 2) || is_rm {
-                            patched.insert((st, mi), (cur, col_vec_ty, cols, rows, is_rm, chain));
+                        if stride == 16 && ((!is_rm && rows == 2) || is_rm) {
+                            patched.insert((st, mi), (cur, col_vec_ty, cols, rows, is_rm, 4, chain));
+                        } else if stride == 8 && is_rm && cols == 2 {
+                            patched.insert((st, mi), (cur, col_vec_ty, cols, rows, true, 2, chain));
                         }
                     }
                 }
@@ -4415,10 +4417,12 @@ fn lower_std140_matcx2_spirv(spv_bytes: &[u8]) -> Option<Vec<u8>> {
     let f32_id = f32_ty?;
     let mut extra_decs: Vec<u32> = Vec::new();
     let mut extra_types: Vec<u32> = Vec::new();
-    // Always synthesize fresh u32/vec4f/constants inside extra_types (depending only on f32_id,
+    // Always synthesize fresh u32/vec2f/vec4f/constants inside extra_types (depending only on f32_id,
     // which precedes OpTypeStruct) so inserting extra_types before OpTypeStruct never forward-refs.
     let u32_id = next_id; next_id += 1;
     extra_types.extend_from_slice(&[(4 << 16) | 21, u32_id, 32, 0]);
+    let vec2f_id = next_id; next_id += 1;
+    extra_types.extend_from_slice(&[(4 << 16) | 23, vec2f_id, f32_id, 2]);
     let vec4f_id = next_id; next_id += 1;
     extra_types.extend_from_slice(&[(4 << 16) | 23, vec4f_id, f32_id, 4]);
     let f32_zero_id = next_id; next_id += 1;
@@ -4429,19 +4433,20 @@ fn lower_std140_matcx2_spirv(spv_bytes: &[u8]) -> Option<Vec<u8>> {
         extra_types.extend_from_slice(&[(4 << 16) | 43, u32_id, cid, v]);
         u32_const_ids.insert(v, cid);
     }
-    let mut arr_vec4_tys: HashMap<u32, u32> = HashMap::new(); // arr_len -> array<vec4f, arr_len>
+    let mut arr_vec_tys: HashMap<(u32, u32), u32> = HashMap::new(); // (row_width, arr_len) -> array<vec{2|4}f, arr_len>
     let mut member_new_ty: HashMap<(u32, u32), u32> = HashMap::new();
-    for (&(st, mi), &(_, _, cols, rows, is_rm, ref chain)) in &patched {
+    for (&(st, mi), &(_, _, cols, rows, is_rm, row_width, ref chain)) in &patched {
         let arr_len = if is_rm { rows } else { cols };
-        let inner_ty = *arr_vec4_tys.entry(arr_len).or_insert_with(|| {
+        let inner_ty = *arr_vec_tys.entry((row_width, arr_len)).or_insert_with(|| {
             let c_id = *u32_const_ids.entry(arr_len).or_insert_with(|| {
                 let id = next_id; next_id += 1;
                 extra_types.extend_from_slice(&[(4 << 16) | 43, u32_id, id, arr_len]);
                 id
             });
             let a_id = next_id; next_id += 1;
-            extra_types.extend_from_slice(&[(4 << 16) | 28, a_id, vec4f_id, c_id]);
-            extra_decs.extend_from_slice(&[(4 << 16) | 71, a_id, 6, 16]); // OpDecorate ArrayStride 16
+            let rv_ty = if row_width == 2 { vec2f_id } else { vec4f_id };
+            extra_types.extend_from_slice(&[(4 << 16) | 28, a_id, rv_ty, c_id]);
+            extra_decs.extend_from_slice(&[(4 << 16) | 71, a_id, 6, row_width * 4]); // OpDecorate ArrayStride 8 or 16
             a_id
         });
         let mut wrapped = inner_ty;
@@ -4465,13 +4470,13 @@ fn lower_std140_matcx2_spirv(spv_bytes: &[u8]) -> Option<Vec<u8>> {
         }
         member_new_ty.insert((st, mi), wrapped);
     }
-    let mut ptr_arr_tys: HashMap<(u32, u32), u32> = HashMap::new();
+    let mut ptr_arr_tys: HashMap<(u32, u32, u32), u32> = HashMap::new();
     let mut ptr_vec4_tys: HashMap<u32, u32> = HashMap::new();
     let mut ptr_f32_tys: HashMap<u32, u32> = HashMap::new();
     let mut ac_mat_ptrs: HashMap<u32, (u32, u32, u32, u32, u32)> = HashMap::new(); // ColMajor whole mat: (npt, mat_ty, arr_ty, v2_ty, cols)
     let mut ac_col_ptrs: HashMap<u32, (u32, u32)> = HashMap::new(); // ColMajor col: (npt, v2_ty)
-    let mut ac_rm_mat_ptrs: HashMap<u32, (u32, u32, u32, u32, u32, u32)> = HashMap::new(); // RowMajor whole mat: (npt, mat_ty, arr_ty, col_vec_ty, cols, rows)
-    let mut ac_rm_col_ptrs: HashMap<u32, (u32, u32, u32, u32, u32, usize, u32)> = HashMap::new(); // RowMajor col: (npt, arr_ty, col_vec_ty, rows, c_idx_id, trunc_len, ptr_f32_ty)
+    let mut ac_rm_mat_ptrs: HashMap<u32, (u32, u32, u32, u32, u32, u32, u32)> = HashMap::new(); // RowMajor whole mat: (npt, mat_ty, arr_ty, col_vec_ty, cols, rows, row_width)
+    let mut ac_rm_col_ptrs: HashMap<u32, (u32, u32, u32, u32, u32, usize, u32, u32)> = HashMap::new(); // RowMajor col: (npt, arr_ty, col_vec_ty, rows, c_idx_id, trunc_len, pf32, row_vec_ty)
     let mut ac_rm_elem_swap: HashMap<u32, usize> = HashMap::new(); // RowMajor scalar elem: index offset in words[j+4..] to swap (c, r) -> (r, c)
     let mut val_ptr_ty: HashMap<u32, u32> = var_ty.clone();
     let mut k = 5usize;
@@ -4489,7 +4494,7 @@ fn lower_std140_matcx2_spirv(spv_bytes: &[u8]) -> Option<Vec<u8>> {
                     for (step, &idx_id) in idxs.iter().enumerate() {
                         if let Some(mems) = struct_members.get(&cur_ty) {
                             if let Some(&mi) = const_u32.get(&idx_id) {
-                                if let Some(&(mat_ty, col_vec_ty, cols, rows, is_rm, ref chain)) = patched.get(&(cur_ty, mi)) {
+                                if let Some(&(mat_ty, col_vec_ty, cols, rows, is_rm, row_width, ref chain)) = patched.get(&(cur_ty, mi)) {
                                     let depth = chain.len();
                                     let after_member = idxs.len() - 1 - step;
                                     if after_member >= depth {
@@ -4497,8 +4502,8 @@ fn lower_std140_matcx2_spirv(spv_bytes: &[u8]) -> Option<Vec<u8>> {
                                         let rem = after_member - depth;
                                         if !is_rm {
                                             if rem == 0 {
-                                                let arr_ty = arr_vec4_tys[&cols];
-                                                let npt = *ptr_arr_tys.entry((sc, cols)).or_insert_with(|| {
+                                                let arr_ty = arr_vec_tys[&(4, cols)];
+                                                let npt = *ptr_arr_tys.entry((sc, 4, cols)).or_insert_with(|| {
                                                     let id = next_id; next_id += 1;
                                                     extra_types.extend_from_slice(&[(4 << 16) | 32, id, sc, arr_ty]);
                                                     id
@@ -4513,16 +4518,17 @@ fn lower_std140_matcx2_spirv(spv_bytes: &[u8]) -> Option<Vec<u8>> {
                                                 ac_col_ptrs.insert(res_id, (npt, col_vec_ty));
                                             }
                                         } else {
-                                            let arr_ty = arr_vec4_tys[&rows];
+                                            let arr_ty = arr_vec_tys[&(row_width, rows)];
+                                            let rv_ty = if row_width == 2 { vec2f_id } else { vec4f_id };
                                             if rem == 0 {
-                                                let npt = *ptr_arr_tys.entry((sc, rows)).or_insert_with(|| {
+                                                let npt = *ptr_arr_tys.entry((sc, row_width, rows)).or_insert_with(|| {
                                                     let id = next_id; next_id += 1;
                                                     extra_types.extend_from_slice(&[(4 << 16) | 32, id, sc, arr_ty]);
                                                     id
                                                 });
-                                                ac_rm_mat_ptrs.insert(res_id, (npt, mat_ty, arr_ty, col_vec_ty, cols, rows));
+                                                ac_rm_mat_ptrs.insert(res_id, (npt, mat_ty, arr_ty, col_vec_ty, cols, rows, row_width));
                                             } else if rem == 1 {
-                                                let npt = *ptr_arr_tys.entry((sc, rows)).or_insert_with(|| {
+                                                let npt = *ptr_arr_tys.entry((sc, row_width, rows)).or_insert_with(|| {
                                                     let id = next_id; next_id += 1;
                                                     extra_types.extend_from_slice(&[(4 << 16) | 32, id, sc, arr_ty]);
                                                     id
@@ -4532,7 +4538,7 @@ fn lower_std140_matcx2_spirv(spv_bytes: &[u8]) -> Option<Vec<u8>> {
                                                     extra_types.extend_from_slice(&[(4 << 16) | 32, id, sc, f32_id]);
                                                     id
                                                 });
-                                                ac_rm_col_ptrs.insert(res_id, (npt, arr_ty, col_vec_ty, rows, idxs[mat_step + 1], 4 + mat_step + 1, pf32));
+                                                ac_rm_col_ptrs.insert(res_id, (npt, arr_ty, col_vec_ty, rows, idxs[mat_step + 1], 4 + mat_step + 1, pf32, rv_ty));
                                             } else if rem == 2 {
                                                 ac_rm_elem_swap.insert(res_id, mat_step + 1);
                                             }
@@ -4621,7 +4627,7 @@ fn lower_std140_matcx2_spirv(spv_bytes: &[u8]) -> Option<Vec<u8>> {
                 j += wc;
                 continue;
             }
-            if let Some(&(npt, _, _, _, _, trunc_len, _)) = ac_rm_col_ptrs.get(&res_id) {
+            if let Some(&(npt, _, _, _, _, trunc_len, _, _)) = ac_rm_col_ptrs.get(&res_id) {
                 let mut inst = words[j..j + trunc_len].to_vec();
                 inst[0] = ((trunc_len as u32) << 16) | op;
                 inst[1] = npt;
@@ -4664,7 +4670,7 @@ fn lower_std140_matcx2_spirv(spv_bytes: &[u8]) -> Option<Vec<u8>> {
                 j += wc;
                 continue;
             }
-            if let Some(&(_, mat_ty, arr_ty, col_vec_ty, cols, rows)) = ac_rm_mat_ptrs.get(&ptr_id) {
+            if let Some(&(_, mat_ty, arr_ty, col_vec_ty, cols, rows, _)) = ac_rm_mat_ptrs.get(&ptr_id) {
                 let tmp_arr = next_id; next_id += 1;
                 out_words.extend_from_slice(&[(4 << 16) | 61, arr_ty, tmp_arr, ptr_id]);
                 let mut col_ids = Vec::with_capacity(cols as usize);
@@ -4687,7 +4693,7 @@ fn lower_std140_matcx2_spirv(spv_bytes: &[u8]) -> Option<Vec<u8>> {
                 j += wc;
                 continue;
             }
-            if let Some(&(_, arr_ty, col_vec_ty, rows, c_idx_id, _, _)) = ac_rm_col_ptrs.get(&ptr_id) {
+            if let Some(&(_, arr_ty, col_vec_ty, rows, c_idx_id, _, _, rv_ty)) = ac_rm_col_ptrs.get(&ptr_id) {
                 let tmp_arr = next_id; next_id += 1;
                 out_words.extend_from_slice(&[(4 << 16) | 61, arr_ty, tmp_arr, ptr_id]);
                 let mut elem_ids = Vec::with_capacity(rows as usize);
@@ -4702,10 +4708,10 @@ fn lower_std140_matcx2_spirv(spv_bytes: &[u8]) -> Option<Vec<u8>> {
                 }
                 if elem_ids.is_empty() {
                     for r in 0..rows {
-                        let v4_id = next_id; next_id += 1;
+                        let rv_id = next_id; next_id += 1;
                         let e_id = next_id; next_id += 1;
-                        out_words.extend_from_slice(&[(5 << 16) | 81, vec4f_id, v4_id, tmp_arr, r]);
-                        out_words.extend_from_slice(&[(5 << 16) | 77, f32_id, e_id, v4_id, c_idx_id]); // OpVectorExtractDynamic
+                        out_words.extend_from_slice(&[(5 << 16) | 81, rv_ty, rv_id, tmp_arr, r]);
+                        out_words.extend_from_slice(&[(5 << 16) | 77, f32_id, e_id, rv_id, c_idx_id]); // OpVectorExtractDynamic
                         elem_ids.push(e_id);
                     }
                 }
@@ -4749,7 +4755,7 @@ fn lower_std140_matcx2_spirv(spv_bytes: &[u8]) -> Option<Vec<u8>> {
                 j += wc;
                 continue;
             }
-            if let Some(&(_, _, arr_ty, _, cols, rows)) = ac_rm_mat_ptrs.get(&ptr_id) {
+            if let Some(&(_, _, arr_ty, _, cols, rows, row_width)) = ac_rm_mat_ptrs.get(&ptr_id) {
                 let mut row_ids = Vec::with_capacity(rows as usize);
                 for r in 0..rows {
                     let mut comps = [f32_zero_id; 4];
@@ -4758,9 +4764,13 @@ fn lower_std140_matcx2_spirv(spv_bytes: &[u8]) -> Option<Vec<u8>> {
                         out_words.extend_from_slice(&[(6 << 16) | 81, f32_id, e_id, obj_id, c, r]);
                         comps[c as usize] = e_id;
                     }
-                    let rv4 = next_id; next_id += 1;
-                    out_words.extend_from_slice(&[(7 << 16) | 80, vec4f_id, rv4, comps[0], comps[1], comps[2], comps[3]]);
-                    row_ids.push(rv4);
+                    let rv = next_id; next_id += 1;
+                    if row_width == 2 {
+                        out_words.extend_from_slice(&[(5 << 16) | 80, vec2f_id, rv, comps[0], comps[1]]);
+                    } else {
+                        out_words.extend_from_slice(&[(7 << 16) | 80, vec4f_id, rv, comps[0], comps[1], comps[2], comps[3]]);
+                    }
+                    row_ids.push(rv);
                 }
                 let arr_val = next_id; next_id += 1;
                 let mut ca = vec![(((3 + rows) << 16) | 80), arr_ty, arr_val];
@@ -4770,7 +4780,7 @@ fn lower_std140_matcx2_spirv(spv_bytes: &[u8]) -> Option<Vec<u8>> {
                 j += wc;
                 continue;
             }
-            if let Some(&(_, _, _, rows, c_idx_id, _, pf32)) = ac_rm_col_ptrs.get(&ptr_id) {
+            if let Some(&(_, _, _, rows, c_idx_id, _, pf32, _)) = ac_rm_col_ptrs.get(&ptr_id) {
                 for r in 0..rows {
                     let r_cid = u32_const_ids[&r];
                     let e_ptr = next_id; next_id += 1;
