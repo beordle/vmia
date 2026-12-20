@@ -6936,6 +6936,33 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
             ep.function.body = new_body;
         }
     }
+    // Normalize depth-comparison ImageSample levels: WGSL textureSampleCompare only allows
+    // SampleLevel::Auto (fragment) or SampleLevel::Zero (any stage), rejecting Bias/Exact/Gradient
+    // with InvalidDepthSampleLevel.
+    {
+        let is_frag_module = module.entry_points.iter().any(|e| e.stage == ShaderStage::Fragment);
+        let norm_depth_sample = |func: &mut naga::Function, allow_auto: bool| {
+            for (_, expr) in func.expressions.iter_mut() {
+                if let naga::Expression::ImageSample { depth_ref: Some(_), ref mut level, .. } = *expr {
+                    match *level {
+                        naga::SampleLevel::Auto | naga::SampleLevel::Zero => {}
+                        naga::SampleLevel::Exact(_) => {
+                            *level = naga::SampleLevel::Zero;
+                        }
+                        naga::SampleLevel::Bias(_) | naga::SampleLevel::Gradient { .. } => {
+                            *level = if allow_auto { naga::SampleLevel::Auto } else { naga::SampleLevel::Zero };
+                        }
+                    }
+                }
+            }
+        };
+        for (_, func) in module.functions.iter_mut() {
+            norm_depth_sample(func, is_frag_module);
+        }
+        for ep in module.entry_points.iter_mut() {
+            norm_depth_sample(&mut ep.function, ep.stage == ShaderStage::Fragment);
+        }
+    }
     // Naga's WGSL writer names unnamed SPIR-V helper functions `fn function(...)`, which shadows
     // WGSL's `function` address-space identifier in `ptr<function, T>` and triggers a Tint
     // cyclic-dependency parse error. Give unnamed / colliding helper functions safe names.
