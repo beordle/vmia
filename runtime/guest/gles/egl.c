@@ -257,7 +257,7 @@ EGL_EXPORT const char *eglQueryString(EGLDisplay dpy, EGLint name) {
     case EGL_VERSION: return "1.5 vmia-gles";
     case EGL_CLIENT_APIS: return "OpenGL OpenGL_ES";
     case EGL_EXTENSIONS:
-        return "EGL_KHR_no_config_context EGL_KHR_surfaceless_context EGL_MESA_platform_surfaceless EGL_KHR_platform_wayland EGL_EXT_platform_wayland EGL_EXT_platform_base";
+        return "EGL_KHR_no_config_context EGL_KHR_surfaceless_context EGL_MESA_platform_surfaceless EGL_KHR_platform_wayland EGL_EXT_platform_wayland EGL_EXT_platform_base EGL_EXT_client_extensions EGL_KHR_client_get_all_proc_addresses EGL_KHR_get_all_proc_addresses EGL_KHR_create_context";
     default:
         last_error = EGL_BAD_PARAMETER;
         return NULL;
@@ -353,6 +353,17 @@ EGL_EXPORT EGLBoolean eglGetConfigAttrib(EGLDisplay dpy, EGLConfig config, EGLin
     case 0x3028 /* EGL_CONFIG_ID */: *value = 1; break;
     case 0x3033 /* EGL_SURFACE_TYPE */: *value = 0x0001 | 0x0004 /* PBUFFER|WINDOW */; break;
     case 0x3040 /* EGL_RENDERABLE_TYPE */: *value = 0x0004 | 0x0008 | 0x0040 /* ES2|OPENGL|ES3 */; break;
+    case 0x3034 /* EGL_TRANSPARENT_TYPE */: *value = 0x3038 /* EGL_NONE */; break;
+    case 0x303F /* EGL_COLOR_BUFFER_TYPE */: *value = 0x308E /* EGL_RGB_BUFFER */; break;
+    case 0x302C /* EGL_MAX_PBUFFER_WIDTH */:
+    case 0x302A /* EGL_MAX_PBUFFER_HEIGHT */: *value = 4096; break;
+    case 0x302B /* EGL_MAX_PBUFFER_PIXELS */: *value = 4096 * 4096; break;
+    case 0x302D /* EGL_NATIVE_RENDERABLE */: *value = 1; break;
+    case 0x3039 /* EGL_BIND_TO_TEXTURE_RGB */:
+    case 0x303A /* EGL_BIND_TO_TEXTURE_RGBA */: *value = 1; break;
+    case 0x303B /* EGL_MIN_SWAP_INTERVAL */: *value = 0; break;
+    case 0x303C /* EGL_MAX_SWAP_INTERVAL */: *value = 1; break;
+    case 0x3042 /* EGL_CONFORMANT */: *value = 0x0004 | 0x0008 | 0x0040; break;
     default: *value = 0; break;
     }
     last_error = EGL_SUCCESS;
@@ -507,6 +518,29 @@ EGL_EXPORT void *eglGetProcAddress(const char *name) {
     if (gles_streq(name, "eglGetPlatformDisplayEXT")) return (void *)eglGetPlatformDisplayEXT;
     if (gles_streq(name, "eglCreatePlatformWindowSurface")) return (void *)eglCreatePlatformWindowSurface;
     if (gles_streq(name, "eglCreatePlatformWindowSurfaceEXT")) return (void *)eglCreatePlatformWindowSurfaceEXT;
+    static const struct { const char *n; void *fn; } egl_core[] = {
+        {"eglGetError", (void *)eglGetError},
+        {"eglGetDisplay", (void *)eglGetDisplay},
+        {"eglInitialize", (void *)eglInitialize},
+        {"eglTerminate", (void *)eglTerminate},
+        {"eglQueryString", (void *)eglQueryString},
+        {"eglBindAPI", (void *)eglBindAPI},
+        {"eglChooseConfig", (void *)eglChooseConfig},
+        {"eglGetConfigs", (void *)eglGetConfigs},
+        {"eglGetConfigAttrib", (void *)eglGetConfigAttrib},
+        {"eglCreateWindowSurface", (void *)eglCreateWindowSurface},
+        {"eglCreatePbufferSurface", (void *)eglCreatePbufferSurface},
+        {"eglDestroySurface", (void *)eglDestroySurface},
+        {"eglCreateContext", (void *)eglCreateContext},
+        {"eglDestroyContext", (void *)eglDestroyContext},
+        {"eglMakeCurrent", (void *)eglMakeCurrent},
+        {"eglGetCurrentContext", (void *)eglGetCurrentContext},
+        {"eglSwapBuffers", (void *)eglSwapBuffers},
+        {"eglSwapInterval", (void *)eglSwapInterval},
+        {"eglGetProcAddress", (void *)eglGetProcAddress},
+    };
+    for (size_t i = 0; i < sizeof(egl_core) / sizeof(egl_core[0]); ++i)
+        if (gles_streq(name, egl_core[i].n)) return egl_core[i].fn;
     return vmia_gles_lookup_proc(name);
 }
 

@@ -3592,6 +3592,94 @@ static int restore_lazy_toc(KernelSnapshotRestore *restore, RestoreState *state,
         free(entries);
         return FAIL(restore, in->error, "damaged lazy TOC");
     }
+    if (version == 1) {
+        const SnapshotSession *sess = restore->session;
+        if (!sess || !sess->cold_pool_size) {
+            free(entries);
+            return FAIL(restore, -LINUX_EINVAL, "lazy TOC v1 requires session cold pool");
+        }
+        if (restore->lazy) {
+            for (uint32_t i = 0; i < count; ++i) {
+                const LazyTocEntry *e = &entries[i];
+                if (e->rel_off > sess->cold_pool_size || e->comp_len > sess->cold_pool_size - e->rel_off) {
+                    free(entries);
+                    return FAIL(restore, -LINUX_EINVAL, "lazy TOC v1 entry out of cold pool bounds");
+                }
+                int err = snapshot_lazy_add(restore->lazy, e->start, e->raw_len, sess->cold_pool_offset + e->rel_off,
+                                            e->comp_len, e->codec, e->shared, NULL);
+                if (err) {
+                    free(entries);
+                    return FAIL(restore, err, "cannot register lazy TOC v1 memory at 0x%llx",
+                                (unsigned long long)e->start);
+                }
+            }
+            free(entries);
+            return 0;
+        }
+        unsigned char *comp_buf = NULL, *raw_buf = NULL;
+        size_t comp_cap = 0, raw_cap = 0;
+        int err = 0;
+        for (uint32_t i = 0; i < count && !err; ++i) {
+            const LazyTocEntry *e = &entries[i];
+            if (e->rel_off > sess->cold_pool_size || e->comp_len > sess->cold_pool_size - e->rel_off) {
+                err = FAIL(restore, -LINUX_EINVAL, "lazy TOC v1 entry out of cold pool bounds");
+                break;
+            }
+            int wipe = 0, found = 0;
+            for (size_t r = 0; r < state->region_count; ++r) {
+                if (region_holds(state->regions[r], e->start, e->raw_len)) {
+                    wipe = (state->regions[r].permissions & GUEST_WIPEONFORK) != 0;
+                    found = 1;
+                    break;
+                }
+            }
+            if (!found) {
+                err = FAIL(restore, -LINUX_EINVAL, "lazy TOC v1 memory at 0x%llx outside mappings",
+                           (unsigned long long)e->start);
+                break;
+            }
+            if (wipe) continue;
+            const unsigned char *src_ptr = NULL;
+            if (sess->cold_pool_data) {
+                src_ptr = sess->cold_pool_data + e->rel_off;
+            } else if (sess->cold_pool_source && sess->cold_pool_source->read) {
+                if (e->comp_len > comp_cap) {
+                    unsigned char *g = realloc(comp_buf, e->comp_len);
+                    if (!g) { err = FAIL(restore, -LINUX_ENOMEM, "out of memory"); break; }
+                    comp_buf = g; comp_cap = e->comp_len;
+                }
+                err = sess->cold_pool_source->read(sess->cold_pool_source->context,
+                                                   sess->cold_pool_offset + e->rel_off, e->comp_len, comp_buf);
+                if (err) { err = FAIL(restore, err, "cannot read cold pool chunk"); break; }
+                src_ptr = comp_buf;
+            } else {
+                err = FAIL(restore, -LINUX_EINVAL, "no cold pool data source");
+                break;
+            }
+            if (e->codec == SNAPSHOT_LAZY_CODEC_RAW) {
+                if (e->comp_len != e->raw_len) { err = FAIL(restore, -LINUX_EINVAL, "bad raw cold chunk"); break; }
+                forget_origin(restore, e->start, e->raw_len);
+                guest_memory_write(restore->memory->memory, e->start, src_ptr, e->raw_len);
+            } else if (e->codec == SNAPSHOT_LAZY_CODEC_LZ4) {
+                if (e->raw_len > raw_cap) {
+                    unsigned char *g = realloc(raw_buf, e->raw_len);
+                    if (!g) { err = FAIL(restore, -LINUX_ENOMEM, "out of memory"); break; }
+                    raw_buf = g; raw_cap = e->raw_len;
+                }
+                err = snapshot_lz4_decompress(src_ptr, e->comp_len, raw_buf, e->raw_len);
+                if (err) { err = FAIL(restore, err, "cannot decompress cold pool chunk"); break; }
+                forget_origin(restore, e->start, e->raw_len);
+                guest_memory_write(restore->memory->memory, e->start, raw_buf, e->raw_len);
+            } else {
+                err = FAIL(restore, -LINUX_ENOTSUP, "unsupported cold pool codec %u", e->codec);
+                break;
+            }
+        }
+        free(comp_buf);
+        free(raw_buf);
+        free(entries);
+        return err;
+    }
     state->lazy_toc = entries;
     state->lazy_toc_count = count;
     return 0;
@@ -3732,7 +3820,7 @@ static const struct {
     {SNAPSHOT_CAMERA, 1, "camera slot", restore_camera},
     {SNAPSHOT_SYSV_IPC, 1, "System V IPC namespace", restore_sysv},
     {SNAPSHOT_FILE_LOCK, 0, "file locks", restore_file_lock},
-    {SNAPSHOT_LAZY_TOC, 0, "lazy TOC", restore_lazy_toc},
+    {SNAPSHOT_LAZY_TOC, 1, "lazy TOC", restore_lazy_toc},
     {SNAPSHOT_COLD_BLOB, 0, "cold pages", restore_cold_blob},
     {SNAPSHOT_DARWIN_PROCESS, 5, "darwin process", restore_darwin_process},
     {SNAPSHOT_DARWIN_CHANNELS, 2, "darwin channels", restore_darwin_channels},

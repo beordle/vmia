@@ -100,6 +100,8 @@ enum {
     // string prefix, string url. A restore ignores it; `vmia restore` without --root fetches a root
     // pack from it (refactor/11-snapshot.md, "根从哪里来").
     SNAPSHOT_ROOT_SOURCE = 33,
+    // Session-level content-addressed cold-page payload pool referenced by SNAPSHOT_LAZY_TOC v1.
+    SNAPSHOT_SESSION_COLD_POOL = 34,
     // Section 14 is the first record in a session envelope, or the System V
     // namespace inside a process image, which always starts with SNAPSHOT_HEADER.
     SNAPSHOT_SYSV_IPC = 14,
@@ -183,6 +185,10 @@ typedef struct {
     unsigned members, objects;
     SnapshotMember member[SNAPSHOT_SESSION_LIMIT];
     SnapshotSessionObject object[SNAPSHOT_SESSION_OBJECT_LIMIT];
+    const unsigned char *cold_pool_data;
+    const struct SnapshotSource *cold_pool_source;
+    uint64_t cold_pool_offset;
+    uint64_t cold_pool_size;
 } SnapshotSession;
 
 typedef struct {

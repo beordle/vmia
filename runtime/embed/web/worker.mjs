@@ -421,7 +421,7 @@ onmessage = async ({data}) => {
     const rootfsPath = data.rootfsUrl || 'rootfs.pack';
     const useLazyRoot = Boolean(data.restore || data.lazyRoot === '1' || data.lazyRoot === true) && data.lazyRoot !== 'off';
     const pack = useLazyRoot || data.load ? null : fetchPack(rootfsPath, 'the root file system');
-    const manifest = aot.enabled && !data.restore && !data.load ? fetchJson('rootfs.aot.json').catch(() => null) : null;
+    const manifest = aot.enabled && !data.load ? fetchJson('rootfs.aot.json').catch(() => null) : null;
     const canMt = typeof SharedArrayBuffer !== 'undefined' &&
       (typeof crossOriginIsolated === 'undefined' || crossOriginIsolated);
     const wasm = canMt
@@ -506,7 +506,7 @@ onmessage = async ({data}) => {
       desktop.input({type: 'screen', width: data.width, height: data.height, ratio: data.ratio || 1});
       vmia.screen(data.width, data.height);
     }
-    const taking = aot.enabled && !data.restore && !data.postcopy ? takeImages(wasm, manifest) : null;
+    const taking = aot.enabled && !data.postcopy ? takeImages(wasm, manifest) : null;
     trail('vmia.wasm instantiated');
     if (useLazyRoot) {
       const rootReader = await createCosRangeReader(rootfsPath);
@@ -582,7 +582,7 @@ onmessage = async ({data}) => {
     if (data.restore) {
       const canSab = Boolean(data.isolated && typeof SharedArrayBuffer === 'function');
       postMessage({type: 'status', text: `Restoring ${data.restore} lazily over HTTP 206 Range${canSab ? '' : ' (async no-SAB)'}…`});
-      const restoreArgs = ['restore', '--lazy', '--remap', '/', '--remap', '/tmp', '--root', 'rootfs', 'cos://snap'];
+      const restoreArgs = ['restore', ...(isDesktop ? ['--gui'] : []), ...gpu, ...audio, '--lazy', '--remap', '/', '--remap', '/tmp', '--root', 'rootfs', 'cos://snap'];
       let snapSize = 0;
       let reqLabel = '';
       if (canSab) {
@@ -599,7 +599,7 @@ onmessage = async ({data}) => {
         });
         reqLabel = ' (async no-SAB)';
       }
-      const running = vmia.run(restoreArgs, {stdin: true});
+      const running = vmia.run(restoreArgs, isDesktop ? {} : {stdin: true});
       const ms = (performance.now() - began).toFixed(0);
       postMessage({
         type: 'ready',
