@@ -9538,6 +9538,205 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
             }
         }
     }
+    // Lower non-empty switch fall-through cases (which Naga 24's WGSL writer rejects with
+    // `Unimplemented("fall-through switch case block")`) by cloning the subsequent non-empty
+    // case body with freshly allocated expression handles (so Naga's WGSL writer emits fresh
+    // `let _eN` bindings in each switch arm rather than referencing an out-of-scope sibling arm).
+    fn collect_emits(block: &naga::Block, out: &mut Vec<naga::Handle<naga::Expression>>) {
+        for stmt in block.iter() {
+            match stmt {
+                naga::Statement::Emit(range) => {
+                    for h in range.clone() {
+                        if !out.contains(&h) { out.push(h); }
+                    }
+                }
+                naga::Statement::Block(b) => collect_emits(b, out),
+                naga::Statement::If { accept, reject, .. } => {
+                    collect_emits(accept, out);
+                    collect_emits(reject, out);
+                }
+                naga::Statement::Loop { body, continuing, .. } => {
+                    collect_emits(body, out);
+                    collect_emits(continuing, out);
+                }
+                naga::Statement::Switch { cases, .. } => {
+                    for c in cases { collect_emits(&c.body, out); }
+                }
+                _ => {}
+            }
+        }
+    }
+    fn remap_expr_handles(e: &mut naga::Expression, map: &std::collections::HashMap<naga::Handle<naga::Expression>, naga::Handle<naga::Expression>>) {
+        let rm = |h: &mut naga::Handle<naga::Expression>| {
+            if let Some(&nh) = map.get(h) { *h = nh; }
+        };
+        match e {
+            naga::Expression::Compose { components, .. } => { for c in components.iter_mut() { rm(c); } }
+            naga::Expression::Access { base, index } => { rm(base); rm(index); }
+            naga::Expression::AccessIndex { base, .. }
+            | naga::Expression::Splat { value: base, .. }
+            | naga::Expression::Swizzle { vector: base, .. }
+            | naga::Expression::Load { pointer: base }
+            | naga::Expression::Unary { expr: base, .. }
+            | naga::Expression::Relational { argument: base, .. }
+            | naga::Expression::As { expr: base, .. }
+            | naga::Expression::Derivative { expr: base, .. }
+            | naga::Expression::ArrayLength(base) => rm(base),
+            naga::Expression::Binary { left, right, .. } => { rm(left); rm(right); }
+            naga::Expression::Select { condition, accept, reject } => { rm(condition); rm(accept); rm(reject); }
+            naga::Expression::Math { arg, arg1, arg2, arg3, .. } => {
+                rm(arg);
+                if let Some(a) = arg1 { rm(a); }
+                if let Some(a) = arg2 { rm(a); }
+                if let Some(a) = arg3 { rm(a); }
+            }
+            naga::Expression::ImageSample { image, sampler, coordinate, array_index, offset, level, depth_ref, .. } => {
+                rm(image); rm(sampler); rm(coordinate);
+                if let Some(a) = array_index { rm(a); }
+                if let Some(o) = offset { rm(o); }
+                if let Some(d) = depth_ref { rm(d); }
+                match level {
+                    naga::SampleLevel::Exact(x) | naga::SampleLevel::Bias(x) => rm(x),
+                    naga::SampleLevel::Gradient { x, y } => { rm(x); rm(y); }
+                    _ => {}
+                }
+            }
+            naga::Expression::ImageLoad { image, coordinate, array_index, sample, level } => {
+                rm(image); rm(coordinate);
+                if let Some(a) = array_index { rm(a); }
+                if let Some(s) = sample { rm(s); }
+                if let Some(l) = level { rm(l); }
+            }
+            naga::Expression::ImageQuery { image, query } => {
+                rm(image);
+                if let naga::ImageQuery::Size { level: Some(l) } = query { rm(l); }
+            }
+            _ => {}
+        }
+    }
+    fn clone_block_remapped(
+        src: &naga::Block,
+        map: &std::collections::HashMap<naga::Handle<naga::Expression>, naga::Handle<naga::Expression>>,
+    ) -> naga::Block {
+        let rm = |h: naga::Handle<naga::Expression>| -> naga::Handle<naga::Expression> {
+            map.get(&h).copied().unwrap_or(h)
+        };
+        let mut dst = naga::Block::new();
+        for (stmt, span) in src.span_iter() {
+            let sp = *span;
+            match stmt {
+                naga::Statement::Emit(range) => {
+                    for h in range.clone() {
+                        let nh = rm(h);
+                        dst.push(naga::Statement::Emit(naga::Range::new_from_bounds(nh, nh)), sp);
+                    }
+                }
+                naga::Statement::Block(b) => dst.push(naga::Statement::Block(clone_block_remapped(b, map)), sp),
+                naga::Statement::If { condition, accept, reject } => dst.push(naga::Statement::If {
+                    condition: rm(*condition),
+                    accept: clone_block_remapped(accept, map),
+                    reject: clone_block_remapped(reject, map),
+                }, sp),
+                naga::Statement::Switch { selector, cases } => dst.push(naga::Statement::Switch {
+                    selector: rm(*selector),
+                    cases: cases.iter().map(|c| naga::SwitchCase {
+                        value: c.value,
+                        body: clone_block_remapped(&c.body, map),
+                        fall_through: c.fall_through,
+                    }).collect(),
+                }, sp),
+                naga::Statement::Loop { body, continuing, break_if } => dst.push(naga::Statement::Loop {
+                    body: clone_block_remapped(body, map),
+                    continuing: clone_block_remapped(continuing, map),
+                    break_if: break_if.map(rm),
+                }, sp),
+                naga::Statement::Store { pointer, value } => dst.push(naga::Statement::Store {
+                    pointer: rm(*pointer),
+                    value: rm(*value),
+                }, sp),
+                naga::Statement::Return { value } => dst.push(naga::Statement::Return { value: value.map(rm) }, sp),
+                naga::Statement::Call { function, arguments, result } => dst.push(naga::Statement::Call {
+                    function: *function,
+                    arguments: arguments.iter().map(|&a| rm(a)).collect(),
+                    result: result.map(rm),
+                }, sp),
+                naga::Statement::ImageStore { image, coordinate, array_index, value } => dst.push(naga::Statement::ImageStore {
+                    image: rm(*image),
+                    coordinate: rm(*coordinate),
+                    array_index: array_index.map(rm),
+                    value: rm(*value),
+                }, sp),
+                naga::Statement::Atomic { pointer, fun, value, result } => dst.push(naga::Statement::Atomic {
+                    pointer: rm(*pointer),
+                    fun: *fun,
+                    value: rm(*value),
+                    result: result.map(rm),
+                }, sp),
+                other => dst.push(other.clone(), sp),
+            }
+        }
+        dst
+    }
+    fn lower_switch_fallthrough(block: &mut naga::Block, exprs: &mut naga::Arena<naga::Expression>) {
+        let old = std::mem::take(block);
+        for (mut stmt, span) in old.span_into_iter() {
+            match &mut stmt {
+                naga::Statement::Block(b) => lower_switch_fallthrough(b, exprs),
+                naga::Statement::If { accept, reject, .. } => {
+                    lower_switch_fallthrough(accept, exprs);
+                    lower_switch_fallthrough(reject, exprs);
+                }
+                naga::Statement::Loop { body, continuing, .. } => {
+                    lower_switch_fallthrough(body, exprs);
+                    lower_switch_fallthrough(continuing, exprs);
+                }
+                naga::Statement::Switch { cases, .. } => {
+                    for c in cases.iter_mut() {
+                        lower_switch_fallthrough(&mut c.body, exprs);
+                    }
+                    let n = cases.len();
+                    for i in (0..n).rev() {
+                        if cases[i].fall_through && !cases[i].body.is_empty() {
+                            let mut j = i + 1;
+                            while j < n && cases[j].body.is_empty() && cases[j].fall_through {
+                                j += 1;
+                            }
+                            if j < n && !cases[j].body.is_empty() {
+                                let mut emitted: Vec<naga::Handle<naga::Expression>> = Vec::new();
+                                collect_emits(&cases[j].body, &mut emitted);
+                                emitted.sort_by_key(|h| h.index());
+                                let mut map: std::collections::HashMap<naga::Handle<naga::Expression>, naga::Handle<naga::Expression>> = std::collections::HashMap::new();
+                                for old_h in emitted {
+                                    let sp = exprs.get_span(old_h);
+                                    let mut ne = exprs[old_h].clone();
+                                    remap_expr_handles(&mut ne, &map);
+                                    let new_h = exprs.append(ne, sp);
+                                    map.insert(old_h, new_h);
+                                }
+                                let cloned = clone_block_remapped(&cases[j].body, &map);
+                                for (s, sp) in cloned.span_into_iter() {
+                                    cases[i].body.push(s, sp);
+                                }
+                            }
+                            cases[i].fall_through = false;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            block.push(stmt, span);
+        }
+    }
+    for (_, f) in module.functions.iter_mut() {
+        let mut body = std::mem::take(&mut f.body);
+        lower_switch_fallthrough(&mut body, &mut f.expressions);
+        f.body = body;
+    }
+    for ep in module.entry_points.iter_mut() {
+        let mut body = std::mem::take(&mut ep.function.body);
+        lower_switch_fallthrough(&mut body, &mut ep.function.expressions);
+        ep.function.body = body;
+    }
     let mut validator = Validator::new(ValidationFlags::all(), Capabilities::all());
     let info = match validator.validate(&module) {
         Ok(i) => i,
