@@ -31,6 +31,7 @@ enum {
     CA_MIG_REGISTER_CLIENT = 0x9d0a,   // 40202 -> 40302
     CA_MIG_CREATE_CONTEXT = 0x9d10,    // 40208 -> 40308
     CA_MIG_GET_CLIENT_INFO = 0x9d11,   // 40209 -> 40309
+    CA_MIG_GET_DISPLAYS = 0x9d27,      // 40231 -> 40331
     CA_MIG_QUERY_LIMITS_A = 0x9d3d,    // 40253 -> 40353
     CA_MIG_QUERY_LIMITS_B = 0x9d50,    // 40272 -> 40372
     WS_VIRTUAL_DISPLAY_GEN = 1,
@@ -1153,6 +1154,48 @@ int darwin_carenderserver_rpc(KernelTask *task, uint64_t send_address,
         memcpy(reply + 72, &pd1, sizeof(pd1));
         put_ndr(reply + 84);
         msg_size = 112;
+    } else if (id == CA_MIG_GET_DISPLAYS) {
+        // _CASGetDisplays (40231 -> 40331, 56 bytes): 1 OOL descriptor holding a CFPropertyList array
+        // of display dictionaries + NDR + uint32_t data_len (matching ool.size).
+        static const char kDisplaysPlist[] =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+            "<plist version=\"1.0\"><array><dict>"
+            "<key>kCADisplayClonedFrameCount</key><integer>0</integer>"
+            "<key>kCADisplayDeviceName</key><string>primary</string>"
+            "<key>kCADisplayDirtyFrameCount</key><integer>1</integer>"
+            "<key>kCADisplayFrameCount</key><integer>1</integer>"
+            "<key>kCADisplayId</key><integer>1</integer>"
+            "<key>kCADisplayName</key><string>LCD</string>"
+            "<key>kCADisplaySkippedClonedFrameCount</key><integer>0</integer>"
+            "<key>kCADisplaySkippedFrameCount</key><integer>0</integer>"
+            "</dict></array></plist>";
+        const uint32_t plist_len = (uint32_t)(sizeof(kDisplaysPlist) - 1u);
+        uint64_t map_size = memory->page_size ? memory->page_size : 16384u;
+        GuestSyscall map = {.number = 222, .args = {0, map_size, 3, 2 | 0x20u, UINT64_MAX, 0}};
+        int64_t mapped = kernel_darwin_linux_syscall(task, &map).value;
+        if (mapped < 0) return DARWIN_KERN_NO_SPACE;
+        if (guest_copy_out(memory, (uint64_t)mapped, kDisplaysPlist, plist_len)) {
+            return DARWIN_KERN_INVALID_ADDRESS;
+        }
+        DarwinMachHeader hdr = {
+            .bits = 0x80000000u | (18u << 8),
+            .size = 56,
+            .local_port = local,
+            .id = (int32_t)(id + 100),
+        };
+        uint32_t desc_count = 1;
+        DarwinMachOolDescriptor ool = {
+            .address = (uint64_t)mapped,
+            .copy = 1,
+            .type = 1,
+            .size = plist_len,
+        };
+        memcpy(reply, &hdr, sizeof(hdr));
+        memcpy(reply + 24, &desc_count, 4);
+        memcpy(reply + 28, &ool, sizeof(ool));
+        put_ndr(reply + 44);
+        memcpy(reply + 52, &plist_len, 4);
+        msg_size = 56;
     } else if (id == CA_MIG_QUERY_LIMITS_A) {
         DarwinMachHeader hdr = {
             .bits = 18u << 8, .size = 40, .local_port = local, .id = (int32_t)(id + 100),
