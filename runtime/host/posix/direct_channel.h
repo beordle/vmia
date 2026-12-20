@@ -17,7 +17,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-enum { POSIX_DIRECT_SHARD_LIMIT = 128 };
+enum { POSIX_DIRECT_SHARD_LIMIT = 256 };
 
 typedef struct {
     int fd;
