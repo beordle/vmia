@@ -273,11 +273,39 @@ export class WebGPUGl {
         'float32-filterable',
         'indirect-first-instance',
         'depth-clip-control',
+        'depth32float-stencil8',
         'rg11b10ufloat-renderable',
         'texture-compression-bc',
       ];
       const requiredFeatures = wantFeatures.filter(f => adapter.features.has(f));
-      const device = await adapter.requestDevice({requiredFeatures});
+      const requiredLimits = {};
+      const wantLimits = [
+        'maxBufferSize',
+        'maxStorageBufferBindingSize',
+        'maxColorAttachments',
+        'maxColorAttachmentBytesPerSample',
+        'maxVertexBuffers',
+        'maxVertexAttributes',
+        'maxInterStageShaderVariables',
+        'maxBindGroups',
+        'maxBindingsPerBindGroup',
+        'maxUniformBuffersPerShaderStage',
+        'maxStorageBuffersPerShaderStage',
+        'maxSampledTexturesPerShaderStage',
+        'maxSamplersPerShaderStage',
+        'maxComputeInvocationsPerWorkgroup',
+        'maxComputeWorkgroupSizeX',
+        'maxComputeWorkgroupSizeY',
+        'maxComputeWorkgroupSizeZ',
+        'maxComputeWorkgroupStorageSize',
+        'maxComputeWorkgroupsPerDimension',
+      ];
+      for (const k of wantLimits) {
+        if (adapter.limits && typeof adapter.limits[k] === 'number' && adapter.limits[k] > 0) {
+          requiredLimits[k] = adapter.limits[k];
+        }
+      }
+      const device = await adapter.requestDevice({requiredFeatures, requiredLimits});
       const info = adapter.info?.description || adapter.info?.architecture || 'WebGPU';
       const inst = new WebGPUGl(device, info);
       await inst.initCompiler();

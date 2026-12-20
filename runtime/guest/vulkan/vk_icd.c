@@ -3996,7 +3996,8 @@ static void vkGetImageSubresourceLayout_impl(VmiaDevice *d, VkHandle64 img_h, co
     (void)d; (void)sub;
     if (!out) return;
     VmiaImage *img = h64_to_ptr(img_h);
-    uint64_t row = img ? ((uint64_t)img->width * 4ull) : 4ull;
+    uint64_t bpp = img ? (uint64_t)vk_format_bpp(img->format) : 4ull;
+    uint64_t row = img ? ((uint64_t)img->width * bpp) : 4ull;
     uint64_t sz = img ? (row * (uint64_t)img->height) : 4096ull;
     uint64_t zero = 0;
     vk_memcpy((unsigned char *)out + 0, &zero, 8);

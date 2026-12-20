@@ -504,7 +504,7 @@ export class WebGPUVk {
   #activePassWidth = 0;
   #activePassHeight = 0;
   #pendingViewport = null;
-  #viewportYFlip = false;
+  #viewportYFlip = true;
   #viewportNegH = false;
   #viewportZFlip = false;
   #viewportClipAdj = null;
@@ -1222,7 +1222,10 @@ export class WebGPUVk {
     }
     const bpp = copySrc.aspect === 'stencil-only' ? 1 : webgpuFormatBytesPerPixel(img.format);
     const rowBytes = w * bpp;
-    const bpr = Math.max(bytesPerRow >>> 0, rowBytes);
+    let bpr = Math.max(bytesPerRow >>> 0, rowBytes);
+    if (h > 1 && bpr > rowBytes && (dstOff >>> 0) + (h - 1) * bpr + rowBytes > buf.shadow.byteLength) {
+      bpr = rowBytes;
+    }
     const alignedBpr = Math.max(256, Math.ceil(bpr / 256) * 256);
     const stageSize = alignedBpr * h;
     const enc = this.#device.createCommandEncoder();
@@ -3626,11 +3629,41 @@ export class WebGPUVk {
         }
       }
     }
+    let flatRemap = null;
+    if (used && used.size > 0) {
+      const provided = new Set();
+      for (const b of bindings) {
+        const rawB = b.binding >>> 0;
+        const bg = (b.group ?? ((rawB >>> 16) & 0x7fff)) >>> 0;
+        provided.add(`${bg}:${rawB & 0xffff}`);
+      }
+      for (const key of used.keys()) {
+        if (provided.has(key)) continue;
+        const ci = key.indexOf(':');
+        const bg = Number(key.slice(0, ci));
+        const fs = Number(key.slice(ci + 1));
+        const isSamp = fs >= 512;
+        const baseFs = isSamp ? fs - 512 : fs;
+        if (baseFs >= 33 && baseFs < 32 + 16 * 24) {
+          const base = Math.floor((baseFs - 32) / 24);
+          const elem = (baseFs - 32) % 24;
+          if (elem >= 1) {
+            const consec = base + elem;
+            const ck = `${bg}:${consec}`;
+            if (provided.has(ck) && !used.has(ck)) {
+              if (!flatRemap) flatRemap = new Map();
+              flatRemap.set(ck, baseFs);
+            }
+          }
+        }
+      }
+    }
     for (const b of bindings) {
       const rawB = b.binding >>> 0;
       const isImgSamp = (rawB & 0x80000000) !== 0;
       const g = (b.group ?? ((rawB >>> 16) & 0x7fff)) >>> 0;
-      const slot = rawB & 0xffff;
+      const rawSlot = rawB & 0xffff;
+      const slot = flatRemap?.get(`${g}:${rawSlot}`) ?? rawSlot;
       if (isImgSamp) {
         const rawOff = Number(b.offset || 0);
         const rawRng = Number(b.range || 0);
