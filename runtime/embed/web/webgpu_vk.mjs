@@ -504,6 +504,7 @@ export class WebGPUVk {
   #wake = null;
   #depthCopyPipe = null;
   #depthUploadPipes = new Map();
+  #depthReadbackPipe = null;
   #activePassWidth = 0;
   #activePassHeight = 0;
   #pendingViewport = null;
@@ -957,7 +958,7 @@ export class WebGPUVk {
     const isSampledDepth = isDepth && sampleCount === 1 && ((usageBits & 0x4) !== 0);
     this.#images.set(id, {
       id, texture, view, sampleView, msaaLayerTextures,
-      width: w, height: h, format, sampleCount, arrayLayers, isCube, is3D, mipLevelCount, mipViews: null,
+      width: w, height: h, format, vkFormat, sampleCount, arrayLayers, isCube, is3D, mipLevelCount, mipViews: null,
       dimension: is3D ? '3d' : (is1D ? '1d' : '2d'), boundInBg: false, isSampledDepth, isStencilOnly,
     });
     return 0;
@@ -1247,7 +1248,130 @@ export class WebGPUVk {
     const w = Math.min(width >>> 0, img.width - ox);
     const h = Math.min(height >>> 0, img.height - oy);
     if (w === 0 || h === 0) return 0;
-    const copySrc = {texture: img.texture, origin: [ox, oy, Math.min(oz, Math.max(0, (img.arrayLayers || 1) - 1))]};
+    const layer = Math.min(oz, Math.max(0, (img.arrayLayers || 1) - 1));
+    // WebGPU forbids copyTextureToBuffer(aspect: 'depth-only') on depth24plus and depth24plus-stencil8.
+    // Read back depth via a fullscreen r32float render pass and pack into D24_UNORM_S8/X8_D24 (u32) or D16_UNORM_S8 (u16).
+    const isDepth24Readback =
+      img.format === 'depth24plus' ||
+      (img.format === 'depth24plus-stencil8' && !img.isStencilOnly && !(bytesPerRow > 0 && bytesPerRow < w * 2));
+    if (isDepth24Readback && typeof this.#device.createRenderPipeline === 'function') {
+      if (!this.#depthReadbackPipe) {
+        const mod = this.#device.createShaderModule({
+          code: `
+            @group(0) @binding(0) var srcDepth: texture_depth_2d;
+            @group(0) @binding(1) var<uniform> ofs: vec4<i32>;
+            @vertex fn vs(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+              var p = array<vec2<f32>, 3>(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
+              return vec4<f32>(p[vid], 0.0, 1.0);
+            }
+            @fragment fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) f32 {
+              let c = vec2<i32>(i32(pos.x) + ofs.x, i32(pos.y) + ofs.y);
+              return textureLoad(srcDepth, c, 0);
+            }
+          `,
+        });
+        this.#depthReadbackPipe = this.#device.createRenderPipeline({
+          layout: 'auto',
+          vertex: {module: mod, entryPoint: 'vs'},
+          fragment: {module: mod, entryPoint: 'fs', targets: [{format: 'r32float'}]},
+          primitive: {topology: 'triangle-list'},
+        });
+      }
+      const isD16 = img.vkFormat === 128; // VK_FORMAT_D16_UNORM_S8_UINT
+      const dstBpp = isD16 ? 2 : 4;
+      const rowBytes = w * dstBpp;
+      let bpr = Math.max(bytesPerRow >>> 0, rowBytes);
+      if (h > 1 && bpr > rowBytes && (dstOff >>> 0) + (h - 1) * bpr + rowBytes > buf.shadow.byteLength) {
+        bpr = rowBytes;
+      }
+      const alignedF32Bpr = Math.max(256, Math.ceil((w * 4) / 256) * 256);
+      const stageSize = alignedF32Bpr * h;
+      const tmpTex = this.#device.createTexture({
+        size: [w, h],
+        format: 'r32float',
+        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+      });
+      const ubo = this.#device.createBuffer({size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST});
+      this.#device.queue.writeBuffer(ubo, 0, new Int32Array([ox, oy, 0, 0]));
+      const srcView = img.texture.createView({
+        dimension: '2d',
+        aspect: 'depth-only',
+        baseMipLevel: 0,
+        mipLevelCount: 1,
+        baseArrayLayer: layer,
+        arrayLayerCount: 1,
+      });
+      const bg = this.#device.createBindGroup({
+        layout: this.#depthReadbackPipe.getBindGroupLayout(0),
+        entries: [
+          {binding: 0, resource: srcView},
+          {binding: 1, resource: {buffer: ubo}},
+        ],
+      });
+      const stage = this.#device.createBuffer({
+        size: stageSize,
+        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+      });
+      const enc = this.#device.createCommandEncoder();
+      const pass = enc.beginRenderPass({
+        colorAttachments: [{
+          view: tmpTex.createView(),
+          loadOp: 'clear',
+          storeOp: 'store',
+          clearValue: {r: 0, g: 0, b: 0, a: 0},
+        }],
+      });
+      pass.setPipeline(this.#depthReadbackPipe);
+      pass.setBindGroup(0, bg);
+      pass.draw(3, 1, 0, 0);
+      pass.end();
+      enc.copyTextureToBuffer(
+        {texture: tmpTex},
+        {buffer: stage, bytesPerRow: alignedF32Bpr, rowsPerImage: h},
+        [w, h, 1],
+      );
+      this.#device.queue.submit([enc.finish()]);
+      const off = dstOff >>> 0;
+      buf.gpuWritten = true;
+      if (typeof stage.mapAsync === 'function') {
+        this.#pendingReads++;
+        stage.mapAsync(globalThis.GPUMapMode ? GPUMapMode.READ : 1).then(() => {
+          const mapped = new DataView(stage.getMappedRange(0, stageSize));
+          const dstDv = new DataView(buf.shadow.buffer, buf.shadow.byteOffset, buf.shadow.byteLength);
+          for (let row = 0; row < h; ++row) {
+            const srcRow = row * alignedF32Bpr;
+            const dstRow = off + row * bpr;
+            if (dstRow + rowBytes > buf.shadow.byteLength) continue;
+            for (let col = 0; col < w; ++col) {
+              const d = Math.min(1.0, Math.max(0.0, mapped.getFloat32(srcRow + col * 4, true)));
+              if (isD16) {
+                dstDv.setUint16(dstRow + col * 2, Math.round(d * 65535.0) & 0xFFFF, true);
+              } else {
+                dstDv.setUint32(dstRow + col * 4, (Math.round(d * 16777215.0) & 0x00FFFFFF) >>> 0, true);
+              }
+            }
+          }
+          const aOff = off & ~3;
+          const end = Math.min(buf.size, (off + (h - 1) * bpr + rowBytes + 3) & ~3);
+          if (end > aOff && end <= buf.shadow.byteLength) {
+            this.#device.queue.writeBuffer(buf.gpu, aOff, buf.shadow.subarray(aOff, end));
+          }
+          if (typeof stage.unmap === 'function') stage.unmap();
+        }).catch(() => {}).finally(() => {
+          stage.destroy();
+          tmpTex.destroy();
+          ubo.destroy();
+          this.#pendingReads--;
+          if (this.#pendingReads === 0 && wake) wake();
+        });
+      } else {
+        stage.destroy();
+        tmpTex.destroy();
+        ubo.destroy();
+      }
+      return 0;
+    }
+    const copySrc = {texture: img.texture, origin: [ox, oy, layer]};
     if (img.format === 'depth24plus-stencil8') {
       copySrc.aspect = 'stencil-only';
     } else if (img.format === 'depth32float-stencil8') {
