@@ -3317,6 +3317,264 @@ fn lower_smod_spirv(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(out_bytes)
 }
 
+fn fold_spec_constant_op_spirv(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() < 20 || bytes.len() % 4 != 0 { return None; }
+    let nw = bytes.len() / 4;
+    let words: Vec<u32> = (0..nw)
+        .map(|i| u32::from_le_bytes([bytes[i*4], bytes[i*4+1], bytes[i*4+2], bytes[i*4+3]]))
+        .collect();
+    let mut has_spec_op = false;
+    {
+        let mut k = 5usize;
+        while k < nw {
+            let w = words[k];
+            let wc = (w >> 16) as usize;
+            let op = w & 0xFFFF;
+            if wc == 0 || k + wc > nw { break; }
+            if op == 52 { has_spec_op = true; break; }
+            k += wc;
+        }
+    }
+    if !has_spec_op { return None; }
+
+    #[derive(Clone)]
+    enum CVal {
+        Bool(bool),
+        U32(u32),
+        VBool(Vec<bool>),
+        VU32(Vec<u32>),
+    }
+    let mut bool_ty: Option<u32> = None;
+    let mut int32_tys: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut vec_tys: std::collections::HashMap<u32, (u32, usize)> = std::collections::HashMap::new();
+    let mut vals: std::collections::HashMap<u32, CVal> = std::collections::HashMap::new();
+    let mut next_id = words[3].max(1);
+    let mut out_words: Vec<u32> = Vec::with_capacity(nw + 32);
+    out_words.extend_from_slice(&words[..5]);
+    let mut any_folded = false;
+
+    let eval_u32_un = |sub: u32, a: u32| -> Option<u32> {
+        match sub {
+            126 => Some(0u32.wrapping_sub(a)), // OpSNegate
+            200 => Some(!a),                   // OpNot
+            113 | 114 => Some(a),              // OpUConvert / OpSConvert (32->32)
+            _ => None,
+        }
+    };
+    let eval_u32_bin = |sub: u32, a: u32, b: u32| -> Option<u32> {
+        match sub {
+            128 => Some(a.wrapping_add(b)),
+            130 => Some(a.wrapping_sub(b)),
+            132 => Some(a.wrapping_mul(b)),
+            134 => if b != 0 { Some(a / b) } else { Some(0) },
+            135 => {
+                let (sa, sb) = (a as i32, b as i32);
+                if sb != 0 { Some(sa.wrapping_div(sb) as u32) } else { Some(0) }
+            }
+            137 => if b != 0 { Some(a % b) } else { Some(0) },
+            138 => {
+                let (sa, sb) = (a as i32, b as i32);
+                if sb != 0 { Some(sa.wrapping_rem(sb) as u32) } else { Some(0) }
+            }
+            139 => {
+                let (sa, sb) = (a as i32, b as i32);
+                if sb != 0 {
+                    let r = sa.wrapping_rem(sb);
+                    let m = if r != 0 && (r ^ sb) < 0 { r.wrapping_add(sb) } else { r };
+                    Some(m as u32)
+                } else { Some(0) }
+            }
+            194 => Some(a.wrapping_shr(b & 31)),
+            195 => Some(((a as i32).wrapping_shr(b & 31)) as u32),
+            196 => Some(a.wrapping_shl(b & 31)),
+            197 => Some(a | b),
+            198 => Some(a ^ b),
+            199 => Some(a & b),
+            _ => None,
+        }
+    };
+    let eval_u32_cmp = |sub: u32, a: u32, b: u32| -> Option<bool> {
+        match sub {
+            170 => Some(a == b),
+            171 => Some(a != b),
+            172 => Some(a > b),
+            173 => Some((a as i32) > (b as i32)),
+            174 => Some(a >= b),
+            175 => Some((a as i32) >= (b as i32)),
+            176 => Some(a < b),
+            177 => Some((a as i32) < (b as i32)),
+            178 => Some(a <= b),
+            179 => Some((a as i32) <= (b as i32)),
+            _ => None,
+        }
+    };
+    let eval_bool_bin = |sub: u32, a: bool, b: bool| -> Option<bool> {
+        match sub {
+            164 => Some(a == b),
+            165 => Some(a != b),
+            166 => Some(a || b),
+            167 => Some(a && b),
+            _ => None,
+        }
+    };
+
+    let mut i = 5usize;
+    while i < nw {
+        let w = words[i];
+        let wc = (w >> 16) as usize;
+        let op = w & 0xFFFF;
+        if wc == 0 || i + wc > nw {
+            out_words.extend_from_slice(&words[i..]);
+            break;
+        }
+        match op {
+            20 if wc == 2 => { bool_ty = Some(words[i + 1]); }
+            21 if wc == 4 && words[i + 2] == 32 => { int32_tys.insert(words[i + 1]); }
+            23 if wc == 4 => { vec_tys.insert(words[i + 1], (words[i + 2], words[i + 3] as usize)); }
+            41 | 48 if wc == 3 => { vals.insert(words[i + 2], CVal::Bool(true)); }
+            42 | 49 if wc == 3 => { vals.insert(words[i + 2], CVal::Bool(false)); }
+            43 | 50 if wc == 4 && int32_tys.contains(&words[i + 1]) => {
+                vals.insert(words[i + 2], CVal::U32(words[i + 3]));
+            }
+            46 if wc == 3 => {
+                let ty = words[i + 1];
+                let id = words[i + 2];
+                if Some(ty) == bool_ty { vals.insert(id, CVal::Bool(false)); }
+                else if int32_tys.contains(&ty) { vals.insert(id, CVal::U32(0)); }
+                else if let Some(&(et, n)) = vec_tys.get(&ty) {
+                    if Some(et) == bool_ty { vals.insert(id, CVal::VBool(vec![false; n])); }
+                    else if int32_tys.contains(&et) { vals.insert(id, CVal::VU32(vec![0; n])); }
+                }
+            }
+            44 | 51 if wc >= 4 => {
+                let ty = words[i + 1];
+                let id = words[i + 2];
+                if let Some(&(et, n)) = vec_tys.get(&ty) {
+                    if wc == 3 + n {
+                        if Some(et) == bool_ty {
+                            let mut v = Vec::with_capacity(n);
+                            for k in 0..n {
+                                if let Some(CVal::Bool(b)) = vals.get(&words[i + 3 + k]) { v.push(*b); }
+                            }
+                            if v.len() == n { vals.insert(id, CVal::VBool(v)); }
+                        } else if int32_tys.contains(&et) {
+                            let mut v = Vec::with_capacity(n);
+                            for k in 0..n {
+                                if let Some(CVal::U32(u)) = vals.get(&words[i + 3 + k]) { v.push(*u); }
+                            }
+                            if v.len() == n { vals.insert(id, CVal::VU32(v)); }
+                        }
+                    }
+                }
+            }
+            52 if wc >= 5 => { // OpSpecConstantOp %ty %res <sub_op> %a [%b [%c]]
+                let ty = words[i + 1];
+                let res = words[i + 2];
+                let sub = words[i + 3];
+                let ops = &words[i + 4..i + wc];
+                let folded: Option<CVal> = match ops.len() {
+                    1 => match vals.get(&ops[0]) {
+                        Some(CVal::Bool(b)) if sub == 168 => Some(CVal::Bool(!b)),
+                        Some(CVal::VBool(vb)) if sub == 168 => Some(CVal::VBool(vb.iter().map(|&b| !b).collect())),
+                        Some(CVal::U32(a)) => eval_u32_un(sub, *a).map(CVal::U32),
+                        Some(CVal::VU32(va)) => va.iter().map(|&a| eval_u32_un(sub, a)).collect::<Option<Vec<_>>>().map(CVal::VU32),
+                        _ => None,
+                    },
+                    2 => match (vals.get(&ops[0]), vals.get(&ops[1])) {
+                        (Some(CVal::Bool(a)), Some(CVal::Bool(b))) => eval_bool_bin(sub, *a, *b).map(CVal::Bool),
+                        (Some(CVal::VBool(va)), Some(CVal::VBool(vb))) if va.len() == vb.len() => {
+                            va.iter().zip(vb.iter()).map(|(&a, &b)| eval_bool_bin(sub, a, b)).collect::<Option<Vec<_>>>().map(CVal::VBool)
+                        }
+                        (Some(CVal::U32(a)), Some(CVal::U32(b))) => {
+                            eval_u32_bin(sub, *a, *b).map(CVal::U32).or_else(|| eval_u32_cmp(sub, *a, *b).map(CVal::Bool))
+                        }
+                        (Some(CVal::VU32(va)), Some(CVal::VU32(vb))) if va.len() == vb.len() => {
+                            va.iter().zip(vb.iter()).map(|(&a, &b)| eval_u32_bin(sub, a, b)).collect::<Option<Vec<_>>>().map(CVal::VU32)
+                                .or_else(|| va.iter().zip(vb.iter()).map(|(&a, &b)| eval_u32_cmp(sub, a, b)).collect::<Option<Vec<_>>>().map(CVal::VBool))
+                        }
+                        _ => None,
+                    },
+                    3 if sub == 169 => match (vals.get(&ops[0]), vals.get(&ops[1]), vals.get(&ops[2])) {
+                        (Some(CVal::Bool(c)), Some(CVal::Bool(t)), Some(CVal::Bool(f))) => Some(CVal::Bool(if *c { *t } else { *f })),
+                        (Some(CVal::Bool(c)), Some(CVal::U32(t)), Some(CVal::U32(f))) => Some(CVal::U32(if *c { *t } else { *f })),
+                        (Some(CVal::Bool(c)), Some(CVal::VU32(t)), Some(CVal::VU32(f))) => Some(CVal::VU32(if *c { t.clone() } else { f.clone() })),
+                        (Some(CVal::VBool(vc)), Some(CVal::VU32(vt)), Some(CVal::VU32(vf))) if vc.len() == vt.len() && vc.len() == vf.len() => {
+                            Some(CVal::VU32(vc.iter().enumerate().map(|(k, &c)| if c { vt[k] } else { vf[k] }).collect()))
+                        }
+                        (Some(CVal::VBool(vc)), Some(CVal::VBool(vt)), Some(CVal::VBool(vf))) if vc.len() == vt.len() && vc.len() == vf.len() => {
+                            Some(CVal::VBool(vc.iter().enumerate().map(|(k, &c)| if c { vt[k] } else { vf[k] }).collect()))
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(cv) = folded {
+                    any_folded = true;
+                    match &cv {
+                        CVal::Bool(true) => {
+                            out_words.push((3u32 << 16) | 41u32); // OpConstantTrue
+                            out_words.push(ty); out_words.push(res);
+                        }
+                        CVal::Bool(false) => {
+                            out_words.push((3u32 << 16) | 42u32); // OpConstantFalse
+                            out_words.push(ty); out_words.push(res);
+                        }
+                        CVal::U32(v) => {
+                            out_words.push((4u32 << 16) | 43u32); // OpConstant
+                            out_words.push(ty); out_words.push(res); out_words.push(*v);
+                        }
+                        CVal::VBool(vb) => {
+                            if let Some(&(et, _)) = vec_tys.get(&ty) {
+                                let mut cids = Vec::with_capacity(vb.len());
+                                for &b in vb {
+                                    let cid = next_id; next_id += 1;
+                                    out_words.push((3u32 << 16) | if b { 41u32 } else { 42u32 });
+                                    out_words.push(et); out_words.push(cid);
+                                    cids.push(cid);
+                                }
+                                out_words.push((((3 + cids.len()) as u32) << 16) | 44u32); // OpConstantComposite
+                                out_words.push(ty); out_words.push(res);
+                                out_words.extend_from_slice(&cids);
+                            } else {
+                                out_words.extend_from_slice(&words[i..i + wc]);
+                            }
+                        }
+                        CVal::VU32(vu) => {
+                            if let Some(&(et, _)) = vec_tys.get(&ty) {
+                                let mut cids = Vec::with_capacity(vu.len());
+                                for &v in vu {
+                                    let cid = next_id; next_id += 1;
+                                    out_words.push((4u32 << 16) | 43u32);
+                                    out_words.push(et); out_words.push(cid); out_words.push(v);
+                                    cids.push(cid);
+                                }
+                                out_words.push((((3 + cids.len()) as u32) << 16) | 44u32); // OpConstantComposite
+                                out_words.push(ty); out_words.push(res);
+                                out_words.extend_from_slice(&cids);
+                            } else {
+                                out_words.extend_from_slice(&words[i..i + wc]);
+                            }
+                        }
+                    }
+                    vals.insert(res, cv);
+                    i += wc;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        out_words.extend_from_slice(&words[i..i + wc]);
+        i += wc;
+    }
+    if !any_folded { return None; }
+    out_words[3] = next_id;
+    let mut out_bytes = Vec::with_capacity(out_words.len() * 4);
+    for w in out_words {
+        out_bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    Some(out_bytes)
+}
+
 fn strip_unreachable_blocks_spirv(bytes: &[u8]) -> Option<Vec<u8>> {
     if bytes.len() < 20 || bytes.len() % 4 != 0 { return None; }
     let nw = bytes.len() / 4;
@@ -3537,8 +3795,10 @@ fn lower_unsigned_snegate_spirv(bytes: &[u8]) -> Option<Vec<u8>> {
 
 pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
     let vs_input_comps = extract_vs_input_components(spv_bytes);
-    let step0 = sanitize_spv_extensions_and_barriers(spv_bytes);
-    let after0 = step0.as_deref().unwrap_or(spv_bytes);
+    let step_spec = fold_spec_constant_op_spirv(spv_bytes);
+    let after_spec = step_spec.as_deref().unwrap_or(spv_bytes);
+    let step0 = sanitize_spv_extensions_and_barriers(after_spec);
+    let after0 = step0.as_deref().unwrap_or(after_spec);
     let step1 = split_combined_image_samplers(after0);
     let after1 = step1.as_deref().unwrap_or(after0);
     let step2 = lower_texel_buffers(after1);
@@ -3567,12 +3827,24 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
         let read_w = |idx: usize| -> u32 {
             u32::from_le_bytes([after8[idx*4], after8[idx*4+1], after8[idx*4+2], after8[idx*4+3]])
         };
+        let is_bad_debug_name = |idx: usize, wc: usize, op: u32| -> bool {
+            let str_word = match op {
+                5 if wc >= 3 => idx + 2, // OpName %target "name"
+                6 if wc >= 4 => idx + 3, // OpMemberName %type member "name"
+                _ => return false,
+            };
+            let end_word = idx + wc;
+            let raw = &after8[str_word * 4..end_word * 4];
+            let Some(nul) = raw.iter().position(|&b| b == 0) else { return true; };
+            if nul + 4 <= raw.len() { return true; }
+            raw[..nul].iter().any(|&b| b < 0x20 || b >= 0x7f)
+        };
         while i < nw {
             let w = read_w(i);
             let wc = (w >> 16) as usize;
             let op = w & 0xFFFF;
             if wc == 0 || i + wc > nw { break; }
-            if op == 0 || op == 8 || op == 317 || (op == 250 && wc >= 4 && read_w(i + 2) == read_w(i + 3)) {
+            if op == 0 || op == 8 || op == 317 || is_bad_debug_name(i, wc, op) || (op == 250 && wc >= 4 && read_w(i + 2) == read_w(i + 3)) {
                 needs_rewrite = true;
                 break;
             }
@@ -3590,7 +3862,7 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                     out.extend_from_slice(&after8[j*4..]);
                     break;
                 }
-                if op == 0 || op == 8 || op == 317 {
+                if op == 0 || op == 8 || op == 317 || is_bad_debug_name(j, wc, op) {
                     j += wc;
                     continue;
                 }
