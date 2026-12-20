@@ -297,7 +297,8 @@ enum {
     BIO_OPEN_WHOLE = 25,
     BIO_STAT_WHOLE = 26,
     BIO_MAX_PAYLOAD = 4352,
-    BIO_SHM_SLOTS = 16,
+    BIO_SHM_SHARDS = 4,
+    BIO_SHM_SLOTS_PER_SHARD = 4,
     BIO_SLOT_FREE = 0,
     BIO_SLOT_CLAIMED = 1,
     BIO_SLOT_READY = 2,
@@ -333,8 +334,12 @@ typedef struct {
 typedef struct {
     _Atomic uint32_t doorbell;
     _Atomic uint32_t broker_sleeping;
+    BioShmSlot slots[BIO_SHM_SLOTS_PER_SHARD];
+} BioShmShard;
+
+typedef struct {
     _Atomic uint32_t shutdown;
-    BioShmSlot slots[BIO_SHM_SLOTS];
+    BioShmShard shards[BIO_SHM_SHARDS];
 } BioShm;
 
 static struct {
@@ -710,14 +715,23 @@ static int bio_shm_call(uint32_t subop, int32_t arg1, uint32_t arg2, int32_t arg
     int32_t h2 = dir2_fd >= 0 ? bio_resolve_dir(dir2_fd) : 0;
     if (dir2_fd >= 0 && h2 <= 0) return -2;
 
+    static _Thread_local unsigned shm_shard_hint = 0;
+    if (!shm_shard_hint) shm_shard_hint = ((unsigned)syscall(SYS_gettid) % BIO_SHM_SHARDS) + 1u;
+    unsigned base_shard = shm_shard_hint - 1u;
+
+    BioShmShard *shard = NULL;
     BioShmSlot *slot = NULL;
     for (unsigned tries = 0; tries < 64 && !slot; ++tries) {
-        for (unsigned i = 0; i < BIO_SHM_SLOTS; ++i) {
-            uint32_t expected = BIO_SLOT_FREE;
-            if (atomic_compare_exchange_strong_explicit(&shm->slots[i].state, &expected, BIO_SLOT_CLAIMED,
-                                                        memory_order_acquire, memory_order_relaxed)) {
-                slot = &shm->slots[i];
-                break;
+        for (unsigned s = 0; s < BIO_SHM_SHARDS && !slot; ++s) {
+            BioShmShard *cand = &shm->shards[(base_shard + s) % BIO_SHM_SHARDS];
+            for (unsigned i = 0; i < BIO_SHM_SLOTS_PER_SHARD; ++i) {
+                uint32_t expected = BIO_SLOT_FREE;
+                if (atomic_compare_exchange_strong_explicit(&cand->slots[i].state, &expected, BIO_SLOT_CLAIMED,
+                                                            memory_order_acquire, memory_order_relaxed)) {
+                    shard = cand;
+                    slot = &cand->slots[i];
+                    break;
+                }
             }
         }
         if (!slot) bio_cpu_pause();
@@ -737,9 +751,9 @@ static int bio_shm_call(uint32_t subop, int32_t arg1, uint32_t arg2, int32_t arg
     atomic_store_explicit(&slot->worker_sleeping, 0, memory_order_relaxed);
     atomic_store_explicit(&slot->state, BIO_SLOT_READY, memory_order_release);
 
-    atomic_fetch_add_explicit(&shm->doorbell, 1, memory_order_seq_cst);
-    if (atomic_load_explicit(&shm->broker_sleeping, memory_order_seq_cst))
-        syscall(SYS_futex, &shm->doorbell, FUTEX_WAKE, 1, NULL, NULL, 0);
+    atomic_fetch_add_explicit(&shard->doorbell, 1, memory_order_seq_cst);
+    if (atomic_load_explicit(&shard->broker_sleeping, memory_order_seq_cst))
+        syscall(SYS_futex, &shard->doorbell, FUTEX_WAKE, 1, NULL, NULL, 0);
 
     for (unsigned spin = 0; spin < 4000; ++spin) {
         if (atomic_load_explicit(&slot->state, memory_order_acquire) == BIO_SLOT_DONE) goto done;
@@ -2359,14 +2373,14 @@ reply:
 }
 
 static void *serve_shm_thread(void *argument) {
-    (void)argument;
     BioShm *shm = broker.shm;
+    BioShmShard *shard = &shm->shards[(uintptr_t)argument];
     unsigned idle = 0;
     while (!atomic_load_explicit(&shm->shutdown, memory_order_acquire)) {
         int work = 0;
-        for (unsigned i = 0; i < BIO_SHM_SLOTS; ++i) {
-            if (atomic_load_explicit(&shm->slots[i].state, memory_order_acquire) == BIO_SLOT_READY) {
-                serve_shm_slot(&shm->slots[i]);
+        for (unsigned i = 0; i < BIO_SHM_SLOTS_PER_SHARD; ++i) {
+            if (atomic_load_explicit(&shard->slots[i].state, memory_order_acquire) == BIO_SLOT_READY) {
+                serve_shm_slot(&shard->slots[i]);
                 work = 1;
             }
         }
@@ -2378,19 +2392,19 @@ static void *serve_shm_thread(void *argument) {
             bio_cpu_pause();
             continue;
         }
-        uint32_t db = atomic_load_explicit(&shm->doorbell, memory_order_acquire);
-        atomic_store_explicit(&shm->broker_sleeping, 1, memory_order_seq_cst);
+        uint32_t db = atomic_load_explicit(&shard->doorbell, memory_order_acquire);
+        atomic_store_explicit(&shard->broker_sleeping, 1, memory_order_seq_cst);
         // Re-check once after setting broker_sleeping to eliminate lost wakeups: sequentially
         // consistent loads after the store, as a member's doorbell and its load of broker_sleeping
         // are (bio_shm_call), so that the doorbell a member rang before it read 0 is seen here.
         int any = 0;
-        for (unsigned i = 0; i < BIO_SHM_SLOTS; ++i)
-            if (atomic_load_explicit(&shm->slots[i].state, memory_order_seq_cst) == BIO_SLOT_READY) any = 1;
+        for (unsigned i = 0; i < BIO_SHM_SLOTS_PER_SHARD; ++i)
+            if (atomic_load_explicit(&shard->slots[i].state, memory_order_seq_cst) == BIO_SLOT_READY) any = 1;
         if (!any && !atomic_load_explicit(&shm->shutdown, memory_order_acquire) &&
-            atomic_load_explicit(&shm->doorbell, memory_order_seq_cst) == db) {
-            syscall(SYS_futex, &shm->doorbell, FUTEX_WAIT, db, NULL, NULL, 0);
+            atomic_load_explicit(&shard->doorbell, memory_order_seq_cst) == db) {
+            syscall(SYS_futex, &shard->doorbell, FUTEX_WAIT, db, NULL, NULL, 0);
         }
-        atomic_store_explicit(&shm->broker_sleeping, 0, memory_order_relaxed);
+        atomic_store_explicit(&shard->broker_sleeping, 0, memory_order_relaxed);
         idle = 0;
     }
     return NULL;
@@ -2402,11 +2416,13 @@ static void start_shm_thread(void) {
     sigfillset(&all);
     pthread_sigmask(SIG_SETMASK, &all, &previous);
     pthread_attr_t attributes;
-    pthread_t thread;
     if (!pthread_attr_init(&attributes)) {
         pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
-        pthread_attr_setstacksize(&attributes, 128 << 10);
-        (void)pthread_create(&thread, &attributes, serve_shm_thread, NULL);
+        pthread_attr_setstacksize(&attributes, 256 << 10);
+        for (uintptr_t s = 0; s < BIO_SHM_SHARDS; ++s) {
+            pthread_t thread;
+            (void)pthread_create(&thread, &attributes, serve_shm_thread, (void *)s);
+        }
         pthread_attr_destroy(&attributes);
     }
     pthread_sigmask(SIG_SETMASK, &previous, NULL);
@@ -2602,8 +2618,10 @@ static _Noreturn void end_instance(int status) {
     for (unsigned i = 0; i < BIO_DIRECT_SHARDS; ++i) posix_direct_shard_stop(&broker.direct_shards[i]);
     if (broker.shm) {
         atomic_store_explicit(&broker.shm->shutdown, 1, memory_order_release);
-        atomic_fetch_add_explicit(&broker.shm->doorbell, 1, memory_order_seq_cst);
-        syscall(SYS_futex, &broker.shm->doorbell, FUTEX_WAKE, 1, NULL, NULL, 0);
+        for (unsigned s = 0; s < BIO_SHM_SHARDS; ++s) {
+            atomic_fetch_add_explicit(&broker.shm->shards[s].doorbell, 1, memory_order_seq_cst);
+            syscall(SYS_futex, &broker.shm->shards[s].doorbell, FUTEX_WAKE, 1, NULL, NULL, 0);
+        }
     }
     close(watch);
     close(channel);
