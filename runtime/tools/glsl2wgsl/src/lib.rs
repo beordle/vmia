@@ -3704,7 +3704,7 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                     sampling: None,
                     second_blend_source: false,
                 });
-                let new_span = if let Some(c2_ty) = clip2_ty {
+                let extra_mi = if let Some(c2_ty) = clip2_ty {
                     new_members.push(naga::StructMember {
                         name: Some(if is_cull { "_vmia_cull2" } else { "_vmia_clip2" }.to_string()),
                         ty: c2_ty,
@@ -3716,10 +3716,18 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                         }),
                         offset: span,
                     });
-                    span + 16
+                    Some(new_members.len() - 1)
                 } else {
-                    span
+                    None
                 };
+                // Recompute non-overlapping 16-byte-aligned offsets for all members of this I/O
+                // struct so replacing array<f32, N> with vec4<f32> never triggers MemberOverlap.
+                let mut cur_off = 0u32;
+                for m in &mut new_members {
+                    m.offset = cur_off;
+                    cur_off += 16;
+                }
+                let new_span = cur_off;
                 let new_ty = naga::Type {
                     name: module.types[th].name.clone(),
                     inner: TypeInner::Struct { members: new_members, span: new_span },
@@ -3823,6 +3831,68 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                     }
                     for ep in module.entry_points.iter_mut() {
                         collapse_fn(&mut ep.function);
+                    }
+                }
+                // When total_len > 4 (extra_mi = Some(mi2)), redirect AccessIndex { base: e_mem,
+                // index: 4..7 } on the lowered vec4<f32> member `mi` to member `mi2` at index-4
+                // (or directly to `e_mem2` when clip2_lanes == 1).
+                if let Some(mi2) = extra_mi {
+                    let gv_of_th: Vec<Handle<naga::GlobalVariable>> = module
+                        .global_variables
+                        .iter()
+                        .filter_map(|(gh, gv)| if gv.ty == th { Some(gh) } else { None })
+                        .collect();
+                    let split_hi_fn = |func: &mut naga::Function| {
+                        let mut mem_bases: Vec<(Handle<naga::Expression>, Handle<naga::Expression>)> = Vec::new();
+                        for (eh, expr) in func.expressions.iter() {
+                            if let naga::Expression::AccessIndex { base, index } = *expr {
+                                if index == mi as u32 {
+                                    let is_th = match func.expressions[base] {
+                                        naga::Expression::GlobalVariable(gh) => gv_of_th.contains(&gh),
+                                        naga::Expression::LocalVariable(lh) => func.local_variables[lh].ty == th,
+                                        _ => false,
+                                    };
+                                    if is_th {
+                                        mem_bases.push((eh, base));
+                                    }
+                                }
+                            }
+                        }
+                        if mem_bases.is_empty() { return; }
+                        let mut hi_ops: Vec<(Handle<naga::Expression>, Handle<naga::Expression>, u32)> = Vec::new();
+                        for (eh, expr) in func.expressions.iter() {
+                            if let naga::Expression::AccessIndex { base, index } = *expr {
+                                if index >= 4 {
+                                    if let Some(&(_, th_base)) = mem_bases.iter().find(|&&(m_eh, _)| m_eh == base) {
+                                        hi_ops.push((eh, th_base, index - 4));
+                                    }
+                                }
+                            }
+                        }
+                        if hi_ops.is_empty() { return; }
+                        for (eh, th_base, sub_idx) in hi_ops {
+                            if clip2_lanes == 1 {
+                                func.expressions[eh] = naga::Expression::AccessIndex {
+                                    base: th_base,
+                                    index: mi2 as u32,
+                                };
+                            } else {
+                                let mem2 = func.expressions.append(
+                                    naga::Expression::AccessIndex { base: th_base, index: mi2 as u32 },
+                                    naga::Span::UNDEFINED,
+                                );
+                                func.expressions[eh] = naga::Expression::AccessIndex {
+                                    base: mem2,
+                                    index: sub_idx,
+                                };
+                            }
+                        }
+                    };
+                    for (_, func) in module.functions.iter_mut() {
+                        split_hi_fn(func);
+                    }
+                    for ep in module.entry_points.iter_mut() {
+                        split_hi_fn(&mut ep.function);
                     }
                 }
                 if arr_len >= 1 {
@@ -5534,6 +5604,118 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
         };
         if needs_rename {
             func.name = Some(format!("_vmia_fn_{}", fh.index()));
+        }
+    }
+    // Fix Naga 24.0.0 SPIR-V RowMajor matrix store bug: Naga transposes RowMajor struct
+    // fields (e.g. mat3x4 -> mat4x3) and transposes on load, but omits Transpose on Store,
+    // causing Validator InvalidStoreTypes. Wrap mismatched matrix stores in Transpose.
+    {
+        fn fix_row_major_stores_block(
+            blk: &mut naga::Block,
+            func_exprs: &mut naga::Arena<naga::Expression>,
+            func_locals: &naga::Arena<naga::LocalVariable>,
+            func_args: &[naga::FunctionArgument],
+            types: &naga::UniqueArena<naga::Type>,
+            globals: &naga::Arena<naga::GlobalVariable>,
+            constants: &naga::Arena<naga::Constant>,
+        ) {
+            // Check stores in this block and recurse into sub-blocks.
+            let old = std::mem::take(blk);
+            for (mut stmt, sp) in old.span_into_iter() {
+                match &mut stmt {
+                    naga::Statement::Store { pointer, value } => {
+                        // Resolve pointee and value matrix dimensions using a lightweight view.
+                        let resolve = |eh: Handle<naga::Expression>| -> Option<TypeInner> {
+                            fn rec(
+                                eh: Handle<naga::Expression>,
+                                exprs: &naga::Arena<naga::Expression>,
+                                locals: &naga::Arena<naga::LocalVariable>,
+                                args: &[naga::FunctionArgument],
+                                types: &naga::UniqueArena<naga::Type>,
+                                globals: &naga::Arena<naga::GlobalVariable>,
+                                constants: &naga::Arena<naga::Constant>,
+                                d: u32,
+                            ) -> Option<TypeInner> {
+                                if d > 16 { return None; }
+                                match &exprs[eh] {
+                                    naga::Expression::GlobalVariable(gh) => Some(types[globals[*gh].ty].inner.clone()),
+                                    naga::Expression::LocalVariable(lh) => Some(types[locals[*lh].ty].inner.clone()),
+                                    naga::Expression::FunctionArgument(i) => {
+                                        let a = args.get(*i as usize)?;
+                                        match &types[a.ty].inner {
+                                            TypeInner::Pointer { base, .. } => Some(types[*base].inner.clone()),
+                                            o => Some(o.clone()),
+                                        }
+                                    }
+                                    naga::Expression::Constant(ch) => Some(types[constants[*ch].ty].inner.clone()),
+                                    naga::Expression::ZeroValue(th) | naga::Expression::Compose { ty: th, .. } => Some(types[*th].inner.clone()),
+                                    naga::Expression::Load { pointer } => rec(*pointer, exprs, locals, args, types, globals, constants, d + 1),
+                                    naga::Expression::AccessIndex { base, index } => match rec(*base, exprs, locals, args, types, globals, constants, d + 1)? {
+                                        TypeInner::Struct { members, .. } => members.get(*index as usize).map(|m| types[m.ty].inner.clone()),
+                                        TypeInner::Array { base: eb, .. } => Some(types[eb].inner.clone()),
+                                        TypeInner::Matrix { rows, scalar, .. } => Some(TypeInner::Vector { size: rows, scalar }),
+                                        _ => None,
+                                    },
+                                    naga::Expression::Access { base, .. } => match rec(*base, exprs, locals, args, types, globals, constants, d + 1)? {
+                                        TypeInner::Array { base: eb, .. } => Some(types[eb].inner.clone()),
+                                        TypeInner::Matrix { rows, scalar, .. } => Some(TypeInner::Vector { size: rows, scalar }),
+                                        _ => None,
+                                    },
+                                    naga::Expression::Math { fun: naga::MathFunction::Transpose, arg, .. } => {
+                                        if let Some(TypeInner::Matrix { columns, rows, scalar }) = rec(*arg, exprs, locals, args, types, globals, constants, d + 1) {
+                                            Some(TypeInner::Matrix { columns: rows, rows: columns, scalar })
+                                        } else { None }
+                                    }
+                                    _ => None,
+                                }
+                            }
+                            rec(eh, func_exprs, func_locals, func_args, types, globals, constants, 0)
+                        };
+                        if let (
+                            Some(TypeInner::Matrix { columns: pc, rows: pr, scalar: ps }),
+                            Some(TypeInner::Matrix { columns: vc, rows: vr, scalar: vs }),
+                        ) = (resolve(*pointer), resolve(*value))
+                        {
+                            if ps == vs && pc == vr && pr == vc && pc != pr {
+                                let tr = func_exprs.append(
+                                    naga::Expression::Math {
+                                        fun: naga::MathFunction::Transpose,
+                                        arg: *value,
+                                        arg1: None,
+                                        arg2: None,
+                                        arg3: None,
+                                    },
+                                    sp,
+                                );
+                                blk.push(naga::Statement::Emit(naga::Range::new_from_bounds(tr, tr)), sp);
+                                *value = tr;
+                            }
+                        }
+                    }
+                    naga::Statement::Block(b) => fix_row_major_stores_block(b, func_exprs, func_locals, func_args, types, globals, constants),
+                    naga::Statement::If { accept, reject, .. } => {
+                        fix_row_major_stores_block(accept, func_exprs, func_locals, func_args, types, globals, constants);
+                        fix_row_major_stores_block(reject, func_exprs, func_locals, func_args, types, globals, constants);
+                    }
+                    naga::Statement::Switch { cases, .. } => {
+                        for c in cases.iter_mut() {
+                            fix_row_major_stores_block(&mut c.body, func_exprs, func_locals, func_args, types, globals, constants);
+                        }
+                    }
+                    naga::Statement::Loop { body, continuing, .. } => {
+                        fix_row_major_stores_block(body, func_exprs, func_locals, func_args, types, globals, constants);
+                        fix_row_major_stores_block(continuing, func_exprs, func_locals, func_args, types, globals, constants);
+                    }
+                    _ => {}
+                }
+                blk.push(stmt, sp);
+            }
+        }
+        for (_, func) in module.functions.iter_mut() {
+            fix_row_major_stores_block(&mut func.body, &mut func.expressions, &func.local_variables, &func.arguments, &module.types, &module.global_variables, &module.constants);
+        }
+        for ep in module.entry_points.iter_mut() {
+            fix_row_major_stores_block(&mut ep.function.body, &mut ep.function.expressions, &ep.function.local_variables, &ep.function.arguments, &module.types, &module.global_variables, &module.constants);
         }
     }
     let mut validator = Validator::new(ValidationFlags::all(), Capabilities::all());

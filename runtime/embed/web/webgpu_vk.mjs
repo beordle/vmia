@@ -1815,12 +1815,16 @@ export class WebGPUVk {
       : f.endsWith('x2') ? (f.startsWith('float32') || f.startsWith('uint32') || f.startsWith('sint32') ? 8 : f.includes('16') ? 4 : 2)
       : (f.startsWith('float32') || f.startsWith('uint32') || f.startsWith('sint32') ? 4 : 2));
     const attrBaseOffsets = [];
+    const extraVBufs = [];
+    const extraVbCopies = [];
+    const baseVbLen = (desc.vertexBuffers || []).length;
     const safeVBufs = (desc.vertexBuffers || []).map((vb, vbi) => {
       attrBaseOffsets[vbi] = 0;
       if (!vb || !vb.arrayStride || !vb.attributes) return vb;
       const paddedStride = (vb.arrayStride & 3) !== 0 ? ((vb.arrayStride + 3) & ~3) : vb.arrayStride;
-      // Vulkan allows attribute.offset >= arrayStride (e.g. non-interleaved attribute streams in
-      // one buffer); WebGPU requires offset < arrayStride, so hoist the base shift into setVertexBuffer().
+      // Vulkan allows attribute.offset >= arrayStride (e.g. non-interleaved SoA attribute streams in
+      // one buffer); WebGPU requires offset < arrayStride, so hoist shared base shifts or split
+      // out-of-stride attributes into synthetic vertex buffer slots bound at (off + attr.offset).
       let minOff = Infinity;
       for (const a of vb.attributes) { if (a.offset < minOff) minOff = a.offset; }
       const baseShift = (Number.isFinite(minOff) && minOff >= paddedStride) ? minOff : 0;
@@ -1829,7 +1833,18 @@ export class WebGPUVk {
       for (const a of vb.attributes) {
         const relOff = a.offset - baseShift;
         const avail = paddedStride - relOff;
-        if (avail < 2) continue;
+        if (avail < 2) {
+          const dstSlot = baseVbLen + extraVBufs.length;
+          let fmt = a.format;
+          if (vFmtBytes(fmt) > paddedStride) {
+            if (fmt.startsWith('float32')) fmt = paddedStride >= 12 ? 'float32x3' : paddedStride >= 8 ? 'float32x2' : 'float32';
+            else if (fmt.startsWith('uint32')) fmt = paddedStride >= 12 ? 'uint32x3' : paddedStride >= 8 ? 'uint32x2' : 'uint32';
+            else if (fmt.startsWith('sint32')) fmt = paddedStride >= 12 ? 'sint32x3' : paddedStride >= 8 ? 'sint32x2' : 'sint32';
+          }
+          extraVBufs.push({arrayStride: paddedStride, stepMode: vb.stepMode || 'vertex', attributes: [{...a, offset: 0, format: fmt}]});
+          extraVbCopies.push({srcSlot: vbi, dstSlot, extraOffset: a.offset});
+          continue;
+        }
         let fmt = a.format;
         if (vFmtBytes(fmt) > avail) {
           if (fmt.startsWith('float32')) fmt = avail >= 12 ? 'float32x3' : avail >= 8 ? 'float32x2' : 'float32';
@@ -1840,6 +1855,10 @@ export class WebGPUVk {
       }
       return {...vb, arrayStride: paddedStride, attributes: attrs};
     });
+    for (const evb of extraVBufs) {
+      attrBaseOffsets.push(0);
+      safeVBufs.push(evb);
+    }
     // Vulkan allows a vertex shader to declare @location(N) inputs not listed in
     // pVertexInputState (reading (0,0,0,1)), whereas WebGPU rejects pipelines with any
     // missing shaderLocation. Synthesize fallback attribute entries for missing slots.
@@ -1970,7 +1989,10 @@ export class WebGPUVk {
     if (ptVsMod) usedBindings.set('3:31', 'uniform');
     const hasDrawParams = Boolean(vsCode && vsCode.includes('_vmia_draw_params'));
     const fsWritesStorage = Boolean(fsWgsl && fsWgsl.includes('var<storage, read_write>'));
-    const vbMeta = (desc.vertexBuffers || []).map((vb, vbi) => (vb ? {stepMode: vb.stepMode, stride: vb.arrayStride || 0, divisor: vb.divisor || 0, attrBaseOffset: attrBaseOffsets[vbi] || 0} : null));
+    const vbMeta = safeVBufs.map((vb, vbi) => {
+      const orig = (desc.vertexBuffers || [])[vbi];
+      return vb ? {stepMode: vb.stepMode, stride: vb.arrayStride || 0, divisor: orig?.divisor || 0, attrBaseOffset: attrBaseOffsets[vbi] || 0} : null;
+    });
     const hasDivisor = vbMeta.some(v => v && v.divisor > 1);
     const constAlphaColor = Boolean(desc.blendStates && desc.blendStates.some(bs => bs && bs.blendEnable &&
       (bs.srcColorFactor === 12 || bs.srcColorFactor === 13 || bs.dstColorFactor === 12 || bs.dstColorFactor === 13)));
@@ -1988,6 +2010,7 @@ export class WebGPUVk {
       fsWritesStorage,
       constAlphaColor,
       vbMeta,
+      extraVbCopies,
       hasDivisor,
       isStrip, pipeDesc, vsCode, vsEntry: desc.vsEntry || 'main',
       fsCode: fsWgsl || '', fsTexVars,
@@ -3835,9 +3858,11 @@ export class WebGPUVk {
       const cap = Math.max(vertexCount, 64);
       const idx = new Uint32Array((cap - 2) * 3);
       for (let i = 0; i < cap - 2; ++i) {
-        idx[i * 3 + 0] = 0;
-        idx[i * 3 + 1] = i + 1;
-        idx[i * 3 + 2] = i + 2;
+        // Vulkan §22.1.7: TRIANGLE_FAN FIRST_VERTEX provoking vertex is v_{i+1}; cyclic
+        // rotation (i+1, i+2, 0) preserves winding while matching WebGPU's first-vertex flat shading.
+        idx[i * 3 + 0] = i + 1;
+        idx[i * 3 + 1] = i + 2;
+        idx[i * 3 + 2] = 0;
       }
       this.#fanIb = this.#device.createBuffer({
         size: idx.byteLength,
@@ -4008,6 +4033,15 @@ export class WebGPUVk {
       const b = this.#buffers.get(id);
       if (b) this.#bindVertexBuffer(i, b, off, p.vbMeta?.[i]);
     }
+    if (p.extraVbCopies?.length) {
+      for (const ec of p.extraVbCopies) {
+        const vb = vertexBufIds[ec.srcSlot];
+        const id = typeof vb === 'object' && vb !== null ? vb.id : vb;
+        const off = typeof vb === 'object' && vb !== null ? (vb.offset || 0) : 0;
+        const b = this.#buffers.get(id);
+        if (b) this.#bindVertexBuffer(ec.dstSlot, b, off + ec.extraOffset, p.vbMeta?.[ec.dstSlot]);
+      }
+    }
     if (p.flatLastMode && vertexCount >= 3) {
       let expanded;
       if (p.flatLastMode === 'tri-list') {
@@ -4156,6 +4190,15 @@ export class WebGPUVk {
       const b = this.#buffers.get(id);
       if (b) this.#bindVertexBuffer(i, b, off, p.vbMeta?.[i]);
     }
+    if (p.extraVbCopies?.length) {
+      for (const ec of p.extraVbCopies) {
+        const vb = vertexBufIds[ec.srcSlot];
+        const id = typeof vb === 'object' && vb !== null ? vb.id : vb;
+        const off = typeof vb === 'object' && vb !== null ? (vb.offset || 0) : 0;
+        const b = this.#buffers.get(id);
+        if (b) this.#bindVertexBuffer(ec.dstSlot, b, off + ec.extraOffset, p.vbMeta?.[ec.dstSlot]);
+      }
+    }
     if (pipeObj.ptExpanded) {
       this.#ensureOccQueryActive();
       const insts = Math.max(1, instanceCount);
@@ -4235,9 +4278,10 @@ export class WebGPUVk {
       };
       const i0 = readIdx(0);
       for (let t = 0; t < nTris; ++t) {
-        expanded[t * 3 + 0] = i0;
-        expanded[t * 3 + 1] = readIdx(t + 1);
-        expanded[t * 3 + 2] = readIdx(t + 2);
+        // Preserve winding while placing v_{t+1} first (Vulkan TRIANGLE_FAN provoking vertex).
+        expanded[t * 3 + 0] = readIdx(t + 1);
+        expanded[t * 3 + 1] = readIdx(t + 2);
+        expanded[t * 3 + 2] = i0;
       }
       const fanBuf = this.#device.createBuffer({
         size: expanded.byteLength,
@@ -4381,6 +4425,15 @@ export class WebGPUVk {
       const b = this.#buffers.get(id);
       if (b) this.#bindVertexBuffer(i, b, off, p.vbMeta?.[i]);
     }
+    if (p.extraVbCopies?.length) {
+      for (const ec of p.extraVbCopies) {
+        const vb = vertexBufIds[ec.srcSlot];
+        const id = typeof vb === 'object' && vb !== null ? vb.id : vb;
+        const off = typeof vb === 'object' && vb !== null ? (vb.offset || 0) : 0;
+        const b = this.#buffers.get(id);
+        if (b) this.#bindVertexBuffer(ec.dstSlot, b, off + ec.extraOffset, p.vbMeta?.[ec.dstSlot]);
+      }
+    }
     if (pipeObj.ptExpanded) {
       this.#ensureOccQueryActive();
       const step = stride >= 16 ? stride : 16;
@@ -4484,6 +4537,15 @@ export class WebGPUVk {
       const off = typeof vb === 'object' && vb !== null ? (vb.offset || 0) : 0;
       const b = this.#buffers.get(id);
       if (b) this.#bindVertexBuffer(i, b, off, p.vbMeta?.[i]);
+    }
+    if (p.extraVbCopies?.length) {
+      for (const ec of p.extraVbCopies) {
+        const vb = vertexBufIds[ec.srcSlot];
+        const id = typeof vb === 'object' && vb !== null ? vb.id : vb;
+        const off = typeof vb === 'object' && vb !== null ? (vb.offset || 0) : 0;
+        const b = this.#buffers.get(id);
+        if (b) this.#bindVertexBuffer(ec.dstSlot, b, off + ec.extraOffset, p.vbMeta?.[ec.dstSlot]);
+      }
     }
     if (pipeObj.ptExpanded) {
       this.#ensureOccQueryActive();
