@@ -3148,7 +3148,7 @@ export class Vmia {
     this.#imageRead = null;
     const blockSize = options.blockSize || (1024 * 1024);
     const s = this.#createAsyncSource(size, asyncReadRange, {blockSize, ...options});
-    s.maxBlocks = options.maxBlocks || 96;
+    s.maxBlocks = options.maxBlocks || 256;
     this.#asyncImage = s;
     // Prime ELFROOT header + record table + string pool (pool_end at bytes 16..24) before kernel_imagefs_open().
     await this.#fetchAsyncSourceBlocks(s, 0, 0);

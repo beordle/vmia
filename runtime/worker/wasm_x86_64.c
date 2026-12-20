@@ -2824,11 +2824,16 @@ static void call_from_regs(WasmThread *t) {
     else nommu_x86_call_from_regs(&t->s, &t->regs, &t->call);
 }
 
+static int io_word_wait_noop(void *ctx, KernelTask *task, _Atomic uint32_t *word, uint32_t seen, int64_t deadline_ns) {
+    (void)ctx, (void)task, (void)word, (void)seen, (void)deadline_ns;
+    return 0;
+}
+
 static int park_on_async_io(WasmThread *t) {
     worker.lazy_pending = 0;
     t->io_parked = 1;
     int was_open = kernel_park_open(&t->task);
-    kernel_park_hold_word_uninterruptible(&t->task, NULL, NULL, &worker.io_seq, t->io_seq_seen, -1);
+    kernel_park_hold_word_uninterruptible(&t->task, io_word_wait_noop, NULL, &worker.io_seq, t->io_seq_seen, -1);
     kernel_park_close(&t->task, was_open);
     return KERNEL_SLICE_PARKED;
 }
@@ -3080,7 +3085,8 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
     t->io_seq_seen = atomic_load_explicit(&worker.io_seq, memory_order_acquire);
     if (t->io_parked) {
         t->io_parked = 0;
-        kernel_park_settle(&t->task);
+        if (t->lazy_retry && t->parked) kernel_park_settle(&t->task);
+        else kernel_park_done(&t->task);
     }
     int end = -1;
     if (t->lazy_retry) {
@@ -3105,6 +3111,7 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
         uint64_t a64_fault_addr = 0;
         uint64_t aot_delta = 0;
         uint32_t function = (!a64 && aot.image_count && !aot.off) ? aot_function(self, cur_pc, compat, &aot_delta) : 0;
+        if (worker.lazy_pending) break;
         int kind = AOT_INTERPRET;
         if (function) {
             int ran = 1;
