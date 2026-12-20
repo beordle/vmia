@@ -5130,22 +5130,27 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
             let sname = ty.name.clone().unwrap_or_default();
             for (mi, m) in members.iter().enumerate() {
                 if let TypeInner::Array { base, stride: 16, .. } = module.types[m.ty].inner {
-                    if let TypeInner::Scalar(s) = module.types[base].inner {
-                        if s.width == 4 {
-                            let sc = match s.kind {
-                                naga::ScalarKind::Uint => Some("u32"),
-                                naga::ScalarKind::Sint => Some("i32"),
-                                naga::ScalarKind::Float => Some("f32"),
-                                _ => None,
-                            };
-                            if let Some(sc_str) = sc {
-                                let fname = match &m.name {
-                                    Some(n) if !n.is_empty() => n.clone(),
-                                    _ => if mi == 0 { "member".to_string() } else { format!("member_{}", mi) },
-                                };
-                                s16_fields.push((sname.clone(), fname, sc_str));
-                            }
-                        }
+                    let elem_str = match module.types[base].inner {
+                        TypeInner::Scalar(s) if s.width == 4 => match s.kind {
+                            naga::ScalarKind::Uint => Some("u32"),
+                            naga::ScalarKind::Sint => Some("i32"),
+                            naga::ScalarKind::Float => Some("f32"),
+                            _ => None,
+                        },
+                        TypeInner::Vector { size: naga::VectorSize::Bi, scalar: s } if s.width == 4 => match s.kind {
+                            naga::ScalarKind::Uint => Some("vec2<u32>"),
+                            naga::ScalarKind::Sint => Some("vec2<i32>"),
+                            naga::ScalarKind::Float => Some("vec2<f32>"),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some(sc_str) = elem_str {
+                        let fname = match &m.name {
+                            Some(n) if !n.is_empty() => n.clone(),
+                            _ => if mi == 0 { "member".to_string() } else { format!("member_{}", mi) },
+                        };
+                        s16_fields.push((sname.clone(), fname, sc_str));
                     }
                 }
             }
@@ -8312,10 +8317,16 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
         let mut need_u = false;
         let mut need_i = false;
         let mut need_f = false;
+        let mut need_v2u = false;
+        let mut need_v2i = false;
+        let mut need_v2f = false;
         for (_, fname, sc) in &s16_fields {
             let wrap = match *sc {
                 "u32" => { need_u = true; "_vmia_s16_u32" }
                 "i32" => { need_i = true; "_vmia_s16_i32" }
+                "vec2<u32>" => { need_v2u = true; "_vmia_s16_v2u" }
+                "vec2<i32>" => { need_v2i = true; "_vmia_s16_v2i" }
+                "vec2<f32>" => { need_v2f = true; "_vmia_s16_v2f" }
                 _ => { need_f = true; "_vmia_s16_f32" }
             };
             // Replace `<fname>: array<<sc>` (both fixed and runtime arrays) with `<fname>: array<<wrap>`
@@ -8350,6 +8361,9 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
         if need_u { hdr.push_str("struct _vmia_s16_u32 { @size(16) v: u32, }\n"); }
         if need_i { hdr.push_str("struct _vmia_s16_i32 { @size(16) v: i32, }\n"); }
         if need_f { hdr.push_str("struct _vmia_s16_f32 { @size(16) v: f32, }\n"); }
+        if need_v2u { hdr.push_str("struct _vmia_s16_v2u { @size(16) v: vec2<u32>, }\n"); }
+        if need_v2i { hdr.push_str("struct _vmia_s16_v2i { @size(16) v: vec2<i32>, }\n"); }
+        if need_v2f { hdr.push_str("struct _vmia_s16_v2f { @size(16) v: vec2<f32>, }\n"); }
         if !hdr.is_empty() {
             wgsl_out = format!("{}{}", hdr, wgsl_out);
         }
