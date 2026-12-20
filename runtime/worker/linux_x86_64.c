@@ -802,6 +802,14 @@ static int linux_stage_darwin_gui_plugins(const RunSpec *spec) {
     return staged_comp;
 }
 
+static int linux_darwin_service_trace_enabled(void) {
+    return debug_option("darwin-service-trace") != NULL;
+}
+
+static void linux_darwin_trace_stderr(const char *s, size_t n) {
+    if (s && n) (void)write(STDERR_FILENO, s, n);
+}
+
 static const DarwinHost *linux_darwin_host(void) {
     static DarwinHost resolved;
     static int ready = 0;
@@ -812,6 +820,8 @@ static const DarwinHost *linux_darwin_host(void) {
             .remap_shared = linux_darwin_remap_shared,
             .thread_start = linux_darwin_thread_start,
             .thread_rendezvous = linux_darwin_thread_rendezvous,
+            .service_trace_enabled = linux_darwin_service_trace_enabled,
+            .trace_stderr = linux_darwin_trace_stderr,
         };
         const char *air_opt = debug_option("darwin-air");
         if (air_opt) {
@@ -3588,6 +3598,10 @@ static void start_spawn(WorkerProcess *self, const LinuxZygoteStart *start, Linu
                 &self->process, task, linux_darwin_host(), program->darwin_macho,
                 prepared->program.exec.envp, prepared->program.exec.envc,
                 NULL, NULL, 0);
+            if (program->darwin_macho && debug_option("darwin-virtual-frame"))
+                kernel_darwin_windowserver_set_dump_path(debug_option("darwin-virtual-frame"));
+            if (program->darwin_macho && debug_option("darwin-virtual-events"))
+                kernel_darwin_windowserver_script_events(debug_option("darwin-virtual-events"));
 #endif
         }
     }
@@ -3658,6 +3672,7 @@ const DebugOptionInfo linux_worker_debug_options[] = {
     {"darwin-gpu", "auto|vulkan|soft", "select Darwin guest GPU backend (vulkan probes host Vulkan/Lavapipe, soft uses core software)"},
     {"darwin-air", "auto|c|llvm", "select AIR->SPIR-V translator backend (auto prefers host libLLVM, c forces pure-C Route A, llvm forces Route B)"},
     {"darwin-gpu-trace", "0|1|2", "trace Vulkan render passes, pipelines, and draw calls to stderr"},
+    {"darwin-service-trace", NULL, "trace Darwin Mach/XPC service lookups and RPCs to stderr"},
 #endif
     {"test-hooks", NULL, "for tests: the guest may ask for a descriptor's host handle"},
     {NULL, NULL, NULL},

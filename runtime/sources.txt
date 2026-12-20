@@ -459,6 +459,7 @@ core/task/darwin_lsd.c
 core/task/darwin_pasteboard.c
 core/task/darwin_portable_host.c
 core/task/darwin_psynch.c
+core/task/darwin_runningboard.c
 core/task/darwin_trustd.c
 core/task/darwin_xpc_launch.c
 core/task/darwin_mach.c

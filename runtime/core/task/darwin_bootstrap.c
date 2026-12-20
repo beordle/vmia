@@ -12,6 +12,7 @@
 #include "core/task/darwin_pasteboard.h"
 #include "core/task/darwin_surface.h"
 #include "core/task/darwin_windowserver.h"
+#include "core/task/darwin_runningboard.h"
 #include "core/task/darwin_trustd.h"
 #include "core/task/darwin_xpc.h"
 #include "core/task/darwin_xpc_launch.h"
@@ -438,6 +439,7 @@ static int darwin_builtin_xpc_rpc(KernelTask *task, const DarwinHost *darwin, Da
     if (relock && !state->xpc_out_buf) state->xpc_out_buf = xpc_out;
     else free(xpc_out);
     if (server->kind == DARWIN_PORT_LIBINFO || server->kind == DARWIN_PORT_LSD ||
+        server->kind == DARWIN_PORT_RUNNINGBOARD ||
         ((server->kind == DARWIN_PORT_CFPREFSD || server->kind == DARWIN_PORT_TRUSTD) && variant)) {
         // System daemons run as root (uid=0, euid=0, pid=1), checked by privileged XPC pipes.
         uint32_t root_audit[8] = {UINT32_MAX, 0, 0, 0, 0, 1, 0, 1};
@@ -477,6 +479,24 @@ int darwin_trustd_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPort *se
     return darwin_builtin_xpc_rpc(task, darwin, server, send_address, receive_address, sent,
                                   capacity, bits, options, id, local, timeout_arg,
                                   darwin_trustd_xpc_adapter, state->trustd);
+}
+
+static size_t darwin_runningboard_xpc_adapter(KernelTask *task, void *handler_ctx, uint8_t variant,
+                                              const char *home, const void *xpc_in, size_t xpc_len,
+                                              void *out_buf, size_t out_cap) {
+    (void)variant;
+    (void)home;
+    return darwin_runningboard_handle_xpc(task, (const DarwinHost *)handler_ctx,
+                                          xpc_in, xpc_len, out_buf, out_cap);
+}
+
+int darwin_runningboard_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPort *server,
+                            uint64_t send_address, uint64_t receive_address,
+                            uint32_t sent, uint32_t capacity, uint32_t bits,
+                            uint32_t options, uint32_t id, uint32_t local, uint32_t timeout_arg) {
+    return darwin_builtin_xpc_rpc(task, darwin, server, send_address, receive_address, sent,
+                                  capacity, bits, options, id, local, timeout_arg,
+                                  darwin_runningboard_xpc_adapter, (void *)darwin);
 }
 
 static size_t darwin_pasteboard_xpc_adapter(KernelTask *task, void *handler_ctx, uint8_t variant,
@@ -834,8 +854,8 @@ void kernel_darwin_set_env_meta(DarwinAbiState *state, char *const *envp, size_t
 // while spawning/waiting and re-locks before returning the bound channel ID (or 0).
 static uint32_t darwin_service_spawn_and_wait(KernelTask *task, const DarwinHost *darwin,
                                               KernelChannels *channels, const char *name,
-                                              const char *exec_path, const char *extra_env,
-                                              int detach_stdio) {
+                                              const char *exec_path, const char *extra_arg,
+                                              const char *extra_env, int detach_stdio) {
     if (!task || !darwin || !darwin->spawn || !channels || !name || !name[0] || !exec_path || !exec_path[0])
         return 0;
     DarwinAbiState *state = &task->process->darwin;
@@ -928,7 +948,17 @@ static uint32_t darwin_service_spawn_and_wait(KernelTask *task, const DarwinHost
             if (tmpdir_copy[0])
                 snprintf(env_bufs[env_count++], sizeof(env_bufs[0]), "TMPDIR=%s", tmpdir_copy);
 
-            uint64_t argv_ptrs[2] = {path_va, 0};
+            uint64_t arg1_va = 0;
+            if (extra_arg && extra_arg[0]) {
+                size_t arg1_len = strlen(extra_arg) + 1;
+                if (str_off + arg1_len < sizeof(page)) {
+                    arg1_va = base + str_off;
+                    memcpy(page + str_off, extra_arg, arg1_len);
+                    str_off += (arg1_len + 7u) & ~(size_t)7u;
+                }
+            }
+
+            uint64_t argv_ptrs[3] = {path_va, arg1_va, 0};
             uint64_t envp_ptrs[9] = {0};
             for (size_t i = 0; i < env_count; ++i) {
                 size_t elen = strlen(env_bufs[i]) + 1;
@@ -998,7 +1028,7 @@ static uint32_t darwin_xpc_bundle_try_launch(KernelTask *task, const DarwinHost 
                                       exec_path, sizeof(exec_path)))
         return 0;
 
-    return darwin_service_spawn_and_wait(task, darwin, channels, name, exec_path, NULL, 0);
+    return darwin_service_spawn_and_wait(task, darwin, channels, name, exec_path, NULL, NULL, 0);
 }
 
 static uint32_t darwin_rootfs_daemon_try_launch(KernelTask *task, const DarwinHost *darwin,
@@ -1007,15 +1037,18 @@ static uint32_t darwin_rootfs_daemon_try_launch(KernelTask *task, const DarwinHo
     static const struct {
         const char *service;
         const char *exec_path;
+        const char *extra_arg;
         const char *extra_env;
     } kRootfsDaemons[] = {
-        {"com.apple.system.notification_center", "/usr/sbin/notifyd", "ASL_DISABLE=1"},
+        {"com.apple.system.notification_center", "/usr/sbin/notifyd", NULL, "ASL_DISABLE=1"},
     };
     const char *exec_path = NULL;
+    const char *extra_arg = NULL;
     const char *extra_env = NULL;
     for (size_t i = 0; i < sizeof(kRootfsDaemons) / sizeof(kRootfsDaemons[0]); ++i) {
         if (!strcmp(name, kRootfsDaemons[i].service)) {
             exec_path = kRootfsDaemons[i].exec_path;
+            extra_arg = kRootfsDaemons[i].extra_arg;
             extra_env = kRootfsDaemons[i].extra_env;
             break;
         }
@@ -1027,7 +1060,7 @@ static uint32_t darwin_rootfs_daemon_try_launch(KernelTask *task, const DarwinHo
     KernelStat st = {0};
     if (kernel_files_stat_named(task->process->files, KERNEL_AT_FDCWD, stat_path, 0, &st, NULL, NULL, 0) != 0)
         return 0;
-    return darwin_service_spawn_and_wait(task, darwin, channels, name, exec_path, extra_env, 1);
+    return darwin_service_spawn_and_wait(task, darwin, channels, name, exec_path, extra_arg, extra_env, 1);
 }
 
 int darwin_bootstrap_rpc(KernelTask *task, const DarwinHost *darwin,
@@ -1081,6 +1114,13 @@ int darwin_bootstrap_rpc(KernelTask *task, const DarwinHost *darwin,
     KernelProcessTable *table = kernel_cred_table(task->process);
     uint32_t pid = (uint32_t)kernel_getpid(task);
     int check_in = request.id == DARWIN_BOOTSTRAP_CHECK_IN || request.id == DARWIN_BOOTSTRAP_XPC_CHECK_IN;
+    if (darwin && darwin->trace_stderr && darwin->service_trace_enabled &&
+        darwin->service_trace_enabled()) {
+        char btr[256];
+        int btn = snprintf(btr, sizeof(btr), "vmia darwin-bootstrap pid=%d op=%s id=0x%x name=%s\n",
+                           task->process->pid, check_in ? "check_in" : "lookup", request.id, name);
+        if (btn > 0) darwin->trace_stderr(btr, (size_t)btn);
+    }
     // On macOS, launchd allows bootstrap_check_in for a daemon's own service without
     // requiring mach-register in its sandbox profile (e.g. com.apple.securityd.sb).
     if (!check_in) {
@@ -1162,6 +1202,7 @@ int darwin_bootstrap_rpc(KernelTask *task, const DarwinHost *darwin,
         {"com.apple.pasteboard.1", ROUTE_BOTH, DARWIN_PORT_PASTEBOARD, 0u, NULL},
         {"com.apple.trustd", ROUTE_BOTH, DARWIN_PORT_TRUSTD, 1u, NULL},
         {"com.apple.trustd.agent", ROUTE_BOTH, DARWIN_PORT_TRUSTD, 0u, NULL},
+        {"com.apple.runningboard", ROUTE_BOTH, DARWIN_PORT_RUNNINGBOARD, 1u, NULL},
         {"com.apple.hiservices-xpcservice", ROUTE_XPC, DARWIN_PORT_XPC_STUB, 0u, NULL},
         {"com.apple.coreservices.launchservicesd", ROUTE_BOTH | ROUTE_FALLBACK_NO_HOST_GFX, DARWIN_PORT_LSD, DARWIN_LSD_LAUNCHSERVICESD, NULL},
         {"com.apple.windowserver.active", ROUTE_MACH | ROUTE_FALLBACK_NO_HOST_GFX, 0, 0, darwin_windowserver_port},

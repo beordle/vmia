@@ -1,0 +1,162 @@
+#include "core/task/darwin_runningboard.h"
+
+#include "core/task/darwin_internal.h"
+#include "core/task/darwin_syscall.h"
+#include "core/task/darwin_xpc.h"
+#include "core/task/task.h"
+
+#include <stdatomic.h>
+#include <stdio.h>
+#include <string.h>
+
+// NSKeyedArchiver bplist00 encoding of a single BSAuditToken at $top["1"].
+// The 32-byte audit_token_t payload begins at byte offset 122 (right after 0x4f 0x10 0x20).
+enum { RBS_AUDIT_TOKEN_ARCHIVE_OFFSET = 122u };
+
+static const unsigned char kRbsAuditTokenArchive[274] = {
+    0x62, 0x70, 0x6c, 0x69, 0x73, 0x74, 0x30, 0x30, 0xd4, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+    0x0a, 0x58, 0x24, 0x76, 0x65, 0x72, 0x73, 0x69, 0x6f, 0x6e, 0x59, 0x24, 0x61, 0x72, 0x63, 0x68,
+    0x69, 0x76, 0x65, 0x72, 0x54, 0x24, 0x74, 0x6f, 0x70, 0x58, 0x24, 0x6f, 0x62, 0x6a, 0x65, 0x63,
+    0x74, 0x73, 0x12, 0x00, 0x01, 0x86, 0xa0, 0x5f, 0x10, 0x0f, 0x4e, 0x53, 0x4b, 0x65, 0x79, 0x65,
+    0x64, 0x41, 0x72, 0x63, 0x68, 0x69, 0x76, 0x65, 0x72, 0xd1, 0x08, 0x09, 0x51, 0x31, 0x80, 0x01,
+    0xa4, 0x0b, 0x0c, 0x11, 0x12, 0x55, 0x24, 0x6e, 0x75, 0x6c, 0x6c, 0xd2, 0x0d, 0x0e, 0x0f, 0x10,
+    0x56, 0x24, 0x63, 0x6c, 0x61, 0x73, 0x73, 0x5b, 0x5f, 0x61, 0x75, 0x64, 0x69, 0x74, 0x54, 0x6f,
+    0x6b, 0x65, 0x6e, 0x80, 0x03, 0x80, 0x02, 0x4f, 0x10, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xd2, 0x13, 0x14, 0x15, 0x16, 0x5a,
+    0x24, 0x63, 0x6c, 0x61, 0x73, 0x73, 0x6e, 0x61, 0x6d, 0x65, 0x58, 0x24, 0x63, 0x6c, 0x61, 0x73,
+    0x73, 0x65, 0x73, 0x5c, 0x42, 0x53, 0x41, 0x75, 0x64, 0x69, 0x74, 0x54, 0x6f, 0x6b, 0x65, 0x6e,
+    0xa2, 0x17, 0x18, 0x5c, 0x42, 0x53, 0x41, 0x75, 0x64, 0x69, 0x74, 0x54, 0x6f, 0x6b, 0x65, 0x6e,
+    0x58, 0x4e, 0x53, 0x4f, 0x62, 0x6a, 0x65, 0x63, 0x74, 0x08, 0x11, 0x1a, 0x24, 0x29, 0x32, 0x37,
+    0x49, 0x4c, 0x4e, 0x50, 0x55, 0x5b, 0x60, 0x67, 0x73, 0x75, 0x77, 0x9a, 0x9f, 0xaa, 0xb3, 0xc0,
+    0xc3, 0xd0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x19, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0xd9,
+};
+
+static _Atomic uint64_t g_rbs_assertion_seq = 1u;
+
+static void rbs_write_process_handle(DarwinXpcWriter *xw, const char *key,
+                                     int32_t pid, uint32_t uid, const char *comm) {
+    char desc[96];
+    snprintf(desc, sizeof(desc), "anon<%s>(%u)", (comm && comm[0]) ? comm : "process", uid);
+
+    darwin_xpc_write_key(xw, key);
+    size_t h_off = darwin_xpc_begin_container(xw, DARWIN_XPC_DICTIONARY, 6u);
+    darwin_xpc_write_kv_str(xw, "bsx_class", "RBSProcessHandle");
+    darwin_xpc_write_kv_u64(xw, "_data", ((uint64_t)0x52425300u << 32) | (uint32_t)pid);
+    darwin_xpc_write_kv_u64(xw, "_pid", (uint64_t)(uint32_t)pid);
+
+    darwin_xpc_write_key(xw, "_bsAuditToken");
+    size_t at_off = darwin_xpc_begin_container(xw, DARWIN_XPC_DICTIONARY, 1u);
+    darwin_xpc_write_kv_str(xw, "bsx_index", "1");
+    darwin_xpc_end_container(xw, at_off, 1u);
+
+    darwin_xpc_write_key(xw, "_identity");
+    size_t id_off = darwin_xpc_begin_container(xw, DARWIN_XPC_DICTIONARY, 4u);
+    darwin_xpc_write_kv_str(xw, "bsx_class", "RBSOpaqueProcessIdentity");
+    darwin_xpc_write_kv_i64(xw, "_pid", (int64_t)pid);
+    darwin_xpc_write_kv_i64(xw, "_auid", (int64_t)uid);
+    darwin_xpc_write_kv_str(xw, "_description", desc);
+    darwin_xpc_end_container(xw, id_off, 4u);
+
+    darwin_xpc_write_key(xw, "_bundle");
+    size_t b_off = darwin_xpc_begin_container(xw, DARWIN_XPC_DICTIONARY, 1u);
+    darwin_xpc_write_kv_str(xw, "bsx_class", "RBSProcessBundle");
+    darwin_xpc_end_container(xw, b_off, 1u);
+
+    darwin_xpc_end_container(xw, h_off, 6u);
+}
+
+static void rbs_write_audit_archive(DarwinXpcWriter *xw, const uint32_t audit[8]) {
+    unsigned char archive[sizeof(kRbsAuditTokenArchive)];
+    memcpy(archive, kRbsAuditTokenArchive, sizeof(archive));
+    memcpy(archive + RBS_AUDIT_TOKEN_ARCHIVE_OFFSET, audit, 32u);
+    darwin_xpc_write_kv_data(xw, "bsx_archive", archive, sizeof(archive));
+}
+
+size_t darwin_runningboard_handle_xpc(KernelTask *task, const DarwinHost *darwin,
+                                      const void *xpc_in, size_t xpc_len,
+                                      void *out_buf, size_t out_cap) {
+    uint32_t count = 0;
+    size_t pos = 0, end = 0;
+    if (!darwin_xpc_begin_read_root(xpc_in, xpc_len, &count, &pos, &end)) return 0;
+
+    const unsigned char *data = (const unsigned char *)xpc_in;
+    char selector[128] = {0};
+    uint64_t arg0_u64 = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        const char *key = darwin_xpc_read_key(data, end, &pos);
+        if (!key) break;
+        if (strcmp(key, "rbs_selector") == 0) {
+            if (!darwin_xpc_read_string(data, end, &pos, selector, sizeof(selector)))
+                break;
+        } else if (strcmp(key, "rbs_argument_0") == 0 && pos + 4 <= end &&
+                   (darwin_xpc_rd_u32(data + pos) == DARWIN_XPC_UINT64 ||
+                    darwin_xpc_rd_u32(data + pos) == DARWIN_XPC_INT64)) {
+            if (!darwin_xpc_read_u64(data, end, &pos, &arg0_u64))
+                break;
+        } else {
+            if (!darwin_xpc_skip_value(data, end, &pos, 0))
+                break;
+        }
+    }
+
+    if (darwin && darwin->trace_stderr && darwin->service_trace_enabled &&
+        darwin->service_trace_enabled()) {
+        char trace[192];
+        int tn = snprintf(trace, sizeof(trace), "vmia darwin-runningboard sel=%s pid=%d\n",
+                          selector[0] ? selector : "<none>",
+                          task && task->process ? task->process->pid : 0);
+        if (tn > 0) darwin->trace_stderr(trace, (size_t)tn);
+    }
+
+    // Async one-way methods (prefixed "void_" or "async_") expect no reply.
+    if (strncmp(selector, "void_", 5) == 0 || strncmp(selector, "async_", 6) == 0) return 0;
+
+    uint32_t audit[8] = {0};
+    darwin_audit_token(task, audit);
+    int32_t caller_pid = (int32_t)audit[5];
+    uint32_t caller_uid = audit[1];
+    const char *comm = (task && task->comm[0]) ? task->comm : "process";
+
+    DarwinXpcWriter xw = {.buf = (unsigned char *)out_buf, .cap = out_cap};
+    darwin_xpc_write_header(&xw);
+
+    if (strncmp(selector, "handshake", 9) == 0) {
+        size_t root = darwin_xpc_begin_container(&xw, DARWIN_XPC_DICTIONARY, 2u);
+        rbs_write_audit_archive(&xw, audit);
+        darwin_xpc_write_key(&xw, "return-value");
+        size_t resp = darwin_xpc_begin_container(&xw, DARWIN_XPC_DICTIONARY, 2u);
+        darwin_xpc_write_kv_str(&xw, "bsx_class", "RBSHandshakeResponse");
+        rbs_write_process_handle(&xw, "_handle", caller_pid, caller_uid, comm);
+        darwin_xpc_end_container(&xw, resp, 2u);
+        darwin_xpc_end_container(&xw, root, 2u);
+    } else if (strncmp(selector, "handleFor", 9) == 0) {
+        int32_t target_pid = caller_pid;
+        if (arg0_u64 > 0 && (arg0_u64 & 0xffffffffu) > 0 && (arg0_u64 & 0xffffffffu) < 0x100000u)
+            target_pid = (int32_t)(arg0_u64 & 0xffffffffu);
+        audit[5] = (uint32_t)target_pid;
+        size_t root = darwin_xpc_begin_container(&xw, DARWIN_XPC_DICTIONARY, 2u);
+        rbs_write_audit_archive(&xw, audit);
+        rbs_write_process_handle(&xw, "return-value", target_pid, caller_uid, comm);
+        darwin_xpc_end_container(&xw, root, 2u);
+    } else if (strncmp(selector, "acquireAssertion", 16) == 0) {
+        uint64_t seq = atomic_fetch_add_explicit(&g_rbs_assertion_seq, 1u, memory_order_relaxed);
+        size_t root = darwin_xpc_begin_container(&xw, DARWIN_XPC_DICTIONARY, 1u);
+        darwin_xpc_write_key(&xw, "return-value");
+        size_t aid = darwin_xpc_begin_container(&xw, DARWIN_XPC_DICTIONARY, 4u);
+        darwin_xpc_write_kv_str(&xw, "bsx_class", "RBSAssertionIdentifier");
+        darwin_xpc_write_kv_i64(&xw, "serverPid", 1);
+        darwin_xpc_write_kv_i64(&xw, "clientPid", (int64_t)caller_pid);
+        darwin_xpc_write_kv_u64(&xw, "count", seq);
+        darwin_xpc_end_container(&xw, aid, 4u);
+        darwin_xpc_end_container(&xw, root, 1u);
+    } else {
+        // Default: empty success dictionary (no __RBSXPCError__).
+        size_t root = darwin_xpc_begin_container(&xw, DARWIN_XPC_DICTIONARY, 0u);
+        darwin_xpc_end_container(&xw, root, 0u);
+    }
+
+    return xw.overflow ? 0 : xw.pos;
+}

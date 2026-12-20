@@ -197,6 +197,7 @@ int darwin_restartable_rpc(KernelTask *task, const DarwinHost *darwin, uint64_t 
 int darwin_service_reply(KernelTask *task, const DarwinHost *darwin, uint32_t service_flags, unsigned char *native, uint32_t local, uint64_t address, uint32_t capacity);
 int darwin_service_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPort *server, DarwinPort *reply, uint64_t address, uint32_t sent, uint32_t capacity, uint32_t bits, uint32_t options, uint32_t id);
 int darwin_trustd_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPort *server, uint64_t send_address, uint64_t receive_address, uint32_t sent, uint32_t capacity, uint32_t bits, uint32_t options, uint32_t id, uint32_t local, uint32_t timeout_arg);
+int darwin_runningboard_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPort *server, uint64_t send_address, uint64_t receive_address, uint32_t sent, uint32_t capacity, uint32_t bits, uint32_t options, uint32_t id, uint32_t local, uint32_t timeout_arg);
 int darwin_xpc_stub_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPort *server, uint64_t send_address, uint64_t receive_address, uint32_t sent, uint32_t capacity, uint32_t bits, uint32_t options, uint32_t id, uint32_t local, uint32_t timeout_arg);
 
 // ---- Psynch Mutex / CV / RWLock (defined in darwin_psynch.c) -----------------------------------
