@@ -923,8 +923,14 @@ static _Noreturn void guest_fault(X86ShadowSpace *engine, uint64_t guest_rip, X8
 
 
 void x86_shadow_lock(X86ShadowSpace *engine) {
+    int64_t began = engine->host.monotonic_ns();
     if (engine->host.lock_memory) engine->host.lock_memory(engine->host.context);
+    int64_t locked = engine->host.monotonic_ns();
     lock_engine(engine);
+    int64_t done = engine->host.monotonic_ns();
+    // Waits counted from 1 us: the clock's own cost and an uncontended lock stay out.
+    if (locked - began >= 1000) __atomic_add_fetch(&engine->stats.memory_wait_ns, (uint64_t)(locked - began), __ATOMIC_RELAXED);
+    if (done - locked >= 1000) __atomic_add_fetch(&engine->stats.lock_wait_ns, (uint64_t)(done - locked), __ATOMIC_RELAXED);
 }
 
 void x86_shadow_unlock(X86ShadowSpace *engine) {
@@ -2928,6 +2934,7 @@ static uintptr_t continue_learning(X86ShadowSpace *engine, X86ThreadState *state
         uint64_t rip = thread_block_id(state);
         size_t avail;
         unsigned permissions;
+        int64_t began = engine->host.monotonic_ns();
         x86_shadow_lock(engine);
         ++engine->stats.lookups;
         if (engine->host.safe_point && !find_block(engine, rip) &&
@@ -2950,6 +2957,8 @@ static uintptr_t continue_learning(X86ShadowSpace *engine, X86ThreadState *state
         if (learn_jump && code_alive(engine, ran, learn_jump)) learn_site(engine, learn_jump, link_jump, b);
         uintptr_t pc = b->shadow_pc;
         leave_locked(engine, state);
+        int64_t took = engine->host.monotonic_ns() - began;
+        engine->stats.learn_ns += took > 0 ? (uint64_t)took : 0;
         x86_shadow_unlock(engine);
         return pc;
     }
@@ -3061,12 +3070,12 @@ void x86_shadow_print_trap_sites(X86ShadowSpace *engine) {
     qsort(copy, used, sizeof(X86TrapSite), by_count);
     // Each line in one write: the processes of an instance share stderr.
     long id = engine->host.report_id ? engine->host.report_id() : 0L;
-    char line[768];
+    char line[1024];
     snprintf(line, sizeof(line),
              "vmia-x86-shadow[%ld]: trap-sites at %.3f s: %llu at %zu sites (%llu found no room); traps=%llu kicks=%llu "
              "kick_steps=%llu kick_stops_at_once=%llu lookups=%llu indirect_misses=%llu shared_exits=%llu blocks=%llu "
              "watch_faults=%llu invalidations=%llu translation_waits=%llu shared_adopted=%llu shared_published=%llu "
-             "translate_ms=%llu\n",
+             "translate_ms=%llu learn_ms=%llu memory_wait_ms=%llu lock_wait_ms=%llu\n",
              id, (double)engine->host.monotonic_ns() / 1e9, (unsigned long long)total, used,
              (unsigned long long)__atomic_load_n(&engine->trap_sites_lost, __ATOMIC_RELAXED),
              (unsigned long long)__atomic_load_n(&engine->stats.traps, __ATOMIC_RELAXED),
@@ -3082,7 +3091,10 @@ void x86_shadow_print_trap_sites(X86ShadowSpace *engine) {
              (unsigned long long)__atomic_load_n(&engine->stats.translation_waits, __ATOMIC_RELAXED),
              (unsigned long long)__atomic_load_n(&engine->stats.shared_adopted, __ATOMIC_RELAXED),
              (unsigned long long)__atomic_load_n(&engine->stats.shared_published, __ATOMIC_RELAXED),
-             (unsigned long long)(__atomic_load_n(&engine->stats.translate_ns, __ATOMIC_RELAXED) / 1000000));
+             (unsigned long long)(__atomic_load_n(&engine->stats.translate_ns, __ATOMIC_RELAXED) / 1000000),
+             (unsigned long long)(__atomic_load_n(&engine->stats.learn_ns, __ATOMIC_RELAXED) / 1000000),
+             (unsigned long long)(__atomic_load_n(&engine->stats.memory_wait_ns, __ATOMIC_RELAXED) / 1000000),
+             (unsigned long long)(__atomic_load_n(&engine->stats.lock_wait_ns, __ATOMIC_RELAXED) / 1000000));
     fputs(line, stderr);
     for (size_t i = 0; i < used && i < 40; ++i) {
         uint64_t rip = copy[i].key & UINT64_C(0xffffffffffff);
@@ -4312,7 +4324,7 @@ X86ShadowStats x86_shadow_stats(X86ShadowSpace *engine) {
 void x86_shadow_print_stats(X86ShadowSpace *engine) {
     X86ShadowStats s = x86_shadow_stats(engine);
     fprintf(stderr,
-            "vmia-x86-shadow: stats blocks=%llu translate_ms=%llu direct_patches=%llu invalidations=%llu "
+            "vmia-x86-shadow: stats blocks=%llu translate_ms=%llu learn_ms=%llu memory_wait_ms=%llu lock_wait_ms=%llu direct_patches=%llu invalidations=%llu "
             "watch_faults=%llu watch_replays=%llu watch_bursts=%llu watch_protections=%llu shared_drops=%llu "
             "object_drops=%llu traps=%llu lookups=%llu indirect_misses=%llu recycles=%llu "
             "inline_sites=%llu inline_links=%llu inline_skips=%llu diversions=%llu shadow_bytes=%llu "
@@ -4321,7 +4333,8 @@ void x86_shadow_print_stats(X86ShadowSpace *engine) {
             "shared_published=%llu shared_exits=%llu shared_bytes=%llu shared_located=%llu shared_full=%llu "
             "shared_diversions=%llu kicks=%llu kick_steps=%llu kick_stops_at_once=%llu\n",
             (unsigned long long)s.blocks_translated, (unsigned long long)(s.translate_ns / 1000000),
-            (unsigned long long)s.direct_patches, (unsigned long long)s.invalidations,
+            (unsigned long long)(s.learn_ns / 1000000), (unsigned long long)(s.memory_wait_ns / 1000000),
+            (unsigned long long)(s.lock_wait_ns / 1000000), (unsigned long long)s.direct_patches, (unsigned long long)s.invalidations,
             (unsigned long long)s.write_watch_faults, (unsigned long long)s.watch_replays,
             (unsigned long long)s.watch_bursts, (unsigned long long)s.watch_protections,
             (unsigned long long)s.shared_code_drops, (unsigned long long)s.object_code_drops,

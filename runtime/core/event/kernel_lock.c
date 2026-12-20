@@ -7,6 +7,8 @@
 #include "core/task/exec_hooks.h"
 #include "core/task/sys_process.h"
 #include "core/task/task.h"
+#include "core/task/clock.h"
+#include "core/guest.h"
 #include "core/instance/record_mm.h"
 
 void kernel_locks_init(KernelLocks *locks) {
@@ -102,7 +104,11 @@ void kernel_lock_acquire(KernelTask *task, KernelLockClass cls) {
     if ((missing & KERNEL_HELD_FILES) && (held & KERNEL_HELD_FILES_READ))
         lock_bug("read lock of files cannot become a write lock", held, wanted);
     if (rank(held) >= lowest_rank(missing)) lock_bug("lock order", held, wanted);
+    // --debug syscall-stats: how long the call waited for the address space (core/trace.c).
+    int64_t began = task->syscall_stats && (missing & (KERNEL_HELD_MM_READ | KERNEL_HELD_MM_WRITE))
+                        ? kernel_clock_monotonic_ns() : -1;
     take(locks, missing);
+    if (began >= 0) linux_syscall_stats_mm_wait(task, kernel_clock_monotonic_ns() - began);
     task->locks_held = held | missing;
 }
 

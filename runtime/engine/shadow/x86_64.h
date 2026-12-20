@@ -484,6 +484,13 @@ typedef struct {
     uint64_t blocks_translated; // when the guest first jumped there (--debug shadow-trace lists them)
     // Host time the translator took for the blocks translate_locked asked of it (outside the lock).
     uint64_t translate_ns;
+    // Host time of the engine's locked way (continue_learning past continue_unlocked: the lookup
+    // that missed, the translation, the links), and of that the waits for the memory's lock
+    // (X86ShadowHost.lock_memory, which a change to the address space holds for writing) and for the
+    // engine's own lock. Their ratio to the process's CPU time says what new code costs it.
+    uint64_t learn_ns;
+    uint64_t memory_wait_ns;
+    uint64_t lock_wait_ns;
     uint64_t direct_patches;
     uint64_t invalidations;
     // Writes that faulted on a watched page; of those, the ones replayed, and the pages a burst of
