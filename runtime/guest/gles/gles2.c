@@ -664,11 +664,43 @@ GL_EXPORT void glUniformMatrix4fv(GLint loc, GLsizei count, GLboolean transpose,
     gles_memcpy(p + 12, val, bytes);
 }
 
+enum { MAP_SLOTS = 12, BUF_SIZE_SLOTS = 1024 };
+typedef struct {
+    GLenum target;
+    GLuint id;
+    void *ptr;
+    size_t map_len;
+    GLintptr offset;
+    GLsizeiptr length;
+    GLbitfield access;
+} VmiaBufMap;
+static VmiaBufMap g_buf_maps[MAP_SLOTS];
+static struct { GLuint id; GLsizeiptr size; } g_buf_sizes[BUF_SIZE_SLOTS];
+
+static VmiaBufMap *buf_slot(GLenum target) {
+    for (int i = 0; i < MAP_SLOTS; ++i)
+        if (g_buf_maps[i].target == target) return &g_buf_maps[i];
+    for (int i = 0; i < MAP_SLOTS; ++i)
+        if (g_buf_maps[i].target == 0) { g_buf_maps[i].target = target; return &g_buf_maps[i]; }
+    return &g_buf_maps[0];
+}
+static void buf_record_size(GLuint id, GLsizeiptr size) {
+    if (!id) return;
+    g_buf_sizes[id % BUF_SIZE_SLOTS].id = id;
+    g_buf_sizes[id % BUF_SIZE_SLOTS].size = size;
+}
+static GLsizeiptr buf_lookup_size(GLuint id) {
+    if (id && g_buf_sizes[id % BUF_SIZE_SLOTS].id == id && g_buf_sizes[id % BUF_SIZE_SLOTS].size > 0)
+        return g_buf_sizes[id % BUF_SIZE_SLOTS].size;
+    return 65536;
+}
+
 GL_EXPORT void glGenBuffers(GLsizei n, GLuint *names) { gen_objects(GLES_OP_GEN_BUFFERS, n, names); }
 GL_EXPORT void glDeleteBuffers(GLsizei n, const GLuint *names) { delete_objects(GLES_OP_DELETE_BUFFERS, n, names); }
 GL_EXPORT void glBindBuffer(GLenum target, GLuint name) {
     VmiaGlesCtx *c = current_ctx();
     if (!c) return;
+    buf_slot(target)->id = name;
     unsigned char *p = begin_cmd(c, GLES_OP_BIND_BUFFER, 8);
     if (p) put_u32(p, 0, target), put_u32(p, 4, name);
 }
@@ -692,6 +724,7 @@ GL_EXPORT void glBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, 
 GL_EXPORT void glBufferData(GLenum target, GLsizeiptr size, const void *data, GLenum usage) {
     VmiaGlesCtx *c = current_ctx();
     if (!c || size < 0) return;
+    buf_record_size(buf_slot(target)->id, size);
     size_t dlen = data ? (size_t)size : 0;
     if (dlen > CMD_BUF_CAP - 64u) {
         unsigned char *p = begin_cmd(c, GLES_OP_BUFFER_DATA, 16);
@@ -704,6 +737,41 @@ GL_EXPORT void glBufferData(GLenum target, GLsizeiptr size, const void *data, GL
     if (!p) return;
     put_u32(p, 0, target), put_u32(p, 4, (uint32_t)size), put_u32(p, 8, usage), put_u32(p, 12, data ? 1u : 0u);
     if (dlen) gles_memcpy(p + 16, data, dlen);
+}
+GL_EXPORT void *glMapBufferRange(GLenum target, GLintptr offset, GLsizeiptr length, GLbitfield access) {
+    if (length <= 0 || offset < 0) return NULL;
+    VmiaBufMap *m = buf_slot(target);
+    if (m->ptr) { sys_munmap(m->ptr, m->map_len); m->ptr = NULL; }
+    size_t map_len = ((size_t)length + 4095u) & ~(size_t)4095u;
+    void *ptr = sys_mmap(NULL, map_len, GLES_PROT_READ | GLES_PROT_WRITE,
+                         GLES_MAP_PRIVATE | GLES_MAP_ANONYMOUS, -1, 0);
+    if ((intptr_t)ptr < 0 || !ptr) return NULL;
+    m->ptr = ptr;
+    m->map_len = map_len;
+    m->offset = offset;
+    m->length = length;
+    m->access = access;
+    return ptr;
+}
+GL_EXPORT void *glMapBuffer(GLenum target, GLenum access) {
+    VmiaBufMap *m = buf_slot(target);
+    GLbitfield bits = (access == 0x88B8 /* GL_READ_ONLY */) ? 0x0001u : 0x0002u;
+    return glMapBufferRange(target, 0, buf_lookup_size(m->id), bits);
+}
+GL_EXPORT void glFlushMappedBufferRange(GLenum target, GLintptr offset, GLsizeiptr length) {
+    VmiaBufMap *m = buf_slot(target);
+    if (!m->ptr || offset < 0 || length <= 0 || offset + length > m->length) return;
+    glBufferSubData(target, m->offset + offset, length, (const unsigned char *)m->ptr + offset);
+}
+GL_EXPORT GLboolean glUnmapBuffer(GLenum target) {
+    VmiaBufMap *m = buf_slot(target);
+    if (!m->ptr) return 0;
+    if ((m->access & 0x0002u) && !(m->access & 0x0010u /* GL_MAP_FLUSH_EXPLICIT_BIT */)) {
+        glBufferSubData(target, m->offset, m->length, m->ptr);
+    }
+    sys_munmap(m->ptr, m->map_len);
+    m->ptr = NULL;
+    return 1;
 }
 
 GL_EXPORT void glGenVertexArrays(GLsizei n, GLuint *names) { gen_objects(GLES_OP_GEN_VERTEX_ARRAYS, n, names); }
@@ -973,6 +1041,13 @@ GL_EXPORT void glSamplerParameterf(GLuint sampler, GLenum pname, GLfloat param) 
 GL_EXPORT void glSamplerParameteriv(GLuint sampler, GLenum pname, const GLint *params) { (void)sampler; (void)pname; (void)params; }
 GL_EXPORT void glSamplerParameterfv(GLuint sampler, GLenum pname, const GLfloat *params) { (void)sampler; (void)pname; (void)params; }
 GL_EXPORT GLboolean glIsSampler(GLuint id) { return id != 0; }
+GL_EXPORT void glBlendEquationi(GLuint buf, GLenum mode) { (void)buf; glBlendEquation(mode); }
+GL_EXPORT void glBlendEquationSeparatei(GLuint buf, GLenum rgb, GLenum a) { (void)buf; glBlendEquationSeparate(rgb, a); }
+GL_EXPORT void glBlendFunci(GLuint buf, GLenum s, GLenum d) { (void)buf; glBlendFunc(s, d); }
+GL_EXPORT void glBlendFuncSeparatei(GLuint buf, GLenum sr, GLenum dr, GLenum sa, GLenum da) {
+    (void)buf;
+    glBlendFuncSeparate(sr, dr, sa, da);
+}
 GL_EXPORT void glGenQueries(GLsizei n, GLuint *ids) { for (GLsizei i = 0; i < n; ++i) if (ids) ids[i] = (GLuint)(i + 1); }
 GL_EXPORT void glDeleteQueries(GLsizei n, const GLuint *ids) { (void)n; (void)ids; }
 GL_EXPORT void glBeginQuery(GLenum target, GLuint id) { (void)target; (void)id; }
@@ -1057,6 +1132,20 @@ GL_EXPORT void *vmia_gles_lookup_proc(const char *name) {
         {"glSamplerParameteriv", (void *)glSamplerParameteriv},
         {"glSamplerParameterfv", (void *)glSamplerParameterfv},
         {"glIsSampler", (void *)glIsSampler},
+        {"glMapBuffer", (void *)glMapBuffer},
+        {"glMapBufferARB", (void *)glMapBuffer},
+        {"glMapBufferRange", (void *)glMapBufferRange},
+        {"glFlushMappedBufferRange", (void *)glFlushMappedBufferRange},
+        {"glUnmapBuffer", (void *)glUnmapBuffer},
+        {"glUnmapBufferARB", (void *)glUnmapBuffer},
+        {"glBlendEquationi", (void *)glBlendEquationi},
+        {"glBlendEquationiARB", (void *)glBlendEquationi},
+        {"glBlendEquationSeparatei", (void *)glBlendEquationSeparatei},
+        {"glBlendEquationSeparateiARB", (void *)glBlendEquationSeparatei},
+        {"glBlendFunci", (void *)glBlendFunci},
+        {"glBlendFunciARB", (void *)glBlendFunci},
+        {"glBlendFuncSeparatei", (void *)glBlendFuncSeparatei},
+        {"glBlendFuncSeparateiARB", (void *)glBlendFuncSeparatei},
         {"glBegin", (void *)gl_noop_1u},
         {"glEnd", (void *)gl_noop_v},
         {"glVertex2f", (void *)gl_noop_2f},

@@ -440,8 +440,9 @@ export class WebGPUGl {
     'GL_EXT_framebuffer_multisample', 'GL_ARB_polygon_offset_clamp', 'GL_ARB_sampler_objects',
     'GL_ARB_uniform_buffer_object', 'GL_ARB_vertex_array_object', 'GL_ARB_instanced_arrays',
     'GL_ARB_draw_elements_base_vertex', 'GL_ARB_texture_non_power_of_two', 'GL_ARB_texture_swizzle',
-    'GL_ARB_pixel_buffer_object', 'GL_ARB_draw_buffers', 'GL_EXT_blend_equation_separate',
-    'GL_EXT_blend_func_separate',
+    'GL_ARB_pixel_buffer_object', 'GL_ARB_draw_buffers', 'GL_ARB_draw_buffers_blend',
+    'GL_ARB_texture_cube_map_array', 'GL_EXT_blend_equation_separate',
+    'GL_EXT_blend_func_separate', 'GL_ARB_shader_bit_encoding', 'GL_EXT_shader_integer_mix',
   ];
 
   #glString(name, index) {
