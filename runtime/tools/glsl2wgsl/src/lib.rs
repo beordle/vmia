@@ -3128,6 +3128,83 @@ fn lower_bitfield_sextract_spirv(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(out_bytes)
 }
 
+fn lower_outer_product_spirv(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() < 20 || bytes.len() % 4 != 0 { return None; }
+    let nw = bytes.len() / 4;
+    let words: Vec<u32> = (0..nw)
+        .map(|i| u32::from_le_bytes([bytes[i*4], bytes[i*4+1], bytes[i*4+2], bytes[i*4+3]]))
+        .collect();
+    let mut vec_elem: std::collections::HashMap<u32, u32> = std::collections::HashMap::new(); // vec_ty -> scalar_ty
+    let mut mat_info: std::collections::HashMap<u32, (u32, u32)> = std::collections::HashMap::new(); // mat_ty -> (col_ty, cols)
+    let mut has_outer = false;
+    let mut i = 5usize;
+    while i < nw {
+        let w = words[i];
+        let wc = (w >> 16) as usize;
+        let op = w & 0xFFFF;
+        if wc == 0 || i + wc > nw { break; }
+        match op {
+            23 if wc == 4 => { vec_elem.insert(words[i + 1], words[i + 2]); } // OpTypeVector
+            24 if wc == 4 => { mat_info.insert(words[i + 1], (words[i + 2], words[i + 3])); } // OpTypeMatrix
+            147 if wc == 5 => { has_outer = true; } // OpOuterProduct
+            _ => {}
+        }
+        i += wc;
+    }
+    if !has_outer { return None; }
+
+    let mut next_id = words[3].max(1);
+    let mut alloc_id = || -> u32 { let id = next_id; next_id += 1; id };
+    let mut out_words: Vec<u32> = Vec::with_capacity(nw + 64);
+    out_words.extend_from_slice(&words[..5]);
+    let mut j = 5usize;
+    while j < nw {
+        let w = words[j];
+        let wc = (w >> 16) as usize;
+        let op = w & 0xFFFF;
+        if wc == 0 || j + wc > nw {
+            out_words.extend_from_slice(&words[j..]);
+            break;
+        }
+        if op == 147 && wc == 5 {
+            let mat_ty = words[j + 1];
+            let res_id = words[j + 2];
+            let col_vec = words[j + 3];
+            let row_vec = words[j + 4];
+            if let Some(&(col_ty, ncols)) = mat_info.get(&mat_ty) {
+                if let Some(&scalar_ty) = vec_elem.get(&col_ty) {
+                    let mut col_ids: Vec<u32> = Vec::with_capacity(ncols as usize);
+                    for c in 0..ncols {
+                        let rk = alloc_id();
+                        let ck = alloc_id();
+                        // OpCompositeExtract %scalar_ty %rk %row_vec c
+                        out_words.push((5u32 << 16) | 81u32);
+                        out_words.push(scalar_ty); out_words.push(rk); out_words.push(row_vec); out_words.push(c);
+                        // OpVectorTimesScalar %col_ty %ck %col_vec %rk
+                        out_words.push((5u32 << 16) | 142u32);
+                        out_words.push(col_ty); out_words.push(ck); out_words.push(col_vec); out_words.push(rk);
+                        col_ids.push(ck);
+                    }
+                    // OpCompositeConstruct %mat_ty %res_id col_ids...
+                    out_words.push(((3 + ncols) << 16) | 80u32);
+                    out_words.push(mat_ty); out_words.push(res_id);
+                    for cid in col_ids { out_words.push(cid); }
+                    j += wc;
+                    continue;
+                }
+            }
+        }
+        out_words.extend_from_slice(&words[j..j + wc]);
+        j += wc;
+    }
+    out_words[3] = next_id;
+    let mut out_bytes = Vec::with_capacity(out_words.len() * 4);
+    for w in out_words {
+        out_bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    Some(out_bytes)
+}
+
 pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
     let vs_input_comps = extract_vs_input_components(spv_bytes);
     let step0 = sanitize_spv_extensions_and_barriers(spv_bytes);
@@ -3225,7 +3302,9 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
     let step12 = lower_mul_extended_spirv(after11);
     let after12 = step12.as_deref().unwrap_or(after11);
     let step13 = lower_bitfield_sextract_spirv(after12);
-    let parse_bytes = step13.as_deref().unwrap_or(after12);
+    let after13 = step13.as_deref().unwrap_or(after12);
+    let step14 = lower_outer_product_spirv(after13);
+    let parse_bytes = step14.as_deref().unwrap_or(after13);
     let (mut min_signed_q, mut max_signed_q) = collect_atomic_minmax_signedness(parse_bytes);
     let opts = naga::front::spv::Options {
         adjust_coordinate_space: false,
@@ -6476,11 +6555,11 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
             }
         }
     }
-    // Split Vertex entry-point Matrix input arguments (e.g. `layout(location = 0) in mat4`) into
+    // Split Vertex and Fragment entry-point Matrix input arguments (e.g. `layout(location = 0) in mat4`) into
     // `columns` consecutive `@location(L + col)` vector arguments + Compose, since WGSL/Naga
     // forbids matrix types directly in shader stage I/O.
     for ep in &mut module.entry_points {
-        if ep.stage != ShaderStage::Vertex {
+        if !matches!(ep.stage, ShaderStage::Vertex | ShaderStage::Fragment) {
             continue;
         }
         let has_mat_arg = ep.function.arguments.iter().any(|a| {
@@ -6612,6 +6691,127 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                 prefix.push(st, sp);
             }
             ep.function.body = prefix;
+        }
+    }
+    // Split Vertex entry-point Matrix output struct members (e.g. `layout(location = 0) out mat4`) into
+    // `columns` consecutive `@location(L + col)` vector members so inter-stage matrix varyings validate in WGSL.
+    for ep in &mut module.entry_points {
+        if ep.stage != ShaderStage::Vertex {
+            continue;
+        }
+        let Some(res_ty) = ep.function.result.as_ref().map(|r| r.ty) else { continue; };
+        let members_clone = match module.types[res_ty].inner {
+            TypeInner::Struct { ref members, .. } => {
+                if !members.iter().any(|m| {
+                    matches!(module.types[m.ty].inner, TypeInner::Matrix { .. })
+                        && matches!(m.binding, Some(naga::Binding::Location { .. }))
+                }) {
+                    continue;
+                }
+                members.clone()
+            }
+            _ => continue,
+        };
+        let mut new_members: Vec<naga::StructMember> = Vec::new();
+        let mut mat_cols_per_member: Vec<u32> = Vec::with_capacity(members_clone.len());
+        let mut cur_off = 0u32;
+        for m in members_clone {
+            if let (
+                TypeInner::Matrix { columns, rows, scalar },
+                Some(naga::Binding::Location { location, interpolation, sampling, second_blend_source }),
+            ) = (module.types[m.ty].inner.clone(), m.binding.clone())
+            {
+                let col_ty = module.types.insert(
+                    naga::Type { name: None, inner: TypeInner::Vector { size: rows, scalar } },
+                    naga::Span::UNDEFINED,
+                );
+                let ncols = columns as u32;
+                for c in 0..ncols {
+                    new_members.push(naga::StructMember {
+                        name: m.name.as_ref().map(|n| format!("{}_col{}", n, c)),
+                        ty: col_ty,
+                        binding: Some(naga::Binding::Location {
+                            location: location + c,
+                            interpolation,
+                            sampling,
+                            second_blend_source,
+                        }),
+                        offset: cur_off,
+                    });
+                    cur_off += 16;
+                }
+                mat_cols_per_member.push(ncols);
+            } else {
+                let mut m2 = m;
+                m2.offset = cur_off;
+                cur_off += 16;
+                new_members.push(m2);
+                mat_cols_per_member.push(0);
+            }
+        }
+        let new_struct = naga::Type {
+            name: module.types[res_ty].name.clone(),
+            inner: TypeInner::Struct { members: new_members, span: cur_off },
+        };
+        module.types.replace(res_ty, new_struct);
+        let to_fix: Vec<Handle<naga::Expression>> = ep.function.expressions.iter()
+            .filter_map(|(eh, e)| matches!(*e, naga::Expression::Compose { ty, .. } if ty == res_ty).then_some(eh))
+            .collect();
+        for eh in to_fix {
+            let old_comps = match ep.function.expressions[eh] {
+                naga::Expression::Compose { ref components, .. } => components.clone(),
+                _ => continue,
+            };
+            let first_mat_comp = old_comps.iter().enumerate()
+                .find(|&(mi, _)| mat_cols_per_member.get(mi).copied().unwrap_or(0) > 0)
+                .map(|(_, &h)| h);
+            let Some(fmc) = first_mat_comp else { continue; };
+            // Overwrite old Compose in-place with an emittable AccessIndex(fmc, 0) so any
+            // existing Statement::Emit covering `eh` stays valid (Literal would trigger ExpressionAlreadyInScope).
+            ep.function.expressions[eh] = naga::Expression::AccessIndex { base: fmc, index: 0 };
+            let mut new_comps: Vec<Handle<naga::Expression>> = Vec::new();
+            let mut first_emit: Option<Handle<naga::Expression>> = None;
+            let mut used_in_place = false;
+            for (mi, &comp_h) in old_comps.iter().enumerate() {
+                let ncols = mat_cols_per_member.get(mi).copied().unwrap_or(0);
+                if ncols == 0 {
+                    new_comps.push(comp_h);
+                } else {
+                    for c in 0..ncols {
+                        if !used_in_place && c == 0 && comp_h == fmc {
+                            used_in_place = true;
+                            new_comps.push(eh);
+                        } else {
+                            let col_h = ep.function.expressions.append(
+                                naga::Expression::AccessIndex { base: comp_h, index: c },
+                                naga::Span::UNDEFINED,
+                            );
+                            if first_emit.is_none() { first_emit = Some(col_h); }
+                            new_comps.push(col_h);
+                        }
+                    }
+                }
+            }
+            let new_eh = ep.function.expressions.append(
+                naga::Expression::Compose { ty: res_ty, components: new_comps },
+                naga::Span::UNDEFINED,
+            );
+            let emit_start = first_emit.unwrap_or(new_eh);
+            let mut new_body = naga::Block::new();
+            for (stmt, span) in std::mem::take(&mut ep.function.body).span_into_iter() {
+                if let naga::Statement::Return { value: Some(rv) } = stmt {
+                    if rv == eh {
+                        new_body.push(
+                            naga::Statement::Emit(naga::Range::new_from_bounds(emit_start, new_eh)),
+                            span,
+                        );
+                        new_body.push(naga::Statement::Return { value: Some(new_eh) }, span);
+                        continue;
+                    }
+                }
+                new_body.push(stmt, span);
+            }
+            ep.function.body = new_body;
         }
     }
     // Naga's WGSL writer names unnamed SPIR-V helper functions `fn function(...)`, which shadows
