@@ -740,8 +740,73 @@ static void vkGetPhysicalDeviceQueueFamilyProperties_impl(VmiaPhysDev *pd, uint3
 }
 
 static VkResult vkCreateDevice_impl(VmiaPhysDev *pd, const void *ci, const void *alloc, VmiaDevice **out) {
-    (void)ci; (void)alloc;
+    (void)alloc;
     if (!pd || pd->inst->transport.lost) return VK_ERROR_DEVICE_LOST;
+    if (ci) {
+        const unsigned char *c = (const unsigned char *)ci;
+        size_t off_pnext = sizeof(void *) == 4 ? 4 : 8;
+        size_t off_feat  = sizeof(void *) == 4 ? 44 : 64;
+        size_t hdr       = sizeof(void *) == 4 ? 8 : 16;
+        uint32_t supported[55];
+        vkGetPhysicalDeviceFeatures_impl(pd, supported);
+        const uint32_t *req_feat = NULL;
+        vk_memcpy(&req_feat, c + off_feat, sizeof(req_feat));
+        if (req_feat) {
+            for (uint32_t i = 0; i < 55u; ++i) {
+                if (req_feat[i] && !supported[i]) return (VkResult)-8; // VK_ERROR_FEATURE_NOT_PRESENT
+            }
+        }
+        const unsigned char *pn = NULL;
+        vk_memcpy(&pn, c + off_pnext, sizeof(pn));
+        while (pn) {
+            uint32_t st = 0;
+            vk_memcpy(&st, pn, 4);
+            if (st == 1000059000u) { // VkPhysicalDeviceFeatures2
+                const uint32_t *f2 = (const uint32_t *)(pn + hdr);
+                for (uint32_t i = 0; i < 55u; ++i) {
+                    if (f2[i] && !supported[i]) return (VkResult)-8;
+                }
+            } else if (st == 1000081001u || st == 1000254000u) {
+                // ConditionalRenderingFeaturesEXT / ProvokingVertexFeaturesEXT: field 0 supported, field 1 unsupported.
+                const uint32_t *fb = (const uint32_t *)(pn + hdr);
+                if (fb[1]) return (VkResult)-8; // VK_ERROR_FEATURE_NOT_PRESENT
+            } else {
+                uint32_t nbools = 0;
+                switch (st) {
+                case 1000083000u: nbools = 4; break;  // 16BitStorageFeatures
+                case 1000053001u: nbools = 3; break;  // MultiviewFeatures
+                case 1000120000u: nbools = 2; break;  // VariablePointersFeatures
+                case 1000145001u: nbools = 1; break;  // ProtectedMemoryFeatures
+                case 1000156004u: nbools = 1; break;  // SamplerYcbcrConversionFeatures
+                case 1000063000u: nbools = 1; break;  // ShaderDrawParametersFeatures
+                case 1000207000u: nbools = 1; break;  // TimelineSemaphoreFeatures
+                case 1000177000u: nbools = 3; break;  // 8BitStorageFeatures
+                case 1000082000u: nbools = 2; break;  // ShaderFloat16Int8Features
+                case 1000211000u: nbools = 1; break;  // UniformBufferStandardLayoutFeatures
+                case 1000215000u: nbools = 1; break;  // ShaderSubgroupExtendedTypesFeatures
+                case 1000246000u: nbools = 1; break;  // SeparateDepthStencilLayoutsFeatures
+                case 1000261000u: nbools = 1; break;  // HostQueryResetFeatures
+                case 1000257000u: nbools = 3; break;  // BufferDeviceAddressFeatures
+                case 1000161000u: nbools = 20; break; // DescriptorIndexingFeatures
+                case 1000197000u: nbools = 2; break;  // ShaderAtomicInt64Features
+                case 1000199000u: nbools = 3; break;  // VulkanMemoryModelFeatures
+                case 1000108000u: nbools = 1; break;  // ImagelessFramebufferFeatures
+                case 1000049000u: nbools = 12; break; // Vulkan11Features
+                case 1000051000u: nbools = 47; break; // Vulkan12Features
+                default: break;
+                }
+                if (nbools > 0u) {
+                    const uint32_t *fb = (const uint32_t *)(pn + hdr);
+                    for (uint32_t i = 0; i < nbools; ++i) {
+                        if (fb[i]) return (VkResult)-8; // VK_ERROR_FEATURE_NOT_PRESENT
+                    }
+                }
+            }
+            const unsigned char *next = NULL;
+            vk_memcpy(&next, pn + off_pnext, sizeof(next));
+            pn = next;
+        }
+    }
     VmiaDevice *dev = vk_alloc(sizeof(*dev));
     if (!dev) return VK_ERROR_OUT_OF_HOST_MEMORY;
     vk_memset(dev, 0, sizeof(*dev));

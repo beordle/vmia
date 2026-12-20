@@ -2532,7 +2532,45 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
     let step7 = ensure_array_image_coord_types(after6);
     let after7 = step7.as_deref().unwrap_or(after6);
     let step8 = lower_storage_image_arrays_spirv(after7);
-    let parse_bytes = step8.as_deref().unwrap_or(after7);
+    let after8 = step8.as_deref().unwrap_or(after7);
+    // Strip SPIR-V OpNop (opcode 0), which Naga 24.0.0 rejects with UnsupportedInstruction(Function, Nop).
+    let step9: Option<Vec<u8>> = if after8.len() >= 20 && after8.len() % 4 == 0 {
+        let mut has_nop = false;
+        let mut i = 5usize;
+        let nw = after8.len() / 4;
+        while i < nw {
+            let w = u32::from_le_bytes([after8[i*4], after8[i*4+1], after8[i*4+2], after8[i*4+3]]);
+            let wc = (w >> 16) as usize;
+            let op = w & 0xFFFF;
+            if wc == 0 || i + wc > nw { break; }
+            if op == 0 { has_nop = true; break; }
+            i += wc;
+        }
+        if has_nop {
+            let mut out = Vec::with_capacity(after8.len());
+            out.extend_from_slice(&after8[..20]);
+            let mut j = 5usize;
+            while j < nw {
+                let w = u32::from_le_bytes([after8[j*4], after8[j*4+1], after8[j*4+2], after8[j*4+3]]);
+                let wc = (w >> 16) as usize;
+                let op = w & 0xFFFF;
+                if wc == 0 || j + wc > nw {
+                    out.extend_from_slice(&after8[j*4..]);
+                    break;
+                }
+                if op != 0 {
+                    out.extend_from_slice(&after8[j*4..(j+wc)*4]);
+                }
+                j += wc;
+            }
+            Some(out)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let parse_bytes = step9.as_deref().unwrap_or(after8);
     let (mut min_signed_q, mut max_signed_q) = collect_atomic_minmax_signedness(parse_bytes);
     let opts = naga::front::spv::Options {
         adjust_coordinate_space: false,
