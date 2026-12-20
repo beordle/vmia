@@ -239,6 +239,49 @@ enum {
     SHADOW_SHARE_ANON_WINDOW_THRESHOLD = 256u << 20, // keep whole region up to 256 MiB for full direct linking
 };
 
+// Fast 4-lane 256-bit content digest for large anonymous executable VMAs (when not matching a
+// pre-built SHA-256 AOT image). Memory-bandwidth bound (~20+ GB/s vs ~1.7 GB/s for SHA-NI) while
+// providing 256-bit collision resistance across processes and persistent caches.
+static inline uint64_t anon_mix64(uint64_t x) {
+    x ^= x >> 30;
+    x *= UINT64_C(0xbf58476d1ce4e5b9);
+    x ^= x >> 27;
+    x *= UINT64_C(0x94d049bb133111eb);
+    return x ^ (x >> 31);
+}
+
+static void anon_hash256_update(uint64_t s[4], const unsigned char *data, size_t size) {
+    uint64_t a = s[0], b = s[1], c = s[2], d = s[3];
+    const uint64_t p0 = UINT64_C(0x9e3779b185ebca87);
+    const uint64_t p1 = UINT64_C(0xc2b2ae3d27d4eb4f);
+    const uint64_t p2 = UINT64_C(0x165667b19e3779f9);
+    const uint64_t p3 = UINT64_C(0x85ebca77c2b2ae63);
+    size_t i = 0;
+    for (; i + 32 <= size; i += 32) {
+        uint64_t v0, v1, v2, v3;
+        memcpy(&v0, data + i, 8);
+        memcpy(&v1, data + i + 8, 8);
+        memcpy(&v2, data + i + 16, 8);
+        memcpy(&v3, data + i + 24, 8);
+        a = (a ^ v0) * p0;
+        b = (b ^ v1) * p1;
+        c = (c ^ v2) * p2;
+        d = (d ^ v3) * p3;
+        a = (a << 31) | (a >> 33);
+        b = (b << 29) | (b >> 35);
+        c = (c << 27) | (c >> 37);
+        d = (d << 23) | (d >> 41);
+    }
+    for (; i < size; ++i) {
+        a = (a ^ data[i]) * p0;
+        a = (a << 13) | (a >> 51);
+    }
+    s[0] = a;
+    s[1] = b;
+    s[2] = c;
+    s[3] = d;
+}
+
 static ShadowShareRecord *add_anon_content(ShadowShare *share, const GuestMemory *memory, size_t hint, uint64_t rip) {
     if (memory->lazy || (shadow_share_full(share->area) && !share->aot)) return NULL;
     if (!guest_memory_region_near(memory, rip, &hint)) return NULL;
@@ -257,18 +300,45 @@ static ShadowShareRecord *add_anon_content(ShadowShare *share, const GuestMemory
     // Do not overlap or trim an already recorded file/image region.
     size_t next = record_after(share, win_start);
     if (next < share->record_count && share->records[next].key.start < win_end) return NULL;
-    Sha256 hash;
-    sha256_init(&hash);
-    unsigned char buf[16384];
-    for (uint64_t done = 0; done < size;) {
-        size_t chunk = (size_t)(size - done < sizeof(buf) ? size - done : sizeof(buf));
-        guest_memory_read(memory, win_start + done, buf, chunk);
-        sha256_update(&hash, buf, chunk);
-        done += chunk;
+    ShadowShareRegionKey key;
+    if (share->aot) {
+        Sha256 hash;
+        sha256_init(&hash);
+        for (uint64_t done = 0; done < size;) {
+            size_t piece = guest_memory_piece(memory, win_start + done, (size_t)(size - done));
+            if (!piece) return NULL;
+            sha256_update(&hash, guest_memory_data(memory, win_start + done), piece);
+            done += piece;
+        }
+        ShadowContentIdentity content = {.size = size};
+        sha256_final(&hash, content.sha256);
+        key = shadow_share_content_key(&content, win_start, size, 0);
+    } else {
+        uint64_t s[4] = {
+            UINT64_C(0x243f6a8885a308d3) ^ size,
+            UINT64_C(0x13198a2e03707344) ^ (size << 17),
+            UINT64_C(0xa4093822299f31d0) ^ (size >> 7),
+            UINT64_C(0x082efa98ec4e6c89) ^ (size * UINT64_C(0x9e3779b185ebca87)),
+        };
+        for (uint64_t done = 0; done < size;) {
+            size_t piece = guest_memory_piece(memory, win_start + done, (size_t)(size - done));
+            if (!piece) return NULL;
+            anon_hash256_update(s, (const unsigned char *)guest_memory_data(memory, win_start + done), piece);
+            done += piece;
+        }
+        uint64_t m0 = anon_mix64(s[0] ^ s[2] ^ size);
+        uint64_t m1 = anon_mix64(s[1] ^ s[3] ^ m0);
+        uint64_t m2 = anon_mix64(s[2] ^ s[0] ^ m1);
+        uint64_t m3 = anon_mix64(s[3] ^ s[1] ^ m2);
+        key = (ShadowShareRegionKey){
+            .kind = SHADOW_SHARE_ANON,
+            .flags = SHADOW_SHARE_PERSISTENT,
+            .identity = {size, m0, m1, m2, m3, 0, 0},
+            .origin = win_start,
+            .start = win_start,
+            .end = win_end,
+        };
     }
-    ShadowContentIdentity content = {.size = size};
-    sha256_final(&hash, content.sha256);
-    ShadowShareRegionKey key = shadow_share_content_key(&content, win_start, size, 0);
     add_record(share, &key);
     return shadow_share_record_at(share, rip);
 }

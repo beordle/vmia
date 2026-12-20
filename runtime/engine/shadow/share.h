@@ -175,7 +175,7 @@ enum {
 // (a host file's stat, a content digest), so that the region's translations may be kept for later
 // instances (refactor/30-persistent-translations.md). Flags are not part of what a region is: two
 // keys of the same identity have the same.
-enum { SHADOW_SHARE_IMAGE = 1, SHADOW_SHARE_FILE = 2, SHADOW_SHARE_CONTENT = 3 };
+enum { SHADOW_SHARE_IMAGE = 1, SHADOW_SHARE_FILE = 2, SHADOW_SHARE_CONTENT = 3, SHADOW_SHARE_ANON = 4 };
 enum { SHADOW_SHARE_PERSISTENT = 1 };
 typedef struct {
     uint32_t kind;
