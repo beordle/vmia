@@ -431,13 +431,18 @@ onmessage = async ({data}) => {
     const rootfsPath = data.rootfsUrl || 'rootfs.pack';
     const useLazyRoot = Boolean(data.restore || data.lazyRoot === '1' || data.lazyRoot === true) && data.lazyRoot !== 'off';
     const pack = useLazyRoot || data.load ? null : fetchPack(rootfsPath, 'the root file system');
-    const manifest = aot.enabled && !data.load ? fetchJson('rootfs.aot.json').catch(() => null) : null;
     const canMt = typeof SharedArrayBuffer !== 'undefined' &&
       (typeof crossOriginIsolated === 'undefined' || crossOriginIsolated);
+    let isMt = false;
     const wasm = canMt
-      ? await compileRuntime({threads: true}).catch(() => compileRuntime())
+      ? await compileRuntime({threads: true}).then(m => { isMt = true; return m; }).catch(() => compileRuntime())
       : await compileRuntime();
-    trail(canMt ? 'vmia-mt.wasm (or fallback) compiled' : 'vmia.wasm compiled');
+    const manifest = aot.enabled && !data.load
+      ? (isMt
+          ? fetchJson('rootfs-mt.aot.json').then(m => m || fetchJson('rootfs.aot.json')).catch(() => null)
+          : fetchJson('rootfs.aot.json').catch(() => null))
+      : null;
+    trail(isMt ? 'vmia-mt.wasm compiled' : 'vmia.wasm compiled');
     let nextAudioId = 1;
     const output = {
       stdout: bytes => postMessage({type: 'output', bytes}, [bytes.buffer]),
@@ -721,9 +726,11 @@ async function shippedIndex(store, manifest) {
 async function takeImages(wasm, manifest) {
   const began = performance.now();
   const store = await AotStore.open(vmia.translator());
-  const load = moduleLoader(store, name => new URL(`rootfs.aot.d/${name}.wasm`, import.meta.url));
+  const manifestObj = await manifest;
+  const modDir = manifestObj?.index ? `${manifestObj.index}.d` : 'rootfs.aot.d';
+  const load = moduleLoader(store, name => new URL(`${modDir}/${name}.wasm`, import.meta.url));
   const modules = [];
-  const index = await shippedIndex(store, await manifest);
+  const index = await shippedIndex(store, manifestObj);
   if (index) {
     const number = vmia.aot(index, load);
     const names = number >= 0 ? vmia.aotModules(number).map(module => module.name) : [];
