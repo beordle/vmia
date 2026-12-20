@@ -487,6 +487,7 @@ export class WebGPUVk {
   #occlusionQuerySet = null;
   #queryResolveBuf = null;
   #occQueryActive = false;
+  #pendingOccQuerySlot = -1;
   #usedOccQueries = new Set();
   #clearAttPipelines = new Map();
   #clearAttUbo = null;
@@ -538,6 +539,9 @@ export class WebGPUVk {
   constructor(device, adapterInfo = null) {
     this.#device = device;
     this.#adapterInfo = adapterInfo;
+    if (device && typeof device.addEventListener === 'function') {
+      device.addEventListener('uncapturederror', e => console.error(`vmia: WebGPUVk error: ${e.error?.message || e.error}`));
+    }
   }
 
   get device() { return this.#device; }
@@ -626,6 +630,9 @@ export class WebGPUVk {
       if (adapter.limits?.maxComputeWorkgroupStorageSize) requiredLimits.maxComputeWorkgroupStorageSize = adapter.limits.maxComputeWorkgroupStorageSize;
       if (adapter.limits?.maxComputeWorkgroupsPerDimension) requiredLimits.maxComputeWorkgroupsPerDimension = adapter.limits.maxComputeWorkgroupsPerDimension;
       const device = await adapter.requestDevice({requiredFeatures, requiredLimits});
+      if (typeof device.addEventListener === 'function') {
+        device.addEventListener('uncapturederror', e => console.error(`vmia: WebGPUVk error: ${e.error?.message || e.error}`));
+      }
       return new WebGPUVk(device, adapter.info ?? null);
     } catch {
       return null;
@@ -1105,12 +1112,20 @@ export class WebGPUVk {
     const buf = this.#buffers.get(bufId);
     if (!img || !buf) return -22;
     this.flushFrame();
-    const ox = Math.min(x >>> 0, img.width);
+    const rawX = x >>> 0;
+    const oz = (rawX >>> 16) & 0xFFFF;
+    const ox = Math.min(rawX & 0xFFFF, img.width);
     const oy = Math.min(y >>> 0, img.height);
     const w = Math.min(width >>> 0, img.width - ox);
     const h = Math.min(height >>> 0, img.height - oy);
     if (w === 0 || h === 0) return 0;
-    const bpp = webgpuFormatBytesPerPixel(img.format);
+    const copySrc = {texture: img.texture, origin: [ox, oy, Math.min(oz, Math.max(0, (img.arrayLayers || 1) - 1))]};
+    if (img.format === 'depth24plus-stencil8') {
+      copySrc.aspect = 'stencil-only';
+    } else if (img.format === 'depth32float-stencil8') {
+      copySrc.aspect = (bytesPerRow > 0 && bytesPerRow < w * 4) ? 'stencil-only' : 'depth-only';
+    }
+    const bpp = copySrc.aspect === 'stencil-only' ? 1 : webgpuFormatBytesPerPixel(img.format);
     const rowBytes = w * bpp;
     const bpr = Math.max(bytesPerRow >>> 0, rowBytes);
     const alignedBpr = Math.max(256, Math.ceil(bpr / 256) * 256);
@@ -1135,12 +1150,6 @@ export class WebGPUVk {
         size: stageSize,
         usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
       });
-    }
-    const copySrc = {texture: img.texture, origin: [ox, oy, 0]};
-    if (img.format === 'depth24plus-stencil8') {
-      copySrc.aspect = 'stencil-only';
-    } else if (img.format === 'depth32float-stencil8') {
-      copySrc.aspect = (bytesPerRow > 0 && bytesPerRow < w * 4) ? 'stencil-only' : 'depth-only';
     }
     enc.copyTextureToBuffer(
       copySrc,
@@ -2581,28 +2590,45 @@ export class WebGPUVk {
     if (this.#activePass) this.#applyScissor(this.#pendingScissor);
   }
 
+  #ensureOccQueryActive() {
+    if (this.#pendingOccQuerySlot >= 0 && !this.#occQueryActive && this.#activePass && this.#occlusionQuerySet && typeof this.#activePass.beginOcclusionQuery === 'function') {
+      const qIdx = this.#pendingOccQuerySlot;
+      if (!this.#usedOccQueries.has(qIdx)) {
+        this.#usedOccQueries.add(qIdx);
+        this.#activePass.beginOcclusionQuery(qIdx);
+        this.#occQueryActive = true;
+      }
+    }
+  }
+
   setStencilRef(ref) {
     const r = ref >>> 0;
     if (r & 0x80000000) {
-      if (this.#activePass && this.#occlusionQuerySet && typeof this.#activePass.beginOcclusionQuery === 'function') {
+      if (this.#activePass && this.#occlusionQuerySet) {
         if (this.#occQueryActive && typeof this.#activePass.endOcclusionQuery === 'function') {
           this.#activePass.endOcclusionQuery();
           this.#occQueryActive = false;
         }
-        const qIdx = r & 1023;
-        if (!this.#usedOccQueries.has(qIdx)) {
-          this.#usedOccQueries.add(qIdx);
-          this.#activePass.beginOcclusionQuery(qIdx);
-          this.#occQueryActive = true;
-        }
+        this.#pendingOccQuerySlot = r & 1023;
       }
       return;
     }
     if (r & 0x40000000) {
-      if (this.#activePass && this.#occlusionQuerySet && this.#occQueryActive && typeof this.#activePass.endOcclusionQuery === 'function') {
-        this.#activePass.endOcclusionQuery();
-        this.#occQueryActive = false;
+      if (this.#activePass && this.#occlusionQuerySet && typeof this.#activePass.endOcclusionQuery === 'function') {
+        if (!this.#occQueryActive && this.#pendingOccQuerySlot >= 0 && typeof this.#activePass.beginOcclusionQuery === 'function') {
+          // Empty query (no draws inside begin/end): emit an empty begin+end so GPUQuerySet writes 0.
+          const qIdx = this.#pendingOccQuerySlot;
+          if (!this.#usedOccQueries.has(qIdx)) {
+            this.#usedOccQueries.add(qIdx);
+            this.#activePass.beginOcclusionQuery(qIdx);
+            this.#activePass.endOcclusionQuery();
+          }
+        } else if (this.#occQueryActive) {
+          this.#activePass.endOcclusionQuery();
+          this.#occQueryActive = false;
+        }
       }
+      this.#pendingOccQuerySlot = -1;
       return;
     }
     const sv = r & 0xFF;
@@ -2784,6 +2810,11 @@ export class WebGPUVk {
     const sw = Math.max(0, Math.min(pw - sx, rw | 0));
     const sh = Math.max(0, Math.min(ph - sy, rh | 0));
     if (sw > 0 && sh > 0) {
+      if (this.#occQueryActive && typeof this.#activePass.endOcclusionQuery === 'function') {
+        // Vulkan spec: vkCmdClearAttachments does not contribute to occlusion queries.
+        this.#activePass.endOcclusionQuery();
+        this.#occQueryActive = false;
+      }
       this.#activePass.setViewport(0, 0, pw, ph, 0, 1);
       this.#activePass.setScissorRect(sx, sy, sw, sh);
       this.#activePass.setPipeline(pipe);
@@ -3294,6 +3325,7 @@ export class WebGPUVk {
         this.#activePass.endOcclusionQuery();
         this.#occQueryActive = false;
       }
+      this.#pendingOccQuerySlot = -1;
       this.#usedOccQueries.clear();
       this.#activePass.end();
       this.#activePass = null;
@@ -3935,11 +3967,13 @@ export class WebGPUVk {
           }
           this.#bindVertexBuffer(i, b, baseOff + stepOff, vm);
         }
+        this.#ensureOccQueryActive();
         this.#activePass.draw(6, vertexCount, 0, firstVertex);
       }
       return 0;
     }
     this.#bindGraphicsResources(this.#activePass, pipeObj, drawBindings);
+    this.#ensureOccQueryActive();
     for (let i = 0; i < vertexBufIds.length; ++i) {
       const vb = vertexBufIds[i];
       const id = typeof vb === 'object' && vb !== null ? vb.id : vb;
@@ -4026,6 +4060,7 @@ export class WebGPUVk {
         : this.#pendingStencilRefFront;
       this.#activePass.setStencilReference(ref0);
     }
+    this.#ensureOccQueryActive();
     this.#activePass.draw(vertexCount, instanceCount, firstVertex, firstInstance);
     if (pipeObj.backFacePipeline) {
       this.#activePass.setPipeline(pipeObj.backFacePipeline);
@@ -4037,7 +4072,8 @@ export class WebGPUVk {
       if (pipeObj.usedBindings?.size) {
         this.#bindGraphicsResources(this.#activePass, {...pipeObj, id: `${pipeObj.id}:back`, pipeline: pipeObj.backFacePipeline}, drawBindings);
       }
-      this.#activePass.draw(vertexCount, instanceCount, firstVertex, firstInstance);
+      this.#ensureOccQueryActive();
+    this.#activePass.draw(vertexCount, instanceCount, firstVertex, firstInstance);
       this.#activePass.setPipeline(pipeObj.pipeline);
       this.#passPipeline = pipeObj.pipeline;
       this.#passBindGroups.length = 0;
@@ -4094,7 +4130,24 @@ export class WebGPUVk {
       if (b) this.#bindVertexBuffer(i, b, off, p.vbMeta?.[i]);
     }
     if (pipeObj.ptExpanded) {
-      this.#activePass.draw(6, vertexCount * Math.max(1, instanceCount), 0, firstVertex);
+      this.#ensureOccQueryActive();
+      const insts = Math.max(1, instanceCount);
+      if (ib.shadow && indexCount > 0 && indexCount <= 4096) {
+        const isU16 = indexFormat === 'uint16';
+        const elemBytes = isU16 ? 2 : 4;
+        const restartVal = isU16 ? 0xFFFF : 0xFFFFFFFF;
+        const dv = new DataView(ib.shadow.buffer, ib.shadow.byteOffset, ib.shadow.byteLength);
+        for (let k = 0; k < indexCount; ++k) {
+          const off = indexOffset + (firstIndex + k) * elemBytes;
+          if (off + elemBytes > ib.shadow.byteLength) break;
+          const rawIdx = isU16 ? dv.getUint16(off, true) : dv.getUint32(off, true);
+          if (rawIdx === restartVal) continue;
+          const vIdx = (rawIdx + vertexOffset) >>> 0;
+          this.#activePass.draw(6, insts, 0, vIdx);
+        }
+      } else {
+        this.#activePass.draw(6, indexCount * insts, 0, vertexOffset >>> 0);
+      }
       return 0;
     }
     if (p.flatLastMode && indexCount >= 3 && ib.shadow) {
@@ -4201,6 +4254,7 @@ export class WebGPUVk {
         : this.#pendingStencilRefFront;
       this.#activePass.setStencilReference(ref0);
     }
+    this.#ensureOccQueryActive();
     this.#activePass.drawIndexed(indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
     if (pipeObj.backFacePipeline) {
       this.#activePass.setPipeline(pipeObj.backFacePipeline);
@@ -4212,7 +4266,8 @@ export class WebGPUVk {
       if (pipeObj.usedBindings?.size) {
         this.#bindGraphicsResources(this.#activePass, {...pipeObj, id: `${pipeObj.id}:back`, pipeline: pipeObj.backFacePipeline}, drawBindings);
       }
-      this.#activePass.drawIndexed(indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
+      this.#ensureOccQueryActive();
+    this.#activePass.drawIndexed(indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
       this.#activePass.setPipeline(pipeObj.pipeline);
       this.#passPipeline = pipeObj.pipeline;
       this.#passBindGroups.length = 0;
@@ -4300,9 +4355,22 @@ export class WebGPUVk {
       if (b) this.#bindVertexBuffer(i, b, off, p.vbMeta?.[i]);
     }
     if (pipeObj.ptExpanded) {
-      this.#activePass.draw(6, vertexCount * Math.max(1, instanceCount), 0, firstVertex);
+      this.#ensureOccQueryActive();
+      const step = stride >= 16 ? stride : 16;
+      if (indBuf.shadow) {
+        const dv = new DataView(indBuf.shadow.buffer, indBuf.shadow.byteOffset, indBuf.shadow.byteLength);
+        for (let i = 0; i < drawCount; ++i) {
+          const off = indOff + i * step;
+          if (off + 16 > indBuf.shadow.byteLength) break;
+          const vc = dv.getUint32(off + 0, true);
+          const ic = dv.getUint32(off + 4, true);
+          const fv = dv.getUint32(off + 8, true);
+          if (vc > 0 && ic > 0) this.#activePass.draw(6, vc * ic, 0, fv);
+        }
+      }
       return 0;
     }
+    this.#ensureOccQueryActive();
     indBuf.encGen = this.#encGen;
     const step = stride >= 16 ? stride : 16;
     for (let i = 0; i < drawCount; ++i) {
@@ -4391,9 +4459,22 @@ export class WebGPUVk {
       if (b) this.#bindVertexBuffer(i, b, off, p.vbMeta?.[i]);
     }
     if (pipeObj.ptExpanded) {
-      this.#activePass.draw(6, vertexCount * Math.max(1, instanceCount), 0, firstVertex);
+      this.#ensureOccQueryActive();
+      const step = stride >= 20 ? stride : 20;
+      if (indBuf.shadow) {
+        const dv = new DataView(indBuf.shadow.buffer, indBuf.shadow.byteOffset, indBuf.shadow.byteLength);
+        for (let i = 0; i < drawCount; ++i) {
+          const off = indOff + i * step;
+          if (off + 20 > indBuf.shadow.byteLength) break;
+          const icnt = dv.getUint32(off + 0, true);
+          const insts = dv.getUint32(off + 4, true);
+          const voff = dv.getInt32(off + 12, true);
+          if (icnt > 0 && insts > 0) this.#activePass.draw(6, icnt * insts, 0, voff >>> 0);
+        }
+      }
       return 0;
     }
+    this.#ensureOccQueryActive();
     indBuf.encGen = this.#encGen;
     ib.encGen = this.#encGen;
     this.#activePass.setIndexBuffer(ib.gpu, indexFormat, indexOffset);

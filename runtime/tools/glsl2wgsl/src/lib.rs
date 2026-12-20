@@ -5385,6 +5385,157 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
             }
         }
     }
+    // Split Vertex entry-point Matrix input arguments (e.g. `layout(location = 0) in mat4`) into
+    // `columns` consecutive `@location(L + col)` vector arguments + Compose, since WGSL/Naga
+    // forbids matrix types directly in shader stage I/O.
+    for ep in &mut module.entry_points {
+        if ep.stage != ShaderStage::Vertex {
+            continue;
+        }
+        let has_mat_arg = ep.function.arguments.iter().any(|a| {
+            matches!(module.types[a.ty].inner, TypeInner::Matrix { .. })
+                && matches!(a.binding, Some(naga::Binding::Location { .. }))
+        });
+        if !has_mat_arg {
+            continue;
+        }
+        let old_args = std::mem::take(&mut ep.function.arguments);
+        let mut new_args: Vec<naga::FunctionArgument> = Vec::new();
+        // old_arg_idx -> (new_base_idx, ncols_if_matrix, orig_mat_ty)
+        let mut arg_remap: Vec<(u32, u32, Handle<naga::Type>)> = Vec::with_capacity(old_args.len());
+        for a in old_args {
+            if let (
+                TypeInner::Matrix { columns, rows, scalar },
+                Some(naga::Binding::Location { location, interpolation, sampling, second_blend_source }),
+            ) = (module.types[a.ty].inner.clone(), a.binding.clone())
+            {
+                let col_ty = module.types.insert(
+                    naga::Type { name: None, inner: TypeInner::Vector { size: rows, scalar } },
+                    naga::Span::UNDEFINED,
+                );
+                let base = new_args.len() as u32;
+                let ncols = columns as u32;
+                for c in 0..ncols {
+                    new_args.push(naga::FunctionArgument {
+                        name: a.name.as_ref().map(|n| format!("{}_col{}", n, c)),
+                        ty: col_ty,
+                        binding: Some(naga::Binding::Location {
+                            location: location + c,
+                            interpolation,
+                            sampling,
+                            second_blend_source,
+                        }),
+                    });
+                }
+                arg_remap.push((base, ncols, a.ty));
+            } else {
+                let base = new_args.len() as u32;
+                let ty = a.ty;
+                new_args.push(a);
+                arg_remap.push((base, 0, ty));
+            }
+        }
+        ep.function.arguments = new_args;
+        // Replace each Expression::FunctionArgument(old_i) for split matrices with Compose of
+        // the new column FunctionArguments, emitting the Compose at entry of ep.function.body.
+        let mut to_emit: Vec<Handle<naga::Expression>> = Vec::new();
+        let orig_handles: Vec<Handle<naga::Expression>> = ep.function.expressions.iter().map(|(h, _)| h).collect();
+        for eh in orig_handles {
+            if let naga::Expression::FunctionArgument(old_i) = ep.function.expressions[eh] {
+                if let Some(&(base, ncols, mat_ty)) = arg_remap.get(old_i as usize) {
+                    if ncols == 0 {
+                        ep.function.expressions[eh] = naga::Expression::FunctionArgument(base);
+                    } else {
+                        let mut cols = Vec::with_capacity(ncols as usize);
+                        for c in 0..ncols {
+                            cols.push(ep.function.expressions.append(
+                                naga::Expression::FunctionArgument(base + c),
+                                naga::Span::UNDEFINED,
+                            ));
+                        }
+                        let comp = ep.function.expressions.append(
+                            naga::Expression::Compose { ty: mat_ty, components: cols },
+                            naga::Span::UNDEFINED,
+                        );
+                        to_emit.push(comp);
+                        // Rewrite uses of `eh` in expressions & statements to `comp`.
+                        // Keep `eh` as a harmless FunctionArgument(base) so arena stays valid.
+                        ep.function.expressions[eh] = naga::Expression::FunctionArgument(base);
+                        fn repl_eh(h: &mut Handle<naga::Expression>, from: Handle<naga::Expression>, to: Handle<naga::Expression>) {
+                            if *h == from { *h = to; }
+                        }
+                        fn repl_block(blk: &mut naga::Block, from: Handle<naga::Expression>, to: Handle<naga::Expression>) {
+                            for st in blk.iter_mut() {
+                                match st {
+                                    naga::Statement::Store { pointer, value } => {
+                                        repl_eh(pointer, from, to);
+                                        repl_eh(value, from, to);
+                                    }
+                                    naga::Statement::If { condition, accept, reject } => {
+                                        repl_eh(condition, from, to);
+                                        repl_block(accept, from, to);
+                                        repl_block(reject, from, to);
+                                    }
+                                    naga::Statement::Switch { selector, cases } => {
+                                        repl_eh(selector, from, to);
+                                        for c in cases.iter_mut() { repl_block(&mut c.body, from, to); }
+                                    }
+                                    naga::Statement::Loop { body, continuing, break_if } => {
+                                        repl_block(body, from, to);
+                                        repl_block(continuing, from, to);
+                                        if let Some(b) = break_if { repl_eh(b, from, to); }
+                                    }
+                                    naga::Statement::Block(b) => repl_block(b, from, to),
+                                    naga::Statement::Return { value: Some(v) } => repl_eh(v, from, to),
+                                    naga::Statement::Call { arguments, .. } => {
+                                        for a in arguments.iter_mut() { repl_eh(a, from, to); }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        for (jh, jexpr) in ep.function.expressions.iter_mut() {
+                            if jh == comp { continue; }
+                            match jexpr {
+                                naga::Expression::Access { base: b, index: i } => { repl_eh(b, eh, comp); repl_eh(i, eh, comp); }
+                                naga::Expression::AccessIndex { base: b, .. } => repl_eh(b, eh, comp),
+                                naga::Expression::Compose { components, .. } => { for c in components.iter_mut() { repl_eh(c, eh, comp); } }
+                                naga::Expression::Unary { expr, .. } | naga::Expression::Splat { value: expr, .. } | naga::Expression::Swizzle { vector: expr, .. } | naga::Expression::As { expr, .. } => repl_eh(expr, eh, comp),
+                                naga::Expression::Binary { left, right, .. } => { repl_eh(left, eh, comp); repl_eh(right, eh, comp); }
+                                naga::Expression::Select { condition, accept, reject } => { repl_eh(condition, eh, comp); repl_eh(accept, eh, comp); repl_eh(reject, eh, comp); }
+                                _ => {}
+                            }
+                        }
+                        repl_block(&mut ep.function.body, eh, comp);
+                    }
+                }
+            }
+        }
+        if !to_emit.is_empty() {
+            let mut prefix = naga::Block::new();
+            for ch in to_emit {
+                prefix.push(naga::Statement::Emit(naga::Range::new_from_bounds(ch, ch)), naga::Span::UNDEFINED);
+            }
+            let old_body = std::mem::take(&mut ep.function.body);
+            for (st, sp) in old_body.span_into_iter() {
+                prefix.push(st, sp);
+            }
+            ep.function.body = prefix;
+        }
+    }
+    // Naga's WGSL writer names unnamed SPIR-V helper functions `fn function(...)`, which shadows
+    // WGSL's `function` address-space identifier in `ptr<function, T>` and triggers a Tint
+    // cyclic-dependency parse error. Give unnamed / colliding helper functions safe names.
+    for (fh, func) in module.functions.iter_mut() {
+        let needs_rename = match func.name.as_deref() {
+            None | Some("") => true,
+            Some("function" | "private" | "workgroup" | "uniform" | "storage" | "read" | "write" | "read_write") => true,
+            _ => false,
+        };
+        if needs_rename {
+            func.name = Some(format!("_vmia_fn_{}", fh.index()));
+        }
+    }
     let mut validator = Validator::new(ValidationFlags::all(), Capabilities::all());
     let info = match validator.validate(&module) {
         Ok(i) => i,
