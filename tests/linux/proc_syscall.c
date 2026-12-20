@@ -126,13 +126,14 @@ int main(void) {
     kill(child, SIGKILL);
     waitpid(child, NULL, 0);
 
-    // A zombie: not yet reaped (Linux <= 6.8 and vmia report "-1 0x0 0x0"; Linux 6.11+ may report "running").
+    // A zombie: not yet reaped (Linux <= 6.8 and vmia report "-1 0x0 0x0"; Linux 6.11+ may return EOF/error).
     child = fork();
     if (child == 0) _exit(3);
     siginfo_t info;
     if (waitid(P_PID, (id_t)child, &info, WEXITED | WNOWAIT)) return perror("waitid"), 1;
     snprintf(path, sizeof path, "/proc/%d/syscall", child);
-    if (read_file(path, text, sizeof text) || (strcmp(text, "-1 0x0 0x0\n") && strcmp(text, "running\n"))) {
+    text[0] = 0;
+    if (!read_file(path, text, sizeof text) && strcmp(text, "-1 0x0 0x0\n") && strcmp(text, "running\n")) {
         printf("proc_syscall: a zombie's says \"%s\"\n", text);
         failed = 1;
     }
