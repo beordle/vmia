@@ -3833,7 +3833,20 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                         collapse_fn(&mut ep.function);
                     }
                 }
-                // When total_len > 4 (extra_mi = Some(mi2)), redirect AccessIndex { base: e_mem,
+                // Helper: resolve constant integer index from an expression handle (Literal or Constant).
+                let resolve_const_idx = |m: &naga::Module, func: &naga::Function, idx_h: Handle<naga::Expression>| -> Option<u32> {
+                    match func.expressions[idx_h] {
+                        naga::Expression::Literal(naga::Literal::I32(v)) if v >= 0 => Some(v as u32),
+                        naga::Expression::Literal(naga::Literal::U32(v)) => Some(v),
+                        naga::Expression::Constant(ch) => match m.global_expressions[m.constants[ch].init] {
+                            naga::Expression::Literal(naga::Literal::I32(v)) if v >= 0 => Some(v as u32),
+                            naga::Expression::Literal(naga::Literal::U32(v)) => Some(v),
+                            _ => None,
+                        },
+                        _ => None,
+                    }
+                };
+                // When total_len > 4 (extra_mi = Some(mi2)), redirect AccessIndex/Access { base: e_mem,
                 // index: 4..7 } on the lowered vec4<f32> member `mi` to member `mi2` at index-4
                 // (or directly to `e_mem2` when clip2_lanes == 1).
                 if let Some(mi2) = extra_mi {
@@ -3842,7 +3855,7 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                         .iter()
                         .filter_map(|(gh, gv)| if gv.ty == th { Some(gh) } else { None })
                         .collect();
-                    let split_hi_fn = |func: &mut naga::Function| {
+                    let split_hi_fn = |m: &naga::Module, func: &mut naga::Function| {
                         let mut mem_bases: Vec<(Handle<naga::Expression>, Handle<naga::Expression>)> = Vec::new();
                         for (eh, expr) in func.expressions.iter() {
                             if let naga::Expression::AccessIndex { base, index } = *expr {
@@ -3859,22 +3872,43 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                             }
                         }
                         if mem_bases.is_empty() { return; }
-                        let mut hi_ops: Vec<(Handle<naga::Expression>, Handle<naga::Expression>, u32)> = Vec::new();
+                        let mut hi_ops: Vec<(Handle<naga::Expression>, Handle<naga::Expression>, Handle<naga::Expression>, u32)> = Vec::new();
+                        let mut lo_used_mems: Vec<Handle<naga::Expression>> = Vec::new();
                         for (eh, expr) in func.expressions.iter() {
-                            if let naga::Expression::AccessIndex { base, index } = *expr {
-                                if index >= 4 {
-                                    if let Some(&(_, th_base)) = mem_bases.iter().find(|&&(m_eh, _)| m_eh == base) {
-                                        hi_ops.push((eh, th_base, index - 4));
+                            let (base, idx_opt) = match *expr {
+                                naga::Expression::AccessIndex { base, index } => (base, Some(index)),
+                                naga::Expression::Access { base, index } => (base, resolve_const_idx(m, func, index)),
+                                _ => continue,
+                            };
+                            if let Some(&(m_eh, th_base)) = mem_bases.iter().find(|&&(m_eh, _)| m_eh == base) {
+                                if let Some(idx) = idx_opt {
+                                    if idx >= 4 {
+                                        hi_ops.push((eh, m_eh, th_base, idx - 4));
+                                    } else {
+                                        lo_used_mems.push(m_eh);
                                     }
+                                } else {
+                                    lo_used_mems.push(m_eh);
                                 }
                             }
                         }
                         if hi_ops.is_empty() { return; }
-                        for (eh, th_base, sub_idx) in hi_ops {
+                        for (eh, m_eh, th_base, sub_idx) in hi_ops {
                             if clip2_lanes == 1 {
                                 func.expressions[eh] = naga::Expression::AccessIndex {
                                     base: th_base,
                                     index: mi2 as u32,
+                                };
+                            } else if !lo_used_mems.contains(&m_eh) {
+                                // `m_eh` is dedicated to this high-index OpAccessChain: patch in-place
+                                // preserving topological handle order (th_base < m_eh < eh).
+                                func.expressions[m_eh] = naga::Expression::AccessIndex {
+                                    base: th_base,
+                                    index: mi2 as u32,
+                                };
+                                func.expressions[eh] = naga::Expression::AccessIndex {
+                                    base: m_eh,
+                                    index: sub_idx,
                                 };
                             } else {
                                 let mem2 = func.expressions.append(
@@ -3888,109 +3922,164 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                             }
                         }
                     };
-                    for (_, func) in module.functions.iter_mut() {
-                        split_hi_fn(func);
+                    let mut funcs = std::mem::take(&mut module.functions);
+                    for (_, func) in funcs.iter_mut() {
+                        split_hi_fn(&module, func);
                     }
-                    for ep in module.entry_points.iter_mut() {
-                        split_hi_fn(&mut ep.function);
+                    module.functions = funcs;
+                    let mut eps = std::mem::take(&mut module.entry_points);
+                    for ep in eps.iter_mut() {
+                        split_hi_fn(&module, &mut ep.function);
                     }
+                    module.entry_points = eps;
                 }
                 if arr_len >= 1 {
+                    enum PatchedSource {
+                        GvPtr(Handle<naga::Expression>, Handle<naga::Type>),
+                        LoadedStruct(Handle<naga::Expression>, Handle<naga::Type>),
+                    }
+                    let extra_name = if is_cull { "_vmia_cull2" } else { "_vmia_clip2" };
+                    let find_extra_member = |types: &naga::UniqueArena<naga::Type>, sty: Handle<naga::Type>| -> Option<u32> {
+                        if let TypeInner::Struct { ref members, .. } = types[sty].inner {
+                            members.iter().position(|mm| mm.name.as_deref() == Some(extra_name)).map(|i| i as u32)
+                        } else {
+                            None
+                        }
+                    };
                     for ep in module.entry_points.iter_mut() {
-                        let mut to_fix: Vec<(Handle<naga::Expression>, Handle<naga::Expression>)> = Vec::new();
+                        let mut to_fix: Vec<(Handle<naga::Expression>, Handle<naga::Expression>, Option<PatchedSource>)> = Vec::new();
                         for (eh, expr) in ep.function.expressions.iter() {
                             if let naga::Expression::Compose { ty: cty, ref components } = *expr {
                                 if cty == th && mi < components.len() {
-                                    // If `arr_len == 1` and `components[mi]` loads member `mi` of a
-                                    // GlobalVariable whose type is already the patched struct `th`,
-                                    // the loaded value is already scalar `f32` and needs no indexing.
-                                    let is_gv_patched = |h: Handle<naga::Expression>| -> bool {
-                                        matches!(
-                                            ep.function.expressions[h],
-                                            naga::Expression::GlobalVariable(gh) if clip_struct_patches.iter().any(|&(pth, _, _)| module.global_variables[gh].ty == pth)
-                                        )
-                                    };
-                                    let already_scalar = arr_len == 1 && match ep.function.expressions[components[mi]] {
-                                        naga::Expression::Load { pointer } => matches!(
-                                            ep.function.expressions[pointer],
-                                            naga::Expression::AccessIndex { base, .. } if is_gv_patched(base)
-                                        ),
-                                        naga::Expression::AccessIndex { base, .. } => {
-                                            is_gv_patched(base)
-                                                || matches!(ep.function.expressions[base], naga::Expression::Load { pointer } if is_gv_patched(pointer))
+                                    let gv_patched_ty = |h: Handle<naga::Expression>| -> Option<Handle<naga::Type>> {
+                                        if let naga::Expression::GlobalVariable(gh) = ep.function.expressions[h] {
+                                            let gty = module.global_variables[gh].ty;
+                                            if clip_struct_patches.iter().any(|&(pth, _, _)| pth == gty) {
+                                                return Some(gty);
+                                            }
                                         }
-                                        _ => false,
+                                        None
                                     };
-                                    if !already_scalar {
-                                        to_fix.push((eh, components[mi]));
+                                    let patched_src: Option<PatchedSource> = match ep.function.expressions[components[mi]] {
+                                        naga::Expression::Load { pointer } => match ep.function.expressions[pointer] {
+                                            naga::Expression::AccessIndex { base, .. } => gv_patched_ty(base).map(|gty| PatchedSource::GvPtr(base, gty)),
+                                            _ => None,
+                                        },
+                                        naga::Expression::AccessIndex { base, .. } => {
+                                            if let Some(gty) = gv_patched_ty(base) {
+                                                Some(PatchedSource::GvPtr(base, gty))
+                                            } else if let naga::Expression::Load { pointer } = ep.function.expressions[base] {
+                                                gv_patched_ty(pointer).map(|gty| PatchedSource::LoadedStruct(base, gty))
+                                            } else {
+                                                None
+                                            }
+                                        }
+                                        _ => None,
+                                    };
+                                    let already_done = patched_src.is_some() && extra_mi.is_none();
+                                    if !already_done {
+                                        to_fix.push((eh, components[mi], patched_src));
                                     }
                                 }
                             }
                         }
-                        for (eh, arr_h) in to_fix {
+                        for (eh, arr_h, patched_src) in to_fix {
                             let mut new_comps = match ep.function.expressions[eh] {
                                 naga::Expression::Compose { ref components, .. } => components.clone(),
                                 _ => continue,
                             };
-                            // Overwrite the old Compose in-place with AccessIndex(arr_h, 0) so
-                            // any existing Statement::Emit covering `eh` stays valid & topological.
-                            ep.function.expressions[eh] = naga::Expression::AccessIndex {
-                                base: arr_h,
-                                index: 0,
-                            };
-                            let (mut first_emit, clip_val_eh) = if arr_len == 1 {
-                                (None, eh)
+                            let mut first_emit: Option<Handle<naga::Expression>> = None;
+                            if let Some(src) = patched_src {
+                                // `arr_h` already has the patched vec4/f32 member `mi`;
+                                // clear the dead old Compose in-place (it now has N-1 components)
+                                // and append the extra member from the GV's own struct type.
+                                ep.function.expressions[eh] = naga::Expression::Literal(naga::Literal::F32(0.0));
+                                if let Some(mi2) = extra_mi {
+                                    let val2 = match src {
+                                        PatchedSource::GvPtr(gv_base, gty) => {
+                                            let gv_mi2 = find_extra_member(&module.types, gty).unwrap_or(mi2 as u32);
+                                            let ptr2 = ep.function.expressions.append(
+                                                naga::Expression::AccessIndex { base: gv_base, index: gv_mi2 },
+                                                naga::Span::UNDEFINED,
+                                            );
+                                            ep.function.expressions.append(
+                                                naga::Expression::Load { pointer: ptr2 },
+                                                naga::Span::UNDEFINED,
+                                            )
+                                        }
+                                        PatchedSource::LoadedStruct(load_h, gty) => {
+                                            let gv_mi2 = find_extra_member(&module.types, gty).unwrap_or(mi2 as u32);
+                                            ep.function.expressions.append(
+                                                naga::Expression::AccessIndex { base: load_h, index: gv_mi2 },
+                                                naga::Span::UNDEFINED,
+                                            )
+                                        }
+                                    };
+                                    first_emit = Some(val2);
+                                    new_comps.push(val2);
+                                }
                             } else {
-                                let mut elems = vec![eh];
-                                let mut first_new: Option<Handle<naga::Expression>> = None;
-                                for k in 1..arr_len {
-                                    let ek = ep.function.expressions.append(
-                                        naga::Expression::AccessIndex { base: arr_h, index: k },
-                                        naga::Span::UNDEFINED,
-                                    );
-                                    if first_new.is_none() { first_new = Some(ek); }
-                                    elems.push(ek);
-                                }
-                                for _ in arr_len..clip_lanes {
-                                    let pad = ep.function.expressions.append(
-                                        naga::Expression::Literal(naga::Literal::F32(1.0)),
-                                        naga::Span::UNDEFINED,
-                                    );
-                                    elems.push(pad);
-                                }
-                                let vec_eh = ep.function.expressions.append(
-                                    naga::Expression::Compose { ty: clip_ty, components: elems },
-                                    naga::Span::UNDEFINED,
-                                );
-                                (first_new.or(Some(vec_eh)), vec_eh)
-                            };
-                            new_comps[mi] = clip_val_eh;
-                            if let Some(c2_ty) = clip2_ty {
-                                let mut elems2 = Vec::with_capacity(clip2_lanes as usize);
-                                for k in 0..extra_len {
-                                    let ek = ep.function.expressions.append(
-                                        naga::Expression::AccessIndex { base: arr_h, index: 4 + k },
-                                        naga::Span::UNDEFINED,
-                                    );
-                                    if first_emit.is_none() { first_emit = Some(ek); }
-                                    elems2.push(ek);
-                                }
-                                for _ in extra_len..clip2_lanes {
-                                    let pad = ep.function.expressions.append(
-                                        naga::Expression::Literal(naga::Literal::F32(1.0)),
-                                        naga::Span::UNDEFINED,
-                                    );
-                                    elems2.push(pad);
-                                }
-                                let clip2_val_eh = if clip2_lanes == 1 {
-                                    elems2[0]
-                                } else {
-                                    ep.function.expressions.append(
-                                        naga::Expression::Compose { ty: c2_ty, components: elems2 },
-                                        naga::Span::UNDEFINED,
-                                    )
+                                // Overwrite the old Compose in-place with AccessIndex(arr_h, 0) so
+                                // any existing Statement::Emit covering `eh` stays valid & topological.
+                                ep.function.expressions[eh] = naga::Expression::AccessIndex {
+                                    base: arr_h,
+                                    index: 0,
                                 };
-                                new_comps.push(clip2_val_eh);
+                                let (fe, clip_val_eh) = if arr_len == 1 {
+                                    (None, eh)
+                                } else {
+                                    let mut elems = vec![eh];
+                                    let mut first_new: Option<Handle<naga::Expression>> = None;
+                                    for k in 1..arr_len {
+                                        let ek = ep.function.expressions.append(
+                                            naga::Expression::AccessIndex { base: arr_h, index: k },
+                                            naga::Span::UNDEFINED,
+                                        );
+                                        if first_new.is_none() { first_new = Some(ek); }
+                                        elems.push(ek);
+                                    }
+                                    for _ in arr_len..clip_lanes {
+                                        let pad = ep.function.expressions.append(
+                                            naga::Expression::Literal(naga::Literal::F32(1.0)),
+                                            naga::Span::UNDEFINED,
+                                        );
+                                        elems.push(pad);
+                                    }
+                                    let vec_eh = ep.function.expressions.append(
+                                        naga::Expression::Compose { ty: clip_ty, components: elems },
+                                        naga::Span::UNDEFINED,
+                                    );
+                                    (first_new.or(Some(vec_eh)), vec_eh)
+                                };
+                                first_emit = fe;
+                                new_comps[mi] = clip_val_eh;
+                                if let Some(c2_ty) = clip2_ty {
+                                    let mut elems2 = Vec::with_capacity(clip2_lanes as usize);
+                                    for k in 0..extra_len {
+                                        let ek = ep.function.expressions.append(
+                                            naga::Expression::AccessIndex { base: arr_h, index: 4 + k },
+                                            naga::Span::UNDEFINED,
+                                        );
+                                        if first_emit.is_none() { first_emit = Some(ek); }
+                                        elems2.push(ek);
+                                    }
+                                    for _ in extra_len..clip2_lanes {
+                                        let pad = ep.function.expressions.append(
+                                            naga::Expression::Literal(naga::Literal::F32(1.0)),
+                                            naga::Span::UNDEFINED,
+                                        );
+                                        elems2.push(pad);
+                                    }
+                                    let clip2_val_eh = if clip2_lanes == 1 {
+                                        elems2[0]
+                                    } else {
+                                        ep.function.expressions.append(
+                                            naga::Expression::Compose { ty: c2_ty, components: elems2 },
+                                            naga::Span::UNDEFINED,
+                                        )
+                                    };
+                                    new_comps.push(clip2_val_eh);
+                                }
                             }
                             let new_eh = ep.function.expressions.append(
                                 naga::Expression::Compose { ty: th, components: new_comps },
@@ -4017,6 +4106,245 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                 }
             }
         }
+    }
+    // Lower BuiltIn::ClipDistance / BuiltIn::CullDistance on Fragment entry-point input arguments
+    // to @location(12/13) or @location(10/11) matching the lowered Vertex outputs.
+    {
+        let mut eps = std::mem::take(&mut module.entry_points);
+        for ep in eps.iter_mut() {
+            if ep.stage != naga::ShaderStage::Fragment { continue; }
+            let arg_count = ep.function.arguments.len();
+            for ai in 0..arg_count {
+                let is_cull = match ep.function.arguments[ai].binding {
+                    Some(naga::Binding::BuiltIn(naga::BuiltIn::ClipDistance)) => false,
+                    Some(naga::Binding::BuiltIn(naga::BuiltIn::CullDistance)) => true,
+                    _ => continue,
+                };
+                let orig_ty = ep.function.arguments[ai].ty;
+                let total_len: u32 = match module.types[orig_ty].inner {
+                    TypeInner::Array { size: naga::ArraySize::Constant(n), .. } => n.get().min(8),
+                    TypeInner::Array { .. } => 1,
+                    _ => 0,
+                };
+                if total_len == 0 { continue; }
+                let arr_len = total_len.min(4);
+                let extra_len = total_len.saturating_sub(4);
+                let make_vty = |m: &mut naga::Module, len: u32| -> (Handle<naga::Type>, u32) {
+                    if len <= 1 {
+                        (f32_ty, 1)
+                    } else {
+                        let size = match len {
+                            2 => naga::VectorSize::Bi,
+                            3 => naga::VectorSize::Tri,
+                            _ => naga::VectorSize::Quad,
+                        };
+                        let inner = TypeInner::Vector { size, scalar: naga::Scalar::F32 };
+                        (m.types.insert(naga::Type { name: None, inner }, naga::Span::UNDEFINED), len)
+                    }
+                };
+                let (clip_ty, _clip_lanes) = make_vty(&mut module, arr_len);
+                let (clip2_ty, clip2_lanes) = if extra_len > 0 {
+                    let (t2, l2) = make_vty(&mut module, extra_len);
+                    (Some(t2), l2)
+                } else {
+                    (None, 0)
+                };
+                let loc1 = if is_cull { 10 } else { 12 };
+                let loc2 = if is_cull { 11 } else { 13 };
+                ep.function.arguments[ai].ty = clip_ty;
+                ep.function.arguments[ai].binding = Some(naga::Binding::Location {
+                    location: loc1,
+                    interpolation: Some(naga::Interpolation::Perspective),
+                    sampling: None,
+                    second_blend_source: false,
+                });
+                let ai2_opt = if let Some(c2_ty) = clip2_ty {
+                    let idx2 = ep.function.arguments.len();
+                    ep.function.arguments.push(naga::FunctionArgument {
+                        name: Some(if is_cull { "_vmia_cull2_in" } else { "_vmia_clip2_in" }.to_string()),
+                        ty: c2_ty,
+                        binding: Some(naga::Binding::Location {
+                            location: loc2,
+                            interpolation: Some(naga::Interpolation::Perspective),
+                            sampling: None,
+                            second_blend_source: false,
+                        }),
+                    });
+                    Some(idx2 as u32)
+                } else {
+                    None
+                };
+                // Also patch any local or global variable that received a copy of this argument (e.g. `gv = arg`).
+                let arg_ehs: Vec<Handle<naga::Expression>> = ep.function.expressions.iter()
+                    .filter_map(|(eh, e)| matches!(*e, naga::Expression::FunctionArgument(i) if i == ai as u32).then_some(eh))
+                    .collect();
+                let mut copied_lvs: Vec<Handle<naga::LocalVariable>> = Vec::new();
+                let mut copied_gvs: Vec<Handle<naga::GlobalVariable>> = Vec::new();
+                for stmt in ep.function.body.iter() {
+                    if let naga::Statement::Store { pointer, value } = *stmt {
+                        if arg_ehs.contains(&value) {
+                            match ep.function.expressions[pointer] {
+                                naga::Expression::LocalVariable(lh) if ep.function.local_variables[lh].ty == orig_ty => {
+                                    copied_lvs.push(lh);
+                                }
+                                naga::Expression::GlobalVariable(gh) if module.global_variables[gh].ty == orig_ty => {
+                                    copied_gvs.push(gh);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                let mut lv2_map: Vec<(Handle<naga::LocalVariable>, Handle<naga::LocalVariable>)> = Vec::new();
+                let mut gv2_map: Vec<(Handle<naga::GlobalVariable>, Handle<naga::GlobalVariable>)> = Vec::new();
+                for &lh in &copied_lvs {
+                    ep.function.local_variables[lh].ty = clip_ty;
+                    if let (Some(c2_ty), Some(ai2)) = (clip2_ty, ai2_opt) {
+                        let lh2 = ep.function.local_variables.append(
+                            naga::LocalVariable {
+                                name: Some(if is_cull { "_vmia_cull2_lv" } else { "_vmia_clip2_lv" }.to_string()),
+                                ty: c2_ty,
+                                init: None,
+                            },
+                            naga::Span::UNDEFINED,
+                        );
+                        lv2_map.push((lh, lh2));
+                        let ptr2 = ep.function.expressions.append(naga::Expression::LocalVariable(lh2), naga::Span::UNDEFINED);
+                        let val2 = ep.function.expressions.append(naga::Expression::FunctionArgument(ai2), naga::Span::UNDEFINED);
+                        let mut new_body = naga::Block::new();
+                        new_body.push(naga::Statement::Store { pointer: ptr2, value: val2 }, naga::Span::UNDEFINED);
+                        for (s, sp) in std::mem::take(&mut ep.function.body).span_into_iter() {
+                            new_body.push(s, sp);
+                        }
+                        ep.function.body = new_body;
+                    }
+                }
+                for &gh in &copied_gvs {
+                    module.global_variables[gh].ty = clip_ty;
+                    module.global_variables[gh].init = None;
+                    if let (Some(c2_ty), Some(ai2)) = (clip2_ty, ai2_opt) {
+                        let gh2 = module.global_variables.append(
+                            naga::GlobalVariable {
+                                name: Some(if is_cull { "_vmia_cull2_gv" } else { "_vmia_clip2_gv" }.to_string()),
+                                space: naga::AddressSpace::Private,
+                                binding: None,
+                                ty: c2_ty,
+                                init: None,
+                            },
+                            naga::Span::UNDEFINED,
+                        );
+                        gv2_map.push((gh, gh2));
+                        let ptr2 = ep.function.expressions.append(naga::Expression::GlobalVariable(gh2), naga::Span::UNDEFINED);
+                        let val2 = ep.function.expressions.append(naga::Expression::FunctionArgument(ai2), naga::Span::UNDEFINED);
+                        let mut new_body = naga::Block::new();
+                        new_body.push(naga::Statement::Store { pointer: ptr2, value: val2 }, naga::Span::UNDEFINED);
+                        for (s, sp) in std::mem::take(&mut ep.function.body).span_into_iter() {
+                            new_body.push(s, sp);
+                        }
+                        ep.function.body = new_body;
+                    }
+                }
+                // Redirect AccessIndex/Access on `arg_ehs`, `copied_lvs`, or `copied_gvs` (indices >= 4 -> ai2/lh2/gh2, or arr_len == 1 -> collapse).
+                let resolve_idx = |m: &naga::Module, func: &naga::Function, idx_h: Handle<naga::Expression>| -> Option<u32> {
+                    match func.expressions[idx_h] {
+                        naga::Expression::Literal(naga::Literal::I32(v)) if v >= 0 => Some(v as u32),
+                        naga::Expression::Literal(naga::Literal::U32(v)) => Some(v),
+                        naga::Expression::Constant(ch) => match m.global_expressions[m.constants[ch].init] {
+                            naga::Expression::Literal(naga::Literal::I32(v)) if v >= 0 => Some(v as u32),
+                            naga::Expression::Literal(naga::Literal::U32(v)) => Some(v),
+                            _ => None,
+                        },
+                        _ => None,
+                    }
+                };
+                let patch_frag_fn = |m: &naga::Module, func: &mut naga::Function, is_ep: bool| {
+                    if arr_len == 1 {
+                        let mut to_collapse: Vec<(Handle<naga::Expression>, Handle<naga::Expression>)> = Vec::new();
+                        for (eh, expr) in func.expressions.iter() {
+                            let base = match *expr {
+                                naga::Expression::AccessIndex { base, index: 0 } => base,
+                                naga::Expression::Access { base, index } if resolve_idx(m, func, index) == Some(0) => base,
+                                _ => continue,
+                            };
+                            let is_src = (is_ep && arg_ehs.contains(&base))
+                                || (is_ep && matches!(func.expressions[base], naga::Expression::LocalVariable(lh) if copied_lvs.contains(&lh)))
+                                || matches!(func.expressions[base], naga::Expression::GlobalVariable(gh) if copied_gvs.contains(&gh));
+                            if is_src { to_collapse.push((eh, base)); }
+                        }
+                        for (old_h, new_h) in to_collapse {
+                            for (_, expr) in func.expressions.iter_mut() {
+                                match expr {
+                                    naga::Expression::Load { pointer } if *pointer == old_h => *pointer = new_h,
+                                    naga::Expression::Binary { left, right, .. } => {
+                                        if *left == old_h { *left = new_h; }
+                                        if *right == old_h { *right = new_h; }
+                                    }
+                                    naga::Expression::Compose { components, .. } => {
+                                        for c in components.iter_mut() { if *c == old_h { *c = new_h; } }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            func.expressions[old_h] = naga::Expression::Literal(naga::Literal::F32(0.0));
+                        }
+                    }
+                    if let Some(ai2) = ai2_opt {
+                        enum HiTarget {
+                            Arg(u32),
+                            Lv(Handle<naga::LocalVariable>),
+                            Gv(Handle<naga::GlobalVariable>),
+                        }
+                        let mut hi_ops: Vec<(Handle<naga::Expression>, HiTarget, u32)> = Vec::new();
+                        for (eh, expr) in func.expressions.iter() {
+                            let (base, idx_opt) = match *expr {
+                                naga::Expression::AccessIndex { base, index } => (base, Some(index)),
+                                naga::Expression::Access { base, index } => (base, resolve_idx(m, func, index)),
+                                _ => continue,
+                            };
+                            let Some(idx) = idx_opt else { continue; };
+                            if idx < 4 { continue; }
+                            if is_ep && arg_ehs.contains(&base) {
+                                hi_ops.push((eh, HiTarget::Arg(ai2), idx - 4));
+                            } else if is_ep {
+                                if let naga::Expression::LocalVariable(lh) = func.expressions[base] {
+                                    if let Some(&(_, lh2)) = lv2_map.iter().find(|&&(a, _)| a == lh) {
+                                        hi_ops.push((eh, HiTarget::Lv(lh2), idx - 4));
+                                    }
+                                } else if let naga::Expression::GlobalVariable(gh) = func.expressions[base] {
+                                    if let Some(&(_, gh2)) = gv2_map.iter().find(|&&(a, _)| a == gh) {
+                                        hi_ops.push((eh, HiTarget::Gv(gh2), idx - 4));
+                                    }
+                                }
+                            } else if let naga::Expression::GlobalVariable(gh) = func.expressions[base] {
+                                if let Some(&(_, gh2)) = gv2_map.iter().find(|&&(a, _)| a == gh) {
+                                    hi_ops.push((eh, HiTarget::Gv(gh2), idx - 4));
+                                }
+                            }
+                        }
+                        for (eh, target, sub_idx) in hi_ops {
+                            let base2_expr = match target {
+                                HiTarget::Arg(a) => naga::Expression::FunctionArgument(a),
+                                HiTarget::Lv(lh2) => naga::Expression::LocalVariable(lh2),
+                                HiTarget::Gv(gh2) => naga::Expression::GlobalVariable(gh2),
+                            };
+                            if clip2_lanes == 1 {
+                                func.expressions[eh] = base2_expr;
+                            } else {
+                                let b2 = func.expressions.append(base2_expr, naga::Span::UNDEFINED);
+                                func.expressions[eh] = naga::Expression::AccessIndex { base: b2, index: sub_idx };
+                            }
+                        }
+                    }
+                };
+                patch_frag_fn(&module, &mut ep.function, true);
+                let mut funcs = std::mem::take(&mut module.functions);
+                for (_, func) in funcs.iter_mut() {
+                    patch_frag_fn(&module, func, false);
+                }
+                module.functions = funcs;
+            }
+        }
+        module.entry_points = eps;
     }
     // WebGPU WGSL has no @builtin(point_size); redirect any BuiltIn::PointSize output member to an unused @location(14).
     // Also normalize Interpolation::Linear (NoPerspective) to Perspective on inter-stage locations so

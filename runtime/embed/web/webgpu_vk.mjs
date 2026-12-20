@@ -1328,22 +1328,22 @@ export class WebGPUVk {
           ['/*_vmia_cull*/', 10, 11, '_vmia_cull'],
         ]) {
           if (!vsCode.includes(marker)) continue;
-          if (!fsCode.includes(`@location(${l1})`)) {
-            const cOut = vsOuts.get(l1);
-            if (cOut) {
-              newParams.push(`@location(${l1}) ${pfx}: ${cOut.type}`);
-              const cond = cOut.type.startsWith('vec') ? `any(${pfx} < ${cOut.type}(0.0))` : `${pfx} < 0.0`;
+          for (const [loc, pnameDef] of [[l1, pfx], [l2, `${pfx}2`]]) {
+            const cOut = vsOuts.get(loc);
+            if (!cOut) continue;
+            const existing = newParams.find(p => p.includes(`@location(${loc})`));
+            if (!existing) {
+              newParams.push(`@location(${loc}) ${pnameDef}: ${cOut.type}`);
+              const cond = cOut.type.startsWith('vec') ? `any(${pnameDef} < ${cOut.type}(0.0))` : `${pnameDef} < 0.0`;
               injectedLets.push(`    if (${cond}) { discard; }`);
               fsChanged = true;
-            }
-          }
-          if (!fsCode.includes(`@location(${l2})`)) {
-            const cOut2 = vsOuts.get(l2);
-            if (cOut2) {
-              newParams.push(`@location(${l2}) ${pfx}2: ${cOut2.type}`);
-              const cond2 = cOut2.type.startsWith('vec') ? `any(${pfx}2 < ${cOut2.type}(0.0))` : `${pfx}2 < 0.0`;
-              injectedLets.push(`    if (${cond2}) { discard; }`);
-              fsChanged = true;
+            } else {
+              const nm = existing.match(/(\w+)\s*:\s*([\w<>]+)\s*$/);
+              if (nm) {
+                const cond = nm[2].startsWith('vec') ? `any(${nm[1]} < ${nm[2]}(0.0))` : `${nm[1]} < 0.0`;
+                injectedLets.push(`    if (${cond}) { discard; }`);
+                fsChanged = true;
+              }
             }
           }
         }
