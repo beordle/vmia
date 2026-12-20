@@ -81,6 +81,7 @@ core/syscall_fast.c
 core/trace.c
 core/instance/record.c
 core/sys_misc.c
+core/task/sys_sched.c
 core/task/clock.c
 core/task/timer.c
 core/snapshot/snapshot.c
@@ -100,6 +101,7 @@ core/event/wake.c
 core/perf/perf.c
 core/event/host_ready.c
 core/event/park.c
+core/event/point_sleep.c
 core/event/pipe.c
 core/event/shared_pipe.c
 core/tty/line.c
@@ -112,6 +114,8 @@ core/mm/region_read.c
 core/mm/region_refs.c
 core/task/image.c
 core/instance/object.c
+core/ipc/ipc_area.c
+core/ipc/mqueue.c
 core/ipc/sysvipc.c
 core/task/signal.c
 core/task/shared_file.c
@@ -200,6 +204,7 @@ core/fd/fd_events.c
 core/net/socket_state.c
 core/instance/process_table.c
 core/task/cred.c
+core/fs/posix_acl.c
 core/instance/user_namespace.c
 core/task/sys_cred.c
 core/fd/owner.c

@@ -142,10 +142,43 @@ int kernel_cred_capset(KernelCredentials *cred, uint64_t effective, uint64_t per
 // prctl returns, -LINUX_ENOSYS for another option; *changed tells whether *cred changed.
 int64_t kernel_cred_prctl(KernelCredentials *cred, int option, const uint64_t args[6], int *changed);
 
+// ---- File capabilities (security.capability) ------------------------------------------------------
+//
+// The value of a file's security.capability attribute, Linux's struct vfs_cap_data (revision 2,
+// 20 bytes) or vfs_ns_cap_data (revision 3, 24 bytes, with the uid that is root for them),
+// little-endian. File systems keep the bytes as the kernel gives them (canonical ids); the
+// conversions are these (Linux's cap_convert_nscap and cap_inode_getsecurity), made where the
+// attribute calls are (core/fd/sys_file.c), whatever file system the file is on.
+#define KERNEL_FCAPS_XATTR "security.capability"
+enum {
+    KERNEL_FCAPS_SIZE_V2 = 20,
+    KERNEL_FCAPS_SIZE_V3 = 24,
+    KERNEL_FCAPS_MAX = 24,
+    KERNEL_FCAPS_REVISION_2 = 0x02000000,
+    KERNEL_FCAPS_REVISION_3 = 0x03000000,
+    KERNEL_FCAPS_REVISION_MASK = 0xff000000,
+    KERNEL_FCAPS_EFFECTIVE = 0x000001,
+};
+
+typedef struct {
+    uint64_t permitted, inheritable;
+    uint32_t rootid; // canonical: 0 for a revision 2 value
+    uint8_t effective;
+} KernelFileCaps;
+
+// 0 with *out for a value Linux takes (validheader: a revision 2 value of 20 bytes, a revision 3
+// one of 24), -LINUX_EINVAL otherwise.
+int kernel_fcaps_decode(const void *value, size_t size, KernelFileCaps *out);
+// The bytes of `caps`: revision 2 when `v2`, else revision 3 with `rootid`. Returns their length.
+size_t kernel_fcaps_encode(const KernelFileCaps *caps, int v2, uint32_t rootid, unsigned char out[KERNEL_FCAPS_MAX]);
+
 // execve of a file with stat `file` on a mount that is `nosuid` or not: the new credentials, and
 // whether the program runs in secure mode (AT_SECURE). Set-ID bits count only when the instance
-// allows them (KernelIdentity.allow_setuid), the mount does, and no_new_privs is clear.
-void kernel_cred_exec(KernelCredentials *cred, const KernelStat *file, uint32_t root_uid, int nosuid, int *secure);
+// allows them (KernelIdentity.allow_setuid), the mount does, and no_new_privs is clear. `fcaps`
+// are the file's capabilities (NULL: none, or none that count: a nosuid mount, a root id that is
+// not root of the caller's user namespace), as cap_bprm_creds_from_file takes them.
+void kernel_cred_exec(KernelCredentials *cred, const KernelStat *file, const KernelFileCaps *fcaps, uint32_t root_uid,
+                      int nosuid, int *secure);
 
 // ---- Permissions ----------------------------------------------------------------------------------
 
@@ -154,6 +187,11 @@ enum { KERNEL_MAY_EXECUTE = 1, KERNEL_MAY_WRITE = 2, KERNEL_MAY_READ = 4 };
 // generic_permission: may `cred` access a file of `mode`, `uid` and `gid` as `access` asks
 // (KERNEL_MAY_*)? 0 or -LINUX_EACCES.
 int kernel_cred_permission(const KernelCredentials *cred, uint32_t mode, uint32_t uid, uint32_t gid, unsigned access);
+
+// The same with the file's access ACL (core/fs/posix_acl.h), NULL for a file without one.
+struct KernelAcl;
+int kernel_cred_permission_acl(const KernelCredentials *cred, uint32_t mode, uint32_t uid, uint32_t gid,
+                               const struct KernelAcl *acl, unsigned access);
 // Whether the thread may skip the stat a permission check needs, because its capabilities grant
 // every read, write and search whatever the file (CAP_DAC_OVERRIDE and CAP_DAC_READ_SEARCH).
 int kernel_cred_overrides(const KernelCredentials *cred);
@@ -161,11 +199,22 @@ int kernel_cred_overrides(const KernelCredentials *cred);
 int kernel_cred_owns(const KernelCredentials *cred, uint32_t uid);
 // Making an entry in directory `dir`: write and search. 0 or -EACCES.
 int kernel_cred_may_create(const KernelCredentials *cred, const KernelStat *dir);
+// Making a hard link to `source` under fs.protected_hardlinks, which the instance always has
+// (Linux's may_linkat): its owner and CAP_FOWNER may; anyone else only to a regular file without
+// set-user-ID or executable set-group-ID that they may read and write. 0 or -LINUX_EPERM.
+int kernel_cred_may_link(const KernelCredentials *cred, const KernelStat *source);
 // Removing (or replacing) `victim` from `dir`: write and search, and the sticky bit's rule.
 // 0, -EACCES or -EPERM.
 int kernel_cred_may_delete(const KernelCredentials *cred, const KernelStat *dir, const KernelStat *victim);
+// The sticky bit's rule alone (check_sticky): in a sticky `dir`, only the owner of `victim` or of
+// `dir`, or CAP_FOWNER, removes it. 0 or -EPERM.
+int kernel_cred_sticky(const KernelCredentials *cred, const KernelStat *dir, const KernelStat *victim);
 // chmod of a file with stat `file` to *mode (07777): -EPERM for one the caller may not change;
 // drops S_ISGID from *mode where Linux does.
+// The mode bits (07777) of `mode` that a write, a change of size or a chown leaves (Linux's
+// should_remove_suid and setattr_should_drop_sgid): S_ISUID goes, and S_ISGID where group execute
+// is set (without it S_ISGID marks mandatory locking, and stays). A directory keeps both.
+uint32_t kernel_mode_without_privs(uint32_t mode);
 int kernel_cred_may_chmod(const KernelCredentials *cred, const KernelStat *file, uint32_t *mode);
 // chown of a file with stat `file` to *uid and *gid (KERNEL_ID_KEEP keeps one): -EPERM, or 0 with
 // the owner, group and mode (07777) the file gets.

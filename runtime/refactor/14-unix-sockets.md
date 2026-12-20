@@ -89,6 +89,17 @@ pagefile-backed and its commit is charged once.
 Per socket, as Linux: `SO_SNDBUF`/`SO_RCVBUF` default to 212992 and are set to twice the value
 given (at least 4608 and 2304, at most twice 212992). A message is charged 256 bytes plus its
 chunks (1 KiB each) to its sender's bytes in flight until it is read or dropped.
+`SO_SNDBUFFORCE`/`SO_RCVBUFFORCE` set the same sizes past that ceiling (twice the value, at most
+`INT32_MAX`) and need `CAP_NET_ADMIN` in the initial user namespace (`kernel_cred_capable`), else
+`EPERM`.
+
+The boolean `SOL_SOCKET` options an AF_UNIX socket only keeps and reports back (`SO_DEBUG`,
+`SO_REUSEADDR`, `SO_DONTROUTE`, `SO_BROADCAST`, `SO_KEEPALIVE`, `SO_OOBINLINE`, `SO_NO_CHECK`:
+`KERNEL_UNIX_SOCK_FLAGS`, option n as bit n) are bits of
+`KernelTransportEndpoint.sock_flags`, in the endpoint's shared record, so every process holding
+the socket reads what one set. `kernel_unix_sock_flag` reads and sets one under the endpoint's
+lock, as every other field of the record. Setting `SO_DEBUG` to nonzero without `CAP_NET_ADMIN`
+is `EACCES`, as Linux. `SO_REUSEPORT` and `SO_PRIORITY` are accepted and not kept.
 
 `TIOCOUTQ` reports this send-buffer charge. `FIONREAD` reports all queued payload bytes on stream
 and seqpacket sockets, and the next packet's length on datagram sockets. A listening socket
@@ -384,16 +395,34 @@ open fetches it (`open_backing` in core/fs/fuse/fusefs.c, without release). The 
 its descriptor, or exit, after registering (`tests/linux/fuse.c` closes it at once), which
 removes the defect that the daemon's descriptor was the backing file.
 
+### Signal-driven I/O
+
+`F_SETOWN`, `F_SETSIG` and `O_ASYNC` (`fcntl`, or `FIOSETOWN`/`SIOCSPGRP` and `FIOASYNC` through
+`ioctl`) are kept in the shared endpoint (`KernelTransportEndpoint.async`, for every domain the
+transport carries, AF_UNIX and inet-local alike), changed atomically under the area's lock through
+the file's `async_state` (`kernel_transport_async_state`): the record is the one every holder of
+the socket reads. The signals go out at the end of the transport operation that caused them
+(`kernel_transport_signal` collects, `kernel_transport_end` sends, outside the lock), as Linux's
+`sk_wake_async`: `POLL_IN` to a receiver a message is queued to and to a listener a connection
+comes to, `POLL_IN` to a peer whose reading side the other end shut, `POLL_HUP` to the peer of a
+stream or seqpacket socket that is closed or shut both ways. Not sent: `POLL_OUT` when room comes
+back, which Linux sends only to a writer that found none (`SOCK_NOSPACE`), which is not tracked here.
+
 ## 10. Snapshot
 
 A single-process snapshot saves each `AF_UNIX` socket the process holds (`unix_snapshot`,
 core/net/unix_socket.c, since 274880a9): its endpoint (type, state, shutdown, peer, credentials,
-buffer sizes, timeouts, its name) and the messages queued to it, and the restore makes them anew in
-the instance's area. It refuses, with a message naming the descriptor, what it cannot carry: a
+buffer sizes, timeouts, its name, and from record version 1 the `SOL_SOCKET` flags kept in
+`KernelTransportEndpoint.sock_flags`) and the messages queued to it, and the restore makes them anew in
+the instance's area. The version is in the kind word (`KERNEL_SNAPSHOT_KIND`) and in
+`kernel_unix_snapshot_kind`, which the restore checks first; a version 0 record restores with no
+flags set. It refuses, with a message naming the descriptor, what it cannot carry: a
 message that holds descriptors in flight, a listening socket with connections not yet accepted, and
 an endpoint in any other state than unconnected, listening or connected. check L `snapshot-unix`:
 a `socketpair` with bytes queued in it, restored under the Linux worker, reads them (run on Linux
-6.18 x86-64, 2026-12-11). Not covered by a check: datagram and seqpacket sockets, a pair whose two
+6.18 x86-64, 2026-12-11). Record version 2 adds the endpoint's signal-driven I/O state after the
+flags (a u8, then `kernel_fasync_snapshot`'s record, `core/fd/fasync.h`, the same one the shared
+pipe and the pseudo-terminal write), its owner found again by `kernel_fasync_restore_owner`. Not covered by a check: datagram and seqpacket sockets, a pair whose two
 ends are both held, path bindings.
 
 ## 11. Tests

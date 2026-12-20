@@ -100,6 +100,8 @@ fi
 "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$here/window_fault.c" -o "$out/window_fault_pie"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/tmpfile.c" -o "$out/tmpfile"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/rw_whole.c" -o "$out/rw_whole"
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/mount_race.c" -o "$out/mount_race"
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/file_mount.c" -o "$out/file_mount"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/sparse.c" -o "$out/sparse"
 "${CC:-cc}" -O1 "$here/copy.c" -o "$out/copy"
 "${CC:-cc}" -O1 "$here/timers.c" -o "$out/timers"
@@ -678,6 +680,13 @@ expect shm-host 0 "$out/shm"
 expect "shadow-shm" 0 $run --root / "$out/shm"
 expect_line "shadow-shm" stdout PASSED
 
+# POSIX message queues (refactor/28-sysv-ipc.md, section 9): names, priority order, blocking calls
+# woken from another process, a description shared by fork, mq_notify by signal and by thread.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/mqueue.c" -o "$out/mqueue"
+expect mqueue-host 0 "$out/mqueue"
+expect "shadow-mqueue" 0 $run --root / "$out/mqueue"
+expect_line "shadow-mqueue" stdout PASSED
+
 # Objects that Linux shares between processes (runtime/refactor/21-object-scope.md): each check
 # holds on the host kernel; with the worker, the checks that fail must be the known gaps
 # (scope_expected_failures.txt), which stay visible there.
@@ -1202,6 +1211,16 @@ if selected shadow-rw-whole && ! cmp -s "$out/shadow-rw-whole-native.out" "$out/
     diff "$out/shadow-rw-whole-native.out" "$out/shadow-rw-whole.out" | head -n 10 | sed 's/^/    /'
     failed="$failed shadow-rw-whole-output"
 fi
+# Opens by a directory descriptor while another thread mounts and unmounts a tmpfs
+# (tests/linux/mount_race.c): an open that sleeps without the locks finds its mount again
+# (core/fd/files.h, KernelPath). The guest is root under the worker; natively it would need root.
+expect shadow-mount-race 0 timeout 120 $run --root / "$out/mount_race"
+expect_line shadow-mount-race stdout PASSED
+# An open file keeps the mount it was opened through (tests/linux/file_mount.c,
+# GuestFdResource.mount_id): statx of the descriptor and fdinfo name it, a bind's own, through a
+# lazy unmount and a fork. The guest is root under the worker.
+expect shadow-file-mount 0 $run --root / "$out/file_mount"
+expect_line shadow-file-mount stdout PASSED
 # Files of terabytes that hold a few bytes, in tmpfs (tests/linux/sparse.c): they cost what they
 # hold, and what a shrink took reads as zero again, against the host kernel's answer.
 expect shadow-sparse-native 0 "$out/sparse"
@@ -1399,6 +1418,16 @@ if [ "$(id -u)" = 0 ] && selected cred-host-root; then
     expect cred-host-root 0 "$out/cred" root "$cred_base/cred-host"
     expect_line cred-host-root stdout PASSED
 fi
+# File capabilities (security.capability) as the host kernel keeps them: the oracle of
+# shadow-cred-filecaps.
+[ "$(id -u)" = 0 ] || ! selected cred-filecaps-host-root || printf 'cred-filecaps-host-root: skipped (needs root)\n'
+if [ "$(id -u)" = 0 ] && selected cred-filecaps-host-root; then
+    rm -rf "$cred_base/filecaps-host"
+    mkdir -m 755 "$cred_base/filecaps-host"
+    expect cred-filecaps-host-root 0 "$out/cred" filecaps "$cred_base/filecaps-host"
+    expect_line cred-filecaps-host-root stdout PASSED
+    umount "$cred_base/filecaps-host/tmpfs" "$cred_base/filecaps-host/nosuid" 2>/dev/null || : # what a failed run left mounted
+fi
 # A root whose records the host refuses the worker's user (the host's own "/" for a user who does
 # not own it, as on a CI runner): another guest user's FIFOs and sockets are theirs all the same,
 # marker files that every open in the mount looks for (core/fs/hostfs.h, KernelHostfsLower.may_record).
@@ -1467,6 +1496,20 @@ if selected shadow-cred-root; then
     # root by default: set*id, capabilities, prctl, groups, DAC, the sticky bit and kill.
     expect "shadow-cred-root" 0 cred -- root "$dir/root"
     expect_line "shadow-cred-root" stdout PASSED
+    # Device nodes on a tmpfs the guest mounts: their numbers, their drivers, nodev and CAP_MKNOD.
+    mkdir -m 755 "$dir/devnode"
+    expect "shadow-cred-devnode" 0 cred -- devnode "$dir/devnode"
+    expect_line "shadow-cred-devnode" stdout PASSED
+    # File capabilities on a host directory and on tmpfs mounts (one nosuid): what setxattr takes and
+    # getxattr gives, CAP_SETFCAP, what chown, truncate and a write take, and what an exec by a plain
+    # user gains (they count only with --allow-setuid, as set-ID bits do).
+    mkdir -m 755 "$dir/filecaps"
+    expect "shadow-cred-filecaps" 0 cred --allow-setuid -- filecaps "$dir/filecaps"
+    expect_line "shadow-cred-filecaps" stdout PASSED
+    # POSIX ACLs on a tmpfs the guest mounts: set and get, the mode, a named user, chmod, inheritance.
+    mkdir -m 755 "$dir/acl"
+    expect "shadow-cred-acl" 0 cred -- acl "$dir/acl"
+    expect_line "shadow-cred-acl" stdout PASSED
     expect "shadow-cred-whoami" 0 cred -- whoami
     expect_line "shadow-cred-whoami" stdout 'uid=0 euid=0 suid=0 gid=0 egid=0 secure=0'
     # --user: a plain user, without capabilities, owning the host's files and what it makes.
@@ -1829,6 +1872,32 @@ with tarfile.open(sys.argv[1], "w") as tar:
         expect shell-import-evil 125 env VMIA_HOME="$out/shell-import-evil-home" "$vmia" import "$out/shell-import-evil.tar"
         expect shell-import-evil-outside 1 test -e "$outside/pwn"
         expect shell-import-evil-nothing-left 1 test -e "$out/shell-import-evil-home/images/default/rootfs"
+        # Owners (refactor/15-credentials.md, section 4): an image keeps the archive's owner, group
+        # and set-ID bits in the owner records, the last entry of a directory named twice holds, and
+        # every guest user can enter the shell's `/` (the upper layer's root).
+        owners_home=$out/shell-import-owners
+        rm -rf "$owners_home"
+        owners_archive() { # the root's archive with three entries of other owners added
+            cp "$out/shell-rootfs.tar" "$out/shell-import-owners.tar" && python3 -c 'import io, sys, tarfile
+with tarfile.open(sys.argv[1], "a") as tar:
+    def add(name, kind, mode, uid, gid, data=b""):
+        entry = tarfile.TarInfo(name); entry.type = kind; entry.mode = mode; entry.uid = uid; entry.gid = gid
+        entry.size = len(data); tar.addfile(entry, io.BytesIO(data) if data else None)
+    add("./srv", tarfile.DIRTYPE, 0o2750, 1234, 42)
+    add("./srv/data", tarfile.REGTYPE, 0o640, 1234, 42, b"data\n")
+    add("./usr/local/bin/setuid", tarfile.REGTYPE, 0o4755, 0, 0, b"x")
+' "$out/shell-import-owners.tar"
+        }
+        expect shell-import-owners-archive 0 owners_archive
+        expect shell-import-owners 0 env VMIA_HOME="$owners_home" "$vmia" import "$out/shell-import-owners.tar"
+        expect shell-import-owners-run 0 env VMIA_HOME="$owners_home" "$vmia" shell -- sh -c '
+            stat -c "%n %u %g %a" /srv /srv/data /usr/local/bin/setuid
+            su -s /bin/sh nobody -c "ls / >/dev/null && echo root listed; cat /srv/data || echo data refused"'
+        expect_line shell-import-owners-run stdout '/srv 1234 42 2750'
+        expect_line shell-import-owners-run stdout '/srv/data 1234 42 640'
+        expect_line shell-import-owners-run stdout '/usr/local/bin/setuid 0 0 4755'
+        expect_line shell-import-owners-run stdout 'root listed'
+        expect_line shell-import-owners-run stdout 'data refused'
     fi
 fi
 

@@ -3,6 +3,7 @@
 // command reports.
 
 #include "core/ipc/sysvipc.h"
+#include "core/ipc/ipc_area.h"
 #include "core/linux_errno.h"
 #include "core/event/kernel_lock.h"
 #include "core/event/park.h"
@@ -191,178 +192,7 @@ int kernel_sysv_check(const KernelSysvArea *area) {
                : -LINUX_EINVAL;
 }
 
-// Where a process finds the records: its instance's, or, without an instance's shared memory, its
-// own (made at the first call; its wake-ups stay in the process).
-typedef struct {
-    KernelSysvArea *area;
-    Instance *instance; // NULL for the process's own records
-    KernelProcessTable *table;
-    KernelWake *wake;
-} Space;
-
-static struct {
-    KernelMutex lock;
-    _Atomic int ready;
-    KernelSysvArea *area;
-    KernelWake wake;
-} own;
-
-static int space_of(Instance *instance, Space *space) {
-    if (instance && instance->sysv) {
-        *space = (Space){.area = instance->sysv, .instance = instance, .table = instance->processes,
-                         .wake = instance->wake};
-        return 0;
-    }
-    if (!atomic_load_explicit(&own.ready, memory_order_acquire)) {
-        static _Atomic int claimed;
-        if (atomic_exchange(&claimed, 1)) {
-            while (!atomic_load_explicit(&own.ready, memory_order_acquire)) {
-            }
-        } else {
-            KernelSysvArea *area = calloc(1, sizeof(*area));
-            if (!area) {
-                atomic_store(&claimed, 0);
-                return -LINUX_ENOMEM;
-            }
-            kernel_sysv_format(area);
-            kernel_mutex_init(&own.lock);
-            kernel_wake_init(&own.wake, NULL, NULL, NULL, NULL);
-            own.area = area;
-            atomic_store_explicit(&own.ready, 1, memory_order_release);
-        }
-    }
-    *space = (Space){.area = own.area, .wake = &own.wake};
-    return 0;
-}
-
-static void lock(const Space *space) {
-    if (space->table) kernel_ptable_lock_word(space->table, &space->area->lock);
-    else kernel_mutex_lock(&own.lock);
-}
-
-static void unlock(const Space *space) {
-    if (space->table) kernel_ptable_unlock_word(&space->area->lock);
-    else kernel_mutex_unlock(&own.lock);
-}
-
-enum { KIND_QUEUE, KIND_SET, KIND_SEGMENT };
-
-static KernelWakePoint *point_of(const Space *space, unsigned kind, uint32_t index) {
-    return &space->area->wakes[(index * 3 + kind) % KERNEL_SYSV_WAKES];
-}
-
-// What a sleeper of `kind` `index` waits for changed. With the lock released.
-static void notify(const Space *space, unsigned kind, uint32_t index) {
-    kernel_wake_notify(space->wake, point_of(space, kind, index), GUEST_EVENT_IN);
-}
-
 static int32_t pid_of(const KernelTask *task) { return task && task->process ? task->process->pid : 0; }
-
-// One thread's sleep on an object's wake point: watched before the first look, so that a change
-// between the look and the sleep is not missed (core/event/wake.h).
-//
-// Where the call may park (core/event/park.h), the sleep is on the heap and waits through the
-// park's wait, added to its watch before the first look as a sleeping waiter is. Instead of
-// sleeping the call parks, and runs again from the start once woken: these calls look at what they
-// wait for afresh each time. The park keeps the sleep until then, and with it semop's GETNCNT or
-// GETZCNT record, which counts the parked thread meanwhile. The record is the instance's: only the
-// process that made it lets it go (a fork's child lets go of its other threads' parked calls).
-typedef struct {
-    KernelWakeWatch watch;
-    KernelWaiter waiter; // sleeping: on `blocker`
-    KernelThreadBlocker blocker;
-    KernelWakePoint *point;
-    Space space;
-    KernelParkWait *wait; // parking: the park's wait on `watch`
-    int parked;           // the park keeps it (sleep_wait returned KERNEL_PARK)
-    uint32_t record;      // semop's waiters[] record (index + 1) while parked, 0 for none
-    int32_t pid;          // the process that made it
-} SysvSleep;
-
-// The park lets go of a parked sleep: its record, if the process is the one that made it; its
-// watch; itself.
-static void sleep_release(void *object) {
-    SysvSleep *sleeper = object;
-    const Space *space = &sleeper->space;
-    if (sleeper->record && (!space->table || space->table->self == sleeper->pid)) {
-        lock(space);
-        KernelSysvWaiter *record = &space->area->waiters[sleeper->record - 1];
-        if (record->pid == sleeper->pid) record->set = 0;
-        unlock(space);
-    }
-    kernel_wake_unwatch(space->wake, &sleeper->watch);
-    free(sleeper);
-}
-
-// The sleep of `task`'s call, `stack` where it sleeps.
-static SysvSleep *sleep_begin(const Space *space, KernelTask *task, SysvSleep *stack, unsigned kind, uint32_t index) {
-    SysvSleep *sleeper = stack;
-    KernelParkWait *wait = NULL;
-    if (task && kernel_park_may(task)) {
-        SysvSleep *heap = calloc(1, sizeof(*heap));
-        wait = heap ? kernel_park_reserve(task, 1) : NULL;
-        if (wait) sleeper = heap;
-        else free(heap); // short of memory: it sleeps
-    }
-    *sleeper = (SysvSleep){.point = point_of(space, kind, index), .space = *space, .wait = wait,
-                           .pid = pid_of(task)};
-    // On the stack, the call's own; a parked sleep's outlives the call (kernel_park_reserve).
-    if (sleeper == stack) kernel_wake_watch_call(space->wake, &sleeper->watch, sleeper->point);
-    else kernel_wake_watch(space->wake, &sleeper->watch, sleeper->point);
-    if (wait) {
-        wait->queue = &sleeper->watch.queue;
-        wait->waiter.interest_mask = GUEST_EVENT_IN;
-        kernel_wq_add(wait->queue, &wait->waiter);
-        return sleeper;
-    }
-    kernel_blocker_init(&sleeper->blocker);
-    sleeper->waiter = (KernelWaiter){.blocker = &sleeper->blocker, .interest_mask = GUEST_EVENT_IN};
-    kernel_wq_add(&sleeper->watch.queue, &sleeper->waiter);
-    return sleeper;
-}
-
-// Before each look at what the sleeper waits for. A parking one looks once: the park's blocker
-// was reset when its wait was reserved.
-static void sleep_arm(const Space *space, SysvSleep *sleeper) {
-    if (!sleeper->wait) kernel_blocker_reset(&sleeper->blocker);
-    kernel_wake_arm(space->wake, sleeper->point);
-}
-
-// Sleeps until woken (0), `deadline` (monotonic; -1 for none: -EAGAIN after it, as semtimedop
-// says) or a signal (-EINTR: these calls are never restarted, signal(7)). The task's locks go
-// meanwhile. A parking one parks instead (KERNEL_PARK), with semop's `record` (0 for none).
-static int64_t sleep_wait(SysvSleep *sleeper, KernelTask *task, int64_t deadline, uint32_t record) {
-    if (sleeper->wait) {
-        if (deadline >= 0 && kernel_clock_monotonic_ns() >= deadline) return -LINUX_EAGAIN;
-        int64_t result = kernel_park_hold(task, 1, 0, NULL, deadline);
-        if (result != KERNEL_PARK) return result;
-        sleeper->wait->kept = sleeper;
-        sleeper->wait->release = sleep_release;
-        sleeper->parked = 1;
-        sleeper->record = record;
-        return KERNEL_PARK;
-    }
-    kernel_block_begin(task);
-    int result = kernel_blocker_wait_interruptible(&sleeper->blocker, deadline);
-    kernel_block_end(task);
-    return result == -LINUX_ETIMEDOUT ? -LINUX_EAGAIN : result;
-}
-
-// `stack` is the caller's, which sleep_begin used when the sleep does not park.
-static void sleep_end(const Space *space, SysvSleep *sleeper, const SysvSleep *stack) {
-    if (sleeper->parked) return; // the park lets go of it
-    if (sleeper->wait) {
-        assert(sleeper != stack); // only a sleep on the heap has a park's wait
-        (void)stack;
-        kernel_park_drop(sleeper->wait, 1);
-        kernel_wake_unwatch(space->wake, &sleeper->watch);
-        free(sleeper);
-        return;
-    }
-    kernel_wq_remove(&sleeper->watch.queue, &sleeper->waiter);
-    kernel_wake_unwatch(space->wake, &sleeper->watch);
-    kernel_blocker_destroy(&sleeper->blocker);
-}
 
 static int64_t now_seconds(void) { return kernel_clock_realtime_ns() / 1000000000; }
 
@@ -441,77 +271,20 @@ static uint16_t next_seq(uint16_t *seq) {
 
 // ---- Message queues (ipc/msg.c) -------------------------------------------------------------------------
 
-static KernelSysvQueue *queue_of(const Space *space, int32_t id) {
+static KernelSysvQueue *queue_of(const KernelIpcSpace *space, int32_t id) {
     int64_t index = index_of(id, KERNEL_SYSV_MSGMNI);
     if (index < 0) return NULL;
     KernelSysvQueue *queue = &space->area->queues[index];
     return queue->used && queue->ds.msg_perm.seq == seq_of(id) ? queue : NULL;
 }
 
-static uint32_t queue_index(const Space *space, const KernelSysvQueue *queue) {
+static uint32_t queue_index(const KernelIpcSpace *space, const KernelSysvQueue *queue) {
     return (uint32_t)(queue - space->area->queues);
 }
 
-static void free_units(KernelSysvArea *area, uint32_t first) {
-    while (first) {
-        uint32_t next = area->unit_next[first - 1];
-        area->unit_next[first - 1] = area->free_unit;
-        area->free_unit = first;
-        first = next;
-    }
-}
-
-static uint32_t take_unit(KernelSysvArea *area) {
-    uint32_t unit = area->free_unit;
-    if (unit) area->free_unit = area->unit_next[unit - 1];
-    else if (area->units_used < KERNEL_SYSV_UNITS) unit = ++area->units_used;
-    if (unit) area->unit_next[unit - 1] = 0;
-    return unit;
-}
-
-// A message of `size` bytes of `text`, not yet on a queue (index + 1), or 0 when the pools are full.
-static uint32_t message_new(KernelSysvArea *area, int64_t type, const unsigned char *text, uint32_t size) {
-    uint32_t index = area->free_message;
-    if (index) area->free_message = area->messages[index - 1].next;
-    else if (area->messages_used < KERNEL_SYSV_MESSAGES) index = ++area->messages_used;
-    if (!index) return 0;
-    KernelSysvMessage *message = &area->messages[index - 1];
-    *message = (KernelSysvMessage){.type = type, .size = size};
-    uint32_t *link = &message->first;
-    for (uint32_t done = 0; done < size; done += KERNEL_SYSV_UNIT) {
-        uint32_t unit = take_unit(area);
-        if (!unit) {
-            free_units(area, message->first);
-            message->next = area->free_message;
-            area->free_message = index;
-            return 0;
-        }
-        uint32_t count = size - done < KERNEL_SYSV_UNIT ? size - done : KERNEL_SYSV_UNIT;
-        memcpy(area->units[unit - 1], text + done, count);
-        *link = unit;
-        link = &area->unit_next[unit - 1];
-    }
-    return index;
-}
-
-static void message_read(const KernelSysvArea *area, const KernelSysvMessage *message, unsigned char *out,
-                         uint32_t size) {
-    uint32_t unit = message->first;
-    for (uint32_t done = 0; done < size && unit; done += KERNEL_SYSV_UNIT, unit = area->unit_next[unit - 1])
-        memcpy(out + done, area->units[unit - 1], size - done < KERNEL_SYSV_UNIT ? size - done : KERNEL_SYSV_UNIT);
-}
-
-static void message_free(KernelSysvArea *area, uint32_t index) {
-    KernelSysvMessage *message = &area->messages[index - 1];
-    free_units(area, message->first);
-    message->first = 0;
-    message->next = area->free_message;
-    area->free_message = index;
-}
-
-static int64_t msgget(const Space *space, int32_t key, int32_t flags) {
+static int64_t msgget(const KernelIpcSpace *space, int32_t key, int32_t flags) {
     KernelSysvArea *area = space->area;
-    lock(space);
+    kernel_ipc_lock(space);
     if (key != IPC_PRIVATE)
         for (uint32_t i = 0; i < area->queues_used; ++i) {
             KernelSysvQueue *queue = &area->queues[i];
@@ -520,16 +293,16 @@ static int64_t msgget(const Space *space, int32_t key, int32_t flags) {
                                  ? -LINUX_EEXIST
                                  : permitted(&queue->ds.msg_perm, (unsigned)flags);
             if (!result) result = kernel_sysv_id(i, queue->ds.msg_perm.seq);
-            unlock(space);
+            kernel_ipc_unlock(space);
             return result;
         }
     if (key != IPC_PRIVATE && !(flags & IPC_CREAT)) {
-        unlock(space);
+        kernel_ipc_unlock(space);
         return -LINUX_ENOENT;
     }
     int64_t index = claim_index(area->queue_bits, KERNEL_SYSV_MSGMNI);
     if (index < 0) {
-        unlock(space);
+        kernel_ipc_unlock(space);
         return -LINUX_ENOSPC;
     }
     KernelSysvQueue *queue = &area->queues[index];
@@ -541,7 +314,7 @@ static int64_t msgget(const Space *space, int32_t key, int32_t flags) {
     if ((uint32_t)index >= area->queues_used) area->queues_used = (uint32_t)index + 1;
     ++area->queues_in_use;
     int32_t id = kernel_sysv_id((uint32_t)index, queue->ds.msg_perm.seq);
-    unlock(space);
+    kernel_ipc_unlock(space);
     return id;
 }
 
@@ -550,7 +323,7 @@ static void queue_remove(KernelSysvArea *area, KernelSysvQueue *queue) {
         uint32_t next = area->messages[message - 1].next;
         area->message_bytes -= area->messages[message - 1].size;
         --area->messages_in_use;
-        message_free(area, message);
+        kernel_ipc_message_free(area, message);
         message = next;
     }
     queue->used = 0;
@@ -559,7 +332,7 @@ static void queue_remove(KernelSysvArea *area, KernelSysvQueue *queue) {
     --area->queues_in_use;
 }
 
-static int64_t msgctl(const Space *space, const GuestMemory *memory, int32_t id, int cmd, uint64_t buffer) {
+static int64_t msgctl(const KernelIpcSpace *space, const GuestMemory *memory, int32_t id, int cmd, uint64_t buffer) {
     KernelSysvArea *area = space->area;
     cmd &= ~IPC_64;
     if (cmd == IPC_INFO || cmd == MSG_INFO) {
@@ -567,18 +340,18 @@ static int64_t msgctl(const Space *space, const GuestMemory *memory, int32_t id,
                              .msgmap = KERNEL_SYSV_MSGMNB, .msgmax = KERNEL_SYSV_MSGMAX,
                              .msgmnb = KERNEL_SYSV_MSGMNB, .msgmni = KERNEL_SYSV_MSGMNI, .msgssz = 16,
                              .msgtql = KERNEL_SYSV_MSGMNB, .msgseg = 0xffff};
-        lock(space);
+        kernel_ipc_lock(space);
         if (cmd == MSG_INFO) {
             info.msgpool = (int32_t)area->queues_in_use;
             info.msgmap = (int32_t)area->messages_in_use;
             info.msgtql = (int32_t)area->message_bytes;
         }
         int64_t top = top_index(area->queue_bits, KERNEL_SYSV_MSGMNI);
-        unlock(space);
+        kernel_ipc_unlock(space);
         return guest_copy_out(memory, buffer, &info, sizeof(info)) ? -LINUX_EFAULT : top;
     }
     if (cmd == IPC_STAT || cmd == MSG_STAT || cmd == MSG_STAT_ANY) {
-        lock(space);
+        kernel_ipc_lock(space);
         KernelSysvQueue *queue = NULL;
         if (cmd == IPC_STAT) queue = queue_of(space, id);
         else if (id >= 0 && (uint32_t)id < KERNEL_SYSV_MSGMNI && area->queues[id].used) queue = &area->queues[id];
@@ -590,14 +363,14 @@ static int64_t msgctl(const Space *space, const GuestMemory *memory, int32_t id,
             ds = queue->ds;
             if (cmd != IPC_STAT) result = kernel_sysv_id(queue_index(space, queue), queue->ds.msg_perm.seq);
         }
-        unlock(space);
+        kernel_ipc_unlock(space);
         if (result < 0) return result;
         return guest_copy_out(memory, buffer, &ds, sizeof(ds)) ? -LINUX_EFAULT : result;
     }
     if (cmd != IPC_SET && cmd != IPC_RMID) return -LINUX_EINVAL;
     LinuxMsqidDs in;
     if (cmd == IPC_SET && guest_copy_in(memory, buffer, &in, sizeof(in))) return -LINUX_EFAULT;
-    lock(space);
+    kernel_ipc_lock(space);
     KernelSysvQueue *queue = queue_of(space, id);
     int64_t result = queue ? owner(&queue->ds.msg_perm) : -LINUX_EINVAL;
     uint32_t index = queue ? queue_index(space, queue) : 0;
@@ -612,12 +385,12 @@ static int64_t msgctl(const Space *space, const GuestMemory *memory, int32_t id,
     } else if (!result) {
         queue_remove(area, queue);
     }
-    unlock(space);
-    if (!result) notify(space, KIND_QUEUE, index); // senders may fit now; sleepers of a removed queue leave
+    kernel_ipc_unlock(space);
+    if (!result) kernel_ipc_notify(space, KERNEL_IPC_QUEUE, index); // senders may fit now; sleepers of a removed queue leave
     return result;
 }
 
-static int64_t msgsnd(const Space *space, KernelTask *task, const GuestMemory *memory, int32_t id, uint64_t pointer,
+static int64_t msgsnd(const KernelIpcSpace *space, KernelTask *task, const GuestMemory *memory, int32_t id, uint64_t pointer,
                       uint64_t size, int flags) {
     if (size > KERNEL_SYSV_MSGMAX || (int64_t)size < 0 || id < 0) return -LINUX_EINVAL;
     int64_t type;
@@ -627,11 +400,11 @@ static int64_t msgsnd(const Space *space, KernelTask *task, const GuestMemory *m
     if (size && guest_copy_in(memory, pointer + sizeof(type), text, size)) return -LINUX_EFAULT;
     KernelSysvArea *area = space->area;
     int64_t index = index_of(id, KERNEL_SYSV_MSGMNI);
-    SysvSleep stack, *sleeper = sleep_begin(space, task, &stack, KIND_QUEUE, index < 0 ? 0 : (uint32_t)index);
+    KernelIpcSleep stack, *sleeper = kernel_ipc_sleep_begin(space, task, &stack, KERNEL_IPC_QUEUE, index < 0 ? 0 : (uint32_t)index);
     int64_t result;
     for (int first = !kernel_park_again(task);; first = 0) {
-        sleep_arm(space, sleeper);
-        lock(space);
+        kernel_ipc_sleep_arm(space, sleeper);
+        kernel_ipc_lock(space);
         KernelSysvQueue *queue = queue_of(space, id);
         if (!queue) {
             result = first ? -LINUX_EINVAL : -LINUX_EIDRM;
@@ -640,7 +413,7 @@ static int64_t msgsnd(const Space *space, KernelTask *task, const GuestMemory *m
         if ((result = permitted(&queue->ds.msg_perm, 0222))) break;
         uint32_t message = 0;
         if (size + queue->ds.msg_cbytes <= queue->ds.msg_qbytes && queue->ds.msg_qnum + 1 <= queue->ds.msg_qbytes)
-            message = message_new(area, type, text, (uint32_t)size);
+            message = kernel_ipc_message_new(area, type, text, (uint32_t)size);
         if (message) {
             if (queue->last) area->messages[queue->last - 1].next = message;
             else queue->first = message;
@@ -651,8 +424,8 @@ static int64_t msgsnd(const Space *space, KernelTask *task, const GuestMemory *m
             queue->ds.msg_stime = now_seconds();
             ++area->messages_in_use;
             area->message_bytes += size;
-            unlock(space);
-            notify(space, KIND_QUEUE, (uint32_t)index);
+            kernel_ipc_unlock(space);
+            kernel_ipc_notify(space, KERNEL_IPC_QUEUE, (uint32_t)index);
             result = 0;
             goto done;
         }
@@ -660,12 +433,12 @@ static int64_t msgsnd(const Space *space, KernelTask *task, const GuestMemory *m
             result = -LINUX_EAGAIN;
             break;
         }
-        unlock(space);
-        if ((result = sleep_wait(sleeper, task, -1, 0))) goto done;
+        kernel_ipc_unlock(space);
+        if ((result = kernel_ipc_sleep_wait(sleeper, task, -1, 0))) goto done;
     }
-    unlock(space);
+    kernel_ipc_unlock(space);
 done:
-    sleep_end(space, sleeper, &stack);
+    kernel_ipc_sleep_end(space, sleeper, &stack);
     return result;
 }
 
@@ -691,7 +464,7 @@ static uint32_t pick_message(const KernelSysvArea *area, const KernelSysvQueue *
     return best;
 }
 
-static int64_t msgrcv(const Space *space, KernelTask *task, const GuestMemory *memory, int32_t id, uint64_t pointer,
+static int64_t msgrcv(const KernelIpcSpace *space, KernelTask *task, const GuestMemory *memory, int32_t id, uint64_t pointer,
                       uint64_t size, int64_t type, int flags) {
     if (id < 0 || (int64_t)size < 0) return -LINUX_EINVAL;
     if ((flags & MSG_COPY) && ((flags & MSG_EXCEPT) || !(flags & IPC_NOWAIT))) return -LINUX_EINVAL;
@@ -701,11 +474,11 @@ static int64_t msgrcv(const Space *space, KernelTask *task, const GuestMemory *m
     unsigned char text[KERNEL_SYSV_MSGMAX];
     int64_t got_type = 0;
     uint32_t got = 0;
-    SysvSleep stack, *sleeper = sleep_begin(space, task, &stack, KIND_QUEUE, index < 0 ? 0 : (uint32_t)index);
+    KernelIpcSleep stack, *sleeper = kernel_ipc_sleep_begin(space, task, &stack, KERNEL_IPC_QUEUE, index < 0 ? 0 : (uint32_t)index);
     int64_t result;
     for (int first = !kernel_park_again(task);; first = 0) {
-        sleep_arm(space, sleeper);
-        lock(space);
+        kernel_ipc_sleep_arm(space, sleeper);
+        kernel_ipc_lock(space);
         KernelSysvQueue *queue = queue_of(space, id);
         if (!queue) {
             result = first ? -LINUX_EINVAL : -LINUX_EIDRM;
@@ -721,7 +494,7 @@ static int64_t msgrcv(const Space *space, KernelTask *task, const GuestMemory *m
             }
             got = found->size < size ? found->size : (uint32_t)size;
             got_type = found->type;
-            message_read(area, found, text, got);
+            kernel_ipc_message_read(area, found, text, got);
             if (!(flags & MSG_COPY)) {
                 if (before) area->messages[before - 1].next = found->next;
                 else queue->first = found->next;
@@ -732,10 +505,10 @@ static int64_t msgrcv(const Space *space, KernelTask *task, const GuestMemory *m
                 queue->ds.msg_rtime = now_seconds();
                 --area->messages_in_use;
                 area->message_bytes -= found->size;
-                message_free(area, message);
+                kernel_ipc_message_free(area, message);
             }
-            unlock(space);
-            if (!(flags & MSG_COPY)) notify(space, KIND_QUEUE, (uint32_t)index);
+            kernel_ipc_unlock(space);
+            if (!(flags & MSG_COPY)) kernel_ipc_notify(space, KERNEL_IPC_QUEUE, (uint32_t)index);
             result = guest_copy_out(memory, pointer, &got_type, sizeof(got_type)) ||
                              (got && guest_copy_out(memory, pointer + sizeof(got_type), text, got))
                          ? -LINUX_EFAULT
@@ -746,32 +519,32 @@ static int64_t msgrcv(const Space *space, KernelTask *task, const GuestMemory *m
             result = -LINUX_ENOMSG;
             break;
         }
-        unlock(space);
-        if ((result = sleep_wait(sleeper, task, -1, 0))) goto done;
+        kernel_ipc_unlock(space);
+        if ((result = kernel_ipc_sleep_wait(sleeper, task, -1, 0))) goto done;
     }
-    unlock(space);
+    kernel_ipc_unlock(space);
 done:
-    sleep_end(space, sleeper, &stack);
+    kernel_ipc_sleep_end(space, sleeper, &stack);
     return result;
 }
 
 // ---- Semaphores (ipc/sem.c) ---------------------------------------------------------------------------
 
-static KernelSysvSet *set_of(const Space *space, int32_t id) {
+static KernelSysvSet *set_of(const KernelIpcSpace *space, int32_t id) {
     int64_t index = index_of(id, KERNEL_SYSV_SEMMNI);
     if (index < 0) return NULL;
     KernelSysvSet *set = &space->area->sets[index];
     return set->used && set->ds.sem_perm.seq == seq_of(id) ? set : NULL;
 }
 
-static uint32_t set_index(const Space *space, const KernelSysvSet *set) {
+static uint32_t set_index(const KernelIpcSpace *space, const KernelSysvSet *set) {
     return (uint32_t)(set - space->area->sets);
 }
 
-static int64_t semget(const Space *space, int32_t key, int32_t nsems, int32_t flags) {
+static int64_t semget(const KernelIpcSpace *space, int32_t key, int32_t nsems, int32_t flags) {
     if (nsems < 0 || nsems > KERNEL_SYSV_SEMMSL) return -LINUX_EINVAL;
     KernelSysvArea *area = space->area;
-    lock(space);
+    kernel_ipc_lock(space);
     if (key != IPC_PRIVATE)
         for (uint32_t i = 0; i < area->sets_used; ++i) {
             KernelSysvSet *set = &area->sets[i];
@@ -781,7 +554,7 @@ static int64_t semget(const Space *space, int32_t key, int32_t nsems, int32_t fl
                                  : permitted(&set->ds.sem_perm, (unsigned)flags);
             if (!result && (uint64_t)nsems > set->ds.sem_nsems) result = -LINUX_EINVAL;
             if (!result) result = kernel_sysv_id(i, set->ds.sem_perm.seq);
-            unlock(space);
+            kernel_ipc_unlock(space);
             return result;
         }
     int64_t result = key != IPC_PRIVATE && !(flags & IPC_CREAT) ? -LINUX_ENOENT : !nsems ? -LINUX_EINVAL : 0;
@@ -790,7 +563,7 @@ static int64_t semget(const Space *space, int32_t key, int32_t nsems, int32_t fl
     if (!result && base < 0) result = -LINUX_ENOSPC;
     if (result) {
         if (index >= 0) release_index(area->set_bits, (uint32_t)index);
-        unlock(space);
+        kernel_ipc_unlock(space);
         return result;
     }
     KernelSysvSet *set = &area->sets[index];
@@ -805,7 +578,7 @@ static int64_t semget(const Space *space, int32_t key, int32_t nsems, int32_t fl
     ++area->sets_in_use;
     area->sems_in_use += (uint32_t)nsems;
     int32_t id = kernel_sysv_id((uint32_t)index, set->ds.sem_perm.seq);
-    unlock(space);
+    kernel_ipc_unlock(space);
     return id;
 }
 
@@ -909,7 +682,7 @@ static int get_semid(const GuestMemory *memory, const KernelTask *task, uint64_t
     return 0;
 }
 
-static int64_t semctl(const Space *space, KernelTask *task, const GuestMemory *memory, int32_t id, int32_t number,
+static int64_t semctl(const KernelIpcSpace *space, KernelTask *task, const GuestMemory *memory, int32_t id, int32_t number,
                       int cmd, uint64_t argument) {
     KernelSysvArea *area = space->area;
     cmd &= ~IPC_64;
@@ -917,17 +690,17 @@ static int64_t semctl(const Space *space, KernelTask *task, const GuestMemory *m
         LinuxSeminfo info = {.semmap = 1024000000, .semmni = KERNEL_SYSV_SEMMNI, .semmns = 1024000000,
                              .semmnu = 1024000000, .semmsl = KERNEL_SYSV_SEMMSL, .semopm = KERNEL_SYSV_SEMOPM,
                              .semume = 500, .semusz = 20, .semvmx = KERNEL_SYSV_SEMVMX, .semaem = KERNEL_SYSV_SEMAEM};
-        lock(space);
+        kernel_ipc_lock(space);
         if (cmd == SEM_INFO) {
             info.semusz = (int32_t)area->sets_in_use;
             info.semaem = (int32_t)area->sems_in_use;
         }
         int64_t top = top_index(area->set_bits, KERNEL_SYSV_SEMMNI);
-        unlock(space);
+        kernel_ipc_unlock(space);
         return guest_copy_out(memory, argument, &info, sizeof(info)) ? -LINUX_EFAULT : top;
     }
     if (cmd == IPC_STAT || cmd == SEM_STAT || cmd == SEM_STAT_ANY) {
-        lock(space);
+        kernel_ipc_lock(space);
         KernelSysvSet *set = NULL;
         if (cmd == IPC_STAT) set = set_of(space, id);
         else if (id >= 0 && (uint32_t)id < KERNEL_SYSV_SEMMNI && area->sets[id].used) set = &area->sets[id];
@@ -937,7 +710,7 @@ static int64_t semctl(const Space *space, KernelTask *task, const GuestMemory *m
             ds = set->ds;
             if (cmd != IPC_STAT) result = kernel_sysv_id(set_index(space, set), set->ds.sem_perm.seq);
         }
-        unlock(space);
+        kernel_ipc_unlock(space);
         if (result < 0) return result;
         int error = put_semid(memory, task, argument, &ds);
         return error ? error : result;
@@ -952,10 +725,10 @@ static int64_t semctl(const Space *space, KernelTask *task, const GuestMemory *m
     uint16_t *values = NULL;
     uint64_t nsems = 0;
     if (cmd == GETALL || cmd == SETALL) {
-        lock(space);
+        kernel_ipc_lock(space);
         KernelSysvSet *set = set_of(space, id);
         nsems = set ? set->ds.sem_nsems : 0;
-        unlock(space);
+        kernel_ipc_unlock(space);
         if (!set) return -LINUX_EINVAL;
         values = malloc(nsems * sizeof(*values));
         if (!values) return -LINUX_ENOMEM;
@@ -969,7 +742,7 @@ static int64_t semctl(const Space *space, KernelTask *task, const GuestMemory *m
                 return -LINUX_ERANGE;
             }
     }
-    lock(space);
+    kernel_ipc_lock(space);
     KernelSysvSet *set = set_of(space, id);
     int64_t result = 0;
     int changed = 0;
@@ -1021,8 +794,8 @@ static int64_t semctl(const Space *space, KernelTask *task, const GuestMemory *m
             break;
         }
     }
-    unlock(space);
-    if (changed) notify(space, KIND_SET, index);
+    kernel_ipc_unlock(space);
+    if (changed) kernel_ipc_notify(space, KERNEL_IPC_SET, index);
     if (!result && cmd == GETALL && guest_copy_out(memory, argument, values, nsems * sizeof(*values)))
         result = -LINUX_EFAULT;
     free(values);
@@ -1067,7 +840,7 @@ static int try_semop(KernelSysvArea *area, KernelSysvSet *set, const LinuxSembuf
     return 0;
 }
 
-static int64_t semop(const Space *space, KernelTask *task, const GuestMemory *memory, int32_t id, uint64_t pointer,
+static int64_t semop(const KernelIpcSpace *space, KernelTask *task, const GuestMemory *memory, int32_t id, uint64_t pointer,
                      uint64_t count, uint64_t timeout) {
     if (id < 0 || count < 1) return -LINUX_EINVAL;
     if (count > KERNEL_SYSV_SEMOPM) return -LINUX_E2BIG;
@@ -1096,12 +869,12 @@ static int64_t semop(const Space *space, KernelTask *task, const GuestMemory *me
     KernelSysvArea *area = space->area;
     int64_t index = index_of(id, KERNEL_SYSV_SEMMNI);
     int32_t pid = pid_of(task);
-    SysvSleep stack, *sleeper = sleep_begin(space, task, &stack, KIND_SET, index < 0 ? 0 : (uint32_t)index);
+    KernelIpcSleep stack, *sleeper = kernel_ipc_sleep_begin(space, task, &stack, KERNEL_IPC_SET, index < 0 ? 0 : (uint32_t)index);
     uint32_t waiter = 0; // our GETNCNT/GETZCNT record (index + 1)
     int64_t result;
     for (int first = !kernel_park_again(task);; first = 0) {
-        sleep_arm(space, sleeper);
-        lock(space);
+        kernel_ipc_sleep_arm(space, sleeper);
+        kernel_ipc_lock(space);
         if (waiter) area->waiters[waiter - 1].set = 0;
         KernelSysvSet *set = set_of(space, id);
         if (!set) {
@@ -1122,8 +895,8 @@ static int64_t semop(const Space *space, KernelTask *task, const GuestMemory *me
         size_t blocked = 0;
         result = try_semop(area, set, ops, count, undo, pid, &blocked);
         if (result <= 0) {
-            unlock(space);
-            if (!result && alters) notify(space, KIND_SET, (uint32_t)index);
+            kernel_ipc_unlock(space);
+            if (!result && alters) kernel_ipc_notify(space, KERNEL_IPC_SET, (uint32_t)index);
             goto done;
         }
         // Count ourselves for GETNCNT or GETZCNT while we sleep, where there is room.
@@ -1133,26 +906,26 @@ static int64_t semop(const Space *space, KernelTask *task, const GuestMemory *me
         if (waiter)
             area->waiters[waiter - 1] = (KernelSysvWaiter){.set = (uint32_t)index + 1, .sem = ops[blocked].sem_num,
                                                            .zero = ops[blocked].sem_op == 0, .pid = pid};
-        unlock(space);
-        if ((result = sleep_wait(sleeper, task, deadline, waiter))) {
+        kernel_ipc_unlock(space);
+        if ((result = kernel_ipc_sleep_wait(sleeper, task, deadline, waiter))) {
             if (result == KERNEL_PARK) goto done; // the park lets go of the record
-            lock(space);
+            kernel_ipc_lock(space);
             if (waiter) area->waiters[waiter - 1].set = 0;
             break;
         }
     }
-    unlock(space);
+    kernel_ipc_unlock(space);
 done:
-    sleep_end(space, sleeper, &stack);
+    kernel_ipc_sleep_end(space, sleeper, &stack);
     return result;
 }
 
 // exit_sem: process `pid`'s adjustments are applied, each value kept within [0, SEMVMX].
-static void undo_exit(const Space *space, int32_t pid) {
+static void undo_exit(const KernelIpcSpace *space, int32_t pid) {
     KernelSysvArea *area = space->area;
     uint32_t woken[64];
     unsigned count = 0;
-    lock(space);
+    kernel_ipc_lock(space);
     for (uint32_t i = 0; i < KERNEL_SYSV_WAITERS; ++i)
         if (area->waiters[i].set && area->waiters[i].pid == pid) area->waiters[i].set = 0;
     for (uint32_t s = 0; s < area->sets_used; ++s) {
@@ -1179,19 +952,19 @@ static void undo_exit(const Space *space, int32_t pid) {
             if (count < sizeof(woken) / sizeof(woken[0])) woken[count++] = s;
         }
     }
-    unlock(space);
-    for (unsigned i = 0; i < count; ++i) notify(space, KIND_SET, woken[i]);
+    kernel_ipc_unlock(space);
+    for (unsigned i = 0; i < count; ++i) kernel_ipc_notify(space, KERNEL_IPC_SET, woken[i]);
 }
 
 void kernel_sysv_process_exit(Instance *instance, int32_t pid) {
     if (!instance || !instance->sysv || pid <= 0) return;
-    Space space;
-    if (!space_of(instance, &space)) undo_exit(&space, pid);
+    KernelIpcSpace space;
+    if (!kernel_ipc_space(instance, &space)) undo_exit(&space, pid);
 }
 
 // ---- Shared memory (ipc/shm.c) ------------------------------------------------------------------------
 
-static KernelSysvSegment *segment_of(const Space *space, int32_t id) {
+static KernelSysvSegment *segment_of(const KernelIpcSpace *space, int32_t id) {
     int64_t index = index_of(id, KERNEL_SYSV_SHMMNI);
     if (index < 0) return NULL;
     KernelSysvSegment *segment = &space->area->segments[index];
@@ -1199,13 +972,13 @@ static KernelSysvSegment *segment_of(const Space *space, int32_t id) {
 }
 
 // The object a mapping of `segment` names (core/instance/object.h), or none.
-static KernelObjectId segment_object(const Space *space, const KernelSysvSegment *segment) {
+static KernelObjectId segment_object(const KernelIpcSpace *space, const KernelSysvSegment *segment) {
     if (!space->instance || !space->instance->objects) return (KernelObjectId){0, 0};
     KernelObjectKey key = kernel_object_tmpfs_key(segment->identity);
     return kernel_object_lookup(space->instance->objects, &key);
 }
 
-static uint64_t attaches_of(const Space *space, const KernelSysvSegment *segment) {
+static uint64_t attaches_of(const KernelIpcSpace *space, const KernelSysvSegment *segment) {
     KernelObjectId object = segment_object(space, segment);
     return kernel_object_valid(object) ? kernel_object_attaches(space->instance->objects, object) : 0;
 }
@@ -1218,7 +991,7 @@ static void segment_free(KernelSysvArea *area, KernelSysvSegment *segment) {
 
 // A segment whose IPC_RMID came while it was attached goes with its last attach, wherever that
 // went (a detach, an exit, an exec, an munmap): each call looks for such segments first.
-static void reap_segments(const Space *space) {
+static void reap_segments(const KernelIpcSpace *space) {
     KernelSysvArea *area = space->area;
     for (uint32_t i = 0; i < area->segments_used; ++i) {
         KernelSysvSegment *segment = &area->segments[i];
@@ -1226,10 +999,10 @@ static void reap_segments(const Space *space) {
     }
 }
 
-static int64_t shmget(const Space *space, KernelTask *task, int32_t key, uint64_t size, int32_t flags) {
+static int64_t shmget(const KernelIpcSpace *space, KernelTask *task, int32_t key, uint64_t size, int32_t flags) {
     if (!space->instance) return -LINUX_ENOSYS; // the bytes are a tmpfs's of the instance
     KernelSysvArea *area = space->area;
-    lock(space);
+    kernel_ipc_lock(space);
     reap_segments(space);
     if (key != IPC_PRIVATE)
         for (uint32_t i = 0; i < area->segments_used; ++i) {
@@ -1241,7 +1014,7 @@ static int64_t shmget(const Space *space, KernelTask *task, int32_t key, uint64_
                                  : permitted(&segment->ds.shm_perm, (unsigned)flags);
             if (!result && size > segment->ds.shm_segsz) result = -LINUX_EINVAL;
             if (!result) result = kernel_sysv_id(i, segment->ds.shm_perm.seq);
-            unlock(space);
+            kernel_ipc_unlock(space);
             return result;
         }
     int64_t result = key != IPC_PRIVATE && !(flags & IPC_CREAT) ? -LINUX_ENOENT : 0;
@@ -1249,7 +1022,7 @@ static int64_t shmget(const Space *space, KernelTask *task, int32_t key, uint64_
     int64_t index = result ? -1 : claim_index(area->segment_bits, KERNEL_SYSV_SHMMNI);
     if (!result && index < 0) result = -LINUX_ENOSPC;
     if (result) {
-        unlock(space);
+        kernel_ipc_unlock(space);
         return result;
     }
     // Claimed before the node is made, without the lock (tmpfs takes its own): a record without an
@@ -1260,14 +1033,14 @@ static int64_t shmget(const Space *space, KernelTask *task, int32_t key, uint64_
     new_perm(&segment->ds.shm_perm, key, (unsigned)flags, next_seq(&area->segment_seq));
     if ((uint32_t)index >= area->segments_used) area->segments_used = (uint32_t)index + 1;
     ++area->segments_in_use;
-    unlock(space);
+    kernel_ipc_unlock(space);
     uint32_t mount;
     uint64_t node, identity;
     result = kernel_tmpfs_segment_create(space->instance, size, key, &mount, &node, &identity);
-    lock(space);
+    kernel_ipc_lock(space);
     if (result) {
         segment_free(area, segment);
-        unlock(space);
+        kernel_ipc_unlock(space);
         return result == -LINUX_EFBIG ? -LINUX_EINVAL : result;
     }
     segment->mount = mount;
@@ -1278,11 +1051,11 @@ static int64_t shmget(const Space *space, KernelTask *task, int32_t key, uint64_
     segment->ds.shm_ctime = now_seconds();
     segment->ds.shm_cpid = pid_of(task);
     int32_t id = kernel_sysv_id((uint32_t)index, segment->ds.shm_perm.seq);
-    unlock(space);
+    kernel_ipc_unlock(space);
     return id;
 }
 
-static int64_t shmctl(const Space *space, const GuestMemory *memory, int32_t id, int cmd, uint64_t buffer) {
+static int64_t shmctl(const KernelIpcSpace *space, const GuestMemory *memory, int32_t id, int cmd, uint64_t buffer) {
     KernelSysvArea *area = space->area;
     cmd &= ~IPC_64;
     if (cmd == IPC_INFO || cmd == SHM_INFO) {
@@ -1290,7 +1063,7 @@ static int64_t shmctl(const Space *space, const GuestMemory *memory, int32_t id,
                                .shmmni = KERNEL_SYSV_SHMMNI, .shmseg = KERNEL_SYSV_SHMMNI,
                                .shmall = UINT64_MAX - (UINT64_C(1) << 24)};
         LinuxShmInfo usage = {0};
-        lock(space);
+        kernel_ipc_lock(space);
         reap_segments(space);
         usage.used_ids = (int32_t)area->segments_in_use;
         for (uint32_t i = 0; i < area->segments_used; ++i)
@@ -1298,13 +1071,13 @@ static int64_t shmctl(const Space *space, const GuestMemory *memory, int32_t id,
                 usage.shm_tot += (area->segments[i].ds.shm_segsz + memory->page_size - 1) / memory->page_size;
         usage.shm_rss = usage.shm_tot;
         int64_t top = top_index(area->segment_bits, KERNEL_SYSV_SHMMNI);
-        unlock(space);
+        kernel_ipc_unlock(space);
         int fault = cmd == IPC_INFO ? guest_copy_out(memory, buffer, &info, sizeof(info))
                                     : guest_copy_out(memory, buffer, &usage, sizeof(usage));
         return fault ? -LINUX_EFAULT : top;
     }
     if (cmd == IPC_STAT || cmd == SHM_STAT || cmd == SHM_STAT_ANY) {
-        lock(space);
+        kernel_ipc_lock(space);
         reap_segments(space);
         KernelSysvSegment *segment = NULL;
         if (cmd == IPC_STAT) segment = segment_of(space, id);
@@ -1319,14 +1092,14 @@ static int64_t shmctl(const Space *space, const GuestMemory *memory, int32_t id,
             if (cmd != IPC_STAT)
                 result = kernel_sysv_id((uint32_t)(segment - area->segments), segment->ds.shm_perm.seq);
         }
-        unlock(space);
+        kernel_ipc_unlock(space);
         if (result < 0) return result;
         return guest_copy_out(memory, buffer, &ds, sizeof(ds)) ? -LINUX_EFAULT : result;
     }
     if (cmd != IPC_SET && cmd != IPC_RMID && cmd != SHM_LOCK && cmd != SHM_UNLOCK) return -LINUX_EINVAL;
     LinuxShmidDs in;
     if (cmd == IPC_SET && guest_copy_in(memory, buffer, &in, sizeof(in))) return -LINUX_EFAULT;
-    lock(space);
+    kernel_ipc_lock(space);
     reap_segments(space);
     KernelSysvSegment *segment = segment_of(space, id);
     int64_t result = segment ? 0 : -LINUX_EINVAL;
@@ -1361,12 +1134,12 @@ static int64_t shmctl(const Space *space, const GuestMemory *memory, int32_t id,
             segment->ds.shm_perm.mode &= ~(uint32_t)SHM_LOCKED;
         }
     }
-    unlock(space);
+    kernel_ipc_unlock(space);
     if (release) kernel_tmpfs_segment_release(space->instance, mount, release);
     return result;
 }
 
-static int64_t shmat(const Space *space, KernelTask *task, const GuestMemory *memory, const KernelSysvMapper *mapper,
+static int64_t shmat(const KernelIpcSpace *space, KernelTask *task, const GuestMemory *memory, const KernelSysvMapper *mapper,
                      int32_t id, uint64_t address, int flags) {
     if (id < 0) return -LINUX_EINVAL;
     if (!mapper || !mapper->map || !space->instance) return -LINUX_ENOSYS;
@@ -1379,13 +1152,13 @@ static int64_t shmat(const Space *space, KernelTask *task, const GuestMemory *me
     if ((flags & SHM_REMAP) && !address) return -LINUX_EINVAL;
     unsigned access = flags & SHM_RDONLY ? 0444 : 0666;
     if (flags & SHM_EXEC) access |= 0111;
-    lock(space);
+    kernel_ipc_lock(space);
     reap_segments(space);
     KernelSysvSegment *segment = segment_of(space, id);
     int64_t result = segment ? permitted(&segment->ds.shm_perm, access) : -LINUX_EINVAL;
     uint32_t mount = segment ? segment->mount : 0;
     uint64_t node = segment ? segment->node : 0, size = segment ? segment->ds.shm_segsz : 0;
-    unlock(space);
+    kernel_ipc_unlock(space);
     if (result) return result;
     // A removed segment's node is still there while an attach maps it (shm_test's
     // AllowsAttachToRemovedSegmentWithRefs); gone between the look and the open, so is the segment.
@@ -1398,7 +1171,7 @@ static int64_t shmat(const Space *space, KernelTask *task, const GuestMemory *me
     result = mapper->map(mapper->context, &file, args);
     guest_resource_close(file);
     if (result < 0) return result == -LINUX_EEXIST ? -LINUX_EINVAL : result;
-    lock(space);
+    kernel_ipc_lock(space);
     segment = segment_of(space, id);
     KernelObjectId object = segment ? segment_object(space, segment) : (KernelObjectId){0, 0};
     if (kernel_object_valid(object)) kernel_object_attach(space->instance->objects, object, 1);
@@ -1406,18 +1179,18 @@ static int64_t shmat(const Space *space, KernelTask *task, const GuestMemory *me
         segment->ds.shm_atime = now_seconds();
         segment->ds.shm_lpid = pid_of(task);
     }
-    unlock(space);
+    kernel_ipc_unlock(space);
     return result;
 }
 
-static int64_t shmdt(const Space *space, KernelTask *task, const GuestMemory *memory, const KernelSysvMapper *mapper,
+static int64_t shmdt(const KernelIpcSpace *space, KernelTask *task, const GuestMemory *memory, const KernelSysvMapper *mapper,
                      uint64_t address) {
     if (!mapper || !mapper->unmap || !space->instance) return -LINUX_ENOSYS;
     if (address & (memory->page_size - 1)) return -LINUX_EINVAL;
     // The attach starts at `address`: a region there that maps a segment from its start.
     KernelSysvSegment *found = NULL;
     KernelObjectId object = {0, 0};
-    lock(space);
+    kernel_ipc_lock(space);
     for (size_t r = 0; r < memory->region_count && !found; ++r) {
         const GuestRegion *region = guest_region_at(memory, r);
         if (region->start.value != address || region->offset || !kernel_object_valid(region->object)) continue;
@@ -1437,7 +1210,7 @@ static int64_t shmdt(const Space *space, KernelTask *task, const GuestMemory *me
         found->ds.shm_lpid = pid_of(task);
         kernel_object_attach(space->instance->objects, object, -1);
     }
-    unlock(space);
+    kernel_ipc_unlock(space);
     if (!found) return -LINUX_EINVAL;
     // Every piece of this attach within the segment's length: the regions that map the object at
     // the offset their distance from `address` says (do_shmdt).
@@ -1454,9 +1227,9 @@ static int64_t shmdt(const Space *space, KernelTask *task, const GuestMemory *me
         if (error) return error;
         r = 0; // the list changed
     }
-    lock(space);
+    kernel_ipc_lock(space);
     reap_segments(space);
-    unlock(space);
+    kernel_ipc_unlock(space);
     return 0;
 }
 
@@ -1499,15 +1272,15 @@ static void text_add(Text *text, const char *format, ...) {
 int kernel_sysv_shm_open_resource(Instance *instance, int32_t id, int writable,
                                   GuestFdResource *out_file, size_t *out_size) {
     if (!instance || id < 0 || !out_file) return -LINUX_EINVAL;
-    Space space;
-    if (space_of(instance, &space)) return -LINUX_ENOSYS;
-    lock(&space);
+    KernelIpcSpace space;
+    if (kernel_ipc_space(instance, &space)) return -LINUX_ENOSYS;
+    kernel_ipc_lock(&space);
     reap_segments(&space);
     KernelSysvSegment *segment = segment_of(&space, id);
     uint32_t mount = segment ? segment->mount : 0;
     uint64_t node = segment ? segment->node : 0;
     uint64_t size = segment ? segment->ds.shm_segsz : 0;
-    unlock(&space);
+    kernel_ipc_unlock(&space);
     if (!segment) return -LINUX_EINVAL;
     int err = kernel_tmpfs_segment_open(instance, mount, node, writable, out_file);
     if (err) return err == -LINUX_ENOENT ? -LINUX_EIDRM : err;
@@ -1516,11 +1289,11 @@ int kernel_sysv_shm_open_resource(Instance *instance, int32_t id, int writable,
 }
 
 char *kernel_sysv_render_proc(Instance *instance, unsigned kind, size_t *length) {
-    Space space;
-    if (space_of(instance, &space)) return NULL;
+    KernelIpcSpace space;
+    if (kernel_ipc_space(instance, &space)) return NULL;
     KernelSysvArea *area = space.area;
     Text text = {0};
-    lock(&space);
+    kernel_ipc_lock(&space);
     if (kind == 0) {
         text_add(&text, "       key      msqid perms      cbytes       qnum lspid lrpid   uid   gid  cuid  cgid"
                         "      stime      rtime      ctime\n");
@@ -1562,7 +1335,7 @@ char *kernel_sysv_render_proc(Instance *instance, unsigned kind, size_t *length)
                      (long long)ds->shm_ctime, (unsigned long long)ds->shm_segsz, 0ull);
         }
     }
-    unlock(&space);
+    kernel_ipc_unlock(&space);
     *length = text.length;
     return text.text;
 }
@@ -1571,8 +1344,8 @@ char *kernel_sysv_render_proc(Instance *instance, unsigned kind, size_t *length)
 
 int64_t kernel_sysv_call(KernelTask *task, const GuestMemory *memory, const KernelSysvMapper *mapper,
                          unsigned operation, const uint64_t args[5]) {
-    Space space;
-    int error = space_of(task && task->process ? task->process->instance : NULL, &space);
+    KernelIpcSpace space;
+    int error = kernel_ipc_space(task && task->process ? task->process->instance : NULL, &space);
     if (error) return error;
     int32_t id = (int32_t)args[0];
     switch (operation) {
@@ -1622,15 +1395,15 @@ static void get_perm(SnapshotReader *in, LinuxIpcPerm *perm) {
 }
 
 int kernel_sysv_snapshot_save(Instance *instance, SnapshotWriter *out) {
-    Space space;
-    int error = space_of(instance, &space);
+    KernelIpcSpace space;
+    int error = kernel_ipc_space(instance, &space);
     if (error) return error;
     KernelSysvArea *area = space.area;
     unsigned char text[KERNEL_SYSV_MSGMAX];
-    lock(&space);
+    kernel_ipc_lock(&space);
     reap_segments(&space);
     if (!area->queues_in_use && !area->sets_in_use && !area->segments_in_use) {
-        unlock(&space);
+        kernel_ipc_unlock(&space);
         return 0;
     }
     snapshot_put_u16(out, area->queue_seq);
@@ -1653,7 +1426,7 @@ int kernel_sysv_snapshot_save(Instance *instance, SnapshotWriter *out) {
             const KernelSysvMessage *message = &area->messages[m - 1];
             snapshot_put_u64(out, (uint64_t)message->type);
             snapshot_put_u32(out, message->size);
-            message_read(area, message, text, message->size);
+            kernel_ipc_message_read(area, message, text, message->size);
             snapshot_put_bytes(out, text, message->size);
         }
     }
@@ -1697,17 +1470,17 @@ int kernel_sysv_snapshot_save(Instance *instance, SnapshotWriter *out) {
         const char *mount = kernel_tmpfs_segment_mount(instance, segment->mount);
         snapshot_put_string(out, mount ? mount : "");
     }
-    unlock(&space);
+    kernel_ipc_unlock(&space);
     return out->error;
 }
 
 int kernel_sysv_snapshot_restore(Instance *instance, SnapshotReader *in) {
-    Space space;
-    int error = space_of(instance, &space);
+    KernelIpcSpace space;
+    int error = kernel_ipc_space(instance, &space);
     if (error) return error;
     KernelSysvArea *area = space.area;
     unsigned char text[KERNEL_SYSV_MSGMAX];
-    lock(&space);
+    kernel_ipc_lock(&space);
     if (area->queues_in_use || area->sets_in_use || area->segments_in_use) error = -LINUX_EBUSY;
     area->queue_seq = snapshot_get_u16(in);
     area->set_seq = snapshot_get_u16(in);
@@ -1741,7 +1514,7 @@ int kernel_sysv_snapshot_restore(Instance *instance, SnapshotReader *in) {
                 break;
             }
             snapshot_get_bytes(in, text, size);
-            uint32_t message = message_new(area, type, text, size);
+            uint32_t message = kernel_ipc_message_new(area, type, text, size);
             if (!message) {
                 error = -LINUX_ENOSPC;
                 break;
@@ -1833,7 +1606,7 @@ int kernel_sysv_snapshot_restore(Instance *instance, SnapshotReader *in) {
         if (i >= area->segments_used) area->segments_used = i + 1;
         ++area->segments_in_use;
     }
-    unlock(&space);
+    kernel_ipc_unlock(&space);
     return error ? error : in->error;
 }
 
@@ -1854,14 +1627,14 @@ static LegacyAttach legacy[LEGACY_ATTACHES];
 static unsigned legacy_count;
 
 int kernel_sysv_snapshot_restore_legacy(Instance *instance, const GuestMemory *memory, SnapshotReader *in) {
-    Space space;
-    int error = space_of(instance, &space);
+    KernelIpcSpace space;
+    int error = kernel_ipc_space(instance, &space);
     if (error) return error;
     if (!space.instance) return -LINUX_ENOTSUP;
     KernelSysvArea *area = space.area;
     uint32_t next = snapshot_get_u32(in);
     if (next < 100 || next > INT32_MAX) return -LINUX_EINVAL;
-    lock(&space);
+    kernel_ipc_lock(&space);
     if (area->queues_in_use || area->sets_in_use || area->segments_in_use) error = -LINUX_EBUSY;
     for (uint32_t s = 0; !error && !in->error && s < LEGACY_SETS; ++s) {
         int32_t id = (int32_t)snapshot_get_u32(in);
@@ -1918,11 +1691,11 @@ int kernel_sysv_snapshot_restore_legacy(Instance *instance, const GuestMemory *m
         }
         uint32_t mount;
         uint64_t node, identity;
-        unlock(&space); // tmpfs takes its own lock
+        kernel_ipc_unlock(&space); // tmpfs takes its own lock
         error = kernel_tmpfs_segment_create(instance, ds.shm_segsz, removed ? IPC_PRIVATE : ds.shm_perm.key, &mount,
                                             &node, &identity);
         if (!error) error = kernel_tmpfs_segment_write(instance, mount, node, bytes, ds.shm_segsz, 0);
-        lock(&space);
+        kernel_ipc_lock(&space);
         if (error) break;
         KernelSysvSegment *segment = &area->segments[index];
         // A removed one (SHM_DEST) goes with its last attach; its node goes once the attaches map
@@ -1952,23 +1725,23 @@ int kernel_sysv_snapshot_restore_legacy(Instance *instance, const GuestMemory *m
         }
         legacy[legacy_count++] = (LegacyAttach){.address = address, .size = size, .segment = made[slot]};
     }
-    unlock(&space);
+    kernel_ipc_unlock(&space);
     return error ? error : in->error;
 }
 
 int kernel_sysv_snapshot_legacy_source(Instance *instance, const GuestRegion *region, MmSource *source,
                                        uint64_t *offset) {
-    Space space;
-    int error = space_of(instance, &space);
+    KernelIpcSpace space;
+    int error = kernel_ipc_space(instance, &space);
     if (error) return error;
     for (unsigned a = 0; a < legacy_count; ++a) {
         uint64_t start = region->start.value;
         if (start < legacy[a].address || start - legacy[a].address >= legacy[a].size ||
             region->size > legacy[a].size - (start - legacy[a].address))
             continue;
-        lock(&space);
+        kernel_ipc_lock(&space);
         KernelSysvSegment segment = space.area->segments[legacy[a].segment];
-        unlock(&space);
+        kernel_ipc_unlock(&space);
         if (!segment.used) return -LINUX_ENOENT;
         *offset = start - legacy[a].address;
         int readonly = (region->permissions & GUEST_SHARED_NO_WRITE) != 0;
@@ -1987,11 +1760,11 @@ int kernel_sysv_snapshot_legacy_source(Instance *instance, const GuestRegion *re
 // is its mappings' alone once the last of them is (they count with every attach, in
 // kernel_sysv_snapshot_attached).
 void kernel_sysv_snapshot_legacy_attached(Instance *instance, const GuestRegion *region) {
-    Space space;
-    if (space_of(instance, &space) || !space.instance) return;
+    KernelIpcSpace space;
+    if (kernel_ipc_space(instance, &space) || !space.instance) return;
     uint32_t mount = 0;
     uint64_t release = 0;
-    lock(&space);
+    kernel_ipc_lock(&space);
     for (unsigned a = 0; a < legacy_count; ++a) {
         if (legacy[a].address != region->start.value) continue;
         KernelSysvSegment *segment = &space.area->segments[legacy[a].segment];
@@ -2004,14 +1777,14 @@ void kernel_sysv_snapshot_legacy_attached(Instance *instance, const GuestRegion 
             release = segment->node;
         }
     }
-    unlock(&space);
+    kernel_ipc_unlock(&space);
     if (release) kernel_tmpfs_segment_release(instance, mount, release);
 }
 
 void kernel_sysv_snapshot_attached(Instance *instance, const GuestMemory *memory) {
-    Space space;
-    if (space_of(instance, &space) || !space.instance || !space.instance->objects) return;
-    lock(&space);
+    KernelIpcSpace space;
+    if (kernel_ipc_space(instance, &space) || !space.instance || !space.instance->objects) return;
+    kernel_ipc_lock(&space);
     for (size_t r = 0; r < memory->region_count; ++r) {
         const GuestRegion *region = guest_region_at(memory, r);
         if (region->offset || !kernel_object_valid(region->object)) continue;
@@ -2024,5 +1797,5 @@ void kernel_sysv_snapshot_attached(Instance *instance, const GuestMemory *memory
             }
         }
     }
-    unlock(&space);
+    kernel_ipc_unlock(&space);
 }

@@ -1102,6 +1102,41 @@ static void dense_search(void) {
     guest_regions_dispose(&m);
 }
 
+// total_vm and locked_vm: a tree keeps them as sums of its subtrees through every edit and
+// mlockall's marks in place; a flat list sums itself. Both agree with walking the regions.
+static uint64_t walked(const GuestMemory *m, unsigned locked) {
+    uint64_t bytes = !locked || (m->stack.permissions & GUEST_LOCKED) ? m->stack.size : 0;
+    for (const GuestRegion *r = guest_region_next(m, NULL); r; r = guest_region_next(m, r))
+        if (!locked || (r->permissions & GUEST_LOCKED)) bytes += r->size;
+    return bytes;
+}
+
+static void vm_sums(void) {
+    GuestMemory m = empty();
+    CHECK_EQ(mm_record_map(&m, 2 * PAGE, PAGE, RW | GUEST_LOCKED), 0);
+    CHECK(!m.region_root);
+    CHECK_EQ(guest_locked_vm(&m), PAGE);
+    for (unsigned i = 0; i < 24; ++i)
+        CHECK_EQ(mm_record_map(&m, (30 + i * 2) * PAGE, PAGE, RW | (i % 2 ? GUEST_LOCKED : 0)), 0);
+    CHECK(m.region_root);
+    CHECK_EQ(guest_total_vm(&m), walked(&m, 0));
+    CHECK_EQ(guest_locked_vm(&m), walked(&m, 1));
+    CHECK_EQ(mm_lock(&m, 30 * PAGE, PAGE, MM_LOCK_CURRENT, MM_LOCK_UNLIMITED), 0);
+    CHECK_EQ(guest_locked_vm(&m), walked(&m, 1));
+    CHECK_EQ(mm_lock(&m, 30 * PAGE, PAGE, MM_LOCK_CURRENT, guest_locked_vm(&m)), 0); // locked already
+    CHECK_EQ(mm_record_unmap(&m, 31 * PAGE, 3 * PAGE), 0);
+    CHECK_EQ(guest_total_vm(&m), walked(&m, 0));
+    CHECK_EQ(guest_locked_vm(&m), walked(&m, 1));
+    CHECK_EQ(mm_lock_all(&m, MM_LOCK_CURRENT, MM_LOCK_UNLIMITED), 0);
+    CHECK_EQ(guest_locked_vm(&m), guest_total_vm(&m));
+    CHECK_EQ(mm_lock_all(&m, MM_LOCK_CURRENT, guest_total_vm(&m) - 1), -LINUX_ENOMEM);
+    CHECK(!mm_lock_future_ok(&m, PAGE, guest_total_vm(&m)));
+    CHECK_EQ(mm_lock_all(&m, 0, MM_LOCK_UNLIMITED), 0);
+    CHECK_EQ(guest_locked_vm(&m), 0);
+    CHECK_EQ(guest_total_vm(&m), walked(&m, 0));
+    mm_regions_release(&m);
+}
+
 // The two edges of a gap can belong to different granules. A shared
 // mapping can hide multiple earlier gaps, then expose them on unmap.
 static void gap_edges(void) {
@@ -1128,7 +1163,7 @@ static void gap_edges(void) {
     CHECK_EQ(calls.at[2], 6 * PAGE);
     // Bulk flag changes can make regions outside the next edit mergeable.
     CHECK_EQ(mm_record_map(&m, 3 * PAGE, PAGE, RW | GUEST_LOCKED), 0);
-    mm_lock_all(&m, 0);
+    CHECK_EQ(mm_lock_all(&m, 0, MM_LOCK_UNLIMITED), 0);
     CHECK_EQ(mm_record_unmap(&m, 200 * PAGE, PAGE), 0);
     CHECK_EQ(guest_region_at(&m, 0)->size, 2 * PAGE);
     // Loader handoff materializes exactly the in-order sequence.
@@ -1458,6 +1493,7 @@ int main(void) {
     indexed_regions();
     external_regions();
     dense_search();
+    vm_sums();
     gap_edges();
     indexed_placement(4096);
     indexed_placement(16384);

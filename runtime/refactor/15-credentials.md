@@ -105,12 +105,12 @@ tables of `core/linux.c`:
 | `setuid` | 105 | 146 | with `CAP_SETUID` all three uids, else only `euid`, to `uid` or `suid` |
 | `setgid` | 106 | 144 | the same with `CAP_SETGID` |
 | `setreuid` `setregid` | 113 114 | 145 143 | `-1` keeps; real may become real or effective, effective any of the three; `suid` follows the new `euid` when the real id is set or the effective one changes to other than the old real one |
-| `setresuid` `setresgid` | 117 119 | 147 149 | `-1` keeps; each new id must be one of the current three, unless capable |
+| `setresuid` `setresgid` | 117 119 | 147 149 | `-1` keeps; each new id must be one of the current three, unless capable; a call that changes nothing changes nothing else either (no fix-ups, no new file-system id), as Linux returns early |
 | `getresuid` `getresgid` | 118 120 | 148 150 | three words |
 | `setfsuid` `setfsgid` | 122 123 | 151 152 | returns the old value always; changes it when it is one of the four ids or the caller is capable |
 | `getgroups` `setgroups` | 115 116 | 158 159 | `setgroups` needs `CAP_SETGID`, at most 32 |
 | `capget` `capset` | 125 126 | 90 91 | versions 1, 2 and 3; `capset` only on the caller (`pid` 0 or its tid) |
-| `prctl` | 157 | 167 | `PR_GET/SET_KEEPCAPS`, `PR_CAPBSET_READ/DROP`, `PR_GET/SET_NO_NEW_PRIVS`, `PR_GET/SET_SECUREBITS`, `PR_CAP_AMBIENT` |
+| `prctl` | 157 | 167 | `PR_GET/SET_KEEPCAPS`, `PR_CAPBSET_READ/DROP`, `PR_GET/SET_NO_NEW_PRIVS`, `PR_GET/SET_SECUREBITS`, `PR_CAP_AMBIENT`, `PR_GET/SET_PDEATHSIG`; `PR_SET_MM` is `EPERM` without `CAP_SYS_RESOURCE` and `EINVAL` with it (no field of the memory map is settable) |
 
 Every change of an id also sets the file-system id to the new effective one. The capability
 fix-ups of `cap_emulate_setxuid` follow every uid change (not under `SECBIT_NO_SETUID_FIXUP`):
@@ -132,6 +132,25 @@ process whose real or effective uid becomes 0 gets permitted = bounding | inheri
 effective uid 0, effective = permitted; any other gets permitted = effective = ambient. A set-ID
 transition clears ambient.
 
+**Committing and establishing.** A thread's credentials reach the process table in one of two ways
+(`core/task/sys_cred.c`, `core/instance/process_table.c`). `kernel_cred_commit` and
+`kernel_ptable_set_cred` are Linux's `commit_creds`: an identity that changes (any uid or gid, or
+permitted capabilities lost) makes the process not dumpable (`/proc/PID` files become root's,
+`PR_GET_DUMPABLE` 0) and clears the parent-death signal. `kernel_cred_establish` and
+`kernel_ptable_establish_cred` only record credentials a thread starts with: the first process of
+an instance under `--user`, a clone child, a thread a host creates. None of them changed identity,
+so none loses dumpable or its parent-death signal; before the two were told apart, a guest started
+as `--user 65534` was not dumpable from its first instruction, and other processes of the same user
+could not read its `/proc/PID` files.
+
+**Parent-death signal.** `PR_SET_PDEATHSIG` is a byte of the thread's record in the process table
+(snapshot v12). When a thread exits, every thread whose parent it was and that has a signal is
+marked pending in its record, with the dying thread's pid and real uid, under the table lock; once
+the lock is dropped, `deliver` sends them, a batch of 64 taken under the lock at a time, as
+`SI_USER` from that pid and uid. The pending mark lives in the records, not in a per-exit array, so
+an exit costs no stack for the instance's 4096 slots and a batch that a later exit adds to is found
+by the same rescan.
+
 ## 4. File ownership
 
 Every file has a guest owner, group and mode. Where they are kept depends on the file system:
@@ -142,6 +161,7 @@ Every file has a guest owner, group and mode. Where they are kept depends on the
 | Host directory, Windows (`windows/`) | the NTFS extended attribute `VMIA.OWNER` (`NtQueryEaFile`, `NtSetEaFile`); without it, the standard user | the whole mode (07777) in the attribute, the host keeps none; without it, what the worker reports today |
 | tmpfs | its inodes | its inodes |
 | imagefs (rootfs packs) | the records of an `ELFROOT3` image, which the packer takes from the tar headers; root for older images | the records |
+| An image directory (`vmia import`, `vmia shell`'s download) | the tar headers' owner and group, in the same `user.vmia.owner` record, written when the image is unpacked (`host/posix/state_dir.c`, `record_owner`); Windows unpacks into a pack, whose records hold them | the permission and sticky bits on the host file; set-user-ID and set-group-ID in the record |
 | overlayfs | the layer the file is in; copy-up copies owner, group and mode to the upper layer, which stores them as its own kind does | the same |
 | FUSE | what the daemon reports; `chown` is a `SETATTR` | the same |
 | procfs, sysfs, devfs, `/etc` identity files | root, as Linux shows them (`/proc/PID` the process's effective ids) | fixed |
@@ -177,6 +197,16 @@ and mode (or says to remove it, when the file is back to the standard user witho
 `--user` identity at launch (root by default). So a host directory mounted into a fresh instance
 looks owned by the guest's default user, and the instance's first process can use it as before.
 Files that the guest creates as another user, or `chown`s, get the attribute.
+
+**Images.** An image's files are root's unless the archive says otherwise, so unpacking one writes
+a record only for an entry that is not root's and plain: its owner, group and set-ID bits (a
+directory's after everything in it, before its mode can forbid the write). Before 2026-12-19 the
+unpacker kept only the permission bits: Alpine's `/etc/shadow` (`root:shadow`, 0640) showed as
+`root:root`, and a set-user-ID program as a plain one. An image unpacked then keeps that view until
+it is imported again. Where the host file system keeps no records the files stay the standard
+user's, as `tar` run by a user who cannot `chown` unpacks them. The upper layer of `vmia shell` is
+the guest's `/` as overlayfs shows it, so it is made 0755 (`instance_make_guest_root`), and one an
+earlier vmia made 0700 is opened up: before, no guest user but root could list `/`.
 
 **File systems without extended attributes** (FAT, some network file systems; `ENOTSUP` from the
 host): every file belongs to the standard user, and a `chown` that would change the owner or the
@@ -239,10 +269,12 @@ lose their own checks). `kernel_fs_permitted(mode, uid, gid, access)` stays, as 
 | --- | --- | --- |
 | `generic_permission` | `kernel_cred_permission` | owner bits when `fsuid` is the owner, group bits when `fsgid` or a supplementary group is the group, else other bits; then `CAP_DAC_OVERRIDE` grants read and write, and execute when the file is a directory or has an execute bit; `CAP_DAC_READ_SEARCH` grants read of anything and search of directories |
 | path lookup | `kernel_path_resolve` | search (execute) permission on each directory a path passes through |
-| `open` | `sys_openat` | read and/or write on the file by its access mode (and write for `O_TRUNC`); creating needs write and search on the directory. A file system that decides for itself (FUSE without `default_permissions`, `KernelFsOps.access`) is asked instead |
+| `open` | `sys_openat` | read and/or write on the file by its access mode (and write for `O_TRUNC`); creating needs write and search on the directory. A file system that decides for itself (`KernelFsOps.access`, Linux's `inode_operations.permission`) is asked first, and its answer stands unless it leaves the file to its mode: FUSE without `default_permissions` (whose `decides_permissions` skips the check altogether), procfs's `/proc/sys/user/max_user_namespaces`, writable by whoever has `CAP_SYS_RESOURCE` in the user namespace it is in, whatever its uid, as `kernel/ucount.c`'s `set_permissions` |
 | `access`, `faccessat2` | `sys_accessat` | the same with real ids, or effective ones with `AT_EACCESS`, as Linux's `access_override_creds` (real uid 0 keeps all capabilities) |
 | `execve` | `kernel_file_load` | execute permission and a regular file; a mount with `noexec` is `EACCES` |
 | create, `mkdir`, `mknod`, `symlink`, `link`, `rename` target | `may_create` | write and search on the directory |
+| `link`, `linkat` | `kernel_cred_may_link` | `fs.protected_hardlinks` (1, `/proc/sys/fs/protected_hardlinks`): the source's owner, `CAP_FOWNER`, or a regular file that is not set-user-ID, nor set-group-ID and group-executable, and that the caller may read and write. The order is `do_linkat`'s: a trailing slash `ENOENT`, an existing target `EEXIST`, two mounts `EXDEV`, then this, then the directory |
+| `chdir`, `fchdir` | path lookup, `sys_fchdir` | search permission on the directory; `fchdir` checks the open directory's stat |
 | `unlink`, `rmdir`, `rename` source and target | `may_delete` | write and search on the directory; in a sticky directory, only the file's owner, the directory's owner, or `CAP_FOWNER` |
 | `chmod` | `kernel_cred_may_chmod` | the owner or `CAP_FOWNER`; set-group-ID is dropped when the caller is not in the file's group and lacks `CAP_FSETID` |
 | `chown` | `kernel_cred_may_chown` | changing the owner needs `CAP_CHOWN`; the group, the owner who is a member of the new group, or `CAP_CHOWN`; a non-directory loses set-user-ID, and set-group-ID when group-executable |
@@ -255,6 +287,10 @@ effective set holds `CAP_DAC_OVERRIDE` and `CAP_DAC_READ_SEARCH` skips the stat 
 need (the default root does), except where the rule still applies to root (execute needs an
 execute bit, sticky directories, chmod and chown of others' files need `CAP_FOWNER`, which root
 has).
+
+A write to `/proc/PID/uid_map`, `gid_map` or `setgroups` (`core/fs/proc_userns.c`) is read as a C
+string, as Linux's `memdup_user_nul`: a NUL ends it, so `write(fd, "deny", sizeof "deny")` is
+`deny` (gVisor `proc_pid_uid_gid_map_test`, all that pass natively).
 
 ## 6. Set-user-ID and set-group-ID programs
 
@@ -320,8 +356,6 @@ table's header, whatever the restoring worker's `--user` says.
 
 ## 11. What is left
 
-- The `nosuid` mount flag does not reach `execve` (`kernel_cred_on_exec` passes 0): a set-ID file
-  on a `nosuid` mount counts, with `--allow-setuid`.
 - A file the standard user owns without special bits has no record, so after the instance's
   standard user changes (another `--user`), those files change owner with it. That is the design
   (section 4), but a host directory shared by instances with different `--user` sees it.
@@ -331,9 +365,15 @@ table's header, whatever the restoring worker's `--user` says.
   path copy up.
 - The starting working directory and the root are not search-checked: only directories a path
   passes through are.
-- `vmia import` and `vmia pull` extract a tar archive with the host's tar, as the host user: the
-  archive's owners are lost (the files show the standard user). `windows/build.py pack_rootfs_tar`
-  keeps them in an `ELFROOT3` image; the macOS CLI has no such path yet.
+- An image unpacked by an earlier vmia keeps the owners it lost until it is imported again
+  (section 4, "Images").
+- POSIX ACLs are kept by tmpfs only (section 26): on a host directory, an image or an overlay
+  `setxattr` of one is still `EOPNOTSUPP`, and a guest cannot mount an overlay yet, so the 69
+  `posix_acl_test` cases on overlays fail.
+- File capabilities (`security.capability`) are not modelled: `execve` treats every file as having
+  none, and `chown` has none to clear (`ChownTest.ChownRemovesSecurityCapability`).
+- Device nodes: tmpfs holds them (section 27); a host directory and an overlay's upper layer on
+  one still refuse a character or block device but the whiteout (`EPERM`).
 - The Windows EA primitives are compiled and linked but not run here: Wine has no EAs, so only
   their fallback (standard user, `EPERM` for another owner) is tested.
 - System V IPC objects check permissions (ipcperms) and `IPC_SET`/`IPC_RMID` ownership, but the
@@ -914,3 +954,112 @@ Mach events remained pending on its workloop. `BiomeAgent` was restarting
 with exit code 133. The reserved-port correction removes a false crash and
 allows the graphical login prompt, but the desktop and Finder are not yet
 verified.
+
+## 26. POSIX ACLs
+
+Linux's `fs/posix_acl.c`, once, in `core/fs/posix_acl.c`: the value of `system.posix_acl_access`
+and `system.posix_acl_default` (`posix_acl_xattr_header`: version 2, then tag, permission and id
+of 8 bytes each), what checks it (`posix_acl_from_xattr` in `kernel_acl_decode`, `posix_acl_valid`
+in `kernel_acl_valid`), the mode an access ACL stands for (`posix_acl_equiv_mode`), what `chmod`
+does to one (`__posix_acl_chmod`), what a new file gets from its directory's default ACL
+(`__posix_acl_create`) and the permission one grants (`posix_acl_permission`).
+
+**Who decides.** `kernel_cred_permission_acl` is `acl_permission_check`: the owner by the mode's
+bits, anyone else by the access ACL when the file has one and its group class grants anything,
+then the same capability overrides as before. core/ asks a file system for the ACL only when its
+stat says the file has one (`KERNEL_FILE_ACL` in `file_flags`, Linux's cached `i_acl`), through its
+`getxattr` (`kernel_fs_permission`, `core/fs/fs.h`): the open, `access(2)`, the directory a name is
+made in or taken from, and the search of each directory a walk passes through. A file without one
+costs nothing more, and the tree probes and cached walks stay as they were.
+
+**Where an ACL lives.** A file system that keeps them says so (`KernelFsOps.posix_acl`, Linux's
+`SB_POSIXACL`). tmpfs is the one: a node's ACLs are two entries of the store's attribute table, kept
+in `kernel_acl_encode`'s form, so every process sharing the store and a snapshot see them, under
+the store's lock like the mode. Setting one (`acl_xattr` in `tmpfs.c`, Linux's `set_posix_acl` and
+`simple_set_acl`) checks the value's form, refuses a default ACL with entries on a non-directory
+(`EACCES`; clearing one succeeds), wants the owner or `CAP_FOWNER` (`EPERM`), checks the entries,
+then folds an access ACL that says no more than a mode into the mode (`posix_acl_update_mode`,
+clearing set-group-ID for a caller outside the group without `CAP_FSETID`) and updates ctime.
+Reading one asks no permission. A symbolic link has none (`EOPNOTSUPP`). Removing one that is not
+there succeeds, as on Linux's tmpfs. `chmod` rewrites the access ACL's owner, mask (or owning
+group) and other entries. An `XATTR_CREATE`/`XATTR_REPLACE` flag is ignored, as Linux ignores it
+for ACLs.
+
+**New files.** For a file system with ACLs, core/ passes the mode as the call asked and the umask
+in `KernelNewOwner.umask` (`vfs_prepare_mode`); tmpfs takes the umask off unless the directory has
+a default ACL, which then decides the new file's access ACL and permissions, and which a new
+directory also inherits (`acl_inherit`). Other file systems get the mode without the umask, as
+before. `open(O_TMPFILE)` gets it masked, without inheritance.
+
+**Not done.** Host directories, images and overlays keep no ACLs: their `setxattr` of one stays
+`EOPNOTSUPP` (a host directory would need the host's own ACLs, or a record like the owner's). A
+guest cannot mount an overlay (`mount -t overlay`), so `posix_acl_test`'s overlay cases fail; when
+it can, copy-up must copy the ACLs and must not apply the upper directory's default ACL. An
+`ACL_USER` id is not mapped through a user namespace. Tests: `tests/linux/cred.c` `acl` (check L,
+natively and under the worker), and `posix_acl_test`'s tmpfs cases in check U's root guard.
+
+## 27. Device nodes
+
+`mknod` of a character or block device needs `CAP_MKNOD` (`vfs_mknod`), but for the character
+device 0:0 that is overlayfs's whiteout. tmpfs keeps the number (`Node.rdev_major`/`rdev_minor`;
+a snapshot keeps it in the record's size, so the format did not change) and stat reports it.
+Opening one (`may_open`, `chrdev_open`) is `EACCES` on a `nodev` mount, `ENXIO` for a block device
+and for a character device whose number no driver has; the numbers of `/dev`'s memory devices
+(1:3 null, 1:5 zero, 1:7 full, 1:8 random, 1:9 urandom) open devfs's driver for them
+(`kernel_chrdev_open`). `O_PATH` opens no driver. `mount(MS_REMOUNT)` changes a mount's flags,
+`nodev` among them (`do_remount`). Test: `tests/linux/cred.c` `devnode` (check L).
+
+## 28. File capabilities
+
+Linux's `security/commoncap.c` for `security.capability`, once, in `core/`.
+
+**The value.** `kernel_fcaps_decode` and `kernel_fcaps_encode` (`core/task/cred.h`) read and write
+`vfs_cap_data`/`vfs_ns_cap_data`: revision 2 (20 bytes) or revision 3 (24, with the root id of
+the user namespace it was set in), the effective bit in the magic word. Anything else is `EINVAL`.
+
+**Setting and reading it** (`core/fd/sys_file.c`, `fcaps_xattr`, under `xattr_at`, which every
+form of the call reaches: `f*`, the path calls and `l*`). A set needs `CAP_SETFCAP`
+(`cap_inode_setxattr`) and is converted as `cap_convert_nscap` converts it: revision 2 from the
+initial user namespace is kept as it is; anything else is stored as revision 3 with the
+namespace's root as the instance's canonical id (`kernel_cred_canonical_id`). A read converts back
+as `cap_inode_getsecurity` does: a revision 3 whose root is the reader's namespace's root reads as
+revision 2, one whose root the namespace maps reads as revision 3 with the mapped id, and one it
+does not map reads as stored. Then the caller's size applies (`ERANGE`). A removal needs
+`CAP_SETFCAP` too.
+
+**Where it is kept.** tmpfs keeps it in the node's attribute table, beside the ACLs, under the
+store's lock. A host file keeps it in its owner record (`core/fd/owner.h`, version 3, 52 bytes:
+the length at offset 24, the value at 28), never in the host's own `security.capability`: that
+would act on the host's `execve`, and an unprivileged host user could not set it. The host's own
+attribute is hidden from the guest's list. `host_owner_fcaps_at` (`host/posix/host_file.c`) does
+the four operations through the record's reader and writer, so a caged worker's broker
+(`BIO_OWNER`) keeps it the same way; a file without a record gets the standard user's record.
+
+**What takes it away** (`ATTR_KILL_PRIV`, for any caller): `chown` of a non-directory, even to the
+same owner (tmpfs's `set_owner`; a host file's `kernel_owner_update`), a change of size (core's
+`remove_privs` after `truncate`, `ftruncate` and a growing `fallocate`, through the file's
+`xattr` op; tmpfs's own `remove_privs`), and on tmpfs every write. A `chmod` keeps it.
+
+**What an exec gains** (`kernel_cred_exec`, `cap_bprm_creds_from_file`): pP' = (fP & X) | (fI &
+pI) | pA'; pE' is pP' when the file's effective bit is set, pA' otherwise; a file with
+capabilities, or a set-ID exec, clears the ambient set. Root keeps X | pI and, by its effective
+uid, an effective set, unless it is a set-user-ID-root program with file capabilities run by
+someone else (`handle_privileged_root`). Under `no_new_privs` nothing is gained but what is held
+stays, and the exec is still secure when the file's effective bit is set (`secureexec` looks at
+the bit). `AT_SECURE` is 1 when the ids changed, or for a caller who is not root with an
+effective file or a permitted set beyond its ambient one. `exec_credentials`
+(`core/task/sys_process.c`) reads the value of the program's open file (`kernel_file_caps`), not
+on a `nosuid` mount; `kernel_cred_on_exec` counts it only when its root is 0 or the current
+namespace's root. Like set-ID bits (section 6), file capabilities count only with
+`--allow-setuid`: an instance without it is as a `nosuid` mount everywhere.
+
+**Not done.** A write to a host file does not take it away (only a change of size and `chown`
+do): Linux caches that the inode has none (`S_NOSEC`), and core/ would have to read the record
+at each write. The root id is checked against the current namespace only, not against each
+ancestor between it and the initial one. `execve` does not fail with `EPERM` when the effective
+set would be less than the permitted (`cap_bprm_creds_from_file`'s check for a capability-dumb
+program). Overlays and images keep none. On Windows the record is the EA `VMIA.OWNER`, now up to
+52 bytes: compiled only. Tests: `tests/core/test_cred.c` (`test_file_caps`), `tests/linux/cred.c`
+`filecaps` (check L: natively as root, and under the worker with `--allow-setuid`, on a host
+directory and on two tmpfs mounts, one `nosuid`), and `chown_test`'s
+`ChownRemovesSecurityCapability` in check U's root guard.

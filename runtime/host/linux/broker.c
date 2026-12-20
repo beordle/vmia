@@ -288,6 +288,7 @@ enum {
     BIO_SERIAL = 20,
     BIO_CACHE = 21,
     BIO_XATTR = 22,
+    BIO_REOPEN = 23,
     BIO_MAX_PAYLOAD = 4352,
     BIO_SHM_SLOTS = 16,
     BIO_SLOT_FREE = 0,
@@ -729,6 +730,12 @@ int linux_broker_linkat(int from_dir, const char *from_name, int to_dir, const c
     int fds[2] = {from_dir, to_dir};
     return bio_call(BIO_LINKAT, flags, 0, 0, from_name, strlen(from_name), to_name, strlen(to_name), fds, 2, NULL, 0,
                     NULL);
+}
+
+int linux_broker_reopen(int fd, int flags) {
+    int out = -1;
+    if (bio_call(BIO_REOPEN, flags, 0, 0, NULL, 0, NULL, 0, &fd, 1, NULL, 0, &out)) return -1;
+    return out;
 }
 
 ssize_t linux_broker_fdpath(int fd, char *out, size_t cap) {
@@ -1489,7 +1496,8 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
     const unsigned char *d2 = d1 + req.len1;
     char n1[256], n2[256];
     if (req.subop != BIO_SOCKET && req.subop != BIO_FDPATH && req.subop != BIO_REGDIR && req.subop != BIO_FCHMOD &&
-        req.subop != BIO_FDLOCKS && req.subop != BIO_PAGEMAP && req.subop != BIO_SERIAL && req.subop != BIO_CACHE) {
+        req.subop != BIO_FDLOCKS && req.subop != BIO_PAGEMAP && req.subop != BIO_SERIAL && req.subop != BIO_CACHE &&
+        req.subop != BIO_REOPEN) {
         if (count < 2 || !valid_component((const char *)d1, req.len1)) {
             rep.base.error = -LINUX_EACCES;
             goto send;
@@ -1648,6 +1656,27 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
         } else {
             int stype = (int)(req.arg2 & (unsigned)(SOCK_STREAM | SOCK_DGRAM | SOCK_NONBLOCK)) | SOCK_CLOEXEC;
             out_fd = socket(dom, stype, proto);
+            if (out_fd < 0) err = -errno;
+        }
+        break;
+    }
+    case BIO_REOPEN: {
+        // A new open of a regular file or a pipe the worker holds, as a magic link's open does
+        // (host_file_set_reopen_broker): never a creation, never writable on a read-only mount.
+        struct stat st;
+        int fl = (req.arg1 & (O_ACCMODE | O_APPEND | O_NONBLOCK | O_TRUNC | O_SYNC | O_DSYNC | O_DIRECT | O_NOATIME)) |
+                 O_CLOEXEC | O_NOCTTY;
+        int wants_write = (fl & O_ACCMODE) != O_RDONLY || (fl & (O_TRUNC | O_APPEND));
+        if (count < 2 || fstat(fds[1], &st)) {
+            err = -LINUX_EBADF;
+        } else if (!S_ISREG(st.st_mode) && !S_ISFIFO(st.st_mode)) {
+            err = -LINUX_ENOSYS;
+        } else if (wants_write && S_ISREG(st.st_mode) && bio_fd_is_readonly(fds[1])) {
+            err = -LINUX_EROFS;
+        } else {
+            char link[32];
+            snprintf(link, sizeof(link), "/proc/self/fd/%d", fds[1]);
+            out_fd = open(link, fl);
             if (out_fd < 0) err = -errno;
         }
         break;

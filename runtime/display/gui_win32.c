@@ -92,7 +92,7 @@ Win32Gui *win32_gui_start(const char *mode, struct Instance *instance, struct Ke
     KernelPath path;
     int error = kernel_path_resolve(files, KERNEL_AT_FDCWD, RUN_DISPLAY_RUNTIME_DIR, KERNEL_PATH_ENTRY, &path);
     if (!error) {
-        error = kernel_files_mkdir(&path, 0700);
+        error = kernel_files_mkdir(&path, 0700, 0);
         kernel_path_release(&path);
     }
     if (error && error != -LINUX_EEXIST) {

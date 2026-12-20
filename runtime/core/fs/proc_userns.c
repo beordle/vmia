@@ -22,7 +22,8 @@ typedef struct {
 static const KernelFileOps userns_file_ops;
 
 static int namespace_handle(KernelUserNsFileKind kind) {
-    return kind == KERNEL_USERNS_HANDLE || kind == KERNEL_PIDNS_HANDLE || kind == KERNEL_MOUNTNS_HANDLE;
+    return kind == KERNEL_USERNS_HANDLE || kind == KERNEL_PIDNS_HANDLE || kind == KERNEL_MOUNTNS_HANDLE ||
+           kind == KERNEL_INITNS_HANDLE;
 }
 
 static KernelUserNamespaces *lock_store(const NamespaceFile *file) {
@@ -80,7 +81,18 @@ static int parse_setgroups(const char *text, size_t size) {
     return -LINUX_EINVAL;
 }
 
+// proc_dointvec_minmax from 0 to INT_MAX: a decimal number, blanks around it.
+static int parse_limit(const char *text, size_t size, int32_t *limit) {
+    const char *end = text + size, *at = space(text, end);
+    uint32_t value;
+    if (number(&at, end, &value) || value > INT32_MAX || space(at, end) != end) return -LINUX_EINVAL;
+    *limit = (int32_t)value;
+    return 0;
+}
+
 static size_t render(const KernelUserNamespaces *store, const KernelUserNsFile *file, char text[MAP_TEXT_CAPACITY]) {
+    if (file->kind == KERNEL_USERNS_MAX_USER_NAMESPACES)
+        return (size_t)snprintf(text, MAP_TEXT_CAPACITY, "%d\n", kernel_userns_max_user_namespaces(store, file->target));
     const KernelUserNamespace *ns = kernel_userns_find(store, file->target);
     if (file->kind == KERNEL_USERNS_SETGROUPS)
         return (size_t)snprintf(text, MAP_TEXT_CAPACITY, "%s\n", !ns || ns->setgroups_allowed ? "allow" : "deny");
@@ -130,12 +142,18 @@ static int64_t write_at(NamespaceFile *handle, const void *data, size_t count, i
         if (!positioned) offset = file->position;
         error = -LINUX_EINVAL;
         if (!offset && count && count < limit) {
-            if (file->kind == KERNEL_USERNS_SETGROUPS) {
-                int allow = count < 8 ? parse_setgroups(data, count) : -LINUX_EINVAL;
+            // What was written is a C string, as Linux reads it (memdup_user_nul): a NUL ends it.
+            size_t text = strnlen(data, count);
+            if (file->kind == KERNEL_USERNS_MAX_USER_NAMESPACES) {
+                int32_t limit = 0;
+                error = parse_limit(data, text, &limit);
+                if (!error) kernel_userns_set_max_user_namespaces(store, file->target, limit);
+            } else if (file->kind == KERNEL_USERNS_SETGROUPS) {
+                int allow = count < 8 ? parse_setgroups(data, text) : -LINUX_EINVAL;
                 error = allow < 0 ? allow : kernel_userns_setgroups(store, file->target, allow);
             } else {
                 KernelIdMap map = {0};
-                error = parse_map(data, count, &map);
+                error = parse_map(data, text, &map);
                 if (!error) error = kernel_userns_write_map(store, file->target,
                     file->kind == KERNEL_USERNS_UID ? KERNEL_UID_MAP : KERNEL_GID_MAP,
                     &file->opener, kernel_cred_current(), &map);
@@ -238,7 +256,8 @@ static int64_t file_ioctl(void *object, uint32_t request, void *arg) {
     switch (request) {
     case KERNEL_NS_GET_NSTYPE:
         result = file->kind == KERNEL_PIDNS_HANDLE ? KERNEL_CLONE_NEWPID
-               : file->kind == KERNEL_MOUNTNS_HANDLE ? KERNEL_CLONE_NEWNS : KERNEL_CLONE_NEWUSER;
+               : file->kind == KERNEL_MOUNTNS_HANDLE ? KERNEL_CLONE_NEWNS
+               : file->kind == KERNEL_INITNS_HANDLE ? (int64_t)file->nstype : KERNEL_CLONE_NEWUSER;
         break;
     case KERNEL_NS_GET_OWNER_UID: {
         if (file->kind != KERNEL_USERNS_HANDLE) { result = -LINUX_EINVAL; break; }
@@ -294,6 +313,24 @@ static const KernelFileOps userns_file_ops = {
     .lseek = file_seek, .get_flags = file_flags, .set_flags = file_set_flags, .stat = file_stat, .statfs = file_statfs,
     .ioctl = file_ioctl,
 };
+
+int kernel_proc_initns_open(GuestFdTable *files, int32_t pid, uint32_t nstype, uint64_t ino, unsigned flags,
+                            KernelOpened *out) {
+    if (flags & KOPEN_DIRECTORY) return -LINUX_ENOTDIR;
+    if (flags & KOPEN_NOFOLLOW) return -LINUX_ELOOP;
+    if (flags & (KOPEN_ACCMODE | KOPEN_TRUNC)) return -LINUX_EACCES;
+    KernelProcessTable *table = kernel_current ? kernel_process_table(kernel_current->process) : NULL;
+    if (!table) return -LINUX_ENOENT;
+    NamespaceFile *handle = malloc(sizeof(*handle));
+    if (!handle) return -LINUX_ENOMEM;
+    *handle = (NamespaceFile){.table = table, .files = files};
+    KernelUserNsFile request = {.ino = ino, .kind = KERNEL_INITNS_HANDLE, .nstype = nstype, .flags = flags,
+                                .opener = *kernel_cred_current()};
+    int error = kernel_ptable_open_userns_file(table, pid, &request, &handle->id);
+    if (error) { free(handle); return error; }
+    *out = (KernelOpened){.resource = file_resource(handle)};
+    return 0;
+}
 
 int kernel_proc_userns_open(GuestFdTable *files, int32_t pid, uint64_t ino, KernelUserNsFileKind kind,
                            unsigned flags, KernelOpened *out) {

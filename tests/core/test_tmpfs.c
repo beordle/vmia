@@ -501,7 +501,9 @@ static void test_tmpfile_and_fifo(void) {
     close_fd(both);
     CHECK_EQ(call(KFILE_MKNODAT, CWD, guest_string("/tmp/socket"), 0140644, 0, 0), 0);
     CHECK_EQ(open_path("/tmp/socket", KOPEN_RDWR, 0), -LINUX_ENXIO);
-    CHECK_EQ(call(KFILE_MKNODAT, CWD, guest_string("/tmp/char"), 0020644, 0, 0), -LINUX_EPERM);
+    // A character device 0:0 is overlayfs's whiteout, which needs no CAP_MKNOD (vfs_mknod).
+    CHECK_EQ(call(KFILE_MKNODAT, CWD, guest_string("/tmp/char"), 0020644, 0, 0), 0);
+    CHECK_EQ(unlink_at("/tmp/char", 0), 0);
     CHECK_EQ(unlink_at("/tmp/socket", 0), 0);
 
     // Blocking opens wait for each other: a writer in another thread, a reader here.

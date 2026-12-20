@@ -70,6 +70,49 @@ The first public development line. Everything below is new to users of this repo
   paired with block-local SSA `IR_V128` vector register allocation (`v16..v31` / `xmm4..xmm15`) and
   intra-block vector state forwarding, and native host lowering for packed integer/media SIMD,
   256-bit AVX/AVX2, FMA3, and hardware `CRC32C` / AES-NI / `PCLMULQDQ` instructions.
+- Linux system calls a guest could not make before: `openat2` (with `RESOLVE_*` scoping),
+  `splice` and `tee` (between pipes, files and sockets, without copying through the guest),
+  `sched_setattr`/`sched_getattr`, `ioprio_set`/`ioprio_get`, `personality` and `readahead`; a
+  thread's scheduling policy, priority, nice value and CPU affinity are kept per thread (one
+  thread can set another's), inherited by its children and saved in snapshots.
+- Signal-driven I/O (`F_SETOWN`, `F_SETSIG`, `O_ASYNC`, and `FIOSETOWN`/`SIOCSPGRP`/`FIOGETOWN`/
+  `SIOCGPGRP` through `ioctl`) on AF_UNIX sockets: `SIGIO` when data or a connection arrives and when
+  the peer shuts down or closes, kept in snapshots. `statx` reports `STATX_MNT_ID` and
+  `STATX_ATTR_MOUNT_ROOT` for a path and for an open file (the mount it was opened through, a bind
+  mount's own, kept after a lazy unmount, also in `/proc/PID/fdinfo`'s `mnt_id:`); terminals answer
+  `TCGETS2` and `TCSETS2`/`TCSETSW2`/`TCSETSF2`, and keep the speeds `BOTHER` sets. `/proc/PID/status`
+  shows `VmLck`.
+- `/proc/PID/maps`, `environ`, `auxv`, `cwd` and `root` of another process (as ptrace's read check
+  allows), `/proc/cmdline`, `/proc/devices`, `/proc/sys/kernel/random/uuid`, `cap_last_cap`,
+  `overflowuid`/`overflowgid` and other read-only sysctls, and `/proc/sys/user/max_user_namespaces`,
+  which `unshare(CLONE_NEWUSER)` and `clone` obey per namespace as Linux does (`ENOSPC`).
+- A guest running as a user other than root now behaves as Linux does for that user: it stays
+  dumpable from its first instruction (other processes of the same user read its `/proc/PID`
+  files), it reads another process's `/proc/PID/fdinfo` when ptrace would let it, it may write
+  `/proc/sys/user/max_user_namespaces` inside a user namespace it made, and `link` follows
+  `protected_hardlinks`. `PR_SET_PDEATHSIG`, `/proc/PID/oom_score`, the scheduling columns of
+  `/proc/PID/stat` and `fchown` of a pipe are new.
+- `vmia import` and the image `vmia shell` downloads keep the archive's owners, groups and
+  set-user-ID and set-group-ID bits (Alpine's `/etc/shadow` is `root:shadow` again), and every guest
+  user, not only root, can list `vmia shell`'s `/`. Images imported before keep their old view until
+  imported again.
+- POSIX ACLs on in-memory file systems (`tmpfs`, `/dev/shm`): `system.posix_acl_access` and
+  `system.posix_acl_default` are kept, decide who may open, search, make and remove files, change
+  with `chmod`, and a directory's default ACL gives new files their permissions instead of the umask.
+- POSIX message queues (`mq_open`, `mq_send`, `mq_receive`, `mq_notify` by signal or by thread,
+  `mq_unlink`) shared by all of an instance's processes, the `mqueue` file system and
+  `/proc/sys/fs/mqueue`; a blocking `recv` on a netlink socket now waits for a message. A snapshot
+  is refused while a queue exists.
+- File capabilities (`security.capability`, v2 and v3) on host directories and in-memory file
+  systems: `execve` gives a program the capabilities its file carries, as Linux's rules do, with
+  `--allow-setuid` (without it every mount is `nosuid`); setting one needs `CAP_SETFCAP`, and
+  `chown`, `truncate` and writes remove it.
+- Device nodes on in-memory file systems: `mknod` of a character or block device with `CAP_MKNOD`;
+  `/dev`'s memory devices (null, zero, full, random, urandom) open by their numbers, any other is
+  `ENXIO`, and none opens on a `nodev` mount. `mount(MS_REMOUNT)` changes a mount's flags.
+- `msync`, `mincore`, `mlock` and `madvise` treat a `PROT_NONE` mapping as mapped; `execve` takes an
+  ELF executable whose header has no size or version, or whose program headers lie outside its
+  loaded segments, as Linux does.
 
 ### Changed
 
@@ -92,6 +135,12 @@ The first public development line. Everything below is new to users of this repo
 
 ### Fixed
 
+- On Linux and macOS, a guest thread no longer starves for one of a process's kernel locks while
+  another thread lets it go and takes it again in a loop (a thread that mounts and unmounts beside
+  one that opens files hung on a busy many-CPU host): a waiter that keeps losing it is handed it.
+- Opening `/proc/self/exe` or `/proc/self/fd/N` gives a new open file description, as on Linux:
+  a second open of the running program no longer starts reading where the first left off.
+- A vfork child's `execve` of a program on a `tmpfs` the guest mounted no longer ends in `SIGSEGV`.
 - On Linux, a guest's extended-attribute calls (`setxattr`, `getxattr`, `listxattr`, `removexattr`
   and their `l` and `f` forms) on files in host directories no longer end the whole instance with
   `SIGSYS` (status 159): `apk add` of a package that sets a file capability
@@ -122,6 +171,34 @@ The first public development line. Everything below is new to users of this repo
   SIGWINCH the restored terminal sends), could reach the thread before it had its registers, and
   the x86-64 engine then read the state it had not yet set up. A new program's threads had the same
   window, rarely hit.
+- `mmap` of `/dev/zero` gives anonymous memory, and a mapping the descriptor's access mode does
+  not allow (a shared writable mapping of a read-only file, any mapping of a write-only one) fails
+  with `EACCES`; a system call's copy past the end of a private file mapping fails with `EFAULT`,
+  as with a shared one.
+- AF_UNIX sockets keep `SO_DEBUG`, `SO_REUSEADDR`, `SO_DONTROUTE`, `SO_BROADCAST`, `SO_KEEPALIVE`,
+  `SO_OOBINLINE` and `SO_NO_CHECK` as set (and in snapshots), and `SO_SNDBUFFORCE`/`SO_RCVBUFFORCE`
+  need `CAP_NET_ADMIN`; `SCM_CREDENTIALS` naming a process that does not exist fails with `ESRCH`.
+- A guest no longer crashes vmia when one thread opens a path while another unmounts the file
+  system it is on.
+- `RLIMIT_MEMLOCK` is enforced: `mlock`, `mlockall`, `mmap` with `MAP_LOCKED` and growing a locked
+  mapping fail as on Linux for a process without `CAP_IPC_LOCK`; `mlock` of `PROT_NONE` memory fails
+  with `ENOMEM`.
+- `sendfile` copies until the source file ends (a file sent to itself grows as Linux's does), and
+  refuses a negative count and a directory with `EINVAL`.
+- A path through a directory that does not exist fails with `ENOENT` even when `..` follows it
+  (`/missing/../tmp`); `truncate` and `ftruncate` clear the set-user-ID bit on in-memory files;
+  `getdents` with a buffer that is only partly writable fails with `EFAULT`; `lseek(SEEK_END)` on
+  `/proc` files fails with `EINVAL`; a write to `/proc/self/uid_map`, `gid_map` or `setgroups` ends
+  at a NUL.
+- `mount(2)` takes mount points of up to 255 bytes, not 63; `socket` and `socketpair` refuse an
+  unknown family (`EAFNOSUPPORT`), type or flag (`EINVAL`) as Linux does, and a raw socket wants
+  `CAP_NET_RAW` and a protocol.
+- A blocking `read`, `write`, `ioctl`, `sendfile` or `splice` that another thread's `close` races
+  keeps working on the file it started with, as on Linux.
+- A `write` to an in-memory file by a process without `CAP_FSETID` clears its set-user-ID bit (and
+  set-group-ID where group execute is set), as `truncate` does; `tee` and a `splice` between two
+  pipes move their bytes under both pipes' locks, so a reader beside them sees none twice or out of
+  order; a `read` of a pipe takes all it holds, not 64 KiB at most.
 
 ### Known limitations
 

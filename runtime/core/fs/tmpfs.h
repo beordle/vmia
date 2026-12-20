@@ -72,7 +72,7 @@ enum {
     KERNEL_TMPFS_MOUNTS = HOST_TMPFS_MOUNTS,
     KERNEL_TMPFS_MOUNT_NAME = 32,
     KERNEL_TMPFS_MAGIC = 0x53504d54, // "TMPS"
-    KERNEL_TMPFS_VERSION = 6,
+    KERNEL_TMPFS_VERSION = 7,
     KERNEL_TMPFS_XATTRS = HOST_TMPFS_XATTRS,
     KERNEL_TMPFS_XATTR_BYTES = HOST_TMPFS_XATTR_BYTES,
     KERNEL_ASHMEM_RANGES = HOST_ASHMEM_RANGES,
@@ -92,6 +92,7 @@ typedef struct {
     uint32_t next_free;      // free list, or the list of memfds held only by a mapping
     uint32_t seals;
     uint32_t xattrs;         // number of extended attributes this inode owns
+    uint32_t rdev_major, rdev_minor; // a character or block device node's device (init_special_inode)
     uint8_t memfd;
     uint8_t linkable;        // open(O_TMPFILE) without O_EXCL made it, and no link yet (I_LINKABLE)
     uint8_t ashmem;          // ashmem protection mask, plus bit 3 when this node is ashmem

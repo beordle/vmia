@@ -701,7 +701,15 @@ void kernel_signal_relay(void *argument) {
     KernelTask relay = {.process = process};
     kernel_lock_acquire(&relay, KSYS_LOCK_SIGNAL);
     kernel_signal_receive(process->instance->processes, process);
-    // And reads and writes its memory for another process (core/task/remote.h).
+    kernel_lock_release(&relay);
+    // And reads and writes its memory, and renders its private /proc files, for another process
+    // (core/task/remote.h): with the address space, then the file state, then the signal locks,
+    // in their order.
+    KernelProcessTable *table = process->instance->processes;
+    if (!table || !kernel_ptable_remote_waiting(table)) return;
+    kernel_lock_acquire(&relay, KSYS_LOCK_MM_READ);
+    kernel_lock_acquire(&relay, KSYS_LOCK_PATH);
+    kernel_lock_acquire(&relay, KSYS_LOCK_SIGNAL);
     kernel_remote_serve(process, &relay);
     kernel_lock_release(&relay);
 }

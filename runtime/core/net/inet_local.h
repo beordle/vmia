@@ -150,8 +150,6 @@ int kernel_inet_local_close(KernelTransport *view, uint32_t ref);
 
 int kernel_inet_local_get(KernelTransport *view, uint32_t ref, KernelInetOption option, int64_t *value);
 int kernel_inet_local_set(KernelTransport *view, uint32_t ref, KernelInetOption option, int64_t value);
-// Its open file description's owner, signal and O_ASYNC (fcntl), which its changes signal.
-void kernel_inet_local_set_async(KernelTransport *view, uint32_t ref, const GuestFileAsync *async);
 
 // TCP_INFO: Linux's struct tcp_info, `size` bytes of it at most. Returns how many it wrote.
 enum { KERNEL_INET_TCP_INFO_BYTES = 232 };
