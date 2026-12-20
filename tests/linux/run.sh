@@ -47,6 +47,24 @@ else
     trap 'status=$?; if [ "$status" = 0 ]; then rm -rf "$out"; else printf "logs and outputs of the tests kept in %s\n" "$out"; fi' EXIT
 fi
 out=$(CDPATH= cd -- "$out" && pwd)
+# A native run outside expect (an oracle's output, a probe of what this host has, a layer made for a
+# guest) ends within NATIVE_LIMIT seconds too: timeout(1) ends one that has not, with its process
+# group, and it fails by NAME, in this part's verdict (native-hung.list, read at the end; a file, as
+# the run may be in a pipeline's subshell) or, in the build, as the build's failure. A hang never
+# holds the suite: a native oracle of check V's once looped for six hours (tests/wasm/run.sh).
+NATIVE_LIMIT=300
+native() { # name command...: the command's status; a failure named NAME when it had to be ended
+    native_name=$1
+    shift
+    native_status=0
+    timeout -k 10 "$NATIVE_LIMIT" "$@" || native_status=$?
+    if [ "$native_status" -eq 124 ] || [ "$native_status" -eq 137 ]; then
+        printf '%s: failed (hung: the native run was still running after %s s, ended)\n' "$native_name" "$NATIVE_LIMIT" >&2
+        printf '%s\n' "$native_name" >>"$out/native-hung.list"
+    fi
+    return "$native_status"
+}
+rm -f "$out/native-hung.list"
 . "$here/shard.sh"
 linux_shard_init || exit 2
 
@@ -81,15 +99,15 @@ fi
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/x87.c" -o "$out/x87"
 # SSE floating point (sse_float.c), whose native output is what every engine must print.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/sse_float.c" -o "$out/sse_float"
-"$out/sse_float" >"$out/sse_float.want"
+native sse_float-native "$out/sse_float" >"$out/sse_float.want"
 # INT n for every n, INT3, ICEBP and INTO (int_gates.c): the signal, si_code, trap number, error code,
 # si_addr and rip the kernel gives each; the native output is what every engine must print.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/int_gates.c" -o "$out/int_gates"
-"$out/int_gates" >"$out/int_gates.want"
+native int_gates-native "$out/int_gates" >"$out/int_gates.want"
 # How an instruction is fetched (insn_fetch.c): one past 15 bytes is #GP(0) whatever its opcode, one
 # cut short by memory that cannot be executed a page fault at the first byte that cannot.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/insn_fetch.c" -o "$out/insn_fetch"
-"$out/insn_fetch" >"$out/insn_fetch.want"
+native insn_fetch-native "$out/insn_fetch" >"$out/insn_fetch.want"
 "${CC:-cc}" -O1 "$here/stop_stress.c" -o "$out/stop_stress_host"
 # The loopback and identity program, for the guest, and for the host to play a host process outside the instance.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/loopback.c" -o "$out/loopback"
@@ -1157,7 +1175,7 @@ expect_line shadow-scm_files-window stdout "scm_files ok"
 # may be skipped: a path the worker cannot open is not passed over in silence.
 expect fd_paths-native 0 "$out/fd_paths"
 expect_line fd_paths-native stdout "fd_paths ok .*"
-fd_paths_skips=$("$out/fd_paths" 2>/dev/null | sed -n 's/: skipped (.*)$//p' | tr '\n' ' ')
+fd_paths_skips=$(native fd_paths-skips "$out/fd_paths" 2>/dev/null | sed -n 's/: skipped (.*)$//p' | tr '\n' ' ')
 expect shadow-fd_paths 0 $run --root / "$out/fd_paths" --skippable $fd_paths_skips
 expect_line shadow-fd_paths stdout "fd_paths ok .*"
 expect shadow-fd_paths-window 0 $run --debug window=chunked --root / "$out/fd_paths" --skippable $fd_paths_skips
@@ -1184,7 +1202,7 @@ expect_line shadow-emfile_create-window stdout "emfile_create ok"
 nofile_soft=$(ulimit -Sn) nofile_hard=$(ulimit -Hn)
 if ! { selected nofile_many-native || selected shadow-nofile_many || selected shadow-nofile_many-window; }; then
     :
-elif "$out/nofile_many" "$nofile_soft" "$nofile_hard" | grep -q '^nofile_many skipped'; then
+elif native nofile_many-probe "$out/nofile_many" "$nofile_soft" "$nofile_hard" | grep -q '^nofile_many skipped'; then
     printf 'nofile_many: skipped (RLIMIT_NOFILE hard limit %s)\n' "$nofile_hard"
 else
     expect nofile_many-native 0 "$out/nofile_many" "$nofile_soft" "$nofile_hard"
@@ -1208,7 +1226,7 @@ fi
 # Check V runs it in vmia.wasm too.
 if ! { selected nofile_inherit-native || selected shadow-nofile_inherit || selected shadow-nofile_inherit-window; }; then
     :
-elif "$out/nofile_inherit" | grep -q '^nofile_inherit skipped'; then
+elif native nofile_inherit-probe "$out/nofile_inherit" | grep -q '^nofile_inherit skipped'; then
     printf 'nofile_inherit: skipped (RLIMIT_NOFILE hard limit %s)\n' "$nofile_hard"
 else
     expect nofile_inherit-native 0 "$out/nofile_inherit"
@@ -1226,7 +1244,7 @@ fi
 # (host/posix/host_instance_limits.h) ran out first (refactor/03-files.md, "描述符表有多大").
 if ! { selected memfd_many-native || selected shadow-memfd_many || selected shadow-memfd_many-window; }; then
     :
-elif "$out/memfd_many" | grep -q '^memfd_many skipped'; then
+elif native memfd_many-probe "$out/memfd_many" | grep -q '^memfd_many skipped'; then
     printf 'memfd_many: skipped (RLIMIT_NOFILE hard limit %s)\n' "$nofile_hard"
 else
     expect memfd_many-native 0 "$out/memfd_many"
@@ -1242,7 +1260,7 @@ fi
 # the check says it skipped.
 if ! { selected udp6_mapped-native || selected shadow-udp6_mapped || selected shadow-udp6_mapped-window; }; then
     :
-elif "$out/udp6_mapped" | grep -qx 'udp6_mapped skipped: no IPv6 sockets on this host'; then
+elif native udp6_mapped-probe "$out/udp6_mapped" | grep -qx 'udp6_mapped skipped: no IPv6 sockets on this host'; then
     printf 'udp6_mapped: skipped (no IPv6 sockets on this host)\n'
 else
     expect udp6_mapped-native 0 "$out/udp6_mapped"
@@ -1449,7 +1467,7 @@ if selected shadow-remap-file || selected shadow-remap-file-pack; then
     mkdir -p "$remap/tmp" "$out/remap-file-native"
     cp "$out/remap_file" "$remap/remap_file"
     head -c 100000 "$out/remap_file" >"$remap/given"
-    "$out/remap_file" "$remap/given" "$out/remap-file-native" >"$out/remap_file.want" 2>&1 || true
+    native remap-file-native "$out/remap_file" "$remap/given" "$out/remap-file-native" >"$out/remap_file.want" 2>&1 || true
     expect shadow-remap-file 0 $run --root / "$out/remap_file" "$remap/given" "$out/remap-file-native"
     expect_same shadow-remap-file "$out/remap_file.want"
     if python3 "$runtime/tools/pack_rootfs.py" "$remap" "$out/remap-file.pack" >/dev/null; then
@@ -1587,7 +1605,7 @@ fi
 layers=$out/overlay-shadow
 rm -rf "$layers"
 mkdir -p "$layers/upper"
-"$out/smoke" overlay-lower "$layers/lower"
+native overlay-lower "$out/smoke" overlay-lower "$layers/lower"
 cp "$out/smoke" "$layers/lower/bin/smoke"
 expect "shadow-overlay" 0 $run --upper $layers/upper --root $layers/lower /bin/smoke overlay
 expect_line "shadow-overlay" stdout PASSED
@@ -1603,7 +1621,7 @@ expect "shadow-overlay-layers" 0 sh -c 'cd "$1" && test "$(cat lower/etc/issue)"
 immutable=$out/immutable-shadow
 rm -rf "$immutable"
 mkdir -p "$immutable/upper"
-"$out/smoke" overlay-lower "$immutable/lower"
+native overlay-lower-immutable "$out/smoke" overlay-lower "$immutable/lower"
 cp "$out/smoke" "$immutable/lower/bin/smoke"
 ln -s ls "$immutable/lower/bin/sh"
 ln -s /usr/lib "$immutable/lower/etc/lib"
@@ -1632,7 +1650,7 @@ for tag in $roots; do
 done
 rm -rf "$immutable/rootfs"
 rm -rf "$immutable/overlay-lower"
-"$out/smoke" overlay-lower "$immutable/overlay-lower"
+native overlay-lower-immutable-overlay "$out/smoke" overlay-lower "$immutable/overlay-lower"
 cp "$out/smoke" "$immutable/overlay-lower/bin/smoke"
 expect "shadow-immutable-overlay" 0 $run --upper $immutable/upper --root $immutable/overlay-lower:immutable /bin/smoke overlay
 expect_line "shadow-immutable-overlay" stdout PASSED
@@ -1786,7 +1804,7 @@ if selected shadow-cred-root; then
     expect "shadow-cred-unreadable-user" 0 cred --user 1000 -- unreadable "$dir/secret"
     # The owner cache (runtime/core/fd/owner.h): another process's chown and an outside writer's
     # attribute are seen at once.
-    "$out/cred" set-owner-attribute "$dir/cached" 4321 8765 >"$dir/attribute.log" 2>&1 &
+    native cred-owner-attribute "$out/cred" set-owner-attribute "$dir/cached" 4321 8765 >"$dir/attribute.log" 2>&1 &
     writer=$!
     expect "shadow-cred-owner-cache" 0 cred -- owner-cache "$dir/cached" 4321 8765
     expect_line "shadow-cred-owner-cache" stdout PASSED
@@ -2207,15 +2225,15 @@ serve_and_connect() { # guest-port host-port [publish [mode]]
     cat "$out/net-serve.log"
 }
 # Host ports are picked free at run time: other runs of these tests may be using the host's ports.
-host_port=$("$out/loopback_host" free-port)
+host_port=$(native loopback-free-port "$out/loopback_host" free-port)
 expect net-unpublished 0 serve_and_connect "$host_port" "$host_port"
 expect_line net-unpublished stdout 'connect: refused'
-host_port=$("$out/loopback_host" free-port)
+host_port=$(native loopback-free-port "$out/loopback_host" free-port)
 expect net-published 0 serve_and_connect 8082 "$host_port" "$host_port:8082"
 expect_line net-published stdout 'connect: served'
 expect_line net-published stdout 'served 10\.0\.2\.2:[0-9]*'
 # The published port's listener takes the host's connection and the instance's own alike.
-host_port=$("$out/loopback_host" free-port)
+host_port=$(native loopback-free-port "$out/loopback_host" free-port)
 expect net-published-both 0 serve_and_connect 8083 "$host_port" "$host_port:8083" serve-both
 expect_line net-published-both stdout 'connect: served'
 expect_line net-published-both stdout 'served 10\.0\.2\.2:[0-9]*'
@@ -2986,7 +3004,7 @@ done
 if [ -n "$rights_any" ]; then
     rm -rf "$out/rights-native-dir"
     mkdir -p "$out/rights-native-dir"
-    "$out/rights" "$out/rights-native-dir" >"$out/rights-native.out" 2>&1 || :
+    native rights-native "$out/rights" "$out/rights-native-dir" >"$out/rights-native.out" 2>&1 || :
     rights_native=$out/rights-native.out
 fi
 rights_flags() { # name [root]: the flags lines of test NAME are the native run's
@@ -3238,6 +3256,9 @@ expect wasm32-cli-parity 0 sh "$here/../cli/wasm32_cli_parity.sh" "$vmia"
 expect_line wasm32-cli-parity stdout 'WASM32_CLI_PARITY_OK'
 
 flaky_done
+if [ -s "$out/native-hung.list" ]; then
+    failed="$failed $(tr '\n' ' ' <"$out/native-hung.list" | sed 's/ $//')"
+fi
 if [ -n "$failed" ]; then
     printf 'linux engine tests failed:%s\n' "$failed"
     exit 1

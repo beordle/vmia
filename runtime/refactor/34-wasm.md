@@ -261,7 +261,22 @@ ESP32 共用）。47 位的 core 布局（`wasm_space_enable_64bit`，默认开�
 `tests/linux/big_reservation.c` 在检查 V 里与原生逐行对比（解释器和 AOT）；审查时加了三段：4 TiB 的预留碰过 1 MiB
 后整段 `MREMAP_FIXED` 搬走再长到 5 TiB（之前：28 s 后模块内存用完；单独跑这一段时 21 s、搬过去的字节是零），
 `MREMAP_DONTUNMAP`，6 GiB 可访问映射跨段搬（之前 vmia `abort`，这个提交之前也是）。现在整个测试 0.65 s（vmia.wasm）、
-1.3 s（vmia-mt.wasm），与原生逐行相同。`tests/core/test_guest_paged_bands.c`（检查 E，ASan）测段的散列（3000 段、
+1.3 s（vmia-mt.wasm），与原生逐行相同。
+
+原生的那次在 Linux 6.8（项目 runner 的 Ubuntu 24.04，AMD EPYC 9754）上跑了六个小时没结束，直到 CI 的作业时限：碰过的
+那 1 MiB 有了 `anon_vma`、预留的其余没有，6.8 改回 `PROT_NONE` 时不把它们并回一个映射（6.18 并），而 6.8 的 `mremap`
+只搬一个映射之内的范围：`EFAULT`，而且 `MREMAP_FIXED` 的目的地已经先取消了映射。测试接着照样 `mprotect`（`ENOMEM`）、
+照样读那里，`SIGSEGV` 的处理函数跳回 `read_at` 早已返回的栈帧（`siglongjmp` 到失效的 `sigjmp_buf`，未定义），之后每次跳
+回去都是一次 `SI_KERNEL` 的 `SIGSEGV`，永远循环（`strace` 15 s 记到 54 万次）。`MREMAP_DONTUNMAP` 那段同样是三个映射。
+现在：碰过的那块周围用 `MAP_FIXED` 再预留一次（`around`），新的映射接上那块的 `anon_vma`，6.8 和 6.18 上都是一个映射，
+两边逐行相同（runner 上在 CI 的 systemd 沙箱里原生跑过，0.05 s；本机 6.18 也是）；每个调用失败都打印调用和 `errno`，
+依赖它的那一步不做；`read_at` 之外的错误访问打印在哪一步并以状态 3 结束，不再跳回失效的栈帧。vmia 的区域相邻同权限就
+合并（`core/mm/mm.c` 的 `coalesce`），所以 vmia 搬得动 6.8 拒绝的那种范围，像 6.18；它报告的内核版本是 6.6.0，这一点
+没有照 6.8 的 `anon_vma` 规则去模仿。检查 V 的每次原生运行、每次 vmia.wasm 的运行和跑 guest 的脚本现在都有时限
+（`tests/wasm/bounded.py`：原生 300 s、guest 1800 s、脚本 3600 s，到时连同它的进程组结束，按名字算失败）；
+`tests/linux/run.sh` 里 `expect` 之外的原生运行同样（`native`，300 s）。
+
+`tests/core/test_guest_paged_bands.c`（检查 E，ASan）测段的散列（3000 段、
 每隔两段删一段后其余仍找得到、序号稠密、备用的表全零）、`guest_paged_map_unmapped` 的全有或全无，以及 3 个读者线程
 不停地找段、同时一个线程删段又建段、表跟着长：一直在的段一次都不能落空（读者看段的 `epoch`，找的前后都在才算）。
 192 个段的 `key` 挑成在 4096 格以内的任何表里都同一个起始格，排成一串，写者每次删的是串头，后面 191 个段都往前挪
