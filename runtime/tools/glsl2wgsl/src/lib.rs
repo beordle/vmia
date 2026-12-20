@@ -5616,6 +5616,45 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
         },
         naga::Span::UNDEFINED,
     );
+    let vec2_i32_ty = module.types.insert(
+        naga::Type {
+            name: None,
+            inner: TypeInner::Vector { size: naga::VectorSize::Bi, scalar: naga::Scalar::I32 },
+        },
+        naga::Span::UNDEFINED,
+    );
+    // Promote ImageDimension::D1 globals that are sampled with SampleLevel::Bias to ImageDimension::D2
+    // BEFORE Naga validation, because Naga rejects InvalidSampleLevelBiasDimension(D1).
+    let mut d1_bias_gvs: Vec<Handle<naga::GlobalVariable>> = Vec::new();
+    {
+        let mut scan_fn = |func: &naga::Function| {
+            for (_, expr) in func.expressions.iter() {
+                if let naga::Expression::ImageSample { image, level: naga::SampleLevel::Bias(_), .. } = expr {
+                    if let naga::Expression::GlobalVariable(gv) = func.expressions[*image] {
+                        if let TypeInner::Image { dim: naga::ImageDimension::D1, .. } = module.types[module.global_variables[gv].ty].inner {
+                            if !d1_bias_gvs.contains(&gv) {
+                                d1_bias_gvs.push(gv);
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        for (_, f) in module.functions.iter() { scan_fn(f); }
+        for ep in module.entry_points.iter() { scan_fn(&ep.function); }
+        for &gv in &d1_bias_gvs {
+            if let TypeInner::Image { arrayed, class, .. } = module.types[module.global_variables[gv].ty].inner {
+                let d2_ty = module.types.insert(
+                    naga::Type {
+                        name: None,
+                        inner: TypeInner::Image { dim: naga::ImageDimension::D2, arrayed, class },
+                    },
+                    naga::Span::UNDEFINED,
+                );
+                module.global_variables[gv].ty = d2_ty;
+            }
+        }
+    }
     // Lower sampled integer cube textures (isamplerCube / usamplerCube) to texture_2d_array<i32/u32>
     // because WGSL has no textureLoad(texture_cube<i32/u32>, ...). WebGPU binds the 6-layer cube
     // image as a '2d-array' view automatically, and lower_int_image_samples projects (x,y,z) -> (uv, face).
@@ -5655,10 +5694,14 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
         globals: &naga::Arena<naga::GlobalVariable>,
         vec3_u32_ty: Handle<naga::Type>,
         vec2_f32_ty: Handle<naga::Type>,
+        vec2_i32_ty: Handle<naga::Type>,
         cube_storage_bindings: &[(u32, u32)],
         int_cube_gvs: &[Handle<naga::GlobalVariable>],
+        d1_bias_gvs: &[Handle<naga::GlobalVariable>],
     ) {
         let mut targets = Vec::new();
+        let mut d1_sample_targets = Vec::new();
+        let mut d1_size_targets = Vec::new();
         let mut arr_size_targets = Vec::new();
         let mut arr_idx_targets = Vec::new();
         for (h, expr) in func.expressions.iter() {
@@ -5682,19 +5725,25 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                     } = types[globals[*gv].ty].inner
                     {
                         targets.push(h);
+                    } else if d1_bias_gvs.contains(gv) {
+                        d1_sample_targets.push(h);
                     }
                 }
             } else if let naga::Expression::ImageQuery { image, query: naga::ImageQuery::Size { .. } } = expr {
                 if let naga::Expression::GlobalVariable(gv) = &func.expressions[*image] {
-                    let is_cube_storage = globals[*gv]
-                        .binding
-                        .as_ref()
-                        .map_or(false, |rb| cube_storage_bindings.contains(&(rb.group, rb.binding)));
-                    if !is_cube_storage && !int_cube_gvs.contains(gv) {
-                        if let TypeInner::Image { dim: naga::ImageDimension::D2, arrayed: true, .. } =
-                            types[globals[*gv].ty].inner
-                        {
-                            arr_size_targets.push(h);
+                    if d1_bias_gvs.contains(gv) {
+                        d1_size_targets.push(h);
+                    } else {
+                        let is_cube_storage = globals[*gv]
+                            .binding
+                            .as_ref()
+                            .map_or(false, |rb| cube_storage_bindings.contains(&(rb.group, rb.binding)));
+                        if !is_cube_storage && !int_cube_gvs.contains(gv) {
+                            if let TypeInner::Image { dim: naga::ImageDimension::D2, arrayed: true, .. } =
+                                types[globals[*gv].ty].inner
+                            {
+                                arr_size_targets.push(h);
+                            }
                         }
                     }
                 }
@@ -5728,7 +5777,7 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                 }
             }
         }
-        if targets.is_empty() && arr_size_targets.is_empty() && arr_idx_targets.is_empty() && !bit_cmp_targets {
+        if targets.is_empty() && d1_sample_targets.is_empty() && d1_size_targets.is_empty() && arr_size_targets.is_empty() && arr_idx_targets.is_empty() && !bit_cmp_targets {
             return;
         }
         let old_exprs = std::mem::take(&mut func.expressions);
@@ -5789,6 +5838,79 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                         naga::Span::UNDEFINED,
                     );
                     extra_emits.push((new_h, naga::Range::new_from_bounds(sz_h, nl_h)));
+                    map.push(new_h);
+                    continue;
+                }
+            }
+            if d1_size_targets.contains(&old_h) {
+                if let naga::Expression::ImageQuery { image, query: naga::ImageQuery::Size { level } } = old_e {
+                    let m_img = r(&map, image);
+                    let m_lvl = ro(&map, level);
+                    let sz_h = new_exprs.append(
+                        naga::Expression::ImageQuery { image: m_img, query: naga::ImageQuery::Size { level: m_lvl } },
+                        naga::Span::UNDEFINED,
+                    );
+                    let new_h = new_exprs.append(
+                        naga::Expression::AccessIndex { base: sz_h, index: 0 },
+                        naga::Span::UNDEFINED,
+                    );
+                    extra_emits.push((new_h, naga::Range::new_from_bounds(sz_h, sz_h)));
+                    map.push(new_h);
+                    continue;
+                }
+            }
+            if d1_sample_targets.contains(&old_h) {
+                if let naga::Expression::ImageSample { image, sampler, gather, coordinate, array_index, offset, level, depth_ref } = old_e {
+                    let m_img = r(&map, image);
+                    let m_samp = r(&map, sampler);
+                    let m_coord = r(&map, coordinate);
+                    let m_arr = ro(&map, array_index);
+                    let m_dref = ro(&map, depth_ref);
+                    let half_f = new_exprs.append(naga::Expression::Literal(naga::Literal::F32(0.5)), naga::Span::UNDEFINED);
+                    let zero_f = new_exprs.append(naga::Expression::Literal(naga::Literal::F32(0.0)), naga::Span::UNDEFINED);
+                    let zero_i = new_exprs.append(naga::Expression::Literal(naga::Literal::I32(0)), naga::Span::UNDEFINED);
+                    let coord2 = new_exprs.append(
+                        naga::Expression::Compose { ty: vec2_f32_ty, components: vec![m_coord, half_f] },
+                        naga::Span::UNDEFINED,
+                    );
+                    let mut last_emit = coord2;
+                    let m_off = offset.map(|o| {
+                        let mo = r(&map, o);
+                        let c = new_exprs.append(
+                            naga::Expression::Compose { ty: vec2_i32_ty, components: vec![mo, zero_i] },
+                            naga::Span::UNDEFINED,
+                        );
+                        last_emit = c;
+                        c
+                    });
+                    let m_lvl = match level {
+                        naga::SampleLevel::Auto => naga::SampleLevel::Auto,
+                        naga::SampleLevel::Zero => naga::SampleLevel::Zero,
+                        naga::SampleLevel::Exact(h) => naga::SampleLevel::Exact(r(&map, h)),
+                        naga::SampleLevel::Bias(h) => naga::SampleLevel::Bias(r(&map, h)),
+                        naga::SampleLevel::Gradient { x, y } => {
+                            let mx = r(&map, x);
+                            let my = r(&map, y);
+                            let gx = new_exprs.append(naga::Expression::Compose { ty: vec2_f32_ty, components: vec![mx, zero_f] }, naga::Span::UNDEFINED);
+                            let gy = new_exprs.append(naga::Expression::Compose { ty: vec2_f32_ty, components: vec![my, zero_f] }, naga::Span::UNDEFINED);
+                            last_emit = gy;
+                            naga::SampleLevel::Gradient { x: gx, y: gy }
+                        }
+                    };
+                    let new_h = new_exprs.append(
+                        naga::Expression::ImageSample {
+                            image: m_img,
+                            sampler: m_samp,
+                            gather,
+                            coordinate: coord2,
+                            array_index: m_arr,
+                            offset: m_off,
+                            level: m_lvl,
+                            depth_ref: m_dref,
+                        },
+                        naga::Span::UNDEFINED,
+                    );
+                    extra_emits.push((new_h, naga::Range::new_from_bounds(coord2, last_emit)));
                     map.push(new_h);
                     continue;
                 }
@@ -6227,12 +6349,12 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
     for (_, func) in module.functions.iter_mut() {
         sanitize_non_finite_exprs(func);
         lower_vec_logical_ops(func, &module.types, &module.global_variables);
-        lower_int_image_samples(func, &module.types, &module.constants, &module.global_variables, vec3_u32_ty, vec2_f32_ty, &cube_storage_bindings, &int_cube_gvs);
+        lower_int_image_samples(func, &module.types, &module.constants, &module.global_variables, vec3_u32_ty, vec2_f32_ty, vec2_i32_ty, &cube_storage_bindings, &int_cube_gvs, &d1_bias_gvs);
     }
     for ep in module.entry_points.iter_mut() {
         sanitize_non_finite_exprs(&mut ep.function);
         lower_vec_logical_ops(&mut ep.function, &module.types, &module.global_variables);
-        lower_int_image_samples(&mut ep.function, &module.types, &module.constants, &module.global_variables, vec3_u32_ty, vec2_f32_ty, &cube_storage_bindings, &int_cube_gvs);
+        lower_int_image_samples(&mut ep.function, &module.types, &module.constants, &module.global_variables, vec3_u32_ty, vec2_f32_ty, vec2_i32_ty, &cube_storage_bindings, &int_cube_gvs, &d1_bias_gvs);
     }
     // Fix two Naga 24 SPIR-V frontend atomic issues before Emit deduplication:
     // 1. OpAtomicCompareExchange appends AccessIndex(atomic_result, 0) BEFORE calling
@@ -7595,7 +7717,12 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
     if has_cull_distance {
         wgsl_out = format!("/*_vmia_cull*/\n{}", wgsl_out);
     }
-    if wgsl_out.contains("texture_1d<") || wgsl_out.contains("texture_storage_1d<") {
+    if wgsl_out.contains("texture_1d<")
+        || wgsl_out.contains("texture_storage_1d<")
+        || wgsl_out.contains("texture_depth_1d")
+        || wgsl_out.contains("texture_1d_array<")
+        || wgsl_out.contains("texture_storage_1d_array<")
+    {
         wgsl_out = lower_d1_textures_in_wgsl(&wgsl_out);
     }
     // OpenGL / Vulkan shaders freely call textureSample() inside non-uniform control flow
@@ -7637,7 +7764,7 @@ fn split_wgsl_args(s: &str) -> Vec<&str> {
     args
 }
 
-fn rewrite_d1_calls(src: &str, d1_vars: &[String], fn_name: &str) -> String {
+fn rewrite_d1_calls(src: &str, d1_vars: &[(String, bool)], fn_name: &str) -> String {
     let mut out = String::with_capacity(src.len() + 64);
     let bytes = src.as_bytes();
     let pat = format!("{}(", fn_name);
@@ -7669,11 +7796,10 @@ fn rewrite_d1_calls(src: &str, d1_vars: &[String], fn_name: &str) -> String {
         }
         let arg_end = i - 1;
         let args = split_wgsl_args(&src[arg_start..arg_end]);
-        let is_d1 = args.first().map(|a| d1_vars.iter().any(|v| v == a)).unwrap_or(false);
+        let found = args.first().and_then(|a| d1_vars.iter().find(|(v, _)| v == a));
         out.push_str(&src[pos..abs]);
-        if !is_d1 {
-            out.push_str(&src[abs..i]);
-        } else {
+        if let Some((_, is_arrayed)) = found {
+            let arr = *is_arrayed;
             match fn_name {
                 "textureDimensions" => {
                     out.push_str(&src[abs..i]);
@@ -7695,20 +7821,40 @@ fn rewrite_d1_calls(src: &str, d1_vars: &[String], fn_name: &str) -> String {
                     out.push_str(&new_args.join(", "));
                     out.push(')');
                 }
-                "textureSampleGrad" if args.len() >= 5 => {
+                "textureSampleGrad" if args.len() >= (if arr { 6 } else { 5 }) => {
                     let mut new_args: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
                     new_args[2] = format!("vec2<f32>({}, 0.5)", args[2]);
-                    new_args[3] = format!("vec2<f32>({}, 0.0)", args[3]);
-                    new_args[4] = format!("vec2<f32>({}, 0.0)", args[4]);
+                    let (dx_i, dy_i, off_i) = if arr { (4, 5, 6) } else { (3, 4, 5) };
+                    new_args[dx_i] = format!("vec2<f32>({}, 0.0)", args[dx_i]);
+                    new_args[dy_i] = format!("vec2<f32>({}, 0.0)", args[dy_i]);
+                    if new_args.len() > off_i {
+                        new_args[off_i] = format!("vec2<i32>({}, 0i)", args[off_i]);
+                    }
+                    out.push_str(fn_name);
+                    out.push('(');
+                    out.push_str(&new_args.join(", "));
+                    out.push(')');
+                }
+                "textureSample" if args.len() >= 3 => {
+                    let mut new_args: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+                    new_args[2] = format!("vec2<f32>({}, 0.5)", args[2]);
+                    let off_i = if arr { 4 } else { 3 };
+                    if new_args.len() > off_i {
+                        new_args[off_i] = format!("vec2<i32>({}, 0i)", args[off_i]);
+                    }
                     out.push_str(fn_name);
                     out.push('(');
                     out.push_str(&new_args.join(", "));
                     out.push(')');
                 }
                 _ if args.len() >= 3 => {
-                    // textureSample, textureSampleLevel, textureSampleBias
+                    // textureSampleLevel, textureSampleBias, textureSampleCompare, textureSampleCompareLevel
                     let mut new_args: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
                     new_args[2] = format!("vec2<f32>({}, 0.5)", args[2]);
+                    let off_i = if arr { 5 } else { 4 };
+                    if new_args.len() > off_i {
+                        new_args[off_i] = format!("vec2<i32>({}, 0i)", args[off_i]);
+                    }
                     out.push_str(fn_name);
                     out.push('(');
                     out.push_str(&new_args.join(", "));
@@ -7716,6 +7862,8 @@ fn rewrite_d1_calls(src: &str, d1_vars: &[String], fn_name: &str) -> String {
                 }
                 _ => out.push_str(&src[abs..i]),
             }
+        } else {
+            out.push_str(&src[abs..i]);
         }
         pos = i;
     }
@@ -7724,29 +7872,42 @@ fn rewrite_d1_calls(src: &str, d1_vars: &[String], fn_name: &str) -> String {
 }
 
 fn lower_d1_textures_in_wgsl(src: &str) -> String {
-    let mut d1_vars: Vec<String> = Vec::new();
+    let mut d1_vars: Vec<(String, bool)> = Vec::new();
     for line in src.lines() {
-        if line.contains("texture_1d<") || line.contains("texture_storage_1d<") {
+        let is_arr = line.contains("texture_1d_array<")
+            || line.contains("texture_depth_1d_array")
+            || line.contains("texture_storage_1d_array<");
+        let is_non_arr = !is_arr
+            && (line.contains("texture_1d<")
+                || line.contains("texture_storage_1d<")
+                || line.contains("texture_depth_1d"));
+        if is_arr || is_non_arr {
             if let Some(vi) = line.find("var ") {
                 let after = &line[vi + 4..];
                 if let Some(ci) = after.find(':') {
                     let name = after[..ci].trim();
-                    if !name.is_empty() && !d1_vars.iter().any(|v| v == name) {
-                        d1_vars.push(name.to_string());
+                    if !name.is_empty() && !d1_vars.iter().any(|(v, _)| v == name) {
+                        d1_vars.push((name.to_string(), is_arr));
                     }
                 }
             }
         }
     }
     let mut s = src
+        .replace("texture_depth_1d_array", "texture_depth_2d_array")
+        .replace("texture_depth_1d", "texture_depth_2d")
+        .replace("texture_1d_array<", "texture_2d_array<")
+        .replace("texture_storage_1d_array<", "texture_storage_2d_array<")
         .replace("texture_1d<", "texture_2d<")
         .replace("texture_storage_1d<", "texture_storage_2d<");
     if !d1_vars.is_empty() {
         for fn_name in [
-            "textureSample",
+            "textureSampleCompareLevel",
+            "textureSampleCompare",
             "textureSampleLevel",
             "textureSampleBias",
             "textureSampleGrad",
+            "textureSample",
             "textureLoad",
             "textureStore",
             "textureDimensions",
