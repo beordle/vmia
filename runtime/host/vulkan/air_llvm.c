@@ -1046,7 +1046,7 @@ static int air_llvm_bc_parse_impl(AirBcModule *out, const void *bc_data, size_t 
         void *opts = g_llvm.create_pb_opts();
         if (opts) {
             const char *pipeline = specialize
-                ? "always-inline,function(sroa,mem2reg,gvn,sccp,simplifycfg,adce,gvn,sccp,simplifycfg,adce)"
+                ? "always-inline,function(sroa,mem2reg,gvn,sccp,simplifycfg,adce),globalopt,ipsccp,function(gvn,sccp,simplifycfg,adce)"
                 : "function(sroa,mem2reg,simplifycfg)";
             void *err = g_llvm.run_passes(lmod, pipeline, NULL, opts);
             if (err && g_llvm.get_err_msg && g_llvm.dispose_err_msg) {
