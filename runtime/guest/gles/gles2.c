@@ -933,7 +933,46 @@ GL_EXPORT void glGetFramebufferAttachmentParameteriv(GLenum target, GLenum attac
     if (!params) return;
     params[0] = (pname == 0x8216 /* GL_FRAMEBUFFER_ATTACHMENT_DEPTH_SIZE */) ? 24 : 8;
 }
-GL_EXPORT const GLubyte *glGetStringi(GLenum name, GLuint index) { (void)name; (void)index; return NULL; }
+GL_EXPORT const GLubyte *glGetStringi(GLenum name, GLuint index) {
+    static char ext_buf[128];
+    if (name != 0x1F03 /* GL_EXTENSIONS */) return NULL;
+    const char *s = (const char *)glGetString(0x1F03);
+    if (!s) return NULL;
+    GLuint cur = 0;
+    while (*s) {
+        while (*s == ' ') ++s;
+        if (!*s) break;
+        const char *start = s;
+        while (*s && *s != ' ') ++s;
+        if (cur == index) {
+            size_t len = (size_t)(s - start);
+            if (len >= sizeof(ext_buf)) len = sizeof(ext_buf) - 1;
+            gles_memcpy(ext_buf, start, len);
+            ext_buf[len] = '\0';
+            return (const GLubyte *)ext_buf;
+        }
+        ++cur;
+    }
+    return NULL;
+}
+GL_EXPORT void glPolygonOffsetClamp(GLfloat factor, GLfloat units, GLfloat clamp) {
+    (void)clamp;
+    glPolygonOffset(factor, units);
+}
+GL_EXPORT void glFramebufferTexture(GLenum target, GLenum att, GLuint tex, GLint level) {
+    glFramebufferTexture2D(target, att, 0x0DE1 /* GL_TEXTURE_2D */, tex, level);
+}
+static GLuint sampler_seq = 1;
+GL_EXPORT void glGenSamplers(GLsizei n, GLuint *ids) {
+    for (GLsizei i = 0; i < n; ++i) if (ids) ids[i] = sampler_seq++;
+}
+GL_EXPORT void glDeleteSamplers(GLsizei n, const GLuint *ids) { (void)n; (void)ids; }
+GL_EXPORT void glBindSampler(GLuint unit, GLuint sampler) { (void)unit; (void)sampler; }
+GL_EXPORT void glSamplerParameteri(GLuint sampler, GLenum pname, GLint param) { (void)sampler; (void)pname; (void)param; }
+GL_EXPORT void glSamplerParameterf(GLuint sampler, GLenum pname, GLfloat param) { (void)sampler; (void)pname; (void)param; }
+GL_EXPORT void glSamplerParameteriv(GLuint sampler, GLenum pname, const GLint *params) { (void)sampler; (void)pname; (void)params; }
+GL_EXPORT void glSamplerParameterfv(GLuint sampler, GLenum pname, const GLfloat *params) { (void)sampler; (void)pname; (void)params; }
+GL_EXPORT GLboolean glIsSampler(GLuint id) { return id != 0; }
 GL_EXPORT void glGenQueries(GLsizei n, GLuint *ids) { for (GLsizei i = 0; i < n; ++i) if (ids) ids[i] = (GLuint)(i + 1); }
 GL_EXPORT void glDeleteQueries(GLsizei n, const GLuint *ids) { (void)n; (void)ids; }
 GL_EXPORT void glBeginQuery(GLenum target, GLuint id) { (void)target; (void)id; }
@@ -1007,6 +1046,17 @@ static void gl_noop_vp(GLint s, GLenum t, GLsizei st, const void *p) { (void)s; 
 GL_EXPORT void *vmia_gles_lookup_proc(const char *name) {
     static const struct { const char *n; void *fn; } procs[] = {
 #include "gles_procs_gen.inc"
+        {"glPolygonOffsetClamp", (void *)glPolygonOffsetClamp},
+        {"glPolygonOffsetClampEXT", (void *)glPolygonOffsetClamp},
+        {"glFramebufferTexture", (void *)glFramebufferTexture},
+        {"glGenSamplers", (void *)glGenSamplers},
+        {"glDeleteSamplers", (void *)glDeleteSamplers},
+        {"glBindSampler", (void *)glBindSampler},
+        {"glSamplerParameteri", (void *)glSamplerParameteri},
+        {"glSamplerParameterf", (void *)glSamplerParameterf},
+        {"glSamplerParameteriv", (void *)glSamplerParameteriv},
+        {"glSamplerParameterfv", (void *)glSamplerParameterfv},
+        {"glIsSampler", (void *)glIsSampler},
         {"glBegin", (void *)gl_noop_1u},
         {"glEnd", (void *)gl_noop_v},
         {"glVertex2f", (void *)gl_noop_2f},

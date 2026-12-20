@@ -435,14 +435,23 @@ export class WebGPUGl {
     return this.#activePass;
   }
 
+  static #EXTS = [
+    'GL_ARB_framebuffer_object', 'GL_EXT_framebuffer_object', 'GL_EXT_framebuffer_blit',
+    'GL_EXT_framebuffer_multisample', 'GL_ARB_polygon_offset_clamp', 'GL_ARB_sampler_objects',
+    'GL_ARB_uniform_buffer_object', 'GL_ARB_vertex_array_object', 'GL_ARB_instanced_arrays',
+    'GL_ARB_draw_elements_base_vertex', 'GL_ARB_texture_non_power_of_two', 'GL_ARB_texture_swizzle',
+    'GL_ARB_pixel_buffer_object', 'GL_ARB_draw_buffers', 'GL_EXT_blend_equation_separate',
+    'GL_EXT_blend_func_separate',
+  ];
+
   #glString(name, index) {
-    if (index >= 0) return null;
+    if (index >= 0) return name === GL.EXTENSIONS ? (WebGPUGl.#EXTS[index] ?? null) : null;
     switch (name) {
     case GL.VENDOR: return 'vmia';
     case GL.RENDERER: return this.rendererName;
     case GL.VERSION: return '3.3 (vmia WebGPU)';
     case GL.SHADING_LANGUAGE_VERSION: return '3.30 (vmia WebGPU)';
-    case GL.EXTENSIONS: return 'GL_ARB_framebuffer_object GL_EXT_framebuffer_object GL_EXT_framebuffer_blit GL_EXT_framebuffer_multisample';
+    case GL.EXTENSIONS: return WebGPUGl.#EXTS.join(' ');
     default: return null;
     }
   }
@@ -814,6 +823,13 @@ export class WebGPUGl {
         case 0x821B: /* GL_MAJOR_VERSION */
         case 0x821C: /* GL_MINOR_VERSION */
           this.#i32(outPtr, 1)[0] = 3;
+          break;
+        case 0x821D: /* GL_NUM_EXTENSIONS */
+          this.#i32(outPtr, 1)[0] = WebGPUGl.#EXTS.length;
+          break;
+        case 0x8824: /* GL_MAX_DRAW_BUFFERS */
+        case 0x8CDF: /* GL_MAX_COLOR_ATTACHMENTS */
+          this.#i32(outPtr, 1)[0] = 4;
           break;
         case 0x8869: /* GL_MAX_VERTEX_ATTRIBS */
         case 0x8872: /* GL_MAX_TEXTURE_IMAGE_UNITS */
