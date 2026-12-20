@@ -431,7 +431,8 @@ onmessage = async ({data}) => {
     const rootfsPath = data.rootfsUrl || 'rootfs.pack';
     const useLazyRoot = Boolean(data.restore || data.lazyRoot === '1' || data.lazyRoot === true) && data.lazyRoot !== 'off';
     const pack = useLazyRoot || data.load ? null : fetchPack(rootfsPath, 'the root file system');
-    const canMt = typeof SharedArrayBuffer !== 'undefined' &&
+    const canMt = data.mt !== '0' && data.mt !== 'off' && data.mt !== 'false' &&
+      typeof SharedArrayBuffer !== 'undefined' &&
       (typeof crossOriginIsolated === 'undefined' || crossOriginIsolated);
     let isMt = false;
     const wasm = canMt

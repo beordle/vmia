@@ -585,7 +585,7 @@ if (pushBackBtn) {
   });
 }
 
-const settings = {isolated: self.crossOriginIsolated, wisp: relay, ticket, dns, aot: query.get('aot'), rootSource: packUrl,
+const settings = {isolated: self.crossOriginIsolated, mt: query.get('mt'), wisp: relay, ticket, dns, aot: query.get('aot'), rootSource: packUrl,
                   preload: query.get('preload'), translate: query.get('translate'),
                   restore: restoreUrl, postcopy: postcopyUrl, lazyRoot: query.get('lazy-root')};
 if (gui) startDesktop();
