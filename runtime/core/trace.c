@@ -25,6 +25,7 @@ enum { STATS_CALLS = 512, STATS_SHOWN = 8 };
 
 typedef struct KernelSyscallStats KernelSyscallStats;
 struct KernelSyscallStats {
+    int32_t pid;
     int64_t since;
     uint64_t total;
     GuestMachine machine;
@@ -86,8 +87,15 @@ void linux_syscall_stats_note(KernelTask *task, GuestMachine machine, uint64_t n
     if (!period) return;
     KernelSyscallStats *s = task->syscall_stats;
     int64_t now = kernel_clock_monotonic_ns();
+    int32_t pid = task->process ? task->process->pid : 0;
     if (!s) {
         if (!(s = task->syscall_stats = calloc(1, sizeof(*s)))) return;
+        s->pid = pid;
+        s->since = now;
+    } else if (s->pid != pid) {
+        // A fork child inherits the parent's struct; start fresh for the child process.
+        memset(s, 0, sizeof(*s));
+        s->pid = pid;
         s->since = now;
     }
     unsigned slot = number < STATS_CALLS ? (unsigned)number : STATS_CALLS - 1;
@@ -99,12 +107,19 @@ void linux_syscall_stats_note(KernelTask *task, GuestMachine machine, uint64_t n
     if (now - s->since < period) return;
     stats_print(task, machine, s, now);
     memset(s, 0, sizeof(*s));
+    s->pid = pid;
     s->since = now;
 }
 
-void linux_syscall_stats_mm_wait(KernelTask *task, int64_t ns) {
-    KernelSyscallStats *s = task->syscall_stats;
-    if (!s || ns < 1000) return;
+int64_t linux_syscall_stats_mm_wait_begin(const KernelTask *task) {
+    return task && task->syscall_stats ? kernel_clock_monotonic_ns() : -1;
+}
+
+void linux_syscall_stats_mm_wait_end(KernelTask *task, int64_t began) {
+    KernelSyscallStats *s = task ? task->syscall_stats : NULL;
+    int32_t pid = task && task->process ? task->process->pid : 0;
+    int64_t ns = kernel_clock_monotonic_ns() - began;
+    if (!s || s->pid != pid || ns < 1000) return;
     ++s->mm_waits;
     s->mm_wait_ns += (uint64_t)ns;
 }

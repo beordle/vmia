@@ -26,6 +26,7 @@
 #include "core/net/xtables.h"
 #include "../net/loopback.h"
 #include "core/task/ptrace.h"
+#include "core/task/clock.h"
 #include "core/task/remote.h"
 #include "core/task/sys_cred.h"
 #include "core/task/sys_process.h"
@@ -1241,8 +1242,26 @@ static char *process_stat(const KernelProcFs *fs, const Target *target, size_t *
     unsigned long long size = virtual_size(memory);
     unsigned long long start_stack = memory ? memory->start_stack.value : 0;
     uint64_t user_ns = task->user_ns, system_ns = task->system_ns;
-    if (target->own && task->id == process->id && fs->local_cpu_times)
-        fs->local_cpu_times(target->thread_dir ? task->id : 0, &user_ns, &system_ns);
+    int alive = task->state != KERNEL_PID_ZOMBIE && process->state != KERNEL_PID_ZOMBIE;
+    if (target->own) {
+        if (fs->local_cpu_times && task->id == process->id) {
+            fs->local_cpu_times(target->thread_dir ? task->id : 0, &user_ns, &system_ns);
+        } else if (alive && kernel_current && kernel_current->process) {
+            KernelCpuTime cpu;
+            int err = target->thread_dir ? kernel_process_task_cpu(kernel_current->process, task->id, &cpu)
+                                         : kernel_process_cpu(kernel_current->process, &cpu);
+            if (!err) {
+                user_ns = cpu.user_ns;
+                system_ns = cpu.system_ns;
+            }
+        }
+    } else if (alive && kernel_current) {
+        uint64_t u = 0, s = 0;
+        if (!kernel_remote_cpu_time(kernel_current, process->id, target->thread_dir ? task->id : 0, &u, &s)) {
+            user_ns = u;
+            system_ns = s;
+        }
+    }
     Text text;
     if (!text_start(&text)) return NULL;
     int failed = text_append(

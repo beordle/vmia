@@ -403,8 +403,9 @@ struct KernelTask;
 // A call of `task` that took `ns` ended (not one that parked: its run again ends it).
 void linux_syscall_stats_note(struct KernelTask *task, GuestMachine machine, uint64_t number, int64_t ns);
 void linux_syscall_stats_release(struct KernelTask *task); // as the thread goes
-// A call of `task` waited `ns` for its process's address-space lock (counted from 1 us).
-void linux_syscall_stats_mm_wait(struct KernelTask *task, int64_t ns);
+// A call of `task` waiting for its process's address-space lock (counted from 1 us).
+int64_t linux_syscall_stats_mm_wait_begin(const struct KernelTask *task);
+void linux_syscall_stats_mm_wait_end(struct KernelTask *task, int64_t began);
 // The effective uid and gid of the thread whose system call runs now (core/task/sys_cred.h).
 uint32_t guest_effective_uid(void);
 uint32_t guest_effective_gid(void);

@@ -369,6 +369,21 @@ int kernel_process_cpu(KernelProcess *process, KernelCpuTime *out) {
     return 0;
 }
 
+int kernel_process_task_cpu(KernelProcess *process, int32_t tid, KernelCpuTime *out) {
+    if (!cpu_sampler(process)) return -LINUX_ENOSYS;
+    kernel_cpu_lock(process);
+    int found = 0;
+    for (KernelTask *task = process->tasks; task; task = task->next_task) {
+        if (task->tid == tid) {
+            *out = thread_used(task);
+            found = 1;
+            break;
+        }
+    }
+    kernel_cpu_unlock(process);
+    return found ? 0 : -LINUX_ENOENT;
+}
+
 // Linux's CPU clock ids (include/linux/posix-timers.h): a negative id is ~pid << 3, its low bits the
 // kind (PROF: user and system, VIRT: user, SCHED: all the thread ran) and whether it is a thread's.
 enum { CPUCLOCK_PROF = 0, CPUCLOCK_VIRT = 1, CPUCLOCK_SCHED = 2, CPUCLOCK_KIND = 3, CPUCLOCK_PERTHREAD = 4 };

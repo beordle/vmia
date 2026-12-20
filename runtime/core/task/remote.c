@@ -9,6 +9,7 @@
 #include "core/fs/kernfs.h"
 #include "core/instance/instance.h"
 #include "core/mm/mm.h"
+#include "core/task/clock.h"
 #include "core/task/ptrace.h"
 #include "core/task/sys_process.h"
 #include "core/task/sys_signal.h"
@@ -171,6 +172,18 @@ int64_t kernel_remote_proc_file(KernelTask *task, int32_t pid, unsigned what, ui
     return kernel_remote_call(task, &request, &kind, out, cap);
 }
 
+int kernel_remote_cpu_time(KernelTask *task, int32_t pid, int32_t tid, uint64_t *user_ns, uint64_t *system_ns) {
+    if (!task || !user_ns || !system_ns) return -LINUX_EINVAL;
+    uint64_t times[2] = {0, 0};
+    KernelRemoteRequest request = {.answerer = KERNEL_REMOTE_MEMORY, .op = KERNEL_REMOTE_CPU_TIME,
+                                   .target = pid, .address = (uint64_t)(uint32_t)tid, .length = sizeof(times)};
+    int64_t r = kernel_remote_call(task, &request, NULL, times, sizeof(times));
+    if (r < 0) return (int)r;
+    *user_ns = times[0];
+    *system_ns = times[1];
+    return 0;
+}
+
 // ---- The relay ----------------------------------------------------------------------------------
 
 // Bytes [request->address, + request->length) of `process`'s private /proc file, into `bytes`.
@@ -246,6 +259,18 @@ static void serve_for(KernelProcessTable *table, KernelTask *relay, int64_t host
             }
             out = n * sizeof(int32_t);
             result = (int64_t)n;
+        } else if (request.op == KERNEL_REMOTE_CPU_TIME) {
+            KernelCpuTime cpu = {0, 0};
+            int32_t tid = (int32_t)(uint32_t)request.address;
+            int err = tid ? kernel_process_task_cpu(process, tid, &cpu) : kernel_process_cpu(process, &cpu);
+            if (err) {
+                result = err;
+            } else {
+                uint64_t times[2] = {cpu.user_ns, cpu.system_ns};
+                memcpy(bytes, times, sizeof(times));
+                out = sizeof(times);
+                result = 0;
+            }
         }
         kernel_ptable_remote_answer(table, slot, &request, result, bytes, out);
     }
