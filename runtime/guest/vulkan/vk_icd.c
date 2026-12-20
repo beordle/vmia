@@ -462,6 +462,10 @@ typedef struct {
     int signaled;
 } VmiaFence;
 
+typedef struct {
+    int signaled;
+} VmiaEvent;
+
 // ---- Core Vulkan API entrypoints ----------------------------------------------------------------
 
 static VkResult vkCreateInstance_impl(const void *ci, const void *alloc, VmiaInstance **out) {
@@ -2360,6 +2364,9 @@ static VkResult vkQueueSubmit_impl(VmiaQueue *q, uint32_t count, const void *sub
                         }
                         break;
                     }
+                } else if (op->kind == 19) {
+                    VmiaEvent *ev = h64_to_ptr(op->src_off);
+                    if (ev) ev->signaled = (int)op->gx;
                 }
             }
         }
@@ -4229,15 +4236,71 @@ static void vkCmdDispatchBase_impl(VmiaCmdBuf *cb, uint32_t bx, uint32_t by, uin
     (void)bx; (void)by; (void)bz;
     vkCmdDispatch_impl(cb, gx, gy, gz);
 }
-static void vkCmdSetEvent_impl(VmiaCmdBuf *cb, VkHandle64 ev, uint32_t stage) { (void)cb; (void)ev; (void)stage; }
-static void vkCmdResetEvent_impl(VmiaCmdBuf *cb, VkHandle64 ev, uint32_t stage) { (void)cb; (void)ev; (void)stage; }
+static VkResult vkCreateEvent_impl(VmiaDevice *d, const void *ci, const void *alloc, VkHandle64 *out) {
+    (void)d; (void)ci; (void)alloc;
+    if (!out) return VK_ERROR_INITIALIZATION_FAILED;
+    VmiaEvent *ev = vk_alloc(sizeof(*ev));
+    if (!ev) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    ev->signaled = 0;
+    *out = ptr_to_h64(ev);
+    return VK_SUCCESS;
+}
+static void vkDestroyEvent_impl(VmiaDevice *d, VkHandle64 ev_h, const void *alloc) {
+    (void)d; (void)alloc;
+    VmiaEvent *ev = h64_to_ptr(ev_h);
+    if (ev) vk_free(ev);
+}
+static void vkCmdSetEvent_impl(VmiaCmdBuf *cb, VkHandle64 ev, uint32_t stage) {
+    (void)stage;
+    if (!cb || !ev) return;
+    VmiaRecordedOp *op = cb_push_op(cb);
+    if (!op) return;
+    op->kind = 19;
+    op->src_off = ev;
+    op->gx = 1;
+}
+static void vkCmdResetEvent_impl(VmiaCmdBuf *cb, VkHandle64 ev, uint32_t stage) {
+    (void)stage;
+    if (!cb || !ev) return;
+    VmiaRecordedOp *op = cb_push_op(cb);
+    if (!op) return;
+    op->kind = 19;
+    op->src_off = ev;
+    op->gx = 0;
+}
 static void vkCmdWaitEvents_impl(VmiaCmdBuf *cb, uint32_t ec, const VkHandle64 *ev, uint32_t sm, uint32_t dm, uint32_t mc, const void *mb, uint32_t bc, const void *bb, uint32_t ic, const void *ib) {
     (void)cb; (void)ec; (void)ev; (void)sm; (void)dm; (void)mc; (void)mb; (void)bc; (void)bb; (void)ic; (void)ib;
 }
-static VkResult vkGetEventStatus_impl(VmiaDevice *d, VkHandle64 ev) { (void)d; (void)ev; return VK_SUCCESS; }
-static VkResult vkSetEvent_impl(VmiaDevice *d, VkHandle64 ev) { (void)d; (void)ev; return VK_SUCCESS; }
-static VkResult vkResetEvent_impl(VmiaDevice *d, VkHandle64 ev) { (void)d; (void)ev; return VK_SUCCESS; }
-static void vkCmdExecuteCommands_impl(VmiaCmdBuf *cb, uint32_t cnt, const void *cbs) { (void)cb; (void)cnt; (void)cbs; }
+static VkResult vkGetEventStatus_impl(VmiaDevice *d, VkHandle64 ev_h) {
+    (void)d;
+    VmiaEvent *ev = h64_to_ptr(ev_h);
+    return (ev && ev->signaled) ? 3 /* VK_EVENT_SET */ : 4 /* VK_EVENT_RESET */;
+}
+static VkResult vkSetEvent_impl(VmiaDevice *d, VkHandle64 ev_h) {
+    (void)d;
+    VmiaEvent *ev = h64_to_ptr(ev_h);
+    if (ev) ev->signaled = 1;
+    return VK_SUCCESS;
+}
+static VkResult vkResetEvent_impl(VmiaDevice *d, VkHandle64 ev_h) {
+    (void)d;
+    VmiaEvent *ev = h64_to_ptr(ev_h);
+    if (ev) ev->signaled = 0;
+    return VK_SUCCESS;
+}
+static void vkCmdExecuteCommands_impl(VmiaCmdBuf *cb, uint32_t cnt, const void *cbs) {
+    if (!cb || !cbs || cnt == 0u) return;
+    VmiaCmdBuf *const *sec_list = (VmiaCmdBuf *const *)cbs;
+    for (uint32_t i = 0; i < cnt; ++i) {
+        VmiaCmdBuf *sec = sec_list[i];
+        if (!sec || sec->op_count == 0u) continue;
+        for (uint32_t j = 0; j < sec->op_count; ++j) {
+            VmiaRecordedOp *dst = cb_push_op(cb);
+            if (!dst) return;
+            *dst = sec->ops[j];
+        }
+    }
+}
 static void vkCmdSetDeviceMask_impl(VmiaCmdBuf *cb, uint32_t mask) { (void)cb; (void)mask; }
 static void vkTrimCommandPool_impl(VmiaDevice *d, VkHandle64 pool, uint32_t flags) { (void)d; (void)pool; (void)flags; }
 static VkResult vkGetPipelineCacheData_impl(VmiaDevice *d, VkHandle64 cache, size_t *sz, void *data) {
