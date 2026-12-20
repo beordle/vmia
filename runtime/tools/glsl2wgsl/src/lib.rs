@@ -5685,12 +5685,20 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                         naga::Expression::As { expr: qsize, kind: naga::ScalarKind::Float, convert: Some(4) },
                         naga::Span::UNDEFINED,
                     );
+                    let wrapped = new_exprs.append(
+                        naga::Expression::Math { fun: naga::MathFunction::Fract, arg: m_coord, arg1: None, arg2: None, arg3: None },
+                        naga::Span::UNDEFINED,
+                    );
                     let scaled = new_exprs.append(
-                        naga::Expression::Binary { op: naga::BinaryOperator::Multiply, left: m_coord, right: size_f },
+                        naga::Expression::Binary { op: naga::BinaryOperator::Multiply, left: wrapped, right: size_f },
+                        naga::Span::UNDEFINED,
+                    );
+                    let floored = new_exprs.append(
+                        naga::Expression::Math { fun: naga::MathFunction::Floor, arg: scaled, arg1: None, arg2: None, arg3: None },
                         naga::Span::UNDEFINED,
                     );
                     let icoord = new_exprs.append(
-                        naga::Expression::As { expr: scaled, kind: naga::ScalarKind::Sint, convert: Some(4) },
+                        naga::Expression::As { expr: floored, kind: naga::ScalarKind::Sint, convert: Some(4) },
                         naga::Span::UNDEFINED,
                     );
                     let new_h = new_exprs.append(
