@@ -2164,6 +2164,22 @@ static uint32_t vk_mtl_pixel_format(uint32_t mtl_fmt, uint32_t *out_bpp, uint32_
         if (out_bpp) *out_bpp = 8u;
         return VK_FORMAT_R16G16B16A16_SFLOAT;
     }
+    if (mtl_fmt == 13u) { if (out_bpp) *out_bpp = 1u; return 13u; } // R8Uint -> VK_FORMAT_R8_UINT
+    if (mtl_fmt == 14u) { if (out_bpp) *out_bpp = 1u; return 14u; } // R8Sint -> VK_FORMAT_R8_SINT
+    if (mtl_fmt == 23u) { if (out_bpp) *out_bpp = 2u; return 74u; } // R16Uint -> VK_FORMAT_R16_UINT
+    if (mtl_fmt == 24u) { if (out_bpp) *out_bpp = 2u; return 75u; } // R16Sint -> VK_FORMAT_R16_SINT
+    if (mtl_fmt == 33u) { if (out_bpp) *out_bpp = 2u; return 20u; } // RG8Uint -> VK_FORMAT_R8G8_UINT
+    if (mtl_fmt == 34u) { if (out_bpp) *out_bpp = 2u; return 21u; } // RG8Sint -> VK_FORMAT_R8G8_SINT
+    if (mtl_fmt == 53u) { if (out_bpp) *out_bpp = 4u; return 98u; } // R32Uint -> VK_FORMAT_R32_UINT
+    if (mtl_fmt == 54u) { if (out_bpp) *out_bpp = 4u; return 99u; } // R32Sint -> VK_FORMAT_R32_SINT
+    if (mtl_fmt == 63u) { if (out_bpp) *out_bpp = 4u; return 81u; } // RG16Uint -> VK_FORMAT_R16G16_UINT
+    if (mtl_fmt == 64u) { if (out_bpp) *out_bpp = 4u; return 82u; } // RG16Sint -> VK_FORMAT_R16G16_SINT
+    if (mtl_fmt == 73u) { if (out_bpp) *out_bpp = 4u; return 41u; } // RGBA8Uint -> VK_FORMAT_R8G8B8A8_UINT
+    if (mtl_fmt == 74u) { if (out_bpp) *out_bpp = 4u; return 42u; } // RGBA8Sint -> VK_FORMAT_R8G8B8A8_SINT
+    if (mtl_fmt == 103u) { if (out_bpp) *out_bpp = 8u; return 101u; } // RG32Uint -> VK_FORMAT_R32G32_UINT
+    if (mtl_fmt == 104u) { if (out_bpp) *out_bpp = 8u; return 102u; } // RG32Sint -> VK_FORMAT_R32G32_SINT
+    if (mtl_fmt == 123u) { if (out_bpp) *out_bpp = 16u; return 107u; } // RGBA32Uint -> VK_FORMAT_R32G32B32A32_UINT
+    if (mtl_fmt == 124u) { if (out_bpp) *out_bpp = 16u; return 108u; } // RGBA32Sint -> VK_FORMAT_R32G32B32A32_SINT
     if (mtl_fmt == 125u) { // MTLPixelFormatRGBA32Float
         if (out_bpp) *out_bpp = 16u;
         return 109u; // VK_FORMAT_R32G32B32A32_SFLOAT
