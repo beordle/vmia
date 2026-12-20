@@ -4312,10 +4312,32 @@ static int darwin_task_info(KernelTask *task, const DarwinPort *target, uint64_t
                             uint32_t sent, uint32_t capacity) {
     const GuestMemory *memory = task->process->memory;
     DarwinHostInfoRequest request;
-    if (sent != sizeof(request) || capacity < sizeof(DarwinTaskAuditReply))
+    if (sent != sizeof(request))
         return DARWIN_KERN_INVALID_ARGUMENT;
     if (guest_copy_in(memory, address, &request, sizeof(request))) return DARWIN_KERN_INVALID_ADDRESS;
+    if (request.flavor == 17) { // TASK_DYLD_INFO
+        typedef struct {
+            DarwinMachHeader header;
+            uint8_t ndr[8];
+            int32_t result;
+            uint32_t count;
+            uint32_t info[5]; // all_image_info_addr(8), all_image_info_size(8), all_image_info_format(4)
+            uint32_t trailer_type, trailer_size;
+        } DarwinTaskDyldReply;
+        if (request.count < 5 || capacity < sizeof(DarwinTaskDyldReply))
+            return DARWIN_KERN_INVALID_ARGUMENT;
+        DarwinTaskDyldReply reply = {
+            .header = {.bits = 18u << 8, .size = offsetof(DarwinTaskDyldReply, trailer_type),
+                       .local_port = local, .id = 3505},
+            .ndr = {[4] = 1}, .count = 5,
+            .info = {0, 0, 0, 0, 1u}, // TASK_DYLD_ALL_IMAGE_INFO_64 = 1
+            .trailer_size = 8,
+        };
+        return guest_copy_out(memory, address, &reply, sizeof(reply)) ?
+               DARWIN_KERN_INVALID_ADDRESS : DARWIN_KERN_SUCCESS;
+    }
     if (request.flavor != 15 || request.count < 8) return DARWIN_KERN_NOT_SUPPORTED; // TASK_AUDIT_TOKEN
+    if (capacity < sizeof(DarwinTaskAuditReply)) return DARWIN_KERN_INVALID_ARGUMENT;
 
     DarwinTaskAuditReply reply = {
         .header = {.bits = 18u << 8, .size = offsetof(DarwinTaskAuditReply, trailer_type),
