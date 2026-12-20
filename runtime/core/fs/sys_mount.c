@@ -71,7 +71,7 @@ static int64_t bind_mount(Instance *instance, KernelFiles *files, const GuestMem
     }
     if (flags & MS_REMOUNT) {
         error = *target.rest || !parent->bind_origin ? -LINUX_EINVAL
-                    : kernel_mount_space_remount(instance, parent->runtime_id, mount_flags(flags), 1);
+                    : kernel_mount_space_remount(instance, parent->runtime_id, mount_flags(flags), 1, NULL, 0);
         kernel_path_release(&target);
         if (!error) kernel_files_sync(files, instance);
         return error;
@@ -201,6 +201,38 @@ static int sandbox_mount_target(KernelFiles *files, const char *prefix) {
     return error > 0 ? -LINUX_EPERM : error;
 }
 
+// mount -o remount of a mount's root (MS_REMOUNT without MS_BIND), do_remount: the mount's flags
+// become those given; a procfs's options too (core/fs/proc_mount.c), the /proc every process starts
+// with included. Another file system's options stay as mounted.
+static int64_t remount(struct Instance *instance, KernelFiles *files, const GuestMemory *memory, const uint64_t args[6],
+                       uint64_t flags) {
+    if (!kernel_cred_capable(kernel_cred_current(), KERNEL_CAP_SYS_ADMIN)) return -LINUX_EPERM;
+    KernelPath path;
+    char prefix[sizeof(((KernelMount *)0)->prefix)];
+    int error = target_of(files, memory, args[1], KERNEL_PATH_FOLLOW, &path, prefix, sizeof(prefix));
+    if (error) return error;
+    const KernelMount *mount = path.mount;
+    int root = !*path.rest && !strcmp(prefix, mount->prefix);
+    kernel_path_release(&path);
+    if (!root) return -LINUX_EINVAL;
+    if ((error = sandbox_mount_target(files, prefix))) return error;
+    if (mount->ops != &kernel_procfs_ops) {
+        if (!mount->runtime_id) return -LINUX_EINVAL;
+        error = kernel_mount_space_remount(instance, mount->runtime_id, mount_flags(flags), 0, NULL, 0);
+        if (!error) kernel_files_sync(files, instance);
+        return error;
+    }
+    char *data = calloc(1, MOUNT_DATA_MAX + 1);
+    if (!data) return -LINUX_ENOMEM;
+    if (args[4]) {
+        error = guest_copy_string(memory, args[4], data, MOUNT_DATA_MAX + 1);
+        if (error == -LINUX_ENAMETOOLONG) error = -LINUX_EINVAL;
+    }
+    if (!error) error = kernel_procfs_remount(instance, files, mount, data, mount_flags(flags));
+    free(data);
+    return error;
+}
+
 int64_t kernel_sys_mount(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
     struct Instance *instance = instance_of_caller();
     uint64_t flags = args[3];
@@ -227,20 +259,7 @@ int64_t kernel_sys_mount(KernelFiles *files, const GuestMemory *memory, const ui
         return error;
     }
     if (flags & MS_MOVE) return -LINUX_EINVAL;
-    if (flags & MS_REMOUNT) {
-        // do_remount: the flags of the mount at its root; its file system's options stay as mounted.
-        if (!kernel_cred_capable(kernel_cred_current(), KERNEL_CAP_SYS_ADMIN)) return -LINUX_EPERM;
-        KernelPath path;
-        char prefix[sizeof(((KernelMount *)0)->prefix)];
-        int error = target_of(files, memory, args[1], KERNEL_PATH_FOLLOW, &path, prefix, sizeof(prefix));
-        if (error) return error;
-        error = *path.rest || !path.mount->runtime_id
-                    ? -LINUX_EINVAL
-                    : kernel_mount_space_remount(instance, path.mount->runtime_id, mount_flags(flags), 0);
-        kernel_path_release(&path);
-        if (!error) kernel_files_sync(files, instance);
-        return error;
-    }
+    if (flags & MS_REMOUNT) return remount(instance, files, memory, args, flags);
     const uint64_t known = MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_SYNCHRONOUS | MS_MANDLOCK | MS_DIRSYNC |
                            MS_NOSYMFOLLOW | MS_NOATIME | MS_NODIRATIME | MS_REC | MS_SILENT | MS_RELATIME |
                            MS_STRICTATIME | MS_LAZYTIME;

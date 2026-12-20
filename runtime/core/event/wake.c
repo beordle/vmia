@@ -338,11 +338,12 @@ static int doorbell(KernelWake *wake) {
     return index;
 }
 
-void kernel_wake_arm(KernelWake *wake, KernelWakePoint *point) {
+int kernel_wake_arm(KernelWake *wake, KernelWakePoint *point) {
     int index = doorbell(wake);
-    if (index < 0) return;
+    if (index < 0) return 0;
     uint64_t bit = (uint64_t)1 << (index % 64);
     if (!(atomic_load(&point->watchers[index / 64]) & bit)) atomic_fetch_or(&point->watchers[index / 64], bit);
+    return 1;
 }
 
 void kernel_wake_disarm(KernelWake *wake, KernelWakePoint *point) {

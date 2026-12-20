@@ -59,7 +59,7 @@ void kernel_transport_end(KernelTransportOp *op) {
         }
         kernel_ptable_unlock_word(&area->lock);
         if (!index) break;
-        if (kind == KERNEL_UNIX_RIGHT_LOCAL_DESC) guest_file_release((GuestFileDescription *)(uintptr_t)hold);
+        if (kind == KERNEL_FILE_RIGHT_LOCAL_DESC) guest_file_release((GuestFileDescription *)(uintptr_t)hold);
         else if (op->view->release_hold) op->view->release_hold(op->view->context, hold);
     }
     if (op->retired_rights && op->view->reap_descriptions)

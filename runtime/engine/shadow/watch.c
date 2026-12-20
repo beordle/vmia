@@ -31,7 +31,15 @@ struct ShadowSharedPage {
     uint64_t offset;
     uint64_t code_page;
     ShadowSharedPage *next;
+    // The object page's writable views are watched, as the memory is now (arm_shared). What could
+    // make that untrue takes the record away with it: a change of a mapping of the object, or a new
+    // mapping (shadow_watch_changed), a view released (fault, shadow_watch_release), every page
+    // released (shadow_watch_release_all, a host write scope).
+    uint8_t armed;
 };
+
+static void drop_object_page(ShadowWatch *w, KernelObjectId object, uint64_t offset, uint64_t in_page, uint64_t size,
+                             int forget);
 
 static uint64_t page_of(const ShadowWatch *w, uint64_t address) { return address & ~(w->page_size - 1); }
 
@@ -83,10 +91,7 @@ void shadow_watch_init(ShadowWatch *w, const ShadowWatchOps *ops, void *engine, 
 
 // The region of guest memory that holds `address`, or NULL.
 static const GuestRegion *region_at(const ShadowWatch *w, uint64_t address) {
-    const GuestMemory *memory = w->memory;
-    for (size_t i = 0; i < memory->region_count; ++i)
-        if (address - guest_region_at(memory, i)->start.value < guest_region_at(memory, i)->size) return guest_region_at(memory, i);
-    return NULL;
+    return guest_region_find(w->memory, address);
 }
 
 // The record of `page`, protected (or left released in a host write scope). NULL without memory, or
@@ -142,6 +147,9 @@ int shadow_watch_release(ShadowWatch *w, uint64_t page) {
         return 0;
     }
     if (!p->protected_) return 0;
+    // A view of shared code no longer watched: the object page's code goes with its records, as a
+    // write that releases it does (fault).
+    if (p->alias) drop_object_page(w, p->object, p->object_offset, 0, w->page_size, 1);
     if (protect(w, p, 1)) return -1;
     p->protected_ = 0;
     return 0;
@@ -301,15 +309,16 @@ static int arm_anonymous(ShadowWatch *w) {
     if (w->anonymous_armed || w->host_writers) return 0;
     const GuestMemory *memory = w->memory;
     size_t count = 0;
-    for (size_t i = 0; i < memory->region_count; ++i) count += !!(guest_region_at(memory, i)->permissions & GUEST_SHARED);
+    for (const GuestRegion *r = guest_region_next(memory, NULL); r; r = guest_region_next(memory, r))
+        count += !!(r->permissions & GUEST_SHARED);
     GuestRegion *list = realloc(w->anonymous_shared, (count ? count : 1) * sizeof(*list));
     if (!list) return -1;
     w->anonymous_shared = list;
     w->anonymous_shared_count = 0;
-    for (size_t i = 0; i < memory->region_count; ++i)
-        if (guest_region_at(memory, i)->permissions & GUEST_SHARED) {
+    for (const GuestRegion *r = guest_region_next(memory, NULL); r; r = guest_region_next(memory, r))
+        if (r->permissions & GUEST_SHARED) {
             assert(w->anonymous_shared_count < count); // the regions counted just above
-            list[w->anonymous_shared_count++] = *guest_region_at(memory, i);
+            list[w->anonymous_shared_count++] = *r;
         }
     protect_regions(w, list, w->anonymous_shared_count, 0);
     w->anonymous_armed = 1;
@@ -346,6 +355,8 @@ int shadow_watch_arm_shared(ShadowWatch *w, uint64_t address) {
     return result;
 }
 
+static int arm_views(ShadowWatch *w, KernelObjectId object, uint64_t offset);
+
 static int arm_shared(ShadowWatch *w, uint64_t address) {
     const GuestRegion *code = region_at(w, address);
     if (!code || !(code->permissions & GUEST_SHARED)) return 0;
@@ -357,6 +368,9 @@ static int arm_shared(ShadowWatch *w, uint64_t address) {
     ShadowSharedPage *s = *slot;
     while (s && !(s->code_page == page && s->offset == offset && kernel_object_same(s->object, code->object)))
         s = s->next;
+    // Each block of the page asks again; the walk below is done once (ShadowSharedPage.armed), not for
+    // every block: ART's JIT code is such a page, and its process has thousands of mappings.
+    if (s && s->armed) return 0;
     if (!s) {
         s = malloc(sizeof(*s));
         if (!s) return -1;
@@ -364,12 +378,24 @@ static int arm_shared(ShadowWatch *w, uint64_t address) {
         *slot = s;
         ++w->shared_count;
     }
-    // Its writable views, wherever they are mapped.
+    if (arm_views(w, code->object, offset)) {
+        // Not armed: the record goes, so that the next translation of the page tries again.
+        drop_object_page(w, code->object, offset, 0, w->page_size, 1);
+        return -1;
+    }
+    // In a host write scope nothing is protected (watch): armed only outside one.
+    s->armed = !w->host_writers;
+    return 0;
+}
+
+// Watches the writable views of (object, offset), wherever they are mapped: none where no view of the
+// object may be writable (core's count of its mappings, without a walk). 0, or -1 when one cannot be.
+static int arm_views(ShadowWatch *w, KernelObjectId object, uint64_t offset) {
     const GuestMemory *memory = w->memory;
-    for (size_t i = 0; i < memory->region_count; ++i) {
-        const GuestRegion *view = guest_region_at(memory, i);
+    if (!guest_object_refs(memory, object).writable) return 0;
+    for (const GuestRegion *view = guest_region_next(memory, NULL); view; view = guest_region_next(memory, view)) {
         if ((view->permissions & (GUEST_SHARED | GUEST_WRITE)) != (GUEST_SHARED | GUEST_WRITE) ||
-            !kernel_object_same(view->object, code->object) || offset < view->offset ||
+            !kernel_object_same(view->object, object) || offset < view->offset ||
             offset - view->offset >= view->size)
             continue;
         uint64_t alias = view->start.value + (offset - view->offset);
@@ -377,7 +403,7 @@ static int arm_shared(ShadowWatch *w, uint64_t address) {
         ShadowWatchPage *p = watch(w, alias, 1, &added);
         if (!p) return -1;
         p->alias = 1;
-        p->object = code->object;
+        p->object = object;
         p->object_offset = offset;
         p->burst = 0;
     }
@@ -530,10 +556,9 @@ void shadow_watch_changed(ShadowWatch *w, uint64_t start, uint64_t size, int res
         const GuestMemory *memory = w->memory;
         uint64_t covered = 0;
         int all = 0;
-        for (size_t i = 0; i < memory->region_count && !all; ++i) {
-            const GuestRegion *r = guest_region_at(memory, i);
+        for (const GuestRegion *r = guest_region_overlapping(memory, start, end, NULL); r && !all;
+             r = guest_region_overlapping(memory, start, end, r)) {
             uint64_t r_end = r->start.value + r->size;
-            if (r->start.value >= end || r_end <= start) continue;
             uint64_t lo = r->start.value > start ? r->start.value : start, hi = r_end < end ? r_end : end;
             covered += hi - lo;
             if (r->permissions & GUEST_SHARED) {

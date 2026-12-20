@@ -116,7 +116,9 @@
 #    (refactor/39-aot.md, section 10); Save and Load carry the page's shell and a counter to the
 #    native vmia and back (section 6.5); Share link uploads to the shared sessions' endpoint
 #    (embed/web/cloudflare/snapshots.mjs, its unit test first), the link restores the shell in another
-#    context and natively (section 6.7). First, the wisp.me homepage (website/, through its Worker)
+#    context and natively (section 6.7); the instance's screen (?gui-settings=screen=WxH,wayland=off,
+#    refactor/40-display.md section 8) shows tests/android/screen.c's framebuffer, a click and two
+#    touches reach its touchscreen (OUT_DIR/H/screen.png). First, the wisp.me homepage (website/, through its Worker)
 #    in Chromium at 390 and 1280 px, both languages, with no console error and nothing off its own
 #    origin (tests/website/home.mjs; it needs no VMIA_TEST_ROOTFS). Skipped without Node,
 #    VMIA_TEST_ROOTFS, Playwright (PLAYWRIGHT, default: Node's global playwright) or any of its browsers.
@@ -137,8 +139,9 @@
 #    paths, not the development level.
 # S  Windows x64 worker runs the guest smoke test under wine (tools/wine_smoke.sh), with
 #    the failures tests/windows/smoke_expected_failures.txt lists, the shared translation tests
-#    (tools/wine_share.sh), and the Windows host layer tests (tests/windows) run under wine.
-#    Skipped where wine is missing.
+#    (tools/wine_share.sh), and the Windows host layer tests (tests/windows) run under wine; where
+#    Xvfb is, the instance's screen (--gui=screen=) in a Win32 window, clicked through XTest
+#    (tests/windows/xscreen.py). Skipped where wine is missing.
 # N  Windows x64 worker sends guest sockets through SOCKS5 and HTTP CONNECT proxies under wine
 #    (tests/net/run.sh; L runs the same cases with the Linux worker). Skipped where wine or
 #    python3 is missing.
@@ -446,6 +449,14 @@ tests/ios/strcmp.c                  G
 tests/ios/loops.c                   G
 runtime/tools/build_macos.sh                    BGI
 runtime/tools/build_macos_rosetta.sh      G
+runtime/display/screen.*            BCJLHS
+runtime/display/png.*               BJL
+runtime/display/display_headless.*  BJL
+runtime/display/gui_linux.*         BJL
+runtime/display/gui.*               BCJLHS
+runtime/display/gui_win32.*         CS
+runtime/display/display_win32.*     CS
+runtime/display/display_wasm.*      BHV
 runtime/display/*                   BJ
 tests/core/*.c                      EJX
 tests/core/*.h                      EJX
@@ -463,6 +474,7 @@ tests/android/boot_kernel.c         I
 tests/android/cold_boot.py          I
 tests/android/boot_perf.py          I
 tests/android/test_cold_boot.py     I
+tests/android/screen.c              LHS
 tests/android/*                     L
 tests/cli/*.c                       EJ
 tests/cli/*                         E

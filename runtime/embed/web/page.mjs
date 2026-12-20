@@ -5,8 +5,10 @@
 //
 // With ?gui (or ?gui=COMMAND, words split at spaces) the page is a desktop instead
 // (refactor/40-display.md): the guest runs COMMAND (by default a weston desktop) with a Wayland
-// compositor, and its windows are drawn on a canvas that the worker draws on itself. Pointer, wheel
-// and keys go to the worker; the terminal shows what the guest writes. ?screen=webgl2 or 2d asks
+// compositor, and its windows are drawn on a canvas that the worker draws on itself. Pointer, wheel,
+// fingers and keys go to the worker; the terminal shows what the guest writes. ?gui-settings=SETTINGS
+// is --gui=SETTINGS: screen=WxH,wayland=off gives the guest a screen (/dev/fb0) and a touchscreen
+// over it instead of a Wayland display (refactor/40-display.md, section 8). ?screen=webgl2 or 2d asks
 // for that way of drawing first (else WebGPU, then WebGL2, then a 2D canvas). When the way it draws
 // is lost (a WebGPU device, a WebGL2 context), the worker asks for a new canvas (`need-canvas`) and
 // draws on it the next way: the input is taken on #screen, the canvas's container, which stays.
@@ -620,21 +622,40 @@ function startDesktop() {
   const {width, height, ratio} = screenSize();
   const canvas = offscreen(element.querySelector('canvas'));
   const prefer = query.get('screen') ? [query.get('screen'), 'webgpu', 'webgl2', '2d'] : undefined;
-  worker.postMessage({type: 'start', gui, gpu, audio, canvas, width, height, ratio, prefer, ...settings}, [canvas]);
+  // ?gui-settings=SETTINGS: --gui=SETTINGS (run_spec.h's run_gui_parse), as screen=480x800,wayland=off
+  // for a guest that draws on the instance's screen (/dev/fb0) and reads its touchscreen.
+  const guiSettings = query.get('gui-settings') || undefined;
+  worker.postMessage({type: 'start', gui, guiSettings, gpu, audio, canvas, width, height, ratio, prefer, ...settings},
+                     [canvas]);
   new ResizeObserver(() => worker.postMessage({type: 'screen', ...screenSize()})).observe(element);
   const at = event => {
     const rect = element.getBoundingClientRect();
     return {x: event.clientX - rect.left, y: event.clientY - rect.top};
   };
-  element.addEventListener('pointermove', event => worker.postMessage({type: 'pointer', ...at(event)}));
-  element.addEventListener('pointerleave', () => worker.postMessage({type: 'leave'}));
+  // A finger of a touchscreen is a finger, each by its pointerId (desktop.mjs, `touch`); the mouse
+  // and a pen are the pointer.
+  const touch = (event, phase) => worker.postMessage({type: 'touch', id: event.pointerId, phase, ...at(event)});
+  element.addEventListener('pointermove', event => {
+    if (event.pointerType === 'touch') touch(event, 'move');
+    else worker.postMessage({type: 'pointer', ...at(event)});
+  });
+  element.addEventListener('pointerleave', event => {
+    if (event.pointerType !== 'touch') worker.postMessage({type: 'leave'});
+  });
   element.addEventListener('pointerdown', event => {
     element.focus();
     element.setPointerCapture(event.pointerId);
+    if (event.pointerType === 'touch') return touch(event, 'down');
     worker.postMessage({type: 'pointer', ...at(event)});
     worker.postMessage({type: 'button', button: event.button, pressed: true});
   });
-  element.addEventListener('pointerup', event => worker.postMessage({type: 'button', button: event.button, pressed: false}));
+  element.addEventListener('pointerup', event => {
+    if (event.pointerType === 'touch') touch(event, 'up');
+    else worker.postMessage({type: 'button', button: event.button, pressed: false});
+  });
+  element.addEventListener('pointercancel', event => {
+    if (event.pointerType === 'touch') touch(event, 'cancel');
+  });
   element.addEventListener('contextmenu', event => event.preventDefault());
   element.addEventListener('wheel', event => {
     event.preventDefault();

@@ -58,7 +58,8 @@
 //     module's memory (B, G, R, A bytes; A is 255 without `alpha`), valid only during the call
 //
 // Input goes back with pointer(id, x, y), button(id, code, pressed), axis(id, axis, value),
-// leave(id), key(id, code, pressed, modifiers, locked), focus(id, focused), configure(id, width,
+// touch(id, touch, phase, x, y) (a finger of a touchscreen, `touch` its id, `phase` 'down', 'move',
+// 'up' or 'cancel'), leave(id), key(id, code, pressed, modifiers, locked), focus(id, focused), configure(id, width,
 // height, maximized, resizing), close(id) and clipboard(text): coordinates in the window's logical
 // pixels, codes Linux's evdev ones (BTN_LEFT 0x110, KEY_A 30), modifiers display_hal.h's bits.
 // screen(width, height, scale), before run, is the size of the screen the guest is told of.
@@ -73,6 +74,8 @@ import {
 } from './wasm_stream_instrument.mjs';
 import {parseDylinkSection, WasmDylinkContext} from './wasm_dylink.mjs';
 import {handleSharedFutex} from './native_wasm_mt_worker.mjs';
+
+const TOUCH_PHASES = {down: 0, move: 1, up: 2, cancel: 3}; // display_hal.h's DISPLAY_TOUCH_*
 
 function parseImportedMemoryLimits(bytes) {
   const buf = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
@@ -3899,6 +3902,8 @@ export class Vmia {
   button(id, code, pressed) { this.#display('button', id, code, pressed ? 1 : 0); }
   axis(id, axis, value) { this.#display('axis', id, axis, value); }
   leave(id) { this.#display('leave', id); }
+  // A finger of the page's touchscreen: `touch` its id from 'down' to 'up' or 'cancel'.
+  touch(id, touch, phase, x, y) { this.#display('touch', id, touch, TOUCH_PHASES[phase] ?? 3, x, y); }
   key(id, code, pressed, modifiers = 0, locked = 0) { this.#display('key', id, code, pressed ? 1 : 0, modifiers, locked); }
   focus(id, focused) { this.#display('focus', id, focused ? 1 : 0); }
   configure(id, width, height, maximized = false, resizing = false) {

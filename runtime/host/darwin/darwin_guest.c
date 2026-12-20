@@ -322,7 +322,7 @@ static _Thread_local DarwinGuestThread *current_thread;
 
 int32_t darwin_guest_thread_id(const KernelTask *thread) {
     KernelProcessTable *table = kernel_process_table(thread->process);
-    int32_t tid = kernel_ptable_add_thread(table, thread->process->pid, 0);
+    int32_t tid = kernel_ptable_add_thread(table, thread->process->pid, thread->tid, 0);
     if (tid < 0) return tid;
     int error = kernel_ptable_establish_cred(table, tid, kernel_task_cred(thread));
     if (error) kernel_ptable_remove_thread(table, tid);
@@ -821,7 +821,7 @@ static int prepare_program(KernelFiles *files, KernelProgram *program) {
 static int64_t exec_guest(KernelTask *caller, const uint64_t args[6], const DarwinSpawnRequest *set_exec) {
     KernelProgram program = {0};
     KernelFiles *files = caller->process->files;
-    int64_t result = kernel_exec_copy(files, current()->memory, args[0], args[1], args[2], &program.exec);
+    int64_t result = kernel_exec_copy(files, current()->memory, args[0], args[1], args[2], 8, &program.exec);
     if (!result)
         result = root.process.machine == GUEST_AARCH64
                      ? prepare_program(files, &program)

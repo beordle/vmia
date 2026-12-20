@@ -1,15 +1,22 @@
 // Linux/Android device ABI smoke test. Run inside the guest and on Android kernels with ashmem.
+#define _GNU_SOURCE
 #include <errno.h>
+#include <sched.h>
+#include <signal.h>
+#include <sys/syscall.h>
 #include <fcntl.h>
 #include <linux/android/binder.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -293,6 +300,80 @@ static void binder(int delay_reply) {
     close(fd);
 }
 
+// Files of every kind travel in a transaction, as in SCM_RIGHTS: a device the instance makes
+// (/dev/null), an eventfd and a host UDP socket. The receiver's descriptors are of the same open
+// files: the eventfd's count and the socket's queue are the sender's too.
+typedef struct {
+    struct binder_fd_object null, event, inet;
+} KindsParcel;
+
+static void binder_file_kinds(void) {
+    int fd = binder_open();
+    CHECK(ioctl(fd, BINDER_SET_CONTEXT_MGR, 0) == 0);
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        fd = binder_open();
+        int null = open("/dev/null", O_WRONLY | O_CLOEXEC);
+        int event = eventfd(5, EFD_CLOEXEC);
+        int inet = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+        CHECK(null >= 0 && event >= 0 && inet >= 0);
+        struct sockaddr_in address = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+        CHECK(!bind(inet, (struct sockaddr *)&address, sizeof(address)));
+        const KindsParcel parcel = {
+            .null = {.hdr.type = BINDER_TYPE_FD, .fd = (uint32_t)null},
+            .event = {.hdr.type = BINDER_TYPE_FD, .fd = (uint32_t)event},
+            .inet = {.hdr.type = BINDER_TYPE_FD, .fd = (uint32_t)inet},
+        };
+        const binder_size_t offsets[] = {offsetof(KindsParcel, null), offsetof(KindsParcel, event),
+                                         offsetof(KindsParcel, inet)};
+        struct binder_transaction_data tx = {.code = 22, .data_size = sizeof(parcel), .offsets_size = sizeof(offsets),
+                                              .data.ptr.buffer = (uintptr_t)&parcel,
+                                              .data.ptr.offsets = (uintptr_t)offsets};
+        binder_send(fd, BC_TRANSACTION, &tx, sizeof(tx));
+        binder_receive(fd, BR_REPLY, &tx);
+        CHECK(tx.data_size == 0);
+        binder_send(fd, BC_FREE_BUFFER, &tx.data.ptr.buffer, sizeof(tx.data.ptr.buffer));
+        uint64_t value;
+        CHECK(read(event, &value, sizeof(value)) == sizeof(value) && value == 7);
+        struct pollfd ready = {.fd = inet, .events = POLLIN};
+        char byte;
+        CHECK(poll(&ready, 1, 5000) == 1 && recv(inet, &byte, 1, 0) == 1 && byte == 'u');
+        _exit(0);
+    }
+    binder_send(fd, BC_ENTER_LOOPER, NULL, 0);
+    struct pollfd pfd = {.fd = fd, .events = POLLIN};
+    CHECK(poll(&pfd, 1, 5000) == 1 && (pfd.revents & POLLIN));
+    struct binder_transaction_data tx;
+    binder_receive(fd, BR_TRANSACTION, &tx);
+    CHECK(tx.code == 22 && tx.sender_pid == child && tx.data_size == sizeof(KindsParcel));
+    const KindsParcel *parcel = (const void *)(uintptr_t)tx.data.ptr.buffer;
+    CHECK(parcel->null.hdr.type == BINDER_TYPE_FD && parcel->event.hdr.type == BINDER_TYPE_FD &&
+          parcel->inet.hdr.type == BINDER_TYPE_FD);
+    int null = (int)parcel->null.fd, event = (int)parcel->event.fd, inet = (int)parcel->inet.fd;
+    CHECK(fcntl(null, F_GETFD) == FD_CLOEXEC && fcntl(event, F_GETFD) == FD_CLOEXEC &&
+          fcntl(inet, F_GETFD) == FD_CLOEXEC);
+    struct stat status;
+    CHECK(!fstat(null, &status) && S_ISCHR(status.st_mode) && status.st_rdev == makedev(1, 3));
+    CHECK((fcntl(null, F_GETFL) & O_ACCMODE) == O_WRONLY && write(null, "gone", 4) == 4);
+    uint64_t value;
+    CHECK(read(event, &value, sizeof(value)) == sizeof(value) && value == 5);
+    value = 7;
+    CHECK(write(event, &value, sizeof(value)) == sizeof(value));
+    struct sockaddr_in address;
+    socklen_t length = sizeof(address);
+    CHECK(!getsockname(inet, (struct sockaddr *)&address, &length) && address.sin_family == AF_INET &&
+          address.sin_port != 0 && address.sin_addr.s_addr == htonl(INADDR_LOOPBACK));
+    CHECK(sendto(inet, "u", 1, 0, (struct sockaddr *)&address, length) == 1);
+    CHECK(!close(null) && !close(event) && !close(inet));
+    binder_send(fd, BC_FREE_BUFFER, &tx.data.ptr.buffer, sizeof(tx.data.ptr.buffer));
+    tx = (struct binder_transaction_data){0};
+    binder_send(fd, BC_REPLY, &tx, sizeof(tx));
+    int child_status;
+    CHECK(waitpid(child, &child_status, 0) == child && child_status == 0);
+    close(fd);
+}
+
 typedef struct {
     unsigned char bytes[256];
     size_t at, size;
@@ -487,9 +568,230 @@ static void binder_thread_order(void) {
     CHECK(close(fd) == 0);
 }
 
+// The next command but BR_NOOP, BR_SPAWN_LOOPER and node notices; it acknowledges the notices.
+static uint32_t next_command(int fd, BinderReplies *replies, void *payload, size_t capacity) {
+    for (;;) {
+        if (replies->at == replies->size) {
+            replies->at = 0;
+            binder_exchange(fd, NULL, 0, replies->bytes, sizeof(replies->bytes), &replies->size);
+            CHECK(replies->size);
+        }
+        uint32_t command;
+        CHECK(replies->size - replies->at >= sizeof(command));
+        memcpy(&command, replies->bytes + replies->at, sizeof(command));
+        replies->at += sizeof(command);
+        size_t bytes = (command >> 16) & 0x3fff;
+        CHECK(bytes <= replies->size - replies->at);
+        const unsigned char *data = replies->bytes + replies->at;
+        replies->at += bytes;
+        if (command == BR_NOOP || command == BR_SPAWN_LOOPER || command == BR_RELEASE || command == BR_DECREFS)
+            continue;
+        if (command == BR_INCREFS || command == BR_ACQUIRE) {
+            binder_send(fd, command == BR_INCREFS ? BC_INCREFS_DONE : BC_ACQUIRE_DONE, data, bytes);
+            continue;
+        }
+        CHECK(bytes <= capacity);
+        if (bytes) memcpy(payload, data, bytes);
+        return command;
+    }
+}
+
+static struct binder_transaction_data expect_call(int fd, BinderReplies *replies, uint32_t command, uint32_t code) {
+    struct binder_transaction_data tx = {0};
+    uint32_t got = next_command(fd, replies, &tx, sizeof(tx));
+    if (got != command || (command == BR_TRANSACTION && tx.code != code))
+        fprintf(stderr, "Binder command %#x code %u, expected %#x code %u\n", got, tx.code, command, code);
+    CHECK(got == command && (command != BR_TRANSACTION || tx.code == code));
+    return tx;
+}
+
+static void expect_complete(int fd, BinderReplies *replies) {
+    CHECK(next_command(fd, replies, NULL, 0) == BR_TRANSACTION_COMPLETE);
+}
+
+static void free_call(int fd, const struct binder_transaction_data *tx) {
+    binder_send(fd, BC_FREE_BUFFER, &tx->data.ptr.buffer, sizeof(tx->data.ptr.buffer));
+}
+
+static void send_call(int fd, uint32_t command, uint32_t handle, uint32_t code, uint32_t flags,
+                      const void *objects, size_t size, const binder_size_t *offsets, size_t count) {
+    struct binder_transaction_data tx = {
+        .target.handle = handle, .code = code, .flags = flags, .data_size = size,
+        .offsets_size = count * sizeof(*offsets), .data.ptr.buffer = (uintptr_t)objects,
+        .data.ptr.offsets = (uintptr_t)offsets,
+    };
+    binder_send(fd, command, &tx, sizeof(tx));
+}
+
+// One-way calls to a node run one at a time: the next waits in the node's queue until the buffer
+// of the one before is freed, and then goes to the end of the process's todo (binder_free_buf), so
+// the order the buffers are freed in is the order the waiting calls come in.
+static void binder_async_order(void) {
+    int go[2];
+    CHECK(pipe(go) == 0);
+    int manager = binder_open();
+    CHECK(ioctl(manager, BINDER_SET_CONTEXT_MGR, 0) == 0);
+    binder_send(manager, BC_ENTER_LOOPER, NULL, 0);
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        int fd = binder_open();
+        BinderReplies replies = {0};
+        const struct flat_binder_object objects[] = {
+            {.hdr.type = BINDER_TYPE_BINDER, .binder = 0x51000, .cookie = 0x51001},
+            {.hdr.type = BINDER_TYPE_BINDER, .binder = 0x52000, .cookie = 0x52001},
+        };
+        const binder_size_t offsets[] = {0, sizeof(objects[0])};
+        send_call(fd, BC_TRANSACTION, 0, 1, 0, objects, sizeof(objects), offsets, 2);
+        expect_complete(fd, &replies);
+        struct binder_transaction_data tx = expect_call(fd, &replies, BR_REPLY, 0);
+        free_call(fd, &tx);
+        binder_send(fd, BC_ENTER_LOOPER, NULL, 0);
+        char phase;
+        CHECK(read(go[0], &phase, 1) == 1 && phase == 'g');
+        struct binder_transaction_data a1 = expect_call(fd, &replies, BR_TRANSACTION, 11);
+        CHECK(a1.target.ptr == 0x51000 && a1.cookie == 0x51001 && (a1.flags & TF_ONE_WAY));
+        // The second call to the first node waits for the first's buffer; the second node's runs.
+        struct binder_transaction_data b1 = expect_call(fd, &replies, BR_TRANSACTION, 21);
+        CHECK(b1.target.ptr == 0x52000 && b1.cookie == 0x52001);
+        struct pollfd ready = {.fd = fd, .events = POLLIN};
+        CHECK(replies.at == replies.size && poll(&ready, 1, 0) == 0);
+        free_call(fd, &b1);
+        free_call(fd, &a1);
+        struct binder_transaction_data b2 = expect_call(fd, &replies, BR_TRANSACTION, 22);
+        struct binder_transaction_data a2 = expect_call(fd, &replies, BR_TRANSACTION, 12);
+        CHECK(b2.target.ptr == 0x52000 && a2.target.ptr == 0x51000);
+        free_call(fd, &b2);
+        free_call(fd, &a2);
+        _exit(0);
+    }
+    BinderReplies replies = {0};
+    struct binder_transaction_data tx = expect_call(manager, &replies, BR_TRANSACTION, 1);
+    const struct flat_binder_object *objects = (const void *)(uintptr_t)tx.data.ptr.buffer;
+    CHECK(objects[0].hdr.type == BINDER_TYPE_HANDLE && objects[1].hdr.type == BINDER_TYPE_HANDLE);
+    uint32_t first = objects[0].handle, second = objects[1].handle;
+    send_call(manager, BC_REPLY, 0, 0, 0, NULL, 0, NULL, 0);
+    send_call(manager, BC_TRANSACTION, first, 11, TF_ONE_WAY, NULL, 0, NULL, 0);
+    send_call(manager, BC_TRANSACTION, first, 12, TF_ONE_WAY, NULL, 0, NULL, 0);
+    send_call(manager, BC_TRANSACTION, second, 21, TF_ONE_WAY, NULL, 0, NULL, 0);
+    send_call(manager, BC_TRANSACTION, second, 22, TF_ONE_WAY, NULL, 0, NULL, 0);
+    CHECK(write(go[1], "g", 1) == 1);
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && status == 0);
+    free_call(manager, &tx); // its handles held the nodes until now
+    CHECK(close(manager) == 0 && close(go[0]) == 0 && close(go[1]) == 0);
+}
+
+// A synchronous call back to a caller goes to the calling thread, ahead of older process work,
+// and a thread waiting for a reply takes no process work; replies unwind the transaction stacks
+// of both threads, the newest request first.
+static void binder_nested_order(void) {
+    int manager = binder_open();
+    CHECK(ioctl(manager, BINDER_SET_CONTEXT_MGR, 0) == 0);
+    binder_send(manager, BC_ENTER_LOOPER, NULL, 0);
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        int fd = binder_open();
+        BinderReplies replies = {0};
+        binder_send(fd, BC_ENTER_LOOPER, NULL, 0); // a looper, which a waiting caller is not
+        const struct flat_binder_object object = {.hdr.type = BINDER_TYPE_BINDER, .binder = 0x61000, .cookie = 0x61001};
+        const binder_size_t offset = 0;
+        send_call(fd, BC_TRANSACTION, 0, 1, 0, &object, sizeof(object), &offset, 1);   // T1
+        expect_complete(fd, &replies);
+        // The manager queued a one-way call (9) to this process, then called back (2): the
+        // callback is this thread's work; the one-way call waits until T1 is answered.
+        struct binder_transaction_data t2 = expect_call(fd, &replies, BR_TRANSACTION, 2);
+        CHECK(t2.target.ptr == 0x61000 && t2.cookie == 0x61001 && !(t2.flags & TF_ONE_WAY));
+        send_call(fd, BC_TRANSACTION, 0, 3, 0, NULL, 0, NULL, 0);                          // T3
+        expect_complete(fd, &replies);
+        struct binder_transaction_data reply = expect_call(fd, &replies, BR_REPLY, 0);
+        CHECK(reply.data_size == sizeof(uint32_t) && *(const uint32_t *)(uintptr_t)reply.data.ptr.buffer == 3);
+        free_call(fd, &reply);
+        free_call(fd, &t2);
+        const uint32_t answer2 = 2;
+        send_call(fd, BC_REPLY, 0, 0, 0, &answer2, sizeof(answer2), NULL, 0);
+        expect_complete(fd, &replies);
+        reply = expect_call(fd, &replies, BR_REPLY, 0);
+        CHECK(reply.data_size == sizeof(uint32_t) && *(const uint32_t *)(uintptr_t)reply.data.ptr.buffer == 1);
+        free_call(fd, &reply);
+        struct binder_transaction_data oneway = expect_call(fd, &replies, BR_TRANSACTION, 9);
+        CHECK(oneway.flags & TF_ONE_WAY);
+        free_call(fd, &oneway);
+        _exit(0);
+    }
+    BinderReplies replies = {0};
+    struct binder_transaction_data t1 = expect_call(manager, &replies, BR_TRANSACTION, 1);
+    const struct flat_binder_object *object = (const void *)(uintptr_t)t1.data.ptr.buffer;
+    CHECK(object->hdr.type == BINDER_TYPE_HANDLE);
+    uint32_t handle = object->handle;
+    send_call(manager, BC_TRANSACTION, handle, 9, TF_ONE_WAY, NULL, 0, NULL, 0);
+    send_call(manager, BC_TRANSACTION, handle, 2, 0, NULL, 0, NULL, 0);                  // T2
+    expect_complete(manager, &replies);
+    expect_complete(manager, &replies);
+    // T3 comes back to this thread, which waits for T2 with T1 on its stack: answer T3 first.
+    struct binder_transaction_data t3 = expect_call(manager, &replies, BR_TRANSACTION, 3);
+    free_call(manager, &t3);
+    const uint32_t answer3 = 3, answer1 = 1;
+    send_call(manager, BC_REPLY, 0, 0, 0, &answer3, sizeof(answer3), NULL, 0);
+    expect_complete(manager, &replies);
+    struct binder_transaction_data reply = expect_call(manager, &replies, BR_REPLY, 0);
+    CHECK(reply.data_size == sizeof(uint32_t) && *(const uint32_t *)(uintptr_t)reply.data.ptr.buffer == 2);
+    free_call(manager, &reply);
+    send_call(manager, BC_REPLY, 0, 0, 0, &answer1, sizeof(answer1), NULL, 0);
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && status == 0);
+    free_call(manager, &t1);
+    CHECK(close(manager) == 0);
+}
+
+// A Binder endpoint belongs to the open file description, as Linux's binder_proc: a child the
+// node's owner forks shares the description, and its exit (or its exec, which closes it) is not
+// the owner's death. Android's debuggerd handler forks so to dump a service's process, and the
+// service then answered as dead (servicemanager: "service 'media.audio_policy' died").
+static int binder_death_order_forks;
+
+// debuggerd's pseudothread: a thread with a table of its own (no CLONE_FILES) that closes every
+// descriptor in it, then exits. x86-64 only: the child runs without a libc thread.
+#if defined(__x86_64__)
+static volatile int pseudothread_tid;
+static char *const exit_now[] = {"/proc/self/exe", "--exit", NULL};
+__attribute__((used, noreturn)) void devices_pseudothread(void) {
+    // It closes every descriptor of its own table, then forks with no exit signal (clone(0)), and
+    // the child execs (crash_dump): the child's process has the thread's table, in which the
+    // process's Binder descriptor no longer is.
+    for (int fd = 0; fd < 1024; ++fd) syscall(SYS_close, fd);
+    long child = syscall(SYS_clone, 0L, 0L, 0L, 0L, 0L);
+    if (!child) {
+        syscall(SYS_execve, exit_now[0], exit_now, NULL);
+        syscall(SYS_exit_group, 127);
+    }
+    if (child > 0) syscall(SYS_wait4, child, NULL, __WCLONE, NULL);
+    syscall(SYS_exit, 0);
+    __builtin_unreachable();
+}
+static void close_all_in_pseudothread(void) {
+    enum { STACK = 64 << 10 };
+    static char stack[STACK] __attribute__((aligned(16)));
+    pseudothread_tid = 1;
+    unsigned long flags = CLONE_VM | CLONE_THREAD | CLONE_SIGHAND | CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID;
+    long ret;
+    register long r10 __asm__("r10") = (long)&pseudothread_tid;
+    register long r8 __asm__("r8") = 0;
+    __asm__ volatile("syscall\n test %%rax, %%rax\n jnz 1f\n xor %%ebp, %%ebp\n call devices_pseudothread\n 1:"
+                     : "=a"(ret)
+                     : "a"(SYS_clone), "D"(flags), "S"(stack + STACK), "d"(0L), "r"(r10), "r"(r8)
+                     : "rcx", "r11", "memory");
+    CHECK(ret > 0);
+    while (pseudothread_tid) syscall(SYS_futex, &pseudothread_tid, 0 /* FUTEX_WAIT */, pseudothread_tid, NULL, NULL, 0);
+}
+#else
+static void close_all_in_pseudothread(void) {}
+#endif
+
 static void binder_death_order(void) {
-    int gate[2];
-    CHECK(pipe(gate) == 0);
+    int gate[2], back[2];
+    CHECK(pipe(gate) == 0 && pipe(back) == 0);
     int manager = binder_open();
     CHECK(ioctl(manager, BINDER_SET_CONTEXT_MGR, 0) == 0);
     pid_t child = fork();
@@ -507,6 +809,21 @@ static void binder_death_order(void) {
         binder_send(fd, BC_TRANSACTION, &tx, sizeof(tx));
         char done;
         CHECK(read(gate[0], &done, 1) == 1 && done == 'x');
+        if (binder_death_order_forks) {
+            // A plain fork, then a child sharing the descriptor table (CLONE_FILES), as debuggerd's
+            // create_vm_process makes one, where the platform runs that; then its pseudothread.
+            pid_t grandchild = fork();
+            if (!grandchild) _exit(0);
+            int status;
+            CHECK(grandchild > 0 && waitpid(grandchild, &status, 0) == grandchild && status == 0);
+            long shared = syscall(SYS_clone, (long)(CLONE_FILES | SIGCHLD), 0L, 0L, 0L, 0L);
+            if (!shared) _exit(0);
+            CHECK(shared > 0 || shared == -1);
+            if (shared > 0) CHECK(waitpid((pid_t)shared, &status, 0) == shared && status == 0);
+            close_all_in_pseudothread();
+            CHECK(write(back[1], "y", 1) == 1); // the manager looks for a death now
+            CHECK(read(gate[0], &done, 1) == 1 && done == 'z');
+        }
         _exit(0);
     }
 
@@ -525,6 +842,13 @@ static void binder_death_order(void) {
     memcpy(notification + sizeof(handle), &cookie, sizeof(cookie));
     binder_send(manager, BC_REQUEST_DEATH_NOTIFICATION, notification, sizeof(notification));
     CHECK(write(gate[1], "x", 1) == 1);
+    if (binder_death_order_forks) {
+        char seen_y;
+        CHECK(read(back[0], &seen_y, 1) == 1 && seen_y == 'y');
+        struct pollfd quiet = {.fd = manager, .events = POLLIN};
+        CHECK(poll(&quiet, 1, 200) == 0); // no BR_DEAD_BINDER: the owner lives
+        CHECK(write(gate[1], "z", 1) == 1);
+    }
     int status;
     CHECK(waitpid(child, &status, 0) == child && status == 0);
 
@@ -538,6 +862,7 @@ static void binder_death_order(void) {
     CHECK(seen == cookie);
     CHECK(close(manager) == 0);
     CHECK(close(gate[0]) == 0 && close(gate[1]) == 0);
+    CHECK(close(back[0]) == 0 && close(back[1]) == 0);
 }
 
 static void binder_trace(void) {
@@ -571,13 +896,21 @@ static void binder_trace(void) {
 }
 
 int main(int argc, char **argv) {
-    ashmem();
+    if (argc > 1 && !strcmp(argv[1], "--exit")) return 0; // devices_pseudothread's child
+    // --binder: the Binder checks alone (runtime/tools/wine_smoke.sh, where ashmem's purge fails).
+    if (argc < 2 || strcmp(argv[1], "--binder")) ashmem();
     binder(argc > 1 && !strcmp(argv[1], "--delay-reply"));
+    binder_file_kinds();
     binder_refs();
     binder_capacity();
     binder_thread_order();
+    binder_async_order();
+    binder_nested_order();
+    binder_death_order();
+    binder_death_order_forks = 1;
     binder_death_order();
     if (argc > 1 && !strcmp(argv[1], "--check-trace")) binder_trace();
-    puts("android devices: ashmem and binder round trip passed");
+    puts(argc > 1 && !strcmp(argv[1], "--binder") ? "android devices: binder round trip passed"
+                                                    : "android devices: ashmem and binder round trip passed");
     return 0;
 }

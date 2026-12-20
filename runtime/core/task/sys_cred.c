@@ -7,6 +7,7 @@
 #include "core/instance/instance.h"
 #include "core/task/vfork.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 // ---- Where credentials live -----------------------------------------------------------------------
@@ -113,26 +114,91 @@ void kernel_cred_adopt(KernelTask *task) {
     }
 }
 
-// A file's capabilities count when their root id is root of the caller's user namespace or of
-// the initial one (rootid_owns_currentns; the namespaces between are not looked at).
-static int fcaps_count(const KernelTask *task, const KernelFileCaps *fcaps) {
-    return !fcaps->rootid || fcaps->rootid == kernel_cred_canonical_id(task, KERNEL_UID_MAP, 0);
+// The program's stat as `task`'s user namespace sees it: a set-ID bit whose id it does not map
+// does not count.
+static const KernelStat *exec_view(KernelTask *task, const KernelStat *file, KernelStat *status) {
+    if (!file || !kernel_task_cred(task)->user_namespace) return file;
+    *status = *file;
+    if (translate_id(task, KERNEL_UID_MAP, status->uid, 1) == UINT32_MAX) status->mode &= ~04000u;
+    if (translate_id(task, KERNEL_GID_MAP, status->gid, 1) == UINT32_MAX) status->mode &= ~02000u;
+    return status;
 }
 
-void kernel_cred_on_exec(KernelTask *task, const KernelStat *file, const KernelFileCaps *fcaps, int nosuid) {
+int kernel_cred_exec_check(KernelTask *task, const KernelStat *file, int nosuid, const KernelFileCaps *caps) {
+    KernelCredentials cred = *kernel_task_cred(task);
+    KernelStat status;
+    int secure = 0;
+    return kernel_cred_exec(&cred, exec_view(task, file, &status), caps, kernel_cred_canonical_id(task, KERNEL_UID_MAP, 0),
+                            nosuid, &secure);
+}
+
+void kernel_cred_on_exec(KernelTask *task, const KernelStat *file, int nosuid, const KernelFileCaps *caps) {
     KernelCredentials cred = *kernel_task_cred(task);
     int secure = 0;
-    if (fcaps && !fcaps_count(task, fcaps)) fcaps = NULL;
     KernelStat status;
-    if (file && cred.user_namespace) {
-        status = *file;
-        if (translate_id(task, KERNEL_UID_MAP, status.uid, 1) == UINT32_MAX) status.mode &= ~04000u;
-        if (translate_id(task, KERNEL_GID_MAP, status.gid, 1) == UINT32_MAX) status.mode &= ~02000u;
-        file = &status;
-    }
-    kernel_cred_exec(&cred, file, fcaps, kernel_cred_canonical_id(task, KERNEL_UID_MAP, 0), nosuid, &secure);
+    // kernel_cred_exec_check said yes; should it not now, the file runs without its capabilities.
+    if (kernel_cred_exec(&cred, exec_view(task, file, &status), caps, kernel_cred_canonical_id(task, KERNEL_UID_MAP, 0),
+                         nosuid, &secure))
+        (void)kernel_cred_exec(&cred, exec_view(task, file, &status), NULL,
+                               kernel_cred_canonical_id(task, KERNEL_UID_MAP, 0), nosuid, &secure);
     task->secure_exec = secure;
     kernel_cred_commit(task, &cred);
+}
+
+// ---- File capabilities (security.capability) -------------------------------------------------------
+
+// rootid_owns_currentns, for `task`.
+static int root_owns(const KernelTask *task, uint32_t rootid) {
+    KernelUserNamespaceId ns = kernel_task_cred(task)->user_namespace;
+    if (!ns) return rootid == 0;
+    KernelProcessTable *table = kernel_process_table(task->process);
+    if (!table) return 0;
+    kernel_ptable_lock_word(table, &table->records->lock);
+    int owns = kernel_userns_root_owns(&table->records->user_namespaces, ns, rootid);
+    kernel_ptable_unlock_word(&table->records->lock);
+    return owns;
+}
+
+int kernel_cred_file_caps(KernelTask *task, const void *value, size_t size, KernelFileCaps *out) {
+    int error = kernel_fcaps_read(value, size, out);
+    if (error) return error;
+    return root_owns(task, out->rootid);
+}
+
+// capable_wrt_inode_uidgid(CAP_SETFCAP): the capability in the caller's user namespace, and the
+// file's owner and group mapped there.
+static int may_set_caps(KernelTask *task, const KernelStat *file) {
+    if (!kernel_cred_effective_cap(kernel_task_cred(task), KERNEL_CAP_SETFCAP)) return 0;
+    return translate_id(task, KERNEL_UID_MAP, file->uid, 1) != UINT32_MAX &&
+           translate_id(task, KERNEL_GID_MAP, file->gid, 1) != UINT32_MAX;
+}
+
+int kernel_cred_file_caps_set(KernelTask *task, const KernelStat *file, unsigned char *value, size_t *size) {
+    KernelFileCaps caps;
+    if (kernel_fcaps_decode(value, *size, &caps)) return -LINUX_EINVAL;
+    if (!may_set_caps(task, file)) return -LINUX_EPERM;
+    // The initial user namespace's root writes revision 2 as it is.
+    if (*size == KERNEL_FCAPS_SIZE_V2 && !kernel_task_cred(task)->user_namespace) return 0;
+    // The rootid the caller names (0 for revision 2) is its namespace's: the file keeps it canonical.
+    uint32_t rootid = kernel_cred_canonical_id(task, KERNEL_UID_MAP, caps.rootid);
+    if (rootid == UINT32_MAX) return -LINUX_EINVAL;
+    *size = kernel_fcaps_encode(&caps, 0, rootid, value);
+    return 0;
+}
+
+int kernel_cred_file_caps_remove(KernelTask *task, const KernelStat *file) {
+    return may_set_caps(task, file) ? 0 : -LINUX_EPERM;
+}
+
+int64_t kernel_cred_file_caps_get(KernelTask *task, unsigned char *value, size_t size) {
+    KernelFileCaps caps;
+    // Revision 1, or no revision: cap_inode_getsecurity's EINVAL.
+    if (kernel_fcaps_decode(value, size, &caps)) return -LINUX_EINVAL;
+    // A root the reader maps, other than its own root, is shown as revision 3 with that uid.
+    uint32_t mapped = translate_id(task, KERNEL_UID_MAP, caps.rootid, 1);
+    if (mapped != UINT32_MAX && mapped != 0) return (int64_t)kernel_fcaps_encode(&caps, 0, mapped, value);
+    if (!root_owns(task, caps.rootid)) return -LINUX_EOVERFLOW;
+    return (int64_t)kernel_fcaps_encode(&caps, 1, 0, value);
 }
 
 // ---- Ids ------------------------------------------------------------------------------------------
@@ -239,39 +305,63 @@ int64_t kernel_sys_setfsgid(KernelTask *task, uint64_t fsgid) {
 }
 
 int64_t kernel_sys_getgroups(KernelTask *task, uint64_t size, uint64_t list) {
-    const KernelCredentials *cred = kernel_task_cred(task);
-    if (cred->ngroups > KERNEL_CRED_GROUPS) return -LINUX_EINVAL;
+    const uint32_t *groups;
+    uint32_t count = kernel_cred_groups(kernel_task_cred(task), &groups);
     if ((int32_t)size < 0) return -LINUX_EINVAL;
-    if (!size) return cred->ngroups;
-    if ((uint32_t)size < cred->ngroups) return -LINUX_EINVAL;
-    uint32_t groups[KERNEL_CRED_GROUPS];
-    for (uint32_t i = 0; i < cred->ngroups; ++i) groups[i] = kernel_cred_guest_id(task, KERNEL_GID_MAP, cred->groups[i]);
-    if (cred->ngroups && guest_copy_out(task->process->memory, list, groups, cred->ngroups * sizeof(uint32_t)))
-        return -LINUX_EFAULT;
-    return cred->ngroups;
+    if (!size) return count;
+    if ((uint32_t)size < count) return -LINUX_EINVAL;
+    // In the guest's ids, a block at a time.
+    enum { BLOCK = 256 };
+    uint32_t block[BLOCK];
+    for (uint32_t done = 0; done < count;) {
+        uint32_t step = count - done < BLOCK ? count - done : BLOCK;
+        for (uint32_t i = 0; i < step; ++i) block[i] = kernel_cred_guest_id(task, KERNEL_GID_MAP, groups[done + i]);
+        if (guest_copy_out(task->process->memory, list + (uint64_t)done * sizeof(uint32_t), block, step * sizeof(uint32_t)))
+            return -LINUX_EFAULT;
+        done += step;
+    }
+    return count;
 }
 
 int64_t kernel_sys_setgroups(KernelTask *task, uint64_t size, uint64_t list) {
-    if ((int32_t)size < 0 || (uint32_t)size > 65536) return -LINUX_EINVAL; // NGROUPS_MAX
+    if ((int32_t)size < 0 || (uint32_t)size > KERNEL_NGROUPS_MAX) return -LINUX_EINVAL;
     const KernelCredentials *current = kernel_task_cred(task);
     if (!kernel_cred_effective_cap(current, KERNEL_CAP_SETGID)) return -LINUX_EPERM;
+    KernelProcessTable *table = kernel_process_table(task->process);
     if (current->user_namespace) {
-        KernelProcessTable *table = kernel_process_table(task->process);
         if (!table) return -LINUX_EPERM;
         kernel_ptable_lock_word(table, &table->records->lock);
         int allowed = kernel_userns_may_setgroups(&table->records->user_namespaces, current->user_namespace);
         kernel_ptable_unlock_word(&table->records->lock);
         if (!allowed) return -LINUX_EPERM;
     }
-    uint32_t groups[KERNEL_CRED_GROUPS];
-    if (size > KERNEL_CRED_GROUPS) return -LINUX_EINVAL;
-    if (size && guest_copy_in(task->process->memory, list, groups, (size_t)size * sizeof(uint32_t)))
-        return -LINUX_EFAULT;
-    for (size_t i = 0; i < size; ++i) {
+    uint32_t inline_groups[KERNEL_CRED_GROUPS_INLINE];
+    uint32_t *groups = size <= KERNEL_CRED_GROUPS_INLINE ? inline_groups : malloc((size_t)size * sizeof(uint32_t));
+    if (!groups) return -LINUX_ENOMEM;
+    int64_t error = 0;
+    if (size && guest_copy_in(task->process->memory, list, groups, (size_t)size * sizeof(uint32_t))) error = -LINUX_EFAULT;
+    for (size_t i = 0; !error && i < size; ++i) {
         groups[i] = kernel_cred_canonical_id(task, KERNEL_GID_MAP, groups[i]);
-        if (groups[i] == UINT32_MAX) return -LINUX_EINVAL;
+        if (groups[i] == UINT32_MAX) error = -LINUX_EINVAL;
     }
-    CHANGE(task, kernel_cred_setgroups(&cred, groups, (size_t)size));
+    KernelCredentials cred = *current;
+    if (!error && size <= KERNEL_CRED_GROUPS_INLINE) {
+        error = kernel_cred_setgroups(&cred, groups, (size_t)size);
+        if (!error) kernel_cred_commit(task, &cred);
+    } else if (!error) {
+        // More than the credentials keep: a list of the instance's, which the thread's record
+        // retains as the credentials are committed, and this call's own reference then goes.
+        uint32_t handle = 0;
+        kernel_cred_sort_groups(groups, (size_t)size);
+        // Without a record to hold it (a host without a table), there is nowhere to keep it.
+        error = table && task->tid > 0 ? kernel_ptable_group_list_add(table, groups, (uint32_t)size, &handle)
+                                       : -LINUX_ENOMEM;
+        if (!error) error = kernel_cred_set_group_list(&cred, handle, (uint32_t)size);
+        if (!error) kernel_cred_commit(task, &cred);
+        if (handle) kernel_ptable_group_list_release(table, handle);
+    }
+    if (groups != inline_groups) free(groups);
+    return error;
 }
 
 // ---- Capabilities ---------------------------------------------------------------------------------

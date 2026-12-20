@@ -124,9 +124,12 @@ int kernel_broker_release_own(KernelBroker *broker, int64_t id) {
     return kernel_broker_hold_release(&broker->holds, broker->host, broker->context, id);
 }
 
-int kernel_broker_gone(KernelBroker *broker, int64_t host, int status, uint64_t user_ns, uint64_t system_ns) {
-    kernel_instance_process_gone(broker->instance, host, status, user_ns, system_ns);
-    return host == broker->first;
+int kernel_broker_gone(KernelBroker *broker, int64_t host, int *status, uint64_t user_ns, uint64_t system_ns) {
+    kernel_instance_process_gone(broker->instance, host, *status, user_ns, system_ns);
+    if (host != broker->first) return 0;
+    int reboot = broker->instance->processes ? kernel_ptable_rebooted(broker->instance->processes) : 0;
+    if (reboot) *status = reboot; // a wait status: killed by that signal, without a core
+    return 1;
 }
 
 void kernel_broker_end_members(KernelBroker *broker, void (*end)(void *context, int64_t host), void *context) {

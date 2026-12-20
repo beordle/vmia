@@ -234,17 +234,17 @@ int guest_copy_string(const GuestMemory *memory, uint64_t address, char *out, si
     return size == capacity ? -LINUX_ENAMETOOLONG : -LINUX_EFAULT;
 }
 
-int guest_copy_string_vector(const GuestMemory *memory, uint64_t address, char **vector, size_t slots,
-                             char **cursor, size_t *remaining, size_t *count) {
+int guest_copy_string_vector(const GuestMemory *memory, uint64_t address, size_t pointer_bytes, char **vector,
+                             size_t slots, char **cursor, size_t *remaining, size_t *count) {
     *count = 0;
     if (!address) return 0;
     for (size_t index = 0; index < slots; ++index) {
-        uint64_t pointer;
-        GuestAddress item = {address + index * sizeof(pointer)};
+        uint64_t pointer = 0; // little-endian: a 4-byte pointer is its low half
+        GuestAddress item = {address + index * pointer_bytes};
         if (item.value < address ||
-            guest_memory_prefix(memory, item, sizeof(pointer), GUEST_READ) != sizeof(pointer))
+            guest_memory_prefix(memory, item, pointer_bytes, GUEST_READ) != pointer_bytes)
             return -LINUX_EFAULT;
-        guest_memory_read(memory, item.value, &pointer, sizeof(pointer));
+        guest_memory_read(memory, item.value, &pointer, pointer_bytes);
         if (!pointer) {
             *count = index;
             return 0;

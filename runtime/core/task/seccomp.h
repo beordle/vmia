@@ -11,6 +11,8 @@ void kernel_seccomp_after_fork(KernelProcess *process, KernelTask *survivor);
 
 int64_t kernel_seccomp(KernelTask *task, uint32_t operation, uint32_t flags, uint64_t address);
 int kernel_seccomp_mode(const KernelTask *task);
+// How many filters the thread runs under (/proc/PID/status's Seccomp_filters, Linux's filter_count).
+unsigned kernel_seccomp_filters(const KernelTask *task);
 
 // Called on entry before dispatch, including worker fast paths. On rejection the result
 // takes the ordinary syscall exit path, so a synchronous SIGSYS can still enter its handler.

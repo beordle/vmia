@@ -1,4 +1,5 @@
 #include "syscall_table.h"
+#include "core/syscall_ia32.h"
 
 // Every system call core/syscall.c dispatches, once, by name:
 //   BOTH(name, x86-64 number, aarch64 number, lock class, flags)
@@ -184,6 +185,7 @@
     BOTH(process_vm_writev, 311, 271, MMR, BLOCK)                                  \
     BOTH(waitid, 247, 95, PATH, BLOCK)                                             \
     BOTH(uname, 63, 160, MMR, 0)                                                   \
+    BOTH(personality, 135, 92, NONE, 0)                                            \
     X86(getrlimit, 97, MMR, 0)                                                     \
     X86(setrlimit, 160, MMR, 0)                                                    \
     A64(getrlimit, 163, MMR, 0)                                                    \
@@ -202,6 +204,7 @@
     A64(fadvise64, 223, FILE, 0)                                                   \
     BOTH(tee, 276, 77, FILE, BLOCK)                                                \
     X86(arch_prctl, 158, MMR, 0)                                                   \
+    X86(modify_ldt, 154, MMR, 0)                                                   \
     BOTH(set_tid_address, 218, 96, MMR, 0)                                         \
     BOTH(set_robust_list, 273, 99, MMR, 0)                                         \
     BOTH(get_robust_list, 274, 100, MMR, 0)                                        \
@@ -243,12 +246,13 @@
     BOTH(sched_getaffinity, 204, 123, MMR, 0)                                      \
     BOTH(sched_yield, 24, 124, NONE, 0)                                            \
     BOTH(getcpu, 309, 168, MMR, 0)                                                 \
-    BOTH(personality, 135, 92, NONE, 0)                                            \
     BOTH(readahead, 187, 213, FILE, 0)                                             \
     BOTH(sched_get_priority_max, 146, 125, NONE, 0)                                \
     BOTH(sched_get_priority_min, 147, 126, NONE, 0)                                \
     BOTH(setpriority, 141, 140, NONE, 0)                                           \
     BOTH(getpriority, 140, 141, NONE, 0)                                           \
+    BOTH(syslog, 103, 116, MMR, BLOCK)                                             \
+    BOTH(reboot, 169, 142, MMR, 0)                                                 \
     BOTH(msgget, 68, 186, MMR, 0)                                                  \
     BOTH(msgctl, 71, 187, MMR, 0)                                                  \
     BOTH(msgrcv, 70, 188, MMR, BLOCK)                                              \
@@ -282,6 +286,8 @@
     BOTH(clock_gettime, 228, 113, MMR, 0)                                          \
     BOTH(clock_getres, 229, 114, MMR, 0)                                           \
     BOTH(clock_nanosleep, 230, 115, MMR, BLOCK)                                    \
+    BOTH(clock_settime, 227, 112, MMR, 0)                                          \
+    BOTH(settimeofday, 164, 170, MMR, 0)                                           \
     BOTH(futex, 202, 98, NONE, BLOCK) /* see above */                              \
     /* Signals */                                                                  \
     BOTH(rt_sigaction, 13, 134, SIGNAL, 0)                                         \
@@ -319,6 +325,8 @@ static const KernelSyscallInfo x86_64_syscalls[SYSCALL_NUMBERS] = {SYSCALLS(BOTH
 static const KernelSyscallInfo aarch64_syscalls[SYSCALL_NUMBERS] = {SYSCALLS(BOTH_A64, SKIP, ONE)};
 
 KernelSyscallInfo kernel_syscall_info(GuestMachine machine, uint64_t number) {
+    // IA-32's calls are the x86-64 calls Linux's IA32_EMULATION makes of them (core/syscall_ia32.c).
+    if (machine == GUEST_I386) machine = GUEST_X86_64, number = kernel_ia32_x86_number(number);
     if (number >= SYSCALL_NUMBERS) return (KernelSyscallInfo){0};
     return machine == GUEST_X86_64 ? x86_64_syscalls[number] : aarch64_syscalls[number];
 }

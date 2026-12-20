@@ -25,6 +25,7 @@
 #include "listing.h"
 #include "../abi_wire.h"
 #include "core/fs/dcache.h"
+#include "core/task/cred.h"
 #include "../linux_errno.h"
 
 #include <assert.h>
@@ -975,6 +976,23 @@ static int copy_attributes(const KernelOverlayFs *fs, KernelFsNode dir, const ch
     return error == -LINUX_EOPNOTSUPP ? 0 : error;
 }
 
+// The capabilities (security.capability) of lower file `name` in `from`, layer `layer`, onto its copy
+// `copy` in upper directory `dir`, as Linux's copy-up copies a file's attributes: a program keeps
+// them through a chmod or a chown of a later layer's. Other attributes are not copied yet
+// (refactor/90-known-defects.md). An upper layer that keeps no attributes takes the copy without them.
+static int copy_file_caps(const KernelOverlayFs *fs, unsigned layer, KernelFsNode from, const char *name,
+                          KernelFsNode dir, const char *copy) {
+    const KernelFsLayer *source = layer_of(fs, layer), *at = upper(fs);
+    unsigned char value[64];
+    int64_t got = source->ops->getxattr
+                      ? source->ops->getxattr(source->fs, from, name, 1, KERNEL_FCAPS_XATTR, value, sizeof(value))
+                      : -LINUX_EOPNOTSUPP;
+    if (got < 0) return got == -LINUX_ENODATA || got == -LINUX_EOPNOTSUPP ? 0 : (int)got;
+    int error = at->ops->setxattr ? at->ops->setxattr(at->fs, dir, copy, 1, KERNEL_FCAPS_XATTR, value, (size_t)got, 0)
+                                  : -LINUX_EOPNOTSUPP;
+    return error == -LINUX_EOPNOTSUPP ? 0 : error;
+}
+
 // Makes directory `name` of upper directory `dir` as the copy of a lower one with `status`.
 static int copy_directory(const KernelOverlayFs *fs, KernelFsNode dir, const char *name, const KernelStat *status) {
     const KernelFsLayer *at = upper(fs);
@@ -1027,6 +1045,8 @@ static int copy_object(KernelOverlayFs *fs, KernelFsNode from, const char *name,
         if (tries == 64) return -LINUX_EEXIST;
     }
     if (!error) error = copy_attributes(fs, dir, temporary, &found->status);
+    if (!error && is_type(&found->status, MODE_REGULAR) && !truncate)
+        error = copy_file_caps(fs, (unsigned)found->layer, from, name, dir, temporary);
     if (!error) {
         error = rename_upper(fs, dir, temporary, dir, name, KERNEL_RENAME_NOREPLACE);
         if (error == -LINUX_EINVAL) error = rename_upper(fs, dir, temporary, dir, name, 0);
@@ -1973,9 +1993,10 @@ static int overlay_set_dir_attribute(void *instance, KernelFsNode node, unsigned
 
 static int directory_statfs(void *object, KernelStatfs *out) { return statfs_upper(((OverlayDir *)object)->fs, out); }
 
+// fchmod's EBADF for an O_PATH descriptor is the system call's (core/fd/sys_file.c); a chmod through
+// /proc/self/fd/N reaches the directory through just such a descriptor.
 static int directory_chmod(void *object, uint32_t mode) {
-    OverlayDir *dir = object;
-    return dir->open_flags & KOPEN_PATH ? -LINUX_EBADF : change_directory(dir, &(Change){.kind = 0, .mode = mode});
+    return change_directory(object, &(Change){.kind = 0, .mode = mode});
 }
 
 static int directory_chown(void *object, uint32_t uid, uint32_t gid, uint32_t mode) {
@@ -2017,6 +2038,12 @@ static int overlay_node_of(void *instance, const GuestFdResource *resource, Kern
     if (!dir) return -LINUX_ENOTDIR;
     *out = handle_of(fs, node_hold(fs, dir->node));
     return 0;
+}
+
+int kernel_overlayfs_directory_fixed(void *instance, KernelFsNode node) {
+    KernelOverlayFs *fs = instance;
+    View view;
+    return !view_load(fs, node_at(fs, node), &view) && (view.merge & ~bit(0)) != 0;
 }
 
 static void overlay_node_release(void *instance, KernelFsNode node) {

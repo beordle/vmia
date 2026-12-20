@@ -63,10 +63,12 @@ static void plan(const uint8_t *data, size_t size, GuestMachine machine, int kin
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     GuestMachine machine;
-    if (!elf_machine(data, size, &machine)) FUZZ_ASSERT(machine == GUEST_X86_64 || machine == GUEST_AARCH64);
+    if (!elf_machine(data, size, &machine))
+        FUZZ_ASSERT(machine == GUEST_X86_64 || machine == GUEST_AARCH64 || machine == GUEST_I386);
     for (int kind = 0; kind < 3; ++kind) {
         plan(data, size, GUEST_X86_64, kind);
         plan(data, size, GUEST_AARCH64, kind);
+        plan(data, size, GUEST_I386, kind);
     }
     char interpreter[256], argument[256];
     int has_argument = 0;

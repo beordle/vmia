@@ -85,6 +85,7 @@
 #include "core/util/debug_options.h"
 #include "core/util/sha256.h"
 #include "display/display_wasm.h"
+#include "display/gui.h"
 #include "display/wayland_kernel.h"
 #include "core/audio/dsp.h"
 #include "core/gpu/virtgpu.h"
@@ -289,7 +290,7 @@ static struct {
     uint32_t *jit_dispatch;
     uint32_t jit_slots;
     WasmThread *gone; // threads whose last slice ended them, let go of after the step
-    WaylandKernel *display; // --gui: the compositor, on the instance's sockets
+    DisplayGui *display; // --gui: the compositor on the instance's sockets, the screen (display/gui.h)
     HostGles *gles; // --gpu: GLES 3.0 command-stream forwarding (WebGL2 / WebGPU)
     HostVk *vk;     // --gpu: Vulkan 1.1 compute command-stream forwarding (WebGPU)
     // The interpreted blocks of every process (one wasm thread runs them all: no lock). A block is
@@ -3469,7 +3470,7 @@ static int32_t native_wasm_spawn_thread_impl(uint32_t proc, uint32_t clear_child
     KernelTask *task = &parent->task;
     KernelProcessTable *table = kernel_process_table(&self->process);
     kernel_lock_acquire(task, KSYS_LOCK_ALL);
-    int32_t id = kernel_ptable_add_thread(table, self->process.pid, 0);
+    int32_t id = kernel_ptable_add_thread(table, self->process.pid, task->tid, 0);
     if (id < 0) {
         kernel_lock_release(task);
         return id;
@@ -4294,28 +4295,17 @@ static const char *exec_error_text(int error) {
 
 // --gui: the Wayland compositor at RUN_DISPLAY_RUNTIME_DIR/RUN_DISPLAY_WAYLAND, drawing through the
 // embedder (display/display_wasm.h), its node made as the first process would make it.
-static const char *start_display(WasmProcess *self) {
-    KernelFiles *names = &self->kernel_files;
-    KernelPath path;
-    int error = kernel_path_resolve(names, KERNEL_AT_FDCWD, RUN_DISPLAY_RUNTIME_DIR, KERNEL_PATH_ENTRY, &path);
-    if (!error) {
-        error = kernel_files_mkdir(&path, 0700, 0);
-        kernel_path_release(&path);
-    }
-    if (error && error != -LINUX_EEXIST) return "cannot make " RUN_DISPLAY_RUNTIME_DIR " for the display";
-    if (!kernel_path_resolve(names, KERNEL_AT_FDCWD, RUN_DISPLAY_RUNTIME_DIR "/" RUN_DISPLAY_WAYLAND,
-                             KERNEL_PATH_ENTRY, &path)) {
-        if (path.mount && path.mount->ops && path.mount->ops->unlink)
-            path.mount->ops->unlink(path.mount->fs, path.node, path.rest, 0);
-        kernel_path_release(&path);
-    }
+static const char *start_display(WasmProcess *self, const char *gui) {
+    static char why[160];
+    RunGui settings = {.wayland = true}; // a restore's display: the compositor its snapshot has
+    if (gui && run_gui_parse(gui, &settings, why, sizeof(why))) return why;
+    if (settings.display[0]) return "--gui: this host has only the embedder's display";
     HostDisplayHal hal = wasm_display_hal();
-    WaylandOptions options = {.debug = debug_option("wayland") != NULL};
-    worker.display = wayland_kernel_create(&worker.instance.instance, names,
-                                           RUN_DISPLAY_RUNTIME_DIR "/" RUN_DISPLAY_WAYLAND, &hal, &options, &error);
-    if (!worker.display) return "cannot make the display's socket";
+    worker.display = display_gui_create(&settings, &worker.instance.instance, &self->kernel_files, &hal,
+                                        debug_option("wayland") != NULL, why, sizeof(why));
+    if (!worker.display) return why;
     HostDisplayCallbacks callbacks;
-    wayland_compositor_callbacks(wayland_kernel_compositor(worker.display), &callbacks);
+    display_gui_callbacks(worker.display, &callbacks);
     wasm_display_attach(&callbacks);
     return NULL;
 }
@@ -4452,10 +4442,10 @@ static uint64_t wasm_snapshot_description_key(const GuestFdResource *file) {
 
 static int wasm_extra_save_cb(void *host, SnapshotWriter *out) {
     (void)host;
-    if (!worker.display) return 0;
+    if (!display_gui_wayland(worker.display)) return 0; // wayland=off: the compositor is the only device
     KernelSnapshotDevices devs;
     kernel_snapshot_devices_init(&devs);
-    KernelSnapshotDevice wl_dev = wayland_kernel_snapshot_device(worker.display, RUN_DISPLAY_WAYLAND);
+    KernelSnapshotDevice wl_dev = wayland_kernel_snapshot_device(display_gui_wayland(worker.display), RUN_DISPLAY_WAYLAND);
     int err = kernel_snapshot_devices_add(&devs, &wl_dev);
     if (!err) err = kernel_snapshot_devices_save(&devs, out);
     kernel_snapshot_devices_destroy(&devs);
@@ -4724,12 +4714,12 @@ static int wasm_after_all_cb(void *host, struct KernelSnapshotObject **shared_ob
     WasmSessionRestoreHost *h = host;
     if (!h->dev_inbox.count) return 0;
     if (!worker.display && kernel_snapshot_device_inbox_has_type(&h->dev_inbox, "display.wayland"))
-        (void)start_display(h->leader);
+        (void)start_display(h->leader, NULL);
     KernelSnapshotDevices devs;
     kernel_snapshot_devices_init(&devs);
     int err = 0;
-    if (worker.display) {
-        KernelSnapshotDevice wl_dev = wayland_kernel_snapshot_device(worker.display, RUN_DISPLAY_WAYLAND);
+    if (display_gui_wayland(worker.display)) {
+        KernelSnapshotDevice wl_dev = wayland_kernel_snapshot_device(display_gui_wayland(worker.display), RUN_DISPLAY_WAYLAND);
         err = kernel_snapshot_devices_add(&devs, &wl_dev);
     }
     if (!err) {
@@ -5084,7 +5074,7 @@ int instance_start(const RunSpec *spec) {
     kernel_process_show(&self->process, &self->program.exec);
     kernel_task_name_after(&self->main_thread.task, &self->program.exec);
     kernel_current = &self->main_thread.task; // the credentials and AT_SECURE the program is shown
-    const char *display_error = spec->gui ? start_display(self) : NULL;
+    const char *display_error = spec->gui ? start_display(self, spec->gui) : NULL;
     error = display_error ? 0 : install_program(self, &self->main_thread);
     kernel_current = NULL;
     if (display_error) return fail(display_error);
@@ -5191,7 +5181,7 @@ void vmia_mt_worker_run(uint32_t worker_id) {
 static int dispatch_display(int64_t *deadline) {
     if (!worker.display) return 0;
     int moved;
-    int wait_ms = wayland_kernel_dispatch(worker.display, &moved);
+    int wait_ms = display_gui_dispatch(worker.display, &moved);
     if (wait_ms >= 0) {
         int64_t due = kernel_clock_monotonic_ns() + (int64_t)wait_ms * 1000000;
         if (*deadline < 0 || due < *deadline) *deadline = due;
@@ -5268,7 +5258,7 @@ int64_t instance_step(int64_t budget_ns, int *status) {
 // What the WebAssembly host's instances can be started with.
 static const char *const sandboxes[] = {"none", NULL};
 const RunHost instance_host = {.platform = "linux/amd64", .sandboxes = sandboxes, .images = true, .snapshot = true,
-                               .gui = true, .gpu = true, .audio = true, .relay_egress = true};
+                               .gui = true, .gui_screen = true, .gpu = true, .audio = true, .relay_egress = true};
 
 static const DebugOptionInfo wasm_debug_options[] = {
     {"aot", "off|stats", "off: run every block in the interpreter, none of the code made ahead of time (vmia_aot_index); stats: say on stderr how many blocks ran in each"},

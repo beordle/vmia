@@ -4,6 +4,7 @@
 
 #include "check.h"
 #include "core/task/cred.h"
+#include "core/task/group_lists.h"
 #include "linux_errno.h"
 #include "core/fd/owner.h"
 
@@ -123,8 +124,9 @@ static void test_setgid_groups(void) {
     CHECK_EQ(cred.groups[2], 30);
     CHECK(kernel_cred_in_group(&cred, 20));
     CHECK(!kernel_cred_in_group(&cred, 40));
-    uint32_t many[KERNEL_CRED_GROUPS + 1] = {0};
-    CHECK_EQ(kernel_cred_setgroups(&cred, many, KERNEL_CRED_GROUPS + 1), -LINUX_EINVAL);
+    uint32_t many[KERNEL_CRED_GROUPS_INLINE + 1] = {0};
+    CHECK_EQ(kernel_cred_setgroups(&cred, many, KERNEL_CRED_GROUPS_INLINE + 1), -LINUX_ENOMEM); // a list's
+    CHECK_EQ(kernel_cred_setgroups(&cred, many, KERNEL_NGROUPS_MAX + 1), -LINUX_EINVAL);
     CHECK_EQ(kernel_cred_setgid(&cred, 100), 0);
     CHECK_EQ(cred.gid, 100);
     CHECK_EQ(cred.egid, 100);
@@ -136,6 +138,57 @@ static void test_setgid_groups(void) {
     CHECK_EQ(kernel_cred_setgid(&cred, 0), -LINUX_EPERM);
     CHECK_EQ(kernel_cred_setresgid(&cred, 1000, 1000, 1000), 0);
     CHECK_EQ(kernel_cred_setregid(&cred, KEEP, 5), -LINUX_EPERM);
+}
+
+// More groups than the credentials keep: a list of the instance's (core/task/group_lists.h).
+static void test_group_lists(void) {
+    static KernelGroupLists lists;
+    memset(&lists, 0, sizeof(lists));
+    kernel_cred_group_lists_attach(&lists);
+    enum { COUNT = 1000 };
+    static uint32_t groups[COUNT];
+    for (uint32_t i = 0; i < COUNT; ++i) groups[i] = 100000 + 7 * (COUNT - 1 - i);
+    kernel_cred_sort_groups(groups, COUNT);
+    CHECK_EQ(groups[0], 100000);
+    uint32_t handle = 0, again = 0, other = 0;
+    CHECK_EQ(kernel_group_lists_add(&lists, groups, COUNT, &handle), 0);
+    CHECK_EQ(kernel_group_lists_add(&lists, groups, COUNT, &again), 0); // the same list, shared
+    CHECK_EQ(again, handle);
+    CHECK_EQ(lists.lists[handle - 1].references, 2);
+    KernelCredentials cred = root();
+    CHECK_EQ(kernel_cred_set_group_list(&cred, handle, COUNT), 0);
+    CHECK_EQ(cred.ngroups, COUNT);
+    const uint32_t *seen;
+    CHECK_EQ(kernel_cred_groups(&cred, &seen), COUNT);
+    CHECK_EQ(seen[COUNT - 1], 100000 + 7 * (COUNT - 1));
+    CHECK(kernel_cred_in_group(&cred, 100000 + 7 * 500));
+    CHECK(!kernel_cred_in_group(&cred, 100000 + 7 * 500 + 1));
+    KernelCredentials plain = cred; // a user's, reading by the group
+    plain.uid = plain.euid = plain.suid = plain.fsuid = 1000;
+    plain.cap_effective = plain.cap_permitted = 0;
+    CHECK_EQ(kernel_cred_permission(&plain, 0040, 5, 100000 + 7 * 999, KERNEL_MAY_READ), 0);
+    CHECK_EQ(kernel_cred_permission(&plain, 0040, 5, 100001, KERNEL_MAY_READ), -LINUX_EACCES);
+    // A second list goes after the first; freeing the first leaves a gap the next fills.
+    groups[0] = 1;
+    CHECK_EQ(kernel_group_lists_add(&lists, groups, COUNT, &other), 0);
+    CHECK(other != handle);
+    CHECK_EQ(lists.lists[other - 1].offset, COUNT);
+    kernel_group_lists_release(&lists, handle);
+    kernel_group_lists_release(&lists, handle);
+    CHECK_EQ(lists.lists[handle - 1].count, 0);
+    CHECK_EQ(kernel_cred_groups(&cred, &seen), 0); // a list that is gone reads as none
+    groups[0] = 2;
+    CHECK_EQ(kernel_group_lists_add(&lists, groups, COUNT, &again), 0);
+    CHECK_EQ(lists.lists[again - 1].offset, 0);
+    kernel_group_lists_release(&lists, again);
+    kernel_group_lists_release(&lists, other);
+    CHECK_EQ(lists.first, 0);
+    // Too long for the words left: ENOMEM, as Linux's groups_alloc.
+    CHECK_EQ(kernel_group_lists_add(&lists, groups, KERNEL_GROUP_WORDS + 1, &again), -LINUX_ENOMEM);
+    CHECK_EQ(kernel_cred_set_group_list(&cred, 1, KERNEL_CRED_GROUPS_INLINE), -LINUX_EINVAL);
+    cred = user(1000);
+    CHECK_EQ(kernel_cred_set_group_list(&cred, 1, COUNT), -LINUX_EPERM);
+    kernel_cred_group_lists_attach(NULL);
 }
 
 static void test_fsuid(void) {
@@ -239,6 +292,111 @@ static void test_exec(void) {
     kernel_cred_exec(&cred, &plain, NULL, 0, 0, &secure);
     CHECK_EQ(cred.cap_permitted, 0);
     CHECK_EQ(kernel_identity_setup(NULL, NULL), 0);
+}
+
+// File capabilities (security/commoncap.c): the attribute's revisions as execve reads them, and
+// execve's arithmetic.
+static void test_file_caps_exec(void) {
+    const uint64_t nice = KERNEL_CAP_BIT(KERNEL_CAP_SYS_NICE), raw = KERNEL_CAP_BIT(KERNEL_CAP_NET_RAW),
+                   high = KERNEL_CAP_BIT(KERNEL_CAP_SYSLOG);
+    KernelFileCaps caps;
+    unsigned char value[KERNEL_FCAPS_MAX];
+    // Revision 2: both words of each set, the effective bit.
+    caps = (KernelFileCaps){.effective = 1, .permitted = nice | high, .inheritable = raw};
+    CHECK_EQ(kernel_fcaps_encode(&caps, 1, 0, value), 20);
+    CHECK_EQ(value[0], 1); // VFS_CAP_FLAGS_EFFECTIVE
+    CHECK_EQ(value[3], 2);
+    KernelFileCaps back;
+    CHECK_EQ(kernel_fcaps_read(value, 20, &back), 0);
+    CHECK_EQ(back.permitted, nice | high);
+    CHECK_EQ(back.inheritable, raw);
+    CHECK_EQ(back.effective, 1);
+    CHECK_EQ(back.rootid, 0);
+    CHECK_EQ(kernel_fcaps_read(value, 24, &back), -LINUX_EINVAL); // a revision of the wrong size
+    CHECK_EQ(kernel_fcaps_read(value, 3, &back), -LINUX_EINVAL);
+    // Revision 3 carries its root.
+    CHECK_EQ(kernel_fcaps_encode(&caps, 0, 100000, value), 24);
+    CHECK_EQ(kernel_fcaps_read(value, 24, &back), 0);
+    CHECK_EQ(back.rootid, 100000);
+    // Revision 1 has one word: execve still reads it, setxattr no longer takes it.
+    uint32_t v1[3] = {KERNEL_FCAPS_REVISION_1 | KERNEL_FCAPS_EFFECTIVE, (uint32_t)(nice | high), (uint32_t)raw};
+    memcpy(value, v1, sizeof(v1));
+    CHECK_EQ(kernel_fcaps_decode(value, 12, &back), -LINUX_EINVAL);
+    CHECK_EQ(kernel_fcaps_read(value, 12, &back), 0);
+    CHECK_EQ(back.permitted, nice); // the high word is not there
+    value[3] = 4; // no such revision
+    CHECK_EQ(kernel_fcaps_read(value, 12, &back), -LINUX_EINVAL);
+
+    KernelStat program = file(0100755, 0, 0);
+    KernelFileCaps granted = {.effective = 1, .permitted = nice | raw};
+    int secure = -1;
+    // Ignored where set-ID bits are: without --allow-setuid, and on a nosuid mount.
+    CHECK_EQ(kernel_identity_setup(NULL, NULL), 0);
+    KernelCredentials cred = user(1000);
+    CHECK_EQ(kernel_cred_exec(&cred, &program, &granted, 0, 0, &secure), 0);
+    CHECK_EQ(cred.cap_permitted, 0);
+    CHECK_EQ(secure, 0);
+    CHECK_EQ(kernel_identity_setup(NULL, "1"), 0);
+    cred = user(1000);
+    CHECK_EQ(kernel_cred_exec(&cred, &program, &granted, 0, 1, &secure), 0);
+    CHECK_EQ(cred.cap_permitted, 0);
+    // pP' = (X & fP) | (pI & fI), pE' = pP' with the effective bit, and AT_SECURE.
+    cred = user(1000);
+    CHECK_EQ(kernel_cred_exec(&cred, &program, &granted, 0, 0, &secure), 0);
+    CHECK_EQ(cred.cap_permitted, nice | raw);
+    CHECK_EQ(cred.cap_effective, nice | raw);
+    CHECK_EQ(cred.euid, 1000);
+    CHECK_EQ(secure, 1);
+    // Without the effective bit the effective set is the ambient one.
+    KernelFileCaps quiet = granted;
+    quiet.effective = 0;
+    cred = user(1000);
+    CHECK_EQ(kernel_cred_exec(&cred, &program, &quiet, 0, 0, &secure), 0);
+    CHECK_EQ(cred.cap_permitted, nice | raw);
+    CHECK_EQ(cred.cap_effective, 0);
+    CHECK_EQ(secure, 1);
+    // The inheritable set passes only what the file's inheritable set names.
+    KernelFileCaps inherits = {.inheritable = raw};
+    cred = user(1000);
+    cred.cap_inheritable = raw | nice;
+    CHECK_EQ(kernel_cred_exec(&cred, &program, &inherits, 0, 0, &secure), 0);
+    CHECK_EQ(cred.cap_permitted, raw);
+    CHECK_EQ(cred.cap_effective, 0);
+    // File capabilities cancel the ambient set.
+    cred = user(1000);
+    cred.cap_inheritable = cred.cap_permitted = cred.cap_ambient = high;
+    CHECK_EQ(kernel_cred_exec(&cred, &program, &quiet, 0, 0, &secure), 0);
+    CHECK_EQ(cred.cap_ambient, 0);
+    CHECK_EQ(cred.cap_permitted, nice | raw);
+    // The bounding set withholds one the effective bit relies on: execve fails, nothing changed.
+    cred = user(1000);
+    cred.cap_bounding &= ~nice;
+    KernelCredentials before = cred;
+    CHECK_EQ(kernel_cred_exec(&cred, &program, &granted, 0, 0, &secure), -LINUX_EPERM);
+    CHECK(!memcmp(&cred, &before, sizeof(cred)));
+    // ...but only then: without the bit, the file runs with what is left.
+    CHECK_EQ(kernel_cred_exec(&cred, &program, &quiet, 0, 0, &secure), 0);
+    CHECK_EQ(cred.cap_permitted, raw);
+    // no_new_privs: nothing gained, a secure exec all the same.
+    cred = user(1000);
+    cred.no_new_privs = 1;
+    CHECK_EQ(kernel_cred_exec(&cred, &program, &granted, 0, 0, &secure), 0);
+    CHECK_EQ(cred.cap_permitted, 0);
+    CHECK_EQ(cred.cap_effective, 0);
+    CHECK_EQ(secure, 1);
+    // Root gets everything whatever the file says; a set-user-ID-root file with capabilities, run
+    // by another user, only what the capabilities give.
+    cred = root();
+    CHECK_EQ(kernel_cred_exec(&cred, &program, &quiet, 0, 0, &secure), 0);
+    CHECK_EQ(cred.cap_effective, KERNEL_CAP_FULL);
+    CHECK_EQ(secure, 0);
+    KernelStat setuid_root = file(0104755, 0, 0);
+    cred = user(1000);
+    CHECK_EQ(kernel_cred_exec(&cred, &setuid_root, &quiet, 0, 0, &secure), 0);
+    CHECK_EQ(cred.euid, 0);
+    CHECK_EQ(cred.cap_permitted, nice | raw);
+    CHECK_EQ(cred.cap_effective, 0);
+    CHECK_EQ(secure, 1);
 }
 
 // File capabilities: the value's revisions, and what execve gives (gVisor exec_test's FileCaps*).
@@ -497,10 +655,12 @@ int main(void) {
     test_identity();
     test_setuid();
     test_setgid_groups();
+    test_group_lists();
     test_fsuid();
     test_capabilities();
     test_exec();
     test_file_caps();
+    test_file_caps_exec();
     test_permission();
     test_owner_record();
     return check_result();
