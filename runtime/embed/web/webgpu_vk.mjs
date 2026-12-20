@@ -482,6 +482,8 @@ export class WebGPUVk {
   #activeDepthImg = null;
   #activeRpLoadDesc = null;
   #activeColorFormats = [];
+  #activeColorImgIds = new Set();
+  #inputAttachmentCopies = null;
   #activeDepthFormat = null;
   #activeSampleCount = 1;
   #occlusionQuerySet = null;
@@ -943,7 +945,7 @@ export class WebGPUVk {
             : texture.createView();
     const isSampledDepth = isDepth && sampleCount === 1 && ((usageBits & 0x4) !== 0);
     this.#images.set(id, {
-      texture, view, sampleView,
+      id, texture, view, sampleView,
       width: w, height: h, format, sampleCount, arrayLayers, isCube, is3D, mipLevelCount, mipViews: null,
       dimension: is3D ? '3d' : (is1D ? '1d' : '2d'), boundInBg: false, isSampledDepth, isStencilOnly,
     });
@@ -2196,6 +2198,8 @@ export class WebGPUVk {
     this.#activePassHeight = targetH;
     const colorAttachments = [];
     this.#activeColorFormats = [];
+    this.#activeColorImgIds = new Set();
+    this.#inputAttachmentCopies = null;
     for (let rci = 0; rci < rawColors.length; ++rci) {
       const rc = rawColors[rci];
       const rw = Math.max(1, rc.img.width >>> rc.mip);
@@ -2204,6 +2208,7 @@ export class WebGPUVk {
         colorAttachments.push(null);
         this.#activeColorFormats.push(null);
       } else {
+        this.#activeColorImgIds.add(rc.img.id);
         let rtFmt = rc.img.format;
         if (rci === 0 && rtSub && rtSub.c0Srgb !== undefined && rtSub.c0Srgb !== null) {
           if (rtSub.c0Srgb === 0 && rtFmt.endsWith('-srgb')) rtFmt = rtFmt.slice(0, -5);
@@ -3593,6 +3598,8 @@ export class WebGPUVk {
       const dImg = this.#activeDepthImg;
       this.#activeDepthImg = null;
       this.#activeRpLoadDesc = null;
+      this.#activeColorImgIds.clear();
+      this.#inputAttachmentCopies = null;
       this.#passPipeline = null;
       this.#passBindGroups.length = 0;
       this.#pendingViewport = null;
@@ -3750,6 +3757,17 @@ export class WebGPUVk {
           img.boundInBg = true;
           let view;
           let tag = `I${imgId}`;
+          const inputCopyView = (pass === this.#activePass) ? this.#inputAttachmentCopies?.get(imgId) : null;
+          if (inputCopyView) {
+            view = inputCopyView;
+            tag = `IC${imgId}`;
+            addEntry(g, slot, view, tag);
+            if (samp && (!strict || used?.get(`${g}:${slot + 512}`) === 'sampler')) {
+              const sRes = (Boolean(pipeObj.depthTexBindings?.has(`${g}:${slot}`)) && samp._cmpSampler) ? samp._cmpSampler : samp;
+              addEntry(g, slot + 512, sRes, `S${sampId}`);
+            }
+            continue;
+          }
           const wantDim = pipeObj.texDims?.get(`${g}:${slot}`);
           const wantDepthTex = Boolean(pipeObj.depthTexBindings?.has(`${g}:${slot}`));
           const wantSrgb = isSrgbView && (img.format === 'rgba8unorm' || img.format === 'bgra8unorm');
@@ -4204,6 +4222,109 @@ export class WebGPUVk {
     return [...(bindings || []), {binding: 253, bufId: this.#drawParamsBufId, offset: off, range: 16}];
   }
 
+  #prepareInputAttachmentCopies(pipeObj, bindings) {
+    if (!this.#activePass || !this.#activeEnc || !this.#activeRpLoadDesc || this.#activeColorImgIds.size === 0 || !bindings?.length) return;
+    const used = pipeObj.usedBindings;
+    const strict = Boolean(pipeObj.strictBindings);
+    const needed = [];
+    for (const b of bindings) {
+      const rawB = b.binding >>> 0;
+      if ((rawB & 0x80000000) === 0) continue;
+      const g = (b.group ?? ((rawB >>> 16) & 0x7fff)) >>> 0;
+      const slot = rawB & 0xffff;
+      if (strict && used?.get(`${g}:${slot}`) !== 'texture') continue;
+      const imgId = Number(b.offset || 0) >>> 0;
+      if (!imgId || !this.#activeColorImgIds.has(imgId)) continue;
+      if (this.#inputAttachmentCopies?.has(imgId)) continue;
+      const img = this.#images.get(imgId);
+      if (img && !needed.some(x => x.id === imgId)) needed.push(img);
+    }
+    if (needed.length === 0) return;
+    if (!this.#inputAttachmentCopies) this.#inputAttachmentCopies = new Map();
+    this.#activePass.end();
+    for (const img of needed) {
+      const sc = img.sampleCount || 1;
+      if (!img._inCopyTex || img._inCopyKey !== `${img.width}x${img.height}:${img.format}:${sc}`) {
+        if (img._inCopyTex) img._inCopyTex.destroy();
+        img._inCopyTex = this.#device.createTexture({
+          size: [img.width, img.height],
+          format: img.format,
+          sampleCount: sc,
+          usage: sc > 1
+            ? (GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING)
+            : (GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING),
+        });
+        img._inCopyView = img._inCopyTex.createView();
+        img._inCopyKey = `${img.width}x${img.height}:${img.format}:${sc}`;
+      }
+      if (sc > 1) {
+        const isU = img.format.endsWith('uint'), isI = img.format.endsWith('sint');
+        const scTy = isU ? 'u32' : isI ? 'i32' : 'f32';
+        const msKey = `ms2ms:${img.format}:${img.format}:${sc}`;
+        let pipe = this.#blitPipelines.get(msKey);
+        if (!pipe) {
+          const wgsl = `
+            @group(0) @binding(0) var t: texture_multisampled_2d<${scTy}>;
+            @group(0) @binding(1) var<uniform> off: vec4<i32>;
+            @vertex fn vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
+              var p = array<vec2<f32>, 3>(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
+              return vec4<f32>(p[vi], 0.0, 1.0);
+            }
+            @fragment fn fs(@builtin(position) pos: vec4<f32>, @builtin(sample_index) si: u32) -> @location(0) vec4<${scTy}> {
+              let c = vec2<i32>(i32(pos.x) + off.x, i32(pos.y) + off.y);
+              return textureLoad(t, c, i32(si));
+            }`;
+          const mod = this.#device.createShaderModule({code: wgsl});
+          pipe = this.#device.createRenderPipeline({
+            layout: 'auto',
+            vertex: {module: mod, entryPoint: 'vs'},
+            fragment: {module: mod, entryPoint: 'fs', targets: [{format: img.format}]},
+            primitive: {topology: 'triangle-list'},
+            multisample: {count: sc},
+          });
+          this.#blitPipelines.set(msKey, pipe);
+        }
+        const offBuf = this.#device.createBuffer({size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST});
+        this.#device.queue.writeBuffer(offBuf, 0, new Int32Array([0, 0, 0, 0]));
+        const bg = this.#device.createBindGroup({
+          layout: pipe.getBindGroupLayout(0),
+          entries: [
+            {binding: 0, resource: this.#getRtView(img, 0, 0)},
+            {binding: 1, resource: {buffer: offBuf}},
+          ],
+        });
+        const rpass = this.#activeEnc.beginRenderPass({
+          colorAttachments: [{view: img._inCopyView, loadOp: 'clear', storeOp: 'store', clearValue: {r: 0, g: 0, b: 0, a: 0}}],
+        });
+        rpass.setViewport(0, 0, img.width, img.height, 0, 1);
+        rpass.setPipeline(pipe);
+        rpass.setBindGroup(0, bg);
+        rpass.draw(3, 1, 0, 0);
+        rpass.end();
+      } else {
+        this.#activeEnc.copyTextureToTexture(
+          {texture: img.texture, mipLevel: 0, origin: [0, 0, 0]},
+          {texture: img._inCopyTex, mipLevel: 0, origin: [0, 0, 0]},
+          [img.width, img.height, 1],
+        );
+      }
+      this.#inputAttachmentCopies.set(img.id, img._inCopyView);
+    }
+    this.#activePass = this.#activeEnc.beginRenderPass(this.#activeRpLoadDesc);
+    this.#activePass.setPipeline(pipeObj.pipeline);
+    this.#passPipeline = pipeObj.pipeline;
+    this.#passBindGroups.length = 0;
+    if (this.#pendingViewport) this.#applyViewport(this.#pendingViewport);
+    if (this.#pendingScissor) this.#applyScissor(this.#pendingScissor);
+    if (this.#pendingStencilRef !== null && typeof this.#activePass.setStencilReference === 'function') {
+      this.#activePass.setStencilReference(this.#pendingStencilRef);
+    }
+    if (this.#pendingBlendConst && typeof this.#activePass.setBlendConstant === 'function') {
+      const bc = this.#pendingBlendConst;
+      this.#activePass.setBlendConstant(pipeObj.constAlphaColor ? {r: bc.a, g: bc.a, b: bc.a, a: bc.a} : bc);
+    }
+  }
+
   draw(pipeId, vertexCount, instanceCount = 1, firstVertex = 0, firstInstance = 0, vertexBufIds = [], bindings = []) {
     const p = this.#pipelines.get(pipeId);
     if (!p || !this.#activePass) return -22;
@@ -4265,6 +4386,7 @@ export class WebGPUVk {
       }
       return 0;
     }
+    this.#prepareInputAttachmentCopies(pipeObj, drawBindings);
     this.#bindGraphicsResources(this.#activePass, pipeObj, drawBindings);
     this.#ensureOccQueryActive();
     for (let i = 0; i < vertexBufIds.length; ++i) {
@@ -4423,6 +4545,7 @@ export class WebGPUVk {
       if (pb) this.#device.queue.writeBuffer(pb.gpu, 0, raw);
       drawBindings = [...(drawBindings || []), {binding: ((3 << 16) | 31) >>> 0, bufId: this.#ptVpBuf, offset: 0, range: 32}];
     }
+    this.#prepareInputAttachmentCopies(pipeObj, drawBindings);
     this.#bindGraphicsResources(this.#activePass, pipeObj, drawBindings);
     for (let i = 0; i < vertexBufIds.length; ++i) {
       const vb = vertexBufIds[i];
@@ -4658,6 +4781,7 @@ export class WebGPUVk {
       if (pb) this.#device.queue.writeBuffer(pb.gpu, 0, raw);
       drawBindings = [...(drawBindings || []), {binding: ((3 << 16) | 31) >>> 0, bufId: this.#ptVpBuf, offset: 0, range: 32}];
     }
+    this.#prepareInputAttachmentCopies(pipeObj, drawBindings);
     this.#bindGraphicsResources(this.#activePass, pipeObj, drawBindings);
     for (let i = 0; i < vertexBufIds.length; ++i) {
       const vb = vertexBufIds[i];
@@ -4771,6 +4895,7 @@ export class WebGPUVk {
       if (pb) this.#device.queue.writeBuffer(pb.gpu, 0, raw);
       drawBindings = [...(drawBindings || []), {binding: ((3 << 16) | 31) >>> 0, bufId: this.#ptVpBuf, offset: 0, range: 32}];
     }
+    this.#prepareInputAttachmentCopies(pipeObj, drawBindings);
     this.#bindGraphicsResources(this.#activePass, pipeObj, drawBindings);
     for (let i = 0; i < vertexBufIds.length; ++i) {
       const vb = vertexBufIds[i];
