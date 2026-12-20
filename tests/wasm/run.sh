@@ -310,8 +310,8 @@ else
 fi
 bounded "$script_limit" jit_churn.mjs "$node" "$repo/tests/wasm/jit_churn.mjs" "$out/vmia.wasm" "$pack" "$churn_want"
 # Each program runs natively first, the oracle: what vmia.wasm must print. One that does not run
-# natively here is skipped, by its own name and with why (its status and last line); the others run
-# all the same. One that does not end fails (bounded).
+# natively here is skipped, by its own name and with why (its status and last line; written_check);
+# the others run all the same. One that does not end fails (bounded).
 written_native() { # want program [argument...]: the oracle in `want`, and `want`.ran once it ran
     written_want=$1
     shift
@@ -323,7 +323,8 @@ written_native() { # want program [argument...]: the oracle in `want`, and `want
     elif [ -n "$bounded_ended" ]; then
         : >"$written_want.hung"
     else
-        printf 'status %s, last line: %s' "$written_status" "$(tail -n 1 "$written_want")" >"$written_want.why"
+        printf 'does not run natively here: status %s, last line: %s' "$written_status" "$(tail -n 1 "$written_want")" \
+            >"$written_want.why"
     fi
 }
 written_check() { # name want program [argument...]: vmia.wasm, in this $mode, against the oracle
@@ -341,7 +342,7 @@ written_check() { # name want program [argument...]: vmia.wasm, in this $mode, a
         if [ -e "$written_want.hung" ]; then
             printf 'wasm: %s: not run, its native run did not end (a failure, above)\n' "$written_name"
         else
-            printf 'wasm: %s: does not run natively here (%s), skipped\n' "$written_name" "$(cat "$written_want.why")"
+            printf 'wasm: %s: skipped (%s)\n' "$written_name" "$(cat "$written_want.why")"
         fi
     fi
 }
@@ -349,6 +350,14 @@ written_native "$out/want" "$out/written/written"
 written_native "$out/want-sse" "$out/written/sse_float"
 written_native "$out/want-gates" "$out/written/int_gates"
 written_native "$out/want-fetch" "$out/written/insn_fetch"
+# The lengths of refused encodings are measured on Intel's CPUs (tests/linux/insn_fetch.c): on another
+# vendor's the native run skips them, while vmia.wasm shows its guest an Intel CPU and checks them. There
+# the native run is no oracle for the module's, and the check says it skipped and why.
+if [ -e "$out/want-fetch.ran" ] && grep -q '^refused encodings and their cut lengths: skipped' "$out/want-fetch"; then
+    rm -f "$out/want-fetch.ran"
+    printf 'the native run skipped the refused encodings, %s, and vmia.wasm shows its guest GenuineIntel' \
+        "$(sed -n 's/^refused encodings and their cut lengths: skipped, //p' "$out/want-fetch")" >"$out/want-fetch.why"
+fi
 written_native "$out/want-protection" "$out/written/page_protection"
 written_native "$out/want-lazy" "$out/written/lazy_memory"
 written_native "$out/want-mixed" "$out/written/mixed_chunks"
