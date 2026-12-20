@@ -1105,17 +1105,18 @@ static int collect_rights(UnixFile *self, const GuestSockets *sockets, Instance 
                                               .endpoint = kernel_gpu_dmabuf_resource(resource)};
         } else if (instance && instance->description_files && self->view == instance->unix_sockets) {
             error = collect_description(sockets, resource, &rights[index]);
-            if (error == -LINUX_EOPNOTSUPP && !instance->open_handle) {
-                error = 0;
-                guest_file_retain(description);
-                rights[index] = (KernelUnixRight){
-                    .kind = KERNEL_UNIX_RIGHT_LOCAL_DESC,
-                    .hold = (int64_t)(uintptr_t)description,
-                };
-            }
             if (!error) source_files[index] = description;
         } else {
             error = -LINUX_EOPNOTSUPP;
+        }
+        if (error == -LINUX_EOPNOTSUPP && instance && !instance->open_handle && self->view == instance->unix_sockets) {
+            error = 0;
+            guest_file_retain(description);
+            rights[index] = (KernelUnixRight){
+                .kind = KERNEL_UNIX_RIGHT_LOCAL_DESC,
+                .hold = (int64_t)(uintptr_t)description,
+            };
+            source_files[index] = description;
         }
         if (!source_files[index]) guest_file_release(description);
         if (error) break;
