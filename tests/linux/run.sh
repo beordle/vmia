@@ -1200,11 +1200,11 @@ fi
 # process changed what getrlimit said alone; prlimit on a thread's id (another process's second
 # thread, the caller's own) said ESRCH (refactor/03-files.md, "描述符表有多大"). An unprivileged
 # process at {0, 0} could send no descriptor over SCM_RIGHTS (its `rights`). Linux counts what is in
-# flight per user, every process of the user's on the machine at once: natively the test finds the
-# lowest soft limit that takes one descriptor and checks relative to it, in up to 8 attempts (another
-# process's batches, as memfd_many's below, can move the count meanwhile); an instance counts its own
-# alone, so under vmia `alone` makes one attempt and wants that lowest limit to be 0, before and after
-# everything sent is read back. Check V runs it in vmia.wasm too.
+# flight per user, every process of the user's on the machine at once, and others of the user's
+# (memfd_many below, a runner's other jobs) move it by thousands in a millisecond: so natively the
+# exact boundary is checked only as root, as a uid of the test's own, and unprivileged it says that
+# it skipped it (shown here); an instance counts its own processes alone, so under vmia `alone`
+# checks it always. Check V runs it in vmia.wasm too.
 if ! { selected nofile_inherit-native || selected shadow-nofile_inherit || selected shadow-nofile_inherit-window; }; then
     :
 elif "$out/nofile_inherit" | grep -q '^nofile_inherit skipped'; then
@@ -1212,6 +1212,9 @@ elif "$out/nofile_inherit" | grep -q '^nofile_inherit skipped'; then
 else
     expect nofile_inherit-native 0 "$out/nofile_inherit"
     expect_line nofile_inherit-native stdout "nofile_inherit ok"
+    if selected nofile_inherit-native; then
+        grep '^nofile_inherit: SCM_RIGHTS boundary skipped natively' "$out/nofile_inherit-native.out" || :
+    fi
     expect shadow-nofile_inherit 0 $run --root / "$out/nofile_inherit" alone
     expect_line shadow-nofile_inherit stdout "nofile_inherit ok"
     expect shadow-nofile_inherit-window 0 $run --debug window=chunked --root / "$out/nofile_inherit" alone

@@ -317,19 +317,26 @@ description or opens a local wrapper by ID. After the last open, queued or tempo
 goes, the broker releases a socket's pins, epoll frees the description's interest slots, or
 tmpfs reaps a regular description's inode and directory entry references on its next operation.
 
-**Limits.** Per user, as Linux's `too_many_unix_fds`: an unprivileged sender whose user already
-has more rights in flight than its soft `RLIMIT_NOFILE` gets `ETOOMANYREFS`. The message's own
-rights are counted after the check, so a sender at a soft limit of 0 still sends one message, and
-one at 1 sends two rights in one message (`attach_rights`). The count is per user within the
-instance (`users` of the area): Linux's is per user on the whole machine, so natively
-`tests/linux/nofile_inherit.c` (`rights`) cannot assume nothing else is in flight. It finds the
-lowest soft limit at which one right goes, then 126 above it sends 253 rights in one message and
-wants one more refused. Another process of the user that moves more than 126 in flight meanwhile
-(a batch of 200 sent and read back) upsets one attempt, so natively it makes up to 8 and fails only
-when every one does; each count that is wrong fails every attempt. Under vmia it is run with
-`alone`, one attempt: that lowest limit must be 0 (the instance's other processes have none in
-flight), and 0 again once everything sent is read back (receiving lowers the count). The exact
-boundary is also pinned by `tests/core/test_unix.c`.
+**Limits.** Per user, as Linux's `too_many_unix_fds`: an unprivileged sender whose user already has
+more rights in flight than its soft `RLIMIT_NOFILE` gets `ETOOMANYREFS`. The message's own rights
+are counted after the check, so a sender at a soft limit of 0 still sends one message, and one at 1
+sends two rights in one message (`attach_rights`). The count is per user within the instance
+(`users` of the area), and falls when a message is received (`take_rights`), as Linux's falls in
+`recvmsg` (`unix_detach_fds`), not when the receiver closes what it got. Linux's is per user on the
+whole machine: every process of the user shares it, and others of the user's (a CI runner's other
+jobs, check L's other tests such as `memfd_many`) move it by thousands within a millisecond, so
+`tests/linux/nofile_inherit.c` (`rights`) checks the boundary only where the count is its own.
+Natively that is as root: a child takes a uid no process has (47731 on, found free in `/proc` once
+it has it), and senders at `{0, 0}` and `{1, 1}` must get exactly Linux's answers (at `{0, 0}` one
+goes and the next is refused; at `{1, 1}` two go, in one message or two, and the next is refused),
+while the receiver keeps everything it got open; unprivileged, the native run says that it skipped
+the boundary (an earlier form measured the user's count and checked relative to it, in up to 8
+attempts: interference comes in bursts of about a millisecond, which fail all 8 together). Under
+vmia (`alone`: check L's `shadow-nofile_inherit`, check V) it is checked always, as a uid of its
+own where the guest is root (root is not bounded), else as the caller. A count refused at the limit
+rather than above it, one refused only one above, one never lowered at receipt and one lowered only
+when the receiver closes what it got each fail it. The exact boundary is also pinned by
+`tests/core/test_unix.c`.
 
 **Cycles.** An endpoint with no holder and rights in flight is a candidate. Whenever an
 endpoint's last holder goes while any endpoint right is in flight, the area is collected as
