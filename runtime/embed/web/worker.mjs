@@ -549,6 +549,19 @@ onmessage = async ({data}) => {
       vmia.screen(data.width, data.height);
     }
     const taking = aot.enabled && !data.restore && !data.postcopy ? takeImages(wasm, manifest) : null;
+    const skipWarm = data.noWarm === '1' || data.noWarm === 'true' || data.noWarm === true;
+    currentAppKey = AppInstaller.appKey({
+      gui: isDesktop ? data.gui : null,
+      command: Array.isArray(data.command) && data.command.length ? data.command : null,
+      rootfsUrl: rootfsPath,
+      gpu: data.gpu,
+    });
+    const installerReady = !data.webrtcPort && !data.postcopy && !data.restore
+      ? AppInstaller.open(vmia.translator()).then(async inst => {
+          const w = !skipWarm && inst.available ? await inst.loadWarmSnapshot(currentAppKey) : null;
+          return {inst, warm: w};
+        })
+      : null;
     trail('vmia.wasm instantiated');
     if (useLazyRoot) {
       const rootReader = await createCosRangeReader(rootfsPath);
@@ -567,6 +580,10 @@ onmessage = async ({data}) => {
     }
     const startAotSchedulers = () => {
       aot.startMs = performance.now() - began;
+      if (images?.store && images?.manifestSha) {
+        const exe = vmia.lastExeDigest?.();
+        if (exe) images.store.putExeDigest(images.manifestSha, exe).catch(() => {});
+      }
       if (images && aot.translate) setInterval(() => translateMore(images), TRANSLATE_EVERY_MS);
       setInterval(report, 500);
       report();
@@ -651,17 +668,9 @@ onmessage = async ({data}) => {
       return;
     }
     const aotFlag = aot.enabled ? [] : ['--debug', 'aot=off'];
-    appInstaller = await AppInstaller.open(vmia.translator());
-    currentAppKey = AppInstaller.appKey({
-      gui: isDesktop ? data.gui : null,
-      command: Array.isArray(data.command) && data.command.length ? data.command : null,
-      rootfsUrl: rootfsPath,
-      gpu: data.gpu,
-    });
-    const skipWarm = data.noWarm === '1' || data.noWarm === 'true' || data.noWarm === true;
-    const warm = !skipWarm && appInstaller.available
-      ? await appInstaller.loadWarmSnapshot(currentAppKey)
-      : null;
+    const instRes = installerReady ? await installerReady : null;
+    appInstaller = instRes?.inst || await AppInstaller.open(vmia.translator());
+    const warm = instRes ? instRes.warm : (!skipWarm && appInstaller.available ? await appInstaller.loadWarmSnapshot(currentAppKey) : null);
     postMessage({
       type: 'install_state',
       available: appInstaller.available,
@@ -822,6 +831,10 @@ async function takeImages(wasm, manifest) {
   const modules = [];
   const bgPreload = [];
   const index = await shippedIndex(store, resolvedManifest);
+  if (manifestSha) {
+    const cachedExe = await store?.exeDigest(manifestSha).catch(() => null);
+    if (cachedExe) vmia.cacheExeDigest?.(cachedExe);
+  }
   if (index) {
     const number = vmia.aot(index, load);
     const names = number >= 0 ? vmia.aotModules(number).map(module => module.name) : [];
@@ -871,6 +884,7 @@ async function takeImages(wasm, manifest) {
   return {
     wasm, regions, tier2: new AotTier2Scheduler(),
     pool: [], inFlight: new Set(), deferred: [],
+    store, manifestSha,
   };
 }
 

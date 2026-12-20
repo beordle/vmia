@@ -244,6 +244,19 @@ export class AotStore {
     await finished(transaction);
   }
 
+  async exeDigest(key) {
+    if (!key) return null;
+    const rec = await done(this.#db.transaction('images').objectStore('images').get(`${this.#prefix}exe:${key}`));
+    return rec && rec.path && rec.size && rec.sha256 && rec.sample ? rec : null;
+  }
+
+  async putExeDigest(key, rec) {
+    if (!key || !rec?.path || !rec?.size || !rec?.sha256 || !rec?.sample) return;
+    const transaction = this.#db.transaction('images', 'readwrite');
+    transaction.objectStore('images').put({...rec, made: Date.now()}, `${this.#prefix}exe:${key}`);
+    await finished(transaction);
+  }
+
   // The image the page made of `region`, or undefined.
   async image(region) {
     return done(this.#db.transaction('images').objectStore('images').get(this.#prefix + region));

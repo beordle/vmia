@@ -3487,6 +3487,50 @@ export class Vmia {
     this.#exports.vmia_aot_record();
   }
 
+  cacheExeDigest({path, size, sha256, sample}) {
+    if (!this.#exports.vmia_aot_cache_exe || !path || !size || !sha256 || !sample) return;
+    const pathBytes = new TextEncoder().encode(String(path));
+    const pPtr = this.#alloc(pathBytes.length + 1);
+    const dPtr = this.#alloc(32);
+    const sPtr = this.#alloc(64);
+    try {
+      const mem = this.#bytes();
+      mem.set(pathBytes, pPtr);
+      mem[pPtr + pathBytes.length] = 0;
+      mem.set(sha256 instanceof Uint8Array ? sha256.subarray(0, 32) : new Uint8Array(sha256).subarray(0, 32), dPtr);
+      mem.set(sample instanceof Uint8Array ? sample.subarray(0, 64) : new Uint8Array(sample).subarray(0, 64), sPtr);
+      this.#exports.vmia_aot_cache_exe(pPtr, BigInt(size), dPtr, sPtr);
+    } finally {
+      this.#exports.vmia_free(sPtr);
+      this.#exports.vmia_free(dPtr);
+      this.#exports.vmia_free(pPtr);
+    }
+  }
+
+  lastExeDigest() {
+    if (!this.#exports.vmia_aot_last_exe) return null;
+    const pPtr = this.#alloc(512);
+    const szPtr = this.#alloc(8);
+    const dPtr = this.#alloc(32);
+    const sPtr = this.#alloc(64);
+    try {
+      if (!this.#exports.vmia_aot_last_exe(pPtr, 512, szPtr, dPtr, sPtr)) return null;
+      const mem = this.#bytes();
+      let end = pPtr;
+      while (end < pPtr + 512 && mem[end] !== 0) ++end;
+      const path = new TextDecoder().decode(mem.slice(pPtr, end));
+      const size = Number(this.#view().getBigUint64(szPtr, true));
+      const sha256 = mem.slice(dPtr, dPtr + 32);
+      const sample = mem.slice(sPtr, sPtr + 64);
+      return path && size ? {path, size, sha256, sample} : null;
+    } finally {
+      this.#exports.vmia_free(sPtr);
+      this.#exports.vmia_free(dPtr);
+      this.#exports.vmia_free(szPtr);
+      this.#exports.vmia_free(pPtr);
+    }
+  }
+
   // The profile of the blocks the interpreter ran that no image had (aotRecord, or `run --debug
   // aot-profile ...`), as text: vmia-aot-build's input.
   aotProfile() {
