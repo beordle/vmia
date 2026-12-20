@@ -1940,20 +1940,22 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                 const SpvVal *vt = READ_V(ins->ops[0], tv0);
                 const SpvVal *vf = READ_V(ins->ops[1], tv1);
                 const SpvVal *vc = READ_V(ins->ops[2], tv2);
-                if ((vt && vt->kind == SPV_VAL_PTR) || (vf && vf->kind == SPV_VAL_PTR)) {
-                    // Pointer select (e.g. select i1 %has_cfg, ptr @fc_cfg, ptr %buf0):
-                    // in SPIR-V Logical addressing, propagate the valid SSBO buffer pointer + slot.
-                    const SpvVal *chosen = (vt && vt->kind == SPV_VAL_PTR && vt->res_slot >= 0) ? vt :
-                                           (vf && vf->kind == SPV_VAL_PTR && vf->res_slot >= 0) ? vf :
-                                           (vt && vt->kind == SPV_VAL_PTR) ? vt : vf;
-                    uint32_t ptr_spv = (chosen && (!use_cfg || chosen->def_bb == cur_bb_tag)) ? chosen->spv_id : 0u;
-                    PUB_V(this_val, SPV_VAL_PTR, ptr_spv);
+                if ((vt && (vt->kind == SPV_VAL_PTR || vt->kind == SPV_VAL_TEX || vt->kind == SPV_VAL_SMP)) ||
+                    (vf && (vf->kind == SPV_VAL_PTR || vf->kind == SPV_VAL_TEX || vf->kind == SPV_VAL_SMP))) {
+                    // Resource/pointer select (e.g. select i1 %has_cfg, ptr @fc_cfg, ptr %buf0, or sampler/texture select):
+                    // in SPIR-V Logical addressing, propagate the valid resource kind + slot.
+                    const SpvVal *chosen = (vt && (vt->kind == SPV_VAL_PTR || vt->kind == SPV_VAL_TEX || vt->kind == SPV_VAL_SMP) && vt->res_slot >= 0) ? vt :
+                                           (vf && (vf->kind == SPV_VAL_PTR || vf->kind == SPV_VAL_TEX || vf->kind == SPV_VAL_SMP) && vf->res_slot >= 0) ? vf :
+                                           (vt && (vt->kind == SPV_VAL_PTR || vt->kind == SPV_VAL_TEX || vt->kind == SPV_VAL_SMP)) ? vt : vf;
+                    SpvValKind ck = chosen ? chosen->kind : SPV_VAL_PTR;
+                    uint32_t ptr_spv = (chosen && ck == SPV_VAL_PTR && (!use_cfg || chosen->def_bb == cur_bb_tag)) ? chosen->spv_id : 0u;
+                    PUB_V(this_val, ck, ptr_spv);
                     if (this_val < ssa_cap && ssa_vals && chosen) {
                         ssa_vals[this_val].res_slot = chosen->res_slot;
                         ssa_vals[this_val].has_const_u32 = chosen->has_const_u32;
                         ssa_vals[this_val].const_u32 = chosen->const_u32;
                         ssa_vals[this_val].ptr_byte_rem = chosen->ptr_byte_rem;
-                        if (!use_cfg || chosen->def_bb == cur_bb_tag) {
+                        if (ck == SPV_VAL_PTR && (!use_cfg || chosen->def_bb == cur_bb_tag)) {
                             ssa_vals[this_val].ptr_word_id = chosen->ptr_word_id;
                         }
                     }
@@ -2081,33 +2083,55 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                 PUB_V(this_val, out_k, res);
                 out->translated_insts++;
             } else if (ins->op == AIR_OP_PHI) {
-                // Real PHI lowering: in multi-block CFG mode, select exact incoming value by matching prev_bb_val!
-                SpvValKind pk = spv_air_type_to_kind(mod, ins->type_idx);
-                if (pk < SPV_VAL_F32 || pk > SPV_VAL_VEC4) pk = SPV_VAL_F32;
-                uint32_t acc = spv_as_kind(&ctx, NULL, pk, cur_scalar);
-                int has_any = 0;
+                // Check if this PHI merges resource handles (TEX / SMP / PTR) first.
+                const SpvVal *res_in = NULL;
                 for (uint32_t pi = 0; pi + 1 < ins->op_count; pi += 2) {
                     const SpvVal *iv = READ_V(ins->ops[pi], tv0);
-                    if (!iv) continue;
-                    uint32_t val_i = spv_as_kind(&ctx, iv, pk, cur_scalar);
-                    if (!has_any) {
-                        acc = val_i;
-                        has_any = 1;
-                    } else if (use_cfg) {
-                        uint32_t c_bb = spv_emit_u32_const(&ctx, ins->ops[pi + 1]);
-                        uint32_t eq = next_id++;
-                        spv_op(&body, SPV_OP_IEQUAL, 5);
-                        spv_push(&body, id_bool);
-                        spv_push(&body, eq);
-                        spv_push(&body, prev_bb_val);
-                        spv_push(&body, c_bb);
-                        acc = spv_emit_select(&ctx, pk, eq, val_i, acc);
+                    if (iv && (iv->kind == SPV_VAL_TEX || iv->kind == SPV_VAL_SMP || iv->kind == SPV_VAL_PTR)) {
+                        if (!res_in || iv->res_slot >= 0) {
+                            res_in = iv;
+                            if (iv->res_slot >= 0) break;
+                        }
                     }
                 }
-                if (pk == SPV_VAL_F32) cur_scalar = acc;
-                else if (pk == SPV_VAL_VEC4) cur_vec4 = acc;
-                PUB_V(this_val, pk, acc);
-                out->translated_insts++;
+                if (res_in) {
+                    PUB_V(this_val, res_in->kind, 0u);
+                    if (this_val < ssa_cap && ssa_vals) {
+                        ssa_vals[this_val].res_slot = res_in->res_slot;
+                        ssa_vals[this_val].has_const_u32 = res_in->has_const_u32;
+                        ssa_vals[this_val].const_u32 = res_in->const_u32;
+                        ssa_vals[this_val].ptr_byte_rem = res_in->ptr_byte_rem;
+                    }
+                    out->translated_insts++;
+                } else {
+                    // Real PHI lowering: in multi-block CFG mode, select exact incoming value by matching prev_bb_val!
+                    SpvValKind pk = spv_air_type_to_kind(mod, ins->type_idx);
+                    if (pk < SPV_VAL_F32 || pk > SPV_VAL_VEC4) pk = SPV_VAL_F32;
+                    uint32_t acc = spv_as_kind(&ctx, NULL, pk, cur_scalar);
+                    int has_any = 0;
+                    for (uint32_t pi = 0; pi + 1 < ins->op_count; pi += 2) {
+                        const SpvVal *iv = READ_V(ins->ops[pi], tv0);
+                        if (!iv) continue;
+                        uint32_t val_i = spv_as_kind(&ctx, iv, pk, cur_scalar);
+                        if (!has_any) {
+                            acc = val_i;
+                            has_any = 1;
+                        } else if (use_cfg) {
+                            uint32_t c_bb = spv_emit_u32_const(&ctx, ins->ops[pi + 1]);
+                            uint32_t eq = next_id++;
+                            spv_op(&body, SPV_OP_IEQUAL, 5);
+                            spv_push(&body, id_bool);
+                            spv_push(&body, eq);
+                            spv_push(&body, prev_bb_val);
+                            spv_push(&body, c_bb);
+                            acc = spv_emit_select(&ctx, pk, eq, val_i, acc);
+                        }
+                    }
+                    if (pk == SPV_VAL_F32) cur_scalar = acc;
+                    else if (pk == SPV_VAL_VEC4) cur_vec4 = acc;
+                    PUB_V(this_val, pk, acc);
+                    out->translated_insts++;
+                }
             } else if (ins->op == AIR_OP_RET) {
                 if (ins->op_count >= 1) {
                     const SpvVal *rv = READ_V(ins->ops[0], tv0);

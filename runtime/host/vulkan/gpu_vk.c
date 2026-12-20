@@ -833,10 +833,30 @@ typedef struct {
 } VkGpuCtx;
 
 typedef struct {
+    uint32_t constantID;
+    uint32_t offset;
+    size_t size;
+} VkSpecializationMapEntry;
+
+typedef struct {
+    uint32_t mapEntryCount;
+    const VkSpecializationMapEntry *pMapEntries;
+    size_t dataSize;
+    const void *pData;
+} VkSpecializationInfo;
+
+typedef struct {
     VkPipeline pipeline;
+    VkPipeline topo_pipes[5]; // 0=POINT, 1=LINE, 2=LINE_STRIP, 3=TRIANGLE, 4=TRIANGLE_STRIP
     char vname[64];
     char fname[64];
     uint32_t na, nb;
+    VkShaderModule vmod, fmod;
+    VkVertexInputBindingDescription vbinds[16];
+    VkVertexInputAttributeDescription vattrs[16];
+    VkPipelineColorBlendAttachmentState cba;
+    VkRenderPass rp;
+    VkSpecializationInfo vspec_info, fspec_info;
 } VkGpuPipeline;
 
 typedef struct {
@@ -872,19 +892,6 @@ typedef struct {
     AirMtlb mtlb;
     int has_mtlb;
 } VkGpuLibrary;
-
-typedef struct {
-    uint32_t constantID;
-    uint32_t offset;
-    size_t size;
-} VkSpecializationMapEntry;
-
-typedef struct {
-    uint32_t mapEntryCount;
-    const VkSpecializationMapEntry *pMapEntries;
-    size_t dataSize;
-    const void *pData;
-} VkSpecializationInfo;
 
 typedef struct {
     AirSpirvModule spv;
@@ -1692,8 +1699,13 @@ static void vk_object_destroy(void *ctx, uint32_t kind, void *backend_obj) {
     }
     if (kind == VMIA_GPU_OBJ_RENDER_PIPELINE || kind == VMIA_GPU_OBJ_COMPUTE_PIPELINE) {
         VkGpuPipeline *pso = (VkGpuPipeline *)backend_obj;
-        if (pso->pipeline && c && c->device && c->destroy_pipeline) {
-            c->destroy_pipeline(c->device, pso->pipeline, NULL);
+        if (c && c->device && c->destroy_pipeline) {
+            for (int ti = 0; ti < 5; ++ti) {
+                if (pso->topo_pipes[ti] && pso->topo_pipes[ti] != pso->pipeline) {
+                    c->destroy_pipeline(c->device, pso->topo_pipes[ti], NULL);
+                }
+            }
+            if (pso->pipeline) c->destroy_pipeline(c->device, pso->pipeline, NULL);
         }
         free(pso);
         return;
@@ -2146,10 +2158,74 @@ static void *vk_render_pipeline_create(void *ctx, const KernelGpuContext *gctx, 
                 .renderPass = pso_rp ? pso_rp : c->default_rp,
                 .basePipelineIndex = -1,
             };
+            pso->vmod = vfn->shader_module;
+            pso->fmod = ffn->shader_module;
+            pso->na = na;
+            pso->nb = nb;
+            memcpy(pso->vbinds, vbinds, sizeof(vbinds));
+            memcpy(pso->vattrs, vattrs, sizeof(vattrs));
+            pso->cba = cba;
+            pso->rp = pso_rp ? pso_rp : c->default_rp;
+            pso->vspec_info = vfn->spec_info;
+            pso->fspec_info = ffn->spec_info;
             (void)c->create_gfx_pipelines(c->device, 0, 1, &gpci, NULL, &pso->pipeline);
+            pso->topo_pipes[3] = pso->pipeline;
         }
     }
     return pso;
+}
+
+static VkPipeline vk_pso_for_prim(const VkGpuCtx *c, VkGpuPipeline *pso, uint32_t prim_type) {
+    if (!pso) return 0;
+    uint32_t topo = (prim_type < 5u) ? prim_type : 3u;
+    if (pso->topo_pipes[topo]) return pso->topo_pipes[topo];
+    if (!c || !c->device || !c->create_gfx_pipelines || !pso->vmod || !pso->fmod || !pso->rp) return pso->pipeline;
+    VkPipelineShaderStageCreateInfo stages[2] = {
+        {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT,
+         .module = pso->vmod, .pName = pso->vname[0] ? pso->vname : "main",
+         .pSpecializationInfo = pso->vspec_info.mapEntryCount ? &pso->vspec_info : NULL},
+        {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
+         .module = pso->fmod, .pName = pso->fname[0] ? pso->fname : "main",
+         .pSpecializationInfo = pso->fspec_info.mapEntryCount ? &pso->fspec_info : NULL},
+    };
+    VkPipelineVertexInputStateCreateInfo vi = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+        .vertexBindingDescriptionCount = pso->nb, .pVertexBindingDescriptions = pso->nb ? pso->vbinds : NULL,
+        .vertexAttributeDescriptionCount = pso->na, .pVertexAttributeDescriptions = pso->na ? pso->vattrs : NULL,
+    };
+    VkPipelineInputAssemblyStateCreateInfo ia = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, .topology = topo,
+    };
+    VkViewport vp = {0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f};
+    VkRect2D sc = {0, 0, 1, 1};
+    VkPipelineViewportStateCreateInfo vps = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+        .viewportCount = 1, .pViewports = &vp, .scissorCount = 1, .pScissors = &sc,
+    };
+    VkPipelineRasterizationStateCreateInfo rs = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .lineWidth = 1.0f,
+    };
+    VkPipelineMultisampleStateCreateInfo ms = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = 1,
+    };
+    VkPipelineColorBlendStateCreateInfo cb = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+        .attachmentCount = 1, .pAttachments = &pso->cba,
+    };
+    static const uint32_t kDynStates[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo ds = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+        .dynamicStateCount = 2, .pDynamicStates = kDynStates,
+    };
+    VkGraphicsPipelineCreateInfo gpci = {
+        .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+        .stageCount = 2, .pStages = stages, .pVertexInputState = &vi, .pInputAssemblyState = &ia,
+        .pViewportState = &vps, .pRasterizationState = &rs, .pMultisampleState = &ms,
+        .pColorBlendState = &cb, .pDynamicState = &ds, .layout = c->empty_layout,
+        .renderPass = pso->rp, .basePipelineIndex = -1,
+    };
+    (void)c->create_gfx_pipelines(c->device, 0, 1, &gpci, NULL, &pso->topo_pipes[topo]);
+    return pso->topo_pipes[topo] ? pso->topo_pipes[topo] : pso->pipeline;
 }
 
 static void *vk_tile_pipeline_create(void *ctx, const KernelGpuContext *gctx, const VmiaGpuTilePipelineDesc *d,
@@ -2409,6 +2485,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
         const uint8_t *end = p + len;
         VkPipeline cur_comp = 0;
         VkPipeline cur_gfx = 0;
+        VkGpuPipeline *cur_pso = NULL;
         VkGpuBuffer *cur_vbs[VMIA_VK_MAX_BUFFERS] = {0};
         VkGpuBuffer *cur_fbs[VMIA_VK_MAX_BUFFERS] = {0};
         VkGpuBuffer *cur_cbs[VMIA_VK_MAX_BUFFERS] = {0};
@@ -2515,6 +2592,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 VmiaGpuCmdHandle h;
                 memcpy(&h, p, sizeof(h));
                 VkGpuPipeline *pso = (VkGpuPipeline *)kernel_gpu_lookup(gctx, h.handle, VMIA_GPU_OBJ_RENDER_PIPELINE);
+                cur_pso = pso;
                 cur_gfx = pso ? pso->pipeline : 0;
                 if (cb && in_rp && cur_gfx) c->cmd_bind_pipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, cur_gfx);
             } else if (hdr.op == VMIA_GPU_CMD_SET_VERTEX_BUFFER && hdr.size >= sizeof(VmiaGpuCmdBindBuffer) && gctx) {
@@ -2688,6 +2766,13 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 }
                 VmiaGpuCmdDrawPrimitives dr;
                 memcpy(&dr, p, sizeof(dr));
+                if (cur_pso && dr.primitive_type != 3u) {
+                    VkPipeline tp = vk_pso_for_prim(c, cur_pso, dr.primitive_type);
+                    if (tp && tp != cur_gfx) {
+                        cur_gfx = tp;
+                        c->cmd_bind_pipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, cur_gfx);
+                    }
+                }
                 c->cmd_draw(cb, dr.vertex_count, dr.instance_count ? dr.instance_count : 1,
                             dr.vertex_start, dr.base_instance);
                 stat_draws++;
@@ -2714,6 +2799,13 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                     if (pc_dirty && c->cmd_push_constants && c->empty_layout) {
                         c->cmd_push_constants(cb, c->empty_layout, VK_SHADER_STAGE_ALL, 0, (uint32_t)sizeof(pc), &pc);
                         pc_dirty = 0;
+                    }
+                    if (cur_pso && di.primitive_type != 3u) {
+                        VkPipeline tp = vk_pso_for_prim(c, cur_pso, di.primitive_type);
+                        if (tp && tp != cur_gfx) {
+                            cur_gfx = tp;
+                            c->cmd_bind_pipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, cur_gfx);
+                        }
                     }
                     c->cmd_bind_ib(cb, ib->buf, di.index_buffer_offset, di.index_type ? 1u : 0u);
                     c->cmd_draw_indexed(cb, di.index_count, di.instance_count ? di.instance_count : 1,
