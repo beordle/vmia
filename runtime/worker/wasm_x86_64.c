@@ -5278,117 +5278,35 @@ static int restored_window_matches(const GuestMemory *mem, const GuestRegion *re
     return !memcmp(actual.identity, key->identity, sizeof(actual.identity));
 }
 
-static struct {
-    char path[512];
-    uint64_t size;
-    unsigned char sha256[32];
-    unsigned char sample[64];
-    int valid;
-} cached_exe;
-
-WASM_EXPORT("vmia_aot_cache_exe")
-void vmia_aot_cache_exe(const char *path, uint64_t size, const unsigned char sha256_in[32],
-                        const unsigned char sample_in[64]) {
-    if (!path || !path[0] || !size || !sha256_in || !sample_in) return;
-    size_t len = strlen(path);
-    if (len >= sizeof(cached_exe.path)) return;
-    memcpy(cached_exe.path, path, len + 1);
-    cached_exe.size = size;
-    memcpy(cached_exe.sha256, sha256_in, 32);
-    memcpy(cached_exe.sample, sample_in, 64);
-    cached_exe.valid = 1;
-}
-
-WASM_EXPORT("vmia_aot_last_exe")
-int vmia_aot_last_exe(char *path_out, size_t cap, uint64_t *size_out, unsigned char sha256_out[32],
-                      unsigned char sample_out[64]) {
-    if (!cached_exe.valid) return 0;
-    size_t len = strlen(cached_exe.path);
-    if (path_out && cap) {
-        size_t n = len < cap - 1 ? len : cap - 1;
-        memcpy(path_out, cached_exe.path, n);
-        path_out[n] = '\0';
-    }
-    if (size_out) *size_out = cached_exe.size;
-    if (sha256_out) memcpy(sha256_out, cached_exe.sha256, 32);
-    if (sample_out) memcpy(sample_out, cached_exe.sample, 64);
-    return 1;
-}
-
 static int restored_exe_matches(WasmProcess *self, const GuestRegion *reg, const ShadowShareRegionKey *key,
-                                int *exe_hashed, ShadowContentIdentity *exe_id) {
+                                int *exe_statted, uint64_t *exe_size) {
     if (key->kind != SHADOW_SHARE_CONTENT) return 0;
     uint64_t start = reg->start.value, end = start + reg->size;
     if (key->start != start || key->end != end || !key->identity[0]) return 0;
-    if (*exe_hashed == 0) {
-        *exe_hashed = -1;
+    if (*exe_statted == 0) {
+        *exe_statted = -1;
         const char *exe = worker.mounts.vfs.proc.exe_path;
         if (exe[0]) {
             GuestFileDescription *desc = NULL;
             if (kernel_files_open(&self->kernel_files, exe, KOPEN_RDONLY, &desc) == 0) {
                 const GuestFdResource *res = guest_file_resource(desc);
                 KernelStat st = {0};
-                if (res && res->ops && res->ops->stat && res->ops->pread &&
-                    res->ops->stat(res->metadata, &st) == 0 && st.size > 0 &&
-                    (uint64_t)st.size == key->identity[0]) {
-                    uint64_t total = (uint64_t)st.size;
-                    unsigned char cur_sample[64] = {0};
-                    int have_sample = 0;
-                    if (total >= 64) {
-                        int64_t h = res->ops->pread(res->metadata, cur_sample, 32, 0);
-                        int64_t t = res->ops->pread(res->metadata, cur_sample + 32, 32, (int64_t)(total - 32));
-                        if (h == 32 && t == 32) have_sample = 1;
-                    }
-                    if (have_sample && cached_exe.valid && cached_exe.size == total &&
-                        !strcmp(cached_exe.path, exe) && !memcmp(cached_exe.sample, cur_sample, 64)) {
-                        exe_id->size = total;
-                        memcpy(exe_id->sha256, cached_exe.sha256, 32);
-                        *exe_hashed = 1;
-                    } else {
-                        Sha256 sha;
-                        sha256_init(&sha);
-                        enum { EXE_HASH_CHUNK = 1024u * 1024u };
-                        unsigned char *buf = malloc(EXE_HASH_CHUNK);
-                        if (buf) {
-                            uint64_t off = 0;
-                            while (off < total) {
-                                size_t want = (total - off) < EXE_HASH_CHUNK ? (size_t)(total - off) : EXE_HASH_CHUNK;
-                                int64_t n = res->ops->pread(res->metadata, buf, want, (int64_t)off);
-                                if (n <= 0) break;
-                                sha256_update(&sha, buf, (size_t)n);
-                                off += (uint64_t)n;
-                            }
-                            free(buf);
-                            if (off == total) {
-                                exe_id->size = total;
-                                sha256_final(&sha, exe_id->sha256);
-                                *exe_hashed = 1;
-                                if (have_sample && strlen(exe) < sizeof(cached_exe.path)) {
-                                    strcpy(cached_exe.path, exe);
-                                    cached_exe.size = total;
-                                    memcpy(cached_exe.sha256, exe_id->sha256, 32);
-                                    memcpy(cached_exe.sample, cur_sample, 64);
-                                    cached_exe.valid = 1;
-                                }
-                            }
-                        }
-                    }
+                if (res && res->ops && res->ops->stat && res->ops->stat(res->metadata, &st) == 0 && st.size > 0) {
+                    *exe_size = (uint64_t)st.size;
+                    *exe_statted = 1;
                 }
                 guest_file_release(desc);
             }
         }
     }
-    if (*exe_hashed != 1 || exe_id->size != key->identity[0]) return 0;
-    ShadowShareRegionKey actual = shadow_share_content_key(exe_id, start, reg->size, start - key->origin);
-    actual.identity[5] = key->identity[5];
-    return !memcmp(actual.identity, key->identity, sizeof(actual.identity));
+    return *exe_statted == 1 && *exe_size == key->identity[0];
 }
 
 static void aot_attach_restored(WasmProcess *self) {
     if (aot.off || !aot.image_count) return;
     const GuestMemory *mem = &self->space.memory;
-    int exe_hashed = 0;
-    ShadowContentIdentity exe_id = {0};
+    int exe_statted = 0;
+    uint64_t exe_size = 0;
     for (size_t r = 0; r < mem->region_count; ++r) {
         GuestRegion reg = *guest_region_at(mem, r);
         if (!(reg.permissions & GUEST_EXEC) || (reg.permissions & GUEST_WRITE)) continue;
@@ -5407,7 +5325,7 @@ static void aot_attach_restored(WasmProcess *self) {
                 }
                 if (dup) continue;
                 if (!restored_window_matches(mem, &reg, k) &&
-                    !restored_exe_matches(self, &reg, k, &exe_hashed, &exe_id))
+                    !restored_exe_matches(self, &reg, k, &exe_statted, &exe_size))
                     continue;
                 if (self->aot_map_count == self->aot_map_capacity) {
                     size_t cap = self->aot_map_capacity ? self->aot_map_capacity * 2 : 8;

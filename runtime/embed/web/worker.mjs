@@ -580,10 +580,6 @@ onmessage = async ({data}) => {
     }
     const startAotSchedulers = () => {
       aot.startMs = performance.now() - began;
-      if (images?.store && images?.manifestSha) {
-        const exe = vmia.lastExeDigest?.();
-        if (exe) images.store.putExeDigest(images.manifestSha, exe).catch(() => {});
-      }
       if (images && aot.translate) setInterval(() => translateMore(images), TRANSLATE_EVERY_MS);
       setInterval(report, 500);
       report();
@@ -831,10 +827,6 @@ async function takeImages(wasm, manifest) {
   const modules = [];
   const bgPreload = [];
   const index = await shippedIndex(store, resolvedManifest);
-  if (manifestSha) {
-    const cachedExe = await store?.exeDigest(manifestSha).catch(() => null);
-    if (cachedExe) vmia.cacheExeDigest?.(cachedExe);
-  }
   if (index) {
     const number = vmia.aot(index, load);
     const names = number >= 0 ? vmia.aotModules(number).map(module => module.name) : [];
@@ -884,7 +876,6 @@ async function takeImages(wasm, manifest) {
   return {
     wasm, regions, tier2: new AotTier2Scheduler(),
     pool: [], inFlight: new Set(), deferred: [],
-    store, manifestSha,
   };
 }
 
