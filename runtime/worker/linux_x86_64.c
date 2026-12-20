@@ -895,6 +895,7 @@ static void *thread_main(void *argument) {
 // EPERM); an IA-32 process's names a struct user_desc, which the new thread's TLS entry is set
 // from (*ia32 then, and *desc read and checked: EFAULT, EINVAL), as do_set_thread_area sets the
 // child's. A vfork child's, which runs on its parent's thread, is not taken (refactor/57-ia32.md).
+#if !defined(__aarch64__)
 static int clone_tls(WorkerProcess *self, const KernelCloneArgs *request, LinuxUserDesc *desc, int *ia32) {
     *ia32 = 0;
     if (!(request->flags & KERNEL_CLONE_SETTLS) || self->process.machine != GUEST_X86_64) return 0;
@@ -908,6 +909,19 @@ static int clone_tls(WorkerProcess *self, const KernelCloneArgs *request, LinuxU
     *ia32 = 1;
     return 0;
 }
+
+// Sets the new thread's IA-32 TLS entry clone_tls read and checked.
+static void clone_tls_apply(LinuxGuestThread *thread, LinuxUserDesc *desc) { worker.engine->tls_area(thread, 1, desc); }
+#else
+// An AArch64 guest's TLS is the register the clone sets; it has no IA-32 entries.
+static int clone_tls(WorkerProcess *self, const KernelCloneArgs *request, LinuxUserDesc *desc, int *ia32) {
+    (void)self, (void)request, (void)desc;
+    *ia32 = 0;
+    return 0;
+}
+
+static void clone_tls_apply(LinuxGuestThread *thread, LinuxUserDesc *desc) { (void)thread, (void)desc; }
+#endif
 
 // A thread of this process (HostTask.clone_thread, with KernelCloneArgs and the guest tid): a host
 // thread that starts in a copy of the caller's guest state, whose host tid it returns. It waits for the process lock, which the caller holds
@@ -939,7 +953,7 @@ static int64_t clone_thread(LinuxGuestThread *parent, const uint64_t args[6]) {
         child->guest.clear_child_tid = request.child_tid;
     child->guest.task = &child->task;
     int error = worker.engine->clone(parent, &child->guest, request.stack);
-    if (!error && ia32_tls) worker.engine->tls_area(&child->guest, 1, &tls); // checked (clone_tls)
+    if (!error && ia32_tls) clone_tls_apply(&child->guest, &tls); // checked (clone_tls)
     if (error) {
         kernel_task_release(&child->task);
         free(child);
@@ -1248,7 +1262,7 @@ static int64_t fork_process(KernelTask *task, const uint64_t args[6]) {
     if (pid) return pid;
     become_child_process(task, (int32_t)args[5]);
     keep_shared_memory(self); // inherited (a vfork child's execve starts with none)
-    if (ia32_tls) worker.engine->tls_area(thread, 1, &tls); // checked before the fork (clone_tls)
+    if (ia32_tls) clone_tls_apply(thread, &tls); // checked before the fork (clone_tls)
     else if (request.flags & KERNEL_CLONE_SETTLS) thread->guest_fs = request.tls;
     thread->clear_child_tid = request.flags & KERNEL_CLONE_CHILD_CLEARTID ? request.child_tid : 0;
     if (request.stack) self->process.abi->set_stack_pointer(task->regs, request.stack);
