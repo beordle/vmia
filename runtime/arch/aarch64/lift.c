@@ -274,8 +274,8 @@ static int lift_simd_fast(IrBlock *b, uint32_t insn) {
     unsigned rn = (insn >> 5) & 31u;
     unsigned rd = insn & 31u;
 
-    // 1. Modified immediate: MOVI / MVNI / ORR imm / BIC imm (immh == 0, bits [22:19] == 0)
-    if ((insn & 0x9ff80400u) == 0x0f000400u) {
+    // 1. Modified immediate: MOVI / MVNI / ORR imm / BIC imm (immh == 0, bits [22:19] == 0; o2 = 0)
+    if ((insn & 0x9ff80c00u) == 0x0f000400u) {
         unsigned op = (insn >> 29) & 1u;
         unsigned cmode = (insn >> 12) & 0xfu;
         uint64_t abc = (insn >> 16) & 7u;
@@ -410,6 +410,12 @@ static int lift_simd_fast(IrBlock *b, uint32_t insn) {
             IrValue vm = ir_get(b, IR_V128, AARCH64_SLOT_VREG(rm));
             IrOpcode iop = (opcode == 1) ? (u ? IR_VADDUS : IR_VADDS) : (u ? IR_VSUBUS : IR_VSUBS);
             IrValue res = ir_vec(b, iop, size, vn, vm);
+            // FPSR.QC when a lane saturated: when the saturated sum differs from the wrapped one.
+            IrValue wrap = ir_vec(b, opcode == 1 ? IR_VADD : IR_VSUB, size, vn, vm);
+            IrValue sat = q ? ir_cmp(b, IR_NE, res, wrap)
+                            : ir_cmp(b, IR_NE, ir_conv(b, IR_TRUNC, IR_I64, res), ir_conv(b, IR_TRUNC, IR_I64, wrap));
+            IrValue qc = ir_bin(b, IR_SHL, sat, ir_const(b, IR_I32, 27));
+            ir_put(b, AARCH64_SLOT_FPSR, ir_bin(b, IR_OR, ir_get(b, IR_I32, AARCH64_SLOT_FPSR), qc));
             if (q) {
                 ir_put(b, AARCH64_SLOT_VREG(rd), res);
             } else {
@@ -565,7 +571,7 @@ static int lift_simd_fast(IrBlock *b, uint32_t insn) {
     }
 
     // 6. EXT Vd, Vn, Vm, #imm4
-    if ((insn & 0xbf208400u) == 0x2e000000u) {
+    if ((insn & 0xbfe08400u) == 0x2e000000u) {
         unsigned imm4 = (insn >> 11) & 0xfu;
         if (q) {
             IrValue vn = ir_get(b, IR_V128, AARCH64_SLOT_VREG(rn));
@@ -600,7 +606,7 @@ static int lift_simd_fast(IrBlock *b, uint32_t insn) {
             unsigned tz = (unsigned)__builtin_ctz(imm5);
             unsigned idx = imm5 >> (tz + 1u);
             unsigned esize = 1u << tz;
-            if (tz <= 3 && (tz < 3 || q) && idx * esize < 16u) {
+            if (tz <= 3 && (tz == 3) == (q != 0) && idx * esize < 16u) { // Q = 1 for X only
                 IrType ty = tz == 0 ? IR_I8 : tz == 1 ? IR_I16 : tz == 2 ? IR_I32 : IR_I64;
                 IrValue v = ir_get(b, ty, AARCH64_SLOT_VREG(rn) + idx * esize);
                 if (tz < 2) v = ir_conv(b, IR_ZEXT, IR_I32, v);
@@ -1287,7 +1293,7 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, int
         }
 
         // 3f. AdvSIMD load/store multiple structures (LD1..LD4 / ST1..ST4, no-offset & post-index)
-        if ((insn & 0xbf9f0000u) == 0x0c000000u || (insn & 0xbfa00000u) == 0x0c800000u) {
+        if ((insn & 0xbfbf0000u) == 0x0c000000u || (insn & 0xbfa00000u) == 0x0c800000u) {
             unsigned q = (insn >> 30) & 1u;
             unsigned post = (insn >> 23) & 1u;
             unsigned L = (insn >> 22) & 1u;
@@ -1655,8 +1661,10 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, int
     // 5. Scalar Floating-Point & AdvSIMD (bits [27:25] == 111)
     if (((insn >> 25) & 7u) == 7u) {
         unsigned ftype = (insn >> 22) & 3u;
+        // The scalar forms below need M = 0 and S = 0 (bits 31 and 29; bit 31 is sf in the
+        // conversions); what they do not take goes to the helper, which refuses the unallocated.
         // 5a. Scalar FP 2-source: FMUL/FDIV/FADD/FSUB (ftype 0=S, 1=D)
-        if ((insn & 0x5f200c00u) == 0x1e200800u && ftype <= 1) {
+        if ((insn & 0xff200c00u) == 0x1e200800u && ftype <= 1) {
             unsigned opcode = (insn >> 12) & 0xfu;
             IrType ty = ftype == 0 ? IR_I32 : IR_I64;
             unsigned eb = ftype == 0 ? 4u : 8u;
@@ -1676,7 +1684,7 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, int
             }
         }
         // 5b. Scalar FP 1-source: FMOV, FABS, FNEG, FSQRT, FCVT (S<->D), FRINT*
-        if ((insn & 0x5f207c00u) == 0x1e204000u && ftype <= 1) {
+        if ((insn & 0xff207c00u) == 0x1e204000u && ftype <= 1) {
             unsigned opcode = (insn >> 15) & 0x3fu;
             IrType ty = ftype == 0 ? IR_I32 : IR_I64;
             unsigned eb = ftype == 0 ? 4u : 8u;
@@ -1712,7 +1720,7 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, int
             }
         }
         // 5c. Scalar FP compare: FCMP / FCMPE (reg or #0.0)
-        if ((insn & 0x5f203c00u) == 0x1e202000u && ftype <= 1) {
+        if ((insn & 0xff20fc07u) == 0x1e202000u && ftype <= 1) {
             unsigned is_zero = (insn >> 3) & 1u;
             IrType ty = ftype == 0 ? IR_I32 : IR_I64;
             IrValue vn = ir_get(b, ty, AARCH64_SLOT_VREG(rn));
@@ -1731,7 +1739,7 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, int
             return 0;
         }
         // 5c2. Scalar FP conditional compare: FCCMP / FCCMPE
-        if ((insn & 0x5f200c00u) == 0x1e200400u && ftype <= 1) {
+        if ((insn & 0xff200c00u) == 0x1e200400u && ftype <= 1) {
             unsigned cond = (insn >> 12) & 0xfu;
             unsigned nzcv = insn & 0xfu;
             IrValue take = eval_cond(b, cond, fh);
@@ -1752,7 +1760,7 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, int
             return 0;
         }
         // 5d. Scalar FP conditional select: FCSEL
-        if ((insn & 0x5f200c00u) == 0x1e200c00u && ftype <= 1) {
+        if ((insn & 0xff200c00u) == 0x1e200c00u && ftype <= 1) {
             unsigned cond = (insn >> 12) & 0xfu;
             IrType ty = ftype == 0 ? IR_I32 : IR_I64;
             unsigned eb = ftype == 0 ? 4u : 8u;
@@ -1762,7 +1770,7 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, int
             return 0;
         }
         // 5e. Scalar FP immediate: FMOV Sd/Dd, #imm8
-        if ((insn & 0x5f201fe0u) == 0x1e201000u && ftype <= 1) {
+        if ((insn & 0xff201fe0u) == 0x1e201000u && ftype <= 1) {
             unsigned imm8 = (insn >> 13) & 0xffu;
             uint64_t sign = (imm8 >> 7) & 1u;
             uint64_t exp_b = (imm8 >> 6) & 1u;
@@ -1780,15 +1788,15 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, int
             return 0;
         }
         // 5f. Conversion between FP and integer: FMOV (GPR<->FP), SCVTF, UCVTF, FCVT*
-        if ((insn & 0x5f20fc00u) == 0x1e200000u) {
+        if ((insn & 0x7f20fc00u) == 0x1e200000u) {
             unsigned rmode = (insn >> 19) & 3u;
             unsigned opcode = (insn >> 16) & 7u;
-            if (opcode == 6 && rmode == 0 && ftype <= 1) { // FMOV Wd/Xd, Sn/Dn
+            if (opcode == 6 && rmode == 0 && ftype <= 1 && sf == ftype) { // FMOV Wd/Xd, Sn/Dn
                 IrType ty = ftype == 0 ? IR_I32 : IR_I64;
                 put_reg(b, rd, sf, 0, ir_get(b, ty, AARCH64_SLOT_VREG(rn)));
                 return 0;
             }
-            if (opcode == 7 && rmode == 0 && ftype <= 1) { // FMOV Sd/Dd, Wn/Xn
+            if (opcode == 7 && rmode == 0 && ftype <= 1 && sf == ftype) { // FMOV Sd/Dd, Wn/Xn
                 put_vreg_scalar(b, rd, ftype == 0 ? 4u : 8u, get_reg(b, rn, sf, 0));
                 return 0;
             }
@@ -1818,7 +1826,7 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, int
             return emit_checked_helper(b, pc, AARCH64_HELPER_FP_OP, insn);
         }
         // 5g. Scalar FP 3-source: FMADD/FMSUB/FNMADD/FNMSUB
-        if ((insn & 0x5f000000u) == 0x1f000000u && ftype <= 1) {
+        if ((insn & 0xff000000u) == 0x1f000000u && ftype <= 1) {
             return emit_checked_helper(b, pc, AARCH64_HELPER_FP_OP, insn);
         }
         // 5h. AdvSIMD vector operations -> native IR_V128/lane fast path, else AARCH64_HELPER_SIMD_OP

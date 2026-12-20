@@ -156,20 +156,26 @@ static int64_t shr_s(int64_t v, unsigned sh, int round) {
 }
 
 // Left shift with saturation, signed and unsigned (SQSHL, UQSHL, SQSHLU).
+// The bound a saturating shift went past: QC, then the largest or smallest element.
+static uint64_t qshl_bound_s(Fp *fp, int64_t v, unsigned esz) {
+    fp->fpsr |= FPSR_QC;
+    return (uint64_t)(v < 0 ? smin_of(esz) : smax_of(esz)) & emask(esz);
+}
 static uint64_t qshl_s(Fp *fp, int64_t v, unsigned sh, unsigned esz) {
     if (v == 0) return 0;
-    if (sh >= 8u * esz) return sat_s(fp, v < 0 ? INT64_MIN : INT64_MAX, esz);
+    if (sh >= 8u * esz) return qshl_bound_s(fp, v, esz);
     int64_t r = (int64_t)((uint64_t)v << sh);
-    if ((r >> sh) != v) return sat_s(fp, v < 0 ? INT64_MIN : INT64_MAX, esz);
+    if ((r >> sh) != v) return qshl_bound_s(fp, v, esz);
     if (esz == 8) return (uint64_t)r;
     return sat_s(fp, r, esz);
 }
 static uint64_t qshl_u(Fp *fp, uint64_t v, unsigned sh, unsigned esz) {
     if (v == 0) return 0;
-    if (sh >= 8u * esz) return sat_u(fp, ~UINT64_C(0), esz);
-    uint64_t r = v << sh;
-    if ((r >> sh) != v) return sat_u(fp, ~UINT64_C(0), esz);
-    return sat_u(fp, r, esz);
+    if (sh >= 8u * esz || (v << sh) >> sh != v) {
+        fp->fpsr |= FPSR_QC;
+        return emask(esz);
+    }
+    return sat_u(fp, v << sh, esz);
 }
 
 // The shifts by register: SSHL, USHL, SRSHL, URSHL, SQSHL, UQSHL, SQRSHL, UQRSHL. `m`'s low byte is
@@ -2036,8 +2042,8 @@ static int fp_scalar(State *s, Fp *fp, uint32_t insn) {
 
 static int dispatch(State *s, Fp *fp, uint32_t insn) {
     if ((insn & 0xff3e0c00u) == 0x4e280800u) return bits(insn, 22, 2) ? 1 : crypto_aes(s, insn);
-    if ((insn & 0xff208c00u) == 0x5e000000u) return crypto_sha3reg(s, insn);
-    if ((insn & 0xff3e0c00u) == 0x5e280800u) return crypto_sha2reg(s, insn);
+    if ((insn & 0xff208c00u) == 0x5e000000u) return bits(insn, 22, 2) ? 1 : crypto_sha3reg(s, insn);
+    if ((insn & 0xff3e0c00u) == 0x5e280800u) return bits(insn, 22, 2) ? 1 : crypto_sha2reg(s, insn);
     if ((insn & 0x5f000000u) == 0x1e000000u || (insn & 0x5f000000u) == 0x1f000000u) // scalar FP
         return bits(insn, 30, 1) ? 1 : fp_scalar(s, fp, insn);
     if ((insn & 0x9f000000u) == 0x0e000000u || (insn & 0x9f000000u) == 0x0f000000u ||
