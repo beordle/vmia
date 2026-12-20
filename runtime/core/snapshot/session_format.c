@@ -10,9 +10,11 @@ int snapshot_collect(void *context, const void *data, size_t size) {
     if (size > SIZE_MAX - buffer->size) return -LINUX_EFBIG;
     size_t needed = buffer->size + size;
     if (needed > buffer->capacity) {
-        size_t capacity = buffer->capacity <= SIZE_MAX / 2 ? buffer->capacity * 2 : needed;
+        size_t step = buffer->capacity < (16u << 20) ? buffer->capacity : (16u << 20);
+        size_t capacity = buffer->capacity <= SIZE_MAX - step ? buffer->capacity + step : needed;
         if (capacity < needed) capacity = needed;
         void *grown = realloc(buffer->data, capacity);
+        if (!grown && capacity > needed) { capacity = needed; grown = realloc(buffer->data, capacity); }
         if (!grown) return -LINUX_ENOMEM;
         buffer->data = grown;
         buffer->capacity = capacity;

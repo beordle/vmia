@@ -352,6 +352,7 @@ export class Vmia {
       aot_jit: (ptr, len, functions) => vmia.#aotJit(ptr, len, functions),
       snapshot_size: () => vmia.#snapshotSize,
       snapshot_read: (offset, length, dstPtr) => vmia.#onSnapshotRead(offset, length, dstPtr),
+      snapshot_emit: (ptr, length) => vmia.#onSnapshotEmit(ptr, length),
       snapshot_base_open: (urlPtr, urlLen, etagPtr, etagLen, sizeOutPtr) =>
         vmia.#onSnapshotBaseOpen(urlPtr, urlLen, etagPtr, etagLen, sizeOutPtr),
       snapshot_base_read: (handle, offset, length, dstPtr) =>
@@ -414,6 +415,7 @@ export class Vmia {
   #openBases = [];          // handle -> { size, readRange }
   #baseOpener = null;       // optional (url, etag) => { size, readRange }
   #snapshotRead = null; // (offset: bigint, length: number, dst: Uint8Array) => number (0 or -errno)
+  #snapshotEmit = null; // (chunk: Uint8Array) => void
   #asyncSnapshot = null; // cooperative async range cache for pages without COOP/COEP / SharedArrayBuffer
   #capture = null; // keep the guest between slices while Web Crypto prepares a snapshot
   #snapshotError = ''; // why the last snapshot() gave null (snapshotError)
@@ -3141,6 +3143,65 @@ export class Vmia {
   // Takes a live snapshot of the running guest process (call between slices, e.g. from stdout
   // callback or timer). Returns a Uint8Array of VMIASNAP bytes, or null on failure, with the reason
   // core gave in snapshotError (as `vmia snapshot` says it natively after "no snapshot: ").
+  #onSnapshotEmit(ptr, length) {
+    if (!this.#snapshotEmit) return -5;
+    try {
+      this.#snapshotEmit(this.#bytes().subarray(ptr >>> 0, (ptr >>> 0) + (length >>> 0)));
+      return 0;
+    } catch { return -5; }
+  }
+
+  // Streams a live multi-process session snapshot directly to `onChunk` without buffering
+  // the assembled output inside wasm32 linear memory.
+  snapshotStream(onChunk) {
+    this.#snapshotError = '';
+    if (!this.#exports.vmia_snapshot_stream) {
+      this.#snapshotError = 'vmia_snapshot_stream not exported';
+      return false;
+    }
+    this.#snapshotEmit = onChunk;
+    let err = 0;
+    try {
+      err = this.#exports.vmia_snapshot_stream() | 0;
+    } finally {
+      this.#snapshotEmit = null;
+    }
+    if (err !== 0) {
+      this.#snapshotError = this.#takeSnapshotError() || `snapshot failed (${err})`;
+      return false;
+    }
+    return true;
+  }
+
+  // Streams each live process's VMIASNAP image one at a time directly to `onMemberChunk(idx, pid, chunk)`
+  // with zero member-buffer accumulation in wasm32 linear memory. Returns the array of PIDs, or null on error.
+  snapshotMembersStream(onMemberChunk) {
+    this.#snapshotError = '';
+    if (!this.#exports.vmia_snapshot_members_begin) {
+      this.#snapshotError = 'vmia_snapshot_members_begin not exported';
+      return null;
+    }
+    const n = this.#exports.vmia_snapshot_members_begin() | 0;
+    if (n <= 0) {
+      this.#snapshotError = this.#takeSnapshotError() || `snapshot begin failed (${n})`;
+      return null;
+    }
+    const pids = [];
+    for (let i = 0; i < n; i++) {
+      const pid = this.#exports.vmia_snapshot_member_pid(i) >>> 0;
+      pids.push(pid);
+      this.#snapshotEmit = chunk => onMemberChunk(i, pid, chunk);
+      let err = 0;
+      try { err = this.#exports.vmia_snapshot_member_stream(i) | 0; }
+      finally { this.#snapshotEmit = null; }
+      if (err !== 0) {
+        this.#snapshotError = this.#takeSnapshotError() || `member ${i} failed (${err})`;
+        return null;
+      }
+    }
+    return pids;
+  }
+
   snapshot() {
     return this.#take(bytes => bytes.slice());
   }

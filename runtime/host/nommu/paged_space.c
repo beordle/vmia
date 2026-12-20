@@ -334,6 +334,38 @@ static int host_move(const MmSpace *view, uint64_t old, uint64_t old_size, uint6
     return 0;
 }
 
+static int host_untouched(const MmSpace *view, uint64_t start, uint64_t size, unsigned char *map) {
+    NommuSpace *space = view->context;
+    const uint64_t low_bytes = space->config->low_bytes;
+    const uint64_t band_size = UINT64_C(1) << space->config->high_band_shift;
+    const unsigned chunk_shift = space->config->chunk_shift;
+    uint64_t offset = 0;
+    while (offset < size) {
+        uint64_t guest = start + offset;
+        uint64_t base = 0;
+        GuestPaged *gp = band_for(space, guest, 0, &base);
+        uint64_t span_end = (guest < low_bytes) ? low_bytes : ((guest & ~(band_size - 1)) + band_size);
+        uint64_t step = span_end - guest;
+        if (step > size - offset) step = size - offset;
+        uint64_t pages = step >> GUEST_WINDOW_PAGE_SHIFT;
+        uint64_t out_i = offset >> GUEST_WINDOW_PAGE_SHIFT;
+        if (!gp) {
+            memset(map + out_i, 1, (size_t)pages);
+        } else {
+            uint64_t rel = guest - base;
+            uintptr_t zero = gp->host->zero;
+            for (uint64_t i = 0; i < pages; ++i) {
+                uint64_t a = rel + (i << GUEST_WINDOW_PAGE_SHIFT);
+                uintptr_t slot = gp->slot[a >> chunk_shift];
+                uint8_t fl = gp->pages[a >> GUEST_WINDOW_PAGE_SHIFT];
+                map[out_i + i] = ((slot == 0 || slot == zero) && !(fl & (GUEST_WINDOW_PAGE_APART | GUEST_WINDOW_PAGE_LAZY))) ? 1 : 0;
+            }
+        }
+        offset += step;
+    }
+    return 0;
+}
+
 static const MmHost nommu_mm_host = {
     .map = host_map,
     .unmap = host_unmap,
@@ -342,6 +374,7 @@ static const MmHost nommu_mm_host = {
     .move = host_move,
     .share = host_share,
     .copy = host_copy,
+    .untouched = host_untouched,
     .file_granule = NOMMU_PAGE,
     .reads_in_place = 1,
     .file_keep = nommu_file_keep,

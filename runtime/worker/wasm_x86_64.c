@@ -228,6 +228,7 @@ struct WasmProcess {
     struct AotMapping *aot_maps;
     size_t aot_map_count, aot_map_capacity;
     IrWasmJump *jumps;
+    uint64_t *jump_deltas;
     uint32_t jump_slots;
     uint32_t jumps_alloc_gen;
     uint32_t jumps_gen, jumps_retire_gen, jumps_images;
@@ -323,6 +324,9 @@ static struct {
     char lazy_primary_url[1024];
     char lazy_primary_etag[256];
     char snapshot_error[256]; // why the last vmia_snapshot_take gave nothing (vmia_snapshot_error)
+    WasmProcess *stream_procs[SNAPSHOT_SESSION_LIMIT];
+    uint32_t stream_pids[SNAPSHOT_SESSION_LIMIT];
+    unsigned stream_count;
 } worker;
 
 static WasmThread *thread_of(KernelTask *task) {
@@ -1211,7 +1215,7 @@ static AotMapping *mapping_at(WasmProcess *self, uint64_t pc, int compat) {
     // Populate newest images first so consolidated Tier-2 modules are never evicted by >256 older T1 fragments.
     for (size_t i = aot.image_count; i-- > 0 && m->found_count < AOT_MAPPING_IMAGES;) {
         if (aot.images[i].retired || !aot.images[i].fingerprint) continue;
-        uint32_t region = shadow_aot_region(&aot.images[i].image, &m->key);
+        uint32_t region = shadow_aot_region_content(&aot.images[i].image, &m->key);
         if (region) m->found[m->found_count++].image = (uint32_t)i, m->found[m->found_count - 1].region = region;
     }
     return m;
@@ -1222,7 +1226,8 @@ static AotMapping *mapping_at(WasmProcess *self, uint64_t pc, int compat) {
 static const ShadowShareEntry *image_entry(const AotMapping *m, uint64_t pc, size_t k, AotImage **image) {
     AotImage *im = &aot.images[m->found[k].image];
     *image = im;
-    const ShadowShareEntry *entry = shadow_aot_find(&im->image, m->found[k].region, pc, im->fingerprint);
+    if (pc < m->key.start || pc >= m->key.end) return NULL;
+    const ShadowShareEntry *entry = shadow_aot_find_offset(&im->image, m->found[k].region, (uint32_t)(pc - m->key.start), im->fingerprint);
     return entry && entry->code < im->module_count ? entry : NULL;
 }
 
@@ -1286,6 +1291,52 @@ static AotMapping *jit_register_region(WasmProcess *self, uint64_t pc, int compa
     if (!region) return NULL;
     mapping.source = region->source;
     mapping.source_size = region->source_size;
+    if (self->aot_map_count == self->aot_map_capacity) {
+        size_t capacity = self->aot_map_capacity ? 2 * self->aot_map_capacity : 8;
+        AotMapping *grown = realloc(self->aot_maps, capacity * sizeof(*grown));
+        if (!grown) return NULL;
+        self->aot_maps = grown, self->aot_map_capacity = capacity;
+    }
+    self->aot_maps[self->aot_map_count++] = mapping;
+    return mapping_at(self, pc, compat);
+}
+
+static int image_has_size(size_t size) {
+    for (size_t i = 0; i < aot.image_count; ++i) {
+        const AotImage *im = &aot.images[i];
+        if (im->retired || !im->fingerprint) continue;
+        for (uint32_t r = 0; r < im->image.header->region_count; ++r) {
+            const ShadowShareRegionKey *rk = &im->image.regions[r];
+            if (rk->kind == SHADOW_SHARE_ANON && (rk->end - rk->start) == size) return 1;
+        }
+    }
+    return 0;
+}
+
+// Lazily hashes an anonymous executable VMA (e.g. PE/JIT image) on first execution so
+// content-addressed PIC AOT images can match it across ASLR base addresses.
+static AotMapping *aot_register_anon_region(WasmProcess *self, uint64_t pc, int compat) {
+    if (aot.off || !aot.image_count) return NULL;
+    size_t idx = 0;
+    const GuestMemory *memory = &self->space.memory;
+    if (!mm_find_region(memory, pc, &idx)) return NULL;
+    const GuestRegion *r = guest_region_at(memory, idx);
+    if (!(r->permissions & GUEST_EXEC) || !r->size) return NULL;
+    if (r->size > (16u << 20) && (r->permissions & (GUEST_WRITE | GUEST_SHARED))) return NULL;
+    uint64_t start;
+    size_t size;
+    profile_window(r, pc, &start, &size);
+    if (!image_has_size(size)) return NULL;
+    if (guest_memory_ready(memory, start, size) || worker.lazy_pending) return NULL;
+    unsigned char *copy = malloc(size);
+    if (!copy) return NULL;
+    guest_memory_read(memory, start, copy, size);
+    ShadowContentIdentity content = {.size = size};
+    sha256(copy, size, content.sha256);
+    free(copy);
+    AotMapping mapping = {.key = shadow_share_content_key(&content, start, size, 0),
+                          .generation = aot.generation - 1};
+    mapping.key.identity[5] = compat ? 1 : 0;
     if (self->aot_map_count == self->aot_map_capacity) {
         size_t capacity = self->aot_map_capacity ? 2 * self->aot_map_capacity : 8;
         AotMapping *grown = realloc(self->aot_maps, capacity * sizeof(*grown));
@@ -1867,7 +1918,7 @@ static int module_regions_mapped(const WasmProcess *self, AotImage *im, uint32_t
 }
 
 // Bulk-populates empty jump-cache slots for ready modules in `region` of `im` (refactor/30 / 6e6a94af).
-static void aot_prefill_region(WasmProcess *self, AotImage *im, uint32_t region) {
+static void aot_prefill_region(WasmProcess *self, AotImage *im, uint32_t region, uint64_t actual_start) {
     if (!region || region > im->image.header->region_count) return;
     const ShadowShareRegionKey *key = &im->image.regions[region - 1];
     const ShadowShareEntry *entries = im->image.entries;
@@ -1895,10 +1946,13 @@ static void aot_prefill_region(WasmProcess *self, AotImage *im, uint32_t region)
             ok = module_regions_mapped(self, im, (uint32_t)e->code);
         }
         if (!ok) continue;
-        uint64_t epc = key->start + e->offset;
+        uint64_t delta = actual_start - key->start;
+        uint64_t epc = actual_start + e->offset;
         uint32_t idx = ir_wasm_jump_slot(epc, self->jump_slots - 1);
-        if (self->jumps[idx].pc == ir_wasm_jump_empty(idx))
+        if (self->jumps[idx].pc == ir_wasm_jump_empty(idx)) {
             self->jumps[idx] = (IrWasmJump){.pc = epc, .function = im->modules[e->code].base + e->code_bytes};
+            self->jump_deltas[idx] = delta;
+        }
     }
 }
 
@@ -1908,7 +1962,7 @@ static int new_images_touch_process(const WasmProcess *self, uint32_t since) {
         const AotImage *im = &aot.images[i];
         if (im->retired || !im->fingerprint) continue;
         for (size_t m = 0; m < self->aot_map_count; ++m)
-            if (shadow_aot_region(&im->image, &self->aot_maps[m].key)) return 1;
+            if (shadow_aot_region_content(&im->image, &self->aot_maps[m].key)) return 1;
     }
     return 0;
 }
@@ -1917,22 +1971,25 @@ static int aot_ensure_jumps(WasmProcess *self) {
     uint32_t want = JUMP_SLOTS;
     if (self->jumps && self->jump_slots >= want) return 0;
     IrWasmJump *grown = malloc(want * sizeof(*grown));
-    if (!grown) return self->jumps ? 0 : -1;
+    uint64_t *deltas = calloc(want, sizeof(*deltas));
+    if (!grown || !deltas) { free(grown); free(deltas); return self->jumps ? 0 : -1; }
     for (uint32_t i = 0; i < want; ++i) grown[i] = (IrWasmJump){.pc = ir_wasm_jump_empty(i)};
     free(self->jumps);
+    free(self->jump_deltas);
     self->jumps = grown;
+    self->jump_deltas = deltas;
     self->jump_slots = want;
     ++self->jumps_alloc_gen;
     return 0;
 }
 
 // The table's function of an image's block at `pc`, or 0: none, or not loaded yet.
-static uint32_t aot_function(WasmProcess *self, uint64_t pc, int compat) {
+static uint32_t aot_function(WasmProcess *self, uint64_t pc, int compat, uint64_t *delta_out) {
 #ifndef __wasm_atomics__
     if (self->jumps && self->jumps_compat == (uint8_t)compat && self->jumps_gen == aot.generation) {
         uint32_t idx = ir_wasm_jump_slot(pc, self->jump_slots - 1);
         IrWasmJump *slot = &self->jumps[idx];
-        if (slot->pc == pc) return slot->function;
+        if (slot->pc == pc) { if (delta_out) *delta_out = self->jump_deltas[idx]; return slot->function; }
     }
 #endif
     aot_mt_lock();
@@ -1957,10 +2014,12 @@ static uint32_t aot_function(WasmProcess *self, uint64_t pc, int compat) {
     IrWasmJump *slot = &self->jumps[idx];
     if (slot->pc == pc) {
         uint32_t fn = slot->function;
+        if (delta_out) *delta_out = self->jump_deltas[idx];
         aot_mt_unlock();
         return fn;
     }
     AotMapping *m = mapping_at(self, pc, compat);
+    if (!m) m = aot_register_anon_region(self, pc, compat);
     if (!m) {
         aot_mt_unlock();
         return 0;
@@ -1995,8 +2054,11 @@ static uint32_t aot_function(WasmProcess *self, uint64_t pc, int compat) {
             if (base) aot_module_set_ready(im, module, base > 0 ? (uint32_t)base : 0, 0);
         }
         if (im->modules[module].state != MODULE_READY) continue; // another image may have it now
-        if (slot->pc == ir_wasm_jump_empty(idx)) aot_prefill_region(self, im, m->found[k].region);
+        uint64_t delta = m->key.start - im->image.regions[m->found[k].region - 1].start;
+        if (slot->pc == ir_wasm_jump_empty(idx)) aot_prefill_region(self, im, m->found[k].region, m->key.start);
         *slot = (IrWasmJump){.pc = pc, .function = im->modules[module].base + entry->code_bytes};
+        self->jump_deltas[idx] = delta;
+        if (delta_out) *delta_out = delta;
         uint32_t fn = slot->function;
         aot_mt_unlock();
         return fn;
@@ -2026,6 +2088,7 @@ static void aot_start(void) {
 static int aot_process_init(WasmProcess *self) {
     // Lazy jumps[] allocation: short-lived fork()+exit() children pay 0 bytes / 0 memset.
     self->jumps = NULL;
+    self->jump_deltas = NULL;
     self->jump_slots = 0;
     self->jumps_gen = 0;
     self->jumps_retire_gen = 0;
@@ -2041,8 +2104,9 @@ static void aot_process_destroy(WasmProcess *self) {
     self->space.watch = NULL;
     free(self->aot_maps);
     free(self->jumps);
+    free(self->jump_deltas);
     wasm_aot_jumps_destroy(&self->live_jumps);
-    self->aot_maps = NULL, self->jumps = NULL, self->jump_slots = 0;
+    self->aot_maps = NULL, self->jumps = NULL, self->jump_deltas = NULL, self->jump_slots = 0;
     self->aot_map_count = self->aot_map_capacity = 0;
 }
 
@@ -2084,9 +2148,10 @@ static void prepare_context(WasmThread *t, void *state, const IrWasmJump *jumps,
 
 // Run compiled code at t->s.rip (`function`) with the given scheduling budget.
 // Return the X86ExitKind or AOT_INTERPRET and store the fuel used in *ran.
-static int aot_run(WasmThread *t, uint32_t function, int fuel, int *ran) {
+static int aot_run(WasmThread *t, uint32_t function, uint64_t pc_delta, int fuel, int *ran) {
     WasmProcess *self = t->process;
     prepare_context(t, &t->s, self->jumps, self->jump_slots - 1);
+    t->aot_ctx.pc_delta = pc_delta;
     t->aot_jumps_gen = self->jumps_alloc_gen;
     *ran = 0;
     aot_running = self;
@@ -2107,7 +2172,7 @@ static int aot_run(WasmThread *t, uint32_t function, int fuel, int *ran) {
             if (tls_worker_id == 0) aot_seed_record(t->process->serial, t->s.rip, t->s.compat != 0, 1);
             break;
         }
-        function = aot_function(self, t->s.rip, t->s.compat != 0);
+        function = aot_function(self, t->s.rip, t->s.compat != 0, &t->aot_ctx.pc_delta);
         if (!function) {
             aot_running = NULL;
             aot_running_thread = NULL;
@@ -3021,11 +3086,12 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
         uint64_t cur_pc = a64 ? wasm_dual_a64_pc(t->a64) : t->s.rip;
         int a64_fault[2] = {0, 0};
         uint64_t a64_fault_addr = 0;
-        uint32_t function = (!a64 && aot.image_count && !aot.off) ? aot_function(self, cur_pc, compat) : 0;
+        uint64_t aot_delta = 0;
+        uint32_t function = (!a64 && aot.image_count && !aot.off) ? aot_function(self, cur_pc, compat, &aot_delta) : 0;
         int kind = AOT_INTERPRET;
         if (function) {
             int ran = 1;
-            kind = aot_run(t, function, SLICE_BLOCKS - blocks, &ran);
+            kind = aot_run(t, function, aot_delta, SLICE_BLOCKS - blocks, &ran);
             blocks += ran > 0 ? ran - 1 : 0;
             if (worker.lazy_pending) break;
         } else if (!aot.off && !compat && tls_worker_id == 0 && !aot.profiling) {
@@ -4357,6 +4423,7 @@ WASM_EXPORT("vmia_gpu_wake") void vmia_gpu_wake(void) {
 
 WASM_IMPORT("snapshot_size") uint64_t wasm_snapshot_size_import(void);
 WASM_IMPORT("snapshot_read") int32_t wasm_snapshot_read_import(uint64_t offset, uint32_t length, void *dst);
+WASM_IMPORT("snapshot_emit") int32_t wasm_snapshot_emit_import(const void *data, uint32_t size);
 WASM_IMPORT("snapshot_base_open") int32_t wasm_base_open_import(const char *url, uint32_t url_len,
                                                                  const char *etag, uint32_t etag_len,
                                                                  uint64_t *size_out);
@@ -4462,6 +4529,11 @@ static int wasm_extra_save_cb(void *host, SnapshotWriter *out) {
     return err;
 }
 
+static int wasm_snapshot_stream_emit(void *ctx, const void *data, size_t size) {
+    (void)ctx;
+    return size ? (int)wasm_snapshot_emit_import(data, (uint32_t)size) : 0;
+}
+
 static int save_one_wasm_process(WasmProcess *self, SnapshotMemberRole role,
                                  uint64_t (*desc_key)(const GuestFdResource *), SnapshotBuffer *out_buf,
                                  char *err_msg, size_t err_cap) {
@@ -4520,14 +4592,13 @@ static int save_one_wasm_process(WasmProcess *self, SnapshotMemberRole role,
     }
     save.heat = &heat_policy;
     SnapshotWriter writer;
-    snapshot_writer_init(&writer, snapshot_collect, out_buf);
+    snapshot_writer_init(&writer, out_buf ? snapshot_collect : wasm_snapshot_stream_emit, out_buf);
     int err = kernel_snapshot_save(&save, &writer);
     snapshot_writer_release(&writer);
     free(threads);
     if (err) {
         snprintf(err_msg, err_cap, "%s", save.message[0] ? save.message : "save failed");
-        free(out_buf->data);
-        *out_buf = (SnapshotBuffer){0};
+        if (out_buf) { free(out_buf->data); *out_buf = (SnapshotBuffer){0}; }
     }
     return err;
 }
@@ -4540,9 +4611,14 @@ static int wasm_capture_member_cb(void *host, unsigned index, uint32_t pid, Snap
                                   SnapshotBuffer *out_buf, char *err_msg, size_t err_cap) {
     (void)pid;
     WasmSessionSaveCtx *ctx = host;
-    return save_one_wasm_process(ctx->procs[index], role,
-                                 role == SNAPSHOT_STANDALONE ? NULL : wasm_snapshot_description_key,
-                                 out_buf, err_msg, err_cap);
+    int err = save_one_wasm_process(ctx->procs[index], role,
+                                    role == SNAPSHOT_STANDALONE ? NULL : wasm_snapshot_description_key,
+                                    out_buf, err_msg, err_cap);
+    if (!err && out_buf->data && out_buf->size && out_buf->capacity > out_buf->size) {
+        void *shrunk = realloc(out_buf->data, out_buf->size);
+        if (shrunk) { out_buf->data = shrunk; out_buf->capacity = out_buf->size; }
+    }
+    return err;
 }
 
 // Why a snapshot was not taken, as core says it (kernel_snapshot_session_save's message): kept for
@@ -4599,6 +4675,91 @@ WASM_EXPORT("vmia_snapshot_take") void *vmia_snapshot_take(uint32_t *out_size) {
     }
     if (out_size) *out_size = (uint32_t)out_buf.size;
     return out_buf.data;
+}
+
+WASM_EXPORT("vmia_snapshot_stream") int32_t vmia_snapshot_stream(void) {
+    worker.snapshot_error[0] = 0;
+    if (!worker.started || worker.finished || !worker.first) {
+        snapshot_refused("the guest is not running");
+        return -LINUX_EINVAL;
+    }
+    WasmSessionSaveCtx ctx = {0};
+    uint32_t pids[SNAPSHOT_SESSION_LIMIT] = {0};
+    unsigned proc_count = 0;
+    if (worker.first->process.tasks) {
+        ctx.procs[proc_count] = worker.first;
+        pids[proc_count++] = (uint32_t)worker.first->process.pid;
+    }
+    for (KernelProcess *kp = worker.inprocess.set.first; kp; kp = kp->set_next) {
+        if (kp == &worker.first->process || !kp->tasks) continue;
+        if (proc_count >= SNAPSHOT_SESSION_LIMIT) {
+            snapshot_refused("the instance has more than %u processes", (unsigned)SNAPSHOT_SESSION_LIMIT);
+            return -LINUX_ENOSPC;
+        }
+        ctx.procs[proc_count] = process_of(kp);
+        pids[proc_count++] = (uint32_t)kp->pid;
+    }
+    if (!proc_count) {
+        snapshot_refused("the guest has no live process");
+        return -LINUX_ESRCH;
+    }
+    char err_msg[256] = {0};
+    const KernelSnapshotSessionSaveOps ops = {.capture_member = wasm_capture_member_cb};
+    int err = kernel_snapshot_session_save(wasm_snapshot_stream_emit, NULL, pids, proc_count, &ops, &ctx,
+                                           err_msg, sizeof(err_msg));
+    if (err) {
+        if (err_msg[0]) snapshot_refused("%s", err_msg);
+        else snapshot_refused("the snapshot failed (Linux errno %d)", -err);
+        return err;
+    }
+    return 0;
+}
+
+WASM_EXPORT("vmia_snapshot_members_begin") int32_t vmia_snapshot_members_begin(void) {
+    worker.snapshot_error[0] = 0;
+    worker.stream_count = 0;
+    if (!worker.started || worker.finished || !worker.first) {
+        snapshot_refused("the guest is not running");
+        return -LINUX_EINVAL;
+    }
+    if (worker.first->process.tasks) {
+        worker.stream_procs[worker.stream_count] = worker.first;
+        worker.stream_pids[worker.stream_count++] = (uint32_t)worker.first->process.pid;
+    }
+    for (KernelProcess *kp = worker.inprocess.set.first; kp; kp = kp->set_next) {
+        if (kp == &worker.first->process || !kp->tasks) continue;
+        if (worker.stream_count >= SNAPSHOT_SESSION_LIMIT) {
+            snapshot_refused("the instance has more than %u processes", (unsigned)SNAPSHOT_SESSION_LIMIT);
+            return -LINUX_ENOSPC;
+        }
+        worker.stream_procs[worker.stream_count] = process_of(kp);
+        worker.stream_pids[worker.stream_count++] = (uint32_t)kp->pid;
+    }
+    if (!worker.stream_count) {
+        snapshot_refused("the guest has no live process");
+        return -LINUX_ESRCH;
+    }
+    return (int32_t)worker.stream_count;
+}
+
+WASM_EXPORT("vmia_snapshot_member_pid") uint32_t vmia_snapshot_member_pid(uint32_t idx) {
+    return idx < worker.stream_count ? worker.stream_pids[idx] : 0;
+}
+
+WASM_EXPORT("vmia_snapshot_member_stream") int32_t vmia_snapshot_member_stream(uint32_t idx) {
+    worker.snapshot_error[0] = 0;
+    if (idx >= worker.stream_count) return -LINUX_EINVAL;
+    SnapshotMemberRole role = worker.stream_count == 1 ? SNAPSHOT_STANDALONE
+                              : (idx == 0 ? SNAPSHOT_SESSION_LEADER : SNAPSHOT_SESSION_PEER);
+    char err_msg[256] = {0};
+    int err = save_one_wasm_process(worker.stream_procs[idx], role,
+                                    role == SNAPSHOT_STANDALONE ? NULL : wasm_snapshot_description_key,
+                                    NULL, err_msg, sizeof(err_msg));
+    if (err) {
+        if (err_msg[0]) snapshot_refused("%s", err_msg);
+        else snapshot_refused("member %u save failed (%d)", idx, err);
+    }
+    return err;
 }
 
 typedef struct WasmSessionRestoreHost WasmSessionRestoreHost;

@@ -94,10 +94,14 @@ size_t shadow_aot_bank_bytes(const ShadowAotImage *image);
 uint32_t shadow_aot_fingerprint(const ShadowAotImage *image, const ShadowShareFingerprint *fingerprint);
 // The number of the region `key` in the image (its flags aside), 0 when it has none.
 uint32_t shadow_aot_region(const ShadowAotImage *image, const ShadowShareRegionKey *key);
+// Content-addressed region lookup (ignores virtual start/end/origin for PIC modules).
+uint32_t shadow_aot_region_content(const ShadowAotImage *image, const ShadowShareRegionKey *key);
 // The translation of the code at `rip` of region `region` by fingerprint `fingerprint`, NULL when
 // the image has none.
 const ShadowShareEntry *shadow_aot_find(const ShadowAotImage *image, uint32_t region, uint64_t rip,
                                         uint32_t fingerprint);
+const ShadowShareEntry *shadow_aot_find_offset(const ShadowAotImage *image, uint32_t region, uint32_t offset,
+                                               uint32_t fingerprint);
 // The translation whose code holds `offset` (from the bank's start), NULL when none does (and in an
 // image of modules).
 const ShadowShareEntry *shadow_aot_entry_at(const ShadowAotImage *image, uint64_t offset);
