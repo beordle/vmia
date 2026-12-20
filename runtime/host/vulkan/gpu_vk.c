@@ -1506,6 +1506,7 @@ static void vk_get_caps(void *ctx, VmiaGpuCaps *caps) {
     kernel_gpu_soft_backend.get_caps(c ? c->soft_ctx : NULL, caps);
     if (caps && c) {
         snprintf(caps->name, sizeof(caps->name), "%s", c->device_name);
+        caps->flags |= 0x10u; // Desktop Vulkan GPU (no Apple Silicon TBDR programmable framebuffer fetch)
     }
 }
 
@@ -1581,6 +1582,7 @@ static void *vk_function_create(void *ctx, const KernelGpuContext *gctx, const V
     if (out_func_type) *out_func_type = vk_get_function_type(ctx, lib, desc ? desc->name : NULL);
     // Pitfall 7: Capture MTLFunctionConstantValues -> Vulkan VkSpecializationInfo + Route B compile-time folding.
     uint32_t fc_ids[256];
+    const char *fc_names[256];
     uint32_t fc_vals[256];
     uint32_t fc_cnt = 0;
     if (desc && desc->const_count > 0 &&
@@ -1596,32 +1598,37 @@ static void *vk_function_create(void *ctx, const KernelGpuContext *gctx, const V
                 uint32_t clen = fcs[i].data_len < 4u ? fcs[i].data_len : 4u;
                 if (clen) memcpy(&v, fcs[i].data, clen);
                 fc_ids[fc_cnt] = fcs[i].index;
+                fc_names[fc_cnt] = (fcs[i].is_named && fcs[i].name[0]) ? fcs[i].name : NULL;
                 fc_vals[fc_cnt] = v;
                 fc_cnt++;
-                fn->spec_data[ne] = v;
-                fn->spec_entries[ne] = (VkSpecializationMapEntry){
-                    .constantID = fcs[i].index, .offset = ne * 4u, .size = 4u,
-                };
-                ne++;
-                fn->spec_data[ne] = 1u; // VkBool32 true for is_function_constant_defined
-                fn->spec_entries[ne] = (VkSpecializationMapEntry){
-                    .constantID = VMIA_VK_SPEC_DEFINED_BASE + fcs[i].index, .offset = ne * 4u, .size = 4u,
-                };
-                ne++;
+                if (!fcs[i].is_named) {
+                    fn->spec_data[ne] = v;
+                    fn->spec_entries[ne] = (VkSpecializationMapEntry){
+                        .constantID = fcs[i].index, .offset = ne * 4u, .size = 4u,
+                    };
+                    ne++;
+                    fn->spec_data[ne] = 1u; // VkBool32 true for is_function_constant_defined
+                    fn->spec_entries[ne] = (VkSpecializationMapEntry){
+                        .constantID = VMIA_VK_SPEC_DEFINED_BASE + fcs[i].index, .offset = ne * 4u, .size = 4u,
+                    };
+                    ne++;
+                }
             }
-            fn->spec_info = (VkSpecializationInfo){
-                .mapEntryCount = ne,
-                .pMapEntries = fn->spec_entries,
-                .dataSize = (size_t)ne * sizeof(uint32_t),
-                .pData = fn->spec_data,
-            };
+            if (ne > 0) {
+                fn->spec_info = (VkSpecializationInfo){
+                    .mapEntryCount = ne,
+                    .pMapEntries = fn->spec_entries,
+                    .dataSize = (size_t)ne * sizeof(uint32_t),
+                    .pData = fn->spec_data,
+                };
+            }
         }
     }
     if (lib && lib->has_mtlb && desc && desc->name[0]) {
         int tr_rc = -1;
         if (g_vk_air_mode != 1 && air_llvm_available()) {
             tr_rc = air_llvm_mtlb_translate_to_spirv_specialized(&lib->mtlb, desc->name,
-                                                                 fc_ids, fc_vals, fc_cnt, &fn->spv);
+                                                                 fc_ids, fc_names, fc_vals, fc_cnt, &fn->spv);
         }
         if (tr_rc != 0 && g_vk_air_mode != 2) {
             tr_rc = air_mtlb_translate_to_spirv(&lib->mtlb, desc->name, &fn->spv);
@@ -1854,11 +1861,25 @@ static uint32_t vk_mtl_pixel_format(uint32_t mtl_fmt, uint32_t *out_bpp, uint32_
         if (out_swiz) { out_swiz[0] = 3; out_swiz[1] = 1; out_swiz[2] = 1; out_swiz[3] = 2; } // R, ZERO, ZERO, ONE
         return VK_FORMAT_R8_UNORM;
     }
+    if (mtl_fmt == 30u || mtl_fmt == 31u) { // MTLPixelFormatRG8Unorm(_sRGB)
+        if (out_bpp) *out_bpp = 2u;
+        if (out_swiz) { out_swiz[0] = 3; out_swiz[1] = 4; out_swiz[2] = 1; out_swiz[3] = 2; } // R, G, ZERO, ONE
+        return 16u; // VK_FORMAT_R8G8_UNORM
+    }
+    if (mtl_fmt == 113u) { // MTLPixelFormatRGBA16Unorm
+        if (out_bpp) *out_bpp = 8u;
+        return 91u; // VK_FORMAT_R16G16B16A16_UNORM
+    }
     if (mtl_fmt == 115u) { // MTLPixelFormatRGBA16Float
         if (out_bpp) *out_bpp = 8u;
         return VK_FORMAT_R16G16B16A16_SFLOAT;
     }
+    if (mtl_fmt == 125u) { // MTLPixelFormatRGBA32Float
+        if (out_bpp) *out_bpp = 16u;
+        return 109u; // VK_FORMAT_R32G32B32A32_SFLOAT
+    }
     if (out_bpp) *out_bpp = 4u;
+    if (mtl_fmt == 90u) return 64u; // MTLPixelFormatRGB10A2Unorm -> VK_FORMAT_A2B10G10R10_UNORM_PACK32
     if (mtl_fmt == 70u || mtl_fmt == 71u) return VK_FORMAT_R8G8B8A8_UNORM;
     return VK_FORMAT_B8G8R8A8_UNORM;
 }
@@ -1876,11 +1897,39 @@ static void *vk_texture_create(void *ctx, const KernelGpuContext *gctx, const Vm
         t->height = d->height ? d->height : 1;
         t->bytes_per_row = d->bytes_per_row ? d->bytes_per_row : t->width * 4u;
         t->pixel_format = d->pixel_format;
+        if (!t->host_pixels && d->backing_buffer && gctx) {
+            VkGpuBuffer *bb = (VkGpuBuffer *)kernel_gpu_lookup(gctx, d->backing_buffer, VMIA_GPU_OBJ_BUFFER);
+            if (bb && bb->host_va && d->buffer_offset < bb->length) {
+                t->host_pixels = (uint8_t *)bb->host_va + d->buffer_offset;
+            }
+        }
+        if (!t->host_pixels && d->parent_texture && gctx) {
+            VkGpuTexture *pt = (VkGpuTexture *)kernel_gpu_lookup(gctx, d->parent_texture, VMIA_GPU_OBJ_TEXTURE);
+            if (pt && pt->host_pixels) {
+                t->host_pixels = pt->host_pixels;
+                if (!d->bytes_per_row && pt->bytes_per_row) t->bytes_per_row = pt->bytes_per_row;
+            }
+        }
     }
     if (c && c->device && c->create_img && c->get_img_mem_req && c->alloc_mem && c->bind_img_mem &&
         c->create_img_view && d && t->width <= 8192 && t->height <= 8192) {
         uint32_t swiz[4] = {0, 0, 0, 0};
         uint32_t vk_fmt = vk_mtl_pixel_format(d->pixel_format, &t->bpp, swiz);
+        if (!d->bytes_per_row) t->bytes_per_row = t->width * (t->bpp ? t->bpp : 4u);
+        if (d->has_swizzle) {
+            uint32_t base[4] = {
+                swiz[0] ? swiz[0] : 3u,
+                swiz[1] ? swiz[1] : 4u,
+                swiz[2] ? swiz[2] : 5u,
+                swiz[3] ? swiz[3] : 6u,
+            };
+            for (int si = 0; si < 4; ++si) {
+                uint8_t ms = d->swizzle[si];
+                if (ms == 0u) swiz[si] = 1u;      // ZERO
+                else if (ms == 1u) swiz[si] = 2u; // ONE
+                else if (ms >= 2u && ms <= 5u) swiz[si] = base[ms - 2u];
+            }
+        }
         t->vk_format = vk_fmt;
         VkImageCreateInfo ici = {
             .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
@@ -1964,13 +2013,25 @@ static void *vk_texture_create(void *ctx, const KernelGpuContext *gctx, const Vm
 
 static uint32_t vk_mtl_vertex_format(uint32_t mtl_fmt) {
     switch (mtl_fmt) {
+    case 7:  return 16u;                             // MTLVertexFormatUChar2Normalized -> R8G8_UNORM
+    case 9:  return VK_FORMAT_R8G8B8A8_UNORM;        // MTLVertexFormatUChar4Normalized
+    case 10: return 17u;                             // MTLVertexFormatChar2Normalized -> R8G8_SNORM
+    case 12: return 38u;                             // MTLVertexFormatChar4Normalized -> R8G8B8A8_SNORM
+    case 16: return 77u;                             // MTLVertexFormatUShort2Normalized -> R16G16_UNORM
+    case 18: return 91u;                             // MTLVertexFormatUShort4Normalized -> R16G16B16A16_UNORM
+    case 19: return 78u;                             // MTLVertexFormatShort2Normalized -> R16G16_SNORM
+    case 21: return 92u;                             // MTLVertexFormatShort4Normalized -> R16G16B16A16_SNORM
+    case 24: return 76u;                             // MTLVertexFormatHalf -> R16_SFLOAT
+    case 25: return VK_FORMAT_R16G16_SFLOAT;         // MTLVertexFormatHalf2
+    case 26: return 90u;                             // MTLVertexFormatHalf3 -> R16G16B16_SFLOAT
+    case 27: return VK_FORMAT_R16G16B16A16_SFLOAT;   // MTLVertexFormatHalf4
     case 28: return VK_FORMAT_R32_SFLOAT;            // MTLVertexFormatFloat
     case 29: return VK_FORMAT_R32G32_SFLOAT;         // MTLVertexFormatFloat2
     case 30: return VK_FORMAT_R32G32B32_SFLOAT;      // MTLVertexFormatFloat3
     case 31: return VK_FORMAT_R32G32B32A32_SFLOAT;   // MTLVertexFormatFloat4
-    case 1:  return VK_FORMAT_R8G8B8A8_UNORM;        // MTLVertexFormatUChar4Normalized
-    case 25: return VK_FORMAT_R16G16_SFLOAT;         // MTLVertexFormatHalf2
-    case 27: return VK_FORMAT_R16G16B16A16_SFLOAT;   // MTLVertexFormatHalf4
+    case 42: return VK_FORMAT_B8G8R8A8_UNORM;        // MTLVertexFormatUChar4Normalized_BGRA
+    case 45: return 9u;                              // MTLVertexFormatUCharNormalized -> R8_UNORM
+    case 49: return 70u;                             // MTLVertexFormatUShortNormalized -> R16_UNORM
     default: return VK_FORMAT_R32G32B32A32_SFLOAT;
     }
 }
@@ -2766,8 +2827,8 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 }
                 VmiaGpuCmdDrawPrimitives dr;
                 memcpy(&dr, p, sizeof(dr));
-                if (cur_pso && dr.primitive_type != 3u) {
-                    VkPipeline tp = vk_pso_for_prim(c, cur_pso, dr.primitive_type);
+                if (cur_pso) {
+                    VkPipeline tp = (dr.primitive_type == 3u) ? cur_pso->pipeline : vk_pso_for_prim(c, cur_pso, dr.primitive_type);
                     if (tp && tp != cur_gfx) {
                         cur_gfx = tp;
                         c->cmd_bind_pipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, cur_gfx);
@@ -2800,8 +2861,8 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                         c->cmd_push_constants(cb, c->empty_layout, VK_SHADER_STAGE_ALL, 0, (uint32_t)sizeof(pc), &pc);
                         pc_dirty = 0;
                     }
-                    if (cur_pso && di.primitive_type != 3u) {
-                        VkPipeline tp = vk_pso_for_prim(c, cur_pso, di.primitive_type);
+                    if (cur_pso) {
+                        VkPipeline tp = (di.primitive_type == 3u) ? cur_pso->pipeline : vk_pso_for_prim(c, cur_pso, di.primitive_type);
                         if (tp && tp != cur_gfx) {
                             cur_gfx = tp;
                             c->cmd_bind_pipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, cur_gfx);
@@ -2823,7 +2884,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                     };
                     c->cmd_copy_img_to_buf(cb, cur_rt->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                            cur_rt->readback_buf, 1, &bic);
-                    vk_transition_image(c, cb, cur_rt, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+                    vk_transition_image(c, cb, cur_rt, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
                 }
             } else if (hdr.op == VMIA_GPU_CMD_BLIT_COPY_BUF_TO_TEX && hdr.size >= sizeof(VmiaGpuCmdBlitBufTex) && gctx &&
                        !in_rp && c->map_mem && c->unmap_mem && c->cmd_barrier && c->cmd_copy_buf_to_img) {

@@ -86,12 +86,12 @@ enum {
     LLVM_OP_PHI = 44,
     LLVM_OP_CALL = 45,
     LLVM_OP_SELECT = 46,
-    LLVM_OP_EXTRACTELT = 51,
-    LLVM_OP_INSERTELT = 52,
-    LLVM_OP_SHUFFLEVEC = 53,
-    LLVM_OP_EXTRACTVAL = 54,
-    LLVM_OP_INSERTVAL = 55,
-    LLVM_OP_FNEG = 65,
+    LLVM_OP_EXTRACTELT = 50,
+    LLVM_OP_INSERTELT = 51,
+    LLVM_OP_SHUFFLEVEC = 52,
+    LLVM_OP_EXTRACTVAL = 53,
+    LLVM_OP_INSERTVAL = 54,
+    LLVM_OP_FNEG = 66,
 };
 
 typedef struct {
@@ -510,7 +510,7 @@ static uint32_t lower_resolve_op(LlvmLowerCtx *lc, LLVMValueRef v) {
     return 0;
 }
 
-static void lower_parse_air_md_node(AirBcModule *m, LLVMValueRef node, int is_output, int is_frag) {
+static void lower_parse_air_md_node(AirBcModule *m, LLVMValueRef node, int is_output, int is_frag, uint32_t out_idx) {
     if (!node || m->binding_count >= 64) return;
     unsigned n = g_llvm.md_node_num(node);
     if (n == 0 || n > 64) return;
@@ -520,7 +520,7 @@ static void lower_parse_air_md_node(AirBcModule *m, LLVMValueRef node, int is_ou
     int has_kind = 0;
     AirBindingDesc desc;
     memset(&desc, 0, sizeof(desc));
-    desc.arg_index = UINT32_MAX;
+    desc.arg_index = is_output ? out_idx : UINT32_MAX;
 
     if (!is_output && ops[0] && g_llvm.is_const(ops[0])) {
         LLVMTypeRef t0 = g_llvm.type_of(ops[0]);
@@ -604,7 +604,7 @@ static void lower_parse_named_md(AirBcModule *m, LLVMModuleRef lmod, const char 
             if (on > 0 && on <= 64) {
                 LLVMValueRef outs[64];
                 g_llvm.md_node_ops(eops[1], outs);
-                for (unsigned j = 0; j < on; ++j) lower_parse_air_md_node(m, outs[j], 1, is_frag);
+                for (unsigned j = 0; j < on; ++j) lower_parse_air_md_node(m, outs[j], 1, is_frag, j);
             }
         }
         if (en >= 3 && eops[2]) {
@@ -612,7 +612,7 @@ static void lower_parse_named_md(AirBcModule *m, LLVMModuleRef lmod, const char 
             if (in > 0 && in <= 64) {
                 LLVMValueRef ins[64];
                 g_llvm.md_node_ops(eops[2], ins);
-                for (unsigned j = 0; j < in; ++j) lower_parse_air_md_node(m, ins[j], 0, is_frag);
+                for (unsigned j = 0; j < in; ++j) lower_parse_air_md_node(m, ins[j], 0, is_frag, UINT32_MAX);
             }
         }
     }
@@ -753,15 +753,54 @@ static void lower_compute_gep_layout(AirInst *ai, LLVMValueRef ins) {
     ai->subop = 1u;
 }
 
-static int parse_fc_global_id(LLVMValueRef g, uint32_t *out_id) {
+static int parse_fc_global_info(LLVMValueRef g, uint32_t *out_id, char *out_name, size_t out_cap) {
     if (!g) return 0;
+    if (out_name && out_cap) out_name[0] = '\0';
     size_t glen = 0;
     const char *gn = g_llvm.val_name2(g, &glen);
     if (!gn || glen < 14) return 0;
     const char *tag = strstr(gn, "MTL_FC_INIT_");
     if (!tag) return 0;
     *out_id = (uint32_t)strtoul(tag + 12, NULL, 10);
+    if (out_name && out_cap > 1) {
+        const char *dot = (tag > gn && tag[-1] == '.') ? (tag - 1) : tag;
+        const char *ns = gn;
+        size_t nlen = (size_t)(dot - gn);
+        // Demangle simple Itanium C++ prefix: _Z<len><name> or _ZL<len><name>
+        if (nlen >= 3 && gn[0] == '_' && gn[1] == 'Z') {
+            const char *p = gn + 2;
+            if (p < dot && *p == 'L') p++;
+            if (p < dot && *p >= '0' && *p <= '9') {
+                char *ep = NULL;
+                unsigned long ml = strtoul(p, &ep, 10);
+                if (ep && ep < dot && ml > 0 && ep + ml <= dot) {
+                    ns = ep;
+                    nlen = (size_t)ml;
+                }
+            }
+        }
+        if (nlen >= out_cap) nlen = out_cap - 1;
+        memcpy(out_name, ns, nlen);
+        out_name[nlen] = '\0';
+    }
     return 1;
+}
+
+static int find_fc_match(uint32_t fcid, const char *fcname,
+                         const uint32_t *fc_ids, const char *const *fc_names,
+                         const uint32_t *fc_vals, uint32_t fc_count, uint32_t *out_val) {
+    for (uint32_t k = 0; k < fc_count; ++k) {
+        if (fc_names && fc_names[k] && fc_names[k][0]) {
+            if (fcname && fcname[0] && strcmp(fc_names[k], fcname) == 0) {
+                if (out_val) *out_val = fc_vals[k];
+                return 1;
+            }
+        } else if (fc_ids && fc_ids[k] == fcid) {
+            if (out_val) *out_val = fc_vals[k];
+            return 1;
+        }
+    }
+    return 0;
 }
 
 static LLVMValueRef make_fc_const_val(LLVMTypeRef ty, uint32_t raw_val) {
@@ -793,7 +832,8 @@ static LLVMValueRef make_fc_const_val(LLVMTypeRef ty, uint32_t raw_val) {
 }
 
 static void air_llvm_specialize_fcs(LLVMContextRef lctx, LLVMValueRef chosen_fn,
-                                    const uint32_t *fc_ids, const uint32_t *fc_vals, uint32_t fc_count) {
+                                    const uint32_t *fc_ids, const char *const *fc_names,
+                                    const uint32_t *fc_vals, uint32_t fc_count) {
     if (!chosen_fn || !g_llvm.int1_ty_in_ctx || !g_llvm.const_int || !g_llvm.const_real ||
         !g_llvm.const_null || !g_llvm.replace_all_uses || !g_llvm.erase_inst) {
         return;
@@ -807,11 +847,10 @@ static void air_llvm_specialize_fcs(LLVMContextRef lctx, LLVMValueRef chosen_fn,
             if (opc == LLVM_OP_LOAD && g_llvm.num_operands(ins) >= 1) {
                 LLVMValueRef ptr = g_llvm.get_operand(ins, 0);
                 uint32_t fcid = 0;
-                if (parse_fc_global_id(ptr, &fcid)) {
+                char fcname[64];
+                if (parse_fc_global_info(ptr, &fcid, fcname, sizeof(fcname))) {
                     uint32_t raw_val = 0u;
-                    for (uint32_t k = 0; k < fc_count; ++k) {
-                        if (fc_ids[k] == fcid) { raw_val = fc_vals[k]; break; }
-                    }
+                    (void)find_fc_match(fcid, fcname, fc_ids, fc_names, fc_vals, fc_count, &raw_val);
                     LLVMValueRef cv = make_fc_const_val(g_llvm.type_of(ins), raw_val);
                     if (cv) {
                         g_llvm.replace_all_uses(ins, cv);
@@ -825,11 +864,10 @@ static void air_llvm_specialize_fcs(LLVMContextRef lctx, LLVMValueRef chosen_fn,
                 if (cn && strstr(cn, "is_function_constant_defined")) {
                     LLVMValueRef arg0 = g_llvm.get_operand(ins, 0);
                     uint32_t fcid = 0;
+                    char fcname[64];
                     int found = 0;
-                    if (parse_fc_global_id(arg0, &fcid)) {
-                        for (uint32_t k = 0; k < fc_count; ++k) {
-                            if (fc_ids[k] == fcid) { found = 1; break; }
-                        }
+                    if (parse_fc_global_info(arg0, &fcid, fcname, sizeof(fcname))) {
+                        found = find_fc_match(fcid, fcname, fc_ids, fc_names, fc_vals, fc_count, NULL);
                     }
                     LLVMValueRef cv = g_llvm.const_int(i1_ty, (unsigned long long)found, 0);
                     if (cv) {
@@ -845,7 +883,8 @@ static void air_llvm_specialize_fcs(LLVMContextRef lctx, LLVMValueRef chosen_fn,
 
 static int air_llvm_bc_parse_impl(AirBcModule *out, const void *bc_data, size_t bc_size,
                                   const char *preferred_entry, int specialize,
-                                  const uint32_t *fc_ids, const uint32_t *fc_vals, uint32_t fc_count) {
+                                  const uint32_t *fc_ids, const char *const *fc_names,
+                                  const uint32_t *fc_vals, uint32_t fc_count) {
     if (!out || !bc_data || bc_size < 16) return -1;
     if (!air_llvm_load()) return -2;
 
@@ -928,7 +967,7 @@ static int air_llvm_bc_parse_impl(AirBcModule *out, const void *bc_data, size_t 
             // air.static_init constructor (_GLOBAL__sub_I_* / __metal_function_constants_init),
             // then prepend calls to those constructors at the top of chosen_fn so LLVM's
             // always-inline + gvn + sccp + simplifycfg + adce forwards all FC struct fields!
-            air_llvm_specialize_fcs(lctx, chosen_fn, fc_ids, fc_vals, fc_count);
+            air_llvm_specialize_fcs(lctx, chosen_fn, fc_ids, fc_names, fc_vals, fc_count);
             unsigned k_always = g_llvm.get_enum_attr_kind ? g_llvm.get_enum_attr_kind("alwaysinline", 12) : 0;
             unsigned k_noinline = g_llvm.get_enum_attr_kind ? g_llvm.get_enum_attr_kind("noinline", 8) : 0;
             void *a_always = (k_always && g_llvm.create_enum_attr) ? g_llvm.create_enum_attr(lctx, k_always, 0) : NULL;
@@ -946,7 +985,7 @@ static int air_llvm_bc_parse_impl(AirBcModule *out, const void *bc_data, size_t 
                                      (fnm && flen >= 14 && memcmp(fnm, "_GLOBAL__sub_I", 14) == 0) ||
                                      (fnm && flen >= 20 && memcmp(fnm, "__metal_function_con", 20) == 0);
                 if (is_static_init) {
-                    air_llvm_specialize_fcs(lctx, fn, fc_ids, fc_vals, fc_count);
+                    air_llvm_specialize_fcs(lctx, fn, fc_ids, fc_names, fc_vals, fc_count);
                     if (bdr && first_i && g_llvm.count_params(fn) == 0) {
                         LLVMTypeRef fty = g_llvm.global_val_ty(fn);
                         if (fty) (void)g_llvm.build_call2(bdr, fty, fn, NULL, 0, "");
@@ -1241,12 +1280,13 @@ static int air_llvm_bc_parse_impl(AirBcModule *out, const void *bc_data, size_t 
 }
 
 int air_llvm_bc_parse(AirBcModule *out, const void *bc_data, size_t bc_size, const char *preferred_entry) {
-    return air_llvm_bc_parse_impl(out, bc_data, bc_size, preferred_entry, 0, NULL, NULL, 0);
+    return air_llvm_bc_parse_impl(out, bc_data, bc_size, preferred_entry, 0, NULL, NULL, NULL, 0);
 }
 
 int air_llvm_mtlb_translate_to_spirv_specialized(const AirMtlb *lib, const char *name,
-                                                 const uint32_t *fc_ids, const uint32_t *fc_vals,
-                                                 uint32_t fc_count, AirSpirvModule *out) {
+                                                 const uint32_t *fc_ids, const char *const *fc_names,
+                                                 const uint32_t *fc_vals, uint32_t fc_count,
+                                                 AirSpirvModule *out) {
     if (!lib || !name || !out) return -1;
     if (!air_llvm_load()) return -2;
     const AirMtlbFunction *fn = air_mtlb_find(lib, name);
@@ -1256,7 +1296,7 @@ int air_llvm_mtlb_translate_to_spirv_specialized(const AirMtlb *lib, const char 
     }
     AirBcModule bc;
     int rc = air_llvm_bc_parse_impl(&bc, lib->slice + fn->bitcode_offset, (size_t)fn->bitcode_size,
-                                    fn->name, 1, fc_ids, fc_vals, fc_count);
+                                    fn->name, 1, fc_ids, fc_names, fc_vals, fc_count);
     if (rc != 0) return rc;
     rc = air_spirv_emit(out, &bc, fn->type, fn->name);
     air_bc_destroy(&bc);
@@ -1273,7 +1313,7 @@ int air_llvm_mtlb_translate_to_spirv(const AirMtlb *lib, const char *name, AirSp
     }
     AirBcModule bc;
     int rc = air_llvm_bc_parse_impl(&bc, lib->slice + fn->bitcode_offset, (size_t)fn->bitcode_size,
-                                    fn->name, 0, NULL, NULL, 0);
+                                    fn->name, 0, NULL, NULL, NULL, 0);
     if (rc != 0) return rc;
     rc = air_spirv_emit(out, &bc, fn->type, fn->name);
     air_bc_destroy(&bc);

@@ -2541,12 +2541,17 @@ static void vmia_adopt_metal_protocols(void) {
 - (NSUInteger)maxBufferLength { return (NSUInteger)_caps.max_buffer_length; }
 - (MTLSize)maxThreadsPerThreadgroup { return MTLSizeMake(_caps.max_threads_per_threadgroup, 1, 1); }
 - (BOOL)supportsFamily:(MTLGPUFamily)family {
-    return (family >= MTLGPUFamilyApple1 && family <= MTLGPUFamilyApple7) ||
-           family == MTLGPUFamilyMac1 || family == MTLGPUFamilyMac2 ||
+    BOOL has_apple_tbdr = (_caps.flags & 0x10u) == 0;
+    if (has_apple_tbdr && family >= MTLGPUFamilyApple1 && family <= MTLGPUFamilyApple7) return YES;
+    return family == MTLGPUFamilyMac1 || family == MTLGPUFamilyMac2 ||
            (family >= MTLGPUFamilyCommon1 && family <= MTLGPUFamilyCommon3) ||
            family == MTLGPUFamilyMetal3;
 }
-- (BOOL)supportsFeatureSet:(MTLFeatureSet)fs { (void)fs; return YES; }
+- (BOOL)supportsFeatureSet:(MTLFeatureSet)fs {
+    BOOL has_apple_tbdr = (_caps.flags & 0x10u) == 0;
+    if (!has_apple_tbdr && (NSUInteger)fs < 10000u) return NO;
+    return YES;
+}
 
 - (id<MTLCommandQueue>)newCommandQueue {
     MTLCommandQueueDescriptor *desc = [MTLCommandQueueDescriptor new];

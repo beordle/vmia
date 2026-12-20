@@ -25,7 +25,8 @@ int air_llvm_mtlb_translate_to_spirv(const AirMtlb *lib, const char *name, AirSp
 // folds all .MTL_FC_INIT_<id> globals + air.is_function_constant_defined at compile time and runs
 // LLVM's sccp/simplifycfg/adce + always-inline pipeline so 500-BB uber-shaders collapse to ~15 BBs.
 int air_llvm_mtlb_translate_to_spirv_specialized(const AirMtlb *lib, const char *name,
-                                                 const uint32_t *fc_ids, const uint32_t *fc_vals,
-                                                 uint32_t fc_count, AirSpirvModule *out);
+                                                 const uint32_t *fc_ids, const char *const *fc_names,
+                                                 const uint32_t *fc_vals, uint32_t fc_count,
+                                                 AirSpirvModule *out);
 
 #endif
