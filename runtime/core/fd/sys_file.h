@@ -159,9 +159,10 @@ int kernel_file_load(GuestFileDescription *file, KernelFileBytes *bytes);
 void kernel_file_bytes_release(KernelFileBytes *bytes);
 // The stat of an open file, as fstat reports it.
 int kernel_file_stat(const GuestFileDescription *file, KernelStat *out);
-// The file capabilities of `file` (security.capability, core/task/cred.h): 0 with *out, or a
-// negative Linux errno (-LINUX_ENODATA: none, -LINUX_EINVAL: a value that is not one).
-int kernel_file_caps(const GuestFileDescription *file, KernelFileCaps *out);
+// The file capabilities of `file` (security.capability, core/task/cred.h) as its file system keeps
+// them: their size in `value`, or a negative Linux errno (-LINUX_ENODATA: none, -LINUX_ERANGE: a
+// value larger than any revision).
+int64_t kernel_file_caps_value(const GuestFileDescription *file, unsigned char value[KERNEL_FCAPS_MAX]);
 // As stat_at, with a writable path buffer for whole-path retries. Optionally return
 // the absolute name reached by the same walk (including symlink resolution).
 int kernel_files_stat_named(KernelFiles *files, int dirfd, char name[KERNEL_PATH_MAX], unsigned flags,

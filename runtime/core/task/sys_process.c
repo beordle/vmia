@@ -8,6 +8,7 @@
 #include "core/event/futex.h"
 #include "core/instance/instance.h"
 #include "core/task/signal.h"
+#include "abi/guest_abi.h"
 #include "core/task/sys_signal.h"
 #include "core/task/vfork.h"
 #include "core/task/sys_exec.h"
@@ -160,7 +161,7 @@ int64_t kernel_clone_task(KernelTask *task, GuestFdTable *files, const KernelClo
     unsigned child_options = 0;
     if (flags & KERNEL_CLONE_CLEAR_SIGHAND) child_options |= KERNEL_CHILD_CLEAR_SIGHAND;
     if (flags & KERNEL_CLONE_PARENT) child_options |= KERNEL_CHILD_INHERIT_PARENT;
-    int32_t id = thread ? kernel_ptable_add_thread(table, process->pid, 0)
+    int32_t id = thread ? kernel_ptable_add_thread(table, process->pid, task->tid, 0)
                         : kernel_ptable_add_child(table, 0, task->tid, (int)(flags & KERNEL_CSIGNAL), 0, child_options);
     if (id < 0) return id;
     // Traced from its start when the caller's tracer asks for the event (Linux's ptrace_init_task),
@@ -268,13 +269,11 @@ int kernel_exec_prepared(KernelTask *task, KernelProgram *program) {
 static void robust_exit(KernelTask *task);
 
 // The credentials the new program runs with (kernel_cred_on_exec), from the set-ID bits and the
-// file capabilities of the file that runs.
+// capabilities of the file that runs.
 static void exec_credentials(KernelTask *task, const KernelExec *program) {
     KernelStat file = {0};
     if (program->file && kernel_file_stat(program->file, &file)) file = (KernelStat){0};
-    KernelFileCaps caps;
-    int has_caps = program->file && !program->nosuid && !kernel_file_caps(program->file, &caps);
-    kernel_cred_on_exec(task, &file, has_caps ? &caps : NULL, program->nosuid);
+    kernel_cred_on_exec(task, &file, program->nosuid, program->has_caps ? &program->caps : NULL);
 }
 
 void kernel_process_exec(KernelTask *task, const KernelExec *program) {
@@ -615,7 +614,10 @@ int64_t kernel_process_signal(KernelTask *sender, HostSignalTarget kind, int32_t
 
 // ---- Futexes whose words hold tids --------------------------------------------------------------
 
-enum { ROBUST_LIST_HEAD_SIZE = 24 }; // struct robust_list_head of a 64-bit guest
+// struct robust_list_head: three pointer-wide words (IA-32's compat_robust_list_head 12 bytes).
+static size_t robust_width(const KernelProcess *process) {
+    return process->abi && process->abi->machine == GUEST_I386 ? 4 : 8;
+}
 
 KernelFutexWords *kernel_futex_words(const KernelProcess *process) {
     return kernel_process_table(process) ? process->futex_words : NULL;
@@ -630,7 +632,7 @@ int64_t kernel_futex_pi_call(KernelTask *task, const uint64_t args[6]) {
 }
 
 int64_t kernel_set_robust_list(KernelTask *task, uint64_t head, uint64_t size) {
-    if (size != ROBUST_LIST_HEAD_SIZE) return -LINUX_EINVAL;
+    if (size != 3 * (kernel_compat_call(task) ? 4 : 8)) return -LINUX_EINVAL;
     return kernel_ptable_set_robust_list(kernel_process_table(task->process), task->tid, head);
 }
 
@@ -649,9 +651,10 @@ int64_t kernel_get_robust_list(KernelTask *task, int32_t tid, uint64_t head_out,
         (mine->uid != theirs->uid || mine->uid != theirs->euid || mine->uid != theirs->suid ||
          mine->gid != theirs->gid || mine->gid != theirs->egid || mine->gid != theirs->sgid))
         return -LINUX_EPERM;
-    uint64_t size = ROBUST_LIST_HEAD_SIZE;
-    if (guest_copy_out(process->memory, size_out, &size, sizeof(size)) ||
-        guest_copy_out(process->memory, head_out, &target.robust_list, sizeof(target.robust_list)))
+    size_t width = kernel_compat_call(task) ? 4 : 8;
+    uint64_t size = 3 * width;
+    if (guest_copy_out(process->memory, size_out, &size, width) ||
+        guest_copy_out(process->memory, head_out, &target.robust_list, width))
         return -LINUX_EFAULT;
     return 0;
 }
@@ -662,13 +665,14 @@ static void robust_exit(KernelTask *task) {
     KernelFutexWords *words = kernel_futex_words(process);
     KernelPidRecord record;
     if (!words || kernel_ptable_get(kernel_process_table(process), task->tid, &record) || !record.robust_list) return;
-    kernel_futex_exit_robust_list(words, process->memory, record.robust_list, (uint32_t)task->tid);
+    kernel_futex_exit_robust_list(words, process->memory, record.robust_list, (uint32_t)task->tid,
+                                  robust_width(process));
     kernel_ptable_set_robust_list(kernel_process_table(process), task->tid, 0);
 }
 
 static void robust_list_ends(void *context, int32_t tid, uint64_t head) {
     KernelProcess *process = context;
-    kernel_futex_exit_robust_list(process->futex_words, process->memory, head, (uint32_t)tid);
+    kernel_futex_exit_robust_list(process->futex_words, process->memory, head, (uint32_t)tid, robust_width(process));
 }
 
 void kernel_process_robust_exit(KernelProcess *process) {
@@ -831,16 +835,13 @@ int kernel_process_fork_state(KernelTask *task, KernelProcess *child, KernelTask
     }
     kernel_signal_inherit_actions(child, parent);
     if (flags & KERNEL_CLONE_CLEAR_SIGHAND) kernel_signal_clear_actions(child->actions);
-    child->machine = parent->machine;
-    child->abi = parent->abi;
+    kernel_process_inherit_kind(child, parent);
     child->host = parent->host;
     child->instance = parent->instance;
     child->mn_sched = parent->mn_sched;
     child->sched = parent->sched; // the same host process, on the same scheduler
     // A host that keeps a process's futex words with its own futex table gave the child its own.
     if (!child->futex_words) child->futex_words = parent->futex_words;
-    child->vdso_sigreturn = parent->vdso_sigreturn;
-    child->signal_layout = parent->signal_layout;
     atomic_store(&child->ignored, atomic_load(&parent->ignored));
     atomic_store(&child->ignored_caught, atomic_load(&parent->ignored_caught));
     kernel_task_clone(child_task, task, 0);
@@ -854,4 +855,73 @@ void kernel_process_fork_release(KernelProcess *child, GuestFdTable *table, Kern
     kernel_files_release(files);
     kernel_signal_unshare_actions(child);
     kernel_signalfd_process_end(child); // no signalfd reads for it now
+}
+
+// ---- reboot(2) ----------------------------------------------------------------------------------
+
+enum {
+    REBOOT_MAGIC1 = 0xfee1dead,
+    REBOOT_MAGIC2 = 672274793,
+    REBOOT_MAGIC2A = 85072278,
+    REBOOT_MAGIC2B = 369367448,
+    REBOOT_MAGIC2C = 537993216,
+    REBOOT_RESTART = 0x01234567,
+    REBOOT_HALT = 0xcdef0123,
+    REBOOT_CAD_ON = 0x89abcdef,
+    REBOOT_CAD_OFF = 0,
+    REBOOT_POWER_OFF = 0x4321fedc,
+    REBOOT_RESTART2 = 0xa1b2c3d4,
+    REBOOT_SW_SUSPEND = 0xd000fce2,
+    REBOOT_KEXEC = 0x45584543,
+    REBOOT_SIGHUP = 1, // a restart: the namespace's init ends as by SIGHUP
+    REBOOT_SIGINT = 2, // a halt or a power off: as by SIGINT
+};
+
+int64_t kernel_reboot(KernelTask *task, const uint64_t args[4]) {
+    KernelProcess *process = task->process;
+    if (!kernel_cred_capable(kernel_task_cred(task), KERNEL_CAP_SYS_BOOT)) return -LINUX_EPERM;
+    uint32_t magic1 = (uint32_t)args[0], magic2 = (uint32_t)args[1], command = (uint32_t)args[2];
+    if (magic1 != REBOOT_MAGIC1 || (magic2 != REBOOT_MAGIC2 && magic2 != REBOOT_MAGIC2A &&
+                                    magic2 != REBOOT_MAGIC2B && magic2 != REBOOT_MAGIC2C))
+        return -LINUX_EINVAL;
+    KernelProcessTable *table = kernel_process_table(process);
+    int nested = table && kernel_ptable_pidns_id(table, process->pid);
+    int signal;
+    switch (command) {
+    case REBOOT_RESTART:
+    case REBOOT_RESTART2: signal = REBOOT_SIGHUP; break;
+    case REBOOT_HALT:
+    case REBOOT_POWER_OFF: signal = REBOOT_SIGINT; break;
+    // Ctrl-Alt-Del reaches no instance: the setting is taken, and does nothing.
+    case REBOOT_CAD_ON:
+    case REBOOT_CAD_OFF: return nested ? -LINUX_EINVAL : 0;
+    case REBOOT_SW_SUSPEND: return nested ? -LINUX_EINVAL : -LINUX_ENOSYS; // no hibernation
+    default: return -LINUX_EINVAL; // KEXEC too: no kernel image is ever loaded
+    }
+    if (!table) return -LINUX_ENOSYS; // a process alone has no namespace to end (refactor/43-android-devices.md)
+    Instance *instance = process->instance;
+    if (!nested) {
+        // The instance's own namespace: the machine, to the guest. Its log says why, as Linux's.
+        char reason[256] = "", line[300];
+        if (command == REBOOT_RESTART2) {
+            int error = guest_copy_string(process->memory, args[3], reason, sizeof(reason));
+            if (error && error != -LINUX_ENAMETOOLONG) return error;
+            reason[sizeof(reason) - 1] = 0;
+        }
+        int length = command == REBOOT_RESTART2
+                         ? snprintf(line, sizeof(line), "reboot: Restarting system with command '%s'", reason)
+                     : command == REBOOT_RESTART ? snprintf(line, sizeof(line), "reboot: Restarting system")
+                     : command == REBOOT_HALT    ? snprintf(line, sizeof(line), "reboot: System halted")
+                                                 : snprintf(line, sizeof(line), "reboot: Power down");
+        if (instance->kmsg) kernel_kmsg_append(instance, 0, 0, line, (size_t)length, 1); // KERN_EMERG
+    }
+    KernelSignalTarget init;
+    int error = kernel_ptable_reboot(table, process->pid, signal, &init);
+    if (error) return error;
+    // Its init goes, and with it the namespace (send_sig(SIGKILL, child_reaper, 1)); the caller
+    // goes too (do_exit(0)).
+    LinuxSignalfdSiginfo info = {.ssi_signo = 9, .ssi_code = (int32_t)LINUX_SI_KERNEL};
+    error = (int)kernel_process_queue_signal(table, task, &init, 0, &info);
+    if (error && error != -LINUX_ESRCH) return error;
+    return KERNEL_REBOOT_EXIT;
 }

@@ -76,6 +76,14 @@ void kernel_task_clone(KernelTask *child, const KernelTask *parent, int thread);
 // Apply CLONE_FILES and CLONE_FS to an already initialized child thread.
 int kernel_task_clone_files(KernelTask *child, const KernelTask *parent, uint64_t flags);
 KernelFiles *kernel_task_files(const KernelTask *task);
+// A fork of a new host process by `task`, for guest process `child`: Linux gives the child a copy of
+// the forking thread's files, which are not its process's when the thread was made without
+// CLONE_FILES or CLONE_FS. The parent prepares every description the child's copies of both hold
+// (kernel_files_fork_prepare_with; `undo` after a fork that failed), and the child, the forking
+// thread now its only one, makes the thread's files the process's (`files`, whose own table is
+// `table`): the process's copies go, and with them their holds.
+int kernel_task_fork_prepare_files(KernelTask *task, int32_t child, int undo);
+void kernel_task_files_become_process(KernelTask *task, KernelFiles *files, GuestFdTable *table);
 void kernel_task_publish_mountns(const KernelTask *task);
 // Lets go of what `task` holds of its own (its seccomp filters, its transfer buffer), once its
 // thread runs no more guest code: it ended, or it was another thread of a parent that forked, which

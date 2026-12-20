@@ -34,6 +34,7 @@
 
 #include "core/abi_wire.h"
 #include "core/task/cred.h"
+#include "core/task/group_lists.h"
 #include "core/instance/user_namespace.h"
 
 #include <stdatomic.h>
@@ -70,7 +71,7 @@ enum {
     KERNEL_PID_EXE = 256,         // the longest executable path a process shows others
     KERNEL_PID_CMDLINE = 256,     // what of its arguments it shows others
     KERNEL_PID_TABLE_MAGIC = 0x50544b45, // "EKTP"
-    KERNEL_PID_TABLE_VERSION = 28,
+    KERNEL_PID_TABLE_VERSION = 29,
     KERNEL_DARWIN_CONTAINERS = 1024,
     KERNEL_DARWIN_CONTAINER_TOKEN = 33, // 128 random bits as hex, plus NUL
     KERNEL_DARWIN_FILE_EXTENSIONS = 512,
@@ -157,6 +158,14 @@ typedef struct {
     uint32_t suppression[9];
 } KernelDarwinTaskPolicy;
 
+// A host child whose end a host process is taking in (kernel_ptable_reap_begin): its host process,
+// the guest process that ran in it (pid and identity; 0 for a host child that is no guest's) and
+// the host's wait status of its end.
+typedef struct {
+    int64_t host;
+    uint64_t identity;
+    int32_t pid, status;
+} KernelPidReaping;
 // What the guest sees of a thread's scheduling (core/task/sys_sched.c): what it set, and what any
 // process of the instance reads back by tid. The host schedules the worker's threads as it always
 // does; no guest can tell which host CPU runs it, or at what priority. A new thread or process
@@ -220,6 +229,9 @@ typedef struct {
     uint32_t dumpable;
     KernelPidSched sched; // the thread's scheduling as the guest set it (core/task/sys_sched.c)
     uint32_t personality; // the thread's personality(2): what fork and clone copy, and execve keeps
+    // The thread's cgroup in each hierarchy (core/fs/cgroup.h): its node + 1, 0 for the hierarchy's
+    // root; its creator's at clone and fork.
+    uint16_t cgroup[KERNEL_CGROUP_HIERARCHIES];
     uint32_t rlimits_set; // bitmask of resources 0..15 stored in rlimits[]
     uint64_t rlimits[16][2]; // per-process resource limits (soft, hard); RLIMIT_CORE uses core_limit
     int16_t oom_score_adj, oom_score_adj_min; // signal_struct values shared by a thread group
@@ -229,6 +241,9 @@ typedef struct {
     // reports of that host process (kernel_ptable_host_exited).
     uint32_t fatal_signal;
     uint32_t leader_exited; // the first thread ended, but this record still represents its group
+    // Process: the end of a host child its host process is taking in (kernel_ptable_reap_begin),
+    // which the report of its own host process's end finishes if it went first; 0 for none.
+    KernelPidReaping reaping;
     // The thread's credentials (core/task/cred.h; refactor/15-credentials.md): a process record holds
     // its first thread's. Only the thread itself changes them (kernel_cred_commit), under the lock.
     KernelCredentials cred;
@@ -316,6 +331,7 @@ typedef struct {
     int32_t init; // canonical ID of the reaper, while alive
     uint16_t last;
     uint8_t depth, dead;
+    uint8_t reboot; // reboot(2) in it: the signal its init ends as (Linux's pid_namespace.reboot)
 } KernelPidNamespace;
 
 // The program a process runs, as other processes see it in /proc/PID (core/fs/procfs.c): what
@@ -482,7 +498,11 @@ typedef struct {
     uint32_t host_index[2048]; // lock-free O(1) hint: hash(host) -> slot + 1
     KernelPidProgram programs[KERNEL_PID_SLOTS]; // of the process record in the same slot
     KernelUserNamespaces user_namespaces; // owned by records, with the same interprocess lock
+    // Supplementary group lists longer than credentials keep (KernelCredentials.group_list): held by
+    // the records whose credentials name them, under the same lock.
+    KernelGroupLists group_lists;
     uint32_t last_pid_namespace;
+    uint32_t reboot; // reboot(2) in the instance's own namespace: the signal pid 1 ends as
     KernelPidNamespace pid_namespaces[KERNEL_PID_NAMESPACES];
     KernelChildSignal child_signals[KERNEL_PID_SLOTS]; // one pending standard SIGCHLD per recipient
     uint64_t darwin_boot_salt[2]; // generated on the first Mach-O exec in the instance
@@ -632,7 +652,10 @@ void kernel_ptable_lock_word(KernelProcessTable *table, _Atomic uint32_t *word);
 int kernel_ptable_try_lock_word(KernelProcessTable *table, _Atomic uint32_t *word);
 void kernel_ptable_unlock_word(_Atomic uint32_t *word);
 // Drains every other thread in this host process out of any shared instance lock word before
-// terminating the host process (_exit / fatal signal), and blocks new outermost acquisitions.
+// terminating the host process (_exit / fatal signal), and blocks new outermost acquisitions. A
+// change to the table is one critical section with the wake-ups it sends after its lock goes
+// (deliver): those have gone out too, so that no waiter of another process sleeps on a change
+// whose maker died before telling it.
 void kernel_ptable_exit_begin(KernelProcessTable *table);
 // Whether kernel_ptable_exit_begin has closed this host process's gate to new outermost locks.
 int kernel_ptable_exit_begun(void);
@@ -656,9 +679,10 @@ enum {
 // The creator supplies the inherited process state, even if the child has a different parent.
 int32_t kernel_ptable_add_child(KernelProcessTable *table, int32_t pid, int32_t creator_tid, int exit_signal,
                                 int64_t host, unsigned options);
-// A new thread of process `tgid`, with its process's first thread's scheduling: its tid, or
-// -EAGAIN, -ESRCH.
-int32_t kernel_ptable_add_thread(KernelProcessTable *table, int32_t tgid, int64_t host_thread);
+// A new thread of process `tgid`, made by its thread `creator_tid` (0: the process's first), with
+// that thread's scheduling, personality and cgroups (copy_process): its
+// tid, or -EAGAIN, -ESRCH.
+int32_t kernel_ptable_add_thread(KernelProcessTable *table, int32_t tgid, int32_t creator_tid, int64_t host_thread);
 enum { KERNEL_SIGCHLD_IGNORE = 1, KERNEL_SIGCHLD_AUTOREAP = 2, KERNEL_SIGCHLD_NOSTOP = 4 };
 void kernel_ptable_sigchld(KernelProcessTable *table, int32_t pid, unsigned policy);
 int kernel_ptable_needs_child_receiver(KernelProcessTable *table, int32_t pid);
@@ -822,6 +846,11 @@ int kernel_ptable_set_program(KernelProcessTable *table, int32_t pid, const char
                               size_t argc, char *const argv[], const uint8_t *darwin_uuid);
 // Thread or process `id` took the name `name` (PR_SET_NAME), cut to KERNEL_PID_COMM - 1 bytes.
 void kernel_ptable_set_mountns(KernelProcessTable *table, int32_t tid, uint32_t inode);
+// Which of the `count` mount namespaces `inodes` are held by a live task of a process other than
+// `gone` (a task in it, or the process `creators[i]` that made it): held[i] set for those
+// (core/fs/mount_space.h, kernel_mount_space_process_gone).
+void kernel_ptable_mountns_held(KernelProcessTable *table, int32_t gone, const uint32_t *inodes,
+                                const int32_t *creators, unsigned count, uint8_t *held);
 int kernel_ptable_set_comm(KernelProcessTable *table, int32_t id, const char *name);
 // Thread `tid` of process `pid` called execve, which ended the other threads: the process takes
 // the program's name, and the thread becomes its first one, with the pid as its tid. Returns the
@@ -873,8 +902,28 @@ void kernel_ptable_exit_usage(KernelProcessTable *table, int32_t pid, uint64_t u
 // the process table unlocked: everything the process held goes there (kernel_instance_process_gone),
 // for once the exit is out its parent may wait, end, and take the caller with it. Returns its pid,
 // or 0 when the table does not know the host process.
+// `unfinished` (when not NULL) is the end of a host child that host process was taking in when it
+// ended (kernel_ptable_reap_begin), 0 in its pid when none: the caller finishes it
+// (kernel_ptable_reaped_exited).
 int32_t kernel_ptable_host_exited(KernelProcessTable *table, int64_t host, int32_t status, uint64_t user_ns,
-                                  uint64_t system_ns, void (*release_locks)(void *, int32_t), void *context);
+                                  uint64_t system_ns, void (*release_locks)(void *, int32_t), void *context,
+                                  KernelPidReaping *unfinished);
+// A host process reaps its host children itself (Linux: its reaper thread), and between taking a
+// child's end from the host (which frees the child's host pid: no one else will see it) and the
+// table's taking it in (kernel_ptable_host_exited) it may itself be killed, together with that
+// child: KillProcessGroup kills a whole cgroup at once. So the reaper says what it is about to
+// take in first: host process `reaper` takes in the end of its host child `child`, with host wait
+// status `status`. kernel_ptable_reap_end, once the table has it, forgets it; the report of the
+// reaper's own end hands it out (`unfinished` above) if it was still there.
+void kernel_ptable_reap_begin(KernelProcessTable *table, int64_t reaper, int64_t child, int32_t status);
+void kernel_ptable_reap_end(KernelProcessTable *table, int64_t reaper);
+// The end of `reaping` that its reaper did not live to report (kernel_ptable_host_exited's
+// `unfinished`): its guest process ends, as kernel_ptable_host_exited ends one, unless it is the
+// same no more (another identity) or its end was taken in already. Returns its pid, or 0.
+// `unfinished` as kernel_ptable_host_exited's, for a reaper killed while reaping.
+int32_t kernel_ptable_reaped_exited(KernelProcessTable *table, const KernelPidReaping *reaping,
+                                    void (*release_locks)(void *, int32_t), void *context,
+                                    KernelPidReaping *unfinished);
 // Process `pid` stopped by signal `signal`, or (`signal` 0) continued: its parent is told.
 void kernel_ptable_stopped(KernelProcessTable *table, int32_t pid, int signal);
 // Apply a job-control event from the native creator of this process allocation.
@@ -979,6 +1028,8 @@ enum { KERNEL_PTRACE_TRACEME, KERNEL_PTRACE_ATTACH, KERNEL_PTRACE_SEIZE };
 // kernel_ptrace_may_attach). An attach sends the target SIGSTOP (as kernel_ptable_queue_signal).
 int kernel_ptable_ptrace_attach(KernelProcessTable *table, int32_t tracer, int32_t target, int how, uint32_t options,
                                 const KernelCredentials *cred);
+// The tracer of thread `tid` (its tid; /proc/PID/status's TracerPid), 0 when it is not traced.
+int32_t kernel_ptable_tracer(KernelProcessTable *table, int32_t tid);
 // The tracing of thread `target` by thread `tracer`, for a request on it: 0, or -ESRCH when it is not
 // traced by it, or (`stopped`) not in a ptrace-stop. With `stopped` the record is returned under the
 // table's lock in *out, which kernel_ptable_ptrace_done lets go of; NULL `out` only checks.
@@ -1132,6 +1183,15 @@ int kernel_ptable_pdeath_signal(KernelProcessTable *table, int32_t tid, int sign
 // Linux's commit_creds: a process whose identity changes, or that gains capabilities, is no longer
 // dumpable, and the thread loses its parent death signal.
 int kernel_ptable_set_cred(KernelProcessTable *table, int32_t id, const KernelCredentials *cred);
+// A list of the instance of `count` sorted groups, for setgroups of more than
+// KERNEL_CRED_GROUPS_INLINE (core/task/group_lists.h): 0 with *list, holding a reference for the caller,
+// which drops it (kernel_ptable_group_list_release) once credentials naming it are committed, or
+// -LINUX_ENOMEM.
+int kernel_ptable_group_list_add(KernelProcessTable *table, const uint32_t *groups, uint32_t count, uint32_t *list);
+void kernel_ptable_group_list_release(KernelProcessTable *table, uint32_t list);
+// The supplementary groups of thread `id` as its record has them now, canonical: the first
+// `capacity` into `out`. Returns how many it has, or -LINUX_ESRCH.
+int64_t kernel_ptable_cred_groups(KernelProcessTable *table, int32_t id, uint32_t *out, uint32_t capacity);
 // Thread `id`, just made, starts with `cred` (Linux's copy_creds for a clone, or the identity an
 // instance or `vmia exec` starts its first process with): what it was born with, no change.
 int kernel_ptable_establish_cred(KernelProcessTable *table, int32_t id, const KernelCredentials *cred);
@@ -1203,6 +1263,30 @@ int kernel_ptable_darwin_sandbox_signal(KernelProcessTable *table, int32_t calle
 // `max`), or -ESRCH.
 int kernel_ptable_kill_targets(KernelProcessTable *table, int32_t caller, int32_t pid, KernelSignalTarget *out,
                                int max);
+// reboot(2) in the PID namespace of process `caller` (Linux's reboot_pid_ns; the instance's own
+// namespace is one too, whose init is pid 1): its init will end as killed by `signal`, whatever
+// kills it, and *init is that init, for the caller to kill. 0, or -LINUX_ESRCH when it has none.
+int kernel_ptable_reboot(KernelProcessTable *table, int32_t caller, int signal, KernelSignalTarget *init);
+// The signal a reboot of the instance's own namespace ends pid 1, and the instance, as; 0 for none.
+int kernel_ptable_rebooted(KernelProcessTable *table);
+
+// Control groups (core/fs/cgroup.h), in hierarchy slot `hierarchy`; `cgroup` is a node + 1, 0 the
+// root. A live thread is one that has not ended: a thread record, or a process record whose first
+// thread runs.
+// The ids of the live threads in `cgroup` (`processes`: of their processes, each once, ascending),
+// as process `observer`'s PID namespace sees them; how many, at most `max`.
+int kernel_ptable_cgroup_list(KernelProcessTable *table, int32_t observer, unsigned hierarchy, uint16_t cgroup,
+                              int processes, int32_t *out, int max);
+// How many live threads are in each cgroup: counts[node + 1] += ..., counts[0] the root's.
+void kernel_ptable_cgroup_count(KernelProcessTable *table, unsigned hierarchy, uint32_t *counts, unsigned length);
+// Moves thread `target` (`whole`: all the threads of its process) into `cgroup`: `target` as thread
+// `caller` sees it, 0 for `caller` itself (its process with `whole`). `v1` checks Linux's v1
+// permission: the caller's effective uid is 0 or the target's real or saved uid (EACCES). 0,
+// -LINUX_ESRCH for no such live thread.
+int kernel_ptable_cgroup_attach(KernelProcessTable *table, int32_t caller, int32_t target, int whole, int v1,
+                                unsigned hierarchy, uint16_t cgroup);
+// The cgroup of thread `tid` in `hierarchy`, as above; 0 when there is no such thread.
+uint16_t kernel_ptable_cgroup_of(KernelProcessTable *table, int32_t tid, unsigned hierarchy);
 int kernel_ptable_group_targets(KernelProcessTable *table, int32_t group, KernelSignalTarget *out, int max);
 // The thread tkill(tid) or tgkill(tgid, tid) reaches (`tgid` 0 for any). 0, or -ESRCH.
 int kernel_ptable_thread_target(KernelProcessTable *table, int32_t tgid, int32_t tid, KernelSignalTarget *out);

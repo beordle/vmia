@@ -231,6 +231,14 @@ int64_t kernel_futex_pi_call(KernelTask *task, const uint64_t args[6]);
 int64_t kernel_set_robust_list(KernelTask *task, uint64_t head, uint64_t size);
 int64_t kernel_get_robust_list(KernelTask *task, int32_t tid, uint64_t head_out, uint64_t size_out);
 
+// reboot(2) (refactor/43-android-devices.md, "reboot(2)"): Linux's sys_reboot, the instance's own
+// PID namespace standing for the machine. A restart, halt or power off ends the caller's namespace:
+// its init is killed and ends as by SIGHUP (a restart) or SIGINT, as Linux's reboot_pid_ns ends a
+// namespace's; the instance's own ends the instance so. Returns KERNEL_REBOOT_EXIT then (the
+// calling thread ends, as do_exit(0)), else 0 or a negative Linux errno.
+enum { KERNEL_REBOOT_EXIT = 1 };
+int64_t kernel_reboot(KernelTask *task, const uint64_t args[4]);
+
 // The process ends now, all its threads together (exit_group, a fatal signal's default action):
 // every thread's robust list is walked. Takes no lock: callable from the host's signal handler.
 void kernel_process_robust_exit(KernelProcess *process);

@@ -471,6 +471,33 @@ static void test_host(void) {
     RunHost bridge_host = full_host;
     bridge_host.gui_host = true;
     CHECK_HOST(parse("run", "--gui=host", "--root", "/srv", "/bin/true", NULL), &bridge_host, "");
+    // An instance's screen (--gui=screen=WxH, core/instance/screen.h) where the host can show one.
+    CHECK_HOST(parse("run", "--gui=screen=720x1280,wayland=off", "--root", "/srv", "/bin/true", NULL), &full_host,
+               "--gui=screen: is not available");
+    RunHost screen_host = full_host;
+    screen_host.gui_screen = true;
+    CHECK_HOST(parse("run", "--gui=headless,screen=720x1280,wayland=off", "--root", "/srv", "/bin/true", NULL),
+               &screen_host, "");
+    CHECK_HOST(parse("run", "--gui=screen=720", "--root", "/srv", "/bin/true", NULL), &screen_host,
+               "--gui=screen: takes WIDTHxHEIGHT");
+    CHECK_HOST(parse("run", "--gui=screen=0x10", "--root", "/srv", "/bin/true", NULL), &screen_host,
+               "--gui=screen: takes WIDTHxHEIGHT");
+    CHECK_HOST(parse("run", "--gui=wayland=maybe", "--root", "/srv", "/bin/true", NULL), &screen_host,
+               "--gui=wayland: is on or off");
+    CHECK_HOST(parse("run", "--gui=headless,host", "--root", "/srv", "/bin/true", NULL), &screen_host,
+               "--gui: names more than one display");
+    CHECK_HOST(parse("run", "--gui=colour=red", "--root", "/srv", "/bin/true", NULL), &screen_host,
+               "--gui: unknown setting colour");
+    RunGui gui;
+    char why[128];
+    CHECK_EQ(run_gui_parse("headless,screen=64x48,wayland=off", &gui, why, sizeof(why)), 0);
+    CHECK_STR(gui.display, "headless");
+    CHECK_EQ(gui.screen_width, 64u);
+    CHECK_EQ(gui.screen_height, 48u);
+    CHECK_EQ(gui.wayland, false);
+    CHECK_EQ(run_gui_parse("", &gui, why, sizeof(why)), 0);
+    CHECK_EQ(gui.wayland, true);
+    CHECK_EQ(gui.screen_width, 0u);
     CHECK_HOST(parse("run", "--audio", "--root", "/srv", "/bin/true", NULL), &bare_host, "--audio: is not available");
     CHECK_HOST(parse("run", "--serial", "COM7", "/dev/ttyUSB0", "--root", "/srv", "/bin/true", NULL), &bare_host,
                "--serial: is not available");

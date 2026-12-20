@@ -610,7 +610,7 @@ onmessage = async ({data}) => {
     }
     const aotFlag = aot.enabled ? [] : ['--debug', 'aot=off'];
     if (isDesktop) {
-      const args = ['run', '--gui', ...gpu, ...audio, ...egressOf(data), ...sourceOf(data), ...aotFlag,
+      const args = ['run', data.guiSettings ? `--gui=${data.guiSettings}` : '--gui', ...gpu, ...audio, ...egressOf(data), ...sourceOf(data), ...aotFlag,
                     '-w', '/root', 'rootfs', ...data.gui];
       trail('starting desktop');
       const running = vmia.run(args);

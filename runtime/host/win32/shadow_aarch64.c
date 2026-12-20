@@ -624,5 +624,5 @@ const DebugOptionInfo *const instance_debug_options[] = {aarch64_shadow_debug_op
 static const char *const sandboxes[] = {"appcontainer", "none", NULL};
 const RunHost instance_host = {
     .platform = "linux/arm64", .sandboxes = sandboxes, .empty_root = true, .pack_root = true, .detach = true,
-    .serial = true, .names = true, .exec = true, .snapshot = true, .publish = true, .gui = true, .gpu = true, .audio = true,
+    .serial = true, .names = true, .exec = true, .snapshot = true, .publish = true, .gui = true, .gui_screen = true, .gpu = true, .audio = true,
 };

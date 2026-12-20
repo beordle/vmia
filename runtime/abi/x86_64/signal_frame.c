@@ -6,6 +6,7 @@
 #include "context.h"
 #include "../guest_abi.h"
 #include "../../core/linux_errno.h"
+#include "frame.h"
 
 #include <stddef.h>
 #include <stdlib.h>
@@ -86,7 +87,7 @@ static void syscall_entry_view(GuestContext *regs) { regs->rax = (uint64_t)-LINU
 // arguments as the tracer left them.
 static void syscall_rerun(GuestContext *regs, uint64_t number) { syscall_restart(regs, number); }
 
-static GuestContext *context_save(const GuestContext *regs) {
+GuestContext *guest_x86_context_save(const GuestContext *regs) {
     GuestContext *saved = malloc(sizeof(*saved) + 63 + regs->xsave_size);
     if (!saved) return NULL;
     saved->xsave = regs->xsave ? (unsigned char *)(((uintptr_t)(saved + 1) + 63) & ~(uintptr_t)63) : NULL;
@@ -94,7 +95,7 @@ static GuestContext *context_save(const GuestContext *regs) {
     return saved;
 }
 
-static void context_load(GuestContext *regs, const GuestContext *saved) { guest_context_copy(regs, saved); }
+void guest_x86_context_load(GuestContext *regs, const GuestContext *saved) { guest_context_copy(regs, saved); }
 
 static GuestRestart restart_kind(uint64_t number) {
     switch (number) {
@@ -137,7 +138,7 @@ static uint32_t engine_offset(const GuestContext *regs, const GuestX86Xstate *ho
 // The fpstate of `regs` as `layout` has it, into `image` (the layout's fpstate bytes, zeroed). x87
 // and SSE state are always there, in their initial state when the engine's area says so (FXSAVE
 // and Linux's XSAVE always write them); the other components of the model when they are in use.
-static void fpstate_image(const GuestSignalLayout *layout, const GuestContext *regs, unsigned char *image) {
+void guest_x86_fpstate_image(const GuestSignalLayout *layout, const GuestContext *regs, unsigned char *image) {
     const GuestX86Xstate *guest = &layout->xstate;
     uint64_t in_use = engine_in_use(regs);
     memcpy(image, regs->xsave, FXSAVE_SW_BYTES); // the legacy area, without the engine's software bytes
@@ -171,7 +172,7 @@ static void fpstate_image(const GuestSignalLayout *layout, const GuestContext *r
 }
 
 // Every component in its initial state, but MXCSR, which XRSTOR loads whatever XSTATE_BV says.
-static void fpstate_init(GuestContext *regs) {
+void guest_x86_fpstate_init(GuestContext *regs) {
     uint64_t none = 0;
     uint32_t mxcsr = MXCSR_DEFAULT;
     if (regs->xsave_size >= XSAVE_HEADER + XSAVE_HEADER_BYTES) {
@@ -188,7 +189,7 @@ static void fpstate_init(GuestContext *regs) {
 // cannot give the guest state its CPU does not have. What a CPU of the model refuses to load (a
 // reserved MXCSR bit; a component its XCR0 lacks, a compacted or dirty header) fails: -EFAULT,
 // for which sigreturn ends the thread with SIGSEGV, as Linux does.
-static int fpstate_restore(const GuestMemory *memory, const GuestSignalLayout *layout, GuestContext *regs,
+int guest_x86_fpstate_restore(const GuestMemory *memory, const GuestSignalLayout *layout, GuestContext *regs,
                            uint64_t fpstate) {
     const GuestX86Xstate *guest = &layout->xstate;
     unsigned char legacy[XSAVE_HEADER];
@@ -239,7 +240,7 @@ static int fpstate_restore(const GuestMemory *memory, const GuestSignalLayout *l
 
 // PTRACE_GETREGSET(NT_X86_XSTATE): the guest's XSAVE image (without FP_XSTATE_MAGIC2), with
 // sw_reserved populated as Linux's copy_xstate_to_uabi_buf does.
-static size_t xstate_regset_get(const GuestContext *regs, const GuestSignalLayout *layout, void *out, size_t capacity) {
+size_t guest_x86_xstate_regset_get(const GuestContext *regs, const GuestSignalLayout *layout, void *out, size_t capacity) {
     if (!layout || !layout->xstate.features || !regs->xsave || regs->xsave_size < XSAVE_HEADER) return 0;
     const GuestX86Xstate *guest = &layout->xstate;
     if (guest->size < XSAVE_HEADER + XSAVE_HEADER_BYTES || guest->size > capacity) return 0;
@@ -276,7 +277,7 @@ static size_t xstate_regset_get(const GuestContext *regs, const GuestSignalLayou
 
 // PTRACE_SETREGSET(NT_X86_XSTATE): validates the XSAVE header (unsupported xstate_bv bits,
 // non-zero xcomp_bv or reserved bytes, reserved MXCSR bits -> -EINVAL) and loads into regs->xsave.
-static int xstate_regset_set(GuestContext *regs, const GuestSignalLayout *layout, const void *in, size_t size) {
+int guest_x86_xstate_regset_set(GuestContext *regs, const GuestSignalLayout *layout, const void *in, size_t size) {
     if (!layout || !layout->xstate.features || !regs->xsave || regs->xsave_size < XSAVE_HEADER) return -LINUX_ENODEV;
     const GuestX86Xstate *guest = &layout->xstate;
     if (size < XSAVE_HEADER + XSAVE_HEADER_BYTES) return -LINUX_EINVAL;
@@ -342,7 +343,7 @@ static int frame_push(const GuestMemory *memory, GuestContext *regs, const Kerne
         unsigned char *image = fpstate_size <= sizeof(small) ? small : malloc(fpstate_size);
         if (!image) return -LINUX_EFAULT;
         memset(image, 0, fpstate_size);
-        fpstate_image(layout, regs, image);
+        guest_x86_fpstate_image(layout, regs, image);
         int error = guest_copy_out(memory, fpstate, image, fpstate_size);
         if (image != small) free(image);
         if (error) return -LINUX_EFAULT;
@@ -357,7 +358,7 @@ static int frame_push(const GuestMemory *memory, GuestContext *regs, const Kerne
     regs->cs = USER_CS;
     regs->rflags &= ~HANDLER_CLEARS;
     // The handler starts with the processor's initial floating-point state.
-    if (regs->xsave) fpstate_init(regs);
+    if (regs->xsave) guest_x86_fpstate_init(regs);
     return 0;
 }
 
@@ -377,8 +378,8 @@ static int frame_pop(const GuestMemory *memory, const GuestSignalLayout *layout,
     uint64_t fpstate = frame.uc.mcontext.fpstate;
     if (regs->xsave) {
         // Without an fpstate the registers start over (Linux's fpu__clear_user_states).
-        if (!fpstate) fpstate_init(regs);
-        else if (fpstate_restore(memory, layout, regs, fpstate)) return -LINUX_EFAULT;
+        if (!fpstate) guest_x86_fpstate_init(regs);
+        else if (guest_x86_fpstate_restore(memory, layout, regs, fpstate)) return -LINUX_EFAULT;
     }
     *mask = frame.uc.sigmask;
     *altstack = frame.uc.stack;
@@ -432,7 +433,7 @@ static uint32_t get32(const unsigned char *in) {
     return value;
 }
 
-static size_t context_encode(const GuestContext *regs, unsigned char *out, size_t capacity) {
+size_t guest_x86_context_encode(const GuestContext *regs, unsigned char *out, size_t capacity) {
     uint64_t features = 0;
     if (regs->xsave && regs->xsave_size >= XSAVE_HEADER + XSAVE_HEADER_BYTES) {
         memcpy(&features, regs->xsave + XSTATE_BV, sizeof(features));
@@ -474,7 +475,7 @@ static size_t context_encode(const GuestContext *regs, unsigned char *out, size_
     return size;
 }
 
-static int context_decode(GuestContext *regs, const unsigned char *in, size_t size) {
+int guest_x86_context_decode(GuestContext *regs, const unsigned char *in, size_t size) {
     if (size < 4 + 18 * 8 + 8 + LEGACY_BYTES) return -LINUX_EINVAL;
     uint32_t format = (uint32_t)in[0] | (uint32_t)in[1] << 8 | (uint32_t)in[2] << 16 | (uint32_t)in[3] << 24;
     if (format != CONTEXT_RECORD_FORMAT) return -LINUX_EINVAL;
@@ -538,12 +539,12 @@ const GuestAbi guest_abi_x86_64 = {
     .syscall_return = syscall_return,
     .syscall_restart = syscall_restart,
     .restart_kind = restart_kind,
-    .context_save = context_save,
-    .context_load = context_load,
+    .context_save = guest_x86_context_save,
+    .context_load = guest_x86_context_load,
     .signal_frame_push = frame_push,
     .signal_frame_pop = frame_pop,
-    .context_encode = context_encode,
-    .context_decode = context_decode,
+    .context_encode = guest_x86_context_encode,
+    .context_decode = guest_x86_context_decode,
     .ptrace_regs_bytes = sizeof(LinuxX86PtraceRegs),
     .ptrace_fpregs_bytes = LINUX_X86_FPREGS_BYTES,
     .ptrace_user_bytes = LINUX_X86_USER_BYTES,
@@ -552,11 +553,12 @@ const GuestAbi guest_abi_x86_64 = {
     .ptrace_regs_set = guest_x86_ptrace_regs_set,
     .ptrace_fpregs_get = guest_x86_ptrace_fpregs_get,
     .ptrace_fpregs_set = guest_x86_ptrace_fpregs_set,
-    .ptrace_xstate_get = xstate_regset_get,
-    .ptrace_xstate_set = xstate_regset_set,
+    .ptrace_xstate_get = guest_x86_xstate_regset_get,
+    .ptrace_xstate_set = guest_x86_xstate_regset_set,
     .ptrace_single_step = guest_x86_ptrace_single_step,
     .ptrace_debugreg_get = guest_x86_ptrace_debugreg_get,
     .ptrace_debugreg_set = guest_x86_ptrace_debugreg_set,
+    .ptrace_other = &guest_abi_ia32,
     .syscall_entry_view = syscall_entry_view,
     .syscall_rerun = syscall_rerun,
     .audit_arch = 0xc000003e, // AUDIT_ARCH_X86_64

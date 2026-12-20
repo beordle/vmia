@@ -1,4 +1,5 @@
 #include "core/net/netlink.h"
+#include "core/net/netlink_message.h"
 #include "core/fd/shared_status.h"
 #include "core/linux_errno.h"
 #include "core/fd/fd_events.h"
@@ -774,8 +775,87 @@ static int policy_request(NetlinkSocket *nl, const LinuxNlMsgHdr *h, const uint8
     return error;
 }
 
+// Under the lock: what `out` holds, a datagram for each message but a dump's, whose messages
+// (NLM_F_MULTI, to its NLMSG_DONE) go as many to a datagram as fit, as Linux packs them.
+static void enqueue_messages(NetlinkSocket *nl, const KernelNlOutput *out) {
+    size_t pos = 0;
+    while (pos < out->length && !nl->overflow) {
+        size_t end = pos;
+        while (end < out->length) {
+            KernelNlHeader header;
+            memcpy(&header, out->bytes + end, sizeof(header));
+            if (end > pos && (!(header.flags & KNL_F_MULTI) || end - pos + header.len > KERNEL_NETLINK_PACKET)) break;
+            end += nl_align4(header.len);
+            if (!(header.flags & KNL_F_MULTI) || header.type == KNL_DONE) break;
+        }
+        nl_enqueue(nl, out->bytes + pos, end - pos);
+        pos = end;
+    }
+}
+
+// NETLINK_GENERIC and NETLINK_SOCK_DIAG: every message of the datagram, as Linux's netlink_rcv_skb
+// takes them, answered without the table's lock (a dump of the instance's sockets takes theirs),
+// then queued at once. A message that is not a request is skipped; a control message (a type below
+// NLMSG_MIN_TYPE) only acknowledged; a malformed length ends the datagram.
+static int nl_answer_messages(NetlinkSocket *nl, const uint8_t *buf, size_t len) {
+    table_lock(nl);
+    bind_locked(nl);
+    KernelNlOutput out = {.port = nl->record->port};
+    unsigned protocol = nl->record->protocol;
+    table_unlock(nl);
+    size_t pos = 0;
+    while (len - pos >= KNL_HEADER) {
+        KernelNlHeader header;
+        memcpy(&header, buf + pos, sizeof(header));
+        if (header.len < KNL_HEADER || header.len > len - pos) break;
+        if (header.flags & KNL_F_REQUEST) {
+            int result = 0;
+            if (header.type >= KNL_MIN_TYPE) {
+                const uint8_t *payload = buf + pos + KNL_HEADER;
+                size_t size = header.len - KNL_HEADER;
+                result = protocol == LINUX_NETLINK_GENERIC
+                    ? kernel_genl_request(nl->instance, &out, &header, payload, size)
+                    : kernel_sock_diag_request(nl->instance, &out, &header, payload, size);
+            }
+            if (result != KNL_DUMPED && (result || (header.flags & KNL_F_ACK))) knl_ack(&out, &header, result);
+        }
+        pos += nl_align4(header.len);
+        if (pos > len) break;
+    }
+    if (out.failed) {
+        free(out.bytes);
+        return -LINUX_ENOBUFS;
+    }
+    table_lock(nl);
+    KernelNetlinkRecord *record = nl->record;
+    uint32_t tail = record->tail;
+    nl->overflow = 0;
+    enqueue_messages(nl, &out);
+    int overflow = nl->overflow;
+    if (overflow) {
+        KernelNetlinkShared *table = nl->table;
+        uint32_t first = tail ? *packet_next(table, tail) : record->head;
+        if (tail) *packet_next(table, tail) = 0;
+        else record->head = 0;
+        record->tail = tail;
+        while (first) {
+            uint32_t next = *packet_next(table, first);
+            *packet_next(table, first) = table->free_packet;
+            table->free_packet = first;
+            first = next;
+        }
+    }
+    table_unlock(nl);
+    free(out.bytes);
+    if (overflow) return -LINUX_ENOBUFS;
+    notify_readers(nl);
+    return (int)len;
+}
+
 static int nl_handle_request(NetlinkSocket *nl, const void *buf, size_t len) {
     if (nl->record->protocol == LINUX_NETLINK_NFLOG) return -LINUX_ECONNREFUSED;
+    if (nl->record->protocol == LINUX_NETLINK_GENERIC || nl->record->protocol == LINUX_NETLINK_SOCK_DIAG)
+        return nl_answer_messages(nl, buf, len);
     if (len < sizeof(LinuxNlMsgHdr)) return -LINUX_EINVAL;
     LinuxNlMsgHdr req;
     memcpy(&req, buf, sizeof(req));
@@ -1039,7 +1119,9 @@ static int nl_sendto(void *obj, const void *buf, size_t len, uint32_t flags,
                      const void *addr, uint32_t addrlen) {
     (void)flags;
     NetlinkSocket *nl = obj;
-    if ((nl->record->protocol == LINUX_NETLINK_NETFILTER || nl->record->protocol == LINUX_NETLINK_ROUTE) && addr) {
+    unsigned protocol = nl->record->protocol;
+    if ((protocol == LINUX_NETLINK_NETFILTER || protocol == LINUX_NETLINK_ROUTE || protocol == LINUX_NETLINK_GENERIC ||
+         protocol == LINUX_NETLINK_SOCK_DIAG) && addr) {
         LinuxSockaddrNl target;
         if (addrlen < sizeof(target)) return -LINUX_EINVAL;
         memcpy(&target, addr, sizeof(target));
@@ -1364,7 +1446,8 @@ const KernelSnapshotFileKind kernel_uevent_snapshot_kind = {KERNEL_SNAPSHOT_FILE
 
 int kernel_netlink_create(GuestFdTable *table, int protocol, unsigned open_flags) {
     if (protocol != LINUX_NETLINK_ROUTE && protocol != LINUX_NETLINK_KOBJECT_UEVENT &&
-        protocol != LINUX_NETLINK_NETFILTER && protocol != LINUX_NETLINK_NFLOG)
+        protocol != LINUX_NETLINK_NETFILTER && protocol != LINUX_NETLINK_NFLOG &&
+        protocol != LINUX_NETLINK_GENERIC && protocol != LINUX_NETLINK_SOCK_DIAG)
         return -LINUX_EPROTONOSUPPORT;
     GuestFdResource resource;
     int error = nl_open(kernel_current->process->instance, protocol, open_flags, 0, 0, 0, &resource);

@@ -41,6 +41,13 @@
 //   FlushFileBuffers).
 // - The host refuses to shorten a file while a section of it is open (ftruncate: EBUSY).
 //
+// A private mapping of a host file or of a memory object (a tmpfs file's, a program image's) is a
+// copy-on-write view of its section where one fits: its offset as far into a granule as its
+// address is, and no other guest memory in the granules it covers. Where none fits (MAP_FIXED at
+// any page, as ART maps its boot image) it is a copy of what the file holds then, as a private
+// mapping of a file without a host handle (a pack's) always is: later writes to the file do not
+// show in it, where on Linux they show in the pages not yet written.
+//
 // Callers serialize the calls that change the memory and keep readers of GuestMemory out meanwhile.
 
 #include "../../core/guest.h"

@@ -16,6 +16,7 @@
 #include "core/fd/serial.h"
 #include "abi/cpu_model.h"
 
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -209,8 +210,43 @@ typedef struct KernelProcFs {
     GuestFileDescription *exe_file;
     char cmdline[4096];
     size_t cmdline_len;
+    // A proc file system mount(2) made (kernel_proc_fs_type): the process's own procfs, whose
+    // fields it shows through, and that mount's options (KERNEL_PROC_*), as this process last saw its
+    // record. NULL and unused in the process's own, whose options are its instance's
+    // (Instance.proc_options): the /proc it starts with.
+    struct KernelProcFs *process;
+    _Atomic uint64_t mount_options;
 } KernelProcFs;
 
+// A procfs's options, one word (refactor/15-credentials.md, section 30): hidepid= in the low
+// byte (Linux's enum proc_hidepid), KERNEL_PROC_GID when gid= is set, and the gid (canonical) in
+// the high 32 bits.
+enum {
+    KERNEL_PROC_HIDEPID_OFF = 0,
+    KERNEL_PROC_HIDEPID_NO_ACCESS = 1,
+    KERNEL_PROC_HIDEPID_INVISIBLE = 2,
+    KERNEL_PROC_HIDEPID_NOT_PTRACEABLE = 4,
+    KERNEL_PROC_HIDEPID_MASK = 0xff,
+    KERNEL_PROC_GID = 0x100,
+};
+// Parses mount(2)'s options string for proc onto *options (what it does not name stays, as a
+// remount keeps it): hidepid=0|1|2|4|off|noaccess|invisible|ptraceable and gid=N (the caller's id).
+// 0, or -LINUX_EINVAL for another option or value.
+int kernel_proc_options_parse(const char *data, uint64_t *options);
+// The ",gid=N,hidepid=NAME" /proc/mounts shows after the mount's flags ("" for none).
+void kernel_proc_options_text(uint64_t options, char *out, size_t cap);
+// The options of procfs `fs`, a mount's or the process's own.
+uint64_t kernel_procfs_options(const KernelProcFs *fs);
+// The process's own procfs of `fs`, which may be a mount(2)'s.
+static inline KernelProcFs *kernel_procfs_process(const KernelProcFs *fs) {
+    return fs->process ? fs->process : (KernelProcFs *)fs;
+}
+// mount -o remount of a procfs: `mount` is the mount, `flags` KERNEL_MOUNT_*, `data` its options.
+int kernel_procfs_remount(struct Instance *instance, KernelFiles *files, const KernelMount *mount, const char *data,
+                          unsigned flags);
+// mount -t proc (core/fs/sys_mount.c).
+struct KernelFsType;
+extern const struct KernelFsType kernel_proc_fs_type;
 // The files of /proc/PID that come from the process's own address space and file state, which
 // Linux reads through its mm and fs_struct: maps, environ, auxv, and the targets of the cwd and root
 // links (as the mount namespace sees them, with their NUL). The process itself renders its own;
@@ -285,6 +321,13 @@ int kernel_chrdev_open(uint32_t major, uint32_t minor, uint64_t kflags, KernelOp
 // Neither has state: mount them with a NULL instance.
 extern const KernelFsOps kernel_sysfs_ops;
 extern const KernelFsOps kernel_tracefs_ops;
+// mount -t tracefs (core/fs/trace.h).
+extern const struct KernelFsType kernel_tracefs_type;
+// tracefs's file at `path` (its path in tracefs) where tracefs is directory `base` of the generated
+// file system `fs_ops` at `fs` (debugfs's "tracing", core/fs/power.c): its directories are listings
+// of that file system at `base`/`path`, and its ring files say they were opened there.
+int kernel_tracefs_open_below(const KernelFsOps *fs_ops, const void *fs, const char *base, const char *path,
+                              uint64_t flags, KernelOpened *out);
 // resolv.conf and hosts, for a root file system that lacks them (KernelMount.fallback).
 // The default /etc files that make up the guest's network identity (core/net/identity.h): their
 // names, NULL-terminated, and the open of one of them as the source of a file mount

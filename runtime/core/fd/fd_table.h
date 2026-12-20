@@ -476,6 +476,9 @@ enum {
 unsigned guest_file_atomic_position(GuestFileDescription *file);
 // Its signal-driven I/O state, zero at first. Under the process's FD lock.
 GuestFileAsync *guest_file_async(GuestFileDescription *file);
+// Whether the first write through the description has removed the file's set-ID bits and
+// capabilities already (core/fd/sys_file.c, file_remove_privs), marking it so: 0 the first time.
+int guest_file_privileges_removed(GuestFileDescription *file);
 // The process that set a lease on it last (core/instance/lease.h), whose lease goes with it; NULL
 // while none did. A host fork child's copy names the process at the same address: the child's own.
 const struct KernelProcess *guest_file_lease_holder(const GuestFileDescription *file);

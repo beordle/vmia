@@ -651,17 +651,17 @@ static void release_unowned(const MmSpace *space, uint64_t start, uint64_t size)
     if (reaches_shared(space, start, size)) each_shared_piece(space, start, size, 0, host_unmap_piece, NULL);
 }
 
-// The address space sets the policy. A guest window can accept hints above
-// the arena, as can the upper range shared with the host. Exact requests and
-// MAP_32BIT must stay within their own bounds even when the window is larger.
+// The address space sets the policy. A hint is taken where its range is free anywhere in the
+// window, as Linux takes one (mm.h): below the arena and above it too, where in the parts the host
+// shares the host's own memory refuses it (MmHost.map). A guest window's hints start at the
+// arena. MAP_32BIT (allow_upper 0) stays within its own bounds even when the window is larger.
 static int64_t place(const MmSpace *space, MmPlacement request, int allow_upper, unsigned access,
                      unsigned flags, const MmSource *source, uint64_t offset) {
     NewMapping mapping = {space, access, flags, source, offset};
     if (allow_upper && space->use_window_arena)
         request.hints = (MmInterval){request.arena.low, space->high};
-    else if (allow_upper && space->shared_low && request.hint >= space->shared_low &&
-             request.hint >= request.arena.high)
-        request.hints = (MmInterval){space->shared_low, space->high};
+    else if (allow_upper)
+        request.hints = (MmInterval){space->low, space->high};
     return mm_allocate(space->memory, request, take_new, &mapping);
 }
 
@@ -1167,12 +1167,13 @@ int64_t mm_remap(const MmSpace *space, const uint64_t args[6]) {
 }
 
 // Whether a region with `flag` overlaps [start, start + size).
+// The regions of the range alone (guest_region_overlapping), not every region: mprotect, munmap and
+// madvise ask this on each call, and a process of ART has thousands of mappings.
 static int touches(const GuestMemory *memory, uint64_t start, uint64_t size, unsigned flag) {
-    for (const GuestRegion *p = guest_region_next(memory, NULL); p; p = guest_region_next(memory, p)) {
-        GuestRegion region = *p;
-        if ((region.permissions & flag) && region.start.value < start + size && start < region.start.value + region.size)
-            return 1;
-    }
+    uint64_t end = start + size < start ? UINT64_MAX : start + size;
+    for (const GuestRegion *p = guest_region_overlapping(memory, start, end, NULL); p;
+         p = guest_region_overlapping(memory, start, end, p))
+        if (p->permissions & flag) return 1;
     return 0;
 }
 
@@ -1378,11 +1379,11 @@ int mm_sync(const MmSpace *space, uint64_t start, uint64_t length, uint64_t flag
     if (!space->host->sync) return 0;
     // Only shared file mappings have anything to write back.
     uint64_t end = start + size;
-    for (const GuestRegion *p = guest_region_next(memory, NULL); p; p = guest_region_next(memory, p)) {
+    for (const GuestRegion *p = guest_region_overlapping(memory, start, end, NULL); p;
+         p = guest_region_overlapping(memory, start, end, p)) {
         GuestRegion region = *p;
         uint64_t low = region.start.value, high = low + region.size;
-        if ((region.permissions & (GUEST_SHARED | GUEST_ANONYMOUS)) != GUEST_SHARED || low >= end || high <= start)
-            continue;
+        if ((region.permissions & (GUEST_SHARED | GUEST_ANONYMOUS)) != GUEST_SHARED) continue;
         uint64_t from = low > start ? low : start, to = high < end ? high : end;
         int error = space->host->sync(space, from, to - from, flags);
         if (error) return error;

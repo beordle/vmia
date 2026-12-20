@@ -87,7 +87,7 @@ static const char *const sandboxes[] = {"app-sandbox", "none", NULL};
 const RunHost instance_host = {.platform = "linux/arm64", .handoff_platform = "linux/amd64", .sandboxes = sandboxes,
                                .empty_root = true, .pack_root = true, .cache_policy = true,
                                .serial = true, .names = true, .detach = true, .exec = true, .snapshot = true,
-                               .publish = true, .gui = true, .gui_host = true, .gpu = true, .audio = true};
+                               .publish = true, .gui = true, .gui_host = true, .gui_screen = true, .gpu = true, .audio = true};
 
 // Where the process's memory is (host/darwin/window_memory.h). A guest window, an experiment
 // (refactor/22-single-process.md, sections 13 and 14), used by default for fresh HV guests: the process's memory in one

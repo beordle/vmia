@@ -120,6 +120,11 @@ pid_t linux_reap_child(Instance *instance, int *status, struct rusage *usage) {
             char state;
             pid_t parent;
             have_children_ticks = !read_stat(info.si_pid, &state, &parent, children);
+            // Once reaped, no one else sees it end: should this process be killed before it reports
+            // the end, the report of its own finishes it (kernel_instance_reap_begin).
+            int code = info.si_code == CLD_EXITED ? (info.si_status & 0xff) << 8
+                                                  : (info.si_status & 0x7f) | (info.si_code == CLD_DUMPED ? 0x80 : 0);
+            kernel_instance_reap_begin(instance, (int64_t)getpid(), info.si_pid, code);
         }
         pid_t pid = wait4(info.si_pid, status, WNOHANG | WUNTRACED | WCONTINUED | __WALL, usage);
         if (pid <= 0) continue;

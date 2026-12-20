@@ -7,6 +7,7 @@
 #include "core/instance/broker_role.h"
 #include "host/posix/errno_map.h"
 #include "host/posix/host_net_offline.h"
+#include "host/posix/cache_directory.h"
 #include "host/posix/serial.h"
 #include "../posix/ipc.h"
 #include "../posix/dialer_host.h"
@@ -1321,19 +1322,21 @@ static int sender_pagemap(int64_t sender, uint64_t first, int32_t count, unsigne
 // The directory is the broker's: a worker in its sandbox has no path into the state directory
 // (enter_linux_sandbox), and opens nothing there itself. The instance's first process names its file
 // once, before it runs anything, and then reads that file and writes a new one through descriptors
-// the broker gives it; the broker renames, touches, removes and sweeps.
+// the broker gives it; the broker renames, touches, and holds the directory to its budget.
 
-enum { CACHE_DAYS = 30, CACHE_NAME_BYTES = 16 };
+enum { CACHE_NAME_BYTES = 16 };
 
 static struct {
     char directory[4096];                // "": nothing is kept
     char name[CACHE_NAME_BYTES + 1];     // the file pid 1 named, "" before it did
     char temporary[CACHE_NAME_BYTES + 32]; // the one it writes, "" when none is open
+    uint64_t budget;                     // the directory's fixed budget; 0: from its disk
 } cache;
 
-void linux_broker_set_translation_cache(const char *directory) {
+void linux_broker_set_translation_cache(const char *directory, uint64_t budget) {
     if (directory && strlen(directory) < sizeof(cache.directory)) strcpy(cache.directory, directory);
     else cache.directory[0] = 0;
+    cache.budget = budget;
 }
 
 // Makes `path` a directory, with the ones it is in: 0, or -1.
@@ -1346,28 +1349,6 @@ static int make_directories(char *path) {
         if (error) return -1;
     }
     return mkdir(path, 0700) && errno != EEXIST ? -1 : 0;
-}
-
-// Files of the directory no instance took for CACHE_DAYS go (a take touches its file), and files
-// half written by an instance that ended a day ago.
-static void cache_sweep(int directory) {
-    int listed = openat(directory, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    DIR *dir = listed < 0 ? NULL : fdopendir(listed);
-    if (!dir) {
-        if (listed >= 0) close(listed);
-        return;
-    }
-    time_t now = time(NULL);
-    for (struct dirent *entry; (entry = readdir(dir));) {
-        struct stat status;
-        if (entry->d_name[0] == '.' || fstatat(dirfd(dir), entry->d_name, &status, AT_SYMLINK_NOFOLLOW) ||
-            !S_ISREG(status.st_mode))
-            continue;
-        time_t age = now - status.st_mtime;
-        if (age > (time_t)CACHE_DAYS * 86400 || (strstr(entry->d_name, ".tmp.") && age > 86400))
-            unlinkat(dirfd(dir), entry->d_name, 0);
-    }
-    closedir(dir);
 }
 
 static int cache_name_valid(const char *name, size_t length) {
@@ -1402,7 +1383,7 @@ static int cache_serve(LinuxBrokerCache step, const char *name, size_t length, i
         if (*out < 0) error = -errno;
         break;
     case LINUX_BROKER_CACHE_TAKEN:
-        // Taken now (cache_sweep).
+        // Taken now: the least recently taken go first (posix_cache_directory_trim).
         if (utimensat(directory, cache.name, NULL, AT_SYMLINK_NOFOLLOW)) error = -errno;
         break;
     case LINUX_BROKER_CACHE_REFUSED:
@@ -1425,7 +1406,8 @@ static int cache_serve(LinuxBrokerCache step, const char *name, size_t length, i
         else if (renameat(directory, cache.temporary, directory, cache.name)) error = -errno;
         if (error && cache.temporary[0]) unlinkat(directory, cache.temporary, 0);
         cache.temporary[0] = 0;
-        if (!error) cache_sweep(directory);
+        // The directory held to its budget, which this file alone may be over: then it goes too.
+        if (!error && posix_cache_directory_trim(directory, cache.name, cache.budget)) error = -EFBIG;
         break;
     case LINUX_BROKER_CACHE_DISCARD:
     case LINUX_BROKER_CACHE_DROP:
@@ -2192,7 +2174,7 @@ static void reap_children(void) {
             kernel_ptable_stopped(table, kernel_ptable_pid_of_host(table, pid), WIFSTOPPED(status) ? WSTOPSIG(status) : 0);
             continue;
         }
-        if (kernel_broker_gone(&role, pid, status, time_ns(usage.ru_utime), time_ns(usage.ru_stime)))
+        if (kernel_broker_gone(&role, pid, &status, time_ns(usage.ru_utime), time_ns(usage.ru_stime)))
             end_instance(status);
     }
 }
@@ -2212,23 +2194,55 @@ static void follow_first(void) {
 // yet (host/posix/control.h): the broker never waits for one.
 static PosixControlClients control_clients;
 
-// The command `line` of `client` is whole: `stop` the broker carries out itself, as the instance
-// must end whatever its first process is doing; any other goes to the first process with the
-// connection.
+// When the broker ends the instance itself after a `stop` it handed the first process, should
+// that process not have ended by then (CLOCK_MONOTONIC, ns; 0: no stop is under way).
+static uint64_t stop_deadline;
+
+// How long the first process has to keep what the instance shared and end, after `stop`: the
+// translations it writes are tens of MiB at most (refactor/30-persistent-translations.md).
+enum { STOP_PATIENCE_NS = 10 * 1000 * 1000 * 1000ull };
+
+static uint64_t monotonic_now(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint64_t)now.tv_sec * 1000000000u + (uint64_t)now.tv_nsec;
+}
+
+// As SIGKILL ends pid 1: the broker reaps it and ends the instance with its status.
+static void kill_first(void) { kill(broker.first, SIGKILL); }
+
+// The command `line` of `client` is whole: it goes to the first process with the connection.
+// `stop` too, which keeps what the instance shared, answers and ends pid 1 as SIGKILL does (the
+// worker's ControlHost.stop); but the instance must end whatever its first process is doing, so
+// the broker ends it itself when it cannot hand the command over or pid 1 is still there at the
+// deadline (a frozen or stuck process).
 static void carry_out_control(int client, const char *line) {
     ControlStream stream = posix_control_stream(&client);
-    if (kernel_control_is_stop(line)) {
+    int stop = kernel_control_is_stop(line);
+    int error = posix_control_hand(control_pair, client, line);
+    if (stop && error) {
         kernel_control_answer(&stream, 0, "");
-        // As SIGKILL ends pid 1: the broker reaps it and ends the instance with its status.
-        kill(broker.first, SIGKILL);
-    } else {
-        int error = posix_control_hand(control_pair, client, line);
-        if (error)
-            kernel_control_answer(&stream, error,
-                                  error == -LINUX_EAGAIN ? "the instance is busy with earlier commands"
-                                                         : "the instance's first process takes no commands");
+        kill_first();
+    } else if (stop) {
+        if (!stop_deadline) stop_deadline = monotonic_now() + STOP_PATIENCE_NS;
+    } else if (error) {
+        kernel_control_answer(&stream, error,
+                              error == -LINUX_EAGAIN ? "the instance is busy with earlier commands"
+                                                     : "the instance's first process takes no commands");
     }
     close(client);
+}
+
+// The poll's timeout: until the stop's deadline, if one is set; at it, pid 1 ends.
+static int stop_wait_ms(void) {
+    if (!stop_deadline) return -1;
+    uint64_t now = monotonic_now();
+    if (now >= stop_deadline) {
+        kill_first();
+        stop_deadline = 0; // the reap ends the instance
+        return -1;
+    }
+    return (int)((stop_deadline - now + 999999) / 1000000);
 }
 
 static int watch_realtime(void) {
@@ -2276,7 +2290,7 @@ static _Noreturn void serve(int realtime) {
         for (size_t i = 0; i < count; ++i)
             pollers[FIXED + i] = (struct pollfd){
                 .fd = (int)dials[i].socket, .events = dials[i].events & KERNEL_DIAL_WAIT_OUT ? POLLOUT : POLLIN};
-        if (poll(pollers, FIXED + count, -1) < 0) {
+        if (poll(pollers, FIXED + count, stop_wait_ms()) < 0) {
             if (errno == EINTR) continue;
             fail("cannot wait");
         }

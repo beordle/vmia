@@ -27,6 +27,7 @@ enum {
     HANDOFF_DESCRIPTOR = 1, // u32 fd, u32 descriptor flags, then the open file (put_file)
     HANDOFF_PROCESS,        // the exec record's process: pid, AT_SECURE, mask, umask, cwd, dispositions
     HANDOFF_PROGRAM,        // the exec record's program: paths, argv, envp, then the file (PROGRAM_*)
+    HANDOFF_MOUNTS,         // first: the mount namespace (kernel_mount_space_index), u32 index, u32 inode
 };
 
 // How the program's file travels: open, as a descriptor's does, or else by its path, which the new
@@ -198,6 +199,13 @@ static int put_file(KernelHandoff *handoff, const KernelFiles *files, const Gues
 int kernel_handoff_put_files(KernelHandoff *handoff, const KernelFiles *files, unsigned how) {
     const GuestFdTable *table = files->table;
     SnapshotWriter *out = &handoff->writer;
+    // The namespace comes first: the new worker attaches its mounts before it adopts a descriptor of
+    // one (by its key, kernel_files_mount_key).
+    uint32_t inode, index = kernel_mount_space_index(files, &inode);
+    snapshot_begin(out, HANDOFF_MOUNTS, 0);
+    snapshot_put_u32(out, index);
+    snapshot_put_u32(out, inode);
+    snapshot_end(out);
     // The descriptors written, by open file description, for those that share one.
     struct Written {
         const GuestFileDescription *file;
@@ -319,6 +327,21 @@ static int get_file(SnapshotReader *in, KernelFiles *files, KernelProcess *proce
     }
 }
 
+// The mount namespace the stream's process is in: this worker joins it and attaches its mounts.
+// The process's record says so again (KernelPidRecord.mount_ns_inode): the worker published the
+// namespace its files were in when it took its pid, before it joined this one, and what holds a
+// namespace (kernel_mount_space_process_gone) and /proc/PID/ns/mnt read the record.
+static int get_mounts(SnapshotReader *in, KernelFiles *files, KernelProcess *process) {
+    uint32_t index = snapshot_get_u32(in), inode = snapshot_get_u32(in);
+    if (in->error) return in->error;
+    if (!process || !process->instance) return 0;
+    int error = kernel_mount_space_join(files, process->instance, index, inode);
+    KernelProcessTable *table = kernel_process_table(process);
+    if (!error && table && process->pid > 0)
+        kernel_ptable_set_mountns(table, process->pid, kernel_mount_space_inode(files));
+    return error;
+}
+
 static int get_descriptor(SnapshotReader *in, KernelFiles *files, KernelProcess *process, const KernelHandoffFiles *host,
                           const int64_t *handles, size_t count) {
     int fd = (int)snapshot_get_u32(in);
@@ -345,6 +368,7 @@ int kernel_handoff_get_files(const void *data, size_t size, KernelFiles *files, 
     int error = snapshot_reader_init(&reader, data, size), more;
     while (!error && (more = snapshot_next(&reader, &type, &flags, &section)) > 0)
         if (type == HANDOFF_DESCRIPTOR) error = get_descriptor(&section, files, process, host, handles, count);
+        else if (type == HANDOFF_MOUNTS) error = get_mounts(&section, files, process);
     return error ? error : more < 0 ? more : 0;
 }
 
@@ -652,6 +676,8 @@ int kernel_exec_record_adopt(const void *data, size_t size, KernelTask *task, Ke
     while (!error && (more = snapshot_next(&reader, &type, &flags, &section)) > 0) {
         if (type == HANDOFF_DESCRIPTOR)
             error = get_descriptor(&section, files, task->process, host, handles, count);
+        else if (type == HANDOFF_MOUNTS)
+            error = get_mounts(&section, files, task->process);
         else if (type == HANDOFF_PROCESS && (process = 1))
             error = get_process(&section, task, files);
         else if (type == HANDOFF_PROGRAM && (program = 1))

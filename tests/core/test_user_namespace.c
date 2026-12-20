@@ -117,7 +117,7 @@ static void table_lifetime(void) {
     CHECK_EQ(kernel_ptable_new_user_namespace(&table, 1, &child), 0);
     KernelUserNamespaceId id = child.user_namespace;
     CHECK_EQ(kernel_userns_find(&records->user_namespaces, id)->references, 1);
-    int32_t thread = kernel_ptable_add_thread(&table, 1, 0);
+    int32_t thread = kernel_ptable_add_thread(&table, 1, 0, 0);
     CHECK(thread > 0);
     CHECK_EQ(kernel_ptable_new_user_namespace(&table, 1, &child), -LINUX_EINVAL);
     CHECK_EQ(child.user_namespace, id);

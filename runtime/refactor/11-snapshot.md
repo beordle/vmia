@@ -22,6 +22,8 @@
 
 **成员是冻结之后的进程。** 拍摄的进程先冻结自己，再列进程表里活着的进程（POSIX：`worker/linux_x86_64.c` 和 `host/darwin/snapshot_gate.c` 的 `take`，`posix_snapshot_collect_live_pids`）：它冻结前 fork 的子进程此时已在表里（`kernel_ptable_add_child` 在它的 `fork` 里，线程停下之前），而冻结之后它不再 fork。只有它一个时按单进程快照写；不止一个时由 `posix_snapshot_leader_prepare` 冻结其余成员，全体冻结后再列一次，补上这期间由其他成员 fork 出的进程，直到不再变。原先先列后冻结：列表取在 shell 的一个子进程退出之后、下一个 fork 之前，冻结前那个子进程出现了，于是按单进程拍摄，被 core 的 `check_process_table` 以 "the instance has another process" 拒绝，而整会话快照本来拍得成（macOS 26 Intel 上 `tests/release/macos_cross.sh` 的 `snapshot_here`，偶发）。Windows x64 仍先列后冻结（`host/win32/snapshot.c`），只有一个进程时冻结后再核对一次；核对出成员变了就放行、重列，最多 8 次，而不是拒绝。测试：`tests/linux/run.sh` 的 `snapshot-fork-before-freeze`：`--debug snapshot-hold` 让拍摄在冻结之前在 stderr 说一声并等实例里出现另一个进程（`posix_snapshot_debug_hold`，最多 10 秒），测试这时让 guest fork，快照必须是两个进程的会话并恢复出两个。没有验证的：macOS 和 Windows 上的这一改动只编译过；`vmia exec` 从外面在冻结之后加进来的进程仍被拒绝。
 
+**空闲的实例不醒。** 每个进程有一个服务快照的 peer 线程（`posix_snapshot_peer_serve`），平时只等协调者的 epoch 变化。它原先和拍摄者的各步一样用 `coord_wait_step`，后者每 10 ms 醒一次（"prevents any lost cross-process wakeup"）：先看状态、再挂上等待队列和 arm，两者之间的通知会丢，所以要靠定时醒来补。拍摄者那几步还要查宿主的状态（宿主进程没了、`collect_member_ends`），时间片对它们是对的；peer 线程的空闲等待不是：它让每个进程每秒醒约 100 次，永远如此。ReDroid 开机后静止的 10 秒里，实例的线程切换 84209 次、CPU 0.97 秒，其中 init 和各 zygote 子进程（`main`）的 peer 线程占了九成。现在空闲等待是 `idle_wait`，按 core/event/wake.h 的协议：先挂上队列、arm，再看 epoch，没变才睡，不设期限；拍摄者改 epoch 之后才 `coord_ring`，所以要么 arm 在先、通知到达，要么查看在后、看到新 epoch。同样 10 秒降到 1915 次、0.18 秒（剩下的是 guest 自己的：composer 的 vsync、AlarmManager）。测试：`tests/linux/idle_quiet.sh`（L 的 `shadow-idle-quiet`）让四个 guest 进程睡着，数实例所有宿主进程两秒内的切换：之前 603 次，之后 0 次，上限 100。没有验证的：macOS 的 peer 线程（`host/darwin/snapshot_gate.c`）走同一函数，只编译过。
+
 **正在退出的成员等它成为僵尸。** 列出的成员里可能有一个正走在退出途中：唯一的线程已离开（`kernel_ptable_remove_thread` 记下 `leader_exited`）、已开始退出（`exiting`）、信号已判它死（`fatal_signal`），或宿主进程已没了而进程表还没听说（Linux worker 正常退出时 `_exit`，进程表要等父 worker 的收割线程 `kernel_instance_process_gone` 才把它变成僵尸；macOS 上 broker 收割之前 sysctl 已报 `SZOMB`）。它既不会再冻结，也还不是快照会存的僵尸记录。原先 `posix_snapshot_leader_prepare` 把它当作已结束（`SNAPSHOT_MEMBER_DONE`）去掉：只剩拍摄者时按单进程拍，`check_process_table` 看到那条还不是僵尸的记录，以 "the instance has another process (pid N)" 拒绝——macOS 15 上 `tests/release/macos_cross.sh` 的 AArch64 快照连续两次就是这样失败的（busybox sh 循环里 `sleep` 子进程不断退出）。现在这是一段有限的过渡，不是失败也不丢东西：core 的 `kernel_ptable_ending` 说一个进程是活着、正在结束还是已落定（没有记录或已是僵尸）；主线程已离开而别的线程还在跑的进程算活着。拍摄者对还没冻结的成员问它：正在结束的标为 `SNAPSHOT_MEMBER_ENDING`（它的 peer 线程见此、或自己查到正在结束，就不参加冻结），落定后改为 `DONE`；参加了冻结（`FREEZING`）而进程随后没了的也改为 `DONE`。等待用协调者的 wake，并同时等 `Instance.task_exits`（`kernel_process_exit` 和 `kernel_instance_process_gone` 都会通知它），不是按时间睡；仍在原有的 10 秒期限内。宿主进程结束后由谁把它变成僵尸，各宿主不同：Linux worker 的收割线程（`host/linux/process_table.c`），macOS 上父进程 worker 的 relay（`darwin_guest_service_children` 里的 `darwin_instance_shared_import`）；而冻结在每个成员里都让 relay 停下（`quiesce_relays`，`take` 和 `darwin_peer_before_freeze`），父进程本身又是成员，于是 macOS 上冻结期间结束的成员永远等不到僵尸，停在结束赶上它时的状态（`ENDING`，或它的 peer 线程已开始冻结它时的 `FREEZING`），直到 10 秒期限（macOS 15 上的 `stuck: 11(st=5)`，90-known-defects.md）。所以拍摄者在等待的每一步、已冻结的 peer 在等 `CAPTURING` 的每一步，只要有一个是它子进程的成员既没冻结也没落定，就自己把子进程的结束收进进程表（`collect_member_ends` 调 core 的 `kernel_ptable_collect`，即进程表宿主的 `collect`，wait 在查看之前也这样做）。测试 `snapshot-member-exiting-held` 用 `--debug snapshot-hold-ends` 让 Linux 的收割线程在快照进行期间等着，和 macOS 的 relay 一样：修复之前以 `stuck: 2(st=6)` 超时，修复之后通过。成员都落定后若只剩拍摄者就按单进程拍，僵尸作为记录留在进程表里，恢复后父进程的 `wait4` 照样收到它的状态。Windows（`host/win32/snapshot.c` 的 `settle_members`）在列成员之前等到没有正在结束的进程（`exit_process` 的 `kernel_ptable_begin_exit` 之后、broker 看到宿主进程结束之前），否则那个成员永不冻结、等到超时；它和 `wait_member` 一样反复查看，最多 15 秒。测试：`tests/linux/run.sh` 的 `snapshot-member-exiting`：`--debug snapshot-exit-hold` 让结束的进程在唯一线程离开之后、宿主进程退出之前在 stderr 说一声，并等到一次快照列出它且拍摄者对它作了决定（`posix_snapshot_debug_exit_hold`，最多 10 秒，Linux worker）；guest 的子进程以 `SYS_exit`（不是 `exit_group`）结束，父进程等它。修复之前这个测试正以上面那句拒绝失败，修复之后快照是单进程加子进程的僵尸，恢复后父进程打印 "child 7"。没有验证的：macOS 和 Windows 上只编译过；冻结期间收子进程结束的这一步在 macOS 上没有运行过，peer 线程已开始冻结时进程结束（`FREEZING`）在 Linux 上也没有造出来；macOS 的失败按代码推断是上面第一条路径（`SZOMB` 或 `leader_exited`），没在 macOS 上重现；主线程已离开、其他线程还在跑的进程现在会被冻结并拍下而不是被悄悄去掉，这种进程的拍摄与恢复没有测试。
 
 共享 `VMIASNAP` 流使用版本 2。[共享格式](../core/snapshot/session_format.c)在整组镜像中先写对象目录，再写成员。目录存打开描述、管道队列和 tmpfs backing。FD 槽继续引用进程内的打开描述编号，打开描述通过目录编号跨进程共享。管道两端保留各自的打开状态，引用同一个队列对象，排队字节只装入一次。首个成员按目录记录恢复 tmpfs，其他成员的共享映射按挂载名和 inode 找回 backing。临时保留的无名 inode 等全组准备好后再释放。进程表只保存一次。宿主句柄由恢复端重新创建或复制。旧流 reader 已移除，测试用合成的版本头验证旧镜像被拒绝。
@@ -405,7 +407,7 @@ core 恢复自己的种类，宿主种类由 worker 交给恢复的 `host_kinds`
 
 ## 时钟
 
-guest 的 `CLOCK_MONOTONIC`、`_RAW`、`_COARSE` 和 `CLOCK_BOOTTIME` 等于宿主单调时钟加一个实例级偏移（`core/task/clock.h`）；`CLOCK_REALTIME` 用宿主的，因为墙上时间各处都一样。偏移平时为零，恢复时设为"快照里的 guest 单调时间 − 新宿主的单调时间"，所以恢复后的单调时钟从拍摄时的值继续走，不会倒退，也不会把停机的时间算进去。
+guest 的 `CLOCK_MONOTONIC`、`_RAW`、`_COARSE` 和 `CLOCK_BOOTTIME` 等于宿主单调时钟加一个实例级偏移（`core/task/clock.h`）；`CLOCK_REALTIME` 用宿主的墙上时间，因为墙上时间各处都一样，只加上 guest 自己设过的差（见下面"实例的墙上时钟"）。偏移平时为零，恢复时设为"快照里的 guest 单调时间 − 新宿主的单调时间"，所以恢复后的单调时钟从拍摄时的值继续走，不会倒退，也不会把停机的时间算进去。
 
 偏移只存在于 guest 时钟这一层，与宿主无关：快照里是 guest 时间，不是哪个宿主的时间，所以从 Linux 到 Windows（`QueryPerformanceCounter`）照样接得上。宿主的取样函数（每个宿主 `host_sync.c` 里的 `host_clock_sample`）只给宿主时间，由 core 的 `kernel_clock_call`（`core/task/clock.c`）加上偏移。
 
@@ -433,6 +435,31 @@ guest 时间，彼此差几毫秒：第一个发布的设定偏移，后来的�
 调试开关 `boot-clock` 在已恢复的实例里不再改写偏移。测试：`tests/core/test_instance.c` 的
 `check_clock`，check L 的 `shadow-snapshot-peer-clock`（和它在原生上的 `peer-clock-host`）。
 Windows 的会话恢复没有走 posix 的屏障，成员之间可能留下毫秒级的差（90-known-defects.md）。
+
+### 实例的墙上时钟
+
+实例是 guest 的内核，墙上时钟也就是实例的，如同 Linux 的是整台机器的（`KernelClockWall`，在
+`KernelClockShare.wall`，即实例的共享内存里）：`CLOCK_REALTIME`、`_COARSE`、`CLOCK_TAI` 和
+`CLOCK_REALTIME_ALARM` 等于宿主墙上时间加 `realtime_offset`。偏移平时为零；有 `CAP_SYS_TIME` 的 guest
+用 `clock_settime(CLOCK_REALTIME)` 或 `settimeofday` 设时间时改它（宿主的时钟从不被改），实例的每个
+进程随即读到新值：系统调用直接读共享的偏移，vDSO 的数据页在设时间的进程里于调用返回前刷新、在其他
+进程里于它们下一次系统调用时刷新（`KernelClockWall.generation`，`guest_vdso_clock_tick`）；
+`TFD_TIMER_CANCEL_ON_SET` 的 timerfd 被取消（`kernel_timerfd_realtime_changed`），以 `CLOCK_REALTIME`
+为准的绝对睡眠和定时器按原有的复查跟上。`settimeofday` 设的时区是内核的 `sys_tz`，`gettimeofday` 原样
+给回；第一次只设时区且 `tz_minuteswest` 非零时，按 Linux 的 `timekeeping_warp_clock` 把时钟从本地时间
+拨到 UTC。实例还有一个 RTC（`core/fs/rtc.h`：`/dev/rtc0` 与 `/sys/class/rtc/rtc0`），它的时间是宿主
+墙上时间加 `rtc_offset`，与系统时钟分开，如同机器的硬件时钟；有它，Linux 的闹钟时钟
+（`CLOCK_REALTIME_ALARM`、`CLOCK_BOOTTIME_ALARM`）才能读、能睡、能建定时器（需要 `CAP_WAKE_ALARM`），
+没有 RTC 的原生机器上它们是 `EINVAL`、`EOPNOTSUPP`。
+
+快照的 `SNAPSHOT_CLOCK` 在记录末尾追加 `realtime_offset`、`rtc_offset` 和时区（旧的读者读到实时时间就
+停下），恢复时放回实例：guest 设的时间在新宿主上与真实时间仍差同样多。
+
+差别：没有系统调用的进程看不到别的进程设的新时间，直到它下一次系统调用（Linux 立即可见）；
+文件时间戳仍取自宿主文件系统，不随 guest 设的时间变；没有 `adjtimex`、`clock_adjtime` 的调整，也没有
+RTC 的中断（`RTC_AIE_ON` 等是 `ENOTTY`，read 是 `EINVAL`）。测试：check L 的 `shadow-clock-set`
+（`tests/linux/clock_set.c`，`--user 0` 运行；它在宿主上原生运行会改宿主时钟，所以 L 不跑原生那一遍，
+在没有 RTC 的原生机器上手动跑过无 RTC 的分支）。
 
 ### 宿主一侧的期限用哪个时钟
 

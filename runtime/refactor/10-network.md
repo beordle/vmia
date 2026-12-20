@@ -298,7 +298,7 @@ links are lo0 and en0, matching the Darwin device names. The response contains
 host interfaces or multicast memberships.
 
 The Linux 64-bit xtables adapter in `core/net/xtables.c` consumes the same successful
-transfers. Each instance owns separate IPv4 and IPv6 `raw`, `filter` and `mangle` tables and one pool of 64
+transfers. Each instance owns separate IPv4 and IPv6 `raw`, `filter`, `mangle` and `nat` tables and one pool of 64
 named quotas. The control socket requires CAP_NET_RAW and table operations check
 CAP_NET_ADMIN in the initial user namespace. All access stays inside the instance. There
 is no host raw socket or host firewall access. The control descriptor is process-local.
@@ -308,6 +308,21 @@ is no host raw socket or host firewall access. The control descriptor is process
   policies and jumps before swapping a table. Reject cycles, excessive traversal and
   unsupported matches or verdicts. A changed entry count returns EAGAIN. The old counters
   go back to the caller in rule order. Each table holds at most 64 KiB of entries.
+* The matches and targets are a table of what Linux's x_tables registers (`kinds` in
+  `xtables.c`): name, revision, size, families, the protocol a rule must name, the one table and
+  the hooks it may be reached from. Matches: `owner` 1, `mark` 1, `quota2` 3, `policy` 0, `tcp`
+  0, `udp` 0, `icmp` 0 (IPv4), `icmp6` 0 (IPv6), `connmark` 1, `state` 0, `u32` 0. Targets: the
+  standard verdicts and jumps, `ERROR`, `MARK` 2, `CONNMARK` 1 and 2, `NFLOG` 0, `TCPMSS` 0,
+  `REJECT` 0 (each family's). `IPT_SO_GET_REVISION_MATCH`/`_TARGET` return the best revision
+  there is (`xt_find_revision`), `EPROTONOSUPPORT` for another revision of a name there is,
+  `ENOENT` for a name there is none of. A replacement is checked as each extension's checkentry
+  does: a match or target of another protocol than the rule's (`tcp` for `-p udp`) is EINVAL;
+  `tcp`, `udp`, `icmp` and `icmp6`'s inversion flags; `u32`'s test counts; `REJECT` only in
+  `filter`, never with an echo reply, a TCP reset only for TCP; `NFLOG`'s flags and a terminated
+  prefix; `TCPMSS` only after a SYN match, its path-MTU clamping only reached from FORWARD,
+  OUTPUT or POSTROUTING (the hooks each rule is reached from, `check_hooks`, are
+  `mark_source_chains`' comefrom). A verdict other than a jump, ACCEPT, DROP, QUEUE or RETURN is
+  EINVAL; QUEUE is EOPNOTSUPP (there is no queue). A built-in chain's policy stays ACCEPT.
 * INPUT and OUTPUT use the socket owner, interface, protocol and payload length. The
   initial mark for OUTPUT comes from SO_MARK on the open socket description. A mark
   set through a duplicate or SCM_RIGHTS is visible to every holder. Accepted connections
@@ -315,12 +330,25 @@ is no host raw socket or host firewall access. The control descriptor is process
   INPUT starts with zero. MARK changes only the current transfer. The adapter never
   passes marks to host sockets or selects host routing tables.
   The adapter handles chain calls, RETURN, ACCEPT, owner UID and socket existence, local
-  marks, absence of IPsec and named quota2 matches. The transport has no forwarding
+  marks, absence of IPsec and named quota2 matches. A transfer is a flow's data, not a packet:
+  `tcp` matches it when its ports are all ports and its flags test holds for ACK|PSH (never SYN,
+  FIN or RST), `udp` when its ports are all ports, `state` when it names ESTABLISHED, `connmark`
+  against a connection mark of 0; `u32`, `icmp` and `icmp6` never match. `CONNMARK`, `NFLOG` and
+  `TCPMSS` go on to the next rule doing nothing (no connection-tracking entry, no log message, no
+  SYN). DROP and REJECT end the transfer's traversal of every table, as a dropped packet's,
+  but the transfer has already happened at commit: the tables count it and the instance does
+  not drop or refuse traffic (netd's firewall chains, Data Saver's REJECT, StrictMode's
+  penalties are accepted and counted, not enforced). The `nat` table takes rules (its chains,
+  jumps) and no transfer traverses it: there is no address translation. The transport has no forwarding
   path, so FORWARD receives no transfers. Receive traverses raw PREROUTING,
   mangle PREROUTING, mangle INPUT and filter INPUT. Send traverses raw OUTPUT,
   mangle OUTPUT, filter OUTPUT and mangle
   POSTROUTING. Marks carry across these hooks for accounting. There is no second
-  route lookup after a MARK at transfer commit. DROP, REJECT, connection tracking and NAT remain unsupported.
+  route lookup after a MARK at transfer commit. Enforcing DROP and REJECT, connection tracking
+  and NAT remain undone. Check: `tests/linux/xtables_restore.sh` (check L,
+  `shadow-xtables-restore-native` and `shadow-xtables-restore`) restores netd's rules with the host's
+  iptables-legacy, and rules x_tables refuses, natively in a network namespace and under the
+  worker, and compares what iptables-save reads back.
 * A quota stays live across table replacement while any family or table still references it.
   The last reference removes `/proc/net/xt_quota/NAME`. A stale descriptor cannot modify
   a new quota of the same name. Crossing zero sends one legacy ULOG notification on
@@ -1131,6 +1159,92 @@ of policy changes are outside this implementation. Established streams retain th
 transport. `tests/net/routing.c` runs under Apple Silicon HV in check I. It uses a
 disposable instance and needs no external traffic. The privileged test has not
 been compared with a native Linux network namespace on this host.
+
+## Generic netlink
+
+`socket(AF_NETLINK, SOCK_RAW|SOCK_DGRAM, NETLINK_GENERIC)` is a netlink socket of the instance's
+table like the others (`core/net/netlink.c`). Its requests are answered by `core/net/genetlink.c`,
+outside the table's lock, every message of a datagram in turn as Linux's `netlink_rcv_skb` takes
+them: a message without `NLM_F_REQUEST` is skipped, a control message (type below
+`NLMSG_MIN_TYPE`) only acknowledged, a message for a family id the instance does not have is
+`ENOENT`, one too short for its `genlmsghdr` `EINVAL`, a command the family does not have (or a
+dump of one that only answers, or the reverse) `EOPNOTSUPP`. Replies follow Linux's: each
+answer is a datagram of its own; a dump's messages (`NLM_F_MULTI`, to its `NLMSG_DONE`) go as
+many to a datagram as fit in a packet of the table's pool (4 KiB).
+
+The families are a table (`families` in `genetlink.c`): a name, an id, a version, a header size,
+an attribute count, operations (a command with its handlers to answer and to dump, and the
+`GENL_*` flags `CTRL_ATTR_OP_FLAGS` reports) and multicast groups. A family is added there with its
+operations; nothing else changes. The instance has one: the controller, `nlctrl`, id
+`GENL_ID_CTRL` (16), version 2, multicast group `notify` (16), maximum attribute 10 (Linux 6.6's
+`CTRL_ATTR_MAX`). It answers `CTRL_CMD_GETFAMILY` by `CTRL_ATTR_FAMILY_ID` or by
+`CTRL_ATTR_FAMILY_NAME` (which wins when both are given; neither is `EINVAL`) with a
+`CTRL_CMD_NEWFAMILY` holding the family's name, id, version, header size, maximum attribute,
+operations and groups, as `ctrl_fill_info` writes them, and dumps every family. A family the
+instance does not have, `nl80211` (what `wificond` asks for) among them, is `ENOENT`: what Linux
+answers for a family that is not registered and that no module provides.
+
+Not done: `CTRL_CMD_GETPOLICY` (Linux 5.10 and later list it among nlctrl's operations; here it
+is not listed, and is `EOPNOTSUPP`); the controller's notifications on group `notify` (no family
+comes or goes); extended acknowledgements (`NETLINK_EXT_ACK`'s attributes) and
+`NETLINK_CAP_ACK` (an error's acknowledgement carries the request's header alone, as with
+`NETLINK_CAP_ACK` set). Check: `tests/linux/genetlink.c` (check L, `shadow-genetlink-native` and
+`shadow-genetlink`, which must print the same).
+
+## Socket diagnostics
+
+`NETLINK_SOCK_DIAG` (`core/net/sock_diag.c`) answers inet_diag about the instance's TCP and UDP
+sockets as Linux's `inet_diag.c`, `tcp_diag.c` and `udp_diag.c` do, from core/net's own state of
+them: what `ss`, `netd`'s `SockDiag` and `getsockopt`-less tools read.
+
+- `SOCK_DIAG_BY_FAMILY` with `NLM_F_DUMP` (`AF_INET` or `AF_INET6`; `IPPROTO_TCP`, `IPPROTO_UDP`,
+  `IPPROTO_UDPLITE`, which has no socket): every socket of that family and protocol whose state is
+  in `idiag_states`, whose ports match the request's `id` where they are not 0 (a listener never
+  matches a destination port), and that the request's `INET_DIAG_REQ_BYTECODE` takes. The bytecode
+  is audited first as `inet_diag_bc_audit` does (`EINVAL` for an unknown operation, a short one,
+  a jump that does not land on an operation or just past the end; `EPERM` for `MARK_COND` without
+  CAP_NET_ADMIN) and run as `inet_diag_bc_run` (`S_GE`/`S_LE`/`S_EQ`, `D_*`, `AUTO`, `S_COND`
+  and `D_COND` with prefixes and v4-mapped addresses, `DEV_COND`, `MARK_COND`, `CGROUP_COND`,
+  which only cgroup id 0 matches). Another protocol ends its dump with `NLMSG_DONE` carrying
+  `ENOENT`, as Linux's dump does when it has no handler.
+- Without `NLM_F_DUMP`: the one socket whose names are the request's (`ENOENT` for none). The
+  cookie is not checked: a socket's cookie is its inode.
+- `TCPDIAG_GETSOCK` (the older `inet_diag_req`), answered with messages of its own type;
+  `DCCPDIAG_GETSOCK` finds no handler (`ENOENT`).
+- `SOCK_DESTROY` is `EOPNOTSUPP`, as Linux built without `CONFIG_INET_DIAG_DESTROY` (the default)
+  says; `ENOENT` for a protocol without a handler.
+- Other families (`AF_UNIX`'s unix_diag, `AF_NETLINK`'s, `AF_PACKET`'s) are `ENOENT`, as a kernel
+  built without them answers; a family at or past `AF_MAX`, or a request shorter than its
+  structure, `EINVAL`.
+
+A socket's message has its family, state, ports and addresses (an IPv4 socket's address in the
+first word, an IPv6 socket's whole, v4-mapped for IPv4 peers), bound interface, cookie, uid
+(the owner `fchown` sets) and inode (what `fstat` of it says), and for a connection on the
+instance's loopback its transport's state (`TCP_ESTABLISHED` .. `TCP_CLOSING`) and its receive
+and send queues (`SIOCINQ`, `SIOCOUTQ`). Its attributes: `INET_DIAG_SHUTDOWN` always,
+`INET_DIAG_SKV6ONLY` for an IPv6 listener or unconnected socket, `INET_DIAG_MARK` to a caller
+with CAP_NET_ADMIN, and when asked in `idiag_ext`: `INET_DIAG_TOS`, `INET_DIAG_TCLASS` and
+`INET_DIAG_CLASS_ID` (0), `INET_DIAG_MEMINFO` and `INET_DIAG_SKMEMINFO` (zeros).
+
+Which sockets: the calling process's own, from its descriptor table, with the names
+`getsockname` and `getpeername` give it (a connection outside the instance has its host port on
+the guest's address); then every socket whose state the instance's table holds
+(`KernelSharedSockets`, `kernel_socket_state_each`): a socket is there once it binds or listens
+on the instance's addresses, connects on its loopback, is accepted, dialed through the broker or
+shared by fork or `SCM_RIGHTS`. As in Linux, a TCP socket that neither listens nor connects is not
+listed, nor a UDP socket without a port. A connected UDP socket bound to the wildcard has the
+address it sends from (what `getsockname` now says too, as Linux's `ip4_datagram_connect` sets it).
+
+Not done: another process's socket that never left that process (a TCP connection it made
+straight to a host outside the instance, a UDP socket that only sent outside) is not listed, and
+such a socket of another process that is in the table has the names its state recorded (no
+local port for an outside connection); `INET_DIAG_INFO` (`tcp_info`), `INET_DIAG_CONG`,
+`INET_DIAG_CGROUP_ID` and `INET_DIAG_SOCKOPT` are not given; timers, retransmits, and a
+listener's accept queue are 0; `TCP_BOUND_INACTIVE` (bound-only TCP sockets, Linux 6.8) is not
+dumped; `SOCK_DESTROY`; unix_diag. Check: `tests/linux/sock_diag.c` (check L, `shadow-sock_diag-native`
+and `shadow-sock_diag`, which must print the same: a listener, a connection and the one it
+accepted, a peer's `FIN` (`CLOSE_WAIT`), bound and connected UDP, a child's listener, state and
+port filters, bytecode, a lookup, errors).
 
 ## Snapshots and restore
 

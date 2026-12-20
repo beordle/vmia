@@ -233,8 +233,8 @@ static void check_rights(void) {
     uint32_t pair[2], carried[2];
     CHECK_EQ(kernel_unix_pair(&view, KERNEL_UNIX_STREAM, &alice, pair), 0);
     CHECK_EQ(kernel_unix_pair(&view, KERNEL_UNIX_STREAM, &alice, carried), 0);
-    KernelUnixRight rights[2] = {{.kind = KERNEL_UNIX_RIGHT_ENDPOINT, .endpoint = carried[0]},
-                                 {.kind = KERNEL_UNIX_RIGHT_HANDLE, .hold = 77}};
+    KernelFileRight rights[2] = {{.kind = KERNEL_FILE_RIGHT_ENDPOINT, .endpoint = carried[0]},
+                                 {.kind = KERNEL_FILE_RIGHT_HANDLE, .hold = 77}};
     KernelUnixIovec vector = {"R", 1};
     uint32_t wait;
     KernelUnixSendIdentity identity = {.sender = alice};
@@ -244,7 +244,7 @@ static void check_rights(void) {
     kernel_unix_drop(&view, carried[0], 1); // only the queue refers to it now
     CHECK_EQ(kernel_unix_count(&view), 4);
     char buffer[8];
-    KernelUnixRight got[2];
+    KernelFileRight got[2];
     KernelUnixReceived info;
     KernelUnixIovec into = {buffer, sizeof(buffer)};
     // Room for one: the other is dropped (and its broker hold released), MSG_CTRUNC.
@@ -252,7 +252,7 @@ static void check_rights(void) {
     CHECK_EQ(info.right_count, 1);
     CHECK(info.flags & KERNEL_UNIX_MSG_CTRUNC);
     CHECK_EQ(released_holds, 1);
-    CHECK_EQ(got[0].kind, KERNEL_UNIX_RIGHT_ENDPOINT);
+    CHECK_EQ(got[0].kind, KERNEL_FILE_RIGHT_ENDPOINT);
     CHECK_EQ(got[0].endpoint, carried[0]);
     CHECK(kernel_unix_held(&view, carried[0], 1));
     CHECK_EQ(receive_bytes(pair[1], buffer, sizeof(buffer), 0, NULL), 1); // the next message
@@ -262,7 +262,7 @@ static void check_rights(void) {
 
     // A cycle: carried[0] in its own peer's queue... and pair[1] in carried[1]'s queue, then every
     // holder goes.
-    rights[0] = (KernelUnixRight){.kind = KERNEL_UNIX_RIGHT_ENDPOINT, .endpoint = carried[1]};
+    rights[0] = (KernelFileRight){.kind = KERNEL_FILE_RIGHT_ENDPOINT, .endpoint = carried[1]};
     CHECK_EQ(kernel_unix_send(&view, carried[0], NULL, &vector, 1, 1, rights, 1, &identity, 1024, &wait), 1);
     rights[0].endpoint = carried[0];
     CHECK_EQ(kernel_unix_send(&view, carried[1], NULL, &vector, 1, 1, rights, 1, &identity, 1024, &wait), 1);

@@ -43,8 +43,11 @@ core/mm/guest_window.c kept host  closed guest windows this host process keeps f
 core/sys_misc.c next_wd host  inotify watch descriptors, unique in this process
 core/task/clock.c prior_suspend instance  host sleep before the instance's monotonic origin
 core/task/clock.c offset instance  the guest clock's offset from the host's, as a snapshot restores it
+core/task/clock.c own_wall instance  the instance's wall clock offsets (settimeofday, clock_settime, the RTC) when no shared table holds them
+core/task/clock.c wall instance  where the instance's wall clock offsets are: own_wall, or the instance's shared table's
 core/task/cred.c identity instance  the instance's identity
 core/task/cred.c initial instance  the credentials of the instance's identity
+core/task/cred.c group_lists instance  the instance's group lists, which credentials of more than 32 groups name (in its shared memory)
 core/task/signalfd.c watches_lock host  the lock of the lists that tie the signalfds of this host process to the processes they read for
 core/task/vdso.c keeper host  the vDSO clock page's refresh: one guest process's page (refactor/22-single-process.md, 15.6)
 core/trace.c trace_active_mask host  tracing settings, from the run (vmia run --trace)
@@ -66,6 +69,7 @@ host/linux/broker.c inprocess_wake host  the in-process broker thread's wake
 host/linux/broker.c pollers host  the broker's poll set
 host/linux/broker.c role instance  the instance broker role (core/instance/broker_role.h), in the broker process or the one host process that runs it as a thread
 host/linux/broker.c serials instance  the instance's --serial ports, which the broker opens for its workers
+host/linux/broker.c stop_deadline instance  when the broker, asked to stop the instance, stops waiting for its processes to save their translations
 host/linux/broker.c stop_host host  how the in-process broker stops its host process as a job
 host/linux/broker.c watch host  this process's connection to the instance's broker
 host/linux/host_process.c keeper host  the keeper of this host process's address space, which the instance knows by host pid (KernelKeepers)

@@ -2,6 +2,9 @@
 
 #include "kernfs.h"
 #include "core/fs/power.h"
+#include "core/fs/rtc.h"
+#include "core/fs/trace.h"
+#include "core/fs/mount_space.h"
 #include "../abi_wire.h"
 #include "core/task/cred.h"
 #include "core/task/sys_cred.h"
@@ -191,7 +194,7 @@ static const SysNode camera_nodes[] = {
     {"dev/char/81:0", "../../" KERNEL_CAMERA_SYSFS_PATH, 3411, KERNEL_DT_LNK},
 };
 
-// /sys/dev/char, where a character device's numbers lead to its directory: there while a device is.
+// /sys/dev/char, where a character device's numbers lead to its directory: always there, for the RTC.
 static const SysNode char_device_nodes[] = {
     {"dev", NULL, 3409, KERNEL_DT_DIR},
     {"dev/char", NULL, 3410, KERNEL_DT_DIR},
@@ -232,6 +235,28 @@ static const SysNode gpu_nodes[] = {
     {"dev/char/226:128", "../../" GPU_MINOR, 3465, KERNEL_DT_LNK},
 };
 
+// The instance's RTC (core/fs/rtc.h), as a platform device's rtc class device: its attribute
+// files (value NULL) are made when opened, from the RTC's time.
+#define RTC_DEVICE "devices/platform/vmia_rtc/rtc/rtc0"
+static const SysNode rtc_nodes[] = {
+    {"devices/platform", NULL, 3470, KERNEL_DT_DIR},
+    {"devices/platform/vmia_rtc", NULL, 3471, KERNEL_DT_DIR},
+    {"devices/platform/vmia_rtc/rtc", NULL, 3472, KERNEL_DT_DIR},
+    {RTC_DEVICE, NULL, 3473, KERNEL_DT_DIR},
+    {RTC_DEVICE "/date", NULL, 3474, KERNEL_DT_REG},
+    {RTC_DEVICE "/dev", NULL, 3475, KERNEL_DT_REG},
+    {RTC_DEVICE "/hctosys", NULL, 3476, KERNEL_DT_REG},
+    {RTC_DEVICE "/max_user_freq", NULL, 3477, KERNEL_DT_REG},
+    {RTC_DEVICE "/name", NULL, 3478, KERNEL_DT_REG},
+    {RTC_DEVICE "/since_epoch", NULL, 3479, KERNEL_DT_REG},
+    {RTC_DEVICE "/time", NULL, 3480, KERNEL_DT_REG},
+    {RTC_DEVICE "/uevent", NULL, 3481, KERNEL_DT_REG},
+    {RTC_DEVICE "/subsystem", "../../../../../class/rtc", 3482, KERNEL_DT_LNK},
+    {"class/rtc", NULL, 3483, KERNEL_DT_DIR},
+    {"class/rtc/rtc0", "../../" RTC_DEVICE, 3484, KERNEL_DT_LNK},
+    {"dev/char/254:0", "../../" RTC_DEVICE, 3485, KERNEL_DT_LNK},
+};
+
 // The sources of perf events (core/perf/perf.h), by the `type` their attributes name them with:
 // perf finds the events it can open by listing these.
 #define EVENT_SOURCES "bus/event_source/devices"
@@ -253,7 +278,6 @@ static bool gpu_present(void) {
     struct Instance *instance = current_instance();
     return instance && kernel_gpu_online(instance->gpu);
 }
-static bool char_device_present(void) { return camera_present() || gpu_present(); }
 
 // The tables of fixed nodes, each there while its device is (always, for NULL).
 #define TABLE(nodes, present) {nodes, sizeof(nodes) / sizeof((nodes)[0]), present}
@@ -262,8 +286,8 @@ static const struct {
     size_t count;
     bool (*present)(void);
 } sys_tables[] = {
-    TABLE(event_source_nodes, NULL), TABLE(char_device_nodes, char_device_present), TABLE(camera_nodes, camera_present),
-    TABLE(gpu_nodes, gpu_present),
+    TABLE(event_source_nodes, NULL), TABLE(char_device_nodes, NULL), TABLE(camera_nodes, camera_present),
+    TABLE(gpu_nodes, gpu_present), TABLE(rtc_nodes, NULL),
 };
 #undef TABLE
 enum { SYS_TABLES = sizeof(sys_tables) / sizeof(sys_tables[0]) };
@@ -346,6 +370,7 @@ static int net_listing(const char *path, const KernelNetInterface *device, uint6
         entries[used++] = (KernelDirEntry){"net", 3101, KERNEL_DT_DIR};
         if (camera_present()) entries[used++] = (KernelDirEntry){"video4linux", 3407, KERNEL_DT_DIR};
         if (gpu_present()) entries[used++] = (KernelDirEntry){"drm", 3463, KERNEL_DT_DIR};
+        entries[used++] = (KernelDirEntry){"rtc", 3483, KERNEL_DT_DIR};
     } else if (!device) {
         for (size_t i = 0; i < identity->interface_count; ++i) {
             KernelDirEntry *entry = &entries[used++];
@@ -398,7 +423,8 @@ static int sysfs_open(void *fs, KernelFsNode dir, const char *path, uint64_t kfl
         if (!fixed || fixed->type == KERNEL_DT_DIR) return node_listing(full, fixed ? fixed->ino : 3000, kflags, out);
         if (fixed->type == KERNEL_DT_LNK) return -LINUX_ELOOP;
         size_t length;
-        char *data = copy_text(fixed->value, &length);
+        // A node without contents of its own is one of the RTC's attributes (its name after the last '/').
+        char *data = fixed->value ? copy_text(fixed->value, &length) : kernel_rtc_attribute(strrchr(full, '/') + 1, &length);
         return data ? named_blob(full, data, length, fixed->ino, kflags, out) : -LINUX_ENOMEM;
     }
     switch (net_node(full, &device, &attribute, &ino)) {
@@ -710,17 +736,77 @@ static int syscall_format(const char *path, char text[2048], size_t *length, uin
     return 0;
 }
 
-static int tracefs_open(void *fs, KernelFsNode dir, const char *path, uint64_t flags, uint32_t mode,
-                        const KernelNewOwner *owner, KernelOpened *out) {
-    (void)owner; // a file system that keeps no owners of its own
-    (void)fs; (void)mode;
-    char full[KERNEL_PATH_MAX], text[2048];
-    int error = kernel_generated_path(dir, path, full, sizeof(full));
-    if (error) return error;
+static Instance *trace_instance(void) {
+    return kernel_current && kernel_current->process ? kernel_current->process->instance : NULL;
+}
+
+// The ring's files (core/fs/trace.h), in the top directory: which one `full` is, or -1.
+static int trace_ring_file(const char *full) {
+    Instance *instance = trace_instance();
+    return instance && instance->trace ? kernel_trace_file_named(full) : -1;
+}
+
+// The listing of a directory of tracefs, made as file system `fs_ops` at `fs` makes it: at `path`
+// there, which is `inside` (the path in tracefs) below `base` ("" for tracefs itself).
+static int trace_listing(const KernelFsOps *fs_ops, const void *fs, const char *base, const char *inside,
+                         KernelDirEntry *entries, size_t count, uint64_t ino, uint64_t flags, KernelOpened *out) {
+    char path[KERNEL_PATH_MAX];
+    int length = snprintf(path, sizeof(path), "%s%s%s", base, *base && *inside ? "/" : "", inside);
+    if (length < 0 || (size_t)length >= sizeof(path)) {
+        free(entries);
+        return -LINUX_ENAMETOOLONG;
+    }
+    return kernel_listing_open(fs_ops, fs, path, entries, count, ino, TRACEFS_MAGIC, flags, out);
+}
+
+// A file of tracefs made once, at `full` below `base`: named for /proc/PID/fd (kernel_blob_name,
+// tracefs_describe_file) when it is tracefs's own (base ""); below debugfs's "tracing" it is not.
+static int trace_blob(const char *base, const char *full, char *data, size_t length, uint64_t ino, uint64_t flags,
+                      KernelOpened *out) {
+    int error = kernel_blob_open(&kernel_tracefs_ops, NULL, data, length, ino, TRACEFS_MAGIC, flags, out);
+    if (!error && !*base) kernel_blob_name(out, full);
+    return error;
+}
+
+// tracefs's file `full` (its path in tracefs), whose directories are `fs_ops`'s at `fs` below `base`:
+// tracefs's own (base "") or debugfs's "tracing" (kernel_tracefs_open_below).
+static int trace_open_in(const KernelFsOps *fs_ops, const void *fs, const char *base, const char *full,
+                         uint64_t flags, KernelOpened *out) {
+    char text[2048];
+    int ring = trace_ring_file(full);
+    if (ring >= 0) return kernel_trace_open_below(trace_instance(), ring, flags, *base != 0, out);
+    if (!*full) { // the top directory lists what it has
+        if (flags & KOPEN_CREAT) return -LINUX_EISDIR;
+        static const KernelDirEntry entries[] = {{".", 3500, KERNEL_DT_DIR}, {"..", 3500, KERNEL_DT_DIR},
+                                                 {"events", 3501, KERNEL_DT_DIR}, {"trace", 3520, KERNEL_DT_REG},
+                                                 {"trace_marker", 3521, KERNEL_DT_REG},
+                                                 {"tracing_on", 3522, KERNEL_DT_REG}};
+        size_t count = trace_ring_file("trace") >= 0 ? 6 : 3;
+        KernelDirEntry *listing = calloc(count, sizeof(*listing));
+        if (!listing) return -LINUX_ENOMEM;
+        memcpy(listing, entries, count * sizeof(*listing));
+        return trace_listing(fs_ops, fs, base, full, listing, count, 3500, flags, out);
+    }
     size_t length;
     uint64_t ino;
-    if (syscall_format(full, text, &length, &ino))
-        return open_entry(&kernel_tracefs_ops, trace_entries, TRACE_COUNT, TRACEFS_MAGIC, dir, path, flags, out);
+    if (syscall_format(full, text, &length, &ino)) {
+        const Entry *entry = NULL;
+        for (size_t i = 0; i < TRACE_COUNT && !entry; ++i)
+            if (!strcmp(trace_entries[i].path, full)) entry = &trace_entries[i];
+        if (!entry) return -LINUX_ENOENT;
+        if (flags & KOPEN_CREAT) return -LINUX_EACCES;
+        if (entry->generate) {
+            char *data = entry->generate(&length);
+            if (!data) return -LINUX_ENOMEM;
+            return trace_blob(base, full, data, length, entry->ino, flags, out);
+        }
+        // Directories are only stat'ed and used as a dirfd; their listing is empty.
+        KernelDirEntry *listing = calloc(2, sizeof(*listing));
+        if (!listing) return -LINUX_ENOMEM;
+        listing[0] = (KernelDirEntry){".", entry->ino, KERNEL_DT_DIR};
+        listing[1] = (KernelDirEntry){"..", entry->ino, KERNEL_DT_DIR};
+        return trace_listing(fs_ops, fs, base, full, listing, 2, entry->ino, flags, out);
+    }
     if (flags & KOPEN_CREAT) return -LINUX_EACCES;
     if (!length) {
         KernelDirEntry *listing = calloc(3, sizeof(*listing));
@@ -728,10 +814,25 @@ static int tracefs_open(void *fs, KernelFsNode dir, const char *path, uint64_t f
         listing[0] = (KernelDirEntry){".", ino, KERNEL_DT_DIR};
         listing[1] = (KernelDirEntry){"..", 3509, KERNEL_DT_DIR};
         listing[2] = (KernelDirEntry){"format", ino + 1, KERNEL_DT_REG};
-        return kernel_listing_open(&kernel_tracefs_ops, trace_entries, full, listing, 3, ino, TRACEFS_MAGIC, flags, out);
+        return trace_listing(fs_ops, fs, base, full, listing, 3, ino, flags, out);
     }
     char *data = copy_text(text, &length);
-    return data ? kernel_blob_open(&kernel_tracefs_ops, NULL, data, length, ino, TRACEFS_MAGIC, flags, out) : -LINUX_ENOMEM;
+    return data ? trace_blob(base, full, data, length, ino, flags, out) : -LINUX_ENOMEM;
+}
+
+static int tracefs_open(void *fs, KernelFsNode dir, const char *path, uint64_t flags, uint32_t mode,
+                        const KernelNewOwner *owner, KernelOpened *out) {
+    (void)owner; // a file system that keeps no owners of its own
+    (void)fs; (void)mode;
+    char full[KERNEL_PATH_MAX];
+    int error = kernel_generated_path(dir, path, full, sizeof(full));
+    if (error) return error;
+    return trace_open_in(&kernel_tracefs_ops, trace_entries, "", full, flags, out);
+}
+
+int kernel_tracefs_open_below(const KernelFsOps *fs_ops, const void *fs, const char *base, const char *path,
+                              uint64_t flags, KernelOpened *out) {
+    return trace_open_in(fs_ops, fs, base, path, flags, out);
 }
 
 static int tracefs_stat(void *fs, KernelFsNode dir, const char *path, int nofollow, KernelStat *out) {
@@ -739,6 +840,8 @@ static int tracefs_stat(void *fs, KernelFsNode dir, const char *path, int nofoll
     char full[KERNEL_PATH_MAX], text[2048];
     int error = kernel_generated_path(dir, path, full, sizeof(full));
     if (error) return error;
+    int ring = trace_ring_file(full);
+    if (ring >= 0) return kernel_trace_stat(trace_instance(), ring, out);
     size_t length;
     uint64_t ino;
     if (syscall_format(full, text, &length, &ino))
@@ -746,6 +849,27 @@ static int tracefs_stat(void *fs, KernelFsNode dir, const char *path, int nofoll
     *out = (KernelStat){.ino = ino, .blksize = 4096, .mode = length ? 0100444u : 0040555u,
                         .nlink = length ? 1 : 2, .size = (int64_t)length};
     return 0;
+}
+
+// chmod and chown of the ring's files, which keep their mode and owner (core/fs/trace.h); the
+// generated ones keep none.
+static int tracefs_set(KernelFsNode dir, const char *path, uint32_t uid, uint32_t gid, uint32_t mode, int change_owner) {
+    char full[KERNEL_PATH_MAX];
+    int error = kernel_generated_path(dir, path, full, sizeof(full));
+    if (error) return error;
+    int ring = trace_ring_file(full);
+    return ring >= 0 ? kernel_trace_change(trace_instance(), ring, uid, gid, mode, change_owner) : -LINUX_EPERM;
+}
+
+static int tracefs_chmod(void *fs, KernelFsNode dir, const char *path, uint32_t mode, int nofollow) {
+    (void)fs; (void)nofollow;
+    return tracefs_set(dir, path, 0, 0, mode, 0);
+}
+
+static int tracefs_chown(void *fs, KernelFsNode dir, const char *path, uint32_t uid, uint32_t gid, uint32_t mode,
+                         int nofollow) {
+    (void)fs; (void)nofollow;
+    return tracefs_set(dir, path, uid, gid, mode, 1);
 }
 
 static int tracefs_statfs(void *fs, KernelFsNode dir, const char *path, KernelStatfs *out) {
@@ -762,7 +886,8 @@ static int tracefs_describe_file(void *fs, const GuestFdResource *file, char *ou
     (void)fs;
     int error = kernel_blob_describe(&kernel_tracefs_ops, NULL, file, out, cap);
     if (error != -LINUX_ENOENT) return error;
-    return kernel_generated_describe_file((void *)trace_entries, file, out, cap);
+    error = kernel_generated_describe_file((void *)trace_entries, file, out, cap);
+    return error == -LINUX_ENOENT ? kernel_trace_describe(file, 0, out, cap) : error;
 }
 
 // Nothing of its own to keep, as sysfs: every file is made from the system call table when opened.
@@ -784,9 +909,40 @@ static int tracefs_adopt(void *fs, struct Instance *instance, KernelObjectId id,
 const KernelFsOps kernel_tracefs_ops = {
     .owns = tracefs_owns, .adopt_description = tracefs_adopt,
     .open = tracefs_open, .stat = tracefs_stat, .statfs = tracefs_statfs,
+    .chmod = tracefs_chmod, .chown = tracefs_chown,
     .node_of = tracefs_node_of, .describe = kernel_generated_describe,
     .describe_file = tracefs_describe_file,
     .node_release = kernel_generated_node_release, .snapshot = tracefs_snapshot,
-    // Stateless: every file is made from the system call table as it is opened.
+    // Stateless: every file is made from the system call table as it is opened, but the ring's,
+    // which keep their state in the instance under its lock (core/fs/trace.h).
     .concurrent = 1,
+};
+
+// mount -t tracefs: the same files wherever it is mounted (Linux's tracefs has one instance); the
+// ring is the instance's (core/fs/trace.h).
+static int tracefs_mount(Instance *instance, GuestFdTable *files, const char *source, const char *data,
+                         KernelMountRecord *record) {
+    (void)files, (void)source, (void)data, (void)record;
+    return instance ? 0 : -LINUX_ENODEV;
+}
+
+static void tracefs_unmount(Instance *instance, const KernelMountRecord *record, int force) {
+    (void)instance, (void)record, (void)force;
+}
+
+static int tracefs_attach(Instance *instance, const KernelMountRecord *record, void **fs, const KernelFsOps **ops,
+                          KernelFsNode *root, const struct KernelFiles *files) {
+    (void)files;
+    (void)instance, (void)record;
+    *fs = NULL;
+    *ops = &kernel_tracefs_ops;
+    *root = (KernelFsNode){0};
+    return 0;
+}
+
+static void tracefs_detach(void *fs) { (void)fs; }
+
+const KernelFsType kernel_tracefs_type = {
+    .name = "tracefs", .nodev = 1, .mount = tracefs_mount, .unmount = tracefs_unmount, .attach = tracefs_attach,
+    .detach = tracefs_detach,
 };
