@@ -463,8 +463,8 @@ onmessage = async ({data}) => {
       } : undefined,
       aotModule: (name, functions, state) =>
         trail(`module ${name.slice(0, 8)} ${state} (${functions} blocks)`, state === 'instantiated'),
+      ioActivity: info => postMessage({type: 'io', ...info}),
     };
-    const gpu = !data.gpu ? ['--no-gpu'] : data.gpu === 'auto' ? [] : ['--gpu'];
     const audio = data.audio ? ['--audio'] : [];
     if (data.load) return await loadSnapshot(data, wasm, output, [...egressOf(data), ...sourceOf(data)]);
     const isDesktop = Array.isArray(data.gui) && data.gui.length > 0;
@@ -497,6 +497,7 @@ onmessage = async ({data}) => {
         }
       }
     }
+    const gpu = !data.gpu ? ['--no-gpu'] : (output.gl || data.gpu !== 'auto') ? ['--gpu'] : [];
     let guiOverlayArgs = [];
     if (overlayScreen) {
       const proxy = new Proxy({}, {get: (_, name) => (...args) => vmia[name](...args)});
@@ -598,22 +599,23 @@ onmessage = async ({data}) => {
       if (canSab) {
         const snapReader = await createCosRangeReader(data.restore);
         snapSize = snapReader.size;
-        vmia.snapshotSource(snapReader.size, snapReader.readRangeSync, {url: data.restore});
+        vmia.snapshotSource(snapReader.size, snapReader.readRangeSync, {url: snapReader.url});
         reqLabel = `, ${snapReader.stats.reqs} Range reqs`;
       } else {
         const asyncReader = await createAsyncHttpRangeReader(data.restore);
         snapSize = asyncReader.size;
         vmia.onBaseSourceOpen(async (url) => createAsyncHttpRangeReader(url));
         vmia.snapshotSourceAsync(asyncReader.size, asyncReader.asyncReadRange, {
-          url: data.restore, etag: asyncReader.etag, blockSize: 65536,
+          url: asyncReader.url || data.restore, etag: asyncReader.etag, blockSize: 65536,
         });
         reqLabel = ' (async no-SAB)';
       }
       const running = vmia.run(restoreArgs, isDesktop ? {} : {stdin: true});
       const ms = (performance.now() - began).toFixed(0);
+      const mtLabel = vmia.workers > 1 ? `, ${vmia.workers} cores` : '';
       postMessage({
         type: 'ready',
-        text: `Live migrated from ${data.restore} (${(snapSize / 1024).toFixed(0)} KiB${reqLabel}, ${ms}ms)`,
+        text: `Live migrated from ${data.restore} (${(snapSize / 1024).toFixed(0)} KiB${reqLabel}${mtLabel}${gpuBackend}, ${ms}ms)`,
       });
       postMessage({type: 'exit', status: await running});
       return;

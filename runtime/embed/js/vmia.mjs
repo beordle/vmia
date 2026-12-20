@@ -2825,6 +2825,8 @@ export class Vmia {
     };
   }
 
+  get workers() { return this.#workers.length + 1; }
+
   // Registers a random-access snapshot source (e.g. local file or HTTP/COS Range Fetch Worker)
   // before `vmia.run(['restore', '--lazy', ...])`. Pass `{ url, etag }` to enable zero-drain
   // incremental snapshots (SNAPSHOT_BASE_REF + SNAPSHOT_PAGE_REF) when snapshotting again.
@@ -2833,6 +2835,10 @@ export class Vmia {
     this.#snapshotRead = readRange;
     this.#asyncSnapshot = null;
     this.#setPrimaryRef(options);
+    const rangeUrl = options.url || '';
+    if (rangeUrl && this.#workers.length) {
+      for (const w of this.#workers) w.postMessage({type: 'snapshot_source', url: rangeUrl, size: Number(size)});
+    }
   }
 
   // Registers a referenced base snapshot source (for restoring SNAPSHOT_BASE_REF / SNAPSHOT_PAGE_REF
@@ -2918,6 +2924,10 @@ export class Vmia {
     this.#snapshotRead = null;
     this.#asyncSnapshot = this.#createAsyncSource(size, asyncReadRange, options);
     this.#setPrimaryRef(options);
+    const rangeUrl = options.url || '';
+    if (rangeUrl && this.#workers.length) {
+      for (const w of this.#workers) w.postMessage({type: 'snapshot_source', url: rangeUrl, size: Number(size)});
+    }
   }
 
   asyncSnapshotStats() {
@@ -2972,6 +2982,19 @@ export class Vmia {
     };
   }
 
+  #emitIoActivity() {
+    if (typeof this.#output?.ioActivity !== 'function') return;
+    const sources = [this.#asyncImage, this.#asyncSnapshot];
+    let inflight = 0, blocks = 0, bytes = 0;
+    for (const src of sources) {
+      if (!src) continue;
+      inflight += src.inflight.size;
+      blocks += src.blocks.size;
+      bytes += src.blocks.size * src.blockSize;
+    }
+    this.#output.ioActivity({active: inflight > 0, inflight, blocks, bytes});
+  }
+
   async #fetchAsyncSourceBlocks(s, firstBlk, lastBlk) {
     const missing = [];
     for (let b = firstBlk; b <= lastBlk; ++b) {
@@ -2996,10 +3019,12 @@ export class Vmia {
         s.error = err;
       }).finally(() => {
         for (const b of missing) s.inflight.delete(b);
+        this.#emitIoActivity();
         if (this.#exports.vmia_lazy_resume) this.#exports.vmia_lazy_resume();
         this.#poke();
       });
       for (const b of missing) s.inflight.set(b, p);
+      this.#emitIoActivity();
     }
     const waits = [];
     for (let b = firstBlk; b <= lastBlk; ++b) {
