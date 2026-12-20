@@ -965,7 +965,28 @@ GL_EXPORT void glRenderbufferStorageMultisample(GLenum target, GLsizei samples, 
     (void)samples; glRenderbufferStorage(target, fmt, w, h);
 }
 GL_EXPORT void glTexImage2DMultisample(GLenum target, GLsizei samples, GLenum fmt, GLsizei w, GLsizei h, GLboolean fixed) {
-    (void)target; (void)samples; (void)fmt; (void)w; (void)h; (void)fixed;
+    (void)target; (void)samples; (void)fixed;
+    glTexImage2D(0x0DE1 /* GL_TEXTURE_2D */, 0, (GLint)fmt, w, h, 0, 0x1908 /* GL_RGBA */, 0x1401 /* GL_UNSIGNED_BYTE */, NULL);
+}
+GL_EXPORT void glTexStorage1D(GLenum target, GLsizei levels, GLenum internalformat, GLsizei w) {
+    (void)target; (void)levels;
+    glTexImage2D(0x0DE1, 0, (GLint)internalformat, w, 1, 0, 0x1908, 0x1401, NULL);
+}
+GL_EXPORT void glTexStorage2D(GLenum target, GLsizei levels, GLenum internalformat, GLsizei w, GLsizei h) {
+    (void)target; (void)levels;
+    glTexImage2D(0x0DE1, 0, (GLint)internalformat, w, h, 0, 0x1908, 0x1401, NULL);
+}
+GL_EXPORT void glTexStorage3D(GLenum target, GLsizei levels, GLenum internalformat, GLsizei w, GLsizei h, GLsizei d) {
+    (void)target; (void)levels; (void)d;
+    glTexImage2D(0x0DE1, 0, (GLint)internalformat, w, h, 0, 0x1908, 0x1401, NULL);
+}
+GL_EXPORT void glTexStorage2DMultisample(GLenum target, GLsizei samples, GLenum internalformat, GLsizei w, GLsizei h, GLboolean fixed) {
+    (void)target; (void)samples; (void)fixed;
+    glTexImage2D(0x0DE1, 0, (GLint)internalformat, w, h, 0, 0x1908, 0x1401, NULL);
+}
+GL_EXPORT void glTexStorage3DMultisample(GLenum target, GLsizei samples, GLenum internalformat, GLsizei w, GLsizei h, GLsizei d, GLboolean fixed) {
+    (void)target; (void)samples; (void)d; (void)fixed;
+    glTexImage2D(0x0DE1, 0, (GLint)internalformat, w, h, 0, 0x1908, 0x1401, NULL);
 }
 GL_EXPORT void glTexParameterf(GLenum target, GLenum pname, GLfloat param) {
     glTexParameteri(target, pname, (GLint)param);
@@ -1205,6 +1226,11 @@ GL_EXPORT void *vmia_gles_lookup_proc(const char *name) {
         {"glTexSubImage1D", (void *)glTexSubImage1D},
         {"glTexImage3D", (void *)glTexImage3D},
         {"glTexSubImage3D", (void *)glTexSubImage3D},
+        {"glTexStorage1D", (void *)glTexStorage1D},
+        {"glTexStorage2D", (void *)glTexStorage2D},
+        {"glTexStorage3D", (void *)glTexStorage3D},
+        {"glTexStorage2DMultisample", (void *)glTexStorage2DMultisample},
+        {"glTexStorage3DMultisample", (void *)glTexStorage3DMultisample},
         {"glGetTexImage", (void *)glGetTexImage},
         {"glVertexAttrib4f", (void *)glVertexAttrib4f},
         {"glVertexAttrib4fARB", (void *)glVertexAttrib4f},

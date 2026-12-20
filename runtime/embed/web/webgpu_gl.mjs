@@ -468,7 +468,7 @@ export class WebGPUGl {
     'GL_ARB_texture_float', 'GL_ARB_texture_rg', 'GL_ARB_depth_texture',
     'GL_ARB_half_float_pixel', 'GL_ARB_half_float_vertex', 'GL_ARB_framebuffer_sRGB',
     'GL_EXT_framebuffer_sRGB', 'GL_EXT_texture_sRGB', 'GL_EXT_packed_depth_stencil',
-    'GL_ARB_color_buffer_float',
+    'GL_ARB_color_buffer_float', 'GL_ARB_texture_storage', 'GL_ARB_texture_multisample',
   ];
 
   #glString(name, index) {
@@ -891,7 +891,10 @@ export class WebGPUGl {
           this.#i32(outPtr, 1)[0] = 32;
           break;
         case 0x8D57: /* GL_MAX_SAMPLES */
-          this.#i32(outPtr, 1)[0] = 4;
+        case 0x910E: /* GL_MAX_COLOR_TEXTURE_SAMPLES */
+        case 0x910F: /* GL_MAX_DEPTH_TEXTURE_SAMPLES */
+        case 0x9110: /* GL_MAX_INTEGER_SAMPLES */
+          this.#i32(outPtr, 1)[0] = 8;
           break;
         case 0x8CA6: /* GL_FRAMEBUFFER_BINDING */
           this.#i32(outPtr, 1)[0] = this.#boundFb;
