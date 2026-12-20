@@ -385,10 +385,14 @@ static uint32_t lower_add_type(LlvmLowerCtx *lc, LLVMTypeRef ty) {
         at->kind = AIR_TY_PTR;
         at->bits = g_llvm.ptr_addrspace(ty);
         break;
-    case LLVM_TK_VEC:
+    case LLVM_TK_VEC: {
+        uint32_t et_idx = lower_add_type(lc, g_llvm.elem_type(ty));
+        at = &m->types[idx];
         at->kind = AIR_TY_VEC;
         at->count = g_llvm.vec_size(ty);
+        at->elem_type = et_idx;
         break;
+    }
     case LLVM_TK_ARRAY:
         at->kind = AIR_TY_ARRAY;
         break;
@@ -558,13 +562,15 @@ static void lower_parse_air_md_node(AirBcModule *m, LLVMValueRef node, int is_ou
             desc.kind = AIR_BIND_FRAGMENT_INPUT; has_kind = 1;
         } else if (slen == 12 && memcmp(s, "air.position", 12) == 0) {
             desc.kind = AIR_BIND_POSITION_OUT; has_kind = 1;
-        } else if (slen == 14 && memcmp(s, "air.render_target", 14) == 0) {
-            desc.kind = AIR_BIND_COLOR_OUT; has_kind = 1;
+        } else if (slen == 17 && memcmp(s, "air.render_target", 17) == 0) {
+            desc.kind = is_output ? AIR_BIND_COLOR_OUT : AIR_BIND_COLOR_IN;
+            has_kind = 1;
+            if (has_next_u) desc.location_index = next_u;
         } else if (slen == 13 && memcmp(s, "air.vertex_id", 13) == 0) {
             desc.kind = AIR_BIND_VERTEX_ID; has_kind = 1;
         } else if (slen == 15 && memcmp(s, "air.instance_id", 15) == 0) {
             desc.kind = AIR_BIND_INSTANCE_ID; has_kind = 1;
-        } else if (slen == 26 && memcmp(s, "air.thread_position_in_grid", 26) == 0) {
+        } else if (slen == 27 && memcmp(s, "air.thread_position_in_grid", 27) == 0) {
             desc.kind = AIR_BIND_GLOBAL_INVOCATION_ID; has_kind = 1;
         } else if (slen == 16 && memcmp(s, "air.front_facing", 16) == 0) {
             desc.kind = AIR_BIND_FRONT_FACING; has_kind = 1;
@@ -877,6 +883,12 @@ static void air_llvm_specialize_fcs(LLVMContextRef lctx, LLVMValueRef chosen_fn,
                         g_llvm.replace_all_uses(ins, cv);
                         g_llvm.erase_inst(ins);
                     }
+                } else if (cn && strstr(cn, "normalize_function_constant_predicate")) {
+                    LLVMValueRef arg0 = g_llvm.get_operand(ins, 0);
+                    if (arg0) {
+                        g_llvm.replace_all_uses(ins, arg0);
+                        g_llvm.erase_inst(ins);
+                    }
                 }
             }
             ins = next;
@@ -1052,7 +1064,8 @@ static int air_llvm_bc_parse_impl(AirBcModule *out, const void *bc_data, size_t 
     air_vk_assign_varying_locations(out->bindings, out->binding_count);
 
     // 2b. Pitfall 7: Collect all Metal [[function_constant(N)]] globals (@...MTL_FC_INIT_<N>_...).
-    uint32_t global_ssa = 0;
+    // Reserve SSA ID 0 as the unresolved-operand sentinel (lower_resolve_op returns 0 on miss).
+    uint32_t global_ssa = 1;
     for (LLVMValueRef g = g_llvm.first_global(lmod); g; g = g_llvm.next_global(g)) {
         size_t glen = 0;
         const char *gname = g_llvm.val_name2(g, &glen);
@@ -1066,6 +1079,11 @@ static int air_llvm_bc_parse_impl(AirBcModule *out, const void *bc_data, size_t 
                 .const_id = fc_id,
                 .type_idx = lower_add_type(&lc, g_llvm.type_of(g)),
             };
+            lower_put_val(&lc, g, sid);
+        } else if (glen >= 19 && memcmp(gname, "__air_sampler_state", 19) == 0 &&
+                   out->inline_sampler_count < 32) {
+            uint32_t sid = global_ssa++;
+            out->inline_sampler_ssas[out->inline_sampler_count++] = sid;
             lower_put_val(&lc, g, sid);
         }
     }

@@ -145,6 +145,7 @@ typedef enum {
     AIR_BIND_INSTANCE_ID = 11,
     AIR_BIND_GLOBAL_INVOCATION_ID = 12,
     AIR_BIND_FRONT_FACING = 13,
+    AIR_BIND_COLOR_IN = 14,
 } AirBindingKind;
 
 typedef struct {
@@ -175,6 +176,8 @@ typedef struct {
     uint32_t binding_count;
     AirFuncConstGlobal func_consts[128];
     uint32_t func_const_count;
+    uint32_t inline_sampler_ssas[32]; // SSA IDs of constexpr @__air_sampler_state* globals
+    uint32_t inline_sampler_count;
     uint32_t global_val_base; // number of global values (globals + funcs) before module constants
     uint32_t func_arg_count;  // parameter count of entry function
     uint32_t param_types[32]; // AirType indices for entry function parameters

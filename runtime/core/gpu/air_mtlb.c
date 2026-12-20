@@ -691,8 +691,12 @@ static void bc_parse_air_binding_node(BcParser *p, const BcMdSlot *node, int is_
             b.kind = is_output ? AIR_BIND_POSITION_OUT : AIR_BIND_FRAGMENT_INPUT;
             matched = 1;
         } else if (strcmp(s, "air.render_target") == 0) {
-            b.kind = AIR_BIND_COLOR_OUT;
+            b.kind = is_output ? AIR_BIND_COLOR_OUT : AIR_BIND_COLOR_IN;
             matched = 1;
+            if (i + 1 < node->count) {
+                const BcMdSlot *nv = bc_md_get(p, node->elems[i + 1]);
+                if (nv && nv->kind == MD_VAL) (void)bc_const_u32(p, nv->val_id, &b.location_index);
+            }
         } else if (strcmp(s, "air.vertex_id") == 0) {
             b.kind = AIR_BIND_VERTEX_ID;
             matched = 1;
