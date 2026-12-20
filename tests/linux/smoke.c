@@ -439,10 +439,13 @@ static int path_chmod_works(const char *dir) {
 }
 
 static void check_files(void) {
-    char opath[64];
-    snprintf(opath, sizeof(opath), "/tmp/smoke-opath-%d", (int)getpid());
-    report("path-chmod", mkdir(opath, 0755) == 0 && path_chmod_works(opath) && rmdir(opath) == 0,
-           "chmod /proc/self/fd/N of an O_PATH directory");
+    // A name of its own: instances that share the host's /tmp (--root /) each see their first
+    // process as pid 1, so a name made from the pid is the same in all of them.
+    char opath[] = "/tmp/smoke-opath-XXXXXX";
+    int made = mkdtemp(opath) != NULL;
+    int changed = made && path_chmod_works(opath);
+    report("path-chmod", made && changed && rmdir(opath) == 0, "chmod /proc/self/fd/N of an O_PATH directory");
+    if (made && !changed) rmdir(opath);
     int fds[2];
     report("pipe", pipe(fds) == 0, "pipe");
     char buffer[16] = {0};
