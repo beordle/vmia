@@ -89,11 +89,17 @@ enum {
     SPV_OP_ULESS_THAN_EQUAL = 178,
     SPV_OP_SLESS_THAN_EQUAL = 179,
     SPV_OP_FORD_EQUAL = 180,
+    SPV_OP_FUNORD_EQUAL = 181,
     SPV_OP_FORD_NOT_EQUAL = 182,
+    SPV_OP_FUNORD_NOT_EQUAL = 183,
     SPV_OP_FORD_LESS_THAN = 184,
+    SPV_OP_FUNORD_LESS_THAN = 185,
     SPV_OP_FORD_GREATER_THAN = 186,
+    SPV_OP_FUNORD_GREATER_THAN = 187,
     SPV_OP_FORD_LESS_THAN_EQUAL = 188,
+    SPV_OP_FUNORD_LESS_THAN_EQUAL = 189,
     SPV_OP_FORD_GREATER_THAN_EQUAL = 190,
+    SPV_OP_FUNORD_GREATER_THAN_EQUAL = 191,
     SPV_OP_SHIFT_RIGHT_LOGICAL = 194,
     SPV_OP_SHIFT_RIGHT_ARITHMETIC = 195,
     SPV_OP_SHIFT_LEFT_LOGICAL = 196,
@@ -3089,12 +3095,25 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                     spv_push(&body, lhs);
                     spv_push(&body, rhs);
                 } else {
+                    // LLVMRealPredicate (both LLVM-C and bitcode):
+                    // 1=OEQ, 2=OGT, 3=OGE, 4=OLT, 5=OLE, 6=ONE, 7=ORD,
+                    // 8=UNO, 9=UEQ, 10=UGT, 11=UGE, 12=ULT, 13=ULE, 14=UNE.
                     uint16_t cmp_op = SPV_OP_FORD_LESS_THAN;
-                    if (ins->subop == 1 || ins->subop == 8) cmp_op = SPV_OP_FORD_EQUAL;
-                    else if (ins->subop == 2 || ins->subop == 9) cmp_op = SPV_OP_FORD_GREATER_THAN;
-                    else if (ins->subop == 3 || ins->subop == 10) cmp_op = SPV_OP_FORD_GREATER_THAN_EQUAL;
-                    else if (ins->subop == 5 || ins->subop == 12) cmp_op = SPV_OP_FORD_LESS_THAN_EQUAL;
-                    else if (ins->subop == 6 || ins->subop == 13) cmp_op = SPV_OP_FORD_NOT_EQUAL;
+                    switch (ins->subop) {
+                    case 1:  cmp_op = SPV_OP_FORD_EQUAL; break;
+                    case 2:  cmp_op = SPV_OP_FORD_GREATER_THAN; break;
+                    case 3:  cmp_op = SPV_OP_FORD_GREATER_THAN_EQUAL; break;
+                    case 4:  cmp_op = SPV_OP_FORD_LESS_THAN; break;
+                    case 5:  cmp_op = SPV_OP_FORD_LESS_THAN_EQUAL; break;
+                    case 6:  cmp_op = SPV_OP_FORD_NOT_EQUAL; break;
+                    case 9:  cmp_op = SPV_OP_FUNORD_EQUAL; break;
+                    case 10: cmp_op = SPV_OP_FUNORD_GREATER_THAN; break;
+                    case 11: cmp_op = SPV_OP_FUNORD_GREATER_THAN_EQUAL; break;
+                    case 12: cmp_op = SPV_OP_FUNORD_LESS_THAN; break;
+                    case 13: cmp_op = SPV_OP_FUNORD_LESS_THAN_EQUAL; break;
+                    case 14: cmp_op = SPV_OP_FUNORD_NOT_EQUAL; break;
+                    default: cmp_op = SPV_OP_FORD_LESS_THAN; break;
+                    }
                     SpvValKind vcmp_k = SPV_VAL_NONE;
                     if (ins->type_idx < mod->type_count && mod->types[ins->type_idx].kind == AIR_TY_VEC) {
                         uint32_t vc_n = mod->types[ins->type_idx].count;
