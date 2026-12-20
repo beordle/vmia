@@ -109,36 +109,53 @@ static uint16_t pipe_buffer_at(const KernelPipeData *data, unsigned relative) {
     return (data->first + relative) % KERNEL_PIPE_PAGES;
 }
 
-static int free_pipe_page(const KernelPipeStorage *storage) {
+// The pool's map of pages is shared by every pipe that takes pages from it: an instance's pipes,
+// each under its own lock (shared_pipe.c), take and give back pages at once. So a page is claimed
+// with an atomic OR that must find its bit clear, and given back with an atomic AND.
+static int claim_pipe_page(const KernelPipeStorage *storage) {
     for (unsigned offset = 0; offset < storage->pages; offset += 64) {
-        uint64_t free = ~storage->occupied[offset / 64];
-        if (free) {
-            unsigned page = offset + (unsigned)__builtin_ctzll(free);
-            if (page < storage->pages) return (int)page;
+        uint64_t *word = &storage->occupied[offset / 64];
+        for (uint64_t free = ~__atomic_load_n(word, __ATOMIC_RELAXED); free; free &= free - 1) {
+            unsigned bit = (unsigned)__builtin_ctzll(free);
+            if (offset + bit >= storage->pages) break;
+            uint64_t mask = UINT64_C(1) << bit;
+            if (!(__atomic_fetch_or(word, mask, __ATOMIC_ACQ_REL) & mask)) return (int)(offset + bit);
         }
     }
     return -LINUX_ENOMEM;
 }
 
+static void release_pipe_page(const KernelPipeStorage *storage, unsigned page) {
+    __atomic_fetch_and(&storage->occupied[page / 64], ~(UINT64_C(1) << (page % 64)), __ATOMIC_RELEASE);
+}
+
+// Commits the pool up to the end of `page`. Two pipes may commit the same bytes at once: a commit
+// of committed memory changes nothing, and the mark only grows.
 static int pipe_commit_page(const KernelPipeStorage *storage, unsigned page) {
     uint32_t end = (page + 1) * KERNEL_PIPE_BUF;
-    if (!storage->commit || end <= *storage->committed_bytes) return 0;
-    uint32_t committed = *storage->committed_bytes;
+    if (!storage->commit) return 0;
+    uint32_t committed = __atomic_load_n(storage->committed_bytes, __ATOMIC_ACQUIRE);
+    if (end <= committed) return 0;
     int error = storage->commit(storage->bytes + committed, end - committed);
-    if (!error) *storage->committed_bytes = end;
-    return error;
+    if (error) return error;
+    while (committed < end && !__atomic_compare_exchange_n(storage->committed_bytes, &committed, end, 0,
+                                                           __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    }
+    return 0;
 }
 
 int kernel_pipe_append_buffer(KernelPipeData *data, const KernelPipeStorage *storage, uint16_t begin, uint16_t end,
                               const void *bytes) {
-    int page = free_pipe_page(storage);
+    int page = claim_pipe_page(storage);
     if (page < 0) return page;
     int error = pipe_commit_page(storage, (unsigned)page);
-    if (error) return error;
+    if (error) {
+        release_pipe_page(storage, (unsigned)page);
+        return error;
+    }
     memcpy(storage->bytes + (size_t)page * KERNEL_PIPE_BUF + begin, bytes, end - begin);
     unsigned tail = pipe_buffer_at(data, data->count++);
     data->buffers[tail] = (KernelPipeBuffer){.page = (uint16_t)page, .begin = begin, .end = end};
-    storage->occupied[page / 64] |= UINT64_C(1) << (page % 64);
     data->used += end - begin;
     return 0;
 }
@@ -196,7 +213,7 @@ int64_t kernel_pipe_take(KernelPipeData *data, const KernelPipeStorage *storage,
             break;
         }
         left -= chunk;
-        storage->occupied[buf->page / 64] &= ~(UINT64_C(1) << (buf->page % 64));
+        release_pipe_page(storage, buf->page);
         data->first = pipe_buffer_at(data, 1);
         --data->count;
     }

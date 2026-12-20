@@ -26,8 +26,19 @@ typedef struct {
 
 enum { PIPE_SNAPSHOT_MODE = 1, PIPE_SNAPSHOT_REOPEN = 2, PIPE_SNAPSHOT_ASYNC = 3, PIPE_SNAPSHOT_ASYNC_ID = 4 };
 
+// Locks. The store's lock (lock) guards its slots: which pipes and ends are in use (the slot
+// pools, `find_pipe`, `lookup_end_slot`), and the pages reserved. Each pipe's own (pipe_lock) guards
+// its queue, its read and write generations, its mode, its list of O_ASYNC ends and its ends'
+// records (flags, O_ASYNC). What makes a pipe or an end what it is (inode, device, the slot's
+// generation, the counts of readers, writers and opens, an end's pipe and id) changes under both,
+// so either lock lets it be read. The store's comes first when both are taken. A read or a write
+// takes only its pipe's lock, and the pool's map of pages is atomic (core/event/pipe.c): pipes of
+// different processes are used at once, as Linux's are, instead of one at a time across the
+// instance (tests/linux/pipe_parallel.c).
 static void lock(Instance *instance) { kernel_ptable_lock_word(instance->processes, &instance->fifos->lock); }
 static void unlock(Instance *instance) { kernel_ptable_unlock_word(&instance->fifos->lock); }
+static void pipe_lock(Instance *instance, KernelSharedFifo *pipe) { kernel_ptable_lock_word(instance->processes, &pipe->lock); }
+static void pipe_unlock(KernelSharedFifo *pipe) { kernel_ptable_unlock_word(&pipe->lock); }
 
 static KernelSharedFifoEnd *end_of(const FifoFile *file) {
     return &file->instance->fifos->ends[file->end_slot - 1u];
@@ -101,28 +112,30 @@ static void notify_async(Instance *instance, KernelObjectId source, int writing)
     // Snapshot recipients separately from delivery, which can wake another worker.
     GuestFileAsync inline_recipients[8];
     GuestFileAsync *recipients = inline_recipients;
-    size_t count = 0;
+    size_t count = 0, capacity = sizeof(inline_recipients) / sizeof(*inline_recipients);
     KernelSharedFifos *store = instance->fifos;
-    lock(instance);
-    const KernelSharedFifo *pipe = &store->pipes[source.index - 1];
+    KernelSharedFifo *pipe = &store->pipes[source.index - 1];
+    pipe_lock(instance, pipe);
     if (pipe->inode && pipe->generation == source.generation) {
         unsigned excluded = writing ? KOPEN_WRONLY : KOPEN_RDONLY;
         for (uint32_t slot = pipe->async_head; slot; slot = store->ends[slot - 1u].async_next) {
             const KernelSharedFifoEnd *end = &store->ends[slot - 1u];
             if ((end->flags & KOPEN_ACCMODE) == excluded || !end->async.owner ||
                 !kernel_object_live(instance->objects, end->id)) continue;
-            if (count == sizeof(inline_recipients) / sizeof(*inline_recipients)) {
-                size_t cap = store->end_pool.active ? store->end_pool.active : 16;
-                if (cap <= count) cap = count + 16;
-                GuestFileAsync *all = malloc(cap * sizeof(*all));
+            if (count == capacity) {
+                // Grown under the pipe's lock, which the store's slots do not need.
+                size_t more = capacity * 2;
+                GuestFileAsync *all = recipients == inline_recipients ? malloc(more * sizeof(*all))
+                                                                      : realloc(recipients, more * sizeof(*all));
                 if (!all) break;
-                memcpy(all, inline_recipients, sizeof(inline_recipients));
+                if (recipients == inline_recipients) memcpy(all, inline_recipients, sizeof(inline_recipients));
                 recipients = all;
+                capacity = more;
             }
             recipients[count++] = end->async;
         }
     }
-    unlock(instance);
+    pipe_unlock(pipe);
     int32_t code = writing ? LINUX_POLL_IN : LINUX_POLL_OUT;
     uint32_t band = writing ? GUEST_EVENT_IN | GUEST_EVENT_RDNORM
                             : GUEST_EVENT_OUT | GUEST_EVENT_WRNORM | GUEST_EVENT_WRBAND;
@@ -130,10 +143,13 @@ static void notify_async(Instance *instance, KernelObjectId source, int writing)
     if (recipients != inline_recipients) free(recipients);
 }
 
-static KernelObjectId retire_end(KernelSharedFifos *store, uint32_t end_slot) {
+// Under the store's lock.
+static KernelObjectId retire_end(Instance *instance, uint32_t end_slot) {
+    KernelSharedFifos *store = instance->fifos;
     KernelSharedFifoEnd *end = &store->ends[end_slot - 1u];
     uint32_t pipe_slot = end->pipe;
     KernelSharedFifo *pipe = &store->pipes[pipe_slot - 1u];
+    pipe_lock(instance, pipe);
     if (end->async.async) unlink_async_end(store, pipe, end_slot);
     unsigned access = end->flags & KOPEN_ACCMODE;
     int peer_closed = 0;
@@ -155,7 +171,9 @@ static KernelObjectId retire_end(KernelSharedFifos *store, uint32_t end_slot) {
         pipe->data = (KernelPipeData){0};
         KERNEL_SLOT_POOL_FREE(store, pipe_pool, pipe_slot);
     }
-    return peer_closed && pipe->inode ? pipe_source(store, pipe) : (KernelObjectId){0};
+    KernelObjectId source = peer_closed && pipe->inode ? pipe_source(store, pipe) : (KernelObjectId){0};
+    pipe_unlock(pipe);
+    return source;
 }
 
 static void notify_peer_closed(Instance *instance, KernelObjectId source) {
@@ -182,7 +200,7 @@ void kernel_shared_fifo_reap(Instance *instance) {
                     more = 1;
                     break;
                 }
-                KernelObjectId source = retire_end(store, slot);
+                KernelObjectId source = retire_end(instance, slot);
                 if (kernel_object_valid(source)) retired[count++] = source;
                 notify = 1;
             }
@@ -198,8 +216,8 @@ static int64_t file_read(void *object, void *out, size_t size, unsigned flags) {
     (void)flags;
     FifoFile *file = object;
     Instance *instance = file->instance;
-    lock(instance);
     KernelSharedFifo *pipe = pipe_of(file);
+    pipe_lock(instance, pipe);
     int64_t got = -LINUX_EBADF;
     int wake_writer = 0;
     int notify_writer = 0;
@@ -213,7 +231,7 @@ static int64_t file_read(void *object, void *out, size_t size, unsigned flags) {
         if (wake_writer) ++pipe->write_generation;
         if (got == -LINUX_EAGAIN) arm(file);
     }
-    unlock(instance);
+    pipe_unlock(pipe);
     if (got > 0) kernel_shared_epoll_fifo_changed(instance, source, wake_writer ? GUEST_EVENT_OUT : 0, 0);
     if (wake_writer) changed(instance, source, GUEST_EVENT_OUT);
     if (notify_writer) notify_async(instance, source, 0);
@@ -224,8 +242,8 @@ static int64_t file_write(void *object, const void *in, size_t size, unsigned fl
     (void)flags;
     FifoFile *file = object;
     Instance *instance = file->instance;
-    lock(instance);
     KernelSharedFifo *pipe = pipe_of(file);
+    pipe_lock(instance, pipe);
     KernelObjectId source = pipe_source(instance->fifos, pipe);
     int64_t put = -LINUX_EBADF;
     int notify_reader = 0;
@@ -236,7 +254,7 @@ static int64_t file_write(void *object, const void *in, size_t size, unsigned fl
         if (put > 0) ++pipe->read_generation;
         if (put == -LINUX_EAGAIN) arm(file);
     }
-    unlock(instance);
+    pipe_unlock(pipe);
     if (put > 0) {
         kernel_shared_epoll_fifo_changed(instance, source, GUEST_EVENT_IN, 0);
         changed(instance, source, GUEST_EVENT_IN);
@@ -269,10 +287,12 @@ uint32_t kernel_shared_fifo_ready(Instance *instance, KernelObjectId id, uint32_
     uint32_t slot = lookup_end_slot(instance, id);
     if (slot) {
         const KernelSharedFifoEnd *end = &instance->fifos->ends[slot - 1u];
-        const KernelSharedFifo *pipe = &instance->fifos->pipes[end->pipe - 1u];
+        KernelSharedFifo *pipe = &instance->fifos->pipes[end->pipe - 1u];
+        pipe_lock(instance, pipe);
         mask = fifo_end_mask(pipe, end, end->flags & KOPEN_ACCMODE);
         *read_generation = pipe->read_generation;
         *write_generation = pipe->write_generation;
+        pipe_unlock(pipe);
     }
     unlock(instance);
     return mask;
@@ -285,24 +305,26 @@ int kernel_shared_fifo_watch_source(Instance *instance, KernelObjectId target, K
     uint32_t slot = lookup_end_slot(instance, target);
     if (slot) {
         const KernelSharedFifoEnd *end = &store->ends[slot - 1u];
-        const KernelSharedFifo *pipe = &store->pipes[end->pipe - 1u];
+        KernelSharedFifo *pipe = &store->pipes[end->pipe - 1u];
+        pipe_lock(instance, pipe);
         *source = pipe_source(store, pipe);
         *access = end->flags & KOPEN_ACCMODE;
         *ready = fifo_end_mask(pipe, end, *access);
+        pipe_unlock(pipe);
     }
     unlock(instance);
     return slot != 0;
 }
 
 int kernel_shared_fifo_source_ready(Instance *instance, KernelObjectId source, uint32_t ready[2]) {
-    lock(instance);
-    const KernelSharedFifo *pipe = &instance->fifos->pipes[source.index - 1];
+    KernelSharedFifo *pipe = &instance->fifos->pipes[source.index - 1];
+    pipe_lock(instance, pipe);
     int live = pipe->inode && pipe->generation == source.generation;
     if (live) {
         ready[0] = fifo_read_mask(pipe, NULL);
         ready[1] = fifo_write_mask(pipe);
     }
-    unlock(instance);
+    pipe_unlock(pipe);
     return live;
 }
 
@@ -310,11 +332,11 @@ static uint32_t file_poll(void *object) {
     FifoFile *file = object;
     Instance *instance = file->instance;
     arm(file);
-    lock(instance);
     const KernelSharedFifoEnd *end = end_of(file);
-    const KernelSharedFifo *pipe = &instance->fifos->pipes[end->pipe - 1u];
+    KernelSharedFifo *pipe = &instance->fifos->pipes[end->pipe - 1u];
+    pipe_lock(instance, pipe);
     uint32_t mask = fifo_end_mask(pipe, end, end->flags & KOPEN_ACCMODE);
-    unlock(instance);
+    pipe_unlock(pipe);
     return mask;
 }
 
@@ -326,30 +348,32 @@ static KernelWaiterQueue *file_wait_queue(void *object, int for_write) {
 
 static int file_set_flags(void *object, unsigned flags) {
     FifoFile *file = object;
-    lock(file->instance);
+    KernelSharedFifo *pipe = pipe_of(file);
+    pipe_lock(file->instance, pipe);
     KernelSharedFifoEnd *end = end_of(file);
     end->flags = (end->flags & ~KERNEL_PIPE_SETFL_FLAGS) | (flags & KERNEL_PIPE_SETFL_FLAGS);
-    unlock(file->instance);
+    pipe_unlock(pipe);
     return 0;
 }
 
 static int file_get_flags(void *object) {
     FifoFile *file = object;
-    lock(file->instance);
+    KernelSharedFifo *pipe = pipe_of(file);
+    pipe_lock(file->instance, pipe);
     int flags = (int)end_of(file)->flags;
-    unlock(file->instance);
+    pipe_unlock(pipe);
     return flags;
 }
 
 static void file_async_state(void *object, GuestFileAsync *state, unsigned fields) {
     FifoFile *file = object;
     Instance *instance = file->instance;
-    lock(instance);
+    KernelSharedFifo *pipe = pipe_of(file);
+    pipe_lock(instance, pipe);
     KernelSharedFifoEnd *end = end_of(file);
     int was_enabled = end->async.async;
     kernel_fasync_update(&end->async, state, fields);
     if (end->async.async != was_enabled) {
-        KernelSharedFifo *pipe = pipe_of(file);
         if (was_enabled) {
             unlink_async_end(instance->fifos, pipe, file->end_slot);
         } else {
@@ -358,15 +382,16 @@ static void file_async_state(void *object, GuestFileAsync *state, unsigned field
         }
     }
     *state = end->async;
-    unlock(instance);
+    pipe_unlock(pipe);
 }
 
 static int64_t file_ioctl(void *object, uint32_t request, void *out) {
     if (request != KERNEL_FIONREAD || !out) return -LINUX_ENOTTY;
     FifoFile *file = object;
-    lock(file->instance);
-    int32_t count = (int32_t)pipe_of(file)->data.used;
-    unlock(file->instance);
+    KernelSharedFifo *pipe = pipe_of(file);
+    pipe_lock(file->instance, pipe);
+    int32_t count = (int32_t)pipe->data.used;
+    pipe_unlock(pipe);
     memcpy(out, &count, sizeof(count));
     return 0;
 }
@@ -374,12 +399,12 @@ static int64_t file_ioctl(void *object, uint32_t request, void *out) {
 static int file_stat(void *object, KernelStat *out) {
     FifoFile *file = object;
     if (file->named == FIFO_TMPFS) return file->instance->fifo_inodes->stat(file->instance, file->id, out);
-    lock(file->instance);
-    const KernelSharedFifo *pipe = pipe_of(file);
+    KernelSharedFifo *pipe = pipe_of(file);
+    pipe_lock(file->instance, pipe);
     *out = (KernelStat){.dev = pipe->device, .ino = pipe->inode, .mode = 0010000u | pipe->mode, .nlink = 1,
                         .uid = pipe->uid, .gid = pipe->gid,
                         .blksize = 4096};
-    unlock(file->instance);
+    pipe_unlock(pipe);
     return 0;
 }
 
@@ -397,9 +422,10 @@ static int file_statfs(void *object, KernelStatfs *out) {
 static int file_chmod(void *object, uint32_t mode) {
     FifoFile *file = object;
     if (file->named == FIFO_TMPFS) return file->instance->fifo_inodes->chmod(file->instance, file->id, mode);
-    lock(file->instance);
-    pipe_of(file)->mode = (uint16_t)(mode & 07777u);
-    unlock(file->instance);
+    KernelSharedFifo *pipe = pipe_of(file);
+    pipe_lock(file->instance, pipe);
+    pipe->mode = (uint16_t)(mode & 07777u);
+    pipe_unlock(pipe);
     return 0;
 }
 
@@ -434,25 +460,21 @@ static int64_t file_capacity(void *object, uint32_t size) {
     FifoFile *file = object;
     Instance *instance = file->instance;
     if (size > KERNEL_PIPE_MAX_CAPACITY) return -LINUX_EPERM;
-    lock(instance);
+    lock(instance); // the pages reserved
     KernelSharedFifo *pipe = pipe_of(file);
+    pipe_lock(instance, pipe);
     KernelObjectId source = pipe_source(instance->fifos, pipe);
     uint32_t capacity = kernel_pipe_data_capacity(&pipe->data);
-    if (size && size != capacity) {
-        // Partially read buffers still occupy a slot, including when their bytes would fit.
-        if (pipe->data.count > size / KERNEL_PIPE_BUF) {
-            unlock(instance);
-            return -LINUX_EBUSY;
-        }
-        if (!reserve_pages(instance->fifos, capacity, size)) {
-            unlock(instance);
-            return -LINUX_EPERM;
-        }
-        capacity = pipe->data.capacity = size;
-    }
+    int error = 0;
+    // Partially read buffers still occupy a slot, including when their bytes would fit.
+    if (size && size != capacity && pipe->data.count > size / KERNEL_PIPE_BUF) error = -LINUX_EBUSY;
+    else if (size && size != capacity && !reserve_pages(instance->fifos, capacity, size)) error = -LINUX_EPERM;
+    else if (size && size != capacity) capacity = pipe->data.capacity = size;
     // A successful resize is a writer wake even when the capacity stays the same.
-    if (size) ++pipe->write_generation;
+    if (size && !error) ++pipe->write_generation;
+    pipe_unlock(pipe);
     unlock(instance);
+    if (error) return error;
     if (size) {
         kernel_shared_epoll_fifo_changed(instance, source, GUEST_EVENT_OUT, 0);
         changed(instance, source, GUEST_EVENT_OUT);
@@ -462,10 +484,10 @@ static int64_t file_capacity(void *object, uint32_t size) {
 
 static int file_snapshot(void *object, SnapshotWriter *out) {
     FifoFile *file = object;
-    lock(file->instance);
-    const KernelSharedFifo *pipe = pipe_of(file);
+    KernelSharedFifo *pipe = pipe_of(file);
+    pipe_lock(file->instance, pipe);
     if (!pipe->anonymous) {
-        unlock(file->instance);
+        pipe_unlock(pipe);
         return -LINUX_EOPNOTSUPP;
     }
     const KernelSharedFifoEnd *end = end_of(file);
@@ -500,14 +522,14 @@ static int file_snapshot(void *object, SnapshotWriter *out) {
         snapshot_put_bytes(out, bytes + (size_t)buffer->page * KERNEL_PIPE_BUF + buffer->begin,
                            buffer->end - buffer->begin);
     }
-    unlock(file->instance);
+    pipe_unlock(pipe);
     return out->error;
 }
 
 static int reopen_pipe(void *object, uint64_t flags, GuestFdResource *out);
 
 static const KernelFileOps fifo_ops = {
-    // Under the instance's FIFO lock: threads of a process use one end at once.
+    // Under the pipe's own lock: threads of a process use one end at once.
     .scope = KSCOPE_INSTANCE, .concurrent = 1, .description_created = file_description_created,
     .fork_prepare = file_fork_prepare, .read = file_read, .write = file_write,
     .ioctl = file_ioctl, .poll_mask = file_poll, .wait_queue = file_wait_queue, .set_flags = file_set_flags,
@@ -576,9 +598,10 @@ static int reopen_pipe(void *object, uint64_t flags, GuestFdResource *out) {
     FifoFile *source = object;
     Instance *instance = source->instance;
     // The caller keeps the source description alive. Its queue and kind stay fixed.
-    lock(instance);
-    int anonymous = pipe_of(source)->anonymous;
-    unlock(instance);
+    KernelSharedFifo *source_pipe = pipe_of(source);
+    pipe_lock(instance, source_pipe);
+    int anonymous = source_pipe->anonymous;
+    pipe_unlock(source_pipe);
     if (!anonymous) return -LINUX_ENOSYS;
     if (flags & KOPEN_NOFOLLOW) return -LINUX_ELOOP;
     if (flags & KOPEN_DIRECTORY) return -LINUX_ENOTDIR;
@@ -603,6 +626,7 @@ static int reopen_pipe(void *object, uint64_t flags, GuestFdResource *out) {
         end_slot = install_end(instance, id, end_of(source)->pipe,
                                access | ((unsigned)flags & KERNEL_PIPE_SETFL_FLAGS));
         if (end_slot) {
+            pipe_lock(instance, pipe);
             // An anonymous pipe can be reopened without rendezvousing with a peer.
             if (access != KOPEN_WRONLY) {
                 ++pipe->reader_opens;
@@ -619,6 +643,7 @@ static int reopen_pipe(void *object, uint64_t flags, GuestFdResource *out) {
                 }
             }
             queue = pipe_source(store, pipe);
+            pipe_unlock(pipe);
         } else {
             error = -LINUX_ENFILE;
         }
@@ -668,6 +693,7 @@ static int create_pipe_pair(Instance *instance, uint32_t capacity, int allow_shr
                 write_slot = read_slot ? install_end(instance, writer, index, KOPEN_WRONLY | flags) : 0;
                 if (read_slot && write_slot) {
                     KernelSharedFifo *pipe = &store->pipes[index - 1u];
+                    pipe_lock(instance, pipe); // a stale source of the slot's last pipe may look
                     ++pipe->generation;
                     pipe->inode = ++store->anonymous_inode;
                     pipe->anonymous = 1;
@@ -676,6 +702,7 @@ static int create_pipe_pair(Instance *instance, uint32_t capacity, int allow_shr
                     pipe->gid = gid;
                     pipe->data.capacity = granted;
                     pipe->readers = pipe->writers = 1;
+                    pipe_unlock(pipe);
                 } else {
                     if (read_slot) {
                         store->ends[read_slot - 1u] = (KernelSharedFifoEnd){0};
@@ -728,8 +755,8 @@ static void restored_pipe_release(void *object) {
 
 static int restore_buffers(FifoFile *reader, uint16_t count, SnapshotReader *in) {
     Instance *instance = reader->instance;
-    lock(instance);
     KernelSharedFifo *pipe = pipe_of(reader);
+    pipe_lock(instance, pipe);
     const KernelPipeStorage storage = pipe_storage(instance);
     int error = 0;
     for (unsigned i = 0; i < count; ++i) {
@@ -742,7 +769,7 @@ static int restore_buffers(FifoFile *reader, uint16_t count, SnapshotReader *in)
         error = bytes ? kernel_pipe_append_buffer(&pipe->data, &storage, begin, end, bytes) : -LINUX_EINVAL;
         if (error) break;
     }
-    unlock(instance);
+    pipe_unlock(pipe);
     return error;
 }
 
@@ -826,6 +853,7 @@ static int shared_pipe_restore(KernelSnapshotRestore *restore, uint32_t version,
                 KernelSharedFifo *existing = &store->pipes[found_slot - 1u];
                 uint32_t end_slot = install_end(instance, id, found_slot, access | (flags & KERNEL_PIPE_SETFL_FLAGS));
                 if (end_slot) {
+                    pipe_lock(instance, existing);
                     if (access != KOPEN_WRONLY) {
                         ++existing->reader_opens;
                         existing->readers++;
@@ -834,6 +862,7 @@ static int shared_pipe_restore(KernelSnapshotRestore *restore, uint32_t version,
                         ++existing->writer_opens;
                         existing->writers++;
                     }
+                    pipe_unlock(existing);
                 } else {
                     err = -LINUX_ENFILE;
                 }
@@ -845,9 +874,9 @@ static int shared_pipe_restore(KernelSnapshotRestore *restore, uint32_t version,
                 }
                 *out = bind_file(file, instance, id, end_slot, 0);
                 if (!writer && count) {
-                    lock(instance);
+                    pipe_lock(instance, existing);
                     int empty = existing->data.count == 0;
-                    unlock(instance);
+                    pipe_unlock(existing);
                     if (empty) {
                         err = restore_buffers(file, count, in);
                         if (err) {
@@ -873,18 +902,21 @@ static int shared_pipe_restore(KernelSnapshotRestore *restore, uint32_t version,
         }
         if (restore->session) {
             FifoFile *f0 = pipe->ends[0].metadata;
-            lock(instance);
-            pipe_of(f0)->inode = key;
+            lock(instance); // the inode is the pipe's identity: under both locks
+            KernelSharedFifo *queue = pipe_of(f0);
+            pipe_lock(instance, queue);
+            queue->inode = key;
+            pipe_unlock(queue);
             unlock(instance);
         }
         file_chmod(pipe->ends[0].metadata, mode);
     } else {
         const FifoFile *reader = pipe->ends[0].metadata;
-        lock(reader->instance);
-        const KernelSharedFifo *queue = pipe_of(reader);
+        KernelSharedFifo *queue = pipe_of(reader);
+        pipe_lock(reader->instance, queue);
         int matches = capacity == kernel_pipe_data_capacity(&queue->data) && uid == queue->uid &&
                       gid == queue->gid && mode == queue->mode;
-        unlock(reader->instance);
+        pipe_unlock(queue);
         if (!matches) return -LINUX_EINVAL;
     }
     if (!writer) {
@@ -956,11 +988,11 @@ static int wait_partner(FifoFile *file, unsigned access, uint64_t peers, const K
         kernel_blocker_reset(&blocker);
         kernel_wq_add(queue, &waiter);
         arm(file);
-        lock(file->instance);
-        const KernelSharedFifo *pipe = pipe_of(file);
+        KernelSharedFifo *pipe = pipe_of(file);
+        pipe_lock(file->instance, pipe);
         int partnered = access == KOPEN_RDONLY ? pipe->writers || pipe->writer_opens != peers :
                                                  pipe->readers || pipe->reader_opens != peers;
-        unlock(file->instance);
+        pipe_unlock(pipe);
         if (!partnered) {
             if (block && block->unlock_before_sleep) block->unlock_before_sleep(block->ctx);
             result = kernel_blocker_wait_interruptible(&blocker, -1);
@@ -993,11 +1025,11 @@ static int park_partner(KernelTask *task, FifoFile *file, unsigned access, uint6
     wait->queue = &file->watch.queue;
     kernel_wq_add(wait->queue, &wait->waiter);
     arm(file);
-    lock(file->instance);
-    const KernelSharedFifo *pipe = pipe_of(file);
+    KernelSharedFifo *pipe = pipe_of(file);
+    pipe_lock(file->instance, pipe);
     int partnered = access == KOPEN_RDONLY ? pipe->writers || pipe->writer_opens != peers :
                                              pipe->readers || pipe->reader_opens != peers;
-    unlock(file->instance);
+    pipe_unlock(pipe);
     int64_t parked = partnered ? 0 : kernel_park_hold(task, 1, 0, NULL, -1);
     if (parked == KERNEL_PARK) {
         kernel_park_progress(task, (int64_t)peers + 1);
@@ -1013,10 +1045,10 @@ static int park_partner(KernelTask *task, FifoFile *file, unsigned access, uint6
 static FifoFile *reclaim_parked(KernelTask *task, uint64_t device, uint64_t inode) {
     FifoFile *file = kernel_park_may(task) ? kernel_park_reclaim(task, &fifo_ops) : NULL;
     if (!file) return NULL;
-    lock(file->instance);
-    const KernelSharedFifo *pipe = pipe_of(file);
+    KernelSharedFifo *pipe = pipe_of(file);
+    pipe_lock(file->instance, pipe);
     int same = pipe->device == device && pipe->inode == inode;
-    unlock(file->instance);
+    pipe_unlock(pipe);
     if (same) return file;
     close_parked(file); // the path names another FIFO now
     return NULL;
@@ -1056,6 +1088,7 @@ static int open_named(Instance *instance, KernelObjectId id, uint64_t device, ui
         lock(instance);
         uint32_t index = find_pipe(store, device, inode);
         KernelSharedFifo *pipe = index ? &store->pipes[index - 1u] : NULL;
+        if (pipe) pipe_lock(instance, pipe);
         int fresh_pipe = pipe && !pipe->inode;
         uint32_t granted = 0;
         if (!pipe) error = -LINUX_ENFILE;
@@ -1094,6 +1127,7 @@ static int open_named(Instance *instance, KernelObjectId id, uint64_t device, ui
             }
             queue = pipe_source(store, pipe);
         }
+        if (pipe) pipe_unlock(pipe);
         if (error && fresh_pipe) KERNEL_SLOT_POOL_FREE(store, pipe_pool, index);
         unlock(instance);
         if (error != -LINUX_ENFILE || attempt) break;
