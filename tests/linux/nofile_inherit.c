@@ -16,18 +16,26 @@
    already is above it, before the message's own descriptors are counted. So an unprivileged
    process at {0, 0} with nothing in flight still sends one descriptor (OpenSSH's preauth child),
    and the next is refused; at {1, 1} two go, in one message or in two, and the next is refused.
-   Receiving takes them out of flight at once (Linux's unix_detach_fds in recvmsg), not when the
-   receiver closes them: the receiver here keeps all it got open until the end, and a sender at
-   {0, 0} after it again sends one.
+   The count is the user's, not the sender's: a descriptor another process of the user sent, and
+   that is still in flight after it has ended, counts against the next sender (at {0, 0} its first
+   is refused). Receiving takes them out of flight at once, as many as the message carried (Linux's
+   unix_detach_fds in recvmsg), not when the receiver closes them: the receiver here keeps all it
+   got open until the end, and a sender at {0, 0} after a message of two was received again sends
+   one.
 
    Linux counts what is in flight per user (user_struct's unix_inflight), every process of the user
    on the machine at once: a CI runner's other jobs and check L's other tests run as the same user,
    and some (memfd_many) move that count by thousands within a millisecond, so no measurement of it
-   holds while the test sends, and no number of attempts makes up for that. The boundary is therefore checked only where the count
-   is the test's own: natively as root, by a child that takes a uid no process has (RIGHTS_UID on,
-   found free in /proc once the child has it, so two runs at once do not share one), and with
-   `alone`, under vmia, where an instance counts its own processes alone (core/net/unix.c) and its
-   root takes that uid too (root is not bounded). Natively unprivileged it says that it skipped the
+   holds while the test sends, and no number of attempts makes up for that. The boundary is
+   therefore checked only where the count is the test's own: natively as root, by a child that
+   takes a uid no process has (RIGHTS_UID on, found free in /proc once the child has it, so two
+   runs at once do not share one), and with `alone`, under vmia, where an instance counts its own
+   processes alone (core/net/unix.c) and its root takes that uid too (root is not bounded). Linux's
+   count is the kernel's uid's on the whole machine, and /proc shows only the processes of its PID
+   namespace and those below it: so natively the uid is proved free only in the initial PID
+   namespace, with /proc that namespace's and showing processes of other users to the child (no
+   hidepid). Where it cannot be proved (in a container), or the uid cannot be taken
+   (unprivileged, or unmapped in a user namespace), the native run says that it skipped the
    boundary and why; the rest of the test runs everywhere.
 
    Usage: nofile_inherit [alone]. Self-checking; the native kernel is its oracle. */
@@ -283,8 +291,9 @@ static int zero(void) {
 // smoke.c take 1000, 1001, 2000 and 4321; run.sh 65534, which other daemons share too).
 enum { RIGHTS_UID = 47731, RIGHTS_UIDS = 4 };
 
-// How a child of `rights` ended besides passed (0) and failed (1).
-enum { RIGHTS_TAKEN = 2, RIGHTS_UNPRIVILEGED = 3 };
+// How a child of `rights` ended besides passed (0) and failed (1): its uid has another process, or
+// it printed why the boundary is skipped.
+enum { RIGHTS_TAKEN = 2, RIGHTS_SKIPPED = 3 };
 
 // The most descriptors this test holds received at once.
 enum { HELD = 16 };
@@ -360,29 +369,75 @@ static int uid_in_use(uid_t uid) {
     return found;
 }
 
-// One sender's part of the boundary: at {soft, soft}, the user's count as `rights` left it.
+// Why this process cannot prove from /proc that a uid has no process on the whole machine, or NULL
+// when it can: Linux's count is the kernel's uid's, and /proc shows only the processes of the PID
+// namespace it belongs to and of those below it, and with hidepid not other users' to this one.
+static const char *proc_partial(void) {
+    char link[64];
+    ssize_t length = readlink("/proc/self/ns/pid", link, sizeof(link) - 1);
+    if (length <= 0) return "/proc/self/ns/pid cannot be read";
+    link[length] = 0;
+    // The initial PID namespace's is always this one (Linux's PROC_PID_INIT_INO); NSpid and
+    // /proc/1/ns/pid would not tell, as both are seen from the namespace /proc was mounted for.
+    if (strcmp(link, "pid:[4026531836]")) return "not in the initial PID namespace, so /proc does not show the processes of the others";
+    length = readlink("/proc/self", link, sizeof(link) - 1);
+    if (length <= 0 || (link[length] = 0, strtol(link, NULL, 10) != getpid())) return "/proc is not this PID namespace's";
+    if (access("/proc/1/status", R_OK)) return "/proc hides other users' processes (hidepid)";
+    return NULL;
+}
+
+// One sender's part of the boundary: at {soft, soft}, the user's count as `rights` left it, after
+// another process of the user sent `before` descriptors (one a message), ended, and left them in
+// flight until this sender is done.
 struct rights_case {
     const char *what;
     unsigned long soft;
-    int messages, counts[3], goes[3]; // each message's descriptors; 1 it goes, 0 ETOOMANYREFS
+    int before, messages, counts[3], goes[3]; // each message's descriptors; 1 it goes, 0 ETOOMANYREFS
 };
+
+// A child that sends `count` messages of one copy of `fd` over `socket`, each wanted to go, as the
+// one that starts a case of the boundary; it has ended when this returns: 0, or 1.
+static int send_before(const char *what, int socket, int fd, int count) {
+    pid_t pid = fork();
+    if (!pid) {
+        for (int message = 0; message < count; ++message) {
+            int result = send_rights(socket, fd, 1);
+            if (result != 1)
+                _exit((printf("SCM_RIGHTS at %s: the other process's message %d gives %d, not 1\n", what, message + 1,
+                              result), 1));
+        }
+        _exit(0);
+    }
+    int status;
+    if (pid < 0 || waitpid(pid, &status, 0) != pid) return perror("SCM_RIGHTS"), 1;
+    return !WIFEXITED(status) || WEXITSTATUS(status);
+}
 
 // Its own user's SCM_RIGHTS boundary, exactly, with nothing else of the user's in flight. Each
 // sender is a child at {soft, soft} (OpenSSH's preauth child sets {0, 0}, and no process raises its
-// hard limit again); this process receives what each sent and keeps it open until the end, so the
-// count must have fallen at receipt, not when what was received is closed.
+// hard limit again); this process receives what each case sent and keeps it open until the end, so
+// the count must have fallen at receipt, not when what was received is closed, and by as many as
+// each message carried (the last case follows a message of two). The cases with another process's
+// descriptors in flight want the count the user's, not the sender's, and kept after that one ends.
 static int boundary(void) {
     static const struct rights_case cases[] = {
-        {"{0, 0}", 0, 2, {1, 1}, {1, 0}},
-        {"{0, 0}, the descriptor sent before received and still open", 0, 2, {1, 1}, {1, 0}},
-        {"{1, 1}", 1, 3, {1, 1, 1}, {1, 1, 0}},
-        {"{1, 1}, two descriptors in the first message", 1, 2, {2, 1}, {1, 0}},
+        {"{0, 0}", 0, 0, 2, {1, 1}, {1, 0}},
+        {"{0, 0}, the descriptor sent before received and still open", 0, 0, 2, {1, 1}, {1, 0}},
+        {"{0, 0}, another process's descriptor in flight", 0, 1, 1, {1}, {0}},
+        {"{1, 1}, another process's descriptor in flight", 1, 1, 2, {1, 1}, {1, 0}},
+        {"{1, 1}", 1, 0, 3, {1, 1, 1}, {1, 1, 0}},
+        {"{1, 1}, two descriptors in the first message", 1, 0, 2, {2, 1}, {1, 0}},
+        {"{0, 0}, after a message of two received", 0, 0, 2, {1, 1}, {1, 0}},
     };
     int ends[2], held[HELD], count = 0, failed = 0;
     int nul = open("/dev/null", O_RDONLY);
     if (nul < 0 || socketpair(AF_UNIX, SOCK_DGRAM, 0, ends)) return perror("SCM_RIGHTS"), 1;
     for (size_t index = 0; !failed && index < sizeof(cases) / sizeof(cases[0]); ++index) {
         const struct rights_case *which = &cases[index];
+        if (send_before(which->what, ends[0], nul, which->before)) {
+            failed = 1;
+            break;
+        }
         pid_t pid = fork();
         if (!pid) {
             struct rlimit limit = {which->soft, which->soft};
@@ -397,7 +452,7 @@ static int boundary(void) {
             }
             _exit(0);
         }
-        int status, before = count, sent = 0;
+        int status, before = count, sent = which->before;
         if (pid < 0 || waitpid(pid, &status, 0) != pid) return perror("SCM_RIGHTS"), 1;
         failed = !WIFEXITED(status) || WEXITSTATUS(status);
         for (int message = 0; message < which->messages; ++message) sent += which->goes[message] * which->counts[message];
@@ -413,17 +468,27 @@ static int boundary(void) {
     return failed;
 }
 
-// A child of `rights` as `uid`: RIGHTS_TAKEN when another process has it, RIGHTS_UNPRIVILEGED when
-// it cannot be taken; else the boundary's result. With `alone` the caller's user is the test's own
-// whatever its uid (as in an instance), and only root, which no soft limit bounds, takes `uid`.
+// A child of `rights` as `uid`: RIGHTS_TAKEN when another process has it, RIGHTS_SKIPPED (having
+// said why) when it cannot be taken or proved free; else the boundary's result. With `alone` the
+// caller's user is the test's own whatever its uid (as in an instance), and only root, which no
+// soft limit bounds, takes `uid`.
 static int rights_child(uid_t uid, int alone) {
     if (setuid(uid)) {
-        if (!alone) return RIGHTS_UNPRIVILEGED;
-    } else if (!alone) {
-        int used = uid_in_use(uid);
-        if (used < 0) return perror("/proc"), 1;
-        if (used) return RIGHTS_TAKEN;
+        if (alone) return boundary();
+        if (errno == EPERM)
+            return puts("nofile_inherit: SCM_RIGHTS boundary skipped natively (the user's in-flight count is shared "
+                        "with processes this test does not control)"), RIGHTS_SKIPPED;
+        return printf("nofile_inherit: SCM_RIGHTS boundary skipped natively (uid %u cannot be taken: %s)\n",
+                      (unsigned)uid, strerror(errno)), RIGHTS_SKIPPED;
     }
+    if (alone) return boundary();
+    const char *partial = proc_partial();
+    if (partial)
+        return printf("nofile_inherit: SCM_RIGHTS boundary skipped natively (uid %u cannot be proved free on the "
+                      "whole machine: %s)\n", (unsigned)uid, partial), RIGHTS_SKIPPED;
+    int used = uid_in_use(uid);
+    if (used < 0) return perror("/proc"), 1;
+    if (used) return RIGHTS_TAKEN;
     return boundary();
 }
 
@@ -437,10 +502,7 @@ static int rights(int alone) {
         if (!WIFEXITED(status)) return printf("SCM_RIGHTS: the child failed (status %#x)\n", status), 1;
         int code = WEXITSTATUS(status);
         if (code == RIGHTS_TAKEN) continue;
-        if (code == RIGHTS_UNPRIVILEGED)
-            return puts("nofile_inherit: SCM_RIGHTS boundary skipped natively (the user's in-flight count is shared "
-                        "with processes this test does not control)"), 0;
-        return code != 0;
+        return code != 0 && code != RIGHTS_SKIPPED;
     }
     printf("nofile_inherit: SCM_RIGHTS boundary skipped natively (uids %d to %d all have processes)\n", RIGHTS_UID,
            RIGHTS_UID + RIGHTS_UIDS - 1);

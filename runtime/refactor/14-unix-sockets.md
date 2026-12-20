@@ -328,14 +328,22 @@ jobs, check L's other tests such as `memfd_many`) move it by thousands within a 
 `tests/linux/nofile_inherit.c` (`rights`) checks the boundary only where the count is its own.
 Natively that is as root: a child takes a uid no process has (47731 on, found free in `/proc` once
 it has it), and senders at `{0, 0}` and `{1, 1}` must get exactly Linux's answers (at `{0, 0}` one
-goes and the next is refused; at `{1, 1}` two go, in one message or two, and the next is refused),
-while the receiver keeps everything it got open; unprivileged, the native run says that it skipped
-the boundary (an earlier form measured the user's count and checked relative to it, in up to 8
-attempts: interference comes in bursts of about a millisecond, which fail all 8 together). Under
-vmia (`alone`: check L's `shadow-nofile_inherit`, check V) it is checked always, as a uid of its
-own where the guest is root (root is not bounded), else as the caller. A count refused at the limit
-rather than above it, one refused only one above, one never lowered at receipt and one lowered only
-when the receiver closes what it got each fail it. The exact boundary is also pinned by
+goes and the next is refused; at `{1, 1}` two go, in one message or two, and the next is refused;
+a descriptor another process of the user left in flight before it ended counts against the next
+sender; after a message of two is received a sender at `{0, 0}` sends one again), while the
+receiver keeps everything it got open. Linux's count is the kernel's uid's, and `/proc` shows only
+its PID namespace's processes and those below it, so the uid is proved free only in the initial
+PID namespace (`/proc/self/ns/pid` is `PROC_PID_INIT_INO`'s; `NSpid` and `/proc/1/ns/pid` are seen
+from the namespace `/proc` was mounted for and do not tell), with `/proc` that namespace's and not
+hiding other users' processes. Where the uid cannot be taken (unprivileged, or unmapped in a user
+namespace) or proved free (in a container), the native run says that it skipped the boundary and
+why (an earlier form measured the user's count and checked relative to it, in up to 8 attempts:
+interference comes in bursts of about a millisecond, which fail all 8 together). Under vmia
+(`alone`: check L's `shadow-nofile_inherit`, check V) it is checked always, as a uid of its own
+where the guest is root (root is not bounded), else as the caller. A count refused at the limit
+rather than above it, one refused only one above, one never lowered at receipt, one lowered only
+when the receiver closes what it got, one lowered once a message rather than once a descriptor and
+one kept per sending process each fail it. The exact boundary is also pinned by
 `tests/core/test_unix.c`.
 
 **Cycles.** An endpoint with no holder and rights in flight is a candidate. Whenever an
