@@ -221,7 +221,11 @@ void kernel_transport_async_state(KernelTransport *view, uint32_t ref, GuestFile
 
 KernelTransportEndpoint *kernel_transport_lookup(KernelTransportArea *area, uint32_t ref) {
     uint32_t index = ref & 0xffff;
-    if (!index || index > KERNEL_UNIX_ENDPOINTS || index > area->endpoints_used) return NULL;
+    // A data path looks up a message's sender with no area lock, while a structural op may be
+    // taking a fresh slot: the count is read and grown atomically (kernel_transport_take). The
+    // sender's own slot cannot change meanwhile, as it lives while its message is charged to it.
+    if (!index || index > KERNEL_UNIX_ENDPOINTS || index > __atomic_load_n(&area->endpoints_used, __ATOMIC_RELAXED))
+        return NULL;
     KernelTransportEndpoint *endpoint = &area->endpoints[index - 1];
     return endpoint->type && endpoint->generation == ref >> 16 ? endpoint : NULL;
 }
@@ -233,8 +237,10 @@ uint32_t kernel_transport_take(uint32_t *free_list, uint32_t *used, uint32_t cap
         *free_list = *next(area, index);
         return index;
     }
-    if (*used >= capacity) return 0;
-    return ++*used;
+    uint32_t count = *used; // the area's lock: no other writer
+    if (count >= capacity) return 0;
+    __atomic_store_n(used, count + 1, __ATOMIC_RELAXED); // kernel_transport_lookup reads it without
+    return count + 1;
 }
 
 static uint32_t *message_next(KernelTransportArea *area, uint32_t index) { return &area->messages[index - 1].next; }
