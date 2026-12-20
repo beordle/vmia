@@ -3205,6 +3205,118 @@ fn lower_outer_product_spirv(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(out_bytes)
 }
 
+fn lower_smod_spirv(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() < 20 || bytes.len() % 4 != 0 { return None; }
+    let nw = bytes.len() / 4;
+    let words: Vec<u32> = (0..nw)
+        .map(|i| u32::from_le_bytes([bytes[i*4], bytes[i*4+1], bytes[i*4+2], bytes[i*4+3]]))
+        .collect();
+    let mut vec_info: std::collections::HashMap<u32, (u32, u32)> = std::collections::HashMap::new();
+    let mut bool_scalar_ty: Option<u32> = None;
+    let mut first_fn_word = nw;
+    let mut needed_tys: Vec<u32> = Vec::new();
+    let mut i = 5usize;
+    while i < nw {
+        let w = words[i];
+        let wc = (w >> 16) as usize;
+        let op = w & 0xFFFF;
+        if wc == 0 || i + wc > nw { break; }
+        match op {
+            20 if wc == 2 => { bool_scalar_ty = Some(words[i + 1]); }
+            23 if wc == 4 => { vec_info.insert(words[i + 1], (words[i + 2], words[i + 3])); }
+            54 if first_fn_word == nw => { first_fn_word = i; }
+            139 if wc == 5 => { // OpSMod %ty %res %a %b
+                let ty = words[i + 1];
+                if !needed_tys.contains(&ty) { needed_tys.push(ty); }
+            }
+            _ => {}
+        }
+        i += wc;
+    }
+    if needed_tys.is_empty() || first_fn_word == nw { return None; }
+
+    let mut next_id = words[3].max(1);
+    let mut alloc_id = || -> u32 { let id = next_id; next_id += 1; id };
+    let mut decl_words: Vec<u32> = Vec::new();
+
+    let bool_ty_id = match bool_scalar_ty {
+        Some(id) => id,
+        None => {
+            let id = alloc_id();
+            decl_words.push((2u32 << 16) | 20u32); // OpTypeBool
+            decl_words.push(id);
+            id
+        }
+    };
+    let mut bvec_tys: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+    let mut ty_helpers: std::collections::HashMap<u32, (u32, u32)> = std::collections::HashMap::new(); // ty -> (bty, zero_id)
+    for &ty in &needed_tys {
+        let zero_id = alloc_id();
+        decl_words.push((3u32 << 16) | 46u32); // OpConstantNull %ty %zero_id
+        decl_words.push(ty); decl_words.push(zero_id);
+        let bty = if let Some(&(_, cnt)) = vec_info.get(&ty) {
+            *bvec_tys.entry(cnt).or_insert_with(|| {
+                let id = alloc_id();
+                decl_words.push((4u32 << 16) | 23u32); // OpTypeVector %id %bool_ty_id cnt
+                decl_words.push(id); decl_words.push(bool_ty_id); decl_words.push(cnt);
+                id
+            })
+        } else {
+            bool_ty_id
+        };
+        ty_helpers.insert(ty, (bty, zero_id));
+    }
+
+    let mut out_words: Vec<u32> = Vec::with_capacity(nw + decl_words.len() + 64);
+    out_words.extend_from_slice(&words[..5]);
+    let mut j = 5usize;
+    let mut decls_emitted = false;
+    while j < nw {
+        if !decls_emitted && j >= first_fn_word {
+            decls_emitted = true;
+            out_words.extend_from_slice(&decl_words);
+        }
+        let w = words[j];
+        let wc = (w >> 16) as usize;
+        let op = w & 0xFFFF;
+        if wc == 0 || j + wc > nw {
+            out_words.extend_from_slice(&words[j..]);
+            break;
+        }
+        if op == 139 && wc == 5 {
+            let ty = words[j + 1];
+            let res = words[j + 2];
+            let a = words[j + 3];
+            let b = words[j + 4];
+            if let Some(&(bty, zero_id)) = ty_helpers.get(&ty) {
+                let rem = alloc_id();
+                let sum = alloc_id();
+                let is_zero = alloc_id();
+                let x = alloc_id();
+                let same_sign = alloc_id();
+                let keep = alloc_id();
+                out_words.push((5u32 << 16) | 138u32); out_words.push(ty); out_words.push(rem); out_words.push(a); out_words.push(b); // OpSRem
+                out_words.push((5u32 << 16) | 128u32); out_words.push(ty); out_words.push(sum); out_words.push(rem); out_words.push(b); // OpIAdd
+                out_words.push((5u32 << 16) | 170u32); out_words.push(bty); out_words.push(is_zero); out_words.push(rem); out_words.push(zero_id); // OpIEqual
+                out_words.push((5u32 << 16) | 198u32); out_words.push(ty); out_words.push(x); out_words.push(rem); out_words.push(b); // OpBitwiseXor
+                out_words.push((5u32 << 16) | 175u32); out_words.push(bty); out_words.push(same_sign); out_words.push(x); out_words.push(zero_id); // OpSGreaterThanEqual
+                out_words.push((5u32 << 16) | 166u32); out_words.push(bty); out_words.push(keep); out_words.push(is_zero); out_words.push(same_sign); // OpLogicalOr
+                out_words.push((6u32 << 16) | 169u32); out_words.push(ty); out_words.push(res); out_words.push(keep); out_words.push(rem); out_words.push(sum); // OpSelect
+                j += wc;
+                continue;
+            }
+        }
+        out_words.extend_from_slice(&words[j..j + wc]);
+        j += wc;
+    }
+    out_words[3] = next_id;
+    let mut out_bytes = Vec::with_capacity(out_words.len() * 4);
+    for w in out_words {
+        out_bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    Some(out_bytes)
+}
+
 pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
     let vs_input_comps = extract_vs_input_components(spv_bytes);
     let step0 = sanitize_spv_extensions_and_barriers(spv_bytes);
@@ -3304,7 +3416,9 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
     let step13 = lower_bitfield_sextract_spirv(after12);
     let after13 = step13.as_deref().unwrap_or(after12);
     let step14 = lower_outer_product_spirv(after13);
-    let parse_bytes = step14.as_deref().unwrap_or(after13);
+    let after14 = step14.as_deref().unwrap_or(after13);
+    let step15 = lower_smod_spirv(after14);
+    let parse_bytes = step15.as_deref().unwrap_or(after14);
     let (mut min_signed_q, mut max_signed_q) = collect_atomic_minmax_signedness(parse_bytes);
     let opts = naga::front::spv::Options {
         adjust_coordinate_space: false,
