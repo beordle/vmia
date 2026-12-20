@@ -2512,6 +2512,121 @@ fn lower_storage_image_arrays_spirv(spv_bytes: &[u8]) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+fn lower_quantize_to_f16_spirv(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() < 20 || bytes.len() % 4 != 0 { return None; }
+    let nw = bytes.len() / 4;
+    let words: Vec<u32> = (0..nw)
+        .map(|i| u32::from_le_bytes([bytes[i*4], bytes[i*4+1], bytes[i*4+2], bytes[i*4+3]]))
+        .collect();
+    let mut qf16_tys: Vec<u32> = Vec::new();
+    let mut i = 5usize;
+    let mut first_fn_word = nw;
+    let mut name_insert_word = 5usize;
+    while i < nw {
+        let w = words[i];
+        let wc = (w >> 16) as usize;
+        let op = w & 0xFFFF;
+        if wc == 0 || i + wc > nw { break; }
+        if matches!(op, 1..=7 | 10 | 11 | 14..=17) {
+            name_insert_word = i + wc;
+        }
+        if op == 54 && first_fn_word == nw {
+            first_fn_word = i;
+        }
+        if op == 116 && wc == 4 { // OpQuantizeToF16 %res_ty %res_id %val_id
+            let ty_id = words[i + 1];
+            if !qf16_tys.contains(&ty_id) {
+                qf16_tys.push(ty_id);
+            }
+        }
+        i += wc;
+    }
+    if qf16_tys.is_empty() || first_fn_word == nw { return None; }
+
+    let mut next_id = words[3].max(1);
+    let mut alloc_id = || -> u32 { let id = next_id; next_id += 1; id };
+    let mut helpers: Vec<(u32, u32, u32, u32, u32)> = Vec::new();
+    for &ty_id in &qf16_tys {
+        helpers.push((ty_id, alloc_id(), alloc_id(), alloc_id(), alloc_id()));
+    }
+
+    let mut out_words: Vec<u32> = Vec::with_capacity(nw + helpers.len() * 24);
+    out_words.extend_from_slice(&words[..5]);
+    out_words[3] = next_id;
+
+    let mut j = 5usize;
+    let mut names_emitted = false;
+    let mut fn_tys_emitted = false;
+    while j < nw {
+        if !names_emitted && j >= name_insert_word {
+            names_emitted = true;
+            for (hi, &(_, _, fn_id, _, _)) in helpers.iter().enumerate() {
+                let tag = (b'a' + (hi as u8 % 26)) as char;
+                let nm = format!("vmiaQf16{}\0", tag);
+                let mut nb = nm.into_bytes();
+                while nb.len() % 4 != 0 { nb.push(0); }
+                let str_words = nb.len() / 4;
+                out_words.push(((2 + str_words) as u32) << 16 | 5u32);
+                out_words.push(fn_id);
+                for chunk in nb.chunks_exact(4) {
+                    out_words.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+                }
+            }
+        }
+        if !fn_tys_emitted && j >= first_fn_word {
+            fn_tys_emitted = true;
+            for &(ty_id, fn_ty_id, _, _, _) in &helpers {
+                out_words.push((4u32 << 16) | 33u32); // OpTypeFunction
+                out_words.push(fn_ty_id);
+                out_words.push(ty_id);
+                out_words.push(ty_id);
+            }
+        }
+        let w = words[j];
+        let wc = (w >> 16) as usize;
+        let op = w & 0xFFFF;
+        if wc == 0 || j + wc > nw {
+            out_words.extend_from_slice(&words[j..]);
+            break;
+        }
+        if op == 116 && wc == 4 {
+            let ty_id = words[j + 1];
+            let res_id = words[j + 2];
+            let val_id = words[j + 3];
+            let fn_id = helpers.iter().find(|&&(t, _, _, _, _)| t == ty_id).unwrap().2;
+            out_words.push((5u32 << 16) | 57u32); // OpFunctionCall
+            out_words.push(ty_id);
+            out_words.push(res_id);
+            out_words.push(fn_id);
+            out_words.push(val_id);
+            j += wc;
+            continue;
+        }
+        out_words.extend_from_slice(&words[j..j + wc]);
+        j += wc;
+    }
+    for &(ty_id, fn_ty_id, fn_id, param_id, lbl_id) in &helpers {
+        out_words.push((5u32 << 16) | 54u32); // OpFunction
+        out_words.push(ty_id);
+        out_words.push(fn_id);
+        out_words.push(0);
+        out_words.push(fn_ty_id);
+        out_words.push((3u32 << 16) | 55u32); // OpFunctionParameter
+        out_words.push(ty_id);
+        out_words.push(param_id);
+        out_words.push((2u32 << 16) | 248u32); // OpLabel
+        out_words.push(lbl_id);
+        out_words.push((2u32 << 16) | 254u32); // OpReturnValue
+        out_words.push(param_id);
+        out_words.push((1u32 << 16) | 56u32); // OpFunctionEnd
+    }
+    let mut out_bytes = Vec::with_capacity(out_words.len() * 4);
+    for w in out_words {
+        out_bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    Some(out_bytes)
+}
+
 pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
     let vs_input_comps = extract_vs_input_components(spv_bytes);
     let step0 = sanitize_spv_extensions_and_barriers(spv_bytes);
@@ -2533,34 +2648,63 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
     let after7 = step7.as_deref().unwrap_or(after6);
     let step8 = lower_storage_image_arrays_spirv(after7);
     let after8 = step8.as_deref().unwrap_or(after7);
-    // Strip SPIR-V OpNop (opcode 0), which Naga 24.0.0 rejects with UnsupportedInstruction(Function, Nop).
+    // Strip SPIR-V OpNop (opcode 0), which Naga 24.0.0 rejects with UnsupportedInstruction(Function, Nop),
+    // and simplify OpBranchConditional %cond %L %L (true_label == false_label) -> OpBranch %L
+    // (dropping any immediately preceding OpSelectionMerge) so Naga's structurizer handles it cleanly.
     let step9: Option<Vec<u8>> = if after8.len() >= 20 && after8.len() % 4 == 0 {
-        let mut has_nop = false;
+        let mut needs_rewrite = false;
         let mut i = 5usize;
         let nw = after8.len() / 4;
+        let read_w = |idx: usize| -> u32 {
+            u32::from_le_bytes([after8[idx*4], after8[idx*4+1], after8[idx*4+2], after8[idx*4+3]])
+        };
         while i < nw {
-            let w = u32::from_le_bytes([after8[i*4], after8[i*4+1], after8[i*4+2], after8[i*4+3]]);
+            let w = read_w(i);
             let wc = (w >> 16) as usize;
             let op = w & 0xFFFF;
             if wc == 0 || i + wc > nw { break; }
-            if op == 0 { has_nop = true; break; }
+            if op == 0 || (op == 250 && wc >= 4 && read_w(i + 2) == read_w(i + 3)) {
+                needs_rewrite = true;
+                break;
+            }
             i += wc;
         }
-        if has_nop {
+        if needs_rewrite {
             let mut out = Vec::with_capacity(after8.len());
             out.extend_from_slice(&after8[..20]);
             let mut j = 5usize;
             while j < nw {
-                let w = u32::from_le_bytes([after8[j*4], after8[j*4+1], after8[j*4+2], after8[j*4+3]]);
+                let w = read_w(j);
                 let wc = (w >> 16) as usize;
                 let op = w & 0xFFFF;
                 if wc == 0 || j + wc > nw {
                     out.extend_from_slice(&after8[j*4..]);
                     break;
                 }
-                if op != 0 {
-                    out.extend_from_slice(&after8[j*4..(j+wc)*4]);
+                if op == 0 {
+                    j += wc;
+                    continue;
                 }
+                // Check if OpSelectionMerge (247) is immediately followed by OpBranchConditional (250) with same labels.
+                if op == 247 && j + wc < nw {
+                    let nw0 = read_w(j + wc);
+                    let nwc = (nw0 >> 16) as usize;
+                    let nop = nw0 & 0xFFFF;
+                    if nop == 250 && nwc >= 4 && j + wc + nwc <= nw && read_w(j + wc + 2) == read_w(j + wc + 3) {
+                        // Drop the OpSelectionMerge; the next iteration will emit OpBranch %L.
+                        j += wc;
+                        continue;
+                    }
+                }
+                if op == 250 && wc >= 4 && read_w(j + 2) == read_w(j + 3) {
+                    let target = read_w(j + 2);
+                    let br_hdr: u32 = (2u32 << 16) | 249u32; // OpBranch, word count 2
+                    out.extend_from_slice(&br_hdr.to_le_bytes());
+                    out.extend_from_slice(&target.to_le_bytes());
+                    j += wc;
+                    continue;
+                }
+                out.extend_from_slice(&after8[j*4..(j+wc)*4]);
                 j += wc;
             }
             Some(out)
@@ -2570,7 +2714,10 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
     } else {
         None
     };
-    let parse_bytes = step9.as_deref().unwrap_or(after8);
+    let after9 = step9.as_deref().unwrap_or(after8);
+    let step10 = lower_quantize_to_f16_spirv(after9);
+    let has_qf16 = step10.is_some();
+    let parse_bytes = step10.as_deref().unwrap_or(after9);
     let (mut min_signed_q, mut max_signed_q) = collect_atomic_minmax_signedness(parse_bytes);
     let opts = naga::front::spv::Options {
         adjust_coordinate_space: false,
@@ -6330,6 +6477,21 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
         if !hdr.is_empty() {
             wgsl_out = format!("{}{}", hdr, wgsl_out);
         }
+    }
+    if has_qf16 {
+        let mut rewritten = wgsl_out.clone();
+        for hi in 0..8usize {
+            let tag = (b'a' + (hi as u8 % 26)) as char;
+            let pat = format!("vmiaQf16{}(", tag);
+            if rewritten.contains(&pat) {
+                let fn_decl = format!("fn vmiaQf16{}(", tag);
+                let placeholder = format!("__VMIA_QF16_DECL_{}(", hi);
+                rewritten = rewritten.replace(&fn_decl, &placeholder);
+                rewritten = rewritten.replace(&pat, "quantizeToF16(");
+                rewritten = rewritten.replace(&placeholder, &fn_decl);
+            }
+        }
+        wgsl_out = rewritten;
     }
     if has_clip_distance {
         wgsl_out = format!("/*_vmia_clip*/\n{}", wgsl_out);
