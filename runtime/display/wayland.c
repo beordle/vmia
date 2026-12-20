@@ -2841,6 +2841,7 @@ enum {
     WL_OTAG_TEXT_INPUT = 7,
     WL_OTAG_DMABUF_PARAMS = 8,
     WL_OTAG_LAST_FRAME = SNAPSHOT_TLV_SKIPPABLE | 2,
+    WL_OTAG_BUFFER_POOL = SNAPSHOT_TLV_SKIPPABLE | 3,
 };
 
 int wayland_compositor_snapshot_save(const WaylandCompositor *comp, SnapshotWriter *out,
@@ -2949,6 +2950,13 @@ int wayland_compositor_snapshot_save(const WaylandCompositor *comp, SnapshotWrit
                     snapshot_put_u32(out, b->format);
                     snapshot_put_u32(out, b->obj_id);
                     snapshot_tlv_close(out, rec);
+                    if (!pool_id && b->pool && !b->gpu_resource && b->pool->file >= 0 && b->pool->size > 0) {
+                        size_t prec = snapshot_tlv_open(out, WL_OTAG_BUFFER_POOL);
+                        snapshot_put_u64(out, (uint64_t)b->pool->size);
+                        int ferr = ops->save_file(ops->ctx, b->pool->file, out);
+                        if (ferr) return ferr;
+                        snapshot_tlv_close(out, prec);
+                    }
                 } else if (o->kind == OBJ_SURFACE) {
                     const WlSurface *s = o->data;
                     size_t rec = snapshot_tlv_open(out, WL_OTAG_SURFACE);
@@ -3133,6 +3141,24 @@ static int restore_wl_object(WlClient *c, SnapshotReader *in, const WaylandSnaps
             b->obj_id = snapshot_get_u32(&val);
             o->data = b;
             if (val.error) return val.error;
+        } else if (tag == WL_OTAG_BUFFER_POOL) {
+            if (!saw_meta || o->kind != OBJ_BUFFER || !o->data) return -LINUX_EINVAL;
+            WlBuffer *b = o->data;
+            WlShmPool *p = calloc(1, sizeof(*p));
+            if (!p) return -LINUX_ENOMEM;
+            p->size = (size_t)snapshot_get_u64(&val);
+            p->refcount = 1;
+            p->file = -1;
+            int ferr = ops->restore_file(ops->ctx, &val, &p->file);
+            if (ferr || val.error) {
+                if (p->file >= 0 && c->comp->io.close) c->comp->io.close(c->comp->io.ctx, p->file);
+                free(p);
+                return ferr ? ferr : val.error;
+            }
+            if (p->file >= 0 && p->size > 0 && c->comp->io.map)
+                p->mapped = c->comp->io.map(c->comp->io.ctx, p->file, p->size);
+            if (b->pool) shm_pool_unref(c->comp, b->pool);
+            b->pool = p;
         } else if (tag == WL_OTAG_SURFACE) {
             if (!saw_meta || o->kind != OBJ_SURFACE) return -LINUX_EINVAL;
             WlSurface *s = calloc(1, sizeof(*s));
