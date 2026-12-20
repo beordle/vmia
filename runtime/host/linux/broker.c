@@ -294,6 +294,8 @@ enum {
     BIO_XATTR = 22,
     BIO_REOPEN = 23,
     BIO_HELD = 24,
+    BIO_OPEN_WHOLE = 25,
+    BIO_STAT_WHOLE = 26,
     BIO_MAX_PAYLOAD = 4352,
     BIO_SHM_SLOTS = 16,
     BIO_SLOT_FREE = 0,
@@ -465,6 +467,22 @@ static int valid_component(const char *s, size_t len) {
     return 1;
 }
 
+static int valid_whole_path(const char *s, size_t len) {
+    if (!len || len >= 4096 || s[0] == '/' || s[len - 1] == '/') return 0;
+    size_t start = 0;
+    for (size_t i = 0; i <= len; ++i) {
+        if (i < len && s[i] == '\0') return 0;
+        if (i == len || s[i] == '/') {
+            size_t clen = i - start;
+            if (!clen || clen >= 256) return 0;
+            if (clen == 1 && s[start] == '.') return 0;
+            if (clen == 2 && s[start] == '.' && s[start + 1] == '.') return 0;
+            start = i + 1;
+        }
+    }
+    return 1;
+}
+
 // The first answer to an open that waits for a peer (open_fifo_later): the open's own answer follows
 // on the same reply socket, and only that wait may a signal for the guest end, as it ends the
 // host's own wait in such an open. Every other answer is final, and its wait is never ended.
@@ -517,6 +535,64 @@ static int bio_direct_openat(int32_t dir_handle, const char *name, size_t len, i
     if (rep.base.error == BIO_FALLBACK) {
         if (got_fd >= 0) close(got_fd);
         return -2; // blocking FIFO: let one-shot bio_call handle open_fifo_later
+    }
+    if (rep.base.error < 0) {
+        if (got_fd >= 0) close(got_fd);
+        errno = -rep.base.error;
+        return -1;
+    }
+    *out_fd = got_fd;
+    return 0;
+}
+
+typedef struct {
+    uint32_t pad;
+    uint32_t size;
+    BrokerIoRequest req;
+    char path[4096];
+} BioDirectWholeFrame;
+
+_Static_assert(offsetof(BioDirectWholeFrame, req) == offsetof(BioDirectWholeFrame, size) + sizeof(uint32_t),
+               "direct whole frame size must immediately precede req");
+
+static int bio_direct_open_whole(int32_t dir_handle, const char *path, size_t len, int flags, int *out_fd) {
+    if (channel < 0 || !len || len >= 4096) {
+        errno = ENOSYS;
+        return -1;
+    }
+    KernelBrokerRequest attach = kernel_broker_request(LINUX_BROKER_IO_DIRECT_ATTACH, getpid(), 0);
+    int fd = posix_direct_ensure(&bio_direct, channel, &attach, sizeof(attach));
+    if (fd < 0) {
+        errno = ENOSYS;
+        return -1;
+    }
+    BioDirectWholeFrame frame;
+    frame.pad = 0;
+    frame.size = (uint32_t)(sizeof(BrokerIoRequest) + len);
+    frame.req = (BrokerIoRequest){
+        .base = kernel_broker_request(LINUX_BROKER_IO, getpid(), 0),
+        .subop = BIO_OPEN_WHOLE,
+        .arg1 = flags,
+        .arg2 = 0,
+        .arg3 = dir_handle,
+        .len1 = (uint16_t)len,
+        .len2 = 0,
+    };
+    memcpy(frame.path, path, len);
+    if (posix_direct_write_all(fd, &frame.size, sizeof(frame.size) + frame.size, NULL, 0)) {
+        posix_direct_reset(&bio_direct);
+        errno = ENOSYS;
+        return -1;
+    }
+    BrokerIoReply rep;
+    size_t want = offsetof(BrokerIoReply, data);
+    int got_fd = -1;
+    size_t got_fds = 0;
+    if (posix_direct_read_all(fd, &rep, want, &got_fd, 1, &got_fds)) {
+        if (got_fd >= 0) close(got_fd);
+        posix_direct_reset(&bio_direct);
+        errno = ENOSYS;
+        return -1;
     }
     if (rep.base.error < 0) {
         if (got_fd >= 0) close(got_fd);
@@ -681,7 +757,7 @@ done:
     atomic_store_explicit(&slot->worker_sleeping, 0, memory_order_relaxed);
     int32_t err = slot->rep.error;
     uint32_t dlen = slot->rep.data_len;
-    if (err == 0 && out_buf && dlen) {
+    if (err >= 0 && out_buf && dlen) {
         size_t n = dlen < out_cap ? dlen : out_cap;
         memcpy(out_buf, slot->rep.data, n);
     }
@@ -691,7 +767,7 @@ done:
         errno = -err;
         return -1;
     }
-    return 0;
+    return err;
 }
 
 int linux_broker_openat(int dir_fd, const char *name, int flags, unsigned mode) {
@@ -711,6 +787,59 @@ int linux_broker_openat(int dir_fd, const char *name, int flags, unsigned mode) 
     }
     linux_broker_forget_dir(out);
     return out;
+}
+
+int linux_broker_open_no_links(int dir_fd, const char *path, int flags) {
+    size_t len = strlen(path);
+    int32_t h = bio_resolve_dir(dir_fd);
+    if (h <= 0) {
+        errno = ENOSYS;
+        return -1;
+    }
+    int out = -1;
+    if (bio_direct_open_whole(h, path, len, flags, &out)) return -1;
+    linux_broker_forget_dir(out);
+    return out;
+}
+
+int linux_broker_stat_whole(int dir_fd, const char *path, int nofollow, void *stat_buf, size_t stat_size,
+                            unsigned char *owner_buf, size_t owner_cap, size_t *owner_len,
+                            char *link_buf, size_t link_cap, size_t *link_len) {
+    size_t len = strlen(path);
+    if (!len || len >= 4096) {
+        errno = ENOSYS;
+        return -1;
+    }
+    unsigned char reply[4096];
+    uint32_t dlen = 0;
+    int rc = bio_shm_call(BIO_STAT_WHOLE, nofollow ? 1 : 0, 0, 0, dir_fd, -1, path, len, NULL, 0,
+                          reply, sizeof(reply), &dlen);
+    if (rc == -2) {
+        errno = ENOSYS;
+        return -1;
+    }
+    if (rc < 0) return -1;
+    if (rc == 1) {
+        if (!link_buf || dlen >= link_cap) {
+            errno = ENOSYS;
+            return -1;
+        }
+        if (dlen) memcpy(link_buf, reply, dlen);
+        if (link_len) *link_len = dlen;
+        return 1;
+    }
+    if (dlen < stat_size) {
+        errno = EIO;
+        return -1;
+    }
+    memcpy(stat_buf, reply, stat_size);
+    size_t olen = dlen - stat_size;
+    if (owner_len) *owner_len = 0;
+    if (olen > 0 && owner_buf && olen <= owner_cap) {
+        memcpy(owner_buf, reply + stat_size, olen);
+        if (owner_len) *owner_len = olen;
+    }
+    return 0;
 }
 
 int linux_broker_fstatat(int dir_fd, const char *name, void *stat_buf, size_t stat_size, int flags) {
@@ -2006,6 +2135,76 @@ static int bio_lookup_dir_fd(int32_t handle) {
     return atomic_load_explicit(&broker.dir_fds[handle], memory_order_acquire);
 }
 
+static _Atomic int broker_no_openat2 = 0;
+
+static int broker_openat2(int dir, const char *path, int flags) {
+#ifdef SYS_openat2
+    if (atomic_load_explicit(&broker_no_openat2, memory_order_relaxed)) {
+        errno = ENOSYS;
+        return -1;
+    }
+    struct {
+        uint64_t flags, mode, resolve;
+    } how = {
+        .flags = (uint64_t)(unsigned)flags,
+        .mode = 0,
+        .resolve = 0x08 /* RESOLVE_BENEATH */ | 0x04 /* RESOLVE_NO_SYMLINKS */ | 0x02 /* RESOLVE_NO_MAGICLINKS */,
+    };
+    int fd = (int)syscall(SYS_openat2, dir, path, &how, sizeof(how));
+    if (fd < 0 && errno == ENOSYS) atomic_store_explicit(&broker_no_openat2, 1, memory_order_relaxed);
+    return fd;
+#else
+    (void)dir;
+    (void)path;
+    (void)flags;
+    errno = ENOSYS;
+    return -1;
+#endif
+}
+
+static int32_t serve_stat_whole(int dir_fd, const char *raw_path, size_t len, int nofollow,
+                                unsigned char *out, size_t out_cap, uint32_t *dlen) {
+    char path[4096];
+    memcpy(path, raw_path, len);
+    path[len] = '\0';
+    const char *slash = strrchr(path, '/');
+    int parent = dir_fd;
+    const char *last = path;
+    if (slash) {
+        char prefix[4096];
+        size_t plen = (size_t)(slash - path);
+        memcpy(prefix, path, plen);
+        prefix[plen] = '\0';
+        parent = broker_openat2(dir_fd, prefix, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (parent < 0) return -errno;
+        last = slash + 1;
+    }
+    int32_t err = 0;
+    struct stat st;
+    if (fstatat(parent, last, &st, AT_SYMLINK_NOFOLLOW)) {
+        err = -errno;
+    } else if (S_ISLNK(st.st_mode) && !nofollow) {
+        ssize_t n = readlinkat(parent, last, (char *)out, out_cap);
+        if (n < 0 || (size_t)n >= out_cap) err = -LINUX_ELOOP;
+        else {
+            *dlen = (uint32_t)n;
+            err = 1;
+        }
+    } else if (sizeof(st) <= out_cap) {
+        memcpy(out, &st, sizeof(st));
+        *dlen = (uint32_t)sizeof(st);
+        if (st.st_uid == getuid() && (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)) &&
+            sizeof(st) + KERNEL_OWNER_MAX <= out_cap) {
+            ssize_t olen = host_owner_attribute(parent, last, 1, HOST_OWNER_GET, out + sizeof(st), KERNEL_OWNER_MAX);
+            if (olen > 0) *dlen = (uint32_t)(sizeof(st) + (size_t)olen);
+        }
+    } else {
+        err = -LINUX_EIO;
+    }
+    if (parent != dir_fd) close(parent);
+    return err;
+}
+
 static void serve_shm_slot(BioShmSlot *slot) {
     // 1. Single-read snapshot of fixed header into broker private stack (prevents Double-Fetch).
     BioShmReq req;
@@ -2013,6 +2212,21 @@ static void serve_shm_slot(BioShmSlot *slot) {
     int32_t err = 0;
     uint32_t dlen = 0;
     unsigned char out[4096];
+
+    if (req.subop == BIO_STAT_WHOLE) {
+        if (!req.len1 || req.len1 >= sizeof(req.data) || req.len2 != 0) {
+            err = -LINUX_EINVAL;
+            goto reply;
+        }
+        bio_shm_snapshot(req.data, slot->req.data, req.len1);
+        int fd1 = bio_lookup_dir_fd(req.dir1);
+        if (fd1 < 0 || !valid_whole_path((const char *)req.data, req.len1)) {
+            err = -LINUX_EACCES;
+            goto reply;
+        }
+        err = serve_stat_whole(fd1, (const char *)req.data, req.len1, req.arg1, out, sizeof(out), &dlen);
+        goto reply;
+    }
 
     if (req.len1 > 256 || req.len2 > 3840 || (size_t)req.len1 + req.len2 > sizeof(req.data)) {
         err = -LINUX_EINVAL;
@@ -2198,7 +2412,7 @@ static void start_shm_thread(void) {
     pthread_sigmask(SIG_SETMASK, &previous, NULL);
 }
 
-// Serves one BIO_OPENAT frame on a verified persistent direct stream socket.
+// Serves one BIO_OPENAT or BIO_OPEN_WHOLE frame on a verified persistent direct stream socket.
 // Returns 1 if handled, 0 if no frame ready (EAGAIN), -1 on EOF/protocol error.
 static int serve_direct_bio(void *ctx, int fd) {
     (void)ctx;
@@ -2210,8 +2424,8 @@ static int serve_direct_bio(void *ctx, int fd) {
     if ((size_t)n < sizeof(len)) {
         if (posix_direct_read_all(fd, (unsigned char *)&len + n, sizeof(len) - (size_t)n, NULL, 0, NULL)) return -1;
     }
-    if (len < sizeof(BrokerIoRequest) || len > sizeof(BrokerIoRequest) + 256) return -1;
-    unsigned char buf[sizeof(BrokerIoRequest) + 256];
+    if (len < sizeof(BrokerIoRequest) || len > sizeof(BrokerIoRequest) + 4096) return -1;
+    unsigned char buf[sizeof(BrokerIoRequest) + 4096];
     if (posix_direct_read_all(fd, buf, len, NULL, 0, NULL)) return -1;
     BrokerIoRequest req;
     memcpy(&req, buf, sizeof(req));
@@ -2220,29 +2434,72 @@ static int serve_direct_bio(void *ctx, int fd) {
     memset(&rep, 0, rep_size);
     int out_fd = -1;
     const char *d1 = (const char *)(buf + sizeof(req));
-    if (req.subop != BIO_OPENAT || sizeof(req) + req.len1 != len || req.len2 != 0 ||
-        !valid_component(d1, req.len1) || req.arg3 <= 0 ||
-        (uint32_t)req.arg3 > atomic_load_explicit(&broker.dir_count, memory_order_acquire)) {
-        rep.base.error = -LINUX_EACCES;
-    } else {
-        int dir = atomic_load_explicit(&broker.dir_fds[req.arg3], memory_order_acquire);
-        int dir_ro = (int)atomic_load_explicit(&broker.dir_ro[req.arg3], memory_order_acquire);
-        char n1[256];
-        memcpy(n1, d1, req.len1);
-        n1[req.len1] = '\0';
-        int fl = req.arg1 | O_CLOEXEC;
-        if (!(req.len1 == 1 && n1[0] == '.')) fl |= O_NOFOLLOW;
-        int wants_write = (fl & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) != 0;
-        if (dir < 0) {
-            rep.base.error = -LINUX_EBADF;
-        } else if (wants_write && dir_ro) {
-            rep.base.error = -LINUX_EROFS;
-        } else if (open_may_wait(dir, n1, fl)) {
-            rep.base.error = BIO_FALLBACK;
+    int valid_handle = req.arg3 > 0 &&
+                       (uint32_t)req.arg3 <= atomic_load_explicit(&broker.dir_count, memory_order_acquire);
+    if (req.subop == BIO_OPENAT) {
+        if (sizeof(req) + req.len1 != len || req.len2 != 0 || !valid_component(d1, req.len1) || !valid_handle) {
+            rep.base.error = -LINUX_EACCES;
         } else {
-            out_fd = openat(dir, n1, fl, (mode_t)(req.arg2 & HOST_FILE_PERMISSIONS));
-            if (out_fd < 0) rep.base.error = -errno;
+            int dir = atomic_load_explicit(&broker.dir_fds[req.arg3], memory_order_acquire);
+            int dir_ro = (int)atomic_load_explicit(&broker.dir_ro[req.arg3], memory_order_acquire);
+            char n1[256];
+            memcpy(n1, d1, req.len1);
+            n1[req.len1] = '\0';
+            int fl = req.arg1 | O_CLOEXEC;
+            if (!(req.len1 == 1 && n1[0] == '.')) fl |= O_NOFOLLOW;
+            int wants_write = (fl & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) != 0;
+            if (dir < 0) {
+                rep.base.error = -LINUX_EBADF;
+            } else if (wants_write && dir_ro) {
+                rep.base.error = -LINUX_EROFS;
+            } else if (open_may_wait(dir, n1, fl)) {
+                rep.base.error = BIO_FALLBACK;
+            } else {
+                out_fd = openat(dir, n1, fl, (mode_t)(req.arg2 & HOST_FILE_PERMISSIONS));
+                if (out_fd < 0) rep.base.error = -errno;
+            }
         }
+    } else if (req.subop == BIO_OPEN_WHOLE) {
+        if (sizeof(req) + req.len1 != len || req.len2 != 0 || !valid_whole_path(d1, req.len1) || !valid_handle) {
+            rep.base.error = -LINUX_EACCES;
+        } else {
+            int dir = atomic_load_explicit(&broker.dir_fds[req.arg3], memory_order_acquire);
+            int dir_ro = (int)atomic_load_explicit(&broker.dir_ro[req.arg3], memory_order_acquire);
+            int fl = req.arg1 | O_CLOEXEC;
+            int wants_write = (fl & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) != 0;
+            if (dir < 0) {
+                rep.base.error = -LINUX_EBADF;
+            } else if (fl & (O_CREAT | O_EXCL)) {
+                rep.base.error = -LINUX_ENOSYS;
+            } else if (wants_write && dir_ro) {
+                rep.base.error = -LINUX_EROFS;
+            } else {
+                char path[4096];
+                memcpy(path, d1, req.len1);
+                path[req.len1] = '\0';
+                if (fl & (O_NONBLOCK | O_DIRECTORY | O_PATH)) {
+                    out_fd = broker_openat2(dir, path, fl);
+                    if (out_fd < 0) rep.base.error = -errno;
+                } else {
+                    out_fd = broker_openat2(dir, path, fl | O_NONBLOCK);
+                    if (out_fd < 0) {
+                        rep.base.error = errno == ENXIO ? -LINUX_ENOSYS : -errno;
+                    } else {
+                        struct stat st;
+                        if (fstat(out_fd, &st) || S_ISFIFO(st.st_mode) || S_ISCHR(st.st_mode)) {
+                            close(out_fd);
+                            out_fd = -1;
+                            rep.base.error = -LINUX_ENOSYS;
+                        } else {
+                            int setfl = fl & ~(O_CLOEXEC | O_NOFOLLOW | O_CREAT | O_EXCL | O_TRUNC | O_DIRECTORY | O_NOCTTY);
+                            (void)fcntl(out_fd, F_SETFL, setfl);
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        rep.base.error = -LINUX_EACCES;
     }
     int werr = posix_direct_write_all(fd, &rep, rep_size, out_fd >= 0 ? &out_fd : NULL, out_fd >= 0 ? 1 : 0);
     if (out_fd >= 0) close(out_fd);
@@ -2257,7 +2514,7 @@ static void attach_direct_channel(int64_t sender, int fd) {
         if (!shard->started) {
             pthread_attr_t attr;
             int has_attr = !pthread_attr_init(&attr);
-            if (has_attr) pthread_attr_setstacksize(&attr, 128 << 10);
+            if (has_attr) pthread_attr_setstacksize(&attr, 256 << 10);
             (void)posix_direct_shard_start(shard, serve_direct_bio, NULL, has_attr ? &attr : NULL);
             if (has_attr) pthread_attr_destroy(&attr);
         }

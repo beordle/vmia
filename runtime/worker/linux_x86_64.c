@@ -3517,6 +3517,8 @@ static const DirFsBrokerOps linux_dir_fs_broker = {
     .fchmod = linux_broker_fchmod,
     .forget_dir = linux_broker_forget_dir,
     .link_file = linux_broker_link_file,
+    .open_no_links = linux_broker_open_no_links,
+    .stat_whole = linux_broker_stat_whole,
 };
 
 static void enter_worker_cage(const RunSpec *spec, int restore) {

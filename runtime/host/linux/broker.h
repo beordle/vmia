@@ -83,6 +83,10 @@ void linux_broker_reap_sockets(Instance *instance);
 // (with zero direct path/socket syscalls) to execute dir_fd-relative single-component filesystem
 // ops and socket creation through the broker via SCM_RIGHTS.
 int linux_broker_openat(int dir_fd, const char *name, int flags, unsigned mode);
+int linux_broker_open_no_links(int dir_fd, const char *path, int flags);
+int linux_broker_stat_whole(int dir_fd, const char *path, int nofollow, void *stat_buf, size_t stat_size,
+                            unsigned char *owner_buf, size_t owner_cap, size_t *owner_len,
+                            char *link_buf, size_t link_cap, size_t *link_len);
 int linux_broker_fstatat(int dir_fd, const char *name, void *stat_buf, size_t stat_size, int flags);
 ssize_t linux_broker_readlinkat(int dir_fd, const char *name, char *out, size_t cap);
 int linux_broker_mkdirat(int dir_fd, const char *name, unsigned mode);
