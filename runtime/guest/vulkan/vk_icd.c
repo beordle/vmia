@@ -3761,17 +3761,18 @@ static void vkCmdCopyBufferToImage_impl(VmiaCmdBuf *cb, VkHandle64 src_h, VkHand
     uint32_t nreg = (cnt >= 1 && reg) ? cnt : 1u;
     for (uint32_t i = 0; i < nreg; ++i) {
         uint32_t w = dst->width, h = dst->height, bpr = dst->width * bpp;
-        uint32_t dst_x = 0, dst_y = 0, dst_z = 0, mip = 0, nlayers = 1u, img_h = 0;
+        uint32_t dst_x = 0, dst_y = 0, dst_z = 0, mip = 0, nlayers = 1u, img_h = 0, aspect_mask = 0;
         uint64_t buf_off = 0;
         if (cnt >= 1 && reg) {
             // VkBufferImageCopy (56 bytes): bufferOffset(0,u64), bufferRowLength(8,u32), bufferImageHeight(12,u32),
-            // mipLevel(20,u32), baseArrayLayer(24,u32), layerCount(28,u32), imageOffset(32,3*i32), imageExtent(44,3*u32)
+            // aspectMask(16,u32), mipLevel(20,u32), baseArrayLayer(24,u32), layerCount(28,u32), imageOffset(32,3*i32), imageExtent(44,3*u32)
             const unsigned char *r = (const unsigned char *)reg + (size_t)i * 56u;
             uint32_t row_len = 0, base_layer = 0, layer_cnt = 1u, ew = 0, eh = 0, ed = 1u;
             int32_t ox = 0, oy = 0, oz = 0;
             vk_memcpy(&buf_off, r + 0, 8);
             vk_memcpy(&row_len, r + 8, 4);
             vk_memcpy(&img_h, r + 12, 4);
+            vk_memcpy(&aspect_mask, r + 16, 4);
             vk_memcpy(&mip, r + 20, 4);
             vk_memcpy(&base_layer, r + 24, 4);
             vk_memcpy(&layer_cnt, r + 28, 4);
@@ -3783,12 +3784,13 @@ static void vkCmdCopyBufferToImage_impl(VmiaCmdBuf *cb, VkHandle64 src_h, VkHand
             vk_memcpy(&ed, r + 52, 4);
             if (ew) w = ew;
             if (eh) h = eh;
+            uint32_t eff_bpp = (aspect_mask == 4u && dst->format >= 127u && dst->format <= 130u) ? 1u : bpp;
             if (dst->format >= 131u && dst->format <= 146u) {
                 uint32_t blk_bytes = (dst->format <= 134u || dst->format == 139u || dst->format == 140u) ? 8u : 16u;
                 uint32_t bw = ((row_len ? row_len : w) + 3u) / 4u;
                 bpr = (bw ? bw : 1u) * blk_bytes;
             } else {
-                bpr = (row_len ? row_len : w) * bpp;
+                bpr = (row_len ? row_len : w) * eff_bpp;
             }
             dst_x = ox > 0 ? (uint32_t)ox : 0u;
             dst_y = oy > 0 ? (uint32_t)oy : 0u;
@@ -3796,6 +3798,7 @@ static void vkCmdCopyBufferToImage_impl(VmiaCmdBuf *cb, VkHandle64 src_h, VkHand
             nlayers = layer_cnt > ed ? layer_cnt : ed;
             if (nlayers == 0u || nlayers > 256u) nlayers = 1u;
         }
+        uint32_t is_stencil_copy = (aspect_mask == 4u && dst->format >= 127u && dst->format <= 130u) ? (1u << 24) : 0u;
         uint32_t rows_per_img = (dst->format >= 131u && dst->format <= 146u)
             ? (((img_h ? img_h : h) + 3u) / 4u)
             : (img_h ? img_h : h);
@@ -3813,7 +3816,7 @@ static void vkCmdCopyBufferToImage_impl(VmiaCmdBuf *cb, VkHandle64 src_h, VkHand
             op->img_dst_x = dst_x;
             op->img_dst_y = dst_y;
             op->img_dst_z = dst_z + layer;
-            op->img_mip = mip;
+            op->img_mip = mip | is_stencil_copy;
         }
     }
 }

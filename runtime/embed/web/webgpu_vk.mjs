@@ -518,6 +518,7 @@ export class WebGPUVk {
   #pendingReads = 0;
   #lastRenderedImgId = 0;
   #bindGroupCache = new Map(); // cacheKey -> GPUBindGroup
+  #pipeGen = 0;                // unique generation per GPURenderPipeline/GPUComputePipeline
   #blitPipelines = new Map();  // format -> GPURenderPipeline
   #readbackStageBuf = null;
   #readbackStageSize = 0;
@@ -1027,14 +1028,33 @@ export class WebGPUVk {
     const buf = this.#buffers.get(bufId);
     const img = this.#images.get(imgId);
     if (!buf || !img) return -22;
+    const isStencilOnlyCopy = (mipLevel & (1 << 24)) !== 0;
+    const rawMip = (mipLevel & 0xFFFFFF) >>> 0;
+    if (isStencilOnlyCopy) {
+      if (!img.format.includes('stencil')) return 0;
+      this.flushFrame();
+      const mip = Math.min(rawMip, Math.max(0, (img.mipLevelCount || 1) - 1));
+      const bpr = Math.max(bytesPerRow || 0, width);
+      const total = bpr * height;
+      const origin = [dstX >>> 0, dstY >>> 0, dstZ >>> 0];
+      if (buf.shadow && total <= buf.shadow.byteLength && typeof this.#device.queue.writeTexture === 'function') {
+        this.#device.queue.writeTexture(
+          {texture: img.texture, mipLevel: mip, origin, aspect: 'stencil-only'},
+          buf.shadow.subarray(0, total),
+          {bytesPerRow: bpr, rowsPerImage: height},
+          [width, height, 1],
+        );
+      }
+      return 0;
+    }
     if (img.format.startsWith('depth')) {
-      return this.#uploadDepthFromBuffer(buf, img, width, height, bytesPerRow, dstX >>> 0, dstY >>> 0, dstZ >>> 0, mipLevel >>> 0);
+      return this.#uploadDepthFromBuffer(buf, img, width, height, bytesPerRow, dstX >>> 0, dstY >>> 0, dstZ >>> 0, rawMip);
     }
     this.flushFrame();
     const is1D = img.dimension === '1d';
     const isBC = img.format.startsWith('bc');
     const h = is1D ? 1 : height;
-    const mip = Math.min(mipLevel >>> 0, Math.max(0, (img.mipLevelCount || 1) - 1));
+    const mip = Math.min(rawMip, Math.max(0, (img.mipLevelCount || 1) - 1));
     const origin = is1D ? [dstX >>> 0] : [dstX >>> 0, dstY >>> 0, dstZ >>> 0];
     if (isBC) {
       const blkBytes = (img.format.startsWith('bc1') || img.format.startsWith('bc4')) ? 8 : 16;
@@ -1767,6 +1787,8 @@ export class WebGPUVk {
     let splitStencilBack = null;
     if (dsFormat) {
       const dsHasDepth = dsFormat.startsWith('depth');
+      const initTopo = vkTopologyToWebGPU(desc.topology ?? 3);
+      const allowDepthBias = !desc.polygonModeLine && (initTopo === 'triangle-list' || initTopo === 'triangle-strip');
       const depthCompare = desc.depthTest
         ? (desc.depthCompareOp != null ? vkCompareOpToWebGPU(desc.depthCompareOp) : 'less-equal')
         : 'always';
@@ -1776,8 +1798,8 @@ export class WebGPUVk {
           depthWriteEnabled: Boolean(desc.depthWrite),
           depthCompare,
         } : {}),
-        ...(desc.depthBiasConst ? {depthBias: Math.round(desc.depthBiasConst)} : {}),
-        ...(desc.depthBiasSlope ? {depthBiasSlopeScale: desc.depthBiasSlope} : {}),
+        ...(allowDepthBias && desc.depthBiasConst ? {depthBias: Math.round(desc.depthBiasConst)} : {}),
+        ...(allowDepthBias && desc.depthBiasSlope ? {depthBiasSlopeScale: desc.depthBiasSlope} : {}),
       };
       if (desc.stencilEnable && dsFormat.includes('stencil')) {
         const mkFace = f => ({
@@ -1970,8 +1992,8 @@ export class WebGPUVk {
           if (ty.startsWith('texture_depth_')) depthTexBindings.add(`${m[1]}:${m[2]}`);
           if (ty.includes('<u32>') || ty.includes('uint,')) uintTexBindings.add(`${m[1]}:${m[2]}`);
           if (ty.includes('<i32>') || ty.includes('sint,')) sintTexBindings.add(`${m[1]}:${m[2]}`);
-          const dim = ty.startsWith('texture_cube_array') ? 'cube-array'
-            : ty.startsWith('texture_cube') ? 'cube'
+          const dim = ty.startsWith('texture_cube_array') || ty.startsWith('texture_depth_cube_array') ? 'cube-array'
+            : ty.startsWith('texture_cube') || ty.startsWith('texture_depth_cube') ? 'cube'
             : ty.startsWith('texture_2d_array') || ty.startsWith('texture_depth_2d_array') ? '2d-array'
             : ty.startsWith('texture_3d') ? '3d' : '2d';
           texDims.set(`${m[1]}:${m[2]}`, dim);
@@ -1997,7 +2019,7 @@ export class WebGPUVk {
     const constAlphaColor = Boolean(desc.blendStates && desc.blendStates.some(bs => bs && bs.blendEnable &&
       (bs.srcColorFactor === 12 || bs.srcColorFactor === 13 || bs.dstColorFactor === 12 || bs.dstColorFactor === 13)));
     this.#pipelines.set(id, {
-      id, pipeline, backFacePipeline, splitStencilBack, kind: 'graphics', usedBindings, texDims, depthTexBindings, uintTexBindings, sintTexBindings, cmpSampBindings, arrayLenStorageBindings, writableStorageBindings, storageTexBindings,
+      id, gen: ++this.#pipeGen, pipeline, backFacePipeline, splitStencilBack, kind: 'graphics', usedBindings, texDims, depthTexBindings, uintTexBindings, sintTexBindings, cmpSampBindings, arrayLenStorageBindings, writableStorageBindings, storageTexBindings,
       strictBindings: Boolean(vs.fromSpirv || (fs && fs.fromSpirv)),
       isTriangleFan,
       flatLastMode,
@@ -2510,14 +2532,20 @@ export class WebGPUVk {
       const ff = primitive.frontFace === 'cw' ? 'ccw' : 'cw';
       primitive = {...primitive, frontFace: ff};
     }
+    const isTriTopo = primitive.topology === 'triangle-list' || primitive.topology === 'triangle-strip';
     let depthStencil = p.pipeDesc.depthStencil;
-    if (db) {
+    if (db && isTriTopo) {
       depthStencil = {
         ...depthStencil,
         depthBias: Math.round(db.c),
         depthBiasSlopeScale: db.s,
         ...(db.clamp ? {depthBiasClamp: db.clamp} : {}),
       };
+    } else if (!isTriTopo && depthStencil && (depthStencil.depthBias || depthStencil.depthBiasSlopeScale || depthStencil.depthBiasClamp)) {
+      depthStencil = {...depthStencil};
+      delete depthStencil.depthBias;
+      delete depthStencil.depthBiasSlopeScale;
+      delete depthStencil.depthBiasClamp;
     }
     if (attKey) {
       if (fragment) {
@@ -2573,7 +2601,7 @@ export class WebGPUVk {
             : depthStencil,
         })
       : null;
-    variant = {...p, id: `${p.id}:${key}`, pipeline: activePipe, backFacePipeline: activeBackPipe, usedBindings, ptExpanded: Boolean(needPt && p.ptVsMod)};
+    variant = {...p, id: `${p.id}:${key}`, gen: ++this.#pipeGen, pipeline: activePipe, backFacePipeline: activeBackPipe, usedBindings, ptExpanded: Boolean(needPt && p.ptVsMod)};
     p.variants.set(key, variant);
     return variant;
   }
@@ -3454,7 +3482,7 @@ export class WebGPUVk {
       if (!grp.active) {
         grp.active = true;
         grp.entries.length = 0;
-        grp.key = `${pipeObj.id}:${g}`;
+        grp.key = `${pipeObj.gen ?? pipeObj.id}:${g}`;
         activeGroups.push(g);
       }
       const entries = grp.entries;
@@ -3792,7 +3820,7 @@ export class WebGPUVk {
     }
     for (let g = 0; g < maxActiveGroup; ++g) {
       if (this.#bgGroupPool[g] && this.#bgGroupPool[g].active) continue;
-      const emptyKey = `${pipeObj.id}|E${g}`;
+      const emptyKey = `${pipeObj.gen ?? pipeObj.id}|E${g}`;
       let bg = this.#bindGroupCache.get(emptyKey);
       if (!bg) {
         try {
@@ -4131,7 +4159,7 @@ export class WebGPUVk {
         this.#activePass.setStencilReference(this.#pendingStencilRefBack);
       }
       if (pipeObj.usedBindings?.size) {
-        this.#bindGraphicsResources(this.#activePass, {...pipeObj, id: `${pipeObj.id}:back`, pipeline: pipeObj.backFacePipeline}, drawBindings);
+        this.#bindGraphicsResources(this.#activePass, {...pipeObj, id: `${pipeObj.id}:back`, gen: `${pipeObj.gen ?? pipeObj.id}:back`, pipeline: pipeObj.backFacePipeline}, drawBindings);
       }
       this.#ensureOccQueryActive();
     this.#activePass.draw(vertexCount, instanceCount, firstVertex, firstInstance);
@@ -4335,7 +4363,7 @@ export class WebGPUVk {
         this.#activePass.setStencilReference(this.#pendingStencilRefBack);
       }
       if (pipeObj.usedBindings?.size) {
-        this.#bindGraphicsResources(this.#activePass, {...pipeObj, id: `${pipeObj.id}:back`, pipeline: pipeObj.backFacePipeline}, drawBindings);
+        this.#bindGraphicsResources(this.#activePass, {...pipeObj, id: `${pipeObj.id}:back`, gen: `${pipeObj.gen ?? pipeObj.id}:back`, pipeline: pipeObj.backFacePipeline}, drawBindings);
       }
       this.#ensureOccQueryActive();
     this.#activePass.drawIndexed(indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
@@ -4607,11 +4635,28 @@ export class WebGPUVk {
         }
       }
     }
-    this.#pipelines.set(id, {id, pipeline, kind: 'compute', usedBindings, texDims, uintTexBindings, sintTexBindings, arrayLenStorageBindings, storageTexBindings, strictBindings: Boolean(sh.fromSpirv)});
+    this.#pipelines.set(id, {id, gen: ++this.#pipeGen, pipeline, kind: 'compute', usedBindings, texDims, uintTexBindings, sintTexBindings, arrayLenStorageBindings, storageTexBindings, strictBindings: Boolean(sh.fromSpirv)});
     return 0;
   }
 
-  destroyPipeline(id) { this.#pipelines.delete(id); }
+  destroyPipeline(id) {
+    const p = this.#pipelines.get(id);
+    if (p) {
+      if (p.gen != null) {
+        this.#evictBindGroups(`${p.gen}:`);
+        this.#evictBindGroups(`${p.gen}|`);
+      }
+      if (p.variants) {
+        for (const v of p.variants.values()) {
+          if (v.gen != null) {
+            this.#evictBindGroups(`${v.gen}:`);
+            this.#evictBindGroups(`${v.gen}|`);
+          }
+        }
+      }
+      this.#pipelines.delete(id);
+    }
+  }
 
   dispatch(pipeId, gx, gy, gz, bindings, wake = null) {
     const p = this.#pipelines.get(pipeId);
