@@ -3050,20 +3050,23 @@ export class WebGPUVk {
     }
     const src = this.#images.get(srcId), dst = this.#images.get(dstId);
     if (!src || !dst) return -22;
-    const filt = filter & 0xFF;
-    const srcMip = Math.min((filter >>> 8) & 0xFF, Math.max(0, (src.mipLevelCount || 1) - 1));
-    const dstMip = Math.min((filter >>> 16) & 0xFF, Math.max(0, (dst.mipLevelCount || 1) - 1));
+    const is3dSlice = ((filter & (1 << 20)) !== 0) && src.is3D && dst.is3D;
+    const filt = is3dSlice ? (filter & 3) : (filter & 0xFF);
+    const srcMip = Math.min((filter >>> 8) & (is3dSlice ? 0xF : 0xFF), Math.max(0, (src.mipLevelCount || 1) - 1));
+    const dstMip = Math.min((filter >>> 16) & (is3dSlice ? 0xF : 0xFF), Math.max(0, (dst.mipLevelCount || 1) - 1));
     const srcMaxZ = src.is3D ? Math.max(1, (src.arrayLayers || 1) >>> srcMip) : (src.arrayLayers || 1);
     const dstMaxZ = dst.is3D ? Math.max(1, (dst.arrayLayers || 1) >>> dstMip) : (dst.arrayLayers || 1);
-    const srcLayer = Math.min((filter >>> 24) & 0xF, Math.max(0, srcMaxZ - 1));
-    const dstLayer = Math.min((filter >>> 28) & 0xF, Math.max(0, dstMaxZ - 1));
+    const srcLayer = is3dSlice ? 0 : Math.min((filter >>> 24) & 0xF, Math.max(0, srcMaxZ - 1));
+    const dstLayer = is3dSlice
+      ? Math.min((((filter >>> 28) & 0xF) | (((filter >>> 21) & 3) << 4)), Math.max(0, dstMaxZ - 1))
+      : Math.min((filter >>> 28) & 0xF, Math.max(0, dstMaxZ - 1));
     const sw = Math.max(1, src.width >>> srcMip), sh = Math.max(1, src.height >>> srcMip);
     const dw = Math.max(1, dst.width >>> dstMip), dh = Math.max(1, dst.height >>> dstMip);
     this.endRenderPass();
     if (!this.#activeEnc) this.#activeEnc = this.#device.createCommandEncoder();
     // Fast path: 1:1 non-flipped same-format copy (supports sub-rects and integer/depth formats)
     const cw = sx1 - sx0, ch = sy1 - sy0;
-    if (src.sampleCount === 1 && dst.sampleCount === 1 && src.format === dst.format &&
+    if (!is3dSlice && src.sampleCount === 1 && dst.sampleCount === 1 && src.format === dst.format &&
         sx0 >= 0 && sy0 >= 0 && dx0 >= 0 && dy0 >= 0 && cw > 0 && ch > 0 &&
         (dx1 - dx0) === cw && (dy1 - dy0) === ch &&
         sx0 + cw <= sw && sy0 + ch <= sh && dx0 + cw <= dw && dy0 + ch <= dh &&
@@ -3204,11 +3207,14 @@ export class WebGPUVk {
     const vw = Math.min(dw - vx, Math.abs(dx1 - dx0)), vh = Math.min(dh - vy, Math.abs(dy1 - dy0));
     if (is3D) {
       const dstDepth = Math.max(1, (dst.arrayLayers || 1) >>> dstMip);
-      for (let dz = 0; dz < dstDepth; ++dz) {
+      const zStart = is3dSlice ? dstLayer : 0;
+      const zEnd = is3dSlice ? Math.min(dstDepth, dstLayer + 1) : dstDepth;
+      const explicitZNorm = is3dSlice ? ((((filter >>> 2) & 0x3F) | (((filter >>> 12) & 0xF) << 6)) / 1023.0) : null;
+      for (let dz = zStart; dz < zEnd; ++dz) {
         const ubo = this.#device.createBuffer({size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST});
         this.#device.queue.writeBuffer(ubo, 0, new Float32Array([
           flipX ? u1 : u0, flipY ? v1 : v0, flipX ? u0 : u1, flipY ? v0 : v1,
-          (dz + 0.5) / dstDepth, 0, 0, 0,
+          explicitZNorm !== null ? explicitZNorm : ((dz + 0.5) / dstDepth), 0, 0, 0,
         ]));
         const bg = this.#device.createBindGroup({
           layout: pipe.getBindGroupLayout(0),
@@ -3221,7 +3227,10 @@ export class WebGPUVk {
         const pass = this.#activeEnc.beginRenderPass({
           colorAttachments: [{view: dstView, depthSlice: dz, loadOp: 'load', storeOp: 'store'}],
         });
-        if (vw > 0 && vh > 0 && typeof pass.setViewport === 'function') pass.setViewport(vx, vy, vw, vh, 0, 1);
+        if (vw > 0 && vh > 0) {
+          if (typeof pass.setViewport === 'function') pass.setViewport(vx, vy, vw, vh, 0, 1);
+          if (typeof pass.setScissorRect === 'function') pass.setScissorRect(vx, vy, vw, vh);
+        }
         pass.setPipeline(pipe);
         pass.setBindGroup(0, bg);
         pass.draw(3, 1, 0, 0);
@@ -3231,6 +3240,7 @@ export class WebGPUVk {
         }
       }
       this.#lastRenderedImgId = dstId;
+      this.#pendingBlitFlush = true;
       return 0;
     }
     const uvRect = new Float32Array([flipX ? u1 : u0, flipY ? v1 : v0, flipX ? u0 : u1, flipY ? v0 : v1]);

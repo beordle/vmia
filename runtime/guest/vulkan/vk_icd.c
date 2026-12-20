@@ -330,7 +330,7 @@ typedef struct {
 
 struct VmiaImage {
     uint32_t id;
-    uint32_t width, height, format, usage, tiling;
+    uint32_t width, height, depth, is_3d, format, usage, tiling;
     int gpu_dirty;
     VmiaMemory *bound_mem;
     uint64_t bound_offset;
@@ -2877,6 +2877,8 @@ static VkResult vkCreateImage_impl(VmiaDevice *d, const void *ci_raw, const void
     img->id = d->inst->transport.next_id++;
     img->width = w ? w : 1;
     img->height = h ? h : 1;
+    img->depth = depth ? depth : 1;
+    img->is_3d = (img_type == 2u) ? 1u : 0u;
     img->format = fmt;
     img->usage = usage;
     img->tiling = tiling;
@@ -3781,6 +3783,41 @@ static void vkCmdBlitImage_impl(VmiaCmdBuf *cb, VkHandle64 src_h, uint32_t src_l
         int32_t so[6], doff[6];
         vk_memcpy(so, reg + 16, 24);
         vk_memcpy(doff, reg + 56, 24);
+        if (src->is_3d && dst->is_3d) {
+            uint32_t s_depth = src->depth >> src_mip; if (!s_depth) s_depth = 1u;
+            uint32_t d_depth = dst->depth >> dst_mip; if (!d_depth) d_depth = 1u;
+            int32_t dz_min = doff[2] < doff[5] ? doff[2] : doff[5];
+            int32_t dz_max = doff[2] > doff[5] ? doff[2] : doff[5];
+            if (dz_min < 0) dz_min = 0;
+            if (dz_max > (int32_t)d_depth) dz_max = (int32_t)d_depth;
+            int32_t dz_span = doff[5] - doff[2];
+            for (int32_t dz = dz_min; dz < dz_max; ++dz) {
+                float t = dz_span ? (((float)dz + 0.5f - (float)doff[2]) / (float)dz_span) : 0.5f;
+                float sz_norm = ((float)so[2] + t * (float)(so[5] - so[2])) / (float)s_depth;
+                if (sz_norm < 0.0f) sz_norm = 0.0f;
+                if (sz_norm > 1.0f) sz_norm = 1.0f;
+                uint32_t sz_q = (uint32_t)(sz_norm * 1023.0f + 0.5f);
+                if (sz_q > 1023u) sz_q = 1023u;
+                VmiaRecordedOp *op = cb_push_op(cb);
+                if (!op) return;
+                op->kind = 11;
+                op->src_id = src->id;
+                op->dst_id = dst->id;
+                op->gx = (filter & 3u)
+                    | ((sz_q & 0x3Fu) << 2)
+                    | ((src_mip & 0xFu) << 8)
+                    | (((sz_q >> 6) & 0xFu) << 12)
+                    | ((dst_mip & 0xFu) << 16)
+                    | (1u << 20)
+                    | ((((uint32_t)dz >> 4) & 3u) << 21)
+                    | (((uint32_t)dz & 0xFu) << 28);
+                op->blit_rect[0] = so[0]; op->blit_rect[1] = so[1];
+                op->blit_rect[2] = so[3]; op->blit_rect[3] = so[4];
+                op->blit_rect[4] = doff[0]; op->blit_rect[5] = doff[1];
+                op->blit_rect[6] = doff[3]; op->blit_rect[7] = doff[4];
+            }
+            continue;
+        }
         for (uint32_t l = 0; l < lcnt; ++l) {
             VmiaRecordedOp *op = cb_push_op(cb);
             if (!op) return;
