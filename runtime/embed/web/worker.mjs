@@ -244,7 +244,17 @@ async function createCosRangeReader(rawUrl) {
       return -5;
     }
   };
-  const reader = {url, size, etag, stats, readRangeSync, close: () => {}, lazy: true};
+  const readRangeAsync = async (offset, length) => {
+    const headers = {Range: `bytes=${offset}-${offset + length - 1}`};
+    if (etag) headers['If-Match'] = etag;
+    const res = await fetch(url, {headers, cache: 'no-store'});
+    if (res.status !== 206 && res.status !== 200) throw new Error(`${rawUrl}: HTTP ${res.status}`);
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    stats.reqs++;
+    stats.bytes += bytes.length;
+    return bytes;
+  };
+  const reader = {url, size, etag, stats, readRangeSync, readRangeAsync, close: () => {}, lazy: true};
   rangeReaders.push(reader);
   return reader;
 }
@@ -510,8 +520,8 @@ onmessage = async ({data}) => {
     trail('vmia.wasm instantiated');
     if (useLazyRoot) {
       const rootReader = await createCosRangeReader(rootfsPath);
-      vmia.imageSource('rootfs', rootReader.size, rootReader.readRangeSync, rootReader.url);
-      trail(`lazy COS rootfs mounted (${rootfsPath}, 1 MiB Range blocks)`);
+      await vmia.imageSourceAsync('rootfs', rootReader.size, rootReader.readRangeAsync, {url: rootReader.url});
+      trail(`lazy COS rootfs mounted (${rootfsPath}, async 1 MiB Range blocks)`);
     } else {
       await takeRoot(pack);
     }

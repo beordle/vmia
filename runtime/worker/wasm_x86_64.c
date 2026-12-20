@@ -179,6 +179,8 @@ typedef struct WasmThread {
     // The system call the last slice parked in (its registers in `regs`), made again next.
     int parked;
     int lazy_retry;    // syscall touched a missing async lazy page; replay once JS fetch finishes
+    int io_parked;     // thread parked on worker.io_seq for async snapshot/rootfs block fetch
+    uint32_t io_seq_seen;
     GuestSyscall call;
     GuestContext regs;
     int held;          // the last slice held at a safe point (kernel_signal_hold): asks again next
@@ -319,7 +321,8 @@ static struct {
     WasmSnapshotLazyHost lazy_host;
     WasmSnapshotImportSource lazy_src;
     int lazy_active;
-    int lazy_pending; // async snapshot_read returned -LINUX_EAGAIN; yield INSTANCE_STEP_WAIT until JS resumes
+    int lazy_pending; // async snapshot_read or image_read returned -LINUX_EAGAIN
+    _Atomic uint32_t io_seq; // bumped by vmia_lazy_resume() to wake threads parked on async block I/O
     size_t lazy_head_cap; // optional cap for kernel_snapshot_restore_source offset-0 read (0 = 1 MiB default)
     char lazy_primary_url[1024];
     char lazy_primary_etag[256];
@@ -2821,6 +2824,15 @@ static void call_from_regs(WasmThread *t) {
     else nommu_x86_call_from_regs(&t->s, &t->regs, &t->call);
 }
 
+static int park_on_async_io(WasmThread *t) {
+    worker.lazy_pending = 0;
+    t->io_parked = 1;
+    int was_open = kernel_park_open(&t->task);
+    kernel_park_hold_word_uninterruptible(&t->task, NULL, NULL, &worker.io_seq, t->io_seq_seen, -1);
+    kernel_park_close(&t->task, was_open);
+    return KERNEL_SLICE_PARKED;
+}
+
 // The thread's system call, made or made again: how the slice ends, or -1 when it goes on.
 static int system_call(WasmThread *t) {
     KernelTask *task = &t->task;
@@ -2829,7 +2841,7 @@ static int system_call(WasmThread *t) {
     if (worker.lazy_pending && !result.exited) {
         kernel_lock_release(task);
         t->lazy_retry = 1;
-        return KERNEL_SLICE_YIELD;
+        return park_on_async_io(t);
     }
     if (result.value == KERNEL_PARK && !result.exited) {
         t->parked = 1;
@@ -3065,6 +3077,11 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
         return KERNEL_SLICE_YIELD;
     }
     int64_t began = kernel_clock_monotonic_ns();
+    t->io_seq_seen = atomic_load_explicit(&worker.io_seq, memory_order_acquire);
+    if (t->io_parked) {
+        t->io_parked = 0;
+        kernel_park_settle(&t->task);
+    }
     int end = -1;
     if (t->lazy_retry) {
         t->lazy_retry = 0;
@@ -3250,6 +3267,7 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
         }
         if (end < 0 && wasm_host_kicked(&t->host)) end = safe_point(t, NULL, 0);
     }
+    if (end < 0 && worker.lazy_pending) end = park_on_async_io(t);
     if (end != KERNEL_SLICE_GONE) t->host.cpu_ns += (uint64_t)(kernel_clock_monotonic_ns() - began);
     kernel_current = NULL;
     return end < 0 ? KERNEL_SLICE_YIELD : (KernelSliceEnd)end;
@@ -4142,7 +4160,9 @@ WASM_IMPORT("image_read") int32_t wasm_image_read_import(uint64_t offset, uint32
 
 static int wasm_image_range_read_cb(void *ctx, uint64_t offset, size_t length, void *out) {
     (void)ctx;
-    return wasm_image_read_import(offset, (uint32_t)length, out);
+    int err = wasm_image_read_import(offset, (uint32_t)length, out);
+    if (err == -LINUX_EAGAIN) worker.lazy_pending = 1;
+    return err;
 }
 
 // Registers a lazy random-access rootfs image (bytes == NULL; fetched on demand via image_read).
@@ -4471,7 +4491,10 @@ static int wasm_open_base_source(void *host, const char *url, const char *etag,
     return 0;
 }
 
-WASM_EXPORT("vmia_lazy_resume") void vmia_lazy_resume(void) { worker.lazy_pending = 0; }
+WASM_EXPORT("vmia_lazy_resume") void vmia_lazy_resume(void) {
+    worker.lazy_pending = 0;
+    atomic_fetch_add_explicit(&worker.io_seq, 1, memory_order_release);
+}
 
 WASM_EXPORT("vmia_lazy_step") int vmia_lazy_step(void) {
     if (!worker.started) return -LINUX_EAGAIN;
