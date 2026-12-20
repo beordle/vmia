@@ -4302,12 +4302,272 @@ fn lower_find_msb_sign_spirv(spv_bytes: &[u8]) -> Option<Vec<u8>> {
     Some(out_bytes)
 }
 
+/// Lower std140 `matCx2` (`MatrixStride = 16`, `ColMajor`, `rows == 2`, `columns` in `2..=4`)
+/// struct members into `array<vec4<f32>, C>` (`ArrayStride = 16`) in SPIR-V so Naga v24's SPIR-V
+/// frontend does not reject them with `UnsupportedMatrixStride { stride: 16, columns, rows: 2, width: 4 }`.
+fn lower_std140_matcx2_spirv(spv_bytes: &[u8]) -> Option<Vec<u8>> {
+    use std::collections::HashSet;
+    if spv_bytes.len() < 20 || spv_bytes.len() % 4 != 0 {
+        return None;
+    }
+    let words: Vec<u32> = spv_bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    if words[0] != 0x07230203 {
+        return None;
+    }
+    let mut f32_tys: HashSet<u32> = HashSet::new();
+    let mut f32_ty: Option<u32> = None;
+    let mut u32_ty: Option<u32> = None;
+    let mut vec2f_tys: HashSet<u32> = HashSet::new();
+    let mut vec4f_ty: Option<u32> = None;
+    let mut mat_info: HashMap<u32, (u32, u32)> = HashMap::new(); // mat_ty -> (col_vec2_ty, cols)
+    let mut struct_members: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut arr_elem: HashMap<u32, u32> = HashMap::new();
+    let mut ptr_info: HashMap<u32, (u32, u32)> = HashMap::new(); // ptr_ty -> (sc, pointee_ty)
+    let mut var_ty: HashMap<u32, u32> = HashMap::new(); // var_id -> ptr_ty
+    let mut const_u32: HashMap<u32, u32> = HashMap::new();
+    let mut mat_stride16: HashSet<(u32, u32)> = HashSet::new();
+    let mut row_major: HashSet<(u32, u32)> = HashSet::new();
+    let mut next_id = words[3];
+    let mut i = 5usize;
+    while i < words.len() {
+        let wc = (words[i] >> 16) as usize;
+        let op = words[i] & 0xffff;
+        if wc == 0 || i + wc > words.len() { return None; }
+        match op {
+            21 if wc >= 4 && words[i + 2] == 32 && words[i + 3] == 0 => {
+                if u32_ty.is_none() { u32_ty = Some(words[i + 1]); }
+            }
+            22 if wc >= 3 && words[i + 2] == 32 => {
+                f32_tys.insert(words[i + 1]);
+                if f32_ty.is_none() { f32_ty = Some(words[i + 1]); }
+            }
+            23 if wc >= 4 => {
+                if f32_tys.contains(&words[i + 2]) {
+                    if words[i + 3] == 2 { vec2f_tys.insert(words[i + 1]); }
+                    else if words[i + 3] == 4 && vec4f_ty.is_none() { vec4f_ty = Some(words[i + 1]); }
+                }
+            }
+            24 if wc >= 4 => {
+                if vec2f_tys.contains(&words[i + 2]) && (2..=4).contains(&words[i + 3]) {
+                    mat_info.insert(words[i + 1], (words[i + 2], words[i + 3]));
+                }
+            }
+            28 | 29 if wc >= 3 => { arr_elem.insert(words[i + 1], words[i + 2]); }
+            30 if wc >= 2 => { struct_members.insert(words[i + 1], words[i + 2..i + wc].to_vec()); }
+            32 if wc >= 4 => { ptr_info.insert(words[i + 1], (words[i + 2], words[i + 3])); }
+            43 if wc >= 4 => { const_u32.insert(words[i + 2], words[i + 3]); }
+            59 if wc >= 4 => { var_ty.insert(words[i + 2], words[i + 1]); }
+            72 if wc >= 4 => {
+                let st = words[i + 1];
+                let mi = words[i + 2];
+                let dec = words[i + 3];
+                if dec == 7 && wc >= 5 && words[i + 4] == 16 { mat_stride16.insert((st, mi)); }
+                else if dec == 4 { row_major.insert((st, mi)); }
+            }
+            _ => {}
+        }
+        i += wc;
+    }
+    // Collect (struct_ty, member_idx) -> (mat_ty, col_vec2_ty, cols)
+    let mut patched: HashMap<(u32, u32), (u32, u32, u32)> = HashMap::new();
+    for &(st, mi) in &mat_stride16 {
+        if row_major.contains(&(st, mi)) { continue; }
+        if let Some(mems) = struct_members.get(&st) {
+            if let Some(&mty) = mems.get(mi as usize) {
+                if let Some(&(v2_ty, cols)) = mat_info.get(&mty) {
+                    patched.insert((st, mi), (mty, v2_ty, cols));
+                }
+            }
+        }
+    }
+    if patched.is_empty() { return None; }
+    let f32_id = f32_ty?;
+    let mut extra_decs: Vec<u32> = Vec::new();
+    let mut extra_types: Vec<u32> = Vec::new();
+    // Always synthesize fresh u32/vec4f types inside extra_types (depending only on f32_id,
+    // which precedes OpTypeStruct) so inserting extra_types before OpTypeStruct never forward-refs.
+    let u32_id = next_id; next_id += 1;
+    extra_types.extend_from_slice(&[(4 << 16) | 21, u32_id, 32, 0]);
+    let vec4f_id = next_id; next_id += 1;
+    extra_types.extend_from_slice(&[(4 << 16) | 23, vec4f_id, f32_id, 4]);
+    let mut arr_vec4_tys: HashMap<u32, u32> = HashMap::new(); // cols -> array<vec4f, cols>
+    for &(_, _, cols) in patched.values() {
+        if !arr_vec4_tys.contains_key(&cols) {
+            let c_id = next_id; next_id += 1;
+            let a_id = next_id; next_id += 1;
+            extra_types.extend_from_slice(&[(4 << 16) | 43, u32_id, c_id, cols]);
+            extra_types.extend_from_slice(&[(4 << 16) | 28, a_id, vec4f_id, c_id]);
+            extra_decs.extend_from_slice(&[(4 << 16) | 71, a_id, 6, 16]); // OpDecorate ArrayStride 16
+            arr_vec4_tys.insert(cols, a_id);
+        }
+    }
+    // Pre-scan AccessChains to know which (sc, cols) pointer types and (sc) vec4f pointer types are needed.
+    let mut ptr_arr_tys: HashMap<(u32, u32), u32> = HashMap::new();
+    let mut ptr_vec4_tys: HashMap<u32, u32> = HashMap::new();
+    let mut ac_mat_ptrs: HashMap<u32, (u32, u32, u32, u32, u32)> = HashMap::new(); // res_id -> (new_ptr_ty, mat_ty, arr_ty, v2_ty, cols)
+    let mut ac_col_ptrs: HashMap<u32, (u32, u32)> = HashMap::new(); // res_id -> (new_ptr_ty, v2_ty)
+    let mut val_ptr_ty: HashMap<u32, u32> = var_ty.clone();
+    let mut k = 5usize;
+    while k < words.len() {
+        let wc = (words[k] >> 16) as usize;
+        let op = words[k] & 0xffff;
+        if (op == 65 || op == 66) && wc >= 5 {
+            let res_ptr_ty = words[k + 1];
+            let res_id = words[k + 2];
+            let base_id = words[k + 3];
+            let idxs = &words[k + 4..k + wc];
+            val_ptr_ty.insert(res_id, res_ptr_ty);
+            if let Some(&bptr) = val_ptr_ty.get(&base_id) {
+                if let Some(&(sc, mut cur_ty)) = ptr_info.get(&bptr) {
+                    for (step, &idx_id) in idxs.iter().enumerate() {
+                        if let Some(mems) = struct_members.get(&cur_ty) {
+                            if let Some(&mi) = const_u32.get(&idx_id) {
+                                if let Some(&(mat_ty, v2_ty, cols)) = patched.get(&(cur_ty, mi)) {
+                                    let rem = idxs.len() - 1 - step;
+                                    if rem == 0 {
+                                        let arr_ty = arr_vec4_tys[&cols];
+                                        let npt = *ptr_arr_tys.entry((sc, cols)).or_insert_with(|| {
+                                            let id = next_id; next_id += 1;
+                                            extra_types.extend_from_slice(&[(4 << 16) | 32, id, sc, arr_ty]);
+                                            id
+                                        });
+                                        ac_mat_ptrs.insert(res_id, (npt, mat_ty, arr_ty, v2_ty, cols));
+                                    } else if rem == 1 {
+                                        let npt = *ptr_vec4_tys.entry(sc).or_insert_with(|| {
+                                            let id = next_id; next_id += 1;
+                                            extra_types.extend_from_slice(&[(4 << 16) | 32, id, sc, vec4f_id]);
+                                            id
+                                        });
+                                        ac_col_ptrs.insert(res_id, (npt, v2_ty));
+                                    }
+                                    break;
+                                }
+                                if let Some(&mty) = mems.get(mi as usize) { cur_ty = mty; continue; }
+                            }
+                            break;
+                        } else if let Some(&ety) = arr_elem.get(&cur_ty) {
+                            cur_ty = ety;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        k += wc;
+    }
+    let mut out_words: Vec<u32> = Vec::with_capacity(words.len() + 128);
+    out_words.extend_from_slice(&words[..5]);
+    let mut inserted_decs = false;
+    let mut inserted_types = false;
+    let mut j = 5usize;
+    while j < words.len() {
+        let wc = (words[j] >> 16) as usize;
+        let op = words[j] & 0xffff;
+        if op == 72 && wc >= 4 {
+            let st = words[j + 1];
+            let mi = words[j + 2];
+            let dec = words[j + 3];
+            if patched.contains_key(&(st, mi)) && (dec == 5 || dec == 7) {
+                // Strip ColMajor (5) and MatrixStride (7) on lowered matCx2 member
+                j += wc;
+                continue;
+            }
+        }
+        if !inserted_decs && matches!(op, 19..=39 | 41..=54 | 59) {
+            out_words.extend_from_slice(&extra_decs);
+            inserted_decs = true;
+        }
+        if !inserted_types && op == 30 && patched.keys().any(|&(st, _)| st == words[j + 1]) {
+            // Insert arr_vec4_tys and pointer types BEFORE the first patched OpTypeStruct
+            out_words.extend_from_slice(&extra_types);
+            inserted_types = true;
+        }
+        if !inserted_types && op == 54 {
+            out_words.extend_from_slice(&extra_types);
+            inserted_types = true;
+        }
+        if op == 30 && wc >= 2 {
+            let st = words[j + 1];
+            if patched.keys().any(|&(s, _)| s == st) {
+                let mut inst = words[j..j + wc].to_vec();
+                for mi in 0..(wc - 2) {
+                    if let Some(&(_, _, cols)) = patched.get(&(st, mi as u32)) {
+                        inst[2 + mi] = arr_vec4_tys[&cols];
+                    }
+                }
+                out_words.extend_from_slice(&inst);
+                j += wc;
+                continue;
+            }
+        }
+        if (op == 65 || op == 66) && wc >= 5 {
+            let res_id = words[j + 2];
+            if let Some(&(npt, ..)) = ac_mat_ptrs.get(&res_id) {
+                let mut inst = words[j..j + wc].to_vec();
+                inst[1] = npt;
+                out_words.extend_from_slice(&inst);
+                j += wc;
+                continue;
+            }
+            if let Some(&(npt, _)) = ac_col_ptrs.get(&res_id) {
+                let mut inst = words[j..j + wc].to_vec();
+                inst[1] = npt;
+                out_words.extend_from_slice(&inst);
+                j += wc;
+                continue;
+            }
+        }
+        if op == 61 && wc >= 4 {
+            let res_id = words[j + 2];
+            let ptr_id = words[j + 3];
+            if let Some(&(_, mat_ty, arr_ty, v2_ty, cols)) = ac_mat_ptrs.get(&ptr_id) {
+                let tmp_arr = next_id; next_id += 1;
+                out_words.extend_from_slice(&[(4 << 16) | 61, arr_ty, tmp_arr, ptr_id]);
+                let mut col_ids = Vec::with_capacity(cols as usize);
+                for c in 0..cols {
+                    let v4_id = next_id; next_id += 1;
+                    let v2_id = next_id; next_id += 1;
+                    out_words.extend_from_slice(&[(5 << 16) | 81, vec4f_id, v4_id, tmp_arr, c]);
+                    out_words.extend_from_slice(&[(7 << 16) | 79, v2_ty, v2_id, v4_id, v4_id, 0, 1]);
+                    col_ids.push(v2_id);
+                }
+                let mut cc = vec![(((3 + cols) << 16) | 80), mat_ty, res_id];
+                cc.extend_from_slice(&col_ids);
+                out_words.extend_from_slice(&cc);
+                j += wc;
+                continue;
+            }
+            if let Some(&(_, v2_ty)) = ac_col_ptrs.get(&ptr_id) {
+                let tmp_v4 = next_id; next_id += 1;
+                out_words.extend_from_slice(&[(4 << 16) | 61, vec4f_id, tmp_v4, ptr_id]);
+                out_words.extend_from_slice(&[(7 << 16) | 79, v2_ty, res_id, tmp_v4, tmp_v4, 0, 1]);
+                j += wc;
+                continue;
+            }
+        }
+        out_words.extend_from_slice(&words[j..j + wc]);
+        j += wc;
+    }
+    out_words[3] = next_id;
+    let mut out_bytes = Vec::with_capacity(out_words.len() * 4);
+    for w in out_words {
+        out_bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    Some(out_bytes)
+}
+
 pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
     let vs_input_comps = extract_vs_input_components(spv_bytes);
     let step_spec = fold_spec_constant_op_spirv(spv_bytes);
     let after_spec = step_spec.as_deref().unwrap_or(spv_bytes);
-    let step_sub = lower_subpass_data_spirv(after_spec);
-    let after_sub = step_sub.as_deref().unwrap_or(after_spec);
+    let step_mat2 = lower_std140_matcx2_spirv(after_spec);
+    let after_mat2 = step_mat2.as_deref().unwrap_or(after_spec);
+    let step_sub = lower_subpass_data_spirv(after_mat2);
+    let after_sub = step_sub.as_deref().unwrap_or(after_mat2);
     let step_msb = lower_find_msb_sign_spirv(after_sub);
     let after_msb = step_msb.as_deref().unwrap_or(after_sub);
     let step0 = sanitize_spv_extensions_and_barriers(after_msb);
