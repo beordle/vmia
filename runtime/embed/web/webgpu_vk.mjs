@@ -3057,6 +3057,60 @@ export class WebGPUVk {
       return 0;
     }
     let effSrc = src;
+    if (src.sampleCount > 1 && dst.sampleCount > 1 && src.sampleCount === dst.sampleCount && !src.format.startsWith('depth') && !dst.format.startsWith('depth')) {
+      // Sample-preserving MSAA-to-MSAA copy via @builtin(sample_index) + textureLoad
+      const isU = src.format.endsWith('uint'), isI = src.format.endsWith('sint');
+      const scTy = isU ? 'u32' : isI ? 'i32' : 'f32';
+      const msKey = `ms2ms:${src.format}:${dst.format}:${dst.sampleCount}`;
+      let pipe = this.#blitPipelines.get(msKey);
+      if (!pipe) {
+        const wgsl = `
+          @group(0) @binding(0) var t: texture_multisampled_2d<${scTy}>;
+          @group(0) @binding(1) var<uniform> off: vec4<i32>;
+          @vertex fn vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
+            var p = array<vec2<f32>, 3>(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
+            return vec4<f32>(p[vi], 0.0, 1.0);
+          }
+          @fragment fn fs(@builtin(position) pos: vec4<f32>, @builtin(sample_index) si: u32) -> @location(0) vec4<${scTy}> {
+            let c = vec2<i32>(i32(pos.x) + off.x, i32(pos.y) + off.y);
+            return textureLoad(t, c, i32(si));
+          }`;
+        const mod = this.#device.createShaderModule({code: wgsl});
+        pipe = this.#device.createRenderPipeline({
+          layout: 'auto',
+          vertex: {module: mod, entryPoint: 'vs'},
+          fragment: {module: mod, entryPoint: 'fs', targets: [{format: dst.format}]},
+          primitive: {topology: 'triangle-list'},
+          multisample: {count: dst.sampleCount},
+        });
+        this.#blitPipelines.set(msKey, pipe);
+      }
+      const offBuf = this.#device.createBuffer({size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST});
+      this.#device.queue.writeBuffer(offBuf, 0, new Int32Array([(sx0 - dx0) | 0, (sy0 - dy0) | 0, 0, 0]));
+      const srcView = this.#getRtView(src, srcMip, srcLayer);
+      const dstView = this.#getRtView(dst, dstMip, dstLayer);
+      const bg = this.#device.createBindGroup({
+        layout: pipe.getBindGroupLayout(0),
+        entries: [
+          {binding: 0, resource: srcView},
+          {binding: 1, resource: {buffer: offBuf}},
+        ],
+      });
+      const rpass = this.#activeEnc.beginRenderPass({
+        colorAttachments: [{view: dstView, loadOp: 'load', storeOp: 'store'}],
+      });
+      rpass.setViewport(0, 0, dw, dh, 0, 1);
+      if (cw > 0 && ch > 0 && typeof rpass.setScissorRect === 'function') {
+        rpass.setScissorRect(Math.max(0, dx0), Math.max(0, dy0), Math.min(cw, dw - Math.max(0, dx0)), Math.min(ch, dh - Math.max(0, dy0)));
+      }
+      rpass.setPipeline(pipe);
+      rpass.setBindGroup(0, bg);
+      rpass.draw(3, 1, 0, 0);
+      rpass.end();
+      this.#lastRenderedImgId = dstId;
+      this.#pendingBlitFlush = true;
+      return 0;
+    }
     if (src.sampleCount > 1) {
       if (src.width === dst.width && src.height === dst.height &&
           dx0 === 0 && dy0 === 0 && dx1 === dw && dy1 === dh && dst.sampleCount === 1) {

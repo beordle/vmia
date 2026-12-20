@@ -1864,7 +1864,7 @@ static void vkUpdateDescriptorSets_impl(VmiaDevice *dev, uint32_t wcount, const 
         vk_memcpy(&tviews, w + off_tv, sizeof(tviews));
         VmiaDescSet *ds = h64_to_ptr(ds_h);
         if (!ds) continue;
-        if ((dtype == 0 || dtype == 1 || dtype == 2 || dtype == 3) && iinfo) {
+        if ((dtype == 0 || dtype == 1 || dtype == 2 || dtype == 3 || dtype == 10) && iinfo) {
             for (uint32_t j = 0; j < dcount; ++j) {
                 VkHandle64 sh = 0, ivh = 0;
                 vk_memcpy(&sh, iinfo + j * 24u + 0, 8);

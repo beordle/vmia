@@ -3936,12 +3936,223 @@ fn lower_unsigned_snegate_spirv(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(out_bytes)
 }
 
+/// Lower Vulkan `SubpassData` input attachments (`OpTypeImage Dim=6`, `OpImageRead`) into
+/// standard `2D` sampled/multisampled textures (`Dim=1`, `Sampled=1`) with `OpImageFetch`
+/// offset by `ivec2(gl_FragCoord.xy)`. Naga's SPIR-V frontend rejects `UnsupportedImageDim(6)`.
+fn lower_subpass_data_spirv(spv_bytes: &[u8]) -> Option<Vec<u8>> {
+    if spv_bytes.len() < 20 || spv_bytes.len() % 4 != 0 {
+        return None;
+    }
+    let words: Vec<u32> = spv_bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    if words[0] != 0x07230203 {
+        return None;
+    }
+    let mut subpass_img_tys: HashMap<u32, bool> = HashMap::new(); // img_ty_id -> is_ms
+    let mut f32_ty: Option<u32> = None;
+    let mut i32_ty: Option<u32> = None;
+    let mut vec2f_ty: Option<u32> = None;
+    let mut vec4f_ty: Option<u32> = None;
+    let mut vec2i_ty: Option<u32> = None;
+    let mut builtin_fragcoord_var: Option<u32> = None;
+    let mut val_type: HashMap<u32, u32> = HashMap::new(); // result_id -> type_id
+    let mut next_id = words[3];
+    let mut i = 5usize;
+    while i < words.len() {
+        let wc = (words[i] >> 16) as usize;
+        let op = words[i] & 0xffff;
+        if wc == 0 || i + wc > words.len() {
+            return None;
+        }
+        match op {
+            21 if wc >= 4 && words[i + 2] == 32 && words[i + 3] == 1 => {
+                if i32_ty.is_none() { i32_ty = Some(words[i + 1]); }
+            }
+            22 if wc >= 3 && words[i + 2] == 32 => {
+                if f32_ty.is_none() { f32_ty = Some(words[i + 1]); }
+            }
+            23 if wc >= 4 => {
+                if Some(words[i + 2]) == f32_ty && words[i + 3] == 2 && vec2f_ty.is_none() {
+                    vec2f_ty = Some(words[i + 1]);
+                }
+                if Some(words[i + 2]) == f32_ty && words[i + 3] == 4 && vec4f_ty.is_none() {
+                    vec4f_ty = Some(words[i + 1]);
+                }
+                if Some(words[i + 2]) == i32_ty && words[i + 3] == 2 && vec2i_ty.is_none() {
+                    vec2i_ty = Some(words[i + 1]);
+                }
+            }
+            25 if wc >= 9 && words[i + 3] == 6 => {
+                // OpTypeImage: Dim == 6 (SubpassData)
+                let is_ms = words[i + 6] != 0;
+                subpass_img_tys.insert(words[i + 1], is_ms);
+            }
+            71 if wc >= 4 && words[i + 2] == 11 && words[i + 3] == 15 => {
+                // OpDecorate %var BuiltIn FragCoord
+                builtin_fragcoord_var = Some(words[i + 1]);
+            }
+            61 if wc >= 4 => {
+                // OpLoad %res_ty %res_id %ptr
+                val_type.insert(words[i + 2], words[i + 1]);
+            }
+            _ => {}
+        }
+        i += wc;
+    }
+    if subpass_img_tys.is_empty() {
+        return None;
+    }
+    let mut extra_types: Vec<u32> = Vec::new();
+    let mut extra_decs: Vec<u32> = Vec::new();
+    let f32_id = match f32_ty {
+        Some(id) => id,
+        None => {
+            let id = next_id; next_id += 1;
+            extra_types.extend_from_slice(&[(3 << 16) | 22, id, 32]);
+            id
+        }
+    };
+    let i32_id = match i32_ty {
+        Some(id) => id,
+        None => {
+            let id = next_id; next_id += 1;
+            extra_types.extend_from_slice(&[(4 << 16) | 21, id, 32, 1]);
+            id
+        }
+    };
+    let vec2f_id = match vec2f_ty {
+        Some(id) => id,
+        None => {
+            let id = next_id; next_id += 1;
+            extra_types.extend_from_slice(&[(4 << 16) | 23, id, f32_id, 2]);
+            id
+        }
+    };
+    let vec4f_id = match vec4f_ty {
+        Some(id) => id,
+        None => {
+            let id = next_id; next_id += 1;
+            extra_types.extend_from_slice(&[(4 << 16) | 23, id, f32_id, 4]);
+            id
+        }
+    };
+    let vec2i_id = match vec2i_ty {
+        Some(id) => id,
+        None => {
+            let id = next_id; next_id += 1;
+            extra_types.extend_from_slice(&[(4 << 16) | 23, id, i32_id, 2]);
+            id
+        }
+    };
+    let zero_i32_id = next_id; next_id += 1;
+    extra_types.extend_from_slice(&[(4 << 16) | 43, i32_id, zero_i32_id, 0]);
+    let mut add_fc_to_ep = false;
+    let fc_var_id = match builtin_fragcoord_var {
+        Some(id) => id,
+        None => {
+            let ptr_id = next_id; next_id += 1;
+            let var_id = next_id; next_id += 1;
+            extra_types.extend_from_slice(&[(4 << 16) | 32, ptr_id, 1, vec4f_id]); // OpTypePointer Input vec4f
+            extra_types.extend_from_slice(&[(4 << 16) | 59, ptr_id, var_id, 1]);   // OpVariable Input
+            extra_decs.extend_from_slice(&[(4 << 16) | 71, var_id, 11, 15]);       // OpDecorate BuiltIn FragCoord
+            add_fc_to_ep = true;
+            var_id
+        }
+    };
+    let mut out_words: Vec<u32> = Vec::with_capacity(words.len() + 64);
+    out_words.extend_from_slice(&words[..5]);
+    let mut inserted_decs = false;
+    let mut inserted_types = false;
+    let mut j = 5usize;
+    while j < words.len() {
+        let wc = (words[j] >> 16) as usize;
+        let op = words[j] & 0xffff;
+        if op == 17 && wc >= 2 && words[j + 1] == 40 {
+            // Strip OpCapability InputAttachment
+            j += wc;
+            continue;
+        }
+        if op == 71 && wc >= 3 && words[j + 2] == 43 {
+            // Strip OpDecorate InputAttachmentIndex
+            j += wc;
+            continue;
+        }
+        if !inserted_decs && matches!(op, 19..=39 | 41..=54 | 59) {
+            out_words.extend_from_slice(&extra_decs);
+            inserted_decs = true;
+        }
+        if !inserted_types && op == 54 {
+            // Insert synthesized types/constants/FragCoord var right before first OpFunction
+            out_words.extend_from_slice(&extra_types);
+            inserted_types = true;
+        }
+        if op == 15 && add_fc_to_ep && wc >= 4 && words[j + 1] == 4 {
+            // Append synthesized FragCoord var to Fragment OpEntryPoint interface
+            let mut ep = words[j..j + wc].to_vec();
+            ep.push(fc_var_id);
+            ep[0] = ((ep.len() as u32) << 16) | 15;
+            out_words.extend_from_slice(&ep);
+            j += wc;
+            continue;
+        }
+        if op == 25 && wc >= 9 && words[j + 3] == 6 {
+            let mut inst = words[j..j + wc].to_vec();
+            inst[3] = 1; // Dim::SubpassData(6) -> Dim::2D(1)
+            inst[7] = 1; // Sampled=2 -> Sampled=1 (texture_2d / texture_multisampled_2d)
+            out_words.extend_from_slice(&inst);
+            j += wc;
+            continue;
+        }
+        if op == 98 && wc >= 5 {
+            // OpImageRead %res_ty %res_id %img %coord [operands...]
+            let img_id = words[j + 3];
+            if let Some(&img_ty) = val_type.get(&img_id) {
+                if let Some(&is_ms) = subpass_img_tys.get(&img_ty) {
+                    let res_ty = words[j + 1];
+                    let res_id = words[j + 2];
+                    let coord_id = words[j + 4];
+                    let extra_ops = &words[j + 5..j + wc];
+                    let fc_val = next_id; next_id += 1;
+                    let fc_xy = next_id; next_id += 1;
+                    let fc_ixy = next_id; next_id += 1;
+                    let abs_c = next_id; next_id += 1;
+                    out_words.extend_from_slice(&[(4 << 16) | 61, vec4f_id, fc_val, fc_var_id]);
+                    out_words.extend_from_slice(&[(7 << 16) | 79, vec2f_id, fc_xy, fc_val, fc_val, 0, 1]);
+                    out_words.extend_from_slice(&[(4 << 16) | 110, vec2i_id, fc_ixy, fc_xy]);
+                    out_words.extend_from_slice(&[(5 << 16) | 128, vec2i_id, abs_c, fc_ixy, coord_id]);
+                    if extra_ops.is_empty() && !is_ms {
+                        out_words.extend_from_slice(&[(7 << 16) | 95, res_ty, res_id, img_id, abs_c, 2, zero_i32_id]);
+                    } else {
+                        let new_wc = (5 + extra_ops.len()) as u32;
+                        out_words.extend_from_slice(&[(new_wc << 16) | 95, res_ty, res_id, img_id, abs_c]);
+                        out_words.extend_from_slice(extra_ops);
+                    }
+                    j += wc;
+                    continue;
+                }
+            }
+        }
+        out_words.extend_from_slice(&words[j..j + wc]);
+        j += wc;
+    }
+    out_words[3] = next_id;
+    let mut out_bytes = Vec::with_capacity(out_words.len() * 4);
+    for w in out_words {
+        out_bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    Some(out_bytes)
+}
+
 pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
     let vs_input_comps = extract_vs_input_components(spv_bytes);
     let step_spec = fold_spec_constant_op_spirv(spv_bytes);
     let after_spec = step_spec.as_deref().unwrap_or(spv_bytes);
-    let step0 = sanitize_spv_extensions_and_barriers(after_spec);
-    let after0 = step0.as_deref().unwrap_or(after_spec);
+    let step_sub = lower_subpass_data_spirv(after_spec);
+    let after_sub = step_sub.as_deref().unwrap_or(after_spec);
+    let step0 = sanitize_spv_extensions_and_barriers(after_sub);
+    let after0 = step0.as_deref().unwrap_or(after_sub);
     let step1 = split_combined_image_samplers(after0);
     let after1 = step1.as_deref().unwrap_or(after0);
     let step2 = lower_texel_buffers(after1);
@@ -6064,7 +6275,10 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                 }));
             }
         }
-        for (th, new_ty) in ptr_patches {
+        for (th, mut new_ty) in ptr_patches {
+            if module.types.get(&new_ty).is_some() {
+                new_ty.name = Some(format!("_vmia_pc_ptr_{}", th.index()));
+            }
             module.types.replace(th, new_ty);
         }
     }
