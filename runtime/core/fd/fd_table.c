@@ -21,6 +21,9 @@ struct GuestFileDescription {
     // guest_file_atomic_position: 0 not asked yet, else POSITION_KNOWN and the file's answer. Every
     // thread that asks computes the same, so a race only asks twice.
     uint8_t atomic_position; // atomic
+    // guest_file_access: 0 not asked yet, else ACCESS_KNOWN and its KOPEN_ACCMODE and KOPEN_PATH,
+    // which an open file description never changes (Linux's f_mode), alike asked once.
+    uint8_t access; // atomic
     // A guarded open cannot be duplicated. Keep its immutable guard with that file description.
     uint8_t guard_flags;
     uint8_t nosigpipe; // atomic: Darwin SO_NOSIGPIPE / F_SETNOSIGPIPE
@@ -28,7 +31,8 @@ struct GuestFileDescription {
     const struct KernelProcess *lease_holder; // atomic; guest_file_lease_holder
 };
 
-enum { POSITION_KNOWN = 0x80 };
+enum { POSITION_KNOWN = 0x80, ACCESS_KNOWN = 0x80, ACCESS_PATH = 0x40 };
+_Static_assert(!(KOPEN_ACCMODE & (ACCESS_KNOWN | ACCESS_PATH)), "the access byte holds KOPEN_ACCMODE beside them");
 
 static inline int in_range(int fd) {
     return fd >= 0 && fd < GUEST_FD_LIMIT;
@@ -130,6 +134,17 @@ unsigned guest_file_atomic_position(GuestFileDescription *file) {
     unsigned rules = ops && ops->atomic_position ? ops->atomic_position(file->resource.metadata) : 0;
     __atomic_store_n(&file->atomic_position, (uint8_t)(rules | POSITION_KNOWN), __ATOMIC_RELAXED);
     return rules;
+}
+
+int guest_file_access(GuestFileDescription *file) {
+    unsigned known = __atomic_load_n(&file->access, __ATOMIC_RELAXED);
+    if (!known) {
+        int flags = guest_resource_open_flags(&file->resource);
+        if (flags < 0) return flags; // asked again next time
+        known = ACCESS_KNOWN | ((unsigned)flags & KOPEN_ACCMODE) | (flags & KOPEN_PATH ? ACCESS_PATH : 0);
+        __atomic_store_n(&file->access, (uint8_t)known, __ATOMIC_RELAXED);
+    }
+    return (int)(known & KOPEN_ACCMODE) | (known & ACCESS_PATH ? KOPEN_PATH : 0);
 }
 
 const GuestFdResource *guest_file_resource(const GuestFileDescription *file) {
