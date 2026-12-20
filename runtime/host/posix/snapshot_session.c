@@ -596,15 +596,17 @@ static void peer_participate(KernelProcess *proc, Instance *inst, KernelSnapshot
 // subscribe, arm, then look, so that a ring between the look and the sleep is not lost. Not a slice
 // of coord_wait_step's: the epoch is all it waits for, and nothing of the host's (a host process
 // gone) is polled meanwhile, so an idle process's thread sleeps until a snapshot is asked for, not
-// a hundred times a second for good, in every process of the instance.
+// a hundred times a second for good, in every process of the instance. A process with no doorbell
+// (kernel_wake_arm: none free, or not in the process table yet) is rung by nobody, and looks again
+// every 10 ms as coord_wait_step does.
 static void idle_wait(Instance *inst, KernelWakeWatch *watch, KernelThreadBlocker *blocker, uint32_t seen) {
     KernelSnapshotCoord *coord = inst->snapshot_coord;
     KernelWaiter waiter = {.blocker = blocker};
     kernel_blocker_reset(blocker);
     kernel_wq_add(&watch->queue, &waiter);
-    kernel_wake_arm(inst->wake, &coord->wake);
+    int armed = kernel_wake_arm(inst->wake, &coord->wake);
     if (atomic_load_explicit(&coord->epoch, memory_order_acquire) == seen)
-        (void)kernel_blocker_wait_until(blocker, -1);
+        (void)kernel_blocker_wait_until(blocker, armed ? -1 : kernel_clock_monotonic_ns() + INT64_C(10000000));
     kernel_wq_remove(&watch->queue, &waiter);
 }
 
