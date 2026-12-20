@@ -290,13 +290,18 @@ void kernel_darwin_windowserver_present_window(const GuestMemory *memory, uint32
         ws_frame_sink(ws_frame_sink_ctx, eff_wid, surface_id, width, height, row_bytes, pixel_format,
                       eff_scale, buf, size);
     if (ws_frame_dump_path[0] && row_bytes >= width * 4u && (size_t)height * row_bytes <= size) {
-        FILE *fp = fopen(ws_frame_dump_path, "wb");
+        char tmp_path[sizeof(ws_frame_dump_path) + 8];
+        int use_tmp = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", ws_frame_dump_path) < (int)sizeof(tmp_path);
+        const char *open_path = use_tmp ? tmp_path : ws_frame_dump_path;
+        FILE *fp = fopen(open_path, "wb");
         if (!fp) {
-            fprintf(stderr, "vmia: darwin-virtual-frame: cannot open %s\n", ws_frame_dump_path);
+            fprintf(stderr, "vmia: darwin-virtual-frame: cannot open %s\n", open_path);
         } else {
             fprintf(fp, "P6\n%u %u\n255\n", width, height);
             unsigned char *row = malloc((size_t)width * 3u);
+            int write_ok = 0;
             if (row) {
+                write_ok = 1;
                 for (uint32_t y = 0; y < height; ++y) {
                     const unsigned char *src = buf + (size_t)y * row_bytes;
                     for (uint32_t x = 0; x < width; ++x) {
@@ -305,11 +310,18 @@ void kernel_darwin_windowserver_present_window(const GuestMemory *memory, uint32
                         row[x * 3 + 1] = src[x * 4 + 1];
                         row[x * 3 + 2] = src[x * 4 + 0];
                     }
-                    (void)fwrite(row, 1, (size_t)width * 3u, fp);
+                    if (fwrite(row, 1, (size_t)width * 3u, fp) != (size_t)width * 3u) {
+                        write_ok = 0;
+                        break;
+                    }
                 }
                 free(row);
             }
-            fclose(fp);
+            if (fclose(fp) == 0 && write_ok && use_tmp) {
+                (void)rename(tmp_path, ws_frame_dump_path);
+            } else if (use_tmp) {
+                (void)remove(tmp_path);
+            }
         }
     }
     free(buf);
