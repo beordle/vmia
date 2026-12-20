@@ -3234,10 +3234,11 @@ export class WebGPUVk {
       return 0;
     }
     const uvRect = new Float32Array([flipX ? u1 : u0, flipY ? v1 : v0, flipX ? u0 : u1, flipY ? v0 : v1]);
-    this.#device.queue.writeBuffer(this.#blitUbo, 0, uvRect);
+    const ubo = this.#device.createBuffer({size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST});
+    this.#device.queue.writeBuffer(ubo, 0, uvRect);
     const isIntDst = dst.format.endsWith('uint') || dst.format.endsWith('sint') || dst.format === 'stencil8';
     const bgEntries = [
-      {binding: 0, resource: {buffer: this.#blitUbo}},
+      {binding: 0, resource: {buffer: ubo}},
       {binding: 1, resource: srcView},
     ];
     if (!isIntDst) {
@@ -3250,12 +3251,19 @@ export class WebGPUVk {
     const pass = this.#activeEnc.beginRenderPass({
       colorAttachments: [{view: dstView, loadOp: 'load', storeOp: 'store'}],
     });
-    if (vw > 0 && vh > 0 && typeof pass.setViewport === 'function') pass.setViewport(vx, vy, vw, vh, 0, 1);
+    if (vw > 0 && vh > 0) {
+      if (typeof pass.setViewport === 'function') pass.setViewport(vx, vy, vw, vh, 0, 1);
+      if (typeof pass.setScissorRect === 'function') pass.setScissorRect(vx, vy, vw, vh);
+    }
     pass.setPipeline(pipe);
     pass.setBindGroup(0, bg);
     pass.draw(3, 1, 0, 0);
     pass.end();
+    if (typeof this.#device.queue.onSubmittedWorkDone === 'function') {
+      this.#device.queue.onSubmittedWorkDone().then(() => ubo.destroy());
+    }
     this.#lastRenderedImgId = dstId;
+    this.#pendingBlitFlush = true;
     return 0;
   }
 
