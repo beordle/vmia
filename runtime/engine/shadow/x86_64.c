@@ -2286,7 +2286,8 @@ static int share_target_locked(X86ShadowSpace *engine, X86ThreadState *state, ui
         state->private_rip = 0;
         return 0;
     }
-    if (!engine->share.count || engine->share.out || x86_rip_compat(guest_rip) || state->single_rip == guest_rip)
+    if (!engine->share.count || engine->share.out || engine->share_x86.leaving || x86_rip_compat(guest_rip) ||
+        state->single_rip == guest_rip)
         return 0;
     *target = (ShareTarget){0};
     if (!shadow_share_target(&engine->share, engine->host.memory, engine->last_region, guest_rip, &target->region,
@@ -2597,12 +2598,14 @@ static void share_evict_regions_locked(X86ShadowSpace *engine, const uint32_t *r
         }
     }
     share_quiet_clear(engine);
+    engine->share_x86.leaving = 1;
     for (int round = 0; round < 3; ++round) {
         share_empty_ways_locked(engine);
         uint64_t epoch = engine->epoch;
         __atomic_store_n(&engine->epoch, epoch + 1, __ATOMIC_RELEASE);
         wait_for_threads_locked(engine, epoch);
     }
+    engine->share_x86.leaving = 0;
     free_blocks(engine, &leaving);
 }
 
