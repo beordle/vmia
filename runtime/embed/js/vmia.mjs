@@ -405,6 +405,7 @@ export class Vmia {
   #regionCache = new Map(); // region header -> {ptr, size} kept in translator Wasm linear memory
   #regionCacheBytes = 0;
   #started = false;
+  #inMain = false;
   #wake = null; // resolves the wait of a step that had nothing to do
   #input = []; // standard input not yet taken
   #inputEnded = false; // no more comes
@@ -2903,7 +2904,7 @@ export class Vmia {
       const off = Number(offset);
       if (len === 0) return 0;
       if (this.#readAsyncSourceCached(s, off, len, dst)) return 0;
-      if (!this.#started && s.syncFallback) return s.syncFallback(offset, len, dst) | 0;
+      if (this.#inMain && s.syncFallback) return s.syncFallback(offset, len, dst) | 0;
       const firstBlk = Math.floor(off / s.blockSize);
       const lastBlk = Math.floor((off + len - 1) / s.blockSize);
       s.suspends++;
@@ -3143,7 +3144,7 @@ export class Vmia {
       const off = Number(offset);
       if (len === 0) return 0;
       if (this.#readAsyncSourceCached(s, off, len, dst)) return 0;
-      if (!this.#started && s.syncFallback) return s.syncFallback(offset, len, dst) | 0;
+      if (this.#inMain && s.syncFallback) return s.syncFallback(offset, len, dst) | 0;
       const firstBlk = Math.floor(off / s.blockSize);
       const lastBlk = Math.floor((off + len - 1) / s.blockSize);
       s.suspends++;
@@ -3204,7 +3205,7 @@ export class Vmia {
       const off = Number(offset);
       if (s.error) return -5;
       if (this.#readAsyncSourceCached(s, off, len, dst)) return 0;
-      if (!this.#started && s.syncFallback) return s.syncFallback(offset, len, dst) | 0;
+      if (this.#inMain && s.syncFallback) return s.syncFallback(offset, len, dst) | 0;
       const firstBlk = Math.floor(off / s.blockSize);
       const lastBlk = Math.floor((off + len - 1) / s.blockSize);
       s.suspends++;
@@ -4340,7 +4341,9 @@ export class Vmia {
       this.#view().setUint32(argv + 4 * i, at, true);
     });
     this.#view().setUint32(argv + 4 * words.length, 0, true);
+    this.#inMain = true;
     const started = this.#exports.vmia_main(words.length, argv);
+    this.#inMain = false;
     if (started) return started;
     const status = this.#alloc(4);
     try {
