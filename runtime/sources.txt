@@ -45,10 +45,10 @@ target test-darwin-task-name: test-darwin-task-name
 # (refactor/37-ir.md), the worker that runs every guest process in one wasm instance, and the
 # command line an embedder steps (runtime/embed/js/; refactor/34-wasm.md, M2).
 target wasm32-x86_64-worker: core abi host-nommu host-wasm abi-x86_64 abi-aarch64 ir ir-x86_64 ir-aarch64 softfloat3 x86_64-decode aot-image aot-x86_64-wasm wasm-x86_64 cli cli-embed display-kernel display-wasm gpu-wasm virglrenderer virglrenderer-wasi
-target wasm32-aarch64-worker: core abi host-nommu host-wasm abi-aarch64 ir ir-aarch64 wasm-aarch64 cli cli-embed display-kernel display-wasm
+target wasm32-aarch64-worker: core abi host-nommu host-wasm abi-aarch64 ir ir-aarch64 softfloat3 wasm-aarch64 cli cli-embed display-kernel display-wasm
 target esp32-x86_64-worker: core abi host-nommu host-esp32 abi-x86_64 ir ir-x86_64 softfloat3 x86_64-decode esp32-x86_64
 # tests/wasm/linux: AArch64 user-mode execution for an external kernel.
-target wasm32-external-aarch64: external-aarch64 ir ir-aarch64 wasm-test-support
+target wasm32-external-aarch64: external-aarch64 ir ir-aarch64 softfloat3 wasm-test-support
 # tests/wasm/ir_diff.sh: the IR's WebAssembly back end against the interpreter, in Node.
 target wasm32-ir-tests: abi ir ir-x86_64 softfloat3 x86_64-decode wasm-test-support
 target linux-host-tests: core abi host-linux host-linux-services abi-x86_64 program-machine
@@ -56,7 +56,7 @@ target win32-host-tests: core abi host-win32 host-win32-services abi-x86_64
 target arch-x86_64-tests: arch-x86_64 ir ir-x86_64 ir-emit-x86_64 wasm-jit-x86_64 softfloat3 abi shadow-common test-support
 # tests/arch/aarch64/test_*.c: the translator, and the IR with its AArch64 front end, which
 # test_ir_diff.c runs against the CPU on an AArch64 host.
-target arch-aarch64-tests: arch-aarch64 ir ir-aarch64 ir-emit-aarch64 wasm-jit-aarch64 abi shadow-common shadow-aarch64-aot test-support
+target arch-aarch64-tests: arch-aarch64 ir ir-aarch64 softfloat3 ir-emit-aarch64 wasm-jit-aarch64 abi shadow-common shadow-aarch64-aot test-support
 # tests/arch/aarch64/guest_*.c: the translator and the threaded tier, on an aarch64 CPU.
 target arch-aarch64-guest-tests: arch-aarch64 arch-aarch64-threaded abi shadow-common shadow-aarch64-aot test-support
 # tests/leak: the fork probe of the leak checks' own instrument (tests/leak/fork_probe.c).
@@ -539,8 +539,10 @@ arch/x86_64/sse.c
 arch/x86_64/x87.c
 arch/x86_64/x87_math.c
 
-# The AArch64 front end of the IR: guest state, lifter, and FP/AdvSIMD helpers.
+# The AArch64 front end of the IR: guest state, lifter, and what FP and AdvSIMD compute (with
+# SoftFloat: every target of it has the section softfloat3).
 [ir-aarch64]
+arch/aarch64/advsimd.c
 arch/aarch64/cpu_state.c
 arch/aarch64/lift.c
 
@@ -1314,6 +1316,11 @@ display/gui_win32.c
 arch/x86_64/decode.c
 arch/x86_64/insn_isa.c
 arch/x86_64/compat.c
+
+# The AArch64 instruction sets the lifter's words need (arch-aarch64 lists it for the translator):
+# tests/arch/aarch64/lift_coverage.sh, which builds the front end without the shadow engine.
+[aarch64-decode]
+arch/aarch64/insn_isa.c
 
 # Linux x86-64 worker on the x86-64 shadow engine (tools/build_linux.sh), built together with
 # arch-x86_64 and shadow-x86_64: the worker and the host parts only it uses.

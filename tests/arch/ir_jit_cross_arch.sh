@@ -2892,7 +2892,7 @@ if [ "$arch" = "x86_64" ] || { [ "$os" = "Darwin" ] && arch -x86_64 /usr/bin/tru
     ${CC:-cc} -std=c11 -D_GNU_SOURCE -O2 -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=all \
         $x64_flags -DIRJIT_GUEST_AARCH64 -Iruntime -Iruntime/host/posix \
         "$out/runner.c" \
-        $(runtime_sources runtime ir ir-emit-x86_64 ir-aarch64) \
+        $(runtime_sources runtime ir ir-emit-x86_64 ir-aarch64 softfloat3) \
         -lm -o "$out/x64_runs_a64"
     # shellcheck disable=SC2086
     $x64_run "$out/x64_runs_a64" "$out/guest_aarch64_O0.elf" "$out/guest_aarch64_O2.elf" "x86-64 host -> AArch64 ELF"

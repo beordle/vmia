@@ -924,9 +924,10 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, int
                 return 0;
             }
             if ((insn & 0xfffff01fu) == 0xd503201fu || (insn & 0xfffff000u) == 0xd5033000u) return 0;
-            // IC IVAU / DC CVAU / DC CIVAC -> NOP in IR interpreter
+            // IC IVAU / DC CVAU / DC CVAC / DC CIVAC -> NOP in IR interpreter (the data is coherent
+            // here; the instruction cache is the translator's, kept by the write watch)
             if ((insn & 0xffffffe0u) == 0xd50b7520u || (insn & 0xffffffe0u) == 0xd50b7b20u ||
-                (insn & 0xffffffe0u) == 0xd50b7e20u)
+                (insn & 0xffffffe0u) == 0xd50b7a20u || (insn & 0xffffffe0u) == 0xd50b7e20u)
                 return 0;
             // DC ZVA Xt: atomically zero 64-byte block at Xt & ~63 via scratch + IR_STORE_STATE
             if ((insn & 0xffffffe0u) == 0xd50b7420u) {
@@ -1368,14 +1369,14 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, int
         }
 
         // 3g. AdvSIMD load single structure and replicate to all lanes (LD1R..LD4R, no-offset & post-index)
-        if ((insn & 0xbfdfe000u) == 0x0d40c000u || (insn & 0xbfe0e000u) == 0x0dc0c000u) {
+        // (L = 1, opcode 11x, S = 0; R and opcode<0> give the number of registers.)
+        if ((insn & 0xbfdfd000u) == 0x0d40c000u || (insn & 0xbfc0d000u) == 0x0dc0c000u) {
             unsigned q = (insn >> 30) & 1u;
             unsigned post = (insn >> 23) & 1u;
             unsigned R = (insn >> 21) & 1u;
-            unsigned S = (insn >> 12) & 1u;
             unsigned size = (insn >> 10) & 3u;
-            if (!(size == 3 && !q)) {
-                unsigned nregs = (S << 1) + R + 1u; // 1..4
+            {
+                unsigned nregs = (((insn >> 13) & 1u) << 1) + R + 1u; // 1..4
                 unsigned eb = 1u << size;
                 unsigned reg_bytes = q ? 16u : 8u;
                 unsigned lanes = reg_bytes / eb;
@@ -1402,7 +1403,7 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, int
         }
 
         // 3h. AdvSIMD load/store single structure to/from one lane (LD1..LD4 / ST1..ST4, no-offset & post-index)
-        if ((insn & 0xbf9f0000u) == 0x0d000000u || (insn & 0xbfa00000u) == 0x0d800000u) {
+        if ((insn & 0xbf9f0000u) == 0x0d000000u || (insn & 0xbf800000u) == 0x0d800000u) {
             unsigned opcode = (insn >> 13) & 7u;
             unsigned op_hi = (opcode >> 1) & 3u;
             if (op_hi <= 2u) {
