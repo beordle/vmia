@@ -996,8 +996,9 @@ export class WebGPUVk {
       addressModeW: a(addrW),
     };
     if ((minFilter & (1 << 24)) !== 0) {
-      const lodMin = (minFilter >>> 8) & 0xFF;
-      const lodMax = (minFilter >>> 16) & 0xFF;
+      const lodScale = (minFilter & (1 << 26)) !== 0 ? 0.25 : 1.0;
+      const lodMin = ((minFilter >>> 8) & 0xFF) * lodScale;
+      const lodMax = ((minFilter >>> 16) & 0xFF) * lodScale;
       baseDesc.lodMinClamp = lodMin;
       baseDesc.lodMaxClamp = Math.max(lodMin, lodMax);
     }
@@ -1579,16 +1580,20 @@ export class WebGPUVk {
       if (bs) {
         writeMask = bs.writeMask & 0xF;
         if (bs.blendEnable && !isIntFmt) {
+          const cOp = vkBlendOpToWebGPU(bs.colorBlendOp);
+          const aOp = vkBlendOpToWebGPU(bs.alphaBlendOp);
+          const cMinMax = cOp === 'min' || cOp === 'max';
+          const aMinMax = aOp === 'min' || aOp === 'max';
           blend = {
             color: {
-              srcFactor: vkBlendFactorToWebGPU(bs.srcColorFactor),
-              dstFactor: vkBlendFactorToWebGPU(bs.dstColorFactor),
-              operation: vkBlendOpToWebGPU(bs.colorBlendOp),
+              srcFactor: cMinMax ? 'one' : vkBlendFactorToWebGPU(bs.srcColorFactor),
+              dstFactor: cMinMax ? 'one' : vkBlendFactorToWebGPU(bs.dstColorFactor),
+              operation: cOp,
             },
             alpha: {
-              srcFactor: vkBlendFactorToWebGPU(bs.srcAlphaFactor),
-              dstFactor: vkBlendFactorToWebGPU(bs.dstAlphaFactor),
-              operation: vkBlendOpToWebGPU(bs.alphaBlendOp),
+              srcFactor: aMinMax ? 'one' : vkBlendFactorToWebGPU(bs.srcAlphaFactor),
+              dstFactor: aMinMax ? 'one' : vkBlendFactorToWebGPU(bs.dstAlphaFactor),
+              operation: aOp,
             },
           };
         }

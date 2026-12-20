@@ -4254,8 +4254,18 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
     ) {
         let mut targets = Vec::new();
         let mut arr_size_targets = Vec::new();
+        let mut arr_idx_targets = Vec::new();
         for (h, expr) in func.expressions.iter() {
-            if let naga::Expression::ImageSample { image, .. } = expr {
+            if let naga::Expression::ImageSample { image, array_index, .. } = expr {
+                if let Some(arr_h) = array_index {
+                    if matches!(
+                        func.expressions[*arr_h],
+                        naga::Expression::As { kind: naga::ScalarKind::Sint, convert: Some(4), .. }
+                    ) && !arr_idx_targets.contains(arr_h)
+                    {
+                        arr_idx_targets.push(*arr_h);
+                    }
+                }
                 if let naga::Expression::GlobalVariable(gv) = &func.expressions[*image] {
                     if let TypeInner::Image {
                         class: naga::ImageClass::Sampled {
@@ -4312,7 +4322,7 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                 }
             }
         }
-        if targets.is_empty() && arr_size_targets.is_empty() && !bit_cmp_targets {
+        if targets.is_empty() && arr_size_targets.is_empty() && arr_idx_targets.is_empty() && !bit_cmp_targets {
             return;
         }
         let old_exprs = std::mem::take(&mut func.expressions);
@@ -4327,6 +4337,35 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
         };
         for (old_h, old_e_ref) in old_exprs.iter() {
             let old_e = old_e_ref.clone();
+            if arr_idx_targets.contains(&old_h) {
+                if let naga::Expression::As { expr: f32_e, kind: naga::ScalarKind::Sint, convert: Some(4) } = old_e {
+                    let m_f32 = r(&map, f32_e);
+                    // Vulkan spec 16.3.1: array layer selection uses floor(a + 0.5) (nearest),
+                    // whereas Naga's SPIR-V frontend emits truncating i32(a).
+                    let half = new_exprs.append(naga::Expression::Literal(naga::Literal::F32(0.5)), naga::Span::UNDEFINED);
+                    let plus_half = new_exprs.append(
+                        naga::Expression::Binary { op: naga::BinaryOperator::Add, left: m_f32, right: half },
+                        naga::Span::UNDEFINED,
+                    );
+                    let floored = new_exprs.append(
+                        naga::Expression::Math {
+                            fun: naga::MathFunction::Floor,
+                            arg: plus_half,
+                            arg1: None,
+                            arg2: None,
+                            arg3: None,
+                        },
+                        naga::Span::UNDEFINED,
+                    );
+                    let new_h = new_exprs.append(
+                        naga::Expression::As { expr: floored, kind: naga::ScalarKind::Sint, convert: Some(4) },
+                        naga::Span::UNDEFINED,
+                    );
+                    extra_emits.push((new_h, naga::Range::new_from_bounds(plus_half, floored)));
+                    map.push(new_h);
+                    continue;
+                }
+            }
             if arr_size_targets.contains(&old_h) {
                 if let naga::Expression::ImageQuery { image, query: naga::ImageQuery::Size { level } } = old_e {
                     let m_img = r(&map, image);

@@ -319,6 +319,10 @@ typedef struct {
     uint32_t id;
     int has_static_vp;
     float static_vp[6];
+    int has_static_sc;
+    int32_t static_sc[4];
+    int has_static_bc;
+    float static_bc[4];
 } VmiaPipeline;
 
 struct VmiaImage {
@@ -1528,6 +1532,8 @@ static VkResult vkCreateComputePipelines_impl(VmiaDevice *dev, VkHandle64 cache,
         if (!pipe) return VK_ERROR_OUT_OF_HOST_MEMORY;
         pipe->id = dev->inst->transport.next_id++;
         pipe->has_static_vp = 0;
+        pipe->has_static_sc = 0;
+        pipe->has_static_bc = 0;
         uint32_t sid = vk_specialize_shader(dev, sh, spec);
         unsigned char *p = transport_begin(&dev->inst->transport, VK_OP_CREATE_COMPUTE_PIPELINE, 12u + elen);
         if (!p) { vk_free(pipe); return VK_ERROR_DEVICE_LOST; }
@@ -1870,6 +1876,20 @@ static void vkCmdBindPipeline_impl(VmiaCmdBuf *cb, uint32_t bp, VkHandle64 pipe_
         if (op) {
             op->kind = 8;
             vk_memcpy(op->viewport, pipe->static_vp, 24);
+        }
+    }
+    if (idx == 0u && pipe && pipe->has_static_sc) {
+        VmiaRecordedOp *op = cb_push_op(cb);
+        if (op) {
+            op->kind = 9;
+            vk_memcpy(op->scissor, pipe->static_sc, 16);
+        }
+    }
+    if (idx == 0u && pipe && pipe->has_static_bc) {
+        VmiaRecordedOp *op = cb_push_op(cb);
+        if (op) {
+            op->kind = 17;
+            vk_memcpy(op->viewport, pipe->static_bc, 16);
         }
     }
 }
@@ -2968,10 +2988,13 @@ static VkResult vkCreateSampler_impl(VmiaDevice *d, const void *ci_raw, const vo
         float min_lod = 0.0f, max_lod = 32.0f;
         vk_memcpy(&min_lod, ci + off_mag + 44, 4);
         vk_memcpy(&max_lod, ci + off_mag + 48, 4);
-        uint32_t min_lod_u = min_lod <= 0.0f ? 0u : (min_lod >= 32.0f ? 32u : (uint32_t)(min_lod + 0.5f));
-        uint32_t max_lod_u = max_lod <= 0.0f ? 0u : (max_lod >= 32.0f ? 32u : (uint32_t)(max_lod + 0.5f));
+        // Encode minLod/maxLod in 1/4-LOD fixed-point (0..255 => 0.00..63.75) so Vulkan's
+        // canonical maxLod = 0.25f (used to disable mipmapping while preserving minFilter vs
+        // magFilter selection) does not round down to 0.0.
+        uint32_t min_lod_u = min_lod <= 0.0f ? 0u : (min_lod >= 63.75f ? 255u : (uint32_t)(min_lod * 4.0f + 0.5f));
+        uint32_t max_lod_u = max_lod <= 0.0f ? 0u : (max_lod >= 63.75f ? 255u : (uint32_t)(max_lod * 4.0f + 0.5f));
         mag = (mag & 0xFu) | (cmp_en ? (1u << 8) : 0u) | ((cmp_op & 0xFu) << 12);
-        min = (min & 0xFu) | ((mip & 0xFu) << 4) | ((min_lod_u & 0xFFu) << 8) | ((max_lod_u & 0xFFu) << 16) | (1u << 24) | (1u << 25);
+        min = (min & 0xFu) | ((mip & 0xFu) << 4) | ((min_lod_u & 0xFFu) << 8) | ((max_lod_u & 0xFFu) << 16) | (1u << 24) | (1u << 25) | (1u << 26);
         au = (au & 0xFFu) | ((aw & 0xFFu) << 8);
     }
     unsigned char *p = transport_begin(&d->inst->transport, VK_OP_CREATE_SAMPLER, 20);
@@ -3168,10 +3191,9 @@ static VkResult vkCreateGraphicsPipelines_impl(VmiaDevice *d, VkHandle64 cache, 
                 size_t off_topo = sizeof(void *) == 4 ? 12 : 20;
                 vk_memcpy(&desc.topology, ia + off_topo, 4);
             }
-            // Parse pViewportState (32-bit offset 32, 64-bit offset 56) for static viewports
-            // (when VK_DYNAMIC_STATE_VIEWPORT is not enabled in pDynamicState).
+            // Parse pDynamicState (32-bit offset 52, 64-bit offset 96) and static viewport/scissor/blendConstants
+            int dyn_vp = 0, dyn_sc = 0, dyn_bc = 0;
             {
-                int dyn_vp = 0;
                 size_t off_dyn = sizeof(void *) == 4 ? 52 : 96;
                 const unsigned char *dyn_st = NULL;
                 vk_memcpy(&dyn_st, ci + off_dyn, sizeof(dyn_st));
@@ -3183,23 +3205,38 @@ static VkResult vkCreateGraphicsPipelines_impl(VmiaDevice *d, VkHandle64 cache, 
                     vk_memcpy(&dstates, dyn_st + off_dp, sizeof(dstates));
                     if (dstates) {
                         for (uint32_t di = 0; di < dcnt; ++di) {
-                            if (dstates[di] == 0u) { dyn_vp = 1; break; }
+                            if (dstates[di] == 0u) dyn_vp = 1;
+                            else if (dstates[di] == 1u) dyn_sc = 1;
+                            else if (dstates[di] == 5u) dyn_bc = 1;
                         }
                     }
                 }
-                if (!dyn_vp) {
+                if (!dyn_vp || !dyn_sc) {
                     size_t off_vp = sizeof(void *) == 4 ? 32 : 56;
                     const unsigned char *vp_st = NULL;
                     vk_memcpy(&vp_st, ci + off_vp, sizeof(vp_st));
                     if (vp_st) {
-                        size_t off_vc = sizeof(void *) == 4 ? 12 : 20;
-                        size_t off_vp_arr = sizeof(void *) == 4 ? 16 : 24;
-                        uint32_t vcnt = 0; const float *vps = NULL;
-                        vk_memcpy(&vcnt, vp_st + off_vc, 4);
-                        vk_memcpy(&vps, vp_st + off_vp_arr, sizeof(vps));
-                        if (vcnt >= 1u && vps) {
-                            pl->has_static_vp = 1;
-                            vk_memcpy(pl->static_vp, vps, 24);
+                        if (!dyn_vp) {
+                            size_t off_vc = sizeof(void *) == 4 ? 12 : 20;
+                            size_t off_vp_arr = sizeof(void *) == 4 ? 16 : 24;
+                            uint32_t vcnt = 0; const float *vps = NULL;
+                            vk_memcpy(&vcnt, vp_st + off_vc, 4);
+                            vk_memcpy(&vps, vp_st + off_vp_arr, sizeof(vps));
+                            if (vcnt >= 1u && vps) {
+                                pl->has_static_vp = 1;
+                                vk_memcpy(pl->static_vp, vps, 24);
+                            }
+                        }
+                        if (!dyn_sc) {
+                            size_t off_sc_cnt = sizeof(void *) == 4 ? 20 : 32;
+                            size_t off_sc_arr = sizeof(void *) == 4 ? 24 : 40;
+                            uint32_t scnt = 0; const int32_t *scs = NULL;
+                            vk_memcpy(&scnt, vp_st + off_sc_cnt, 4);
+                            vk_memcpy(&scs, vp_st + off_sc_arr, sizeof(scs));
+                            if (scnt >= 1u && scs) {
+                                pl->has_static_sc = 1;
+                                vk_memcpy(pl->static_sc, scs, 16);
+                            }
                         }
                     }
                 }
@@ -3346,6 +3383,11 @@ static VkResult vkCreateGraphicsPipelines_impl(VmiaDevice *d, VkHandle64 cache, 
                         desc.blend_states[c].write_mask = (uint8_t)(bs[7] & 0xFu);
                         if (c == 0 && bs[0]) desc.flags |= 1u;
                     }
+                }
+                if (!dyn_bc) {
+                    size_t off_bc = sizeof(void *) == 4 ? 28 : 40;
+                    pl->has_static_bc = 1;
+                    vk_memcpy(pl->static_bc, cb_st + off_bc, 16);
                 }
             }
         }
