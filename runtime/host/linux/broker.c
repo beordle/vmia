@@ -634,7 +634,12 @@ done:
 
 int linux_broker_openat(int dir_fd, const char *name, int flags, unsigned mode) {
     int out = -1;
-    if (bio_call(BIO_OPENAT, flags, mode, 0, name, strlen(name), NULL, 0, &dir_fd, 1, NULL, 0, &out)) return -1;
+    int32_t h = bio_resolve_dir(dir_fd);
+    if (h > 0) {
+        if (bio_call(BIO_OPENAT, flags, mode, h, name, strlen(name), NULL, 0, NULL, 0, NULL, 0, &out)) return -1;
+    } else {
+        if (bio_call(BIO_OPENAT, flags, mode, 0, name, strlen(name), NULL, 0, &dir_fd, 1, NULL, 0, &out)) return -1;
+    }
     linux_broker_forget_dir(out);
     return out;
 }
@@ -1571,7 +1576,9 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
     if (req.subop != BIO_SOCKET && req.subop != BIO_FDPATH && req.subop != BIO_REGDIR && req.subop != BIO_FCHMOD &&
         req.subop != BIO_FDLOCKS && req.subop != BIO_PAGEMAP && req.subop != BIO_HELD && req.subop != BIO_SERIAL &&
         req.subop != BIO_CACHE && req.subop != BIO_REOPEN) {
-        if (count < 2 || !valid_component((const char *)d1, req.len1)) {
+        int has_dir_handle = req.subop == BIO_OPENAT && req.arg3 > 0 && (uint32_t)req.arg3 <= broker.dir_count &&
+                             atomic_load_explicit(&broker.dir_fds[req.arg3], memory_order_acquire) >= 0;
+        if ((count < 2 && !has_dir_handle) || count < 1 || !valid_component((const char *)d1, req.len1)) {
             rep.base.error = -LINUX_EACCES;
             goto send;
         }
@@ -1581,16 +1588,19 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
     int err = 0;
     switch (req.subop) {
     case BIO_OPENAT: {
+        int dir = count >= 2 ? fds[1] : atomic_load_explicit(&broker.dir_fds[req.arg3], memory_order_acquire);
+        int dir_ro = count >= 2 ? bio_fd_is_readonly(dir)
+                                : (int)atomic_load_explicit(&broker.dir_ro[req.arg3], memory_order_acquire);
         int fl = req.arg1 | O_CLOEXEC;
         if (!(req.len1 == 1 && n1[0] == '.')) fl |= O_NOFOLLOW;
         int wants_write = (fl & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) != 0;
-        if (wants_write && bio_fd_is_readonly(fds[1])) {
+        if (wants_write && dir_ro) {
             err = -LINUX_EROFS;
-        } else if (open_may_wait(fds[1], n1, fl)) {
-            if (!open_fifo_later(fds[0], fds[1], n1, fl, (mode_t)(req.arg2 & HOST_FILE_PERMISSIONS))) return; // answered there
+        } else if (open_may_wait(dir, n1, fl)) {
+            if (!open_fifo_later(fds[0], dir, n1, fl, (mode_t)(req.arg2 & HOST_FILE_PERMISSIONS))) return; // answered there
             err = -errno;
         } else {
-            out_fd = openat(fds[1], n1, fl, (mode_t)(req.arg2 & HOST_FILE_PERMISSIONS));
+            out_fd = openat(dir, n1, fl, (mode_t)(req.arg2 & HOST_FILE_PERMISSIONS));
             if (out_fd < 0) err = -errno;
         }
         break;

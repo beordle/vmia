@@ -268,6 +268,13 @@ struct X86ShadowSpace {
     ShadowTranslations translations;
     KernelCond translated;
     DirectPatch *bank_out_patches[X86_MAX_BANKS];
+    // Slab pools for X86Block and DirectPatch (freed wholesale in reset_all_locked).
+    struct {
+        void *chunks;
+        void *free_list;
+        char *cur;
+        char *end;
+    } block_pool, patch_pool;
     uint64_t code_region_bits[64]; // 4096-bit 1 MiB region bloom bitmap for O(1) data-range skip
     CodePage *code_pages[X86_CODE_PAGE_BUCKETS];
     HybridPage *hybrid_pages[X86_HYBRID_PAGE_BUCKETS];

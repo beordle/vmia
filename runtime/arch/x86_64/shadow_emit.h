@@ -305,6 +305,9 @@ typedef struct {
     // At most this many bytes of code (header, stubs and literals included), at least
     // X86_MIN_CODE_BYTES; 0 for X86_MAX_BLOCK_BYTES. A block that would need more ends sooner.
     size_t max_code_bytes;
+    // Optional caller-owned buffer of at least `max_code_bytes` (or X86_MAX_BLOCK_BYTES) bytes;
+    // when non-NULL, x86_64_translate_block emits directly into it with no malloc/free.
+    unsigned char *code_buf;
     // X86InsnAction for each X86InsnClass (arch/x86_64/insn_policy.h); NULL runs every instruction.
     const uint8_t *insn_actions;
     // The instruction set the guest is held to (abi/isa_policy.h); NULL holds it to none.

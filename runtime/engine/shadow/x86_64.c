@@ -30,6 +30,64 @@ static void free_record(X86ShadowSpace *engine, void *record, size_t size) {
     engine->stats.metadata_bytes -= size;
 }
 
+enum { POOL_CHUNK_BYTES = 65536 };
+
+static void *pool_alloc(X86ShadowSpace *engine, void *pool_ptr, size_t elem_size) {
+    struct {
+        void *chunks;
+        void *free_list;
+        char *cur;
+        char *end;
+    } *pool = pool_ptr;
+    if (pool->free_list) {
+        void *p = pool->free_list;
+        pool->free_list = *(void **)p;
+        engine->stats.metadata_bytes += elem_size;
+        return p;
+    }
+    if (pool->cur + elem_size > pool->end) {
+        char *chunk = malloc(POOL_CHUNK_BYTES);
+        if (!chunk) return NULL;
+        *(void **)chunk = pool->chunks;
+        pool->chunks = chunk;
+        pool->cur = chunk + 16;
+        pool->end = chunk + POOL_CHUNK_BYTES;
+    }
+    void *p = pool->cur;
+    pool->cur += elem_size;
+    engine->stats.metadata_bytes += elem_size;
+    return p;
+}
+
+static void pool_free(X86ShadowSpace *engine, void *pool_ptr, void *p, size_t elem_size) {
+    struct {
+        void *chunks;
+        void *free_list;
+        char *cur;
+        char *end;
+    } *pool = pool_ptr;
+    *(void **)p = pool->free_list;
+    pool->free_list = p;
+    engine->stats.metadata_bytes -= elem_size;
+}
+
+static void pool_destroy(void *pool_ptr) {
+    struct {
+        void *chunks;
+        void *free_list;
+        char *cur;
+        char *end;
+    } *pool = pool_ptr;
+    void *c = pool->chunks;
+    while (c) {
+        void *next = *(void **)c;
+        free(c);
+        c = next;
+    }
+    pool->chunks = pool->free_list = NULL;
+    pool->cur = pool->end = NULL;
+}
+
 // Fibonacci hashing: the multiply carries every bit of the address into the top bits, which
 // blocks a few bytes apart, in one region of code, spread over the whole table.
 // The bucket of `bits` bits is the top bits of the product, so one more bit splits bucket i into
@@ -969,8 +1027,8 @@ static void host_pages_of(X86ShadowSpace *engine, const X86Block *b, long bank, 
 }
 
 // Lists b on the pages its code is on. 0, or -1 without memory (b is on none then).
-static int index_block(X86ShadowSpace *engine, X86Block *b) {
-    long bank = bank_of(engine, code_start(b));
+static int index_block_in_bank(X86ShadowSpace *engine, X86Block *b, long bank) {
+    if (bank < 0) bank = bank_of(engine, code_start(b));
     if (bank < 0) return -1;
     if (!engine->host_pages[bank]) {
         engine->host_pages[bank] = calloc(X86_BANK_PAGES, sizeof(HostPageBlocks));
@@ -1072,9 +1130,9 @@ static size_t find_site_bank(const X86ShadowSpace *engine, uintptr_t pc) {
     return engine->bank_count;
 }
 
-static X86Block *record_block(X86ShadowSpace *engine, uint64_t guest_rip, size_t guest_bytes, uintptr_t shadow_pc, size_t code_bytes,
-                              int immutable, int checked) {
-    X86Block *b = new_record(engine, sizeof(*b));
+static X86Block *record_block_in_bank(X86ShadowSpace *engine, uint64_t guest_rip, size_t guest_bytes,
+                                      uintptr_t shadow_pc, size_t code_bytes, int immutable, int checked, long bank) {
+    X86Block *b = pool_alloc(engine, &engine->block_pool, sizeof(*b));
     if (!b) return NULL;
     b->guest_rip = guest_rip;
     b->guest_bytes = guest_bytes;
@@ -1089,13 +1147,13 @@ static X86Block *record_block(X86ShadowSpace *engine, uint64_t guest_rip, size_t
     b->region = 0;
     b->source = NULL;
     b->in_patches = NULL;
-    if (index_block(engine, b)) {
-        free_record(engine, b, sizeof(*b));
+    if (index_block_in_bank(engine, b, bank)) {
+        pool_free(engine, &engine->block_pool, b, sizeof(*b));
         return NULL;
     }
     if (!immutable && list_by_page(engine, b)) {
         unindex_block(engine, b);
-        free_record(engine, b, sizeof(*b));
+        pool_free(engine, &engine->block_pool, b, sizeof(*b));
         return NULL;
     }
 
@@ -1119,6 +1177,11 @@ static X86Block *record_block(X86ShadowSpace *engine, uint64_t guest_rip, size_t
     return b;
 }
 
+static X86Block *record_block(X86ShadowSpace *engine, uint64_t guest_rip, size_t guest_bytes, uintptr_t shadow_pc,
+                              size_t code_bytes, int immutable, int checked) {
+    return record_block_in_bank(engine, guest_rip, guest_bytes, shadow_pc, code_bytes, immutable, checked, -1);
+}
+
 static void remove_patch(X86ShadowSpace *engine, DirectPatch *p) {
     if (p->s_prev) p->s_prev->s_next = p->s_next;
     else engine->bank_out_patches[p->site_bank] = p->s_next;
@@ -1129,7 +1192,7 @@ static void remove_patch(X86ShadowSpace *engine, DirectPatch *p) {
         if (p->t_next) p->t_next->t_prev = p->t_prev;
         p->target = NULL;
     }
-    free_record(engine, p, sizeof(*p));
+    pool_free(engine, &engine->patch_pool, p, sizeof(*p));
 }
 
 static void unpatch_block(X86ShadowSpace *engine, X86Block *b) {
@@ -1185,7 +1248,7 @@ static void forget_block(X86ShadowSpace *engine, X86Block *b) {
 static void free_block(X86ShadowSpace *engine, X86Block *b) {
     unindex_block(engine, b);
     free(b->source);
-    free_record(engine, b, sizeof(*b));
+    pool_free(engine, &engine->block_pool, b, sizeof(*b));
 }
 
 static void free_blocks(X86ShadowSpace *engine, X86Block **list) {
@@ -1767,6 +1830,8 @@ static X86Block *translate_locked(X86ShadowSpace *engine, X86ThreadState *state,
     req.step = single && (state->guest_tf || state->guest_ac);
     req.cell_top = space->cells + share_shift(engine, bank_idx);
     req.max_code_bytes = space->code_end - space->code;
+    unsigned char code_buf[X86_MAX_BLOCK_BYTES];
+    req.code_buf = code_buf;
     unsigned char source[X86_CHECK_MAX_GUEST_BYTES];
     // The bytes it is translated from, a copy for a checked page: those of the request, the copy
     // across into the next region included, whose block checks them all.
@@ -1791,7 +1856,6 @@ static X86Block *translate_locked(X86ShadowSpace *engine, X86ThreadState *state,
         (bad || again || ((start + res.guest_bytes - 1) & ~(uint64_t)(X86_PAGE_SIZE - 1)) == first_page))
         release_page_locked(engine, last_page);
     if (bad || again) {
-        if (!bad) free(res.code);
         *failed = bad && !again;
         return NULL;
     }
@@ -1800,14 +1864,12 @@ static X86Block *translate_locked(X86ShadowSpace *engine, X86ThreadState *state,
     // SIGILL, where another process may have bytes past the end that continue it. Such a block is the
     // process's own, translated again for it alone.
     if (shared && start + res.guest_bytes + X86_LONGEST_INSN > target.end) {
-        free(res.code);
         state->private_rip = guest_rip;
         return NULL;
     }
     if (shared) {
         int full;
         X86Block *b = share_publish_locked(engine, space, guest_rip, &target, &res, &full);
-        free(res.code);
         // An index that filled up meanwhile: the process leaves sharing and looks again.
         if (full) share_quit_locked(engine);
         *failed = !b && !full;
@@ -1823,7 +1885,6 @@ static X86Block *translate_locked(X86ShadowSpace *engine, X86ThreadState *state,
     engine->bank_filled[bank_idx] += code_bytes + cell_bytes;
     engine->stats.shadow_bytes_used += code_bytes + cell_bytes;
     memcpy(writable(engine, dst, res.code_bytes), res.code, res.code_bytes);
-    free(res.code);
     if (engine->host.name_code) name_block(engine, (uintptr_t)dst, guest_rip, &res);
 
     if (transient) {
@@ -1837,8 +1898,8 @@ static X86Block *translate_locked(X86ShadowSpace *engine, X86ThreadState *state,
         ++engine->stats.blocks_translated;
         return &engine->transient;
     }
-    X86Block *b = record_block(engine, guest_rip, res.guest_bytes, (uintptr_t)dst + X86_BLOCK_HEADER_BYTES,
-                               res.code_bytes, immutable, checked);
+    X86Block *b = record_block_in_bank(engine, guest_rip, res.guest_bytes, (uintptr_t)dst + X86_BLOCK_HEADER_BYTES,
+                                       res.code_bytes, immutable, checked, (long)bank_idx);
     if (b && checked && (b->source = malloc(res.guest_bytes))) memcpy(b->source, source, res.guest_bytes);
     if (b) {
         b->check_offset = (uint16_t)res.check_offset;
@@ -2583,34 +2644,6 @@ void x86_shadow_fork_space(X86ShadowSpace *child, X86ShadowSpace *parent) {
 
 // The block at guest_rip, translated if needed, for `state`. A guest fault when guest_rip is not
 // executable. NULL, with the locks let go, to look again (translate_locked).
-static X86Block *find_or_translate_locked(X86ShadowSpace *engine, X86ThreadState *state, uint64_t guest_rip, const char *how) {
-    X86Block *b = state->single_rip == guest_rip ? NULL : find_block(engine, guest_rip); // one instruction, anew
-    if (b) return b;
-    size_t avail = 0;
-    unsigned perms = 0;
-    if (!exec_region(engine, guest_rip, &avail, &perms)) {
-        x86_shadow_unlock(engine);
-        if (engine->host.trace)
-            fprintf(stderr, "vmia-x86-shadow: %s to non-executable guest RIP %#llx\n", how,
-                    (unsigned long long)guest_rip);
-        guest_fault(engine, guest_rip, X86_SHADOW_FAULT_SEGV);
-    }
-    int failed;
-    b = translate_locked(engine, state, guest_rip, &failed);
-    if (failed) {
-        x86_shadow_unlock(engine);
-        fprintf(stderr, "vmia-x86-shadow: translation failed at %#llx\n", (unsigned long long)guest_rip);
-        guest_fault(engine, guest_rip, X86_SHADOW_FAULT_INTERNAL);
-    }
-    if (!b) {
-        x86_shadow_unlock(engine);
-        return NULL;
-    }
-    if (engine->host.trace)
-        fprintf(stderr, "vmia-x86-shadow: block %#llx translated\n", (unsigned long long)guest_rip);
-    return b;
-}
-
 enum {
     LINUX_SIGILL = 4,
     LINUX_SIGTRAP = 5,
@@ -2661,7 +2694,7 @@ void x86_shadow_raise(X86ThreadState *state, X86ShadowSignal signal) {
 static int add_patch(X86ShadowSpace *engine, uintptr_t patch_site, int32_t orig_rel32, X86Block *target) {
     size_t site_bank = find_site_bank(engine, patch_site);
     if (site_bank >= engine->bank_count) return -1;
-    DirectPatch *p = new_record(engine, sizeof(*p));
+    DirectPatch *p = pool_alloc(engine, &engine->patch_pool, sizeof(*p));
     if (!p) return -1;
     p->patch_site = patch_site;
     p->orig_rel32 = orig_rel32;
@@ -2969,20 +3002,40 @@ static uintptr_t continue_learning(X86ShadowSpace *engine, X86ThreadState *state
         int64_t began = engine->host.monotonic_ns();
         x86_shadow_lock(engine);
         ++engine->stats.lookups;
-        if (engine->host.safe_point && !find_block(engine, rip) &&
-            !exec_region(engine, rip, &avail, &permissions)) {
-            int access = guest_memory_access_at(engine->host.memory, state->saved_rip);
-            x86_shadow_unlock(engine);
-            // A page fault of the instruction fetch: user mode, I/D, present for a mapping the guest
-            // may access somehow (x86_cpu_fetch_fault says why).
-            raise_guest_signal(engine, state, (X86ShadowSignal){
-                .signal = LINUX_SIGSEGV, .code = access < 0 ? LINUX_SEGV_MAPERR : LINUX_SEGV_ACCERR,
-                .address = state->saved_rip, .has_trap = 1, .trapno = 14, .error = 0x14u | (access > 0 ? 1u : 0)});
-            patch_site = learn_jump = 0; // the thread continues in its handler now
-            continue;
+        X86Block *b = state->single_rip == rip ? NULL : find_block(engine, rip);
+        if (!b) {
+            if (!exec_region(engine, rip, &avail, &permissions)) {
+                if (engine->host.safe_point) {
+                    int access = guest_memory_access_at(engine->host.memory, state->saved_rip);
+                    x86_shadow_unlock(engine);
+                    // A page fault of the instruction fetch: user mode, I/D, present for a mapping the guest
+                    // may access somehow (x86_cpu_fetch_fault says why).
+                    raise_guest_signal(engine, state, (X86ShadowSignal){
+                        .signal = LINUX_SIGSEGV, .code = access < 0 ? LINUX_SEGV_MAPERR : LINUX_SEGV_ACCERR,
+                        .address = state->saved_rip, .has_trap = 1, .trapno = 14, .error = 0x14u | (access > 0 ? 1u : 0)});
+                    patch_site = learn_jump = 0; // the thread continues in its handler now
+                    continue;
+                }
+                x86_shadow_unlock(engine);
+                if (engine->host.trace)
+                    fprintf(stderr, "vmia-x86-shadow: %s to non-executable guest RIP %#llx\n",
+                            patch_site ? "direct branch" : "jump", (unsigned long long)rip);
+                guest_fault(engine, rip, X86_SHADOW_FAULT_SEGV);
+            }
+            int failed;
+            b = translate_locked(engine, state, rip, &failed);
+            if (failed) {
+                x86_shadow_unlock(engine);
+                fprintf(stderr, "vmia-x86-shadow: translation failed at %#llx\n", (unsigned long long)rip);
+                guest_fault(engine, rip, X86_SHADOW_FAULT_INTERNAL);
+            }
+            if (!b) {
+                x86_shadow_unlock(engine);
+                continue; // look again
+            }
+            if (engine->host.trace)
+                fprintf(stderr, "vmia-x86-shadow: block %#llx translated\n", (unsigned long long)rip);
         }
-        X86Block *b = find_or_translate_locked(engine, state, rip, patch_site ? "direct branch" : "jump");
-        if (!b) continue; // look again
         // The branch is in code the thread ran in epoch `ran`, which may have been emptied for
         // reuse since (recycle_locked).
         if (!b->transient) publish_table_slot(engine, rip, b->shadow_pc);
@@ -4180,10 +4233,12 @@ static void reset_all_locked(X86ShadowSpace *engine) {
     for (size_t i = 0; i < engine->bank_count; ++i) {
         while (engine->bank_out_patches[i]) {
             DirectPatch *next = engine->bank_out_patches[i]->s_next;
-            free_record(engine, engine->bank_out_patches[i], sizeof(DirectPatch));
+            pool_free(engine, &engine->patch_pool, engine->bank_out_patches[i], sizeof(DirectPatch));
             engine->bank_out_patches[i] = next;
         }
     }
+    pool_destroy(&engine->block_pool);
+    pool_destroy(&engine->patch_pool);
     memset(engine->code_region_bits, 0, sizeof(engine->code_region_bits));
     hybrid_clear_locked(engine);
     shadow_watch_reset(&engine->watch);

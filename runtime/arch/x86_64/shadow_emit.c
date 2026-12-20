@@ -2386,7 +2386,7 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
     size_t cap = req->max_code_bytes && req->max_code_bytes < X86_MAX_BLOCK_BYTES ? req->max_code_bytes
                                                                                   : X86_MAX_BLOCK_BYTES;
     if (cap < X86_MIN_CODE_BYTES) return -1;
-    unsigned char *buf = malloc(cap);
+    unsigned char *buf = req->code_buf ? req->code_buf : malloc(cap);
     if (!buf) return -1;
 
     X86Emit e = {
@@ -2802,7 +2802,7 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
         emit_source_check(&e, check_entry, guest_start, req->bytes, source_bytes, &check_offset, &check_end);
 
     if (e.overflow) {
-        free(buf);
+        if (!req->code_buf) free(buf);
         return -1;
     }
 
