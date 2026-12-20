@@ -3317,6 +3317,85 @@ fn lower_smod_spirv(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(out_bytes)
 }
 
+fn lower_unsigned_snegate_spirv(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() < 20 || bytes.len() % 4 != 0 { return None; }
+    let nw = bytes.len() / 4;
+    let words: Vec<u32> = (0..nw)
+        .map(|i| u32::from_le_bytes([bytes[i*4], bytes[i*4+1], bytes[i*4+2], bytes[i*4+3]]))
+        .collect();
+    let mut unsigned_tys: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut first_fn_word = nw;
+    let mut needed_tys: Vec<u32> = Vec::new();
+    let mut i = 5usize;
+    while i < nw {
+        let w = words[i];
+        let wc = (w >> 16) as usize;
+        let op = w & 0xFFFF;
+        if wc == 0 || i + wc > nw { break; }
+        match op {
+            21 if wc == 4 && words[i + 3] == 0 => { unsigned_tys.insert(words[i + 1]); } // OpTypeInt unsigned
+            23 if wc == 4 && unsigned_tys.contains(&words[i + 2]) => { unsigned_tys.insert(words[i + 1]); } // OpTypeVector of unsigned
+            54 if first_fn_word == nw => { first_fn_word = i; }
+            126 if wc == 4 && unsigned_tys.contains(&words[i + 1]) => { // OpSNegate on unsigned type
+                let ty = words[i + 1];
+                if !needed_tys.contains(&ty) { needed_tys.push(ty); }
+            }
+            _ => {}
+        }
+        i += wc;
+    }
+    if needed_tys.is_empty() || first_fn_word == nw { return None; }
+
+    let mut next_id = words[3].max(1);
+    let mut alloc_id = || -> u32 { let id = next_id; next_id += 1; id };
+    let mut decl_words: Vec<u32> = Vec::new();
+    let mut zero_consts: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+    for &ty in &needed_tys {
+        let zid = alloc_id();
+        decl_words.push((3u32 << 16) | 46u32); // OpConstantNull %ty %zid
+        decl_words.push(ty); decl_words.push(zid);
+        zero_consts.insert(ty, zid);
+    }
+
+    let mut out_words: Vec<u32> = Vec::with_capacity(nw + decl_words.len() + 32);
+    out_words.extend_from_slice(&words[..5]);
+    let mut j = 5usize;
+    let mut decls_emitted = false;
+    while j < nw {
+        if !decls_emitted && j >= first_fn_word {
+            decls_emitted = true;
+            out_words.extend_from_slice(&decl_words);
+        }
+        let w = words[j];
+        let wc = (w >> 16) as usize;
+        let op = w & 0xFFFF;
+        if wc == 0 || j + wc > nw {
+            out_words.extend_from_slice(&words[j..]);
+            break;
+        }
+        if op == 126 && wc == 4 {
+            let ty = words[j + 1];
+            if let Some(&zid) = zero_consts.get(&ty) {
+                let res = words[j + 2];
+                let x = words[j + 3];
+                // OpISub %ty %res %zid %x  (0u - x)
+                out_words.push((5u32 << 16) | 130u32);
+                out_words.push(ty); out_words.push(res); out_words.push(zid); out_words.push(x);
+                j += wc;
+                continue;
+            }
+        }
+        out_words.extend_from_slice(&words[j..j + wc]);
+        j += wc;
+    }
+    out_words[3] = next_id;
+    let mut out_bytes = Vec::with_capacity(out_words.len() * 4);
+    for w in out_words {
+        out_bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    Some(out_bytes)
+}
+
 pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
     let vs_input_comps = extract_vs_input_components(spv_bytes);
     let step0 = sanitize_spv_extensions_and_barriers(spv_bytes);
@@ -3418,7 +3497,9 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
     let step14 = lower_outer_product_spirv(after13);
     let after14 = step14.as_deref().unwrap_or(after13);
     let step15 = lower_smod_spirv(after14);
-    let parse_bytes = step15.as_deref().unwrap_or(after14);
+    let after15 = step15.as_deref().unwrap_or(after14);
+    let step16 = lower_unsigned_snegate_spirv(after15);
+    let parse_bytes = step16.as_deref().unwrap_or(after15);
     let (mut min_signed_q, mut max_signed_q) = collect_atomic_minmax_signedness(parse_bytes);
     let opts = naga::front::spv::Options {
         adjust_coordinate_space: false,
