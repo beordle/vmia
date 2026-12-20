@@ -755,7 +755,7 @@ static int bio_shm_call(uint32_t subop, int32_t arg1, uint32_t arg2, int32_t arg
     if (atomic_load_explicit(&shard->broker_sleeping, memory_order_seq_cst))
         syscall(SYS_futex, &shard->doorbell, FUTEX_WAKE, 1, NULL, NULL, 0);
 
-    for (unsigned spin = 0; spin < 4000; ++spin) {
+    for (unsigned spin = 0; spin < 200; ++spin) {
         if (atomic_load_explicit(&slot->state, memory_order_acquire) == BIO_SLOT_DONE) goto done;
         bio_cpu_pause();
     }
@@ -2388,7 +2388,7 @@ static void *serve_shm_thread(void *argument) {
             idle = 0;
             continue;
         }
-        if (++idle < 4000) {
+        if (++idle < 200) {
             bio_cpu_pause();
             continue;
         }

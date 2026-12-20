@@ -53,16 +53,30 @@ static uint64_t within_file(const GuestMemory *memory, const GuestRegion *region
     return bytes < end - at ? bytes : end - at;
 }
 
+static _Thread_local size_t tls_access_hint;
+
 static uint64_t accessible(const GuestMemory *memory, uint64_t address, unsigned required,
                            const GuestRegion **region) {
     *region = &memory->stack;
     uint64_t bytes = available(**region, address, required);
     if (!bytes && region_indexed(memory)) {
-        size_t probes = 0;
-        const GuestRegion *found = region_bound(memory, address, NULL, &probes);
+        size_t hint = tls_access_hint;
+        if (hint < memory->region_count) {
+            const GuestRegion *cached = guest_region_at(memory, hint);
+            bytes = available(*cached, address, required);
+            if (bytes) {
+                *region = cached;
+                bytes = within_file(memory, cached, address, bytes);
+                mm_measure(MM_ACCESS, memory->region_count, 0, !bytes);
+                return bytes;
+            }
+        }
+        size_t probes = 0, rank = 0;
+        const GuestRegion *found = region_bound(memory, address, &rank, &probes);
         if (found) {
             *region = found;
             bytes = within_file(memory, found, address, available(*found, address, required));
+            if (bytes) tls_access_hint = rank;
         }
         mm_measure(MM_ACCESS, memory->region_count, probes, !bytes);
         return bytes;

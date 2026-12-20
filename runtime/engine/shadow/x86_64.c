@@ -998,7 +998,7 @@ static int index_block_in_bank(X86ShadowSpace *engine, X86Block *b, long bank) {
     for (size_t page = first; page <= last; ++page) {
         HostPageBlocks *list = &engine->host_pages[bank][page];
         if (list->count == list->capacity) {
-            uint32_t capacity = list->capacity ? 2 * list->capacity : 8;
+            uint32_t capacity = list->capacity ? 2 * list->capacity : 32;
             X86Block **grown = realloc(list->blocks, capacity * sizeof(*grown));
             if (!grown) {
                 while (page-- > first) {
@@ -2836,7 +2836,7 @@ static void learn_site(X86ShadowSpace *engine, uintptr_t learn_jump, uintptr_t l
 // header still has its key (recycle_locked empties the table again for those it puts
 // back too late). Returns 0 for the locked way, with the thread not running again: the locked way
 // may wait for a recycling, which must not wait for it.
-static uintptr_t continue_unlocked(X86ShadowSpace *engine, X86ThreadState *state) {
+static uintptr_t continue_unlocked(X86ShadowSpace *engine, X86ThreadState *state, int skip_table) {
     if (!state->listed) return 0;
     uint64_t rip = thread_block_id(state), key = x86_table_key(rip);
     __atomic_store_n(&state->epoch, __atomic_load_n(&engine->epoch, __ATOMIC_ACQUIRE), __ATOMIC_RELAXED);
@@ -2844,12 +2844,14 @@ static uintptr_t continue_unlocked(X86ShadowSpace *engine, X86ThreadState *state
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     uintptr_t pc = 0;
     if (!__atomic_load_n(&engine->recycling, __ATOMIC_RELAXED)) {
-        for (unsigned way = 0; way < X86_TABLE_WAYS && !pc; ++way) {
-            uintptr_t entry = __atomic_load_n(&engine->table_entries[x86_table_slot(rip, way)], __ATOMIC_ACQUIRE);
-            // An entry is the header's distance from the table modulo 2^64 (table_entry): a block
-            // below the table (a shared translation) wraps, so the sum is an integer's, not a pointer's.
-            const uint64_t *header = (const uint64_t *)((uintptr_t)engine->table + entry);
-            if (entry && __atomic_load_n(header, __ATOMIC_ACQUIRE) == key) pc = (uintptr_t)header + X86_BLOCK_HEADER_BYTES;
+        if (!skip_table) {
+            for (unsigned way = 0; way < X86_TABLE_WAYS && !pc; ++way) {
+                uintptr_t entry = __atomic_load_n(&engine->table_entries[x86_table_slot(rip, way)], __ATOMIC_ACQUIRE);
+                // An entry is the header's distance from the table modulo 2^64 (table_entry): a block
+                // below the table (a shared translation) wraps, so the sum is an integer's, not a pointer's.
+                const uint64_t *header = (const uint64_t *)((uintptr_t)engine->table + entry);
+                if (entry && __atomic_load_n(header, __ATOMIC_ACQUIRE) == key) pc = (uintptr_t)header + X86_BLOCK_HEADER_BYTES;
+            }
         }
         if (!pc) {
             const X86Block *b = find_block_unlocked(engine, rip);
@@ -2901,8 +2903,8 @@ static int on_compat_cpu(X86ShadowSpace *engine, const X86ThreadState *state) {
 static void note_site(X86ShadowSpace *engine, uint64_t guest_rip, unsigned kind, unsigned op); // trap sites, below
 enum { SITE_SAFE_POINT = 0xf0, SITE_WRITE_WATCH = 0xf1, SITE_FAULT = 0xf2, SITE_EXIT = 0xf3 };
 
-static uintptr_t continue_learning(X86ShadowSpace *engine, X86ThreadState *state, uintptr_t patch_site, uintptr_t learn_jump,
-                                   uintptr_t link_jump) {
+static uintptr_t continue_learning_ex(X86ShadowSpace *engine, X86ThreadState *state, uintptr_t patch_site, uintptr_t learn_jump,
+                                      uintptr_t link_jump, int skip_table) {
     // --debug shadow-trap-sites: where translated code left for the engine to find its next block
     // (by that block's guest RIP), and from what: a direct branch not linked yet or not linkable,
     // a branch that learns its targets, or neither (an indirect branch the table missed, a return).
@@ -2938,7 +2940,7 @@ static uintptr_t continue_learning(X86ShadowSpace *engine, X86ThreadState *state
         patch_site = learn_jump = 0;
     }
     if (!on_compat_cpu(engine, state) && !state->single_rip && !gdb_rsp_slow_needed()) {
-        uintptr_t pc = continue_unlocked(engine, state);
+        uintptr_t pc = continue_unlocked(engine, state, skip_table);
         if (pc && (patch_site || learn_jump) &&
             link_if_free(engine, ran, thread_block_id(state), pc, patch_site, learn_jump, link_jump)) {
             __atomic_store_n(&state->running, 0, __ATOMIC_RELAXED); // the locked way, as continue_unlocked's 0
@@ -2963,6 +2965,7 @@ static uintptr_t continue_learning(X86ShadowSpace *engine, X86ThreadState *state
         x86_shadow_lock(engine);
         ++engine->stats.lookups;
         X86Block *b = state->single_rip == rip ? NULL : find_block(engine, rip);
+        int newly_translated = 0;
         if (!b) {
             if (!exec_region(engine, rip, &avail, &permissions)) {
                 if (engine->host.safe_point) {
@@ -2993,12 +2996,13 @@ static uintptr_t continue_learning(X86ShadowSpace *engine, X86ThreadState *state
                 x86_shadow_unlock(engine);
                 continue; // look again
             }
+            newly_translated = 1;
             if (engine->host.trace)
                 fprintf(stderr, "vmia-x86-shadow: block %#llx translated\n", (unsigned long long)rip);
         }
         // The branch is in code the thread ran in epoch `ran`, which may have been emptied for
         // reuse since (recycle_locked).
-        if (!b->transient) publish_table_slot(engine, rip, b->shadow_pc);
+        if (!newly_translated && !b->transient) publish_table_slot(engine, rip, b->shadow_pc);
         if (patch_site && code_alive(engine, ran, patch_site) && !b->transient) link_block(engine, patch_site, b);
         if (learn_jump && code_alive(engine, ran, learn_jump)) learn_site(engine, learn_jump, link_jump, b);
         uintptr_t pc = b->shadow_pc;
@@ -3012,8 +3016,13 @@ static uintptr_t continue_learning(X86ShadowSpace *engine, X86ThreadState *state
     }
 }
 
+static uintptr_t continue_learning(X86ShadowSpace *engine, X86ThreadState *state, uintptr_t patch_site, uintptr_t learn_jump,
+                                   uintptr_t link_jump) {
+    return continue_learning_ex(engine, state, patch_site, learn_jump, link_jump, 0);
+}
+
 static uintptr_t continue_at(X86ShadowSpace *engine, X86ThreadState *state, uintptr_t patch_site) {
-    return continue_learning(engine, state, patch_site, 0, 0);
+    return continue_learning_ex(engine, state, patch_site, 0, 0, 0);
 }
 
 uintptr_t x86_shadow_continue(X86ThreadState *state) {
@@ -3023,7 +3032,7 @@ uintptr_t x86_64_shadow_resolve_indirect(X86ThreadState *state, uint64_t guest_r
     X86ShadowSpace *engine = state->engine;
     __atomic_add_fetch(&engine->stats.indirect_misses, 1, __ATOMIC_RELAXED);
     state->saved_rip = x86_rip_address(guest_rip); // a block identity (32-bit code's has its bit)
-    return continue_at(engine, state, 0);
+    return continue_learning_ex(engine, state, 0, 0, 0, 1);
 }
 
 uintptr_t x86_64_shadow_resolve_direct(X86ThreadState *state, uintptr_t patch_site, uint64_t target_rip) {
