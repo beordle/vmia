@@ -874,9 +874,25 @@ typedef struct {
 } VkGpuLibrary;
 
 typedef struct {
+    uint32_t constantID;
+    uint32_t offset;
+    size_t size;
+} VkSpecializationMapEntry;
+
+typedef struct {
+    uint32_t mapEntryCount;
+    const VkSpecializationMapEntry *pMapEntries;
+    size_t dataSize;
+    const void *pData;
+} VkSpecializationInfo;
+
+typedef struct {
     AirSpirvModule spv;
     int has_spv;
     VkShaderModule shader_module;
+    VkSpecializationMapEntry *spec_entries;
+    uint32_t *spec_data;
+    VkSpecializationInfo spec_info;
 } VkGpuFunction;
 
 static VmiaDlHandle vk_open_runtime(void) {
@@ -1556,6 +1572,38 @@ static void *vk_function_create(void *ctx, const KernelGpuContext *gctx, const V
     VkGpuFunction *fn = calloc(1, sizeof(*fn));
     if (!fn) return NULL;
     if (out_func_type) *out_func_type = vk_get_function_type(ctx, lib, desc ? desc->name : NULL);
+    // Pitfall 7: Capture MTLFunctionConstantValues -> Vulkan VkSpecializationInfo (value + is_defined flag).
+    if (desc && desc->const_count > 0 &&
+        desc_bytes >= sizeof(VmiaGpuFunctionDesc) + (size_t)desc->const_count * sizeof(VmiaGpuFuncConst)) {
+        uint32_t nc = desc->const_count < 256 ? desc->const_count : 256;
+        const VmiaGpuFuncConst *fcs = (const VmiaGpuFuncConst *)(desc + 1);
+        fn->spec_entries = calloc((size_t)nc * 2u, sizeof(VkSpecializationMapEntry));
+        fn->spec_data = calloc((size_t)nc * 2u, sizeof(uint32_t));
+        if (fn->spec_entries && fn->spec_data) {
+            uint32_t ne = 0;
+            for (uint32_t i = 0; i < nc; ++i) {
+                uint32_t v = 0;
+                uint32_t clen = fcs[i].data_len < 4u ? fcs[i].data_len : 4u;
+                if (clen) memcpy(&v, fcs[i].data, clen);
+                fn->spec_data[ne] = v;
+                fn->spec_entries[ne] = (VkSpecializationMapEntry){
+                    .constantID = fcs[i].index, .offset = ne * 4u, .size = 4u,
+                };
+                ne++;
+                fn->spec_data[ne] = 1u; // VkBool32 true for is_function_constant_defined
+                fn->spec_entries[ne] = (VkSpecializationMapEntry){
+                    .constantID = VMIA_VK_SPEC_DEFINED_BASE + fcs[i].index, .offset = ne * 4u, .size = 4u,
+                };
+                ne++;
+            }
+            fn->spec_info = (VkSpecializationInfo){
+                .mapEntryCount = ne,
+                .pMapEntries = fn->spec_entries,
+                .dataSize = (size_t)ne * sizeof(uint32_t),
+                .pData = fn->spec_data,
+            };
+        }
+    }
     if (lib && lib->has_mtlb && desc && desc->name[0]) {
         int tr_rc = -1;
         if (g_vk_air_mode != 1 && air_llvm_available()) {
@@ -1630,6 +1678,8 @@ static void vk_object_destroy(void *ctx, uint32_t kind, void *backend_obj) {
             c->destroy_shader_module(c->device, fn->shader_module, NULL);
         }
         if (fn->has_spv) air_spirv_destroy(&fn->spv);
+        free(fn->spec_entries);
+        free(fn->spec_data);
         free(fn);
         return;
     }
@@ -1951,11 +2001,13 @@ static void *vk_render_pipeline_create(void *ctx, const KernelGpuContext *gctx, 
                 {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                  .stage = VK_SHADER_STAGE_VERTEX_BIT,
                  .module = vfn->shader_module,
-                 .pName = vfn->spv.entry_name[0] ? vfn->spv.entry_name : "main"},
+                 .pName = vfn->spv.entry_name[0] ? vfn->spv.entry_name : "main",
+                 .pSpecializationInfo = vfn->spec_info.mapEntryCount ? &vfn->spec_info : NULL},
                 {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                  .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
                  .module = ffn->shader_module,
-                 .pName = ffn->spv.entry_name[0] ? ffn->spv.entry_name : "main"},
+                 .pName = ffn->spv.entry_name[0] ? ffn->spv.entry_name : "main",
+                 .pSpecializationInfo = ffn->spec_info.mapEntryCount ? &ffn->spec_info : NULL},
             };
             VkVertexInputBindingDescription vbinds[16];
             VkVertexInputAttributeDescription vattrs[16];

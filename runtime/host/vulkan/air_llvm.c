@@ -107,6 +107,8 @@ typedef struct {
 
     LLVMValueRef (*first_fn)(LLVMModuleRef);
     LLVMValueRef (*next_fn)(LLVMValueRef);
+    LLVMValueRef (*first_global)(LLVMModuleRef);
+    LLVMValueRef (*next_global)(LLVMValueRef);
     int (*is_decl)(LLVMValueRef);
     const char *(*val_name2)(LLVMValueRef, size_t *);
     unsigned (*count_params)(LLVMValueRef);
@@ -207,6 +209,8 @@ static int air_llvm_load(void) {
     LOAD_SYM(mod_dispose, "LLVMDisposeModule");
     LOAD_SYM(first_fn, "LLVMGetFirstFunction");
     LOAD_SYM(next_fn, "LLVMGetNextFunction");
+    LOAD_SYM(first_global, "LLVMGetFirstGlobal");
+    LOAD_SYM(next_global, "LLVMGetNextGlobal");
     LOAD_SYM(is_decl, "LLVMIsDeclaration");
     LOAD_SYM(val_name2, "LLVMGetValueName2");
     LOAD_SYM(count_params, "LLVMCountParams");
@@ -611,13 +615,33 @@ int air_llvm_bc_parse(AirBcModule *out, const void *bc_data, size_t bc_size, con
         }
     }
 
-    // 2. Parse !air.vertex / !air.fragment / !air.kernel metadata.
+    // 2. Parse !air.vertex / !air.fragment / !air.kernel metadata + Pitfall 3 varying location alignment.
     lower_parse_named_md(out, lmod, "air.vertex", 0);
     lower_parse_named_md(out, lmod, "air.fragment", 1);
     lower_parse_named_md(out, lmod, "air.kernel", 0);
+    air_vk_assign_varying_locations(out->bindings, out->binding_count);
+
+    // 2b. Pitfall 7: Collect all Metal [[function_constant(N)]] globals (@...MTL_FC_INIT_<N>_...).
+    uint32_t global_ssa = 0;
+    for (LLVMValueRef g = g_llvm.first_global(lmod); g; g = g_llvm.next_global(g)) {
+        size_t glen = 0;
+        const char *gname = g_llvm.val_name2(g, &glen);
+        if (!gname || glen == 0) continue;
+        const char *tag = strstr(gname, ".MTL_FC_INIT_");
+        if (tag && out->func_const_count < 128) {
+            uint32_t fc_id = (uint32_t)strtoul(tag + 13, NULL, 10);
+            uint32_t sid = global_ssa++;
+            out->func_consts[out->func_const_count++] = (AirFuncConstGlobal){
+                .ssa_id = sid,
+                .const_id = fc_id,
+                .type_idx = lower_add_type(&lc, g_llvm.type_of(g)),
+            };
+            lower_put_val(&lc, g, sid);
+        }
+    }
 
     // 3. Lower the chosen entry function's parameters, constants, basic blocks, and instructions.
-    out->global_val_base = 0;
+    out->global_val_base = global_ssa;
     if (chosen_fn) {
         // Reserve [0 .. 511] for interned constants, then params, then instructions.
         // Pre-scan all operands in the function to intern constants first so const_count is final

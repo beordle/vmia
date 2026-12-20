@@ -1432,6 +1432,7 @@ int air_bc_parse(AirBcModule *out, const void *bc_data, size_t bc_size) {
         air_bc_destroy(out);
         return rc;
     }
+    air_vk_assign_varying_locations(out->bindings, out->binding_count);
     return 0;
 }
 

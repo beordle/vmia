@@ -147,6 +147,12 @@ typedef struct {
 } AirBindingDesc;
 
 typedef struct {
+    uint32_t ssa_id;    // global SSA ID representing the function constant pointer
+    uint32_t const_id;  // Metal [[function_constant(N)]] index N
+    uint32_t type_idx;  // AirType index of the constant value
+} AirFuncConstGlobal;
+
+typedef struct {
     AirType *types;
     size_t type_count;
     AirBcFuncDecl *funcs;
@@ -157,6 +163,8 @@ typedef struct {
     size_t inst_count;
     AirBindingDesc bindings[64];
     uint32_t binding_count;
+    AirFuncConstGlobal func_consts[128];
+    uint32_t func_const_count;
     uint32_t global_val_base; // number of global values (globals + funcs) before module constants
     uint32_t func_arg_count;  // parameter count of entry function
     uint32_t param_types[32]; // AirType indices for entry function parameters
@@ -193,6 +201,11 @@ enum {
     VMIA_VK_BIND_SMP_BASE = 32,
     VMIA_VK_BIND_COMP_IMG_BASE = 32,
     VMIA_VK_BIND_COMP_SMP_BASE = 40,
+
+    // Pitfall 7: SPIR-V SpecId convention for Metal [[function_constant(id)]]:
+    //   SpecId = id                        -> constant value (uint32_t / float / bool)
+    //   SpecId = VMIA_VK_SPEC_DEFINED_BASE + id -> VkBool32 (1 if provided in MTLFunctionConstantValues, 0 otherwise)
+    VMIA_VK_SPEC_DEFINED_BASE = 10000,
 };
 
 // 128-byte Push Constant block (guaranteed minimum maxPushConstantsSize in Vulkan 1.1).
@@ -256,6 +269,11 @@ typedef struct {
     uint32_t lowered_intrinsics;
     uint32_t fallback_intrinsics;
 } AirSpirvModule;
+
+// Pitfall 3: Unified varying location assignment shared by Route A and Route B.
+// Sorts non-position AIR_BIND_VERTEX_OUTPUT / AIR_BIND_FRAGMENT_INPUT deterministically by air.arg_name
+// (or declaration order when unnamed) and assigns contiguous Vulkan locations 0, 1, 2, ...
+void air_vk_assign_varying_locations(AirBindingDesc *bindings, uint32_t count);
 
 // Translate a decoded AIR bitcode module into a valid Vulkan 1.1 / SPIR-V 1.3 binary.
 // Returns 0 on success, <0 on error.

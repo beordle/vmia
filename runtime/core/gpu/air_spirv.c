@@ -35,6 +35,8 @@ enum {
     SPV_OP_TYPE_FUNCTION = 33,
     SPV_OP_CONSTANT = 43,
     SPV_OP_CONSTANT_COMPOSITE = 44,
+    SPV_OP_SPEC_CONSTANT_FALSE = 49,
+    SPV_OP_SPEC_CONSTANT = 50,
     SPV_OP_FUNCTION = 54,
     SPV_OP_FUNCTION_END = 56,
     SPV_OP_VARIABLE = 59,
@@ -128,6 +130,7 @@ enum {
     SPV_SC_STORAGE_BUFFER = 12,
 
     // Decorations
+    SPV_DEC_SPEC_ID = 1,
     SPV_DEC_BLOCK = 2,
     SPV_DEC_ARRAY_STRIDE = 6,
     SPV_DEC_BUILTIN = 11,
@@ -231,6 +234,7 @@ typedef enum {
     AIR_INTRIN_CONVERT,
     AIR_INTRIN_ANY,
     AIR_INTRIN_BITREVERSE,
+    AIR_INTRIN_IS_FC_DEFINED,
 } AirIntrinKind;
 
 static AirIntrinKind air_classify_intrinsic(const char *name, uint32_t *out_glsl_op) {
@@ -328,7 +332,43 @@ static AirIntrinKind air_classify_intrinsic(const char *name, uint32_t *out_glsl
     if (strncmp(s, "convert", 7) == 0) return AIR_INTRIN_CONVERT;
     if (strncmp(s, "any.", 4) == 0) return AIR_INTRIN_ANY;
     if (strncmp(s, "reverse_bits", 12) == 0) return AIR_INTRIN_BITREVERSE;
+    if (strncmp(s, "is_function_constant_defined", 28) == 0) return AIR_INTRIN_IS_FC_DEFINED;
     return AIR_INTRIN_NONE;
+}
+
+void air_vk_assign_varying_locations(AirBindingDesc *bindings, uint32_t count) {
+    if (!bindings || count == 0) return;
+    // Collect indices of non-position VS outputs and FS inputs separately and sort each by air.arg_name.
+    for (int pass = 0; pass < 2; ++pass) {
+        AirBindingKind target = (pass == 0) ? AIR_BIND_VERTEX_OUTPUT : AIR_BIND_FRAGMENT_INPUT;
+        uint32_t idxs[64];
+        uint32_t n = 0;
+        for (uint32_t i = 0; i < count && n < 64; ++i) {
+            if (bindings[i].kind == target) idxs[n++] = i;
+        }
+        // Deterministic insertion sort by arg_name (empty names sort after named, preserving order).
+        for (uint32_t i = 1; i < n; ++i) {
+            uint32_t key = idxs[i];
+            int j = (int)i - 1;
+            while (j >= 0) {
+                const char *a = bindings[idxs[j]].name;
+                const char *b = bindings[key].name;
+                int cmp = 0;
+                if (a[0] && b[0]) cmp = strcmp(a, b);
+                else if (!a[0] && b[0]) cmp = 1;
+                if (cmp > 0) {
+                    idxs[j + 1] = idxs[j];
+                    j--;
+                } else {
+                    break;
+                }
+            }
+            idxs[j + 1] = key;
+        }
+        for (uint32_t i = 0; i < n; ++i) {
+            bindings[idxs[i]].location_index = i;
+        }
+    }
 }
 
 static void spv_reflect_resources(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stage) {
@@ -937,7 +977,42 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
     }
     SpvVal *ssa_vals = calloc(ssa_cap, sizeof(SpvVal));
     SpvBuf extra_consts = {0};
+    SpvBuf extra_decs = {0};
     SpvBuf body = {0};
+
+    // Pitfall 7: Emit native SPIR-V OpSpecConstant (SpecId = fc_id) + OpSpecConstantFalse (SpecId = 10000 + fc_id)
+    // for every Metal [[function_constant(id)]] global.
+    uint32_t fc_val_ids[128] = {0};
+    uint32_t fc_def_ids[128] = {0};
+    uint32_t fc_cnt = mod->func_const_count < 128 ? mod->func_const_count : 128;
+    for (uint32_t fi = 0; fi < fc_cnt; ++fi) {
+        const AirFuncConstGlobal *fc = &mod->func_consts[fi];
+        uint32_t vid = next_id++;
+        uint32_t did = next_id++;
+        fc_val_ids[fi] = vid;
+        fc_def_ids[fi] = did;
+        spv_op(&extra_decs, SPV_OP_DECORATE, 4);
+        spv_push(&extra_decs, vid);
+        spv_push(&extra_decs, SPV_DEC_SPEC_ID);
+        spv_push(&extra_decs, fc->const_id);
+        spv_op(&extra_decs, SPV_OP_DECORATE, 4);
+        spv_push(&extra_decs, did);
+        spv_push(&extra_decs, SPV_DEC_SPEC_ID);
+        spv_push(&extra_decs, VMIA_VK_SPEC_DEFINED_BASE + fc->const_id);
+        spv_op(&extra_consts, SPV_OP_SPEC_CONSTANT, 4);
+        spv_push(&extra_consts, id_u32);
+        spv_push(&extra_consts, vid);
+        spv_push(&extra_consts, 0u);
+        spv_op(&extra_consts, SPV_OP_SPEC_CONSTANT_FALSE, 3);
+        spv_push(&extra_consts, id_bool);
+        spv_push(&extra_consts, did);
+        if (ssa_vals && fc->ssa_id < ssa_cap) {
+            spv_set_val(ssa_vals, ssa_cap, fc->ssa_id, SPV_VAL_U32, vid);
+            ssa_vals[fc->ssa_id].res_slot = (int8_t)(-2 - (int8_t)(fi < 120 ? fi : 120));
+            ssa_vals[fc->ssa_id].const_u32 = fi;
+            ssa_vals[fc->ssa_id].has_const_u32 = 1;
+        }
+    }
 
     SpvEmitCtx ctx = {
         .body = &body,
@@ -1166,8 +1241,34 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                 }
             }
             out->translated_insts++;
-        } else if (ins->op == AIR_OP_LOAD && has_buf) {
+        } else if (ins->op == AIR_OP_LOAD) {
             const SpvVal *pv = (ins->op_count >= 1) ? spv_get_val(ssa_vals, ssa_cap, ins->ops[0]) : NULL;
+            if (pv && pv->res_slot <= -2 && pv->has_const_u32 && pv->const_u32 < fc_cnt) {
+                // Pitfall 7: Load from a [[function_constant(id)]] global -> directly yield OpSpecConstant!
+                uint32_t vid = fc_val_ids[pv->const_u32];
+                SpvValKind lk = spv_air_type_to_kind(mod, ins->type_idx);
+                if (lk == SPV_VAL_BOOL) {
+                    uint32_t bres = next_id++;
+                    spv_op(&body, SPV_OP_INOT_EQUAL, 5);
+                    spv_push(&body, id_bool);
+                    spv_push(&body, bres);
+                    spv_push(&body, vid);
+                    spv_push(&body, id_c_u32_zero);
+                    cur_bool_cond = bres;
+                    spv_set_val(ssa_vals, ssa_cap, this_val, SPV_VAL_BOOL, bres);
+                } else if (lk == SPV_VAL_F32) {
+                    uint32_t fres = next_id++;
+                    spv_op(&body, SPV_OP_BITCAST, 4);
+                    spv_push(&body, id_f32);
+                    spv_push(&body, fres);
+                    spv_push(&body, vid);
+                    cur_scalar = fres;
+                    spv_set_val(ssa_vals, ssa_cap, this_val, SPV_VAL_F32, fres);
+                } else {
+                    spv_set_val(ssa_vals, ssa_cap, this_val, SPV_VAL_U32, vid);
+                }
+                out->translated_insts++;
+            } else if (has_buf) {
             int8_t bslot = (pv && pv->res_slot >= 0) ? pv->res_slot : (int8_t)buf_binding;
             uint32_t ssbo_var = (bslot >= 0 && bslot < 16 && id_var_ssbo_slots[bslot])
                                     ? id_var_ssbo_slots[bslot] : id_var_ssbo;
@@ -1236,6 +1337,7 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                 }
             }
             out->translated_insts++;
+            }
         } else if (ins->op == AIR_OP_STORE && has_buf && stage == AIR_FUNC_KERNEL) {
             const SpvVal *pv = (ins->op_count >= 1) ? spv_get_val(ssa_vals, ssa_cap, ins->ops[0]) : NULL;
             uint32_t ptr_id = (pv && pv->kind == SPV_VAL_PTR && pv->spv_id) ? pv->spv_id : cur_ptr;
@@ -1857,6 +1959,14 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                 spv_set_val(ssa_vals, ssa_cap, this_val, SPV_VAL_U32, res);
                 out->lowered_intrinsics++;
                 out->translated_insts++;
+            } else if (ik == AIR_INTRIN_IS_FC_DEFINED) {
+                const SpvVal *v0 = (ins->op_count >= 1) ? spv_get_val(ssa_vals, ssa_cap, ins->ops[0]) : NULL;
+                uint32_t did = (v0 && v0->res_slot <= -2 && v0->has_const_u32 && v0->const_u32 < fc_cnt)
+                                   ? fc_def_ids[v0->const_u32] : id_c_false;
+                cur_bool_cond = did;
+                spv_set_val(ssa_vals, ssa_cap, this_val, SPV_VAL_BOOL, did);
+                out->lowered_intrinsics++;
+                out->translated_insts++;
             } else if (ik == AIR_INTRIN_BARRIER && stage == AIR_FUNC_KERNEL) {
                 spv_op(&body, SPV_OP_CONTROL_BARRIER, 4);
                 spv_push(&body, id_c_scope_wg);
@@ -2170,7 +2280,8 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
         spv_push(&spv, SPV_DEC_LOCATION);
         spv_push(&spv, 1u);
     }
-    // Push Constant block decorations (128B = uint32_t[32])
+    // Push Constant block decorations (128B = uint32_t[32]) + OpSpecConstant SpecId decorations
+    spv_append(&spv, &extra_decs);
     spv_op(&spv, SPV_OP_DECORATE, 4);
     spv_push(&spv, id_pc_arr);
     spv_push(&spv, SPV_DEC_ARRAY_STRIDE);
@@ -2493,6 +2604,7 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
     spv_append(&spv, &body);
     free(body.data);
     free(extra_consts.data);
+    free(extra_decs.data);
     free(ssa_vals);
 
     if (spv.oom) {
