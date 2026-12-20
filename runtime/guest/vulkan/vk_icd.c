@@ -3583,6 +3583,8 @@ static void vkCmdBeginRenderPass_impl(VmiaCmdBuf *cb, const void *bi_raw, uint32
     VmiaFramebuffer *fb = h64_to_ptr(fb_h);
     uint32_t c_ids[VK_MAX_COLOR_ATTACHMENTS] = {0, 0, 0, 0};
     int32_t c_att_idx[VK_MAX_COLOR_ATTACHMENTS] = {0, 1, 2, 3};
+    uint8_t c_mips[VK_MAX_COLOR_ATTACHMENTS] = {0, 0, 0, 0};
+    uint8_t c_layers[VK_MAX_COLOR_ATTACHMENTS] = {0, 0, 0, 0};
     uint8_t c0_mip = 0, c0_layer = 0, c0_srgb = 0, c0_has_srgb = 0, d_mip = 0, d_layer = 0;
     uint32_t c_cnt = 0;
     int32_t d_att_idx = -1;
@@ -3591,6 +3593,8 @@ static void vkCmdBeginRenderPass_impl(VmiaCmdBuf *cb, const void *bi_raw, uint32
         for (uint32_t c = 0; c < c_cnt && c < VK_MAX_COLOR_ATTACHMENTS; ++c) {
             c_ids[c] = fb->color_img_ids[c];
             c_att_idx[c] = fb->color_att_idx[c];
+            c_mips[c] = fb->color_mip[c];
+            c_layers[c] = fb->color_layer[c];
         }
         c0_mip = fb->color_mip[0];
         c0_layer = fb->color_layer[0];
@@ -3630,6 +3634,8 @@ static void vkCmdBeginRenderPass_impl(VmiaCmdBuf *cb, const void *bi_raw, uint32
                         d_layer = iv->base_layer;
                     } else if (c_cnt < VK_MAX_COLOR_ATTACHMENTS) {
                         if (c_cnt == 0) { c0_mip = iv->base_mip; c0_layer = iv->base_layer; c0_srgb = iv->is_srgb; c0_has_srgb = 1; }
+                        c_mips[c_cnt] = iv->base_mip;
+                        c_layers[c_cnt] = iv->base_layer;
                         c_att_idx[c_cnt] = (int32_t)a;
                         c_ids[c_cnt++] = iv->img->id;
                     }
@@ -3648,6 +3654,8 @@ static void vkCmdBeginRenderPass_impl(VmiaCmdBuf *cb, const void *bi_raw, uint32
                   | ((uint32_t)(c0_srgb & 1u) << 24) | ((uint32_t)(c0_has_srgb & 1u) << 25);
     for (uint32_t c = 1; c < c_cnt && c < VK_MAX_COLOR_ATTACHMENTS; ++c) {
         op->rp.extra_color_img_ids[c - 1] = c_ids[c];
+        op->rp.color_clear_mask |= ((uint32_t)(c_mips[c] & 0xFu) << (c * 8u))
+                                 | ((uint32_t)(c_layers[c] & 0xFu) << (c * 8u + 4u));
     }
     if (op->rp.color_img_id) g_last_color_img_id = op->rp.color_img_id;
     if (cvals) {

@@ -910,7 +910,9 @@ export class WebGPUVk {
              GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST | storageBit);
     const w = Math.max(1, width), h = is1D ? 1 : Math.max(1, height);
     const isCube = ((usageBits & (1 << 26)) !== 0) && !is1D && !is3D && sampleCount === 1;
-    const arrayLayers = is1D || sampleCount > 1 ? 1 : Math.max(isCube ? 6 : 1, ((usageBits >>> 12) & 0xFF) + 1);
+    const reqLayers = is1D ? 1 : Math.max(isCube ? 6 : 1, ((usageBits >>> 12) & 0xFF) + 1);
+    const isMsaaArray = sampleCount > 1 && reqLayers > 1;
+    const arrayLayers = reqLayers;
     const reqMips = ((usageBits >>> 20) & 0xF) + 1;
     const maxMips = is1D || sampleCount > 1 ? 1 : (Math.floor(Math.log2(Math.max(w, h, is3D ? arrayLayers : 1))) + 1);
     const mipLevelCount = Math.max(1, Math.min(reqMips, maxMips));
@@ -919,18 +921,26 @@ export class WebGPUVk {
       : (format === 'bgra8unorm') ? ['bgra8unorm-srgb']
       : (format === 'bgra8unorm-srgb') ? ['bgra8unorm']
       : undefined;
-    const texture = this.#device.createTexture({
+    const texDesc = {
       dimension: is3D ? '3d' : (is1D ? '1d' : '2d'),
-      size: is1D ? [w] : (is3D || arrayLayers > 1 ? [w, h, arrayLayers] : [w, h]),
+      size: is1D ? [w] : ((is3D || (!isMsaaArray && arrayLayers > 1)) ? [w, h, arrayLayers] : [w, h]),
       mipLevelCount,
       format,
       ...(viewFormats ? {viewFormats} : {}),
       sampleCount,
       usage,
-    });
+    };
+    const texture = this.#device.createTexture(texDesc);
+    let msaaLayerTextures = null;
+    if (isMsaaArray) {
+      msaaLayerTextures = [texture];
+      for (let l = 1; l < arrayLayers; ++l) {
+        msaaLayerTextures.push(this.#device.createTexture(texDesc));
+      }
+    }
     const view = is3D
       ? texture.createView({dimension: '3d'})
-      : arrayLayers > 1
+      : (!isMsaaArray && arrayLayers > 1)
         ? texture.createView({dimension: '2d', baseArrayLayer: 0, arrayLayerCount: 1})
         : texture.createView();
     const depthOnlyOpt = (format.startsWith('depth') && format.includes('stencil')) ? {aspect: 'depth-only'} : {};
@@ -938,14 +948,14 @@ export class WebGPUVk {
       ? view
       : isCube
         ? texture.createView({dimension: 'cube', ...depthOnlyOpt})
-        : arrayLayers > 1
+        : (!isMsaaArray && arrayLayers > 1)
           ? texture.createView({dimension: '2d-array', ...depthOnlyOpt})
           : (format.startsWith('depth') && format.includes('stencil'))
             ? texture.createView({aspect: 'depth-only'})
             : texture.createView();
     const isSampledDepth = isDepth && sampleCount === 1 && ((usageBits & 0x4) !== 0);
     this.#images.set(id, {
-      id, texture, view, sampleView,
+      id, texture, view, sampleView, msaaLayerTextures,
       width: w, height: h, format, sampleCount, arrayLayers, isCube, is3D, mipLevelCount, mipViews: null,
       dimension: is3D ? '3d' : (is1D ? '1d' : '2d'), boundInBg: false, isSampledDepth, isStencilOnly,
     });
@@ -962,9 +972,10 @@ export class WebGPUVk {
     const k = `${lvl}:${lay}:${useFmt || ''}`;
     let v = img.rtViews.get(k);
     if (!v) {
+      const targetTex = img.msaaLayerTextures ? (img.msaaLayerTextures[lay] || img.texture) : img.texture;
       const desc = img.is3D
         ? {dimension: '3d', baseMipLevel: lvl, mipLevelCount: 1}
-        : (img.arrayLayers || 1) > 1
+        : (!img.msaaLayerTextures && (img.arrayLayers || 1) > 1)
           ? {dimension: '2d', baseMipLevel: lvl, mipLevelCount: 1, baseArrayLayer: lay, arrayLayerCount: 1}
           : {baseMipLevel: lvl, mipLevelCount: 1};
       if (useFmt) {
@@ -973,7 +984,7 @@ export class WebGPUVk {
           desc.usage = GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST;
         }
       }
-      v = img.texture.createView(desc);
+      v = targetTex.createView(desc);
       img.rtViews.set(k, v);
     }
     return v;
@@ -989,10 +1000,15 @@ export class WebGPUVk {
       if (img.boundInBg) this.#evictBindGroups(`:I${id}`);
       this.flushFrame();
       const old = img.texture;
+      const extraMsaa = img.msaaLayerTextures ? img.msaaLayerTextures.slice(1) : null;
       if (typeof this.#device.queue.onSubmittedWorkDone === 'function') {
-        this.#device.queue.onSubmittedWorkDone().then(() => old.destroy());
+        this.#device.queue.onSubmittedWorkDone().then(() => {
+          old.destroy();
+          if (extraMsaa) for (const t of extraMsaa) t.destroy();
+        });
       } else {
         old.destroy();
+        if (extraMsaa) for (const t of extraMsaa) t.destroy();
       }
       if (img.depthColorTex) img.depthColorTex.destroy();
       if (img._resolveTex) img._resolveTex.destroy();
@@ -2183,7 +2199,7 @@ export class WebGPUVk {
     if (extraColors && extraColors.length > 0) {
       for (const ec of extraColors) {
         const img = this.#images.get(ec.imgId);
-        if (img) rawColors.push({img, mip: 0, layer: 0, clear: ec.clearColor});
+        if (img) rawColors.push({img, mip: ec.mip || 0, layer: ec.layer || 0, clear: ec.clearColor});
       }
     }
     let targetW = depthImg ? Math.max(1, depthImg.width >>> dMip) : Infinity;
@@ -3324,12 +3340,15 @@ export class WebGPUVk {
     const h = (height & 0xFFFF) || Math.min(src.height, dst.height);
     const dstX = (width >>> 16) & 0xFFFF;
     const dstY = (height >>> 16) & 0xFFFF;
+    const layerCount = Math.min(src.arrayLayers || 1, dst.arrayLayers || 1);
     if (src.sampleCount > 1 && dst.sampleCount === 1) {
       if (src.width === dst.width && src.height === dst.height && dstX === 0 && dstY === 0) {
-        const pass = this.#activeEnc.beginRenderPass({
-          colorAttachments: [{view: src.view, resolveTarget: dst.view, loadOp: 'load', storeOp: 'store'}],
-        });
-        pass.end();
+        for (let layer = 0; layer < layerCount; ++layer) {
+          const pass = this.#activeEnc.beginRenderPass({
+            colorAttachments: [{view: this.#getRtView(src, 0, layer), resolveTarget: this.#getRtView(dst, 0, layer), loadOp: 'load', storeOp: 'store'}],
+          });
+          pass.end();
+        }
       } else {
         if (!src._resolveTex) {
           src._resolveTex = this.#device.createTexture({
@@ -3339,25 +3358,27 @@ export class WebGPUVk {
           });
           src._resolveView = src._resolveTex.createView();
         }
-        const pass = this.#activeEnc.beginRenderPass({
-          colorAttachments: [{view: src.view, resolveTarget: src._resolveView, loadOp: 'load', storeOp: 'store'}],
-        });
-        pass.end();
         const cw = Math.min(w, src.width, Math.max(0, dst.width - dstX));
         const ch = Math.min(h, src.height, Math.max(0, dst.height - dstY));
-        if (cw > 0 && ch > 0 && typeof this.#activeEnc.copyTextureToTexture === 'function') {
-          this.#activeEnc.copyTextureToTexture(
-            {texture: src._resolveTex},
-            {texture: dst.texture, origin: [dstX, dstY, 0]},
-            [cw, ch],
-          );
+        for (let layer = 0; layer < layerCount; ++layer) {
+          const pass = this.#activeEnc.beginRenderPass({
+            colorAttachments: [{view: this.#getRtView(src, 0, layer), resolveTarget: src._resolveView, loadOp: 'load', storeOp: 'store'}],
+          });
+          pass.end();
+          if (cw > 0 && ch > 0 && typeof this.#activeEnc.copyTextureToTexture === 'function') {
+            this.#activeEnc.copyTextureToTexture(
+              {texture: src._resolveTex},
+              {texture: dst.texture, origin: [dstX, dstY, layer]},
+              [cw, ch, 1],
+            );
+          }
         }
       }
     } else if (typeof this.#activeEnc.copyTextureToTexture === 'function') {
       const cw = Math.min(w, src.width, Math.max(0, dst.width - dstX));
       const ch = Math.min(h, src.height, Math.max(0, dst.height - dstY));
       if (cw > 0 && ch > 0) {
-        this.#activeEnc.copyTextureToTexture({texture: src.texture}, {texture: dst.texture, origin: [dstX, dstY, 0]}, [cw, ch]);
+        this.#activeEnc.copyTextureToTexture({texture: src.texture}, {texture: dst.texture, origin: [dstX, dstY, 0]}, [cw, ch, layerCount]);
       }
     }
     this.#lastRenderedImgId = dstId;
@@ -5392,7 +5413,9 @@ export class WebGPUVk {
             const imgId = view.getUint32(p + 40 + (i - 1) * 4, true);
             const co = p + 56 + (i - 1) * 16;
             const cc = (mask & (1 << i)) ? readClearColor(co) : null;
-            extraColors.push({imgId, clearColor: cc});
+            const mip = (mask >>> (i * 8)) & 0xF;
+            const layer = (mask >>> (i * 8 + 4)) & 0xF;
+            extraColors.push({imgId, mip, layer, clearColor: cc});
           }
         }
         const rtSub = (flags & 0x3FFFF00) ? {
