@@ -3433,6 +3433,17 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                     const SpvVal *v0 = (ins->op_count >= 1) ? READ_V(ins->ops[0], tv0) : NULL;
                     SpvValKind dk = spv_air_type_to_kind(mod, ins->type_idx);
                     if (dk == SPV_VAL_NONE || dk > SPV_VAL_VEC4) dk = SPV_VAL_F32;
+                    // Respect signedness encoded in air.convert.<dst_sign>.<dst_ty>.<src_sign>.<src_ty>
+                    // (LLVM/AIR integers are signless, so spv_air_type_to_kind defaults to SPV_VAL_U32).
+                    int dst_signed = (cname && strncmp(cname, "air.convert.s.", 14) == 0);
+                    int src_signed = (cname && strlen(cname) > 14 && strstr(cname + 14, ".s.") != NULL);
+                    SpvVal v0_signed = v0 ? *v0 : (SpvVal){0};
+                    if (src_signed && v0 && v0->kind == SPV_VAL_U32) {
+                        v0_signed.kind = SPV_VAL_I32;
+                        v0_signed.spv_id = spv_as_i32(&ctx, v0, id_c_i32_zero);
+                        v0 = &v0_signed;
+                    }
+                    if (dst_signed && dk == SPV_VAL_U32) dk = SPV_VAL_I32;
                     uint32_t r = spv_as_kind(&ctx, v0, dk, cur_scalar);
                     if (dk == SPV_VAL_F32) cur_scalar = r;
                     else if (dk == SPV_VAL_VEC4) cur_vec4 = r;
