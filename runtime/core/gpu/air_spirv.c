@@ -1458,6 +1458,19 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
             }
         }
     }
+    typedef struct {
+        uint32_t phi_var_id;
+        uint32_t val_ssa;
+        uint32_t pred_bb;
+        SpvValKind kind;
+        size_t next;
+    } SpvPhiCopy;
+    uint32_t *phi_var_by_inst = NULL;
+    SpvValKind *phi_kind_by_inst = NULL;
+    size_t *phi_copy_head = NULL;
+    SpvPhiCopy *phi_copies = NULL;
+    size_t phi_copy_cnt = 0, phi_copy_cap = 0;
+
     if (use_cfg) {
         var_cur_bb = next_id++;
         var_prev_bb = next_id++;
@@ -1484,6 +1497,13 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
         spv_push(&fn_init, var_sampled_tex);
         spv_push(&fn_init, id_c_vec4_one);
 
+        phi_var_by_inst = calloc(max_insts ? max_insts : 1u, sizeof(uint32_t));
+        phi_kind_by_inst = calloc(max_insts ? max_insts : 1u, sizeof(SpvValKind));
+        phi_copy_head = malloc(num_bbs_used * sizeof(size_t));
+        if (phi_copy_head) {
+            for (uint32_t b = 0; b < num_bbs_used; ++b) phi_copy_head[b] = SIZE_MAX;
+        }
+
         uint32_t *def_bb_tbl = malloc(ssa_cap * sizeof(uint32_t));
         uint32_t *def_ty_tbl = calloc(ssa_cap, sizeof(uint32_t));
         if (def_bb_tbl && def_ty_tbl) {
@@ -1498,6 +1518,53 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
             for (size_t i = 0; i < max_insts; ++i) {
                 const AirInst *ins = &mod->insts[i];
                 if (ins->op == AIR_OP_PHI) {
+                    SpvValKind pk = spv_air_type_to_kind(mod, ins->type_idx);
+                    if (ins->phi_count >= 1u &&
+                        pk >= SPV_VAL_F32 && pk <= SPV_VAL_VEC4 &&
+                        phi_var_by_inst && phi_kind_by_inst && phi_copy_head) {
+                        uint32_t pvid = next_id++;
+                        spv_op(&fn_vars, SPV_OP_VARIABLE, 4);
+                        spv_push(&fn_vars, spv_kind_fn_ptr_id(&ctx, pk));
+                        spv_push(&fn_vars, pvid);
+                        spv_push(&fn_vars, SPV_SC_FUNCTION);
+                        spv_op(&fn_init, SPV_OP_STORE, 3);
+                        spv_push(&fn_init, pvid);
+                        spv_push(&fn_init, spv_kind_zero_id(&ctx, pk));
+                        phi_var_by_inst[i] = pvid;
+                        phi_kind_by_inst[i] = pk;
+                        for (uint32_t k = 0; k < ins->phi_count; ++k) {
+                            uint32_t pval = ins->phi_vals[k];
+                            uint32_t pbb  = ins->phi_bbs[k];
+                            if (pbb >= num_bbs_used) continue;
+                            int dup = 0;
+                            for (size_t ci = phi_copy_head[pbb]; ci != SIZE_MAX; ci = phi_copies[ci].next) {
+                                if (phi_copies[ci].phi_var_id == pvid) { dup = 1; break; }
+                            }
+                            if (dup) continue;
+                            if (pval < ssa_cap && def_bb_tbl[pval] != UINT32_MAX && def_bb_tbl[pval] != pbb) {
+                                SpvValKind vk = spv_air_type_to_kind(mod, def_ty_tbl[pval]);
+                                if (vk == SPV_VAL_NONE || vk == SPV_VAL_AGG) vk = SPV_VAL_VEC4;
+                                if (vk >= SPV_VAL_F32 && vk <= SPV_VAL_VEC4) {
+                                    spv_ensure_fn_var(&ctx, ssa_vals, ssa_cap, pval, vk);
+                                }
+                            }
+                            if (phi_copy_cnt == phi_copy_cap) {
+                                size_t ncap = phi_copy_cap ? phi_copy_cap * 2u : 64u;
+                                SpvPhiCopy *nc = realloc(phi_copies, ncap * sizeof(SpvPhiCopy));
+                                if (!nc) break;
+                                phi_copies = nc;
+                                phi_copy_cap = ncap;
+                            }
+                            size_t cidx = phi_copy_cnt++;
+                            phi_copies[cidx].phi_var_id = pvid;
+                            phi_copies[cidx].val_ssa = pval;
+                            phi_copies[cidx].pred_bb = pbb;
+                            phi_copies[cidx].kind = pk;
+                            phi_copies[cidx].next = phi_copy_head[pbb];
+                            phi_copy_head[pbb] = cidx;
+                        }
+                        continue;
+                    }
                     uint32_t n_edges = ins->op_count / 2u;
                     for (uint32_t k = 0; k < n_edges; ++k) {
                         uint32_t oid = ins->ops[k * 2u];
@@ -2549,6 +2616,18 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                 PUB_V(this_val, out_k, res);
                 out->translated_insts++;
             } else if (ins->op == AIR_OP_PHI) {
+                if (use_cfg && phi_var_by_inst && phi_var_by_inst[i] != 0u) {
+                    SpvValKind pk = phi_kind_by_inst[i];
+                    uint32_t acc = next_id++;
+                    spv_op(&body, SPV_OP_LOAD, 4);
+                    spv_push(&body, spv_kind_type_id(&ctx, pk));
+                    spv_push(&body, acc);
+                    spv_push(&body, phi_var_by_inst[i]);
+                    if (pk == SPV_VAL_F32) cur_scalar = acc;
+                    else if (pk == SPV_VAL_VEC4) cur_vec4 = acc;
+                    PUB_V(this_val, pk, acc);
+                    out->translated_insts++;
+                } else {
                 // Check if this PHI merges resource handles (TEX / SMP / PTR) first.
                 const SpvVal *res_in = NULL;
                 uint32_t n_edges = ins->op_count / 2u;
@@ -2600,6 +2679,7 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                     else if (pk == SPV_VAL_VEC4) cur_vec4 = acc;
                     PUB_V(this_val, pk, acc);
                     out->translated_insts++;
+                }
                 }
             } else if (ins->op == AIR_OP_RET) {
                 if (ins->op_count >= 1) {
@@ -2689,6 +2769,26 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                 out->translated_insts++;
             } else if (ins->op == AIR_OP_SWITCH) {
                 if (use_cfg && ins->op_count >= 2) {
+                    if (phi_copy_head && cur_bb_iter < num_bbs_used && phi_copy_head[cur_bb_iter] != SIZE_MAX) {
+                        size_t n_cp = 0;
+                        for (size_t ci = phi_copy_head[cur_bb_iter]; ci != SIZE_MAX; ci = phi_copies[ci].next) n_cp++;
+                        uint32_t stack_vals[64];
+                        uint32_t *cp_vals = (n_cp <= 64u) ? stack_vals : malloc(n_cp * sizeof(uint32_t));
+                        if (cp_vals) {
+                            size_t ck = 0;
+                            for (size_t ci = phi_copy_head[cur_bb_iter]; ci != SIZE_MAX; ci = phi_copies[ci].next, ++ck) {
+                                const SpvVal *iv = READ_V(phi_copies[ci].val_ssa, tv0);
+                                cp_vals[ck] = spv_as_kind(&ctx, iv, phi_copies[ci].kind, id_c_zero);
+                            }
+                            ck = 0;
+                            for (size_t ci = phi_copy_head[cur_bb_iter]; ci != SIZE_MAX; ci = phi_copies[ci].next, ++ck) {
+                                spv_op(&body, SPV_OP_STORE, 3);
+                                spv_push(&body, phi_copies[ci].phi_var_id);
+                                spv_push(&body, cp_vals[ck]);
+                            }
+                            if (cp_vals != stack_vals) free(cp_vals);
+                        }
+                    }
                     uint32_t c_this_bb = spv_emit_u32_const(&ctx, cur_bb_iter);
                     spv_op(&body, SPV_OP_STORE, 3);
                     spv_push(&body, var_prev_bb);
@@ -2717,6 +2817,26 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                 out->translated_insts++;
             } else if (ins->op == AIR_OP_BR) {
                 if (use_cfg) {
+                    if (phi_copy_head && cur_bb_iter < num_bbs_used && phi_copy_head[cur_bb_iter] != SIZE_MAX) {
+                        size_t n_cp = 0;
+                        for (size_t ci = phi_copy_head[cur_bb_iter]; ci != SIZE_MAX; ci = phi_copies[ci].next) n_cp++;
+                        uint32_t stack_vals[64];
+                        uint32_t *cp_vals = (n_cp <= 64u) ? stack_vals : malloc(n_cp * sizeof(uint32_t));
+                        if (cp_vals) {
+                            size_t ck = 0;
+                            for (size_t ci = phi_copy_head[cur_bb_iter]; ci != SIZE_MAX; ci = phi_copies[ci].next, ++ck) {
+                                const SpvVal *iv = READ_V(phi_copies[ci].val_ssa, tv0);
+                                cp_vals[ck] = spv_as_kind(&ctx, iv, phi_copies[ci].kind, id_c_zero);
+                            }
+                            ck = 0;
+                            for (size_t ci = phi_copy_head[cur_bb_iter]; ci != SIZE_MAX; ci = phi_copies[ci].next, ++ck) {
+                                spv_op(&body, SPV_OP_STORE, 3);
+                                spv_push(&body, phi_copies[ci].phi_var_id);
+                                spv_push(&body, cp_vals[ck]);
+                            }
+                            if (cp_vals != stack_vals) free(cp_vals);
+                        }
+                    }
                     uint32_t c_this_bb = spv_emit_u32_const(&ctx, cur_bb_iter);
                     spv_op(&body, SPV_OP_STORE, 3);
                     spv_push(&body, var_prev_bb);
@@ -2941,8 +3061,10 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                     SpvValKind rk = (dk >= SPV_VAL_VEC2 && dk <= SPV_VAL_VEC4) ? dk :
                                     ((v0 && v0->kind >= SPV_VAL_VEC2 && v0->kind <= SPV_VAL_VEC4) ? v0->kind : SPV_VAL_F32);
                     uint32_t a0 = spv_as_kind(&ctx, v0, rk, cur_scalar);
-                    uint32_t c0 = spv_as_kind(&ctx, NULL, rk, id_c_zero);
-                    uint32_t c1 = spv_as_kind(&ctx, NULL, rk, id_c_one);
+                    SpvVal zf = {.kind = SPV_VAL_F32, .spv_id = id_c_zero};
+                    SpvVal of = {.kind = SPV_VAL_F32, .spv_id = id_c_one};
+                    uint32_t c0 = spv_as_kind(&ctx, &zf, rk, id_c_zero);
+                    uint32_t c1 = spv_as_kind(&ctx, &of, rk, id_c_one);
                     uint32_t res = next_id++;
                     spv_op(&body, SPV_OP_EXT_INST, 8);
                     spv_push(&body, spv_kind_type_id(&ctx, rk));
@@ -3341,6 +3463,10 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
     free(bb_head);
     free(bb_tail);
     free(inst_next);
+    free(phi_var_by_inst);
+    free(phi_kind_by_inst);
+    free(phi_copy_head);
+    free(phi_copies);
     (void)ret_val;
 
     // Also account for declared air.* intrinsics in modules where calls are indirect or elided.
