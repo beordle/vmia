@@ -4,6 +4,7 @@
 
 #include "share.h"
 #include "share_aot.h"
+#include "../../core/util/sha256.h"
 
 #include <assert.h>
 #include <stdlib.h>
@@ -201,6 +202,50 @@ static int join(ShadowShare *share, const GuestMemory *memory, size_t index, Sha
     return number != 0;
 }
 
+// Content-addressed sharing for large immutable anonymous executable mappings (e.g. loaders that
+// read code into private anonymous memory and flip it R-X, rather than mmap'ing a host file).
+// Uses the same 4 MiB windowing over regions > 16 MiB as wasm_x86_64.c's profile_window() so
+// native shadow_share, persistent disk caches, and WebAssembly AOT share identical content keys.
+enum {
+    SHADOW_SHARE_ANON_MIN_BYTES = 1u << 20,        // skip small mutable JIT buffers (< 1 MiB)
+    SHADOW_SHARE_ANON_WINDOW_BYTES = 4u << 20,     // 4 MiB content window for large regions
+    SHADOW_SHARE_ANON_WINDOW_THRESHOLD = 16u << 20, // hash whole region up to 16 MiB
+};
+
+static ShadowShareRecord *add_anon_content(ShadowShare *share, const GuestMemory *memory, size_t hint, uint64_t rip) {
+    if (memory->lazy || (shadow_share_full(share->area) && !share->aot)) return NULL;
+    if (!guest_memory_region_near(memory, rip, &hint)) return NULL;
+    const GuestRegion *r = guest_region_at(memory, hint);
+    uint64_t image[2];
+    if (!(r->permissions & GUEST_EXEC) || (r->permissions & (GUEST_WRITE | GUEST_SHARED)) ||
+        r->size < SHADOW_SHARE_ANON_MIN_BYTES || guest_region_image(memory, r, image))
+        return NULL;
+    uint64_t offset = 0, size = r->size;
+    if (size > SHADOW_SHARE_ANON_WINDOW_THRESHOLD) {
+        offset = ((rip - r->start.value) / SHADOW_SHARE_ANON_WINDOW_BYTES) * SHADOW_SHARE_ANON_WINDOW_BYTES;
+        size -= offset;
+        if (size > SHADOW_SHARE_ANON_WINDOW_BYTES) size = SHADOW_SHARE_ANON_WINDOW_BYTES;
+    }
+    uint64_t win_start = r->start.value + offset, win_end = win_start + size;
+    // Do not overlap or trim an already recorded file/image region.
+    size_t next = record_after(share, win_start);
+    if (next < share->record_count && share->records[next].key.start < win_end) return NULL;
+    Sha256 hash;
+    sha256_init(&hash);
+    unsigned char buf[16384];
+    for (uint64_t done = 0; done < size;) {
+        size_t chunk = (size_t)(size - done < sizeof(buf) ? size - done : sizeof(buf));
+        guest_memory_read(memory, win_start + done, buf, chunk);
+        sha256_update(&hash, buf, chunk);
+        done += chunk;
+    }
+    ShadowContentIdentity content = {.size = size};
+    sha256_final(&hash, content.sha256);
+    ShadowShareRegionKey key = shadow_share_content_key(&content, win_start, size, 0);
+    add_record(share, &key);
+    return shadow_share_record_at(share, rip);
+}
+
 int shadow_share_target(ShadowShare *share, const GuestMemory *memory, size_t hint, uint64_t rip, uint32_t *region,
                         uint64_t *end) {
     if (!share->count || share->out) return 0;
@@ -209,6 +254,7 @@ int shadow_share_target(ShadowShare *share, const GuestMemory *memory, size_t hi
         add_images(share, memory, 0, UINT64_MAX);
     }
     ShadowShareRecord *record = shadow_share_record_at(share, rip);
+    if (!record) record = add_anon_content(share, memory, hint, rip);
     if (!record || record->refused) return 0;
     if (!record->region && !join(share, memory, hint, record)) {
         record->refused = 1;
