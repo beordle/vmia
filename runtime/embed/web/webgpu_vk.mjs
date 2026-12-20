@@ -1051,6 +1051,79 @@ export class WebGPUVk {
     if (img.format.startsWith('depth')) {
       return this.#uploadDepthFromBuffer(buf, img, width, height, bytesPerRow, dstX >>> 0, dstY >>> 0, dstZ >>> 0, rawMip);
     }
+    if (img.sampleCount > 1) {
+      // WebGPU forbids COPY_DST on multisampled textures; upload to a 1x staging texture and
+      // blit into the MSAA render attachment so all samples receive the uploaded pixels cleanly.
+      this.flushFrame();
+      const bpp = webgpuFormatBytesPerPixel(img.format);
+      const bpr = Math.max(bytesPerRow || 0, width * bpp);
+      if (buf.shadow && bpr * height <= buf.shadow.byteLength && typeof this.#device.queue.writeTexture === 'function') {
+        const tmpTex = this.#device.createTexture({
+          size: [Math.max(1, width), Math.max(1, height)],
+          format: img.format,
+          usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+        });
+        this.#device.queue.writeTexture(
+          {texture: tmpTex},
+          buf.shadow.subarray(0, bpr * height),
+          {bytesPerRow: bpr, rowsPerImage: height},
+          [width, height],
+        );
+        const msaaKey = `${img.format}:msaa${img.sampleCount}`;
+        let pipe = this.#blitPipelines.get(msaaKey);
+        if (!pipe) {
+          const isU = img.format.endsWith('uint'), isI = img.format.endsWith('sint');
+          const wgsl = (isU || isI)
+            ? `
+              @vertex fn vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
+                let p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+                return vec4<f32>(p[vi], 0.0, 1.0);
+              }
+              @group(0) @binding(0) var srcTex: texture_2d<${isU ? 'u32' : 'i32'}>;
+              @fragment fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<${isU ? 'u32' : 'i32'}> {
+                return textureLoad(srcTex, vec2<i32>(pos.xy), 0);
+              }
+            `
+            : `
+              @vertex fn vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
+                let p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+                return vec4<f32>(p[vi], 0.0, 1.0);
+              }
+              @group(0) @binding(0) var srcTex: texture_2d<f32>;
+              @fragment fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+                return textureLoad(srcTex, vec2<i32>(pos.xy), 0);
+              }
+            `;
+          const mod = this.#device.createShaderModule({code: wgsl});
+          pipe = this.#device.createRenderPipeline({
+            layout: 'auto',
+            vertex: {module: mod, entryPoint: 'vs'},
+            fragment: {module: mod, entryPoint: 'fs', targets: [{format: img.format}]},
+            primitive: {topology: 'triangle-list'},
+            multisample: {count: img.sampleCount},
+          });
+          this.#blitPipelines.set(msaaKey, pipe);
+        }
+        const bg = this.#device.createBindGroup({
+          layout: pipe.getBindGroupLayout(0),
+          entries: [{binding: 0, resource: tmpTex.createView()}],
+        });
+        const enc = this.#device.createCommandEncoder();
+        const pass = enc.beginRenderPass({
+          colorAttachments: [{view: img.view, loadOp: 'load', storeOp: 'store'}],
+        });
+        pass.setViewport(dstX >>> 0, dstY >>> 0, Math.min(width, img.width), Math.min(height, img.height), 0, 1);
+        pass.setPipeline(pipe);
+        pass.setBindGroup(0, bg);
+        pass.draw(3, 1, 0, 0);
+        pass.end();
+        this.#device.queue.submit([enc.finish()]);
+        if (typeof this.#device.queue.onSubmittedWorkDone === 'function') {
+          this.#device.queue.onSubmittedWorkDone().then(() => tmpTex.destroy());
+        }
+      }
+      return 0;
+    }
     this.flushFrame();
     const is1D = img.dimension === '1d';
     const isBC = img.format.startsWith('bc');
