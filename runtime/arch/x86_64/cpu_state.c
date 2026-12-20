@@ -404,7 +404,13 @@ int x86_cpu_exit(X86CpuState *s, const IrExit *e) {
             break;
         // #GP; of INT n, its error code names the IDT entry
         case IR_TRAP_GENERAL: trap(s, SIGSEGV_, SI_KERNEL_, 0, TRAP_GP, exit.info); break;
-        case IR_TRAP_FETCH: trap(s, SIGSEGV_, SEGV_MAPERR_, exit.info, TRAP_PF, PF_USER | PF_INSTR); break;
+        case IR_TRAP_FETCH:
+            // The 16th byte of an instruction whose first 15 do not end it (lift.c): fetched before
+            // the length's #GP(0) only by some CPUs, the guest's model's rule, as the block runs.
+            if (exit.info - exit.pc == 15 && !guest_cpu_x86_fetches_16th_byte(s->env ? s->env->cpu : NULL))
+                trap(s, SIGSEGV_, SI_KERNEL_, 0, TRAP_GP, 0);
+            else trap(s, SIGSEGV_, SEGV_MAPERR_, exit.info, TRAP_PF, PF_USER | PF_INSTR);
+            break;
         case IR_TRAP_FLOAT: trap(s, SIGFPE_, x87_error_code(s), exit.pc, TRAP_MF, 0); break;
         default: trap(s, SIGILL_, ILL_ILLOPN_, exit.pc, TRAP_UD, 0); break; // illegal, unimplemented
         }

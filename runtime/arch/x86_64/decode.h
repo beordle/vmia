@@ -66,7 +66,8 @@ int x86_is_legacy_prefix(uint8_t b);
 //   X86_DECODE_TOO_LONG: longer than 15 bytes, which the CPU refuses with #GP(0) at the instruction
 //     whatever its opcode and prefixes say (LOCK's #UD included): the first 15 bytes, all
 //     readable, do not end it. Prefixes the CPU ignores (legacy ones repeated, a REX followed by
-//     another prefix) count.
+//     another prefix) count. Some CPUs fetch the 16th byte first, a page fault there where it
+//     cannot be executed: the engines ask the guest's model (guest_cpu_x86_fetches_16th_byte).
 //   X86_DECODE_CUT: the `max_len` bytes, fewer than 15, end before the instruction does. Where
 //     they end at memory the guest cannot execute, that is the CPU's page fault there, also where
 //     the bytes it has are no instruction.

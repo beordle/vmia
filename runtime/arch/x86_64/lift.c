@@ -1826,8 +1826,13 @@ int x86_lift_block(IrBlock *b, uint64_t pc, const X86LiftSource *src, const X86L
             // The length first, as the CPU: longer than 15 bytes is #GP(0) at the instruction,
             // whatever its prefixes (LOCK too); readable bytes that end before it a page fault at
             // the first one that is not (the worker says what is there, x86_cpu_fetch_fault); and
-            // only then an instruction that is none #UD.
-            if (status == X86_DECODE_TOO_LONG) trap(&l, IR_TRAP_GENERAL, cur, 0);
+            // only then an instruction that is none #UD. Of one longer than 15 bytes whose 16th
+            // cannot be fetched, a fetch fault there: x86_cpu_exit makes it the #GP(0) but on a
+            // CPU that fetches that byte first (guest_cpu_x86_fetches_16th_byte), as the block
+            // runs; the byte is in the block's code, so that the block is lifted again when it changes.
+            if (status == X86_DECODE_TOO_LONG && (got = src->fetch(src->ctx, cur, code, 16)) < 16)
+                trap(&l, IR_TRAP_FETCH, cur, cur + got);
+            else if (status == X86_DECODE_TOO_LONG) trap(&l, IR_TRAP_GENERAL, cur, 0);
             else if (status == X86_DECODE_CUT) trap(&l, IR_TRAP_FETCH, cur, cur + got);
             else trap(&l, IR_TRAP_ILLEGAL, cur, 0);
             b->ranges[b->nranges - 1].len += (uint32_t)(got ? got : 1);

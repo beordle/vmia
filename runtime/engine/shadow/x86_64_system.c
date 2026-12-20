@@ -1282,23 +1282,27 @@ static int locked(const Insn *insn) { return memchr(insn->raw, 0xf0, insn->d.pre
 
 // X86_SYSTEM_FETCH: the instruction at `rip` as the CPU fetches it, from up to 15 bytes of
 // executable guest memory, across mappings. Longer than 15 bytes: #GP(0), before the CPU looks at
-// what the bytes are. Cut short: a page fault at the first byte that cannot be executed, as Linux
-// reports it (x86_cpu_fetch_fault says the same for the IR's). Invalid: #UD, as the translator's
-// ud2 would be. Else the memory after it became executable, or changed, since the translation:
-// translated again, alone, from what is there now (X86ThreadState.single_rip, the engine's
-// translate_locked), which decodes it as here (decode.h: a decode does not depend on the bytes
-// after the instruction), so that it does not come back here.
+// what the bytes are; on a CPU that fetches the 16th byte first (guest_cpu_x86_fetches_16th_byte),
+// a page fault there where it cannot be executed. Cut short: a page fault at the first byte that
+// cannot be executed, as Linux reports it (x86_cpu_fetch_fault says the same for the IR's).
+// Invalid: #UD, as the translator's ud2 would be. Else the memory after it became executable, or
+// changed, since the translation: translated again, alone, from what is there now
+// (X86ThreadState.single_rip, the engine's translate_locked), which decodes it as here (decode.h: a
+// decode does not depend on the bytes after the instruction), so that it does not come back here.
 static void fetch_instruction(Insn *insn, uint64_t rip) {
     X86ThreadState *state = insn->state;
     const GuestMemory *memory = x86_shadow_host(state)->memory;
     int compat = in_compat(state);
+    size_t fetched = guest_cpu_x86_fetches_16th_byte(&x86_shadow_host(state)->policy.cpu) ? 16 : 15;
     lock_memory(state);
-    size_t n = guest_memory_prefix(memory, (GuestAddress){rip}, 15, GUEST_EXEC);
+    size_t n = guest_memory_prefix(memory, (GuestAddress){rip}, fetched, GUEST_EXEC);
     if (n) guest_memory_read(memory, rip, insn->raw, n);
-    int access = n < 15 ? guest_memory_access_at(memory, rip + n) : 0;
+    int access = n < fetched ? guest_memory_access_at(memory, rip + n) : 0;
     unlock_memory(state);
     insn->rip = rip;
-    int status = x86_decode_as(insn->raw, n, &insn->d, x86_shadow_decode_mode(x86_shadow_host(state), compat));
+    unsigned mode = x86_shadow_decode_mode(x86_shadow_host(state), compat);
+    int status = x86_decode_as(insn->raw, n < 15 ? n : 15, &insn->d, mode);
+    if (status == X86_DECODE_TOO_LONG && n < fetched) status = X86_DECODE_CUT; // the 16th byte's fault
     if (status == X86_DECODE_TOO_LONG) {
         general_protection_error(insn, 0);
     } else if (status == X86_DECODE_CUT) {

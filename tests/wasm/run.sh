@@ -236,7 +236,7 @@ mkdir -p "$out/written"
 # error code as the kernel sends them (refactor/37-ir.md, section 3.1).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$repo/tests/linux/int_gates.c" -o "$out/written/int_gates"
 # Length before validity, and an instruction cut short by a page (tests/linux/insn_fetch.c;
-# refactor/37-ir.md, section 3.2): #GP(0) past 15 bytes, the page fault at the first byte not executable.
+# refactor/37-ir.md, section 3.3): #GP(0) past 15 bytes, the page fault at the first byte not executable.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$repo/tests/linux/insn_fetch.c" -o "$out/written/insn_fetch"
 # Page protection and the kernel's copies across chunks (tests/linux/page_protection.c; refactor/34-wasm.md,
 # section 4.4): what each access did, as Linux does it.

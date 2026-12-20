@@ -10,7 +10,12 @@
 // found). Then instructions at the end of a page, the next one not mapped, PROT_NONE, readable or
 // executable (another mapping), the last also from a page of code and data written often, and
 // jumps into such pages. The native run is what every engine must print (tests/linux/run.sh,
-// tests/wasm/run.sh; runtime/refactor/37-ir.md, section 3.2).
+// tests/wasm/run.sh; runtime/refactor/37-ir.md, section 3.3).
+//
+// 15 bytes at the end of a page that do not end an instruction: #GP(0) on most CPUs, but some fetch
+// the 16th byte first and fault there where it cannot be executed (an Intel Ice Lake server, family
+// 6 model 0x6a). The engines follow the model the guest is shown, its CPUID leaf 1 (the host's,
+// which the native run sees too): abi/cpu_model.h, guest_cpu_x86_fetches_16th_byte.
 //
 // The lengths of encodings a CPU refuses are its vendor's: those here were measured on Intel's, which
 // the decoder follows, so where CPUID leaf 0 names another vendor (natively and in the guest, which
@@ -192,9 +197,9 @@ int main(void) {
         "8f c8", "8f e8", "8f 08", "8f c9 78", "8f ca 78", // XOP's maps after 8F: pop r/m on Intel's CPUs
         "66 66 66 66 66 66 66 66 66 66 66 66 66",       // 13 prefixes
         "66 66 66 66 66 66 66 66 66 66 66 66 66 66",    // 14
-        "66 66 66 66 66 66 66 66 66 66 66 66 66 66 66", // 15: #GP, nothing to fetch
+        "66 66 66 66 66 66 66 66 66 66 66 66 66 66 66", // 15: #GP, or the 16th byte's fault (above)
         "66 66 66 66 66 66 66 66 66 66 66 66 66 cd",    // 13 and INT n: its imm8 on the next page
-        "66 66 66 66 66 66 66 66 66 66 66 66 66 66 cd", // 14 and INT n: 16 bytes
+        "66 66 66 66 66 66 66 66 66 66 66 66 66 66 cd", // 14 and INT n: 16 bytes, as 15 prefixes
     };
     static const struct {
         const char *how;
