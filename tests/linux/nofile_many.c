@@ -66,6 +66,8 @@ int main(int argc, char **argv) {
     if (setrlimit(RLIMIT_NOFILE, &limit)) return perror("setrlimit to the hard limit"), 1;
     int many = limit.rlim_max - 64 < MANY ? (int)limit.rlim_max - 64 : MANY;
 
+    // Close any high descriptors inherited from the test runner so dup() fills contiguously.
+    (void)syscall(SYS_close_range, 3, ~0u, 0);
     // The table fills from the lowest number up, far past any fixed size.
     int base = open("/dev/null", O_RDONLY);
     int last = base;

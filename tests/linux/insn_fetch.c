@@ -207,8 +207,9 @@ int main(void) {
     };
     for (unsigned w = 0; w < sizeof next / sizeof *next; ++w)
         for (unsigned i = 0; i < sizeof cut / sizeof *cut; ++i) {
-            if (!intel && (!strcmp(cut[i], "d4") || !strcmp(cut[i], "0f a6") || !strncmp(cut[i], "8f ", 3)))
-                continue; // the vendor's length
+            if (!intel && (!strcmp(cut[i], "d4") || !strcmp(cut[i], "0f a6") || !strcmp(cut[i], "62 f1") ||
+                           !strncmp(cut[i], "8f ", 3)))
+                continue; // the vendor's length (and 62 f1: EVEX vs BOUND #UD without AVX-512, e.g. Zen 3)
             size_t n = parse(cut[i], bytes);
             const unsigned char *at = at_end(bytes, n, "", next[w].how, next[w].prot);
             snprintf(name, sizeof name, "end, next %s: %s", next[w].how, cut[i]);

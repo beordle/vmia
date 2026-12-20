@@ -322,7 +322,9 @@ written_others() { # the rest, in this $mode
     written_check 'terabytes reserved' "$out/want-reservation" /big_reservation
 }
 written_others
-build_image written "$out/written"
+if ls "$out/aot/written."* >/dev/null 2>&1; then
+    build_image written "$out/written"
+fi
 mode=aot
 written_check 'code written over' "$out/want" /written
 written_check 'a file mapping grown' "$out/want-remap" /remap_file /big /tmp

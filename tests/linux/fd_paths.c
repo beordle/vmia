@@ -45,7 +45,7 @@ static void name_of(const char *path, char *opened, char *want, size_t size) {
     if (tid) snprintf(opened, size, "%.*s%s%s", (int)(tid - path), path, pid, tid + 3);
     else snprintf(opened, size, "%s", path);
     if (!strncmp(opened, "/proc/self/", 11)) snprintf(want, size, "/proc/%s/%s", pid, opened + 11);
-    else snprintf(want, size, "%s", opened);
+    else if (!realpath(opened, want)) snprintf(want, size, "%s", opened);
 }
 
 // Whether `path` may fail to open: any may without --skippable, else those it names.
