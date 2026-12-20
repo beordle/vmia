@@ -5662,23 +5662,25 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
             }
         }
     }
-    // Lower sampled integer cube textures (isamplerCube / usamplerCube) to texture_2d_array<i32/u32>
-    // because WGSL has no textureLoad(texture_cube<i32/u32>, ...). WebGPU binds the 6-layer cube
-    // image as a '2d-array' view automatically, and lower_int_image_samples projects (x,y,z) -> (uv, face).
+    // Lower sampled integer cube and cube-array textures (isamplerCube[Array] / usamplerCube[Array])
+    // to texture_2d_array<i32/u32> because WGSL has no textureLoad(texture_cube[_array]<i32/u32>).
+    // WebGPU binds the 6*N-layer cube image as a '2d-array' view automatically, and
+    // lower_int_image_samples projects (x,y,z[,layer]) -> (uv, layer*6 + face).
     let mut int_cube_gvs: Vec<Handle<naga::GlobalVariable>> = Vec::new();
+    let mut int_cube_arr_gvs: Vec<Handle<naga::GlobalVariable>> = Vec::new();
     {
-        let mut cube_updates: Vec<(Handle<naga::GlobalVariable>, naga::ScalarKind)> = Vec::new();
+        let mut cube_updates: Vec<(Handle<naga::GlobalVariable>, naga::ScalarKind, bool)> = Vec::new();
         for (gvh, gv) in module.global_variables.iter() {
             if let TypeInner::Image {
                 dim: naga::ImageDimension::Cube,
-                arrayed: false,
+                arrayed,
                 class: naga::ImageClass::Sampled { kind: kind @ (naga::ScalarKind::Uint | naga::ScalarKind::Sint), multi: false },
             } = module.types[gv.ty].inner
             {
-                cube_updates.push((gvh, kind));
+                cube_updates.push((gvh, kind, arrayed));
             }
         }
-        for (gvh, kind) in cube_updates {
+        for (gvh, kind, arrayed) in cube_updates {
             let arr_ty = module.types.insert(
                 naga::Type {
                     name: None,
@@ -5692,6 +5694,9 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
             );
             module.global_variables[gvh].ty = arr_ty;
             int_cube_gvs.push(gvh);
+            if arrayed {
+                int_cube_arr_gvs.push(gvh);
+            }
         }
     }
     fn lower_int_image_samples(
@@ -5705,6 +5710,7 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
         vec2_i32_ty: Handle<naga::Type>,
         cube_storage_bindings: &[(u32, u32)],
         int_cube_gvs: &[Handle<naga::GlobalVariable>],
+        int_cube_arr_gvs: &[Handle<naga::GlobalVariable>],
         d1_bias_gvs: &[Handle<naga::GlobalVariable>],
     ) {
         let mut targets = Vec::new();
@@ -5712,6 +5718,7 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
         let mut d1_size_targets = Vec::new();
         let mut arr_size_targets = Vec::new();
         let mut arr1d_size_targets = Vec::new();
+        let mut int_cube_arr_size_targets = Vec::new();
         let mut arr_idx_targets = Vec::new();
         for (h, expr) in func.expressions.iter() {
             if let naga::Expression::ImageSample { image, array_index, .. } = expr {
@@ -5742,6 +5749,8 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                 if let naga::Expression::GlobalVariable(gv) = &func.expressions[*image] {
                     if d1_bias_gvs.contains(gv) {
                         d1_size_targets.push(h);
+                    } else if int_cube_arr_gvs.contains(gv) {
+                        int_cube_arr_size_targets.push(h);
                     } else {
                         let is_cube_storage = globals[*gv]
                             .binding
@@ -5790,7 +5799,7 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                 }
             }
         }
-        if targets.is_empty() && d1_sample_targets.is_empty() && d1_size_targets.is_empty() && arr_size_targets.is_empty() && arr1d_size_targets.is_empty() && arr_idx_targets.is_empty() && !bit_cmp_targets {
+        if targets.is_empty() && d1_sample_targets.is_empty() && d1_size_targets.is_empty() && arr_size_targets.is_empty() && arr1d_size_targets.is_empty() && int_cube_arr_size_targets.is_empty() && arr_idx_targets.is_empty() && !bit_cmp_targets {
             return;
         }
         let old_exprs = std::mem::take(&mut func.expressions);
@@ -5830,6 +5839,32 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                         naga::Span::UNDEFINED,
                     );
                     extra_emits.push((new_h, naga::Range::new_from_bounds(plus_half, floored)));
+                    map.push(new_h);
+                    continue;
+                }
+            }
+            if int_cube_arr_size_targets.contains(&old_h) {
+                if let naga::Expression::ImageQuery { image, query: naga::ImageQuery::Size { level } } = old_e {
+                    let m_img = r(&map, image);
+                    let m_lvl = ro(&map, level);
+                    let six_u = new_exprs.append(naga::Expression::Literal(naga::Literal::U32(6)), naga::Span::UNDEFINED);
+                    let sz_h = new_exprs.append(
+                        naga::Expression::ImageQuery { image: m_img, query: naga::ImageQuery::Size { level: m_lvl } },
+                        naga::Span::UNDEFINED,
+                    );
+                    let nl_h = new_exprs.append(
+                        naga::Expression::ImageQuery { image: m_img, query: naga::ImageQuery::NumLayers },
+                        naga::Span::UNDEFINED,
+                    );
+                    let cubes_h = new_exprs.append(
+                        naga::Expression::Binary { op: naga::BinaryOperator::Divide, left: nl_h, right: six_u },
+                        naga::Span::UNDEFINED,
+                    );
+                    let new_h = new_exprs.append(
+                        naga::Expression::Compose { ty: vec3_u32_ty, components: vec![sz_h, cubes_h] },
+                        naga::Span::UNDEFINED,
+                    );
+                    extra_emits.push((new_h, naga::Range::new_from_bounds(sz_h, cubes_h)));
                     map.push(new_h);
                     continue;
                 }
@@ -5963,7 +5998,7 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                     let one_i = new_exprs.append(naga::Expression::Literal(naga::Literal::I32(1)), naga::Span::UNDEFINED);
                     let half_f = new_exprs.append(naga::Expression::Literal(naga::Literal::F32(0.5)), naga::Span::UNDEFINED);
                     let eps_f = new_exprs.append(naga::Expression::Literal(naga::Literal::F32(1e-6)), naga::Span::UNDEFINED);
-                    let (zero_f, one_f, max_uv_f, i2, i3, i4, i5) = if is_int_cube {
+                    let (zero_f, one_f, max_uv_f, i2, i3, i4, i5, i6) = if is_int_cube {
                         (
                             new_exprs.append(naga::Expression::Literal(naga::Literal::F32(0.0)), naga::Span::UNDEFINED),
                             new_exprs.append(naga::Expression::Literal(naga::Literal::F32(1.0)), naga::Span::UNDEFINED),
@@ -5972,9 +6007,10 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                             new_exprs.append(naga::Expression::Literal(naga::Literal::I32(3)), naga::Span::UNDEFINED),
                             new_exprs.append(naga::Expression::Literal(naga::Literal::I32(4)), naga::Span::UNDEFINED),
                             new_exprs.append(naga::Expression::Literal(naga::Literal::I32(5)), naga::Span::UNDEFINED),
+                            new_exprs.append(naga::Expression::Literal(naga::Literal::I32(6)), naga::Span::UNDEFINED),
                         )
                     } else {
-                        (zero_i, zero_i, zero_i, zero_i, zero_i, zero_i, zero_i)
+                        (zero_i, zero_i, zero_i, zero_i, zero_i, zero_i, zero_i, zero_i)
                     };
                     let mut first_emit: Option<naga::Handle<naga::Expression>> = None;
                     let mut track = |h: naga::Handle<naga::Expression>| -> naga::Handle<naga::Expression> {
@@ -6024,7 +6060,13 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                         let u_c = track(new_exprs.append(naga::Expression::Math { fun: naga::MathFunction::Clamp, arg: u_raw, arg1: Some(zero_f), arg2: Some(max_uv_f), arg3: None }, naga::Span::UNDEFINED));
                         let v_c = track(new_exprs.append(naga::Expression::Math { fun: naga::MathFunction::Clamp, arg: v_raw, arg1: Some(zero_f), arg2: Some(max_uv_f), arg3: None }, naga::Span::UNDEFINED));
                         let uv = track(new_exprs.append(naga::Expression::Compose { ty: vec2_f32_ty, components: vec![u_c, v_c] }, naga::Span::UNDEFINED));
-                        (uv, Some(face), Some(safe_ma))
+                        let final_face = if let Some(arr_h) = m_arr {
+                            let base_l = track(new_exprs.append(naga::Expression::Binary { op: naga::BinaryOperator::Multiply, left: arr_h, right: i6 }, naga::Span::UNDEFINED));
+                            track(new_exprs.append(naga::Expression::Binary { op: naga::BinaryOperator::Add, left: base_l, right: face }, naga::Span::UNDEFINED))
+                        } else {
+                            face
+                        };
+                        (uv, Some(final_face), Some(safe_ma))
                     } else {
                         let wrapped = track(new_exprs.append(
                             naga::Expression::Math { fun: naga::MathFunction::Fract, arg: m_coord, arg1: None, arg2: None, arg3: None },
@@ -6383,12 +6425,12 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
     for (_, func) in module.functions.iter_mut() {
         sanitize_non_finite_exprs(func);
         lower_vec_logical_ops(func, &module.types, &module.global_variables);
-        lower_int_image_samples(func, &module.types, &module.constants, &module.global_variables, vec3_u32_ty, vec2_u32_ty, vec2_f32_ty, vec2_i32_ty, &cube_storage_bindings, &int_cube_gvs, &d1_bias_gvs);
+        lower_int_image_samples(func, &module.types, &module.constants, &module.global_variables, vec3_u32_ty, vec2_u32_ty, vec2_f32_ty, vec2_i32_ty, &cube_storage_bindings, &int_cube_gvs, &int_cube_arr_gvs, &d1_bias_gvs);
     }
     for ep in module.entry_points.iter_mut() {
         sanitize_non_finite_exprs(&mut ep.function);
         lower_vec_logical_ops(&mut ep.function, &module.types, &module.global_variables);
-        lower_int_image_samples(&mut ep.function, &module.types, &module.constants, &module.global_variables, vec3_u32_ty, vec2_u32_ty, vec2_f32_ty, vec2_i32_ty, &cube_storage_bindings, &int_cube_gvs, &d1_bias_gvs);
+        lower_int_image_samples(&mut ep.function, &module.types, &module.constants, &module.global_variables, vec3_u32_ty, vec2_u32_ty, vec2_f32_ty, vec2_i32_ty, &cube_storage_bindings, &int_cube_gvs, &int_cube_arr_gvs, &d1_bias_gvs);
     }
     // Fix two Naga 24 SPIR-V frontend atomic issues before Emit deduplication:
     // 1. OpAtomicCompareExchange appends AccessIndex(atomic_result, 0) BEFORE calling
