@@ -142,7 +142,9 @@ static void *reader(void *unused) {
             if (before & 1) continue;
             const GuestPagedBand *band = ops->find(&crowd, run_base[i] + PAGE);
             int wrong = !band || ops->base(&crowd, band) != run_base[i];
+#if !defined(__SANITIZE_THREAD__)
             __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
             if (__atomic_load_n(&epoch[i], __ATOMIC_SEQ_CST) != before) continue;
             ++look;
             if (wrong) __atomic_fetch_add(&missed, 1, __ATOMIC_RELAXED);

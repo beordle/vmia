@@ -654,7 +654,7 @@ static void test_open_directories(void) {
 // otherwise -ERANGE (core/snapshot/snapshot.c refuses the restore).
 static void test_position_of_entry(void) {
     enum { COUNT = 12 };
-    char path[64], by_cookie[COUNT][8], by_bytes[COUNT][8];
+    char path[64], by_cookie[COUNT][16], by_bytes[COUNT][16];
     CHECK_EQ(make_dir("/entries", 0755), 0);
     for (int index = 0; index < COUNT; ++index) {
         snprintf(path, sizeof(path), "/entries/n%02d", index);
