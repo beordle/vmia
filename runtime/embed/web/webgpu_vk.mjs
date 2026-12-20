@@ -354,6 +354,7 @@ function vkFormatToWebGPU(vkFmt) {
   case 125: return 'depth24plus';        // VK_FORMAT_X8_D24_UNORM_PACK32
   case 126: return 'depth32float';       // VK_FORMAT_D32_SFLOAT
   case 127: return 'depth24plus-stencil8'; // VK_FORMAT_S8_UINT (backed by depth24plus-stencil8 so frag_depth shaders validate cleanly)
+  case 128: return 'depth24plus-stencil8'; // VK_FORMAT_D16_UNORM_S8_UINT (WebGPU has no depth16unorm-stencil8)
   case 129: return 'depth24plus-stencil8'; // VK_FORMAT_D24_UNORM_S8_UINT
   case 130: return 'depth32float-stencil8'; // VK_FORMAT_D32_SFLOAT_S8_UINT
   case 131: case 133: return 'bc1-rgba-unorm';       // VK_FORMAT_BC1_RGB/RGBA_UNORM_BLOCK
@@ -4643,7 +4644,7 @@ export class WebGPUVk {
     return 0;
   }
 
-  drawIndexed(pipeId, indexCount, instanceCount = 1, firstIndex = 0, vertexOffset = 0, firstInstance = 0, indexBufId = 0, indexFormat = 'uint32', vertexBufIds = [], bindings = []) {
+  drawIndexed(pipeId, indexCount, instanceCount = 1, firstIndex = 0, vertexOffset = 0, firstInstance = 0, indexBufId = 0, indexFormat = 'uint32', vertexBufIds = [], bindings = [], indexOffset = 0) {
     const p = this.#pipelines.get(pipeId);
     const ib = this.#buffers.get(indexBufId);
     if (!p || !ib || !this.#activePass) return -22;
