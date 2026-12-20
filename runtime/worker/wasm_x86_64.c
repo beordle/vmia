@@ -3117,7 +3117,14 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
             int ran = 1;
             kind = aot_run(t, function, aot_delta, SLICE_BLOCKS - blocks, &ran);
             blocks += ran > 0 ? ran - 1 : 0;
-            if (worker.lazy_pending) break;
+            if (worker.lazy_pending) {
+                if (kind == X86_EXIT_SYSCALL) {
+                    save_regs(t);
+                    call_from_regs(t);
+                    t->lazy_retry = 1;
+                }
+                break;
+            }
         } else if (!aot.off && !compat && tls_worker_id == 0 && !aot.profiling) {
             uint32_t live_fn = wasm_aot_jumps_lookup(&self->live_jumps, cur_pc);
             if (!live_fn && worker.deferred && self == worker.first && !a64)
@@ -3126,7 +3133,14 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
                 int ran = 1;
                 kind = live_aot_run(t, live_fn, WASM_AOT_SLICE_BLOCKS, &ran, a64_fault, &a64_fault_addr);
                 blocks += ran > 0 ? (ran < SLICE_BLOCKS ? ran - 1 : SLICE_BLOCKS - 1) : 0;
-                if (worker.lazy_pending) break;
+                if (worker.lazy_pending) {
+                    if (kind == X86_EXIT_SYSCALL || (a64 && kind == WASM_DUAL_A64_SYSCALL)) {
+                        save_regs(t);
+                        call_from_regs(t);
+                        t->lazy_retry = 1;
+                    }
+                    break;
+                }
             }
         }
         if (kind == AOT_INTERPRET) {
