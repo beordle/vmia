@@ -116,6 +116,7 @@ int64_t nommu_map_open_file(const MmSpace *view, const GuestFdResource *file, co
                 .contents = object->bytes,
                 .length = object->capacity,
                 .lasting = 1,
+                .object = kernel_object_tmpfs_key(identity),
             };
             return mm_map_backing(&call, at, &source);
         }

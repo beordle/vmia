@@ -879,7 +879,7 @@ int64_t mm_map(const MmSpace *space, const uint64_t args[6], const MmSource *sou
     // (core/event/futex.h), and a snapshot finds the tmpfs file it maps.
     KernelObjectId object = no_object;
     KernelObjectKey key = anonymous ? (KernelObjectKey){.kind = KERNEL_OBJECT_ANONYMOUS} : source->object;
-    if (type != MAP_PRIVATE && memory->objects && key.kind != KERNEL_OBJECT_NONE) {
+    if ((type != MAP_PRIVATE || key.kind == KERNEL_OBJECT_TMPFS_NODE) && memory->objects && key.kind != KERNEL_OBJECT_NONE) {
         int error = kernel_object_get(memory->objects, &key, &object);
         if (error) return error;
     }

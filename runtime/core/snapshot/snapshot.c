@@ -1426,6 +1426,40 @@ static int put_darwin_backings(KernelSnapshotSave *save, SnapshotWriter *out) {
     return error;
 }
 
+
+static int put_private_tmpfs_dirty_pages(KernelSnapshotSave *save, SnapshotWriter *out, const PlannedRegion *item) {
+    GuestRegion region = item->region;
+    unsigned access = region.permissions & (GUEST_READ | GUEST_WRITE | GUEST_EXEC);
+    if (!access) return 0;
+    const MmSpace *space = save->memory;
+    const GuestMemory *memory = space->memory;
+    size_t page = memory->page_size;
+    unsigned char *file_buf = malloc(page);
+    if (!file_buf) return -LINUX_ENOMEM;
+    int unreadable = !(access & GUEST_READ), opened = 0, error = 0;
+    if (unreadable && space->host->protect) {
+        error = space->host->protect(space, region.start.value, region.size, access | GUEST_READ);
+        if (!error) opened = 1;
+    }
+    for (uint64_t off = 0; off < region.size && !error; off += page) {
+        uint64_t addr = region.start.value + off;
+        const void *contents = guest_memory_data(memory, addr);
+        if (!contents) continue;
+        error = kernel_tmpfs_node_read(item->tmpfs, item->ino, region.offset + off, file_buf, page);
+        if (error) break;
+        if (memcmp(contents, file_buf, page) != 0) {
+            snapshot_begin(out, SNAPSHOT_PAGES, 0);
+            snapshot_put_u64(out, addr);
+            snapshot_put_bytes(out, contents, page);
+            snapshot_end(out);
+            if (out->error) error = out->error;
+        }
+    }
+    if (opened) space->host->protect(space, region.start.value, region.size, access);
+    free(file_buf);
+    return error;
+}
+
 static int put_memory_regions(KernelSnapshotSave *save, SnapshotWriter *out, const MemoryPlan *plan,
                               SaveBaseRefTable *base_refs_ptr) {
     const KernelSnapshotSave *tier_save = &plan->tier_save;
@@ -1481,6 +1515,11 @@ static int put_memory_regions(KernelSnapshotSave *save, SnapshotWriter *out, con
             break;
         }
         snapshot_end(out);
+        if (item->kind == REGION_TMPFS_FILE && !(region.permissions & GUEST_SHARED)) {
+            int error = put_private_tmpfs_dirty_pages(save, out, item);
+            if (error) return FAIL(save, error, "cannot read private tmpfs mapping at 0x%llx",
+                                   (unsigned long long)region.start.value);
+        }
         if (item->has_pages && !tier_save->heat) {
             int error = put_pages_tier_delta(save, out, out, region, -1, NULL, base_refs_ptr,
                                              item->kind == REGION_RW_FILE_REBASED ? item->ro_cache : NULL);
@@ -2302,8 +2341,9 @@ static int restore_object_region(KernelSnapshotRestore *restore, RestoreState *s
     char name[KERNEL_TMPFS_MOUNT_NAME];
     snapshot_get_string(in, name, sizeof(name));
     uint64_t ino = snapshot_get_u64(in), offset = snapshot_get_u64(in);
-    if (in->error || kind != REGION_TMPFS_FILE || !(region.permissions & GUEST_SHARED) || offset > UINT64_MAX - region.size)
+    if (in->error || kind != REGION_TMPFS_FILE || offset > UINT64_MAX - region.size)
         return FAIL(restore, -LINUX_EINVAL, "a mapping of the snapshot is damaged");
+    int shared = (region.permissions & GUEST_SHARED) != 0;
     KernelTmpFs *fs = kernel_snapshot_tmpfs_named(restore->files, name);
     if (!fs) return FAIL(restore, -LINUX_ENODEV, "the snapshot maps a file of the tmpfs %s, which is not mounted here", name);
     MmSource source = {.writable = 1};
@@ -2316,7 +2356,8 @@ static int restore_object_region(KernelSnapshotRestore *restore, RestoreState *s
     region.offset = offset;
     if (memory->objects && (error = kernel_object_get(memory->objects, &source.object, &region.object)))
         return FAIL(restore, error, "cannot keep the tmpfs file the snapshot maps");
-    error = space->host->map(space, region.start.value, region.size, GUEST_READ | GUEST_WRITE, MM_SHARED, &source, offset);
+    error = space->host->map(space, region.start.value, region.size, GUEST_READ | GUEST_WRITE,
+                             shared ? MM_SHARED : 0, &source, offset);
     if (!error) error = mm_record_map_object(memory, region.start.value, region.size, region.permissions, region.object,
                                              region.offset);
     if (error) {
