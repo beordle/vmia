@@ -121,8 +121,12 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
     // parent's) reads the instance's monotonic clock, not the host's (core/task/clock.h).
     if (!format) kernel_clock_join(&shared->clock);
     kernel_clock_attach(&shared->clock.wall); // the instance's wall clock, which its guests may set
-    *local = (KernelLocalInstance){
-        .instance = {.processes = &local->processes, .loopback = local_loopback, .dns_map = &local->dns_map,
+    // Not `*local = (KernelLocalInstance){...}`: that writes the whole of it, the table of this
+    // process's views of shared descriptions too (KERNEL_OBJECTS pointers, half a megabyte, which
+    // the compiler may build on the stack first), whose pages are touched only as descriptions are
+    // used. The caller gives it zeroed (instance.h).
+    memset(local, 0, offsetof(KernelLocalInstance, description_entries));
+    local->instance = (Instance){.processes = &local->processes, .loopback = local_loopback, .dns_map = &local->dns_map,
                      .dns_cache = &local->dns_cache, .dns_settled = &shared->dns_settled,
                      .channels = &local->channels, .mounts = shared->mounts, .binfmt = &shared->binfmt, .cgroups = &shared->cgroups,
                      .fuse = &shared->fuse,
@@ -153,10 +157,10 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
                      .darwin_host_ports = &shared->darwin_host_ports,
                      .darwin_devices = &shared->darwin_devices,
                      .darwin_fileports = &shared->darwin_fileports,
-                     .netlink = &shared->netlink},
-        .shared = shared,
-        .dns_map = {.apply = local_dns_map},
-        .dns_cache = {.apply = local_dns_cache}};
+                     .netlink = &shared->netlink};
+    local->shared = shared;
+    local->dns_map = (KernelDnsMapAccess){.apply = local_dns_map};
+    local->dns_cache = (KernelDnsCacheAccess){.apply = local_dns_cache};
     kernel_ptable_attach(&local->processes, &shared->processes, host, context);
     kernel_cred_group_lists_attach(&shared->processes.group_lists);
     kernel_channels_attach(&local->channels, &shared->channels, &shared->payloads, &local->processes);
@@ -217,6 +221,8 @@ void kernel_local_instance_destroy(KernelLocalInstance *local) {
     kernel_mutex_destroy(&local->host_ready.lock);
     kernel_mutex_destroy(&local->fuse_devices.lock);
     guest_description_files_destroy(&local->description_files);
+    // Zeroed, as kernel_local_instance_init takes it again.
+    memset(local, 0, sizeof(*local));
 }
 
 void kernel_local_instance_forked(KernelLocalInstance *local) {

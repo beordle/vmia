@@ -3,6 +3,7 @@
 
 #include "core/fs/mount_space.h"
 #include "core/instance/process_table.h"
+#include "core/fd/fd_table.h"
 #include "abi/darwin/sandbox.h"
 #include "core/linux_errno.h"
 #include "core/event/park.h"
@@ -1928,6 +1929,53 @@ int kernel_ptable_core_limit(KernelProcessTable *table, int32_t pid, const uint6
     return result;
 }
 
+void kernel_ptable_set_nofile(KernelProcessTable *table, uint64_t soft, uint64_t hard) {
+    lock(table);
+    table->records->nofile[0] = soft;
+    table->records->nofile[1] = hard < soft ? soft : hard;
+    table->records->nofile_given = 1;
+    unlock(table);
+}
+
+void kernel_ptable_nofile(const KernelProcessTable *table, uint64_t out[2]) {
+    const KernelPidTable *records = table ? table->records : NULL;
+    int given = records && records->nofile_given;
+    out[0] = given ? records->nofile[0] : GUEST_FD_DEFAULT_SOFT;
+    out[1] = given ? records->nofile[1] : GUEST_FD_DEFAULT_HARD;
+}
+
+int kernel_ptable_process_nofile(KernelProcessTable *table, int32_t pid, uint64_t out[2]) {
+    kernel_ptable_nofile(table, out);
+    lock(table);
+    const KernelPidRecord *process = live_process(table->records, pid);
+    if (process && (process->rlimits_set & (1u << 7))) memcpy(out, process->rlimits[7], 2 * sizeof(uint64_t));
+    unlock(table);
+    return process ? 0 : -LINUX_ESRCH;
+}
+
+int kernel_ptable_take_nofile_change(KernelProcessTable *table, int32_t pid, uint64_t out[2]) {
+    kernel_ptable_nofile(table, out);
+    lock(table);
+    KernelPidRecord *process = live_process(table->records, pid);
+    int changed = process && (process->flags & KERNEL_PID_NOFILE_CHANGED);
+    if (changed) {
+        process->flags &= (uint8_t)~KERNEL_PID_NOFILE_CHANGED;
+        if (process->rlimits_set & (1u << 7)) memcpy(out, process->rlimits[7], 2 * sizeof(uint64_t));
+    }
+    unlock(table);
+    return changed;
+}
+
+int32_t kernel_ptable_thread_group(KernelProcessTable *table, int32_t tid) {
+    lock(table);
+    const KernelPidRecord *thread = find(table->records, tid);
+    int32_t group = thread ? thread->tgid : 0;
+    // A zombie too, until it is waited for, as Linux's find_task_by_vpid finds it.
+    const KernelPidRecord *process = group > 0 ? find_process(table->records, group) : NULL;
+    unlock(table);
+    return process ? group : -LINUX_ESRCH;
+}
+
 static int may_access_rlimit(const KernelCredentials *caller, const KernelCredentials *target) {
     if (!caller || kernel_cred_capable(caller, KERNEL_CAP_SYS_RESOURCE)) return 1;
     return caller->uid == target->euid && caller->uid == target->suid && caller->uid == target->uid &&
@@ -1941,7 +1989,9 @@ int kernel_ptable_rlimit(KernelProcessTable *table, int32_t caller_pid, const Ke
     if (resource >= RLIM_NLIMITS_ || target_pid < 0) return -LINUX_EINVAL;
     int32_t pid = target_pid ? target_pid : caller_pid;
     lock(table);
-    KernelPidRecord *process = live_process(table->records, pid);
+    // A zombie keeps its limits until it is waited for: Linux's do_prlimit reads and sets them in its
+    // signal_struct, which lives as long.
+    KernelPidRecord *process = find_process(table->records, pid);
     int result = 0;
     if (!process) {
         result = -LINUX_ESRCH;
@@ -1975,6 +2025,8 @@ int kernel_ptable_rlimit(KernelProcessTable *table, int32_t caller_pid, const Ke
                 process->rlimits[resource][0] = limit[0];
                 process->rlimits[resource][1] = limit[1];
                 process->rlimits_set |= (1u << resource);
+                // Another process's descriptors take it at its next call (kernel_observe_refresh).
+                if (resource == RLIMIT_NOFILE_ && pid != caller_pid) process->flags |= KERNEL_PID_NOFILE_CHANGED;
             }
         }
         if (!result && old) memcpy(old, cur, sizeof(cur));

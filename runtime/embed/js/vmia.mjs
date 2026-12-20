@@ -131,6 +131,23 @@ const AOT_TRAMPOLINE = new Uint8Array([
   0x0a, 0x0d, 0x01, 0x0b, 0x00, 0x20, 0x01, 0x20, 0x02, 0x20, 0x00, 0x11, 0x00, 0x00, 0x0b, // its code
 ]);
 
+// The module through which a block of the live JIT goes on in another module (arch/ir/wasm.h,
+// IR_WASM_F_DETACHED): tail(context, fuel, function) is return_call_indirect of the blocks' table,
+// jump(...) call_indirect (WebKit's, refactor/39-aot.md section 10.7). Only it and the modules made
+// ahead of time import the table, so a module of the live JIT goes once the table no longer holds
+// its blocks, even where an engine keeps every instance that imports a table as long as the table
+// (V8 12.4, Node 22; section 10.14).
+export const JIT_GATE = new Uint8Array([
+  0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+  0x01, 0x0e, 0x02, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f, 0x60, 0x03, 0x7f, 0x7f, 0x7f, 0x01, 0x7f, // types
+  0x02, 0x10, 0x01, 0x04, 0x76, 0x6d, 0x69, 0x61, 0x05, 0x74, 0x61, 0x62, 0x6c, 0x65, 0x01, 0x70, 0x00, 0x00, // import
+  0x03, 0x03, 0x02, 0x01, 0x01, // two functions of type 1
+  0x07, 0x0f, 0x02, 0x04, 0x74, 0x61, 0x69, 0x6c, 0x00, 0x00, 0x04, 0x6a, 0x75, 0x6d, 0x70, 0x00, 0x01, // exports
+  0x0a, 0x19, 0x02,
+  0x0b, 0x00, 0x20, 0x00, 0x20, 0x01, 0x20, 0x02, 0x13, 0x00, 0x00, 0x0b, // tail
+  0x0b, 0x00, 0x20, 0x00, 0x20, 0x01, 0x20, 0x02, 0x11, 0x00, 0x00, 0x0b, // jump
+]);
+
 // The module "gl" of an embedder without a GL: no context can be made (host/wasm/gl.c), and no
 // other command is called then.
 function noGl(module) {
@@ -349,10 +366,12 @@ export class Vmia {
     // section 6.5), and the page then waits for ever. The module is 71 bytes: no browser limits a
     // synchronous compile of it, on the main thread or off it.
     const trampoline = {instance: new WebAssembly.Instance(new WebAssembly.Module(AOT_TRAMPOLINE), {vmia: {table: vmia.#table}})};
+    vmia.#jitGate = new WebAssembly.Instance(new WebAssembly.Module(JIT_GATE), {vmia: {table: vmia.#table}}).exports;
     const imports = {wasi_snapshot_preview1: vmia.#wasi(), vmia: {
       aot_load: (number, sha256, functions, image) => vmia.#aotLoad(number, sha256, functions, image),
       aot_call: trampoline.instance.exports.call,
       aot_jit: (ptr, len, functions) => vmia.#aotJit(ptr, len, functions),
+      aot_jit_free: (base, functions) => vmia.#aotJitFree(base >>> 0, functions >>> 0),
       snapshot_size: () => vmia.#snapshotSize,
       snapshot_read: (offset, length, dstPtr) => vmia.#onSnapshotRead(offset, length, dstPtr),
       snapshot_base_open: (urlPtr, urlLen, etagPtr, etagLen, sizeOutPtr) =>
@@ -402,7 +421,9 @@ export class Vmia {
   #workers = [];  // M:N helper workers (Node worker_threads or browser Web Workers)
   #workerAotAcks = new Map(); // module number -> {remaining, resolve}
   #output;
-  #table; // the blocks of the modules made ahead of time
+  #table; // the blocks of the modules made ahead of time and of the live JIT's
+  #jitGate; // JIT_GATE's exports
+  #jitFree = []; // [base, count]: runs of #table the live JIT let go of, by base, none adjacent
   #aotLoaders = []; // aot()'s loads, by image
   #regionCache = new Map(); // region header -> {ptr, size} kept in translator Wasm linear memory
   #regionCacheBytes = 0;
@@ -3675,7 +3696,7 @@ export class Vmia {
         return 0;
       }
       this.#jitBinding = entry;
-      if (!this.#exports.vmia_jit_replay(ptr, entry.receipt.length, entry.functions)) {
+      if (!this.#exports.vmia_jit_replay(ptr, entry.receipt.length, entry.functions, entry.encoded.length)) {
         ++stats.rejected;
         return 0;
       }
@@ -3782,19 +3803,60 @@ export class Vmia {
       memory: this.#memory ?? this.#exports.memory, table: this.#table,
       base: new WebAssembly.Global({value: 'i32', mutable: false}, base),
       helper: this.#exports.vmia_aot_helper, op: this.#exports.vmia_aot_op, access: this.#exports.vmia_aot_access,
+      tail: this.#jitGate.tail, jump: this.#jitGate.jump,
     }});
+    let base = 0;
     try {
       const encoded = binding?.encoded ?? this.#bytes().slice(ptr >>> 0, (ptr >>> 0) + (len >>> 0));
       const compiled = binding?.compiled ?? new WebAssembly.Module(encoded);
-      const base = this.#table.grow(functions);
-      new WebAssembly.Instance(compiled, imports(base));
+      base = this.#jitPlace(functions);
+      const own = new WebAssembly.Instance(compiled, imports(base)).exports.t;
+      // A detached module's blocks into the table; one that imports the table put them there.
+      if (own) {
+        if (own.length !== functions) throw new RangeError('module of another size');
+        for (let i = 0; i < functions; ++i) this.#table.set(base + i, own.get(i));
+      }
       const entry = this.#jitRecording ? this.#recordJit(encoded, functions) : binding;
       if (entry && this.#jitCandidates) this.#jitCandidates.push({entry, compiled, base});
       return base;
     } catch {
-      if (actionPtr) this.#exports.vmia_free(actionPtr);
-      if (childPtr) this.#exports.vmia_free(childPtr);
+      if (base) this.#aotJitFree(base, functions);
       return 0;
+    }
+  }
+
+  // Where `functions` slots of the table for the live JIT are: the first run let go of that is
+  // long enough, else the table's end.
+  #jitPlace(functions) {
+    const free = this.#jitFree;
+    for (let i = 0; i < free.length; ++i) {
+      const run = free[i];
+      if (run[1] < functions) continue;
+      const base = run[0];
+      if (run[1] === functions) free.splice(i, 1);
+      else run[0] += functions, run[1] -= functions;
+      return base;
+    }
+    return this.#table.grow(functions);
+  }
+
+  // The import "aot_jit_free": the live JIT let go of a module (39-aot.md section 10.14). Nothing
+  // calls its slots again; the table no longer holds its functions, so its instance can go.
+  #aotJitFree(base, functions) {
+    if (!base || !functions || base + functions > this.#table.length) return;
+    for (let i = 0; i < functions; ++i) this.#table.set(base + i, null);
+    if (this.#jitCandidates) this.#jitCandidates = this.#jitCandidates.filter(c => c.base !== base);
+    const free = this.#jitFree;
+    let at = 0;
+    while (at < free.length && free[at][0] < base) ++at;
+    free.splice(at, 0, [base, functions]);
+    if (at + 1 < free.length && base + functions === free[at + 1][0]) {
+      free[at][1] += free[at + 1][1];
+      free.splice(at + 1, 1);
+    }
+    if (at > 0 && free[at - 1][0] + free[at - 1][1] === base) {
+      free[at - 1][1] += free[at][1];
+      free.splice(at, 1);
     }
   }
 

@@ -29,6 +29,7 @@
 #    where it is installed), and core/ compiles with the host C compiler (Linux); and the capability results'
 #    tools pass their unit tests on synthetic reports (tests/results/test_results.py: collection,
 #    the regression diff, the results branch's store and tables; tests/elf-runtime/test_baseline.py;
+#    tests/external/test_stage.py: U's stage and launches under umask 0077;
 #    refactor/49-results.md), the performance matrix's records, retention and tables
 #    (tests/perf/test_matrix.py; refactor/55-perf-matrix.md), the runners' job-start hook admits what it
 #    should on synthetic events (tests/release/runner_policy.py: guard.sh), and the release notes come
@@ -58,7 +59,7 @@
 # E  core/ unit tests and the command line's (tests/cli) build and pass (host C compiler), and the
 #    self-test of the reruns and the registry of known intermittent failures (tests/flaky/selftest.sh)
 # W  Windows host layer tests (tests/windows) build (zig); tests/windows/run.sh also runs them under Wine
-# X  read-only IR reuse (tests/arch/x86_64/test_ir_cache.c), x86-64 and aarch64 translator (arch/*/) unit tests build and pass (host C compiler; x86-64
+# X  the IR block cache: read-only reuse and the keys of links (tests/arch/x86_64/test_ir_cache.c), x86-64 and aarch64 translator (arch/*/) unit tests build and pass (host C compiler; x86-64
 #    Linux host); with qemu-aarch64, aarch64 guest code translated by arch/aarch64/ also runs on
 #    several emulated CPUs (zig builds it). On an AArch64 Linux host the aarch64 ones alone, its
 #    guests on this CPU and its IR against the CPU (tests/arch/aarch64/test_ir_diff.c); skipped on
@@ -89,11 +90,14 @@
 #    (tests/wasm/run.sh), OCI image packaging and file-backed execution (tests/wasm/image_tool.py),
 #    adaptive and path-guided JIT, translation cache sizing and executable
 #    fetch boundaries (tests/wasm/jit_policy.c), bounded JIT tiers, first-use L2, archive pruning and invalidation
-#    (tests/wasm/jit_reuse.mjs), large restored AOT windows and hot profile export
+#    (tests/wasm/jit_reuse.mjs), the live JIT's memory bounded while a guest keeps making code
+#    hot, its modules let go of and their table slots used again (tests/wasm/jit_churn.c,
+#    tests/wasm/jit_churn.mjs), large restored AOT windows and hot profile export
 #    (tests/wasm/aot_large_mapping.mjs, tests/wasm/aot_large_mapping.c), direct memory spans
 #    (tests/wasm/direct_span.c), musl fast paths including sscanf, fallback and SSE in both tiers
 #    (tests/wasm/decimal.c, tests/wasm/libc.c, tests/wasm/simd.c), snapshot pack identity (tests/wasm/snapshot_digest.mjs),
-#    47-bit AOT restore (tests/snapshot-lazy/test_wasm_aot_47bit.mjs),
+#    47-bit AOT restore (tests/snapshot-lazy/test_wasm_aot_47bit.mjs), the interpreter's links between
+#    blocks with two processes' other code at one address (tests/linux/chain_owner.c),
 #    each command again recording a profile and again with the image of code made ahead
 #    of time of those profiles (vmia-aot-build, the host's C compiler), and guests whose network
 #    goes through a Wisp relay on this machine, with the relay's own checks (tests/wisp/run.sh;
@@ -101,7 +105,7 @@
 #    on PATH) or a root file system it only builds; and the IR's WebAssembly back end agrees with the
 #    IR interpreter on random IR and on x86-64 blocks lifted from VMIA_TEST_ROOTFS's busybox
 #    and checks SSE arithmetic, comparisons, shuffles, conversions, dot products and square roots,
-#    mixed-module calls, returns, shared memory-access templates, edge registers, measured branch
+#    mixed-module calls (also of the live JIT's detached modules), returns, shared memory-access templates, edge registers, measured branch
 #    specialization, profile isolation, scratch-only helper writes, cold SSA recovery and code size
 #    (tests/wasm/ir_diff.sh, tests/wasm/ir_wasm_diff.c,
 #    refactor/39-aot.md). With Node 22+ and npm, install the SDK offline
@@ -240,7 +244,7 @@ runtime/tools/check_workflows.sh    A
 tests/results/*                     A
 tests/elf-runtime/baseline*.py      A
 tests/elf-runtime/test_baseline.py  A
-tests/elf-runtime/backends.py       U
+tests/elf-runtime/backends.py       AU
 tests/elf-runtime/suite.py          EU
 tests/elf-runtime/hv_fixed_elf.sh    I
 tests/elf-runtime/fixtures/hv_fixed_aarch64.* I
@@ -487,7 +491,10 @@ tests/linux/loopback.c              LN
 tests/linux/scope*                  ILS
 tests/linux/dlopen.c                LKS
 tests/linux/share.c                 LS
+tests/linux/big_reservation.c       V
 tests/linux/known_failures.sh       LS
+tests/linux/chain_owner.c           V
+tests/linux/fork_after_write.c      V
 tests/linux/*                       LK
 tests/leak/*                        K
 tests/ubsan/*                       K
@@ -511,6 +518,8 @@ tests/snapshot-lazy/*               Z
 runtime/host/esp32/*                Q
 runtime/embed/esp32/*               Q
 runtime/worker/esp32_*              Q
+tests/external/test_stage.py        A
+tests/external/matrix.py            AU
 tests/external/*                    U
 tests/vdebug/*                      L
 runtime/tools/vtrace_darwin/*       I
@@ -662,12 +671,13 @@ check_A() {
         return
     fi
     if ! command -v python3 >/dev/null 2>&1; then
-        printf '  %s\n' 'tests/results, test_baseline.py, tests/perf/test_matrix.py, runner_policy.py, test_changelog.py, test_home.py, test_migration_matrix.py: skipped (no python3)'
+        printf '  %s\n' 'tests/results, test_baseline.py, tests/perf/test_matrix.py, tests/external/test_stage.py, runner_policy.py, test_changelog.py, test_home.py, test_migration_matrix.py: skipped (no python3)'
     elif ! { python3 "$runtime/../tests/results/test_results.py" &&
              python3 "$runtime/../tests/elf-runtime/test_baseline.py" &&
-             python3 "$runtime/../tests/perf/test_matrix.py"; } >"$out/A.results.log" 2>&1; then
+             python3 "$runtime/../tests/perf/test_matrix.py" &&
+             python3 "$runtime/../tests/external/test_stage.py"; } >"$out/A.results.log" 2>&1; then
         sed 's/^/  /' "$out/A.results.log" | tail -n 40
-        fail A "results' unit tests (tests/results/test_results.py, tests/elf-runtime/test_baseline.py, tests/perf/test_matrix.py)"
+        fail A "results' unit tests (tests/results/test_results.py, tests/elf-runtime/test_baseline.py, tests/perf/test_matrix.py, tests/external/test_stage.py)"
         return
     elif ! { python3 "$runtime/../tests/release/runner_policy.py" &&
              python3 "$runtime/../tests/release/test_changelog.py"; } >"$out/A.release.log" 2>&1; then
@@ -938,7 +948,9 @@ check_V() {
         check_step "$out/V.log" run env ZIG="$zig" sh "$runtime/../tests/wasm/run.sh" "$out/V" &&
         check_step "$out/V.log" ir_diff env ZIG="$zig" sh "$runtime/../tests/wasm/ir_diff.sh" "$out/V-ir" &&
         check_step "$out/V.log" sdk check_wasm_sdk; then
-        grep -E '^(wasm|ir_diff): no ' "$out/V.log" | sed 's/^/    /' || :
+        # What did not run says so in the verdict: each check a step skipped, and why (not one
+        # that passed, as 'wasm: no program ok').
+        grep -E '^(wasm|ir_diff): (no |.*skipped)' "$out/V.log" | grep -v ' ok$' | sed 's/^/    /' || :
         pass V
     else
         # A failed case's lines may be far above the end: those of the guests' checks that did not

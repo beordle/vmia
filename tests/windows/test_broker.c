@@ -32,7 +32,10 @@ static HANDLE handle_from(const char *text) { return (HANDLE)(uintptr_t)strtoull
 
 // This process joins the instance whose table is in `section` and whose broker answers at `pipe`,
 // as a guest process of its own.
+// `local` is zeroed first: kernel_local_instance_init takes an instance's local state zeroed, as
+// fresh memory is (its tables of shared descriptions and tmpfs rights views are empty so).
 static void join(KernelLocalInstance *local, const char *section, const char *pipe) {
+    memset(local, 0, sizeof(*local));
     if (windows_process_table_open(local, handle_from(section), &no_block) || windows_broker_join(pipe)) {
         fprintf(stderr, "cannot join the instance\n");
         exit(2);

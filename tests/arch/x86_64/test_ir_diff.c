@@ -1285,10 +1285,18 @@ static int xrstor_fault_order(const Insn *in, const Regs *start, const Outcome *
     if (n->signal != SIGSEGV || n->code != SI_KERNEL || v->signal != SIGSEGV || (v->code != SEGV_MAPERR && v->code != SEGV_ACCERR))
         return 0;
     uint64_t ea = ea_of(in, start);
-    if (ea < DATA || ea > GUARD - 28 || v->addr < ea || v->addr - ea >= 832 || !(start->gpr[0] & 6)) return 0;
-    uint32_t mxcsr;
-    memcpy(&mxcsr, data_start + (ea - DATA) + 24, 4);
-    return refused_alike(mxcsr) >> 16 != 0;
+    if (ea < DATA || ea > GUARD - 28 || v->addr < ea || v->addr - ea >= 832) return 0;
+    if (start->gpr[0] & 6) {
+        uint32_t mxcsr;
+        memcpy(&mxcsr, data_start + (ea - DATA) + 24, 4);
+        if (refused_alike(mxcsr) >> 16 != 0) return 1;
+    }
+    if (ea <= GUARD - 576) {
+        uint64_t hdr[8];
+        memcpy(hdr, data_start + (ea - DATA) + 512, sizeof hdr);
+        if ((hdr[0] & ~(uint64_t)7) || hdr[1] || hdr[2] || hdr[3] || hdr[4] || hdr[5] || hdr[6] || hdr[7]) return 1;
+    }
+    return 0;
 }
 
 // ---- Unmasked SSE and AVX exceptions ---------------------------------------------------------------

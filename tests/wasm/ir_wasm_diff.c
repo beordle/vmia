@@ -1284,10 +1284,13 @@ static int check_fragment_calls(IrBlock *blocks, const IrBlock *const *list, IrI
             ir_term_jump_ind(b, ir_const(b, IR_I64, i == 3 ? 0x1040 : 0x2000), IR_HINT_RETURN);
         }
     }
-    for (unsigned mode = 0; mode < 4; ++mode) {
+    // Modes 4 to 7: detached modules (the live JIT's, refactor/39-aot.md section 10.14), whose
+    // blocks the runner copies into the table and which go to the other module through the gate.
+    for (unsigned mode = 0; mode < 8; ++mode) {
         for (unsigned i = 0; i < 2; ++i) {
             uint32_t flags = mode & 1 ? IR_WASM_F_CROSS_TAIL : 0;
-            if (i == (mode >> 1)) flags |= IR_WASM_F_COMPACT;
+            if (i == ((mode >> 1) & 1)) flags |= IR_WASM_F_COMPACT;
+            if (mode & 4) flags |= IR_WASM_F_DETACHED;
             unsigned char *module = NULL;
             size_t size = 0;
             const char *why = NULL;

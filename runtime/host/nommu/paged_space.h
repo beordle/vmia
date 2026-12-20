@@ -9,6 +9,7 @@
 
 #include "core/guest.h"
 #include "core/mm/guest_paged.h"
+#include "core/mm/guest_paged_bands.h"
 #include "core/mm/mm.h"
 
 #include <stddef.h>
@@ -19,8 +20,6 @@ typedef struct {
                    uint64_t offset);
     void (*changed)(void *context, uint64_t start, uint64_t size);
 } NommuCodeWatch;
-
-typedef struct NommuHighBand NommuHighBand;
 
 typedef struct {
     const GuestPagedHost *chunks;
@@ -40,8 +39,7 @@ typedef struct NommuSpace {
     uint64_t brk_start, brk;
     const NommuCodeWatch *watch; // NULL: nobody (used by WASM AOT)
     void *watch_context;
-    NommuHighBand *high_bands;
-    size_t high_band_count, high_band_capacity;
+    GuestPagedBands bands; // above low_bytes (core/mm/guest_paged_bands.h)
     int full_64bit;
     const NommuSpaceConfig *config;
 } NommuSpace;
@@ -59,6 +57,7 @@ int64_t nommu_space_map_stack(NommuSpace *space, uint64_t size);
 int64_t nommu_space_reserve(NommuSpace *space, uint64_t size);
 int nommu_space_find_high_band(const NommuSpace *space, uint64_t guest, uint64_t *base,
                                const uintptr_t **load, const uintptr_t **store);
+size_t nommu_space_high_band_count(const NommuSpace *space);
 int nommu_space_high_band_at(const NommuSpace *space, size_t index, uint64_t *base,
                              const uintptr_t **load, const uintptr_t **store);
 GuestPaged *nommu_space_high_paged_at(NommuSpace *space, size_t index, uint64_t *base);

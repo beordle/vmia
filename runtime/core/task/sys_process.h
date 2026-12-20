@@ -59,6 +59,17 @@ void kernel_process_show(KernelProcess *process, const KernelExec *program);
 // KernelCloneArgs.pid): `task`, the thread that forked, is its only thread now.
 void kernel_process_forked(KernelTask *task, int32_t pid, int64_t host, int64_t host_thread);
 
+// RLIMIT_NOFILE's soft limit of `process`, as its record has it (kernel_ptable_process_nofile),
+// into `table`, its descriptors, which gives none at or above it: where a process starts in a
+// worker of its own (an exec record's, a restore), and when another process changed its limit
+// (prlimit: kernel_process_take_nofile). Nothing without a process table.
+void kernel_process_sync_nofile(KernelProcess *process, GuestFdTable *table);
+// As kernel_process_sync_nofile, when another process changed `process`'s limit since (prlimit
+// marks it, kernel_ptable_take_nofile_change): what a thread of it does as it looks again before its
+// next call (kernel_observe_refresh). Nothing else touches the table's soft limit, which a host may
+// keep apart from the record (the Darwin guest's).
+void kernel_process_take_nofile(KernelProcess *process, GuestFdTable *table);
+
 // A fork child that runs in the host process that forks, in an address space of its own
 // (refactor/22-single-process.md, section 15; the caller copies the memory, mm_fork_copy): `child`,
 // zeroed but for its memory, its locks and its futex words (KernelProcess.futex_words: the

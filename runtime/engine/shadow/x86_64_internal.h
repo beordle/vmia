@@ -322,6 +322,13 @@ struct X86ShadowSpace {
 // The host of the engine that runs the thread.
 static inline const X86ShadowHost *x86_shadow_host(const X86ThreadState *state) { return &state->engine->host; }
 
+// How the engine decodes its guest's instructions (decode.h): 32-bit code or 64-bit, as the vendor
+// of the guest's CPU does (X86TranslateRequest.vendor_amd: the translator decodes so too).
+static inline unsigned x86_shadow_decode_mode(const X86ShadowHost *host, int compat) {
+    return (compat ? X86_DECODE_AS_COMPAT : 0u) |
+           (guest_cpu_vendor(&host->policy.cpu) == GUEST_CPU_VENDOR_AMD ? X86_DECODE_AS_AMD : 0u);
+}
+
 // The guest's registers as the debugger's server reads them (x86_64_gdb.c, engine/shadow/gdb_rsp.h).
 const GdbRspArchOps *x86_gdb_ops(void);
 

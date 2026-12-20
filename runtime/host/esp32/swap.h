@@ -18,7 +18,7 @@ typedef struct Esp32Swap {
     size_t capacity;
     size_t count;
 
-    // CLOCK scan cursor across band 0 (low window) and high_bands[0..N-1].
+    // CLOCK scan cursor across band 0 (low window) and its high bands (nommu_space_high_paged_at).
     size_t scan_band;
     size_t scan_chunk;
 

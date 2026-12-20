@@ -23,6 +23,7 @@
 #define WASM_AOT_IMPORT(name) __attribute__((import_module("vmia"), import_name(name)))
 WASM_AOT_IMPORT("aot_call") uint32_t wasm_aot_call(uint32_t function, IrWasmContext *context, int32_t fuel);
 WASM_AOT_IMPORT("aot_jit") uint32_t wasm_aot_jit_import(const unsigned char *bytes, uint32_t length, uint32_t functions);
+WASM_AOT_IMPORT("aot_jit_free") void wasm_aot_jit_free_import(uint32_t base, uint32_t functions);
 #else
 static inline uint32_t wasm_aot_call(uint32_t function, IrWasmContext *context, int32_t fuel) {
     (void)function;
@@ -36,6 +37,13 @@ static inline uint32_t wasm_aot_jit_import(const unsigned char *bytes, uint32_t 
     (void)functions;
     return 0;
 }
+static inline void wasm_aot_jit_free_import(uint32_t base, uint32_t functions) {
+    (void)base;
+    (void)functions;
+}
+#endif
+#ifdef __wasm_atomics__
+#include "../core/host_sync.h"
 #endif
 
 enum {
@@ -117,6 +125,8 @@ typedef struct WasmJitDeps {
     uint32_t count;
 } WasmJitDeps;
 
+struct WasmAotGlobalCache;
+
 typedef struct WasmAotJumps {
     WasmJitDeps *deps; // only allocated for cross-instance replay
     IrWasmJump *entries;
@@ -125,6 +135,10 @@ typedef struct WasmAotJumps {
     uint32_t alloc_gen;
     uint64_t min_pc;
     uint64_t max_pc;
+    // The live code whose table slots it holds (wasm_aot_jumps_attach), and the other jump tables
+    // that hold them: what the live JIT looks through before it lets go of a module.
+    struct WasmAotGlobalCache *owner;
+    struct WasmAotJumps *owner_prev, *owner_next;
 } WasmAotJumps;
 
 // Worker-local, like the hotness scores. Serial includes the process, ISA and
@@ -151,8 +165,12 @@ typedef struct WasmAotLiveState {
     uint64_t compiled_blocks;
 } WasmAotLiveState;
 
+struct KernelProcess;
 typedef struct WasmAotLiftOps {
     const IrGuest *guest;
+    // The guest process whose code ctx reads, whose address space's lock (KernelLocks.mm) keeps
+    // the code as it is while it is read (wasm_aot_reading_begin).
+    struct KernelProcess *(*process)(void *ctx);
     int (*lift)(void *ctx, IrBlock *b, uint64_t pc);
     int (*writable)(void *ctx, uint64_t pc, size_t len);
     size_t (*fetch)(void *ctx, uint64_t pc, unsigned char *out, size_t max);
@@ -169,6 +187,37 @@ typedef struct WasmAotCachedMod {
     uint8_t is_super;
 } WasmAotCachedMod;
 
+// A module of the live JIT in the embedder's table 0: its functions' slots and its encoding's size.
+typedef struct WasmAotLiveMod {
+    uint32_t base, count, bytes, mark;
+} WasmAotLiveMod;
+
+// What the live JIT's code may hold of the embedder (refactor/39-aot.md, section 10.14): every
+// module made or bound into table 0, oldest first, until it is let go of (the import
+// "aot_jit_free"), and every jump table that may name their slots. A module is let go of when no
+// jump table names it, or, when the modules would pass `budget`, the oldest first (their entries
+// taken out of every jump table) until they fill three quarters of it. A module counts its
+// encoding's bytes and WASM_AOT_LIVE_MODULE more: what an engine keeps for any module however small
+// (V8: about 4 KiB of native memory and 3 KiB of JavaScript heap, beside about five bytes of
+// machine code for each byte of the encoding).
+enum { WASM_AOT_LIVE_BUDGET = 64 << 20, WASM_AOT_LIVE_MODULE = 4096 };
+typedef struct WasmAotLiveCode {
+    WasmAotJumps *tables;
+    WasmAotLiveMod *mods;
+    uint32_t count, capacity;
+    uint64_t bytes, peak, budget;
+    uint64_t made, collected, evicted, reclaims; // modules made, let go of unnamed, evicted named
+    void (*released)(uint32_t base, uint32_t functions); // the worker's records of those slots
+#ifdef __wasm_atomics__
+    KernelMutex lock; // jump tables of other threads' processes (fork, execve, munmap)
+    // Worker 0 runs a slice (wasm_aot_live_enter), in which it reads the attached jump tables'
+    // entries without the lock; and the entries arrays the tables let go of meanwhile, freed once
+    // it is out of it (refactor/39-aot.md, section 10.14).
+    _Atomic int reading;
+    IrWasmJump *_Atomic retired;
+#endif
+} WasmAotLiveCode;
+
 typedef struct WasmAotGlobalCache {
     void *emitter;
     const IrBlock *emitting;
@@ -178,6 +227,7 @@ typedef struct WasmAotGlobalCache {
     uint32_t next_slot;
     IrWasmPaths paths;
     uint32_t wasm_flags; // IR_WASM_F_* flags (e.g. IR_WASM_F_CROSS_TAIL on non-WebKit hosts)
+    WasmAotLiveCode live;
 } WasmAotGlobalCache;
 
 static inline uint32_t wasm_aot_jumps_lookup(const WasmAotJumps *j, uint64_t pc) {
@@ -258,14 +308,90 @@ static inline int wasm_aot_visit(WasmAotLiveState *st, WasmAotHitTable *ht, uint
     return WASM_JIT_WAIT;
 }
 
+// Before any jump table: the live code's budget in bytes (0: WASM_AOT_LIVE_BUDGET), and what the
+// worker forgets of a module's slots when it is let go of (or NULL).
+void wasm_aot_live_init(WasmAotGlobalCache *gc, uint64_t budget, void (*released)(uint32_t, uint32_t));
+// wasm_aot_live_init with the budget of --debug jit-budget=MIB: a whole decimal number of MiB up to
+// WASM_AOT_LIVE_BUDGET_MAX_MIB (0, as not giving it: WASM_AOT_LIVE_BUDGET). 0, or -1 for any other
+// value, having said so on stderr after `who` ("vmia"): a command line the instance does not
+// understand, which it refuses with status 2.
+enum { WASM_AOT_LIVE_BUDGET_MAX_MIB = 4096 };
+int wasm_aot_live_start(WasmAotGlobalCache *gc, void (*released)(uint32_t, uint32_t), const char *who);
+// A process's jump table, which may name the live code's slots from now on until it is destroyed.
+void wasm_aot_jumps_attach(WasmAotJumps *j, WasmAotGlobalCache *gc);
+// Room for a module whose encoding has `bytes` (letting go of others, which can take entries out
+// of any attached jump table), then once the embedder placed it, its slots. Only where no live
+// code is on the stack: the dispatcher, or a synchronous call of the embedder before a step.
+void wasm_aot_live_reserve(WasmAotGlobalCache *gc, uint64_t bytes);
+void wasm_aot_live_add(WasmAotGlobalCache *gc, uint32_t base, uint32_t functions, uint64_t bytes);
+
+// Worker 0 around each slice it runs: between the two it may read any attached jump table's
+// entries without the lock (wasm_aot_jumps_lookup, the live code through IrWasmContext.jumps). An
+// entries array a table lets go of while worker 0 is in a slice is freed when it leaves it; one let
+// go of outside a slice at once (refactor/39-aot.md, section 10.14).
+void wasm_aot_live_enter(WasmAotGlobalCache *gc);
+void wasm_aot_live_leave(WasmAotGlobalCache *gc);
+
+// A table's entries change under the lock of the live code it is attached to (refactor/39-aot.md,
+// section 10.14), on any worker: from a helper worker of vmia-mt.wasm a fork clones it, an munmap
+// or execve clears it, an execve adds to it, while worker 0 adds to it too.
 void wasm_aot_jumps_clear(WasmAotJumps *j);
 void wasm_aot_jumps_invalidate_range(WasmAotJumps *j, uint64_t start, uint64_t size);
 void wasm_aot_jumps_clone(WasmAotJumps *dst, const WasmAotJumps *src);
 void wasm_aot_jumps_destroy(WasmAotJumps *j);
-void wasm_aot_jumps_put(WasmAotJumps *j, uint64_t pc, uint32_t fn);
+
+// What a worker reads of the address space of `process` outside a system call (what it maps, its
+// regions' permissions, the bytes of its code), held as it is: the read side of its lock
+// (KernelLocks.mm), which every mmap, munmap, mprotect, mremap, madvise, brk, shmat, shmdt and
+// execve holds for writing while it changes the regions (refactor/34-wasm.md, section 4.0.1). In
+// vmia-mt.wasm another worker runs the process's other threads meanwhile. Waited for: a writer
+// holds it only for its system call and never waits for another worker then. Takes nothing where
+// a system call of this worker's holds `mm` already, or a hold of this worker's holds this lock.
+// What to give wasm_memory_release (NULL: nothing taken).
+void *wasm_memory_hold(struct KernelProcess *process);
+void wasm_memory_release(void *held);
+
+// A process's threads in guest code, and a fork that keeps them out of it (refactor/34-wasm.md,
+// section 4.0.1). A thread's translations of guest addresses (the interpreter's TLB, the AOT
+// context's arena, TLB and caches) are checked against the process's generation only as it enters
+// guest code: a fork that shares chunks copy-on-write makes them stale, so it waits until no other
+// thread of the process runs guest code (wasm_quiesce_begin), keeps them out while it copies, and
+// bumps the generation before it lets them in again (wasm_quiesce_end), which they read after they
+// are in. Zeroed is ready. Under M:1 (no __wasm_atomics__) no other thread runs while a system call
+// does: these do nothing.
+typedef struct WasmQuiesce {
+    _Atomic uint32_t running; // threads between wasm_guest_enter and wasm_guest_leave
+    _Atomic uint32_t stopped; // 1 from wasm_quiesce_begin to wasm_quiesce_end
+} WasmQuiesce;
+// Before a thread runs guest code (and reads the process's generation for it): waits while a fork
+// keeps the threads out. Holds no lock; a thread that holds a lock or waits for one of a system
+// call's never calls it. Until wasm_guest_leave, before anything that may wait for a fork: a system
+// call, a signal's delivery, the slice's end.
+void wasm_guest_enter(WasmQuiesce *q);
+void wasm_guest_leave(WasmQuiesce *q);
+// From a system call, holding no lock (kernel_block_begin): one fork at a time; returns once no
+// other thread is in guest code, and keeps them out until wasm_quiesce_end.
+void wasm_quiesce_begin(WasmQuiesce *q);
+void wasm_quiesce_end(WasmQuiesce *q);
+
+// Guest code read, made into a module and put into a jump table, as one step with respect to what
+// the address space maps (refactor/39-aot.md, section 10.14): the address space of `process` held
+// as it is (wasm_memory_hold), the read side of its lock, which every mmap, munmap, mprotect and
+// execve holds for writing around the invalidation of the table and the change. `deps` (or NULL)
+// gets a copy of the table's replay dependencies (section 10.9). 0; or -1, holding nothing, when
+// there is no memory for the dependencies. Until wasm_aot_reading_end.
+typedef struct WasmAotReading {
+    void *lock; // what wasm_memory_hold took, or NULL
+} WasmAotReading;
+int wasm_aot_reading_begin(WasmAotReading *r, WasmAotJumps *j, struct KernelProcess *process, WasmJitDeps *deps);
+void wasm_aot_reading_end(WasmAotReading *r);
+// Within a reading: pcs[i] to function base + i for i < count, and the replay dependencies to
+// *deps (unless NULL), at once under the lock. 1 when put in (0: no memory).
+int wasm_aot_jumps_install(WasmAotJumps *j, const uint64_t *pcs, uint32_t count, uint32_t base,
+                           const WasmJitDeps *deps);
 
 void wasm_aot_global_destroy(WasmAotGlobalCache *gc);
-void wasm_aot_global_preload(const WasmAotGlobalCache *gc, WasmAotJumps *jumps, void *ctx, const WasmAotLiftOps *ops);
+void wasm_aot_global_preload(WasmAotGlobalCache *gc, WasmAotJumps *jumps, void *ctx, const WasmAotLiftOps *ops);
 
 // The window, page translations and contiguous RW arena depend only on the address space.
 // A jump table switch or resize does not invalidate them.

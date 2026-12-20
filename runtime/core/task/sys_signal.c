@@ -12,6 +12,7 @@
 #include "core/task/sys_cred.h"
 #include "core/task/sys_task.h"
 #include "core/task/signalfd.h"
+#include "core/task/syscall_user_dispatch.h"
 #include "core/task/vfork.h"
 #include "core/event/park.h"
 #include "core/event/waiter.h"
@@ -273,6 +274,7 @@ void kernel_signal_on_exec(KernelTask *task) {
     kernel_process_sigchld_changed(process);
     task->altstack = (LinuxStackT){0};
     task->has_saved_mask = 0;
+    kernel_syscall_user_dispatch_reset(task); // the new image starts with no dispatcher armed
 }
 
 void kernel_signal_on_fork(KernelTask *task, uint64_t flags) {
@@ -289,6 +291,7 @@ void kernel_signal_on_fork(KernelTask *task, uint64_t flags) {
     atomic_store(&task->process->job_stop, 0u);
     atomic_store(&task->process->job_continued, 0u);
     atomic_store(&task->process->stop_reported, 0u);
+    kernel_syscall_user_dispatch_reset(task); // a fork child inherits no armed dispatcher
 }
 
 // ---- Pending signals ----------------------------------------------------------------------------

@@ -63,7 +63,9 @@ static int open_entry(const KernelFsOps *fs_ops, const Entry *entries, size_t co
     size_t length = 0;
     char *data = entry->generate(&length);
     if (!data) return -LINUX_ENOMEM;
-    return kernel_blob_open(fs_ops, NULL, data, length, entry->ino, fs_magic, kflags, out);
+    error = kernel_blob_open(fs_ops, NULL, data, length, entry->ino, fs_magic, kflags, out);
+    if (!error) kernel_blob_name(out, path);
+    return error;
 }
 
 static int stat_entry(const Entry *entries, size_t count, KernelFsNode dir, const char *relative, uint32_t file_mode,
@@ -385,6 +387,13 @@ static int net_listing(const char *path, const KernelNetInterface *device, uint6
     return kernel_listing_open(&kernel_sysfs_ops, sys_entries, path, entries, used, ino, LINUX_SYSFS_MAGIC, kflags, out);
 }
 
+// A file of sysfs at `full`, its text `data` (taken).
+static int named_blob(const char *full, char *data, size_t length, uint64_t ino, uint64_t kflags, KernelOpened *out) {
+    int error = kernel_blob_open(&kernel_sysfs_ops, NULL, data, length, ino, LINUX_SYSFS_MAGIC, kflags, out);
+    if (!error) kernel_blob_name(out, full);
+    return error;
+}
+
 static int sysfs_open(void *fs, KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode,
                       const KernelNewOwner *owner, KernelOpened *out) {
     (void)owner; // a file system that keeps no owners of its own
@@ -416,7 +425,7 @@ static int sysfs_open(void *fs, KernelFsNode dir, const char *path, uint64_t kfl
         size_t length;
         // A node without contents of its own is one of the RTC's attributes (its name after the last '/').
         char *data = fixed->value ? copy_text(fixed->value, &length) : kernel_rtc_attribute(strrchr(full, '/') + 1, &length);
-        return data ? kernel_blob_open(&kernel_sysfs_ops, NULL, data, length, fixed->ino, LINUX_SYSFS_MAGIC, kflags, out) : -LINUX_ENOMEM;
+        return data ? named_blob(full, data, length, fixed->ino, kflags, out) : -LINUX_ENOMEM;
     }
     switch (net_node(full, &device, &attribute, &ino)) {
     case NET_DIRECTORY:
@@ -428,7 +437,7 @@ static int sysfs_open(void *fs, KernelFsNode dir, const char *path, uint64_t kfl
         int hide_link_address = !strcmp(attribute, "address") &&
                                 kernel_cred_darwin_system_info(kernel_current, "net.link.addr");
         char *data = kernel_net_render_sys(device->name, attribute, &length, hide_link_address);
-        return data ? kernel_blob_open(&kernel_sysfs_ops, NULL, data, length, ino, LINUX_SYSFS_MAGIC, kflags, out) : -LINUX_ENOMEM;
+        return data ? named_blob(full, data, length, ino, kflags, out) : -LINUX_ENOMEM;
     }
     case NET_NONE: break;
     }
@@ -503,7 +512,8 @@ static int sysfs_node_of(void *fs, const GuestFdResource *file, KernelFsNode *ou
 
 static int sysfs_describe_file(void *fs, const GuestFdResource *file, char *out, size_t cap) {
     (void)fs;
-    return kernel_generated_describe_file((void *)sys_entries, file, out, cap);
+    int error = kernel_blob_describe(&kernel_sysfs_ops, NULL, file, out, cap);
+    return error == -LINUX_ENOENT ? kernel_generated_describe_file((void *)sys_entries, file, out, cap) : error;
 }
 
 static int sysfs_snapshot(void *fs, KernelFsSnapshot *out) {
@@ -749,6 +759,15 @@ static int trace_listing(const KernelFsOps *fs_ops, const void *fs, const char *
     return kernel_listing_open(fs_ops, fs, path, entries, count, ino, TRACEFS_MAGIC, flags, out);
 }
 
+// A file of tracefs made once, at `full` below `base`: named for /proc/PID/fd (kernel_blob_name,
+// tracefs_describe_file) when it is tracefs's own (base ""); below debugfs's "tracing" it is not.
+static int trace_blob(const char *base, const char *full, char *data, size_t length, uint64_t ino, uint64_t flags,
+                      KernelOpened *out) {
+    int error = kernel_blob_open(&kernel_tracefs_ops, NULL, data, length, ino, TRACEFS_MAGIC, flags, out);
+    if (!error && !*base) kernel_blob_name(out, full);
+    return error;
+}
+
 // tracefs's file `full` (its path in tracefs), whose directories are `fs_ops`'s at `fs` below `base`:
 // tracefs's own (base "") or debugfs's "tracing" (kernel_tracefs_open_below).
 static int trace_open_in(const KernelFsOps *fs_ops, const void *fs, const char *base, const char *full,
@@ -779,7 +798,7 @@ static int trace_open_in(const KernelFsOps *fs_ops, const void *fs, const char *
         if (entry->generate) {
             char *data = entry->generate(&length);
             if (!data) return -LINUX_ENOMEM;
-            return kernel_blob_open(&kernel_tracefs_ops, NULL, data, length, entry->ino, TRACEFS_MAGIC, flags, out);
+            return trace_blob(base, full, data, length, entry->ino, flags, out);
         }
         // Directories are only stat'ed and used as a dirfd; their listing is empty.
         KernelDirEntry *listing = calloc(2, sizeof(*listing));
@@ -798,7 +817,7 @@ static int trace_open_in(const KernelFsOps *fs_ops, const void *fs, const char *
         return trace_listing(fs_ops, fs, base, full, listing, 3, ino, flags, out);
     }
     char *data = copy_text(text, &length);
-    return data ? kernel_blob_open(&kernel_tracefs_ops, NULL, data, length, ino, TRACEFS_MAGIC, flags, out) : -LINUX_ENOMEM;
+    return data ? trace_blob(base, full, data, length, ino, flags, out) : -LINUX_ENOMEM;
 }
 
 static int tracefs_open(void *fs, KernelFsNode dir, const char *path, uint64_t flags, uint32_t mode,
@@ -865,7 +884,9 @@ static int tracefs_node_of(void *fs, const GuestFdResource *file, KernelFsNode *
 
 static int tracefs_describe_file(void *fs, const GuestFdResource *file, char *out, size_t cap) {
     (void)fs;
-    int error = kernel_generated_describe_file((void *)trace_entries, file, out, cap);
+    int error = kernel_blob_describe(&kernel_tracefs_ops, NULL, file, out, cap);
+    if (error != -LINUX_ENOENT) return error;
+    error = kernel_generated_describe_file((void *)trace_entries, file, out, cap);
     return error == -LINUX_ENOENT ? kernel_trace_describe(file, 0, out, cap) : error;
 }
 

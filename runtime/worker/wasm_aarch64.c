@@ -106,6 +106,7 @@ typedef struct WasmA64Thread {
     uint64_t clear_child_tid;
     int parked;
     int held;
+    int quiescing; // its fork keeps the process's other threads out of guest code (fork_quiesce)
     struct WasmA64Thread *next_gone;
 } WasmA64Thread;
 
@@ -122,6 +123,7 @@ struct WasmA64Process {
     int ended;
     int exit_code;
     _Atomic uint64_t generation;
+    WasmQuiesce quiesce; // its threads in guest code, and a fork that keeps them out (fork_quiesce)
     uint64_t serial;
     // Dynamic Wasm AOT state (shared worker/wasm_aot_rt.h)
     WasmAotJumps jumps;
@@ -194,6 +196,7 @@ static const DebugOptionInfo aarch64_debug_options[] = {
     {"wayland", NULL, "with --gui: trace Wayland protocol messages"},
     {"unimpl", NULL, "print unimplemented/illegal AArch64 instruction words on SIGILL"},
     {"aot", "off|stats", "off: run every block in the interpreter; stats: print AOT vs interpreter block counts"},
+    {"jit-budget", "MIB", "the live JIT keeps modules of at most this many MiB of WebAssembly (a whole number from 0 to 4096; 0 or not given: 64), letting go of the oldest beyond"},
     {NULL, NULL, NULL},
 };
 const DebugOptionInfo *const instance_debug_options[] = {aarch64_debug_options, NULL};
@@ -252,8 +255,11 @@ static size_t fetch_code(void *ctx, uint64_t pc, unsigned char *out, size_t max)
 static int writable_code(void *ctx, uint64_t pc, size_t len);
 static int lift_a64(void *ctx, IrBlock *b, uint64_t pc);
 
+static KernelProcess *live_process(void *ctx);
+
 static const WasmAotLiftOps a64_lift_ops = {
     .guest = &aarch64_ir_guest,
+    .process = live_process,
     .lift = lift_a64,
     .writable = writable_code,
     .fetch = fetch_code,
@@ -271,7 +277,10 @@ static uint64_t aot_fast_syscall(WasmA64Thread *t, uint64_t next_pc) {
     // Try-Fast uncontended FUTEX_WAIT / FUTEX_WAIT_BITSET: if *uaddr != val, return -EAGAIN directly.
     if (nr == 98 && ((t->s.x[1] & 0x7fu) == 0u || (t->s.x[1] & 0x7fu) == 9u) && (t->s.x[0] & 3u) == 0) {
         uint32_t cur = 0;
-        if (guest_copy_in(&t->process->space.memory, t->s.x[0], &cur, 4) == 0 && cur != (uint32_t)t->s.x[2]) {
+        void *held = wasm_memory_hold(&t->process->process);
+        int read = guest_copy_in(&t->process->space.memory, t->s.x[0], &cur, 4);
+        wasm_memory_release(held);
+        if (read == 0 && cur != (uint32_t)t->s.x[2]) {
             t->s.x[0] = (uint64_t)(int64_t)-11; // -EAGAIN
             t->s.pc = next_pc;
             return 1;
@@ -316,8 +325,12 @@ static uint64_t aot_native_intrinsic(WasmA64Process *self, AArch64CpuState *s, u
 WASM_EXPORT("vmia_aot_helper") uint64_t vmia_aot_helper(uint32_t id, uint32_t state, uint64_t a, uint64_t b, uint64_t c) {
     ++worker.aot_helpers;
     if (id == 0x2000) return aot_fast_syscall(aot_running_thread, a);
-    if (id >= 0x1000 && id < 0x1010)
-        return aot_native_intrinsic(aot_running, (AArch64CpuState *)(uintptr_t)state, id - 0x1000);
+    if (id >= 0x1000 && id < 0x1010) {
+        void *held = wasm_memory_hold(aot_running ? &aot_running->process : NULL);
+        uint64_t done = aot_native_intrinsic(aot_running, (AArch64CpuState *)(uintptr_t)state, id - 0x1000);
+        wasm_memory_release(held);
+        return done;
+    }
     if (id >= aarch64_ir_guest.helper_count || !aarch64_ir_guest.helpers[id]) return 0;
     return aarch64_ir_guest.helpers[id]->fn((void *)(uintptr_t)state, a, b, c);
 }
@@ -328,9 +341,12 @@ WASM_EXPORT("vmia_aot_op") uint64_t vmia_aot_op(uint32_t opcode, uint64_t a, uin
 
 WASM_EXPORT("vmia_aot_access") uint32_t vmia_aot_access(uint32_t context, uint64_t address, uint32_t size) {
     ++worker.aot_accesses;
-    return wasm_aot_access_common((IrWasmContext *)(uintptr_t)context,
-                                  aot_running ? &aot_running->space : NULL,
-                                  aot_running ? &aot_running->generation : NULL, address, size);
+    void *held = wasm_memory_hold(aot_running ? &aot_running->process : NULL);
+    uint32_t access = wasm_aot_access_common((IrWasmContext *)(uintptr_t)context,
+                                             aot_running ? &aot_running->space : NULL,
+                                             aot_running ? &aot_running->generation : NULL, address, size);
+    wasm_memory_release(held);
+    return access;
 }
 
 static int aot_run(WasmA64Thread *t, uint32_t fn, int fuel, int *ran, IrExit *exit_out) {
@@ -363,13 +379,24 @@ static int aot_run(WasmA64Thread *t, uint32_t fn, int fuel, int *ran, IrExit *ex
 
 // ---- Memory & Lifting -----------------------------------------------------------------------------
 
+// Every read here of what the address space maps, from guest code's way past its direct path,
+// the lift of its blocks and the code made of them, holds the address space as it is
+// (wasm_memory_hold): another worker may be changing it for another of the process's threads.
 static size_t fetch_code(void *ctx, uint64_t pc, unsigned char *out, size_t max) {
-    return nommu_aarch64_read_code(&((WasmA64Process *)ctx)->space.memory, pc, out, max);
+    void *held = wasm_memory_hold(&((WasmA64Process *)ctx)->process);
+    size_t n = nommu_aarch64_read_code(&((WasmA64Process *)ctx)->space.memory, pc, out, max);
+    wasm_memory_release(held);
+    return n;
 }
 
 static int writable_code(void *ctx, uint64_t pc, size_t len) {
-    return nommu_aarch64_code_writable(&((WasmA64Process *)ctx)->space.memory, pc, len);
+    void *held = wasm_memory_hold(&((WasmA64Process *)ctx)->process);
+    int result = nommu_aarch64_code_writable(&((WasmA64Process *)ctx)->space.memory, pc, len);
+    wasm_memory_release(held);
+    return result;
 }
+
+static KernelProcess *live_process(void *ctx) { return &((WasmA64Process *)ctx)->process; }
 
 static void invalidate(void *backend, uint64_t start, size_t size) {
     WasmA64Process *self = backend;
@@ -383,26 +410,51 @@ static const ExecHooks exec_hooks = {.invalidate = invalidate, .host_block = no_
 static int lift_a64(void *ctx, IrBlock *b, uint64_t pc) {
     AArch64LiftSource src = {ctx, fetch_code};
     AArch64LiftOptions opt = {.superblock = 1};
-    return aarch64_lift_block(b, pc, &src, &opt);
+    void *held = wasm_memory_hold(&((WasmA64Process *)ctx)->process);
+    int rc = aarch64_lift_block(b, pc, &src, &opt);
+    wasm_memory_release(held);
+    return rc;
 }
 
-static const IrInterpCode *block_at(WasmA64Process *self, uint64_t pc) {
+// The block cache of the worker this thread runs on now: worker 0's, or a helper worker's own
+// (vmia-mt.wasm), which it has before it runs a guest thread (helper_ready); a thread may run on
+// another worker at its next step.
+static IrCache *thread_cache(void) {
+    uint32_t wid = tls_worker_id;
+    return wid ? &worker.helper_caches[wid] : &worker.cache;
+}
+
+#ifdef __wasm_atomics__
+// Whether helper worker `id` may run guest threads: only with a block cache of its own, never
+// worker 0's, which worker 0 lifts into and lets go of blocks of without a lock. One it has no
+// memory for it asks for again at its next step; until then it takes no thread, and the other
+// workers run them (any worker takes any runnable thread, core/sched/sched.h).
+static int helper_ready(uint32_t id) {
+    if (!worker.helper_cache_ready[id] &&
+        ir_cache_init(&worker.helper_caches[id], HELPER_CACHE_BITS, HELPER_CACHE_BUDGET) == 0)
+        worker.helper_cache_ready[id] = 1;
+    return worker.helper_cache_ready[id];
+}
+#endif
+
+static const IrInterpCode *block_at(WasmA64Process *self, IrCache *cache, uint64_t pc) {
     const IrCacheHost host = {self, &aarch64_ir_guest, fetch_code, NULL, lift_a64, &self->generation,
                               writable_code, self->serial};
-    uint32_t wid = tls_worker_id;
-    IrCache *c = (wid > 0 && wid < MAX_WASM_WORKERS && worker.helper_cache_ready[wid])
-                     ? &worker.helper_caches[wid]
-                     : &worker.cache;
-    return ir_cache_block(c, &host, pc);
+    return ir_cache_block(cache, &host, pc);
 }
 
 static int memory_read(void *ctx, uint64_t addr, void *out, size_t size) {
-    return nommu_aarch64_memory_read(&((WasmA64Process *)ctx)->space.memory, addr, out, size);
+    void *held = wasm_memory_hold(&((WasmA64Process *)ctx)->process);
+    int fault = nommu_aarch64_memory_read(&((WasmA64Process *)ctx)->space.memory, addr, out, size);
+    wasm_memory_release(held);
+    return fault;
 }
 
 static int memory_write(void *ctx, uint64_t addr, const void *in, size_t size) {
     WasmA64Process *self = ctx;
+    void *held = wasm_memory_hold(&self->process);
     int fault = nommu_aarch64_memory_write(&self->space.memory, addr, in, size);
+    wasm_memory_release(held);
     // A slow-path write can split a COW chunk, replacing its host slot; bump generation so AOT's
     // G_STK / G_TLS / page TLB / Arena drop the old shared slot before the sibling process frees it.
     if (!fault) atomic_fetch_add_explicit(&self->generation, 1, memory_order_release);
@@ -499,7 +551,7 @@ static int safe_point(WasmA64Thread *t, const int fault[2], uint64_t address) {
     return -1;
 }
 
-static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
+static KernelSliceEnd run_slice_on(void *context, KernelSchedThread *thread) {
     (void)context;
     WasmA64Thread *t = (WasmA64Thread *)thread;
     WasmA64Process *self = t->process;
@@ -514,6 +566,8 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
     const int slice_limit = use_aot ? AOT_SLICE_BLOCKS : SLICE_BLOCKS;
     for (int blocks = 0; end < 0 && blocks < slice_limit && !atomic_load_explicit(&worker.finished, memory_order_acquire);
          ++blocks) {
+        // In guest code until wasm_guest_leave (worker/wasm_x86_64.c's run_slice_on, fork_quiesce).
+        wasm_guest_enter(&self->quiesce);
         uint64_t pc = t->s.pc;
         IrExit exit;
         int ran = 1;
@@ -540,7 +594,8 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
             }
         }
         if (!aot_fn) {
-            const IrInterpCode *code = block_at(self, pc);
+            IrCache *cache = thread_cache();
+            const IrInterpCode *code = block_at(self, cache, pc);
             if (!code) {
                 fprintf(stderr, "vmia-aarch64: no memory for block at %#llx\n", (unsigned long long)pc);
                 abort();
@@ -550,18 +605,10 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
                 ir_interp_invalidate(&t->interp);
                 t->interp.tlb_gen = gen;
             }
-            uint32_t wid = tls_worker_id;
-            uint64_t aged = (wid > 0 && wid < MAX_WASM_WORKERS && worker.helper_cache_ready[wid])
-                                ? worker.helper_caches[wid].aged
-                                : worker.cache.aged;
-            uint64_t link_gen = (gen + 1) ^ (aged << 36) ^ ((uint64_t)self->serial << 48);
-            if (!link_gen) link_gen = 1;
-            if (t->interp.link_gen != link_gen) {
-                ir_interp_links_clear(&t->interp);
-                t->interp.link_gen = link_gen;
-            }
-            const IrInterpLink *cur_lk = &t->interp.links[(pc ^ (pc >> 12)) & (IR_INTERP_LINKS - 1)];
-            if (cur_lk->pc != pc || cur_lk->code != code) {
+            // The links lead into blocks of the cache that gave `code`: not into another worker's,
+            // whose blocks that worker may have let go of since this thread ran there.
+            ir_cache_links(&t->interp, cache, self->serial, gen, 0);
+            if (!ir_interp_linked(&t->interp, pc, code)) {
                 int ro = 1;
                 for (uint32_t r = 0; r < code->block->nranges; ++r)
                     if (writable_code(self, code->block->ranges[r].pc, code->block->ranges[r].len)) {
@@ -587,6 +634,7 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
             }
             if (kind == 0) kind = exit.kind == IR_EXIT_JUMP ? AARCH64_EXIT_MISS : aarch64_cpu_exit(&t->s, &exit);
         }
+        wasm_guest_leave(&self->quiesce);
 
         if (kind == AARCH64_EXIT_SYSCALL) {
             save_regs(t);
@@ -614,6 +662,16 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
     if (end != KERNEL_SLICE_GONE) t->host.cpu_ns += (uint64_t)(kernel_clock_monotonic_ns() - began);
     kernel_current = NULL;
     return end < 0 ? KERNEL_SLICE_YIELD : (KernelSliceEnd)end;
+}
+
+// Worker 0 reads the jump tables without their lock while it runs a slice: an entries array let go
+// of meanwhile waits for the slice's end (wasm_aot_live_enter, refactor/39-aot.md section 10.14).
+static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
+    if (tls_worker_id != 0) return run_slice_on(context, thread);
+    wasm_aot_live_enter(&worker.gcache);
+    KernelSliceEnd end = run_slice_on(context, thread);
+    wasm_aot_live_leave(&worker.gcache);
+    return end;
 }
 
 // ---- Host / Scheduler / Inprocess wiring ----------------------------------------------------------
@@ -720,6 +778,7 @@ static WasmA64Process *make_process(void) {
         free(self);
         return NULL;
     }
+    wasm_aot_jumps_attach(&self->jumps, &worker.gcache);
     self->serial = ++worker.processes_made;
     self->space.memory.objects = worker.instance.instance.objects;
     exec_hooks_set(&self->space.memory, &exec_hooks, self);
@@ -889,9 +948,30 @@ static int64_t task_futex(KernelTask *task, const uint64_t args[6]) {
     return kernel_futex_op_tid(&self->futexes, &self->space.memory, args, NULL, (uint32_t)task->tid);
 }
 
+// HostTask.fork_quiesce and .fork_resume: as worker/wasm_x86_64.c's (refactor/34-wasm.md 4.0.1).
+static int fork_quiesce(KernelTask *task) {
+    WasmA64Thread *t = thread_of(task);
+    if (t->process->live_threads > 1) {
+        kernel_block_begin(task);
+        wasm_quiesce_begin(&t->process->quiesce);
+        kernel_block_end(task);
+        t->quiescing = 1;
+    }
+    return 1;
+}
+
+static void fork_resume(KernelTask *task) {
+    WasmA64Thread *t = thread_of(task);
+    atomic_fetch_add_explicit(&t->process->generation, 1, memory_order_release);
+    if (t->quiescing) wasm_quiesce_end(&t->process->quiesce);
+    t->quiescing = 0;
+}
+
 static const HostTask host_task = {
     .clone_thread = clone_thread,
     .fork = fork_process,
+    .fork_quiesce = fork_quiesce,
+    .fork_resume = fork_resume,
     .execve = exec_program,
     .futex = task_futex,
     .set_tid_address = task_set_tid_address,
@@ -1415,6 +1495,8 @@ int instance_start(const RunSpec *spec) {
     const char *aot_opt = debug_option("aot");
     if (aot_opt && !strcmp(aot_opt, "off")) worker.aot_off = 1;
     if (aot_opt && !strcmp(aot_opt, "stats")) worker.aot_stats = 1;
+    if (wasm_aot_live_start(&worker.gcache, NULL, "vmia-aarch64")) return 2; // a command line not understood
+    worker.gcache.wasm_flags |= IR_WASM_F_DETACHED;
     linux_trace_set_mask(linux_trace_parse(run_spec_trace(spec)));
     if (kernel_identity_setup(spec->user, spec->allow_setuid ? "1" : NULL)) return fail("--user is not UID or UID:GID");
 
@@ -1548,10 +1630,7 @@ int vmia_mt_worker_step(uint32_t worker_id) {
     tls_worker_id = worker_id;
     if (atomic_load_explicit(&worker.finished, memory_order_acquire)) return 1;
     if (!atomic_load_explicit(&worker.mt_ready, memory_order_acquire)) return 2;
-    if (!worker.helper_cache_ready[worker_id]) {
-        if (ir_cache_init(&worker.helper_caches[worker_id], HELPER_CACHE_BITS, HELPER_CACHE_BUDGET) == 0)
-            worker.helper_cache_ready[worker_id] = 1;
-    }
+    if (!helper_ready(worker_id)) return 2;
     uint32_t sync0 = atomic_load_explicit(&worker.mt_aot_sync_gen, memory_order_acquire);
     for (int i = 0; i < 256; ++i) {
         if (atomic_load_explicit(&worker.finished, memory_order_acquire)) return 1;
@@ -1580,10 +1659,8 @@ void vmia_mt_worker_run(uint32_t worker_id) {
     }
     kernel_mutex_unlock(&worker.mt_lock);
     if (atomic_load_explicit(&worker.finished, memory_order_acquire)) return;
-    if (!worker.helper_cache_ready[worker_id]) {
-        if (ir_cache_init(&worker.helper_caches[worker_id], HELPER_CACHE_BITS, HELPER_CACHE_BUDGET) == 0)
-            worker.helper_cache_ready[worker_id] = 1;
-    }
+    // This loop cannot ask again: without its cache the worker ends, and the others run the threads.
+    if (!helper_ready(worker_id)) return;
     kernel_sched_run_worker(&worker.sched, worker_id);
 #else
     (void)worker_id;

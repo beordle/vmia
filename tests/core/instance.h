@@ -10,6 +10,7 @@
 #include "core/instance/instance.h"
 #include "core/task/task.h"
 
+#include <string.h>
 #include <sys/mman.h>
 
 // A fresh mapping is zeroed, page-aligned and committed on demand. calloc
@@ -33,6 +34,9 @@ typedef struct {
 
 static inline void test_instance_start(TestInstance *test, int32_t pid) {
     static KernelInstanceShared shared; // one instance per test program
+    // kernel_local_instance_init takes the local state zeroed (core/instance/instance.h, "Zeroed is
+    // empty"): a TestInstance on the stack is not.
+    memset(test, 0, sizeof(*test));
     CHECK_EQ(kernel_local_instance_init(&test->local, &shared, 1, NULL, NULL, NULL), 0);
     test->local.processes.self = pid;
     test->process = (KernelProcess){.pid = pid, .instance = &test->local.instance};

@@ -13,7 +13,10 @@
 // For a host file, HostAsync.watch watches it and tells the kernel what became of it
 // (kernel_fasync_ready, kernel_fasync_urgent, kernel_fasync_overflow), from a thread of its own
 // that holds the process's FD locks for it. A host without HostAsync keeps what fcntl sets and
-// sends nothing, as Linux does for a file without a fasync operation (an eventfd, a timerfd).
+// sends nothing. A file without a fasync operation (KernelFileOps.no_fasync: a directory of an
+// overlay or an index, a generated file, an eventfd, a timerfd, a signalfd, an epoll file) never
+// has O_ASYNC, as on Linux, whose setfl leaves FASYNC to ->fasync: F_SETFL leaves it clear and
+// FIOASYNC to set it is ENOTTY.
 
 #include "core/fd/fd_table.h"
 #include "core/guest.h"

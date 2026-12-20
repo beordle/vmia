@@ -64,7 +64,10 @@ int kernel_files_unshare_table(KernelFiles *files) {
     if (!copy) return -LINUX_ENOMEM;
     atomic_store(&copy->refs, 1);
     guest_fd_table_init(&copy->table);
-    guest_fd_table_copy(&old->table, &copy->table);
+    if (guest_fd_table_copy(&old->table, &copy->table)) {
+        free(copy);
+        return -LINUX_ENOMEM;
+    }
     copy->table.posix_lock_pid = old->table.posix_lock_pid;
     copy->table.shared_owner_pid = old->table.shared_owner_pid;
     files->table = &copy->table;
@@ -171,8 +174,18 @@ static int directory_of(KernelFiles *files, int fd, const KernelMount **mount, K
     int error = -LINUX_ENOTDIR;
     for (const KernelMount *candidate = of; candidate && error; candidate = candidate == of ? of->fallback : NULL) {
         if (!candidate->ops->node_of) continue;
-        if (may_use(candidate->ops)) error = KERNEL_RESTART_EXCLUSIVE;
-        else if (!candidate->ops->node_of(candidate->fs, guest_file_resource(file), node)) error = 0, *mount = candidate;
+        if (may_use(candidate->ops)) {
+            error = KERNEL_RESTART_EXCLUSIVE;
+            continue;
+        }
+        // A file system that claims the file but has no directory for it any more (one another
+        // process removed before sending it, core/fs/overlayfs.c) says why, as Linux's ENOENT.
+        int found = candidate->ops->node_of(candidate->fs, guest_file_resource(file), node);
+        if (!found) *mount = candidate;
+        if (found != -LINUX_ENOTDIR) {
+            error = found;
+            break;
+        }
     }
     guest_file_release(file);
     return error;

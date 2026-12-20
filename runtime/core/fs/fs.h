@@ -176,10 +176,14 @@ typedef struct KernelFsOps {
     int (*set_dir_attribute)(void *fs, KernelFsNode dir, unsigned attribute, uint32_t value, const char *label);
     // Set BSD/Darwin file flags (KERNEL_FILE_*) on a path (directory, regular file, or symlink).
     int (*set_file_flags)(void *fs, KernelFsNode dir, const char *path, uint32_t value, int nofollow);
-    // The path of `node` inside this file system: "/" for its root, else "/a/b".
+    // The path of `node` inside this file system: "/" for its root, else "/a/b". A directory whose
+    // name was removed may answer -LINUX_ENOENT (tmpfs) or its last path (a host directory, whose
+    // path may then end in the host's " (deleted)"): callers resolve ".." from it (core/fd/files.c)
+    // and must not take either answer as its being removed; its status (nlink 0) says that.
     int (*describe)(void *fs, KernelFsNode node, char *out, size_t cap);
     // The directory that `file`, an open file of this file system, is; for openat(dirfd) and
-    // fchdir. Returns 0 with an owned node, or -LINUX_ENOTDIR.
+    // fchdir. Returns 0 with an owned node, -LINUX_ENOTDIR, or another negative errno for a directory
+    // it opened that it has no node for any more (overlayfs's removed one: -LINUX_ENOENT).
     int (*node_of)(void *fs, const GuestFdResource *file, KernelFsNode *out);
     void (*node_release)(void *fs, KernelFsNode node);
     // `owns` says whether this file system opened `file`: what a file that no walk of this

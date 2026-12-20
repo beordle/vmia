@@ -140,7 +140,7 @@ static void check_pipe_pool(Instance *instance, GuestFdTable *files) {
 
 static void check_shared_pipe(void) {
     static KernelInstanceShared shared;
-    KernelLocalInstance local;
+    KernelLocalInstance local = {0}; // given zeroed (core/instance/instance.h)
     CHECK_EQ(kernel_local_instance_init(&local, &shared, 1, NULL, NULL, NULL), 0);
     local.processes.self = 1;
     local.instance.commit_reserved = commit_reserved;
@@ -281,7 +281,7 @@ static void check_fifo_pollhup(void) {
     // A mapping of its own: a second static KernelInstanceShared would not fit in .bss beside
     // check_shared_pipe's.
     KernelInstanceShared *shared = test_instance_map();
-    KernelLocalInstance local;
+    KernelLocalInstance local = {0}; // given zeroed (core/instance/instance.h)
     CHECK_EQ(kernel_local_instance_init(&local, shared, 1, NULL, NULL, NULL), 0);
     KernelStat marker = {.dev = 77, .ino = 999, .mode = 0010600, .uid = PIPE_UID, .gid = PIPE_GID};
     r1 = r2 = r3 = w1 = w2 = (GuestFdResource){0};

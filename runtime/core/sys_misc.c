@@ -4,6 +4,7 @@
 #include "sys_misc.h"
 #include "abi/darwin/sandbox.h"
 #include "core/task/seccomp.h"
+#include "core/task/syscall_user_dispatch.h"
 #include "core/task/clock.h"
 #include "linux_errno.h"
 #include "fs/kernfs.h"
@@ -183,6 +184,8 @@ int64_t prctl_task(KernelTask *task, const uint64_t args[6]) {
         if (args[1] != 2) return -LINUX_EINVAL; // SECCOMP_MODE_FILTER
         return kernel_seccomp(task, 1, 0, args[2]);
     }
+    if (option == 59) // PR_SET_SYSCALL_USER_DISPATCH
+        return kernel_syscall_user_dispatch_set(task, args[1], args[2], args[3], args[4]);
     int64_t credentials = kernel_sys_prctl_cred(task, args);
     if (credentials != -LINUX_ENOSYS) return credentials;
     KernelProcessTable *table = kernel_process_table(task->process);
