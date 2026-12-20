@@ -118,6 +118,7 @@ typedef struct GuestMemory {
     struct MmGapNode *region_root;
     struct MmRegionRefs *region_refs;
     uint64_t region_tail;
+    uint64_t region_gen; // bumped on every tree edit; validates cached GuestRegion* pointers under MM lock
     unsigned regions_indexed;
     // Set before installing the first mapping if another writer can
     // mutate flat storage outside MM. Survives storage disposal.

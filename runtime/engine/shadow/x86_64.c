@@ -490,8 +490,21 @@ static int list_by_page(X86ShadowSpace *engine, X86Block *b) {
 static int exec_region(X86ShadowSpace *engine, uint64_t guest_rip, size_t *avail_bytes, unsigned *perms_out) {
     const GuestMemory *mem = engine->host.memory;
     guest_rip = x86_rip_address(guest_rip);
-    if (!guest_memory_region_near(mem, guest_rip, &engine->last_region)) return 0;
-    const GuestRegion *r = guest_region_at(mem, engine->last_region);
+    const GuestRegion *r = NULL;
+    if (mem->region_root && mem->region_gen) {
+        if (engine->last_region_gen == mem->region_gen && engine->last_region_ptr &&
+            guest_rip - engine->last_region_ptr->start.value < engine->last_region_ptr->size) {
+            r = engine->last_region_ptr;
+        } else {
+            r = guest_region_holding(mem, guest_rip);
+            if (!r) return 0;
+            engine->last_region_gen = mem->region_gen;
+            engine->last_region_ptr = r;
+        }
+    } else {
+        if (!guest_memory_region_near(mem, guest_rip, &engine->last_region)) return 0;
+        r = guest_region_at(mem, engine->last_region);
+    }
     if (!(r->permissions & GUEST_EXEC)) return 0;
     uint64_t rem = r->size - (guest_rip - r->start.value);
     *avail_bytes = rem > 1024 ? 1024 : (size_t)rem;
@@ -850,6 +863,8 @@ void x86_shadow_rebind(X86ShadowSpace *engine, GuestMemory *memory, const GuestW
     engine->host.memory = memory;
     engine->host.window = *window;
     engine->watch.memory = memory;
+    engine->last_region_gen = 0;
+    engine->last_region_ptr = NULL;
     kernel_mutex_unlock(&engine->lock);
     static const ExecHooks hooks = {
         .invalidate = invalidate_range,

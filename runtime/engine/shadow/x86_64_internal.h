@@ -243,6 +243,8 @@ struct X86ShadowSpace {
     uint64_t reset_epoch; // the last epoch whose code all went with its banks (reset_all_locked)
     // The guest region exec_region found last, where it looks first (guest_memory_region_near).
     size_t last_region;
+    uint64_t last_region_gen;
+    const GuestRegion *last_region_ptr;
     // Set while a write fault holds the engine's lock without the memory's (memory_now): the
     // guest's memory map, which another thread may be changing, is not read (forget_block).
     int map_unlocked;
