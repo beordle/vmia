@@ -2763,7 +2763,7 @@ export class Vmia {
     const count = Math.max(1, Math.min(16, requestedWorkers ?? defaultCount));
     this.#exports.vmia_mt_set_workers?.(count);
     if (count <= 1) return;
-    const stackSize = 256 * 1024;
+    const stackSize = 2 * 1024 * 1024;
     const tlsSize = Math.max(64, this.#exports.__tls_size?.value ?? 1024);
     const workerUrl = new URL('./mt_worker.mjs', import.meta.url);
     const onWorkerMsg = msg => {
