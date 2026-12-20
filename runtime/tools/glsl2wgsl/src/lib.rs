@@ -4948,6 +4948,70 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
             };
         }
     };
+    // Naga 24's spv-in only inspects OpDecorate BufferBlock on direct struct pointees, not
+    // OpTypeArray(Struct) descriptor arrays (e.g. GLSL `buffer Block { ... } block[3];` in SPIR-V 1.0),
+    // assigning AddressSpace::Uniform instead of AddressSpace::Storage { LOAD | STORE }.
+    // Promote any Uniform global whose SPIR-V binding is a BufferBlock struct (or array thereof)
+    // before descriptor-array flattening so all flattened globals inherit Storage LOAD|STORE.
+    if after_spec.len() >= 20 && after_spec.len() % 4 == 0 {
+        use std::collections::{HashMap, HashSet};
+        let nw = after_spec.len() / 4;
+        let rw = |idx: usize| -> u32 {
+            u32::from_le_bytes([after_spec[idx*4], after_spec[idx*4+1], after_spec[idx*4+2], after_spec[idx*4+3]])
+        };
+        if rw(0) == 0x0723_0203 {
+            let mut bb_structs: HashSet<u32> = HashSet::new();
+            let mut var_set: HashMap<u32, u32> = HashMap::new();
+            let mut var_bind: HashMap<u32, u32> = HashMap::new();
+            let mut arr_elem: HashMap<u32, u32> = HashMap::new();
+            let mut ptr_to: HashMap<u32, (u32, u32)> = HashMap::new();
+            let mut uniform_vars: Vec<(u32, u32)> = Vec::new();
+            let mut pc = 5usize;
+            while pc < nw {
+                let w = rw(pc);
+                let wc = (w >> 16) as usize;
+                let op = w & 0xffff;
+                if wc == 0 || pc + wc > nw { break; }
+                match op {
+                    71 if wc >= 3 && rw(pc + 2) == 3 => { bb_structs.insert(rw(pc + 1)); } // BufferBlock
+                    71 if wc >= 4 && rw(pc + 2) == 34 => { var_set.insert(rw(pc + 1), rw(pc + 3)); }
+                    71 if wc >= 4 && rw(pc + 2) == 33 => { var_bind.insert(rw(pc + 1), rw(pc + 3)); }
+                    28 | 29 if wc >= 3 => { arr_elem.insert(rw(pc + 1), rw(pc + 2)); }
+                    32 if wc >= 4 => { ptr_to.insert(rw(pc + 1), (rw(pc + 2), rw(pc + 3))); }
+                    59 if wc >= 4 && rw(pc + 3) == 2 => { uniform_vars.push((rw(pc + 2), rw(pc + 1))); }
+                    _ => {}
+                }
+                pc += wc;
+            }
+            if !bb_structs.is_empty() {
+                let mut bb_bindings: HashSet<(u32, u32)> = HashSet::new();
+                for (vid, pty) in uniform_vars {
+                    if let Some(&(_, mut cur)) = ptr_to.get(&pty) {
+                        while let Some(&ety) = arr_elem.get(&cur) { cur = ety; }
+                        if bb_structs.contains(&cur) {
+                            let s = var_set.get(&vid).copied().unwrap_or(0);
+                            if let Some(&b) = var_bind.get(&vid) {
+                                bb_bindings.insert((s, b));
+                            }
+                        }
+                    }
+                }
+                if !bb_bindings.is_empty() {
+                    for (_, gv) in module.global_variables.iter_mut() {
+                        if gv.space == AddressSpace::Uniform {
+                            if let Some(ref rb) = gv.binding {
+                                if bb_bindings.contains(&(rb.group, rb.binding)) {
+                                    gv.space = AddressSpace::Storage {
+                                        access: naga::StorageAccess::LOAD | naga::StorageAccess::STORE,
+                                    };
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     // Mesa Zink emits binding arrays (array<UboStruct, N>, array<SsboStruct, N>, binding_array<texture, N>)
     // for Vulkan descriptor arrays. WebGPU/WGSL forbids arrays of uniform/storage structs containing
     // runtime-sized arrays (and binding_array of handles), so flatten each N-element descriptor array
@@ -5996,15 +6060,23 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
             }
         }
     }
-    // Record (struct_name, field_name, scalar_wgsl) for std140 scalar arrays (stride == 16 on 4-byte scalar)
-    // so we can wrap them in `struct _vmia_s16_<T> { @size(16) v: <T>, }` in WGSL output.
-    let mut s16_fields: Vec<(String, String, &'static str)> = Vec::new();
+    // Record (struct_name, field_name, scalar_wgsl, dims) for std140 scalar/vec2 arrays (stride == 16 on 4/8-byte elem)
+    // including N-level nested arrays so we can wrap them in `struct _vmia_s16_<T> { @size(16) v: <T>, }` in WGSL output.
+    let mut s16_fields: Vec<(String, String, &'static str, usize)> = Vec::new();
     for (_, ty) in module.types.iter() {
         if let TypeInner::Struct { ref members, .. } = ty.inner {
             let sname = ty.name.clone().unwrap_or_default();
             for (mi, m) in members.iter().enumerate() {
-                if let TypeInner::Array { base, stride: 16, .. } = module.types[m.ty].inner {
-                    let elem_str = match module.types[base].inner {
+                let mut cur_ty = m.ty;
+                let mut dims = 0usize;
+                let mut inner_stride = 0u32;
+                while let TypeInner::Array { base, stride, .. } = module.types[cur_ty].inner {
+                    dims += 1;
+                    inner_stride = stride;
+                    cur_ty = base;
+                }
+                if dims >= 1 && inner_stride == 16 {
+                    let elem_str = match module.types[cur_ty].inner {
                         TypeInner::Scalar(s) if s.width == 4 => match s.kind {
                             naga::ScalarKind::Uint => Some("u32"),
                             naga::ScalarKind::Sint => Some("i32"),
@@ -6024,7 +6096,7 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                             Some(n) if !n.is_empty() => n.clone(),
                             _ => if mi == 0 { "member".to_string() } else { format!("member_{}", mi) },
                         };
-                        s16_fields.push((sname.clone(), fname, sc_str));
+                        s16_fields.push((sname.clone(), fname, sc_str, dims));
                     }
                 }
             }
@@ -9696,7 +9768,7 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
         let mut need_v2u = false;
         let mut need_v2i = false;
         let mut need_v2f = false;
-        for (_, fname, sc) in &s16_fields {
+        for (_, fname, sc, dims) in &s16_fields {
             let wrap = match *sc {
                 "u32" => { need_u = true; "_vmia_s16_u32" }
                 "i32" => { need_i = true; "_vmia_s16_i32" }
@@ -9705,12 +9777,13 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                 "vec2<f32>" => { need_v2f = true; "_vmia_s16_v2f" }
                 _ => { need_f = true; "_vmia_s16_f32" }
             };
-            // Replace `<fname>: array<<sc>` (both fixed and runtime arrays) with `<fname>: array<<wrap>`
-            let pat_decl = format!("{}: array<{}", fname, sc);
-            let rep_decl = format!("{}: array<{}", fname, wrap);
+            // Replace `<fname>: array<...array<<sc>` (1..N levels, fixed or runtime) with `<fname>: array<...array<<wrap>`
+            let arr_prefix = "array<".repeat(*dims);
+            let pat_decl = format!("{}: {}{}", fname, arr_prefix, sc);
+            let rep_decl = format!("{}: {}{}", fname, arr_prefix, wrap);
             if wgsl_out.contains(&pat_decl) {
                 wgsl_out = wgsl_out.replace(&pat_decl, &rep_decl);
-                // Append `.v` after every `.<fname>[...]` indexing expression
+                // Append `.v` after every `.<fname>[...]` (consuming `dims` consecutive `[...]` groups)
                 let pat_acc = format!(".{}[", fname);
                 let mut out = String::with_capacity(wgsl_out.len() + 64);
                 let bytes = wgsl_out.as_bytes();
@@ -9718,14 +9791,31 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                 while let Some(rel) = wgsl_out[pos..].find(&pat_acc) {
                     let abs = pos + rel;
                     let mut idx = abs + pat_acc.len();
-                    let mut depth = 1i32;
-                    while idx < bytes.len() && depth > 0 {
-                        if bytes[idx] == b'[' { depth += 1; }
-                        else if bytes[idx] == b']' { depth -= 1; }
-                        idx += 1;
+                    let mut matched_dims = 0usize;
+                    let mut ok_dim = true;
+                    for d in 0..*dims {
+                        if d > 0 {
+                            if idx < bytes.len() && bytes[idx] == b'[' {
+                                idx += 1;
+                            } else {
+                                ok_dim = false;
+                                break;
+                            }
+                        }
+                        let mut depth = 1i32;
+                        while idx < bytes.len() && depth > 0 {
+                            if bytes[idx] == b'[' { depth += 1; }
+                            else if bytes[idx] == b']' { depth -= 1; }
+                            idx += 1;
+                        }
+                        if depth != 0 {
+                            ok_dim = false;
+                            break;
+                        }
+                        matched_dims += 1;
                     }
                     out.push_str(&wgsl_out[pos..idx]);
-                    if depth == 0 && !wgsl_out[idx..].starts_with(".v") {
+                    if ok_dim && matched_dims == *dims && !wgsl_out[idx..].starts_with(".v") {
                         out.push_str(".v");
                     }
                     pos = idx;
