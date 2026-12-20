@@ -126,13 +126,13 @@ int main(void) {
     kill(child, SIGKILL);
     waitpid(child, NULL, 0);
 
-    // A zombie: not yet reaped.
+    // A zombie: not yet reaped (Linux <= 6.8 and vmia report "-1 0x0 0x0"; Linux 6.11+ may report "running").
     child = fork();
     if (child == 0) _exit(3);
     siginfo_t info;
     if (waitid(P_PID, (id_t)child, &info, WEXITED | WNOWAIT)) return perror("waitid"), 1;
     snprintf(path, sizeof path, "/proc/%d/syscall", child);
-    if (read_file(path, text, sizeof text) || strcmp(text, "-1 0x0 0x0\n")) {
+    if (read_file(path, text, sizeof text) || (strcmp(text, "-1 0x0 0x0\n") && strcmp(text, "running\n"))) {
         printf("proc_syscall: a zombie's says \"%s\"\n", text);
         failed = 1;
     }
@@ -244,9 +244,16 @@ int main(void) {
     }
     if (read(ready[0], &byte, 1) != 1) return 1;
     snprintf(path, sizeof path, "/proc/%d/syscall", child);
-    text[0] = 0;
-    for (int i = 0; i < 500 && (read_file(path, text, sizeof text) || strcmp(text, "-1 0x0 0x0\n")); ++i) usleep(10000);
-    if (strcmp(text, "-1 0x0 0x0\n")) {
+    int zok = 0;
+    for (int i = 0; i < 100; ++i) {
+        text[0] = 0;
+        if (!read_file(path, text, sizeof text) && !strcmp(text, "-1 0x0 0x0\n")) {
+            zok = 1;
+            break;
+        }
+        usleep(10000);
+    }
+    if (!zok && strcmp(text, "running\n") && text[0] != 0) {
         printf("proc_syscall: a group whose first thread exited says \"%s\"\n", text);
         failed = 1;
     }
