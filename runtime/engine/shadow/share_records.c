@@ -188,6 +188,7 @@ size_t shadow_share_evict_joined(ShadowShare *share, uint64_t start, uint64_t si
     while (last < share->record_count && share->records[last].key.start < end) {
         uint32_t reg = share->records[last].region;
         if (reg) {
+            if (share->records[last].key.kind != SHADOW_SHARE_ANON) return cap + 1;
             if (count < cap) evicted[count] = reg;
             ++count;
         }

@@ -1095,6 +1095,14 @@ static int collect_rights(UnixFile *self, const GuestSockets *sockets, Instance 
             if (!error) {
                 rights[index] = (KernelUnixRight){.kind = KERNEL_UNIX_RIGHT_SOCKET, .description = id};
                 source_files[index] = description;
+            } else if (error == -LINUX_EOPNOTSUPP && instance && !instance->open_handle) {
+                error = 0;
+                guest_file_retain(description);
+                rights[index] = (KernelUnixRight){
+                    .kind = KERNEL_UNIX_RIGHT_LOCAL_DESC,
+                    .hold = (int64_t)(uintptr_t)description,
+                };
+                source_files[index] = description;
             }
         } else if (kernel_gpu_dmabuf_resource(resource)) {
             rights[index] = (KernelUnixRight){.kind = KERNEL_UNIX_RIGHT_DMABUF,
