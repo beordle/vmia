@@ -486,6 +486,7 @@ export class WebGPUVk {
   #activeSampleCount = 1;
   #occlusionQuerySet = null;
   #queryResolveBuf = null;
+  #queryAvailOneBuf = null;
   #occQueryActive = false;
   #pendingOccQuerySlot = -1;
   #usedOccQueries = new Set();
@@ -2488,7 +2489,12 @@ export class WebGPUVk {
         swzKey = swzList.map(x => x.key).join(',');
       }
     }
+    const isOrigTriTopo = !needPt && (
+      p.pipeDesc.primitive?.topology === 'triangle-list' ||
+      p.pipeDesc.primitive?.topology === 'triangle-strip'
+    );
     const needSplitStencilRef = Boolean(
+      isOrigTriTopo &&
       !p.splitStencilBack &&
       p.pipeDesc.depthStencil &&
       p.pipeDesc.primitive?.cullMode === 'none' &&
@@ -3092,22 +3098,37 @@ export class WebGPUVk {
       const dstBuf = this.#buffers.get(dstId);
       if (!dstBuf) return -22;
       const firstSlot = width & 0xFFFF;
-      const cnt = (width >>> 16) & 0xFFFF;
+      const rawCnt = (width >>> 16) & 0xFFFF;
       const off = height & 0xFFFF;
       const rawStride = (height >>> 16) & 0xFF;
       const flags = (height >>> 24) & 0xFF;
       const is64 = (flags & 1) !== 0;
-      const stride = rawStride || (is64 ? 8 : 4);
-      if (!cnt) return 0;
+      const withAvail = (flags & 4) !== 0;
+      const elemBytes = is64 ? 8 : 4;
+      const stride = rawStride || (withAvail ? elemBytes * 2 : elemBytes);
+      if (!rawCnt || firstSlot >= 1024) return 0;
+      const cnt = Math.min(rawCnt, 1024 - firstSlot);
+      if (withAvail && !this.#queryAvailOneBuf) {
+        this.#queryAvailOneBuf = this.#device.createBuffer({
+          size: 8,
+          usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+        });
+        this.#device.queue.writeBuffer(this.#queryAvailOneBuf, 0, new Uint32Array([1, 0]));
+      }
       this.endRenderPass();
       if (!this.#activeEnc) this.#activeEnc = this.#device.createCommandEncoder();
       this.#activeEnc.resolveQuerySet(this.#occlusionQuerySet, firstSlot, cnt, this.#queryResolveBuf, 0);
-      const elemBytes = is64 ? 8 : 4;
-      if (is64 && stride === 8) {
+      if (is64 && !withAvail && stride === 8 && off + cnt * 8 <= dstBuf.size) {
         this.#activeEnc.copyBufferToBuffer(this.#queryResolveBuf, 0, dstBuf.gpu, off, cnt * 8);
       } else {
         for (let i = 0; i < cnt; ++i) {
-          this.#activeEnc.copyBufferToBuffer(this.#queryResolveBuf, i * 8, dstBuf.gpu, off + i * stride, elemBytes);
+          const dOff = off + i * stride;
+          if (dOff + elemBytes <= dstBuf.size) {
+            this.#activeEnc.copyBufferToBuffer(this.#queryResolveBuf, i * 8, dstBuf.gpu, dOff, elemBytes);
+          }
+          if (withAvail && dOff + elemBytes * 2 <= dstBuf.size) {
+            this.#activeEnc.copyBufferToBuffer(this.#queryAvailOneBuf, 0, dstBuf.gpu, dOff + elemBytes, elemBytes);
+          }
         }
       }
       const stageBytes = Math.max(8, cnt * 8);
@@ -3127,6 +3148,10 @@ export class WebGPUVk {
             const dstOff = off + i * stride;
             if (dstOff + elemBytes <= dstBuf.shadow.byteLength) {
               dstBuf.shadow.set(mapped.subarray(i * 8, i * 8 + elemBytes), dstOff);
+            }
+            if (withAvail && dstOff + elemBytes * 2 <= dstBuf.shadow.byteLength) {
+              dstBuf.shadow.fill(0, dstOff + elemBytes, dstOff + elemBytes * 2);
+              dstBuf.shadow[dstOff + elemBytes] = 1;
             }
           }
           if (typeof stage.unmap === 'function') stage.unmap();
