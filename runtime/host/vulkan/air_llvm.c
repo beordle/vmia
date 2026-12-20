@@ -176,6 +176,14 @@ typedef struct {
     unsigned (*get_num_mask_elems)(LLVMValueRef);
     int (*get_mask_val)(LLVMValueRef, unsigned);
     LLVMValueRef (*get_agg_elem)(LLVMValueRef, unsigned);
+    const char *(*get_section)(LLVMValueRef);
+    LLVMValueRef (*const_vec)(LLVMValueRef *, unsigned);
+    void *(*builder_create)(LLVMContextRef);
+    void (*builder_dispose)(void *);
+    void (*pos_builder_before)(void *, LLVMValueRef);
+    LLVMTypeRef (*global_val_ty)(LLVMValueRef);
+    LLVMValueRef (*build_call2)(void *, LLVMTypeRef, LLVMValueRef, LLVMValueRef *, unsigned, const char *);
+    void (*set_global_const)(LLVMValueRef, int);
 } AirLlvmApi;
 
 static AirLlvmApi g_llvm;
@@ -300,6 +308,14 @@ static int air_llvm_load(void) {
     g_llvm.get_num_mask_elems = air_llvm_dlsym(h, "LLVMGetNumMaskElements");
     g_llvm.get_mask_val = air_llvm_dlsym(h, "LLVMGetMaskValue");
     g_llvm.get_agg_elem = air_llvm_dlsym(h, "LLVMGetAggregateElement");
+    g_llvm.get_section = air_llvm_dlsym(h, "LLVMGetSection");
+    g_llvm.const_vec = air_llvm_dlsym(h, "LLVMConstVector");
+    g_llvm.builder_create = air_llvm_dlsym(h, "LLVMCreateBuilderInContext");
+    g_llvm.builder_dispose = air_llvm_dlsym(h, "LLVMDisposeBuilder");
+    g_llvm.pos_builder_before = air_llvm_dlsym(h, "LLVMPositionBuilderBefore");
+    g_llvm.global_val_ty = air_llvm_dlsym(h, "LLVMGlobalGetValueType");
+    g_llvm.build_call2 = air_llvm_dlsym(h, "LLVMBuildCall2");
+    g_llvm.set_global_const = air_llvm_dlsym(h, "LLVMSetGlobalConstant");
 #undef LOAD_SYM
 
     g_llvm.ready = 1;
@@ -759,6 +775,20 @@ static LLVMValueRef make_fc_const_val(LLVMTypeRef ty, uint32_t raw_val) {
         memcpy(&fv, &raw_val, 4);
         return g_llvm.const_real(ty, (double)fv);
     }
+    if (tk == LLVM_TK_VEC && g_llvm.const_vec) {
+        unsigned vn = g_llvm.vec_size(ty);
+        LLVMTypeRef et = g_llvm.elem_type(ty);
+        if (vn >= 2u && vn <= 4u && et && g_llvm.type_kind(et) == LLVM_TK_INT) {
+            unsigned eb = g_llvm.int_width(et);
+            LLVMValueRef elems[4];
+            for (unsigned k = 0; k < vn; ++k) {
+                uint32_t lane = (eb <= 8u) ? ((raw_val >> (k * 8u)) & 0xFFu)
+                                           : ((eb <= 16u) ? ((raw_val >> (k * 16u)) & 0xFFFFu) : raw_val);
+                elems[k] = g_llvm.const_int(et, (unsigned long long)lane, 0);
+            }
+            return g_llvm.const_vec(elems, vn);
+        }
+    }
     return g_llvm.const_null(ty);
 }
 
@@ -887,37 +917,65 @@ static int air_llvm_bc_parse_impl(AirBcModule *out, const void *bc_data, size_t 
     // - When unspecialized (specialize == 0), run sroa+mem2reg+simplifycfg only (keep OpSpecConstant intact).
     if (chosen_fn && g_llvm.run_passes && g_llvm.create_pb_opts && g_llvm.dispose_pb_opts) {
         if (specialize) {
-            air_llvm_specialize_fcs(lctx, chosen_fn, fc_ids, fc_vals, fc_count);
-            if (g_llvm.get_enum_attr_kind && g_llvm.create_enum_attr &&
-                g_llvm.add_attr_at_idx && g_llvm.remove_enum_attr_at_idx) {
-                unsigned k_always = g_llvm.get_enum_attr_kind("alwaysinline", 12);
-                unsigned k_noinline = g_llvm.get_enum_attr_kind("noinline", 8);
-                void *a_always = k_always ? g_llvm.create_enum_attr(lctx, k_always, 0) : NULL;
-                for (LLVMValueRef fn = g_llvm.first_fn(lmod); fn; fn = g_llvm.next_fn(fn)) {
-                    if (fn == chosen_fn || g_llvm.is_decl(fn)) continue;
-                    size_t flen = 0;
-                    const char *fnm = g_llvm.val_name2(fn, &flen);
-                    if (fnm && flen >= 20 && memcmp(fnm, "__metal_function_con", 20) == 0) continue;
-                    if (fnm && flen >= 14 && memcmp(fnm, "_GLOBAL__sub_I", 14) == 0) continue;
-                    // Universal compiler inline threshold: inline small/medium helpers (<= 64 IR insts)
-                    // so core texture sampling / blending helpers inline cleanly without exploding huge
-                    // multi-hundred-instruction noinline dispatchers across dozens of call sites.
-                    uint32_t fn_insts = 0;
-                    for (LLVMBasicBlockRef b = g_llvm.first_bb(fn); b && fn_insts <= 64u; b = g_llvm.next_bb(b)) {
-                        for (LLVMValueRef ii = g_llvm.first_inst(b); ii && fn_insts <= 64u; ii = g_llvm.next_inst(ii)) {
-                            fn_insts++;
-                        }
-                    }
-                    if (fn_insts > 64u) continue;
-                    if (k_noinline) g_llvm.remove_enum_attr_at_idx(fn, 0xFFFFFFFFu, k_noinline);
-                    if (a_always) g_llvm.add_attr_at_idx(fn, 0xFFFFFFFFu, a_always);
+            // Clear `constant` flag on module globals so stores from inlined air.static_init
+            // constructors are legal for GVN/SCCP load forwarding (not treated as UB).
+            if (g_llvm.set_global_const) {
+                for (LLVMValueRef g = g_llvm.first_global(lmod); g; g = g_llvm.next_global(g)) {
+                    g_llvm.set_global_const(g, 0);
                 }
             }
+            // Fold all .MTL_FC_INIT_<id> loads & is_function_constant_defined in chosen_fn AND every
+            // air.static_init constructor (_GLOBAL__sub_I_* / __metal_function_constants_init),
+            // then prepend calls to those constructors at the top of chosen_fn so LLVM's
+            // always-inline + gvn + sccp + simplifycfg + adce forwards all FC struct fields!
+            air_llvm_specialize_fcs(lctx, chosen_fn, fc_ids, fc_vals, fc_count);
+            unsigned k_always = g_llvm.get_enum_attr_kind ? g_llvm.get_enum_attr_kind("alwaysinline", 12) : 0;
+            unsigned k_noinline = g_llvm.get_enum_attr_kind ? g_llvm.get_enum_attr_kind("noinline", 8) : 0;
+            void *a_always = (k_always && g_llvm.create_enum_attr) ? g_llvm.create_enum_attr(lctx, k_always, 0) : NULL;
+            void *bdr = (g_llvm.builder_create && g_llvm.pos_builder_before && g_llvm.build_call2 && g_llvm.global_val_ty)
+                            ? g_llvm.builder_create(lctx) : NULL;
+            LLVMBasicBlockRef entry_bb = g_llvm.first_bb(chosen_fn);
+            LLVMValueRef first_i = entry_bb ? g_llvm.first_inst(entry_bb) : NULL;
+            if (bdr && first_i) g_llvm.pos_builder_before(bdr, first_i);
+            for (LLVMValueRef fn = g_llvm.first_fn(lmod); fn; fn = g_llvm.next_fn(fn)) {
+                if (fn == chosen_fn || g_llvm.is_decl(fn)) continue;
+                size_t flen = 0;
+                const char *fnm = g_llvm.val_name2(fn, &flen);
+                const char *sec = g_llvm.get_section ? g_llvm.get_section(fn) : NULL;
+                int is_static_init = (sec && strcmp(sec, "air.static_init") == 0) ||
+                                     (fnm && flen >= 14 && memcmp(fnm, "_GLOBAL__sub_I", 14) == 0) ||
+                                     (fnm && flen >= 20 && memcmp(fnm, "__metal_function_con", 20) == 0);
+                if (is_static_init) {
+                    air_llvm_specialize_fcs(lctx, fn, fc_ids, fc_vals, fc_count);
+                    if (bdr && first_i && g_llvm.count_params(fn) == 0) {
+                        LLVMTypeRef fty = g_llvm.global_val_ty(fn);
+                        if (fty) (void)g_llvm.build_call2(bdr, fty, fn, NULL, 0, "");
+                        if (k_noinline && g_llvm.remove_enum_attr_at_idx)
+                            g_llvm.remove_enum_attr_at_idx(fn, 0xFFFFFFFFu, k_noinline);
+                        if (a_always && g_llvm.add_attr_at_idx)
+                            g_llvm.add_attr_at_idx(fn, 0xFFFFFFFFu, a_always);
+                    }
+                    continue;
+                }
+                // Universal compiler inline threshold: inline small/medium helpers (<= 64 IR insts).
+                uint32_t fn_insts = 0;
+                for (LLVMBasicBlockRef b = g_llvm.first_bb(fn); b && fn_insts <= 64u; b = g_llvm.next_bb(b)) {
+                    for (LLVMValueRef ii = g_llvm.first_inst(b); ii && fn_insts <= 64u; ii = g_llvm.next_inst(ii)) {
+                        fn_insts++;
+                    }
+                }
+                if (fn_insts > 64u) continue;
+                if (k_noinline && g_llvm.remove_enum_attr_at_idx)
+                    g_llvm.remove_enum_attr_at_idx(fn, 0xFFFFFFFFu, k_noinline);
+                if (a_always && g_llvm.add_attr_at_idx)
+                    g_llvm.add_attr_at_idx(fn, 0xFFFFFFFFu, a_always);
+            }
+            if (bdr && g_llvm.builder_dispose) g_llvm.builder_dispose(bdr);
         }
         void *opts = g_llvm.create_pb_opts();
         if (opts) {
             const char *pipeline = specialize
-                ? "function(sroa,mem2reg,sccp,simplifycfg,adce),always-inline,function(sroa,mem2reg,sccp,simplifycfg,adce)"
+                ? "always-inline,function(sroa,mem2reg,gvn,sccp,simplifycfg,adce,gvn,sccp,simplifycfg,adce)"
                 : "function(sroa,mem2reg,simplifycfg)";
             void *err = g_llvm.run_passes(lmod, pipeline, NULL, opts);
             if (err && g_llvm.get_err_msg && g_llvm.dispose_err_msg) {

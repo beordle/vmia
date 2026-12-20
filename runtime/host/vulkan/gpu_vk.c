@@ -2187,6 +2187,16 @@ static void vk_pipeline_get_info(void *ctx, uint32_t kind, void *pso, VmiaGpuPip
     kernel_gpu_soft_backend.pipeline_get_info(c ? c->soft_ctx : NULL, kind, pso, info);
 }
 
+static uint32_t vk_mtl_address_mode(uint32_t mtl_mode) {
+    switch (mtl_mode) {
+    case 0u: return 2u; // ClampToEdge -> VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE
+    case 2u: return 0u; // Repeat -> VK_SAMPLER_ADDRESS_MODE_REPEAT
+    case 3u: return 1u; // MirrorRepeat -> VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT
+    case 4u: return 3u; // ClampToZero -> VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER
+    default: return 2u; // ClampToEdge
+    }
+}
+
 static void *vk_sampler_create(void *ctx, const VmiaGpuSamplerDesc *d) {
     VkGpuCtx *c = (VkGpuCtx *)ctx;
     VkGpuSampler *s = calloc(1, sizeof(*s));
@@ -2196,6 +2206,9 @@ static void *vk_sampler_create(void *ctx, const VmiaGpuSamplerDesc *d) {
             .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
             .magFilter = d->mag_filter ? 1u : 0u,
             .minFilter = d->min_filter ? 1u : 0u,
+            .addressModeU = vk_mtl_address_mode(d->s_address),
+            .addressModeV = vk_mtl_address_mode(d->t_address),
+            .addressModeW = vk_mtl_address_mode(d->r_address),
             .maxLod = 16.0f,
         };
         s->normalized_coords = (int)d->normalized_coords;
@@ -2260,51 +2273,6 @@ static void vk_sync_buffer_host_to_dev(const VkGpuCtx *c, const VkGpuBuffer *b) 
     if (c->map_mem(c->device, b->mem, 0, b->length, 0, &mapped) == VK_SUCCESS && mapped) {
         memcpy(mapped, b->host_va, (size_t)b->length);
         c->unmap_mem(c->device, b->mem);
-    }
-}
-
-static uint8_t vk_half_to_u8(uint16_t h) {
-    uint32_t sign = (h >> 15) & 1u;
-    uint32_t exp = (h >> 10) & 31u;
-    uint32_t mant = h & 1023u;
-    if (sign || exp == 0) return 0;
-    if (exp >= 15) return 255;
-    float f = (float)(1024u + mant) / (float)(1u << (25u - exp));
-    int v = (int)(f * 255.0f + 0.5f);
-    return (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
-}
-
-static void vk_copy_row_4b(uint32_t mtl_fmt, uint8_t *dst, const uint8_t *src, uint32_t w, uint32_t src_stride) {
-    if (mtl_fmt == 1u || mtl_fmt == 10u || mtl_fmt == 11u) { // A8Unorm / R8Unorm / R8Unorm_sRGB
-        uint32_t n = w < src_stride ? w : src_stride;
-        for (uint32_t x = 0; x < n; ++x) {
-            uint8_t v = src[x];
-            dst[x * 4 + 0] = v;
-            dst[x * 4 + 1] = v;
-            dst[x * 4 + 2] = v;
-            dst[x * 4 + 3] = v;
-        }
-    } else if (mtl_fmt == 30u) { // RG8Unorm
-        uint32_t n = (w * 2u <= src_stride) ? w : (src_stride / 2u);
-        for (uint32_t x = 0; x < n; ++x) {
-            dst[x * 4 + 0] = src[x * 2 + 0];
-            dst[x * 4 + 1] = src[x * 2 + 1];
-            dst[x * 4 + 2] = src[x * 2 + 0];
-            dst[x * 4 + 3] = 255u;
-        }
-    } else if (mtl_fmt == 115u) { // RGBA16Float -> BGRA8Unorm
-        uint32_t n = (w * 8u <= src_stride) ? w : (src_stride / 8u);
-        const uint16_t *hs = (const uint16_t *)src;
-        for (uint32_t x = 0; x < n; ++x) {
-            dst[x * 4 + 0] = vk_half_to_u8(hs[x * 4 + 2]);
-            dst[x * 4 + 1] = vk_half_to_u8(hs[x * 4 + 1]);
-            dst[x * 4 + 2] = vk_half_to_u8(hs[x * 4 + 0]);
-            dst[x * 4 + 3] = vk_half_to_u8(hs[x * 4 + 3]);
-        }
-    } else {
-        uint32_t dst_stride = w * 4u;
-        uint32_t copy_bytes = src_stride < dst_stride ? src_stride : dst_stride;
-        memcpy(dst, src, copy_bytes);
     }
 }
 
@@ -2918,15 +2886,17 @@ static int vk_texture_upload(void *ctx, void *tex, const VmiaGpuTexUploadDesc *d
         c->cmd_copy_buf_to_img && c->queue_submit && c->queue_wait_idle) {
         uint32_t uw = d->width ? d->width : t->width;
         uint32_t uh = d->height ? d->height : t->height;
+        uint32_t bpp = t->bpp ? t->bpp : 4u;
         if (d->x + uw <= t->width && d->y + uh <= t->height && uw > 0 && uh > 0) {
-            uint64_t up_bytes = (uint64_t)uw * (uint64_t)uh * 4ull;
+            uint64_t up_bytes = (uint64_t)uw * (uint64_t)uh * (uint64_t)bpp;
             void *mapped = NULL;
             if (c->map_mem(c->device, t->readback_mem, 0, up_bytes, 0, &mapped) == VK_SUCCESS && mapped) {
-                uint32_t dst_stride = uw * 4u;
+                uint32_t dst_stride = uw * bpp;
                 uint32_t src_stride = d->bytes_per_row ? d->bytes_per_row : dst_stride;
+                uint32_t copy_w = dst_stride < src_stride ? dst_stride : src_stride;
                 for (uint32_t y = 0; y < uh; ++y) {
-                    vk_copy_row_4b(t->pixel_format, (uint8_t *)mapped + (uint64_t)y * dst_stride,
-                                   (const uint8_t *)px + (uint64_t)y * src_stride, uw, src_stride);
+                    memcpy((uint8_t *)mapped + (uint64_t)y * dst_stride,
+                           (const uint8_t *)px + (uint64_t)y * src_stride, copy_w);
                 }
                 c->unmap_mem(c->device, t->readback_mem);
 
@@ -2942,38 +2912,14 @@ static int vk_texture_upload(void *ctx, void *tex, const VmiaGpuTexUploadDesc *d
                         .flags = 0x1,
                     };
                     (void)c->begin_cmd(cb, &bi);
-                    VkImageMemoryBarrier to_dst = {
-                        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-                        .srcAccessMask = 0,
-                        .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-                        .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-                        .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                        .srcQueueFamilyIndex = ~0u,
-                        .dstQueueFamilyIndex = ~0u,
-                        .image = t->img,
-                        .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
-                    };
-                    c->cmd_barrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                   0, 0, NULL, 0, NULL, 1, &to_dst);
+                    vk_transition_image(c, cb, t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
                     VkBufferImageCopy bic = {
                         .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, d->level, d->slice, 1},
                         .imageOffset = {(int32_t)d->x, (int32_t)d->y, 0},
                         .imageExtent = {uw, uh, 1},
                     };
                     c->cmd_copy_buf_to_img(cb, t->readback_buf, t->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
-                    VkImageMemoryBarrier to_ro = {
-                        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-                        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-                        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
-                        .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                        .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                        .srcQueueFamilyIndex = ~0u,
-                        .dstQueueFamilyIndex = ~0u,
-                        .image = t->img,
-                        .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
-                    };
-                    c->cmd_barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                                   0, 0, NULL, 0, NULL, 1, &to_ro);
+                    vk_transition_image(c, cb, t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
                     (void)c->end_cmd(cb);
                     VkSubmitInfo si = {
                         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
