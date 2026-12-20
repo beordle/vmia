@@ -1917,6 +1917,16 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                                        (!use_cfg || pv->def_bb == cur_bb_tag)) ? pv->spv_id : 0;
                     if (!ptr_id) {
                         uint32_t base_off = spv_emit_buf_sub_off(&ctx, stage, (uint32_t)(bslot >= 0 ? bslot : 0));
+                        if (pv && pv->kind == SPV_VAL_PTR && pv->has_const_u32 && pv->const_u32 != 0u) {
+                            uint32_t c_add = spv_emit_u32_const(&ctx, pv->const_u32);
+                            uint32_t sum = next_id++;
+                            spv_op(&body, SPV_OP_IADD, 5);
+                            spv_push(&body, id_u32);
+                            spv_push(&body, sum);
+                            spv_push(&body, base_off);
+                            spv_push(&body, c_add);
+                            base_off = sum;
+                        }
                         ptr_id = next_id++;
                         spv_op(&body, SPV_OP_ACCESS_CHAIN, 6);
                         spv_push(&body, id_ptr_ssbo_f32);
