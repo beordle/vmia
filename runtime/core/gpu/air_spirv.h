@@ -112,6 +112,9 @@ typedef struct {
     uint32_t *switch_vals;    // for AIR_OP_SWITCH: case integer values [0..switch_count-1]
     uint32_t *switch_bbs;     // for AIR_OP_SWITCH: case target BB indices [0..switch_count-1]
     uint32_t switch_count;
+    uint32_t *phi_vals;       // for AIR_OP_PHI: incoming SSA value IDs [0..phi_count-1] (unlimited)
+    uint32_t *phi_bbs;        // for AIR_OP_PHI: incoming predecessor BB indices [0..phi_count-1]
+    uint32_t phi_count;
 } AirInst;
 
 typedef struct {

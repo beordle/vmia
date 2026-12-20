@@ -2144,9 +2144,21 @@ static uint32_t vk_mtl_pixel_format(uint32_t mtl_fmt, uint32_t *out_bpp, uint32_
         if (out_swiz) { out_swiz[0] = 3; out_swiz[1] = 4; out_swiz[2] = 1; out_swiz[3] = 2; }
         return 103u; // VK_FORMAT_R32G32_SFLOAT
     }
-    if (mtl_fmt == 113u) { // MTLPixelFormatRGBA16Unorm
+    if (mtl_fmt == 110u) { // MTLPixelFormatRGBA16Unorm
         if (out_bpp) *out_bpp = 8u;
         return 91u; // VK_FORMAT_R16G16B16A16_UNORM
+    }
+    if (mtl_fmt == 112u) { // MTLPixelFormatRGBA16Snorm
+        if (out_bpp) *out_bpp = 8u;
+        return 92u; // VK_FORMAT_R16G16B16A16_SNORM
+    }
+    if (mtl_fmt == 113u) { // MTLPixelFormatRGBA16Uint
+        if (out_bpp) *out_bpp = 8u;
+        return 95u; // VK_FORMAT_R16G16B16A16_UINT
+    }
+    if (mtl_fmt == 114u) { // MTLPixelFormatRGBA16Sint
+        if (out_bpp) *out_bpp = 8u;
+        return 96u; // VK_FORMAT_R16G16B16A16_SINT
     }
     if (mtl_fmt == 115u) { // MTLPixelFormatRGBA16Float
         if (out_bpp) *out_bpp = 8u;

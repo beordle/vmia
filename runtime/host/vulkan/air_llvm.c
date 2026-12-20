@@ -1246,6 +1246,22 @@ static int air_llvm_bc_parse_impl(AirBcModule *out, const void *bc_data, size_t 
                     ai = lower_add_inst(&lc, AIR_OP_PHI, 0, bi);
                     if (ai) {
                         unsigned ci = g_llvm.count_incoming(ins);
+                        if (ci > 0u) {
+                            ai->phi_vals = malloc((size_t)ci * sizeof(uint32_t));
+                            ai->phi_bbs = malloc((size_t)ci * sizeof(uint32_t));
+                            if (ai->phi_vals && ai->phi_bbs) {
+                                ai->phi_count = ci;
+                                for (unsigned k = 0; k < ci; ++k) {
+                                    ai->phi_vals[k] = lower_resolve_op(&lc, g_llvm.get_incoming_val(ins, k));
+                                    ai->phi_bbs[k] = lower_find_bb(&lc, g_llvm.get_incoming_bb(ins, k));
+                                }
+                            } else {
+                                free(ai->phi_vals);
+                                free(ai->phi_bbs);
+                                ai->phi_vals = NULL;
+                                ai->phi_bbs = NULL;
+                            }
+                        }
                         uint32_t cnt = 0;
                         for (unsigned k = 0; k < ci && cnt + 2 <= 8; ++k) {
                             ai->ops[cnt++] = lower_resolve_op(&lc, g_llvm.get_incoming_val(ins, k));
