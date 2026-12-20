@@ -8,6 +8,7 @@
 #include "host/posix/errno_map.h"
 #include "host/posix/host_net_offline.h"
 #include "host/posix/serial.h"
+#include "../posix/direct_channel.h"
 #include "../posix/ipc.h"
 #include "../posix/dialer_host.h"
 #include "core/net/dialer.h"
@@ -267,6 +268,8 @@ static void close_socket(uintptr_t socket) { close((int)socket); }
 
 enum {
     LINUX_BROKER_IO = 100,
+    LINUX_BROKER_IO_DIRECT_ATTACH = 101,
+    BIO_DIRECT_SHARDS = 4,
     BIO_OPENAT = 1,
     BIO_FSTATAT = 2,
     BIO_READLINKAT = 3,
@@ -344,7 +347,9 @@ static struct {
     _Atomic uint8_t dir_ro[BIO_DIR_TABLE_CAP];
     dev_t dir_dev[BIO_DIR_TABLE_CAP];
     ino_t dir_ino[BIO_DIR_TABLE_CAP];
-    uint32_t dir_count;
+    _Atomic uint32_t dir_count;
+    PosixDirectShard direct_shards[BIO_DIRECT_SHARDS];
+    unsigned direct_next;
     // Broker-side canonical mount policy (populated before fork; immutable to workers).
     struct {
         char path[4096];
@@ -464,6 +469,63 @@ static int valid_component(const char *s, size_t len) {
 // on the same reply socket, and only that wait may a signal for the guest end, as it ends the
 // host's own wait in such an open. Every other answer is final, and its wait is never ended.
 #define BIO_WAITING 1
+#define BIO_FALLBACK 2
+
+static _Thread_local PosixDirectClient bio_direct = {.fd = -1};
+
+typedef struct {
+    uint32_t pad;
+    uint32_t size;
+    BrokerIoRequest req;
+    char name[256];
+} BioDirectOpenFrame;
+
+_Static_assert(offsetof(BioDirectOpenFrame, req) == offsetof(BioDirectOpenFrame, size) + sizeof(uint32_t),
+               "direct open frame size must immediately precede req");
+
+static int bio_direct_openat(int32_t dir_handle, const char *name, size_t len, int flags, unsigned mode, int *out_fd) {
+    if (channel < 0 || len == 0 || len >= 256) return -2;
+    KernelBrokerRequest attach = kernel_broker_request(LINUX_BROKER_IO_DIRECT_ATTACH, getpid(), 0);
+    int fd = posix_direct_ensure(&bio_direct, channel, &attach, sizeof(attach));
+    if (fd < 0) return -2;
+    BioDirectOpenFrame frame = {
+        .size = (uint32_t)(sizeof(BrokerIoRequest) + len),
+        .req = {
+            .base = kernel_broker_request(LINUX_BROKER_IO, getpid(), 0),
+            .subop = BIO_OPENAT,
+            .arg1 = flags,
+            .arg2 = mode,
+            .arg3 = dir_handle,
+            .len1 = (uint16_t)len,
+            .len2 = 0,
+        },
+    };
+    memcpy(frame.name, name, len);
+    if (posix_direct_write_all(fd, &frame.size, sizeof(frame.size) + frame.size, NULL, 0)) {
+        posix_direct_reset(&bio_direct);
+        return -2;
+    }
+    BrokerIoReply rep;
+    size_t want = offsetof(BrokerIoReply, data);
+    int got_fd = -1;
+    size_t got_fds = 0;
+    if (posix_direct_read_all(fd, &rep, want, &got_fd, 1, &got_fds)) {
+        if (got_fd >= 0) close(got_fd);
+        posix_direct_reset(&bio_direct);
+        return -2;
+    }
+    if (rep.base.error == BIO_FALLBACK) {
+        if (got_fd >= 0) close(got_fd);
+        return -2; // blocking FIFO: let one-shot bio_call handle open_fifo_later
+    }
+    if (rep.base.error < 0) {
+        if (got_fd >= 0) close(got_fd);
+        errno = -rep.base.error;
+        return -1;
+    }
+    *out_fd = got_fd;
+    return 0;
+}
 
 // One request on the channel and its answer, with a waiting open's second answer after its first.
 // Returns 0, or -1 with errno: EINTR when a signal ended a waiting open (the broker then ends it
@@ -634,11 +696,18 @@ done:
 
 int linux_broker_openat(int dir_fd, const char *name, int flags, unsigned mode) {
     int out = -1;
+    size_t len = strlen(name);
     int32_t h = bio_resolve_dir(dir_fd);
     if (h > 0) {
-        if (bio_call(BIO_OPENAT, flags, mode, h, name, strlen(name), NULL, 0, NULL, 0, NULL, 0, &out)) return -1;
+        int rc = bio_direct_openat(h, name, len, flags, mode, &out);
+        if (rc != -2) {
+            if (rc < 0) return -1;
+            linux_broker_forget_dir(out);
+            return out;
+        }
+        if (bio_call(BIO_OPENAT, flags, mode, h, name, len, NULL, 0, NULL, 0, NULL, 0, &out)) return -1;
     } else {
-        if (bio_call(BIO_OPENAT, flags, mode, 0, name, strlen(name), NULL, 0, &dir_fd, 1, NULL, 0, &out)) return -1;
+        if (bio_call(BIO_OPENAT, flags, mode, 0, name, len, NULL, 0, &dir_fd, 1, NULL, 0, &out)) return -1;
     }
     linux_broker_forget_dir(out);
     return out;
@@ -1612,7 +1681,8 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
     if (req.subop != BIO_SOCKET && req.subop != BIO_FDPATH && req.subop != BIO_REGDIR && req.subop != BIO_FCHMOD &&
         req.subop != BIO_FDLOCKS && req.subop != BIO_PAGEMAP && req.subop != BIO_HELD && req.subop != BIO_SERIAL &&
         req.subop != BIO_CACHE && req.subop != BIO_REOPEN) {
-        int has_dir_handle = req.subop == BIO_OPENAT && req.arg3 > 0 && (uint32_t)req.arg3 <= broker.dir_count &&
+        int has_dir_handle = req.subop == BIO_OPENAT && req.arg3 > 0 &&
+                             (uint32_t)req.arg3 <= atomic_load_explicit(&broker.dir_count, memory_order_acquire) &&
                              atomic_load_explicit(&broker.dir_fds[req.arg3], memory_order_acquire) >= 0;
         if ((count < 2 && !has_dir_handle) || count < 1 || !valid_component((const char *)d1, req.len1)) {
             rep.base.error = -LINUX_EACCES;
@@ -1835,12 +1905,12 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
                 err = -errno;
                 break;
             }
-            uint32_t idx = broker.dir_count + 1;
+            uint32_t idx = atomic_load_explicit(&broker.dir_count, memory_order_relaxed) + 1;
             broker.dir_dev[idx] = st.st_dev;
             broker.dir_ino[idx] = st.st_ino;
             atomic_store_explicit(&broker.dir_ro[idx], (uint8_t)bio_fd_is_readonly(dup_fd), memory_order_release);
             atomic_store_explicit(&broker.dir_fds[idx], dup_fd, memory_order_release);
-            broker.dir_count = idx;
+            atomic_store_explicit(&broker.dir_count, idx, memory_order_release);
             found = (int32_t)idx;
         }
         rep.base.handle = found;
@@ -2128,6 +2198,79 @@ static void start_shm_thread(void) {
     pthread_sigmask(SIG_SETMASK, &previous, NULL);
 }
 
+// Serves one BIO_OPENAT frame on a verified persistent direct stream socket.
+// Returns 1 if handled, 0 if no frame ready (EAGAIN), -1 on EOF/protocol error.
+static int serve_direct_bio(void *ctx, int fd) {
+    (void)ctx;
+    uint32_t len = 0;
+    size_t got_fds = 0;
+    ssize_t n = ipc_receive(fd, &len, sizeof(len), NULL, 0, &got_fds, MSG_DONTWAIT);
+    if (n < 0) return errno == EAGAIN || errno == EWOULDBLOCK ? 0 : -1;
+    if (n == 0) return -1;
+    if ((size_t)n < sizeof(len)) {
+        if (posix_direct_read_all(fd, (unsigned char *)&len + n, sizeof(len) - (size_t)n, NULL, 0, NULL)) return -1;
+    }
+    if (len < sizeof(BrokerIoRequest) || len > sizeof(BrokerIoRequest) + 256) return -1;
+    unsigned char buf[sizeof(BrokerIoRequest) + 256];
+    if (posix_direct_read_all(fd, buf, len, NULL, 0, NULL)) return -1;
+    BrokerIoRequest req;
+    memcpy(&req, buf, sizeof(req));
+    BrokerIoReply rep;
+    size_t rep_size = offsetof(BrokerIoReply, data);
+    memset(&rep, 0, rep_size);
+    int out_fd = -1;
+    const char *d1 = (const char *)(buf + sizeof(req));
+    if (req.subop != BIO_OPENAT || sizeof(req) + req.len1 != len || req.len2 != 0 ||
+        !valid_component(d1, req.len1) || req.arg3 <= 0 ||
+        (uint32_t)req.arg3 > atomic_load_explicit(&broker.dir_count, memory_order_acquire)) {
+        rep.base.error = -LINUX_EACCES;
+    } else {
+        int dir = atomic_load_explicit(&broker.dir_fds[req.arg3], memory_order_acquire);
+        int dir_ro = (int)atomic_load_explicit(&broker.dir_ro[req.arg3], memory_order_acquire);
+        char n1[256];
+        memcpy(n1, d1, req.len1);
+        n1[req.len1] = '\0';
+        int fl = req.arg1 | O_CLOEXEC;
+        if (!(req.len1 == 1 && n1[0] == '.')) fl |= O_NOFOLLOW;
+        int wants_write = (fl & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) != 0;
+        if (dir < 0) {
+            rep.base.error = -LINUX_EBADF;
+        } else if (wants_write && dir_ro) {
+            rep.base.error = -LINUX_EROFS;
+        } else if (open_may_wait(dir, n1, fl)) {
+            rep.base.error = BIO_FALLBACK;
+        } else {
+            out_fd = openat(dir, n1, fl, (mode_t)(req.arg2 & HOST_FILE_PERMISSIONS));
+            if (out_fd < 0) rep.base.error = -errno;
+        }
+    }
+    int werr = posix_direct_write_all(fd, &rep, rep_size, out_fd >= 0 ? &out_fd : NULL, out_fd >= 0 ? 1 : 0);
+    if (out_fd >= 0) close(out_fd);
+    return werr ? -1 : 1;
+}
+
+static void attach_direct_channel(int64_t sender, int fd) {
+    uint32_t ack = 1;
+    if (!member(NULL, sender)) {
+        unsigned idx = broker.direct_next++ % BIO_DIRECT_SHARDS;
+        PosixDirectShard *shard = &broker.direct_shards[idx];
+        if (!shard->started) {
+            pthread_attr_t attr;
+            int has_attr = !pthread_attr_init(&attr);
+            if (has_attr) pthread_attr_setstacksize(&attr, 128 << 10);
+            (void)posix_direct_shard_start(shard, serve_direct_bio, NULL, has_attr ? &attr : NULL);
+            if (has_attr) pthread_attr_destroy(&attr);
+        }
+        if (shard->started && !posix_direct_shard_attach(shard, fd)) {
+            ack = 0;
+            (void)posix_direct_write_all(fd, &ack, sizeof(ack), NULL, 0);
+            return;
+        }
+    }
+    (void)posix_direct_write_all(fd, &ack, sizeof(ack), NULL, 0);
+    close(fd);
+}
+
 // One request from the channel: answered on the reply socket that came with it.
 static void serve_request(void) {
     unsigned char message[BIO_MAX_PAYLOAD];
@@ -2140,6 +2283,11 @@ static void serve_request(void) {
     if ((size_t)size >= sizeof(KernelBrokerRequest)) {
         KernelBrokerRequest peek;
         memcpy(&peek, message, sizeof(peek));
+        if (peek.magic == KERNEL_BROKER_MAGIC && peek.operation == LINUX_BROKER_IO_DIRECT_ATTACH) {
+            attach_direct_channel(sender, fds[0]);
+            for (size_t i = 1; i < count; ++i) close(fds[i]);
+            return;
+        }
         if (peek.magic == KERNEL_BROKER_MAGIC && peek.operation == LINUX_BROKER_IO) {
             serve_broker_io(sender, message, (size_t)size, fds, count);
             for (size_t i = 0; i < count; ++i) close(fds[i]);
@@ -2194,6 +2342,7 @@ static void kill_member(void *context, int64_t host) {
 static _Noreturn void end_instance(int status) {
     // Nothing answers at the name from here on.
     posix_control_release(&broker.control);
+    for (unsigned i = 0; i < BIO_DIRECT_SHARDS; ++i) posix_direct_shard_stop(&broker.direct_shards[i]);
     if (broker.shm) {
         atomic_store_explicit(&broker.shm->shutdown, 1, memory_order_release);
         atomic_fetch_add_explicit(&broker.shm->doorbell, 1, memory_order_seq_cst);
