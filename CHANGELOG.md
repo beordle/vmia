@@ -247,6 +247,10 @@ The first public development line. Everything below is new to users of this repo
 
 ### Fixed
 
+- A forked process that made a mount namespace of its own and forked again no longer frees a
+  directory bound in its parent's namespace: the child gave back holds its parent had taken, and the
+  directory's name came to stand for the next file made (Android's zygote then failed with
+  `fs_prepare_dir failed on /mnt/user/0`).
 - A process that changed its uid reads its own `/proc/self/fd/N` again, as Linux lets it
   (`proc_fd_permission`); Android's linker failed to name each library it loaded in zygote and
   surfaceflinger. A FUSE file system without `default_permissions` no longer checks search
