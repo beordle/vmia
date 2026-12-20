@@ -6219,17 +6219,191 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                                 }
                             }
                         }
-                        for (eh, target, sub_idx) in hi_ops {
-                            let base2_expr = match target {
-                                HiTarget::Arg(a) => naga::Expression::FunctionArgument(a),
-                                HiTarget::Lv(lh2) => naga::Expression::LocalVariable(lh2),
-                                HiTarget::Gv(gh2) => naga::Expression::GlobalVariable(gh2),
-                            };
+                        let prepend_expr = |func: &mut naga::Function, new_expr: naga::Expression| -> Handle<naga::Expression> {
+                            fn remap_h(map: &[Handle<naga::Expression>], h: Handle<naga::Expression>) -> Handle<naga::Expression> {
+                                map[h.index()]
+                            }
+                            fn remap_opt(map: &[Handle<naga::Expression>], o: Option<Handle<naga::Expression>>) -> Option<Handle<naga::Expression>> {
+                                o.map(|h| map[h.index()])
+                            }
+                            fn remap_range(map: &[Handle<naga::Expression>], r: naga::Range<naga::Expression>) -> naga::Range<naga::Expression> {
+                                if let Some((first, last)) = r.first_and_last() {
+                                    naga::Range::new_from_bounds(map[first.index()], map[last.index()])
+                                } else {
+                                    r
+                                }
+                            }
+                            fn remap_block(map: &[Handle<naga::Expression>], block: &mut naga::Block) {
+                                for stmt in block.iter_mut() {
+                                    match stmt {
+                                        naga::Statement::Emit(r) => *r = remap_range(map, r.clone()),
+                                        naga::Statement::Block(b) => remap_block(map, b),
+                                        naga::Statement::If { condition, accept, reject } => {
+                                            *condition = remap_h(map, *condition);
+                                            remap_block(map, accept);
+                                            remap_block(map, reject);
+                                        }
+                                        naga::Statement::Switch { selector, cases } => {
+                                            *selector = remap_h(map, *selector);
+                                            for c in cases.iter_mut() { remap_block(map, &mut c.body); }
+                                        }
+                                        naga::Statement::Loop { body, continuing, break_if } => {
+                                            remap_block(map, body);
+                                            remap_block(map, continuing);
+                                            *break_if = remap_opt(map, *break_if);
+                                        }
+                                        naga::Statement::Return { value } => *value = remap_opt(map, *value),
+                                        naga::Statement::Store { pointer, value } => {
+                                            *pointer = remap_h(map, *pointer);
+                                            *value = remap_h(map, *value);
+                                        }
+                                        naga::Statement::ImageStore { image, coordinate, array_index, value } => {
+                                            *image = remap_h(map, *image);
+                                            *coordinate = remap_h(map, *coordinate);
+                                            *array_index = remap_opt(map, *array_index);
+                                            *value = remap_h(map, *value);
+                                        }
+                                        naga::Statement::Atomic { pointer, fun, value, result } => {
+                                            *pointer = remap_h(map, *pointer);
+                                            if let naga::AtomicFunction::Exchange { compare: Some(c) } = fun {
+                                                *c = remap_h(map, *c);
+                                            }
+                                            *value = remap_h(map, *value);
+                                            *result = remap_opt(map, *result);
+                                        }
+                                        naga::Statement::WorkGroupUniformLoad { pointer, result } => {
+                                            *pointer = remap_h(map, *pointer);
+                                            *result = remap_h(map, *result);
+                                        }
+                                        naga::Statement::Call { arguments, result, .. } => {
+                                            for a in arguments.iter_mut() { *a = remap_h(map, *a); }
+                                            *result = remap_opt(map, *result);
+                                        }
+                                        naga::Statement::SubgroupBallot { result, predicate } => {
+                                            *result = remap_h(map, *result);
+                                            *predicate = remap_opt(map, *predicate);
+                                        }
+                                        naga::Statement::SubgroupCollectiveOperation { argument, result, .. } => {
+                                            *argument = remap_h(map, *argument);
+                                            *result = remap_h(map, *result);
+                                        }
+                                        naga::Statement::SubgroupGather { mode, argument, result } => {
+                                            match mode {
+                                                naga::GatherMode::BroadcastFirst => {}
+                                                naga::GatherMode::Broadcast(h)
+                                                | naga::GatherMode::Shuffle(h)
+                                                | naga::GatherMode::ShuffleDown(h)
+                                                | naga::GatherMode::ShuffleUp(h)
+                                                | naga::GatherMode::ShuffleXor(h) => *h = remap_h(map, *h),
+                                            }
+                                            *argument = remap_h(map, *argument);
+                                            *result = remap_h(map, *result);
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            let old_arena = std::mem::take(&mut func.expressions);
+                            let mut new_arena = naga::Arena::new();
+                            let b2 = new_arena.append(new_expr, naga::Span::UNDEFINED);
+                            let mut map: Vec<Handle<naga::Expression>> = Vec::with_capacity(old_arena.len());
+                            for (oh, expr) in old_arena.iter() {
+                                let span = old_arena.get_span(oh);
+                                let mut e = expr.clone();
+                                match &mut e {
+                                    naga::Expression::Compose { components, .. } => {
+                                        for c in components.iter_mut() { *c = remap_h(&map, *c); }
+                                    }
+                                    naga::Expression::Access { base, index } => {
+                                        *base = remap_h(&map, *base);
+                                        *index = remap_h(&map, *index);
+                                    }
+                                    naga::Expression::AccessIndex { base, .. } => *base = remap_h(&map, *base),
+                                    naga::Expression::Splat { value, .. } => *value = remap_h(&map, *value),
+                                    naga::Expression::Swizzle { vector, .. } => *vector = remap_h(&map, *vector),
+                                    naga::Expression::Load { pointer } => *pointer = remap_h(&map, *pointer),
+                                    naga::Expression::ImageSample { image, sampler, coordinate, array_index, offset, level, depth_ref, .. } => {
+                                        *image = remap_h(&map, *image);
+                                        *sampler = remap_h(&map, *sampler);
+                                        *coordinate = remap_h(&map, *coordinate);
+                                        *array_index = remap_opt(&map, *array_index);
+                                        *offset = remap_opt(&map, *offset);
+                                        match level {
+                                            naga::SampleLevel::Exact(h) | naga::SampleLevel::Bias(h) => *h = remap_h(&map, *h),
+                                            naga::SampleLevel::Gradient { x, y } => { *x = remap_h(&map, *x); *y = remap_h(&map, *y); }
+                                            _ => {}
+                                        }
+                                        *depth_ref = remap_opt(&map, *depth_ref);
+                                    }
+                                    naga::Expression::ImageLoad { image, coordinate, array_index, sample, level } => {
+                                        *image = remap_h(&map, *image);
+                                        *coordinate = remap_h(&map, *coordinate);
+                                        *array_index = remap_opt(&map, *array_index);
+                                        *sample = remap_opt(&map, *sample);
+                                        *level = remap_opt(&map, *level);
+                                    }
+                                    naga::Expression::ImageQuery { image, query } => {
+                                        *image = remap_h(&map, *image);
+                                        if let naga::ImageQuery::Size { level: Some(l) } = query { *l = remap_h(&map, *l); }
+                                    }
+                                    naga::Expression::Unary { expr: x, .. } => *x = remap_h(&map, *x),
+                                    naga::Expression::Binary { left, right, .. } => {
+                                        *left = remap_h(&map, *left);
+                                        *right = remap_h(&map, *right);
+                                    }
+                                    naga::Expression::Select { condition, accept, reject } => {
+                                        *condition = remap_h(&map, *condition);
+                                        *accept = remap_h(&map, *accept);
+                                        *reject = remap_h(&map, *reject);
+                                    }
+                                    naga::Expression::Derivative { expr: x, .. } => *x = remap_h(&map, *x),
+                                    naga::Expression::Relational { argument, .. } => *argument = remap_h(&map, *argument),
+                                    naga::Expression::Math { arg, arg1, arg2, arg3, .. } => {
+                                        *arg = remap_h(&map, *arg);
+                                        *arg1 = remap_opt(&map, *arg1);
+                                        *arg2 = remap_opt(&map, *arg2);
+                                        *arg3 = remap_opt(&map, *arg3);
+                                    }
+                                    naga::Expression::As { expr: x, .. } => *x = remap_h(&map, *x),
+                                    naga::Expression::ArrayLength(x) => *x = remap_h(&map, *x),
+                                    _ => {}
+                                }
+                                let nh = new_arena.append(e, span);
+                                map.push(nh);
+                            }
+                            func.expressions = new_arena;
+                            remap_block(&map, &mut func.body);
+                            let old_named = std::mem::take(&mut func.named_expressions);
+                            for (oh, name) in old_named {
+                                func.named_expressions.insert(map[oh.index()], name);
+                            }
+                            b2
+                        };
+                        if !hi_ops.is_empty() {
                             if clip2_lanes == 1 {
-                                func.expressions[eh] = base2_expr;
+                                for (eh, target, _) in hi_ops {
+                                    let base2_expr = match target {
+                                        HiTarget::Arg(a) => naga::Expression::FunctionArgument(a),
+                                        HiTarget::Lv(lh2) => naga::Expression::LocalVariable(lh2),
+                                        HiTarget::Gv(gh2) => naga::Expression::GlobalVariable(gh2),
+                                    };
+                                    func.expressions[eh] = base2_expr;
+                                }
                             } else {
-                                let b2 = func.expressions.append(base2_expr, naga::Span::UNDEFINED);
-                                func.expressions[eh] = naga::Expression::AccessIndex { base: b2, index: sub_idx };
+                                // Prepend base2_expr at handle 0 so every AccessIndex { base: b2 } satisfies b2 < eh.
+                                let first_target = &hi_ops[0].1;
+                                let base2_expr = match *first_target {
+                                    HiTarget::Arg(a) => naga::Expression::FunctionArgument(a),
+                                    HiTarget::Lv(lh2) => naga::Expression::LocalVariable(lh2),
+                                    HiTarget::Gv(gh2) => naga::Expression::GlobalVariable(gh2),
+                                };
+                                let b2 = prepend_expr(func, base2_expr);
+                                // Every existing handle shifted by +1 after prepending 1 expression at index 0.
+                                let all_handles: Vec<Handle<naga::Expression>> = func.expressions.iter().map(|(h, _)| h).collect();
+                                for (old_eh, _, sub_idx) in hi_ops {
+                                    let shifted_eh = all_handles[old_eh.index() + 1];
+                                    func.expressions[shifted_eh] = naga::Expression::AccessIndex { base: b2, index: sub_idx };
+                                }
                             }
                         }
                     }
