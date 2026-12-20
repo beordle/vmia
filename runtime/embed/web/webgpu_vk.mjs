@@ -1668,24 +1668,26 @@ export class WebGPUVk {
     const baseTypeOf = ty => (ty.includes('u32') ? 'uint' : ty.includes('i32') ? 'sint' : 'float');
     if (fsWgsl) {
       const fnIdx = fsWgsl.indexOf('@fragment');
-      const retPart = fnIdx >= 0 ? fsWgsl.slice(fnIdx) : fsWgsl;
-      const retStruct = retPart.match(/->\s*(\w+)/);
-      if (retStruct && retStruct[1] !== 'vec4' && retStruct[1] !== 'vec2' && retStruct[1] !== 'f32' && retStruct[1] !== 'u32' && retStruct[1] !== 'i32') {
-        fsRetStructName = retStruct[1];
-        const sm = fsWgsl.match(new RegExp(`struct\\s+${fsRetStructName}\\s*\\{([^}]*)\\}`));
-        if (sm) {
-          for (const m of sm[1].matchAll(/@location\((\d+)\)[^:]*:\s*([^,\n}]+)/g)) {
-            const loc = Number(m[1]);
-            fsOutLocs.add(loc);
-            fsOutTypes.set(loc, baseTypeOf(m[2]));
-          }
-        }
+      const tail = fnIdx >= 0 ? fsWgsl.slice(fnIdx) : fsWgsl;
+      const braceIdx = tail.indexOf('{');
+      const fnHdr = braceIdx >= 0 ? tail.slice(0, braceIdx) : tail;
+      const lm = fnHdr.match(/->\s*@location\((\d+)\)\s*([^\s{]+)/);
+      if (lm) {
+        const loc = Number(lm[1]);
+        fsOutLocs.add(loc);
+        fsOutTypes.set(loc, baseTypeOf(lm[2]));
       } else {
-        const lm = retPart.match(/->\s*@location\((\d+)\)\s*([^\s{]+)/);
-        if (lm) {
-          const loc = Number(lm[1]);
-          fsOutLocs.add(loc);
-          fsOutTypes.set(loc, baseTypeOf(lm[2]));
+        const retStruct = fnHdr.match(/->\s*(\w+)/);
+        if (retStruct && !/^(?:vec[234]|mat[234]x[234]|f32|f16|u32|i32|bool)$/.test(retStruct[1])) {
+          fsRetStructName = retStruct[1];
+          const sm = fsWgsl.match(new RegExp(`struct\\s+${fsRetStructName}\\s*\\{([^}]*)\\}`));
+          if (sm) {
+            for (const m of sm[1].matchAll(/@location\((\d+)\)[^:]*:\s*([^,\n}]+)/g)) {
+              const loc = Number(m[1]);
+              fsOutLocs.add(loc);
+              fsOutTypes.set(loc, baseTypeOf(m[2]));
+            }
+          }
         }
       }
     }
