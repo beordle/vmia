@@ -312,7 +312,9 @@ static int exec_one(HostGles *g, GlesContext *c, uint32_t op, CmdReader *r) {
     case GLES_OP_DELETE_SHADER: {
         uint32_t gid;
         if (rd_u32(r, &gid)) return -LINUX_EINVAL;
-        uint32_t hid = name_map_take(&c->programs, gid);
+        // OpenGL defers shader deletion while attached to any program; keep the name mapping
+        // so subsequent glCompileShader/glGetShaderiv/glDetachShader calls still resolve.
+        uint32_t hid = name_map_get(&c->programs, gid);
         if (hid && a->delete_shader) a->delete_shader(actx, hid);
         return 0;
     }

@@ -463,6 +463,12 @@ export class WebGPUGl {
     'GL_ARB_pixel_buffer_object', 'GL_ARB_draw_buffers', 'GL_ARB_draw_buffers_blend',
     'GL_ARB_texture_cube_map_array', 'GL_EXT_blend_equation_separate',
     'GL_EXT_blend_func_separate', 'GL_ARB_shader_bit_encoding', 'GL_EXT_shader_integer_mix',
+    'GL_ARB_vertex_buffer_object', 'GL_ARB_vertex_shader', 'GL_ARB_fragment_shader',
+    'GL_ARB_shader_objects', 'GL_ARB_shading_language_100', 'GL_ARB_map_buffer_range',
+    'GL_ARB_texture_float', 'GL_ARB_texture_rg', 'GL_ARB_depth_texture',
+    'GL_ARB_half_float_pixel', 'GL_ARB_half_float_vertex', 'GL_ARB_framebuffer_sRGB',
+    'GL_EXT_framebuffer_sRGB', 'GL_EXT_texture_sRGB', 'GL_EXT_packed_depth_stencil',
+    'GL_ARB_color_buffer_float',
   ];
 
   #glString(name, index) {
@@ -1093,10 +1099,15 @@ export class WebGPUGl {
       // Shaders & Programs (compiled together via naga glsl2wgsl.wasm at glLinkProgram)
       glCreateShader: type => {
         const id = this.#nextId++;
-        this.#shaders.set(id, {type, source: '', compiled: false, log: ''});
+        this.#shaders.set(id, {type, source: '', compiled: false, log: '', attachCount: 0, deleted: false});
         return id;
       },
-      glDeleteShader: id => { this.#shaders.delete(id); },
+      glDeleteShader: id => {
+        const sh = this.#shaders.get(id);
+        if (!sh) return;
+        sh.deleted = true;
+        if (sh.attachCount <= 0) this.#shaders.delete(id);
+      },
       glShaderSource: (id, count, strsPtr, lensPtr) => {
         const sh = this.#shaders.get(id);
         if (!sh || count <= 0) return;
@@ -1155,16 +1166,43 @@ export class WebGPUGl {
       },
       glDeleteProgram: id => {
         const p = this.#programs.get(id);
-        p?.vsUboGpu?.destroy();
-        p?.fsUboGpu?.destroy();
+        if (p) {
+          for (const shId of [p.vsId, p.fsId]) {
+            if (!shId) continue;
+            const s = this.#shaders.get(shId);
+            if (s && --s.attachCount <= 0 && s.deleted) this.#shaders.delete(shId);
+          }
+          p.vsUboGpu?.destroy();
+          p.fsUboGpu?.destroy();
+        }
         this.#programs.delete(id);
       },
       glAttachShader: (progId, shId) => {
         const p = this.#programs.get(progId);
         const s = this.#shaders.get(shId);
         if (!p || !s) return;
-        if (s.type === GL.VERTEX_SHADER) p.vsId = shId;
-        else if (s.type === GL.FRAGMENT_SHADER) p.fsId = shId;
+        if (s.type === GL.VERTEX_SHADER) {
+          if (p.vsId !== shId) {
+            const old = p.vsId ? this.#shaders.get(p.vsId) : null;
+            if (old && --old.attachCount <= 0 && old.deleted) this.#shaders.delete(p.vsId);
+            p.vsId = shId;
+            s.attachCount++;
+          }
+        } else if (s.type === GL.FRAGMENT_SHADER) {
+          if (p.fsId !== shId) {
+            const old = p.fsId ? this.#shaders.get(p.fsId) : null;
+            if (old && --old.attachCount <= 0 && old.deleted) this.#shaders.delete(p.fsId);
+            p.fsId = shId;
+            s.attachCount++;
+          }
+        }
+      },
+      glDetachShader: (progId, shId) => {
+        const p = this.#programs.get(progId);
+        const s = this.#shaders.get(shId);
+        if (!p || !s) return;
+        if (p.vsId === shId) { p.vsId = 0; if (--s.attachCount <= 0 && s.deleted) this.#shaders.delete(shId); }
+        else if (p.fsId === shId) { p.fsId = 0; if (--s.attachCount <= 0 && s.deleted) this.#shaders.delete(shId); }
       },
       glLinkProgram: progId => {
         const p = this.#programs.get(progId);
@@ -1546,19 +1584,24 @@ export class WebGPUGl {
         this.#flushFrame();
         const target = this.#currentTarget();
         if (!target?.texture || width <= 0 || height <= 0 || !dstPtr) return;
+        const copyX = Math.max(0, Math.min(x, target.width - 1));
+        const copyW = Math.min(width, target.width - copyX);
+        const texY = Math.max(0, Math.min(target.height - 1, target.height - y - height));
+        const copyH = Math.min(height, target.height - texY);
+        if (copyW <= 0 || copyH <= 0) return;
         const rowBytes = width * 4;
-        const bytesPerRow = Math.ceil(rowBytes / 256) * 256;
-        const totalSize = bytesPerRow * height;
+        const copyRowBytes = copyW * 4;
+        const bytesPerRow = Math.ceil(copyRowBytes / 256) * 256;
+        const totalSize = bytesPerRow * copyH;
         const staging = this.#device.createBuffer({
           size: totalSize,
           usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
         });
         const enc = this.#device.createCommandEncoder();
-        const texY = Math.max(0, target.height - y - height);
         enc.copyTextureToBuffer(
-          {texture: target.texture, origin: {x, y: texY, z: 0}},
-          {buffer: staging, bytesPerRow, rowsPerImage: height},
-          {width, height, depthOrArrayLayers: 1},
+          {texture: target.texture, origin: {x: copyX, y: texY, z: 0}},
+          {buffer: staging, bytesPerRow, rowsPerImage: copyH},
+          {width: copyW, height: copyH, depthOrArrayLayers: 1},
         );
         this.#device.queue.submit([enc.finish()]);
 
@@ -1567,18 +1610,18 @@ export class WebGPUGl {
           const mapped = new Uint8Array(staging.getMappedRange());
           const dst = new Uint8Array(this.#memory().buffer, dstPtr >>> 0, rowBytes * height);
           const swapRB = (format === 0x80E1 /* GL_BGRA */);
-          for (let r = 0; r < height; ++r) {
-            const srcRow = (height - 1 - r) * bytesPerRow;
+          for (let r = 0; r < copyH; ++r) {
+            const srcRow = (copyH - 1 - r) * bytesPerRow;
             const dstRow = r * rowBytes;
             if (swapRB) {
-              for (let x = 0; x < rowBytes; x += 4) {
-                dst[dstRow + x + 0] = mapped[srcRow + x + 2];
-                dst[dstRow + x + 1] = mapped[srcRow + x + 1];
-                dst[dstRow + x + 2] = mapped[srcRow + x + 0];
-                dst[dstRow + x + 3] = mapped[srcRow + x + 3];
+              for (let px = 0; px < copyRowBytes; px += 4) {
+                dst[dstRow + px + 0] = mapped[srcRow + px + 2];
+                dst[dstRow + px + 1] = mapped[srcRow + px + 1];
+                dst[dstRow + px + 2] = mapped[srcRow + px + 0];
+                dst[dstRow + px + 3] = mapped[srcRow + px + 3];
               }
             } else {
-              dst.set(mapped.subarray(srcRow, srcRow + rowBytes), dstRow);
+              dst.set(mapped.subarray(srcRow, srcRow + copyRowBytes), dstRow);
             }
           }
           staging.unmap();
