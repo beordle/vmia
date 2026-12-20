@@ -1308,15 +1308,27 @@ export class WebGPUVk {
             fsChanged = true;
             continue;
           }
-          if (vout && compCount(vout.type) > compCount(ptype) && elemType(vout.type) === elemType(ptype)) {
+          if (vout && (compCount(vout.type) !== compCount(ptype) || elemType(vout.type) !== elemType(ptype))) {
             const nc = compCount(ptype);
-            const startComp = compMatch ? Number(compMatch[2]) : 0;
-            const swz = (startComp + nc <= compCount(vout.type))
-              ? 'xyzw'.slice(startComp, startComp + nc)
-              : (nc === 3 ? 'xyz' : nc === 2 ? 'xy' : 'x');
-            const interpAttr = interp ? `@interpolate(${interp}) ` : '';
+            const vnc = compCount(vout.type);
+            const interpAttr = interp ? `@interpolate(${interp}) ` : (elemType(vout.type) !== 'f32' ? '@interpolate(flat) ' : '');
             newParams.push(`@location(${loc}) ${interpAttr}_vmia_in_${pname}: ${vout.type}`);
-            injectedLets.push(`    let ${pname}: ${ptype} = _vmia_in_${pname}.${swz};`);
+            let srcExpr = `_vmia_in_${pname}`;
+            if (vnc > nc) {
+              const startComp = compMatch ? Number(compMatch[2]) : 0;
+              const swz = (startComp + nc <= vnc)
+                ? 'xyzw'.slice(startComp, startComp + nc)
+                : (nc === 3 ? 'xyz' : nc === 2 ? 'xy' : 'x');
+              srcExpr = `${srcExpr}.${swz}`;
+            } else if (vnc < nc) {
+              const z = elemType(vout.type) === 'f32' ? '0.0' : elemType(vout.type) === 'u32' ? '0u' : '0i';
+              const pad = Array(nc - vnc).fill(z).join(', ');
+              srcExpr = `vec${nc}<${elemType(vout.type)}>(${srcExpr}, ${pad})`;
+            }
+            const castExpr = elemType(vout.type) !== elemType(ptype)
+              ? `bitcast<${ptype}>(${srcExpr})`
+              : srcExpr;
+            injectedLets.push(`    let ${pname}: ${ptype} = ${castExpr};`);
             fsChanged = true;
             continue;
           }

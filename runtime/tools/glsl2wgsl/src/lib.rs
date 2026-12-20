@@ -2627,6 +2627,155 @@ fn lower_quantize_to_f16_spirv(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(out_bytes)
 }
 
+fn lower_iaddcarry_isubborrow_spirv(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() < 20 || bytes.len() % 4 != 0 { return None; }
+    let nw = bytes.len() / 4;
+    let words: Vec<u32> = (0..nw)
+        .map(|i| u32::from_le_bytes([bytes[i*4], bytes[i*4+1], bytes[i*4+2], bytes[i*4+3]]))
+        .collect();
+    let mut struct_elem_ty: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+    let mut vec_info: std::collections::HashMap<u32, (u32, u32)> = std::collections::HashMap::new();
+    let mut bool_scalar_ty: Option<u32> = None;
+    let mut first_fn_word = nw;
+    let mut needed_uint_tys: Vec<u32> = Vec::new();
+    let mut i = 5usize;
+    while i < nw {
+        let w = words[i];
+        let wc = (w >> 16) as usize;
+        let op = w & 0xFFFF;
+        if wc == 0 || i + wc > nw { break; }
+        match op {
+            20 if wc == 2 => { bool_scalar_ty = Some(words[i + 1]); } // OpTypeBool
+            23 if wc == 4 => { vec_info.insert(words[i + 1], (words[i + 2], words[i + 3])); } // OpTypeVector
+            30 if wc >= 4 => { struct_elem_ty.insert(words[i + 1], words[i + 2]); } // OpTypeStruct
+            54 if first_fn_word == nw => { first_fn_word = i; }
+            149 | 150 if wc == 5 => { // OpIAddCarry / OpISubBorrow
+                if let Some(&ut) = struct_elem_ty.get(&words[i + 1]) {
+                    if !needed_uint_tys.contains(&ut) { needed_uint_tys.push(ut); }
+                }
+            }
+            _ => {}
+        }
+        i += wc;
+    }
+    if needed_uint_tys.is_empty() || first_fn_word == nw { return None; }
+
+    let mut next_id = words[3].max(1);
+    let mut alloc_id = || -> u32 { let id = next_id; next_id += 1; id };
+    let mut decl_words: Vec<u32> = Vec::new();
+
+    let bool_ty_id = match bool_scalar_ty {
+        Some(id) => id,
+        None => {
+            let id = alloc_id();
+            decl_words.push((2u32 << 16) | 20u32); // OpTypeBool
+            decl_words.push(id);
+            id
+        }
+    };
+    // Map scalar u32 type -> constant 1 ID (avoid duplicate OpConstant).
+    let mut u32_one_map: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+    // Map uint_ty -> (cmp_bool_ty, zero_const_id, one_const_id)
+    let mut ty_helpers: std::collections::HashMap<u32, (u32, u32, u32)> = std::collections::HashMap::new();
+    for &ut in &needed_uint_tys {
+        let zero_id = alloc_id();
+        decl_words.push((3u32 << 16) | 46u32); // OpConstantNull %ut %zero_id
+        decl_words.push(ut);
+        decl_words.push(zero_id);
+
+        if let Some(&(elem_ty, count)) = vec_info.get(&ut) {
+            let bvec_id = alloc_id();
+            decl_words.push((4u32 << 16) | 23u32); // OpTypeVector %bvec_id %bool_ty_id count
+            decl_words.push(bvec_id);
+            decl_words.push(bool_ty_id);
+            decl_words.push(count);
+
+            let scalar_one = *u32_one_map.entry(elem_ty).or_insert_with(|| {
+                let id = alloc_id();
+                decl_words.push((4u32 << 16) | 43u32); // OpConstant %elem_ty %id 1
+                decl_words.push(elem_ty);
+                decl_words.push(id);
+                decl_words.push(1u32);
+                id
+            });
+            let one_id = alloc_id();
+            decl_words.push(((3 + count) << 16) | 44u32); // OpConstantComposite %ut %one_id ...
+            decl_words.push(ut);
+            decl_words.push(one_id);
+            for _ in 0..count { decl_words.push(scalar_one); }
+            ty_helpers.insert(ut, (bvec_id, zero_id, one_id));
+        } else {
+            let one_id = *u32_one_map.entry(ut).or_insert_with(|| {
+                let id = alloc_id();
+                decl_words.push((4u32 << 16) | 43u32); // OpConstant %ut %id 1
+                decl_words.push(ut);
+                decl_words.push(id);
+                decl_words.push(1u32);
+                id
+            });
+            ty_helpers.insert(ut, (bool_ty_id, zero_id, one_id));
+        }
+    }
+
+    let mut out_words: Vec<u32> = Vec::with_capacity(nw + decl_words.len() + 64);
+    out_words.extend_from_slice(&words[..5]);
+    let mut j = 5usize;
+    let mut decls_emitted = false;
+    while j < nw {
+        if !decls_emitted && j >= first_fn_word {
+            decls_emitted = true;
+            out_words.extend_from_slice(&decl_words);
+        }
+        let w = words[j];
+        let wc = (w >> 16) as usize;
+        let op = w & 0xFFFF;
+        if wc == 0 || j + wc > nw {
+            out_words.extend_from_slice(&words[j..]);
+            break;
+        }
+        if (op == 149 || op == 150) && wc == 5 {
+            let st_ty = words[j + 1];
+            let res_id = words[j + 2];
+            let a_id = words[j + 3];
+            let b_id = words[j + 4];
+            if let Some(&ut) = struct_elem_ty.get(&st_ty) {
+                if let Some(&(cmp_ty, zero_id, one_id)) = ty_helpers.get(&ut) {
+                    let arith_id = alloc_id();
+                    let cmp_id = alloc_id();
+                    let carry_id = alloc_id();
+                    if op == 149 { // OpIAddCarry
+                        // arith = a + b; cmp = (arith < a); carry = select(cmp, 1, 0)
+                        out_words.push((5u32 << 16) | 128u32); // OpIAdd
+                        out_words.push(ut); out_words.push(arith_id); out_words.push(a_id); out_words.push(b_id);
+                        out_words.push((5u32 << 16) | 176u32); // OpULessThan
+                        out_words.push(cmp_ty); out_words.push(cmp_id); out_words.push(arith_id); out_words.push(a_id);
+                    } else { // OpISubBorrow
+                        // arith = a - b; cmp = (a < b); borrow = select(cmp, 1, 0)
+                        out_words.push((5u32 << 16) | 130u32); // OpISub
+                        out_words.push(ut); out_words.push(arith_id); out_words.push(a_id); out_words.push(b_id);
+                        out_words.push((5u32 << 16) | 176u32); // OpULessThan
+                        out_words.push(cmp_ty); out_words.push(cmp_id); out_words.push(a_id); out_words.push(b_id);
+                    }
+                    out_words.push((6u32 << 16) | 169u32); // OpSelect %ut %carry_id %cmp_id %one_id %zero_id
+                    out_words.push(ut); out_words.push(carry_id); out_words.push(cmp_id); out_words.push(one_id); out_words.push(zero_id);
+                    out_words.push((5u32 << 16) | 80u32); // OpCompositeConstruct %st_ty %res_id %arith_id %carry_id
+                    out_words.push(st_ty); out_words.push(res_id); out_words.push(arith_id); out_words.push(carry_id);
+                    j += wc;
+                    continue;
+                }
+            }
+        }
+        out_words.extend_from_slice(&words[j..j + wc]);
+        j += wc;
+    }
+    out_words[3] = next_id;
+    let mut out_bytes = Vec::with_capacity(out_words.len() * 4);
+    for w in out_words {
+        out_bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    Some(out_bytes)
+}
+
 pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
     let vs_input_comps = extract_vs_input_components(spv_bytes);
     let step0 = sanitize_spv_extensions_and_barriers(spv_bytes);
@@ -2648,7 +2797,8 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
     let after7 = step7.as_deref().unwrap_or(after6);
     let step8 = lower_storage_image_arrays_spirv(after7);
     let after8 = step8.as_deref().unwrap_or(after7);
-    // Strip SPIR-V OpNop (opcode 0), which Naga 24.0.0 rejects with UnsupportedInstruction(Function, Nop),
+    // Strip SPIR-V OpNop (opcode 0), OpLine (8), and OpNoLine (317), which Naga 24.0.0 rejects
+    // (UnsupportedInstruction(Function, Nop) / UnsupportedInstruction(Type, Line)),
     // and simplify OpBranchConditional %cond %L %L (true_label == false_label) -> OpBranch %L
     // (dropping any immediately preceding OpSelectionMerge) so Naga's structurizer handles it cleanly.
     let step9: Option<Vec<u8>> = if after8.len() >= 20 && after8.len() % 4 == 0 {
@@ -2663,7 +2813,7 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
             let wc = (w >> 16) as usize;
             let op = w & 0xFFFF;
             if wc == 0 || i + wc > nw { break; }
-            if op == 0 || (op == 250 && wc >= 4 && read_w(i + 2) == read_w(i + 3)) {
+            if op == 0 || op == 8 || op == 317 || (op == 250 && wc >= 4 && read_w(i + 2) == read_w(i + 3)) {
                 needs_rewrite = true;
                 break;
             }
@@ -2681,7 +2831,7 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                     out.extend_from_slice(&after8[j*4..]);
                     break;
                 }
-                if op == 0 {
+                if op == 0 || op == 8 || op == 317 {
                     j += wc;
                     continue;
                 }
@@ -2717,7 +2867,9 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
     let after9 = step9.as_deref().unwrap_or(after8);
     let step10 = lower_quantize_to_f16_spirv(after9);
     let has_qf16 = step10.is_some();
-    let parse_bytes = step10.as_deref().unwrap_or(after9);
+    let after10 = step10.as_deref().unwrap_or(after9);
+    let step11 = lower_iaddcarry_isubborrow_spirv(after10);
+    let parse_bytes = step11.as_deref().unwrap_or(after10);
     let (mut min_signed_q, mut max_signed_q) = collect_atomic_minmax_signedness(parse_bytes);
     let opts = naga::front::spv::Options {
         adjust_coordinate_space: false,
