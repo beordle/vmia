@@ -759,7 +759,7 @@ aarch64 guest 用同一种流（`GuestAbi.context_encode` 的 aarch64 记录：x
 | 没有钩子的文件 | procfs 的目录列表、没有钩子的设备：拍摄失败，错误信息给出 fd 号和名字 |
 | loopback 上的连接和监听 | 都变成 CLOSED；监听的端口要 guest 自己重新绑定 |
 | 进程内管道 | PIPE 记录用于实例共享匿名管道，进程内管道暂未接入快照 |
-| 其他线程状态 | 进程的定时器（`setitimer`、POSIX 定时器，31-timers.md）不保存（robust list 的头在进程表里，随表保存和恢复）；rlimit（fd 上限除外）取新 worker 的；凭据在进程表里，随表恢复 |
+| 其他线程状态 | 进程的定时器（`setitimer`、POSIX 定时器，31-timers.md）不保存（robust list 的头在进程表里，随表保存和恢复）；资源限制随进程表恢复（第 13 版：进程设过的每个限制，软、硬；`RLIMIT_NOFILE` 截到恢复者的调用者的硬限制，见上文）；凭据在进程表里，随表恢复 |
 | aarch64 的共享翻译层 | 两个 aarch64 worker 的引擎核心各有一份，与 x86 的对照和共享计划见 16-shared-translation-layer.md |
 | 其他 worker | Linux x86-64、Windows x64 影子 worker 和 macOS 的 x86-64 worker（只编译过）互相迁移；Windows ARM64 worker 能拍和恢复（见“aarch64”，未在真机验证），固定地址程序除外；macOS worker 只有安全点和停驻，没有控制通道和 `--restore`，guest 内存要先改到 `core/mm/mm.h` 的 `MmSpace` 上（`macos/fixed_native.c`、`macos/worker.c`）才能与 Windows ARM64 互相迁移；静态配置的 x64 worker（非影子引擎）不能拍也不能恢复：它的线程在 guest 代码里时停不下来，也不能从任意指令开始 |
 | Windows：固定地址程序 | `ET_EXEC` 的映射在 arena 之外，恢复被拒绝；用 PIE |
