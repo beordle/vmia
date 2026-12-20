@@ -207,6 +207,121 @@ static void test_magic_links(void) {
     close_fd(fd);
 }
 
+// openat2 (KFILE_OPENAT2): its struct open_how, and walks under RESOLVE_* rules (core/fd/files.h,
+// KERNEL_PATH_RESOLVE), from /scope: BENEATH fails with EXDEV where the walk would leave it,
+// IN_ROOT takes it as "/", NO_XDEV crosses no mount, NO_SYMLINKS and NO_MAGICLINKS follow none.
+static int64_t open_how(int64_t dirfd, const char *path, uint64_t flags, uint64_t mode, uint64_t resolve, uint64_t size) {
+    uint64_t how = guest_alloc(32);
+    uint64_t *fields = host(how);
+    fields[0] = flags, fields[1] = mode, fields[2] = resolve, fields[3] = 0;
+    return call(KFILE_OPENAT2, (uint64_t)dirfd, guest_string(path), how, size, 0);
+}
+
+static int same_file(int64_t fd, const char *path) {
+    LinuxStatX86_64 a, b;
+    return fd >= 0 && !stat_fd(fd, &a) && !stat_path(path, &b) && a.st_ino == b.st_ino && a.st_dev == b.st_dev;
+}
+
+enum { BENEATH = 0x08, IN_ROOT = 0x10, NO_XDEV = 0x01, NO_MAGICLINKS = 0x02, NO_SYMLINKS = 0x04, CACHED = 0x20 };
+
+static void check_open(int64_t fd, const char *path) {
+    CHECK(same_file(fd, path));
+    if (fd >= 0) close_fd(fd);
+}
+
+static void test_openat2(void) {
+    CHECK_EQ(make_dir("/scope", 0755), 0);
+    CHECK_EQ(make_dir("/scope/sub", 0755), 0);
+    make_file("/scope/f", "f");
+    CHECK_EQ(symlink_at("/etc/conf", "/scope/abs"), 0);
+    CHECK_EQ(symlink_at("../etc/conf", "/scope/up"), 0);
+    CHECK_EQ(symlink_at("sub/../f", "/scope/rel"), 0);
+    CHECK_EQ(symlink_at("/f", "/scope/rooted"), 0);
+    int64_t dir = open_path("/scope", KOPEN_RDONLY | KOPEN_DIRECTORY, 0);
+    int64_t root = open_path("/", KOPEN_RDONLY | KOPEN_DIRECTORY, 0);
+    CHECK(dir >= 0 && root >= 0);
+
+    // The struct, as Linux's copy_struct_from_user and build_open_flags take it.
+    check_open(open_how(dir, "f", 0, 0, 0, 24), "/scope/f");
+    check_open(open_how(dir, "f", 0, 0, 0, 32), "/scope/f"); // a longer one, zero past ours
+    CHECK_EQ(open_how(dir, "f", 0, 0, 0, 20), -LINUX_EINVAL);
+    CHECK_EQ(open_how(dir, "f", 0, 0, 0, 4097), -LINUX_E2BIG);
+    CHECK_EQ(open_how(dir, "f", 0, 0644, 0, 24), -LINUX_EINVAL);      // a mode without O_CREAT
+    CHECK_EQ(open_how(dir, "f", 1u << 30, 0, 0, 24), -LINUX_EINVAL);  // an unknown flag
+    CHECK_EQ(open_how(dir, "f", 0, 0, 1u << 20, 24), -LINUX_EINVAL);  // an unknown rule
+    CHECK_EQ(open_how(dir, "f", 0, 0, BENEATH | IN_ROOT, 24), -LINUX_EINVAL);
+    CHECK_EQ(open_how(dir, "f", 0, 0, CACHED, 24), -LINUX_EAGAIN);
+
+    // RESOLVE_BENEATH: inside the scope only.
+    check_open(open_how(dir, "sub/../f", 0, 0, BENEATH, 24), "/scope/f");
+    check_open(open_how(dir, "rel", 0, 0, BENEATH, 24), "/scope/f");
+    CHECK_EQ(open_how(dir, "..", 0, 0, BENEATH, 24), -LINUX_EXDEV);
+    CHECK_EQ(open_how(dir, "/scope/f", 0, 0, BENEATH, 24), -LINUX_EXDEV);
+    CHECK_EQ(open_how(dir, "abs", 0, 0, BENEATH, 24), -LINUX_EXDEV);
+    CHECK_EQ(open_how(dir, "up", 0, 0, BENEATH, 24), -LINUX_EXDEV);
+
+    // RESOLVE_IN_ROOT: the scope is "/", and ".." stays in it.
+    check_open(open_how(dir, "/f", 0, 0, IN_ROOT, 24), "/scope/f");
+    check_open(open_how(dir, "../../f", 0, 0, IN_ROOT, 24), "/scope/f");
+    check_open(open_how(dir, "rooted", 0, 0, IN_ROOT, 24), "/scope/f");
+    CHECK_EQ(open_how(dir, "abs", 0, 0, IN_ROOT, 24), -LINUX_ENOENT); // /scope/etc/conf
+    CHECK_EQ(open_how(dir, "up", 0, 0, IN_ROOT, 24), -LINUX_ENOENT);
+    // The path named the scope itself: the result keeps the node the scope held.
+    int64_t self = open_how(dir, ".", 0, 0, IN_ROOT, 24);
+    check_open(self, "/scope");
+
+    // RESOLVE_NO_XDEV: no mount crossed, into one or out of one.
+    check_open(open_how(root, "etc/conf", 0, 0, NO_XDEV, 24), "/etc/conf");
+    CHECK_EQ(open_how(root, "data/file", 0, 0, NO_XDEV, 24), -LINUX_EXDEV);
+    int64_t data = open_path("/data", KOPEN_RDONLY | KOPEN_DIRECTORY, 0);
+    CHECK_EQ(open_how(data, "../etc/conf", 0, 0, NO_XDEV, 24), -LINUX_EXDEV);
+    CHECK_EQ(open_how(data, "up", 0, 0, NO_XDEV, 24), -LINUX_EXDEV); // a link's target crosses
+    close_fd(data);
+
+    // RESOLVE_NO_SYMLINKS, and the magic links: none under NO_MAGICLINKS, none in a scope, and
+    // under NO_XDEV only one to a file of the same mount.
+    CHECK_EQ(open_how(dir, "rel", 0, 0, NO_SYMLINKS, 24), -LINUX_ELOOP);
+    int64_t file = open_path("/scope/f", KOPEN_RDONLY, 0);
+    char magic[64];
+    snprintf(magic, sizeof(magic), "proc/self/fd/%d", (int)file);
+    check_open(open_how(root, magic, 0, 0, 0, 24), "/scope/f");
+    CHECK_EQ(open_how(root, magic, 0, 0, NO_MAGICLINKS, 24), -LINUX_ELOOP);
+    CHECK_EQ(open_how(root, magic, 0, 0, NO_SYMLINKS, 24), -LINUX_ELOOP);
+    CHECK_EQ(open_how(root, magic, 0, 0, BENEATH, 24), -LINUX_EXDEV);
+    int64_t fds = open_path("/proc/self/fd", KOPEN_RDONLY | KOPEN_DIRECTORY, 0);
+    snprintf(magic, sizeof(magic), "%d", (int)file);
+    CHECK_EQ(open_how(fds, magic, 0, 0, NO_XDEV, 24), -LINUX_EXDEV); // to the root's tmpfs
+    int64_t status = open_path("/proc/self/status", KOPEN_RDONLY, 0);
+    snprintf(magic, sizeof(magic), "%d", (int)status);
+    int64_t same = open_how(fds, magic, 0, 0, NO_XDEV, 24); // to procfs, where the link is
+    CHECK(same >= 0);
+    if (same >= 0) close_fd(same);
+    close_fd(status);
+    close_fd(fds);
+    close_fd(file);
+    close_fd(root);
+    close_fd(dir);
+}
+
+// A path a call keeps while it sleeps without the tables (KernelPath: a FIFO's open), when another
+// thread puts a mount in meanwhile: the table's entries move, and kernel_path_mount finds the
+// path's mount where it is now, while kernel_path_release lets go of the node without the table.
+static KernelTmpFs moved_fs;
+
+static void test_path_outlives_table_move(void) {
+    KernelPath path;
+    CHECK_EQ(kernel_path_resolve(&files, (int)KERNEL_AT_FDCWD, "/data/dir/f", KERNEL_PATH_FOLLOW, &path), 0);
+    const KernelMount *before = path.mount;
+    CHECK(!strcmp(before->prefix, "/data") && kernel_path_mount(&path) == before);
+    CHECK_EQ(kernel_tmpfs_init(&moved_fs), 0);
+    // Longer than /data: it goes in front of it, which moves /data's entry.
+    CHECK(kernel_files_mount(&files, "/data/elsewhere", &kernel_tmpfs_ops, &moved_fs, (KernelFsNode){0}, 0) != NULL);
+    const KernelMount *now = kernel_path_mount(&path);
+    CHECK(now != NULL && now != before && !strcmp(now->prefix, "/data"));
+    kernel_path_release(&path);
+    CHECK(!strcmp(contents("/data/dir/f"), "inner"));
+}
+
 // A file system that is not concurrent: tmpfs's operations, without the flag. /serial is one, and
 // /serial/inner a tmpfs again in it.
 static KernelTmpFs serial_fs, inner_fs;
@@ -590,6 +705,8 @@ int main(void) {
     test_directories();
     test_loops();
     test_magic_links();
+    test_openat2();
+    test_path_outlives_table_move();
     test_shared_calls();
     test_whole_paths();
     test_container_resolution();

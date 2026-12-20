@@ -15,4 +15,7 @@ void kernel_proc_userns_name(KernelOpened *opened, const void *fs, const char *p
 // any other.
 int kernel_proc_userns_describe(const void *fs, const GuestFdResource *file, char *out, size_t cap);
 
+// An initial namespace's handle (KERNEL_INITNS_HANDLE) as process `pid`'s /proc/PID/ns/NAME.
+int kernel_proc_initns_open(GuestFdTable *files, int32_t pid, uint32_t nstype, uint64_t ino, unsigned flags,
+                            KernelOpened *out);
 #endif

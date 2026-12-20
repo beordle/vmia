@@ -53,7 +53,7 @@ static int unique_kind(unsigned kind) {
            kind == KERNEL_OBJECT_HOST_DESCRIPTION || kind == KERNEL_OBJECT_EVENT ||
            kind == KERNEL_OBJECT_FIFO_END || kind == KERNEL_OBJECT_TMPFS_FIFO_END ||
            kind == KERNEL_OBJECT_NETLINK || kind == KERNEL_OBJECT_HOST_FIFO_END ||
-           kind == KERNEL_OBJECT_PTY_END;
+           kind == KERNEL_OBJECT_PTY_END || kind == KERNEL_OBJECT_MQUEUE;
 }
 
 // Only stable keys enter this chain. Use slot numbers so every process

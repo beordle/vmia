@@ -72,6 +72,7 @@ enum {
     KERNEL_REMADE_BY_SIGNALFD = 2,
     KERNEL_REMADE_BY_NETLINK = 3, // core/net/netlink.c: the instance's socket record
     KERNEL_REMADE_BY_PTY = 4,     // core/tty/pty.c: the instance's pseudo-terminal end
+    KERNEL_REMADE_BY_MQUEUE = 6,  // core/ipc/mqueue.c: the instance's message queue description
 };
 
 #endif

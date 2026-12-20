@@ -22,8 +22,11 @@ int kernel_cred_darwin_system_info(const KernelTask *task, const char *type);
 const KernelCredentials *kernel_task_cred(const KernelTask *task);
 // The calling thread's (kernel_current), or the instance's initial ones outside a system call.
 const KernelCredentials *kernel_cred_current(void);
-// Stores `cred` as `task`'s credentials: its copy, and its record in the process table.
+// Stores `cred` as `task`'s credentials: its copy, and its record in the process table; a change
+// (kernel_ptable_set_cred).
 void kernel_cred_commit(KernelTask *task, const KernelCredentials *cred);
+// The same for the identity a task starts with (kernel_ptable_establish_cred).
+void kernel_cred_establish(KernelTask *task, const KernelCredentials *cred);
 
 // The instance's first thread: the initial credentials (kernel_cred_initial), and the instance's
 // identity into the process table's header. kernel_process_start calls it.
@@ -34,7 +37,7 @@ void kernel_cred_adopt(KernelTask *task);
 
 // The thread's credentials for the program execve starts, once past the point of no return: the
 // set-ID bits of `file` (the program's stat) and the capability sets (kernel_cred_exec).
-void kernel_cred_on_exec(KernelTask *task, const KernelStat *file, int nosuid);
+void kernel_cred_on_exec(KernelTask *task, const KernelStat *file, const KernelFileCaps *fcaps, int nosuid);
 
 enum { KERNEL_GETUID, KERNEL_GETEUID, KERNEL_GETGID, KERNEL_GETEGID };
 int64_t kernel_sys_getid(KernelTask *task, int which);

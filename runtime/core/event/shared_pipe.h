@@ -45,6 +45,18 @@ uint32_t kernel_pipe_write_ready(const KernelPipeData *data, int readers);
 
 int64_t kernel_pipe_take(KernelPipeData *data, const KernelPipeStorage *storage, int writers, void *out, size_t size);
 int64_t kernel_pipe_put(KernelPipeData *data, const KernelPipeStorage *storage, int readers, const void *in, size_t size);
+// splice's and tee's view of the queue: up to `size` bytes from `skip` bytes into it, left where
+// they are (EAGAIN while there are writers and nothing past `skip`, 0 at the end); and the bytes a
+// write may put in it now, in whole buffers (EAGAIN while it is full, EPIPE without readers).
+int64_t kernel_pipe_peek(const KernelPipeData *data, const KernelPipeStorage *storage, int writers, void *out,
+                         size_t size, size_t skip);
+int64_t kernel_pipe_room(const KernelPipeData *data, int readers);
+// Linux's link_pipe and splice_pipe_to_pipe on two queues their callers hold locked: up to `size`
+// bytes from the front of `from` to the back of `to`, buffer by buffer with the bounds each has,
+// copied, and taken from `from` too where `move`. Does not wait: -EPIPE without readers of `to`,
+// 0 at the end of `from` (no writers), -EAGAIN while `from` is empty or `to` full.
+int64_t kernel_pipe_link(KernelPipeData *from, const KernelPipeStorage *from_storage, int writers, KernelPipeData *to,
+                         const KernelPipeStorage *to_storage, int readers, size_t size, int move);
 // Adds one buffer with the given bounds to a queue that has room for it.
 int kernel_pipe_append_buffer(KernelPipeData *data, const KernelPipeStorage *storage, uint16_t begin, uint16_t end,
                               const void *bytes);
@@ -99,6 +111,8 @@ typedef struct KernelFifoInodeOps {
     int (*stat)(struct Instance *instance, KernelObjectId id, KernelStat *out);
     int (*statfs)(struct Instance *instance, KernelObjectId id, KernelStatfs *out);
     int (*chmod)(struct Instance *instance, KernelObjectId id, uint32_t mode);
+    // uid, gid and mode (07777) as kernel_cred_may_chown decided them.
+    int (*chown)(struct Instance *instance, KernelObjectId id, uint32_t uid, uint32_t gid, uint32_t mode);
 } KernelFifoInodeOps;
 
 int kernel_shared_pipe_pair(struct Instance *instance, uint32_t capacity, unsigned flags, uint32_t uid, uint32_t gid,

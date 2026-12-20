@@ -5,6 +5,7 @@
 #include "core/event/epoll.h"
 #include "core/task/shared_file.h"
 #include "core/fs/tmpfs.h"
+#include "core/fs/mount_space.h"
 #include "core/host.h"
 #include "core/instance/instance.h"
 #include "core/net/unix_socket.h"
@@ -330,10 +331,17 @@ static int get_descriptor(SnapshotReader *in, KernelFiles *files, KernelProcess 
     return guest_fd_install(files->table, fd, resource, flags) < 0 ? -LINUX_EMFILE : 0;
 }
 
+// The new worker's mounts are what it started with; a file the stream names by its mount (a tmpfs
+// the guest mounted since) is found only once they are the instance's (kernel_files_sync).
+static void mounts_current(KernelFiles *files, const KernelProcess *process) {
+    if (process && process->instance) kernel_files_sync(files, process->instance);
+}
+
 int kernel_handoff_get_files(const void *data, size_t size, KernelFiles *files, KernelProcess *process,
                              const KernelHandoffFiles *host, const int64_t *handles, size_t count) {
     SnapshotReader reader, section;
     uint32_t type, flags;
+    mounts_current(files, process);
     int error = snapshot_reader_init(&reader, data, size), more;
     while (!error && (more = snapshot_next(&reader, &type, &flags, &section)) > 0)
         if (type == HANDOFF_DESCRIPTOR) error = get_descriptor(&section, files, process, host, handles, count);
@@ -639,6 +647,7 @@ int kernel_exec_record_adopt(const void *data, size_t size, KernelTask *task, Ke
                              const KernelHandoffFiles *host, const int64_t *handles, size_t count, KernelExec *exec) {
     SnapshotReader reader, section;
     uint32_t type, flags;
+    mounts_current(files, task->process);
     int error = snapshot_reader_init(&reader, data, size), more = 0, process = 0, program = 0;
     while (!error && (more = snapshot_next(&reader, &type, &flags, &section)) > 0) {
         if (type == HANDOFF_DESCRIPTOR)

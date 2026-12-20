@@ -528,11 +528,14 @@ static int fs_open(void *opaque, KernelFsNode dir, const char *path, uint64_t kf
     int exclusive = (kflags & (KOPEN_CREAT | KOPEN_EXCL)) == (KOPEN_CREAT | KOPEN_EXCL);
     Walk walk;
     int follow = !(kflags & KOPEN_NOFOLLOW) && !exclusive;
+    // Opening a FIFO waits for the other end, without the process's locks (block_begin): only an
+    // open that may wait lets go of them, since what the caller resolved under them may change
+    // meanwhile (core/fd/files.h, KernelPath).
+    int waits = OPEN_WAITS(flags);
     if (!follow && !(kflags & KOPEN_CREAT) && fs->confined && strchr(path, '/')) {
-        // Opening a FIFO waits for the other end.
-        block_begin(fs);
+        if (waits) block_begin(fs);
         int fd = open_whole(fs, (int)dir.handle, path, flags);
-        block_end(fs);
+        if (waits) block_end(fs);
         if (fd >= 0) return open_host(fs, fd, &out->resource);
     }
     // O_PATH with O_NOFOLLOW opens a link itself instead of failing: that one walks at once.
@@ -547,11 +550,10 @@ static int fs_open(void *opaque, KernelFsNode dir, const char *path, uint64_t kf
             flags &= ~O_NOFOLLOW;
         }
 #endif
-        // Opening a FIFO waits for the other end.
-        block_begin(fs);
+        if (waits) block_begin(fs);
         int fd = open_at(walk_top(&walk), walk.name, flags | nofollow, (mode_t)(mode & HOST_FILE_PERMISSIONS));
         error = fd < 0 ? failure() : 0;
-        block_end(fs);
+        if (waits) block_end(fs);
         if (error == -LINUX_EACCES && !(kflags & KOPEN_PATH)) {
             fd = open_lent(walk_top(&walk), walk.name, flags & ~(O_CREAT | O_EXCL), walk.nofollow);
             error = fd < 0 ? failure() : 0;
@@ -1121,7 +1123,11 @@ static int64_t walked_xattr(DirFs *fs, KernelFsNode dir, const char *path, int n
     Walk walk;
     int error = walk_path(fs, dir, path, !nofollow, &walk);
     if (error) return error;
-    int64_t result = host_file_xattr_at(walk_top(&walk), walk.name, walk.nofollow, op, attr, value, size, flags);
+    // File capabilities are a field of the owner record (core/fd/owner.h), not a host attribute:
+    // the host's own security.capability would act on the host's exec.
+    int64_t result = !strcmp(attr, KERNEL_FCAPS_XATTR)
+                         ? host_owner_fcaps_at(walk_top(&walk), walk.name, walk.nofollow, op, value, size, flags)
+                         : host_file_xattr_at(walk_top(&walk), walk.name, walk.nofollow, op, attr, value, size, flags);
     walk_close(&walk);
     return result;
 }
@@ -1155,8 +1161,9 @@ static int64_t fs_listxattr(void *opaque, KernelFsNode dir, const char *path, in
     if (raw_len > 65536) got = -LINUX_E2BIG;
     else if (raw_len > 0 && !(raw = malloc((size_t)raw_len))) got = -LINUX_ENOMEM;
     else if (raw_len > 0) got = host_file_xattr_at(top, walk.name, walk.nofollow, KXATTR_LIST, NULL, raw, (size_t)raw_len, 0);
+    int fcaps = got >= 0 && host_owner_has_fcaps_at(top, walk.name, walk.nofollow) > 0;
     walk_close(&walk);
-    if (got <= 0) {
+    if (got < 0 || (got == 0 && !fcaps)) {
         free(raw);
         return got;
     }
@@ -1164,13 +1171,18 @@ static int64_t fs_listxattr(void *opaque, KernelFsNode dir, const char *path, in
     for (size_t i = 0; i < (size_t)got;) {
         size_t nlen = strnlen(raw + i, (size_t)got - i) + 1;
         if (i + nlen > (size_t)got) break;
-        if (!host_xattr_is_internal(raw + i)) {
+        if (!host_xattr_is_internal(raw + i) && strcmp(raw + i, KERNEL_FCAPS_XATTR)) {
             if (cap && filtered + nlen <= cap) memcpy(out + filtered, raw + i, nlen);
             filtered += nlen;
         }
         i += nlen;
     }
     free(raw);
+    if (fcaps) {
+        if (cap && filtered + sizeof(KERNEL_FCAPS_XATTR) <= cap)
+            memcpy(out + filtered, KERNEL_FCAPS_XATTR, sizeof(KERNEL_FCAPS_XATTR));
+        filtered += sizeof(KERNEL_FCAPS_XATTR);
+    }
     if (cap && filtered > cap) return -LINUX_ERANGE;
     return (int64_t)filtered;
 }

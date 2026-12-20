@@ -57,6 +57,7 @@ enum {
     KERNEL_OBJECT_DARWIN_MEMORY = 14, // the same key for a shareable anonymous Mach mapping
     KERNEL_OBJECT_DARWIN_FILEPORT = 15, // Darwin fileport_makeport/makefd (unix endpoint or broker handle)
     KERNEL_OBJECT_DARWIN_SEMAPHORE = 16, // Darwin cross-process Mach semaphore_t shared backing
+    KERNEL_OBJECT_MQUEUE = 17, // a POSIX message queue's open description, indexed in KernelSysvArea.mq_opens
 };
 
 typedef struct {

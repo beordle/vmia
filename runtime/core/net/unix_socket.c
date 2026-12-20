@@ -8,6 +8,7 @@
 
 #include "unix_socket.h"
 #include "../linux_errno.h"
+#include "core/fd/fasync.h"
 #include "core/fd/fd_events.h"
 #include "core/fd/files.h"
 #include "core/task/shared_file.h"
@@ -25,6 +26,8 @@
 #include "core/task/sys_signal.h"
 #include "core/task/task.h"
 #include "core/task/call_memory.h"
+#include "core/task/cred.h"
+#include "core/task/sys_cred.h"
 #include "core/types.h"
 
 #include <stdlib.h>
@@ -40,10 +43,11 @@ enum {
     LINUX_MSG_OOB = 0x1, LINUX_MSG_PEEK = 0x2, LINUX_MSG_CTRUNC = 0x8, LINUX_MSG_TRUNC = 0x20, LINUX_MSG_DONTWAIT = 0x40, LINUX_MSG_WAITALL = 0x100,
     LINUX_MSG_ERRQUEUE = 0x2000, LINUX_MSG_NOSIGNAL = 0x4000, LINUX_MSG_CMSG_CLOEXEC = 0x40000000,
     // Socket options of SOL_SOCKET (asm-generic, which x86-64 and AArch64 share).
-    LINUX_SO_REUSEADDR = 2, LINUX_SO_TYPE = 3, LINUX_SO_ERROR = 4, LINUX_SO_DONTROUTE = 5, LINUX_SO_BROADCAST = 6, LINUX_SO_SNDBUF = 7, LINUX_SO_RCVBUF = 8,
-    LINUX_SO_KEEPALIVE = 9, LINUX_SO_OOBINLINE = 10, LINUX_SO_PRIORITY = 12, LINUX_SO_REUSEPORT = 15, LINUX_SO_PASSCRED = 16,
+    LINUX_SO_DEBUG = 1, LINUX_SO_REUSEADDR = 2, LINUX_SO_TYPE = 3, LINUX_SO_ERROR = 4, LINUX_SO_DONTROUTE = 5, LINUX_SO_BROADCAST = 6, LINUX_SO_SNDBUF = 7, LINUX_SO_RCVBUF = 8,
+    LINUX_SO_KEEPALIVE = 9, LINUX_SO_OOBINLINE = 10, LINUX_SO_NO_CHECK = 11, LINUX_SO_PRIORITY = 12, LINUX_SO_REUSEPORT = 15, LINUX_SO_PASSCRED = 16,
     LINUX_SO_PEERCRED = 17,
     LINUX_SO_ACCEPTCONN = 30, LINUX_SO_SNDBUFFORCE = 32, LINUX_SO_RCVBUFFORCE = 33,
+    CAP_NET_ADMIN = 12,
     CMSG_HEADER = 16, // struct cmsghdr on a 64-bit guest
     CMSG_CREDENTIALS_LENGTH = CMSG_HEADER + sizeof(KernelUnixCredentials),
     SOCKADDR_UN = 2 + KERNEL_UNIX_PATH,
@@ -513,6 +517,10 @@ static void get_unix_creds(SnapshotReader *in, KernelUnixCredentials *c) {
     c->gid = snapshot_get_u32(in);
 }
 
+// The record of an AF_UNIX socket in a snapshot: version 1 added its SOL_SOCKET flags, version 2
+// its open file's signal-driven I/O (fcntl F_SETOWN, O_ASYNC: a u8 whether set, then the record).
+enum { UNIX_SNAPSHOT_VERSION = 2 };
+
 static int unix_snapshot(void *obj, struct SnapshotWriter *out) {
     UnixFile *file = obj;
     KernelUnix *view = file->view;
@@ -540,7 +548,7 @@ static int unix_snapshot(void *obj, struct SnapshotWriter *out) {
         }
     }
 
-    snapshot_put_u32(out, KERNEL_SNAPSHOT_KIND(KERNEL_SNAPSHOT_FILE_UNIX, 0));
+    snapshot_put_u32(out, KERNEL_SNAPSHOT_KIND(KERNEL_SNAPSHOT_FILE_UNIX, UNIX_SNAPSHOT_VERSION));
     snapshot_put_u32(out, file->ref);
     snapshot_put_u32(out, atomic_load(&file->flags));
     snapshot_put_u8(out, ep->type);
@@ -568,6 +576,14 @@ static int unix_snapshot(void *obj, struct SnapshotWriter *out) {
     snapshot_put_u64(out, ep->name.device);
     snapshot_put_u64(out, ep->name.inode);
     if (ep->name.length) snapshot_put_bytes(out, ep->name.bytes, ep->name.length);
+    snapshot_put_u16(out, ep->sock_flags); // version 1
+    int has_async = kernel_fasync_set_up(&ep->async); // version 2
+    snapshot_put_u8(out, (uint8_t)has_async);
+    if (has_async) {
+        uint8_t record[KERNEL_FASYNC_RECORD];
+        kernel_fasync_encode(&ep->async, record);
+        snapshot_put_bytes(out, record, sizeof(record));
+    }
 
     snapshot_put_u32(out, ep->queue_count);
     for (uint32_t idx = ep->head; idx && !out->error; idx = op.area->messages[idx - 1].next) {
@@ -605,9 +621,12 @@ typedef struct {
     KernelSocketLinger linger;
     KernelTimeval receive_timeout, send_timeout;
     KernelUnixName name;
+    uint16_t sock_flags;
+    int has_async;
+    GuestFileAsync async;
 } UnixSnapshotHeader;
 
-static int read_unix_header(SnapshotReader *in, UnixSnapshotHeader *h) {
+static int read_unix_header(SnapshotReader *in, uint32_t version, UnixSnapshotHeader *h) {
     *h = (UnixSnapshotHeader){0};
     h->old_ref = snapshot_get_u32(in);
     h->open_flags = snapshot_get_u32(in);
@@ -639,14 +658,22 @@ static int read_unix_header(SnapshotReader *in, UnixSnapshotHeader *h) {
         snapshot_get_bytes(in, h->name.bytes, h->name.length);
         h->name.bytes[h->name.length] = 0;
     }
+    if (version >= 1) h->sock_flags = snapshot_get_u16(in) & KERNEL_UNIX_SOCK_FLAGS;
+    if (version >= 2) h->has_async = snapshot_get_u8(in) != 0;
+    if (h->has_async) {
+        uint8_t record[KERNEL_FASYNC_RECORD];
+        snapshot_get_bytes(in, record, sizeof(record));
+        int error = in->error ? in->error : kernel_fasync_decode(record, 1, &h->async);
+        if (error) return error;
+    }
     return in->error;
 }
 
 static int unix_snapshot_restore(KernelSnapshotRestore *restore, uint32_t version, SnapshotReader *in,
                                  GuestFdResource *out) {
-    (void)version;
+    if (version > UNIX_SNAPSHOT_VERSION) return -LINUX_EINVAL;
     UnixSnapshotHeader h;
-    int error = read_unix_header(in, &h);
+    int error = read_unix_header(in, version, &h);
     if (error) return error;
     if (h.type != KERNEL_UNIX_STREAM && h.type != KERNEL_UNIX_DGRAM && h.type != KERNEL_UNIX_SEQPACKET)
         return -LINUX_EINVAL;
@@ -694,6 +721,7 @@ static int unix_snapshot_restore(KernelSnapshotRestore *restore, uint32_t versio
         if (h.state == KERNEL_TRANSPORT_CONNECTED && h.type != KERNEL_UNIX_DGRAM) ep->name = h.name;
         ep->shutdown = h.shutdown;
         ep->passcred = h.passcred;
+        ep->sock_flags = h.sock_flags;
         ep->error = h.error;
         ep->peercred = h.peercred;
         ep->peer_credentials = h.peer_credentials;
@@ -729,9 +757,9 @@ static int unix_snapshot_restore(KernelSnapshotRestore *restore, uint32_t versio
 }
 
 static int unix_snapshot_link(KernelSnapshotRestore *restore, uint32_t version, SnapshotReader *in, int fd) {
-    (void)version, (void)fd;
+    (void)fd;
     UnixSnapshotHeader h;
-    int error = read_unix_header(in, &h);
+    int error = read_unix_header(in, version, &h);
     if (error) return error;
     Instance *instance = restore->process->instance;
     if (!instance || !instance->unix_sockets) return -LINUX_ENODEV;
@@ -792,12 +820,17 @@ static int unix_snapshot_link(KernelSnapshotRestore *restore, uint32_t version, 
         }
         kernel_transport_enqueue(&op, ep, msg_index);
     }
+    // After the queue: the messages it restored are no news to the owner, as no SIGIO said so.
+    if (!error && h.has_async) {
+        kernel_fasync_restore_owner(restore->process->instance->processes, &h.async, 0);
+        ep->async = h.async;
+    }
     kernel_transport_end(&op);
     return error;
 }
 
 const KernelSnapshotFileKind kernel_unix_snapshot_kind = {
-    KERNEL_SNAPSHOT_FILE_UNIX, 0, unix_snapshot_restore, unix_snapshot_link,
+    KERNEL_SNAPSHOT_FILE_UNIX, UNIX_SNAPSHOT_VERSION, unix_snapshot_restore, unix_snapshot_link,
 };
 
 static void unix_close(void *obj) {
@@ -821,8 +854,17 @@ static int unix_socket_error(void *obj, int error) {
 
 // The endpoint's state is the instance's, under its area's lock (core/net/unix.c), and the
 // process's own under locals_lock or atomic: threads of a process use one socket at once.
+// An AF_UNIX socket sends its own signal-driven I/O (core/net/transport.c, kernel_transport_signal):
+// its endpoint, in the instance's memory as its open file description is, keeps the description's
+// owner, signal and O_ASYNC for every process that holds it.
+static void unix_async_state(void *obj, GuestFileAsync *state, unsigned fields) {
+    UnixFile *file = obj;
+    kernel_transport_async_state(file->view, file->ref, state, fields);
+}
+
 static const KernelFileOps unix_file_ops = {
     .scope = KSCOPE_INSTANCE,
+    .async_state = unix_async_state,
     .concurrent = 1,
     .after_fork = unix_after_fork,
     .fork_prepare = unix_fork_prepare,
@@ -891,7 +933,7 @@ static int read_address(const GuestSockets *sockets, uint64_t address, uint64_t 
 int kernel_unix_path_node(const KernelPath *path, uint32_t umask, int bind, KernelStat *status) {
     const KernelMount *mount = path->mount;
     if (bind) {
-        int error = kernel_files_mknod(path, MODE_SOCKET | (0777 & ~umask), 0);
+        int error = kernel_files_mknod(path, MODE_SOCKET | 0777, 0, umask);
         if (error) return error == -LINUX_EEXIST ? -LINUX_EADDRINUSE : error;
     }
     if (!mount->ops->stat) return -LINUX_ENOENT;
@@ -1548,8 +1590,14 @@ static int64_t get_option(UnixFile *file, const GuestSockets *sockets, const uin
     case LINUX_SO_RCVLOWAT:
         error = kernel_unix_get_option(file->view, file->ref, KERNEL_UNIX_OPTION_RCVLOWAT, &stored);
         break;
-    case LINUX_SO_REUSEADDR: case LINUX_SO_REUSEPORT: case LINUX_SO_KEEPALIVE: case LINUX_SO_BROADCAST: case LINUX_SO_DONTROUTE:
-    case LINUX_SO_OOBINLINE: case LINUX_SO_PRIORITY:
+    case LINUX_SO_DEBUG: case LINUX_SO_REUSEADDR: case LINUX_SO_KEEPALIVE: case LINUX_SO_BROADCAST:
+    case LINUX_SO_DONTROUTE: case LINUX_SO_OOBINLINE: case LINUX_SO_NO_CHECK: {
+        int flag = kernel_unix_sock_flag(file->view, file->ref, (unsigned)option, -1);
+        if (flag < 0) return flag;
+        value = flag;
+        break;
+    }
+    case LINUX_SO_REUSEPORT: case LINUX_SO_PRIORITY:
         value = 0;
         break;
     case LINUX_SO_PEERCRED: {
@@ -1591,16 +1639,28 @@ static int64_t set_option(UnixFile *file, const GuestSockets *sockets, const uin
     if (length < sizeof(value)) return -LINUX_EINVAL;
     if (guest_copy_in(sockets->memory, args[3], &value, sizeof(value))) return -LINUX_EFAULT;
     switch (option) {
-    case LINUX_SO_SNDBUF: case LINUX_SO_SNDBUFFORCE:
-        return kernel_unix_set_option(file->view, file->ref, KERNEL_UNIX_OPTION_SNDBUF, value);
-    case LINUX_SO_RCVBUF: case LINUX_SO_RCVBUFFORCE:
-        return kernel_unix_set_option(file->view, file->ref, KERNEL_UNIX_OPTION_RCVBUF, value);
+    case LINUX_SO_SNDBUF: return kernel_unix_set_option(file->view, file->ref, KERNEL_UNIX_OPTION_SNDBUF, value);
+    case LINUX_SO_RCVBUF: return kernel_unix_set_option(file->view, file->ref, KERNEL_UNIX_OPTION_RCVBUF, value);
+    // Past the maximum: CAP_NET_ADMIN in the initial user namespace (sock_setsockopt's capable()).
+    case LINUX_SO_SNDBUFFORCE: case LINUX_SO_RCVBUFFORCE:
+        if (!kernel_cred_capable(kernel_cred_current(), CAP_NET_ADMIN)) return -LINUX_EPERM;
+        return kernel_unix_set_option(file->view, file->ref,
+                                      option == LINUX_SO_SNDBUFFORCE ? KERNEL_UNIX_OPTION_SNDBUF_FORCE
+                                                                     : KERNEL_UNIX_OPTION_RCVBUF_FORCE,
+                                      value);
+    case LINUX_SO_DEBUG:
+        if (value && !kernel_cred_capable(kernel_cred_current(), CAP_NET_ADMIN)) return -LINUX_EACCES;
+        // fall through
+    case LINUX_SO_REUSEADDR: case LINUX_SO_KEEPALIVE: case LINUX_SO_BROADCAST: case LINUX_SO_DONTROUTE:
+    case LINUX_SO_OOBINLINE: case LINUX_SO_NO_CHECK: {
+        int flag = kernel_unix_sock_flag(file->view, file->ref, (unsigned)option, value != 0);
+        return flag < 0 ? flag : 0;
+    }
     case LINUX_SO_PASSCRED: return kernel_unix_set_option(file->view, file->ref, KERNEL_UNIX_OPTION_PASSCRED, value != 0);
     case LINUX_SO_RCVLOWAT:
         return kernel_unix_set_option(file->view, file->ref, KERNEL_UNIX_OPTION_RCVLOWAT,
                                       guest_socket_receive_low_water(value));
-    case LINUX_SO_REUSEADDR: case LINUX_SO_REUSEPORT: case LINUX_SO_KEEPALIVE: case LINUX_SO_BROADCAST: case LINUX_SO_DONTROUTE:
-    case LINUX_SO_OOBINLINE: case LINUX_SO_PRIORITY:
+    case LINUX_SO_REUSEPORT: case LINUX_SO_PRIORITY:
         return 0;
     default: return -LINUX_ENOPROTOOPT;
     }
@@ -1948,7 +2008,7 @@ static int service_snapshot_restore(const KernelUnixService *service, KernelProc
     if (!error) {
         in->position = body_pos;
         UnixSnapshotHeader h;
-        if (!read_unix_header(in, &h) && h.state == KERNEL_TRANSPORT_CONNECTED && h.old_peer) {
+        if (!read_unix_header(in, version, &h) && h.state == KERNEL_TRANSPORT_CONNECTED && h.old_peer) {
             RestoredUnix *self_kept = kernel_snapshot_object(&fake, unix_snapshot_key(h.old_ref));
             RestoredUnix *peer_kept = kernel_snapshot_object(&fake, unix_snapshot_key(h.old_peer));
             if (self_kept && peer_kept) {
@@ -1965,7 +2025,7 @@ static int service_snapshot_restore(const KernelUnixService *service, KernelProc
         // Advance `in` to the end of this unix record.
         in->position = body_pos;
         UnixSnapshotHeader skip_h;
-        if (!read_unix_header(in, &skip_h)) {
+        if (!read_unix_header(in, version, &skip_h)) {
             uint32_t qcount = snapshot_get_u32(in);
             for (uint32_t i = 0; i < qcount && !in->error; ++i) {
                 uint32_t rem = snapshot_get_u32(in);

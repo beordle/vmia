@@ -132,10 +132,6 @@ fail  mmap12  -- baseline 2026-12-04: TFAIL: pen dev pagemap failed: ENOENT (N)
 fail  mmap18  -- baseline 2026-12-04: TFAIL: Child: killed by SIGSEGV
 fail  mmap20  -- baseline 2026-12-04: TFAIL: mmap() is successful, but it should have failed: EACCES (N)
 fail  mprotect01  -- baseline 2026-12-03: TBROK: mmap failed
-fail  mq_notify01  -- baseline 2026-12-04: TBROK: mq_open(/test_mqueue_3,N,N,N) failed: ENOSYS (N)
-fail  mq_notify02  -- baseline 2026-12-04: TFAIL: mq_notify(N, &(test->sevp)) expected EINVAL: ENOSYS (N)
-fail  mq_timedreceive01  -- baseline 2026-12-04: TBROK: mq_open(/test_mqueue_3,N,N,N) failed: ENOSYS (N)
-fail  mq_timedsend01  -- baseline 2026-12-04: TBROK: mq_open(/test_mqueue_3,N,N,N) failed: ENOSYS (N)
 fail  mremap07  -- baseline 2026-12-04: TBROK: Cannot parse kernel .config
 fail  mseal01  -- baseline 2026-12-04: syscall(N) __NR_mseal not supported on your arch
 fail  mseal02  -- baseline 2026-12-04: syscall(N) __NR_mseal not supported on your arch
@@ -164,7 +160,6 @@ fail  posix_fadvise03  -- baseline 2026-12-04: TFAIL: unexpected return value - 
 fail  posix_fadvise03_64  -- baseline 2026-12-04: TFAIL: unexpected return value - N : ENOSYS, advise N - expected N
 fail  posix_fadvise04  -- baseline 2026-12-04: TFAIL: unexpected return value - N : ENOSYS - expected N
 fail  posix_fadvise04_64  -- baseline 2026-12-04: TFAIL: unexpected return value - N : ENOSYS - expected N
-fail  prctl01  -- baseline 2026-12-04: TFAIL: prctl(PR_GET_PDEATHSIG) failed: EINVAL (N)
 fail  prctl02  -- baseline 2026-12-04: TFAIL: prctl() succeeded unexpectedly
 fail  prctl08  -- baseline 2026-12-04: TFAIL: Min prctl(PR_GET_TIMERSLACK) expected N got N
 fail  prctl10  -- baseline 2026-12-04: TFAIL: prctl(PR_SET_TSC, tc->read_stat) failed: EINVAL (N)
@@ -232,7 +227,6 @@ fail  settimeofday02  -- baseline 2026-12-04: TFAIL: settimeofday(&tc->tv, NULL)
 flaky  shmctl01  -- 2026-12-06: it reads shm_nattch once its children show S in /proc/PID/stat, which a signal clears only once the child runs (Linux: as the sender wakes it), so it may count children that have not yet shmdt
 fail  shmctl05  -- 2026-12-06: remap_file_pages is not implemented (ENOSYS), not System V
 fail  sigsuspend01  -- baseline 2026-12-04: timeout
-fail  socket01  -- baseline 2026-12-04: TFAIL: expected EINVAL(N): ESOCKTNOSUPPORT (N)
 fail  socketpair01  -- baseline 2026-12-04: TFAIL: expected EINVAL(N): EAFNOSUPPORT (N)
 fail  sockioctl01  -- baseline 2026-12-04: TFAIL: invalid option buffer ; returned -N (expected -N), errno ENOTTY (expected N)
 fail  splice01  -- baseline 2026-12-04: TBROK: splice(fd_in, pipe) failed: EINVAL (N)

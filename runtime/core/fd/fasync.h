@@ -50,6 +50,17 @@ int kernel_fasync_on(GuestFdTable *table, int fd);
 // The same of an open file the caller holds a reference to (guest_fd_acquire).
 int kernel_fasync_file_on(GuestFileDescription *file);
 void kernel_fasync_update(GuestFileAsync *state, const GuestFileAsync *values, unsigned fields);
+// A core object's subscription in its snapshot record: whether there is one to save (anything set
+// but the defaults), and the record of one, which this layer owns as bytes for the object's
+// snapshot code to carry (snapshot_put_bytes, snapshot_get_bytes): O_ASYNC, the owner's type and
+// the signal, a byte each; the owner, the descriptor, the owner's uid and euid, 4 bytes each; the
+// owner's identity, 8 bytes, which a pipe's record before version 4 has not
+// (KERNEL_FASYNC_RECORD_OLD). Little-endian, as the snapshot's numbers. The decode checks what it
+// read: -EINVAL for a record no fcntl could have made.
+enum { KERNEL_FASYNC_RECORD = 27, KERNEL_FASYNC_RECORD_OLD = 19 };
+int kernel_fasync_set_up(const GuestFileAsync *async);
+void kernel_fasync_encode(const GuestFileAsync *async, uint8_t out[KERNEL_FASYNC_RECORD]);
+int kernel_fasync_decode(const uint8_t *in, int identity, GuestFileAsync *async);
 // A restored subscription can only name an owner that survived in its guest namespace.
 void kernel_fasync_restore_owner(struct KernelProcessTable *table, GuestFileAsync *owner, int legacy);
 

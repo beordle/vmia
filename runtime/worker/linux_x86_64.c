@@ -3541,6 +3541,7 @@ static void enter_worker_cage(const RunSpec *spec, int restore) {
         return;
     }
     dir_fs_set_broker(&linux_dir_fs_broker);
+    host_file_set_reopen_broker(linux_broker_reopen);
     linux_broker_set_caged(1);
     if (linux_syscall_filter_install_worker(0))
         fail("cannot install worker seccomp cage (--debug no-seccomp or --unsafe runs without it)");

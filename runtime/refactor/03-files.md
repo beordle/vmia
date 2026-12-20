@@ -245,7 +245,7 @@ int (*host_mapping)(void *obj, HostMapSource *out);         // 阶段 4e 的 mem
 - 用到上限的地方改为读表：`poll` 的 `nfds` 超过软限制是 `EINVAL`（`do_sys_poll`）；`select` 把 `nfds` 截到表现在的大小（`fdt->max_fds`），集合按 `nfds` 分配，不再是栈上的 4096 位；`epoll_wait` 一次最多收 4096 个事件（少于要的是任何一次等待都可能的结果）；`close_range` 只走开着的描述符；`SCM_RIGHTS` 在途数以发送者的软限制为界（`ETOOMANYREFS`）：按 Linux 的 `too_many_unix_fds`，非特权发送者的用户已经在途的数**超过**软限制才拒绝，这条消息自己带的在检查之后才计入，所以软限制 0 的进程（OpenSSH 的 `{0, 0}`）还能发出一条带描述符的消息，下一条才拒绝，软限制 1 时一条消息带两个也能发。原先按“已在途加这条的数超过软限制”拒绝，软限制 0 时一个也发不出，软限制 1 时一条带两个的也被拒（`core/net/unix.c` 的 `attach_rights`；测试：`tests/linux/nofile_inherit.c` 的 `rights`，降到 uid 65534 后 `{0, 0}` 发一个、`{1, 1}` 一条发两个都成，再发一个是 `ETOOMANYREFS`）。
 - 别的进程的 `/proc/PID/fd` 经它的宿主进程的中继列出（`core/task/remote.c` 的 `KERNEL_REMOTE_FD_LIST`），一次最多一个传输块（`KERNEL_TRANSFER_BLOCK`，4096 个号）；原先只问一次，列到 4096 个就停了。现在从上一批最后一个号的下一个接着问，直到一批没装满（`procfs.c` 的 `descriptor_entries`）。
 - `/proc/PID/status` 的 `FDSize` 是表现在的大小，`/proc/PID/limits` 的 "Max open files" 是进程的限制（它设过的，否则实例的）。`/proc/PID` 下的 inode 号由 `pid << 16 | what` 改为 `pid << 32 | what`，因为描述符链接和 fdinfo 的号要放得下 `1 << 20` 个描述符。
-- 快照：进程表一节的第 10 版带着每个记录的资源限制（`rlimits`，`rlimits_set` 的每一位一对软、硬）和实例的 `RLIMIT_NOFILE`（`snapshot_process_table.c`）；没有设过限制、实例也没有调用者限制的快照仍写第 9 版。恢复时实例的和每个进程的 `RLIMIT_NOFILE` 都截到恢复者的调用者的硬限制（`snapshot.c` 的 `clamp_nofile`）：客体不能借快照把硬限制提过 worker 自己的。描述符表的软限制（快照里本来就有）不超过记录的硬限制，表按记录重设（`finish_nofile`）。第 9 版及更早的快照没有这些，限制是恢复者的调用者的（软限制来自描述符表，不低于它）。原先恢复后硬限制是 524288（`GUEST_FD_DEFAULT_HARD`），而不是进程原来的。硬限制 0 和软限制 0 都照原样恢复：LIMITS 一节的 0 是限制，不是“没有这一节”（`RestoreState.has_limits`）；原先 `{0, 0}` 的快照恢复时被当作损坏拒绝，`{0, 5}` 恢复成 `{5, 5}`（测试：`snapshot.c` 的 `limits-zero`，`shadow-snapshot-limits-zero`）。测试：`tests/linux/snapshot.c` 的 `limits`（check L，`snapshot-limits-native`、`shadow-snapshot-limits`、`shadow-snapshot-limits-lower`：在 `ulimit -n 200` 下恢复），`tests/core/test_snapshot_process_table.c` 的 `check_limits`。快照的写入和预检（`session_format.c`、`preflight.c`）不再有按 `GUEST_FD_LIMIT` 定长的栈数组：每个成员的描述符引用按记录的顺序增长，重复的描述符号用一个位图拒绝。
+- 快照：进程表一节的第 13 版带着每个记录的资源限制（`rlimits`，`rlimits_set` 的每一位一对软、硬）和实例的 `RLIMIT_NOFILE`（`snapshot_process_table.c`）；没有进程设过限制的快照仍写更早的版本（最多第 12 版，看别的内容）。恢复时实例的和每个进程的 `RLIMIT_NOFILE` 都截到恢复者的调用者的硬限制（`snapshot.c` 的 `clamp_nofile`）：客体不能借快照把硬限制提过 worker 自己的。描述符表的软限制（快照里本来就有）不超过记录的硬限制，表按记录重设（`finish_nofile`）。第 12 版及更早的快照没有这些，限制是恢复者的调用者的（软限制来自描述符表，不低于它）。原先恢复后硬限制是 524288（`GUEST_FD_DEFAULT_HARD`），而不是进程原来的。硬限制 0 和软限制 0 都照原样恢复：LIMITS 一节的 0 是限制，不是“没有这一节”（`RestoreState.has_limits`）；原先 `{0, 0}` 的快照恢复时被当作损坏拒绝，`{0, 5}` 恢复成 `{5, 5}`（测试：`snapshot.c` 的 `limits-zero`，`shadow-snapshot-limits-zero`）。测试：`tests/linux/snapshot.c` 的 `limits`（check L，`snapshot-limits-native`、`shadow-snapshot-limits`、`shadow-snapshot-limits-lower`：在 `ulimit -n 200` 下恢复），`tests/core/test_snapshot_process_table.c` 的 `check_limits`。快照的写入和预检（`session_format.c`、`preflight.c`）不再有按 `GUEST_FD_LIMIT` 定长的栈数组：每个成员的描述符引用按记录的顺序增长，重复的描述符号用一个位图拒绝。
 
 **宿主描述符。** Linux worker 里一个开着宿主文件的客体描述符占一个宿主描述符，宿主进程的上限是 broker 提到的硬限制；`--debug window=` 让几个客体进程共一个宿主进程时，它们共用这个上限，所以单个客体进程未必能开到自己的软限制，这时是 `EMFILE` 或 `ENFILE`。实例共享的表（tmpfs 描述、对象、broker 的持有）另有容量，见 `instance_limits.h`。
 
@@ -365,7 +365,7 @@ int64_t kernel_path_resolve(KernelTask *task, int dirfd, uint64_t path_address, 
 | `sys_statfs` | 经 `abi->encode_statfs` 编码 | `statfs`，**针对目标路径**（mac 现在用的是 cwd，891 行） |
 | `sys_readlinkat` | 结果截断不加终止符。`/proc/self/exe`、`/proc/self/fd/N` 由 procfs 自己实现，后者用文件的 `ops->describe` | `readlink` |
 | `sys_mkdirat` | 应用 umask | `mkdir` |
-| `sys_mknodat` | 应用 umask；普通文件模式改走 `open(O_CREAT|O_EXCL)`（mac 现在返回 `EPERM`）；FIFO 交给文件系统；字符设备和块设备返回 `EPERM` | `mknod` |
+| `sys_mknodat` | 普通文件模式改走 `open(O_CREAT|O_EXCL)`；FIFO、套接字交给文件系统；字符设备和块设备要 `CAP_MKNOD`（0:0 的字符设备是 overlayfs 的 whiteout，不要），文件系统能存设备号时成功（tmpfs，第 15 节），否则 `EPERM`。umask 由 core 扣掉，或交给记 ACL 的文件系统（`KernelFsOps.posix_acl`） | `mknod` |
 | `sys_unlinkat` | 标志校验 | `unlink` |
 | `sys_renameat2` | 标志校验；两端不在同一个挂载返回 `EXDEV` | `rename` |
 | `sys_linkat` | 标志校验；两端不在同一个挂载返回 `EXDEV` | `link` |
@@ -821,6 +821,145 @@ macOS 的实现返回两个宿主管道 fd 包成的流对象（取自 `pipe_gue
 - 封印状态是对象的属性：在 `KernelFileOps` 增加 `get_seals`、`add_seals`，`sys_fcntl` 调用它们；写、截断、可写共享映射时的检查放在对象自己的 `write`、`ftruncate`、`host_mapping` 实现里。`darwin_guest.c:1240-1241` 的全局封印表改为对象的私有数据。
 
 **完成标准。** `PIPE`、`MEMFD_CREATE` 及 socket 类之外的所有枚举项删除。
+
+### `splice` 和 `tee`
+
+`core/fd/sys_file.c` 的 `sys_splice`、`sys_tee`，每个宿主共用，和 `sendfile`、`copy_file_range` 用同一个拷贝引擎 `copy_between`（`copy_parking` 在写管道、终端要等空间时停下，`copy_positions` 持有没有偏移的一端的位置锁）。管道不再是"一读一写"之外的东西，而是多了三个文件操作（`KernelFileOps.pipe_peek`、`pipe_drop`、`pipe_room`，`core/fd/fd_table.h`），两种管道实现各一份：实例共享的管道（`core/event/shared_pipe.c`，在实例的 FIFO 锁下）和进程内的管道（`core/event/pipe.c`，在环的锁下）；它们都调 `KernelPipeData` 一层的 `kernel_pipe_peek`、`kernel_pipe_room`。有这三个操作的文件就是 splice 意义上的管道（Linux 的 `get_pipe_info`）。
+
+拷贝的两端（`CopyEnd`）多了两件事：
+
+- `take`：源是管道时，字节先看（peek）、写出去以后才从管道取走（`COPY_PEEK_DROP`），写短了，没写出去的仍在管道里，和 Linux 搬动管道缓冲区的结果相同；`tee` 只看不取（`COPY_PEEK`），后续的块从已拷的字节之后看。源不是管道又不能退回（套接字、终端）而目标是管道时，每块先问管道的空间（`copy_bound`），只读这么多，与 Linux 读进管道空闲缓冲区一样，读出来的字节总能放下。
+- `wait`：管道一端只在还没拷任何东西时等一次数据或空间（`COPY_WAITS_FIRST`），`SPLICE_F_NONBLOCK` 或管道自己的 `O_NONBLOCK` 时不等（`COPY_NO_WAIT`；两个管道之间任一端的 `O_NONBLOCK` 都算，同 Linux 的 `do_splice`）；另一端照它自己的读写那样等（`COPY_WAITS`）。
+
+等待复用 `core/event/pipe.c` 的阻塞传输：`kernel_file_transfer` 把读、写、看、问空间四种操作（`KernelFileTransfer`）放进同一个"试一次，`EAGAIN` 就挂在文件的等待队列上，能停下（park）就停下、否则放开进程锁睡"的循环里，`kernel_file_read`、`kernel_file_write` 只是它的两个特例。停下时调用保留两端的文件（等的可能是源管道的队列）。
+
+锁：`splice`、`tee` 和 `sendfile` 一样是 `FILE` 类、`BLOCK`（`core/syscall_table.c`），睡眠时经 `KernelBlockHooks` 放开进程锁。
+
+两个同类管道之间（`tee` 总是如此，`splice` 两端都是管道时）不走"看、写、取"三步，而是像 Linux 的 `link_pipe`、`splice_pipe_to_pipe`：先像管道端那样等源里有数据、再等目标有空间（`copy_linked`），然后一次 `KernelFileOps.pipe_link` 在两个管道的锁下按缓冲区复制（`tee`）或搬走（`splice`），数据层是 `kernel_pipe_link`。这样源的另一个读者、目标的另一个写者插不到"看到"和"搬走"之间：之前 `tee` 的第二块从"已拷字节之后"看，读者在两块之间取走数据时，目标里就缺了一段（`tests/linux/copy.c` 的 `tee beside a reader`，旧 worker 每次都有一百多处断口）。等完以后被别人抢先（`EAGAIN`）就再等一轮，与 Linux 在 prep 之后再 prep 相同。锁：实例共享的管道全在实例的 FIFO 锁下，一次拿到两个；进程内的环按地址顺序拿两把环锁（第 5 级，别的路径不会同时持两把）。两类管道之间（进程内的 FIFO 和共享管道）没有共同的锁序，仍走三步；客体 `pipe()` 建的都是共享管道。
+
+管道的一次 `read`、`write` 不再被 64 KiB 的流分块截短：`guest_stream_limit` 取管道当前容量（`pipe_capacity(obj, 0)`）和分块中较大的，`F_SETPIPE_SZ` 扩大的管道一次读能拿走全部（Linux 的 `pipe_read`；`copy.c` 的 `large pipe`）。
+
+检查和错误按 Linux：`len` 为 0 返回 0；未知标志 `EINVAL`；管道一端给了偏移 `ESPIPE`；读端只写、写端只读 `EBADF`；两端都不是管道、同一个管道两端、目录、没有 `pread`/`pwrite` 的文件给了偏移、`O_APPEND` 的目标、偏移加长度越过 `INT64_MAX`（`rw_verify_area`）都是 `EINVAL`。检查 U 的 gVisor `splice_test`。
+
+没有做的：
+
+- 管道和普通文件、套接字之间的 `splice` 仍是"看、写出、再取走"：写普通文件可能要停下（park），不能在管道锁里做。同一个管道另有读者并发读时，两边可能读到同样的字节（Linux 在整个 splice 中持睡眠锁 `pipe_lock`）。问空间和写入之间另有写者时，从套接字读出而管道放不下的字节会丢。两类管道之间同样。
+- `vmsplice` 没有做；`RLIMIT_FSIZE` 没有实施（`SpliceTest.FromPipeMaxFileSize` 期待 `EFBIG`，worker 下写了进去；`write`、`truncate`、`fallocate` 同样）。
+- 只在 Linux x86-64 worker 上跑过 gVisor 的用例；其他宿主编译通过，没有运行。
+
+### `sendfile` 读到文件末尾
+
+`sendfile` 的源是普通文件时，读短了不算结束：`copy_between` 一直读到某次读不到东西，和 Linux 的
+`splice_direct_to_actor` 一样（同一个文件拷给自己时，它边读边长，gVisor 的 `SendFileToSelf`）。源是
+管道、套接字、终端时，短读仍然结束拷贝，免得在已经拷了东西之后再等。负的长度是 `EINVAL`
+（`rw_verify_area`），目录作源是 `EINVAL`（它没有 `splice_read`），不是读目录的 `EISDIR`。
+
+### 停下的调用拿着它的文件（`kernel_call_file_*`，`core/fd/sys_file.h`）
+
+可以停下（`KERNEL_PARK`，`core/event/park.h`）再从头运行的调用，第二次运行用的是第一次找到的打开文件，
+不再按描述符号找：中间另一个线程 `close` 了这个号、甚至把号给了别的文件，都不改变这次调用作用的对象，
+和 Linux 的 `fdget` 在整个调用期间持有 `struct file` 一样。`kernel_call_file_use(task, table, fd, which, &file)`
+取文件（`which` 0 是唯一的或拷贝的源，1 是拷贝的目标），停下时 `kernel_call_file_park`／`kernel_call_file_keep`
+把引用交给停车（`kernel_park_keep`，按 `which` 的标签），再运行时 `kernel_park_reclaim` 拿回来；调用结束、
+信号打断或进程退出时停车放掉引用。`read`、`write`、`readv`、`writev`（`core/syscall.c`）、`ioctl`、
+`sendfile`、`copy_file_range`、`splice`、`tee` 都走它，原来各自的 `park_close_file`、`ioctl_park_tag` 删掉了。
+
+### 写和改长度去掉特权位（`removes_privs`）
+
+普通文件被写、或长度被改（`truncate`、`ftruncate`、让文件变长的 `fallocate`）时，调用者没有 `CAP_FSETID`，
+set-user-ID 位去掉，有组执行位时 set-group-ID 位也去掉（`kernel_mode_without_privs`，`core/task/cred.h`；
+`chown` 用同一条规则），按 Linux 的 `file_remove_privs` 和 `ATTR_KILL_SUID`。
+
+谁来做，看文件系统（`KernelFileOps.removes_privs`）：
+- **文件系统自己做**（tmpfs）：在写和改长度的同一次修改里、持着 `chmod` 也要拿的锁改模式，相当于 Linux 在
+  inode 锁下做。这样旁边的 `chmod` 不会被覆盖或丢掉；之前是 core 先 `stat` 再 `chmod`，中间的 `chmod` 会被
+  旧模式写回。调用者取自 `kernel_cred_current()`；core 自己发起、没有调用者的修改（恢复快照等）保留这些位。
+- **core 做**（宿主的文件）：改长度成功后从 `stat` 算出新模式，经 `chmod` 写回（`sys_file.c` 的
+  `remove_privs`）。宿主的模式由宿主排序，core 没法在同一步改；文件系统拒绝这次 `chmod` 时位留着。写不去：
+  每次写多一次 `stat`（宿主文件还要读属主记录）太贵；宿主进程没有 `CAP_FSETID` 时宿主自己会去掉宿主上的位，
+  但这是 worker 在宿主上的身份，不是客体调用者的，有 `CAP_FSETID` 的客体也会被去掉。
+
+检查：`tests/linux/cred.c` 的 `remove-privs`（宿主目录，改长度）和 `remove-privs-tmpfs`（`/dev/shm`，加上写），
+本机与 worker 一致；改之前 worker 在 tmpfs 的写上失败。
+
+### `statx` 的挂载号和 `STATX_ATTR_MOUNT_ROOT`
+
+路径解析在 `KernelPath.mount_root` 记下走到的是不是所在挂载的根（剩余路径为空），`statx` 按路径查时报
+`STATX_MNT_ID`（`KernelMount.mountinfo_id`，和 `/proc/self/mountinfo` 的编号相同）和
+`STATX_ATTR_MOUNT_ROOT`。它跟着挂载走，不跟着文件：bind 挂载的源在原处不是根。按描述符查见下一节。
+
+### 打开的文件记得它的挂载（`GuestFdResource.mount_id`）
+
+Linux 的 `struct file` 带着 `f_path`（挂载和目录项），打开时定下，之后不变：`statx(fd, "", AT_EMPTY_PATH)`
+的 `stx_mnt_id`、`/proc/PID/fdinfo` 的 `mnt_id:`、`RESOLVE_NO_XDEV` 对魔术链接的判断都读它，懒卸载
+（`MNT_DETACH`）后的挂载也因为文件还引用它而留着。
+
+这里打开的文件描述（`GuestFdResource`）记下 `mount_id`（经过的挂载的 `KernelMount.mountinfo_id`）和
+`mount_root`（是不是该挂载的根）。规则：
+
+- **只在一处定下。** 凡是走路径的打开（`open_resolved_link` 的三条路：逐级、整条路径、`open_tree`；
+  `O_TMPFILE`）成功后调用 `kernel_path_stamp`，记下 `KernelPath` 的挂载身份。下层（overlay 的
+  `KernelMount.fallback`）打开的文件记上层的挂载，和 Linux 的 overlayfs 一样；魔术链接（`KernelPath.magic`）
+  打开的是它指向的文件，不改写；procfs 经 `/proc/PID/fd/N` 重新打开（`KernelFileOps.reopen`）得到的新描述
+  沿用原文件的。别的进程经 `SCM_RIGHTS` 送来、在这里按挂载重新接手的文件（`kernel_files_adopt*`）记接手
+  的挂载；快照自己重建的文件记它所在的文件系统的挂载（tmpfs 文件记该 tmpfs 的挂载，映像文件记根挂载）。
+  单元测试里模拟打开的辅助函数也同样调用 `kernel_path_stamp`。
+- **只在一处查。** `kernel_files_file_mount` 按 `mount_id` 找挂载表项（同号时取没有卸下的那个，和
+  `kernel_path_mount` 一样）；`mount_id` 为 0 的文件才按 `KernelFsOps.owns` 问哪个挂上的文件系统认领它。
+  这类文件有两种：没有文件系统的（管道、socket、匿名文件，没人认领），和不经本进程的路径打开的文件
+  系统文件：别的进程经 `SCM_RIGHTS` 送来、经实例的存储视图接手的 tmpfs 文件（Linux 的文件带着发送方
+  的挂载，它可能不在接收方的命名空间里）、`TIOCGPTPEER` 打开的伪终端副本。所以 `owns` 的范围和
+  `describe_file` 一致：tmpfs 认领它自己的文件（同一存储、同一挂载），devfs 认领设备、伪终端和它的存储
+  （`/dev/shm`）里的文件。认领不靠探测（不去试 `node_of`）。目录描述符取节点（`directory_of`）、`/proc/PID/fd` 的
+  路径（`kernel_files_describe_file_mount`）、跨进程传文件的挂载键（`kernel_files_mount_key`）、`execve`
+  的 `nosuid`（`kernel_files_mount_flags`）、Darwin 的卷信息都经它，先问该挂载的文件系统，再问它的下层。
+  之前这些地方各自扫一遍挂载表、逐个问 `owns`，并且只有经 bind 挂载打开时才记一个 `bind_mount_id`。
+- **挂载跟着文件活。** 卸下的挂载在工作目录、根或任何打开的文件还引用它时留在表里
+  （`purge_detached`，`kernel_files_has_mount_fd`），不再只限 bind 挂载；`fork` 把这样的实例挂载一并带给子
+  进程（启动时的挂载表项本来就整份复制）。不带 `MNT_DETACH` 的卸载在本进程有文件引用时是 `EBUSY`（bind
+  挂载；其他类型由 `KernelFsType.busy` 在实例范围判断）。
+
+`statx` 经魔术链接（`/proc/self/fd/N`）查时报它指向的文件的位置，不是 procfs 的。
+
+检查：`tests/linux/file_mount.c`（L，`shadow-file-mount`）：根文件系统、tmpfs 和它的 bind 挂载上的文件，
+描述符和路径的 `stx_mnt_id` 一致、bind 的不是源的、挂载根的 `STATX_ATTR_MOUNT_ROOT`、`fdinfo` 的
+`mnt_id:`、魔术链接，以及 bind 和 tmpfs 各自懒卸载之后（含 `fork` 出的子进程）仍是原来的挂载。本机与
+worker 一致；改之前 worker 按描述符查时不报挂载号。
+
+没有做：文件只记挂载，不记目录项。文件的名字仍由各文件系统自己记（`KernelFsOps.describe_file`：宿主
+文件系统记宿主路径，tmpfs 的节点记父节点），所以 `rename` 之后 `/proc/self/fd` 的路径对不对取决于文件系
+统；inotify 需要的"文件在哪个目录、叫什么名字"仍要在这之上建。快照不记 `mount_id`：按路径保存的文件恢复
+时重新打开，自然得到挂载；经 bind 挂载打开的 tmpfs 文件恢复后记成该 tmpfs 自己的挂载。路径解析里对缺失目录的
+字面回退（`fallback_may_hold`）是挂载点下没有目录时的需要，与文件的挂载无关，没有动。
+
+### 魔术链接打开新的打开描述（`open_link_target`，`core/fs/procfs.c`）
+
+Linux 里打开 `/proc/PID/exe`、`/proc/PID/fd/N` 是沿链接走到它的 `struct path`，再 `do_dentry_open` 一个
+**新的** `struct file`：文件位置、状态标志各自独立。原来这里把链接指向的打开描述本身（`.existing`）交回
+去，于是两次打开 `/proc/self/exe` 共用一个文件位置：第二次读从第一次读完的地方开始（复制自己的程序
+读到 0 字节，再 `execve` 它得 `ENOEXEC`），`/proc/self/fd/N` 打开的宿主文件也一样。
+
+现在 procfs 的 `open_link_target` 先问文件自己的 `KernelFileOps.reopen`（从同一个对象打开一个新的打开描
+述，带新的标志），挂载号和是否挂载根照抄；socket 没有新的打开可言，仍得 `O_PATH` 一样的描述；没有
+`reopen` 的文件退回原来的共用。`/proc/PID/exe` 带 `O_NOFOLLOW` 打开得到链接本身，仍是共用。
+
+宿主文件的 `reopen`（`host/posix/host_file.c` 的 `reopen_file`，原来只给无名管道用）对普通文件和管道都打开
+宿主的 `/proc/self/fd/<fd>`：宿主内核做的正是 Linux 自己的那一步，权限也照它的规则（只读打开的文件不能
+借此以写方式打开）。属主记录、`read_owner`、挂载前缀随新描述复制；普通文件去掉 `O_CREAT`、`O_EXCL`。
+worker 被关进笼子而自己不开路径时（没有 Landlock，45-sandbox.md），这一步由 broker 做（`BIO_REOPEN`）。
+目录、设备和其它类型答 `ENOSYS`，退回共用。macOS 和 Windows 没有 `reopen`，仍共用（与以前相同）。
+
+check L 的 `shadow-file-mount` 测 `exe-new-description`、`fd-link-new-description`。
+
+### 目录的 `getdents`、procfs 的 `lseek`
+
+`getdents` 的长度按 `unsigned int` 读，超过 `INT32_MAX` 是 `EINVAL`；缓冲区可写的前缀为 0 是 `EFAULT`，放不下
+一个条目而缓冲区本来更大（只是后面不可写）也是 `EFAULT`，和 Linux 的 `filldir` 一样。procfs 的生成文件
+`SEEK_END` 是 `EINVAL`（`seq_lseek`），目录的 `SEEK_END` 按大小 0 算（`generic_file_llseek`）。
+
+### 描述符关闭时的 `flush`
+
+`KernelFileOps.flush` 对应 Linux 的 `f_op->flush`：每关掉一个描述符就调用一次，不论这个打开描述还有没有别的描述符或进程引用它（`close` 只在最后一个引用走时调用）。`fd_table.c` 里关描述符的三处（`close`、`dup2` 覆盖、`exec` 的 `CLOEXEC`）都经过 `descriptor_closed`，它先放掉这个进程在该文件上的记录锁（POSIX 锁在任何一次关闭时都放，原来就是这样），再调 `flush`。目前只有 POSIX 消息队列用它：登记了 `mq_notify` 的进程关掉队列的任何一个描述符，登记就撤销（28-sysv-ipc.md 5.3）。
 
 ## 收尾：删除 `GuestOperation`（阶段 4 之后）
 

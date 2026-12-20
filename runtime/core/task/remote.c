@@ -6,6 +6,7 @@
 #include "core/event/kernel_lock.h"
 #include "core/fd/fd_table.h"
 #include "core/fd/files.h"
+#include "core/fs/kernfs.h"
 #include "core/instance/instance.h"
 #include "core/mm/mm.h"
 #include "core/task/ptrace.h"
@@ -160,7 +161,39 @@ int64_t kernel_remote_fd_list(KernelTask *task, int32_t pid, int first, int32_t 
     return kernel_remote_call(task, &request, NULL, fds, cap);
 }
 
+int64_t kernel_remote_proc_file(KernelTask *task, int32_t pid, unsigned what, uint64_t offset, void *out,
+                                size_t capacity) {
+    if (!task || !out || !capacity) return -LINUX_EINVAL;
+    size_t cap = capacity < KERNEL_TRANSFER_BLOCK ? capacity : KERNEL_TRANSFER_BLOCK;
+    uint32_t kind = what;
+    KernelRemoteRequest request = {.answerer = KERNEL_REMOTE_MEMORY, .op = KERNEL_REMOTE_PROC_FILE,
+                                   .target = pid, .address = offset, .length = cap, .size = sizeof(kind)};
+    return kernel_remote_call(task, &request, &kind, out, cap);
+}
+
 // ---- The relay ----------------------------------------------------------------------------------
+
+// Bytes [request->address, + request->length) of `process`'s private /proc file, into `bytes`.
+static int64_t proc_file_piece(KernelProcess *process, const KernelRemoteRequest *request, unsigned char *bytes,
+                               size_t *out) {
+    uint32_t what;
+    if (request->size != sizeof(what)) return -LINUX_EINVAL;
+    memcpy(&what, bytes, sizeof(what));
+    char *data;
+    size_t length;
+    int error = kernel_procfs_private(process, what, &data, &length);
+    if (error) return error;
+    size_t piece = 0;
+    if (request->address < length) {
+        piece = length - (size_t)request->address;
+        if (piece > request->length) piece = (size_t)request->length;
+        if (piece > KERNEL_TRANSFER_BLOCK) piece = KERNEL_TRANSFER_BLOCK;
+        memcpy(bytes, data + request->address, piece);
+    }
+    free(data);
+    *out = piece;
+    return (int64_t)piece;
+}
 
 // The requests for the memory of process `pid`, which is the relay's: its own, or a vfork child's
 // that runs in it.
@@ -198,6 +231,8 @@ static void serve_for(KernelProcessTable *table, KernelTask *relay, int64_t host
                 out = strlen((char *)bytes) + 1;
                 result = (int64_t)(out - 1);
             }
+        } else if (request.op == KERNEL_REMOTE_PROC_FILE) {
+            result = proc_file_piece(process, &request, bytes, &out);
         } else if (request.op == KERNEL_REMOTE_FD_LIST) {
             size_t max_n = (request.length < KERNEL_TRANSFER_BLOCK ? request.length : KERNEL_TRANSFER_BLOCK) /
                            sizeof(int32_t);

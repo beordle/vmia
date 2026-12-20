@@ -1,6 +1,7 @@
 // Credentials and Linux's permission rules (cred.h).
 
 #include "core/task/cred.h"
+#include "core/fs/posix_acl.h"
 #include "core/linux_errno.h"
 
 #include <stdlib.h>
@@ -154,6 +155,11 @@ int kernel_cred_setreuid(KernelCredentials *cred, uint32_t ruid, uint32_t euid, 
 }
 
 int kernel_cred_setresuid(KernelCredentials *cred, uint32_t ruid, uint32_t euid, uint32_t suid, uint32_t root) {
+    // A call that changes nothing changes nothing, the filesystem id included (Linux 6.3's
+    // __sys_setresuid checks for it first).
+    if ((ruid == KEEP || ruid == cred->uid) && (euid == KEEP || (euid == cred->euid && euid == cred->fsuid)) &&
+        (suid == KEEP || suid == cred->suid))
+        return 0;
     int capable = kernel_cred_effective_cap(cred, KERNEL_CAP_SETUID);
     const uint32_t wanted[3] = {ruid, euid, suid};
     for (int index = 0; index < 3; ++index)
@@ -196,6 +202,9 @@ int kernel_cred_setregid(KernelCredentials *cred, uint32_t rgid, uint32_t egid) 
 }
 
 int kernel_cred_setresgid(KernelCredentials *cred, uint32_t rgid, uint32_t egid, uint32_t sgid) {
+    if ((rgid == KEEP || rgid == cred->gid) && (egid == KEEP || (egid == cred->egid && egid == cred->fsgid)) &&
+        (sgid == KEEP || sgid == cred->sgid))
+        return 0; // as setresuid
     int capable = kernel_cred_effective_cap(cred, KERNEL_CAP_SETGID);
     const uint32_t wanted[3] = {rgid, egid, sgid};
     for (int index = 0; index < 3; ++index)
@@ -339,7 +348,49 @@ int64_t kernel_cred_prctl(KernelCredentials *cred, int option, const uint64_t ar
     return 0;
 }
 
-void kernel_cred_exec(KernelCredentials *cred, const KernelStat *file, uint32_t root_uid, int nosuid, int *secure) {
+static uint32_t get32le(const unsigned char *in) {
+    return (uint32_t)in[0] | (uint32_t)in[1] << 8 | (uint32_t)in[2] << 16 | (uint32_t)in[3] << 24;
+}
+
+static void put32le(unsigned char *out, uint32_t value) {
+    for (int i = 0; i < 4; ++i) out[i] = (unsigned char)(value >> (8 * i));
+}
+
+int kernel_fcaps_decode(const void *value, size_t size, KernelFileCaps *out) {
+    const unsigned char *in = value;
+    if (!in || size < KERNEL_FCAPS_SIZE_V2) return -LINUX_EINVAL;
+    uint32_t magic = get32le(in), revision = magic & KERNEL_FCAPS_REVISION_MASK;
+    if (!(revision == KERNEL_FCAPS_REVISION_2 && size == KERNEL_FCAPS_SIZE_V2) &&
+        !(revision == KERNEL_FCAPS_REVISION_3 && size == KERNEL_FCAPS_SIZE_V3))
+        return -LINUX_EINVAL;
+    *out = (KernelFileCaps){
+        .permitted = (get32le(in + 4) | (uint64_t)get32le(in + 12) << 32) & KERNEL_CAP_FULL,
+        .inheritable = (get32le(in + 8) | (uint64_t)get32le(in + 16) << 32) & KERNEL_CAP_FULL,
+        .rootid = revision == KERNEL_FCAPS_REVISION_3 ? get32le(in + 20) : 0,
+        .effective = (magic & KERNEL_FCAPS_EFFECTIVE) != 0,
+    };
+    return 0;
+}
+
+size_t kernel_fcaps_encode(const KernelFileCaps *caps, int v2, uint32_t rootid, unsigned char out[KERNEL_FCAPS_MAX]) {
+    memset(out, 0, KERNEL_FCAPS_MAX);
+    put32le(out, (v2 ? KERNEL_FCAPS_REVISION_2 : KERNEL_FCAPS_REVISION_3) | (caps->effective ? KERNEL_FCAPS_EFFECTIVE : 0));
+    put32le(out + 4, (uint32_t)caps->permitted);
+    put32le(out + 8, (uint32_t)caps->inheritable);
+    put32le(out + 12, (uint32_t)(caps->permitted >> 32));
+    put32le(out + 16, (uint32_t)(caps->inheritable >> 32));
+    if (v2) return KERNEL_FCAPS_SIZE_V2;
+    put32le(out + 20, rootid);
+    return KERNEL_FCAPS_SIZE_V3;
+}
+
+// cap_bprm_creds_from_file, with handle_privileged_root and bprm_caps_from_vfs_caps:
+//   pP' = (fP & X) | (fI & pI) | pA', pE' = fE ? pP' : pA', pA' = (file caps or set-ID) ? 0 : pA
+// where root (by the real or the effective uid) takes X | pI for the file's sets, and a root by
+// the effective uid an effective file. A program that would gain capabilities under no_new_privs
+// keeps no more than it had, and runs with its real ids.
+void kernel_cred_exec(KernelCredentials *cred, const KernelStat *file, const KernelFileCaps *fcaps, uint32_t root_uid,
+                      int nosuid, int *secure) {
     KernelCredentials new = *cred;
     new.securebits &= ~(uint32_t)KERNEL_SECBIT_KEEP_CAPS;
     int setid = 0;
@@ -348,28 +399,55 @@ void kernel_cred_exec(KernelCredentials *cred, const KernelStat *file, uint32_t 
         if ((file->mode & MODE_SETGID) && (file->mode & MODE_GROUP_EXECUTE) && file->gid != new.egid)
             new.egid = file->gid, setid = 1;
     }
-    // cap_bprm_creds_from_file, for a file without file capabilities: root (by the real or the
-    // effective uid) gets the bounding and inheritable sets, everyone the ambient one, which a
-    // set-ID program loses.
-    if (setid) new.cap_ambient = 0;
-    int root = !(new.securebits & KERNEL_SECBIT_NOROOT) && (new.euid == root_uid || new.uid == root_uid);
-    new.cap_permitted = new.cap_ambient;
-    if (root) new.cap_permitted |= (cred->cap_bounding | cred->cap_inheritable) & KERNEL_CAP_FULL;
-    new.cap_effective = root && new.euid == root_uid ? new.cap_permitted : new.cap_ambient;
+    // File capabilities are privileges an exec gains as set-ID bits are: off without
+    // --allow-setuid, as on a nosuid mount (15-credentials.md, section 6).
+    int has_fcap = identity.allow_setuid && fcaps && !nosuid && file && (file->mode & MODE_TYPE) == MODE_REGULAR;
+    int effective = has_fcap && fcaps->effective;
+    new.cap_permitted = has_fcap ? ((cred->cap_bounding & fcaps->permitted) | (cred->cap_inheritable & fcaps->inheritable))
+                                 : 0;
+    // handle_privileged_root: a set-user-ID-root program with file capabilities keeps the file's.
+    int root_privileged = !(new.securebits & KERNEL_SECBIT_NOROOT);
+    int real_root = new.uid == root_uid, effective_root = new.euid == root_uid;
+    if (root_privileged && !(has_fcap && effective_root && !real_root)) {
+        if (effective_root || real_root) new.cap_permitted = (cred->cap_bounding | cred->cap_inheritable) & KERNEL_CAP_FULL;
+        if (effective_root) effective = 1;
+    }
+    int gained = !subset(new.cap_permitted, cred->cap_permitted);
+    if ((setid || gained) && cred->no_new_privs) {
+        new.euid = new.uid;
+        new.egid = new.gid;
+        new.cap_permitted &= cred->cap_permitted;
+    }
     new.suid = new.fsuid = new.euid;
     new.sgid = new.fsgid = new.egid;
-    // secureexec: the ids differ, or a program not run by root gained capabilities.
-    *secure = new.euid != new.uid || new.egid != new.gid ||
-              (new.uid != root_uid && !subset(new.cap_permitted, cred->cap_permitted));
+    if (has_fcap || setid) new.cap_ambient = 0;
+    new.cap_permitted |= new.cap_ambient;
+    new.cap_effective = effective ? new.cap_permitted : new.cap_ambient;
+    // secureexec: the ids changed, or a program not run by root has more than its ambient set
+    // (__cap_grew(permitted, ambient)) or an effective file.
+    int grew = !subset(new.cap_permitted, new.cap_ambient);
+    *secure = setid || new.euid != new.uid || new.egid != new.gid ||
+              (new.uid != root_uid && (effective || grew));
     *cred = new;
 }
 
 // ---- Permissions ----------------------------------------------------------------------------------
 
 int kernel_cred_permission(const KernelCredentials *cred, uint32_t mode, uint32_t uid, uint32_t gid, unsigned access) {
+    return kernel_cred_permission_acl(cred, mode, uid, gid, NULL, access);
+}
+
+int kernel_cred_permission_acl(const KernelCredentials *cred, uint32_t mode, uint32_t uid, uint32_t gid,
+                               const struct KernelAcl *acl, unsigned access) {
     access &= 7;
-    uint32_t granted = cred->fsuid == uid ? mode >> 6 : kernel_cred_in_group(cred, gid) ? mode >> 3 : mode;
-    if ((granted & access) == access) return 0;
+    // acl_permission_check: the owner by the mode's bits; anyone else by an access ACL where the
+    // file has one and its group class grants anything, by the mode otherwise.
+    if (cred->fsuid != uid && acl && acl->count && (mode & 070)) {
+        if (!kernel_acl_permission(acl, cred, uid, gid, access)) return 0;
+    } else {
+        uint32_t granted = cred->fsuid == uid ? mode >> 6 : kernel_cred_in_group(cred, gid) ? mode >> 3 : mode;
+        if ((granted & access) == access) return 0;
+    }
     if ((mode & MODE_TYPE) == MODE_DIRECTORY) {
         if (!(access & KERNEL_MAY_WRITE) && kernel_cred_capable(cred, KERNEL_CAP_DAC_READ_SEARCH)) return 0;
         return kernel_cred_capable(cred, KERNEL_CAP_DAC_OVERRIDE) ? 0 : -LINUX_EACCES;
@@ -392,13 +470,35 @@ int kernel_cred_may_create(const KernelCredentials *cred, const KernelStat *dir)
     return kernel_cred_permission(cred, dir->mode, dir->uid, dir->gid, KERNEL_MAY_WRITE | KERNEL_MAY_EXECUTE);
 }
 
+int kernel_cred_may_link(const KernelCredentials *cred, const KernelStat *source) {
+    if (cred->fsuid == source->uid || kernel_cred_capable(cred, KERNEL_CAP_FOWNER)) return 0;
+    // safe_hardlink_source: a regular file, not set-user-ID nor set-group-ID and group-executable,
+    // that the caller may read and write.
+    uint32_t mode = source->mode;
+    if ((mode & 0170000) != 0100000 || (mode & 04000) || (mode & 02010) == 02010 ||
+        kernel_cred_permission(cred, mode, source->uid, source->gid, KERNEL_MAY_READ | KERNEL_MAY_WRITE))
+        return -LINUX_EPERM;
+    return 0;
+}
+
 int kernel_cred_may_delete(const KernelCredentials *cred, const KernelStat *dir, const KernelStat *victim) {
     int error = kernel_cred_may_create(cred, dir);
-    if (error) return error;
+    return error ? error : kernel_cred_sticky(cred, dir, victim);
+}
+
+int kernel_cred_sticky(const KernelCredentials *cred, const KernelStat *dir, const KernelStat *victim) {
     if (!(dir->mode & MODE_STICKY) || cred->fsuid == victim->uid || cred->fsuid == dir->uid ||
         kernel_cred_capable(cred, KERNEL_CAP_FOWNER))
         return 0;
     return -LINUX_EPERM;
+}
+
+uint32_t kernel_mode_without_privs(uint32_t mode) {
+    uint32_t bits = mode & 07777;
+    if ((mode & MODE_TYPE) == MODE_DIRECTORY) return bits;
+    bits &= ~(uint32_t)MODE_SETUID;
+    if (bits & MODE_GROUP_EXECUTE) bits &= ~(uint32_t)MODE_SETGID;
+    return bits;
 }
 
 int kernel_cred_may_chmod(const KernelCredentials *cred, const KernelStat *file, uint32_t *mode) {
@@ -416,14 +516,9 @@ int kernel_cred_may_chown(const KernelCredentials *cred, const KernelStat *file,
     if (*gid != KEEP && !capable &&
         !(cred->fsuid == file->uid && (new_gid == file->gid || kernel_cred_in_group(cred, new_gid))))
         return -LINUX_EPERM;
-    uint32_t new_mode = file->mode & 07777;
-    if ((file->mode & MODE_TYPE) != MODE_DIRECTORY) {
-        new_mode &= ~(uint32_t)MODE_SETUID;
-        if (new_mode & MODE_GROUP_EXECUTE) new_mode &= ~(uint32_t)MODE_SETGID;
-    }
     *uid = new_uid;
     *gid = new_gid;
-    *mode = new_mode;
+    *mode = kernel_mode_without_privs(file->mode);
     return 0;
 }
 

@@ -79,7 +79,7 @@ int kernel_process_enter_outside(KernelTask *task, KernelFiles *files, const Con
     KernelIdentity identity;
     KernelCredentials cred = *kernel_cred_initial();
     if (exec->user && !kernel_identity_parse(exec->user, &identity)) cred = kernel_cred_make(identity.uid, identity.gid);
-    kernel_cred_commit(task, &cred);
+    kernel_cred_establish(task, &cred);
     KernelTask *was = kernel_current;
     kernel_current = task; // the credentials that look up the directory and open the program
     const char *cwd = exec->cwd ? exec->cwd : "/";
@@ -169,7 +169,9 @@ int64_t kernel_clone_task(KernelTask *task, GuestFdTable *files, const KernelClo
     int event = kernel_ptrace_clone_event(thread ? flags & ~(uint64_t)KERNEL_CSIGNAL : flags);
     if (!kernel_ptrace_inherit(task, id, event)) event = 0;
     // The child's credentials are the calling thread's, which may differ from its process's.
-    int error = kernel_ptable_set_cred(table, id, kernel_task_cred(task));
+    int error = kernel_ptable_establish_cred(table, id, kernel_task_cred(task));
+    // So is a thread's scheduling (a process's came with it, from this thread).
+    if (!error && thread) error = kernel_ptable_inherit_thread(table, id, task->tid);
     if (!error && (flags & KERNEL_CLONE_NEWUSER)) {
         KernelCredentials child;
         error = kernel_ptable_new_user_namespace(table, id, &child);
@@ -265,12 +267,14 @@ int kernel_exec_prepared(KernelTask *task, KernelProgram *program) {
 
 static void robust_exit(KernelTask *task);
 
-// The credentials the new program runs with (kernel_cred_on_exec), from the set-ID bits of the
-// file that runs.
+// The credentials the new program runs with (kernel_cred_on_exec), from the set-ID bits and the
+// file capabilities of the file that runs.
 static void exec_credentials(KernelTask *task, const KernelExec *program) {
     KernelStat file = {0};
     if (program->file && kernel_file_stat(program->file, &file)) file = (KernelStat){0};
-    kernel_cred_on_exec(task, &file, program->nosuid);
+    KernelFileCaps caps;
+    int has_caps = program->file && !program->nosuid && !kernel_file_caps(program->file, &caps);
+    kernel_cred_on_exec(task, &file, has_caps ? &caps : NULL, program->nosuid);
 }
 
 void kernel_process_exec(KernelTask *task, const KernelExec *program) {

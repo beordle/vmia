@@ -379,6 +379,7 @@ static void test_mounted(void) {
     CHECK_EQ(kernel_path_resolve(&files, KERNEL_AT_FDCWD, "/usr/lib/", 0, &path), 0);
     KernelOpened opened;
     CHECK_EQ(path.mount->ops->open(path.mount->fs, path.node, path.rest, KOPEN_DIRECTORY, 0, NULL, &opened), 0);
+    kernel_path_stamp(&path, &opened.resource); // as the kernel's open does
     kernel_path_release(&path);
     int lib = kernel_files_install(&table, &opened, 0);
     CHECK(lib >= 0);

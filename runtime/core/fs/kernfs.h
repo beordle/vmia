@@ -211,6 +211,26 @@ typedef struct KernelProcFs {
     size_t cmdline_len;
 } KernelProcFs;
 
+// The files of /proc/PID that come from the process's own address space and file state, which
+// Linux reads through its mm and fs_struct: maps, environ, auxv, and the targets of the cwd and root
+// links (as the mount namespace sees them, with their NUL). The process itself renders its own;
+// another's its relay renders (KERNEL_REMOTE_PROC_FILE, core/task/remote.h), with the address
+// space and the file state held as they are (KSYS_LOCK_MM_READ and KSYS_LOCK_PATH).
+// fdinfo/N comes the same way, its descriptor number the request's argument (Linux's
+// proc_fdinfo_access_allowed asks ptrace's READ_FSCREDS of it as of the others).
+typedef enum {
+    KERNEL_PROC_PRIVATE_MAPS = 1, KERNEL_PROC_PRIVATE_ENVIRON, KERNEL_PROC_PRIVATE_AUXV,
+    KERNEL_PROC_PRIVATE_CWD, KERNEL_PROC_PRIVATE_ROOT, KERNEL_PROC_PRIVATE_FDINFO,
+} KernelProcPrivate;
+// A request: the file in its low 8 bits, an argument above them (fdinfo's descriptor).
+enum { KERNEL_PROC_PRIVATE_KIND = 0xff, KERNEL_PROC_PRIVATE_ARGUMENT_SHIFT = 8 };
+static inline uint32_t kernel_proc_private_request(KernelProcPrivate what, uint32_t argument) {
+    return (uint32_t)what | argument << KERNEL_PROC_PRIVATE_ARGUMENT_SHIFT;
+}
+// `process`'s file: 0 with *data (malloc'd) and *length, or a negative errno.
+struct KernelProcess;
+int kernel_procfs_private(const struct KernelProcess *process, uint32_t request, char **data, size_t *length);
+
 extern const KernelFsOps kernel_procfs_ops;
 extern const struct KernelSnapshotFileKind kernel_proc_fdinfo_snapshot_kind;
 
@@ -254,6 +274,11 @@ typedef struct {
 void kernel_devfs_give_terminal(KernelDevFs *fs, const GuestFdResource *file);
 
 extern const KernelFsOps kernel_devfs_ops;
+
+// Opens the character device `major`:`minor` as a device node of another file system names it
+// (Linux's chrdev_open): the memory devices of devfs (1:3 null, 1:5 zero, 1:7 full, 1:8 random,
+// 1:9 urandom). -LINUX_ENXIO for a number no driver here has, as Linux for one nobody registered.
+int kernel_chrdev_open(uint32_t major, uint32_t minor, uint64_t kflags, KernelOpened *out);
 
 // ---- sysfs and the default /etc files ---------------------------------------------------------
 

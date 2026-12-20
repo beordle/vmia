@@ -25,14 +25,17 @@ from core/fd: core/fd core/event core/fs core/instance core/audio/dsp.h core/gpu
 # A paged window has a lock of its own (GuestPaged.own_lock: two threads may make one chunk theirs at once).
 from core/mm: core/mm core/instance/record_mm.h core/linux_errno.h core/guest.h core/instance/object.h core/task/exec_hooks.h arch/window.h core/host_sync.h
 # A program's image is a host memory object the instance's processes share (core/task/image.h).
-from core/task: core/task core/event core/fd core/fs core/instance core/tty/pty.h core/mm core/net core/sched/sched.h core/perf/perf.h core/snapshot core/abi_wire.h core/linux_errno.h core/guest.h core/host.h core/host_sync.h core/types.h core/util/sha256.h abi/guest_abi.h abi/signal_layout.h abi/darwin/bootstrap.h abi/darwin/codesign.h abi/darwin/iokit.h abi/darwin/macho.h abi/darwin/sandbox.h abi/darwin/trust.h abi/darwin/wire.h core/host_memory.h core/host_audio.h core/audio/dsp.h core/gpu/gpu.h abi/darwin/cache.h
+from core/task: core/task core/event core/fd core/fs core/instance core/tty/pty.h core/mm core/net core/sched/sched.h core/perf/perf.h core/snapshot core/abi_wire.h core/linux_errno.h core/guest.h core/host.h core/host_sync.h core/types.h core/util/sha256.h abi/guest_abi.h abi/signal_layout.h abi/darwin/bootstrap.h abi/darwin/codesign.h abi/darwin/iokit.h abi/darwin/macho.h abi/darwin/sandbox.h abi/darwin/trust.h abi/darwin/wire.h core/host_memory.h core/host_audio.h core/audio/dsp.h core/gpu/gpu.h abi/darwin/cache.h core/ipc/mqueue.h
 # perf events reach into what they count and where their descriptors and rings live
 # (refactor/perf-events.md); the task and the instance hold their per-task list and their records.
 from core/perf: core/perf core/event core/fd/fd_events.h core/fd/fd_table.h core/fs/kernfs.h core/instance core/task abi/guest_abi.h core/linux_errno.h core/guest.h core/host_memory.h core/host_sync.h core/types.h
 # System V IPC is an object of the instance (refactor/28-sysv-ipc.md): its records in the instance's
 # memory, its sleeps on wake points, its segments tmpfs files mapped as any, its attaches the object
 # table's.
-from core/ipc: core/ipc core/linux_errno.h core/guest.h core/types.h core/event/kernel_lock.h core/event/park.h core/event/waiter.h core/event/wake.h core/fd/fd_table.h core/fs/tmpfs.h core/instance core/mm/mm.h core/snapshot/snapshot.h core/task/clock.h core/task/sys_cred.h core/task/task.h
+# POSIX message queues (core/ipc/mqueue.c) notify through a netlink socket (SIGEV_THREAD) or a
+# queued signal (SIGEV_SIGNAL), as Linux's ipc/mqueue.c does; tasks remake their descriptions.
+# The queues are a file system of their own (mqueue), mounted like debugfs.
+from core/ipc: core/ipc core/linux_errno.h core/guest.h core/types.h core/event/kernel_lock.h core/event/park.h core/event/point_sleep.h core/event/waiter.h core/event/wake.h core/fd/fd_table.h core/fs/tmpfs.h core/instance core/mm/mm.h core/snapshot/snapshot.h core/task/clock.h core/task/sys_cred.h core/task/task.h core/net/netlink.h core/task/cred.h core/task/signal.h core/task/sys_process.h core/fd/files.h core/fd/shared_status.h core/fs/kernfs.h core/fs/mount_space.h
 from core/util: core/util third_party/zstd/lib/zstd.h
 # The GPU (refactor/41-gpu.md) is a device of the instance: its render node's files, its
 # resources host memory objects the guest maps.

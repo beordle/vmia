@@ -196,6 +196,8 @@ class Gvisor(common.Bridge):
     name = 'gvisor'
     components = ('gvisor', 'googletest', 'abseil-cpp', 'benchmark')
     staged = ('test',)
+    # Its root cases make their own files, namespaces and credentials and change nothing else.
+    identities = ('', 'root')
 
     def _tests(self, arch):
         graph = load_graph(arch)

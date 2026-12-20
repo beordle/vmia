@@ -238,6 +238,16 @@ typedef struct KernelFileOps {
     int64_t (*readlink)(void *obj, char *out, size_t cap);
     int (*statfs)(void *obj, KernelStatfs *out);
     int (*fsync)(void *obj, int data_only);
+    // Whether the file system takes the privileges from a regular file itself, under the lock its
+    // mode changes take, in each write and change of size by a caller without CAP_FSETID (Linux's
+    // file_remove_privs in write_iter, setattr's ATTR_KILL_SUID: kernel_mode_without_privs), as
+    // tmpfs does. Otherwise core/ does it after a truncate, ftruncate or fallocate that grows the
+    // file, from its stat and through chmod (core/fd/sys_file.c, remove_privs): a host's file,
+    // whose host drops its own bits on write. The privileges include the file's capabilities
+    // (security.capability, core/task/cred.h), which go for any caller; core/ takes them through
+    // xattr's KXATTR_REMOVE, after the change and not in each write (core/task/cred.h's
+    // KernelFileCaps names what that leaves open).
+    unsigned removes_privs;
     // Change the inode's mode. The caller of fchmod filters O_PATH; pathname operations can
     // reach the inode through a magic link or with fchmodat2(AT_EMPTY_PATH).
     int (*chmod)(void *obj, uint32_t mode);
@@ -268,6 +278,24 @@ typedef struct KernelFileOps {
     // A pipe's queue capacity. Zero queries it; a nonzero value requests that rounded size.
     // Returns the resulting capacity or a negative Linux errno.
     int64_t (*pipe_capacity)(void *obj, uint32_t size);
+    // A pipe's queue as splice and tee use it (core/fd/sys_file.c), each a try that does not wait:
+    // pipe_peek copies up to `size` bytes from `skip` bytes into it and leaves them there (-EAGAIN
+    // while it has writers and no more, 0 at its end); pipe_drop takes `size` bytes from its front,
+    // as a read that keeps none; pipe_room is how many bytes a write may put in it now (-EAGAIN
+    // while it is full, -EPIPE, with SIGPIPE, without readers). A file that has them is a pipe.
+    // Whether mmap(2) of the file makes anonymous memory, private or shared as asked, rather than a
+    // view of the file: /dev/zero's (Linux's mmap_zero). NULL: it does not.
+    int (*maps_anonymous)(void *obj);
+    int64_t (*pipe_peek)(void *obj, void *out, size_t size, size_t skip);
+    int64_t (*pipe_drop)(void *obj, size_t size);
+    // Linux's link_pipe (tee) and splice_pipe_to_pipe (splice): up to `size` bytes from the front
+    // of this pipe (a read end) to the back of `to`, a write end of a pipe with the same
+    // KernelFileOps, copied, and taken from this one too where `move`, under both pipes' locks at
+    // once, so that no reader or writer of either comes between (kernel_pipe_link). Does not wait:
+    // -EAGAIN while this one is empty or `to` full, 0 at this one's end, -EPIPE (with SIGPIPE)
+    // without readers of `to`. Optional: pipes of two kinds copy as other files do.
+    int64_t (*pipe_link)(void *obj, void *to, size_t size, int move);
+    int64_t (*pipe_room)(void *obj);
     int (*shutdown)(void *obj, int how);
     int (*sendto)(void *obj, const void *buf, size_t len, uint32_t flags,
                   const void *addr, uint32_t addrlen);
@@ -325,6 +353,10 @@ typedef struct KernelFileOps {
     // file's pages instead of copying them (the loader, core/task/image.h, kernel_image_fill). A handle
     // MmSource.host_file takes, valid while the open file is. Optional: NULL, or -LINUX_ENODEV.
     int (*backing)(void *obj, int64_t *host_file, uint64_t *offset, uint64_t *size);
+    // Each descriptor of it that a process closes or replaces, before the description goes if it
+    // was the last (Linux's f_op->flush): what the closing process keeps of it, it lets go of.
+    // Called in the closing process, without the table's lock. Optional.
+    void (*flush)(void *obj);
     void (*close)(void *obj);
 } KernelFileOps;
 
@@ -334,7 +366,14 @@ struct GuestFdResource {
     GuestFileKind kind;
     void (*close)(GuestFdResource resource);
     const KernelFileOps *ops;
-    uint32_t bind_mount_id;
+    // The mount the file was opened through (KernelMount.mountinfo_id), as Linux's struct file
+    // keeps f_path.mnt: a bind mount's own, not its source's, and the same once a lazy unmount
+    // took it out of the tree. Set where an open walks a path (kernel_path_stamp); 0 for a file of
+    // no path (a pipe, a socket, an anonymous file), whose mount is the one whose file system
+    // claims it, if any (kernel_files_file_mount). mount_root: the file is that mount's root
+    // (statx's STATX_ATTR_MOUNT_ROOT of a descriptor).
+    uint32_t mount_id;
+    unsigned mount_root;
     unsigned immutable_data;
 };
 

@@ -379,19 +379,31 @@ typedef int (*MmDiscard)(const MmSpace *space, uint64_t start, uint64_t size, un
                          void *context);
 int mm_advise_discarding(const MmSpace *space, uint64_t start, uint64_t size, uint64_t advice, MmDiscard discard,
                          void *context);
-// mlock(2), mlock2(2) (`lock` 1) and munlock(2) (`lock` 0): the whole pages [start, start + length)
-// touches are marked GUEST_LOCKED, or unmarked; ENOMEM where any of them is not mapped. Linux
-// faults the pages in, which here they already are as far as anything can see (mm_mincore). The
-// stack is one region: it is marked when the range covers all of it, and left as it is when the
-// range covers part of it. The marks are core's bookkeeping alone; no host call is made (a host's
-// own lock limits do not apply, and RLIMIT_MEMLOCK is not enforced).
-int mm_lock(GuestMemory *memory, uint64_t start, uint64_t length, int lock);
+// RLIMIT_MEMLOCK as the locking calls take it: the soft limit in bytes, MM_LOCK_UNLIMITED for a
+// caller with CAP_IPC_LOCK (whom no limit binds, as Linux's capable() checks).
+#define MM_LOCK_UNLIMITED UINT64_MAX
+// Whether `more` bytes may be locked on top of what is (Linux's mlock_future_ok): a mapping made
+// locked (MAP_LOCKED, mlockall(MCL_FUTURE)) or a locked one that grows (mremap) asks it, and
+// fails with EAGAIN where it may not.
+int mm_lock_future_ok(const GuestMemory *memory, uint64_t more, uint64_t limit);
 // What mlockall(2) does with `flags` (MM_LOCK_CURRENT, MM_LOCK_FUTURE, MM_LOCK_ONFAULT, which the
 // caller checked as mlockall does) and munlockall(2) with 0, as Linux's apply_mlockall_flags:
 // MM_LOCK_FUTURE marks every later mapping (GuestMemory.default_flags), and anything but it alone
 // marks (with MM_LOCK_CURRENT) or unmarks every mapping there is now.
 enum { MM_LOCK_CURRENT = 1, MM_LOCK_FUTURE = 2, MM_LOCK_ONFAULT = 4 };
-void mm_lock_all(GuestMemory *memory, uint64_t flags);
+// mlock(2), mlock2(2) (`flags` MM_LOCK_CURRENT, with MM_LOCK_ONFAULT for MLOCK_ONFAULT) and
+// munlock(2) (`flags` 0): the whole pages [start, start + length) touches are marked GUEST_LOCKED,
+// or unmarked; ENOMEM where any of them is not mapped. Locking is held to `limit` as Linux's
+// do_mlock holds it: EPERM where it is 0 (can_do_mlock), ENOMEM where what would then be locked
+// is more. Linux faults the pages in, which here they already are as far as anything can see
+// (mm_mincore), but a PROT_NONE page it cannot: such a range is marked and the call fails with
+// ENOMEM, unless MM_LOCK_ONFAULT. The stack is one region: it is marked when the range covers all
+// of it, and left as it is when the range covers part of it. The marks are core's bookkeeping
+// alone; no host call is made (a host's own lock limits do not apply).
+int mm_lock(GuestMemory *memory, uint64_t start, uint64_t length, uint64_t flags, uint64_t limit);
+// mlockall(2) and munlockall(2) (`flags` 0), held to `limit` as Linux's: EPERM where it is 0 (but
+// for munlockall), ENOMEM with MM_LOCK_CURRENT where everything mapped is more than it.
+int mm_lock_all(GuestMemory *memory, uint64_t flags, uint64_t limit);
 // A fork child's memory, which the host's fork copied whole: Linux's child has no locked memory
 // and no MCL_FUTURE. mm_fork_copy's child is made so already.
 void mm_forked(GuestMemory *memory);

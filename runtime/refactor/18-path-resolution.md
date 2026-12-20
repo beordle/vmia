@@ -432,3 +432,41 @@ overlay 根（`ELFRUN_ROOT` 为 lower，`ELFRUN_ROOT_UPPER` 为空的 upper）�
 | proc.thread | 96860 | 90130 | 100800 | 86420 |
 
 io.walk-mt 降到原来的约 22%（比单线程还快，4 个线程真的并行了）。单线程的 io.walk 交替跑 10 次（固定 CPU，`micro -b 300`）中位数 1631 对 1673，逐对差的中位数 +16 ns（约 1%），在噪声之内；proc.thread 每线程的上下文切换和 CPU 时间与基线相同（4.4 次）。剩下的差距：每个线程都从同一个根目录往下解析，热条目落在同一条带上；不是 `concurrent` 的文件系统（overlay、indexfs、imagefs、FUSE）上的调用仍按 FD 独占重跑，所以 io.walk-overlay、io.walk-image 的多线程不会变好。seqcount 的无锁查找（上面的 RCU-walk 设计）仍是下一步，要先在新的瓶颈上重新量。
+
+## 11. openat2 的解析规则（`RESOLVE_*`）
+
+`openat2(dirfd, path, how, size)`（`core/fd/sys_file.c`，`sys_openat2`）先按 Linux 的 `copy_struct_from_user` 读 `struct open_how`（`guest_copy_struct_in`，clone3 和 sched_setattr 用同一个：短的补零，长出来的部分必须全零，否则 `E2BIG`；小于 24 字节 `EINVAL`，大于一页 `E2BIG`），再按 `build_open_flags` 检查：未知的 `O_*` 位、未知的 `RESOLVE_*` 位、`BENEATH` 和 `IN_ROOT` 同时给、没有 `O_CREAT`/`O_TMPFILE` 却给了 mode、mode 超出 07777、`O_CREAT|O_DIRECTORY`、`O_PATH` 带了 `O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC` 以外的位，都是 `EINVAL`（openat 忽略这些）。flags 以 guest 的编码到来，x86-64 只是四个已知位的位置不同，未知位在两种编码里一样未知。之后就是 openat：规则变成解析的标志（`core/fd/files.h`，`KERNEL_PATH_RESOLVE`），由 `resolve_path` 执行。
+
+**作用域就是解析的根。** `Resolve.root` 原来总是进程的根（`chroot` 的 `KernelFsContext.root`）；`BENEATH` 和 `IN_ROOT` 时它换成 `Resolve.scope`：解析开始的目录（dirfd 或 cwd），解析期间由作用域持有它的节点（`enter_scope`/`leave_scope`：路径正好指向作用域本身时把节点交给结果）。于是原有的两处就是两种规则：
+
+- `"/"`（路径开头或链接目标，`enter_root`）：`IN_ROOT` 回到作用域；`BENEATH` 返回 `EXDEV`。绝对路径加 `BENEATH` 不看 dirfd 就是 `EXDEV`，和 Linux 的 `nd_jump_root` 一样。
+- `".."` 到了根（`go_up` 里的 `at_root`，按节点或按 `(dev, ino)` 比较）：`IN_ROOT` 停在原地，`BENEATH` 返回 `EXDEV`（Linux 的 `follow_dotdot`）。
+
+`NO_XDEV`：走进别的挂载（`enter_mount`、`enter_root` 里的 `may_cross`）返回 `EXDEV`；比较的是挂载项，同一文件系统的 bind 也算另一个挂载，和 Linux 比较 `vfsmount` 一样。`NO_SYMLINKS` 就是已有的 `KERNEL_PATH_NO_SYMLINKS`。
+
+**魔法链接**（`/proc/self/fd/N` 这类，文件系统回答 `KERNEL_FS_STAT_OPENED`）：`NO_MAGICLINKS` 返回 `ELOOP`，有作用域时返回 `EXDEV`（`magic_permitted`，Linux 的 `nd_jump_link`）。`NO_XDEV` 要问的是链接打开的文件在不在链接所在的挂载上，只有打开之后才知道：解析标记 `KernelPath.magic`，打开后由挂载的文件系统认领它（`KernelFsOps.owns`）并且 bind 号相同才算同一个挂载（`opened_on`），否则 `EXDEV`。没有任何规则时，最后一个分量以外的魔法链接照旧按目标文本走，不多问一次文件系统。
+
+**捷径都关掉。** 整条路径交给文件系统（`KERNEL_PATH_WHOLE`、树的探测 `stat_tree`/`open_tree`）是从实例的根看路径、跨挂载也不问的，`unconfined` 为假（有 chroot，或有任何 `RESOLVE_*`）时一律逐个分量走。
+
+**`RESOLVE_CACHED`** 总是 `EAGAIN`：这个内核不能保证解析不碰文件系统；Linux 也是在不能保证时这样回答，调用者会去掉它再问一次。
+
+没有做的：Linux 在有作用域的解析期间若有挂载或改名发生，会返回 `EAGAIN`（`mount_lock`、`rename_lock` 的序号）；这里解析持有挂载表的读锁且解析本身不睡眠，挂载表在一次解析中不会变，所以从不需要回答 `EAGAIN`（gVisor 的 `*RaceWith*` 用例要求至少出现一次 `EAGAIN`，它们以 uid 65534 在原生上跳过，不算）。最后一个分量以外的魔法链接加 `NO_XDEV` 时按目标文本走，目标在 procfs 里时会多报一次 `EXDEV`。挂载点的路径最长 63 字节（`KernelMount.prefix`），gVisor 在长临时目录下 mount 的用例因此 `ENAMETOOLONG`（同样只在 guest 是 root 时才跑到）。
+
+测试：`tests/core/test_resolve.c` 的 `test_openat2`；gVisor 的 `openat2_test` 在原生通过的 38 个全部通过。
+
+## 12. 睡眠中的路径：挂载表会移动
+
+一个调用可以在持有 `KernelPath` 时不带进程锁睡眠：`host/posix/dir_fs.c` 打开 FIFO 要等另一端，打开前 `block_begin` 放掉锁（`kernel_block_begin`）。这期间别的线程可以 `mount`/`umount`，挂载表的项是按前缀长度排好的数组，插入和移除都会移动项（`kernel_files_mount`、`remove_entry`），于是 `KernelPath.mount` 醒来时可能指着别的挂载。曾经的后果：`openat(dirfd, ...)` 和另一个线程的 tmpfs 挂载/卸载并发时，worker 用 `/dev` 的文件系统去释放 hostfs 的节点，宿主进程崩溃（`tests/linux/mount_race.c`，检查 L 的 `shadow-mount-race`）。
+
+规则：**`KernelPath` 不靠挂载表项活过睡眠。** 它记下节点所属的文件系统（`node_ops`、`node_fs`，`kernel_path_release` 只用它们释放节点）和挂载的身份（`KernelMount.mountinfo_id`，项移动时不变），以及当时挂载表的布局号（`KernelFsContext.layout`，每次插入或移除时加一，在挂载表的写锁下）。可能睡眠的操作之后，用到挂载的地方经 `kernel_path_mount` 取：布局没变就是原来的指针，变了就按身份重新找，挂载已经被移除就是 `NULL`（Linux 的打开持有挂载的引用，懒卸载后照样打开成功；这里同样成功，只是不再找下层）。`open_resolved_link` 的下层回退、`kernel_path_changed` 都这样取；打开的文件记下的是挂载的身份（`kernel_path_stamp`，`GuestFdResource.mount_id`，`03-files.md`），`NO_XDEV` 的 `opened_on` 比较身份。另外 `dir_fs` 只在可能等待的打开（不是 `O_PATH`，`OPEN_WAITS`）时才放锁，`chdir` 这类 `O_PATH` 打开不睡眠，拿到的挂载一直有效。
+
+没有做的：被移除的挂载，它的文件系统对象是否还活着，取决于类型（tmpfs 在还有引用时 `keep_detached`）；一个在睡眠中被卸载并清除、又没有 `keep_detached` 的文件系统，释放节点时会用到已经交还的对象。目前只有 FUSE 和 binfmt_misc 的类型有 `detach`，它们的打开不经 `dir_fs` 睡眠。
+
+## 13. 不存在的目录后面的 `..`
+
+走到一个不存在的中间目录时，只有两种情况还能往下走（变成按字面走，`Resolve.lexical`）：路径通向更深的挂载
+（`leads_to_mount`，挂载可以盖在文件系统没有的名字上），或者挂载的下层回退（`KernelMount.fallback`，如根
+文件系统缺的 `/etc` 默认文件）可能有它，即路径在回退的前缀之下或通向它（`fallback_may_hold`）。别的地方，
+不存在的目录就是不存在，`/不存在/../tmp` 是 `ENOENT`，和 Linux 逐个分量查找一样（gVisor `StatTest.PathNotCleaned`）。
+原来只要挂载有回退就按字面走，根挂载的回退是 `/etc`，于是任何不存在的目录后接 `..` 都被抵消了。
+
