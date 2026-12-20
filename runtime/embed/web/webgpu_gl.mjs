@@ -224,6 +224,9 @@ export class WebGPUGl {
   #boundArrayBuf = 0;
   #boundElemBuf = 0;
   #boundTexBuf = 0;
+  #boundUniformBuf = 0;
+  #uboBindings = new Map(); // bindingPoint -> {bufId, offset, size}
+  #fallbackUbo = null;
   #boundVao = 0;
   #usedProgram = 0;
   #activeTexUnit = 0;
@@ -801,6 +804,13 @@ export class WebGPUGl {
           bgKey += (i ? ',' : '') + (texObj?.ver || 0);
         }
       }
+      if (prog.uboBlocks?.length > 0) {
+        for (const ub of prog.uboBlocks) {
+          const b = this.#uboBindings.get(ub.glBinding);
+          const buf = b ? this.#buffers.get(b.bufId) : null;
+          bgKey += `|u:${ub.binding}:${buf?.ver || 0}:${b?.offset || 0}:${b?.size || 0}`;
+        }
+      }
       bindGroup = prog.bindGroups.get(bgKey);
       if (bindGroup) {
         this.stats.bgHits++;
@@ -823,6 +833,26 @@ export class WebGPUGl {
           entries.push({binding: t.tex_binding, resource: view});
           if (t.sampler_binding >= 0) {
             entries.push({binding: t.sampler_binding, resource: this.#defaultSampler});
+          }
+        }
+        if (prog.uboBlocks?.length > 0) {
+          if (!this.#fallbackUbo) {
+            this.#fallbackUbo = this.#device.createBuffer({
+              size: 65536,
+              usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+            });
+          }
+          for (const ub of prog.uboBlocks) {
+            const b = this.#uboBindings.get(ub.glBinding);
+            const buf = b ? this.#buffers.get(b.bufId) : null;
+            if (buf?.gpuBuffer) {
+              const off = (b.offset || 0) & ~255;
+              const avail = Math.max(16, buf.gpuBuffer.size - off);
+              const sz = b.size > 0 ? Math.min(b.size, avail) : avail;
+              entries.push({binding: ub.binding, resource: {buffer: buf.gpuBuffer, offset: off, size: sz}});
+            } else {
+              entries.push({binding: ub.binding, resource: {buffer: this.#fallbackUbo, offset: 0, size: 65536}});
+            }
           }
         }
         bindGroup = this.#device.createBindGroup({layout: prog.bindGroupLayout, entries});
@@ -943,6 +973,24 @@ export class WebGPUGl {
         case 0x910F: /* GL_MAX_DEPTH_TEXTURE_SAMPLES */
         case 0x9110: /* GL_MAX_INTEGER_SAMPLES */
           this.#i32(outPtr, 1)[0] = 8;
+          break;
+        case 0x8A2B: /* GL_MAX_VERTEX_UNIFORM_BLOCKS */
+        case 0x8A2D: /* GL_MAX_FRAGMENT_UNIFORM_BLOCKS */
+          this.#i32(outPtr, 1)[0] = 14;
+          break;
+        case 0x8A2E: /* GL_MAX_COMBINED_UNIFORM_BLOCKS */
+        case 0x8A2F: /* GL_MAX_UNIFORM_BUFFER_BINDINGS */
+          this.#i32(outPtr, 1)[0] = 28;
+          break;
+        case 0x8A30: /* GL_MAX_UNIFORM_BLOCK_SIZE */
+          this.#i32(outPtr, 1)[0] = 65536;
+          break;
+        case 0x8A34: /* GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT */
+          this.#i32(outPtr, 1)[0] = 256;
+          break;
+        case 0x8B4A: /* GL_MAX_VERTEX_UNIFORM_COMPONENTS */
+        case 0x8B49: /* GL_MAX_FRAGMENT_UNIFORM_COMPONENTS */
+          this.#i32(outPtr, 1)[0] = 4096;
           break;
         case 0x8CA6: /* GL_FRAMEBUFFER_BINDING */
           this.#i32(outPtr, 1)[0] = this.#boundFb;
@@ -1427,6 +1475,16 @@ export class WebGPUGl {
             layoutEntries.push({binding: t.sampler_binding, visibility: vis, sampler: {type: 'filtering'}});
           }
         }
+        p.uboBlocks = (res.ubo_blocks || []).map(u => ({
+          name: u.name,
+          binding: u.binding,
+          stage_mask: u.stage_mask,
+          glBinding: 0,
+        }));
+        for (const ub of p.uboBlocks) {
+          const vis = (ub.stage_mask & 1 ? GPUShaderStage.VERTEX : 0) | (ub.stage_mask & 2 ? GPUShaderStage.FRAGMENT : 0);
+          layoutEntries.push({binding: ub.binding, visibility: vis, buffer: {type: 'uniform'}});
+        }
         if (layoutEntries.length > 0) {
           p.bindGroupLayout = this.#device.createBindGroupLayout({entries: layoutEntries});
           p.pipelineLayout = this.#device.createPipelineLayout({bindGroupLayouts: [p.bindGroupLayout]});
@@ -1536,16 +1594,38 @@ export class WebGPUGl {
           this.#buffers.delete(ids[i]);
         }
       },
+      glGetUniformBlockIndex: (progId, namePtr) => {
+        const p = this.#programs.get(progId);
+        if (!p?.linked || !p.uboBlocks) return 0xFFFFFFFF;
+        const name = this.#cstr(namePtr);
+        for (let i = 0; i < p.uboBlocks.length; ++i) {
+          if (p.uboBlocks[i].name === name) return i;
+        }
+        return 0xFFFFFFFF;
+      },
+      glUniformBlockBinding: (progId, blockIdx, binding) => {
+        const p = this.#programs.get(progId);
+        if (!p?.uboBlocks || blockIdx >= p.uboBlocks.length) return;
+        p.uboBlocks[blockIdx].glBinding = binding >>> 0;
+      },
+      glBindBufferRange: (target, index, bufId, offset, size) => {
+        if (target === 0x8A11 /* GL_UNIFORM_BUFFER */) {
+          this.#uboBindings.set(index >>> 0, {bufId, offset: offset >>> 0, size: size >>> 0});
+          this.#boundUniformBuf = bufId;
+        }
+      },
       glBindBuffer: (target, id) => {
         if (target === GL.ARRAY_BUFFER) this.#boundArrayBuf = id;
         else if (target === GL.ELEMENT_ARRAY_BUFFER) {
           const vao = this.#vaos.get(this.#boundVao) || this.#vaos.get(0);
           if (vao) vao.elemBuf = id;
         } else if (target === GL.TEXTURE_BUFFER) this.#boundTexBuf = id;
+        else if (target === 0x8A11 /* GL_UNIFORM_BUFFER */) this.#boundUniformBuf = id;
       },
       glBufferData: (target, size, dataPtr, usage) => {
         const id = target === GL.ELEMENT_ARRAY_BUFFER ? this.#currentElemBuf()
           : target === GL.TEXTURE_BUFFER ? this.#boundTexBuf
+          : target === 0x8A11 ? this.#boundUniformBuf
           : this.#boundArrayBuf;
         const buf = this.#buffers.get(id);
         if (!buf || size <= 0) return;
@@ -1553,11 +1633,12 @@ export class WebGPUGl {
         if (buf.gpuBuffer) { const old = buf.gpuBuffer; this.#device.queue.onSubmittedWorkDone().then(() => old.destroy()); }
         if (buf.gpuBufferU16) { const old = buf.gpuBufferU16; this.#device.queue.onSubmittedWorkDone().then(() => old.destroy()); }
         buf.gpuBufferU16 = null;
-        const aligned = (size + 3) & ~3;
+        const aligned = Math.max(16, (size + 15) & ~15);
         buf.size = size;
+        buf.ver = this.#texVerSeq++;
         buf.gpuBuffer = this.#device.createBuffer({
           size: aligned,
-          usage: GPUBufferUsage.VERTEX | GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST,
+          usage: GPUBufferUsage.VERTEX | GPUBufferUsage.INDEX | GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
         });
         const keepCpu = size <= (32 << 20);
         if (dataPtr) {
@@ -1578,6 +1659,7 @@ export class WebGPUGl {
       glBufferSubData: (target, offset, size, dataPtr) => {
         const id = target === GL.ELEMENT_ARRAY_BUFFER ? this.#currentElemBuf()
           : target === GL.TEXTURE_BUFFER ? this.#boundTexBuf
+          : target === 0x8A11 ? this.#boundUniformBuf
           : this.#boundArrayBuf;
         const buf = this.#buffers.get(id);
         if (!buf?.gpuBuffer || !dataPtr || size <= 0) return;

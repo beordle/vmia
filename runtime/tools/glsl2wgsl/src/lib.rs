@@ -31,6 +31,14 @@ pub struct TextureInfo {
     pub sample_type: String,
 }
 
+#[derive(Serialize, Clone, Debug)]
+pub struct UboBlockInfo {
+    pub name: String,
+    pub group: u32,
+    pub binding: u32,
+    pub stage_mask: u32,
+}
+
 #[derive(Serialize, Debug)]
 pub struct CompileResult {
     pub ok: bool,
@@ -45,6 +53,7 @@ pub struct CompileResult {
     pub uniforms: Vec<UniformField>,
     pub attribs: Vec<AttribInfo>,
     pub textures: Vec<TextureInfo>,
+    pub ubo_blocks: Vec<UboBlockInfo>,
 }
 
 struct NormalizedShader {
@@ -52,6 +61,7 @@ struct NormalizedShader {
     attribs: Vec<AttribInfo>,
     out_locs: HashMap<String, u32>,
     tex_bindings: Vec<(String, u32, i32, String)>, // (name, tex_binding, sampler_binding, sample_type)
+    ubo_blocks: Vec<(String, u32)>,                // (block_name, binding)
     has_ubo: bool,
 }
 
@@ -215,6 +225,7 @@ fn normalize_opengl_glsl(
     let mut bool_uniforms: Vec<String> = Vec::new();
     let mut struct_bool_fields: Vec<String> = Vec::new();
     let mut sampler_decls: Vec<(String, String, u32, i32)> = Vec::new(); // (orig_ty, name, tex_b, samp_b)
+    let mut ubo_blocks: Vec<(String, u32)> = Vec::new();
     let mut attribs: Vec<AttribInfo> = Vec::new();
     let mut out_locs: HashMap<String, u32> = HashMap::new();
     let mut next_in_loc: u32 = 0;
@@ -354,6 +365,24 @@ fn normalize_opengl_glsl(
         // Strip precision statements (not needed in GLSL 450)
         if s.starts_with("precision ") {
             continue;
+        }
+
+        // Named GLSL uniform interface block: `[layout(...)] uniform BlockName { ... } [inst];`
+        if (s.starts_with("layout") || s.starts_with("uniform ")) && s.contains("uniform ") && s.contains('{') {
+            if let Some(brace_idx) = s.find('{') {
+                let header = &s[..brace_idx];
+                let body = &s[brace_idx..];
+                if let Some(u_pos) = header.find("uniform ") {
+                    let block_name = header[u_pos + 8..].trim();
+                    if !block_name.is_empty() && block_name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                        let b = *next_tex_binding;
+                        *next_tex_binding += 1;
+                        ubo_blocks.push((block_name.to_string(), b));
+                        lines_out.push(format!("layout(set = 0, binding = {}, std140) uniform {} {}", b, block_name, body));
+                        continue;
+                    }
+                }
+            }
         }
 
         // Already has layout(location = ...) or layout(binding = ...)
@@ -600,6 +629,7 @@ fn normalize_opengl_glsl(
         attribs,
         out_locs,
         tex_bindings,
+        ubo_blocks,
         has_ubo,
     }
 }
@@ -799,6 +829,7 @@ pub fn compile_program(vs_src: &str, fs_src: &str) -> CompileResult {
                 uniforms: vec![],
                 attribs: vec![],
                 textures: vec![],
+                ubo_blocks: vec![],
             };
         }
     };
@@ -816,6 +847,7 @@ pub fn compile_program(vs_src: &str, fs_src: &str) -> CompileResult {
                 uniforms: vec![],
                 attribs: vec![],
                 textures: vec![],
+                ubo_blocks: vec![],
             };
         }
     };
@@ -831,6 +863,14 @@ pub fn compile_program(vs_src: &str, fs_src: &str) -> CompileResult {
         textures.push(TextureInfo { name, group: 0, tex_binding: tb, sampler_binding: sb, stage_mask: 2, sample_type });
     }
 
+    let mut ubo_blocks = Vec::new();
+    for (name, binding) in vs_norm.ubo_blocks {
+        ubo_blocks.push(UboBlockInfo { name, group: 0, binding, stage_mask: 1 });
+    }
+    for (name, binding) in fs_norm.ubo_blocks {
+        ubo_blocks.push(UboBlockInfo { name, group: 0, binding, stage_mask: 2 });
+    }
+
     let _ = (vs_norm.has_ubo, fs_norm.has_ubo);
 
     CompileResult {
@@ -843,6 +883,7 @@ pub fn compile_program(vs_src: &str, fs_src: &str) -> CompileResult {
         uniforms,
         attribs: vs_norm.attribs,
         textures,
+        ubo_blocks,
     }
 }
 

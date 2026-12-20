@@ -1004,6 +1004,38 @@ GL_EXPORT void glDrawElementsInstancedBaseInstance(GLenum mode, GLsizei count, G
     (void)baseinstance;
     if (instancecount >= 1) glDrawElements(mode, count, type, indices);
 }
+GL_EXPORT GLuint glGetUniformBlockIndex(GLuint program, const GLchar *name) {
+    VmiaGlesCtx *c = current_ctx();
+    if (!c || !name) return 0xFFFFFFFFu;
+    size_t nlen = gles_strlen(name);
+    if (nlen >= 256u) return 0xFFFFFFFFu;
+    unsigned char *p = begin_cmd(c, GLES_OP_GET_UNIFORM_BLOCK_INDEX, 8 + nlen);
+    if (!p) return 0xFFFFFFFFu;
+    put_u32(p, 0, program), put_u32(p, 4, (uint32_t)nlen);
+    if (nlen) gles_memcpy(p + 8, name, nlen);
+    if (submit_cmds(c, 1) < 0) return 0xFFFFFFFFu;
+    uint32_t idx = 0xFFFFFFFFu;
+    gles_memcpy(&idx, c->reply, 4);
+    return idx;
+}
+GL_EXPORT void glUniformBlockBinding(GLuint program, GLuint block_idx, GLuint binding) {
+    VmiaGlesCtx *c = current_ctx();
+    if (!c) return;
+    unsigned char *p = begin_cmd(c, GLES_OP_UNIFORM_BLOCK_BINDING, 12);
+    if (p) put_u32(p, 0, program), put_u32(p, 4, block_idx), put_u32(p, 8, binding);
+}
+GL_EXPORT void glBindBufferRange(GLenum target, GLuint index, GLuint buffer, GLintptr offset, GLsizeiptr size) {
+    VmiaGlesCtx *c = current_ctx();
+    if (!c) return;
+    unsigned char *p = begin_cmd(c, GLES_OP_BIND_BUFFER_RANGE, 28);
+    if (p) {
+        put_u32(p, 0, target), put_u32(p, 4, index), put_u32(p, 8, buffer);
+        put_u64(p, 12, (uint64_t)offset), put_u64(p, 20, (uint64_t)size);
+    }
+}
+GL_EXPORT void glBindBufferBase(GLenum target, GLuint index, GLuint buffer) {
+    glBindBufferRange(target, index, buffer, 0, 0);
+}
 GL_EXPORT void glRenderbufferStorageMultisample(GLenum target, GLsizei samples, GLenum fmt, GLsizei w, GLsizei h) {
     (void)samples; glRenderbufferStorage(target, fmt, w, h);
 }
@@ -1286,6 +1318,10 @@ GL_EXPORT void *vmia_gles_lookup_proc(const char *name) {
         {"glDrawRangeElementsBaseVertex", (void *)glDrawRangeElementsBaseVertex},
         {"glDrawArraysInstancedBaseInstance", (void *)glDrawArraysInstancedBaseInstance},
         {"glDrawElementsInstancedBaseInstance", (void *)glDrawElementsInstancedBaseInstance},
+        {"glGetUniformBlockIndex", (void *)glGetUniformBlockIndex},
+        {"glUniformBlockBinding", (void *)glUniformBlockBinding},
+        {"glBindBufferRange", (void *)glBindBufferRange},
+        {"glBindBufferBase", (void *)glBindBufferBase},
         {"glGetTexImage", (void *)glGetTexImage},
         {"glVertexAttrib4f", (void *)glVertexAttrib4f},
         {"glVertexAttrib4fARB", (void *)glVertexAttrib4f},

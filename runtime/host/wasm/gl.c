@@ -19,6 +19,9 @@ GL_IMPORT(vmia_gpu_async_pending) int gl_async_pending(void);
 GL_IMPORT(vmia_gpu_export_rb) void gl_export_rb(uint32_t rb, uint32_t res_id);
 GL_IMPORT(glVertexAttrib4f) void gl_vertex_attrib4f(GLuint index, GLfloat x, GLfloat y, GLfloat z, GLfloat w);
 GL_IMPORT(glBlitFramebuffer) void gl_blit_framebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1, GLint dx0, GLint dy0, GLint dx1, GLint dy1, GLbitfield mask, GLenum filter);
+GL_IMPORT(glGetUniformBlockIndex) GLuint gl_get_uniform_block_index(GLuint prog, const GLchar *name);
+GL_IMPORT(glUniformBlockBinding) void gl_uniform_block_binding(GLuint prog, GLuint block_index, GLuint binding);
+GL_IMPORT(glBindBufferRange) void gl_bind_buffer_range(GLenum target, GLuint index, GLuint buf, uint32_t offset, uint32_t size);
 GL_IMPORT(glRenderbufferStorage) void gl_renderbuffer_storage(GLenum target, GLenum format, GLsizei width, GLsizei height);
 GL_IMPORT(glDetachShader) void gl_detach_shader(GLuint program, GLuint shader);
 GL_IMPORT(glUniform1f) void gl_uniform1f(GLint loc, GLfloat v0);
@@ -254,6 +257,18 @@ static void gles_blit_fb(void *ctx, int32_t sx0, int32_t sy0, int32_t sx1, int32
     (void)ctx;
     gl_blit_framebuffer(sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, mask, filter);
 }
+static uint32_t gles_get_ubo_idx(void *ctx, uint32_t prog, const char *name) {
+    (void)ctx;
+    return gl_get_uniform_block_index(prog, name);
+}
+static void gles_ubo_bind(void *ctx, uint32_t prog, uint32_t block_idx, uint32_t binding) {
+    (void)ctx;
+    gl_uniform_block_binding(prog, block_idx, binding);
+}
+static void gles_bind_buf_range(void *ctx, uint32_t target, uint32_t index, uint32_t buf, uint64_t offset, uint64_t size) {
+    (void)ctx;
+    gl_bind_buffer_range(target, index, buf, (uint32_t)offset, (uint32_t)size);
+}
 
 const HostGlesApi *wasm_gles_api(void) {
     static const HostGlesApi api = {
@@ -289,6 +304,9 @@ const HostGlesApi *wasm_gles_api(void) {
         .draw_arrays = gles_draw_arrays, .draw_elements = gles_draw_elements,
         .read_pixels = gles_read_pixels, .async_pending = gles_async_pending, .export_renderbuffer = gles_export_rb,
         .vertex_attrib4f = gles_va4f, .blit_framebuffer = gles_blit_fb,
+        .get_uniform_block_index = gles_get_ubo_idx,
+        .uniform_block_binding = gles_ubo_bind,
+        .bind_buffer_range = gles_bind_buf_range,
     };
     return &api;
 }

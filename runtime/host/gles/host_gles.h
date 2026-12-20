@@ -105,6 +105,10 @@ typedef struct HostGlesApi {
     void (*blit_framebuffer)(void *ctx, int32_t sx0, int32_t sy0, int32_t sx1, int32_t sy1,
                              int32_t dx0, int32_t dy0, int32_t dx1, int32_t dy1,
                              uint32_t mask, uint32_t filter);
+    // Optional: GLES 3.0 uniform buffer object (UBO) bindings.
+    uint32_t (*get_uniform_block_index)(void *ctx, uint32_t prog, const char *name);
+    void (*uniform_block_binding)(void *ctx, uint32_t prog, uint32_t block_index, uint32_t binding_point);
+    void (*bind_buffer_range)(void *ctx, uint32_t target, uint32_t index, uint32_t buf, uint64_t offset, uint64_t size);
 } HostGlesApi;
 
 typedef struct HostGles HostGles;

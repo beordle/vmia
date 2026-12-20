@@ -640,6 +640,36 @@ static int exec_one(HostGles *g, GlesContext *c, uint32_t op, CmdReader *r) {
             a->blit_framebuffer(actx, sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, mask, filter);
         return 0;
     }
+    case GLES_OP_GET_UNIFORM_BLOCK_INDEX: {
+        uint32_t pgid, nlen;
+        if (rd_u32(r, &pgid) || rd_u32(r, &nlen) || nlen >= 256u) return -LINUX_EINVAL;
+        const unsigned char *s = rd_view(r, nlen);
+        if (!s) return -LINUX_EINVAL;
+        char name[256];
+        memcpy(name, s, nlen);
+        name[nlen] = 0;
+        uint32_t idx = a->get_uniform_block_index
+            ? a->get_uniform_block_index(actx, name_map_get(&c->programs, pgid), name)
+            : 0xFFFFFFFFu;
+        return write_reply(g, c, &idx, 4);
+    }
+    case GLES_OP_UNIFORM_BLOCK_BINDING: {
+        uint32_t pgid, block_idx, binding;
+        if (rd_u32(r, &pgid) || rd_u32(r, &block_idx) || rd_u32(r, &binding)) return -LINUX_EINVAL;
+        if (a->uniform_block_binding)
+            a->uniform_block_binding(actx, name_map_get(&c->programs, pgid), block_idx, binding);
+        return 0;
+    }
+    case GLES_OP_BIND_BUFFER_RANGE: {
+        uint32_t target, index, bgid;
+        uint64_t offset, size;
+        if (rd_u32(r, &target) || rd_u32(r, &index) || rd_u32(r, &bgid) ||
+            rd_u64(r, &offset) || rd_u64(r, &size))
+            return -LINUX_EINVAL;
+        if (a->bind_buffer_range)
+            a->bind_buffer_range(actx, target, index, name_map_get(&c->buffers, bgid), offset, size);
+        return 0;
+    }
     default:
         return -LINUX_EINVAL;
     }
