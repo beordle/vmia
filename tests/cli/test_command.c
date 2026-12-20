@@ -737,6 +737,7 @@ static const DebugOptionInfo engine_options[] = {
     {"limit", "BYTES", "bytes of translated code"},
     {"aot", "off|stats", "the code made ahead of time"},
     {"engine", "jit|threaded-only", "the engine"},
+    {"tap", "X,Y", "a point"},
     {NULL, NULL, NULL},
 };
 static const DebugOptionInfo host_options[] = {
@@ -824,6 +825,9 @@ static void test_debug_options(void) {
         {"window=linear|chunked", NULL}, {"window=linear[:GIB]", NULL},
         {"jit", "ok"}, {"jit=32", "ok"}, {"jit=", NULL}, {"jit=x", NULL},
         {"out=/tmp/a:b c", "ok"}, {"out", NULL}, {"out=", NULL},
+        // Two numbers with a comma between them (--debug gui-tap=X,Y).
+        {"tap=10,20", "ok"}, {"tap=0,0", "ok"}, {"tap=10", NULL}, {"tap=10,", NULL}, {"tap=,20", NULL},
+        {"tap=10,20,30", NULL}, {"tap=10:20", NULL}, {"tap=1.5,2", NULL}, {"tap=-1,2", NULL},
     };
     for (size_t i = 0; i < sizeof typed / sizeof typed[0]; ++i) {
         const char *refused = debug_options_set(&typed[i][0], 1, tables);

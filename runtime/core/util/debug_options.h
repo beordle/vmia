@@ -15,10 +15,11 @@
 
 // What a switch's value is (`value`) is its format, which debug_options_set checks, the same on
 // every host. It is one or more alternatives, "a|b", each a sequence of
-//   lower-case words, digits, '-' and ':'   themselves
+//   lower-case words, digits, '-', ':' and ','   themselves
 //   [...]                                   what is inside, or nothing ("[N]": the value may be
 //                                           left out; "linear[:GIB]")
-//   NAME (upper-case)                       a value: up to the next ':' or the end,
+//   NAME (upper-case)                       a value: up to the next ':', ',' or the end ("X,Y":
+//                                           two numbers),
 //     PORT                                  a decimal number from 1 to 65535
 //     BYTES                                 a number as C writes one: decimal, 0x hexadecimal or 0 octal
 //     FILE, PATH, DIR                       any text, the rest of the value (last in its sequence)

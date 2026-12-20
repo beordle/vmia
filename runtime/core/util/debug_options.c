@@ -28,7 +28,7 @@ static int number(const char *text, int any_base, unsigned long long min, unsign
 static int name_char(char c) { return (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'; }
 
 // Whether `value` is all of `pattern`, one sequence without '[', ']' or '|': each of its other
-// characters as written, each NAME a value of that NAME, a number up to the next ':' or the
+// characters as written, each NAME a value of that NAME, a number up to the next ':', ',' or the
 // end, a text (FILE, PATH, DIR) the rest.
 static int sequence(const char *pattern, const char *value) {
     while (*pattern) {
@@ -42,8 +42,7 @@ static int sequence(const char *pattern, const char *value) {
         if ((length == 4 && !memcmp(name, "FILE", 4)) || (length == 4 && !memcmp(name, "PATH", 4)) ||
             (length == 3 && !memcmp(name, "DIR", 3)))
             return !*pattern && *value; // a text is the last of its value
-        const char *colon = strchr(value, ':');
-        size_t size = colon ? (size_t)(colon - value) : strlen(value);
+        size_t size = strcspn(value, ":,");
         char digits[32];
         if (!size || size >= sizeof(digits)) return 0; // longer than any number of 64 bits
         memcpy(digits, value, size);

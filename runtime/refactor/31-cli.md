@@ -152,9 +152,9 @@ vmia run [选项] --root $VMIA_HOME/images/default/rootfs:ro --upper $VMIA_HOME/
 | `ELFRUN_SHADOW_STATS`、`_TRACE`、`_SHARE`、`_BANKS`、`_CHECKED`、`_FAULTS`、`_PERFMAP`，`ELFRUN_SYSCALL_STATS`、`ELFRUN_SECCOMP_TRACE`、`ELFRUN_COMPAT_TRACE`、`ELFRUN_CODE_WRITE_WATCH`、`ELFRUN_TRANSLATION_CACHE_LIMIT`、`ELFRUN_TEST_HOOKS`、`ELFRUN_UNSAFE_NO_SECCOMP` | `--debug shadow-stats`、`--debug translation-cache-limit=N` 等 |
 
 **调试开关的所有权。** 今天每个开关由用它的那个文件自己 `getenv`，没有一处能列出全部。改为：`RunSpec` 带一张 `KEY=VALUE` 的表，读开关的代码向一个注册表声明自己的键、类型和一行说明（`core/util/` 里一个小接口，引擎和宿主的开关在各自的层里注册）。`vmia run --debug help` 打印这张表。未知的键、缺了值或不要值却给了值，是 vmia 看不懂的命令行：说出是哪个开关，以 2 结束（`cli/main.c`、`vmia.wasm` 的 `cli/embed.c`；起初是 125，与宿主不接受一个设置时混在一起，检查 L 的 `debug-unknown`、`debug-missing-value` 和检查 V 的同名两项）。值写错了也是：开关表里每一项的值的写法（`DebugOptionInfo.value`）就是它的格式，`debug_options_set` 在解析时按它查，
-各宿主同一份（`core/util/debug_options.h`）。格式是一个或几个以 `|` 分开的选项，每个选项是一串：小写的词、数字、`-`
-和 `:` 照写；`[...]` 是里面的或者什么都没有（`[N]`：可以不给值，`aot-jit`；`linear[:GIB]`）；大写的名字是一个值，到下一个
-`:` 或结尾：`PORT` 是 1 到 65535 的十进制数，`BYTES` 是 C 写法的数（十进制、`0x` 十六进制或 `0` 开头的八进制），
+各宿主同一份（`core/util/debug_options.h`）。格式是一个或几个以 `|` 分开的选项，每个选项是一串：小写的词、数字、`-`、
+`:` 和 `,` 照写；`[...]` 是里面的或者什么都没有（`[N]`：可以不给值，`aot-jit`；`linear[:GIB]`）；大写的名字是一个值，到下一个
+`:`、`,` 或结尾（`gui-tap` 的 `X,Y` 是两个十进制数；合并 main 之前 `,` 不是分隔，`gui-tap=10,20` 被当作一个不是数的值拒绝，检查 L 的 `shadow-android-screen` 因此失败）：`PORT` 是 1 到 65535 的十进制数，`BYTES` 是 C 写法的数（十进制、`0x` 十六进制或 `0` 开头的八进制），
 `FILE`、`PATH`、`DIR` 是任意文本（值余下的全部），别的名字（`N`、`MIB`、`COUNT`、`GIB`、`SHIFT`……）是十进制数；
 数都不带符号、空格和后缀，超过 64 位的拒。同一个键在两张表里时（macOS 的 `engine`：`jit|threaded|threaded-only`
 和 `auto|shadow|hv`）两种写法都收。表里所有的开关都是这样查的，没有留给读者查格式的。
