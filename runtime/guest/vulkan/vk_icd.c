@@ -3796,21 +3796,21 @@ static void vkCmdBlitImage_impl(VmiaCmdBuf *cb, VkHandle64 src_h, uint32_t src_l
                 float sz_norm = ((float)so[2] + t * (float)(so[5] - so[2])) / (float)s_depth;
                 if (sz_norm < 0.0f) sz_norm = 0.0f;
                 if (sz_norm > 1.0f) sz_norm = 1.0f;
-                uint32_t sz_q = (uint32_t)(sz_norm * 1023.0f + 0.5f);
-                if (sz_q > 1023u) sz_q = 1023u;
+                uint32_t sz_q = (uint32_t)(sz_norm * 65535.0f + 0.5f);
+                if (sz_q > 65535u) sz_q = 65535u;
                 VmiaRecordedOp *op = cb_push_op(cb);
                 if (!op) return;
                 op->kind = 11;
                 op->src_id = src->id;
                 op->dst_id = dst->id;
-                op->gx = (filter & 3u)
-                    | ((sz_q & 0x3Fu) << 2)
+                op->gx = (filter & 1u)
+                    | ((sz_q & 0x7Fu) << 1)
                     | ((src_mip & 0xFu) << 8)
-                    | (((sz_q >> 6) & 0xFu) << 12)
+                    | (((sz_q >> 7) & 0xFu) << 12)
                     | ((dst_mip & 0xFu) << 16)
                     | (1u << 20)
-                    | ((((uint32_t)dz >> 4) & 3u) << 21)
-                    | (((uint32_t)dz & 0xFu) << 28);
+                    | (((sz_q >> 11) & 0x1Fu) << 21)
+                    | (((uint32_t)dz & 0x3Fu) << 26);
                 op->blit_rect[0] = so[0]; op->blit_rect[1] = so[1];
                 op->blit_rect[2] = so[3]; op->blit_rect[3] = so[4];
                 op->blit_rect[4] = doff[0]; op->blit_rect[5] = doff[1];

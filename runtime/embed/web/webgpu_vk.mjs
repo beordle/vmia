@@ -3051,14 +3051,14 @@ export class WebGPUVk {
     const src = this.#images.get(srcId), dst = this.#images.get(dstId);
     if (!src || !dst) return -22;
     const is3dSlice = ((filter & (1 << 20)) !== 0) && src.is3D && dst.is3D;
-    const filt = is3dSlice ? (filter & 3) : (filter & 0xFF);
+    const filt = is3dSlice ? (filter & 1) : (filter & 0xFF);
     const srcMip = Math.min((filter >>> 8) & (is3dSlice ? 0xF : 0xFF), Math.max(0, (src.mipLevelCount || 1) - 1));
     const dstMip = Math.min((filter >>> 16) & (is3dSlice ? 0xF : 0xFF), Math.max(0, (dst.mipLevelCount || 1) - 1));
     const srcMaxZ = src.is3D ? Math.max(1, (src.arrayLayers || 1) >>> srcMip) : (src.arrayLayers || 1);
     const dstMaxZ = dst.is3D ? Math.max(1, (dst.arrayLayers || 1) >>> dstMip) : (dst.arrayLayers || 1);
     const srcLayer = is3dSlice ? 0 : Math.min((filter >>> 24) & 0xF, Math.max(0, srcMaxZ - 1));
     const dstLayer = is3dSlice
-      ? Math.min((((filter >>> 28) & 0xF) | (((filter >>> 21) & 3) << 4)), Math.max(0, dstMaxZ - 1))
+      ? Math.min(((filter >>> 26) & 0x3F), Math.max(0, dstMaxZ - 1))
       : Math.min((filter >>> 28) & 0xF, Math.max(0, dstMaxZ - 1));
     const sw = Math.max(1, src.width >>> srcMip), sh = Math.max(1, src.height >>> srcMip);
     const dw = Math.max(1, dst.width >>> dstMip), dh = Math.max(1, dst.height >>> dstMip);
@@ -3066,7 +3066,9 @@ export class WebGPUVk {
     if (!this.#activeEnc) this.#activeEnc = this.#device.createCommandEncoder();
     // Fast path: 1:1 non-flipped same-format copy (supports sub-rects and integer/depth formats)
     const cw = sx1 - sx0, ch = sy1 - sy0;
-    if (!is3dSlice && src.sampleCount === 1 && dst.sampleCount === 1 && src.format === dst.format &&
+    const isDepthFmt = src.format.startsWith('depth') || src.format === 'stencil8';
+    const fullSubres = sx0 === 0 && sy0 === 0 && dx0 === 0 && dy0 === 0 && cw === sw && ch === sh && cw === dw && ch === dh;
+    if (!is3dSlice && (!isDepthFmt || fullSubres) && src.sampleCount === 1 && dst.sampleCount === 1 && src.format === dst.format &&
         sx0 >= 0 && sy0 >= 0 && dx0 >= 0 && dy0 >= 0 && cw > 0 && ch > 0 &&
         (dx1 - dx0) === cw && (dy1 - dy0) === ch &&
         sx0 + cw <= sw && sy0 + ch <= sh && dx0 + cw <= dw && dy0 + ch <= dh &&
@@ -3200,16 +3202,89 @@ export class WebGPUVk {
       effSrcMip = 0;
       effSrcLayer = 0;
     }
+    const vx = Math.max(0, Math.min(dx0, dx1)), vy = Math.max(0, Math.min(dy0, dy1));
+    const vw = Math.min(dw - vx, Math.abs(dx1 - dx0)), vh = Math.min(dh - vy, Math.abs(dy1 - dy0));
+    if (dst.format.startsWith('depth') && src.format.startsWith('depth')) {
+      const depthKey = `depthBlit:${dst.format}`;
+      let dPipe = this.#blitPipelines.get(depthKey);
+      if (!dPipe) {
+        const dCode = `
+          struct BlitRect { uv: vec4<f32> };
+          @group(0) @binding(0) var<uniform> rect: BlitRect;
+          @group(0) @binding(1) var srcTex: texture_depth_2d;
+          struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
+          @vertex fn vs(@builtin(vertex_index) vid: u32) -> VSOut {
+            var p = array<vec2<f32>, 3>(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
+            var t = array<vec2<f32>, 3>(vec2(0.0, 1.0), vec2(2.0, 1.0), vec2(0.0, -1.0));
+            var o: VSOut;
+            o.pos = vec4(p[vid], 0.0, 1.0);
+            o.uv = mix(rect.uv.xy, rect.uv.zw, t[vid]);
+            return o;
+          }
+          @fragment fn fs(in: VSOut) -> @builtin(frag_depth) f32 {
+            let dims = vec2<f32>(textureDimensions(srcTex, 0));
+            let xy = vec2<i32>(clamp(in.uv, vec2<f32>(0.0), vec2<f32>(0.999999)) * dims);
+            return textureLoad(srcTex, xy, 0);
+          }
+        `;
+        const dMod = this.#device.createShaderModule({code: dCode});
+        dPipe = this.#device.createRenderPipeline({
+          layout: 'auto',
+          vertex: {module: dMod, entryPoint: 'vs'},
+          fragment: {module: dMod, entryPoint: 'fs', targets: []},
+          depthStencil: {format: dst.format, depthWriteEnabled: true, depthCompare: 'always'},
+          primitive: {topology: 'triangle-list'},
+        });
+        this.#blitPipelines.set(depthKey, dPipe);
+      }
+      const dSrcView = effSrc.texture.createView({
+        dimension: '2d',
+        aspect: 'depth-only',
+        baseMipLevel: effSrcMip,
+        mipLevelCount: 1,
+        baseArrayLayer: effSrcLayer,
+        arrayLayerCount: 1,
+      });
+      const dDstView = (dst.mipLevelCount > 1 || dstLayer > 0) ? this.#getRtView(dst, dstMip, dstLayer) : dst.view;
+      const dUbo = this.#device.createBuffer({size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST});
+      this.#device.queue.writeBuffer(dUbo, 0, new Float32Array([flipX ? u1 : u0, flipY ? v1 : v0, flipX ? u0 : u1, flipY ? v0 : v1]));
+      const dBg = this.#device.createBindGroup({
+        layout: dPipe.getBindGroupLayout(0),
+        entries: [{binding: 0, resource: {buffer: dUbo}}, {binding: 1, resource: dSrcView}],
+      });
+      const hasSt = dst.format.includes('stencil');
+      const dPass = this.#activeEnc.beginRenderPass({
+        colorAttachments: [],
+        depthStencilAttachment: {
+          view: dDstView,
+          depthLoadOp: 'load',
+          depthStoreOp: 'store',
+          ...(hasSt ? {stencilLoadOp: 'load', stencilStoreOp: 'store'} : {}),
+        },
+      });
+      if (vw > 0 && vh > 0) {
+        if (typeof dPass.setViewport === 'function') dPass.setViewport(vx, vy, vw, vh, 0, 1);
+        if (typeof dPass.setScissorRect === 'function') dPass.setScissorRect(vx, vy, vw, vh);
+      }
+      dPass.setPipeline(dPipe);
+      dPass.setBindGroup(0, dBg);
+      dPass.draw(3, 1, 0, 0);
+      dPass.end();
+      if (typeof this.#device.queue.onSubmittedWorkDone === 'function') {
+        this.#device.queue.onSubmittedWorkDone().then(() => dUbo.destroy());
+      }
+      this.#lastRenderedImgId = dstId;
+      this.#pendingBlitFlush = true;
+      return 0;
+    }
     const pipe = this.#getBlitPipeline(dst.format, is3D);
     const srcView = (effSrc.mipLevelCount > 1 || effSrcLayer > 0) ? this.#getRtView(effSrc, effSrcMip, effSrcLayer) : effSrc.view;
     const dstView = (dst.mipLevelCount > 1 || dstLayer > 0) ? this.#getRtView(dst, dstMip, dstLayer) : dst.view;
-    const vx = Math.max(0, Math.min(dx0, dx1)), vy = Math.max(0, Math.min(dy0, dy1));
-    const vw = Math.min(dw - vx, Math.abs(dx1 - dx0)), vh = Math.min(dh - vy, Math.abs(dy1 - dy0));
     if (is3D) {
       const dstDepth = Math.max(1, (dst.arrayLayers || 1) >>> dstMip);
       const zStart = is3dSlice ? dstLayer : 0;
       const zEnd = is3dSlice ? Math.min(dstDepth, dstLayer + 1) : dstDepth;
-      const explicitZNorm = is3dSlice ? ((((filter >>> 2) & 0x3F) | (((filter >>> 12) & 0xF) << 6)) / 1023.0) : null;
+      const explicitZNorm = is3dSlice ? ((((filter >>> 1) & 0x7F) | (((filter >>> 12) & 0xF) << 7) | (((filter >>> 21) & 0x1F) << 11)) / 65535.0) : null;
       for (let dz = zStart; dz < zEnd; ++dz) {
         const ubo = this.#device.createBuffer({size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST});
         this.#device.queue.writeBuffer(ubo, 0, new Float32Array([
