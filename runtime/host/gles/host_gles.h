@@ -109,6 +109,8 @@ typedef struct HostGlesApi {
     uint32_t (*get_uniform_block_index)(void *ctx, uint32_t prog, const char *name);
     void (*uniform_block_binding)(void *ctx, uint32_t prog, uint32_t block_index, uint32_t binding_point);
     void (*bind_buffer_range)(void *ctx, uint32_t target, uint32_t index, uint32_t buf, uint64_t offset, uint64_t size);
+    void (*copy_buffer_sub_data)(void *ctx, uint32_t read_target, uint32_t write_target,
+                                 uint64_t read_off, uint64_t write_off, uint64_t size);
 } HostGlesApi;
 
 typedef struct HostGles HostGles;

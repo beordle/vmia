@@ -1036,6 +1036,16 @@ GL_EXPORT void glBindBufferRange(GLenum target, GLuint index, GLuint buffer, GLi
 GL_EXPORT void glBindBufferBase(GLenum target, GLuint index, GLuint buffer) {
     glBindBufferRange(target, index, buffer, 0, 0);
 }
+GL_EXPORT void glCopyBufferSubData(GLenum read_target, GLenum write_target,
+                                   GLintptr read_off, GLintptr write_off, GLsizeiptr size) {
+    VmiaGlesCtx *c = current_ctx();
+    if (!c || read_off < 0 || write_off < 0 || size <= 0) return;
+    unsigned char *p = begin_cmd(c, GLES_OP_COPY_BUFFER_SUB_DATA, 32);
+    if (p) {
+        put_u32(p, 0, read_target), put_u32(p, 4, write_target);
+        put_u64(p, 8, (uint64_t)read_off), put_u64(p, 16, (uint64_t)write_off), put_u64(p, 24, (uint64_t)size);
+    }
+}
 GL_EXPORT void glRenderbufferStorageMultisample(GLenum target, GLsizei samples, GLenum fmt, GLsizei w, GLsizei h) {
     (void)samples; glRenderbufferStorage(target, fmt, w, h);
 }
@@ -1322,6 +1332,7 @@ GL_EXPORT void *vmia_gles_lookup_proc(const char *name) {
         {"glUniformBlockBinding", (void *)glUniformBlockBinding},
         {"glBindBufferRange", (void *)glBindBufferRange},
         {"glBindBufferBase", (void *)glBindBufferBase},
+        {"glCopyBufferSubData", (void *)glCopyBufferSubData},
         {"glGetTexImage", (void *)glGetTexImage},
         {"glVertexAttrib4f", (void *)glVertexAttrib4f},
         {"glVertexAttrib4fARB", (void *)glVertexAttrib4f},

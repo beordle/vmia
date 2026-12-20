@@ -670,6 +670,14 @@ static int exec_one(HostGles *g, GlesContext *c, uint32_t op, CmdReader *r) {
             a->bind_buffer_range(actx, target, index, name_map_get(&c->buffers, bgid), offset, size);
         return 0;
     }
+    case GLES_OP_COPY_BUFFER_SUB_DATA: {
+        uint32_t rt, wt;
+        uint64_t ro, wo, sz;
+        if (rd_u32(r, &rt) || rd_u32(r, &wt) || rd_u64(r, &ro) || rd_u64(r, &wo) || rd_u64(r, &sz))
+            return -LINUX_EINVAL;
+        if (a->copy_buffer_sub_data) a->copy_buffer_sub_data(actx, rt, wt, ro, wo, sz);
+        return 0;
+    }
     default:
         return -LINUX_EINVAL;
     }

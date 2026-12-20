@@ -225,6 +225,7 @@ export class WebGPUGl {
   #boundElemBuf = 0;
   #boundTexBuf = 0;
   #boundUniformBuf = 0;
+  #boundBufByTarget = new Map(); // target -> bufId
   #uboBindings = new Map(); // bindingPoint -> {bufId, offset, size}
   #fallbackUbo = null;
   #boundVao = 0;
@@ -1648,9 +1649,11 @@ export class WebGPUGl {
         if (target === 0x8A11 /* GL_UNIFORM_BUFFER */) {
           this.#uboBindings.set(index >>> 0, {bufId, offset: offset >>> 0, size: size >>> 0});
           this.#boundUniformBuf = bufId;
+          this.#boundBufByTarget.set(target, bufId);
         }
       },
       glBindBuffer: (target, id) => {
+        this.#boundBufByTarget.set(target, id);
         if (target === GL.ARRAY_BUFFER) this.#boundArrayBuf = id;
         else if (target === GL.ELEMENT_ARRAY_BUFFER) {
           const vao = this.#vaos.get(this.#boundVao) || this.#vaos.get(0);
@@ -1660,9 +1663,7 @@ export class WebGPUGl {
       },
       glBufferData: (target, size, dataPtr, usage) => {
         const id = target === GL.ELEMENT_ARRAY_BUFFER ? this.#currentElemBuf()
-          : target === GL.TEXTURE_BUFFER ? this.#boundTexBuf
-          : target === 0x8A11 ? this.#boundUniformBuf
-          : this.#boundArrayBuf;
+          : (this.#boundBufByTarget.get(target) || 0);
         const buf = this.#buffers.get(id);
         if (!buf || size <= 0) return;
         if (buf.gpuBuffer && this.#activeEnc) this.#flushFrame();
@@ -1674,7 +1675,7 @@ export class WebGPUGl {
         buf.ver = this.#texVerSeq++;
         buf.gpuBuffer = this.#device.createBuffer({
           size: aligned,
-          usage: GPUBufferUsage.VERTEX | GPUBufferUsage.INDEX | GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+          usage: GPUBufferUsage.VERTEX | GPUBufferUsage.INDEX | GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
         });
         const keepCpu = size <= (32 << 20);
         if (dataPtr) {
@@ -1694,9 +1695,7 @@ export class WebGPUGl {
       },
       glBufferSubData: (target, offset, size, dataPtr) => {
         const id = target === GL.ELEMENT_ARRAY_BUFFER ? this.#currentElemBuf()
-          : target === GL.TEXTURE_BUFFER ? this.#boundTexBuf
-          : target === 0x8A11 ? this.#boundUniformBuf
-          : this.#boundArrayBuf;
+          : (this.#boundBufByTarget.get(target) || 0);
         const buf = this.#buffers.get(id);
         if (!buf?.gpuBuffer || !dataPtr || size <= 0) return;
         if (this.#activeEnc) this.#flushFrame();
@@ -1713,6 +1712,26 @@ export class WebGPUGl {
         const copy = new Uint8Array(aligned);
         copy.set(raw);
         this.#device.queue.writeBuffer(buf.gpuBuffer, offset & ~3, copy);
+      },
+      glCopyBufferSubData: (readTarget, writeTarget, readOff, writeOff, size) => {
+        const srcId = readTarget === GL.ELEMENT_ARRAY_BUFFER ? this.#currentElemBuf()
+          : (this.#boundBufByTarget.get(readTarget) || 0);
+        const dstId = writeTarget === GL.ELEMENT_ARRAY_BUFFER ? this.#currentElemBuf()
+          : (this.#boundBufByTarget.get(writeTarget) || 0);
+        const src = this.#buffers.get(srcId);
+        const dst = this.#buffers.get(dstId);
+        if (!src?.gpuBuffer || !dst?.gpuBuffer || size <= 0) return;
+        if (this.#activeEnc) this.#flushFrame();
+        if (dst.gpuBufferU16) { const old = dst.gpuBufferU16; this.#device.queue.onSubmittedWorkDone().then(() => old.destroy()); dst.gpuBufferU16 = null; }
+        if (src.cpuData && dst.cpuData && readOff + size <= src.cpuData.length && writeOff + size <= dst.cpuData.length) {
+          dst.cpuData.set(src.cpuData.subarray(readOff, readOff + size), writeOff);
+        }
+        const copySize = Math.min((size + 3) & ~3, src.gpuBuffer.size - (readOff & ~3), dst.gpuBuffer.size - (writeOff & ~3));
+        if (copySize > 0) {
+          const enc = this.#device.createCommandEncoder();
+          enc.copyBufferToBuffer(src.gpuBuffer, readOff & ~3, dst.gpuBuffer, writeOff & ~3, copySize);
+          this.#device.queue.submit([enc.finish()]);
+        }
       },
 
       glGenVertexArrays: (n, outPtr) => {

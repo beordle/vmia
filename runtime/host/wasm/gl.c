@@ -22,6 +22,7 @@ GL_IMPORT(glBlitFramebuffer) void gl_blit_framebuffer(GLint sx0, GLint sy0, GLin
 GL_IMPORT(glGetUniformBlockIndex) GLuint gl_get_uniform_block_index(GLuint prog, const GLchar *name);
 GL_IMPORT(glUniformBlockBinding) void gl_uniform_block_binding(GLuint prog, GLuint block_index, GLuint binding);
 GL_IMPORT(glBindBufferRange) void gl_bind_buffer_range(GLenum target, GLuint index, GLuint buf, uint32_t offset, uint32_t size);
+GL_IMPORT(glCopyBufferSubData) void gl_copy_buffer_sub_data(GLenum rt, GLenum wt, uint32_t ro, uint32_t wo, uint32_t sz);
 GL_IMPORT(glRenderbufferStorage) void gl_renderbuffer_storage(GLenum target, GLenum format, GLsizei width, GLsizei height);
 GL_IMPORT(glDetachShader) void gl_detach_shader(GLuint program, GLuint shader);
 GL_IMPORT(glUniform1f) void gl_uniform1f(GLint loc, GLfloat v0);
@@ -269,6 +270,10 @@ static void gles_bind_buf_range(void *ctx, uint32_t target, uint32_t index, uint
     (void)ctx;
     gl_bind_buffer_range(target, index, buf, (uint32_t)offset, (uint32_t)size);
 }
+static void gles_copy_buf_sub(void *ctx, uint32_t rt, uint32_t wt, uint64_t ro, uint64_t wo, uint64_t sz) {
+    (void)ctx;
+    gl_copy_buffer_sub_data(rt, wt, (uint32_t)ro, (uint32_t)wo, (uint32_t)sz);
+}
 
 const HostGlesApi *wasm_gles_api(void) {
     static const HostGlesApi api = {
@@ -307,6 +312,7 @@ const HostGlesApi *wasm_gles_api(void) {
         .get_uniform_block_index = gles_get_ubo_idx,
         .uniform_block_binding = gles_ubo_bind,
         .bind_buffer_range = gles_bind_buf_range,
+        .copy_buffer_sub_data = gles_copy_buf_sub,
     };
     return &api;
 }
