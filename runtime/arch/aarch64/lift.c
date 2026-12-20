@@ -1551,9 +1551,22 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, int
             put_reg(b, rd, sf, 0, ir_select(b, take, vn, vm));
             return 0;
         }
-        // 4g. Data-processing (2 source): UDIV, SDIV, LSLV, LSRV, ASRV, RORV
+        // 4g. Data-processing (2 source): UDIV, SDIV, LSLV, LSRV, ASRV, RORV, CRC32*, CRC32C*
         if (op1 == 1 && op2 == 6 && op0 == 0) {
             unsigned opcode = (insn >> 10) & 0x3fu;
+            if ((opcode & 0x38u) == 0x10u) { // CRC32 (C = opcode bit 2, sz = bits 1:0; X with sf only)
+                unsigned sz = opcode & 3u;
+                if ((sz == 3u) != (sf != 0)) {
+                    ir_term_trap(b, IR_TRAP_UNIMPLEMENTED, pc, insn);
+                    return 1;
+                }
+                IrValue crc = ir_conv(b, IR_ZEXT, IR_I64, get_reg(b, rn, 0, 0));
+                IrValue data = sf ? get_reg(b, rm, 1, 0) : ir_conv(b, IR_ZEXT, IR_I64, get_reg(b, rm, 0, 0));
+                IrValue value = ir_call(b, aarch64_ir_helpers[AARCH64_HELPER_CRC32], IR_I64, crc, data,
+                                        ir_const(b, IR_I64, sz | (opcode & 4u)));
+                put_reg(b, rd, 0, 0, ir_conv(b, IR_TRUNC, IR_I32, value));
+                return 0;
+            }
             IrValue vn = get_reg(b, rn, sf, 0);
             IrValue vm = get_reg(b, rm, sf, 0);
             IrOpcode iop;

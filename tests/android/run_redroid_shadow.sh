@@ -70,7 +70,11 @@ if [ ! -d "$state/system" ]; then
     mv "$state/root/vendor" "$state/vendor"
     mkdir "$state/root/system" "$state/root/vendor"
 fi
-"${ZIG:-zig}" cc -target x86_64-linux-musl -static -fPIE -pie -O2 -Wall -Wextra -Werror \
+# The launcher is a program of the image's own architecture (ELF e_machine of its init: 0xb7 AArch64),
+# so that its exec of /init stays in one guest machine.
+arch=x86_64
+[ "$(od -An -tx1 -j18 -N1 "$state/system/bin/init" | tr -d ' ')" = b7 ] && arch=aarch64
+"${ZIG:-zig}" cc -target $arch-linux-musl -static -fPIE -pie -O2 -Wall -Wextra -Werror \
     "$here/launch_tmpfs_init.c" -o "$state/probe/launch-tmpfs-init"
 python3 -I -B - "$state" "$here/../../runtime/tools" <<'PY'
 from pathlib import Path

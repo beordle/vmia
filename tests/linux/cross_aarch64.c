@@ -178,6 +178,33 @@ static int spawn_mode(const char *self, const char *dir, const char *mode, char 
     return WEXITSTATUS(st);
 }
 
+// CRC32 and CRC32C, byte by byte and eight bytes at once, against the check values of "123456789"
+// (CRC-32 0xCBF43926, CRC-32C 0xE3069283; scudo's allocator checksums its headers with CRC32CX).
+__attribute__((target("crc"))) static int crc_checks(void) {
+    static const char text[] = "123456789";
+    uint32_t c32 = 0xffffffffu, c32c = 0xffffffffu;
+    for (int i = 0; i < 9; ++i) {
+        uint32_t byte = (unsigned char)text[i];
+        __asm__("crc32b %w0, %w0, %w1" : "+r"(c32) : "r"(byte));
+        __asm__("crc32cb %w0, %w0, %w1" : "+r"(c32c) : "r"(byte));
+    }
+    if ((c32 ^ 0xffffffffu) != 0xCBF43926u || (c32c ^ 0xffffffffu) != 0xE3069283u) return 1;
+    uint64_t word;
+    memcpy(&word, text, 8);
+    uint32_t x = 0xffffffffu, cx = 0xffffffffu, bx = 0xffffffffu, bcx = 0xffffffffu;
+    __asm__("crc32x %w0, %w0, %1" : "+r"(x) : "r"(word));
+    __asm__("crc32cx %w0, %w0, %1" : "+r"(cx) : "r"(word));
+    uint32_t half = (uint32_t)word, h = 0xffffffffu, hc = 0xffffffffu;
+    __asm__("crc32w %w0, %w0, %w1\n\tcrc32cw %w2, %w2, %w1" : "+r"(h), "+r"(half), "+r"(hc));
+    for (int i = 0; i < 8; ++i) {
+        uint32_t byte = (unsigned char)text[i];
+        __asm__("crc32b %w0, %w0, %w1" : "+r"(bx) : "r"(byte));
+        __asm__("crc32cb %w0, %w0, %w1" : "+r"(bcx) : "r"(byte));
+        if (i == 3 && (h != bx || hc != bcx)) return 1;
+    }
+    return x != bx || cx != bcx;
+}
+
 int main(int argc, char **argv) {
     if (argc == 3) return run_dso_child(argv[1], argv[2]);
     if (argc < 2) return 2;
@@ -187,6 +214,7 @@ int main(int argc, char **argv) {
 
     struct utsname uts;
     if (uname(&uts) != 0 || strcmp(uts.machine, "aarch64") != 0) return 3;
+    if (crc_checks()) return 22;
 
     // 1. Pthreads + TLS + atomics:
     pthread_t th[4];

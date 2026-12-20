@@ -80,6 +80,7 @@ enum {
     AARCH64_HELPER_MRS = 0,
     AARCH64_HELPER_FP_OP,
     AARCH64_HELPER_SIMD_OP,
+    AARCH64_HELPER_CRC32, // CRC32{B,H,W,X} and CRC32C{B,H,W,X}: a = the CRC, b = the data, c = sz | C << 2
     AARCH64_HELPER_COUNT,
 };
 

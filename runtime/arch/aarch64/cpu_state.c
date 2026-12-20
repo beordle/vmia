@@ -1353,16 +1353,34 @@ static uint64_t helper_simd_op(void *state, uint64_t insn64, uint64_t b, uint64_
     return 1;
 }
 
+// CRC32 and CRC32C (Arm ARM, "CRC32", "CRC32C"): the bit-reflected CRC of the low 8 << sz bits of
+// `data` onto `crc`, with the polynomial 0x04C11DB7 (CRC32) or 0x1EDC6F41 (CRC32C, C set), without
+// the initial or final inversion. Reads no state, so a block may call it anywhere.
+static uint64_t helper_crc32(void *state, uint64_t crc, uint64_t data, uint64_t kind) {
+    (void)state;
+    const uint32_t reflected = kind & 4 ? 0x82F63B78u : 0xEDB88320u;
+    unsigned bits = 8u << (kind & 3);
+    uint32_t value = (uint32_t)crc;
+    for (unsigned i = 0; i < bits; ++i) {
+        value ^= (uint32_t)(data >> i) & 1u;
+        value = (value >> 1) ^ (reflected & (0u - (value & 1u)));
+    }
+    return value;
+}
+
 static const IrHelper helper_mrs_def = {"aarch64_mrs", helper_mrs, IR_HELPER_READS_STATE, AARCH64_HELPER_MRS, 1};
 static const IrHelper helper_fp_def = {"aarch64_fp_op", helper_fp_op, IR_HELPER_READS_STATE | IR_HELPER_WRITES_STATE,
                                        AARCH64_HELPER_FP_OP, 1};
 static const IrHelper helper_simd_def = {"aarch64_simd_op", helper_simd_op,
                                          IR_HELPER_READS_STATE | IR_HELPER_WRITES_STATE, AARCH64_HELPER_SIMD_OP, 1};
 
+static const IrHelper helper_crc32_def = {"aarch64_crc32", helper_crc32, 0, AARCH64_HELPER_CRC32, 1};
+
 const IrHelper *const aarch64_ir_helpers[AARCH64_HELPER_COUNT] = {
     [AARCH64_HELPER_MRS] = &helper_mrs_def,
     [AARCH64_HELPER_FP_OP] = &helper_fp_def,
     [AARCH64_HELPER_SIMD_OP] = &helper_simd_def,
+    [AARCH64_HELPER_CRC32] = &helper_crc32_def,
 };
 
 const IrGuest aarch64_ir_guest = {
