@@ -22,12 +22,18 @@
    and then, and the first message at {0, 0} was refused natively. So the unprivileged child first
    finds the lowest soft limit at which one descriptor goes (each one sent is read back at once),
    which is what the user has in flight then; 126 above it, one message with 253 (SCM_MAX_FD) goes
-   and one more is refused. That holds whatever the others hold, and while it changes by no more than
-   126 in the few system calls between the search and the two messages. It still tells a count
-   that charges the message's own descriptors before the check (253 refused) and one that does not
-   charge them (one more goes). It cannot tell "at or above the soft limit" from "above" (one more in
-   flight elsewhere reads the same): `alone` says the user has nothing else in flight, as in an
-   instance, which counts its own processes' alone (core/net/unix.c): then the lowest is 0.
+   and one more is refused. That holds whatever the others hold, as long as what they hold moves by
+   no more than 126 between the search (any probe of it) and the two messages. Another process of
+   the user that sends a batch of 200 and reads it back (memfd_many, run natively by the same check)
+   moves it more, now and then: so natively an attempt that fails is made again, up to ATTEMPTS
+   times, and the test fails only when every one does. A correct kernel passes every attempt when
+   nothing else changes; a count that charges the message's own descriptors before the check fails
+   every one (253 refused), and so does one that does not charge them at all (one more goes). The
+   relative form cannot tell "at or above the soft limit" from "above" (one more in flight elsewhere
+   reads the same): `alone` says the user has nothing else in flight, as in an instance, which
+   counts its own processes' alone (core/net/unix.c). Then there is one attempt: the
+   lowest is 0, and once everything sent is read back it is 0 again (a count that receiving does not
+   lower fails).
 
    Usage: nofile_inherit [alone]. Self-checking; the native kernel is its oracle. */
 #define _GNU_SOURCE
@@ -276,7 +282,9 @@ static int zero(void) {
     return failed;
 }
 
-enum { SCM_MAX = 253, SLACK = 126 }; // Linux's SCM_MAX_FD: the most descriptors one message takes
+// Linux's SCM_MAX_FD, the most descriptors one message takes; how far above the lowest soft limit
+// that takes one the boundary is checked; how many attempts natively.
+enum { SCM_MAX = 253, SLACK = 126, ATTEMPTS = 8 };
 
 // Sends `count` (1 to SCM_MAX) descriptors over `socket` in one message, standard input and output
 // in turn: its result, or -errno.
@@ -308,11 +316,12 @@ static int set_soft(unsigned long soft) {
     return setrlimit(RLIMIT_NOFILE, &limit);
 }
 
-// Reads the message waiting on `socket` and closes the descriptors it brings: 0, or -1.
-static int drain(int socket) {
+// Reads the message waiting on `socket`, which must bring `count` (1 to SCM_MAX) descriptors, and
+// closes them: 0, or -1.
+static int drain(int socket, int count) {
     char byte;
     union {
-        char buffer[CMSG_SPACE(sizeof(int))];
+        char buffer[CMSG_SPACE(sizeof(int) * SCM_MAX)];
         struct cmsghdr align;
     } control;
     struct iovec vector = {.iov_base = &byte, .iov_len = 1};
@@ -321,11 +330,12 @@ static int drain(int socket) {
     if (recvmsg(socket, &message, MSG_DONTWAIT) != 1) return -1;
     struct cmsghdr *header = CMSG_FIRSTHDR(&message);
     if (!header || header->cmsg_level != SOL_SOCKET || header->cmsg_type != SCM_RIGHTS ||
-        header->cmsg_len != CMSG_LEN(sizeof(int)))
+        header->cmsg_len != CMSG_LEN(sizeof(int) * (size_t)count))
         return -1;
-    int fd;
-    memcpy(&fd, CMSG_DATA(header), sizeof(fd));
-    return close(fd);
+    int fds[SCM_MAX], failed = 0;
+    memcpy(fds, CMSG_DATA(header), sizeof(int) * (size_t)count);
+    for (int index = 0; index < count; ++index) failed |= close(fds[index]);
+    return failed ? -1 : 0;
 }
 
 // Whether one descriptor goes at a soft limit of `soft`: 1 it went, 0 ETOOMANYREFS, -1 anything
@@ -335,7 +345,7 @@ static int probe(const int ends[2], unsigned long soft, unsigned long most) {
     int result = send_rights(ends[0], 1);
     if (set_soft(most)) return -1;
     if (result == -ETOOMANYREFS) return 0;
-    return result == 1 && !drain(ends[1]) ? 1 : -1;
+    return result == 1 && !drain(ends[1], 1) ? 1 : -1;
 }
 
 // The lowest soft limit at which one descriptor goes (searched upwards from 0 in doubling steps,
@@ -361,10 +371,39 @@ static long lowest_soft(const int ends[2], unsigned long most) {
     return (long)low;
 }
 
-// An unprivileged child finds the lowest soft limit at which one descriptor goes, then, at SLACK
-// above it, sends SCM_MAX descriptors in one message: that goes, as the message's own are counted
-// after the check; one more, with SCM_MAX of its own in flight, is refused (ETOOMANYREFS). With
-// `alone` (nothing else of the user's in flight, as in an instance) that lowest soft limit is 0.
+// One attempt: finds the lowest soft limit at which one descriptor goes, then, at SLACK above it,
+// sends SCM_MAX descriptors in one message: that goes, as the message's own are counted after the
+// check; one more, with SCM_MAX of its own in flight, is refused (ETOOMANYREFS). Then it reads back
+// what went. With `alone` (nothing else of the user's in flight) the lowest is 0, before and after.
+// 0 passed; 1 failed, `why` says how; -1 an error no other process can cause, printed.
+static int attempt(const int ends[2], unsigned long most, int alone, char *why, size_t size) {
+    long lowest = lowest_soft(ends, most);
+    if (lowest == -1) return printf("SCM_RIGHTS: one descriptor neither goes nor is refused\n"), -1;
+    if (lowest == -2 || (unsigned long)lowest + SLACK > most)
+        return snprintf(why, size, "the user has more in flight than a soft limit of %lu allows", most - SLACK), 1;
+    if (alone && lowest)
+        return snprintf(why, size, "with nothing in flight, one descriptor goes from a soft limit of %ld, not 0", lowest), 1;
+    unsigned long soft = (unsigned long)lowest + SLACK;
+    if (set_soft(soft)) return perror("setrlimit"), -1;
+    int many = send_rights(ends[0], SCM_MAX), one = many == 1 ? send_rights(ends[0], 1) : 0;
+    if (set_soft(most)) return perror("setrlimit"), -1;
+    if ((many == 1 && drain(ends[1], SCM_MAX)) || (one == 1 && drain(ends[1], 1)))
+        return printf("SCM_RIGHTS: what went cannot be read back\n"), -1;
+    if (many != 1)
+        return snprintf(why, size, "at a soft limit of %lu, %d above the lowest that takes one: %d descriptors give %d, not 1",
+                        soft, SLACK, SCM_MAX, many), 1;
+    if (one != -ETOOMANYREFS)
+        return snprintf(why, size, "at a soft limit of %lu, %d of its own in flight: one more gives %d, not -ETOOMANYREFS (%d)",
+                        soft, SCM_MAX, one, -ETOOMANYREFS), 1;
+    if (!alone) return 0;
+    if ((lowest = lowest_soft(ends, most)) == -1) return printf("SCM_RIGHTS: one descriptor neither goes nor is refused\n"), -1;
+    if (lowest)
+        return snprintf(why, size, "with everything read back, one descriptor goes from a soft limit of %ld, not 0",
+                        lowest == -2 ? (long)most + 1 : lowest), 1;
+    return 0;
+}
+
+// An unprivileged child makes attempts until one passes: one with `alone`, ATTEMPTS without.
 static int rights_child(int alone) {
     int ends[2];
     if (socketpair(AF_UNIX, SOCK_DGRAM, 0, ends)) return perror("socketpair"), 1;
@@ -372,23 +411,14 @@ static int rights_child(int alone) {
     struct rlimit limit;
     if (getrlimit(RLIMIT_NOFILE, &limit)) return perror("getrlimit"), 1;
     unsigned long most = limit.rlim_max == RLIM_INFINITY || limit.rlim_max > 1ul << 20 ? 1ul << 20 : limit.rlim_max;
-    long lowest = lowest_soft(ends, most);
-    if (lowest == -1) return printf("SCM_RIGHTS: one descriptor neither goes nor is refused\n"), 1;
-    if (lowest == -2 || (unsigned long)lowest + SLACK > most)
-        return printf("SCM_RIGHTS: the user has more in flight than a soft limit of %lu allows\n", most - SLACK), 1;
-    int failed = 0, result;
-    if (alone && lowest)
-        printf("SCM_RIGHTS with nothing in flight: one descriptor goes from a soft limit of %ld, not 0\n", lowest),
-            failed = 1;
-    unsigned long soft = (unsigned long)lowest + SLACK;
-    if (set_soft(soft)) return perror("setrlimit"), 1;
-    if ((result = send_rights(ends[0], SCM_MAX)) != 1)
-        printf("SCM_RIGHTS at a soft limit of %lu, %d above the lowest that takes one: %d descriptors give %d, not 1\n",
-               soft, SLACK, SCM_MAX, result), failed = 1;
-    else if ((result = send_rights(ends[0], 1)) != -ETOOMANYREFS)
-        printf("SCM_RIGHTS at a soft limit of %lu, %d of its own in flight: one more gives %d, not -ETOOMANYREFS (%d)\n",
-               soft, SCM_MAX, result, -ETOOMANYREFS), failed = 1;
-    return failed;
+    char why[ATTEMPTS][192];
+    int attempts = alone ? 1 : ATTEMPTS;
+    for (int index = 0; index < attempts; ++index) {
+        int result = attempt(ends, most, alone, why[index], sizeof(why[index]));
+        if (result <= 0) return result < 0;
+    }
+    for (int index = 0; index < attempts; ++index) printf("SCM_RIGHTS, attempt %d of %d: %s\n", index + 1, attempts, why[index]);
+    return 1;
 }
 
 static int rights(int alone) {

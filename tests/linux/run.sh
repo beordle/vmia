@@ -1201,8 +1201,10 @@ fi
 # thread, the caller's own) said ESRCH (refactor/03-files.md, "描述符表有多大"). An unprivileged
 # process at {0, 0} could send no descriptor over SCM_RIGHTS (its `rights`). Linux counts what is in
 # flight per user, every process of the user's on the machine at once: natively the test finds the
-# lowest soft limit that takes one descriptor and checks relative to it; an instance counts its own
-# alone, so under vmia `alone` also wants that lowest limit to be 0. Check V runs it in vmia.wasm too.
+# lowest soft limit that takes one descriptor and checks relative to it, in up to 8 attempts (another
+# process's batches, as memfd_many's below, can move the count meanwhile); an instance counts its own
+# alone, so under vmia `alone` makes one attempt and wants that lowest limit to be 0, before and after
+# everything sent is read back. Check V runs it in vmia.wasm too.
 if ! { selected nofile_inherit-native || selected shadow-nofile_inherit || selected shadow-nofile_inherit-window; }; then
     :
 elif "$out/nofile_inherit" | grep -q '^nofile_inherit skipped'; then
