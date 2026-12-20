@@ -146,7 +146,7 @@ fi
 "$zig" cc -target x86_64-linux-musl -O1 -static -pthread "$here/pushf_steer.c" -o "$out/pushf_steer"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/segment_read.c" -o "$out/segment_read"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/shared_link.c" -o "$out/shared_link"
-"$zig" cc -target x86_64-linux-musl -O1 -static "$here/pipe_wake.c" -o "$out/pipe_wake"
+"$zig" cc -target x86_64-linux-musl -O1 -static -pthread "$here/pipe_wake.c" -o "$out/pipe_wake"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/pipe_parallel.c" -o "$out/pipe_parallel"
 # connect(2) of an AF_INET6 datagram socket to an AF_INET address: its IPv4-mapped peer, as glibc's
 # getaddrinfo needs to order its answers. Self-checking; the native kernel is its oracle.
@@ -1237,6 +1237,14 @@ expect_line pipe_wake-native stdout "pipe_wake ok"
 expect shadow-pipe_wake 0 $run --root / "$out/pipe_wake" all
 expect_line shadow-pipe_wake stdout "pipe_wake ok"
 expect shadow-pipe_wake-rt 0 $run --root / "$out/pipe_wake" rt 5000
+# A child's epoll of a host pipe only this process holds, while this process polls two pipes in a
+# direct sleep: the child's request for a new sample reaches this process's service through the
+# sleep that takes it (14-unix-sockets.md, 7.1). Before, the sleep swallowed it and the child's
+# epoll_wait timed out.
+expect pipe_wake-host-service-native 0 sh -c '(sleep 0.5; echo x) | "$@"' sh "$out/pipe_wake" host-service
+expect_line pipe_wake-host-service-native stdout "pipe_wake host-service ok"
+expect shadow-pipe_wake-host-service 0 sh -c '(sleep 0.5; echo x) | "$@"' sh $run --root / "$out/pipe_wake" host-service
+expect_line shadow-pipe_wake-host-service stdout "pipe_wake host-service ok"
 expect_line shadow-pipe_wake-rt stdout "rt epoll [0-9]* ns"
 # Pipes of different processes of the instance are used at once, each under a lock of its own,
 # not one at a time under the instance's (21-object-scope.md, "Each pipe its own lock"): four

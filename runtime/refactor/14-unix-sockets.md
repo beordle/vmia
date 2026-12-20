@@ -355,6 +355,18 @@ the instance's (core/event/park.c, `direct`) sleeps where the notifier wakes it 
   point in its process hears of it, its own blocker's among them, and another thread's that sleeps
   on its blocker. Its park then ends, or it claims a slot again (a notification for the other
   direction of its pipe, or for another thread's point, does not end its wait).
+- **The taker owns the ring's work.** A ring brings the relay's whole pass (`relay_pass`), not only
+  the point's fan-out, so whoever takes a hand-off owns the rest of it: the signals and remote
+  requests queued for the process have rings of their own (`kernel_wake_ring_pid`), never a point;
+  the scheduler's notice has no direct sleeps; and the instance's service (the sampling of the
+  host descriptors each process holds, `kernel_host_ready_sample`, section 7 of 07-instance.md),
+  whose timer is the relay's own sleep and whose arming rings, is asked for by notifications of
+  its point, `events->host_requests` (an `epoll_ctl` of a host descriptor, a process's end). A
+  sleeper that takes one of those rings its own doorbell, so that the relay samples. Before this,
+  the sleeper did only the point's fan-out, which no queue listens to: a child's `epoll_wait` on a
+  host pipe that only its parent still held timed out while the parent polled two of the child's
+  pipes with a 2 ms timeout (`pipe_wake host-service`, check L). The hand-off is not refused for
+  that point: such notifications are rare, and the taker's ring costs the same as the notifier's.
 - **A slot is held 4 ms at most** (`DIRECT_SPAN_NS`); the rest of a longer wait is the blocker's,
   as before, so threads that sleep for long do not keep the slots from the ones in a round trip.
   The callback's context lives in the process's `KernelWake` (`direct_sleeps`), not on the
@@ -460,7 +472,9 @@ ends are both held, path bindings.
   own pipe (more than the slots), epoll and poll over pipes of six writers, a signal that ends a
   sleep with `EINTR` and one that restarts it (`SA_RESTART`), `poll` and `epoll_wait` timeouts, a
   writer later than a slot is held, two readers of one pipe, `SIGSTOP`/`SIGCONT` and `SIGKILL` of
-  a sleeper; `rt` times round trips (the server in `read`, `epoll_wait`, `poll`, or `epoll_wait`
+  a sleeper; `host-service`, with stdin a host pipe written half a second later, a child's
+  `epoll_wait` on it while only the parent holds it and polls in a direct sleep (the taker's ring,
+  7.1); `rt` times round trips (the server in `read`, `epoll_wait`, `poll`, or `epoll_wait`
   with a TCP socket among its pipes). There is no assertion on the time: it is printed.
 - A real program: python3 from an Alpine rootfs (`tests/linux/unix_demo.py`, run by
   `tests/linux/run.sh` when `VMIA_TEST_PYROOTFS` names one): a server on a path and a forked

@@ -570,6 +570,14 @@ void kernel_wake_service_arm(KernelWake *wake, int enabled) {
 // else that ends the sleep (a local notification, a signal, kernel_task_interrupt) comes through
 // the blocker's wake callback, which wakes the slot. Without a slot to take the notifier rings, as
 // before. A key is the point's offset in the instance's memory, the same in every process.
+//
+// Whoever takes a hand-off owns what the ring would have brought the relay's pass (relay_pass):
+// the signals and remote requests queued for the process come with rings of their own
+// (kernel_wake_ring_pid), never through a point; the fan-out of the point is notify_local; the
+// scheduler's notice has no direct sleeps (direct_usable); and the service, whose timer is the
+// relay's own sleep and whose arming rings, is asked for by notifications of its point
+// (events->host_requests): a sleeper that takes one of those rings its own doorbell, so that the
+// relay samples the host descriptors this process holds for the others.
 
 enum { DIRECT_SPAN_NS = 4 * 1000 * 1000 }; // how long one claim of a slot lasts at most
 
@@ -680,10 +688,17 @@ int kernel_wake_direct_wait(KernelWake *wake, KernelWakePoint *point, KernelThre
             blocker->wake_ctx = NULL;
         }
         kernel_mutex_unlock(&blocker->lock);
-        // A notifier took the slot: what the relay would have done for its point is this thread's.
+        // A notifier took the slot: what the relay's pass would have done for its ring is this
+        // thread's. For a point, the fan-out of its local queues; for the service's point, the
+        // service too, which runs on the relay (it samples the host descriptors this process holds
+        // for every process of the instance): the relay hears of it by a ring of its own doorbell.
         uint32_t left_key = atomic_exchange(&slot->key, 0);
-        if (left_key & KERNEL_WAKE_DIRECT_TAKEN)
-            notify_local(wake, (const KernelWakePoint *)(wake->shared_base + (left_key & ~KERNEL_WAKE_DIRECT_TAKEN) - 1));
+        if (left_key & KERNEL_WAKE_DIRECT_TAKEN) {
+            const KernelWakePoint *taken =
+                (const KernelWakePoint *)(wake->shared_base + (left_key & ~KERNEL_WAKE_DIRECT_TAKEN) - 1);
+            notify_local(wake, taken);
+            if (taken == wake->service_point) ring_doorbell(wake, index);
+        }
         if (kicked || atomic_load(&blocker->signaled) || kernel_signal_deliverable(task)) over = 1;
         else if (kernel_clock_monotonic_ns() >= until) break;
     }
