@@ -3958,6 +3958,7 @@ static MmSpace process_space(void *context, KernelProcess *process) {
 static void space_forked(void *context, KernelInprocessChild *child, KernelProcess *parent) {
     (void)context;
     WasmProcess *self = child->host, *from = process_of(parent);
+    wasm_events_registry_init(&self->epolls, &self->files);
     self->space.brk_start = from->space.brk_start;
     self->space.brk = from->space.brk;
     // Zero-pull fork: inherit only the remaining MISSING chunk descriptors (0 bytes fetched).
@@ -5181,6 +5182,7 @@ int instance_start(const RunSpec *spec) {
     kernel_wake_set_receiver(&worker.instance.wake, kernel_process_set_relay, &worker.inprocess.set);
 
     guest_fd_table_init(&self->files);
+    wasm_events_registry_init(&self->epolls, &self->files);
     const char *mount_error = mount_file_systems(self);
     if (mount_error) return fail(mount_error);
     if (spec->restore) {

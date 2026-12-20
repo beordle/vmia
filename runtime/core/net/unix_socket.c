@@ -784,6 +784,10 @@ static int unix_snapshot_link(KernelSnapshotRestore *restore, uint32_t version, 
         ep->state = KERNEL_TRANSPORT_CONNECTED;
         if (peer_ep) {
             ep->peer = peer_kept->new_ref;
+            if (peer_kept->state == KERNEL_TRANSPORT_CONNECTED && peer_kept->old_peer == h.old_ref && !peer_ep->peer) {
+                peer_ep->peer = self_kept->new_ref;
+                peer_ep->shutdown = peer_kept->shutdown;
+            }
         } else {
             ep->peer = 0;
             ep->shutdown |= KERNEL_UNIX_SHUT_WR;
