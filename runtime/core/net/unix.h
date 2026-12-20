@@ -144,6 +144,7 @@ typedef struct {
     unsigned flags;           // KERNEL_UNIX_MSG_TRUNC, KERNEL_UNIX_MSG_CTRUNC
     unsigned right_count;     // files given to the caller in `rights`
     unsigned stream_boundary; // a credential change or SCM_RIGHTS ends the read, even with MSG_WAITALL
+    uint32_t low_water;       // a stream's SO_RCVLOWAT, as it was when it read (at least 1)
 } KernelUnixReceived;
 
 // recvmsg(2) into `vectors` (`total` bytes): with SO_PASSCRED a stream gathers messages while

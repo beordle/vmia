@@ -9,6 +9,7 @@
 #include "core/fd/fd_table.h"
 #include "core/instance/object.h"
 
+#include <assert.h>
 #include <string.h>
 
 enum {
@@ -20,7 +21,7 @@ enum {
 
 // ---- One operation: the lock, and what it leaves to do once released ----------------------------
 
-void kernel_transport_begin(KernelTransportOp *op, KernelTransport *view) {
+static void start(KernelTransportOp *op, KernelTransport *view) {
     op->view = view;
     op->area = view->area;
     memset(op->in, 0, sizeof(op->in));
@@ -30,20 +31,97 @@ void kernel_transport_begin(KernelTransportOp *op, KernelTransport *view) {
     op->retired_rights = 0;
     op->signal_count = 0;
     op->pool_freed = 0;
+    op->data_path = 0;
+    op->one = NULL;
+    op->reap = 0;
+}
+
+void kernel_transport_begin(KernelTransportOp *op, KernelTransport *view) {
+    start(op, view);
+    memset(op->held, 0, sizeof(op->held));
     kernel_ptable_lock_word(view->table, &view->area->lock);
+}
+
+void kernel_transport_grab(KernelTransportOp *op, KernelTransportEndpoint *endpoint) {
+    assert(!op->data_path);
+    unsigned index = kernel_transport_index(op, endpoint);
+    uint64_t bit = (uint64_t)1 << (index % 64);
+    if (op->held[index / 64] & bit) return;
+    kernel_ptable_lock_word(op->view->table, &endpoint->lock);
+    op->held[index / 64] |= bit;
+}
+
+// The slot `ref` names locked, or NULL with nothing held: what it holds is looked at only then.
+static KernelTransportEndpoint *lock_one(KernelTransportOp *op, uint32_t ref) {
+    uint32_t index = ref & 0xffff;
+    if (!index || index > KERNEL_UNIX_ENDPOINTS) return NULL;
+    KernelTransportEndpoint *endpoint = &op->area->endpoints[index - 1];
+    kernel_ptable_lock_word(op->view->table, &endpoint->lock);
+    if (endpoint->type && endpoint->generation == ref >> 16) return op->one = endpoint;
+    kernel_ptable_unlock_word(&endpoint->lock);
+    return NULL;
+}
+
+KernelTransportEndpoint *kernel_transport_begin_one(KernelTransportOp *op, KernelTransport *view, uint32_t ref) {
+    start(op, view);
+    op->data_path = 1;
+    return lock_one(op, ref);
+}
+
+KernelTransportEndpoint *kernel_transport_switch(KernelTransportOp *op, uint32_t ref) {
+    if (op->one) kernel_ptable_unlock_word(&op->one->lock);
+    op->one = NULL;
+    return lock_one(op, ref);
+}
+
+// The endpoint locks the operation holds go (the area's, if any, after).
+static void let_go_of_endpoints(KernelTransportOp *op) {
+    if (op->data_path) {
+        if (op->one) kernel_ptable_unlock_word(&op->one->lock);
+        op->one = NULL;
+        return;
+    }
+    for (unsigned word = 0; word < KERNEL_UNIX_ENDPOINTS / 64; ++word) {
+        for (uint64_t bits = op->held[word]; bits; bits &= bits - 1)
+            kernel_ptable_unlock_word(&op->area->endpoints[word * 64 + (unsigned)__builtin_ctzll(bits)].lock);
+        op->held[word] = 0;
+    }
+}
+
+// A data path's end: what only the area's lock may do, a closed sender's last message gone.
+static void reap(KernelTransportOp *op) {
+    uint32_t ref = op->reap;
+    op->reap = 0;
+    KernelTransportOp structural;
+    kernel_transport_begin(&structural, op->view);
+    KernelTransportEndpoint *sender = kernel_transport_lookup(structural.area, ref);
+    if (sender && sender->state == KERNEL_TRANSPORT_CLOSED && !__atomic_load_n(&sender->charged, __ATOMIC_SEQ_CST)) {
+        kernel_transport_grab(&structural, sender);
+        kernel_transport_free_endpoint(&structural, sender);
+    }
+    kernel_transport_end(&structural);
 }
 
 // Releases the lock, then lets go of the broker holds that were dropped and wakes whoever waits
 // for what changed.
 void kernel_transport_end(KernelTransportOp *op) {
-    kernel_transport_finish_closing(op);
-    if (op->collect) kernel_unix_collect(op);
     KernelTransportArea *area = op->area;
-    // Whether holds were dropped is looked at before the lock is taken again: an op that drops one
-    // does so under the lock and then comes here itself, so a list seen empty is one this op need
-    // not drain, and the common op takes the instance's lock once.
-    int releasing = __atomic_load_n(&area->release, __ATOMIC_RELAXED) != 0;
-    kernel_ptable_unlock_word(&area->lock);
+    int releasing = 0;
+    if (op->data_path) {
+        // The data path closes nothing and drops no file in flight.
+        assert(!op->closing_count && !op->collect && !op->retired_rights);
+        let_go_of_endpoints(op);
+        if (op->reap) reap(op);
+    } else {
+        kernel_transport_finish_closing(op);
+        if (op->collect) kernel_unix_collect(op);
+        // Whether holds were dropped is looked at before the lock is taken again: an op that drops
+        // one does so under the lock and then comes here itself, so a list seen empty is one this op
+        // need not drain, and the common op takes the instance's lock once.
+        releasing = __atomic_load_n(&area->release, __ATOMIC_RELAXED) != 0;
+        let_go_of_endpoints(op);
+        kernel_ptable_unlock_word(&area->lock);
+    }
     while (releasing) {
         int64_t hold = -1;
         uint8_t kind = 0;
@@ -89,6 +167,8 @@ void kernel_transport_end(KernelTransportOp *op) {
 }
 
 // ---- Records ------------------------------------------------------------------------------------
+
+static void spares_release(KernelTransportOp *op, KernelTransportEndpoint *endpoint);
 
 // Whether two fasync settings are the same, member by member: GuestFileAsync has padding before
 // owner_identity, which a copy need not keep, so its bytes may differ where its members do not.
@@ -167,10 +247,13 @@ KernelTransportEndpoint *kernel_transport_new_endpoint(KernelTransportOp *op, un
                                            endpoint_next, area);
     if (!index) return NULL;
     KernelTransportEndpoint *endpoint = &area->endpoints[index - 1];
+    kernel_transport_grab(op, endpoint); // a data path may still look at the slot it named
     uint16_t generation = (uint16_t)(endpoint->generation + 1);
     if (!generation) generation = 1;
     uint32_t in = atomic_load(&endpoint->wake.in), out = atomic_load(&endpoint->wake.out);
+    uint32_t lock = atomic_load(&endpoint->lock);
     memset(endpoint, 0, sizeof(*endpoint));
+    atomic_store(&endpoint->lock, lock);
     atomic_store(&endpoint->wake.in, in + 1); // a stale watch of the slot sees a change
     atomic_store(&endpoint->wake.out, out + 1);
     endpoint->generation = generation;
@@ -185,6 +268,9 @@ void kernel_transport_free_endpoint(KernelTransportOp *op, KernelTransportEndpoi
     // An endpoint charged for its own queue (a UDP one's, or AF_UNIX's that sent to itself) is
     // freed as its queue empties, before its release would.
     if (!endpoint->type) return;
+    assert(!op->data_path);
+    kernel_transport_grab(op, endpoint);
+    spares_release(op, endpoint);
     endpoint->type = 0;
     endpoint->state = KERNEL_TRANSPORT_CLOSED;
     endpoint->next_free = op->area->free_endpoint;
@@ -253,16 +339,38 @@ void kernel_transport_drop_hold(KernelTransportOp *op, KernelTransportEndpoint *
 
 // ---- Messages -----------------------------------------------------------------------------------
 
+static void charge(KernelTransportEndpoint *sender, uint32_t bytes) {
+    __atomic_fetch_add(&sender->sent, bytes, __ATOMIC_RELAXED);
+}
+
+// A message charged to `sender` frees `bytes` of its charge, and (`message`) goes. The sender lives
+// while it is charged, so it is looked at without its lock. Whoever sees it closed and charged
+// nothing frees it: its release (which closes it, then looks at `charged`) or the receiver
+// (which uncharges, then looks at its state), both with sequentially consistent atomics so that
+// one of them does; the data path leaves that to its end (op->reap).
 static void uncharge(KernelTransportOp *op, uint32_t sender_ref, uint32_t bytes, int message) {
     KernelTransportEndpoint *sender = kernel_transport_lookup(op->area, sender_ref);
     if (!sender) return;
-    sender->sent = sender->sent > bytes ? sender->sent - bytes : 0;
+    uint32_t sent = __atomic_load_n(&sender->sent, __ATOMIC_RELAXED);
+    while (!__atomic_compare_exchange_n(&sender->sent, &sent, sent > bytes ? sent - bytes : 0, 1, __ATOMIC_RELAXED,
+                                        __ATOMIC_RELAXED)) {
+    }
     // A TCP sender's room is its peer's window, which inet_local.c wakes it for (sk_write_space
     // only for a sender that found none): no edge for every read.
     if (sender->domain == KERNEL_TRANSPORT_UNIX) kernel_transport_wake_out(op, sender);
     if (!message) return;
-    if (sender->charged) --sender->charged;
-    if (sender->state == KERNEL_TRANSPORT_CLOSED && !sender->charged) kernel_transport_free_endpoint(op, sender);
+    uint32_t charged = __atomic_load_n(&sender->charged, __ATOMIC_SEQ_CST);
+    while (charged && !__atomic_compare_exchange_n(&sender->charged, &charged, charged - 1, 1, __ATOMIC_SEQ_CST,
+                                                   __ATOMIC_SEQ_CST)) {
+    }
+    if (charged != 1 || __atomic_load_n(&sender->state, __ATOMIC_SEQ_CST) != KERNEL_TRANSPORT_CLOSED) return;
+    if (!op->data_path) {
+        kernel_transport_free_endpoint(op, sender);
+        return;
+    }
+    // A data path frees messages of one stream, whose sender is its peer.
+    assert(!op->reap || op->reap == sender_ref);
+    op->reap = sender_ref;
 }
 
 // The pools' chunks: the AF_UNIX one's first, then the INET one's.
@@ -271,36 +379,99 @@ static const uint32_t pool_size[KERNEL_TRANSPORT_POOLS] = {KERNEL_UNIX_CHUNKS, K
 
 static unsigned pool_of_chunk(uint32_t chunk) { return chunk > KERNEL_UNIX_CHUNKS; }
 
-static uint32_t take_chunk(KernelTransportArea *area, unsigned pool) {
-    uint32_t chunk = area->free_chunk[pool];
-    if (chunk) {
-        area->free_chunk[pool] = area->chunk_next[chunk - 1];
-        return chunk;
+static void pool_lock(KernelTransportOp *op) { kernel_ptable_lock_word(op->view->table, &op->area->pool_lock); }
+static void pool_unlock(KernelTransportOp *op) { kernel_ptable_unlock_word(&op->area->pool_lock); }
+
+enum { SPARES = 4 }; // records an endpoint keeps of each kind
+
+// The pools ran dry: they take back the spares of every endpoint whose lock is free now (a try, so
+// that a data path, which holds one endpoint's lock, waits for no other). Whether any came back.
+static int reclaim_spares(KernelTransportOp *op) {
+    KernelTransportArea *area = op->area;
+    int any = 0;
+    for (uint32_t index = 0; index < area->endpoints_used; ++index) {
+        KernelTransportEndpoint *endpoint = &area->endpoints[index];
+        if (!endpoint->spare_message_count && !endpoint->spare_chunk_count) continue;
+        int mine = endpoint == op->one || (!op->data_path && (op->held[index / 64] >> (index % 64) & 1));
+        if (!mine && !kernel_ptable_try_lock_word(op->view->table, &endpoint->lock)) continue;
+        any |= endpoint->spare_message_count || endpoint->spare_chunk_count;
+        spares_release(op, endpoint);
+        if (!mine) kernel_ptable_unlock_word(&endpoint->lock);
     }
-    if (area->chunks_used[pool] >= pool_size[pool]) return 0;
-    return pool_base[pool] + ++area->chunks_used[pool];
+    return any;
+}
+
+// The data path's spares: those of the endpoint it holds (the top of transport.h).
+static KernelTransportEndpoint *spares_of(KernelTransportOp *op) { return op->data_path ? op->one : NULL; }
+
+static uint32_t spare_take(uint32_t *list, uint8_t *count, uint32_t *(*next)(KernelTransportArea *, uint32_t),
+                           KernelTransportArea *area) {
+    uint32_t index = *list;
+    if (!index) return 0;
+    *list = *next(area, index);
+    --*count;
+    return index;
+}
+
+static int spare_put(uint32_t *list, uint8_t *count, uint32_t index, uint32_t *(*next)(KernelTransportArea *, uint32_t),
+                     KernelTransportArea *area) {
+    if (*count >= SPARES) return 0;
+    *next(area, index) = *list;
+    *list = index;
+    ++*count;
+    return 1;
+}
+
+static uint32_t *chunk_link(KernelTransportArea *area, uint32_t chunk) { return &area->chunk_next[chunk - 1]; }
+
+static uint32_t take_chunk(KernelTransportOp *op, unsigned pool) {
+    KernelTransportArea *area = op->area;
+    KernelTransportEndpoint *spares = spares_of(op);
+    uint32_t spare = spares && pool == KERNEL_TRANSPORT_UNIX
+                         ? spare_take(&spares->spare_chunks, &spares->spare_chunk_count, chunk_link, area) : 0;
+    if (spare) return spare;
+    for (int tries = 0;; ++tries) {
+        pool_lock(op);
+        uint32_t chunk = area->free_chunk[pool];
+        if (chunk) area->free_chunk[pool] = area->chunk_next[chunk - 1];
+        else if (area->chunks_used[pool] < pool_size[pool]) chunk = pool_base[pool] + ++area->chunks_used[pool];
+        pool_unlock(op);
+        if (chunk || tries || pool != KERNEL_TRANSPORT_UNIX || !reclaim_spares(op)) return chunk;
+    }
 }
 
 static void free_chunk(KernelTransportOp *op, uint32_t chunk) {
     unsigned pool = pool_of_chunk(chunk);
+    KernelTransportEndpoint *spares = spares_of(op);
+    if (spares && pool == KERNEL_TRANSPORT_UNIX &&
+        spare_put(&spares->spare_chunks, &spares->spare_chunk_count, chunk, chunk_link, op->area))
+        return;
+    pool_lock(op);
     op->area->chunk_next[chunk - 1] = op->area->free_chunk[pool];
     op->area->free_chunk[pool] = chunk;
     if (pool == KERNEL_TRANSPORT_INET && op->area->pool_waiting) {
         op->area->pool_waiting = 0;
         op->pool_freed = 1;
     }
+    pool_unlock(op);
 }
 
 KernelTransportMessage *kernel_transport_new_message(KernelTransportOp *op, KernelTransportEndpoint *sender,
                                                      uint32_t *index_out) {
     KernelTransportArea *area = op->area;
-    uint32_t index = kernel_transport_take(&area->free_message, &area->messages_used, KERNEL_UNIX_MESSAGES,
-                                           message_next, area);
-    if (!index) return NULL;
+    KernelTransportEndpoint *spares = spares_of(op);
+    uint32_t index = spares ? spare_take(&spares->spare_messages, &spares->spare_message_count, message_next, area) : 0;
+    for (int tries = 0; !index; ++tries) {
+        pool_lock(op);
+        index = kernel_transport_take(&area->free_message, &area->messages_used, KERNEL_UNIX_MESSAGES, message_next,
+                                      area);
+        pool_unlock(op);
+        if (!index && (tries || !reclaim_spares(op))) return NULL;
+    }
     KernelTransportMessage *message = &area->messages[index - 1];
     *message = (KernelTransportMessage){.sender = kernel_transport_ref(op, sender), .charge = TRANSPORT_MESSAGE_CHARGE};
-    sender->sent += TRANSPORT_MESSAGE_CHARGE;
-    ++sender->charged;
+    charge(sender, TRANSPORT_MESSAGE_CHARGE);
+    __atomic_fetch_add(&sender->charged, 1, __ATOMIC_SEQ_CST);
     *index_out = index;
     return message;
 }
@@ -308,15 +479,38 @@ KernelTransportMessage *kernel_transport_new_message(KernelTransportOp *op, Kern
 void kernel_transport_free_message(KernelTransportOp *op, uint32_t index) {
     KernelTransportArea *area = op->area;
     KernelTransportMessage *message = &area->messages[index - 1];
-    if (message->rights) kernel_unix_message_freed(op, message);
+    if (message->rights) {
+        assert(!op->data_path); // the data path frees no message with files
+        kernel_unix_message_freed(op, message);
+    }
     for (uint32_t chunk = message->first; chunk;) {
         uint32_t next = area->chunk_next[chunk - 1];
         free_chunk(op, chunk);
         chunk = next;
     }
     uncharge(op, message->sender, message->charge, 1);
+    KernelTransportEndpoint *spares = spares_of(op);
+    if (spares && spare_put(&spares->spare_messages, &spares->spare_message_count, index, message_next, area)) return;
+    pool_lock(op);
     message->next = area->free_message;
     area->free_message = index;
+    pool_unlock(op);
+}
+
+// An endpoint's spares go back to the pools (it is freed).
+static void spares_release(KernelTransportOp *op, KernelTransportEndpoint *endpoint) {
+    KernelTransportArea *area = op->area;
+    pool_lock(op);
+    for (uint32_t chunk; (chunk = spare_take(&endpoint->spare_chunks, &endpoint->spare_chunk_count, chunk_link, area));) {
+        area->chunk_next[chunk - 1] = area->free_chunk[KERNEL_TRANSPORT_UNIX];
+        area->free_chunk[KERNEL_TRANSPORT_UNIX] = chunk;
+    }
+    for (uint32_t index;
+         (index = spare_take(&endpoint->spare_messages, &endpoint->spare_message_count, message_next, area));) {
+        area->messages[index - 1].next = area->free_message;
+        area->free_message = index;
+    }
+    pool_unlock(op);
 }
 
 void kernel_transport_enqueue(KernelTransportOp *op, KernelTransportEndpoint *receiver, uint32_t index) {
@@ -345,6 +539,7 @@ void kernel_transport_unlink_head(KernelTransportOp *op, KernelTransportEndpoint
 }
 
 void kernel_transport_drop_queue(KernelTransportOp *op, KernelTransportEndpoint *endpoint) {
+    kernel_transport_grab(op, endpoint);
     uint32_t index = endpoint->head;
     endpoint->head = endpoint->tail = 0;
     endpoint->queue_bytes = endpoint->queue_count = 0;
@@ -363,7 +558,7 @@ size_t kernel_transport_append(KernelTransportOp *op, KernelTransportEndpoint *s
     while (done < size) {
         size_t used = message->length ? (message->offset + message->length - 1) % KERNEL_UNIX_CHUNK + 1 : 0;
         if (!message->last || used == KERNEL_UNIX_CHUNK || (!message->length && message->offset)) {
-            uint32_t chunk = take_chunk(area, sender->domain == KERNEL_TRANSPORT_INET);
+            uint32_t chunk = take_chunk(op, sender->domain == KERNEL_TRANSPORT_INET);
             if (!chunk) break;
             area->chunk_next[chunk - 1] = 0;
             if (message->last) area->chunk_next[message->last - 1] = chunk;
@@ -371,7 +566,7 @@ size_t kernel_transport_append(KernelTransportOp *op, KernelTransportEndpoint *s
             if (!message->length) message->offset = 0;
             message->last = chunk;
             message->charge += KERNEL_UNIX_CHUNK;
-            sender->sent += KERNEL_UNIX_CHUNK;
+            charge(sender, KERNEL_UNIX_CHUNK);
             used = 0;
         }
         while (cursor->vector < count && cursor->offset == vectors[cursor->vector].length) {
@@ -455,6 +650,7 @@ size_t kernel_transport_copy_out(KernelTransportOp *op, KernelTransportMessage *
 // tcp_close), then what every endpoint does.
 static void release(KernelTransportOp *op, KernelTransportEndpoint *endpoint) {
     KernelTransportArea *area = op->area;
+    kernel_transport_grab(op, endpoint);
     if (endpoint->domain == KERNEL_TRANSPORT_INET) {
         kernel_inet_local_released(op, endpoint);
     } else {
@@ -470,8 +666,8 @@ static void release(KernelTransportOp *op, KernelTransportEndpoint *endpoint) {
             }
             endpoint->accept_head = endpoint->accept_tail = endpoint->accept_count = 0;
         }
-        KernelTransportEndpoint *peer = kernel_transport_lookup(area, endpoint->peer);
-        if (peer && peer->state != KERNEL_TRANSPORT_CLOSED) {
+        KernelTransportEndpoint *peer = kernel_transport_open(op, endpoint->peer);
+        if (peer) {
             if (endpoint->type != KERNEL_UNIX_DGRAM && peer->peer == kernel_transport_ref(op, endpoint)) {
                 peer->shutdown = KERNEL_UNIX_SHUT_BOTH;
                 if (endpoint->head || embryo) peer->error = LINUX_ECONNRESET;
@@ -483,11 +679,11 @@ static void release(KernelTransportOp *op, KernelTransportEndpoint *endpoint) {
         kernel_unix_endpoint_released(op, endpoint);
     }
     endpoint->peer = 0;
-    endpoint->state = KERNEL_TRANSPORT_CLOSED;
+    __atomic_store_n(&endpoint->state, KERNEL_TRANSPORT_CLOSED, __ATOMIC_SEQ_CST); // uncharge's other side
     kernel_transport_drop_queue(op, endpoint);
     kernel_transport_wake_in(op, endpoint);
     kernel_transport_wake_out(op, endpoint);
-    if (!endpoint->charged) kernel_transport_free_endpoint(op, endpoint);
+    if (!__atomic_load_n(&endpoint->charged, __ATOMIC_SEQ_CST)) kernel_transport_free_endpoint(op, endpoint);
 }
 
 void kernel_transport_finish_closing(KernelTransportOp *op) {
@@ -555,18 +751,31 @@ KernelWakePoint *kernel_transport_point(KernelTransport *view, uint32_t ref) {
 int kernel_transport_poll_state(KernelTransport *view, uint32_t ref, uint32_t *ready, uint32_t *read_generation,
                                 uint32_t *write_generation) {
     kernel_ptable_lock_word(view->table, &view->area->lock);
-    const KernelTransportEndpoint *self = kernel_transport_lookup(view->area, ref);
+    KernelTransportEndpoint *self = kernel_transport_lookup(view->area, ref);
     int present = self && self->state != KERNEL_TRANSPORT_CLOSED;
     uint32_t mask = GUEST_EVENT_ERR | GUEST_EVENT_HUP;
     if (present) {
+        // Its queue and error are its lock's (the top of transport.h); a datagram peer's queue the
+        // area's.
+        kernel_ptable_lock_word(view->table, &self->lock);
         mask = self->domain == KERNEL_TRANSPORT_INET ? kernel_inet_local_ready(view->area, self)
                                                      : kernel_unix_ready(view->area, self);
         if (read_generation) *read_generation = atomic_load(&self->wake.in);
         if (write_generation) *write_generation = atomic_load(&self->wake.out);
+        kernel_ptable_unlock_word(&self->lock);
     }
     kernel_ptable_unlock_word(&view->area->lock);
     *ready = mask;
     return present;
+}
+
+KernelTimeval kernel_transport_timeout(KernelTransport *view, uint32_t ref, int writing) {
+    KernelTimeval value = {0};
+    kernel_ptable_lock_word(view->table, &view->area->lock);
+    const KernelTransportEndpoint *self = kernel_transport_lookup(view->area, ref);
+    if (self) value = writing ? self->send_timeout : self->receive_timeout;
+    kernel_ptable_unlock_word(&view->area->lock);
+    return value;
 }
 
 unsigned kernel_transport_type(KernelTransport *view, uint32_t ref) {

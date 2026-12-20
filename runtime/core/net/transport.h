@@ -10,9 +10,29 @@
 //
 // The area is pointer-free: an endpoint is named by a reference (`index + 1 | generation << 16`)
 // that a reused slot does not answer to, and every other record by its index plus one (0 is
-// none). One lock word guards it all (kernel_ptable_lock_word), held while records change and
-// while bytes move between a queue and the caller's memory, never across a sleep or a host call;
-// waking the waiters of a change (core/event/wake.h) comes after it is released.
+// none).
+//
+// Locks (kernel_ptable_lock_word words, so a holder that died is taken over), outermost first,
+// never held across a sleep or a host call; waking the waiters of a change (core/event/wake.h)
+// comes after they are released:
+//   - the area's `lock`: the structure. Endpoints made and freed, names, connections, holds, files
+//     in flight, the collector; every operation but the data path below takes it
+//     (kernel_transport_begin).
+//   - an endpoint's `lock`: what a send or a receive on a connected AF_UNIX stream reads or changes
+//     (Linux's unix_state_lock and the receive queue's lock): its receive queue and the messages
+//     and chunks on it, its pending error, and what such a call checks (type and generation,
+//     state, shutdown, peer, buffer sizes, SO_PASSCRED, owner for SIGIO). That data path
+//     (kernel_transport_begin_one) takes no area lock and holds one endpoint lock at a time. An
+//     operation under the area's lock takes the lock of each endpoint whose queue or error it
+//     touches or whose checked fields it changes (kernel_transport_grab; kernel_transport_open
+//     grabs), in any order: the area's lock makes it the only operation grabbing, and the data
+//     path waits for nothing while it holds one. Its lock is let go at the operation's end.
+//   - the area's `pool_lock`, innermost: the free lists of messages and chunks. The data path takes
+//     and gives back an AF_UNIX chunk or message through the spares of the endpoint whose lock it
+//     holds first (KernelTransportEndpoint.spare_*), so that a stream's ping-pong takes no shared
+//     lock at all.
+// An endpoint's `sent` and `charged` change with atomics: the receiver of its message uncharges it
+// under the receiver's lock.
 
 #include "core/instance/instance_limits.h"
 #include "core/fd/fd_table.h"
@@ -33,7 +53,7 @@ enum {
     KERNEL_UNIX_PATH = 108,          // sun_path
     KERNEL_UNIX_SCM_MAX = 253,       // SCM_MAX_FD: files in one message
     KERNEL_UNIX_AREA_MAGIC = 0x58554b45, // "EKUX"
-    KERNEL_UNIX_AREA_VERSION = 9,
+    KERNEL_UNIX_AREA_VERSION = 10,
 };
 
 // Which front end an endpoint is of: AF_UNIX (core/net/unix.c) or the instance's TCP
@@ -136,6 +156,7 @@ typedef struct {
 // ---- The shared records -----------------------------------------------------------------------
 
 typedef struct {
+    _Atomic uint32_t lock; // see the top of this file; kept when the slot is reused
     uint16_t generation;
     uint8_t type;      // KERNEL_UNIX_STREAM ...; 0: a free slot
     uint8_t state;     // KernelTransportState
@@ -156,8 +177,8 @@ typedef struct {
     int32_t receive_low_water;
     KernelSocketLinger linger;
     KernelTimeval receive_timeout, send_timeout;
-    uint32_t sent;     // bytes charged to it for its messages still queued somewhere
-    uint32_t charged;  // how many of those messages
+    uint32_t sent;     // bytes charged to it for its messages still queued somewhere (atomic)
+    uint32_t charged;  // how many of those messages (atomic)
     uint32_t head, tail; // its receive queue (message index + 1)
     uint32_t queue_bytes, queue_count;
     uint32_t accept_head, accept_tail, accept_count, backlog; // embryos (endpoint index + 1)
@@ -168,6 +189,12 @@ typedef struct {
     uint32_t gc_count;
     uint32_t name_next; // the next endpoint (index + 1) in its name bucket
     uint32_t next_free;
+    // Records its data path keeps for its queue's next messages, under its lock (spares_put): a
+    // receive frees into them and the peer's send takes from them, without the pool's lock. Message
+    // and chunk indexes + 1, chained through their `next`; given back when it is freed.
+    uint32_t spare_messages, spare_chunks;
+    uint8_t spare_message_count, spare_chunk_count;
+    uint16_t reserved_spares;
     // An AF_INET endpoint's: the open file description that holds it (kernel_transport_own), whose
     // end releases it; {0, 0} for an AF_UNIX one, which its processes hold.
     KernelObjectId owner;
@@ -222,6 +249,7 @@ typedef struct {
 typedef struct {
     uint32_t magic, version;
     _Atomic uint32_t lock;
+    _Atomic uint32_t pool_lock; // messages' and chunks' free lists (the top of this file)
     // Linux tcp_{r,w}mem in bytes: pressure minimum, new socket default, autotuning limit.
     _Atomic uint32_t tcp_rmem[3], tcp_wmem[3];
     uint32_t autobind;     // the last autobind name handed out
@@ -298,6 +326,8 @@ int kernel_transport_held(KernelTransport *view, uint32_t ref, int32_t pid);
 KernelWakePoint *kernel_transport_point(KernelTransport *view, uint32_t ref);
 // Readiness (GUEST_EVENT_*) as its front end says, and the counts of its wake point: 0 when the
 // endpoint is gone (ready is then ERR | HUP).
+// The endpoint's SO_SNDTIMEO (`writing`) or SO_RCVTIMEO; zero (no timeout) when it is gone.
+KernelTimeval kernel_transport_timeout(KernelTransport *view, uint32_t ref, int writing);
 int kernel_transport_poll_state(KernelTransport *view, uint32_t ref, uint32_t *ready, uint32_t *read_generation,
                                 uint32_t *write_generation);
 unsigned kernel_transport_type(KernelTransport *view, uint32_t ref);
@@ -342,12 +372,26 @@ typedef struct {
     unsigned closing_count;
     int collect; // an endpoint closed while endpoints are in flight (AF_UNIX's collector)
     unsigned retired_rights;
+    // Under the area's lock: the endpoints whose locks it grabbed. On the data path
+    // (kernel_transport_begin_one): the one endpoint whose lock it holds, and a closed sender whose
+    // last message it freed, which its end frees under the area's lock.
+    uint64_t held[KERNEL_UNIX_ENDPOINTS / 64];
+    int data_path;
+    KernelTransportEndpoint *one; // NULL once a switch found its endpoint gone
+    uint32_t reap;
 } KernelTransportOp;
 
-// Takes the area's lock. kernel_transport_end finishes what closed, lets the lock go, then lets go
+// Takes the area's lock. kernel_transport_end finishes what closed, lets the locks go, then lets go
 // of the broker holds that were dropped and wakes whoever waits for what changed.
 void kernel_transport_begin(KernelTransportOp *op, KernelTransport *view);
 void kernel_transport_end(KernelTransportOp *op);
+// The data path: takes `ref`'s lock alone, and returns it, or NULL (the lock not held) when `ref` is
+// stale. kernel_transport_switch lets it go and takes another's the same way. Ends with
+// kernel_transport_end.
+KernelTransportEndpoint *kernel_transport_begin_one(KernelTransportOp *op, KernelTransport *view, uint32_t ref);
+KernelTransportEndpoint *kernel_transport_switch(KernelTransportOp *op, uint32_t ref);
+// Under the area's lock: takes `endpoint`'s lock until the operation's end, unless it has it.
+void kernel_transport_grab(KernelTransportOp *op, KernelTransportEndpoint *endpoint);
 
 static inline unsigned kernel_transport_index(const KernelTransportOp *op, const KernelTransportEndpoint *endpoint) {
     return (unsigned)(endpoint - op->area->endpoints);
@@ -355,12 +399,18 @@ static inline unsigned kernel_transport_index(const KernelTransportOp *op, const
 static inline uint32_t kernel_transport_ref(const KernelTransportOp *op, const KernelTransportEndpoint *endpoint) {
     return (uint32_t)endpoint->generation << 16 | (kernel_transport_index(op, endpoint) + 1);
 }
-// The endpoint `ref` names, released or not; NULL for a stale reference.
+// The endpoint `ref` names, released or not; NULL for a stale reference. Its lock is not taken.
 KernelTransportEndpoint *kernel_transport_lookup(KernelTransportArea *area, uint32_t ref);
-// A live endpoint: not released.
+// A live endpoint: not released. Under the area's lock, its lock is grabbed.
 static inline KernelTransportEndpoint *kernel_transport_open(KernelTransportOp *op, uint32_t ref) {
     KernelTransportEndpoint *endpoint = kernel_transport_lookup(op->area, ref);
-    return endpoint && endpoint->state != KERNEL_TRANSPORT_CLOSED ? endpoint : NULL;
+    if (!endpoint || endpoint->state == KERNEL_TRANSPORT_CLOSED) return NULL;
+    if (!op->data_path) kernel_transport_grab(op, endpoint);
+    return endpoint;
+}
+// What an endpoint is charged, read without its receiver's lock.
+static inline uint32_t kernel_transport_sent(const KernelTransportEndpoint *endpoint) {
+    return __atomic_load_n(&endpoint->sent, __ATOMIC_RELAXED);
 }
 // The endpoint's readers (`in`) or writers (`out`) are woken at the operation's end.
 static inline void kernel_transport_wake_in(KernelTransportOp *op, const KernelTransportEndpoint *endpoint) {

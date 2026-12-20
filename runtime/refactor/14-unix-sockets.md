@@ -29,7 +29,7 @@ of their host names) until it had the instance's shared memory; they are gone, a
         v
  core/net/transport.c     the instance's local transport (38-loopback.md): endpoints, queues of
         |                 messages in chunks, accounting, holders, release, a dead process
-        |                 (pointer-free; every operation under the area's lock word)
+        |                 (pointer-free; the area's lock word, and each endpoint's for the data path)
         +------------------------------+
         v                              v
  core/wake.c              one cross-process wait/wake primitive: wake points in shared memory,
@@ -67,10 +67,34 @@ it is now the same Windows worker as x64, with its instance: refactor/06-hosts.m
 Two members of `KernelInstanceShared`: the records `KernelUnixArea` (before the transient
 channel payloads) and the bytes `KernelUnixData` (last). Both are pointer-free; every reference
 is an index, and every endpoint reference carries a generation (`index | generation << 16`) so
-that a stale reference never reaches a reused slot. One lock word guards the area
-(`kernel_ptable_lock_word`, recovered from a dead holder). It is held while records change and
-while bytes are copied between a queue and the caller's memory (a copy is a `memcpy` of at most
-the socket's buffer), never across a sleep, a broker call or a notification.
+that a stale reference never reaches a reused slot. Lock words (`kernel_ptable_lock_word`,
+recovered from a dead holder) guard it, held while records change and while bytes are copied
+between a queue and the caller's memory (a copy is a `memcpy` of at most the socket's buffer),
+never across a sleep, a broker call or a notification:
+
+- the area's lock: the structure (endpoints made and freed, names, connect, listen, accept,
+  shutdown, holds, files in flight, the collector) and every call but the data path below;
+- each endpoint's lock: its receive queue and the messages and chunks on it, its pending error,
+  and what a send or a receive checks (state, shutdown, peer, buffer sizes, SO_PASSCRED, the
+  SIGIO owner). A send or a receive of bytes alone on a connected stream (the data path,
+  `stream_send_one` and `stream_receive_one`, Linux's `unix_stream_sendmsg` and
+  `unix_stream_read_generic`) takes no area lock: the sender's lock to check, then the peer's to
+  queue; the receiver's own to read. Anything else it meets (files in flight, an error to report,
+  a gone peer) it leaves, untouched, to the area's lock. A call under the area's lock takes the
+  lock of each endpoint whose queue or error it touches or whose checked fields it changes
+  (`kernel_transport_grab`), in any order: only one such call grabs at a time, and the data path,
+  which holds one endpoint's lock at a time, waits for nothing but the pool while it does;
+- the pool's lock, innermost: the free lists of messages and chunks. Each endpoint keeps up to 4 of
+  each its data path freed (its spares) for its queue's next messages, so a stream's ping-pong
+  takes no shared lock at all; when a pool runs dry it takes the spares back from every endpoint
+  whose lock is free (a try).
+
+A sender's `sent` and `charged` are atomics: its message's receiver uncharges it under the
+receiver's lock. A closed sender is freed by whichever of its release and its last message's
+receiver sees the other (sequentially consistent: release closes then looks at `charged`, the
+receiver uncharges then looks at the state); the data path leaves that to the area's lock at its
+end. A name is set once and published with its kind last, so the receiver reads its sender's name
+without the sender's lock (`refactor/perf-locks.md`, "AF_UNIX 按端点加锁").
 
 | Record | Count (`core/instance_limits.h`) | Exhausted |
 | --- | --- | --- |
