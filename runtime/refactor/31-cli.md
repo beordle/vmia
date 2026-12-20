@@ -127,6 +127,8 @@ vmia run [选项] --root $VMIA_HOME/images/default/rootfs:ro --upper $VMIA_HOME/
 
 统一为 macOS 的做法：guest 从一份固定的默认值开始（`PATH`、`HOME`、`TERM` 取调用者的、`LANG`），`-e NAME=VALUE` 设置，`-e NAME` 从调用者传入，`--env-host` 传入全部。理由是宿主的环境变量对 Linux 程序大多没有意义（Windows 的 `Path`、macOS 的 `DYLD_*`），而且会泄漏进快照。
 
+umask 也不取调用者的：guest 的第一个进程从 022 开始（`core/fd/files.c` 的 `kernel_files_init`；Linux worker 自己的 umask 是 0，`worker/linux_x86_64.c`，guest 的 umask 由 core 扣），每个宿主都一样。这和原生不同：原生的子进程继承调用者的 umask，umask 为 077 的用户在原生下建的文件是 0600，在 vmia 下是 0644。是否改为继承（`RunSpec` 带上调用者的 umask，快照照旧记 guest 自己的）还没有定，没有实现。`tests/external` 的每个用例原生和 worker 下都以 022 启动（`backends.py` 的 `execute`），所以 U 看不出这个差别。
+
 ## 3. 环境变量的去向
 
 `VMIA_HOME` 保留：它决定状态放在哪里，要在解析任何命令之前知道。其余全部删除。

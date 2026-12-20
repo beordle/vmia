@@ -578,12 +578,13 @@ def execute(launch, cwd, timeout, limit=1 << 20):
     """Runs a launch in a session of its own, with no standard input, and kills the session at the
     timeout, or when its processes use more than 1/MEMORY_SHARE of the host's memory
     (Completed.stopped says so). Standard streams are kept up to limit bytes each, and for at most
-    STREAMS_GRACE seconds after the launch ended (_streams). The launch's umask is 022, Linux's
-    own at boot and what vmia gives its first guest process (core/fd/files.c), whatever the
-    runner's (a runner's service may set 0077, .github/runner/service.conf): a case that creates a
-    file and reads it as another user gives the same result natively and under the worker, and
-    the native results (cached and committed oracles, keyed without the umask) do not depend on
-    which runner recorded them. Returns the fields of tests/external/bridge.py's Completed."""
+    STREAMS_GRACE seconds after the launch ended (_streams). The launch's umask is 022 whatever the
+    runner's (a runner's service may set 0077, .github/runner/service.conf), so that the native
+    results (cached and committed oracles, keyed without the umask) do not depend on which runner
+    recorded them. 022 is what vmia gives its first guest process whatever its caller's
+    (core/fd/files.c), where a native child inherits its caller's: a known difference
+    (runtime/refactor/31-cli.md, "guest 的环境变量"), which this hides from the suites rather than
+    tests. Returns the fields of tests/external/bridge.py's Completed."""
     started = time.monotonic()
     memory_limit = _memory_total() // MEMORY_SHARE
     extra = {}

@@ -114,12 +114,26 @@ def open_to_all(path):
     0755, a file readable by all, and executable by all when executable by anyone. The tree's
     modes are what the oracle was recorded with (umask 022), and a case that drops to another
     user must still look up, read and execute what it was given; chmod, not os.umask, since the
-    stage is built and used from threads."""
-    mode = path.stat().st_mode
+    stage is built and used from threads. A mode that already is so is left alone: the stage's
+    build files are hard links to the suite's build output (bridge.link_file), which umask 022
+    made so, and that output may belong to another user. One that is not, and that this user may
+    not change, becomes a copy of its own (shutil.copy2) before the chmod."""
+    mode = path.stat().st_mode & 0o7777
     if path.is_dir():
-        path.chmod(0o755)
+        wanted = 0o755
     else:
-        path.chmod((mode & 0o7777) | 0o444 | (0o111 if mode & 0o111 else 0))
+        wanted = mode | 0o444 | (0o111 if mode & 0o111 else 0)
+    if mode == wanted:
+        return
+    try:
+        path.chmod(wanted)
+    except PermissionError:
+        if path.is_dir():
+            raise
+        copy = path.with_name(path.name + '.copy')
+        shutil.copy2(path, copy)
+        copy.chmod(wanted)
+        os.replace(copy, path)
 
 
 class Stage:

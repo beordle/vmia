@@ -498,11 +498,15 @@ its directories are 0755 (the build, `cases/`, `cases/<cell>/` and each case's d
 files readable by all. Before 2026-12-20 only the root itself was: a runner whose service sets
 `UMask=0077` (`.github/runner/service.conf`) made `cases/` and the rest 0700, and a case that had
 dropped its capabilities failed the path lookup with `EACCES` natively and under the worker alike,
-where the oracle, recorded under umask 022, expects `EPERM` or success. For the same reason
-every case starts with umask 022 (`backends.py`, `execute`), Linux's own at boot and what vmia
-gives its first guest process: under the runner's 0077 a native `ChownFileSucceedsAsRoot` made
-its file 0600 and could not read it back as the scratch user, while the worker's guest, whose
-umask is 022 whatever the host's, could.
+where the oracle, recorded under umask 022, expects `EPERM` or success. Every case also
+starts with umask 022 (`backends.py`, `execute`), natively and under the worker: under the
+runner's 0077 a native `ChownFileSucceedsAsRoot` made its file 0600 and could not read it back as
+the scratch user, while the worker's guest could, since vmia gives its first guest process 022
+whatever its caller's umask. That is a difference from native Linux, where a child inherits its
+caller's umask (`runtime/refactor/31-cli.md`, "guest 的环境变量"); forcing 022 on both sides
+keeps the oracle independent of the runner and so does not test it.
+`tests/external/test_stage.py` (check A) builds a stage and runs a launch under umask 0077 and
+checks the modes and the launch's umask.
 
 The wine cell runs as the invoking user, since the guest's identity there is the worker's own, and
 takes no identity suffix. Each identity has its own native cache (`native/<suite>-<arch>+root.jsonl`)

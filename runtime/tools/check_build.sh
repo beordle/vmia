@@ -29,6 +29,7 @@
 #    where it is installed), and core/ compiles with the host C compiler (Linux); and the capability results'
 #    tools pass their unit tests on synthetic reports (tests/results/test_results.py: collection,
 #    the regression diff, the results branch's store and tables; tests/elf-runtime/test_baseline.py;
+#    tests/external/test_stage.py: U's stage and launches under umask 0077;
 #    refactor/49-results.md), the performance matrix's records, retention and tables
 #    (tests/perf/test_matrix.py; refactor/55-perf-matrix.md), the runners' job-start hook admits what it
 #    should on synthetic events (tests/release/runner_policy.py: guard.sh), and the release notes come
@@ -243,7 +244,7 @@ runtime/tools/check_workflows.sh    A
 tests/results/*                     A
 tests/elf-runtime/baseline*.py      A
 tests/elf-runtime/test_baseline.py  A
-tests/elf-runtime/backends.py       U
+tests/elf-runtime/backends.py       AU
 tests/elf-runtime/suite.py          EU
 tests/elf-runtime/hv_fixed_elf.sh    I
 tests/elf-runtime/fixtures/hv_fixed_aarch64.* I
@@ -517,6 +518,8 @@ tests/snapshot-lazy/*               Z
 runtime/host/esp32/*                Q
 runtime/embed/esp32/*               Q
 runtime/worker/esp32_*              Q
+tests/external/test_stage.py        A
+tests/external/matrix.py            AU
 tests/external/*                    U
 tests/vdebug/*                      L
 runtime/tools/vtrace_darwin/*       I
@@ -668,12 +671,13 @@ check_A() {
         return
     fi
     if ! command -v python3 >/dev/null 2>&1; then
-        printf '  %s\n' 'tests/results, test_baseline.py, tests/perf/test_matrix.py, runner_policy.py, test_changelog.py, test_home.py, test_migration_matrix.py: skipped (no python3)'
+        printf '  %s\n' 'tests/results, test_baseline.py, tests/perf/test_matrix.py, tests/external/test_stage.py, runner_policy.py, test_changelog.py, test_home.py, test_migration_matrix.py: skipped (no python3)'
     elif ! { python3 "$runtime/../tests/results/test_results.py" &&
              python3 "$runtime/../tests/elf-runtime/test_baseline.py" &&
-             python3 "$runtime/../tests/perf/test_matrix.py"; } >"$out/A.results.log" 2>&1; then
+             python3 "$runtime/../tests/perf/test_matrix.py" &&
+             python3 "$runtime/../tests/external/test_stage.py"; } >"$out/A.results.log" 2>&1; then
         sed 's/^/  /' "$out/A.results.log" | tail -n 40
-        fail A "results' unit tests (tests/results/test_results.py, tests/elf-runtime/test_baseline.py, tests/perf/test_matrix.py)"
+        fail A "results' unit tests (tests/results/test_results.py, tests/elf-runtime/test_baseline.py, tests/perf/test_matrix.py, tests/external/test_stage.py)"
         return
     elif ! { python3 "$runtime/../tests/release/runner_policy.py" &&
              python3 "$runtime/../tests/release/test_changelog.py"; } >"$out/A.release.log" 2>&1; then
