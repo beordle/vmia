@@ -2903,6 +2903,7 @@ export class Vmia {
       const off = Number(offset);
       if (len === 0) return 0;
       if (this.#readAsyncSourceCached(s, off, len, dst)) return 0;
+      if (!this.#started && s.syncFallback) return s.syncFallback(offset, len, dst) | 0;
       const firstBlk = Math.floor(off / s.blockSize);
       const lastBlk = Math.floor((off + len - 1) / s.blockSize);
       s.suspends++;
@@ -3142,6 +3143,7 @@ export class Vmia {
       const off = Number(offset);
       if (len === 0) return 0;
       if (this.#readAsyncSourceCached(s, off, len, dst)) return 0;
+      if (!this.#started && s.syncFallback) return s.syncFallback(offset, len, dst) | 0;
       const firstBlk = Math.floor(off / s.blockSize);
       const lastBlk = Math.floor((off + len - 1) / s.blockSize);
       s.suspends++;
@@ -3174,6 +3176,7 @@ export class Vmia {
     const blockSize = options.blockSize || (1024 * 1024);
     const s = this.#createAsyncSource(size, asyncReadRange, {blockSize, ...options});
     s.maxBlocks = options.maxBlocks || 256;
+    s.syncFallback = typeof options.syncFallback === 'function' ? options.syncFallback : null;
     this.#asyncImage = s;
     // Prime ELFROOT header + record table + string pool (pool_end at bytes 16..24) before kernel_imagefs_open().
     await this.#fetchAsyncSourceBlocks(s, 0, 0);
@@ -3201,6 +3204,7 @@ export class Vmia {
       const off = Number(offset);
       if (s.error) return -5;
       if (this.#readAsyncSourceCached(s, off, len, dst)) return 0;
+      if (!this.#started && s.syncFallback) return s.syncFallback(offset, len, dst) | 0;
       const firstBlk = Math.floor(off / s.blockSize);
       const lastBlk = Math.floor((off + len - 1) / s.blockSize);
       s.suspends++;

@@ -526,7 +526,10 @@ onmessage = async ({data}) => {
     trail('vmia.wasm instantiated');
     if (useLazyRoot) {
       const rootReader = await createCosRangeReader(rootfsPath);
-      await vmia.imageSourceAsync('rootfs', rootReader.size, rootReader.readRangeAsync, {url: rootReader.url});
+      await vmia.imageSourceAsync('rootfs', rootReader.size, rootReader.readRangeAsync, {
+        url: rootReader.url,
+        syncFallback: rootReader.readRangeSync,
+      });
       trail(`lazy COS rootfs mounted (${rootfsPath}, async 1 MiB Range blocks)`);
     } else {
       await takeRoot(pack);
