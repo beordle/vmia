@@ -5609,6 +5609,13 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
         },
         naga::Span::UNDEFINED,
     );
+    let vec2_u32_ty = module.types.insert(
+        naga::Type {
+            name: None,
+            inner: TypeInner::Vector { size: naga::VectorSize::Bi, scalar: naga::Scalar::U32 },
+        },
+        naga::Span::UNDEFINED,
+    );
     let vec2_f32_ty = module.types.insert(
         naga::Type {
             name: None,
@@ -5693,6 +5700,7 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
         constants: &naga::Arena<naga::Constant>,
         globals: &naga::Arena<naga::GlobalVariable>,
         vec3_u32_ty: Handle<naga::Type>,
+        vec2_u32_ty: Handle<naga::Type>,
         vec2_f32_ty: Handle<naga::Type>,
         vec2_i32_ty: Handle<naga::Type>,
         cube_storage_bindings: &[(u32, u32)],
@@ -5703,6 +5711,7 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
         let mut d1_sample_targets = Vec::new();
         let mut d1_size_targets = Vec::new();
         let mut arr_size_targets = Vec::new();
+        let mut arr1d_size_targets = Vec::new();
         let mut arr_idx_targets = Vec::new();
         for (h, expr) in func.expressions.iter() {
             if let naga::Expression::ImageSample { image, array_index, .. } = expr {
@@ -5739,10 +5748,14 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                             .as_ref()
                             .map_or(false, |rb| cube_storage_bindings.contains(&(rb.group, rb.binding)));
                         if !is_cube_storage && !int_cube_gvs.contains(gv) {
-                            if let TypeInner::Image { dim: naga::ImageDimension::D2, arrayed: true, .. } =
-                                types[globals[*gv].ty].inner
-                            {
-                                arr_size_targets.push(h);
+                            match types[globals[*gv].ty].inner {
+                                TypeInner::Image { dim: naga::ImageDimension::D2 | naga::ImageDimension::Cube, arrayed: true, .. } => {
+                                    arr_size_targets.push(h);
+                                }
+                                TypeInner::Image { dim: naga::ImageDimension::D1, arrayed: true, .. } => {
+                                    arr1d_size_targets.push(h);
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -5777,7 +5790,7 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                 }
             }
         }
-        if targets.is_empty() && d1_sample_targets.is_empty() && d1_size_targets.is_empty() && arr_size_targets.is_empty() && arr_idx_targets.is_empty() && !bit_cmp_targets {
+        if targets.is_empty() && d1_sample_targets.is_empty() && d1_size_targets.is_empty() && arr_size_targets.is_empty() && arr1d_size_targets.is_empty() && arr_idx_targets.is_empty() && !bit_cmp_targets {
             return;
         }
         let old_exprs = std::mem::take(&mut func.expressions);
@@ -5817,6 +5830,27 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                         naga::Span::UNDEFINED,
                     );
                     extra_emits.push((new_h, naga::Range::new_from_bounds(plus_half, floored)));
+                    map.push(new_h);
+                    continue;
+                }
+            }
+            if arr1d_size_targets.contains(&old_h) {
+                if let naga::Expression::ImageQuery { image, query: naga::ImageQuery::Size { level } } = old_e {
+                    let m_img = r(&map, image);
+                    let m_lvl = ro(&map, level);
+                    let sz_h = new_exprs.append(
+                        naga::Expression::ImageQuery { image: m_img, query: naga::ImageQuery::Size { level: m_lvl } },
+                        naga::Span::UNDEFINED,
+                    );
+                    let nl_h = new_exprs.append(
+                        naga::Expression::ImageQuery { image: m_img, query: naga::ImageQuery::NumLayers },
+                        naga::Span::UNDEFINED,
+                    );
+                    let new_h = new_exprs.append(
+                        naga::Expression::Compose { ty: vec2_u32_ty, components: vec![sz_h, nl_h] },
+                        naga::Span::UNDEFINED,
+                    );
+                    extra_emits.push((new_h, naga::Range::new_from_bounds(sz_h, nl_h)));
                     map.push(new_h);
                     continue;
                 }
@@ -6349,12 +6383,12 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
     for (_, func) in module.functions.iter_mut() {
         sanitize_non_finite_exprs(func);
         lower_vec_logical_ops(func, &module.types, &module.global_variables);
-        lower_int_image_samples(func, &module.types, &module.constants, &module.global_variables, vec3_u32_ty, vec2_f32_ty, vec2_i32_ty, &cube_storage_bindings, &int_cube_gvs, &d1_bias_gvs);
+        lower_int_image_samples(func, &module.types, &module.constants, &module.global_variables, vec3_u32_ty, vec2_u32_ty, vec2_f32_ty, vec2_i32_ty, &cube_storage_bindings, &int_cube_gvs, &d1_bias_gvs);
     }
     for ep in module.entry_points.iter_mut() {
         sanitize_non_finite_exprs(&mut ep.function);
         lower_vec_logical_ops(&mut ep.function, &module.types, &module.global_variables);
-        lower_int_image_samples(&mut ep.function, &module.types, &module.constants, &module.global_variables, vec3_u32_ty, vec2_f32_ty, vec2_i32_ty, &cube_storage_bindings, &int_cube_gvs, &d1_bias_gvs);
+        lower_int_image_samples(&mut ep.function, &module.types, &module.constants, &module.global_variables, vec3_u32_ty, vec2_u32_ty, vec2_f32_ty, vec2_i32_ty, &cube_storage_bindings, &int_cube_gvs, &d1_bias_gvs);
     }
     // Fix two Naga 24 SPIR-V frontend atomic issues before Emit deduplication:
     // 1. OpAtomicCompareExchange appends AccessIndex(atomic_result, 0) BEFORE calling
