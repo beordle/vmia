@@ -1,5 +1,5 @@
 // Guest program for tests/linux/run.sh: supplementary groups up to Linux's NGROUPS_MAX (65536)
-// (runtime/refactor/15-credentials.md, section 27). Built as a static musl x86-64 executable; run
+// (runtime/refactor/15-credentials.md, section 29). Built as a static musl x86-64 executable; run
 // as root, natively first (the oracle) and then under vmia. Prints "ok NAME" or "FAIL NAME: ..."
 // and, when all pass, PASSED.
 //

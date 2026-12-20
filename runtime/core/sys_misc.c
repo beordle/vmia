@@ -1,5 +1,5 @@
 // System calls small enough to need no subsystem of their own: uname, sysinfo, prctl and the
-// process's name, sched_getaffinity, sched_getparam, getcpu, getrandom, splice's answer, chroot,
+// process's name, getrandom, personality, chroot,
 // signalfd's arguments, and inotify's stand-in (sys_misc.h).
 #include "sys_misc.h"
 #include "abi/darwin/sandbox.h"
@@ -47,12 +47,6 @@ int64_t getrandom_guest(KernelTask *task, const uint64_t args[6]) {
     return done || !count ? (int64_t)done : -LINUX_EFAULT;
 }
 
-int64_t personality_guest(KernelTask *task, uint64_t persona) {
-    KernelProcessTable *table = kernel_cred_table(task->process);
-    if (!table) return (uint32_t)persona == UINT32_MAX ? 0 : -LINUX_ENOSYS;
-    return kernel_ptable_personality(table, task->process->pid, (uint32_t)persona);
-}
-
 int64_t uname_guest(KernelTask *task, GuestAddress address, const char *machine) {
     const GuestMemory *memory = task->process->memory;
     LinuxUtsname fields = {
@@ -71,7 +65,7 @@ int64_t uname_guest(KernelTask *task, GuestAddress address, const char *machine)
     snprintf(fields.domainname, sizeof(fields.domainname), "%s", kernel_net_identity.domainname);
     // Linux's override_architecture: PER_LINUX32 shows the 32-bit machine (COMPAT_UTS_MACHINE).
     enum { PER_MASK = 0xff, PER_LINUX32 = 0x0008 };
-    int64_t persona = table ? kernel_ptable_personality(table, task->process->pid, UINT32_MAX) : 0;
+    int64_t persona = table ? kernel_ptable_personality(table, task->tid, UINT32_MAX) : 0;
     if (persona >= 0 && (persona & PER_MASK) == PER_LINUX32)
         machine = !strcmp(machine, "aarch64") ? "armv8l" : !strcmp(machine, "x86_64") ? "i686" : machine;
     memcpy(fields.machine, machine, strlen(machine) + 1);
@@ -119,7 +113,7 @@ int64_t sysinfo_guest(const GuestMemory *memory, uint64_t address) {
 int64_t prctl_guest(const uint64_t args[6]) {
     int opt = (int)(uint32_t)args[0];
     switch (opt) {
-    case 1: // PR_SET_PDEATHSIG
+    case 1: // PR_SET_PDEATHSIG, without a process table (prctl_task keeps it with one)
     case 4: // PR_SET_DUMPABLE
     case 29: // PR_SET_TIMERSLACK
     case 0x53564d41: // PR_SET_VMA (PartitionAlloc)
@@ -156,11 +150,33 @@ static int64_t thread_name(KernelTask *task, int setting, uint64_t address) {
     return 0;
 }
 
+// PR_SET_MM, as prctl_set_mm checks it: stray arguments are EINVAL, then a caller without
+// CAP_SYS_RESOURCE gets EPERM. None of its options is implemented (the checkpoint tools' maps of
+// PR_SET_MM_MAP neither), so a capable caller gets EINVAL, Linux's answer to an unknown option.
+static int64_t set_mm(const uint64_t args[6]) {
+    enum { PR_SET_MM_AUXV = 12, PR_SET_MM_MAP = 14, PR_SET_MM_MAP_SIZE = 15 };
+    uint64_t option = args[1];
+    if (args[4] || (args[3] && option != PR_SET_MM_AUXV && option != PR_SET_MM_MAP && option != PR_SET_MM_MAP_SIZE))
+        return -LINUX_EINVAL;
+    if (!kernel_cred_capable(kernel_cred_current(), KERNEL_CAP_SYS_RESOURCE)) return -LINUX_EPERM;
+    return -LINUX_EINVAL;
+}
+
+// PR_SET_PDEATHSIG and PR_GET_PDEATHSIG: the calling thread's parent death signal, which the process
+// table keeps (KernelPidRecord.pdeath_signal) and sends when the thread that made this process ends.
+static int64_t parent_death_signal(KernelTask *task, KernelProcessTable *table, int setting, uint64_t value) {
+    if (setting) return value > KERNEL_PDEATH_SIGNAL_MAX ? -LINUX_EINVAL : kernel_ptable_pdeath_signal(table, task->tid, (int)value);
+    int signal = kernel_ptable_pdeath_signal(table, task->tid, -1);
+    if (signal < 0) return signal;
+    int32_t word = signal;
+    return guest_copy_out(task->process->memory, value, &word, sizeof(word)) ? -LINUX_EFAULT : 0;
+}
+
 // prctl: the credential options are core/task/sys_cred.h's, the subreaper the process table's, the rest
 // prctl_guest's.
 int64_t prctl_task(KernelTask *task, const uint64_t args[6]) {
-    enum { PR_GET_DUMPABLE = 3, PR_SET_DUMPABLE = 4, PR_SET_NAME = 15, PR_GET_NAME = 16, PR_SET_CHILD_SUBREAPER = 36,
-           PR_GET_CHILD_SUBREAPER = 37 };
+    enum { PR_SET_PDEATHSIG = 1, PR_GET_PDEATHSIG = 2, PR_GET_DUMPABLE = 3, PR_SET_DUMPABLE = 4, PR_SET_NAME = 15, PR_GET_NAME = 16, PR_SET_MM = 35,
+           PR_SET_CHILD_SUBREAPER = 36, PR_GET_CHILD_SUBREAPER = 37 };
     int option = (int)(uint32_t)args[0];
     if (option == 21) return kernel_seccomp_mode(task); // PR_GET_SECCOMP
     if (option == 22) { // PR_SET_SECCOMP
@@ -185,82 +201,18 @@ int64_t prctl_task(KernelTask *task, const uint64_t args[6]) {
     if ((option == PR_SET_CHILD_SUBREAPER || option == PR_GET_CHILD_SUBREAPER) && kernel_process_table(task->process))
         return kernel_child_subreaper(task, option == PR_SET_CHILD_SUBREAPER, args[1]);
     if (option == PR_SET_NAME || option == PR_GET_NAME) return thread_name(task, option == PR_SET_NAME, args[1]);
+    if ((option == PR_SET_PDEATHSIG || option == PR_GET_PDEATHSIG) && table && task->tid > 0)
+        return parent_death_signal(task, table, option == PR_SET_PDEATHSIG, args[1]);
+    if (option == PR_SET_MM) return set_mm(args);
     return prctl_guest(args);
 }
 
-// sched_getaffinity (pid, len, mask) and sched_setaffinity (pid, len, mask), with CPU masks of one
-// 64-bit word, as a kernel with 64 CPU ids. A thread runs on the CPUs it asked for within those of
-// its cpuset (core/fs/cgroup.h, kernel_cgroup_cpus_allowed), or on all of its cpuset's when the two
-// do not meet: what sched_getaffinity shows, of the CPUs online. sched_setaffinity keeps the mask as
-// asked (KernelPidRecord.affinity), and refuses one that meets none of the cpuset's online CPUs
-// (EINVAL). The host's own threads are not bound to the mask.
-static int64_t sched_affinity(KernelTask *task, int set, const uint64_t args[6]) {
-    const GuestMemory *memory = task->process->memory;
-    size_t len = (size_t)args[1];
-    uint64_t asked = 0;
-    if (set) { // get_user_cpu_mask: what fits of the caller's bytes, the rest none
-        size_t n = len < sizeof(asked) ? len : sizeof(asked);
-        if (n && guest_memory_prefix(memory, (GuestAddress){args[2]}, n, GUEST_READ) != n) return -LINUX_EFAULT;
-        if (n) guest_memory_read(memory, args[2], &asked, n);
-    } else if (len < sizeof(uint64_t) || len % sizeof(uint64_t)) {
-        return -LINUX_EINVAL;
-    }
-    int cpus = kernel_online_cpus();
-    uint64_t online = cpus >= 64 ? UINT64_MAX : (UINT64_C(1) << cpus) - 1, mask = 0;
+// personality(2): the calling thread's persona, kept by the process table (KernelPidRecord.personality).
+// Without one, the thread is PER_LINUX and stays so.
+int64_t personality_guest(KernelTask *task, uint64_t persona) {
     KernelProcessTable *table = kernel_process_table(task->process);
-    int32_t pid = (int32_t)args[0], tid = task->tid;
-    uint64_t allowed = online;
-    if (pid < 0) return -LINUX_ESRCH;
-    if (table) {
-        int error = kernel_ptable_affinity(table, task->tid, set ? kernel_task_cred(task) : NULL, pid, &tid, &mask);
-        if (error) return error;
-        allowed = kernel_cgroup_cpus_allowed(task->process->instance, tid) & online;
-    }
-    if (set) {
-        if (!(asked & allowed)) return -LINUX_EINVAL;
-        if (table) kernel_ptable_set_affinity(table, tid, asked);
-        return 0;
-    }
-    uint64_t effective = mask & allowed ? mask & allowed : allowed;
-    if (guest_memory_prefix(memory, (GuestAddress){args[2]}, sizeof(effective), GUEST_WRITE) != sizeof(effective))
-        return -LINUX_EFAULT;
-    guest_memory_write(memory, args[2], &effective, sizeof(effective));
-    return (int64_t)sizeof(effective);
-}
-
-int64_t sched_getaffinity_guest(KernelTask *task, const uint64_t args[6]) { return sched_affinity(task, 0, args); }
-int64_t sched_setaffinity_guest(KernelTask *task, const uint64_t args[6]) { return sched_affinity(task, 1, args); }
-
-// sched_getparam (pid, param): priority 0, SCHED_OTHER's.
-int64_t sched_getparam_guest(const GuestMemory *memory, uint64_t address) {
-    int32_t zero = 0;
-    if (guest_memory_prefix(memory, (GuestAddress){address}, sizeof(zero), GUEST_WRITE) != sizeof(zero))
-        return -LINUX_EFAULT;
-    guest_memory_write(memory, address, &zero, sizeof(zero));
-    return 0;
-}
-
-// getcpu (cpu, node, cache): CPU 0 of node 0. The guest's threads are not tied to a CPU it could
-// name, and callers (the JVM, allocators with per-CPU caches) want any valid id.
-int64_t getcpu_guest(const GuestMemory *memory, const uint64_t args[6]) {
-    uint32_t zero = 0;
-    for (int i = 0; i < 2; ++i) {
-        if (!args[i]) continue;
-        if (guest_memory_prefix(memory, (GuestAddress){args[i]}, sizeof(zero), GUEST_WRITE) != sizeof(zero))
-            return -LINUX_EFAULT;
-        guest_memory_write(memory, args[i], &zero, sizeof(zero));
-    }
-    return 0;
-}
-
-// splice and tee: Linux's answer for descriptors it cannot splice (EINVAL), for every pair, after
-// EBADF. Callers then copy by read and write: Go's io.Copy between sockets tries splice first and
-// takes any error but EINVAL as the copy's own (ENOSYS broke every TCP proxy written in Go).
-int64_t splice_guest(KernelTask *task, uint64_t fd_in, uint64_t fd_out) {
-    GuestFdTable *files = kernel_task_files(task)->table;
-    if (!guest_fd_get(files, (int)(uint32_t)fd_in) || !guest_fd_get(files, (int)(uint32_t)fd_out))
-        return -LINUX_EBADF;
-    return -LINUX_EINVAL;
+    if (!table) return (uint32_t)persona == UINT32_MAX || !(uint32_t)persona ? 0 : -LINUX_EINVAL;
+    return kernel_ptable_personality(table, task->tid, (uint32_t)persona);
 }
 
 int64_t signalfd_guest(KernelTask *task, const uint64_t args[6], int has_flags) {

@@ -625,7 +625,7 @@ errno 这一层挡住了后面所有的错误。
 7. **Node 里的验收**：**已做**，见本节开头和检查 V。
 
 还没做、发现的问题：
-- ~~`sendfile` 写到满了的管道或终端还在就地等，M:1 下会停下实例~~（浏览器页面里 `cat /bin/busybox`：busybox 的 `cat` 用 `sendfile`）。**已做**：`copy_between` 的写要等空间时停下（`copy_parking`，`core/fd/sys_file.c`），和阻塞的 `write` 一样：读了没写出去的退回源文件（`sendfile` 的源总有位置），已拷的记为进度，重做时从那里接着拷，等待被信号打断时返回已拷的数（Linux 的 `sendfile` 进阻塞管道也是拷完才返回）；`sendfile` 的偏移在停下前写回 guest 内存，重做时从那里读。检查 V 的 `sendfile into a full pipe`。只有进度归调用的目标（管道、终端，和 `write` 同一个判断 `resumes_with_call`）这样停；写进 AF_UNIX 套接字时套接字自己带着进度停下，两份进度不能叠在一起，`sendfile` 照旧原地等，M:1 下还会停下实例（没有做）。`copy_file_range` 只在普通文件之间，不等。`splice`、`tee` 不走这里（`core/syscall.c` 的 `splice_guest`），没有查。
+- ~~`sendfile` 写到满了的管道或终端还在就地等，M:1 下会停下实例~~（浏览器页面里 `cat /bin/busybox`：busybox 的 `cat` 用 `sendfile`）。**已做**：`copy_between` 的写要等空间时停下（`copy_parking`，`core/fd/sys_file.c`），和阻塞的 `write` 一样：读了没写出去的退回源文件（`sendfile` 的源总有位置），已拷的记为进度，重做时从那里接着拷，等待被信号打断时返回已拷的数（Linux 的 `sendfile` 进阻塞管道也是拷完才返回）；`sendfile` 的偏移在停下前写回 guest 内存，重做时从那里读。检查 V 的 `sendfile into a full pipe`。只有进度归调用的目标（管道、终端，和 `write` 同一个判断 `resumes_with_call`）这样停；写进 AF_UNIX 套接字时套接字自己带着进度停下，两份进度不能叠在一起，`sendfile` 照旧原地等，M:1 下还会停下实例（没有做）。`copy_file_range` 只在普通文件之间，不等。`splice`、`tee` 现在也走 `copy_parking`（03-files.md，"`splice` 和 `tee`"），管道一端只在开头等一次。
 - 第一个进程给自己发停止信号（`kill -STOP $$`）不会停：没有父进程来继续它，原生的 Linux worker 会一直停着。
 - 一个模块只跑一个实例；`vmia exec`、快照、`-p` 都没有。终端已有：`-t` 时标准流是 core 的伪终端（39-terminals 第 4 节），浏览器页面用它（第 6 节）。
 - ~~每个进程固定 128 MiB 的窗口，大约 30 个进程同时活着就满~~：已改成分页窗口（第 4.0 节），进程只占它映射的块。

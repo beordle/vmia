@@ -14,6 +14,24 @@ static uint64_t capacity(MmInterval gap, uint64_t mask) {
 static void include_child(MmGapNode *root, const MmGapNode *child) {
     if (child->max_page > root->max_page) root->max_page = child->max_page;
     if (child->max_granule > root->max_granule) root->max_granule = child->max_granule;
+    root->bytes += child->bytes;
+    root->locked += child->locked;
+}
+
+// The node's own VMA in its sums, before its children's are added.
+static void own_sums(MmGapNode *node) {
+    node->bytes = node->region.size;
+    node->locked = node->region.permissions & GUEST_LOCKED ? node->region.size : 0;
+}
+
+void mm_refresh_sums(MmGapNode *node) {
+    if (!node) return;
+    mm_refresh_sums(node->left);
+    mm_refresh_sums(node->right);
+    own_sums(node);
+    // The maxima include the children's already: taking them again leaves them as they are.
+    if (node->left) include_child(node, node->left);
+    if (node->right) include_child(node, node->right);
 }
 
 typedef struct {
@@ -35,6 +53,7 @@ static MmGapNode *link_node(GapEdit edit, MmGapNode *l, MmGapNode *root, MmGapNo
     root->height = 1 + (height(l) > height(r) ? height(l) : height(r));
     root->max_page = capacity(root->gap, edit.mask);
     root->max_granule = capacity(root->gap, MM_GRANULE - 1);
+    own_sums(root);
     if (l) include_child(root, l);
     if (r) include_child(root, r);
     return root;

@@ -1,5 +1,5 @@
 // Guest program for tests/linux/run.sh: the proc file system's mount options hidepid= and gid=
-// (runtime/refactor/15-credentials.md, section 28). Built as a static musl x86-64 executable; run
+// (runtime/refactor/15-credentials.md, section 30). Built as a static musl x86-64 executable; run
 // as root, natively first (the oracle) and then under vmia. Prints "ok NAME" or "FAIL NAME: ..."
 // and, when all pass, PASSED.
 //

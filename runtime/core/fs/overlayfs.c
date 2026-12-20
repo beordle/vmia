@@ -985,10 +985,10 @@ static int copy_file_caps(const KernelOverlayFs *fs, unsigned layer, KernelFsNod
     const KernelFsLayer *source = layer_of(fs, layer), *at = upper(fs);
     unsigned char value[64];
     int64_t got = source->ops->getxattr
-                      ? source->ops->getxattr(source->fs, from, name, 1, KERNEL_FILE_CAPS_XATTR, value, sizeof(value))
+                      ? source->ops->getxattr(source->fs, from, name, 1, KERNEL_FCAPS_XATTR, value, sizeof(value))
                       : -LINUX_EOPNOTSUPP;
     if (got < 0) return got == -LINUX_ENODATA || got == -LINUX_EOPNOTSUPP ? 0 : (int)got;
-    int error = at->ops->setxattr ? at->ops->setxattr(at->fs, dir, copy, 1, KERNEL_FILE_CAPS_XATTR, value, (size_t)got, 0)
+    int error = at->ops->setxattr ? at->ops->setxattr(at->fs, dir, copy, 1, KERNEL_FCAPS_XATTR, value, (size_t)got, 0)
                                   : -LINUX_EOPNOTSUPP;
     return error == -LINUX_EOPNOTSUPP ? 0 : error;
 }

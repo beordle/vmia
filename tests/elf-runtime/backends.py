@@ -231,29 +231,40 @@ class BackendUnavailable(Exception):
     """This host cannot run the cell; the message says why."""
 
 
+IDENTITIES = ('', 'root')
+
+
 @dataclass(frozen=True)
 class Cell:
+    """Where and how a case runs. `identity` is who the guest is: '' the unprivileged user (nobody,
+    when the runner is root; tests/external/README.md, "Identities"), 'root' the superuser with
+    every capability, which the worker gives a guest without being root on the host."""
     arch: str
     backend: str
     engine: str = ''
     cpu: str = 'host'
+    identity: str = ''
 
     @property
     def id(self):
         engine = f'-{self.engine}' if self.engine else ''
         cpu = f'@{self.cpu}' if self.cpu != 'host' else ''
-        return f'{self.arch}-{self.backend}{engine}{cpu}'
+        identity = f'+{self.identity}' if self.identity else ''
+        return f'{self.arch}-{self.backend}{engine}{cpu}{identity}'
 
     @staticmethod
     def parse(text):
+        text, _, identity = text.partition('+')
         name, _, cpu = text.partition('@')
         arch, _, rest = name.partition('-')
+        if identity not in IDENTITIES:
+            raise ValueError(f'{text}+{identity}: the identities are {", ".join(i for i in IDENTITIES if i)}')
         for backend in BACKENDS:
             if rest == backend or rest.startswith(backend + '-'):
-                cell = Cell(arch, backend, rest[len(backend) + 1:], cpu or 'host')
+                cell = Cell(arch, backend, rest[len(backend) + 1:], cpu or 'host', identity)
                 BACKENDS[backend].check(cell)
                 return cell
-        raise ValueError(f'{text}: unknown backend; cells are <arch>-<backend>[-<engine>][@<cpu>] '
+        raise ValueError(f'{text}: unknown backend; cells are <arch>-<backend>[-<engine>][@<cpu>][+root] '
                          f'with a backend of {", ".join(BACKENDS)}')
 
 
@@ -267,6 +278,11 @@ class Launch:
 def drop_privileges():
     """Root runs guests as nobody: root on the host kernel would let the suites change the machine."""
     return UNPRIVILEGED if os.geteuid() == 0 else None
+
+
+def unprivileged_identity():
+    """The uid and gid of the unprivileged identity: nobody under a root runner, else the runner's."""
+    return (UNPRIVILEGED, UNPRIVILEGED) if os.geteuid() == 0 else (os.geteuid(), os.getegid())
 
 
 def tree_digest(paths):
@@ -291,8 +307,12 @@ class Backend:
     arches = ()
     timeout_multiplier = 1
 
+    identities = ('',)
+
     @classmethod
     def check(cls, cell):
+        if cell.identity not in cls.identities:
+            raise ValueError(f'{cell.id}: {cls.name} runs guests as the unprivileged user only')
         if cell.engine not in cls.engines:
             raise ValueError(f'{cell.id}: {cls.name} has the engines {", ".join(e or "(none)" for e in cls.engines)}')
         if cell.cpu not in cls.cpus:
@@ -344,11 +364,19 @@ class Backend:
 class LinuxNative(Backend):
     name = 'linux-native'
     arches = ('x86_64', 'aarch64')
+    identities = IDENTITIES
 
     def available(self):
         super().available()
         if self.cell.arch != HOST_ARCH:
             raise BackendUnavailable(f'{self.cell.id} needs an {self.cell.arch} host')
+        # Root's cases run as root on the host kernel: only where the machine may be changed (a
+        # disposable one), never by dropping into a namespace, whose root the cases tell apart.
+        if self.cell.identity == 'root' and os.geteuid() != 0:
+            raise BackendUnavailable(f'{self.cell.id} needs a root runner')
+
+    def user(self):
+        return None if self.cell.identity == 'root' else drop_privileges()
 
     def launch(self, root, invocation):
         return Launch(list(invocation.argv), dict(invocation.env), self.user())
@@ -359,6 +387,7 @@ class LinuxWorker(Backend):
     engines = ('shadow',)
     cpus = CPU_BASELINES
     arches = ('x86_64',)
+    identities = IDENTITIES
 
     def prepare(self, root):
         out = self._build_once('linux-worker', runtime_digest(), ['sh', str(RUNTIME / 'tools/build_linux.sh'), '{out}'])
@@ -367,7 +396,13 @@ class LinuxWorker(Backend):
 
     def launch(self, root, invocation):
         # The host's own root, with the invocation's environment as the guest's.
-        argv = [str(root / 'runner/vmia'), 'run', '--cpu', self.cell.cpu]
+        # The guest's identity is the cell's, whoever runs the worker (the unprivileged user, as
+        # every cell): root with set-ID programs honoured, as on the native root's kernel.
+        if self.cell.identity == 'root':
+            identity = ['--user', '0', '--allow-setuid']
+        else:
+            identity = ['--user', '%d:%d' % unprivileged_identity()]
+        argv = [str(root / 'runner/vmia'), 'run', '--cpu', self.cell.cpu, *identity]
         for name, value in invocation.env.items():
             argv += ['-e', f'{name}={value}']
         return Launch([*argv, '--root', '/', *invocation.argv], dict(invocation.env), self.user())

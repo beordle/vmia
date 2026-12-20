@@ -383,6 +383,7 @@ static int device_after_fork(void *object, int in_child) {
     if (in_child && device->instance) kernel_wq_forked(&device->watch.queue);
     return 0;
 }
+static int device_maps_anonymous(void *object) { return devices[((Device *)object)->index].kind == DEVICE_ZERO; }
 
 static const KernelFileOps device_ops = {
     .concurrent = 1,
@@ -399,6 +400,7 @@ static const KernelFileOps device_ops = {
     .get_flags = device_get_flags,
     .set_flags = device_set_flags,
     .stat = device_stat,
+    .maps_anonymous = device_maps_anonymous,
     .description_created = device_description_created,
     .fork_prepare = device_fork_prepare,
     .share = device_share,
@@ -407,6 +409,16 @@ static const KernelFileOps device_ops = {
 };
 
 // ---- KernelFsOps ------------------------------------------------------------------------------
+
+// The open file of `device` (device_new's).
+static void device_open(Device *device, uint64_t kflags, KernelOpened *out) {
+    kernel_shared_status_init(&device->status,
+                              (unsigned)(kflags & (kflags & KOPEN_PATH ? KOPEN_PATH | KOPEN_NOFOLLOW
+                                                                     : KOPEN_ACCMODE | KOPEN_NONBLOCK)),
+                              (uint64_t)device->index);
+    if (device->instance) kmsg_set_position(device, kernel_kmsg_first(device->instance)); // the oldest record
+    *out = (KernelOpened){.resource = {.metadata = device, .kind = GUEST_FILE_KERNEL, .ops = &device_ops}};
+}
 
 static int devfs_open(void *instance, KernelFsNode dir, const char *relative, uint64_t kflags, uint32_t mode,
                       const KernelNewOwner *owner, KernelOpened *out) {
@@ -623,13 +635,20 @@ static int devfs_open(void *instance, KernelFsNode dir, const char *relative, ui
     if (kflags & KOPEN_DIRECTORY) return -LINUX_ENOTDIR;
     Device *device = device_new(index, fs);
     if (!device) return -LINUX_ENOMEM;
-    kernel_shared_status_init(&device->status,
-                              (unsigned)(kflags & (kflags & KOPEN_PATH ? KOPEN_PATH | KOPEN_NOFOLLOW
-                                                                     : KOPEN_ACCMODE | KOPEN_NONBLOCK)),
-                              (uint64_t)index);
-    if (device->instance) kmsg_set_position(device, kernel_kmsg_first(device->instance)); // the oldest record
-    *out = (KernelOpened){.resource = {.metadata = device, .kind = GUEST_FILE_KERNEL, .ops = &device_ops}};
+    device_open(device, kflags, out);
     return 0;
+}
+
+int kernel_chrdev_open(uint32_t major, uint32_t minor, uint64_t kflags, KernelOpened *out) {
+    for (int index = 0; index < DEVICE_COUNT; ++index) {
+        if (devices[index].kind == DEVICE_CONSOLE || devices[index].major != major || devices[index].minor != minor)
+            continue;
+        Device *device = device_new(index, NULL);
+        if (!device) return -LINUX_ENOMEM;
+        device_open(device, kflags, out);
+        return 0;
+    }
+    return -LINUX_ENXIO;
 }
 
 static int devfs_stat(void *instance, KernelFsNode dir, const char *relative, int nofollow, KernelStat *out) {
@@ -782,7 +801,11 @@ static int devfs_describe_file(void *instance, const GuestFdResource *file, char
 }
 
 static int devfs_owns(void *instance, const GuestFdResource *file) {
-    return file->ops == &device_ops || kernel_generated_owns(&kernel_devfs_ops, instance, file);
+    const KernelDevFs *fs = instance;
+    // The files devfs_describe_file names: devices, its generated directories, pseudo-terminals
+    // (one TIOCGPTPEER opens with no walk) and the files of its storage (/dev/shm).
+    return file->ops == &device_ops || kernel_generated_owns(&kernel_devfs_ops, instance, file) ||
+           (fs->pseudo_terminals && kernel_pty_file(file)) || (fs->storage && kernel_tmpfs_ops.owns(fs->storage, file));
 }
 
 // A device file another process shared: the device its description names.

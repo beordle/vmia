@@ -114,13 +114,8 @@ static int prepend(KernelExec *exec, size_t count, char *const front[], size_t d
 static int exec_caps(KernelExec *exec) {
     exec->has_caps = 0;
     if (!kernel_identity()->allow_setuid || exec->nosuid) return 0;
-    const GuestFdResource *resource = guest_file_resource(exec->file);
-    unsigned char value[64];
-    int64_t got = -LINUX_EOPNOTSUPP;
-    if (resource && resource->ops && resource->ops->getxattr)
-        got = resource->ops->getxattr(resource->metadata, KERNEL_FILE_CAPS_XATTR, value, sizeof(value));
-    else if (resource && resource->ops && resource->ops->xattr)
-        got = resource->ops->xattr(resource->metadata, KXATTR_GET, KERNEL_FILE_CAPS_XATTR, value, sizeof(value), 0);
+    unsigned char value[KERNEL_FCAPS_MAX];
+    int64_t got = kernel_file_caps_value(exec->file, value);
     if (got == -LINUX_ERANGE) return -LINUX_EINVAL; // larger than any revision
     if (got < 0) return 0;
     int owned = kernel_cred_file_caps(kernel_current, value, (size_t)got, &exec->caps);

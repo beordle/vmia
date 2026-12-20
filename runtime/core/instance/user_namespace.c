@@ -113,6 +113,47 @@ void kernel_userns_release(KernelUserNamespaces *store, KernelUserNamespaceId id
     }
 }
 
+int32_t kernel_userns_max_user_namespaces(const KernelUserNamespaces *store, KernelUserNamespaceId id) {
+    if (!id) return store->initial_limit_set ? store->initial_limit : KERNEL_USERNS_MAX;
+    const KernelUserNamespace *ns = kernel_userns_find(store, id);
+    return ns ? ns->max_user_namespaces : 0;
+}
+
+void kernel_userns_set_max_user_namespaces(KernelUserNamespaces *store, KernelUserNamespaceId id, int32_t limit) {
+    if (!id) {
+        store->initial_limit_set = 1;
+        store->initial_limit = limit;
+        return;
+    }
+    unsigned slot = find_slot(store, id);
+    if (slot != KERNEL_USERNS_MAX) store->entries[slot].max_user_namespaces = limit;
+}
+
+uint32_t kernel_userns_charged(const KernelUserNamespaces *store, KernelUserNamespaceId id, uint32_t uid) {
+    uint32_t count = 0;
+    for (unsigned slot = 0; slot < KERNEL_USERNS_MAX; ++slot) {
+        const KernelUserNamespace *below = &store->entries[slot];
+        if (!below->id) continue;
+        // The child of `id` on the way up from this one, if there is one.
+        while (below && below->parent != id) below = kernel_userns_find(store, below->parent);
+        count += below && below->owner == uid;
+    }
+    return count;
+}
+
+// Linux's inc_ucount for UCOUNT_USER_NAMESPACES: room for one more below `parent`, made by `uid`,
+// at every level up.
+static int user_namespace_room(const KernelUserNamespaces *store, KernelUserNamespaceId parent, uint32_t uid) {
+    for (;;) {
+        int32_t limit = kernel_userns_max_user_namespaces(store, parent);
+        if ((int64_t)kernel_userns_charged(store, parent, uid) >= (int64_t)limit) return 0;
+        const KernelUserNamespace *ns = kernel_userns_find(store, parent);
+        if (!ns) return 1;
+        uid = ns->owner;
+        parent = ns->parent;
+    }
+}
+
 int kernel_userns_create(KernelUserNamespaces *store, const KernelCredentials *creator, KernelCredentials *out) {
     assert(store); // the instance's; kernel_userns_find's NULL is "none", not a null store
     KernelUserNamespaceId parent_id = creator->user_namespace;
@@ -122,7 +163,8 @@ int kernel_userns_create(KernelUserNamespaces *store, const KernelCredentials *c
         return -LINUX_EPERM;
     unsigned slot = find_slot(store, 0);
     uint32_t depth = parent ? parent->depth + 1 : 1;
-    if (depth > KERNEL_USERNS_DEPTH || slot == KERNEL_USERNS_MAX || store->last == UINT32_MAX)
+    if (depth > KERNEL_USERNS_DEPTH || slot == KERNEL_USERNS_MAX || store->last == UINT32_MAX ||
+        !user_namespace_room(store, parent_id, creator->euid))
         return -LINUX_ENOSPC;
     int error = kernel_userns_retain(store, parent_id);
     if (error) return error;
@@ -131,7 +173,7 @@ int kernel_userns_create(KernelUserNamespaces *store, const KernelCredentials *c
         .parent = parent_id, .owner = creator->euid, .group = creator->egid,
         .depth = depth, .references = 1,
         .parent_could_setfcap = kernel_cred_effective_cap(creator, KERNEL_CAP_SETFCAP),
-        .setgroups_allowed = !parent || parent->setgroups_allowed,
+        .setgroups_allowed = !parent || parent->setgroups_allowed, .max_user_namespaces = INT32_MAX,
     };
     __atomic_store_n(&store->entries[slot].id, id, __ATOMIC_RELEASE);
     KernelCredentials cred = *creator;
@@ -234,7 +276,7 @@ int kernel_userns_import(KernelUserNamespaces *store, const KernelUserNamespace 
     assert(store); // the instance's; kernel_userns_find's NULL is "none", not a null store
     if (!entry->id || entry->parent >= entry->id || !entry->references ||
         (unsigned)entry->parent_could_setfcap > 1 || (unsigned)entry->setgroups_allowed > 1 ||
-        !valid_map(&entry->uid_map) || !valid_map(&entry->gid_map) || kernel_userns_find(store, entry->id))
+        entry->max_user_namespaces < 0 || !valid_map(&entry->uid_map) || !valid_map(&entry->gid_map) || kernel_userns_find(store, entry->id))
         return -LINUX_EINVAL;
     const KernelUserNamespace *parent = kernel_userns_find(store, entry->parent);
     if ((entry->parent && !parent) || entry->depth != (parent ? parent->depth + 1 : 1) ||

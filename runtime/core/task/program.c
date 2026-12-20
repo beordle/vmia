@@ -80,6 +80,16 @@ static void put_word(StackWords *words, uint64_t value) {
     words->at += words->width;
 }
 
+// An auxiliary vector entry, on the stack and in the layout the process keeps of it (/proc/PID/auxv).
+static void put_aux(StackWords *words, GuestProgramLayout *layout, uint64_t key, uint64_t value) {
+    put_word(words, key);
+    put_word(words, value);
+    if (layout->auxv_words + 2 <= GUEST_SAVED_AUXV_WORDS) {
+        layout->auxv[layout->auxv_words++] = key;
+        layout->auxv[layout->auxv_words++] = value;
+    }
+}
+
 // `storage` holds the stack's bytes from `from` on: offset o of the stack is at storage + o - from.
 static void put_strings(GuestRegion stack, unsigned char *storage, size_t from, size_t *cursor,
                         StackWords *words, size_t count, char *const strings[]) {
@@ -95,11 +105,12 @@ static void put_strings(GuestRegion stack, unsigned char *storage, size_t from, 
 // guest_initial_stack into `storage`, which holds the stack's bytes from offset *from on (above);
 // with `storage` NULL it writes nothing and sets *from to the offset the table starts at, the
 // lowest it writes.
+// With `storage`, *layout says where it put the strings and what auxiliary vector it wrote.
 static int initial_stack(const ElfImage *image, GuestRegion stack, unsigned char *storage, size_t *from,
                          size_t page_size, GuestAddress interpreter_base, GuestAddress vdso, const GuestCpuAux *cpu,
                          const unsigned char random[16],
                          const char *execfn, size_t argc, char *const argv[],
-                         size_t envc, char *const envp[], GuestAddress *sp, uint64_t areas[4]) {
+                         size_t envc, char *const envp[], GuestAddress *sp, GuestProgramLayout *layout) {
     // argc, argv, envp, and Linux auxv. Strings live above the aligned table.
     enum { AUX_WORDS = 28, AT_SYSINFO = 32, AT_PLATFORM = 15, AT_HWCAP = 16, AT_CLKTCK = 17, AT_HWCAP2 = 26,
            AT_SYSINFO_EHDR = 33, AT_MINSIGSTKSZ = 51 };
@@ -134,11 +145,11 @@ static int initial_stack(const ElfImage *image, GuestRegion stack, unsigned char
     StackWords words = {storage + table_start - base, width};
     put_word(&words, argc);
     size_t cursor = args_start;
+    *layout = (GuestProgramLayout){.arg_start = stack.start.value + cursor};
     put_strings(stack, storage, base, &cursor, &words, argc, argv);
-    areas[0] = stack.start.value + args_start;
-    areas[1] = areas[2] = stack.start.value + cursor;
+    layout->arg_end = layout->env_start = stack.start.value + cursor;
     put_strings(stack, storage, base, &cursor, &words, envc, envp);
-    areas[3] = stack.start.value + cursor;
+    layout->env_end = stack.start.value + cursor;
     memcpy(storage + execfn_start - base, execfn, execfn_size);
     if (platform) memcpy(storage + platform_start - base, platform, platform_size);
     memcpy(storage + random_start - base, random, 16);
@@ -154,40 +165,25 @@ static int initial_stack(const ElfImage *image, GuestRegion stack, unsigned char
         25, stack.start.value + random_start, 31, stack.start.value + execfn_start,
     };
     _Static_assert(sizeof(auxv) / sizeof(auxv[0]) == AUX_WORDS, "initial auxv size");
-    for (size_t i = 0; i < AUX_WORDS; ++i) put_word(&words, auxv[i]);
-    if (sysinfo) {
-        put_word(&words, AT_SYSINFO);
-        put_word(&words, sysinfo);
-    }
+    for (size_t i = 0; i < AUX_WORDS; i += 2) put_aux(&words, layout, auxv[i], auxv[i + 1]);
+    if (sysinfo) put_aux(&words, layout, AT_SYSINFO, sysinfo);
     if (cpu) {
-        put_word(&words, AT_HWCAP);
-        put_word(&words, cpu->hwcap);
-        put_word(&words, AT_HWCAP2);
-        put_word(&words, cpu->hwcap2);
+        put_aux(&words, layout, AT_HWCAP, cpu->hwcap);
+        put_aux(&words, layout, AT_HWCAP2, cpu->hwcap2);
         if (cpu->minsigstksz) {
-            put_word(&words, AT_MINSIGSTKSZ);
-            put_word(&words, cpu->minsigstksz);
+            put_aux(&words, layout, AT_MINSIGSTKSZ, cpu->minsigstksz);
         }
     }
     if (platform) {
-        put_word(&words, AT_PLATFORM);
-        put_word(&words, stack.start.value + platform_start);
+        put_aux(&words, layout, AT_PLATFORM, stack.start.value + platform_start);
     }
     if (vdso.value) {
-        put_word(&words, AT_SYSINFO_EHDR);
-        put_word(&words, vdso.value);
+        put_aux(&words, layout, AT_SYSINFO_EHDR, vdso.value);
     }
-    put_word(&words, 0);
-    put_word(&words, 0);
+    put_aux(&words, layout, 0, 0);
+    _Static_assert(AUX_WORDS + 12 <= GUEST_SAVED_AUXV_WORDS, "the saved auxiliary vector holds it all");
     sp->value = stack.start.value + table_start;
     return 0;
-}
-
-static void set_areas(GuestMemory *memory, const uint64_t areas[4]) {
-    memory->arg_start = areas[0];
-    memory->arg_end = areas[1];
-    memory->env_start = areas[2];
-    memory->env_end = areas[3];
 }
 
 int guest_initial_stack(const ElfImage *image, GuestMemory *memory, unsigned char *storage,
@@ -196,13 +192,13 @@ int guest_initial_stack(const ElfImage *image, GuestMemory *memory, unsigned cha
                         const char *execfn, size_t argc, char *const argv[],
                         size_t envc, char *const envp[], GuestAddress *sp) {
     size_t from = 0;
-    uint64_t areas[4] = {0};
+    GuestProgramLayout layout;
     int error = initial_stack(image, memory->stack, storage, &from, memory->page_size, interpreter_base, vdso, cpu,
-                              random, execfn, argc, argv, envc, envp, sp, areas);
+                              random, execfn, argc, argv, envc, envp, sp, &layout);
     if (!error) {
         memory->start_stack = *sp;
         memory->start_stack_size = memory->stack.size;
-        set_areas(memory, areas);
+        memory->program = layout;
     }
     return error;
 }
@@ -214,21 +210,21 @@ int guest_initial_stack_in(GuestMemory *memory, const ElfImage *image,
                            size_t envc, char *const envp[], GuestAddress *sp) {
     GuestRegion stack = memory->stack;
     size_t from, page_size = memory->page_size;
-    uint64_t areas[4] = {0};
+    GuestProgramLayout layout;
     if (initial_stack(image, stack, NULL, &from, page_size, interpreter_base, vdso, cpu, random, execfn, argc,
-                      argv, envc, envp, sp, areas))
+                      argv, envc, envp, sp, &layout))
         return -1;
     // Made on the host, then copied: the stack need not lie on the host in one piece.
     size_t size = (size_t)stack.size - from;
     unsigned char *top = malloc(size);
     if (!top) return -1;
     int error = initial_stack(image, stack, top, &from, page_size, interpreter_base, vdso, cpu, random, execfn,
-                              argc, argv, envc, envp, sp, areas);
+                              argc, argv, envc, envp, sp, &layout);
     if (!error) {
         guest_memory_write(memory, stack.start.value + from, top, size);
         memory->start_stack = *sp;
         memory->start_stack_size = stack.size;
-        set_areas(memory, areas);
+        memory->program = layout;
     }
     free(top);
     return error;

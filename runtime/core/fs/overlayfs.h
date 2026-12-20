@@ -23,9 +23,9 @@
 // Renaming a directory that a lower layer has is EXDEV, as on Linux without redirect_dir, and so
 // is exchanging one; programs such as mv then copy it. Hard links to lower files copy them up
 // first, so links made before are not shared. Opening a lower file for writing asks its own
-// permission, but ownership is not copied (the runtime has no chown): a copied-up file or directory
-// belongs to the guest's user, and later calls ask the copy's permission. statfs is the upper
-// layer's.
+// permission. A copy keeps the owner, group and mode (copy_attributes; on an upper layer that
+// keeps no owner records, the standard user's), so later calls ask the same permission. statfs is
+// the upper layer's.
 //
 // Inode numbers: a directory has the overlay's device and the inode number of the bottom layer it
 // merges, so it keeps both when it is copied up. Any other file has its

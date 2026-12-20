@@ -128,8 +128,8 @@ void linux_gui_stop(LinuxGui *g) {
 
 static int linux_gui_dev_save(void *ctx, SnapshotWriter *out) {
     LinuxGui *g = ctx;
-    WaylandKernel *wk = display_gui_wayland(g ? g->gui : NULL);
-    if (!wk) return -LINUX_EINVAL;
+    WaylandKernel *wk = g ? display_gui_wayland(g->gui) : NULL;
+    if (!g || !wk) return -LINUX_EINVAL;
     pthread_mutex_lock(&g->lock);
     int err = wayland_kernel_snapshot_save(wk, out);
     pthread_mutex_unlock(&g->lock);
@@ -139,8 +139,8 @@ static int linux_gui_dev_save(void *ctx, SnapshotWriter *out) {
 static int linux_gui_dev_restore(void *ctx, uint16_t format_version, const struct KernelFiles *files,
                                  struct KernelSnapshotObject **shared_objects, SnapshotReader *in) {
     LinuxGui *g = ctx;
-    WaylandKernel *wk = display_gui_wayland(g ? g->gui : NULL);
-    if (!wk) return -LINUX_EINVAL;
+    WaylandKernel *wk = g ? display_gui_wayland(g->gui) : NULL;
+    if (!g || !wk) return -LINUX_EINVAL;
     if (format_version != 1) return -LINUX_ENOTSUP;
     pthread_mutex_lock(&g->lock);
     int err = wayland_kernel_snapshot_restore(wk, files, shared_objects, in);

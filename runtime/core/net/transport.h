@@ -80,7 +80,6 @@ typedef struct {
     uint32_t urgent_seq; // where the urgent byte is
     uint32_t maxseg;     // TCP_MAXSEG asked for, 0: the default
     uint32_t syn_head, syn_tail, syn_count; // a listener's connecting endpoints (index + 1)
-    GuestFileAsync async; // its open file description's owner and signal (fcntl F_SETOWN, O_ASYNC)
 } KernelTransportInet;
 
 // ---- What AF_UNIX's messages carry (core/net/unix.c) ------------------------------------------
@@ -116,7 +115,8 @@ typedef struct {
     uint8_t queued;    // an embryo on its listener's accept queue
     uint8_t gc;        // AF_UNIX's collector's marks
     uint8_t domain;    // KERNEL_TRANSPORT_UNIX or _INET
-    uint8_t reserved_domain[3];
+    uint8_t reserved_domain;
+    uint16_t sock_flags; // AF_UNIX: the SOL_SOCKET flags set (bit n: option n, KERNEL_UNIX_SOCK_FLAGS)
     int32_t error;     // a pending error (positive errno): SO_ERROR, the next read's ECONNRESET
     uint32_t peer;     // a reference, 0 for none
     uint32_t listener; // EMBRYO, CONNECTING: the listener it waits on
@@ -142,6 +142,9 @@ typedef struct {
     // An AF_INET endpoint's: the open file description that holds it (kernel_transport_own), whose
     // end releases it; {0, 0} for an AF_UNIX one, which its processes hold.
     KernelObjectId owner;
+    // Its open file description's owner and signal (fcntl F_SETOWN, O_ASYNC; core/fd/fasync.h),
+    // which kernel_transport_signal sends to: the endpoint's file signals for itself.
+    GuestFileAsync async;
     union {
         KernelUnixName name;        // AF_UNIX
         KernelTransportInet inet;   // INET
@@ -340,9 +343,16 @@ static inline void kernel_transport_wake_out(KernelTransportOp *op, const Kernel
     op->out[index / 64] |= (uint64_t)1 << (index % 64);
 }
 
+// The si_code of a signal-driven I/O signal (Linux's POLL_*), kernel_transport_signal's `code`.
+enum { KERNEL_POLL_IN = 1, KERNEL_POLL_OUT = 2, KERNEL_POLL_ERR = 4, KERNEL_POLL_HUP = 6 };
 // The owner of `endpoint`'s open file description gets a signal once the operation ends (for an
 // endpoint with an owner): `code` (LINUX_POLL_*) for signal-driven I/O, or SIGURG.
 void kernel_transport_signal(KernelTransportOp *op, const KernelTransportEndpoint *endpoint, int32_t code, int urgent);
+// Its open file's owner, signal and O_ASYNC as fcntl set them: all of them (an INET socket's
+// KernelFileOps.async_changed), or the `fields` of `state` (GUEST_ASYNC_*), which then holds what the
+// endpoint has (an AF_UNIX socket's KernelFileOps.async_state). A closed endpoint keeps nothing.
+void kernel_transport_set_async(KernelTransport *view, uint32_t ref, const GuestFileAsync *async);
+void kernel_transport_async_state(KernelTransport *view, uint32_t ref, GuestFileAsync *state, unsigned fields);
 
 // Takes a record from its free list, or one never used. 0 when there is none.
 uint32_t kernel_transport_take(uint32_t *free_list, uint32_t *used, uint32_t capacity,

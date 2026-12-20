@@ -140,7 +140,12 @@ class Stage:
             number = self.counter
         path = self.root / 'cases' / cell.id / str(number)
         path.mkdir(parents=True)
-        if self.user is not None:
+        # It belongs to the host user the cell's processes run as: root for the native cell of the
+        # root identity (a case that drops CAP_DAC_OVERRIDE still writes in its own directory, as in
+        # gVisor's own runs), the unprivileged user for every other cell, the worker's included,
+        # whose guest sees the directory as its standard user's (--user).
+        native_root = cell.backend == 'linux-native' and cell.identity == 'root'
+        if self.user is not None and not native_root:
             os.chown(path, self.user, self.user)
         return path
 
@@ -308,13 +313,14 @@ def batches(bridge, cases):
 ORACLE_SLOW = 2.0
 
 
-def oracle_path(suite, arch):
-    return EXTERNAL / suite / 'oracle' / f'{arch}.txt'
+def oracle_path(suite, arch, identity=''):
+    """<arch>.txt, or <arch>+root.txt for the cells whose guests are root."""
+    return EXTERNAL / suite / 'oracle' / (f'{arch}+{identity}.txt' if identity else f'{arch}.txt')
 
 
-def write_oracle(path, records):
+def write_oracle(path, records, uid):
     lines = [f'# Native results of {path.parent.parent.name} on {path.stem} (tests/external/matrix.py, "The committed',
-             f'# oracle"), {platform.system()} {platform.release()}, uid {backends.drop_privileges() or os.geteuid()}.',
+             f'# oracle"), {platform.system()} {platform.release()}, uid {uid}.',
              f'# Cases not listed passed in under {ORACLE_SLOW:g} s. Rewritten by suite.py --update-expectations.']
     for record in sorted(records, key=lambda record: record['id']):
         if record['status'] != 'pass' or record.get('duration', 0.0) >= ORACLE_SLOW:
@@ -367,8 +373,12 @@ class Run:
 
     def cells(self):
         cells = [backends.Cell.parse(text) for text in (self.args.cell or DEFAULT_CELLS)]
-        for arch in sorted({cell.arch for cell in cells}):
-            native = backends.Cell(arch, 'linux-native')
+        for cell in cells:
+            if cell.identity not in self.bridge.identities:
+                raise SetupError(f'{cell.id}: {self.bridge.name} does not run as {cell.identity} (README, "Identities")')
+        # Each architecture and identity has its oracle: the native cell of that identity.
+        for arch, identity in sorted({(cell.arch, cell.identity) for cell in cells}):
+            native = backends.Cell(arch, 'linux-native', identity=identity)
             if native not in cells and not self.args.oracle:
                 cells.insert(0, native)
         # The oracle first.
@@ -413,24 +423,28 @@ class Run:
         stage = Stage(self.bridge, out, user)
         exit_status = 0
         try:
-            native = self.oracle(arch, cases, out, stage, cells)
-            for cell in cells:
-                if cell.backend == 'linux-native':
-                    continue
-                exit_status = max(exit_status, self.run_cell(cell, cases, all_cases, out, stage, native))
+            for identity in sorted({cell.identity for cell in cells}):
+                same = [cell for cell in cells if cell.identity == identity]
+                native = self.oracle(arch, identity, cases, out, stage, same)
+                for cell in same:
+                    if cell.backend == 'linux-native':
+                        continue
+                    exit_status = max(exit_status, self.run_cell(cell, cases, all_cases, out, stage, native))
         finally:
             stage.remove()
         return exit_status
 
-    def oracle(self, arch, cases, out, stage, cells):
-        """Native results {case id: record}, from --oracle, the cache, or a run."""
-        committed = oracle_path(self.bridge.name, arch)
+    def oracle(self, arch, identity, cases, out, stage, cells):
+        """Native results {case id: record} for the guests of `identity`, from --oracle, the cache,
+        or a run."""
+        committed = oracle_path(self.bridge.name, arch, identity)
         if self.args.oracle == 'committed':
             return read_oracle(committed, cases)
         if self.args.oracle:
             report = json.loads(Path(self.args.oracle).read_text())
             return {record['id']: record for record in report['cases']}
-        cell = next(cell for cell in cells if cell.backend == 'linux-native')
+        cell = next((cell for cell in cells if cell.backend == 'linux-native'),
+                    backends.Cell(arch, 'linux-native', identity=identity))
         backend = backends.backend_for(cell, self.work, self.args.zig, self.log)
         try:
             backend.available()
@@ -440,9 +454,11 @@ class Run:
             self.log(f'{error}; the native results are the committed ones ({committed.relative_to(REPOSITORY)})')
             return read_oracle(committed, cases)
         backend.prepare(stage.root)
-        cache = RecordLog(self.work / 'native' / f'{self.bridge.name}-{arch}.jsonl')
+        suffix = f'+{identity}' if identity else ''
+        cache = RecordLog(self.work / 'native' / f'{self.bridge.name}-{arch}{suffix}.jsonl')
         try:
-            records = self.run_logged(backend, stage, out, cases, cache, CaseKeys(self.bridge, out), 'cached')
+            records = self.run_logged(backend, stage, out, cases, cache,
+                                      CaseKeys(self.bridge, out, *([identity] if identity else [])), 'cached')
         finally:
             cache.close()
         for record in records.values():
@@ -450,7 +466,7 @@ class Run:
             record['verdict'] = 'pass' if record['status'] == 'pass' else 'invalid'
         self.write(cell, backend, [records[case.id] for case in cases], 0)
         if self.args.update_expectations and not self.filtered:
-            write_oracle(committed, records.values())
+            write_oracle(committed, records.values(), 0 if identity else backends.drop_privileges() or os.geteuid())
             self.log(f'{cell.id}: {committed.relative_to(REPOSITORY)} rewritten')
         return records
 
@@ -649,7 +665,7 @@ class Run:
         report = {
             'format': RESULT_FORMAT, 'suite': self.bridge.name, 'components': components(self.bridge),
             'cell': {'id': cell.id, 'arch': cell.arch, 'backend': cell.backend, 'engine': cell.engine,
-                     'cpu': cell.cpu, 'timeout_multiplier': backend.timeout_multiplier},
+                     'cpu': cell.cpu, 'identity': cell.identity, 'timeout_multiplier': backend.timeout_multiplier},
             'runtime': runtime_identity(),
             'host': {'system': f'{platform.system()} {platform.release()} {platform.machine()}',
                      'page_size': os.sysconf('SC_PAGE_SIZE'), 'cpus': os.cpu_count()},
@@ -793,7 +809,10 @@ def main(argv):
             print('usage: matrix.py oracle RESULTS_DIR/<suite>/<arch>-linux-native.json', file=sys.stderr)
             return 2
         report = json.loads(Path(argv[1]).read_text())
-        write_oracle(oracle_path(report['suite'], report['cell']['arch']), report['cases'])
+        cell = report['cell']
+        identity = cell.get('identity', '')
+        write_oracle(oracle_path(report['suite'], cell['arch'], identity), report['cases'],
+                     0 if identity else backends.drop_privileges() or os.geteuid())
         return 0
     if argv[:1] == ['summary']:
         if len(argv) != 3:

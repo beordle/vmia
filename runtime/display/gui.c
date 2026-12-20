@@ -23,7 +23,7 @@ static int wayland_place(struct KernelFiles *names, char *why, size_t why_size) 
     KernelPath path;
     int error = kernel_path_resolve(names, KERNEL_AT_FDCWD, RUN_DISPLAY_RUNTIME_DIR, KERNEL_PATH_ENTRY, &path);
     if (!error) {
-        error = kernel_files_mkdir(&path, 0700);
+        error = kernel_files_mkdir(&path, 0700, 0);
         kernel_path_release(&path);
     }
     if (error && error != -LINUX_EEXIST) {

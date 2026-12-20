@@ -80,7 +80,7 @@ int kernel_process_enter_outside(KernelTask *task, KernelFiles *files, const Con
     KernelIdentity identity;
     KernelCredentials cred = *kernel_cred_initial();
     if (exec->user && !kernel_identity_parse(exec->user, &identity)) cred = kernel_cred_make(identity.uid, identity.gid);
-    kernel_cred_begin(task, &cred);
+    kernel_cred_establish(task, &cred);
     KernelTask *was = kernel_current;
     kernel_current = task; // the credentials that look up the directory and open the program
     const char *cwd = exec->cwd ? exec->cwd : "/";
@@ -156,7 +156,9 @@ int64_t kernel_clone_task(KernelTask *task, GuestFdTable *files, const KernelClo
     int event = kernel_ptrace_clone_event(thread ? flags & ~(uint64_t)KERNEL_CSIGNAL : flags);
     if (!kernel_ptrace_inherit(task, id, event)) event = 0;
     // The child's credentials are the calling thread's, which may differ from its process's.
-    int error = kernel_ptable_set_cred(table, id, kernel_task_cred(task));
+    int error = kernel_ptable_establish_cred(table, id, kernel_task_cred(task));
+    // So is a thread's scheduling (a process's came with it, from this thread).
+    if (!error && thread) error = kernel_ptable_inherit_thread(table, id, task->tid);
     if (!error && (flags & KERNEL_CLONE_NEWUSER)) {
         KernelCredentials child;
         error = kernel_ptable_new_user_namespace(table, id, &child);

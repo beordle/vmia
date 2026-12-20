@@ -236,7 +236,7 @@ Settings、Phone 等应用，init 开机约 130 秒后 `sys.boot_completed=1`（
 ReDroid 共用）；`vmia exec redroid /system/bin/sh` 可用（`id`、`getprop`、`service list` 155 个服务、
 `dumpsys window displays` 720x1280）。dex2oat 是 32 位程序（`Exec format error`），所以应用不做提前编译，
 用解释器和 JIT 运行；其余 32 位服务仍以 127 退出。rootfs 包没有文件 capabilities（`security.capability` 只在宿主目录的
-`user.vmia.capability` 和 tmpfs 里），所以 surfaceflinger 在包根上没有 `CAP_SYS_NICE`。只在 wine 下运行过，
+属主记录 `user.vmia.owner` 和 tmpfs 里，15-credentials.md 第 28 节），所以 surfaceflinger 在包根上没有 `CAP_SYS_NICE`。只在 wine 下运行过，
 真正的 Windows 没有运行过。
 
 ## 屏幕与触摸屏
@@ -399,8 +399,8 @@ ActivityManager、`ps`、`dumpsys` 和 libprocessgroup 读 `/proc/PID/status`（
 - **statm**：别的进程的第一项（大小）同 status 的 `VmSize`。
 - 修了一个相连的错：实例的第一个进程（以及 `vmia exec` 起的进程）以前不可 dump——它的凭据从记录里的空凭据
   "变成"起始凭据，被 `kernel_ptable_set_cred` 当作身份改变清了 dumpable；fork 出的子进程继承了它，于是
-  `--user 1000` 下同一用户的进程互相读不了 environ、maps。现在 `kernel_cred_begin` 照 exec 的规则设
-  （euid 等于 uid、egid 等于 gid 就可 dump）。
+  `--user 1000` 下同一用户的进程互相读不了 environ、maps。现在起始凭据由 `kernel_cred_establish`（`kernel_ptable_establish_cred`）
+  原样放进记录，不算身份改变，dumpable 照 exec 的规则（与 main 的同一修复合并时采用了它的实现）。
 
 尚未做：`VmPeak`、`VmHWM`、`RssAnon`、`VmData`、`VmStk`、`VmExe`、`VmLib`、`VmPTE` 等内存细分，
 `voluntary_ctxt_switches`、`Speculation_*` 行（宿主没有交给 core 的数据，就不写）；`smaps`、`smaps_rollup`、

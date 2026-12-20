@@ -20,6 +20,7 @@
 #include "core/fd/sys_file.h"
 #include "core/instance/instance.h"
 #include "core/snapshot/snapshot.h"
+#include "core/ipc/sysvipc.h"
 #include "../net/identity.h"
 #include "core/net/inet_local.h"
 #include "core/net/socket.h"
@@ -30,6 +31,10 @@
 #include "core/task/sys_cred.h"
 #include "core/task/sys_process.h"
 #include "core/task/sys_task.h"
+#include "core/fs/fuse/dev.h"
+#include "core/host_sync.h"
+#include "core/instance/user_namespace.h"
+#include "core/tty/pty.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -87,6 +92,15 @@ int kernel_online_cpus(void) {
 
 // ---- File contents ----------------------------------------------------------------------------
 
+static char *copy_bytes(const void *bytes, size_t size, size_t *length) {
+    char *copy = malloc(size + 1);
+    if (!copy) return NULL;
+    memcpy(copy, bytes, size);
+    copy[size] = 0;
+    *length = size;
+    return copy;
+}
+
 static char *copy_text(const char *text, size_t *length) {
     *length = strlen(text);
     char *copy = malloc(*length + 1);
@@ -117,6 +131,21 @@ __attribute__((format(printf, 2, 3))) static int text_append(Text *text, const c
         text->data = grown;
         text->cap = cap;
     }
+}
+
+// `size` bytes, any bytes, at the end: 0, or -1 without memory.
+static int text_add(Text *text, const void *bytes, size_t size) {
+    if (size >= text->cap - text->length) {
+        size_t cap = text->cap * 2 + size;
+        char *grown = realloc(text->data, cap);
+        if (!grown) return -1;
+        text->data = grown;
+        text->cap = cap;
+    }
+    memcpy(text->data + text->length, bytes, size);
+    text->length += size;
+    text->data[text->length] = 0;
+    return 0;
 }
 
 static char *text_start(Text *text) {
@@ -156,87 +185,41 @@ static int describe_open_file(const KernelProcFs *fs, const KernelFiles *files, 
     int error = files ? kernel_files_describe_file(files, resource, out, size) : -LINUX_ENOENT;
     if (!error || error == KERNEL_RESTART_EXCLUSIVE) return error;
     if (resource->ops && resource->ops->describe && !resource->ops->describe(resource->metadata, out, size)) return 0;
-    return fs->describe_host_fd ? fs->describe_host_fd(*resource, out, size) : -LINUX_ENOENT;
-}
-
-// One line of /proc/PID/maps: the mapping, then its file's name (`name`, `name_length` bytes), or
-// " [stack]" for the main thread's stack without one, as Linux's show_map_vma.
-static int map_text(Text *text, const KernelMapRecord *map, const char *name, size_t name_length) {
-    // Decode the guest's Linux st_dev, even on hosts using another dev_t layout.
-    unsigned major = (map->dev >> 8) & 0xfff;
-    unsigned minor = (map->dev & 0xff) | ((map->dev >> 12) & 0xfff00);
-    if (text_append(text, "%012llx-%012llx %c%c%c%c %08llx %02x:%02x %llu", (unsigned long long)map->start,
-                    (unsigned long long)map->end, map->permissions & GUEST_READ ? 'r' : '-',
-                    map->permissions & GUEST_WRITE ? 'w' : '-', map->permissions & GUEST_EXEC ? 'x' : '-',
-                    map->permissions & GUEST_SHARED ? 's' : 'p', (unsigned long long)map->offset, major, minor,
-                    (unsigned long long)map->ino)) return -1;
-    if (!(map->flags & KERNEL_MAP_NAMED)) return text_append(text, "%s\n", map->flags & KERNEL_MAP_STACK ? " [stack]" : "");
-    // A newline is the only escaped character in a Linux maps pathname.
-    if (text_append(text, " ")) return -1;
-    for (size_t at = 0; at < name_length;) {
-        const char *newline = memchr(name + at, '\n', name_length - at);
-        size_t part = newline ? (size_t)(newline - (name + at)) : name_length - at;
-        if (text_append(text, "%.*s%s", (int)part, name + at, newline ? "\\012" : "")) return -1;
-        at += part + (newline ? 1 : 0);
-    }
-    return text_append(text, "\n");
+    return fs && fs->describe_host_fd ? fs->describe_host_fd(*resource, out, size) : -LINUX_ENOENT;
 }
 
 static int map_line(Text *text, const KernelProcFs *fs, const KernelFiles *files, GuestRegion region, int stack) {
     GuestMapping mapping = region.mapping;
-    KernelMapRecord map = {.start = region.start.value, .end = region.start.value + region.size,
-                           .offset = mapping.offset, .dev = mapping.dev, .ino = mapping.ino,
-                           .permissions = region.permissions, .flags = stack && !mapping.file ? KERNEL_MAP_STACK : 0};
-    if (!mapping.file) return map_text(text, &map, NULL, 0);
+    // Decode the guest's Linux st_dev, even on hosts using another dev_t layout.
+    unsigned major = (mapping.dev >> 8) & 0xfff;
+    unsigned minor = (mapping.dev & 0xff) | ((mapping.dev >> 12) & 0xfff00);
+    if (text_append(text, "%012llx-%012llx %c%c%c%c %08llx %02x:%02x %llu",
+                    (unsigned long long)region.start.value, (unsigned long long)(region.start.value + region.size),
+                    region.permissions & GUEST_READ ? 'r' : '-', region.permissions & GUEST_WRITE ? 'w' : '-',
+                    region.permissions & GUEST_EXEC ? 'x' : '-', region.permissions & GUEST_SHARED ? 's' : 'p',
+                    (unsigned long long)mapping.offset, major, minor, (unsigned long long)mapping.ino)) return -1;
+    if (!mapping.file) return text_append(text, "%s\n", stack ? " [stack]" : "");
     char name[KERNEL_PATH_MAX];
     int error = describe_open_file(fs, files, guest_file_resource(mapping.file), name, sizeof(name));
     if (error == KERNEL_RESTART_EXCLUSIVE) return error;
-    if (!error) map.flags |= KERNEL_MAP_NAMED;
-    return map_text(text, &map, name, error ? 0 : strlen(name));
+    if (error) return text_append(text, "\n");
+    // A newline is the only escaped character in a Linux maps pathname.
+    const char *part = name, *newline;
+    if (text_append(text, " ")) return -1;
+    while ((newline = strchr(part, '\n'))) {
+        if (text_append(text, "%.*s\\012", (int)(newline - part), part)) return -1;
+        part = newline + 1;
+    }
+    return text_append(text, "%s\n", part);
 }
 
-// Another process's map, from the records its relay sends (kernel_remote_maps): 0 with *data, or a
-// negative errno.
-static int remote_maps(int32_t pid, char **data, size_t *length) {
-    unsigned char *block = malloc(KERNEL_TRANSFER_BLOCK);
-    Text text;
-    if (!block || !text_start(&text)) {
-        free(block);
-        return -LINUX_ENOMEM;
-    }
-    int failed = 0;
-    uint64_t cursor = 0;
-    for (;;) {
-        int64_t got = kernel_remote_maps(kernel_current, pid, cursor, block, KERNEL_TRANSFER_BLOCK);
-        if (got < 0) failed = got == -LINUX_ESRCH ? 0 : (int)got; // one that ended has no map left
-        if (got <= 0) break;
-        size_t at = 0, end = (size_t)got;
-        int last = 0;
-        while (!failed && !last && at + sizeof(KernelMapRecord) <= end) {
-            KernelMapRecord map;
-            memcpy(&map, block + at, sizeof(map));
-            if ((last = map.flags & KERNEL_MAP_END)) break;
-            size_t size = kernel_map_record_size(&map);
-            if (size > end - at) break;
-            failed = map_text(&text, &map, (const char *)block + at + sizeof(map), map.name_length) ? -LINUX_ENOMEM : 0;
-            cursor = map.start + 1;
-            at += size;
-        }
-        if (failed || last || !at) break;
-    }
-    free(block);
-    *data = text_finish(&text, failed, length);
-    if (failed) return failed;
-    return *data ? 0 : -LINUX_ENOMEM;
-}
-
-static int maps(const KernelProcFs *fs, char **data, size_t *length) {
+// /proc/PID/maps of `memory`, whose mapped files `files` names (`fs`, when the process renders its
+// own, names the host's files it has no path for).
+static int maps(const KernelProcFs *fs, const GuestMemory *memory, const KernelFiles *files, char **data,
+                size_t *length) {
     Text text;
     if (!text_start(&text)) return -LINUX_ENOMEM;
     int failed = 0;
-    const KernelFiles *files = proc_files(fs);
-    if (!files) files = fs->mounts;
-    const GuestMemory *memory = own_memory(fs);
     GuestRegion stack = memory ? memory->stack : (GuestRegion){0};
     for (const GuestRegion *r = memory ? guest_region_next(memory, NULL) : NULL; r && !failed;
          r = guest_region_next(memory, r)) {
@@ -253,6 +236,77 @@ static int maps(const KernelProcFs *fs, char **data, size_t *length) {
     return *data ? 0 : -LINUX_ENOMEM;
 }
 
+
+// What can be read of [start, end) of `memory`, as Linux's access_remote_vm reads /proc/PID/environ:
+// up to the first byte the guest may not read.
+static char *memory_text(const GuestMemory *memory, uint64_t start, uint64_t end, size_t *length) {
+    size_t size = end > start && end - start <= (uint64_t)SIZE_MAX ? (size_t)(end - start) : 0;
+    size = size ? guest_memory_prefix(memory, (GuestAddress){start}, size, GUEST_READ) : 0;
+    char *data = malloc(size ? size : 1);
+    if (!data) return NULL;
+    if (size && guest_copy_in(memory, start, data, size)) size = 0;
+    *length = size;
+    return data;
+}
+
+static int render_fdinfo(GuestMachine machine, GuestFdTable *table, int32_t pid, int fd, char *out, size_t capacity);
+enum { FDINFO_TEXT = 256 }; // the longest fdinfo text
+#define FDINFO_DIRECTORY_MODE 0040555u
+
+// `pid` and `machine`: the process's, for fdinfo.
+static int private_file(const KernelProcFs *fs, int32_t pid, GuestMachine machine, const GuestMemory *memory,
+                        const KernelFiles *files, uint32_t request, char **data, size_t *length) {
+    *data = NULL;
+    *length = 0;
+    char path[KERNEL_PATH_MAX];
+    int error;
+    KernelProcPrivate what = (KernelProcPrivate)(request & KERNEL_PROC_PRIVATE_KIND);
+    uint32_t argument = request >> KERNEL_PROC_PRIVATE_ARGUMENT_SHIFT;
+    if (what != KERNEL_PROC_PRIVATE_FDINFO && argument) return -LINUX_EINVAL;
+    switch (what) {
+    case KERNEL_PROC_PRIVATE_MAPS: return maps(fs, memory, files, data, length);
+    case KERNEL_PROC_PRIVATE_ENVIRON:
+        *data = memory ? memory_text(memory, memory->program.env_start, memory->program.env_end, length)
+                       : copy_bytes("", 0, length);
+        break;
+    case KERNEL_PROC_PRIVATE_AUXV:
+        if (memory && memory->program.auxv_words) {
+            *data = copy_bytes(memory->program.auxv, memory->program.auxv_words * sizeof(uint64_t), length);
+        } else {
+            // No program the loader started (a restored process, say): AT_PAGESZ, AT_CLKTCK, AT_NULL.
+            uint64_t auxv[6] = {0}, *end = auxv;
+            if (memory) *end++ = 6, *end++ = memory->page_size;
+            *end++ = 17;
+            *end++ = KERNEL_USER_HZ;
+            *data = copy_bytes(auxv, (size_t)(end + 2 - auxv) * sizeof(*auxv), length);
+        }
+        break;
+    case KERNEL_PROC_PRIVATE_CWD:
+        if (!files || !files->fs->cwd.mount) return -LINUX_ENOENT;
+        *data = copy_bytes(files->fs->cwd.path, strlen(files->fs->cwd.path) + 1, length);
+        break;
+    case KERNEL_PROC_PRIVATE_ROOT:
+        if (!files) return -LINUX_ENOENT;
+        error = kernel_files_root_name(files, path, sizeof(path));
+        if (error < 0) return error;
+        *data = copy_bytes(path, (size_t)error, length);
+        break;
+    case KERNEL_PROC_PRIVATE_FDINFO: {
+        if (!files || argument >= GUEST_FD_LIMIT) return -LINUX_ENOENT;
+        char text[FDINFO_TEXT];
+        error = render_fdinfo(machine, files->table, pid, (int)argument, text, sizeof(text));
+        if (error < 0) return error;
+        *data = copy_bytes(text, (size_t)error, length);
+        break;
+    }
+    default: return -LINUX_EINVAL;
+    }
+    return *data ? 0 : -LINUX_ENOMEM;
+}
+
+int kernel_procfs_private(const KernelProcess *process, uint32_t request, char **data, size_t *length) {
+    return private_file(NULL, process->pid, process->machine, process->memory, process->files, request, data, length);
+}
 
 static char *cpuinfo(const KernelProcFs *fs, size_t *length) {
     Text text;
@@ -305,6 +359,38 @@ static char *filesystems(size_t *length) {
     return text_finish(&text, failed, length);
 }
 
+// The character devices' majors, as Linux's /proc/devices names them: those of the devices
+// devfs, the terminals (core/tty/pty.h), the misc devices (/dev/fuse, the binder and ashmem
+// devices, /dev/net/tun), the camera (core/instance/camera.h) and the GPU have. No block device.
+static char *devices(size_t *length) {
+    static const struct {
+        unsigned major;
+        const char *name;
+    } character[] = {
+        {1, "mem"}, {5, "/dev/tty"}, {5, "/dev/console"}, {KERNEL_PTMX_MAJOR, "/dev/ptmx"},
+        {KERNEL_FUSE_DEVICE_MAJOR, "misc"}, {81, "video4linux"}, {KERNEL_PTS_MAJOR, "pts"}, {226, "drm"},
+    };
+    Text text;
+    if (!text_start(&text)) return NULL;
+    int failed = text_append(&text, "Character devices:\n");
+    for (size_t i = 0; i < sizeof(character) / sizeof(character[0]) && !failed; ++i)
+        failed = text_append(&text, "%3u %s\n", character[i].major, character[i].name);
+    if (!failed) failed = text_append(&text, "\nBlock devices:\n");
+    return text_finish(&text, failed, length);
+}
+
+// A random (version 4) UUID, a new one each time the file is opened, as Linux's.
+static char *random_uuid(size_t *length) {
+    unsigned char b[16];
+    if (host_random_bytes(b, sizeof(b))) return NULL;
+    b[6] = (unsigned char)((b[6] & 0x0f) | 0x40);
+    b[8] = (unsigned char)((b[8] & 0x3f) | 0x80);
+    char line[40];
+    snprintf(line, sizeof(line), "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x\n",
+             b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+    return copy_text(line, length);
+}
+
 static const struct {
     const char *name;
     uint64_t ino;
@@ -315,6 +401,9 @@ static const struct {
     {"stat", 1006, "cpu  100 0 100 10000 0 0 0 0 0 0\ncpu0 25 0 25 2500 0 0 0 0 0 0\nbtime 1700000000\n"},
     {"sys/fs/inotify/max_user_watches", 1007, "524288\n"},
     {"sys/fs/inotify/max_user_instances", 1008, "1024\n"},
+    // Hard links to another user's file are refused as Linux's protected_hardlinks refuses them
+    // (kernel_cred_may_link), always.
+    {"sys/fs/protected_hardlinks", 1015, "1\n"},
     // System V IPC's limits (core/ipc/sysvipc.h), Linux's defaults; read only.
     {"sys/kernel/shmmax", 1020, "18446744073692774399\n"},
     {"sys/kernel/shmall", 1021, "18446744073692774399\n"},
@@ -332,7 +421,28 @@ static const struct {
     {"sys/net/core/wmem_default", 1030, "212992\n"},
     {"sys/net/core/rmem_max", 1031, "212992\n"},
     {"sys/net/core/wmem_max", 1032, "212992\n"},
+    // The capabilities the kernel knows (core/task/cred.h) and the id an unmapped user or group shows
+    // as (core/instance/user_namespace.h). randomize_va_space is a setting (sysctl_names).
+    {"sys/kernel/cap_last_cap", 1033, "40\n"},
+    {"sys/kernel/overflowuid", 1034, "65534\n"},
+    {"sys/kernel/overflowgid", 1035, "65534\n"},
+    // Linux's defaults, read only. vmia keeps no count of a process's mappings to refuse one past
+    // max_map_count, and no window starts below mmap_min_addr (the Linux worker's starts there).
+    {"sys/vm/max_map_count", 1037, "65530\n"},
+    {"sys/vm/mmap_min_addr", 1038, "65536\n"},
+    {"sys/vm/overcommit_memory", 1039, "0\n"},
+    // POSIX message queues' limits (core/ipc/mqueue.h), Linux's defaults; read only.
+    {"sys/fs/mqueue/queues_max", 1060, "256\n"},
+    {"sys/fs/mqueue/msg_max", 1061, "10\n"},
+    {"sys/fs/mqueue/msgsize_max", 1062, "8192\n"},
+    {"sys/fs/mqueue/msg_default", 1063, "10\n"},
+    {"sys/fs/mqueue/msgsize_default", 1064, "8192\n"},
+    {"cmdline", 1011, "vmia\n"},
 };
+_Static_assert(KERNEL_CAP_LAST == 40, "/proc/sys/kernel/cap_last_cap shows KERNEL_CAP_LAST");
+_Static_assert(KERNEL_OVERFLOW_ID == 65534, "/proc/sys/kernel/overflow[ug]id show KERNEL_OVERFLOW_ID");
+_Static_assert(KERNEL_MQ_QUEUES == 256 && KERNEL_MQ_MSG_MAX == 10 && KERNEL_MQ_MSGSIZE_MAX == 8192,
+               "/proc/sys/fs/mqueue shows core/ipc/mqueue.h's limits");
 _Static_assert(KERNEL_PID_MAX == 32768, "/proc/sys/kernel/pid_max shows KERNEL_PID_MAX");
 _Static_assert(KERNEL_INET_BUFFER_MAX == 212992, "/proc/sys/net/core/[rw]mem_max show KERNEL_INET_BUFFER_MAX");
 
@@ -722,7 +832,7 @@ typedef struct {
 } ProcKmsg;
 
 static void proc_kmsg_status(KernelStat *out) {
-    *out = (KernelStat){.ino = 1011, .mode = 0100400, .nlink = 1, .blksize = 4096};
+    *out = (KernelStat){.ino = 1016, .mode = 0100400, .nlink = 1, .blksize = 4096};
 }
 
 static int proc_kmsg_stat(void *object, KernelStat *out) {
@@ -929,7 +1039,11 @@ typedef enum {
     FILE_AUXV, FILE_OOM_SCORE_ADJ, LINK_EXE, LINK_CWD, DIR_FD, DIR_TASK, DIR_FDINFO,
     FILE_UID_MAP, FILE_GID_MAP, FILE_SETGROUPS, DIR_NAMESPACES, LINK_USER_NAMESPACE,
     // LINK_USER_NAMESPACE + 1 and + 2 are the pid namespace links' inodes.
-    FILE_MEM = LINK_USER_NAMESPACE + 3, LINK_MOUNT_NAMESPACE, FILE_MOUNTINFO, FILE_MOUNTS, FILE_CGROUP, LINK_ROOT,
+    FILE_MEM = LINK_USER_NAMESPACE + 3, LINK_MOUNT_NAMESPACE, FILE_MOUNTINFO, FILE_MOUNTS, FILE_CGROUP,
+    // LINK_INITIAL_NAMESPACES + i is initial_namespaces[i]'s link.
+    LINK_INITIAL_NAMESPACES,
+    LINK_ROOT = LINK_INITIAL_NAMESPACES + 8,
+    FILE_OOM_SCORE,
 } ProcessEntry;
 
 // What a process's directory holds. `own`: only the process itself may read it.
@@ -941,20 +1055,23 @@ static const struct {
 } process_entries[] = {
     {"stat", FILE_STAT, KERNEL_DT_REG, 0},       {"status", FILE_STATUS, KERNEL_DT_REG, 0},
     {"cmdline", FILE_CMDLINE, KERNEL_DT_REG, 0}, {"comm", FILE_COMM, KERNEL_DT_REG, 0},
+    // environ, maps, auxv, cwd and root: whoever may read the process as ptrace's READ_FSCREDS lets
+    // (Linux's mm_access and proc_fd_access_allowed), from its own memory (private_of).
     {"environ", FILE_ENVIRON, KERNEL_DT_REG, 0}, {"maps", FILE_MAPS, KERNEL_DT_REG, 0},
     {"statm", FILE_STATM, KERNEL_DT_REG, 0},     {"limits", FILE_LIMITS, KERNEL_DT_REG, 1},
-    {"auxv", FILE_AUXV, KERNEL_DT_REG, 1},       {"oom_score_adj", FILE_OOM_SCORE_ADJ, KERNEL_DT_REG, 0},
-    {"exe", LINK_EXE, KERNEL_DT_LNK, 0},         {"cwd", LINK_CWD, KERNEL_DT_LNK, 1},
+    {"auxv", FILE_AUXV, KERNEL_DT_REG, 0},       {"oom_score_adj", FILE_OOM_SCORE_ADJ, KERNEL_DT_REG, 0},
+    {"oom_score", FILE_OOM_SCORE, KERNEL_DT_REG, 0},
+    {"exe", LINK_EXE, KERNEL_DT_LNK, 0},         {"cwd", LINK_CWD, KERNEL_DT_LNK, 0},
+    {"root", LINK_ROOT, KERNEL_DT_LNK, 0},
     {"fd", DIR_FD, KERNEL_DT_DIR, 0},            {"task", DIR_TASK, KERNEL_DT_DIR, 0},
-    {"fdinfo", DIR_FDINFO, KERNEL_DT_DIR, 1},
+    // fd and fdinfo of another process: whoever ptrace's READ_FSCREDS lets look (may_see_descriptors).
+    {"fdinfo", DIR_FDINFO, KERNEL_DT_DIR, 0},
     {"uid_map", FILE_UID_MAP, KERNEL_DT_REG, 0}, {"gid_map", FILE_GID_MAP, KERNEL_DT_REG, 0},
     {"setgroups", FILE_SETGROUPS, KERNEL_DT_REG, 0},
     {"ns", DIR_NAMESPACES, KERNEL_DT_DIR, 0},
     {"mountinfo", FILE_MOUNTINFO, KERNEL_DT_REG, 0}, {"mounts", FILE_MOUNTS, KERNEL_DT_REG, 0},
     {"mem", FILE_MEM, KERNEL_DT_REG, 0}, // whoever may trace it (core/fs/proc_mem.h)
     {"cgroup", FILE_CGROUP, KERNEL_DT_REG, 0}, // the thread's (core/fs/cgroup.h)
-    // The process's root directory, as cwd its working one: who may see it is cwd's.
-    {"root", LINK_ROOT, KERNEL_DT_LNK, 1},
 };
 
 static int userns_entry(ProcessEntry entry) {
@@ -977,6 +1094,30 @@ static int pidns_target_id(int32_t pid, uint32_t *id) {
 
 static int pidns_name(const char *leaf) {
     return !strcmp(leaf, "pid") || !strcmp(leaf, "pid_for_children");
+}
+
+// The links of /proc/PID/ns to the namespaces every process is in (core/instance/user_namespace.h).
+static const struct {
+    const char *name;
+    uint32_t nstype, ino;
+} initial_namespaces[] = {
+    {"net", KERNEL_CLONE_NEWNET, KERNEL_INITIAL_NET_INODE}, {"uts", KERNEL_CLONE_NEWUTS, KERNEL_INITIAL_UTS_INODE},
+    {"ipc", KERNEL_CLONE_NEWIPC, KERNEL_INITIAL_IPC_INODE}, {"cgroup", KERNEL_CLONE_NEWCGROUP, KERNEL_INITIAL_CGROUP_INODE},
+    {"time", KERNEL_CLONE_NEWTIME, KERNEL_INITIAL_TIME_INODE},
+    {"time_for_children", KERNEL_CLONE_NEWTIME, KERNEL_INITIAL_TIME_INODE},
+};
+enum { INITIAL_NAMESPACES = sizeof(initial_namespaces) / sizeof(initial_namespaces[0]) };
+
+static int initial_namespace(const char *leaf) {
+    for (int i = 0; i < INITIAL_NAMESPACES; ++i)
+        if (!strcmp(leaf, initial_namespaces[i].name)) return i;
+    return -1;
+}
+
+// "net:[4026531841]": what the link of initial namespace `index` reads.
+static void initial_namespace_link(int index, char *link, size_t size) {
+    const char *name = initial_namespaces[index].name;
+    snprintf(link, size, "%.*s:[%u]", (int)strcspn(name, "_"), name, initial_namespaces[index].ino);
 }
 
 static KernelProcessTable *process_table(const KernelProcFs *fs) {
@@ -1002,7 +1143,7 @@ static int view_of(const KernelProcFs *fs, int32_t id, KernelPidView *out) {
     *out = (KernelPidView){.threads = 1, .foreground = -1};
     out->process = (KernelPidRecord){.id = own, .tgid = own, .parent = (int32_t)ppid_of(fs), .pgid = own,
                                      .sid = own, .state = KERNEL_PID_RUNNING, .kind = KERNEL_PID_PROCESS,
-                                     .exit_signal = 17};
+                                     .exit_signal = 17, .dumpable = KERNEL_PID_DUMPABLE_DEFAULT};
     out->process.cred = *kernel_cred_current(); // the process's, which is the caller
     const char *slash = strrchr(fs->exe_path, '/');
     snprintf(out->process.comm, sizeof(out->process.comm), "%.15s", slash ? slash + 1 : fs->exe_path);
@@ -1024,6 +1165,17 @@ typedef struct {
     unsigned flags;
     KernelStat status;
 } OomFile;
+
+// oom_score as proc_oom_score shows it: oom_badness (the resident pages, the instance's memory being
+// all there is, plus oom_score_adj thousandths of it) scaled to 0..1333, and 0 for a process that
+// OOM_SCORE_ADJ_MIN exempts. The worker has no swap and no page tables to count.
+static long oom_score(const KernelPidRecord *process, uint64_t resident_pages) { // 4 KiB pages
+    enum { OOM_SCORE_ADJ_MIN = -1000 };
+    if (process->oom_score_adj == OOM_SCORE_ADJ_MIN) return 0;
+    long total = (long)KERNEL_RAM_KB / 4;
+    long badness = (long)resident_pages + process->oom_score_adj * (total / 1000);
+    return (1000 + badness * 1000 / total) * 2 / 3;
+}
 
 static void oom_status(const Target *target, KernelStat *out) {
     const KernelPidRecord *t = &target->view.task;
@@ -1117,7 +1269,7 @@ static int process_info_access(const KernelProcFs *fs, int32_t target) {
                                            DARWIN_SANDBOX_PROCESS_PIDINFO);
 }
 
-// hidepid= and gid= (refactor/15-credentials.md, section 28): what the caller may do with process
+// hidepid= and gid= (refactor/15-credentials.md, section 30): what the caller may do with process
 // or thread `view` in a procfs of `options`, as Linux's has_pid_permissions decides it for
 // proc_pid_lookup, pid_getattr and proc_pid_permission. `inside`: a path in its directory, or the
 // directory opened, where `inside` 0 is a stat of the directory. 0; -ENOENT where the process is not
@@ -1208,11 +1360,14 @@ static char state_of(const Target *target, const char **name) {
     return *name = "running", 'R';
 }
 
-static uint64_t virtual_size(const GuestMemory *memory) {
-    if (!memory) return 0;
-    uint64_t size = memory->stack.size;
-    for (size_t m = 0; m < memory->region_count; ++m) size += guest_region_at(memory, m)->size;
-    return size;
+static uint64_t virtual_size(const GuestMemory *memory) { return memory ? guest_total_vm(memory) : 0; }
+
+// The thread's priority as field 18 of stat shows it (task_prio): -1 - sched_priority under a
+// real-time policy, else 20 + nice. Fields 19, 40 and 41 are the nice value, sched_priority and
+// the policy (KernelPidSched, as sched_setattr left them).
+static int stat_priority(const KernelPidSched *sched) {
+    int realtime = sched->policy == KERNEL_SCHED_FIFO || sched->policy == KERNEL_SCHED_RR;
+    return realtime ? -1 - (int)sched->priority : 20 + sched->nice;
 }
 
 static char *process_stat(const KernelProcFs *fs, const Target *target, size_t *length) {
@@ -1241,15 +1396,17 @@ static char *process_stat(const KernelProcFs *fs, const Target *target, size_t *
     if (!text_start(&text)) return NULL;
     int failed = text_append(
         &text,
-        "%d (%s) %c %d %d %d 0 %d 0 0 0 0 0 %llu %llu 0 0 20 0 %d 0 %llu %llu %llu 18446744073709551615 "
-        "0 0 %llu 0 0 %llu %llu %llu %llu 0 0 0 %d 0 0 0 0 0 0 0 0 0 %llu %llu %llu %llu %d\n",
+        "%d (%s) %c %d %d %d 0 %d 0 0 0 0 0 %llu %llu 0 0 %d %d %d 0 %llu %llu %llu 18446744073709551615 "
+        "0 0 %llu 0 0 %llu %llu %llu %llu 0 0 0 %d 0 %u %u 0 0 0 0 0 0 %llu %llu %llu %llu %d\n",
         task->id, task->comm, state, process->parent, process->pgid, process->sid, target->view.foreground,
         (unsigned long long)(user_ns / CLOCK_TICK_NS), (unsigned long long)(system_ns / CLOCK_TICK_NS),
-        target->view.threads, (unsigned long long)(task->start_ns / CLOCK_TICK_NS), size, resident, start_stack,
+        stat_priority(&task->sched), task->sched.nice, target->view.threads,
+        (unsigned long long)(task->start_ns / CLOCK_TICK_NS), size, resident, start_stack,
         (unsigned long long)(signals->pending & low), (unsigned long long)(signals->blocked & low),
-        (unsigned long long)(signals->ignored & low), (unsigned long long)(signals->caught & low), process->exit_signal, (unsigned long long)(memory ? memory->arg_start : 0),
-        (unsigned long long)(memory ? memory->arg_end : 0), (unsigned long long)(memory ? memory->env_start : 0),
-        (unsigned long long)(memory ? memory->env_end : 0), process->state == KERNEL_PID_ZOMBIE ? process->status : 0);
+        (unsigned long long)(signals->ignored & low), (unsigned long long)(signals->caught & low), process->exit_signal,
+        (unsigned)task->sched.priority, (unsigned)task->sched.policy, (unsigned long long)(memory ? memory->program.arg_start : 0),
+        (unsigned long long)(memory ? memory->program.arg_end : 0), (unsigned long long)(memory ? memory->program.env_start : 0),
+        (unsigned long long)(memory ? memory->program.env_end : 0), process->state == KERNEL_PID_ZOMBIE ? process->status : 0);
     return text_finish(&text, failed, length);
 }
 
@@ -1358,14 +1515,6 @@ static char *process_status(const KernelProcFs *fs, const Target *target, size_t
     return text_finish(&text, failed, length);
 }
 
-static char *copy_bytes(const void *bytes, size_t size, size_t *length) {
-    char *copy = malloc(size + 1);
-    if (!copy) return NULL;
-    memcpy(copy, bytes, size);
-    copy[size] = 0;
-    *length = size;
-    return copy;
-}
 
 
 static int mountinfo_path(Text *text, const char *path) {
@@ -1442,31 +1591,28 @@ static char *mounts_text(const KernelProcFs *fs, int info, size_t *length) {
     return text_finish(&text, failed, length);
 }
 
-// /proc/PID/cmdline (or, with `env`, environ) from the process's memory as it is now, as
-// Linux's get_mm_cmdline and environ_read: the arguments [arg_start, arg_end); when their last
-// byte is no longer a NUL (setproctitle), what was written there, on into the environment but
-// no further, to the first NUL within a page; the environment [env_start, env_end). 1 with *data,
-// 0 where the process's memory does not say where they are (a memory restored from a snapshot, a
-// process that cannot answer), or a negative errno.
-enum { PROC_ARGS_MAX = 1 << 20 }; // what of a process's arguments and environment is read at most
-static int memory_strings(const KernelProcFs *fs, const Target *target, int env, char **data,
-                          size_t *length) {
+// /proc/PID/cmdline from the process's memory as it is now, as Linux's get_mm_cmdline: the
+// arguments [arg_start, arg_end); when their last byte is no longer a NUL (setproctitle), what was
+// written there, on into the environment but no further, to the first NUL within a page. 1 with
+// *data, 0 where the process's memory does not say where they are (a memory restored from a
+// snapshot, a process that cannot answer), or a negative errno. environ is a private file
+// (private_of).
+enum { PROC_ARGS_MAX = 1 << 20 }; // what of a process's arguments is read at most
+static int memory_cmdline(const KernelProcFs *fs, const Target *target, char **data, size_t *length) {
     KernelTask *task = kernel_current;
     int32_t pid = target->view.process.id;
     KernelMmAreas areas;
     if (!task || !task->process || kernel_remote_mm_areas(task, pid, &areas) || !areas.arg_end) return 0;
-    uint64_t start = env ? areas.env_start : areas.arg_start, end = env ? areas.env_end : areas.arg_end;
+    uint64_t start = areas.arg_start, end = areas.arg_end;
     int title = 0;
-    if (!env) {
-        // The arguments run on into the environment only where it follows them.
-        uint64_t env_start = areas.env_start, env_end = areas.env_end;
-        if (env_start != areas.arg_end || env_end < env_start) env_end = areas.arg_end;
-        char last = 0;
-        if (start < end && kernel_remote_read(task, pid, 0, end - 1, &last, 1, 0) == 1 && last) {
-            size_t page = fs->memory && fs->memory->page_size ? fs->memory->page_size : 4096;
-            end = env_end - start < page ? env_end : start + page;
-            title = 1;
-        }
+    // The arguments run on into the environment only where it follows them.
+    uint64_t env_start = areas.env_start, env_end = areas.env_end;
+    if (env_start != areas.arg_end || env_end < env_start) env_end = areas.arg_end;
+    char last = 0;
+    if (start < end && kernel_remote_read(task, pid, 0, end - 1, &last, 1, 0) == 1 && last) {
+        size_t page = fs->memory && fs->memory->page_size ? fs->memory->page_size : 4096;
+        end = env_end - start < page ? env_end : start + page;
+        title = 1;
     }
     size_t size = start < end ? (size_t)(end - start) : 0;
     if (size > PROC_ARGS_MAX) size = PROC_ARGS_MAX;
@@ -1484,6 +1630,41 @@ static int memory_strings(const KernelProcFs *fs, const Target *target, int env,
     return 1;
 }
 
+static int may_see_descriptors(const Target *target);
+
+// Private file `what` of `target` (kernel_procfs_private): the caller's own, or, if ptrace's
+// READ_FSCREDS lets it look, another process's, which that process's relay renders. A zombie has
+// no memory or file state left: ENOENT, as Linux's.
+static int private_of(const KernelProcFs *fs, const Target *target, uint32_t request, char **data,
+                      size_t *length) {
+    if (target->own) {
+        const KernelFiles *files = proc_files(fs);
+        return private_file(fs, pid_of(fs), fs->machine, own_memory(fs), files ? files : fs->mounts, request, data,
+                            length);
+    }
+    int error = may_see_descriptors(target);
+    if (error) return error;
+    if (target->view.process.state == KERNEL_PID_ZOMBIE) return -LINUX_ENOENT;
+    Text text;
+    if (!text_start(&text)) return -LINUX_ENOMEM;
+    char *block = malloc(KERNEL_TRANSFER_BLOCK);
+    int64_t got = block ? 0 : -LINUX_ENOMEM;
+    for (uint64_t offset = 0; block;) {
+        got = kernel_remote_proc_file(kernel_current, target->view.process.id, request, offset, block,
+                                      KERNEL_TRANSFER_BLOCK);
+        if (got <= 0) break;
+        if (text_add(&text, block, (size_t)got)) {
+            got = -LINUX_ENOMEM;
+            break;
+        }
+        offset += (uint64_t)got;
+    }
+    free(block);
+    *data = text_finish(&text, got < 0, length);
+    if (got < 0) return got == -LINUX_ESRCH ? -LINUX_ENOENT : (int)got;
+    return *data ? 0 : -LINUX_ENOMEM;
+}
+
 // The contents of file `what` of `target`'s directory: 0 with *data, or a negative errno.
 static int process_file(const KernelProcFs *fs, const Target *target, ProcessEntry what, char **data,
                         size_t *length) {
@@ -1496,17 +1677,15 @@ static int process_file(const KernelProcFs *fs, const Target *target, ProcessEnt
         *data = copy_text(line, length);
         break;
     case FILE_CMDLINE:
-        // Its own arguments a process reads whole; another's as it published them, and so does
-        // another process of the same host process (refactor/22-single-process.md, section 15),
-        // for the file system's are the process's it was made with. A zombie has none left, as on
-        // Linux.
-        // Its memory says first (memory_strings); what the process published at exec stands in
-        // where it cannot.
+        // Its memory says first (memory_cmdline). Where it cannot, a process reads its own arguments
+        // whole, and another's as it published them, and so does another process of the same host
+        // process (refactor/22-single-process.md, section 15), for the file system's are the
+        // process's it was made with. A zombie has none left, as on Linux.
         if (target->view.process.state == KERNEL_PID_ZOMBIE) {
             *data = copy_text("", length);
             break;
         } else {
-            int read = memory_strings(fs, target, 0, data, length);
+            int read = memory_cmdline(fs, target, data, length);
             if (read) return read < 0 ? read : 0;
         }
         if (target->own && made_for_caller(fs))
@@ -1514,27 +1693,9 @@ static int process_file(const KernelProcFs *fs, const Target *target, ProcessEnt
         else
             *data = copy_bytes(target->view.program.cmdline, target->view.program.cmdline_length, length);
         break;
-    case FILE_ENVIRON: {
-        // Another's to whoever may read its memory (Linux's PTRACE_MODE_READ_FSCREDS).
-        KernelTask *task = kernel_current;
-        if (!target->own && (!task || kernel_ptrace_may_access(task, target->view.process.id, KERNEL_PTRACE_FSCREDS)))
-            return -LINUX_EACCES;
-        int read = target->view.process.state == KERNEL_PID_ZOMBIE ? 0 : memory_strings(fs, target, 1, data, length);
-        if (read < 0) return read;
-        if (!read) *data = copy_text("", length);
-        break;
-    }
-    case FILE_MAPS: {
-        if (target->own) return maps(fs, data, length);
-        // Another's to whoever may read its memory (Linux's proc_maps_open: PTRACE_MODE_READ_FSCREDS);
-        // a zombie has none.
-        KernelTask *task = kernel_current;
-        if (!task || kernel_ptrace_may_access(task, target->view.process.id, KERNEL_PTRACE_FSCREDS))
-            return -LINUX_EACCES;
-        if (target->view.process.state != KERNEL_PID_ZOMBIE) return remote_maps(target->view.process.id, data, length);
-        *data = copy_text("", length);
-        break;
-    }
+    case FILE_ENVIRON: return private_of(fs, target, KERNEL_PROC_PRIVATE_ENVIRON, data, length);
+    case FILE_MAPS: return private_of(fs, target, KERNEL_PROC_PRIVATE_MAPS, data, length);
+    case FILE_AUXV: return private_of(fs, target, KERNEL_PROC_PRIVATE_AUXV, data, length);
     case FILE_STATM: {
         const GuestMemory *memory = own_memory(fs);
         size_t page = memory && memory->page_size ? memory->page_size : 4096;
@@ -1551,6 +1712,10 @@ static int process_file(const KernelProcFs *fs, const Target *target, ProcessEnt
     }
     case FILE_OOM_SCORE_ADJ: *data = copy_text("0\n", length); break;
     case FILE_CGROUP: *data = kernel_cgroup_proc_show(fs->instance, target->view.task.cgroup, length); break;
+    case FILE_OOM_SCORE:
+        snprintf(line, sizeof(line), "%ld\n", oom_score(&target->view.process, target->view.resident / 4096));
+        *data = copy_text(line, length);
+        break;
     case FILE_MOUNTINFO: case FILE_MOUNTS:
         *data = mounts_text(fs, what == FILE_MOUNTINFO, length);
         break;
@@ -1561,15 +1726,6 @@ static int process_file(const KernelProcFs *fs, const Target *target, ProcessEnt
                  GUEST_FD_LIMIT, GUEST_FD_LIMIT);
         *data = copy_text(line, length);
         break;
-    case FILE_AUXV: {
-        // AT_PAGESZ and AT_CLKTCK followed by AT_NULL.
-        uint64_t auxv[6] = {0}, *end = auxv;
-        if (own_memory(fs)) *end++ = 6, *end++ = own_memory(fs)->page_size;
-        *end++ = 17;
-        *end++ = KERNEL_USER_HZ;
-        *data = copy_bytes(auxv, (size_t)(end + 2 - auxv) * sizeof(*auxv), length);
-        break;
-    }
     default: return -LINUX_ENOENT;
     }
     return *data ? 0 : -LINUX_ENOMEM;
@@ -1736,11 +1892,11 @@ static char *generate(const KernelProcFs *fs, const char *path, size_t *length, 
         return memory_report(fs, MEMORY_MEMINFO, length);
     }
     if (!strcmp(path, "zoneinfo")) {
-        *ino = 1013;
+        *ino = 1018;
         return memory_report(fs, MEMORY_ZONEINFO, length);
     }
     if (!strcmp(path, "vmstat")) {
-        *ino = 1014;
+        *ino = 1019;
         return memory_report(fs, MEMORY_VMSTAT, length);
     }
     if (!strcmp(path, QTAG_DIR "/stats")) *ino = QTAG_STATS;
@@ -1788,11 +1944,20 @@ static char *generate(const KernelProcFs *fs, const char *path, size_t *length, 
             return kernel_sysv_render_proc(fs->instance, kind, length);
         }
     if (!strcmp(path, "filesystems")) return *ino = 1010, filesystems(length);
-    if (!strcmp(path, "cgroups")) return *ino = 1012, kernel_cgroup_proc_list(fs->instance, length);
+    if (!strcmp(path, "cgroups")) return *ino = 1017, kernel_cgroup_proc_list(fs->instance, length);
     if (!strcmp(path, "cpuinfo")) return *ino = 1001, cpuinfo(fs, length);
     if (!strcmp(path, "uptime")) return *ino = 1003, uptime(length);
+    if (!strcmp(path, "devices")) return *ino = 1012, devices(length);
+    if (!strcmp(path, "sys/kernel/random/uuid")) return *ino = 1013, random_uuid(length);
     return NULL;
 }
+
+// /proc/sys/user/max_user_namespaces: the user namespace the opener is in has one of its own
+// (core/instance/user_namespace.h), so the file is proc_userns.c's, as uid_map is.
+#define MAX_USER_NAMESPACES "sys/user/max_user_namespaces"
+enum { MAX_USER_NAMESPACES_INO = 1014 };
+
+static int user_namespace_limits(const KernelProcFs *fs) { return process_table(fs) != NULL; }
 
 // ---- Directories ------------------------------------------------------------------------------
 
@@ -1805,12 +1970,14 @@ static size_t sys_names(const KernelProcFs *fs, const char **names) {
         if (!strncmp(identity_files[i].name, "sys/", 4)) names[count++] = identity_files[i].name;
     names[count++] = "sys/fs/lease-break-time";
     names[count++] = "sys/fs/binfmt_misc/status";
+    names[count++] = "sys/kernel/random/uuid";
+    if (user_namespace_limits(fs)) names[count++] = MAX_USER_NAMESPACES;
     for (size_t i = 0; i < SYSCTL_LIMIT; ++i)
         if (proc_sysctl_find(fs, sysctl_names[i]) >= 0) names[count++] = sysctl_names[i];
     return count;
 }
 enum { SYS_NAMES = sizeof(fixed_files) / sizeof(fixed_files[0]) + sizeof(identity_files) / sizeof(identity_files[0]) +
-                   2 + SYSCTL_LIMIT };
+                   4 + SYSCTL_LIMIT };
 
 // The name below `directory` that `name` starts with, as its length, or 0 when it is not below.
 static size_t below(const char *directory, const char *name) {
@@ -1859,6 +2026,7 @@ static int sys_entries(const KernelProcFs *fs, const char *path, KernelDirEntry 
         if (!names[i][end]) {
             int setting = proc_sysctl_find(fs, child);
             if (setting >= 0) entry->ino = 1040 + (unsigned)setting;
+            else if (!strcmp(child, MAX_USER_NAMESPACES)) entry->ino = MAX_USER_NAMESPACES_INO;
             else {
                 size_t length = 0;
                 free(generate(fs, child, &length, &entry->ino));
@@ -1895,15 +2063,16 @@ static int root_entries(const KernelProcFs *fs, uint64_t options, KernelDirEntry
         {"cpuinfo", 1001, KERNEL_DT_REG}, {"meminfo", 1002, KERNEL_DT_REG},
         {"uptime", 1003, KERNEL_DT_REG}, {"version", 1004, KERNEL_DT_REG}, {"loadavg", 1005, KERNEL_DT_REG},
         {"stat", 1006, KERNEL_DT_REG}, {"net", 1200, KERNEL_DT_DIR}, {"sys", 1300, KERNEL_DT_DIR},
-        {"filesystems", 1010, KERNEL_DT_REG}, {"cgroups", 1012, KERNEL_DT_REG},
+        {"filesystems", 1010, KERNEL_DT_REG}, {"cmdline", 1011, KERNEL_DT_REG},
+        {"devices", 1012, KERNEL_DT_REG}, {"cgroups", 1017, KERNEL_DT_REG},
         {"sysvipc", 1400, KERNEL_DT_DIR}, {"binder", 1500, KERNEL_DT_DIR},
-        {"zoneinfo", 1013, KERNEL_DT_REG}, {"vmstat", 1014, KERNEL_DT_REG},
-        {"kmsg", 1011, KERNEL_DT_REG}, {"pressure", 1600, KERNEL_DT_DIR}, // optional, these two
+        {"zoneinfo", 1018, KERNEL_DT_REG}, {"vmstat", 1019, KERNEL_DT_REG},
+        {"kmsg", 1016, KERNEL_DT_REG}, {"pressure", 1600, KERNEL_DT_DIR}, // optional, these two
     };
     if (!(*entries = malloc(sizeof(root)))) return -LINUX_ENOMEM;
     *count = 0;
     for (size_t i = 0; i < sizeof(root) / sizeof(root[0]); ++i) {
-        if (root[i].ino == 1011 && !(fs->instance && fs->instance->kmsg)) continue;
+        if (root[i].ino == 1016 && !(fs->instance && fs->instance->kmsg)) continue;
         if (root[i].ino == 1600 && !resident_pressure(fs)) continue;
         (*entries)[(*count)++] = root[i];
     }
@@ -2145,7 +2314,6 @@ static int descriptor_entries(const KernelProcFs *fs, const Target *target, Proc
     unsigned base = kind == DIR_FD ? INO_DESCRIPTORS : INO_FDINFO;
     uint8_t type = kind == DIR_FD ? KERNEL_DT_LNK : KERNEL_DT_REG;
     if (!target->own) {
-        if (kind != DIR_FD) return -LINUX_EACCES;
         int error = may_see_descriptors(target);
         if (error) return error;
         enum { MAX_REMOTE_FDS = KERNEL_TRANSFER_BLOCK / sizeof(int32_t) };
@@ -2222,8 +2390,9 @@ typedef struct {
     uint64_t start_ns;
     int fd;
     uint32_t uid, gid, open_flags;
+    uint8_t remote; // another process's: its relay renders the text
     size_t position, size;
-    char data[256];
+    char data[FDINFO_TEXT];
     // Once a second process holds the description: the text as it was then, the instance's
     // (core/fs/kernfs.c, "Generated text"), which another process cannot make again from this
     // process's descriptors.
@@ -2234,19 +2403,12 @@ typedef struct {
 // path and the stat of its open file are the same.
 #define FDINFO_MODE 0100444u
 
-static int fill_fdinfo(ProcFdInfo *info) {
-    KernelProcFs *fs = info->fs;
-    if (pid_of(fs) != info->pid) return -LINUX_ENOENT;
-    if (info->tid != info->pid) {
-        KernelPidView view;
-        if (view_of(fs, info->tid, &view) || view.process.id != info->pid ||
-            view.task.start_ns != info->start_ns)
-            return -LINUX_ENOENT;
-    }
-    GuestFdTable *table = proc_fds(fs);
-    GuestFileDescription *file = guest_fd_acquire(table, info->fd);
+// The text of fdinfo/`fd` of the process `pid` whose descriptors `table` holds: its length, or a
+// negative errno (ENOENT for a closed descriptor).
+static int render_fdinfo(GuestMachine machine, GuestFdTable *table, int32_t pid, int fd, char *out, size_t capacity) {
+    GuestFileDescription *file = table ? guest_fd_acquire(table, fd) : NULL;
     if (!file) return -LINUX_ENOENT;
-    int fd_flags = guest_fd_get_flags(table, info->fd);
+    int fd_flags = guest_fd_get_flags(table, fd);
     const GuestFdResource *resource = guest_file_resource(file);
     const KernelFileOps *ops = resource->ops;
     KernelStat status;
@@ -2264,22 +2426,50 @@ static int fill_fdinfo(ProcFdInfo *info) {
     if (guest_file_async(file)->async) flags |= KOPEN_FASYNC;
     // Seekable files have a position. A stream's offset is always zero.
     int64_t offset = ops && ops->lseek && !(flags & KOPEN_PATH) ? ops->lseek(resource->metadata, 0, 1) : 0;
+    // The mount the file was opened through (GuestFdResource.mount_id), or a pipe's pipefs.
     char mount[32] = {0};
-    if ((status.mode & 0170000u) == 0010000u && ops && ops->statfs) {
+    if (resource->mount_id) {
+        snprintf(mount, sizeof(mount), "mnt_id:\t%u\n", resource->mount_id);
+    } else if ((status.mode & 0170000u) == 0010000u && ops && ops->statfs) {
         KernelStatfs filesystem = {0};
         if (!ops->statfs(resource->metadata, &filesystem) && filesystem.f_type == KERNEL_PIPEFS_MAGIC)
             snprintf(mount, sizeof(mount), "mnt_id:\t%d\n", KERNEL_PIPEFS_MOUNT_ID);
     }
     // What the file shows of its own (KernelFileOps.fdinfo).
     char own[128] = {0};
-    if (ops && ops->fdinfo) error = ops->fdinfo(resource->metadata, info->pid, own, sizeof(own));
+    if (ops && ops->fdinfo) error = ops->fdinfo(resource->metadata, pid, own, sizeof(own));
     guest_file_release(file);
     if (error) return error;
-    int size = snprintf(info->data, sizeof(info->data), "pos:\t%lld\nflags:\t0%o\n%sino:\t%llu\n%s",
+    int size = snprintf(out, capacity, "pos:\t%lld\nflags:\t0%o\n%sino:\t%llu\n%s",
                         (long long)(offset < 0 ? 0 : offset),
-                        (unsigned)kernel_open_flags_to_arch(fs->machine, (uint64_t)flags), mount,
+                        (unsigned)kernel_open_flags_to_arch(machine, (uint64_t)flags), mount,
                         (unsigned long long)status.ino, own);
-    if (size < 0 || (size_t)size >= sizeof(info->data)) return -LINUX_EOVERFLOW;
+    if (size < 0 || (size_t)size >= capacity) return -LINUX_EOVERFLOW;
+    return size;
+}
+
+// Another process's text comes from its relay (KERNEL_PROC_PRIVATE_FDINFO), rendered anew each
+// time, as the caller's own is.
+static int fill_fdinfo(ProcFdInfo *info) {
+    KernelProcFs *fs = info->fs;
+    int size;
+    if (info->remote) {
+        int64_t got = kernel_remote_proc_file(kernel_current, info->pid,
+                                              kernel_proc_private_request(KERNEL_PROC_PRIVATE_FDINFO, (uint32_t)info->fd),
+                                              0, info->data, sizeof(info->data));
+        if (got == -LINUX_ESRCH || !got) return -LINUX_ENOENT;
+        if (got < 0) return (int)got;
+        size = (int)got;
+    } else {
+        if (pid_of(fs) != info->pid) return -LINUX_ENOENT;
+        if (info->tid != info->pid) {
+            KernelPidView view;
+            if (view_of(fs, info->tid, &view) || view.process.id != info->pid || view.task.start_ns != info->start_ns)
+                return -LINUX_ENOENT;
+        }
+        size = render_fdinfo(fs->machine, proc_fds(fs), info->pid, info->fd, info->data, sizeof(info->data));
+        if (size < 0) return size;
+    }
     info->size = (size_t)size;
     return 0;
 }
@@ -2464,16 +2654,30 @@ static int fdinfo_restore(KernelSnapshotRestore *restore, uint32_t version, Snap
 
 const KernelSnapshotFileKind kernel_proc_fdinfo_snapshot_kind = {KERNEL_SNAPSHOT_FILE_PROC_FDINFO, 0, fdinfo_restore, NULL};
 
+// Another process's fdinfo/N: whoever ptrace's READ_FSCREDS lets look (may_see_descriptors). Its
+// text is made at open, which says whether the descriptor is open (ENOENT if not), and again
+// whenever the file is read from its start.
 static int open_fdinfo(KernelProcFs *fs, const Target *target, int fd, uint64_t flags, KernelOpened *out) {
-    if (fd < 0 || !guest_fd_get(proc_fds(fs), fd)) return -LINUX_ENOENT;
+    if (fd < 0 || (target->own && !guest_fd_get(proc_fds(fs), fd))) return -LINUX_ENOENT;
+    if (!target->own) {
+        int error = may_see_descriptors(target);
+        if (error) return error;
+    }
     if (flags & KOPEN_DIRECTORY) return -LINUX_ENOTDIR;
     if ((flags & KOPEN_ACCMODE) != KOPEN_RDONLY) return -LINUX_EACCES;
     ProcFdInfo *info = malloc(sizeof(*info));
     if (!info) return -LINUX_ENOMEM;
     const KernelPidRecord *task = &target->view.task;
     *info = (ProcFdInfo){.fs = fs, .pid = target->view.process.id, .tid = task->id, .start_ns = task->start_ns,
-                         .fd = fd, .uid = task->cred.euid, .gid = task->cred.egid,
+                         .fd = fd, .uid = task->cred.euid, .gid = task->cred.egid, .remote = !target->own,
                          .open_flags = (unsigned)(flags & (KOPEN_PATH | KOPEN_NONBLOCK))};
+    if (info->remote) {
+        int error = fill_fdinfo(info);
+        if (error) {
+            free(info);
+            return error;
+        }
+    }
     *out = (KernelOpened){.resource = {.metadata = info, .kind = GUEST_FILE_KERNEL, .ops = &fdinfo_ops}};
     return 0;
 }
@@ -2573,6 +2777,31 @@ static int open_fd_path(void *object, uint64_t flags, GuestFdResource *out) {
     return 0;
 }
 
+// What opening a magic link that names open file `file` gives (it takes the reference): as Linux,
+// a new description of the same file with these flags (KernelFileOps.reopen, at the same mount);
+// a socket's O_PATH-like file; and, where the file system cannot open its file again, the
+// description itself, shared.
+static int open_link_target(GuestFileDescription *file, uint64_t flags, KernelOpened *out) {
+    const GuestFdResource *resource = guest_file_resource(file);
+    int error = resource->ops && resource->ops->reopen ? resource->ops->reopen(resource->metadata, flags, &out->resource)
+                                                       : -LINUX_ENOSYS;
+    if (!error) { // a new description of the same file, at the same place (GuestFdResource.mount_id)
+        out->resource.mount_id = resource->mount_id;
+        out->resource.mount_root = resource->mount_root;
+    }
+    if (error == -LINUX_ENOSYS) {
+        ProcFdPath path = {0};
+        if (!kernel_file_stat(file, &path.status) && (path.status.mode & 0170000u) == 0140000u) {
+            error = open_fd_path(&path, flags, &out->resource);
+        } else {
+            *out = (KernelOpened){.existing = file};
+            return 0;
+        }
+    }
+    guest_file_release(file);
+    return error;
+}
+
 static int open_descriptor(KernelProcFs *fs, int32_t pid, int fd, uint64_t flags, KernelOpened *out) {
     GuestFileDescription *file = fd < 0 ? NULL : guest_fd_acquire(proc_fds(fs), fd);
     if (!file) return -LINUX_ENOENT;
@@ -2586,18 +2815,7 @@ static int open_descriptor(KernelProcFs *fs, int32_t pid, int fd, uint64_t flags
         directory_stat(&path.status, process_ino(pid, INO_DESCRIPTORS + (unsigned)fd), 0120700u, 1);
         error = open_fd_path(&path, flags, &out->resource);
     } else {
-        const GuestFdResource *resource = guest_file_resource(file);
-        error = resource->ops && resource->ops->reopen ? resource->ops->reopen(resource->metadata, flags, &out->resource)
-                                                        : -LINUX_ENOSYS;
-        if (error == -LINUX_ENOSYS) {
-            ProcFdPath path = {0};
-            if (!kernel_file_stat(file, &path.status) && (path.status.mode & 0170000u) == 0140000u) {
-                error = open_fd_path(&path, flags, &out->resource);
-            } else {
-                *out = (KernelOpened){.existing = file};
-                return 0;
-            }
-        }
+        return open_link_target(file, flags, out);
     }
     guest_file_release(file);
     return error;
@@ -2642,6 +2860,9 @@ static int procfs_open(void *instance, KernelFsNode dir, const char *relative, u
             return quota_open(fs, path + sizeof(QUOTA_DIR), kflags, out);
         if (!strcmp(path, QTAG_DIR "/ctrl")) return qtag_open(fs, kflags, out);
         if (setting >= 0) return proc_sysctl_open(fs, (unsigned)setting, kflags, out);
+        if (user_namespace_limits(fs) && !strcmp(path, MAX_USER_NAMESPACES))
+            return kernel_proc_userns_open(fs->files, (int32_t)tid_of(fs), MAX_USER_NAMESPACES_INO,
+                                           KERNEL_USERNS_MAX_USER_NAMESPACES, (unsigned)kflags, out);
         if (kflags & KOPEN_CREAT) return -LINUX_EACCES;
         static const KernelDirEntry qtag[] = {
             {".", 1220, KERNEL_DT_DIR}, {"..", 1200, KERNEL_DT_DIR}, {"stats", QTAG_STATS, KERNEL_DT_REG},
@@ -2738,7 +2959,7 @@ static int procfs_open(void *instance, KernelFsNode dir, const char *relative, u
     }
     if (kflags & KOPEN_CREAT) return -LINUX_EACCES;
     if (what == DIR_FDINFO && slash) return open_fdinfo(fs, &target, descriptor_number(slash + 1), kflags, out);
-    if (what == DIR_FDINFO)
+    if (what == DIR_FDINFO && target.own)
         return fdinfo_open(fs, target.view.process.id, (uintptr_t)(target.view.process.start_ns + 1), target.own,
                            slash ? slash + 1 : "", kflags, target.view.process.cred.euid, target.view.process.cred.egid,
                            out);
@@ -2748,6 +2969,11 @@ static int procfs_open(void *instance, KernelFsNode dir, const char *relative, u
         return kernel_proc_userns_open(fs->files, id, 0, KERNEL_PIDNS_HANDLE, (unsigned)kflags, out);
     if (what == DIR_NAMESPACES && slash && !strcmp(slash + 1, "mnt"))
         return kernel_proc_userns_open(fs->files, id, 0, KERNEL_MOUNTNS_HANDLE, (unsigned)kflags, out);
+    if (what == DIR_NAMESPACES && slash && initial_namespace(slash + 1) >= 0) {
+        int index = initial_namespace(slash + 1);
+        return kernel_proc_initns_open(fs->files, id, initial_namespaces[index].nstype, initial_namespaces[index].ino,
+                                       (unsigned)kflags, out);
+    }
     if (what == DIR_FD && slash)
         return target.own ? open_descriptor(fs, id, descriptor_number(slash + 1), kflags, out) : -LINUX_EACCES;
     if (slash) return -LINUX_ENOENT;
@@ -2761,13 +2987,19 @@ static int procfs_open(void *instance, KernelFsNode dir, const char *relative, u
                                   {"pid", process_ino(id, LINK_USER_NAMESPACE + 1), KERNEL_DT_LNK},
                                   {"pid_for_children", process_ino(id, LINK_USER_NAMESPACE + 2), KERNEL_DT_LNK},
                                   {"mnt", process_ino(id, LINK_MOUNT_NAMESPACE), KERNEL_DT_LNK}};
-        entries = malloc(sizeof(names));
+        size_t named = sizeof(names) / sizeof(names[0]);
+        entries = malloc((named + INITIAL_NAMESPACES) * sizeof(*entries));
         if (!entries) return -LINUX_ENOMEM;
         memcpy(entries, names, sizeof(names));
-        return kernel_listing_open(&kernel_procfs_ops, fs, path, entries, sizeof(names) / sizeof(names[0]),
+        for (int i = 0; i < INITIAL_NAMESPACES; ++i) {
+            entries[named + (size_t)i] = (KernelDirEntry){.ino = process_ino(id, LINK_INITIAL_NAMESPACES + i),
+                                                          .type = KERNEL_DT_LNK};
+            snprintf(entries[named + (size_t)i].name, sizeof(entries[0].name), "%s", initial_namespaces[i].name);
+        }
+        return kernel_listing_open(&kernel_procfs_ops, fs, path, entries, named + INITIAL_NAMESPACES,
                                    ino, LINUX_PROC_SUPER_MAGIC, kflags, out);
     }
-    if (what == DIR_FD || what == DIR_TASK) {
+    if (what == DIR_FD || what == DIR_TASK || what == DIR_FDINFO) {
         ino = process_ino(what == DIR_TASK ? target.view.process.id : id, what);
         error = what == DIR_TASK ? task_entries(fs, &target, &entries, &count)
                                  : descriptor_entries(fs, &target, what, &entries, &count);
@@ -2777,8 +3009,11 @@ static int procfs_open(void *instance, KernelFsNode dir, const char *relative, u
     if (what == LINK_EXE && target.own && made_for_caller(fs)) {
         // Another magic link: the executable itself, wherever its path now leads.
         if (!fs->exe_file) return -LINUX_ENOENT;
-        *out = (KernelOpened){.existing = guest_file_retain(fs->exe_file)};
-        return 0;
+        if (kflags & KOPEN_NOFOLLOW) { // the link itself
+            *out = (KernelOpened){.existing = guest_file_retain(fs->exe_file)};
+            return 0;
+        }
+        return open_link_target(guest_file_retain(fs->exe_file), kflags, out);
     }
     // The other links are followed by path (procfs_readlink); nothing else is left to open.
     if (what == LINK_EXE || what == LINK_CWD || what == LINK_ROOT) return -LINUX_ELOOP;
@@ -2793,6 +3028,126 @@ static void directory_stat(KernelStat *out, uint64_t ino, uint32_t mode, uint32_
     out->ino = ino;
     out->mode = mode;
     out->nlink = links;
+}
+
+// The stat of a file of a process, but for its owner (dump_owner).
+static int process_file_status(KernelProcFs *fs, const Target *target, const char *path, int nofollow, KernelStat *out) {
+    int error;
+    int32_t id = target->view.task.id;
+    const char *sub = target->sub;
+    *out = (KernelStat){.blksize = 4096};
+    if (!*sub) {
+        int link = nofollow && (!strcmp(path, "self") || !strcmp(path, "thread-self"));
+        return directory_stat(out, link ? 1100 : process_ino(id, INO_DIRECTORY), link ? 0120777u : 0040555u,
+                              link ? 1 : 2), 0;
+    }
+    const char *slash = strchr(sub, '/');
+    char name[64];
+    snprintf(name, sizeof(name), "%.*s", slash ? (int)(slash - sub) : (int)strlen(sub), sub);
+    int entry = process_entry(target, name);
+    if (entry < 0) return -LINUX_ENOENT;
+    ProcessEntry what = process_entries[entry].what;
+    if (what == DIR_NAMESPACES && slash && !strcmp(slash + 1, "user")) {
+        if (!nofollow) {
+            KernelUserNamespaceId ns;
+            int result = userns_target_id(id, &ns);
+            return result ? result : KERNEL_FS_STAT_OPENED;
+        }
+        return directory_stat(out, process_ino(id, LINK_USER_NAMESPACE), 0120777u, 1), 0;
+    }
+    if (what == DIR_NAMESPACES && slash && pidns_name(slash + 1)) {
+        if (!nofollow) {
+            uint32_t ns;
+            int result = pidns_target_id(id, &ns);
+            return result ? result : KERNEL_FS_STAT_OPENED;
+        }
+        ProcessEntry link = LINK_USER_NAMESPACE + (!strcmp(slash + 1, "pid") ? 1 : 2);
+        return directory_stat(out, process_ino(id, link), 0120777u, 1), 0;
+    }
+    if (what == DIR_NAMESPACES && slash && !strcmp(slash + 1, "mnt")) {
+        if (!nofollow) {
+            KernelUserNamespaceId ns;
+            int result = userns_target_id(id, &ns);
+            return result ? result : KERNEL_FS_STAT_OPENED;
+        }
+        return directory_stat(out, process_ino(id, LINK_MOUNT_NAMESPACE), 0120777u, 1), 0;
+    }
+    if (what == DIR_NAMESPACES && slash && initial_namespace(slash + 1) >= 0) {
+        KernelUserNamespaceId ns;
+        int result = userns_target_id(id, &ns);
+        if (result || !nofollow) return result ? result : KERNEL_FS_STAT_OPENED;
+        return directory_stat(out, process_ino(id, LINK_INITIAL_NAMESPACES + initial_namespace(slash + 1)),
+                              0120777u, 1), 0;
+    }
+    if (what == DIR_FD && slash) {
+        if (!target->own) {
+            error = may_see_descriptors(target);
+            if (error) return error;
+            int fd = descriptor_number(slash + 1);
+            char link[KERNEL_PATH_MAX];
+            if (fd < 0 || kernel_remote_fd_link(kernel_current, target->view.process.id, fd, link, sizeof(link)) < 0)
+                return -LINUX_ENOENT;
+            if (!nofollow) return -LINUX_EACCES;
+            return directory_stat(out, process_ino(id, INO_DESCRIPTORS + (unsigned)fd), 0120700u, 1), 0;
+        }
+        int fd = descriptor_number(slash + 1);
+        if (fd < 0 || !guest_fd_get(proc_fds(fs), fd)) return -LINUX_ENOENT;
+        if (!nofollow) return KERNEL_FS_STAT_OPENED;
+        return directory_stat(out, process_ino(id, INO_DESCRIPTORS + (unsigned)fd), 0120700u, 1), 0;
+    }
+    if (what == DIR_FDINFO && slash) {
+        int fd = descriptor_number(slash + 1);
+        if (fd < 0 || (target->own && !guest_fd_get(proc_fds(fs), fd))) return -LINUX_ENOENT;
+        if (!target->own) { // whether it is open, its relay says
+            KernelOpened probe;
+            int error = open_fdinfo(fs, target, fd, KOPEN_RDONLY, &probe);
+            if (error) return error;
+            kernel_opened_release(&probe);
+        }
+        return directory_stat(out, process_ino(id, INO_FDINFO + (unsigned)fd), FDINFO_MODE, 1), 0;
+    }
+    if (slash) return -LINUX_ENOENT;
+    switch (what) {
+    case FILE_OOM_SCORE_ADJ:
+        if (process_table(fs)) return oom_status(target, out), 0;
+        break;
+    case FILE_UID_MAP: case FILE_GID_MAP: case FILE_SETGROUPS:
+        return directory_stat(out, process_ino(id, what), 0100644u, 1), 0;
+    // fd is the owner's alone (Linux's S_IRUSR | S_IXUSR); fdinfo anyone may search, its files
+    // answering to ptrace's check (S_IRUGO | S_IXUGO).
+    case DIR_FD: return directory_stat(out, process_ino(id, what), 0040500u, 2), 0;
+    case DIR_FDINFO: return directory_stat(out, process_ino(id, what), FDINFO_DIRECTORY_MODE, 2), 0;
+    case DIR_TASK: return directory_stat(out, process_ino(target->view.process.id, what), 0040555u,
+                                         (uint32_t)(2 + target->view.threads)), 0;
+    case DIR_NAMESPACES: return directory_stat(out, process_ino(id, what), 0040511u, 2), 0;
+    case LINK_EXE:
+        if (!nofollow && target->own && made_for_caller(fs) && fs->exe_file) return KERNEL_FS_STAT_OPENED;
+        return directory_stat(out, process_ino(id, what), 0120777u, 1), 0;
+    case LINK_CWD: case LINK_ROOT: return directory_stat(out, process_ino(id, what), 0120777u, 1), 0;
+    case FILE_MEM: return directory_stat(out, process_ino(id, what), 0100600u, 1), 0;
+    default: break;
+    }
+    if (forbidden(target, entry)) {
+        // Its name is there for all to see; what it holds is not.
+        directory_stat(out, process_ino(id, what), 0100400u, 1);
+        return 0;
+    }
+    char *data;
+    size_t length = 0;
+    if ((error = process_file(fs, target, what, &data, &length))) return error;
+    free(data);
+    directory_stat(out, process_ino(id, what), 0100444u, 1);
+    out->size = (int64_t)length;
+    return 0;
+}
+
+// A process's files are its effective user's, as Linux's task_dump_owner says: but for its 0555
+// directories, those of a process that is not dumpable (a change of identity, PR_SET_DUMPABLE 0)
+// are root's, root of the process's own user namespace, in which its ids are kept.
+static void dump_owner(const Target *target, KernelStat *out) {
+    out->uid = target->view.task.cred.euid;
+    out->gid = target->view.task.cred.egid;
+    if (out->mode != 0040555u && target->view.process.dumpable != 1) out->uid = out->gid = 0;
 }
 
 static int procfs_stat(void *instance, KernelFsNode dir, const char *relative, int nofollow, KernelStat *out) {
@@ -2811,7 +3166,7 @@ static int procfs_stat(void *instance, KernelFsNode dir, const char *relative, i
         }
         *out = (KernelStat){.blksize = 4096};
         kernel_generated_node_owner(dir, &out->uid, &out->gid);
-        if (!*relative) return directory_stat(out, process_ino(pid, DIR_FDINFO), 0040500u, 2), 0;
+        if (!*relative) return directory_stat(out, process_ino(pid, DIR_FDINFO), FDINFO_DIRECTORY_MODE, 2), 0;
         int fd = descriptor_number(relative);
         if (!live || fd < 0 || !guest_fd_get(proc_fds(fs), fd)) return -LINUX_ENOENT;
         return directory_stat(out, process_ino(pid, INO_FDINFO + (unsigned)fd), FDINFO_MODE, 1), 0;
@@ -2845,6 +3200,8 @@ static int procfs_stat(void *instance, KernelFsNode dir, const char *relative, i
     if (sys_directory(fs, path)) return directory_stat(out, sys_ino(path), 0040555u, 2), 0;
     int setting = proc_sysctl_find(fs, path);
     if (setting >= 0) return proc_sysctl_status((unsigned)setting, out), 0;
+    if (user_namespace_limits(fs) && !strcmp(path, MAX_USER_NAMESPACES))
+        return directory_stat(out, MAX_USER_NAMESPACES_INO, 0100644u, 1), 0;
     Target target;
     int in_process = process_target(fs, options, path, 1, &target);
     if (in_process < 0) return in_process;
@@ -2858,103 +3215,9 @@ static int procfs_stat(void *instance, KernelFsNode dir, const char *relative, i
         out->size = (int64_t)length;
         return 0;
     }
-    int32_t id = target.view.task.id;
-    const char *sub = target.sub;
-    // A process's files are its effective user's, as Linux's (task_dump_owner).
-    out->uid = target.view.task.cred.euid;
-    out->gid = target.view.task.cred.egid;
-    if (!*sub) {
-        int link = nofollow && (!strcmp(path, "self") || !strcmp(path, "thread-self"));
-        return directory_stat(out, link ? 1100 : process_ino(id, INO_DIRECTORY), link ? 0120777u : 0040555u,
-                              link ? 1 : 2), 0;
-    }
-    const char *slash = strchr(sub, '/');
-    char name[64];
-    snprintf(name, sizeof(name), "%.*s", slash ? (int)(slash - sub) : (int)strlen(sub), sub);
-    int entry = process_entry(&target, name);
-    if (entry < 0) return -LINUX_ENOENT;
-    ProcessEntry what = process_entries[entry].what;
-    if (what == DIR_NAMESPACES && slash && !strcmp(slash + 1, "user")) {
-        if (!nofollow) {
-            KernelUserNamespaceId ns;
-            int result = userns_target_id(id, &ns);
-            return result ? result : KERNEL_FS_STAT_OPENED;
-        }
-        return directory_stat(out, process_ino(id, LINK_USER_NAMESPACE), 0120777u, 1), 0;
-    }
-    if (what == DIR_NAMESPACES && slash && pidns_name(slash + 1)) {
-        if (!nofollow) {
-            uint32_t ns;
-            int result = pidns_target_id(id, &ns);
-            return result ? result : KERNEL_FS_STAT_OPENED;
-        }
-        ProcessEntry link = LINK_USER_NAMESPACE + (!strcmp(slash + 1, "pid") ? 1 : 2);
-        return directory_stat(out, process_ino(id, link), 0120777u, 1), 0;
-    }
-    if (what == DIR_NAMESPACES && slash && !strcmp(slash + 1, "mnt")) {
-        if (!nofollow) {
-            KernelUserNamespaceId ns;
-            int result = userns_target_id(id, &ns);
-            return result ? result : KERNEL_FS_STAT_OPENED;
-        }
-        return directory_stat(out, process_ino(id, LINK_MOUNT_NAMESPACE), 0120777u, 1), 0;
-    }
-    if (what == DIR_FD && slash) {
-        if (!target.own) {
-            error = may_see_descriptors(&target);
-            if (error) return error;
-            int fd = descriptor_number(slash + 1);
-            char link[KERNEL_PATH_MAX];
-            if (fd < 0 || kernel_remote_fd_link(kernel_current, target.view.process.id, fd, link, sizeof(link)) < 0)
-                return -LINUX_ENOENT;
-            if (!nofollow) return -LINUX_EACCES;
-            return directory_stat(out, process_ino(id, INO_DESCRIPTORS + (unsigned)fd), 0120700u, 1), 0;
-        }
-        int fd = descriptor_number(slash + 1);
-        if (fd < 0 || !guest_fd_get(proc_fds(fs), fd)) return -LINUX_ENOENT;
-        if (!nofollow) return KERNEL_FS_STAT_OPENED;
-        return directory_stat(out, process_ino(id, INO_DESCRIPTORS + (unsigned)fd), 0120700u, 1), 0;
-    }
-    if (what == DIR_FDINFO && slash) {
-        int fd = descriptor_number(slash + 1);
-        if (!target.own || fd < 0 || !guest_fd_get(proc_fds(fs), fd)) return -LINUX_ENOENT;
-        return directory_stat(out, process_ino(id, INO_FDINFO + (unsigned)fd), FDINFO_MODE, 1), 0;
-    }
-    if (slash) return -LINUX_ENOENT;
-    switch (what) {
-    case FILE_OOM_SCORE_ADJ:
-        if (process_table(fs)) return oom_status(&target, out), 0;
-        break;
-    case FILE_UID_MAP: case FILE_GID_MAP: case FILE_SETGROUPS:
-        return directory_stat(out, process_ino(id, what), 0100644u, 1), 0;
-    case DIR_FD: case DIR_FDINFO: return directory_stat(out, process_ino(id, what), 0040500u, 2), 0;
-    case DIR_TASK: return directory_stat(out, process_ino(target.view.process.id, what), 0040555u,
-                                         (uint32_t)(2 + target.view.threads)), 0;
-    case DIR_NAMESPACES: return directory_stat(out, process_ino(id, what), 0040511u, 2), 0;
-    case LINK_EXE:
-        if (!nofollow && target.own && made_for_caller(fs) && fs->exe_file) return KERNEL_FS_STAT_OPENED;
-        return directory_stat(out, process_ino(id, what), 0120777u, 1), 0;
-    case LINK_CWD:
-    case LINK_ROOT: return directory_stat(out, process_ino(id, what), 0120777u, 1), 0;
-    case FILE_MEM: return directory_stat(out, process_ino(id, what), 0100600u, 1), 0;
-    case FILE_MAPS:
-        // Another's is read at open, by whoever may (process_file): its size is 0, as Linux's.
-        if (!target.own) return directory_stat(out, process_ino(id, what), 0100444u, 1), 0;
-        break;
-    default: break;
-    }
-    if (forbidden(&target, entry)) {
-        // Its name is there for all to see; what it holds is not.
-        directory_stat(out, process_ino(id, what), 0100400u, 1);
-        return 0;
-    }
-    char *data;
-    size_t length = 0;
-    if ((error = process_file(fs, &target, what, &data, &length))) return error;
-    free(data);
-    directory_stat(out, process_ino(id, what), 0100444u, 1);
-    out->size = (int64_t)length;
-    return 0;
+    int status = process_file_status(fs, &target, path, nofollow, out);
+    if (!status) dump_owner(&target, out);
+    return status;
 }
 
 static int64_t copy_link(const char *target, char *out, size_t cap) {
@@ -3017,6 +3280,13 @@ static int64_t procfs_readlink(void *instance, KernelFsNode dir, const char *rel
         snprintf(link, sizeof(link), "mnt:[%u]", target.view.task.mount_ns_inode ? target.view.task.mount_ns_inode : KERNEL_MOUNTNS_INODE);
         return copy_link(link, out, cap);
     }
+    if (what == DIR_NAMESPACES && slash && initial_namespace(slash + 1) >= 0) {
+        KernelUserNamespaceId ns;
+        error = userns_target_id(target.view.task.id, &ns);
+        if (error) return error;
+        initial_namespace_link(initial_namespace(slash + 1), link, sizeof(link));
+        return copy_link(link, out, cap);
+    }
     if (what == LINK_EXE && !slash) {
         // Its own executable a process knows by its open file; another's by the path it published.
         // A zombie has none.
@@ -3026,16 +3296,19 @@ static int64_t procfs_readlink(void *instance, KernelFsNode dir, const char *rel
     }
     const KernelFiles *files = proc_files(fs);
     if (!files) files = fs->mounts;
-    if (what == LINK_CWD && !slash) {
-        if (!files || !files->fs->cwd.mount) return -LINUX_ENOENT;
-        return copy_link(files->fs->cwd.path, out, cap);
-    }
-    // Linux names it as the reader sees it (d_path from the reader's root), and the reader is the
-    // process itself (process_entries: cwd's rule), whose root is "/" to it, chroot or not. Followed
-    // as a path, it then leads through the mount table as any absolute path does.
-    if (what == LINK_ROOT && !slash) {
-        if (!files || files->fs->root_unavailable) return -LINUX_ENOENT;
-        return copy_link("/", out, cap);
+    // Its own root a process sees as "/", whatever chroot made it; another's, and any cwd, as the
+    // mount namespace names them (a caller's own chroot does not shorten them).
+    if (what == LINK_ROOT && !slash && target.own)
+        return files && !files->fs->root_unavailable ? copy_link("/", out, cap) : -LINUX_ENOENT;
+    if ((what == LINK_CWD || what == LINK_ROOT) && !slash) {
+        char *data;
+        size_t length;
+        error = private_of(fs, &target, what == LINK_CWD ? KERNEL_PROC_PRIVATE_CWD : KERNEL_PROC_PRIVATE_ROOT,
+                           &data, &length);
+        if (error) return error;
+        int64_t copied = length && !data[length - 1] ? copy_link(data, out, cap) : -LINUX_ENOENT;
+        free(data);
+        return copied;
     }
     if (what != DIR_FD || !slash) return -LINUX_EINVAL;
     int fd = descriptor_number(slash + 1);
@@ -3107,7 +3380,22 @@ static int procfs_adopt(void *mount_fs, struct Instance *instance, KernelObjectI
     return 0;
 }
 
+// Permission, Linux's proc_sys_permission: a user namespace's limits are writable by whoever has
+// CAP_SYS_RESOURCE in the namespace it is in (kernel/ucount.c, set_permissions), whatever its uid,
+// and readable by all; every other file is decided from its mode.
+static int procfs_access(void *instance, KernelFsNode dir, const char *relative, int nofollow, unsigned mode) {
+    (void)nofollow;
+    KernelProcFs *fs = instance;
+    char path[KERNEL_PATH_MAX];
+    if (dir.aux || kernel_generated_path(dir, relative, path, sizeof(path))) return KERNEL_FS_ACCESS_BY_MODE;
+    if (!user_namespace_limits(fs) || strcmp(path, MAX_USER_NAMESPACES)) return KERNEL_FS_ACCESS_BY_MODE;
+    unsigned granted = KERNEL_ACCESS_READ;
+    if (kernel_cred_effective_cap(kernel_cred_current(), KERNEL_CAP_SYS_RESOURCE)) granted |= KERNEL_ACCESS_WRITE;
+    return mode & ~granted ? -LINUX_EACCES : 0;
+}
+
 const KernelFsOps kernel_procfs_ops = {
+    .access = procfs_access,
     .concurrent = 1,
     .owns = procfs_owns,
     .adopt_description = procfs_adopt,

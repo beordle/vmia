@@ -4,6 +4,7 @@
 #include "core/linux_errno.h"
 #include "core/fd/fd_events.h"
 #include "core/net/identity.h"
+#include "core/event/point_sleep.h"
 #include "core/event/waiter.h"
 #include "core/instance/instance.h"
 #include "core/snapshot/snapshot.h"
@@ -1011,7 +1012,7 @@ static int udev_receive(NetlinkSocket *nl, void *buf, size_t len, bool peek, siz
     return error;
 }
 
-static int64_t nl_read_pkt(NetlinkSocket *nl, void *buf, size_t len, uint32_t flags,
+static int64_t nl_take_pkt(NetlinkSocket *nl, void *buf, size_t len, uint32_t flags,
                            void *addr, uint32_t *addrlen, uint32_t *credential_pid) {
     table_lock(nl);
     KernelNetlinkRecord *record = nl->record;
@@ -1075,9 +1076,38 @@ static int64_t nl_read_pkt(NetlinkSocket *nl, void *buf, size_t len, uint32_t fl
     return (int64_t)((flags & 0x20u) ? full_len : copy); // MSG_TRUNC
 }
 
+// A receive on an empty socket sleeps until a message comes, as Linux's skb_recv_datagram, unless
+// the socket is nonblocking or the call says MSG_DONTWAIT (`nonblock`). It sleeps on the socket's
+// wake point (its record's `readable`, a hotplug socket's queue's), which every delivery notifies
+// after it let go of the table's lock; a call that may park parks there (core/event/point_sleep.h)
+// and takes its message when it runs again. SO_RCVTIMEO is not taken.
+static int64_t nl_read_pkt(NetlinkSocket *nl, void *buf, size_t len, uint32_t flags, int nonblock,
+                           void *addr, uint32_t *addrlen, uint32_t *credential_pid) {
+    int64_t result = nl_take_pkt(nl, buf, len, flags, addr, addrlen, credential_pid);
+    if (result != -LINUX_EAGAIN || nonblock || (flags & 0x40u)) return result; // MSG_DONTWAIT
+    table_lock(nl);
+    int blocking = !(nl->record->flags & KOPEN_NONBLOCK);
+    table_unlock(nl);
+    if (!blocking) return result;
+    KernelTask *task = kernel_current;
+    KernelPointSleep stack, *sleep =
+        kernel_point_sleep_begin(nl->instance->wake, nl->watch.point, task, &stack, sizeof(stack));
+    for (;;) {
+        kernel_point_sleep_arm(sleep);
+        result = nl_take_pkt(nl, buf, len, flags, addr, addrlen, credential_pid);
+        if (result != -LINUX_EAGAIN) break;
+        int64_t slept = kernel_point_sleep_wait(sleep, task, -1);
+        if (slept) {
+            result = slept;
+            break;
+        }
+    }
+    kernel_point_sleep_end(sleep, &stack);
+    return result;
+}
+
 static int64_t nl_read(void *obj, void *buf, size_t len, unsigned open_flags) {
-    (void)open_flags;
-    return nl_read_pkt(obj, buf, len, 0, NULL, NULL, NULL);
+    return nl_read_pkt(obj, buf, len, 0, (open_flags & KOPEN_NONBLOCK) != 0, NULL, NULL, NULL);
 }
 
 static int64_t nl_write(void *obj, const void *buf, size_t len, unsigned open_flags) {
@@ -1104,7 +1134,7 @@ static int nl_sendto(void *obj, const void *buf, size_t len, uint32_t flags,
 
 static int64_t nl_recvfrom(void *obj, void *buf, size_t len, uint32_t flags,
                            void *addr, uint32_t *addrlen) {
-    return nl_read_pkt(obj, buf, len, flags, addr, addrlen, NULL);
+    return nl_read_pkt(obj, buf, len, flags, 0, addr, addrlen, NULL);
 }
 
 // The only peer implemented by this subsystem is the kernel, port zero.
@@ -1305,7 +1335,7 @@ int kernel_netlink_passcred(const GuestFdResource *file, int value) {
 int64_t kernel_netlink_recvmsg(const GuestFdResource *file, void *buf, size_t len, unsigned flags,
                                void *addr, uint32_t *addrlen, uint32_t *pid) {
     *pid = 0;
-    return nl_read_pkt(file->metadata, buf, len, flags, addr, addrlen, pid);
+    return nl_read_pkt(file->metadata, buf, len, flags, 0, addr, addrlen, pid);
 }
 
 // This process's socket of record `slot` of `table`, which it holds; what wakes its readers.
@@ -1370,6 +1400,30 @@ int kernel_netlink_adopt(Instance *instance, KernelObjectId id, GuestFdResource 
     if (!nl) return same ? -LINUX_ENOMEM : -LINUX_ESTALE;
     *out = (GuestFdResource){.metadata = nl, .kind = GUEST_FILE_KERNEL, .ops = &netlink_ops};
     return 0;
+}
+
+int kernel_netlink_description(const GuestFdResource *file, KernelObjectId *id) {
+    if (file->ops != &netlink_ops) return -LINUX_EINVAL;
+    *id = ((const NetlinkSocket *)file->metadata)->id;
+    return 0;
+}
+
+int kernel_netlink_post(Instance *instance, KernelObjectId id, const void *bytes, size_t length) {
+    KernelNetlinkShared *table = instance && instance->netlink ? instance->netlink : NULL;
+    if (!table || length > KERNEL_NETLINK_PACKET) return -LINUX_ENOBUFS;
+    NetlinkSocket probe = {.instance = instance, .table = table};
+    table_lock(&probe);
+    uint32_t slot = kernel_object_slot(instance->objects, id);
+    KernelNetlinkRecord *record = slot && slot <= KERNEL_NETLINK_SOCKETS ? &table->records[slot - 1u] : NULL;
+    int error = record && kernel_object_same(record->id, id) ? 0 : -LINUX_ESTALE;
+    if (!error) {
+        probe.record = record;
+        nl_enqueue(&probe, bytes, length);
+        if (probe.overflow) error = -LINUX_ENOBUFS;
+    }
+    table_unlock(&probe);
+    if (!error) notify_readers(&probe);
+    return error;
 }
 
 void kernel_netlink_reap(Instance *instance) {

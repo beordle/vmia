@@ -1523,6 +1523,53 @@ static void check_priority_and_rlimit(void) {
     CHECK_EQ(kernel_ptable_rlimit(&table, child, NULL, 0, 13, nice_limit, NULL, 8 << 20, 1024, 1024), 0);
     CHECK_EQ(kernel_ptable_setpriority(&table, thread, &user, 0, 0, -5), 0);
     CHECK_EQ(kernel_ptable_setpriority(&table, thread, &user, 0, 0, -6), -LINUX_EACCES);
+    // Back to nice 5 and no RLIMIT_NICE for what follows.
+    nice_limit[0] = nice_limit[1] = 0;
+    CHECK_EQ(kernel_ptable_rlimit(&table, child, NULL, 0, 13, nice_limit, NULL, 8 << 20, 1024, 1024), 0);
+    CHECK_EQ(kernel_ptable_setpriority(&table, 1, NULL, 0, child, 5), 0);
+
+    // Scheduling (KernelPidSched): per thread, the defaults at first, changed by the same user, a
+    // thread made by another taking its creator's but for what SCHED_RESET_ON_FORK resets.
+    KernelPidSched sched = {.cpus = 1};
+    CHECK_EQ(kernel_ptable_get_sched(&table, 1, child, &sched), 0);
+    CHECK_EQ(sched.cpus, 0u);
+    CHECK_EQ(sched.nice, 5); // setpriority above
+    KernelPidSched want = {.cpus = 6, .policy = KERNEL_SCHED_BATCH, .reset_on_fork = 1, .ioprio = 3 << 13};
+    unsigned all = KERNEL_SCHED_SET_CPUS | KERNEL_SCHED_SET_POLICY | KERNEL_SCHED_SET_IOPRIO;
+    CHECK_EQ(kernel_ptable_set_sched(&table, 1, &other, child, &want, all), -LINUX_EPERM);
+    CHECK_EQ(kernel_ptable_set_sched(&table, 1, &user, child, &want, all), 0);
+    CHECK_EQ(kernel_ptable_get_sched(&table, child, 0, &sched), 0);
+    CHECK_EQ(sched.cpus, 6u);
+    CHECK_EQ(sched.policy, KERNEL_SCHED_BATCH);
+    CHECK_EQ(kernel_ptable_ioprio(&table, 1, &user, 0, child, -1), 3 << 13);
+    CHECK_EQ(kernel_ptable_get_sched(&table, 1, 9999, &sched), -LINUX_ESRCH);
+    // Unprivileged: no real-time policy, no lower nice value, no way back without the reset flag.
+    want.policy = KERNEL_SCHED_FIFO;
+    want.priority = 1;
+    CHECK_EQ(kernel_ptable_set_sched(&table, 1, &user, child, &want, KERNEL_SCHED_SET_POLICY), -LINUX_EPERM);
+    want = (KernelPidSched){.nice = 1};
+    CHECK_EQ(kernel_ptable_set_sched(&table, 1, &user, child, &want, KERNEL_SCHED_SET_NICE), -LINUX_EPERM);
+    want = (KernelPidSched){.policy = KERNEL_SCHED_OTHER};
+    CHECK_EQ(kernel_ptable_set_sched(&table, 1, &user, child, &want, KERNEL_SCHED_SET_POLICY), -LINUX_EPERM);
+    int32_t second = kernel_ptable_add_thread(&table, child, 0, 0);
+    CHECK_EQ(kernel_ptable_get_sched(&table, 1, second, &sched), 0);
+    CHECK_EQ(sched.cpus, 6u);
+    CHECK_EQ(sched.reset_on_fork, 0); // the process's, reset
+    want = (KernelPidSched){.cpus = 2, .policy = KERNEL_SCHED_IDLE, .reset_on_fork = 1, .nice = -3};
+    CHECK_EQ(kernel_ptable_set_sched(&table, 1, NULL, child, &want, KERNEL_SCHED_SET_CPUS | KERNEL_SCHED_SET_POLICY |
+                                                                   KERNEL_SCHED_SET_NICE), 0);
+    CHECK_EQ(kernel_ptable_inherit_thread(&table, second, child), 0);
+    CHECK_EQ(kernel_ptable_get_sched(&table, 1, second, &sched), 0);
+    CHECK_EQ(sched.cpus, 2u);
+    CHECK_EQ(sched.policy, KERNEL_SCHED_OTHER);
+    CHECK_EQ(sched.nice, 0);
+    CHECK_EQ(sched.reset_on_fork, 0);
+    CHECK_EQ(kernel_ptable_inherit_thread(&table, second, 9999), -LINUX_ESRCH);
+    // A nice value is a thread's: PRIO_PROCESS names a thread by its tid.
+    CHECK_EQ(kernel_ptable_getpriority(&table, 1, 0, second), 20);
+    CHECK_EQ(kernel_ptable_setpriority(&table, second, NULL, 0, 0, 7), 0);
+    CHECK_EQ(kernel_ptable_getpriority(&table, 1, 0, second), 13);
+    CHECK_EQ(kernel_ptable_getpriority(&table, 1, 0, child), 23);
 
     free(records);
 }

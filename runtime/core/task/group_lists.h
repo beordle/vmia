@@ -4,7 +4,7 @@
 // The supplementary group lists too long to sit in a thread's credentials (core/task/cred.h):
 // Linux's struct group_info, kept in the instance's process table (core/instance/process_table.h,
 // KernelPidTable.group_lists) so that every host process of the instance reads the same list
-// (refactor/15-credentials.md, section 27).
+// (refactor/15-credentials.md, section 29).
 //
 // A list is immutable once made and is named by a handle (its descriptor's index + 1). Its
 // references are the process table's records whose credentials name it, and, for the moment between

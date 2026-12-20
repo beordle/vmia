@@ -205,11 +205,44 @@ static void test_pty(void) {
     kernel_local_instance_destroy(&test.local);
 }
 
+// termios2's speeds, as Linux keeps them: what the codes say, a speed of its own for BOTHER
+// (TCSETS2), the output's for an input code of B0, and a TCSETS that leaves a BOTHER code keeps
+// what TCSETS2 gave.
+static void test_speeds(void) {
+    enum { CBAUD = 010017, BOTHER = 010000, B9600 = 015, B115200 = 010002, IBSHIFT = 16 };
+    KernelTtyLine line;
+    kernel_tty_line_init(&line);
+    KernelTermios2 modes;
+    kernel_tty_termios2(&line, &modes);
+    CHECK_EQ(modes.ispeed, 38400);
+    CHECK_EQ(modes.ospeed, 38400);
+    modes.termios.cflag = (modes.termios.cflag & ~(uint32_t)CBAUD) | BOTHER;
+    modes.ispeed = 7, modes.ospeed = 123456;
+    kernel_tty_set_termios2(&line, &modes);
+    kernel_tty_termios2(&line, &modes);
+    CHECK_EQ(modes.ospeed, 123456);
+    CHECK_EQ(modes.ispeed, 123456); // CIBAUD is B0: the output's
+    modes.termios.cflag |= (uint32_t)BOTHER << IBSHIFT;
+    modes.ispeed = 4321;
+    kernel_tty_set_termios2(&line, &modes);
+    KernelTermios plain = modes.termios;
+    kernel_tty_set_termios(&line, &plain);
+    kernel_tty_termios2(&line, &modes);
+    CHECK_EQ(modes.ispeed, 4321);
+    CHECK_EQ(modes.ospeed, 123456);
+    plain.cflag = (plain.cflag & ~(uint32_t)CBAUD & ~((uint32_t)CBAUD << IBSHIFT)) | B115200 | (uint32_t)B9600 << IBSHIFT;
+    kernel_tty_set_termios(&line, &plain);
+    kernel_tty_termios2(&line, &modes);
+    CHECK_EQ(modes.ospeed, 115200);
+    CHECK_EQ(modes.ispeed, 9600);
+}
+
 int main(void) {
     test_canonical();
     test_full();
     test_modes();
     test_signals();
     test_pty();
+    test_speeds();
     return check_result();
 }

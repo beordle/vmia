@@ -1,5 +1,5 @@
 // The proc file system as mount(2) makes it, and its options hidepid= and gid= (core/fs/kernfs.h;
-// refactor/15-credentials.md, section 28).
+// refactor/15-credentials.md, section 30).
 //
 // Every process has its own procfs (KernelProcFs), which shows that process's view of the instance;
 // the /proc it starts with is that procfs. A proc mount(2) makes is the same procfs seen through
@@ -191,10 +191,8 @@ int kernel_procfs_remount(struct Instance *instance, KernelFiles *files, const K
     }
     if (!fs->process) return -LINUX_EINVAL;
     uint64_t options = kernel_procfs_options(fs);
-    uint32_t type;
     int error = kernel_proc_options_parse(data, &options);
-    if (!error && !kernel_fs_type_named("proc", &type)) error = -LINUX_ENODEV;
-    if (!error) error = kernel_mount_space_remount(instance, mount->runtime_id, type, flags, &options, sizeof(options));
+    if (!error) error = kernel_mount_space_remount(instance, mount->runtime_id, flags, 0, &options, sizeof(options));
     if (!error) kernel_files_sync(files, instance);
     return error;
 }

@@ -141,7 +141,7 @@
 | G4 | core 自己记的锁 | Linux x86-64 的 tmpfs 和 Windows x64 的 tmpfs、宿主磁盘文件接入实例表。macOS OFD 锁等 G11 | 跨进程互斥 | 探针 |
 | G5 | 宿主描述的状态标志是每个进程的 | Windows x64 | 子进程对继承的管道或文件设 `O_NONBLOCK`/`O_APPEND`，父进程看不到（或者反过来）；少见但难查 | 探针 |
 | G6 | `SCM_RIGHTS` 传不了进程级对象 | Linux、Windows | Linux x86-64 和 Windows x64 已支持 tmpfs 普通文件、eventfd、tmpfs FIFO、timerfd、memfd 和使用实例关注表的 epoll。Linux x86-64 和 Windows x64 已能传递 TCP listener、已连接 TCP 和 UDP。`/dev` 的设备和 signalfd 按 5.6 的"只有身份和状态标志的文件"传递。含进程内关注项的 epoll 返回 `EOPNOTSUPP` | 探针；90-known-defects.md 已列 |
-| G7 | 没有 POSIX 消息队列（SysV IPC 已修：28-sysv-ipc.md） | Linux、Windows、macOS | 明确失败（`ENOSYS`），多数程序有退路 | 探针 |
+| ~~G7~~ | 已修：POSIX 消息队列是实例的（`core/ipc/mqueue.c`，`mqueue` 文件系统；`shadow-scope` 的 `mqueue` 通过），SysV IPC 见 28-sysv-ipc.md | Linux、Windows、macOS | 明确失败（`ENOSYS`），多数程序有退路 | 探针 |
 | G8 | 没有 memfd | Linux、Windows | 明确失败（`ENOSYS`）；Chromium、Wayland、systemd 有退路但走慢路径 | 探针 |
 | G9 | 别的进程的属性、rlimit、间隔定时器、pidfd | 全部 | `setrlimit` 悄悄不生效（`ulimit -n` 无效）；`prlimit -p` 失败 | 探针 |
 | G10 | inotify 永不触发 | 全部 | 文件监视的程序（编辑器、构建监视）不刷新，悄悄 | 探针 |

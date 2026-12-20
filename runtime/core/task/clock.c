@@ -473,6 +473,8 @@ static uint64_t clock_kind_ns(KernelCpuTime time, unsigned kind) {
 
 int kernel_cpu_clock(KernelTask *task, uint32_t clock, int resolution, int64_t value[2]) {
     KernelProcess *process = task->process;
+    // An id of no kind is no clock, on every host: decided before any host's sampler is asked.
+    if ((int32_t)clock < 0 && (clock & CPUCLOCK_KIND) == CPUCLOCK_KIND) return -LINUX_EINVAL;
     if (!cpu_sampler(process)) return -LINUX_ENOSYS;
     unsigned kind = CPUCLOCK_SCHED;
     int32_t id = (int32_t)clock, target = 0, thread = 0;
@@ -485,7 +487,6 @@ int kernel_cpu_clock(KernelTask *task, uint32_t clock, int resolution, int64_t v
         kind = clock & CPUCLOCK_KIND;
         thread = (clock & CPUCLOCK_PERTHREAD) != 0;
         target = ~(id >> 3);
-        if (kind == CPUCLOCK_KIND) return -LINUX_EINVAL;
         // The calling thread's (0) is the host's own clock of it.
         if (thread && !target && task->cpu_sliced) target = task->tid;
         if (thread && !target) return -LINUX_ENOSYS;

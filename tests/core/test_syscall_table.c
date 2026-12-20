@@ -171,9 +171,10 @@ static GuestMemory memory = {.page_size = 4096};
 static const HostMem mem = {.map = record_map, .protect = record_range, .sync = record_range};
 static const Host host = {.mem = &mem};
 
-static unsigned dispatched(uint64_t number, KernelTask *task) {
+static unsigned dispatched_with(uint64_t number, const uint64_t args[6], KernelTask *task) {
     held_in_call = held_in_sleep = 0xff;
     GuestSyscall call = {.number = number};
+    if (args) memcpy(call.args, args, sizeof(call.args));
     GuestSyscallResult result = linux_x86_64_syscall(task, &call);
     CHECK_EQ(result.value, 0);
     CHECK_EQ(held_in_sleep, 0);
@@ -182,6 +183,8 @@ static unsigned dispatched(uint64_t number, KernelTask *task) {
     CHECK_EQ(task->locks_held, 0);
     return held_in_call;
 }
+
+static unsigned dispatched(uint64_t number, KernelTask *task) { return dispatched_with(number, NULL, task); }
 
 // The locks a call of a process without files holds as it returns: it fails (ENOSYS), and its
 // class is all that is left to see.
@@ -233,7 +236,9 @@ static void check_dispatch(void) {
     // mprotect only writes mm. mmap also reads the descriptor table.
     CHECK_EQ(dispatched(10, &task), KERNEL_HELD_MM_WRITE);  // mprotect
     CHECK_EQ(held_failing(73, &task), KERNEL_HELD_MM_READ | KERNEL_HELD_FILES);                       // flock
-    CHECK_EQ(dispatched(9, &task), KERNEL_HELD_MM_WRITE | KERNEL_HELD_FILES_READ); // mmap
+    // An anonymous mmap: one of a file asks the descriptor table first (kernel_files_map_check).
+    const uint64_t anonymous[6] = {0, 4096, 3, LINUX_MAP_ANONYMOUS | MAP_PRIVATE, (uint64_t)-1, 0};
+    CHECK_EQ(dispatched_with(9, anonymous, &task), KERNEL_HELD_MM_WRITE | KERNEL_HELD_FILES_READ); // mmap
     check_noreplace_dispatch(&task);
     // A number the table does not list fails before anything is locked.
     GuestSyscall unknown = {.number = 500};

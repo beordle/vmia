@@ -294,45 +294,41 @@ static void test_exec(void) {
     CHECK_EQ(kernel_identity_setup(NULL, NULL), 0);
 }
 
-// File capabilities (security/commoncap.c): the attribute's revisions, and execve's arithmetic.
-static void test_file_caps(void) {
+// File capabilities (security/commoncap.c): the attribute's revisions as execve reads them, and
+// execve's arithmetic.
+static void test_file_caps_exec(void) {
     const uint64_t nice = KERNEL_CAP_BIT(KERNEL_CAP_SYS_NICE), raw = KERNEL_CAP_BIT(KERNEL_CAP_NET_RAW),
                    high = KERNEL_CAP_BIT(KERNEL_CAP_SYSLOG);
     KernelFileCaps caps;
-    unsigned char value[KERNEL_FILE_CAPS_SIZE_3];
+    unsigned char value[KERNEL_FCAPS_MAX];
     // Revision 2: both words of each set, the effective bit.
-    caps = (KernelFileCaps){.revision = KERNEL_VFS_CAP_REVISION_2, .effective = 1, .permitted = nice | high,
-                            .inheritable = raw};
-    CHECK_EQ(kernel_file_caps_encode(&caps, value), 20);
+    caps = (KernelFileCaps){.effective = 1, .permitted = nice | high, .inheritable = raw};
+    CHECK_EQ(kernel_fcaps_encode(&caps, 1, 0, value), 20);
     CHECK_EQ(value[0], 1); // VFS_CAP_FLAGS_EFFECTIVE
     CHECK_EQ(value[3], 2);
-    CHECK(kernel_file_caps_settable(value, 20));
-    CHECK(!kernel_file_caps_settable(value, 24)); // a revision of the wrong size
     KernelFileCaps back;
-    CHECK_EQ(kernel_file_caps_decode(value, 20, &back), 0);
+    CHECK_EQ(kernel_fcaps_read(value, 20, &back), 0);
     CHECK_EQ(back.permitted, nice | high);
     CHECK_EQ(back.inheritable, raw);
     CHECK_EQ(back.effective, 1);
     CHECK_EQ(back.rootid, 0);
-    CHECK_EQ(kernel_file_caps_decode(value, 24, &back), -LINUX_EINVAL);
-    CHECK_EQ(kernel_file_caps_decode(value, 3, &back), -LINUX_EINVAL);
-    // Revision 3 carries its root; revision 1 has one word, and setxattr no longer takes it.
-    caps.revision = KERNEL_VFS_CAP_REVISION_3;
-    caps.rootid = 100000;
-    CHECK_EQ(kernel_file_caps_encode(&caps, value), 24);
-    CHECK(kernel_file_caps_settable(value, 24));
-    CHECK_EQ(kernel_file_caps_decode(value, 24, &back), 0);
+    CHECK_EQ(kernel_fcaps_read(value, 24, &back), -LINUX_EINVAL); // a revision of the wrong size
+    CHECK_EQ(kernel_fcaps_read(value, 3, &back), -LINUX_EINVAL);
+    // Revision 3 carries its root.
+    CHECK_EQ(kernel_fcaps_encode(&caps, 0, 100000, value), 24);
+    CHECK_EQ(kernel_fcaps_read(value, 24, &back), 0);
     CHECK_EQ(back.rootid, 100000);
-    caps.revision = KERNEL_VFS_CAP_REVISION_1;
-    CHECK_EQ(kernel_file_caps_encode(&caps, value), 12);
-    CHECK(!kernel_file_caps_settable(value, 12));
-    CHECK_EQ(kernel_file_caps_decode(value, 12, &back), 0);
+    // Revision 1 has one word: execve still reads it, setxattr no longer takes it.
+    uint32_t v1[3] = {KERNEL_FCAPS_REVISION_1 | KERNEL_FCAPS_EFFECTIVE, (uint32_t)(nice | high), (uint32_t)raw};
+    memcpy(value, v1, sizeof(v1));
+    CHECK_EQ(kernel_fcaps_decode(value, 12, &back), -LINUX_EINVAL);
+    CHECK_EQ(kernel_fcaps_read(value, 12, &back), 0);
     CHECK_EQ(back.permitted, nice); // the high word is not there
     value[3] = 4; // no such revision
-    CHECK_EQ(kernel_file_caps_decode(value, 12, &back), -LINUX_EINVAL);
+    CHECK_EQ(kernel_fcaps_read(value, 12, &back), -LINUX_EINVAL);
 
     KernelStat program = file(0100755, 0, 0);
-    KernelFileCaps granted = {.revision = KERNEL_VFS_CAP_REVISION_2, .effective = 1, .permitted = nice | raw};
+    KernelFileCaps granted = {.effective = 1, .permitted = nice | raw};
     int secure = -1;
     // Ignored where set-ID bits are: without --allow-setuid, and on a nosuid mount.
     CHECK_EQ(kernel_identity_setup(NULL, NULL), 0);
@@ -360,7 +356,7 @@ static void test_file_caps(void) {
     CHECK_EQ(cred.cap_effective, 0);
     CHECK_EQ(secure, 1);
     // The inheritable set passes only what the file's inheritable set names.
-    KernelFileCaps inherits = {.revision = KERNEL_VFS_CAP_REVISION_2, .inheritable = raw};
+    KernelFileCaps inherits = {.inheritable = raw};
     cred = user(1000);
     cred.cap_inheritable = raw | nice;
     CHECK_EQ(kernel_cred_exec(&cred, &program, &inherits, 0, 0, &secure), 0);
@@ -401,6 +397,80 @@ static void test_file_caps(void) {
     CHECK_EQ(cred.cap_permitted, nice | raw);
     CHECK_EQ(cred.cap_effective, 0);
     CHECK_EQ(secure, 1);
+}
+
+// File capabilities: the value's revisions, and what execve gives (gVisor exec_test's FileCaps*).
+static void test_file_caps(void) {
+    enum { NET_BIND = 10, CHOWN = 0 };
+    const uint64_t bind = UINT64_C(1) << NET_BIND, chown_cap = UINT64_C(1) << CHOWN;
+    unsigned char bytes[KERNEL_FCAPS_MAX];
+    KernelFileCaps caps = {.permitted = bind, .effective = 1}, back;
+    size_t size = kernel_fcaps_encode(&caps, 1, 0, bytes);
+    CHECK_EQ(size, KERNEL_FCAPS_SIZE_V2);
+    CHECK_EQ(kernel_fcaps_decode(bytes, size, &back), 0);
+    CHECK_EQ(back.permitted, bind);
+    CHECK_EQ(back.effective, 1);
+    CHECK_EQ(kernel_fcaps_decode(bytes, KERNEL_FCAPS_SIZE_V3, &back), -LINUX_EINVAL); // revision 2, 24 bytes
+    CHECK_EQ(kernel_fcaps_decode(bytes, 12, &back), -LINUX_EINVAL);                    // revision 1
+    size = kernel_fcaps_encode(&caps, 0, 1000, bytes);
+    CHECK_EQ(size, KERNEL_FCAPS_SIZE_V3);
+    CHECK_EQ(kernel_fcaps_decode(bytes, size, &back), 0);
+    CHECK_EQ(back.rootid, 1000);
+
+    KernelStat plain = file(0100755, 0, 0);
+    int secure = -1;
+    // Without --allow-setuid an exec gains none, as on a nosuid mount.
+    CHECK_EQ(kernel_identity_setup(NULL, NULL), 0);
+    KernelCredentials cred = user(1000);
+    kernel_cred_exec(&cred, &plain, &caps, 0, 0, &secure);
+    CHECK_EQ(cred.cap_permitted, 0);
+    CHECK_EQ(secure, 0);
+    CHECK_EQ(kernel_identity_setup(NULL, "1"), 0);
+    // A user gains the file's permitted set, effective with the file's bit, in secure mode.
+    cred = user(1000);
+    kernel_cred_exec(&cred, &plain, &caps, 0, 0, &secure);
+    CHECK_EQ(cred.cap_permitted, bind);
+    CHECK_EQ(cred.cap_effective, bind);
+    CHECK_EQ(secure, 1);
+    // Not on a nosuid mount.
+    cred = user(1000);
+    kernel_cred_exec(&cred, &plain, &caps, 0, 1, &secure);
+    CHECK_EQ(cred.cap_permitted, 0);
+    // no_new_privs: not gained (FileCapsNotGainedWithNoNewPrivs), but what is held stays
+    // (FileCapsAlreadyHeldKeptWithNoNewPrivs).
+    cred = user(1000);
+    cred.no_new_privs = 1;
+    kernel_cred_exec(&cred, &plain, &caps, 0, 0, &secure);
+    CHECK_EQ(cred.cap_permitted, 0);
+    cred = user(1000);
+    cred.no_new_privs = 1;
+    cred.cap_permitted = cred.cap_effective = bind;
+    kernel_cred_exec(&cred, &plain, &caps, 0, 0, &secure);
+    CHECK_EQ(cred.cap_permitted, bind);
+    CHECK_EQ(cred.cap_effective, bind);
+    // A file with capabilities clears the ambient set (FileCapsClearAmbient).
+    cred = user(1000);
+    cred.cap_permitted = cred.cap_inheritable = cred.cap_ambient = chown_cap;
+    kernel_cred_exec(&cred, &plain, &caps, 0, 0, &secure);
+    CHECK_EQ(cred.cap_ambient, 0);
+    CHECK_EQ(cred.cap_permitted, bind);
+    // The inheritable sets meet: fI & pI.
+    KernelFileCaps inherit = {.inheritable = chown_cap};
+    cred = user(1000);
+    cred.cap_inheritable = chown_cap;
+    kernel_cred_exec(&cred, &plain, &inherit, 0, 0, &secure);
+    CHECK_EQ(cred.cap_permitted, chown_cap);
+    CHECK_EQ(cred.cap_effective, 0);
+    // The bounding set limits fP.
+    cred = user(1000);
+    cred.cap_bounding &= ~bind;
+    kernel_cred_exec(&cred, &plain, &caps, 0, 0, &secure);
+    CHECK_EQ(cred.cap_permitted, 0);
+    // root keeps everything whatever the file says.
+    cred = root();
+    kernel_cred_exec(&cred, &plain, &inherit, 0, 0, &secure);
+    CHECK_EQ(cred.cap_effective, KERNEL_CAP_FULL);
+    CHECK_EQ(secure, 0);
     CHECK_EQ(kernel_identity_setup(NULL, NULL), 0);
 }
 
@@ -590,6 +660,7 @@ int main(void) {
     test_capabilities();
     test_exec();
     test_file_caps();
+    test_file_caps_exec();
     test_permission();
     test_owner_record();
     return check_result();

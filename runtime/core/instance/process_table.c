@@ -56,6 +56,7 @@ typedef struct {
     unsigned hangup_count;
     int32_t namespace_members[KERNEL_PID_SLOTS]; // what the end of a namespace's init kills
     unsigned namespace_member_count;
+    int parent_deaths; // some thread's parent death signal is due (KernelPidRecord.pdeath_pending)
     int lifecycle;
 } Notices;
 
@@ -803,12 +804,41 @@ static void notice_parent(KernelProcessTable *table, Notices *notices, int32_t p
 // The notices of a change, sent once the lock is released. Then the zombies they announce become
 // waitable, and their parents' waits look again: a wait never returns a child before the signal
 // its end sent has gone out to the parent.
+// The parent death signals that are due, as Linux's group_send_sig_info(SEND_SIG_NOINFO) from the
+// ending thread, a batch at a time: each is taken off its thread's record under the lock and sent
+// after it, as a zombie's pending notice is.
+static void send_parent_deaths(KernelProcessTable *table) {
+    struct {
+        int32_t pid, from;
+        uint32_t uid, signal;
+    } batch[SIGNAL_BATCH];
+    for (unsigned count = SIGNAL_BATCH; count == SIGNAL_BATCH;) {
+        count = 0;
+        lock(table);
+        KernelPidTable *records = table->records;
+        for (unsigned index = 0; index < used_slots(records) && count < SIGNAL_BATCH; ++index) {
+            KernelPidRecord *thread = &records->records[index];
+            if (thread->state == KERNEL_PID_FREE || !thread->pdeath_pending) continue;
+            thread->pdeath_pending = 0;
+            batch[count++] = (__typeof__(batch[0])){thread->tgid, thread->pdeath_from, thread->pdeath_uid,
+                                                    thread->pdeath_signal};
+        }
+        unlock(table);
+        for (unsigned i = 0; i < count; ++i) {
+            const LinuxSignalfdSiginfo info = {.ssi_signo = batch[i].signal, .ssi_code = SI_USER_,
+                                               .ssi_pid = (uint32_t)batch[i].from, .ssi_uid = batch[i].uid};
+            kernel_ptable_queue_signal(table, batch[i].pid, 0, &info);
+        }
+    }
+}
+
 static void deliver(KernelProcessTable *table, const Notices *notices) {
     wake_lifecycle(table, notices->lifecycle);
     // SIGKILL from the kernel, for the processes of a namespace whose init ended.
     const LinuxSignalfdSiginfo kill = {.ssi_signo = 9, .ssi_code = SI_KERNEL_};
     for (unsigned i = 0; i < notices->namespace_member_count; ++i)
         kernel_ptable_queue_signal(table, notices->namespace_members[i], 0, &kill);
+    if (notices->parent_deaths) send_parent_deaths(table);
     int notify = table->host && table->host->notify;
     for (unsigned index = 0; index < notices->count; ++index) {
         const KernelPidNotice *notice = &notices->notices[index];
@@ -860,6 +890,18 @@ static int status_code(int32_t status, int *value) {
     }
     *value = status & 0x7f;
     return status & 0x80 ? CLD_DUMPED : CLD_KILLED;
+}
+
+// What a thread made by one with `from` starts with (Linux's sched_fork): the same, but that
+// SCHED_RESET_ON_FORK puts a real-time or idle policy back to SCHED_OTHER, a negative nice value
+// to 0, and itself away.
+static KernelPidSched sched_forked(KernelPidSched from) {
+    if (!from.reset_on_fork) return from;
+    if (from.policy != KERNEL_SCHED_BATCH) from.policy = KERNEL_SCHED_OTHER;
+    from.priority = 0;
+    if (from.nice < 0) from.nice = 0;
+    from.reset_on_fork = 0;
+    return from;
 }
 
 // ---- Processes and threads ----------------------------------------------------------------------
@@ -960,11 +1002,9 @@ static int32_t add_process(KernelProcessTable *table, int32_t pid, int32_t creat
             record->core_limit[0] = creator->core_limit[0];
             record->core_limit[1] = creator->core_limit[1];
             record->dumpable = creator->dumpable;
-            record->personality = creator->personality;
-            record->nice = thread->nice; // the creating thread's (copy_process)
-            record->ioprio = thread->ioprio; // copy_io: the creating thread's
+            record->sched = sched_forked(thread->sched); // the creating thread's (copy_process)
+            record->personality = thread->personality;
             memcpy(record->cgroup, thread->cgroup, sizeof(record->cgroup)); // cgroup_fork
-            record->affinity = thread->affinity; // dup_user_cpus_ptr
             record->rlimits_set = creator->rlimits_set;
             memcpy(record->rlimits, creator->rlimits, sizeof(record->rlimits));
             memcpy(record->comm, creator->comm, sizeof(record->comm));
@@ -1026,10 +1066,9 @@ int32_t kernel_ptable_add_thread(KernelProcessTable *table, int32_t tgid, int32_
         if (ns) ++ns->references;
         memcpy(record->ns_pid, ids, sizeof(ids));
         memcpy(record->comm, process->comm, sizeof(record->comm));
-        record->nice = creator->nice; // the creating thread's (copy_process)
-        record->ioprio = creator->ioprio; // copy_io
+        record->sched = sched_forked(creator->sched); // the creating thread's (copy_process)
+        record->personality = creator->personality;
         memcpy(record->cgroup, creator->cgroup, sizeof(record->cgroup)); // cgroup_fork
-        record->affinity = creator->affinity; // dup_user_cpus_ptr
     }
     unlock(table);
     return tid;
@@ -1673,6 +1712,34 @@ static int32_t surviving_thread(KernelPidTable *records, int32_t pid) {
     return first ? first->id : pid;
 }
 
+// Child process `child` lost the thread that made it, of process `from` whose real uid is `uid`,
+// which ended: each of the child's threads that asked for a parent death signal has it sent to the
+// process (Linux's forget_original_parent, on every such end, the thread a child moves to
+// included).
+static void parent_died(KernelPidTable *records, Notices *notices, const KernelPidRecord *child, int32_t from,
+                        uint32_t uid) {
+    if (child->state == KERNEL_PID_ZOMBIE) return;
+    for (unsigned index = 0; index < used_slots(records); ++index) {
+        KernelPidRecord *thread = &records->records[index];
+        if (thread->state == KERNEL_PID_FREE || thread->tgid != child->id || !thread->pdeath_signal) continue;
+        // A second end before the first is sent sends one: a signal pending twice is pending once.
+        thread->pdeath_pending = 1;
+        thread->pdeath_from = from;
+        thread->pdeath_uid = uid;
+        notices->parent_deaths = 1;
+    }
+}
+
+int kernel_ptable_pdeath_signal(KernelProcessTable *table, int32_t tid, int signal) {
+    if (signal < -1 || signal > KERNEL_PDEATH_SIGNAL_MAX) return -LINUX_EINVAL;
+    lock(table);
+    KernelPidRecord *record = find(table->records, tid);
+    int result = record ? (signal < 0 ? record->pdeath_signal : 0) : -LINUX_ESRCH;
+    if (record && signal >= 0) record->pdeath_signal = (uint8_t)signal;
+    unlock(table);
+    return result;
+}
+
 void kernel_ptable_remove_thread(KernelProcessTable *table, int32_t tid) {
     kernel_ptable_remove_thread_status(table, tid, 0);
 }
@@ -1684,6 +1751,7 @@ void kernel_ptable_remove_thread_status(KernelProcessTable *table, int32_t tid, 
     KernelPidRecord *record = find(records, tid);
     if (record) {
         int32_t pid = record->tgid;
+        uint32_t uid = record->cred.uid; // the sender of its children's parent death signals
         detach_tracees(table, &notices, tid, 0); // the thread traced them, not its process
         trace_ends(records, &notices, record, 0);
         if (record->kind == KERNEL_PID_THREAD && !thread_exit_traced(table, &notices, record, status))
@@ -1695,6 +1763,7 @@ void kernel_ptable_remove_thread_status(KernelProcessTable *table, int32_t tid, 
             if (child->parent != pid || wait_parent_tid(child) != tid || next == tid) continue;
             child->parent_tid = next == pid ? 0 : next;
             moved = 1;
+            parent_died(records, &notices, child, pid, uid);
         }
         if (moved) wake_parent(records, &notices, pid);
     }
@@ -1792,6 +1861,10 @@ int32_t kernel_ptable_exec(KernelProcessTable *table, int32_t pid, int32_t tid, 
             thread->cred.user_namespace = 0;
             thread->cred.group_list = 0;
             thread->cred.ngroups = 0;
+            // The thread that called execve goes on as the first one (de_thread): its own scheduling
+            // and personality, not the old first thread's.
+            process->sched = thread->sched;
+            process->personality = thread->personality;
             // Move ptrace state from the execing non-leader thread to the leader (pid), as Linux's
             // de_thread() moves ptracer/ptrace onto the surviving group leader.
             KernelPtraceRecord *leader_trace = trace_at(records, process);
@@ -1821,6 +1894,9 @@ int32_t kernel_ptable_exec(KernelProcessTable *table, int32_t pid, int32_t tid, 
         process->exit_signal = LINUX_SIGCHLD;
         process->flags |= KERNEL_PID_EXECED;
         __atomic_store_n(&process->robust_list, 0, __ATOMIC_RELAXED); // the old program's
+        // The ELF loader's SET_PERSONALITY (x86-64 and AArch64 alike): no READ_IMPLIES_EXEC from the
+        // old program; the rest of the persona goes on.
+        process->personality &= ~(uint32_t)KERNEL_PER_READ_IMPLIES_EXEC;
         // Linux's begin_new_exec: dumpable again, unless the program runs with another identity
         // than its caller's (kernel_ptable_set_cred clears it as the credentials change after).
         process->dumpable = process->cred.euid == process->cred.uid && process->cred.egid == process->cred.gid;
@@ -1861,7 +1937,7 @@ static int may_access_rlimit(const KernelCredentials *caller, const KernelCreden
 int kernel_ptable_rlimit(KernelProcessTable *table, int32_t caller_pid, const KernelCredentials *caller_cred,
                          int32_t target_pid, uint32_t resource, const uint64_t limit[2], uint64_t old[2],
                          uint64_t default_stack, uint64_t default_nofile, uint64_t max_nofile) {
-    enum { RLIMIT_STACK_ = 3, RLIMIT_CORE_ = 4, RLIMIT_NOFILE_ = 7, RLIM_NLIMITS_ = 16 };
+    enum { RLIMIT_STACK_ = 3, RLIMIT_CORE_ = 4, RLIMIT_NOFILE_ = 7, RLIMIT_MSGQUEUE_ = 12, RLIM_NLIMITS_ = 16 };
     if (resource >= RLIM_NLIMITS_ || target_pid < 0) return -LINUX_EINVAL;
     int32_t pid = target_pid ? target_pid : caller_pid;
     lock(table);
@@ -1885,6 +1961,8 @@ int kernel_ptable_rlimit(KernelProcessTable *table, int32_t caller_pid, const Ke
         } else if (resource == RLIMIT_NOFILE_) {
             cur[0] = default_nofile;
             cur[1] = max_nofile;
+        } else if (resource == RLIMIT_MSGQUEUE_) {
+            cur[0] = cur[1] = 819200; // Linux's MQ_BYTES_MAX: the bytes a user's queues may take
         } else {
             cur[0] = cur[1] = UINT64_MAX;
         }
@@ -1929,6 +2007,13 @@ static int priority_matches(KernelPidTable *records, const KernelPidRecord *p, i
     }
 }
 
+// Linux's can_nice: a nice value below the thread's own takes room under its RLIMIT_NICE (20 - nice).
+static int nice_allowed(KernelPidTable *records, const KernelPidRecord *p, int nice) {
+    const KernelPidRecord *group = priority_group(records, p);
+    uint64_t limit = group && (group->rlimits_set & (1u << RLIMIT_NICE_)) ? group->rlimits[RLIMIT_NICE_][0] : 0;
+    return nice >= p->sched.nice || (uint64_t)(20 - nice) <= limit;
+}
+
 // `who` 0: the caller's thread, group or real uid. -ESRCH without a caller.
 static int priority_who(KernelPidTable *records, int32_t caller_tid, int which, int32_t *who) {
     if (*who) return 0;
@@ -1948,7 +2033,7 @@ int kernel_ptable_getpriority(KernelProcessTable *table, int32_t caller_tid, int
     for (size_t i = 0; !error && i < KERNEL_PID_SLOTS; ++i) {
         const KernelPidRecord *p = &table->records->records[i];
         if (!priority_matches(table->records, p, which, who)) continue;
-        if (!found || p->nice < best) best = p->nice;
+        if (!found || p->sched.nice < best) best = p->sched.nice;
         found = 1;
     }
     unlock(table);
@@ -1973,87 +2058,128 @@ int kernel_ptable_setpriority(KernelProcessTable *table, int32_t caller_tid, con
             error = -LINUX_EPERM;
             continue;
         }
-        // can_nice: lowering it takes CAP_SYS_NICE or room under the thread's RLIMIT_NICE (20 - nice).
-        const KernelPidRecord *group = priority_group(table->records, p);
-        uint64_t limit = group && (group->rlimits_set & (1u << RLIMIT_NICE_)) ? group->rlimits[RLIMIT_NICE_][0] : 0;
-        if (!cap_nice && nice < p->nice && (uint64_t)(20 - nice) > limit) {
+        // can_nice: lowering it takes CAP_SYS_NICE or room under the thread's RLIMIT_NICE.
+        if (!cap_nice && !nice_allowed(table->records, p, nice)) {
             error = -LINUX_EACCES;
             continue;
         }
-        p->nice = (int8_t)nice;
+        p->sched.nice = (int8_t)nice;
     }
     unlock(table);
     return error ? error : found ? 0 : -LINUX_ESRCH;
 }
 
-// I/O priority (ioprio_set / ioprio_get, Linux's block/ioprio.c), per thread as Linux's
-// io_context: IOPRIO_WHO_PROCESS (1) names a thread by its tid, IOPRIO_WHO_PGRP (2) every thread of
-// a process group, IOPRIO_WHO_USER (3) every thread whose real uid is the one named; 0 is the
-// caller's. A value is the class in bits 13-15 and the level in bits 0-2.
-enum { IOPRIO_CLASS_SHIFT = 13, IOPRIO_CLASS_NONE = 0, IOPRIO_CLASS_RT = 1, IOPRIO_CLASS_BE = 2,
-       IOPRIO_CLASS_IDLE = 3 };
-
-static int ioprio_which(int which) { return which >= 1 && which <= 3 ? which - 1 : -1; } // as PRIO_*
-
-// The priority a thread has in effect: what it set, or for NONE the best-effort class at the level
-// of its nice value (__get_task_ioprio; the instance has no real-time scheduling policy).
-static int ioprio_effective(const KernelPidRecord *p) {
-    if ((p->ioprio >> IOPRIO_CLASS_SHIFT) != IOPRIO_CLASS_NONE) return p->ioprio;
-    return IOPRIO_CLASS_BE << IOPRIO_CLASS_SHIFT | (p->nice + 20) / 5;
+// The task `visible` names in the pid namespace of `caller_tid`, a zombie included; the caller for
+// 0. What the scheduling calls act on, and what a pid names wherever Linux asks find_get_pid.
+static KernelPidRecord *sched_target(KernelPidTable *records, int32_t caller_tid, int32_t visible) {
+    if (visible < 0) return NULL;
+    if (!visible) return find(records, caller_tid);
+    return find(records, pidns_resolve(records, pidns_for(records, caller_tid), visible));
 }
 
-int kernel_ptable_ioprio_get(KernelProcessTable *table, int32_t caller_tid, int which, int32_t who) {
-    int kind = ioprio_which(which);
-    if (kind < 0) return -LINUX_EINVAL;
+int kernel_ptable_task_exists(KernelProcessTable *table, int32_t caller_tid, int32_t visible) {
     lock(table);
-    int error = priority_who(table->records, caller_tid, kind, &who);
-    int result = -LINUX_ESRCH;
-    for (size_t i = 0; !error && i < KERNEL_PID_SLOTS; ++i) {
-        const KernelPidRecord *p = &table->records->records[i];
-        if (!priority_matches(table->records, p, kind, who)) continue;
-        // One thread's as it was set (get_task_raw_ioprio); the best of a group's or a user's.
-        int value = kind == 0 ? p->ioprio : ioprio_effective(p);
-        result = result == -LINUX_ESRCH || value < result ? value : result;
-    }
+    int found = visible > 0 && sched_target(table->records, caller_tid, visible) != NULL;
     unlock(table);
-    return error ? error : result;
+    return found;
 }
 
-int kernel_ptable_ioprio_set(KernelProcessTable *table, int32_t caller_tid, const KernelCredentials *caller_cred,
-                             int which, int32_t who, int value) {
-    // ioprio_check_cap: the class and level a thread may have.
-    int class = (value >> IOPRIO_CLASS_SHIFT) & 7, level = value & 7;
-    int cap_nice = !caller_cred || kernel_cred_capable(caller_cred, KERNEL_CAP_SYS_NICE);
-    switch (class) {
-    case IOPRIO_CLASS_RT:
-        if (!cap_nice && !kernel_cred_capable(caller_cred, KERNEL_CAP_SYS_ADMIN)) return -LINUX_EPERM;
-        break;
-    case IOPRIO_CLASS_BE:
-    case IOPRIO_CLASS_IDLE: break;
-    case IOPRIO_CLASS_NONE:
-        if (level) return -LINUX_EINVAL;
-        break;
-    default: return -LINUX_EINVAL;
-    }
-    int kind = ioprio_which(which);
-    if (kind < 0) return -LINUX_EINVAL;
+int kernel_ptable_get_sched(KernelProcessTable *table, int32_t caller_tid, int32_t tid, KernelPidSched *out) {
     lock(table);
-    int error = priority_who(table->records, caller_tid, kind, &who);
-    int found = 0;
-    for (size_t i = 0; !error && i < KERNEL_PID_SLOTS; ++i) {
-        KernelPidRecord *p = &table->records->records[i];
-        if (!priority_matches(table->records, p, kind, who)) continue;
-        found = 1;
-        // set_task_ioprio: the thread's real uid is the caller's real or effective uid, or
-        // CAP_SYS_NICE; the first thread refused ends the call.
-        if (!cap_nice && p->cred.uid != caller_cred->euid && p->cred.uid != caller_cred->uid) {
-            error = -LINUX_EPERM;
-            break;
+    const KernelPidRecord *target = sched_target(table->records, caller_tid, tid);
+    if (target) *out = target->sched;
+    unlock(table);
+    return target ? 0 : -LINUX_ESRCH;
+}
+
+static int sched_permitted(KernelPidTable *records, const KernelCredentials *caller, const KernelPidRecord *target,
+                           const KernelPidSched *want, unsigned fields) {
+    if (!caller || kernel_cred_capable(caller, KERNEL_CAP_SYS_NICE)) return 0;
+    const KernelPidSched *now = &target->sched;
+    if ((fields & ~KERNEL_SCHED_SET_IOPRIO) && caller->euid != target->cred.uid && caller->euid != target->cred.euid)
+        return -LINUX_EPERM;
+    if ((fields & KERNEL_SCHED_SET_IOPRIO) && target->cred.uid != caller->euid && target->cred.uid != caller->uid)
+        return -LINUX_EPERM;
+    if (fields & KERNEL_SCHED_SET_POLICY) {
+        if (want->policy == KERNEL_SCHED_FIFO || want->policy == KERNEL_SCHED_RR) return -LINUX_EPERM;
+        if (now->policy == KERNEL_SCHED_IDLE && want->policy != KERNEL_SCHED_IDLE) return -LINUX_EPERM;
+        if (now->reset_on_fork && !want->reset_on_fork) return -LINUX_EPERM;
+    }
+    if ((fields & KERNEL_SCHED_SET_NICE) && !nice_allowed(records, target, want->nice)) return -LINUX_EPERM;
+    return 0;
+}
+
+int kernel_ptable_set_sched(KernelProcessTable *table, int32_t caller_tid, const KernelCredentials *caller,
+                            int32_t tid, const KernelPidSched *want, unsigned fields) {
+    lock(table);
+    KernelPidRecord *target = sched_target(table->records, caller_tid, tid);
+    int result = target ? sched_permitted(table->records, caller, target, want, fields) : -LINUX_ESRCH;
+    if (!result) {
+        KernelPidSched *sched = &target->sched;
+        if (fields & KERNEL_SCHED_SET_CPUS) sched->cpus = want->cpus;
+        if (fields & KERNEL_SCHED_SET_POLICY) {
+            sched->policy = want->policy;
+            sched->priority = want->priority;
+            sched->reset_on_fork = want->reset_on_fork;
         }
-        p->ioprio = (uint16_t)value;
+        if (fields & KERNEL_SCHED_SET_NICE) sched->nice = want->nice;
+        if (fields & KERNEL_SCHED_SET_IOPRIO) sched->ioprio = want->ioprio;
     }
     unlock(table);
-    return error ? error : found ? 0 : -LINUX_ESRCH;
+    return result;
+}
+
+int kernel_ptable_inherit_thread(KernelProcessTable *table, int32_t child, int32_t creator) {
+    lock(table);
+    KernelPidRecord *record = find(table->records, child);
+    const KernelPidRecord *from = find(table->records, creator);
+    if (record && from) {
+        record->sched = sched_forked(from->sched);
+        record->personality = from->personality;
+    }
+    unlock(table);
+    return record && from ? 0 : -LINUX_ESRCH;
+}
+
+int64_t kernel_ptable_personality(KernelProcessTable *table, int32_t tid, uint32_t persona) {
+    lock(table);
+    KernelPidRecord *record = find(table->records, tid);
+    int64_t result = record ? (int64_t)record->personality : -LINUX_ESRCH;
+    if (record && persona != UINT32_MAX) record->personality = persona;
+    unlock(table);
+    return result;
+}
+
+// The I/O priority a thread has in effect: what it set, or for the class NONE the best-effort class
+// at the level of its nice value (Linux's __get_task_ioprio; the instance runs no real-time class
+// on I/O). A value is the class in bits 13-15 and the level in bits 0-2.
+static int ioprio_effective(const KernelPidRecord *p) {
+    enum { CLASS_SHIFT = 13, CLASS_BE = 2 };
+    if (p->sched.ioprio >> CLASS_SHIFT) return p->sched.ioprio;
+    return CLASS_BE << CLASS_SHIFT | (p->sched.nice + 20) / 5;
+}
+
+int kernel_ptable_ioprio(KernelProcessTable *table, int32_t caller_tid, const KernelCredentials *caller, int which,
+                         int32_t who, int set) {
+    if (which < 0 || which > 2 || who < 0) return -LINUX_EINVAL;
+    lock(table);
+    int result = priority_who(table->records, caller_tid, which, &who);
+    int found = 0, best = 0;
+    for (unsigned i = 0; !result && i < used_slots(table->records); ++i) {
+        KernelPidRecord *p = &table->records->records[i];
+        if (!priority_matches(table->records, p, which, who)) continue;
+        KernelPidSched want = {.ioprio = (uint16_t)set};
+        // One thread's as it was set (get_task_raw_ioprio); the best in effect of a group's or a user's.
+        int value = which == 0 ? p->sched.ioprio : ioprio_effective(p);
+        if (set < 0) best = found ? (value < best ? value : best) : value;
+        else result = sched_permitted(table->records, caller, p, &want, KERNEL_SCHED_SET_IOPRIO);
+        if (set >= 0 && !result) p->sched.ioprio = (uint16_t)set;
+        found = 1;
+    }
+    unlock(table);
+    if (result) return result;
+    if (!found) return -LINUX_ESRCH;
+    return set < 0 ? best : 0;
 }
 
 // An open /proc/TID file refers to one task allocation. Threads observe their
@@ -2081,15 +2207,6 @@ int kernel_ptable_dumpable(KernelProcessTable *table, int32_t pid, int set) {
     KernelPidRecord *process = live_process(table->records, pid);
     if (process && set >= 0) process->dumpable = (uint32_t)set;
     int result = process ? (int)process->dumpable : -LINUX_ESRCH;
-    unlock(table);
-    return result;
-}
-
-int64_t kernel_ptable_personality(KernelProcessTable *table, int32_t pid, uint32_t set) {
-    lock(table);
-    KernelPidRecord *process = live_process(table->records, pid);
-    int64_t result = process ? (int64_t)process->personality : -LINUX_ESRCH;
-    if (process && set != UINT32_MAX) process->personality = set;
     unlock(table);
     return result;
 }
@@ -2860,6 +2977,7 @@ static void end_process(KernelProcessTable *table, KernelPidRecord *process, int
     unsigned group_count = 0;
     FOR_EACH_PROCESS(records, child) {
         if (child->parent != process->id) continue;
+        parent_died(records, notices, child, process->id, process->cred.uid);
         child->parent = reaper;
         child->parent_tid = reaper_tid == reaper ? 0 : reaper_tid;
         // The process doing the adopting has not agreed to the old parent's exit signal.
@@ -4273,9 +4391,9 @@ int kernel_ptable_ns_file_relative_locked(KernelProcessTable *table, const Kerne
             return ns_file_open(table, &relative, id);
         }
         relative.target = ns ? ns->owner : 0;
-    } else if (file->kind == KERNEL_MOUNTNS_HANDLE) {
+    } else if (file->kind == KERNEL_MOUNTNS_HANDLE || file->kind == KERNEL_INITNS_HANDLE) {
         if (parent) return -LINUX_EINVAL;
-        relative.target = 0; // mount namespaces are owned by the initial user namespace
+        relative.target = 0; // these namespaces are owned by the initial user namespace
     } else {
         const KernelUserNamespace *ns = kernel_userns_find(store, file->target);
         if (!ns) return -LINUX_EPERM;
@@ -4297,9 +4415,12 @@ int kernel_ptable_open_userns_file(KernelProcessTable *table, int32_t pid, const
         file.uid = record->cred.euid;
         file.gid = record->cred.egid;
         result = 0;
-        if (file.kind == KERNEL_USERNS_HANDLE || file.kind == KERNEL_PIDNS_HANDLE || file.kind == KERNEL_MOUNTNS_HANDLE) {
+        if (file.kind == KERNEL_USERNS_HANDLE || file.kind == KERNEL_PIDNS_HANDLE || file.kind == KERNEL_MOUNTNS_HANDLE ||
+            file.kind == KERNEL_INITNS_HANDLE) {
             result = userns_target(table, record, &file.opener);
-            if (file.kind == KERNEL_PIDNS_HANDLE) {
+            if (file.kind == KERNEL_INITNS_HANDLE) {
+                file.target = 0; // its inode the caller gave
+            } else if (file.kind == KERNEL_PIDNS_HANDLE) {
                 file.target = 0;
                 file.pid_target = record->pid_namespace;
                 file.ino = kernel_pidns_ino(file.pid_target);
@@ -4309,7 +4430,16 @@ int kernel_ptable_open_userns_file(KernelProcessTable *table, int32_t pid, const
             } else file.ino = kernel_userns_ino(file.target);
             file.uid = file.gid = 0;
         }
-        if (!result && ((file.flags & KOPEN_ACCMODE) != KOPEN_RDONLY || (file.flags & KOPEN_TRUNC)))
+        int writes = (file.flags & KOPEN_ACCMODE) != KOPEN_RDONLY || (file.flags & KOPEN_TRUNC);
+        if (file.kind == KERNEL_USERNS_MAX_USER_NAMESPACES) {
+            // The limit of the namespace the opener is in, which only CAP_SYS_RESOURCE there changes
+            // (Linux's set_permissions for the user namespace's sysctls).
+            file.target = file.opener.user_namespace;
+            file.uid = file.gid = 0;
+            if (writes && !kernel_userns_capable(&table->records->user_namespaces, &file.opener, file.target,
+                                                 KERNEL_CAP_SYS_RESOURCE))
+                result = -LINUX_EACCES;
+        } else if (!result && writes)
             result = kernel_cred_permission(&file.opener, 0100644u, file.uid, file.gid, KERNEL_MAY_WRITE);
         if (!result && file.kind == KERNEL_USERNS_SETGROUPS && (file.flags & KOPEN_ACCMODE) != KOPEN_RDONLY &&
             !kernel_userns_capable(&table->records->user_namespaces, &file.opener, file.target, KERNEL_CAP_SYS_ADMIN))
@@ -4320,7 +4450,7 @@ int kernel_ptable_open_userns_file(KernelProcessTable *table, int32_t pid, const
     return result;
 }
 
-int kernel_ptable_set_cred(KernelProcessTable *table, int32_t id, const KernelCredentials *cred) {
+static int put_cred(KernelProcessTable *table, int32_t id, const KernelCredentials *cred, int change) {
     lock(table);
     KernelPidRecord *record = find(table->records, id);
     int result = record ? 0 : -LINUX_ESRCH;
@@ -4331,10 +4461,12 @@ int kernel_ptable_set_cred(KernelProcessTable *table, int32_t id, const KernelCr
         // no longer dumpable (suid_dumpable, 0).
         const KernelCredentials *old = &record->cred;
         KernelPidRecord *process = live_process(table->records, record->tgid);
-        if (process && (old->euid != cred->euid || old->egid != cred->egid || old->fsuid != cred->fsuid ||
+        if (change && process && (old->euid != cred->euid || old->egid != cred->egid || old->fsuid != cred->fsuid ||
                         old->fsgid != cred->fsgid || old->user_namespace != cred->user_namespace ||
-                        (cred->cap_permitted & ~old->cap_permitted)))
+                        (cred->cap_permitted & ~old->cap_permitted))) {
             process->dumpable = 0;
+            record->pdeath_signal = 0; // and has no parent death signal (commit_creds)
+        }
         if (old->user_namespace != cred->user_namespace)
             kernel_userns_release(&table->records->user_namespaces, old->user_namespace);
         if (old->group_list != cred->group_list) {
@@ -4376,6 +4508,14 @@ int64_t kernel_ptable_cred_groups(KernelProcessTable *table, int32_t id, uint32_
     }
     unlock(table);
     return result;
+}
+
+int kernel_ptable_set_cred(KernelProcessTable *table, int32_t id, const KernelCredentials *cred) {
+    return put_cred(table, id, cred, 1);
+}
+
+int kernel_ptable_establish_cred(KernelProcessTable *table, int32_t id, const KernelCredentials *cred) {
+    return put_cred(table, id, cred, 0);
 }
 
 void kernel_ptable_set_identity(KernelProcessTable *table, const KernelIdentity *identity) {
@@ -4560,30 +4700,6 @@ int kernel_ptable_cgroup_attach(KernelProcessTable *table, int32_t caller, int32
     }
     unlock(table);
     return error;
-}
-
-int kernel_ptable_affinity(KernelProcessTable *table, int32_t caller_tid, const KernelCredentials *cred,
-                           int32_t target, int32_t *tid, uint64_t *mask) {
-    KernelPidTable *records = table->records;
-    lock(table);
-    const KernelPidRecord *caller = find(records, caller_tid);
-    int32_t id = !target ? caller_tid
-                         : caller ? pidns_resolve(records, pidns_find(records, caller->pid_namespace), target) : 0;
-    const KernelPidRecord *thread = id > 0 ? find(records, id) : NULL;
-    int error = thread && thread->state != KERNEL_PID_FREE && caller ? 0 : -LINUX_ESRCH;
-    if (!error && cred && cred->euid != thread->cred.euid && cred->euid != thread->cred.uid &&
-        !kernel_cred_capable(cred, KERNEL_CAP_SYS_NICE))
-        error = -LINUX_EPERM;
-    if (!error) *tid = thread->id, *mask = thread->affinity;
-    unlock(table);
-    return error;
-}
-
-void kernel_ptable_set_affinity(KernelProcessTable *table, int32_t tid, uint64_t mask) {
-    lock(table);
-    KernelPidRecord *thread = find(table->records, tid);
-    if (thread && thread->state != KERNEL_PID_FREE) thread->affinity = mask;
-    unlock(table);
 }
 
 uint16_t kernel_ptable_cgroup_of(KernelProcessTable *table, int32_t tid, unsigned hierarchy) {

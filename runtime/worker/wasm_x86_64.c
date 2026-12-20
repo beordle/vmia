@@ -3475,7 +3475,7 @@ static int32_t native_wasm_spawn_thread_impl(uint32_t proc, uint32_t clear_child
         kernel_lock_release(task);
         return id;
     }
-    int error = kernel_ptable_set_cred(table, id, kernel_task_cred(task));
+    int error = kernel_ptable_establish_cred(table, id, kernel_task_cred(task));
     if (error) {
         kernel_ptable_remove_thread(table, id);
         kernel_lock_release(task);

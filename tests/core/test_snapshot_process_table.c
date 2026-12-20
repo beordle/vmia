@@ -61,6 +61,16 @@ static void check_oom_adjustment(void) {
     CHECK_EQ(kernel_ptable_oom_adj(&table, 2, thread.identity, &value, 1, 0), 0);
     CHECK_EQ(kernel_ptable_add_process(&table, 0, 2, SIGCHLD_, 53, 54, "child"), 3);
     CHECK_EQ(kernel_snapshot_process_table_version(records), 9);
+    // So does a personality: the old value back, and a query that changes nothing.
+    CHECK_EQ(kernel_ptable_personality(&table, 2, 0x0020000), 0);
+    CHECK_EQ(kernel_ptable_personality(&table, 2, UINT32_MAX), 0x0020000);
+    CHECK_EQ(kernel_snapshot_process_table_version(records), 10);
+    // A narrowed CPU affinity needs version 10, which carries it.
+    KernelPidSched sched = {.cpus = 5, .ioprio = 2 << 13 | 4, .policy = KERNEL_SCHED_RR, .priority = 9,
+                            .reset_on_fork = 1, .nice = -20};
+    CHECK_EQ(kernel_ptable_set_sched(&table, 2, NULL, 0, &sched, KERNEL_SCHED_SET_CPUS | KERNEL_SCHED_SET_POLICY |
+                                                              KERNEL_SCHED_SET_NICE | KERNEL_SCHED_SET_IOPRIO), 0);
+    CHECK_EQ(kernel_snapshot_process_table_version(records), 10);
 
     Stream stream = {0};
     SnapshotWriter writer;
@@ -75,7 +85,7 @@ static void check_oom_adjustment(void) {
     CHECK_EQ(snapshot_reader_init(&reader, stream.data, stream.size), 0);
     CHECK_EQ(snapshot_next(&reader, &type, &flags, &payload), 1);
     int error;
-    KernelPidTable *back = read_payload(payload.data, payload.size, 9, &error);
+    KernelPidTable *back = read_payload(payload.data, payload.size, 10, &error);
     CHECK_EQ(error, 0);
     KernelProcessTable restored;
     kernel_ptable_attach(&restored, back, NULL, NULL);
@@ -85,6 +95,15 @@ static void check_oom_adjustment(void) {
         CHECK_EQ(process.oom_score_adj, 500);
         CHECK_EQ(process.oom_score_adj_min, -800);
     }
+    KernelPidSched back_sched;
+    CHECK_EQ(kernel_ptable_get_sched(&restored, 2, 0, &back_sched), 0);
+    CHECK_EQ(back_sched.cpus, 5u);
+    CHECK_EQ(back_sched.ioprio, 2 << 13 | 4);
+    CHECK_EQ(back_sched.policy, KERNEL_SCHED_RR);
+    CHECK_EQ(back_sched.priority, 9);
+    CHECK_EQ(back_sched.reset_on_fork, 1);
+    CHECK_EQ(back_sched.nice, -20);
+    CHECK_EQ(kernel_ptable_personality(&restored, 2, UINT32_MAX), 0x0020000);
     free(back);
     free(stream.data);
     free(records);

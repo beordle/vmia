@@ -83,27 +83,22 @@ int kernel_cred_darwin_system_info(const KernelTask *task, const char *type) {
     return kernel_ptable_darwin_sandbox_info(kernel_cred_table(task->process), task->process->pid, type);
 }
 
-void kernel_cred_commit(KernelTask *task, const KernelCredentials *cred) {
+static void put(KernelTask *task, const KernelCredentials *cred, int change) {
     KernelProcessTable *table = kernel_process_table(task->process);
-    if (table && task->tid > 0) kernel_ptable_set_cred(table, task->tid, cred);
+    if (table && task->tid > 0)
+        (change ? kernel_ptable_set_cred : kernel_ptable_establish_cred)(table, task->tid, cred);
     task->cred = *cred;
     task->has_cred = 1;
 }
 
-void kernel_cred_begin(KernelTask *task, const KernelCredentials *cred) {
-    kernel_cred_commit(task, cred);
-    // Not a change of identity (which kernel_ptable_set_cred takes it for, coming from the record's
-    // root): its program is as one a launcher with these credentials ran, dumpable unless they are
-    // set-ID ones, as Linux's begin_new_exec makes it.
-    KernelProcessTable *table = kernel_process_table(task->process);
-    if (table && task->process->pid > 0)
-        kernel_ptable_dumpable(table, task->process->pid, cred->euid == cred->uid && cred->egid == cred->gid);
-}
+void kernel_cred_commit(KernelTask *task, const KernelCredentials *cred) { put(task, cred, 1); }
+
+void kernel_cred_establish(KernelTask *task, const KernelCredentials *cred) { put(task, cred, 0); }
 
 void kernel_cred_start(KernelTask *task) {
     KernelProcessTable *table = kernel_process_table(task->process);
     if (table) kernel_ptable_set_identity(table, kernel_identity());
-    kernel_cred_begin(task, kernel_cred_initial());
+    kernel_cred_establish(task, kernel_cred_initial());
 }
 
 void kernel_cred_adopt(KernelTask *task) {
@@ -165,7 +160,7 @@ static int root_owns(const KernelTask *task, uint32_t rootid) {
 }
 
 int kernel_cred_file_caps(KernelTask *task, const void *value, size_t size, KernelFileCaps *out) {
-    int error = kernel_file_caps_decode(value, size, out);
+    int error = kernel_fcaps_read(value, size, out);
     if (error) return error;
     return root_owns(task, out->rootid);
 }
@@ -179,18 +174,15 @@ static int may_set_caps(KernelTask *task, const KernelStat *file) {
 }
 
 int kernel_cred_file_caps_set(KernelTask *task, const KernelStat *file, unsigned char *value, size_t *size) {
-    if (!kernel_file_caps_settable(value, *size)) return -LINUX_EINVAL;
+    KernelFileCaps caps;
+    if (kernel_fcaps_decode(value, *size, &caps)) return -LINUX_EINVAL;
     if (!may_set_caps(task, file)) return -LINUX_EPERM;
     // The initial user namespace's root writes revision 2 as it is.
-    if (*size == KERNEL_FILE_CAPS_SIZE_2 && !kernel_task_cred(task)->user_namespace) return 0;
-    KernelFileCaps caps;
-    if (kernel_file_caps_decode(value, *size, &caps)) return -LINUX_EINVAL;
+    if (*size == KERNEL_FCAPS_SIZE_V2 && !kernel_task_cred(task)->user_namespace) return 0;
     // The rootid the caller names (0 for revision 2) is its namespace's: the file keeps it canonical.
     uint32_t rootid = kernel_cred_canonical_id(task, KERNEL_UID_MAP, caps.rootid);
     if (rootid == UINT32_MAX) return -LINUX_EINVAL;
-    caps.revision = KERNEL_VFS_CAP_REVISION_3;
-    caps.rootid = rootid;
-    *size = kernel_file_caps_encode(&caps, value);
+    *size = kernel_fcaps_encode(&caps, 0, rootid, value);
     return 0;
 }
 
@@ -200,19 +192,13 @@ int kernel_cred_file_caps_remove(KernelTask *task, const KernelStat *file) {
 
 int64_t kernel_cred_file_caps_get(KernelTask *task, unsigned char *value, size_t size) {
     KernelFileCaps caps;
-    if (kernel_file_caps_decode(value, size, &caps) || caps.revision == KERNEL_VFS_CAP_REVISION_1)
-        return -LINUX_EINVAL;
+    // Revision 1, or no revision: cap_inode_getsecurity's EINVAL.
+    if (kernel_fcaps_decode(value, size, &caps)) return -LINUX_EINVAL;
     // A root the reader maps, other than its own root, is shown as revision 3 with that uid.
     uint32_t mapped = translate_id(task, KERNEL_UID_MAP, caps.rootid, 1);
-    if (mapped != UINT32_MAX && mapped != 0) {
-        caps.revision = KERNEL_VFS_CAP_REVISION_3;
-        caps.rootid = mapped;
-        return (int64_t)kernel_file_caps_encode(&caps, value);
-    }
+    if (mapped != UINT32_MAX && mapped != 0) return (int64_t)kernel_fcaps_encode(&caps, 0, mapped, value);
     if (!root_owns(task, caps.rootid)) return -LINUX_EOVERFLOW;
-    caps.revision = KERNEL_VFS_CAP_REVISION_2;
-    caps.rootid = 0;
-    return (int64_t)kernel_file_caps_encode(&caps, value);
+    return (int64_t)kernel_fcaps_encode(&caps, 1, 0, value);
 }
 
 // ---- Ids ------------------------------------------------------------------------------------------

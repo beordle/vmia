@@ -6,6 +6,7 @@
 #include "core/event/kernel_lock.h"
 #include "core/fd/fd_table.h"
 #include "core/fd/files.h"
+#include "core/fs/kernfs.h"
 #include "core/instance/instance.h"
 #include "core/mm/mm.h"
 #include "core/task/ptrace.h"
@@ -153,7 +154,7 @@ int64_t kernel_remote_fd_link(KernelTask *task, int32_t pid, int fd, char *out, 
 }
 
 static KernelMmAreas areas_of(const GuestMemory *memory) {
-    return memory ? (KernelMmAreas){memory->arg_start, memory->arg_end, memory->env_start, memory->env_end}
+    return memory ? (KernelMmAreas){memory->program.arg_start, memory->program.arg_end, memory->program.env_start, memory->program.env_end}
                   : (KernelMmAreas){0};
 }
 
@@ -183,14 +184,8 @@ int64_t kernel_remote_fd_list(KernelTask *task, int32_t pid, int32_t *fds, size_
 // ---- What /proc/PID shows of a process -----------------------------------------------------------
 
 static void memory_sizes(const GuestMemory *memory, uint64_t *size, uint64_t *locked) {
-    *size = *locked = 0;
-    if (!memory) return;
-    *size = memory->stack.size;
-    for (size_t m = 0; m < memory->region_count; ++m) {
-        const GuestRegion *region = guest_region_at(memory, m);
-        *size += region->size;
-        if (region->permissions & GUEST_LOCKED) *locked += region->size;
-    }
+    *size = memory ? guest_total_vm(memory) : 0;
+    *locked = memory ? guest_locked_vm(memory) : 0;
 }
 
 // Of thread `thread`, under its process's SIGNAL locks (or by the thread itself).
@@ -227,74 +222,39 @@ int kernel_remote_task_status(KernelTask *task, int32_t pid, int32_t tid, Kernel
     return result < 0 ? (int)result : 0;
 }
 
-// Appends the record of `region` to [out + *used, out + capacity): 0 when it does not fit whole.
-static int put_map(KernelFiles *files, const GuestRegion *region, int stack, unsigned char *out, size_t capacity,
-                   size_t *used) {
-    KernelMapRecord record = {.start = region->start.value, .end = region->start.value + region->size,
-                              .offset = region->mapping.offset, .dev = region->mapping.dev,
-                              .ino = region->mapping.ino,
-                              .permissions = region->permissions & (GUEST_READ | GUEST_WRITE | GUEST_EXEC |
-                                                                    GUEST_SHARED),
-                              .flags = stack && !region->mapping.file ? KERNEL_MAP_STACK : 0};
-    char name[KERNEL_PATH_MAX];
-    if (region->mapping.file) {
-        // Named as its descriptor would be (/proc/PID/fd's links).
-        const GuestFdResource *resource = guest_file_resource(region->mapping.file);
-        int error = files ? kernel_files_describe_file(files, resource, name, sizeof(name)) : -LINUX_ENOENT;
-        if (error && resource->ops && resource->ops->describe)
-            error = resource->ops->describe(resource->metadata, name, sizeof(name));
-        if (!error) {
-            size_t length = strnlen(name, sizeof(name) - 1);
-            record.flags |= KERNEL_MAP_NAMED;
-            record.name_length = (uint16_t)length;
-        }
-    }
-    size_t size = kernel_map_record_size(&record);
-    if (capacity - *used < size) return 0;
-    memset(out + *used, 0, size);
-    memcpy(out + *used, &record, sizeof(record));
-    memcpy(out + *used + sizeof(record), name, record.name_length);
-    *used += size;
-    return 1;
-}
-
-// The records of `process`'s mappings from `cursor` on, in address order, as /proc/PID/maps lists
-// them: its stack among its regions, and the region the main thread's stack started in named so;
-// KERNEL_MAP_END after the last. Under its address space's read lock.
-static size_t encode_maps(KernelProcess *process, uint64_t cursor, unsigned char *out, size_t capacity) {
-    const GuestMemory *memory = process->memory;
-    size_t used = 0;
-    if (!memory) return 0;
-    GuestRegion stack = memory->stack;
-    for (const GuestRegion *r = guest_region_next(memory, NULL);; r = guest_region_next(memory, r)) {
-        if (stack.size && (!r || stack.start.value < r->start.value)) {
-            if (stack.start.value >= cursor && !put_map(process->files, &stack, 1, out, capacity, &used)) return used;
-            stack.size = 0;
-        }
-        if (!r) break;
-        if (r->start.value < cursor) continue;
-        int main_stack = memory->start_stack.value - r->start.value < r->size;
-        if (!put_map(process->files, r, main_stack, out, capacity, &used)) return used;
-    }
-    KernelMapRecord end = {.flags = KERNEL_MAP_END};
-    if (capacity - used >= sizeof(end)) {
-        memcpy(out + used, &end, sizeof(end));
-        used += sizeof(end);
-    }
-    return used;
-}
-
-int64_t kernel_remote_maps(KernelTask *task, int32_t pid, uint64_t cursor, void *out, size_t capacity) {
-    if (!task || !task->process) return -LINUX_ESRCH;
-    capacity &= ~(size_t)7;
-    if (pid == task->process->pid) return (int64_t)encode_maps(task->process, cursor, out, capacity);
-    if (capacity > KERNEL_TRANSFER_BLOCK) capacity = KERNEL_TRANSFER_BLOCK;
-    KernelRemoteRequest request = {.answerer = KERNEL_REMOTE_MEMORY, .op = KERNEL_REMOTE_MAPS, .target = pid,
-                                   .address = cursor, .length = capacity};
-    return kernel_remote_call(task, &request, NULL, out, capacity);
+int64_t kernel_remote_proc_file(KernelTask *task, int32_t pid, unsigned what, uint64_t offset, void *out,
+                                size_t capacity) {
+    if (!task || !out || !capacity) return -LINUX_EINVAL;
+    size_t cap = capacity < KERNEL_TRANSFER_BLOCK ? capacity : KERNEL_TRANSFER_BLOCK;
+    uint32_t kind = what;
+    KernelRemoteRequest request = {.answerer = KERNEL_REMOTE_MEMORY, .op = KERNEL_REMOTE_PROC_FILE,
+                                   .target = pid, .address = offset, .length = cap, .size = sizeof(kind)};
+    return kernel_remote_call(task, &request, &kind, out, cap);
 }
 
 // ---- The relay ----------------------------------------------------------------------------------
+
+// Bytes [request->address, + request->length) of `process`'s private /proc file, into `bytes`.
+static int64_t proc_file_piece(KernelProcess *process, const KernelRemoteRequest *request, unsigned char *bytes,
+                               size_t *out) {
+    uint32_t what;
+    if (request->size != sizeof(what)) return -LINUX_EINVAL;
+    memcpy(&what, bytes, sizeof(what));
+    char *data;
+    size_t length;
+    int error = kernel_procfs_private(process, what, &data, &length);
+    if (error) return error;
+    size_t piece = 0;
+    if (request->address < length) {
+        piece = length - (size_t)request->address;
+        if (piece > request->length) piece = (size_t)request->length;
+        if (piece > KERNEL_TRANSFER_BLOCK) piece = KERNEL_TRANSFER_BLOCK;
+        memcpy(bytes, data + request->address, piece);
+    }
+    free(data);
+    *out = piece;
+    return (int64_t)piece;
+}
 
 // The requests for the memory of process `pid`, which is the relay's: its own, or a vfork child's
 // that runs in it.
@@ -348,10 +308,8 @@ static void serve_for(KernelProcessTable *table, KernelTask *relay, int64_t host
                 out = sizeof(status);
                 result = 0;
             }
-        } else if (request.op == KERNEL_REMOTE_MAPS) {
-            size_t capacity = request.length < KERNEL_TRANSFER_BLOCK ? (size_t)request.length : KERNEL_TRANSFER_BLOCK;
-            out = encode_maps(process, request.address, bytes, capacity & ~(size_t)7);
-            result = (int64_t)out;
+        } else if (request.op == KERNEL_REMOTE_PROC_FILE) {
+            result = proc_file_piece(process, &request, bytes, &out);
         } else if (request.op == KERNEL_REMOTE_FD_LIST) {
             size_t max_n = KERNEL_TRANSFER_BLOCK / sizeof(int32_t);
             int32_t *dst = (int32_t *)bytes;

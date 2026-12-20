@@ -25,7 +25,7 @@ typedef struct {
     int32_t owner_uid;  // who mounted it (umount by a user other than root)
     uint32_t parent_id; // mountinfo id of the mount containing prefix
     uint64_t bind_node; // stable inode handle for a tmpfs bind
-    char prefix[64];    // as KernelMount.prefix
+    char prefix[KERNEL_MOUNT_PREFIX]; // as KernelMount.prefix
     unsigned char options[KERNEL_MOUNT_OPTIONS]; // the type's own, parsed
 } KernelMountRecord;
 
@@ -115,11 +115,12 @@ const KernelFsType *kernel_fs_registered_type_at(uint32_t index);
 int kernel_mount_bind_record(KernelMountRecord *record, const KernelPath *source);
 int kernel_mount_space_has_namespaces(struct Instance *instance);
 void kernel_mount_bind_cancel(struct Instance *instance, const KernelMountRecord *record);
-int kernel_mount_space_remount_bind(struct Instance *instance, uint32_t id, unsigned flags);
-// mount -o remount of record `id` in the caller's namespace, which is of type `type`: its flags become
-// `flags` (KERNEL_MOUNT_*) and its options the `size` bytes of `options`. 0 or -EINVAL.
-int kernel_mount_space_remount(struct Instance *instance, uint32_t id, uint32_t type, unsigned flags,
-                               const void *options, size_t size);
+// Gives mount `id` the flags KERNEL_MOUNT_* (mount(MS_REMOUNT)), and, unless `options` is NULL, the
+// `size` bytes of `options` as its file system's options (a procfs's, core/fs/proc_mount.c); with
+// `bind`, only a bind mount's (MS_REMOUNT | MS_BIND), and a host directory's bind stays read-only
+// (EROFS). 0, -EINVAL or -EROFS.
+int kernel_mount_space_remount(struct Instance *instance, uint32_t id, unsigned flags, int bind, const void *options,
+                               size_t size);
 
 // Adds a record (prefix, type, flags, key, owner_uid and options set; id is chosen). Returns the
 // id, -EBUSY when something is mounted at that prefix already, -ENOSPC when the table is full.

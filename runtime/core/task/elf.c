@@ -22,9 +22,9 @@ _Static_assert(sizeof(Elf32ProgramHeader) == 32, "ELF32 program header layout");
 enum { ELFCLASS32 = 1, ELFCLASS64 = 2 };
 
 // The class of the file at `bytes` (ELFCLASS32 or ELFCLASS64) and its header in the ELF64 form the
-// planner reads, or 0 for no little-endian ELF version 1 header.
+// planner reads, or 0 for no little-endian ELF header. EI_VERSION is not read, as Linux does not.
 static int read_header(const unsigned char *bytes, size_t size, ElfHeader *header) {
-    if (size < 16 || memcmp(bytes, "\177ELF", 4) || bytes[5] != 1 || bytes[6] != 1) return 0;
+    if (size < 16 || memcmp(bytes, "\177ELF", 4) || bytes[5] != 1) return 0;
     if (bytes[4] == ELFCLASS64) {
         if (size < sizeof(*header)) return 0;
         memcpy(header, bytes, sizeof(*header));
@@ -73,8 +73,6 @@ static const char *plan_segments(const unsigned char *bytes, size_t size, int cl
                                  const ElfHeader *header, ElfImage *image, int library) {
     uint64_t table_size = (uint64_t)header->phnum * header->phentsize;
     int found_phdr = 0;
-    int found_entry = 0;
-    size_t entry_size = header->machine == GUEST_AARCH64 ? 4 : 1;
     int has_dependencies = 0;
     for (size_t index = 0; index < header->phnum; ++index) {
         ElfProgramHeader segment = read_segment(bytes, header, class, index);
@@ -124,14 +122,12 @@ static const char *plan_segments(const unsigned char *bytes, size_t size, int cl
                 found_phdr = 1;
             }
         }
-        if ((permissions & GUEST_EXEC) && header->entry >= segment.vaddr) {
-            uint64_t displacement = header->entry - segment.vaddr;
-            if (displacement <= segment.filesz && segment.filesz - displacement >= entry_size)
-                found_entry = 1;
-        }
     }
-    if (!found_phdr) return "ELF program headers are outside readable PT_LOAD segments";
-    if (!library && !found_entry) return "ELF entry is outside file-backed executable bytes";
+    // A program whose program headers no PT_LOAD maps, or whose entry is not in its executable
+    // bytes, runs as on Linux (load_elf_binary): AT_PHDR is then the load bias (image->phdr stays
+    // 0), and a bad entry faults when it runs, not at execve. A library's headers are what the
+    // loader reads them from.
+    if (library && !found_phdr) return "ELF program headers are outside readable PT_LOAD segments";
     if (!library && has_dependencies && !image->interpreter)
         return "ELF dependencies without an interpreter are not supported";
     return NULL;
@@ -151,11 +147,15 @@ static const char *plan_image(const unsigned char *bytes, size_t size, GuestMach
     int class = read_header(bytes, size, &header);
     // An IA-32 file is ELFCLASS32, every other machine's ELFCLASS64.
     int expected = machine == GUEST_I386 ? ELFCLASS32 : ELFCLASS64;
-    size_t header_size = class == ELFCLASS32 ? sizeof(Elf32Header) : sizeof(ElfHeader);
     size_t segment_size = class == ELFCLASS32 ? sizeof(Elf32ProgramHeader) : sizeof(ElfProgramHeader);
-    if (class != expected || header.version != 1 ||
-        header.machine != machine || (header.type != ELF_DYN && !(fixed_allowed && header.type == ELF_EXEC)) ||
-        header.ehsize != header_size || (machine == GUEST_AARCH64 && (header.entry & 3)))
+    // What Linux's load_elf_binary checks of the header: the magic, the class and byte order this
+    // ABI has, the type and the machine. e_version, EI_VERSION and e_ehsize are not read by Linux,
+    // and a program that leaves them 0 runs. One more: an AArch64 entry that is not a whole
+    // instruction, which Linux lets fault at the first fetch, is refused here, before the
+    // translator would have to decode it.
+    if (class != expected || header.machine != machine ||
+        (header.type != ELF_DYN && !(fixed_allowed && header.type == ELF_EXEC)) ||
+        (machine == GUEST_AARCH64 && (header.entry & 3)))
         return machine == GUEST_AARCH64 ? "expected a little-endian AArch64 PIE"
                : machine == GUEST_I386  ? "expected a little-endian IA-32 executable"
                                         : "expected a little-endian x86-64 PIE";
@@ -181,7 +181,7 @@ static const char *plan_image(const unsigned char *bytes, size_t size, GuestMach
 int elf_machine(const unsigned char *bytes, size_t size, GuestMachine *machine) {
     ElfHeader header;
     int class = read_header(bytes, size, &header);
-    if (!class || header.version != 1) return -1;
+    if (!class) return -1;
     if (class == ELFCLASS64 ? header.machine != GUEST_X86_64 && header.machine != GUEST_AARCH64
                             : header.machine != GUEST_I386)
         return -1;

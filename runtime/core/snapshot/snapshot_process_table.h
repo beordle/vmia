@@ -45,7 +45,15 @@
 // Version 8 appends registered Darwin app container paths and canonical owners; version 9 the
 // processes' oom_score_adj; version 10 their personality (personality(2)).
 // No executable trust is restored with the directory restrictions.
-enum { SNAPSHOT_PROCESS_TABLE_VERSION = 10 };
+// Version 10 appends each record's scheduling (KernelPidRecord.sched: CPU affinity, I/O priority,
+// policy, real-time priority, SCHED_RESET_ON_FORK, nice) and personality, written only by a table
+// where some thread's differs from the default, so that a worker of version 9 still restores the
+// others.
+// Version 11 appends each user namespace's max_user_namespaces, the initial one's first, written
+// only by a table where one was written.
+// Version 12 appends each record's parent death signal (KernelPidRecord.pdeath_signal), written only
+// by a table where a thread has one.
+enum { SNAPSHOT_PROCESS_TABLE_VERSION = 12 };
 
 // Tables that have never held a user namespace can still be read by a version 1 worker.
 uint32_t kernel_snapshot_process_table_version(const KernelPidTable *table);

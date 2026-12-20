@@ -8,7 +8,7 @@
 # VMIA_ANDROID_RUN_OPTIONS adds options to the instance's `vmia run` (--debug shadow-perfmap, ...).
 # The instance runs with --allow-setuid, as the image expects of a kernel: its programs' file
 # capabilities count (surfaceflinger's CAP_SYS_NICE, run-as's CAP_SETUID and CAP_SETGID), and so does
-# the set-user-ID bit of /system/xbin/su (runtime/refactor/15-credentials.md, section 26).
+# the set-user-ID bit of /system/xbin/su (runtime/refactor/15-credentials.md, section 28).
 # VMIA_ANDROID_ALLOW_SETUID=0 runs it without, as on a nosuid mount.
 # The state directory it prints keeps boot.log and logcat.log; the copies of the partitions it ran
 # (about 2 GB) go when it ends, unless VMIA_ANDROID_KEEP=1.

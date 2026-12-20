@@ -11,10 +11,10 @@ record (user.vmia.owner, runtime/core/fd/owner.h; refactor/15-credentials.md), s
 user attributes on them, and the guest's lstat of a link shows root, as vmia's host files do.
 
 A file's capabilities (the tar header SCHILY.xattr.security.capability: surfaceflinger's
-CAP_SYS_NICE, run-as's CAP_SETUID and CAP_SETGID) are written as vmia's record of them
-(user.vmia.capability, runtime/host/posix/host_file.h; refactor/15-credentials.md, section 26), which
-the guest sees as security.capability and execve honors with --allow-setuid. The host's own
-security.capability is never written: they are the guest's capabilities, not the host's.
+CAP_SYS_NICE, run-as's CAP_SETUID and CAP_SETGID) go into the same record, version 3 (runtime/core/fd/
+owner.c, kernel_owner_encode; refactor/15-credentials.md, section 28), which the guest sees as
+security.capability and execve honors with --allow-setuid. The host's own security.capability is
+never written: they are the guest's capabilities, not the host's.
 """
 import os
 import struct
@@ -22,14 +22,19 @@ import sys
 import tarfile
 
 OWNER_XATTR = 'user.vmia.owner'
-CAPS_XATTR = 'user.vmia.capability'
 CAPS_HEADER = 'SCHILY.xattr.security.capability'
 FULL_MODE = 1
 
 
-def owner_record(uid, gid, mode):
-    # Version 1, every permission bit in the record (KERNEL_OWNER_FULL_MODE).
-    return struct.pack('<BBHIII', 1, FULL_MODE, 0, uid, gid, mode & 0o7777)
+def owner_record(uid, gid, mode, caps=None):
+    # Version 1, every permission bit in the record (KERNEL_OWNER_FULL_MODE); version 3 with the
+    # file's capabilities (a revision 2 or 3 value, 20 or 24 bytes): no marker type, no directory
+    # flags, the value's length, then the value in 24 bytes.
+    if not caps:
+        return struct.pack('<BBHIII', 1, FULL_MODE, 0, uid, gid, mode & 0o7777)
+    if len(caps) not in (20, 24):
+        raise ValueError(f'security.capability of {len(caps)} bytes')
+    return struct.pack('<BBHIIIIBxxxI24s', 3, FULL_MODE, 0, uid, gid, mode & 0o7777, 0, 0, len(caps), caps)
 
 
 def safe_name(name):
@@ -83,10 +88,8 @@ def main():
     # Directories last-to-first, so writing a child does not disturb a parent's times.
     for path, uid, gid, mode, mtime, caps in reversed(records):
         os.chmod(path, (mode & 0o777) | 0o200 | (0o100 if os.path.isdir(path) else 0))
-        if uid or gid or mode & 0o7000 or (mode & 0o777) != (os.lstat(path).st_mode & 0o777):
-            os.setxattr(path, OWNER_XATTR, owner_record(uid, gid, mode))
-        if caps:
-            os.setxattr(path, CAPS_XATTR, caps)
+        if caps or uid or gid or mode & 0o7000 or (mode & 0o777) != (os.lstat(path).st_mode & 0o777):
+            os.setxattr(path, OWNER_XATTR, owner_record(uid, gid, mode, caps))
         os.utime(path, (mtime, mtime))
     return 0
 
