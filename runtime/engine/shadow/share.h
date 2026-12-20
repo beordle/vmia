@@ -450,6 +450,10 @@ void shadow_share_mapped_images(ShadowShare *share, const GuestMemory *memory, u
 // Guest memory [start, start + size) changes: 1 when the engine joined a region there (it is to
 // leave sharing, and then clears its records), else 0, the records' parts there gone.
 int shadow_share_changed(ShadowShare *share, uint64_t start, uint64_t size);
+// Like shadow_share_changed, but collects the joined region numbers overlapping [start, start + size)
+// into `evicted[0..cap-1]` and removes only the overlapping records, returning the number of joined
+// regions found (> cap if too many overlapped and the caller should leave sharing instead).
+size_t shadow_share_evict_joined(ShadowShare *share, uint64_t start, uint64_t size, uint32_t *evicted, size_t cap);
 // Whether the code at `rip` may be shared, and if so its region (joined now when it was not yet:
 // all of it is mapped as it was recorded, `hint` a guest_memory_region_near hint) in *region, the
 // region's end in *end, and the engine's fingerprint numbered. 0 when it is not, or the engine does

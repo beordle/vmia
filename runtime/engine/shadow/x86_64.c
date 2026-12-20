@@ -2562,13 +2562,61 @@ static void share_quit_locked(X86ShadowSpace *engine) {
     share_leave_locked(engine, 0, 0);
 }
 
-// Guest memory [start, start + size) changes: what the records hold there goes, and the process
-// leaves sharing when it had joined one of them.
+static int region_in_list(uint32_t region, const uint32_t *list, size_t count) {
+    for (size_t i = 0; i < count; ++i)
+        if (list[i] == region) return 1;
+    return 0;
+}
+
+// Evicts only the joined shared regions in `regions[0..count-1]` without kicking the process out
+// of sharing for all other regions. Safe because shared direct branches only link within the same
+// region (share_link_locked), and share_empty_ways_locked clears all shared table entries and cells.
+static void share_evict_regions_locked(X86ShadowSpace *engine, const uint32_t *regions, size_t count,
+                                       uint64_t start, uint64_t end) {
+    X86Block *leaving = NULL;
+    for (X86Block *b = engine->all_blocks, *next; b; b = next) {
+        next = b->next_all;
+        if (!b->shared || !region_in_list(b->region, regions, count)) continue;
+        unpatch_block(engine, b);
+        X86Block **slot = &engine->buckets[block_bucket(engine, b->guest_rip)];
+        while (*slot != b) slot = &(*slot)->next_bucket;
+        __atomic_store_n(slot, b->next_bucket, __ATOMIC_RELEASE); // find_block_unlocked
+        --engine->bucketed;
+        if (b->prev_all) b->prev_all->next_all = b->next_all;
+        else engine->all_blocks = b->next_all;
+        if (b->next_all) b->next_all->prev_all = b->prev_all;
+        if (block_start(b) < end && block_start(b) + b->guest_bytes > start &&
+            (b->source = malloc(b->guest_bytes))) {
+            guest_memory_read(engine->host.memory, block_start(b), b->source, b->guest_bytes);
+            b->forgotten = 1;
+            b->next_all = engine->forgotten;
+            engine->forgotten = b;
+        } else {
+            b->next_all = leaving;
+            leaving = b;
+        }
+    }
+    share_quiet_clear(engine);
+    for (int round = 0; round < 3; ++round) {
+        share_empty_ways_locked(engine);
+        uint64_t epoch = engine->epoch;
+        __atomic_store_n(&engine->epoch, epoch + 1, __ATOMIC_RELEASE);
+        wait_for_threads_locked(engine, epoch);
+    }
+    free_blocks(engine, &leaving);
+}
+
+// Guest memory [start, start + size) changes: what the records hold there goes, and any joined
+// regions overlapping the range are evicted while keeping all other shared regions active.
 static void share_changed_locked(X86ShadowSpace *engine, uint64_t start, uint64_t size) {
-    if (!shadow_share_changed(&engine->share, start, size)) return;
+    if (engine->share.out) return;
+    uint32_t evicted[64];
+    size_t count = shadow_share_evict_joined(&engine->share, start, size, evicted, 64);
+    if (!count) return;
     uint64_t end = start + size < start ? UINT64_MAX : start + size;
     __atomic_store_n(&engine->share_x86.leaving_with_memory, 1, __ATOMIC_SEQ_CST);
-    share_leave_locked(engine, start, end);
+    if (count > 64) share_leave_locked(engine, start, end);
+    else share_evict_regions_locked(engine, evicted, count, start, end);
     __atomic_store_n(&engine->share_x86.leaving_with_memory, 0, __ATOMIC_SEQ_CST);
 }
 

@@ -181,6 +181,33 @@ int shadow_share_changed(ShadowShare *share, uint64_t start, uint64_t size) {
     return 0;
 }
 
+size_t shadow_share_evict_joined(ShadowShare *share, uint64_t start, uint64_t size, uint32_t *evicted, size_t cap) {
+    uint64_t end = start + size < start ? UINT64_MAX : start + size;
+    size_t first = record_after(share, start), last = first;
+    size_t count = 0;
+    while (last < share->record_count && share->records[last].key.start < end) {
+        uint32_t reg = share->records[last].region;
+        if (reg) {
+            if (count < cap) evicted[count] = reg;
+            ++count;
+        }
+        ++last;
+    }
+    if (!count) {
+        trim_records(share, start, end);
+        return 0;
+    }
+    if (count > cap) return count;
+    // Drop the overlapping records completely (never split a joined or content-hashed record).
+    memmove(&share->records[first], &share->records[last], (share->record_count - last) * sizeof(ShadowShareRecord));
+    share->record_count -= last - first;
+    for (size_t i = 0; i < share->record_count; ++i) {
+        share->records[i].prefilled = 0;
+        share->records[i].adopt_hits = 0;
+    }
+    return count;
+}
+
 // Joins the region of `record`: all of it is mapped as it was recorded, and it gets its number in
 // the index. 1, or 0 when it cannot be shared.
 static int join(ShadowShare *share, const GuestMemory *memory, size_t index, ShadowShareRecord *record) {
