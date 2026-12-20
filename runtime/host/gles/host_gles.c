@@ -619,6 +619,14 @@ static int exec_one(HostGles *g, GlesContext *c, uint32_t op, CmdReader *r) {
             a->export_renderbuffer(actx, name_map_get(&c->renderbuffers, rb_gid), res_id);
         return 0;
     }
+    case GLES_OP_VERTEX_ATTRIB_4F: {
+        uint32_t index;
+        float x, y, z, w;
+        if (rd_u32(r, &index) || rd_f32(r, &x) || rd_f32(r, &y) || rd_f32(r, &z) || rd_f32(r, &w))
+            return -LINUX_EINVAL;
+        if (a->vertex_attrib4f) a->vertex_attrib4f(actx, index, x, y, z, w);
+        return 0;
+    }
     default:
         return -LINUX_EINVAL;
     }

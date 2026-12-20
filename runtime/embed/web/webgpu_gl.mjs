@@ -153,6 +153,23 @@ function expandToRgba8(src, w, h, fmt) {
   return out;
 }
 
+function blendFactorOf(f) {
+  switch (f) {
+  case 0x0000: return 'zero';
+  case 0x0001: return 'one';
+  case 0x0300: return 'src';
+  case 0x0301: return 'one-minus-src';
+  case 0x0302: return 'src-alpha';
+  case 0x0303: return 'one-minus-src-alpha';
+  case 0x0304: return 'dst-alpha';
+  case 0x0305: return 'one-minus-dst-alpha';
+  case 0x0306: return 'dst';
+  case 0x0307: return 'one-minus-dst';
+  case 0x0308: return 'src-alpha-saturated';
+  default: return 'one';
+  }
+}
+
 export class WebGPUGl {
   #device;
   #adapterInfo;
@@ -208,6 +225,9 @@ export class WebGPUGl {
   #activeTexUnit = 0;
   #boundTex = new Map();    // unit -> 2D texId
   #boundTboTex = new Map(); // unit -> TBO texId
+  #constAttribs = new Map(); // loc -> {vals: Float32Array, buf: GPUBuffer}
+  #blendSrc = 0x0001; // GL_ONE
+  #blendDst = 0x0000; // GL_ZERO
   #clearColor = {r: 0, g: 0, b: 0, a: 1};
   #clearDepth = 1.0;
   #viewport = {x: 0, y: 0, w: 0, h: 0};
@@ -634,11 +654,29 @@ export class WebGPUGl {
       });
     }
 
-    // If the shader expects vertex attributes that aren't bound, skip safely instead of triggering WebGPU validation error.
+    // Provide constant generic vertex attributes (glVertexAttrib4f, default 0,0,0,1) for disabled arrays.
     const providedLocs = new Set();
     for (const s of slots) for (const attr of s.attributes) providedLocs.add(attr.shaderLocation);
     for (const reqLoc of prog.attribLocs) {
-      if (!providedLocs.has(reqLoc)) return;
+      if (providedLocs.has(reqLoc)) continue;
+      let ca = this.#constAttribs.get(reqLoc);
+      if (!ca) {
+        const vals = new Float32Array([0, 0, 0, 1]);
+        const buf = this.#device.createBuffer({
+          size: 16,
+          usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+        });
+        this.#device.queue.writeBuffer(buf, 0, vals);
+        ca = {vals, buf};
+        this.#constAttribs.set(reqLoc, ca);
+      }
+      slots.push({
+        bufferId: 0,
+        constBuf: ca.buf,
+        arrayStride: 0,
+        stepMode: 'instance',
+        attributes: [{shaderLocation: reqLoc, offset: 0, format: 'float32x4'}],
+      });
     }
 
     const depthTex = this.#ensureDepth(target);
@@ -647,7 +685,9 @@ export class WebGPUGl {
       ? ((indexType === GL.UNSIGNED_SHORT || indexType === GL.UNSIGNED_BYTE) ? 'uint16' : 'uint32')
       : undefined;
     const depthWrite = this.#depthTest && this.#depthMask && (!this.#blend || instanceCount > 1);
-    const pipeKey = `${topology}|${this.#depthTest ? 1 : 0}|${depthWrite ? 1 : 0}|${this.#blend ? 1 : 0}|${this.#cullFace ? 1 : 0}|${stripIndexFormat || ''}|${JSON.stringify(slots.map(s => [s.arrayStride, s.stepMode, s.attributes]))}`;
+    const bSrc = blendFactorOf(this.#blendSrc);
+    const bDst = blendFactorOf(this.#blendDst);
+    const pipeKey = `${topology}|${this.#depthTest ? 1 : 0}|${depthWrite ? 1 : 0}|${this.#blend ? `${bSrc}:${bDst}` : '0'}|${this.#cullFace ? 1 : 0}|${stripIndexFormat || ''}|${JSON.stringify(slots.map(s => [s.arrayStride, s.stepMode, s.attributes]))}`;
     let pipeline = prog.pipelines.get(pipeKey);
     if (!pipeline) {
       try {
@@ -664,8 +704,8 @@ export class WebGPUGl {
             targets: [{
               format: 'rgba8unorm',
               blend: this.#blend ? {
-                color: {srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add'},
-                alpha: {srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add'},
+                color: {srcFactor: bSrc, dstFactor: bDst, operation: 'add'},
+                alpha: {srcFactor: bSrc, dstFactor: bDst, operation: 'add'},
               } : undefined,
             }],
           },
@@ -751,8 +791,12 @@ export class WebGPUGl {
     }
     if (bindGroup) pass.setBindGroup(0, bindGroup, dynOffsets);
     for (let i = 0; i < slots.length; ++i) {
-      const b = this.#buffers.get(slots[i].bufferId);
-      if (b?.gpuBuffer) pass.setVertexBuffer(i, b.gpuBuffer);
+      if (slots[i].constBuf) {
+        pass.setVertexBuffer(i, slots[i].constBuf);
+      } else {
+        const b = this.#buffers.get(slots[i].bufferId);
+        if (b?.gpuBuffer) pass.setVertexBuffer(i, b.gpuBuffer);
+      }
     }
     if (indexed) {
       const eb = this.#buffers.get(this.#currentElemBuf());
@@ -881,7 +925,10 @@ export class WebGPUGl {
         else if (cap === GL.BLEND) this.#blend = false;
         else if (cap === GL.CULL_FACE) this.#cullFace = false;
       },
-      glBlendFunc: () => {},
+      glBlendFunc: (sfactor, dfactor) => {
+        this.#blendSrc = sfactor;
+        this.#blendDst = dfactor;
+      },
       glDepthFunc: () => {},
       glCullFace: () => {},
       glClearDepthf: d => { this.#clearDepth = Math.max(0, Math.min(1, d)); },
@@ -909,10 +956,15 @@ export class WebGPUGl {
         if (this.#activeEnc) this.#flushFrame();
         const ids = this.#u32(ptr, n);
         for (let i = 0; i < n; ++i) {
-          const rb = this.#renderbuffers.get(ids[i]);
+          const id = ids[i];
+          const rb = this.#renderbuffers.get(id);
           if (rb?.texture) { const old = rb.texture; this.#device.queue.onSubmittedWorkDone().then(() => old.destroy()); }
           if (rb?.depthTexture) { const old = rb.depthTexture; this.#device.queue.onSubmittedWorkDone().then(() => old.destroy()); }
-          this.#renderbuffers.delete(ids[i]);
+          this.#renderbuffers.delete(id);
+          for (const fb of this.#framebuffers.values()) {
+            if (fb.colorRb === id) fb.colorRb = 0;
+            if (fb.depthRb === id) fb.depthRb = 0;
+          }
         }
       },
       glBindRenderbuffer: (target, id) => { this.#boundRb = id; },
@@ -957,13 +1009,18 @@ export class WebGPUGl {
         this.#endPass();
         const fb = this.#framebuffers.get(this.#boundFb);
         if (fb && attachment === GL.COLOR_ATTACHMENT0) { fb.colorRb = rbId; fb.colorTex = 0; }
+        else if (fb && (attachment === 0x8D00 || attachment === 0x8D20 || attachment === 0x821A)) { fb.depthRb = rbId; fb.depthTex = 0; }
       },
       glFramebufferTexture2D: (target, attachment, textarget, texId, level) => {
         this.#endPass();
         const fb = this.#framebuffers.get(this.#boundFb);
         if (fb && attachment === GL.COLOR_ATTACHMENT0) { fb.colorTex = texId; fb.colorRb = 0; }
+        else if (fb && (attachment === 0x8D00 || attachment === 0x8D20 || attachment === 0x821A)) { fb.depthTex = texId; fb.depthRb = 0; }
       },
-      glCheckFramebufferStatus: () => (this.#currentTarget()?.texture ? GL.FRAMEBUFFER_COMPLETE : 0),
+      glCheckFramebufferStatus: () => {
+        const fb = this.#framebuffers.get(this.#boundFb);
+        return (this.#currentTarget()?.texture || (fb && (fb.depthTex || fb.depthRb))) ? GL.FRAMEBUFFER_COMPLETE : 0;
+      },
 
       // Textures
       glGenTextures: (n, outPtr) => {
@@ -978,10 +1035,15 @@ export class WebGPUGl {
         if (this.#activeEnc) this.#flushFrame();
         const ids = this.#u32(ptr, n);
         for (let i = 0; i < n; ++i) {
-          const t = this.#textures.get(ids[i]);
+          const id = ids[i];
+          const t = this.#textures.get(id);
           if (t?.texture) { const old = t.texture; this.#device.queue.onSubmittedWorkDone().then(() => old.destroy()); }
           if (t?.depthTexture) { const old = t.depthTexture; this.#device.queue.onSubmittedWorkDone().then(() => old.destroy()); }
-          this.#textures.delete(ids[i]);
+          this.#textures.delete(id);
+          for (const fb of this.#framebuffers.values()) {
+            if (fb.colorTex === id) fb.colorTex = 0;
+            if (fb.depthTex === id) fb.depthTex = 0;
+          }
         }
       },
       glActiveTexture: unit => { this.#activeTexUnit = Math.max(0, unit - GL.TEXTURE0); },
@@ -1436,6 +1498,23 @@ export class WebGPUGl {
       glVertexAttribDivisor: (idx, divisor) => {
         this.vertexAttribDivisor(idx, divisor);
       },
+      glVertexAttrib4f: (idx, x, y, z, w) => {
+        let ca = this.#constAttribs.get(idx);
+        if (!ca) {
+          const vals = new Float32Array([x, y, z, w]);
+          const buf = this.#device.createBuffer({
+            size: 16,
+            usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+          });
+          this.#device.queue.writeBuffer(buf, 0, vals);
+          this.#constAttribs.set(idx, {vals, buf});
+        } else {
+          if (ca.vals[0] === x && ca.vals[1] === y && ca.vals[2] === z && ca.vals[3] === w) return;
+          if (this.#activeEnc) this.#flushFrame();
+          ca.vals[0] = x; ca.vals[1] = y; ca.vals[2] = z; ca.vals[3] = w;
+          this.#device.queue.writeBuffer(ca.buf, 0, ca.vals);
+        }
+      },
 
       glDrawArrays: (mode, first, count) => {
         this.#executeDraw(mode, count, first, false, GL.UNSIGNED_INT, 1);
@@ -1487,9 +1566,20 @@ export class WebGPUGl {
         staging.mapAsync(GPUMapMode.READ).then(() => {
           const mapped = new Uint8Array(staging.getMappedRange());
           const dst = new Uint8Array(this.#memory().buffer, dstPtr >>> 0, rowBytes * height);
+          const swapRB = (format === 0x80E1 /* GL_BGRA */);
           for (let r = 0; r < height; ++r) {
             const srcRow = (height - 1 - r) * bytesPerRow;
-            dst.set(mapped.subarray(srcRow, srcRow + rowBytes), r * rowBytes);
+            const dstRow = r * rowBytes;
+            if (swapRB) {
+              for (let x = 0; x < rowBytes; x += 4) {
+                dst[dstRow + x + 0] = mapped[srcRow + x + 2];
+                dst[dstRow + x + 1] = mapped[srcRow + x + 1];
+                dst[dstRow + x + 2] = mapped[srcRow + x + 0];
+                dst[dstRow + x + 3] = mapped[srcRow + x + 3];
+              }
+            } else {
+              dst.set(mapped.subarray(srcRow, srcRow + rowBytes), dstRow);
+            }
           }
           staging.unmap();
           staging.destroy();

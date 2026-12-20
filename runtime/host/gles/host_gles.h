@@ -99,6 +99,8 @@ typedef struct HostGlesApi {
     int (*async_pending)(void *ctx);
     // Optional: associates a host renderbuffer with a virtio-gpu resource id for zero-copy Wayland dmabuf presentation.
     void (*export_renderbuffer)(void *ctx, uint32_t host_rb_id, uint32_t gpu_res_id);
+    // Optional: sets a constant generic vertex attribute value for disabled vertex attrib arrays.
+    void (*vertex_attrib4f)(void *ctx, uint32_t index, float x, float y, float z, float w);
 } HostGlesApi;
 
 typedef struct HostGles HostGles;

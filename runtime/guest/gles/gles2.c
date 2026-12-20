@@ -54,6 +54,9 @@ struct VmiaGlesCtx {
     char str_glsl[128];
     char str_ext[2048];
     int has_vendor, has_renderer, has_version, has_glsl, has_ext;
+    uint32_t bound_tex_id;
+    GLsizei tex_w[256];
+    GLsizei tex_h[256];
 };
 
 static struct {
@@ -809,6 +812,7 @@ GL_EXPORT void glDeleteTextures(GLsizei n, const GLuint *names) { delete_objects
 GL_EXPORT void glBindTexture(GLenum target, GLuint name) {
     VmiaGlesCtx *c = current_ctx();
     if (!c) return;
+    c->bound_tex_id = name;
     unsigned char *p = begin_cmd(c, GLES_OP_BIND_TEXTURE, 8);
     if (p) put_u32(p, 0, target), put_u32(p, 4, name);
 }
@@ -860,6 +864,10 @@ GL_EXPORT void glTexImage2D(GLenum target, GLint level, GLint ifmt, GLsizei w, G
                             GLenum fmt, GLenum type, const void *pixels) {
     VmiaGlesCtx *c = current_ctx();
     if (!c) return;
+    if (level == 0 && w > 0 && h > 0) {
+        c->tex_w[c->bound_tex_id & 255u] = w;
+        c->tex_h[c->bound_tex_id & 255u] = h;
+    }
     size_t dlen = pixels ? pixel_bytes(fmt, type, w, h) : 0;
     if (dlen > CMD_BUF_CAP - 64u) {
         unsigned char *p = begin_cmd(c, GLES_OP_TEX_IMAGE_2D, 36);
@@ -1030,6 +1038,71 @@ GL_EXPORT void glPolygonOffsetClamp(GLfloat factor, GLfloat units, GLfloat clamp
 GL_EXPORT void glFramebufferTexture(GLenum target, GLenum att, GLuint tex, GLint level) {
     glFramebufferTexture2D(target, att, 0x0DE1 /* GL_TEXTURE_2D */, tex, level);
 }
+GL_EXPORT void glFramebufferTexture1D(GLenum target, GLenum att, GLenum tt, GLuint tex, GLint level) {
+    (void)tt;
+    glFramebufferTexture2D(target, att, 0x0DE1 /* GL_TEXTURE_2D */, tex, level);
+}
+GL_EXPORT void glFramebufferTexture3D(GLenum target, GLenum att, GLenum tt, GLuint tex, GLint level, GLint zoffset) {
+    (void)tt; (void)zoffset;
+    glFramebufferTexture2D(target, att, 0x0DE1 /* GL_TEXTURE_2D */, tex, level);
+}
+GL_EXPORT void glTexImage1D(GLenum target, GLint level, GLint ifmt, GLsizei w, GLint border,
+                            GLenum fmt, GLenum type, const void *pixels) {
+    (void)target;
+    glTexImage2D(0x0DE1 /* GL_TEXTURE_2D */, level, ifmt, w, 1, border, fmt, type, pixels);
+}
+GL_EXPORT void glTexSubImage1D(GLenum target, GLint level, GLint x, GLsizei w,
+                               GLenum fmt, GLenum type, const void *pixels) {
+    (void)target;
+    glTexSubImage2D(0x0DE1 /* GL_TEXTURE_2D */, level, x, 0, w, 1, fmt, type, pixels);
+}
+GL_EXPORT void glTexImage3D(GLenum target, GLint level, GLint ifmt, GLsizei w, GLsizei h, GLsizei d,
+                            GLint border, GLenum fmt, GLenum type, const void *pixels) {
+    (void)target; (void)d;
+    glTexImage2D(0x0DE1 /* GL_TEXTURE_2D */, level, ifmt, w, h, border, fmt, type, pixels);
+}
+GL_EXPORT void glTexSubImage3D(GLenum target, GLint level, GLint x, GLint y, GLint z,
+                               GLsizei w, GLsizei h, GLsizei d, GLenum fmt, GLenum type, const void *pixels) {
+    (void)target; (void)z; (void)d;
+    glTexSubImage2D(0x0DE1 /* GL_TEXTURE_2D */, level, x, y, w, h, fmt, type, pixels);
+}
+GL_EXPORT void glGetTexImage(GLenum target, GLint level, GLenum fmt, GLenum type, void *pixels) {
+    (void)target; (void)level;
+    VmiaGlesCtx *c = current_ctx();
+    if (!c || !pixels) return;
+    GLsizei w = c->tex_w[c->bound_tex_id & 255u];
+    GLsizei h = c->tex_h[c->bound_tex_id & 255u];
+    if (w <= 0) w = 16;
+    if (h <= 0) h = 16;
+    glReadPixels(0, 0, w, h, fmt, type, pixels);
+}
+GL_EXPORT void glVertexAttrib4f(GLuint index, GLfloat x, GLfloat y, GLfloat z, GLfloat w) {
+    VmiaGlesCtx *c = current_ctx();
+    if (!c) return;
+    unsigned char *p = begin_cmd(c, GLES_OP_VERTEX_ATTRIB_4F, 20);
+    if (p) put_u32(p, 0, index), put_f32(p, 4, x), put_f32(p, 8, y), put_f32(p, 12, z), put_f32(p, 16, w);
+}
+GL_EXPORT void glVertexAttrib4fv(GLuint index, const GLfloat *v) {
+    if (v) glVertexAttrib4f(index, v[0], v[1], v[2], v[3]);
+}
+GL_EXPORT void glVertexAttrib3f(GLuint index, GLfloat x, GLfloat y, GLfloat z) {
+    glVertexAttrib4f(index, x, y, z, 1.0f);
+}
+GL_EXPORT void glVertexAttrib3fv(GLuint index, const GLfloat *v) {
+    if (v) glVertexAttrib4f(index, v[0], v[1], v[2], 1.0f);
+}
+GL_EXPORT void glVertexAttrib2f(GLuint index, GLfloat x, GLfloat y) {
+    glVertexAttrib4f(index, x, y, 0.0f, 1.0f);
+}
+GL_EXPORT void glVertexAttrib2fv(GLuint index, const GLfloat *v) {
+    if (v) glVertexAttrib4f(index, v[0], v[1], 0.0f, 1.0f);
+}
+GL_EXPORT void glVertexAttrib1f(GLuint index, GLfloat x) {
+    glVertexAttrib4f(index, x, 0.0f, 0.0f, 1.0f);
+}
+GL_EXPORT void glVertexAttrib1fv(GLuint index, const GLfloat *v) {
+    if (v) glVertexAttrib4f(index, v[0], 0.0f, 0.0f, 1.0f);
+}
 static GLuint sampler_seq = 1;
 GL_EXPORT void glGenSamplers(GLsizei n, GLuint *ids) {
     for (GLsizei i = 0; i < n; ++i) if (ids) ids[i] = sampler_seq++;
@@ -1124,6 +1197,25 @@ GL_EXPORT void *vmia_gles_lookup_proc(const char *name) {
         {"glPolygonOffsetClamp", (void *)glPolygonOffsetClamp},
         {"glPolygonOffsetClampEXT", (void *)glPolygonOffsetClamp},
         {"glFramebufferTexture", (void *)glFramebufferTexture},
+        {"glFramebufferTexture1D", (void *)glFramebufferTexture1D},
+        {"glFramebufferTexture1DEXT", (void *)glFramebufferTexture1D},
+        {"glFramebufferTexture3D", (void *)glFramebufferTexture3D},
+        {"glFramebufferTexture3DEXT", (void *)glFramebufferTexture3D},
+        {"glTexImage1D", (void *)glTexImage1D},
+        {"glTexSubImage1D", (void *)glTexSubImage1D},
+        {"glTexImage3D", (void *)glTexImage3D},
+        {"glTexSubImage3D", (void *)glTexSubImage3D},
+        {"glGetTexImage", (void *)glGetTexImage},
+        {"glVertexAttrib4f", (void *)glVertexAttrib4f},
+        {"glVertexAttrib4fARB", (void *)glVertexAttrib4f},
+        {"glVertexAttrib4fv", (void *)glVertexAttrib4fv},
+        {"glVertexAttrib4fvARB", (void *)glVertexAttrib4fv},
+        {"glVertexAttrib3f", (void *)glVertexAttrib3f},
+        {"glVertexAttrib3fv", (void *)glVertexAttrib3fv},
+        {"glVertexAttrib2f", (void *)glVertexAttrib2f},
+        {"glVertexAttrib2fv", (void *)glVertexAttrib2fv},
+        {"glVertexAttrib1f", (void *)glVertexAttrib1f},
+        {"glVertexAttrib1fv", (void *)glVertexAttrib1fv},
         {"glGenSamplers", (void *)glGenSamplers},
         {"glDeleteSamplers", (void *)glDeleteSamplers},
         {"glBindSampler", (void *)glBindSampler},
