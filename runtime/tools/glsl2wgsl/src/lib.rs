@@ -3343,15 +3343,151 @@ fn fold_spec_constant_op_spirv(bytes: &[u8]) -> Option<Vec<u8>> {
         U32(u32),
         VBool(Vec<bool>),
         VU32(Vec<u32>),
+        Comp(Vec<CVal>),
+    }
+    #[derive(Clone)]
+    enum CType {
+        Bool,
+        Int32,
+        Vec(u32, usize),
+        Arr(u32, usize),
+        Struct(Vec<u32>),
     }
     let mut bool_ty: Option<u32> = None;
     let mut int32_tys: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let mut vec_tys: std::collections::HashMap<u32, (u32, usize)> = std::collections::HashMap::new();
+    let mut c_tys: std::collections::HashMap<u32, CType> = std::collections::HashMap::new();
     let mut vals: std::collections::HashMap<u32, CVal> = std::collections::HashMap::new();
     let mut next_id = words[3].max(1);
-    let mut out_words: Vec<u32> = Vec::with_capacity(nw + 32);
+    let mut out_words: Vec<u32> = Vec::with_capacity(nw + 64);
     out_words.extend_from_slice(&words[..5]);
     let mut any_folded = false;
+
+    fn zero_cval(ty: u32, c_tys: &std::collections::HashMap<u32, CType>) -> Option<CVal> {
+        match c_tys.get(&ty)? {
+            CType::Bool => Some(CVal::Bool(false)),
+            CType::Int32 => Some(CVal::U32(0)),
+            CType::Vec(et, n) => match c_tys.get(et)? {
+                CType::Bool => Some(CVal::VBool(vec![false; *n])),
+                CType::Int32 => Some(CVal::VU32(vec![0; *n])),
+                _ => None,
+            },
+            CType::Arr(et, n) => {
+                let z = zero_cval(*et, c_tys)?;
+                Some(CVal::Comp(vec![z; *n]))
+            }
+            CType::Struct(ms) => {
+                let mut v = Vec::with_capacity(ms.len());
+                for &m in ms { v.push(zero_cval(m, c_tys)?); }
+                Some(CVal::Comp(v))
+            }
+        }
+    }
+    fn extract_cval(cv: &CVal, idxs: &[u32]) -> Option<CVal> {
+        if idxs.is_empty() { return Some(cv.clone()); }
+        let idx = idxs[0] as usize;
+        match cv {
+            CVal::VBool(v) if idxs.len() == 1 => v.get(idx).copied().map(CVal::Bool),
+            CVal::VU32(v) if idxs.len() == 1 => v.get(idx).copied().map(CVal::U32),
+            CVal::Comp(v) => extract_cval(v.get(idx)?, &idxs[1..]),
+            _ => None,
+        }
+    }
+    fn insert_cval(comp: &CVal, obj: &CVal, idxs: &[u32]) -> Option<CVal> {
+        if idxs.is_empty() { return Some(obj.clone()); }
+        let idx = idxs[0] as usize;
+        match comp {
+            CVal::VBool(v) if idxs.len() == 1 && idx < v.len() => {
+                if let CVal::Bool(b) = obj {
+                    let mut nv = v.clone(); nv[idx] = *b; Some(CVal::VBool(nv))
+                } else { None }
+            }
+            CVal::VU32(v) if idxs.len() == 1 && idx < v.len() => {
+                if let CVal::U32(u) = obj {
+                    let mut nv = v.clone(); nv[idx] = *u; Some(CVal::VU32(nv))
+                } else { None }
+            }
+            CVal::Comp(v) if idx < v.len() => {
+                let mut nv = v.clone();
+                nv[idx] = insert_cval(&v[idx], obj, &idxs[1..])?;
+                Some(CVal::Comp(nv))
+            }
+            _ => None,
+        }
+    }
+    fn emit_cval(
+        out_words: &mut Vec<u32>,
+        next_id: &mut u32,
+        ty: u32,
+        res: u32,
+        cv: &CVal,
+        c_tys: &std::collections::HashMap<u32, CType>,
+    ) -> bool {
+        match cv {
+            CVal::Bool(true) => {
+                out_words.push((3u32 << 16) | 41u32);
+                out_words.push(ty); out_words.push(res);
+                true
+            }
+            CVal::Bool(false) => {
+                out_words.push((3u32 << 16) | 42u32);
+                out_words.push(ty); out_words.push(res);
+                true
+            }
+            CVal::U32(v) => {
+                out_words.push((4u32 << 16) | 43u32);
+                out_words.push(ty); out_words.push(res); out_words.push(*v);
+                true
+            }
+            CVal::VBool(vb) => {
+                if let Some(&CType::Vec(et, _)) = c_tys.get(&ty) {
+                    let mut cids = Vec::with_capacity(vb.len());
+                    for &b in vb {
+                        let cid = *next_id; *next_id += 1;
+                        out_words.push((3u32 << 16) | if b { 41u32 } else { 42u32 });
+                        out_words.push(et); out_words.push(cid);
+                        cids.push(cid);
+                    }
+                    out_words.push((((3 + cids.len()) as u32) << 16) | 44u32);
+                    out_words.push(ty); out_words.push(res);
+                    out_words.extend_from_slice(&cids);
+                    true
+                } else { false }
+            }
+            CVal::VU32(vu) => {
+                if let Some(&CType::Vec(et, _)) = c_tys.get(&ty) {
+                    let mut cids = Vec::with_capacity(vu.len());
+                    for &v in vu {
+                        let cid = *next_id; *next_id += 1;
+                        out_words.push((4u32 << 16) | 43u32);
+                        out_words.push(et); out_words.push(cid); out_words.push(v);
+                        cids.push(cid);
+                    }
+                    out_words.push((((3 + cids.len()) as u32) << 16) | 44u32);
+                    out_words.push(ty); out_words.push(res);
+                    out_words.extend_from_slice(&cids);
+                    true
+                } else { false }
+            }
+            CVal::Comp(elems) => {
+                let child_tys: Vec<u32> = match c_tys.get(&ty) {
+                    Some(CType::Arr(et, n)) if *n == elems.len() => vec![*et; *n],
+                    Some(CType::Struct(ms)) if ms.len() == elems.len() => ms.clone(),
+                    _ => return false,
+                };
+                let mut cids = Vec::with_capacity(elems.len());
+                for (elem, ety) in elems.iter().zip(child_tys.iter()) {
+                    let cid = *next_id; *next_id += 1;
+                    if !emit_cval(out_words, next_id, *ety, cid, elem, c_tys) { return false; }
+                    cids.push(cid);
+                }
+                out_words.push((((3 + cids.len()) as u32) << 16) | 44u32);
+                out_words.push(ty); out_words.push(res);
+                out_words.extend_from_slice(&cids);
+                true
+            }
+        }
+    }
 
     let eval_u32_un = |sub: u32, a: u32| -> Option<u32> {
         match sub {
@@ -3428,23 +3564,32 @@ fn fold_spec_constant_op_spirv(bytes: &[u8]) -> Option<Vec<u8>> {
             break;
         }
         match op {
-            20 if wc == 2 => { bool_ty = Some(words[i + 1]); }
-            21 if wc == 4 && words[i + 2] == 32 => { int32_tys.insert(words[i + 1]); }
-            23 if wc == 4 => { vec_tys.insert(words[i + 1], (words[i + 2], words[i + 3] as usize)); }
+            20 if wc == 2 => { bool_ty = Some(words[i + 1]); c_tys.insert(words[i + 1], CType::Bool); }
+            21 if wc == 4 && words[i + 2] == 32 => { int32_tys.insert(words[i + 1]); c_tys.insert(words[i + 1], CType::Int32); }
+            23 if wc == 4 => {
+                vec_tys.insert(words[i + 1], (words[i + 2], words[i + 3] as usize));
+                c_tys.insert(words[i + 1], CType::Vec(words[i + 2], words[i + 3] as usize));
+            }
+            24 if wc == 4 => { // OpTypeMatrix %id %col_ty %cols
+                c_tys.insert(words[i + 1], CType::Arr(words[i + 2], words[i + 3] as usize));
+            }
+            28 if wc == 4 => { // OpTypeArray %id %elem_ty %len_const
+                if let Some(CVal::U32(n)) = vals.get(&words[i + 3]) {
+                    c_tys.insert(words[i + 1], CType::Arr(words[i + 2], *n as usize));
+                }
+            }
+            30 if wc >= 2 => { // OpTypeStruct %id %m0 %m1 ...
+                c_tys.insert(words[i + 1], CType::Struct(words[i + 2..i + wc].to_vec()));
+            }
             41 | 48 if wc == 3 => { vals.insert(words[i + 2], CVal::Bool(true)); }
             42 | 49 if wc == 3 => { vals.insert(words[i + 2], CVal::Bool(false)); }
             43 | 50 if wc == 4 && int32_tys.contains(&words[i + 1]) => {
                 vals.insert(words[i + 2], CVal::U32(words[i + 3]));
             }
-            46 if wc == 3 => {
+            46 | 1 if wc == 3 => { // OpConstantNull(46) / OpUndef(1)
                 let ty = words[i + 1];
                 let id = words[i + 2];
-                if Some(ty) == bool_ty { vals.insert(id, CVal::Bool(false)); }
-                else if int32_tys.contains(&ty) { vals.insert(id, CVal::U32(0)); }
-                else if let Some(&(et, n)) = vec_tys.get(&ty) {
-                    if Some(et) == bool_ty { vals.insert(id, CVal::VBool(vec![false; n])); }
-                    else if int32_tys.contains(&et) { vals.insert(id, CVal::VU32(vec![0; n])); }
-                }
+                if let Some(z) = zero_cval(ty, &c_tys) { vals.insert(id, z); }
             }
             44 | 51 if wc >= 4 => {
                 let ty = words[i + 1];
@@ -3465,100 +3610,98 @@ fn fold_spec_constant_op_spirv(bytes: &[u8]) -> Option<Vec<u8>> {
                             if v.len() == n { vals.insert(id, CVal::VU32(v)); }
                         }
                     }
+                } else {
+                    let n = wc - 3;
+                    let mut v = Vec::with_capacity(n);
+                    for k in 0..n {
+                        if let Some(cv) = vals.get(&words[i + 3 + k]) { v.push(cv.clone()); }
+                    }
+                    if v.len() == n { vals.insert(id, CVal::Comp(v)); }
                 }
             }
-            52 if wc >= 5 => { // OpSpecConstantOp %ty %res <sub_op> %a [%b [%c]]
+            52 if wc >= 5 => { // OpSpecConstantOp %ty %res <sub_op> %a [%b [%c ...]]
                 let ty = words[i + 1];
                 let res = words[i + 2];
                 let sub = words[i + 3];
                 let ops = &words[i + 4..i + wc];
-                let folded: Option<CVal> = match ops.len() {
-                    1 => match vals.get(&ops[0]) {
-                        Some(CVal::Bool(b)) if sub == 168 => Some(CVal::Bool(!b)),
-                        Some(CVal::VBool(vb)) if sub == 168 => Some(CVal::VBool(vb.iter().map(|&b| !b).collect())),
-                        Some(CVal::U32(a)) => eval_u32_un(sub, *a).map(CVal::U32),
-                        Some(CVal::VU32(va)) => va.iter().map(|&a| eval_u32_un(sub, a)).collect::<Option<Vec<_>>>().map(CVal::VU32),
-                        _ => None,
-                    },
-                    2 => match (vals.get(&ops[0]), vals.get(&ops[1])) {
-                        (Some(CVal::Bool(a)), Some(CVal::Bool(b))) => eval_bool_bin(sub, *a, *b).map(CVal::Bool),
-                        (Some(CVal::VBool(va)), Some(CVal::VBool(vb))) if va.len() == vb.len() => {
-                            va.iter().zip(vb.iter()).map(|(&a, &b)| eval_bool_bin(sub, a, b)).collect::<Option<Vec<_>>>().map(CVal::VBool)
+                let folded: Option<CVal> = if sub == 79 && ops.len() >= 3 {
+                    // OpVectorShuffle %v1 %v2 c0 c1 ...
+                    match (vals.get(&ops[0]), vals.get(&ops[1])) {
+                        (Some(CVal::VU32(v1)), Some(CVal::VU32(v2))) => {
+                            let n1 = v1.len();
+                            let out: Vec<u32> = ops[2..].iter().map(|&idx| {
+                                let k = idx as usize;
+                                if k < n1 { v1[k] } else if k < n1 + v2.len() { v2[k - n1] } else { 0 }
+                            }).collect();
+                            Some(CVal::VU32(out))
                         }
-                        (Some(CVal::U32(a)), Some(CVal::U32(b))) => {
-                            eval_u32_bin(sub, *a, *b).map(CVal::U32).or_else(|| eval_u32_cmp(sub, *a, *b).map(CVal::Bool))
-                        }
-                        (Some(CVal::VU32(va)), Some(CVal::VU32(vb))) if va.len() == vb.len() => {
-                            va.iter().zip(vb.iter()).map(|(&a, &b)| eval_u32_bin(sub, a, b)).collect::<Option<Vec<_>>>().map(CVal::VU32)
-                                .or_else(|| va.iter().zip(vb.iter()).map(|(&a, &b)| eval_u32_cmp(sub, a, b)).collect::<Option<Vec<_>>>().map(CVal::VBool))
-                        }
-                        _ => None,
-                    },
-                    3 if sub == 169 => match (vals.get(&ops[0]), vals.get(&ops[1]), vals.get(&ops[2])) {
-                        (Some(CVal::Bool(c)), Some(CVal::Bool(t)), Some(CVal::Bool(f))) => Some(CVal::Bool(if *c { *t } else { *f })),
-                        (Some(CVal::Bool(c)), Some(CVal::U32(t)), Some(CVal::U32(f))) => Some(CVal::U32(if *c { *t } else { *f })),
-                        (Some(CVal::Bool(c)), Some(CVal::VU32(t)), Some(CVal::VU32(f))) => Some(CVal::VU32(if *c { t.clone() } else { f.clone() })),
-                        (Some(CVal::VBool(vc)), Some(CVal::VU32(vt)), Some(CVal::VU32(vf))) if vc.len() == vt.len() && vc.len() == vf.len() => {
-                            Some(CVal::VU32(vc.iter().enumerate().map(|(k, &c)| if c { vt[k] } else { vf[k] }).collect()))
-                        }
-                        (Some(CVal::VBool(vc)), Some(CVal::VBool(vt)), Some(CVal::VBool(vf))) if vc.len() == vt.len() && vc.len() == vf.len() => {
-                            Some(CVal::VBool(vc.iter().enumerate().map(|(k, &c)| if c { vt[k] } else { vf[k] }).collect()))
+                        (Some(CVal::VBool(v1)), Some(CVal::VBool(v2))) => {
+                            let n1 = v1.len();
+                            let out: Vec<bool> = ops[2..].iter().map(|&idx| {
+                                let k = idx as usize;
+                                if k < n1 { v1[k] } else if k < n1 + v2.len() { v2[k - n1] } else { false }
+                            }).collect();
+                            Some(CVal::VBool(out))
                         }
                         _ => None,
-                    },
-                    _ => None,
+                    }
+                } else if sub == 81 && ops.len() >= 2 {
+                    // OpCompositeExtract %comp idx0 [idx1 ...]
+                    vals.get(&ops[0]).and_then(|c| extract_cval(c, &ops[1..]))
+                } else if sub == 82 && ops.len() >= 3 {
+                    // OpCompositeInsert %obj %comp idx0 [idx1 ...]
+                    match (vals.get(&ops[0]), vals.get(&ops[1])) {
+                        (Some(obj), Some(comp)) => insert_cval(comp, obj, &ops[2..]),
+                        _ => None,
+                    }
+                } else {
+                    match ops.len() {
+                        1 => match vals.get(&ops[0]) {
+                            Some(CVal::Bool(b)) if sub == 168 => Some(CVal::Bool(!b)),
+                            Some(CVal::VBool(vb)) if sub == 168 => Some(CVal::VBool(vb.iter().map(|&b| !b).collect())),
+                            Some(CVal::U32(a)) => eval_u32_un(sub, *a).map(CVal::U32),
+                            Some(CVal::VU32(va)) => va.iter().map(|&a| eval_u32_un(sub, a)).collect::<Option<Vec<_>>>().map(CVal::VU32),
+                            _ => None,
+                        },
+                        2 => match (vals.get(&ops[0]), vals.get(&ops[1])) {
+                            (Some(CVal::Bool(a)), Some(CVal::Bool(b))) => eval_bool_bin(sub, *a, *b).map(CVal::Bool),
+                            (Some(CVal::VBool(va)), Some(CVal::VBool(vb))) if va.len() == vb.len() => {
+                                va.iter().zip(vb.iter()).map(|(&a, &b)| eval_bool_bin(sub, a, b)).collect::<Option<Vec<_>>>().map(CVal::VBool)
+                            }
+                            (Some(CVal::U32(a)), Some(CVal::U32(b))) => {
+                                eval_u32_bin(sub, *a, *b).map(CVal::U32).or_else(|| eval_u32_cmp(sub, *a, *b).map(CVal::Bool))
+                            }
+                            (Some(CVal::VU32(va)), Some(CVal::VU32(vb))) if va.len() == vb.len() => {
+                                va.iter().zip(vb.iter()).map(|(&a, &b)| eval_u32_bin(sub, a, b)).collect::<Option<Vec<_>>>().map(CVal::VU32)
+                                    .or_else(|| va.iter().zip(vb.iter()).map(|(&a, &b)| eval_u32_cmp(sub, a, b)).collect::<Option<Vec<_>>>().map(CVal::VBool))
+                            }
+                            _ => None,
+                        },
+                        3 if sub == 169 => match (vals.get(&ops[0]), vals.get(&ops[1]), vals.get(&ops[2])) {
+                            (Some(CVal::Bool(c)), Some(CVal::Bool(t)), Some(CVal::Bool(f))) => Some(CVal::Bool(if *c { *t } else { *f })),
+                            (Some(CVal::Bool(c)), Some(CVal::U32(t)), Some(CVal::U32(f))) => Some(CVal::U32(if *c { *t } else { *f })),
+                            (Some(CVal::Bool(c)), Some(CVal::VU32(t)), Some(CVal::VU32(f))) => Some(CVal::VU32(if *c { t.clone() } else { f.clone() })),
+                            (Some(CVal::VBool(vc)), Some(CVal::VU32(vt)), Some(CVal::VU32(vf))) if vc.len() == vt.len() && vc.len() == vf.len() => {
+                                Some(CVal::VU32(vc.iter().enumerate().map(|(k, &c)| if c { vt[k] } else { vf[k] }).collect()))
+                            }
+                            (Some(CVal::VBool(vc)), Some(CVal::VBool(vt)), Some(CVal::VBool(vf))) if vc.len() == vt.len() && vc.len() == vf.len() => {
+                                Some(CVal::VBool(vc.iter().enumerate().map(|(k, &c)| if c { vt[k] } else { vf[k] }).collect()))
+                            }
+                            _ => None,
+                        },
+                        _ => None,
+                    }
                 };
                 if let Some(cv) = folded {
-                    any_folded = true;
-                    match &cv {
-                        CVal::Bool(true) => {
-                            out_words.push((3u32 << 16) | 41u32); // OpConstantTrue
-                            out_words.push(ty); out_words.push(res);
-                        }
-                        CVal::Bool(false) => {
-                            out_words.push((3u32 << 16) | 42u32); // OpConstantFalse
-                            out_words.push(ty); out_words.push(res);
-                        }
-                        CVal::U32(v) => {
-                            out_words.push((4u32 << 16) | 43u32); // OpConstant
-                            out_words.push(ty); out_words.push(res); out_words.push(*v);
-                        }
-                        CVal::VBool(vb) => {
-                            if let Some(&(et, _)) = vec_tys.get(&ty) {
-                                let mut cids = Vec::with_capacity(vb.len());
-                                for &b in vb {
-                                    let cid = next_id; next_id += 1;
-                                    out_words.push((3u32 << 16) | if b { 41u32 } else { 42u32 });
-                                    out_words.push(et); out_words.push(cid);
-                                    cids.push(cid);
-                                }
-                                out_words.push((((3 + cids.len()) as u32) << 16) | 44u32); // OpConstantComposite
-                                out_words.push(ty); out_words.push(res);
-                                out_words.extend_from_slice(&cids);
-                            } else {
-                                out_words.extend_from_slice(&words[i..i + wc]);
-                            }
-                        }
-                        CVal::VU32(vu) => {
-                            if let Some(&(et, _)) = vec_tys.get(&ty) {
-                                let mut cids = Vec::with_capacity(vu.len());
-                                for &v in vu {
-                                    let cid = next_id; next_id += 1;
-                                    out_words.push((4u32 << 16) | 43u32);
-                                    out_words.push(et); out_words.push(cid); out_words.push(v);
-                                    cids.push(cid);
-                                }
-                                out_words.push((((3 + cids.len()) as u32) << 16) | 44u32); // OpConstantComposite
-                                out_words.push(ty); out_words.push(res);
-                                out_words.extend_from_slice(&cids);
-                            } else {
-                                out_words.extend_from_slice(&words[i..i + wc]);
-                            }
-                        }
+                    let saved_len = out_words.len();
+                    if emit_cval(&mut out_words, &mut next_id, ty, res, &cv, &c_tys) {
+                        any_folded = true;
+                        vals.insert(res, cv);
+                        i += wc;
+                        continue;
+                    } else {
+                        out_words.truncate(saved_len);
                     }
-                    vals.insert(res, cv);
-                    i += wc;
-                    continue;
                 }
             }
             _ => {}
@@ -3844,7 +3987,7 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
             let wc = (w >> 16) as usize;
             let op = w & 0xFFFF;
             if wc == 0 || i + wc > nw { break; }
-            if op == 0 || op == 8 || op == 317 || is_bad_debug_name(i, wc, op) || (op == 250 && wc >= 4 && read_w(i + 2) == read_w(i + 3)) {
+            if op == 0 || op == 2 || op == 8 || op == 317 || is_bad_debug_name(i, wc, op) || (op == 250 && wc >= 4 && read_w(i + 2) == read_w(i + 3)) {
                 needs_rewrite = true;
                 break;
             }
@@ -3862,7 +4005,7 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                     out.extend_from_slice(&after8[j*4..]);
                     break;
                 }
-                if op == 0 || op == 8 || op == 317 || is_bad_debug_name(j, wc, op) {
+                if op == 0 || op == 2 || op == 8 || op == 317 || is_bad_debug_name(j, wc, op) {
                     j += wc;
                     continue;
                 }
