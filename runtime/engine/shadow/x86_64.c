@@ -30,62 +30,15 @@ static void free_record(X86ShadowSpace *engine, void *record, size_t size) {
     engine->stats.metadata_bytes -= size;
 }
 
-enum { POOL_CHUNK_BYTES = 65536 };
-
-static void *pool_alloc(X86ShadowSpace *engine, void *pool_ptr, size_t elem_size) {
-    struct {
-        void *chunks;
-        void *free_list;
-        char *cur;
-        char *end;
-    } *pool = pool_ptr;
-    if (pool->free_list) {
-        void *p = pool->free_list;
-        pool->free_list = *(void **)p;
-        engine->stats.metadata_bytes += elem_size;
-        return p;
-    }
-    if (pool->cur + elem_size > pool->end) {
-        char *chunk = malloc(POOL_CHUNK_BYTES);
-        if (!chunk) return NULL;
-        *(void **)chunk = pool->chunks;
-        pool->chunks = chunk;
-        pool->cur = chunk + 16;
-        pool->end = chunk + POOL_CHUNK_BYTES;
-    }
-    void *p = pool->cur;
-    pool->cur += elem_size;
-    engine->stats.metadata_bytes += elem_size;
+static void *pool_alloc(X86ShadowSpace *engine, ShadowSlab *pool, size_t elem_size) {
+    void *p = shadow_slab_alloc(pool, elem_size);
+    if (p) engine->stats.metadata_bytes += elem_size;
     return p;
 }
 
-static void pool_free(X86ShadowSpace *engine, void *pool_ptr, void *p, size_t elem_size) {
-    struct {
-        void *chunks;
-        void *free_list;
-        char *cur;
-        char *end;
-    } *pool = pool_ptr;
-    *(void **)p = pool->free_list;
-    pool->free_list = p;
+static void pool_free(X86ShadowSpace *engine, ShadowSlab *pool, void *p, size_t elem_size) {
+    shadow_slab_free(pool, p);
     engine->stats.metadata_bytes -= elem_size;
-}
-
-static void pool_destroy(void *pool_ptr) {
-    struct {
-        void *chunks;
-        void *free_list;
-        char *cur;
-        char *end;
-    } *pool = pool_ptr;
-    void *c = pool->chunks;
-    while (c) {
-        void *next = *(void **)c;
-        free(c);
-        c = next;
-    }
-    pool->chunks = pool->free_list = NULL;
-    pool->cur = pool->end = NULL;
 }
 
 // Fibonacci hashing: the multiply carries every bit of the address into the top bits, which
@@ -4237,8 +4190,8 @@ static void reset_all_locked(X86ShadowSpace *engine) {
             engine->bank_out_patches[i] = next;
         }
     }
-    pool_destroy(&engine->block_pool);
-    pool_destroy(&engine->patch_pool);
+    shadow_slab_destroy(&engine->block_pool);
+    shadow_slab_destroy(&engine->patch_pool);
     memset(engine->code_region_bits, 0, sizeof(engine->code_region_bits));
     hybrid_clear_locked(engine);
     shadow_watch_reset(&engine->watch);
