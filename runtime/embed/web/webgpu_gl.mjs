@@ -278,6 +278,7 @@ export class WebGPUGl {
         'rg11b10ufloat-renderable',
         'texture-compression-bc',
         'primitive-index',
+        'subgroups',
         'dual-source-blending',
         'bgra8unorm-storage',
       ];

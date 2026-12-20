@@ -620,6 +620,7 @@ export class WebGPUVk {
         'rg11b10ufloat-renderable',
         'texture-compression-bc',
         'primitive-index',
+        'subgroups',
         'dual-source-blending',
         'bgra8unorm-storage',
       ];
@@ -810,8 +811,14 @@ export class WebGPUVk {
   }
 
   createShaderWGSL(id, wgslCode, entryPoints = [], bindings = [], fromSpirv = false) {
-    if (wgslCode && wgslCode.includes('@builtin(primitive_index)') && !wgslCode.includes('enable primitive_index;') && this.#device.features?.has('primitive-index')) {
-      wgslCode = `enable primitive_index;\n${wgslCode}`;
+    if (wgslCode) {
+      if (wgslCode.includes('@builtin(primitive_index)') && !wgslCode.includes('enable primitive_index;') && this.#device.features?.has('primitive-index')) {
+        wgslCode = `enable primitive_index;\n${wgslCode}`;
+      }
+      if (this.#device.features?.has('subgroups') && !wgslCode.includes('enable subgroups;') &&
+          /(?:@builtin\s*\(\s*subgroup_(?:invocation_id|size)\s*\)|\b(?:subgroup(?:Add|Mul|Min|Max|And|Or|Xor|All|Any|Ballot|Broadcast|BroadcastFirst|Elect|Shuffle|ShuffleXor|ShuffleUp|ShuffleDown|ExclusiveAdd|ExclusiveMul|InclusiveAdd|InclusiveMul)|quadBroadcast|quadSwap[XY]|quadSwapDiagonal)\s*\()/.test(wgslCode)) {
+        wgslCode = `enable subgroups;\n${wgslCode}`;
+      }
     }
     const module = this.#device.createShaderModule({code: wgslCode});
     // WebGPU layout:'auto' omits bindings never referenced in the shader body (e.g. the unused

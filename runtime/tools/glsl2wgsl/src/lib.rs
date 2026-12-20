@@ -4145,14 +4145,173 @@ fn lower_subpass_data_spirv(spv_bytes: &[u8]) -> Option<Vec<u8>> {
     Some(out_bytes)
 }
 
+/// In SPIR-V `GLSL.std.450`, `FindUMsb` (75) and `FindSMsb` (74) accept either signed or unsigned
+/// 32-bit integer operands/results, whereas WGSL `firstLeadingBit()` determines signedness purely
+/// from the argument type. Wrap signed `FindUMsb` in `bitcast<u32>` / `bitcast<i32>` (and unsigned
+/// `FindSMsb` in `bitcast<i32>` / `bitcast<u32>`) so Naga emits the exact right WGSL signedness.
+fn lower_find_msb_sign_spirv(spv_bytes: &[u8]) -> Option<Vec<u8>> {
+    if spv_bytes.len() < 20 || spv_bytes.len() % 4 != 0 {
+        return None;
+    }
+    let words: Vec<u32> = spv_bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    if words[0] != 0x07230203 {
+        return None;
+    }
+    let mut i32_ty: Option<u32> = None;
+    let mut u32_ty: Option<u32> = None;
+    let mut int_tys: HashMap<u32, (u32, bool)> = HashMap::new(); // ty_id -> (width_comps: 1|2|3|4, is_signed)
+    let mut vec_by_shape: HashMap<(u32, bool), u32> = HashMap::new();
+    let mut glsl_sets: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut needs_fix = false;
+    let mut next_id = words[3];
+    let mut i = 5usize;
+    while i < words.len() {
+        let wc = (words[i] >> 16) as usize;
+        let op = words[i] & 0xffff;
+        if wc == 0 || i + wc > words.len() {
+            return None;
+        }
+        match op {
+            11 if wc >= 3 => {
+                // OpExtInstImport %id "GLSL.std.450"
+                let mut name = Vec::new();
+                for &w in &words[i + 2..i + wc] {
+                    for b in w.to_le_bytes() {
+                        if b == 0 { break; }
+                        name.push(b);
+                    }
+                }
+                if name == b"GLSL.std.450" {
+                    glsl_sets.insert(words[i + 1]);
+                }
+            }
+            21 if wc >= 4 && words[i + 2] == 32 => {
+                let signed = words[i + 3] != 0;
+                if signed { if i32_ty.is_none() { i32_ty = Some(words[i + 1]); } }
+                else { if u32_ty.is_none() { u32_ty = Some(words[i + 1]); } }
+                int_tys.insert(words[i + 1], (1, signed));
+                vec_by_shape.entry((1, signed)).or_insert(words[i + 1]);
+            }
+            23 if wc >= 4 => {
+                if let Some(&(1, signed)) = int_tys.get(&words[i + 2]) {
+                    let comps = words[i + 3];
+                    int_tys.insert(words[i + 1], (comps, signed));
+                    vec_by_shape.entry((comps, signed)).or_insert(words[i + 1]);
+                }
+            }
+            12 if wc >= 6 && glsl_sets.contains(&words[i + 3]) => {
+                let ext_op = words[i + 4];
+                if let Some(&(_, is_signed)) = int_tys.get(&words[i + 1]) {
+                    if (ext_op == 75 && is_signed) || (ext_op == 74 && !is_signed) {
+                        needs_fix = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += wc;
+    }
+    if !needs_fix {
+        return None;
+    }
+    let mut extra_types: Vec<u32> = Vec::new();
+    let get_scalar = |signed: bool, i32_t: &mut Option<u32>, u32_t: &mut Option<u32>, extra: &mut Vec<u32>, nid: &mut u32| -> u32 {
+        let slot = if signed { i32_t } else { u32_t };
+        if let Some(id) = *slot {
+            id
+        } else {
+            let id = *nid; *nid += 1;
+            extra.extend_from_slice(&[(4 << 16) | 21, id, 32, if signed { 1 } else { 0 }]);
+            *slot = Some(id);
+            id
+        }
+    };
+    let mut get_shape = |comps: u32, signed: bool| -> u32 {
+        if let Some(&id) = vec_by_shape.get(&(comps, signed)) {
+            return id;
+        }
+        let sc = get_scalar(signed, &mut i32_ty, &mut u32_ty, &mut extra_types, &mut next_id);
+        vec_by_shape.entry((1, signed)).or_insert(sc);
+        if comps == 1 {
+            return sc;
+        }
+        let vid = next_id; next_id += 1;
+        extra_types.extend_from_slice(&[(4 << 16) | 23, vid, sc, comps]);
+        vec_by_shape.insert((comps, signed), vid);
+        vid
+    };
+    // Pre-allocate needed opposite-signed types
+    let mut j = 5usize;
+    while j < words.len() {
+        let wc = (words[j] >> 16) as usize;
+        let op = words[j] & 0xffff;
+        if op == 12 && wc >= 6 && glsl_sets.contains(&words[j + 3]) {
+            let ext_op = words[j + 4];
+            if let Some(&(comps, is_signed)) = int_tys.get(&words[j + 1]) {
+                if (ext_op == 75 && is_signed) || (ext_op == 74 && !is_signed) {
+                    let _ = get_shape(comps, !is_signed);
+                }
+            }
+        }
+        j += wc;
+    }
+    let mut out_words: Vec<u32> = Vec::with_capacity(words.len() + 32);
+    out_words.extend_from_slice(&words[..5]);
+    let mut inserted_types = false;
+    let mut k = 5usize;
+    while k < words.len() {
+        let wc = (words[k] >> 16) as usize;
+        let op = words[k] & 0xffff;
+        if !inserted_types && op == 54 {
+            out_words.extend_from_slice(&extra_types);
+            inserted_types = true;
+        }
+        if op == 12 && wc >= 6 && glsl_sets.contains(&words[k + 3]) {
+            let ext_op = words[k + 4];
+            if let Some(&(comps, is_signed)) = int_tys.get(&words[k + 1]) {
+                if (ext_op == 75 && is_signed) || (ext_op == 74 && !is_signed) {
+                    let res_ty = words[k + 1];
+                    let res_id = words[k + 2];
+                    let set_id = words[k + 3];
+                    let arg_id = words[k + 5];
+                    let opp_ty = vec_by_shape[&(comps, !is_signed)];
+                    let cast_in = next_id; next_id += 1;
+                    let tmp_res = next_id; next_id += 1;
+                    // OpBitcast (124) %opp_ty %cast_in %arg_id
+                    out_words.extend_from_slice(&[(4 << 16) | 124, opp_ty, cast_in, arg_id]);
+                    // OpExtInst (12) %opp_ty %tmp_res %set_id ext_op %cast_in
+                    out_words.extend_from_slice(&[(6 << 16) | 12, opp_ty, tmp_res, set_id, ext_op, cast_in]);
+                    // OpBitcast (124) %res_ty %res_id %tmp_res
+                    out_words.extend_from_slice(&[(4 << 16) | 124, res_ty, res_id, tmp_res]);
+                    k += wc;
+                    continue;
+                }
+            }
+        }
+        out_words.extend_from_slice(&words[k..k + wc]);
+        k += wc;
+    }
+    out_words[3] = next_id;
+    let mut out_bytes = Vec::with_capacity(out_words.len() * 4);
+    for w in out_words {
+        out_bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    Some(out_bytes)
+}
+
 pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
     let vs_input_comps = extract_vs_input_components(spv_bytes);
     let step_spec = fold_spec_constant_op_spirv(spv_bytes);
     let after_spec = step_spec.as_deref().unwrap_or(spv_bytes);
     let step_sub = lower_subpass_data_spirv(after_spec);
     let after_sub = step_sub.as_deref().unwrap_or(after_spec);
-    let step0 = sanitize_spv_extensions_and_barriers(after_sub);
-    let after0 = step0.as_deref().unwrap_or(after_sub);
+    let step_msb = lower_find_msb_sign_spirv(after_sub);
+    let after_msb = step_msb.as_deref().unwrap_or(after_sub);
+    let step0 = sanitize_spv_extensions_and_barriers(after_msb);
+    let after0 = step0.as_deref().unwrap_or(after_msb);
     let step1 = split_combined_image_samplers(after0);
     let after1 = step1.as_deref().unwrap_or(after0);
     let step2 = lower_texel_buffers(after1);

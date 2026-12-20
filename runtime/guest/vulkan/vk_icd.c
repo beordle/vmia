@@ -2738,6 +2738,15 @@ static void vkGetPhysicalDeviceProperties2_impl(VmiaPhysDev *pd, void *out) {
             vk_memcpy(pn + hdr + 28, &one, 4);
             vk_memcpy(pn + hdr + 32, &one, 4);
             vk_memcpy(pn + hdr + 36, &one, 4);
+        } else if (st == 1000094000u) { // VkPhysicalDeviceSubgroupProperties (Vulkan 1.1 core)
+            uint32_t sg_size = 32u;
+            uint32_t sg_stages = 0x30u; // VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT
+            uint32_t sg_ops = 0xFFu;    // BASIC | VOTE | ARITHMETIC | BALLOT | SHUFFLE | SHUFFLE_RELATIVE | CLUSTERED | QUAD
+            uint32_t quad_all = 0u;
+            vk_memcpy(pn + hdr + 0, &sg_size, 4);
+            vk_memcpy(pn + hdr + 4, &sg_stages, 4);
+            vk_memcpy(pn + hdr + 8, &sg_ops, 4);
+            vk_memcpy(pn + hdr + 12, &quad_all, 4);
         } else if (st == 1000190000u) { // VkPhysicalDeviceVertexAttributeDivisorPropertiesEXT
             uint32_t m = 65535;
             vk_memcpy(pn + hdr, &m, 4);
