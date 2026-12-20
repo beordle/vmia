@@ -6422,10 +6422,36 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
     }
     let is_vertex_only = !module.entry_points.is_empty()
         && module.entry_points.iter().all(|ep| ep.stage == naga::ShaderStage::Vertex);
+    fn block_always_returns(block: &naga::Block) -> bool {
+        for stmt in block.iter() {
+            match stmt {
+                naga::Statement::Return { .. } | naga::Statement::Kill => return true,
+                naga::Statement::Block(b) => {
+                    if block_always_returns(b) { return true; }
+                }
+                naga::Statement::If { accept, reject, .. } => {
+                    if block_always_returns(accept) && block_always_returns(reject) { return true; }
+                }
+                naga::Statement::Switch { cases, .. } => {
+                    if !cases.is_empty() && cases.iter().all(|c| c.fall_through || block_always_returns(&c.body)) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
     for (_, func) in module.functions.iter_mut() {
         sanitize_non_finite_exprs(func);
         lower_vec_logical_ops(func, &module.types, &module.global_variables);
         lower_int_image_samples(func, &module.types, &module.constants, &module.global_variables, vec3_u32_ty, vec2_u32_ty, vec2_f32_ty, vec2_i32_ty, &cube_storage_bindings, &int_cube_gvs, &int_cube_arr_gvs, &d1_bias_gvs);
+        if let Some(res) = &func.result {
+            if !block_always_returns(&func.body) {
+                let zv = func.expressions.append(naga::Expression::ZeroValue(res.ty), naga::Span::UNDEFINED);
+                func.body.push(naga::Statement::Return { value: Some(zv) }, naga::Span::UNDEFINED);
+            }
+        }
     }
     for ep in module.entry_points.iter_mut() {
         sanitize_non_finite_exprs(&mut ep.function);
