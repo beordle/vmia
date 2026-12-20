@@ -385,12 +385,25 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
     uint32_t id_entry_bb = next_id++;
 
     // Optional texture2D + sampler bindings and SSBO buffer bindings.
-    int has_tex = 0, has_buf = 0;
+    int has_tex = 0, has_buf = 0, got_tex_b = 0, got_smp_b = 0, got_buf_b = 0;
+    uint32_t tex_binding = 0u, smp_binding = 0u, buf_binding = 0u;
     for (uint32_t i = 0; i < out->binding_count; ++i) {
-        if (out->bindings[i].kind == AIR_RES_TEXTURE_2D || out->bindings[i].kind == AIR_RES_TEXTURE_CUBE) {
+        if (out->bindings[i].kind == AIR_RES_TEXTURE_2D || out->bindings[i].kind == AIR_RES_TEXTURE_CUBE ||
+            out->bindings[i].kind == AIR_RES_STORAGE_IMAGE_2D) {
             has_tex = 1;
+            if (!got_tex_b || out->bindings[i].metal_index == 3u) {
+                tex_binding = out->bindings[i].metal_index & 3u;
+                got_tex_b = 1;
+            }
+        } else if (out->bindings[i].kind == AIR_RES_SAMPLER) {
+            if (!got_smp_b) { smp_binding = out->bindings[i].metal_index & 3u; got_smp_b = 1; }
         } else if (out->bindings[i].kind == AIR_RES_BUFFER) {
             has_buf = 1;
+            uint32_t pref = (stage == AIR_FUNC_VERTEX) ? 2u : 1u;
+            if (!got_buf_b || out->bindings[i].metal_index == pref) {
+                buf_binding = out->bindings[i].metal_index & 3u;
+                got_buf_b = 1;
+            }
         }
     }
     uint32_t id_img_ty = has_tex ? next_id++ : 0;
@@ -842,27 +855,76 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
     }
 
     if (stage == AIR_FUNC_VERTEX) {
-        // Emit real vertex position from location 0 (x, y, 0.0, 1.0) and pass location 1 UV/color to fragment.
-        uint32_t vx = next_id++;
-        uint32_t vy = next_id++;
+        // Extract in0 = (x, y, z, w) from location 0.
+        uint32_t vx = next_id++, vy = next_id++, vz = next_id++, vw = next_id++;
+        spv_op(&body, SPV_OP_COMPOSITE_EXTRACT, 5); spv_push(&body, id_f32); spv_push(&body, vx); spv_push(&body, id_in_vec4); spv_push(&body, 0u);
+        spv_op(&body, SPV_OP_COMPOSITE_EXTRACT, 5); spv_push(&body, id_f32); spv_push(&body, vy); spv_push(&body, id_in_vec4); spv_push(&body, 1u);
+        spv_op(&body, SPV_OP_COMPOSITE_EXTRACT, 5); spv_push(&body, id_f32); spv_push(&body, vz); spv_push(&body, id_in_vec4); spv_push(&body, 2u);
+        spv_op(&body, SPV_OP_COMPOSITE_EXTRACT, 5); spv_push(&body, id_f32); spv_push(&body, vw); spv_push(&body, id_in_vec4); spv_push(&body, 3u);
         uint32_t pos = next_id++;
-        spv_op(&body, SPV_OP_COMPOSITE_EXTRACT, 5);
-        spv_push(&body, id_f32);
-        spv_push(&body, vx);
-        spv_push(&body, id_in_vec4);
-        spv_push(&body, 0u);
-        spv_op(&body, SPV_OP_COMPOSITE_EXTRACT, 5);
-        spv_push(&body, id_f32);
-        spv_push(&body, vy);
-        spv_push(&body, id_in_vec4);
-        spv_push(&body, 1u);
-        spv_op(&body, SPV_OP_COMPOSITE_CONSTRUCT, 7);
-        spv_push(&body, id_vec4);
-        spv_push(&body, pos);
-        spv_push(&body, vx);
-        spv_push(&body, vy);
-        spv_push(&body, id_c_zero);
-        spv_push(&body, id_c_one);
+        if (has_buf) {
+            // Multiply column-major 4x4 projection matrix M[0..15] from vertex SSBO (binding 12+buf) by in0.
+            uint32_t m_id[16];
+            for (uint32_t k = 0; k < 16; ++k) {
+                uint32_t c_idx = next_id++;
+                spv_op(&extra_consts, SPV_OP_CONSTANT, 4);
+                spv_push(&extra_consts, id_u32);
+                spv_push(&extra_consts, c_idx);
+                spv_push(&extra_consts, k);
+                uint32_t ptr = next_id++;
+                spv_op(&body, SPV_OP_ACCESS_CHAIN, 6);
+                spv_push(&body, id_ptr_ssbo_f32);
+                spv_push(&body, ptr);
+                spv_push(&body, id_var_ssbo);
+                spv_push(&body, id_c_u32_zero);
+                spv_push(&body, c_idx);
+                m_id[k] = next_id++;
+                spv_op(&body, SPV_OP_LOAD, 4);
+                spv_push(&body, id_f32);
+                spv_push(&body, m_id[k]);
+                spv_push(&body, ptr);
+            }
+            uint32_t out_c[4];
+            uint32_t in_c[4] = {vx, vy, vz, vw};
+            for (uint32_t row = 0; row < 4; ++row) {
+                uint32_t acc = 0;
+                for (uint32_t col = 0; col < 4; ++col) {
+                    uint32_t prod = next_id++;
+                    spv_op(&body, SPV_OP_FMUL, 5);
+                    spv_push(&body, id_f32);
+                    spv_push(&body, prod);
+                    spv_push(&body, m_id[col * 4u + row]);
+                    spv_push(&body, in_c[col]);
+                    if (col == 0) {
+                        acc = prod;
+                    } else {
+                        uint32_t sum = next_id++;
+                        spv_op(&body, SPV_OP_FADD, 5);
+                        spv_push(&body, id_f32);
+                        spv_push(&body, sum);
+                        spv_push(&body, acc);
+                        spv_push(&body, prod);
+                        acc = sum;
+                    }
+                }
+                out_c[row] = acc;
+            }
+            spv_op(&body, SPV_OP_COMPOSITE_CONSTRUCT, 7);
+            spv_push(&body, id_vec4);
+            spv_push(&body, pos);
+            spv_push(&body, out_c[0]);
+            spv_push(&body, out_c[1]);
+            spv_push(&body, id_c_zero);
+            spv_push(&body, id_c_one);
+        } else {
+            spv_op(&body, SPV_OP_COMPOSITE_CONSTRUCT, 7);
+            spv_push(&body, id_vec4);
+            spv_push(&body, pos);
+            spv_push(&body, vx);
+            spv_push(&body, vy);
+            spv_push(&body, id_c_zero);
+            spv_push(&body, id_c_one);
+        }
         spv_op(&body, SPV_OP_STORE, 3);
         spv_push(&body, id_var_out);
         spv_push(&body, pos);
@@ -1030,7 +1092,7 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
         spv_op(&spv, SPV_OP_DECORATE, 4);
         spv_push(&spv, id_var_img);
         spv_push(&spv, SPV_DEC_BINDING);
-        spv_push(&spv, 0);
+        spv_push(&spv, tex_binding);
 
         spv_op(&spv, SPV_OP_DECORATE, 4);
         spv_push(&spv, id_var_smp);
@@ -1039,7 +1101,7 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
         spv_op(&spv, SPV_OP_DECORATE, 4);
         spv_push(&spv, id_var_smp);
         spv_push(&spv, SPV_DEC_BINDING);
-        spv_push(&spv, 4u);
+        spv_push(&spv, 4u + smp_binding);
     }
     if (has_buf) {
         spv_op(&spv, SPV_OP_DECORATE, 4);
@@ -1061,7 +1123,7 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
         spv_op(&spv, SPV_OP_DECORATE, 4);
         spv_push(&spv, id_var_ssbo);
         spv_push(&spv, SPV_DEC_BINDING);
-        spv_push(&spv, 8u);
+        spv_push(&spv, (stage == AIR_FUNC_VERTEX ? 12u : 8u) + buf_binding);
     }
 
     // 7. Types, Constants & Global Variables
