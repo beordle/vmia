@@ -5609,13 +5609,54 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
         },
         naga::Span::UNDEFINED,
     );
+    let vec2_f32_ty = module.types.insert(
+        naga::Type {
+            name: None,
+            inner: TypeInner::Vector { size: naga::VectorSize::Bi, scalar: naga::Scalar::F32 },
+        },
+        naga::Span::UNDEFINED,
+    );
+    // Lower sampled integer cube textures (isamplerCube / usamplerCube) to texture_2d_array<i32/u32>
+    // because WGSL has no textureLoad(texture_cube<i32/u32>, ...). WebGPU binds the 6-layer cube
+    // image as a '2d-array' view automatically, and lower_int_image_samples projects (x,y,z) -> (uv, face).
+    let mut int_cube_gvs: Vec<Handle<naga::GlobalVariable>> = Vec::new();
+    {
+        let mut cube_updates: Vec<(Handle<naga::GlobalVariable>, naga::ScalarKind)> = Vec::new();
+        for (gvh, gv) in module.global_variables.iter() {
+            if let TypeInner::Image {
+                dim: naga::ImageDimension::Cube,
+                arrayed: false,
+                class: naga::ImageClass::Sampled { kind: kind @ (naga::ScalarKind::Uint | naga::ScalarKind::Sint), multi: false },
+            } = module.types[gv.ty].inner
+            {
+                cube_updates.push((gvh, kind));
+            }
+        }
+        for (gvh, kind) in cube_updates {
+            let arr_ty = module.types.insert(
+                naga::Type {
+                    name: None,
+                    inner: TypeInner::Image {
+                        dim: naga::ImageDimension::D2,
+                        arrayed: true,
+                        class: naga::ImageClass::Sampled { kind, multi: false },
+                    },
+                },
+                naga::Span::UNDEFINED,
+            );
+            module.global_variables[gvh].ty = arr_ty;
+            int_cube_gvs.push(gvh);
+        }
+    }
     fn lower_int_image_samples(
         func: &mut naga::Function,
         types: &naga::UniqueArena<naga::Type>,
         constants: &naga::Arena<naga::Constant>,
         globals: &naga::Arena<naga::GlobalVariable>,
         vec3_u32_ty: Handle<naga::Type>,
+        vec2_f32_ty: Handle<naga::Type>,
         cube_storage_bindings: &[(u32, u32)],
+        int_cube_gvs: &[Handle<naga::GlobalVariable>],
     ) {
         let mut targets = Vec::new();
         let mut arr_size_targets = Vec::new();
@@ -5649,7 +5690,7 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                         .binding
                         .as_ref()
                         .map_or(false, |rb| cube_storage_bindings.contains(&(rb.group, rb.binding)));
-                    if !is_cube_storage {
+                    if !is_cube_storage && !int_cube_gvs.contains(gv) {
                         if let TypeInner::Image { dim: naga::ImageDimension::D2, arrayed: true, .. } =
                             types[globals[*gv].ty].inner
                         {
@@ -5753,46 +5794,163 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                 }
             }
             if targets.contains(&old_h) {
-                if let naga::Expression::ImageSample { image, coordinate, array_index, .. } = old_e {
+                if let naga::Expression::ImageSample { image, coordinate, array_index, level, .. } = old_e {
+                    let is_int_cube = matches!(
+                        old_exprs[image],
+                        naga::Expression::GlobalVariable(gv) if int_cube_gvs.contains(&gv)
+                    );
                     let m_img = r(&map, image);
                     let m_coord = r(&map, coordinate);
                     let m_arr = ro(&map, array_index);
+                    // Allocate ALL Literal expressions first so extra_emits range never contains a Literal.
                     let zero_i = new_exprs.append(naga::Expression::Literal(naga::Literal::I32(0)), naga::Span::UNDEFINED);
-                    let qsize = new_exprs.append(
-                        naga::Expression::ImageQuery { image: m_img, query: naga::ImageQuery::Size { level: Some(zero_i) } },
+                    let one_i = new_exprs.append(naga::Expression::Literal(naga::Literal::I32(1)), naga::Span::UNDEFINED);
+                    let half_f = new_exprs.append(naga::Expression::Literal(naga::Literal::F32(0.5)), naga::Span::UNDEFINED);
+                    let eps_f = new_exprs.append(naga::Expression::Literal(naga::Literal::F32(1e-6)), naga::Span::UNDEFINED);
+                    let (zero_f, one_f, max_uv_f, i2, i3, i4, i5) = if is_int_cube {
+                        (
+                            new_exprs.append(naga::Expression::Literal(naga::Literal::F32(0.0)), naga::Span::UNDEFINED),
+                            new_exprs.append(naga::Expression::Literal(naga::Literal::F32(1.0)), naga::Span::UNDEFINED),
+                            new_exprs.append(naga::Expression::Literal(naga::Literal::F32(0.9999999)), naga::Span::UNDEFINED),
+                            new_exprs.append(naga::Expression::Literal(naga::Literal::I32(2)), naga::Span::UNDEFINED),
+                            new_exprs.append(naga::Expression::Literal(naga::Literal::I32(3)), naga::Span::UNDEFINED),
+                            new_exprs.append(naga::Expression::Literal(naga::Literal::I32(4)), naga::Span::UNDEFINED),
+                            new_exprs.append(naga::Expression::Literal(naga::Literal::I32(5)), naga::Span::UNDEFINED),
+                        )
+                    } else {
+                        (zero_i, zero_i, zero_i, zero_i, zero_i, zero_i, zero_i)
+                    };
+                    let mut first_emit: Option<naga::Handle<naga::Expression>> = None;
+                    let mut track = |h: naga::Handle<naga::Expression>| -> naga::Handle<naga::Expression> {
+                        if first_emit.is_none() { first_emit = Some(h); }
+                        h
+                    };
+                    // Project cube 3D direction (x, y, z) -> (uv: vec2<f32>, face: i32, ma: f32)
+                    let (uv_or_coord, final_arr, cube_ma) = if is_int_cube {
+                        let cx = track(new_exprs.append(naga::Expression::AccessIndex { base: m_coord, index: 0 }, naga::Span::UNDEFINED));
+                        let cy = track(new_exprs.append(naga::Expression::AccessIndex { base: m_coord, index: 1 }, naga::Span::UNDEFINED));
+                        let cz = track(new_exprs.append(naga::Expression::AccessIndex { base: m_coord, index: 2 }, naga::Span::UNDEFINED));
+                        let ax = track(new_exprs.append(naga::Expression::Math { fun: naga::MathFunction::Abs, arg: cx, arg1: None, arg2: None, arg3: None }, naga::Span::UNDEFINED));
+                        let ay = track(new_exprs.append(naga::Expression::Math { fun: naga::MathFunction::Abs, arg: cy, arg1: None, arg2: None, arg3: None }, naga::Span::UNDEFINED));
+                        let az = track(new_exprs.append(naga::Expression::Math { fun: naga::MathFunction::Abs, arg: cz, arg1: None, arg2: None, arg3: None }, naga::Span::UNDEFINED));
+                        let x_ge_y = track(new_exprs.append(naga::Expression::Binary { op: naga::BinaryOperator::GreaterEqual, left: ax, right: ay }, naga::Span::UNDEFINED));
+                        let x_ge_z = track(new_exprs.append(naga::Expression::Binary { op: naga::BinaryOperator::GreaterEqual, left: ax, right: az }, naga::Span::UNDEFINED));
+                        let is_x = track(new_exprs.append(naga::Expression::Binary { op: naga::BinaryOperator::LogicalAnd, left: x_ge_y, right: x_ge_z }, naga::Span::UNDEFINED));
+                        let not_x = track(new_exprs.append(naga::Expression::Unary { op: naga::UnaryOperator::LogicalNot, expr: is_x }, naga::Span::UNDEFINED));
+                        let y_ge_z = track(new_exprs.append(naga::Expression::Binary { op: naga::BinaryOperator::GreaterEqual, left: ay, right: az }, naga::Span::UNDEFINED));
+                        let is_y = track(new_exprs.append(naga::Expression::Binary { op: naga::BinaryOperator::LogicalAnd, left: not_x, right: y_ge_z }, naga::Span::UNDEFINED));
+                        let x_pos = track(new_exprs.append(naga::Expression::Binary { op: naga::BinaryOperator::GreaterEqual, left: cx, right: zero_f }, naga::Span::UNDEFINED));
+                        let y_pos = track(new_exprs.append(naga::Expression::Binary { op: naga::BinaryOperator::GreaterEqual, left: cy, right: zero_f }, naga::Span::UNDEFINED));
+                        let z_pos = track(new_exprs.append(naga::Expression::Binary { op: naga::BinaryOperator::GreaterEqual, left: cz, right: zero_f }, naga::Span::UNDEFINED));
+                        let neg_x = track(new_exprs.append(naga::Expression::Unary { op: naga::UnaryOperator::Negate, expr: cx }, naga::Span::UNDEFINED));
+                        let neg_y = track(new_exprs.append(naga::Expression::Unary { op: naga::UnaryOperator::Negate, expr: cy }, naga::Span::UNDEFINED));
+                        let neg_z = track(new_exprs.append(naga::Expression::Unary { op: naga::UnaryOperator::Negate, expr: cz }, naga::Span::UNDEFINED));
+                        let sc_x = track(new_exprs.append(naga::Expression::Select { condition: x_pos, accept: neg_z, reject: cz }, naga::Span::UNDEFINED));
+                        let sc_z = track(new_exprs.append(naga::Expression::Select { condition: z_pos, accept: cx, reject: neg_x }, naga::Span::UNDEFINED));
+                        let sc_yz = track(new_exprs.append(naga::Expression::Select { condition: is_y, accept: cx, reject: sc_z }, naga::Span::UNDEFINED));
+                        let sc = track(new_exprs.append(naga::Expression::Select { condition: is_x, accept: sc_x, reject: sc_yz }, naga::Span::UNDEFINED));
+                        let tc_y = track(new_exprs.append(naga::Expression::Select { condition: y_pos, accept: cz, reject: neg_z }, naga::Span::UNDEFINED));
+                        let tc = track(new_exprs.append(naga::Expression::Select { condition: is_y, accept: tc_y, reject: neg_y }, naga::Span::UNDEFINED));
+                        let ma_yz = track(new_exprs.append(naga::Expression::Select { condition: is_y, accept: ay, reject: az }, naga::Span::UNDEFINED));
+                        let ma = track(new_exprs.append(naga::Expression::Select { condition: is_x, accept: ax, reject: ma_yz }, naga::Span::UNDEFINED));
+                        let safe_ma = track(new_exprs.append(naga::Expression::Math { fun: naga::MathFunction::Max, arg: ma, arg1: Some(eps_f), arg2: None, arg3: None }, naga::Span::UNDEFINED));
+                        let face_x = track(new_exprs.append(naga::Expression::Select { condition: x_pos, accept: zero_i, reject: one_i }, naga::Span::UNDEFINED));
+                        let face_y = track(new_exprs.append(naga::Expression::Select { condition: y_pos, accept: i2, reject: i3 }, naga::Span::UNDEFINED));
+                        let face_z = track(new_exprs.append(naga::Expression::Select { condition: z_pos, accept: i4, reject: i5 }, naga::Span::UNDEFINED));
+                        let face_yz = track(new_exprs.append(naga::Expression::Select { condition: is_y, accept: face_y, reject: face_z }, naga::Span::UNDEFINED));
+                        let face = track(new_exprs.append(naga::Expression::Select { condition: is_x, accept: face_x, reject: face_yz }, naga::Span::UNDEFINED));
+                        let sc_div = track(new_exprs.append(naga::Expression::Binary { op: naga::BinaryOperator::Divide, left: sc, right: safe_ma }, naga::Span::UNDEFINED));
+                        let tc_div = track(new_exprs.append(naga::Expression::Binary { op: naga::BinaryOperator::Divide, left: tc, right: safe_ma }, naga::Span::UNDEFINED));
+                        let u_p1 = track(new_exprs.append(naga::Expression::Binary { op: naga::BinaryOperator::Add, left: sc_div, right: one_f }, naga::Span::UNDEFINED));
+                        let v_p1 = track(new_exprs.append(naga::Expression::Binary { op: naga::BinaryOperator::Add, left: tc_div, right: one_f }, naga::Span::UNDEFINED));
+                        let u_raw = track(new_exprs.append(naga::Expression::Binary { op: naga::BinaryOperator::Multiply, left: u_p1, right: half_f }, naga::Span::UNDEFINED));
+                        let v_raw = track(new_exprs.append(naga::Expression::Binary { op: naga::BinaryOperator::Multiply, left: v_p1, right: half_f }, naga::Span::UNDEFINED));
+                        let u_c = track(new_exprs.append(naga::Expression::Math { fun: naga::MathFunction::Clamp, arg: u_raw, arg1: Some(zero_f), arg2: Some(max_uv_f), arg3: None }, naga::Span::UNDEFINED));
+                        let v_c = track(new_exprs.append(naga::Expression::Math { fun: naga::MathFunction::Clamp, arg: v_raw, arg1: Some(zero_f), arg2: Some(max_uv_f), arg3: None }, naga::Span::UNDEFINED));
+                        let uv = track(new_exprs.append(naga::Expression::Compose { ty: vec2_f32_ty, components: vec![u_c, v_c] }, naga::Span::UNDEFINED));
+                        (uv, Some(face), Some(safe_ma))
+                    } else {
+                        let wrapped = track(new_exprs.append(
+                            naga::Expression::Math { fun: naga::MathFunction::Fract, arg: m_coord, arg1: None, arg2: None, arg3: None },
+                            naga::Span::UNDEFINED,
+                        ));
+                        (wrapped, m_arr, None)
+                    };
+                    // Compute mip level for Exact(lod) and Gradient { x, y }
+                    let lvl_i = match level {
+                        naga::SampleLevel::Exact(lod_h) => {
+                            let m_lod = r(&map, lod_h);
+                            let lod_p = track(new_exprs.append(naga::Expression::Binary { op: naga::BinaryOperator::Add, left: m_lod, right: half_f }, naga::Span::UNDEFINED));
+                            let lod_fl = track(new_exprs.append(naga::Expression::Math { fun: naga::MathFunction::Floor, arg: lod_p, arg1: None, arg2: None, arg3: None }, naga::Span::UNDEFINED));
+                            let lod_s = track(new_exprs.append(naga::Expression::As { expr: lod_fl, kind: naga::ScalarKind::Sint, convert: Some(4) }, naga::Span::UNDEFINED));
+                            let nl = track(new_exprs.append(naga::Expression::ImageQuery { image: m_img, query: naga::ImageQuery::NumLevels }, naga::Span::UNDEFINED));
+                            let nl_i = track(new_exprs.append(naga::Expression::As { expr: nl, kind: naga::ScalarKind::Sint, convert: Some(4) }, naga::Span::UNDEFINED));
+                            let max_l = track(new_exprs.append(naga::Expression::Binary { op: naga::BinaryOperator::Subtract, left: nl_i, right: one_i }, naga::Span::UNDEFINED));
+                            track(new_exprs.append(naga::Expression::Math { fun: naga::MathFunction::Clamp, arg: lod_s, arg1: Some(zero_i), arg2: Some(max_l), arg3: None }, naga::Span::UNDEFINED))
+                        }
+                        naga::SampleLevel::Gradient { x, y } => {
+                            let m_dx = r(&map, x);
+                            let m_dy = r(&map, y);
+                            let sz0 = track(new_exprs.append(naga::Expression::ImageQuery { image: m_img, query: naga::ImageQuery::Size { level: Some(zero_i) } }, naga::Span::UNDEFINED));
+                            let sz0_f = track(new_exprs.append(naga::Expression::As { expr: sz0, kind: naga::ScalarKind::Float, convert: Some(4) }, naga::Span::UNDEFINED));
+                            let rho = if let Some(safe_ma) = cube_ma {
+                                let sz0_x = track(new_exprs.append(naga::Expression::AccessIndex { base: sz0_f, index: 0 }, naga::Span::UNDEFINED));
+                                let len_x = track(new_exprs.append(naga::Expression::Math { fun: naga::MathFunction::Length, arg: m_dx, arg1: None, arg2: None, arg3: None }, naga::Span::UNDEFINED));
+                                let len_y = track(new_exprs.append(naga::Expression::Math { fun: naga::MathFunction::Length, arg: m_dy, arg1: None, arg2: None, arg3: None }, naga::Span::UNDEFINED));
+                                let max_d = track(new_exprs.append(naga::Expression::Math { fun: naga::MathFunction::Max, arg: len_x, arg1: Some(len_y), arg2: None, arg3: None }, naga::Span::UNDEFINED));
+                                let half_sz = track(new_exprs.append(naga::Expression::Binary { op: naga::BinaryOperator::Multiply, left: sz0_x, right: half_f }, naga::Span::UNDEFINED));
+                                let scale = track(new_exprs.append(naga::Expression::Binary { op: naga::BinaryOperator::Divide, left: half_sz, right: safe_ma }, naga::Span::UNDEFINED));
+                                track(new_exprs.append(naga::Expression::Binary { op: naga::BinaryOperator::Multiply, left: max_d, right: scale }, naga::Span::UNDEFINED))
+                            } else {
+                                let dx_s = track(new_exprs.append(naga::Expression::Binary { op: naga::BinaryOperator::Multiply, left: m_dx, right: sz0_f }, naga::Span::UNDEFINED));
+                                let dy_s = track(new_exprs.append(naga::Expression::Binary { op: naga::BinaryOperator::Multiply, left: m_dy, right: sz0_f }, naga::Span::UNDEFINED));
+                                let len_x = track(new_exprs.append(naga::Expression::Math { fun: naga::MathFunction::Length, arg: dx_s, arg1: None, arg2: None, arg3: None }, naga::Span::UNDEFINED));
+                                let len_y = track(new_exprs.append(naga::Expression::Math { fun: naga::MathFunction::Length, arg: dy_s, arg1: None, arg2: None, arg3: None }, naga::Span::UNDEFINED));
+                                track(new_exprs.append(naga::Expression::Math { fun: naga::MathFunction::Max, arg: len_x, arg1: Some(len_y), arg2: None, arg3: None }, naga::Span::UNDEFINED))
+                            };
+                            let rho_c = track(new_exprs.append(naga::Expression::Math { fun: naga::MathFunction::Max, arg: rho, arg1: Some(eps_f), arg2: None, arg3: None }, naga::Span::UNDEFINED));
+                            let lod_f = track(new_exprs.append(naga::Expression::Math { fun: naga::MathFunction::Log2, arg: rho_c, arg1: None, arg2: None, arg3: None }, naga::Span::UNDEFINED));
+                            let lod_p = track(new_exprs.append(naga::Expression::Binary { op: naga::BinaryOperator::Add, left: lod_f, right: half_f }, naga::Span::UNDEFINED));
+                            let lod_fl = track(new_exprs.append(naga::Expression::Math { fun: naga::MathFunction::Floor, arg: lod_p, arg1: None, arg2: None, arg3: None }, naga::Span::UNDEFINED));
+                            let lod_s = track(new_exprs.append(naga::Expression::As { expr: lod_fl, kind: naga::ScalarKind::Sint, convert: Some(4) }, naga::Span::UNDEFINED));
+                            let nl = track(new_exprs.append(naga::Expression::ImageQuery { image: m_img, query: naga::ImageQuery::NumLevels }, naga::Span::UNDEFINED));
+                            let nl_i = track(new_exprs.append(naga::Expression::As { expr: nl, kind: naga::ScalarKind::Sint, convert: Some(4) }, naga::Span::UNDEFINED));
+                            let max_l = track(new_exprs.append(naga::Expression::Binary { op: naga::BinaryOperator::Subtract, left: nl_i, right: one_i }, naga::Span::UNDEFINED));
+                            track(new_exprs.append(naga::Expression::Math { fun: naga::MathFunction::Clamp, arg: lod_s, arg1: Some(zero_i), arg2: Some(max_l), arg3: None }, naga::Span::UNDEFINED))
+                        }
+                        _ => zero_i,
+                    };
+                    let qsize = track(new_exprs.append(
+                        naga::Expression::ImageQuery { image: m_img, query: naga::ImageQuery::Size { level: Some(lvl_i) } },
                         naga::Span::UNDEFINED,
-                    );
-                    let size_f = new_exprs.append(
+                    ));
+                    let size_f = track(new_exprs.append(
                         naga::Expression::As { expr: qsize, kind: naga::ScalarKind::Float, convert: Some(4) },
                         naga::Span::UNDEFINED,
-                    );
-                    let wrapped = new_exprs.append(
-                        naga::Expression::Math { fun: naga::MathFunction::Fract, arg: m_coord, arg1: None, arg2: None, arg3: None },
+                    ));
+                    let scaled = track(new_exprs.append(
+                        naga::Expression::Binary { op: naga::BinaryOperator::Multiply, left: uv_or_coord, right: size_f },
                         naga::Span::UNDEFINED,
-                    );
-                    let scaled = new_exprs.append(
-                        naga::Expression::Binary { op: naga::BinaryOperator::Multiply, left: wrapped, right: size_f },
-                        naga::Span::UNDEFINED,
-                    );
-                    let floored = new_exprs.append(
+                    ));
+                    let floored = track(new_exprs.append(
                         naga::Expression::Math { fun: naga::MathFunction::Floor, arg: scaled, arg1: None, arg2: None, arg3: None },
                         naga::Span::UNDEFINED,
-                    );
-                    let icoord = new_exprs.append(
+                    ));
+                    let icoord = track(new_exprs.append(
                         naga::Expression::As { expr: floored, kind: naga::ScalarKind::Sint, convert: Some(4) },
                         naga::Span::UNDEFINED,
-                    );
+                    ));
                     let new_h = new_exprs.append(
                         naga::Expression::ImageLoad {
                             image: m_img,
                             coordinate: icoord,
-                            array_index: m_arr,
+                            array_index: final_arr,
                             sample: None,
-                            level: Some(zero_i),
+                            level: Some(lvl_i),
                         },
                         naga::Span::UNDEFINED,
                     );
-                    extra_emits.push((new_h, naga::Range::new_from_bounds(qsize, icoord)));
+                    extra_emits.push((new_h, naga::Range::new_from_bounds(first_emit.unwrap(), icoord)));
                     map.push(new_h);
                     continue;
                 }
@@ -6069,12 +6227,12 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
     for (_, func) in module.functions.iter_mut() {
         sanitize_non_finite_exprs(func);
         lower_vec_logical_ops(func, &module.types, &module.global_variables);
-        lower_int_image_samples(func, &module.types, &module.constants, &module.global_variables, vec3_u32_ty, &cube_storage_bindings);
+        lower_int_image_samples(func, &module.types, &module.constants, &module.global_variables, vec3_u32_ty, vec2_f32_ty, &cube_storage_bindings, &int_cube_gvs);
     }
     for ep in module.entry_points.iter_mut() {
         sanitize_non_finite_exprs(&mut ep.function);
         lower_vec_logical_ops(&mut ep.function, &module.types, &module.global_variables);
-        lower_int_image_samples(&mut ep.function, &module.types, &module.constants, &module.global_variables, vec3_u32_ty, &cube_storage_bindings);
+        lower_int_image_samples(&mut ep.function, &module.types, &module.constants, &module.global_variables, vec3_u32_ty, vec2_f32_ty, &cube_storage_bindings, &int_cube_gvs);
     }
     // Fix two Naga 24 SPIR-V frontend atomic issues before Emit deduplication:
     // 1. OpAtomicCompareExchange appends AccessIndex(atomic_result, 0) BEFORE calling
