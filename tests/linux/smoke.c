@@ -3299,7 +3299,9 @@ static int run_stack_teardown(void) {
             printf("FAIL stack-teardown: clone: %s\n", strerror((int)-tid));
             return 1;
         }
-        while (teardown_tid_word) syscall(SYS_futex, &teardown_tid_word, FUTEX_WAIT, teardown_tid_word, NULL, NULL, 0);
+        // One read of the word a wait is for: a second could see the 0 the thread's end wrote after
+        // the first, and a FUTEX_WAIT for 0 would then sleep past the wake that came with it.
+        for (int word; (word = teardown_tid_word);) syscall(SYS_futex, &teardown_tid_word, FUTEX_WAIT, word, NULL, NULL, 0);
     }
     printf("PASSED\n");
     return 0;

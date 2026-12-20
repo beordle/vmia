@@ -33,13 +33,6 @@
 间歇失败（偶发一次、单独重跑能过的）都登记在 `tests/flaky/known.txt`（50-flaky.md）：CI 和 `check_build.sh` 遇到它们时自动单独重跑，带匹配特征的不让检查失败，但每次触发都报告。下面几条是它们查原因的地方；查清修好后，在同一提交里删掉这里的条目和登记项。新的间歇失败先登记（报告里有草稿），再在这里写调查。
 
 - **check L 的 `shadow-dynamic-on-v2` 挂在 `lease-write` 一次**：2026-12-13 在 `0482bc03` 的构建上跑完整 L 时，smoke 打完 `ok lease-read-break` 后停住，被看门狗在 1200 s 时结束（之前用行缓冲输出，所以停在那一行就是卡在那里：`check_leases` 里本进程 `open(O_RDWR)` 到 `lease-write` 之间）。租约的等待最长 45 s（`core/instance/lease.c`），挂满 1200 s 不像租约本身，更像有人持着租约表的锁不放（与 `宿主进程持着进程表锁结束` 同类）。在 `f322e415` 上，`smoke_dynamic --cpu x86-64-v2` 三个并行跑 12 次、单独循环租约序列（4 个 CPU 占满）都没有复现。再遇到时先抓 gdb 的各线程栈和租约表的 `lock` 字。
-- **check L 的 `shadow-stack-teardown` 超时一次**（Linux worker，全量 L 与另一个 ReDroid 启动同时跑，2026-12-19）：
-  60 秒的 alarm 到了，没有输出。单独重跑通过；单独、10 个并行、6 个忙循环加压下各跑数十次（每次 3 轮，另试过
-  每次 200 轮）都没复现。曾怀疑 `CLONE_PARENT_SETTID` 在线程开始后才写（`core/task/sys_process.c`
-  `kernel_clone_task`，线程先结束、清了字之后再写上 tid，等待就永远不醒），但 Linux worker 的新线程要等进程锁才
-  运行客体代码，不会先结束。之后用一个探针验证过（新线程的第一件事是读 `CLONE_PARENT_SETTID` 的字，2000 轮里
-  看到旧值的次数）：Linux worker 单独 0 次、6 个并行加 4 个忙循环各 0 次，Windows worker（wine）0 次，原生 0 次，
-  所以这个顺序在两个宿主上都观察不到，不是原因。下次复现时先看它停在哪一轮、字的值。
 - **`sigchld-once` 偶发失败一次**（`--debug interp`，检查 L 满负载时；2026-12）：`39 of 40 rounds saw one, 0 more than one`，即某一轮 waitpid 返回时 handler 还没收到这个子进程的 SIGCHLD，或收到的 `si_pid` 不是它。单独放大到几千轮（空闲、16 个忙循环加压、有无第二个线程、shadow 和 interp）都没复现，wait 返回前取走子进程信号、按 forking 线程选接收者这两处也与 Linux 一致。可疑点：smoke 里更早的检查留下的子进程在这一轮退出，SIGCHLD 合并后 `si_pid` 不同。下次复现时先看 smoke 前面有没有没收尸的子进程。
 - **`shadow-inprocess-window-bash` 偶发失败一次**（检查 L 满负载时，2026-12-19，基于 `9bea0a4` 的工作树）：输出只有 `30`，没有 `listed`，stderr 为空，即 `x=$(ls / | wc -l)` 得到 0 或空，或 `[` 判断失败；重跑通过。用改动前后的 worker（`--debug window=chunked --root /`）各跑 20 次串行、60 次 8 路并发，都没复现。可疑点：单宿主进程模式下 `$(...)` 子 shell 的管道读端在 `ls` 写完之前就看到 EOF。下次复现时保留 `--trace=fs,proc` 的输出。
 - **`sigchld-once` 偶发失败一次**（`--debug interp`，检查 L 满负载时；2026-12）：`39 of 40 rounds saw one, 0 more than one`，即某一轮 waitpid 返回时 handler 还没收到这个子进程的 SIGCHLD，或收到的 `si_pid` 不是它。单独放大到几千轮（空闲、16 个忙循环加压、有无第二个线程、shadow 和 interp）都没复现，wait 返回前取走子进程信号、按 forking 线程选接收者这两处也与 Linux 一致。可疑点：smoke 里更早的检查留下的子进程在这一轮退出，SIGCHLD 合并后 `si_pid` 不同。下次复现时先看 smoke 前面有没有没收尸的子进程。2026-12-19 在 `shadow-attach-kick-smoke` 里也出现过一次（shadow 引擎，检查 L，同机在跑 gVisor 的 guard），重跑通过；同一天还在宿主内核上跑的 `smoke_pie-host` 出现过一次，说明它也可能是测试本身的时序问题，不只是 worker 的。

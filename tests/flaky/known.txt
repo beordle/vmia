@@ -53,10 +53,3 @@ flaky  linux:shadow-dynamic-on-v2  -- hung after "ok lease-read-break", between 
     signature  ^harness: hung after [0-9]+ s; last line: ok lease-read-break$
     reproduce  sh tests/linux/run.sh /tmp/l; for i in $(seq 50); do timeout 120 /tmp/l/vmia run --cpu x86-64-v2 -e SMOKE_ENV=yes --root / /tmp/l/smoke_dynamic >/dev/null || break; done
     todo       runtime/refactor/TODO.md **check L 的 `shadow-dynamic-on-v2` 挂在 `lease-write` 一次**
-
-flaky  linux:shadow-stack-teardown  -- the Linux worker: smoke stack-teardown's 60 s alarm fired (3 rounds of a thread that unmaps its stack and ends)
-    cells      linux-x86_64
-    first      2026-12-19 39c4c96b
-    signature  ^Alarm clock$
-    reproduce  sh tests/linux/run.sh /tmp/l; for i in $(seq 200); do timeout 70 /tmp/l/vmia run --root / /tmp/l/smoke stack-teardown >/dev/null || break; done
-    todo       runtime/refactor/TODO.md **check L 的 `shadow-stack-teardown` 超时一次**
