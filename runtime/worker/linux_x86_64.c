@@ -553,16 +553,6 @@ static int64_t map(WorkerProcess *self, GuestFdTable *table, const uint64_t args
 }
 
 #if defined(__aarch64__)
-typedef struct {
-    uint64_t base;
-    uint64_t size;
-    uint64_t offset;
-    int fd;
-} LinuxSharedObjSlot;
-
-static LinuxSharedObjSlot linux_shared_obj_ring[64];
-static _Atomic uint32_t linux_shared_obj_cursor;
-
 static int64_t linux_map_shared_object(const MmSource *source, uint64_t offset, uint64_t size, unsigned protection) {
     KernelTask *task = kernel_current;
     if (!task || !source) return -LINUX_EINVAL;
@@ -572,15 +562,6 @@ static int64_t linux_map_shared_object(const MmSource *source, uint64_t offset, 
     unsigned held = kernel_lock_widen(task, KSYS_LOCK_MM_WRITE);
     int64_t mapped = mm_map_backing(&call, args, source);
     kernel_lock_narrow(task, held);
-    if (mapped >= 0 && source->host_file >= 0) {
-        uint32_t slot = atomic_fetch_add_explicit(&linux_shared_obj_cursor, 1, memory_order_relaxed) & 63u;
-        linux_shared_obj_ring[slot] = (LinuxSharedObjSlot){
-            .base = (uint64_t)mapped,
-            .size = size,
-            .offset = offset,
-            .fd = (int)source->host_file,
-        };
-    }
     return mapped;
 }
 
@@ -591,17 +572,31 @@ static int linux_darwin_remap_shared(const GuestMemory *memory, uint64_t target,
     void *src_ptr = guest_memory_data(memory, source);
     if (!dst_ptr || !src_ptr) return DARWIN_KERN_NO_SPACE;
 
-    // 1. If source came from linux_map_shared_object (e.g. mach_make_memory_entry memfd),
-    //    MAP_SHARED|MAP_FIXED the exact same memfd onto target so both share physical pages.
-    for (uint32_t i = 0; i < 64u; ++i) {
-        LinuxSharedObjSlot s = linux_shared_obj_ring[i];
-        if (s.fd >= 0 && s.size > 0 && source >= s.base && source - s.base <= s.size &&
-            size <= s.size - (source - s.base)) {
-            uint64_t foff = s.offset + (source - s.base);
-            void *r = mmap(dst_ptr, (size_t)size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, s.fd, (off_t)foff);
-            if (r != MAP_FAILED) {
-                if (maximum) *maximum = 7u; // READ|WRITE|EXEC
-                return 0;
+    // 1. If source is backed by a live kernel shared memory object (e.g. mach_make_memory_entry
+    //    or IOSurface memfd), fetch a fresh host fd from the instance broker and MAP_SHARED|MAP_FIXED
+    //    the exact same backing onto target so both aliases share physical pages (never caching raw fds).
+    KernelTask *task = kernel_current;
+    Instance *instance = (task && task->process) ? task->process->instance : NULL;
+    size_t ridx = 0;
+    if (instance && instance->fetch_handle && memory->objects && mm_find_region(memory, source, &ridx)) {
+        const GuestRegion *reg = guest_region_at(memory, ridx);
+        KernelObjectKey key;
+        if (reg && source >= reg->start.value && size <= reg->size - (source - reg->start.value) &&
+            !kernel_object_key(memory->objects, reg->object, &key) &&
+            (key.kind == KERNEL_OBJECT_DARWIN_MEMORY || key.kind == KERNEL_OBJECT_DARWIN_SURFACE)) {
+            int64_t handle = -1;
+            if (!instance->fetch_handle(instance, (int64_t)key.key[0], 0, &handle) && handle >= 0) {
+                uint64_t foff = reg->offset + (source - reg->start.value);
+                struct stat st;
+                int ok = (fstat((int)handle, &st) == 0 && (uint64_t)st.st_size >= foff + size);
+                void *r = ok ? mmap(dst_ptr, (size_t)size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED,
+                                    (int)handle, (off_t)foff)
+                             : MAP_FAILED;
+                close((int)handle);
+                if (r != MAP_FAILED) {
+                    if (maximum) *maximum = 7u; // READ|WRITE|EXEC
+                    return 0;
+                }
             }
         }
     }
