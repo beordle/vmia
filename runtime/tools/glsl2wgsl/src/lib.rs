@@ -3317,6 +3317,145 @@ fn lower_smod_spirv(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(out_bytes)
 }
 
+fn strip_unreachable_blocks_spirv(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() < 20 || bytes.len() % 4 != 0 { return None; }
+    let nw = bytes.len() / 4;
+    let words: Vec<u32> = (0..nw)
+        .map(|i| u32::from_le_bytes([bytes[i*4], bytes[i*4+1], bytes[i*4+2], bytes[i*4+3]]))
+        .collect();
+    // Scan each function's basic blocks and drop any block unreachable from the function entry block.
+    let mut dead_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut dead_labels: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut i = 5usize;
+    while i < nw {
+        let w = words[i];
+        let wc = (w >> 16) as usize;
+        let op = w & 0xFFFF;
+        if wc == 0 || i + wc > nw { break; }
+        if op == 54 { // OpFunction
+            let mut blocks: Vec<(u32, usize, usize, Vec<u32>)> = Vec::new(); // (label, start, end, targets)
+            let mut k = i + wc;
+            let mut cur_label: Option<(u32, usize, Vec<u32>)> = None;
+            while k < nw {
+                let kw = words[k];
+                let kwc = (kw >> 16) as usize;
+                let kop = kw & 0xFFFF;
+                if kwc == 0 || k + kwc > nw { break; }
+                if kop == 56 { // OpFunctionEnd
+                    if let Some((lbl, st, tgs)) = cur_label.take() {
+                        blocks.push((lbl, st, k, tgs));
+                    }
+                    k += kwc;
+                    break;
+                }
+                if kop == 248 && kwc == 2 { // OpLabel
+                    if let Some((lbl, st, tgs)) = cur_label.take() {
+                        blocks.push((lbl, st, k, tgs));
+                    }
+                    cur_label = Some((words[k + 1], k, Vec::new()));
+                } else if let Some((_, _, ref mut tgs)) = cur_label {
+                    match kop {
+                        246 if kwc >= 3 => { tgs.push(words[k + 1]); tgs.push(words[k + 2]); } // OpLoopMerge
+                        247 if kwc >= 2 => { tgs.push(words[k + 1]); } // OpSelectionMerge
+                        249 if kwc == 2 => { tgs.push(words[k + 1]); } // OpBranch
+                        250 if kwc >= 4 => { tgs.push(words[k + 2]); tgs.push(words[k + 3]); } // OpBranchConditional
+                        251 if kwc >= 3 => { // OpSwitch %sel %default lit0 lbl0 ...
+                            tgs.push(words[k + 2]);
+                            let mut s = 4usize;
+                            while s < kwc {
+                                tgs.push(words[k + s]);
+                                s += 2;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                k += kwc;
+            }
+            if blocks.len() > 1 {
+                let mut adj: std::collections::HashMap<u32, &[u32]> = std::collections::HashMap::new();
+                for (lbl, _, _, tgs) in &blocks {
+                    adj.insert(*lbl, tgs.as_slice());
+                }
+                let mut reachable: std::collections::HashSet<u32> = std::collections::HashSet::new();
+                let mut stack = vec![blocks[0].0];
+                reachable.insert(blocks[0].0);
+                while let Some(u) = stack.pop() {
+                    if let Some(&tgs) = adj.get(&u) {
+                        for &v in tgs {
+                            if reachable.insert(v) {
+                                stack.push(v);
+                            }
+                        }
+                    }
+                }
+                for (lbl, st, en, _) in &blocks {
+                    if !reachable.contains(lbl) {
+                        dead_ranges.push((*st, *en));
+                        dead_labels.insert(*lbl);
+                    }
+                }
+            }
+            i = k;
+            continue;
+        }
+        i += wc;
+    }
+    if dead_ranges.is_empty() { return None; }
+    dead_ranges.sort_by_key(|r| r.0);
+
+    let mut out_words: Vec<u32> = Vec::with_capacity(nw);
+    out_words.extend_from_slice(&words[..5]);
+    let mut dr_idx = 0usize;
+    let mut j = 5usize;
+    while j < nw {
+        if dr_idx < dead_ranges.len() && j >= dead_ranges[dr_idx].0 {
+            j = dead_ranges[dr_idx].1;
+            dr_idx += 1;
+            continue;
+        }
+        let w = words[j];
+        let wc = (w >> 16) as usize;
+        let op = w & 0xFFFF;
+        if wc == 0 || j + wc > nw {
+            out_words.extend_from_slice(&words[j..]);
+            break;
+        }
+        if op == 245 && wc >= 5 { // OpPhi %ty %res (val, lbl)...
+            let mut kept: Vec<u32> = Vec::with_capacity(wc);
+            let mut p = 3usize;
+            let mut dropped_any = false;
+            while p + 1 < wc {
+                let val = words[j + p];
+                let lbl = words[j + p + 1];
+                if dead_labels.contains(&lbl) {
+                    dropped_any = true;
+                } else {
+                    kept.push(val);
+                    kept.push(lbl);
+                }
+                p += 2;
+            }
+            if dropped_any && !kept.is_empty() {
+                let new_wc = (3 + kept.len()) as u32;
+                out_words.push((new_wc << 16) | 245u32);
+                out_words.push(words[j + 1]);
+                out_words.push(words[j + 2]);
+                out_words.extend_from_slice(&kept);
+                j += wc;
+                continue;
+            }
+        }
+        out_words.extend_from_slice(&words[j..j + wc]);
+        j += wc;
+    }
+    let mut out_bytes = Vec::with_capacity(out_words.len() * 4);
+    for w in out_words {
+        out_bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    Some(out_bytes)
+}
+
 fn lower_unsigned_snegate_spirv(bytes: &[u8]) -> Option<Vec<u8>> {
     if bytes.len() < 20 || bytes.len() % 4 != 0 { return None; }
     let nw = bytes.len() / 4;
@@ -3499,7 +3638,9 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
     let step15 = lower_smod_spirv(after14);
     let after15 = step15.as_deref().unwrap_or(after14);
     let step16 = lower_unsigned_snegate_spirv(after15);
-    let parse_bytes = step16.as_deref().unwrap_or(after15);
+    let after16 = step16.as_deref().unwrap_or(after15);
+    let step17 = strip_unreachable_blocks_spirv(after16);
+    let parse_bytes = step17.as_deref().unwrap_or(after16);
     let (mut min_signed_q, mut max_signed_q) = collect_atomic_minmax_signedness(parse_bytes);
     let opts = naga::front::spv::Options {
         adjust_coordinate_space: false,
