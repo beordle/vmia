@@ -688,7 +688,7 @@ static void bc_parse_air_binding_node(BcParser *p, const BcMdSlot *node, int is_
             b.kind = AIR_BIND_FRAGMENT_INPUT;
             matched = 1;
         } else if (strcmp(s, "air.position") == 0) {
-            b.kind = is_output ? AIR_BIND_POSITION_OUT : AIR_BIND_FRAGMENT_INPUT;
+            b.kind = AIR_BIND_POSITION_OUT;
             matched = 1;
         } else if (strcmp(s, "air.render_target") == 0) {
             b.kind = is_output ? AIR_BIND_COLOR_OUT : AIR_BIND_COLOR_IN;

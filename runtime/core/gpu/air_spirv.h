@@ -214,6 +214,7 @@ enum {
     VMIA_VK_BIND_SMP_BASE = 32,
     VMIA_VK_BIND_COMP_IMG_BASE = 32,
     VMIA_VK_BIND_COMP_SMP_BASE = 40,
+    VMIA_VK_BIND_FRAG_IMG_BASE = 48,
 
     // Pitfall 7: SPIR-V SpecId convention for Metal [[function_constant(id)]]:
     //   SpecId = id                        -> constant value (uint32_t / float / bool)
@@ -254,8 +255,9 @@ static inline uint32_t air_vk_binding(AirFuncType stage, AirResourceKind kind, u
     if (kind == AIR_RES_TEXTURE_2D || kind == AIR_RES_TEXTURE_CUBE)
         return VMIA_VK_BIND_TEX_BASE + (metal_index & 15u);
     if (kind == AIR_RES_STORAGE_IMAGE_2D) {
-        return (stage == AIR_FUNC_KERNEL) ? (VMIA_VK_BIND_COMP_IMG_BASE + (metal_index & 7u))
-                                          : (VMIA_VK_BIND_TEX_BASE + (metal_index & 15u));
+        if (stage == AIR_FUNC_KERNEL) return VMIA_VK_BIND_COMP_IMG_BASE + (metal_index & 7u);
+        if (stage == AIR_FUNC_FRAGMENT) return VMIA_VK_BIND_FRAG_IMG_BASE + (metal_index & 7u);
+        return VMIA_VK_BIND_TEX_BASE + (metal_index & 15u);
     }
     if (kind == AIR_RES_SAMPLER) {
         return (stage == AIR_FUNC_KERNEL) ? (VMIA_VK_BIND_COMP_SMP_BASE + (metal_index & 7u))
