@@ -7,6 +7,9 @@
 
 #include <assert.h>
 #include <cpuid.h>
+#ifndef bit_BMI2
+#define bit_BMI2 (1u << 8)
+#endif
 #include <limits.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -268,6 +271,13 @@ static void patch_rel8(X86Emit *e, size_t at) {
     else if (!e->overflow) e->buf[at] = (uint8_t)distance;
 }
 
+static void emit_jmp_rel8_back(X86Emit *e, size_t target) {
+    eb(e, 0xebu);
+    ptrdiff_t distance = (ptrdiff_t)target - (ptrdiff_t)(e->len + 1);
+    if (distance < -128 || distance > 127) e->overflow = 1;
+    else eb(e, (uint8_t)(int8_t)distance);
+}
+
 // The counting build (shadow_emit.h): adds one to the count of `kind` found `way`, where rcx is
 // free; leaves every other register and RFLAGS as they were.
 static void emit_count(X86Emit *e, X86SiteKind kind, X86FoundWay way) {
@@ -304,9 +314,10 @@ static int emit_store_guest_ret(X86Emit *e, uint64_t ret_rip, int32_t disp) {
 X86TableHash x86_table_hash = X86_TABLE_HASH_SWAP;
 
 void x86_64_table_hash_select(int allow_crc32c) {
-    unsigned eax, ebx, ecx = 0, edx;
+    unsigned eax, ebx = 0, ecx = 0, edx;
     int crc32c = allow_crc32c && __get_cpuid(1, &eax, &ebx, &ecx, &edx) && (ecx & bit_SSE4_2);
-    x86_table_hash = crc32c ? X86_TABLE_HASH_CRC32C : X86_TABLE_HASH_SWAP;
+    int bmi2 = crc32c && __get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx) && (ebx & bit_BMI2);
+    x86_table_hash = bmi2 ? X86_TABLE_HASH_CRC32C_18 : crc32c ? X86_TABLE_HASH_CRC32C : X86_TABLE_HASH_SWAP;
 }
 
 // An indirect branch whose lookup missed (emit_indirect_jump) goes on in the dispatcher, with its
@@ -354,17 +365,25 @@ static void emit_lookup_miss(X86Emit *e) {
 // Way `way` of the table's entry for the target in rax: rdx = the header it leads to, rcx = 0 when
 // its key is the target's.
 static size_t emit_table_probe(X86Emit *e, unsigned way) {
-    emit_rip_mem(e, 0x8bu, 2, e->table_slot);          // rdx = table
-    if (x86_table_hash == X86_TABLE_HASH_CRC32C) {
-        eb(e, 0xb9u); eu32(e, X86_TABLE_CRC32C_SEED);  // mov ecx, seed
+    if (x86_table_hash == X86_TABLE_HASH_CRC32C_18) {
+        eb(e, 0xb9u); eu32(e, X86_TABLE_CRC32C_SEED);          // mov ecx, seed
         eb(e, 0xf2u); eb(e, 0x0fu); eb(e, 0x38u); eb(e, 0xf1u); eb(e, 0xc8u); // crc32 ecx, eax
+        eb(e, 0xb2u); eb(e, (uint8_t)(32 - X86_TABLE_BITS));   // mov dl, 32 - X86_TABLE_BITS
+        eb(e, 0xc4u); eb(e, 0xe2u); eb(e, 0x6bu); eb(e, 0xf7u); eb(e, 0xc9u); // shrx ecx, ecx, edx (no RFLAGS)
+        emit_rip_mem(e, 0x8bu, 2, e->table_slot);              // rdx = table
     } else {
-        eb(e, 0x89u); eb(e, 0xc1u);                    // mov ecx, eax
-        eb(e, 0x0fu); eb(e, 0xc9u);                    // bswap ecx
-        eb(e, 0x0fu); eb(e, 0xb7u); eb(e, 0xc9u);      // movzx ecx, cx
-        eb(e, 0x8du); eb(e, 0x0cu); eb(e, 0x01u);      // lea ecx, [rcx + rax]
+        emit_rip_mem(e, 0x8bu, 2, e->table_slot);              // rdx = table
+        if (x86_table_hash == X86_TABLE_HASH_CRC32C) {
+            eb(e, 0xb9u); eu32(e, X86_TABLE_CRC32C_SEED);      // mov ecx, seed
+            eb(e, 0xf2u); eb(e, 0x0fu); eb(e, 0x38u); eb(e, 0xf1u); eb(e, 0xc8u); // crc32 ecx, eax
+        } else {
+            eb(e, 0x89u); eb(e, 0xc1u);                        // mov ecx, eax
+            eb(e, 0x0fu); eb(e, 0xc9u);                        // bswap ecx
+            eb(e, 0x0fu); eb(e, 0xb7u); eb(e, 0xc9u);          // movzx ecx, cx
+            eb(e, 0x8du); eb(e, 0x0cu); eb(e, 0x01u);          // lea ecx, [rcx + rax]
+        }
+        eb(e, 0x0fu); eb(e, 0xb7u); eb(e, 0xc9u);              // movzx ecx, cx: 16-bit index
     }
-    eb(e, 0x0fu); eb(e, 0xb7u); eb(e, 0xc9u);          // movzx ecx, cx: x86_table_index
     _Static_assert(X86_TABLE_WAYS == 2, "an index's ways are 16 bytes");
     eb(e, 0x8du); eb(e, 0x0cu); eb(e, 0x09u);          // lea ecx, [rcx + rcx]
     eb(e, 0x48u); eb(e, 0x8bu); eb(e, 0x4cu); eb(e, 0xcau); eb(e, (uint8_t)(X86_TABLE_ENTRIES + 8 * way)); // mov rcx, [rdx + rcx * 8 + 16 + 8 * way]
@@ -408,6 +427,22 @@ static void emit_indirect_jump(X86Emit *e, int rcx_staged, X86SiteKind kind) {
     size_t miss_jump = e->len;
     eu32(e, 0);
 
+    // Hit: rdx = the block's header. Placed before table_hit_fill so cell_hit's jrcxz only spans
+    // the table probes (~95 bytes, well within rel8) and table_hit_fill jumps back here.
+    size_t hit_label = e->len;
+    if (X86_SHADOW_COUNTERS) {
+        int32_t rel = (int32_t)(hit_label - (cell_counted + 4));
+        if (!e->overflow) memcpy(e->buf + cell_counted, &rel, 4);
+    } else {
+        patch_rel8(e, cell_hit);
+    }
+    eb(e, 0x48u); eb(e, 0x8du); eb(e, 0x52u); eb(e, X86_BLOCK_HEADER_BYTES); // lea rdx, [rdx + 16]
+    stage_store(e, 2, STAGE_TARGET);
+    stage_load(e, 0, STAGE_RAX);
+    stage_load(e, 1, STAGE_RCX);
+    stage_load(e, 2, STAGE_RDX);
+    emit_staging_jump(e);
+
     // Table hit, rax and rcx free: the cell takes the block while one thread runs, or when it
     // holds none (the key of its header is empty; both are in the cache, the cell's lookup read
     // them). One 8-byte store, so other threads see the old header or the new one.
@@ -419,28 +454,11 @@ static void emit_indirect_jump(X86Emit *e, int rcx_staged, X86SiteKind kind) {
     eb(e, 0x48u); eb(e, 0x8bu); eb(e, 0x08u);          // mov rcx, [rax]: its key
     eb(e, 0x48u); eb(e, 0x8du); eb(e, 0x49u); eb(e, (uint8_t)-X86_TABLE_EMPTY_KEY); // lea rcx, [rcx - empty]
     size_t empty = emit_jrcxz(e);
-    eb(e, 0xebu);                                      // jmp hit, the cell kept
-    size_t kept = e->len;
-    eb(e, 0);
+    emit_jmp_rel8_back(e, hit_label);
     patch_rel8(e, alone);
     patch_rel8(e, empty);
     emit_rip_mem(e, 0x89u, 2, cell);
-
-    // Hit: rdx = the block's header. Restore the guest's rax, rcx and rdx and RSP, and jump to the
-    // entry through the target's slot.
-    patch_rel8(e, kept);
-    if (X86_SHADOW_COUNTERS) {
-        int32_t rel = (int32_t)(e->len - (cell_counted + 4));
-        if (!e->overflow) memcpy(e->buf + cell_counted, &rel, 4);
-    } else {
-        patch_rel8(e, cell_hit);
-    }
-    eb(e, 0x48u); eb(e, 0x8du); eb(e, 0x52u); eb(e, X86_BLOCK_HEADER_BYTES); // lea rdx, [rdx + 16]
-    stage_store(e, 2, STAGE_TARGET);
-    stage_load(e, 0, STAGE_RAX);
-    stage_load(e, 1, STAGE_RCX);
-    stage_load(e, 2, STAGE_RDX);
-    emit_staging_jump(e);
+    emit_jmp_rel8_back(e, hit_label);
 
     int32_t rel = (int32_t)(e->len - (miss_jump + 4));
     if (!e->overflow) memcpy(e->buf + miss_jump, &rel, 4);

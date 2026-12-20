@@ -10,7 +10,7 @@
 #include <stdint.h>
 #include <string.h>
 
-_Static_assert(X86_TABLE_BITS == 16, "translated code indexes the table with 16-bit movzx");
+_Static_assert(X86_TABLE_BITS >= 16 && X86_TABLE_BITS <= 20, "table index fits 16-bit movzx or BMI2 shrx");
 
 // The lookup table's index for a guest RIP (shadow_abi.h): a hash of its low 32 bits, which the
 // engine and translated code (shadow_emit.c, emit_indirect_jump) compute alike, both with the
@@ -24,7 +24,7 @@ _Static_assert(X86_TABLE_BITS == 16, "translated code indexes the table with 16-
 //   linear, so code laid out at regular strides (a JIT's: 0x...194000 and 0x...154400) lands in the
 //   same entry in pairs, which keep evicting each other: in jsc_mt.js 91% of the lookups that went
 //   to the dispatcher were of blocks it had (refactor/perf-jsc.md).
-typedef enum { X86_TABLE_HASH_SWAP, X86_TABLE_HASH_CRC32C } X86TableHash;
+typedef enum { X86_TABLE_HASH_SWAP, X86_TABLE_HASH_CRC32C, X86_TABLE_HASH_CRC32C_18 } X86TableHash;
 #define X86_TABLE_CRC32C_SEED 0xffffffffu
 extern X86TableHash x86_table_hash;
 // Chooses the hash: CRC32C where the host has it and `allow_crc32c`. Before anything is
@@ -40,6 +40,8 @@ static inline uint32_t x86_64_table_crc32c(uint32_t low) {
 }
 static inline size_t x86_table_index(uint64_t rip) {
     uint32_t low = (uint32_t)rip;
+    if (x86_table_hash == X86_TABLE_HASH_CRC32C_18)
+        return (size_t)(x86_64_table_crc32c(low) >> (32 - X86_TABLE_BITS));
     if (x86_table_hash == X86_TABLE_HASH_CRC32C) return (size_t)(x86_64_table_crc32c(low) & 0xffffu);
     return (size_t)((low + (__builtin_bswap32(low) & 0xffffu)) & 0xffffu);
 }
