@@ -2614,6 +2614,18 @@ static void vkGetPhysicalDeviceFormatProperties_impl(VmiaPhysDev *pd, uint32_t f
     // vkCmdCopyBufferToImage / vkCmdCopyImageToBuffer.
     uint32_t buf_feats = all & ~0x0038u;
     if (fmt == 107u || fmt == 108u || fmt == 109u) buf_feats |= 0x0008u;
+    // Strip VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT (0x40) on formats not supported as WebGPU vertex
+    // formats (*_SRGB, 24-bit R8G8B8_*/B8G8R8_*, 48-bit R16G16B16_*, A8B8G8R8_*, A2R10G10B10_*,
+    // A2B10G10R10_UINT/SINT/SCALED, 64-bit).
+    int vb_ok =
+        (fmt >= 9u && fmt <= 14u) ||
+        (fmt >= 16u && fmt <= 21u) ||
+        (fmt >= 37u && fmt <= 42u) ||
+        fmt == 44u || fmt == 64u || fmt == 65u ||
+        (fmt >= 70u && fmt <= 83u) ||
+        (fmt >= 91u && fmt <= 109u) ||
+        fmt == 122u;
+    if (!vb_ok) buf_feats &= ~0x0040u;
     // WebGPU core does not support 16-bit packed (4444/565/5551 = 1..8), 16-bit UNORM/SNORM
     // (70..92), or ETC2/EAC/ASTC compressed (147..184) textures without optional features;
     // advertise 0 image tiling features so Mesa Zink promotes/decompresses them to RGBA8.

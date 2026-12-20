@@ -2262,7 +2262,7 @@ export class WebGPUVk {
     const fsWritesStorage = Boolean(fsWgsl && fsWgsl.includes('var<storage, read_write>'));
     const vbMeta = safeVBufs.map((vb, vbi) => {
       const orig = (desc.vertexBuffers || [])[vbi];
-      return vb ? {stepMode: vb.stepMode, stride: vb.arrayStride || 0, divisor: orig?.divisor || 0, attrBaseOffset: attrBaseOffsets[vbi] || 0} : null;
+      return vb ? {stepMode: vb.stepMode, stride: orig?.arrayStride ?? vb.arrayStride ?? 0, divisor: orig?.divisor || 0, attrBaseOffset: attrBaseOffsets[vbi] || 0} : null;
     });
     const hasDivisor = vbMeta.some(v => v && v.divisor > 1);
     const constAlphaColor = Boolean(desc.blendStates && desc.blendStates.some(bs => bs && bs.blendEnable &&
