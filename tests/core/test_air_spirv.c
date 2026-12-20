@@ -159,7 +159,8 @@ static void test_cfg_ssbo_and_vector_lowering(void) {
         else if (op == 169) has_sel = 1;
         i += wc;
     }
-    CHECK(has_ac && has_shuf && has_ins && has_loop && has_merge && has_sw && has_sel);
+    // Pure DAG CFG (bb 0 -> 1/2, bb 1 -> 2) lowers to loop-free OpSelectionMerge blocks (no OpLoopMerge/OpSwitch).
+    CHECK(has_ac && has_shuf && has_ins && !has_loop && has_merge && !has_sw && has_sel);
     air_spirv_destroy(&spv);
     air_bc_destroy(&mod);
 }

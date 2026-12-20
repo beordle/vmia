@@ -1497,14 +1497,27 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
             }
             for (size_t i = 0; i < max_insts; ++i) {
                 const AirInst *ins = &mod->insts[i];
+                if (ins->op == AIR_OP_PHI) {
+                    uint32_t n_edges = ins->op_count / 2u;
+                    for (uint32_t k = 0; k < n_edges; ++k) {
+                        uint32_t oid = ins->ops[k * 2u];
+                        if (oid < ssa_cap && def_bb_tbl[oid] != UINT32_MAX) {
+                            SpvValKind vk = spv_air_type_to_kind(mod, def_ty_tbl[oid]);
+                            if (vk == SPV_VAL_NONE || vk == SPV_VAL_AGG) vk = SPV_VAL_VEC4;
+                            if (vk >= SPV_VAL_F32 && vk <= SPV_VAL_VEC4) {
+                                spv_ensure_fn_var(&ctx, ssa_vals, ssa_cap, oid, vk);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 if (ins->op == AIR_OP_BR && ins->op_count == 1) continue;
                 uint32_t start_op = (ins->op == AIR_OP_BR && ins->op_count == 3) ? 2u : 0u;
                 uint32_t end_op = (ins->op == AIR_OP_SWITCH && ins->op_count >= 1) ? 1u : ins->op_count;
-                uint32_t step = (ins->op == AIR_OP_PHI) ? 2u : 1u;
-                for (uint32_t oi = start_op; oi < end_op; oi += step) {
+                for (uint32_t oi = start_op; oi < end_op; ++oi) {
                     uint32_t oid = ins->ops[oi];
                     if (oid < ssa_cap && def_bb_tbl[oid] != UINT32_MAX &&
-                        (def_bb_tbl[oid] != ins->bb_idx || ins->op == AIR_OP_PHI)) {
+                        def_bb_tbl[oid] != ins->bb_idx) {
                         SpvValKind vk = spv_air_type_to_kind(mod, def_ty_tbl[oid]);
                         if (vk == SPV_VAL_NONE || vk == SPV_VAL_AGG) vk = SPV_VAL_VEC4;
                         if (vk >= SPV_VAL_F32 && vk <= SPV_VAL_VEC4) {
@@ -1783,69 +1796,96 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
     memset(&ret_val, 0, sizeof(ret_val));
 
     uint32_t lbl_hdr = 0, lbl_switch = 0, lbl_default = 0, lbl_sw_merge = 0, lbl_cont = 0, lbl_exit = 0;
-    uint32_t *bb_labels = NULL;
+    uint32_t *bb_labels = NULL, *bb_next_labels = NULL;
     size_t *bb_head = NULL, *bb_tail = NULL, *inst_next = NULL;
+    int use_dag = 0;
     if (use_cfg) {
         bb_labels = calloc(num_bbs_used, sizeof(uint32_t));
+        bb_next_labels = calloc(num_bbs_used, sizeof(uint32_t));
         bb_head = malloc(num_bbs_used * sizeof(size_t));
         bb_tail = malloc(num_bbs_used * sizeof(size_t));
         inst_next = malloc((max_insts ? max_insts : 1u) * sizeof(size_t));
-        if (!bb_labels || !bb_head || !bb_tail || !inst_next) {
-            free(bb_labels); free(bb_head); free(bb_tail); free(inst_next);
-            bb_labels = NULL; bb_head = NULL; bb_tail = NULL; inst_next = NULL;
+        if (!bb_labels || !bb_next_labels || !bb_head || !bb_tail || !inst_next) {
+            free(bb_labels); free(bb_next_labels); free(bb_head); free(bb_tail); free(inst_next);
+            bb_labels = NULL; bb_next_labels = NULL; bb_head = NULL; bb_tail = NULL; inst_next = NULL;
             use_cfg = 0;
             ctx.use_cfg = 0;
         }
     }
     if (use_cfg) {
         for (uint32_t b = 0; b < num_bbs_used; ++b) { bb_head[b] = SIZE_MAX; bb_tail[b] = SIZE_MAX; }
+        int has_backedge = 0;
         for (size_t i = 0; i < max_insts; ++i) {
             inst_next[i] = SIZE_MAX;
-            uint32_t bi = mod->insts[i].bb_idx;
+            const AirInst *ins = &mod->insts[i];
+            uint32_t bi = ins->bb_idx;
             if (bi < num_bbs_used) {
                 if (bb_head[bi] == SIZE_MAX) bb_head[bi] = i;
                 else inst_next[bb_tail[bi]] = i;
                 bb_tail[bi] = i;
             }
+            if (!has_backedge) {
+                if (ins->op == AIR_OP_BR) {
+                    if (ins->op_count == 1 && ins->ops[0] <= bi) has_backedge = 1;
+                    else if (ins->op_count >= 3 && (ins->ops[0] <= bi || ins->ops[1] <= bi)) has_backedge = 1;
+                } else if (ins->op == AIR_OP_SWITCH) {
+                    if (ins->op_count >= 2 && ins->ops[1] <= bi) has_backedge = 1;
+                    for (uint32_t k = 0; k < ins->switch_count && !has_backedge; ++k) {
+                        if (ins->switch_bbs[k] <= bi) has_backedge = 1;
+                    }
+                } else if (ins->op == AIR_OP_PHI) {
+                    uint32_t ne = ins->phi_count ? ins->phi_count : (ins->op_count / 2u);
+                    for (uint32_t k = 0; k < ne && !has_backedge; ++k) {
+                        uint32_t pbb = ins->phi_count ? ins->phi_bbs[k] : ins->ops[k * 2u + 1u];
+                        if (pbb >= bi) has_backedge = 1;
+                    }
+                }
+            }
         }
-        lbl_hdr = next_id++;
-        lbl_switch = next_id++;
-        lbl_default = next_id++;
-        lbl_sw_merge = next_id++;
-        lbl_cont = next_id++;
-        lbl_exit = next_id++;
-        for (uint32_t b = 0; b < num_bbs_used; ++b) bb_labels[b] = next_id++;
-
-        spv_op(&body, SPV_OP_BRANCH, 2);
-        spv_push(&body, lbl_hdr);
-
-        spv_op(&body, SPV_OP_LABEL, 2);
-        spv_push(&body, lbl_hdr);
-        uint32_t ld_cur_bb = next_id++;
-        uint32_t ld_trip = next_id++;
-        uint32_t next_trip = next_id++;
-        uint32_t not_done = next_id++;
-        uint32_t not_timeout = next_id++;
-        uint32_t keep_going = next_id++;
-        spv_op(&body, SPV_OP_LOAD, 4); spv_push(&body, id_u32); spv_push(&body, ld_cur_bb); spv_push(&body, var_cur_bb);
-        spv_op(&body, SPV_OP_LOAD, 4); spv_push(&body, id_u32); spv_push(&body, ld_trip); spv_push(&body, var_trip);
-        spv_op(&body, SPV_OP_IADD, 5); spv_push(&body, id_u32); spv_push(&body, next_trip); spv_push(&body, ld_trip); spv_push(&body, id_c_u32_one);
-        spv_op(&body, SPV_OP_STORE, 3); spv_push(&body, var_trip); spv_push(&body, next_trip);
-        spv_op(&body, SPV_OP_INOT_EQUAL, 5); spv_push(&body, id_bool); spv_push(&body, not_done); spv_push(&body, ld_cur_bb); spv_push(&body, id_c_exit_bb);
-        spv_op(&body, SPV_OP_ULESS_THAN, 5); spv_push(&body, id_bool); spv_push(&body, not_timeout); spv_push(&body, ld_trip); spv_push(&body, id_c_max_trip);
-        spv_op(&body, SPV_OP_LOGICAL_AND, 5); spv_push(&body, id_bool); spv_push(&body, keep_going); spv_push(&body, not_done); spv_push(&body, not_timeout);
-        spv_op(&body, SPV_OP_LOOP_MERGE, 4); spv_push(&body, lbl_exit); spv_push(&body, lbl_cont); spv_push(&body, 0u);
-        spv_op(&body, SPV_OP_BRANCH_CONDITIONAL, 4); spv_push(&body, keep_going); spv_push(&body, lbl_switch); spv_push(&body, lbl_exit);
-
-        spv_op(&body, SPV_OP_LABEL, 2);
-        spv_push(&body, lbl_switch);
-        spv_op(&body, SPV_OP_SELECTION_MERGE, 3); spv_push(&body, lbl_sw_merge); spv_push(&body, 0u);
-        spv_op(&body, SPV_OP_SWITCH, (uint16_t)(3 + num_bbs_used * 2u));
-        spv_push(&body, ld_cur_bb);
-        spv_push(&body, lbl_default);
+        use_dag = !has_backedge;
         for (uint32_t b = 0; b < num_bbs_used; ++b) {
-            spv_push(&body, b);
-            spv_push(&body, bb_labels[b]);
+            bb_labels[b] = next_id++;
+            bb_next_labels[b] = next_id++;
+        }
+        if (!use_dag) {
+            lbl_hdr = next_id++;
+            lbl_switch = next_id++;
+            lbl_default = next_id++;
+            lbl_sw_merge = next_id++;
+            lbl_cont = next_id++;
+            lbl_exit = next_id++;
+
+            spv_op(&body, SPV_OP_BRANCH, 2);
+            spv_push(&body, lbl_hdr);
+
+            spv_op(&body, SPV_OP_LABEL, 2);
+            spv_push(&body, lbl_hdr);
+            uint32_t ld_cur_bb = next_id++;
+            uint32_t ld_trip = next_id++;
+            uint32_t next_trip = next_id++;
+            uint32_t not_done = next_id++;
+            uint32_t not_timeout = next_id++;
+            uint32_t keep_going = next_id++;
+            spv_op(&body, SPV_OP_LOAD, 4); spv_push(&body, id_u32); spv_push(&body, ld_cur_bb); spv_push(&body, var_cur_bb);
+            spv_op(&body, SPV_OP_LOAD, 4); spv_push(&body, id_u32); spv_push(&body, ld_trip); spv_push(&body, var_trip);
+            spv_op(&body, SPV_OP_IADD, 5); spv_push(&body, id_u32); spv_push(&body, next_trip); spv_push(&body, ld_trip); spv_push(&body, id_c_u32_one);
+            spv_op(&body, SPV_OP_STORE, 3); spv_push(&body, var_trip); spv_push(&body, next_trip);
+            spv_op(&body, SPV_OP_INOT_EQUAL, 5); spv_push(&body, id_bool); spv_push(&body, not_done); spv_push(&body, ld_cur_bb); spv_push(&body, id_c_exit_bb);
+            spv_op(&body, SPV_OP_ULESS_THAN, 5); spv_push(&body, id_bool); spv_push(&body, not_timeout); spv_push(&body, ld_trip); spv_push(&body, id_c_max_trip);
+            spv_op(&body, SPV_OP_LOGICAL_AND, 5); spv_push(&body, id_bool); spv_push(&body, keep_going); spv_push(&body, not_done); spv_push(&body, not_timeout);
+            spv_op(&body, SPV_OP_LOOP_MERGE, 4); spv_push(&body, lbl_exit); spv_push(&body, lbl_cont); spv_push(&body, 0u);
+            spv_op(&body, SPV_OP_BRANCH_CONDITIONAL, 4); spv_push(&body, keep_going); spv_push(&body, lbl_switch); spv_push(&body, lbl_exit);
+
+            spv_op(&body, SPV_OP_LABEL, 2);
+            spv_push(&body, lbl_switch);
+            spv_op(&body, SPV_OP_SELECTION_MERGE, 3); spv_push(&body, lbl_sw_merge); spv_push(&body, 0u);
+            spv_op(&body, SPV_OP_SWITCH, (uint16_t)(3 + num_bbs_used * 2u));
+            spv_push(&body, ld_cur_bb);
+            spv_push(&body, lbl_default);
+            for (uint32_t b = 0; b < num_bbs_used; ++b) {
+                spv_push(&body, b);
+                spv_push(&body, bb_labels[b]);
+            }
         }
     }
 
@@ -1853,7 +1893,17 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
     for (uint32_t cur_bb_iter = 0; cur_bb_iter < total_bb_passes; ++cur_bb_iter) {
         int bb_terminated = 0;
         uint32_t prev_bb_val = id_c_u32_zero;
+        uint32_t cur_merge_lbl = use_dag ? bb_next_labels[cur_bb_iter] : lbl_sw_merge;
         if (use_cfg) {
+            if (use_dag) {
+                uint32_t ld_bb = next_id++;
+                uint32_t c_bb = spv_emit_u32_const(&ctx, cur_bb_iter);
+                uint32_t eq_bb = next_id++;
+                spv_op(&body, SPV_OP_LOAD, 4); spv_push(&body, id_u32); spv_push(&body, ld_bb); spv_push(&body, var_cur_bb);
+                spv_op(&body, SPV_OP_IEQUAL, 5); spv_push(&body, id_bool); spv_push(&body, eq_bb); spv_push(&body, ld_bb); spv_push(&body, c_bb);
+                spv_op(&body, SPV_OP_SELECTION_MERGE, 3); spv_push(&body, cur_merge_lbl); spv_push(&body, 0u);
+                spv_op(&body, SPV_OP_BRANCH_CONDITIONAL, 4); spv_push(&body, eq_bb); spv_push(&body, bb_labels[cur_bb_iter]); spv_push(&body, cur_merge_lbl);
+            }
             spv_op(&body, SPV_OP_LABEL, 2);
             spv_push(&body, bb_labels[cur_bb_iter]);
             cur_scalar = entry_scalar;
@@ -2501,8 +2551,10 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
             } else if (ins->op == AIR_OP_PHI) {
                 // Check if this PHI merges resource handles (TEX / SMP / PTR) first.
                 const SpvVal *res_in = NULL;
-                for (uint32_t pi = 0; pi + 1 < ins->op_count; pi += 2) {
-                    const SpvVal *iv = READ_V(ins->ops[pi], tv0);
+                uint32_t n_edges = ins->op_count / 2u;
+                for (uint32_t k = 0; k < n_edges; ++k) {
+                    uint32_t pval = ins->ops[k * 2u];
+                    const SpvVal *iv = READ_V(pval, tv0);
                     if (iv && (iv->kind == SPV_VAL_TEX || iv->kind == SPV_VAL_SMP || iv->kind == SPV_VAL_PTR)) {
                         if (!res_in || iv->res_slot >= 0) {
                             res_in = iv;
@@ -2520,20 +2572,21 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                     }
                     out->translated_insts++;
                 } else {
-                    // Real PHI lowering: in multi-block CFG mode, select exact incoming value by matching prev_bb_val!
                     SpvValKind pk = spv_air_type_to_kind(mod, ins->type_idx);
                     if (pk < SPV_VAL_F32 || pk > SPV_VAL_VEC4) pk = SPV_VAL_F32;
                     uint32_t acc = spv_as_kind(&ctx, NULL, pk, cur_scalar);
                     int has_any = 0;
-                    for (uint32_t pi = 0; pi + 1 < ins->op_count; pi += 2) {
-                        const SpvVal *iv = READ_V(ins->ops[pi], tv0);
+                    for (uint32_t k = 0; k < n_edges; ++k) {
+                        uint32_t pval = ins->ops[k * 2u];
+                        uint32_t pbb  = ins->ops[k * 2u + 1u];
+                        const SpvVal *iv = READ_V(pval, tv0);
                         if (!iv) continue;
                         uint32_t val_i = spv_as_kind(&ctx, iv, pk, cur_scalar);
                         if (!has_any) {
                             acc = val_i;
                             has_any = 1;
                         } else if (use_cfg) {
-                            uint32_t c_bb = spv_emit_u32_const(&ctx, ins->ops[pi + 1]);
+                            uint32_t c_bb = spv_emit_u32_const(&ctx, pbb);
                             uint32_t eq = next_id++;
                             spv_op(&body, SPV_OP_IEQUAL, 5);
                             spv_push(&body, id_bool);
@@ -2630,7 +2683,7 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                     spv_push(&body, var_cur_bb);
                     spv_push(&body, id_c_exit_bb);
                     spv_op(&body, SPV_OP_BRANCH, 2);
-                    spv_push(&body, lbl_sw_merge);
+                    spv_push(&body, cur_merge_lbl);
                     bb_terminated = 1;
                 }
                 out->translated_insts++;
@@ -2658,7 +2711,7 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                     spv_push(&body, var_cur_bb);
                     spv_push(&body, next_bb);
                     spv_op(&body, SPV_OP_BRANCH, 2);
-                    spv_push(&body, lbl_sw_merge);
+                    spv_push(&body, cur_merge_lbl);
                     bb_terminated = 1;
                 }
                 out->translated_insts++;
@@ -2689,7 +2742,7 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                         spv_push(&body, id_c_exit_bb);
                     }
                     spv_op(&body, SPV_OP_BRANCH, 2);
-                    spv_push(&body, lbl_sw_merge);
+                    spv_push(&body, cur_merge_lbl);
                     bb_terminated = 1;
                 }
                 out->translated_insts++;
@@ -3252,12 +3305,16 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
             spv_push(&body, var_cur_bb);
             spv_push(&body, id_c_exit_bb);
             spv_op(&body, SPV_OP_BRANCH, 2);
-            spv_push(&body, lbl_sw_merge);
+            spv_push(&body, cur_merge_lbl);
+        }
+        if (use_dag) {
+            spv_op(&body, SPV_OP_LABEL, 2);
+            spv_push(&body, cur_merge_lbl);
         }
 #undef READ_V
 #undef PUB_V
     }
-    if (use_cfg) {
+    if (use_cfg && !use_dag) {
         spv_op(&body, SPV_OP_LABEL, 2);
         spv_push(&body, lbl_default);
         spv_op(&body, SPV_OP_STORE, 3);
@@ -3280,6 +3337,7 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
         spv_push(&body, lbl_exit);
     }
     free(bb_labels);
+    free(bb_next_labels);
     free(bb_head);
     free(bb_tail);
     free(inst_next);
