@@ -101,6 +101,10 @@ typedef struct HostGlesApi {
     void (*export_renderbuffer)(void *ctx, uint32_t host_rb_id, uint32_t gpu_res_id);
     // Optional: sets a constant generic vertex attribute value for disabled vertex attrib arrays.
     void (*vertex_attrib4f)(void *ctx, uint32_t index, float x, float y, float z, float w);
+    // Optional: copies a block of pixels from the read framebuffer to the draw framebuffer.
+    void (*blit_framebuffer)(void *ctx, int32_t sx0, int32_t sy0, int32_t sx1, int32_t sy1,
+                             int32_t dx0, int32_t dy0, int32_t dx1, int32_t dy1,
+                             uint32_t mask, uint32_t filter);
 } HostGlesApi;
 
 typedef struct HostGles HostGles;

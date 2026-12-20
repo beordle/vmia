@@ -217,6 +217,10 @@ export class WebGPUGl {
   // Bound state
   #boundRb = 0;
   #boundFb = 0;
+  #boundReadFb = 0;
+  #blitPipeline = null;
+  #blitLayout = null;
+  #blitUbo = null;
   #boundArrayBuf = 0;
   #boundElemBuf = 0;
   #boundTexBuf = 0;
@@ -365,12 +369,56 @@ export class WebGPUGl {
   #decoder = new TextDecoder();
   #str(ptr, len) { return this.#decoder.decode(this.#bytes(ptr, len).slice()); }
 
-  #currentTarget() {
-    const fb = this.#framebuffers.get(this.#boundFb);
+  #targetFor(fbId) {
+    const fb = this.#framebuffers.get(fbId);
     if (!fb) return null;
     if (fb.colorRb) return this.#renderbuffers.get(fb.colorRb) || null;
     if (fb.colorTex) return this.#textures.get(fb.colorTex) || null;
     return null;
+  }
+
+  #currentTarget() {
+    return this.#targetFor(this.#boundFb);
+  }
+
+  #ensureBlitPipeline() {
+    if (this.#blitPipeline) return;
+    const wgsl = `
+      struct BlitRect { u0: f32, v0: f32, u1: f32, v1: f32 };
+      @group(0) @binding(0) var<uniform> rect: BlitRect;
+      @group(0) @binding(1) var srcTex: texture_2d<f32>;
+      @group(0) @binding(2) var srcSamp: sampler;
+      struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
+      @vertex fn vs(@builtin(vertex_index) idx: u32) -> VSOut {
+        var p = array<vec2<f32>, 4>(vec2<f32>(-1.0, 1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0));
+        var t = array<vec2<f32>, 4>(vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 1.0));
+        var out: VSOut;
+        out.pos = vec4<f32>(p[idx], 0.0, 1.0);
+        out.uv = vec2<f32>(mix(rect.u0, rect.u1, t[idx].x), mix(rect.v0, rect.v1, t[idx].y));
+        return out;
+      }
+      @fragment fn fs(in: VSOut) -> @location(0) vec4<f32> {
+        return textureSample(srcTex, srcSamp, in.uv);
+      }
+    `;
+    const mod = this.#device.createShaderModule({code: wgsl});
+    this.#blitLayout = this.#device.createBindGroupLayout({
+      entries: [
+        {binding: 0, visibility: GPUShaderStage.VERTEX, buffer: {type: 'uniform'}},
+        {binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: {sampleType: 'float'}},
+        {binding: 2, visibility: GPUShaderStage.FRAGMENT, sampler: {type: 'filtering'}},
+      ],
+    });
+    this.#blitPipeline = this.#device.createRenderPipeline({
+      layout: this.#device.createPipelineLayout({bindGroupLayouts: [this.#blitLayout]}),
+      vertex: {module: mod, entryPoint: 'vs'},
+      fragment: {module: mod, entryPoint: 'fs', targets: [{format: 'rgba8unorm'}]},
+      primitive: {topology: 'triangle-strip'},
+    });
+    this.#blitUbo = this.#device.createBuffer({
+      size: 16,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
   }
 
   #ensureDepth(target) {
@@ -1009,26 +1057,79 @@ export class WebGPUGl {
         for (let i = 0; i < n; ++i) this.#framebuffers.delete(ids[i]);
       },
       glBindFramebuffer: (target, id) => {
-        if (this.#boundFb !== id) {
-          this.#endPass();
-          this.#boundFb = id;
+        if (target === 0x8CA8 /* GL_READ_FRAMEBUFFER */) {
+          this.#boundReadFb = id;
+        } else if (target === 0x8CA9 /* GL_DRAW_FRAMEBUFFER */) {
+          if (this.#boundFb !== id) { this.#endPass(); this.#boundFb = id; }
+        } else {
+          if (this.#boundFb !== id) { this.#endPass(); this.#boundFb = id; }
+          this.#boundReadFb = id;
         }
       },
       glFramebufferRenderbuffer: (target, attachment, rbTarget, rbId) => {
         this.#endPass();
-        const fb = this.#framebuffers.get(this.#boundFb);
+        const fbId = (target === 0x8CA8) ? this.#boundReadFb : this.#boundFb;
+        const fb = this.#framebuffers.get(fbId);
         if (fb && attachment === GL.COLOR_ATTACHMENT0) { fb.colorRb = rbId; fb.colorTex = 0; }
         else if (fb && (attachment === 0x8D00 || attachment === 0x8D20 || attachment === 0x821A)) { fb.depthRb = rbId; fb.depthTex = 0; }
       },
       glFramebufferTexture2D: (target, attachment, textarget, texId, level) => {
         this.#endPass();
-        const fb = this.#framebuffers.get(this.#boundFb);
+        const fbId = (target === 0x8CA8) ? this.#boundReadFb : this.#boundFb;
+        const fb = this.#framebuffers.get(fbId);
         if (fb && attachment === GL.COLOR_ATTACHMENT0) { fb.colorTex = texId; fb.colorRb = 0; }
         else if (fb && (attachment === 0x8D00 || attachment === 0x8D20 || attachment === 0x821A)) { fb.depthTex = texId; fb.depthRb = 0; }
       },
-      glCheckFramebufferStatus: () => {
-        const fb = this.#framebuffers.get(this.#boundFb);
-        return (this.#currentTarget()?.texture || (fb && (fb.depthTex || fb.depthRb))) ? GL.FRAMEBUFFER_COMPLETE : 0;
+      glCheckFramebufferStatus: target => {
+        const fbId = (target === 0x8CA8) ? this.#boundReadFb : this.#boundFb;
+        const fb = this.#framebuffers.get(fbId);
+        return (this.#targetFor(fbId)?.texture || (fb && (fb.depthTex || fb.depthRb))) ? GL.FRAMEBUFFER_COMPLETE : 0;
+      },
+      glBlitFramebuffer: (sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, mask, filter) => {
+        if (!(mask & GL.COLOR_BUFFER_BIT)) return;
+        const src = this.#targetFor(this.#boundReadFb);
+        const dst = this.#targetFor(this.#boundFb);
+        if (!src?.texture || !dst?.texture || src === dst) return;
+        const vx = Math.max(0, Math.min(dx0, dx1));
+        const maxDx = Math.min(dst.width, Math.max(dx0, dx1));
+        const minDy = Math.max(0, Math.min(dy0, dy1));
+        const maxDy = Math.min(dst.height, Math.max(dy0, dy1));
+        const vw = maxDx - vx;
+        const vh = maxDy - minDy;
+        const vy = dst.height - maxDy;
+        if (vw <= 0 || vh <= 0 || src.width <= 0 || src.height <= 0) return;
+        this.#flushFrame();
+        this.#ensureBlitPipeline();
+        const u0 = (dx0 <= dx1 ? sx0 : sx1) / src.width;
+        const u1 = (dx0 <= dx1 ? sx1 : sx0) / src.width;
+        const vTop = 1.0 - (dy0 <= dy1 ? sy1 : sy0) / src.height;
+        const vBot = 1.0 - (dy0 <= dy1 ? sy0 : sy1) / src.height;
+        this.#device.queue.writeBuffer(this.#blitUbo, 0, new Float32Array([u0, vTop, u1, vBot]));
+        const bg = this.#device.createBindGroup({
+          layout: this.#blitLayout,
+          entries: [
+            {binding: 0, resource: {buffer: this.#blitUbo}},
+            {binding: 1, resource: src.view || (src.view = src.texture.createView())},
+            {binding: 2, resource: this.#defaultSampler},
+          ],
+        });
+        const enc = this.#device.createCommandEncoder();
+        const pass = enc.beginRenderPass({
+          colorAttachments: [{
+            view: dst.view || (dst.view = dst.texture.createView()),
+            loadOp: 'load',
+            storeOp: 'store',
+          }],
+        });
+        pass.setViewport(vx, vy, vw, vh, 0, 1);
+        pass.setPipeline(this.#blitPipeline);
+        pass.setBindGroup(0, bg);
+        pass.draw(4);
+        pass.end();
+        this.#device.queue.submit([enc.finish()]);
+        this.stats.draws++;
+        this.stats.passes++;
+        this.stats.submits++;
       },
 
       // Textures
@@ -1585,7 +1686,7 @@ export class WebGPUGl {
 
       glReadPixels: (x, y, width, height, format, type, dstPtr) => {
         this.#flushFrame();
-        const target = this.#currentTarget();
+        const target = this.#targetFor(this.#boundReadFb);
         if (!target?.texture || width <= 0 || height <= 0 || !dstPtr) return;
         const copyX = Math.max(0, Math.min(x, target.width - 1));
         const copyW = Math.min(width, target.width - copyX);

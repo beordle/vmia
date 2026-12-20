@@ -629,6 +629,17 @@ static int exec_one(HostGles *g, GlesContext *c, uint32_t op, CmdReader *r) {
         if (a->vertex_attrib4f) a->vertex_attrib4f(actx, index, x, y, z, w);
         return 0;
     }
+    case GLES_OP_BLIT_FRAMEBUFFER: {
+        int32_t sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1;
+        uint32_t mask, filter;
+        if (rd_i32(r, &sx0) || rd_i32(r, &sy0) || rd_i32(r, &sx1) || rd_i32(r, &sy1) ||
+            rd_i32(r, &dx0) || rd_i32(r, &dy0) || rd_i32(r, &dx1) || rd_i32(r, &dy1) ||
+            rd_u32(r, &mask) || rd_u32(r, &filter))
+            return -LINUX_EINVAL;
+        if (a->blit_framebuffer)
+            a->blit_framebuffer(actx, sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, mask, filter);
+        return 0;
+    }
     default:
         return -LINUX_EINVAL;
     }

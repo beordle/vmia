@@ -86,6 +86,7 @@ typedef enum GlesOpcode {
     GLES_OP_READ_PIXELS = 72, // i32 x, i32 y, i32 w, i32 h, u32 fmt, u32 type, u32 max_bytes -> reply: u32 len + bytes [roundtrip]
     GLES_OP_EXPORT_RENDERBUFFER = 73, // u32 rb_guest_id, u32 gpu_res_id: bind renderbuffer texture to virtio-gpu resource for zero-copy dmabuf
     GLES_OP_VERTEX_ATTRIB_4F = 74, // u32 index, f32 x, f32 y, f32 z, f32 w
+    GLES_OP_BLIT_FRAMEBUFFER = 75, // i32 sx0,sy0,sx1,sy1,dx0,dy0,dx1,dy1, u32 mask, filter
 } GlesOpcode;
 
 #endif

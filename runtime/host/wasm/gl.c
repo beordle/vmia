@@ -18,6 +18,7 @@ GL_IMPORT(vmia_make_current) int gl_make_current(uint32_t context);
 GL_IMPORT(vmia_gpu_async_pending) int gl_async_pending(void);
 GL_IMPORT(vmia_gpu_export_rb) void gl_export_rb(uint32_t rb, uint32_t res_id);
 GL_IMPORT(glVertexAttrib4f) void gl_vertex_attrib4f(GLuint index, GLfloat x, GLfloat y, GLfloat z, GLfloat w);
+GL_IMPORT(glBlitFramebuffer) void gl_blit_framebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1, GLint dx0, GLint dy0, GLint dx1, GLint dy1, GLbitfield mask, GLenum filter);
 GL_IMPORT(glRenderbufferStorage) void gl_renderbuffer_storage(GLenum target, GLenum format, GLsizei width, GLsizei height);
 GL_IMPORT(glDetachShader) void gl_detach_shader(GLuint program, GLuint shader);
 GL_IMPORT(glUniform1f) void gl_uniform1f(GLint loc, GLfloat v0);
@@ -247,6 +248,12 @@ static void gles_read_pixels(void *ctx, int32_t x, int32_t y, int32_t w, int32_t
 static int gles_async_pending(void *ctx) { (void)ctx; return gl_async_pending(); }
 static void gles_export_rb(void *ctx, uint32_t rb, uint32_t res_id) { (void)ctx; gl_export_rb(rb, res_id); }
 static void gles_va4f(void *ctx, uint32_t idx, float x, float y, float z, float w) { (void)ctx; gl_vertex_attrib4f(idx, x, y, z, w); }
+static void gles_blit_fb(void *ctx, int32_t sx0, int32_t sy0, int32_t sx1, int32_t sy1,
+                         int32_t dx0, int32_t dy0, int32_t dx1, int32_t dy1,
+                         uint32_t mask, uint32_t filter) {
+    (void)ctx;
+    gl_blit_framebuffer(sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, mask, filter);
+}
 
 const HostGlesApi *wasm_gles_api(void) {
     static const HostGlesApi api = {
@@ -281,7 +288,7 @@ const HostGlesApi *wasm_gles_api(void) {
         .tex_parameteri = gles_tex_parami, .tex_image_2d = gles_tex_img2d, .tex_sub_image_2d = gles_tex_sub2d,
         .draw_arrays = gles_draw_arrays, .draw_elements = gles_draw_elements,
         .read_pixels = gles_read_pixels, .async_pending = gles_async_pending, .export_renderbuffer = gles_export_rb,
-        .vertex_attrib4f = gles_va4f,
+        .vertex_attrib4f = gles_va4f, .blit_framebuffer = gles_blit_fb,
     };
     return &api;
 }

@@ -959,7 +959,50 @@ GL_EXPORT void glReadBuffer(GLenum src) { (void)src; }
 GL_EXPORT void glBlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1,
                                  GLint dx0, GLint dy0, GLint dx1, GLint dy1,
                                  GLbitfield mask, GLenum filter) {
-    (void)sx0; (void)sy0; (void)sx1; (void)sy1; (void)dx0; (void)dy0; (void)dx1; (void)dy1; (void)mask; (void)filter;
+    VmiaGlesCtx *c = current_ctx();
+    if (!c) return;
+    unsigned char *p = begin_cmd(c, GLES_OP_BLIT_FRAMEBUFFER, 40);
+    if (!p) return;
+    put_i32(p, 0, sx0), put_i32(p, 4, sy0), put_i32(p, 8, sx1), put_i32(p, 12, sy1);
+    put_i32(p, 16, dx0), put_i32(p, 20, dy0), put_i32(p, 24, dx1), put_i32(p, 28, dy1);
+    put_u32(p, 32, mask), put_u32(p, 36, filter);
+}
+GL_EXPORT void *glFenceSync(GLenum condition, GLbitfield flags) {
+    (void)condition; (void)flags;
+    return (void *)(uintptr_t)1;
+}
+GL_EXPORT GLenum glClientWaitSync(void *sync, GLbitfield flags, uint64_t timeout) {
+    (void)sync; (void)flags; (void)timeout;
+    return 0x911A /* GL_ALREADY_SIGNALED */;
+}
+GL_EXPORT void glWaitSync(void *sync, GLbitfield flags, uint64_t timeout) {
+    (void)sync; (void)flags; (void)timeout;
+}
+GL_EXPORT void glDeleteSync(void *sync) { (void)sync; }
+GL_EXPORT GLboolean glIsSync(void *sync) { return sync != NULL ? 1 : 0; }
+GL_EXPORT void glDrawElementsBaseVertex(GLenum mode, GLsizei count, GLenum type, const void *indices, GLint basevertex) {
+    (void)basevertex;
+    glDrawElements(mode, count, type, indices);
+}
+GL_EXPORT void glDrawElementsInstancedBaseVertex(GLenum mode, GLsizei count, GLenum type, const void *indices,
+                                                 GLsizei instancecount, GLint basevertex) {
+    (void)basevertex;
+    if (instancecount >= 1) glDrawElements(mode, count, type, indices);
+}
+GL_EXPORT void glDrawRangeElementsBaseVertex(GLenum mode, GLuint start, GLuint end, GLsizei count,
+                                             GLenum type, const void *indices, GLint basevertex) {
+    (void)start; (void)end; (void)basevertex;
+    glDrawElements(mode, count, type, indices);
+}
+GL_EXPORT void glDrawArraysInstancedBaseInstance(GLenum mode, GLint first, GLsizei count,
+                                                 GLsizei instancecount, GLuint baseinstance) {
+    (void)baseinstance;
+    if (instancecount >= 1) glDrawArrays(mode, first, count);
+}
+GL_EXPORT void glDrawElementsInstancedBaseInstance(GLenum mode, GLsizei count, GLenum type, const void *indices,
+                                                   GLsizei instancecount, GLuint baseinstance) {
+    (void)baseinstance;
+    if (instancecount >= 1) glDrawElements(mode, count, type, indices);
 }
 GL_EXPORT void glRenderbufferStorageMultisample(GLenum target, GLsizei samples, GLenum fmt, GLsizei w, GLsizei h) {
     (void)samples; glRenderbufferStorage(target, fmt, w, h);
@@ -1231,6 +1274,18 @@ GL_EXPORT void *vmia_gles_lookup_proc(const char *name) {
         {"glTexStorage3D", (void *)glTexStorage3D},
         {"glTexStorage2DMultisample", (void *)glTexStorage2DMultisample},
         {"glTexStorage3DMultisample", (void *)glTexStorage3DMultisample},
+        {"glBlitFramebuffer", (void *)glBlitFramebuffer},
+        {"glBlitFramebufferEXT", (void *)glBlitFramebuffer},
+        {"glFenceSync", (void *)glFenceSync},
+        {"glClientWaitSync", (void *)glClientWaitSync},
+        {"glWaitSync", (void *)glWaitSync},
+        {"glDeleteSync", (void *)glDeleteSync},
+        {"glIsSync", (void *)glIsSync},
+        {"glDrawElementsBaseVertex", (void *)glDrawElementsBaseVertex},
+        {"glDrawElementsInstancedBaseVertex", (void *)glDrawElementsInstancedBaseVertex},
+        {"glDrawRangeElementsBaseVertex", (void *)glDrawRangeElementsBaseVertex},
+        {"glDrawArraysInstancedBaseInstance", (void *)glDrawArraysInstancedBaseInstance},
+        {"glDrawElementsInstancedBaseInstance", (void *)glDrawElementsInstancedBaseInstance},
         {"glGetTexImage", (void *)glGetTexImage},
         {"glVertexAttrib4f", (void *)glVertexAttrib4f},
         {"glVertexAttrib4fARB", (void *)glVertexAttrib4f},
