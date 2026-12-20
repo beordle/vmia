@@ -324,9 +324,12 @@ one at 1 sends two rights in one message (`attach_rights`). The count is per use
 instance (`users` of the area): Linux's is per user on the whole machine, so natively
 `tests/linux/nofile_inherit.c` (`rights`) cannot assume nothing else is in flight. It finds the
 lowest soft limit at which one right goes, then 126 above it sends 253 rights in one message and
-wants one more refused; under vmia it is run with `alone`, which also wants that lowest limit to
-be 0 (the instance's other processes have none in flight). The exact boundary is also pinned by
-`tests/core/test_unix.c`.
+wants one more refused. Another process of the user that moves more than 126 in flight meanwhile
+(a batch of 200 sent and read back) upsets one attempt, so natively it makes up to 8 and fails only
+when every one does; each count that is wrong fails every attempt. Under vmia it is run with
+`alone`, one attempt: that lowest limit must be 0 (the instance's other processes have none in
+flight), and 0 again once everything sent is read back (receiving lowers the count). The exact
+boundary is also pinned by `tests/core/test_unix.c`.
 
 **Cycles.** An endpoint with no holder and rights in flight is a candidate. Whenever an
 endpoint's last holder goes while any endpoint right is in flight, the area is collected as
