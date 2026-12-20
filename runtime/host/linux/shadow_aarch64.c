@@ -257,9 +257,23 @@ static void on_fault(int signal, siginfo_t *info, void *context) {
     // Unhandled host fault: restore default and re-raise.
     if (debug_option("shadow-faults") && context) {
         ucontext_t *uc = (ucontext_t *)context;
+        uint64_t fpc = (uint64_t)uc->uc_mcontext.pc;
         fprintf(stderr, "[host-fault] sig=%d code=%d si_addr=%p pc=0x%llx lr=0x%llx\n",
                 signal, info ? info->si_code : 0, info ? info->si_addr : NULL,
-                (unsigned long long)uc->uc_mcontext.pc, (unsigned long long)uc->uc_mcontext.regs[30]);
+                (unsigned long long)fpc, (unsigned long long)uc->uc_mcontext.regs[30]);
+        FILE *mf = fopen("/proc/self/maps", "r");
+        if (mf) {
+            char line[512];
+            while (fgets(line, sizeof(line), mf)) {
+                unsigned long long lo = 0, hi = 0, off = 0;
+                if (sscanf(line, "%llx-%llx %*4s %llx", &lo, &hi, &off) == 3 && fpc >= lo && fpc < hi) {
+                    fprintf(stderr, "[host-fault] map off=0x%llx line=%s",
+                            (unsigned long long)(fpc - lo + off), line);
+                    break;
+                }
+            }
+            fclose(mf);
+        }
     }
     struct sigaction def = {.sa_handler = SIG_DFL};
     sigemptyset(&def.sa_mask);

@@ -1227,16 +1227,22 @@ static void *vk_context_create(void) {
         .queueCount = 1,
         .pQueuePriorities = &prio,
     };
+    uint32_t enabled_features[64] = {0};
+    enabled_features[0] = 1u; /* VkPhysicalDeviceFeatures.robustBufferAccess = VK_TRUE */
     VkDeviceCreateInfo dci = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
         .queueCreateInfoCount = 1,
         .pQueueCreateInfos = &qci,
+        .pEnabledFeatures = enabled_features,
     };
     VkDevice dev = NULL;
     if (create_dev(chosen, &dci, NULL, &dev) != VK_SUCCESS || !dev) {
-        if (destroy_inst) destroy_inst(inst, NULL);
-        vk_dlclose(lib);
-        return NULL;
+        dci.pEnabledFeatures = NULL;
+        if (create_dev(chosen, &dci, NULL, &dev) != VK_SUCCESS || !dev) {
+            if (destroy_inst) destroy_inst(inst, NULL);
+            vk_dlclose(lib);
+            return NULL;
+        }
     }
 
     VkGpuCtx *c = calloc(1, sizeof(*c));
@@ -2583,7 +2589,13 @@ static VkPipeline vk_pso_for_prim(const VkGpuCtx *c, VkGpuPipeline *pso, uint32_
 static void *vk_tile_pipeline_create(void *ctx, const KernelGpuContext *gctx, const VmiaGpuTilePipelineDesc *d,
                                      VmiaGpuPipelineInfo *info) {
     VkGpuCtx *c = (VkGpuCtx *)ctx;
-    return kernel_gpu_soft_backend.tile_pipeline_create(c ? c->soft_ctx : NULL, gctx, d, info);
+    VkGpuPipeline *pso = calloc(1, sizeof(*pso));
+    if (!pso) return NULL;
+    void *sp = kernel_gpu_soft_backend.tile_pipeline_create(c ? c->soft_ctx : NULL, gctx, d, info);
+    if (sp && kernel_gpu_soft_backend.object_destroy) {
+        kernel_gpu_soft_backend.object_destroy(c ? c->soft_ctx : NULL, VMIA_GPU_OBJ_RENDER_PIPELINE, sp);
+    }
+    return pso;
 }
 
 static void *vk_compute_pipeline_create(void *ctx, const KernelGpuContext *gctx, const VmiaGpuComputePipelineDesc *d) {
@@ -2830,6 +2842,11 @@ static uint32_t vk_upload_iosurface_textures(const VkGpuCtx *c, const KernelGpuC
                             c->cmd_copy_buf_to_img(cb, tex->readback_buf, tex->img,
                                                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
                             vk_transition_image(c, cb, tex, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                            if (g_vk_trace >= 3) {
+                                fprintf(stderr, "[vk-up-ios] h=%u %ux%u mtl=%u vk=%u bpp=%u\n",
+                                        bs.handle, tex->width, tex->height, tex->pixel_format, tex->vk_format, bpp);
+                                fflush(stderr);
+                            }
                             if (g_vk_trace >= 2 && tex->width == 256 && tex->height == 1) {
                                 const uint16_t *h = (const uint16_t *)tex->host_pixels;
                                 fprintf(stderr, "[vk-ios-256x1] handle=%u fmt=%u bpp=%u h[0..7]=%04x %04x %04x %04x | %04x %04x %04x %04x h[512..515]=%04x %04x %04x %04x\n",
@@ -2872,8 +2889,9 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
         VkGpuTexture *trace_rts[8] = {0};
         uint32_t trace_rt_n = 0;
         uint32_t cur_natt = 0;
-        VkFramebuffer tmp_fbs[32];
+        VkFramebuffer *tmp_fbs = NULL;
         uint32_t tmp_fb_count = 0;
+        uint32_t tmp_fb_cap = 0;
         int in_rp = 0;
         uint32_t rp_draw_count = 0;
         int desc_dirty[VMIA_VK_SET_COUNT] = {1, 1, 1};
@@ -2959,7 +2977,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                             }
                             VkRenderPass pass = vk_get_render_pass_mrt(c, rp_fmts, rp_lops, natt);
                             VkFramebuffer fb = rt->fb;
-                            if (natt >= 2u && pass && c->create_fb && tmp_fb_count < 32u) {
+                            if (natt >= 2u && pass && c->create_fb) {
                                 VkFramebufferCreateInfo fci = {
                                     .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
                                     .renderPass = pass,
@@ -2972,7 +2990,15 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                                 VkFramebuffer mfb = 0;
                                 if (c->create_fb(c->device, &fci, NULL, &mfb) == VK_SUCCESS && mfb) {
                                     fb = mfb;
-                                    tmp_fbs[tmp_fb_count++] = mfb;
+                                    if (tmp_fb_count == tmp_fb_cap) {
+                                        uint32_t ncap = tmp_fb_cap ? tmp_fb_cap * 2u : 64u;
+                                        VkFramebuffer *nf = realloc(tmp_fbs, (size_t)ncap * sizeof(*nf));
+                                        if (nf) {
+                                            tmp_fbs = nf;
+                                            tmp_fb_cap = ncap;
+                                        }
+                                    }
+                                    if (tmp_fb_count < tmp_fb_cap) tmp_fbs[tmp_fb_count++] = mfb;
                                 } else {
                                     natt = 1u;
                                     pass = vk_get_render_pass(c, rp_fmts[0], rp_lops[0]);
@@ -3337,6 +3363,12 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                                 (cur_pso && cur_pso->natt > 1) ? cur_pso->cbas[1].dstColorBlendFactor : 0,
                                 (cur_pso && cur_pso->natt > 1) ? cur_pso->cbas[1].colorWriteMask : 0);
                     }
+                    if (g_vk_trace >= 3) {
+                        fprintf(stderr, "  [vk-di-detail] pso=%p ib=%p off=%llu len=%llu it=%u bv=%d bi=%u\n",
+                                (void *)cur_gfx, (void *)ib->buf, (unsigned long long)di.index_buffer_offset,
+                                (unsigned long long)ib->length, di.index_type, di.base_vertex, di.base_instance);
+                        fflush(stderr);
+                    }
                     c->cmd_bind_ib(cb, ib->buf, di.index_buffer_offset, di.index_type ? 1u : 0u);
                     c->cmd_draw_indexed(cb, di.index_count, di.instance_count ? di.instance_count : 1,
                                         0, di.base_vertex, di.base_instance);
@@ -3373,6 +3405,17 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                     }
                 }
                 cur_natt = 0;
+                if (g_vk_trace >= 3 && cb) {
+                    fprintf(stderr, "[vk-rp-flush] submitting RP (draws=%u idx=%u)\n", stat_draws, stat_indexed);
+                    fflush(stderr);
+                    (void)c->end_cmd(cb);
+                    VkSubmitInfo fsi = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
+                    if (c->queue_submit(c->queue, 1, &fsi, 0) == VK_SUCCESS) (void)c->queue_wait_idle(c->queue);
+                    fprintf(stderr, "[vk-rp-flush] OK\n");
+                    fflush(stderr);
+                    if (c->free_cmd_bufs) c->free_cmd_bufs(c->device, c->cmd_pool, 1, &cb);
+                    cb = NULL;
+                }
             } else if (hdr.op == VMIA_GPU_CMD_BLIT_COPY_BUF_TO_TEX && hdr.size >= sizeof(VmiaGpuCmdBlitBufTex) && gctx &&
                        !in_rp && c->map_mem && c->unmap_mem && c->cmd_barrier && c->cmd_copy_buf_to_img) {
                 VmiaGpuCmdBlitBufTex bt;
@@ -3484,8 +3527,16 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 .commandBufferCount = 1,
                 .pCommandBuffers = &cb,
             };
+            if (g_vk_trace >= 2) {
+                fprintf(stderr, "[vk-submit] calling queue_submit draws=%u idx=%u fbs=%u\n", stat_draws, stat_indexed, tmp_fb_count);
+                fflush(stderr);
+            }
             if (c->queue_submit(c->queue, 1, &si, 0) == VK_SUCCESS) {
                 (void)c->queue_wait_idle(c->queue);
+                if (g_vk_trace >= 2) {
+                    fprintf(stderr, "[vk-submit] queue_wait_idle done\n");
+                    fflush(stderr);
+                }
                 vk_rendered = 1;
                 // Copy rendered Vulkan framebuffer pixels back into shared IOSurface host memory.
                 if (g_vk_trace >= 2 && c->map_mem && c->unmap_mem) {
@@ -3553,6 +3604,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
             if (c->destroy_fb) {
                 for (uint32_t fi = 0; fi < tmp_fb_count; ++fi) c->destroy_fb(c->device, tmp_fbs[fi], NULL);
             }
+            free(tmp_fbs);
             (void)stat_draws; (void)stat_indexed; (void)stat_vbytes; (void)stat_fbytes; (void)stat_ftex;
         }
     }
