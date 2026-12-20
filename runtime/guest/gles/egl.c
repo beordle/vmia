@@ -85,11 +85,47 @@ __attribute__((weak)) extern void wl_proxy_destroy(struct wl_proxy *proxy);
 __attribute__((weak)) extern int wl_display_flush(struct wl_display *display);
 __attribute__((weak)) extern const struct wl_interface wl_registry_interface;
 __attribute__((weak)) extern const struct wl_interface wl_buffer_interface;
+__attribute__((weak)) extern void *dlopen(const char *filename, int flags);
+__attribute__((weak)) extern void *dlsym(void *handle, const char *symbol);
+
+typedef struct wl_proxy *(*fn_wl_marshal)(struct wl_proxy *, uint32_t, const struct wl_interface *, uint32_t, uint32_t, union wl_argument *);
+typedef void (*fn_wl_destroy)(struct wl_proxy *);
+typedef int (*fn_wl_flush)(struct wl_display *);
+
+static fn_wl_marshal p_wl_marshal = NULL;
+static fn_wl_destroy p_wl_destroy = NULL;
+static fn_wl_flush p_wl_flush = NULL;
+static const struct wl_interface *p_wl_registry_iface = NULL;
+static const struct wl_interface *p_wl_buffer_iface = NULL;
+static int wl_syms_resolved = 0;
 
 static const struct wl_interface vmia_dmabuf_params_iface;
 static const struct wl_interface *dmabuf_create_params_types[] = {&vmia_dmabuf_params_iface};
 static const struct wl_interface *dmabuf_null_types[] = {NULL, NULL, NULL, NULL, NULL, NULL};
-static const struct wl_interface *dmabuf_create_immed_types[] = {&wl_buffer_interface, NULL, NULL, NULL, NULL};
+static const struct wl_interface *dmabuf_create_immed_types[] = {NULL, NULL, NULL, NULL, NULL};
+
+static int resolve_wl_client(void) {
+    if (wl_syms_resolved) return p_wl_marshal != NULL;
+    wl_syms_resolved = 1;
+    p_wl_marshal = wl_proxy_marshal_array_flags;
+    p_wl_destroy = wl_proxy_destroy;
+    p_wl_flush = wl_display_flush;
+    p_wl_registry_iface = &wl_registry_interface;
+    p_wl_buffer_iface = &wl_buffer_interface;
+    if (!p_wl_marshal && dlopen && dlsym) {
+        void *h = dlopen("libwayland-client.so.0", 0x00001 /* RTLD_LAZY */ | 0x00004 /* RTLD_NOLOAD */);
+        if (!h) h = dlopen("libwayland-client.so.0", 0x00001 /* RTLD_LAZY */);
+        if (h) {
+            p_wl_marshal = (fn_wl_marshal)dlsym(h, "wl_proxy_marshal_array_flags");
+            p_wl_destroy = (fn_wl_destroy)dlsym(h, "wl_proxy_destroy");
+            p_wl_flush = (fn_wl_flush)dlsym(h, "wl_display_flush");
+            p_wl_registry_iface = (const struct wl_interface *)dlsym(h, "wl_registry_interface");
+            p_wl_buffer_iface = (const struct wl_interface *)dlsym(h, "wl_buffer_interface");
+        }
+    }
+    if (p_wl_buffer_iface) dmabuf_create_immed_types[0] = p_wl_buffer_iface;
+    return p_wl_marshal != NULL;
+}
 static const struct wl_message dmabuf_requests[] = {
     {"destroy", "", dmabuf_null_types},
     {"create_params", "n", dmabuf_create_params_types},
@@ -143,9 +179,9 @@ static VmiaEglSurface *as_win_surface(EGLSurface s) {
 }
 
 static void destroy_surface_wl_buf(VmiaEglSurface *ws) {
-    if (ws->wl_buf && wl_proxy_marshal_array_flags) {
+    if (ws->wl_buf && resolve_wl_client()) {
         union wl_argument args[1];
-        wl_proxy_marshal_array_flags(ws->wl_buf, 0 /* wl_buffer.destroy */, NULL, 1, 1 /* WL_MARSHAL_FLAG_DESTROY */, args);
+        p_wl_marshal(ws->wl_buf, 0 /* wl_buffer.destroy */, NULL, 1, 1 /* WL_MARSHAL_FLAG_DESTROY */, args);
         ws->wl_buf = NULL;
     }
 }
@@ -168,21 +204,21 @@ static void ensure_surface_fbo(VmiaEglSurface *ws) {
 
 static struct wl_proxy *ensure_wl_dmabuf(void) {
     if (wl_dmabuf_proxy) return wl_dmabuf_proxy;
-    if (!wl_native_display || !wl_proxy_marshal_array_flags || !&wl_registry_interface) return NULL;
+    if (!wl_native_display || !resolve_wl_client() || !p_wl_registry_iface) return NULL;
     union wl_argument reg_args[1];
     reg_args[0].n = 0;
-    struct wl_proxy *reg = wl_proxy_marshal_array_flags(
+    struct wl_proxy *reg = p_wl_marshal(
         (struct wl_proxy *)wl_native_display, 1 /* wl_display.get_registry */,
-        &wl_registry_interface, 1, 0, reg_args);
+        p_wl_registry_iface, 1, 0, reg_args);
     if (!reg) return NULL;
     union wl_argument bind_args[4];
     bind_args[0].u = 13u; /* VMIA fixed GLOBAL_DMABUF = 13 */
     bind_args[1].s = vmia_dmabuf_iface.name;
     bind_args[2].u = 3u;
     bind_args[3].n = 0;
-    wl_dmabuf_proxy = wl_proxy_marshal_array_flags(
+    wl_dmabuf_proxy = p_wl_marshal(
         reg, 0 /* wl_registry.bind */, &vmia_dmabuf_iface, 3, 0, bind_args);
-    if (wl_proxy_destroy) wl_proxy_destroy(reg);
+    if (p_wl_destroy) p_wl_destroy(reg);
     return wl_dmabuf_proxy;
 }
 
@@ -448,7 +484,7 @@ EGL_EXPORT EGLBoolean eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
         return EGL_FALSE;
     }
     VmiaEglSurface *ws = as_win_surface(surface);
-    if (ws && ws->wl_win && ws->wl_win->surface && wl_proxy_marshal_array_flags) {
+    if (ws && ws->wl_win && ws->wl_win->surface && resolve_wl_client() && p_wl_buffer_iface) {
         ensure_surface_fbo(ws);
         glFinish();
         if (!ws->wl_buf) {
@@ -457,7 +493,7 @@ EGL_EXPORT EGLBoolean eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
             if (dmabuf_fd >= 0) {
                 union wl_argument cp_args[1];
                 cp_args[0].n = 0;
-                struct wl_proxy *params = wl_proxy_marshal_array_flags(
+                struct wl_proxy *params = p_wl_marshal(
                     dmabuf, 1 /* create_params */, &vmia_dmabuf_params_iface, 3, 0, cp_args);
                 if (params) {
                     union wl_argument add_args[6];
@@ -467,7 +503,7 @@ EGL_EXPORT EGLBoolean eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
                     add_args[3].u = (uint32_t)(ws->w * 4);
                     add_args[4].u = 0;
                     add_args[5].u = 0;
-                    wl_proxy_marshal_array_flags(params, 1 /* add */, NULL, 3, 0, add_args);
+                    p_wl_marshal(params, 1 /* add */, NULL, 3, 0, add_args);
 
                     union wl_argument ci_args[5];
                     ci_args[0].n = 0;
@@ -475,11 +511,11 @@ EGL_EXPORT EGLBoolean eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
                     ci_args[2].i = ws->h;
                     ci_args[3].u = 0x34324241u; /* DRM_FORMAT_ABGR8888 */
                     ci_args[4].u = 0;
-                    ws->wl_buf = wl_proxy_marshal_array_flags(
-                        params, 3 /* create_immed */, &wl_buffer_interface, 3, 0, ci_args);
+                    ws->wl_buf = p_wl_marshal(
+                        params, 3 /* create_immed */, p_wl_buffer_iface, 3, 0, ci_args);
 
                     union wl_argument d_args[1];
-                    wl_proxy_marshal_array_flags(params, 0 /* destroy */, NULL, 3, 1 /* DESTROY */, d_args);
+                    p_wl_marshal(params, 0 /* destroy */, NULL, 3, 1 /* DESTROY */, d_args);
                 }
                 sys_close(dmabuf_fd);
             }
@@ -489,23 +525,23 @@ EGL_EXPORT EGLBoolean eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
             att_args[0].o = ws->wl_buf;
             att_args[1].i = ws->wl_win->dx;
             att_args[2].i = ws->wl_win->dy;
-            wl_proxy_marshal_array_flags(ws->wl_win->surface, 1 /* wl_surface.attach */, NULL, 1, 0, att_args);
+            p_wl_marshal(ws->wl_win->surface, 1 /* wl_surface.attach */, NULL, 1, 0, att_args);
 
             union wl_argument dmg_args[4];
             dmg_args[0].i = 0;
             dmg_args[1].i = 0;
             dmg_args[2].i = ws->w;
             dmg_args[3].i = ws->h;
-            wl_proxy_marshal_array_flags(ws->wl_win->surface, 2 /* wl_surface.damage */, NULL, 1, 0, dmg_args);
+            p_wl_marshal(ws->wl_win->surface, 2 /* wl_surface.damage */, NULL, 1, 0, dmg_args);
 
             union wl_argument cmt_args[1];
-            wl_proxy_marshal_array_flags(ws->wl_win->surface, 6 /* wl_surface.commit */, NULL, 1, 0, cmt_args);
+            p_wl_marshal(ws->wl_win->surface, 6 /* wl_surface.commit */, NULL, 1, 0, cmt_args);
 
             ws->wl_win->dx = 0;
             ws->wl_win->dy = 0;
             ws->wl_win->attached_width = ws->w;
             ws->wl_win->attached_height = ws->h;
-            if (wl_display_flush && wl_native_display) wl_display_flush(wl_native_display);
+            if (p_wl_flush && wl_native_display) p_wl_flush(wl_native_display);
         }
     }
     last_error = EGL_SUCCESS;

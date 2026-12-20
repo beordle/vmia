@@ -265,7 +265,13 @@ fn normalize_opengl_glsl(
                         depth = 0;
                         // Wait for ';' if struct, or flush if function body
                         let t = cur_stmt.trim_start();
-                        if !t.starts_with("struct") && !t.starts_with("layout") && !t.starts_with("uniform") {
+                        let is_block_decl = t.starts_with("struct")
+                            || t.starts_with("layout")
+                            || t.starts_with("uniform")
+                            || t.starts_with("in ")
+                            || t.starts_with("out ")
+                            || t.starts_with("buffer ");
+                        if !is_block_decl {
                             top_items.push((false, std::mem::take(&mut cur_stmt)));
                         }
                     }
@@ -367,6 +373,43 @@ fn normalize_opengl_glsl(
             continue;
         }
 
+        // Anonymous uniform struct: `uniform struct { ... } name;` -> named struct + UBO member
+        if s.starts_with("uniform struct") && s.contains('{') {
+            if let (Some(lb), Some(rb)) = (s.find('{'), s.rfind('}')) {
+                let body = &s[lb..=rb];
+                let tail = s[rb + 1..].trim().trim_end_matches(';').trim();
+                if !tail.is_empty() {
+                    let sname = format!("_vmia_us_{}", lines_out.len());
+                    lines_out.push(format!("struct {} {};", sname, body));
+                    ubo_members.push(format!("    {} {};", sname, tail));
+                    continue;
+                }
+            }
+        }
+
+        // Interface blocks: `in BlockName { ... } [inst];` / `out BlockName { ... } [inst];`
+        if (s.starts_with("in ") || s.starts_with("out ")) && s.contains('{') {
+            if let (Some(lb), Some(rb)) = (s.find('{'), s.rfind('}')) {
+                if s[lb + 1..rb].trim().is_empty() {
+                    continue; // Empty interface block (no members); naga rejects empty `{}`
+                }
+            }
+            let loc = if s.starts_with("out ") && is_vs {
+                let l = next_out_loc;
+                next_out_loc += 8;
+                l
+            } else {
+                0
+            };
+            lines_out.push(format!("layout(location = {}) {}", loc, s));
+            continue;
+        }
+
+        // Zero-length array declarations (e.g. `vec4 ps_in[0];`) are illegal in Vulkan GLSL 450 / naga.
+        if s.ends_with("[0];") {
+            s = format!("{}[1];", &s[..s.len() - 4]);
+        }
+
         // Named GLSL uniform interface block: `[layout(...)] uniform BlockName { ... } [inst];`
         if (s.starts_with("layout") || s.starts_with("uniform ")) && s.contains("uniform ") && s.contains('{') {
             if let Some(brace_idx) = s.find('{') {
@@ -374,7 +417,10 @@ fn normalize_opengl_glsl(
                 let body = &s[brace_idx..];
                 if let Some(u_pos) = header.find("uniform ") {
                     let block_name = header[u_pos + 8..].trim();
-                    if !block_name.is_empty() && block_name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                    if !block_name.is_empty()
+                        && block_name != "struct"
+                        && block_name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    {
                         let b = *next_tex_binding;
                         *next_tex_binding += 1;
                         ubo_blocks.push((block_name.to_string(), b));

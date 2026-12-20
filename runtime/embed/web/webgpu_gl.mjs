@@ -511,7 +511,7 @@ export class WebGPUGl {
     'GL_EXT_framebuffer_multisample', 'GL_ARB_polygon_offset_clamp', 'GL_ARB_sampler_objects',
     'GL_ARB_uniform_buffer_object', 'GL_ARB_vertex_array_object', 'GL_ARB_instanced_arrays',
     'GL_ARB_draw_elements_base_vertex', 'GL_ARB_texture_non_power_of_two', 'GL_ARB_texture_swizzle',
-    'GL_ARB_pixel_buffer_object', 'GL_ARB_draw_buffers', 'GL_ARB_draw_buffers_blend',
+    'GL_ARB_draw_buffers', 'GL_ARB_draw_buffers_blend',
     'GL_ARB_texture_cube_map_array', 'GL_EXT_blend_equation_separate',
     'GL_EXT_blend_func_separate', 'GL_ARB_shader_bit_encoding', 'GL_EXT_shader_integer_mix',
     'GL_ARB_vertex_buffer_object', 'GL_ARB_vertex_shader', 'GL_ARB_fragment_shader',
@@ -693,10 +693,12 @@ export class WebGPUGl {
       if (!a.enabled || !a.bufferId) continue;
       if (!prog.attribLocs.has(loc)) continue;
       const stepMode = a.divisor ? 'instance' : 'vertex';
-      const key = `${a.bufferId}:${a.stride}:${stepMode}`;
+      const baseOff = (a.stride > 0 ? Math.floor(a.offset / a.stride) * a.stride : a.offset) & ~3;
+      const relOff = a.offset - baseOff;
+      const key = `${a.bufferId}:${a.stride}:${stepMode}:${baseOff}`;
       let slot = slotMap.get(key);
       if (!slot) {
-        slot = {bufferId: a.bufferId, arrayStride: a.stride, stepMode, attributes: []};
+        slot = {bufferId: a.bufferId, baseOffset: baseOff, arrayStride: a.stride, stepMode, attributes: []};
         slotMap.set(key, slot);
         slots.push(slot);
       }
@@ -706,7 +708,7 @@ export class WebGPUGl {
       else if (wantSigned === false && fmt.startsWith('sint')) fmt = 'u' + fmt.slice(1);
       slot.attributes.push({
         shaderLocation: loc,
-        offset: a.offset,
+        offset: relOff,
         format: fmt,
       });
     }
@@ -879,7 +881,7 @@ export class WebGPUGl {
         pass.setVertexBuffer(i, slots[i].constBuf);
       } else {
         const b = this.#buffers.get(slots[i].bufferId);
-        if (b?.gpuBuffer) pass.setVertexBuffer(i, b.gpuBuffer);
+        if (b?.gpuBuffer) pass.setVertexBuffer(i, b.gpuBuffer, slots[i].baseOffset || 0);
       }
     }
     if (indexed) {
@@ -991,6 +993,33 @@ export class WebGPUGl {
         case 0x8B4A: /* GL_MAX_VERTEX_UNIFORM_COMPONENTS */
         case 0x8B49: /* GL_MAX_FRAGMENT_UNIFORM_COMPONENTS */
           this.#i32(outPtr, 1)[0] = 4096;
+          break;
+        case 0x8B4B: /* GL_MAX_VARYING_COMPONENTS / GL_MAX_VARYING_FLOATS */
+        case 0x9122: /* GL_MAX_VERTEX_OUTPUT_COMPONENTS */
+        case 0x9125: /* GL_MAX_FRAGMENT_INPUT_COMPONENTS */
+          this.#i32(outPtr, 1)[0] = 64;
+          break;
+        case 0x8DFC: /* GL_MAX_VARYING_VECTORS */
+          this.#i32(outPtr, 1)[0] = 16;
+          break;
+        case 0x8DFB: /* GL_MAX_VERTEX_UNIFORM_VECTORS */
+        case 0x8DFD: /* GL_MAX_FRAGMENT_UNIFORM_VECTORS */
+          this.#i32(outPtr, 1)[0] = 1024;
+          break;
+        case 0x0D32: /* GL_MAX_CLIP_DISTANCES */
+          this.#i32(outPtr, 1)[0] = 8;
+          break;
+        case 0x88FF: /* GL_MAX_ARRAY_TEXTURE_LAYERS */
+          this.#i32(outPtr, 1)[0] = 256;
+          break;
+        case 0x8073: /* GL_MAX_3D_TEXTURE_SIZE */
+          this.#i32(outPtr, 1)[0] = 2048;
+          break;
+        case 0x851C: /* GL_MAX_CUBE_MAP_TEXTURE_SIZE */
+          this.#i32(outPtr, 1)[0] = 4096;
+          break;
+        case 0x8C2B: /* GL_MAX_TEXTURE_BUFFER_SIZE */
+          this.#i32(outPtr, 1)[0] = 65536;
           break;
         case 0x8CA6: /* GL_FRAMEBUFFER_BINDING */
           this.#i32(outPtr, 1)[0] = this.#boundFb;
@@ -1402,8 +1431,15 @@ export class WebGPUGl {
           p.attribLocs.add(a.location);
         }
         if (res.vs_wgsl) {
-          for (const m of res.vs_wgsl.matchAll(/@location\((\d+)\)\s+(?:@\w+(?:\([^)]*\))?\s+)*\w+\s*:\s*(?:vec\d<)?([iu])32\b/g)) {
-            p.attribSigned.set(Number(m[1]), m[2] === 'i');
+          const sig = res.vs_wgsl.match(/@vertex\s+fn\s+main\s*\(([\s\S]*?)\)\s*(?:->|\{)/);
+          if (sig) {
+            for (const m of sig[1].matchAll(/@location\((\d+)\)\s+(?:@\w+(?:\([^)]*\))?\s+)*(\w+)\s*:\s*(?:vec\d<)?([iu]|f)32\b/g)) {
+              const loc = Number(m[1]);
+              const name = m[2].replace(/_$/, '');
+              p.attribLocs.add(loc);
+              if (!p.attribMap.has(name)) p.attribMap.set(name, loc);
+              if (m[3] === 'i' || m[3] === 'u') p.attribSigned.set(loc, m[3] === 'i');
+            }
           }
         }
 
