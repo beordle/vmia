@@ -9,6 +9,9 @@
 //                        that interrupts a sleep (EINTR) or restarts it (SA_RESTART), timeouts, a
 //                        writer later than a slot is held, two readers of one pipe, SIGSTOP and
 //                        SIGCONT, SIGKILL of a sleeper
+// pipe_wake host-service with stdin a host pipe written a moment later: a child's epoll of it, which
+//                        only this process holds, while this one polls pipes (the relay's service
+//                        still runs); prints "pipe_wake host-service ok"
 // pipe_wake rt [ROUNDS]  round trips of 64 bytes between two processes, the server reading its
 //                        request pipe, waiting in epoll_wait, in poll, or in epoll_wait with a TCP
 //                        socket among the pipes; prints "rt read N ns" ...
@@ -24,6 +27,7 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -419,6 +423,52 @@ static void stop_and_kill(void) {
     printf("check stop-kill\n");
 }
 
+// A host pipe (stdin, written from outside the instance a moment later) in a child's epoll, which
+// the child no longer holds: only this process has it, so only this process's relay looks at it on
+// the host (its service, refactor/07-instance.md). Meanwhile this process polls two pipes of the
+// child with a short timeout, as a Wine client does, so that its thread is nearly always asleep for
+// "any of several" (refactor/14-unix-sockets.md 7.1). The child's epoll_ctl asks every process that
+// holds host descriptors to look at them again; that request must reach this process's service even
+// when the poll's sleep takes the notification.
+static int host_service(void) {
+    struct stat status;
+    if (fstat(0, &status) || !S_ISFIFO(status.st_mode)) {
+        fprintf(stderr, "pipe_wake: host-service wants a pipe that is written later on stdin\n");
+        return 2;
+    }
+    int result[2], idle[2];
+    CHECK(!pipe(result) && !pipe(idle));
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        close(result[0]), close(idle[0]);
+        sleep_ms(50); // the parent polls by then
+        int ep = epoll_create1(0);
+        struct epoll_event e = {.events = EPOLLIN, .data.fd = 0};
+        CHECK(ep >= 0 && !epoll_ctl(ep, EPOLL_CTL_ADD, 0, &e));
+        close(0);
+        int k = epoll_wait(ep, &e, 1, 5000);
+        char c = k == 1 ? 'r' : 't';
+        put(result[1], &c, 1);
+        _exit(0);
+    }
+    close(result[1]), close(idle[1]);
+    struct pollfd fds[2] = {{.fd = result[0], .events = POLLIN}, {.fd = idle[0], .events = POLLIN}};
+    char answer = 0;
+    while (!answer) {
+        int k = poll(fds, 2, 2);
+        CHECK(k >= 0 || errno == EINTR);
+        if (k > 0 && (fds[0].revents & POLLIN)) get(result[0], &answer, 1);
+    }
+    CHECK(waitpid(child, NULL, 0) == child);
+    if (answer != 'r') {
+        fprintf(stderr, "pipe_wake: host-service: the child's epoll_wait timed out\n");
+        return 1;
+    }
+    printf("pipe_wake host-service ok\n");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     if (argc >= 2 && !strcmp(argv[1], "rt")) {
@@ -429,8 +479,9 @@ int main(int argc, char **argv) {
         printf("rt epoll-inet %.0f ns\n", round_trips(SERVE_EPOLL_INET, rounds));
         return 0;
     }
+    if (argc >= 2 && !strcmp(argv[1], "host-service")) return host_service();
     if (argc < 2 || strcmp(argv[1], "all")) {
-        fprintf(stderr, "usage: pipe_wake all | pipe_wake rt [ROUNDS]\n");
+        fprintf(stderr, "usage: pipe_wake all | pipe_wake host-service | pipe_wake rt [ROUNDS]\n");
         return 2;
     }
     many_sleepers();
