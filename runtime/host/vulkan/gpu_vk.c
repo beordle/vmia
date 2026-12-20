@@ -742,8 +742,9 @@ typedef VkResult (*PFN_vkQueueSubmit)(VkQueue, uint32_t, const VkSubmitInfo *, V
 typedef VkResult (*PFN_vkQueueWaitIdle)(VkQueue);
 
 typedef struct {
-    uint32_t vk_format;
-    uint32_t load_op;
+    uint32_t count;
+    uint32_t vk_formats[4];
+    uint32_t load_ops[4];
     VkRenderPass rp;
 } VkRpCacheEntry;
 
@@ -761,7 +762,7 @@ typedef struct {
     VkPipelineLayout empty_layout;
     VkRenderPass default_rp;
     VkRenderPass load_rp;
-    VkRpCacheEntry rp_cache[16];
+    VkRpCacheEntry rp_cache[64];
     uint32_t rp_cache_count;
     VkBuffer dummy_buf;
     VkDeviceMemory dummy_buf_mem;
@@ -854,7 +855,8 @@ typedef struct {
     VkShaderModule vmod, fmod;
     VkVertexInputBindingDescription vbinds[16];
     VkVertexInputAttributeDescription vattrs[16];
-    VkPipelineColorBlendAttachmentState cba;
+    uint32_t natt;
+    VkPipelineColorBlendAttachmentState cbas[4];
     VkRenderPass rp;
     VkSpecializationInfo vspec_info, fspec_info;
 } VkGpuPipeline;
@@ -1756,50 +1758,74 @@ static void *vk_buffer_create(void *ctx, void *va, uint64_t len, uint32_t opts) 
     return b;
 }
 
-// Pitfall 6: Dynamic RenderPass cache keyed by (vk_format, load_op: 0=LOAD, 1=CLEAR, 2=DONT_CARE).
-static VkRenderPass vk_get_render_pass(VkGpuCtx *c, uint32_t vk_fmt, uint32_t load_op) {
-    if (!c || !c->device) return 0;
-    if (vk_fmt == VK_FORMAT_B8G8R8A8_UNORM) {
-        if (load_op == 0u && c->load_rp) return c->load_rp;
-        if (load_op != 0u && c->default_rp) return c->default_rp;
+// Pitfall 6: Dynamic MRT RenderPass cache keyed by (count, vk_formats[0..3], load_ops[0..3]).
+static VkRenderPass vk_get_render_pass_mrt(VkGpuCtx *c, const uint32_t *vk_fmts,
+                                           const uint32_t *load_ops, uint32_t count) {
+    if (!c || !c->device || count == 0u) return 0;
+    if (count > 4u) count = 4u;
+    if (count == 1u && vk_fmts[0] == VK_FORMAT_B8G8R8A8_UNORM) {
+        if (load_ops[0] == 0u && c->load_rp) return c->load_rp;
+        if (load_ops[0] != 0u && c->default_rp) return c->default_rp;
     }
     for (uint32_t i = 0; i < c->rp_cache_count; ++i) {
-        if (c->rp_cache[i].vk_format == vk_fmt && c->rp_cache[i].load_op == load_op) {
-            return c->rp_cache[i].rp;
+        if (c->rp_cache[i].count != count) continue;
+        int eq = 1;
+        for (uint32_t k = 0; k < count; ++k) {
+            if (c->rp_cache[i].vk_formats[k] != vk_fmts[k] || c->rp_cache[i].load_ops[k] != load_ops[k]) {
+                eq = 0;
+                break;
+            }
         }
+        if (eq) return c->rp_cache[i].rp;
     }
-    if (!c->create_render_pass || c->rp_cache_count >= 16u) {
-        return (load_op == 0u && c->load_rp) ? c->load_rp : c->default_rp;
+    if (!c->create_render_pass || c->rp_cache_count >= 64u) {
+        return (load_ops[0] == 0u && c->load_rp) ? c->load_rp : c->default_rp;
     }
-    VkAttachmentDescription att = {
-        .format = vk_fmt,
-        .samples = 1,
-        .loadOp = load_op,
-        .storeOp = 0, // STORE
-        .stencilLoadOp = 2,
-        .stencilStoreOp = 1,
-        .initialLayout = (load_op == 0u) ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
-        .finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-    };
-    VkAttachmentReference ref = {.attachment = 0, .layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    VkAttachmentDescription atts[4];
+    VkAttachmentReference refs[4];
+    for (uint32_t k = 0; k < count; ++k) {
+        atts[k] = (VkAttachmentDescription){
+            .format = vk_fmts[k],
+            .samples = 1,
+            .loadOp = load_ops[k],
+            .storeOp = 0, // STORE
+            .stencilLoadOp = 2,
+            .stencilStoreOp = 1,
+            .initialLayout = (load_ops[k] == 0u) ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
+            .finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        };
+        refs[k] = (VkAttachmentReference){.attachment = k, .layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    }
     VkSubpassDescription sp = {
         .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
-        .colorAttachmentCount = 1,
-        .pColorAttachments = &ref,
+        .colorAttachmentCount = count,
+        .pColorAttachments = refs,
     };
     VkRenderPassCreateInfo rpci = {
         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
-        .attachmentCount = 1,
-        .pAttachments = &att,
+        .attachmentCount = count,
+        .pAttachments = atts,
         .subpassCount = 1,
         .pSubpasses = &sp,
     };
     VkRenderPass rp = 0;
     if (c->create_render_pass(c->device, &rpci, NULL, &rp) == VK_SUCCESS && rp) {
-        c->rp_cache[c->rp_cache_count++] = (VkRpCacheEntry){vk_fmt, load_op, rp};
+        VkRpCacheEntry e;
+        memset(&e, 0, sizeof(e));
+        e.count = count;
+        for (uint32_t k = 0; k < count; ++k) {
+            e.vk_formats[k] = vk_fmts[k];
+            e.load_ops[k] = load_ops[k];
+        }
+        e.rp = rp;
+        c->rp_cache[c->rp_cache_count++] = e;
         return rp;
     }
     return c->default_rp;
+}
+
+static VkRenderPass vk_get_render_pass(VkGpuCtx *c, uint32_t vk_fmt, uint32_t load_op) {
+    return vk_get_render_pass_mrt(c, &vk_fmt, &load_op, 1u);
 }
 
 // Pitfall 6: Automatic VkImage layout tracker & barrier emitter.
@@ -1865,6 +1891,41 @@ static uint32_t vk_mtl_pixel_format(uint32_t mtl_fmt, uint32_t *out_bpp, uint32_
         if (out_bpp) *out_bpp = 2u;
         if (out_swiz) { out_swiz[0] = 3; out_swiz[1] = 4; out_swiz[2] = 1; out_swiz[3] = 2; } // R, G, ZERO, ONE
         return 16u; // VK_FORMAT_R8G8_UNORM
+    }
+    if (mtl_fmt == 20u) { // MTLPixelFormatR16Unorm
+        if (out_bpp) *out_bpp = 2u;
+        if (out_swiz) { out_swiz[0] = 3; out_swiz[1] = 1; out_swiz[2] = 1; out_swiz[3] = 2; }
+        return 70u; // VK_FORMAT_R16_UNORM
+    }
+    if (mtl_fmt == 25u) { // MTLPixelFormatR16Float
+        if (out_bpp) *out_bpp = 2u;
+        if (out_swiz) { out_swiz[0] = 3; out_swiz[1] = 1; out_swiz[2] = 1; out_swiz[3] = 2; }
+        return 76u; // VK_FORMAT_R16_SFLOAT
+    }
+    if (mtl_fmt == 55u) { // MTLPixelFormatR32Float
+        if (out_bpp) *out_bpp = 4u;
+        if (out_swiz) { out_swiz[0] = 3; out_swiz[1] = 1; out_swiz[2] = 1; out_swiz[3] = 2; }
+        return 100u; // VK_FORMAT_R32_SFLOAT
+    }
+    if (mtl_fmt == 60u) { // MTLPixelFormatRG16Unorm
+        if (out_bpp) *out_bpp = 4u;
+        if (out_swiz) { out_swiz[0] = 3; out_swiz[1] = 4; out_swiz[2] = 1; out_swiz[3] = 2; }
+        return 77u; // VK_FORMAT_R16G16_UNORM
+    }
+    if (mtl_fmt == 62u) { // MTLPixelFormatRG16Snorm
+        if (out_bpp) *out_bpp = 4u;
+        if (out_swiz) { out_swiz[0] = 3; out_swiz[1] = 4; out_swiz[2] = 1; out_swiz[3] = 2; }
+        return 78u; // VK_FORMAT_R16G16_SNORM
+    }
+    if (mtl_fmt == 65u) { // MTLPixelFormatRG16Float (RenderBox signed winding/coverage buffer!)
+        if (out_bpp) *out_bpp = 4u;
+        if (out_swiz) { out_swiz[0] = 3; out_swiz[1] = 4; out_swiz[2] = 1; out_swiz[3] = 2; }
+        return 83u; // VK_FORMAT_R16G16_SFLOAT
+    }
+    if (mtl_fmt == 105u) { // MTLPixelFormatRG32Float
+        if (out_bpp) *out_bpp = 8u;
+        if (out_swiz) { out_swiz[0] = 3; out_swiz[1] = 4; out_swiz[2] = 1; out_swiz[3] = 2; }
+        return 103u; // VK_FORMAT_R32G32_SFLOAT
     }
     if (mtl_fmt == 113u) { // MTLPixelFormatRGBA16Unorm
         if (out_bpp) *out_bpp = 8u;
@@ -2166,37 +2227,42 @@ static void *vk_render_pipeline_create(void *ctx, const KernelGpuContext *gctx, 
                 .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
                 .rasterizationSamples = 1,
             };
-            // Pitfall 8: Per-PSO BlendState from VmiaGpuRenderPipelineDesc.colors[0] + matching RenderPass format.
-            VkPipelineColorBlendAttachmentState cba = {
-                .blendEnable = 0,
-                .srcColorBlendFactor = 1,
-                .dstColorBlendFactor = 0,
-                .colorBlendOp = 0,
-                .srcAlphaBlendFactor = 1,
-                .dstAlphaBlendFactor = 0,
-                .alphaBlendOp = 0,
-                .colorWriteMask = 0xFu,
-            };
-            uint32_t pso_vk_fmt = VK_FORMAT_B8G8R8A8_UNORM;
-            if (d->color_count > 0) {
-                const VmiaGpuColorAttachmentDesc *ca = &d->colors[0];
-                pso_vk_fmt = vk_mtl_pixel_format(ca->pixel_format, NULL, NULL);
-                cba.blendEnable = ca->blending_enabled ? 1u : 0u;
-                if (ca->blending_enabled) {
-                    cba.srcColorBlendFactor = vk_mtl_blend_factor(ca->src_rgb_factor);
-                    cba.dstColorBlendFactor = vk_mtl_blend_factor(ca->dst_rgb_factor);
-                    cba.colorBlendOp = vk_mtl_blend_op(ca->rgb_blend_op);
-                    cba.srcAlphaBlendFactor = vk_mtl_blend_factor(ca->src_alpha_factor);
-                    cba.dstAlphaBlendFactor = vk_mtl_blend_factor(ca->dst_alpha_factor);
-                    cba.alphaBlendOp = vk_mtl_blend_op(ca->alpha_blend_op);
-                }
-                cba.colorWriteMask = ca->write_mask ? (ca->write_mask & 0xFu) : 0xFu;
+            // Pitfall 8: Per-PSO BlendState from VmiaGpuRenderPipelineDesc.colors[0..3] + matching MRT RenderPass.
+            VkPipelineColorBlendAttachmentState cbas[4];
+            uint32_t pso_vk_fmts[4] = {VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM,
+                                       VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM};
+            uint32_t pso_lops[4] = {1u, 1u, 1u, 1u};
+            uint32_t natt = 0;
+            uint32_t dcnt = d->color_count < 4u ? d->color_count : 4u;
+            for (uint32_t ci = 0; ci < dcnt; ++ci) {
+                const VmiaGpuColorAttachmentDesc *ca = &d->colors[ci];
+                if (ci > 0 && ca->pixel_format == 0u) continue;
+                pso_vk_fmts[natt] = vk_mtl_pixel_format(ca->pixel_format, NULL, NULL);
+                cbas[natt] = (VkPipelineColorBlendAttachmentState){
+                    .blendEnable = ca->blending_enabled ? 1u : 0u,
+                    .srcColorBlendFactor = ca->blending_enabled ? vk_mtl_blend_factor(ca->src_rgb_factor) : 1u,
+                    .dstColorBlendFactor = ca->blending_enabled ? vk_mtl_blend_factor(ca->dst_rgb_factor) : 0u,
+                    .colorBlendOp = ca->blending_enabled ? vk_mtl_blend_op(ca->rgb_blend_op) : 0u,
+                    .srcAlphaBlendFactor = ca->blending_enabled ? vk_mtl_blend_factor(ca->src_alpha_factor) : 1u,
+                    .dstAlphaBlendFactor = ca->blending_enabled ? vk_mtl_blend_factor(ca->dst_alpha_factor) : 0u,
+                    .alphaBlendOp = ca->blending_enabled ? vk_mtl_blend_op(ca->alpha_blend_op) : 0u,
+                    .colorWriteMask = ca->write_mask ? (ca->write_mask & 0xFu) : 0xFu,
+                };
+                natt++;
             }
-            VkRenderPass pso_rp = vk_get_render_pass(c, pso_vk_fmt, 1u);
+            if (natt == 0u) {
+                natt = 1u;
+                cbas[0] = (VkPipelineColorBlendAttachmentState){
+                    .blendEnable = 0, .srcColorBlendFactor = 1, .dstColorBlendFactor = 0,
+                    .colorBlendOp = 0, .srcAlphaBlendFactor = 1, .dstAlphaBlendFactor = 0,
+                    .alphaBlendOp = 0, .colorWriteMask = 0xFu,
+                };
+            }
+            VkRenderPass pso_rp = vk_get_render_pass_mrt(c, pso_vk_fmts, pso_lops, natt);
             VkPipelineColorBlendStateCreateInfo cb = {
                 .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
-                .attachmentCount = 1,
-                .pAttachments = &cba,
+                .attachmentCount = natt,
+                .pAttachments = cbas,
             };
             static const uint32_t kDynStates[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
             VkPipelineDynamicStateCreateInfo ds = {
@@ -2225,7 +2291,8 @@ static void *vk_render_pipeline_create(void *ctx, const KernelGpuContext *gctx, 
             pso->nb = nb;
             memcpy(pso->vbinds, vbinds, sizeof(vbinds));
             memcpy(pso->vattrs, vattrs, sizeof(vattrs));
-            pso->cba = cba;
+            pso->natt = natt;
+            memcpy(pso->cbas, cbas, sizeof(cbas));
             pso->rp = pso_rp ? pso_rp : c->default_rp;
             pso->vspec_info = vfn->spec_info;
             pso->fspec_info = ffn->spec_info;
@@ -2271,7 +2338,7 @@ static VkPipeline vk_pso_for_prim(const VkGpuCtx *c, VkGpuPipeline *pso, uint32_
     };
     VkPipelineColorBlendStateCreateInfo cb = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
-        .attachmentCount = 1, .pAttachments = &pso->cba,
+        .attachmentCount = pso->natt ? pso->natt : 1u, .pAttachments = pso->cbas,
     };
     static const uint32_t kDynStates[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
     VkPipelineDynamicStateCreateInfo ds = {
@@ -2551,6 +2618,10 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
         VkGpuBuffer *cur_fbs[VMIA_VK_MAX_BUFFERS] = {0};
         VkGpuBuffer *cur_cbs[VMIA_VK_MAX_BUFFERS] = {0};
         VkGpuTexture *cur_rt = NULL;
+        VkGpuTexture *cur_rts[4] = {0};
+        uint32_t cur_natt = 0;
+        VkFramebuffer tmp_fbs[32];
+        uint32_t tmp_fb_count = 0;
         int in_rp = 0;
         int desc_dirty[VMIA_VK_SET_COUNT] = {1, 1, 1};
         uint32_t ds_cursor[VMIA_VK_SET_COUNT] = {0, 0, 0};
@@ -2583,8 +2654,29 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 VmiaGpuCmdBeginRenderPass rp;
                 memcpy(&rp, p, sizeof(rp));
                 if (rp.color_count > 0 && rp.colors[0].texture) {
-                    VkGpuTexture *rt =
-                        (VkGpuTexture *)kernel_gpu_lookup(gctx, rp.colors[0].texture, VMIA_GPU_OBJ_TEXTURE);
+                    VkGpuTexture *rts[4] = {0};
+                    uint32_t rp_fmts[4] = {0}, rp_lops[4] = {0};
+                    VkClearValue cvs[4];
+                    VkImageView views[4];
+                    uint32_t natt = 0;
+                    uint32_t rcnt = rp.color_count < 4u ? rp.color_count : 4u;
+                    for (uint32_t ci = 0; ci < rcnt; ++ci) {
+                        if (!rp.colors[ci].texture) continue;
+                        VkGpuTexture *t = (VkGpuTexture *)kernel_gpu_lookup(gctx, rp.colors[ci].texture, VMIA_GPU_OBJ_TEXTURE);
+                        if (!t || !t->view) continue;
+                        if (natt > 0 && (t->width != rts[0]->width || t->height != rts[0]->height)) continue;
+                        rts[natt] = t;
+                        views[natt] = t->view;
+                        rp_fmts[natt] = t->vk_format ? t->vk_format : VK_FORMAT_B8G8R8A8_UNORM;
+                        int use_load = (rp.colors[ci].load_action == 1u && t->rt_initialized);
+                        rp_lops[natt] = use_load ? 0u : 1u;
+                        cvs[natt] = (VkClearValue){.float32 = {
+                            (float)rp.colors[ci].clear_r, (float)rp.colors[ci].clear_g,
+                            (float)rp.colors[ci].clear_b, (float)rp.colors[ci].clear_a,
+                        }};
+                        natt++;
+                    }
+                    VkGpuTexture *rt = natt ? rts[0] : NULL;
                     if (rt && rt->fb) {
                         if (!cb) {
                             VkCommandBufferAllocateInfo cbai = {
@@ -2602,27 +2694,50 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                             }
                         }
                         if (cb) {
-                            int use_load = (rp.colors[0].load_action == 1u && rt->rt_initialized);
-                            if (use_load) {
-                                vk_transition_image(c, cb, rt, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+                            for (uint32_t ci = 0; ci < natt; ++ci) {
+                                if (rp_lops[ci] == 0u) {
+                                    vk_transition_image(c, cb, rts[ci], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+                                }
                             }
-                            VkRenderPass pass = vk_get_render_pass(
-                                c, rt->vk_format ? rt->vk_format : VK_FORMAT_B8G8R8A8_UNORM, use_load ? 0u : 1u);
-                            VkClearValue cv = {.float32 = {
-                                (float)rp.colors[0].clear_r, (float)rp.colors[0].clear_g,
-                                (float)rp.colors[0].clear_b, (float)rp.colors[0].clear_a,
-                            }};
+                            VkRenderPass pass = vk_get_render_pass_mrt(c, rp_fmts, rp_lops, natt);
+                            VkFramebuffer fb = rt->fb;
+                            if (natt >= 2u && pass && c->create_fb && tmp_fb_count < 32u) {
+                                VkFramebufferCreateInfo fci = {
+                                    .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+                                    .renderPass = pass,
+                                    .attachmentCount = natt,
+                                    .pAttachments = views,
+                                    .width = rt->width,
+                                    .height = rt->height,
+                                    .layers = 1,
+                                };
+                                VkFramebuffer mfb = 0;
+                                if (c->create_fb(c->device, &fci, NULL, &mfb) == VK_SUCCESS && mfb) {
+                                    fb = mfb;
+                                    tmp_fbs[tmp_fb_count++] = mfb;
+                                } else {
+                                    natt = 1u;
+                                    pass = vk_get_render_pass(c, rp_fmts[0], rp_lops[0]);
+                                }
+                            } else if (natt >= 2u) {
+                                natt = 1u;
+                                pass = vk_get_render_pass(c, rp_fmts[0], rp_lops[0]);
+                            }
                             VkRenderPassBeginInfo rpbi = {
                                 .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
                                 .renderPass = pass ? pass : c->default_rp,
-                                .framebuffer = rt->fb,
+                                .framebuffer = fb,
                                 .renderArea = {0, 0, rt->width, rt->height},
-                                .clearValueCount = use_load ? 0u : 1u,
-                                .pClearValues = use_load ? NULL : &cv,
+                                .clearValueCount = natt,
+                                .pClearValues = cvs,
                             };
                             c->cmd_begin_rp(cb, &rpbi, 0);
-                            rt->rt_initialized = 1;
-                            rt->cur_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                            for (uint32_t ci = 0; ci < natt; ++ci) {
+                                rts[ci]->rt_initialized = 1;
+                                rts[ci]->cur_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                                cur_rts[ci] = rts[ci];
+                            }
+                            cur_natt = natt;
                             if (c->cmd_set_vp) {
                                 // Vulkan 1.1 negative viewport height matches Metal's +Y-up NDC.
                                 VkViewport vp = {0.0f, (float)rt->height, (float)rt->width, -(float)rt->height, 0.0f, 1.0f};
@@ -2886,6 +3001,12 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                                            cur_rt->readback_buf, 1, &bic);
                     vk_transition_image(c, cb, cur_rt, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
                 }
+                for (uint32_t ci = 1u; ci < cur_natt; ++ci) {
+                    if (cur_rts[ci] && cur_rts[ci]->img) {
+                        vk_transition_image(c, cb, cur_rts[ci], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                    }
+                }
+                cur_natt = 0;
             } else if (hdr.op == VMIA_GPU_CMD_BLIT_COPY_BUF_TO_TEX && hdr.size >= sizeof(VmiaGpuCmdBlitBufTex) && gctx &&
                        !in_rp && c->map_mem && c->unmap_mem && c->cmd_barrier && c->cmd_copy_buf_to_img) {
                 VmiaGpuCmdBlitBufTex bt;
@@ -3012,6 +3133,9 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                 }
             }
             if (c->free_cmd_bufs) c->free_cmd_bufs(c->device, c->cmd_pool, 1, &cb);
+            if (c->destroy_fb) {
+                for (uint32_t fi = 0; fi < tmp_fb_count; ++fi) c->destroy_fb(c->device, tmp_fbs[fi], NULL);
+            }
             (void)stat_draws; (void)stat_indexed; (void)stat_vbytes; (void)stat_fbytes; (void)stat_ftex;
         }
     }
