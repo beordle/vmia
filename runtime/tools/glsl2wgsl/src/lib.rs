@@ -6396,6 +6396,94 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
             });
         }
     }
+    // WebGPU WGSL has no @builtin(num_subgroups) or @builtin(subgroup_id), and Naga v24 rejects
+    // them on 2D/3D workgroups with InvalidMultiDimensionalSubgroupBuiltIn. Lower both to exact
+    // arithmetic over @builtin(subgroup_size) and @builtin(local_invocation_index) via sentinels.
+    let mut lowered_sg_wg_total: Option<u32> = None;
+    let mut lowered_sg_need_id = false;
+    {
+        let u32_ty_sg = module.types.insert(
+            naga::Type { name: None, inner: TypeInner::Scalar(naga::Scalar::U32) },
+            naga::Span::UNDEFINED,
+        );
+        for ep in module.entry_points.iter_mut() {
+            if ep.stage != naga::ShaderStage::Compute { continue; }
+            let mut removed_sg: Vec<(u32, u32)> = Vec::new(); // (arg_idx, magic)
+            let mut has_sg_size = false;
+            let mut has_lii = false;
+            for (idx, arg) in ep.function.arguments.iter().enumerate() {
+                match arg.binding {
+                    Some(naga::Binding::BuiltIn(naga::BuiltIn::NumSubgroups)) => {
+                        removed_sg.push((idx as u32, 0x564D_5347u32));
+                    }
+                    Some(naga::Binding::BuiltIn(naga::BuiltIn::SubgroupId)) => {
+                        removed_sg.push((idx as u32, 0x564D_5348u32));
+                        lowered_sg_need_id = true;
+                    }
+                    Some(naga::Binding::BuiltIn(naga::BuiltIn::SubgroupSize)) => {
+                        has_sg_size = true;
+                    }
+                    Some(naga::Binding::BuiltIn(naga::BuiltIn::LocalInvocationIndex)) => {
+                        has_lii = true;
+                    }
+                    _ => {}
+                }
+            }
+            if !removed_sg.is_empty() {
+                let wg = ep.workgroup_size;
+                lowered_sg_wg_total = Some(wg[0].max(1).saturating_mul(wg[1].max(1)).saturating_mul(wg[2].max(1)));
+                for (_, expr) in ep.function.expressions.iter_mut() {
+                    if let naga::Expression::FunctionArgument(arg_idx) = *expr {
+                        if let Some(&(_, magic)) = removed_sg.iter().find(|&&(r, _)| r == arg_idx) {
+                            *expr = naga::Expression::Literal(naga::Literal::U32(magic));
+                        } else {
+                            let shift = removed_sg.iter().filter(|&&(r, _)| r < arg_idx).count() as u32;
+                            if shift > 0 {
+                                *expr = naga::Expression::FunctionArgument(arg_idx - shift);
+                            }
+                        }
+                    }
+                }
+                let mut cur = 0u32;
+                ep.function.arguments.retain(|_| {
+                    let keep = !removed_sg.iter().any(|&(r, _)| r == cur);
+                    cur += 1;
+                    keep
+                });
+                if !has_sg_size {
+                    ep.function.arguments.push(naga::FunctionArgument {
+                        name: Some("_vmia_sg_sz".to_string()),
+                        ty: u32_ty_sg,
+                        binding: Some(naga::Binding::BuiltIn(naga::BuiltIn::SubgroupSize)),
+                    });
+                }
+                if lowered_sg_need_id && !has_lii {
+                    ep.function.arguments.push(naga::FunctionArgument {
+                        name: Some("_vmia_sg_lii".to_string()),
+                        ty: u32_ty_sg,
+                        binding: Some(naga::Binding::BuiltIn(naga::BuiltIn::LocalInvocationIndex)),
+                    });
+                }
+            }
+        }
+    }
+    // Naga v24's validator rejects @builtin(subgroup_size) / @builtin(subgroup_invocation_id) on
+    // 2D/3D compute workgroups (InvalidMultiDimensionalSubgroupBuiltIn), even though WebGPU's
+    // `enable subgroups;` allows them on any workgroup dimension. Temporarily flatten
+    // workgroup_size to [x, 1, 1] during Naga validation + WGSL emission, then restore it.
+    let mut restored_sg_wg: Option<[u32; 3]> = None;
+    for ep in module.entry_points.iter_mut() {
+        if ep.stage == naga::ShaderStage::Compute && (ep.workgroup_size[1] > 1 || ep.workgroup_size[2] > 1) {
+            let has_sg_bi = ep.function.arguments.iter().any(|a| matches!(
+                a.binding,
+                Some(naga::Binding::BuiltIn(naga::BuiltIn::SubgroupSize | naga::BuiltIn::SubgroupInvocationId))
+            ));
+            if has_sg_bi {
+                restored_sg_wg = Some(ep.workgroup_size);
+                ep.workgroup_size = [ep.workgroup_size[0], 1, 1];
+            }
+        }
+    }
     // WebGPU WGSL has no var<push_constant>; lower Vulkan PushConstant globals to a dedicated
     // buffer at @group(3) @binding(30), which vk_icd.c populates on vkCmdPushConstants.
     // Use Storage(LOAD) when the type contains arrays with stride not divisible by 16 (e.g.
@@ -8661,6 +8749,28 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
         }
         rebuilt.push_str(rest);
         wgsl_out = rebuilt;
+    }
+    if let Some(orig_wg) = restored_sg_wg {
+        let from = format!("@workgroup_size({}, 1, 1)", orig_wg[0]);
+        let to = format!("@workgroup_size({}, {}, {})", orig_wg[0], orig_wg[1], orig_wg[2]);
+        wgsl_out = wgsl_out.replacen(&from, &to, 1);
+    }
+    if let Some(total_wg) = lowered_sg_wg_total {
+        let find_builtin_param = |src: &str, bi: &str| -> Option<String> {
+            let needle = format!("@builtin({})", bi);
+            let pos = src.find(&needle)?;
+            let rest = src[pos + needle.len()..].trim_start();
+            let name: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+            if name.is_empty() { None } else { Some(name) }
+        };
+        let sz_p = find_builtin_param(&wgsl_out, "subgroup_size").unwrap_or_else(|| "32u".to_string());
+        let num_sg_expr = format!("((({}u + {}) - 1u) / {})", total_wg, sz_p, sz_p);
+        wgsl_out = wgsl_out.replace("1447908167u", &num_sg_expr);
+        if lowered_sg_need_id {
+            let lii_p = find_builtin_param(&wgsl_out, "local_invocation_index").unwrap_or_else(|| "0u".to_string());
+            let sg_id_expr = format!("({} / {})", lii_p, sz_p);
+            wgsl_out = wgsl_out.replace("1447908168u", &sg_id_expr);
+        }
     }
     if has_draw_params {
         let decl = "@group(0) @binding(253) var<uniform> _vmia_draw_params: vec4<u32>;\n";
