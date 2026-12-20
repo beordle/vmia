@@ -182,6 +182,7 @@ enum {
     GLSL_FMIN = 37,
     GLSL_FMAX = 40,
     GLSL_FCLAMP = 43,
+    GLSL_PACK_HALF2X16 = 58,
     GLSL_UNPACK_SNORM2X16 = 60,
     GLSL_UNPACK_UNORM2X16 = 61,
     GLSL_UNPACK_HALF2X16 = 62,
@@ -2432,7 +2433,101 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                         ssa_vals[this_val].const_u32 = sv->const_u32;
                     }
                 } else if (ins->subop == 11 /* BITCAST */ && sv && sv->spv_id) {
-                    if (dst_k == SPV_VAL_F32 && (sv->kind == SPV_VAL_U32 || sv->kind == SPV_VAL_I32)) {
+                    const AirType *dst_ty = (ins->type_idx < mod->type_count) ? &mod->types[ins->type_idx] : NULL;
+                    if (dst_ty && dst_ty->kind == AIR_TY_HALF && (sv->kind == SPV_VAL_U32 || sv->kind == SPV_VAL_I32)) {
+                        // i16 -> half bitcast: unpack IEEE 754 binary16 low 16 bits to f32.
+                        uint32_t uval = sv->spv_id;
+                        if (sv->kind == SPV_VAL_I32) {
+                            uval = next_id++;
+                            spv_op(&body, SPV_OP_BITCAST, 4);
+                            spv_push(&body, id_u32);
+                            spv_push(&body, uval);
+                            spv_push(&body, sv->spv_id);
+                        }
+                        uint32_t up = next_id++;
+                        spv_op(&body, SPV_OP_EXT_INST, 6);
+                        spv_push(&body, id_vec2);
+                        spv_push(&body, up);
+                        spv_push(&body, id_glsl);
+                        spv_push(&body, GLSL_UNPACK_HALF2X16);
+                        spv_push(&body, uval);
+                        uint32_t r = next_id++;
+                        spv_op(&body, SPV_OP_COMPOSITE_EXTRACT, 5);
+                        spv_push(&body, id_f32);
+                        spv_push(&body, r);
+                        spv_push(&body, up);
+                        spv_push(&body, 0u);
+                        cur_scalar = r;
+                        PUB_V(this_val, SPV_VAL_F32, r);
+                    } else if (dst_ty && dst_ty->kind == AIR_TY_INT && dst_ty->bits == 16 && sv->kind == SPV_VAL_F32) {
+                        // half -> i16 bitcast: pack promoted f32 back to IEEE 754 binary16 (low 16 bits).
+                        uint32_t v2 = next_id++;
+                        spv_op(&body, SPV_OP_COMPOSITE_CONSTRUCT, 5);
+                        spv_push(&body, id_vec2);
+                        spv_push(&body, v2);
+                        spv_push(&body, sv->spv_id);
+                        spv_push(&body, id_c_zero);
+                        uint32_t pk16 = next_id++;
+                        spv_op(&body, SPV_OP_EXT_INST, 6);
+                        spv_push(&body, id_u32);
+                        spv_push(&body, pk16);
+                        spv_push(&body, id_glsl);
+                        spv_push(&body, GLSL_PACK_HALF2X16);
+                        spv_push(&body, v2);
+                        uint32_t mask16 = spv_emit_u32_const(&ctx, 0xFFFFu);
+                        uint32_t u16 = next_id++;
+                        spv_op(&body, SPV_OP_BITWISE_AND, 5);
+                        spv_push(&body, id_u32);
+                        spv_push(&body, u16);
+                        spv_push(&body, pk16);
+                        spv_push(&body, mask16);
+                        uint32_t r = u16;
+                        if (dst_k == SPV_VAL_I32) {
+                            r = next_id++;
+                            spv_op(&body, SPV_OP_BITCAST, 4);
+                            spv_push(&body, id_i32);
+                            spv_push(&body, r);
+                            spv_push(&body, u16);
+                        }
+                        PUB_V(this_val, dst_k, r);
+                    } else if (dst_k == SPV_VAL_VEC2 && dst_ty && dst_ty->kind == AIR_TY_VEC &&
+                               dst_ty->elem_type < mod->type_count && mod->types[dst_ty->elem_type].kind == AIR_TY_HALF &&
+                               (sv->kind == SPV_VAL_U32 || sv->kind == SPV_VAL_I32)) {
+                        uint32_t uval = sv->spv_id;
+                        if (sv->kind == SPV_VAL_I32) {
+                            uval = next_id++;
+                            spv_op(&body, SPV_OP_BITCAST, 4);
+                            spv_push(&body, id_u32);
+                            spv_push(&body, uval);
+                            spv_push(&body, sv->spv_id);
+                        }
+                        uint32_t r = next_id++;
+                        spv_op(&body, SPV_OP_EXT_INST, 6);
+                        spv_push(&body, id_vec2);
+                        spv_push(&body, r);
+                        spv_push(&body, id_glsl);
+                        spv_push(&body, GLSL_UNPACK_HALF2X16);
+                        spv_push(&body, uval);
+                        PUB_V(this_val, SPV_VAL_VEC2, r);
+                    } else if ((dst_k == SPV_VAL_U32 || dst_k == SPV_VAL_I32) && dst_ty && dst_ty->kind == AIR_TY_INT &&
+                               dst_ty->bits == 32 && sv->kind == SPV_VAL_VEC2) {
+                        uint32_t pk16 = next_id++;
+                        spv_op(&body, SPV_OP_EXT_INST, 6);
+                        spv_push(&body, id_u32);
+                        spv_push(&body, pk16);
+                        spv_push(&body, id_glsl);
+                        spv_push(&body, GLSL_PACK_HALF2X16);
+                        spv_push(&body, sv->spv_id);
+                        uint32_t r = pk16;
+                        if (dst_k == SPV_VAL_I32) {
+                            r = next_id++;
+                            spv_op(&body, SPV_OP_BITCAST, 4);
+                            spv_push(&body, id_i32);
+                            spv_push(&body, r);
+                            spv_push(&body, pk16);
+                        }
+                        PUB_V(this_val, dst_k, r);
+                    } else if (dst_k == SPV_VAL_F32 && (sv->kind == SPV_VAL_U32 || sv->kind == SPV_VAL_I32)) {
                         uint32_t r = next_id++;
                         spv_op(&body, SPV_OP_BITCAST, 4);
                         spv_push(&body, id_f32);
