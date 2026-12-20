@@ -1304,18 +1304,6 @@ static AotMapping *jit_register_region(WasmProcess *self, uint64_t pc, int compa
     return mapping_at(self, pc, compat);
 }
 
-static int image_has_size(size_t size) {
-    for (size_t i = 0; i < aot.image_count; ++i) {
-        const AotImage *im = &aot.images[i];
-        if (im->retired || !im->fingerprint) continue;
-        for (uint32_t r = 0; r < im->image.header->region_count; ++r) {
-            const ShadowShareRegionKey *rk = &im->image.regions[r];
-            if (rk->kind == SHADOW_SHARE_ANON && (rk->end - rk->start) == size) return 1;
-        }
-    }
-    return 0;
-}
-
 // Lazily hashes an anonymous executable VMA (e.g. PE/JIT image) on first execution so
 // content-addressed PIC AOT images can match it across ASLR base addresses.
 static AotMapping *aot_register_anon_region(WasmProcess *self, uint64_t pc, int compat) {
