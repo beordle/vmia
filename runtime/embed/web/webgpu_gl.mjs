@@ -271,11 +271,15 @@ export class WebGPUGl {
       if (!adapter) return null;
       const wantFeatures = [
         'float32-filterable',
+        'float32-blendable',
         'indirect-first-instance',
         'depth-clip-control',
         'depth32float-stencil8',
         'rg11b10ufloat-renderable',
         'texture-compression-bc',
+        'primitive-index',
+        'dual-source-blending',
+        'bgra8unorm-storage',
       ];
       const requiredFeatures = wantFeatures.filter(f => adapter.features.has(f));
       const requiredLimits = {};

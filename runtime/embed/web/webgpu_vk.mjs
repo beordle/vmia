@@ -613,11 +613,15 @@ export class WebGPUVk {
       if (!adapter) return null;
       const wantFeatures = [
         'float32-filterable',
+        'float32-blendable',
         'indirect-first-instance',
         'depth-clip-control',
         'depth32float-stencil8',
         'rg11b10ufloat-renderable',
         'texture-compression-bc',
+        'primitive-index',
+        'dual-source-blending',
+        'bgra8unorm-storage',
       ];
       const requiredFeatures = wantFeatures.filter(f => adapter.features.has(f));
       const requiredLimits = {};
@@ -806,6 +810,9 @@ export class WebGPUVk {
   }
 
   createShaderWGSL(id, wgslCode, entryPoints = [], bindings = [], fromSpirv = false) {
+    if (wgslCode && wgslCode.includes('@builtin(primitive_index)') && !wgslCode.includes('enable primitive_index;') && this.#device.features?.has('primitive-index')) {
+      wgslCode = `enable primitive_index;\n${wgslCode}`;
+    }
     const module = this.#device.createShaderModule({code: wgslCode});
     // WebGPU layout:'auto' omits bindings never referenced in the shader body (e.g. the unused
     // companion sampler split from sampler2DMS or texelFetch-only sampler2D).

@@ -2457,15 +2457,32 @@ static VkResult vkWaitIdle_impl(VmiaDevice *dev) {
 
 static VkResult vkQueueWaitIdle_impl(VmiaQueue *q) { return vkWaitIdle_impl(q->dev); }
 static VkResult vkCreateFence_impl(VmiaDevice *d, const void *ci, const void *a, VkHandle64 *out) {
-    (void)d; (void)ci; (void)a;
+    (void)d; (void)a;
     VmiaFence *f = vk_alloc(sizeof(VmiaFence));
     if (!f) return VK_ERROR_OUT_OF_HOST_MEMORY;
-    f->signaled = 0;
+    uint32_t flags = 0;
+    if (ci) {
+        size_t off_flags = sizeof(void *) == 4 ? 8 : 16;
+        vk_memcpy(&flags, (const unsigned char *)ci + off_flags, 4);
+    }
+    f->signaled = (flags & 1u) ? 1 : 0; // VK_FENCE_CREATE_SIGNALED_BIT
     *out = ptr_to_h64(f);
     return VK_SUCCESS;
 }
 static VkResult vkWaitForFences_impl(VmiaDevice *d, uint32_t c, const VkHandle64 *f, VkBool32 all, uint64_t to) {
-    (void)c; (void)f; (void)all; (void)to;
+    (void)to;
+    if (c > 0 && f) {
+        int any_sig = 0, all_sig = 1;
+        for (uint32_t i = 0; i < c; ++i) {
+            VmiaFence *fn = h64_to_ptr(f[i]);
+            int s = fn ? fn->signaled : 1;
+            if (s) any_sig = 1;
+            else all_sig = 0;
+        }
+        if ((all && !all_sig) || (!all && !any_sig)) {
+            return 2; // VK_TIMEOUT
+        }
+    }
     return vkWaitIdle_impl(d);
 }
 static VkResult vkResetFences_impl(VmiaDevice *d, uint32_t c, const VkHandle64 *f) {
@@ -2477,7 +2494,8 @@ static VkResult vkResetFences_impl(VmiaDevice *d, uint32_t c, const VkHandle64 *
     return VK_SUCCESS;
 }
 static VkResult vkGetFenceStatus_impl(VmiaDevice *d, VkHandle64 fence_h) {
-    (void)fence_h;
+    VmiaFence *fn = h64_to_ptr(fence_h);
+    if (fn && !fn->signaled) return 1; // VK_NOT_READY
     if (d) {
         VkResult sr = sync_gpu_dirty_buffers(d, NULL);
         if (sr != VK_SUCCESS) return sr;
