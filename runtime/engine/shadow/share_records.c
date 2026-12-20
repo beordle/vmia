@@ -231,12 +231,12 @@ static int join(ShadowShare *share, const GuestMemory *memory, size_t index, Sha
 
 // Content-addressed sharing for large immutable anonymous executable mappings (e.g. loaders that
 // read code into private anonymous memory and flip it R-X, rather than mmap'ing a host file).
-// Uses the same 4 MiB windowing over regions > 16 MiB as wasm_x86_64.c's profile_window() so
-// native shadow_share, persistent disk caches, and WebAssembly AOT share identical content keys.
+// Keeps regions up to 256 MiB whole so intra-binary direct branches (call/jmp rel32) can all be
+// direct-patched in shared code without hitting x86_64_shadow_direct_trampoline across windows.
 enum {
-    SHADOW_SHARE_ANON_MIN_BYTES = 1u << 20,        // skip small mutable JIT buffers (< 1 MiB)
-    SHADOW_SHARE_ANON_WINDOW_BYTES = 4u << 20,     // 4 MiB content window for large regions
-    SHADOW_SHARE_ANON_WINDOW_THRESHOLD = 16u << 20, // hash whole region up to 16 MiB
+    SHADOW_SHARE_ANON_MIN_BYTES = 1u << 20,          // skip small mutable JIT buffers (< 1 MiB)
+    SHADOW_SHARE_ANON_WINDOW_BYTES = 64u << 20,      // 64 MiB fallback window for huge (>256 MiB) regions
+    SHADOW_SHARE_ANON_WINDOW_THRESHOLD = 256u << 20, // keep whole region up to 256 MiB for full direct linking
 };
 
 static ShadowShareRecord *add_anon_content(ShadowShare *share, const GuestMemory *memory, size_t hint, uint64_t rip) {
