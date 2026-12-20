@@ -818,6 +818,12 @@ static const DarwinHost *linux_darwin_host(void) {
             .thread_start = linux_darwin_thread_start,
             .thread_rendezvous = linux_darwin_thread_rendezvous,
         };
+        const char *air_opt = debug_option("darwin-air");
+        if (air_opt) {
+            if (strcmp(air_opt, "c") == 0) kernel_gpu_vulkan_set_air_mode(1);
+            else if (strcmp(air_opt, "llvm") == 0) kernel_gpu_vulkan_set_air_mode(2);
+            else kernel_gpu_vulkan_set_air_mode(0);
+        }
         const char *gpu_opt = debug_option("darwin-gpu");
         if (!gpu_opt || strcmp(gpu_opt, "auto") == 0 || strcmp(gpu_opt, "vulkan") == 0) {
             const KernelGpuBackend *vk = kernel_gpu_vulkan_backend_probe();
@@ -3653,6 +3659,7 @@ const DebugOptionInfo linux_worker_debug_options[] = {
     {"darwin-virtual-frame", "PATH", "write latest virtual WindowServer IOSurface frame as PPM"},
     {"darwin-virtual-events", "SPEC", "script virtual WindowServer input events (e.g. click:X,Y;key:0x24)"},
     {"darwin-gpu", "auto|vulkan|soft", "select Darwin guest GPU backend (vulkan probes host Vulkan/Lavapipe, soft uses core software)"},
+    {"darwin-air", "auto|c|llvm", "select AIR->SPIR-V translator backend (auto prefers host libLLVM, c forces pure-C Route A, llvm forces Route B)"},
 #endif
     {"test-hooks", NULL, "for tests: the guest may ask for a descriptor's host handle"},
     {NULL, NULL, NULL},

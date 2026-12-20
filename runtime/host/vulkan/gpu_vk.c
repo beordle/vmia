@@ -1,4 +1,5 @@
 #include "host/vulkan/gpu_vk.h"
+#include "host/vulkan/air_llvm.h"
 
 #include "core/gpu/air_spirv.h"
 
@@ -1539,6 +1540,12 @@ static uint32_t vk_get_function_type(void *ctx, void *lib_obj, const char *name)
     return kernel_gpu_soft_backend.get_function_type(c ? c->soft_ctx : NULL, NULL, name);
 }
 
+static int g_vk_air_mode = 0; // 0=auto, 1=pure-C (Route A), 2=libLLVM (Route B)
+
+void kernel_gpu_vulkan_set_air_mode(int mode) {
+    g_vk_air_mode = mode;
+}
+
 static void *vk_function_create(void *ctx, const KernelGpuContext *gctx, const VmiaGpuFunctionDesc *desc,
                                 size_t desc_bytes, uint32_t *out_func_type) {
     (void)desc_bytes;
@@ -1550,8 +1557,14 @@ static void *vk_function_create(void *ctx, const KernelGpuContext *gctx, const V
     if (!fn) return NULL;
     if (out_func_type) *out_func_type = vk_get_function_type(ctx, lib, desc ? desc->name : NULL);
     if (lib && lib->has_mtlb && desc && desc->name[0]) {
-        if (air_mtlb_translate_to_spirv(&lib->mtlb, desc->name, &fn->spv) == 0 &&
-            air_spirv_validate_basic(fn->spv.words, fn->spv.word_count) == 0) {
+        int tr_rc = -1;
+        if (g_vk_air_mode != 1 && air_llvm_available()) {
+            tr_rc = air_llvm_mtlb_translate_to_spirv(&lib->mtlb, desc->name, &fn->spv);
+        }
+        if (tr_rc != 0 && g_vk_air_mode != 2) {
+            tr_rc = air_mtlb_translate_to_spirv(&lib->mtlb, desc->name, &fn->spv);
+        }
+        if (tr_rc == 0 && air_spirv_validate_basic(fn->spv.words, fn->spv.word_count) == 0) {
             fn->has_spv = 1;
             if (c && c->device && c->create_shader_module) {
                 VkShaderModuleCreateInfo smci = {

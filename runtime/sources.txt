@@ -888,6 +888,7 @@ host/vulkan/host_vk_native.c
 
 [gpu-vulkan-air]
 host/vulkan/gpu_vk.c
+host/vulkan/air_llvm.c
 
 [gpu-darwin]
 host/darwin/gles_cgl.c

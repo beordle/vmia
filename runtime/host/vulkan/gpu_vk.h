@@ -10,6 +10,10 @@
 //
 // Returns &kernel_gpu_vulkan_backend if a host Vulkan ICD + device is available, or NULL if
 // unavailable (caller falls back to &kernel_gpu_soft_backend).
+// Select AIR->SPIR-V translation backend: 0 = auto (prefer Route B libLLVM if present, else Route A pure-C),
+// 1 = force Route A (pure-C air_mtlb.c), 2 = force Route B (host dynamic libLLVM air_llvm.c).
+void kernel_gpu_vulkan_set_air_mode(int mode);
+
 const KernelGpuBackend *kernel_gpu_vulkan_backend_probe(void);
 
 extern const KernelGpuBackend kernel_gpu_vulkan_backend;
