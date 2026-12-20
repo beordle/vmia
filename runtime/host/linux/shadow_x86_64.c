@@ -1471,6 +1471,7 @@ static const char *shadow_open(LinuxAddressSpace *space, LinuxEngineSpace **open
         .policy = engine.insn_policy,
         .insn = {.random = host_random_bytes},
         .trace = debug_option("shadow-trace") != NULL,
+        .stats = debug_option("shadow-stats") != NULL || debug_option("shadow-trap-sites") != NULL,
         .report_id = report_id,
         .name_code = perf_map.fd >= 0 ? name_code : NULL,
         .shared = banks,

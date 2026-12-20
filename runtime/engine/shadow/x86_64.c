@@ -943,6 +943,11 @@ static _Noreturn void guest_fault(X86ShadowSpace *engine, uint64_t guest_rip, X8
 
 
 void x86_shadow_lock(X86ShadowSpace *engine) {
+    if (!engine->host.stats) {
+        if (engine->host.lock_memory) engine->host.lock_memory(engine->host.context);
+        lock_engine(engine);
+        return;
+    }
     int64_t began = engine->host.monotonic_ns();
     if (engine->host.lock_memory) engine->host.lock_memory(engine->host.context);
     int64_t locked = engine->host.monotonic_ns();
@@ -1675,15 +1680,16 @@ static int recycle_locked(X86ShadowSpace *engine);
 // It may be another thread's translation, which this one waited for. NULL to look again: the banks
 // were full and have been emptied, or what the translation read may be old; *failed when it cannot be translated. Lets go
 // of the engine's lock meanwhile, not of the memory's.
-static X86Block *translate_locked(X86ShadowSpace *engine, X86ThreadState *state, uint64_t guest_rip, int *failed) {
+static X86Block *translate_locked(X86ShadowSpace *engine, X86ThreadState *state, uint64_t guest_rip,
+                                  size_t avail, unsigned perms, int *failed) {
     *failed = 0;
     // Another thread translates it: the block, once there, with the memory as it was.
+    int waited = 0;
     while (state->single_rip != guest_rip && shadow_translation_wait_for(&engine->translations, guest_rip)) {
+        waited = 1;
         X86Block *b = find_block(engine, guest_rip);
         if (b) return b;
     }
-    size_t avail = 0;
-    unsigned perms = 0;
     uint64_t start = x86_rip_address(guest_rip); // the guest bytes' address (block_start)
     // Code every process of the instance has the same: from the index, when another process
     // translated it, else into the thread's shared code space, while the shared banks have room.
@@ -1691,8 +1697,9 @@ static X86Block *translate_locked(X86ShadowSpace *engine, X86ThreadState *state,
     // or also read-only .text with --debug shadow-hybrid=all) can run natively before falling back.
     if (engine->host.protect_exec && !engine->hybrid_tripped && !x86_rip_compat(guest_rip) &&
         state->single_rip != guest_rip && !gdb_rsp_active() && !guest_window_active(&engine->host.window) &&
-        exec_region(engine, guest_rip, &avail, &perms) && !(perms & GUEST_SHARED) &&
+        (!waited || exec_region(engine, guest_rip, &avail, &perms)) && !(perms & GUEST_SHARED) &&
         ((perms & GUEST_WRITE) || engine->host.hybrid_all)) {
+        waited = 0;
         uint64_t page = start & ~(uint64_t)(X86_PAGE_SIZE - 1);
         int ok_watch = 1;
         if (perms & GUEST_WRITE) {
@@ -1720,7 +1727,7 @@ static X86Block *translate_locked(X86ShadowSpace *engine, X86ThreadState *state,
     }
     int reserved = shared ? 0 : reserve_locked(engine, &state->space, start);
     if (reserved > 0 && recycle_locked(engine)) return NULL;
-    if (reserved || !exec_region(engine, guest_rip, &avail, &perms)) {
+    if (reserved || (waited && !exec_region(engine, guest_rip, &avail, &perms))) {
         *failed = 1;
         return NULL;
     }
@@ -1797,11 +1804,11 @@ static X86Block *translate_locked(X86ShadowSpace *engine, X86ThreadState *state,
     shadow_translation_begin(&engine->translations, &self, guest_rip, start, start + (across_bytes ? across_bytes : avail));
     kernel_mutex_unlock(&engine->lock);
     X86TranslateResult res;
-    int64_t began = engine->host.monotonic_ns();
+    int64_t began = engine->host.stats ? engine->host.monotonic_ns() : 0;
     int bad = x86_64_translate_block(&req, &res);
-    int64_t took = engine->host.monotonic_ns() - began;
+    int64_t took = engine->host.stats ? engine->host.monotonic_ns() - began : 0;
     lock_engine(engine);
-    engine->stats.translate_ns += took > 0 ? (uint64_t)took : 0;
+    if (took > 0) engine->stats.translate_ns += (uint64_t)took;
     int again = shadow_translation_end(&engine->translations, &self, shadow_code_space_good(&engine->spaces, space));
     // A page it watched for nothing, unless other threads translated code of it meanwhile, or
     // translate it now, which found it watched: then it stays watched for them.
@@ -2952,7 +2959,7 @@ static uintptr_t continue_learning(X86ShadowSpace *engine, X86ThreadState *state
         uint64_t rip = thread_block_id(state);
         size_t avail;
         unsigned permissions;
-        int64_t began = engine->host.monotonic_ns();
+        int64_t began = engine->host.stats ? engine->host.monotonic_ns() : 0;
         x86_shadow_lock(engine);
         ++engine->stats.lookups;
         X86Block *b = state->single_rip == rip ? NULL : find_block(engine, rip);
@@ -2976,7 +2983,7 @@ static uintptr_t continue_learning(X86ShadowSpace *engine, X86ThreadState *state
                 guest_fault(engine, rip, X86_SHADOW_FAULT_SEGV);
             }
             int failed;
-            b = translate_locked(engine, state, rip, &failed);
+            b = translate_locked(engine, state, rip, avail, permissions, &failed);
             if (failed) {
                 x86_shadow_unlock(engine);
                 fprintf(stderr, "vmia-x86-shadow: translation failed at %#llx\n", (unsigned long long)rip);
@@ -2996,8 +3003,10 @@ static uintptr_t continue_learning(X86ShadowSpace *engine, X86ThreadState *state
         if (learn_jump && code_alive(engine, ran, learn_jump)) learn_site(engine, learn_jump, link_jump, b);
         uintptr_t pc = b->shadow_pc;
         leave_locked(engine, state);
-        int64_t took = engine->host.monotonic_ns() - began;
-        engine->stats.learn_ns += took > 0 ? (uint64_t)took : 0;
+        if (engine->host.stats) {
+            int64_t took = engine->host.monotonic_ns() - began;
+            engine->stats.learn_ns += took > 0 ? (uint64_t)took : 0;
+        }
         x86_shadow_unlock(engine);
         return pc;
     }

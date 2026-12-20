@@ -290,6 +290,7 @@ typedef struct {
     X86InsnPolicy policy;
     X86InsnHost insn;
     int trace;
+    int stats; // measure per-block translate/learn/lock timings (--debug shadow-stats)
     // Optional: what names the process in the engine's reports (--debug shadow-trap-sites), the
     // host process's id.
     long (*report_id)(void);
