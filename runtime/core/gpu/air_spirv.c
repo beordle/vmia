@@ -2699,9 +2699,11 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                 const SpvVal *lv = (ins->op_count >= 3) ? READ_V(ins->ops[2], tv2) : NULL;
                 uint32_t elt = spv_as_f32(&ctx, ev, cur_scalar);
                 uint32_t lane = (lv && lv->has_const_u32) ? lv->const_u32 : ((ins->op_count >= 3) ? (ins->ops[2] & 3u) : 0u);
-                SpvValKind vk = (vv && (vv->kind == SPV_VAL_VEC2 || vv->kind == SPV_VAL_VEC3 || vv->kind == SPV_VAL_VEC4))
-                                    ? vv->kind : SPV_VAL_VEC4;
-                uint32_t vec_id = (vv && vv->kind == vk) ? vv->spv_id : cur_vec4;
+                SpvValKind dk = spv_air_type_to_kind(mod, ins->type_idx);
+                SpvValKind vk = (dk == SPV_VAL_VEC2 || dk == SPV_VAL_VEC3 || dk == SPV_VAL_VEC4) ? dk :
+                                ((vv && (vv->kind == SPV_VAL_VEC2 || vv->kind == SPV_VAL_VEC3 || vv->kind == SPV_VAL_VEC4))
+                                     ? vv->kind : SPV_VAL_VEC4);
+                uint32_t vec_id = (vv && vv->kind == vk && vv->spv_id) ? vv->spv_id : spv_as_kind(&ctx, vv, vk, id_c_zero);
                 uint32_t max_lane = (vk == SPV_VAL_VEC2) ? 1u : ((vk == SPV_VAL_VEC3) ? 2u : 3u);
                 if (lane > max_lane) lane &= max_lane;
                 uint32_t res = next_id++;
