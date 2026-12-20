@@ -353,7 +353,7 @@ function vkFormatToWebGPU(vkFmt) {
   case 124: return 'depth16unorm';       // VK_FORMAT_D16_UNORM
   case 125: return 'depth24plus';        // VK_FORMAT_X8_D24_UNORM_PACK32
   case 126: return 'depth32float';       // VK_FORMAT_D32_SFLOAT
-  case 127: return 'stencil8';           // VK_FORMAT_S8_UINT
+  case 127: return 'depth24plus-stencil8'; // VK_FORMAT_S8_UINT (backed by depth24plus-stencil8 so frag_depth shaders validate cleanly)
   case 129: return 'depth24plus-stencil8'; // VK_FORMAT_D24_UNORM_S8_UINT
   case 130: return 'depth32float-stencil8'; // VK_FORMAT_D32_SFLOAT_S8_UINT
   case 131: case 133: return 'bc1-rgba-unorm';       // VK_FORMAT_BC1_RGB/RGBA_UNORM_BLOCK
@@ -864,6 +864,7 @@ export class WebGPUVk {
     if (format === 'depth32float-stencil8' && !this.#device.features?.has('depth32float-stencil8')) {
       format = 'depth24plus-stencil8';
     }
+    const isStencilOnly = vkFormat === 127;
     const isDepth = format.startsWith('depth') || format === 'stencil8';
     const sampleCount = ((usageBits >>> 28) & 0xf) > 1 ? 4 : 1;
     // All VK_IMAGE_TYPE_1D textures are backed by 2D textures of height=1 (with glsl2wgsl
@@ -928,7 +929,7 @@ export class WebGPUVk {
     this.#images.set(id, {
       texture, view, sampleView,
       width: w, height: h, format, sampleCount, arrayLayers, isCube, is3D, mipLevelCount, mipViews: null,
-      dimension: is3D ? '3d' : (is1D ? '1d' : '2d'), boundInBg: false, isSampledDepth,
+      dimension: is3D ? '3d' : (is1D ? '1d' : '2d'), boundInBg: false, isSampledDepth, isStencilOnly,
     });
     return 0;
   }
@@ -1839,6 +1840,32 @@ export class WebGPUVk {
       }
       return {...vb, arrayStride: paddedStride, attributes: attrs};
     });
+    // Vulkan allows a vertex shader to declare @location(N) inputs not listed in
+    // pVertexInputState (reading (0,0,0,1)), whereas WebGPU rejects pipelines with any
+    // missing shaderLocation. Synthesize fallback attribute entries for missing slots.
+    if (vsCode && safeVBufs.length > 0) {
+      const firstVb = safeVBufs.find(vb => vb && Array.isArray(vb.attributes));
+      if (firstVb) {
+        const presentLocs = new Set();
+        for (const vb of safeVBufs) {
+          if (vb && vb.attributes) for (const a of vb.attributes) presentLocs.add(a.shaderLocation);
+        }
+        const vsFnM = vsCode.match(/@vertex\s+fn\s+\w+\s*\(([\s\S]*?)\)\s*(?:->[\s\S]*?)?\{/);
+        if (vsFnM) {
+          for (const am of vsFnM[1].matchAll(/@location\((\d+)\)[\s\S]*?:\s*([\w<>]+)/g)) {
+            const loc = Number(am[1]);
+            if (presentLocs.has(loc)) continue;
+            const ty = am[2];
+            const isU = ty.includes('u32'), isI = ty.includes('i32');
+            const base = isU ? 'uint32' : isI ? 'sint32' : 'float32';
+            const avail = firstVb.arrayStride || 16;
+            const fmt = avail >= 16 ? `${base}x4` : avail >= 12 ? `${base}x3` : avail >= 8 ? `${base}x2` : base;
+            firstVb.attributes.push({shaderLocation: loc, format: fmt, offset: 0});
+            presentLocs.add(loc);
+          }
+        }
+      }
+    }
     const rawTopology = vkTopologyToWebGPU(desc.topology ?? 3);
     const isWireframe = Boolean(desc.polygonModeLine && rawTopology === 'triangle-list');
     const isPointSprite = Boolean(rawTopology === 'point-list' && vsCode && (vsCode.includes('@location(14)') || (fsWgsl && fsWgsl.includes('@location(15)'))));
@@ -2482,12 +2509,12 @@ export class WebGPUVk {
         });
         fragment = {...fragment, targets: newTargets};
       }
+      const isStencilOnly = this.#activeDepthFormat === 'stencil8' || Boolean(this.#activeDepthImg?.isStencilOnly);
       if (!this.#activeDepthFormat) {
         depthStencil = undefined;
       } else if (!depthStencil) {
         depthStencil = {format: this.#activeDepthFormat, depthWriteEnabled: false, depthCompare: 'always'};
-      } else if (depthStencil.format !== this.#activeDepthFormat) {
-        const isStencilOnly = this.#activeDepthFormat === 'stencil8';
+      } else if (depthStencil.format !== this.#activeDepthFormat || isStencilOnly) {
         depthStencil = {
           ...depthStencil,
           format: this.#activeDepthFormat,
