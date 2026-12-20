@@ -17,8 +17,9 @@
 // NOP. EL0 is "undef" for what no CPU executes at EL0 (HVC, SMC, HLT, DCPS, ERET, SYSL, the system
 // registers and SYS operations of EL1 and up but the ID registers Linux emulates, and the
 // unallocated system encodings): SIGILL too.
-// A summary goes to stderr; the script adds what llvm-mc decodes with the model's features only. tests/arch/aarch64/lift_coverage.sh builds this, names the words
-// with llvm-mc and groups them (refactor/56-host-emit.md, section 7.3).
+// A summary goes to stderr; the script adds what llvm-mc decodes with the model's features only.
+// tests/arch/aarch64/lift_coverage.sh builds this, names the words with llvm-mc and groups them
+// (refactor/56-host-emit.md, section 7, "AArch64 前端的浮点和 AdvSIMD").
 
 #include "abi/cpu_model.h"
 #include "abi/isa_policy.h"

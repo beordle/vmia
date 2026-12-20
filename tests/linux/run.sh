@@ -238,6 +238,8 @@ fi
     -Wl,-e,dso_entry "$here/cross_aarch64.c" -o "$out/liba64_alpha.so"
 "$zig" cc -target aarch64-linux-musl -O2 -shared -fPIC -nostdlib -DDSO_SEED=0x5555666677778888ULL -DDSO_PAD=32768 \
     -Wl,-e,dso_entry "$here/cross_aarch64.c" -o "$out/liba64_beta.so"
+# Every AArch64 FP and AdvSIMD word, run by the cross path and compared with qemu-aarch64's run.
+"$zig" cc -target aarch64-linux-musl -O2 -static -fPIE -pie "$here/cross_aarch64_simd.c" -o "$out/cross_aarch64_simd"
 # Code that changes as it runs, as a JIT compiler's.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/jit.c" -o "$out/jit"
 # Direct calls and returns, which a translation may follow into the callee (follow.c).
@@ -3152,6 +3154,24 @@ expect worker-usage 2 "$vmia" run
 expect worker-missing-program 125 $run --root / "$out/does-not-exist"
 expect irjit-aarch64-closure 0 $run --root / "$out/cross_aarch64" "$out"
 expect_line irjit-aarch64-closure stdout 'AARCH64_ON_X86_64_LINUX_OK'
+# Each word of the SIMD and FP data-processing space and of the structure loads and stores, on six
+# sets of inputs under the FPCR modes (cross_aarch64_simd.c): the cross path computes what
+# qemu-aarch64 -cpu cortex-a53 computes, a CPU with what the default AArch64 model advertises. Without
+# qemu, the digest of every word is compared with the one qemu 8.2 printed (a change to the program
+# changes it: print it again with qemu).
+expect irjit-aarch64-simd 0 timeout 600 $run --root / "$out/cross_aarch64_simd"
+expect_line irjit-aarch64-simd stdout 'known answers: ok'
+qemu_a64=$(command -v qemu-aarch64-static || command -v qemu-aarch64 || :)
+if [ -n "$qemu_a64" ]; then
+    if selected irjit-aarch64-simd; then
+        "$qemu_a64" -cpu cortex-a53 "$out/cross_aarch64_simd" >"$out/cross_aarch64_simd.want" ||
+            printf 'irjit-aarch64-simd: %s failed (status %s)\n' "$qemu_a64" "$?"
+    fi
+    expect_same irjit-aarch64-simd "$out/cross_aarch64_simd.want"
+else
+    selected irjit-aarch64-simd && printf 'irjit-aarch64-simd: no qemu-aarch64 on PATH: compared with the digest qemu printed, not word by word\n'
+    expect_line irjit-aarch64-simd stdout 'all words c0088abf8abba628'
+fi
 expect wasm32-cli-parity 0 sh "$here/../cli/wasm32_cli_parity.sh" "$vmia"
 expect_line wasm32-cli-parity stdout 'WASM32_CLI_PARITY_OK'
 

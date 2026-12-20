@@ -3,7 +3,8 @@
 
 // What the AArch64 floating-point and Advanced SIMD instructions compute, for the IR's AArch64 front
 // end (lift.c), whose helpers AARCH64_HELPER_FP_OP and AARCH64_HELPER_SIMD_OP call this for every
-// such instruction the lifter does not lower to IR itself (refactor/56-host-emit.md, section 7.3).
+// such instruction the lifter does not lower to IR itself (refactor/56-host-emit.md, section 7,
+// "AArch64 前端的浮点和 AdvSIMD").
 //
 // Exact as the Arm ARM's pseudocode gives it: FPCR's rounding mode (RMode), flush-to-zero (FZ) and
 // default NaN (DN); the cumulative FPSR flags (IOC, DZC, OFC, UFC, IXC, IDC, and QC of the

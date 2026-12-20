@@ -365,7 +365,7 @@ runtime/arch/*.h                    *J
 runtime/arch/x86_64/*               CJLRVX
 runtime/arch/emit/*                 AX
 runtime/arch/ir/*                   *J
-runtime/arch/aarch64/*              BDGIX
+runtime/arch/aarch64/*              BDGIJLX
 runtime/engine/*.h                  *J
 runtime/engine/shadow/aarch64*      BDGX
 runtime/engine/aot/*                VX

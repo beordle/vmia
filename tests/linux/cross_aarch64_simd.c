@@ -1,0 +1,443 @@
+// What the AArch64 guest's floating-point and Advanced SIMD instructions compute, word by word,
+// for a differential run (tests/linux/run.sh, check L): vmia's cross path (an AArch64 guest on an
+// x86-64 host; runtime/refactor/56-host-emit.md, section 7, "AArch64 前端的浮点和 AdvSIMD") against
+// qemu-aarch64 -cpu cortex-a53, whose CPU has what vmia's default AArch64 model advertises (fp,
+// asimd, aes, pmull, sha1, sha2, crc32).
+//
+// It runs every word of the data-processing SIMD and FP space (bits 28:25 = x111) with Rd = 0 and
+// Rn = 1, and every load/store single and multiple structure word with Rt = 0, Rn = x1 and Rm in
+// {x2, x3, post-index immediate}: each word is placed in an executable slot of its own and run on
+// six sets of inputs (random lanes and the special values of half, single and double precision,
+// under each FPCR rounding mode, FZ and DN), all 32 vector registers, x0, x1, FPSR and NZCV
+// hashed after it; a word that raises SIGILL hashes as such. It prints one hash per 64 words and
+// one of them all ("all words"), so the two runs are compared by their output, and without qemu
+// the last against the value qemu printed (run.sh keeps it); "cross_aarch64_simd FIRST LAST"
+// prints each word of a
+// range with its registers instead, to find which word differs. Before that, a few known answers
+// are checked against values worked out by hand (UADDLV and SHLL, the words Android's
+// ipconfigstore and surfaceflinger died on; saturation's QC; FPSR's flags; AES's S-box); the
+// program exits 1 when one is wrong.
+#define _GNU_SOURCE
+#include <setjmp.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+
+typedef struct {
+    unsigned char v[32][16];
+    uint64_t x[4]; // x0..x3
+    uint64_t fpcr, fpsr, nzcv;
+} State;
+
+// run_slot(State *st, void *slot): loads the registers from *st, calls the slot (the word, then
+// RET), stores them back. Callee-saved registers are kept on the stack.
+__asm__(".text\n"
+        ".global run_slot\n"
+        ".type run_slot, %function\n"
+        "run_slot:\n"
+        "  stp x29, x30, [sp, #-176]!\n"
+        "  mov x29, sp\n"
+        "  stp x19, x20, [sp, #16]\n"
+        "  stp x21, x22, [sp, #32]\n"
+        "  stp x23, x24, [sp, #48]\n"
+        "  stp x25, x26, [sp, #64]\n"
+        "  stp x27, x28, [sp, #80]\n"
+        "  stp d8, d9, [sp, #96]\n"
+        "  stp d10, d11, [sp, #112]\n"
+        "  stp d12, d13, [sp, #128]\n"
+        "  stp d14, d15, [sp, #144]\n"
+        "  str x0, [sp, #160]\n"
+        "  mov x16, x1\n"
+        "  ldr x9, [x0, #544]\n"
+        "  msr fpcr, x9\n"
+        "  msr fpsr, xzr\n"
+        "  msr nzcv, xzr\n"
+        "  ldp q0, q1, [x0, #0]\n"
+        "  ldp q2, q3, [x0, #32]\n"
+        "  ldp q4, q5, [x0, #64]\n"
+        "  ldp q6, q7, [x0, #96]\n"
+        "  ldp q8, q9, [x0, #128]\n"
+        "  ldp q10, q11, [x0, #160]\n"
+        "  ldp q12, q13, [x0, #192]\n"
+        "  ldp q14, q15, [x0, #224]\n"
+        "  ldp q16, q17, [x0, #256]\n"
+        "  ldp q18, q19, [x0, #288]\n"
+        "  ldp q20, q21, [x0, #320]\n"
+        "  ldp q22, q23, [x0, #352]\n"
+        "  ldp q24, q25, [x0, #384]\n"
+        "  ldp q26, q27, [x0, #416]\n"
+        "  ldp q28, q29, [x0, #448]\n"
+        "  ldp q30, q31, [x0, #480]\n"
+        "  ldr x2, [x0, #528]\n"
+        "  ldr x3, [x0, #536]\n"
+        "  ldr x1, [x0, #520]\n"
+        "  ldr x0, [x0, #512]\n"
+        "  blr x16\n"
+        "  ldr x16, [sp, #160]\n"
+        "  stp q0, q1, [x16, #0]\n"
+        "  stp q2, q3, [x16, #32]\n"
+        "  stp q4, q5, [x16, #64]\n"
+        "  stp q6, q7, [x16, #96]\n"
+        "  stp q8, q9, [x16, #128]\n"
+        "  stp q10, q11, [x16, #160]\n"
+        "  stp q12, q13, [x16, #192]\n"
+        "  stp q14, q15, [x16, #224]\n"
+        "  stp q16, q17, [x16, #256]\n"
+        "  stp q18, q19, [x16, #288]\n"
+        "  stp q20, q21, [x16, #320]\n"
+        "  stp q22, q23, [x16, #352]\n"
+        "  stp q24, q25, [x16, #384]\n"
+        "  stp q26, q27, [x16, #416]\n"
+        "  stp q28, q29, [x16, #448]\n"
+        "  stp q30, q31, [x16, #480]\n"
+        "  str x0, [x16, #512]\n"
+        "  str x1, [x16, #520]\n"
+        "  str x2, [x16, #528]\n"
+        "  str x3, [x16, #536]\n"
+        "  mrs x9, fpsr\n"
+        "  str x9, [x16, #552]\n"
+        "  mrs x9, nzcv\n"
+        "  str x9, [x16, #560]\n"
+        "  msr fpcr, xzr\n"
+        "  ldp x19, x20, [sp, #16]\n"
+        "  ldp x21, x22, [sp, #32]\n"
+        "  ldp x23, x24, [sp, #48]\n"
+        "  ldp x25, x26, [sp, #64]\n"
+        "  ldp x27, x28, [sp, #80]\n"
+        "  ldp d8, d9, [sp, #96]\n"
+        "  ldp d10, d11, [sp, #112]\n"
+        "  ldp d12, d13, [sp, #128]\n"
+        "  ldp d14, d15, [sp, #144]\n"
+        "  ldp x29, x30, [sp], #176\n"
+        "  ret\n"
+        ".size run_slot, .-run_slot\n");
+void run_slot(State *st, void *slot);
+
+_Static_assert(__builtin_offsetof(State, x) == 512 && __builtin_offsetof(State, fpcr) == 544, "run_slot's offsets");
+
+static sigjmp_buf ill_jump;
+static void on_ill(int sig) {
+    (void)sig;
+    siglongjmp(ill_jump, 1);
+}
+
+// Runs WORD on *st; returns 0, or 1 when it raised SIGILL (*st is then as it was).
+static uint32_t *slots;
+static size_t slot_count;
+static int run_word(size_t index, State *st) {
+    State copy = *st;
+    if (sigsetjmp(ill_jump, 1)) {
+        __asm__ volatile("msr fpcr, xzr");
+        *st = copy;
+        return 1;
+    }
+    run_slot(st, &slots[index * 2]);
+    return 0;
+}
+
+static uint64_t rng = 0x9e3779b97f4a7c15ull;
+static uint64_t next(void) {
+    rng ^= rng << 13;
+    rng ^= rng >> 7;
+    rng ^= rng << 17;
+    return rng;
+}
+
+static const uint16_t special16[] = {0x0000, 0x8000, 0x7c00, 0xfc00, 0x7e00, 0x7c01, 0xfd23, 0x0001, 0x83ff,
+                                     0x0400, 0x3c00, 0xbc00, 0x7bff, 0x3800, 0x4248, 0x5640};
+static const uint32_t special32[] = {0x00000000, 0x80000000, 0x7f800000, 0xff800000, 0x7fc00000, 0x7f800001,
+                                     0xffc12345, 0x00000001, 0x807fffff, 0x00800000, 0x3f800000, 0xbf800000,
+                                     0x7f7fffff, 0x3f000000, 0x4f000000, 0xcf000000, 0x5f000000, 0x3effffff,
+                                     0x4b7fffff, 0x40490fdb, 0x477fe000, 0x33800000, 0x2edbe6ff, 0x4effffff};
+static const uint64_t special64[] = {0x0000000000000000ull, 0x8000000000000000ull, 0x7ff0000000000000ull,
+                                     0xfff0000000000000ull, 0x7ff8000000000000ull, 0x7ff0000000000001ull,
+                                     0xfff8123456789abcull, 0x0000000000000001ull, 0x800fffffffffffffull,
+                                     0x0010000000000000ull, 0x3ff0000000000000ull, 0xbff0000000000000ull,
+                                     0x7fefffffffffffffull, 0x3fe0000000000000ull, 0x41e0000000000000ull,
+                                     0xc1e0000000000000ull, 0x43e0000000000000ull, 0x3fefffffffffffffull,
+                                     0x433fffffffffffffull, 0x400921fb54442d18ull, 0x36a0000000000000ull,
+                                     0x47efffffe0000000ull, 0x3810000000000000ull, 0x380fffffffffffffull};
+
+// A lane of a flavour: 0 single, 1 double, 2 half precision, 3 integers.
+static void fill(unsigned char *dst, unsigned flavour) {
+    for (unsigned at = 0; at < 16;) {
+        uint64_t r = next();
+        unsigned pick = (unsigned)(r >> 60) & 3u;
+        switch (flavour) {
+        case 0: {
+            uint32_t v = pick == 0   ? special32[(r >> 8) % (sizeof special32 / sizeof *special32)]
+                         : pick == 1 ? (uint32_t)r
+                                     : ((uint32_t)(r & 0x80000000u) | ((uint32_t)(112 + (r >> 40) % 32) << 23) |
+                                        ((uint32_t)r & 0x7fffffu));
+            memcpy(dst + at, &v, 4);
+            at += 4;
+            break;
+        }
+        case 1: {
+            uint64_t v = pick == 0   ? special64[(r >> 8) % (sizeof special64 / sizeof *special64)]
+                         : pick == 1 ? next()
+                                     : ((r & 0x8000000000000000ull) | ((uint64_t)(1008 + (r >> 40) % 32) << 52) |
+                                        (next() & 0xfffffffffffffull));
+            memcpy(dst + at, &v, 8);
+            at += 8;
+            break;
+        }
+        case 2: {
+            uint16_t v = pick == 0   ? special16[(r >> 8) % (sizeof special16 / sizeof *special16)]
+                         : pick == 1 ? (uint16_t)r
+                                     : (uint16_t)((r & 0x8000u) | ((12 + (r >> 40) % 8) << 10) | (r & 0x3ffu));
+            memcpy(dst + at, &v, 2);
+            at += 2;
+            break;
+        }
+        default: {
+            static const unsigned char edge[] = {0x00, 0x7f, 0x80, 0xff, 0x01, 0xfe};
+            dst[at] = pick == 0 ? edge[(r >> 8) % sizeof edge] : (unsigned char)r;
+            at += 1;
+            break;
+        }
+        }
+    }
+}
+
+// The six input sets: flavour rotation and FPCR (RMode 23:22, FZ 24, DN 25).
+#define ROUNDS 6
+static const uint64_t round_fpcr[ROUNDS] = {0, 1u << 22, (2u << 22) | (1u << 24), (3u << 22) | (1u << 25),
+                                            (1u << 24) | (1u << 25), 0};
+static State inputs[ROUNDS];
+static unsigned char memory[ROUNDS][1024] __attribute__((aligned(64)));
+static unsigned char scratch[1024] __attribute__((aligned(64)));
+
+static void make_inputs(void) {
+    for (unsigned r = 0; r < ROUNDS; ++r) {
+        State *st = &inputs[r];
+        memset(st, 0, sizeof *st);
+        for (unsigned i = 0; i < 32; ++i) fill(st->v[i], (i + r) % 4u);
+        uint64_t x = next();
+        st->x[0] = r % 2 ? x : (uint64_t)(int64_t)(int32_t)(x >> 40);
+        st->x[1] = r % 3 == 0 ? special64[next() % (sizeof special64 / sizeof *special64)] : next();
+        st->x[2] = 16;
+        st->x[3] = 40;
+        st->fpcr = round_fpcr[r];
+        for (unsigned i = 0; i < sizeof memory[r]; ++i) memory[r][i] = (unsigned char)next();
+    }
+}
+
+static uint64_t hash(uint64_t h, const void *p, size_t n) {
+    const unsigned char *b = p;
+    for (size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 0x100000001b3ull;
+    return h;
+}
+
+// The words: the SIMD and FP data-processing space, then the structure loads and stores.
+static uint32_t word_at(size_t i, int *memory_op) {
+    const size_t simd = (size_t)1 << 19;
+    *memory_op = i >= simd;
+    if (i < simd) {
+        uint32_t top = (uint32_t)(i >> 15) & 0xfu; // bits 31:28
+        uint32_t low = (uint32_t)i & 0x7fffu;      // bits 24:10
+        return (top << 28) | (7u << 25) | (low << 10) | (1u << 5);
+    }
+    i -= simd;
+    static const uint32_t rm[3] = {2, 3, 31};
+    uint32_t r = rm[i % 3];
+    i /= 3;
+    uint32_t q = (uint32_t)i & 1u, op = (uint32_t)(i >> 1) & 0x3fu, rl = (uint32_t)(i >> 7) & 3u,
+             kind = (uint32_t)(i >> 9) & 3u; // bit 24 single, bit 23 post-index
+    if (!(kind & 1u)) r = 0;                 // no-offset forms: Rm is 0
+    return (q << 30) | (0x0cu << 24) | (kind << 23) | (rl << 21) | (r << 16) | (op << 10) | (1u << 5);
+}
+static size_t word_count(void) { return ((size_t)1 << 19) + 3 * 2048; }
+
+// The scalar FP words the cross path lowers to the host's own floating point (arch/aarch64/lift.c,
+// section 5): FADD, FSUB, FMUL, FDIV, FSQRT, FCVT between single and double, SCVTF, UCVTF from a W
+// register, FCVTZS, FCMP, FCMPE, FCCMP, FCCMPE. They round to nearest, keep no FPSR flag but QC,
+// and give the default NaN for any NaN (runtime/refactor/90-known-defects.md), so for them only the
+// input sets under FPCR = 0 count, FPSR's floating-point flags are not compared and a NaN result is
+// the default NaN. Every other word is compared bit for bit.
+static int native_scalar_fp(uint32_t w) {
+    unsigned ftype = (w >> 22) & 3u, sf = w >> 31, rmode = (w >> 19) & 3u, op = (w >> 16) & 7u;
+    if (ftype > 1) return 0;
+    if ((w & 0xff200c00u) == 0x1e200800u) return ((w >> 12) & 0xfu) <= 3u;
+    if ((w & 0xff207c00u) == 0x1e204000u) {
+        unsigned opcode = (w >> 15) & 0x3fu;
+        return opcode == 3 || (opcode == 4 && ftype == 1) || (opcode == 5 && ftype == 0);
+    }
+    if ((w & 0xff20fc07u) == 0x1e202000u || (w & 0xff200c00u) == 0x1e200400u) return 1;
+    if ((w & 0x7f20fc00u) == 0x1e200000u)
+        return (op == 2 && rmode == 0) || (op == 3 && rmode == 0 && !sf) || (op == 0 && rmode == 3);
+    return 0;
+}
+static void default_nan(State *st, uint32_t w) {
+    unsigned single = ((w >> 22) & 3u) == 0;
+    if ((w & 0xff207c00u) == 0x1e204000u && ((w >> 15) & 0x3fu) >= 4u) single = !single; // FCVT
+    if (single) {
+        uint32_t v;
+        memcpy(&v, st->v[0], 4);
+        if ((v & 0x7f800000u) == 0x7f800000u && (v & 0x7fffffu)) v = 0x7fc00000u;
+        memcpy(st->v[0], &v, 4);
+    } else {
+        uint64_t v;
+        memcpy(&v, st->v[0], 8);
+        if ((v & 0x7ff0000000000000ull) == 0x7ff0000000000000ull && (v & 0xfffffffffffffull))
+            v = 0x7ff8000000000000ull;
+        memcpy(st->v[0], &v, 8);
+    }
+}
+
+// Runs word I on input set R; the state after it (and the memory a store wrote) go to *out.
+static int run_one(size_t i, unsigned r, State *out, unsigned char *mem) {
+    int memory_op;
+    (void)word_at(i, &memory_op);
+    *out = inputs[r];
+    memcpy(mem, memory[r], sizeof memory[r]);
+    if (memory_op) out->x[1] = (uint64_t)(uintptr_t)(mem + 256);
+    int ill = run_word(i, out);
+    if (memory_op) out->x[1] -= (uint64_t)(uintptr_t)mem; // where it points, not the address
+    return ill;
+}
+
+struct Known {
+    const char *what;
+    uint32_t word;
+    uint64_t fpcr;
+    uint64_t v1[2], v2[2], v0[2]; // inputs v1, v2 and v0
+    uint64_t want[2], want_fpsr;  // v0 and FPSR after
+};
+static const struct Known known[] = {
+    {"uaddlv h0, v1.8b", 0x2e303820, 0, {~0ull, 0}, {0, 0}, {~0ull, ~0ull}, {0x7f8, 0}, 0},
+    {"shll v0.2d, v1.2s, #32", 0x2ea13820, 0, {0x5566778811223344ull, 0}, {0, 0}, {0, 0},
+     {0x1122334400000000ull, 0x5566778800000000ull}, 0},
+    {"sqdmulh h0, h1, h2", 0x5e62b420, 0, {0x8000, 0}, {0x8000, 0}, {0, 0}, {0x7fff, 0}, 1u << 27},
+    {"frecpe s0, s1", 0x5ea1d820, 0, {0x40000000, 0}, {0, 0}, {0, 0}, {0x3eff8000, 0}, 0},
+    {"fadd v0.2s, v1.2s, v2.2s (round up)", 0x0e22d420, 1u << 22, {0x3f800000, 0}, {0x33000001, 0}, {0, 0},
+     {0x3f800001, 0}, 0x10},
+    {"fadd v0.2s, v1.2s, v2.2s (DN)", 0x0e22d420, 1u << 25, {0x7f800001, 0}, {0x3f800000, 0}, {0, 0}, {0x7fc00000, 0},
+     0x1},
+    {"fadd v0.2s, v1.2s, v2.2s (sNaN quietened)", 0x0e22d420, 0, {0x7f800001, 0}, {0x7fc00002, 0}, {0, 0},
+     {0x7fc00001, 0}, 0x1},
+    {"fadd v0.2s, v1.2s, v2.2s (FZ)", 0x0e22d420, 1u << 24, {0x00000001, 0}, {0x00000001, 0}, {0, 0}, {0, 0}, 0x80},
+    {"fcvtxn s0, d1", 0x7e616820, 0, {0x3ff0000000000001ull, 0}, {0, 0}, {0, 0}, {0x3f800001, 0}, 0x10},
+    {"aese v0.16b, v1.16b", 0x4e284820, 0, {0, 0}, {0, 0}, {0, 0}, {0x6363636363636363ull, 0x6363636363636363ull},
+     0},
+    {"pmull v0.1q, v1.1d, v2.1d", 0x0ee2e020, 0, {0x8000000000000001ull, 0}, {3, 0}, {0, 0},
+     {0x8000000000000003ull, 1}, 0},
+};
+
+static int check_known(void) {
+    int bad = 0;
+    for (size_t k = 0; k < sizeof known / sizeof *known; ++k) {
+        const struct Known *t = &known[k];
+        uint32_t *slot = mmap(0, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (slot == MAP_FAILED) return 1;
+        slot[0] = t->word;
+        slot[1] = 0xd65f03c0u;
+        __builtin___clear_cache((char *)slot, (char *)(slot + 2));
+        State st;
+        memset(&st, 0, sizeof st);
+        memcpy(st.v[0], t->v0, 16);
+        memcpy(st.v[1], t->v1, 16);
+        memcpy(st.v[2], t->v2, 16);
+        st.fpcr = t->fpcr;
+        uint32_t *saved = slots;
+        slots = slot;
+        int ill = run_word(0, &st);
+        slots = saved;
+        munmap(slot, 4096);
+        uint64_t got[2];
+        memcpy(got, st.v[0], 16);
+        if (ill || got[0] != t->want[0] || got[1] != t->want[1] || st.fpsr != t->want_fpsr) {
+            printf("known %s: got %s%016llx%016llx fpsr %llx, want %016llx%016llx fpsr %llx\n", t->what,
+                   ill ? "SIGILL " : "", (unsigned long long)got[1], (unsigned long long)got[0],
+                   (unsigned long long)st.fpsr, (unsigned long long)t->want[1], (unsigned long long)t->want[0],
+                   (unsigned long long)t->want_fpsr);
+            bad = 1;
+        }
+    }
+    return bad;
+}
+
+int main(int argc, char **argv) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_ill;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_NODEFER;
+    sigaction(SIGILL, &sa, 0);
+
+    int bad = check_known();
+    printf("known answers: %s\n", bad ? "WRONG" : "ok");
+
+    slot_count = word_count();
+    size_t bytes = slot_count * 8;
+    slots = mmap(0, bytes, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (slots == MAP_FAILED) {
+        perror("mmap");
+        return 1;
+    }
+    for (size_t i = 0; i < slot_count; ++i) {
+        int memory_op;
+        slots[i * 2] = word_at(i, &memory_op);
+        slots[i * 2 + 1] = 0xd65f03c0u; // ret
+    }
+    __builtin___clear_cache((char *)slots, (char *)slots + bytes);
+    make_inputs();
+
+    size_t first = 0, last = slot_count - 1;
+    int detail = argc == 3;
+    if (detail) {
+        first = strtoull(argv[1], 0, 0);
+        last = strtoull(argv[2], 0, 0);
+        if (last >= slot_count) last = slot_count - 1;
+    }
+    size_t ill_words = 0;
+    uint64_t group = 0xcbf29ce484222325ull, total = 0xcbf29ce484222325ull;
+    State out;
+    for (size_t i = first; i <= last; ++i) {
+        int memory_op;
+        uint32_t word = word_at(i, &memory_op);
+        int ill = 0;
+        uint64_t h = 0xcbf29ce484222325ull;
+        int loose = !memory_op && native_scalar_fp(word);
+        for (unsigned r = 0; r < ROUNDS; ++r) {
+            if (loose && inputs[r].fpcr) continue;
+            ill = run_one(i, r, &out, scratch);
+            if (ill) break;
+            if (loose) {
+                out.fpsr &= ~0x9full;
+                default_nan(&out, word);
+            }
+            h = hash(h, &out, sizeof out);
+            if (memory_op) h = hash(h, scratch, sizeof scratch);
+            if (detail) {
+                printf("%zu %08x r%u fpsr %08llx nzcv %08llx x0 %016llx x1 %016llx", i, word, r,
+                       (unsigned long long)out.fpsr, (unsigned long long)out.nzcv, (unsigned long long)out.x[0],
+                       (unsigned long long)out.x[1]);
+                for (unsigned v = 0; v < 32; ++v)
+                    if (memcmp(out.v[v], inputs[r].v[v], 16) || v == 0) {
+                        printf(" v%u ", v);
+                        for (unsigned b = 16; b-- > 0;) printf("%02x", out.v[v][b]);
+                    }
+                printf("\n");
+            }
+        }
+        if (ill) {
+            ++ill_words;
+            h = 0x1111111111111111ull;
+            if (detail) printf("%zu %08x SIGILL\n", i, word);
+        }
+        group = hash(group, &h, sizeof h);
+        if (!detail && (i % 64 == 63 || i == last)) {
+            printf("%zu %016llx\n", i - i % 64, (unsigned long long)group);
+            total = hash(total, &group, sizeof group);
+            group = 0xcbf29ce484222325ull;
+        }
+    }
+    printf("words %zu, SIGILL %zu\n", last - first + 1, ill_words);
+    if (!detail) printf("all words %016llx\n", (unsigned long long)total);
+    printf("CROSS_AARCH64_SIMD_DONE\n");
+    return bad;
+}

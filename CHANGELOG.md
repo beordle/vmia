@@ -247,6 +247,14 @@ The first public development line. Everything below is new to users of this repo
 
 ### Fixed
 
+- AArch64 programs on an x86-64 Linux host (the cross path) run every floating-point, Advanced
+  SIMD, AES, SHA-1, SHA-256, PMULL and CRC32 instruction the guest's CPU model advertises: before,
+  some 350 kinds of them (`UADDLV`, `SHLL`, the narrowing and saturating shifts, `FCVTN`, `FRECPE`,
+  ...) ended the program with `SIGILL`, Android 10's `ipconfigstore` and `surfaceflinger` among
+  them. They compute what the Arm architecture says, FPCR's rounding modes, flush-to-zero, default
+  NaN and FPSR's flags included, except the scalar arithmetic the host does itself (round to
+  nearest, no FPSR flags; `runtime/refactor/90-known-defects.md`); unallocated encodings raise
+  `SIGILL` as on the CPU.
 - Mount namespaces go with the processes in them: before, each `unshare(CLONE_NEWNS)` of a
   process that then ended kept its namespace for ever, and after about 125 of them no process could
   make one (`ENOSPC`); Android's Zygote does one for every app it starts, so apps stopped starting.

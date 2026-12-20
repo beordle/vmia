@@ -74,6 +74,74 @@ VMIA 在原生宿主（macOS Apple Silicon、Linux x86-64/ARM64、Windows x64/AR
   - 通过 `vmia run --engine ir-jit`（以及在未安装 Rosetta 2 `EBADARCH` 或单架构 arm64 `vmia` `EBADEXEC` 时由默认 `--engine auto` 在 `host/darwin/launch.c:hand_over` 自动无感接管；显式 `--engine shadow` 与 `vmia restore` 仍保持明确引导报错）在 16 KiB Apple Silicon App Sandbox 内启用 4 KiB 子页地址空间（`darwin_space_init_subpages`），将 `--cpu` 模型（默认 `x86-64-v3-crypto`，并通过 `GuestIsaPolicy` 在降级基线下精确触发 `SIGILL`）统一同步至 `AT_HWCAP`/`AT_MINSIGSTKSZ`、`/proc/cpuinfo` 与 `rt_sigframe`，注入 x86-64 vDSO（`AT_SYSINFO_EHDR`）与 `AT_PLATFORM="x86_64"`，直跑未修改动态链接 Alpine Linux x86-64 环境（`ld-musl-x86_64.so.1`、`/bin/sh` 多级管道、`apk add` 包管理与触发器脚本）。
   - 接入 `core/task/inprocess.h`（`KernelInprocessOps`）与零拷贝内联 `vfork`（`CLONE_VM | CLONE_VFORK`，满足 glibc `posix_spawn` 共享内存 `errno` 回传）实现沙盒内多进程 `fork()` / `vfork()` / `execve()`（含非主线程 `execve()` 线程组长晋升与 `mm_reset` 完整句柄/区间释放），接入 `KernelFutexWords` 支持 `set_robust_list` / `PTHREAD_MUTEX_ROBUST`（`EOWNERDEAD`）与 PI futex，`clone(CLONE_THREAD)` 每线程独立 OS `pthread` + 私有 `MAP_JIT` 代码缓存 + `map_gen` 跨线程 TLB/直连链失效同步（含 `MAP_SHARED` 双映射 W^X JIT 检测），以及完整 x86-64 Linux `rt_sigframe`（`XSAVE` 浮点现场、`DF` 进处理函数清零与 `rt_sigreturn` 还原、`SEGV_MAPERR`/`SEGV_ACCERR` 与 NX 取指 `PF_INSTR` 错误码、嵌套 `sigaltstack` `SS_ONSTACK` 与栈溢出 `force_sigsegv`）。
 
+### AArch64 前端的浮点和 AdvSIMD（`arch/aarch64/advsimd.c`）
+
+B2 跑 ReDroid 10（arm64）时，开机停在 `SIGILL`：`/vendor/bin/ipconfigstore` 的 `UADDLV h0, v0.8b`，
+`surfaceflinger` 的 `SHLL v0.2d, v0.2s, #32`。这不是两条指令的事：AArch64 前端的两个兜底 helper
+（`AARCH64_HELPER_FP_OP`、`AARCH64_HELPER_SIMD_OP`）只认一部分类，`emit_checked_helper` 在翻译时
+探测 helper，不认的字以 `IR_TRAP_UNIMPLEMENTED` 结束块，guest 得到 `SIGILL`。
+
+**做法。** 先量后做：`tests/arch/aarch64/lift_coverage.sh OUT [--cpu BASELINE] ROOT...` 把真前端
+（`sources.txt` 的 `ir`、`ir-aarch64`、`softfloat3`、`abi`、`aarch64-decode`）链进一个宿主程序，
+取 ROOT 下每个 AArch64 ELF 可执行节（没有节头时取 `PF_X` 段）里每个不同的字，单条翻译，记下
+不能翻译的；再用 `llvm-mc` 给它们起名，按助记符和操作数的形状分组，分成三类：模型宣告的
+（要做的）、模型不宣告或 EL0 下 Linux 也拒绝的（`arch/aarch64/insn_isa.c` 的要求不在
+`--cpu` 的模型里，或系统寄存器、`SYS`、异常类的 EL1 编码；`llvm-mc` 只开模型的特性再解一遍，
+作为 FP8、LUT、CPA、THE 这类表里没有的扩展的第二意见）、`llvm-mc` 也解不出的（代码节里的数据）。
+它只读文件，不运行。
+
+然后 `arch/aarch64/advsimd.c` 是一个完整的译码加执行：标量浮点（两源、一源、三源、比较、
+条件比较和选择、立即数、与整数和定点数的转换，含 `FMOV` 的通用寄存器和 `D[1]`），AdvSIMD 的
+全部类（三同、三异、两寄存器杂项、跨通道、成对、按立即数移位、按元素、复制、修改的立即数、
+查表、排列、提取，及各自的标量形式），模型宣告的 AES、SHA-1、SHA-256、`PMULL`（64 位）。两个
+helper 只是它的入口，id 不变，版本改成 2（结果变了，提前做好的代码按 id 加版本认 helper）。
+浮点照 Arm ARM 算：SoftFloat 3e（`third_party/softfloat3`，线程局部的舍入和标志）按 FPCR 的
+RMode 舍入，FZ 冲刷输入和输出的非规格化数（置 IDC、UFC），DN 给默认 NaN；NaN 先按 Arm 的规则
+处理（信号 NaN 优先、再按操作数次序，`FPMulAdd` 的 `0 × ∞ + qNaN`），双精度到半精度和 `FCVTXN`
+用"舍入到奇数"；FPSR 的 IOC、DZC、OFC、UFC、IXC、IDC 累积，饱和置 QC。估计值指令
+（`FRECPE`、`FRSQRTE`、`URECPE`、`URSQRTE`、`FRECPX`）用架构给的表算法。FPCR 的 AHP、FZ16
+当作 0：模型不宣告半精度运算（`fphp`、`asimdhp`），半精度只出现在转换里。
+
+`lift.c` 一并改了几处译码：`LD1R`..`LD4R` 只认了不带偏移的一半且拒绝 `.1D`；单通道结构加载存储的
+后变址掩码拒绝了 `R = 1` 的形式（`LD2`/`LD4` 的通道）；多结构加载存储、修改的立即数（o2）、
+`EXT`（op2）、`UMOV`（Q 与元素大小）、标量浮点（M、S 位，`FCMP` 的 op）的掩码漏了位，把未分配的
+编码当成了别的指令；`DC CVAC` 与 `DC CVAU` 一样是空操作。原生的 `SQADD`、`UQADD`、`SQSUB`、`UQSUB`
+补上 QC（饱和结果与回绕结果不同时）。
+
+**覆盖（`--cpu armv8-crypto`，B2 在 x86-64 宿主上的默认模型）。**
+
+| 输入 | ELF | 不同的字 | 之前：宣告而不能翻译 | 之后 |
+| --- | --- | --- | --- | --- |
+| ReDroid 10 arm64 根（system、vendor、apex） | 1258 | 3 858 270 | 350 种形状，8 018 个字，出现 38 199 次 | 0 |
+| 一个应用的 160 个 arm64-v8a `.so` | 160 | 1 937 484 | 373 种形状，5 271 个字，出现 22 554 次 | 0 |
+
+之后仍不能翻译的：ReDroid 18 种形状、2 734 个字是模型不宣告的或 EL0 未定义的（`UDF`、
+`asimddp` 的 `SDOT`、SVE、`LDAPUR*`、PAC），94 043 个字是数据；应用库 984 种形状（I8MM、MTE、
+SHA-512、SHA-3、SM3/4、FCMA、半精度运算、LSE、SVE、RCPC……），34 420 个字是数据。
+
+**检查。** `tests/linux/cross_aarch64_simd.c`（检查 L 的 `irjit-aarch64-simd`）把数据处理类
+SIMD 和浮点的整个编码空间（第 28..25 位 `x111`，Rd = 0、Rn = 1，其余位全遍历，524 288 个字）和
+结构加载存储（Rt = 0、Rn = x1、Rm 取 x2、x3、立即数，6 144 个字）每个字放进自己的可执行槽，
+在六组输入（单、双、半精度的特殊值和随机通道，整数的边界，四种 RMode、FZ、DN）上运行，散列
+全部 32 个向量寄存器、x0..x3、FPSR、NZCV 和存储写的内存，`SIGILL` 也计入；与
+`qemu-aarch64 -cpu cortex-a53`（模型所宣告的那套特性）的输出逐组比较，没有 qemu 时比较 qemu
+给出的总摘要。之前还检查几个手算的答案（`UADDLV`、`SHLL`、QC、FPSR 的标志、AES 的 S 盒）。
+它与 qemu 一致之前找出的：未分配编码被执行（约 1.2 万个字）、原生饱和加减不置 QC、64 位饱和左移
+不置 QC。由宿主自己算的标量浮点（`FADD` 一类，见下）只比 FPCR 为 0 的输入、不比 FPSR 的浮点
+标志、NaN 换成默认 NaN。`tests/arch/aarch64/test_ir_diff.c` 加了一族 174 个模板（新的各类），
+在 AArch64 宿主上与 CPU 比较（这里在 `qemu-aarch64 -cpu max` 下跑过，`IR_DIFF_COUNT=3000`
+51 000 次一致）。
+
+**没做的和没跑的。**
+- 标量 `FADD`、`FSUB`、`FMUL`、`FDIV`、`FSQRT`、`FCVT`（单双之间）、`SCVTF`、`UCVTF`（W）、
+  `FCVTZS`、`FCMP`、`FCCMP` 仍由 `lift.c` 降成宿主的浮点（快）：不看 FPCR，不置 FPSR 的浮点
+  标志，NaN 一律默认 NaN（90-known-defects.md"引擎待办"）。
+- 其余每条浮点和 AdvSIMD 指令都是一次 helper 调用，每次执行都重新译码；没有测性能。
+- 半精度运算、dotprod、RDM、FHM、FCMA、JSCVT、BF16、I8MM、SHA-3、SHA-512、SM3、SM4 拒绝
+  （模型不宣告）；`MRS` 读 ID 寄存器仍返回 0。
+- 只在 Linux x86-64 上跑过（B2）；wasm 的 AArch64 worker 和 Windows ARM64、macOS 的 IR 路径
+  链接了同一个 `advsimd.c`，只编译过或没编译过；改动之后 ReDroid 没有重新开机。
+
 ## 8. 验证与后续方向
 
 - **已验证**：
