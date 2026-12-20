@@ -2043,7 +2043,8 @@ export class WebGPUVk {
       depthStencil = {
         format: dsFormat,
         ...(dsHasDepth ? {
-          depthWriteEnabled: Boolean(desc.depthWrite),
+          // Vulkan spec: when depthTestEnable is VK_FALSE, depth writes are always disabled.
+          depthWriteEnabled: Boolean(desc.depthTest && desc.depthWrite),
           depthCompare,
         } : {}),
         ...(allowDepthBias && desc.depthBiasConst ? {depthBias: Math.round(desc.depthBiasConst)} : {}),
