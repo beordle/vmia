@@ -9816,7 +9816,32 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                     }
                     out.push_str(&wgsl_out[pos..idx]);
                     if ok_dim && matched_dims == *dims && !wgsl_out[idx..].starts_with(".v") {
-                        out.push_str(".v");
+                        // Guard against another struct having an array member with the same `fname`
+                        // (e.g. `block.s[0].s[1]` where outer `s` is `array<InnerStruct, N>` and inner `s` is `array<f32, M>`).
+                        // A scalar has no dot-members; a vec2 in Naga WGSL output only has `[xy]{1,4}` swizzles
+                        // (and a 1-char swizzle is a scalar so cannot be followed by `[`).
+                        let is_outer_struct_acc = if wgsl_out[idx..].starts_with('.') {
+                            let is_vec2 = sc.starts_with("vec2<");
+                            if !is_vec2 {
+                                true
+                            } else {
+                                let after_dot = &wgsl_out[idx + 1..];
+                                let ident_len = after_dot
+                                    .bytes()
+                                    .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                                    .count();
+                                let ident = &after_dot[..ident_len];
+                                let is_xy_swizzle = (1..=4).contains(&ident_len)
+                                    && ident.bytes().all(|b| b == b'x' || b == b'y')
+                                    && !(ident_len == 1 && after_dot.as_bytes().get(1) == Some(&b'['));
+                                !is_xy_swizzle
+                            }
+                        } else {
+                            false
+                        };
+                        if !is_outer_struct_acc {
+                            out.push_str(".v");
+                        }
                     }
                     pos = idx;
                 }
