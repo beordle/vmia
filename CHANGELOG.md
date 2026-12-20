@@ -183,6 +183,11 @@ The first public development line. Everything below is new to users of this repo
   through a helper thread of its own process: a round trip between two processes took about 2.5
   times as long as natively and now about 1.2 to 1.4 times. Wine's calls to its server are such
   round trips (`tests/linux/pipe_wake.c`).
+- Pipes of different processes of an instance are written and read at once, each under a lock of
+  its own: they took turns under one lock for the whole instance, so four processes using pipes of
+  their own at the same time each took about 5 times as long as one alone, and now 1.3 times (natively
+  1.0; `tests/linux/pipe_parallel.c`). A Wine program's threads in several processes all talk to
+  the Wine server through pipes.
 - `--debug shadow-perfmap` no longer kills the guest with `SIGSYS` in the worker's system call
   filter: the map is opened before the filter is installed, and the instance's processes all write it.
 - `/proc/PID/fd` of another process lists every descriptor it has open: it stopped at 4096.

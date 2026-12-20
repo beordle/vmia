@@ -159,6 +159,7 @@ fi
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/segment_read.c" -o "$out/segment_read"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/shared_link.c" -o "$out/shared_link"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/pipe_wake.c" -o "$out/pipe_wake"
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/pipe_parallel.c" -o "$out/pipe_parallel"
 # connect(2) of an AF_INET6 datagram socket to an AF_INET address: its IPv4-mapped peer, as glibc's
 # getaddrinfo needs to order its answers. Self-checking; the native kernel is its oracle.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/udp6_mapped.c" -o "$out/udp6_mapped"
@@ -1302,6 +1303,13 @@ expect shadow-pipe_wake 0 $run --root / "$out/pipe_wake" all
 expect_line shadow-pipe_wake stdout "pipe_wake ok"
 expect shadow-pipe_wake-rt 0 $run --root / "$out/pipe_wake" rt 5000
 expect_line shadow-pipe_wake-rt stdout "rt epoll [0-9]* ns"
+# Pipes of different processes of the instance are used at once, each under a lock of its own,
+# not one at a time under the instance's (21-object-scope.md, "Each pipe its own lock"): four
+# processes at once were 5.2 times as slow as one before, 1.3 times after; natively 1.0.
+expect pipe_parallel-native 0 "$out/pipe_parallel"
+expect_line pipe_parallel-native stdout "pipe_parallel ok"
+expect shadow-pipe_parallel 0 $run --root / "$out/pipe_parallel"
+expect_line shadow-pipe_parallel stdout "pipe_parallel ok"
 # --debug syscall-stats: each thread's calls, as strace -c (tracing.md); 0: as the thread ends.
 expect shadow-syscall-stats 0 $run --debug syscall-stats=0 --root / "$out/segment_read"
 expect_line shadow-syscall-stats stderr "vmia-syscalls: pid [0-9]* tid [0-9]* in [0-9.]* s: [0-9]* calls; .*writev 1 .*"
