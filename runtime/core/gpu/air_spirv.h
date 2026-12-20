@@ -144,6 +144,7 @@ typedef enum {
     AIR_BIND_VERTEX_ID = 10,
     AIR_BIND_INSTANCE_ID = 11,
     AIR_BIND_GLOBAL_INVOCATION_ID = 12,
+    AIR_BIND_FRONT_FACING = 13,
 } AirBindingKind;
 
 typedef struct {

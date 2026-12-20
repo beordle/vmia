@@ -566,6 +566,8 @@ static void lower_parse_air_md_node(AirBcModule *m, LLVMValueRef node, int is_ou
             desc.kind = AIR_BIND_INSTANCE_ID; has_kind = 1;
         } else if (slen == 26 && memcmp(s, "air.thread_position_in_grid", 26) == 0) {
             desc.kind = AIR_BIND_GLOBAL_INVOCATION_ID; has_kind = 1;
+        } else if (slen == 16 && memcmp(s, "air.front_facing", 16) == 0) {
+            desc.kind = AIR_BIND_FRONT_FACING; has_kind = 1;
         } else if (slen == 18 && memcmp(s, "air.location_index", 18) == 0 && has_next_u) {
             desc.location_index = next_u;
         } else if (slen == 15 && memcmp(s, "air.buffer_size", 15) == 0 && has_next_u) {
@@ -997,14 +999,31 @@ static int air_llvm_bc_parse_impl(AirBcModule *out, const void *bc_data, size_t 
                     }
                     continue;
                 }
-                // Universal compiler inline threshold: inline small/medium helpers (<= 64 IR insts).
+                // Universal compiler inline heuristic: inline small/medium helpers (<= 256 IR insts),
+                // plus single/dual-callsite helpers (<= 1500 IR insts, <= 2 callers, e.g. switch dispatchers
+                // like RB::Shader::composite_color that collapse after SCCP) without blowing up multi-callsite
+                // 24x helpers like apply_color_opcode.
                 uint32_t fn_insts = 0;
-                for (LLVMBasicBlockRef b = g_llvm.first_bb(fn); b && fn_insts <= 64u; b = g_llvm.next_bb(b)) {
-                    for (LLVMValueRef ii = g_llvm.first_inst(b); ii && fn_insts <= 64u; ii = g_llvm.next_inst(ii)) {
+                for (LLVMBasicBlockRef b = g_llvm.first_bb(fn); b && fn_insts <= 1500u; b = g_llvm.next_bb(b)) {
+                    for (LLVMValueRef ii = g_llvm.first_inst(b); ii && fn_insts <= 1500u; ii = g_llvm.next_inst(ii)) {
                         fn_insts++;
                     }
                 }
-                if (fn_insts > 64u) continue;
+                if (fn_insts > 1500u) continue;
+                if (fn_insts > 256u) {
+                    uint32_t callers = 0;
+                    for (LLVMValueRef cf = g_llvm.first_fn(lmod); cf && callers <= 2u; cf = g_llvm.next_fn(cf)) {
+                        if (g_llvm.is_decl(cf)) continue;
+                        for (LLVMBasicBlockRef cb = g_llvm.first_bb(cf); cb && callers <= 2u; cb = g_llvm.next_bb(cb)) {
+                            for (LLVMValueRef ci = g_llvm.first_inst(cb); ci && callers <= 2u; ci = g_llvm.next_inst(ci)) {
+                                if (g_llvm.inst_opcode(ci) == LLVM_OP_CALL && g_llvm.get_called_val(ci) == fn) {
+                                    callers++;
+                                }
+                            }
+                        }
+                    }
+                    if (callers > 2u) continue;
+                }
                 if (k_noinline && g_llvm.remove_enum_attr_at_idx)
                     g_llvm.remove_enum_attr_at_idx(fn, 0xFFFFFFFFu, k_noinline);
                 if (a_always && g_llvm.add_attr_at_idx)
