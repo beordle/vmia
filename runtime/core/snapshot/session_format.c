@@ -1,6 +1,9 @@
 #include "format.h"
 #include "core/snapshot/lazy.h"
 #include "core/linux_errno.h"
+#include "core/util/zstd_decompress.h"
+
+enum { SNAPSHOT_SESSION_FLAG_ZSTD = 0x100u };
 
 #include <stdlib.h>
 #include <string.h>
@@ -407,28 +410,46 @@ static int read_session(const SnapshotSource *source, SnapshotSessionSource *out
         uint32_t flags = session_le32(shdr + 4);
         uint64_t len = session_le64(shdr + 8);
         pos += 16;
-        if (type != SNAPSHOT_SESSION_OBJECT || flags != SNAPSHOT_REQUIRED || len < 8 ||
-            len > source->size - pos || len > (UINT64_C(64) << 20)) {
+        int zstd_obj = (flags == (SNAPSHOT_REQUIRED | SNAPSHOT_SESSION_FLAG_ZSTD));
+        if (type != SNAPSHOT_SESSION_OBJECT || (!zstd_obj && flags != SNAPSHOT_REQUIRED) ||
+            len < (zstd_obj ? 16u : 8u) || len > source->size - pos || len > (UINT64_C(64) << 20)) {
             err = -LINUX_EINVAL;
             goto fail;
         }
-        // Session objects can contain entire tmpfs images or unlinked files. Inspection
-        // only needs the object type, file kind and (for PATH) the name and identity.
         size_t take = (size_t)len;
-        if (metadata) {
-            unsigned char prefix[8];
-            if ((err = source->read(source->context, pos, sizeof(prefix), prefix))) goto fail;
-            uint32_t file_kind = session_le32(prefix + 4);
-            if (session_le32(prefix) != SNAPSHOT_FILE ||
-                (file_kind != KERNEL_SNAPSHOT_FILE_PATH && file_kind != KERNEL_SNAPSHOT_FILE_IMAGE))
-                take = sizeof(prefix);
-            else if (take > KERNEL_PATH_MAX + 64) { err = -LINUX_EINVAL; goto fail; }
+        unsigned char *buf = NULL;
+        if (zstd_obj) {
+            unsigned char *comp = malloc((size_t)len);
+            if (!comp) { err = -LINUX_ENOMEM; goto fail; }
+            if ((err = source->read(source->context, pos, (size_t)len, comp))) { free(comp); goto fail; }
+            uint64_t raw_size = session_le64(comp);
+            if (raw_size < 8 || raw_size > (UINT64_C(64) << 20)) { free(comp); err = -LINUX_EINVAL; goto fail; }
+            buf = malloc((size_t)raw_size);
+            if (!buf) { free(comp); err = -LINUX_ENOMEM; goto fail; }
+            err = kernel_zstd_decompress(comp + 8, (size_t)len - 8, buf, (size_t)raw_size);
+            free(comp);
+            if (err) { free(buf); err = -LINUX_EINVAL; goto fail; }
+            take = (size_t)raw_size;
+            out->object_bufs[i] = buf;
+            pos += len;
+        } else {
+            // Session objects can contain entire tmpfs images or unlinked files. Inspection
+            // only needs the object type, file kind and (for PATH) the name and identity.
+            if (metadata) {
+                unsigned char prefix[8];
+                if ((err = source->read(source->context, pos, sizeof(prefix), prefix))) goto fail;
+                uint32_t file_kind = session_le32(prefix + 4);
+                if (session_le32(prefix) != SNAPSHOT_FILE ||
+                    (file_kind != KERNEL_SNAPSHOT_FILE_PATH && file_kind != KERNEL_SNAPSHOT_FILE_IMAGE))
+                    take = sizeof(prefix);
+                else if (take > KERNEL_PATH_MAX + 64) { err = -LINUX_EINVAL; goto fail; }
+            }
+            buf = malloc(take);
+            if (!buf) { err = -LINUX_ENOMEM; goto fail; }
+            out->object_bufs[i] = buf;
+            if ((err = source->read(source->context, pos, take, buf))) goto fail;
+            pos += len;
         }
-        unsigned char *buf = malloc(take);
-        if (!buf) { err = -LINUX_ENOMEM; goto fail; }
-        out->object_bufs[i] = buf;
-        if ((err = source->read(source->context, pos, take, buf))) goto fail;
-        pos += len;
 
         SnapshotReader rec = {.data = buf, .size = take, .position = 0};
         uint32_t kind = snapshot_get_u32(&rec);

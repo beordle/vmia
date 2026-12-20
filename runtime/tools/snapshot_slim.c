@@ -429,6 +429,20 @@ int main(int argc, char **argv) {
         pos += 16 + ln;
 
         if (t == SEC_SESSION_COLD_POOL || t == SEC_END) continue; // rewritten at the end
+        if (t == 15 /* SNAPSHOT_SESSION_OBJECT */ && cctx && fl == SEC_FLAG_REQUIRED && ln >= 8192) {
+            size_t bound = ZSTD_compressBound((size_t)ln);
+            uint8_t *obuf = malloc(8 + bound);
+            if (!obuf) return 1;
+            wr64(obuf, ln);
+            size_t csz = ZSTD_compressCCtx(cctx, obuf + 8, bound, pay, (size_t)ln, zstd_level);
+            if (!ZSTD_isError(csz) && 8 + csz < ln) {
+                int werr = buf_put_section(&out, t, fl | 0x100u, obuf, 8 + csz);
+                free(obuf);
+                if (werr) return 1;
+                continue;
+            }
+            free(obuf);
+        }
         if (t != SEC_SESSION_MEMBER || ln < 20) {
             if (buf_put_section(&out, t, fl, pay, ln)) return 1;
             continue;
