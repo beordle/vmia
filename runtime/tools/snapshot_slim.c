@@ -429,7 +429,7 @@ int main(int argc, char **argv) {
         pos += 16 + ln;
 
         if (t == SEC_SESSION_COLD_POOL || t == SEC_END) continue; // rewritten at the end
-        if (t == 15 /* SNAPSHOT_SESSION_OBJECT */ && cctx && fl == SEC_FLAG_REQUIRED && ln >= 8192) {
+        if (t == 15 /* SNAPSHOT_SESSION_OBJECT */ && cctx && fl == 1u /* SNAPSHOT_REQUIRED */ && ln >= 8192) {
             size_t bound = ZSTD_compressBound((size_t)ln);
             uint8_t *obuf = malloc(8 + bound);
             if (!obuf) return 1;
