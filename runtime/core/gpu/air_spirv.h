@@ -172,6 +172,42 @@ typedef struct {
 int air_bc_parse(AirBcModule *out, const void *bc_data, size_t bc_size);
 void air_bc_destroy(AirBcModule *mod);
 
+// Unified 3-Set Metal -> Vulkan ABI Contract (shared by Pure-C Backend A, Host LLVM Backend B, and gpu_vk.c).
+//   Set 0 (VERTEX_BIT):   0..15 STORAGE_BUFFER, 16..31 SAMPLED_IMAGE, 32..39 SAMPLER
+//   Set 1 (FRAGMENT_BIT): 0..15 STORAGE_BUFFER, 16..31 SAMPLED_IMAGE, 32..39 SAMPLER
+//   Set 2 (COMPUTE_BIT):  0..15 STORAGE_BUFFER, 16..31 SAMPLED_IMAGE, 32..39 STORAGE_IMAGE, 40..47 SAMPLER
+//   Push Constants (128B, ALL stages): VmiaVkPushConst (sub-alignment buffer word offsets + unnormalized sampler mask)
+enum {
+    VMIA_VK_SET_VERTEX = 0,
+    VMIA_VK_SET_FRAGMENT = 1,
+    VMIA_VK_SET_COMPUTE = 2,
+    VMIA_VK_SET_COUNT = 3,
+
+    VMIA_VK_MAX_BUFFERS = 16,
+    VMIA_VK_MAX_TEXTURES = 16,
+    VMIA_VK_MAX_STORAGE_IMAGES = 8,
+    VMIA_VK_MAX_SAMPLERS = 8,
+
+    VMIA_VK_BIND_BUF_BASE = 0,
+    VMIA_VK_BIND_TEX_BASE = 16,
+    VMIA_VK_BIND_SMP_BASE = 32,
+    VMIA_VK_BIND_COMP_IMG_BASE = 32,
+    VMIA_VK_BIND_COMP_SMP_BASE = 40,
+};
+
+// 128-byte Push Constant block (guaranteed minimum maxPushConstantsSize in Vulkan 1.1).
+// Each stage's 16 buffer sub-alignment word offsets ((off - aligned_off) >> 2) are packed 2 per uint32_t
+// (low 16 bits = even slot, high 16 bits = odd slot).
+// unnorm_sampler_mask: bits 0..7 = VS samplers 0..7, bits 8..15 = FS samplers 0..7, bits 16..23 = CS samplers 0..7.
+typedef struct {
+    uint32_t v_sub_words[8];       // 32B: VS buffer(0..15) sub-alignment word offsets
+    uint32_t f_sub_words[8];       // 32B: FS buffer(0..15) sub-alignment word offsets
+    uint32_t c_sub_words[8];       // 32B: CS buffer(0..15) sub-alignment word offsets
+    uint32_t unnorm_sampler_mask;  //  4B: 1 = coord::pixel (divide by textureSize), 0 = coord::normalized
+    uint32_t flags;                //  4B: reserved bitflags
+    uint32_t reserved[6];          // 24B: pad to 128B
+} VmiaVkPushConst;
+
 // SPIR-V binary output + reflection metadata for Vulkan / WebGPU pipeline creation.
 typedef enum {
     AIR_RES_BUFFER = 0,
@@ -180,6 +216,27 @@ typedef enum {
     AIR_RES_SAMPLER = 3,
     AIR_RES_STORAGE_IMAGE_2D = 4,
 } AirResourceKind;
+
+static inline uint32_t air_vk_stage_set(AirFuncType stage) {
+    if (stage == AIR_FUNC_VERTEX) return VMIA_VK_SET_VERTEX;
+    if (stage == AIR_FUNC_KERNEL) return VMIA_VK_SET_COMPUTE;
+    return VMIA_VK_SET_FRAGMENT;
+}
+
+static inline uint32_t air_vk_binding(AirFuncType stage, AirResourceKind kind, uint32_t metal_index) {
+    if (kind == AIR_RES_BUFFER) return VMIA_VK_BIND_BUF_BASE + (metal_index & 15u);
+    if (kind == AIR_RES_TEXTURE_2D || kind == AIR_RES_TEXTURE_CUBE)
+        return VMIA_VK_BIND_TEX_BASE + (metal_index & 15u);
+    if (kind == AIR_RES_STORAGE_IMAGE_2D) {
+        return (stage == AIR_FUNC_KERNEL) ? (VMIA_VK_BIND_COMP_IMG_BASE + (metal_index & 7u))
+                                          : (VMIA_VK_BIND_TEX_BASE + (metal_index & 15u));
+    }
+    if (kind == AIR_RES_SAMPLER) {
+        return (stage == AIR_FUNC_KERNEL) ? (VMIA_VK_BIND_COMP_SMP_BASE + (metal_index & 7u))
+                                          : (VMIA_VK_BIND_SMP_BASE + (metal_index & 7u));
+    }
+    return metal_index & 15u;
+}
 
 typedef struct {
     uint32_t set;
