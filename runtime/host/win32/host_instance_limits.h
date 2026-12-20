@@ -24,6 +24,6 @@
 #define HOST_NETLINK_SOCKETS 128
 
 // The index of the shadow engine's shared translations (core/instance/code_share.h).
-#define HOST_CODE_SHARE_BYTES (32u << 20)
+#define HOST_CODE_SHARE_BYTES (64u << 20)
 
 #endif
