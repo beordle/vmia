@@ -56,6 +56,20 @@ void kernel_signal_wait_mask_end(KernelTask *task, int64_t result);
 // Dispositions under the SIGNAL class's locks. The async arrival path reads the process's
 // handler cache instead. A copy is used for fork, exec handoff and snapshot serialization.
 const LinuxSigAction *kernel_signal_action(const KernelProcess *process, int signal);
+
+// What /proc/PID/status shows of a thread's signals (Linux's task_sig): the thread's own pending
+// signals (SigPnd) and its process's (ShdPnd), the ones it blocks (SigBlk), and the ones its
+// process ignores (SigIgn) and catches (SigCgt); `queued` counts the signals pending for both,
+// each queued one (SigQ's first number, which Linux counts for the user: core counts the process's).
+typedef struct {
+    uint64_t pending, shared, blocked, ignored, caught;
+    uint32_t queued;
+} KernelSignalStatus;
+// Of thread `task`: under the SIGNAL class's locks, or by the thread itself.
+void kernel_signal_status(const KernelTask *task, KernelSignalStatus *out);
+// Thread `tid` of `process`, or of a vfork child one of its threads runs (that child's task); NULL
+// when there is none. Under the SIGNAL class's locks, which keep the thread list.
+KernelTask *kernel_signal_thread(KernelProcess *process, int32_t tid);
 int kernel_signal_set_action(KernelProcess *process, int signal, LinuxSigAction update);
 void kernel_signal_default_mask(KernelTask *task, uint64_t mask);
 void kernel_signal_copy_actions(const KernelProcess *process, LinuxSigAction actions[64]);
@@ -282,6 +296,8 @@ int kernel_signal_hold(KernelTask *task, GuestContext *regs, KernelHoldWait *wai
 // rt_sigreturn: the registers as the signal frame at the stack pointer saved them, with the mask
 // and alternate stack it saved. Returns what the interrupted code's result register held.
 int64_t kernel_sigreturn(KernelTask *task);
+// IA-32's sigreturn (GuestAbi.signal_frame_pop_legacy): the same from a frame without SA_SIGINFO.
+int64_t kernel_sigreturn_legacy(KernelTask *task);
 // sigaltstack(ss, old_ss).
 int64_t kernel_sigaltstack(KernelTask *task, uint64_t ss, uint64_t old_ss);
 // rt_sigsuspend(mask, sigsetsize): waits with `mask` until a signal is deliverable.

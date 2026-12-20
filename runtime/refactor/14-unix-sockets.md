@@ -48,7 +48,8 @@ of their host names) until it had the instance's shared memory; they are gone, a
 | `core/wake.{h,c}` | `KernelWakePoint`, `KernelWakeArea` (doorbells), `KernelWake` (a process's view: its doorbell, its relay, its local watches) | sockets, files |
 | `core/net/transport.{h,c}` | `KernelTransportArea` and `KernelTransportData` (`KernelUnixArea`, `KernelUnixData` by AF_UNIX's names): endpoints, messages, chunks, holds, the lock and the wakes; `KernelTransport` (`KernelUnix`), a process's view | names, rights, guest memory |
 | `core/net/unix.{h,c}` | AF_UNIX on the transport: names, listeners, rights, credentials, the collector | guest memory, descriptors, the broker's wire |
-| `core/net/unix_socket.c` | the open file (`UnixFile`), the socket calls, control messages, the kinds of files that travel | how queues are stored |
+| `core/net/unix_socket.c` | the open file (`UnixFile`), the socket calls, control messages | how queues are stored |
+| `core/net/file_right.{h,c}` | a file in flight (`KernelFileRight`): taking a descriptor's file as one and installing one as a descriptor, for every kind of file; shared by `SCM_RIGHTS` and Binder (`core/fs/binder.c`) | what keeps it alive in flight (the carrier's) |
 | `core/broker.c`, workers | the broker's hold table and its three operations | sockets |
 
 `core/net/socket.c` keeps internet and netlink sockets. For `AF_UNIX` it calls
@@ -225,6 +226,19 @@ a sender claims. (Until the credentials work merged, uid and gid were the proces
 
 A right is a reference to an open file description, moved into the queue at send and out of it
 at receive.
+
+What a right is, and how each kind of file is taken from the sender and installed in the
+receiver, is `core/net/file_right.{h,c}` (`KernelFileRight`, `kernel_file_right_take`,
+`kernel_file_right_install`), not AF_UNIX's: Binder's `BINDER_TYPE_FD` and `BINDER_TYPE_FDA`
+carry the same rights (refactor/43-android-devices.md), as Linux's binder and `SCM_RIGHTS` both
+carry a `struct file`. What keeps a right alive while it travels stays the carrier's. Here it is
+the queue: the endpoint's in-flight count and the collector, `kernel_object_inflight_take` of the
+description at send, the receiver's receipt while it installs (`kernel_unix_right_drop` lets go
+of it, and of the broker's hold unless the install's fetch took it). A Binder transaction holds
+each right by itself from the send to the delivery (`kernel_file_right_hold`: the endpoint for
+`KERNEL_TRANSPORT_OWNER_PID`, the description in flight), installs it while that hold stands and
+then lets go (`kernel_file_right_release`, which reaps a description that ended in flight as a
+dropped queue does).
 An `SCM_RIGHTS` header with fewer bytes than one descriptor contributes an empty list. The
 payload is sent normally and an empty list does not end a stream read.
 

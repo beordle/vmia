@@ -193,8 +193,10 @@ void kernel_wake_watch_call(KernelWake *wake, KernelWakeWatch *watch, KernelWake
 // For temporary watches on a long-lived point with no independent subscriptions.
 // Disarm this process only when the last watch of that point is removed.
 void kernel_wake_unwatch_and_disarm(KernelWake *wake, KernelWakeWatch *watch);
-// This process may wait for `point`: what it waits for was not ready.
-void kernel_wake_arm(KernelWake *wake, KernelWakePoint *point);
+// This process may wait for `point`: what it waits for was not ready. 0 when this process has no
+// doorbell to be rung on (none is free, or it is not in the process table yet): a waiter then cannot
+// count on a ring and must look again by itself.
+int kernel_wake_arm(KernelWake *wake, KernelWakePoint *point);
 // This process no longer needs notifications from `point`.
 void kernel_wake_disarm(KernelWake *wake, KernelWakePoint *point);
 // What waiters of `point` wait for changed: GUEST_EVENT_IN, _HUP, _RDHUP and _ERR are the

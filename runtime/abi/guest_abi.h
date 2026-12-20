@@ -81,6 +81,10 @@ typedef struct GuestAbi {
     // -EFAULT (also for state a CPU of the model would refuse to load).
     int (*signal_frame_pop)(const GuestMemory *memory, const GuestSignalLayout *layout, GuestContext *regs,
                             uint64_t *mask, LinuxStackT *altstack);
+    // IA-32's sigreturn (not rt_): the frame a handler without SA_SIGINFO got, which holds no
+    // alternate stack (*altstack is left alone). NULL for an ABI without one.
+    int (*signal_frame_pop_legacy)(const GuestMemory *memory, const GuestSignalLayout *layout, GuestContext *regs,
+                                   uint64_t *mask, LinuxStackT *altstack);
     // Snapshots (core/snapshot/snapshot.h): the registers as a record that does not depend on the host,
     // little-endian, with the vector state in the architecture's own layout rather than the host
     // CPU's (refactor/11-snapshot.md). encode returns the record's size, and writes it only when
@@ -122,6 +126,10 @@ typedef struct GuestAbi {
     // with the registers its tracer left (syscall_rerun). audit_arch is PTRACE_GET_SYSCALL_INFO's
     // `arch` (AUDIT_ARCH_*).
     void (*syscall_entry_view)(GuestContext *regs);
+    // The other ABI a process of this machine may run (x86-64's is IA-32, IA-32's x86-64), or NULL.
+    // ptrace shows a tracee's registers as the tracer's ABI has them for PTRACE_GETREGS and PEEKUSER,
+    // and as the tracee's own for PTRACE_GETREGSET (Linux's task_user_regset_view of one or the other).
+    const struct GuestAbi *ptrace_other;
     void (*syscall_rerun)(GuestContext *regs, uint64_t number);
     uint32_t audit_arch;
 } GuestAbi;
@@ -138,6 +146,7 @@ static inline const char *guest_abi_check_host_page(const GuestAbi *abi, size_t 
 }
 
 extern const GuestAbi guest_abi_x86_64;
+extern const GuestAbi guest_abi_ia32; // abi/x86_64/ia32.c, refactor/57-ia32.md
 extern const GuestAbi guest_abi_aarch64;
 
 #endif

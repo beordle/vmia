@@ -42,7 +42,8 @@
 #include "core/instance/process_table.h"
 #include "core/snapshot/snapshot.h"
 
-// Version 8 appends registered Darwin app container paths and canonical owners.
+// Version 8 appends registered Darwin app container paths and canonical owners; version 9 the
+// processes' oom_score_adj; version 10 their personality (personality(2)).
 // No executable trust is restored with the directory restrictions.
 // Version 10 appends each record's scheduling (KernelPidRecord.sched: CPU affinity, I/O priority,
 // policy, real-time priority, SCHED_RESET_ON_FORK, nice) and personality, written only by a table

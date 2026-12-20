@@ -9,13 +9,17 @@
 #include "core/task/sys_task.h"
 #include "core/fs/fuse/fusefs.h"
 #include "core/fs/binfmt_misc.h"
+#include "core/fs/cgroup.h"
 #include "core/fs/indexfs.h"
+#include "core/fs/overlayfs.h"
 #include "core/fs/tmpfs.h"
 #include "core/fs/power.h"
+#include "core/fs/kernfs.h"
 #include "core/ipc/mqueue.h"
 #include "core/instance/instance.h"
 
 #include <stdatomic.h>
+#include <stdlib.h>
 #include <string.h>
 
 // ---- The registry -------------------------------------------------------------------------------
@@ -31,7 +35,10 @@ static const KernelFsType tmp_bind_type = {
     .root_reference = kernel_tmpfs_bind_reference,
 };
 static const KernelFsType *const types[] = {&kernel_fuse_fs_type, &kernel_binfmt_fs_type, &kernel_tmpfs_type,
-                                             &kernel_debugfs_type, &kernel_mqueue_type, &bind_type, &tmp_bind_type,
+                                             &kernel_proc_fs_type,
+                                             &kernel_debugfs_type, &kernel_cgroup_fs_type, &kernel_cgroup2_fs_type,
+                                             &kernel_cpuset_fs_type,
+                                             &kernel_tracefs_type, &kernel_mqueue_type, &bind_type, &tmp_bind_type,
                                              &kernel_fuse_bind_type};
 enum { TYPE_COUNT = sizeof(types) / sizeof(types[0]), BIND_TYPE = TYPE_COUNT - 3,
        TMP_BIND_TYPE = TYPE_COUNT - 2, FUSE_BIND_TYPE = TYPE_COUNT - 1 };
@@ -54,6 +61,23 @@ const KernelFsType *kernel_fs_registered_type_at(uint32_t index) {
     return index < BIND_TYPE ? types[index] : NULL;
 }
 
+// Whether the directory `source` names, in an overlay the process started with (or a bind of one),
+// keeps its path (kernel_overlayfs_directory_fixed): 0, or -EOPNOTSUPP for one that may move.
+static int overlay_fixed(const KernelPath *source) {
+    const KernelMount *mount = source->mount;
+    if (mount->runtime_id && !mount->bind_origin) return -LINUX_EOPNOTSUPP;
+    KernelOpened opened = {0};
+    KernelFsNode node;
+    int error = mount->ops->open(mount->fs, source->node, source->rest, KOPEN_PATH | KOPEN_DIRECTORY, 0, NULL,
+                                 &opened);
+    if (!error) error = mount->ops->node_of(mount->fs, &opened.resource, &node);
+    kernel_opened_release(&opened);
+    if (error) return error;
+    int fixed = kernel_overlayfs_directory_fixed(mount->fs, node);
+    if (mount->ops->node_release) mount->ops->node_release(mount->fs, node);
+    return fixed ? 0 : -LINUX_EOPNOTSUPP;
+}
+
 int kernel_mount_bind_record(KernelMountRecord *record, const KernelPath *source) {
     const KernelMount *mount = source->mount;
     int tmpfs = mount->ops == &kernel_tmpfs_ops;
@@ -64,9 +88,15 @@ int kernel_mount_bind_record(KernelMountRecord *record, const KernelPath *source
         record->type = FUSE_BIND_TYPE;
         return kernel_fuse_bind_record(mount, record);
     }
-    if (!tmpfs && ((mount->runtime_id && !mount->bind_origin) ||
-                   (mount->ops != &kernel_indexfs_ops && mount->ops != &kernel_indexfs_serial_ops)))
+    // Other workers attach the bind by the directory's path in its mount (attach_bind): only where
+    // that path cannot change, an immutable directory or an overlay's directory of a lower layer.
+    if (mount->ops == &kernel_overlayfs_ops) {
+        int error = overlay_fixed(source);
+        if (error) return error;
+    } else if (!tmpfs && ((mount->runtime_id && !mount->bind_origin) ||
+                          (mount->ops != &kernel_indexfs_ops && mount->ops != &kernel_indexfs_serial_ops))) {
         return -LINUX_EOPNOTSUPP;
+    }
     int error = mount->ops->describe(mount->fs, source->node, (char *)record->options, sizeof(record->options));
     if (error) return error;
     size_t length = strlen((char *)record->options), rest = strlen(source->rest);
@@ -297,7 +327,9 @@ int64_t kernel_mount_space_add_at(Instance *instance, const KernelMountRecord *r
     return id;
 }
 
-int kernel_mount_space_remount(Instance *instance, uint32_t id, unsigned flags, int bind) {
+int kernel_mount_space_remount(Instance *instance, uint32_t id, unsigned flags, int bind, const void *options,
+                               size_t size) {
+    if (options && size > KERNEL_MOUNT_OPTIONS) return -LINUX_EINVAL;
     int error = lock(instance);
     if (error) return error;
     KernelMountSpace *space = caller_space(instance);
@@ -311,6 +343,7 @@ int kernel_mount_space_remount(Instance *instance, uint32_t id, unsigned flags, 
             break;
         }
         record->flags = flags;
+        if (options) memcpy(record->options, options, size);
         atomic_fetch_add_explicit(&space->generation, 1, memory_order_release);
         error = 0;
         break;
@@ -435,6 +468,34 @@ void kernel_mount_space_release(KernelFsContext *files) {
     unlock(instance);
 }
 
+void kernel_mount_space_process_gone(Instance *instance, int32_t pid) {
+    if (lock(instance)) return;
+    uint32_t inodes[KERNEL_MOUNT_NAMESPACES];
+    int32_t creators[KERNEL_MOUNT_NAMESPACES];
+    unsigned count = 0;
+    for (unsigned n = 1; n < KERNEL_MOUNT_NAMESPACES; ++n) {
+        if (!instance->mounts[n].inode) continue;
+        inodes[count] = instance->mounts[n].inode;
+        creators[count++] = instance->mounts[n].creator;
+    }
+    unlock(instance);
+    if (!count) return;
+    // The process table's lock is not taken under this one: the namespaces are looked at again.
+    uint8_t held[KERNEL_MOUNT_NAMESPACES] = {0};
+    kernel_ptable_mountns_held(instance->processes, pid, inodes, creators, count, held);
+    if (lock(instance)) return;
+    for (unsigned i = 0; i < count; ++i) {
+        if (held[i]) continue;
+        for (unsigned n = 1; n < KERNEL_MOUNT_NAMESPACES; ++n) {
+            KernelMountSpace *space = &instance->mounts[n];
+            if (space->inode != inodes[i] || space->creator != creators[i]) continue;
+            space->refs = 1; // what the dead held is gone with them
+            put_space(instance, space);
+        }
+    }
+    unlock(instance);
+}
+
 int kernel_mount_space_clone(KernelFiles *files, Instance *instance) {
     int error = lock(instance);
     if (error) return error;
@@ -451,6 +512,7 @@ int kernel_mount_space_clone(KernelFiles *files, Instance *instance) {
         atomic_store(&space->generation, atomic_load(&source->generation));
         space->inode = ++instance->mounts->last_inode;
         space->refs = 1;
+        space->creator = kernel_current && kernel_current->process ? kernel_current->process->pid : 0;
         put_space(instance, files->fs->mount_space);
         files->fs->mount_instance = instance;
         files->fs->mount_space = space;
@@ -460,6 +522,31 @@ int kernel_mount_space_clone(KernelFiles *files, Instance *instance) {
         record_limit(kernel_current, POOL_MOUNT_NAMESPACES, KERNEL_MOUNT_NAMESPACES,
                      KERNEL_MOUNT_NAMESPACES, 1, -LINUX_ENOSPC);
         return -LINUX_ENOSPC;
+    }
+    kernel_files_sync(files, instance);
+    return 0;
+}
+
+uint32_t kernel_mount_space_index(const KernelFiles *files, uint32_t *inode) {
+    const KernelFsContext *context = files->fs;
+    *inode = kernel_mount_space_inode(files);
+    if (!context->mount_space || !context->mount_instance) return 0;
+    return (uint32_t)(context->mount_space - context->mount_instance->mounts);
+}
+
+int kernel_mount_space_join(KernelFiles *files, Instance *instance, uint32_t index, uint32_t inode) {
+    if (index) {
+        if (index >= KERNEL_MOUNT_NAMESPACES || lock(instance)) return -LINUX_ESTALE;
+        KernelMountSpace *space = &instance->mounts[index];
+        int gone = space->inode != inode || !space->refs;
+        if (!gone && space != files->fs->mount_space) {
+            ++space->refs;
+            put_space(instance, files->fs->mount_space);
+            files->fs->mount_instance = instance;
+            files->fs->mount_space = space;
+        }
+        unlock(instance);
+        if (gone) return -LINUX_ESTALE;
     }
     kernel_files_sync(files, instance);
     return 0;
@@ -552,9 +639,11 @@ void kernel_files_sync(KernelFiles *state, struct Instance *instance) {
     // dispatcher let it run so only when the table was up to date as it began (kernel_files_current),
     // so it ends as if before the change.
     if (kernel_lock_files_shared(kernel_current)) return;
-    KernelMountRecord records[KERNEL_RUNTIME_MOUNTS];
+    // A copy of the table, off the stack (KERNEL_RUNTIME_MOUNTS records of some 300 bytes each).
+    KernelMountRecord *records = malloc(sizeof(space->records));
+    if (!records) return; // the next change of the table tries again
     lock(instance);
-    memcpy(records, space->records, sizeof(records));
+    memcpy(records, space->records, sizeof(space->records));
     uint32_t generation = atomic_load_explicit(&space->generation, memory_order_relaxed);
     unlock(instance);
 
@@ -564,8 +653,12 @@ void kernel_files_sync(KernelFiles *state, struct Instance *instance) {
         KernelMount *mount = &files->mounts[i];
         if (!mount->runtime_id || mount->detached) continue;
         const KernelMountRecord *record = seen(records, mount->runtime_id);
-        if (record) mount->flags = record->flags;
-        else mount->detached = 1;
+        if (record) {
+            mount->flags = record->flags;
+            if (mount->type && mount->type->reconfigure) mount->type->reconfigure(mount->fs, record);
+        } else {
+            mount->detached = 1;
+        }
     }
     purge_detached(state);
 
@@ -586,7 +679,7 @@ void kernel_files_sync(KernelFiles *state, struct Instance *instance) {
         } else if (type == &bind_type) {
             error = attach_bind(files, record, &fs, &ops, &root);
         } else {
-            error = type->attach(instance, record, &fs, &ops, &root);
+            error = type->attach(instance, record, &fs, &ops, &root, state);
         }
         if (error) continue;
         KernelMount *mount = kernel_files_mount(state, record->prefix, ops, fs, root, record->flags);
@@ -604,4 +697,5 @@ void kernel_files_sync(KernelFiles *state, struct Instance *instance) {
         }
     }
     files->space_seen = generation;
+    free(records);
 }

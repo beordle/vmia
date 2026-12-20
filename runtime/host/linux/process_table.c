@@ -9,6 +9,7 @@
 #include "core/instance/instance.h"
 #include "core/mm/mm.h"
 #include "core/task/sys_signal.h"
+#include "core/task/sys_task.h"
 #include "core/task/task.h"
 
 #include <errno.h>
@@ -89,6 +90,7 @@ static void reap_host_children(void *context) {
             if (host->ended) host->ended(instance, pid, status);
             kernel_instance_process_gone(instance, pid, status, time_ns(usage.ru_utime),
                                          time_ns(usage.ru_stime));
+            kernel_instance_reap_end(instance, (int64_t)getpid());
         }
     }
     pthread_mutex_unlock(&reaper.lock);
@@ -118,11 +120,12 @@ static void *reaper_main(void *argument) {
 // fork in the host, with the worker's own output flushed first so that it is not written twice.
 // The parent tells the open files (kernel_files_after_fork); the child does once it knows its
 // guest pid (become_child_process).
-static pid_t fork_host(KernelFiles *files) {
+static pid_t fork_host(KernelFiles *files, KernelTask *task) {
     fflush(NULL);
     pid_t pid = fork();
     if (!pid) host_leak_forked(); // the calling thread is the child's only one
-    if (pid > 0 && files) kernel_files_after_fork(files, 0);
+    // The forking thread's own files, when it has them, are what the child has (core/task/sys_task.h).
+    if (pid > 0 && files) kernel_files_after_fork_with(files, task ? kernel_task_files(task) : NULL, 0);
     return pid;
 }
 
@@ -162,7 +165,7 @@ pid_t linux_process_fork(LinuxProcessHost *process_host, KernelFiles *files, Ker
     sigfillset(&all);
     pthread_sigmask(SIG_SETMASK, &all, &previous);
     pthread_mutex_lock(&reaper.lock);
-    pid_t host = fork_host(files);
+    pid_t host = fork_host(files, task);
     int error = errno;
     if (!host) {
         process_host->instance->processes->lock_host = getpid();

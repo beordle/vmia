@@ -140,16 +140,13 @@ int kernel_vfork_start(KernelTask *task, KernelVforkChild *child, uint64_t flags
     process->files = &child->kernel_files;
     process->sockets = &child->sockets;
     // The child shares the parent's address space and retains its own process identity.
-    process->machine = parent->machine;
+    kernel_process_inherit_kind(process, parent);
     process->pid = parent->pid; // the table's own once kernel_clone_task has it
-    process->abi = parent->abi;
     process->host = parent->host;
     process->instance = parent->instance;
     process->mn_sched = parent->mn_sched;
     process->memory = parent->memory;
     process->futex_words = parent->futex_words;
-    process->vdso_sigreturn = parent->vdso_sigreturn;
-    process->signal_layout = parent->signal_layout;
     atomic_store(&process->ignored, atomic_load(&parent->ignored));
     atomic_store(&process->ignored_caught, atomic_load(&parent->ignored_caught));
     process->shared_locks = parent->shared_locks ? parent->shared_locks : &parent->locks;

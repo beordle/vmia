@@ -242,7 +242,7 @@ static void system_calls(void) {
 // addresses, so that a snapshot of either restores on the other.
 // A window that the host shares below the arena and above it (MmSpace.shared_high, shared_low), as
 // the Windows worker's does: the host's own memory there is never replaced or unmapped, a MAP_FIXED
-// over it fails with ENOMEM, and a hint above the arena is taken where it is free.
+// over it fails with ENOMEM, and a hint is taken where it is free.
 static const uint64_t HOST_BELOW = MM_ARENA - 0x100000, HOST_ABOVE = MM_ARENA_END + 0x100000, HOST_BYTES = 0x10000;
 static uint64_t trespasses; // host calls that would have replaced or unmapped the host's memory
 
@@ -291,14 +291,17 @@ static void shared_window(void) {
     CHECK_EQ(mm_map(&space, fixed, NULL), -LINUX_ENOMEM);
     fixed[3] = ANONYMOUS_PRIVATE | NOREPLACE;
     CHECK_EQ(mm_map(&space, fixed, NULL), -LINUX_EEXIST);
-    // A hint above the arena is taken where it is free; over the host's memory, and below the
-    // arena, the mapping goes where the layout puts it.
+    // A hint is taken where it is free, above the arena and below it; over the host's memory the
+    // mapping goes where the layout puts it.
     uint64_t hinted[6] = {HOST_ABOVE + HOST_BYTES, PAGE, PROT_RW, ANONYMOUS_PRIVATE, 0, 0};
     CHECK_EQ(mm_map(&space, hinted, NULL), HOST_ABOVE + HOST_BYTES);
     hinted[0] = HOST_ABOVE;
     int64_t placed = mm_map(&space, hinted, NULL);
     CHECK(placed >= (int64_t)MM_ARENA && placed < (int64_t)MM_ARENA_END);
     hinted[0] = HOST_BELOW - 0x100000;
+    CHECK_EQ(mm_map(&space, hinted, NULL), HOST_BELOW - 0x100000);
+    CHECK_EQ(mm_unmap(&space, HOST_BELOW - 0x100000, PAGE), 0);
+    hinted[0] = HOST_BELOW;
     placed = mm_map(&space, hinted, NULL);
     CHECK(placed >= (int64_t)MM_ARENA && placed < (int64_t)MM_ARENA_END);
     // mremap may not move a mapping onto the host's memory.
@@ -334,10 +337,10 @@ static void layout(void) {
         uint64_t below_stack = MM_ARENA_END - stack_bytes;
         uint64_t args[6] = {0, PAGE, PROT_RW, ANONYMOUS_PRIVATE, 0, 0};
         CHECK_EQ(mm_map(space, args, NULL), below_stack - PAGE);
-        // A hint is taken in the arena, and not below it, where Windows has no room.
+        // A hint is taken where it is free (below the arena too: where the windows differ, below).
         args[0] = MM_ARENA + 0x100000;
         CHECK_EQ(mm_map(space, args, NULL), MM_ARENA + 0x100000);
-        args[0] = 0x10000000;
+        args[0] = 0;
         CHECK_EQ(mm_map(space, args, NULL), below_stack - 2 * PAGE);
 
         // A shared mapping the kernel places starts on a granule and keeps the rest of it free:
@@ -387,12 +390,17 @@ static void layout(void) {
     }
     CHECK_EQ(arena_memory.region_count, wide_memory.region_count);
 
-    // Where the windows differ: a fixed-address program and MAP_32BIT need room below the arena.
+    // Where the windows differ: a fixed-address program, MAP_32BIT and a hint below the arena need
+    // room there, which only the wide window has; in the other the hint goes where the layout puts it.
     CHECK_EQ(mm_place(&wide, 0x400000, 0x10000, RX, 1), 0x400000);
     CHECK_EQ(mm_place(&arena, 0x400000, 0x10000, RX, 1), -LINUX_ENOMEM);
     uint64_t low[6] = {0, PAGE, PROT_RW, ANONYMOUS_PRIVATE | MAP_32BIT, 0, 0};
     CHECK_EQ(mm_map(&wide, low, NULL), 0x80000000 - PAGE);
     CHECK_EQ(mm_map(&arena, low, NULL), -LINUX_ENOMEM);
+    uint64_t hinted[6] = {0x10000000, PAGE, PROT_RW, ANONYMOUS_PRIVATE, 0, 0};
+    CHECK_EQ(mm_map(&wide, hinted, NULL), 0x10000000);
+    int64_t placed = mm_map(&arena, hinted, NULL);
+    CHECK(placed >= (int64_t)MM_ARENA && placed < (int64_t)MM_ARENA_END);
 
     // A loader without an MmSpace (Windows) gets the same places, skipping what the host has.
     GuestMemory loader = empty();
@@ -1083,6 +1091,60 @@ static void external_regions(void) {
     CHECK(m.regions_index_disabled);
 }
 
+// guest_region_overlapping and guest_region_find against a walk of every region, on the three
+// forms a region list takes: MM's tree, a short ordered flat list, and a list MM does not order.
+static void check_queries(const GuestMemory *m, uint64_t limit) {
+    for (uint64_t start = 0; start < limit; start += PAGE / 2)
+        for (uint64_t length = 1; length <= 6 * PAGE; length += PAGE / 2 + 1) {
+            uint64_t end = start + length;
+            size_t expected = 0, seen = 0;
+            for (const GuestRegion *r = guest_region_next(m, NULL); r; r = guest_region_next(m, r))
+                expected += r->start.value < end && r->start.value + r->size > start;
+            uint64_t last = 0;
+            for (const GuestRegion *r = guest_region_overlapping(m, start, end, NULL); r;
+                 r = guest_region_overlapping(m, start, end, r)) {
+                CHECK(r->start.value < end && r->start.value + r->size > start);
+                if (m->regions_indexed) CHECK(r->start.value >= last); // address order
+                last = r->start.value;
+                ++seen;
+            }
+            CHECK_EQ(seen, expected);
+        }
+    for (uint64_t at = 0; at < limit; at += PAGE / 4) {
+        const GuestRegion *holder = NULL;
+        for (const GuestRegion *r = guest_region_next(m, NULL); r && !holder; r = guest_region_next(m, r))
+            if (at - r->start.value < r->size) holder = r;
+        CHECK(guest_region_find(m, at) == holder);
+    }
+    CHECK(!guest_region_overlapping(m, 5 * PAGE, 5 * PAGE, NULL));
+}
+
+static void region_queries(void) {
+    GuestMemory tree = empty();
+    for (unsigned i = 0; i < 40; ++i)
+        CHECK_EQ(mm_record_map(&tree, (3 * i + 1) * PAGE, (i % 3 + 1) * PAGE, i % 2 ? RW : RX), 0);
+    CHECK(tree.region_root != NULL);
+    check_queries(&tree, 125 * PAGE);
+    guest_regions_dispose(&tree);
+
+    GuestMemory flat = empty();
+    for (unsigned i = 0; i < 4; ++i) CHECK_EQ(mm_record_map(&flat, (4 * i + 2) * PAGE, 2 * PAGE, RW), 0);
+    check_queries(&flat, 20 * PAGE);
+    guest_regions_dispose(&flat);
+
+    GuestMemory loose = empty();
+    loose.regions_index_disabled = 1;
+    for (unsigned i = 0; i < 20; ++i) CHECK_EQ(mm_record_map(&loose, (2 * i + 1) * PAGE, PAGE, RW), 0);
+    if (loose.regions) {
+        GuestRegion first = loose.regions[0];
+        loose.regions[0] = loose.regions[19];
+        loose.regions[19] = first;
+    }
+    CHECK(!loose.regions_indexed);
+    check_queries(&loose, 42 * PAGE);
+    guest_regions_dispose(&loose);
+}
+
 static void dense_search(void) {
     GuestMemory m = empty();
     for (int i = 0; i < 128; ++i)
@@ -1417,6 +1479,7 @@ static void shared_library_hints(void) {
 
 int main(void) {
     mapping_lifetime();
+    region_queries();
     GuestMemory memory = empty();
 
     // A map over a hole adds one region.

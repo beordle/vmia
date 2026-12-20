@@ -4,13 +4,15 @@
 #include "abi/darwin/sandbox.h"
 #include "core/linux_errno.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 // ---- Versions 1 through 3: the table's records, field by field -----------------------------------
 
 static int user_namespace_references(const KernelPidTable *table);
 
-static void put_credentials(SnapshotWriter *out, const KernelCredentials *cred) {
+// The groups: a list of the instance's as the credentials' own (the format has no limit but Linux's).
+static void put_credentials(SnapshotWriter *out, const KernelPidTable *table, const KernelCredentials *cred) {
     const uint32_t ids[] = {cred->uid, cred->euid, cred->suid, cred->fsuid, cred->gid, cred->egid, cred->sgid, cred->fsgid};
     for (size_t i = 0; i < sizeof(ids) / sizeof(ids[0]); ++i) snapshot_put_u32(out, ids[i]);
     const uint64_t caps[] = {cred->cap_inheritable, cred->cap_permitted, cred->cap_effective, cred->cap_bounding,
@@ -18,12 +20,16 @@ static void put_credentials(SnapshotWriter *out, const KernelCredentials *cred) 
     for (size_t i = 0; i < sizeof(caps) / sizeof(caps[0]); ++i) snapshot_put_u64(out, caps[i]);
     snapshot_put_u32(out, cred->securebits);
     snapshot_put_u8(out, cred->no_new_privs);
-    uint32_t groups = cred->ngroups < KERNEL_CRED_GROUPS ? cred->ngroups : KERNEL_CRED_GROUPS;
-    snapshot_put_u32(out, groups);
-    for (uint32_t i = 0; i < groups; ++i) snapshot_put_u32(out, cred->groups[i]);
+    const uint32_t *groups = cred->group_list ? kernel_group_lists_get(&table->group_lists, cred->group_list, cred->ngroups)
+                                              : cred->groups;
+    uint32_t count = !groups ? 0 : cred->group_list ? cred->ngroups
+                                 : cred->ngroups < KERNEL_CRED_GROUPS_INLINE ? cred->ngroups : KERNEL_CRED_GROUPS_INLINE;
+    snapshot_put_u32(out, count);
+    for (uint32_t i = 0; i < count; ++i) snapshot_put_u32(out, groups[i]);
 }
 
-static void put_record(SnapshotWriter *out, uint32_t version, const KernelPidRecord *record, const KernelPidProgram *program) {
+static void put_record(SnapshotWriter *out, uint32_t version, const KernelPidTable *table, const KernelPidRecord *record,
+                       const KernelPidProgram *program) {
     size_t opened = snapshot_open_record(out);
     const int32_t ids[] = {record->id, record->tgid, record->parent, record->pgid, record->sid};
     for (size_t i = 0; i < sizeof(ids) / sizeof(ids[0]); ++i) snapshot_put_u32(out, (uint32_t)ids[i]);
@@ -40,7 +46,7 @@ static void put_record(SnapshotWriter *out, uint32_t version, const KernelPidRec
     char comm[KERNEL_PID_COMM + 1] = {0};
     memcpy(comm, record->comm, KERNEL_PID_COMM);
     snapshot_put_string(out, comm);
-    put_credentials(out, &record->cred);
+    put_credentials(out, table, &record->cred);
     char exe[KERNEL_PID_EXE + 1] = {0};
     memcpy(exe, program->exe, KERNEL_PID_EXE);
     snapshot_put_string(out, exe);
@@ -240,7 +246,7 @@ void kernel_snapshot_put_process_table(SnapshotWriter *out, const KernelPidTable
     for (size_t i = 0; i < KERNEL_PID_SLOTS; ++i) count += table->records[i].state != KERNEL_PID_FREE;
     snapshot_put_u32(out, count);
     for (size_t i = 0; i < KERNEL_PID_SLOTS; ++i)
-        if (table->records[i].state != KERNEL_PID_FREE) put_record(out, version, &table->records[i], &table->programs[i]);
+        if (table->records[i].state != KERNEL_PID_FREE) put_record(out, version, table, &table->records[i], &table->programs[i]);
     snapshot_put_u64(out, table->last_identity);
     if (version >= 4) {
         snapshot_put_u64(out, table->darwin_boot_salt[0]);
@@ -284,7 +290,8 @@ static void get_field(SnapshotReader *in, char *out, size_t capacity) {
     memcpy(out, text, strlen(text));
 }
 
-static void get_credentials(SnapshotReader *in, KernelCredentials *cred) {
+// More groups than the credentials keep become a list of `table`'s, which the record holds.
+static void get_credentials(SnapshotReader *in, KernelPidTable *table, KernelCredentials *cred) {
     uint32_t *ids[] = {&cred->uid, &cred->euid, &cred->suid, &cred->fsuid, &cred->gid, &cred->egid, &cred->sgid, &cred->fsgid};
     for (size_t i = 0; i < sizeof(ids) / sizeof(ids[0]); ++i) *ids[i] = snapshot_get_u32(in);
     uint64_t *caps[] = {&cred->cap_inheritable, &cred->cap_permitted, &cred->cap_effective, &cred->cap_bounding,
@@ -293,14 +300,30 @@ static void get_credentials(SnapshotReader *in, KernelCredentials *cred) {
     cred->securebits = snapshot_get_u32(in);
     cred->no_new_privs = snapshot_get_u8(in);
     cred->ngroups = snapshot_get_u32(in);
-    if (cred->ngroups > KERNEL_CRED_GROUPS) {
+    cred->group_list = 0;
+    if (cred->ngroups > KERNEL_NGROUPS_MAX || (size_t)cred->ngroups * 4 > in->size - in->position) {
         in->error = -LINUX_EINVAL;
         return;
     }
-    for (uint32_t i = 0; i < cred->ngroups; ++i) cred->groups[i] = snapshot_get_u32(in);
+    if (cred->ngroups <= KERNEL_CRED_GROUPS_INLINE) {
+        for (uint32_t i = 0; i < cred->ngroups; ++i) cred->groups[i] = snapshot_get_u32(in);
+        kernel_cred_sort_groups(cred->groups, cred->ngroups);
+        return;
+    }
+    uint32_t *groups = malloc((size_t)cred->ngroups * sizeof(*groups));
+    if (!groups) {
+        in->error = -LINUX_ENOMEM;
+        return;
+    }
+    for (uint32_t i = 0; i < cred->ngroups; ++i) groups[i] = snapshot_get_u32(in);
+    kernel_cred_sort_groups(groups, cred->ngroups);
+    if (!in->error && kernel_group_lists_add(&table->group_lists, groups, cred->ngroups, &cred->group_list))
+        in->error = -LINUX_ENOMEM;
+    free(groups);
 }
 
-static void get_record(SnapshotReader *in, uint32_t version, KernelPidRecord *record, KernelPidProgram *program) {
+static void get_record(SnapshotReader *in, uint32_t version, KernelPidTable *table, KernelPidRecord *record,
+                       KernelPidProgram *program) {
     int32_t *ids[] = {&record->id, &record->tgid, &record->parent, &record->pgid, &record->sid};
     for (size_t i = 0; i < sizeof(ids) / sizeof(ids[0]); ++i) *ids[i] = (int32_t)snapshot_get_u32(in);
     record->terminal = snapshot_get_u32(in);
@@ -314,7 +337,7 @@ static void get_record(SnapshotReader *in, uint32_t version, KernelPidRecord *re
     record->start_ns = snapshot_get_u64(in);
     record->robust_list = snapshot_get_u64(in);
     get_field(in, record->comm, KERNEL_PID_COMM);
-    get_credentials(in, &record->cred);
+    get_credentials(in, table, &record->cred);
     get_field(in, program->exe, KERNEL_PID_EXE);
     program->cmdline_length = snapshot_get_u32(in);
     if (program->cmdline_length > KERNEL_PID_CMDLINE) {
@@ -463,10 +486,10 @@ static void get_raw_record(SnapshotReader *in, const RawLayout *layout, KernelPi
     (void)snapshot_get_u32(in);
     for (uint32_t i = 0; i < RAW_GROUPS; ++i) {
         uint32_t group = snapshot_get_u32(in);
-        if (i < KERNEL_CRED_GROUPS) cred->groups[i] = group;
+        if (i < KERNEL_CRED_GROUPS_INLINE) cred->groups[i] = group;
     }
-    // The format's limit and the table's are equal today; each is checked so that either may change.
-    if (cred->ngroups > RAW_GROUPS || cred->ngroups > KERNEL_CRED_GROUPS) in->error = -LINUX_EINVAL; // NOLINT(misc-redundant-expression)
+    // The format's limit and the credentials' own are equal today; each is checked so that either may change.
+    if (cred->ngroups > RAW_GROUPS || cred->ngroups > KERNEL_CRED_GROUPS_INLINE) in->error = -LINUX_EINVAL; // NOLINT(misc-redundant-expression)
 }
 
 static void get_raw_program(SnapshotReader *in, KernelPidProgram *program) {
@@ -579,7 +602,7 @@ static int get_records(SnapshotReader *in, uint32_t version, KernelPidTable *tab
         if (snapshot_get_record(in, &in_record)) break;
         KernelPidRecord record = {.core_limit = KERNEL_PID_CORE_LIMIT_DEFAULT, .dumpable = KERNEL_PID_DUMPABLE_DEFAULT};
         KernelPidProgram program = {0};
-        get_record(&in_record, version, &record, &program);
+        get_record(&in_record, version, table, &record, &program);
         if (in_record.error) {
             *why = "a record is damaged";
             return -LINUX_EINVAL;

@@ -4,6 +4,7 @@
 #include "../../core/host_sync.h"
 #include "core/task/sys_signal.h"
 #include "core/event/waiter.h"
+#include "core/instance/process_table.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -68,6 +69,9 @@ static void signal_posted(KernelProcess *process) {
 static void default_action(int signal) {
     if (signal == SIGSTOP_ || signal == SIGTSTP_ || signal == SIGTTIN_ || signal == SIGTTOU_) return;
     fflush(NULL);
+    // As an exit (host/win32/guest.c, exit_process): the instance's table is never left locked,
+    // nor a change in it untold, by a worker a signal ends.
+    kernel_ptable_exit_begin(NULL);
     TerminateProcess(GetCurrentProcess(), windows_signal_exit_code(signal));
 }
 

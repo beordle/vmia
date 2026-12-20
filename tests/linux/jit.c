@@ -41,6 +41,14 @@
 //                   another: rewrites a function in one through its writable view N times (default
 //                   20000) while threads call it and a function of the other file, and the main
 //                   thread changes the protection of memory of neither now and then.
+//   jit dual-page [N] an anonymous file mapped writable at one address and executable at another,
+//                   with many functions on one page: each round (N, default 2000) runs them all,
+//                   rewrites one through the writable view and runs them all again, and now and
+//                   then writes one through a second writable view mapped for the purpose, or
+//                   makes the first one read-only and writable again: the engine watches the
+//                   writable views of a page once for all its blocks (engine/shadow/watch.c,
+//                   ShadowSharedPage.armed), and every view that is writable at any time must
+//                   still make the code it changes run as it is now.
 //   jit grow [N]    writes N functions (default 200000) into memory it then makes read-execute, and
 //                   runs them one after another, each a block the engine translates, while three
 //                   threads call ones already run, at random and the newest, through one call
@@ -706,6 +714,53 @@ static int run_dual(long rounds) {
     return 0;
 }
 
+// dual-page: function i of the page at offset DUAL_PAGE_STRIDE * i.
+enum { DUAL_PAGE_FUNCTIONS = 64, DUAL_PAGE_STRIDE = 64 };
+
+static int dual_page_check(const unsigned char *run, const int *expected, long round) {
+    for (int i = 0; i < DUAL_PAGE_FUNCTIONS; ++i) {
+        int got = ((Generated)(void *)(run + DUAL_PAGE_STRIDE * i))();
+        if (got != expected[i]) {
+            printf("FAIL dual-page: round %ld, function %d returned %d, not %d\n", round, i, got, expected[i]);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int run_dual_page(long rounds) {
+    int fd = (int)syscall(SYS_memfd_create, "jit-dual-page", 0);
+    if (fd < 0 || ftruncate(fd, PAGE)) return failed("dual-page", "memfd", 0);
+    unsigned char *write = mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    unsigned char *run = mmap(NULL, PAGE, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0);
+    if (write == MAP_FAILED || run == MAP_FAILED) return failed("dual-page", "mmap", 0);
+    int expected[DUAL_PAGE_FUNCTIONS];
+    for (int i = 0; i < DUAL_PAGE_FUNCTIONS; ++i) emit_return(write + DUAL_PAGE_STRIDE * i, expected[i] = i);
+    for (long r = 1; r <= rounds; ++r) {
+        if (dual_page_check(run, expected, r)) return 1;
+        int k = (int)(r % DUAL_PAGE_FUNCTIONS);
+        if (r % 16 == 0) {
+            // A second writable view, mapped after the page's code was translated.
+            unsigned char *other = mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+            if (other == MAP_FAILED) return failed("dual-page", "mmap another view", r);
+            if (dual_page_check(run, expected, r)) return 1;
+            emit_return(other + DUAL_PAGE_STRIDE * k, expected[k] = (int)(r * 100 + k));
+            if (munmap(other, PAGE)) return failed("dual-page", "munmap", r);
+        } else if (r % 16 == 8) {
+            // The view read-only and writable again: a change of a mapping of the object.
+            if (mprotect(write, PAGE, PROT_READ) || dual_page_check(run, expected, r) ||
+                mprotect(write, PAGE, PROT_READ | PROT_WRITE))
+                return failed("dual-page", "mprotect", r);
+            emit_return(write + DUAL_PAGE_STRIDE * k, expected[k] = (int)(r * 100 + k));
+        } else {
+            emit_return(write + DUAL_PAGE_STRIDE * k, expected[k] = (int)(r * 100 + k));
+        }
+        if (dual_page_check(run, expected, r)) return 1;
+    }
+    printf("ok dual-page %ld\n", rounds);
+    return 0;
+}
+
 // grow: the value function i returns, and how far the main thread has run them.
 static int grow_value(long i) { return (int)(i * 7 + 3); }
 static unsigned char *grow_code;
@@ -845,8 +900,9 @@ int main(int argc, char **argv) {
     if (argc >= 2 && !strcmp(argv[1], "forms")) return run_forms(count);
     if (argc >= 2 && !strcmp(argv[1], "burst")) return run_burst(argc > 2 ? count : 2000);
     if (argc >= 2 && !strcmp(argv[1], "dual")) return run_dual(count);
+    if (argc >= 2 && !strcmp(argv[1], "dual-page")) return run_dual_page(argc > 2 ? count : 2000);
     if (argc >= 2 && !strcmp(argv[1], "grow")) return run_grow(argc > 2 ? count : 200000);
     if (argc >= 2 && !strcmp(argv[1], "remap")) return run_remap(argc > 2 ? count : 100000);
-    fprintf(stderr, "usage: jit churn|kicks|smc|relink|neighbour|forms|burst|dual|grow|remap [N]\n");
+    fprintf(stderr, "usage: jit churn|kicks|smc|relink|neighbour|forms|burst|dual|dual-page|grow|remap [N]\n");
     return 2;
 }

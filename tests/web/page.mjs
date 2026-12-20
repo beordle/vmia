@@ -40,9 +40,13 @@
 // separated by commas, picks some): an engine that is not installed says "ENGINE: skipped: ENGINE
 // not installed". Each line names its engine and, for the shell, its mode (isolated or not).
 //
-// Exits 0 when every step passed, 1 when one failed; writes OUT_DIR/page.png and
-// OUT_DIR/desktop-RENDERER.png and OUT_DIR/desktop-RENDERER-lost.png (chromium's; other engines
-// with their name before the file's).
+// The instance's screen (?gui-settings=screen=WxH,wayland=off): tests/android/screen.c's
+// framebuffer drawn on the page, the mouse a finger on its touchscreen, and two of the page's
+// touches two fingers (instanceScreen says how).
+//
+// Exits 0 when every step passed, 1 when one failed; writes OUT_DIR/page.png,
+// OUT_DIR/desktop-RENDERER.png, OUT_DIR/desktop-RENDERER-lost.png and OUT_DIR/screen.png
+// (chromium's; other engines with their name before the file's).
 import {spawn, spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {existsSync, mkdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
@@ -332,6 +336,71 @@ async function desktop(browser, url, kind) {
     ok(`${name}: Escape ends it`);
   } catch (error) {
     failed(name, `${error.message}\n${errors.join('\n')}`);
+  } finally {
+    await context.close();
+  }
+}
+
+// The instance's screen (?gui-settings=screen=WxH,wayland=off, refactor/40-display.md section 8):
+// tests/android/screen.c (/usr/local/bin/android-screen in SITE_DIR's root file system) paints
+// /dev/fb0 red and blue, the page shows it in the screen's window (where a first window goes), and a
+// click there is a finger on /dev/input/event0 ("screen ok"); then, where the browser takes touches
+// (chromium's DevTools protocol), two fingers of the page's touchscreen are two slots, the second
+// staying in its slot when the first is lifted ("fingers ok").
+const RED = [0xff, 0, 0], FB_BLUE = [0, 0, 0xff];
+const SCREEN = {width: 64, height: 48};
+async function instanceScreen(browser, url) {
+  const context = await browser.newContext({viewport: {width: 900, height: 640}, deviceScaleFactor: 1, hasTouch: true});
+  const settings = `&gui-settings=${encodeURIComponent(`screen=${SCREEN.width}x${SCREEN.height},wayland=off`)}`;
+  const open = async (args, name) => {
+    const page = await context.newPage();
+    await watchPolicy(page);
+    await page.goto(`${url}?gui=${encodeURIComponent(`/usr/local/bin/android-screen ${args}`)}${settings}`);
+    const box = await page.locator('#screen').boundingBox();
+    const at = (x, y) => ({x: box.x + WINDOW.x + x, y: box.y + WINDOW.y + y});
+    let left, right;
+    for (const until = Date.now() + 120000; Date.now() < until; await page.waitForTimeout(200)) {
+      const message = await workerFailed(page);
+      if (message) throw failFast(message);
+      const a = at(8, 24), b = at(SCREEN.width - 8, 24);
+      left = await pixel(page, a.x, a.y), right = await pixel(page, b.x, b.y);
+      if (near(left, RED) && near(right, FB_BLUE)) {
+        ok(`${name}: the framebuffer's red and blue on the page`);
+        return {page, at};
+      }
+    }
+    throw new Error(`the screen's window shows ${left} and ${right}, want ${RED} and ${FB_BLUE}; the terminal:\n${await screen(page)}`);
+  };
+  try {
+    const mouse = await open(`screen ${SCREEN.width} ${SCREEN.height} 10 20`, 'screen');
+    const click = mouse.at(10, 20);
+    await mouse.page.mouse.click(click.x, click.y);
+    await waitFor(mouse.page, text => /screen ok|FAIL/.test(text), 30000, 'screen ok');
+    const said = await screen(mouse.page);
+    if (/screen ok/.test(said)) ok('screen: the mouse is a finger on the touchscreen');
+    else failed('screen: the mouse is a finger on the touchscreen', said);
+    await mouse.page.screenshot({path: join(out, `${prefix()}screen.png`)});
+    await mouse.page.close();
+    if (engine !== 'chromium') return note('screen: fingers: not tried (touches are sent by chromium\'s DevTools protocol)');
+
+    const touch = await open(`fingers ${SCREEN.width} ${SCREEN.height} 10 20 40 30`, 'screen fingers');
+    const cdp = await context.newCDPSession(touch.page);
+    const a = {...touch.at(10, 20), id: 1}, b = {...touch.at(40, 30), id: 2};
+    const send = async (type, touchPoints) => {
+      await cdp.send('Input.dispatchTouchEvent', {type, touchPoints});
+      await touch.page.waitForTimeout(150);
+    };
+    await send('touchStart', [a]);
+    await send('touchStart', [a, b]);
+    // touchEnd names the points that end: a lifted while b stays, then b.
+    await send('touchEnd', [a]);
+    await send('touchEnd', [b]);
+    await waitFor(touch.page, text => /fingers ok|FAIL/.test(text), 30000, 'fingers ok');
+    const fingers = await screen(touch.page);
+    if (/fingers ok/.test(fingers)) ok('screen: two fingers of the page are two slots of the touchscreen');
+    else failed('screen: two fingers of the page are two slots of the touchscreen', fingers);
+  } catch (error) {
+    failed('screen', error.message);
   } finally {
     await context.close();
   }
@@ -929,6 +998,7 @@ try {
     try {
       for (const kind of ['webgpu', 'webgl2', '2d']) await desktop(gpu, isolated.url, kind);
       for (const kind of ['webgpu', 'webgl2']) await screenLost(gpu, isolated.url, kind);
+      await instanceScreen(gpu, isolated.url);
     } finally {
       await gpu.close();
     }

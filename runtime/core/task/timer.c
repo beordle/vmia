@@ -7,6 +7,8 @@
 #include "core/host_sync.h"
 #include "core/sched/sched.h"
 #include "core/task/clock.h"
+#include "core/task/cred.h"
+#include "core/task/sys_cred.h"
 #include "core/task/signal.h"
 #include "core/task/sys_signal.h"
 #include "core/task/task.h"
@@ -424,9 +426,11 @@ int64_t kernel_sys_alarm(KernelTask *task, uint64_t seconds) {
 
 // ---- POSIX timers --------------------------------------------------------------------------------
 
-// The process's POSIX timer `id`, under the lock taken; NULL (and no lock) for none.
-static Timer *posix_locked(KernelProcess *process, uint64_t id, KernelTimers **out) {
+// The process's POSIX timer `argument`, under the lock taken; NULL (and no lock) for none. The id
+// is a timer_t, an int: what the register holds above it is not the call's.
+static Timer *posix_locked(KernelProcess *process, uint64_t argument, KernelTimers **out) {
     KernelTimers *timers = __atomic_load_n(&process->timers, __ATOMIC_ACQUIRE);
+    uint32_t id = (uint32_t)argument;
     if (!timers || id >= KERNEL_TIMERS_MAX) return NULL;
     kernel_mutex_lock(&timers->lock);
     if (!timers->posix[id].used) {
@@ -476,6 +480,10 @@ int64_t kernel_sys_timer_create(KernelTask *task, uint64_t clock, uint64_t event
         break;
     default: return -LINUX_EINVAL;
     }
+    // Linux's alarm_timer_create: an alarm wakes the machine, which CAP_WAKE_ALARM alone may ask.
+    if (((int32_t)clock == CLOCK_REALTIME_ALARM_ || (int32_t)clock == CLOCK_BOOTTIME_ALARM_) &&
+        !kernel_cred_capable(kernel_task_cred(task), KERNEL_CAP_WAKE_ALARM))
+        return -LINUX_EPERM;
     KernelTimers *timers = timers_of(process);
     if (!timers) return -LINUX_ENOMEM;
     kernel_mutex_lock(&timers->lock);

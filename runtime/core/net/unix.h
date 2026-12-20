@@ -132,7 +132,7 @@ int kernel_unix_peer_credentials(KernelUnix *unix_view, uint32_t ref, KernelUnix
 // files with its first part; otherwise the caller still owns them. -EAGAIN: *wait is the
 // reference whose wake point tells of room (its own, or a full receiver's).
 int64_t kernel_unix_send(KernelUnix *unix_view, uint32_t ref, const KernelUnixName *to, const KernelUnixIovec *vectors,
-                         size_t count, size_t total, const KernelUnixRight *rights, unsigned right_count,
+                         size_t count, size_t total, const KernelFileRight *rights, unsigned right_count,
                          const KernelUnixSendIdentity *identity, unsigned limit, uint32_t *wait);
 
 // What a receive found besides the bytes.
@@ -154,13 +154,13 @@ typedef struct {
 // this process, a broker hold (to fetch; with MSG_PEEK, still the queue's too). Returns the
 // bytes, 0 at the end, or -EAGAIN (wait for its own point), or the pending error.
 int64_t kernel_unix_receive(KernelUnix *unix_view, uint32_t ref, const KernelUnixIovec *vectors, size_t count,
-                            size_t total, unsigned flags, KernelUnixRight *rights, unsigned capacity,
+                            size_t total, unsigned flags, KernelFileRight *rights, unsigned capacity,
                             const KernelUnixReceived *previous, KernelUnixReceived *out);
 
 // Drops a file the caller got from a receive and cannot install, or that it installed: the receipt
 // of its description goes, and a HANDLE's broker hold unless `hold_taken` (a peek leaves it to the
 // message; a fetch that took it, to the caller).
-void kernel_unix_right_drop(KernelUnix *unix_view, const KernelUnixRight *right, int hold_taken);
+void kernel_unix_right_drop(KernelUnix *unix_view, const KernelFileRight *right, int hold_taken);
 
 // Process `pid` is gone: its holds go, and what only it held closes.
 static inline void kernel_unix_process_gone(KernelUnix *unix_view, int32_t pid) {

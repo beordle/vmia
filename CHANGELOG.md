@@ -16,6 +16,107 @@ The first public development line. Everything below is new to users of this repo
 
 ### Added
 
+- An instance's screen: `vmia run --gui=screen=WxH,wayland=off` (with `headless,` or on the host's
+  window system) gives the guest a framebuffer, `/dev/fb0`, shown in a window of the host's display,
+  and a multi-touch screen, `/dev/input/event0` (evdev, protocol B), that the window's pointer drives,
+  and on a touchscreen each finger. ReDroid 10 draws its UI there through its own gralloc and is
+  operated by tapping and swiping, no adb (`tests/android/run_redroid_shadow.sh` with
+  `VMIA_ANDROID_SCREEN=720x1280`). On Linux (X11, headless), the browser page
+  (`?gui=COMMAND&gui-settings=screen=WxH,wayland=off`: the page's touches are fingers, a finger keeps
+  its slot), Windows (run under wine only) and macOS (compiled only).
+- ReDroid 10 x86-64 boots on the Windows x64 worker to `sys.boot_completed=1`, with a shell through
+  `vmia exec` (run under wine only: `tests/android/run_redroid_windows.sh`, the root one rootfs pack,
+  a 64-bit zygote alone, since the Windows worker runs no 32-bit program). On the way, fixed for every
+  host: `/proc/PID/ns/mnt` of a process an exec's new worker runs is its parent's namespace; and a
+  descriptor of a start-up mount (such as `/dev/null`) or of a mount made at run time reaches a fork
+  child or an exec's new worker after the process mounted something (it was refused, and the child
+  ended); bind mounts of directories of an overlay root's lower layer (`apexd`'s
+  `/system/apex/NAME`); and on Windows, Binder's buffer maps (`mmap` of `/dev/binder` was `EBADF`),
+  a private file mapping at an address not on a 64 KiB boundary maps (ART's `boot.art` was `EACCES`),
+  an instance no longer wedges when a process is killed while it holds the instance's shared lock,
+  a thread that waits on the process table is no longer left asleep when another thread of its
+  process waits too (logd stopped answering), and a thread that unmaps its own stack before it ends
+  (every bionic thread's end) no longer ends its whole process, a fork child is in the mount
+  namespace of the thread that forked (it went back to the instance's first after `unshare`), and a
+  fork child no longer holds every page of its parent's private memory, only those not all zero.
+- Supplementary groups up to Linux's 65536 (`NGROUPS_MAX`), where there were 32: `setgroups`,
+  `getgroups`, `/proc/PID/status`, fork, threads, `execve` and snapshots keep them; more than 65536
+  is `EINVAL`. `/proc/PID/status` shows `Groups:` as Linux does when there are none (a space).
+- `mount -t proc` and `mount -o remount` of a proc mount (and of `/proc`), with Linux's options
+  `hidepid=` (0, 1, 2, 4, or `off`, `noaccess`, `invisible`, `ptraceable`) and `gid=`: other users'
+  processes are unreadable or invisible unless the reader is in that group or may ptrace them; the
+  options show in `/proc/mounts` and `mountinfo`.
+- `/proc/zoneinfo` and `/proc/vmstat`, and `/proc/meminfo` with all of Linux's lines, from the
+  instance's memory (8 GiB in one zone, with Linux's watermarks for that size): Android's lmkd can
+  read free memory when a pressure event comes. `/proc/pressure/memory` (PSI triggers) is there on
+  every engine without a pager of the instance's, the shadow engine's included; nothing in the
+  instance reclaims, so its totals stay 0 and no trigger fires.
+- debugfs's `tracing` directory is tracefs, as Linux's automount makes it: Android 10's atrace
+  (libcutils), which opens only `/sys/kernel/debug/tracing/trace_marker`, finds it.
+- `/proc/PID/root`, the magic link to the process's root directory, as Linux has it: a path
+  through it is resolved from the root, through the mount table.
+- File capabilities (`security.capability`), as Linux has them, on host directories and in-memory
+  file systems: with `--allow-setuid` (without it every mount is `nosuid`) `execve` gives a program
+  the capabilities its file names (`CapPrm`, `CapEff`, `AT_SECURE`; revisions 1 to 3, the revision
+  3 root checked against the user namespace, and `EPERM` when the bounding set withholds one the
+  effective bit relies on); setting them needs `CAP_SETFCAP` and a valid value (v2 or v3); a
+  write, a truncation, an `O_TRUNC` open or a `chown` removes them, and a write by a user without
+  `CAP_FSETID` removes a set-user-ID bit. tmpfs keeps them, overlay copy-up carries them, and a host
+  directory keeps the guest's in vmia's owner record (`user.vmia.owner`), never in the host file's
+  own attribute. ReDroid's surfaceflinger runs with `CAP_SYS_NICE`; `tests/android/unpack_layer.py`
+  carries the image's capabilities, and the boot script passes `--allow-setuid`.
+- `/proc/PID/status` shows Linux's fields in Linux's order, the signal lines (`SigQ`, `SigPnd`,
+  `ShdPnd`, `SigBlk`, `SigIgn`, `SigCgt`), `Umask`, `TracerPid` and `Seccomp` among them, of any
+  process or thread; another process's `maps` and `statm` are readable to whoever ptrace's
+  read check lets look (they were `EACCES`, even to root). A program started with `--user` (or by
+  `vmia exec`) is dumpable, as after an exec, so its own user's processes may read each other.
+- Generic netlink: `NETLINK_GENERIC` sockets and its controller, `nlctrl`, which looks families up
+  by name or id and dumps them, as Linux's; a family the instance does not have (`nl80211`) is
+  `ENOENT`, as on a kernel without it (Android's `wificond` no longer fails to make its socket).
+- Socket diagnostics: `NETLINK_SOCK_DIAG`'s inet_diag lists the instance's TCP and UDP sockets as
+  Linux does (dumps filtered by state, port and filter bytecode, lookups of one socket), for `ss`
+  and Android's `netd`; `SOCK_DESTROY` is refused as on a kernel without `CONFIG_INET_DIAG_DESTROY`.
+  A connected UDP socket bound to the wildcard now reports the address it sends from.
+- iptables: the `nat` table; the `tcp`, `udp`, `icmp`, `icmp6`, `connmark`, `state` and `u32`
+  matches; the `CONNMARK`, `NFLOG`, `TCPMSS` and `REJECT` targets and the DROP verdict, checked as
+  Linux's x_tables checks them, so that `iptables-restore` takes the rules Android's `netd` installs.
+  The rules are counted; DROP and REJECT do not drop traffic, and `nat` translates nothing.
+- `/proc/PID/cmdline` and `environ` read the process's memory as it is now, as Linux does: a
+  program that renames itself by writing over its arguments (Android's zygote, setproctitle) shows
+  the new name to `ps` and `pidof`. `/proc/PID/cgroup` and `/proc/cgroups`.
+- ptrace between IA-32 and x86-64 programs as Linux has it: a 32-bit tracer (Android's
+  crash_dump32) sees registers, words, siginfo and `struct user` in its own layout, GETREGSET is in
+  the tracee's; `struct user` of x86-64 is 928 bytes.
+- Control groups: the `cgroup` (v1), `cgroup2` and `cpuset` file systems as Linux's, one set of
+  hierarchies per instance. `cgroup.procs` and `tasks` list and move processes and threads, an exited
+  process leaves its cgroup at once (Android's init no longer waits 200 ms each time a service ends),
+  cpuset's `cpus` and `mems` follow Linux's rules and bound what `sched_getaffinity` reports (the
+  host does not pin threads); the controllers' other values are kept, not enforced.
+- tracefs with `trace_marker`, `trace` and `tracing_on` (at `/sys/kernel/tracing` and `mount -t
+  tracefs`): Android's atrace markers are recorded instead of failing to open; no events or tracers.
+- The memory controller's event interface of cgroup v1 (`memory.pressure_level`, `memory.oom_control`,
+  `cgroup.event_control`), checked as Linux checks a registration: Android's lmkd now starts and stays up.
+- `reboot(2)`: a power off or halt ends the instance as its init killed by SIGINT (`vmia run`
+  returns 130), a restart as by SIGHUP (129), as a container's runtime reports a reboot inside it;
+  in a PID namespace of the guest's own, only that namespace ends.
+- `syslog(2)` (`dmesg`) and `/proc/kmsg` (Android's logd) read the instance's kernel log as Linux's
+  do: one reader whose reads take the records, `READ_ALL` and the clear, `kernel.dmesg_restrict`.
+- `ioprio_set` and `ioprio_get`: a thread's I/O priority as Linux keeps it (per thread, inherited
+  by new threads and fork children, read back by thread, process group or user).
+- 32-bit x86 (IA-32) Linux programs in an x86-64 instance on the Linux host, as Linux's
+  `IA32_EMULATION` runs them: `int $0x80` system calls with IA-32 numbers and structures converted
+  once in core, IA-32 signal frames and vDSO, TLS through `set_thread_area`; an Android image's
+  32-bit half (`zygote_secondary`, the media services) runs: `modify_ldt` and LDT selectors (32-bit
+  ART's thread register), and ashmem's 32-bit ioctl numbers. Not yet on macOS, Windows or
+  WebAssembly, and a snapshot is refused while one runs (`runtime/refactor/57-ia32.md`).
+- The instance's own system clock: a guest with `CAP_SYS_TIME` sets the wall clock
+  (`clock_settime`, `settimeofday`) and the time zone for every process of its instance, never the
+  host's; an RTC (`/dev/rtc0`, `/sys/class/rtc/rtc0`) with `RTC_RD_TIME` and `RTC_SET_TIME`; the
+  alarm clocks (`CLOCK_REALTIME_ALARM`, `CLOCK_BOOTTIME_ALARM`) read, sleep and take POSIX timers.
+  Snapshots keep what the guest set.
+- `/dev/kmsg` in every instance: the instance's own kernel log ring, written and read with
+  Linux's record format, sequence numbers, `EPIPE` for a reader overtaken and `poll` (Android's
+  `init` and `logd` log there).
 - `vmia run`: unmodified Linux ELF programs as ordinary user processes on Linux x86-64 and Windows
   x64, with no virtual machine and no administrator rights; `--root`, `--upper`, `-v`, `-e`, `-w`,
   `--user`, `-p`, `--egress`, `--cpu`, `--trace` and `--debug gdb=PORT` (a GDB/LLDB server).
@@ -103,10 +204,6 @@ The first public development line. Everything below is new to users of this repo
   `mq_unlink`) shared by all of an instance's processes, the `mqueue` file system and
   `/proc/sys/fs/mqueue`; a blocking `recv` on a netlink socket now waits for a message. A snapshot
   is refused while a queue exists.
-- File capabilities (`security.capability`, v2 and v3) on host directories and in-memory file
-  systems: `execve` gives a program the capabilities its file carries, as Linux's rules do, with
-  `--allow-setuid` (without it every mount is `nosuid`); setting one needs `CAP_SETFCAP`, and
-  `chown`, `truncate` and writes remove it.
 - Device nodes on in-memory file systems: `mknod` of a character or block device with `CAP_MKNOD`;
   `/dev`'s memory devices (null, zero, full, random, urandom) open by their numbers, any other is
   `ENXIO`, and none opens on a `nodev` mount. `mount(MS_REMOUNT)` changes a mount's flags.
@@ -116,6 +213,21 @@ The first public development line. Everything below is new to users of this repo
 
 ### Changed
 
+- The translations kept between runs are held to one budget for the whole cache directory, a tenth
+  of the room its disk has (64 MiB to 4 GiB), instead of 64 MiB a program: the least recently used
+  programs' files go first, and a whole Android system's (about 400 MB) is now kept.
+  `--debug translation-cache-limit=BYTES` fixes the budget.
+
+- An instance whose processes all sleep no longer wakes the host: each process's snapshot thread
+  woke a hundred times a second, which on an idle Android was most of its CPU.
+
+- `vmia stop` keeps the translations the instance shared for the next run of its program, as an
+  instance whose first process exits does (Linux): the first process saves them, then ends as by
+  SIGKILL. A first process that does not end within 10 seconds is killed as before.
+- Binder finds a thread's next work as Linux's driver does, from per-process and per-thread
+  queues, instead of scanning the instance's tables on every read: a round trip between two
+  processes takes about a third of the CPU time it did. One-way calls that waited for a node's
+  previous call now come in the order the earlier buffers were freed, as on Linux.
 - The play.wisp.me page and the installers it serves are deployed from release tags, the same
   version as the archives, no longer from `main`.
 - Threads that use their own AF_UNIX socket pairs, or `pread`/`pwrite` one file, no longer queue
@@ -138,6 +250,32 @@ The first public development line. Everything below is new to users of this repo
   and a snapshot no longer times out waiting for a child forked just before it.
 
 ### Fixed
+
+- Mount namespaces go with the processes in them: before, each `unshare(CLONE_NEWNS)` of a
+  process that then ended kept its namespace for ever, and after about 125 of them no process could
+  make one (`ENOSPC`); Android's Zygote does one for every app it starts, so apps stopped starting.
+- A mount namespace holds 64 mounts made at run time and a process 96 mounts in all (were 32 and
+  48): Android's app namespaces have about 31 before Zygote binds `/storage` into them, and that
+  bind failed with `ENOSPC` now and then.
+- Linux host: a process killed while it was reaping a child (a cgroup's processes killed together)
+  no longer leaves that child alive forever in the process table and in `cgroup.procs`; Android's
+  init no longer waits out its 200 ms retry window after such a kill.
+
+- An overlay root (`--upper`, a rootfs pack written to): `chmod` of `/proc/self/fd/N` for an `O_PATH`
+  descriptor of a directory changes the directory, as bionic's `fchmodat(AT_SYMLINK_NOFOLLOW)` does it
+  (it failed with EBADF, and Android's libprocessgroup could not set up `/acct`).
+- x86-64 guests on Linux: a thread that unmaps its own stack and then exits (Android's bionic
+  `pthread_exit`) no longer crashes vmia; `setpriority(PRIO_PROCESS, tid)` now sets that thread's
+  nice value, as on Linux; an FS- or GS-relative operand with a 32-bit address size (`67` prefix)
+  adds the segment base in full; `mmap` takes a free address hint below vmia's own arena;
+  `vm.mmap_rnd_bits`, `vm.mmap_rnd_compat_bits` and `kernel.randomize_va_space` are there on every
+  host; a thread created without `CLONE_FILES` uses its own descriptor table for `mmap`, `fork`
+  and `exec`.
+- Linux: a fork by a thread with a descriptor table of its own no longer closes, in the child,
+  what only the process's table held as if the parent closed it (Android's debuggerd ended the
+  Binder services of the process it dumped); without `CAP_SYS_NICE` a thread may lower its nice
+  value as far as `RLIMIT_NICE` allows. With these, Android 10 (ReDroid, x86-64) boots to
+  `sys.boot_completed` on the Linux shadow engine.
 
 - On Linux and macOS, a guest thread no longer starves for one of a process's kernel locks while
   another thread lets it go and takes it again in a loop (a thread that mounts and unmounts beside
@@ -175,6 +313,10 @@ The first public development line. Everything below is new to users of this repo
   SIGWINCH the restored terminal sends), could reach the thread before it had its registers, and
   the x86-64 engine then read the state it had not yet set up. A new program's threads had the same
   window, rarely hit.
+- Android's Binder (`/dev/binder`) now carries every kind of file that `SCM_RIGHTS` carries:
+  a transaction that passes `/dev/null`, an eventfd, an epoll or a TCP or UDP socket no longer
+  fails as a whole, so Android's `cmd package list packages </dev/null` no longer ends with
+  "Failed transaction".
 - `mmap` of `/dev/zero` gives anonymous memory, and a mapping the descriptor's access mode does
   not allow (a shared writable mapping of a read-only file, any mapping of a write-only one) fails
   with `EACCES`; a system call's copy past the end of a private file mapping fails with `EFAULT`,

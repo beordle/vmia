@@ -1500,13 +1500,17 @@ int kernel_files_set_cwd_path(KernelFiles *files, KernelPath *path) {
 
 enum { STARTUP_MOUNT_KEY = 0x80000000u };
 
-static uint32_t mount_key(const KernelMount *mount, unsigned index) {
-    return mount->runtime_id ? mount->runtime_id : STARTUP_MOUNT_KEY | (index + 1);
+// A start-up mount's key is its mountinfo id, which every worker of the instance gives it as it
+// builds the same start-up table in the same order (kernel_files_mount), not its place in the
+// table: a run-time mount goes in before the shorter prefixes, so the places move with the mounts
+// a process made, and a worker that took them from another (a fork's or an exec's) has them later.
+static uint32_t mount_key(const KernelMount *mount) {
+    return mount->runtime_id ? mount->runtime_id : STARTUP_MOUNT_KEY | mount->mountinfo_id;
 }
 
 uint32_t kernel_files_mount_key(const KernelFiles *files, const GuestFdResource *file) {
     const KernelMount *mount = kernel_files_file_mount(files, file);
-    return mount && !mount->detached ? mount_key(mount, (unsigned)(mount - files->fs->mounts)) : 0;
+    return mount && !mount->detached ? mount_key(mount) : 0;
 }
 
 uint32_t kernel_files_mount_flags(const KernelFiles *files, const GuestFdResource *file) {
@@ -1524,7 +1528,7 @@ int kernel_files_adopt(const KernelFiles *files, uint32_t key, int64_t handle, u
     const KernelFsContext *context = files->fs;
     for (unsigned i = 0; key && context && i < context->mount_count; ++i) {
         const KernelMount *mount = &context->mounts[i];
-        if (mount_key(mount, i) == key && !mount->detached && mount->ops->adopt)
+        if (mount_key(mount) == key && !mount->detached && mount->ops->adopt)
             return adopted(mount, mount->ops->adopt(mount->fs, handle, kflags, out), out);
     }
     return -LINUX_ENOENT;
@@ -1535,7 +1539,7 @@ int kernel_files_adopt_description(const KernelFiles *files, uint32_t key, Insta
     const KernelFsContext *context = files->fs;
     for (unsigned i = 0; key && context && i < context->mount_count; ++i) {
         const KernelMount *mount = &context->mounts[i];
-        if (mount_key(mount, i) == key && !mount->detached && mount->ops->adopt_description)
+        if (mount_key(mount) == key && !mount->detached && mount->ops->adopt_description)
             return adopted(mount, mount->ops->adopt_description(mount->fs, instance, id, identity, out), out);
     }
     return -LINUX_ESTALE;
@@ -1565,55 +1569,57 @@ static void close_file(GuestFdTable *table, const GuestFileDescription *file) {
         if (guest_fd_file(table, fd) == file) guest_fd_close(table, fd);
 }
 
-// The open file descriptions of `table` whose ops have fork_prepare (`prepare`) or after_fork, each
-// once: sorted by address, a repeat is skipped. NULL without memory. Every fork pays for it twice,
-// so it looks at the descriptors in use only.
-static GuestFileDescription **descriptions_with(const KernelFiles *files, int prepare, size_t *count) {
-    GuestFdTable *table = files->table;
-    GuestFileDescription *cwd = files->fs->cwd_file;
-    size_t used = cwd != NULL;
-    for (int fd = guest_fd_next(table, 0); fd >= 0; fd = guest_fd_next(table, fd + 1)) ++used;
-    size_t cap = used ? used : 1;
+// The open file descriptions of a host process's files whose ops have fork_prepare (`prepare`) or
+// after_fork, each once: sorted by address, a repeat is skipped. `also`, when not NULL, is another
+// set of the same host process's files (a thread's own table and context, kernel_task_files),
+// whose descriptions join `files`': the instance counts a description's holders by host process,
+// not by table. NULL without memory. Every fork pays for it twice, so it looks at the descriptors
+// in use only.
+static GuestFileDescription **descriptions_with(const KernelFiles *files, const KernelFiles *also, int prepare,
+                                                size_t *count) {
+    const KernelFiles *sets[2] = {files, also != files ? also : NULL};
+    size_t cap = 0;
+    for (int set = 0; set < 2 && sets[set]; ++set) {
+        GuestFdTable *table = sets[set]->table;
+        cap += sets[set]->fs->cwd_file != NULL;
+        for (int fd = guest_fd_next(table, 0); fd >= 0; fd = guest_fd_next(table, fd + 1)) ++cap;
+    }
+    if (!cap) cap = 1;
     GuestFileDescription **found = malloc(cap * sizeof(*found));
     if (!found) return NULL;
     size_t total = 0;
-    for (int fd = guest_fd_next(table, 0); fd >= 0; fd = guest_fd_next(table, fd + 1)) {
-        GuestFileDescription *file = guest_fd_acquire(table, fd);
-        if (!file) continue;
-        const GuestFdResource *resource = guest_file_resource(file);
-        const KernelFileOps *ops = resource ? resource->ops : NULL;
-        if (!ops || !(prepare ? ops->fork_prepare != NULL : ops->after_fork != NULL)) {
-            guest_file_release(file);
-            continue;
-        }
-        if (total == cap) {
-            size_t next_cap = cap * 2;
-            GuestFileDescription **grown = realloc(found, next_cap * sizeof(*found));
-            if (!grown) {
+    for (int set = 0; set < 2 && sets[set]; ++set) {
+        GuestFdTable *table = sets[set]->table;
+        GuestFileDescription *cwd = sets[set]->fs->cwd_file;
+        for (int fd = guest_fd_next(table, 0); fd >= 0; fd = guest_fd_next(table, fd + 1)) {
+            GuestFileDescription *file = guest_fd_acquire(table, fd);
+            if (!file) continue;
+            const GuestFdResource *resource = guest_file_resource(file);
+            const KernelFileOps *ops = resource ? resource->ops : NULL;
+            if (!ops || !(prepare ? ops->fork_prepare != NULL : ops->after_fork != NULL) || total == cap) {
+                // The room counted may have gone to descriptors opened since they were counted;
+                // those were opened after the fork began, and are not the child's.
                 guest_file_release(file);
-                for (size_t i = 0; i < total; ++i) guest_file_release(found[i]);
-                free(found);
-                return NULL;
+                continue;
             }
-            found = grown;
-            cap = next_cap;
+            found[total++] = file;
         }
-        found[total++] = file;
-    }
-    if (cwd) {
-        const KernelFileOps *ops = guest_file_resource(cwd)->ops;
-        if (ops && (prepare ? ops->fork_prepare != NULL : ops->after_fork != NULL)) {
-            // The room counted for it may have gone to descriptors opened since they were counted.
-            if (total == cap) {
-                GuestFileDescription **grown = realloc(found, (cap + 1) * sizeof(*found));
-                if (!grown) {
-                    for (size_t i = 0; i < total; ++i) guest_file_release(found[i]);
-                    free(found);
-                    return NULL;
+        if (cwd) {
+            const KernelFileOps *ops = guest_file_resource(cwd)->ops;
+            if (ops && (prepare ? ops->fork_prepare != NULL : ops->after_fork != NULL)) {
+                if (total == cap) {
+                    GuestFileDescription **grown = realloc(found, (cap + 1) * sizeof(*found));
+                    if (!grown) {
+                        for (size_t i = 0; i < total; ++i) guest_file_release(found[i]);
+                        free(found);
+                        return NULL;
+                    }
+                    found = grown;
+                    ++cap;
                 }
-                found = grown;
+                guest_file_retain(cwd); // released with the rest, as a descriptor's
+                found[total++] = cwd;
             }
-            found[total++] = cwd;
         }
     }
     qsort(found, total, sizeof(*found), by_address);
@@ -1626,29 +1632,39 @@ static GuestFileDescription **descriptions_with(const KernelFiles *files, int pr
     return found;
 }
 
+// Rollback must work under memory pressure too: each description of `files` by its first fd.
+static void undo_one_by_one(KernelFiles *files, int32_t child) {
+    GuestFdTable *table = files->table;
+    for (int fd = guest_fd_next(table, 0); fd >= 0; fd = guest_fd_next(table, fd + 1)) {
+        GuestFileDescription *file = guest_fd_acquire(table, fd);
+        if (!file) continue;
+        const GuestFdResource *resource = guest_file_resource(file);
+        if (resource && resource->ops && resource->ops->fork_prepare) {
+            int first = guest_fd_next(table, 0);
+            while (first >= 0 && first < fd && guest_fd_file(table, first) != file)
+                first = guest_fd_next(table, first + 1);
+            if (first == fd) resource->ops->fork_prepare(resource->metadata, child, 1);
+        }
+        guest_file_release(file);
+    }
+    if (files->fs->cwd_file) {
+        const GuestFdResource *cwd = guest_file_resource(files->fs->cwd_file);
+        if (cwd->ops && cwd->ops->fork_prepare) cwd->ops->fork_prepare(cwd->metadata, child, 1);
+    }
+}
+
 int kernel_files_fork_prepare(KernelFiles *files, int32_t child, int undo) {
+    return kernel_files_fork_prepare_with(files, NULL, child, undo);
+}
+
+int kernel_files_fork_prepare_with(KernelFiles *files, KernelFiles *also, int32_t child, int undo) {
     size_t count;
-    GuestFileDescription **found = descriptions_with(files, 1, &count);
+    GuestFileDescription **found = descriptions_with(files, also, 1, &count);
     if (!found) {
         if (!undo) return -LINUX_ENOMEM;
-        // Rollback must work under memory pressure too. Visit each description by its first fd.
-        GuestFdTable *table = files->table;
-        for (int fd = guest_fd_next(table, 0); fd >= 0; fd = guest_fd_next(table, fd + 1)) {
-            GuestFileDescription *file = guest_fd_acquire(table, fd);
-            if (!file) continue;
-            const GuestFdResource *resource = guest_file_resource(file);
-            if (resource && resource->ops && resource->ops->fork_prepare) {
-                int first = guest_fd_next(table, 0);
-                while (first >= 0 && first < fd && guest_fd_file(table, first) != file)
-                    first = guest_fd_next(table, first + 1);
-                if (first == fd) resource->ops->fork_prepare(resource->metadata, child, 1);
-            }
-            guest_file_release(file);
-        }
-        if (files->fs->cwd_file) {
-            const GuestFdResource *cwd = guest_file_resource(files->fs->cwd_file);
-            if (cwd->ops && cwd->ops->fork_prepare) cwd->ops->fork_prepare(cwd->metadata, child, 1);
-        }
+        // A description in both sets is told twice here, which an undo allows.
+        undo_one_by_one(files, child);
+        if (also && also != files) undo_one_by_one(also, child);
         return 0;
     }
     int error = 0;
@@ -1671,32 +1687,45 @@ int kernel_files_fork_prepare(KernelFiles *files, int32_t child, int undo) {
     return error;
 }
 
-void kernel_files_after_fork(KernelFiles *files, int in_child) {
-    GuestFdTable *table = files->table;
-    if (in_child) {
-        guest_fd_table_forked(table); // position locks another thread of the parent held
-        kernel_file_locks_forked();   // table.lock & stack waiters from parent threads
+void kernel_files_after_fork(KernelFiles *files, int in_child) { kernel_files_after_fork_with(files, NULL, in_child); }
+
+// A description that failed after_fork in a child goes from `files`: its descriptors, or its cwd.
+static void forget_in_child(KernelFiles *files, GuestFileDescription *file) {
+    if (file == files->fs->cwd_file) {
+        drop_cwd(files->fs);
+        const KernelMount *mount = root_mount(files->fs);
+        if (mount) kernel_files_set_cwd(files, mount, mount->root, 0);
+    } else {
+        close_file(files->table, file);
     }
+}
+
+void kernel_files_after_fork_with(KernelFiles *files, KernelFiles *also, int in_child) {
+    if (also == files) also = NULL;
+    KernelFiles *sets[2] = {files, also};
+    if (in_child) {
+        for (int set = 0; set < 2 && sets[set]; ++set) {
+            guest_fd_table_forked(sets[set]->table); // position locks another thread of the parent held
+        }
+        kernel_file_locks_forked(); // table.lock & stack waiters from parent threads
+    }
+    // The child is told of every description the parent prepared (kernel_files_fork_prepare_with),
+    // once each: those of the forking thread's own files, which become the process's
+    // (kernel_task_files_become_process), and those of the process's, which the child lets go of.
     size_t count;
-    GuestFileDescription **found = descriptions_with(files, 0, &count);
+    GuestFileDescription **found = descriptions_with(files, also, 0, &count);
     if (found) {
         for (size_t index = 0; index < count; ++index) {
             GuestFileDescription *file = found[index];
             const GuestFdResource *resource = guest_file_resource(file);
-            if (resource->ops->after_fork(resource->metadata, in_child) < 0 && in_child) {
-                if (file == files->fs->cwd_file) {
-                    drop_cwd(files->fs);
-                    const KernelMount *mount = root_mount(files->fs);
-                    if (mount) kernel_files_set_cwd(files, mount, mount->root, 0);
-                } else {
-                    close_file(table, file);
-                }
-            }
+            if (resource->ops->after_fork(resource->metadata, in_child) < 0 && in_child)
+                for (int set = 0; set < 2 && sets[set]; ++set) forget_in_child(sets[set], file);
         }
         for (size_t i = 0; i < count; ++i) guest_file_release(found[i]);
         free(found);
     }
-    if (in_child) guest_fd_close_on_fork(table);
+    if (in_child)
+        for (int set = 0; set < 2 && sets[set]; ++set) guest_fd_close_on_fork(sets[set]->table);
 }
 
 // The absolute guest path of `file` when `mount`'s file system describes it: the mount's prefix,

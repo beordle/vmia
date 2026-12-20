@@ -374,6 +374,98 @@ int guest_vdso_build(void *page, size_t page_size, GuestMachine machine, uint32_
     return 0;
 }
 
+// ---- IA-32 (refactor/57-ia32.md) -------------------------------------------------------------
+//
+// An ELF32 shared object with one PT_LOAD over the page, a SysV hash and no symbol versions (the
+// loaders of bionic, glibc and musl look symbols up without them). Each function is a 32-byte slot:
+// the cdecl clock functions load their two arguments into ebx and ecx and keep ebx, as Linux's
+// vdso32 fallbacks do.
+typedef struct { uint8_t ident[16]; uint16_t type, machine; uint32_t version, entry, phoff, shoff, flags;
+                 uint16_t ehsize, phentsize, phnum, shentsize, shnum, shstrndx; } Ia32Header;
+typedef struct { uint32_t type, offset, vaddr, paddr, filesz, memsz, flags, align; } Ia32Program;
+typedef struct { uint32_t name, value, size; uint8_t info, other; uint16_t shndx; } Ia32Symbol;
+typedef struct { int32_t tag; uint32_t value; } Ia32Dynamic;
+enum { IA32_EXPORTS = 8, IA32_SLOT = 32 };
+typedef struct {
+    Ia32Header header;
+    Ia32Program program[2];
+    Ia32Dynamic dynamic[7];
+    uint32_t hash[2 + 1 + 1 + IA32_EXPORTS]; // nbucket, nchain, the one bucket, the chain
+    Ia32Symbol symbols[1 + IA32_EXPORTS];
+    char strings[256];
+    _Alignas(32) unsigned char code[IA32_EXPORTS][IA32_SLOT];
+} VdsoIa32;
+_Static_assert(sizeof(Ia32Header) == 52 && sizeof(Ia32Program) == 32 && sizeof(Ia32Symbol) == 16,
+               "ELF32 layouts");
+_Static_assert(sizeof(VdsoIa32) <= 4096, "the IA-32 vDSO fits a page");
+enum { IA32_VSYSCALL, IA32_SIGRETURN, IA32_RT_SIGRETURN };
+
+int guest_vdso_build_ia32(void *page, size_t page_size) {
+    if (page_size < sizeof(VdsoIa32)) return -1;
+    memset(page, 0, sizeof(VdsoIa32));
+    VdsoIa32 *elf = page;
+#define AT(member) (uint32_t)offsetof(VdsoIa32, member)
+    elf->header = (Ia32Header){.ident = {0x7f, 'E', 'L', 'F', 1, 1, 1}, .type = ELF_DYN, .machine = 3,
+        .version = 1, .phoff = AT(program), .ehsize = sizeof(Ia32Header), .phentsize = sizeof(Ia32Program),
+        .phnum = 2, .shentsize = 40};
+    elf->program[0] = (Ia32Program){.type = PT_LOAD, .filesz = sizeof(VdsoIa32), .memsz = sizeof(VdsoIa32),
+        .flags = GUEST_READ | GUEST_EXEC, .align = (uint32_t)page_size};
+    elf->program[1] = (Ia32Program){.type = PT_DYNAMIC, .offset = AT(dynamic), .vaddr = AT(dynamic),
+        .paddr = AT(dynamic), .filesz = sizeof(elf->dynamic), .memsz = sizeof(elf->dynamic),
+        .flags = GUEST_READ, .align = 4};
+    static const char *const names[IA32_EXPORTS] = {"__kernel_vsyscall", "__kernel_sigreturn",
+        "__kernel_rt_sigreturn", "__vdso_clock_gettime", "__vdso_gettimeofday", "__vdso_time",
+        "__vdso_clock_getres", "__vdso_clock_gettime64"};
+    // IA-32's numbers: clock_gettime, gettimeofday, time, clock_getres, clock_gettime64.
+    static const uint32_t calls[IA32_EXPORTS] = {0, 0, 0, 265, 78, 13, 266, 403};
+    static const unsigned char vsyscall[] = {0xcd, 0x80, 0xc3};                        // int $0x80; ret
+    static const unsigned char sigreturn[] = {0x58, 0xb8, 119, 0, 0, 0, 0xcd, 0x80};   // pop eax; mov $119,eax; int $0x80
+    static const unsigned char rt_sigreturn[] = {0xb8, 173, 0, 0, 0, 0xcd, 0x80};      // mov $173,eax; int $0x80
+    size_t strings = 1;
+    uint32_t soname = add_string(elf->strings, &strings, "linux-gate.so.1");
+    elf->hash[0] = 1;
+    elf->hash[1] = 1 + IA32_EXPORTS;
+    elf->hash[2] = 1;
+    for (size_t i = 0; i < IA32_EXPORTS; ++i) {
+        unsigned char *slot = elf->code[i];
+        size_t size;
+        if (i == IA32_VSYSCALL) {
+            memcpy(slot, vsyscall, size = sizeof(vsyscall));
+        } else if (i == IA32_SIGRETURN) {
+            memcpy(slot, sigreturn, size = sizeof(sigreturn));
+        } else if (i == IA32_RT_SIGRETURN) {
+            memcpy(slot, rt_sigreturn, size = sizeof(rt_sigreturn));
+        } else {
+            // push ebx; mov 8(esp),ebx; mov 12(esp),ecx; mov $nr,eax; int $0x80; pop ebx; ret
+            unsigned char call[] = {0x53, 0x8b, 0x5c, 0x24, 0x08, 0x8b, 0x4c, 0x24, 0x0c,
+                                    0xb8, 0, 0, 0, 0, 0xcd, 0x80, 0x5b, 0xc3};
+            memcpy(call + 10, &calls[i], sizeof(calls[i]));
+            memcpy(slot, call, size = sizeof(call));
+        }
+        elf->symbols[i + 1] = (Ia32Symbol){.name = add_string(elf->strings, &strings, names[i]),
+            .value = AT(code) + (uint32_t)(i * IA32_SLOT), .size = (uint32_t)size, .info = 0x12, .shndx = 1};
+        elf->hash[3 + 1 + i] = i + 1 == IA32_EXPORTS ? 0 : (uint32_t)i + 2;
+    }
+    const Ia32Dynamic dynamic[] = {{DT_HASH, AT(hash)}, {DT_STRTAB, AT(strings)}, {DT_STRSZ, (uint32_t)strings},
+        {DT_SYMTAB, AT(symbols)}, {DT_SYMENT, sizeof(Ia32Symbol)}, {DT_SONAME, soname}, {DT_NULL, 0}};
+    _Static_assert(sizeof(dynamic) == sizeof(elf->dynamic), "IA-32 vDSO dynamic entries");
+    memcpy(elf->dynamic, dynamic, sizeof(dynamic));
+    return 0;
+}
+
+GuestAddress guest_vdso_ia32_entry(GuestAddress base) {
+    return (GuestAddress){base.value + AT(code) + IA32_VSYSCALL * IA32_SLOT};
+}
+
+GuestAddress guest_vdso_ia32_sigreturn(GuestAddress base) {
+    return (GuestAddress){base.value + AT(code) + IA32_SIGRETURN * IA32_SLOT};
+}
+
+GuestAddress guest_vdso_ia32_rt_sigreturn(GuestAddress base) {
+    return (GuestAddress){base.value + AT(code) + IA32_RT_SIGRETURN * IA32_SLOT};
+}
+#undef AT
+
 void guest_vdso_set_clock(void *page, uint64_t freq_hz, uint64_t base_cnt,
                           uint64_t mono_ns, uint64_t rt_ns) {
     if (!page || !freq_hz) return;
@@ -438,6 +530,9 @@ static struct {
     // (RDTSC) costs a dozen, and finds the refresh late by at most the clock's tick (1-4 ms on
     // Linux, 15.6 ms on Windows), against intervals of 1-64 ms.
     _Atomic int64_t due;
+    // The instance's wall clock as of the page's realtime offset (KernelClockWall.generation): a
+    // change the guest made is due at once.
+    uint32_t wall_generation;
 } keeper;
 
 static uint64_t scale(uint64_t counts, uint64_t mult) {
@@ -579,7 +674,8 @@ static void refresh(void) {
     uint64_t count = 0;
     int64_t host_ns = 0;
     sample(&count, &host_ns);
-    int64_t realtime_ns = host_clock_realtime_ns();
+    keeper.wall_generation = atomic_load(&kernel_clock_wall()->generation);
+    int64_t realtime_ns = kernel_clock_realtime_ns();
     if (!keeper.sampled) {
         keeper.sampled = 1;
         keeper.first_count = count;
@@ -639,8 +735,15 @@ void guest_vdso_clock_attach(const MmSpace *space, KernelRwLock *lock, GuestAddr
 
 void guest_vdso_clock_tick(void) {
     if (!__atomic_load_n(&keeper.base, __ATOMIC_RELAXED)) return;
-    if (host_clock_coarse_ns() < atomic_load_explicit(&keeper.due, memory_order_relaxed)) return;
+    if (host_clock_coarse_ns() < atomic_load_explicit(&keeper.due, memory_order_relaxed) &&
+        atomic_load_explicit(&kernel_clock_wall()->generation, memory_order_relaxed) == keeper.wall_generation)
+        return;
     refresh();
+}
+
+void guest_vdso_clock_changed(void) {
+    atomic_store_explicit(&keeper.due, 0, memory_order_relaxed);
+    guest_vdso_clock_tick();
 }
 
 void guest_vdso_clock_forked(void) {

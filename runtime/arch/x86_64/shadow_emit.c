@@ -1275,8 +1275,50 @@ static void emit_segment_base(X86Emit *e, const X86Decoded *d, unsigned reg) {
     else emit_load_mem_disp8(e, reg, reg, X86_FS_BASE);
 }
 
+// An FS or GS operand with an address-size prefix (67): the offset, base + index * scale + disp, is
+// cut to 32 bits, and the segment's base is added to it whole, as the CPU adds it (ART's
+// Thread::InitCpu reads gs:[eax]). tmp2 = the offset (emit_operand_lea keeps the 67), tmp = the base
+// + it, and the instruction addresses [tmp] alone, without the 67. The guest's RSP as the base in
+// a guest window, a host address there, is not taken back to the guest's: no compiler emits it.
+static void emit_segment_rewritten32(X86Emit *e, const unsigned char *raw, const X86Decoded *d,
+                                     uint64_t guest_next_rip) {
+    uint32_t avoid = named_gprs(d);
+    unsigned tmp = pick_free_tmp(avoid, can_use_r8_r15(d));
+    unsigned tmp2 = pick_free_tmp(avoid | 1u << tmp, 1);
+    int chunks = x86_window_by_delta(e);
+    Scratch s = emit_scratch_save(e, d, tmp, (int)tmp2, 0);
+    if (d->is_rip_rel) {
+        int32_t disp32;
+        memcpy(&disp32, raw + d->disp_pos, 4);
+        emit_movabs(e, tmp2, (uint32_t)(guest_next_rip + (uint64_t)(int64_t)disp32));
+    } else {
+        emit_operand_lea(e, raw, d, tmp2, mem_base(d));
+    }
+    emit_load_thread_state(e, tmp);
+    emit_segment_base(e, d, tmp);
+    emit_lea_add(e, tmp, tmp2);
+    if (chunks) { // tmp is a guest address: its chunk's delta makes it the host's
+        emit_mov_rr(e, tmp2, tmp);
+        x86_window_chunk_index(e, tmp2);
+        emit_scratch_fixup(e, &s, 1);
+        x86_window_chunk_load(e, tmp2, 0);
+        emit_lea_add(e, tmp, tmp2);
+    }
+    emit_scratch_restore2(e, &s);
+    emit_scratch_fixup(e, &s, 0);
+    if (e->window == X86_WINDOW_LINEAR) eb(e, 0x65u); // the address in `tmp` is the guest's
+    int emitted = x86_window_emit_operand(e, raw, d, tmp, -1, 0, X86_OPERAND_NONE, 0);
+    assert(emitted); // tmp is r8 to r15 only where the instruction may have a REX, and it got shorter
+    (void)emitted;
+    emit_scratch_restore(e, &s, rsp_change(d));
+}
+
 static void emit_segment_rewritten(X86Emit *e, const unsigned char *raw, const X86Decoded *d,
                                    uint64_t guest_next_rip) {
+    if (d->has_67 && !(e->window && mem_base(d) == 4)) {
+        emit_segment_rewritten32(e, raw, d, guest_next_rip);
+        return;
+    }
     // Fast path: mov r64, fs:[disp32]  (64 48/4C 8B [mod=0,rm=4] 25 [disp32])
     if (!x86_window_by_delta(e) && d->map == 0 && d->opcode == 0x8bu && d->has_rex && (d->ext & 8u) &&
         d->has_modrm && (d->modrm >> 6) == 0 && (d->modrm & 7u) == 4 &&

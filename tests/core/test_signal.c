@@ -610,7 +610,7 @@ static void check_arrival_and_sending(KernelTask *task) {
     KernelProcessTable *table = &local.processes;
     table->records->last = 99;
     CHECK_EQ(kernel_ptable_add_process(table, 0, 0, SIGCHLD_, 1, 0, NULL), 100);
-    CHECK_EQ(kernel_ptable_add_thread(table, 100, 2), 101);
+    CHECK_EQ(kernel_ptable_add_thread(table, 100, 0, 2), 101);
     table->self = 100;
     table->ring = record_ring;
     process.pid = 100;
@@ -779,7 +779,7 @@ static void check_child_mailbox(void) {
     KernelProcessTable table;
     kernel_ptable_attach(&table, records, &mailbox_host, NULL);
     CHECK_EQ(kernel_ptable_add_process(&table, 1, 0, SIGCHLD_, 500, 500, NULL), 1);
-    int32_t forker = kernel_ptable_add_thread(&table, 1, 501);
+    int32_t forker = kernel_ptable_add_thread(&table, 1, 0, 501);
     KernelProcess parent = {.machine = GUEST_X86_64, .memory = &memory, .abi = &guest_abi_x86_64,
                             .host = &interrupting_host, .pid = 1};
     KernelTask leader = {.process = &parent, .tid = 1}, other = {.process = &parent, .tid = forker};

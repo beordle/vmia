@@ -25,6 +25,8 @@ int kernel_unix_socketpair_files(KernelUnix *view, GuestFdTable *files, uint32_t
 // Whether `resource` is an AF_UNIX socket of this module, with its endpoint and status flags.
 int kernel_unix_file(const GuestFdResource *resource, uint32_t *ref, unsigned *open_flags);
 int kernel_unix_is_dgram(const GuestFdResource *resource);
+// The view an AF_UNIX socket of this module is a file of; NULL for any other file.
+KernelUnix *kernel_unix_file_view(const GuestFdResource *resource);
 // An open file of endpoint `ref`, which this process already holds (a Windows fork child's copy
 // of its parent's, whose hold the parent took for it before it ran).
 int kernel_unix_file_adopt(KernelUnix *view, uint32_t ref, unsigned open_flags, GuestFdResource *out);
