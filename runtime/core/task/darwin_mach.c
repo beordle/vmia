@@ -3815,6 +3815,89 @@ static int darwin_host_info_rpc(KernelTask *task, const DarwinHost *darwin, uint
     return guest_copy_out(memory, receive_address, &reply, size + 8) ? DARWIN_KERN_INVALID_ADDRESS : 0;
 }
 
+// mach_host.defs 204: host_processor_info(host, flavor, &out_processor_count, &out_processor_info, &cnt)
+static int darwin_host_processor_info_rpc(KernelTask *task, const DarwinHost *darwin, uint64_t send_address,
+                                          uint64_t receive_address, uint32_t local, uint32_t sent, uint32_t capacity) {
+    const GuestMemory *memory = task->process->memory;
+    struct {
+        DarwinMachHeader header;
+        uint8_t ndr[8];
+        int32_t flavor;
+    } request;
+    if (sent != sizeof(request) || capacity < 68u) return DARWIN_KERN_INVALID_ARGUMENT;
+    if (guest_copy_in(memory, send_address, &request, sizeof(request))) return DARWIN_KERN_INVALID_ADDRESS;
+    uint32_t words_per_cpu = 0;
+    if (request.flavor == 1) words_per_cpu = 5u;      // PROCESSOR_BASIC_INFO
+    else if (request.flavor == 2) words_per_cpu = 4u; // PROCESSOR_CPU_LOAD_INFO
+    else return DARWIN_KERN_INVALID_ARGUMENT;
+
+    uint32_t ncpus = 4u;
+    int32_t basic[12] = {0};
+    if (darwin && darwin->read_host_info && darwin->read_host_info(1, basic) == 0 && basic[1] > 0) {
+        ncpus = (uint32_t)basic[1];
+        if (ncpus > 64u) ncpus = 64u;
+    }
+    uint32_t total_words = ncpus * words_per_cpu;
+    uint32_t data_bytes = total_words * (uint32_t)sizeof(int32_t);
+    int32_t data[64 * 5];
+    memset(data, 0, data_bytes);
+    static _Atomic uint32_t cpu_sample_seq = 0;
+    uint32_t seq = (request.flavor == 2)
+                       ? (atomic_fetch_add_explicit(&cpu_sample_seq, 1u, memory_order_relaxed) + 1u)
+                       : 0u;
+    for (uint32_t i = 0; i < ncpus; ++i) {
+        int32_t *p = &data[i * words_per_cpu];
+        if (request.flavor == 1) {
+            p[0] = basic[3] ? basic[3] : 0x0100000C; // CPU_TYPE_ARM64
+            p[1] = basic[4] ? basic[4] : 2;          // CPU_SUBTYPE_ARM64E
+            p[2] = 1;                                // running
+            p[3] = (int32_t)i;                       // slot_num
+            p[4] = (i == 0) ? 1 : 0;                 // is_master
+        } else {
+            p[0] = (int32_t)(seq * 100u); // CPU_STATE_USER (~10%)
+            p[1] = (int32_t)(seq * 50u);  // CPU_STATE_SYSTEM (~5%)
+            p[2] = (int32_t)(seq * 850u); // CPU_STATE_IDLE (~85%)
+            p[3] = 0;                     // CPU_STATE_NICE
+        }
+    }
+    uint64_t map_size = ((uint64_t)data_bytes + memory->page_size - 1u) & ~(uint64_t)(memory->page_size - 1u);
+    GuestSyscall map = {.number = 222, .args = {0, map_size, DARWIN_PROT_DEFAULT,
+                                                2 | LINUX_MAP_ANONYMOUS, UINT64_MAX, 0}};
+    int64_t mapped = kernel_darwin_linux_syscall(task, &map).value;
+    if (mapped < 0) return DARWIN_KERN_NO_SPACE;
+    if (guest_copy_out(memory, (uint64_t)mapped, data, data_bytes)) {
+        darwin_mach_unmap(task, (uint64_t)mapped, map_size);
+        return DARWIN_KERN_INVALID_ADDRESS;
+    }
+    unsigned char reply[68];
+    memset(reply, 0, sizeof(reply));
+    DarwinMachHeader hdr = {
+        .bits = 0x80000000u | (18u << 8),
+        .size = 60u,
+        .local_port = local,
+        .id = 304,
+    };
+    uint32_t desc_cnt = 1u;
+    DarwinMachOolDescriptor ool = {
+        .address = (uint64_t)mapped,
+        .deallocate = 0,
+        .copy = 1, // MACH_MSG_VIRTUAL_COPY
+        .pad = 0,
+        .type = 1, // MACH_MSG_OOL_DESCRIPTOR
+        .size = data_bytes,
+    };
+    uint8_t ndr[8] = {0, 0, 0, 0, 1, 0, 0, 0};
+    uint32_t trailer_size = 8u;
+    memcpy(reply + 0, &hdr, 24);
+    memcpy(reply + 24, &desc_cnt, 4);
+    memcpy(reply + 28, &ool, 16);
+    memcpy(reply + 44, ndr, 8);
+    memcpy(reply + 52, &ncpus, 4);
+    memcpy(reply + 56, &total_words, 4);
+    memcpy(reply + 64, &trailer_size, 4);
+    return guest_copy_out(memory, receive_address, reply, sizeof(reply)) ? DARWIN_KERN_INVALID_ADDRESS : 0;
+}
+
 // mach_host.defs 216 and 219 share a request format. The host chooses
 // the revision based on the word count (not the receive buffer size).
 static int darwin_host_statistics_rpc(const GuestMemory *memory, const DarwinHost *darwin,
@@ -5220,6 +5303,8 @@ int darwin_mach_rpc(KernelTask *task, const DarwinHost *darwin, const uint64_t a
     if (destination == DARWIN_HOST_SELF && state->host_refs) {
         if (id == DARWIN_IO_MAIN_PORT) return darwin_iokit_rpc(task, darwin, NULL, args[0], local, id, sent, capacity);
         if (id == 200) return darwin_host_info_rpc(task, darwin, send_address, receive_address, local, sent, capacity);
+        if (id == 204)
+            return darwin_host_processor_info_rpc(task, darwin, send_address, receive_address, local, sent, capacity);
         if (id == 217)
             return darwin_calendar_rpc(task, send_address, receive_address, local, sent, capacity);
         if (id == 216 || id == 219)
