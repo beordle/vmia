@@ -17,6 +17,7 @@
 #include <dirent.h>
 #include <sys/ipc.h>
 #include <sys/msg.h>
+#include <sys/stat.h>
 #include <sys/sem.h>
 #include <sys/shm.h>
 #include <sys/mman.h>
@@ -97,6 +98,7 @@ static void files(void) {
     path(name, sizeof(name), "file");
     int fd = open(name, O_RDWR | O_CREAT | O_TRUNC, 0640);
     check(fd >= 0, "open");
+    check(fchmod(fd, 0640) == 0, "fchmod: the mode whatever the umask");
     check(write(fd, "0123456789", 10) == 10, "write");
 
     stat64_t s64;

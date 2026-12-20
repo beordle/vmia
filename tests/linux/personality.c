@@ -2,6 +2,7 @@
 // "personality"): the execution domain is the process's, kept by a child and by exec, and
 // PER_LINUX32 makes uname's machine i686.
 #define _GNU_SOURCE
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -57,7 +58,9 @@ int main(int argc, char **argv) {
     personality(old);
     check(machine_is("x86_64") && personality(0xffffffff) == old, "personality: back to PER_LINUX");
     check(syscall(SYS_arch_prctl, 0x1011, 0) == 1, "arch_prctl: ARCH_GET_CPUID");
-    check(syscall(SYS_arch_prctl, 0x1012, 1) == 0, "arch_prctl: ARCH_SET_CPUID 1");
+    // Linux answers ENODEV, even to leave CPUID enabled, on a CPU without CPUID faulting.
+    long set = syscall(SYS_arch_prctl, 0x1012, 1);
+    check(set == 0 || (set == -1 && errno == ENODEV), "arch_prctl: ARCH_SET_CPUID 1, or ENODEV without CPUID faulting");
     printf(failures ? "FAILED %d\n" : "PASSED\n", failures);
     return failures != 0;
 }

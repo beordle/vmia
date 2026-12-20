@@ -202,7 +202,9 @@ int main(void) {
     char line[64];
     check(field(text, "Umask", line, sizeof(line)) && !strcmp(line, "0022"), "status: Umask");
     check(field(text, "TracerPid", line, sizeof(line)) && !strcmp(line, "0"), "status: TracerPid 0");
-    check(field(text, "Seccomp", line, sizeof(line)) && !strcmp(line, "0"), "status: Seccomp 0");
+    // A process inherits its parent's filters, and a CI runner's service may run under one: a mode.
+    check(field(text, "Seccomp", line, sizeof(line)) && line[0] >= '0' && line[0] <= '2' && !line[1],
+          "status: Seccomp, a mode");
     // stat's fields 31 to 34: the first 31 signals of the same masks, the thread's pending.
     got = slurp("/proc/self/stat", text, sizeof(text));
     const unsigned long long low = 0x7fffffff;
