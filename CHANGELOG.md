@@ -247,6 +247,10 @@ The first public development line. Everything below is new to users of this repo
 
 ### Fixed
 
+- A process that changed its uid reads its own `/proc/self/fd/N` again, as Linux lets it
+  (`proc_fd_permission`); Android's linker failed to name each library it loaded in zygote and
+  surfaceflinger. A FUSE file system without `default_permissions` no longer checks search
+  permission on a lookup, as Linux does not.
 - AArch64 programs on an x86-64 Linux host (the cross path) run every floating-point, Advanced
   SIMD, AES, SHA-1, SHA-256, PMULL and CRC32 instruction the guest's CPU model advertises: before,
   some 350 kinds of them (`UADDLV`, `SHLL`, the narrowing and saturating shifts, `FCVTN`, `FRECPE`,

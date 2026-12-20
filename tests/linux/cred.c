@@ -66,6 +66,7 @@
 //                        whiteout 0:0
 
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
@@ -209,6 +210,36 @@ static int child_setuid_drops(const char *unused) {
     Caps caps;
     if (get_caps(0, &caps) || caps.effective || caps.permitted) return 7;
     if (getuid() != 1000 || geteuid() != 1000 || getgid() != 1000 || getegid() != 1000) return 8;
+    return 0;
+}
+
+// A change of identity leaves the process not dumpable, its /proc directory's files root's and its
+// fd directory (0500) closed to its new uid by mode. Linux's proc_fd_permission still lets a
+// process into its own fd directory (bionic's linker reads /proc/self/fd/N for a library's path
+// after zygote and surfaceflinger have changed uid), but not into another process's.
+static int child_own_fds_after_setuid(const char *unused) {
+    (void)unused;
+    int fd = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return 1;
+    char path[64], target[256];
+    if (setgroups(0, NULL) || setresgid(1000, 1000, 1000) || setresuid(1000, 1000, 1000)) return 2;
+    if (prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) != 0) return 3;
+    struct stat status;
+    if (stat("/proc/self/fd", &status) || status.st_uid != 0 || (status.st_mode & 0777) != 0500) return 4;
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+    ssize_t length = readlink(path, target, sizeof(target) - 1);
+    if (length <= 0) return 5;
+    target[length] = 0;
+    if (strcmp(target, "/")) return 6;
+    DIR *own = opendir("/proc/self/fd");
+    if (!own) return 7;
+    closedir(own);
+    snprintf(path, sizeof(path), "/proc/%d/fd/0", (int)getppid());
+    errno = 0;
+    if (readlink(path, target, sizeof(target)) != -1 || errno != EACCES) return 8;
+    snprintf(path, sizeof(path), "/proc/%d/fd", (int)getppid());
+    errno = 0;
+    if (opendir(path) || errno != EACCES) return 9;
     return 0;
 }
 
@@ -437,6 +468,7 @@ static int run_root(const char *where) {
     in_child("keepcaps", child_keepcaps, NULL);
     in_child("setuid-drops", child_setuid_drops, NULL);
     in_child("setfsuid", child_fsuid, NULL);
+    in_child("own-fds-after-setuid", child_own_fds_after_setuid, NULL);
     in_child("capset", child_capset, NULL);
     in_child("bounding-set", child_bounding, NULL);
     in_child("setgroups", child_groups, NULL);
