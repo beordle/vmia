@@ -320,8 +320,13 @@ tmpfs reaps a regular description's inode and directory entry references on its 
 **Limits.** Per user, as Linux's `too_many_unix_fds`: an unprivileged sender whose user already
 has more rights in flight than its soft `RLIMIT_NOFILE` gets `ETOOMANYREFS`. The message's own
 rights are counted after the check, so a sender at a soft limit of 0 still sends one message, and
-one at 1 sends two rights in one message (`attach_rights`; `tests/linux/nofile_inherit.c`,
-`rights`).
+one at 1 sends two rights in one message (`attach_rights`). The count is per user within the
+instance (`users` of the area): Linux's is per user on the whole machine, so natively
+`tests/linux/nofile_inherit.c` (`rights`) cannot assume nothing else is in flight. It finds the
+lowest soft limit at which one right goes, then 126 above it sends 253 rights in one message and
+wants one more refused; under vmia it is run with `alone`, which also wants that lowest limit to
+be 0 (the instance's other processes have none in flight). The exact boundary is also pinned by
+`tests/core/test_unix.c`.
 
 **Cycles.** An endpoint with no holder and rights in flight is a candidate. Whenever an
 endpoint's last holder goes while any endpoint right is in flight, the area is collected as

@@ -1199,8 +1199,10 @@ fi
 # instance's first process's soft limit in its table, whatever getrlimit said, and prlimit on another
 # process changed what getrlimit said alone; prlimit on a thread's id (another process's second
 # thread, the caller's own) said ESRCH (refactor/03-files.md, "描述符表有多大"). An unprivileged
-# process at {0, 0} could send no descriptor over SCM_RIGHTS (its `rights`). Check V runs it in
-# vmia.wasm too.
+# process at {0, 0} could send no descriptor over SCM_RIGHTS (its `rights`). Linux counts what is in
+# flight per user, every process of the user's on the machine at once: natively the test finds the
+# lowest soft limit that takes one descriptor and checks relative to it; an instance counts its own
+# alone, so under vmia `alone` also wants that lowest limit to be 0. Check V runs it in vmia.wasm too.
 if ! { selected nofile_inherit-native || selected shadow-nofile_inherit || selected shadow-nofile_inherit-window; }; then
     :
 elif "$out/nofile_inherit" | grep -q '^nofile_inherit skipped'; then
@@ -1208,9 +1210,9 @@ elif "$out/nofile_inherit" | grep -q '^nofile_inherit skipped'; then
 else
     expect nofile_inherit-native 0 "$out/nofile_inherit"
     expect_line nofile_inherit-native stdout "nofile_inherit ok"
-    expect shadow-nofile_inherit 0 $run --root / "$out/nofile_inherit"
+    expect shadow-nofile_inherit 0 $run --root / "$out/nofile_inherit" alone
     expect_line shadow-nofile_inherit stdout "nofile_inherit ok"
-    expect shadow-nofile_inherit-window 0 $run --debug window=chunked --root / "$out/nofile_inherit"
+    expect shadow-nofile_inherit-window 0 $run --debug window=chunked --root / "$out/nofile_inherit" alone
     expect_line shadow-nofile_inherit-window stdout "nofile_inherit ok"
 fi
 # Thousands of memfds sent with SCM_RIGHTS to a child that maps each shared, as Wine's server sends
