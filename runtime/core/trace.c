@@ -30,6 +30,9 @@ struct KernelSyscallStats {
     GuestMachine machine;
     uint32_t calls[STATS_CALLS];
     uint64_t ns[STATS_CALLS];
+    uint64_t max_ns[STATS_CALLS];
+    // Waits of the calls for the process's address-space lock (kernel_lock_acquire), from 1 us.
+    uint64_t mm_waits, mm_wait_ns;
 };
 
 void linux_syscall_stats_set(int64_t period_ns) {
@@ -56,9 +59,13 @@ static void stats_print(const KernelTask *task, GuestMachine machine, KernelSysc
         shown[count] = best;
         unsigned category;
         if (n > 0 && (size_t)n < sizeof(line))
-            n += snprintf(line + n, sizeof(line) - (size_t)n, " %s %u %.1fms", linux_syscall_name(machine, best, &category),
-                          s->calls[best], (double)s->ns[best] / 1e6);
+            n += snprintf(line + n, sizeof(line) - (size_t)n, " %s %u %.1fms (max %.2f)",
+                          linux_syscall_name(machine, best, &category), s->calls[best], (double)s->ns[best] / 1e6,
+                          (double)s->max_ns[best] / 1e6);
     }
+    if (s->mm_waits && n > 0 && (size_t)n < sizeof(line))
+        n += snprintf(line + n, sizeof(line) - (size_t)n, "; mm lock waits %llu %.1fms", (unsigned long long)s->mm_waits,
+                      (double)s->mm_wait_ns / 1e6);
     // How its process was woken from other processes: by the relay (fan-outs), or directly.
     KernelWake *wake = task->process && task->process->instance ? task->process->instance->wake : NULL;
     int bell = wake && wake->area ? atomic_load(&wake->doorbell) : -1;
@@ -87,11 +94,19 @@ void linux_syscall_stats_note(KernelTask *task, GuestMachine machine, uint64_t n
     s->machine = machine;
     ++s->calls[slot];
     s->ns[slot] += ns > 0 ? (uint64_t)ns : 0;
+    if (ns > 0 && (uint64_t)ns > s->max_ns[slot]) s->max_ns[slot] = (uint64_t)ns;
     ++s->total;
     if (now - s->since < period) return;
     stats_print(task, machine, s, now);
     memset(s, 0, sizeof(*s));
     s->since = now;
+}
+
+void linux_syscall_stats_mm_wait(KernelTask *task, int64_t ns) {
+    KernelSyscallStats *s = task->syscall_stats;
+    if (!s || ns < 1000) return;
+    ++s->mm_waits;
+    s->mm_wait_ns += (uint64_t)ns;
 }
 
 void linux_syscall_stats_release(KernelTask *task) {
