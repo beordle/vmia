@@ -203,7 +203,7 @@ static inline int posix_direct_shard_attach(PosixDirectShard *shard, int fd) {
     shard->pending[shard->pending_count++] = fd;
     pthread_mutex_unlock(&shard->lock);
     char b = 1;
-    (void)write(shard->wake[1], &b, 1);
+    if (write(shard->wake[1], &b, 1) < 0) {}
     return 0;
 }
 
@@ -213,7 +213,7 @@ static inline void posix_direct_shard_stop(PosixDirectShard *shard) {
     shard->stop = 1;
     pthread_mutex_unlock(&shard->lock);
     char b = 1;
-    (void)write(shard->wake[1], &b, 1);
+    if (write(shard->wake[1], &b, 1) < 0) {}
     pthread_join(shard->thread, NULL);
     for (size_t i = 0; i < shard->pending_count; ++i) close(shard->pending[i]);
     shard->pending_count = 0;
