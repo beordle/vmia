@@ -94,6 +94,7 @@ typedef enum {
     AIR_OP_RET = 16,
     AIR_OP_PHI = 17,
     AIR_OP_UNOP = 18,
+    AIR_OP_SWITCH = 19,
 } AirOpcode;
 
 typedef struct {
@@ -108,6 +109,9 @@ typedef struct {
     uint32_t gep_const_bytes; // for AIR_OP_GEP (subop=1): constant byte offset folded from struct/const indices
     uint32_t gep_strides[7];  // for AIR_OP_GEP (subop=1): byte stride for each dynamic index ops[1..7] (0 if folded)
     int32_t shuf_mask[4];     // for AIR_OP_SHUFFLEVEC (subop=2..4): exact LLVM shuffle mask lane indices
+    uint32_t *switch_vals;    // for AIR_OP_SWITCH: case integer values [0..switch_count-1]
+    uint32_t *switch_bbs;     // for AIR_OP_SWITCH: case target BB indices [0..switch_count-1]
+    uint32_t switch_count;
 } AirInst;
 
 typedef struct {

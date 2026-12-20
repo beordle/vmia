@@ -47,6 +47,7 @@ enum {
 enum {
     LLVM_OP_RET = 1,
     LLVM_OP_BR = 2,
+    LLVM_OP_SWITCH = 3,
     LLVM_OP_ADD = 8,
     LLVM_OP_FADD = 9,
     LLVM_OP_SUB = 10,
@@ -1214,6 +1215,32 @@ static int air_llvm_bc_parse_impl(AirBcModule *out, const void *bc_data, size_t 
                             ai->ops[cnt++] = lower_find_bb(&lc, g_llvm.get_incoming_bb(ins, k));
                         }
                         ai->op_count = cnt;
+                    }
+                    break;
+                case LLVM_OP_SWITCH:
+                    ai = lower_add_inst(&lc, AIR_OP_SWITCH, 0, bi);
+                    if (ai && g_llvm.num_operands(ins) >= 2 && g_llvm.get_num_succ(ins) >= 1) {
+                        ai->ops[0] = lower_resolve_op(&lc, g_llvm.get_operand(ins, 0));
+                        ai->ops[1] = lower_find_bb(&lc, g_llvm.get_succ(ins, 0));
+                        ai->op_count = 2;
+                        unsigned ns = g_llvm.get_num_succ(ins);
+                        unsigned nc = (ns > 1u) ? (ns - 1u) : 0u;
+                        if (nc > 0u && 2u + nc * 2u <= (unsigned)g_llvm.num_operands(ins)) {
+                            ai->switch_vals = malloc((size_t)nc * sizeof(uint32_t));
+                            ai->switch_bbs = malloc((size_t)nc * sizeof(uint32_t));
+                            if (ai->switch_vals && ai->switch_bbs) {
+                                ai->switch_count = nc;
+                                for (unsigned k = 0; k < nc; ++k) {
+                                    LLVMValueRef cv = g_llvm.get_operand(ins, 2u + k * 2u);
+                                    ai->switch_vals[k] = (cv && g_llvm.is_const(cv))
+                                                             ? (uint32_t)g_llvm.const_int_zext(cv) : k;
+                                    ai->switch_bbs[k] = lower_find_bb(&lc, g_llvm.get_succ(ins, 1u + k));
+                                }
+                            } else {
+                                free(ai->switch_vals); free(ai->switch_bbs);
+                                ai->switch_vals = NULL; ai->switch_bbs = NULL;
+                            }
+                        }
                     }
                     break;
                 case LLVM_OP_BR:

@@ -1315,8 +1315,9 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                 const AirInst *ins = &mod->insts[i];
                 if (ins->op == AIR_OP_BR && ins->op_count == 1) continue;
                 uint32_t start_op = (ins->op == AIR_OP_BR && ins->op_count == 3) ? 2u : 0u;
+                uint32_t end_op = (ins->op == AIR_OP_SWITCH && ins->op_count >= 1) ? 1u : ins->op_count;
                 uint32_t step = (ins->op == AIR_OP_PHI) ? 2u : 1u;
-                for (uint32_t oi = start_op; oi < ins->op_count; oi += step) {
+                for (uint32_t oi = start_op; oi < end_op; oi += step) {
                     uint32_t oid = ins->ops[oi];
                     if (oid < ssa_cap && def_bb_tbl[oid] != UINT32_MAX &&
                         (def_bb_tbl[oid] != ins->bb_idx || ins->op == AIR_OP_PHI)) {
@@ -2286,6 +2287,34 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                     spv_op(&body, SPV_OP_STORE, 3);
                     spv_push(&body, var_cur_bb);
                     spv_push(&body, id_c_exit_bb);
+                    spv_op(&body, SPV_OP_BRANCH, 2);
+                    spv_push(&body, lbl_sw_merge);
+                    bb_terminated = 1;
+                }
+                out->translated_insts++;
+            } else if (ins->op == AIR_OP_SWITCH) {
+                if (use_cfg && ins->op_count >= 2) {
+                    uint32_t c_this_bb = spv_emit_u32_const(&ctx, cur_bb_iter);
+                    spv_op(&body, SPV_OP_STORE, 3);
+                    spv_push(&body, var_prev_bb);
+                    spv_push(&body, c_this_bb);
+                    const SpvVal *sv = READ_V(ins->ops[0], tv0);
+                    uint32_t sel = spv_as_u32(&ctx, sv, id_c_u32_zero);
+                    uint32_t next_bb = spv_emit_u32_const(&ctx, ins->ops[1]);
+                    for (uint32_t k = 0; k < ins->switch_count; ++k) {
+                        uint32_t c_val = spv_emit_u32_const(&ctx, ins->switch_vals[k]);
+                        uint32_t c_tgt = spv_emit_u32_const(&ctx, ins->switch_bbs[k]);
+                        uint32_t eq = next_id++;
+                        spv_op(&body, SPV_OP_IEQUAL, 5);
+                        spv_push(&body, id_bool);
+                        spv_push(&body, eq);
+                        spv_push(&body, sel);
+                        spv_push(&body, c_val);
+                        next_bb = spv_emit_select(&ctx, SPV_VAL_U32, eq, c_tgt, next_bb);
+                    }
+                    spv_op(&body, SPV_OP_STORE, 3);
+                    spv_push(&body, var_cur_bb);
+                    spv_push(&body, next_bb);
                     spv_op(&body, SPV_OP_BRANCH, 2);
                     spv_push(&body, lbl_sw_merge);
                     bb_terminated = 1;
