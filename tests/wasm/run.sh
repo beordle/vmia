@@ -101,6 +101,10 @@ check() {
     status=0
     bounded "$guest_limit" "$name" "$node" "$runtime/embed/js/node.mjs" --wasm "$out/vmia.wasm" \
         --image "$image=$pack" "$@" <"$input" >"$out/got" 2>&1 || status=$?
+    if [ -n "$check_drop" ]; then # lines the oracle cannot have (written_check)
+        grep -Ev "$check_drop" "$out/got" >"$out/got.kept" || :
+        mv "$out/got.kept" "$out/got"
+    fi
     if [ -n "$bounded_ended" ]; then
         sed 's/^/    /' "$out/got" | tail -n 5
     elif [ "$status" -ne "$want_status" ] || ! cmp -s "$out/got" "$want"; then
@@ -112,6 +116,7 @@ check() {
     fi
 }
 
+check_drop= # an extended regular expression: the module's lines that match it are not compared
 checks() {
     # The acceptance command: a pipeline of two processes, fork and exec in the module.
     ( cd "$root" && LC_ALL=C ls | wc -l | tr -d ' ' ) >"$out/want"
@@ -315,7 +320,7 @@ bounded "$script_limit" jit_churn.mjs "$node" "$repo/tests/wasm/jit_churn.mjs" "
 written_native() { # want program [argument...]: the oracle in `want`, and `want`.ran once it ran
     written_want=$1
     shift
-    rm -f "$written_want.ran" "$written_want.why" "$written_want.hung"
+    rm -f "$written_want.ran" "$written_want.why" "$written_want.hung" "$written_want.drop" "$written_want.kept"
     written_status=0
     bounded "$native_limit" "native ${1##*/}" "$@" >"$written_want" 2>&1 || written_status=$?
     if [ "$written_status" -eq 0 ]; then
@@ -330,20 +335,26 @@ written_native() { # want program [argument...]: the oracle in `want`, and `want
 written_check() { # name want program [argument...]: vmia.wasm, in this $mode, against the oracle
     written_name=$1 written_want=$2
     shift 2
-    if [ -e "$written_want.ran" ]; then
+    # Named as check names it, its mode's suffix included (the loop over '' and profile leaves
+    # mode=profile for written_others' first run).
+    case $mode in
+        profile) written_shown="$written_name (profile)" ;;
+        aot) written_shown="$written_name (ahead of time)" ;;
+        *) written_shown=$written_name ;;
+    esac
+    if [ -e "$written_want.ran" ] && [ -e "$written_want.drop" ]; then
+        # What the native run could not measure here (the reason in `want`.why) is left out of the
+        # module's output; the rest is compared, line for line.
+        printf 'wasm: %s: %s; the rest compared\n' "$written_shown" "$(cat "$written_want.why")"
+        check_drop=$(cat "$written_want.drop")
+        check "$written_name" 0 "$written_want.kept" /dev/null -- run written "$@"
+        check_drop=
+    elif [ -e "$written_want.ran" ]; then
         check "$written_name" 0 "$written_want" /dev/null -- run written "$@"
+    elif [ -e "$written_want.hung" ]; then
+        printf 'wasm: %s: not run, its native run did not end (a failure, above)\n' "$written_shown"
     else
-        # Named as check would name it, its mode's suffix included (the loop over '' and profile
-        # leaves mode=profile for written_others' first run).
-        case $mode in
-            profile) written_name="$written_name (profile)" ;;
-            aot) written_name="$written_name (ahead of time)" ;;
-        esac
-        if [ -e "$written_want.hung" ]; then
-            printf 'wasm: %s: not run, its native run did not end (a failure, above)\n' "$written_name"
-        else
-            printf 'wasm: %s: skipped (%s)\n' "$written_name" "$(cat "$written_want.why")"
-        fi
+        printf 'wasm: %s: skipped (%s)\n' "$written_shown" "$(cat "$written_want.why")"
     fi
 }
 written_native "$out/want" "$out/written/written"
@@ -351,12 +362,16 @@ written_native "$out/want-sse" "$out/written/sse_float"
 written_native "$out/want-gates" "$out/written/int_gates"
 written_native "$out/want-fetch" "$out/written/insn_fetch"
 # The lengths of refused encodings are measured on Intel's CPUs (tests/linux/insn_fetch.c): on another
-# vendor's the native run skips them, while vmia.wasm shows its guest an Intel CPU and checks them. There
-# the native run is no oracle for the module's, and the check says it skipped and why.
+# vendor's the native run skips those lines (the "Nx cs" ones, and the cut lengths of d4, 0f a6, 62 f1
+# and 8F with a byte after it), while vmia.wasm shows its guest an Intel CPU and prints them. There they
+# are left out of the module's output and its other lines are compared with the native run's, which do
+# not depend on the vendor: the page faults of a cut instruction, across into another mapping, jumps
+# into one (on the project's AMD runner, 105 of the 345 lines).
 if [ -e "$out/want-fetch.ran" ] && grep -q '^refused encodings and their cut lengths: skipped' "$out/want-fetch"; then
-    rm -f "$out/want-fetch.ran"
-    printf 'the native run skipped the refused encodings, %s, and vmia.wasm shows its guest GenuineIntel' \
+    printf 'the refused encodings and their cut lengths not compared: the native run skipped them, %s, and vmia.wasm shows its guest GenuineIntel' \
         "$(sed -n 's/^refused encodings and their cut lengths: skipped, //p' "$out/want-fetch")" >"$out/want-fetch.why"
+    grep -v '^refused encodings and their cut lengths: skipped' "$out/want-fetch" >"$out/want-fetch.kept" || :
+    printf '%s' '^[0-9]+x cs |^end, next [a-z ]+: (d4|0f a6|62 f1|8f( [0-9a-f]{2})+): ' >"$out/want-fetch.drop"
 fi
 written_native "$out/want-protection" "$out/written/page_protection"
 written_native "$out/want-lazy" "$out/written/lazy_memory"

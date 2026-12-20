@@ -272,9 +272,18 @@ ESP32 共用）。47 位的 core 布局（`wasm_space_enable_64bit`，默认开�
 两边逐行相同（runner 上在 CI 的 systemd 沙箱里原生跑过，0.05 s；本机 6.18 也是）；每个调用失败都打印调用和 `errno`，
 依赖它的那一步不做；`read_at` 之外的错误访问打印在哪一步并以状态 3 结束，不再跳回失效的栈帧。vmia 的区域相邻同权限就
 合并（`core/mm/mm.c` 的 `coalesce`），所以 vmia 搬得动 6.8 拒绝的那种范围，像 6.18；它报告的内核版本是 6.6.0，这一点
-没有照 6.8 的 `anon_vma` 规则去模仿。检查 V 的每次原生运行、每次 vmia.wasm 的运行和跑 guest 的脚本现在都有时限
-（`tests/wasm/bounded.py`：原生 300 s、guest 1800 s、脚本 3600 s，到时连同它的进程组结束，按名字算失败）；
-`tests/linux/run.sh` 里 `expect` 之外的原生运行同样（`native`，300 s）。
+没有照 6.8 的 `anon_vma` 规则去模仿。检查 V 的各步里，跑程序的都有时限（`tests/wasm/bounded.py`，到时连同它的进程组
+结束，按名字算失败）：`tests/wasm/run.sh` 的每次原生运行（300 s）、每次 vmia.wasm 的运行（1800 s）和跑 guest 的脚本
+（3600 s），`tests/wasm/ir_diff.sh` 的每次 Node 运行（1800 s），`tests/wasm/linux/build.sh` 的外部 CPU 契约（600 s），
+SDK 那步的 `test_wasm_sdk.mjs`（`tests/release/wasm_sdk.sh`，1800 s）。没限时的只剩编译、打包和 `npm install --offline`。
+`tests/linux/run.sh` 里 `expect` 之外的运行同样（`limited`，300 s）：原生的 oracle 和探测，以及 worker 的探测
+（`--cpu x86-64-v3`/`v4` 能不能跑）和 `shadow-stop-continue` 那次放到后台的运行；只有到了时限才算挂住，之前的 124、137
+（比如 OOM killer 的 `SIGKILL`）是命令自己的状态，算不算失败仍由调用处决定。
+
+`insn_fetch` 在非 Intel 的主机上原生跳过被拒编码的长度（`Nx cs` 那些行，和 d4、0f a6、62 f1、8F 后面带字节的那几种在
+页末被截断的行：长度是厂商的），vmia.wasm 给 guest 看的是 GenuineIntel，照样打印。所以在那样的主机上，V 的
+"instruction fetch" 把模块输出里这些行去掉，其余逐行和原生比（项目的 AMD runner 上是 345 行里的 105 行：截断指令的
+页错误、跨进可执行或不可执行的下一页、跳进去），并说明哪些没比、为什么；在 Intel 主机上整份比。
 
 `tests/core/test_guest_paged_bands.c`（检查 E，ASan）测段的散列（3000 段、
 每隔两段删一段后其余仍找得到、序号稠密、备用的表全零）、`guest_paged_map_unmapped` 的全有或全无，以及 3 个读者线程
