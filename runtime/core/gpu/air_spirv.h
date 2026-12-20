@@ -107,6 +107,7 @@ typedef struct {
     uint32_t op_count;
     uint32_t gep_const_bytes; // for AIR_OP_GEP (subop=1): constant byte offset folded from struct/const indices
     uint32_t gep_strides[7];  // for AIR_OP_GEP (subop=1): byte stride for each dynamic index ops[1..7] (0 if folded)
+    int32_t shuf_mask[4];     // for AIR_OP_SHUFFLEVEC (subop=2..4): exact LLVM shuffle mask lane indices
 } AirInst;
 
 typedef struct {
@@ -114,7 +115,9 @@ typedef struct {
     uint8_t is_float;
     uint8_t is_null;
     uint8_t is_undef;
-    uint64_t bits; // raw integer or IEEE754 float/half bits
+    uint8_t vec_len;          // 0 = scalar, 2..4 = float vector constant (lanes in vec_bits[0..vec_len-1])
+    uint64_t bits;            // raw integer or IEEE754 float/half bits
+    uint32_t vec_bits[4];     // IEEE754 f32 lane bits when vec_len >= 2
 } AirConst;
 
 typedef struct {

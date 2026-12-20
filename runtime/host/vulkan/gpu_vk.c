@@ -1572,7 +1572,10 @@ static void *vk_function_create(void *ctx, const KernelGpuContext *gctx, const V
     VkGpuFunction *fn = calloc(1, sizeof(*fn));
     if (!fn) return NULL;
     if (out_func_type) *out_func_type = vk_get_function_type(ctx, lib, desc ? desc->name : NULL);
-    // Pitfall 7: Capture MTLFunctionConstantValues -> Vulkan VkSpecializationInfo (value + is_defined flag).
+    // Pitfall 7: Capture MTLFunctionConstantValues -> Vulkan VkSpecializationInfo + Route B compile-time folding.
+    uint32_t fc_ids[256];
+    uint32_t fc_vals[256];
+    uint32_t fc_cnt = 0;
     if (desc && desc->const_count > 0 &&
         desc_bytes >= sizeof(VmiaGpuFunctionDesc) + (size_t)desc->const_count * sizeof(VmiaGpuFuncConst)) {
         uint32_t nc = desc->const_count < 256 ? desc->const_count : 256;
@@ -1585,6 +1588,9 @@ static void *vk_function_create(void *ctx, const KernelGpuContext *gctx, const V
                 uint32_t v = 0;
                 uint32_t clen = fcs[i].data_len < 4u ? fcs[i].data_len : 4u;
                 if (clen) memcpy(&v, fcs[i].data, clen);
+                fc_ids[fc_cnt] = fcs[i].index;
+                fc_vals[fc_cnt] = v;
+                fc_cnt++;
                 fn->spec_data[ne] = v;
                 fn->spec_entries[ne] = (VkSpecializationMapEntry){
                     .constantID = fcs[i].index, .offset = ne * 4u, .size = 4u,
@@ -1607,7 +1613,8 @@ static void *vk_function_create(void *ctx, const KernelGpuContext *gctx, const V
     if (lib && lib->has_mtlb && desc && desc->name[0]) {
         int tr_rc = -1;
         if (g_vk_air_mode != 1 && air_llvm_available()) {
-            tr_rc = air_llvm_mtlb_translate_to_spirv(&lib->mtlb, desc->name, &fn->spv);
+            tr_rc = air_llvm_mtlb_translate_to_spirv_specialized(&lib->mtlb, desc->name,
+                                                                 fc_ids, fc_vals, fc_cnt, &fn->spv);
         }
         if (tr_rc != 0 && g_vk_air_mode != 2) {
             tr_rc = air_mtlb_translate_to_spirv(&lib->mtlb, desc->name, &fn->spv);
