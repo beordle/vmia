@@ -2361,7 +2361,7 @@ static uint32_t vk_upload_iosurface_textures(const VkGpuCtx *c, const KernelGpuC
             if (!seen) {
                 VkGpuTexture *tex = (VkGpuTexture *)kernel_gpu_lookup(gctx, bs.handle, VMIA_GPU_OBJ_TEXTURE);
                 if (tex && tex != skip_rt && tex->img) {
-                    if (tex->host_pixels && tex->readback_buf && tex->readback_mem &&
+                    if (!tex->rt_initialized && tex->host_pixels && tex->readback_buf && tex->readback_mem &&
                         tex->width > 0 && tex->height > 0) {
                         uint32_t bpp = tex->bpp ? tex->bpp : 4u;
                         uint64_t up_bytes = (uint64_t)tex->width * (uint64_t)tex->height * (uint64_t)bpp;
@@ -2920,6 +2920,7 @@ static int vk_texture_upload(void *ctx, void *tex, const VmiaGpuTexUploadDesc *d
                     };
                     c->cmd_copy_buf_to_img(cb, t->readback_buf, t->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
                     vk_transition_image(c, cb, t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                    t->rt_initialized = 1;
                     (void)c->end_cmd(cb);
                     VkSubmitInfo si = {
                         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
