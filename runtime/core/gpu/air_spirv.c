@@ -543,6 +543,9 @@ typedef enum {
     SPV_VAL_AGG,
     SPV_VAL_TEX,
     SPV_VAL_SMP,
+    SPV_VAL_BVEC2,
+    SPV_VAL_BVEC3,
+    SPV_VAL_BVEC4,
 } SpvValKind;
 
 typedef struct {
@@ -606,6 +609,9 @@ static uint32_t spv_kind_type_id(const SpvEmitCtx *c, SpvValKind k) {
     case SPV_VAL_VEC2: return c->id_vec2;
     case SPV_VAL_VEC3: return c->id_vec3;
     case SPV_VAL_VEC4: return c->id_vec4;
+    case SPV_VAL_BVEC2: return c->id_bvec2;
+    case SPV_VAL_BVEC3: return c->id_bvec3;
+    case SPV_VAL_BVEC4: return c->id_bvec4;
     default: return c->id_f32;
     }
 }
@@ -742,6 +748,15 @@ static uint32_t spv_as_i32(SpvEmitCtx *c, const SpvVal *v, uint32_t fallback_i32
 
 static uint32_t spv_as_bool(SpvEmitCtx *c, const SpvVal *v) {
     if (v && v->kind == SPV_VAL_BOOL && v->spv_id != 0) return v->spv_id;
+    if (v && (v->kind == SPV_VAL_BVEC2 || v->kind == SPV_VAL_BVEC3 || v->kind == SPV_VAL_BVEC4) && v->spv_id != 0) {
+        uint32_t r = (*c->next_id)++;
+        spv_op(c->body, SPV_OP_COMPOSITE_EXTRACT, 5);
+        spv_push(c->body, c->id_bool);
+        spv_push(c->body, r);
+        spv_push(c->body, v->spv_id);
+        spv_push(c->body, 0u);
+        return r;
+    }
     if (v && (v->kind == SPV_VAL_U32 || v->kind == SPV_VAL_I32) && v->spv_id != 0) {
         uint32_t r = (*c->next_id)++;
         uint32_t z = (v->kind == SPV_VAL_I32) ? c->id_c_i32_zero : c->id_c_u32_zero;
@@ -2580,12 +2595,26 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                     }
                     out->translated_insts++;
                 } else {
-                    uint32_t cond_b = spv_as_bool(&ctx, vc);
                     SpvValKind rk = (vt && vt->kind != SPV_VAL_NONE && vt->kind <= SPV_VAL_VEC4) ? vt->kind :
                                     (vf && vf->kind != SPV_VAL_NONE && vf->kind <= SPV_VAL_VEC4) ? vf->kind : SPV_VAL_F32;
                     uint32_t t_id = spv_as_kind(&ctx, vt, rk, cur_scalar);
                     uint32_t f_id = spv_as_kind(&ctx, vf, rk, id_c_zero);
-                    uint32_t res = spv_emit_select(&ctx, rk, cond_b, t_id, f_id);
+                    uint32_t res = 0;
+                    if (vc && vc->spv_id &&
+                        ((vc->kind == SPV_VAL_BVEC2 && rk == SPV_VAL_VEC2) ||
+                         (vc->kind == SPV_VAL_BVEC3 && rk == SPV_VAL_VEC3) ||
+                         (vc->kind == SPV_VAL_BVEC4 && rk == SPV_VAL_VEC4))) {
+                        res = next_id++;
+                        spv_op(&body, SPV_OP_SELECT, 6);
+                        spv_push(&body, spv_kind_type_id(&ctx, rk));
+                        spv_push(&body, res);
+                        spv_push(&body, vc->spv_id);
+                        spv_push(&body, t_id);
+                        spv_push(&body, f_id);
+                    } else {
+                        uint32_t cond_b = spv_as_bool(&ctx, vc);
+                        res = spv_emit_select(&ctx, rk, cond_b, t_id, f_id);
+                    }
                     if (rk == SPV_VAL_F32) cur_scalar = res;
                     else if (rk == SPV_VAL_VEC4) cur_vec4 = res;
                     PUB_V(this_val, rk, res);
@@ -3064,6 +3093,27 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                     else if (ins->subop == 3 || ins->subop == 10) cmp_op = SPV_OP_FORD_GREATER_THAN_EQUAL;
                     else if (ins->subop == 5 || ins->subop == 12) cmp_op = SPV_OP_FORD_LESS_THAN_EQUAL;
                     else if (ins->subop == 6 || ins->subop == 13) cmp_op = SPV_OP_FORD_NOT_EQUAL;
+                    SpvValKind vcmp_k = SPV_VAL_NONE;
+                    if (ins->type_idx < mod->type_count && mod->types[ins->type_idx].kind == AIR_TY_VEC) {
+                        uint32_t vc_n = mod->types[ins->type_idx].count;
+                        if (vc_n == 2u) vcmp_k = SPV_VAL_VEC2;
+                        else if (vc_n == 3u) vcmp_k = SPV_VAL_VEC3;
+                        else if (vc_n >= 4u) vcmp_k = SPV_VAL_VEC4;
+                    }
+                    if (vcmp_k != SPV_VAL_NONE) {
+                        SpvValKind bk = (vcmp_k == SPV_VAL_VEC2) ? SPV_VAL_BVEC2 :
+                                        (vcmp_k == SPV_VAL_VEC3) ? SPV_VAL_BVEC3 : SPV_VAL_BVEC4;
+                        uint32_t lhs = spv_as_kind(&ctx, vl, vcmp_k, cur_scalar);
+                        uint32_t rhs = spv_as_kind(&ctx, vr, vcmp_k, id_c_zero);
+                        spv_op(&body, cmp_op, 5);
+                        spv_push(&body, spv_kind_type_id(&ctx, bk));
+                        spv_push(&body, bres);
+                        spv_push(&body, lhs);
+                        spv_push(&body, rhs);
+                        PUB_V(this_val, bk, bres);
+                        out->translated_insts++;
+                        continue;
+                    }
                     uint32_t lhs = spv_as_f32(&ctx, vl, cur_scalar);
                     uint32_t rhs = spv_as_f32(&ctx, vr, id_c_zero);
                     spv_op(&body, cmp_op, 5);
