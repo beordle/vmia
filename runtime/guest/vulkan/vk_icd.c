@@ -2632,6 +2632,18 @@ static void vkGetPhysicalDeviceFormatProperties_impl(VmiaPhysDev *pd, uint32_t f
         fmt == 38u || fmt == 45u || fmt == 52u) {
         img_feats &= ~0x0180u; // strip COLOR_ATTACHMENT_BIT | COLOR_ATTACHMENT_BLEND_BIT
     }
+    // Vulkan spec forbids linear filtering (0x1000) and blending (0x0100) on integer formats (*_UINT / *_SINT).
+    if (fmt == 13u || fmt == 14u || fmt == 20u || fmt == 21u ||
+        fmt == 27u || fmt == 28u || fmt == 34u || fmt == 35u ||
+        fmt == 41u || fmt == 42u || fmt == 48u || fmt == 49u ||
+        fmt == 55u || fmt == 56u || fmt == 62u || fmt == 63u ||
+        fmt == 68u || fmt == 69u || fmt == 74u || fmt == 75u ||
+        fmt == 81u || fmt == 82u || fmt == 88u || fmt == 89u ||
+        fmt == 95u || fmt == 96u || fmt == 98u || fmt == 99u ||
+        fmt == 101u || fmt == 102u || fmt == 104u || fmt == 105u ||
+        fmt == 107u || fmt == 108u) {
+        img_feats &= ~0x1100u;
+    }
     p[0] = img_feats; // linearTilingFeatures
     p[1] = img_feats; // optimalTilingFeatures
     p[2] = buf_feats; // bufferFeatures

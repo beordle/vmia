@@ -2869,7 +2869,27 @@ export class WebGPUVk {
     const key = is3D ? `${format}:3d` : format;
     let p = this.#blitPipelines.get(key);
     if (p) return p;
-    const code = is3D ? `
+    const isIntFmt = format.endsWith('uint') || format.endsWith('sint') || format === 'stencil8';
+    const sc = format.endsWith('sint') ? 'i32' : 'u32';
+    const code = is3D ? (isIntFmt ? `
+      struct BlitRect { uv: vec4<f32>, zslice: vec4<f32> };
+      @group(0) @binding(0) var<uniform> rect: BlitRect;
+      @group(0) @binding(1) var srcTex: texture_3d<${sc}>;
+      struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
+      @vertex fn vs(@builtin(vertex_index) vid: u32) -> VSOut {
+        var p = array<vec2<f32>, 3>(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
+        var t = array<vec2<f32>, 3>(vec2(0.0, 1.0), vec2(2.0, 1.0), vec2(0.0, -1.0));
+        var o: VSOut;
+        o.pos = vec4(p[vid], 0.0, 1.0);
+        o.uv = mix(rect.uv.xy, rect.uv.zw, t[vid]);
+        return o;
+      }
+      @fragment fn fs(in: VSOut) -> @location(0) vec4<${sc}> {
+        let dims = vec3<f32>(textureDimensions(srcTex, 0));
+        let xyz = vec3<i32>(clamp(vec3<f32>(in.uv, rect.zslice.x), vec3<f32>(0.0), vec3<f32>(0.999999)) * dims);
+        return textureLoad(srcTex, xyz, 0);
+      }
+    ` : `
       struct BlitRect { uv: vec4<f32>, zslice: vec4<f32> };
       @group(0) @binding(0) var<uniform> rect: BlitRect;
       @group(0) @binding(1) var srcTex: texture_3d<f32>;
@@ -2886,9 +2906,7 @@ export class WebGPUVk {
       @fragment fn fs(in: VSOut) -> @location(0) vec4<f32> {
         return textureSampleLevel(srcTex, srcSamp, vec3<f32>(in.uv, rect.zslice.x), 0.0);
       }
-    ` : (format.endsWith('uint') || format.endsWith('sint') || format === 'stencil8') ? (() => {
-      const sc = format.endsWith('sint') ? 'i32' : 'u32';
-      return `
+    `) : isIntFmt ? `
       struct BlitRect { uv: vec4<f32> };
       @group(0) @binding(0) var<uniform> rect: BlitRect;
       @group(0) @binding(1) var srcTex: texture_2d<${sc}>;
@@ -2906,8 +2924,7 @@ export class WebGPUVk {
         let xy = vec2<i32>(clamp(in.uv, vec2<f32>(0.0), vec2<f32>(0.999999)) * dims);
         return textureLoad(srcTex, xy, 0);
       }
-    `;
-    })() : `
+    ` : `
       struct BlitRect { uv: vec4<f32> };
       @group(0) @binding(0) var<uniform> rect: BlitRect;
       @group(0) @binding(1) var srcTex: texture_2d<f32>;
@@ -3291,13 +3308,17 @@ export class WebGPUVk {
           flipX ? u1 : u0, flipY ? v1 : v0, flipX ? u0 : u1, flipY ? v0 : v1,
           explicitZNorm !== null ? explicitZNorm : ((dz + 0.5) / dstDepth), 0, 0, 0,
         ]));
+        const isInt3d = dst.format.endsWith('uint') || dst.format.endsWith('sint') || dst.format === 'stencil8';
+        const bgEntries3d = [
+          {binding: 0, resource: {buffer: ubo}},
+          {binding: 1, resource: srcView},
+        ];
+        if (!isInt3d) {
+          bgEntries3d.push({binding: 2, resource: filt === 0 ? this.#blitSamplers.nearest : this.#blitSamplers.linear});
+        }
         const bg = this.#device.createBindGroup({
           layout: pipe.getBindGroupLayout(0),
-          entries: [
-            {binding: 0, resource: {buffer: ubo}},
-            {binding: 1, resource: srcView},
-            {binding: 2, resource: filt === 0 ? this.#blitSamplers.nearest : this.#blitSamplers.linear},
-          ],
+          entries: bgEntries3d,
         });
         const pass = this.#activeEnc.beginRenderPass({
           colorAttachments: [{view: dstView, depthSlice: dz, loadOp: 'load', storeOp: 'store'}],
