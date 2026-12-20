@@ -1540,11 +1540,19 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
             } else if (b->kind == AIR_BIND_VERTEX_INPUT && stage == AIR_FUNC_VERTEX) {
                 uint32_t attr_id = (b->location_index < 8u && ld_vin_slots[b->location_index])
                                        ? ld_vin_slots[b->location_index] : ld_in;
-                spv_set_val(ssa_vals, ssa_cap, slot_val, SPV_VAL_VEC4, attr_id);
+                SpvValKind pk = (b->arg_index < 32u) ? spv_air_type_to_kind(mod, mod->param_types[b->arg_index]) : SPV_VAL_VEC4;
+                if (pk < SPV_VAL_F32 || pk > SPV_VAL_VEC4) pk = SPV_VAL_VEC4;
+                SpvVal tmp = {.kind = SPV_VAL_VEC4, .spv_id = attr_id};
+                uint32_t narrowed = (pk == SPV_VAL_VEC4) ? attr_id : spv_as_kind(&ctx, &tmp, pk, in_x);
+                spv_set_val(ssa_vals, ssa_cap, slot_val, pk, narrowed);
             } else if (b->kind == AIR_BIND_FRAGMENT_INPUT && stage == AIR_FUNC_FRAGMENT) {
                 uint32_t fin_id = (b->location_index < 8u && ld_fin_slots[b->location_index])
                                       ? ld_fin_slots[b->location_index] : ld_in;
-                spv_set_val(ssa_vals, ssa_cap, slot_val, SPV_VAL_VEC4, fin_id);
+                SpvValKind pk = (b->arg_index < 32u) ? spv_air_type_to_kind(mod, mod->param_types[b->arg_index]) : SPV_VAL_VEC4;
+                if (pk < SPV_VAL_F32 || pk > SPV_VAL_VEC4) pk = SPV_VAL_VEC4;
+                SpvVal tmp = {.kind = SPV_VAL_VEC4, .spv_id = fin_id};
+                uint32_t narrowed = (pk == SPV_VAL_VEC4) ? fin_id : spv_as_kind(&ctx, &tmp, pk, in_x);
+                spv_set_val(ssa_vals, ssa_cap, slot_val, pk, narrowed);
             } else if (b->kind == AIR_BIND_POSITION_OUT && stage == AIR_FUNC_FRAGMENT && id_ld_fc) {
                 spv_set_val(ssa_vals, ssa_cap, slot_val, SPV_VAL_VEC4, id_ld_fc);
             } else if (b->kind == AIR_BIND_FRONT_FACING && stage == AIR_FUNC_FRAGMENT && id_ld_ff) {
