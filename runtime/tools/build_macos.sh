@@ -49,13 +49,27 @@ if [ "${ELFRUN_BUILD_SHARED_CODE:-1}" = "1" ]; then
 fi
 codesign --force --sign - --options runtime --entitlements "$entitlements" "$bundle"
 codesign --verify --strict "$bundle"
+sdk_major="$(xcrun --show-sdk-version 2>/dev/null | cut -d. -f1)"
+if [ -n "$sdk_major" ] && [ "$sdk_major" -ge 26 ] 2>/dev/null; then
+    zipper_macos="macos${sdk_major}.0"
+    zipper_macabi="ios${sdk_major}.0-macabi"
+else
+    zipper_macos="macos15.0"
+    zipper_macabi="ios18.0-macabi"
+fi
 metal_bundle="$build_dir/VMIAMetal.bundle"
 mkdir -p "$metal_bundle/Contents/MacOS"
 cp "$source_dir/guest/darwin/VMIAMetal/Info.plist" "$metal_bundle/Contents/Info.plist"
-xcrun clang -O2 -Wall -Wextra -Werror -fobjc-arc -bundle -arch arm64 -arch arm64e -I "$source_dir" \
-    "$(runtime_sources "$source_dir" guest-metal)" \
-    -framework Foundation -framework Metal -framework IOKit -framework IOSurface \
-    -o "$metal_bundle/Contents/MacOS/VMIAMetal"
+for arch in arm64 arm64e; do
+    xcrun clang -O2 -Wall -Wextra -Werror -fobjc-arc -bundle \
+        -target "${arch}-apple-${zipper_macos}" -darwin-target-variant "${arch}-apple-${zipper_macabi}" \
+        -I "$source_dir" "$(runtime_sources "$source_dir" guest-metal)" \
+        -framework Foundation -framework Metal -framework IOKit -framework IOSurface \
+        -o "$build_dir/VMIAMetal.${arch}"
+done
+lipo -create "$build_dir/VMIAMetal.arm64" "$build_dir/VMIAMetal.arm64e" \
+    -output "$metal_bundle/Contents/MacOS/VMIAMetal"
+rm -f "$build_dir/VMIAMetal.arm64" "$build_dir/VMIAMetal.arm64e"
 codesign --force --sign - "$metal_bundle"
 audio_bundle="$build_dir/VMIAAudio.driver"
 mkdir -p "$audio_bundle/Contents/MacOS"
@@ -73,15 +87,21 @@ xcrun clang -O2 -Wall -Wextra -Werror -bundle -arch arm64 -arch arm64e \
     -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework CoreMediaIO \
     -o "$camera_bundle/Contents/MacOS/VMIACamera"
 codesign --force --sign - "$camera_bundle"
-xcrun clang -O2 -Wall -Wextra -Werror -fobjc-arc -dynamiclib -arch arm64 -arch arm64e \
-    -install_name "@rpath/VMIACompositor.dylib" \
-    -Wl,-U,_SLSHWCaptureWindowListInRect \
-    -Wl,-U,_CGSCurrentInputPointerPosition \
-    -Wl,-U,_CGSGetOnScreenWindowCount \
-    -Wl,-U,_CGSGetOnScreenWindowList \
-    "$(runtime_sources "$source_dir" guest-compositor)" \
-    -framework AppKit -framework CoreGraphics -framework IOSurface -framework Metal -framework QuartzCore \
-    -o "$build_dir/VMIACompositor.dylib"
+for arch in arm64 arm64e; do
+    xcrun clang -O2 -Wall -Wextra -Werror -fobjc-arc -dynamiclib \
+        -target "${arch}-apple-${zipper_macos}" -darwin-target-variant "${arch}-apple-${zipper_macabi}" \
+        -install_name "@rpath/VMIACompositor.dylib" \
+        -Wl,-U,_SLSHWCaptureWindowListInRect \
+        -Wl,-U,_CGSCurrentInputPointerPosition \
+        -Wl,-U,_CGSGetOnScreenWindowCount \
+        -Wl,-U,_CGSGetOnScreenWindowList \
+        "$(runtime_sources "$source_dir" guest-compositor)" \
+        -framework AppKit -framework CoreGraphics -framework IOSurface -framework Metal -framework QuartzCore \
+        -o "$build_dir/VMIACompositor.${arch}.dylib"
+done
+lipo -create "$build_dir/VMIACompositor.arm64.dylib" "$build_dir/VMIACompositor.arm64e.dylib" \
+    -output "$build_dir/VMIACompositor.dylib"
+rm -f "$build_dir/VMIACompositor.arm64.dylib" "$build_dir/VMIACompositor.arm64e.dylib"
 codesign --force --sign - "$build_dir/VMIACompositor.dylib"
 if xcrun --sdk iphonesimulator --show-sdk-path >/dev/null 2>&1; then
     xcrun --sdk iphonesimulator clang -O2 -Wall -Wextra -Werror -fobjc-arc -dynamiclib \
