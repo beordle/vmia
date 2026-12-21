@@ -1150,6 +1150,9 @@ int air_spirv_emit(AirSpirvModule *out, const AirBcModule *mod, AirFuncType stag
                 for (uint32_t oi = 0; oi < ins->op_count; ++oi) {
                     if (ins->ops[oi] == target_ssa) { used = 1; break; }
                 }
+                for (uint32_t pi = 0; pi < ins->phi_count && !used; ++pi) {
+                    if (ins->phi_vals[pi] == target_ssa) { used = 1; break; }
+                }
             }
             if (used) {
                 if (!id_var_subpass_in[b->location_index]) id_var_subpass_in[b->location_index] = next_id++;

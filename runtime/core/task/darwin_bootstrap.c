@@ -974,7 +974,7 @@ static uint32_t darwin_service_spawn_and_wait(KernelTask *task, const DarwinHost
     for (size_t i = 0; i < sizeof(state->xpc_launched) / sizeof(state->xpc_launched[0]); ++i) {
         if (state->xpc_launched[i].name[0] && strcmp(state->xpc_launched[i].name, name) == 0) {
             if (now_ns >= state->xpc_launched[i].launched_ns &&
-                now_ns - state->xpc_launched[i].launched_ns < UINT64_C(5000000000)) {
+                now_ns - state->xpc_launched[i].launched_ns < UINT64_C(30000000000)) {
                 already_launching = 1;
             }
             slot = i;
@@ -1092,18 +1092,25 @@ static uint32_t darwin_service_spawn_and_wait(KernelTask *task, const DarwinHost
                     .file_count = 3,
                     .files = actions,
                 };
-                (void)darwin->spawn(task, &req);
+                int64_t spawn_rc = darwin->spawn(task, &req);
+                if (spawn_rc != 0 && darwin->trace_stderr && darwin->service_trace_enabled &&
+                    darwin->service_trace_enabled()) {
+                    char sb[256];
+                    int sn = snprintf(sb, sizeof(sb), "vmia darwin-service-spawn name=%s path=%s rc=%lld\n",
+                                      name, exec_path, (long long)spawn_rc);
+                    if (sn > 0) darwin->trace_stderr(sb, (size_t)sn);
+                }
             }
             GuestSyscall unmap_call = {.number = 215, .args = {base, page_sz, 0, 0, 0, 0}};
             (void)kernel_darwin_linux_syscall(task, &unmap_call);
         }
     }
 
-    // Wait up to 3 seconds for the spawned service to check in.
+    // Wait up to 30 seconds for the spawned service to check in (returns immediately once ready).
     uint32_t channel = 0;
     KernelThreadBlocker wait;
     kernel_blocker_init(&wait);
-    for (int attempt = 0; attempt < 300; ++attempt) {
+    for (int attempt = 0; attempt < 3000; ++attempt) {
         channel = kernel_channel_lookup(channels, name);
         if (channel) break;
         int64_t t = kernel_clock_monotonic_ns();
@@ -1145,6 +1152,9 @@ static uint32_t darwin_rootfs_daemon_try_launch(KernelTask *task, const DarwinHo
         const char *extra_env;
     } kRootfsDaemons[] = {
         {"com.apple.system.notification_center", "/usr/sbin/notifyd", NULL, "ASL_DISABLE=1"},
+        {"com.apple.frontboard.systemappservices",
+         "/System/Library/CoreServices/UIKitSystem.app/Contents/MacOS/UIKitSystem",
+         "system_app_start", NULL},
     };
     const char *exec_path = NULL;
     const char *extra_arg = NULL;

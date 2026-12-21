@@ -3175,6 +3175,7 @@ static int vk_submit(void *ctx, const KernelGpuContext *gctx, const void *cmd, s
                             for (uint32_t ci = natt; ci < 4u; ++ci) {
                                 stage_in_atts[ci] = (VkDescriptorImageInfo){0, c->dummy_img_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
                             }
+                            desc_dirty[VMIA_VK_SET_FRAGMENT] = 1;
                             cur_natt = natt;
                             rp_draw_count = 0;
                             if (c->cmd_set_vp) {
