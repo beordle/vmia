@@ -368,7 +368,7 @@ export class WebGPUGl {
     const mem = new Uint8Array(this.#memory().buffer);
     let len = 0;
     while (p + len < mem.length && mem[p + len] !== 0) ++len;
-    return new TextDecoder().decode(mem.subarray(p, p + len));
+    return new TextDecoder().decode(mem.slice(p, p + len));
   }
   #decoder = new TextDecoder();
   #str(ptr, len) { return this.#decoder.decode(this.#bytes(ptr, len).slice()); }

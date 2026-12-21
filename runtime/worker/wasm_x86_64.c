@@ -924,6 +924,18 @@ static AotProfileRegion *profile_region(const ShadowShareRegionKey *key) {
     return NULL;
 }
 
+static const AotProfileRegion *profile_region_by_content(const ShadowShareRegionKey *key) {
+    for (size_t r = 0; r < aot.region_count; ++r) {
+        const ShadowShareRegionKey *a = &aot.regions[r].key;
+        if (aot.regions[r].source && a->kind == key->kind &&
+            !memcmp(a->identity, key->identity, sizeof(a->identity)) &&
+            (a->end - a->start) == (key->end - key->start) &&
+            (a->start - a->origin) == (key->start - key->origin))
+            return &aot.regions[r];
+    }
+    return NULL;
+}
+
 static AotProfileRegion *profile_region_add(const ShadowShareRegionKey *key) {
     AotProfileRegion *grown = realloc(aot.regions, (aot.region_count + 1) * sizeof(*grown));
     if (!grown) return NULL;
@@ -1148,11 +1160,16 @@ static void code_mapped(void *context, uint64_t start, uint64_t size, const void
             mapping.source_size = have;
         } else {
             AotProfileRegion *region = profile_region(&mapping.key);
-            if (!region && (region = profile_region_add(&mapping.key)) && have &&
-                (region->copy = malloc((size_t)have))) {
-                memcpy(region->copy, (const unsigned char *)contents + offset, (size_t)have);
-                region->source = region->copy;
-                region->source_size = have;
+            if (!region && (region = profile_region_add(&mapping.key)) && have) {
+                const AotProfileRegion *shared = profile_region_by_content(&mapping.key);
+                if (shared && shared->source_size >= have) {
+                    region->source = shared->source;
+                    region->source_size = have;
+                } else if ((region->copy = malloc((size_t)have))) {
+                    memcpy(region->copy, (const unsigned char *)contents + offset, (size_t)have);
+                    region->source = region->copy;
+                    region->source_size = have;
+                }
             }
             if (region) mapping.source = region->source, mapping.source_size = region->source_size;
         }
@@ -1285,9 +1302,16 @@ static AotMapping *jit_register_region(WasmProcess *self, uint64_t pc, int compa
     mapping.key.identity[5] = compat ? 1 : 0;
     AotProfileRegion *region = profile_region(&mapping.key);
     if (!region && (region = profile_region_add(&mapping.key))) {
-        region->copy = copy;
-        region->source = copy;
-        region->source_size = size;
+        const AotProfileRegion *shared = profile_region_by_content(&mapping.key);
+        if (shared && shared->source_size >= size) {
+            region->source = shared->source;
+            region->source_size = size;
+            free(copy);
+        } else {
+            region->copy = copy;
+            region->source = copy;
+            region->source_size = size;
+        }
     } else {
         free(copy);
     }
