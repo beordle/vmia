@@ -1910,33 +1910,79 @@ export class WebGPUVk {
       targets.push({format: fmt, blend, writeMask});
     }
     if (fsWgsl && targets.length > 0) {
-      const mismatchedInt = targets.some((t, i) => {
-        const want = t.format.endsWith('uint') ? 'uint' : t.format.endsWith('sint') ? 'sint' : 'float';
-        return want !== 'float' && fsOutTypes.get(i) === 'float';
-      });
-      if (mismatchedInt) {
+      const targetScalarOf = fmt => (fmt.endsWith('uint') ? 'u32' : fmt.endsWith('sint') ? 'i32' : 'f32');
+      const targetBaseOf = fmt => (fmt.endsWith('uint') ? 'uint' : fmt.endsWith('sint') ? 'sint' : 'float');
+      const mismatchedLocs = new Map(); // loc -> wantScalar ('f32' | 'u32' | 'i32')
+      for (let i = 0; i < targets.length; ++i) {
+        if (!fsOutTypes.has(i)) continue;
+        const want = targetBaseOf(targets[i].format);
+        if (want !== fsOutTypes.get(i)) {
+          mismatchedLocs.set(i, targetScalarOf(targets[i].format));
+        }
+      }
+      if (mismatchedLocs.size > 0) {
         let patchedFs = fsWgsl;
-        const scalar0 = targets[0].format.endsWith('sint') ? 'i32' : 'u32';
-        if (!fsRetStructName && targets.length === 1) {
+        const castExpr = (expr, fromSc, toSc, newTy) =>
+          (fromSc !== 'f32' && toSc !== 'f32') ? `bitcast<${newTy}>(${expr})` : `${newTy}(${expr})`;
+        if (!fsRetStructName && mismatchedLocs.has(0)) {
+          const toSc = mismatchedLocs.get(0);
           const fnIdx = patchedFs.indexOf('@fragment');
           if (fnIdx >= 0) {
             const head = patchedFs.slice(0, fnIdx);
             let body = patchedFs.slice(fnIdx);
-            body = body.replace(/->\s*@location\(0\)\s*vec4<f32>/, `-> @location(0) vec4<${scalar0}>`);
-            body = body.replace(/->\s*@location\(0\)\s*f32\b/, `-> @location(0) ${scalar0}`);
-            body = body.replace(/return\s+([^;]+);/g, (_, expr) =>
-              body.includes(`-> @location(0) vec4<${scalar0}>`)
-                ? `return vec4<${scalar0}>(${expr});`
-                : `return ${scalar0}(${expr});`,
-            );
-            patchedFs = head + body;
+            const rm = body.match(/->\s*@location\(0\)\s*(vec([234])<(f32|i32|u32)>|(f32|i32|u32)\b)/);
+            if (rm) {
+              const fromSc = rm[3] || rm[4];
+              const newTy = rm[2] ? `vec${rm[2]}<${toSc}>` : toSc;
+              body = body.replace(rm[0], `-> @location(0) ${newTy}`);
+              body = body.replace(/return\s+([^;]+);/g, (_, expr) => `return ${castExpr(expr.trim(), fromSc, toSc, newTy)};`);
+              patchedFs = head + body;
+            }
           }
-        } else if (fsRetStructName && targets.length === 1) {
-          const sRe = new RegExp(`(struct\\s+${fsRetStructName}\\s*\\{[^}]*@location\\(0\\)[^:]*:\\s*)vec4<f32>`);
-          if (sRe.test(patchedFs)) {
-            patchedFs = patchedFs.replace(sRe, `$1vec4<${scalar0}>`);
-            const retRe = new RegExp(`return\\s+${fsRetStructName}\\(([^)]+)\\);`, 'g');
-            patchedFs = patchedFs.replace(retRe, `return ${fsRetStructName}(vec4<${scalar0}>($1));`);
+        } else if (fsRetStructName) {
+          const sRe = new RegExp(`(struct\\s+${fsRetStructName}\\s*\\{)([^}]*)(\\})`);
+          const sm = patchedFs.match(sRe);
+          if (sm) {
+            const fields = sm[2].split(',').map(s => s.trim()).filter(Boolean);
+            const fieldCasts = new Map(); // fieldIdx -> {fromSc, toSc, newTy}
+            const newFields = fields.map((f, fi) => {
+              const fm = f.match(/(@location\((\d+)\)[^:]*:\s*)(vec([234])<(f32|i32|u32)>|(f32|i32|u32)\b)/);
+              if (!fm) return f;
+              const loc = Number(fm[2]);
+              const toSc = mismatchedLocs.get(loc);
+              if (!toSc) return f;
+              const fromSc = fm[5] || fm[6];
+              if (fromSc === toSc) return f;
+              const newTy = fm[4] ? `vec${fm[4]}<${toSc}>` : toSc;
+              fieldCasts.set(fi, {fromSc, toSc, newTy});
+              return f.replace(fm[0], `${fm[1]}${newTy}`);
+            });
+            if (fieldCasts.size > 0) {
+              patchedFs = patchedFs.replace(sRe, `${sm[1]}\n    ${newFields.join(',\n    ')},\n${sm[3]}`);
+              const splitArgs = str => {
+                const args = [];
+                let depth = 0, start = 0;
+                for (let k = 0; k < str.length; ++k) {
+                  const ch = str[k];
+                  if (ch === '(' || ch === '<' || ch === '[') depth++;
+                  else if (ch === ')' || ch === '>' || ch === ']') depth--;
+                  else if (ch === ',' && depth === 0) { args.push(str.slice(start, k).trim()); start = k + 1; }
+                }
+                const last = str.slice(start).trim();
+                if (last) args.push(last);
+                return args;
+              };
+              const retRe = new RegExp(`return\\s+${fsRetStructName}\\(([^;]+)\\);`, 'g');
+              patchedFs = patchedFs.replace(retRe, (full, inner) => {
+                const args = splitArgs(inner);
+                if (args.length !== newFields.length) return full;
+                const mapped = args.map((a, fi) => {
+                  const c = fieldCasts.get(fi);
+                  return c ? castExpr(a, c.fromSc, c.toSc, c.newTy) : a;
+                });
+                return `return ${fsRetStructName}(${mapped.join(', ')});`;
+              });
+            }
           }
         }
         if (patchedFs !== fsWgsl) {
