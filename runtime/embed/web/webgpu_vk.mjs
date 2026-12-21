@@ -1478,6 +1478,48 @@ export class WebGPUVk {
     return 0;
   }
 
+  #remapHighBindings(sources) {
+    const limit = Math.min(900, (this.#device.limits?.maxBindingsPerBindGroup || 1000) - 1);
+    const seen = new Map();
+    let anyHigh = false;
+    for (const src of sources) {
+      if (!src) continue;
+      for (const m of src.matchAll(/@group\((\d+)\)\s+@binding\((\d+)\)/g)) {
+        const g = Number(m[1]), b = Number(m[2]);
+        let set = seen.get(g);
+        if (!set) { set = new Set(); seen.set(g, set); }
+        set.add(b);
+        if (b >= limit) anyHigh = true;
+      }
+    }
+    if (!anyHigh) return {remap: null, sources};
+    const remap = new Map();
+    for (const [g, bSet] of seen) {
+      const used = new Set([...bSet].filter(b => b < limit));
+      const highs = [...bSet].filter(b => b >= limit).sort((a, b) => a - b);
+      let next = 0;
+      const alloc = () => {
+        while (used.has(next) || used.has(next + 512)) next++;
+        used.add(next);
+        return next++;
+      };
+      for (const hb of highs) {
+        if (hb >= 512 && remap.has(`${g}:${hb - 512}`)) {
+          const sNew = remap.get(`${g}:${hb - 512}`) + 512;
+          used.add(sNew);
+          remap.set(`${g}:${hb}`, sNew);
+        } else {
+          remap.set(`${g}:${hb}`, alloc());
+        }
+      }
+    }
+    const rewrite = src => (src ? src.replace(/@group\((\d+)\)\s+@binding\((\d+)\)/g, (full, gs, bs) => {
+      const nb = remap.get(`${gs}:${bs}`);
+      return nb !== undefined ? `@group(${gs}) @binding(${nb})` : full;
+    }) : src);
+    return {remap, sources: sources.map(rewrite)};
+  }
+
   createGraphicsPipeline(id, desc) {
     const vs = this.#shaders.get(desc.vsShaderId);
     const fs = desc.fsShaderId ? this.#shaders.get(desc.fsShaderId) : null;
@@ -2271,6 +2313,17 @@ export class WebGPUVk {
       : flatLastMode === 'line-strip' ? 'line-list'
       : rawTopology;
     const isStrip = topology === 'line-strip' || topology === 'triangle-strip';
+    const hiRemap = this.#remapHighBindings([vsCode, fsWgsl]);
+    if (hiRemap.remap) {
+      if (hiRemap.sources[0] && hiRemap.sources[0] !== vsCode) {
+        vsCode = hiRemap.sources[0];
+        vsMod = this.#device.createShaderModule({code: vsCode});
+      }
+      if (hiRemap.sources[1] && hiRemap.sources[1] !== fsWgsl) {
+        fsWgsl = hiRemap.sources[1];
+        fsMod = this.#device.createShaderModule({code: fsWgsl});
+      }
+    }
     if (!fsMod && !depthStencil) {
       if (!this.#dummyFsMod) {
         this.#dummyFsMod = this.#device.createShaderModule({code: '@fragment fn main() -> @location(0) vec4<f32> { return vec4<f32>(0.0); }'});
@@ -2389,7 +2442,7 @@ export class WebGPUVk {
       extraVbCopies,
       hasDivisor,
       isStrip, pipeDesc, vsCode, vsEntry: desc.vsEntry || 'main',
-      fsCode: fsWgsl || '', fsTexVars, fsOutLocs,
+      fsCode: fsWgsl || '', fsTexVars, fsOutLocs, bindingRemap: hiRemap.remap,
       variants: new Map(),
     });
     return 0;
@@ -4235,7 +4288,7 @@ export class WebGPUVk {
       const isImgSamp = (rawB & 0x80000000) !== 0;
       const g = (b.group ?? ((rawB >>> 16) & 0x7fff)) >>> 0;
       const rawSlot = rawB & 0xffff;
-      const slot = flatRemap?.get(`${g}:${rawSlot}`) ?? rawSlot;
+      const slot = pipeObj.bindingRemap?.get(`${g}:${rawSlot}`) ?? flatRemap?.get(`${g}:${rawSlot}`) ?? rawSlot;
       if (isImgSamp) {
         const rawOff = Number(b.offset || 0);
         const rawRng = Number(b.range || 0);
@@ -5672,9 +5725,14 @@ export class WebGPUVk {
   createComputePipeline(id, shaderId, entryPoint = 'main') {
     const sh = this.#shaders.get(shaderId);
     if (!sh) return -22;
+    const hiRemap = this.#remapHighBindings([sh.wgsl]);
+    const csWgsl = hiRemap.sources[0] || sh.wgsl;
+    const csMod = (hiRemap.remap && csWgsl && csWgsl !== sh.wgsl)
+      ? this.#device.createShaderModule({code: csWgsl})
+      : sh.module;
     const pipeline = this.#device.createComputePipeline({
       layout: 'auto',
-      compute: {module: sh.module, entryPoint},
+      compute: {module: csMod, entryPoint},
     });
     const usedBindings = new Map();
     const texDims = new Map();
@@ -5682,9 +5740,9 @@ export class WebGPUVk {
     const sintTexBindings = new Set();
     const arrayLenStorageBindings = new Set();
     const storageTexBindings = new Set();
-    if (sh.wgsl) {
-      for (const m of sh.wgsl.matchAll(/@group\((\d+)\)\s+@binding\((\d+)\)\s+var(?:<([^>]+)>)?\s+(\w+)\s*:\s*([^;]+);/g)) {
-        const refs = sh.wgsl.match(new RegExp(`\\b${m[4]}\\b`, 'g'));
+    if (csWgsl) {
+      for (const m of csWgsl.matchAll(/@group\((\d+)\)\s+@binding\((\d+)\)\s+var(?:<([^>]+)>)?\s+(\w+)\s*:\s*([^;]+);/g)) {
+        const refs = csWgsl.match(new RegExp(`\\b${m[4]}\\b`, 'g'));
         if (!refs || refs.length <= 1) continue;
         const space = (m[3] || '').trim();
         const ty = m[5].trim();
@@ -5696,12 +5754,12 @@ export class WebGPUVk {
           if (ty.includes('<i32>') || ty.includes('sint,')) sintTexBindings.add(`${m[1]}:${m[2]}`);
           const dm = ty.match(/^texture_(?:depth_|multisampled_|storage_)?(2d_array|cube_array|cube|3d|2d|1d)\b/);
           if (dm) texDims.set(`${m[1]}:${m[2]}`, dm[1].replace('_', '-'));
-        } else if (kind === 'storage' && new RegExp(`arrayLength\\(\\s*\\(?&\\s*${m[4]}\\b`).test(sh.wgsl)) {
+        } else if (kind === 'storage' && new RegExp(`arrayLength\\(\\s*\\(?&\\s*${m[4]}\\b`).test(csWgsl)) {
           arrayLenStorageBindings.add(`${m[1]}:${m[2]}`);
         }
       }
     }
-    this.#pipelines.set(id, {id, gen: ++this.#pipeGen, pipeline, kind: 'compute', usedBindings, texDims, uintTexBindings, sintTexBindings, arrayLenStorageBindings, storageTexBindings, strictBindings: Boolean(sh.fromSpirv)});
+    this.#pipelines.set(id, {id, gen: ++this.#pipeGen, pipeline, kind: 'compute', usedBindings, texDims, uintTexBindings, sintTexBindings, arrayLenStorageBindings, storageTexBindings, bindingRemap: hiRemap.remap, strictBindings: Boolean(sh.fromSpirv)});
     return 0;
   }
 
