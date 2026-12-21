@@ -4492,19 +4492,25 @@ export class WebGPUVk {
           }
           if (!view) {
           if (img.format && img.format.startsWith('depth') && img.format.includes('stencil') && pipeObj.uintTexBindings?.has(`${g}:${slot}`)) {
-            const sk = `ST:${wantDim || '2d'}:${baseMip}:${baseLayer}:${img.sampleCount || 1}`;
+            const bl = Math.min(baseLayer, Math.max(0, (img.arrayLayers || 1) - 1));
+            const sk = `ST:${wantDim || '2d'}:${baseMip}:${bl}:${img.sampleCount || 1}`;
             if (!img.subViews) img.subViews = new Map();
             view = img.subViews.get(sk);
             if (!view) {
-              const vdesc = {aspect: 'stencil-only', baseMipLevel: baseMip, baseArrayLayer: baseLayer};
+              const srcTex = img.msaaLayerTextures ? img.msaaLayerTextures[Math.min(bl, img.msaaLayerTextures.length - 1)] : img.texture;
+              const vdesc = {aspect: 'stencil-only', baseMipLevel: baseMip, baseArrayLayer: img.msaaLayerTextures ? 0 : bl};
               if (img.sampleCount === 1) {
                 if (wantDim) vdesc.dimension = wantDim;
                 if (wantDim === '2d' || (!wantDim && img.arrayLayers > 1)) vdesc.arrayLayerCount = 1;
               }
-              view = img.texture.createView(vdesc);
+              view = srcTex.createView(vdesc);
               img.subViews.set(sk, view);
             }
             tag = `IS${imgId}:${sk}`;
+          } else if (img.msaaLayerTextures) {
+            const bl = Math.min(baseLayer, img.msaaLayerTextures.length - 1);
+            view = this.#getRtView(img, 0, bl);
+            tag = `IM${imgId}:${bl}`;
           } else if (img.format && img.format.startsWith('depth') && img.sampleCount === 1) {
             if (wantDepthTex) {
               const needDimSub = wantDim && (
