@@ -9937,6 +9937,13 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                         None
                     };
                     let mut mi = 0usize;
+                    if let Some(members) = members_opt {
+                        if let Some(m0) = members.first() {
+                            if m0.offset >= 4 && m0.binding.is_none() {
+                                out.push_str(&format!("    @size({}) _vmia_lead_pad: u32,\n", m0.offset));
+                            }
+                        }
+                    }
                     while let Some(mline) = lines.next() {
                         if mline == "}" {
                             out.push_str("}\n");
