@@ -80,6 +80,16 @@ void lift_forget(Lift *l, uint32_t slot) {
 
 static IrValue C(Lift *l, IrType ty, uint64_t v) { return ir_const(l->b, ty, v); }
 static IrValue C64(Lift *l, uint64_t v) { return ir_const(l->b, IR_I64, v); }
+static IrValue PC64(Lift *l, uint64_t v) {
+    IrValue r = ir_const(l->b, IR_I64, v);
+    if (r < l->b->nops) l->b->ops[r].flags |= IR_OP_PC_REL;
+    return r;
+}
+static IrValue PC32(Lift *l, uint32_t v) {
+    IrValue r = ir_const(l->b, IR_I32, v);
+    if (r < l->b->nops) l->b->ops[r].flags |= IR_OP_PC_REL;
+    return r;
+}
 static IrValue C32(Lift *l, uint64_t v) { return ir_const(l->b, IR_I32, v); }
 static IrType T(Lift *l, IrValue v) { return ir_value_type(l->b, v); }
 static IrValue bin(Lift *l, IrOpcode op, IrValue x, IrValue y) { return ir_bin(l->b, op, x, y); }
@@ -179,7 +189,7 @@ static IrValue effective_address(Lift *l, int lea) {
     uint64_t disp = d->disp_size ? sext_bytes(field(l, d->disp_pos, d->disp_size), d->disp_size) : 0;
     IrValue a;
     if (d->is_rip_rel) {
-        a = C64(l, l->next + disp);
+        a = PC64(l, l->next + disp);
     } else if (l->asz == 4) {
         unsigned mod = d->modrm >> 6;
         int base = -1, index = -1, scale = 0;
@@ -1167,7 +1177,7 @@ static void lift_insn(Lift *l) {
         return;
     }
     case 0xe8:
-        push(l, C64(l, l->next));
+        push(l, PC64(l, l->next));
         jump(l, l->next + imm(l));
         l->b->term.hint = IR_HINT_CALL;
         l->b->term.pc_false = l->next;
@@ -1217,7 +1227,7 @@ static void lift_insn(Lift *l) {
         if (reg == 2 || reg == 4) {
             LiftOperand src = lift_rm(l, 8);
             IrValue target = lift_read(l, &src);
-            if (reg == 2) push(l, C64(l, l->next));
+            if (reg == 2) push(l, PC64(l, l->next));
             jump_ind(l, target, reg == 2 ? IR_HINT_CALL : IR_HINT_NONE);
             return;
         }
@@ -1235,7 +1245,7 @@ static void lift_insn(Lift *l) {
             IrValue seg = lift_load(l, IR_I16, bin(l, IR_ADD, m.addr, C64(l, size)), 0);
             if (reg == 3) {
                 push(l, C64(l, 0x33));
-                push(l, C64(l, l->next));
+                push(l, PC64(l, l->next));
             }
             IrValue is_compat =
                 cmp(l, IR_EQ, bin(l, IR_AND, lift_zext(l, seg, IR_I64), C64(l, 0xffff)), C64(l, 0x23));
@@ -1286,7 +1296,7 @@ static void lift_map1(Lift *l) {
     }
     switch (op) {
     case 0x05: { // SYSCALL
-        lift_write_reg(l, X86_RCX, 8, C64(l, l->next));
+        lift_write_reg(l, X86_RCX, 8, PC64(l, l->next));
         lift_write_reg(l, 11, 8, rflags(l));
         flush(l); // the instruction's writes, then where it goes
         ir_term_syscall(l->b, l->next);
@@ -1654,7 +1664,7 @@ static void lift_compat_insn(Lift *l, X86CompatKind ck) {
         jump(l, (uint32_t)(l->next + imm(l)));
         return;
     case X86_COMPAT_CALL_REL:
-        compat_push(l, 4, C32(l, (uint32_t)l->next));
+        compat_push(l, 4, PC32(l, (uint32_t)l->next));
         jump(l, (uint32_t)(l->next + imm(l)));
         return;
     case X86_COMPAT_JCC:
@@ -1686,7 +1696,7 @@ static void lift_compat_insn(Lift *l, X86CompatKind ck) {
     case X86_COMPAT_CALL_RM: {
         LiftOperand op = lift_rm(l, 4);
         IrValue target = lift_zext(l, lift_read(l, &op), IR_I64);
-        compat_push(l, 4, C32(l, (uint32_t)l->next));
+        compat_push(l, 4, PC32(l, (uint32_t)l->next));
         jump_ind(l, target, IR_HINT_CALL);
         return;
     }
@@ -1717,7 +1727,7 @@ static void lift_compat_insn(Lift *l, X86CompatKind ck) {
             uint16_t seg = (uint16_t)field(l, d->imm_pos + 4, 2);
             if (seg == 0x33) {
                 compat_push(l, 4, C32(l, 0x23));
-                compat_push(l, 4, C32(l, (uint32_t)l->next));
+                compat_push(l, 4, PC32(l, (uint32_t)l->next));
                 lift_put(l, X86_SLOT_COMPAT, C32(l, 0));
                 jump(l, off);
                 l->direct = 0;
@@ -1747,7 +1757,7 @@ static void lift_compat_insn(Lift *l, X86CompatKind ck) {
             IrValue seg = lift_load(l, IR_I16, bin(l, IR_ADD, m.addr, C64(l, 4)), 0);
             if (modrm_op(l) == 3) {
                 compat_push(l, 4, C32(l, 0x23));
-                compat_push(l, 4, C32(l, (uint32_t)l->next));
+                compat_push(l, 4, PC32(l, (uint32_t)l->next));
             }
             lift_put(l, X86_SLOT_COMPAT,
                      cmp(l, IR_EQ, bin(l, IR_AND, lift_zext(l, seg, IR_I64), C64(l, 0xffff)), C64(l, 0x23)));

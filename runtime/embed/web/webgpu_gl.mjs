@@ -153,6 +153,23 @@ function expandToRgba8(src, w, h, fmt) {
   return out;
 }
 
+function blendFactorOf(f) {
+  switch (f) {
+  case 0x0000: return 'zero';
+  case 0x0001: return 'one';
+  case 0x0300: return 'src';
+  case 0x0301: return 'one-minus-src';
+  case 0x0302: return 'src-alpha';
+  case 0x0303: return 'one-minus-src-alpha';
+  case 0x0304: return 'dst-alpha';
+  case 0x0305: return 'one-minus-dst-alpha';
+  case 0x0306: return 'dst';
+  case 0x0307: return 'one-minus-dst';
+  case 0x0308: return 'src-alpha-saturated';
+  default: return 'one';
+  }
+}
+
 export class WebGPUGl {
   #device;
   #adapterInfo;
@@ -200,14 +217,25 @@ export class WebGPUGl {
   // Bound state
   #boundRb = 0;
   #boundFb = 0;
+  #boundReadFb = 0;
+  #blitPipeline = null;
+  #blitLayout = null;
+  #blitUbo = null;
   #boundArrayBuf = 0;
   #boundElemBuf = 0;
   #boundTexBuf = 0;
+  #boundUniformBuf = 0;
+  #boundBufByTarget = new Map(); // target -> bufId
+  #uboBindings = new Map(); // bindingPoint -> {bufId, offset, size}
+  #fallbackUbo = null;
   #boundVao = 0;
   #usedProgram = 0;
   #activeTexUnit = 0;
   #boundTex = new Map();    // unit -> 2D texId
   #boundTboTex = new Map(); // unit -> TBO texId
+  #constAttribs = new Map(); // loc -> {vals: Float32Array, buf: GPUBuffer}
+  #blendSrc = 0x0001; // GL_ONE
+  #blendDst = 0x0000; // GL_ZERO
   #clearColor = {r: 0, g: 0, b: 0, a: 1};
   #clearDepth = 1.0;
   #viewport = {x: 0, y: 0, w: 0, h: 0};
@@ -340,17 +368,61 @@ export class WebGPUGl {
     const mem = new Uint8Array(this.#memory().buffer);
     let len = 0;
     while (p + len < mem.length && mem[p + len] !== 0) ++len;
-    return new TextDecoder().decode(mem.subarray(p, p + len));
+    return new TextDecoder().decode(mem.slice(p, p + len));
   }
   #decoder = new TextDecoder();
   #str(ptr, len) { return this.#decoder.decode(this.#bytes(ptr, len).slice()); }
 
-  #currentTarget() {
-    const fb = this.#framebuffers.get(this.#boundFb);
+  #targetFor(fbId) {
+    const fb = this.#framebuffers.get(fbId);
     if (!fb) return null;
     if (fb.colorRb) return this.#renderbuffers.get(fb.colorRb) || null;
     if (fb.colorTex) return this.#textures.get(fb.colorTex) || null;
     return null;
+  }
+
+  #currentTarget() {
+    return this.#targetFor(this.#boundFb);
+  }
+
+  #ensureBlitPipeline() {
+    if (this.#blitPipeline) return;
+    const wgsl = `
+      struct BlitRect { u0: f32, v0: f32, u1: f32, v1: f32 };
+      @group(0) @binding(0) var<uniform> rect: BlitRect;
+      @group(0) @binding(1) var srcTex: texture_2d<f32>;
+      @group(0) @binding(2) var srcSamp: sampler;
+      struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
+      @vertex fn vs(@builtin(vertex_index) idx: u32) -> VSOut {
+        var p = array<vec2<f32>, 4>(vec2<f32>(-1.0, 1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0));
+        var t = array<vec2<f32>, 4>(vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 1.0));
+        var out: VSOut;
+        out.pos = vec4<f32>(p[idx], 0.0, 1.0);
+        out.uv = vec2<f32>(mix(rect.u0, rect.u1, t[idx].x), mix(rect.v0, rect.v1, t[idx].y));
+        return out;
+      }
+      @fragment fn fs(in: VSOut) -> @location(0) vec4<f32> {
+        return textureSample(srcTex, srcSamp, in.uv);
+      }
+    `;
+    const mod = this.#device.createShaderModule({code: wgsl});
+    this.#blitLayout = this.#device.createBindGroupLayout({
+      entries: [
+        {binding: 0, visibility: GPUShaderStage.VERTEX, buffer: {type: 'uniform'}},
+        {binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: {sampleType: 'float'}},
+        {binding: 2, visibility: GPUShaderStage.FRAGMENT, sampler: {type: 'filtering'}},
+      ],
+    });
+    this.#blitPipeline = this.#device.createRenderPipeline({
+      layout: this.#device.createPipelineLayout({bindGroupLayouts: [this.#blitLayout]}),
+      vertex: {module: mod, entryPoint: 'vs'},
+      fragment: {module: mod, entryPoint: 'fs', targets: [{format: 'rgba8unorm'}]},
+      primitive: {topology: 'triangle-strip'},
+    });
+    this.#blitUbo = this.#device.createBuffer({
+      size: 16,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
   }
 
   #ensureDepth(target) {
@@ -435,14 +507,30 @@ export class WebGPUGl {
     return this.#activePass;
   }
 
+  static #EXTS = [
+    'GL_ARB_framebuffer_object', 'GL_EXT_framebuffer_object', 'GL_EXT_framebuffer_blit',
+    'GL_EXT_framebuffer_multisample', 'GL_ARB_polygon_offset_clamp', 'GL_ARB_sampler_objects',
+    'GL_ARB_uniform_buffer_object', 'GL_ARB_vertex_array_object', 'GL_ARB_instanced_arrays',
+    'GL_ARB_draw_elements_base_vertex', 'GL_ARB_texture_non_power_of_two', 'GL_ARB_texture_swizzle',
+    'GL_ARB_draw_buffers', 'GL_ARB_draw_buffers_blend',
+    'GL_ARB_texture_cube_map_array', 'GL_EXT_blend_equation_separate',
+    'GL_EXT_blend_func_separate', 'GL_ARB_shader_bit_encoding', 'GL_EXT_shader_integer_mix',
+    'GL_ARB_vertex_buffer_object', 'GL_ARB_vertex_shader', 'GL_ARB_fragment_shader',
+    'GL_ARB_shader_objects', 'GL_ARB_shading_language_100', 'GL_ARB_map_buffer_range',
+    'GL_ARB_texture_float', 'GL_ARB_texture_rg', 'GL_ARB_depth_texture',
+    'GL_ARB_half_float_pixel', 'GL_ARB_half_float_vertex', 'GL_ARB_framebuffer_sRGB',
+    'GL_EXT_framebuffer_sRGB', 'GL_EXT_texture_sRGB', 'GL_EXT_packed_depth_stencil',
+    'GL_ARB_color_buffer_float', 'GL_ARB_texture_storage', 'GL_ARB_texture_multisample',
+  ];
+
   #glString(name, index) {
-    if (index >= 0) return null;
+    if (index >= 0) return name === GL.EXTENSIONS ? (WebGPUGl.#EXTS[index] ?? null) : null;
     switch (name) {
     case GL.VENDOR: return 'vmia';
     case GL.RENDERER: return this.rendererName;
     case GL.VERSION: return '3.3 (vmia WebGPU)';
     case GL.SHADING_LANGUAGE_VERSION: return '3.30 (vmia WebGPU)';
-    case GL.EXTENSIONS: return 'GL_ARB_framebuffer_object GL_EXT_framebuffer_object GL_EXT_framebuffer_blit GL_EXT_framebuffer_multisample';
+    case GL.EXTENSIONS: return WebGPUGl.#EXTS.join(' ');
     default: return null;
     }
   }
@@ -606,10 +694,12 @@ export class WebGPUGl {
       if (!a.enabled || !a.bufferId) continue;
       if (!prog.attribLocs.has(loc)) continue;
       const stepMode = a.divisor ? 'instance' : 'vertex';
-      const key = `${a.bufferId}:${a.stride}:${stepMode}`;
+      const baseOff = (a.stride > 0 ? Math.floor(a.offset / a.stride) * a.stride : a.offset) & ~3;
+      const relOff = a.offset - baseOff;
+      const key = `${a.bufferId}:${a.stride}:${stepMode}:${baseOff}`;
       let slot = slotMap.get(key);
       if (!slot) {
-        slot = {bufferId: a.bufferId, arrayStride: a.stride, stepMode, attributes: []};
+        slot = {bufferId: a.bufferId, baseOffset: baseOff, arrayStride: a.stride, stepMode, attributes: []};
         slotMap.set(key, slot);
         slots.push(slot);
       }
@@ -619,16 +709,34 @@ export class WebGPUGl {
       else if (wantSigned === false && fmt.startsWith('sint')) fmt = 'u' + fmt.slice(1);
       slot.attributes.push({
         shaderLocation: loc,
-        offset: a.offset,
+        offset: relOff,
         format: fmt,
       });
     }
 
-    // If the shader expects vertex attributes that aren't bound, skip safely instead of triggering WebGPU validation error.
+    // Provide constant generic vertex attributes (glVertexAttrib4f, default 0,0,0,1) for disabled arrays.
     const providedLocs = new Set();
     for (const s of slots) for (const attr of s.attributes) providedLocs.add(attr.shaderLocation);
     for (const reqLoc of prog.attribLocs) {
-      if (!providedLocs.has(reqLoc)) return;
+      if (providedLocs.has(reqLoc)) continue;
+      let ca = this.#constAttribs.get(reqLoc);
+      if (!ca) {
+        const vals = new Float32Array([0, 0, 0, 1]);
+        const buf = this.#device.createBuffer({
+          size: 16,
+          usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+        });
+        this.#device.queue.writeBuffer(buf, 0, vals);
+        ca = {vals, buf};
+        this.#constAttribs.set(reqLoc, ca);
+      }
+      slots.push({
+        bufferId: 0,
+        constBuf: ca.buf,
+        arrayStride: 0,
+        stepMode: 'instance',
+        attributes: [{shaderLocation: reqLoc, offset: 0, format: 'float32x4'}],
+      });
     }
 
     const depthTex = this.#ensureDepth(target);
@@ -637,7 +745,9 @@ export class WebGPUGl {
       ? ((indexType === GL.UNSIGNED_SHORT || indexType === GL.UNSIGNED_BYTE) ? 'uint16' : 'uint32')
       : undefined;
     const depthWrite = this.#depthTest && this.#depthMask && (!this.#blend || instanceCount > 1);
-    const pipeKey = `${topology}|${this.#depthTest ? 1 : 0}|${depthWrite ? 1 : 0}|${this.#blend ? 1 : 0}|${this.#cullFace ? 1 : 0}|${stripIndexFormat || ''}|${JSON.stringify(slots.map(s => [s.arrayStride, s.stepMode, s.attributes]))}`;
+    const bSrc = blendFactorOf(this.#blendSrc);
+    const bDst = blendFactorOf(this.#blendDst);
+    const pipeKey = `${topology}|${this.#depthTest ? 1 : 0}|${depthWrite ? 1 : 0}|${this.#blend ? `${bSrc}:${bDst}` : '0'}|${this.#cullFace ? 1 : 0}|${stripIndexFormat || ''}|${JSON.stringify(slots.map(s => [s.arrayStride, s.stepMode, s.attributes]))}`;
     let pipeline = prog.pipelines.get(pipeKey);
     if (!pipeline) {
       try {
@@ -654,8 +764,8 @@ export class WebGPUGl {
             targets: [{
               format: 'rgba8unorm',
               blend: this.#blend ? {
-                color: {srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add'},
-                alpha: {srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add'},
+                color: {srcFactor: bSrc, dstFactor: bDst, operation: 'add'},
+                alpha: {srcFactor: bSrc, dstFactor: bDst, operation: 'add'},
               } : undefined,
             }],
           },
@@ -697,6 +807,13 @@ export class WebGPUGl {
           bgKey += (i ? ',' : '') + (texObj?.ver || 0);
         }
       }
+      if (prog.uboBlocks?.length > 0) {
+        for (const ub of prog.uboBlocks) {
+          const b = this.#uboBindings.get(ub.glBinding);
+          const buf = b ? this.#buffers.get(b.bufId) : null;
+          bgKey += `|u:${ub.binding}:${buf?.ver || 0}:${b?.offset || 0}:${b?.size || 0}`;
+        }
+      }
       bindGroup = prog.bindGroups.get(bgKey);
       if (bindGroup) {
         this.stats.bgHits++;
@@ -721,6 +838,26 @@ export class WebGPUGl {
             entries.push({binding: t.sampler_binding, resource: this.#defaultSampler});
           }
         }
+        if (prog.uboBlocks?.length > 0) {
+          if (!this.#fallbackUbo) {
+            this.#fallbackUbo = this.#device.createBuffer({
+              size: 65536,
+              usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+            });
+          }
+          for (const ub of prog.uboBlocks) {
+            const b = this.#uboBindings.get(ub.glBinding);
+            const buf = b ? this.#buffers.get(b.bufId) : null;
+            if (buf?.gpuBuffer) {
+              const off = (b.offset || 0) & ~255;
+              const avail = Math.max(16, buf.gpuBuffer.size - off);
+              const sz = b.size > 0 ? Math.min(b.size, avail) : avail;
+              entries.push({binding: ub.binding, resource: {buffer: buf.gpuBuffer, offset: off, size: sz}});
+            } else {
+              entries.push({binding: ub.binding, resource: {buffer: this.#fallbackUbo, offset: 0, size: 65536}});
+            }
+          }
+        }
         bindGroup = this.#device.createBindGroup({layout: prog.bindGroupLayout, entries});
         if (prog.bindGroups.size >= 128) prog.bindGroups.clear();
         prog.bindGroups.set(bgKey, bindGroup);
@@ -741,8 +878,12 @@ export class WebGPUGl {
     }
     if (bindGroup) pass.setBindGroup(0, bindGroup, dynOffsets);
     for (let i = 0; i < slots.length; ++i) {
-      const b = this.#buffers.get(slots[i].bufferId);
-      if (b?.gpuBuffer) pass.setVertexBuffer(i, b.gpuBuffer);
+      if (slots[i].constBuf) {
+        pass.setVertexBuffer(i, slots[i].constBuf);
+      } else {
+        const b = this.#buffers.get(slots[i].bufferId);
+        if (b?.gpuBuffer) pass.setVertexBuffer(i, b.gpuBuffer, slots[i].baseOffset || 0);
+      }
     }
     if (indexed) {
       const eb = this.#buffers.get(this.#currentElemBuf());
@@ -815,6 +956,13 @@ export class WebGPUGl {
         case 0x821C: /* GL_MINOR_VERSION */
           this.#i32(outPtr, 1)[0] = 3;
           break;
+        case 0x821D: /* GL_NUM_EXTENSIONS */
+          this.#i32(outPtr, 1)[0] = WebGPUGl.#EXTS.length;
+          break;
+        case 0x8824: /* GL_MAX_DRAW_BUFFERS */
+        case 0x8CDF: /* GL_MAX_COLOR_ATTACHMENTS */
+          this.#i32(outPtr, 1)[0] = 4;
+          break;
         case 0x8869: /* GL_MAX_VERTEX_ATTRIBS */
         case 0x8872: /* GL_MAX_TEXTURE_IMAGE_UNITS */
         case 0x8B4C: /* GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS */
@@ -824,7 +972,55 @@ export class WebGPUGl {
           this.#i32(outPtr, 1)[0] = 32;
           break;
         case 0x8D57: /* GL_MAX_SAMPLES */
-          this.#i32(outPtr, 1)[0] = 4;
+        case 0x910E: /* GL_MAX_COLOR_TEXTURE_SAMPLES */
+        case 0x910F: /* GL_MAX_DEPTH_TEXTURE_SAMPLES */
+        case 0x9110: /* GL_MAX_INTEGER_SAMPLES */
+          this.#i32(outPtr, 1)[0] = 8;
+          break;
+        case 0x8A2B: /* GL_MAX_VERTEX_UNIFORM_BLOCKS */
+        case 0x8A2D: /* GL_MAX_FRAGMENT_UNIFORM_BLOCKS */
+          this.#i32(outPtr, 1)[0] = 14;
+          break;
+        case 0x8A2E: /* GL_MAX_COMBINED_UNIFORM_BLOCKS */
+        case 0x8A2F: /* GL_MAX_UNIFORM_BUFFER_BINDINGS */
+          this.#i32(outPtr, 1)[0] = 28;
+          break;
+        case 0x8A30: /* GL_MAX_UNIFORM_BLOCK_SIZE */
+          this.#i32(outPtr, 1)[0] = 65536;
+          break;
+        case 0x8A34: /* GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT */
+          this.#i32(outPtr, 1)[0] = 256;
+          break;
+        case 0x8B4A: /* GL_MAX_VERTEX_UNIFORM_COMPONENTS */
+        case 0x8B49: /* GL_MAX_FRAGMENT_UNIFORM_COMPONENTS */
+          this.#i32(outPtr, 1)[0] = 4096;
+          break;
+        case 0x8B4B: /* GL_MAX_VARYING_COMPONENTS / GL_MAX_VARYING_FLOATS */
+        case 0x9122: /* GL_MAX_VERTEX_OUTPUT_COMPONENTS */
+        case 0x9125: /* GL_MAX_FRAGMENT_INPUT_COMPONENTS */
+          this.#i32(outPtr, 1)[0] = 64;
+          break;
+        case 0x8DFC: /* GL_MAX_VARYING_VECTORS */
+          this.#i32(outPtr, 1)[0] = 16;
+          break;
+        case 0x8DFB: /* GL_MAX_VERTEX_UNIFORM_VECTORS */
+        case 0x8DFD: /* GL_MAX_FRAGMENT_UNIFORM_VECTORS */
+          this.#i32(outPtr, 1)[0] = 1024;
+          break;
+        case 0x0D32: /* GL_MAX_CLIP_DISTANCES */
+          this.#i32(outPtr, 1)[0] = 8;
+          break;
+        case 0x88FF: /* GL_MAX_ARRAY_TEXTURE_LAYERS */
+          this.#i32(outPtr, 1)[0] = 256;
+          break;
+        case 0x8073: /* GL_MAX_3D_TEXTURE_SIZE */
+          this.#i32(outPtr, 1)[0] = 2048;
+          break;
+        case 0x851C: /* GL_MAX_CUBE_MAP_TEXTURE_SIZE */
+          this.#i32(outPtr, 1)[0] = 4096;
+          break;
+        case 0x8C2B: /* GL_MAX_TEXTURE_BUFFER_SIZE */
+          this.#i32(outPtr, 1)[0] = 65536;
           break;
         case 0x8CA6: /* GL_FRAMEBUFFER_BINDING */
           this.#i32(outPtr, 1)[0] = this.#boundFb;
@@ -864,7 +1060,10 @@ export class WebGPUGl {
         else if (cap === GL.BLEND) this.#blend = false;
         else if (cap === GL.CULL_FACE) this.#cullFace = false;
       },
-      glBlendFunc: () => {},
+      glBlendFunc: (sfactor, dfactor) => {
+        this.#blendSrc = sfactor;
+        this.#blendDst = dfactor;
+      },
       glDepthFunc: () => {},
       glCullFace: () => {},
       glClearDepthf: d => { this.#clearDepth = Math.max(0, Math.min(1, d)); },
@@ -892,10 +1091,15 @@ export class WebGPUGl {
         if (this.#activeEnc) this.#flushFrame();
         const ids = this.#u32(ptr, n);
         for (let i = 0; i < n; ++i) {
-          const rb = this.#renderbuffers.get(ids[i]);
+          const id = ids[i];
+          const rb = this.#renderbuffers.get(id);
           if (rb?.texture) { const old = rb.texture; this.#device.queue.onSubmittedWorkDone().then(() => old.destroy()); }
           if (rb?.depthTexture) { const old = rb.depthTexture; this.#device.queue.onSubmittedWorkDone().then(() => old.destroy()); }
-          this.#renderbuffers.delete(ids[i]);
+          this.#renderbuffers.delete(id);
+          for (const fb of this.#framebuffers.values()) {
+            if (fb.colorRb === id) fb.colorRb = 0;
+            if (fb.depthRb === id) fb.depthRb = 0;
+          }
         }
       },
       glBindRenderbuffer: (target, id) => { this.#boundRb = id; },
@@ -931,22 +1135,80 @@ export class WebGPUGl {
         for (let i = 0; i < n; ++i) this.#framebuffers.delete(ids[i]);
       },
       glBindFramebuffer: (target, id) => {
-        if (this.#boundFb !== id) {
-          this.#endPass();
-          this.#boundFb = id;
+        if (target === 0x8CA8 /* GL_READ_FRAMEBUFFER */) {
+          this.#boundReadFb = id;
+        } else if (target === 0x8CA9 /* GL_DRAW_FRAMEBUFFER */) {
+          if (this.#boundFb !== id) { this.#endPass(); this.#boundFb = id; }
+        } else {
+          if (this.#boundFb !== id) { this.#endPass(); this.#boundFb = id; }
+          this.#boundReadFb = id;
         }
       },
       glFramebufferRenderbuffer: (target, attachment, rbTarget, rbId) => {
         this.#endPass();
-        const fb = this.#framebuffers.get(this.#boundFb);
+        const fbId = (target === 0x8CA8) ? this.#boundReadFb : this.#boundFb;
+        const fb = this.#framebuffers.get(fbId);
         if (fb && attachment === GL.COLOR_ATTACHMENT0) { fb.colorRb = rbId; fb.colorTex = 0; }
+        else if (fb && (attachment === 0x8D00 || attachment === 0x8D20 || attachment === 0x821A)) { fb.depthRb = rbId; fb.depthTex = 0; }
       },
       glFramebufferTexture2D: (target, attachment, textarget, texId, level) => {
         this.#endPass();
-        const fb = this.#framebuffers.get(this.#boundFb);
+        const fbId = (target === 0x8CA8) ? this.#boundReadFb : this.#boundFb;
+        const fb = this.#framebuffers.get(fbId);
         if (fb && attachment === GL.COLOR_ATTACHMENT0) { fb.colorTex = texId; fb.colorRb = 0; }
+        else if (fb && (attachment === 0x8D00 || attachment === 0x8D20 || attachment === 0x821A)) { fb.depthTex = texId; fb.depthRb = 0; }
       },
-      glCheckFramebufferStatus: () => (this.#currentTarget()?.texture ? GL.FRAMEBUFFER_COMPLETE : 0),
+      glCheckFramebufferStatus: target => {
+        const fbId = (target === 0x8CA8) ? this.#boundReadFb : this.#boundFb;
+        const fb = this.#framebuffers.get(fbId);
+        return (this.#targetFor(fbId)?.texture || (fb && (fb.depthTex || fb.depthRb))) ? GL.FRAMEBUFFER_COMPLETE : 0;
+      },
+      glBlitFramebuffer: (sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, mask, filter) => {
+        if (!(mask & GL.COLOR_BUFFER_BIT)) return;
+        const src = this.#targetFor(this.#boundReadFb);
+        const dst = this.#targetFor(this.#boundFb);
+        if (!src?.texture || !dst?.texture || src === dst) return;
+        const vx = Math.max(0, Math.min(dx0, dx1));
+        const maxDx = Math.min(dst.width, Math.max(dx0, dx1));
+        const minDy = Math.max(0, Math.min(dy0, dy1));
+        const maxDy = Math.min(dst.height, Math.max(dy0, dy1));
+        const vw = maxDx - vx;
+        const vh = maxDy - minDy;
+        const vy = dst.height - maxDy;
+        if (vw <= 0 || vh <= 0 || src.width <= 0 || src.height <= 0) return;
+        this.#flushFrame();
+        this.#ensureBlitPipeline();
+        const u0 = (dx0 <= dx1 ? sx0 : sx1) / src.width;
+        const u1 = (dx0 <= dx1 ? sx1 : sx0) / src.width;
+        const vTop = 1.0 - (dy0 <= dy1 ? sy1 : sy0) / src.height;
+        const vBot = 1.0 - (dy0 <= dy1 ? sy0 : sy1) / src.height;
+        this.#device.queue.writeBuffer(this.#blitUbo, 0, new Float32Array([u0, vTop, u1, vBot]));
+        const bg = this.#device.createBindGroup({
+          layout: this.#blitLayout,
+          entries: [
+            {binding: 0, resource: {buffer: this.#blitUbo}},
+            {binding: 1, resource: src.view || (src.view = src.texture.createView())},
+            {binding: 2, resource: this.#defaultSampler},
+          ],
+        });
+        const enc = this.#device.createCommandEncoder();
+        const pass = enc.beginRenderPass({
+          colorAttachments: [{
+            view: dst.view || (dst.view = dst.texture.createView()),
+            loadOp: 'load',
+            storeOp: 'store',
+          }],
+        });
+        pass.setViewport(vx, vy, vw, vh, 0, 1);
+        pass.setPipeline(this.#blitPipeline);
+        pass.setBindGroup(0, bg);
+        pass.draw(4);
+        pass.end();
+        this.#device.queue.submit([enc.finish()]);
+        this.stats.draws++;
+        this.stats.passes++;
+        this.stats.submits++;
+      },
 
       // Textures
       glGenTextures: (n, outPtr) => {
@@ -961,10 +1223,15 @@ export class WebGPUGl {
         if (this.#activeEnc) this.#flushFrame();
         const ids = this.#u32(ptr, n);
         for (let i = 0; i < n; ++i) {
-          const t = this.#textures.get(ids[i]);
+          const id = ids[i];
+          const t = this.#textures.get(id);
           if (t?.texture) { const old = t.texture; this.#device.queue.onSubmittedWorkDone().then(() => old.destroy()); }
           if (t?.depthTexture) { const old = t.depthTexture; this.#device.queue.onSubmittedWorkDone().then(() => old.destroy()); }
-          this.#textures.delete(ids[i]);
+          this.#textures.delete(id);
+          for (const fb of this.#framebuffers.values()) {
+            if (fb.colorTex === id) fb.colorTex = 0;
+            if (fb.depthTex === id) fb.depthTex = 0;
+          }
         }
       },
       glActiveTexture: unit => { this.#activeTexUnit = Math.max(0, unit - GL.TEXTURE0); },
@@ -1014,10 +1281,15 @@ export class WebGPUGl {
       // Shaders & Programs (compiled together via naga glsl2wgsl.wasm at glLinkProgram)
       glCreateShader: type => {
         const id = this.#nextId++;
-        this.#shaders.set(id, {type, source: '', compiled: false, log: ''});
+        this.#shaders.set(id, {type, source: '', compiled: false, log: '', attachCount: 0, deleted: false});
         return id;
       },
-      glDeleteShader: id => { this.#shaders.delete(id); },
+      glDeleteShader: id => {
+        const sh = this.#shaders.get(id);
+        if (!sh) return;
+        sh.deleted = true;
+        if (sh.attachCount <= 0) this.#shaders.delete(id);
+      },
       glShaderSource: (id, count, strsPtr, lensPtr) => {
         const sh = this.#shaders.get(id);
         if (!sh || count <= 0) return;
@@ -1076,16 +1348,43 @@ export class WebGPUGl {
       },
       glDeleteProgram: id => {
         const p = this.#programs.get(id);
-        p?.vsUboGpu?.destroy();
-        p?.fsUboGpu?.destroy();
+        if (p) {
+          for (const shId of [p.vsId, p.fsId]) {
+            if (!shId) continue;
+            const s = this.#shaders.get(shId);
+            if (s && --s.attachCount <= 0 && s.deleted) this.#shaders.delete(shId);
+          }
+          p.vsUboGpu?.destroy();
+          p.fsUboGpu?.destroy();
+        }
         this.#programs.delete(id);
       },
       glAttachShader: (progId, shId) => {
         const p = this.#programs.get(progId);
         const s = this.#shaders.get(shId);
         if (!p || !s) return;
-        if (s.type === GL.VERTEX_SHADER) p.vsId = shId;
-        else if (s.type === GL.FRAGMENT_SHADER) p.fsId = shId;
+        if (s.type === GL.VERTEX_SHADER) {
+          if (p.vsId !== shId) {
+            const old = p.vsId ? this.#shaders.get(p.vsId) : null;
+            if (old && --old.attachCount <= 0 && old.deleted) this.#shaders.delete(p.vsId);
+            p.vsId = shId;
+            s.attachCount++;
+          }
+        } else if (s.type === GL.FRAGMENT_SHADER) {
+          if (p.fsId !== shId) {
+            const old = p.fsId ? this.#shaders.get(p.fsId) : null;
+            if (old && --old.attachCount <= 0 && old.deleted) this.#shaders.delete(p.fsId);
+            p.fsId = shId;
+            s.attachCount++;
+          }
+        }
+      },
+      glDetachShader: (progId, shId) => {
+        const p = this.#programs.get(progId);
+        const s = this.#shaders.get(shId);
+        if (!p || !s) return;
+        if (p.vsId === shId) { p.vsId = 0; if (--s.attachCount <= 0 && s.deleted) this.#shaders.delete(shId); }
+        else if (p.fsId === shId) { p.fsId = 0; if (--s.attachCount <= 0 && s.deleted) this.#shaders.delete(shId); }
       },
       glLinkProgram: progId => {
         const p = this.#programs.get(progId);
@@ -1133,8 +1432,15 @@ export class WebGPUGl {
           p.attribLocs.add(a.location);
         }
         if (res.vs_wgsl) {
-          for (const m of res.vs_wgsl.matchAll(/@location\((\d+)\)\s+(?:@\w+(?:\([^)]*\))?\s+)*\w+\s*:\s*(?:vec\d<)?([iu])32\b/g)) {
-            p.attribSigned.set(Number(m[1]), m[2] === 'i');
+          const sig = res.vs_wgsl.match(/@vertex\s+fn\s+main\s*\(([\s\S]*?)\)\s*(?:->|\{)/);
+          if (sig) {
+            for (const m of sig[1].matchAll(/@location\((\d+)\)\s+(?:@\w+(?:\([^)]*\))?\s+)*(\w+)\s*:\s*(?:vec\d<)?([iu]|f)32\b/g)) {
+              const loc = Number(m[1]);
+              const name = m[2].replace(/_$/, '');
+              p.attribLocs.add(loc);
+              if (!p.attribMap.has(name)) p.attribMap.set(name, loc);
+              if (m[3] === 'i' || m[3] === 'u') p.attribSigned.set(loc, m[3] === 'i');
+            }
           }
         }
 
@@ -1205,6 +1511,16 @@ export class WebGPUGl {
           if (t.sampler_binding >= 0) {
             layoutEntries.push({binding: t.sampler_binding, visibility: vis, sampler: {type: 'filtering'}});
           }
+        }
+        p.uboBlocks = (res.ubo_blocks || []).map(u => ({
+          name: u.name,
+          binding: u.binding,
+          stage_mask: u.stage_mask,
+          glBinding: 0,
+        }));
+        for (const ub of p.uboBlocks) {
+          const vis = (ub.stage_mask & 1 ? GPUShaderStage.VERTEX : 0) | (ub.stage_mask & 2 ? GPUShaderStage.FRAGMENT : 0);
+          layoutEntries.push({binding: ub.binding, visibility: vis, buffer: {type: 'uniform'}});
         }
         if (layoutEntries.length > 0) {
           p.bindGroupLayout = this.#device.createBindGroupLayout({entries: layoutEntries});
@@ -1315,28 +1631,51 @@ export class WebGPUGl {
           this.#buffers.delete(ids[i]);
         }
       },
+      glGetUniformBlockIndex: (progId, namePtr) => {
+        const p = this.#programs.get(progId);
+        if (!p?.linked || !p.uboBlocks) return 0xFFFFFFFF;
+        const name = this.#cstr(namePtr);
+        for (let i = 0; i < p.uboBlocks.length; ++i) {
+          if (p.uboBlocks[i].name === name) return i;
+        }
+        return 0xFFFFFFFF;
+      },
+      glUniformBlockBinding: (progId, blockIdx, binding) => {
+        const p = this.#programs.get(progId);
+        if (!p?.uboBlocks || blockIdx >= p.uboBlocks.length) return;
+        p.uboBlocks[blockIdx].glBinding = binding >>> 0;
+      },
+      glBindBufferRange: (target, index, bufId, offset, size) => {
+        if (target === 0x8A11 /* GL_UNIFORM_BUFFER */) {
+          this.#uboBindings.set(index >>> 0, {bufId, offset: offset >>> 0, size: size >>> 0});
+          this.#boundUniformBuf = bufId;
+          this.#boundBufByTarget.set(target, bufId);
+        }
+      },
       glBindBuffer: (target, id) => {
+        this.#boundBufByTarget.set(target, id);
         if (target === GL.ARRAY_BUFFER) this.#boundArrayBuf = id;
         else if (target === GL.ELEMENT_ARRAY_BUFFER) {
           const vao = this.#vaos.get(this.#boundVao) || this.#vaos.get(0);
           if (vao) vao.elemBuf = id;
         } else if (target === GL.TEXTURE_BUFFER) this.#boundTexBuf = id;
+        else if (target === 0x8A11 /* GL_UNIFORM_BUFFER */) this.#boundUniformBuf = id;
       },
       glBufferData: (target, size, dataPtr, usage) => {
         const id = target === GL.ELEMENT_ARRAY_BUFFER ? this.#currentElemBuf()
-          : target === GL.TEXTURE_BUFFER ? this.#boundTexBuf
-          : this.#boundArrayBuf;
+          : (this.#boundBufByTarget.get(target) || 0);
         const buf = this.#buffers.get(id);
         if (!buf || size <= 0) return;
         if (buf.gpuBuffer && this.#activeEnc) this.#flushFrame();
         if (buf.gpuBuffer) { const old = buf.gpuBuffer; this.#device.queue.onSubmittedWorkDone().then(() => old.destroy()); }
         if (buf.gpuBufferU16) { const old = buf.gpuBufferU16; this.#device.queue.onSubmittedWorkDone().then(() => old.destroy()); }
         buf.gpuBufferU16 = null;
-        const aligned = (size + 3) & ~3;
+        const aligned = Math.max(16, (size + 15) & ~15);
         buf.size = size;
+        buf.ver = this.#texVerSeq++;
         buf.gpuBuffer = this.#device.createBuffer({
           size: aligned,
-          usage: GPUBufferUsage.VERTEX | GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST,
+          usage: GPUBufferUsage.VERTEX | GPUBufferUsage.INDEX | GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
         });
         const keepCpu = size <= (32 << 20);
         if (dataPtr) {
@@ -1356,8 +1695,7 @@ export class WebGPUGl {
       },
       glBufferSubData: (target, offset, size, dataPtr) => {
         const id = target === GL.ELEMENT_ARRAY_BUFFER ? this.#currentElemBuf()
-          : target === GL.TEXTURE_BUFFER ? this.#boundTexBuf
-          : this.#boundArrayBuf;
+          : (this.#boundBufByTarget.get(target) || 0);
         const buf = this.#buffers.get(id);
         if (!buf?.gpuBuffer || !dataPtr || size <= 0) return;
         if (this.#activeEnc) this.#flushFrame();
@@ -1374,6 +1712,26 @@ export class WebGPUGl {
         const copy = new Uint8Array(aligned);
         copy.set(raw);
         this.#device.queue.writeBuffer(buf.gpuBuffer, offset & ~3, copy);
+      },
+      glCopyBufferSubData: (readTarget, writeTarget, readOff, writeOff, size) => {
+        const srcId = readTarget === GL.ELEMENT_ARRAY_BUFFER ? this.#currentElemBuf()
+          : (this.#boundBufByTarget.get(readTarget) || 0);
+        const dstId = writeTarget === GL.ELEMENT_ARRAY_BUFFER ? this.#currentElemBuf()
+          : (this.#boundBufByTarget.get(writeTarget) || 0);
+        const src = this.#buffers.get(srcId);
+        const dst = this.#buffers.get(dstId);
+        if (!src?.gpuBuffer || !dst?.gpuBuffer || size <= 0) return;
+        if (this.#activeEnc) this.#flushFrame();
+        if (dst.gpuBufferU16) { const old = dst.gpuBufferU16; this.#device.queue.onSubmittedWorkDone().then(() => old.destroy()); dst.gpuBufferU16 = null; }
+        if (src.cpuData && dst.cpuData && readOff + size <= src.cpuData.length && writeOff + size <= dst.cpuData.length) {
+          dst.cpuData.set(src.cpuData.subarray(readOff, readOff + size), writeOff);
+        }
+        const copySize = Math.min((size + 3) & ~3, src.gpuBuffer.size - (readOff & ~3), dst.gpuBuffer.size - (writeOff & ~3));
+        if (copySize > 0) {
+          const enc = this.#device.createCommandEncoder();
+          enc.copyBufferToBuffer(src.gpuBuffer, readOff & ~3, dst.gpuBuffer, writeOff & ~3, copySize);
+          this.#device.queue.submit([enc.finish()]);
+        }
       },
 
       glGenVertexArrays: (n, outPtr) => {
@@ -1419,6 +1777,23 @@ export class WebGPUGl {
       glVertexAttribDivisor: (idx, divisor) => {
         this.vertexAttribDivisor(idx, divisor);
       },
+      glVertexAttrib4f: (idx, x, y, z, w) => {
+        let ca = this.#constAttribs.get(idx);
+        if (!ca) {
+          const vals = new Float32Array([x, y, z, w]);
+          const buf = this.#device.createBuffer({
+            size: 16,
+            usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+          });
+          this.#device.queue.writeBuffer(buf, 0, vals);
+          this.#constAttribs.set(idx, {vals, buf});
+        } else {
+          if (ca.vals[0] === x && ca.vals[1] === y && ca.vals[2] === z && ca.vals[3] === w) return;
+          if (this.#activeEnc) this.#flushFrame();
+          ca.vals[0] = x; ca.vals[1] = y; ca.vals[2] = z; ca.vals[3] = w;
+          this.#device.queue.writeBuffer(ca.buf, 0, ca.vals);
+        }
+      },
 
       glDrawArrays: (mode, first, count) => {
         this.#executeDraw(mode, count, first, false, GL.UNSIGNED_INT, 1);
@@ -1448,21 +1823,26 @@ export class WebGPUGl {
 
       glReadPixels: (x, y, width, height, format, type, dstPtr) => {
         this.#flushFrame();
-        const target = this.#currentTarget();
+        const target = this.#targetFor(this.#boundReadFb);
         if (!target?.texture || width <= 0 || height <= 0 || !dstPtr) return;
+        const copyX = Math.max(0, Math.min(x, target.width - 1));
+        const copyW = Math.min(width, target.width - copyX);
+        const texY = Math.max(0, Math.min(target.height - 1, target.height - y - height));
+        const copyH = Math.min(height, target.height - texY);
+        if (copyW <= 0 || copyH <= 0) return;
         const rowBytes = width * 4;
-        const bytesPerRow = Math.ceil(rowBytes / 256) * 256;
-        const totalSize = bytesPerRow * height;
+        const copyRowBytes = copyW * 4;
+        const bytesPerRow = Math.ceil(copyRowBytes / 256) * 256;
+        const totalSize = bytesPerRow * copyH;
         const staging = this.#device.createBuffer({
           size: totalSize,
           usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
         });
         const enc = this.#device.createCommandEncoder();
-        const texY = Math.max(0, target.height - y - height);
         enc.copyTextureToBuffer(
-          {texture: target.texture, origin: {x, y: texY, z: 0}},
-          {buffer: staging, bytesPerRow, rowsPerImage: height},
-          {width, height, depthOrArrayLayers: 1},
+          {texture: target.texture, origin: {x: copyX, y: texY, z: 0}},
+          {buffer: staging, bytesPerRow, rowsPerImage: copyH},
+          {width: copyW, height: copyH, depthOrArrayLayers: 1},
         );
         this.#device.queue.submit([enc.finish()]);
 
@@ -1470,9 +1850,20 @@ export class WebGPUGl {
         staging.mapAsync(GPUMapMode.READ).then(() => {
           const mapped = new Uint8Array(staging.getMappedRange());
           const dst = new Uint8Array(this.#memory().buffer, dstPtr >>> 0, rowBytes * height);
-          for (let r = 0; r < height; ++r) {
-            const srcRow = (height - 1 - r) * bytesPerRow;
-            dst.set(mapped.subarray(srcRow, srcRow + rowBytes), r * rowBytes);
+          const swapRB = (format === 0x80E1 /* GL_BGRA */);
+          for (let r = 0; r < copyH; ++r) {
+            const srcRow = (copyH - 1 - r) * bytesPerRow;
+            const dstRow = r * rowBytes;
+            if (swapRB) {
+              for (let px = 0; px < copyRowBytes; px += 4) {
+                dst[dstRow + px + 0] = mapped[srcRow + px + 2];
+                dst[dstRow + px + 1] = mapped[srcRow + px + 1];
+                dst[dstRow + px + 2] = mapped[srcRow + px + 0];
+                dst[dstRow + px + 3] = mapped[srcRow + px + 3];
+              }
+            } else {
+              dst.set(mapped.subarray(srcRow, srcRow + copyRowBytes), dstRow);
+            }
           }
           staging.unmap();
           staging.destroy();

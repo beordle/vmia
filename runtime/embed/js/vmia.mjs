@@ -374,6 +374,7 @@ export class Vmia {
       aot_jit_free: (base, functions) => vmia.#aotJitFree(base >>> 0, functions >>> 0),
       snapshot_size: () => vmia.#snapshotSize,
       snapshot_read: (offset, length, dstPtr) => vmia.#onSnapshotRead(offset, length, dstPtr),
+      snapshot_emit: (ptr, length) => vmia.#onSnapshotEmit(ptr, length),
       snapshot_base_open: (urlPtr, urlLen, etagPtr, etagLen, sizeOutPtr) =>
         vmia.#onSnapshotBaseOpen(urlPtr, urlLen, etagPtr, etagLen, sizeOutPtr),
       snapshot_base_read: (handle, offset, length, dstPtr) =>
@@ -428,6 +429,7 @@ export class Vmia {
   #regionCache = new Map(); // region header -> {ptr, size} kept in translator Wasm linear memory
   #regionCacheBytes = 0;
   #started = false;
+  #inMain = false;
   #wake = null; // resolves the wait of a step that had nothing to do
   #input = []; // standard input not yet taken
   #inputEnded = false; // no more comes
@@ -438,11 +440,13 @@ export class Vmia {
   #openBases = [];          // handle -> { size, readRange }
   #baseOpener = null;       // optional (url, etag) => { size, readRange }
   #snapshotRead = null; // (offset: bigint, length: number, dst: Uint8Array) => number (0 or -errno)
+  #snapshotEmit = null; // (chunk: Uint8Array) => void
   #asyncSnapshot = null; // cooperative async range cache for pages without COOP/COEP / SharedArrayBuffer
   #capture = null; // keep the guest between slices while Web Crypto prepares a snapshot
   #snapshotError = ''; // why the last snapshot() gave null (snapshotError)
   #packs = new Map(); // name -> registered Wasm address and length, never the caller's mutable buffer
   #imageRead = null;    // (offset: bigint, length: number, dst: Uint8Array) => number (0 or -errno)
+  #asyncImage = null;   // non-blocking async range cache for rootfs.pack (per-thread kernel I/O park)
   #nativeWasm = new Map(); // proc -> { rawBytes, mod, instance, memory, actionPtr, childPtr, asyncGlobal, asyncBase, dynamicAsyncBase, mappedBytes, instrumented, stats, pendingFork, parked, parkedCall, snapCaptured }
   #nativeLdPaths = [];     // LD_LIBRARY_PATH dirs passed via -e to vmia run
   #nativeSnapReq = null;   // { exit: boolean, resolve: fn }
@@ -2846,6 +2850,8 @@ export class Vmia {
     };
   }
 
+  get workers() { return this.#workers.length + 1; }
+
   // Registers a random-access snapshot source (e.g. local file or HTTP/COS Range Fetch Worker)
   // before `vmia.run(['restore', '--lazy', ...])`. Pass `{ url, etag }` to enable zero-drain
   // incremental snapshots (SNAPSHOT_BASE_REF + SNAPSHOT_PAGE_REF) when snapshotting again.
@@ -2854,6 +2860,10 @@ export class Vmia {
     this.#snapshotRead = readRange;
     this.#asyncSnapshot = null;
     this.#setPrimaryRef(options);
+    const rangeUrl = options.url || '';
+    if (rangeUrl && this.#workers.length) {
+      for (const w of this.#workers) w.postMessage({type: 'snapshot_source', url: rangeUrl, size: Number(size)});
+    }
   }
 
   // Registers a referenced base snapshot source (for restoring SNAPSHOT_BASE_REF / SNAPSHOT_PAGE_REF
@@ -2918,6 +2928,7 @@ export class Vmia {
       const off = Number(offset);
       if (len === 0) return 0;
       if (this.#readAsyncSourceCached(s, off, len, dst)) return 0;
+      if (this.#inMain && s.syncFallback) return s.syncFallback(offset, len, dst) | 0;
       const firstBlk = Math.floor(off / s.blockSize);
       const lastBlk = Math.floor((off + len - 1) / s.blockSize);
       s.suspends++;
@@ -2939,6 +2950,10 @@ export class Vmia {
     this.#snapshotRead = null;
     this.#asyncSnapshot = this.#createAsyncSource(size, asyncReadRange, options);
     this.#setPrimaryRef(options);
+    const rangeUrl = options.url || '';
+    if (rangeUrl && this.#workers.length) {
+      for (const w of this.#workers) w.postMessage({type: 'snapshot_source', url: rangeUrl, size: Number(size)});
+    }
   }
 
   asyncSnapshotStats() {
@@ -2993,6 +3008,19 @@ export class Vmia {
     };
   }
 
+  #emitIoActivity() {
+    if (typeof this.#output?.ioActivity !== 'function') return;
+    const sources = [this.#asyncImage, this.#asyncSnapshot];
+    let inflight = 0, blocks = 0, bytes = 0;
+    for (const src of sources) {
+      if (!src) continue;
+      inflight += src.inflight.size;
+      blocks += src.blocks.size;
+      bytes += src.blocks.size * src.blockSize;
+    }
+    this.#output.ioActivity({active: inflight > 0, inflight, blocks, bytes});
+  }
+
   async #fetchAsyncSourceBlocks(s, firstBlk, lastBlk) {
     const missing = [];
     for (let b = firstBlk; b <= lastBlk; ++b) {
@@ -3008,15 +3036,21 @@ export class Vmia {
           const bOff = b * s.blockSize - start;
           const bLen = Math.min(s.blockSize, end - b * s.blockSize);
           s.blocks.set(b, bytes.slice(bOff, bOff + bLen));
+          if (s.maxBlocks && s.blocks.size > s.maxBlocks) {
+            const oldest = s.blocks.keys().next().value;
+            if (oldest !== undefined && oldest !== b) s.blocks.delete(oldest);
+          }
         }
       }, err => {
         s.error = err;
       }).finally(() => {
         for (const b of missing) s.inflight.delete(b);
+        this.#emitIoActivity();
         if (this.#exports.vmia_lazy_resume) this.#exports.vmia_lazy_resume();
         this.#poke();
       });
       for (const b of missing) s.inflight.set(b, p);
+      this.#emitIoActivity();
     }
     const waits = [];
     for (let b = firstBlk; b <= lastBlk; ++b) {
@@ -3134,6 +3168,7 @@ export class Vmia {
       const off = Number(offset);
       if (len === 0) return 0;
       if (this.#readAsyncSourceCached(s, off, len, dst)) return 0;
+      if (this.#inMain && s.syncFallback) return s.syncFallback(offset, len, dst) | 0;
       const firstBlk = Math.floor(off / s.blockSize);
       const lastBlk = Math.floor((off + len - 1) / s.blockSize);
       s.suspends++;
@@ -3147,6 +3182,7 @@ export class Vmia {
   // Registers a lazy ELFROOT3 rootfs image backed by random-access reads (e.g. COS HTTP 206 Range).
   imageSource(name, size, readRange, url = '') {
     this.#packs.delete(name);
+    this.#asyncImage = null;
     this.#imageRead = readRange;
     const rangeUrl = url || readRange?.url || '';
     if (rangeUrl && this.#workers.length) {
@@ -3156,15 +3192,116 @@ export class Vmia {
       throw new Error('vmia: no memory for the lazy image');
   }
 
+  // Registers an asynchronous non-blocking ELFROOT3 rootfs image (`async (offset, length) => Uint8Array`).
+  // Primes the ELFROOT header/record table/string pool asynchronously before boot; runtime misses return
+  // -LINUX_EAGAIN so only the faulting guest thread parks while other processes and concurrent Range fetches run.
+  async imageSourceAsync(name, size, asyncReadRange, options = {}) {
+    this.#packs.delete(name);
+    this.#imageRead = null;
+    const blockSize = options.blockSize || (1024 * 1024);
+    const s = this.#createAsyncSource(size, asyncReadRange, {blockSize, ...options});
+    s.maxBlocks = options.maxBlocks || 256;
+    s.syncFallback = typeof options.syncFallback === 'function' ? options.syncFallback : null;
+    this.#asyncImage = s;
+    // Prime ELFROOT header + record table + string pool (pool_end at bytes 16..24) before kernel_imagefs_open().
+    await this.#fetchAsyncSourceBlocks(s, 0, 0);
+    const hdr = new Uint8Array(24);
+    if (this.#readAsyncSourceCached(s, 0, 24, hdr)) {
+      const poolEnd = Number(new DataView(hdr.buffer).getBigUint64(16, true));
+      if (poolEnd > blockSize && poolEnd <= size) {
+        const lastHdrBlk = Math.floor((poolEnd - 1) / blockSize);
+        await this.#fetchAsyncSourceBlocks(s, 1, lastHdrBlk);
+      }
+    }
+    const rangeUrl = options.url || '';
+    if (rangeUrl && this.#workers.length) {
+      for (const w of this.#workers) w.postMessage({type: 'image_source', url: rangeUrl, size});
+    }
+    if (this.#exports.vmia_image_source(this.#string(name), BigInt(size)))
+      throw new Error('vmia: no memory for the lazy image');
+  }
+
   #onImageRead(offset, length, dstPtr) {
+    const len = length >>> 0;
+    const dst = this.#bytes().subarray(dstPtr >>> 0, (dstPtr >>> 0) + len);
+    if (this.#asyncImage) {
+      const s = this.#asyncImage;
+      const off = Number(offset);
+      if (s.error) return -5;
+      if (this.#readAsyncSourceCached(s, off, len, dst)) return 0;
+      if (this.#inMain && s.syncFallback) return s.syncFallback(offset, len, dst) | 0;
+      const firstBlk = Math.floor(off / s.blockSize);
+      const lastBlk = Math.floor((off + len - 1) / s.blockSize);
+      s.suspends++;
+      void this.#fetchAsyncSourceBlocks(s, firstBlk, lastBlk).catch(() => {});
+      return -11; // -LINUX_EAGAIN -> per-thread kernel async I/O park
+    }
     if (!this.#imageRead) return -5; // -EIO
-    const dst = this.#bytes().subarray(dstPtr >>> 0, (dstPtr >>> 0) + (length >>> 0));
-    return this.#imageRead(offset, length >>> 0, dst) | 0;
+    return this.#imageRead(offset, len, dst) | 0;
   }
 
   // Takes a live snapshot of the running guest process (call between slices, e.g. from stdout
   // callback or timer). Returns a Uint8Array of VMIASNAP bytes, or null on failure, with the reason
   // core gave in snapshotError (as `vmia snapshot` says it natively after "no snapshot: ").
+  #onSnapshotEmit(ptr, length) {
+    if (!this.#snapshotEmit) return -5;
+    try {
+      this.#snapshotEmit(this.#bytes().subarray(ptr >>> 0, (ptr >>> 0) + (length >>> 0)));
+      return 0;
+    } catch { return -5; }
+  }
+
+  // Streams a live multi-process session snapshot directly to `onChunk` without buffering
+  // the assembled output inside wasm32 linear memory.
+  snapshotStream(onChunk) {
+    this.#snapshotError = '';
+    if (!this.#exports.vmia_snapshot_stream) {
+      this.#snapshotError = 'vmia_snapshot_stream not exported';
+      return false;
+    }
+    this.#snapshotEmit = onChunk;
+    let err = 0;
+    try {
+      err = this.#exports.vmia_snapshot_stream() | 0;
+    } finally {
+      this.#snapshotEmit = null;
+    }
+    if (err !== 0) {
+      this.#snapshotError = this.#takeSnapshotError() || `snapshot failed (${err})`;
+      return false;
+    }
+    return true;
+  }
+
+  // Streams each live process's VMIASNAP image one at a time directly to `onMemberChunk(idx, pid, chunk)`
+  // with zero member-buffer accumulation in wasm32 linear memory. Returns the array of PIDs, or null on error.
+  snapshotMembersStream(onMemberChunk) {
+    this.#snapshotError = '';
+    if (!this.#exports.vmia_snapshot_members_begin) {
+      this.#snapshotError = 'vmia_snapshot_members_begin not exported';
+      return null;
+    }
+    const n = this.#exports.vmia_snapshot_members_begin() | 0;
+    if (n <= 0) {
+      this.#snapshotError = this.#takeSnapshotError() || `snapshot begin failed (${n})`;
+      return null;
+    }
+    const pids = [];
+    for (let i = 0; i < n; i++) {
+      const pid = this.#exports.vmia_snapshot_member_pid(i) >>> 0;
+      pids.push(pid);
+      this.#snapshotEmit = chunk => onMemberChunk(i, pid, chunk);
+      let err = 0;
+      try { err = this.#exports.vmia_snapshot_member_stream(i) | 0; }
+      finally { this.#snapshotEmit = null; }
+      if (err !== 0) {
+        this.#snapshotError = this.#takeSnapshotError() || `member ${i} failed (${err})`;
+        return null;
+      }
+    }
+    return pids;
+  }
+
   snapshot() {
     return this.#take(bytes => bytes.slice());
   }
@@ -4271,7 +4408,9 @@ export class Vmia {
       this.#view().setUint32(argv + 4 * i, at, true);
     });
     this.#view().setUint32(argv + 4 * words.length, 0, true);
+    this.#inMain = true;
     const started = this.#exports.vmia_main(words.length, argv);
+    this.#inMain = false;
     if (started) return started;
     const status = this.#alloc(4);
     try {

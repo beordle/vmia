@@ -1,19 +1,25 @@
 #include "format.h"
 #include "core/snapshot/lazy.h"
 #include "core/linux_errno.h"
+#include "core/util/zstd_decompress.h"
+
+enum { SNAPSHOT_SESSION_FLAG_ZSTD = 0x100u };
 
 #include <assert.h>
 #include <stdlib.h>
 #include <string.h>
 
 int snapshot_collect(void *context, const void *data, size_t size) {
+    if (!size) return 0;
     SnapshotBuffer *buffer = context;
     if (size > SIZE_MAX - buffer->size) return -LINUX_EFBIG;
     size_t needed = buffer->size + size;
     if (needed > buffer->capacity) {
-        size_t capacity = buffer->capacity <= SIZE_MAX / 2 ? buffer->capacity * 2 : needed;
+        size_t step = buffer->capacity < (16u << 20) ? buffer->capacity : (16u << 20);
+        size_t capacity = buffer->capacity <= SIZE_MAX - step ? buffer->capacity + step : needed;
         if (capacity < needed) capacity = needed;
         void *grown = realloc(buffer->data, capacity);
+        if (!grown && capacity > needed) { capacity = needed; grown = realloc(buffer->data, capacity); }
         if (!grown) return -LINUX_ENOMEM;
         buffer->data = grown;
         buffer->capacity = capacity;
@@ -40,6 +46,69 @@ static int add_pipe(Object *objects, unsigned *count, KernelSnapshotHostPipe *en
     }
     if (!end->write_end) objects[slot].pipe = *end;
     *id = slot + 1;
+    return 0;
+}
+
+typedef struct {
+    uint64_t hash;
+    uint64_t pool_off;
+    uint32_t comp_len;
+} ColdPoolSlot;
+
+typedef struct {
+    SnapshotBuffer buf;
+    ColdPoolSlot *slots;
+    size_t mask;
+    size_t count;
+} ColdPool;
+
+static uint64_t cold_pool_hash(const unsigned char *data, uint32_t len) {
+    uint64_t h = UINT64_C(0xcbf29ce484222325);
+    for (uint32_t i = 0; i < len; ++i) h = (h ^ data[i]) * UINT64_C(0x100000001b3);
+    return h ? h : 1;
+}
+
+static int cold_pool_grow(ColdPool *p) {
+    size_t ncap = p->slots ? (p->mask + 1) * 2 : 16384;
+    ColdPoolSlot *ns = calloc(ncap, sizeof(*ns));
+    if (!ns) return -LINUX_ENOMEM;
+    size_t nmask = ncap - 1;
+    if (p->slots) {
+        size_t ocap = p->mask + 1;
+        for (size_t i = 0; i < ocap; ++i) {
+            if (!p->slots[i].hash) continue;
+            size_t j = (size_t)p->slots[i].hash & nmask;
+            while (ns[j].hash) j = (j + 1) & nmask;
+            ns[j] = p->slots[i];
+        }
+        free(p->slots);
+    }
+    p->slots = ns;
+    p->mask = nmask;
+    return 0;
+}
+
+static int cold_pool_intern(ColdPool *p, const unsigned char *data, uint32_t len, uint64_t *out_off) {
+    if (!p->slots || (p->count + 1) * 2 > p->mask + 1) {
+        int err = cold_pool_grow(p);
+        if (err) return err;
+    }
+    uint64_t h = cold_pool_hash(data, len);
+    size_t j = (size_t)h & p->mask;
+    while (p->slots[j].hash) {
+        if (p->slots[j].hash == h && p->slots[j].comp_len == len &&
+            (len == 0 || (p->buf.data && !memcmp(p->buf.data + p->slots[j].pool_off, data, len)))) {
+            *out_off = p->slots[j].pool_off;
+            return 0;
+        }
+        j = (j + 1) & p->mask;
+    }
+    uint64_t off = p->buf.size;
+    int err = snapshot_collect(&p->buf, data, len);
+    if (err) return err;
+    p->slots[j] = (ColdPoolSlot){.hash = h, .pool_off = off, .comp_len = len};
+    p->count++;
+    *out_off = off;
     return 0;
 }
 
@@ -138,7 +207,19 @@ int snapshot_session_write(SnapshotWriter *writer, const SnapshotMember *members
             }
             snapshot_end(writer);
         }
-        for (unsigned i = 0; i < count && !writer->error; ++i) {
+        ColdPool cold_pool = {0};
+        for (unsigned i = 0; i < count && !writer->error && !error; ++i) {
+            const unsigned char *cold_data = NULL;
+            size_t cold_size = 0;
+            if (count >= 2) {
+                SnapshotReader scan, srec;
+                snapshot_reader_init(&scan, members[i].image.data, members[i].image.size);
+                uint32_t st, sf;
+                while (snapshot_next(&scan, &st, &sf, &srec) > 0) {
+                    if (st == SNAPSHOT_COLD_BLOB) { cold_data = srec.data; cold_size = srec.size; break; }
+                }
+            }
+            int deduped_cold = 0;
             SnapshotBuffer buffer = {0};
             SnapshotWriter member;
             snapshot_writer_init(&member, snapshot_collect, &buffer);
@@ -147,7 +228,7 @@ int snapshot_session_write(SnapshotWriter *writer, const SnapshotMember *members
             uint32_t type, flags;
             unsigned tmpfs = 0;
             size_t reference = 0;
-            while (snapshot_next(&stream, &type, &flags, &record) > 0 && !member.error) {
+            while (snapshot_next(&stream, &type, &flags, &record) > 0 && !member.error && !error) {
                 if (type == SNAPSHOT_FILE) {
                     unsigned fd = snapshot_get_u32(&record);
                     snapshot_begin(&member, SNAPSHOT_FILE_REFERENCE, SNAPSHOT_REQUIRED);
@@ -161,11 +242,44 @@ int snapshot_session_write(SnapshotWriter *writer, const SnapshotMember *members
                     snapshot_begin(&member, SNAPSHOT_TMPFS_REFERENCE, SNAPSHOT_REQUIRED);
                     snapshot_put_u32(&member, ++tmpfs);
                     snapshot_end(&member);
+                } else if (type == SNAPSHOT_LAZY_TOC && snapshot_version_of(flags) == 0 && cold_data && cold_size > 0) {
+                    uint32_t toc_count = snapshot_get_u32(&record);
+                    if (!record.error && toc_count <= (record.size - record.position) / 26) {
+                        snapshot_begin(&member, SNAPSHOT_LAZY_TOC, SNAPSHOT_REQUIRED | SNAPSHOT_VERSION(1));
+                        snapshot_put_u32(&member, toc_count);
+                        for (uint32_t e = 0; e < toc_count; ++e) {
+                            uint64_t estart = snapshot_get_u64(&record);
+                            uint32_t eraw = snapshot_get_u32(&record);
+                            uint32_t ecomp = snapshot_get_u32(&record);
+                            uint64_t erel = snapshot_get_u64(&record);
+                            uint8_t ecodec = snapshot_get_u8(&record);
+                            uint8_t eshared = snapshot_get_u8(&record);
+                            if (record.error || erel > cold_size || ecomp > cold_size - erel) {
+                                error = -LINUX_EINVAL;
+                                break;
+                            }
+                            uint64_t pool_off = 0;
+                            error = cold_pool_intern(&cold_pool, cold_data + erel, ecomp, &pool_off);
+                            if (error) break;
+                            snapshot_put_u64(&member, estart);
+                            snapshot_put_u32(&member, eraw);
+                            snapshot_put_u32(&member, ecomp);
+                            snapshot_put_u64(&member, pool_off);
+                            snapshot_put_u8(&member, ecodec);
+                            snapshot_put_u8(&member, eshared);
+                        }
+                        snapshot_end(&member);
+                        if (!error) deduped_cold = 1;
+                    } else {
+                        snapshot_section(&member, type, flags, record.data, record.size);
+                    }
+                } else if (type == SNAPSHOT_COLD_BLOB && deduped_cold) {
+                    // Deduplicated into SNAPSHOT_SESSION_COLD_POOL.
                 } else {
                     snapshot_section(&member, type, flags, record.data, record.size);
                 }
             }
-            error = snapshot_writer_finish(&member);
+            if (!error) error = snapshot_writer_finish(&member);
             snapshot_writer_release(&member);
             if (!error) {
                 snapshot_begin(writer, SNAPSHOT_SESSION_MEMBER, SNAPSHOT_REQUIRED);
@@ -176,6 +290,10 @@ int snapshot_session_write(SnapshotWriter *writer, const SnapshotMember *members
             free(buffer.data);
             if (error) break;
         }
+        if (!error && cold_pool.buf.size > 0)
+            snapshot_section(writer, SNAPSHOT_SESSION_COLD_POOL, SNAPSHOT_REQUIRED, cold_pool.buf.data, cold_pool.buf.size);
+        free(cold_pool.buf.data);
+        free(cold_pool.slots);
         if (!error) error = snapshot_writer_finish(writer);
     }
     free(objects);
@@ -239,7 +357,13 @@ int snapshot_session_read(const void *data, size_t size, SnapshotSession *sessio
         for (unsigned j = 0; j < i; ++j) if (session->member[j].pid == member->pid) return -LINUX_EINVAL;
         if (!member_matches(member, session, i)) return -LINUX_EINVAL;
     }
-    return snapshot_next(&stream, &type, &flags, &record) == 0 && !snapshot_more(&stream) ? 1 : -LINUX_EINVAL;
+    int tail = snapshot_next(&stream, &type, &flags, &record);
+    if (tail == 1 && type == SNAPSHOT_SESSION_COLD_POOL) {
+        session->cold_pool_data = record.data;
+        session->cold_pool_size = record.size;
+        tail = snapshot_next(&stream, &type, &flags, &record);
+    }
+    return tail == 0 && !snapshot_more(&stream) ? 1 : -LINUX_EINVAL;
 }
 
 static uint32_t session_le32(const unsigned char *p) {
@@ -310,28 +434,46 @@ static int read_session(const SnapshotSource *source, SnapshotSessionSource *out
         uint32_t flags = session_le32(shdr + 4);
         uint64_t len = session_le64(shdr + 8);
         pos += 16;
-        if (type != SNAPSHOT_SESSION_OBJECT || flags != SNAPSHOT_REQUIRED || len < 8 ||
-            len > source->size - pos || len > (UINT64_C(64) << 20)) {
+        int zstd_obj = (flags == (SNAPSHOT_REQUIRED | SNAPSHOT_SESSION_FLAG_ZSTD));
+        if (type != SNAPSHOT_SESSION_OBJECT || (!zstd_obj && flags != SNAPSHOT_REQUIRED) ||
+            len < (zstd_obj ? 16u : 8u) || len > source->size - pos || len > (UINT64_C(64) << 20)) {
             err = -LINUX_EINVAL;
             goto fail;
         }
-        // Session objects can contain entire tmpfs images or unlinked files. Inspection
-        // only needs the object type, file kind and (for PATH) the name and identity.
         size_t take = (size_t)len;
-        if (metadata) {
-            unsigned char prefix[8];
-            if ((err = source->read(source->context, pos, sizeof(prefix), prefix))) goto fail;
-            uint32_t file_kind = session_le32(prefix + 4);
-            if (session_le32(prefix) != SNAPSHOT_FILE ||
-                (kernel_snapshot_kind_id(file_kind) != KERNEL_SNAPSHOT_FILE_PATH && file_kind != KERNEL_SNAPSHOT_FILE_IMAGE))
-                take = sizeof(prefix);
-            else if (take > KERNEL_PATH_MAX + 64) { err = -LINUX_EINVAL; goto fail; }
+        unsigned char *buf = NULL;
+        if (zstd_obj) {
+            unsigned char *comp = malloc((size_t)len);
+            if (!comp) { err = -LINUX_ENOMEM; goto fail; }
+            if ((err = source->read(source->context, pos, (size_t)len, comp))) { free(comp); goto fail; }
+            uint64_t raw_size = session_le64(comp);
+            if (raw_size < 8 || raw_size > (UINT64_C(64) << 20)) { free(comp); err = -LINUX_EINVAL; goto fail; }
+            buf = malloc((size_t)raw_size);
+            if (!buf) { free(comp); err = -LINUX_ENOMEM; goto fail; }
+            err = kernel_zstd_decompress(comp + 8, (size_t)len - 8, buf, (size_t)raw_size);
+            free(comp);
+            if (err) { free(buf); err = -LINUX_EINVAL; goto fail; }
+            take = (size_t)raw_size;
+            out->object_bufs[i] = buf;
+            pos += len;
+        } else {
+            // Session objects can contain entire tmpfs images or unlinked files. Inspection
+            // only needs the object type, file kind and (for PATH) the name and identity.
+            if (metadata) {
+                unsigned char prefix[8];
+                if ((err = source->read(source->context, pos, sizeof(prefix), prefix))) goto fail;
+                uint32_t file_kind = session_le32(prefix + 4);
+                if (session_le32(prefix) != SNAPSHOT_FILE ||
+                    (kernel_snapshot_kind_id(file_kind) != KERNEL_SNAPSHOT_FILE_PATH && file_kind != KERNEL_SNAPSHOT_FILE_IMAGE))
+                    take = sizeof(prefix);
+                else if (take > KERNEL_PATH_MAX + 64) { err = -LINUX_EINVAL; goto fail; }
+            }
+            buf = malloc(take);
+            if (!buf) { err = -LINUX_ENOMEM; goto fail; }
+            out->object_bufs[i] = buf;
+            if ((err = source->read(source->context, pos, take, buf))) goto fail;
+            pos += len;
         }
-        unsigned char *buf = malloc(take);
-        if (!buf) { err = -LINUX_ENOMEM; goto fail; }
-        out->object_bufs[i] = buf;
-        if ((err = source->read(source->context, pos, take, buf))) goto fail;
-        pos += len;
 
         SnapshotReader rec = {.data = buf, .size = take, .position = 0};
         uint32_t kind = snapshot_get_u32(&rec);
@@ -374,6 +516,17 @@ static int read_session(const SnapshotSource *source, SnapshotSessionSource *out
     if (pos > source->size || source->size - pos < 16) { err = -LINUX_EINVAL; goto fail; }
     unsigned char end_hdr[16];
     if ((err = source->read(source->context, pos, sizeof(end_hdr), end_hdr))) goto fail;
+    if (session_le32(end_hdr) == SNAPSHOT_SESSION_COLD_POOL) {
+        uint64_t plen = session_le64(end_hdr + 8);
+        pos += 16;
+        if (plen > source->size - pos) { err = -LINUX_EINVAL; goto fail; }
+        out->session.cold_pool_source = source;
+        out->session.cold_pool_offset = pos;
+        out->session.cold_pool_size = plen;
+        pos += plen;
+        if (pos > source->size || source->size - pos < 16) { err = -LINUX_EINVAL; goto fail; }
+        if ((err = source->read(source->context, pos, sizeof(end_hdr), end_hdr))) goto fail;
+    }
     if ((metadata && source->size - pos != 16) || session_le32(end_hdr) != SNAPSHOT_END || session_le64(end_hdr + 8) != 0) {
         err = -LINUX_EINVAL;
         goto fail;

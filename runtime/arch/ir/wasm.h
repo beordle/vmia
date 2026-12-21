@@ -57,7 +57,7 @@
 #include <stdint.h>
 
 enum {
-    IR_WASM_ABI = 13,            // this contract's version: part of every fingerprint of the back end's code
+    IR_WASM_ABI = 14,            // this contract's version: part of every fingerprint of the back end's code
     IR_WASM_CHUNK_SHIFT = 16,    // the paged window's chunk (wasm.h, "Memory")
     IR_WASM_BAND_SHIFT = 26,     // 64 MiB high-address band for 47-bit core layout
     IR_WASM_ACCESS_STORE = 1 << 30, // in the import "access"'s size: a write (or read-modify-write)
@@ -110,8 +110,9 @@ typedef struct IrWasmContext {
     IrWasmTlb tlb[256];  // 2-way set-associative 4 KiB page TLB (128 sets x 2 ways)
     uint32_t cross_depth; // current non-tail cross-module call_indirect depth (WebKit/JSC fallback)
     uint32_t cross_pad;
+    uint64_t pc_delta;    // runtime region_start - compiled region_start (for IR_WASM_F_PIC modules)
 } IrWasmContext;
-_Static_assert(sizeof(IrWasmContext) == 4296, "the context's layout is the blocks'");
+_Static_assert(sizeof(IrWasmContext) == 4304, "the context's layout is the blocks'");
 
 // Base index (way 0) of the 2-way set for `addr`; way 1 is at +1.
 static inline uint32_t ir_wasm_tlb_set(uint64_t addr) {
@@ -161,6 +162,7 @@ void ir_wasm_exit(const IrWasmContext *context, uint64_t pc, IrExit *exit);
 // (malloc'ed, *size), or -1 (*why says why: an operation the back end has no code for, too many
 // blocks, no memory).
 enum {
+    IR_WASM_F_PIC = 1u << 6, // position-independent module: add IrWasmContext.pc_delta to PC-relative values
     // A module of the live JIT that does not import table 0 (refactor/39-aot.md, section 10.14): its
     // blocks are in a table of its own, exported as "t", which the embedder copies into table 0 at
     // "base"; it reaches another module's block through the imported function "tail" (with
