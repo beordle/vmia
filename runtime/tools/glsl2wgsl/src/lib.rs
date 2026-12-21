@@ -6062,10 +6062,14 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
     }
     // Record (struct_name, field_name, scalar_wgsl, dims) for std140 scalar/vec2 arrays (stride == 16 on 4/8-byte elem)
     // including N-level nested arrays so we can wrap them in `struct _vmia_s16_<T> { @size(16) v: <T>, }` in WGSL output.
+    // Rename each matched struct member in Naga IR to a globally unique `vmia_s16f_<ty>_<mi>` so the post-WGSL
+    // `.v` rewriter never collides with identically named members (e.g. Naga's default `member`) on other structs.
     let mut s16_fields: Vec<(String, String, &'static str, usize)> = Vec::new();
-    for (_, ty) in module.types.iter() {
+    let mut s16_struct_renames: Vec<(Handle<naga::Type>, Vec<(usize, String)>)> = Vec::new();
+    for (th, ty) in module.types.iter() {
         if let TypeInner::Struct { ref members, .. } = ty.inner {
             let sname = ty.name.clone().unwrap_or_default();
+            let mut renames: Vec<(usize, String)> = Vec::new();
             for (mi, m) in members.iter().enumerate() {
                 let mut cur_ty = m.ty;
                 let mut dims = 0usize;
@@ -6092,14 +6096,28 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                         _ => None,
                     };
                     if let Some(sc_str) = elem_str {
-                        let fname = match &m.name {
-                            Some(n) if !n.is_empty() => n.clone(),
-                            _ => if mi == 0 { "member".to_string() } else { format!("member_{}", mi) },
-                        };
-                        s16_fields.push((sname.clone(), fname, sc_str, dims));
+                        let uname = format!("vmia_s16f_{}_{}", th.index(), mi);
+                        renames.push((mi, uname.clone()));
+                        s16_fields.push((sname.clone(), uname, sc_str, dims));
                     }
                 }
             }
+            if !renames.is_empty() {
+                s16_struct_renames.push((th, renames));
+            }
+        }
+    }
+    for (th, renames) in s16_struct_renames {
+        if let TypeInner::Struct { ref members, span } = module.types[th].inner {
+            let mut new_members = members.clone();
+            for (mi, uname) in renames {
+                new_members[mi].name = Some(uname);
+            }
+            let new_ty = naga::Type {
+                name: module.types[th].name.clone(),
+                inner: TypeInner::Struct { members: new_members, span },
+            };
+            module.types.replace(th, new_ty);
         }
     }
     // Lower BuiltIn::ClipDistance / BuiltIn::CullDistance (array<f32, N>) on VS output structs
