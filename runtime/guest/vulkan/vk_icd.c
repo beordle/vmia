@@ -2742,7 +2742,22 @@ static VkResult vkGetPhysicalDeviceImageFormatProperties_impl(VmiaPhysDev *pd, u
     }
     if (!out) return VK_SUCCESS;
     unsigned char *p = out;
-    uint32_t w = 8192, h = 8192, d = 256, mips = 14, layers = 256, samples = 5;
+    uint32_t w = 8192, h = 8192, d = 1, mips = 14, layers = 256, samples = 5;
+    if (type == 0u) { // VK_IMAGE_TYPE_1D
+        h = 1; d = 1; samples = 1;
+    } else if (type == 2u) { // VK_IMAGE_TYPE_3D
+        w = 2048; h = 2048; d = 2048; mips = 12; layers = 1; samples = 1;
+    }
+    // WebGPU core forbids multisample resolve targets on integer formats (*_UINT/*_SINT),
+    // 32-bit float formats (100/103/109), and non-renderable formats (*SNORM, E5B9G9R9, BC*).
+    if (fmt == 10u || fmt == 13u || fmt == 14u || fmt == 17u || fmt == 20u || fmt == 21u ||
+        fmt == 38u || fmt == 41u || fmt == 42u || fmt == 68u ||
+        fmt == 74u || fmt == 75u || fmt == 81u || fmt == 82u ||
+        fmt == 95u || fmt == 96u || fmt == 98u || fmt == 99u || fmt == 100u ||
+        fmt == 101u || fmt == 102u || fmt == 103u || fmt == 107u || fmt == 108u || fmt == 109u ||
+        fmt == 123u || (fmt >= 131u && fmt <= 146u)) {
+        samples = 1;
+    }
     uint64_t max_res = 256ull * 1024ull * 1024ull;
     vk_memcpy(p + 0, &w, 4);
     vk_memcpy(p + 4, &h, 4);
