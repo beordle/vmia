@@ -2401,8 +2401,8 @@ export class WebGPUVk {
           if (ty.includes('<i32>') || ty.includes('sint,')) sintTexBindings.add(`${m[1]}:${m[2]}`);
           const dim = ty.startsWith('texture_cube_array') || ty.startsWith('texture_depth_cube_array') ? 'cube-array'
             : ty.startsWith('texture_cube') || ty.startsWith('texture_depth_cube') ? 'cube'
-            : ty.startsWith('texture_2d_array') || ty.startsWith('texture_depth_2d_array') ? '2d-array'
-            : ty.startsWith('texture_3d') ? '3d' : '2d';
+            : ty.startsWith('texture_2d_array') || ty.startsWith('texture_depth_2d_array') || ty.startsWith('texture_storage_2d_array') ? '2d-array'
+            : ty.startsWith('texture_3d') || ty.startsWith('texture_storage_3d') ? '3d' : '2d';
           texDims.set(`${m[1]}:${m[2]}`, dim);
         } else if (kind === 'sampler' && ty.startsWith('sampler_comparison')) {
           cmpSampBindings.add(`${m[1]}:${m[2]}`);
