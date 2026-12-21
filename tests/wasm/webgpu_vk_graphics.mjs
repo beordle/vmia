@@ -196,9 +196,10 @@ assert.equal(vk.exportImage(1, 99), 0);
 // exportedTexture() must auto-end pass and submit CommandEncoder!
 const tex = vk.exportedTexture(99);
 assert.ok(tex, 'exportedTexture returned null');
+// Default Vulkan NDC is Y-down, so the first draw compiles the Y-flipped VS variant.
 assert.deepEqual(
   log.map(e => e.op),
-  ['createTexture', 'createShaderModule', 'createShaderModule', 'createRenderPipeline', 'createCommandEncoder', 'beginRenderPass', 'setPipeline', 'draw', 'endPass', 'submit'],
+  ['createTexture', 'createShaderModule', 'createShaderModule', 'createRenderPipeline', 'createCommandEncoder', 'beginRenderPass', 'createShaderModule', 'createRenderPipeline', 'setPipeline', 'draw', 'endPass', 'submit'],
 );
 assert.equal(log.find(e => e.op === 'draw').vc, 3);
 
