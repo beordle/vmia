@@ -68,6 +68,7 @@ typedef struct IrJit {
 
     IrJitFastCtx fast;
     uint64_t fast_gen;
+    uint64_t fast_sync; // IrCacheHost.code_sync's count the chains were made under
     uint64_t fast_owner;
     const void *fast_mem_ctx;
     int fast_enabled;

@@ -217,7 +217,7 @@ static int lift_block(void *ctx, IrBlock *b, uint64_t pc) {
 
 static const IrInterpCode *block_at(Esp32Process *self, uint64_t pc) {
     const IrCacheHost host = {self, &x86_ir_guest, fetch_code, NULL, lift_block, &self->generation, code_writable,
-                              self->serial};
+                              self->serial, NULL};
     return ir_cache_block(&worker.cache, &host, pc);
 }
 

@@ -31,6 +31,7 @@ struct CrossAArch64Thread {
     int jit_inited;
     GuestMemory *memory;
     _Atomic uint64_t *map_gen;
+    IrCodeSync *code_sync; // the address space's: what IC IVAU named
     CrossAArch64FileMemo share_memo[4];
     unsigned share_memo_hand;
 };
@@ -234,15 +235,16 @@ int cross_aarch64_configure_process(KernelProcess *process, const char *cpu_name
 }
 
 CrossAArch64Thread *cross_aarch64_thread_new(GuestMemory *memory, _Atomic uint64_t *map_gen,
-                                             const GuestCpuModel *cpu,
+                                             IrCodeSync *code_sync, const GuestCpuModel *cpu,
                                              const IrJitExecOps *exec_ops, IrJitEmitFn emit_fn,
                                              void *jit_arena, size_t jit_arena_cap) {
-    if (!memory || !map_gen || !emit_fn || !jit_arena || jit_arena_cap < 4096u) return NULL;
+    if (!memory || !map_gen || !code_sync || !emit_fn || !jit_arena || jit_arena_cap < 4096u) return NULL;
     CrossAArch64Thread *t = NULL;
     if (posix_memalign((void **)&t, 64, sizeof(*t)) != 0 || !t) return NULL;
     memset(t, 0, sizeof(*t));
     t->memory = memory;
     t->map_gen = map_gen;
+    t->code_sync = code_sync;
     t->env = (AArch64CpuEnv){
         .cpu = cpu,
         .cntvct = host_cntvct,
@@ -263,12 +265,12 @@ CrossAArch64Thread *cross_aarch64_thread_new(GuestMemory *memory, _Atomic uint64
 CrossAArch64Thread *cross_aarch64_thread_clone(const CrossAArch64Thread *parent,
                                                const void *parent_opaque_regs,
                                                GuestMemory *memory, _Atomic uint64_t *map_gen,
-                                               const GuestCpuModel *cpu,
+                                               IrCodeSync *code_sync, const GuestCpuModel *cpu,
                                                const IrJitExecOps *exec_ops, IrJitEmitFn emit_fn,
                                                void *jit_arena, size_t jit_arena_cap,
                                                uint64_t stack, uint64_t tls) {
     if (!parent) return NULL;
-    CrossAArch64Thread *t = cross_aarch64_thread_new(memory, map_gen, cpu, exec_ops, emit_fn,
+    CrossAArch64Thread *t = cross_aarch64_thread_new(memory, map_gen, code_sync, cpu, exec_ops, emit_fn,
                                                      jit_arena, jit_arena_cap);
     if (!t) return NULL;
     t->st = parent->st;
@@ -280,6 +282,7 @@ CrossAArch64Thread *cross_aarch64_thread_clone(const CrossAArch64Thread *parent,
     }
     t->st.excl_addr = 0;
     t->st.excl_size = 0;
+    t->st.sync_nlo = t->st.sync_hi = 0; // the parent's, taken by the parent
     t->st.x[0] = 0; // clone / fork returns 0 in child
     if (stack) t->st.sp = stack;
     t->st.tpidr_el0 = tls;
@@ -409,6 +412,7 @@ int cross_aarch64_thread_run_slice(CrossAArch64Thread *t, uint64_t max_blocks, I
         .generation = t->map_gen,
         .writable = guest_code_writable,
         .owner = (uint64_t)(uintptr_t)t,
+        .code_sync = t->code_sync,
     };
     uint64_t ran = 0;
     if (ir_jit_run(&t->jit, &host, &t->st, &ir_mem, max_blocks, &ran, out_ex) != 0) return -1;
@@ -480,6 +484,7 @@ int cross_aarch64_elf_run_task(KernelTask *task, GuestMemory *memory, uint64_t e
     ir_jit_set_extent_host(&jit, guest_extent_host);
 
     _Atomic uint64_t map_gen = 1;
+    IrCodeSync code_sync = {0}; // this one process's
     IrMemory ir_mem = {
         .ctx = memory,
         .delta = 0,
@@ -497,6 +502,7 @@ int cross_aarch64_elf_run_task(KernelTask *task, GuestMemory *memory, uint64_t e
         .generation = &map_gen,
         .writable = guest_code_writable,
         .owner = 1,
+        .code_sync = &code_sync,
     };
 
     GuestMachine saved_machine = task->process->machine;

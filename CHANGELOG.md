@@ -217,6 +217,10 @@ The first public development line. Everything below is new to users of this repo
 
 ### Changed
 
+- AArch64 guests on an x86-64 host: code in memory that can be written (ART's JIT code cache,
+  other JITs) is no longer compared with its translation on every dispatch, only after the guest
+  names changed code with `IC IVAU`, as the architecture requires; hot JIT code dispatches several
+  times faster.
 - AArch64 guests on an x86-64 host: the AdvSIMD permutations (`ZIP1`/`ZIP2`, `UZP1`/`UZP2`,
   `TRN1`/`TRN2`, `TBL`/`TBX` with up to four table registers, `XTN`, `SHRN`, `RSHRN`, `USHLL`, `SSHLL`,
   `REV16`/`REV32`/`REV64`) are translated to host vector code instead of a call into the instruction

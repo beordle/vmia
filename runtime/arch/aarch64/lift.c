@@ -1093,11 +1093,29 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, int
                 ir_put(b, AARCH64_SLOT_EXCL_SIZE, ir_const(b, IR_I32, 0));
                 return 0;
             }
+            // DSB, ISB: what IC IVAU named (below) is complete, and the block leaves when there is
+            // any, so that the JIT takes it before the next block runs (IrGuest.code_sync_offset).
+            if ((insn & 0xfffff0ffu) == 0xd503309fu || (insn & 0xfffff0ffu) == 0xd50330dfu) {
+                IrValue named = ir_cmp(b, IR_NE, ir_get(b, IR_I64, AARCH64_SLOT_SYNC_HI), ir_const(b, IR_I64, 0));
+                ir_exit_if(b, named, IR_TRAP_NONE, pc + 4u);
+                return 0;
+            }
             if ((insn & 0xfffff01fu) == 0xd503201fu || (insn & 0xfffff000u) == 0xd5033000u) return 0;
-            // IC IVAU / DC CVAU / DC CVAC / DC CIVAC -> NOP in IR interpreter (the data is coherent
-            // here; the instruction cache is the translator's, kept by the write watch)
-            if ((insn & 0xffffffe0u) == 0xd50b7520u || (insn & 0xffffffe0u) == 0xd50b7b20u ||
-                (insn & 0xffffffe0u) == 0xd50b7a20u || (insn & 0xffffffe0u) == 0xd50b7e20u)
+            // IC IVAU: the guest says its line may have changed (CTR_EL0 shows DIC clear, so it
+            // must before the code runs). The line widens what is named: NOT of the lowest, the end.
+            if ((insn & 0xffffffe0u) == 0xd50b7520u) {
+                IrValue line = ir_bin(b, IR_AND, get_reg(b, rd, 1, 0), ir_const(b, IR_I64, ~UINT64_C(63)));
+                IrValue end = ir_bin(b, IR_ADD, line, ir_const(b, IR_I64, 64));
+                IrValue nline = ir_un(b, IR_NOT, line);
+                IrValue hi = ir_get(b, IR_I64, AARCH64_SLOT_SYNC_HI);
+                IrValue nlo = ir_get(b, IR_I64, AARCH64_SLOT_SYNC_NLO);
+                ir_put(b, AARCH64_SLOT_SYNC_HI, ir_select(b, ir_cmp(b, IR_LTU, hi, end), end, hi));
+                ir_put(b, AARCH64_SLOT_SYNC_NLO, ir_select(b, ir_cmp(b, IR_LTU, nlo, nline), nline, nlo));
+                return 0;
+            }
+            // DC CVAU / DC CVAC / DC CIVAC: NOPs (the data is coherent here)
+            if ((insn & 0xffffffe0u) == 0xd50b7b20u || (insn & 0xffffffe0u) == 0xd50b7a20u ||
+                (insn & 0xffffffe0u) == 0xd50b7e20u)
                 return 0;
             // DC ZVA Xt: atomically zero 64-byte block at Xt & ~63 via scratch + IR_STORE_STATE
             if ((insn & 0xffffffe0u) == 0xd50b7420u) {

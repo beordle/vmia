@@ -56,6 +56,9 @@ typedef struct AArch64CpuState {
     uint32_t exit_kind; // AArch64ExitKind
     uint32_t preempt;
     uint64_t exit_info[4]; // [0]=sig, [1]=si_code, [2]=si_addr, [3]=esr
+    // The code IC IVAU named since the IR JIT last took it (IrGuest.code_sync_offset): the NOT of
+    // the lowest line, the end of the highest; 0, 0 for none.
+    uint64_t sync_nlo, sync_hi;
     const AArch64CpuEnv *env;
 } AArch64CpuState;
 
@@ -75,6 +78,8 @@ typedef struct AArch64CpuState {
 #define AARCH64_SLOT_EXCL_VAL1 ((uint32_t)(offsetof(AArch64CpuState, excl_val) + 8u))
 #define AARCH64_SLOT_EXCL_SIZE ((uint32_t)offsetof(AArch64CpuState, excl_size))
 #define AARCH64_SLOT_SCRATCH ((uint32_t)offsetof(AArch64CpuState, scratch))
+#define AARCH64_SLOT_SYNC_NLO ((uint32_t)offsetof(AArch64CpuState, sync_nlo))
+#define AARCH64_SLOT_SYNC_HI ((uint32_t)offsetof(AArch64CpuState, sync_hi))
 
 enum {
     AARCH64_HELPER_MRS = 0,

@@ -38,6 +38,7 @@ uint64_t dso_entry(uint64_t x) {
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -229,6 +230,20 @@ static void heap_churn(void) {
         munmap(p, 65536);
     }
 }
+typedef struct {
+    volatile uint32_t *at;
+    void *run_at;
+    unsigned want, done;
+} CodeWriter;
+static void *code_writer(void *arg) {
+    CodeWriter *c = arg;
+    for (unsigned round = 1; round <= 4; ++round) {
+        while (__atomic_load_n(&c->want, __ATOMIC_ACQUIRE) != round) sched_yield();
+        set_code(c->at, 60 + round, c->run_at);
+        __atomic_store_n(&c->done, round, __ATOMIC_RELEASE);
+    }
+    return NULL;
+}
 static int code_views(void) {
     int fd = memfd_create("code", 0);
     if (fd < 0 || ftruncate(fd, 4096) != 0) return 1;
@@ -241,6 +256,25 @@ static int code_views(void) {
         heap_churn();
         if (shared_fn() != (int)round) return 10 + (int)round;
     }
+    // Hot: each version runs many times (kept, chained to by the caller's loop) before it is
+    // rewritten; and another thread rewrites it and names it (IC IVAU), this one only waits and ISBs.
+    for (unsigned round = 1; round <= 4; ++round) {
+        set_code(w, 40 + round, x);
+        for (int i = 0; i < 2000; ++i)
+            if (shared_fn() != 40 + (int)round) return 40 + (int)round;
+    }
+    CodeWriter writer = {.at = w, .run_at = x};
+    pthread_t other;
+    if (pthread_create(&other, NULL, code_writer, &writer) != 0) return 8;
+    for (unsigned round = 1; round <= 4; ++round) {
+        for (int i = 0; i < 500; ++i)
+            if (shared_fn() != 60 + (int)round - 1 && round > 1) return 50 + (int)round;
+        __atomic_store_n(&writer.want, round, __ATOMIC_RELEASE);
+        while (__atomic_load_n(&writer.done, __ATOMIC_ACQUIRE) != round) sched_yield();
+        __asm__ volatile("isb" ::: "memory");
+        if (shared_fn() != 60 + (int)round) return 55 + (int)round;
+    }
+    pthread_join(other, NULL);
     // A private executable view of a file a shared view writes: its pages are the file's until
     // the process writes them.
     uint32_t *p = mmap(NULL, 4096, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, 0);

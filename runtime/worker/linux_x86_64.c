@@ -2096,6 +2096,7 @@ static void configure_engine(KernelProcess *process, LinuxEngineConfig *config, 
 typedef struct {
     LinuxAddressSpace *space;
     _Atomic uint64_t map_gen;
+    IrCodeSync code_sync; // what the threads' IC IVAU named (arch/ir/ir_cache.h)
 } A64JitSpace;
 
 typedef struct {
@@ -2405,8 +2406,8 @@ static A64JitThread *a64_jit_alloc_thread(A64JitSpace *esp, const A64JitThread *
     jt->space = esp;
     jt->core = parent
                    ? cross_aarch64_thread_clone(parent->core, parent_regs, &esp->space->memory, &esp->map_gen,
-                                                &worker.cpu, NULL, ir_x64_emit_jit, arena, cap, stack, tls)
-                   : cross_aarch64_thread_new(&esp->space->memory, &esp->map_gen,
+                                                &esp->code_sync, &worker.cpu, NULL, ir_x64_emit_jit, arena, cap, stack, tls)
+                   : cross_aarch64_thread_new(&esp->space->memory, &esp->map_gen, &esp->code_sync,
                                               &worker.cpu, NULL, ir_x64_emit_jit, arena, cap);
     if (!jt->core) {
         munmap(arena, cap);

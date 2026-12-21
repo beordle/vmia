@@ -14,6 +14,7 @@ enum {
 struct IrJitSlot {
     uint64_t pc;
     uint64_t gen;
+    uint64_t sync; // IrCacheHost.code_sync's count when its code was last read or compared
     uint64_t owner;
     uint8_t valid;
     uint8_t writable;
@@ -196,6 +197,13 @@ static int snapshot_guest_code(const IrCacheHost *host, IrJitSlot *s) {
     return 0;
 }
 
+// IrCacheHost.code_sync's count, where the guest names the code it changed; 0 where it does not
+// (code that can be written is compared before every run).
+static uint64_t code_sync_now(const IrCacheHost *host) {
+    if (!host->code_sync || !host->guest->code_sync_offset) return 0;
+    return atomic_load_explicit(&host->code_sync->count, memory_order_acquire) + 1;
+}
+
 static int slot_code_matches(const IrCacheHost *host, IrJitSlot *s) {
     const IrBlock *blk = s->shared ? &s->shared->block : &s->block;
     const uint8_t *orig_code = s->shared ? s->shared->orig_code : s->orig_code;
@@ -210,6 +218,22 @@ static int slot_code_matches(const IrCacheHost *host, IrJitSlot *s) {
     uint64_t cur_gen = host->generation ? atomic_load_explicit(host->generation, memory_order_acquire) : 0;
     if (host->generation && !s->writable && s->owner == host->owner && s->gen == cur_gen) {
         return 1;
+    }
+    // Code that can be written, of a guest that names what it changed: compared again only once
+    // something it overlaps was named (IrCodeSync).
+    uint64_t now = code_sync_now(host);
+    if (host->generation && s->writable && now && s->owner == host->owner && s->gen == cur_gen) {
+        if (s->sync == now) return 1;
+        uint64_t lo = UINT64_MAX, hi = 0;
+        for (uint32_t i = 0; i < blk->nranges; ++i) {
+            uint64_t rpc = blk->ranges[i].pc + bias;
+            if (rpc < lo) lo = rpc;
+            if (rpc + blk->ranges[i].len > hi) hi = rpc + blk->ranges[i].len;
+        }
+        if (ir_code_sync_untouched(host->code_sync, s->sync - 1, now - 1, lo, hi)) {
+            s->sync = now;
+            return 1;
+        }
     }
     size_t at = 0;
     uint8_t stack_buf[256];
@@ -244,6 +268,7 @@ static int slot_code_matches(const IrCacheHost *host, IrJitSlot *s) {
         if (s->shared && wr) return 0;
         s->writable = (uint8_t)wr;
         s->gen = cur_gen;
+        s->sync = now;
         s->owner = host->owner;
     }
     return 1;
@@ -270,6 +295,7 @@ static int adopt_shared_slot(IrJit *jit, const IrCacheHost *host, IrJitSlot *s,
 static int compile_slot(IrJit *jit, const IrCacheHost *host, IrJitSlot *s, uint64_t pc) {
     // Sample mapping generation BEFORE lifting so any concurrent mmap/munmap invalidates this slot.
     uint64_t start_gen = host->generation ? atomic_load_explicit(host->generation, memory_order_acquire) : 0;
+    s->sync = code_sync_now(host);
 
     IrJitShareKey key0;
     int have_key0 = 0;
@@ -434,12 +460,40 @@ static void sync_fast_ctx(IrJit *jit, const IrCacheHost *host, const IrMemory *m
         jit->fast_owner = host->owner;
         jit->fast_mem_ctx = mem->ctx;
     }
+    if (host->code_sync && host->guest->code_sync_offset) {
+        uint64_t now = atomic_load_explicit(&host->code_sync->count, memory_order_acquire);
+        if (now != jit->fast_sync) {
+            ir_jit_chain_flush(&jit->fast);
+            jit->fast_sync = now;
+        }
+    }
+}
+
+// The code the guest named since it was last taken (IrGuest.code_sync_offset): told to the address
+// space (IrCodeSync). When the address space was told of any since this thread's chains were made,
+// they go: they may lead to code of memory that can be written, which is chained only while nothing
+// was named (maybe_publish_chain).
+static void take_code_sync(IrJit *jit, const IrCacheHost *host, void *state) {
+    uint32_t at = host->guest->code_sync_offset;
+    if (!at) return;
+    uint64_t named[2];
+    memcpy(named, (uint8_t *)state + at, sizeof named);
+    if (named[1]) {
+        if (host->code_sync) ir_code_sync_note(host->code_sync, ~named[0], named[1]);
+        memset((uint8_t *)state + at, 0, sizeof named);
+    }
+    if (!host->code_sync) return;
+    uint64_t now = atomic_load_explicit(&host->code_sync->count, memory_order_acquire);
+    if (now != jit->fast_sync) {
+        ir_jit_chain_flush(&jit->fast);
+        jit->fast_sync = now;
+    }
 }
 
 static void maybe_publish_chain(IrJit *jit, const IrCacheHost *host, const IrJitSlot *s) {
     size_t orig_len = s->shared ? s->shared->orig_len : s->orig_len;
     if (jit->fast_enabled && host->generation != NULL && s->valid == IR_JIT_SLOT_COMPILED &&
-        !s->writable && orig_len > 0 && s->code_bytes > IR_JIT_BODY_OFFSET) {
+        (!s->writable || code_sync_now(host)) && orig_len > 0 && s->code_bytes > IR_JIT_BODY_OFFSET) {
         uint32_t cidx = ir_jit_chain_index(s->pc);
         jit->fast.chain[cidx].pc = s->pc;
         jit->fast.chain[cidx].body = (uintptr_t)s->fn + IR_JIT_BODY_OFFSET;
@@ -469,11 +523,13 @@ int ir_jit_step(IrJit *jit, const IrCacheHost *host, void *state, const IrMemory
         jit->fast.values = jit->values;
         s->fn(state, mem, exit, jit->values, &jit->fast);
         jit->stats.jit_executed++;
+        take_code_sync(jit, host, state);
         return 0;
     }
     if (s->valid == IR_JIT_SLOT_INTERP) {
         if (ir_interp_exec(&jit->interp, &s->interp, state, mem, exit) != 0) return -1;
         jit->stats.interp_executed++;
+        take_code_sync(jit, host, state);
         return 0;
     }
     return -1;
@@ -527,6 +583,7 @@ int ir_jit_run(IrJit *jit, const IrCacheHost *host, void *state, const IrMemory 
             return -1;
         }
 
+        take_code_sync(jit, host, state);
         if (exit->kind != IR_EXIT_JUMP) break;
     }
     if (blocks_ran) *blocks_ran = ran;

@@ -290,6 +290,13 @@ typedef struct IrGuest {
     // Optional guest stack/frame pointer offsets (e.g. RSP/RBP or SP/X29) routed to the stack superpage lane.
     uint16_t stack_offsets[2];
     uint8_t stack_offset_count;
+    // Where the guest must say which code it changed before that code runs (AArch64: IC IVAU, with
+    // CTR_EL0.DIC clear), the offset of two i64 in its state that name it since it was last taken:
+    // the bitwise NOT of the lowest address, then the end (0, 0: nothing named). A front end widens
+    // them and leaves its block (EXIT_IF to the next instruction) at the barrier that completes
+    // them; ir_jit takes them there (IrCacheHost.code_sync). 0: the guest's code is coherent with its
+    // stores (x86), and code that can be written is compared before every run.
+    uint32_t code_sync_offset;
 } IrGuest;
 
 enum { IR_BLOCK_RANGES = 8 };
