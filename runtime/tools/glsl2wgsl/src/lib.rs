@@ -1898,7 +1898,7 @@ fn collect_atomic_minmax_signedness(spv_bytes: &[u8]) -> (Vec<bool>, Vec<bool>) 
 /// `texture_storage_cube`. Returns the patched SPIR-V plus the `(set, binding)` pairs
 /// of converted image variables so `imageSize(imageCube)` keeps returning `vec2` instead
 /// of being expanded to `vec3` by the 2D-array size pass.
-fn lower_cube_storage_to_2d_array(spv_bytes: &[u8]) -> (Option<Vec<u8>>, Vec<(u32, u32)>) {
+fn lower_cube_storage_to_2d_array(spv_bytes: &[u8]) -> (Option<Vec<u8>>, Vec<(u32, u32, bool)>) {
     let mut converted_bindings = Vec::new();
     if spv_bytes.len() < 20 || (spv_bytes.len() & 3) != 0 {
         return (None, converted_bindings);
@@ -1910,7 +1910,7 @@ fn lower_cube_storage_to_2d_array(spv_bytes: &[u8]) -> (Option<Vec<u8>>, Vec<(u3
     if words[0] != 0x0723_0203 {
         return (None, converted_bindings);
     }
-    let mut cube_img_tys: Vec<u32> = Vec::new();
+    let mut cube_img_tys: HashMap<u32, bool> = HashMap::new(); // img_ty -> was_arrayed
     let mut ptr_to_img: HashMap<u32, u32> = HashMap::new();
     let mut var_to_ty: HashMap<u32, u32> = HashMap::new();
     let mut var_set: HashMap<u32, u32> = HashMap::new();
@@ -1924,9 +1924,10 @@ fn lower_cube_storage_to_2d_array(spv_bytes: &[u8]) -> (Option<Vec<u8>>, Vec<(u3
         }
         // OpTypeImage(25): [hdr, id, sampled_ty, dim, depth, arrayed, ms, sampled, fmt]
         if op == 25 && wc >= 9 && words[pc + 3] == 3 && words[pc + 7] == 2 {
+            let was_arrayed = words[pc + 5] != 0;
             words[pc + 3] = 1; // Dim = 2D
             words[pc + 5] = 1; // Arrayed = 1
-            cube_img_tys.push(words[pc + 1]);
+            cube_img_tys.insert(words[pc + 1], was_arrayed);
         } else if op == 32 && wc >= 4 {
             // OpTypePointer: [hdr, id, storage_class, pointee]
             ptr_to_img.insert(words[pc + 1], words[pc + 3]);
@@ -1948,10 +1949,10 @@ fn lower_cube_storage_to_2d_array(spv_bytes: &[u8]) -> (Option<Vec<u8>>, Vec<(u3
     }
     for (vid, pty) in var_to_ty {
         if let Some(&img_ty) = ptr_to_img.get(&pty) {
-            if cube_img_tys.contains(&img_ty) {
+            if let Some(&was_arrayed) = cube_img_tys.get(&img_ty) {
                 let s = var_set.get(&vid).copied().unwrap_or(0);
                 let b = var_bind.get(&vid).copied().unwrap_or(0);
-                converted_bindings.push((s, b));
+                converted_bindings.push((s, b, was_arrayed));
             }
         }
     }
@@ -7736,7 +7737,7 @@ fn lower_output_var_initializers_spirv(spv_bytes: &[u8]) -> Option<Vec<u8>> {
         vec2_u32_ty: Handle<naga::Type>,
         vec2_f32_ty: Handle<naga::Type>,
         vec2_i32_ty: Handle<naga::Type>,
-        cube_storage_bindings: &[(u32, u32)],
+        cube_storage_bindings: &[(u32, u32, bool)],
         int_cube_gvs: &[Handle<naga::GlobalVariable>],
         int_cube_arr_gvs: &[Handle<naga::GlobalVariable>],
         d1_bias_gvs: &[Handle<naga::GlobalVariable>],
@@ -7781,11 +7782,18 @@ fn lower_output_var_initializers_spirv(spv_bytes: &[u8]) -> Option<Vec<u8>> {
                     } else if int_cube_arr_gvs.contains(gv) {
                         int_cube_arr_size_targets.push(h);
                     } else {
-                        let is_cube_storage = globals[*gv]
+                        let cube_st_arr = globals[*gv]
                             .binding
                             .as_ref()
-                            .map_or(false, |rb| cube_storage_bindings.contains(&(rb.group, rb.binding)));
-                        if !is_cube_storage && !int_cube_gvs.contains(gv) {
+                            .and_then(|rb| {
+                                cube_storage_bindings
+                                    .iter()
+                                    .find(|&&(s, b, _)| s == rb.group && b == rb.binding)
+                                    .map(|&(_, _, arr)| arr)
+                            });
+                        if cube_st_arr == Some(true) {
+                            int_cube_arr_size_targets.push(h);
+                        } else if cube_st_arr.is_none() && !int_cube_gvs.contains(gv) {
                             match types[globals[*gv].ty].inner {
                                 TypeInner::Image { dim: naga::ImageDimension::D2 | naga::ImageDimension::Cube, arrayed: true, .. } => {
                                     arr_size_targets.push(h);

@@ -2387,6 +2387,7 @@ export class WebGPUVk {
     const usedBindings = new Map(); // "g:b" -> 'uniform' | 'storage' | 'texture' | 'sampler'
     const texDims = new Map(); // "g:b" -> '2d' | '2d-array' | 'cube' | 'cube-array' | '3d'
     const depthTexBindings = new Set();
+    const sampledFloatTexBindings = new Set();
     const uintTexBindings = new Set();
     const sintTexBindings = new Set();
     const cmpSampBindings = new Set();
@@ -2407,6 +2408,7 @@ export class WebGPUVk {
         if (kind === 'texture') {
           if (ty.startsWith('texture_storage_')) storageTexBindings.add(`${m[1]}:${m[2]}`);
           if (ty.startsWith('texture_depth_')) depthTexBindings.add(`${m[1]}:${m[2]}`);
+          if (new RegExp(`textureSample(?:Level|Bias|Grad)?\\(\\s*${m[4]}\\b`).test(src)) sampledFloatTexBindings.add(`${m[1]}:${m[2]}`);
           if (ty.includes('<u32>') || ty.includes('uint,')) uintTexBindings.add(`${m[1]}:${m[2]}`);
           if (ty.includes('<i32>') || ty.includes('sint,')) sintTexBindings.add(`${m[1]}:${m[2]}`);
           const dim = ty.startsWith('texture_cube_array') || ty.startsWith('texture_depth_cube_array') ? 'cube-array'
@@ -2436,7 +2438,7 @@ export class WebGPUVk {
     const constAlphaColor = Boolean(desc.blendStates && desc.blendStates.some(bs => bs && bs.blendEnable &&
       (bs.srcColorFactor === 12 || bs.srcColorFactor === 13 || bs.dstColorFactor === 12 || bs.dstColorFactor === 13)));
     this.#pipelines.set(id, {
-      id, gen: ++this.#pipeGen, pipeline, backFacePipeline, splitStencilBack, kind: 'graphics', usedBindings, texDims, depthTexBindings, uintTexBindings, sintTexBindings, cmpSampBindings, arrayLenStorageBindings, writableStorageBindings, storageTexBindings,
+      id, gen: ++this.#pipeGen, pipeline, backFacePipeline, splitStencilBack, kind: 'graphics', usedBindings, texDims, depthTexBindings, sampledFloatTexBindings, uintTexBindings, sintTexBindings, cmpSampBindings, arrayLenStorageBindings, writableStorageBindings, storageTexBindings,
       strictBindings: Boolean(vs.fromSpirv || (fs && fs.fromSpirv)),
       isTriangleFan,
       flatLastMode,
@@ -4319,19 +4321,26 @@ export class WebGPUVk {
           const inputCopy = (pass === this.#activePass) ? this.#inputAttachmentCopies?.get(imgId) : null;
           if (inputCopy) {
             const wantUintTex = Boolean(pipeObj.uintTexBindings?.has(`${g}:${slot}`));
+            const wantDepthTex = Boolean(pipeObj.depthTexBindings?.has(`${g}:${slot}`));
             if (wantUintTex && inputCopy._inCopyStencilView) {
               view = inputCopy._inCopyStencilView;
               tag = `ICS${imgId}`;
             } else if (inputCopy._inCopyDepthView) {
-              view = inputCopy._inCopyDepthView;
-              tag = `ICD${imgId}`;
+              if (wantDepthTex || !pipeObj.sampledFloatTexBindings?.has(`${g}:${slot}`)) {
+                view = inputCopy._inCopyDepthView;
+                tag = `ICD${imgId}`;
+              } else {
+                const wantDim = pipeObj.texDims?.get(`${g}:${slot}`);
+                view = this.#getFilterableDepthView(img, wantDim);
+                tag = `ICFD${imgId}:${wantDim || ''}`;
+              }
             } else {
               view = inputCopy._inCopyView;
               tag = `IC${imgId}`;
             }
             addEntry(g, slot, view, tag);
             if (samp && (!strict || used?.get(`${g}:${slot + 512}`) === 'sampler')) {
-              const sRes = (Boolean(pipeObj.depthTexBindings?.has(`${g}:${slot}`)) && samp._cmpSampler) ? samp._cmpSampler : samp;
+              const sRes = (wantDepthTex && samp._cmpSampler) ? samp._cmpSampler : samp;
               addEntry(g, slot + 512, sRes, `S${sampId}`);
             }
             continue;
@@ -5058,6 +5067,10 @@ export class WebGPUVk {
           {texture: img._inCopyTex, mipLevel: 0, origin: [0, 0, 0]},
           [img.width, img.height, 1],
         );
+        if (isDepthFmt && img.format !== 'stencil8') {
+          this.#getFilterableDepthView(img);
+          this.#copyDepthToColor(img);
+        }
       }
       this.#inputAttachmentCopies.set(img.id, img);
     }
