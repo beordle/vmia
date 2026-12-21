@@ -926,7 +926,8 @@ export class WebGPUVk {
     const usage = is1D || isNonRenderable
       ? (GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST | storageBit)
       : sampleCount > 1
-        ? (GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING)
+        ? (GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING |
+           GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST)
         : isDepth
           ? (GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING |
              GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST)
@@ -3495,17 +3496,22 @@ export class WebGPUVk {
     const isDepthFmt = src.format.startsWith('depth') || src.format === 'stencil8';
     const fullSubres = sx0 === 0 && sy0 === 0 && dx0 === 0 && dy0 === 0 && cw === sw && ch === sh && cw === dw && ch === dh;
     const isRawCopy = (filt === 2);
-    if (!is3dSlice && (!isDepthFmt || fullSubres) && src.sampleCount === 1 && dst.sampleCount === 1 && src.format === dst.format &&
+    const sameMsaa = src.sampleCount === dst.sampleCount;
+    if (!is3dSlice && ((!isDepthFmt && src.sampleCount === 1) || fullSubres) && sameMsaa && src.format === dst.format &&
         sx0 >= 0 && sy0 >= 0 && dx0 >= 0 && dy0 >= 0 && cw > 0 && ch > 0 &&
         (dx1 - dx0) === cw && (dy1 - dy0) === ch &&
         sx0 + cw <= sw && sy0 + ch <= sh && dx0 + cw <= dw && dy0 + ch <= dh &&
         typeof this.#activeEnc.copyTextureToTexture === 'function') {
+      const sTex = src.msaaLayerTextures ? src.msaaLayerTextures[Math.min(srcLayer, src.msaaLayerTextures.length - 1)] : src.texture;
+      const dTex = dst.msaaLayerTextures ? dst.msaaLayerTextures[Math.min(dstLayer, dst.msaaLayerTextures.length - 1)] : dst.texture;
+      const sZ = src.msaaLayerTextures ? 0 : srcLayer;
+      const dZ = dst.msaaLayerTextures ? 0 : dstLayer;
       const copyDepth = (src.is3D && dst.is3D && srcLayer === 0 && dstLayer === 0)
         ? Math.min(srcMaxZ, dstMaxZ)
         : 1;
       this.#activeEnc.copyTextureToTexture(
-        {texture: src.texture, mipLevel: srcMip, origin: [sx0, sy0, srcLayer]},
-        {texture: dst.texture, mipLevel: dstMip, origin: [dx0, dy0, dstLayer]},
+        {texture: sTex, mipLevel: srcMip, origin: [sx0, sy0, sZ]},
+        {texture: dTex, mipLevel: dstMip, origin: [dx0, dy0, dZ]},
         copyDepth > 1 ? [cw, ch, copyDepth] : [cw, ch],
       );
       if (dst.sampleCount === 1 && !dst.isCube && (dst.arrayLayers || 1) === 1 && (dst.depthColorView || dst.isSampledDepth)) {
@@ -3607,7 +3613,7 @@ export class WebGPUVk {
       this.#pendingBlitFlush = true;
       return 0;
     }
-    if (src.sampleCount > 1) {
+    if (src.sampleCount > 1 && dst.sampleCount === 1 && !src.format.startsWith('depth') && src.format !== 'stencil8') {
       if (src.width === dst.width && src.height === dst.height &&
           sx0 === 0 && sy0 === 0 && sx1 === src.width && sy1 === src.height &&
           dx0 === 0 && dy0 === 0 && dx1 === dw && dy1 === dh &&
@@ -3669,71 +3675,206 @@ export class WebGPUVk {
     }
     const vx = Math.max(0, Math.min(dx0, dx1)), vy = Math.max(0, Math.min(dy0, dy1));
     const vw = Math.min(dw - vx, Math.abs(dx1 - dx0)), vh = Math.min(dh - vy, Math.abs(dy1 - dy0));
-    if (dst.format.startsWith('depth') && src.format.startsWith('depth')) {
-      const depthKey = `depthBlit:${dst.format}`;
-      let dPipe = this.#blitPipelines.get(depthKey);
-      if (!dPipe) {
-        const dCode = `
-          struct BlitRect { uv: vec4<f32> };
-          @group(0) @binding(0) var<uniform> rect: BlitRect;
-          @group(0) @binding(1) var srcTex: texture_depth_2d;
-          struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
-          @vertex fn vs(@builtin(vertex_index) vid: u32) -> VSOut {
-            var p = array<vec2<f32>, 3>(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
-            var t = array<vec2<f32>, 3>(vec2(0.0, 1.0), vec2(2.0, 1.0), vec2(0.0, -1.0));
-            var o: VSOut;
-            o.pos = vec4(p[vid], 0.0, 1.0);
-            o.uv = mix(rect.uv.xy, rect.uv.zw, t[vid]);
-            return o;
-          }
-          @fragment fn fs(in: VSOut) -> @builtin(frag_depth) f32 {
-            let dims = vec2<f32>(textureDimensions(srcTex, 0));
-            let xy = vec2<i32>(clamp(in.uv, vec2<f32>(0.0), vec2<f32>(0.999999)) * dims);
-            return textureLoad(srcTex, xy, 0);
-          }
-        `;
-        const dMod = this.#device.createShaderModule({code: dCode});
-        dPipe = this.#device.createRenderPipeline({
-          layout: 'auto',
-          vertex: {module: dMod, entryPoint: 'vs'},
-          fragment: {module: dMod, entryPoint: 'fs', targets: []},
-          depthStencil: {format: dst.format, depthWriteEnabled: true, depthCompare: 'always'},
-          primitive: {topology: 'triangle-list'},
-        });
-        this.#blitPipelines.set(depthKey, dPipe);
-      }
-      const dSrcView = effSrc.texture.createView({
-        dimension: '2d',
-        aspect: 'depth-only',
-        baseMipLevel: effSrcMip,
-        mipLevelCount: 1,
-        baseArrayLayer: effSrcLayer,
-        arrayLayerCount: 1,
-      });
-      const dDstView = (dst.mipLevelCount > 1 || dstLayer > 0) ? this.#getRtView(dst, dstMip, dstLayer) : dst.view;
+    if ((dst.format.startsWith('depth') || dst.format === 'stencil8') && (src.format.startsWith('depth') || src.format === 'stencil8')) {
+      const hasDepth = dst.format.startsWith('depth') && src.format.startsWith('depth');
+      const hasSt = dst.format.includes('stencil') && src.format.includes('stencil');
+      const isMsaa = src.sampleCount > 1 && dst.sampleCount > 1 && src.sampleCount === dst.sampleCount;
+      const sc = isMsaa ? dst.sampleCount : 1;
+      const sTex = (isMsaa && src.msaaLayerTextures) ? src.msaaLayerTextures[Math.min(effSrcLayer, src.msaaLayerTextures.length - 1)] : effSrc.texture;
+      const sLayer = (isMsaa && src.msaaLayerTextures) ? 0 : effSrcLayer;
+      const dDstView = (dst.msaaLayerTextures || dst.mipLevelCount > 1 || dstLayer > 0) ? this.#getRtView(dst, dstMip, dstLayer) : dst.view;
       const dUbo = this.#device.createBuffer({size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST});
       this.#device.queue.writeBuffer(dUbo, 0, new Float32Array([flipX ? u1 : u0, flipY ? v1 : v0, flipX ? u0 : u1, flipY ? v0 : v1]));
-      const dBg = this.#device.createBindGroup({
-        layout: dPipe.getBindGroupLayout(0),
-        entries: [{binding: 0, resource: {buffer: dUbo}}, {binding: 1, resource: dSrcView}],
-      });
-      const hasSt = dst.format.includes('stencil');
       const dPass = this.#activeEnc.beginRenderPass({
         colorAttachments: [],
         depthStencilAttachment: {
           view: dDstView,
-          depthLoadOp: 'load',
-          depthStoreOp: 'store',
-          ...(hasSt ? {stencilLoadOp: 'load', stencilStoreOp: 'store'} : {}),
+          ...(dst.format.startsWith('depth') ? {depthLoadOp: 'load', depthStoreOp: 'store'} : {}),
+          ...(dst.format.includes('stencil') ? {stencilLoadOp: 'load', stencilStoreOp: 'store'} : {}),
         },
       });
       if (vw > 0 && vh > 0) {
         if (typeof dPass.setViewport === 'function') dPass.setViewport(vx, vy, vw, vh, 0, 1);
         if (typeof dPass.setScissorRect === 'function') dPass.setScissorRect(vx, vy, vw, vh);
       }
-      dPass.setPipeline(dPipe);
-      dPass.setBindGroup(0, dBg);
-      dPass.draw(3, 1, 0, 0);
+      if (hasDepth) {
+        const depthKey = `depthBlit:${dst.format}:${sc}`;
+        let dPipe = this.#blitPipelines.get(depthKey);
+        if (!dPipe) {
+          const dCode = isMsaa ? `
+            struct BlitRect { uv: vec4<f32> };
+            @group(0) @binding(0) var<uniform> rect: BlitRect;
+            @group(0) @binding(1) var srcTex: texture_depth_multisampled_2d;
+            struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
+            @vertex fn vs(@builtin(vertex_index) vid: u32) -> VSOut {
+              var p = array<vec2<f32>, 3>(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
+              var t = array<vec2<f32>, 3>(vec2(0.0, 1.0), vec2(2.0, 1.0), vec2(0.0, -1.0));
+              var o: VSOut;
+              o.pos = vec4(p[vid], 0.0, 1.0);
+              o.uv = mix(rect.uv.xy, rect.uv.zw, t[vid]);
+              return o;
+            }
+            @fragment fn fs(in: VSOut, @builtin(sample_index) si: u32) -> @builtin(frag_depth) f32 {
+              let dims = vec2<f32>(textureDimensions(srcTex));
+              let xy = vec2<i32>(clamp(in.uv, vec2<f32>(0.0), vec2<f32>(0.999999)) * dims);
+              return textureLoad(srcTex, xy, i32(si));
+            }
+          ` : `
+            struct BlitRect { uv: vec4<f32> };
+            @group(0) @binding(0) var<uniform> rect: BlitRect;
+            @group(0) @binding(1) var srcTex: texture_depth_2d;
+            struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
+            @vertex fn vs(@builtin(vertex_index) vid: u32) -> VSOut {
+              var p = array<vec2<f32>, 3>(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
+              var t = array<vec2<f32>, 3>(vec2(0.0, 1.0), vec2(2.0, 1.0), vec2(0.0, -1.0));
+              var o: VSOut;
+              o.pos = vec4(p[vid], 0.0, 1.0);
+              o.uv = mix(rect.uv.xy, rect.uv.zw, t[vid]);
+              return o;
+            }
+            @fragment fn fs(in: VSOut) -> @builtin(frag_depth) f32 {
+              let dims = vec2<f32>(textureDimensions(srcTex, 0));
+              let xy = vec2<i32>(clamp(in.uv, vec2<f32>(0.0), vec2<f32>(0.999999)) * dims);
+              return textureLoad(srcTex, xy, 0);
+            }
+          `;
+          const dMod = this.#device.createShaderModule({code: dCode});
+          dPipe = this.#device.createRenderPipeline({
+            layout: 'auto',
+            vertex: {module: dMod, entryPoint: 'vs'},
+            fragment: {module: dMod, entryPoint: 'fs', targets: []},
+            depthStencil: {format: dst.format, depthWriteEnabled: true, depthCompare: 'always'},
+            primitive: {topology: 'triangle-list'},
+            ...(sc > 1 ? {multisample: {count: sc}} : {}),
+          });
+          this.#blitPipelines.set(depthKey, dPipe);
+        }
+        const dSrcView = sTex.createView({
+          dimension: '2d',
+          aspect: 'depth-only',
+          baseMipLevel: effSrcMip,
+          mipLevelCount: 1,
+          baseArrayLayer: sLayer,
+          arrayLayerCount: 1,
+        });
+        const dBg = this.#device.createBindGroup({
+          layout: dPipe.getBindGroupLayout(0),
+          entries: [{binding: 0, resource: {buffer: dUbo}}, {binding: 1, resource: dSrcView}],
+        });
+        dPass.setPipeline(dPipe);
+        dPass.setBindGroup(0, dBg);
+        dPass.draw(3, 1, 0, 0);
+      }
+      if (hasSt) {
+        // Sub-rect stencil copy via 1 zero-clear draw + 8 per-bit masked stencil-replace draws.
+        const stClrKey = `stClr:${dst.format}:${sc}`;
+        let stClrPipe = this.#blitPipelines.get(stClrKey);
+        if (!stClrPipe) {
+          const zMod = this.#device.createShaderModule({code: `
+            @vertex fn vs(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+              var p = array<vec2<f32>, 3>(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
+              return vec4(p[vid], 0.0, 1.0);
+            }
+            @fragment fn fs() {}
+          `});
+          stClrPipe = this.#device.createRenderPipeline({
+            layout: 'auto',
+            vertex: {module: zMod, entryPoint: 'vs'},
+            fragment: {module: zMod, entryPoint: 'fs', targets: []},
+            depthStencil: {
+              format: dst.format,
+              depthWriteEnabled: false,
+              depthCompare: 'always',
+              stencilFront: {compare: 'always', passOp: 'zero'},
+              stencilBack: {compare: 'always', passOp: 'zero'},
+              stencilWriteMask: 0xFF,
+            },
+            primitive: {topology: 'triangle-list'},
+            ...(sc > 1 ? {multisample: {count: sc}} : {}),
+          });
+          this.#blitPipelines.set(stClrKey, stClrPipe);
+        }
+        dPass.setPipeline(stClrPipe);
+        dPass.draw(3, 1, 0, 0);
+        const stSrcView = sTex.createView({
+          dimension: '2d',
+          aspect: 'stencil-only',
+          baseMipLevel: effSrcMip,
+          mipLevelCount: 1,
+          baseArrayLayer: sLayer,
+          arrayLayerCount: 1,
+        });
+        if (typeof dPass.setStencilReference === 'function') dPass.setStencilReference(0xFF);
+        for (let bit = 0; bit < 8; ++bit) {
+          const stKey = `stBit:${dst.format}:${sc}:${bit}`;
+          let stPipe = this.#blitPipelines.get(stKey);
+          if (!stPipe) {
+            const stCode = isMsaa ? `
+              struct BlitRect { uv: vec4<f32> };
+              @group(0) @binding(0) var<uniform> rect: BlitRect;
+              @group(0) @binding(1) var srcTex: texture_multisampled_2d<u32>;
+              struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
+              @vertex fn vs(@builtin(vertex_index) vid: u32) -> VSOut {
+                var p = array<vec2<f32>, 3>(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
+                var t = array<vec2<f32>, 3>(vec2(0.0, 1.0), vec2(2.0, 1.0), vec2(0.0, -1.0));
+                var o: VSOut;
+                o.pos = vec4(p[vid], 0.0, 1.0);
+                o.uv = mix(rect.uv.xy, rect.uv.zw, t[vid]);
+                return o;
+              }
+              @fragment fn fs(in: VSOut, @builtin(sample_index) si: u32) {
+                let dims = vec2<f32>(textureDimensions(srcTex));
+                let xy = vec2<i32>(clamp(in.uv, vec2<f32>(0.0), vec2<f32>(0.999999)) * dims);
+                let v = textureLoad(srcTex, xy, i32(si)).r;
+                if (((v >> ${bit}u) & 1u) == 0u) { discard; }
+              }
+            ` : `
+              struct BlitRect { uv: vec4<f32> };
+              @group(0) @binding(0) var<uniform> rect: BlitRect;
+              @group(0) @binding(1) var srcTex: texture_2d<u32>;
+              struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
+              @vertex fn vs(@builtin(vertex_index) vid: u32) -> VSOut {
+                var p = array<vec2<f32>, 3>(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
+                var t = array<vec2<f32>, 3>(vec2(0.0, 1.0), vec2(2.0, 1.0), vec2(0.0, -1.0));
+                var o: VSOut;
+                o.pos = vec4(p[vid], 0.0, 1.0);
+                o.uv = mix(rect.uv.xy, rect.uv.zw, t[vid]);
+                return o;
+              }
+              @fragment fn fs(in: VSOut) {
+                let dims = vec2<f32>(textureDimensions(srcTex, 0));
+                let xy = vec2<i32>(clamp(in.uv, vec2<f32>(0.0), vec2<f32>(0.999999)) * dims);
+                let v = textureLoad(srcTex, xy, 0).r;
+                if (((v >> ${bit}u) & 1u) == 0u) { discard; }
+              }
+            `;
+            const stMod = this.#device.createShaderModule({code: stCode});
+            stPipe = this.#device.createRenderPipeline({
+              layout: 'auto',
+              vertex: {module: stMod, entryPoint: 'vs'},
+              fragment: {module: stMod, entryPoint: 'fs', targets: []},
+              depthStencil: {
+                format: dst.format,
+                depthWriteEnabled: false,
+                depthCompare: 'always',
+                stencilFront: {compare: 'always', passOp: 'replace'},
+                stencilBack: {compare: 'always', passOp: 'replace'},
+                stencilWriteMask: 1 << bit,
+              },
+              primitive: {topology: 'triangle-list'},
+              ...(sc > 1 ? {multisample: {count: sc}} : {}),
+            });
+            this.#blitPipelines.set(stKey, stPipe);
+          }
+          const stBg = this.#device.createBindGroup({
+            layout: stPipe.getBindGroupLayout(0),
+            entries: [{binding: 0, resource: {buffer: dUbo}}, {binding: 1, resource: stSrcView}],
+          });
+          dPass.setPipeline(stPipe);
+          dPass.setBindGroup(0, stBg);
+          dPass.draw(3, 1, 0, 0);
+        }
+      }
       dPass.end();
       if (typeof this.#device.queue.onSubmittedWorkDone === 'function') {
         this.#device.queue.onSubmittedWorkDone().then(() => dUbo.destroy());
@@ -4039,7 +4180,9 @@ export class WebGPUVk {
       {bytesPerRow: w * 4, rowsPerImage: h},
       [w, h],
     );
-    let pipe = this.#depthUploadPipes.get(img.format);
+    const sc = img.sampleCount || 1;
+    const upKey = `${img.format}:${sc}`;
+    let pipe = this.#depthUploadPipes.get(upKey);
     if (!pipe) {
       const mod = this.#device.createShaderModule({
         code: `
@@ -4061,8 +4204,9 @@ export class WebGPUVk {
         fragment: {module: mod, entryPoint: 'fs', targets: []},
         primitive: {topology: 'triangle-list'},
         depthStencil: {format: img.format, depthWriteEnabled: true, depthCompare: 'always'},
+        ...(sc > 1 ? {multisample: {count: sc}} : {}),
       });
-      this.#depthUploadPipes.set(img.format, pipe);
+      this.#depthUploadPipes.set(upKey, pipe);
     }
     const ubo = this.#device.createBuffer({size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST});
     this.#device.queue.writeBuffer(ubo, 0, new Int32Array([dstX, dstY, 0, 0]));
@@ -4509,8 +4653,19 @@ export class WebGPUVk {
             tag = `IS${imgId}:${sk}`;
           } else if (img.msaaLayerTextures) {
             const bl = Math.min(baseLayer, img.msaaLayerTextures.length - 1);
-            view = this.#getRtView(img, 0, bl);
-            tag = `IM${imgId}:${bl}`;
+            if (img.format && img.format.startsWith('depth') && img.format.includes('stencil')) {
+              const sk = `MD:${bl}`;
+              if (!img.subViews) img.subViews = new Map();
+              view = img.subViews.get(sk);
+              if (!view) {
+                view = img.msaaLayerTextures[bl].createView({aspect: 'depth-only'});
+                img.subViews.set(sk, view);
+              }
+              tag = `IMD${imgId}:${bl}`;
+            } else {
+              view = this.#getRtView(img, 0, bl);
+              tag = `IM${imgId}:${bl}`;
+            }
           } else if (img.format && img.format.startsWith('depth') && img.sampleCount === 1) {
             if (wantDepthTex) {
               const needDimSub = wantDim && (
