@@ -464,6 +464,7 @@ abi/x86_64/ptrace.c
 
 [abi-aarch64]
 abi/aarch64/signal_frame.c
+abi/aarch64/aarch32.c
 abi/aarch64/ptrace.c
 
 [abi-darwin]

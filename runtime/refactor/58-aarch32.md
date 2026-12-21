@@ -242,6 +242,34 @@ AArch32 不能直接复用这个文件：
 - **快照**：同 IA-32，第一步拒绝（"an AArch32 program runs in the instance"）。T 位和 ITSTATE 是 CPU
   状态的一部分，以后支持快照时一起记下。
 
+### 5.1 已做：ABI 层（`abi/aarch64/aarch32.c`，`guest_abi_arm32`）
+
+- **寄存器**：用 AArch64 的 `GuestContext`，同 arm64 Linux 的 compat `pt_regs`：r0–r14 是 x0–x14 的低半，
+  pc 不带 Thumb 位，`pstate` 是 AArch32 的 CPSR（M[4] 置位、USR 模式 0x10、T、IT、GE、Q、NZCV）。前端的
+  状态存取（`aarch64_cpu_state_save`/`load`）按同样的约定写和读。
+- **系统调用**：结果在 r0（零扩展的 32 位）；重启时 pc 退回 SVC 的长度，Thumb 2 字节、ARM 4 字节，r0 换回
+  `orig_x0`，r7 不动；重启的种类按它所运行的 AArch64 调用问 AArch64 的 ABI（core 先换编号，
+  `kernel_compat_native_number`）。
+- **信号帧**（`arch/arm64/kernel/signal32.c`）：带 `SA_SIGINFO` 的是 `compat_rt_sigframe`（siginfo 128 字节、
+  ucontext 744 字节、retcode，共 880），否则是 `compat_sigframe`（752，`uc_flags` 为 `0x5ac3c35a`）；帧 8 字节
+  对齐。`uc_regspace` 先是 288 字节的 VFP 记录（`VFP_MAGIC`，D(2n)/D(2n+1) 是 V(n) 的两半，FPSCR 由 FPSR 的
+  状态位和 FPCR 的控制位合成，FPEXC 为 EN），后跟 0 结束。处理函数从自己的指令集（地址的第 0 位）开始，
+  IT 清零，标志字节（NZCV、Q、IT[1:0]、J）清零。没有 `SA_RESTORER` 时返回到 sigpage（core 的
+  `KernelProcess.vdso_sigreturn`）的第 0、2（Thumb）、3、5（Thumb）字，按 `compat_setup_return` 的
+  `idx`。sigreturn 要求 sp 8 字节对齐；VFP 记录坏了是 EFAULT（进程得 SIGSEGV）；CPSR 只取用户可写的位，
+  模式总是 AArch32 的 USR（`valid_user_regs`）。`error_code` 是故障的 ESR，`fault_address` 在 SIGILL、
+  SIGTRAP、SIGBUS、SIGFPE、SIGSEGV 时取 si_addr（Linux 取线程上次故障的地址，这里没有另存）。
+- **ptrace 视图**：`NT_PRSTATUS` 18 个字（r0–r15、cpsr、orig_r0）；浮点是 `NT_ARM_VFP` 的 260 字节
+  （D0–D31、FPSCR）。core 还没有 `NT_ARM_VFP` 这个名字，暂时用它回答 `NT_PRFPREG`（compat 任务在 Linux
+  上没有 `NT_PRFPREG`）；`PTRACE_GETREGS`/`GETVFPREGS` 等 32 位 tracer 的旧请求还没做。
+- **快照**：`context_encode` 为空，core 拒绝给 AArch32 程序做快照。
+- **测试**：`tests/core/test_signal_aarch32.c`（check E）：ARM 代码里被打断的 read 带 SA_RESTART 重启、
+  Thumb 处理函数的入口状态、帧里每个字段的位置、VFP 记录、sigreturn 复原整个 CPSR 和向量、sigpage 四个
+  返回入口、Thumb 的 SVC 退回 2 字节、伪造特权 CPSR 被压回 USR、坏的 VFP 记录与不对齐的 sp 得 SIGSEGV。
+  改坏 Thumb 返回地址的第 0 位，测试失败。没有 AArch32 程序真正跑过这些帧，也没有和 qemu 比对过。
+- **还没有的**：sigpage 本身（映射一页，放 `mov r7,#119; svc 0` 等返回代码，设 `vdso_sigreturn`）在接
+  worker 时做。
+
 ## 6. 分步
 
 | 步 | 内容 | 能看到的结果 |
