@@ -1,7 +1,7 @@
-# 58. AArch32 程序：AArch64 进程里的 32 位 ARM Linux ABI（调研，未实现）
+# 58. AArch32 程序：AArch64 进程里的 32 位 ARM Linux ABI
 
-状态：调研。本文只写怎么做、复用什么、分几步，代码一行都没写。照 57-ia32.md 的路子来：IA-32
-怎么接进 x86-64 进程，AArch32 就怎么接进 AArch64 进程。
+状态：第 0 步（拆 compat 层，4.1 节）已做；其余是调研，写怎么做、复用什么、分几步。照 57-ia32.md 的
+路子来：IA-32 怎么接进 x86-64 进程，AArch32 就怎么接进 AArch64 进程。
 
 ## 1. 为什么要做
 
@@ -118,6 +118,36 @@ AArch32 不能直接复用这个文件：
 - `kernel_siginfo_to_ia32` 改名推广成 `kernel_siginfo_to_compat`（`compat_siginfo` 在各 32 位架构上
   相同）；`execve` 的 4 字节 argv（`KernelTask.compat_call`）、robust list 的 4 字节指针本来就与架构
   无关。
+
+### 4.1 已做：拆开（第 0 步）
+
+- `core/syscall_compat.h`、`core/syscall_compat.c`：通用的一层。
+  - `CompatAbi` 描述一个 32 位 ABI：`machine`（自己的，seccomp、`--trace` 用）、`native`（它落到哪个
+    机器的调用上）与 `dispatch`（那个机器不带锁、seccomp、跟踪的分派，`kernel_x86_64_dispatch`）、
+    `numbers`（共有转换函数要调的本机调用的编号，`COMPAT_NATIVE_CALLS` 一行一个，x86-64 与 AArch64 两列；
+    AArch64 没有的 `stat`、`lstat`、`select`、`utimes`、`futimesat` 记 `COMPAT_NO_CALL`，转换函数改调
+    `newfstatat`、`pselect6`、`utimensat`，与 Linux 自己的实现一致）、`table`/`names`/`count`（表）、
+    `beyond`（表外的编号，留给 ARM 的私有调用）、`stat64_encode`（这个 ABI 的 `struct stat64`）、
+    `flock64_packed`（i386 的 24 字节 packed 的，还是 EABI 的 32 字节的）、`pair_aligned`（64 位参数是否
+    放在偶数号寄存器对里，`compat_arg64` 按它取）。open 的标志不需要换算：每个 32 位 ABI 都落到标志与它
+    相同的本机上（IA-32 → x86-64，ARM → AArch64），这也是 ARM 不能落到 x86-64 的原因。
+  - 表项 `CompatEntry`：本机调用的编号（锁类别、`--trace` 的类别、重启方式都取它的）、符号扩展的掩码、
+    转换函数（`NULL` 为直接调本机调用）。`kernel_compat_dispatch` 查表、截参数、置
+    `KernelTask.compat_call`。
+  - 共有的转换函数是 Linux 的 `compat_sys_*`，一个调用一个（`COMPAT_SHARED_CONVERTERS`），参数在
+    `CompatCall.a` 里 Linux 的 compat 调用所在的位置；socketcall、ipc 的子调用用的那几个另有带参数的版本
+    （`compat_sendmsg`、`compat_ipcctl`……）。本机 `stat` 的布局按 `native` 读（x86-64 的 144 字节、
+    AArch64 的 128 字节），IPC 的 `semid64_ds` 按 `native` 决定每个时间后有没有填充字。
+  - core 其他地方只问通用的：`kernel_compat_machine`、`kernel_compat_native_machine`、
+    `kernel_compat_native_number`、`kernel_compat_syscall_name`（`core/syscall_table.c` 的锁类别、
+    `core/trace.c` 的名字、`core/task/sys_signal.c` 的重启）。
+- `core/syscall_ia32.c` 只剩 i386 的表和 i386 自己的：packed 的 `stat64`，旧 `mmap`、旧 `select`、`time`、
+  `utime`、`waitpid`，`socketcall`、`ipc` 多路复用（含 `ipc_kludge` 和写回地址的 `shmat`），
+  `CLONE_BACKWARDS` 的参数对调，线程区，`arch_prctl`，按 i386 方式拆开 64 位参数的 `fadvise64`、
+  `fadvise64_64`、`sync_file_range`。
+- `kernel_siginfo_to_ia32`/`from_ia32` 改名 `kernel_siginfo_to_compat`/`from_compat`。
+- 行为不变：check A、E、X 与 check L 里 IA-32 的那些（`ia32*`、`ldt`、`ptrace-views-*`、`personality`、
+  `escape`、`shadow-ia32-android-devices`）照旧通过。
 
 ## 5. 进程、信号、调试
 

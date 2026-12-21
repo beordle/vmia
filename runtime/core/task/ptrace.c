@@ -1001,7 +1001,7 @@ int64_t kernel_sys_ptrace(KernelTask *task, const uint64_t args[6]) {
             LinuxSigInfo32 narrow;
             if (compat ? guest_copy_in(memory, data, &narrow, sizeof(narrow)) : guest_copy_in(memory, data, &given, sizeof(given)))
                 return -LINUX_EFAULT;
-            if (compat) kernel_siginfo_from_ia32(&narrow, &given, 0);
+            if (compat) kernel_siginfo_from_compat(&narrow, &given, 0);
         }
         KernelPtraceRecord *trace;
         int error = kernel_ptable_ptrace_get(table, task->tid, target, 1, &trace);
@@ -1019,7 +1019,7 @@ int64_t kernel_sys_ptrace(KernelTask *task, const uint64_t args[6]) {
             kernel_siginfo_encode(&siginfo, &out);
             if (!compat) return guest_copy_out(memory, data, &out, sizeof(out)) ? -LINUX_EFAULT : 0;
             LinuxSigInfo32 narrow;
-            kernel_siginfo_to_ia32(&out, &narrow, 0);
+            kernel_siginfo_to_compat(&out, &narrow, 0);
             return guest_copy_out(memory, data, &narrow, sizeof(narrow)) ? -LINUX_EFAULT : 0;
         }
         return 0;

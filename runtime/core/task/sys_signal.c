@@ -1,6 +1,6 @@
 #include "core/task/sys_signal.h"
 #include "core/task/clock.h"
-#include "core/syscall_ia32.h"
+#include "core/syscall_compat.h"
 #include "core/sched/sched.h"
 #include "core/task/observe.h"
 #include "core/task/ptrace.h"
@@ -1051,9 +1051,9 @@ static void exit_work(KernelTask *task, uint64_t number, int64_t result) {
         if (!kernel_ptrace_before_call(task, regs, number)) deliver(task, regs, (uint64_t)NO_SYSCALL, 0, GUEST_RESTART_NEVER);
         return;
     }
-    // An IA-32 call restarts as the x86-64 call it runs as (core/syscall_ia32.c); its sigreturn is
-    // rt_sigreturn there, which never does.
-    uint64_t restart_number = abi->machine == GUEST_I386 ? kernel_ia32_x86_number(number) : number;
+    // A 32-bit ABI's call restarts as the native call it runs as (core/syscall_compat.h); IA-32's
+    // sigreturn is rt_sigreturn there, which never does.
+    uint64_t restart_number = kernel_compat_native_number(abi->machine, number);
     GuestRestart restart = no_restart ? GUEST_RESTART_NEVER : abi->restart_kind(restart_number);
     if (result == -LINUX_ERESTARTNOINTR) {
         // Started again in any case: with a handler after it, or at once (deliver).
