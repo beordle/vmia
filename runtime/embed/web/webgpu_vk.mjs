@@ -1242,11 +1242,15 @@ export class WebGPUVk {
     if (!img || !buf) return -22;
     this.flushFrame();
     const rawX = x >>> 0;
+    const rawY = y >>> 0;
     const oz = (rawX >>> 16) & 0xFFFF;
-    const ox = Math.min(rawX & 0xFFFF, img.width);
-    const oy = Math.min(y >>> 0, img.height);
-    const w = Math.min(width >>> 0, img.width - ox);
-    const h = Math.min(height >>> 0, img.height - oy);
+    const mip = Math.min((rawY >>> 16) & 0xFFFF, Math.max(0, (img.mipLevelCount || 1) - 1));
+    const mipW = Math.max(1, img.width >>> mip);
+    const mipH = Math.max(1, img.height >>> mip);
+    const ox = Math.min(rawX & 0xFFFF, mipW);
+    const oy = Math.min(rawY & 0xFFFF, mipH);
+    const w = Math.min(width >>> 0, mipW - ox);
+    const h = Math.min(height >>> 0, mipH - oy);
     if (w === 0 || h === 0) return 0;
     const layer = Math.min(oz, Math.max(0, (img.arrayLayers || 1) - 1));
     // WebGPU forbids copyTextureToBuffer(aspect: 'depth-only') on depth24plus and depth24plus-stencil8.
@@ -1296,7 +1300,7 @@ export class WebGPUVk {
       const srcView = img.texture.createView({
         dimension: '2d',
         aspect: 'depth-only',
-        baseMipLevel: 0,
+        baseMipLevel: mip,
         mipLevelCount: 1,
         baseArrayLayer: layer,
         arrayLayerCount: 1,
@@ -1371,20 +1375,26 @@ export class WebGPUVk {
       }
       return 0;
     }
-    const copySrc = {texture: img.texture, origin: [ox, oy, layer]};
+    const copySrc = {texture: img.texture, mipLevel: mip, origin: [ox, oy, layer]};
     if (img.format === 'depth24plus-stencil8') {
       copySrc.aspect = 'stencil-only';
     } else if (img.format === 'depth32float-stencil8') {
       copySrc.aspect = (bytesPerRow > 0 && bytesPerRow < w * 4) ? 'stencil-only' : 'depth-only';
     }
+    const isBc = img.format.startsWith('bc');
     const bpp = copySrc.aspect === 'stencil-only' ? 1 : webgpuFormatBytesPerPixel(img.format);
-    const rowBytes = w * bpp;
+    const blkBytes = isBc ? ((img.format.startsWith('bc1-') || img.format.startsWith('bc4-')) ? 8 : 16) : bpp;
+    const bw = isBc ? Math.max(1, (w + 3) >>> 2) : w;
+    const rows = isBc ? Math.max(1, (h + 3) >>> 2) : h;
+    const copyW = isBc ? bw * 4 : w;
+    const copyH = isBc ? rows * 4 : h;
+    const rowBytes = bw * blkBytes;
     let bpr = Math.max(bytesPerRow >>> 0, rowBytes);
-    if (h > 1 && bpr > rowBytes && (dstOff >>> 0) + (h - 1) * bpr + rowBytes > buf.shadow.byteLength) {
+    if (rows > 1 && bpr > rowBytes && (dstOff >>> 0) + (rows - 1) * bpr + rowBytes > buf.shadow.byteLength) {
       bpr = rowBytes;
     }
     const alignedBpr = Math.max(256, Math.ceil(bpr / 256) * 256);
-    const stageSize = alignedBpr * h;
+    const stageSize = alignedBpr * rows;
     const enc = this.#device.createCommandEncoder();
     if (typeof enc.copyTextureToBuffer !== 'function') return 0;
     const canReuse = !this.#readbackStageBusy && stageSize <= 65536;
@@ -1408,8 +1418,8 @@ export class WebGPUVk {
     }
     enc.copyTextureToBuffer(
       copySrc,
-      {buffer: stage, bytesPerRow: alignedBpr, rowsPerImage: h},
-      [w, h, 1],
+      {buffer: stage, bytesPerRow: alignedBpr, rowsPerImage: rows},
+      [copyW, copyH, 1],
     );
     this.#device.queue.submit([enc.finish()]);
     const off = dstOff >>> 0;
@@ -1418,14 +1428,14 @@ export class WebGPUVk {
       this.#pendingReads++;
       stage.mapAsync(globalThis.GPUMapMode ? GPUMapMode.READ : 1).then(() => {
         const mapped = new Uint8Array(stage.getMappedRange(0, stageSize));
-        for (let row = 0; row < h; ++row) {
+        for (let row = 0; row < rows; ++row) {
           const dstStart = off + row * bpr;
           if (dstStart + rowBytes <= buf.shadow.byteLength) {
             buf.shadow.set(mapped.subarray(row * alignedBpr, row * alignedBpr + rowBytes), dstStart);
           }
         }
         const aOff = off & ~3;
-        const end = Math.min(buf.size, (off + (h - 1) * bpr + rowBytes + 3) & ~3);
+        const end = Math.min(buf.size, (off + (rows - 1) * bpr + rowBytes + 3) & ~3);
         if (end > aOff && end <= buf.shadow.byteLength) {
           this.#device.queue.writeBuffer(buf.gpu, aOff, buf.shadow.subarray(aOff, end));
         }
@@ -4011,6 +4021,7 @@ export class WebGPUVk {
         const baseLayer = Math.floor(rawRng / 0x10000000000) & 0xff;
         const isSrgbView = (Math.floor(rawRng / 0x1000000000000) & 1) !== 0;
         const mipCount = Math.floor(rawRng / 0x2000000000000) & 0xf;
+        const layerCount = Math.floor(rawOff / 0x1000000000000) & 0x1f;
         const img = imgId ? this.#images.get(imgId) : null;
         const samp = sampId ? this.#samplers.get(sampId) : null;
         const k = used?.get(`${g}:${slot}`);
@@ -4136,20 +4147,22 @@ export class WebGPUVk {
                 (wantDim === 'cube-array' && (img.arrayLayers || 1) >= 6) ||
                 (wantDim === 'cube' && !img.isCube && (img.arrayLayers || 1) >= 6)
               );
-              const needRangeSub = baseMip > 0 || baseLayer > 0 || (mipCount > 0 && mipCount < (img.mipLevelCount || 1));
+              const hasLayerSub = !img.is3D && layerCount > 0 && layerCount < (img.arrayLayers || 1);
+              const needRangeSub = baseMip > 0 || baseLayer > 0 || (mipCount > 0 && mipCount < (img.mipLevelCount || 1)) || hasLayerSub;
               if (needDimSub || needRangeSub) {
                 const bm = Math.min(baseMip, Math.max(0, (img.mipLevelCount || 1) - 1));
                 const maxMc = Math.max(1, (img.mipLevelCount || 1) - bm);
                 const mc = mipCount > 0 ? Math.min(mipCount, maxMc) : undefined;
                 const bl = Math.min(baseLayer, Math.max(0, (img.arrayLayers || 1) - 1));
                 const dim = wantDim || (img.isCube ? 'cube' : (img.arrayLayers > 1 ? '2d-array' : '2d'));
-                const sk = `D:${dim}:${bm}:${mc || 0}:${bl}`;
+                const lc = dim === '2d' ? 1 : (layerCount > 0 ? Math.min(layerCount, Math.max(1, (img.arrayLayers || 1) - bl)) : undefined);
+                const sk = `D:${dim}:${bm}:${mc || 0}:${bl}:${lc || 0}`;
                 if (!img.subViews) img.subViews = new Map();
                 view = img.subViews.get(sk);
                 if (!view) {
                   const vdesc = {dimension: dim, baseMipLevel: bm, baseArrayLayer: bl};
                   if (mc !== undefined) vdesc.mipLevelCount = mc;
-                  if (dim === '2d') vdesc.arrayLayerCount = 1;
+                  if (lc !== undefined) vdesc.arrayLayerCount = lc;
                   if (img.format.includes('stencil')) vdesc.aspect = 'depth-only';
                   view = img.texture.createView(vdesc);
                   img.subViews.set(sk, view);
@@ -4163,21 +4176,22 @@ export class WebGPUVk {
               view = this.#getFilterableDepthView(img, wantDim);
               tag = `IFD${imgId}:${wantDim || ''}`;
             }
-          } else if (wantSrgb || wantLinear || baseMip > 0 || baseLayer > 0 || (mipCount > 0 && mipCount < (img.mipLevelCount || 1)) || (pipeObj.storageTexBindings?.has(`${g}:${slot}`) && (img.mipLevelCount || 1) > 1) || (wantDim && !img.is3D && ((wantDim === '2d-array' && (img.isCube || img.arrayLayers === 1)) || (wantDim === '2d' && (img.isCube || img.arrayLayers > 1)) || (wantDim === 'cube-array' && (img.arrayLayers || 1) >= 6) || (wantDim === 'cube' && !img.isCube && (img.arrayLayers || 1) >= 6)))) {
+          } else if (wantSrgb || wantLinear || baseMip > 0 || baseLayer > 0 || (mipCount > 0 && mipCount < (img.mipLevelCount || 1)) || (!img.is3D && layerCount > 0 && layerCount < (img.arrayLayers || 1)) || (pipeObj.storageTexBindings?.has(`${g}:${slot}`) && (img.mipLevelCount || 1) > 1) || (wantDim && !img.is3D && ((wantDim === '2d-array' && (img.isCube || img.arrayLayers === 1)) || (wantDim === '2d' && (img.isCube || img.arrayLayers > 1)) || (wantDim === 'cube-array' && (img.arrayLayers || 1) >= 6) || (wantDim === 'cube' && !img.isCube && (img.arrayLayers || 1) >= 6)))) {
             const bm = Math.min(baseMip, Math.max(0, (img.mipLevelCount || 1) - 1));
             const maxMc = Math.max(1, (img.mipLevelCount || 1) - bm);
             const isStorageTex = Boolean(pipeObj.storageTexBindings?.has(`${g}:${slot}`));
             const mc = isStorageTex ? 1 : (mipCount > 0 ? Math.min(mipCount, maxMc) : undefined);
             const bl = Math.min(baseLayer, Math.max(0, (img.arrayLayers || 1) - 1));
             const dim = img.is3D ? '3d' : (wantDim || (img.isCube ? 'cube' : (img.arrayLayers > 1 ? '2d-array' : '2d')));
+            const lc = dim === '2d' ? 1 : (!img.is3D && layerCount > 0 ? Math.min(layerCount, Math.max(1, (img.arrayLayers || 1) - bl)) : undefined);
             const fmt = wantSrgb ? `${img.format}-srgb` : (wantLinear ? img.format.replace(/-srgb$/, '') : undefined);
-            const sk = `${dim}:${bm}:${mc || 0}:${bl}:${fmt || ''}`;
+            const sk = `${dim}:${bm}:${mc || 0}:${bl}:${lc || 0}:${fmt || ''}`;
             if (!img.subViews) img.subViews = new Map();
             view = img.subViews.get(sk);
             if (!view) {
               const vdesc = {dimension: dim, baseMipLevel: bm, baseArrayLayer: bl};
               if (mc !== undefined) vdesc.mipLevelCount = mc;
-              if (dim === '2d') vdesc.arrayLayerCount = 1;
+              if (lc !== undefined) vdesc.arrayLayerCount = lc;
               if (fmt) {
                 vdesc.format = fmt;
                 if (fmt.endsWith('-srgb')) {

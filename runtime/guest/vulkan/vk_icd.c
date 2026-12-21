@@ -356,6 +356,7 @@ typedef struct {
     uint8_t view_type;
     uint8_t is_srgb;
     uint8_t mip_count;
+    uint8_t layer_count;
 } VmiaImageView;
 
 typedef struct {
@@ -1795,7 +1796,9 @@ static void vkUpdateDescriptorSetWithTemplate_impl(VmiaDevice *dev, VkHandle64 d
                 uint32_t img_id = (iv && iv->img) ? iv->img->id : 0;
                 uint32_t samp_id = samp ? samp->id : 0;
                 if (!img_id && !samp_id) continue;
-                uint64_t img_packed = (uint64_t)img_id | ((uint64_t)(iv ? iv->swizzle : 0u) << 32);
+                uint64_t img_packed = (uint64_t)img_id
+                    | ((uint64_t)(iv ? iv->swizzle : 0u) << 32)
+                    | ((uint64_t)(iv ? (iv->layer_count & 0x1Fu) : 0u) << 48);
                 uint64_t samp_packed = (uint64_t)samp_id
                     | ((uint64_t)(iv ? iv->base_mip : 0u) << 32)
                     | ((uint64_t)(iv ? iv->base_layer : 0u) << 40)
@@ -1875,7 +1878,9 @@ static void vkUpdateDescriptorSets_impl(VmiaDevice *dev, uint32_t wcount, const 
                 uint32_t img_id = (iv && iv->img) ? iv->img->id : 0;
                 uint32_t samp_id = samp ? samp->id : 0;
                 if (!img_id && !samp_id) continue;
-                uint64_t img_packed = (uint64_t)img_id | ((uint64_t)(iv ? iv->swizzle : 0u) << 32);
+                uint64_t img_packed = (uint64_t)img_id
+                    | ((uint64_t)(iv ? iv->swizzle : 0u) << 32)
+                    | ((uint64_t)(iv ? (iv->layer_count & 0x1Fu) : 0u) << 48);
                 uint64_t samp_packed = (uint64_t)samp_id
                     | ((uint64_t)(iv ? iv->base_mip : 0u) << 32)
                     | ((uint64_t)(iv ? iv->base_layer : 0u) << 40)
@@ -3053,6 +3058,7 @@ static VkResult vkCreateImageView_impl(VmiaDevice *d, const void *ci_raw, const 
     iv->base_mip = (uint8_t)sr[1];
     iv->mip_count = (sr[2] >= 1u && sr[2] <= 15u) ? (uint8_t)sr[2] : 0u;
     iv->base_layer = (uint8_t)sr[3];
+    iv->layer_count = (sr[4] >= 1u && sr[4] <= 31u) ? (uint8_t)sr[4] : 0u;
     iv->is_srgb = (vfmt == 43u || vfmt == 50u || vfmt == 57u) ? 1u : 0u;
     uint32_t c0 = comp[0] == 0u ? 3u : comp[0];
     uint32_t c1 = comp[1] == 0u ? 4u : comp[1];
@@ -4090,12 +4096,13 @@ static void vkCmdCopyImageToBuffer_impl(VmiaCmdBuf *cb, VkHandle64 src_h, uint32
         // imageOffset{x,y,z}(32..43,i32), imageExtent{w,h,d}(44..55,u32)
         const unsigned char *item = r + i * 56u;
         uint64_t buf_off = 0;
-        uint32_t row_len = 0, img_h = 0, aspect_mask = 0, base_layer = 0, layer_cnt = 1u, ew = 0, eh = 0, ed = 1u;
+        uint32_t row_len = 0, img_h = 0, aspect_mask = 0, mip = 0, base_layer = 0, layer_cnt = 1u, ew = 0, eh = 0, ed = 1u;
         int32_t ox = 0, oy = 0, oz = 0;
         vk_memcpy(&buf_off, item + 0, 8);
         vk_memcpy(&row_len, item + 8, 4);
         vk_memcpy(&img_h, item + 12, 4);
         vk_memcpy(&aspect_mask, item + 16, 4);
+        vk_memcpy(&mip, item + 20, 4);
         vk_memcpy(&base_layer, item + 24, 4);
         vk_memcpy(&layer_cnt, item + 28, 4);
         vk_memcpy(&ox, item + 32, 4);
@@ -4110,8 +4117,16 @@ static void vkCmdCopyImageToBuffer_impl(VmiaCmdBuf *cb, VkHandle64 src_h, uint32
         uint32_t w = ew ? ew : src->width;
         uint32_t h = eh ? eh : src->height;
         uint32_t eff_bpp = (aspect_mask == 4u) ? 1u : bpp; // VK_IMAGE_ASPECT_STENCIL_BIT = 1 byte/pixel
-        uint32_t bpr = (row_len ? row_len : w) * eff_bpp;
-        uint32_t rows_per_img = img_h ? img_h : h;
+        uint32_t bpr, rows_per_img;
+        if (src->format >= 131u && src->format <= 146u) {
+            uint32_t blk_bytes = (src->format <= 134u || src->format == 139u || src->format == 140u) ? 8u : 16u;
+            uint32_t bw = ((row_len ? row_len : w) + 3u) / 4u;
+            bpr = (bw ? bw : 1u) * blk_bytes;
+            rows_per_img = ((img_h ? img_h : h) + 3u) / 4u;
+        } else {
+            bpr = (row_len ? row_len : w) * eff_bpp;
+            rows_per_img = img_h ? img_h : h;
+        }
         uint64_t layer_stride = (uint64_t)bpr * (uint64_t)(rows_per_img ? rows_per_img : 1u);
         uint32_t base_z = base_layer ? base_layer : (uint32_t)oz;
         uint32_t nlayers = layer_cnt > ed ? layer_cnt : ed;
@@ -4123,7 +4138,7 @@ static void vkCmdCopyImageToBuffer_impl(VmiaCmdBuf *cb, VkHandle64 src_h, uint32
             op->src_id = src->id;
             op->dst_id = dst->id;
             op->blit_rect[0] = (int32_t)(((uint32_t)ox & 0xFFFFu) | (((base_z + layer) & 0xFFFFu) << 16));
-            op->blit_rect[1] = oy;
+            op->blit_rect[1] = (int32_t)(((uint32_t)oy & 0xFFFFu) | ((mip & 0xFFFFu) << 16));
             op->gx = w;
             op->gy = h;
             op->gz = bpr;
