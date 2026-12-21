@@ -125,6 +125,7 @@ void ir_jit_destroy(IrJit *jit) {
         free(jit->slots);
     }
     free(jit->values);
+    ir_jit_share_stage_destroy(&jit->share_stage);
     ir_interp_destroy(&jit->interp);
     memset(jit, 0, sizeof(*jit));
 }
@@ -302,7 +303,7 @@ static int compile_slot(IrJit *jit, const IrCacheHost *host, IrJitSlot *s, uint6
 
     if (have_key0 && !s->writable && s->orig_len > 0) {
         const IrJitSharedEntry *pub = ir_jit_share_publish(
-            jit->share, host, jit->share_key_fn, jit->share_key_ctx,
+            jit->share, &jit->share_stage, host, jit->share_key_fn, jit->share_key_ctx,
             &key0, &s->block, s->orig_code, s->orig_len, (IrJitShareEmitFn)jit->emit);
         if (pub && adopt_shared_slot(jit, host, s, pc, start_gen, pub) == 0) {
             jit->stats.jit_compiled++;

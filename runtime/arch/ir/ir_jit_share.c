@@ -1,6 +1,7 @@
 #include "ir_jit_share.h"
 
 #include <stdatomic.h>
+#include <stdlib.h>
 #include <string.h>
 
 enum {
@@ -15,6 +16,9 @@ enum {
     IR_JIT_SHARE_MIN_CODE_ROOM = 4096u,
     IR_JIT_SHARE_SPIN_LIMIT = 131072u,
     IR_JIT_SHARE_MAX_RELOCS = 512u,
+    // The room a block's code is generated in before it is published (publish_staged); a block
+    // that needs more is generated in the slab, under the writers' lock.
+    IR_JIT_SHARE_STAGE_CODE = 64u * 1024u,
     IR_JIT_SHARE_HOST_AARCH64 = 1u,
     IR_JIT_SHARE_HOST_X86_64 = 2u,
 };
@@ -236,7 +240,140 @@ const IrJitSharedEntry *ir_jit_share_lookup(const IrJitShare *share,
     return NULL;
 }
 
+static int patch_meta_relocs(uint8_t *code, uint32_t code_bytes, const IrJitReloc *relocs, uint32_t nrelocs,
+                             uint64_t delta, uint64_t expected);
+
+// The record of a block (its entry, ops, instruction addresses and guest code) laid out at
+// `base`, its relocations after them: what publish and publish_staged write in the slab.
+static IrJitSharedEntry *lay_record(uint8_t *base, const IrJitShareKey *key0, const IrBlock *src_block,
+                                    const uint8_t *orig_code, size_t orig_len, size_t entry_sz, size_t insns_sz,
+                                    size_t ops_sz) {
+    IrJitSharedEntry *e = (IrJitSharedEntry *)(void *)base;
+    uint64_t *dst_insns = (uint64_t *)(void *)(base + entry_sz);
+    IrOp *dst_ops = (IrOp *)(void *)(base + entry_sz + insns_sz);
+    uint8_t *dst_orig = base + entry_sz + insns_sz + ops_sz;
+    memset(e, 0, sizeof(*e));
+    e->key = *key0;
+    e->orig_len = (uint32_t)orig_len;
+    e->orig_code = dst_orig;
+    e->block = *src_block;
+    e->block.insn_pc = src_block->ninsns ? dst_insns : NULL;
+    e->block.ops = src_block->nops ? dst_ops : NULL;
+    e->block.insn_cap = src_block->ninsns;
+    e->block.op_cap = src_block->nops;
+    if (src_block->ninsns) memcpy(dst_insns, src_block->insn_pc, (size_t)src_block->ninsns * sizeof(uint64_t));
+    if (src_block->nops) memcpy(dst_ops, src_block->ops, (size_t)src_block->nops * sizeof(IrOp));
+    memcpy(dst_orig, orig_code, orig_len);
+    return e;
+}
+
+// The entry already published for `key0` whose guest code is the host's, or NULL. Under the
+// writers' lock.
+static const IrJitSharedEntry *published_locked(const IrJitShare *share, IrJitShareHeader *hdr, uint32_t set,
+                                                const IrJitShareKey *key0, const IrCacheHost *host) {
+    for (unsigned way = 0; way < IR_JIT_SHARE_WAYS; ++way) {
+        uint32_t off = atomic_load_explicit(&set_slots(hdr, set)[way], memory_order_relaxed);
+        if (off == 0 || (size_t)off + sizeof(IrJitSharedEntry) > share->meta_cap) continue;
+        const IrJitSharedEntry *existing = (const IrJitSharedEntry *)(const void *)(share->meta_buf + off);
+        if (memcmp(&existing->key, key0, sizeof(*key0)) == 0 && entry_bytes_match_host(existing, host))
+            return existing;
+    }
+    return NULL;
+}
+
+// Publishes a block whose code is made outside the writers' lock: the record is laid out and its
+// code generated in memory of this thread's, and only the copy into the slab, at the place then
+// taken, is made under the lock. Every process of an instance publishes through the one lock, and
+// generating the code is most of a publish: under the lock, the instance's processes waited for one
+// another's (on 4 cores, a tenth of an Android boot went to that wait). The code needs nothing of
+// where it lies but what its relocations name (a pointer to its block, IR_JIT_RELOC_META_*, which
+// the copy moves; the worker's own addresses, which stay), as a cache loaded into a slab elsewhere.
+// Returns 1 having published (*out the entry, or NULL where the slab is full), 0 to have the
+// caller generate the code under the lock (a block too large for the stage).
+void ir_jit_share_stage_destroy(IrJitShareStage *stage) {
+    if (!stage) return;
+    free(stage->buf);
+    stage->buf = NULL;
+    stage->cap = 0;
+}
+
+static int publish_staged(IrJitShare *share, IrJitShareStage *stage_mem, IrJitShareHeader *hdr,
+                          const IrCacheHost *host, const IrJitShareKey *key0, const IrBlock *src_block,
+                          const uint8_t *orig_code, size_t orig_len, size_t entry_sz, size_t insns_sz, size_t ops_sz,
+                          size_t base_meta, const IrJitSharedEntry **out) {
+    *out = NULL;
+    size_t stage_meta = align_up(base_meta, 16u);
+    size_t need = stage_meta + IR_JIT_SHARE_STAGE_CODE + IR_JIT_SHARE_MAX_RELOCS * sizeof(IrJitReloc);
+    if (stage_mem->cap < need) {
+        uint8_t *grown = realloc(stage_mem->buf, need);
+        if (!grown) return 0;
+        stage_mem->buf = grown;
+        stage_mem->cap = need;
+    }
+    uint8_t *stage = stage_mem->buf;
+    IrJitSharedEntry *staged = lay_record(stage, key0, src_block, orig_code, orig_len, entry_sz, insns_sz, ops_sz);
+    uint8_t *stage_code = stage + stage_meta;
+    IrJitReloc *relocs = (IrJitReloc *)(void *)(stage_code + IR_JIT_SHARE_STAGE_CODE);
+    size_t emitted = 0, nrelocs = 0;
+    if (share->emit_reloc(&staged->block, stage_code, IR_JIT_SHARE_STAGE_CODE, &emitted, relocs,
+                          IR_JIT_SHARE_MAX_RELOCS, &nrelocs) != 0 ||
+        emitted == 0 || emitted > IR_JIT_SHARE_STAGE_CODE || nrelocs > IR_JIT_SHARE_MAX_RELOCS) {
+        return 0;
+    }
+    size_t relocs_sz = align_up(nrelocs * sizeof(IrJitReloc), 8u);
+    size_t total_meta = align_up(base_meta + relocs_sz, 16u);
+
+    if (!try_lock_writer(share, hdr)) {
+        return 1;
+    }
+    uint32_t set = key_set_index(hdr, key0);
+    const IrJitSharedEntry *existing = published_locked(share, hdr, set, key0, host);
+    if (existing) {
+        unlock_writer(share, hdr);
+        atomic_fetch_add_explicit(&hdr->hits, 1u, memory_order_relaxed);
+        *out = existing;
+        return 1;
+    }
+    size_t meta_at = align_up(atomic_load_explicit(&hdr->meta_used, memory_order_relaxed), 16u);
+    size_t code_at = align_up(atomic_load_explicit(&hdr->code_used, memory_order_relaxed), 16u);
+    if (meta_at > UINT32_MAX || meta_at > share->meta_cap || total_meta > share->meta_cap - meta_at ||
+        total_meta > UINT32_MAX || code_at > UINT32_MAX || code_at > share->code_cap ||
+        emitted > share->code_cap - code_at) {
+        unlock_writer(share, hdr);
+        return 1;
+    }
+    uint8_t *base = share->meta_buf + meta_at;
+    IrJitSharedEntry *e = lay_record(base, key0, src_block, orig_code, orig_len, entry_sz, insns_sz, ops_sz);
+    if (nrelocs > 0) memcpy(base + base_meta, relocs, nrelocs * sizeof(IrJitReloc));
+    uint8_t *code_dst = share->code_buf + code_at;
+    if (share->exec_ops.begin_write) share->exec_ops.begin_write(code_dst, emitted, share->exec_ops.ctx);
+    memcpy(code_dst, stage_code, emitted);
+    int patched = patch_meta_relocs(code_dst, (uint32_t)emitted, relocs, (uint32_t)nrelocs,
+                                    (uint64_t)(uintptr_t)&e->block - (uint64_t)(uintptr_t)&staged->block,
+                                    (uint64_t)(uintptr_t)&e->block);
+    if (share->exec_ops.end_write)
+        share->exec_ops.end_write(code_dst, patched == 0 ? emitted : 0, share->exec_ops.ctx);
+    if (patched != 0) {
+        unlock_writer(share, hdr);
+        return 1;
+    }
+    e->fn = (IrJitShareBlockFn)(uintptr_t)code_dst;
+    e->code_off = (uint32_t)code_at;
+    e->code_bytes = (uint32_t)emitted;
+    e->nrelocs = (uint32_t)nrelocs;
+    e->relocs_off = (uint32_t)base_meta;
+    e->record_bytes = (uint32_t)total_meta;
+    atomic_store_explicit(&hdr->meta_used, meta_at + total_meta, memory_order_relaxed);
+    atomic_store_explicit(&hdr->code_used, code_at + emitted, memory_order_relaxed);
+    atomic_fetch_add_explicit(&hdr->published, 1u, memory_order_relaxed);
+    bucket_insert_locked(hdr, set, (uint32_t)meta_at);
+    unlock_writer(share, hdr);
+    *out = e;
+    return 1;
+}
+
 const IrJitSharedEntry *ir_jit_share_publish(IrJitShare *share,
+                                             IrJitShareStage *stage,
                                              const IrCacheHost *host,
                                              IrJitShareKeyFn key_fn, void *key_ctx,
                                              const IrJitShareKey *key0,
@@ -284,18 +421,21 @@ const IrJitSharedEntry *ir_jit_share_publish(IrJitShare *share,
     size_t base_meta = entry_sz + insns_sz + ops_sz + code_copy_sz;
     if (base_meta > share->meta_cap) return NULL;
 
+    if (share->emit_reloc && stage) {
+        const IrJitSharedEntry *staged = NULL;
+        if (publish_staged(share, stage, hdr, host, key0, src_block, orig_code, orig_len, entry_sz, insns_sz, ops_sz,
+                           base_meta, &staged))
+            return staged;
+    }
+
     if (!try_lock_writer(share, hdr)) return NULL;
 
     uint32_t set = key_set_index(hdr, key0);
-    for (unsigned way = 0; way < IR_JIT_SHARE_WAYS; ++way) {
-        uint32_t off = atomic_load_explicit(&set_slots(hdr, set)[way], memory_order_relaxed);
-        if (off == 0 || (size_t)off + sizeof(IrJitSharedEntry) > share->meta_cap) continue;
-        const IrJitSharedEntry *existing = (const IrJitSharedEntry *)(const void *)(share->meta_buf + off);
-        if (memcmp(&existing->key, key0, sizeof(*key0)) == 0 && entry_bytes_match_host(existing, host)) {
-            unlock_writer(share, hdr);
-            atomic_fetch_add_explicit(&hdr->hits, 1u, memory_order_relaxed);
-            return existing;
-        }
+    const IrJitSharedEntry *existing = published_locked(share, hdr, set, key0, host);
+    if (existing) {
+        unlock_writer(share, hdr);
+        atomic_fetch_add_explicit(&hdr->hits, 1u, memory_order_relaxed);
+        return existing;
     }
 
     size_t meta_at = align_up(atomic_load_explicit(&hdr->meta_used, memory_order_relaxed), 16u);
@@ -309,23 +449,7 @@ const IrJitSharedEntry *ir_jit_share_publish(IrJitShare *share,
     }
 
     uint8_t *base = share->meta_buf + meta_at;
-    IrJitSharedEntry *e = (IrJitSharedEntry *)(void *)base;
-    uint64_t *dst_insns = (uint64_t *)(void *)(base + entry_sz);
-    IrOp *dst_ops = (IrOp *)(void *)(base + entry_sz + insns_sz);
-    uint8_t *dst_orig = base + entry_sz + insns_sz + ops_sz;
-
-    memset(e, 0, sizeof(*e));
-    e->key = *key0;
-    e->orig_len = (uint32_t)orig_len;
-    e->orig_code = dst_orig;
-    e->block = *src_block;
-    e->block.insn_pc = src_block->ninsns ? dst_insns : NULL;
-    e->block.ops = src_block->nops ? dst_ops : NULL;
-    e->block.insn_cap = src_block->ninsns;
-    e->block.op_cap = src_block->nops;
-    if (src_block->ninsns) memcpy(dst_insns, src_block->insn_pc, (size_t)src_block->ninsns * sizeof(uint64_t));
-    if (src_block->nops) memcpy(dst_ops, src_block->ops, (size_t)src_block->nops * sizeof(IrOp));
-    memcpy(dst_orig, orig_code, orig_len);
+    IrJitSharedEntry *e = lay_record(base, key0, src_block, orig_code, orig_len, entry_sz, insns_sz, ops_sz);
 
     uint8_t *code_dst = share->code_buf + code_at;
     size_t code_rem = share->code_cap - code_at;
@@ -411,6 +535,35 @@ static int patch_x64_imm64(uint8_t *code, uint32_t code_bytes, uint32_t off,
     val += delta;
     if (check_exact && val != expected) return -1;
     memcpy(code + off, &val, sizeof(val));
+    return 0;
+}
+
+// Moves the pointers to a block that code made for `&block - delta` holds (IR_JIT_RELOC_META_*) by
+// `delta`: each must then be `expected`. 0, or -1 for a relocation that is not one of this host's.
+static int patch_meta_relocs(uint8_t *code, uint32_t code_bytes, const IrJitReloc *relocs, uint32_t nrelocs,
+                             uint64_t delta, uint64_t expected) {
+    uint32_t arch = current_host_arch();
+    for (uint32_t r = 0; r < nrelocs; ++r) {
+        int rc = 0;
+        switch (relocs[r].kind) {
+        case IR_JIT_RELOC_META_A64:
+            rc = arch != IR_JIT_SHARE_HOST_AARCH64
+                     ? -1
+                     : patch_a64_mov64(code, code_bytes, relocs[r].code_off, delta, 1, expected);
+            break;
+        case IR_JIT_RELOC_META_X64:
+            rc = arch != IR_JIT_SHARE_HOST_X86_64
+                     ? -1
+                     : patch_x64_imm64(code, code_bytes, relocs[r].code_off, delta, 1, expected);
+            break;
+        case IR_JIT_RELOC_EXE_A64:
+        case IR_JIT_RELOC_EXE_X64:
+            break;
+        default:
+            rc = -1;
+        }
+        if (rc != 0) return -1;
+    }
     return 0;
 }
 

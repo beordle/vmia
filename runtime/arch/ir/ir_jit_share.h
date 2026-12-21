@@ -110,11 +110,23 @@ const IrJitSharedEntry *ir_jit_share_lookup(const IrJitShare *share,
                                             const IrCacheHost *host,
                                             const IrJitShareKey *probe_key);
 
+// Memory of one publisher's (an IrJit's, so one guest thread's) in which a block's record is laid
+// out and its code generated before the writers' lock is taken (ir_jit_share_publish); it grows to
+// the largest block it has held. Zero is an empty one.
+typedef struct IrJitShareStage {
+    uint8_t *buf;
+    size_t cap;
+} IrJitShareStage;
+void ir_jit_share_stage_destroy(IrJitShareStage *stage);
+
 // Validates that every range of `src_block` belongs to the same read-only file mapping
 // as `key0`, packs a self-contained copy of `src_block` + `orig_code` into `meta_buf`,
 // emits native code into `code_buf` using `&entry->block`, and atomically publishes it.
-// Returns the published entry on success, or NULL if ineligible / contended / full.
+// With a relocation emitter and a `stage`, the code is generated in the stage and only copied
+// under the writers' lock. Returns the published entry on success, or NULL if ineligible /
+// contended / full.
 const IrJitSharedEntry *ir_jit_share_publish(IrJitShare *share,
+                                             IrJitShareStage *stage,
                                              const IrCacheHost *host,
                                              IrJitShareKeyFn key_fn, void *key_ctx,
                                              const IrJitShareKey *key0,

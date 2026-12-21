@@ -73,6 +73,7 @@ typedef struct IrJit {
     int fast_enabled;
 
     IrJitShare *share;
+    IrJitShareStage share_stage; // where this JIT's blocks are made before they are published
     IrJitShareKeyFn share_key_fn;
     void *share_key_ctx;
 } IrJit;
