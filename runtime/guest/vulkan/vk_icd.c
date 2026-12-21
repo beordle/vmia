@@ -2273,6 +2273,15 @@ static VkResult vkQueueSubmit_impl(VmiaQueue *q, uint32_t count, const void *sub
                     } else {
                         uint64_t total = (uint64_t)op->gz * (uint64_t)op->gy;
                         if (total > 0) {
+                            uint64_t copy_sz = total;
+                            for (VmiaBuffer *sb = q->dev->buf_list; sb; sb = sb->next) {
+                                if (sb->id == op->src_id) {
+                                    if (op->src_off < sb->size && op->src_off + copy_sz > sb->size) {
+                                        copy_sz = sb->size - op->src_off;
+                                    }
+                                    break;
+                                }
+                            }
                             uint32_t tmp_id = t->next_id++;
                             uint32_t usage = 1u;
                             uint64_t zero = 0;
@@ -2287,7 +2296,7 @@ static VkResult vkQueueSubmit_impl(VmiaQueue *q, uint32_t count, const void *sub
                             vk_memcpy(p + 4, &tmp_id, 4);
                             vk_memcpy(p + 8, &op->src_off, 8);
                             vk_memcpy(p + 16, &zero, 8);
-                            vk_memcpy(p + 24, &total, 8);
+                            vk_memcpy(p + 24, &copy_sz, 8);
                             p = transport_begin(t, VK_OP_COPY_BUFFER_TO_IMAGE, 36);
                             if (!p) return VK_ERROR_DEVICE_LOST;
                             vk_memcpy(p + 0, &tmp_id, 4);
@@ -2610,6 +2619,19 @@ static VkResult vkEnumerateInstanceExtensionProperties_impl(const char *layer, u
     return VK_SUCCESS;
 }
 
+static int is_webgpu_image_format(uint32_t fmt) {
+    return fmt == 9u || fmt == 10u || fmt == 13u || fmt == 14u ||
+           fmt == 16u || fmt == 17u || fmt == 20u || fmt == 21u ||
+           fmt == 37u || fmt == 38u || fmt == 41u || fmt == 42u || fmt == 43u ||
+           fmt == 44u || fmt == 50u || fmt == 51u || fmt == 57u ||
+           fmt == 64u || fmt == 68u ||
+           fmt == 74u || fmt == 75u || fmt == 76u ||
+           fmt == 81u || fmt == 82u || fmt == 83u ||
+           (fmt >= 95u && fmt <= 103u) ||
+           (fmt >= 107u && fmt <= 109u) ||
+           (fmt >= 122u && fmt <= 146u);
+}
+
 static void vkGetPhysicalDeviceFormatProperties_impl(VmiaPhysDev *pd, uint32_t fmt, void *out) {
     (void)pd;
     if (!out) return;
@@ -2637,18 +2659,7 @@ static void vkGetPhysicalDeviceFormatProperties_impl(VmiaPhysDev *pd, uint32_t f
     // Advertise image tiling features only for formats natively mapped by vkFormatToWebGPU
     // (so unsupported packed/scaled/3-channel/64-bit/ETC2/ASTC/16-bit-norm formats report 0,
     // allowing Mesa Zink to promote them and dEQP-VK to skip unsupported formats cleanly).
-    int img_ok =
-        fmt == 9u || fmt == 10u || fmt == 13u || fmt == 14u ||
-        fmt == 16u || fmt == 17u || fmt == 20u || fmt == 21u ||
-        fmt == 37u || fmt == 38u || fmt == 41u || fmt == 42u || fmt == 43u ||
-        fmt == 44u || fmt == 50u || fmt == 51u || fmt == 57u ||
-        fmt == 64u || fmt == 68u ||
-        fmt == 74u || fmt == 75u || fmt == 76u ||
-        fmt == 81u || fmt == 82u || fmt == 83u ||
-        (fmt >= 95u && fmt <= 103u) ||
-        (fmt >= 107u && fmt <= 109u) ||
-        (fmt >= 122u && fmt <= 146u);
-    if (!img_ok) {
+    if (!is_webgpu_image_format(fmt)) {
         p[0] = 0u;
         p[1] = 0u;
         p[2] = buf_feats;
@@ -2712,7 +2723,13 @@ static void vkGetPhysicalDeviceFormatProperties2_impl(VmiaPhysDev *pd, uint32_t 
 
 static VkResult vkGetPhysicalDeviceImageFormatProperties_impl(VmiaPhysDev *pd, uint32_t fmt, uint32_t type,
                                                               uint32_t tiling, uint32_t usage, uint32_t flags, void *out) {
-    (void)pd; (void)fmt; (void)type; (void)tiling; (void)usage; (void)flags;
+    (void)pd; (void)type; (void)tiling; (void)flags;
+    if (fmt && !is_webgpu_image_format(fmt)) return -11 /* VK_ERROR_FORMAT_NOT_SUPPORTED */;
+    // WebGPU core forbids BC* compressed formats on 3D textures (requires texture-compression-bc-sliced-3d).
+    if (type == 2u && fmt >= 131u && fmt <= 146u) return -11 /* VK_ERROR_FORMAT_NOT_SUPPORTED */;
+    if ((usage & 0x10u) && (fmt == 10u || fmt == 17u || fmt == 38u || fmt == 123u || (fmt >= 131u && fmt <= 146u))) {
+        return -11 /* VK_ERROR_FORMAT_NOT_SUPPORTED */;
+    }
     if (!out) return VK_SUCCESS;
     unsigned char *p = out;
     uint32_t w = 8192, h = 8192, d = 256, mips = 14, layers = 256, samples = 5;
@@ -2728,10 +2745,18 @@ static VkResult vkGetPhysicalDeviceImageFormatProperties_impl(VmiaPhysDev *pd, u
 }
 
 static VkResult vkGetPhysicalDeviceImageFormatProperties2_impl(VmiaPhysDev *pd, const void *info, void *out) {
-    (void)info;
     if (!out) return VK_SUCCESS;
     size_t hdr = sizeof(void *) == 4 ? 8 : 16;
-    VkResult r = vkGetPhysicalDeviceImageFormatProperties_impl(pd, 0, 0, 0, 0, 0, (unsigned char *)out + hdr);
+    uint32_t fmt = 0, type = 1, tiling = 0, usage = 0, flags = 0;
+    if (info) {
+        const unsigned char *ip = info;
+        vk_memcpy(&fmt, ip + hdr + 0, 4);
+        vk_memcpy(&type, ip + hdr + 4, 4);
+        vk_memcpy(&tiling, ip + hdr + 8, 4);
+        vk_memcpy(&usage, ip + hdr + 12, 4);
+        vk_memcpy(&flags, ip + hdr + 16, 4);
+    }
+    VkResult r = vkGetPhysicalDeviceImageFormatProperties_impl(pd, fmt, type, tiling, usage, flags, (unsigned char *)out + hdr);
     size_t off_pnext = sizeof(void *) == 4 ? 4 : 8;
     unsigned char *pn = NULL;
     vk_memcpy(&pn, (unsigned char *)out + off_pnext, sizeof(pn));
