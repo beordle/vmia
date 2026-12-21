@@ -65,19 +65,42 @@ static uint32_t poll_mask(int fd, short revents) {
     return ready;
 }
 
-uint32_t host_events_poll_ready(uintptr_t handle, unsigned kind) {
-    (void)kind;
+static struct pollfd ready_entry(uintptr_t handle) {
     struct pollfd entry = {.fd = (int)handle, .events = native_poll_events(GUEST_EVENT_DEFAULT_POLL | GUEST_EVENT_PRI)};
 #ifdef POLLRDHUP
     entry.events |= POLLRDHUP;
 #endif
-    if (poll(&entry, 1, 0) <= 0) return 0;
-    uint32_t ready = poll_mask(entry.fd, entry.revents);
-    if (entry.revents & POLLNVAL) ready |= GUEST_EVENT_ERR;
+    return entry;
+}
+
+static uint32_t ready_mask(const struct pollfd *entry) {
+    uint32_t ready = poll_mask(entry->fd, entry->revents);
+    if (entry->revents & POLLNVAL) ready |= GUEST_EVENT_ERR;
 #ifdef POLLRDHUP
-    if (entry.revents & POLLRDHUP) ready |= GUEST_EVENT_RDHUP;
+    if (entry->revents & POLLRDHUP) ready |= GUEST_EVENT_RDHUP;
 #endif
     return ready;
+}
+
+uint32_t host_events_poll_ready(uintptr_t handle, unsigned kind) {
+    (void)kind;
+    struct pollfd entry = ready_entry(handle);
+    if (poll(&entry, 1, 0) <= 0) return 0;
+    return ready_mask(&entry);
+}
+
+void host_events_poll_ready_many(const uintptr_t *handles, const unsigned *kinds, uint32_t *masks, size_t count) {
+    (void)kinds;
+    struct pollfd local[64];
+    struct pollfd *entries = count <= sizeof(local) / sizeof(*local) ? local : malloc(count * sizeof(*entries));
+    if (!entries) {
+        for (size_t i = 0; i < count; ++i) masks[i] = host_events_poll_ready(handles[i], kinds[i]);
+        return;
+    }
+    for (size_t i = 0; i < count; ++i) entries[i] = ready_entry(handles[i]);
+    int found = poll(entries, (nfds_t)count, 0);
+    for (size_t i = 0; i < count; ++i) masks[i] = found > 0 ? ready_mask(&entries[i]) : 0;
+    if (entries != local) free(entries);
 }
 
 // ---- What core/event/epoll.c asks of host files (KernelHostPollOps) -----------------------------------

@@ -10,7 +10,7 @@
 #include <stdint.h>
 #include <string.h>
 
-_Static_assert(X86_TABLE_BITS == 16, "translated code indexes the table with 16-bit movzx");
+_Static_assert(X86_TABLE_BITS >= 16 && X86_TABLE_BITS <= 20, "table index fits 16-bit movzx or BMI2 shrx");
 
 // The lookup table's index for a guest RIP (shadow_abi.h): a hash of its low 32 bits, which the
 // engine and translated code (shadow_emit.c, emit_indirect_jump) compute alike, both with the
@@ -24,7 +24,7 @@ _Static_assert(X86_TABLE_BITS == 16, "translated code indexes the table with 16-
 //   linear, so code laid out at regular strides (a JIT's: 0x...194000 and 0x...154400) lands in the
 //   same entry in pairs, which keep evicting each other: in jsc_mt.js 91% of the lookups that went
 //   to the dispatcher were of blocks it had (refactor/perf-jsc.md).
-typedef enum { X86_TABLE_HASH_SWAP, X86_TABLE_HASH_CRC32C } X86TableHash;
+typedef enum { X86_TABLE_HASH_SWAP, X86_TABLE_HASH_CRC32C, X86_TABLE_HASH_CRC32C_18 } X86TableHash;
 #define X86_TABLE_CRC32C_SEED 0xffffffffu
 extern X86TableHash x86_table_hash;
 // Chooses the hash: CRC32C where the host has it and `allow_crc32c`. Before anything is
@@ -40,6 +40,8 @@ static inline uint32_t x86_64_table_crc32c(uint32_t low) {
 }
 static inline size_t x86_table_index(uint64_t rip) {
     uint32_t low = (uint32_t)rip;
+    if (x86_table_hash == X86_TABLE_HASH_CRC32C_18)
+        return (size_t)(x86_64_table_crc32c(low) >> (32 - X86_TABLE_BITS));
     if (x86_table_hash == X86_TABLE_HASH_CRC32C) return (size_t)(x86_64_table_crc32c(low) & 0xffffu);
     return (size_t)((low + (__builtin_bswap32(low) & 0xffffu)) & 0xffffu);
 }
@@ -207,6 +209,9 @@ typedef struct X86ThreadState {
     // (X86_RESTORE_HOLD), and in a reg window (x86_window_reg_slot) its guest r15 while it runs
     // translated code; NULL otherwise. The host's to set before the thread enters translated code.
     uint64_t *window_words;
+    // While it steps: the host PC of the instruction the step runs, to see in the step's trap what
+    // it was (engine/shadow/x86_64.c, x86_shadow_steer: a PUSHF's image loses the step's TF).
+    uintptr_t step_pc;
 } X86ThreadState;
 
 // The guest's stack pointer, a guest address (in a window, saved_rsp is the host's), which whatever
@@ -306,6 +311,9 @@ typedef struct {
     // At most this many bytes of code (header, stubs and literals included), at least
     // X86_MIN_CODE_BYTES; 0 for X86_MAX_BLOCK_BYTES. A block that would need more ends sooner.
     size_t max_code_bytes;
+    // Optional caller-owned buffer of at least `max_code_bytes` (or X86_MAX_BLOCK_BYTES) bytes;
+    // when non-NULL, x86_64_translate_block emits directly into it with no malloc/free.
+    unsigned char *code_buf;
     // X86InsnAction for each X86InsnClass (arch/x86_64/insn_policy.h); NULL runs every instruction.
     const uint8_t *insn_actions;
     // The instruction set the guest is held to (abi/isa_policy.h); NULL holds it to none.
