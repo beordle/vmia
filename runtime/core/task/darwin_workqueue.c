@@ -9,6 +9,8 @@
 #include "core/task/task.h"
 #include "core/task/sys_cred.h"
 
+#include <stdio.h>
+
 enum {
     PTHREAD_FEATURE_DISPATCHFUNC = 1, PTHREAD_FEATURE_FINEPRIO = 2, PTHREAD_FEATURE_BSDTHREADCTL = 4,
     PTHREAD_FEATURE_SETSELF = 8, PTHREAD_FEATURE_QOS_MAINTENANCE = 0x10, PTHREAD_FEATURE_KEVENT = 0x40,
@@ -1280,6 +1282,13 @@ static int workqueue_changes(KernelTask *task, const DarwinHost *darwin,
             thread->receipt_error = (int)event.data;
             thread->receipt_guard = fault;
             thread->receipt_pos = thread->trace_ring_pos;
+            if (darwin && darwin->trace_stderr && darwin->service_trace_enabled && darwin->service_trace_enabled()) {
+                char kb[160];
+                int kn = snprintf(kb, sizeof(kb), "vmia kevent-err pid=%d wl=%#llx flt=%d flags=%#x fflags=%#x err=%d\n",
+                                  task->process->pid, (unsigned long long)workloop,
+                                  event.filter, event.flags, event.fflags, (int)event.data);
+                if (kn > 0) darwin->trace_stderr(kb, (size_t)kn);
+            }
         }
         ++written;
     }

@@ -133,6 +133,11 @@ int kernel_darwin_activate_process(KernelProcess *process, KernelTask *main_task
         process->abi = base_arm64_abi;
     }
     kernel_darwin_reset(&process->darwin, darwin, is_macho ? 1 : 0);
+    if (main_task) {
+        struct KernelThreadBlocker *saved_blocker = main_task->darwin.wait_blocker;
+        memset(&main_task->darwin, 0, sizeof(main_task->darwin));
+        main_task->darwin.wait_blocker = saved_blocker;
+    }
     process->darwin.active = is_macho ? 1u : 0u;
     if (!is_macho) return 0;
     if (envp && envc) kernel_darwin_set_env_meta(&process->darwin, envp, envc);
