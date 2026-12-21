@@ -495,6 +495,7 @@ export class WebGPUVk {
   #occlusionQuerySet = null;
   #queryResolveBuf = null;
   #queryAvailOneBuf = null;
+  #queryAvailZeroBuf = null;
   #occQueryActive = false;
   #pendingOccQuerySlot = -1;
   #usedOccQueries = new Set();
@@ -3701,15 +3702,41 @@ export class WebGPUVk {
       if (!dstBuf) return -22;
       const firstSlot = width & 0xFFFF;
       const rawCnt = (width >>> 16) & 0xFFFF;
-      const off = height & 0xFFFF;
-      const rawStride = (height >>> 16) & 0xFF;
-      const flags = (height >>> 24) & 0xFF;
+      const off = (height & 0x3FFF) << 2;
+      const rawStride = ((height >>> 14) & 0x1FFF) << 2;
+      const flags = (height >>> 27) & 0x0F;
+      const isUnwritten = (height & 0x80000000) !== 0;
       const is64 = (flags & 1) !== 0;
       const withAvail = (flags & 4) !== 0;
       const elemBytes = is64 ? 8 : 4;
       const stride = rawStride || (withAvail ? elemBytes * 2 : elemBytes);
       if (!rawCnt || firstSlot >= 1024) return 0;
       const cnt = Math.min(rawCnt, 1024 - firstSlot);
+      if (isUnwritten) {
+        if (withAvail) {
+          if (!this.#queryAvailZeroBuf) {
+            this.#queryAvailZeroBuf = this.#device.createBuffer({
+              size: 8,
+              usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+            });
+            this.#device.queue.writeBuffer(this.#queryAvailZeroBuf, 0, new Uint32Array([0, 0]));
+          }
+          this.endRenderPass();
+          if (!this.#activeEnc) this.#activeEnc = this.#device.createCommandEncoder();
+          for (let i = 0; i < cnt; ++i) {
+            const dOff = off + i * stride;
+            if (dOff + elemBytes * 2 <= dstBuf.size) {
+              this.#activeEnc.copyBufferToBuffer(this.#queryAvailZeroBuf, 0, dstBuf.gpu, dOff + elemBytes, elemBytes);
+            }
+            if (dstBuf.shadow && dOff + elemBytes * 2 <= dstBuf.shadow.byteLength) {
+              dstBuf.shadow.fill(0, dOff + elemBytes, dOff + elemBytes * 2);
+            }
+          }
+          dstBuf.encGen = this.#encGen;
+          dstBuf.gpuWritten = true;
+        }
+        return 0;
+      }
       if (withAvail && !this.#queryAvailOneBuf) {
         this.#queryAvailOneBuf = this.#device.createBuffer({
           size: 8,

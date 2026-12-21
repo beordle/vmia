@@ -2380,20 +2380,27 @@ static VkResult vkQueueSubmit_impl(VmiaQueue *q, uint32_t count, const void *sub
                     vk_memcpy(p + 40, &op->gx, 4); // filter
                     mark_img_gpu_dirty(q->dev, op->dst_id);
                 } else if (op->kind == 12) {
+                    uint32_t gy = op->gy;
+                    if (op->src_id == 0xFFFFFFFDu) {
+                        uint32_t qslot = op->gx & 0xFFFFu;
+                        uint32_t qcnt = (op->gx >> 16) & 0xFFFFu;
+                        uint32_t any_unwritten = 0;
+                        for (uint32_t qi = 0; qi < qcnt; ++qi) {
+                            if (!g_query_written[(qslot + qi) & 1023u]) { any_unwritten = 1; break; }
+                        }
+                        if (any_unwritten) gy |= 0x80000000u;
+                        uint32_t qoff = (gy & 0x3FFFu) << 2;
+                        uint32_t qstr = ((gy >> 14) & 0x1FFFu) << 2;
+                        mark_buf_gpu_dirty(q->dev, op->dst_id, qoff, (uint64_t)(qcnt ? qcnt : 1u) * (qstr ? qstr : 16u));
+                    } else {
+                        mark_img_gpu_dirty(q->dev, op->dst_id);
+                    }
                     unsigned char *p = transport_begin(t, VK_OP_RESOLVE_IMAGE, 16);
                     if (!p) return VK_ERROR_DEVICE_LOST;
                     vk_memcpy(p + 0, &op->src_id, 4);
                     vk_memcpy(p + 4, &op->dst_id, 4);
                     vk_memcpy(p + 8, &op->gx, 4); // width (or query first|cnt)
-                    vk_memcpy(p + 12, &op->gy, 4); // height (or query off|stride|flags)
-                    if (op->src_id == 0xFFFFFFFDu) {
-                        uint32_t qcnt = (op->gx >> 16) & 0xFFFFu;
-                        uint32_t qoff = op->gy & 0xFFFFu;
-                        uint32_t qstr = (op->gy >> 16) & 0xFFu;
-                        mark_buf_gpu_dirty(q->dev, op->dst_id, qoff, (uint64_t)(qcnt ? qcnt : 1u) * (qstr ? qstr : 8u));
-                    } else {
-                        mark_img_gpu_dirty(q->dev, op->dst_id);
-                    }
+                    vk_memcpy(p + 12, &gy, 4);    // height (or query off>>2|stride>>2|flags|unwritten)
                 } else if (op->kind == 13) {
                     unsigned char *p = transport_begin(t, VK_OP_COPY_IMAGE_TO_BUFFER, 32);
                     if (!p) return VK_ERROR_DEVICE_LOST;
@@ -4862,7 +4869,7 @@ static void vkCmdCopyQueryPoolResults_impl(VmiaCmdBuf *cb, VkHandle64 qp, uint32
     op->src_id = 0xFFFFFFFDu;
     op->dst_id = dst->id;
     op->gx = (slot & 0xFFFFu) | ((cnt & 0xFFFFu) << 16);
-    op->gy = ((uint32_t)off & 0xFFFFu) | (((uint32_t)stride & 0xFFu) << 16) | ((flags & 0xFFu) << 24);
+    op->gy = (((uint32_t)off >> 2) & 0x3FFFu) | ((((uint32_t)stride >> 2) & 0x1FFFu) << 14) | ((flags & 0x0Fu) << 27);
 }
 static VkResult vkGetQueryPoolResults_impl(VmiaDevice *d, VkHandle64 qp, uint32_t first, uint32_t cnt, size_t data_sz, void *data, VkDeviceSize stride, uint32_t flags) {
     if (!d || !d->inst || !data || !data_sz || !cnt) return VK_SUCCESS;
@@ -4882,19 +4889,20 @@ static VkResult vkGetQueryPoolResults_impl(VmiaDevice *d, VkHandle64 qp, uint32_
         }
         return 1 /* VK_NOT_READY */;
     }
-    vk_memset(data, 0, data_sz);
-    uint32_t str = stride ? (uint32_t)stride : ((flags & 1u) ? 8u : 4u);
-    uint32_t total = cnt * str;
-    if (total > data_sz) total = (uint32_t)data_sz;
-    if (total > 256u) total = 256u;
-    // Reuse a dedicated scratch buffer id (0x7FFFFF01) to resolve & read back occlusion queries.
+    uint32_t val_sz = (flags & 1u) ? 8u : 4u;
+    uint32_t compact_str = (flags & 4u) ? (val_sz * 2u) : val_sz;
+    uint32_t str = stride ? (uint32_t)stride : compact_str;
+    uint32_t compact_total = cnt * compact_str;
+    if (compact_total > 4096u) compact_total = 4096u;
+    // Reuse a dedicated scratch buffer id (0x7FFFFF01) to resolve & read back occlusion queries compactly,
+    // then scatter to caller's arbitrary stride without clobbering inter-stride padding bytes.
     static uint32_t s_qbuf_inited = 0;
     uint32_t qbuf = 0x7FFFFF01u;
     VkTransport *t = &d->inst->transport;
     if (!s_qbuf_inited) {
         unsigned char *cp = transport_begin(t, VK_OP_CREATE_BUFFER, 16);
         if (cp) {
-            uint32_t usage = 0x1Fu; uint64_t sz = 256u;
+            uint32_t usage = 0x1Fu; uint64_t sz = 4096u;
             vk_memcpy(cp + 0, &qbuf, 4);
             vk_memcpy(cp + 4, &usage, 4);
             vk_memcpy(cp + 8, &sz, 8);
@@ -4906,7 +4914,7 @@ static VkResult vkGetQueryPoolResults_impl(VmiaDevice *d, VkHandle64 qp, uint32_
     if (rp) {
         uint32_t sentinel = 0xFFFFFFFDu;
         uint32_t gx = (slot & 0xFFFFu) | ((cnt & 0xFFFFu) << 16);
-        uint32_t gy = ((str & 0xFFu) << 16) | ((flags & 0xFFu) << 24);
+        uint32_t gy = (((compact_str >> 2) & 0x1FFFu) << 14) | ((flags & 0x0Fu) << 27);
         vk_memcpy(rp + 0, &sentinel, 4);
         vk_memcpy(rp + 4, &qbuf, 4);
         vk_memcpy(rp + 8, &gx, 4);
@@ -4919,13 +4927,20 @@ static VkResult vkGetQueryPoolResults_impl(VmiaDevice *d, VkHandle64 qp, uint32_
     if (rd) {
         uint64_t zero = 0;
         vk_memcpy(rd + 0, &qbuf, 4);
-        vk_memcpy(rd + 4, &total, 4);
+        vk_memcpy(rd + 4, &compact_total, 4);
         vk_memcpy(rd + 8, &zero, 8);
         if (transport_submit(t, 1) == 0 && t->reply_map) {
             uint32_t got = 0;
             vk_memcpy(&got, t->reply_map, 4);
-            if (got > total) got = total;
-            if (got) vk_memcpy(data, (const unsigned char *)t->reply_map + 4, got);
+            if (got > compact_total) got = compact_total;
+            const unsigned char *src = (const unsigned char *)t->reply_map + 4;
+            for (uint32_t qi = 0; qi < cnt; ++qi) {
+                size_t soff = (size_t)qi * compact_str;
+                size_t doff = (size_t)qi * str;
+                if (soff + compact_str <= got && doff + compact_str <= data_sz) {
+                    vk_memcpy((unsigned char *)data + doff, src + soff, compact_str);
+                }
+            }
         }
     }
     return VK_SUCCESS;
