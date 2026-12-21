@@ -1,8 +1,6 @@
 #include "core/event/park.h"
 
 #include "core/event/epoll.h"
-#include "core/event/wake.h"
-#include "core/instance/instance.h"
 #include "core/sched/sched.h"
 #include "core/linux_errno.h"
 #include "core/task/sys_signal.h"
@@ -183,31 +181,12 @@ void kernel_park_part(KernelTask *task, uint32_t part) {
     park->redo = 0;
 }
 
-// A wait on queues of points of the instance's (a pipe's or a socket's whose other end another
-// process has; an epoll's of them), and maybe on this process's own, sleeps where a notification
-// from another process wakes it itself (kernel_wake_direct_wait): for its point, when it has one,
-// else for any. Not one that also waits for host resources. Whether it did, and the wait is over.
-static int direct(KernelTask *task, KernelPark *park) {
-    if (park->wait_word || (park->wait_native && park->native_count) || park->blocker.wake_cb) return 0;
-    void *point = NULL;
-    int points = 0;
-    for (size_t i = 0; i < park->wait_count && points < 2; ++i) {
-        KernelWaiterQueue *queue = park->waits[i].queue;
-        if (!queue || !queue->wake_point || queue->wake_point == point) continue;
-        point = queue->wake_point;
-        ++points;
-    }
-    KernelWake *wake = task->process && task->process->instance ? task->process->instance->wake : NULL;
-    return points && wake && kernel_wake_direct_wait(wake, points == 1 ? point : NULL, &park->blocker, park->deadline_ns);
-}
-
 void kernel_park_wait(KernelTask *task) {
     KernelPark *park = &task->park;
     // As any sleep of the thread's: S in /proc, a context switch for perf. The dispatcher has let
     // go of the locks it took.
     kernel_block_begin(task);
     if (park->wait_word) park->wait_word(park->word_context, task, park->word, park->word_seen, park->deadline_ns);
-    else if (direct(task, park)) (void)0;
     else if (park->wait_native) park->wait_native(park->natives, park->native_count, &park->blocker, park->deadline_ns);
     else kernel_blocker_wait_interruptible(&park->blocker, park->deadline_ns);
     kernel_block_end(task);

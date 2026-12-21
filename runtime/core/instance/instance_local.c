@@ -166,7 +166,6 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
     kernel_channels_attach(&local->channels, &shared->channels, &shared->payloads, &local->processes);
     kernel_mutex_init(&local->fuse_devices.lock);
     kernel_wake_init(&local->wake, &shared->wake, &local->processes, wake, context);
-    kernel_wake_set_shared(&local->wake, shared, sizeof(*shared));
     local->channels.space_changed = channel_space_changed;
     local->channels.space_context = local;
     local->processes.ring = ring_host;
