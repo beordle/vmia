@@ -1253,11 +1253,16 @@ static int sender_pagemap(int64_t sender, uint64_t first, int32_t count, unsigne
 
 enum { CACHE_NAME_BYTES = 16 };
 
-static struct {
-    char directory[4096];                // "": nothing is kept
-    char name[CACHE_NAME_BYTES + 1];     // the file pid 1 named, "" before it did
+// One file of each LinuxBrokerCacheFile.
+typedef struct {
+    char name[CACHE_NAME_BYTES + 1];       // the file pid 1 named, "" before it did
     char temporary[CACHE_NAME_BYTES + 32]; // the one it writes, "" when none is open
-    uint64_t budget;                     // the directory's fixed budget; 0: from its disk
+} BrokerCacheFile;
+
+static struct {
+    char directory[4096]; // "": nothing is kept
+    uint64_t budget;      // the directory's fixed budget; 0: from its disk
+    BrokerCacheFile files[LINUX_BROKER_CACHE_FILES];
 } cache;
 
 void linux_broker_set_translation_cache(const char *directory, uint64_t budget) {
@@ -1287,15 +1292,19 @@ static int cache_name_valid(const char *name, size_t length) {
 
 // One step of LinuxBrokerCache for the instance's first process: 0 (with a descriptor in *out for
 // OPEN and WRITE), or a negative errno.
-static int cache_serve(LinuxBrokerCache step, const char *name, size_t length, int *out) {
+static int cache_serve(LinuxBrokerCache step, uint32_t which, const char *name, size_t length, int *out) {
     *out = -1;
+    if (which >= LINUX_BROKER_CACHE_FILES) return -EINVAL;
     if (!cache.directory[0]) return -ENOENT;
+    BrokerCacheFile *file = &cache.files[which];
     if (step == LINUX_BROKER_CACHE_OPEN) {
-        if (cache.name[0]) return -EPERM; // named once, before the guest ran
+        if (file->name[0]) return -EPERM; // named once, before the guest ran
         if (!name || !cache_name_valid(name, length)) return -EINVAL;
-        memcpy(cache.name, name, length);
-        cache.name[length] = 0;
-    } else if (!cache.name[0]) {
+        for (unsigned i = 0; i < LINUX_BROKER_CACHE_FILES; ++i)
+            if (!strncmp(cache.files[i].name, name, length) && !cache.files[i].name[length]) return -EEXIST;
+        memcpy(file->name, name, length);
+        file->name[length] = 0;
+    } else if (!file->name[0]) {
         return -EPERM;
     }
     char path[sizeof(cache.directory)];
@@ -1306,41 +1315,46 @@ static int cache_serve(LinuxBrokerCache step, const char *name, size_t length, i
     int error = 0;
     switch (step) {
     case LINUX_BROKER_CACHE_OPEN:
-        *out = openat(directory, cache.name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        *out = openat(directory, file->name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
         if (*out < 0) error = -errno;
         break;
     case LINUX_BROKER_CACHE_TAKEN:
         // Taken now: the least recently taken go first (posix_cache_directory_trim).
-        if (utimensat(directory, cache.name, NULL, AT_SYMLINK_NOFOLLOW)) error = -errno;
+        if (utimensat(directory, file->name, NULL, AT_SYMLINK_NOFOLLOW)) error = -errno;
         break;
     case LINUX_BROKER_CACHE_REFUSED:
         // Not one this build can take: it never will.
-        if (unlinkat(directory, cache.name, 0)) error = -errno;
+        if (unlinkat(directory, file->name, 0)) error = -errno;
         break;
     case LINUX_BROKER_CACHE_WRITE:
-        if (cache.temporary[0]) unlinkat(directory, cache.temporary, 0);
-        snprintf(cache.temporary, sizeof(cache.temporary), "%s.tmp.%ld", cache.name, (long)getpid());
-        unlinkat(directory, cache.temporary, 0); // one an instance of this pid left
-        *out = openat(directory, cache.temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (file->temporary[0]) unlinkat(directory, file->temporary, 0);
+        {
+            // Made aside, then copied: GCC's -Wrestrict cannot tell the two arrays of `file` apart.
+            char temporary[sizeof(file->temporary)];
+            snprintf(temporary, sizeof(temporary), "%s.tmp.%ld", file->name, (long)getpid());
+            memcpy(file->temporary, temporary, sizeof(temporary));
+        }
+        unlinkat(directory, file->temporary, 0); // one an instance of this pid left
+        *out = openat(directory, file->temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
         if (*out < 0) {
             error = -errno;
-            cache.temporary[0] = 0;
+            file->temporary[0] = 0;
         }
         break;
     case LINUX_BROKER_CACHE_KEEP:
         // Renamed whole, or not at all: a reader sees an old file, a new one, or none.
-        if (!cache.temporary[0]) error = -EPERM;
-        else if (renameat(directory, cache.temporary, directory, cache.name)) error = -errno;
-        if (error && cache.temporary[0]) unlinkat(directory, cache.temporary, 0);
-        cache.temporary[0] = 0;
+        if (!file->temporary[0]) error = -EPERM;
+        else if (renameat(directory, file->temporary, directory, file->name)) error = -errno;
+        if (error && file->temporary[0]) unlinkat(directory, file->temporary, 0);
+        file->temporary[0] = 0;
         // The directory held to its budget, which this file alone may be over: then it goes too.
-        if (!error && posix_cache_directory_trim(directory, cache.name, cache.budget)) error = -EFBIG;
+        if (!error && posix_cache_directory_trim(directory, file->name, cache.budget)) error = -EFBIG;
         break;
     case LINUX_BROKER_CACHE_DISCARD:
     case LINUX_BROKER_CACHE_DROP:
-        if (cache.temporary[0]) unlinkat(directory, cache.temporary, 0);
-        cache.temporary[0] = 0;
-        if (step == LINUX_BROKER_CACHE_DROP) unlinkat(directory, cache.name, 0);
+        if (file->temporary[0]) unlinkat(directory, file->temporary, 0);
+        file->temporary[0] = 0;
+        if (step == LINUX_BROKER_CACHE_DROP) unlinkat(directory, file->name, 0);
         break;
     default:
         error = -EINVAL;
@@ -1352,20 +1366,21 @@ static int cache_serve(LinuxBrokerCache step, const char *name, size_t length, i
 // A temporary file pid 1 did not finish (it ended without saying): it goes with the instance.
 static void cache_abandon(void) {
     int unused;
-    if (cache.temporary[0]) cache_serve(LINUX_BROKER_CACHE_DISCARD, NULL, 0, &unused);
+    for (uint32_t which = 0; which < LINUX_BROKER_CACHE_FILES; ++which)
+        if (cache.files[which].temporary[0]) cache_serve(LINUX_BROKER_CACHE_DISCARD, which, NULL, 0, &unused);
 }
 
-int linux_broker_cache(LinuxBrokerCache step, const char *name) {
+int linux_broker_cache(LinuxBrokerCache step, LinuxBrokerCacheFile which, const char *name) {
     int fd = -1;
     size_t length = name ? strlen(name) : 0;
     if (channel < 0) {
         // No broker process (several guest processes in this host process): the worker's own.
-        int error = cache_serve(step, name, length, &fd);
+        int error = cache_serve(step, (uint32_t)which, name, length, &fd);
         if (error) {
             errno = -error;
             return -1;
         }
-    } else if (bio_call(BIO_CACHE, (int32_t)step, 0, 0, name, length, NULL, 0, NULL, 0, NULL, 0, &fd)) {
+    } else if (bio_call(BIO_CACHE, (int32_t)step, (uint32_t)which, 0, name, length, NULL, 0, NULL, 0, NULL, 0, &fd)) {
         return -1;
     }
     return step == LINUX_BROKER_CACHE_OPEN || step == LINUX_BROKER_CACHE_WRITE ? fd : 0;
@@ -1731,7 +1746,7 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
     case BIO_CACHE:
         // The instance's first process alone, and its own file alone (cache_serve).
         if (sender != broker.first || req.len2) err = -LINUX_EPERM;
-        else err = cache_serve((LinuxBrokerCache)req.arg1, (const char *)d1, req.len1, &out_fd);
+        else err = cache_serve((LinuxBrokerCache)req.arg1, req.arg2, (const char *)d1, req.len1, &out_fd);
         break;
     case BIO_SERIAL: {
         // A port the instance was given (--serial), by its number: never another path.

@@ -117,6 +117,10 @@ Linux 的 worker 在沙箱里（45-sandbox.md）：没有 Landlock 时（`--root
 - 载入之后 `TAKEN`（broker 摸一下 mtime）或 `REFUSED`（不是这个构建能用的，broker 删掉）。
 - pid 1 退出时 `WRITE` 取一个新临时文件（`<名字>.tmp.<broker 的 pid>`）的写 fd，`shadow_cache_save` 写进去，然后按结果 `KEEP`（broker 改名换上去，再让目录合乎预算，4.5 节：这个文件单独就超过预算时也删掉它，答 `EFBIG`，跟踪里是 `too large, dropped`）、`DISCARD`（丢掉临时文件）或 `DROP`（连同旧文件一起删，超过 `--debug translation-cache-limit` 时）。pid 1 没收尾就结束时，broker 在 `end_instance` 里删掉临时文件。
 - 一个宿主进程跑整个实例时（`--debug window=...`，没有 broker 进程）同一段代码在 worker 自己里做；这时如果有 Landlock，状态目录照样打不开，缓存不取不存（没有改）。
+- **每种客体架构一个文件**（`LinuxBrokerCacheFile`）：x86-64 worker 上 x86-64 客体的翻译归 shadow 引擎（`LINUX_BROKER_CACHE_X86_64_GUESTS`），AArch64 客体的归 IR JIT（`LINUX_BROKER_CACHE_AARCH64_GUESTS`，`worker/linux_x86_64.c` 的 `a64_jit_*`）。broker 对每一种各收一次名字，两种不许同名（`EEXIST`）；`WRITE`、`KEEP` 等步骤带着是哪一个。原来 broker 只收一个名字，而 shadow 引擎在知道程序是哪种架构之前就报了名，IR JIT 的 `OPEN` 总是 `EPERM`；IR JIT 取不取又是按默认引擎（`chosen_engine()`，从来不是它）判断的。两处都让 AArch64 客体的翻译从来不存不取。现在第一个进程在运行客体之前给 IR JIT 的文件起名（`a64_jit_share_name`，哈希里有 IR JIT 的标签、构建身份、根、CPU 和程序），第一个启动 IR JIT 的进程在它建好共享池之后载入（`a64_jit_share_take`，在 `start_engine` 里，只一次），pid 1 结束时（退出或 `vmia stop`）存。
+- **IR JIT 的共享池**（`arch/ir/ir_jit_share.c`）：元数据和代码两块各保留 3 GiB 地址（块内偏移是 32 位，不能超过 4 GiB）（`MAP_NORESERVE`，写进翻译才占内存），目录的组数随元数据块的大小定（每 8 KiB 一组、每组 4 路，取 2 的幂），不再是固定的 65,536 项：ARM64 ReDroid 10 一次开机发布约 29 万个块、元数据和代码各约 550 MB，原来的 32 MiB 和 65,536 项在开机早期就满了，之后各进程退回私有翻译、各自重复翻译。文件格式因此到第 7 版（头里记的是头和目录合起来的字节数，载入的池必须同样大）。
+- AArch64 客体的键里有客体地址（`IrJitShareKey.pc`），和 x86-64 的一样：库的地址每次不同就对不上。在 x86-64 宿主上 IR JIT 把库放在固定的窗口里（`a64_jit_open` 的 `lib_hint_*`），同一个程序两次运行的地址相同，所以能用上；check L 的 `irjit-aarch64-cache-cold`/`-warm`：第二次运行载入第一次存的全部块。
+- 没做的：根进程是 x86-64、只有子进程是 AArch64 时，IR JIT 的池建在子进程里，pid 1 没有它，不存；AArch64 宿主（Apple Silicon 以外的 Linux AArch64）上的 x86-64 客体（`worker/cross_x86_64_elf.c`）另有一套，没有改。
 
 ### 4.5 目录的预算
 

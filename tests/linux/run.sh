@@ -3172,6 +3172,20 @@ else
     selected irjit-aarch64-simd && printf 'irjit-aarch64-simd: no qemu-aarch64 on PATH: compared with the digest qemu printed, not word by word\n'
     expect_line irjit-aarch64-simd stdout 'all words c0088abf8abba628'
 fi
+# The AArch64 guests' translations are kept for later instances as the x86-64 guests' are, in a file
+# of their own (runtime/refactor/30-persistent-translations.md, section 4.4): the second run of the
+# program takes the first one's and translates next to nothing.
+a64_cache_home=$out/a64-cache-home
+rm -rf "$a64_cache_home"
+a64_cached="$vmia run $run_options --debug shadow-stats --root /"
+a64_share() { sed -n "s/^\[ir-jit-share\] .* $2=\([0-9]*\).*/\1/p" "$out/$1.err" | tail -n 1; }
+expect irjit-aarch64-cache-cold 0 env VMIA_HOME="$a64_cache_home" $a64_cached "$out/cross_aarch64" "$out"
+expect_line irjit-aarch64-cache-cold stdout 'AARCH64_ON_X86_64_LINUX_OK'
+expect irjit-aarch64-cache-warm 0 env VMIA_HOME="$a64_cache_home" $a64_cached "$out/cross_aarch64" "$out"
+expect_line irjit-aarch64-cache-warm stdout 'AARCH64_ON_X86_64_LINUX_OK'
+share_check irjit-aarch64-cache-warm "the second run took the first one's translations" \
+    '[ "$(a64_share irjit-aarch64-cache-warm loaded)" -ge 100 ] &&
+     [ "$(a64_share irjit-aarch64-cache-warm loaded)" -ge "$(a64_share irjit-aarch64-cache-cold published)" ]'
 expect wasm32-cli-parity 0 sh "$here/../cli/wasm32_cli_parity.sh" "$vmia"
 expect_line wasm32-cli-parity stdout 'WASM32_CLI_PARITY_OK'
 

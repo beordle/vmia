@@ -5,8 +5,13 @@
 
 enum {
     IR_JIT_SHARE_MAGIC = 0x564d4a53u, // "VMJS"
-    IR_JIT_SHARE_SETS = 16384u,       // 16K sets * 4 ways = 65,536 shared blocks (256 KiB directory)
+    // The directory has a set of IR_JIT_SHARE_WAYS slots for every IR_JIT_SHARE_META_PER_SET bytes
+    // of the meta slab (rounded down to a power of two, at least IR_JIT_SHARE_LEAST_SETS): a
+    // published block takes about 2 KiB of metadata, so the slab fills about when the directory
+    // does, whatever size the worker gives it.
     IR_JIT_SHARE_WAYS = 4u,
+    IR_JIT_SHARE_META_PER_SET = 8192u,
+    IR_JIT_SHARE_LEAST_SETS = 16u,
     IR_JIT_SHARE_MIN_CODE_ROOM = 4096u,
     IR_JIT_SHARE_SPIN_LIMIT = 131072u,
     IR_JIT_SHARE_MAX_RELOCS = 512u,
@@ -24,15 +29,17 @@ typedef struct IrJitShareHeader {
     _Atomic uint64_t loaded_published;
     uint32_t replace_clock;
     _Atomic uint32_t reloc_all;
-    _Atomic uint32_t buckets[IR_JIT_SHARE_SETS][IR_JIT_SHARE_WAYS];
+    uint32_t set_mask; // sets - 1; the sets follow the header
 } IrJitShareHeader;
+
+typedef _Atomic uint32_t IrJitShareSet[IR_JIT_SHARE_WAYS];
 
 typedef struct IrJitShareDiskHeader {
     uint64_t magic;            // offset 0: IR_JIT_SHARE_DISK_MAGIC ("vmiaIJC1")
     uint64_t total_bytes;      // offset 8: sizeof(IrJitShareDiskHeader) + meta_payload + code_used
     uint32_t version;          // IR_JIT_SHARE_DISK_VERSION
     uint32_t host_arch;        // IR_JIT_SHARE_HOST_*
-    uint32_t hdr_struct_bytes; // sizeof(IrJitShareHeader)
+    uint32_t hdr_struct_bytes; // header_bytes(): the header and its directory
     uint32_t entry_bytes;      // sizeof(IrJitSharedEntry)
     uint32_t block_bytes;      // sizeof(IrBlock)
     uint32_t op_bytes;         // sizeof(IrOp)
@@ -79,7 +86,25 @@ static inline size_t align_up(size_t v, size_t a) {
     return (v + (a - 1u)) & ~(a - 1u);
 }
 
-static inline uint32_t key_set_index(const IrJitShareKey *k) {
+// Sets for a meta slab of meta_cap bytes.
+static uint32_t sets_for(size_t meta_cap) {
+    size_t want = meta_cap / IR_JIT_SHARE_META_PER_SET;
+    uint32_t sets = IR_JIT_SHARE_LEAST_SETS;
+    while ((size_t)sets * 2u <= want && sets < (UINT32_C(1) << 30)) sets *= 2u;
+    return sets;
+}
+
+// Bytes before the first entry: the header and the directory of a meta slab of meta_cap bytes.
+static size_t header_bytes(size_t meta_cap) {
+    return align_up(align_up(sizeof(IrJitShareHeader), 16u) + (size_t)sets_for(meta_cap) * sizeof(IrJitShareSet), 16u);
+}
+
+static _Atomic uint32_t *set_slots(IrJitShareHeader *hdr, uint32_t set) {
+    IrJitShareSet *sets = (IrJitShareSet *)(void *)((uint8_t *)hdr + align_up(sizeof(IrJitShareHeader), 16u));
+    return sets[set];
+}
+
+static inline uint32_t key_set_index(const IrJitShareHeader *hdr, const IrJitShareKey *k) {
     uint64_t h = k->ino ^ (k->dev * UINT64_C(0x9e3779b97f4a7c15));
     h ^= k->file_offset * UINT64_C(0xbf58476d1ce4e5b9);
     h ^= k->pc * UINT64_C(0x94d049bb133111eb);
@@ -87,7 +112,7 @@ static inline uint32_t key_set_index(const IrJitShareKey *k) {
     h ^= h >> 30;
     h *= UINT64_C(0xbf58476d1ce4e5b9);
     h ^= h >> 27;
-    return (uint32_t)(h & (IR_JIT_SHARE_SETS - 1u));
+    return (uint32_t)(h & hdr->set_mask);
 }
 
 static int try_lock_writer(IrJitShareHeader *hdr) {
@@ -109,7 +134,7 @@ static void unlock_writer(IrJitShareHeader *hdr) {
 static void bucket_insert_locked(IrJitShareHeader *hdr, uint32_t set, uint32_t meta_off) {
     unsigned target_way = IR_JIT_SHARE_WAYS;
     for (unsigned way = 0; way < IR_JIT_SHARE_WAYS; ++way) {
-        if (atomic_load_explicit(&hdr->buckets[set][way], memory_order_relaxed) == 0) {
+        if (atomic_load_explicit(&set_slots(hdr, set)[way], memory_order_relaxed) == 0) {
             target_way = way;
             break;
         }
@@ -117,7 +142,7 @@ static void bucket_insert_locked(IrJitShareHeader *hdr, uint32_t set, uint32_t m
     if (target_way == IR_JIT_SHARE_WAYS) {
         target_way = (hdr->replace_clock++) & (IR_JIT_SHARE_WAYS - 1u);
     }
-    atomic_store_explicit(&hdr->buckets[set][target_way], meta_off, memory_order_release);
+    atomic_store_explicit(&set_slots(hdr, set)[target_way], meta_off, memory_order_release);
 }
 
 static int entry_bytes_match_host(const IrJitSharedEntry *e, const IrCacheHost *host) {
@@ -155,7 +180,7 @@ int ir_jit_share_init(IrJitShare *share,
                       const IrJitShareExecOps *exec_ops) {
     if (!share) return -1;
     memset(share, 0, sizeof(*share));
-    size_t hdr_bytes = align_up(sizeof(IrJitShareHeader), 16u);
+    size_t hdr_bytes = header_bytes(meta_cap);
     if (!meta_buf || !code_buf ||
         ((uintptr_t)meta_buf & 15u) != 0 || ((uintptr_t)code_buf & 15u) != 0 ||
         meta_cap < hdr_bytes + 65536u || code_cap < 65536u) {
@@ -168,8 +193,9 @@ int ir_jit_share_init(IrJitShare *share,
     if (exec_ops) share->exec_ops = *exec_ops;
 
     IrJitShareHeader *hdr = (IrJitShareHeader *)(void *)meta_buf;
-    memset(hdr, 0, sizeof(*hdr));
+    memset(hdr, 0, hdr_bytes);
     hdr->magic = IR_JIT_SHARE_MAGIC;
+    hdr->set_mask = sets_for(meta_cap) - 1u;
     atomic_init(&hdr->writer_lock, 0u);
     atomic_init(&hdr->meta_used, hdr_bytes);
     atomic_init(&hdr->code_used, 0u);
@@ -191,10 +217,10 @@ const IrJitSharedEntry *ir_jit_share_lookup(const IrJitShare *share,
     IrJitShareHeader *hdr = (IrJitShareHeader *)(void *)share->meta_buf;
     if (hdr->magic != IR_JIT_SHARE_MAGIC) return NULL;
 
-    uint32_t set = key_set_index(probe_key);
+    uint32_t set = key_set_index(hdr, probe_key);
     size_t meta_cap = share->meta_cap;
     for (unsigned way = 0; way < IR_JIT_SHARE_WAYS; ++way) {
-        uint32_t off = atomic_load_explicit(&hdr->buckets[set][way], memory_order_acquire);
+        uint32_t off = atomic_load_explicit(&set_slots(hdr, set)[way], memory_order_acquire);
         if (off == 0 || (size_t)off + sizeof(IrJitSharedEntry) > meta_cap) continue;
         const IrJitSharedEntry *e = (const IrJitSharedEntry *)(const void *)(share->meta_buf + off);
         if (memcmp(&e->key, probe_key, sizeof(*probe_key)) != 0) continue;
@@ -255,9 +281,9 @@ const IrJitSharedEntry *ir_jit_share_publish(IrJitShare *share,
 
     if (!try_lock_writer(hdr)) return NULL;
 
-    uint32_t set = key_set_index(key0);
+    uint32_t set = key_set_index(hdr, key0);
     for (unsigned way = 0; way < IR_JIT_SHARE_WAYS; ++way) {
-        uint32_t off = atomic_load_explicit(&hdr->buckets[set][way], memory_order_relaxed);
+        uint32_t off = atomic_load_explicit(&set_slots(hdr, set)[way], memory_order_relaxed);
         if (off == 0 || (size_t)off + sizeof(IrJitSharedEntry) > share->meta_cap) continue;
         const IrJitSharedEntry *existing = (const IrJitSharedEntry *)(const void *)(share->meta_buf + off);
         if (memcmp(&existing->key, key0, sizeof(*key0)) == 0 && entry_bytes_match_host(existing, host)) {
@@ -394,7 +420,7 @@ int ir_jit_share_save(IrJitShare *share,
     if (hdr->magic != IR_JIT_SHARE_MAGIC) return -1;
     if (!try_lock_writer(hdr)) return -1;
 
-    size_t hdr_bytes = align_up(sizeof(IrJitShareHeader), 16u);
+    size_t hdr_bytes = header_bytes(share->meta_cap);
     size_t meta_used = atomic_load_explicit(&hdr->meta_used, memory_order_relaxed);
     size_t code_used = atomic_load_explicit(&hdr->code_used, memory_order_relaxed);
     uint32_t reloc_all = atomic_load_explicit(&hdr->reloc_all, memory_order_relaxed);
@@ -415,7 +441,7 @@ int ir_jit_share_save(IrJitShare *share,
     dh.total_bytes = (uint64_t)sizeof(dh) + (uint64_t)meta_payload + (uint64_t)code_used;
     dh.version = IR_JIT_SHARE_DISK_VERSION;
     dh.host_arch = arch;
-    dh.hdr_struct_bytes = (uint32_t)sizeof(IrJitShareHeader);
+    dh.hdr_struct_bytes = (uint32_t)hdr_bytes;
     dh.entry_bytes = (uint32_t)sizeof(IrJitSharedEntry);
     dh.block_bytes = (uint32_t)sizeof(IrBlock);
     dh.op_bytes = (uint32_t)sizeof(IrOp);
@@ -467,14 +493,15 @@ int ir_jit_share_load(IrJitShare *share,
     if (ir_jit_share_init(share, meta_buf, meta_cap, code_buf, code_cap, &saved_ops) != 0) return -1;
     share->emit_reloc = saved_emit;
 
-    size_t hdr_bytes = align_up(sizeof(IrJitShareHeader), 16u);
+    // The entries go back where they were in the slab: the file is of a slab of the same size.
+    size_t hdr_bytes = header_bytes(meta_cap);
     IrJitShareDiskHeader dh;
     if (read_fn(io_ctx, &dh, sizeof(dh)) != 0) return -1;
 
     if (dh.magic != IR_JIT_SHARE_DISK_MAGIC ||
         dh.version != IR_JIT_SHARE_DISK_VERSION ||
         dh.host_arch != arch ||
-        dh.hdr_struct_bytes != (uint32_t)sizeof(IrJitShareHeader) ||
+        dh.hdr_struct_bytes != (uint32_t)hdr_bytes ||
         dh.entry_bytes != (uint32_t)sizeof(IrJitSharedEntry) ||
         dh.block_bytes != (uint32_t)sizeof(IrBlock) ||
         dh.op_bytes != (uint32_t)sizeof(IrOp) ||
@@ -615,7 +642,7 @@ int ir_jit_share_load(IrJitShare *share,
         e->block.op_cap = e->block.nops;
         e->block.term.ic_target = 0;
 
-        bucket_insert_locked(hdr, key_set_index(&e->key), (uint32_t)off);
+        bucket_insert_locked(hdr, key_set_index(hdr, &e->key), (uint32_t)off);
         loaded_blocks++;
         off += (size_t)e->record_bytes;
     }

@@ -2079,9 +2079,14 @@ typedef struct {
     A64JitSpace *space;
 } A64JitThread;
 
+// Reserved, not committed (MAP_NORESERVE): a page costs memory once a translation is in it. A
+// whole Android boot publishes about 300,000 blocks, some 550 MiB of each, and as much again each
+// time zygote starts again (ART puts the boot image at a new address). Offsets in the pool are
+// 32-bit (arch/ir/ir_jit_share.c): below 4 GiB.
+static const size_t A64_SHARED_META_BYTES = (size_t)3 << 30;
+static const size_t A64_SHARED_CODE_BYTES = (size_t)3 << 30;
+
 enum {
-    A64_SHARED_META_BYTES = 32u * 1024u * 1024u,
-    A64_SHARED_CODE_BYTES = 32u * 1024u * 1024u,
     A64_PRIVATE_JIT_BYTES = 2u * 1024u * 1024u,
 };
 
@@ -2096,6 +2101,7 @@ static struct {
     int root_pid;
     IrJitShareBuildId build_id;
     int have_build_id;
+    char cache_file[32]; // the instance's file of translations, once a64_jit_share_name named it
     int cache_keeping;
     int cache_saved;
     int stats_dumped;
@@ -2180,8 +2186,11 @@ static void a64_jit_capture_build(void) {
     a64_jit.have_build_id = 1;
 }
 
-static void a64_jit_share_take(const RunSpec *spec, const char *cache_dir) {
-    if (!a64_jit.share_enabled || !a64_jit.have_build_id || !cache_dir || !*cache_dir ||
+// Names the instance's file of translations, which the first process to start the engine loads
+// (a64_jit_share_take) and the first process keeps when the instance ends (a64_jit_on_root_exit).
+// Not for a restored instance, whose memory may need the slabs' addresses.
+static void a64_jit_share_name(const RunSpec *spec, const char *cache_dir) {
+    if (!a64_jit.have_build_id || !cache_dir || !*cache_dir ||
         !spec || !spec->argv.count || !spec->argv.items[0] || debug_option("no-translation-cache")) {
         return;
     }
@@ -2196,15 +2205,23 @@ static void a64_jit_share_take(const RunSpec *spec, const char *cache_dir) {
     h = a64_jit_fnv1a(h, root_id, strlen(root_id) + 1u);
     h = a64_jit_fnv1a(h, cpu_id, strlen(cpu_id) + 1u);
     h = a64_jit_fnv1a(h, prog_id, strlen(prog_id) + 1u);
-    char file[32];
-    snprintf(file, sizeof(file), "%016llx", (unsigned long long)h);
-    int fd = linux_broker_cache(LINUX_BROKER_CACHE_OPEN, file);
+    snprintf(a64_jit.cache_file, sizeof(a64_jit.cache_file), "%016llx", (unsigned long long)h);
+}
+
+// Loads the file a64_jit_share_name named into the slabs a64_jit_init made, once: the processes
+// forked after it share them, and the translations they publish are kept when the instance ends.
+static void a64_jit_share_take(void) {
+    if (!a64_jit.share_enabled || !a64_jit.cache_file[0]) return;
+    char file[sizeof(a64_jit.cache_file)];
+    memcpy(file, a64_jit.cache_file, sizeof(file));
+    a64_jit.cache_file[0] = 0;
+    int fd = linux_broker_cache(LINUX_BROKER_CACHE_OPEN, LINUX_BROKER_CACHE_AARCH64_GUESTS, file);
     if (fd < 0 && errno != ENOENT) return;
     a64_jit.cache_keeping = 1;
     if (fd >= 0) {
         int rc = ir_jit_share_load(&a64_jit.share, cross_aarch64_ir_guest(),
                                    &a64_jit.build_id, a64_jit_fd_read, &fd);
-        (void)linux_broker_cache(rc == 0 ? LINUX_BROKER_CACHE_TAKEN : LINUX_BROKER_CACHE_REFUSED, NULL);
+        (void)linux_broker_cache(rc == 0 ? LINUX_BROKER_CACHE_TAKEN : LINUX_BROKER_CACHE_REFUSED, LINUX_BROKER_CACHE_AARCH64_GUESTS, NULL);
         (void)close(fd);
     }
 }
@@ -2220,15 +2237,15 @@ static void a64_jit_on_root_exit(void) {
         const char *lim_opt = debug_option("translation-cache-limit");
         uint64_t limit = lim_opt ? strtoull(lim_opt, NULL, 0) : CACHE_BUDGET_MOST; // the broker's budget after
         if ((uint64_t)mused + (uint64_t)cused > limit) {
-            int fd = linux_broker_cache(LINUX_BROKER_CACHE_WRITE, NULL);
+            int fd = linux_broker_cache(LINUX_BROKER_CACHE_WRITE, LINUX_BROKER_CACHE_AARCH64_GUESTS, NULL);
             if (fd >= 0) (void)close(fd);
-            (void)linux_broker_cache(LINUX_BROKER_CACHE_DROP, NULL);
+            (void)linux_broker_cache(LINUX_BROKER_CACHE_DROP, LINUX_BROKER_CACHE_AARCH64_GUESTS, NULL);
         } else if ((loaded == 0 && pub > 0) || (pub > loaded && (pub - loaded) >= 8u)) {
-            int fd = linux_broker_cache(LINUX_BROKER_CACHE_WRITE, NULL);
+            int fd = linux_broker_cache(LINUX_BROKER_CACHE_WRITE, LINUX_BROKER_CACHE_AARCH64_GUESTS, NULL);
             int ok = (fd >= 0 &&
                       ir_jit_share_save(&a64_jit.share, &a64_jit.build_id, a64_jit_fd_write, &fd) == 0);
             if (fd >= 0) (void)close(fd);
-            (void)linux_broker_cache(ok ? LINUX_BROKER_CACHE_KEEP : LINUX_BROKER_CACHE_DISCARD, NULL);
+            (void)linux_broker_cache(ok ? LINUX_BROKER_CACHE_KEEP : LINUX_BROKER_CACHE_DISCARD, LINUX_BROKER_CACHE_AARCH64_GUESTS, NULL);
         }
     }
     if (debug_option("shadow-stats") != NULL && !a64_jit.stats_dumped) {
@@ -2254,7 +2271,7 @@ static const char *a64_jit_init(const LinuxEngineConfig *config) {
     a64_jit.handler = config->handler;
     a64_jit.safe_point = config->safe_point;
     a64_jit.sent_signal = config->sent_signal;
-    a64_jit.root_pid = getpid();
+    if (!a64_jit.root_pid) a64_jit.root_pid = getpid();
     struct sigaction action = {.sa_sigaction = a64_jit_on_fault, .sa_flags = SA_SIGINFO | SA_ONSTACK};
     sigemptyset(&action.sa_mask);
     sigaddset(&action.sa_mask, LINUX_KICK_SIGNAL);
@@ -2266,9 +2283,9 @@ static const char *a64_jit_init(const LinuxEngineConfig *config) {
     int want_share = !(share_opt && strcmp(share_opt, "off") == 0);
     if (want_share && !a64_jit.share_enabled) {
         void *mbuf = mmap(NULL, A64_SHARED_META_BYTES, PROT_READ | PROT_WRITE,
-                          MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+                          MAP_SHARED | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         void *cbuf = mmap(NULL, A64_SHARED_CODE_BYTES, PROT_READ | PROT_WRITE | PROT_EXEC,
-                          MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+                          MAP_SHARED | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         if (mbuf != MAP_FAILED && cbuf != MAP_FAILED &&
             ir_jit_share_init(&a64_jit.share, (uint8_t *)mbuf, A64_SHARED_META_BYTES,
                               (uint8_t *)cbuf, A64_SHARED_CODE_BYTES, NULL) == 0) {
@@ -2538,6 +2555,9 @@ static const LinuxEngine *start_engine(WorkerProcess *self, const LinuxEngineCon
     const char *error = engine->init(config);
     if (!error) error = engine->open(&self->space, &self->engine);
     if (error) fail(error);
+#if !defined(__aarch64__)
+    if (engine == &linux_aarch64_ir_jit_engine) a64_jit_share_take();
+#endif
     return engine;
 }
 
@@ -3831,8 +3851,7 @@ int instance_run(const RunSpec *spec) {
     if (!restore && chosen_engine() == &linux_shadow_engine)
         linux_shadow_share_reserve(spec->argv.items[0], &share, &worker.instance.shared->code_share_area);
 #if !defined(__aarch64__)
-    if (!restore && chosen_engine() == &linux_aarch64_ir_jit_engine)
-        a64_jit_share_take(spec, share.cache_directory);
+    if (!restore) a64_jit_share_name(spec, share.cache_directory);
 #endif
     // Lock the worker (and its zygote + all future guest children) into the minimal seccomp-bpf
     // cage with zero direct path/socket syscalls, routing all mount-relative I/O via the broker.

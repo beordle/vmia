@@ -120,7 +120,14 @@ typedef enum {
     LINUX_BROKER_CACHE_DISCARD,
     LINUX_BROKER_CACHE_DROP,
 } LinuxBrokerCache;
-int linux_broker_cache(LinuxBrokerCache step, const char *name);
+// The instance keeps a file of each: its x86-64 guests' translations (the shadow engine's) and its
+// AArch64 guests' (the IR JIT's on an x86-64 host), each named once by the engine that makes them.
+typedef enum {
+    LINUX_BROKER_CACHE_X86_64_GUESTS,
+    LINUX_BROKER_CACHE_AARCH64_GUESTS,
+    LINUX_BROKER_CACHE_FILES,
+} LinuxBrokerCacheFile;
+int linux_broker_cache(LinuxBrokerCache step, LinuxBrokerCacheFile which, const char *name);
 
 struct HostSerialConfig;
 // The instance's --serial ports (host/posix/serial.h), set before linux_broker_start: the broker

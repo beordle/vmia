@@ -576,7 +576,7 @@ static void cache_load(const char *program, const LinuxShadowShare *settings, Ke
     if (root) name = fnv1a(name, root, strlen(root) + 1);
     char file[32];
     snprintf(file, sizeof(file), "%016llx", (unsigned long long)name);
-    int fd = linux_broker_cache(LINUX_BROKER_CACHE_OPEN, file);
+    int fd = linux_broker_cache(LINUX_BROKER_CACHE_OPEN, LINUX_BROKER_CACHE_X86_64_GUESTS, file);
     if (fd < 0 && errno != ENOENT) return; // nothing kept either
     shared.keeping = 1;
     snprintf(shared.cache, sizeof(shared.cache), "%s/%s", settings->cache_directory, file); // for messages
@@ -585,7 +585,7 @@ static void cache_load(const char *program, const LinuxShadowShare *settings, Ke
     if (!fstat(fd, &status)) {
         ShadowCacheBanks banks = cache_banks(area->bytes, no_lock, no_lock);
         shared.loaded = shadow_cache_load(&banks, read_all, &fd, (uint64_t)status.st_size);
-        linux_broker_cache(shared.loaded >= 0 ? LINUX_BROKER_CACHE_TAKEN : LINUX_BROKER_CACHE_REFUSED, NULL);
+        linux_broker_cache(shared.loaded >= 0 ? LINUX_BROKER_CACHE_TAKEN : LINUX_BROKER_CACHE_REFUSED, LINUX_BROKER_CACHE_X86_64_GUESTS, NULL);
         if (debug_option("shadow-trace"))
             fprintf(stderr, "vmia-x86-shadow: %ld kept translations taken from %s\n", shared.loaded, shared.cache);
     }
@@ -601,7 +601,7 @@ void linux_shadow_share_keep(void) {
     const char *setting = debug_option("translation-cache-limit");
     uint64_t limit = setting ? strtoull(setting, NULL, 0) : CACHE_BUDGET_MOST;
     // A new file, which the broker puts in the old one's place (linux_broker_cache).
-    int fd = linux_broker_cache(LINUX_BROKER_CACHE_WRITE, NULL);
+    int fd = linux_broker_cache(LINUX_BROKER_CACHE_WRITE, LINUX_BROKER_CACHE_X86_64_GUESTS, NULL);
     ShadowCacheSaved saved = SHADOW_CACHE_FAILED;
     if (fd >= 0) {
         ShadowCacheBanks banks = cache_banks(shared.banks.area, shared_lock, shared_unlock);
@@ -610,7 +610,7 @@ void linux_shadow_share_keep(void) {
     }
     LinuxBrokerCache step = saved == SHADOW_CACHE_SAVED ? LINUX_BROKER_CACHE_KEEP
                             : saved == SHADOW_CACHE_TOO_LARGE ? LINUX_BROKER_CACHE_DROP : LINUX_BROKER_CACHE_DISCARD;
-    if (linux_broker_cache(step, NULL) && saved == SHADOW_CACHE_SAVED)
+    if (linux_broker_cache(step, LINUX_BROKER_CACHE_X86_64_GUESTS, NULL) && saved == SHADOW_CACHE_SAVED)
         saved = errno == EFBIG ? SHADOW_CACHE_TOO_LARGE : SHADOW_CACHE_FAILED;
     if (debug_option("shadow-trace"))
         fprintf(stderr, "vmia-x86-shadow: translations kept in %s: %s\n", shared.cache,
