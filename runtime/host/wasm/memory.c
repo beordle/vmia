@@ -214,13 +214,13 @@ int wasm_space_init(WasmSpace *space, size_t page_size) {
 #ifdef __wasm_atomics__
 // Zig's wasm32-wasi emmalloc only enables internal locking under __EMSCRIPTEN_PTHREADS__,
 // leaving malloc/free/realloc completely unsynchronized in -pthread -matomics builds.
-// Serialize all libc heap operations across M:N workers via --wrap with a reentrant lock.
-extern void *__real_malloc(size_t size);
-extern void *__real_calloc(size_t nmemb, size_t size);
-extern void *__real_realloc(void *ptr, size_t size);
-extern void __real_free(void *ptr);
-extern void *__real_aligned_alloc(size_t alignment, size_t size);
-extern int __real_posix_memalign(void **memptr, size_t alignment, size_t size);
+// Override the standard libc heap entrypoints (resolved before libc.a via --allow-multiple-definition)
+// and serialize all calls into emmalloc_* across M:N workers with a reentrant mutex.
+extern void *emmalloc_malloc(size_t size);
+extern void *emmalloc_calloc(size_t nmemb, size_t size);
+extern void *emmalloc_realloc(void *ptr, size_t size);
+extern void emmalloc_free(void *ptr);
+extern void *emmalloc_memalign(size_t alignment, size_t size);
 
 static KernelMutex heap_lock;
 static _Thread_local int heap_lock_depth;
@@ -232,40 +232,46 @@ static inline void heap_leave(void) {
     if (--heap_lock_depth == 0) kernel_mutex_unlock(&heap_lock);
 }
 
-void *__wrap_malloc(size_t size) {
+void *malloc(size_t size) {
     heap_enter();
-    void *p = __real_malloc(size);
+    void *p = emmalloc_malloc(size);
     heap_leave();
     return p;
 }
-void *__wrap_calloc(size_t nmemb, size_t size) {
+void *calloc(size_t nmemb, size_t size) {
     heap_enter();
-    void *p = __real_calloc(nmemb, size);
+    void *p = emmalloc_calloc(nmemb, size);
     heap_leave();
     return p;
 }
-void *__wrap_realloc(void *ptr, size_t size) {
+void *realloc(void *ptr, size_t size) {
     heap_enter();
-    void *p = __real_realloc(ptr, size);
+    void *p = emmalloc_realloc(ptr, size);
     heap_leave();
     return p;
 }
-void __wrap_free(void *ptr) {
+void free(void *ptr) {
     if (!ptr) return;
     heap_enter();
-    __real_free(ptr);
+    emmalloc_free(ptr);
     heap_leave();
 }
-void *__wrap_aligned_alloc(size_t alignment, size_t size) {
+void *aligned_alloc(size_t alignment, size_t size) {
     heap_enter();
-    void *p = __real_aligned_alloc(alignment, size);
+    void *p = emmalloc_memalign(alignment, size);
     heap_leave();
     return p;
 }
-int __wrap_posix_memalign(void **memptr, size_t alignment, size_t size) {
+int posix_memalign(void **memptr, size_t alignment, size_t size) {
+    if (!memptr || alignment < sizeof(void *) || (alignment & (alignment - 1))) return LINUX_EINVAL;
     heap_enter();
-    int r = __real_posix_memalign(memptr, alignment, size);
+    void *p = emmalloc_memalign(alignment, size);
     heap_leave();
-    return r;
+    if (!p && size) return LINUX_ENOMEM;
+    *memptr = p;
+    return 0;
 }
+void *__libc_malloc(size_t size) { return malloc(size); }
+void *__libc_calloc(size_t nmemb, size_t size) { return calloc(nmemb, size); }
+void __libc_free(void *ptr) { free(ptr); }
 #endif
