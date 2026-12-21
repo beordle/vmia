@@ -550,6 +550,7 @@ onmessage = async ({data}) => {
       const proxy = new Proxy({}, {get: (_, name) => (...args) => vmia[name](...args)});
       const texResolver = (output.gl || output.vk) ? {
         getExportedTexture: id => output.gl?.getExportedTexture?.(id) || output.vk?.getExportedTexture?.(id) || null,
+        isYFlipped: id => Boolean(output.gl?.getExportedTexture?.(id)),
         blitExportedToCanvas: (id, w, h) => output.gl?.blitExportedToCanvas?.(id, w, h) || null,
         readExportedPixels: (id, w, h) => output.gl?.readExportedPixels?.(id, w, h) || null,
       } : null;

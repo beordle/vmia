@@ -36,4 +36,7 @@ int nommu_file_unwritten(const MmSpace *space, uint64_t start, uint64_t size, un
 int nommu_advise_discard(const MmSpace *view, uint64_t start, uint64_t size, unsigned kind,
                          NommuZeroFn zero_fn, NommuFillFn fill_fn);
 
+// Returns 1 if [ptr, ptr + length) lies inside an immutable cached imagefs WasmObject (lasting=1).
+int nommu_imagefs_is_lasting(const void *ptr, uint64_t length);
+
 #endif

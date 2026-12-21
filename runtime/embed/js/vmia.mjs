@@ -2819,6 +2819,7 @@ export class Vmia {
 
   #bytes() { return new Uint8Array((this.#memory ?? this.#exports.memory).buffer); }
   #view() { return new DataView((this.#memory ?? this.#exports.memory).buffer); }
+  memoryBytes() { return (this.#memory ?? this.#exports?.memory)?.buffer?.byteLength ?? 0; }
 
 
   async #startMtWorkers(compiled, requestedWorkers) {

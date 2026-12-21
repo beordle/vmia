@@ -106,12 +106,28 @@ function topologyOf(mode) {
   }
 }
 
-function expandToRgba8(src, w, h, fmt) {
+function swizzleChan(sw, r, g, b, a) {
+  switch (sw) {
+  case 0x0000: return 0;   // GL_ZERO
+  case 0x0001: return 255; // GL_ONE
+  case 0x1903: return r;   // GL_RED
+  case 0x1904: return g;   // GL_GREEN
+  case 0x1905: return b;   // GL_BLUE
+  default: return a;       // GL_ALPHA
+  }
+}
+
+function expandToRgba8(src, w, h, fmt, swizzle = null) {
   if (!src) return new Uint8Array(w * h * 4);
-  if (fmt === GL.RGBA) return new Uint8Array(src);
+  const hasSwizzle = swizzle && (
+    swizzle[0] !== 0x1903 || swizzle[1] !== 0x1904 || swizzle[2] !== 0x1905 || swizzle[3] !== 0x1906
+  );
+  if (fmt === GL.RGBA && !hasSwizzle) return new Uint8Array(src);
   const out = new Uint8Array(w * h * 4);
   const pixels = w * h;
-  if (fmt === 0x80E1 /* GL_BGRA */) {
+  if (fmt === GL.RGBA) {
+    out.set(src.subarray(0, pixels * 4));
+  } else if (fmt === 0x80E1 /* GL_BGRA */) {
     for (let i = 0; i < pixels; ++i) {
       out[i * 4] = src[i * 4 + 2];
       out[i * 4 + 1] = src[i * 4 + 1];
@@ -129,25 +145,44 @@ function expandToRgba8(src, w, h, fmt) {
     for (let i = 0; i < pixels; ++i) {
       const v = src[i * 2];
       out[i * 4] = v;
-      out[i * 4 + 1] = v;
-      out[i * 4 + 2] = v;
-      out[i * 4 + 3] = src[i * 2 + 1];
+      out[i * 4 + 1] = fmt === GL.RG ? src[i * 2 + 1] : v;
+      out[i * 4 + 2] = fmt === GL.RG ? 0 : v;
+      out[i * 4 + 3] = fmt === GL.RG ? 255 : src[i * 2 + 1];
     }
   } else if (fmt === GL.ALPHA) {
     for (let i = 0; i < pixels; ++i) {
-      out[i * 4] = 255;
-      out[i * 4 + 1] = 255;
-      out[i * 4 + 2] = 255;
+      out[i * 4] = 0;
+      out[i * 4 + 1] = 0;
+      out[i * 4 + 2] = 0;
       out[i * 4 + 3] = src[i];
     }
+  } else if (fmt === GL.RED) {
+    for (let i = 0; i < pixels; ++i) {
+      const v = src[i];
+      out[i * 4] = v;
+      out[i * 4 + 1] = 0;
+      out[i * 4 + 2] = 0;
+      out[i * 4 + 3] = 255;
+    }
   } else {
-    // GL_RED / GL_LUMINANCE
+    // GL_LUMINANCE
     for (let i = 0; i < pixels; ++i) {
       const v = src[i];
       out[i * 4] = v;
       out[i * 4 + 1] = v;
       out[i * 4 + 2] = v;
       out[i * 4 + 3] = 255;
+    }
+  }
+  if (hasSwizzle) {
+    const [sr, sg, sb, sa] = swizzle;
+    for (let i = 0; i < pixels; ++i) {
+      const o = i * 4;
+      const r = out[o], g = out[o + 1], b = out[o + 2], a = out[o + 3];
+      out[o] = swizzleChan(sr, r, g, b, a);
+      out[o + 1] = swizzleChan(sg, r, g, b, a);
+      out[o + 2] = swizzleChan(sb, r, g, b, a);
+      out[o + 3] = swizzleChan(sa, r, g, b, a);
     }
   }
   return out;
@@ -236,6 +271,8 @@ export class WebGPUGl {
   #constAttribs = new Map(); // loc -> {vals: Float32Array, buf: GPUBuffer}
   #blendSrc = 0x0001; // GL_ONE
   #blendDst = 0x0000; // GL_ZERO
+  #blendSrcAlpha = 0x0001; // GL_ONE
+  #blendDstAlpha = 0x0000; // GL_ZERO
   #clearColor = {r: 0, g: 0, b: 0, a: 1};
   #clearDepth = 1.0;
   #viewport = {x: 0, y: 0, w: 0, h: 0};
@@ -788,7 +825,9 @@ export class WebGPUGl {
     const depthWrite = this.#depthTest && this.#depthMask && (!this.#blend || instanceCount > 1);
     const bSrc = blendFactorOf(this.#blendSrc);
     const bDst = blendFactorOf(this.#blendDst);
-    const pipeKey = `${topology}|${this.#depthTest ? 1 : 0}|${depthWrite ? 1 : 0}|${this.#blend ? `${bSrc}:${bDst}` : '0'}|${this.#cullFace ? 1 : 0}|${stripIndexFormat || ''}|${JSON.stringify(slots.map(s => [s.arrayStride, s.stepMode, s.attributes]))}`;
+    const bSrcA = blendFactorOf(this.#blendSrcAlpha);
+    const bDstA = blendFactorOf(this.#blendDstAlpha);
+    const pipeKey = `${topology}|${this.#depthTest ? 1 : 0}|${depthWrite ? 1 : 0}|${this.#blend ? `${bSrc}:${bDst}:${bSrcA}:${bDstA}` : '0'}|${this.#cullFace ? 1 : 0}|${stripIndexFormat || ''}|${JSON.stringify(slots.map(s => [s.arrayStride, s.stepMode, s.attributes]))}`;
     let pipeline = prog.pipelines.get(pipeKey);
     if (!pipeline) {
       try {
@@ -806,7 +845,7 @@ export class WebGPUGl {
               format: 'rgba8unorm',
               blend: this.#blend ? {
                 color: {srcFactor: bSrc, dstFactor: bDst, operation: 'add'},
-                alpha: {srcFactor: bSrc, dstFactor: bDst, operation: 'add'},
+                alpha: {srcFactor: bSrcA, dstFactor: bDstA, operation: 'add'},
               } : undefined,
             }],
           },
@@ -845,6 +884,12 @@ export class WebGPUGl {
             ? (this.#boundTboTex.get(unit) || this.#boundTex.get(unit) || 0)
             : (this.#boundTex.get(unit) || 0);
           const texObj = this.#textures.get(texId);
+          if (texObj?.swizzleDirty && texObj.raw && texObj.texture) {
+            if (this.#activeEnc) this.#flushFrame();
+            const rgba = expandToRgba8(texObj.raw.data, texObj.width, texObj.height, texObj.raw.fmt, texObj.swizzle);
+            this.#device.queue.writeTexture({texture: texObj.texture}, rgba, {bytesPerRow: texObj.width * 4}, [texObj.width, texObj.height]);
+            texObj.swizzleDirty = false;
+          }
           bgKey += (i ? ',' : '') + (texObj?.ver || 0);
         }
       }
@@ -1104,6 +1149,14 @@ export class WebGPUGl {
       glBlendFunc: (sfactor, dfactor) => {
         this.#blendSrc = sfactor;
         this.#blendDst = dfactor;
+        this.#blendSrcAlpha = sfactor;
+        this.#blendDstAlpha = dfactor;
+      },
+      glBlendFuncSeparate: (srcRGB, dstRGB, srcAlpha, dstAlpha) => {
+        this.#blendSrc = srcRGB;
+        this.#blendDst = dstRGB;
+        this.#blendSrcAlpha = srcAlpha;
+        this.#blendDstAlpha = dstAlpha;
       },
       glDepthFunc: () => {},
       glCullFace: () => {},
@@ -1280,7 +1333,20 @@ export class WebGPUGl {
         if (target === GL.TEXTURE_BUFFER) this.#boundTboTex.set(this.#activeTexUnit, id);
         else this.#boundTex.set(this.#activeTexUnit, id);
       },
-      glTexParameteri: () => {},
+      glTexParameteri: (target, pname, param) => {
+        if (pname >= 0x8E42 && pname <= 0x8E45) { // GL_TEXTURE_SWIZZLE_R..A
+          const id = this.#boundTex.get(this.#activeTexUnit) || 0;
+          const t = this.#textures.get(id);
+          if (t) {
+            if (!t.swizzle) t.swizzle = [0x1903, 0x1904, 0x1905, 0x1906];
+            const idx = pname - 0x8E42;
+            if (t.swizzle[idx] !== param) {
+              t.swizzle[idx] = param;
+              if (t.raw) t.swizzleDirty = true;
+            }
+          }
+        }
+      },
       glTexImage2D: (target, level, internalFmt, w, h, border, fmt, type, pixelsPtr) => {
         if (level !== 0 || w <= 0 || h <= 0) return;
         const id = this.#boundTex.get(this.#activeTexUnit) || 0;
@@ -1291,6 +1357,8 @@ export class WebGPUGl {
         if (t.depthTexture) { const old = t.depthTexture; this.#device.queue.onSubmittedWorkDone().then(() => old.destroy()); }
         t.depthTexture = null;
         t.depthView = null;
+        t.raw = null;
+        t.swizzleDirty = false;
         t.width = w;
         t.height = h;
         t.texture = this.#device.createTexture({
@@ -1300,10 +1368,14 @@ export class WebGPUGl {
         });
         t.view = t.texture.createView();
         t.ver = this.#texVerSeq++;
+        const bpp = (fmt === GL.RGBA || fmt === 0x80E1) ? 4 : fmt === GL.RGB ? 3 : (fmt === GL.LUMINANCE_ALPHA || fmt === GL.RG) ? 2 : 1;
+        if (bpp <= 2 && (w * h * bpp) <= (16 << 20)) {
+          t.raw = {fmt, bpp, data: new Uint8Array(w * h * bpp)};
+        }
         if (pixelsPtr) {
-          const bpp = (fmt === GL.RGBA || fmt === 0x80E1) ? 4 : fmt === GL.RGB ? 3 : (fmt === GL.LUMINANCE_ALPHA || fmt === GL.RG) ? 2 : 1;
           const src = this.#bytes(pixelsPtr, w * h * bpp);
-          const rgba = expandToRgba8(src, w, h, fmt);
+          if (t.raw) t.raw.data.set(src.subarray(0, t.raw.data.length));
+          const rgba = expandToRgba8(src, w, h, fmt, t.swizzle);
           this.#device.queue.writeTexture({texture: t.texture}, rgba, {bytesPerRow: w * 4}, [w, h]);
         }
       },
@@ -1315,7 +1387,19 @@ export class WebGPUGl {
         if (this.#activeEnc) this.#flushFrame();
         const bpp = (fmt === GL.RGBA || fmt === 0x80E1) ? 4 : fmt === GL.RGB ? 3 : (fmt === GL.LUMINANCE_ALPHA || fmt === GL.RG) ? 2 : 1;
         const src = this.#bytes(pixelsPtr, w * h * bpp);
-        const rgba = expandToRgba8(src, w, h, fmt);
+        if (bpp <= 2 && (t.width * t.height * bpp) <= (16 << 20)) {
+          if (!t.raw || t.raw.fmt !== fmt || t.raw.bpp !== bpp) {
+            t.raw = {fmt, bpp, data: new Uint8Array(t.width * t.height * bpp)};
+          }
+          const dstRow = t.width * bpp;
+          const srcRow = w * bpp;
+          for (let r = 0; r < h; ++r) {
+            const dy = y + r;
+            if (dy < 0 || dy >= t.height) continue;
+            t.raw.data.set(src.subarray(r * srcRow, (r + 1) * srcRow), dy * dstRow + x * bpp);
+          }
+        }
+        const rgba = expandToRgba8(src, w, h, fmt, t.swizzle);
         this.#device.queue.writeTexture({texture: t.texture, origin: [x, y, 0]}, rgba, {bytesPerRow: w * 4}, [w, h]);
       },
 
@@ -1437,14 +1521,35 @@ export class WebGPUGl {
           p.log = 'missing vertex or fragment shader';
           return;
         }
-        const res = this.#compileProgramWasm(vs.source, fs.source);
+        // Lower GLSL global initializers that read `in` variables (e.g. wined3d's
+        // `vec4 vs_in2 = intBitsToFloat(vs_in_int2);`) into `main()`, since Naga's
+        // GLSL->WGSL emitter drops global-scope initializers referencing vertex inputs.
+        let vsSource = vs.source;
+        const hoistedInits = [];
+        vsSource = vsSource.replace(
+          /^(\s*)(vec[234]|ivec[234]|uvec[234]|float|int|uint)\s+(\w+)\s*=\s*((?:intBitsToFloat|uintBitsToFloat|floatBitsToInt|floatBitsToUint)\s*\([^;]+\))\s*;/gm,
+          (_, indent, ty, name, expr) => {
+            hoistedInits.push(`${name} = ${expr};`);
+            return `${indent}${ty} ${name};`;
+          }
+        );
+        if (hoistedInits.length > 0) {
+          vsSource = vsSource.replace(/void\s+main\s*\(\s*\)\s*\{/, m => `${m}\n${hoistedInits.join('\n')}\n`);
+        }
+        const res = this.#compileProgramWasm(vsSource, fs.source);
         if (!res.ok) {
           p.linked = false;
           p.log = res.error || 'glsl2wgsl failed';
           console.warn('vmia: WebGPUGl shader link failed:', p.log);
           return;
         }
-        p.vsModule = this.#device.createShaderModule({code: res.vs_wgsl});
+        // Align OpenGL FBO NDC Y-axis (+1 = top = row H-1) with WebGPU render targets (+1 = row 0)
+        // so multi-pass FBO rendering and texture sampling match OpenGL's bottom-left convention.
+        const vsWgsl = res.vs_wgsl.replace(
+          'gl_Position.z = gl_Position.z * 0.5 + gl_Position.w * 0.5;',
+          'gl_Position.y = -gl_Position.y;\n    gl_Position.z = gl_Position.z * 0.5 + gl_Position.w * 0.5;'
+        );
+        p.vsModule = this.#device.createShaderModule({code: vsWgsl});
         p.fsModule = this.#device.createShaderModule({code: res.fs_wgsl});
         p.vsUboSize = res.vs_ubo_size || 0;
         p.fsUboSize = res.fs_ubo_size || 0;

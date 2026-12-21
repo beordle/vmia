@@ -12,8 +12,8 @@
 enum {
     NOMMU_BACKING_LASTING = 1,
     NOMMU_BACKING_OBJECT = 2,
-    IMAGE_OBJ_CACHE_MAX = 256,
-    IMAGE_OBJ_FILE_MAX = 64u << 20,
+    IMAGE_OBJ_CACHE_MAX = 512,
+    IMAGE_OBJ_FILE_MAX = 256u << 20,
 };
 
 typedef struct {
@@ -87,6 +87,22 @@ static WasmObject *imagefs_shared_object(const GuestFdResource *file, uint64_t *
     kernel_mutex_unlock(&image_obj_lock);
     host_memory_close(handle);
     return NULL;
+}
+
+int nommu_imagefs_is_lasting(const void *ptr, uint64_t length) {
+    if (!ptr) return 0;
+    const unsigned char *at = (const unsigned char *)ptr;
+    kernel_mutex_lock(&image_obj_lock);
+    for (size_t i = 0; i < image_obj_count; ++i) {
+        const WasmObject *obj = image_obj_cache[i].object;
+        if (obj && obj->bytes && at >= obj->bytes && at <= obj->bytes + image_obj_cache[i].size &&
+            length <= (uint64_t)(obj->bytes + image_obj_cache[i].size - at)) {
+            kernel_mutex_unlock(&image_obj_lock);
+            return 1;
+        }
+    }
+    kernel_mutex_unlock(&image_obj_lock);
+    return 0;
 }
 
 typedef struct {

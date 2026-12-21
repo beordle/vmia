@@ -1455,8 +1455,8 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
                        !strcmp(iface, "xdg_toplevel_icon_manager_v1")) {
                 obj_add(c, new_id, OBJ_TOPLEVEL_ICON_MGR, 1, NULL);
                 WlMsg m;
-                msg_begin(&m, new_id, 1); msg_i32(&m, 32); client_send(c, &m); // icon_size(32)
-                msg_begin(&m, new_id, 0); client_send(c, &m);                  // done()
+                msg_begin(&m, new_id, 0); msg_i32(&m, 32); client_send(c, &m); // icon_size(32)
+                msg_begin(&m, new_id, 1); client_send(c, &m);                  // done()
             } else if (name == GLOBAL_IDLE_INHIBIT && ver == 1 &&
                        !strcmp(iface, "zwp_idle_inhibit_manager_v1")) {
                 obj_add(c, new_id, OBJ_IDLE_INHIBIT_MGR, 1, NULL);

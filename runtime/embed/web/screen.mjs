@@ -45,7 +45,7 @@ struct Out { @builtin(position) position: vec4f, @location(0) uv: vec2f };
   let corner = vec2f(f32(index & 1u), f32(index >> 1u));
   var out: Out;
   out.position = vec4f(rect.at.xy + corner * rect.at.zw, 0.0, 1.0);
-  out.uv = corner;
+  out.uv = vec2f(corner.x, select(corner.y, 1.0 - corner.y, rect.opaque.y > 0.5));
   return out;
 }
 @fragment fn fragment(in: Out) -> @location(0) vec4f {
@@ -142,7 +142,7 @@ async function webgpuScreen(canvas) {
         device.queue.writeTexture({texture: entry.texture}, pixels, {bytesPerRow: stride, rowsPerImage: height}, [width, height]);
       }
     },
-    presentGpuTexture(id, texture, width, height, alpha) {
+    presentGpuTexture(id, texture, width, height, alpha, flipY = false) {
       let entry = textures.get(id);
       if (!entry || entry.texture !== texture) {
         if (entry?.owned) entry.texture.destroy();
@@ -150,12 +150,13 @@ async function webgpuScreen(canvas) {
         const group = device.createBindGroup({layout: pipeline.getBindGroupLayout(0), entries: [
           {binding: 0, resource: {buffer: uniform}}, {binding: 1, resource: texture.createView()}, {binding: 2, resource: sampler},
         ]});
-        entry = {texture, uniform, group, width, height, owned: false, isCanvas: false};
+        entry = {texture, uniform, group, width, height, owned: false, isCanvas: false, flipY: Boolean(flipY)};
         textures.set(id, entry);
       }
       entry.width = width;
       entry.height = height;
       entry.alpha = alpha;
+      entry.flipY = Boolean(flipY);
     },
     presentGpuCanvas(id, sourceCanvas, width, height, alpha) {
       let entry = textures.get(id);
@@ -198,7 +199,7 @@ async function webgpuScreen(canvas) {
         ubuf[2] = (2 * window.width) / width;
         ubuf[3] = (-2 * window.height) / height;
         ubuf[4] = entry.alpha ? 0 : 1;
-        ubuf[5] = 0; ubuf[6] = 0; ubuf[7] = 0;
+        ubuf[5] = entry.flipY ? 1 : 0; ubuf[6] = 0; ubuf[7] = 0;
         device.queue.writeBuffer(entry.uniform, 0, ubuf);
         pass.setBindGroup(0, entry.group);
         pass.draw(4);
