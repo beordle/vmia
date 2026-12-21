@@ -61,6 +61,7 @@ const TRANSLATOR_POOL_SIZE = Math.min(3, Math.max(1, (navigator.hardwareConcurre
 // worker that ends gives the browser all of it back, and the next request starts another (the
 // compiled vmia.wasm is shared; its instance is made again in a few milliseconds).
 const TRANSLATOR_IDLE_MS = 10000;
+const TRANSLATOR_MAX_REQS = 16; // also recycle under continuous load so its wasm memory cannot grow unboundedly
 
 // The root file system, read as it comes from the start (so the download never waits for
 // vmia.wasm) and given to the instance chunk by chunk once it is there (Vmia.imageFrom): no copy

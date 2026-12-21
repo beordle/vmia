@@ -6,7 +6,7 @@ const MAX_SEC = Number(process.argv[3] || 90);
 const browser = await chromium.launch({
   channel: 'chrome',
   headless: true,
-  args: ['--enable-unsafe-webgpu', '--ignore-gpu-blocklist'],
+  args: ['--enable-unsafe-webgpu', '--ignore-gpu-blocklist', '--disable-dev-shm-usage'],
 });
 const context = await browser.newContext({ viewport: { width: 800, height: 600 } });
 const page = await context.newPage();
@@ -45,24 +45,27 @@ page.on('pageerror', err => { gpuErrors++; console.log(`[PAGEERROR] ${err}`); })
 
 await page.goto(URL, { waitUntil: 'domcontentloaded' });
 const start = Date.now();
-let prevLen = 0;
 let summary = null;
+let tailBuf = '';
 
 while ((Date.now() - start) / 1000 < MAX_SEC) {
   await page.waitForTimeout(500);
-  const log = await page.evaluate(() => window.__vmiaLog || '');
-  if (log.length > prevLen) {
-    const chunk = log.slice(prevLen);
-    prevLen = log.length;
+  const chunk = await page.evaluate(() => {
+    const s = window.__vmiaLog || '';
+    window.__vmiaLog = '';
+    return s;
+  });
+  if (chunk.length > 0) {
     process.stdout.write(chunk);
+    tailBuf = (tailBuf + chunk).slice(-4096);
   }
-  const sm = log.match(/\[PROBE SUMMARY\] PASS=(\d+) FAIL=(\d+) TOTAL=(\d+)/);
+  const sm = tailBuf.match(/\[PROBE SUMMARY\] PASS=(\d+) FAIL=(\d+) TOTAL=(\d+)/);
   if (sm) {
     summary = { pass: Number(sm[1]), fail: Number(sm[2]), total: Number(sm[3]) };
     await page.waitForTimeout(500);
     break;
   }
-  if (log.includes('[WORKER EXIT') || log.includes('[WORKER FATAL')) break;
+  if (tailBuf.includes('[WORKER EXIT') || tailBuf.includes('[WORKER FATAL')) break;
 }
 
 const elapsed = ((Date.now() - start) / 1000).toFixed(1);
