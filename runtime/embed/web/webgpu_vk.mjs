@@ -1063,7 +1063,12 @@ export class WebGPUVk {
       addressModeV: a(addrV),
       addressModeW: a(addrW),
     };
-    if ((minFilter & (1 << 24)) !== 0) {
+    if ((addrV & (1 << 24)) !== 0) {
+      const lodMin = ((addrU >>> 16) & 0xFFFF) / 256.0;
+      const lodMax = ((addrV >>> 8) & 0xFFFF) / 256.0;
+      baseDesc.lodMinClamp = lodMin;
+      baseDesc.lodMaxClamp = Math.max(lodMin, lodMax);
+    } else if ((minFilter & (1 << 24)) !== 0) {
       const lodScale = (minFilter & (1 << 26)) !== 0 ? 0.25 : 1.0;
       const lodMin = ((minFilter >>> 8) & 0xFF) * lodScale;
       const lodMax = ((minFilter >>> 16) & 0xFF) * lodScale;

@@ -3493,15 +3493,18 @@ static VkResult vkCreateSampler_impl(VmiaDevice *d, const void *ci_raw, const vo
         float min_lod = 0.0f, max_lod = 32.0f;
         vk_memcpy(&min_lod, ci + off_mag + 44, 4);
         vk_memcpy(&max_lod, ci + off_mag + 48, 4);
-        // Encode minLod/maxLod in 1/4-LOD fixed-point (0..255 => 0.00..63.75) so Vulkan's
-        // canonical maxLod = 0.25f (used to disable mipmapping while preserving minFilter vs
-        // magFilter selection) does not round down to 0.0.
+        // Encode minLod/maxLod both in legacy 1/4-LOD 8-bit fields (min) and high-precision
+        // 1/256-LOD 16-bit fields in au[31:16] and av[23:8] (signaled by av bit 24) so fractional
+        // LOD clamps like 0.1f, 0.2f, 0.7f, 1.3f, 2.7f preserve trilinear mip-blend accuracy.
         uint32_t min_lod_u = min_lod <= 0.0f ? 0u : (min_lod >= 63.75f ? 255u : (uint32_t)(min_lod * 4.0f + 0.5f));
         uint32_t max_lod_u = max_lod <= 0.0f ? 0u : (max_lod >= 63.75f ? 255u : (uint32_t)(max_lod * 4.0f + 0.5f));
+        uint32_t min_lod_16 = min_lod <= 0.0f ? 0u : (min_lod >= 255.0f ? 65280u : (uint32_t)(min_lod * 256.0f + 0.5f));
+        uint32_t max_lod_16 = max_lod <= 0.0f ? 0u : (max_lod >= 255.0f ? 65280u : (uint32_t)(max_lod * 256.0f + 0.5f));
         uint32_t aniso_u = aniso_en ? (max_aniso <= 1.0f ? 1u : (max_aniso >= 16.0f ? 16u : (uint32_t)(max_aniso + 0.5f))) : 0u;
         mag = (mag & 0xFu) | (cmp_en ? (1u << 8) : 0u) | ((cmp_op & 0xFu) << 12) | ((aniso_u & 0xFFu) << 16);
         min = (min & 0xFu) | ((mip & 0xFu) << 4) | ((min_lod_u & 0xFFu) << 8) | ((max_lod_u & 0xFFu) << 16) | (1u << 24) | (1u << 25) | (1u << 26);
-        au = (au & 0xFFu) | ((aw & 0xFFu) << 8);
+        au = (au & 0xFFu) | ((aw & 0xFFu) << 8) | ((min_lod_16 & 0xFFFFu) << 16);
+        av = (av & 0xFFu) | ((max_lod_16 & 0xFFFFu) << 8) | (1u << 24);
     }
     unsigned char *p = transport_begin(&d->inst->transport, VK_OP_CREATE_SAMPLER, 20);
     if (p) {
