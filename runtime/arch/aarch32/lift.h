@@ -37,7 +37,21 @@ static inline unsigned aarch32_key_itstate(uint64_t key) { return (unsigned)(key
 // helpers (arch/aarch32/cpu_state.c).
 enum {
     AARCH32_HELPER_DSP = 0, // aarch32_dsp_op: a, b, c = operation | GE << 8 | its field << 16
+    // 1, 2, 3: AArch64's AARCH64_HELPER_FP_OP, _SIMD_OP and _CRC32, under their own numbers: VFP's
+    // arithmetic is AArch64's scalar floating point, as FPSCR's controls are FPCR's.
+    AARCH32_HELPER_NEON = 4, // an AArch64 word (a) under Advanced SIMD's "standard FPSCR value"
+    AARCH32_HELPER_VCVT,     // a = a value, b = AARCH32_VCVT_*: VFP's conversions to and from integers
     AARCH32_HELPER_COUNT,
+};
+// AARCH32_HELPER_VCVT's b: the direction, the float's size, the integer's (16 or 32 bits) and
+// signedness, the fraction bits (fixed point) and the rounding (aarch64_fp_to_fixed's).
+enum {
+    AARCH32_VCVT_TO_INT = 1u << 0,
+    AARCH32_VCVT_DOUBLE = 1u << 1,
+    AARCH32_VCVT_UNSIGNED = 1u << 2,
+    AARCH32_VCVT_INT16 = 1u << 3,
+    AARCH32_VCVT_FBITS_SHIFT = 8,    // 8 bits
+    AARCH32_VCVT_ROUNDING_SHIFT = 16, // 3 bits
 };
 extern const IrHelper *const aarch32_ir_helpers[AARCH32_HELPER_COUNT];
 extern const IrGuest aarch32_ir_guest;
@@ -48,11 +62,11 @@ struct IrExit;
 // code and address in exit_info), with AArch32's alignment faults and instruction addresses.
 int aarch32_cpu_exit(struct AArch64CpuState *s, const struct IrExit *e);
 
-// AT_HWCAP of an AArch32 program (arm64's compat hwcaps): what this front end executes. Not VFP or
-// NEON (they are SIGILL yet), so a program takes its soft-float or integer paths. AT_HWCAP2 is 0
-// (no AES, SHA, CRC32 yet). AT_PLATFORM is AARCH32_PLATFORM, arm64's COMPAT_ELF_PLATFORM.
+// AT_HWCAP and AT_HWCAP2 of an AArch32 program (arm64's compat hwcaps): what this front end executes.
+// AT_PLATFORM is AARCH32_PLATFORM, arm64's COMPAT_ELF_PLATFORM.
 #define AARCH32_PLATFORM "v8l"
 uint64_t aarch32_hwcap(void);
+uint64_t aarch32_hwcap2(void);
 
 // Lifts the block at key `pc`. Bytes come from `src` by address (no T bit). Options as AArch64's:
 // max_insns (0: AARCH64_LIFT_MAX_INSNS) and no_optimize; superblock and stop_at_call are ignored.

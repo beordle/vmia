@@ -111,12 +111,16 @@ int a32_alu_write_pc(A32Lift *L, IrValue target) {
     return L->thumb ? a32_branch_write_pc(L, target) : a32_bx(L, target, IR_HINT_NONE);
 }
 
+// An UNDEFINED encoding whose condition fails goes on as a NOP, as qemu-arm has it (it tests the
+// condition before it decodes; the architecture allows either).
 int a32_undefined(A32Lift *L) {
+    a32_skip_unless(L);
     ir_term_trap(B, IR_TRAP_ILLEGAL, L->key, L->word);
     return A32_ENDED;
 }
 
 int a32_unimplemented(A32Lift *L) {
+    a32_skip_unless(L);
     ir_term_trap(B, IR_TRAP_UNIMPLEMENTED, L->key, L->word);
     return A32_ENDED;
 }
@@ -504,9 +508,11 @@ int a32_msr(A32Lift *L, int nzcvq, int g, IrValue value) {
 // ---- Memory -------------------------------------------------------------------------------------------
 
 static unsigned mem_flags(unsigned rn) { return rn == 13 ? IR_MEM_STACK : 0u; }
+unsigned a32_mem_flags(unsigned rn) { return mem_flags(rn); }
 
 // The base register's value for an address: PC is Align(PC, 4) there (literal loads, ADR).
 static IrValue base_value(A32Lift *L, unsigned rn) { return rn == 15 ? a32_pc_align(L) : a32_rd(L, rn); }
+IrValue a32_base(A32Lift *L, unsigned rn) { return base_value(L, rn); }
 
 // LoadWritePC: interworking, as BX; a load from the stack is a return.
 static int load_write_pc(A32Lift *L, IrValue v, unsigned rn) {
@@ -543,9 +549,10 @@ int a32_ls(A32Lift *L, int load, unsigned size, int sign, unsigned rt, unsigned 
 // with IR_MEM_ALIGNED (IR_FAULT_GENERAL); a store of several words, which cannot, leaves with
 // IR_TRAP_GENERAL first (info 0: an EXIT_IF's is a constant). The engine makes SIGBUS
 // (BUS_ADRALN) of both.
-static void check_word_aligned(A32Lift *L, IrValue address) {
-    ir_exit_if(B, ir_cmp(B, IR_NE, ir_bin(B, IR_AND, address, c64(L, 3)), c64(L, 0)), IR_TRAP_GENERAL, 0);
+void a32_check_aligned(A32Lift *L, IrValue address, uint32_t mask) {
+    ir_exit_if(B, ir_cmp(B, IR_NE, ir_bin(B, IR_AND, address, c64(L, mask)), c64(L, 0)), IR_TRAP_GENERAL, 0);
 }
+static void check_word_aligned(A32Lift *L, IrValue address) { a32_check_aligned(L, address, 3); }
 
 int a32_ls_dual(A32Lift *L, int load, unsigned rt, unsigned rt2, unsigned rn, IrValue offset, int add, int index,
                 int wback) {
@@ -646,6 +653,14 @@ int a32_strex(A32Lift *L, unsigned size, unsigned rd, unsigned rt, unsigned rt2,
     IrValue ok = bin(L, IR_AND, armed, ir_cmp(B, IR_EQ, old, expected));
     ir_put(B, AARCH64_SLOT_EXCL_SIZE, a32_c32(L, 0));
     a32_wr_reg(L, rd, bini(L, IR_XOR, ok, 1));
+    return A32_NEXT;
+}
+
+int a32_crc32(A32Lift *L, unsigned sz, unsigned c, unsigned rd, unsigned rn, unsigned rm) {
+    if (sz == 3 || rd == 15 || rn == 15 || rm == 15) return a32_undefined(L);
+    IrValue crc = ir_conv(L->b, IR_ZEXT, IR_I64, a32_rd(L, rn)), data = ir_conv(L->b, IR_ZEXT, IR_I64, a32_rd(L, rm));
+    IrValue v = ir_call(L->b, &aarch64_helper_crc32, IR_I64, crc, data, ir_const(L->b, IR_I64, sz | c << 2));
+    a32_wr_reg(L, rd, ir_conv(L->b, IR_TRUNC, IR_I32, v));
     return A32_NEXT;
 }
 

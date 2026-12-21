@@ -113,6 +113,9 @@ static int misc(A32Lift *L, uint32_t insn) {
             return A32_ENDED;
         }
         return a32_undefined(L);
+    case 4: // CRC32{C}<B,H,W> Rd, Rn, Rm
+        if (F(11, 10) || BIT(8)) return a32_undefined(L);
+        return a32_crc32(L, op, BIT(9), rd, F(19, 16), rm);
     case 5: { // QADD, QSUB, QDADD, QDSUB: Rd, Rm, Rn
         static const unsigned ops[] = {A32_DSP_QADD, A32_DSP_QSUB, A32_DSP_QDADD, A32_DSP_QDSUB};
         return a32_dsp(L, ops[op], rd, a32_rd(L, rm), a32_rd(L, F(19, 16)), 0);
@@ -229,7 +232,7 @@ static int media(A32Lift *L, uint32_t insn) {
 static int coprocessor(A32Lift *L, uint32_t insn) {
     if (F(27, 24) == 15) return a32_svc(L);
     unsigned coproc = F(11, 8);
-    if ((coproc & 0xeu) == 0xau) return a32_unimplemented(L); // VFP and its Advanced SIMD transfers
+    if ((coproc & 0xeu) == 0xau) return a32_lift_vfp(L, insn); // VFP and its Advanced SIMD transfers
     if (F(27, 24) == 14 && BIT(4) && coproc == 15)
         return a32_cp15(L, (int)BIT(20), F(15, 12), F(23, 21), F(19, 16), F(3, 0), F(7, 5));
     return a32_undefined(L); // MRRC (CNTVCT), LDC/STC, CDP and the other coprocessors
@@ -246,7 +249,10 @@ static int unconditional(A32Lift *L, uint32_t insn) {
         L->b->term.pc_false = L->next_key;
         return A32_ENDED;
     }
-    if (F(27, 25) == 1 || (F(27, 24) == 4 && !BIT(20))) return a32_unimplemented(L); // Advanced SIMD
+    if (F(27, 25) == 1) return a32_lift_neon(L, insn);                  // Advanced SIMD data processing
+    if (F(27, 24) == 4 && !BIT(20)) return a32_lift_neon_ls(L, insn);   // ... element or structure load/store
+    if (F(27, 24) == 14 && (F(11, 8) & 0xeu) == 0xau) return a32_lift_vfp(L, insn); // VSEL, VMAXNM, VRINT{A,N,P,M} ...
+    if ((insn & 0x0f700000u) == 0x04100000u) return A32_NEXT;     // unallocated memory hints: NOP
     if ((insn & 0x0ffffff0u) == 0x057ff010u) return a32_clrex(L); // CLREX (option ignored)
     if ((insn & 0x0ffffff0u) == 0x057ff040u) return a32_barrier(L, 1); // DSB
     if ((insn & 0x0ffffff0u) == 0x057ff050u) return A32_NEXT;           // DMB

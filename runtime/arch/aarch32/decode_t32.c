@@ -299,8 +299,9 @@ static int shifted_register(A32Lift *L, uint32_t hw1, uint32_t hw2) {
 
 static int coprocessor(A32Lift *L, uint32_t hw1, uint32_t hw2) {
     unsigned coproc = bits(hw2, 11, 8);
-    if ((hw1 & 0xef00u) == 0xef00u) return a32_unimplemented(L); // Advanced SIMD data processing
-    if ((coproc & 0xeu) == 0xau) return a32_unimplemented(L);    // VFP
+    if ((hw1 & 0xef00u) == 0xef00u) // Advanced SIMD data processing, as A32's (1111 001U)
+        return a32_lift_neon(L, 0xf2000000u | bit(hw1, 12) << 24 | (hw1 & 0xffu) << 16 | hw2);
+    if ((coproc & 0xeu) == 0xau) return a32_lift_vfp(L, hw1 << 16 | hw2); // VFP: A32's word, 111x for cond
     if ((hw1 & 0xff00u) == 0xee00u && bit(hw2, 4) && coproc == 15)
         return a32_cp15(L, (int)bit(hw1, 4), bits(hw2, 15, 12), bits(hw1, 7, 5), bits(hw1, 3, 0), bits(hw2, 3, 0),
                         bits(hw2, 7, 5));
@@ -434,6 +435,7 @@ static int data_processing_register(A32Lift *L, uint32_t hw1, uint32_t hw2) {
         if (k < 0 || f < 0) return a32_undefined(L);
         return a32_dsp(L, A32_DSP_PARALLEL + (unsigned)f * 8 + (unsigned)k, rd, a32_rd(L, rn), a32_rd(L, rm), 0);
     }
+    if ((op1 >> 1) == 6 && (op2 >> 2) == 2) return a32_crc32(L, op2 & 3u, op1 & 1u, rd, rn, rm); // CRC32{C}
     if ((op1 >> 2) == 2 && (op2 >> 2) == 2) { // miscellaneous
         unsigned a = bits(hw1, 5, 4), b = bits(hw2, 5, 4);
         switch (a) {
@@ -528,7 +530,8 @@ int a32_lift_thumb32(A32Lift *L, uint32_t hw1, uint32_t hw2) {
         if (bit(hw1, 8)) return a32_undefined(L);
         return load_store_single(L, hw1, hw2, 1, 4, 0);
     }
-    if ((op2 & 0x71u) == 0x10u) return a32_unimplemented(L); // Advanced SIMD element or structure load/store
+    if ((op2 & 0x71u) == 0x10u) // Advanced SIMD element or structure load/store, as A32's (1111 0100)
+        return a32_lift_neon_ls(L, 0xf4000000u | (hw1 & 0xffu) << 16 | hw2);
     if ((op2 & 0x70u) == 0x20u) return data_processing_register(L, hw1, hw2);
     if ((op2 & 0x78u) == 0x30u) return multiply32(L, hw1, hw2);
     if ((op2 & 0x78u) == 0x38u) return long_multiply(L, hw1, hw2);

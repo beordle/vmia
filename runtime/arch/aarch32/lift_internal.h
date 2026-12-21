@@ -132,6 +132,36 @@ int a32_clrex(A32Lift *L);
 int a32_barrier(A32Lift *L, int sync);
 // MRC/MCR p15: the thread ID registers and the CP15 barriers; the rest is UNDEFINED.
 int a32_cp15(A32Lift *L, int read, unsigned rt, unsigned opc1, unsigned crn, unsigned crm, unsigned opc2);
+// What an access with base register rn uses: R[rn], or Align(PC, 4) for 15; its IR_MEM_* flags.
+IrValue a32_base(A32Lift *L, unsigned rn);
+unsigned a32_mem_flags(unsigned rn);
+// Leaves the block with an alignment fault (IR_TRAP_GENERAL: SIGBUS, BUS_ADRALN) when the i64
+// address has any bit of `mask` set.
+void a32_check_aligned(A32Lift *L, IrValue address, uint32_t mask);
+
+// CRC32 (c 0), CRC32C (c 1) of the low 8 << sz bits of R[rm] onto R[rn] (AArch64's helper).
+int a32_crc32(A32Lift *L, unsigned sz, unsigned c, unsigned rd, unsigned rn, unsigned rm);
+
+// ---- VFP and Advanced SIMD (vfp.c, neon.c; refactor/58-aarch32.md section 3.5) ----
+// The extension registers are AArch64's: D(2n) and D(2n+1) are the low and high halves of V(n),
+// S(2n) and S(2n+1) the words of D(n), Q(n) is V(n). V16..V31 hold nothing of AArch32's: they are
+// where AArch64's instructions, which compute what AArch32's do, find operands that are not where
+// AArch64 has them (a D or S register), and leave such results.
+static inline uint32_t a32_slot_s(unsigned s) { return AARCH64_SLOT_VREG(s >> 2) + 4u * (s & 3u); }
+static inline uint32_t a32_slot_d(unsigned d) { return AARCH64_SLOT_VREG(d >> 1) + 8u * (d & 1u); }
+enum { A32_V_D = 16, A32_V_N, A32_V_M, A32_V_T, A32_V_T2 };
+// The words AArch64's floating-point instructions take for the scratch registers above, executed as
+// VFP executes (FPSCR's controls are FPCR's): 0, or A32_ENDED if the word is not one AArch64 executes.
+int a32_fp_word(A32Lift *L, uint32_t word);
+
+// Coprocessor 10 and 11: VFP, the moves between core and extension registers, their loads and
+// stores; a word in the A32 form (T32's 32-bit encodings are the same word, with 1110 or 1111 at
+// the top). The condition is L's.
+int a32_lift_vfp(A32Lift *L, uint32_t insn);
+// Advanced SIMD data processing (A32's 1111 001U; T32's 111U 1111 is the same with U moved), and
+// element and structure loads and stores (A32's 1111 0100; T32's 1111 1001).
+int a32_lift_neon(A32Lift *L, uint32_t insn);
+int a32_lift_neon_ls(A32Lift *L, uint32_t insn);
 
 // The decoders: one instruction at L (A32Lift filled in but cond).
 int a32_lift_arm(A32Lift *L, uint32_t insn);

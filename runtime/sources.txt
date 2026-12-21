@@ -561,6 +561,8 @@ arch/aarch32/lift.c
 arch/aarch32/decode_a32.c
 arch/aarch32/decode_t32.c
 arch/aarch32/guest.c
+arch/aarch32/vfp.c
+arch/aarch32/neon.c
 
 # Berkeley SoftFloat 3e, the part the x87 and SSE use (refactor/37-ir.md, "x87", "SSE"): the 80-bit
 # extended format, binary128 for the transcendental functions, binary32 and binary64 for SSE, and

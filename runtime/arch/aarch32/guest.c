@@ -1,6 +1,7 @@
 // The AArch32 guest's IR description and helpers (lift.h): AArch64CpuState under AArch32's names.
 
 #include "lift.h"
+#include "../aarch64/advsimd.h"
 #include "../aarch64/cpu_state.h"
 
 static const char *slot_name(uint32_t offset) {
@@ -143,9 +144,65 @@ static uint64_t helper_dsp(void *state, uint64_t a, uint64_t b, uint64_t c) {
 
 static const IrHelper helper_dsp_def = {"aarch32_dsp", helper_dsp, 0, AARCH32_HELPER_DSP, 1};
 
+// ---- VFP and Advanced SIMD -------------------------------------------------------------------------
+// What they compute is AArch64's (arch/aarch64/advsimd.c): an instruction is lifted as the AArch64
+// words that compute it (refactor/58-aarch32.md section 3.5). Advanced SIMD differs from VFP and from
+// AArch64 in one thing: it ignores FPSCR's controls but AHP and FZ16, and computes with the "standard
+// FPSCR value" (ARM DDI 0487, StandardFPSCRValue: flush to zero, default NaN, round to nearest, no
+// trap enabled). FPSCR's controls are FPCR's (and its status bits FPSR's), so the helper executes the
+// word with FPCR set so, then puts it back.
+enum { FPCR_AHP = 1u << 26, FPCR_DN = 1u << 25, FPCR_FZ = 1u << 24, FPCR_FZ16 = 1u << 19 };
+
+static uint64_t helper_neon(void *state, uint64_t insn, uint64_t b, uint64_t c) {
+    (void)b;
+    (void)c;
+    AArch64CpuState *s = state;
+    uint32_t fpcr = s->fpcr;
+    s->fpcr = (fpcr & (FPCR_AHP | FPCR_FZ16)) | FPCR_DN | FPCR_FZ;
+    int r = aarch64_advsimd_exec(s, (uint32_t)insn);
+    s->fpcr = fpcr;
+    return (uint64_t)r;
+}
+
+// VFP's conversions between floating point and (fixed-point) integers of 16 and 32 bits.
+static uint64_t helper_vcvt(void *state, uint64_t v, uint64_t how, uint64_t c) {
+    (void)c;
+    unsigned esz = (how & AARCH32_VCVT_DOUBLE) ? 8u : 4u, bits = (how & AARCH32_VCVT_INT16) ? 16u : 32u;
+    unsigned fbits = (unsigned)(how >> AARCH32_VCVT_FBITS_SHIFT) & 0xffu;
+    int is_unsigned = (how & AARCH32_VCVT_UNSIGNED) != 0;
+    if (how & AARCH32_VCVT_TO_INT)
+        return aarch64_fp_to_fixed(state, v, esz, bits, fbits, is_unsigned,
+                                   (unsigned)(how >> AARCH32_VCVT_ROUNDING_SHIFT) & 7u);
+    return aarch64_fixed_to_fp(state, v, bits, fbits, is_unsigned, esz, (unsigned)(how >> AARCH32_VCVT_ROUNDING_SHIFT) & 7u);
+}
+
+static const IrHelper helper_neon_def = {"aarch32_neon", helper_neon, IR_HELPER_READS_STATE | IR_HELPER_WRITES_STATE,
+                                         AARCH32_HELPER_NEON, 1};
+static const IrHelper helper_vcvt_def = {"aarch32_vcvt", helper_vcvt, IR_HELPER_READS_STATE | IR_HELPER_WRITES_STATE,
+                                         AARCH32_HELPER_VCVT, 1};
+
+_Static_assert(AARCH64_HELPER_FP_OP == 1 && AARCH64_HELPER_SIMD_OP == 2 && AARCH64_HELPER_CRC32 == 3,
+               "AArch32's table keeps AArch64's helpers under their numbers");
 const IrHelper *const aarch32_ir_helpers[AARCH32_HELPER_COUNT] = {
     [AARCH32_HELPER_DSP] = &helper_dsp_def,
+    [AARCH64_HELPER_FP_OP] = &aarch64_helper_fp_op,
+    [AARCH64_HELPER_SIMD_OP] = &aarch64_helper_simd_op,
+    [AARCH64_HELPER_CRC32] = &aarch64_helper_crc32,
+    [AARCH32_HELPER_NEON] = &helper_neon_def,
+    [AARCH32_HELPER_VCVT] = &helper_vcvt_def,
 };
+
+// A call of the Advanced SIMD helper a back end may make itself: AArch64's lowering of the word
+// (aarch64_simd_call), whose guard on FPCR is moot here: the standard FPSCR value rounds to nearest,
+// and its FZ and DN change nothing for the operands and results the lowering's own guard lets through
+// (no NaN, no subnormal), but for the maximum and minimum, which AArch64 lowers without excluding
+// subnormal operands (they need FZ clear): those stay calls.
+static int simd_call(uint16_t id, uint64_t a, uint64_t b, uint64_t c, IrSimdCall *out) {
+    if (id != AARCH32_HELPER_NEON || !aarch64_simd_call(AARCH64_HELPER_SIMD_OP, a, b, c, out)) return 0;
+    if (out->op == IR_SIMD_MIN || out->op == IR_SIMD_MAX) return 0;
+    if (out->op != IR_SIMD_SHA256) out->mask = 0, out->expected = 0;
+    return 1;
+}
 
 const IrGuest aarch32_ir_guest = {
     .name = "aarch32",
@@ -158,6 +215,7 @@ const IrGuest aarch32_ir_guest = {
     .flags_size = 4u * sizeof(uint32_t),
     .helpers = aarch32_ir_helpers,
     .helper_count = AARCH32_HELPER_COUNT,
+    .simd_call = simd_call,
     .pinned_offsets = {AARCH64_SLOT_X(0), AARCH64_SLOT_X(1), AARCH64_SLOT_X(14), AARCH64_SLOT_X(13)},
     .pinned_count = 4,
     .stack_offsets = {AARCH64_SLOT_X(13)},
@@ -186,8 +244,17 @@ int aarch32_cpu_exit(AArch64CpuState *s, const IrExit *e) {
 }
 
 uint64_t aarch32_hwcap(void) {
-    // HALF, THUMB, FAST_MULT, EDSP, TLS, IDIVA, IDIVT, LPAE: arm64's COMPAT_ELF_HWCAP_DEFAULT.
-    enum { HALF = 1u << 1, THUMB = 1u << 2, FAST_MULT = 1u << 4, EDSP = 1u << 7, TLS = 1u << 15,
-           IDIVA = 1u << 17, IDIVT = 1u << 18, LPAE = 1u << 20 };
-    return HALF | THUMB | FAST_MULT | EDSP | TLS | IDIVA | IDIVT | LPAE;
+    // HALF, THUMB, FAST_MULT, EDSP, TLS, IDIVA, IDIVT, LPAE: arm64's COMPAT_ELF_HWCAP_DEFAULT; VFP,
+    // VFPv3, VFPv4, NEON, VFPD32: what arm64 adds for a core with floating point and Advanced SIMD
+    // (vfp.c, neon.c).
+    enum { HALF = 1u << 1, THUMB = 1u << 2, FAST_MULT = 1u << 4, VFP = 1u << 6, EDSP = 1u << 7, NEON = 1u << 12,
+           VFPv3 = 1u << 13, TLS = 1u << 15, VFPv4 = 1u << 16, IDIVA = 1u << 17, IDIVT = 1u << 18,
+           VFPD32 = 1u << 19, LPAE = 1u << 20 };
+    return HALF | THUMB | FAST_MULT | VFP | EDSP | NEON | VFPv3 | TLS | VFPv4 | IDIVA | IDIVT | VFPD32 | LPAE;
+}
+
+uint64_t aarch32_hwcap2(void) {
+    // The Cryptographic Extension (AES, VMULL.P64, SHA1, SHA256) and CRC32 (neon.c, lift.c).
+    enum { AES = 1u << 0, PMULL = 1u << 1, SHA1 = 1u << 2, SHA2 = 1u << 3, CRC32 = 1u << 4 };
+    return AES | PMULL | SHA1 | SHA2 | CRC32;
 }

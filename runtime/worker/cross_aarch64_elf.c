@@ -244,7 +244,7 @@ int cross_aarch64_configure_process(KernelProcess *process, GuestMachine program
 
 void cross_aarch64_auxv(const KernelProcess *process, const GuestCpuModel *cpu, GuestCpuAux *out) {
     if (process->abi && process->abi->machine == GUEST_ARM)
-        *out = (GuestCpuAux){.hwcap = aarch32_hwcap(), .platform = AARCH32_PLATFORM};
+        *out = (GuestCpuAux){.hwcap = aarch32_hwcap(), .hwcap2 = aarch32_hwcap2(), .platform = AARCH32_PLATFORM};
     else
         guest_cpu_auxv(cpu, out);
 }
