@@ -308,3 +308,152 @@ size_t darwin_secinitd_handle_xpc(KernelTask *task, const DarwinHost *darwin,
     darwin_xpc_end_container(&xw, root, 8u);
     return xw.overflow ? 0 : xw.pos;
 }
+
+static void cm_derive_uuid(const char *ident, uint64_t cls, uint8_t uuid[16]) {
+    uint64_t h1 = 0xcbf29ce484222325ull ^ cls;
+    uint64_t h2 = 0x9e3779b97f4a7c15ull ^ (cls * 0x100000001b3ull);
+    for (const unsigned char *p = (const unsigned char *)ident; p && *p; ++p) {
+        h1 = (h1 ^ *p) * 0x100000001b3ull;
+        h2 = (h2 ^ ((uint64_t)*p << 3)) * 0x100000001b3ull;
+    }
+    memcpy(uuid, &h1, 8u);
+    memcpy(uuid + 8u, &h2, 8u);
+    uuid[6] = (uint8_t)((uuid[6] & 0x0fu) | 0x40u);
+    uuid[8] = (uint8_t)((uuid[8] & 0x3fu) | 0x80u);
+}
+
+static void cm_read_first_str_in_array(const unsigned char *data, size_t end, size_t *pos,
+                                       char *out, size_t cap) {
+    if (*pos + 12u > end || darwin_xpc_rd_u32(data + *pos) != DARWIN_XPC_ARRAY) {
+        (void)darwin_xpc_skip_value(data, end, pos, 0);
+        return;
+    }
+    uint32_t byte_len = darwin_xpc_rd_u32(data + *pos + 4u);
+    uint32_t count = darwin_xpc_rd_u32(data + *pos + 8u);
+    if (byte_len < 4u || *pos + 8u + byte_len > end) {
+        *pos = end;
+        return;
+    }
+    size_t arr_end = *pos + 8u + byte_len;
+    size_t cur = *pos + 12u;
+    if (count > 0 && cur + 4u <= arr_end && darwin_xpc_rd_u32(data + cur) == DARWIN_XPC_STRING) {
+        (void)darwin_xpc_read_string(data, arr_end, &cur, out, cap);
+    }
+    *pos = arr_end;
+}
+
+static void cm_write_container_dict(DarwinXpcWriter *xw, const char *ident, const char *cpath,
+                                    uint64_t cls, uint64_t uid, const uint8_t uuid[16]) {
+    size_t d = darwin_xpc_begin_container(xw, DARWIN_XPC_DICTIONARY, 7u);
+    darwin_xpc_write_kv_str(xw, "ContainerPersonaUniqueString", "personal");
+    darwin_xpc_write_kv_uuid(xw, "ContainerUUID", uuid);
+    darwin_xpc_write_kv_str(xw, "ContainerUniquePathComponent", ident);
+    darwin_xpc_write_kv_str(xw, "ContainerIdentifier", ident);
+    darwin_xpc_write_kv_u64(xw, "ContainerClass", cls);
+    darwin_xpc_write_kv_u64(xw, "ContainerUID", uid);
+    darwin_xpc_write_key(xw, "ContainerMetadata");
+    size_t md = darwin_xpc_begin_container(xw, DARWIN_XPC_DICTIONARY, 3u);
+    darwin_xpc_write_kv_bool(xw, "ContainerMetadataExisted", 1);
+    darwin_xpc_write_kv_str(xw, "ContainerMetadataPath", cpath);
+    darwin_xpc_write_kv_bool(xw, "ContainerMetadataTransient", 0);
+    darwin_xpc_end_container(xw, md, 3u);
+    darwin_xpc_end_container(xw, d, 7u);
+}
+
+size_t darwin_containermanagerd_handle_xpc(KernelTask *task, const DarwinHost *darwin,
+                                           const char *home, const void *xpc_in, size_t xpc_len,
+                                           void *out_buf, size_t out_cap) {
+    uint32_t count = 0;
+    size_t pos = 0, end = 0;
+    if (!darwin_xpc_begin_read_root(xpc_in, xpc_len, &count, &pos, &end)) return 0;
+
+    const unsigned char *data = (const unsigned char *)xpc_in;
+    uint64_t command = 0;
+    uint64_t cls = 7u; // CONTAINER_CLASS_APP_GROUP default
+    char ident[160] = {0};
+    char keys_log[256] = {0};
+    size_t klen = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const char *key = darwin_xpc_read_key(data, end, &pos);
+        if (!key) break;
+        if (klen + strlen(key) + 2u < sizeof(keys_log)) {
+            if (klen) keys_log[klen++] = ',';
+            size_t kl = strlen(key);
+            memcpy(keys_log + klen, key, kl);
+            klen += kl;
+            keys_log[klen] = '\0';
+        }
+        if (strcmp(key, "Command") == 0) {
+            if (!darwin_xpc_read_u64(data, end, &pos, &command)) break;
+        } else if (strcmp(key, "Class") == 0 || strcmp(key, "ContainerClass") == 0) {
+            if (!darwin_xpc_read_u64(data, end, &pos, &cls)) break;
+        } else if (strcmp(key, "Identifier") == 0 || strcmp(key, "ContainerIdentifier") == 0) {
+            if (!darwin_xpc_read_string(data, end, &pos, ident, sizeof(ident))) break;
+        } else if (strcmp(key, "IdentifiersArray") == 0 || strcmp(key, "GroupIdentifiers") == 0) {
+            cm_read_first_str_in_array(data, end, &pos, ident, sizeof(ident));
+        } else {
+            if (!darwin_xpc_skip_value(data, end, &pos, 0)) break;
+        }
+    }
+
+    if (!ident[0] && task && task->process) {
+        rbs_lookup_bundle_id(task, task->process->pid, ident, sizeof(ident));
+    }
+    if (!ident[0]) snprintf(ident, sizeof(ident), "com.apple.app");
+
+    uint32_t audit[8] = {0};
+    darwin_audit_token(task, audit);
+    uint64_t uid = (uint64_t)audit[1];
+
+    const char *base_home = (home && home[0]) ? home : "/var/root";
+    char rel_path[256];
+    char cpath[384];
+    if (cls == 7u) {
+        snprintf(rel_path, sizeof(rel_path), "Library/Group Containers/%s", ident);
+    } else {
+        snprintf(rel_path, sizeof(rel_path), "Library/Containers/%s/Data", ident);
+    }
+    snprintf(cpath, sizeof(cpath), "%s/%s", base_home, rel_path);
+
+    if (darwin && darwin->trace_stderr && darwin->service_trace_enabled &&
+        darwin->service_trace_enabled()) {
+        char trace[512];
+        int tn = snprintf(trace, sizeof(trace),
+                          "vmia darwin-cm cmd=%llu cls=%llu id=%s path=%s keys=[%s]\n",
+                          (unsigned long long)command, (unsigned long long)cls,
+                          ident, cpath, keys_log);
+        if (tn > 0) darwin->trace_stderr(trace, (size_t)tn);
+    }
+
+    // Empty/connection-init message without Command expects no reply.
+    if (command == 0u && count == 0u) return 0;
+
+    uint8_t uuid[16];
+    cm_derive_uuid(ident, cls, uuid);
+
+    DarwinXpcWriter xw = {.buf = (unsigned char *)out_buf, .cap = out_cap};
+    darwin_xpc_write_header(&xw);
+    size_t root = darwin_xpc_begin_container(&xw, DARWIN_XPC_DICTIONARY, 12u);
+    darwin_xpc_write_kv_str(&xw, "ContainerPersonaUniqueString", "personal");
+    darwin_xpc_write_kv_uuid(&xw, "ContainerUUID", uuid);
+    darwin_xpc_write_kv_str(&xw, "ContainerUniquePathComponent", ident);
+    darwin_xpc_write_kv_str(&xw, "ContainerIdentifier", ident);
+    darwin_xpc_write_kv_u64(&xw, "ContainerClass", cls);
+    darwin_xpc_write_kv_u64(&xw, "ContainerUID", uid);
+    darwin_xpc_write_key(&xw, "ContainerMetadata");
+    size_t md = darwin_xpc_begin_container(&xw, DARWIN_XPC_DICTIONARY, 3u);
+    darwin_xpc_write_kv_bool(&xw, "ContainerMetadataExisted", 1);
+    darwin_xpc_write_kv_str(&xw, "ContainerMetadataPath", cpath);
+    darwin_xpc_write_kv_bool(&xw, "ContainerMetadataTransient", 0);
+    darwin_xpc_end_container(&xw, md, 3u);
+    darwin_xpc_write_kv_str(&xw, "ReplyPath", cpath);
+    darwin_xpc_write_kv_str(&xw, "ReplyRelativePath", rel_path);
+    darwin_xpc_write_kv_bool(&xw, "ReplyExisted", 1);
+    darwin_xpc_write_kv_bool(&xw, "ReplyCacheable", 1);
+    darwin_xpc_write_key(&xw, "ReplyContainersArray");
+    size_t arr = darwin_xpc_begin_container(&xw, DARWIN_XPC_ARRAY, 1u);
+    cm_write_container_dict(&xw, ident, cpath, cls, uid, uuid);
+    darwin_xpc_end_container(&xw, arr, 1u);
+    darwin_xpc_end_container(&xw, root, 12u);
+    return xw.overflow ? 0 : xw.pos;
+}

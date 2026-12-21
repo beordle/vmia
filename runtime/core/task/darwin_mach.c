@@ -5061,6 +5061,11 @@ int darwin_mach_rpc(KernelTask *task, const DarwinHost *darwin, const uint64_t a
          ((options & 3) == 3 && reply && reply->kind == DARWIN_PORT_RECEIVE && local == receive)))
         return darwin_secinitd_rpc(task, darwin, server, send_address, receive_address, sent,
                                    capacity, bits, options, id, local, (uint32_t)args[7]);
+    if (server && server->kind == DARWIN_PORT_CONTAINERMANAGERD && server->send_refs &&
+        ((options & 3) == MACH_SEND ||
+         ((options & 3) == 3 && reply && reply->kind == DARWIN_PORT_RECEIVE && local == receive)))
+        return darwin_containermanagerd_rpc(task, darwin, server, send_address, receive_address, sent,
+                                            capacity, bits, options, id, local, (uint32_t)args[7]);
     if (server && server->kind == DARWIN_PORT_XPC_STUB && server->send_refs &&
         ((options & 3) == MACH_SEND ||
          ((options & 3) == 3 && reply && reply->kind == DARWIN_PORT_RECEIVE && local == receive)))
