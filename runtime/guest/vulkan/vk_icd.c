@@ -330,7 +330,7 @@ typedef struct {
 
 struct VmiaImage {
     uint32_t id;
-    uint32_t width, height, depth, is_3d, format, usage, tiling;
+    uint32_t width, height, depth, is_3d, mip_levels, array_layers, format, usage, tiling;
     int gpu_dirty;
     VmiaMemory *bound_mem;
     uint64_t bound_offset;
@@ -2903,6 +2903,8 @@ static VkResult vkCreateImage_impl(VmiaDevice *d, const void *ci_raw, const void
     img->height = h ? h : 1;
     img->depth = depth ? depth : 1;
     img->is_3d = (img_type == 2u) ? 1u : 0u;
+    img->mip_levels = mip_levels ? mip_levels : 1u;
+    img->array_layers = array_layers ? array_layers : 1u;
     img->format = fmt;
     img->usage = usage;
     img->tiling = tiling;
@@ -4117,9 +4119,11 @@ static void vkCmdClearColorImage_impl(VmiaCmdBuf *cb, VkHandle64 img_h, uint32_t
             vk_memcpy(&lvl_cnt, r + i * 20u + 8u, 4);
             vk_memcpy(&base_layer, r + i * 20u + 12u, 4);
             vk_memcpy(&lay_cnt, r + i * 20u + 16u, 4);
-            if (lvl_cnt == 0 || lvl_cnt == 0xFFFFFFFFu) lvl_cnt = 1;
+            if (lvl_cnt == 0xFFFFFFFFu) lvl_cnt = (base_mip < img->mip_levels) ? (img->mip_levels - base_mip) : 1u;
+            if (lvl_cnt == 0) lvl_cnt = 1u;
             if (lvl_cnt > 16u) lvl_cnt = 16u;
-            if (lay_cnt == 0 || lay_cnt == 0xFFFFFFFFu) lay_cnt = 1;
+            if (lay_cnt == 0xFFFFFFFFu) lay_cnt = (base_layer < img->array_layers) ? (img->array_layers - base_layer) : 1u;
+            if (lay_cnt == 0) lay_cnt = 1u;
             if (lay_cnt > 16u) lay_cnt = 16u;
         }
         for (uint32_t ml = 0; ml < lvl_cnt; ++ml) {
@@ -4145,24 +4149,29 @@ static void vkCmdClearDepthStencilImage_impl(VmiaCmdBuf *cb, VkHandle64 img_h, u
     uint32_t n = (cnt && ranges) ? cnt : 1u;
     const unsigned char *r = ranges;
     for (uint32_t i = 0; i < n; ++i) {
-        uint32_t base_mip = 0, lvl_cnt = 1, base_layer = 0, lay_cnt = 1;
+        uint32_t aspect = 6u, base_mip = 0, lvl_cnt = 1, base_layer = 0, lay_cnt = 1;
         if (cnt && ranges) {
+            vk_memcpy(&aspect, r + i * 20u + 0u, 4);
             vk_memcpy(&base_mip, r + i * 20u + 4u, 4);
             vk_memcpy(&lvl_cnt, r + i * 20u + 8u, 4);
             vk_memcpy(&base_layer, r + i * 20u + 12u, 4);
             vk_memcpy(&lay_cnt, r + i * 20u + 16u, 4);
-            if (lvl_cnt == 0 || lvl_cnt == 0xFFFFFFFFu) lvl_cnt = 1;
+            if (lvl_cnt == 0xFFFFFFFFu) lvl_cnt = (base_mip < img->mip_levels) ? (img->mip_levels - base_mip) : 1u;
+            if (lvl_cnt == 0) lvl_cnt = 1u;
             if (lvl_cnt > 16u) lvl_cnt = 16u;
-            if (lay_cnt == 0 || lay_cnt == 0xFFFFFFFFu) lay_cnt = 1;
+            if (lay_cnt == 0xFFFFFFFFu) lay_cnt = (base_layer < img->array_layers) ? (img->array_layers - base_layer) : 1u;
+            if (lay_cnt == 0) lay_cnt = 1u;
             if (lay_cnt > 16u) lay_cnt = 16u;
         }
+        uint32_t ds_flags = ((aspect & 2u) ? 2u : 0u) | ((aspect & 4u) ? 4u : 0u);
+        if (!ds_flags) ds_flags = 6u;
         for (uint32_t ml = 0; ml < lvl_cnt; ++ml) {
             for (uint32_t la = 0; la < lay_cnt; ++la) {
                 VmiaRecordedOp *b = cb_push_op(cb);
                 if (!b) return;
                 b->kind = 3;
                 b->rp.depth_img_id = img->id;
-                b->rp.flags = 2u | 4u | (((base_mip + ml) & 0xFu) << 16) | (((base_layer + la) & 0xFu) << 20);
+                b->rp.flags = ds_flags | (((base_mip + ml) & 0xFu) << 16) | (((base_layer + la) & 0xFu) << 20);
                 vk_memcpy(&b->rp.clear_depth, ds, 4);
                 vk_memcpy(&b->rp.clear_stencil, (const unsigned char *)ds + 4, 4);
                 VmiaRecordedOp *e = cb_push_op(cb);
