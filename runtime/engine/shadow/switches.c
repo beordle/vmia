@@ -22,5 +22,6 @@ const DebugOptionInfo x86_shadow_debug_options[] = {
     {"shadow-trap-sites", "SECONDS",
      "count the engine's traps, kicks, write-watch and guest faults per guest RIP; print them when a\n"
      "    process ends, and every SECONDS (0: only then)"},
+    {"tsc-hz", "HZ", "tick the guest's TSC at HZ ticks/second (default 1e9); a low constant keeps cycle-timing checks believable"},
     {NULL, NULL, NULL},
 };

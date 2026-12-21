@@ -58,6 +58,7 @@ core/util/debug_options.c set_settings host  the --debug switches this host proc
 core/util/sha256.c sha host  the instructions SHA-256 runs with, probed once
 engine/shadow/gdb_rsp.c g_rsp host  the one debugger session of this host process (--debug gdb=PORT), on the guest process that opened it and its engine (gdb_rsp_set_engine)
 engine/shadow/gdb_rsp.c gdb_rsp_enabled host  whether that session is open, read inline in the no-vector zone
+engine/shadow/x86_64.c tsc_hz_cached host  --debug tsc-hz: the guest's TSC rate, parsed once from the switch and the same on every thread
 engine/shadow/x86_64_gdb.c description host  the debugger's target description, made once from the register table
 engine/shadow/share.c renumbered host  scratch of an export of the shared index, under its lock
 host/linux/broker.c broker host  this process's connection to the instance's broker
