@@ -106,8 +106,6 @@ static int fallback_path(const KernelPath *path, char *out, size_t cap) {
 
 static int read_only(const KernelPath *path) { return (path->mount->flags & KERNEL_MOUNT_READ_ONLY) != 0; }
 
-static int stat_resource(const GuestFdResource *resource, KernelStat *out);
-
 // With `link`, a whole path (KernelPath.whole) whose last component is a link to follow answers
 // KERNEL_FS_LINK with its target there; without, the walk by component follows it.
 static int open_resolved_link(const KernelPath *path, uint64_t kflags, uint32_t mode, const KernelNewOwner *owner,
@@ -133,21 +131,6 @@ static int open_resolved_link(const KernelPath *path, uint64_t kflags, uint32_t 
         // The open may have slept (a FIFO's), and the table moved meanwhile: a mount taken out
         // since has no lower layer to see to (Linux's open keeps the file of a lazy unmount).
         const KernelMount *lower = (mount = kernel_path_mount(path)) ? mount->fallback : NULL;
-        if (!error && lower && lower->ops && lower->ops->open && !strcmp(lower->prefix, "/etc") &&
-            !(kflags & (KOPEN_WRONLY | KOPEN_RDWR | KOPEN_CREAT | KOPEN_TRUNC))) {
-            char inside[KERNEL_PATH_MAX];
-            int where = fallback_path(path, inside, sizeof(inside));
-            if (!where && (!strcmp(inside, "resolv.conf") || !strcmp(inside, "hosts"))) {
-                KernelStat st = {0};
-                if (!stat_resource(kernel_opened_resource(out), &st) && (st.mode & 0170000u) == 0100000u && st.size == 0) {
-                    KernelOpened alt = {0};
-                    if (!lower->ops->open(lower->fs, lower->root, inside, kflags, mode, owner, &alt)) {
-                        kernel_opened_release(out);
-                        *out = alt;
-                    }
-                }
-            }
-        }
         if (error == -LINUX_ENOENT && lower && lower->ops->open && !(kflags & KOPEN_CREAT)) {
             char inside[KERNEL_PATH_MAX];
             int where = fallback_path(path, inside, sizeof(inside));
@@ -193,15 +176,6 @@ static int stat_resolved_link(const KernelPath *path, int nofollow, KernelStat *
     if (!mount->ops->stat) return -LINUX_ENOENT;
     int result = mount->ops->stat(mount->fs, path->node, path->rest, nofollow, out);
     const KernelMount *lower = mount->fallback;
-    if (!result && lower && lower->ops && lower->ops->stat && !strcmp(lower->prefix, "/etc") &&
-        (out->mode & 0170000u) == 0100000u && out->size == 0) {
-        char inside[KERNEL_PATH_MAX];
-        int where = fallback_path(path, inside, sizeof(inside));
-        if (!where && (!strcmp(inside, "resolv.conf") || !strcmp(inside, "hosts"))) {
-            KernelStat alt = {0};
-            if (!lower->ops->stat(lower->fs, lower->root, inside, nofollow, &alt) && alt.size > 0) *out = alt;
-        }
-    }
     if (result == -LINUX_ENOENT && lower && lower->ops->stat) {
         char inside[KERNEL_PATH_MAX];
         int where = fallback_path(path, inside, sizeof(inside));
