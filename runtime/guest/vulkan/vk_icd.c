@@ -2637,6 +2637,16 @@ static int is_webgpu_image_format(uint32_t fmt) {
            (fmt >= 122u && fmt <= 146u);
 }
 
+static int is_webgpu_storage_image_format(uint32_t fmt) {
+    // Exact WebGPU 1.0 core STORAGE_BINDING texture formats:
+    // rgba8{unorm,snorm,uint,sint} (37,38,41,42), rgba16{uint,sint,float} (95,96,97),
+    // r32{uint,sint,float} (98,99,100), rg32{uint,sint,float} (101,102,103),
+    // rgba32{uint,sint,float} (107,108,109).
+    return fmt == 37u || fmt == 38u || fmt == 41u || fmt == 42u ||
+           (fmt >= 95u && fmt <= 103u) ||
+           (fmt >= 107u && fmt <= 109u);
+}
+
 static void vkGetPhysicalDeviceFormatProperties_impl(VmiaPhysDev *pd, uint32_t fmt, void *out) {
     (void)pd;
     if (!out) return;
@@ -2672,7 +2682,10 @@ static void vkGetPhysicalDeviceFormatProperties_impl(VmiaPhysDev *pd, uint32_t f
     }
     // WebGPU core forbids RENDER_ATTACHMENT (and thus shader-based BLIT_DST) on *SNORM,
     // E5B9G9R9_UFLOAT (123), and BC* compressed (131..146) textures.
-    uint32_t img_feats = all;
+    uint32_t img_feats = all & ~0x0010u; // WebGPU has no STORAGE_IMAGE_ATOMIC_BIT
+    if (!is_webgpu_storage_image_format(fmt)) {
+        img_feats &= ~0x0008u; // strip STORAGE_IMAGE_BIT on non-storage WebGPU formats
+    }
     if (fmt == 10u || fmt == 17u || fmt == 38u || fmt == 123u || (fmt >= 131u && fmt <= 146u)) {
         img_feats &= ~0x0980u; // strip COLOR_ATTACHMENT_BIT | COLOR_ATTACHMENT_BLEND_BIT | BLIT_DST_BIT
     }
@@ -2738,6 +2751,9 @@ static VkResult vkGetPhysicalDeviceImageFormatProperties_impl(VmiaPhysDev *pd, u
     // WebGPU core forbids BC* compressed formats on 3D textures (requires texture-compression-bc-sliced-3d).
     if (type == 2u && fmt >= 131u && fmt <= 146u) return -11 /* VK_ERROR_FORMAT_NOT_SUPPORTED */;
     if ((usage & 0x10u) && (fmt == 10u || fmt == 17u || fmt == 38u || fmt == 123u || (fmt >= 131u && fmt <= 146u))) {
+        return -11 /* VK_ERROR_FORMAT_NOT_SUPPORTED */;
+    }
+    if ((usage & 0x08u) && !is_webgpu_storage_image_format(fmt)) {
         return -11 /* VK_ERROR_FORMAT_NOT_SUPPORTED */;
     }
     if (!out) return VK_SUCCESS;
