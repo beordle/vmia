@@ -4905,14 +4905,22 @@ static void vkCmdClearColorImage_impl(VmiaCmdBuf *cb, VkHandle64 img_h, uint32_t
             if (lay_cnt > 16u) lay_cnt = 16u;
         }
         for (uint32_t ml = 0; ml < lvl_cnt; ++ml) {
-            for (uint32_t la = 0; la < lay_cnt; ++la) {
+            uint32_t eff_lay = lay_cnt;
+            uint32_t eff_base = base_layer;
+            if (img->is_3d) {
+                uint32_t d = img->depth >> (base_mip + ml);
+                eff_lay = d ? d : 1u;
+                if (eff_lay > 16u) eff_lay = 16u;
+                eff_base = 0;
+            }
+            for (uint32_t la = 0; la < eff_lay; ++la) {
                 VmiaRecordedOp *b = cb_push_op(cb);
                 if (!b) return;
                 b->kind = 3;
                 b->rp.color_count = 1;
                 b->rp.color_img_id = img->id;
                 b->rp.color_clear_mask = 1u;
-                b->rp.flags = 1u | (((base_mip + ml) & 0xFu) << 8) | (((base_layer + la) & 0xFu) << 12);
+                b->rp.flags = 1u | (((base_mip + ml) & 0xFu) << 8) | (((eff_base + la) & 0xFu) << 12);
                 b->rp.clear_r = c[0]; b->rp.clear_g = c[1]; b->rp.clear_b = c[2]; b->rp.clear_a = c[3];
                 VmiaRecordedOp *e = cb_push_op(cb);
                 if (e) e->kind = 4;

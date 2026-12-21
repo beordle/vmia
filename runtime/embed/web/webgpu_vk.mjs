@@ -1461,15 +1461,52 @@ export class WebGPUVk {
       {buffer: stage, bytesPerRow: alignedBpr, rowsPerImage: stageRows},
       [copyW, copyH, 1],
     );
-    this.#device.queue.submit([enc.finish()]);
     const off = dstOff >>> 0;
+    const srcXOff = dsSubRect ? ox * bpp : 0;
+    const srcYOff = dsSubRect ? oy : 0;
+    // Synchronously update buf.gpu in command-buffer order so subsequent GPU ops in the same
+    // submission (e.g. barrier.write_copy_image_to_buffer_read_*) see the copied data immediately.
+    let gpuCopied = false;
+    let gpuTmpStage = null;
+    if (typeof enc.copyBufferToBuffer === 'function' && (rowBytes & 3) === 0 && (srcXOff & 3) === 0 && (off & 3) === 0 && (bpr & 3) === 0) {
+      const dstEnd = off + (rows > 0 ? (rows - 1) * bpr + rowBytes : 0);
+      if (dstEnd <= buf.size) {
+        if (!dsSubRect && bpr === alignedBpr && off + stageSize <= buf.size) {
+          enc.copyTextureToBuffer(
+            copySrc,
+            {buffer: buf.gpu, offset: off, bytesPerRow: alignedBpr, rowsPerImage: stageRows},
+            [copyW, copyH, 1],
+          );
+          gpuCopied = true;
+        } else {
+          gpuTmpStage = this.#device.createBuffer({
+            size: stageSize,
+            usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+          });
+          enc.copyTextureToBuffer(
+            copySrc,
+            {buffer: gpuTmpStage, bytesPerRow: alignedBpr, rowsPerImage: stageRows},
+            [copyW, copyH, 1],
+          );
+          for (let row = 0; row < rows; ++row) {
+            enc.copyBufferToBuffer(
+              gpuTmpStage,
+              (srcYOff + row) * alignedBpr + srcXOff,
+              buf.gpu,
+              off + row * bpr,
+              rowBytes,
+            );
+          }
+          gpuCopied = true;
+        }
+      }
+    }
+    this.#device.queue.submit([enc.finish()]);
     buf.gpuWritten = true;
     if (typeof stage.mapAsync === 'function') {
       this.#pendingReads++;
       stage.mapAsync(globalThis.GPUMapMode ? GPUMapMode.READ : 1).then(() => {
         const mapped = new Uint8Array(stage.getMappedRange(0, stageSize));
-        const srcXOff = dsSubRect ? ox * bpp : 0;
-        const srcYOff = dsSubRect ? oy : 0;
         for (let row = 0; row < rows; ++row) {
           const dstStart = off + row * bpr;
           const srcStart = (srcYOff + row) * alignedBpr + srcXOff;
@@ -1477,19 +1514,23 @@ export class WebGPUVk {
             buf.shadow.set(mapped.subarray(srcStart, srcStart + rowBytes), dstStart);
           }
         }
-        const aOff = off & ~3;
-        const end = Math.min(buf.size, (off + (rows - 1) * bpr + rowBytes + 3) & ~3);
-        if (end > aOff && end <= buf.shadow.byteLength) {
-          this.#device.queue.writeBuffer(buf.gpu, aOff, buf.shadow.subarray(aOff, end));
+        if (!gpuCopied) {
+          const aOff = off & ~3;
+          const end = Math.min(buf.size, (off + (rows - 1) * bpr + rowBytes + 3) & ~3);
+          if (end > aOff && end <= buf.shadow.byteLength) {
+            this.#device.queue.writeBuffer(buf.gpu, aOff, buf.shadow.subarray(aOff, end));
+          }
         }
         if (typeof stage.unmap === 'function') stage.unmap();
       }).catch(() => {}).finally(() => {
+        if (gpuTmpStage) gpuTmpStage.destroy();
         if (canReuse) this.#readbackStageBusy = false;
         else stage.destroy();
         this.#pendingReads--;
         if (this.#pendingReads === 0 && wake) wake();
       });
     } else {
+      if (gpuTmpStage) gpuTmpStage.destroy();
       if (canReuse) this.#readbackStageBusy = false;
       else stage.destroy();
     }
