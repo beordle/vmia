@@ -1076,19 +1076,19 @@ static void bc_handle_func_record(BcParser *p, uint32_t code, const uint64_t *v,
         }
         break;
     }
-    case 34: { // FUNC_CODE_INST_CALL [paramattr, ccinfo, (fnty), fnid, args...]
+    case 34: { // FUNC_CODE_INST_CALL [paramattr, ccinfo, (fmf if bit17), (fnty if bit15), fnid, args...]
         AirInst *ins = bc_add_inst(p, AIR_OP_CALL, 0);
         if (ins && n >= 3) {
             uint64_t ccinfo = v[1];
-            size_t arg_start = 3;
+            size_t cur = 2;
+            if ((ccinfo & (1ull << 17)) != 0 && cur < n) cur++; // FastMathFlags (CALL_FMF)
             uint32_t call_fty = UINT32_MAX;
-            if ((ccinfo & (1ull << 15)) != 0 && n >= 4) { // explicit function type present
-                call_fty = (uint32_t)v[2];
+            if ((ccinfo & (1ull << 15)) != 0 && cur < n) { // explicit function type (CALL_EXPLICIT_TYPE)
+                call_fty = (uint32_t)v[cur++];
                 ins->type_idx = call_fty;
-                arg_start = 4;
             }
-            if (arg_start - 1 < n) {
-                uint32_t abs_callee = bc_resolve_rel_val(p, v[arg_start - 1]);
+            if (cur < n) {
+                uint32_t abs_callee = bc_resolve_rel_val(p, v[cur++]);
                 ins->subop = abs_callee;
                 if (abs_callee < p->global_val_count && p->fn_val_to_func &&
                     p->fn_val_to_func[abs_callee] < m->func_count) {
@@ -1100,7 +1100,7 @@ static void bc_handle_func_record(BcParser *p, uint32_t code, const uint64_t *v,
                 }
             }
             uint32_t cnt = 0;
-            for (size_t i = arg_start; i < n && cnt < 8; ++i) {
+            for (size_t i = cur; i < n && cnt < 8; ++i) {
                 ins->ops[cnt++] = bc_resolve_rel_val(p, v[i]);
             }
             ins->op_count = cnt;
