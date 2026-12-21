@@ -2168,7 +2168,18 @@ export class WebGPUVk {
     }
     const rawTopology = vkTopologyToWebGPU(desc.topology ?? 3);
     const isWireframe = Boolean(desc.polygonModeLine && rawTopology === 'triangle-list');
-    const isPointSprite = Boolean(rawTopology === 'point-list' && vsCode && (vsCode.includes('@location(14)') || (fsWgsl && fsWgsl.includes('@location(15)'))));
+    const fsUsesPointCoord = Boolean(fsWgsl && fsWgsl.includes('@location(15)'));
+    const vsConstPointSize1 = Boolean(
+      vsCode && !fsUsesPointCoord && vsCode.includes('@location(14)') &&
+      (() => {
+        const m = vsCode.match(/@location\(14\)\s+(\w+)\s*:/);
+        if (!m) return false;
+        const field = m[1];
+        const assigns = [...vsCode.matchAll(new RegExp(`\\.${field}\\s*=\\s*([^;]+);`, 'g'))];
+        return assigns.length > 0 && assigns.every(a => a[1].trim() === '1f' || a[1].trim() === '1.0' || a[1].trim() === '1.0f');
+      })()
+    );
+    const isPointSprite = Boolean(rawTopology === 'point-list' && vsCode && ((vsCode.includes('@location(14)') && !vsConstPointSize1) || fsUsesPointCoord));
     let ptVsMod = null;
     if (isPointSprite) {
       const ptCode = this.#makePointSpriteVertexShader(vsCode, desc.vsEntry || 'main');
@@ -4823,11 +4834,12 @@ export class WebGPUVk {
       }
       const vpW = this.#pendingViewport ? Math.abs(this.#pendingViewport.w) : (this.#activePassWidth || 1);
       const vpH = this.#pendingViewport ? Math.abs(this.#pendingViewport.h) : (this.#activePassHeight || 1);
-      const ptVc = typeof vertexCount === 'number' ? Math.max(1, vertexCount) : (typeof indexCount === 'number' ? Math.max(1, indexCount) : 1);
+      const useShadowIdx = Boolean(ib.shadow && indexCount > 0 && indexCount <= 65536);
+      const ptVc = useShadowIdx ? 0xFFFFFFFF : Math.max(1, indexCount);
       const raw = new ArrayBuffer(32);
       new Float32Array(raw, 0, 4).set([vpW, vpH, this.#viewportYFlip ? -1.0 : 1.0, 0]);
       const ptFi = typeof firstInstance === 'number' ? firstInstance : 0;
-      const ptFv = typeof firstVertex === 'number' ? firstVertex : (typeof vertexOffset === 'number' ? vertexOffset : 0);
+      const ptFv = useShadowIdx ? 0 : (typeof vertexOffset === 'number' ? vertexOffset : 0);
       new Uint32Array(raw, 16, 4).set([ptFi >>> 0, ptFv >>> 0, ptVc >>> 0, 0]);
       const pb = this.#buffers.get(this.#ptVpBuf);
       if (pb) this.#device.queue.writeBuffer(pb.gpu, 0, raw);
@@ -4854,16 +4866,14 @@ export class WebGPUVk {
     if (pipeObj.ptExpanded) {
       this.#ensureOccQueryActive();
       const insts = Math.max(1, instanceCount);
-      if (ib.shadow && indexCount > 0 && indexCount <= 4096) {
+      if (ib.shadow && indexCount > 0 && indexCount <= 65536) {
         const isU16 = indexFormat === 'uint16';
         const elemBytes = isU16 ? 2 : 4;
-        const restartVal = isU16 ? 0xFFFF : 0xFFFFFFFF;
         const dv = new DataView(ib.shadow.buffer, ib.shadow.byteOffset, ib.shadow.byteLength);
         for (let k = 0; k < indexCount; ++k) {
           const off = indexOffset + (firstIndex + k) * elemBytes;
           if (off + elemBytes > ib.shadow.byteLength) break;
           const rawIdx = isU16 ? dv.getUint16(off, true) : dv.getUint32(off, true);
-          if (rawIdx === restartVal) continue;
           const vIdx = (rawIdx + vertexOffset) >>> 0;
           this.#activePass.draw(6, insts, 0, vIdx);
         }
