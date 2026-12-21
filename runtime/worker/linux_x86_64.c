@@ -2149,7 +2149,31 @@ static void a64_jit_on_fault(int signal, siginfo_t *info, void *context) {
     linux_signal_self(signal);
 }
 
+// Whether [start, start + size) holds memory guest code runs from now (core/mm tells of a change
+// before it makes it). map_gen keeps only translations (and the chains and file memos made with
+// them), and those come from executable memory alone (guest_read_code asks for GUEST_EXEC): a
+// change elsewhere cannot make one stale, and code that becomes executable is translated as it
+// then is, its old translations having gone when it stopped being so. The heap's madvise, munmap
+// and mprotect, which a Java runtime makes all the time, so leave the generation alone, and every
+// block need not read its code again after each. A new shared view is the exception: it is told
+// of apart (a64_jit_shared_view), as code written through it changes another view's.
+static int a64_jit_runs_code(const GuestMemory *memory, uint64_t start, size_t size) {
+    uint64_t end = (uint64_t)size > UINT64_MAX - start ? UINT64_MAX : start + size;
+    for (const GuestRegion *p = guest_region_overlapping(memory, start, end, NULL); p;
+         p = guest_region_overlapping(memory, start, end, p))
+        if (p->permissions & GUEST_EXEC) return 1;
+    const uint64_t stack = memory->stack.start.value;
+    return memory->stack.size && (memory->stack.permissions & GUEST_EXEC) && start < stack + memory->stack.size &&
+           end > stack;
+}
+
 static void a64_jit_invalidate(void *backend, uint64_t start, size_t size) {
+    A64JitSpace *esp = backend;
+    if (!a64_jit_runs_code(&esp->space->memory, start, size)) return;
+    atomic_fetch_add_explicit(&esp->map_gen, 1, memory_order_release);
+}
+
+static void a64_jit_shared_view(void *backend, uint64_t start, size_t size) {
     (void)start;
     (void)size;
     atomic_fetch_add_explicit(&((A64JitSpace *)backend)->map_gen, 1, memory_order_release);
@@ -2159,6 +2183,7 @@ static void a64_jit_noop(void *backend) { (void)backend; }
 
 static const ExecHooks a64_jit_exec_hooks = {
     .invalidate = a64_jit_invalidate,
+    .shared_view = a64_jit_shared_view,
     .host_block = a64_jit_noop,
     .host_unblock = a64_jit_noop,
 };

@@ -227,6 +227,11 @@ typedef struct KernelFileOps {
     // watch it (core/fd/fasync.c). Optional.
     int (*async_changed)(void *obj, const GuestFileAsync *state);
     int (*stat)(void *obj, KernelStat *out);
+    // The file's size in bytes, as stat's st_size, without what else stat finds (a sparse file's
+    // blocks may take the host a walk to count): for a caller that asks often, as a mapping asks
+    // where its file ends (guest_file_end). A negative Linux errno to have the caller use stat.
+    // Optional: NULL uses stat.
+    int64_t (*size)(void *obj);
     // The inode held by the description, including after rename or unlink.
     int64_t (*xattr)(void *obj, KernelXattrOperation op, const char *name, void *value, size_t size, unsigned flags);
     // How coarse the file's change and modification times are, in nanoseconds: a write that comes

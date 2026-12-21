@@ -222,6 +222,12 @@ The first public development line. Everything below is new to users of this repo
   programs' files go first, and a whole Android system's (about 400 MB) is now kept.
   `--debug translation-cache-limit=BYTES` fixes the budget.
 
+- AArch64 guests on the Linux x86-64 worker keep their translated code across the address space's
+  changes that hold no code: unmapping, protecting or discarding memory that is not executable (a
+  Java heap's, all the time) no longer makes every block read its code again, and reading the code
+  of a mapped file asks the file only for its size, not a full `stat` (tmpfs counted a sparse file's
+  pages for it under its lock). An arm64 ReDroid 10 boots cold in 57–58 s instead of 69–94 s (interleaved runs, 4-core x86-64 VM).
+
 - An instance whose processes all sleep no longer wakes the host: each process's snapshot thread
   woke a hundred times a second, which on an idle Android was most of its CPU.
 

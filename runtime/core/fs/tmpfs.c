@@ -1157,6 +1157,16 @@ static int entry_path(const KernelTmpFs *fs, uint32_t entry, const char *suffix,
     return length < 0 || (size_t)length >= cap ? -LINUX_ENAMETOOLONG : 0;
 }
 
+static int64_t file_size(void *object) {
+    TmpFile *file = object;
+    if (is_darwin_shm(file->fs)) return -LINUX_ENOTSUP;
+    lock(file->fs);
+    const Node *node = node_at(file->fs, file->node);
+    int64_t size = node->ashmem || !is_type(node, MODE_REGULAR) ? -LINUX_ENOTSUP : (int64_t)node->size;
+    unlock(file->fs);
+    return size;
+}
+
 // ---- Attributes -------------------------------------------------------------------------------
 
 static void fill_stat(KernelTmpFs *fs, uint32_t index, KernelStat *out) {
@@ -2180,6 +2190,7 @@ static const KernelFileOps file_ops = {
     .reopen = file_reopen,
     .set_flags = file_set_flags,
     .stat = file_stat,
+    .size = file_size,
     .time_granularity = file_time_granularity,
     .statfs = file_statfs,
     .fsync = file_fsync,

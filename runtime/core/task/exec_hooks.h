@@ -22,6 +22,10 @@ typedef struct ExecHooks {
     // The contents or permissions of guest memory in [start, start + size) changed. The backend
     // drops whatever it derived from that range (translations, patched sites, write watches).
     void (*invalidate)(void *backend, uint64_t start, size_t size);
+    // A new shared view [start, start + size) of an object was mapped: through it the guest may
+    // write code the backend translated from another view of the object, which invalidate's range
+    // does not name. Optional: NULL calls invalidate with the new view's range.
+    void (*shared_view)(void *backend, uint64_t start, size_t size);
     // The current thread is about to block in the host, and has stopped blocking. Called with the
     // process lock held. Between the two the backend must not rely on host scopes that the
     // blocked thread would otherwise keep open (for example writable code pages).
@@ -49,6 +53,11 @@ static inline int exec_plain_stores(const GuestMemory *memory) {
 }
 static inline void exec_invalidate(const GuestMemory *memory, uint64_t start, size_t size) {
     if (memory->exec) memory->exec->invalidate(memory->exec_backend, start, size);
+}
+static inline void exec_shared_view(const GuestMemory *memory, uint64_t start, size_t size) {
+    if (!memory->exec) return;
+    if (memory->exec->shared_view) memory->exec->shared_view(memory->exec_backend, start, size);
+    else memory->exec->invalidate(memory->exec_backend, start, size);
 }
 static inline void exec_host_block(const GuestMemory *memory) {
     if (memory && memory->exec) memory->exec->host_block(memory->exec_backend);

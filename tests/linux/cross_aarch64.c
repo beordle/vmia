@@ -205,6 +205,73 @@ __attribute__((target("crc"))) static int crc_checks(void) {
     return x != bx || cx != bcx;
 }
 
+// Code changed after it ran, and memory changed that holds no code (code_views): "mov w0, #imm;
+// ret", run, then rewritten through another view or in place. A view of a memfd as a JIT keeps
+// one (both shared, ART's code cache), a private executable view the shared one writes under, and
+// a page made writable and back. Between the runs the heap's pages are unmapped and given back
+// (munmap, madvise), as a Java heap does all the time: none of that holds code, and the code must
+// still be what was last written.
+static uint32_t mov_w0(unsigned imm) { return 0x52800000u | ((imm & 0xffffu) << 5); }
+static int set_code(volatile uint32_t *at, unsigned imm, void *run_at) {
+    at[0] = mov_w0(imm);
+    at[1] = 0xd65f03c0u; // ret
+    __builtin___clear_cache((char *)run_at, (char *)run_at + 8);
+    return 0;
+}
+static void heap_churn(void) {
+    for (int i = 0; i < 64; ++i) {
+        char *p = mmap(NULL, 65536, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) return;
+        memset(p, i, 65536);
+        madvise(p, 32768, MADV_DONTNEED);
+        mprotect(p + 32768, 4096, PROT_READ);
+        munmap(p, 65536);
+    }
+}
+static int code_views(void) {
+    int fd = memfd_create("code", 0);
+    if (fd < 0 || ftruncate(fd, 4096) != 0) return 1;
+    uint32_t *w = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    uint32_t *x = mmap(NULL, 4096, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0);
+    if (w == MAP_FAILED || x == MAP_FAILED) return 2;
+    int (*shared_fn)(void) = (int (*)(void))(void *)x;
+    for (unsigned round = 1; round <= 4; ++round) {
+        set_code(w, round, x);
+        heap_churn();
+        if (shared_fn() != (int)round) return 10 + (int)round;
+    }
+    // A private executable view of a file a shared view writes: its pages are the file's until
+    // the process writes them.
+    uint32_t *p = mmap(NULL, 4096, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, 0);
+    if (p == MAP_FAILED) return 3;
+    int (*private_fn)(void) = (int (*)(void))(void *)p;
+    set_code(w, 7, p);
+    if (private_fn() != 7) return 20;
+    uint32_t *w2 = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (w2 == MAP_FAILED) return 4;
+    set_code(w2, 8, p);
+    heap_churn();
+    if (private_fn() != 8) return 21;
+    // Code in a page of its own, made writable, rewritten and executable again.
+    uint32_t *own = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (own == MAP_FAILED) return 5;
+    int (*own_fn)(void) = (int (*)(void))(void *)own;
+    for (unsigned round = 1; round <= 3; ++round) {
+        if (mprotect(own, 4096, PROT_READ | PROT_WRITE) != 0) return 6;
+        set_code(own, 100 + round, own);
+        if (mprotect(own, 4096, PROT_READ | PROT_EXEC) != 0) return 7;
+        heap_churn();
+        if (own_fn() != 100 + (int)round) return 30 + (int)round;
+    }
+    munmap(own, 4096);
+    munmap(w2, 4096);
+    munmap(p, 4096);
+    munmap(x, 4096);
+    munmap(w, 4096);
+    close(fd);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc == 3) return run_dso_child(argv[1], argv[2]);
     if (argc < 2) return 2;
@@ -215,6 +282,11 @@ int main(int argc, char **argv) {
     struct utsname uts;
     if (uname(&uts) != 0 || strcmp(uts.machine, "aarch64") != 0) return 3;
     if (crc_checks()) return 22;
+    int views = code_views();
+    if (views) {
+        printf("code_views: %d\n", views);
+        return 23;
+    }
 
     // 1. Pthreads + TLS + atomics:
     pthread_t th[4];
