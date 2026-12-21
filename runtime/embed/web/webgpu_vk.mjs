@@ -2292,7 +2292,7 @@ export class WebGPUVk {
       multisample: (desc.sampleCount && desc.sampleCount > 1)
         ? {
             count: desc.sampleCount,
-            ...(desc.alphaToCoverage ? {alphaToCoverageEnabled: true} : {}),
+            ...(desc.alphaToCoverage && !(fsWgsl && fsWgsl.includes('@builtin(sample_mask)')) ? {alphaToCoverageEnabled: true} : {}),
             ...(desc.sampleMask !== undefined ? {mask: desc.sampleMask} : {}),
           }
         : undefined,
@@ -3083,13 +3083,11 @@ export class WebGPUVk {
   setStencilRef(ref) {
     const r = ref >>> 0;
     if (r & 0x80000000) {
-      if (this.#activePass && this.#occlusionQuerySet) {
-        if (this.#occQueryActive && typeof this.#activePass.endOcclusionQuery === 'function') {
-          this.#activePass.endOcclusionQuery();
-          this.#occQueryActive = false;
-        }
-        this.#pendingOccQuerySlot = r & 1023;
+      if (this.#activePass && this.#occlusionQuerySet && this.#occQueryActive && typeof this.#activePass.endOcclusionQuery === 'function') {
+        this.#activePass.endOcclusionQuery();
+        this.#occQueryActive = false;
       }
+      this.#pendingOccQuerySlot = r & 1023;
       return;
     }
     if (r & 0x40000000) {
@@ -4050,7 +4048,6 @@ export class WebGPUVk {
         this.#activePass.endOcclusionQuery();
         this.#occQueryActive = false;
       }
-      this.#pendingOccQuerySlot = -1;
       this.#usedOccQueries.clear();
       this.#activePass.end();
       this.#activePass = null;

@@ -3653,7 +3653,7 @@ static VkResult vkCreateGraphicsPipelines_impl(VmiaDevice *d, VkHandle64 cache, 
                 vk_memcpy(&subpass, ci + off_rp + 8, 4);
                 VmiaRenderPass *rp_obj = h64_to_ptr(rp_h);
                 if (rp_obj) {
-                    if (rp_obj->subpass_count > 1u && subpass < rp_obj->subpass_count && rp_obj->att_count > 0u) {
+                    if (rp_obj->subpass_count >= 1u && subpass < rp_obj->subpass_count && rp_obj->att_count > 0u) {
                         uint32_t scc = 0;
                         for (uint32_t c = 0; c < rp_obj->sp_color_count[subpass] && scc < VK_MAX_COLOR_ATTACHMENTS; ++c) {
                             uint32_t ai = rp_obj->sp_color_att[subpass][c];
@@ -3993,6 +3993,16 @@ static void vkCmdBeginRenderPass_impl(VmiaCmdBuf *cb, const void *bi_raw, uint32
         }
         cb_emit_subpass(cb, rp, fb, 0, ccnt, cvals, 1);
         return;
+    }
+    if (rp && rp->subpass_count == 1u && fb && fb->att_count > 0u) {
+        int has_resolve = 0;
+        for (uint32_t ci = 0; ci < rp->sp_color_count[0] && ci < VK_MAX_COLOR_ATTACHMENTS; ++ci) {
+            if (rp->sp_resolve_att[0][ci] != 0xFFFFFFFFu) { has_resolve = 1; break; }
+        }
+        if (has_resolve) {
+            cb_emit_subpass(cb, rp, fb, 0, ccnt, cvals, 1);
+            return;
+        }
     }
     VmiaRecordedOp *op = cb_push_op(cb);
     if (!op) return;
