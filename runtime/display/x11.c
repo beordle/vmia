@@ -1368,7 +1368,7 @@ static void handle_render(X11Server *srv, X11Client *c, int cidx, const uint8_t 
         wr32(p + 0, X11_VIS_RGB24); wr32(p + 4, X11_PICT_FMT_RGB24); p += 8;
         // Depth 32
         p[0] = 32; wr16(p + 2, 1); p += 8;
-        wr32(p + 0, X11_VIS_ARGB32); wr32(p + 4, X11_PICT_FMT_ARGB32); p += 8;
+        wr32(p + 0, X11_VIS_ARGB32); wr32(p + 4, X11_PICT_FMT_ARGB32);
         client_write(c, rep, sizeof(rep));
     } else if (minor == 2) { // QueryPictIndexValues
         uint8_t rep[32] = {0};
@@ -2558,7 +2558,6 @@ static void handle_request(X11Server *srv, X11Client *c, int cidx, const uint8_t
         if ((mask & 32) && voff + 4 <= len) { sib_id = rd32(req + voff); voff += 4; }
         if ((mask & 64) && voff + 4 <= len) {
             uint8_t mode = (uint8_t)(rd32(req + voff) & 0xffu);
-            voff += 4;
             X11Window *sib = sib_id ? find_win(srv, sib_id) : NULL;
             if (mode == 0 /* Above */) {
                 w->z_order = sib ? (sib->z_order + 1u) : ++srv->next_z;
