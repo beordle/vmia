@@ -1,5 +1,6 @@
 #!/bin/sh
-# ReDroid 10 x86-64 on the Linux x86-64 worker (the shadow engine), to sys.boot_completed.
+# ReDroid 10 on the Linux x86-64 worker (the shadow engine), to sys.boot_completed: the x86-64 image,
+# or the arm64 one, whose programs run as AArch64 guests on the cross path (worker/cross_aarch64_elf.c).
 # Usage: sh tests/android/run_redroid_shadow.sh VMIA REDROID_ROOTFS
 # REDROID_ROOTFS is the image's layer unpacked by tests/android/unpack_layer.py, which keeps the
 # links and the owners (runtime/refactor/43-android-devices.md, "x86-64 ReDroid 在 Linux shadow 上").
@@ -18,7 +19,8 @@
 # sends frames to a socket of ReDroid's, not to a display; the board is then named vmia
 # (androidboot.hardware), which has no hwcomposer module, so that the composer HAL falls back to
 # the gralloc module's framebuffer (HWC2OnFbAdapter) as on a device whose kernel gives fbdev alone,
-# and ro.hardware.gatekeeper keeps the image's gatekeeper. Nothing else of the image changes.
+# and ro.hardware.gatekeeper keeps the image's gatekeeper. An arm64 image becomes a 64-bit-only device
+# (below), since vmia runs no AArch32 guest. Nothing else of the image changes.
 # VMIA_ANDROID_STATE=DIR is a state directory that outlives the run: the partitions are copied there
 # once and kept, and so are the translations each run keeps as the script stops it
 # (runtime/refactor/30-persistent-translations.md), which the next run with the same DIR takes.
@@ -76,14 +78,28 @@ arch=x86_64
 [ "$(od -An -tx1 -j18 -N1 "$state/system/bin/init" | tr -d ' ')" = b7 ] && arch=aarch64
 "${ZIG:-zig}" cc -target $arch-linux-musl -static -fPIE -pie -O2 -Wall -Wextra -Werror \
     "$here/launch_tmpfs_init.c" -o "$state/probe/launch-tmpfs-init"
-python3 -I -B - "$state" "$here/../../runtime/tools" <<'PY'
+# vmia runs no AArch32 guest (an arm64 kernel without CONFIG_COMPAT), so an arm64 image is made the
+# 64-bit-only device AOSP also builds: zygote64 alone (init.zygote64.rc is AOSP's, the primary service
+# of init.zygote64_32.rc) and no 32-bit ABI in the lists. An x86-64 image keeps its IA-32 zygote.
+python3 -I -B - "$state" "$here/../../runtime/tools" "$arch" <<'PY'
 from pathlib import Path
+import re
 import sys
 sys.path.insert(0, sys.argv[2])
 from pack_rootfs import pack_rootfs
 
 state = Path(sys.argv[1])
 root = state / 'root'
+if sys.argv[3] == 'aarch64':
+    both = (root / 'init.zygote64_32.rc').read_text()
+    (root / 'init.zygote64.rc').write_text(both.split('\n\nservice zygote_secondary ')[0] + '\n')
+    for path in (state / 'vendor' / 'default.prop', state / 'system' / 'build.prop', state / 'vendor' / 'build.prop'):
+        old = text = path.read_text()
+        text = text.replace('ro.zygote=zygote64_32', 'ro.zygote=zygote64')
+        text = re.sub(r'^(ro(?:\.vendor)?\.product\.cpu\.abilist)=.*$', r'\1=arm64-v8a', text, flags=re.M)
+        text = re.sub(r'^(ro(?:\.vendor)?\.product\.cpu\.abilist32)=.*$', r'\1=', text, flags=re.M)
+        if text != old:
+            path.write_text(text)
 for name in ('default.prop', 'build.prop'):
     path = state / 'vendor' / name
     old = text = path.read_text()
