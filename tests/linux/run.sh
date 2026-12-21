@@ -302,11 +302,14 @@ limited insn_fetch-native "$out/insn_fetch" >"$out/insn_fetch.want"
     -Wl,-e,dso_entry "$here/cross_aarch64.c" -o "$out/liba64_alpha.so"
 "$zig" cc -target aarch64-linux-musl -O2 -shared -fPIC -nostdlib -DDSO_SEED=0x5555666677778888ULL -DDSO_PAD=32768 \
     -Wl,-e,dso_entry "$here/cross_aarch64.c" -o "$out/liba64_beta.so"
-# AArch32 programs in ARM and in Thumb (refactor/58-aarch32.md), integer only until VFP and NEON
-# come: generic ARMv7-A with soft float, so neither the program nor musl uses them.
+# AArch32 programs in ARM and in Thumb (refactor/58-aarch32.md): generic ARMv7-A with soft float
+# (no VFP or NEON in the program or musl), and armhf for an ARMv8 core (VFP, NEON, crypto, CRC32;
+# the program's float and NEON section).
 for isa in arm thumb; do
     "$zig" cc -target arm-linux-musleabi -mcpu=generic+v7a -O2 -static -pthread -m$isa "$here/cross_aarch32.c" \
         -o "$out/cross_aarch32_$isa"
+    "$zig" cc -target arm-linux-musleabihf -mcpu=cortex_a53 -O2 -static -pthread -m$isa "$here/cross_aarch32.c" \
+        -o "$out/cross_aarch32_hf_$isa" -lm
 done
 # Every AArch64 FP and AdvSIMD word, run by the cross path and compared with qemu-aarch64's run.
 "$zig" cc -target aarch64-linux-musl -O2 -static -fPIE -pie "$here/cross_aarch64_simd.c" -o "$out/cross_aarch64_simd"
@@ -3671,14 +3674,16 @@ expect_line irjit-aarch64-closure stdout 'AARCH64_ON_X86_64_LINUX_OK'
 # An AArch32 program on the same path, in compat mode (cross_aarch32.c): what it prints is what
 # qemu-arm prints for the same file; without qemu-arm, its last line alone.
 qemu_a32=$(command -v qemu-arm-static || command -v qemu-arm || :)
-for isa in arm thumb; do
-    expect irjit-aarch32-$isa 0 $run --root / "$out/cross_aarch32_$isa"
-    expect_line irjit-aarch32-$isa stdout 'AARCH32_ON_X86_64_LINUX_OK'
+for isa in arm thumb hf_arm hf_thumb; do
+    name=irjit-aarch32-$(printf %s "$isa" | tr _ -)
+    expect $name 0 $run --root / "$out/cross_aarch32_$isa"
+    expect_line $name stdout 'AARCH32_ON_X86_64_LINUX_OK'
+    case $isa in hf_*) expect_line $name stdout 'FLOAT_NEON_OK' ;; esac
     if [ -n "$qemu_a32" ]; then
-        selected irjit-aarch32-$isa && "$qemu_a32" "$out/cross_aarch32_$isa" >"$out/cross_aarch32_$isa.want"
-        expect_same irjit-aarch32-$isa "$out/cross_aarch32_$isa.want"
+        selected $name && "$qemu_a32" "$out/cross_aarch32_$isa" >"$out/cross_aarch32_$isa.want"
+        expect_same $name "$out/cross_aarch32_$isa.want"
     else
-        selected irjit-aarch32-$isa && printf 'irjit-aarch32-%s: no qemu-arm on PATH: its output not compared\n' "$isa"
+        selected $name && printf '%s: no qemu-arm on PATH: its output not compared\n' "$name"
     fi
 done
 # Each word of the SIMD and FP data-processing space and of the structure loads and stores, on ten

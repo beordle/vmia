@@ -3,7 +3,7 @@
 // fixed addresses, runs the code page from its first byte (the entry stub, which loads the
 // registers and jumps to the snippet; the snippet's end stub saves them and returns here), and
 // writes the outcome to stdout. A signal the snippet raises ends its case with the registers of
-// its frame. After the last case it copies its
+// its frame (and the VFP registers of its uc_regspace). After the last case it copies its
 // /proc/self/maps (what qemu-arm maps for the guest) to the file argv[1] names, so that the test
 // can tell a fault at an address it does not map from one qemu would have taken. Not a test by
 // itself: run.sh builds it for test_a32_diff.
@@ -50,6 +50,16 @@ static void on_signal(int signo, siginfo_t *info, void *uc_) {
     for (int i = 0; i < 15; ++i) out.r[i] = (uint32_t)regs[i];
     out.pc = (uint32_t)m->arm_pc;
     out.cpsr = (uint32_t)m->arm_cpsr;
+    // The VFP registers: the frame's vfp_sigframe (magic VFP_MAGIC, size, D0..D31, FPSCR) in
+    // uc_regspace, after what else the kernel put there.
+    const unsigned long *space = (const unsigned long *)(const void *)uc->uc_regspace;
+    const unsigned words = (unsigned)(sizeof uc->uc_regspace / 4u); // unsigned long is 4 bytes
+    for (unsigned i = 0; i + 2 + 64 < words; i += 2) {
+        if (space[i] != 0x56465001ul) continue;
+        memcpy(out.d, &space[i + 2], sizeof out.d);
+        out.fpscr = (uint32_t)space[i + 2 + 64];
+        break;
+    }
     siglongjmp(jump, 1);
 }
 
@@ -82,6 +92,8 @@ int main(int argc, char **argv) {
         memset(ctx, 0, sizeof *ctx);
         memcpy(ctx->r, in.r, sizeof in.r);
         ctx->apsr = in.apsr;
+        ctx->fpscr = in.fpscr;
+        memcpy(ctx->d, in.d, sizeof in.d);
         memset(&out, 0, sizeof out);
         out.magic = A32_MAGIC;
         __asm__ volatile("mrc p15, 0, %0, c13, c0, 2" : "=r"(out.tls));
@@ -90,7 +102,10 @@ int main(int argc, char **argv) {
             ((void (*)(void))(uintptr_t)A32_CODE_BASE)();
             memcpy(out.r, ctx->r, sizeof out.r);
             out.cpsr = ctx->apsr;
+            out.fpscr = ctx->fpscr;
+            memcpy(out.d, ctx->d, sizeof out.d);
         }
+        __asm__ volatile("vmsr fpscr, %0" : : "r"(0)); // the oracle's own floating point, as it started
         memcpy(out.data, data, A32_DATA_SIZE);
         if (write_full(&out, sizeof out)) return 6;
     }

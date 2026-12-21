@@ -1,16 +1,20 @@
 // The AArch32 front end (runtime/arch/aarch32/lift.h) against qemu-arm: thousands of A32 and T32
 // snippets, hand-picked and generated (every family of integer instruction, with random registers,
-// flags, GE and Q, conditions, IT blocks, memory over a data page, branches and interworking), run
+// flags, GE and Q, conditions, IT blocks, memory over a data page, branches and interworking; VFP,
+// Advanced SIMD, their loads and stores, the crypto instructions and CRC32 over random D0-D31 and
+// FPSCR), run
 // once by a32_oracle.c under qemu-arm (-cpu max: ARMv8's AArch32) and three times here, lifted by
 // aarch32_lift_block: through the IR interpreter optimized and not, and through the x86-64 IR JIT
 // (arch/ir/emit_x86_64.c). Every run must give qemu's registers, NZCV, Q, GE and data page, or the
-// same signal at the same place with the registers before the instruction (the precise state).
+// same signal at the same place with the registers before the instruction (the precise state),
+// and qemu's D0-D31 and FPSCR.
 //
 // run.sh (tests/arch/run.sh aarch32) builds the oracle with zig and says where it and qemu-arm are:
 //   A32_ORACLE   the oracle, an ARM Linux executable
 //   A32_QEMU     qemu-arm (or qemu-arm-static)
 //   A32_WORK     a directory for the case files (default: /tmp)
 //   A32_DIFF_SEED, A32_DIFF_COUNT (rounds of the generators, default 400), A32_DIFF_VERBOSE
+//   A32_DIFF_WORDS  "a:XXXXXXXX t:XXXXXXXX ...": only these A32 or T32 (first halfword high) words
 // Without the oracle or qemu it says it skipped, and why.
 
 #include "a32_case.h"
@@ -54,16 +58,13 @@ static uint32_t value(void) {
 
 // ---- Cases ---------------------------------------------------------------------------------------
 
-enum { SNIPPET = 0x40, MAX_CASES = 60000 };
+enum { SNIPPET = 0x80, MAX_CASES = 60000 };
 
 typedef struct Case {
     A32CaseIn in;
     char name[48];
     uint64_t entry_key, end_key;
     uint32_t end; // where the snippet's code ends (its end stub)
-    // Not 0: qemu runs the case, but the front end is to stop it with SIGILL at this address,
-    // with r0 as qemu has it there (VFP and NEON, not translated yet).
-    uint32_t sigill_at;
 } Case;
 
 static Case *cases;
@@ -71,7 +72,7 @@ static unsigned ncases;
 
 typedef struct Snip {
     int thumb;
-    unsigned char bytes[A32_CODE_SIZE - SNIPPET - 64];
+    unsigned char bytes[A32_CODE_SIZE - SNIPPET - 96];
     unsigned len;
 } Snip;
 
@@ -104,6 +105,7 @@ static void begin(const char *name, int thumb, Snip *s) {
     cur->in.r[13] = A32_DATA_BASE + 0x300;
     cur->in.r[14] = value();
     cur->in.apsr = rnd() & 0xf80f0000u;
+    for (int i = 0; i < 32; ++i) cur->in.d[i] = (uint64_t)value() << 32 | value();
     for (unsigned i = 0; i < A32_DATA_SIZE; ++i) cur->in.data[i] = (unsigned char)rnd();
     memset(s, 0, sizeof *s);
     s->thumb = thumb;
@@ -116,8 +118,14 @@ static void finish(Snip *s) {
     memset(code, 0, A32_CODE_SIZE);
     static const uint32_t entry[] = {
         0xe92d4ff0u, // push {r4-r11, lr}
-        0xe59fc01cu, // ldr r12, [pc, #28]: the context
+        0xed2d8b10u, // vpush {d8-d15}
+        0xe59fc030u, // ldr r12, [pc, #48]: the context
         0xe58cd044u, // str sp, [r12, #68]
+        0xe28c0050u, // add r0, r12, #80
+        0xecb00b20u, // vldmia r0!, {d0-d15}
+        0xecd00b20u, // vldmia r0, {d16-d31}
+        0xe59c0048u, // ldr r0, [r12, #72]
+        0xeee10a10u, // vmsr fpscr, r0
         0xe59c0040u, // ldr r0, [r12, #64]
         0xe12cf000u, // msr APSR_nzcvqg, r0
         0xe59cd034u, // ldr sp, [r12, #52]
@@ -125,11 +133,11 @@ static void finish(Snip *s) {
         0xe89c1fffu, // ldm r12, {r0-r12}
         0xe51ff004u, // ldr pc, [pc, #-4]: to the snippet, interworking
     };
-    for (unsigned i = 0; i < 9; ++i) put32(code + 4 * i, entry[i]);
+    for (unsigned i = 0; i < 15; ++i) put32(code + 4 * i, entry[i]);
     uint32_t start = A32_CODE_BASE + SNIPPET;
     cur->entry_key = s->thumb ? (start | 1u) : start;
-    put32(code + 36, (uint32_t)cur->entry_key);
-    put32(code + 40, A32_CTX_BASE);
+    put32(code + 60, (uint32_t)cur->entry_key);
+    put32(code + 64, A32_CTX_BASE);
     if (s->thumb && (s->len & 3u)) t16(s, 0xbf00); // nop: the end stub is word aligned
     memcpy(code + SNIPPET, s->bytes, s->len);
     uint32_t end = start + s->len, e = SNIPPET + s->len;
@@ -141,21 +149,27 @@ static void finish(Snip *s) {
         e += 4;
     }
     static const uint32_t stub[] = {
-        0xe58fc024u, // str r12, [pc, #36]: to the save word
-        0xe59fc024u, // ldr r12, [pc, #36]: the context
+        0xe58fc03cu, // str r12, [pc, #60]: to the save word
+        0xe59fc03cu, // ldr r12, [pc, #60]: the context
         0xe88c0fffu, // stm r12, {r0-r11}
         0xe58cd034u, // str sp, [r12, #52]
         0xe58ce038u, // str lr, [r12, #56]
         0xe10f0000u, // mrs r0, APSR
         0xe58c0040u, // str r0, [r12, #64]
-        0xe59f0008u, // ldr r0, [pc, #8]: r12
+        0xeef10a10u, // vmrs r0, fpscr
+        0xe58c0048u, // str r0, [r12, #72]
+        0xe28c0050u, // add r0, r12, #80
+        0xeca00b20u, // vstmia r0!, {d0-d15}
+        0xecc00b20u, // vstmia r0, {d16-d31}
+        0xe59f000cu, // ldr r0, [pc, #12]: r12
         0xe58c0030u, // str r0, [r12, #48]
         0xe59cd044u, // ldr sp, [r12, #68]
+        0xecbd8b10u, // vpop {d8-d15}
         0xe8bd8ff0u, // pop {r4-r11, pc}
         0,           // the save word
         A32_CTX_BASE,
     };
-    for (unsigned i = 0; i < 13; ++i) put32(code + e + 4 * i, stub[i]);
+    for (unsigned i = 0; i < 19; ++i) put32(code + e + 4 * i, stub[i]);
     ++ncases;
 }
 
@@ -432,16 +446,14 @@ static void g_a32_hand(void) {
     a32(&s, 0xe2800001u); // add r0, r0, #1
     a32(&s, 0xe7f000f0u); // udf #0
     finish(&s);
-    begin("a32 vfp traps", 0, &s);
+    begin("a32 vfp", 0, &s);
     a32(&s, 0xe2800001u); // add r0, r0, #1
     a32(&s, 0xee300a01u); // vadd.f32 s0, s0, s2
     finish(&s);
-    cur->sigill_at = A32_CODE_BASE + SNIPPET + 4;
-    begin("a32 neon traps", 0, &s);
+    begin("a32 neon", 0, &s);
     a32(&s, 0xe2800001u); // add r0, r0, #1
     a32(&s, 0xf2000840u); // vadd.i32 q0, q0, q0
     finish(&s);
-    cur->sigill_at = A32_CODE_BASE + SNIPPET + 4;
     begin("a32 fault", 0, &s);
     a32(&s, 0xe2811001u); // add r1, r1, #1
     a32(&s, 0xe5900000u); // ldr r0, [r0]: r0 random, most likely unmapped
@@ -768,11 +780,10 @@ static void g_t32_hand(void) {
     t16(&s, 0x3001u);
     t16(&s, 0xde12u); // udf #0x12
     finish(&s);
-    begin("t32 vfp trap", 1, &s);
+    begin("t32 vfp", 1, &s);
     t16(&s, 0x3001u);
     t32(&s, 0xee30u, 0x0a01u); // vadd.f32 s0, s0, s2
     finish(&s);
-    cur->sigill_at = A32_CODE_BASE + SNIPPET + 2;
     begin("t32 mrs msr", 1, &s);
     t32(&s, 0xf3efu, 0x8000u); // mrs r0, apsr
     t32(&s, 0xf381u, 0x8c00u); // msr apsr_nzcvqg, r1
@@ -780,6 +791,245 @@ static void g_t32_hand(void) {
     finish(&s);
     begin("t32 tls", 1, &s);
     t32(&s, 0xee1du, 0x0f50u); // mrc p15, 0, r0, c13, c0, 2
+    finish(&s);
+}
+
+// ---- VFP and Advanced SIMD generators --------------------------------------------------------------
+// Words of each space with random fields (so also the UNDEFINED ones), D0..D31 of floating-point
+// values that matter (zeros, infinities, quiet and signalling NaNs, subnormals, the limits of the
+// conversions, halves) and random bits, and FPSCR in random modes: the rounding, FZ, DN, AHP, and
+// random NZCV, QC and cumulative flags. Neither encoding has short vectors (FPSCR.Len, Stride 0).
+// What qemu-arm -cpu max has and this CPU does not (FEAT_FP16, FEAT_RDM, FEAT_BF16, FEAT_JSCVT:
+// lift.h's hwcaps) is left out: not_here.
+
+static uint32_t f32_value(void) {
+    static const uint32_t special[] = {
+        0,           0x80000000u, 0x3f800000u, 0xbf800000u, 0x7f800000u, 0xff800000u, 0x7fc00000u, 0xffc00001u,
+        0x7f800001u, 0x7fa00000u, 0xffbfffffu, 0x00000001u, 0x807fffffu, 0x00800000u, 0x80800000u, 0x7f7fffffu,
+        0x4f000000u, 0xcf000000u, 0x4effffffu, 0x4f800000u, 0x3f000000u, 0x3fc00000u, 0x40200000u, 0xbfc00000u,
+        0x4b000000u, 0x3effffffu, 0x477fe000u, 0x477ff000u, 0x47800000u, 0x33800000u, 0x38800000u, 0x387fc000u,
+        0xc7000000u, 0x46fffe00u, 0x3f7fffffu, 0x3f800001u};
+    switch (rn_(4)) {
+    case 0: case 1: return special[rn_(sizeof special / sizeof special[0])];
+    case 2: {
+        float f = (float)((int)rn_(2000) - 1000) / (float)(1u << rn_(8));
+        uint32_t v;
+        memcpy(&v, &f, 4);
+        return v;
+    }
+    default: return rnd();
+    }
+}
+
+static uint64_t f64_value(void) {
+    static const uint64_t special[] = {
+        0,
+        UINT64_C(0x8000000000000000), UINT64_C(0x3ff0000000000000), UINT64_C(0xbff0000000000000),
+        UINT64_C(0x7ff0000000000000), UINT64_C(0xfff0000000000000), UINT64_C(0x7ff8000000000000),
+        UINT64_C(0xfff8000000000001), UINT64_C(0x7ff0000000000001), UINT64_C(0x7ff4000000000000),
+        UINT64_C(0x0000000000000001), UINT64_C(0x800fffffffffffff), UINT64_C(0x0010000000000000),
+        UINT64_C(0x7fefffffffffffff), UINT64_C(0x41e0000000000000), UINT64_C(0xc1e0000000000000),
+        UINT64_C(0x41dfffffffc00000), UINT64_C(0x41efffffffe00000), UINT64_C(0x41f0000000000000),
+        UINT64_C(0xc1e0000000200000), UINT64_C(0x3fe0000000000000), UINT64_C(0x3ff8000000000000),
+        UINT64_C(0x4004000000000000), UINT64_C(0x4330000000000000), UINT64_C(0x47efffffe0000000),
+        UINT64_C(0x47efffffffffffff), UINT64_C(0x3810000000000000), UINT64_C(0x380fffffffffffff),
+        UINT64_C(0x36a0000000000000), UINT64_C(0x40effc0000000000), UINT64_C(0x3e70000000000000),
+        UINT64_C(0x3fefffffffffffff)};
+    switch (rn_(4)) {
+    case 0: case 1: return special[rn_(sizeof special / sizeof special[0])];
+    case 2: {
+        double f = (double)((int)rn_(2000) - 1000) / (double)(1u << rn_(8));
+        uint64_t v;
+        memcpy(&v, &f, 8);
+        return v;
+    }
+    default: return (uint64_t)rnd() << 32 | rnd();
+    }
+}
+
+static uint64_t d_value(void) {
+    switch (rn_(5)) {
+    case 0: case 1: return f64_value();
+    case 2: case 3: return f32_value() | (uint64_t)f32_value() << 32;
+    default: return (uint64_t)value() << 32 | value();
+    }
+}
+
+enum { FPSCR_LEN_STRIDE = 0x00370000u };
+static uint32_t fpscr_value(void) {
+    uint32_t v = rnd() & 0xf800009fu; // NZCV, QC, the cumulative flags
+    if (rn_(3) == 0) v &= 0xf8000000u;
+    v |= rn_(4) << 22;           // RMode
+    if (coin()) v |= 1u << 24;   // FZ
+    if (coin()) v |= 1u << 25;   // DN
+    if (!rn_(4)) v |= 1u << 26;  // AHP
+    if (!rn_(8)) v |= 1u << 19;  // FZ16
+    return v;
+}
+
+static void begin_fp(const char *name, int thumb, Snip *s) {
+    begin(name, thumb, s);
+    for (int i = 0; i < 32; ++i) cur->in.d[i] = d_value();
+    cur->in.fpscr = fpscr_value();
+}
+
+// An A32 word of cond 1110 or 1111 as T32 (111x 1111 .... and the like have the same fields).
+static void emit_vfp(Snip *s, uint32_t w) {
+    if (s->thumb) t32(s, w >> 16, w & 0xffffu);
+    else a32(s, w);
+}
+static void emit_neon(Snip *s, uint32_t w) {
+    if (!s->thumb) a32(s, w);
+    else if ((w >> 25) == 0x79) t32(s, 0xef00u | ((w >> 24) & 1u) << 12 | ((w >> 16) & 0xffu), w & 0xffffu);
+    else t32(s, 0xf900u | ((w >> 16) & 0xffu), w & 0xffffu);
+}
+
+// What qemu-arm -cpu max executes and this CPU does not have (the front end's a32_unimplemented):
+// half precision (FEAT_FP16), VQRDMLAH/VQRDMLSH (FEAT_RDM), VCVT.BF16.F32 (FEAT_BF16), VJCVT
+// (FEAT_JSCVT), VINS/VMOVX (FEAT_FP16).
+static int not_here(uint32_t w) {
+    unsigned u = (w >> 24) & 1u, b4 = (w >> 4) & 1u, a = (w >> 8) & 15u, size = (w >> 20) & 3u;
+    // VTRN, VUZP, VZIP with Vd == Vm: UNKNOWN (qemu-arm swaps the 32-bit elements of a Q register).
+    if ((w & 0xffb30810u) == 0xf3b20000u && ((w >> 7) & 15u) >= 1 && ((w >> 7) & 15u) <= 3 &&
+        (((w >> 18) & 16u) | ((w >> 12) & 15u)) == (((w >> 1) & 16u) | (w & 15u)))
+        return 1;
+    if ((w >> 25) == 0x79) { // Advanced SIMD data processing
+        if (!((w >> 23) & 1u)) {
+            if (a > 12 || (a == 12 && b4)) return (size & 1u) || (a == 12 && u);
+            return a == 11 && b4 && u;
+        }
+        if (b4) return (((w >> 7) & 1u) || ((w >> 19) & 7u)) && (a == 12 || a == 13);
+        if (size != 3) return ((w >> 6) & 1u) && (a >= 14 || ((a == 1 || a == 5 || a == 9) && size == 1));
+        if (!u || ((w >> 11) & 1u)) return 0;
+        unsigned opc1 = (w >> 16) & 3u, opc = (w >> 7) & 15u, sz = (w >> 18) & 3u;
+        if (opc1 == 1) return (opc & 8u) && sz == 1;
+        if (opc1 == 2) return sz == 1 && opc >= 8 && (opc != 12 || ((w >> 6) & 1u)) && opc != 14;
+        return opc1 == 3 && sz == 1;
+    }
+    if ((w & 0x0fbf0fd0u) == 0x0eb90bc0u) return 1;   // VJCVT
+    // VCVT between floating and fixed point with fewer than 0 fraction bits: UNPREDICTABLE, where
+    // qemu-arm computes something and the front end has it UNDEFINED.
+    if ((w & 0x0fba0e50u) == 0x0eba0a40u && (((w & 0xfu) << 1 | ((w >> 5) & 1u)) > (((w >> 7) & 1u) ? 32u : 16u)))
+        return 1;
+    if ((w & 0xffbf0f50u) == 0xfeb00a40u) return 1;   // VMOVX, VINS
+    return 0;
+}
+
+static uint32_t vfp_word(Snip *s, unsigned c) {
+    uint32_t w;
+    for (;;) {
+        unsigned k = rn_(20);
+        if (k < 8) { // data processing
+            w = c << 28 | 0x0e000a00u | (rnd() & 0x00fff1efu);
+            if (rn_(3)) w |= 1u << 6; // the two-register forms and VMOV with Vm, more than VMOV immediate
+            if (!rn_(3)) w |= 0x00b00040u; // opc1 1x11: VMOV, VABS, VNEG, VSQRT, VCMP, VCVT, VRINT (1 in 64 else)
+        } else if (k < 10) { // VSEL, VMAXNM, VMINNM, VRINT{A,N,P,M}, VCVT{A,N,P,M}
+            w = 0xfe000a00u | (rnd() & 0x00fff1efu);
+            if (coin()) w = (w & ~0x003c0000u) | (0x38u | rn_(8)) << 16 | 1u << 23 | 1u << 6;
+        } else if (k < 14) { // 8, 16 and 32-bit transfers
+            unsigned rt = coin() ? reg() : low();
+            w = c << 28 | 0x0e000a10u | rt << 12 | (rnd() & 0x00ef01e0u);
+            switch (rn_(4)) {
+            case 0: w &= ~0x00e00160u; break;                                         // VMOV Sn <-> Rt
+            case 1: w = (w & ~0x000f0000u & ~0x00000160u) | 0x00e10000u;              // VMRS, VMSR FPSCR
+                if (((w >> 20) & 1u) && coin()) w |= 0xf000u;                         // VMRS APSR_nzcv
+                if (!rn_(8)) w ^= rn_(16) << 16;                                      // the others
+                if (!((w >> 20) & 1u)) cur->in.r[rt] &= ~FPSCR_LEN_STRIDE;
+                break;
+            default: w |= 1u << 8; break;                                             // scalars, VDUP
+            }
+            if (!rn_(16)) w |= rnd() & 0xfu;
+        } else if (k < 16) { // VMOV between two core registers and D or two S
+            unsigned rt = reg(), rt2 = reg();
+            w = c << 28 | 0x0c400a10u | (rnd() & 0x001001efu) | rt2 << 16 | rt << 12;
+            if (rn_(8)) w &= ~0xc0u;
+        } else { // VLDR, VSTR, VLDM, VSTM, VPUSH, VPOP
+            unsigned rn = rn_(9) ? reg() : rn_(2) ? 13u : 15u, dbl = coin(), p, u, wb, imm8;
+            unsigned vd = rn_(32), count = 1 + rn_(dbl ? 16 : 32);
+            unsigned words = dbl ? 2 * count + (rn_(8) == 0) : count; // an odd count: FLDMX, FSTMX
+            switch (rn_(5)) {
+            case 0: case 1: p = 1, u = coin(), wb = 0, imm8 = rn_(16); break; // VLDR, VSTR
+            case 2: p = 0, u = 1, wb = coin(), imm8 = words; break;             // VLDMIA, VSTMIA, VPOP
+            case 3: p = 1, u = 0, wb = 1, imm8 = words; break;                  // VLDMDB, VSTMDB, VPUSH
+            default: p = coin(), u = !p || coin(), wb = coin(), imm8 = rn_(256); break; // (P, U 0, 0: 64-bit VMOV)
+            }
+            // Based on the PC only a load: a store there writes over the end stub, which qemu then runs.
+            unsigned l = rn == 15 || coin();
+            w = c << 28 | 0x0c000a00u | p << 24 | u << 23 | (vd & 1u) << 22 | wb << 21 | l << 20 | rn << 16 |
+                (vd >> 1) << 12 | dbl << 8 | imm8;
+            if (rn != 15) set_base(rn, rn_(16) != 0);
+            if (rn == 13) cur->in.r[13] = A32_DATA_BASE + 0x200;
+        }
+        if (s->thumb) w = (w & 0x0fffffffu) | ((w >> 28) == 15 ? 0xf0000000u : 0xe0000000u);
+        if (!not_here(w)) return w;
+    }
+}
+
+static void g_vfp(int thumb) {
+    Snip s;
+    begin_fp(thumb ? "t32 vfp" : "a32 vfp", thumb, &s);
+    unsigned n = 1 + rn_(3);
+    for (unsigned i = 0; i < n; ++i) {
+        unsigned c = thumb ? (rn_(3) ? 14u : rn_(14)) : cond();
+        uint32_t w = vfp_word(&s, c);
+        if (thumb && c != 14 && (w >> 28) != 15) t16(&s, 0xbf08u | c << 4); // it <c>
+        emit_vfp(&s, w);
+    }
+    finish(&s);
+}
+
+static uint32_t neon_word(void) {
+    uint32_t w;
+    do {
+        switch (rn_(8)) {
+        case 0: case 1: w = 0xf3b00000u | (rnd() & 0x004ff7efu); break;          // two registers, misc
+        case 2: w = 0xf3b00800u | (rnd() & 0x004ff3efu); break;                  // VTBL, VTBX, VDUP
+        case 3: w = 0xf2800010u | (rnd() & 0x017fffefu); break;                  // shifts, modified immediates
+        default: w = 0xf2000000u | (rnd() & 0x01ffffffu); break;
+        }
+    } while (not_here(w));
+    return w;
+}
+
+static void g_neon(int thumb) {
+    Snip s;
+    begin_fp(thumb ? "t32 neon" : "a32 neon", thumb, &s);
+    unsigned n = 1 + rn_(3);
+    for (unsigned i = 0; i < n; ++i) emit_neon(&s, neon_word());
+    finish(&s);
+}
+
+// CRC32{B,H,W} and CRC32C{B,H,W} (sz 3 among them: UNDEFINED).
+static void g_crc32(int thumb) {
+    Snip s;
+    begin(thumb ? "t32 crc32" : "a32 crc32", thumb, &s);
+    for (unsigned i = 0, n = 1 + rn_(3); i < n; ++i) {
+        unsigned rd = reg(), rn = reg(), rm = reg(), sz = rn_(8) ? rn_(3) : 3u, c = coin();
+        if (thumb) t32(&s, 0xfac0u | c << 4 | rn, 0xf080u | rd << 8 | sz << 4 | rm);
+        else a32(&s, A(cond(), 0x01000040u | sz << 21 | rn << 16 | rd << 12 | c << 9 | rm));
+    }
+    finish(&s);
+}
+
+static void g_neon_ls(int thumb) {
+    Snip s;
+    begin_fp(thumb ? "t32 neon load/store" : "a32 neon load/store", thumb, &s);
+    unsigned n = 1 + rn_(2), bases[2], rn = 0, rm = 0;
+    for (unsigned i = 0; i < n; ++i) {
+        do rn = reg(); while (i && (rn == rm || rn == bases[0]));
+        do rm = rn_(3) == 0 ? 15u : rn_(2) ? 13u : reg(); while (rm == rn || (i && rm == bases[0]));
+        bases[i] = rn;
+        uint32_t w = 0xf4000000u | (rnd() & 0x00a0fff0u) | rn << 16 | rm;
+        if (!thumb && !rn_(32)) w |= 1u << 20; // A32's unallocated memory hints
+        if (rm != 13 && rm != 15) cur->in.r[rm] = rn_(64) - 32;
+        emit_neon(&s, w);
+    }
+    // Aligned to 32 bytes, or not: but not to 16 alone, where qemu-arm takes a 32-byte alignment for 16
+    // (its pow2_align: TCG has no MO_ALIGN_32) and the front end faults.
+    for (unsigned i = 0; i < n; ++i) {
+        unsigned off = rn_(8) ? 0u : rn_(32);
+        cur->in.r[bases[i]] = A32_DATA_BASE + 0x100 + 32 * rn_(8) + (off == 16 ? 20u : off);
+    }
     finish(&s);
 }
 
@@ -829,7 +1079,8 @@ static unsigned failures, compared, jit_blocks, lifted;
 static int verbose;
 
 typedef struct Outcome {
-    uint32_t signo, pc, cpsr, r[15];
+    uint32_t signo, pc, cpsr, r[15], fpscr;
+    uint64_t d[32];
     uint64_t fault; // SIGSEGV of an access: its address
     int code_written;
     unsigned char data[A32_DATA_SIZE];
@@ -851,6 +1102,8 @@ static void run_here(const Case *c, const A32CaseOut *want, int mode, Outcome *o
     for (int i = 0; i < 15; ++i) s.x[i] = c->in.r[i];
     s.n = c->in.apsr >> 31, s.z = (c->in.apsr >> 30) & 1, s.c = (c->in.apsr >> 29) & 1, s.v = (c->in.apsr >> 28) & 1;
     s.q = (c->in.apsr >> 27) & 1, s.ge = (c->in.apsr >> 16) & 0xf;
+    s.fpcr = c->in.fpscr & 0x07ff0000u, s.fpsr = c->in.fpscr & 0xf800009fu;
+    for (int i = 0; i < 32; ++i) memcpy(s.vreg[i / 2] + 8 * (i % 2), &c->in.d[i], 8);
     s.pc = c->entry_key;
     s.tpidr_el0 = want->tls, s.tpidrro_el0 = want->tls_ro;
     IrMemory m = {.ctx = &mem, .read = mem_read, .write = mem_write};
@@ -938,6 +1191,8 @@ static void run_here(const Case *c, const A32CaseOut *want, int mode, Outcome *o
         }
     }
     o->cpsr = (uint32_t)aarch64_cpu_state_pstate(&s);
+    o->fpscr = (s.fpsr & 0xf800009fu) | (s.fpcr & 0x07ff0000u);
+    for (int i = 0; i < 32; ++i) memcpy(&o->d[i], s.vreg[i / 2] + 8 * (i % 2), 8);
     o->code_written = mem.code_written;
     memcpy(o->data, mem.data, A32_DATA_SIZE);
 }
@@ -976,7 +1231,9 @@ static void dump_case(const Case *c) {
     }
     fprintf(stderr, "\n  in:");
     for (int i = 0; i < 15; ++i) fprintf(stderr, " r%d=%08x", i, c->in.r[i]);
-    fprintf(stderr, " apsr=%08x\n", c->in.apsr);
+    fprintf(stderr, " apsr=%08x fpscr=%08x\n ", c->in.apsr, c->in.fpscr);
+    for (int i = 0; i < 32; ++i) fprintf(stderr, " d%d=%016" PRIx64 "%s", i, c->in.d[i], i % 6 == 5 ? "\n " : "");
+    fprintf(stderr, "\n");
 }
 
 enum { CPSR_COMPARED = 0xf80f0000u, CPSR_T = 0x20u, CPSR_IT = 0x0600fc00u };
@@ -1017,11 +1274,7 @@ static int compare(const Case *c, const A32CaseOut *want, const Outcome *got, in
         return 0;
     }
     if (got->signo >= 96) snprintf(what, sizeof what, "%s", got->why);
-    else if (c->sigill_at) {
-        if (got->signo != SIGILL_ || got->pc != c->sigill_at || got->r[0] != c->in.r[0] + 1)
-            snprintf(what, sizeof what, "signal %u at %08x, r0 %08x: not SIGILL at %08x", got->signo, got->pc,
-                     got->r[0], c->sigill_at);
-    } else if (want->signo != got->signo)
+    else if (want->signo != got->signo)
         snprintf(what, sizeof what, "signal %u at %08x, qemu %u at %08x", got->signo, got->pc, want->signo, want->pc);
     else if (want->signo && want->pc != got->pc) snprintf(what, sizeof what, "signal pc %08x, qemu %08x", got->pc, want->pc);
     else {
@@ -1030,6 +1283,11 @@ static int compare(const Case *c, const A32CaseOut *want, const Outcome *got, in
             snprintf(what, sizeof what, "cpsr %08x, qemu %08x", got->cpsr & mask, want->cpsr & mask);
         for (int i = 0; i < 15 && !what[0]; ++i)
             if (want->r[i] != got->r[i]) snprintf(what, sizeof what, "r%d %08x, qemu %08x", i, got->r[i], want->r[i]);
+        if (!what[0] && want->fpscr != got->fpscr)
+            snprintf(what, sizeof what, "fpscr %08x, qemu %08x", got->fpscr, want->fpscr);
+        for (int i = 0; i < 32 && !what[0]; ++i)
+            if (want->d[i] != got->d[i])
+                snprintf(what, sizeof what, "d%d %016" PRIx64 ", qemu %016" PRIx64, i, got->d[i], want->d[i]);
         for (unsigned i = 0; i < A32_DATA_SIZE && !what[0]; ++i)
             if (want->data[i] != got->data[i])
                 snprintf(what, sizeof what, "data +%#x: %02x, qemu %02x", i, got->data[i], want->data[i]);
@@ -1196,8 +1454,25 @@ int main(void) {
     jit_code = mmap(NULL, JIT_BYTES, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (!cases || jit_code == MAP_FAILED) return 1;
 
-    g_a32_hand();
-    g_t32_hand();
+    // A32_DIFF_WORDS: only these words, each a case of its own with random registers ("a:" A32,
+    // "t:" T32 with the first halfword high), for looking into one.
+    const char *words = getenv("A32_DIFF_WORDS");
+    if (words && *words) count = 0;
+    for (const char *p = words; p && *p;) {
+        int thumb = *p == 't';
+        uint32_t w = (uint32_t)strtoul(p + 2, (char **)&p, 16);
+        while (*p == ' ') ++p;
+        for (unsigned k = 0; k < 8; ++k) {
+            Snip s;
+            begin_fp("word", thumb, &s);
+            for (int r = 0; r < 13; ++r) set_base((unsigned)r, 1);
+            if (thumb && (w >> 16) < 0xe800) t16(&s, w & 0xffffu);
+            else if (thumb) t32(&s, w >> 16, w & 0xffffu);
+            else a32(&s, w);
+            finish(&s);
+        }
+    }
+    if (!words || !*words) g_a32_hand(), g_t32_hand();
     for (unsigned i = 0; i < count; ++i) {
         g_dp(0), g_dp(1), g_dp(2), g_dp(0), g_dp(1);
         g_mul(), g_halfmul();
@@ -1205,6 +1480,12 @@ int main(void) {
         g_ls(), g_ls(), g_ldm(), g_excl(), g_branch();
         g_t16(), g_t16(), g_t32(), g_t32(), g_t32(), g_tmem(), g_tmem(), g_tmem();
         g_it(), g_it(), g_tbranch();
+        for (int t = 0; t < 2; ++t) {
+            g_vfp(t), g_vfp(t), g_vfp(t);
+            g_neon(t), g_neon(t), g_neon(t), g_neon(t);
+            g_neon_ls(t), g_neon_ls(t);
+            g_crc32(t);
+        }
     }
 
     A32CaseOut *outs = calloc(ncases, sizeof *outs);
