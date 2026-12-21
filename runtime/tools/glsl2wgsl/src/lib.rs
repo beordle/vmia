@@ -7833,7 +7833,12 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                         let v_c = track(new_exprs.append(naga::Expression::Math { fun: naga::MathFunction::Clamp, arg: v_raw, arg1: Some(zero_f), arg2: Some(max_uv_f), arg3: None }, naga::Span::UNDEFINED));
                         let uv = track(new_exprs.append(naga::Expression::Compose { ty: vec2_f32_ty, components: vec![u_c, v_c] }, naga::Span::UNDEFINED));
                         let final_face = if let Some(arr_h) = m_arr {
-                            let base_l = track(new_exprs.append(naga::Expression::Binary { op: naga::BinaryOperator::Multiply, left: arr_h, right: i6 }, naga::Span::UNDEFINED));
+                            let nl = track(new_exprs.append(naga::Expression::ImageQuery { image: m_img, query: naga::ImageQuery::NumLayers }, naga::Span::UNDEFINED));
+                            let nl_i = track(new_exprs.append(naga::Expression::As { expr: nl, kind: naga::ScalarKind::Sint, convert: Some(4) }, naga::Span::UNDEFINED));
+                            let ncubes = track(new_exprs.append(naga::Expression::Binary { op: naga::BinaryOperator::Divide, left: nl_i, right: i6 }, naga::Span::UNDEFINED));
+                            let max_c = track(new_exprs.append(naga::Expression::Binary { op: naga::BinaryOperator::Subtract, left: ncubes, right: one_i }, naga::Span::UNDEFINED));
+                            let arr_c = track(new_exprs.append(naga::Expression::Math { fun: naga::MathFunction::Clamp, arg: arr_h, arg1: Some(zero_i), arg2: Some(max_c), arg3: None }, naga::Span::UNDEFINED));
+                            let base_l = track(new_exprs.append(naga::Expression::Binary { op: naga::BinaryOperator::Multiply, left: arr_c, right: i6 }, naga::Span::UNDEFINED));
                             track(new_exprs.append(naga::Expression::Binary { op: naga::BinaryOperator::Add, left: base_l, right: face }, naga::Span::UNDEFINED))
                         } else {
                             face
@@ -7844,7 +7849,13 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                             naga::Expression::Math { fun: naga::MathFunction::Fract, arg: m_coord, arg1: None, arg2: None, arg3: None },
                             naga::Span::UNDEFINED,
                         ));
-                        (wrapped, m_arr, None)
+                        let clamped_arr = m_arr.map(|arr_h| {
+                            let nl = track(new_exprs.append(naga::Expression::ImageQuery { image: m_img, query: naga::ImageQuery::NumLayers }, naga::Span::UNDEFINED));
+                            let nl_i = track(new_exprs.append(naga::Expression::As { expr: nl, kind: naga::ScalarKind::Sint, convert: Some(4) }, naga::Span::UNDEFINED));
+                            let max_l = track(new_exprs.append(naga::Expression::Binary { op: naga::BinaryOperator::Subtract, left: nl_i, right: one_i }, naga::Span::UNDEFINED));
+                            track(new_exprs.append(naga::Expression::Math { fun: naga::MathFunction::Clamp, arg: arr_h, arg1: Some(zero_i), arg2: Some(max_l), arg3: None }, naga::Span::UNDEFINED))
+                        });
+                        (wrapped, clamped_arr, None)
                     };
                     // Compute mip level for Exact(lod) and Gradient { x, y }
                     let lvl_i = match level {
