@@ -3548,7 +3548,7 @@ export class WebGPUVk {
       const dTex = dst.msaaLayerTextures ? dst.msaaLayerTextures[Math.min(dstLayer, dst.msaaLayerTextures.length - 1)] : dst.texture;
       const sZ = src.msaaLayerTextures ? 0 : srcLayer;
       const dZ = dst.msaaLayerTextures ? 0 : dstLayer;
-      const copyDepth = (src.is3D && dst.is3D && srcLayer === 0 && dstLayer === 0)
+      const copyDepth = (!isRawCopy && src.is3D && dst.is3D && srcLayer === 0 && dstLayer === 0)
         ? Math.min(srcMaxZ, dstMaxZ)
         : 1;
       this.#activeEnc.copyTextureToTexture(
@@ -3587,9 +3587,7 @@ export class WebGPUVk {
           (!dstIsBc || ((dx0 & 3) === 0 && (dy0 & 3) === 0)) &&
           dx0 + dstCopyW <= ((dstIsBc ? ((dw + 3) & ~3) : dw)) &&
           dy0 + dstCopyH <= ((dstIsBc ? ((dh + 3) & ~3) : dh))) {
-        const copyDepth = (src.is3D && dst.is3D && srcLayer === 0 && dstLayer === 0)
-          ? Math.min(srcMaxZ, dstMaxZ)
-          : 1;
+        const copyDepth = 1;
         const alignedBpr = Math.max(256, Math.ceil((srcCols * srcBlk) / 256) * 256);
         const tmpBuf = this.#device.createBuffer({
           size: alignedBpr * srcRows * copyDepth,
