@@ -24,12 +24,15 @@ enum {
     SNAPSHOT_LAZY_CODEC_RAW = 0,
     SNAPSHOT_LAZY_CODEC_ZSTD = 1,
     SNAPSHOT_LAZY_CODEC_LZ4 = 2,
+    SNAPSHOT_LAZY_CODEC_PACK = 3, // 0-byte content-addressed reference into mounted rootfs pack
 };
 
-// Built-in zero-dependency LZ4 raw block codec for SNAPSHOT_LAZY_CODEC_LZ4 (64 KiB page blocks).
+// Built-in zero-dependency LZ4 raw block codec for SNAPSHOT_LAZY_CODEC_LZ4 (64 KiB page blocks)
+// and built-in Zstd decompressor for SNAPSHOT_LAZY_CODEC_ZSTD (vendored third_party/zstd).
 // Returns 0 on success (with compressed byte count in *out_len), or negative Linux errno.
 int snapshot_lz4_compress(const void *src, size_t src_len, void *dst, size_t dst_cap, size_t *out_len);
 int snapshot_lz4_decompress(const void *src, size_t src_len, void *dst, size_t dst_len);
+int snapshot_zstd_decompress(const void *src, size_t src_len, void *dst, size_t dst_len);
 
 // A random-access byte source for snapshot contents.
 typedef struct SnapshotSource {

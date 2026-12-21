@@ -5,7 +5,7 @@
 
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
+#include "core/task/clock.h"
 
 #ifdef __wasm__
 #define WASM_EXPORT(name) __attribute__((export_name(name)))
@@ -63,9 +63,7 @@ static struct {
 } display = {.width = 1024, .height = 768, .scale = 1};
 
 static uint32_t now_ms(void) {
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    return (uint32_t)((uint64_t)now.tv_sec * 1000u + (uint64_t)now.tv_nsec / 1000000u);
+    return (uint32_t)((uint64_t)kernel_clock_monotonic_ns() / 1000000u);
 }
 
 static int win_create(void *ctx, uint32_t id, int32_t width, int32_t height, const char *title, int borderless,

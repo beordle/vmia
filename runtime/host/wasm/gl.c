@@ -17,6 +17,12 @@ GL_IMPORT(vmia_make_current) int gl_make_current(uint32_t context);
 // Nonzero while an asynchronous backend (WebGPU mapAsync) has a pending readback.
 GL_IMPORT(vmia_gpu_async_pending) int gl_async_pending(void);
 GL_IMPORT(vmia_gpu_export_rb) void gl_export_rb(uint32_t rb, uint32_t res_id);
+GL_IMPORT(glVertexAttrib4f) void gl_vertex_attrib4f(GLuint index, GLfloat x, GLfloat y, GLfloat z, GLfloat w);
+GL_IMPORT(glBlitFramebuffer) void gl_blit_framebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1, GLint dx0, GLint dy0, GLint dx1, GLint dy1, GLbitfield mask, GLenum filter);
+GL_IMPORT(glGetUniformBlockIndex) GLuint gl_get_uniform_block_index(GLuint prog, const GLchar *name);
+GL_IMPORT(glUniformBlockBinding) void gl_uniform_block_binding(GLuint prog, GLuint block_index, GLuint binding);
+GL_IMPORT(glBindBufferRange) void gl_bind_buffer_range(GLenum target, GLuint index, GLuint buf, uint32_t offset, uint32_t size);
+GL_IMPORT(glCopyBufferSubData) void gl_copy_buffer_sub_data(GLenum rt, GLenum wt, uint32_t ro, uint32_t wo, uint32_t sz);
 GL_IMPORT(glRenderbufferStorage) void gl_renderbuffer_storage(GLenum target, GLenum format, GLsizei width, GLsizei height);
 GL_IMPORT(glDetachShader) void gl_detach_shader(GLuint program, GLuint shader);
 GL_IMPORT(glUniform1f) void gl_uniform1f(GLint loc, GLfloat v0);
@@ -29,9 +35,6 @@ GL_IMPORT(glDepthMask) void gl_depth_mask(GLboolean flag);
 GL_IMPORT(glColorMask) void gl_color_mask(GLboolean r, GLboolean g, GLboolean b, GLboolean a);
 GL_IMPORT(glVertexAttribDivisor) void gl_vertex_attrib_divisor(GLuint idx, GLuint div);
 GL_IMPORT(glDrawElementsInstanced) void gl_draw_elements_instanced(GLenum mode, GLsizei count, GLenum type, uintptr_t off, GLsizei prim);
-GL_IMPORT(glBlitFramebuffer) void gl_blit_framebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1,
-                                                      GLint dx0, GLint dy0, GLint dx1, GLint dy1,
-                                                      GLbitfield mask, GLenum filter);
 // GL's string `name` (`index` of it for GL_EXTENSIONS, -1 for the whole), at most `capacity`
 // bytes of it into `out`: its length, or -1 when there is none.
 GL_IMPORT(vmia_string) int gl_string(GLenum name, int index, char *out, int capacity);
@@ -222,12 +225,6 @@ static void gles_attrib_div(void *ctx, uint32_t idx, uint32_t div) { (void)ctx; 
 static void gles_draw_elem_inst(void *ctx, uint32_t m, int32_t c, uint32_t t, uint64_t off, int32_t p) {
     (void)ctx; gl_draw_elements_instanced(m, c, t, (uintptr_t)off, p);
 }
-static void gles_blit_fb(void *ctx, int32_t sx0, int32_t sy0, int32_t sx1, int32_t sy1,
-                         int32_t dx0, int32_t dy0, int32_t dx1, int32_t dy1,
-                         uint32_t mask, uint32_t filter) {
-    (void)ctx;
-    gl_blit_framebuffer(sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, mask, filter);
-}
 static void gles_gen_buf(void *ctx, int32_t n, uint32_t *ids) { (void)ctx; glGenBuffers(n, ids); }
 static void gles_del_buf(void *ctx, int32_t n, const uint32_t *ids) { (void)ctx; glDeleteBuffers(n, ids); }
 static void gles_bind_buf(void *ctx, uint32_t t, uint32_t id) { (void)ctx; glBindBuffer(t, id); }
@@ -266,6 +263,29 @@ static void gles_read_pixels(void *ctx, int32_t x, int32_t y, int32_t w, int32_t
 }
 static int gles_async_pending(void *ctx) { (void)ctx; return gl_async_pending(); }
 static void gles_export_rb(void *ctx, uint32_t rb, uint32_t res_id) { (void)ctx; gl_export_rb(rb, res_id); }
+static void gles_va4f(void *ctx, uint32_t idx, float x, float y, float z, float w) { (void)ctx; gl_vertex_attrib4f(idx, x, y, z, w); }
+static void gles_blit_fb(void *ctx, int32_t sx0, int32_t sy0, int32_t sx1, int32_t sy1,
+                         int32_t dx0, int32_t dy0, int32_t dx1, int32_t dy1,
+                         uint32_t mask, uint32_t filter) {
+    (void)ctx;
+    gl_blit_framebuffer(sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, mask, filter);
+}
+static uint32_t gles_get_ubo_idx(void *ctx, uint32_t prog, const char *name) {
+    (void)ctx;
+    return gl_get_uniform_block_index(prog, name);
+}
+static void gles_ubo_bind(void *ctx, uint32_t prog, uint32_t block_idx, uint32_t binding) {
+    (void)ctx;
+    gl_uniform_block_binding(prog, block_idx, binding);
+}
+static void gles_bind_buf_range(void *ctx, uint32_t target, uint32_t index, uint32_t buf, uint64_t offset, uint64_t size) {
+    (void)ctx;
+    gl_bind_buffer_range(target, index, buf, (uint32_t)offset, (uint32_t)size);
+}
+static void gles_copy_buf_sub(void *ctx, uint32_t rt, uint32_t wt, uint64_t ro, uint64_t wo, uint64_t sz) {
+    (void)ctx;
+    gl_copy_buffer_sub_data(rt, wt, (uint32_t)ro, (uint32_t)wo, (uint32_t)sz);
+}
 
 const HostGlesApi *wasm_gles_api(void) {
     static const HostGlesApi api = {
@@ -292,7 +312,6 @@ const HostGlesApi *wasm_gles_api(void) {
         .uniform3f = gles_u3f, .uniform4f = gles_u4f, .uniform_matrix4fv = gles_umat4,
         .uniform_matrix3fv = gles_umat3, .depth_mask = gles_depth_mask, .color_mask = gles_color_mask,
         .vertex_attrib_divisor = gles_attrib_div, .draw_elements_instanced = gles_draw_elem_inst,
-        .blit_framebuffer = gles_blit_fb,
         .gen_buffers = gles_gen_buf, .delete_buffers = gles_del_buf,
         .bind_buffer = gles_bind_buf, .buffer_data = gles_buf_data, .buffer_sub_data = gles_buf_sub,
         .gen_vertex_arrays = gles_gen_vao, .delete_vertex_arrays = gles_del_vao,
@@ -303,6 +322,11 @@ const HostGlesApi *wasm_gles_api(void) {
         .tex_parameteri = gles_tex_parami, .tex_image_2d = gles_tex_img2d, .tex_sub_image_2d = gles_tex_sub2d,
         .draw_arrays = gles_draw_arrays, .draw_elements = gles_draw_elements,
         .read_pixels = gles_read_pixels, .async_pending = gles_async_pending, .export_renderbuffer = gles_export_rb,
+        .vertex_attrib4f = gles_va4f, .blit_framebuffer = gles_blit_fb,
+        .get_uniform_block_index = gles_get_ubo_idx,
+        .uniform_block_binding = gles_ubo_bind,
+        .bind_buffer_range = gles_bind_buf_range,
+        .copy_buffer_sub_data = gles_copy_buf_sub,
     };
     return &api;
 }

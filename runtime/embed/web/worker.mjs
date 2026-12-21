@@ -254,7 +254,17 @@ async function createCosRangeReader(rawUrl) {
       return -5;
     }
   };
-  const reader = {url, size, etag, stats, readRangeSync, close: () => {}, lazy: true};
+  const readRangeAsync = async (offset, length) => {
+    const headers = {Range: `bytes=${offset}-${offset + length - 1}`};
+    if (etag) headers['If-Match'] = etag;
+    const res = await fetch(url, {headers, cache: 'no-store'});
+    if (res.status !== 206 && res.status !== 200) throw new Error(`${rawUrl}: HTTP ${res.status}`);
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    stats.reqs++;
+    stats.bytes += bytes.length;
+    return bytes;
+  };
+  const reader = {url, size, etag, stats, readRangeSync, readRangeAsync, close: () => {}, lazy: true};
   rangeReaders.push(reader);
   return reader;
 }
@@ -461,14 +471,19 @@ onmessage = async ({data}) => {
     const rootfsPath = data.rootfsUrl || 'rootfs.pack';
     const useLazyRoot = Boolean(data.restore || data.lazyRoot === '1' || data.lazyRoot === true) && data.lazyRoot !== 'off';
     const pack = useLazyRoot || data.load ? null : fetchPack(rootfsPath, 'the root file system');
-    const manifest = aot.enabled && !data.restore && !data.load ? fetchJson('rootfs.aot.json').catch(() => null) : null;
-    const mtDisabled = data.mt === '0' || data.mt === 'off' || data.mt === 'false';
-    const canMt = !mtDisabled && typeof SharedArrayBuffer !== 'undefined' &&
+    const canMt = data.mt !== '0' && data.mt !== 'off' && data.mt !== 'false' &&
+      typeof SharedArrayBuffer !== 'undefined' &&
       (typeof crossOriginIsolated === 'undefined' || crossOriginIsolated);
+    let isMt = false;
     const wasm = canMt
-      ? await compileRuntime({threads: true}).catch(() => compileRuntime())
+      ? await compileRuntime({threads: true}).then(m => { isMt = true; return m; }).catch(() => compileRuntime())
       : await compileRuntime();
-    trail(canMt ? 'vmia-mt.wasm (or fallback) compiled' : 'vmia.wasm compiled');
+    const manifest = aot.enabled && !data.load
+      ? (isMt
+          ? fetchJson('rootfs-mt.aot.json').then(m => m || fetchJson('rootfs.aot.json')).catch(() => null)
+          : fetchJson('rootfs.aot.json').catch(() => null))
+      : null;
+    trail(isMt ? 'vmia-mt.wasm compiled' : 'vmia.wasm compiled');
     let nextAudioId = 1;
     const output = {
       stdout: bytes => postMessage({type: 'output', bytes}, [bytes.buffer]),
@@ -494,8 +509,8 @@ onmessage = async ({data}) => {
       } : undefined,
       aotModule: (name, functions, state) =>
         trail(`module ${name.slice(0, 8)} ${state} (${functions} blocks)`, state === 'instantiated'),
+      ioActivity: info => postMessage({type: 'io', ...info}),
     };
-    const gpu = !data.gpu ? ['--no-gpu'] : data.gpu === 'auto' ? [] : ['--gpu'];
     const audio = data.audio ? ['--audio'] : [];
     if (data.load) return await loadSnapshot(data, wasm, output, [...egressOf(data), ...sourceOf(data)]);
     const isDesktop = Array.isArray(data.gui) && data.gui.length > 0;
@@ -528,6 +543,7 @@ onmessage = async ({data}) => {
         }
       }
     }
+    const gpu = !data.gpu ? ['--no-gpu'] : (output.gl || data.gpu !== 'auto') ? ['--gpu'] : [];
     let guiOverlayArgs = [];
     if (overlayScreen) {
       const proxy = new Proxy({}, {get: (_, name) => (...args) => vmia[name](...args)});
@@ -548,7 +564,7 @@ onmessage = async ({data}) => {
       desktop.input({type: 'screen', width: data.width, height: data.height, ratio: data.ratio || 1});
       vmia.screen(data.width, data.height);
     }
-    const taking = aot.enabled && !data.restore && !data.postcopy ? takeImages(wasm, manifest) : null;
+    const taking = aot.enabled && !data.postcopy ? takeImages(wasm, manifest) : null;
     const skipWarm = data.noWarm === '1' || data.noWarm === 'true' || data.noWarm === true;
     currentAppKey = AppInstaller.appKey({
       gui: isDesktop ? data.gui : null,
@@ -565,8 +581,11 @@ onmessage = async ({data}) => {
     trail('vmia.wasm instantiated');
     if (useLazyRoot) {
       const rootReader = await createCosRangeReader(rootfsPath);
-      vmia.imageSource('rootfs', rootReader.size, rootReader.readRangeSync, rootReader.url);
-      trail(`lazy COS rootfs mounted (${rootfsPath}, 1 MiB Range blocks)`);
+      await vmia.imageSourceAsync('rootfs', rootReader.size, rootReader.readRangeAsync, {
+        url: rootReader.url,
+        syncFallback: rootReader.readRangeSync,
+      });
+      trail(`lazy COS rootfs mounted (${rootfsPath}, async 1 MiB Range blocks)`);
     } else {
       await takeRoot(pack);
     }
@@ -637,28 +656,29 @@ onmessage = async ({data}) => {
     if (data.restore) {
       const canSab = Boolean(data.isolated && typeof SharedArrayBuffer === 'function');
       postMessage({type: 'status', text: `Restoring ${data.restore} lazily over HTTP 206 Range${canSab ? '' : ' (async no-SAB)'}…`});
-      const restoreArgs = ['restore', '--lazy', '--remap', '/', '--remap', '/tmp', '--root', 'rootfs', 'cos://snap'];
+      const restoreArgs = ['restore', ...(isDesktop ? ['--gui'] : []), ...gpu, ...audio, '--lazy', '--remap', '/', '--remap', '/tmp', '--root', 'rootfs', 'cos://snap'];
       let snapSize = 0;
       let reqLabel = '';
       if (canSab) {
         const snapReader = await createCosRangeReader(data.restore);
         snapSize = snapReader.size;
-        vmia.snapshotSource(snapReader.size, snapReader.readRangeSync, {url: data.restore});
+        vmia.snapshotSource(snapReader.size, snapReader.readRangeSync, {url: snapReader.url});
         reqLabel = `, ${snapReader.stats.reqs} Range reqs`;
       } else {
         const asyncReader = await createAsyncHttpRangeReader(data.restore);
         snapSize = asyncReader.size;
         vmia.onBaseSourceOpen(async (url) => createAsyncHttpRangeReader(url));
         vmia.snapshotSourceAsync(asyncReader.size, asyncReader.asyncReadRange, {
-          url: data.restore, etag: asyncReader.etag, blockSize: 65536,
+          url: asyncReader.url || data.restore, etag: asyncReader.etag, blockSize: 65536,
         });
         reqLabel = ' (async no-SAB)';
       }
-      const running = vmia.run(restoreArgs, {stdin: true});
+      const running = vmia.run(restoreArgs, isDesktop ? {} : {stdin: true});
       const ms = (performance.now() - began).toFixed(0);
+      const mtLabel = vmia.workers > 1 ? `, ${vmia.workers} cores` : '';
       postMessage({
         type: 'ready',
-        text: `Live migrated from ${data.restore} (${(snapSize / 1024).toFixed(0)} KiB${reqLabel}, ${ms}ms)`,
+        text: `Live migrated from ${data.restore} (${(snapSize / 1024).toFixed(0)} KiB${reqLabel}${mtLabel}${gpuBackend}, ${ms}ms)`,
       });
       postMessage({type: 'exit', status: await running});
       return;
@@ -809,6 +829,7 @@ async function takeImages(wasm, manifest) {
   if (store) trail(`AOT cache: ${store.backend}`);
   const resolvedManifest = await manifest;
   const manifestSha = resolvedManifest?.sha256 || '';
+  const modDir = resolvedManifest?.index ? `${resolvedManifest.index}.d` : 'rootfs.aot.d';
   const HOT_PRELOAD_LIMIT = 96;
   const usedShards = new Set();
   const shippedSet = new Set();
@@ -823,7 +844,7 @@ async function takeImages(wasm, manifest) {
       }, 1500);
     }
   };
-  const load = moduleLoader(store, name => new URL(`rootfs.aot.d/${name}.wasm`, import.meta.url), recordHotShard);
+  const load = moduleLoader(store, name => new URL(`${modDir}/${name}.wasm`, import.meta.url), recordHotShard);
   const modules = [];
   const bgPreload = [];
   const index = await shippedIndex(store, resolvedManifest);

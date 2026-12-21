@@ -571,11 +571,26 @@ function updateAotPill(info) {
   }
 }
 
+let ioHideTimer = null;
+const ioPill = document.getElementById('io-pill');
+const ioLabel = ioPill?.querySelector('.label');
+function updateIoPill({active, inflight, blocks}) {
+  if (!ioPill || !ioLabel) return;
+  clearTimeout(ioHideTimer);
+  if (active && inflight > 0) {
+    ioLabel.textContent = `Loading cold data (${inflight} req · ${blocks} MiB)…`;
+    ioPill.classList.add('visible');
+  } else {
+    ioHideTimer = setTimeout(() => ioPill.classList.remove('visible'), 180);
+  }
+}
+
 function fromWorker({data}) {
   switch (data.type) {
   case 'trail': step(data.text, data.replace); break;
   case 'output': terminal.write(data.bytes); break;
   case 'status': say(data.text); break;
+  case 'io': updateIoPill(data); break;
   case 'started': workerStarted = true; break;
   case 'fatal': workerFailed(data.text); break;
   case 'ready':

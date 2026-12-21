@@ -457,7 +457,7 @@ static int build(const AotOptions *options, const AotRegion *regions, size_t reg
     shadow_aot_writer_init(&writer, X86_64_WASM_AOT_ID, translator);
     ShadowShareFingerprint fingerprint;
     x86_64_wasm_fingerprint(&isa, &fingerprint);
-    uint32_t wasm_flags = options->aggressive ? IR_WASM_F_AGGRESSIVE : 0u;
+    uint32_t wasm_flags = IR_WASM_F_PIC | (options->aggressive ? IR_WASM_F_AGGRESSIVE : 0u);
     uint32_t fingerprint_number = shadow_aot_writer_fingerprint(&writer, &fingerprint);
     X86LiftOptions lift = {.policy = &isa, .inline_float = 1, .superblock = 1, .stop_at_call = 1}; // superblock + inline SSE float
     IrBlock *blocks = malloc(IR_WASM_MODULE_BLOCKS * sizeof(*blocks));
@@ -478,8 +478,7 @@ static int build(const AotOptions *options, const AotRegion *regions, size_t reg
         // A module can run only if all its code regions are mapped together.
         // Keep shared libc independent of whichever executable supplied the
         // first profile, including when two executables use the same address.
-        for (size_t i = 0; i < distinct; ++i)
-            if (wanted[i].native_fn == IR_NATIVE_MUSL) standalone[wanted[i].region] = 1;
+        for (size_t r = 0; r < region_count; ++r) standalone[r] = 1; // 1 region per PIC module (1 pc_delta)
         for (size_t i = 0; i < distinct; ++i)
             by_pc[i] = (WantedPc){
                 .pc = regions[wanted[i].region].key.start + wanted[i].offset,
@@ -567,7 +566,7 @@ static int build(const AotOptions *options, const AotRegion *regions, size_t reg
                 ++stats->refused;
                 continue;
             }
-            fold_ro_loads(block, regions, region_count, held_compat, ro_used);
+            if (!(wasm_flags & IR_WASM_F_PIC)) fold_ro_loads(block, regions, region_count, held_compat, ro_used);
             block->native_fn = cur_native_fn;
             if (cur_ic_target && block->term.kind == IR_TERM_JUMP_IND && block->term.hint != IR_HINT_RETURN)
                 block->term.ic_target = region->key.start + cur_ic_target;

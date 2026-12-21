@@ -46,7 +46,7 @@ static int fold(const IrOp *op, uint64_t x, uint64_t y, uint64_t *out) {
 // truncation of x extended to x's own type...), or IR_NONE.
 static IrValue identity(const IrBlock *b, const IrOp *op) {
     const IrOp *ops = b->ops;
-    int cb = op->b != IR_NONE && ops[op->b].op == IR_CONST && integer((IrType)ops[op->b].ty);
+    int cb = op->b != IR_NONE && ops[op->b].op == IR_CONST && !(ops[op->b].flags & IR_OP_PC_REL) && integer((IrType)ops[op->b].ty);
     uint64_t y = cb ? ops[op->b].imm & ir_mask((IrType)ops[op->b].ty) : 0, m = ir_mask((IrType)op->ty);
     switch ((IrOpcode)op->op) {
     case IR_ADD: case IR_SUB: case IR_OR: case IR_XOR: return (op->op == IR_OR && op->a == op->b) || (cb && y == 0) ? op->a : IR_NONE;
@@ -173,8 +173,8 @@ static void simplify(IrBlock *b) {
             (op->b == IR_NONE || op->b < i)) {
             const IrOp *x = &b->ops[op->a], *y = op->b != IR_NONE ? &b->ops[op->b] : NULL;
             uint64_t value;
-            if (x->op == IR_CONST && integer((IrType)x->ty) &&
-                (!y || (y->op == IR_CONST && integer((IrType)y->ty))) &&
+            if (x->op == IR_CONST && !(x->flags & IR_OP_PC_REL) && integer((IrType)x->ty) &&
+                (!y || (y->op == IR_CONST && !(y->flags & IR_OP_PC_REL) && integer((IrType)y->ty))) &&
                 fold(op, x->imm & ir_mask((IrType)x->ty), y ? y->imm & ir_mask((IrType)y->ty) : 0, &value)) {
                 op->op = IR_CONST, op->imm = value, op->a = op->b = IR_NONE, op->aux = 0;
             } else {
@@ -206,7 +206,7 @@ static void simplify(IrBlock *b) {
                     pa = pb, pb = tmp;
                 }
                 if (p->op == op->op && p->ty == op->ty && p->sty == op->sty &&
-                    (op->op == IR_CONST ? p->imm == op->imm : (pa == ka && pb == kb))) {
+                    (op->op == IR_CONST ? (p->imm == op->imm && ((p->flags ^ op->flags) & IR_OP_PC_REL) == 0) : (pa == ka && pb == kb))) {
                     same[i] = prev;
                     continue;
                 }
@@ -217,7 +217,7 @@ static void simplify(IrBlock *b) {
     if (b->term.cond != IR_NONE && b->term.cond < b->nops) b->term.cond = same[b->term.cond];
     if (b->term.target != IR_NONE && b->term.target < b->nops) b->term.target = same[b->term.target];
     if (b->term.kind == IR_TERM_JUMP_IND && !b->term.no_chain && b->term.target != IR_NONE &&
-        b->term.target < b->nops && b->ops[b->term.target].op == IR_CONST) {
+        b->term.target < b->nops && b->ops[b->term.target].op == IR_CONST && !(b->ops[b->term.target].flags & IR_OP_PC_REL)) {
         b->term.kind = IR_TERM_JUMP;
         b->term.pc = b->ops[b->term.target].imm;
         b->term.target = IR_NONE;

@@ -203,7 +203,7 @@ function makeSyncHostFS(config, memory) {
   };
 }
 
-function makeStubs(compiled, memory, aotCall, getImageRead, hostfsConfig, nativeWasmHooks) {
+function makeStubs(compiled, memory, aotCall, getImageRead, getSnapshotRead, hostfsConfig, nativeWasmHooks) {
   const bytes = () => new Uint8Array(memory.buffer);
   const view = () => new DataView(memory.buffer);
   const wasi = {
@@ -246,6 +246,12 @@ function makeStubs(compiled, memory, aotCall, getImageRead, hostfsConfig, native
       return reader(offset, length >>> 0, dst) | 0;
     },
     ...makeSyncHostFS(hostfsConfig, memory),
+    snapshot_read: (offset, length, dstPtr) => {
+      const reader = getSnapshotRead();
+      if (!reader) return -5;
+      const dst = bytes().subarray(dstPtr >>> 0, (dstPtr >>> 0) + (length >>> 0));
+      return reader(offset, length >>> 0, dst) | 0;
+    },
     native_wasm_run: (proc, tid) => nativeWasmHooks.run(proc >>> 0, tid >>> 0),
     native_wasm_resume: (proc, tid, ret) => nativeWasmHooks.resume(proc >>> 0, tid >>> 0, ret),
   };
@@ -265,6 +271,7 @@ async function runHelper({module, memory, workerId, stackTop, tlsBase, hostfsCon
   const wakeWord = wakeBuffer ? new Int32Array(wakeBuffer) : null;
   const hasWaitAsync = !!(wakeWord && typeof Atomics.waitAsync === 'function');
   let imageRead = null;
+  let snapshotRead = null;
   const table = new WebAssembly.Table({element: 'anyfunc', initial: 1});
   // Synchronously, as Vmia.load makes it (vmia.mjs): WebKit may never settle an asynchronous
   // instantiate of bytes made as a worker starts.
@@ -452,7 +459,7 @@ async function runHelper({module, memory, workerId, stackTop, tlsBase, hostfsCon
 
   const instance = await WebAssembly.instantiate(
     module,
-    makeStubs(module, memory, trampoline.instance.exports.call, () => imageRead, hostfsConfig, nativeWasmHooks),
+    makeStubs(module, memory, trampoline.instance.exports.call, () => imageRead, () => snapshotRead, hostfsConfig, nativeWasmHooks),
   );
   exports = instance.exports;
   if (exports.__stack_pointer) exports.__stack_pointer.value = stackTop;
@@ -496,6 +503,8 @@ async function runHelper({module, memory, workerId, stackTop, tlsBase, hostfsCon
       poke();
     } else if (msg && msg.type === 'image_source' && msg.url && msg.size) {
       imageRead = makeSyncRangeReader(msg.url, msg.size);
+    } else if (msg && msg.type === 'snapshot_source' && msg.url && msg.size) {
+      snapshotRead = makeSyncRangeReader(msg.url, msg.size);
     } else if (msg && (msg.type === 'native_wasm_load' || msg.type === 'native_wasm_drop')) {
       pendingNativeWasm.push(msg);
       poke();

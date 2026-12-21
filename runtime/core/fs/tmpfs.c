@@ -4145,3 +4145,24 @@ int kernel_tmpfs_node_object(KernelTmpFs *fs, uint64_t ino, uint64_t end, int64_
     unlock(fs);
     return error;
 }
+
+int kernel_tmpfs_node_read(KernelTmpFs *fs, uint64_t ino, uint64_t offset, void *dst, size_t size) {
+    memset(dst, 0, size);
+    lock(fs);
+    uint32_t index = node_of_ino(fs, ino);
+    if (!index) {
+        unlock(fs);
+        return -LINUX_ENOENT;
+    }
+    uint64_t file_size = node_at(fs, index)->size;
+    int error = 0;
+    if (offset < file_size && size) {
+        uint64_t avail = file_size - offset;
+        size_t take = avail < size ? (size_t)avail : size;
+        unsigned char *src = NULL;
+        error = hold_view(fs, index, offset, offset + take, &src);
+        if (!error) memcpy(dst, src + offset, take);
+    }
+    unlock(fs);
+    return error;
+}

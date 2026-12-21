@@ -127,8 +127,14 @@ export class Desktop {
       window.y = Math.max(0, Math.min(this.#height - height, 48 + step));
     }
     this.#windows.set(id, window);
-    this.#order.push(id);
-    if (!parent || (x === 0 && y === 0)) this.#setFocus(id);
+    const hasMaximized = !parent && [...this.#windows.values()].some(
+      w => w.id !== id && (w.state === 'maximize' || w.state === 'fullscreen'));
+    if (hasMaximized) {
+      this.#order.unshift(id);
+    } else {
+      this.#order.push(id);
+      if (!parent || (x === 0 && y === 0)) this.#setFocus(id);
+    }
     this.#onWindowChange?.({open: this.#windows.size > 0, count: this.#windows.size, title: window.title || ''});
     return true;
   }
@@ -184,6 +190,7 @@ export class Desktop {
         window.restore = {x: window.x, y: window.y, width: window.width, height: window.height};
         window.x = 0, window.y = 0;
         if (what === 'maximize') this.#vmia.configure(id, this.#width, this.#height, true, false);
+        this.#raise(id);
       } else if (window.restore) {
         window.x = window.restore.x, window.y = window.restore.y;
         this.#vmia.configure(id, window.restore.width, window.restore.height, false, false);

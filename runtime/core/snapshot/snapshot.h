@@ -104,6 +104,8 @@ enum {
     // instance's), which a process table of version 12 or older does not carry. A reader without it gives the
     // process its own caller's.
     SNAPSHOT_LIMITS = 34,
+    // Session-level content-addressed cold-page payload pool referenced by SNAPSHOT_LAZY_TOC v1.
+    SNAPSHOT_SESSION_COLD_POOL = 35,
     // Section 14 is the first record in a session envelope, or the System V
     // namespace inside a process image, which always starts with SNAPSHOT_HEADER.
     SNAPSHOT_SYSV_IPC = 14,
@@ -187,6 +189,10 @@ typedef struct {
     unsigned members, objects;
     SnapshotMember member[SNAPSHOT_SESSION_LIMIT];
     SnapshotSessionObject object[SNAPSHOT_SESSION_OBJECT_LIMIT];
+    const unsigned char *cold_pool_data;
+    const struct SnapshotSource *cold_pool_source;
+    uint64_t cold_pool_offset;
+    uint64_t cold_pool_size;
 } SnapshotSession;
 
 typedef struct {
