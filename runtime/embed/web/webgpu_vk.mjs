@@ -3564,37 +3564,50 @@ export class WebGPUVk {
       this.#pendingBlitFlush = true;
       return 0;
     }
-    // Cross-format bit-exact vkCmdCopyImage between same-bpp formats (e.g. r32uint <-> rgba8unorm):
+    // Cross-format bit-exact vkCmdCopyImage between same-bpp formats (incl. uncompressed <-> BC):
     // route through a GPU staging buffer so WebGPU preserves exact bit patterns without float conversion.
+    const srcIsBc = src.format.startsWith('bc');
+    const dstIsBc = dst.format.startsWith('bc');
     if (isRawCopy && !is3dSlice && !isDepthFmt && !dst.format.startsWith('depth') && dst.format !== 'stencil8' &&
         src.sampleCount === 1 && dst.sampleCount === 1 && src.format !== dst.format &&
-        !src.format.startsWith('bc') && !dst.format.startsWith('bc') &&
         sx0 >= 0 && sy0 >= 0 && dx0 >= 0 && dy0 >= 0 && cw > 0 && ch > 0 &&
-        (dx1 - dx0) === cw && (dy1 - dy0) === ch &&
-        sx0 + cw <= sw && sy0 + ch <= sh && dx0 + cw <= dw && dy0 + ch <= dh &&
+        sx0 + cw <= sw && sy0 + ch <= sh &&
         typeof this.#activeEnc.copyTextureToBuffer === 'function' &&
         typeof this.#activeEnc.copyBufferToTexture === 'function') {
-      const srcBpp = webgpuFormatBytesPerPixel(src.format);
-      const dstBpp = webgpuFormatBytesPerPixel(dst.format);
-      if (srcBpp > 0 && srcBpp === dstBpp) {
+      const srcBlk = srcIsBc ? ((src.format.startsWith('bc1-') || src.format.startsWith('bc4-')) ? 8 : 16) : webgpuFormatBytesPerPixel(src.format);
+      const dstBlk = dstIsBc ? ((dst.format.startsWith('bc1-') || dst.format.startsWith('bc4-')) ? 8 : 16) : webgpuFormatBytesPerPixel(dst.format);
+      const srcCols = srcIsBc ? ((cw + 3) >>> 2) : cw;
+      const srcRows = srcIsBc ? ((ch + 3) >>> 2) : ch;
+      const srcCopyW = srcIsBc ? (srcCols * 4) : cw;
+      const srcCopyH = srcIsBc ? (srcRows * 4) : ch;
+      const dstCopyW = dstIsBc ? (srcCols * 4) : srcCols;
+      const dstCopyH = dstIsBc ? (srcRows * 4) : srcRows;
+      if (srcBlk > 0 && srcBlk === dstBlk &&
+          (!srcIsBc || ((sx0 & 3) === 0 && (sy0 & 3) === 0)) &&
+          (!dstIsBc || ((dx0 & 3) === 0 && (dy0 & 3) === 0)) &&
+          dx0 + dstCopyW <= ((dstIsBc ? ((dw + 3) & ~3) : dw)) &&
+          dy0 + dstCopyH <= ((dstIsBc ? ((dh + 3) & ~3) : dh))) {
         const copyDepth = (src.is3D && dst.is3D && srcLayer === 0 && dstLayer === 0)
           ? Math.min(srcMaxZ, dstMaxZ)
           : 1;
-        const alignedBpr = Math.max(256, Math.ceil((cw * srcBpp) / 256) * 256);
+        const alignedBpr = Math.max(256, Math.ceil((srcCols * srcBlk) / 256) * 256);
         const tmpBuf = this.#device.createBuffer({
-          size: alignedBpr * ch * copyDepth,
+          size: alignedBpr * srcRows * copyDepth,
           usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
         });
         this.#activeEnc.copyTextureToBuffer(
           {texture: src.texture, mipLevel: srcMip, origin: [sx0, sy0, srcLayer]},
-          {buffer: tmpBuf, bytesPerRow: alignedBpr, rowsPerImage: ch},
-          [cw, ch, copyDepth],
+          {buffer: tmpBuf, bytesPerRow: alignedBpr, rowsPerImage: srcRows},
+          [srcCopyW, srcCopyH, copyDepth],
         );
         this.#activeEnc.copyBufferToTexture(
-          {buffer: tmpBuf, bytesPerRow: alignedBpr, rowsPerImage: ch},
+          {buffer: tmpBuf, bytesPerRow: alignedBpr, rowsPerImage: srcRows},
           {texture: dst.texture, mipLevel: dstMip, origin: [dx0, dy0, dstLayer]},
-          [cw, ch, copyDepth],
+          [dstCopyW, dstCopyH, copyDepth],
         );
+        if (typeof this.#device.queue.onSubmittedWorkDone === 'function') {
+          this.#device.queue.onSubmittedWorkDone().then(() => tmpBuf.destroy());
+        }
         this.#lastRenderedImgId = dstId;
         this.#pendingBlitFlush = true;
         return 0;
@@ -4390,6 +4403,26 @@ export class WebGPUVk {
       this.#usedOccQueries.clear();
       this.#activePass.end();
       this.#activePass = null;
+      if (this.#activeEnc && this.#activeColorRefs.length > 0) {
+        for (const ref of this.#activeColorRefs) {
+          if (!ref || !ref.resolveRef) continue;
+          const extraLayers = Math.min(
+            (ref.img.arrayLayers || 1) - ref.layer,
+            (ref.resolveRef.img.arrayLayers || 1) - ref.resolveRef.layer,
+          );
+          for (let li = 1; li < extraLayers; ++li) {
+            const rp = this.#activeEnc.beginRenderPass({
+              colorAttachments: [{
+                view: this.#getRtView(ref.img, ref.mip, ref.layer + li, ref.fmt),
+                resolveTarget: this.#getRtView(ref.resolveRef.img, ref.resolveRef.mip, ref.resolveRef.layer + li, ref.resolveRef.fmt),
+                loadOp: 'load',
+                storeOp: 'store',
+              }],
+            });
+            rp.end();
+          }
+        }
+      }
       const dImg = this.#activeDepthImg;
       this.#activeDepthImg = null;
       this.#activeRpLoadDesc = null;
