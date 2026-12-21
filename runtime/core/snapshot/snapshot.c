@@ -3922,9 +3922,10 @@ static int restore_lazy_toc(KernelSnapshotRestore *restore, RestoreState *state,
                                             e->comp_len, e->codec, e->shared, NULL);
                 }
                 if (err) {
+                    uint64_t bad_start = e->start;
                     free(entries);
                     return FAIL(restore, err, "cannot register lazy TOC v1 memory at 0x%llx",
-                                (unsigned long long)e->start);
+                                (unsigned long long)bad_start);
                 }
             }
             free(entries);
