@@ -1138,11 +1138,17 @@ static void musl_init(MuslEntries *d, const KernelImageFs *image) {
 static void code_mapped(void *context, uint64_t start, uint64_t size, const void *contents, uint64_t length,
                         uint64_t offset) {
     WasmProcess *self = context;
-    if (!aot.profiling && !aot.live_profile && (aot.off || !image_has_size(length))) return;
+    aot_mt_lock();
+    if (!aot.profiling && !aot.live_profile && (aot.off || !image_has_size(length))) {
+        aot_mt_unlock();
+        return;
+    }
     for (size_t i = 0; i < self->aot_map_count; ++i) // known already (the loader's mapping, watch_image)
         if (self->aot_maps[i].key.start == start && self->aot_maps[i].key.end == start + size &&
-            self->aot_maps[i].key.origin == start - offset)
+            self->aot_maps[i].key.origin == start - offset) {
+            aot_mt_unlock();
             return;
+        }
     ShadowContentIdentity content = {.size = length};
     digest_of(contents, length, content.sha256);
     AotMapping mapping = {.key = shadow_share_content_key(&content, start, size, offset),
@@ -1177,15 +1183,20 @@ static void code_mapped(void *context, uint64_t start, uint64_t size, const void
     if (self->aot_map_count == self->aot_map_capacity) {
         size_t capacity = self->aot_map_capacity ? 2 * self->aot_map_capacity : 8;
         AotMapping *grown = realloc(self->aot_maps, capacity * sizeof(*grown));
-        if (!grown) return; // not known: interpreted
+        if (!grown) {
+            aot_mt_unlock();
+            return; // not known: interpreted
+        }
         self->aot_maps = grown, self->aot_map_capacity = capacity;
     }
     self->aot_maps[self->aot_map_count++] = mapping;
+    aot_mt_unlock();
 }
 
 static void code_changed(void *context, uint64_t start, uint64_t size) {
     WasmProcess *self = context;
     uint64_t end = start + size;
+    aot_mt_lock();
     if (start < self->musl_text + worker.musl.size && end > self->musl_text) self->musl_text = 0;
     size_t kept = 0;
     for (size_t i = 0; i < self->aot_map_count; ++i) {
@@ -1211,12 +1222,16 @@ static void code_changed(void *context, uint64_t start, uint64_t size) {
             }
         }
     }
-    if (!code_hit && !ro_hit) return;
+    if (!code_hit && !ro_hit) {
+        aot_mt_unlock();
+        return;
+    }
     self->aot_map_count = kept;
     if (ro_hit) ++self->ro_gen;
     if (self->jumps)
         for (size_t i = 0; i < self->jump_slots; ++i)
             self->jumps[i] = (IrWasmJump){.pc = ir_wasm_jump_empty((uint32_t)i)};
+    aot_mt_unlock();
 }
 
 static const WasmCodeWatch code_watch = {.mapped = code_mapped, .changed = code_changed};
@@ -3342,9 +3357,16 @@ static int table_alive(void *context, int64_t host) {
     return 1;
 }
 static int table_wait(void *context, KernelTask *task, _Atomic uint32_t *events, uint32_t seen) {
+#ifdef __wasm_atomics__
+    (void)context;
+    if (task && kernel_task_signal_pending(task)) return -LINUX_EINTR;
+    __builtin_wasm_memory_atomic_wait32((int *)events, (int)seen, 5000000);
+    return 0;
+#else
     (void)context, (void)task, (void)events, (void)seen;
     fprintf(stderr, "vmia: a thread waited in place on the process table, which M:1 cannot\n");
     abort();
+#endif
 }
 static void table_notify(void *context, const KernelPidNotice *notice) { (void)context, (void)notice; }
 
