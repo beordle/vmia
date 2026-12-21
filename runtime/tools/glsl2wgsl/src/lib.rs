@@ -4897,8 +4897,115 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
     let after_spec = step_spec.as_deref().unwrap_or(spv_bytes);
     let step_mat2 = lower_std140_matcx2_spirv(after_spec);
     let after_mat2 = step_mat2.as_deref().unwrap_or(after_spec);
-    let step_sub = lower_subpass_data_spirv(after_mat2);
-    let after_sub = step_sub.as_deref().unwrap_or(after_mat2);
+/// Lower `OpVariable ... Output <initializer>` into an uninitialized `Output` variable plus
+/// `OpStore %var %init` at the start of each entry point's first block (after any `Function`
+/// `OpVariable`s). Naga 24 ignores `init` on `Output` variables, causing shaders that rely on
+/// SPIR-V Output variable initializers (e.g. `gl_FragDepth` initialized without an explicit
+/// `OpStore`) to leave the output unwritten.
+fn lower_output_var_initializers_spirv(spv_bytes: &[u8]) -> Option<Vec<u8>> {
+    if spv_bytes.len() < 20 || spv_bytes.len() % 4 != 0 {
+        return None;
+    }
+    let nw = spv_bytes.len() / 4;
+    let mut words = Vec::with_capacity(nw);
+    for i in 0..nw {
+        words.push(u32::from_le_bytes([
+            spv_bytes[i * 4],
+            spv_bytes[i * 4 + 1],
+            spv_bytes[i * 4 + 2],
+            spv_bytes[i * 4 + 3],
+        ]));
+    }
+    if words[0] != 0x07230203 {
+        return None;
+    }
+    let mut entry_funcs: Vec<u32> = Vec::new();
+    let mut out_inits: Vec<(u32, u32)> = Vec::new();
+    let mut in_func = false;
+    let mut pc = 5usize;
+    while pc < nw {
+        let hdr = words[pc];
+        let wc = (hdr >> 16) as usize;
+        let op = hdr & 0xFFFF;
+        if wc == 0 || pc + wc > nw {
+            break;
+        }
+        if op == 15 && wc >= 4 {
+            // OpEntryPoint ExecModel %func "name" ...
+            let f = words[pc + 2];
+            if !entry_funcs.contains(&f) {
+                entry_funcs.push(f);
+            }
+        } else if op == 54 {
+            in_func = true;
+        } else if op == 56 {
+            in_func = false;
+        } else if !in_func && op == 59 && wc == 5 && words[pc + 3] == 3 {
+            // OpVariable %ptr_ty %var_id Output %init_id
+            out_inits.push((words[pc + 2], words[pc + 4]));
+        }
+        pc += wc;
+    }
+    if out_inits.is_empty() || entry_funcs.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(nw + out_inits.len() * 3 * entry_funcs.len());
+    out.extend_from_slice(&words[..5]);
+    let mut in_func = false;
+    let mut want_first_label = false;
+    let mut pending_stores = false;
+    pc = 5;
+    while pc < nw {
+        let hdr = words[pc];
+        let wc = (hdr >> 16) as usize;
+        let op = hdr & 0xFFFF;
+        if wc == 0 || pc + wc > nw {
+            out.extend_from_slice(&words[pc..]);
+            break;
+        }
+        if pending_stores && op != 59 && op != 8 && op != 317 && op != 0 {
+            for &(var_id, init_id) in &out_inits {
+                out.push((3u32 << 16) | 62); // OpStore
+                out.push(var_id);
+                out.push(init_id);
+            }
+            pending_stores = false;
+        }
+        if !in_func && op == 59 && wc == 5 && words[pc + 3] == 3 {
+            out.push((4u32 << 16) | 59);
+            out.push(words[pc + 1]);
+            out.push(words[pc + 2]);
+            out.push(3);
+            pc += wc;
+            continue;
+        }
+        if op == 54 && wc >= 5 {
+            in_func = true;
+            want_first_label = entry_funcs.contains(&words[pc + 2]);
+            pending_stores = false;
+        } else if op == 56 {
+            in_func = false;
+            want_first_label = false;
+            pending_stores = false;
+        }
+        out.extend_from_slice(&words[pc..pc + wc]);
+        if op == 248 && want_first_label {
+            want_first_label = false;
+            pending_stores = true;
+        }
+        pc += wc;
+    }
+    let mut bytes = Vec::with_capacity(out.len() * 4);
+    for w in out {
+        bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    Some(bytes)
+}
+
+    let step_out_init = lower_output_var_initializers_spirv(after_mat2);
+    let after_out_init = step_out_init.as_deref().unwrap_or(after_mat2);
+    let step_sub = lower_subpass_data_spirv(after_out_init);
+    let after_sub = step_sub.as_deref().unwrap_or(after_out_init);
     let step_msb = lower_find_msb_sign_spirv(after_sub);
     let after_msb = step_msb.as_deref().unwrap_or(after_sub);
     let step0 = sanitize_spv_extensions_and_barriers(after_msb);
