@@ -6243,23 +6243,48 @@ fn lower_output_var_initializers_spirv(spv_bytes: &[u8]) -> Option<Vec<u8>> {
             }
         }
     }
-    // WebGPU var<uniform> requires array stride to be a multiple of 16 bytes, whereas Mesa Zink
-    // packs UBOs as array<u32, N> with stride=4. Promote non-16B-aligned UBOs to var<storage, read>
-    // (WebGPUVk creates all VkBuffers with GPUBufferUsage.STORAGE | UNIFORM).
-    for (_, gv) in module.global_variables.iter_mut() {
-        if gv.space == AddressSpace::Uniform {
-            let mut needs_storage = false;
-            if let TypeInner::Struct { ref members, .. } = module.types[gv.ty].inner {
-                for m in members {
-                    if let TypeInner::Array { stride, .. } = module.types[m.ty].inner {
-                        if stride % 16 != 0 {
-                            needs_storage = true;
-                            break;
+    // WebGPU var<uniform> requires array stride and nested-struct offsets/spans to be multiples of
+    // 16 bytes, whereas Mesa Zink and VK_EXT_scalar_block_layout / std430 UBOs pack tighter strides
+    // (including inside nested structs and multi-dimensional arrays). Recursively check the UBO type
+    // tree and promote any non-16B-aligned UBO to var<storage, read> (WebGPUVk creates all VkBuffers
+    // with GPUBufferUsage.STORAGE | UNIFORM).
+    fn uniform_type_needs_storage(
+        types: &naga::UniqueArena<naga::Type>,
+        ty_h: Handle<naga::Type>,
+        depth: usize,
+    ) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        match types[ty_h].inner {
+            TypeInner::Array { base, stride, .. } => {
+                (stride % 16 != 0) || uniform_type_needs_storage(types, base, depth + 1)
+            }
+            TypeInner::Struct { ref members, .. } => {
+                for (mi, m) in members.iter().enumerate() {
+                    if let TypeInner::Struct { span, .. } = types[m.ty].inner {
+                        if m.offset % 16 != 0 || span % 16 != 0 {
+                            return true;
+                        }
+                        if mi + 1 < members.len() {
+                            let next_off = members[mi + 1].offset;
+                            if next_off < m.offset + ((span + 15) & !15) {
+                                return true;
+                            }
                         }
                     }
+                    if uniform_type_needs_storage(types, m.ty, depth + 1) {
+                        return true;
+                    }
                 }
+                false
             }
-            if needs_storage {
+            _ => false,
+        }
+    }
+    for (_, gv) in module.global_variables.iter_mut() {
+        if gv.space == AddressSpace::Uniform {
+            if uniform_type_needs_storage(&module.types, gv.ty, 0) {
                 gv.space = AddressSpace::Storage { access: naga::StorageAccess::LOAD };
             }
         }
