@@ -1503,6 +1503,7 @@ export class WebGPUVk {
     }
     this.#device.queue.submit([enc.finish()]);
     buf.gpuWritten = true;
+    buf.lastCpuStart = 0; buf.lastCpuEnd = 0;
     if (typeof stage.mapAsync === 'function') {
       this.#pendingReads++;
       stage.mapAsync(globalThis.GPUMapMode ? GPUMapMode.READ : 1).then(() => {
@@ -4837,7 +4838,11 @@ export class WebGPUVk {
               const rOff = off & ~3;
               const rAvail = Math.max(0, buf.size - rOff);
               const rLen = Math.min(req > 0 ? req : rAvail, rAvail, 4 * 1024 * 1024);
-              if (rLen > 0) this.#pendingFsStorageReads.set(`${b.bufId}:${rOff}`, {bufId: b.bufId, off: rOff, len: rLen});
+              if (rLen > 0) {
+                buf.gpuWritten = true;
+                buf.lastCpuStart = 0; buf.lastCpuEnd = 0;
+                this.#pendingFsStorageReads.set(`${b.bufId}:${rOff}`, {bufId: b.bufId, off: rOff, len: rLen});
+              }
             }
           }
         }
