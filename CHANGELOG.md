@@ -227,6 +227,10 @@ The first public development line. Everything below is new to users of this repo
   Java heap's, all the time) no longer makes every block read its code again, and reading the code
   of a mapped file asks the file only for its size, not a full `stat` (tmpfs counted a sparse file's
   pages for it under its lock). An arm64 ReDroid 10 boots cold in 57–58 s instead of 69–94 s (interleaved runs, 4-core x86-64 VM).
+  Publishing a translation to the instance's shared pool takes no lock (the code is generated in
+  the publisher's own memory and copied in at a place taken with a compare-and-swap; only saving
+  the pool locks it), and a tmpfs file's size is read without the file system's lock, as Linux's
+  `i_size_read` does: on 4 cores the instance's processes no longer wait for one another there.
 
 - An instance whose processes all sleep no longer wakes the host: each process's snapshot thread
   woke a hundred times a second, which on an idle Android was most of its CPU.

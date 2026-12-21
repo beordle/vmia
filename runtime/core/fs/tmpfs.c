@@ -550,7 +550,7 @@ static int resize(KernelTmpFs *fs, uint32_t index, uint64_t size) {
             node->reach = size;
         }
     }
-    node->size = size;
+    __atomic_store_n(&node->size, size, __ATOMIC_RELAXED); // read without the lock: file_size
     if (!size) node->holes = 0;
     return 0;
 }
@@ -1157,14 +1157,18 @@ static int entry_path(const KernelTmpFs *fs, uint32_t entry, const char *suffix,
     return length < 0 || (size_t)length >= cap ? -LINUX_ENAMETOOLONG : 0;
 }
 
+// Without the store's lock, as Linux reads i_size (i_size_read): the nodes lie in the store's own
+// array and an open file's node stays, and its size is stored whole (__atomic_store_n wherever it
+// changes). A guest's code in a shared mapping of a memfd (ART's code cache) is checked on every
+// run of a block (core/mm, guest_file_end), and under the lock that was a twentieth of an Android
+// boot, the instance's processes waiting for one another.
 static int64_t file_size(void *object) {
     TmpFile *file = object;
     if (is_darwin_shm(file->fs)) return -LINUX_ENOTSUP;
-    lock(file->fs);
     const Node *node = node_at(file->fs, file->node);
-    int64_t size = node->ashmem || !is_type(node, MODE_REGULAR) ? -LINUX_ENOTSUP : (int64_t)node->size;
-    unlock(file->fs);
-    return size;
+    if (__atomic_load_n(&node->ashmem, __ATOMIC_RELAXED) || !is_type(node, MODE_REGULAR)) return -LINUX_ENOTSUP;
+    uint64_t size = __atomic_load_n(&node->size, __ATOMIC_RELAXED);
+    return size > INT64_MAX ? -LINUX_ENOTSUP : (int64_t)size;
 }
 
 // ---- Attributes -------------------------------------------------------------------------------
@@ -1366,7 +1370,7 @@ static int64_t file_pwrite_locked(TmpFile *file, const void *buffer, size_t leng
     if (error) return error;
     memcpy(view + offset, buffer, length);
     publish(fs, file->node, (uint64_t)offset, length);
-    if (end > node->size) node->size = end;
+    if (end > node->size) __atomic_store_n(&node->size, end, __ATOMIC_RELAXED);
     changed(node);
     return (int64_t)length;
 }
@@ -2122,14 +2126,17 @@ int64_t kernel_ashmem_ioctl(const GuestFdResource *resource, const GuestMemory *
     }
     case ASHMEM_SET_SIZE:
         if (node->object || argument > INT64_MAX) result = -LINUX_EINVAL;
-        else node->size = argument, node->holes = argument != 0; // nothing is held until it is mapped
+        else { // nothing is held until it is mapped
+            __atomic_store_n(&node->size, (uint64_t)argument, __ATOMIC_RELAXED);
+            node->holes = argument != 0;
+        }
         break;
     case ASHMEM_GET_SIZE:
         result = (int64_t)node->size;
         break;
     case ASHMEM_SET_PROT:
         if (argument & ~(uint64_t)(node->ashmem & 7)) result = -LINUX_EINVAL;
-        else node->ashmem = (uint8_t)(8 | argument);
+        else __atomic_store_n(&node->ashmem, (uint8_t)(8 | argument), __ATOMIC_RELAXED);
         break;
     case ASHMEM_GET_PROT:
         result = node->ashmem & 7;
