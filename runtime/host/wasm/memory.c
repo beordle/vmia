@@ -210,3 +210,62 @@ int wasm_space_init(WasmSpace *space, size_t page_size) {
     if (zero_chunk()) return -LINUX_ENOMEM;
     return nommu_space_init(space, &wasm_space_config, page_size);
 }
+
+#ifdef __wasm_atomics__
+// Zig's wasm32-wasi emmalloc only enables internal locking under __EMSCRIPTEN_PTHREADS__,
+// leaving malloc/free/realloc completely unsynchronized in -pthread -matomics builds.
+// Serialize all libc heap operations across M:N workers via --wrap with a reentrant lock.
+extern void *__real_malloc(size_t size);
+extern void *__real_calloc(size_t nmemb, size_t size);
+extern void *__real_realloc(void *ptr, size_t size);
+extern void __real_free(void *ptr);
+extern void *__real_aligned_alloc(size_t alignment, size_t size);
+extern int __real_posix_memalign(void **memptr, size_t alignment, size_t size);
+
+static KernelMutex heap_lock;
+static _Thread_local int heap_lock_depth;
+
+static inline void heap_enter(void) {
+    if (heap_lock_depth++ == 0) kernel_mutex_lock(&heap_lock);
+}
+static inline void heap_leave(void) {
+    if (--heap_lock_depth == 0) kernel_mutex_unlock(&heap_lock);
+}
+
+void *__wrap_malloc(size_t size) {
+    heap_enter();
+    void *p = __real_malloc(size);
+    heap_leave();
+    return p;
+}
+void *__wrap_calloc(size_t nmemb, size_t size) {
+    heap_enter();
+    void *p = __real_calloc(nmemb, size);
+    heap_leave();
+    return p;
+}
+void *__wrap_realloc(void *ptr, size_t size) {
+    heap_enter();
+    void *p = __real_realloc(ptr, size);
+    heap_leave();
+    return p;
+}
+void __wrap_free(void *ptr) {
+    if (!ptr) return;
+    heap_enter();
+    __real_free(ptr);
+    heap_leave();
+}
+void *__wrap_aligned_alloc(size_t alignment, size_t size) {
+    heap_enter();
+    void *p = __real_aligned_alloc(alignment, size);
+    heap_leave();
+    return p;
+}
+int __wrap_posix_memalign(void **memptr, size_t alignment, size_t size) {
+    heap_enter();
+    int r = __real_posix_memalign(memptr, alignment, size);
+    heap_leave();
+    return r;
+}
+#endif
