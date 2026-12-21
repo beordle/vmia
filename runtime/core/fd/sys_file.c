@@ -133,7 +133,7 @@ static int open_resolved_link(const KernelPath *path, uint64_t kflags, uint32_t 
         // The open may have slept (a FIFO's), and the table moved meanwhile: a mount taken out
         // since has no lower layer to see to (Linux's open keeps the file of a lazy unmount).
         const KernelMount *lower = (mount = kernel_path_mount(path)) ? mount->fallback : NULL;
-        if (!error && lower && lower->ops->open && !strcmp(lower->prefix, "/etc") &&
+        if (!error && lower && lower->ops && lower->ops->open && lower->prefix && !strcmp(lower->prefix, "/etc") &&
             !(kflags & (KOPEN_WRONLY | KOPEN_RDWR | KOPEN_CREAT | KOPEN_TRUNC))) {
             char inside[KERNEL_PATH_MAX];
             int where = fallback_path(path, inside, sizeof(inside));
@@ -193,7 +193,7 @@ static int stat_resolved_link(const KernelPath *path, int nofollow, KernelStat *
     if (!mount->ops->stat) return -LINUX_ENOENT;
     int result = mount->ops->stat(mount->fs, path->node, path->rest, nofollow, out);
     const KernelMount *lower = mount->fallback;
-    if (!result && lower && lower->ops->stat && !strcmp(lower->prefix, "/etc") &&
+    if (!result && lower && lower->ops && lower->ops->stat && lower->prefix && !strcmp(lower->prefix, "/etc") &&
         (out->mode & 0170000u) == 0100000u && out->size == 0) {
         char inside[KERNEL_PATH_MAX];
         int where = fallback_path(path, inside, sizeof(inside));
