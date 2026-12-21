@@ -4150,10 +4150,19 @@ export class WebGPUVk {
           img.boundInBg = true;
           let view;
           let tag = `I${imgId}`;
-          const inputCopyView = (pass === this.#activePass) ? this.#inputAttachmentCopies?.get(imgId) : null;
-          if (inputCopyView) {
-            view = inputCopyView;
-            tag = `IC${imgId}`;
+          const inputCopy = (pass === this.#activePass) ? this.#inputAttachmentCopies?.get(imgId) : null;
+          if (inputCopy) {
+            const wantUintTex = Boolean(pipeObj.uintTexBindings?.has(`${g}:${slot}`));
+            if (wantUintTex && inputCopy._inCopyStencilView) {
+              view = inputCopy._inCopyStencilView;
+              tag = `ICS${imgId}`;
+            } else if (inputCopy._inCopyDepthView) {
+              view = inputCopy._inCopyDepthView;
+              tag = `ICD${imgId}`;
+            } else {
+              view = inputCopy._inCopyView;
+              tag = `IC${imgId}`;
+            }
             addEntry(g, slot, view, tag);
             if (samp && (!strict || used?.get(`${g}:${slot + 512}`) === 'sampler')) {
               const sRes = (Boolean(pipeObj.depthTexBindings?.has(`${g}:${slot}`)) && samp._cmpSampler) ? samp._cmpSampler : samp;
@@ -4619,7 +4628,8 @@ export class WebGPUVk {
   }
 
   #prepareInputAttachmentCopies(pipeObj, bindings) {
-    if (!this.#activePass || !this.#activeEnc || !this.#activeRpLoadDesc || this.#activeColorImgIds.size === 0 || !bindings?.length) return;
+    if (!this.#activePass || !this.#activeEnc || !this.#activeRpLoadDesc ||
+        (this.#activeColorImgIds.size === 0 && !this.#activeDepthImg) || !bindings?.length) return;
     const used = pipeObj.usedBindings;
     const strict = Boolean(pipeObj.strictBindings);
     const needed = [];
@@ -4630,16 +4640,22 @@ export class WebGPUVk {
       const slot = rawB & 0xffff;
       if (strict && used?.get(`${g}:${slot}`) !== 'texture') continue;
       const imgId = Number(b.offset || 0) >>> 0;
-      if (!imgId || !this.#activeColorImgIds.has(imgId)) continue;
-      if (this.#inputAttachmentCopies?.has(imgId)) continue;
+      const isActiveColor = this.#activeColorImgIds.has(imgId);
+      const isActiveDepth = Boolean(this.#activeDepthImg && imgId === this.#activeDepthImg.id);
+      if (!imgId || (!isActiveColor && !isActiveDepth)) continue;
       const img = this.#images.get(imgId);
-      if (img && !needed.some(x => x.id === imgId)) needed.push(img);
+      if (!img) continue;
+      const isDepthFmt = img.format.startsWith('depth') || img.format === 'stencil8';
+      if ((img.sampleCount || 1) > 1 && isDepthFmt) continue;
+      if (!needed.some(x => x.id === imgId)) needed.push(img);
     }
     if (needed.length === 0) return;
     if (!this.#inputAttachmentCopies) this.#inputAttachmentCopies = new Map();
     this.#activePass.end();
     for (const img of needed) {
       const sc = img.sampleCount || 1;
+      const isDepthFmt = img.format.startsWith('depth') || img.format === 'stencil8';
+      const hasDepthStencil = img.format === 'depth24plus-stencil8' || img.format === 'depth32float-stencil8';
       if (!img._inCopyTex || img._inCopyKey !== `${img.width}x${img.height}:${img.format}:${sc}`) {
         if (img._inCopyTex) img._inCopyTex.destroy();
         img._inCopyTex = this.#device.createTexture({
@@ -4651,6 +4667,10 @@ export class WebGPUVk {
             : (GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING),
         });
         img._inCopyView = img._inCopyTex.createView();
+        img._inCopyDepthView = hasDepthStencil ? img._inCopyTex.createView({aspect: 'depth-only'})
+          : (isDepthFmt && img.format !== 'stencil8' ? img._inCopyView : null);
+        img._inCopyStencilView = hasDepthStencil ? img._inCopyTex.createView({aspect: 'stencil-only'})
+          : (img.format === 'stencil8' ? img._inCopyView : null);
         img._inCopyKey = `${img.width}x${img.height}:${img.format}:${sc}`;
       }
       if (sc > 1) {
@@ -4704,7 +4724,7 @@ export class WebGPUVk {
           [img.width, img.height, 1],
         );
       }
-      this.#inputAttachmentCopies.set(img.id, img._inCopyView);
+      this.#inputAttachmentCopies.set(img.id, img);
     }
     this.#activePass = this.#activeEnc.beginRenderPass(this.#activeRpLoadDesc);
     this.#activePass.setPipeline(pipeObj.pipeline);
