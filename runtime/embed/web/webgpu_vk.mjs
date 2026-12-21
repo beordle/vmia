@@ -2192,8 +2192,14 @@ export class WebGPUVk {
       : isTriangleFan ? 'tri-fan'
       : rawTopology === 'triangle-strip' ? 'tri-strip'
       : rawTopology === 'triangle-list' ? 'tri-list'
+      : rawTopology === 'line-strip' ? 'line-strip'
+      : rawTopology === 'line-list' ? 'line-list'
       : null;
-    const topology = ptVsMod ? 'triangle-list' : (isWireframe ? 'line-list' : (flatLastMode === 'tri-strip' ? 'triangle-list' : rawTopology));
+    const topology = ptVsMod ? 'triangle-list'
+      : isWireframe ? 'line-list'
+      : flatLastMode === 'tri-strip' ? 'triangle-list'
+      : flatLastMode === 'line-strip' ? 'line-list'
+      : rawTopology;
     const isStrip = topology === 'line-strip' || topology === 'triangle-strip';
     const pipeDesc = {
       layout: 'auto',
@@ -4715,9 +4721,23 @@ export class WebGPUVk {
         if (b) this.#bindVertexBuffer(ec.dstSlot, b, off + ec.extraOffset, p.vbMeta?.[ec.dstSlot]);
       }
     }
-    if (p.flatLastMode && vertexCount >= 3) {
+    if (p.flatLastMode && vertexCount >= ((p.flatLastMode === 'line-list' || p.flatLastMode === 'line-strip') ? 2 : 3)) {
       let expanded;
-      if (p.flatLastMode === 'tri-list') {
+      if (p.flatLastMode === 'line-list') {
+        const nSegs = Math.floor(vertexCount / 2);
+        expanded = new Uint32Array(nSegs * 2);
+        for (let s = 0; s < nSegs; ++s) {
+          expanded[s * 2 + 0] = s * 2 + 1;
+          expanded[s * 2 + 1] = s * 2 + 0;
+        }
+      } else if (p.flatLastMode === 'line-strip') {
+        const nSegs = vertexCount - 1;
+        expanded = new Uint32Array(nSegs * 2);
+        for (let s = 0; s < nSegs; ++s) {
+          expanded[s * 2 + 0] = s + 1;
+          expanded[s * 2 + 1] = s;
+        }
+      } else if (p.flatLastMode === 'tri-list') {
         const nTris = Math.floor(vertexCount / 3);
         expanded = new Uint32Array(nTris * 3);
         for (let t = 0; t < nTris; ++t) {
@@ -4893,7 +4913,7 @@ export class WebGPUVk {
       }
       return 0;
     }
-    if (p.flatLastMode && indexCount >= 3 && ib.shadow) {
+    if (p.flatLastMode && indexCount >= ((p.flatLastMode === 'line-list' || p.flatLastMode === 'line-strip') ? 2 : 3) && ib.shadow) {
       const isU16 = indexFormat === 'uint16';
       const elemBytes = isU16 ? 2 : 4;
       const dv = new DataView(ib.shadow.buffer, ib.shadow.byteOffset, ib.shadow.byteLength);
@@ -4903,7 +4923,21 @@ export class WebGPUVk {
         return isU16 ? dv.getUint16(off, true) : dv.getUint32(off, true);
       };
       let expanded;
-      if (p.flatLastMode === 'tri-list') {
+      if (p.flatLastMode === 'line-list') {
+        const nSegs = Math.floor(indexCount / 2);
+        expanded = new Uint32Array(nSegs * 2);
+        for (let s = 0; s < nSegs; ++s) {
+          expanded[s * 2 + 0] = readIdx(s * 2 + 1);
+          expanded[s * 2 + 1] = readIdx(s * 2 + 0);
+        }
+      } else if (p.flatLastMode === 'line-strip') {
+        const nSegs = indexCount - 1;
+        expanded = new Uint32Array(nSegs * 2);
+        for (let s = 0; s < nSegs; ++s) {
+          expanded[s * 2 + 0] = readIdx(s + 1);
+          expanded[s * 2 + 1] = readIdx(s);
+        }
+      } else if (p.flatLastMode === 'tri-list') {
         const nTris = Math.floor(indexCount / 3);
         expanded = new Uint32Array(nTris * 3);
         for (let t = 0; t < nTris; ++t) {
