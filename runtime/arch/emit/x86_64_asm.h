@@ -610,6 +610,52 @@ static inline void x64_pclmulqdq(X64Buf *b, unsigned dst_xmm, unsigned src_xmm, 
     x64_u8(b, imm8);
 }
 
+// ---- Packed SSE2 floating point (pd 0: four binary32, pd 1: two binary64) --------------------
+
+static inline void x64_sse_packed(X64Buf *b, int pd, uint8_t op, unsigned dst_xmm, unsigned src_xmm) {
+    if (pd) x64_u8(b, 0x66u);
+    x64_rex(b, 0, dst_xmm, 0, src_xmm, 0);
+    x64_u8(b, 0x0fu); x64_u8(b, op);
+    x64_modrm_reg(b, dst_xmm, src_xmm);
+}
+// ADDPx 58, MULPx 59, SUBPx 5C, DIVPx 5E
+static inline void x64_addp(X64Buf *b, int pd, unsigned d, unsigned s) { x64_sse_packed(b, pd, 0x58u, d, s); }
+static inline void x64_mulp(X64Buf *b, int pd, unsigned d, unsigned s) { x64_sse_packed(b, pd, 0x59u, d, s); }
+static inline void x64_subp(X64Buf *b, int pd, unsigned d, unsigned s) { x64_sse_packed(b, pd, 0x5cu, d, s); }
+static inline void x64_divp(X64Buf *b, int pd, unsigned d, unsigned s) { x64_sse_packed(b, pd, 0x5eu, d, s); }
+// CMPPx: each lane of d = d <pred> s (0 EQ, 1 LT, 2 LE, 3 UNORD, 4 NEQ, 5 NLT, 6 NLE, 7 ORD) as a mask.
+static inline void x64_cmpp(X64Buf *b, int pd, unsigned d, unsigned s, uint8_t pred) {
+    x64_sse_packed(b, pd, 0xc2u, d, s);
+    x64_u8(b, pred);
+}
+// MOVMSKPx: the lanes' sign bits into a general register.
+static inline void x64_movmskp(X64Buf *b, int pd, unsigned dst_gpr, unsigned src_xmm) {
+    x64_sse_packed(b, pd, 0x50u, dst_gpr, src_xmm);
+}
+// CVTDQ2PS (four i32 to binary32, MXCSR rounding) and CVTTPS2DQ (toward zero).
+static inline void x64_cvtdq2ps(X64Buf *b, unsigned d, unsigned s) { x64_sse_packed(b, 0, 0x5bu, d, s); }
+static inline void x64_cvttps2dq(X64Buf *b, unsigned d, unsigned s) {
+    x64_u8(b, 0xf3u);
+    x64_rex(b, 0, d, 0, s, 0);
+    x64_u8(b, 0x0fu); x64_u8(b, 0x5bu);
+    x64_modrm_reg(b, d, s);
+}
+// MOVQ xmm, xmm: the low 8 bytes, the high 8 zeroed.
+static inline void x64_movq_rr(X64Buf *b, unsigned d, unsigned s) {
+    x64_u8(b, 0xf3u);
+    x64_rex(b, 0, d, 0, s, 0);
+    x64_u8(b, 0x0fu); x64_u8(b, 0x7eu);
+    x64_modrm_reg(b, d, s);
+}
+// PSLLD/PSRLD (q 0) or PSLLQ/PSRLQ (q 1) by an immediate: left (ext 6) or logical right (ext 2).
+static inline void x64_pshift_imm(X64Buf *b, int q, unsigned ext, unsigned xmm, uint8_t imm8) {
+    x64_u8(b, 0x66u);
+    x64_rex(b, 0, 0, 0, xmm, 0);
+    x64_u8(b, 0x0fu); x64_u8(b, q ? 0x73u : 0x72u);
+    x64_modrm_reg(b, ext, xmm);
+    x64_u8(b, imm8);
+}
+
 static inline void x64_vex128_0f38(X64Buf *b, int w, uint8_t op, unsigned dst_xmm, unsigned src1_xmm, unsigned src2_xmm) {
     uint8_t r_inv = (uint8_t)((~(dst_xmm >> 3)) & 1u);
     uint8_t b_inv = (uint8_t)((~(src2_xmm >> 3)) & 1u);

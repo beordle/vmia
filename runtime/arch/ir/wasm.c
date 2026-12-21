@@ -2126,6 +2126,7 @@ static int simd_call(Fn *f, const IrOp *o, uint16_t id) {
         b->ops[o->a].op != IR_CONST || b->ops[o->b].op != IR_CONST || b->ops[o->c].op != IR_CONST ||
         !b->guest->simd_call(id, b->ops[o->a].imm, b->ops[o->b].imm, b->ops[o->c].imm, &v))
         return SIMD_NONE;
+    if (ir_simd_call_extended(&v)) return SIMD_NONE; // the AArch64 front end's forms: not here yet
     switch (v.op) {
     case IR_SIMD_DOT: simd_dot(f, &v); return SIMD_GUARDED;
     case IR_SIMD_SQRT: simd_sqrt(f, &v); return SIMD_GUARDED;

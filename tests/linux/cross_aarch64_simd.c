@@ -7,7 +7,7 @@
 // It runs every word of the data-processing SIMD and FP space (bits 28:25 = x111) with Rd = 0 and
 // Rn = 1, and every load/store single and multiple structure word with Rt = 0, Rn = x1 and Rm in
 // {x2, x3, post-index immediate}: each word is placed in an executable slot of its own and run on
-// six sets of inputs (random lanes and the special values of half, single and double precision,
+// eight sets of inputs (random lanes and the special values of half, single and double precision,
 // under each FPCR rounding mode, FZ and DN), all 32 vector registers, x0, x1, FPSR and NZCV
 // hashed after it; a word that raises SIGILL hashes as such. It prints one hash per 64 words and
 // one of them all ("all words"), so the two runs are compared by their output, and without qemu
@@ -53,7 +53,8 @@ __asm__(".text\n"
         "  mov x16, x1\n"
         "  ldr x9, [x0, #544]\n"
         "  msr fpcr, x9\n"
-        "  msr fpsr, xzr\n"
+        "  ldr x9, [x0, #552]\n"
+        "  msr fpsr, x9\n"
         "  msr nzcv, xzr\n"
         "  ldp q0, q1, [x0, #0]\n"
         "  ldp q2, q3, [x0, #32]\n"
@@ -203,10 +204,14 @@ static void fill(unsigned char *dst, unsigned flavour) {
     }
 }
 
-// The six input sets: flavour rotation and FPCR (RMode 23:22, FZ 24, DN 25).
-#define ROUNDS 6
+// The eight input sets: flavour rotation, FPCR (RMode 23:22, FZ 24, DN 25) and FPSR. The last two
+// start with FPSR.IXC set and FPCR at its defaults, where a back end may run the floating point
+// itself (IrSimdCall, ir.h); their rotation puts doubles, then singles, in v1.
+#define ROUNDS 8
 static const uint64_t round_fpcr[ROUNDS] = {0, 1u << 22, (2u << 22) | (1u << 24), (3u << 22) | (1u << 25),
-                                            (1u << 24) | (1u << 25), 0};
+                                            (1u << 24) | (1u << 25), 0, 0, 0};
+static const uint64_t round_fpsr[ROUNDS] = {0, 0, 0, 0, 0, 0, 0x10, 0x10};
+static const unsigned round_rotation[ROUNDS] = {0, 1, 2, 3, 4, 5, 0, 3};
 static State inputs[ROUNDS];
 static unsigned char memory[ROUNDS][1024] __attribute__((aligned(64)));
 static unsigned char scratch[1024] __attribute__((aligned(64)));
@@ -215,13 +220,14 @@ static void make_inputs(void) {
     for (unsigned r = 0; r < ROUNDS; ++r) {
         State *st = &inputs[r];
         memset(st, 0, sizeof *st);
-        for (unsigned i = 0; i < 32; ++i) fill(st->v[i], (i + r) % 4u);
+        for (unsigned i = 0; i < 32; ++i) fill(st->v[i], (i + round_rotation[r]) % 4u);
         uint64_t x = next();
         st->x[0] = r % 2 ? x : (uint64_t)(int64_t)(int32_t)(x >> 40);
         st->x[1] = r % 3 == 0 ? special64[next() % (sizeof special64 / sizeof *special64)] : next();
         st->x[2] = 16;
         st->x[3] = 40;
         st->fpcr = round_fpcr[r];
+        st->fpsr = round_fpsr[r];
         for (unsigned i = 0; i < sizeof memory[r]; ++i) memory[r][i] = (unsigned char)next();
     }
 }

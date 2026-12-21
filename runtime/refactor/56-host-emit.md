@@ -165,6 +165,41 @@ v128 操作，不加新的 IR：
 `XTN`/`USHLL`/`REV32`/`SHRN2` 混合的循环 2000 万次，`vmia run --root /`，交错两轮）：之前 3.37 s、3.95 s，
 之后 0.55 s、0.66 s，输出与 qemu 相同。ReDroid 里同一个场景（开机、装 APK、打开小红书）之后，
 surfaceflinger 的 helper 调用从约 6.5 亿次降到约 4.7 亿次，剩下的几乎都是向量浮点。
+
+### AdvSIMD 的向量浮点：接到 `IrSimdCall` 上
+
+剩下的向量浮点没有新写一套 IR 操作，而是接到 x86 前端已有的 `IrSimdCall`（`ir.h`）上：前端的
+`IrGuest.simd_call` 把一次 helper 调用（参数都是常量）描述成通用的浮点操作，后端生成"守卫成立就
+用宿主的浮点指令、否则照常调 helper"的代码。守卫在三个后端是同一个：控制字是默认值（最近舍入，
+不冲刷，没有陷阱）且粘滞的"不精确"已置，每个操作数通道是规格化数或零（除数不能是零），每个结果
+通道是大于最小规格化数的规格化数或精确的零（和；有零因子的积；被除数是零的商），比较只看操作数。
+这样结果和 helper 的逐位相同，FPSR 也不会少置一个标志。
+
+- **`IrSimdCall` 加了四个通用字段**：`lhs`（三操作数的第一个操作数，x86 前端填 `dst`）、`rhs_zero`
+  （与零比较）、`half`（只算低 8 字节、高 8 字节清零：`2S`）、`control2/mask2/expected2`（第二个
+  守卫字：AArch64 的控制在 FPCR，粘滞标志在 FPSR，是两个寄存器）。`ir_simd_call_extended` 说一个
+  描述用没用到它们；arm64 宿主的发射器和 wasm 后端还不读这些字段，遇到就照常调 helper。
+- **AArch64 前端**（`arch/aarch64/cpu_state.c` 的 `simd_call`）：`FADD`、`FSUB`、`FMUL`、`FDIV`、
+  `FCMEQ`/`FCMGE`/`FCMGT`（寄存器）、`FCMGT`/`FCMGE`/`FCMEQ`/`FCMLE`/`FCMLT`（与零）、32 位通道的
+  `SCVTF`、`FCVTZS`（整数），`2S`/`4S`/`2D`。控制字是 FPCR 的 RMode、FZ、DN 和陷阱使能位（掩码
+  `0x03c09f00`）为 0；会舍入的再要 FPSR.IXC 已置。`emit_checked_helper` 的 helper 调用改成三个参数
+  都是常量（原来后两个是 `IR_NONE`，后端认不出）。
+- **x86-64 宿主的发射器**（`emit_x86_64.c` 的 `emit_x64_simd_float`）原来只做 AES、PCLMULQDQ、CRC32，
+  现在照 arm64 发射器的语义做打包的加减乘除、比较、`CVTDQ2PS`、`CVTTPS2DQ`：`CMPPS` 和 `MOVMSKPS`
+  算每个通道的类别，守卫不成立时跳到和普通 `IR_CALL` 一样的 helper 调用。只用 XMM0..XMM5 和 RAX、
+  RCX、RDX、RSI、RDI、R8、R9（helper 调用前后它们本来就不留值）。x86-64 宿主上 x86 客体不走 IR JIT，
+  所以这条路径现在只服务 AArch64 客体。
+
+检验：`irjit-aarch64-simd` 多了两组输入（FPSR.IXC 预置、FPCR 为默认值，v1 分别是双精度和单精度），
+原来的六组 FPSR 都从 0 开始，算术永远走 helper，测不到快路径；整个编码空间仍对 `qemu-aarch64` 逐位
+比较，通过；把发射器里的 `ADD` 故意换成 `SUBPS` 时它失败。存的 qemu 摘要随之更新。
+`tests/arch/ir_jit_cross_arch.sh`（逐块对照解释器）通过。微基准（这台 4 核虚拟机，`FMUL`/`FADD`/
+`FCMGT`/`FSUB`/`FCVTZS`/`SCVTF` 的 `4S` 循环 2000 万次，交错两轮）：之前 13.62 s、13.65 s，之后
+2.23 s、2.23 s，输出与 qemu 相同。
+
+没做的：标量浮点的旧快速路径（`lift.c` 第 5 节，不看 FPCR、不置 FPSR，90-known-defects.md）还没有
+换成这套守卫；`FMLA`/`FMLS`、按元素的 `FMUL`、`FMIN`/`FMAX`（Arm 的 ±0 和 NaN 规则与 x86 不同）、
+定点数的转换、`UCVTF`、64 位通道的转换仍调 helper；arm64 宿主和 wasm 后端不接新字段。
 - 半精度运算、dotprod、RDM、FHM、FCMA、JSCVT、BF16、I8MM、SHA-3、SHA-512、SM3、SM4 拒绝
   （模型不宣告）；`MRS` 读 ID 寄存器仍返回 0。
 - 只在 Linux x86-64 上跑过（B2）；wasm 的 AArch64 worker 和 Windows ARM64、macOS 的 IR 路径

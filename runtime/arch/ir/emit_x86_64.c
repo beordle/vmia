@@ -1050,6 +1050,158 @@ static void emit_x64_simd_store_q(const X64EmitState *st, X64Buf *b, uint32_t of
     }
 }
 
+// ---- Packed floating point of a guest SIMD helper (IrSimdCall) --------------------------------
+// The same guard as emit_aarch64.c's and wasm.c's: the host's result, rounded to nearest, is the
+// guest's and raises no flag the guest's sticky ones do not have already. The control words hold
+// (nearest rounding, no flush, no trap; inexact already raised), each operand lane is a normal
+// number or a zero (a divisor not a zero), and each result lane is a normal number above the least
+// one or an exact zero (a sum, or a product with a zero factor, or a quotient of a zero). Else the
+// helper runs. XMM0..XMM5 and RAX, RCX, RDX, R8 are free: nothing lives in them across a helper
+// call (x64_op_may_clobber_vregs, the caller-saved pool).
+
+enum { X64_LANE_ZERO = 1, X64_LANE_NORMAL = 2, X64_LANE_BIG = 4 };
+
+static void x64_bcast(X64Buf *b, int pd, unsigned xmm, uint64_t bits) {
+    x64_mov_ri64(b, X64_RCX, bits);
+    x64_mov_to_xmm(b, 1, xmm, X64_RCX);
+    x64_pshufd(b, xmm, xmm, pd ? 0x44u : 0x00u);
+}
+
+// out_gpr = the lanes of x (one bit each, MOVMSKPx) whose magnitude is a zero (ZERO), in
+// [least normal, inf) (NORMAL) or in (least normal, inf) (BIG). Uses XMM3, XMM4, RCX, RDX, R8.
+static void x64_lane_class(X64Buf *b, int pd, unsigned x, unsigned accept, unsigned out_gpr) {
+    x64_movdqa_rr(b, 3, x);
+    x64_pshift_imm(b, pd, 6, 3, 1);
+    x64_pshift_imm(b, pd, 2, 3, 1); // xmm3 = |x| (sign shifted out)
+    x64_mov_ri32(b, out_gpr, 0);
+    if (accept & X64_LANE_ZERO) {
+        x64_sse_pbin(b, 0xefu, 4, 4); // pxor xmm4, xmm4
+        x64_cmpp(b, pd, 4, 3, 0);     // 0 == |x|
+        x64_movmskp(b, pd, X64_RDX, 4);
+        x64_or_rr(b, 0, out_gpr, X64_RDX);
+    }
+    if (accept & (X64_LANE_NORMAL | X64_LANE_BIG)) {
+        x64_bcast(b, pd, 4, pd ? UINT64_C(0x0010000000000000) : UINT64_C(0x0080000000800000));
+        x64_cmpp(b, pd, 4, 3, (accept & X64_LANE_NORMAL) ? 2 : 1); // least <= |x| (or <)
+        x64_movmskp(b, pd, X64_RDX, 4);
+        x64_bcast(b, pd, 4, pd ? UINT64_C(0x7ff0000000000000) : UINT64_C(0x7f8000007f800000));
+        x64_cmpp(b, pd, 3, 4, 1); // |x| < inf (false for a NaN)
+        x64_movmskp(b, pd, X64_R8, 3);
+        x64_and_rr(b, 0, X64_RDX, X64_R8);
+        x64_or_rr(b, 0, out_gpr, X64_RDX);
+    }
+}
+
+static void x64_control_check(const X64EmitState *st, X64Buf *b, uint32_t off, uint32_t mask, uint32_t expected,
+                              X64Fixup *slow, unsigned *nslow) {
+    (void)st;
+    x64_load_disp(b, 2, X64_RCX, RX_STATE, (int32_t)off);
+    x64_and_ri(b, 0, X64_RCX, (int32_t)mask);
+    x64_cmp_ri(b, 0, X64_RCX, (int32_t)expected);
+    slow[(*nslow)++] = x64_jcc_placeholder(b, X64_NE);
+}
+
+static int emit_x64_simd_float(X64EmitState *st, const IrBlock *block, uint32_t op_idx, const IrOp *op,
+                               const IrSimdCall *sc) {
+    const IrHelper *h = (const IrHelper *)(uintptr_t)op->imm;
+    int pd = sc->lane64 != 0;
+    int conv = sc->op == IR_SIMD_FROM_INT || sc->op == IR_SIMD_TO_INT;
+    if (sc->scalar) return 0;
+    switch (sc->op) {
+    case IR_SIMD_ADD: case IR_SIMD_SUB: case IR_SIMD_MUL: case IR_SIMD_DIV: case IR_SIMD_CMP: break;
+    case IR_SIMD_FROM_INT: if (pd) return 0; break;
+    case IR_SIMD_TO_INT: if (pd || !sc->truncate) return 0; break;
+    default: return 0;
+    }
+    if (sc->half && pd) return 0;
+    if (has_partial_vpin_overlap(st, sc->dst, 16u) || has_partial_vpin_overlap(st, sc->src, 16u) ||
+        has_partial_vpin_overlap(st, sc->lhs, 16u) || has_any_vpin_overlap(st, sc->control, 4u) ||
+        (sc->mask2 && has_any_vpin_overlap(st, sc->control2, 4u)))
+        return 0;
+    X64Buf *b = &st->buf;
+    IrType ty = (IrType)op->ty;
+    X64Fixup slow[4];
+    unsigned nslow = 0;
+    unsigned lanes = pd ? 3u : sc->half ? 3u : 15u;
+
+    // Comparisons of ordinary operands do not round and raise nothing: no control word for them.
+    if (sc->op != IR_SIMD_CMP) {
+        x64_control_check(st, b, sc->control, sc->mask, sc->expected, slow, &nslow);
+        if (sc->mask2) x64_control_check(st, b, sc->control2, sc->mask2, sc->expected2, slow, &nslow);
+    }
+    if (conv) {
+        emit_x64_simd_load_q(st, b, 1, sc->src);
+        if (sc->op == IR_SIMD_FROM_INT) {
+            x64_mov_ri32(b, X64_RAX, lanes); // every int32 converts; nearest rounding and IXC are checked
+        } else {
+            // A normal number or a zero below 2^31 in magnitude truncates to an int32.
+            x64_lane_class(b, 0, 1, X64_LANE_ZERO | X64_LANE_NORMAL, X64_RAX);
+            x64_movdqa_rr(b, 3, 1);
+            x64_pshift_imm(b, 0, 6, 3, 1);
+            x64_pshift_imm(b, 0, 2, 3, 1);
+            x64_bcast(b, 0, 4, UINT64_C(0x4f0000004f000000));
+            x64_cmpp(b, 0, 3, 4, 1); // |x| < 2^31
+            x64_movmskp(b, 0, X64_RDX, 3);
+            x64_and_rr(b, 0, X64_RAX, X64_RDX);
+        }
+        x64_movdqa_rr(b, 2, 1);
+        if (sc->op == IR_SIMD_FROM_INT) x64_cvtdq2ps(b, 2, 1);
+        else x64_cvttps2dq(b, 2, 1);
+    } else {
+        emit_x64_simd_load_q(st, b, 0, sc->lhs);
+        if (sc->rhs_zero) x64_sse_pbin(b, 0xefu, 1, 1);
+        else emit_x64_simd_load_q(st, b, 1, sc->src);
+        x64_lane_class(b, pd, 0, X64_LANE_ZERO | X64_LANE_NORMAL, X64_RAX);
+        x64_lane_class(b, pd, 1, sc->op == IR_SIMD_DIV ? X64_LANE_NORMAL : X64_LANE_ZERO | X64_LANE_NORMAL, X64_RSI);
+        x64_and_rr(b, 0, X64_RAX, X64_RSI);
+        // Zero operands, for the results that may be an exact zero: a product's factor, a dividend.
+        if (sc->op == IR_SIMD_MUL || sc->op == IR_SIMD_DIV) {
+            x64_lane_class(b, pd, 0, X64_LANE_ZERO, X64_RDI);
+            if (sc->op == IR_SIMD_MUL) {
+                x64_lane_class(b, pd, 1, X64_LANE_ZERO, X64_RSI);
+                x64_or_rr(b, 0, X64_RDI, X64_RSI);
+            }
+        }
+        x64_movdqa_rr(b, 2, 0);
+        switch (sc->op) {
+        case IR_SIMD_ADD: x64_addp(b, pd, 2, 1); break;
+        case IR_SIMD_SUB: x64_subp(b, pd, 2, 1); break;
+        case IR_SIMD_MUL: x64_mulp(b, pd, 2, 1); break;
+        case IR_SIMD_DIV: x64_divp(b, pd, 2, 1); break;
+        default: x64_cmpp(b, pd, 2, 1, (uint8_t)(sc->predicate & 7u)); break;
+        }
+        if (sc->op != IR_SIMD_CMP) {
+            x64_lane_class(b, pd, 2, X64_LANE_BIG, X64_RSI);
+            x64_lane_class(b, pd, 2, X64_LANE_ZERO, X64_R9);
+            if (sc->op == IR_SIMD_MUL || sc->op == IR_SIMD_DIV) x64_and_rr(b, 0, X64_R9, X64_RDI);
+            x64_or_rr(b, 0, X64_RSI, X64_R9);
+            x64_and_rr(b, 0, X64_RAX, X64_RSI);
+        }
+    }
+    x64_and_ri(b, 0, X64_RAX, (int32_t)lanes);
+    x64_cmp_ri(b, 0, X64_RAX, (int32_t)lanes);
+    slow[nslow++] = x64_jcc_placeholder(b, X64_NE);
+    if (sc->half) x64_movq_rr(b, 2, 2);
+    emit_x64_simd_store_q(st, b, sc->dst, 2);
+    if (ty != IR_VOID) x64_mov_ri32(b, X64_RAX, 0);
+    X64Fixup done = x64_jmp_placeholder(b);
+
+    size_t slow_pos = x64_pos(b);
+    for (unsigned i = 0; i < nslow; ++i) x64_patch_fixup(b, slow[i], slow_pos);
+    emit_x64_vpins_spill(st);
+    x64_mov_ri64(b, X64_RSI, block->ops[op->a].imm);
+    x64_mov_ri64(b, X64_RDX, block->ops[op->b].imm);
+    x64_mov_ri64(b, X64_RCX, block->ops[op->c].imm);
+    x64_mov_rr(b, 1, X64_RDI, RX_STATE);
+    emit_x64_ptr(st, X64_RAX, (uint64_t)(uintptr_t)h->fn, IR_JIT_RELOC_EXE_X64);
+    x64_call_reg(b, X64_RAX);
+    emit_x64_vpins_load(st);
+    if (ty != IR_VOID) emit_mask_int(b, ty, X64_RAX);
+    x64_patch_fixup(b, done, x64_pos(b));
+    if (ty != IR_VOID) emit_store_val_st(st, X64_RAX, op_idx);
+    return 1;
+}
+
 static int emit_x64_try_simd_call(X64EmitState *st, const IrBlock *block, uint32_t op_idx, const IrOp *op) {
     const IrHelper *h = (const IrHelper *)(uintptr_t)op->imm;
     IrSimdCall sc;
@@ -1109,7 +1261,7 @@ static int emit_x64_try_simd_call(X64EmitState *st, const IrBlock *block, uint32
         return 1;
     }
 
-    return 0;
+    return emit_x64_simd_float(st, block, op_idx, op, &sc);
 }
 
 static int ir_x64_helper_op_nofast(const IrBlock *b, uint32_t op_idx, void *state, const IrMemory *mem,

@@ -111,6 +111,72 @@ const IrHelper *const aarch64_ir_helpers[AARCH64_HELPER_COUNT] = {
     [AARCH64_HELPER_CRC32] = &helper_crc32_def,
 };
 
+// The vector floating point a back end may run itself, guarded (IrSimdCall, ir.h): FADD, FSUB,
+// FMUL, FDIV, FCMEQ, FCMGE, FCMGT (and against zero, with FCMLE and FCMLT), SCVTF and FCVTZS, of
+// 2S, 4S and 2D (Arm ARM, "Advanced SIMD three same", "two-register miscellaneous"). Their
+// results are the host's only under FPCR's defaults (round to nearest, no FZ, no DN, no trap
+// enabled) and, where they round, when FPSR.IXC is already set: an inexact result raises
+// nothing new then; the back end's guard rules out operands and results that would raise any
+// other flag (NaNs, infinities, subnormals, overflow, underflow, a zero divisor).
+enum { FPCR_DEFAULTS = 0x03c09f00u, FPSR_IXC = 0x10u };
+
+static int simd_call(uint16_t id, uint64_t a, uint64_t b, uint64_t c, IrSimdCall *out) {
+    (void)b;
+    (void)c;
+    if (id != AARCH64_HELPER_SIMD_OP) return 0;
+    uint32_t insn = (uint32_t)a;
+    unsigned q = (insn >> 30) & 1u, u = (insn >> 29) & 1u, hi = (insn >> 23) & 1u, sz = (insn >> 22) & 1u;
+    unsigned rm = (insn >> 16) & 31u, rn = (insn >> 5) & 31u, rd = insn & 31u;
+    if (sz && !q) return 0; // .1D: unallocated for these
+    IrSimdCall v = {.dst = AARCH64_SLOT_VREG(rd), .lhs = AARCH64_SLOT_VREG(rn), .src = AARCH64_SLOT_VREG(rm),
+                    .control = AARCH64_SLOT_FPCR, .mask = FPCR_DEFAULTS, .expected = 0,
+                    .lane64 = (uint8_t)sz, .half = (uint8_t)!q};
+    int rounds = 1;
+    if ((insn & 0x9f200400u) == 0x0e200400u) { // three same, floating point: opcode 11xxx
+        unsigned opcode = (insn >> 11) & 0x1fu;
+        if (!u && !hi && opcode == 0x1au) v.op = IR_SIMD_ADD;
+        else if (!u && hi && opcode == 0x1au) v.op = IR_SIMD_SUB;
+        else if (u && !hi && opcode == 0x1bu) v.op = IR_SIMD_MUL;
+        else if (u && !hi && opcode == 0x1fu) v.op = IR_SIMD_DIV;
+        else if (opcode == 0x1cu && !(hi && !u)) { // FCMEQ (U 0), FCMGE (U 1), FCMGT (U 1, a 1)
+            v.op = IR_SIMD_CMP;
+            v.predicate = !u ? 0 : hi ? 6 : 5; // EQ, NLE (>), NLT (>=) on ordered operands
+            rounds = 0;
+        } else {
+            return 0;
+        }
+    } else if ((insn & 0x9f3e0c00u) == 0x0e200800u) { // two-register miscellaneous
+        unsigned opcode = (insn >> 12) & 0x1fu;
+        v.src = v.lhs;
+        if (hi && (opcode == 0x0cu || opcode == 0x0du || (opcode == 0x0eu && !u))) {
+            // FCMGT, FCMGE (U 1) #0; FCMEQ, FCMLE (U 1) #0; FCMLT #0
+            static const uint8_t pred[3][2] = {{6, 5}, {0, 2}, {1, 1}};
+            v.op = IR_SIMD_CMP;
+            v.rhs_zero = 1;
+            v.predicate = pred[opcode - 0x0cu][u];
+            rounds = 0;
+        } else if (!u && !hi && opcode == 0x1du && !sz) { // SCVTF (vector, integer), 32-bit lanes
+            v.op = IR_SIMD_FROM_INT;
+            v.lhs = v.dst;
+        } else if (!u && hi && opcode == 0x1bu && !sz) { // FCVTZS (vector, integer), 32-bit lanes
+            v.op = IR_SIMD_TO_INT;
+            v.truncate = 1;
+            v.lhs = v.dst;
+        } else {
+            return 0;
+        }
+    } else {
+        return 0;
+    }
+    if (rounds) {
+        v.control2 = AARCH64_SLOT_FPSR;
+        v.mask2 = FPSR_IXC;
+        v.expected2 = FPSR_IXC;
+    }
+    *out = v;
+    return 1;
+}
+
 const IrGuest aarch64_ir_guest = {
     .name = "aarch64",
     .state_size = sizeof(AArch64CpuState),
@@ -122,6 +188,7 @@ const IrGuest aarch64_ir_guest = {
     .flags_size = 4u * sizeof(uint32_t),
     .helpers = aarch64_ir_helpers,
     .helper_count = AARCH64_HELPER_COUNT,
+    .simd_call = simd_call,
     .pinned_offsets = {AARCH64_SLOT_X(0), AARCH64_SLOT_X(1), AARCH64_SLOT_X(30), AARCH64_SLOT_SP},
     .pinned_count = 4,
     .vpinned_offsets = {AARCH64_SLOT_VREG(0), AARCH64_SLOT_VREG(1), AARCH64_SLOT_VREG(2), AARCH64_SLOT_VREG(3),

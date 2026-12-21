@@ -294,7 +294,9 @@ static int emit_checked_helper(IrBlock *b, uint64_t pc, unsigned helper_id, uint
         ir_term_trap(b, IR_TRAP_UNIMPLEMENTED, pc, insn);
         return 1;
     }
-    ir_call(b, aarch64_ir_helpers[helper_id], IR_VOID, ir_const(b, IR_I64, insn), IR_NONE, IR_NONE);
+    // Constant arguments throughout, so that a back end can lower the call itself (IrGuest.simd_call).
+    IrValue zero = ir_const(b, IR_I64, 0);
+    ir_call(b, aarch64_ir_helpers[helper_id], IR_VOID, ir_const(b, IR_I64, insn), zero, zero);
     return 0;
 }
 

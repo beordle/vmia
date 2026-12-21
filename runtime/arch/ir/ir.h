@@ -245,7 +245,23 @@ typedef struct IrSimdCall {
     uint8_t blend_shift; // log2 of mask lane width in bytes (or CRC32 data size log2: 0..3)
     uint8_t fma_order, fma_kind; // FMA: 0=132, 1=213, 2=231; kind: 0=madd,1=msub,2=nmadd,3=nmsub,4=maddsub,5=msubadd
     uint8_t aes_kind, clmul_imm; // AES: 0=enc,1=enclast,2=dec,3=declast,4=imc; CLMUL: imm8
+    // Three-operand forms (AArch64's Vd = Vn op Vm): the first operand's slot. A two-operand front end
+    // (x86: dst op= src) sets it to dst.
+    uint32_t lhs;
+    // The second operand is +0.0 in every lane (AArch64's comparisons with zero), not src.
+    uint8_t rhs_zero;
+    // Only the low 8 bytes are operated on (AArch64's 2S); the destination's high 8 are zeroed.
+    uint8_t half;
+    // A second guard word: (state[control2] & mask2) == expected2 as well (none when mask2 is 0).
+    // AArch64 keeps its control (FPCR) and its sticky flags (FPSR) in two registers.
+    uint32_t control2, mask2, expected2;
 } IrSimdCall;
+
+// Whether a lowering uses a field above that a back end which predates it does not read
+// (lhs other than dst, rhs_zero, half, control2): such a back end calls the helper instead.
+static inline int ir_simd_call_extended(const IrSimdCall *c) {
+    return c->lhs != c->dst || c->rhs_zero || c->half || c->mask2;
+}
 
 // The guest state's layout, as its front end defines it.
 typedef struct IrGuest {

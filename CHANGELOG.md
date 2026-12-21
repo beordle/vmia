@@ -222,6 +222,10 @@ The first public development line. Everything below is new to users of this repo
   `REV16`/`REV32`/`REV64`) are translated to host vector code instead of a call into the instruction
   interpreter each time: a loop of them runs about six times faster, and Android's software rendering
   calls the interpreter about a quarter less.
+- AArch64 guests on an x86-64 host: vector floating point (`FADD`, `FSUB`, `FMUL`, `FDIV`, the `FCM*`
+  comparisons, `SCVTF`, `FCVTZS` on 32-bit lanes) runs as host SSE when the result is exactly the
+  guest's (default FPCR, inexact already flagged, ordinary operands and results) and through the
+  exact interpreter otherwise: a loop of them runs about six times faster.
 
 - The translations kept between runs are held to one budget for the whole cache directory, a tenth
   of the room its disk has (64 MiB to 4 GiB), instead of 64 MiB a program: the least recently used

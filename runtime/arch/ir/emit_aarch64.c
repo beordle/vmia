@@ -638,6 +638,7 @@ static int a64_call_is_pure_inline_simd(const IrBlock *block, const IrOp *op,
     IrSimdCall sc;
     if (!block->guest->simd_call(h->id, block->ops[op->a].imm, block->ops[op->b].imm, block->ops[op->c].imm, &sc))
         return 0;
+    if (ir_simd_call_extended(&sc)) return 0;
     if ((sc.dst & 15u) != 0 || (sc.dst >> 4) > 0xfffu || (sc.src & 15u) != 0 || (sc.src >> 4) > 0xfffu)
         return 0;
     for (unsigned p = 0; p < npinned; ++p) {
@@ -1466,6 +1467,7 @@ static int emit_a64_try_simd_call(EmitState *st, const IrBlock *block, uint32_t 
         block->ops[op->a].op != IR_CONST || block->ops[op->b].op != IR_CONST || block->ops[op->c].op != IR_CONST ||
         !block->guest->simd_call(h->id, block->ops[op->a].imm, block->ops[op->b].imm, block->ops[op->c].imm, &sc))
         return 0;
+    if (ir_simd_call_extended(&sc)) return 0; // the AArch64 front end's forms: not here yet
     if ((sc.dst & 15u) != 0 || (sc.dst >> 4) > 0xfffu || (sc.src & 15u) != 0 || (sc.src >> 4) > 0xfffu)
         return 0;
     if (has_partial_pin_overlap(st, sc.dst, 16u) || has_partial_pin_overlap(st, sc.src, 16u) ||
