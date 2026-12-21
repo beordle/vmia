@@ -390,7 +390,7 @@ typedef struct {
     int32_t depth_att_idx;
     uint8_t depth_mip;
     uint8_t depth_layer;
-    uint32_t width, height;
+    uint32_t width, height, layers;
 } VmiaFramebuffer;
 
 typedef struct VmiaDescSet {
@@ -3298,6 +3298,8 @@ static VkResult vkCreateFramebuffer_impl(VmiaDevice *d, const void *ci_raw, cons
         vk_memcpy(&atts, ci + off_pa, sizeof(atts));
         vk_memcpy(&fb->width, ci + off_w, 4);
         vk_memcpy(&fb->height, ci + off_w + 4, 4);
+        vk_memcpy(&fb->layers, ci + off_w + 8, 4);
+        if (fb->layers == 0u) fb->layers = 1u;
         if (atts) {
             for (uint32_t a = 0; a < acnt && a < 8; ++a) {
                 VkHandle64 iv_h = 0;
@@ -3795,6 +3797,38 @@ static void vkCmdBeginRenderPass_impl(VmiaCmdBuf *cb, const void *bi_raw, uint32
                 vk_memcpy(&st, &cvals[d_att_idx * 4 + 1], 4);
                 op->rp.clear_stencil = st;
             }
+        }
+    }
+    // Vulkan LOAD_OP_CLEAR clears all framebuffer layers [0 .. fb->layers - 1]; WebGPU render
+    // passes bind one 2D layer at a time, so clear layers 1..layers-1 and reopen layer 0 with loadOp:'load'.
+    if (fb && fb->layers > 1u && ((op->rp.flags & 7u) != 0u || (op->rp.color_clear_mask & 0xFu) != 0u)) {
+        VkWireRenderPassBegin base_rp = op->rp;
+        uint32_t nlay = fb->layers < 16u ? fb->layers : 16u;
+        VmiaRecordedOp *e0 = cb_push_op(cb);
+        if (e0) e0->kind = 4;
+        for (uint32_t l = 1u; l < nlay; ++l) {
+            VmiaRecordedOp *b = cb_push_op(cb);
+            if (!b) return;
+            b->kind = 3;
+            b->rp = base_rp;
+            b->rp.flags = (base_rp.flags & ~((0xFu << 12) | (0xFu << 20)))
+                        | (((uint32_t)(c0_layer + l) & 0xFu) << 12)
+                        | (((uint32_t)(d_layer + l) & 0xFu) << 20);
+            uint32_t ccm = base_rp.color_clear_mask & 0xFu;
+            for (uint32_t c = 1; c < c_cnt && c < VK_MAX_COLOR_ATTACHMENTS; ++c) {
+                ccm |= ((uint32_t)(c_mips[c] & 0xFu) << (c * 8u))
+                     | (((uint32_t)(c_layers[c] + l) & 0xFu) << (c * 8u + 4u));
+            }
+            b->rp.color_clear_mask = ccm;
+            VmiaRecordedOp *e = cb_push_op(cb);
+            if (e) e->kind = 4;
+        }
+        VmiaRecordedOp *reopen = cb_push_op(cb);
+        if (reopen) {
+            reopen->kind = 3;
+            reopen->rp = base_rp;
+            reopen->rp.flags &= ~7u;
+            reopen->rp.color_clear_mask &= ~0xFu;
         }
     }
 }

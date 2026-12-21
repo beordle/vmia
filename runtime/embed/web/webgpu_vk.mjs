@@ -483,6 +483,8 @@ export class WebGPUVk {
   #activeDepthImg = null;
   #activeRpLoadDesc = null;
   #activeColorFormats = [];
+  #activeColorRefs = [];
+  #activeDepthRef = null;
   #activeColorImgIds = new Set();
   #inputAttachmentCopies = null;
   #activeDepthFormat = null;
@@ -2369,6 +2371,7 @@ export class WebGPUVk {
     const colorAttachments = [];
     const deferredRgb10Clears = [];
     this.#activeColorFormats = [];
+    this.#activeColorRefs = [];
     this.#activeColorImgIds = new Set();
     this.#inputAttachmentCopies = null;
     for (let rci = 0; rci < rawColors.length; ++rci) {
@@ -2378,6 +2381,7 @@ export class WebGPUVk {
       if (rw !== targetW || rh !== targetH) {
         colorAttachments.push(null);
         this.#activeColorFormats.push(null);
+        this.#activeColorRefs.push(null);
       } else {
         this.#activeColorImgIds.add(rc.img.id);
         let rtFmt = rc.img.format;
@@ -2388,9 +2392,12 @@ export class WebGPUVk {
         // Vulkan MSAA render passes pass 1x resolve targets alongside 4x color attachments;
         // WebGPU requires binding the 1x target as `resolveTarget` on the MSAA colorAttachment.
         if (rci > 0 && (rc.img.sampleCount || 1) === 1 && (rawColors[0].img.sampleCount || 1) > 1) {
-          const msaaAtt = colorAttachments.find(a => a && !a.resolveTarget);
-          if (msaaAtt) {
-            msaaAtt.resolveTarget = this.#getRtView(rc.img, rc.mip, rc.layer, rtFmt);
+          const msaaIdx = colorAttachments.findIndex(a => a && !a.resolveTarget);
+          if (msaaIdx >= 0) {
+            colorAttachments[msaaIdx].resolveTarget = this.#getRtView(rc.img, rc.mip, rc.layer, rtFmt);
+            if (this.#activeColorRefs[msaaIdx]) {
+              this.#activeColorRefs[msaaIdx].resolveRef = {img: rc.img, mip: rc.mip, layer: rc.layer, fmt: rtFmt};
+            }
             continue;
           }
         }
@@ -2406,6 +2413,7 @@ export class WebGPUVk {
           deferredRgb10Clears.push({attIdx: colorAttachments.length - 1, u: rc.clear.u});
         }
         this.#activeColorFormats.push(rtFmt);
+        this.#activeColorRefs.push({img: rc.img, mip: rc.mip, layer: rc.layer, fmt: rtFmt, resolveRef: null});
       }
     }
     const passDesc = {colorAttachments};
@@ -2440,6 +2448,7 @@ export class WebGPUVk {
       };
     }
     this.#activeDepthImg = depthImg;
+    this.#activeDepthRef = depthImg ? {img: depthImg, mip: dMip, layer: dLayer} : null;
     this.#activeRpLoadDesc = {
       colorAttachments: colorAttachments.map(ca => (ca ? {...ca, loadOp: 'load', clearValue: undefined} : null)),
       ...(passDesc.depthStencilAttachment ? {
@@ -3120,8 +3129,10 @@ export class WebGPUVk {
     return p;
   }
 
-  #clearAttachmentsInPass(aspectAndAtt, cv0, cv1, cv2, cv3, rx, ry, rw, rh) {
+  #clearAttachmentsInPass(aspectAndAtt, cv0, cv1, cv2, cv3, rx, ry, rw, rh, layerPack = 0x00010000) {
     if (!this.#activePass || rw <= 0 || rh <= 0) return 0;
+    const baseL = layerPack & 0xFFFF;
+    const lcnt = Math.max(1, (layerPack >>> 16) & 0xFFFF);
     const aspect = aspectAndAtt & 0xFF;
     const catt = (aspectAndAtt >>> 8) & 0xFF;
     const clearColor = (aspect & 1) !== 0;
@@ -3208,14 +3219,63 @@ export class WebGPUVk {
         this.#activePass.endOcclusionQuery();
         this.#occQueryActive = false;
       }
-      this.#activePass.setViewport(0, 0, pw, ph, 0, 1);
-      this.#activePass.setScissorRect(sx, sy, sw, sh);
-      this.#activePass.setPipeline(pipe);
-      this.#activePass.setBindGroup(0, bg);
-      if (clearStencil && typeof this.#activePass.setStencilReference === 'function') {
-        this.#activePass.setStencilReference((cv1 >>> 0) & 0xFF);
+      const drawClearOnPass = pass => {
+        pass.setViewport(0, 0, pw, ph, 0, 1);
+        pass.setScissorRect(sx, sy, sw, sh);
+        pass.setPipeline(pipe);
+        pass.setBindGroup(0, bg);
+        if (clearStencil && typeof pass.setStencilReference === 'function') {
+          pass.setStencilReference((cv1 >>> 0) & 0xFF);
+        }
+        pass.draw(3, 1, 0, 0);
+      };
+      if (baseL === 0 && lcnt === 1) {
+        drawClearOnPass(this.#activePass);
+      } else if (this.#activeEnc && this.#activeRpLoadDesc) {
+        // Multi-layer / non-zero baseArrayLayer vkCmdClearAttachments: temporarily end the active
+        // render pass, clear each requested array layer [baseL .. baseL + lcnt - 1], then resume.
+        this.#activePass.end();
+        this.#activePass = null;
+        for (let li = 0; li < lcnt; ++li) {
+          const layOff = baseL + li;
+          const layerColors = this.#activeColorRefs.map(ref => {
+            if (!ref) return null;
+            const maxL = Math.max(1, ref.img.arrayLayers || 1);
+            const targetL = Math.min(ref.layer + layOff, maxL - 1);
+            const att = {
+              view: this.#getRtView(ref.img, ref.mip, targetL, ref.fmt),
+              ...(ref.img.is3D ? {depthSlice: targetL} : {}),
+              loadOp: 'load',
+              storeOp: 'store',
+            };
+            if (ref.resolveRef) {
+              const rMaxL = Math.max(1, ref.resolveRef.img.arrayLayers || 1);
+              const rTargetL = Math.min(ref.resolveRef.layer + layOff, rMaxL - 1);
+              att.resolveTarget = this.#getRtView(ref.resolveRef.img, ref.resolveRef.mip, rTargetL, ref.resolveRef.fmt);
+            }
+            return att;
+          });
+          const layerDesc = {colorAttachments: layerColors};
+          if (this.#activeDepthRef && this.#activeRpLoadDesc.depthStencilAttachment) {
+            const dr = this.#activeDepthRef;
+            const dMaxL = Math.max(1, dr.img.arrayLayers || 1);
+            const dTargetL = Math.min(dr.layer + layOff, dMaxL - 1);
+            layerDesc.depthStencilAttachment = {
+              ...this.#activeRpLoadDesc.depthStencilAttachment,
+              view: this.#getRtView(dr.img, dr.mip, dTargetL),
+            };
+          }
+          const lp = this.#activeEnc.beginRenderPass(layerDesc);
+          drawClearOnPass(lp);
+          lp.end();
+        }
+        this.#activePass = this.#activeEnc.beginRenderPass(this.#activeRpLoadDesc);
+        if (this.#pendingBlendConst && typeof this.#activePass.setBlendConstant === 'function') {
+          this.#activePass.setBlendConstant(this.#pendingBlendConst);
+        }
+      } else {
+        drawClearOnPass(this.#activePass);
       }
-      this.#activePass.draw(3, 1, 0, 0);
       this.#passPipeline = null;
       this.#passBindGroups.length = 0;
       if (clearStencil && this.#pendingStencilRef !== null && typeof this.#activePass.setStencilReference === 'function') {
@@ -3230,7 +3290,7 @@ export class WebGPUVk {
 
   blitImage(srcId, dstId, sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, filter = 1) {
     if (srcId === 0xFFFFFFFE) {
-      return this.#clearAttachmentsInPass(dstId, sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1);
+      return this.#clearAttachmentsInPass(dstId, sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, filter);
     }
     const src = this.#images.get(srcId), dst = this.#images.get(dstId);
     if (!src || !dst) return -22;
