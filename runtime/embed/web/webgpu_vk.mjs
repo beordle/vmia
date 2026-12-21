@@ -1070,6 +1070,11 @@ export class WebGPUVk {
       baseDesc.lodMinClamp = lodMin;
       baseDesc.lodMaxClamp = Math.max(lodMin, lodMax);
     }
+    const maxAniso = (magFilter >>> 16) & 0xFF;
+    if (maxAniso > 1 && baseDesc.magFilter === 'linear' && baseDesc.minFilter === 'linear') {
+      baseDesc.mipmapFilter = 'linear';
+      baseDesc.maxAnisotropy = Math.min(16, maxAniso);
+    }
     const sampler = this.#device.createSampler(baseDesc);
     if (cmpEn) {
       sampler._cmpSampler = this.#device.createSampler({...baseDesc, compare: vkCompareOpToWebGPU(cmpOp)});

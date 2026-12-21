@@ -3484,6 +3484,10 @@ static VkResult vkCreateSampler_impl(VmiaDevice *d, const void *ci_raw, const vo
         vk_memcpy(&au, ci + off_mag + 12, 4);
         vk_memcpy(&av, ci + off_mag + 16, 4);
         vk_memcpy(&aw, ci + off_mag + 20, 4);
+        uint32_t aniso_en = 0;
+        float max_aniso = 1.0f;
+        vk_memcpy(&aniso_en, ci + off_mag + 28, 4);
+        vk_memcpy(&max_aniso, ci + off_mag + 32, 4);
         vk_memcpy(&cmp_en, ci + off_mag + 36, 4);
         vk_memcpy(&cmp_op, ci + off_mag + 40, 4);
         float min_lod = 0.0f, max_lod = 32.0f;
@@ -3494,7 +3498,8 @@ static VkResult vkCreateSampler_impl(VmiaDevice *d, const void *ci_raw, const vo
         // magFilter selection) does not round down to 0.0.
         uint32_t min_lod_u = min_lod <= 0.0f ? 0u : (min_lod >= 63.75f ? 255u : (uint32_t)(min_lod * 4.0f + 0.5f));
         uint32_t max_lod_u = max_lod <= 0.0f ? 0u : (max_lod >= 63.75f ? 255u : (uint32_t)(max_lod * 4.0f + 0.5f));
-        mag = (mag & 0xFu) | (cmp_en ? (1u << 8) : 0u) | ((cmp_op & 0xFu) << 12);
+        uint32_t aniso_u = aniso_en ? (max_aniso <= 1.0f ? 1u : (max_aniso >= 16.0f ? 16u : (uint32_t)(max_aniso + 0.5f))) : 0u;
+        mag = (mag & 0xFu) | (cmp_en ? (1u << 8) : 0u) | ((cmp_op & 0xFu) << 12) | ((aniso_u & 0xFFu) << 16);
         min = (min & 0xFu) | ((mip & 0xFu) << 4) | ((min_lod_u & 0xFFu) << 8) | ((max_lod_u & 0xFFu) << 16) | (1u << 24) | (1u << 25) | (1u << 26);
         au = (au & 0xFFu) | ((aw & 0xFFu) << 8);
     }
