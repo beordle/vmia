@@ -485,6 +485,7 @@ export class WebGPUVk {
   #activeColorFormats = [];
   #activeColorRefs = [];
   #activeDepthRef = null;
+  #noAttDummyImg = null;
   #activeColorImgIds = new Set();
   #inputAttachmentCopies = null;
   #activeDepthFormat = null;
@@ -2328,9 +2329,37 @@ export class WebGPUVk {
       this.#encGen++;
       this.#pendingBlitFlush = false;
     }
-    const colorImg = colorImgId ? this.#images.get(colorImgId) : null;
+    let colorImg = colorImgId ? this.#images.get(colorImgId) : null;
     const depthImg = depthImgId ? this.#images.get(depthImgId) : null;
-    if (!colorImg && !depthImg) return 0;
+    if (!colorImg && !depthImg) {
+      // Vulkan allows attachmentless render passes (e.g. fragment shaders writing to SSBOs/storage images);
+      // WebGPU requires at least one attachment, so bind a dummy rgba8unorm render target.
+      const needW = Math.max(256, this.#pendingViewport ? Math.ceil(Math.max(0, this.#pendingViewport.x) + Math.abs(this.#pendingViewport.w)) : 256);
+      const needH = Math.max(256, this.#pendingViewport ? Math.ceil(Math.max(0, this.#pendingViewport.y) + Math.abs(this.#pendingViewport.h)) : 256);
+      if (!this.#noAttDummyImg || this.#noAttDummyImg.width < needW || this.#noAttDummyImg.height < needH) {
+        if (this.#noAttDummyImg?.texture) this.#noAttDummyImg.texture.destroy();
+        const tex = this.#device.createTexture({
+          size: [needW, needH],
+          format: 'rgba8unorm',
+          usage: GPUTextureUsage.RENDER_ATTACHMENT,
+        });
+        this.#noAttDummyImg = {
+          id: 0x7FFFFFFD,
+          texture: tex,
+          view: tex.createView(),
+          format: 'rgba8unorm',
+          width: needW,
+          height: needH,
+          mipLevelCount: 1,
+          arrayLayers: 1,
+          sampleCount: 1,
+          is3D: false,
+          rtViews: new Map(),
+        };
+      }
+      colorImg = this.#noAttDummyImg;
+      clearColor = null;
+    }
     const refImg = colorImg || depthImg;
     const c0Mip = rtSub?.c0Mip ?? 0;
     const c0Layer = rtSub?.c0Layer ?? 0;
