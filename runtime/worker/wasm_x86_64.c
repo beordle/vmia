@@ -2317,12 +2317,14 @@ static void prepare_context(WasmThread *t, void *state, const IrWasmJump *jumps,
     WasmProcess *self = t->process;
     uint64_t gen = atomic_load_explicit(&self->generation, memory_order_acquire);
     if (!t->aot_ctx_valid || t->aot_ctx_gen != gen) {
+        uint64_t saved_pc_delta = t->aot_ctx.pc_delta;
         SpaceMmGuard lk = space_mm_lock(&t->task, KSYS_LOCK_MM_READ);
         gen = atomic_load_explicit(&self->generation, memory_order_acquire);
         uint32_t pg = atomic_fetch_add_explicit(&aot.page_gen_seq, 1, memory_order_relaxed) + 1;
         if (!pg) pg = atomic_fetch_add_explicit(&aot.page_gen_seq, 1, memory_order_relaxed) + 1;
         wasm_aot_ctx_prepare(&t->aot_ctx, &self->space, pg);
         space_mm_unlock(&t->task, lk);
+        t->aot_ctx.pc_delta = saved_pc_delta;
         t->aot_ctx_gen = gen;
         t->aot_ctx_valid = 1;
     }
@@ -3267,13 +3269,24 @@ static int live_aot_run(WasmThread *t, uint32_t fn, int fuel, int *ran, int faul
     int a64 = is_aarch64(self);
     prepare_context(t, a64 ? wasm_dual_a64_cpu_state(t->a64) : (void *)&t->s,
                     self->live_jumps.entries, self->live_jumps.mask);
-    t->aot_ctx.fuel = fuel;
+    t->aot_ctx.pc_delta = 0;
     if (aot.stats && tls_worker_id == 0) ++aot.calls;
     if (fn < worker.jit_slots && self == worker.first && worker.jit_dispatch[fn] != UINT32_MAX)
         ++worker.jit_dispatch[fn];
     aot_running = self;
     aot_running_thread = t;
+#ifdef __wasm_atomics__
+    SpaceMmGuard mm_g = space_mm_lock(&t->task, KSYS_LOCK_MM_READ);
+    if (!t->aot_ctx_valid || t->aot_ctx_gen != atomic_load_explicit(&self->generation, memory_order_acquire))
+        prepare_context(t, a64 ? wasm_dual_a64_cpu_state(t->a64) : (void *)&t->s,
+                        self->live_jumps.entries, self->live_jumps.mask);
+    t->aot_ctx.fuel = fuel;
     wasm_aot_call(fn, &t->aot_ctx, fuel);
+    space_mm_unlock(&t->task, mm_g);
+#else
+    t->aot_ctx.fuel = fuel;
+    wasm_aot_call(fn, &t->aot_ctx, fuel);
+#endif
     aot_running = NULL;
     aot_running_thread = NULL;
     int used = fuel - t->aot_ctx.fuel;
@@ -4626,7 +4639,7 @@ static int in_image(const void *contents, uint64_t length) {
         if (image->bytes && at >= image->bytes && at <= image->bytes + image->size &&
             length <= (uint64_t)(image->bytes + image->size - at))
             return 1;
-    return 0;
+    return nommu_imagefs_is_lasting(contents, length);
 }
 
 // The embedder's memory for what it hands over (an image, standard input): `size` bytes, or 0.
@@ -4830,6 +4843,8 @@ static const char *mount_file_systems(WasmProcess *self) {
                                       wasm_image_range_read_cb, NULL, &src);
         if (wasm_hostfs_is_available()) {
             kernel_image_block_cache_set_limit(&worker.image_cache, 1024u * 1024u);
+        } else {
+            kernel_image_block_cache_set_limit(&worker.image_cache, 16u << 20);
         }
         worker.image_lazy = 1;
         if (kernel_imagefs_open(&worker.image, &src)) return "the lazy image is not an ELFROOT pack";

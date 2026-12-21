@@ -1168,6 +1168,17 @@ GL_EXPORT void glTexParameterf(GLenum target, GLenum pname, GLfloat param) {
 GL_EXPORT void glTexParameterfv(GLenum target, GLenum pname, const GLfloat *params) {
     if (params) glTexParameteri(target, pname, (GLint)params[0]);
 }
+GL_EXPORT void glTexParameteriv(GLenum target, GLenum pname, const GLint *params) {
+    if (!params) return;
+    if (pname == 0x8E46 /* GL_TEXTURE_SWIZZLE_RGBA */) {
+        glTexParameteri(target, 0x8E42, params[0]);
+        glTexParameteri(target, 0x8E43, params[1]);
+        glTexParameteri(target, 0x8E44, params[2]);
+        glTexParameteri(target, 0x8E45, params[3]);
+    } else {
+        glTexParameteri(target, pname, params[0]);
+    }
+}
 GL_EXPORT void glCopyTexSubImage2D(GLenum target, GLint level, GLint xoff, GLint yoff, GLint x, GLint y, GLsizei w, GLsizei h) {
     (void)target; (void)level; (void)xoff; (void)yoff; (void)x; (void)y; (void)w; (void)h;
 }
@@ -1320,12 +1331,16 @@ GL_EXPORT void glSamplerParameterf(GLuint sampler, GLenum pname, GLfloat param) 
 GL_EXPORT void glSamplerParameteriv(GLuint sampler, GLenum pname, const GLint *params) { (void)sampler; (void)pname; (void)params; }
 GL_EXPORT void glSamplerParameterfv(GLuint sampler, GLenum pname, const GLfloat *params) { (void)sampler; (void)pname; (void)params; }
 GL_EXPORT GLboolean glIsSampler(GLuint id) { return id != 0; }
-GL_EXPORT void glBlendEquationi(GLuint buf, GLenum mode) { (void)buf; glBlendEquation(mode); }
-GL_EXPORT void glBlendEquationSeparatei(GLuint buf, GLenum rgb, GLenum a) { (void)buf; glBlendEquationSeparate(rgb, a); }
-GL_EXPORT void glBlendFunci(GLuint buf, GLenum s, GLenum d) { (void)buf; glBlendFunc(s, d); }
+GL_EXPORT void glBlendEquationi(GLuint buf, GLenum mode) { if (buf == 0) glBlendEquation(mode); }
+GL_EXPORT void glBlendEquationSeparatei(GLuint buf, GLenum rgb, GLenum a) { if (buf == 0) glBlendEquationSeparate(rgb, a); }
+GL_EXPORT void glBlendFunci(GLuint buf, GLenum s, GLenum d) { if (buf == 0) glBlendFunc(s, d); }
 GL_EXPORT void glBlendFuncSeparatei(GLuint buf, GLenum sr, GLenum dr, GLenum sa, GLenum da) {
-    (void)buf;
-    glBlendFuncSeparate(sr, dr, sa, da);
+    if (buf == 0) glBlendFuncSeparate(sr, dr, sa, da);
+}
+GL_EXPORT void glEnablei(GLenum cap, GLuint index) { if (index == 0) glEnable(cap); }
+GL_EXPORT void glDisablei(GLenum cap, GLuint index) { if (index == 0) glDisable(cap); }
+GL_EXPORT void glColorMaski(GLuint buf, GLboolean r, GLboolean g, GLboolean b, GLboolean a) {
+    if (buf == 0) glColorMask(r, g, b, a);
 }
 GL_EXPORT void glGenQueries(GLsizei n, GLuint *ids) { for (GLsizei i = 0; i < n; ++i) if (ids) ids[i] = (GLuint)(i + 1); }
 GL_EXPORT void glDeleteQueries(GLsizei n, const GLuint *ids) { (void)n; (void)ids; }
@@ -1416,6 +1431,7 @@ GL_EXPORT void *vmia_gles_lookup_proc(const char *name) {
         {"glTexStorage3D", (void *)glTexStorage3D},
         {"glTexStorage2DMultisample", (void *)glTexStorage2DMultisample},
         {"glTexStorage3DMultisample", (void *)glTexStorage3DMultisample},
+        {"glTexParameteriv", (void *)glTexParameteriv},
         {"glBlitFramebuffer", (void *)glBlitFramebuffer},
         {"glBlitFramebufferEXT", (void *)glBlitFramebuffer},
         {"glFenceSync", (void *)glFenceSync},
@@ -1466,6 +1482,15 @@ GL_EXPORT void *vmia_gles_lookup_proc(const char *name) {
         {"glBlendFunciARB", (void *)glBlendFunci},
         {"glBlendFuncSeparatei", (void *)glBlendFuncSeparatei},
         {"glBlendFuncSeparateiARB", (void *)glBlendFuncSeparatei},
+        {"glEnablei", (void *)glEnablei},
+        {"glEnableiEXT", (void *)glEnablei},
+        {"glEnableiOES", (void *)glEnablei},
+        {"glDisablei", (void *)glDisablei},
+        {"glDisableiEXT", (void *)glDisablei},
+        {"glDisableiOES", (void *)glDisablei},
+        {"glColorMaski", (void *)glColorMaski},
+        {"glColorMaskiEXT", (void *)glColorMaski},
+        {"glColorMaskiOES", (void *)glColorMaski},
         {"glBegin", (void *)gl_noop_1u},
         {"glEnd", (void *)gl_noop_v},
         {"glVertex2f", (void *)gl_noop_2f},

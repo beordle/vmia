@@ -288,7 +288,8 @@ export class Desktop {
     const texture = this.#gl?.getExportedTexture?.(resource);
     if (texture && this.#screen?.presentGpuTexture) {
       window.frame = null; // the texture is the frame
-      this.#screen.presentGpuTexture(id, texture, width, height, alpha);
+      const flipY = Boolean(this.#gl?.isYFlipped?.(resource));
+      this.#screen.presentGpuTexture(id, texture, width, height, alpha, flipY);
     } else if (this.#screen?.presentGpuCanvas && this.#gl?.blitExportedToCanvas) {
       const srcCanvas = this.#gl.blitExportedToCanvas(resource, width, height);
       if (!srcCanvas) return;

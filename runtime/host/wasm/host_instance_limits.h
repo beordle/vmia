@@ -16,4 +16,39 @@
 // No shadow engine here: its index of shared translations is never used.
 #define HOST_CODE_SHARE_BYTES 64u
 
+// Process table & cross-process transfer blocks: 256 concurrent processes (desktop/Electron/Wine
+// typically uses 10-40), cutting KernelPidTable + transfers from ~175 MiB to ~40 MiB.
+#define HOST_PID_SLOTS 256
+#define HOST_QUEUED_SIGNALS 256
+#define HOST_TRANSFER_BLOCK (16u << 10)
+#define HOST_WAKE_DOORBELLS 512
+
+// FUSE / Mach message channels: 32 in-flight 132 KiB slots = 4 MiB (vs 132 MiB desktop default).
+#define HOST_CHANNELS 128
+#define HOST_CHANNEL_SLOTS 32
+#define HOST_FUSE_FILES 64
+
+// Android Binder: sized for light IPC (~2.1 MiB vs 78 MiB desktop default).
+#define HOST_BINDER_PROCS 32
+#define HOST_BINDER_NODES 256
+#define HOST_BINDER_REFS 256
+#define HOST_BINDER_EVENTS 128
+#define HOST_BINDER_TRANSACTIONS 32
+#define HOST_BINDER_PAYLOAD (64u << 10)
+#define HOST_BINDER_FDS 32
+#define HOST_BINDER_THREADS 64
+#define HOST_BINDER_TRACE_EVENTS 256
+
+// System V IPC: sized for X11/MIT-SHM & Wine (~1.5 MiB vs 25 MiB desktop default).
+#define HOST_SYSV_MSGMNI 32
+#define HOST_SYSV_SEMMNI 64
+#define HOST_SYSV_SHMMNI 128
+#define HOST_SYSV_SEMS 256
+#define HOST_SYSV_UNDO_VALUES 128
+#define HOST_SYSV_UNDOS 64
+#define HOST_SYSV_MESSAGES 64
+#define HOST_SYSV_UNITS 256
+#define HOST_SYSV_WAITERS 64
+#define HOST_SYSV_WAKES 64
+
 #endif
