@@ -72,9 +72,8 @@ static void stats_print(const KernelTask *task, GuestMachine machine, KernelSysc
     KernelWake *wake = task->process && task->process->instance ? task->process->instance->wake : NULL;
     int bell = wake && wake->area ? atomic_load(&wake->doorbell) : -1;
     if (bell >= 0 && n > 0 && (size_t)n < sizeof(line))
-        n += snprintf(line + n, sizeof(line) - (size_t)n, "; doorbell rings %u fan-outs %u direct %u",
-                      atomic_load(&wake->area->doorbells[bell].ring), atomic_load(&wake->area->doorbells[bell].fanouts),
-                      atomic_load(&wake->area->doorbells[bell].direct_wakes));
+        n += snprintf(line + n, sizeof(line) - (size_t)n, "; doorbell rings %u fan-outs %u",
+                      atomic_load(&wake->area->doorbells[bell].ring), atomic_load(&wake->area->doorbells[bell].fanouts));
     if (n > 0 && (size_t)n >= sizeof(line) - 1) n = (int)sizeof(line) - 2;
     if (n > 0) {
         line[n] = '\n';
