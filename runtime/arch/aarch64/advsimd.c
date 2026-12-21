@@ -23,6 +23,7 @@ enum {
     FPSR_QC = 1u << 27,
     FPCR_FZ = 1u << 24,
     FPCR_DN = 1u << 25,
+    FPCR_AHP = 1u << 26,
 };
 
 // One instruction's view of FPCR and the FPSR bits it raises.
@@ -496,16 +497,47 @@ static uint64_t f_convnan(Fp *fp, uint64_t v, unsigned from, unsigned to) {
     return ((v & f_sign(from)) ? f_sign(to) : 0) | f_expmask(to) | f_qbit(to) | frac;
 }
 
-// FPConvert between half, single and double, rounding with `mode`.
+// A single as half precision with FPCR.AHP, the alternative format (FPRound's): no infinities or
+// NaNs, exponent 31 as normal as the others. Below 2^15 it is IEEE's; above, half of it rounded as
+// IEEE's, with exponent + 1; past the largest (131008), the largest, and Invalid Operation alone.
+static uint64_t f32_to_ahp(Fp *fp, uint32_t x) {
+    if ((x & 0x7fffffffu) < 0x47000000u) {
+        uint64_t r = f32_to_f16((float32_t){x}).v;
+        sf_flags(fp, softfloat_exceptionFlags);
+        return r;
+    }
+    uint16_t r = f32_to_f16((float32_t){x - 0x00800000u}).v; // x / 2: exact, x being 2^15 or more
+    if (softfloat_exceptionFlags & softfloat_flag_overflow) {
+        fp->fpsr |= FPSR_IOC;
+        return (x >> 16 & 0x8000u) | 0x7fffu;
+    }
+    sf_flags(fp, softfloat_exceptionFlags);
+    return (uint64_t)r + 0x0400u;
+}
+
+// A half of the alternative format as a single (exactly).
+static uint32_t ahp_to_f32(uint16_t h) {
+    if ((h & 0x7c00u) != 0x7c00u) return f16_to_f32((float16_t){h}).v;
+    return (uint32_t)(h & 0x8000u) << 16 | (31u - 15u + 127u) << 23 | (uint32_t)(h & 0x3ffu) << 13;
+}
+
+// FPConvert between half, single and double, rounding with `mode`; half precision is of the
+// alternative format with FPCR.AHP.
 static uint64_t f_convert(Fp *fp, uint64_t v, unsigned from, unsigned to, uint_fast8_t mode) {
+    int ahp = (fp->fpcr & FPCR_AHP) != 0;
     v = f_flush(fp, v, from);
-    if (f_isnan(v, from)) return f_convnan(fp, v, from, to);
+    if (ahp && to == 2 && (f_isnan(v, from) || f_isinf(v, from))) {
+        fp->fpsr |= FPSR_IOC;
+        return ((v & f_sign(from)) ? 0x8000u : 0u) | (f_isnan(v, from) ? 0u : 0x7fffu); // a zero, the largest
+    }
+    if (f_isnan(v, from) && !(ahp && from == 2)) return f_convnan(fp, v, from, to);
     sf_begin(mode);
     uint64_t r;
     if (from == 2) {
-        float32_t x = f16_to_f32((float16_t){(uint16_t)v});
+        float32_t x = {ahp ? ahp_to_f32((uint16_t)v) : f16_to_f32((float16_t){(uint16_t)v}).v};
         r = to == 4 ? x.v : f32_to_f64(x).v;
     } else if (from == 4) {
+        if (to == 2 && ahp) return f32_to_ahp(fp, (uint32_t)v);
         r = to == 8 ? f32_to_f64((float32_t){(uint32_t)v}).v : f32_to_f16((float32_t){(uint32_t)v}).v;
     } else if (to == 4) {
         r = f64_to_f32((float64_t){v}).v;
@@ -513,6 +545,10 @@ static uint64_t f_convert(Fp *fp, uint64_t v, unsigned from, unsigned to, uint_f
         softfloat_roundingMode = softfloat_round_odd;
         float32_t x = f64_to_f32((float64_t){v});
         softfloat_roundingMode = mode;
+        if (ahp) { // the second rounding raises what the first did (its inexactness is x's sticky bit)
+            softfloat_exceptionFlags = 0;
+            return f32_to_ahp(fp, x.v);
+        }
         r = f32_to_f16(x).v;
     }
     if (to == 2) {
@@ -2077,5 +2113,25 @@ int aarch64_advsimd_exec(AArch64CpuState *s, uint32_t insn) {
     Fp fp = {s->fpcr, 0};
     int r = dispatch(s, &fp, insn);
     if (r == 0) s->fpsr |= fp.fpsr;
+    return r;
+}
+
+uint64_t aarch64_fp_to_fixed(AArch64CpuState *s, uint64_t v, unsigned esz, unsigned bits, unsigned fbits,
+                             int is_unsigned, unsigned rounding) {
+    Fp fp = {s->fpcr, 0};
+    uint_fast8_t mode = rounding == AARCH64_ROUND_FPCR      ? sf_mode_of(s->fpcr)
+                        : rounding == AARCH64_ROUND_TIEAWAY ? softfloat_round_near_maxMag
+                                                            : sf_mode_of(rounding << 22);
+    uint64_t r = f_to_int(&fp, v & emask(esz), esz, fbits, mode, is_unsigned, bits);
+    s->fpsr |= fp.fpsr;
+    return r & emask(bits / 8u);
+}
+
+uint64_t aarch64_fixed_to_fp(AArch64CpuState *s, uint64_t v, unsigned bits, unsigned fbits, int is_unsigned,
+                             unsigned esz, unsigned rounding) {
+    Fp fp = {s->fpcr, 0};
+    if (rounding < 4) fp.fpcr = (fp.fpcr & ~(3u << 22)) | rounding << 22;
+    uint64_t r = f_from_int(&fp, v, bits, is_unsigned, fbits, esz);
+    s->fpsr |= fp.fpsr;
     return r;
 }

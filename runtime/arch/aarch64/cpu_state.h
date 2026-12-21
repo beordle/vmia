@@ -104,6 +104,11 @@ enum {
 
 extern const IrHelper *const aarch64_ir_helpers[AARCH64_HELPER_COUNT];
 extern const IrGuest aarch64_ir_guest;
+// The helpers of aarch64_ir_helpers by name, for the table of another front end over this state
+// (AArch32's, arch/aarch32/guest.c), which keeps their numbers; and the lowering of
+// AARCH64_HELPER_SIMD_OP's calls (IrGuest.simd_call).
+extern const IrHelper aarch64_helper_fp_op, aarch64_helper_simd_op, aarch64_helper_crc32;
+int aarch64_simd_call(uint16_t id, uint64_t a, uint64_t b, uint64_t c, IrSimdCall *out);
 
 void aarch64_cpu_state_init(AArch64CpuState *s, const AArch64CpuEnv *env);
 void aarch64_cpu_state_set_env(AArch64CpuState *s, const AArch64CpuEnv *env);

@@ -97,18 +97,18 @@ static uint64_t helper_crc32(void *state, uint64_t crc, uint64_t data, uint64_t 
 }
 
 static const IrHelper helper_mrs_def = {"aarch64_mrs", helper_mrs, IR_HELPER_READS_STATE, AARCH64_HELPER_MRS, 1};
-static const IrHelper helper_fp_def = {"aarch64_fp_op", helper_fp_op, IR_HELPER_READS_STATE | IR_HELPER_WRITES_STATE,
+const IrHelper aarch64_helper_fp_op = {"aarch64_fp_op", helper_fp_op, IR_HELPER_READS_STATE | IR_HELPER_WRITES_STATE,
                                        AARCH64_HELPER_FP_OP, 2};
-static const IrHelper helper_simd_def = {"aarch64_simd_op", helper_simd_op,
+const IrHelper aarch64_helper_simd_op = {"aarch64_simd_op", helper_simd_op,
                                          IR_HELPER_READS_STATE | IR_HELPER_WRITES_STATE, AARCH64_HELPER_SIMD_OP, 2};
 
-static const IrHelper helper_crc32_def = {"aarch64_crc32", helper_crc32, 0, AARCH64_HELPER_CRC32, 1};
+const IrHelper aarch64_helper_crc32 = {"aarch64_crc32", helper_crc32, 0, AARCH64_HELPER_CRC32, 1};
 
 const IrHelper *const aarch64_ir_helpers[AARCH64_HELPER_COUNT] = {
     [AARCH64_HELPER_MRS] = &helper_mrs_def,
-    [AARCH64_HELPER_FP_OP] = &helper_fp_def,
-    [AARCH64_HELPER_SIMD_OP] = &helper_simd_def,
-    [AARCH64_HELPER_CRC32] = &helper_crc32_def,
+    [AARCH64_HELPER_FP_OP] = &aarch64_helper_fp_op,
+    [AARCH64_HELPER_SIMD_OP] = &aarch64_helper_simd_op,
+    [AARCH64_HELPER_CRC32] = &aarch64_helper_crc32,
 };
 
 // The vector floating point a back end may run itself, guarded (IrSimdCall, ir.h), of 2S, 4S and 2D
@@ -124,7 +124,7 @@ const IrHelper *const aarch64_ir_helpers[AARCH64_HELPER_COUNT] = {
 // round nor raise a flag when FZ is clear (no input is flushed): they need no FPSR.IXC.
 enum { FPCR_DEFAULTS = 0x03c09f00u, FPCR_FZ = 1u << 24, FPSR_IXC = 0x10u };
 
-static int simd_call(uint16_t id, uint64_t a, uint64_t b, uint64_t c, IrSimdCall *out) {
+int aarch64_simd_call(uint16_t id, uint64_t a, uint64_t b, uint64_t c, IrSimdCall *out) {
     (void)b;
     (void)c;
     if (id != AARCH64_HELPER_SIMD_OP) return 0;
@@ -255,7 +255,7 @@ const IrGuest aarch64_ir_guest = {
     .flags_size = 4u * sizeof(uint32_t),
     .helpers = aarch64_ir_helpers,
     .helper_count = AARCH64_HELPER_COUNT,
-    .simd_call = simd_call,
+    .simd_call = aarch64_simd_call,
     .pinned_offsets = {AARCH64_SLOT_X(0), AARCH64_SLOT_X(1), AARCH64_SLOT_X(30), AARCH64_SLOT_SP},
     .pinned_count = 4,
     .vpinned_offsets = {AARCH64_SLOT_VREG(0), AARCH64_SLOT_VREG(1), AARCH64_SLOT_VREG(2), AARCH64_SLOT_VREG(3),
