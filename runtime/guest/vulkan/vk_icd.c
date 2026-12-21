@@ -1833,8 +1833,13 @@ static void vkUpdateDescriptorSetWithTemplate_impl(VmiaDevice *dev, VkHandle64 d
                 vk_memcpy(&bvh, ti, 8);
                 VmiaBufferView *bv = h64_to_ptr(bvh);
                 if (!bv || !bv->buf) continue;
+                uint64_t off_packed = bv->offset & 0x0FFFFFFFFFFFull;
+                if (e->desc_type == 4 && bv->format != 0u && bv->format < 256u &&
+                    bv->format != 107u && bv->format != 108u && bv->format != 109u) {
+                    off_packed |= ((uint64_t)(bv->format & 0xFFu) << 44);
+                }
                 uint32_t idx = ds->count++;
-                ds->bindings[idx] = (VkWireBinding){vk_flat_binding(e->dst_binding, e->dst_array_elem + j), bv->buf->id, bv->offset, bv->range};
+                ds->bindings[idx] = (VkWireBinding){vk_flat_binding(e->dst_binding, e->dst_array_elem + j), bv->buf->id, off_packed, bv->range};
                 ds->is_dynamic[idx] = 0;
             }
         }
@@ -1911,7 +1916,12 @@ static void vkUpdateDescriptorSets_impl(VmiaDevice *dev, uint32_t wcount, const 
                 vk_memcpy(&bvh, tviews + j * 8u, 8);
                 VmiaBufferView *bv = h64_to_ptr(bvh);
                 if (!bv || !bv->buf) continue;
-                ds_set_binding(ds, (VkWireBinding){vk_flat_binding(binding, arr_elem + j), bv->buf->id, bv->offset, bv->range}, 0);
+                uint64_t off_packed = bv->offset & 0x0FFFFFFFFFFFull;
+                if (dtype == 4 && bv->format != 0u && bv->format < 256u &&
+                    bv->format != 107u && bv->format != 108u && bv->format != 109u) {
+                    off_packed |= ((uint64_t)(bv->format & 0xFFu) << 44);
+                }
+                ds_set_binding(ds, (VkWireBinding){vk_flat_binding(binding, arr_elem + j), bv->buf->id, off_packed, bv->range}, 0);
             }
         } else if (binfo) {
             for (uint32_t j = 0; j < dcount; ++j) {
@@ -2670,12 +2680,20 @@ static void vkGetPhysicalDeviceFormatProperties_impl(VmiaPhysDev *pd, uint32_t f
     uint32_t *p = out;
     uint32_t all = 0x0001ffffu; // all Vulkan 1.0/1.1 linear/optimal/buffer format features
     // WebGPU has no writable storage texel buffers (bits 4..5 = STORAGE_TEXEL_BUFFER[_ATOMIC]_BIT),
-    // and glsl2wgsl's UNIFORM_TEXEL_BUFFER (bit 3) lowering maps Dim=Buffer to array<vec4<32b>>
-    // (16B/texel), so advertise bit 3 only for 128-bit formats (RGBA32UI/I/F = 107/108/109).
-    // This keeps GL_RGBA32F TBOs working while routing RGBA8 PBO unpack/pack through native
-    // vkCmdCopyBufferToImage / vkCmdCopyImageToBuffer.
+    // while UNIFORM_TEXEL_BUFFER (bit 3) is supported via native 128-bit RGBA32* plus GPU-side
+    // format unpacking in webgpu_vk.mjs for standard 1/2/4/8-byte formats.
     uint32_t buf_feats = all & ~0x0038u;
-    if (fmt == 107u || fmt == 108u || fmt == 109u) buf_feats |= 0x0008u;
+    int tbo_ok =
+        fmt == 9u || fmt == 10u || fmt == 13u || fmt == 14u ||
+        fmt == 16u || fmt == 17u || fmt == 20u || fmt == 21u ||
+        fmt == 37u || fmt == 38u || fmt == 41u || fmt == 42u || fmt == 44u ||
+        fmt == 64u || fmt == 68u ||
+        fmt == 70u || fmt == 71u || fmt == 74u || fmt == 75u || fmt == 76u ||
+        fmt == 77u || fmt == 78u || fmt == 81u || fmt == 82u || fmt == 83u ||
+        fmt == 91u || fmt == 92u || fmt == 95u || fmt == 96u || fmt == 97u ||
+        (fmt >= 98u && fmt <= 103u) ||
+        (fmt >= 107u && fmt <= 109u);
+    if (tbo_ok) buf_feats |= 0x0008u;
     // Strip VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT (0x40) on formats not supported as WebGPU vertex
     // formats (*_SRGB, 24-bit R8G8B8_*/B8G8R8_*, 48-bit R16G16B16_*, A8B8G8R8_*, A2R10G10B10_*,
     // A2B10G10R10_UINT/SINT/SCALED, 64-bit).

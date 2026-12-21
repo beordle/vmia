@@ -488,6 +488,7 @@ export class WebGPUVk {
   #noAttDummyImg = null;
   #activeColorImgIds = new Set();
   #inputAttachmentCopies = null;
+  #tboUnpackPipe = null;
   #activeDepthFormat = null;
   #activeSampleCount = 1;
   #occlusionQuerySet = null;
@@ -709,7 +710,14 @@ export class WebGPUVk {
   destroyBuffer(id) {
     const b = this.#buffers.get(id);
     if (b) {
-      if (b.boundInBg) this.#evictBindGroups(`:B${id}:`);
+      if (b.boundInBg) {
+        this.#evictBindGroups(`:B${id}:`);
+        this.#evictBindGroups(`:TBO${id}:`);
+      }
+      if (b._tboUnpacks) {
+        for (const u of b._tboUnpacks.values()) u.gpu.destroy();
+        b._tboUnpacks.clear();
+      }
       b.gpu.destroy();
       this.#buffers.delete(id);
     }
@@ -4366,6 +4374,12 @@ export class WebGPUVk {
       }
       const bKind = used?.get(`${g}:${slot}`);
       if (strict && !bKind) continue;
+      if (b._tboDstGpu) {
+        const srcBuf = this.#buffers.get(b.bufId);
+        if (srcBuf) srcBuf.boundInBg = true;
+        addEntry(g, slot, {buffer: b._tboDstGpu, offset: 0, size: b._tboDstSize}, `TBO${b.bufId}:${b._tboTag}`);
+        continue;
+      }
       if (b.bufId) {
         const buf = this.#buffers.get(b.bufId);
         if (buf) {
@@ -4627,6 +4641,169 @@ export class WebGPUVk {
     return [...(bindings || []), {binding: 253, bufId: this.#drawParamsBufId, offset: off, range: 16}];
   }
 
+  #prepareTexelBufferUnpacks(enc, bindings, reopenPassPipeObj = null) {
+    if (!enc || !bindings?.length) return bindings;
+    const tasks = [];
+    for (let i = 0; i < bindings.length; ++i) {
+      const b = bindings[i];
+      if (!b || !b.bufId || ((b.binding >>> 0) & 0x80000000) !== 0) continue;
+      const rawOff = Number(b.offset || 0);
+      const tboFmt = Math.floor(rawOff / 0x100000000000) & 0xff;
+      if (!tboFmt) continue;
+      const byteOff = rawOff % 0x100000000000;
+      const srcBuf = this.#buffers.get(b.bufId);
+      if (!srcBuf) continue;
+      const elemBytes = (
+        (tboFmt === 9 || tboFmt === 10 || tboFmt === 13 || tboFmt === 14) ? 1 :
+        (tboFmt === 16 || tboFmt === 17 || tboFmt === 20 || tboFmt === 21 ||
+         tboFmt === 70 || tboFmt === 71 || tboFmt === 74 || tboFmt === 75 || tboFmt === 76) ? 2 :
+        (tboFmt === 37 || tboFmt === 38 || tboFmt === 41 || tboFmt === 42 || tboFmt === 44 ||
+         tboFmt === 64 || tboFmt === 68 ||
+         tboFmt === 77 || tboFmt === 78 || tboFmt === 81 || tboFmt === 82 || tboFmt === 83 ||
+         tboFmt === 98 || tboFmt === 99 || tboFmt === 100) ? 4 :
+        (tboFmt === 91 || tboFmt === 92 || tboFmt === 95 || tboFmt === 96 || tboFmt === 97 ||
+         tboFmt === 101 || tboFmt === 102 || tboFmt === 103) ? 8 : 0
+      );
+      if (!elemBytes) continue;
+      const maxAvail = Math.max(0, (srcBuf.origSize ?? srcBuf.size) - byteOff);
+      const reqRange = Number(b.range || 0);
+      const byteRange = (reqRange > 0 && reqRange < 0xFFFFFFFFFFFF) ? Math.min(reqRange, maxAvail) : maxAvail;
+      const numTexels = Math.max(1, Math.floor(byteRange / elemBytes));
+      tasks.push({idx: i, b, srcBuf, tboFmt, byteOff, numTexels});
+    }
+    if (tasks.length === 0) return bindings;
+    if (!this.#tboUnpackPipe) {
+      const wgsl = `
+        struct Params { byteOff: u32, numTexels: u32, fmt: u32, pad: u32 };
+        @group(0) @binding(0) var<storage, read> src: array<u32>;
+        @group(0) @binding(1) var<storage, read_write> dst: array<vec4<u32>>;
+        @group(0) @binding(2) var<uniform> p: Params;
+        fn rd_u8(bp: u32) -> u32 {
+          let w = src[bp >> 2u];
+          return (w >> ((bp & 3u) * 8u)) & 0xffu;
+        }
+        fn rd_i8(bp: u32) -> i32 {
+          let v = i32(rd_u8(bp));
+          return select(v, v - 256, v >= 128);
+        }
+        fn rd_u16(bp: u32) -> u32 {
+          return rd_u8(bp) | (rd_u8(bp + 1u) << 8u);
+        }
+        fn rd_i16(bp: u32) -> i32 {
+          let v = i32(rd_u16(bp));
+          return select(v, v - 65536, v >= 32768);
+        }
+        fn rd_u32(bp: u32) -> u32 {
+          if ((bp & 3u) == 0u) { return src[bp >> 2u]; }
+          return rd_u16(bp) | (rd_u16(bp + 2u) << 16u);
+        }
+        fn f2u(x: f32) -> u32 { return bitcast<u32>(x); }
+        fn un8(bp: u32) -> u32 { return f2u(f32(rd_u8(bp)) / 255.0); }
+        fn sn8(bp: u32) -> u32 { return f2u(max(f32(rd_i8(bp)) / 127.0, -1.0)); }
+        fn un16(bp: u32) -> u32 { return f2u(f32(rd_u16(bp)) / 65535.0); }
+        fn sn16(bp: u32) -> u32 { return f2u(max(f32(rd_i16(bp)) / 32767.0, -1.0)); }
+        fn f16u(bp: u32) -> u32 { return f2u(unpack2x16float(rd_u16(bp)).x); }
+        @compute @workgroup_size(64)
+        fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+          let i = gid.x;
+          if (i >= p.numTexels) { return; }
+          let f = p.fmt;
+          let oneF = 0x3f800000u;
+          var r = vec4<u32>(0u, 0u, 0u, 1u);
+          if (f == 98u || f == 99u) { let bp = p.byteOff + i * 4u; r = vec4<u32>(rd_u32(bp), 0u, 0u, 1u); }
+          else if (f == 100u) { let bp = p.byteOff + i * 4u; r = vec4<u32>(rd_u32(bp), 0u, 0u, oneF); }
+          else if (f == 101u || f == 102u) { let bp = p.byteOff + i * 8u; r = vec4<u32>(rd_u32(bp), rd_u32(bp + 4u), 0u, 1u); }
+          else if (f == 103u) { let bp = p.byteOff + i * 8u; r = vec4<u32>(rd_u32(bp), rd_u32(bp + 4u), 0u, oneF); }
+          else if (f == 9u) { let bp = p.byteOff + i; r = vec4<u32>(un8(bp), 0u, 0u, oneF); }
+          else if (f == 10u) { let bp = p.byteOff + i; r = vec4<u32>(sn8(bp), 0u, 0u, oneF); }
+          else if (f == 13u) { let bp = p.byteOff + i; r = vec4<u32>(rd_u8(bp), 0u, 0u, 1u); }
+          else if (f == 14u) { let bp = p.byteOff + i; r = vec4<u32>(bitcast<u32>(rd_i8(bp)), 0u, 0u, 1u); }
+          else if (f == 16u) { let bp = p.byteOff + i * 2u; r = vec4<u32>(un8(bp), un8(bp + 1u), 0u, oneF); }
+          else if (f == 17u) { let bp = p.byteOff + i * 2u; r = vec4<u32>(sn8(bp), sn8(bp + 1u), 0u, oneF); }
+          else if (f == 20u) { let bp = p.byteOff + i * 2u; r = vec4<u32>(rd_u8(bp), rd_u8(bp + 1u), 0u, 1u); }
+          else if (f == 21u) { let bp = p.byteOff + i * 2u; r = vec4<u32>(bitcast<u32>(rd_i8(bp)), bitcast<u32>(rd_i8(bp + 1u)), 0u, 1u); }
+          else if (f == 37u) { let bp = p.byteOff + i * 4u; r = vec4<u32>(un8(bp), un8(bp + 1u), un8(bp + 2u), un8(bp + 3u)); }
+          else if (f == 38u) { let bp = p.byteOff + i * 4u; r = vec4<u32>(sn8(bp), sn8(bp + 1u), sn8(bp + 2u), sn8(bp + 3u)); }
+          else if (f == 41u) { let bp = p.byteOff + i * 4u; r = vec4<u32>(rd_u8(bp), rd_u8(bp + 1u), rd_u8(bp + 2u), rd_u8(bp + 3u)); }
+          else if (f == 42u) { let bp = p.byteOff + i * 4u; r = vec4<u32>(bitcast<u32>(rd_i8(bp)), bitcast<u32>(rd_i8(bp + 1u)), bitcast<u32>(rd_i8(bp + 2u)), bitcast<u32>(rd_i8(bp + 3u))); }
+          else if (f == 44u) { let bp = p.byteOff + i * 4u; r = vec4<u32>(un8(bp + 2u), un8(bp + 1u), un8(bp), un8(bp + 3u)); }
+          else if (f == 64u) {
+            let w = rd_u32(p.byteOff + i * 4u);
+            r = vec4<u32>(f2u(f32(w & 1023u) / 1023.0), f2u(f32((w >> 10u) & 1023u) / 1023.0), f2u(f32((w >> 20u) & 1023u) / 1023.0), f2u(f32((w >> 30u) & 3u) / 3.0));
+          } else if (f == 68u) {
+            let w = rd_u32(p.byteOff + i * 4u);
+            r = vec4<u32>(w & 1023u, (w >> 10u) & 1023u, (w >> 20u) & 1023u, (w >> 30u) & 3u);
+          } else if (f == 70u) { let bp = p.byteOff + i * 2u; r = vec4<u32>(un16(bp), 0u, 0u, oneF); }
+          else if (f == 71u) { let bp = p.byteOff + i * 2u; r = vec4<u32>(sn16(bp), 0u, 0u, oneF); }
+          else if (f == 74u) { let bp = p.byteOff + i * 2u; r = vec4<u32>(rd_u16(bp), 0u, 0u, 1u); }
+          else if (f == 75u) { let bp = p.byteOff + i * 2u; r = vec4<u32>(bitcast<u32>(rd_i16(bp)), 0u, 0u, 1u); }
+          else if (f == 76u) { let bp = p.byteOff + i * 2u; r = vec4<u32>(f16u(bp), 0u, 0u, oneF); }
+          else if (f == 77u) { let bp = p.byteOff + i * 4u; r = vec4<u32>(un16(bp), un16(bp + 2u), 0u, oneF); }
+          else if (f == 78u) { let bp = p.byteOff + i * 4u; r = vec4<u32>(sn16(bp), sn16(bp + 2u), 0u, oneF); }
+          else if (f == 81u) { let bp = p.byteOff + i * 4u; r = vec4<u32>(rd_u16(bp), rd_u16(bp + 2u), 0u, 1u); }
+          else if (f == 82u) { let bp = p.byteOff + i * 4u; r = vec4<u32>(bitcast<u32>(rd_i16(bp)), bitcast<u32>(rd_i16(bp + 2u)), 0u, 1u); }
+          else if (f == 83u) { let bp = p.byteOff + i * 4u; r = vec4<u32>(f16u(bp), f16u(bp + 2u), 0u, oneF); }
+          else if (f == 91u) { let bp = p.byteOff + i * 8u; r = vec4<u32>(un16(bp), un16(bp + 2u), un16(bp + 4u), un16(bp + 6u)); }
+          else if (f == 92u) { let bp = p.byteOff + i * 8u; r = vec4<u32>(sn16(bp), sn16(bp + 2u), sn16(bp + 4u), sn16(bp + 6u)); }
+          else if (f == 95u) { let bp = p.byteOff + i * 8u; r = vec4<u32>(rd_u16(bp), rd_u16(bp + 2u), rd_u16(bp + 4u), rd_u16(bp + 6u)); }
+          else if (f == 96u) { let bp = p.byteOff + i * 8u; r = vec4<u32>(bitcast<u32>(rd_i16(bp)), bitcast<u32>(rd_i16(bp + 2u)), bitcast<u32>(rd_i16(bp + 4u)), bitcast<u32>(rd_i16(bp + 6u))); }
+          else if (f == 97u) { let bp = p.byteOff + i * 8u; r = vec4<u32>(f16u(bp), f16u(bp + 2u), f16u(bp + 4u), f16u(bp + 6u)); }
+          dst[i] = r;
+        }`;
+      const mod = this.#device.createShaderModule({code: wgsl});
+      this.#tboUnpackPipe = this.#device.createComputePipeline({layout: 'auto', compute: {module: mod, entryPoint: 'main'}});
+    }
+    const pausedPass = Boolean(reopenPassPipeObj && this.#activePass && this.#activeRpLoadDesc);
+    if (pausedPass) this.#activePass.end();
+    const out = bindings.slice();
+    const cpass = enc.beginComputePass();
+    cpass.setPipeline(this.#tboUnpackPipe);
+    for (const t of tasks) {
+      const dstSize = Math.max(16, t.numTexels * 16);
+      const key = `${t.tboFmt}:${t.byteOff}:${dstSize}`;
+      if (!t.srcBuf._tboUnpacks) t.srcBuf._tboUnpacks = new Map();
+      let entry = t.srcBuf._tboUnpacks.get(key);
+      if (!entry) {
+        const gpu = this.#device.createBuffer({
+          size: dstSize,
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+        });
+        entry = {gpu, size: dstSize, tag: key};
+        t.srcBuf._tboUnpacks.set(key, entry);
+      }
+      const uBuf = this.#device.createBuffer({size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST});
+      this.#device.queue.writeBuffer(uBuf, 0, new Uint32Array([t.byteOff >>> 0, t.numTexels >>> 0, t.tboFmt >>> 0, 0]));
+      const bg = this.#device.createBindGroup({
+        layout: this.#tboUnpackPipe.getBindGroupLayout(0),
+        entries: [
+          {binding: 0, resource: {buffer: t.srcBuf.gpu}},
+          {binding: 1, resource: {buffer: entry.gpu}},
+          {binding: 2, resource: {buffer: uBuf}},
+        ],
+      });
+      cpass.setBindGroup(0, bg);
+      cpass.dispatchWorkgroups(Math.ceil(t.numTexels / 64), 1, 1);
+      out[t.idx] = {...t.b, _tboDstGpu: entry.gpu, _tboDstSize: dstSize, _tboTag: key, offset: 0, range: dstSize};
+    }
+    cpass.end();
+    if (pausedPass) {
+      this.#activePass = this.#activeEnc.beginRenderPass(this.#activeRpLoadDesc);
+      this.#activePass.setPipeline(reopenPassPipeObj.pipeline);
+      this.#passPipeline = reopenPassPipeObj.pipeline;
+      this.#passBindGroups.length = 0;
+      if (this.#pendingViewport) this.#applyViewport(this.#pendingViewport);
+      if (this.#pendingScissor) this.#applyScissor(this.#pendingScissor);
+      if (this.#pendingStencilRef !== null && typeof this.#activePass.setStencilReference === 'function') {
+        this.#activePass.setStencilReference(this.#pendingStencilRef);
+      }
+      if (this.#pendingBlendConst && typeof this.#activePass.setBlendConstant === 'function') {
+        const bc = this.#pendingBlendConst;
+        this.#activePass.setBlendConstant(reopenPassPipeObj.constAlphaColor ? {r: bc.a, g: bc.a, b: bc.a, a: bc.a} : bc);
+      }
+    }
+    return out;
+  }
+
   #prepareInputAttachmentCopies(pipeObj, bindings) {
     if (!this.#activePass || !this.#activeEnc || !this.#activeRpLoadDesc ||
         (this.#activeColorImgIds.size === 0 && !this.#activeDepthImg) || !bindings?.length) return;
@@ -4812,6 +4989,7 @@ export class WebGPUVk {
       return 0;
     }
     this.#prepareInputAttachmentCopies(pipeObj, drawBindings);
+    drawBindings = this.#prepareTexelBufferUnpacks(this.#activeEnc, drawBindings, pipeObj);
     this.#bindGraphicsResources(this.#activePass, pipeObj, drawBindings);
     this.#ensureOccQueryActive();
     for (let i = 0; i < vertexBufIds.length; ++i) {
@@ -4986,6 +5164,7 @@ export class WebGPUVk {
       drawBindings = [...(drawBindings || []), {binding: ((3 << 16) | 31) >>> 0, bufId: this.#ptVpBuf, offset: 0, range: 32}];
     }
     this.#prepareInputAttachmentCopies(pipeObj, drawBindings);
+    drawBindings = this.#prepareTexelBufferUnpacks(this.#activeEnc, drawBindings, pipeObj);
     this.#bindGraphicsResources(this.#activePass, pipeObj, drawBindings);
     for (let i = 0; i < vertexBufIds.length; ++i) {
       const vb = vertexBufIds[i];
@@ -5234,6 +5413,7 @@ export class WebGPUVk {
       drawBindings = [...(drawBindings || []), {binding: ((3 << 16) | 31) >>> 0, bufId: this.#ptVpBuf, offset: 0, range: 32}];
     }
     this.#prepareInputAttachmentCopies(pipeObj, drawBindings);
+    drawBindings = this.#prepareTexelBufferUnpacks(this.#activeEnc, drawBindings, pipeObj);
     this.#bindGraphicsResources(this.#activePass, pipeObj, drawBindings);
     for (let i = 0; i < vertexBufIds.length; ++i) {
       const vb = vertexBufIds[i];
@@ -5348,6 +5528,7 @@ export class WebGPUVk {
       drawBindings = [...(drawBindings || []), {binding: ((3 << 16) | 31) >>> 0, bufId: this.#ptVpBuf, offset: 0, range: 32}];
     }
     this.#prepareInputAttachmentCopies(pipeObj, drawBindings);
+    drawBindings = this.#prepareTexelBufferUnpacks(this.#activeEnc, drawBindings, pipeObj);
     this.#bindGraphicsResources(this.#activePass, pipeObj, drawBindings);
     for (let i = 0; i < vertexBufIds.length; ++i) {
       const vb = vertexBufIds[i];
@@ -5453,6 +5634,7 @@ export class WebGPUVk {
     if (!p) return 0;
     this.flushFrame();
     const enc = this.#device.createCommandEncoder();
+    bindings = this.#prepareTexelBufferUnpacks(enc, bindings, null);
     const pass = enc.beginComputePass();
     pass.setPipeline(p.pipeline);
     this.#passBindGroups.fill(null);
