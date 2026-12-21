@@ -4332,25 +4332,74 @@ static void vkCmdResolveImage_impl(VmiaCmdBuf *cb, VkHandle64 src_h, uint32_t sr
     (void)src_layout; (void)dst_layout;
     VmiaImage *src = h64_to_ptr(src_h), *dst = h64_to_ptr(dst_h);
     if (!cb || !src || !dst) return;
-    VmiaRecordedOp *op = cb_push_op(cb);
-    if (!op) return;
-    op->kind = 12;
-    op->src_id = src->id;
-    op->dst_id = dst->id;
-    op->gx = dst->width;
-    op->gy = dst->height;
-    if (region_cnt > 0 && regions_raw) {
-        // VkImageResolve (68B): dstOffset at offset 44 (x, y, z), extent at offset 56 (w, h, d)
-        int32_t doff[2] = {0, 0};
+    if (region_cnt == 0 || !regions_raw) {
+        VmiaRecordedOp *op = cb_push_op(cb);
+        if (!op) return;
+        op->kind = 12;
+        op->src_id = src->id;
+        op->dst_id = dst->id;
+        op->gx = dst->width;
+        op->gy = dst->height;
+        return;
+    }
+    const unsigned char *base = regions_raw;
+    for (uint32_t r = 0; r < region_cnt; ++r) {
+        // VkImageResolve (68B):
+        //   srcSubresource(0..15): aspect(0), mip(4), baseLayer(8), layerCount(12)
+        //   srcOffset(16..27): x(16), y(20), z(24)
+        //   dstSubresource(28..43): aspect(28), mip(32), baseLayer(36), layerCount(40)
+        //   dstOffset(44..55): x(44), y(48), z(52)
+        //   extent(56..67): w(56), h(60), d(64)
+        const unsigned char *reg = base + r * 68u;
+        uint32_t src_layer = 0, src_lcnt = 1, dst_mip = 0, dst_layer = 0, dst_lcnt = 1;
+        int32_t so[2] = {0, 0}, doff[2] = {0, 0};
         uint32_t ext[2] = {0, 0};
-        vk_memcpy(doff, (const unsigned char *)regions_raw + 44, 8);
-        vk_memcpy(ext, (const unsigned char *)regions_raw + 56, 8);
+        vk_memcpy(&src_layer, reg + 8, 4);
+        vk_memcpy(&src_lcnt, reg + 12, 4);
+        vk_memcpy(so, reg + 16, 8);
+        vk_memcpy(&dst_mip, reg + 32, 4);
+        vk_memcpy(&dst_layer, reg + 36, 4);
+        vk_memcpy(&dst_lcnt, reg + 40, 4);
+        vk_memcpy(doff, reg + 44, 8);
+        vk_memcpy(ext, reg + 56, 8);
         uint32_t w = ext[0] ? ext[0] : dst->width;
         uint32_t h = ext[1] ? ext[1] : dst->height;
-        uint32_t dx = doff[0] > 0 ? (uint32_t)doff[0] : 0u;
-        uint32_t dy = doff[1] > 0 ? (uint32_t)doff[1] : 0u;
-        op->gx = (w & 0xFFFFu) | ((dx & 0xFFFFu) << 16);
-        op->gy = (h & 0xFFFFu) | ((dy & 0xFFFFu) << 16);
+        if (src_lcnt == 0xFFFFFFFFu) src_lcnt = src->array_layers > src_layer ? src->array_layers - src_layer : 1u;
+        if (dst_lcnt == 0xFFFFFFFFu) dst_lcnt = dst->array_layers > dst_layer ? dst->array_layers - dst_layer : 1u;
+        uint32_t lcnt = src_lcnt < dst_lcnt ? src_lcnt : dst_lcnt;
+        if (lcnt == 0) lcnt = 1;
+        if (region_cnt == 1u && so[0] == 0 && so[1] == 0 && doff[0] == 0 && doff[1] == 0 &&
+            src_layer == 0 && dst_layer == 0 && dst_mip == 0 &&
+            w == src->width && h == src->height && w == dst->width && h == dst->height &&
+            lcnt == src->array_layers && lcnt == dst->array_layers) {
+            VmiaRecordedOp *op = cb_push_op(cb);
+            if (!op) return;
+            op->kind = 12;
+            op->src_id = src->id;
+            op->dst_id = dst->id;
+            op->gx = w & 0xFFFFu;
+            op->gy = h & 0xFFFFu;
+            continue;
+        }
+        for (uint32_t l = 0; l < lcnt; ++l) {
+            VmiaRecordedOp *op = cb_push_op(cb);
+            if (!op) return;
+            op->kind = 11; // blitImage handles MSAA resolve with arbitrary srcOffset/dstOffset/extent/mip/layer
+            op->src_id = src->id;
+            op->dst_id = dst->id;
+            op->gx = 0u
+                | ((dst_mip & 0xFFu) << 16)
+                | (((src_layer + l) & 0xFu) << 24)
+                | (((dst_layer + l) & 0xFu) << 28);
+            op->blit_rect[0] = so[0];
+            op->blit_rect[1] = so[1];
+            op->blit_rect[2] = so[0] + (int32_t)w;
+            op->blit_rect[3] = so[1] + (int32_t)h;
+            op->blit_rect[4] = doff[0];
+            op->blit_rect[5] = doff[1];
+            op->blit_rect[6] = doff[0] + (int32_t)w;
+            op->blit_rect[7] = doff[1] + (int32_t)h;
+        }
     }
 }
 

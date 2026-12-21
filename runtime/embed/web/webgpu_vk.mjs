@@ -3484,10 +3484,12 @@ export class WebGPUVk {
     }
     if (src.sampleCount > 1) {
       if (src.width === dst.width && src.height === dst.height &&
-          dx0 === 0 && dy0 === 0 && dx1 === dw && dy1 === dh && dst.sampleCount === 1) {
+          sx0 === 0 && sy0 === 0 && sx1 === src.width && sy1 === src.height &&
+          dx0 === 0 && dy0 === 0 && dx1 === dw && dy1 === dh &&
+          srcLayer === 0 && dstLayer === 0 && dstMip === 0 && dst.sampleCount === 1) {
         return this.resolveImage(srcId, dstId, dw, dh);
       }
-      // MSAA resolve to sub-rect or different size: resolve to a same-size scratch texture first, then blit.
+      // MSAA resolve to sub-rect or different size/layer: resolve srcLayer to a same-size scratch texture first, then blit.
       if (!src._resolveTex) {
         src._resolveTex = this.#device.createTexture({
           size: [src.width, src.height],
@@ -3497,7 +3499,7 @@ export class WebGPUVk {
         src._resolveView = src._resolveTex.createView();
       }
       const rpass = this.#activeEnc.beginRenderPass({
-        colorAttachments: [{view: src.view, resolveTarget: src._resolveView, loadOp: 'load', storeOp: 'store'}],
+        colorAttachments: [{view: this.#getRtView(src, 0, srcLayer), resolveTarget: src._resolveView, loadOp: 'load', storeOp: 'store'}],
       });
       rpass.end();
       effSrc = {texture: src._resolveTex, view: src._resolveView, width: src.width, height: src.height,
