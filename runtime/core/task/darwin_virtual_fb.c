@@ -290,37 +290,57 @@ void kernel_darwin_windowserver_present_window(const GuestMemory *memory, uint32
         ws_frame_sink(ws_frame_sink_ctx, eff_wid, surface_id, width, height, row_bytes, pixel_format,
                       eff_scale, buf, size);
     if (ws_frame_dump_path[0] && row_bytes >= width * 4u && (size_t)height * row_bytes <= size) {
-        char tmp_path[sizeof(ws_frame_dump_path) + 8];
-        int use_tmp = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", ws_frame_dump_path) < (int)sizeof(tmp_path);
-        const char *open_path = use_tmp ? tmp_path : ws_frame_dump_path;
-        FILE *fp = fopen(open_path, "wb");
-        if (!fp) {
-            fprintf(stderr, "vmia: darwin-virtual-frame: cannot open %s\n", open_path);
-        } else {
-            fprintf(fp, "P6\n%u %u\n255\n", width, height);
-            unsigned char *row = malloc((size_t)width * 3u);
-            int write_ok = 0;
-            if (row) {
-                write_ok = 1;
-                for (uint32_t y = 0; y < height; ++y) {
-                    const unsigned char *src = buf + (size_t)y * row_bytes;
-                    for (uint32_t x = 0; x < width; ++x) {
-                        // BGRA ('BGRA' = 0x42475241) -> RGB
-                        row[x * 3 + 0] = src[x * 4 + 2];
-                        row[x * 3 + 1] = src[x * 4 + 1];
-                        row[x * 3 + 2] = src[x * 4 + 0];
-                    }
-                    if (fwrite(row, 1, (size_t)width * 3u, fp) != (size_t)width * 3u) {
-                        write_ok = 0;
-                        break;
-                    }
+        static int ws_dump_has_main_win = 0;
+        static int ws_dump_has_nonblack = 0;
+        int is_aux = (width <= 256u || height <= 128u);
+        int has_nonblack = 0;
+        uint32_t y_step = height > 32u ? (height / 32u) : 1u;
+        uint32_t x_step = width > 32u ? (width / 32u) : 1u;
+        for (uint32_t y = 0; y < height && !has_nonblack; y += y_step) {
+            const unsigned char *src = buf + (size_t)y * row_bytes;
+            for (uint32_t x = 0; x < width; x += x_step) {
+                if (src[x * 4 + 0] || src[x * 4 + 1] || src[x * 4 + 2]) {
+                    has_nonblack = 1;
+                    break;
                 }
-                free(row);
             }
-            if (fclose(fp) == 0 && write_ok && use_tmp) {
-                (void)rename(tmp_path, ws_frame_dump_path);
-            } else if (use_tmp) {
-                (void)remove(tmp_path);
+        }
+        int skip_dump = (ws_dump_has_main_win && is_aux) || (ws_dump_has_nonblack && !has_nonblack);
+        if (!skip_dump) {
+            char tmp_path[sizeof(ws_frame_dump_path) + 8];
+            int use_tmp = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", ws_frame_dump_path) < (int)sizeof(tmp_path);
+            const char *open_path = use_tmp ? tmp_path : ws_frame_dump_path;
+            FILE *fp = fopen(open_path, "wb");
+            if (!fp) {
+                fprintf(stderr, "vmia: darwin-virtual-frame: cannot open %s\n", open_path);
+            } else {
+                fprintf(fp, "P6\n%u %u\n255\n", width, height);
+                unsigned char *row = malloc((size_t)width * 3u);
+                int write_ok = 0;
+                if (row) {
+                    write_ok = 1;
+                    for (uint32_t y = 0; y < height; ++y) {
+                        const unsigned char *src = buf + (size_t)y * row_bytes;
+                        for (uint32_t x = 0; x < width; ++x) {
+                            // BGRA ('BGRA' = 0x42475241) -> RGB
+                            row[x * 3 + 0] = src[x * 4 + 2];
+                            row[x * 3 + 1] = src[x * 4 + 1];
+                            row[x * 3 + 2] = src[x * 4 + 0];
+                        }
+                        if (fwrite(row, 1, (size_t)width * 3u, fp) != (size_t)width * 3u) {
+                            write_ok = 0;
+                            break;
+                        }
+                    }
+                    free(row);
+                }
+                if (fclose(fp) == 0 && write_ok) {
+                    if (use_tmp) (void)rename(tmp_path, ws_frame_dump_path);
+                    if (!is_aux) ws_dump_has_main_win = 1;
+                    if (has_nonblack) ws_dump_has_nonblack = 1;
+                } else if (use_tmp) {
+                    (void)remove(tmp_path);
+                }
             }
         }
     }
