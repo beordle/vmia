@@ -99,6 +99,7 @@ async function webgpuScreen(canvas) {
   });
   const sampler = device.createSampler({magFilter: 'nearest', minFilter: 'nearest'});
   const textures = new Map(); // id -> {texture, uniform, group, width, height, owned}
+  const ubuf = new Float32Array(8);
   const adapterInfo = adapter.info
     ? [adapter.info.vendor, adapter.info.architecture, adapter.info.description].filter(Boolean).join(' ')
     : 'WebGPU';
@@ -110,9 +111,10 @@ async function webgpuScreen(canvas) {
     adapterInfo,
     lost: device.lost.then(info => ({message: `WebGPU device lost (${info.reason}): ${info.message}`})),
     lose() { device.destroy(); },
-    upload(id, pixels, width, height, stride, alpha) {
+    upload(id, pixels, width, height, stride, alpha, damage = null) {
       let entry = textures.get(id);
-      if (!entry || !entry.owned || entry.width !== width || entry.height !== height) {
+      const resized = !entry || !entry.owned || entry.isCanvas || entry.width !== width || entry.height !== height;
+      if (resized) {
         if (entry?.owned) entry.texture.destroy();
         const texture = device.createTexture({
           size: [width, height], format: 'bgra8unorm',
@@ -122,11 +124,23 @@ async function webgpuScreen(canvas) {
         const group = device.createBindGroup({layout: pipeline.getBindGroupLayout(0), entries: [
           {binding: 0, resource: {buffer: uniform}}, {binding: 1, resource: texture.createView()}, {binding: 2, resource: sampler},
         ]});
-        entry = {texture, uniform, group, width, height, owned: true};
+        entry = {texture, uniform, group, width, height, owned: true, isCanvas: false};
         textures.set(id, entry);
       }
       entry.alpha = alpha;
-      device.queue.writeTexture({texture: entry.texture}, pixels, {bytesPerRow: stride, rowsPerImage: height}, [width, height]);
+      if (!resized && damage) {
+        const {x: dx, y: dy, width: dw, height: dh} = damage;
+        const off = dy * stride + dx * 4;
+        const span = (dh - 1) * stride + dw * 4;
+        device.queue.writeTexture(
+          {texture: entry.texture, origin: [dx, dy, 0]},
+          pixels.subarray(off, off + span),
+          {offset: 0, bytesPerRow: stride, rowsPerImage: dh},
+          [dw, dh]
+        );
+      } else {
+        device.queue.writeTexture({texture: entry.texture}, pixels, {bytesPerRow: stride, rowsPerImage: height}, [width, height]);
+      }
     },
     presentGpuTexture(id, texture, width, height, alpha) {
       let entry = textures.get(id);
@@ -136,12 +150,30 @@ async function webgpuScreen(canvas) {
         const group = device.createBindGroup({layout: pipeline.getBindGroupLayout(0), entries: [
           {binding: 0, resource: {buffer: uniform}}, {binding: 1, resource: texture.createView()}, {binding: 2, resource: sampler},
         ]});
-        entry = {texture, uniform, group, width, height, owned: false};
+        entry = {texture, uniform, group, width, height, owned: false, isCanvas: false};
         textures.set(id, entry);
       }
       entry.width = width;
       entry.height = height;
       entry.alpha = alpha;
+    },
+    presentGpuCanvas(id, sourceCanvas, width, height, alpha) {
+      let entry = textures.get(id);
+      if (!entry || !entry.owned || !entry.isCanvas || entry.width !== width || entry.height !== height) {
+        if (entry?.owned) entry.texture.destroy();
+        const texture = device.createTexture({
+          size: [width, height], format: 'rgba8unorm',
+          usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
+        });
+        const uniform = entry?.uniform ?? device.createBuffer({size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST});
+        const group = device.createBindGroup({layout: pipeline.getBindGroupLayout(0), entries: [
+          {binding: 0, resource: {buffer: uniform}}, {binding: 1, resource: texture.createView()}, {binding: 2, resource: sampler},
+        ]});
+        entry = {texture, uniform, group, width, height, owned: true, isCanvas: true};
+        textures.set(id, entry);
+      }
+      entry.alpha = alpha;
+      device.queue.copyExternalImageToTexture({source: sourceCanvas}, {texture: entry.texture}, [width, height]);
     },
     remove(id) {
       const entry = textures.get(id);
@@ -161,7 +193,13 @@ async function webgpuScreen(canvas) {
       for (const window of windows) {
         const entry = textures.get(window.id);
         if (!entry) continue;
-        device.queue.writeBuffer(entry.uniform, 0, new Float32Array([...clipRect(window, width, height), entry.alpha ? 0 : 1, 0, 0, 0]));
+        ubuf[0] = (2 * window.x) / width - 1;
+        ubuf[1] = 1 - (2 * window.y) / height;
+        ubuf[2] = (2 * window.width) / width;
+        ubuf[3] = (-2 * window.height) / height;
+        ubuf[4] = entry.alpha ? 0 : 1;
+        ubuf[5] = 0; ubuf[6] = 0; ubuf[7] = 0;
+        device.queue.writeBuffer(entry.uniform, 0, ubuf);
         pass.setBindGroup(0, entry.group);
         pass.draw(4);
       }
@@ -192,10 +230,12 @@ const FRAGMENT = `#version 300 es
 precision mediump float;
 uniform sampler2D frame;
 uniform bool opaque;
+uniform bool swizzle;
 in vec2 uv;
 out vec4 color;
 void main() {
-  color = texture(frame, uv).bgra; // the frame's bytes are B, G, R, A
+  vec4 c = texture(frame, uv);
+  color = swizzle ? c.bgra : c;
   if (opaque) color.a = 1.0;
 }`;
 
@@ -216,6 +256,7 @@ function webgl2Screen(canvas) {
   if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program));
   const rect = gl.getUniformLocation(program, 'rect');
   const opaque = gl.getUniformLocation(program, 'opaque');
+  const swizzle = gl.getUniformLocation(program, 'swizzle');
   gl.useProgram(program);
   gl.bindVertexArray(gl.createVertexArray());
   gl.enable(gl.BLEND);
@@ -230,7 +271,7 @@ function webgl2Screen(canvas) {
     kind: 'webgl2',
     lost,
     lose() { gl.getExtension('WEBGL_lose_context')?.loseContext(); },
-    upload(id, pixels, width, height, stride, alpha) {
+    upload(id, pixels, width, height, stride, alpha, damage = null) {
       let entry = textures.get(id);
       if (!entry) {
         const texture = gl.createTexture();
@@ -247,11 +288,42 @@ function webgl2Screen(canvas) {
       if (entry.width !== width || entry.height !== height) {
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
         entry.width = width, entry.height = height;
+      } else if (damage) {
+        const {x: dx, y: dy, width: dw, height: dh} = damage;
+        gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, dx);
+        gl.pixelStorei(gl.UNPACK_SKIP_ROWS, dy);
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, dx, dy, dw, dh, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+        gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, 0);
+        gl.pixelStorei(gl.UNPACK_SKIP_ROWS, 0);
       } else {
         gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
       }
       gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
       entry.alpha = alpha;
+      entry.swizzle = true;
+    },
+    presentGpuCanvas(id, sourceCanvas, width, height, alpha) {
+      let entry = textures.get(id);
+      if (!entry) {
+        const texture = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_2D, texture);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        entry = {texture, width: 0, height: 0, swizzle: false};
+        textures.set(id, entry);
+      }
+      gl.bindTexture(gl.TEXTURE_2D, entry.texture);
+      if (entry.width !== width || entry.height !== height) {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, sourceCanvas);
+        entry.width = width;
+        entry.height = height;
+      } else {
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, sourceCanvas);
+      }
+      entry.alpha = alpha;
+      entry.swizzle = false;
     },
     remove(id) {
       const entry = textures.get(id);
@@ -266,8 +338,10 @@ function webgl2Screen(canvas) {
         const entry = textures.get(window.id);
         if (!entry) continue;
         gl.bindTexture(gl.TEXTURE_2D, entry.texture);
-        gl.uniform4fv(rect, clipRect(window, width, height));
+        gl.uniform4f(rect, (2 * window.x) / width - 1, 1 - (2 * window.y) / height,
+                     (2 * window.width) / width, (-2 * window.height) / height);
         gl.uniform1i(opaque, entry.alpha ? 0 : 1);
+        gl.uniform1i(swizzle, entry.swizzle ? 1 : 0);
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
       }
     },
@@ -279,36 +353,92 @@ function webgl2Screen(canvas) {
 function canvas2dScreen(canvas) {
   const context = canvas.getContext('2d', {alpha: false});
   if (!context) return null;
-  const frames = new Map(); // id -> an OffscreenCanvas of the window's last frame
+  const frames = new Map(); // id -> {canvas, ctx, alpha}
+  const bg = `rgb(${BACKGROUND.map(c => Math.round(c * 255)).join(',')})`;
 
   return {
     kind: '2d',
-    upload(id, pixels, width, height, stride, alpha) {
-      // ImageData is R, G, B, A and not premultiplied: each pixel turned around and divided.
-      const image = new ImageData(width, height);
+    upload(id, pixels, width, height, stride, alpha, damage = null) {
+      let entry = frames.get(id);
+      const same = entry && entry.canvas.width === width && entry.canvas.height === height;
+      if (!same) {
+        const c = new OffscreenCanvas(width, height);
+        entry = {canvas: c, ctx: c.getContext('2d'), alpha};
+        frames.set(id, entry);
+      } else {
+        entry.alpha = alpha;
+      }
+      const dx = (same && damage) ? damage.x : 0;
+      const dy = (same && damage) ? damage.y : 0;
+      const dw = (same && damage) ? damage.width : width;
+      const dh = (same && damage) ? damage.height : height;
+      // ImageData is R, G, B, A and not premultiplied: fast 32-bit integer swizzle for opaque pixels!
+      const image = new ImageData(dw, dh);
       const out = image.data;
-      for (let y = 0; y < height; ++y) {
-        for (let x = 0, from = y * stride, to = y * width * 4; x < width; ++x, from += 4, to += 4) {
-          const a = alpha ? pixels[from + 3] : 255;
-          const scale = a && a !== 255 ? 255 / a : 1;
-          out[to] = pixels[from + 2] * scale;
-          out[to + 1] = pixels[from + 1] * scale;
-          out[to + 2] = pixels[from] * scale;
-          out[to + 3] = a;
+      const aligned = (pixels.byteOffset & 3) === 0 && (stride & 3) === 0;
+      if (aligned) {
+        const src32 = new Uint32Array(pixels.buffer, pixels.byteOffset, pixels.byteLength >>> 2);
+        const dst32 = new Uint32Array(out.buffer);
+        const stride32 = stride >>> 2;
+        if (!alpha) {
+          for (let row = 0; row < dh; ++row) {
+            let s = (dy + row) * stride32 + dx;
+            let d = row * dw;
+            for (let col = 0; col < dw; ++col, ++s, ++d) {
+              const px = src32[s];
+              dst32[d] = ((px & 0xFF) << 16) | (px & 0xFF00) | ((px >>> 16) & 0xFF) | 0xFF000000;
+            }
+          }
+        } else {
+          for (let row = 0; row < dh; ++row) {
+            let s = (dy + row) * stride32 + dx;
+            let d = row * dw;
+            for (let col = 0; col < dw; ++col, ++s, ++d) {
+              const px = src32[s];
+              const a = px >>> 24;
+              if (a === 255) {
+                dst32[d] = ((px & 0xFF) << 16) | (px & 0xFF00) | ((px >>> 16) & 0xFF) | 0xFF000000;
+              } else if (a === 0) {
+                dst32[d] = 0;
+              } else {
+                const inv = 255 / a;
+                const r = Math.min(255, ((px >>> 16) & 0xFF) * inv) | 0;
+                const g = Math.min(255, ((px >>> 8) & 0xFF) * inv) | 0;
+                const b = Math.min(255, (px & 0xFF) * inv) | 0;
+                dst32[d] = (a << 24) | (b << 16) | (g << 8) | r;
+              }
+            }
+          }
+        }
+      } else {
+        for (let row = 0; row < dh; ++row) {
+          let from = (dy + row) * stride + dx * 4;
+          let to = row * dw * 4;
+          for (let col = 0; col < dw; ++col, from += 4, to += 4) {
+            const a = alpha ? pixels[from + 3] : 255;
+            const scale = a && a !== 255 ? 255 / a : 1;
+            out[to] = pixels[from + 2] * scale;
+            out[to + 1] = pixels[from + 1] * scale;
+            out[to + 2] = pixels[from] * scale;
+            out[to + 3] = a;
+          }
         }
       }
-      let frame = frames.get(id);
-      if (!frame || frame.width !== width || frame.height !== height) frames.set(id, frame = new OffscreenCanvas(width, height));
-      frame.getContext('2d').putImageData(image, 0, 0);
+      entry.ctx.putImageData(image, dx, dy);
     },
     remove(id) { frames.delete(id); },
     draw(windows, width, height) {
       if (canvas.width !== width || canvas.height !== height) canvas.width = width, canvas.height = height;
-      context.fillStyle = `rgb(${BACKGROUND.map(c => Math.round(c * 255)).join(',')})`;
-      context.fillRect(0, 0, width, height);
+      const covers = windows.length === 1 && windows[0].x <= 0 && windows[0].y <= 0 &&
+        windows[0].width >= width && windows[0].height >= height &&
+        frames.get(windows[0].id) && !frames.get(windows[0].id).alpha;
+      if (!covers) {
+        context.fillStyle = bg;
+        context.fillRect(0, 0, width, height);
+      }
       for (const window of windows) {
-        const frame = frames.get(window.id);
-        if (frame) context.drawImage(frame, window.x, window.y, window.width, window.height);
+        const entry = frames.get(window.id);
+        if (entry) context.drawImage(entry.canvas, window.x, window.y, window.width, window.height);
       }
     },
   };

@@ -30,6 +30,11 @@ GL_IMPORT(glUniform2f) void gl_uniform2f(GLint loc, GLfloat v0, GLfloat v1);
 GL_IMPORT(glUniform3f) void gl_uniform3f(GLint loc, GLfloat v0, GLfloat v1, GLfloat v2);
 GL_IMPORT(glUniform4f) void gl_uniform4f(GLint loc, GLfloat v0, GLfloat v1, GLfloat v2, GLfloat v3);
 GL_IMPORT(glUniformMatrix4fv) void gl_uniform_matrix4fv(GLint loc, GLsizei count, GLboolean transpose, const GLfloat *val);
+GL_IMPORT(glUniformMatrix3fv) void gl_uniform_matrix3fv(GLint loc, GLsizei count, GLboolean transpose, const GLfloat *val);
+GL_IMPORT(glDepthMask) void gl_depth_mask(GLboolean flag);
+GL_IMPORT(glColorMask) void gl_color_mask(GLboolean r, GLboolean g, GLboolean b, GLboolean a);
+GL_IMPORT(glVertexAttribDivisor) void gl_vertex_attrib_divisor(GLuint idx, GLuint div);
+GL_IMPORT(glDrawElementsInstanced) void gl_draw_elements_instanced(GLenum mode, GLsizei count, GLenum type, uintptr_t off, GLsizei prim);
 // GL's string `name` (`index` of it for GL_EXTENSIONS, -1 for the whole), at most `capacity`
 // bytes of it into `out`: its length, or -1 when there is none.
 GL_IMPORT(vmia_string) int gl_string(GLenum name, int index, char *out, int capacity);
@@ -213,6 +218,13 @@ static void gles_u2f(void *ctx, int32_t l, float v0, float v1) { (void)ctx; gl_u
 static void gles_u3f(void *ctx, int32_t l, float v0, float v1, float v2) { (void)ctx; gl_uniform3f(l, v0, v1, v2); }
 static void gles_u4f(void *ctx, int32_t l, float v0, float v1, float v2, float v3) { (void)ctx; gl_uniform4f(l, v0, v1, v2, v3); }
 static void gles_umat4(void *ctx, int32_t l, int32_t c, uint8_t tr, const float *v) { (void)ctx; gl_uniform_matrix4fv(l, c, tr, v); }
+static void gles_umat3(void *ctx, int32_t l, int32_t c, uint8_t tr, const float *v) { (void)ctx; gl_uniform_matrix3fv(l, c, tr, v); }
+static void gles_depth_mask(void *ctx, uint8_t f) { (void)ctx; gl_depth_mask(f); }
+static void gles_color_mask(void *ctx, uint8_t r, uint8_t g, uint8_t b, uint8_t a) { (void)ctx; gl_color_mask(r, g, b, a); }
+static void gles_attrib_div(void *ctx, uint32_t idx, uint32_t div) { (void)ctx; gl_vertex_attrib_divisor(idx, div); }
+static void gles_draw_elem_inst(void *ctx, uint32_t m, int32_t c, uint32_t t, uint64_t off, int32_t p) {
+    (void)ctx; gl_draw_elements_instanced(m, c, t, (uintptr_t)off, p);
+}
 static void gles_gen_buf(void *ctx, int32_t n, uint32_t *ids) { (void)ctx; glGenBuffers(n, ids); }
 static void gles_del_buf(void *ctx, int32_t n, const uint32_t *ids) { (void)ctx; glDeleteBuffers(n, ids); }
 static void gles_bind_buf(void *ctx, uint32_t t, uint32_t id) { (void)ctx; glBindBuffer(t, id); }
@@ -298,6 +310,8 @@ const HostGlesApi *wasm_gles_api(void) {
         .get_uniform_location = gles_get_uloc, .get_attrib_location = gles_get_aloc,
         .uniform1i = gles_u1i, .uniform1f = gles_u1f, .uniform2f = gles_u2f,
         .uniform3f = gles_u3f, .uniform4f = gles_u4f, .uniform_matrix4fv = gles_umat4,
+        .uniform_matrix3fv = gles_umat3, .depth_mask = gles_depth_mask, .color_mask = gles_color_mask,
+        .vertex_attrib_divisor = gles_attrib_div, .draw_elements_instanced = gles_draw_elem_inst,
         .gen_buffers = gles_gen_buf, .delete_buffers = gles_del_buf,
         .bind_buffer = gles_bind_buf, .buffer_data = gles_buf_data, .buffer_sub_data = gles_buf_sub,
         .gen_vertex_arrays = gles_gen_vao, .delete_vertex_arrays = gles_del_vao,

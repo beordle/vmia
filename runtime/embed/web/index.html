@@ -16,6 +16,18 @@
   .btn:disabled { opacity: 0.45; cursor: default; }
   .btn.primary { border-color: #3a7bd5; background: #1f3b63; color: #eef5ff; }
   .btn.primary:hover:not(:disabled) { background: #294e82; }
+  .btn.aot-pill { font-size: 12px; border-color: #2f4f3e; background: #14261d; color: #7ee2a8; }
+  .btn.aot-pill.busy { border-color: #6b5424; background: #2a2110; color: #f6c967; }
+  .btn.aot-pill:hover:not(:disabled) { filter: brightness(1.18); }
+  .btn.install-btn { font-size: 12px; border-color: #35588a; background: #182a45; color: #9fd0ff; }
+  .btn.install-btn.installed { border-color: #2f6b47; background: #143322; color: #7ee2a8; }
+  .btn.install-btn.busy { border-color: #7c5c22; background: #2d210d; color: #f6c967; }
+  #installCard { position: fixed; right: 14px; bottom: 14px; z-index: 9999; width: 340px; max-width: calc(100vw - 28px); padding: 12px 14px; border: 1px solid #35588a; border-radius: 8px; background: rgba(18, 22, 28, 0.96); color: #e2eaf4; box-shadow: 0 8px 28px rgba(0,0,0,0.55); font: 12.5px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  #installCard .ic-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; font-weight: 600; color: #fff; }
+  #installCard .ic-bar { height: 6px; border-radius: 3px; background: #263140; overflow: hidden; margin: 6px 0 8px; }
+  #installCard .ic-fill { height: 100%; width: 0%; background: linear-gradient(90deg, #3a7bd5, #57d18c); transition: width 0.25s ease; }
+  #installCard .ic-detail { color: #b5c5d8; font-size: 12px; word-break: break-word; }
+  #installCard .ic-actions { display: flex; gap: 6px; justify-content: flex-end; margin-top: 10px; }
   #intro { flex: none; display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; padding: 6px 10px; border-bottom: 1px solid #2a2a2a; background: #0f1a28; color: #d6e4f5; font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
   #intro b { color: #fff; }
   #intro a { color: #8cc4ff; }
@@ -58,6 +70,8 @@
 <div id="intro" hidden></div>
 <div id="bar">
   <div id="status" role="status">Loading…</div>
+  <button id="aotPill" class="btn aot-pill" hidden title="AOT optimization status (OPFS cache). Click to trigger deep Tier-2 optimization now">⚡ Optimizing…</button>
+  <button id="installBtn" class="btn install-btn" hidden title="Install app to browser OPFS: pre-compile AOT modules + save warm snapshot for ~2s instant-boot">📦 Install</button>
   <button id="shareBtn" class="btn primary" disabled title="Upload a snapshot of this session and get a link that opens it in any browser, for 7 days. It goes on here">Share link</button>
   <button id="saveBtn" class="btn" disabled title="Download a snapshot of this session (session.vmia-snap) to open later, here or on your computer. It goes on here">Download</button>
   <button id="saveStopBtn" class="btn" disabled title="Download a snapshot of this session, then stop it here">Download &amp; stop</button>
@@ -70,6 +84,16 @@
 <div id="share" hidden></div>
 <div id="screen"><canvas></canvas><div id="io-pill" aria-live="polite"><span class="spin"></span><span class="label">Loading…</span></div></div>
 <div id="terminal"></div>
+<div id="installCard" hidden>
+  <div class="ic-head"><span id="installTitle">Installing App…</span><span id="installPct">0%</span></div>
+  <div class="ic-bar"><div id="installFill" class="ic-fill"></div></div>
+  <div id="installDetail" class="ic-detail">Preparing AOT &amp; warm snapshot…</div>
+  <div class="ic-actions">
+    <button id="installReloadBtn" class="btn primary" hidden>Reload (Instant-Boot)</button>
+    <button id="installClearBtn" class="btn" hidden>Clear cache</button>
+    <button id="installCloseBtn" class="btn">Hide</button>
+  </div>
+</div>
 <script type="module" src="page.mjs"></script>
 </body>
 </html>

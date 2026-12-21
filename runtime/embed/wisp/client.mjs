@@ -20,7 +20,7 @@
 // WebSocket as long as the relay lets it, and the next one (after the relay ended a session at its
 // cap, or lost it) gets a ticket of its own. The ticket is never part of the URL vmia is given (the
 // egress setting, which a snapshot keeps).
-import {CLOSE, CONTINUE, DATA, REASON, TCP, decode, encodeClose, encodeConnect, encodeData} from './protocol.mjs';
+import {CLOSE, CONTINUE, DATA, REASON, TCP, UDP, decode, encodeClose, encodeConnect, encodeData} from './protocol.mjs';
 
 // Linux's errno values, as the module's imports return them (negative) and net_error gives them.
 export const ERRNO = Object.freeze({
@@ -143,10 +143,11 @@ class Relay {
 }
 
 class Stream {
-  constructor(relay, wispId) {
+  constructor(relay, wispId, isUdp = false) {
     this.relay = relay;
     this.wispId = wispId;
-    this.open = false;
+    this.isUdp = isUdp;
+    this.open = isUdp;    // UDP streams have no handshake (no CONTINUE required)
     this.end = false;     // the destination ended it: end of file after the bytes
     this.closed = false;  // nothing more goes out on it
     this.error = 0;       // what it failed with, until taken
@@ -169,7 +170,7 @@ class Stream {
 
   arrived(data) {
     this.confirm();
-    if (this.detached || !data.length) return;
+    if (this.detached || (!this.isUdp && !data.length)) return;
     this.input.push(data.slice());
     this.queued += data.length;
   }
@@ -212,9 +213,9 @@ class Stream {
 
   flush() {
     if (!this.relay.ready || this.closed) return;
-    while (this.output.length && this.credit > 0) {
+    while (this.output.length && (this.isUdp || this.credit > 0)) {
       this.relay.send(encodeData(this.wispId, this.output.shift()));
-      --this.credit;
+      if (!this.isUdp) --this.credit;
     }
     this.pending = this.output.reduce((sum, chunk) => sum + chunk.length, 0);
     if (this.detached && !this.output.length) this.finish();
@@ -224,6 +225,14 @@ class Stream {
     if (this.failed) return this.takeError() || -ERRNO.EPIPE;
     if (this.closed) return -ERRNO.EPIPE;
     const room = SEND_BUFFER - this.pending;
+    if (this.isUdp) {
+      if (bytes.length > 65507) return -ERRNO.EINVAL;
+      if (room < bytes.length) return -ERRNO.EAGAIN;
+      this.output.push(bytes.slice());
+      this.pending += bytes.length;
+      this.flush();
+      return bytes.length;
+    }
     if (room <= 0) return -ERRNO.EAGAIN;
     const taken = Math.min(room, bytes.length);
     for (let at = 0; at < taken; at += PACKET_MAX)
@@ -234,7 +243,18 @@ class Stream {
   }
 
   read(target, peek) {
-    if (this.queued) {
+    if (this.input.length) {
+      if (this.isUdp) {
+        // Strict SOCK_DGRAM boundary: consume exactly one datagram; truncate if target is smaller.
+        const pkt = this.input[0];
+        const count = Math.min(target.length, pkt.length);
+        if (count > 0) target.set(pkt.subarray(0, count), 0);
+        if (!peek) {
+          this.input.shift();
+          this.queued -= pkt.length;
+        }
+        return count;
+      }
       let done = 0, index = 0, offset = this.offset;
       while (done < target.length && index < this.input.length) {
         const chunk = this.input[index];
@@ -267,7 +287,7 @@ class Stream {
   state() {
     let bits = 0;
     if (this.open) bits |= STATE.OPEN;
-    if (this.queued) bits |= STATE.DATA;
+    if (this.input.length) bits |= STATE.DATA;
     if (this.end) bits |= STATE.END;
     if (this.failed) bits |= STATE.FAILED;
     if (this.closed) bits |= STATE.CLOSED;
@@ -323,6 +343,25 @@ export class WispNetwork {
     if (this.relays.get(relay.url) === relay) this.relays.delete(relay.url);
   }
 
+  // net_open_udp: a UDP datagram stream (Wisp 0x02) of the relay at `url` to host:port. 0 or -errno.
+  openUdp(id, url, host, port) {
+    if (!this.WebSocket) return -ERRNO.ENETUNREACH;
+    this.streams.get(id)?.detach();
+    let relay = this.relays.get(url);
+    if (!relay || relay.failed) {
+      relay = new Relay(this, url);
+      if (relay.failed) return -relay.failed;
+      this.relays.set(url, relay);
+    }
+    const wispId = relay.next;
+    relay.next = relay.next >= 0xffffffff ? 1 : relay.next + 1;
+    const stream = new Stream(relay, wispId, true);
+    relay.streams.set(wispId, stream);
+    this.streams.set(id, stream);
+    relay.send(encodeConnect(wispId, UDP, port, host));
+    return 0;
+  }
+
   // net_open: a TCP stream of the relay at `url` to host:port, for socket `id`. 0 or -errno.
   open(id, url, host, port) {
     if (!this.WebSocket) return -ERRNO.ENETUNREACH;
@@ -371,7 +410,9 @@ export class WispNetwork {
   }
 
   queued(id) {
-    return this.streams.get(id)?.queued ?? 0;
+    const s = this.streams.get(id);
+    if (!s) return 0;
+    return s.isUdp ? (s.input.length ? s.input[0].length : 0) : s.queued;
   }
 
   error(id, take) {

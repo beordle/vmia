@@ -316,6 +316,11 @@ typedef struct {
 int64_t kernel_sysv_call(struct KernelTask *task, const struct GuestMemory *memory, const KernelSysvMapper *mapper,
                          unsigned operation, const uint64_t args[5]);
 
+// Opens the tmpfs backing resource of a System V shared memory segment by `id` (for in-host
+// services such as the X11 MIT-SHM server). Returns 0 on success, else negative Linux errno.
+int kernel_sysv_shm_open_resource(struct Instance *instance, int32_t id, int writable,
+                                  struct GuestFdResource *out_file, size_t *out_size);
+
 // /proc/sysvipc/msg, sem and shm (kind 0, 1, 2): every object, as Linux lists them. A string of
 // *length bytes the caller frees, or NULL.
 char *kernel_sysv_render_proc(struct Instance *instance, unsigned kind, size_t *length);

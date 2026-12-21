@@ -41,6 +41,11 @@ enum {
 struct VmiaGlesCtx {
     int fd;
     int lost;
+    int err_clean;
+    int unpack_align;
+    int unpack_row_len;
+    int unpack_skip_px;
+    int unpack_skip_rows;
     uint32_t reply_bo;
     uint32_t reply_res;
     unsigned char *reply;
@@ -48,6 +53,7 @@ struct VmiaGlesCtx {
     size_t cmd_len;
     uint32_t next_id;
     uint32_t default_fbo;
+    uint32_t bound_fbo;
     char str_vendor[128];
     char str_renderer[256];
     char str_version[128];
@@ -64,11 +70,31 @@ static struct {
     VmiaGlesCtx *ctx;
 } thread_slots[MAX_THREADS];
 
+static int active_ctx_count = 0;
+static VmiaGlesCtx *single_ctx = NULL;
+
 static VmiaGlesCtx *current_ctx(void) {
+    // Fast path: 99% of OpenGL apps bind a single active context at a time — avoid a full
+    // SYS_gettid guest->host syscall trap on every single glUniform/glBind/glDraw call!
+    if (active_ctx_count == 1) return single_ctx;
+    if (active_ctx_count == 0) return NULL;
     long tid = sys_gettid();
     for (int i = 0; i < MAX_THREADS; ++i)
         if (thread_slots[i].tid == tid) return thread_slots[i].ctx;
     return NULL;
+}
+
+static void refresh_single_ctx(void) {
+    int count = 0;
+    VmiaGlesCtx *only = NULL;
+    for (int i = 0; i < MAX_THREADS; ++i) {
+        if (thread_slots[i].tid && thread_slots[i].ctx) {
+            only = thread_slots[i].ctx;
+            count++;
+        }
+    }
+    single_ctx = (count == 1) ? only : NULL;
+    active_ctx_count = count;
 }
 
 static void set_current_ctx(VmiaGlesCtx *ctx) {
@@ -78,6 +104,7 @@ static void set_current_ctx(VmiaGlesCtx *ctx) {
         if (thread_slots[i].tid == tid) {
             thread_slots[i].ctx = ctx;
             if (!ctx) thread_slots[i].tid = 0;
+            refresh_single_ctx();
             return;
         }
         if (empty < 0 && thread_slots[i].tid == 0) empty = i;
@@ -85,6 +112,7 @@ static void set_current_ctx(VmiaGlesCtx *ctx) {
     if (ctx && empty >= 0) {
         thread_slots[empty].tid = tid;
         thread_slots[empty].ctx = ctx;
+        refresh_single_ctx();
     }
 }
 
@@ -126,7 +154,13 @@ GL_EXPORT int vmia_gles_ctx_lost(void) {
     return c ? c->lost : 0;
 }
 
+typedef uint32_t __attribute__((aligned(1))) gles_u32_u;
+typedef int32_t __attribute__((aligned(1))) gles_i32_u;
+typedef float __attribute__((aligned(1))) gles_f32_u;
+typedef uint64_t __attribute__((aligned(1))) gles_u64_u;
+
 static unsigned char *begin_cmd(VmiaGlesCtx *c, uint32_t op, size_t payload_bytes) {
+    if (op != GLES_OP_GET_ERROR) c->err_clean = 0;
     size_t aligned = (payload_bytes + 3u) & ~(size_t)3u;
     size_t total = GLES_CMD_HEADER_BYTES + aligned;
     if (total > CMD_BUF_CAP) return NULL;
@@ -134,18 +168,17 @@ static unsigned char *begin_cmd(VmiaGlesCtx *c, uint32_t op, size_t payload_byte
         if (submit_cmds(c, 0) < 0) return NULL;
     }
     unsigned char *dst = c->cmd + c->cmd_len;
-    uint32_t t32 = (uint32_t)total;
-    gles_memcpy(dst, &op, 4);
-    gles_memcpy(dst + 4, &t32, 4);
+    *(gles_u32_u *)dst = op;
+    *(gles_u32_u *)(dst + 4) = (uint32_t)total;
     if (aligned > payload_bytes) gles_memset(dst + 8 + payload_bytes, 0, aligned - payload_bytes);
     c->cmd_len += total;
     return dst + 8;
 }
 
-static void put_u32(unsigned char *p, size_t off, uint32_t v) { gles_memcpy(p + off, &v, 4); }
-static void put_i32(unsigned char *p, size_t off, int32_t v) { gles_memcpy(p + off, &v, 4); }
-static void put_f32(unsigned char *p, size_t off, float v) { gles_memcpy(p + off, &v, 4); }
-static void put_u64(unsigned char *p, size_t off, uint64_t v) { gles_memcpy(p + off, &v, 8); }
+static void put_u32(unsigned char *p, size_t off, uint32_t v) { *(gles_u32_u *)(p + off) = v; }
+static void put_i32(unsigned char *p, size_t off, int32_t v) { *(gles_i32_u *)(p + off) = v; }
+static void put_f32(unsigned char *p, size_t off, float v) { *(gles_f32_u *)(p + off) = v; }
+static void put_u64(unsigned char *p, size_t off, uint64_t v) { *(gles_u64_u *)(p + off) = v; }
 
 GL_EXPORT VmiaGlesCtx *vmia_gles_ctx_create(void) {
     int fd = sys_open_rw("/dev/dri/renderD128");
@@ -200,6 +233,7 @@ GL_EXPORT VmiaGlesCtx *vmia_gles_ctx_create(void) {
     c->reply = reply;
     c->cmd = mem + sizeof(VmiaGlesCtx);
     c->next_id = 1;
+    c->unpack_align = 4;
 
     unsigned char *p = begin_cmd(c, GLES_OP_SET_REPLY_BLOB, 4);
     if (p) put_u32(p, 0, c->reply_res);
@@ -211,10 +245,17 @@ GL_EXPORT void vmia_gles_ctx_flush(VmiaGlesCtx *c) {
     if (c) submit_cmds(c, 0);
 }
 
+static void (*viewport_hook)(int32_t w, int32_t h) = NULL;
+
+GL_EXPORT void vmia_gles_set_viewport_hook(void (*fn)(int32_t w, int32_t h)) {
+    viewport_hook = fn;
+}
+
 GL_EXPORT void vmia_gles_set_default_fbo(uint32_t fbo) {
     VmiaGlesCtx *c = current_ctx();
     if (!c) return;
     c->default_fbo = fbo;
+    c->bound_fbo = fbo;
     unsigned char *p = begin_cmd(c, GLES_OP_BIND_FRAMEBUFFER, 8);
     if (p) put_u32(p, 0, 0x8D40 /* GL_FRAMEBUFFER */), put_u32(p, 4, fbo);
 }
@@ -319,9 +360,10 @@ GL_EXPORT const GLubyte *glGetString(GLenum name) {
 GL_EXPORT GLenum glGetError(void) {
     VmiaGlesCtx *c = current_ctx();
     if (!c) return 0;
+    if (c->err_clean && c->cmd_len == 0) return 0;
     if (!begin_cmd(c, GLES_OP_GET_ERROR, 0) || submit_cmds(c, 1) < 0) return 0x0502;
-    uint32_t err = 0;
-    gles_memcpy(&err, c->reply, 4);
+    uint32_t err = *(const gles_u32_u *)c->reply;
+    if (err == 0) c->err_clean = 1;
     return err;
 }
 
@@ -355,6 +397,10 @@ GL_EXPORT void glFinish(void) {
 GL_EXPORT void glViewport(GLint x, GLint y, GLsizei w, GLsizei h) {
     VmiaGlesCtx *c = current_ctx();
     if (!c) return;
+    if (viewport_hook && x == 0 && y == 0 && w > 1 && h > 1 &&
+        (c->bound_fbo == 0 || c->bound_fbo == c->default_fbo)) {
+        viewport_hook(w, h);
+    }
     unsigned char *p = begin_cmd(c, GLES_OP_VIEWPORT, 16);
     if (p) put_i32(p, 0, x), put_i32(p, 4, y), put_i32(p, 8, w), put_i32(p, 12, h);
 }
@@ -450,6 +496,8 @@ GL_EXPORT void glBindFramebuffer(GLenum target, GLuint name) {
     VmiaGlesCtx *c = current_ctx();
     if (!c) return;
     if (name == 0 && c->default_fbo) name = c->default_fbo;
+    if (target == 0x8D40 /* GL_FRAMEBUFFER */ || target == 0x8CA9 /* GL_DRAW_FRAMEBUFFER */)
+        c->bound_fbo = name;
     unsigned char *p = begin_cmd(c, GLES_OP_BIND_FRAMEBUFFER, 8);
     if (p) put_u32(p, 0, target), put_u32(p, 4, name);
 }
@@ -838,6 +886,25 @@ static size_t pixel_bytes(GLenum fmt, GLenum type, GLsizei w, GLsizei h) {
     return (size_t)w * (size_t)h * comps * bpc;
 }
 
+static void unpack_pixel_rows(const VmiaGlesCtx *c, unsigned char *dst, const void *pixels,
+                              GLenum fmt, GLenum type, GLsizei w, GLsizei row_start, GLsizei strip_rows) {
+    size_t bpp = pixel_bytes(fmt, type, 1, 1);
+    size_t row_bytes = bpp * (size_t)w;
+    size_t row_px = c->unpack_row_len > 0 ? (size_t)c->unpack_row_len : (size_t)w;
+    size_t align = (c->unpack_align == 1 || c->unpack_align == 2 || c->unpack_align == 4 || c->unpack_align == 8)
+                 ? (size_t)c->unpack_align : 4u;
+    size_t src_stride = (row_px * bpp + align - 1u) & ~(align - 1u);
+    size_t skip_off = (size_t)c->unpack_skip_rows * src_stride + (size_t)c->unpack_skip_px * bpp;
+    const unsigned char *src = (const unsigned char *)pixels + skip_off + (size_t)row_start * src_stride;
+    if (src_stride == row_bytes) {
+        gles_memcpy(dst, src, row_bytes * (size_t)strip_rows);
+    } else {
+        for (GLsizei r = 0; r < strip_rows; ++r) {
+            gles_memcpy(dst + (size_t)r * row_bytes, src + (size_t)r * src_stride, row_bytes);
+        }
+    }
+}
+
 GL_EXPORT void glTexSubImage2D(GLenum target, GLint level, GLint x, GLint y, GLsizei w, GLsizei h,
                                GLenum fmt, GLenum type, const void *pixels) {
     VmiaGlesCtx *c = current_ctx();
@@ -847,7 +914,6 @@ GL_EXPORT void glTexSubImage2D(GLenum target, GLint level, GLint x, GLint y, GLs
     size_t max_payload = CMD_BUF_CAP - 64u;
     GLsizei rows_per_strip = (GLsizei)(max_payload / row_bytes);
     if (rows_per_strip < 1) rows_per_strip = 1;
-    const unsigned char *src = (const unsigned char *)pixels;
     for (GLsizei row = 0; row < h; row += rows_per_strip) {
         GLsizei strip = h - row;
         if (strip > rows_per_strip) strip = rows_per_strip;
@@ -856,7 +922,7 @@ GL_EXPORT void glTexSubImage2D(GLenum target, GLint level, GLint x, GLint y, GLs
         if (!p) return;
         put_u32(p, 0, target), put_i32(p, 4, level), put_i32(p, 8, x), put_i32(p, 12, y + row), put_i32(p, 16, w);
         put_i32(p, 20, strip), put_u32(p, 24, fmt), put_u32(p, 28, type), put_u32(p, 32, (uint32_t)dlen);
-        gles_memcpy(p + 36, src + (size_t)row * row_bytes, dlen);
+        unpack_pixel_rows(c, p + 36, pixels, fmt, type, w, row, strip);
     }
 }
 
@@ -881,7 +947,7 @@ GL_EXPORT void glTexImage2D(GLenum target, GLint level, GLint ifmt, GLsizei w, G
     if (!p) return;
     put_u32(p, 0, target), put_i32(p, 4, level), put_i32(p, 8, ifmt), put_i32(p, 12, w), put_i32(p, 16, h);
     put_i32(p, 20, border), put_u32(p, 24, fmt), put_u32(p, 28, type), put_u32(p, 32, (uint32_t)dlen);
-    if (dlen) gles_memcpy(p + 36, pixels, dlen);
+    if (dlen) unpack_pixel_rows(c, p + 36, pixels, fmt, type, w, 0, h);
 }
 
 GL_EXPORT void glDrawArrays(GLenum mode, GLint first, GLsizei count) {
@@ -928,8 +994,14 @@ GL_EXPORT void glUniform4fv(GLint loc, GLsizei count, const GLfloat *v) {
 GL_EXPORT void glUniform2iv(GLint loc, GLsizei count, const GLint *v) { (void)loc; (void)count; (void)v; }
 GL_EXPORT void glUniform3iv(GLint loc, GLsizei count, const GLint *v) { (void)loc; (void)count; (void)v; }
 GL_EXPORT void glUniform4iv(GLint loc, GLsizei count, const GLint *v) { (void)loc; (void)count; (void)v; }
-GL_EXPORT void glUniformMatrix3fv(GLint loc, GLsizei count, GLboolean transpose, const GLfloat *v) {
-    (void)loc; (void)count; (void)transpose; (void)v;
+GL_EXPORT void glUniformMatrix3fv(GLint loc, GLsizei count, GLboolean transpose, const GLfloat *val) {
+    VmiaGlesCtx *c = current_ctx();
+    if (!c || count <= 0 || !val) return;
+    size_t bytes = (size_t)count * 9u * sizeof(float);
+    unsigned char *p = begin_cmd(c, GLES_OP_UNIFORM_MATRIX3FV, 12 + bytes);
+    if (!p) return;
+    put_i32(p, 0, loc), put_i32(p, 4, count), put_u32(p, 8, transpose ? 1u : 0u);
+    gles_memcpy(p + 12, val, bytes);
 }
 GL_EXPORT void glClearDepth(double d) { glClearDepthf((GLfloat)d); }
 GL_EXPORT void glBlendFuncSeparate(GLenum sr, GLenum dr, GLenum sa, GLenum da) {
@@ -937,14 +1009,31 @@ GL_EXPORT void glBlendFuncSeparate(GLenum sr, GLenum dr, GLenum sa, GLenum da) {
 }
 GL_EXPORT void glBlendEquation(GLenum mode) { (void)mode; }
 GL_EXPORT void glBlendEquationSeparate(GLenum mrgb, GLenum ma) { (void)mrgb; (void)ma; }
-GL_EXPORT void glDepthMask(GLboolean flag) { (void)flag; }
-GL_EXPORT void glColorMask(GLboolean r, GLboolean g, GLboolean b, GLboolean a) { (void)r; (void)g; (void)b; (void)a; }
+GL_EXPORT void glDepthMask(GLboolean flag) {
+    VmiaGlesCtx *c = current_ctx();
+    if (!c) return;
+    unsigned char *p = begin_cmd(c, GLES_OP_DEPTH_MASK, 4);
+    if (p) put_u32(p, 0, flag ? 1u : 0u);
+}
+GL_EXPORT void glColorMask(GLboolean r, GLboolean g, GLboolean b, GLboolean a) {
+    VmiaGlesCtx *c = current_ctx();
+    if (!c) return;
+    unsigned char *p = begin_cmd(c, GLES_OP_COLOR_MASK, 16);
+    if (p) put_u32(p, 0, r ? 1u : 0u), put_u32(p, 4, g ? 1u : 0u), put_u32(p, 8, b ? 1u : 0u), put_u32(p, 12, a ? 1u : 0u);
+}
 GL_EXPORT void glFrontFace(GLenum mode) { (void)mode; }
 GL_EXPORT void glPolygonMode(GLenum face, GLenum mode) { (void)face; (void)mode; }
 GL_EXPORT void glPolygonOffset(GLfloat factor, GLfloat units) { (void)factor; (void)units; }
 GL_EXPORT void glLineWidth(GLfloat w) { (void)w; }
 GL_EXPORT void glLineStipple(GLint factor, uint16_t pattern) { (void)factor; (void)pattern; }
-GL_EXPORT void glPixelStorei(GLenum pname, GLint param) { (void)pname; (void)param; }
+GL_EXPORT void glPixelStorei(GLenum pname, GLint param) {
+    VmiaGlesCtx *c = current_ctx();
+    if (!c) return;
+    if (pname == 0x0CF5 /* GL_UNPACK_ALIGNMENT */) c->unpack_align = (param == 1 || param == 2 || param == 4 || param == 8) ? param : 4;
+    else if (pname == 0x0CF2 /* GL_UNPACK_ROW_LENGTH */) c->unpack_row_len = param > 0 ? param : 0;
+    else if (pname == 0x0CF3 /* GL_UNPACK_SKIP_ROWS */) c->unpack_skip_rows = param > 0 ? param : 0;
+    else if (pname == 0x0CF4 /* GL_UNPACK_SKIP_PIXELS */) c->unpack_skip_px = param > 0 ? param : 0;
+}
 GL_EXPORT void glHint(GLenum target, GLenum mode) { (void)target; (void)mode; }
 GL_EXPORT void glStencilFunc(GLenum func, GLint ref, GLuint mask) { (void)func; (void)ref; (void)mask; }
 GL_EXPORT void glStencilMask(GLuint mask) { (void)mask; }
@@ -1087,9 +1176,20 @@ GL_EXPORT void glCompressedTexSubImage2D(GLenum target, GLint level, GLint xoff,
     (void)target; (void)level; (void)xoff; (void)yoff; (void)w; (void)h; (void)fmt; (void)sz; (void)data;
 }
 GL_EXPORT void glDrawElementsInstanced(GLenum mode, GLsizei count, GLenum type, const void *indices, GLsizei primcount) {
-    if (primcount >= 1) glDrawElements(mode, count, type, indices);
+    VmiaGlesCtx *c = current_ctx();
+    if (!c || primcount <= 0) return;
+    unsigned char *p = begin_cmd(c, GLES_OP_DRAW_ELEMENTS_INSTANCED, 24);
+    if (p) {
+        put_u32(p, 0, mode), put_i32(p, 4, count), put_u32(p, 8, type);
+        put_u64(p, 12, (uint64_t)(uintptr_t)indices), put_i32(p, 20, primcount);
+    }
 }
-GL_EXPORT void glVertexAttribDivisor(GLuint index, GLuint divisor) { (void)index; (void)divisor; }
+GL_EXPORT void glVertexAttribDivisor(GLuint index, GLuint divisor) {
+    VmiaGlesCtx *c = current_ctx();
+    if (!c) return;
+    unsigned char *p = begin_cmd(c, GLES_OP_VERTEX_ATTRIB_DIVISOR, 8);
+    if (p) put_u32(p, 0, index), put_u32(p, 4, divisor);
+}
 GL_EXPORT void glGetFloatv(GLenum pname, GLfloat *params) {
     if (!params) return;
     switch (pname) {

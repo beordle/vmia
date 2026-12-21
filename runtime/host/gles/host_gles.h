@@ -69,6 +69,11 @@ typedef struct HostGlesApi {
     void (*uniform3f)(void *ctx, int32_t loc, float v0, float v1, float v2);
     void (*uniform4f)(void *ctx, int32_t loc, float v0, float v1, float v2, float v3);
     void (*uniform_matrix4fv)(void *ctx, int32_t loc, int32_t count, uint8_t transpose, const float *val);
+    void (*uniform_matrix3fv)(void *ctx, int32_t loc, int32_t count, uint8_t transpose, const float *val);
+    void (*depth_mask)(void *ctx, uint8_t flag);
+    void (*color_mask)(void *ctx, uint8_t r, uint8_t g, uint8_t b, uint8_t a);
+    void (*vertex_attrib_divisor)(void *ctx, uint32_t index, uint32_t divisor);
+    void (*draw_elements_instanced)(void *ctx, uint32_t mode, int32_t count, uint32_t type, uint64_t offset, int32_t primcount);
 
     void (*gen_buffers)(void *ctx, int32_t n, uint32_t *ids);
     void (*delete_buffers)(void *ctx, int32_t n, const uint32_t *ids);
@@ -120,5 +125,9 @@ typedef struct HostGles HostGles;
 HostGles *host_gles_new(const HostGlesApi *api, const HostGpu *fallback);
 void host_gles_free(HostGles *gles);
 const HostGpu *host_gles_gpu(HostGles *gles);
+// Self-serializes / restores persistent GLES 3.0 state (contexts + state-mutating journal) into a
+// caller-freed byte buffer so any host worker can wrap it as a `display.gpu` KernelSnapshotDevice.
+int host_gles_snapshot_save(HostGles *gles, uint8_t **out_buf, size_t *out_len);
+int host_gles_snapshot_restore(HostGles *gles, const uint8_t *buf, size_t len);
 
 #endif

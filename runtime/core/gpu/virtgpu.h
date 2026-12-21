@@ -31,8 +31,11 @@ void kernel_gpu_replug(struct Instance *instance, KernelGpu *replacement);
 // Wakes any thread parked in VIRTGPU_WAIT once an asynchronous host fence retires (e.g. WebGPU).
 void kernel_gpu_fence_signal(KernelGpu *gpu);
 
-// Snapshot restoration of a retired GPU render-node descriptor (KERNEL_SNAPSHOT_FILE_GPU).
+// Snapshot restoration of a GPU render-node descriptor (KERNEL_SNAPSHOT_FILE_GPU).
 extern const KernelSnapshotFileKind kernel_gpu_snapshot_kind;
+// Recreates or adopts a virtio-gpu resource backing by id during snapshot restore, returning its
+// mappable host_memory handle so shared guest mappings (e.g. GLES reply blob) bind to the same memory.
+int kernel_gpu_restore_backing(KernelGpu *gpu, uint32_t res_id, uint64_t size, int64_t *handle_out);
 
 // An open file of the render node; stat of the node.
 int kernel_gpu_open(struct Instance *instance, unsigned flags, GuestFdResource *out);

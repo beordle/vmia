@@ -93,6 +93,14 @@ static int populate_if_empty(KernelTmpFs *fs, const KernelGpuDriverBlobs *blobs)
         error = write_tmpfs_file(fs, "libvulkan_vmia.so", blobs->vulkan_icd_bytes, blobs->vulkan_icd_size);
         if (error) return error;
     }
+    if (blobs->gl_bytes && blobs->gl_size) {
+        error = write_tmpfs_file(fs, "libGL.so.1", blobs->gl_bytes, blobs->gl_size);
+        if (error) return error;
+        error = kernel_tmpfs_ops.symlink(fs, "libGL.so.1", (KernelFsNode){0}, "libGL.so", NULL);
+        if (error && error != -LINUX_EEXIST) return error;
+        error = kernel_tmpfs_ops.symlink(fs, "libGL.so.1", (KernelFsNode){0}, "libGLX.so.0", NULL);
+        if (error && error != -LINUX_EEXIST) return error;
+    }
 
     static const struct {
         const char *link;

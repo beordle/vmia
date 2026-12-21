@@ -103,7 +103,36 @@ export class WebGL2Gl {
   // Whether there is a WebGL2 to render on.
   get available() { return !!this.#gl; }
 
-  // Reads an exported renderbuffer as top-down BGRA8888 pixels for non-WebGPU screens.
+  #exportRaw = null;
+  #exportOut = null;
+
+  // Hardware GPU-to-GPU blit of an exported renderbuffer onto this context's OffscreenCanvas.
+  // Eliminates gl.readPixels() synchronous GPU pipeline stall and CPU RGBA->BGRA swizzle!
+  blitExportedToCanvas(resId, width, height) {
+    const gl = this.#gl;
+    const rbId = this.#exported.get(resId);
+    const rb = rbId ? this.#names.renderbuffer.get(rbId) : null;
+    if (!gl || !rb || width <= 0 || height <= 0) return null;
+    if (gl.canvas.width !== width || gl.canvas.height !== height) {
+      gl.canvas.width = width;
+      gl.canvas.height = height;
+    }
+    if (!this.#exportFb) this.#exportFb = gl.createFramebuffer();
+    const prevRead = gl.getParameter(gl.READ_FRAMEBUFFER_BINDING);
+    const prevDraw = gl.getParameter(gl.DRAW_FRAMEBUFFER_BINDING);
+    const prevScissor = gl.isEnabled(gl.SCISSOR_TEST);
+    if (prevScissor) gl.disable(gl.SCISSOR_TEST);
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.#exportFb);
+    gl.framebufferRenderbuffer(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, rb);
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+    gl.blitFramebuffer(0, 0, width, height, 0, 0, width, height, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, prevRead);
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, prevDraw);
+    if (prevScissor) gl.enable(gl.SCISSOR_TEST);
+    return gl.canvas;
+  }
+
+  // Fallback for 2D canvas screen: reads an exported renderbuffer as top-down BGRA8888 pixels.
   readExportedPixels(resId, width, height) {
     const gl = this.#gl;
     const rbId = this.#exported.get(resId);
@@ -115,23 +144,26 @@ export class WebGL2Gl {
     gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
     gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.#exportFb);
     gl.framebufferRenderbuffer(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, rb);
-    const raw = new Uint8Array(width * height * 4);
+    const need = width * height * 4;
+    if (!this.#exportRaw || this.#exportRaw.byteLength < need) {
+      this.#exportRaw = new Uint8Array(need);
+      this.#exportOut = new Uint8Array(need);
+    }
+    const raw = this.#exportRaw.subarray(0, need);
     gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, raw);
     gl.bindFramebuffer(gl.READ_FRAMEBUFFER, prevFb);
     gl.bindBuffer(gl.PIXEL_PACK_BUFFER, prevPack);
-    const out = new Uint8Array(width * height * 4);
-    const rowBytes = width * 4;
+    const raw32 = new Uint32Array(this.#exportRaw.buffer, 0, width * height);
+    const out32 = new Uint32Array(this.#exportOut.buffer, 0, width * height);
     for (let y = 0; y < height; ++y) {
-      const srcOff = (height - 1 - y) * rowBytes;
-      const dstOff = y * rowBytes;
-      for (let x = 0; x < rowBytes; x += 4) {
-        out[dstOff + x] = raw[srcOff + x + 2];     // B
-        out[dstOff + x + 1] = raw[srcOff + x + 1]; // G
-        out[dstOff + x + 2] = raw[srcOff + x];     // R
-        out[dstOff + x + 3] = raw[srcOff + x + 3]; // A
+      const srcRow = (height - 1 - y) * width;
+      const dstRow = y * width;
+      for (let x = 0; x < width; ++x) {
+        const px = raw32[srcRow + x];
+        out32[dstRow + x] = (px & 0xff00ff00) | ((px & 0xff) << 16) | ((px >>> 16) & 0xff);
       }
     }
-    return out;
+    return this.#exportOut.subarray(0, need);
   }
 
   // The module "gl": `memory()` is the module's memory, once it is instantiated.
@@ -146,10 +178,24 @@ export class WebGL2Gl {
 
   // ---- The module's memory ----------------------------------------------------------------------
 
+  #scratchBuf = new ArrayBuffer(256);
   #buffer() { return this.#memory().buffer; }
   #view() { return new DataView(this.#buffer()); }
-  #bytes(at, length) { return new Uint8Array(this.#buffer(), at, length); }
+  #bytes(at, length) { return new Uint8Array(this.#buffer(), at >>> 0, length >>> 0); }
+  #typed32(Kind, at, count) {
+    const p = at >>> 0;
+    const buf = this.#buffer();
+    if ((p & 3) === 0) return new Kind(buf, p, count);
+    const bytes = count * 4;
+    if (this.#scratchBuf.byteLength < bytes) this.#scratchBuf = new ArrayBuffer(bytes);
+    new Uint8Array(this.#scratchBuf, 0, bytes).set(new Uint8Array(buf, p, bytes));
+    return new Kind(this.#scratchBuf, 0, count);
+  }
+  #f32(at, count) { return this.#typed32(Float32Array, at, count); }
+  #i32(at, count) { return this.#typed32(Int32Array, at, count); }
+  #u32(at, count) { return this.#typed32(Uint32Array, at, count); }
   #string(at, length = -1) {
+    at >>>= 0;
     const bytes = new Uint8Array(this.#buffer());
     let end = at;
     if (length >= 0) end = at + length;
@@ -158,6 +204,8 @@ export class WebGL2Gl {
   }
   // `text` into `capacity` bytes at `at`, NUL-terminated; its length, written at `lengthAt`.
   #putString(text, capacity, lengthAt, at) {
+    at >>>= 0;
+    lengthAt >>>= 0;
     const bytes = new TextEncoder().encode(text);
     const length = Math.max(0, Math.min(bytes.length, capacity - 1));
     if (at && capacity > 0) {
@@ -167,11 +215,36 @@ export class WebGL2Gl {
     if (lengthAt) this.#view().setInt32(lengthAt, length, true);
   }
   #names32(count, at) {
+    at >>>= 0;
     const view = this.#view();
     return Array.from({length: count}, (_, i) => view.getUint32(at + 4 * i, true));
   }
+  #pixelBytes(width, height, depth, format, type) {
+    const gl = this.#gl;
+    const comps = {
+      [gl.RED]: 1, [gl.RED_INTEGER]: 1, [gl.ALPHA]: 1, [gl.LUMINANCE]: 1, [gl.DEPTH_COMPONENT]: 1,
+      [gl.RG]: 2, [gl.RG_INTEGER]: 2, [gl.LUMINANCE_ALPHA]: 2,
+      [gl.RGB]: 3, [gl.RGB_INTEGER]: 3,
+      [gl.RGBA]: 4, [gl.RGBA_INTEGER]: 4, [gl.DEPTH_STENCIL]: 1,
+    }[format] ?? 4;
+    const bpe = {
+      [gl.UNSIGNED_BYTE]: 1, [gl.BYTE]: 1,
+      [gl.UNSIGNED_SHORT]: 2, [gl.SHORT]: 2, [gl.HALF_FLOAT]: 2,
+      [gl.UNSIGNED_SHORT_5_6_5]: 2, [gl.UNSIGNED_SHORT_4_4_4_4]: 2, [gl.UNSIGNED_SHORT_5_5_5_1]: 2,
+      [gl.UNSIGNED_INT]: 4, [gl.INT]: 4, [gl.FLOAT]: 4,
+      [gl.UNSIGNED_INT_2_10_10_10_REV]: 4, [gl.UNSIGNED_INT_10F_11F_11F_REV]: 4,
+      [gl.UNSIGNED_INT_5_9_9_9_REV]: 4, [gl.UNSIGNED_INT_24_8]: 4,
+    }[type] ?? 4;
+    const packed = type === gl.UNSIGNED_SHORT_5_6_5 || type === gl.UNSIGNED_SHORT_4_4_4_4 ||
+                   type === gl.UNSIGNED_SHORT_5_5_5_1 || type === gl.UNSIGNED_INT_2_10_10_10_REV ||
+                   type === gl.UNSIGNED_INT_10F_11F_11F_REV || type === gl.UNSIGNED_INT_5_9_9_9_REV ||
+                   type === gl.UNSIGNED_INT_24_8;
+    const row = Math.ceil((Math.max(1, width) * (packed ? bpe : comps * bpe)) / 8) * 8;
+    return row * Math.max(1, height) * Math.max(1, depth);
+  }
   // An ArrayBufferView of the module's memory at `at` for pixels of `type`, or null for none.
-  #pixels(type, at) {
+  #pixels(type, at, maxBytes = 0) {
+    at >>>= 0;
     if (!at) return null;
     const gl = this.#gl;
     const Kind = {
@@ -183,7 +256,9 @@ export class WebGL2Gl {
       [gl.UNSIGNED_INT_24_8]: Uint32Array,
     }[type] ?? Uint8Array;
     const buffer = this.#buffer();
-    const length = Math.floor((buffer.byteLength - at) / Kind.BYTES_PER_ELEMENT);
+    const avail = buffer.byteLength - at;
+    const span = maxBytes > 0 ? Math.min(avail, maxBytes) : avail;
+    const length = Math.floor(span / Kind.BYTES_PER_ELEMENT);
     if (at % Kind.BYTES_PER_ELEMENT === 0) return new Kind(buffer, at, length);
     return new Kind(buffer.slice(at, at + length * Kind.BYTES_PER_ELEMENT)); // reads only
   }
@@ -212,6 +287,7 @@ export class WebGL2Gl {
     return name;
   }
   #gen(kind, create, count, at) {
+    at >>>= 0;
     const view = this.#view();
     for (let i = 0; i < count; ++i) view.setUint32(at + 4 * i, this.#make(kind, create()), true);
   }
@@ -377,6 +453,7 @@ export class WebGL2Gl {
     return numbers(value, object => object === this.#vertexArray() ? 0 : this.#id(object));
   }
   #putNumbers(numbers, at, set) {
+    at >>>= 0;
     const view = this.#view();
     numbers.forEach((value, i) => set(view, at + i * (set === setInt64 ? 8 : 4), value));
   }
@@ -390,8 +467,8 @@ export class WebGL2Gl {
     const ext = this.#ext;
     const draw = indices => indices; // an offset into the bound element array buffer
     const readPixels = (x, y, width, height, format, type, size, at) => this.#bound(gl.PIXEL_PACK_BUFFER_BINDING)
-      ? gl.readPixels(x, y, width, height, format, type, at)
-      : gl.readPixels(x, y, width, height, format, type, this.#pixels(type, at));
+      ? gl.readPixels(x, y, width, height, format, type, at >>> 0)
+      : gl.readPixels(x, y, width, height, format, type, this.#pixels(type, at, size || this.#pixelBytes(width, height, 1, format, type)));
     return {
       vmia_context_create: () => this.#contextCreate(),
       vmia_context_destroy: id => this.#contextDestroy(id),
@@ -403,7 +480,8 @@ export class WebGL2Gl {
       glUniform1f: (loc, v0) => gl.uniform1f(this.#location(loc), v0),
       glUniform2f: (loc, v0, v1) => gl.uniform2f(this.#location(loc), v0, v1),
       glUniform3f: (loc, v0, v1, v2) => gl.uniform3f(this.#location(loc), v0, v1, v2),
-      glUniformMatrix4fv: (loc, count, transpose, at) => gl.uniformMatrix4fv(this.#location(loc), Boolean(transpose), new Float32Array(this.#buffer().slice(at, at + count * 64))),
+      glUniformMatrix4fv: (loc, count, transpose, at) => gl.uniformMatrix4fv(this.#location(loc), Boolean(transpose), this.#f32(at, count * 16)),
+      glUniformMatrix3fv: (loc, count, transpose, at) => gl.uniformMatrix3fv(this.#location(loc), Boolean(transpose), this.#f32(at, count * 9)),
       vmia_string: (name, index, at, capacity) => {
         const text = this.#glString(name, index);
         if (text === null) return -1;
@@ -489,21 +567,23 @@ export class WebGL2Gl {
       glDisableVertexAttribArray: index => gl.disableVertexAttribArray(index),
       glVertexAttribPointer: (index, size, type, normalized, stride, offset) => gl.vertexAttribPointer(index, size, type, !!normalized, stride, offset),
       glVertexAttribIPointer: (index, size, type, stride, offset) => gl.vertexAttribIPointer(index, size, type, stride, offset),
+      glVertexAttribDivisor: (index, divisor) => gl.vertexAttribDivisor(index, divisor),
       glVertexAttribDivisorARB: (index, divisor) => gl.vertexAttribDivisor(index, divisor),
-      glVertexAttrib1fv: (index, at) => gl.vertexAttrib1fv(index, new Float32Array(this.#buffer().slice(at, at + 4))),
-      glVertexAttrib2fv: (index, at) => gl.vertexAttrib2fv(index, new Float32Array(this.#buffer().slice(at, at + 8))),
-      glVertexAttrib3fv: (index, at) => gl.vertexAttrib3fv(index, new Float32Array(this.#buffer().slice(at, at + 12))),
-      glVertexAttrib4fv: (index, at) => gl.vertexAttrib4fv(index, new Float32Array(this.#buffer().slice(at, at + 16))),
+      glVertexAttrib1fv: (index, at) => gl.vertexAttrib1fv(index, this.#f32(at, 1)),
+      glVertexAttrib2fv: (index, at) => gl.vertexAttrib2fv(index, this.#f32(at, 2)),
+      glVertexAttrib3fv: (index, at) => gl.vertexAttrib3fv(index, this.#f32(at, 3)),
+      glVertexAttrib4fv: (index, at) => gl.vertexAttrib4fv(index, this.#f32(at, 4)),
 
       // Drawing.
       glClear: mask => gl.clear(mask),
-      glClearBufferfv: (buffer, index, at) => gl.clearBufferfv(buffer, index, new Float32Array(this.#buffer().slice(at, at + 16))),
-      glClearBufferiv: (buffer, index, at) => gl.clearBufferiv(buffer, index, new Int32Array(this.#buffer().slice(at, at + 16))),
-      glClearBufferuiv: (buffer, index, at) => gl.clearBufferuiv(buffer, index, new Uint32Array(this.#buffer().slice(at, at + 16))),
+      glClearBufferfv: (buffer, index, at) => gl.clearBufferfv(buffer, index, this.#f32(at, 4)),
+      glClearBufferiv: (buffer, index, at) => gl.clearBufferiv(buffer, index, this.#i32(at, 4)),
+      glClearBufferuiv: (buffer, index, at) => gl.clearBufferuiv(buffer, index, this.#u32(at, 4)),
       glDrawArrays: (mode, first, count) => gl.drawArrays(mode, first, count),
       glDrawArraysInstancedARB: (mode, first, count, instances) => gl.drawArraysInstanced(mode, first, count, instances),
       glDrawElements: (mode, count, type, indices) => gl.drawElements(mode, count, type, draw(indices)),
       glDrawRangeElements: (mode, start, end, count, type, indices) => gl.drawRangeElements(mode, start, end, count, type, draw(indices)),
+      glDrawElementsInstanced: (mode, count, type, indices, instances) => gl.drawElementsInstanced(mode, count, type, draw(indices), instances),
       glDrawElementsInstancedARB: (mode, count, type, indices, instances) => gl.drawElementsInstanced(mode, count, type, draw(indices), instances),
       glDrawElementsBaseVertex: (mode, count, type, indices, base) => base ? this.#unsupported('glDrawElementsBaseVertex') : gl.drawElements(mode, count, type, draw(indices)),
       glDrawRangeElementsBaseVertex: (mode, start, end, count, type, indices, base) => base ? this.#unsupported('glDrawRangeElementsBaseVertex') : gl.drawRangeElements(mode, start, end, count, type, draw(indices)),
@@ -517,21 +597,21 @@ export class WebGL2Gl {
       glBindTexture: (target, name) => gl.bindTexture(target, object('texture', name)),
       glTexParameteri: (target, name, value) => gl.texParameteri(target, name, value),
       glTexParameterf: (target, name, value) => gl.texParameterf(target, name, value),
-      glTexParameteriv: (target, name, at) => gl.texParameteri(target, name, this.#view().getInt32(at, true)),
+      glTexParameteriv: (target, name, at) => gl.texParameteri(target, name, this.#view().getInt32(at >>> 0, true)),
       glTexStorage2D: (target, levels, format, width, height) => gl.texStorage2D(target, levels, format, width, height),
       glTexStorage3D: (target, levels, format, width, height, depth) => gl.texStorage3D(target, levels, format, width, height, depth),
       glTexImage2D: (target, level, internal, width, height, border, format, type, at) => this.#bound(gl.PIXEL_UNPACK_BUFFER_BINDING)
-        ? gl.texImage2D(target, level, internal, width, height, border, format, type, at)
-        : gl.texImage2D(target, level, internal, width, height, border, format, type, this.#pixels(type, at)),
+        ? gl.texImage2D(target, level, internal, width, height, border, format, type, at >>> 0)
+        : gl.texImage2D(target, level, internal, width, height, border, format, type, this.#pixels(type, at, this.#pixelBytes(width, height, 1, format, type))),
       glTexImage3D: (target, level, internal, width, height, depth, border, format, type, at) => this.#bound(gl.PIXEL_UNPACK_BUFFER_BINDING)
-        ? gl.texImage3D(target, level, internal, width, height, depth, border, format, type, at)
-        : gl.texImage3D(target, level, internal, width, height, depth, border, format, type, this.#pixels(type, at)),
+        ? gl.texImage3D(target, level, internal, width, height, depth, border, format, type, at >>> 0)
+        : gl.texImage3D(target, level, internal, width, height, depth, border, format, type, this.#pixels(type, at, this.#pixelBytes(width, height, depth, format, type))),
       glTexSubImage2D: (target, level, x, y, width, height, format, type, at) => this.#bound(gl.PIXEL_UNPACK_BUFFER_BINDING)
-        ? gl.texSubImage2D(target, level, x, y, width, height, format, type, at)
-        : gl.texSubImage2D(target, level, x, y, width, height, format, type, this.#pixels(type, at)),
+        ? gl.texSubImage2D(target, level, x, y, width, height, format, type, at >>> 0)
+        : gl.texSubImage2D(target, level, x, y, width, height, format, type, this.#pixels(type, at, this.#pixelBytes(width, height, 1, format, type))),
       glTexSubImage3D: (target, level, x, y, z, width, height, depth, format, type, at) => this.#bound(gl.PIXEL_UNPACK_BUFFER_BINDING)
-        ? gl.texSubImage3D(target, level, x, y, z, width, height, depth, format, type, at)
-        : gl.texSubImage3D(target, level, x, y, z, width, height, depth, format, type, this.#pixels(type, at)),
+        ? gl.texSubImage3D(target, level, x, y, z, width, height, depth, format, type, at >>> 0)
+        : gl.texSubImage3D(target, level, x, y, z, width, height, depth, format, type, this.#pixels(type, at, this.#pixelBytes(width, height, depth, format, type))),
       glCompressedTexSubImage2D: (target, level, x, y, width, height, format, size, at) => this.#bound(gl.PIXEL_UNPACK_BUFFER_BINDING)
         ? gl.compressedTexSubImage2D(target, level, x, y, width, height, format, size, at)
         : gl.compressedTexSubImage2D(target, level, x, y, width, height, format, this.#bytes(at, size)),
@@ -582,25 +662,34 @@ export class WebGL2Gl {
         const view = this.#view();
         let source = '';
         for (let i = 0; i < count; ++i) {
-          const length = lengths ? view.getInt32(lengths + 4 * i, true) : -1;
-          source += this.#string(view.getUint32(strings + 4 * i, true), length);
+          const length = lengths ? view.getInt32((lengths >>> 0) + 4 * i, true) : -1;
+          source += this.#string(view.getUint32((strings >>> 0) + 4 * i, true), length);
         }
         if (/^\s*#version\s+(?:1[12345]0|330|4\d\d)\b/.test(source)) {
+          const hasSamplerBuf = /\b(?:u|i)?samplerBuffer\b/.test(source);
           source = source
             .replace(/^\s*#version\s+[^\r\n]*/, '#version 300 es\nprecision highp float;\nprecision highp int;')
-            .replace(/\bnoperspective\s+/g, '');
+            .replace(/\bnoperspective\s+/g, '')
+            .replace(/\bsample\b/g, '_vmia_sample')
+            .replace(/\b(u|i)?samplerBuffer\b/g, '$1sampler2D');
+          if (hasSamplerBuf) {
+            source = source.replace(
+              /\btexelFetch\s*\(\s*(\w+)\s*,\s*([^,()]+(?:\([^()]*\)[^,()]*)*)\)/g,
+              'texelFetch($1, ivec2(($2) & 4095, ($2) >> 12), 0)',
+            );
+          }
         }
         gl.shaderSource(s, source);
       },
       glCompileShader: shader => { const s = object('program', shader); if (s) gl.compileShader(s); },
       glGetShaderiv: (shader, name, at) => {
         const s = object('program', shader);
-        if (!s) { this.#view().setInt32(at, 0, true); return; }
+        if (!s) { this.#view().setInt32(at >>> 0, 0, true); return; }
         let value;
         if (name === GL.INFO_LOG_LENGTH) value = (gl.getShaderInfoLog(s) ?? '').length + 1;
         else if (name === GL.SHADER_SOURCE_LENGTH) value = (gl.getShaderSource(s) ?? '').length + 1;
         else value = Number(gl.getShaderParameter(s, name));
-        this.#view().setInt32(at, value, true);
+        this.#view().setInt32(at >>> 0, value, true);
       },
       glGetShaderInfoLog: (shader, capacity, lengthAt, at) => {
         const s = object('program', shader);
@@ -609,7 +698,7 @@ export class WebGL2Gl {
       glBindAttribLocation: (program, index, name) => gl.bindAttribLocation(object('program', program), index, this.#string(name)),
       glTransformFeedbackVaryings: (program, count, at, mode) => {
         const view = this.#view();
-        const names = Array.from({length: count}, (_, i) => this.#string(view.getUint32(at + 4 * i, true)));
+        const names = Array.from({length: count}, (_, i) => this.#string(view.getUint32((at >>> 0) + 4 * i, true)));
         gl.transformFeedbackVaryings(object('program', program), names, mode);
       },
       glLinkProgram: program => {
@@ -620,7 +709,7 @@ export class WebGL2Gl {
       glGetProgramiv: (program, name, at) => {
         const p = object('program', program);
         const value = name === GL.INFO_LOG_LENGTH ? (gl.getProgramInfoLog(p) ?? '').length + 1 : Number(gl.getProgramParameter(p, name));
-        this.#view().setInt32(at, value, true);
+        this.#view().setInt32(at >>> 0, value, true);
       },
       glGetProgramInfoLog: (program, capacity, lengthAt, at) => this.#putString(gl.getProgramInfoLog(object('program', program)) ?? '', capacity, lengthAt, at),
       glUseProgram: program => gl.useProgram(object('program', program)),
@@ -637,9 +726,9 @@ export class WebGL2Gl {
         return number;
       },
       glUniform1i: (location, value) => gl.uniform1i(this.#location(location), value),
-      glUniform1iv: (location, count, at) => gl.uniform1iv(this.#location(location), new Int32Array(this.#buffer().slice(at, at + 4 * count))),
+      glUniform1iv: (location, count, at) => gl.uniform1iv(this.#location(location), this.#i32(at, count)),
       glUniform4f: (location, x, y, z, w) => gl.uniform4f(this.#location(location), x, y, z, w),
-      glUniform4uiv: (location, count, at) => gl.uniform4uiv(this.#location(location), new Uint32Array(this.#buffer().slice(at, at + 16 * count))),
+      glUniform4uiv: (location, count, at) => gl.uniform4uiv(this.#location(location), this.#u32(at, count * 4)),
       glGetUniformBlockIndex: (program, name) => gl.getUniformBlockIndex(object('program', program), this.#string(name)),
       glUniformBlockBinding: (program, index, binding) => gl.uniformBlockBinding(object('program', program), index, binding),
       glGetActiveUniformBlockiv: (program, index, name, at) => {
@@ -652,8 +741,8 @@ export class WebGL2Gl {
       glDeleteQueries: (count, at) => this.#delete('query', q => gl.deleteQuery(q), count, at),
       glBeginQuery: (target, name) => gl.beginQuery(target, object('query', name)),
       glEndQuery: target => gl.endQuery(target),
-      glGetQueryObjectuiv: (name, pname, at) => this.#view().setUint32(at, Number(gl.getQueryParameter(object('query', name), pname)), true),
-      glGetQueryObjectiv: (name, pname, at) => this.#view().setInt32(at, Number(gl.getQueryParameter(object('query', name), pname)), true),
+      glGetQueryObjectuiv: (name, pname, at) => this.#view().setUint32(at >>> 0, Number(gl.getQueryParameter(object('query', name), pname)), true),
+      glGetQueryObjectiv: (name, pname, at) => this.#view().setInt32(at >>> 0, Number(gl.getQueryParameter(object('query', name), pname)), true),
       glGetQueryObjectui64v: (name, pname, at) => this.#view().setBigUint64(at, BigInt(Number(gl.getQueryParameter(object('query', name), pname))), true),
       glGetQueryObjecti64v: (name, pname, at) => this.#view().setBigInt64(at, BigInt(Number(gl.getQueryParameter(object('query', name), pname))), true),
       glGenTransformFeedbacks: (count, at) => this.#gen('transformFeedback', () => gl.createTransformFeedback(), count, at),
