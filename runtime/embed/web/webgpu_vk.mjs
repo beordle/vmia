@@ -1411,7 +1411,9 @@ export class WebGPUVk {
       }
       return 0;
     }
-    const copySrc = {texture: img.texture, mipLevel: mip, origin: [ox, oy, layer]};
+    const isDsFormat = img.format.startsWith('depth') || img.format === 'stencil8';
+    const dsSubRect = isDsFormat && (ox > 0 || oy > 0 || w < mipW || h < mipH);
+    const copySrc = {texture: img.texture, mipLevel: mip, origin: dsSubRect ? [0, 0, layer] : [ox, oy, layer]};
     if (img.format === 'depth24plus-stencil8') {
       copySrc.aspect = 'stencil-only';
     } else if (img.format === 'depth32float-stencil8') {
@@ -1422,15 +1424,16 @@ export class WebGPUVk {
     const blkBytes = isBc ? ((img.format.startsWith('bc1-') || img.format.startsWith('bc4-')) ? 8 : 16) : bpp;
     const bw = isBc ? Math.max(1, (w + 3) >>> 2) : w;
     const rows = isBc ? Math.max(1, (h + 3) >>> 2) : h;
-    const copyW = isBc ? bw * 4 : w;
-    const copyH = isBc ? rows * 4 : h;
+    const copyW = dsSubRect ? mipW : (isBc ? bw * 4 : w);
+    const copyH = dsSubRect ? mipH : (isBc ? rows * 4 : h);
+    const stageRows = dsSubRect ? mipH : rows;
     const rowBytes = bw * blkBytes;
     let bpr = Math.max(bytesPerRow >>> 0, rowBytes);
     if (rows > 1 && bpr > rowBytes && (dstOff >>> 0) + (rows - 1) * bpr + rowBytes > buf.shadow.byteLength) {
       bpr = rowBytes;
     }
-    const alignedBpr = Math.max(256, Math.ceil(bpr / 256) * 256);
-    const stageSize = alignedBpr * rows;
+    const alignedBpr = Math.max(256, Math.ceil((dsSubRect ? mipW * bpp : bpr) / 256) * 256);
+    const stageSize = alignedBpr * stageRows;
     const enc = this.#device.createCommandEncoder();
     if (typeof enc.copyTextureToBuffer !== 'function') return 0;
     const canReuse = !this.#readbackStageBusy && stageSize <= 65536;
@@ -1454,7 +1457,7 @@ export class WebGPUVk {
     }
     enc.copyTextureToBuffer(
       copySrc,
-      {buffer: stage, bytesPerRow: alignedBpr, rowsPerImage: rows},
+      {buffer: stage, bytesPerRow: alignedBpr, rowsPerImage: stageRows},
       [copyW, copyH, 1],
     );
     this.#device.queue.submit([enc.finish()]);
@@ -1464,10 +1467,13 @@ export class WebGPUVk {
       this.#pendingReads++;
       stage.mapAsync(globalThis.GPUMapMode ? GPUMapMode.READ : 1).then(() => {
         const mapped = new Uint8Array(stage.getMappedRange(0, stageSize));
+        const srcXOff = dsSubRect ? ox * bpp : 0;
+        const srcYOff = dsSubRect ? oy : 0;
         for (let row = 0; row < rows; ++row) {
           const dstStart = off + row * bpr;
+          const srcStart = (srcYOff + row) * alignedBpr + srcXOff;
           if (dstStart + rowBytes <= buf.shadow.byteLength) {
-            buf.shadow.set(mapped.subarray(row * alignedBpr, row * alignedBpr + rowBytes), dstStart);
+            buf.shadow.set(mapped.subarray(srcStart, srcStart + rowBytes), dstStart);
           }
         }
         const aOff = off & ~3;

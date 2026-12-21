@@ -934,12 +934,32 @@ static void vkGetBufferMemoryRequirements_impl(VmiaDevice *dev, VkHandle64 bh, v
     vk_memcpy(p + 16, &bits, 4);
 }
 
+static void vk_fill_mem_req2_pnext(void *req_out) {
+    size_t hdr = sizeof(void *) == 4 ? 8 : 16;
+    size_t off_pnext = sizeof(void *) == 4 ? 4 : 8;
+    unsigned char *pn = NULL;
+    vk_memcpy(&pn, (unsigned char *)req_out + off_pnext, sizeof(pn));
+    while (pn) {
+        uint32_t st = 0;
+        vk_memcpy(&st, pn, 4);
+        if (st == 1000127000u) { // VkMemoryDedicatedRequirements
+            uint32_t zero = 0;
+            vk_memcpy(pn + hdr + 0, &zero, 4); // prefersDedicatedAllocation = VK_FALSE
+            vk_memcpy(pn + hdr + 4, &zero, 4); // requiresDedicatedAllocation = VK_FALSE
+        }
+        unsigned char *next = NULL;
+        vk_memcpy(&next, pn + off_pnext, sizeof(next));
+        pn = next;
+    }
+}
+
 static void vkGetBufferMemoryRequirements2_impl(VmiaDevice *dev, const void *info, void *req_out) {
     if (!info || !req_out) return;
     size_t hdr = sizeof(void *) == 4 ? 8 : 16;
     VkHandle64 bh = 0;
     vk_memcpy(&bh, (const unsigned char *)info + hdr, 8);
     vkGetBufferMemoryRequirements_impl(dev, bh, (unsigned char *)req_out + hdr);
+    vk_fill_mem_req2_pnext(req_out);
 }
 
 static VkResult vkAllocateMemory_impl(VmiaDevice *dev, const void *ai, const void *alloc, VkHandle64 *out) {
@@ -3194,6 +3214,7 @@ static void vkGetImageMemoryRequirements2_impl(VmiaDevice *d, const void *info, 
     VkHandle64 img_h = 0;
     vk_memcpy(&img_h, (const unsigned char *)info + off_h, 8);
     vkGetImageMemoryRequirements_impl(d, img_h, (unsigned char *)out + off_h);
+    vk_fill_mem_req2_pnext(out);
 }
 
 static VkResult vkBindImageMemory_impl(VmiaDevice *d, VkHandle64 img_h, VkHandle64 mem_h, VkDeviceSize off) {
@@ -4778,7 +4799,10 @@ static void vkCmdCopyImageToBuffer_impl(VmiaCmdBuf *cb, VkHandle64 src_h, uint32
         if (oz < 0) oz = 0;
         uint32_t w = ew ? ew : src->width;
         uint32_t h = eh ? eh : src->height;
-        uint32_t eff_bpp = (aspect_mask == 4u) ? 1u : bpp; // VK_IMAGE_ASPECT_STENCIL_BIT = 1 byte/pixel
+        uint32_t eff_bpp = bpp;
+        if (aspect_mask == 4u) eff_bpp = 1u; // VK_IMAGE_ASPECT_STENCIL_BIT = 1 byte/pixel
+        else if (aspect_mask == 2u && src->format == 128u) eff_bpp = 2u; // D16_UNORM_S8_UINT depth = 2 bytes/pixel
+        else if (aspect_mask == 2u && src->format == 130u) eff_bpp = 4u; // D32_SFLOAT_S8_UINT depth = 4 bytes/pixel
         uint32_t bpr, rows_per_img;
         if (src->format >= 131u && src->format <= 146u) {
             uint32_t blk_bytes = (src->format <= 134u || src->format == 139u || src->format == 140u) ? 8u : 16u;
