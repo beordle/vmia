@@ -1808,8 +1808,8 @@ static void vkUpdateDescriptorSetWithTemplate_impl(VmiaDevice *dev, VkHandle64 d
                 VkHandle64 sh = 0, ivh = 0;
                 vk_memcpy(&sh, ii + 0, 8);
                 vk_memcpy(&ivh, ii + 8, 8);
-                VmiaSampler *samp = h64_to_ptr(sh);
-                VmiaImageView *iv = h64_to_ptr(ivh);
+                VmiaSampler *samp = (e->desc_type == 0 || e->desc_type == 1) ? h64_to_ptr(sh) : NULL;
+                VmiaImageView *iv = (e->desc_type == 0) ? NULL : h64_to_ptr(ivh);
                 uint32_t img_id = (iv && iv->img) ? iv->img->id : 0;
                 uint32_t samp_id = samp ? samp->id : 0;
                 if (!img_id && !samp_id) continue;
@@ -1895,8 +1895,8 @@ static void vkUpdateDescriptorSets_impl(VmiaDevice *dev, uint32_t wcount, const 
                 VkHandle64 sh = 0, ivh = 0;
                 vk_memcpy(&sh, iinfo + j * 24u + 0, 8);
                 vk_memcpy(&ivh, iinfo + j * 24u + 8, 8);
-                VmiaSampler *samp = h64_to_ptr(sh);
-                VmiaImageView *iv = h64_to_ptr(ivh);
+                VmiaSampler *samp = (dtype == 0 || dtype == 1) ? h64_to_ptr(sh) : NULL;
+                VmiaImageView *iv = (dtype == 0) ? NULL : h64_to_ptr(ivh);
                 uint32_t img_id = (iv && iv->img) ? iv->img->id : 0;
                 uint32_t samp_id = samp ? samp->id : 0;
                 if (!img_id && !samp_id) continue;

@@ -2389,7 +2389,7 @@ export class WebGPUVk {
       extraVbCopies,
       hasDivisor,
       isStrip, pipeDesc, vsCode, vsEntry: desc.vsEntry || 'main',
-      fsCode: fsWgsl || '', fsTexVars,
+      fsCode: fsWgsl || '', fsTexVars, fsOutLocs,
       variants: new Map(),
     });
     return 0;
@@ -2966,6 +2966,10 @@ export class WebGPUVk {
           const nonBlendable = af.endsWith('uint') || af.endsWith('sint') || af.endsWith('32float');
           const t = {...prev, format: af};
           if (nonBlendable) delete t.blend;
+          if (p.fsCode && (!p.fsOutLocs || !p.fsOutLocs.has(i))) {
+            t.writeMask = 0;
+            delete t.blend;
+          }
           return t;
         });
         fragment = {...fragment, targets: newTargets};
