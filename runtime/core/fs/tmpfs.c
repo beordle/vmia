@@ -467,6 +467,18 @@ static int hold(KernelTmpFs *fs, uint32_t index, uint64_t from, uint64_t to, int
     return 0;
 }
 
+// A file that may have holes (node->holes) has none once its object holds every page below its
+// size, and run_at then answers without asking the host. A file made at its full size and then
+// written (an installer's fallocate or ftruncate, then the bytes) would otherwise ask the host's
+// lseek on every read for good. Looked at when node->charged, the bytes held, reaches the size, with
+// one walk of the host's extents. Under the lock.
+static void settle_holes(KernelTmpFs *fs, uint32_t index) {
+    Node *node = node_at(fs, index);
+    uint64_t span = page_up(node->size), missing;
+    if (!node->holes || !node->object || node->charged < span) return;
+    if (!count_held(fs, index, 0, span, 0, &missing) && !missing) node->holes = 0;
+}
+
 // Makes node `index`'s object hold [from, to) and returns a view of it there, for a write. Under
 // the lock.
 static int hold_view(KernelTmpFs *fs, uint32_t index, uint64_t from, uint64_t to, unsigned char **view) {
@@ -1371,6 +1383,7 @@ static int64_t file_pwrite_locked(TmpFile *file, const void *buffer, size_t leng
     memcpy(view + offset, buffer, length);
     publish(fs, file->node, (uint64_t)offset, length);
     if (end > node->size) __atomic_store_n(&node->size, end, __ATOMIC_RELAXED);
+    settle_holes(fs, file->node);
     changed(node);
     return (int64_t)length;
 }
@@ -1731,7 +1744,7 @@ int kernel_tmpfs_touch(Instance *instance, const GuestMemory *memory, uint64_t a
     if (node && node->object && is_type(node, MODE_REGULAR) && offset < page_up(node->size) &&
         offset + PAGE <= node->capacity) {
         result = hold(fs, index, offset, offset + PAGE, 1);
-        if (!result) result = 1;
+        if (!result) settle_holes(fs, index), result = 1;
     }
     unlock(&view);
     return result;

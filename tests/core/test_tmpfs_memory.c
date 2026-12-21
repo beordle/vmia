@@ -217,6 +217,30 @@ static void test_sparse(KernelTmpFs *fs, KernelTmpFs *restored) {
     guest_resource_close(file);
 }
 
+// A file made at its full size and then written whole (an installer's ftruncate, then the bytes)
+// has no hole left, and lseek says so; growing it again leaves one past the old end
+// (tmpfs.c, settle_holes).
+static void test_filled(KernelTmpFs *fs) {
+    GuestFdResource file = open_file(fs, "filled", KOPEN_RDWR | KOPEN_CREAT, 0600);
+    CHECK_EQ(file.ops->ftruncate(file.metadata, 3 * 4096), 0);
+    CHECK_EQ(file.ops->lseek(file.metadata, 0, KERNEL_SEEK_HOLE), 0);
+    static char page[4096];
+    for (int i = 0; i < 3; ++i) {
+        memset(page, 'a' + i, sizeof(page));
+        CHECK_EQ(file.ops->pwrite(file.metadata, page, sizeof(page), (int64_t)(2 - i) * 4096), 4096);
+    }
+    CHECK_EQ(file.ops->lseek(file.metadata, 0, KERNEL_SEEK_DATA), 0);
+    CHECK_EQ(file.ops->lseek(file.metadata, 0, KERNEL_SEEK_HOLE), 3 * 4096);
+    CHECK(same(&file, "a", 2 * 4096) && same(&file, "c", 0));
+    CHECK_EQ(file.ops->ftruncate(file.metadata, 5 * 4096), 0);
+    CHECK_EQ(file.ops->lseek(file.metadata, 0, KERNEL_SEEK_HOLE), 3 * 4096);
+    CHECK_EQ(file.ops->lseek(file.metadata, 3 * 4096, KERNEL_SEEK_DATA), -LINUX_ENXIO);
+    char zero[8] = {0}, got[8];
+    CHECK_EQ(file.ops->pread(file.metadata, got, sizeof(got), 4 * 4096), 8);
+    CHECK(!memcmp(got, zero, sizeof(zero)));
+    guest_resource_close(file);
+}
+
 static int hold_memory(Instance *instance, int64_t handle, int64_t *hold) {
     (void)instance;
     int copy = dup((int)handle);
@@ -444,6 +468,7 @@ int main(void) {
     CHECK_EQ(kernel_tmpfs_attach(&sparse, NULL, "/sparse"), 0);
     CHECK_EQ(kernel_tmpfs_attach(&sparse_restored, NULL, "/sparse"), 0);
     test_sparse(&sparse, &sparse_restored);
+    test_filled(&sparse);
     test_description_handoff();
     test_memfd_snapshot();
     test_bind_release_while_locked();
