@@ -663,19 +663,28 @@ int darwin_mac_syscall(KernelTask *task, const DarwinHost *darwin,
     int error = guest_copy_string(memory, args[0], policy, sizeof(policy));
     if (error) return error;
     if (!strcmp(policy, "Sandbox")) {
+        int sres;
         switch (args[1]) {
-        case DARWIN_SANDBOX_APPLY_PROFILE: return darwin_sandbox_apply(task, args[2]);
+        case DARWIN_SANDBOX_APPLY_PROFILE: sres = darwin_sandbox_apply(task, args[2]); break;
         case DARWIN_SANDBOX_APPLY_BUILTIN: case DARWIN_SANDBOX_QUERY_BUILTIN:
-            return darwin_sandbox_builtin(task, darwin, args[2], args[1] == DARWIN_SANDBOX_APPLY_BUILTIN);
-        case DARWIN_SANDBOX_CHECK: return darwin_sandbox_check(task, args[2]);
-        case DARWIN_SANDBOX_REFERENCE_RETAIN: return darwin_sandbox_reference_retain(task, args[2]);
-        case DARWIN_SANDBOX_REFERENCE_RELEASE: return darwin_sandbox_reference_release(task, args[2]);
+            sres = darwin_sandbox_builtin(task, darwin, args[2], args[1] == DARWIN_SANDBOX_APPLY_BUILTIN); break;
+        case DARWIN_SANDBOX_CHECK: sres = darwin_sandbox_check(task, args[2]); break;
+        case DARWIN_SANDBOX_REFERENCE_RETAIN: sres = darwin_sandbox_reference_retain(task, args[2]); break;
+        case DARWIN_SANDBOX_REFERENCE_RELEASE: sres = darwin_sandbox_reference_release(task, args[2]); break;
         case DARWIN_SANDBOX_EXTENSION_ISSUE: case DARWIN_SANDBOX_EXTENSION_CONSUME:
-        case DARWIN_SANDBOX_EXTENSION_RELEASE: return darwin_container_extension(task, darwin, args[1], args[2]);
-        case DARWIN_SANDBOX_REGISTER_APP_CONTAINER: return darwin_register_app_container(task, args[2]);
-        case DARWIN_SANDBOX_SET_STORAGE_LABEL: return darwin_rootless_storage(task, args[2]);
-        default: return -LINUX_ENOSYS;
+        case DARWIN_SANDBOX_EXTENSION_RELEASE: sres = darwin_container_extension(task, darwin, args[1], args[2]); break;
+        case DARWIN_SANDBOX_REGISTER_APP_CONTAINER: sres = darwin_register_app_container(task, args[2]); break;
+        case DARWIN_SANDBOX_SET_STORAGE_LABEL: sres = darwin_rootless_storage(task, args[2]); break;
+        default: sres = -LINUX_ENOSYS; break;
         }
+        if (darwin && darwin->trace_stderr && darwin->service_trace_enabled &&
+            darwin->service_trace_enabled()) {
+            char sb[96];
+            int sn = snprintf(sb, sizeof(sb), "vmia darwin-sandbox call=%llu ret=%d\n",
+                              (unsigned long long)args[1], sres);
+            if (sn > 0) darwin->trace_stderr(sb, (size_t)sn);
+        }
+        return sres;
     }
     if (!strcmp(policy, "AMFI") && args[1] == 90) {
         struct { uint64_t input_flags, output_ptr; } req;

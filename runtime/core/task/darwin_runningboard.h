@@ -18,4 +18,10 @@ size_t darwin_runningboard_handle_xpc(struct KernelTask *task,
                                       const void *xpc_in, size_t xpc_len,
                                       void *out_buf, size_t out_cap);
 
+size_t darwin_secinitd_handle_xpc(struct KernelTask *task,
+                                  const DarwinHost *darwin,
+                                  const char *home,
+                                  const void *xpc_in, size_t xpc_len,
+                                  void *out_buf, size_t out_cap);
+
 #endif

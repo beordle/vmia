@@ -758,7 +758,7 @@ static int portable_map_shared_cache(GuestMemory *memory, const CacheFile *files
     }
 
     *base = (uint64_t)chosen;
-    if (protected_code) *protected_code = 0;
+    if (protected_code) *protected_code = 1;
     free(segs);
     return 0;
 }

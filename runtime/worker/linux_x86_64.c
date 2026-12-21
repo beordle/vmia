@@ -841,6 +841,67 @@ static const DarwinHost *linux_darwin_host(void) {
     }
     return &resolved;
 }
+
+typedef struct {
+    int active;
+    int platform_exec;
+    int identity_verified;
+    uint32_t build_platform;
+    uint32_t release_policy;
+    uint8_t has_cdhash;
+    uint8_t cdhash[20];
+    char identity[128];
+    char team_id[32];
+    void *der_ent;
+    uint32_t der_size;
+    void *xml_ent;
+    uint32_t xml_size;
+} LinuxDarwinExecInfo;
+
+static void linux_capture_darwin_exec(LinuxDarwinExecInfo *info, KernelProgram *prog) {
+    memset(info, 0, sizeof(*info));
+    if (!prog || !prog->darwin_macho) return;
+    kernel_program_verify_darwin_signer_cached(prog, &worker.instance.instance);
+    const DarwinExecutable *sig = &prog->darwin_executable;
+    const char *p = prog->exec.program;
+    int is_sys_path = p && (strncmp(p, "/System/", 8) == 0 || strncmp(p, "/usr/", 5) == 0 ||
+                            strncmp(p, "/bin/", 5) == 0 || strncmp(p, "/sbin/", 6) == 0);
+    if (sig->has_cdhash && (prog->darwin_identity_verified || is_sys_path))
+        prog->darwin_platform_exec = 1;
+    info->active = 1;
+    info->platform_exec = prog->darwin_platform_exec;
+    info->identity_verified = prog->darwin_identity_verified || prog->darwin_platform_exec;
+    info->build_platform = sig->build_platform;
+    info->release_policy = prog->exec.darwin_release_policy;
+    info->has_cdhash = sig->has_cdhash;
+    if (sig->has_cdhash) memcpy(info->cdhash, sig->cdhash, sizeof(info->cdhash));
+    snprintf(info->identity, sizeof(info->identity), "%s", sig->identity);
+    snprintf(info->team_id, sizeof(info->team_id), "%s", sig->team_id);
+    if (info->platform_exec && prog->exec.contents.data) {
+        // Portable Linux host has no Seatbelt kernel policy (darwin_sandbox_schema == 0),
+        // so only expose non-sandboxed entitlements unless secinitd/Seatbelt is active.
+        (void)sig;
+    }
+}
+
+static void linux_apply_darwin_exec(KernelProcess *process, LinuxDarwinExecInfo *info) {
+    if (!info) return;
+    if (info->active) {
+        kernel_ptable_finish_darwin_exec(
+            kernel_cred_table(process), process->pid, info->release_policy,
+            info->der_ent, info->der_size, info->xml_ent, info->xml_size,
+            info->has_cdhash ? info->cdhash : NULL,
+            info->identity[0] ? info->identity : NULL,
+            info->team_id[0] ? info->team_id : NULL,
+            info->identity_verified, info->build_platform);
+        if (info->platform_exec)
+            kernel_darwin_set_platform_code(process, DARWIN_PLATFORM_CODE_VERIFIED);
+        kernel_ptable_darwin_responsibility_on_exec(kernel_cred_table(process), process->pid, 0);
+    }
+    free(info->der_ent);
+    free(info->xml_ent);
+    memset(info, 0, sizeof(*info));
+}
 #endif
 
 // HostMem.map_file: shmat's mapping of a System V segment's file.
@@ -1565,6 +1626,10 @@ static int load_program(void *context, KernelInprocessChild *child, void *progra
     WorkerProcess *self = child->host;
     self->current_program = *(LinuxPreparedProgram *)program;
     WorkerThread *first = &self->main_thread;
+#if defined(__aarch64__)
+    LinuxDarwinExecInfo dinfo;
+    linux_capture_darwin_exec(&dinfo, &self->current_program.program);
+#endif
     int error = linux_program_install(&self->space, &worker.instance.instance, &self->current_program,
                                       &worker.cpu_aux, &first->start_program);
     if (!error) {
@@ -1577,8 +1642,14 @@ static int load_program(void *context, KernelInprocessChild *child, void *progra
             &self->process, &first->task, linux_darwin_host(), first->start_program.darwin_macho,
             self->current_program.program.exec.envp, self->current_program.program.exec.envc,
             NULL, NULL, 0);
+        linux_apply_darwin_exec(&self->process, &dinfo);
 #endif
         first->start = &first->start_program;
+    } else {
+#if defined(__aarch64__)
+        free(dinfo.der_ent);
+        free(dinfo.xml_ent);
+#endif
     }
     return error;
 }
@@ -1689,9 +1760,19 @@ static int exec_replace(void *context, KernelTask *task, KernelProgram *program)
     self->current_program = (LinuxPreparedProgram){.program = *program};
     *program = (KernelProgram){0};
     LinuxProgram start;
+#if defined(__aarch64__)
+    LinuxDarwinExecInfo dinfo;
+    linux_capture_darwin_exec(&dinfo, &self->current_program.program);
+#endif
     int error = linux_program_install(&self->space, &worker.instance.instance, &self->current_program, &worker.cpu_aux,
                                       &start);
-    if (error) return error;
+    if (error) {
+#if defined(__aarch64__)
+        free(dinfo.der_ent);
+        free(dinfo.xml_ent);
+#endif
+        return error;
+    }
     if (self->process.machine == GUEST_AARCH64)
         self->process.vdso_sigreturn = start.vdso ? guest_vdso_arm64_sigreturn((GuestAddress){start.vdso}).value : 0;
 #if defined(__aarch64__)
@@ -1699,6 +1780,7 @@ static int exec_replace(void *context, KernelTask *task, KernelProgram *program)
         &self->process, task, linux_darwin_host(), start.darwin_macho,
         self->current_program.program.exec.envp, self->current_program.program.exec.envc,
         NULL, NULL, 0);
+    linux_apply_darwin_exec(&self->process, &dinfo);
 #endif
     set_process_info(self);
     worker.engine->start(thread, &start, task->regs);
@@ -3526,6 +3608,10 @@ static void start_record(WorkerProcess *self, const LinuxZygoteStart *start, Lin
     if (!error) error = kernel_program_prepare_darwin(&self->kernel_files, &prepared->program);
 #endif
     kernel_current = task; // the credentials and AT_SECURE the auxiliary vector shows
+#if defined(__aarch64__)
+    LinuxDarwinExecInfo dinfo = {0};
+    if (!error) linux_capture_darwin_exec(&dinfo, &prepared->program);
+#endif
     if (!error)
         error = linux_program_install(&self->space, &worker.instance.instance, prepared, &worker.cpu_aux, program);
     if (!error && self->process.machine == GUEST_AARCH64) {
@@ -3535,6 +3621,12 @@ static void start_record(WorkerProcess *self, const LinuxZygoteStart *start, Lin
         self->process.darwin.active = program->darwin_macho ? 1u : 0u;
         if (program->darwin_macho)
             kernel_darwin_set_env_meta(&self->process.darwin, prepared->program.exec.envp, prepared->program.exec.envc);
+        linux_apply_darwin_exec(&self->process, &dinfo);
+#endif
+    } else {
+#if defined(__aarch64__)
+        free(dinfo.der_ent);
+        free(dinfo.xml_ent);
 #endif
     }
     kernel_current = NULL;
@@ -3589,6 +3681,10 @@ static void start_spawn(WorkerProcess *self, const LinuxZygoteStart *start, Linu
     if (!error) {
         kernel_process_show(&self->process, &prepared->program.exec);
         kernel_task_name_after(task, &prepared->program.exec);
+#if defined(__aarch64__)
+        LinuxDarwinExecInfo dinfo;
+        linux_capture_darwin_exec(&dinfo, &prepared->program);
+#endif
         error = linux_program_install(&self->space, &worker.instance.instance, prepared, &worker.cpu_aux, program);
         if (!error && self->process.machine == GUEST_AARCH64) {
             self->process.vdso_sigreturn =
@@ -3598,10 +3694,16 @@ static void start_spawn(WorkerProcess *self, const LinuxZygoteStart *start, Linu
                 &self->process, task, linux_darwin_host(), program->darwin_macho,
                 prepared->program.exec.envp, prepared->program.exec.envc,
                 NULL, NULL, 0);
+            linux_apply_darwin_exec(&self->process, &dinfo);
             if (program->darwin_macho && debug_option("darwin-virtual-frame"))
                 kernel_darwin_windowserver_set_dump_path(debug_option("darwin-virtual-frame"));
             if (program->darwin_macho && debug_option("darwin-virtual-events"))
                 kernel_darwin_windowserver_script_events(debug_option("darwin-virtual-events"));
+#endif
+        } else {
+#if defined(__aarch64__)
+            free(dinfo.der_ent);
+            free(dinfo.xml_ent);
 #endif
         }
     }
@@ -4104,8 +4206,16 @@ int instance_run(const RunSpec *spec) {
         }
         kernel_process_show(&self->process, &prepared->program.exec);
         kernel_task_name_after(&self->main_thread.task, &prepared->program.exec);
+#if defined(__aarch64__)
+        LinuxDarwinExecInfo dinfo;
+        linux_capture_darwin_exec(&dinfo, &prepared->program);
+#endif
         if ((error = linux_program_install(&self->space, &worker.instance.instance, prepared,
                                            &worker.cpu_aux, &program))) {
+#if defined(__aarch64__)
+            free(dinfo.der_ent);
+            free(dinfo.xml_ent);
+#endif
             fprintf(stderr, "vmia: cannot load %s: %s\n", path, strerror(-error));
             _exit(EXIT_WORKER_FAILURE);
         }
@@ -4121,6 +4231,7 @@ int instance_run(const RunSpec *spec) {
                 &self->process, &self->main_thread.task, linux_darwin_host(), program.darwin_macho,
                 prepared->program.exec.envp, prepared->program.exec.envc,
                 processes(), &worker.instance.wake, 1);
+            linux_apply_darwin_exec(&self->process, &dinfo);
             if (program.darwin_macho && debug_option("darwin-virtual-frame"))
                 kernel_darwin_windowserver_set_dump_path(debug_option("darwin-virtual-frame"));
             if (program.darwin_macho && debug_option("darwin-virtual-events"))

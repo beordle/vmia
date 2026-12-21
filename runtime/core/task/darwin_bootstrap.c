@@ -440,6 +440,7 @@ static int darwin_builtin_xpc_rpc(KernelTask *task, const DarwinHost *darwin, Da
     else free(xpc_out);
     if (server->kind == DARWIN_PORT_LIBINFO || server->kind == DARWIN_PORT_LSD ||
         server->kind == DARWIN_PORT_RUNNINGBOARD ||
+        server->kind == DARWIN_PORT_SECINITD ||
         ((server->kind == DARWIN_PORT_CFPREFSD || server->kind == DARWIN_PORT_TRUSTD) && variant)) {
         // System daemons run as root (uid=0, euid=0, pid=1), checked by privileged XPC pipes.
         uint32_t root_audit[8] = {UINT32_MAX, 0, 0, 0, 0, 1, 0, 1};
@@ -497,6 +498,23 @@ int darwin_runningboard_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPo
     return darwin_builtin_xpc_rpc(task, darwin, server, send_address, receive_address, sent,
                                   capacity, bits, options, id, local, timeout_arg,
                                   darwin_runningboard_xpc_adapter, (void *)darwin);
+}
+
+static size_t darwin_secinitd_xpc_adapter(KernelTask *task, void *handler_ctx, uint8_t variant,
+                                          const char *home, const void *xpc_in, size_t xpc_len,
+                                          void *out_buf, size_t out_cap) {
+    (void)variant;
+    return darwin_secinitd_handle_xpc(task, (const DarwinHost *)handler_ctx, home,
+                                      xpc_in, xpc_len, out_buf, out_cap);
+}
+
+int darwin_secinitd_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPort *server,
+                        uint64_t send_address, uint64_t receive_address,
+                        uint32_t sent, uint32_t capacity, uint32_t bits,
+                        uint32_t options, uint32_t id, uint32_t local, uint32_t timeout_arg) {
+    return darwin_builtin_xpc_rpc(task, darwin, server, send_address, receive_address, sent,
+                                  capacity, bits, options, id, local, timeout_arg,
+                                  darwin_secinitd_xpc_adapter, (void *)darwin);
 }
 
 static size_t darwin_pasteboard_xpc_adapter(KernelTask *task, void *handler_ctx, uint8_t variant,
@@ -1203,6 +1221,7 @@ int darwin_bootstrap_rpc(KernelTask *task, const DarwinHost *darwin,
         {"com.apple.trustd", ROUTE_BOTH, DARWIN_PORT_TRUSTD, 1u, NULL},
         {"com.apple.trustd.agent", ROUTE_BOTH, DARWIN_PORT_TRUSTD, 0u, NULL},
         {"com.apple.runningboard", ROUTE_BOTH, DARWIN_PORT_RUNNINGBOARD, 1u, NULL},
+        {"com.apple.secinitd", ROUTE_BOTH, DARWIN_PORT_SECINITD, 1u, NULL},
         {"com.apple.hiservices-xpcservice", ROUTE_XPC, DARWIN_PORT_XPC_STUB, 0u, NULL},
         {"com.apple.coreservices.launchservicesd", ROUTE_BOTH | ROUTE_FALLBACK_NO_HOST_GFX, DARWIN_PORT_LSD, DARWIN_LSD_LAUNCHSERVICESD, NULL},
         {"com.apple.windowserver.active", ROUTE_MACH | ROUTE_FALLBACK_NO_HOST_GFX, 0, 0, darwin_windowserver_port},

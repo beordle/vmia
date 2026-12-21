@@ -3,6 +3,7 @@
 #include "core/task/darwin_internal.h"
 #include "core/task/darwin_syscall.h"
 #include "core/task/darwin_xpc.h"
+#include "core/task/sys_cred.h"
 #include "core/task/task.h"
 
 #include <stdatomic.h>
@@ -220,5 +221,63 @@ size_t darwin_runningboard_handle_xpc(KernelTask *task, const DarwinHost *darwin
         darwin_xpc_end_container(&xw, root, 0u);
     }
 
+    return xw.overflow ? 0 : xw.pos;
+}
+
+size_t darwin_secinitd_handle_xpc(KernelTask *task, const DarwinHost *darwin,
+                                  const char *home, const void *xpc_in, size_t xpc_len,
+                                  void *out_buf, size_t out_cap) {
+    uint32_t count = 0;
+    size_t pos = 0, end = 0;
+    if (!darwin_xpc_begin_read_root(xpc_in, xpc_len, &count, &pos, &end)) return 0;
+
+    const unsigned char *data = (const unsigned char *)xpc_in;
+    char req_home[256] = {0};
+    for (uint32_t i = 0; i < count; ++i) {
+        const char *key = darwin_xpc_read_key(data, end, &pos);
+        if (!key) break;
+        if (strcmp(key, "SECINITD_REGISTRATION_MESSAGE_CFFIXED_USER_HOME") == 0) {
+            if (!darwin_xpc_read_string(data, end, &pos, req_home, sizeof(req_home))) break;
+        } else {
+            if (!darwin_xpc_skip_value(data, end, &pos, 0)) break;
+        }
+    }
+
+    const char *container_path = req_home[0] ? req_home : (home && home[0] ? home : "/Users/root");
+    char container_id[128] = "com.apple.app";
+    if (task && task->process) {
+        KernelDarwinEntitlements ent = {0};
+        if (kernel_ptable_darwin_signature(kernel_cred_table(task->process), task->process->pid,
+                                           task->process->pid, 0, NULL, &ent,
+                                           KERNEL_DARWIN_SIGNING_METADATA) == 0 &&
+            ent.identity[0]) {
+            snprintf(container_id, sizeof(container_id), "%s", ent.identity);
+        } else if (task->comm[0]) {
+            snprintf(container_id, sizeof(container_id), "com.apple.%s", task->comm);
+        }
+    }
+
+    if (darwin && darwin->trace_stderr && darwin->service_trace_enabled &&
+        darwin->service_trace_enabled()) {
+        char trace[256];
+        int tn = snprintf(trace, sizeof(trace), "vmia darwin-secinitd pid=%d id=%s path=%s\n",
+                          task && task->process ? task->process->pid : 0, container_id, container_path);
+        if (tn > 0) darwin->trace_stderr(trace, (size_t)tn);
+    }
+
+    static const unsigned char kDummyProfile[16] = {0};
+    DarwinXpcWriter xw = {.buf = (unsigned char *)out_buf, .cap = out_cap};
+    darwin_xpc_write_header(&xw);
+    size_t root = darwin_xpc_begin_container(&xw, DARWIN_XPC_DICTIONARY, 8u);
+    darwin_xpc_write_kv_i64(&xw, "SECINITD_REPLY_MESSAGE_VERSION_NUMBER_KEY", 2);
+    darwin_xpc_write_kv_str(&xw, "SECINITD_REPLY_MESSAGE_CONTAINER_ID_KEY", container_id);
+    darwin_xpc_write_kv_str(&xw, "SECINITD_REPLY_MESSAGE_CONTAINER_ROOT_PATH_KEY", container_path);
+    darwin_xpc_write_kv_str(&xw, "SECINITD_REPLY_MESSAGE_CONTAINER_ROOT_EXTENSION_KEY", "");
+    darwin_xpc_write_kv_data(&xw, "SECINITD_REPLY_MESSAGE_SANDBOX_PROFILE_DATA_KEY",
+                             kDummyProfile, sizeof(kDummyProfile));
+    darwin_xpc_write_kv_u64(&xw, "SECINITD_REPLY_MESSAGE_QTN_PROC_FLAGS_KEY", 0u);
+    darwin_xpc_write_kv_bool(&xw, "SECINITD_REPLY_MESSAGE_REQUIRES_MIGRATION_KEY", 0);
+    darwin_xpc_write_kv_empty_array(&xw, "SECINITD_REPLY_MESSAGE_TOKENS_KEY");
+    darwin_xpc_end_container(&xw, root, 8u);
     return xw.overflow ? 0 : xw.pos;
 }
