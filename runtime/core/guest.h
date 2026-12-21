@@ -118,6 +118,7 @@ typedef struct GuestMemory {
     struct MmGapNode *region_root;
     struct MmRegionRefs *region_refs;
     uint64_t region_tail;
+    uint64_t region_gen; // bumped on every tree edit; validates cached GuestRegion* pointers under MM lock
     unsigned regions_indexed;
     // Set before installing the first mapping if another writer can
     // mutate flat storage outside MM. Survives storage disposal.
@@ -394,6 +395,19 @@ int guest_copy_string_vector(const GuestMemory *memory, uint64_t address, size_t
 unsigned linux_trace_parse(const char *setting);
 void linux_trace_set_mask(unsigned mask);
 unsigned linux_trace_mask(void);
+// --debug syscall-stats=SECONDS (the worker's switch): each thread counts its system calls and the
+// time they took, by number, and every `period_ns` says so on stderr, one line for the period
+// (linux_syscall_stats_note), and once more as it goes (INT64_MAX: only then). 0, the default:
+// none. Set before any guest thread runs.
+void linux_syscall_stats_set(int64_t period_ns);
+int64_t linux_syscall_stats_period(void);
+struct KernelTask;
+// A call of `task` that took `ns` ended (not one that parked: its run again ends it).
+void linux_syscall_stats_note(struct KernelTask *task, GuestMachine machine, uint64_t number, int64_t ns);
+void linux_syscall_stats_release(struct KernelTask *task); // as the thread goes
+// A call of `task` waiting for its process's address-space lock (counted from 1 us).
+int64_t linux_syscall_stats_mm_wait_begin(const struct KernelTask *task);
+void linux_syscall_stats_mm_wait_end(struct KernelTask *task, int64_t began);
 // The effective uid and gid of the thread whose system call runs now (core/task/sys_cred.h).
 uint32_t guest_effective_uid(void);
 uint32_t guest_effective_gid(void);

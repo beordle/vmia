@@ -498,7 +498,7 @@ static int exec_region(X86ShadowSpace *engine, uint64_t guest_rip, size_t *avail
             guest_rip - engine->last_region_ptr->start.value < engine->last_region_ptr->size) {
             r = engine->last_region_ptr;
         } else {
-            r = guest_region_holding(mem, guest_rip);
+            r = guest_region_find(mem, guest_rip);
             if (!r) return 0;
             engine->last_region_gen = mem->region_gen;
             engine->last_region_ptr = r;
