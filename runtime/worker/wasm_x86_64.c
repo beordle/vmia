@@ -2843,7 +2843,6 @@ static const IrInterpCode *block_at(WasmProcess *self, IrCache *c, uint64_t pc, 
 // (A write makes the memory the process's own first, guest_memory_prefix: where there is no memory
 // for that, the access the mapping allows fails as one of memory gone, SIGBUS.)
 static int memory_read(void *ctx, uint64_t addr, void *out, size_t size) {
-    SpaceMmGuard lk = space_mm_lock(kernel_current, KSYS_LOCK_MM_READ);
     const GuestMemory *memory = &((WasmProcess *)ctx)->space.memory;
     void *held = wasm_memory_hold(&((WasmProcess *)ctx)->process);
     int fault = nommu_x86_access_fault(memory, addr, size, GUEST_READ);
@@ -2856,7 +2855,6 @@ static int memory_read(void *ctx, uint64_t addr, void *out, size_t size) {
 }
 
 static int memory_write(void *ctx, uint64_t addr, const void *in, size_t size) {
-    SpaceMmGuard lk = space_mm_lock(kernel_current, KSYS_LOCK_MM_WRITE);
     WasmProcess *self = (WasmProcess *)ctx;
     const GuestMemory *memory = &self->space.memory;
     void *held = wasm_memory_hold(&self->process);
