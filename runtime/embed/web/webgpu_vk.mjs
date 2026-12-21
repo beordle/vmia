@@ -4682,6 +4682,15 @@ export class WebGPUVk {
           }
           this.#bindVertexBuffer(i, b, baseOff + stepOff, vm);
         }
+        if (p.extraVbCopies?.length) {
+          for (const ec of p.extraVbCopies) {
+            const vb = vertexBufIds[ec.srcSlot];
+            const id = typeof vb === 'object' && vb !== null ? vb.id : vb;
+            const off = typeof vb === 'object' && vb !== null ? (vb.offset || 0) : 0;
+            const b = this.#buffers.get(id);
+            if (b) this.#bindVertexBuffer(ec.dstSlot, b, off + ec.extraOffset, p.vbMeta?.[ec.dstSlot]);
+          }
+        }
         this.#ensureOccQueryActive();
         this.#activePass.draw(6, vertexCount, 0, firstVertex);
       }
