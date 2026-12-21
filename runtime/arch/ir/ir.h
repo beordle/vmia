@@ -223,8 +223,18 @@ typedef enum {
     IR_SIMD_SQRT, IR_SIMD_DOT, IR_SIMD_FROM_INT, IR_SIMD_TO_INT, IR_SIMD_RESIZE,
     IR_SIMD_MIN, IR_SIMD_MAX, IR_SIMD_CMP, IR_SIMD_FLAGS,
     IR_SIMD_SHUFFLE, IR_SIMD_SWIZZLE, IR_SIMD_BLEND, IR_SIMD_MOVEMASK,
-    IR_SIMD_FMA, IR_SIMD_AES, IR_SIMD_CLMUL, IR_SIMD_CRC32,
+    IR_SIMD_FMA, IR_SIMD_AES, IR_SIMD_CLMUL, IR_SIMD_CRC32, IR_SIMD_SHA256,
 } IrSimdOp;
+
+// IR_SIMD_SHA256: one step of SHA-256 on 32-bit lanes, lane 0 in the low bytes, as the Arm ARM
+// defines its instructions (no guard: the result is exact). d is the slot `dst` (read and written),
+// n is `lhs`, m is `src`.
+//   HASH:  four rounds on the state {a,b,c,d} = d, {e,f,g,h} = n (lane 0 = a, e) with the four words
+//          W[i] + K[i] of m; the new {a,b,c,d} (SHA256H)
+//   HASH2: the same four rounds with {a,b,c,d} = n, {e,f,g,h} = d; the new {e,f,g,h} (SHA256H2)
+//   SU0:   d[i] + sigma0({d1,d2,d3,n0}[i])                                       (SHA256SU0)
+//   SU1:   the message schedule's next four words from d, n and m                (SHA256SU1)
+enum { IR_SHA256_HASH, IR_SHA256_HASH2, IR_SHA256_SU0, IR_SHA256_SU1 };
 
 typedef struct IrSimdCall {
     IrSimdOp op;
@@ -245,6 +255,7 @@ typedef struct IrSimdCall {
     uint8_t blend_shift; // log2 of mask lane width in bytes (or CRC32 data size log2: 0..3)
     uint8_t fma_order, fma_kind; // FMA: 0=132, 1=213, 2=231; kind: 0=madd,1=msub,2=nmadd,3=nmsub,4=maddsub,5=msubadd
     uint8_t aes_kind, clmul_imm; // AES: 0=enc,1=enclast,2=dec,3=declast,4=imc; CLMUL: imm8
+    uint8_t sha_kind; // SHA256: IR_SHA256_*
     // Three-operand forms (AArch64's Vd = Vn op Vm): the first operand's slot. A two-operand front end
     // (x86: dst op= src) sets it to dst.
     uint32_t lhs;
@@ -259,8 +270,9 @@ typedef struct IrSimdCall {
 
 // Whether a lowering uses a field above that a back end which predates it does not read
 // (lhs other than dst, rhs_zero, half, control2): such a back end calls the helper instead.
+// IR_SIMD_SHA256 always reads lhs: a back end that does not know the op calls the helper.
 static inline int ir_simd_call_extended(const IrSimdCall *c) {
-    return c->lhs != c->dst || c->rhs_zero || c->half || c->mask2;
+    return c->lhs != c->dst || c->rhs_zero || c->half || c->mask2 || c->op == IR_SIMD_SHA256;
 }
 
 // The guest state's layout, as its front end defines it.

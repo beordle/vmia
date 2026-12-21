@@ -205,6 +205,51 @@ surfaceflinger 的 helper 调用从约 6.5 亿次降到约 4.7 亿次，剩下�
 - 只在 Linux x86-64 上跑过（B2）；wasm 的 AArch64 worker 和 Windows ARM64、macOS 的 IR 路径
   链接了同一个 `advsimd.c`，只编译过或没编译过；改动之后 ReDroid 没有重新开机。
 
+### AArch64 的 SHA-256 指令：`IR_SIMD_SHA256`
+
+ReDroid 里 system_server 装 APK（验签名）时，`aarch64_simd_op` 约 5.87 亿次调用几乎都是
+`SHA256H`/`SHA256H2`/`SHA256SU0`/`SHA256SU1`。它们没有舍入和标志，结果只由三个向量寄存器决定，
+所以和 AES、PCLMULQDQ 一样接到 `IrSimdCall` 上，不加 IR 操作、不加守卫：
+
+- **`ir.h`**：新的 `IR_SIMD_SHA256`，`sha_kind` 是 `IR_SHA256_HASH`/`HASH2`/`SU0`/`SU1`，语义照 Arm ARM
+  写在枚举旁（d 是 `dst`，读也写；n 是 `lhs`；m 是 `src`）。`ir_simd_call_extended` 对它总是真：
+  不认识它的后端（wasm.c，以及以后的）照常调 helper。
+- **AArch64 前端**（`arch/aarch64/cpu_state.c` 的 `simd_call`）：三寄存器 SHA 的 opcode 4..6 和
+  两寄存器 SHA 的 opcode 2。SHA1 的六条没有接：Intel 的 `SHA1RNDS4` 自己加 K、要 E 预先加进 W、
+  通道顺序相反，`SHA1MSG1`/`MSG2` 也只做 Arm 的一部分，换算不是一两条指令；profile 里也不显著。
+- **x86-64 宿主**（`emit_x86_64.c` 的 `emit_x64_sha256`）：CPUID 叶 7 的 EBX 第 29 位
+  （`X64_FEAT_SHA`，不需要 OS 的状态位）且有 SSSE3 时生成，否则调 helper。只用 XMM0..XMM3。
+  - `SHA256SU0` 就是 `SHA256MSG1`。
+  - `SHA256SU1` = `SHA256MSG2(d + {n1,n2,n3,m0}, m)`：`PALIGNR` 取 `{n1,n2,n3,m0}`，`PADDD` 加 d。
+    MSG2 只读源的高两个通道，后两个结果用前两个结果的 sigma1，和 Arm 的定义一样。
+  - `SHA256H`/`H2`：Arm 的一半状态是 `{a,b,c,d}`、`{e,f,g,h}`（通道 0 是 a、e），一条指令四轮；
+    `SHA256RNDS2` 的源是 `{f,e,b,a}`（ABEF，通道 0 是 f），目的是 `{h,g,d,c}`（CDGH），XMM0 低两个
+    通道是两轮的 W+K，结果是新的 ABEF，而旧的 ABEF 正是新的 CDGH。所以：两次 `SHUFPS`（0x11、0xBB）
+    把 Arm 的两半变成 ABEF、CDGH，`RNDS2`，`PSHUFD` 0x0E 把 W+K 的第 3、4 个移到低位，两半交换
+    再 `RNDS2`，最后一次 `SHUFPS` 取回 `{a,b,c,d}`（H，0xBB）或 `{e,f,g,h}`（H2，0x11）。两边的轮函数
+    都是 FIPS 180-4 的 Ch、Maj、Σ0、Σ1，W+K 都在外面加好，结果逐位相同。`H` 和 `H2` 各算一遍同样的
+    四轮（Arm 的指令本来如此），没有把相邻的一对合起来。
+- **AArch64 宿主**（`emit_aarch64.c`）：`a64_host_has_sha2()`（Apple 上总有；别处按编译时的
+  `__ARM_FEATURE_SHA2`/`__ARM_FEATURE_CRYPTO`，和 `a64_host_has_crypto` 一样保守）时生成同一条指令
+  （`aarch64_asm.h` 的 `a64_vsha256h`/`h2`/`su0`/`su1`，编码和汇编器的逐字相同），只用 v0..v2；
+  `a64_call_is_pure_inline_simd` 也认它。这台机器是 x86-64：只编译过（检查 B、D、G），没有运行。
+
+检验：`irjit-aarch64-simd` 原来就遍历这四条指令（Rd 0、Rn 1、Rm 0..31，八组输入），现在它们走
+新路径，整个编码空间仍对 `qemu-aarch64` 逐位相同，存的摘要不变（`407a03edbf2fc777`）；已知答案里
+加了用这四条指令（intrinsics，循环里由编译器分配寄存器，碰到 v8 以上未钉住的寄存器）算 SHA-256：
+"abc" 对 FIPS 180-4 的摘要，4 KiB 数据从 13 个起始状态对同一程序里的 C 实现。故意把 H 的最后一个
+`SHUFPS` 写错（0xBB 改 0xBE）或把 SU1 的 `PALIGNR` 改成 8 时，已知答案和编码空间的摘要都不对。
+`tests/arch/ir_jit_cross_arch.sh` 通过；检查 A、B、C、D、E、G、X 通过（X 的 `test_ir_diff` 要
+AArch64 宿主，跳过了）。没有 SHA 扩展的 x86-64 宿主上走的是原来的 helper，这里没法关掉 CPUID 位
+单独跑。
+
+微基准（这台 4 核虚拟机，Intel Xeon 2.30GHz，有 SHA-NI；`vmia run --root /`，交错）：
+寄存器上 `SHA256H`/`H2`/两对 `SU0`+`SU1` 的循环 2000 万次（1.2 亿条 SHA 指令）：之前 1.41 s、1.29 s
+（另一次三轮 1.26、1.27、1.25 s），之后 0.19 s、0.15 s（0.16、0.17、0.16 s），约 8 倍，输出与 qemu
+相同。用 intrinsics 的 SHA-256 算 128 MiB：之前 1.66 s、1.71 s，之后 0.70 s、0.68 s；把四条 SHA
+指令换成普通向量加和异或的同一个循环 0.62 s，即 SHA 指令本身从约 1.05 s 降到约 0.07 s，剩下的是
+装载、`REV32`、加 K。改动之后 ReDroid 没有重新开机量 system_server。
+
 ## 8. 验证与后续方向
 
 - **已验证**：

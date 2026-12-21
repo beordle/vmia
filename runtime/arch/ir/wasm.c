@@ -2137,6 +2137,7 @@ static int simd_call(Fn *f, const IrOp *o, uint16_t id) {
     case IR_SIMD_AES:
     case IR_SIMD_CLMUL:
     case IR_SIMD_CRC32:
+    case IR_SIMD_SHA256:
         return SIMD_NONE;
     default: break;
     }

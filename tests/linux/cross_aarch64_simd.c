@@ -15,9 +15,11 @@
 // prints each word of a
 // range with its registers instead, to find which word differs. Before that, a few known answers
 // are checked against values worked out by hand (UADDLV and SHLL, the words Android's
-// ipconfigstore and surfaceflinger died on; saturation's QC; FPSR's flags; AES's S-box); the
-// program exits 1 when one is wrong.
+// ipconfigstore and surfaceflinger died on; saturation's QC; FPSR's flags; AES's S-box; SHA-256
+// of "abc" and of 4 KiB, with the SHA256 instructions in a loop); the program exits 1 when one is
+// wrong.
 #define _GNU_SOURCE
+#include <arm_neon.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <stdint.h>
@@ -366,6 +368,93 @@ static int check_known(void) {
     return bad;
 }
 
+// SHA-256 with SHA256H, SHA256H2, SHA256SU0 and SHA256SU1 (which a back end may run as the host's
+// own instructions, IrSimdCall's IR_SIMD_SHA256) in a loop the compiler lays out, so that they meet
+// other registers than the words above (Rd 0, Rn 1), against FIPS 180-4's "abc" and against the
+// same rounds in C over 4 KiB of varied data, hashed from 13 starting states.
+static const uint32_t sha256_k[64] = {
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
+
+__attribute__((target("sha2"))) static void sha256_blocks_insn(uint32_t st[8], const unsigned char *p, size_t n) {
+    uint32x4_t abcd = vld1q_u32(st), efgh = vld1q_u32(st + 4);
+    for (; n--; p += 64) {
+        uint32x4_t w[4], abcd0 = abcd, efgh0 = efgh;
+        for (int i = 0; i < 4; ++i) w[i] = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + 16 * i)));
+        for (int r = 0; r < 16; ++r) {
+            uint32x4_t wk = vaddq_u32(w[r & 3], vld1q_u32(sha256_k + 4 * r)), old = abcd;
+            abcd = vsha256hq_u32(abcd, efgh, wk);
+            efgh = vsha256h2q_u32(efgh, old, wk);
+            if (r < 12)
+                w[r & 3] = vsha256su1q_u32(vsha256su0q_u32(w[r & 3], w[(r + 1) & 3]), w[(r + 2) & 3], w[(r + 3) & 3]);
+        }
+        abcd = vaddq_u32(abcd, abcd0);
+        efgh = vaddq_u32(efgh, efgh0);
+    }
+    vst1q_u32(st, abcd);
+    vst1q_u32(st + 4, efgh);
+}
+
+static uint32_t ror(uint32_t x, unsigned n) { return (x >> n) | (x << (32u - n)); }
+static void sha256_blocks_c(uint32_t st[8], const unsigned char *p, size_t n) {
+    for (; n--; p += 64) {
+        uint32_t w[64], s[8];
+        for (int i = 0; i < 16; ++i)
+            w[i] = (uint32_t)p[4 * i] << 24 | (uint32_t)p[4 * i + 1] << 16 | (uint32_t)p[4 * i + 2] << 8 | p[4 * i + 3];
+        for (int i = 16; i < 64; ++i)
+            w[i] = w[i - 16] + (ror(w[i - 15], 7) ^ ror(w[i - 15], 18) ^ (w[i - 15] >> 3)) + w[i - 7] +
+                   (ror(w[i - 2], 17) ^ ror(w[i - 2], 19) ^ (w[i - 2] >> 10));
+        memcpy(s, st, sizeof s);
+        for (int i = 0; i < 64; ++i) {
+            uint32_t t1 = s[7] + (ror(s[4], 6) ^ ror(s[4], 11) ^ ror(s[4], 25)) + ((s[4] & s[5]) ^ (~s[4] & s[6])) +
+                          sha256_k[i] + w[i];
+            uint32_t t2 = (ror(s[0], 2) ^ ror(s[0], 13) ^ ror(s[0], 22)) + ((s[0] & s[1]) ^ (s[0] & s[2]) ^ (s[1] & s[2]));
+            memmove(s + 1, s, 7 * sizeof *s);
+            s[4] += t1;
+            s[0] = t1 + t2;
+        }
+        for (int i = 0; i < 8; ++i) st[i] += s[i];
+    }
+}
+
+static int check_sha256(void) {
+    static const uint32_t iv[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                                   0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
+    static const uint32_t abc[8] = {0xba7816bf, 0x8f01cfea, 0x414140de, 0x5dae2223,
+                                    0xb00361a3, 0x96177a9c, 0xb410ff61, 0xf20015ad};
+    unsigned char block[64] = {'a', 'b', 'c', 0x80};
+    block[63] = 24;
+    uint32_t st[8];
+    memcpy(st, iv, sizeof st);
+    sha256_blocks_insn(st, block, 1);
+    int bad = memcmp(st, abc, sizeof st) != 0;
+    if (bad) printf("known sha256(\"abc\"): got %08x%08x..., want ba7816bf8f01cfea...\n", st[0], st[1]);
+    static unsigned char data[4096];
+    uint64_t x = 0x243f6a8885a308d3ull;
+    for (size_t i = 0; i < sizeof data; ++i) {
+        x = x * 6364136223846793005ull + 1442695040888963407ull;
+        data[i] = (unsigned char)(x >> 56);
+    }
+    for (unsigned start = 0; start < 13; ++start) {
+        uint32_t a[8], c[8];
+        for (int i = 0; i < 8; ++i) a[i] = c[i] = iv[i] * (2u * start + 1u) + (start ? 0x9e3779b9u * (uint32_t)i : 0);
+        sha256_blocks_insn(a, data, sizeof data / 64);
+        sha256_blocks_c(c, data, sizeof data / 64);
+        if (memcmp(a, c, sizeof a)) {
+            printf("known sha256 of 4 KiB from state %u: got %08x%08x..., want %08x%08x...\n", start, a[0], a[1], c[0],
+                   c[1]);
+            bad = 1;
+        }
+    }
+    return bad;
+}
+
 int main(int argc, char **argv) {
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
@@ -374,7 +463,7 @@ int main(int argc, char **argv) {
     sa.sa_flags = SA_NODEFER;
     sigaction(SIGILL, &sa, 0);
 
-    int bad = check_known();
+    int bad = check_known() | check_sha256();
     printf("known answers: %s\n", bad ? "WRONG" : "ok");
 
     slot_count = word_count();

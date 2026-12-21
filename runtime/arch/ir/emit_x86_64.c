@@ -41,6 +41,7 @@ enum {
     X64_FEAT_SSE42  = 1u << 4,
     X64_FEAT_AES    = 1u << 5,
     X64_FEAT_AVX2   = 1u << 6,
+    X64_FEAT_SHA    = 1u << 7,
 };
 
 static uint32_t g_x64_host_feats;
@@ -61,6 +62,11 @@ static uint32_t x64_host_features(void) {
         if (ecx & (1u << 19)) f |= X64_FEAT_SSE41;
         if (ecx & (1u << 20)) f |= X64_FEAT_SSE42;
         if (ecx & (1u << 25)) f |= X64_FEAT_AES;
+        if (max_leaf >= 7u) { // SHA extensions: CPUID.(EAX=7,ECX=0):EBX bit 29, no OS state to check
+            uint32_t a7 = 7u, b7 = 0, c7 = 0, d7 = 0;
+            __asm__ volatile("cpuid" : "+a"(a7), "=b"(b7), "+c"(c7), "=d"(d7));
+            if (b7 & (1u << 29)) f |= X64_FEAT_SHA;
+        }
         if (max_leaf >= 7u && (ecx & (1u << 27)) && (ecx & (1u << 28))) {
             uint32_t xcr0_lo = 0, xcr0_hi = 0;
             __asm__ volatile("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0u));
@@ -1202,6 +1208,52 @@ static int emit_x64_simd_float(X64EmitState *st, const IrBlock *block, uint32_t 
     return 1;
 }
 
+// SHA-256 (IR_SIMD_SHA256, ir.h) with the SHA extensions; XMM0..XMM3 only. Arm keeps a state
+// half as {a,b,c,d} and {e,f,g,h} (lane 0 = a) and does four rounds an instruction; SHA256RNDS2
+// takes {f,e,b,a} ("ABEF", lane 0 = f) as its source, {h,g,d,c} as its destination, W+K of two
+// rounds in XMM0's low lanes, and leaves the new ABEF in its destination; the old ABEF is then the
+// new CDGH. So four rounds are two of them, with the halves exchanged and XMM0's high lanes moved
+// down between, and one SHUFPS turns each layout into the other. The rounds are the same function
+// (Ch, Maj, Sigma0, Sigma1 of FIPS 180-4), so the result is the helper's bit for bit. SHA256MSG1
+// is SHA256SU0 as it is. SHA256MSG2 adds sigma1 of its source's high lanes (and of its own first
+// results) to its destination, which SHA256SU1 holds as d + {n1,n2,n3,m0}: one PALIGNR and PADDD.
+static void emit_x64_sha256(const X64EmitState *st, X64Buf *b, const IrSimdCall *sc) {
+    switch (sc->sha_kind) {
+    case IR_SHA256_HASH:
+    case IR_SHA256_HASH2: {
+        int h2 = sc->sha_kind == IR_SHA256_HASH2;
+        emit_x64_simd_load_q(st, b, 1, h2 ? sc->lhs : sc->dst); // {a,b,c,d}
+        emit_x64_simd_load_q(st, b, 2, h2 ? sc->dst : sc->lhs); // {e,f,g,h}
+        emit_x64_simd_load_q(st, b, 0, sc->src);                // W+K
+        x64_movdqa_rr(b, 3, 2);
+        x64_shufps(b, 3, 1, 0x11u);     // XMM3 = {f,e,b,a}: ABEF
+        x64_shufps(b, 2, 1, 0xbbu);     // XMM2 = {h,g,d,c}: CDGH
+        x64_sha_0f38(b, 0xcbu, 2, 3);   // two rounds: XMM2 = ABEF, XMM3 = CDGH
+        x64_pshufd(b, 0, 0, 0x0eu);     // W+K of rounds 3 and 4 into the low lanes
+        x64_sha_0f38(b, 0xcbu, 3, 2);   // two rounds: XMM3 = ABEF, XMM2 = CDGH
+        x64_shufps(b, 3, 2, h2 ? 0x11u : 0xbbu); // {e,f,g,h} or {a,b,c,d}
+        emit_x64_simd_store_q(st, b, sc->dst, 3);
+        return;
+    }
+    case IR_SHA256_SU0:
+        emit_x64_simd_load_q(st, b, 0, sc->dst);
+        emit_x64_simd_load_q(st, b, 1, sc->lhs);
+        x64_sha_0f38(b, 0xccu, 0, 1);
+        emit_x64_simd_store_q(st, b, sc->dst, 0);
+        return;
+    default: // IR_SHA256_SU1
+        emit_x64_simd_load_q(st, b, 0, sc->dst);
+        emit_x64_simd_load_q(st, b, 1, sc->lhs);
+        emit_x64_simd_load_q(st, b, 2, sc->src);
+        x64_movdqa_rr(b, 3, 2);
+        x64_palignr(b, 3, 1, 4u);     // {n1,n2,n3,m0}
+        x64_paddd(b, 3, 0);
+        x64_sha_0f38(b, 0xcdu, 3, 2);
+        emit_x64_simd_store_q(st, b, sc->dst, 3);
+        return;
+    }
+}
+
 static int emit_x64_try_simd_call(X64EmitState *st, const IrBlock *block, uint32_t op_idx, const IrOp *op) {
     const IrHelper *h = (const IrHelper *)(uintptr_t)op->imm;
     IrSimdCall sc;
@@ -1241,6 +1293,18 @@ static int emit_x64_try_simd_call(X64EmitState *st, const IrBlock *block, uint32
             x64_sse_0f38(b, aes_ops[sc.aes_kind], 0, 1);
         }
         emit_x64_simd_store_q(st, b, sc.dst, 0);
+        if (ty != IR_VOID) {
+            x64_mov_ri32(b, X64_RAX, 0);
+            emit_store_val_st(st, X64_RAX, op_idx);
+        }
+        return 1;
+    }
+
+    if (sc.op == IR_SIMD_SHA256) {
+        if (!(feats & X64_FEAT_SHA) || !(feats & X64_FEAT_SSSE3) || sc.sha_kind > IR_SHA256_SU1 ||
+            has_partial_vpin_overlap(st, sc.lhs, 16u))
+            return 0;
+        emit_x64_sha256(st, b, &sc);
         if (ty != IR_VOID) {
             x64_mov_ri32(b, X64_RAX, 0);
             emit_store_val_st(st, X64_RAX, op_idx);

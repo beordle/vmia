@@ -127,6 +127,24 @@ static int simd_call(uint16_t id, uint64_t a, uint64_t b, uint64_t c, IrSimdCall
     uint32_t insn = (uint32_t)a;
     unsigned q = (insn >> 30) & 1u, u = (insn >> 29) & 1u, hi = (insn >> 23) & 1u, sz = (insn >> 22) & 1u;
     unsigned rm = (insn >> 16) & 31u, rn = (insn >> 5) & 31u, rd = insn & 31u;
+    // SHA256H, SHA256H2, SHA256SU1 ("Cryptographic three-register SHA", opcode 4..6) and SHA256SU0
+    // ("Cryptographic two-register SHA", opcode 2): exact, no guard (IR_SIMD_SHA256, ir.h).
+    if ((insn & 0xffe08c00u) == 0x5e000000u || (insn & 0xfffffc00u) == 0x5e282800u) {
+        unsigned opcode = (insn >> 12) & 7u;
+        IrSimdCall v = {.op = IR_SIMD_SHA256, .dst = AARCH64_SLOT_VREG(rd), .lhs = AARCH64_SLOT_VREG(rn),
+                        .src = AARCH64_SLOT_VREG(rm)};
+        if (insn & 0x00200000u) {
+            v.sha_kind = IR_SHA256_SU0;
+            v.src = v.lhs;
+        } else if (opcode >= 4 && opcode <= 6) {
+            static const uint8_t kinds[3] = {IR_SHA256_HASH, IR_SHA256_HASH2, IR_SHA256_SU1};
+            v.sha_kind = kinds[opcode - 4];
+        } else {
+            return 0;
+        }
+        *out = v;
+        return 1;
+    }
     if (sz && !q) return 0; // .1D: unallocated for these
     IrSimdCall v = {.dst = AARCH64_SLOT_VREG(rd), .lhs = AARCH64_SLOT_VREG(rn), .src = AARCH64_SLOT_VREG(rm),
                     .control = AARCH64_SLOT_FPCR, .mask = FPCR_DEFAULTS, .expected = 0,

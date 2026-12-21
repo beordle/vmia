@@ -42,6 +42,16 @@ static inline int a64_host_has_crypto(void) {
 #endif
 }
 
+static inline int a64_host_has_sha2(void) {
+#if defined(__APPLE__) && defined(__aarch64__)
+    return 1;
+#elif defined(__aarch64__) && (defined(__ARM_FEATURE_SHA2) || defined(__ARM_FEATURE_CRYPTO))
+    return 1;
+#else
+    return 0;
+#endif
+}
+
 static inline int a64_host_has_crc32(void) {
 #if defined(__APPLE__) && defined(__aarch64__)
     return 1;
@@ -638,6 +648,19 @@ static int a64_call_is_pure_inline_simd(const IrBlock *block, const IrOp *op,
     IrSimdCall sc;
     if (!block->guest->simd_call(h->id, block->ops[op->a].imm, block->ops[op->b].imm, block->ops[op->c].imm, &sc))
         return 0;
+    if (sc.op == IR_SIMD_SHA256) {
+        if (!a64_host_has_sha2() || sc.sha_kind > IR_SHA256_SU1) return 0;
+        const uint32_t slots[3] = {sc.dst, sc.lhs, sc.src};
+        for (unsigned k = 0; k < 3u; ++k) {
+            if ((slots[k] & 15u) != 0 || (slots[k] >> 4) > 0xfffu) return 0;
+            for (unsigned p = 0; p < npinned; ++p)
+                if (slots[k] < pin_off[p] + 8u && slots[k] + 16u > pin_off[p]) return 0;
+            for (unsigned p = 0; p < nvpinned; ++p)
+                if (slots[k] < vpin_off[p] + 16u && slots[k] + 16u > vpin_off[p] && slots[k] != vpin_off[p])
+                    return 0;
+        }
+        return 1;
+    }
     if (ir_simd_call_extended(&sc)) return 0;
     if ((sc.dst & 15u) != 0 || (sc.dst >> 4) > 0xfffu || (sc.src & 15u) != 0 || (sc.src >> 4) > 0xfffu)
         return 0;
@@ -1467,15 +1490,41 @@ static int emit_a64_try_simd_call(EmitState *st, const IrBlock *block, uint32_t 
         block->ops[op->a].op != IR_CONST || block->ops[op->b].op != IR_CONST || block->ops[op->c].op != IR_CONST ||
         !block->guest->simd_call(h->id, block->ops[op->a].imm, block->ops[op->b].imm, block->ops[op->c].imm, &sc))
         return 0;
+    A64Buf *b = &st->buf;
+    IrType ty = (IrType)op->ty;
+
+    // SHA-256 (IR_SIMD_SHA256): the host's own instruction, which is the guest's; v0..v2 only.
+    if (sc.op == IR_SIMD_SHA256) {
+        const uint32_t slots[3] = {sc.dst, sc.lhs, sc.src};
+        if (!a64_host_has_sha2() || sc.sha_kind > IR_SHA256_SU1) return 0;
+        for (unsigned k = 0; k < 3u; ++k)
+            if ((slots[k] & 15u) != 0 || (slots[k] >> 4) > 0xfffu || has_partial_pin_overlap(st, slots[k], 16u) ||
+                has_partial_vpin_overlap(st, slots[k], 16u))
+                return 0;
+        emit_a64_simd_load_q(st, b, 0, sc.dst);
+        emit_a64_simd_load_q(st, b, 1, sc.lhs);
+        if (sc.sha_kind == IR_SHA256_SU0) {
+            a64_vsha256su0(b, 0, 1);
+        } else {
+            emit_a64_simd_load_q(st, b, 2, sc.src);
+            if (sc.sha_kind == IR_SHA256_HASH) a64_vsha256h(b, 0, 1, 2);
+            else if (sc.sha_kind == IR_SHA256_HASH2) a64_vsha256h2(b, 0, 1, 2);
+            else a64_vsha256su1(b, 0, 1, 2);
+        }
+        emit_a64_simd_store_q(st, b, 0, sc.dst);
+        if (ty != IR_VOID) {
+            a64_mov_imm64(b, 9, 0);
+            emit_store_val_st(st, 9, op_idx);
+        }
+        return 1;
+    }
+
     if (ir_simd_call_extended(&sc)) return 0; // the AArch64 front end's forms: not here yet
     if ((sc.dst & 15u) != 0 || (sc.dst >> 4) > 0xfffu || (sc.src & 15u) != 0 || (sc.src >> 4) > 0xfffu)
         return 0;
     if (has_partial_pin_overlap(st, sc.dst, 16u) || has_partial_pin_overlap(st, sc.src, 16u) ||
         has_partial_vpin_overlap(st, sc.dst, 16u) || has_partial_vpin_overlap(st, sc.src, 16u))
         return 0;
-
-    A64Buf *b = &st->buf;
-    IrType ty = (IrType)op->ty;
 
     if (sc.op == IR_SIMD_CRC32) {
         if (!a64_host_has_crc32() || sc.blend_shift > 3u || ((sc.src + 8u) >> 2) > 0xfffu ||

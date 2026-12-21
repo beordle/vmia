@@ -610,6 +610,34 @@ static inline void x64_pclmulqdq(X64Buf *b, unsigned dst_xmm, unsigned src_xmm, 
     x64_u8(b, imm8);
 }
 
+// PALIGNR (SSSE3): dst = bytes imm8.. of the 32-byte dst:src (src in the low half).
+static inline void x64_palignr(X64Buf *b, unsigned dst_xmm, unsigned src_xmm, uint8_t imm8) {
+    x64_u8(b, 0x66u);
+    x64_rex(b, 0, dst_xmm, 0, src_xmm, 0);
+    x64_u8(b, 0x0fu); x64_u8(b, 0x3au); x64_u8(b, 0x0fu);
+    x64_modrm_reg(b, dst_xmm, src_xmm);
+    x64_u8(b, imm8);
+}
+
+// SHUFPS: dst = {dst[imm 1:0], dst[imm 3:2], src[imm 5:4], src[imm 7:6]} (32-bit lanes, low first).
+static inline void x64_shufps(X64Buf *b, unsigned dst_xmm, unsigned src_xmm, uint8_t imm8) {
+    x64_rex(b, 0, dst_xmm, 0, src_xmm, 0);
+    x64_u8(b, 0x0fu); x64_u8(b, 0xc6u);
+    x64_modrm_reg(b, dst_xmm, src_xmm);
+    x64_u8(b, imm8);
+}
+
+// PADDD: four 32-bit lane sums.
+static inline void x64_paddd(X64Buf *b, unsigned dst_xmm, unsigned src_xmm) { x64_sse_pbin(b, 0xfeu, dst_xmm, src_xmm); }
+
+// SHA extensions (no prefix, 0F 38 op): SHA256RNDS2 0xCB (XMM0 the implicit third operand),
+// SHA256MSG1 0xCC, SHA256MSG2 0xCD.
+static inline void x64_sha_0f38(X64Buf *b, uint8_t op, unsigned dst_xmm, unsigned src_xmm) {
+    x64_rex(b, 0, dst_xmm, 0, src_xmm, 0);
+    x64_u8(b, 0x0fu); x64_u8(b, 0x38u); x64_u8(b, op);
+    x64_modrm_reg(b, dst_xmm, src_xmm);
+}
+
 // ---- Packed SSE2 floating point (pd 0: four binary32, pd 1: two binary64) --------------------
 
 static inline void x64_sse_packed(X64Buf *b, int pd, uint8_t op, unsigned dst_xmm, unsigned src_xmm) {
