@@ -6,7 +6,8 @@
 // from core/sched/sched.h in parallel via vmia_mt_worker_step(workerId).
 
 const ESUCCESS = 0, EBADF = 8, EINVAL = 28, ESPIPE = 70;
-const monotonicNs = () => BigInt(Math.round(performance.now() * 1e6));
+let mainTimeOrigin = performance.timeOrigin;
+const monotonicNs = () => BigInt(Math.max(0, Math.round((performance.timeOrigin - mainTimeOrigin + performance.now()) * 1e6)));
 const realtimeNs = () => BigInt(Math.round((performance.timeOrigin + performance.now()) * 1e6));
 
 const AOT_TRAMPOLINE = new Uint8Array([
@@ -241,7 +242,8 @@ function makeStubs(compiled, memory, aotCall, getImageRead, hostfsConfig, native
   return {env: {memory}, wasi_snapshot_preview1: wasi, vmia, gl, vk};
 }
 
-async function runHelper({module, memory, workerId, stackTop, tlsBase, hostfsConfig, wakeBuffer}, postMsg, onMsg) {
+async function runHelper({module, memory, workerId, stackTop, tlsBase, hostfsConfig, wakeBuffer, timeOrigin}, postMsg, onMsg) {
+  if (typeof timeOrigin === 'number') mainTimeOrigin = timeOrigin;
   const wakeWord = wakeBuffer ? new Int32Array(wakeBuffer) : null;
   const hasWaitAsync = !!(wakeWord && typeof Atomics.waitAsync === 'function');
   let imageRead = null;

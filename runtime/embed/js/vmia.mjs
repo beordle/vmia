@@ -2854,7 +2854,10 @@ export class Vmia {
       const stackBase = this.#exports.vmia_mt_alloc(stackSize);
       const stackTop = (stackBase + stackSize) & ~15;
       const tlsBase = this.#exports.vmia_mt_alloc(tlsSize);
-      const payload = {module: compiled, memory: this.#memory, workerId: id, stackTop, tlsBase, hostfsConfig, wakeBuffer};
+      const payload = {
+        module: compiled, memory: this.#memory, workerId: id, stackTop, tlsBase,
+        hostfsConfig, wakeBuffer, timeOrigin: performance.timeOrigin,
+      };
       if (isNode) {
         const w = new NodeWorker(workerUrl, {workerData: payload, execArgv: []});
         w.on('message', onWorkerMsg);
