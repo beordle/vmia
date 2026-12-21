@@ -42,11 +42,26 @@ static int fold(const IrOp *op, uint64_t x, uint64_t y, uint64_t *out) {
     }
 }
 
+// Whether an operation of constants `x`, `y` may be folded where either is an address that moves
+// with the block (IR_CONST_PC): only where the result moves with it by the same distance (an
+// address plus or minus a number: *moves IR_CONST_PC) or not at all (the difference of two
+// addresses). Anything else of such an address stays an operation, computed where the block runs.
+static int pc_fold(const IrOp *op, const IrOp *x, const IrOp *y, unsigned *moves) {
+    int px = ir_is_const_pc(x), py = y && ir_is_const_pc(y);
+    *moves = 0;
+    if (!px && !py) return 1;
+    if (op->ty != IR_I64) return 0;
+    if (op->op == IR_ADD && px != py) return *moves = IR_CONST_PC, 1;
+    if (op->op == IR_SUB && px && !py) return *moves = IR_CONST_PC, 1;
+    if (op->op == IR_SUB && px && py) return 1;
+    return 0;
+}
+
 // The value an integer operation is equal to without computing anything (x + 0, x & x, the
 // truncation of x extended to x's own type...), or IR_NONE.
 static IrValue identity(const IrBlock *b, const IrOp *op) {
     const IrOp *ops = b->ops;
-    int cb = op->b != IR_NONE && ops[op->b].op == IR_CONST && integer((IrType)ops[op->b].ty);
+    int cb = op->b != IR_NONE && ir_is_plain_const(&ops[op->b]) && integer((IrType)ops[op->b].ty);
     uint64_t y = cb ? ops[op->b].imm & ir_mask((IrType)ops[op->b].ty) : 0, m = ir_mask((IrType)op->ty);
     switch ((IrOpcode)op->op) {
     case IR_ADD: case IR_SUB: case IR_OR: case IR_XOR: return (op->op == IR_OR && op->a == op->b) || (cb && y == 0) ? op->a : IR_NONE;
@@ -173,10 +188,12 @@ static void simplify(IrBlock *b) {
             (op->b == IR_NONE || op->b < i)) {
             const IrOp *x = &b->ops[op->a], *y = op->b != IR_NONE ? &b->ops[op->b] : NULL;
             uint64_t value;
+            unsigned moves = 0;
             if (x->op == IR_CONST && integer((IrType)x->ty) &&
                 (!y || (y->op == IR_CONST && integer((IrType)y->ty))) &&
+                pc_fold(op, x, y, &moves) &&
                 fold(op, x->imm & ir_mask((IrType)x->ty), y ? y->imm & ir_mask((IrType)y->ty) : 0, &value)) {
-                op->op = IR_CONST, op->imm = value, op->a = op->b = IR_NONE, op->aux = 0;
+                op->op = IR_CONST, op->imm = value, op->a = op->b = IR_NONE, op->aux = (uint8_t)moves;
             } else {
                 IrValue v = identity(b, op);
                 if (v != IR_NONE) {
@@ -194,7 +211,7 @@ static void simplify(IrBlock *b) {
                 ka = kb, kb = tmp;
             }
             uint64_t h = (uint64_t)op->op * 2654435761u ^ ((uint64_t)op->ty << 8) ^ ((uint64_t)op->sty << 16);
-            if (op->op == IR_CONST) h ^= op->imm ^ (op->imm >> 32);
+            if (op->op == IR_CONST) h ^= op->imm ^ (op->imm >> 32) ^ op->aux;
             else h ^= (uint64_t)ka * 2246822519u ^ (uint64_t)kb * 3266489917u;
             uint32_t slot = (uint32_t)((h ^ (h >> 8) ^ (h >> 16)) & (CSE_SLOTS - 1));
             IrValue prev = cse_tab[slot];
@@ -206,7 +223,7 @@ static void simplify(IrBlock *b) {
                     pa = pb, pb = tmp;
                 }
                 if (p->op == op->op && p->ty == op->ty && p->sty == op->sty &&
-                    (op->op == IR_CONST ? p->imm == op->imm : (pa == ka && pb == kb))) {
+                    (op->op == IR_CONST ? p->imm == op->imm && p->aux == op->aux : (pa == ka && pb == kb))) {
                     same[i] = prev;
                     continue;
                 }
@@ -217,7 +234,9 @@ static void simplify(IrBlock *b) {
     if (b->term.cond != IR_NONE && b->term.cond < b->nops) b->term.cond = same[b->term.cond];
     if (b->term.target != IR_NONE && b->term.target < b->nops) b->term.target = same[b->term.target];
     if (b->term.kind == IR_TERM_JUMP_IND && !b->term.no_chain && b->term.target != IR_NONE &&
-        b->term.target < b->nops && b->ops[b->term.target].op == IR_CONST) {
+        b->term.target < b->nops && b->ops[b->term.target].op == IR_CONST &&
+        // A term's pc moves with a relocatable block: only an address that moves with it can be one.
+        (!b->relocatable || ir_is_const_pc(&b->ops[b->term.target]))) {
         b->term.kind = IR_TERM_JUMP;
         b->term.pc = b->ops[b->term.target].imm;
         b->term.target = IR_NONE;

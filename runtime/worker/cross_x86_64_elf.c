@@ -1451,7 +1451,7 @@ int cross_x86_64_darwin_run(DarwinGuestSpace *space, GuestAddress sp, GuestAddre
             };
             if (ir_jit_share_init(&g_x64.share, (uint8_t *)mbuf, CROSS_X64_SHARED_META_BYTES,
                                   (uint8_t *)cbuf, CROSS_X64_SHARED_CODE_BYTES, &sops) == 0) {
-                ir_jit_share_set_reloc_emitter(&g_x64.share, ir_a64_emit_jit_reloc);
+                ir_jit_share_set_reloc_emitter(&g_x64.share, ir_a64_emit_jit_reloc, 0);
                 g_x64.share_meta_buf = mbuf;
                 g_x64.share_meta_cap = CROSS_X64_SHARED_META_BYTES;
                 g_x64.share_code_buf = cbuf;

@@ -175,7 +175,9 @@ static size_t reserve(_Atomic size_t *used, size_t cap, size_t size) {
     }
 }
 
-static int entry_bytes_match_host(const IrJitSharedEntry *e, const IrCacheHost *host) {
+// Whether the guest code the entry was made from is at `bias` from where it was made: the same
+// bytes, none of them writable.
+static int entry_bytes_match_host(const IrJitSharedEntry *e, const IrCacheHost *host, uint64_t bias) {
     if (!e || !host || e->block.guest != host->guest || e->orig_len == 0 ||
         e->block.nranges == 0 || e->block.nranges > IR_BLOCK_RANGES) {
         return 0;
@@ -183,7 +185,7 @@ static int entry_bytes_match_host(const IrJitSharedEntry *e, const IrCacheHost *
     size_t at = 0;
     uint8_t stack_buf[256];
     for (uint32_t i = 0; i < e->block.nranges; ++i) {
-        uint64_t rpc = e->block.ranges[i].pc;
+        uint64_t rpc = e->block.ranges[i].pc + bias;
         size_t rlen = e->block.ranges[i].len;
         if (at + rlen > e->orig_len) return 0;
         if (host->writable && host->writable(host->ctx, rpc, rlen)) return 0;
@@ -236,13 +238,15 @@ int ir_jit_share_init(IrJitShare *share,
     return 0;
 }
 
-void ir_jit_share_set_reloc_emitter(IrJitShare *share, IrJitShareEmitRelocFn emit_reloc) {
-    if (share) share->emit_reloc = emit_reloc;
+void ir_jit_share_set_reloc_emitter(IrJitShare *share, IrJitShareEmitRelocFn emit_reloc, int movable) {
+    if (!share) return;
+    share->emit_reloc = emit_reloc;
+    share->movable = (uint8_t)(movable != 0);
 }
 
 const IrJitSharedEntry *ir_jit_share_lookup(const IrJitShare *share,
                                             const IrCacheHost *host,
-                                            const IrJitShareKey *probe_key) {
+                                            const IrJitShareKey *probe_key, uint64_t pc) {
     if (!share || !share->meta_buf || !host || !probe_key) return NULL;
     IrJitShareHeader *hdr = (IrJitShareHeader *)(void *)share->meta_buf;
     if (hdr->magic != IR_JIT_SHARE_MAGIC) return NULL;
@@ -254,7 +258,11 @@ const IrJitSharedEntry *ir_jit_share_lookup(const IrJitShare *share,
         if (off == 0 || (size_t)off + sizeof(IrJitSharedEntry) > meta_cap) continue;
         const IrJitSharedEntry *e = (const IrJitSharedEntry *)(const void *)(share->meta_buf + off);
         if (memcmp(&e->key, probe_key, sizeof(*probe_key)) != 0) continue;
-        if (!entry_bytes_match_host(e, host)) continue;
+        // Keyed by file and offset: movable code, made where the file was mapped elsewhere. The
+        // offset makes the distance a multiple of the page, and the code needs one of 4 KiB (ADRP).
+        uint64_t bias = probe_key->pc == 0 ? pc - e->block.pc : 0;
+        if ((bias & 0xfffu) != 0 || (bias != 0 && !e->block.relocatable)) continue;
+        if (!entry_bytes_match_host(e, host, bias)) continue;
         atomic_fetch_add_explicit(&hdr->hits, 1u, memory_order_relaxed);
         return e;
     }
@@ -349,6 +357,9 @@ const IrJitSharedEntry *ir_jit_share_publish(IrJitShare *share,
         src_block->nranges == 0 || src_block->nranges > IR_BLOCK_RANGES) {
         return NULL;
     }
+    // An entry keyed without its pc serves other addresses: its code must be movable.
+    if (key0->pc == 0 && !ir_block_movable(src_block)) return NULL;
+    uint64_t pc0 = src_block->pc;
 
     // Every range of the lifted block (including superblock tail ranges) must map
     // the exact same read-only file at a consistent file-to-VA bias.
@@ -363,10 +374,10 @@ const IrJitSharedEntry *ir_jit_share_publish(IrJitShare *share,
             ki.flavor != key0->flavor) {
             return NULL;
         }
-        if (rpc >= key0->pc) {
-            if (ki.file_offset != key0->file_offset + (rpc - key0->pc)) return NULL;
+        if (rpc >= pc0) {
+            if (ki.file_offset != key0->file_offset + (rpc - pc0)) return NULL;
         } else {
-            uint64_t back = key0->pc - rpc;
+            uint64_t back = pc0 - rpc;
             if (key0->file_offset < back || ki.file_offset != key0->file_offset - back) return NULL;
         }
     }
@@ -595,8 +606,10 @@ int ir_jit_share_load(IrJitShare *share,
     size_t code_cap = share->code_cap;
     IrJitShareExecOps saved_ops = share->exec_ops;
     IrJitShareEmitRelocFn saved_emit = share->emit_reloc;
+    uint8_t saved_movable = share->movable;
     if (ir_jit_share_init(share, meta_buf, meta_cap, code_buf, code_cap, &saved_ops) != 0) return -1;
     share->emit_reloc = saved_emit;
+    share->movable = saved_movable;
 
     // The entries go back where they were in the slab: the file is of a slab of the same size.
     size_t hdr_bytes = header_bytes(meta_cap);
@@ -776,6 +789,7 @@ fail_unlock:
 fail_reset:
     (void)ir_jit_share_init(share, meta_buf, meta_cap, code_buf, code_cap, &saved_ops);
     share->emit_reloc = saved_emit;
+    share->movable = saved_movable;
     return -1;
 }
 

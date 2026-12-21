@@ -2352,7 +2352,7 @@ static const char *a64_jit_init(const LinuxEngineConfig *config) {
                               (uint8_t *)cbuf, A64_SHARED_CODE_BYTES,
                               &(IrJitShareExecOps){.ctx = processes(), .lock = a64_share_lock,
                                                    .unlock = a64_share_unlock}) == 0) {
-            ir_jit_share_set_reloc_emitter(&a64_jit.share, ir_x64_emit_jit_reloc);
+            ir_jit_share_set_reloc_emitter(&a64_jit.share, ir_x64_emit_jit_reloc, 1);
             a64_jit.share_meta_buf = mbuf;
             a64_jit.share_code_buf = cbuf;
             a64_jit.share_enabled = 1;

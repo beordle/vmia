@@ -1662,6 +1662,13 @@ static int test_ir_jit_share(const char *elf_path, const char *want_msg) {
     if (ir_jit_share_init(&share, (uint8_t *)meta_buf, meta_cap, code_buf, code_cap, &sops) != 0) {
         munmap(code_buf, code_cap); free(meta_buf); return -3;
     }
+    // Publishing records the code's relocations, as the workers do; the x86-64 emitter makes the
+    // AArch64 front end's blocks movable, kept by file and offset (ir_jit_share.h).
+#if defined(IRJIT_GUEST_AARCH64) && defined(__x86_64__)
+    ir_jit_share_set_reloc_emitter(&share, host_ir_emit_reloc, 1);
+#else
+    ir_jit_share_set_reloc_emitter(&share, host_ir_emit_reloc, 0);
+#endif
     IrJitExecOps eops = {.begin_write = host_begin_write, .end_write = host_end_write};
 
     uint64_t p1_shared_compiled = 0;
@@ -2760,7 +2767,7 @@ int main(int argc, char **argv) {
         IrJitExecOps eops = {.begin_write = host_begin_write, .end_write = host_end_write};
         IrJitShare sh1, sh2;
         if (ir_jit_share_init(&sh1, mb1, mcap, cb1, ccap, &sops) != 0) return 21;
-        ir_jit_share_set_reloc_emitter(&sh1, host_ir_emit_reloc);
+        ir_jit_share_set_reloc_emitter(&sh1, host_ir_emit_reloc, 0);
 
         // Cold run into sh1:
         GuestImage img1;
@@ -2804,7 +2811,7 @@ int main(int argc, char **argv) {
         mprotect(cb1, ccap, PROT_NONE);
 
         if (ir_jit_share_init(&sh2, mb2, mcap, cb2, ccap, &sops) != 0) return 28;
-        ir_jit_share_set_reloc_emitter(&sh2, host_ir_emit_reloc);
+        ir_jit_share_set_reloc_emitter(&sh2, host_ir_emit_reloc, 0);
 
         // 1) Wrong build_id must fail cleanly:
         IrJitShareBuildId bad_bid = bid;

@@ -231,6 +231,12 @@ The first public development line. Everything below is new to users of this repo
   the publisher's own memory and copied in at a place taken with a compare-and-swap; only saving
   the pool locks it), and a tmpfs file's size is read without the file system's lock, as Linux's
   `i_size_read` does: on 4 cores the instance's processes no longer wait for one another there.
+  A library's translations no longer depend on where a process maps it: code that computes an
+  address from the PC (ADR, ADRP, literals, return addresses) is translated to compute it where it
+  runs, and the shared pool keeps it by file and offset, so each library is translated once for the
+  whole instance and the kept translations serve the next boot, wherever the libraries land. An
+  arm64 ReDroid 10's kept translations shrink from 3.7 to 2.3 GB, and a boot with them takes 53–63 s
+  instead of 81–91 s (a cold boot is unchanged, 48–54 s; interleaved runs, 4-core x86-64 VM).
 
 - An instance whose processes all sleep no longer wakes the host: each process's snapshot thread
   woke a hundred times a second, which on an idle Android was most of its CPU.

@@ -33,7 +33,7 @@ typedef int (*IrJitShareReadFn)(void *io_ctx, void *dst, size_t len);
 typedef int (*IrJitShareWriteFn)(void *io_ctx, const void *src, size_t len);
 
 #define IR_JIT_SHARE_DISK_MAGIC UINT64_C(0x31434a4961696d76) // "vmiaIJC1"
-#define IR_JIT_SHARE_DISK_VERSION 7u
+#define IR_JIT_SHARE_DISK_VERSION 8u
 
 // Exact identity of the worker binary that produced a persistent cache file (e.g. dev, ino,
 // size, mtime_ns, ctime_ns). Any rebuild or binary change automatically invalidates stale caches.
@@ -90,6 +90,11 @@ typedef struct IrJitShare {
     size_t code_cap;
     IrJitShareExecOps exec_ops;
     IrJitShareEmitRelocFn emit_reloc;
+    // emit_reloc makes code that runs a relocatable block (IrBlock.relocatable) wherever it is
+    // entered, and the guest's front end makes its blocks so: an entry is then keyed by the file and
+    // offset alone (IrJitShareKey.pc 0) and serves every process that maps the file, at any address
+    // a multiple of 4 KiB away (refactor/30-persistent-translations.md, section 13).
+    uint8_t movable;
 } IrJitShare;
 
 // Initializes a fresh shared cache over `meta_buf[0..meta_cap)` and `code_buf[0..code_cap)`
@@ -102,13 +107,16 @@ int ir_jit_share_init(IrJitShare *share,
 
 // Attaches a relocation-recording emitter (`ir_a64_emit_jit_reloc` or `ir_x64_emit_jit_reloc`)
 // so published entries record host-pointer relocations for disk persistence across ASLR runs.
-void ir_jit_share_set_reloc_emitter(IrJitShare *share, IrJitShareEmitRelocFn emit_reloc);
+// `movable`: IrJitShare.movable.
+void ir_jit_share_set_reloc_emitter(IrJitShare *share, IrJitShareEmitRelocFn emit_reloc, int movable);
 
 // Wait-free lookup of `probe_key` (with guest byte verification against `host` across
 // all ranges of the cached block). Returns the immutable shared entry on hit, else NULL.
+// `pc` is where the block is wanted: an entry keyed without one (IrJitShare.movable) is checked
+// against the guest code there.
 const IrJitSharedEntry *ir_jit_share_lookup(const IrJitShare *share,
                                             const IrCacheHost *host,
-                                            const IrJitShareKey *probe_key);
+                                            const IrJitShareKey *probe_key, uint64_t pc);
 
 // Memory of one publisher's (an IrJit's, so one guest thread's) in which a block's record is laid
 // out and its code generated before the writers' lock is taken (ir_jit_share_publish); it grows to

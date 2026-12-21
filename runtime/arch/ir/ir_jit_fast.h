@@ -182,18 +182,18 @@ static inline void ir_jit_peel_const_add(const IrBlock *b, IrValue *cur_io, uint
         const IrOp *op = &b->ops[cur];
         if ((IrType)op->ty != IR_I64) break;
         if (op->op == IR_ADD) {
-            if (op->b < b->nops && b->ops[op->b].op == IR_CONST) {
+            if (op->b < b->nops && ir_is_plain_const(&b->ops[op->b])) {
                 acc += b->ops[op->b].imm;
                 cur = op->a;
                 continue;
             }
-            if (op->a < b->nops && b->ops[op->a].op == IR_CONST) {
+            if (op->a < b->nops && ir_is_plain_const(&b->ops[op->a])) {
                 acc += b->ops[op->a].imm;
                 cur = op->b;
                 continue;
             }
         } else if (op->op == IR_SUB) {
-            if (op->b < b->nops && b->ops[op->b].op == IR_CONST) {
+            if (op->b < b->nops && ir_is_plain_const(&b->ops[op->b])) {
                 acc -= b->ops[op->b].imm;
                 cur = op->a;
                 continue;
@@ -286,10 +286,10 @@ static inline int ir_jit_same_shift_or_val(const IrBlock *b, IrValue v1, IrValue
     if (v1 == v2) return 1;
     if (v1 >= b->nops || v2 >= b->nops) return 0;
     const IrOp *o1 = &b->ops[v1], *o2 = &b->ops[v2];
-    if (o1->op == IR_CONST && o2->op == IR_CONST && o1->ty == o2->ty && o1->imm == o2->imm) return 1;
+    if (o1->op == IR_CONST && o2->op == IR_CONST && o1->ty == o2->ty && o1->imm == o2->imm && o1->aux == o2->aux) return 1;
     if (o1->op == IR_SHL && o2->op == IR_SHL && o1->ty == o2->ty && (IrType)o1->ty == IR_I64 &&
         o1->a == o2->a && o1->b < b->nops && o2->b < b->nops &&
-        b->ops[o1->b].op == IR_CONST && b->ops[o2->b].op == IR_CONST &&
+        ir_is_plain_const(&b->ops[o1->b]) && ir_is_plain_const(&b->ops[o2->b]) &&
         b->ops[o1->b].imm == b->ops[o2->b].imm) {
         return 1;
     }
@@ -710,10 +710,23 @@ static inline int ir_jit_tlb_store_v128_slow(const IrMemory *m, IrJitFastCtx *fa
 // hot native code path and reconstructed here ONLY when the block exits early at `at` via a memory
 // fault or trap (matching `ir_interp.c:recover()` bit-for-bit).
 
-static inline IrV128 ir_jit_cold_read_val(const IrBlock *b, const uint64_t *values, IrValue v) {
+// How far from its pc a block is running: what its IR_CONST_PC constants add. Read from the guest's
+// PC, which holds the address the block was entered at until the block leaves (IrGuest.pc_offset),
+// so only before an exit writes it; 0 for a block that is not relocatable (it runs only at its pc).
+static inline uint64_t ir_jit_block_bias(const IrBlock *b, const void *state) {
+    if (!b->relocatable || !state) return 0;
+    uint64_t pc;
+    memcpy(&pc, (const unsigned char *)state + b->guest->pc_offset, sizeof pc);
+    return pc - b->pc;
+}
+
+static inline IrV128 ir_jit_cold_read_val(const IrBlock *b, const uint64_t *values, IrValue v, uint64_t bias) {
     if (v >= b->nops) return (IrV128){0, 0};
     const IrOp *def = &b->ops[v];
-    if (def->op == IR_CONST) return (IrV128){def->imm & ir_mask((IrType)def->ty), 0};
+    if (def->op == IR_CONST) {
+        uint64_t imm = ir_is_const_pc(def) ? def->imm + bias : def->imm;
+        return (IrV128){imm & ir_mask((IrType)def->ty), 0};
+    }
     if (!values) return (IrV128){0, 0};
     if ((IrType)def->ty == IR_V128) return (IrV128){values[2u * v], values[2u * v + 1u]};
     return (IrV128){values[2u * v] & ir_mask((IrType)def->ty), 0};
@@ -795,24 +808,101 @@ static inline IrV128 ir_jit_eval_pure(const IrOp *op, IrV128 va, IrV128 vb, IrV1
 static inline void ir_jit_recover_cold(const IrBlock *b, uint64_t *values, void *state, uint32_t at) {
     if (!b || !values || !state) return;
     unsigned char *st = (unsigned char *)state;
+    uint64_t bias = ir_jit_block_bias(b, state);
     for (uint32_t i = 0; i < at && i < b->nops; ++i) {
         const IrOp *op = &b->ops[i];
         if (!(op->flags & IR_OP_COLD)) continue;
         if (op->op == IR_PUT) {
             if (ir_op_cold_put_applies(b, i, at)) {
-                IrV128 x = ir_jit_cold_read_val(b, values, op->a);
+                IrV128 x = ir_jit_cold_read_val(b, values, op->a, bias);
                 if ((IrType)op->sty == IR_V128) ir_v128_bytes(x, st + op->imm);
                 else ir_store_le(st + op->imm, x.lo, ir_type_bytes((IrType)op->sty));
             }
         } else {
-            IrV128 va = ir_jit_cold_read_val(b, values, op->a);
-            IrV128 vb = ir_jit_cold_read_val(b, values, op->b);
-            IrV128 vc = ir_jit_cold_read_val(b, values, op->c);
+            IrV128 va = ir_jit_cold_read_val(b, values, op->a, bias);
+            IrV128 vb = ir_jit_cold_read_val(b, values, op->b, bias);
+            IrV128 vc = ir_jit_cold_read_val(b, values, op->c, bias);
             IrV128 res = ir_jit_eval_pure(op, va, vb, vc);
+            if (ir_is_const_pc(op)) res.lo += bias;
             values[2u * i] = res.lo;
             values[2u * i + 1u] = res.hi;
         }
     }
+}
+
+
+// ---- Leaving a block from its slow paths: what every host's emitter calls ---------------------
+// Each is called before the block's code writes the guest's PC (ir_jit_block_bias), and writes it.
+
+static inline void ir_jit_set_state_pc(const IrBlock *b, void *state, uint64_t pc) {
+    memcpy((unsigned char *)state + b->guest->pc_offset, &pc, sizeof(pc));
+}
+
+// A memory fault of operation `op` at `addr`.
+static inline void ir_jit_exit_fault(const IrBlock *b, const IrOp *op, void *state, uint64_t *values, int fault,
+                                     uint64_t addr, int write, IrExit *exit) {
+    uint32_t op_idx = (uint32_t)(op - b->ops);
+    uint64_t pc = b->insn_pc[op->insn] + ir_jit_block_bias(b, state);
+    memset(exit, 0, sizeof(*exit));
+    exit->kind = IR_EXIT_FAULT;
+    exit->fault = (uint8_t)fault;
+    exit->write = (uint8_t)(write != 0);
+    exit->stack = (uint8_t)((op->aux & IR_MEM_STACK) != 0);
+    exit->insn = op->insn;
+    exit->pc = pc;
+    exit->info = addr;
+    ir_jit_recover_cold(b, values, state, op_idx);
+    ir_jit_set_state_pc(b, state, pc);
+}
+
+// The trap of EXIT_IF operation `op_idx`.
+static inline void ir_jit_exit_trap(const IrBlock *b, uint32_t op_idx, void *state, IrExit *exit, uint64_t *values) {
+    const IrOp *op = &b->ops[op_idx];
+    uint64_t pc = b->insn_pc[op->insn] + ir_jit_block_bias(b, state);
+    memset(exit, 0, sizeof(*exit));
+    exit->kind = IR_EXIT_TRAP;
+    exit->trap = op->aux;
+    exit->insn = op->insn;
+    exit->pc = pc;
+    exit->info = op->imm;
+    ir_jit_recover_cold(b, values, state, op_idx);
+    ir_jit_set_state_pc(b, state, pc);
+}
+
+// The block's terminator; `aux_val` is a branch's condition or an indirect jump's target.
+static inline void ir_jit_exit_term(const IrBlock *b, void *state, IrExit *exit, uint64_t aux_val) {
+    const IrTerm *t = &b->term;
+    uint64_t bias = ir_jit_block_bias(b, state);
+    memset(exit, 0, sizeof(*exit));
+    exit->insn = t->insn;
+    switch (t->kind) {
+    case IR_TERM_JUMP:
+        exit->kind = IR_EXIT_JUMP;
+        exit->hint = t->hint;
+        exit->pc = t->pc + bias;
+        break;
+    case IR_TERM_BRANCH:
+        exit->kind = IR_EXIT_JUMP;
+        exit->pc = (aux_val ? t->pc : t->pc_false) + bias;
+        break;
+    case IR_TERM_JUMP_IND:
+        exit->kind = IR_EXIT_JUMP;
+        exit->hint = t->hint;
+        exit->pc = aux_val;
+        break;
+    case IR_TERM_SYSCALL:
+        exit->kind = IR_EXIT_SYSCALL;
+        exit->pc = t->pc + bias;
+        break;
+    case IR_TERM_TRAP:
+    default:
+        exit->kind = IR_EXIT_TRAP;
+        exit->trap = t->trap;
+        exit->pc = t->pc + bias;
+        exit->info = t->info;
+        break;
+    }
+    ir_jit_set_state_pc(b, state, exit->pc);
 }
 
 #endif

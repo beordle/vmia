@@ -33,10 +33,6 @@ enum {
 
 // ---- Runtime C helpers (identical semantics to emit_aarch64.c & ir_interp.c) ----------------
 
-static void set_state_pc(const IrBlock *b, void *state, uint64_t pc) {
-    memcpy((unsigned char *)state + b->guest->pc_offset, &pc, sizeof(pc));
-}
-
 enum {
     X64_FEAT_INIT   = 1u << 0,
     X64_FEAT_PCLMUL = 1u << 1,
@@ -187,31 +183,11 @@ static uint64_t host_atomic_rmw(void *p, unsigned size, IrOpcode op, IrRmw rmw_o
 
 static void fill_fault(const IrBlock *b, const IrOp *op, void *state, uint64_t *values,
                        int fault, uint64_t addr, int write, IrExit *exit) {
-    uint32_t op_idx = (uint32_t)(op - b->ops);
-    uint64_t pc = b->insn_pc[op->insn];
-    memset(exit, 0, sizeof(*exit));
-    exit->kind = IR_EXIT_FAULT;
-    exit->fault = (uint8_t)fault;
-    exit->write = (uint8_t)(write != 0);
-    exit->stack = (uint8_t)((op->aux & IR_MEM_STACK) != 0);
-    exit->insn = op->insn;
-    exit->pc = pc;
-    exit->info = addr;
-    ir_jit_recover_cold(b, values, state, op_idx);
-    set_state_pc(b, state, pc);
+    ir_jit_exit_fault(b, op, state, values, fault, addr, write, exit);
 }
 
 static void ir_x64_helper_exit_trap(const IrBlock *b, uint32_t op_idx, void *state, IrExit *exit, uint64_t *values) {
-    const IrOp *op = &b->ops[op_idx];
-    uint64_t pc = b->insn_pc[op->insn];
-    memset(exit, 0, sizeof(*exit));
-    exit->kind = IR_EXIT_TRAP;
-    exit->trap = op->aux;
-    exit->insn = op->insn;
-    exit->pc = pc;
-    exit->info = op->imm;
-    ir_jit_recover_cold(b, values, state, op_idx);
-    set_state_pc(b, state, pc);
+    ir_jit_exit_trap(b, op_idx, state, exit, values);
 }
 
 // 6-argument C slow-path helpers for inline 4 KiB software TLB misses (fit completely in RDI..R9).
@@ -280,37 +256,7 @@ static int ir_x64_tlb_store_state_miss(const IrBlock *b, void *state, const IrMe
 }
 
 static void ir_x64_helper_term(const IrBlock *b, void *state, IrExit *exit, uint64_t aux_val) {
-    const IrTerm *t = &b->term;
-    memset(exit, 0, sizeof(*exit));
-    exit->insn = t->insn;
-    switch (t->kind) {
-    case IR_TERM_JUMP:
-        exit->kind = IR_EXIT_JUMP;
-        exit->hint = t->hint;
-        exit->pc = t->pc;
-        break;
-    case IR_TERM_BRANCH:
-        exit->kind = IR_EXIT_JUMP;
-        exit->pc = aux_val ? t->pc : t->pc_false;
-        break;
-    case IR_TERM_JUMP_IND:
-        exit->kind = IR_EXIT_JUMP;
-        exit->hint = t->hint;
-        exit->pc = aux_val;
-        break;
-    case IR_TERM_SYSCALL:
-        exit->kind = IR_EXIT_SYSCALL;
-        exit->pc = t->pc;
-        break;
-    case IR_TERM_TRAP:
-    default:
-        exit->kind = IR_EXIT_TRAP;
-        exit->trap = t->trap;
-        exit->pc = t->pc;
-        exit->info = t->info;
-        break;
-    }
-    set_state_pc(b, state, exit->pc);
+    ir_jit_exit_term(b, state, exit, aux_val);
 }
 
 static IrV128 val_get_v128(const uint64_t *values, IrValue v) {
@@ -862,10 +808,39 @@ typedef struct {
     int with_fast;
     int has_self_loop;
     int track_relocs;
+    // The code runs the block wherever it is entered (IrBlock.relocatable, ir_block_movable): its
+    // guest addresses are computed from the guest's PC at entry, not written in it as constants.
+    int movable;
     IrJitReloc *relocs;
     size_t nrelocs;
     size_t max_relocs;
 } X64EmitState;
+
+// Puts the block's guest address `addr` (a target, a return address, an IR_CONST_PC constant) in
+// `dst`: a constant, or in movable code the address the block was entered at plus addr's distance
+// from its pc. The guest's PC holds that address until the block leaves (IrGuest.pc_offset), so in
+// movable code this comes before an exit writes the PC.
+static void emit_x64_guest_addr(X64EmitState *st, unsigned dst, uint64_t addr) {
+    X64Buf *b = &st->buf;
+    if (!st->movable) {
+        x64_mov_ri64(b, dst, addr);
+        return;
+    }
+    x64_load_disp(b, 3, dst, RX_STATE, (int32_t)st->block->guest->pc_offset);
+    int32_t d = (int32_t)(addr - st->block->pc); // ir_block_movable: within 2 GiB
+    if (d != 0) x64_add_ri(b, 1, dst, d);
+}
+
+// `dst` = the address of the chain entry of the guest address in `pc_reg` (ir_jit_chain_index),
+// computed where the code runs.
+static void emit_x64_chain_entry(X64Buf *b, unsigned dst, unsigned pc_reg) {
+    x64_mov_rr(b, 1, dst, pc_reg);
+    x64_shr_imm(b, 1, dst, 10);
+    x64_xor_rr(b, 1, dst, pc_reg);
+    x64_and_ri(b, 0, dst, (int32_t)(IR_JIT_CHAIN_SIZE - 1u));
+    x64_shl_imm(b, 1, dst, 4);
+    x64_add_rr(b, 1, dst, RX_FAST);
+}
 
 static void emit_x64_ptr(X64EmitState *e, unsigned dst, uint64_t val, uint32_t reloc_kind) {
     if (!e->track_relocs) {
@@ -975,6 +950,10 @@ static void emit_load_val_st(X64EmitState *st, unsigned reg, IrValue v) {
         return;
     }
     const IrOp *def = &st->block->ops[v];
+    if (ir_is_const_pc(def)) {
+        emit_x64_guest_addr(st, reg, def->imm);
+        return;
+    }
     if (def->op == IR_CONST) {
         x64_mov_ri64(b, reg, def->imm & ir_mask((IrType)def->ty));
         return;
@@ -1175,15 +1154,40 @@ static void emit_x64_jump_or_chain(X64EmitState *st, const IrBlock *block, int w
     unsigned pc_reg = target_reg;
     if (const_target) {
         pc_reg = X64_RAX;
-        x64_mov_ri64(b, pc_reg, target_pc);
+        emit_x64_guest_addr(st, pc_reg, target_pc);
     } else if (pc_reg != X64_RAX) {
         x64_mov_rr(b, 1, X64_RAX, pc_reg);
         pc_reg = X64_RAX;
     }
+    int push_ret = with_fast && hint == IR_HINT_CALL && ret_pc != 0;
+    // Movable code reads where the block runs from the PC, which the next store overwrites.
+    if (push_ret && st->movable) emit_x64_guest_addr(st, X64_RDX, ret_pc);
     x64_store_disp(b, 3, RX_STATE, (int32_t)block->guest->pc_offset, pc_reg);
 
     if (with_fast) {
-        if (hint == IR_HINT_CALL && ret_pc != 0) {
+        if (push_ret && st->movable) {
+            // RDX = the return address. RAX = its chained body or 0, pushed with it on the RAS;
+            // then RAX is the target again (the PC just stored).
+            emit_x64_chain_entry(b, X64_RCX, X64_RDX);
+            x64_load_disp(b, 3, X64_RAX, X64_RCX, (int32_t)offsetof(IrJitFastCtx, chain));
+            x64_cmp_rr(b, 1, X64_RAX, X64_RDX);
+            X64Fixup f_ret_miss = x64_jcc_placeholder(b, X64_NE);
+            x64_load_disp(b, 3, X64_RAX, X64_RCX, (int32_t)offsetof(IrJitFastCtx, chain) + 8);
+            X64Fixup f_ret_got = x64_jmp_placeholder(b);
+            x64_patch_fixup(b, f_ret_miss, x64_pos(b));
+            x64_mov_ri32(b, X64_RAX, 0);
+            x64_patch_fixup(b, f_ret_got, x64_pos(b));
+
+            x64_load_disp(b, 2, X64_RCX, RX_FAST, (int32_t)offsetof(IrJitFastCtx, ras_top));
+            x64_add_ri(b, 0, X64_RCX, 1);
+            x64_and_ri(b, 0, X64_RCX, IR_JIT_RAS_SIZE - 1);
+            x64_store_disp(b, 2, RX_FAST, (int32_t)offsetof(IrJitFastCtx, ras_top), X64_RCX);
+            x64_shl_imm(b, 1, X64_RCX, 4);
+            x64_add_rr(b, 1, X64_RCX, RX_FAST);
+            x64_store_disp(b, 3, X64_RCX, (int32_t)offsetof(IrJitFastCtx, ras) + 8, X64_RAX);
+            x64_store_disp(b, 3, X64_RCX, (int32_t)offsetof(IrJitFastCtx, ras), X64_RDX);
+            x64_load_disp(b, 3, X64_RAX, RX_STATE, (int32_t)block->guest->pc_offset);
+        } else if (push_ret) {
             uint32_t ret_idx = ir_jit_chain_index(ret_pc);
             int32_t ret_off = (int32_t)offsetof(IrJitFastCtx, chain) + (int32_t)(ret_idx * 16u);
             x64_load_disp(b, 3, X64_RDX, RX_FAST, ret_off);
@@ -1234,7 +1238,7 @@ static void emit_x64_jump_or_chain(X64EmitState *st, const IrBlock *block, int w
             x64_patch_fixup(b, f_ras_pc_miss, ras_fallback);
             x64_patch_fixup(b, f_ras_no_body, ras_fallback);
         }
-        if (const_target) {
+        if (const_target && !st->movable) {
             uint32_t idx = ir_jit_chain_index(target_pc);
             int32_t off = (int32_t)offsetof(IrJitFastCtx, chain) + (int32_t)(idx * 16u);
             x64_load_disp(b, 3, X64_RDX, RX_FAST, off);
@@ -1248,12 +1252,7 @@ static void emit_x64_jump_or_chain(X64EmitState *st, const IrBlock *block, int w
             x64_patch_fixup(b, f_no_budget, miss_pos);
             x64_patch_fixup(b, f_miss, miss_pos);
         } else {
-            x64_mov_rr(b, 1, X64_RDX, pc_reg);
-            x64_shr_imm(b, 1, X64_RDX, 10);
-            x64_xor_rr(b, 1, X64_RDX, pc_reg);
-            x64_and_ri(b, 0, X64_RDX, 1023);
-            x64_shl_imm(b, 1, X64_RDX, 4);
-            x64_add_rr(b, 1, X64_RDX, RX_FAST);
+            emit_x64_chain_entry(b, X64_RDX, pc_reg);
             x64_load_disp(b, 3, X64_RCX, X64_RDX, (int32_t)offsetof(IrJitFastCtx, chain));
             x64_cmp_rr(b, 1, X64_RCX, pc_reg);
             X64Fixup f_miss = x64_jcc_placeholder(b, X64_NE);
@@ -1300,7 +1299,7 @@ static void emit_x64_self_loop_latch(X64EmitState *st, const IrBlock *block, siz
     x64_store_disp(b, 3, RX_FAST, (int32_t)offsetof(IrJitFastCtx, budget), X64_RCX);
     x64_patch_fixup(b, f_skip_zero, x64_pos(b));
 
-    x64_mov_ri64(b, X64_RAX, block->pc);
+    emit_x64_guest_addr(st, X64_RAX, block->pc);
     x64_store_disp(b, 3, RX_STATE, (int32_t)block->guest->pc_offset, X64_RAX);
     uint64_t hdr = (uint64_t)IR_EXIT_JUMP | ((uint64_t)hint << 16);
     x64_mov_ri64(b, X64_RCX, hdr);
@@ -1553,6 +1552,9 @@ static int ir_x64_emit_impl(const IrBlock *block, uint8_t *out, size_t cap_bytes
     X64EmitState st;
     memset(&st, 0, sizeof(st));
     st.block = block;
+    // Code made to be kept (with relocations) is made movable when the block allows: one copy then
+    // serves every process that maps the block's file, wherever it maps it.
+    st.movable = track_relocs && with_fast && ir_block_movable(block);
     st.with_fast = with_fast;
     st.track_relocs = track_relocs;
     st.relocs = relocs;
@@ -1632,7 +1634,16 @@ static int ir_x64_emit_impl(const IrBlock *block, uint8_t *out, size_t cap_bytes
 
     // ---- Inner body entry (offset IR_JIT_BODY_OFFSET in with_fast mode) ----
     size_t loop_top = x64_pos(b);
-    if (st.has_self_loop) {
+    if (st.has_self_loop && st.movable) {
+        x64_load_disp(b, 3, X64_RCX, RX_STATE, (int32_t)block->guest->pc_offset);
+        emit_x64_chain_entry(b, X64_RDX, X64_RCX);
+        x64_load_disp(b, 3, RX_LOOP_B, RX_FAST, (int32_t)offsetof(IrJitFastCtx, budget));
+        x64_load_disp(b, 3, X64_RDX, X64_RDX, (int32_t)offsetof(IrJitFastCtx, chain));
+        x64_mov_ri64(b, X64_RAX, ~UINT64_C(1)); // RAX = -2 (placed before cmp_rr!)
+        x64_cmp_rr(b, 1, X64_RDX, X64_RCX);
+        x64_cmovcc(b, X64_NE, 1, RX_LOOP_B, X64_RAX);
+        loop_top = x64_pos(b);
+    } else if (st.has_self_loop) {
         uint32_t self_idx = ir_jit_chain_index(block->pc);
         int32_t self_off = (int32_t)offsetof(IrJitFastCtx, chain) + (int32_t)(self_idx * 16u);
         x64_load_disp(b, 3, RX_LOOP_B, RX_FAST, (int32_t)offsetof(IrJitFastCtx, budget));
@@ -1656,7 +1667,10 @@ static int ir_x64_emit_impl(const IrBlock *block, uint8_t *out, size_t cap_bytes
             break;
 
         case IR_CONST:
-            if (st.ra.need_mem[i]) {
+            if (st.ra.need_mem[i] && ir_is_const_pc(op)) {
+                emit_x64_guest_addr(&st, X64_RAX, op->imm);
+                emit_raw_store_val(b, X64_RAX, i);
+            } else if (st.ra.need_mem[i]) {
                 x64_mov_ri64(b, X64_RAX, op->imm & ir_mask(ty));
                 emit_raw_store_val(b, X64_RAX, i);
             }
@@ -2901,7 +2915,7 @@ static int ir_x64_emit_impl(const IrBlock *block, uint8_t *out, size_t cap_bytes
                                t->hint == IR_HINT_CALL ? t->pc_false : 0, t->insn);
         break;
     case IR_TERM_SYSCALL:
-        x64_mov_ri64(b, X64_RAX, t->pc);
+        emit_x64_guest_addr(&st, X64_RAX, t->pc);
         x64_store_disp(b, 3, RX_STATE, (int32_t)block->guest->pc_offset, X64_RAX);
         x64_mov_ri32(b, X64_RCX, IR_EXIT_SYSCALL);
         x64_store_disp(b, 3, RX_EXIT, 0, X64_RCX);

@@ -47,6 +47,7 @@ uint64_t dso_entry(uint64_t x) {
 #include <sys/mman.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
+#include <ucontext.h>
 #include <unistd.h>
 
 static _Thread_local uint64_t g_tls_magic = 0x1122334455667788ULL;
@@ -272,6 +273,120 @@ static int code_views(void) {
     return 0;
 }
 
+// Code that moves (moved_code): one file's code mapped at several addresses, in this process and
+// in a child, each mapping run after the one before is unmapped. Its blocks are translated once and
+// kept by file and offset (refactor/30-persistent-translations.md, section 13), so every address it
+// computes from the PC (ADR, ADRP, a literal, a call's return address, a system call's, a branch's,
+// a loop's, a fault's) must be the running mapping's: an address of an earlier mapping is unmapped.
+__asm__(".text\n"
+        ".p2align 12\n"
+        ".globl moved_blob\n"
+        "moved_blob:\n"
+        "  mov x7, x0\n"
+        "  mov x8, #172\n" // getpid
+        "  svc #0\n"
+        "  mov x6, #0\n"
+        "5: add x6, x6, #1\n"
+        "  cmp x6, #3\n"
+        "  b.ne 5b\n"
+        "  cbnz x7, 7f\n"
+        "  brk #0\n"
+        "7: adr x1, moved_blob_data\n"
+        "  adrp x2, moved_blob_data\n"
+        "  ldr x3, moved_blob_lit\n"
+        "  ldr x4, [x1]\n"
+        "  mov x9, x30\n"
+        "  bl 3f\n"
+        ".globl moved_blob_ret\n"
+        "moved_blob_ret:\n"
+        "  mov x5, x30\n"
+        "  mov x30, x9\n"
+        "  stp x1, x2, [x7]\n"
+        "  stp x3, x4, [x7, #16]\n"
+        "  stp x5, x6, [x7, #32]\n"
+        "  ret\n"
+        "3: ret\n"
+        ".globl moved_blob_fault\n"
+        "moved_blob_fault:\n"
+        "  ldr x0, [x0]\n"
+        "  ret\n"
+        ".p2align 3\n"
+        ".globl moved_blob_data\n"
+        "moved_blob_data: .quad 0x1122334455667788\n"
+        ".globl moved_blob_lit\n"
+        "moved_blob_lit: .quad 0x0badc0dedeadbeef\n"
+        ".globl moved_blob_end\n"
+        "moved_blob_end:\n");
+extern const char moved_blob[], moved_blob_ret[], moved_blob_fault[], moved_blob_data[], moved_blob_lit[],
+    moved_blob_end[];
+
+static volatile uint64_t g_moved_fault_pc;
+static void moved_segv(int sig, siginfo_t *si, void *ctx) {
+    (void)sig, (void)si;
+    ucontext_t *uc = (ucontext_t *)ctx;
+    g_moved_fault_pc = uc->uc_mcontext.pc;
+    uc->uc_mcontext.pc += 4; // past the load: x0 stays the address, returned
+}
+
+static int run_moved(const char *base) {
+    uint64_t out[6] = {0};
+    void (*fn)(uint64_t *) = (void (*)(uint64_t *))(void *)base;
+    uint64_t data = (uint64_t)(uintptr_t)base + (uint64_t)(moved_blob_data - moved_blob);
+    for (int round = 0; round < 3; ++round) {
+        memset(out, 0, sizeof out);
+        fn(out);
+        if (out[0] != data) return 1;
+        if (out[1] != (data & ~UINT64_C(0xfff))) return 2;
+        if (out[2] != UINT64_C(0x0badc0dedeadbeef) || out[3] != UINT64_C(0x1122334455667788)) return 3;
+        if (out[4] != (uint64_t)(uintptr_t)base + (uint64_t)(moved_blob_ret - moved_blob)) return 4;
+        if (out[5] != 3) return 5;
+    }
+    struct sigaction sa, old;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = moved_segv;
+    sa.sa_flags = SA_SIGINFO;
+    if (sigaction(SIGSEGV, &sa, &old) != 0) return 6;
+    uint64_t (*fault)(uint64_t) = (uint64_t (*)(uint64_t))(void *)(base + (moved_blob_fault - moved_blob));
+    g_moved_fault_pc = 0;
+    uint64_t r = fault(16);
+    sigaction(SIGSEGV, &old, NULL);
+    if (r != 16 || g_moved_fault_pc != (uint64_t)(uintptr_t)base + (uint64_t)(moved_blob_fault - moved_blob)) return 7;
+    return 0;
+}
+
+static int moved_code(void) {
+    size_t len = (size_t)(moved_blob_end - moved_blob);
+    size_t size = (len + 4095u) & ~(size_t)4095u;
+    int fd = memfd_create("moved", 0);
+    if (fd < 0 || write(fd, moved_blob, len) != (ssize_t)len || ftruncate(fd, (off_t)size) != 0) return 1;
+    // Each mapping is made before the one before it goes, so the addresses differ.
+    char *prev = NULL;
+    for (int i = 0; i < 3; ++i) {
+        char *at = mmap(NULL, size, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, 0);
+        if (at == MAP_FAILED) return 2;
+        if (prev) munmap(prev, size);
+        int rc = run_moved(at);
+        if (rc) return 10 * (i + 1) + rc;
+        prev = at;
+    }
+    pid_t pid = fork();
+    if (pid < 0) return 3;
+    if (pid == 0) {
+        // Somewhere this process never had it, then where the parent has it.
+        char *pad = mmap(NULL, 3 * size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        char *at = mmap(NULL, size, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, 0);
+        if (pad == MAP_FAILED || at == MAP_FAILED) _exit(2);
+        int rc = run_moved(at);
+        if (rc == 0) rc = run_moved(prev) ? 1 : 0;
+        _exit(rc);
+    }
+    int st = 0;
+    if (waitpid(pid, &st, 0) != pid || !WIFEXITED(st) || WEXITSTATUS(st) != 0) return 50 + (WIFEXITED(st) ? WEXITSTATUS(st) : 0);
+    munmap(prev, size);
+    close(fd);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc == 3) return run_dso_child(argv[1], argv[2]);
     if (argc < 2) return 2;
@@ -286,6 +401,11 @@ int main(int argc, char **argv) {
     if (views) {
         printf("code_views: %d\n", views);
         return 23;
+    }
+    int moved = moved_code();
+    if (moved) {
+        printf("moved_code: %d\n", moved);
+        return 24;
     }
 
     // 1. Pthreads + TLS + atomics:

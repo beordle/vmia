@@ -54,10 +54,6 @@ static inline int a64_host_has_crc32(void) {
 
 // ---- Runtime C helpers (called from JIT code via BLR) ---------------------------------------
 
-static void set_state_pc(const IrBlock *b, void *state, uint64_t pc) {
-    memcpy((unsigned char *)state + b->guest->pc_offset, &pc, sizeof(pc));
-}
-
 static uint32_t g_a64_unaligned_atomic_lock;
 
 static inline void a64_unaligned_atomic_lock(void) {
@@ -160,31 +156,11 @@ static uint64_t host_atomic_rmw(void *p, unsigned size, IrOpcode op, IrRmw rmw_o
 
 static void fill_fault(const IrBlock *b, const IrOp *op, void *state, uint64_t *values,
                        int fault, uint64_t addr, int write, IrExit *exit) {
-    uint32_t op_idx = (uint32_t)(op - b->ops);
-    uint64_t pc = b->insn_pc[op->insn];
-    memset(exit, 0, sizeof(*exit));
-    exit->kind = IR_EXIT_FAULT;
-    exit->fault = (uint8_t)fault;
-    exit->write = (uint8_t)(write != 0);
-    exit->stack = (uint8_t)((op->aux & IR_MEM_STACK) != 0);
-    exit->insn = op->insn;
-    exit->pc = pc;
-    exit->info = addr;
-    ir_jit_recover_cold(b, values, state, op_idx);
-    set_state_pc(b, state, pc);
+    ir_jit_exit_fault(b, op, state, values, fault, addr, write, exit);
 }
 
 static void ir_a64_helper_exit_trap(const IrBlock *b, uint32_t op_idx, void *state, IrExit *exit, uint64_t *values) {
-    const IrOp *op = &b->ops[op_idx];
-    uint64_t pc = b->insn_pc[op->insn];
-    memset(exit, 0, sizeof(*exit));
-    exit->kind = IR_EXIT_TRAP;
-    exit->trap = op->aux;
-    exit->insn = op->insn;
-    exit->pc = pc;
-    exit->info = op->imm;
-    ir_jit_recover_cold(b, values, state, op_idx);
-    set_state_pc(b, state, pc);
+    ir_jit_exit_trap(b, op_idx, state, exit, values);
 }
 
 // 6-argument C slow-path helpers for inline 4 KiB software TLB misses (fit completely in x0..x5).
@@ -253,37 +229,7 @@ static int ir_a64_tlb_store_state_miss(const IrBlock *b, void *state, const IrMe
 }
 
 static void ir_a64_helper_term(const IrBlock *b, void *state, IrExit *exit, uint64_t aux_val) {
-    const IrTerm *t = &b->term;
-    memset(exit, 0, sizeof(*exit));
-    exit->insn = t->insn;
-    switch (t->kind) {
-    case IR_TERM_JUMP:
-        exit->kind = IR_EXIT_JUMP;
-        exit->hint = t->hint;
-        exit->pc = t->pc;
-        break;
-    case IR_TERM_BRANCH:
-        exit->kind = IR_EXIT_JUMP;
-        exit->pc = aux_val ? t->pc : t->pc_false;
-        break;
-    case IR_TERM_JUMP_IND:
-        exit->kind = IR_EXIT_JUMP;
-        exit->hint = t->hint;
-        exit->pc = aux_val;
-        break;
-    case IR_TERM_SYSCALL:
-        exit->kind = IR_EXIT_SYSCALL;
-        exit->pc = t->pc;
-        break;
-    case IR_TERM_TRAP:
-    default:
-        exit->kind = IR_EXIT_TRAP;
-        exit->trap = t->trap;
-        exit->pc = t->pc;
-        exit->info = t->info;
-        break;
-    }
-    set_state_pc(b, state, exit->pc);
+    ir_jit_exit_term(b, state, exit, aux_val);
 }
 
 static IrV128 val_get_v128(const uint64_t *values, IrValue v) {

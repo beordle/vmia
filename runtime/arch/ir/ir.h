@@ -49,7 +49,7 @@ typedef uint32_t IrValue;
 // (division by zero), the front end checks first with EXIT_IF.
 #define IR_OPCODES(X)                                                                              \
     X(NOP)          /* nothing: what the optimizer leaves before it compacts                    */ \
-    X(CONST)        /* ty imm                                                                    */ \
+    X(CONST)        /* ty imm; aux IR_CONST_PC: an address that moves with the block (IrBlock)   */ \
     X(GET)          /* ty, imm = offset in the guest state                                       */ \
     X(PUT)          /* a (of type sty), imm = offset                                             */ \
     X(ADD) X(SUB) X(MUL) X(AND) X(OR) X(XOR)                                                       \
@@ -114,6 +114,15 @@ enum {
     IR_MEM_ALIGNED = 1, // the address must be a multiple of the size, or the access faults (IR_FAULT_GENERAL)
     IR_MEM_STACK = 2,   // the guest's stack (x86's SS): its faults may be of another kind (IrExit.stack)
     IR_MEM_TLS = 4,     // thread-local storage (x86 FS/GS segment): enables cross-function TLS chunk cache
+};
+
+// CONST's aux.
+enum {
+    // An address that depends on where the block runs: imm is its value when the block runs at
+    // IrBlock.pc; run at another address it is imm plus the difference (refactor/37-ir.md, section
+    // 2, "与地址无关的块"). The front end makes these of its PC-relative addresses (ADR, a call's
+    // return address); the optimizer folds them only where the result stays such an address.
+    IR_CONST_PC = 1,
 };
 
 typedef enum { IR_RMW_XCHG, IR_RMW_ADD, IR_RMW_AND, IR_RMW_OR, IR_RMW_XOR } IrRmw;
@@ -318,6 +327,12 @@ typedef struct IrBlock {
     uint8_t compat;    // 1 when guest addresses are 32-bit (< 4 GiB)
     uint8_t native_fn; // IR_NATIVE_* | IR_NATIVE_ABI_* for libc/msvcrt intrinsic fast path
     uint8_t spin_hint; // 1 when the block contains an explicit spin-wait hint (PAUSE / YIELD / WFE)
+    // 1 when the block runs alike at any address whose distance from pc is a multiple of 4 KiB: every
+    // address it holds that depends on where it runs is relative to pc (term pcs, EXIT_IF targets,
+    // insn_pc, ranges: each one moves with it) or an IR_CONST_PC constant; no other value is one.
+    // The front end sets it (the AArch64 one does); ir_optimize keeps it true. A tier that runs a
+    // block only at pc may ignore it (refactor/37-ir.md, section 2).
+    uint8_t relocatable;
     int oom; // an allocation failed: the block is not usable
 } IrBlock;
 
@@ -343,6 +358,15 @@ uint32_t ir_begin_insn(IrBlock *b, uint64_t pc);
 IrValue ir_emit(IrBlock *b, const IrOp *op);
 
 IrValue ir_const(IrBlock *b, IrType ty, uint64_t imm);
+// An i64 address of the block's own code or data, computed from where the block runs (IR_CONST_PC).
+IrValue ir_const_pc(IrBlock *b, uint64_t address);
+static inline int ir_is_const_pc(const IrOp *op) { return op->op == IR_CONST && (op->aux & IR_CONST_PC); }
+// A constant whose value does not depend on where the block runs.
+static inline int ir_is_plain_const(const IrOp *op) { return op->op == IR_CONST && !(op->aux & IR_CONST_PC); }
+// Whether a relocatable block can be generated to run at any address (every address it holds is
+// within 2 GiB of its pc, so code reaches it as pc plus a 32-bit distance, and its traps report no
+// absolute address): what a back end that makes code of one shape for every address checks.
+int ir_block_movable(const IrBlock *b);
 IrValue ir_get(IrBlock *b, IrType ty, uint32_t offset);
 void ir_put(IrBlock *b, uint32_t offset, IrValue v);
 // Two operands of one type, a result of it: ADD .. ROR, UMULH .. SREM, ANDN, and the vector ones

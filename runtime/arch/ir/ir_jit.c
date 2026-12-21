@@ -200,6 +200,8 @@ static int slot_code_matches(const IrCacheHost *host, IrJitSlot *s) {
     const IrBlock *blk = s->shared ? &s->shared->block : &s->block;
     const uint8_t *orig_code = s->shared ? s->shared->orig_code : s->orig_code;
     size_t orig_len = s->shared ? s->shared->orig_len : s->orig_len;
+    // A shared block may have been made where its file is mapped at another address (ir_jit_share.h).
+    uint64_t bias = s->pc - blk->pc;
     // Never treat a 0-byte (unmapped fetch-fault) block or foreign guest layout as a cache hit.
     if (blk->guest != host->guest || orig_len == 0 || blk->nranges == 0 ||
         blk->nranges > IR_BLOCK_RANGES) {
@@ -212,7 +214,7 @@ static int slot_code_matches(const IrCacheHost *host, IrJitSlot *s) {
     size_t at = 0;
     uint8_t stack_buf[256];
     for (uint32_t i = 0; i < blk->nranges; ++i) {
-        uint64_t rpc = blk->ranges[i].pc;
+        uint64_t rpc = blk->ranges[i].pc + bias;
         size_t rlen = blk->ranges[i].len;
         if (at + rlen > orig_len) return 0;
         if (host->same_code) {
@@ -233,7 +235,7 @@ static int slot_code_matches(const IrCacheHost *host, IrJitSlot *s) {
         int wr = 0;
         if (host->writable) {
             for (uint32_t i = 0; i < blk->nranges; ++i) {
-                if (host->writable(host->ctx, blk->ranges[i].pc, blk->ranges[i].len)) {
+                if (host->writable(host->ctx, blk->ranges[i].pc + bias, blk->ranges[i].len)) {
                     wr = 1;
                     break;
                 }
@@ -273,7 +275,9 @@ static int compile_slot(IrJit *jit, const IrCacheHost *host, IrJitSlot *s, uint6
     int have_key0 = 0;
     if (jit->share && jit->share_key_fn && jit->share_key_fn(jit->share_key_ctx, pc, 0, &key0)) {
         have_key0 = 1;
-        const IrJitSharedEntry *hit = ir_jit_share_lookup(jit->share, host, &key0);
+        // Code that runs wherever the file is mapped is found by the file and offset alone.
+        if (jit->share->movable) key0.pc = 0;
+        const IrJitSharedEntry *hit = ir_jit_share_lookup(jit->share, host, &key0, pc);
         if (hit && adopt_shared_slot(jit, host, s, pc, start_gen, hit) == 0) {
             jit->stats.shared_hits++;
             return 0;
