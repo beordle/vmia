@@ -3358,8 +3358,7 @@ static int table_alive(void *context, int64_t host) {
 }
 static int table_wait(void *context, KernelTask *task, _Atomic uint32_t *events, uint32_t seen) {
 #ifdef __wasm_atomics__
-    (void)context;
-    if (task && kernel_task_signal_pending(task)) return -LINUX_EINTR;
+    (void)context, (void)task;
     __builtin_wasm_memory_atomic_wait32((int *)events, (int)seen, 5000000);
     return 0;
 #else
