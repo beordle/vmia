@@ -979,7 +979,7 @@ export class WebGPUVk {
           : (format.startsWith('depth') && format.includes('stencil'))
             ? texture.createView({aspect: 'depth-only'})
             : texture.createView();
-    const isSampledDepth = isDepth && sampleCount === 1 && ((usageBits & 0x4) !== 0);
+    const isSampledDepth = isDepth && sampleCount === 1 && ((usageBits & 0x84) !== 0);
     this.#images.set(id, {
       id, texture, view, sampleView, msaaLayerTextures,
       width: w, height: h, format, vkFormat, sampleCount, arrayLayers, isCube, is3D, mipLevelCount, mipViews: null,

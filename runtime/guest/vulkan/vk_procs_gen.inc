@@ -207,7 +207,7 @@
         {"vkGetPhysicalDeviceImageFormatProperties2KHR", (void *)vkGetPhysicalDeviceImageFormatProperties2_impl},
         {"vkGetPhysicalDeviceMemoryProperties2KHR", (void *)vkGetPhysicalDeviceMemoryProperties2_impl},
         {"vkGetPhysicalDeviceQueueFamilyProperties2KHR", (void *)vkGetPhysicalDeviceQueueFamilyProperties2_impl},
-        {"vkCreateQueryPool", (void *)vkCreateDummy_impl},
+        {"vkCreateQueryPool", (void *)vkCreateQueryPool_impl},
         {"vkDestroyQueryPool", (void *)vkDestroyDummy_impl},
         {"vkWaitSemaphoresKHR", (void *)vkWaitSemaphores_impl},
         {"vkGetSemaphoreCounterValueKHR", (void *)vkGetSemaphoreCounterValue_impl},

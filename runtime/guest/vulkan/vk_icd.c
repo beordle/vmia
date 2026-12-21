@@ -188,6 +188,10 @@ static unsigned char *transport_begin(VkTransport *t, uint32_t op, size_t payloa
 static VkTransport *g_active_transport = NULL;
 static uint32_t g_last_color_img_id = 0;
 static uint8_t g_query_written[1024];
+static uint8_t g_query_is_ts[1024];
+static uint64_t g_query_ts_val[1024];
+static uint64_t g_query_ts_clock = 1000ull;
+static uint32_t g_next_query_pool_id = 1u;
 
 static int transport_open(VkTransport *t) {
     vk_memset(t, 0, sizeof(*t));
@@ -575,6 +579,8 @@ static void vkGetPhysicalDeviceProperties_impl(VmiaPhysDev *pd, void *props_out)
     lim_u32 = 4096;
     vk_memcpy(p + 332, &lim_u32, 4); // maxMemoryAllocationCount
     vk_memcpy(p + 336, &lim_u32, 4); // maxSamplerAllocationCount
+    uint64_t bigran = 1;
+    vk_memcpy(p + 344, &bigran, 8);  // bufferImageGranularity
     lim_u32 = 4;
     vk_memcpy(p + 360, &lim_u32, 4); // maxBoundDescriptorSets
     lim_u32 = 32;
@@ -591,7 +597,7 @@ static void vkGetPhysicalDeviceProperties_impl(VmiaPhysDev *pd, void *props_out)
     vk_memcpy(p + 436, &lim_u32, 4); // maxVertexInputBindingStride
     lim_u32 = 128;
     vk_memcpy(p + 440, &lim_u32, 4); // maxVertexOutputComponents
-    lim_u32 = 4;
+    lim_u32 = 32;
     vk_memcpy(p + 476, &lim_u32, 4); // maxGeometryShaderInvocations
     lim_u32 = 64;
     vk_memcpy(p + 480, &lim_u32, 4); // maxGeometryInputComponents
@@ -681,6 +687,7 @@ static void vkGetPhysicalDeviceProperties_impl(VmiaPhysDev *pd, void *props_out)
     lim_u32 = 5;
     for (size_t off = 692; off <= 708; off += 4) vk_memcpy(p + off - d32, &lim_u32, 4); // sampled/storageImageSampleCounts
     lim_u32 = 1;
+    vk_memcpy(p + 712 - d32, &lim_u32, 4);  // maxSampleMaskWords
     vk_memcpy(p + 716 - d32, &lim_u32, 4);  // timestampComputeAndGraphics
     float ts_period = 1.0f;
     vk_memcpy(p + 720 - d32, &ts_period, 4);// timestampPeriod
@@ -688,11 +695,15 @@ static void vkGetPhysicalDeviceProperties_impl(VmiaPhysDev *pd, void *props_out)
     vk_memcpy(p + 724 - d32, &lim_u32, 4); // maxClipDistances
     vk_memcpy(p + 728 - d32, &lim_u32, 4); // maxCullDistances
     vk_memcpy(p + 732 - d32, &lim_u32, 4); // maxCombinedClipAndCullDistances
-    float one_f = 1.0f, max_pt_f = 256.0f;
+    lim_u32 = 2;
+    vk_memcpy(p + 736 - d32, &lim_u32, 4); // discreteQueuePriorities
+    float one_f = 1.0f, max_pt_f = 256.0f, max_lw_f = 8.0f;
     vk_memcpy(p + 740 - d32, &one_f, 4);    // pointSizeRange[0]
     vk_memcpy(p + 744 - d32, &max_pt_f, 4); // pointSizeRange[1] (emulated via quad expansion)
-    vk_memcpy(p + 748 - d32, &one_f, 4);   // lineWidthRange[0]
-    vk_memcpy(p + 752 - d32, &one_f, 4);   // lineWidthRange[1]
+    vk_memcpy(p + 748 - d32, &one_f, 4);    // lineWidthRange[0]
+    vk_memcpy(p + 752 - d32, &max_lw_f, 4); // lineWidthRange[1]
+    vk_memcpy(p + 756 - d32, &one_f, 4);    // pointSizeGranularity
+    vk_memcpy(p + 760 - d32, &one_f, 4);    // lineWidthGranularity
 }
 
 static void vkGetPhysicalDeviceFeatures_impl(VmiaPhysDev *pd, void *features_out) {
@@ -2446,7 +2457,16 @@ static VkResult vkQueueSubmit_impl(VmiaQueue *q, uint32_t count, const void *sub
                     if ((op->gx & 0x20000000u) != 0u) {
                         uint32_t slot = op->gx & 0x3FFu;
                         uint32_t qcnt = (op->gx >> 10) & 0x3FFu;
-                        for (uint32_t qi = 0; qi < qcnt; ++qi) g_query_written[(slot + qi) & 1023u] = 0;
+                        for (uint32_t qi = 0; qi < qcnt; ++qi) {
+                            uint32_t s = (slot + qi) & 1023u;
+                            g_query_written[s] = 0;
+                            g_query_ts_val[s] = 0;
+                        }
+                    } else if ((op->gx & 0x10000000u) != 0u) {
+                        uint32_t s = op->gx & 0x3FFu;
+                        g_query_written[s] = 1;
+                        g_query_is_ts[s] = 1;
+                        g_query_ts_val[s] = (g_query_ts_clock += 1000ull);
                     } else {
                         if ((op->gx & 0x80000000u) != 0u) g_query_written[op->gx & 0x3FFu] = 1;
                         unsigned char *p = transport_begin(t, VK_OP_SET_STENCIL_REF, 4);
@@ -4092,11 +4112,17 @@ static void vkCmdBeginRenderPass_impl(VmiaCmdBuf *cb, const void *bi_raw, uint32
         return;
     }
     if (rp && rp->subpass_count == 1u && fb && fb->att_count > 0u) {
-        int has_resolve = 0;
-        for (uint32_t ci = 0; ci < rp->sp_color_count[0] && ci < VK_MAX_COLOR_ATTACHMENTS; ++ci) {
-            if (rp->sp_resolve_att[0][ci] != 0xFFFFFFFFu) { has_resolve = 1; break; }
+        int use_subpass = (rp->sp_color_count[0] != fb->color_count)
+                       || (rp->sp_depth_att[0] != (fb->depth_att_idx >= 0 ? (uint32_t)fb->depth_att_idx : 0xFFFFFFFFu));
+        if (!use_subpass) {
+            for (uint32_t ci = 0; ci < rp->sp_color_count[0] && ci < VK_MAX_COLOR_ATTACHMENTS; ++ci) {
+                if (rp->sp_resolve_att[0][ci] != 0xFFFFFFFFu || rp->sp_color_att[0][ci] != (uint32_t)fb->color_att_idx[ci]) {
+                    use_subpass = 1;
+                    break;
+                }
+            }
         }
-        if (has_resolve) {
+        if (use_subpass) {
             cb_emit_subpass(cb, rp, fb, 0, ccnt, cvals, 1);
             return;
         }
@@ -4912,8 +4938,43 @@ static void vkCmdNextSubpass2_impl(VmiaCmdBuf *cb, const void *sb, const void *s
 
 // ---- Vulkan 1.0/1.1 core queries, indirect draw/dispatch, events, misc & advertised EXT procs ----
 
+typedef struct VmiaQueryPool {
+    uint32_t pool_id;
+    uint32_t query_type;
+    uint32_t query_count;
+    uint32_t pad;
+} VmiaQueryPool;
+
 static inline uint32_t vk_query_slot(VkHandle64 qp, uint32_t q) {
-    return (uint32_t)((((qp & 0x1Fu) * 32u) + (q & 0x1Fu)) & 1023u);
+    const VmiaQueryPool *p = (const VmiaQueryPool *)h64_to_ptr(qp);
+    uint32_t pid = p ? p->pool_id : (uint32_t)(qp >> 4);
+    return (uint32_t)((((pid & 0x1Fu) * 32u) + (q & 0x1Fu)) & 1023u);
+}
+static VkResult vkCreateQueryPool_impl(VmiaDevice *d, const void *ci_raw, const void *alloc, VkHandle64 *out) {
+    (void)d; (void)alloc;
+    if (!out) return VK_ERROR_INITIALIZATION_FAILED;
+    VmiaQueryPool *p = vk_alloc(sizeof(VmiaQueryPool));
+    if (!p) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    uint32_t qtype = 0, qcnt = 32;
+    if (ci_raw) {
+        const unsigned char *ci = (const unsigned char *)ci_raw;
+        size_t off_qt = sizeof(void *) == 4 ? 12 : 20;
+        vk_memcpy(&qtype, ci + off_qt, 4);
+        vk_memcpy(&qcnt, ci + off_qt + 4, 4);
+    }
+    p->pool_id = g_next_query_pool_id++;
+    p->query_type = qtype;
+    p->query_count = qcnt;
+    uint32_t n = qcnt > 32u ? 32u : qcnt;
+    uint32_t base = (p->pool_id & 0x1Fu) * 32u;
+    for (uint32_t qi = 0; qi < n; ++qi) {
+        uint32_t s = (base + qi) & 1023u;
+        g_query_written[s] = 0;
+        g_query_is_ts[s] = (qtype == 2u) ? 1u : 0u;
+        g_query_ts_val[s] = 0;
+    }
+    *out = ptr_to_h64(p);
+    return VK_SUCCESS;
 }
 static void vkCmdBeginQuery_impl(VmiaCmdBuf *cb, VkHandle64 qp, uint32_t q, uint32_t flags) {
     (void)flags;
@@ -4948,7 +5009,14 @@ static void vkCmdResetQueryPool_impl(VmiaCmdBuf *cb, VkHandle64 qp, uint32_t fir
     op->kind = 10; // sentinel: bit 29 = reset query slots in submission order
     op->gx = 0x20000000u | (slot & 0x3FFu) | (c << 10);
 }
-static void vkCmdWriteTimestamp_impl(VmiaCmdBuf *cb, uint32_t stage, VkHandle64 qp, uint32_t q) { (void)cb; (void)stage; (void)qp; (void)q; }
+static void vkCmdWriteTimestamp_impl(VmiaCmdBuf *cb, uint32_t stage, VkHandle64 qp, uint32_t q) {
+    (void)stage;
+    if (!cb) return;
+    VmiaRecordedOp *op = cb_push_op(cb);
+    if (!op) return;
+    op->kind = 10; // sentinel: bit 28 = write timestamp in submission order
+    op->gx = 0x10000000u | vk_query_slot(qp, q);
+}
 static void vkCmdCopyQueryPoolResults_impl(VmiaCmdBuf *cb, VkHandle64 qp, uint32_t first, uint32_t cnt, VkHandle64 dst_h, VkDeviceSize off, VkDeviceSize stride, uint32_t flags) {
     VmiaBuffer *dst = h64_to_ptr(dst_h);
     if (!cb || !dst || !cnt) return;
@@ -4964,14 +5032,37 @@ static void vkCmdCopyQueryPoolResults_impl(VmiaCmdBuf *cb, VkHandle64 qp, uint32
 static VkResult vkGetQueryPoolResults_impl(VmiaDevice *d, VkHandle64 qp, uint32_t first, uint32_t cnt, size_t data_sz, void *data, VkDeviceSize stride, uint32_t flags) {
     if (!d || !d->inst || !data || !data_sz || !cnt) return VK_SUCCESS;
     uint32_t slot = vk_query_slot(qp, first);
-    uint32_t any_unwritten = 0;
+    uint32_t any_unwritten = 0, any_written = 0;
+    const VmiaQueryPool *qpool = (const VmiaQueryPool *)h64_to_ptr(qp);
+    int is_ts = (qpool && qpool->query_type == 2u) || g_query_is_ts[slot];
     for (uint32_t qi = 0; qi < cnt; ++qi) {
-        if (!g_query_written[(slot + qi) & 1023u]) { any_unwritten = 1; break; }
+        if (g_query_written[(slot + qi) & 1023u]) any_written = 1;
+        else any_unwritten = 1;
     }
-    if (any_unwritten) {
+    uint32_t val_sz = (flags & 1u) ? 8u : 4u;
+    uint32_t compact_str = (flags & 4u) ? (val_sz * 2u) : val_sz;
+    uint32_t str = stride ? (uint32_t)stride : compact_str;
+    if (is_ts) {
+        for (uint32_t qi = 0; qi < cnt; ++qi) {
+            uint32_t s = (slot + qi) & 1023u;
+            size_t doff = (size_t)qi * str;
+            if (g_query_written[s]) {
+                uint64_t v = g_query_ts_val[s];
+                uint64_t avail = 1ull;
+                if (doff + val_sz <= data_sz) vk_memcpy((unsigned char *)data + doff, &v, val_sz);
+                if ((flags & 4u) && doff + val_sz * 2u <= data_sz) vk_memcpy((unsigned char *)data + doff + val_sz, &avail, val_sz);
+            } else {
+                uint64_t zero = 0ull;
+                if ((flags & 4u)) {
+                    if (doff + val_sz <= data_sz) vk_memcpy((unsigned char *)data + doff, &zero, val_sz);
+                    if (doff + val_sz * 2u <= data_sz) vk_memcpy((unsigned char *)data + doff + val_sz, &zero, val_sz);
+                }
+            }
+        }
+        return any_unwritten ? 1 /* VK_NOT_READY */ : VK_SUCCESS;
+    }
+    if (any_unwritten && !any_written) {
         if (flags & 4u) { // VK_QUERY_RESULT_WITH_AVAILABILITY_BIT: zero availability word only
-            uint32_t val_sz = (flags & 1u) ? 8u : 4u;
-            uint32_t str = stride ? (uint32_t)stride : (val_sz * 2u);
             for (uint32_t qi = 0; qi < cnt; ++qi) {
                 size_t aoff = (size_t)qi * str + val_sz;
                 if (aoff + val_sz <= data_sz) vk_memset((unsigned char *)data + aoff, 0, val_sz);
@@ -4979,9 +5070,6 @@ static VkResult vkGetQueryPoolResults_impl(VmiaDevice *d, VkHandle64 qp, uint32_
         }
         return 1 /* VK_NOT_READY */;
     }
-    uint32_t val_sz = (flags & 1u) ? 8u : 4u;
-    uint32_t compact_str = (flags & 4u) ? (val_sz * 2u) : val_sz;
-    uint32_t str = stride ? (uint32_t)stride : compact_str;
     uint32_t compact_total = cnt * compact_str;
     if (compact_total > 4096u) compact_total = 4096u;
     // Reuse a dedicated scratch buffer id (0x7FFFFF01) to resolve & read back occlusion queries compactly,
@@ -5027,13 +5115,17 @@ static VkResult vkGetQueryPoolResults_impl(VmiaDevice *d, VkHandle64 qp, uint32_
             for (uint32_t qi = 0; qi < cnt; ++qi) {
                 size_t soff = (size_t)qi * compact_str;
                 size_t doff = (size_t)qi * str;
-                if (soff + compact_str <= got && doff + compact_str <= data_sz) {
-                    vk_memcpy((unsigned char *)data + doff, src + soff, compact_str);
+                if (g_query_written[(slot + qi) & 1023u]) {
+                    if (soff + compact_str <= got && doff + compact_str <= data_sz) {
+                        vk_memcpy((unsigned char *)data + doff, src + soff, compact_str);
+                    }
+                } else if (flags & 4u) {
+                    if (doff + compact_str <= data_sz) vk_memset((unsigned char *)data + doff, 0, compact_str);
                 }
             }
         }
     }
-    return VK_SUCCESS;
+    return any_unwritten ? 1 /* VK_NOT_READY */ : VK_SUCCESS;
 }
 static void vkResetQueryPool_impl(VmiaDevice *d, VkHandle64 qp, uint32_t first, uint32_t cnt) {
     (void)d;
