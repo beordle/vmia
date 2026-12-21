@@ -32,5 +32,7 @@ void host_events_init_with_fd(GuestFdTable *files, const KernelBlockHooks *block
 // The process's epoll instances, for a restore to make them again (KernelSnapshotRestore.epolls).
 KernelEpollRegistry *host_events_registry(void);
 uint32_t host_events_poll_ready(uintptr_t handle, unsigned kind);
+// The same for `count` handles with one poll (KernelHostReadyPollMany).
+void host_events_poll_ready_many(const uintptr_t *handles, const unsigned *kinds, uint32_t *masks, size_t count);
 
 #endif

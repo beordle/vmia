@@ -379,6 +379,7 @@ int darwin_instance_shared_attach(KernelLocalInstance *local, int broker) {
     local->instance.release_handle = release_handle;
     local->instance.dial = dial;
     kernel_host_ready_set_poll(&local->host_ready, host_events_poll_ready);
+    kernel_host_ready_set_poll_many(&local->host_ready, host_events_poll_ready_many);
     kernel_wake_set_service(&local->wake, &shared->events.host_requests, service_instance, local);
     return 0;
 }

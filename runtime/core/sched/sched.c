@@ -611,7 +611,10 @@ int kernel_sched_step_worker(KernelSched *sched, uint32_t worker_id, int64_t *de
     else if (sched->runnable && can_run_locked(sched)) kernel_cond_signal(&sched->wakeup);
     need_poller = sched->poller_active &&
                   (wake_others || (end == KERNEL_SLICE_PARKED && task->park.native_count) ||
-                   (thread->timer.queued && sched->timers == &thread->timer));
+                   (end != KERNEL_SLICE_GONE && thread->timer.queued && sched->timers == &thread->timer));
+    // Publish after every touch of `thread` so another worker reaping KERNEL_SLICE_GONE cannot
+    // free `thread` while this worker is still detaching it from the scheduler.
+    if (end == KERNEL_SLICE_GONE) atomic_store_explicit(&thread->gone_done, 1, memory_order_release);
     kernel_mutex_unlock(&sched->lock);
     wake_poller_if_needed(sched, need_poller);
     return 1;

@@ -241,6 +241,7 @@ struct WasmProcess {
     uint64_t musl_text; // verified immutable musl text in this process, zero on remap
     WasmThread main_thread;
     unsigned live_threads;
+    unsigned pending_gone; // threads on worker.gone awaiting scheduler detach + let_go()
     KernelProgram program; // the program it runs, prepared, until loaded
     int ended, exit_code;  // its last thread ended (a process that ends alone), with this status
     SnapshotLazy *fork_lazy; // zero-pull lazy chunk descriptors inherited on fork (freed on exit/exec)
@@ -2816,6 +2817,7 @@ static KernelSliceEnd end_thread(WasmThread *t, int status) {
     }
     kernel_lock_release(task);
     kernel_mutex_lock(&worker.gone_lock);
+    ++self->pending_gone;
     t->next_gone = worker.gone;
     worker.gone = t;
     kernel_mutex_unlock(&worker.gone_lock);
@@ -2828,21 +2830,35 @@ static KernelInprocessChild child_of(WasmProcess *self) {
 }
 
 // What the scheduler no longer has: the threads that ended in the last step, and the processes
-// whose last thread they were.
+// whose last thread they were. Under M:N, a helper worker may still be finishing
+// kernel_sched_step_worker() for a thread on worker.gone; only reap threads with gone_done == 1.
 static void let_go(void) {
     kernel_mutex_lock(&worker.gone_lock);
-    WasmThread *list = worker.gone;
-    worker.gone = NULL;
+    WasmThread *ready = NULL, *keep = NULL;
+    for (WasmThread *t = worker.gone, *next; t; t = next) {
+        next = t->next_gone;
+        if (atomic_load_explicit(&t->sched.gone_done, memory_order_acquire)) {
+            t->next_gone = ready;
+            ready = t;
+        } else {
+            t->next_gone = keep;
+            keep = t;
+        }
+    }
+    worker.gone = keep;
     kernel_mutex_unlock(&worker.gone_lock);
-    while (list) {
-        WasmThread *t = list;
-        list = t->next_gone;
+    while (ready) {
+        WasmThread *t = ready;
+        ready = t->next_gone;
         WasmProcess *self = t->process;
         ir_interp_destroy(&t->interp);
         wasm_dual_a64_free(t->a64);
         t->a64 = NULL;
         kernel_task_release(&t->task);
-        int last = self->ended && !self->live_threads;
+        kernel_mutex_lock(&worker.gone_lock);
+        if (self->pending_gone) --self->pending_gone;
+        int last = self->ended && !self->live_threads && !self->pending_gone;
+        kernel_mutex_unlock(&worker.gone_lock);
         if (t != &self->main_thread) free(t);
         if (last && kernel_inprocess_ends_alone(&worker.inprocess, &self->process)) {
             KernelInprocessChild child = child_of(self);
@@ -3528,6 +3544,7 @@ static const GuestAbi *native_wasm_abi_get(void) {
         native_wasm_abi_storage.signal_frame_push = native_wasm_signal_frame_push;
         native_wasm_abi_storage.signal_frame_pop = native_wasm_signal_frame_pop;
         native_wasm_abi_storage.syscall_restart = native_wasm_syscall_restart;
+        native_wasm_abi_storage.syscall_arguments = NULL;
         native_wasm_abi_storage.context_save = native_wasm_context_save;
         native_wasm_abi_storage.context_load = native_wasm_context_load;
         native_wasm_abi_storage.context_encode = NULL;

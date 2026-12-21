@@ -61,7 +61,10 @@ int64_t kernel_pipe_link(KernelPipeData *from, const KernelPipeStorage *from_sto
 int kernel_pipe_append_buffer(KernelPipeData *data, const KernelPipeStorage *storage, uint16_t begin, uint16_t end,
                               const void *bytes);
 
+// A pipe of the instance. Its own lock word (shared_pipe.c, "Locks") guards its queue, its counts
+// and the records of its ends; the store's lock guards the slots.
 typedef struct {
+    _Atomic uint32_t lock;
     uint64_t device, inode;
     uint64_t reader_opens, writer_opens;
     uint32_t readers, writers;
@@ -84,10 +87,10 @@ typedef struct {
 } KernelSharedFifoEnd;
 
 typedef struct {
-    _Atomic uint32_t lock;
+    _Atomic uint32_t lock; // the slots of pipes and ends, the pages reserved (shared_pipe.c, "Locks")
     uint32_t reserved_pages;
-    uint32_t committed_bytes;
-    uint64_t occupied[KERNEL_PIPE_POOL_PAGES / 64];
+    uint32_t committed_bytes;                       // atomic (core/event/pipe.c)
+    uint64_t occupied[KERNEL_PIPE_POOL_PAGES / 64]; // atomic (core/event/pipe.c)
     uint64_t anonymous_inode;
     // Bumped by a process of the instance that makes the first marker file of a host directory
     // mount (core/fs/hostfs.h): the others' hostfs look at the mount's root again.

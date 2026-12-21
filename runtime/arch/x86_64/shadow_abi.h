@@ -48,7 +48,7 @@ extern uint32_t x86_darwin_state_offset;
 // it, X86_TABLE_ENTRIES bytes on. So an empty entry is 0, and the engine empties the table by
 // giving its pages back zero, without writing them (x86_shadow_reset_all), and translated code
 // finds the header with one more `lea`.
-#define X86_TABLE_BITS 16
+#define X86_TABLE_BITS 18
 // Entries for each index: a lookup probes them in turn, the most recently published first.
 #define X86_TABLE_WAYS 2
 #define X86_TABLE_SIZE (1 << X86_TABLE_BITS)

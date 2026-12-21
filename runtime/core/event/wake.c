@@ -47,6 +47,7 @@ void kernel_wake_forked(KernelWake *wake) {
                 continue;
             }
             kernel_wq_init(&watch->queue);
+            watch->queue.wake_point = watch->point;
             prev = watch;
             link = &watch->next;
         }
@@ -109,6 +110,7 @@ static void watch_point(KernelWake *wake, KernelWakeWatch *watch, KernelWakePoin
     watch->in_seen = atomic_load(&point->in);
     watch->out_seen = atomic_load(&point->out);
     kernel_wq_init(&watch->queue);
+    watch->queue.wake_point = point;
     kernel_rwlock_write_lock(stripe_of(wake, point));
     // Insert before the first watch for this point, or start a new group.
     KernelWakeWatch **head = &wake->watches[bucket(point)];
