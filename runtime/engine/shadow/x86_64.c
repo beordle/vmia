@@ -508,9 +508,35 @@ static uint64_t guest_vector_state(const GuestX86Xstate *area) {
     return end <= X86_XSAVE_BYTES ? mask : 0;
 }
 
-// Emulated RDTSC and RDTSCP read nanoseconds of the guest's monotonic clock (core/task/clock.h), which
-// a restored process finds where it left it, unless the host has a counter of its own.
-static uint64_t guest_clock_counter(void) { return (uint64_t)kernel_clock_monotonic_ns(); }
+// --debug tsc-hz=HZ: the rate the guest's TSC (emulated RDTSC/RDTSCP and the vDSO's fast clocks)
+// ticks at. A deliberately low, constant HZ keeps the cycle counts that anti-tamper shells read
+// between two RDTSCs (VM/debugger timing checks) within believable thresholds, without
+// instrumenting the hot path: the reported cycles are the guest's real elapsed nanoseconds times
+// HZ/1e9, so a low HZ absorbs translation's slowdown while every clock stays mutually consistent
+// (the vDSO and clock_gettime convert the same counter back through the same HZ). Default 1 GHz
+// reproduces the guest's monotonic nanoseconds exactly, so ordinary runs and their snapshots are
+// unchanged (refactor/56-virtual-time.md).
+static uint64_t shadow_tsc_hz(void) {
+    static uint64_t tsc_hz_cached; // 0 until resolved; resolves to the same value on every thread
+    uint64_t hz = __atomic_load_n(&tsc_hz_cached, __ATOMIC_RELAXED);
+    if (hz) return hz;
+    const char *text = debug_option("tsc-hz");
+    hz = text ? strtoull(text, NULL, 0) : 0;
+    if (!hz) hz = UINT64_C(1000000000);
+    __atomic_store_n(&tsc_hz_cached, hz, __ATOMIC_RELAXED);
+    return hz;
+}
+
+// Emulated RDTSC and RDTSCP read the guest's monotonic clock (core/task/clock.h), which a restored
+// process finds where it left it, unless the host has a counter of its own. The guest's monotonic
+// nanoseconds are reported at shadow_tsc_hz() ticks per second; at the default 1 GHz this is the
+// nanosecond count unchanged.
+static uint64_t guest_clock_counter(void) {
+    uint64_t ns = (uint64_t)kernel_clock_monotonic_ns();
+    uint64_t hz = shadow_tsc_hz();
+    if (hz == UINT64_C(1000000000)) return ns;
+    return (uint64_t)((unsigned __int128)ns * hz / UINT64_C(1000000000));
+}
 
 static uint64_t host_tsc(void) {
     uint32_t low, high;
@@ -526,7 +552,7 @@ GuestVdsoCounter x86_shadow_vdso_counter(const X86InsnPolicy *policy, uint64_t (
         return guest_host_cpu()->tsc_invariant && host_tsc_trusted ? (GuestVdsoCounter){.read = host_tsc} : none;
     case X86_INSN_EMULATE:
         if (read_tsc) return (GuestVdsoCounter){.read = read_tsc};
-        return (GuestVdsoCounter){.read = guest_clock_counter, .hz = UINT64_C(1000000000)};
+        return (GuestVdsoCounter){.read = guest_clock_counter, .hz = shadow_tsc_hz()};
     default:
         return none;
     }
