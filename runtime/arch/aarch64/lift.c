@@ -247,6 +247,41 @@ static void put_vreg_scalar(IrBlock *b, unsigned rd, unsigned bytes, IrValue v) 
     ir_put(b, off + 8u, ir_const(b, IR_I64, 0));
 }
 
+// A v128 constant: lo in bytes 0..7, hi in 8..15.
+static IrValue v128_const(IrBlock *b, uint64_t lo, uint64_t hi) {
+    return ir_vec(b, IR_VUNPCKL, 3, ir_conv(b, IR_ZEXT, IR_V128, ir_const(b, IR_I64, lo)),
+                  ir_conv(b, IR_ZEXT, IR_V128, ir_const(b, IR_I64, hi)));
+}
+
+// Writes a vector result to Vd: all 16 bytes when q, else its low 8 and zeros above.
+static void put_vreg_q(IrBlock *b, unsigned rd, unsigned q, IrValue v) {
+    if (q) {
+        ir_put(b, AARCH64_SLOT_VREG(rd), v);
+    } else {
+        ir_put(b, AARCH64_SLOT_VREG(rd), ir_conv(b, IR_TRUNC, IR_I64, v));
+        ir_put(b, AARCH64_SLOT_VREG(rd) + 8u, ir_const(b, IR_I64, 0));
+    }
+}
+
+// Byte i of the result is byte at[i] of x (from[i] == 0) or of y (from[i] == 1); from[i] < 0 is 0.
+// One swizzle per source used (IR_VSWIZZLE gives 0 for an index of 16 or more).
+static IrValue permute_bytes(IrBlock *b, IrValue x, IrValue y, const int8_t from[16], const uint8_t at[16]) {
+    IrValue res = IR_NONE;
+    for (int src = 0; src < 2; ++src) {
+        uint64_t half[2] = {0, 0};
+        int used = 0;
+        for (unsigned i = 0; i < 16; ++i) {
+            uint64_t index = from[i] == src ? at[i] : 0x80u;
+            used |= from[i] == src;
+            half[i / 8] |= index << (8 * (i % 8));
+        }
+        if (!used) continue;
+        IrValue part = ir_vec(b, IR_VSWIZZLE, 0, src ? y : x, v128_const(b, half[0], half[1]));
+        res = res == IR_NONE ? part : ir_bin(b, IR_OR, res, part);
+    }
+    return res == IR_NONE ? ir_conv(b, IR_ZEXT, IR_V128, ir_const(b, IR_I64, 0)) : res;
+}
+
 // Probe an FP/SIMD helper at lift time (its opcode dispatch depends solely on `insn`).
 // Supported encodings emit a plain VOID IR_CALL; unsupported encodings terminate the block
 // cleanly with IR_TERM_TRAP(IR_TRAP_UNIMPLEMENTED, pc, insn), satisfying ir_check's
@@ -328,17 +363,98 @@ static int lift_simd_fast(IrBlock *b, uint32_t insn) {
         return 1;
     }
 
-    // 1b. Single-register TBL: Vd.{8B,16B}, {Vn.16B}, Vm.{8B,16B} -> native Wasm i8x16.swizzle
-    if ((insn & 0xbfe0fc00u) == 0x0e000000u) {
-        IrValue vn = ir_get(b, IR_V128, AARCH64_SLOT_VREG(rn));
-        IrValue vm = ir_get(b, IR_V128, AARCH64_SLOT_VREG(rm));
-        IrValue res = ir_vec(b, IR_VSWIZZLE, 0, vn, vm);
-        if (q) {
-            ir_put(b, AARCH64_SLOT_VREG(rd), res);
-        } else {
-            ir_put(b, AARCH64_SLOT_VREG(rd), ir_conv(b, IR_TRUNC, IR_I64, res));
-            ir_put(b, AARCH64_SLOT_VREG(rd) + 8u, ir_const(b, IR_I64, 0));
+    // 1b. TBL / TBX with one to four table registers (Vn, Vn+1, .. modulo 32): byte i is byte idx of the
+    //     table, or 0 (TBL) / Vd's byte (TBX) when idx is past its end. Register r is swizzled by idx - 16r,
+    //     which is 16 or more (so 0) for every byte that is not in register r.
+    if ((insn & 0xbfe08c00u) == 0x0e000000u) {
+        unsigned nregs = ((insn >> 13) & 3u) + 1u;
+        unsigned tbx = (insn >> 12) & 1u;
+        IrValue idx = ir_get(b, IR_V128, AARCH64_SLOT_VREG(rm));
+        IrValue res = IR_NONE;
+        for (unsigned r = 0; r < nregs; ++r) {
+            IrValue table = ir_get(b, IR_V128, AARCH64_SLOT_VREG((rn + r) & 31u));
+            IrValue at = r ? ir_vec(b, IR_VSUB, 0, idx, ir_vec(b, IR_VSPLAT, 0, ir_const(b, IR_I32, 16u * r), IR_NONE))
+                           : idx;
+            IrValue part = ir_vec(b, IR_VSWIZZLE, 0, table, at);
+            res = r ? ir_bin(b, IR_OR, res, part) : part;
         }
+        if (tbx) { // keep Vd's byte where idx >= 16 * nregs: max(idx, limit) == idx
+            IrValue limit = ir_vec(b, IR_VSPLAT, 0, ir_const(b, IR_I32, 16u * nregs), IR_NONE);
+            IrValue past = ir_vec(b, IR_VCMPEQ, 0, ir_vec(b, IR_VMAXU, 0, idx, limit), idx);
+            res = ir_bin(b, IR_OR, res, ir_bin(b, IR_AND, past, ir_get(b, IR_V128, AARCH64_SLOT_VREG(rd))));
+        }
+        put_vreg_q(b, rd, q, res);
+        return 1;
+    }
+
+    // 1d. Permute: UZP1/2, TRN1/2, ZIP1/2 (Arm ARM "UZP1", "TRN1", "ZIP1"): byte maps of Vn and Vm.
+    if ((insn & 0xbf208c00u) == 0x0e000800u && (size < 3 || q)) {
+        unsigned opcode = (insn >> 12) & 7u;
+        if (opcode != 0 && opcode != 4) {
+            unsigned part = opcode >> 2, kind = opcode & 3u; // kind 1 UZP, 2 TRN, 3 ZIP
+            unsigned esize = 1u << size, elements = (q ? 16u : 8u) / esize;
+            int8_t from[16];
+            uint8_t at[16];
+            for (unsigned e = 0; e < 16u / esize; ++e) {
+                int src = -1;
+                unsigned elem = 0;
+                if (e < elements) {
+                    if (kind == 1) { // UZP: element 2e + part of Vm:Vn
+                        unsigned c = 2u * e + part;
+                        src = c >= elements;
+                        elem = c % elements;
+                    } else if (kind == 2) { // TRN
+                        src = (int)(e & 1u);
+                        elem = (e & ~1u) + part;
+                    } else { // ZIP
+                        src = (int)(e & 1u);
+                        elem = part * elements / 2u + e / 2u;
+                    }
+                }
+                for (unsigned k = 0; k < esize; ++k) {
+                    from[e * esize + k] = (int8_t)src;
+                    at[e * esize + k] = (uint8_t)(elem * esize + k);
+                }
+            }
+            IrValue vn = ir_get(b, IR_V128, AARCH64_SLOT_VREG(rn));
+            IrValue vm = ir_get(b, IR_V128, AARCH64_SLOT_VREG(rm));
+            put_vreg_q(b, rd, q, permute_bytes(b, vn, vm, from, at));
+            return 1;
+        }
+    }
+
+    // 1e. REV64 (U=0, opcode 0), REV32 (U=1, opcode 0), REV16 (U=0, opcode 1): the bytes of each element
+    //     of size 1 << size reversed within containers of 8, 4 or 2 bytes.
+    if ((insn & 0x9f3fec00u) == 0x0e200800u) {
+        unsigned u = (insn >> 29) & 1u, opcode = (insn >> 12) & 1u;
+        unsigned container = opcode ? 2u : u ? 4u : 8u, esize = 1u << size;
+        if (!(opcode && u) && esize < container) {
+            int8_t from[16];
+            uint8_t at[16];
+            for (unsigned i = 0; i < 16; ++i) {
+                unsigned base = i & ~(container - 1u), within = i & (container - 1u);
+                unsigned elem = within / esize, k = within % esize;
+                from[i] = 0;
+                at[i] = (uint8_t)(base + (container / esize - 1u - elem) * esize + k);
+            }
+            put_vreg_q(b, rd, q, permute_bytes(b, ir_get(b, IR_V128, AARCH64_SLOT_VREG(rn)), IR_NONE, from, at));
+            return 1;
+        }
+    }
+
+    // 1f. XTN / XTN2 (two-register misc, U=0, opcode 10010): each element of 2 << size bytes truncated to
+    //     1 << size; XTN writes the low half and zeros the high one, XTN2 writes the high half only.
+    if ((insn & 0xbf3ffc00u) == 0x0e212800u && size < 3) {
+        unsigned esize = 1u << size;
+        int8_t from[16];
+        uint8_t at[16];
+        for (unsigned i = 0; i < 16; ++i) {
+            from[i] = i < 8 ? 0 : -1;
+            at[i] = (uint8_t)((i / esize) * 2u * esize + i % esize);
+        }
+        IrValue narrow = permute_bytes(b, ir_get(b, IR_V128, AARCH64_SLOT_VREG(rn)), IR_NONE, from, at);
+        if (q) ir_put(b, AARCH64_SLOT_VREG(rd) + 8u, ir_conv(b, IR_TRUNC, IR_I64, narrow));
+        else put_vreg_q(b, rd, 0, narrow);
         return 1;
     }
 
@@ -365,6 +481,52 @@ static int lift_simd_fast(IrBlock *b, uint32_t insn) {
                 }
                 return 1;
             }
+        }
+    }
+
+    // 1g. SHRN/RSHRN(2) (U=0, opcode 10000/10001) and SSHLL/USHLL(2) (opcode 10100): narrowing shift
+    //     right of elements of 2 << log2 bytes, and widening shift left of elements of 1 << log2 bytes.
+    if ((insn & 0x9f800400u) == 0x0f000400u && ((insn >> 19) & 0xfu) != 0 && ((insn >> 19) & 8u) == 0) {
+        unsigned immh = (insn >> 19) & 0xfu, u = (insn >> 29) & 1u;
+        unsigned opcode = (insn >> 11) & 0x1fu;
+        unsigned log2 = (immh & 4u) ? 2u : (immh & 2u) ? 1u : 0u, ebits = 8u << log2;
+        unsigned imm = (immh << 3) | ((insn >> 16) & 7u);
+        IrValue vn = ir_get(b, IR_V128, AARCH64_SLOT_VREG(rn));
+        if ((opcode == 16u || opcode == 17u) && u == 0) {
+            unsigned shift = 2u * ebits - imm; // 1 .. ebits
+            IrValue wide = vn;
+            if (opcode == 17u) {
+                uint64_t round = UINT64_C(1) << (shift - 1u);
+                IrValue rc = log2 == 2u ? v128_const(b, round, round)
+                                        : ir_vec(b, IR_VSPLAT, log2 + 1u, ir_const(b, IR_I32, round), IR_NONE);
+                wide = ir_vec(b, IR_VADD, log2 + 1u, wide, rc);
+            }
+            wide = ir_vec(b, IR_VSHRI, log2 + 1u, wide, ir_const(b, IR_I64, shift));
+            int8_t from[16];
+            uint8_t at[16];
+            for (unsigned i = 0; i < 16; ++i) {
+                unsigned esize = 1u << log2;
+                from[i] = i < 8 ? 0 : -1;
+                at[i] = (uint8_t)((i / esize) * 2u * esize + i % esize);
+            }
+            IrValue narrow = permute_bytes(b, wide, IR_NONE, from, at);
+            if (q) ir_put(b, AARCH64_SLOT_VREG(rd) + 8u, ir_conv(b, IR_TRUNC, IR_I64, narrow));
+            else put_vreg_q(b, rd, 0, narrow);
+            return 1;
+        }
+        if (opcode == 20u) {
+            unsigned shift = imm - ebits; // 0 .. ebits - 1
+            IrOpcode unpack = q ? IR_VUNPCKH : IR_VUNPCKL;
+            IrValue wide;
+            if (u) {
+                wide = ir_vec(b, unpack, log2, vn, ir_conv(b, IR_ZEXT, IR_V128, ir_const(b, IR_I64, 0)));
+            } else { // each element next to its sign mask (0 > element)
+                IrValue sign = ir_vec(b, IR_VCMPGT, log2, ir_conv(b, IR_ZEXT, IR_V128, ir_const(b, IR_I64, 0)), vn);
+                wide = ir_vec(b, unpack, log2, vn, sign);
+            }
+            if (shift) wide = ir_vec(b, IR_VSHLI, log2 + 1u, wide, ir_const(b, IR_I64, shift));
+            ir_put(b, AARCH64_SLOT_VREG(rd), wide);
+            return 1;
         }
     }
 

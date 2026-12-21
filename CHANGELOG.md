@@ -217,6 +217,12 @@ The first public development line. Everything below is new to users of this repo
 
 ### Changed
 
+- AArch64 guests on an x86-64 host: the AdvSIMD permutations (`ZIP1`/`ZIP2`, `UZP1`/`UZP2`,
+  `TRN1`/`TRN2`, `TBL`/`TBX` with up to four table registers, `XTN`, `SHRN`, `RSHRN`, `USHLL`, `SSHLL`,
+  `REV16`/`REV32`/`REV64`) are translated to host vector code instead of a call into the instruction
+  interpreter each time: a loop of them runs about six times faster, and Android's software rendering
+  calls the interpreter about a quarter less.
+
 - The translations kept between runs are held to one budget for the whole cache directory, a tenth
   of the room its disk has (64 MiB to 4 GiB), instead of 64 MiB a program: the least recently used
   programs' files go first, and a whole Android system's (about 400 MB) is now kept.

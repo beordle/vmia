@@ -136,7 +136,35 @@ SIMD 和浮点的整个编码空间（第 28..25 位 `x111`，Rd = 0、Rn = 1，
 - 标量 `FADD`、`FSUB`、`FMUL`、`FDIV`、`FSQRT`、`FCVT`（单双之间）、`SCVTF`、`UCVTF`（W）、
   `FCVTZS`、`FCMP`、`FCCMP` 仍由 `lift.c` 降成宿主的浮点（快）：不看 FPCR，不置 FPSR 的浮点
   标志，NaN 一律默认 NaN（90-known-defects.md"引擎待办"）。
-- 其余每条浮点和 AdvSIMD 指令都是一次 helper 调用，每次执行都重新译码；没有测性能。
+- 其余每条浮点和 AdvSIMD 指令都是一次 helper 调用，每次执行都重新译码。整数的置换已改成 IR（下一节）；
+  向量浮点和 SHA-256 仍是 helper 调用。
+
+### AdvSIMD 的置换写成 IR 的 v128 操作
+
+ReDroid 10（arm64）里打开小红书时量了一次（`aarch64_simd_op` 按指令字计数，本地插桩，没有提交）：
+surfaceflinger、launcher、systemui 的软件渲染里，落到 helper 的前几位是 `ZIP1`/`ZIP2`、`UZP1`/`UZP2`、
+两个表寄存器的 `TBL`、`XTN`、`SHRN`、`USHLL`，和向量浮点（`FMUL`、`FADD`、`FCMGT`、`SCVTF`、`FCVTZS`）；
+system_server 装 APK 时是 SHA-256（`SHA256H`/`H2`/`SU0`/`SU1`）和 `REV32`。
+
+整数置换没有舍入、标志的问题，`lift.c` 的 `lift_simd_fast` 现在把它们写成 IR 已有的、x86 前端也在用的
+v128 操作，不加新的 IR：
+
+- 一般的做法是字节映射（`permute_bytes`）：结果的每个字节来自 Vn 或 Vm 的哪个字节，在翻译时算出，
+  每个用到的源一次 `IR_VSWIZZLE`（下标 16 以上得 0），两个源的结果相或。`UZP1/2`、`TRN1/2`、
+  `ZIP1/2`（Arm ARM 的定义逐元素照写）、`REV16`/`REV32`/`REV64`、`XTN`/`XTN2` 都是这样。
+- `TBL`/`TBX` 一到四个表寄存器：第 r 个寄存器用 `idx - 16r`（按字节减，越界的都成了 16 以上）
+  swizzle，结果相或；`TBX` 在 `idx >= 16n` 的字节保留 Vd（`max(idx, 16n) == idx`）。
+- `SHRN`/`RSHRN`（及 `2`）：宽通道上（`RSHRN` 先加舍入常数，回绕不影响留下的低半）`IR_VSHRI`，
+  再按 `XTN` 的字节映射取低半；`2` 形式只写 Vd 的高 8 字节。
+- `USHLL`/`SSHLL`（及 `2`，即 `UXTL`/`SXTL`）：与零（无符号）或与符号掩码（`0 > x` 的 `IR_VCMPGT`，
+  有符号）交错（`IR_VUNPCKL`/`H`），再 `IR_VSHLI`。不用 64 位通道的算术右移：x86-64 的 SSE 没有，
+  发射器会退回 C。
+
+检验：`irjit-aarch64-simd`（整个编码空间对 `qemu-aarch64` 逐位比较）通过；把 `ZIP` 的映射故意
+写错（取另一半）时它失败，说明这条路径在被比较。微基准（这台 4 核虚拟机，`ZIP`/`UZP`/`TBL` 两表/
+`XTN`/`USHLL`/`REV32`/`SHRN2` 混合的循环 2000 万次，`vmia run --root /`，交错两轮）：之前 3.37 s、3.95 s，
+之后 0.55 s、0.66 s，输出与 qemu 相同。ReDroid 里同一个场景（开机、装 APK、打开小红书）之后，
+surfaceflinger 的 helper 调用从约 6.5 亿次降到约 4.7 亿次，剩下的几乎都是向量浮点。
 - 半精度运算、dotprod、RDM、FHM、FCMA、JSCVT、BF16、I8MM、SHA-3、SHA-512、SM3、SM4 拒绝
   （模型不宣告）；`MRS` 读 ID 寄存器仍返回 0。
 - 只在 Linux x86-64 上跑过（B2）；wasm 的 AArch64 worker 和 Windows ARM64、macOS 的 IR 路径
