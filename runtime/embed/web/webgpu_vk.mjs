@@ -2349,6 +2349,7 @@ export class WebGPUVk {
     this.#activePassWidth = targetW;
     this.#activePassHeight = targetH;
     const colorAttachments = [];
+    const deferredRgb10Clears = [];
     this.#activeColorFormats = [];
     this.#activeColorImgIds = new Set();
     this.#inputAttachmentCopies = null;
@@ -2382,6 +2383,10 @@ export class WebGPUVk {
           storeOp: 'store',
           clearValue: safeColor(rc.clear, rtFmt),
         });
+        if (rtFmt === 'rgb10a2uint' && rc.clear && rc.clear.u &&
+            (rc.clear.u[0] > 255 || rc.clear.u[1] > 255 || rc.clear.u[2] > 255)) {
+          deferredRgb10Clears.push({attIdx: colorAttachments.length - 1, u: rc.clear.u});
+        }
         this.#activeColorFormats.push(rtFmt);
       }
     }
@@ -2429,6 +2434,14 @@ export class WebGPUVk {
       ...(passDesc.occlusionQuerySet ? {occlusionQuerySet: passDesc.occlusionQuerySet} : {}),
     };
     this.#activePass = this.#activeEnc.beginRenderPass(passDesc);
+    for (const dc of deferredRgb10Clears) {
+      // Work around Dawn/Metal loadOp:'clear' clamping rgb10a2uint channels to 255 instead of 1023.
+      this.#clearAttachmentsInPass(
+        1 | (dc.attIdx << 8),
+        dc.u[0] | 0, dc.u[1] | 0, dc.u[2] | 0, dc.u[3] | 0,
+        0, 0, this.#activePassWidth, this.#activePassHeight,
+      );
+    }
     if (this.#pendingViewport) this.#applyViewport(this.#pendingViewport);
     if (this.#pendingScissor) this.#applyScissor(this.#pendingScissor);
     if (this.#pendingStencilRef !== null && typeof this.#activePass.setStencilReference === 'function') {
