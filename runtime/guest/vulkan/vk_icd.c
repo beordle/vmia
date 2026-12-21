@@ -407,10 +407,23 @@ typedef struct {
     uint32_t width, height, layers;
 } VmiaFramebuffer;
 
+typedef struct {
+    uint32_t slot;
+    uint32_t samp_id;
+    uint8_t dtype;
+} VmiaImmSampler;
+
+typedef struct {
+    uint32_t imm_count;
+    VmiaImmSampler imm[32];
+} VmiaDescSetLayout;
+
 typedef struct VmiaDescSet {
     VkWireBinding bindings[VK_MAX_BINDINGS];
     uint32_t is_dynamic[VK_MAX_BINDINGS];
     uint32_t count;
+    uint32_t imm_count;
+    VmiaImmSampler imm[32];
     struct VmiaDescSet *pool_next;
 } VmiaDescSet;
 
@@ -1684,19 +1697,91 @@ static void vkDestroyDescriptorPool_impl(VmiaDevice *dev, VkHandle64 pool_h, con
     vk_free(p);
 }
 
+static VkResult vkCreateDescriptorSetLayout_impl(VmiaDevice *dev, const void *ci_raw, const void *alloc, VkHandle64 *out) {
+    (void)dev; (void)alloc;
+    if (!out) return VK_ERROR_INITIALIZATION_FAILED;
+    VmiaDescSetLayout *dsl = vk_alloc(sizeof(VmiaDescSetLayout));
+    if (!dsl) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    vk_memset(dsl, 0, sizeof(*dsl));
+    if (ci_raw) {
+        const unsigned char *ci = ci_raw;
+        size_t off_bc = sizeof(void *) == 4 ? 12 : 20;
+        size_t off_pb = sizeof(void *) == 4 ? 16 : 24;
+        size_t bstride = sizeof(void *) == 4 ? 20 : 24;
+        uint32_t bcnt = 0;
+        const unsigned char *pb = NULL;
+        vk_memcpy(&bcnt, ci + off_bc, 4);
+        vk_memcpy(&pb, ci + off_pb, sizeof(pb));
+        for (uint32_t i = 0; pb && i < bcnt; ++i) {
+            const unsigned char *b = pb + i * bstride;
+            uint32_t bind = 0, dtype = 0, dcnt = 0;
+            const unsigned char *pimm = NULL;
+            vk_memcpy(&bind, b + 0, 4);
+            vk_memcpy(&dtype, b + 4, 4);
+            vk_memcpy(&dcnt, b + 8, 4);
+            vk_memcpy(&pimm, b + 16, sizeof(pimm));
+            if ((dtype == 0u || dtype == 1u) && pimm && dcnt > 0u) {
+                for (uint32_t j = 0; j < dcnt && dsl->imm_count < 32u; ++j) {
+                    VkHandle64 sh = 0;
+                    vk_memcpy(&sh, pimm + j * 8u, 8);
+                    VmiaSampler *s = h64_to_ptr(sh);
+                    if (!s) continue;
+                    uint32_t slot = (j == 0u) ? bind : ((bind < 16u) ? (32u + bind * 24u + j) : (bind + j));
+                    dsl->imm[dsl->imm_count++] = (VmiaImmSampler){slot, s->id, (uint8_t)dtype};
+                }
+            }
+        }
+    }
+    *out = ptr_to_h64(dsl);
+    return VK_SUCCESS;
+}
+
+static void vkDestroyDescriptorSetLayout_impl(VmiaDevice *dev, VkHandle64 h, const void *alloc) {
+    (void)dev; (void)alloc;
+    void *p = h64_to_ptr(h);
+    if (p) vk_free(p);
+}
+
+static uint32_t ds_find_imm_sampler(const VmiaDescSet *ds, uint32_t slot) {
+    if (!ds) return 0u;
+    for (uint32_t i = 0; i < ds->imm_count; ++i) {
+        if ((ds->imm[i].slot & 0xffffu) == (slot & 0xffffu)) return ds->imm[i].samp_id;
+    }
+    return 0u;
+}
+
 static VkResult vkAllocateDescriptorSets_impl(VmiaDevice *dev, const void *ai, VkHandle64 *out) {
     (void)dev;
     VkHandle64 pool_h = 0;
     uint32_t count = 0;
+    const unsigned char *p_layouts = NULL;
     size_t off_pool = sizeof(void *) == 4 ? 8 : 16;
     size_t off_cnt = sizeof(void *) == 4 ? 16 : 24;
+    size_t off_lay = sizeof(void *) == 4 ? 20 : 32;
     vk_memcpy(&pool_h, (const unsigned char *)ai + off_pool, 8);
     vk_memcpy(&count, (const unsigned char *)ai + off_cnt, 4);
+    vk_memcpy(&p_layouts, (const unsigned char *)ai + off_lay, sizeof(p_layouts));
     VmiaDescPool *p = h64_to_ptr(pool_h);
     for (uint32_t i = 0; i < count; ++i) {
         VmiaDescSet *ds = vk_alloc(sizeof(VmiaDescSet));
         if (!ds) return VK_ERROR_OUT_OF_HOST_MEMORY;
         vk_memset(ds, 0, sizeof(VmiaDescSet));
+        if (p_layouts) {
+            VkHandle64 lh = 0;
+            vk_memcpy(&lh, p_layouts + i * 8u, 8);
+            VmiaDescSetLayout *dsl = h64_to_ptr(lh);
+            if (dsl && dsl->imm_count > 0u) {
+                ds->imm_count = dsl->imm_count;
+                for (uint32_t k = 0; k < dsl->imm_count && k < 32u; ++k) {
+                    ds->imm[k] = dsl->imm[k];
+                    if (dsl->imm[k].dtype == 0u && ds->count < VK_MAX_BINDINGS) {
+                        ds->bindings[ds->count] = (VkWireBinding){0x80000000u | dsl->imm[k].slot, 0, 0, (uint64_t)dsl->imm[k].samp_id};
+                        ds->is_dynamic[ds->count] = 0;
+                        ds->count++;
+                    }
+                }
+            }
+        }
         if (p) {
             ds->pool_next = p->sets;
             p->sets = ds;
@@ -1808,10 +1893,12 @@ static void vkUpdateDescriptorSetWithTemplate_impl(VmiaDevice *dev, VkHandle64 d
                 VkHandle64 sh = 0, ivh = 0;
                 vk_memcpy(&sh, ii + 0, 8);
                 vk_memcpy(&ivh, ii + 8, 8);
-                VmiaSampler *samp = (e->desc_type == 0 || e->desc_type == 1) ? h64_to_ptr(sh) : NULL;
+                uint32_t flat_slot = vk_flat_binding(e->dst_binding, e->dst_array_elem + j);
+                uint32_t imm_sid = (e->desc_type == 0 || e->desc_type == 1) ? ds_find_imm_sampler(ds, flat_slot) : 0u;
+                VmiaSampler *samp = (!imm_sid && (e->desc_type == 0 || e->desc_type == 1)) ? h64_to_ptr(sh) : NULL;
                 VmiaImageView *iv = (e->desc_type == 0) ? NULL : h64_to_ptr(ivh);
                 uint32_t img_id = (iv && iv->img) ? iv->img->id : 0;
-                uint32_t samp_id = samp ? samp->id : 0;
+                uint32_t samp_id = imm_sid ? imm_sid : (samp ? samp->id : 0);
                 if (!img_id && !samp_id) continue;
                 uint64_t img_packed = (uint64_t)img_id
                     | ((uint64_t)(iv ? iv->swizzle : 0u) << 32)
@@ -1895,10 +1982,12 @@ static void vkUpdateDescriptorSets_impl(VmiaDevice *dev, uint32_t wcount, const 
                 VkHandle64 sh = 0, ivh = 0;
                 vk_memcpy(&sh, iinfo + j * 24u + 0, 8);
                 vk_memcpy(&ivh, iinfo + j * 24u + 8, 8);
-                VmiaSampler *samp = (dtype == 0 || dtype == 1) ? h64_to_ptr(sh) : NULL;
+                uint32_t flat_slot = vk_flat_binding(binding, arr_elem + j);
+                uint32_t imm_sid = (dtype == 0 || dtype == 1) ? ds_find_imm_sampler(ds, flat_slot) : 0u;
+                VmiaSampler *samp = (!imm_sid && (dtype == 0 || dtype == 1)) ? h64_to_ptr(sh) : NULL;
                 VmiaImageView *iv = (dtype == 0) ? NULL : h64_to_ptr(ivh);
                 uint32_t img_id = (iv && iv->img) ? iv->img->id : 0;
-                uint32_t samp_id = samp ? samp->id : 0;
+                uint32_t samp_id = imm_sid ? imm_sid : (samp ? samp->id : 0);
                 if (!img_id && !samp_id) continue;
                 uint64_t img_packed = (uint64_t)img_id
                     | ((uint64_t)(iv ? iv->swizzle : 0u) << 32)

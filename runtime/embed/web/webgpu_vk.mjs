@@ -4506,7 +4506,7 @@ export class WebGPUVk {
           const s = getSamp(g, slot);
           addEntry(g, slot, s.res, s.tag);
         }
-        if (samp && (!img || img.sampleCount === 1) && used) {
+        if (img && samp && img.sampleCount === 1 && used) {
           if (used.get(`${g}:${slot + 512}`) === 'sampler') {
             const s = getSamp(g, slot + 512);
             addEntry(g, slot + 512, s.res, s.tag);
