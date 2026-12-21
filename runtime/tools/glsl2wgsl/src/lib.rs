@@ -10109,6 +10109,303 @@ fn lower_output_var_initializers_spirv(spv_bytes: &[u8]) -> Option<Vec<u8>> {
         let mut body = std::mem::take(&mut ep.function.body);
         lower_switch_fallthrough(&mut body, &mut ep.function.expressions);
         ep.function.body = body;
+        // Vulkan allows vertex shaders (e.g. rasterizerDiscardEnable or SSBO-only VS) to have
+        // no Position output; WebGPU/Naga requires every Vertex entry point to output @builtin(position).
+        if ep.stage == ShaderStage::Vertex {
+            let has_pos = match &ep.function.result {
+                None => false,
+                Some(res) => match &res.binding {
+                    Some(naga::Binding::BuiltIn(naga::BuiltIn::Position { .. })) => true,
+                    Some(_) => false,
+                    None => match &module.types[res.ty].inner {
+                        TypeInner::Struct { members, .. } => members.iter().any(|m| {
+                            matches!(m.binding, Some(naga::Binding::BuiltIn(naga::BuiltIn::Position { .. })))
+                        }),
+                        _ => false,
+                    },
+                },
+            };
+            if !has_pos {
+                let v4_ty = module.types.insert(
+                    naga::Type {
+                        name: None,
+                        inner: TypeInner::Vector {
+                            size: naga::VectorSize::Quad,
+                            scalar: naga::Scalar::F32,
+                        },
+                    },
+                    naga::Span::UNDEFINED,
+                );
+                let zpos = ep.function.expressions.append(
+                    naga::Expression::ZeroValue(v4_ty),
+                    naga::Span::UNDEFINED,
+                );
+                match ep.function.result.clone() {
+                    None => {
+                        ep.function.result = Some(naga::FunctionResult {
+                            ty: v4_ty,
+                            binding: Some(naga::Binding::BuiltIn(naga::BuiltIn::Position { invariant: false })),
+                        });
+                        fn patch_void_returns(block: &mut naga::Block, val: Handle<naga::Expression>) {
+                            for stmt in block.iter_mut() {
+                                match stmt {
+                                    naga::Statement::Return { value } if value.is_none() => {
+                                        *value = Some(val);
+                                    }
+                                    naga::Statement::Block(b) => patch_void_returns(b, val),
+                                    naga::Statement::If { accept, reject, .. } => {
+                                        patch_void_returns(accept, val);
+                                        patch_void_returns(reject, val);
+                                    }
+                                    naga::Statement::Switch { cases, .. } => {
+                                        for c in cases.iter_mut() {
+                                            patch_void_returns(&mut c.body, val);
+                                        }
+                                    }
+                                    naga::Statement::Loop { body, continuing, .. } => {
+                                        patch_void_returns(body, val);
+                                        patch_void_returns(continuing, val);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        patch_void_returns(&mut ep.function.body, zpos);
+                        if !matches!(ep.function.body.last(), Some(naga::Statement::Return { .. })) {
+                            ep.function.body.push(
+                                naga::Statement::Return { value: Some(zpos) },
+                                naga::Span::UNDEFINED,
+                            );
+                        }
+                    }
+                    Some(res) => {
+                        let old_struct = match &module.types[res.ty].inner {
+                            TypeInner::Struct { members, span } => Some((members.clone(), *span)),
+                            _ => None,
+                        };
+                        let (new_struct_ty, n_orig) = if let Some((mut members, span)) = old_struct {
+                            let n = members.len();
+                            let pos_off = (span + 15) & !15;
+                            members.push(naga::StructMember {
+                                name: Some("_vmia_pos".to_string()),
+                                ty: v4_ty,
+                                binding: Some(naga::Binding::BuiltIn(naga::BuiltIn::Position { invariant: false })),
+                                offset: pos_off,
+                            });
+                            let sty = module.types.insert(
+                                naga::Type {
+                                    name: Some("_VmiaVsOutPos".to_string()),
+                                    inner: TypeInner::Struct { members, span: pos_off + 16 },
+                                },
+                                naga::Span::UNDEFINED,
+                            );
+                            (sty, Some(n))
+                        } else {
+                            let out0_binding = if matches!(res.binding, Some(naga::Binding::BuiltIn(naga::BuiltIn::PointSize))) {
+                                Some(naga::Binding::Location {
+                                    location: 14,
+                                    interpolation: Some(naga::Interpolation::Flat),
+                                    sampling: None,
+                                    second_blend_source: false,
+                                })
+                            } else {
+                                res.binding.clone()
+                            };
+                            let members = vec![
+                                naga::StructMember {
+                                    name: Some("_vmia_out0".to_string()),
+                                    ty: res.ty,
+                                    binding: out0_binding,
+                                    offset: 0,
+                                },
+                                naga::StructMember {
+                                    name: Some("_vmia_pos".to_string()),
+                                    ty: v4_ty,
+                                    binding: Some(naga::Binding::BuiltIn(naga::BuiltIn::Position { invariant: false })),
+                                    offset: 16,
+                                },
+                            ];
+                            let sty = module.types.insert(
+                                naga::Type {
+                                    name: Some("_VmiaVsOutPos".to_string()),
+                                    inner: TypeInner::Struct { members, span: 32 },
+                                },
+                                naga::Span::UNDEFINED,
+                            );
+                            (sty, None)
+                        };
+                        ep.function.result = Some(naga::FunctionResult {
+                            ty: new_struct_ty,
+                            binding: None,
+                        });
+                        fn patch_val_returns(
+                            block: &mut naga::Block,
+                            exprs: &mut naga::Arena<naga::Expression>,
+                            new_struct_ty: Handle<naga::Type>,
+                            n_orig: Option<usize>,
+                            zpos: Handle<naga::Expression>,
+                        ) {
+                            let stmts = std::mem::take(block);
+                            let mut out = naga::Block::new();
+                            for (stmt, span) in stmts.span_into_iter() {
+                                match stmt {
+                                    naga::Statement::Return { value: Some(v) } => {
+                                        let range_start = exprs.len();
+                                        let mut comps = Vec::new();
+                                        if let Some(n) = n_orig {
+                                            if let naga::Expression::Compose { components, .. } = &exprs[v] {
+                                                comps.extend(components.iter().copied());
+                                            } else {
+                                                for idx in 0..n {
+                                                    let ai = exprs.append(
+                                                        naga::Expression::AccessIndex { base: v, index: idx as u32 },
+                                                        naga::Span::UNDEFINED,
+                                                    );
+                                                    comps.push(ai);
+                                                }
+                                            }
+                                        } else {
+                                            comps.push(v);
+                                        }
+                                        comps.push(zpos);
+                                        let comp = exprs.append(
+                                            naga::Expression::Compose { ty: new_struct_ty, components: comps },
+                                            naga::Span::UNDEFINED,
+                                        );
+                                        let r = exprs.range_from(range_start);
+                                        out.push(naga::Statement::Emit(r), naga::Span::UNDEFINED);
+                                        out.push(naga::Statement::Return { value: Some(comp) }, span);
+                                    }
+                                    naga::Statement::Block(mut b) => {
+                                        patch_val_returns(&mut b, exprs, new_struct_ty, n_orig, zpos);
+                                        out.push(naga::Statement::Block(b), span);
+                                    }
+                                    naga::Statement::If { condition, mut accept, mut reject } => {
+                                        patch_val_returns(&mut accept, exprs, new_struct_ty, n_orig, zpos);
+                                        patch_val_returns(&mut reject, exprs, new_struct_ty, n_orig, zpos);
+                                        out.push(naga::Statement::If { condition, accept, reject }, span);
+                                    }
+                                    naga::Statement::Switch { selector, mut cases } => {
+                                        for c in cases.iter_mut() {
+                                            patch_val_returns(&mut c.body, exprs, new_struct_ty, n_orig, zpos);
+                                        }
+                                        out.push(naga::Statement::Switch { selector, cases }, span);
+                                    }
+                                    naga::Statement::Loop { mut body, mut continuing, break_if } => {
+                                        patch_val_returns(&mut body, exprs, new_struct_ty, n_orig, zpos);
+                                        patch_val_returns(&mut continuing, exprs, new_struct_ty, n_orig, zpos);
+                                        out.push(naga::Statement::Loop { body, continuing, break_if }, span);
+                                    }
+                                    other => out.push(other, span),
+                                }
+                            }
+                            *block = out;
+                        }
+                        patch_val_returns(
+                            &mut ep.function.body,
+                            &mut ep.function.expressions,
+                            new_struct_ty,
+                            n_orig,
+                            zpos,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    // WebGPU/WGSL forbids empty structs (`struct S {}`); populate any empty struct with a dummy u32
+    // member and update matching empty Compose expressions so SPIR-V empty_struct tests compile cleanly.
+    let empty_structs: Vec<Handle<naga::Type>> = module
+        .types
+        .iter()
+        .filter_map(|(h, t)| match &t.inner {
+            TypeInner::Struct { members, .. } if members.is_empty() => Some(h),
+            _ => None,
+        })
+        .collect();
+    if !empty_structs.is_empty() {
+        let u32_ty = module.types.insert(
+            naga::Type {
+                name: None,
+                inner: TypeInner::Scalar(naga::Scalar::U32),
+            },
+            naga::Span::UNDEFINED,
+        );
+        for &th in &empty_structs {
+            let old = &module.types[th];
+            let new_span = match old.inner {
+                TypeInner::Struct { span, .. } => span.max(4),
+                _ => 4,
+            };
+            let new_ty = naga::Type {
+                name: old.name.clone(),
+                inner: TypeInner::Struct {
+                    members: vec![naga::StructMember {
+                        name: Some("_vmia_empty".to_string()),
+                        ty: u32_ty,
+                        binding: None,
+                        offset: 0,
+                    }],
+                    span: new_span,
+                },
+            };
+            module.types.replace(th, new_ty);
+        }
+        // Fix outer struct spans if an empty struct member grew from 0 to 4 bytes at the end.
+        let outer_fixes: Vec<(Handle<naga::Type>, naga::Type)> = module
+            .types
+            .iter()
+            .filter_map(|(h, t)| {
+                if let TypeInner::Struct { members, span } = &t.inner {
+                    if let Some(last) = members.last() {
+                        if empty_structs.contains(&last.ty) && *span < last.offset + 4 {
+                            return Some((
+                                h,
+                                naga::Type {
+                                    name: t.name.clone(),
+                                    inner: TypeInner::Struct {
+                                        members: members.clone(),
+                                        span: last.offset + 4,
+                                    },
+                                },
+                            ));
+                        }
+                    }
+                }
+                None
+            })
+            .collect();
+        for (h, new_ty) in outer_fixes {
+            module.types.replace(h, new_ty);
+        }
+        let patch_empty_compose = |exprs: &mut naga::Arena<naga::Expression>| {
+            let needs: Vec<Handle<naga::Expression>> = exprs
+                .iter()
+                .filter_map(|(h, e)| match e {
+                    naga::Expression::Compose { ty, components }
+                        if components.is_empty() && empty_structs.contains(ty) =>
+                    {
+                        Some(h)
+                    }
+                    _ => None,
+                })
+                .collect();
+            if !needs.is_empty() {
+                let z = exprs.append(naga::Expression::ZeroValue(u32_ty), naga::Span::UNDEFINED);
+                for h in needs {
+                    if let naga::Expression::Compose { components, .. } = &mut exprs[h] {
+                        components.push(z);
+                    }
+                }
+            }
+        };
+        patch_empty_compose(&mut module.global_expressions);
+        for (_, f) in module.functions.iter_mut() {
+            patch_empty_compose(&mut f.expressions);
+        }
+        for ep in module.entry_points.iter_mut() {
+            patch_empty_compose(&mut ep.function.expressions);
+        }
     }
     let mut validator = Validator::new(ValidationFlags::all(), Capabilities::all());
     let info = match validator.validate(&module) {
