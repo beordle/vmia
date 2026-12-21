@@ -1930,7 +1930,7 @@ static void vkUpdateDescriptorSetWithTemplate_impl(VmiaDevice *dev, VkHandle64 d
                 VmiaBufferView *bv = h64_to_ptr(bvh);
                 if (!bv || !bv->buf) continue;
                 uint64_t off_packed = bv->offset & 0x0FFFFFFFFFFFull;
-                if ((e->desc_type == 4 || e->desc_type == 5) && bv->format != 0u && bv->format < 256u &&
+                if (e->desc_type == 4 && bv->format != 0u && bv->format < 256u &&
                     bv->format != 107u && bv->format != 108u && bv->format != 109u) {
                     off_packed |= ((uint64_t)(bv->format & 0xFFu) << 44);
                 }
@@ -2015,7 +2015,7 @@ static void vkUpdateDescriptorSets_impl(VmiaDevice *dev, uint32_t wcount, const 
                 VmiaBufferView *bv = h64_to_ptr(bvh);
                 if (!bv || !bv->buf) continue;
                 uint64_t off_packed = bv->offset & 0x0FFFFFFFFFFFull;
-                if ((dtype == 4 || dtype == 5) && bv->format != 0u && bv->format < 256u &&
+                if (dtype == 4 && bv->format != 0u && bv->format < 256u &&
                     bv->format != 107u && bv->format != 108u && bv->format != 109u) {
                     off_packed |= ((uint64_t)(bv->format & 0xFFu) << 44);
                 }
