@@ -490,6 +490,7 @@ guest 机器码 ─ 前端（x86-64；以后 AArch64）─ 解码、展开标志
 - **等待之外的登记**：`epoll_wait` 在共享实例里登记自己在等（`shared_epoll_begin_wait`），停下时交给记录的结束回调（`kernel_park_finally`），等待结束、waiter 摘下之前撤掉。
 - **临时信号掩码**（`ppoll`、`pselect6`、`epoll_pwait`）：停下期间一直生效，重做时不再保存第二次（`kernel_signal_wait_mask_begin`/`_end`）。
 - **fork**：挂起线程保持的东西都在它的记录里，子进程丢弃其他线程时（`kernel_task_release`）一并放掉——只放进程自己的。实例共享内存里的记录（文件锁的 POSIX 等待记录、共享 epoll 的等待登记）仍是父进程那个线程的：释放时先看是谁登记的（`processes->self`），和对象的持有者按进程计数一样。
+- **醒来后再等之前先"重算"一次（`kernel_signal_recalc`，Linux 的 `recalc_sigpending`）**：线程被打断（`HostThread.interrupt`）而重做后又要停下时，打断原本要它做的事在这里了结：宿主记住的打断先答复（`HostThread.interrupt_seen`，Linux 宿主清 `thread->interrupted`，否则下一次宿主调用一进去就以 `EINTR` 返回，线程在内核里空转），它被选中、但自己屏蔽着的进程信号转给不屏蔽的线程（和系统调用返回时 `forward` 一样）。先清后看：清之后才来的打断照常结束下一次等待。实际碰到的是安卓的 installd：`pm install` 期间它 fork 的子进程结束，默认动作的 `SIGCHLD` 按 `kernel_signal_post_child` 交给一个屏蔽它的 Binder 线程，这个线程停在 Binder 读里，从此每次等待都立刻被取消，100% CPU，安装不往下走。其他宿主的打断不留标志，只缺转交那一半。
 - **Windows**：poll 和 epoll 暂不停下（它的宿主用 `WSAPoll` 加自己的唤醒 socket 睡，还不是一个 `wait_native`）。代码照样在 Windows 上编译，只是运行时不选（`may_park`）。
 
 **和 Linux 的差别**：重做时按描述符号重新找文件。等待期间别的线程把这个描述符关掉或换成别的文件时，Linux 继续等原来的文件，这里会得到 `EBADF` 或用到新文件。这种情况本身是程序的竞争。

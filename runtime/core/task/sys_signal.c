@@ -954,6 +954,22 @@ static void deliver_after(KernelTask *task, GuestContext *regs, uint64_t number,
         forward(task, parent);
 }
 
+void kernel_signal_recalc(KernelTask *task) {
+    KernelProcess *process = task->process;
+    const Host *host = process->host;
+    // The interrupt first: one sent for what comes after this is not taken back.
+    if (host && host->thread && host->thread->interrupt_seen) host->thread->interrupt_seen(task);
+    int passing = atomic_load_explicit(&process->forward_signals, memory_order_acquire) != 0;
+    for (KernelProcess *parent = kernel_vfork_parent(process); parent && !passing; parent = kernel_vfork_parent(parent))
+        passing = atomic_load_explicit(&parent->forward_signals, memory_order_acquire) != 0;
+    if (!passing) return;
+    kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
+    forward(task, process);
+    for (KernelProcess *parent = kernel_vfork_parent(process); parent; parent = kernel_vfork_parent(parent))
+        forward(task, parent);
+    kernel_lock_release(task);
+}
+
 static void deliver(KernelTask *task, GuestContext *regs, uint64_t number, int interrupted, GuestRestart restart) {
     if (task->exiting || kernel_vfork_killed(task->process)) return;
     deliver_after(task, regs, number, interrupted, restart, 0, NULL);

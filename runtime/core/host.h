@@ -63,6 +63,13 @@ typedef struct HostThread {
     // clock_nanosleep: core/task/clock.h) use it; without it, they wait on a blocker, as precise as
     // the host's condition variables.
     int (*sleep_until)(struct KernelTask *task, int64_t deadline_ns);
+    // Optional. The calling thread, which runs `task`, woke from a wait of the kernel's and the
+    // kernel looks again at what an interrupt (above) can be for, as Linux's recalc_sigpending
+    // takes TIF_SIGPENDING off when no signal is left for the thread: an interrupt that came
+    // before this call is answered, and the next host call the thread makes may sleep. One that
+    // comes after it ends that call as any does. A host whose interrupt is not remembered past
+    // the wait it ends needs none.
+    void (*interrupt_seen)(struct KernelTask *task);
 } HostThread;
 
 typedef enum {

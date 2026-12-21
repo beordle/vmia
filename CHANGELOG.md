@@ -247,6 +247,10 @@ The first public development line. Everything below is new to users of this repo
 
 ### Fixed
 
+- A thread waiting in a system call no longer spins at full CPU after a signal it blocks was sent to
+  its process (a child's SIGCHLD, for one): the wait answers the interrupt and passes the signal on
+  to a thread that takes it, as Linux's `recalc_sigpending` does. Android's installd hung so during
+  `pm install`.
 - An instance no longer hangs when a process with a mount namespace ends while another process is in
   a tmpfs operation that calls the broker: the broker leaves the release of the namespace's tmpfs
   binds to the next process that takes the store's lock instead of waiting for it.

@@ -1826,6 +1826,7 @@ static inline __attribute__((always_inline)) GuestSyscallResult run_call(KernelT
             return result;
         }
         kernel_park_wait(task);
+        kernel_signal_recalc(task);
         kernel_lock_acquire(task, cls);
         kernel_park_settle(task);
         result = task->exiting ? (GuestSyscallResult){0} : dispatch(task, call);
