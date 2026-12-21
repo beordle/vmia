@@ -377,6 +377,15 @@ typedef struct {
     uint32_t depth_format;
     uint8_t depth_clear;
     uint8_t stencil_clear;
+    uint32_t att_count;
+    uint32_t att_format[8];
+    uint8_t att_clear[8];
+    uint8_t att_stencil_clear[8];
+    uint32_t subpass_count;
+    uint32_t sp_color_count[8];
+    uint32_t sp_color_att[8][VK_MAX_COLOR_ATTACHMENTS];
+    uint32_t sp_resolve_att[8][VK_MAX_COLOR_ATTACHMENTS];
+    uint32_t sp_depth_att[8];
 } VmiaRenderPass;
 
 typedef struct {
@@ -390,6 +399,11 @@ typedef struct {
     int32_t depth_att_idx;
     uint8_t depth_mip;
     uint8_t depth_layer;
+    uint32_t att_count;
+    uint32_t att_img_ids[8];
+    uint8_t att_mips[8];
+    uint8_t att_layers[8];
+    uint8_t att_srgb[8];
     uint32_t width, height, layers;
 } VmiaFramebuffer;
 
@@ -458,6 +472,9 @@ typedef struct {
     VmiaRecordedOp *ops;
     uint32_t op_count;
     uint32_t op_cap;
+    VmiaRenderPass *active_rp;
+    VmiaFramebuffer *active_fb;
+    uint32_t active_subpass;
 } VmiaCmdBuf;
 
 typedef struct {
@@ -3161,12 +3178,18 @@ static VkResult vkCreateRenderPass_impl(VmiaDevice *d, const void *ci_raw, const
         vk_memcpy(&acnt, ci + off_ac, 4);
         vk_memcpy(&atts, ci + off_pa, sizeof(atts));
         if (atts) {
+            rp->att_count = acnt < 8u ? acnt : 8u;
             for (uint32_t i = 0; i < acnt; ++i) {
                 uint32_t fmt = 0, load_op = 0, st_load_op = 0;
                 const unsigned char *a = atts + i * 36u;
                 vk_memcpy(&fmt, a + 4u, 4);         // VkAttachmentDescription.format
                 vk_memcpy(&load_op, a + 12u, 4);    // VkAttachmentDescription.loadOp (1 = CLEAR)
                 vk_memcpy(&st_load_op, a + 20u, 4); // VkAttachmentDescription.stencilLoadOp
+                if (i < 8u) {
+                    rp->att_format[i] = fmt ? fmt : 37u;
+                    rp->att_clear[i] = (load_op == 1u) ? 1u : 0u;
+                    rp->att_stencil_clear[i] = (st_load_op == 1u) ? 1u : 0u;
+                }
                 if (is_depth_vk_format(fmt)) {
                     rp->depth_format = fmt;
                     rp->depth_clear = (load_op == 1u) ? 1u : 0u;
@@ -3175,6 +3198,40 @@ static VkResult vkCreateRenderPass_impl(VmiaDevice *d, const void *ci_raw, const
                     rp->color_clear[rp->color_count] = (load_op == 1u) ? 1u : 0u;
                     rp->color_formats[rp->color_count++] = fmt ? fmt : 37u;
                 }
+            }
+        }
+        uint32_t spcnt = 0;
+        const unsigned char *sps = NULL;
+        size_t off_sc = sizeof(void *) == 4 ? 20 : 32;
+        size_t off_ps = sizeof(void *) == 4 ? 24 : 40;
+        size_t sp_stride = sizeof(void *) == 4 ? 40 : 72;
+        size_t sp_cc = sizeof(void *) == 4 ? 16 : 24;
+        size_t sp_pca = sizeof(void *) == 4 ? 20 : 32;
+        size_t sp_pra = sizeof(void *) == 4 ? 24 : 40;
+        size_t sp_pda = sizeof(void *) == 4 ? 28 : 48;
+        vk_memcpy(&spcnt, ci + off_sc, 4);
+        vk_memcpy(&sps, ci + off_ps, sizeof(sps));
+        if (sps && spcnt > 0u) {
+            rp->subpass_count = spcnt < 8u ? spcnt : 8u;
+            for (uint32_t s = 0; s < rp->subpass_count; ++s) {
+                const unsigned char *sp = sps + s * sp_stride;
+                uint32_t ccnt = 0;
+                const unsigned char *pca = NULL, *pra = NULL, *pda = NULL;
+                vk_memcpy(&ccnt, sp + sp_cc, 4);
+                vk_memcpy(&pca, sp + sp_pca, sizeof(pca));
+                vk_memcpy(&pra, sp + sp_pra, sizeof(pra));
+                vk_memcpy(&pda, sp + sp_pda, sizeof(pda));
+                rp->sp_color_count[s] = ccnt < VK_MAX_COLOR_ATTACHMENTS ? ccnt : VK_MAX_COLOR_ATTACHMENTS;
+                for (uint32_t c = 0; c < VK_MAX_COLOR_ATTACHMENTS; ++c) {
+                    rp->sp_color_att[s][c] = 0xFFFFFFFFu;
+                    rp->sp_resolve_att[s][c] = 0xFFFFFFFFu;
+                }
+                for (uint32_t c = 0; c < rp->sp_color_count[s] && pca; ++c) {
+                    vk_memcpy(&rp->sp_color_att[s][c], pca + c * 8u, 4);
+                    if (pra) vk_memcpy(&rp->sp_resolve_att[s][c], pra + c * 8u, 4);
+                }
+                rp->sp_depth_att[s] = 0xFFFFFFFFu;
+                if (pda) vk_memcpy(&rp->sp_depth_att[s], pda, 4);
             }
         }
     }
@@ -3199,12 +3256,18 @@ static VkResult vkCreateRenderPass2_impl(VmiaDevice *d, const void *ci_raw, cons
         vk_memcpy(&acnt, ci + off_ac, 4);
         vk_memcpy(&atts, ci + off_pa, sizeof(atts));
         if (atts) {
+            rp->att_count = acnt < 8u ? acnt : 8u;
             for (uint32_t i = 0; i < acnt; ++i) {
                 uint32_t fmt = 0, load_op = 0, st_load_op = 0;
                 const unsigned char *a = atts + i * att_stride + att_fmt;
                 vk_memcpy(&fmt, a + 0u, 4);
                 vk_memcpy(&load_op, a + 8u, 4);
                 vk_memcpy(&st_load_op, a + 16u, 4);
+                if (i < 8u) {
+                    rp->att_format[i] = fmt ? fmt : 37u;
+                    rp->att_clear[i] = (load_op == 1u) ? 1u : 0u;
+                    rp->att_stencil_clear[i] = (st_load_op == 1u) ? 1u : 0u;
+                }
                 if (is_depth_vk_format(fmt)) {
                     rp->depth_format = fmt;
                     rp->depth_clear = (load_op == 1u) ? 1u : 0u;
@@ -3213,6 +3276,42 @@ static VkResult vkCreateRenderPass2_impl(VmiaDevice *d, const void *ci_raw, cons
                     rp->color_clear[rp->color_count] = (load_op == 1u) ? 1u : 0u;
                     rp->color_formats[rp->color_count++] = fmt ? fmt : 37u;
                 }
+            }
+        }
+        uint32_t spcnt = 0;
+        const unsigned char *sps = NULL;
+        size_t off_sc = sizeof(void *) == 4 ? 20 : 32;
+        size_t off_ps = sizeof(void *) == 4 ? 24 : 40;
+        size_t sp_stride = sizeof(void *) == 4 ? 52 : 88;
+        size_t sp_cc = sizeof(void *) == 4 ? 28 : 40;
+        size_t sp_pca = sizeof(void *) == 4 ? 32 : 48;
+        size_t sp_pra = sizeof(void *) == 4 ? 36 : 56;
+        size_t sp_pda = sizeof(void *) == 4 ? 40 : 64;
+        size_t ar_stride = sizeof(void *) == 4 ? 20 : 32;
+        size_t ar_att = sizeof(void *) == 4 ? 8 : 16;
+        vk_memcpy(&spcnt, ci + off_sc, 4);
+        vk_memcpy(&sps, ci + off_ps, sizeof(sps));
+        if (sps && spcnt > 0u) {
+            rp->subpass_count = spcnt < 8u ? spcnt : 8u;
+            for (uint32_t s = 0; s < rp->subpass_count; ++s) {
+                const unsigned char *sp = sps + s * sp_stride;
+                uint32_t ccnt = 0;
+                const unsigned char *pca = NULL, *pra = NULL, *pda = NULL;
+                vk_memcpy(&ccnt, sp + sp_cc, 4);
+                vk_memcpy(&pca, sp + sp_pca, sizeof(pca));
+                vk_memcpy(&pra, sp + sp_pra, sizeof(pra));
+                vk_memcpy(&pda, sp + sp_pda, sizeof(pda));
+                rp->sp_color_count[s] = ccnt < VK_MAX_COLOR_ATTACHMENTS ? ccnt : VK_MAX_COLOR_ATTACHMENTS;
+                for (uint32_t c = 0; c < VK_MAX_COLOR_ATTACHMENTS; ++c) {
+                    rp->sp_color_att[s][c] = 0xFFFFFFFFu;
+                    rp->sp_resolve_att[s][c] = 0xFFFFFFFFu;
+                }
+                for (uint32_t c = 0; c < rp->sp_color_count[s] && pca; ++c) {
+                    vk_memcpy(&rp->sp_color_att[s][c], pca + c * ar_stride + ar_att, 4);
+                    if (pra) vk_memcpy(&rp->sp_resolve_att[s][c], pra + c * ar_stride + ar_att, 4);
+                }
+                rp->sp_depth_att[s] = 0xFFFFFFFFu;
+                if (pda) vk_memcpy(&rp->sp_depth_att[s], pda + ar_att, 4);
             }
         }
     }
@@ -3301,11 +3400,16 @@ static VkResult vkCreateFramebuffer_impl(VmiaDevice *d, const void *ci_raw, cons
         vk_memcpy(&fb->layers, ci + off_w + 8, 4);
         if (fb->layers == 0u) fb->layers = 1u;
         if (atts) {
+            fb->att_count = acnt < 8u ? acnt : 8u;
             for (uint32_t a = 0; a < acnt && a < 8; ++a) {
                 VkHandle64 iv_h = 0;
                 vk_memcpy(&iv_h, atts + a * 8u, 8);
                 VmiaImageView *iv = h64_to_ptr(iv_h);
                 if (!iv || !iv->img) continue;
+                fb->att_img_ids[a] = iv->img->id;
+                fb->att_mips[a] = iv->base_mip;
+                fb->att_layers[a] = iv->base_layer;
+                fb->att_srgb[a] = iv->is_srgb;
                 if (is_depth_vk_format(iv->img->format)) {
                     fb->depth_img_id = iv->img->id;
                     fb->depth_att_idx = (int32_t)a;
@@ -3668,12 +3772,99 @@ static VkResult vkCreateGraphicsPipelines_impl(VmiaDevice *d, VkHandle64 cache, 
     return VK_SUCCESS;
 }
 
-static void vkCmdBeginRenderPass_impl(VmiaCmdBuf *cb, const void *bi_raw, uint32_t contents) {
-    (void)contents;
-    if (!cb || !bi_raw) return;
+static void cb_emit_subpass(VmiaCmdBuf *cb, VmiaRenderPass *rp, VmiaFramebuffer *fb, uint32_t sp_idx,
+                            uint32_t ccnt, const float *cvals, int do_clear) {
+    if (!cb || !rp || !fb || sp_idx >= rp->subpass_count) return;
     VmiaRecordedOp *op = cb_push_op(cb);
     if (!op) return;
     op->kind = 3;
+    uint32_t c_ids[VK_MAX_COLOR_ATTACHMENTS] = {0, 0, 0, 0};
+    int32_t c_att_idx[VK_MAX_COLOR_ATTACHMENTS] = {-1, -1, -1, -1};
+    uint8_t c_mips[VK_MAX_COLOR_ATTACHMENTS] = {0, 0, 0, 0};
+    uint8_t c_layers[VK_MAX_COLOR_ATTACHMENTS] = {0, 0, 0, 0};
+    uint8_t c0_mip = 0, c0_layer = 0, c0_srgb = 0, c0_has_srgb = 0, d_mip = 0, d_layer = 0;
+    uint32_t c_cnt = 0;
+    int32_t d_att_idx = -1;
+    uint32_t sp_cc = rp->sp_color_count[sp_idx];
+    for (uint32_t ci = 0; ci < sp_cc && c_cnt < VK_MAX_COLOR_ATTACHMENTS; ++ci) {
+        uint32_t a = rp->sp_color_att[sp_idx][ci];
+        if (a == 0xFFFFFFFFu || a >= fb->att_count || !fb->att_img_ids[a]) continue;
+        if (c_cnt == 0) {
+            c0_mip = fb->att_mips[a];
+            c0_layer = fb->att_layers[a];
+            c0_srgb = fb->att_srgb[a];
+            c0_has_srgb = 1;
+        }
+        c_ids[c_cnt] = fb->att_img_ids[a];
+        c_att_idx[c_cnt] = (int32_t)a;
+        c_mips[c_cnt] = fb->att_mips[a];
+        c_layers[c_cnt] = fb->att_layers[a];
+        c_cnt++;
+        // Include MSAA resolve attachment right after its color attachment if present.
+        uint32_t ra = rp->sp_resolve_att[sp_idx][ci];
+        if (ra != 0xFFFFFFFFu && ra < fb->att_count && fb->att_img_ids[ra] && c_cnt < VK_MAX_COLOR_ATTACHMENTS) {
+            c_ids[c_cnt] = fb->att_img_ids[ra];
+            c_att_idx[c_cnt] = (int32_t)ra;
+            c_mips[c_cnt] = fb->att_mips[ra];
+            c_layers[c_cnt] = fb->att_layers[ra];
+            c_cnt++;
+        }
+    }
+    uint32_t da = rp->sp_depth_att[sp_idx];
+    if (da != 0xFFFFFFFFu && da < fb->att_count && fb->att_img_ids[da]) {
+        op->rp.depth_img_id = fb->att_img_ids[da];
+        d_att_idx = (int32_t)da;
+        d_mip = fb->att_mips[da];
+        d_layer = fb->att_layers[da];
+    }
+    op->rp.color_count = c_cnt ? c_cnt : 1u;
+    op->rp.color_img_id = c_ids[0];
+    op->rp.flags |= ((uint32_t)(c0_mip & 0xFu) << 8) | ((uint32_t)(c0_layer & 0xFu) << 12)
+                  | ((uint32_t)(d_mip & 0xFu) << 16) | ((uint32_t)(d_layer & 0xFu) << 20)
+                  | ((uint32_t)(c0_srgb & 1u) << 24) | ((uint32_t)(c0_has_srgb & 1u) << 25);
+    for (uint32_t c = 1; c < c_cnt && c < VK_MAX_COLOR_ATTACHMENTS; ++c) {
+        op->rp.extra_color_img_ids[c - 1] = c_ids[c];
+        op->rp.color_clear_mask |= ((uint32_t)(c_mips[c] & 0xFu) << (c * 8u))
+                                 | ((uint32_t)(c_layers[c] & 0xFu) << (c * 8u + 4u));
+    }
+    if (op->rp.color_img_id) g_last_color_img_id = op->rp.color_img_id;
+    if (do_clear && cvals) {
+        for (uint32_t c = 0; c < c_cnt && c < VK_MAX_COLOR_ATTACHMENTS; ++c) {
+            uint32_t ai = (uint32_t)c_att_idx[c];
+            if (ai < ccnt && ai < 8u && rp->att_clear[ai]) {
+                op->rp.color_clear_mask |= (1u << c);
+                if (c == 0) {
+                    op->rp.flags |= 1u;
+                    op->rp.clear_r = cvals[ai * 4 + 0];
+                    op->rp.clear_g = cvals[ai * 4 + 1];
+                    op->rp.clear_b = cvals[ai * 4 + 2];
+                    op->rp.clear_a = cvals[ai * 4 + 3];
+                } else {
+                    op->rp.extra_clear_colors[c - 1][0] = cvals[ai * 4 + 0];
+                    op->rp.extra_clear_colors[c - 1][1] = cvals[ai * 4 + 1];
+                    op->rp.extra_clear_colors[c - 1][2] = cvals[ai * 4 + 2];
+                    op->rp.extra_clear_colors[c - 1][3] = cvals[ai * 4 + 3];
+                }
+            }
+        }
+        if (op->rp.depth_img_id && d_att_idx >= 0 && (uint32_t)d_att_idx < ccnt && (uint32_t)d_att_idx < 8u) {
+            if (rp->att_clear[d_att_idx]) {
+                op->rp.flags |= 2u;
+                op->rp.clear_depth = cvals[d_att_idx * 4 + 0];
+            }
+            if (rp->att_stencil_clear[d_att_idx]) {
+                op->rp.flags |= 4u;
+                uint32_t st = 0;
+                vk_memcpy(&st, &cvals[d_att_idx * 4 + 1], 4);
+                op->rp.clear_stencil = st;
+            }
+        }
+    }
+}
+
+static void vkCmdBeginRenderPass_impl(VmiaCmdBuf *cb, const void *bi_raw, uint32_t contents) {
+    (void)contents;
+    if (!cb || !bi_raw) return;
     // VkRenderPassBeginInfo: 32-bit: renderPass(8), framebuffer(16), clearValueCount(40), pClearValues(44)
     //                        64-bit: renderPass(16), framebuffer(24), clearValueCount(48), pClearValues(56)
     const unsigned char *bi = bi_raw;
@@ -3690,6 +3881,57 @@ static void vkCmdBeginRenderPass_impl(VmiaCmdBuf *cb, const void *bi_raw, uint32
     vk_memcpy(&cvals, bi + off_cv, sizeof(cvals));
     VmiaRenderPass *rp = h64_to_ptr(rp_h);
     VmiaFramebuffer *fb = h64_to_ptr(fb_h);
+    cb->active_rp = rp;
+    cb->active_fb = fb;
+    cb->active_subpass = 0;
+    // Multi-subpass render pass: pre-clear any LOAD_OP_CLEAR attachment not bound in subpass 0,
+    // then open subpass 0 with only subpass 0's own color/depth attachments so subsequent
+    // vkCmdNextSubpass calls can cleanly switch render targets and read prior outputs as input attachments.
+    if (rp && rp->subpass_count > 1u && fb && fb->att_count > 0u) {
+        if (cvals) {
+            for (uint32_t a = 0; a < rp->att_count && a < fb->att_count && a < 8u; ++a) {
+                if (!fb->att_img_ids[a] || a >= ccnt) continue;
+                if (!rp->att_clear[a] && !rp->att_stencil_clear[a]) continue;
+                int in_sp0 = (rp->sp_depth_att[0] == a);
+                for (uint32_t ci = 0; ci < rp->sp_color_count[0]; ++ci) {
+                    if (rp->sp_color_att[0][ci] == a || rp->sp_resolve_att[0][ci] == a) in_sp0 = 1;
+                }
+                if (in_sp0) continue;
+                VmiaRecordedOp *cl = cb_push_op(cb);
+                if (!cl) return;
+                cl->kind = 3;
+                if (is_depth_vk_format(rp->att_format[a])) {
+                    cl->rp.depth_img_id = fb->att_img_ids[a];
+                    cl->rp.flags = (rp->att_clear[a] ? 2u : 0u) | (rp->att_stencil_clear[a] ? 4u : 0u)
+                                 | (((uint32_t)(fb->att_mips[a] & 0xFu)) << 16)
+                                 | (((uint32_t)(fb->att_layers[a] & 0xFu)) << 20);
+                    cl->rp.clear_depth = cvals[a * 4 + 0];
+                    uint32_t st = 0;
+                    vk_memcpy(&st, &cvals[a * 4 + 1], 4);
+                    cl->rp.clear_stencil = st;
+                } else {
+                    cl->rp.color_count = 1u;
+                    cl->rp.color_img_id = fb->att_img_ids[a];
+                    cl->rp.color_clear_mask = 1u;
+                    cl->rp.flags = 1u
+                                 | (((uint32_t)(fb->att_mips[a] & 0xFu)) << 8)
+                                 | (((uint32_t)(fb->att_layers[a] & 0xFu)) << 12)
+                                 | (((uint32_t)(fb->att_srgb[a] & 1u)) << 24) | (1u << 25);
+                    cl->rp.clear_r = cvals[a * 4 + 0];
+                    cl->rp.clear_g = cvals[a * 4 + 1];
+                    cl->rp.clear_b = cvals[a * 4 + 2];
+                    cl->rp.clear_a = cvals[a * 4 + 3];
+                }
+                VmiaRecordedOp *ce = cb_push_op(cb);
+                if (ce) ce->kind = 4;
+            }
+        }
+        cb_emit_subpass(cb, rp, fb, 0, ccnt, cvals, 1);
+        return;
+    }
+    VmiaRecordedOp *op = cb_push_op(cb);
+    if (!op) return;
+    op->kind = 3;
     uint32_t c_ids[VK_MAX_COLOR_ATTACHMENTS] = {0, 0, 0, 0};
     int32_t c_att_idx[VK_MAX_COLOR_ATTACHMENTS] = {0, 1, 2, 3};
     uint8_t c_mips[VK_MAX_COLOR_ATTACHMENTS] = {0, 0, 0, 0};
@@ -3835,6 +4077,9 @@ static void vkCmdBeginRenderPass_impl(VmiaCmdBuf *cb, const void *bi_raw, uint32
 
 static void vkCmdEndRenderPass_impl(VmiaCmdBuf *cb) {
     if (!cb) return;
+    cb->active_rp = NULL;
+    cb->active_fb = NULL;
+    cb->active_subpass = 0;
     VmiaRecordedOp *op = cb_push_op(cb);
     if (op) op->kind = 4;
 }
@@ -4383,8 +4628,19 @@ static void vkCmdEndRenderPass2_impl(VmiaCmdBuf *cb, const void *subpass_end) {
     (void)subpass_end;
     vkCmdEndRenderPass_impl(cb);
 }
-static void vkCmdNextSubpass_impl(VmiaCmdBuf *cb, uint32_t contents) { (void)cb; (void)contents; }
-static void vkCmdNextSubpass2_impl(VmiaCmdBuf *cb, const void *sb, const void *se) { (void)cb; (void)sb; (void)se; }
+static void vkCmdNextSubpass_impl(VmiaCmdBuf *cb, uint32_t contents) {
+    (void)contents;
+    if (!cb || !cb->active_rp || !cb->active_fb) return;
+    if (cb->active_subpass + 1u >= cb->active_rp->subpass_count) return;
+    cb->active_subpass++;
+    VmiaRecordedOp *end_op = cb_push_op(cb);
+    if (end_op) end_op->kind = 4;
+    cb_emit_subpass(cb, cb->active_rp, cb->active_fb, cb->active_subpass, 0, NULL, 0);
+}
+static void vkCmdNextSubpass2_impl(VmiaCmdBuf *cb, const void *sb, const void *se) {
+    (void)sb; (void)se;
+    vkCmdNextSubpass_impl(cb, 0);
+}
 
 // ---- Vulkan 1.0/1.1 core queries, indirect draw/dispatch, events, misc & advertised EXT procs ----
 
