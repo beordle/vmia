@@ -697,13 +697,16 @@ int kernel_unix_linger(KernelUnix *view, uint32_t ref, const KernelSocketLinger 
 // ---- Sending ------------------------------------------------------------------------------------
 
 // Puts the rights on `message`, charged to their sender's user. 0, or an error with nothing taken.
+// `limit` is the sender's soft RLIMIT_NOFILE, 0 included. As Linux's too_many_unix_fds, an
+// unprivileged sender is refused only when its user has more than `limit` in flight already: the
+// message's own rights are counted after the check, so a sender at 0 still sends one message.
 static int attach_rights(Op *op, KernelUnixMessage *message, const KernelFileRight *rights, unsigned count,
                          uint32_t sender_uid, unsigned limit) {
     if (!count) return 0;
     KernelUnixArea *area = op->area;
     KernelUnixUser *user = user_of(area, sender_uid, 1);
     if (!user) return -LINUX_ETOOMANYREFS;
-    if (sender_uid && user->inflight + count > limit) return -LINUX_ETOOMANYREFS;
+    if (sender_uid && user->inflight > limit) return -LINUX_ETOOMANYREFS;
     for (unsigned index = 0; index < count; ++index) {
         if (rights[index].kind == KERNEL_FILE_RIGHT_ENDPOINT && !live(op, rights[index].endpoint)) return -LINUX_EBADF;
     }

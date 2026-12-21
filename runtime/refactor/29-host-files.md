@@ -91,7 +91,7 @@ typedef struct {
 | `stat_btime(dir, name 或 h, &st)` | 同上，另取创建时间（Linux `statx(STATX_BTIME)`；Windows、macOS 的 `stat` 本来就有，可以为空） | |
 | `open(dir, name, flags, perm, &h, &st)` | `flags`：`READ`、`WRITE`、`APPEND`、`CREATE`、`EXCL`、`TRUNC`、`DIRECTORY`（只开目录）、`PATH`（不读写，只作节点或 `O_PATH`）、`NONBLOCK`、`LINK_ITSELF`（打开原生链接本身）、`DELETE_ON_CLOSE`（可选）。从不跟随 `name` 处的宿主链接（不带 `LINK_ITSELF` 时遇到链接回 `ELOOP`）；`&st` 非空时同一次返回打开的是什么（Linux 多一次 `fstat`，Windows 本来就有） | `ELOOP`、`EISDIR`、`ENOTDIR`、`EEXIST`、`ETXTBSY` |
 | `open_path(dir, path, flags, &h, &st)`、`stat_path(dir, path, &st)` | 可选：多个分量的宿主路径一次走完，中途遇到任何链接就失败，从不跟随（2.6 的表：Linux `openat2`、macOS `O_NOFOLLOW_ANY`、Windows 核对最终路径）。解析器的快路和 indexfs 按根路径打开都用它 | 任何错误都表示"逐个走" |
-| `read_entries(h, buf, cap)` / `seek_entries(h, cookie)` | 即 `KernelListingSource`（`listing.h:24`），记录里是**宿主名字**和宿主给的 `d_type`、`d_ino`、cookie | |
+| `read_entries(h, buf, cap)` / `seek_entries(h, cookie)` / `tell_entries(h)` | 即 `KernelListingSource`（`listing.h:24`），记录里是**宿主名字**和宿主给的 `d_type`、`d_ino`、cookie。`tell_entries` 可选：宿主自己的位置就是打开文件描述的位置、别的进程（fork、`SCM_RIGHTS` 经 broker 的副本）一起移动时（Linux：描述符的偏移），列表不超前于 guest 要的读，`lseek(SEEK_CUR)` 问宿主；macOS、Windows 没有它，仍然一次读一批、超前 | |
 | `mkdir(dir, name, perm)` | | `EEXIST` |
 | `symlink(dir, name, target)` | 只在 `native_symlink` 时建宿主原生链接 | `EOPNOTSUPP` |
 | `readlink(dir, name, buf, cap)` | 读宿主原生链接的目标（Linux、macOS；Windows 读宿主建的 symlink 和 junction，见 2.4） | `EINVAL`：不是链接 |

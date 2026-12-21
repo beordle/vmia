@@ -77,7 +77,7 @@
 
 我们的实现（`runtime/arch/window.h`、`runtime/core/mm/guest_paged.{h,c}`、`runtime/host/wasm/memory.{h,c}`）：
 - **低 4 GiB**：继续走原有 `GuestPaged` 平表，正常 `vmia run` 零开销、零回归；
-- **4 GiB 以上（47 位高地址）**：按 **64 MiB 对齐的高地址段（`WasmHighBand`）**按需创建独立 `GuestPaged` 子表：
+- **4 GiB 以上（47 位高地址）**：按 **64 MiB 对齐的高地址段（`GuestPagedBand`，`core/mm/guest_paged_bands.h`）**按需创建独立 `GuestPaged` 子表（段按基址散列，常数时间找到；不可访问的预留不建段，段里什么都没映射时段就走，见 [34-wasm.md](34-wasm.md) 第 4.0 节"4 GiB 以上"）：
   - 每个 64 MiB 段包含 1024 个 64 KiB 块 + 16384 个 4 KiB 页，表本身仅占 **28 KiB**；
   - 典型 Linux 进程（程序段 + 栈/mmap 段）只用到 2–3 个高地址段，总页表开销仅 **56–84 KiB**；
   - 通过 `GuestWindow.high_window` 和 `GuestPaged.high_paged` 两个可选回调，所有 `GuestPaged` 能力（零页共享、写时复制、fork 共享、软件页保护、shared memory、`mremap`）在 47 位高地址上全部天然工作；

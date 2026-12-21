@@ -208,6 +208,7 @@ int main(void) {
     CHECK_EQ(b.paged.slot[2], (uintptr_t)zero);
     CHECK_EQ(gives, given + 1);
     guest_paged_clear(&b.paged);
+    guest_paged_destroy(&b.paged);
     free(b.tables);
 
     // A fork whose child has a page of its own in a chunk (outside what is copied): a copy of the part.
@@ -220,6 +221,7 @@ int main(void) {
     CHECK_EQ(((unsigned char *)b.paged.slot[2])[0], 9);
     CHECK_EQ(((unsigned char *)b.paged.slot[2])[PAGE], ((unsigned char *)paged->slot[2])[PAGE]);
     guest_paged_clear(&b.paged);
+    guest_paged_destroy(&b.paged);
     free(b.tables);
 
     // Half a chunk unmapped: the chunk stays, mixed; the rest unmapped: back to the host.
@@ -321,12 +323,14 @@ int main(void) {
     guest_paged_clear(&c.paged);
     CHECK(!c.paged.apart);
     CHECK(all_zero(c.tables, guest_paged_table_bytes(SHIFT, SPACE)));
+    guest_paged_destroy(&c.paged);
     free(c.tables);
     guest_paged_clear(paged);
     CHECK(holders[number(three)] > 0); // the pages apart of b hold it
     guest_paged_clear(&b.paged);
     CHECK(!b.paged.apart);
     CHECK_EQ(takes, gives);
+    guest_paged_destroy(&b.paged);
     free(b.tables);
 
     // mremap's move: a chunk the mapping has alone, at the same place in its chunk, goes over itself
@@ -385,9 +389,11 @@ int main(void) {
     guest_paged_clear(paged);
     CHECK_EQ(takes, gives);
     CHECK(all_zero(a.tables, guest_paged_table_bytes(SHIFT, SPACE)));
+    guest_paged_destroy(&b.paged);
     free(b.tables);
     free(file);
 
+    guest_paged_destroy(&a.paged);
     free(a.tables);
     free(zero);
     free(pool);

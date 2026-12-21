@@ -637,8 +637,12 @@ static int64_t open_tmpfile(KernelFiles *files, const GuestMemory *memory, const
     // As Linux: O_DIRECTORY is part of it, O_CREAT may not be, and the file is opened to write.
     if ((kflags & (KOPEN_TMPFILE | KOPEN_CREAT)) != KOPEN_TMPFILE || (kflags & KOPEN_ACCMODE) == KOPEN_RDONLY)
         return -LINUX_EINVAL;
+    // The flags, the name, then the descriptor, as Linux's do_sys_openat2: EMFILE before the path.
+    char name[KERNEL_PATH_MAX];
+    int error = guest_copy_string(memory, args[1], name, sizeof(name));
+    if (!error) error = guest_fd_can_add(files->table);
     KernelPath path;
-    int error = resolve_at(files, memory, args[0], args[1], KERNEL_PATH_FOLLOW, &path);
+    if (!error) error = kernel_path_resolve(files, (int)args[0], name, KERNEL_PATH_FOLLOW, &path);
     if (error) return error;
     const KernelMount *mount = path.mount;
     KernelOpened opened;
@@ -695,6 +699,9 @@ int64_t kernel_files_openat_guarded(KernelFiles *files, const GuestMemory *memor
     char name[KERNEL_PATH_MAX];
     int error = guest_copy_string(memory, args[1], name, sizeof(name));
     if (error) return error;
+    // The descriptor before the path, as Linux's do_sys_openat2: at RLIMIT_NOFILE, EMFILE, and no
+    // file made.
+    if ((error = guest_fd_can_add(files->table))) return error;
     // An open that makes nothing may leave a deep path to its file system (KERNEL_PATH_WHOLE).
     unsigned whole = (kflags & KOPEN_CREAT) || path_flags ? 0 : KERNEL_PATH_WHOLE, links = 0;
     if (whole && !(kflags & (KOPEN_TRUNC | KOPEN_PATH)))
@@ -738,7 +745,14 @@ again:
         error = check_open(&path, open_flags, !follow || (open_flags & KOPEN_NOFOLLOW), search, &creating, &dir,
                            &have_dir);
     if (!error && read_only(&path)) {
-        if ((kflags & KOPEN_ACCMODE) != KOPEN_RDONLY || (kflags & KOPEN_TRUNC) || create_only) error = -LINUX_EROFS;
+        // A directory is refused for writing, truncating or creating as it is anywhere (EISDIR, Linux's
+        // do_open and may_open), before the mount's being read-only is asked (EROFS, for the rest).
+        KernelStat status;
+        int writes = (open_access(kflags) & KERNEL_MAY_WRITE) || (kflags & KOPEN_CREAT) || create_only;
+        if (writes && !(kflags & KOPEN_PATH) && !exclusive &&
+            !stat_resolved(&path, !follow || (kflags & KOPEN_NOFOLLOW), &status) && is_directory(&status))
+            error = -LINUX_EISDIR;
+        else if ((kflags & KOPEN_ACCMODE) != KOPEN_RDONLY || (kflags & KOPEN_TRUNC) || create_only) error = -LINUX_EROFS;
         else if (kflags & KOPEN_CREAT) {
             // Only an existing file opens; creating one would need write access.
             error = open_resolved(&path, open_flags & ~(uint64_t)(KOPEN_CREAT | KOPEN_EXCL), &opened);
@@ -2357,6 +2371,9 @@ static int64_t fcntl_pipe_capacity(const GuestFdResource *resource, int resize, 
     return resource->ops->pipe_capacity(resource->metadata, capacity);
 }
 
+// Whether the file has no fasync operation, so that O_ASYNC is never set on it (KernelFileOps.no_fasync).
+static int no_fasync(const GuestFdResource *resource) { return resource->ops && resource->ops->no_fasync; }
+
 // File-level fcntl commands. core/syscall.c handles descriptor duplication and FD flags.
 static int64_t sys_fcntl(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
     enum { GETFL = 3, SETFL = 4, SETPIPE_SZ = 1031, GETPIPE_SZ = 1032 };
@@ -2378,9 +2395,12 @@ static int64_t sys_fcntl(KernelFiles *files, const GuestMemory *memory, const ui
     switch (args[1]) {
     case SETFL: {
         unsigned changeable = KOPEN_APPEND | KOPEN_NONBLOCK | KOPEN_FASYNC | KOPEN_DIRECT | KOPEN_NOATIME;
-        // O_ASYNC: signal-driven I/O (core/fd/fasync.h), which the file's own flags need not keep.
+        // O_ASYNC: signal-driven I/O (core/fd/fasync.h), which the file's own flags need not keep;
+        // never set on a file without it (KernelFileOps.no_fasync), as Linux's setfl ignores it.
         int async = (args[2] & KOPEN_FASYNC) != 0;
-        if (kernel_current) {
+        if (no_fasync(resource)) {
+            changeable &= ~(unsigned)KOPEN_FASYNC;
+        } else if (kernel_current) {
             int error = kernel_fasync_set(kernel_current, files->table, fd, async);
             if (error) return error;
         }
@@ -2512,6 +2532,8 @@ static int64_t sys_ioctl(KernelFiles *files, const GuestMemory *memory, const ui
     case KERNEL_FIOASYNC: { // O_ASYNC, as fcntl's F_SETFL sets it (nginx's channels to its workers)
         int32_t enable;
         if (get(memory, args[2], &enable, sizeof(enable))) return -LINUX_EFAULT;
+        // A file without fasync never has O_ASYNC: setting it is ENOTTY (Linux's ioctl_fioasync).
+        if (no_fasync(resource)) return enable ? -LINUX_ENOTTY : 0;
         if (kernel_current) {
             int error = kernel_fasync_set(kernel_current, files->table, fd, enable != 0);
             if (error) return error;

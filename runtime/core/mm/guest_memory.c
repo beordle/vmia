@@ -77,6 +77,14 @@ static uint64_t accessible(const GuestMemory *memory, uint64_t address, unsigned
     return bytes;
 }
 
+int guest_memory_access_at(const GuestMemory *memory, uint64_t address) {
+    const unsigned access = GUEST_READ | GUEST_WRITE | GUEST_EXEC;
+    if (available(memory->stack, address, 0)) return (int)(memory->stack.permissions & access);
+    size_t index = 0;
+    if (!guest_memory_region_near(memory, address, &index)) return -1;
+    return (int)(guest_region_at(memory, index)->permissions & access);
+}
+
 int guest_memory_region_near(const GuestMemory *memory, uint64_t address, size_t *index) {
     if (*index < memory->region_count) {
         const GuestRegion *cached = guest_region_at(memory, *index);

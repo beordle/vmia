@@ -130,8 +130,8 @@ typedef struct X86ThreadState {
     uint16_t segment_selectors[6]; // ES, CS, SS, DS, FS, GS
     uint32_t compat_tls[3][3]; // Linux GDT entries 12–14: base, limit, flags
     // --debug shadow-hybrid (host/linux/shadow_x86_64.c): host TLS FS base, whether hardware FS
-    // currently holds the guest's fs_base, whether kernel-enabled wrfsbase is available, and
-    // scratch save slots for arch_prctl(ARCH_SET_FS) on kernels without FSGSBASE.
+    // currently holds the guest's fs_base (X86_NATIVE_FS_*), whether kernel-enabled wrfsbase is
+    // available, and scratch save slots for arch_prctl(ARCH_SET_FS) on kernels without FSGSBASE.
     uint64_t host_fs;
     uint32_t in_native_fs;
     uint32_t has_fsgsbase;

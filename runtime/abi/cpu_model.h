@@ -289,6 +289,23 @@ static inline GuestCpuVendor guest_cpu_vendor(const GuestCpuModel *model) {
     return model && model->vendor == GUEST_CPU_VENDOR_AMD ? GUEST_CPU_VENDOR_AMD : GUEST_CPU_VENDOR_INTEL;
 }
 
+// x86-64: whether the guest's CPU fetches the 16th byte of an instruction whose first 15 do not end
+// it before it refuses the instruction with #GP(0), so that where that byte cannot be fetched the
+// page fault there comes first (the SDM puts code page faults before the length's #GP, and leaves
+// which bytes are fetched to the model). Where the vendors' models differ, the model's signature
+// (GuestCpuModel.signature, the guest's CPUID leaf 1) decides, so a guest keeps its CPU's rule on
+// another host. Measured with tests/linux/insn_fetch.c (refactor/37-ir.md, section 3.2): Intel's
+// Ice Lake server (family 6, model 0x6a: a Xeon Platinum 8370C) fetches it; Intel's Emerald Rapids
+// (0xcf) and Granite Rapids (0xad), AMD's Zen 3, Zen 4, Zen 4c and Zen 5 do not. A model not
+// measured is taken not to (signature 0, an older snapshot's, too): its native run says otherwise.
+static inline int guest_cpu_x86_fetches_16th_byte(const GuestCpuModel *model) {
+    if (!model || model->machine != GUEST_X86_64 || guest_cpu_vendor(model) != GUEST_CPU_VENDOR_INTEL) return 0;
+    uint32_t eax = model->signature, family = eax >> 8 & 0xf, number = eax >> 4 & 0xf;
+    if (family == 0xf) family += eax >> 20 & 0xff;
+    if (family == 6 || family >= 0xf) number |= (eax >> 16 & 0xf) << 4;
+    return family == 6 && number == 0x6a;
+}
+
 // The baseline a worker uses unless told otherwise: a named one, so that every guest can be
 // snapshotted and restored on another machine (refactor/05-engine.md): the first of x86-64-v3-crypto,
 // x86-64-v2-crypto, x86-64-v2 and x86-64-v1 (aarch64: armv8-crypto-lse, armv8-crypto, armv8) that the

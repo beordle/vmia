@@ -88,8 +88,8 @@ static int access_mode(const GuestFdResource *resource) {
 // needs the file open for writing nowhere, the caller's own description included; a write lease
 // needs no other description of it.
 static int conflicting_open(GuestFdTable *files, const GuestFileDescription *self, const KernelStat *file, int type) {
-    for (int fd = 0; fd < GUEST_FD_LIMIT; ++fd) {
-        GuestFileDescription *other = files->entries[fd].file;
+    for (int fd = guest_fd_next(files, 0); fd >= 0; fd = guest_fd_next(files, fd + 1)) {
+        GuestFileDescription *other = guest_fd_file(files, fd);
         if (!other || (other == self && type == LINUX_F_WRLCK)) continue;
         const GuestFdResource *resource = guest_file_resource(other);
         if (type == LINUX_F_RDLCK && access_mode(resource) == KOPEN_RDONLY) continue;

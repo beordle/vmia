@@ -245,6 +245,8 @@ static int64_t listing_read(void *object, void *buffer, size_t cap) {
 static int listing_seek(void *object, int64_t cookie) {
     return lseek(((HostFile *)object)->fd, (off_t)cookie, SEEK_SET) < 0 ? (int)result_of(-1) : 0;
 }
+
+static int64_t listing_tell(void *object) { return result_of(lseek(((HostFile *)object)->fd, 0, SEEK_CUR)); }
 #else
 // Darwin's telldir allocates a bookmark in libc. Keep one every 128 entries and
 // use entry positions as guest cookies. A seek replays at most one interval.
@@ -350,6 +352,9 @@ static const KernelListingSource listing_source = {
     .read = listing_read_entries,
 #endif
     .seek = listing_seek,
+#ifdef __linux__
+    .tell = listing_tell,
+#endif
 };
 
 static int64_t file_lseek(void *object, int64_t offset, int whence) {
@@ -462,8 +467,10 @@ static int file_get_flags(void *object) {
                                (flags & O_NOFOLLOW ? KOPEN_NOFOLLOW : 0);
 #endif
     int access = flags & O_ACCMODE;
-    unsigned largefile = 0;
+    unsigned largefile = 0, directory = 0;
 #ifdef __linux__
+    // Linux's F_GETFL keeps O_DIRECTORY of the open, as the host's does.
+    if (flags & O_DIRECTORY) directory = KOPEN_DIRECTORY;
     // A path opened by a Linux filesystem keeps the kernel's large-file bit.
     // The libc's O_LARGEFILE macro may be zero on a 64-bit host.
 #ifdef __x86_64__
@@ -473,7 +480,7 @@ static int file_get_flags(void *object) {
 #endif
 #endif
     return (access == O_WRONLY ? KOPEN_WRONLY : access == O_RDWR ? KOPEN_RDWR : KOPEN_RDONLY) |
-           largefile | (flags & O_APPEND ? KOPEN_APPEND : 0) | (flags & O_NONBLOCK ? KOPEN_NONBLOCK : 0);
+           largefile | directory | (flags & O_APPEND ? KOPEN_APPEND : 0) | (flags & O_NONBLOCK ? KOPEN_NONBLOCK : 0);
 }
 
 static int file_set_flags(void *object, unsigned open_flags) {

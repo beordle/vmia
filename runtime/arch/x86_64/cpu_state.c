@@ -324,9 +324,11 @@ void x86_cpu_state_load(X86CpuState *s, const GuestContext *ctx) {
 // Linux's signals and codes on x86-64, and the exceptions behind them (sigcontext's trapno).
 enum {
     SIGILL_ = 4, SIGTRAP_ = 5, SIGBUS_ = 7, SIGFPE_ = 8, SIGSEGV_ = 11,
-    ILL_ILLOPN_ = 2, FPE_INTDIV_ = 1, SEGV_MAPERR_ = 1, SEGV_ACCERR_ = 2, BUS_ADRERR_ = 2, SI_KERNEL_ = 0x80,
+    ILL_ILLOPN_ = 2, FPE_INTDIV_ = 1, SEGV_MAPERR_ = 1, SEGV_ACCERR_ = 2, BUS_ADRERR_ = 2, TRAP_BRKPT_ = 1,
+    SI_KERNEL_ = 0x80,
     FPE_FLTDIV_ = 3, FPE_FLTOVF_ = 4, FPE_FLTUND_ = 5, FPE_FLTRES_ = 6, FPE_FLTINV_ = 7,
-    TRAP_DE = 0, TRAP_BP = 3, TRAP_UD = 6, TRAP_SS = 12, TRAP_GP = 13, TRAP_PF = 14, TRAP_MF = 16,
+    TRAP_DE = 0, TRAP_DB = 1, TRAP_BP = 3, TRAP_OF = 4, TRAP_UD = 6, TRAP_SS = 12, TRAP_GP = 13, TRAP_PF = 14,
+    TRAP_MF = 16,
     PF_PROT = 1, PF_WRITE = 2, PF_USER = 4, PF_INSTR = 16,
 };
 
@@ -349,6 +351,20 @@ static void trap(X86CpuState *s, uint64_t signal, uint64_t code, uint64_t addr, 
     s->exit_info[1] = code;
     s->exit_info[2] = addr;
     s->exit_info[3] = trapno | error << 32;
+}
+
+int x86_cpu_fetch_faulted(const X86CpuState *s) {
+    return s->exit_kind == X86_EXIT_TRAP && (uint32_t)s->exit_info[3] == TRAP_PF && (s->exit_info[3] >> 32) & PF_INSTR;
+}
+
+// Linux's si_code: SEGV_ACCERR where a mapping covers the address, whatever it allows. The error
+// code's P bit is the page table's: set for a mapping the guest may access somehow, not for
+// PROT_NONE's, whose pages Linux keeps not present (on an Intel CPU, a mapping that may be read
+// but was never touched has it set too: tests/linux/insn_fetch.c).
+void x86_cpu_fetch_fault(X86CpuState *s, int access) {
+    if (!x86_cpu_fetch_faulted(s)) return;
+    s->exit_info[1] = access < 0 ? SEGV_MAPERR_ : SEGV_ACCERR_;
+    s->exit_info[3] = TRAP_PF | (uint64_t)(PF_USER | PF_INSTR | (access > 0 ? PF_PROT : 0)) << 32;
 }
 
 int x86_cpu_run_block(X86CpuState *s, IrInterp *in, const IrBlock *b, const IrMemory *mem) {
@@ -381,9 +397,20 @@ int x86_cpu_exit(X86CpuState *s, const IrExit *e) {
     case IR_EXIT_TRAP:
         switch ((IrTrapKind)exit.trap) {
         case IR_TRAP_DIVIDE: trap(s, SIGFPE_, FPE_INTDIV_, exit.pc, TRAP_DE, 0); break;
-        case IR_TRAP_BREAKPOINT: trap(s, SIGTRAP_, SI_KERNEL_, 0, TRAP_BP, 0); break;
-        case IR_TRAP_GENERAL: trap(s, SIGSEGV_, SI_KERNEL_, 0, TRAP_GP, 0); break;
-        case IR_TRAP_FETCH: trap(s, SIGSEGV_, SEGV_MAPERR_, exit.info, TRAP_PF, PF_USER | PF_INSTR); break;
+        case IR_TRAP_BREAKPOINT: // INT3, INT 3, INT 4 and ICEBP, as Linux reports each for a 64-bit process
+            if (exit.info == TRAP_OF) trap(s, SIGSEGV_, SI_KERNEL_, 0, TRAP_OF, 0); // do_error_trap
+            else if (exit.info == TRAP_DB) trap(s, SIGTRAP_, TRAP_BRKPT_, exit.pc, TRAP_DB, 0); // exc_debug_user
+            else trap(s, SIGTRAP_, SI_KERNEL_, 0, TRAP_BP, 0);
+            break;
+        // #GP; of INT n, its error code names the IDT entry
+        case IR_TRAP_GENERAL: trap(s, SIGSEGV_, SI_KERNEL_, 0, TRAP_GP, exit.info); break;
+        case IR_TRAP_FETCH:
+            // The 16th byte of an instruction whose first 15 do not end it (lift.c): fetched before
+            // the length's #GP(0) only by some CPUs, the guest's model's rule, as the block runs.
+            if (exit.info - exit.pc == 15 && !guest_cpu_x86_fetches_16th_byte(s->env ? s->env->cpu : NULL))
+                trap(s, SIGSEGV_, SI_KERNEL_, 0, TRAP_GP, 0);
+            else trap(s, SIGSEGV_, SEGV_MAPERR_, exit.info, TRAP_PF, PF_USER | PF_INSTR);
+            break;
         case IR_TRAP_FLOAT: trap(s, SIGFPE_, x87_error_code(s), exit.pc, TRAP_MF, 0); break;
         default: trap(s, SIGILL_, ILL_ILLOPN_, exit.pc, TRAP_UD, 0); break; // illegal, unimplemented
         }

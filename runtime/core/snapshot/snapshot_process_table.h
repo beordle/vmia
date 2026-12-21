@@ -53,7 +53,13 @@
 // only by a table where one was written.
 // Version 12 appends each record's parent death signal (KernelPidRecord.pdeath_signal), written only
 // by a table where a thread has one.
-enum { SNAPSHOT_PROCESS_TABLE_VERSION = 12 };
+// Version 13 appends each record's resource limits (a mask of those it set or inherited, then each
+// one's soft and hard) and the table's RLIMIT_NOFILE: u8 whether the instance was given one
+// (KernelPidTable.nofile_given), then u64 soft and hard (KernelPidTable.nofile; both 0 where not
+// given, and {0, 0} where given is that limit), written only by a table where a process set or
+// inherited a limit of its own (KernelPidRecord.rlimits_set). An older table has none: a process
+// restored from it has the restoring worker's (refactor/11-snapshot.md).
+enum { SNAPSHOT_PROCESS_TABLE_VERSION = 13 };
 
 // Tables that have never held a user namespace can still be read by a version 1 worker.
 uint32_t kernel_snapshot_process_table_version(const KernelPidTable *table);

@@ -135,6 +135,19 @@ int linux_broker_link_file(int file, int dir_fd, const char *name);
 // `count` (at most 512) of the worker's own /proc pagemap entries from page `first_page`, their
 // flags alone (no frame numbers): 0, or -1 with errno. For a caged worker, which opens no /proc path.
 int linux_broker_pagemap(uint64_t first_page, size_t count, uint64_t *entries);
+// The first run of the worker's own pages, of the `pages` from host page `first_page`, that are present
+// or swapped out (linux_pagemap_held), through the broker for a caged worker: in *run_first and
+// *run_pages (0: none), and in *looked the pages looked at. 0, or -1 with errno.
+int linux_broker_held(uint64_t first_page, uint64_t pages, uint64_t *run_first, uint64_t *run_pages, uint64_t *looked);
+// The same of the process whose /proc pagemap `map` is open: PAGEMAP_SCAN (Linux 6.7) where the kernel
+// has it, which goes past what has no page tables at once (a terabyte reservation: microseconds), and
+// looks at all `pages`. Before it, the entries a batch at a time, of 2^18 pages (1 GiB) at most: about
+// 0.7 ms of a reservation without pages, 0.7 s for a terabyte in all. *looked says how many pages it
+// looked at; where that is fewer than `pages`, the first run is in none of them, or goes on to their
+// end, and the caller asks again from there (linux_memory_held), so that the broker, which answers the
+// instance's other workers too, is not held for a whole reservation. 0, or a negative Linux errno.
+int linux_pagemap_held(int map, uint64_t first_page, uint64_t pages, uint64_t *run_first, uint64_t *run_pages,
+                       uint64_t *looked);
 // The "lock:" lines of the worker's descriptor `fd`'s /proc fdinfo (what a snapshot lists of its
 // locks), NUL-terminated in `out`: their length, or -1 with errno (ENOSPC: more than fit).
 ssize_t linux_broker_fd_locks(int fd, char *out, size_t cap);

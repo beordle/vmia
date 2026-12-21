@@ -156,6 +156,7 @@ Windows 加载器按进程维护 `WindowsImage.mapped`。首次映射分配 8 �
 | HEADER | 3 | 是 | guest 架构、guest 页大小、CPU 模型（`GuestCpuModel`：格式、架构、基线、u32 特性字个数和特性字，第 2 版起加 u32 厂商，更早的读作 Intel；第 3 版起再加 u32 签名，即 CPUID leaf 1 的 EAX，更早的读作 0：没有记，给宿主的）、指令集是否强制执行（`X86IsaPolicy.enforced`）。读者遇到本构建没有的非零特性字时拒绝 | 约 100 字节 |
 | CLOCK | 2 | 是 | 拍摄时 guest 的单调时间和实时时间 | 16 字节 |
 | PROCESS | 3 | 是 | pid、vDSO 的 sigreturn 地址、信号处置表、进程级待决信号（siginfo 逐字段写）、umask、cwd、brk 的起点和当前值、comm、exe、cmdline、fd 软上限、worker 维护的 vDSO 页的基址和版本（没有则为 0）、新映射的默认权限（`GuestMemory.default_flags`：`mlockall(MCL_FUTURE)` 后的 `GUEST_LOCKED`）；后两项是追加的，没有则读作 0 | 几 KB（处置表 64 项、cmdline） |
+| LIMITS | 34 | 否 | 紧跟 PROCESS：进程的硬 `RLIMIT_NOFILE`（`u64`，进程表里它的记录的，没设过的是实例的；0 是限制，照样恢复），第 12 版及更早的进程表不带它（见“进程表和身份”）。没有进程表的宿主不写；不认识它的读者跳过，给进程它自己调用者的硬限制 | 8 字节 |
 | PROCESS_TABLE | 4 | 是 | 实例的进程表，逐记录写（见"进程表和身份"，格式在 `core/snapshot/snapshot_process_table.h`，就是今天的第 1 版） | 几百字节 |
 | THREADS | 5 | 是 | 每个线程一条：tid、TLS（FS 基址）、`clear_child_tid`、寄存器记录（自带格式号，见"线程"）、信号掩码、备用栈、线程级待决信号，版本 1 起末尾加 GS 基址（版本 0 的记录读作 0；aarch64 恒为 0）。主线程在前 | 每线程约 1–3 KB（x86-64 带 AVX-512 的 XSAVE 分量约 2.7 KB） |
 | REGIONS | 6 | 是 | 每个映射一条：起点、大小、权限（`GUEST_*` 位）、是否栈、映射的是什么：0 内存（内容在 DATA 的空间 0 里）；1 tmpfs 文件的共享映射（挂载名、inode 号、区域起点在文件里的偏移） | 每条约 30–60 字节；几十到几万条 |
@@ -302,7 +303,25 @@ SHA-256 用 core 已有的 `core/sha256.{h,c}`。它是可移植的 C，每秒�
 
 ## 保存什么
 
-**内存。** 每个映射写一个 REGION。内容只写碰过且不全为零的页：Linux worker 用 `/proc/self/pagemap` 判断哪些页从未碰过（`linux_memory_untouched`，第 62、63 位），这些页和全零页都不写。保存时暂时给不可读的页加上读权限。私有文件映射按内容保存，恢复成匿名内存；实例共享的程序映像（[26-shared-images.md](26-shared-images.md)）也是私有映射，同样按内容保存，`GuestRegion.object` 记的映像对象不进快照。tmpfs 文件的共享映射（`GuestRegion.object` 不为零）不写页：REGION 在每个映射都有的字段后面多写映射的是什么（种类 1，tmpfs 的挂载名、inode 号、区域起点在文件里的偏移），字节在那个 tmpfs 的 TMPFS 节里，恢复时把恢复出的文件的内存对象重新共享映射到原地址（`restore_object_region`），所以恢复后映射仍是文件的视图，写入到达文件，跨宿主也一样。其他共享文件映射（宿主文件的）：**可写的共享文件映射**拍摄时拒绝（"a shared file mapping at 0x...: only shared mappings of tmpfs files are saved"：文件的内容不在快照里，而恢复的映射必须仍是那个文件的视图，写入要到达文件）。**只读打开（`O_RDONLY`）的只读共享文件映射**（`MAP_SHARED | PROT_READ`，带 `GUEST_SHARED_NO_WRITE`，例如 glibc 的 `gconv-modules.cache`、`locale-archive`）永远不会可写：按种类 2（`REGION_PATH_FILE`）写入 guest 路径、区域偏移、`dev`/`ino`/`size` 与该范围的 SHA-256 摘要，恢复时以 `O_RDONLY` 重新打开并校验文件身份与摘要后重新共享映射回原地址，文件若已变动则以 `ESTALE` 拒绝恢复（"mapped file ... changed since capture"）。共享匿名映射（`MAP_SHARED|MAP_ANONYMOUS`、SysV 共享内存）按内容保存，恢复成共享映射（`MM_SHARED`）：Linux 上是共享的匿名内存，Windows 上是页文件 section 的视图（`windows/memory.c`）。Windows 的视图以 64 KiB 粒度为单位、占满它碰到的粒度，所以一个被 guest 切开的共享映射（`mprotect` 一部分、`munmap` 中间一页）的几段 REGION 若落在同样的粒度里，恢复时合成一次映射（`core/snapshot/snapshot.c` 的 `shared_run_end`：后面的 REGION 只要是共享的、起点在已映射的粒度里，就并入），段之间的空隙在所有页写入后再 `unmap`；快照里只有一个进程，这几段原来是不是同一个对象看不出来。Linux worker 上 `MAP_FIXED` 放进共享映射粒度里的私有映射，Windows 放不下（`windows/memory.h`），恢复报 "cannot map guest memory at 0x...: its address is taken, or this host cannot place it there"。
+**内存。** 每个映射写一个 REGION。内容只写碰过且不全为零的页：Linux worker 用 `/proc/self/pagemap` 判断哪些页从未碰过（`linux_memory_untouched`，第 62、63 位），这些页和全零页都不写。保存时暂时给不可读的页加上读权限。**不允许任何访问的映射**（`PROT_NONE`：保护页、预留，V8 的 1 TiB
+沙箱、macOS xzone_malloc 的 24 GiB 范围）不逐页扫：只存宿主还拿着页的那几段（`put_pages_tier_delta` 经 `held_run`
+问 `MmHost.held`：Linux worker 用 `PAGEMAP_SCAN`（Linux 6.7，跳过没有页表的范围，1 TiB 的预留几微秒；更早的内核
+逐批读 pagemap 的项，一次调用最多看 2^18 页即 1 GiB，约 0.7 ms，`linux_memory_held` 从停下的地方再问，1 TiB 共约
+0.7 s：x86-64 容器，4 核 Intel Xeon 2.30GHz，Linux 6.18，强制 ioctl 失败的构建拍 1 TiB 预留里用过 1 MiB 的 guest，
+交替 3 次，0.86–0.96 s，`PAGEMAP_SCAN` 0.010–0.011 s），受困的 worker 经 broker 的 `BIO_HELD`（每次调用同样有界，
+broker 还要回答同一实例里其他 worker 的请求，不会被一整个预留占住）；没 MMU 的宿主看表里有的页；没有 `held` 的宿主
+（macOS、Windows）用 `untouched` 一块一块问；`held` 失败时也退回 `untouched`，两者都说不出就不存，和以前一样，
+不让快照失败：Landlock 下 fork 出来的 worker 打不开自己的 pagemap，见 90-known-defects.md）。用过一部分、又 `mprotect` 回 `PROT_NONE` 的预留里写过的字节，Linux
+留着（CRIU 也存），以前快照跳过整个不可访问的区域，恢复后这些字节是零（审查 bands 时找到）。恢复时这样的页先把那
+一段开成可读写、立即写入（不走懒恢复：那里的缺页是 guest 自己的；拍摄时也不放进冷块），`finish_memory` 再把整个
+区域改回 `PROT_NONE`。这些页所在的节（PAGES、PAGES_COMPRESSED、PACK_PAGES）写版本 1（`begin_pages`，节的含义变了：
+页可以落在不允许访问的映射里），别的映射的页仍写版本 0：只认版本 0 的旧构建遇到这样的快照按“节的版本比自己读的新”
+拒绝（"the snapshot's compressed pages section is of version 1, newer than this worker reads (0)"，立即与懒恢复都是），
+而不是把字节写进 `PROT_NONE` 的内存（77d2a6b9b 的 vmia 恢复版本 0 写法的这种快照，自己 `SIGSEGV`，退出码 139）；
+没有这种页的快照照样给旧构建恢复。测试：`tests/linux/snapshot.c` 的 `protnone`（检查 L 的 `shadow-snapshot-protnone`，
+`--root /` 下受困的 worker 经 broker 读，`shadow-snapshot-protnone-confined` 在自己的根下由 Landlock 限制、worker 自己读
+pagemap，各有立即与懒恢复；检查 V 的 `tests/wasm/snapshot_ready.mjs`），原生运行就是答案；`tests/core/test_snapshot.c`
+的 `check_page_versions` 钉住节的版本。私有文件映射按内容保存，恢复成匿名内存；实例共享的程序映像（[26-shared-images.md](26-shared-images.md)）也是私有映射，同样按内容保存，`GuestRegion.object` 记的映像对象不进快照。tmpfs 文件的共享映射（`GuestRegion.object` 不为零）不写页：REGION 在每个映射都有的字段后面多写映射的是什么（种类 1，tmpfs 的挂载名、inode 号、区域起点在文件里的偏移），字节在那个 tmpfs 的 TMPFS 节里，恢复时把恢复出的文件的内存对象重新共享映射到原地址（`restore_object_region`），所以恢复后映射仍是文件的视图，写入到达文件，跨宿主也一样。其他共享文件映射（宿主文件的）：**可写的共享文件映射**拍摄时拒绝（"a shared file mapping at 0x...: only shared mappings of tmpfs files are saved"：文件的内容不在快照里，而恢复的映射必须仍是那个文件的视图，写入要到达文件）。**只读打开（`O_RDONLY`）的只读共享文件映射**（`MAP_SHARED | PROT_READ`，带 `GUEST_SHARED_NO_WRITE`，例如 glibc 的 `gconv-modules.cache`、`locale-archive`）永远不会可写：按种类 2（`REGION_PATH_FILE`）写入 guest 路径、区域偏移、`dev`/`ino`/`size` 与该范围的 SHA-256 摘要，恢复时以 `O_RDONLY` 重新打开并校验文件身份与摘要后重新共享映射回原地址，文件若已变动则以 `ESTALE` 拒绝恢复（"mapped file ... changed since capture"）。共享匿名映射（`MAP_SHARED|MAP_ANONYMOUS`、SysV 共享内存）按内容保存，恢复成共享映射（`MM_SHARED`）：Linux 上是共享的匿名内存，Windows 上是页文件 section 的视图（`windows/memory.c`）。Windows 的视图以 64 KiB 粒度为单位、占满它碰到的粒度，所以一个被 guest 切开的共享映射（`mprotect` 一部分、`munmap` 中间一页）的几段 REGION 若落在同样的粒度里，恢复时合成一次映射（`core/snapshot/snapshot.c` 的 `shared_run_end`：后面的 REGION 只要是共享的、起点在已映射的粒度里，就并入），段之间的空隙在所有页写入后再 `unmap`；快照里只有一个进程，这几段原来是不是同一个对象看不出来。Linux worker 上 `MAP_FIXED` 放进共享映射粒度里的私有映射，Windows 放不下（`windows/memory.h`），恢复报 "cannot map guest memory at 0x...: its address is taken, or this host cannot place it there"。
 
 **线程。** 寄存器按 guest 架构自己的布局编码（`GuestAbi.context_encode`）。x86-64 记录（格式 1）包含通用寄存器、一个特性字、512 字节的传统 FXSAVE 区，以及 XSAVE 的 2、5、6、7 号分量（AVX、AVX-512），分量位置按 CPUID 0xd 决定。aarch64 有自己的记录格式。guest 栈上未返回的信号帧随内存保存；帧的布局由记录的 CPU 模型决定（`kernel_signal_set_cpu`，恢复时按记录重设），具名基线的帧用标准格式的分量位置，所以在另一台宿主上 `rt_sigreturn` 读得回来。另外保存信号掩码、线程级待决信号（含 `siginfo`，按原顺序重新排队）、备用栈、TLS（`fs` 基址）和 `clear_child_tid`。引擎的翻译不保存：新宿主会重新翻译（AOT 缓存里已有的直接加载）。
 
@@ -324,6 +343,8 @@ u32 个数, 然后每个进程和线程一条嵌套记录：
 ```
 
 只写非空的记录和有 id 的终端，所以一节只有几百字节，而表的内存有几百 KB。宿主身份（`host`、`host_thread`）、等待用的 `events` 计数和 `KERNEL_PID_HOST_GONE` 属于原来的宿主，不写，读时也丢掉（第 0 版里有）。状态、种类和标志的数值写进了快照，永不重编号。
+
+后来的版本在记录和节的末尾加字段，写者用表达得了内容的最低版本，所以没用到新东西的快照仍能被旧 worker 读（各版的字段见 `snapshot_process_table.h`：第 2 版用户命名空间，第 4、5、8 版 Darwin 的身份和容器，第 9 版 `oom_score_adj`，第 10 版调度属性和 personality，第 11 版用户命名空间的 `max_user_namespaces`，第 12 版 `pdeath_signal`）。第 13 版在每条记录末尾（第 12 版的字段之后）加资源限制（`u32` 掩码，`rlimits_set` 的位；然后每个置位的限制 `u64` 软、`u64` 硬，软大于硬的拒绝），在节末尾加实例的 `RLIMIT_NOFILE`（`u8` 有没有调用者限制，然后 `u64` 软、硬；没有时两个都是 0，有时 `{0, 0}` 就是那个限制，`KernelPidTable.nofile_given`）。只有有进程设过自己的限制（`rlimits_set`：`setrlimit`、`prlimit`，fork 子进程从父进程继承的，恢复时按 PROCESS 一节重设的）才写第 13 版（写者先看它，再看第 12、11、10 版要的东西：要第 13 版时也写 10 到 12 版的字段）；12 及更早的读者明确拒绝它（"newer than this worker reads"）。这一版在合并 main 之前的分支上曾是第 10 版；main 先定下了第 10 到 12 版，于是改成 13。那个分支写的第 10 版快照没有发布过，这里按 main 的第 10 版读它，节末尾多出实例限制的 17 字节，以损坏拒绝。实例的 `RLIMIT_NOFILE`（Linux worker 总是从调用者那里拿到）单独不要第 13 版：否则每个 Linux 快照都是第 13 版，没碰过限制的客体的快照旧 worker 也恢复不了。进程的软限制另在它的 PROCESS 一节里（fd 软上限），硬限制在紧跟的 LIMITS 一节里；LIMITS 不是必需的节，旧 worker（恢复、`--handoff` 的检查、找根的清单）都按偏移跳过它。不放在 PROCESS 末尾，是因为清单（`core/snapshot/preflight.c` 的 `process`）读完已知字段后拒绝多余的字节：放在那里时 `--handoff` 的检查拒绝了整个快照（"invalid snapshot metadata"，check L 的 `shadow-snapshot-lazy-readers`），旧 vmia 的也会。恢复时进程表给没设过限制的进程恢复者的调用者的限制，`finish_nofile` 再把硬限制降到 LIMITS 一节的、软限制设成 PROCESS 一节的，不同于记录的就成为进程自己的限制（`rlimits_set`）。所以同一个 vmia 拍摄和恢复时，没碰过限制的进程的软、硬限制都照旧（截到恢复者的硬限制）；不认识 LIMITS 的旧 worker 给它自己调用者的硬限制。之后新开的进程（`vmia exec`）用实例的，即恢复者的调用者的。另一个进程 `prlimit` 改了它、它还没取走的标记（`KERNEL_PID_NOFILE_CHANGED`，33-task-observe.md 第 2.2 节）不写进快照：进程写 PROCESS 一节之前自己先取走（`put_process` 调 `kernel_process_take_nofile`），软限制因此是记录的新值，恢复照它。软限制 0、硬限制 0 都是限制，不是“没有”：PROCESS 一节的 fd 软上限 0 恢复成 0（描述符表不再把 0 读成没有上限），LIMITS 一节的 0 恢复成 0（`RestoreState.has_limits` 记有没有这一节，不再拿 0 当“没有”）；原先 `{0, 0}` 的进程拍得下、恢复不了（"the snapshot's resource limits are damaged"），`{0, 5}` 恢复成 `{5, 5}`。测试：`tests/linux/run.sh` 的 `shadow-snapshot-limits-zero`（两个子进程分别在 `{0, 0}`、`{0, 5}`，恢复后照旧，开不出描述符，后者提到 `{5, 5}` 后开到 4），`shadow-snapshot-limits-prlimit`（子进程在一次 `nanosleep` 里时被 `prlimit` 改成 64，接着被拍摄，恢复后开到 63）和 `shadow-snapshot-limits-none`（在 `ulimit -Sn 1000; ulimit -Hn 4000` 下启动、从没设过限制，在更高的限制下恢复后仍是 1000/4000；`-lower` 在 `ulimit -n 200` 下恢复，是 200/200）。恢复时 `RLIMIT_NOFILE` 截到恢复者的调用者的硬限制（`snapshot.c` 的 `clamp_nofile`，实例的和每条记录的，软不超过硬），与原生一样客体不能借快照把硬限制提过启动它的那个进程的；别的限制照原样恢复。描述符表的软限制（PROCESS 一节）不超过记录的硬限制，表再按记录重设（`finish_nofile`）。第 12 版及更早的快照没有限制，进程用恢复者的调用者的。
 
 （以下第 0 版和升级规则属于旧流，迁移到格式 1 时删掉，见"迁移到格式 1"。）第 0 版是表的内存原样（魔数 "EKTP"、表版本、大小，然后终端、1024 条记录、1024 个程序），在两种构建里布局不同，`core/snapshot/snapshot_process_table.c` 把两种都按当时的样子写了下来：
 
@@ -364,7 +385,7 @@ MOUNT 记录：string 前缀，u32 标志，string 种类，string 身份，u8 �
 
 | 种类 | 编号 | 保存 | 恢复 |
 | --- | --- | --- | --- |
-| PATH | 1 | 挂载表里的路径（`describe_file`）、偏移、打开标志，和文件的类型、设备号、inode 号 | 经挂载表重新打开（去掉 `O_CREAT`、`O_EXCL`、`O_TRUNC`），再 seek 回去；已删除的文件（` (deleted)`）拒绝。类型必须相同。设备号和 inode 号只在同一个文件系统里可比：挂载点是拍摄时那个（身份相同）时必须相同，否则拒绝（"changed identity"：文件在拍摄之后被换掉了）；挂载点被重新绑定到另一个目录时（身份不同，包括另一种宿主看到的同一个目录：Linux 的 `st_dev`、`st_ino` 和 Windows 的卷序列号、文件 ID 对每个文件都不同）不比，和 `--remap` 一样按路径找（`RestoreState.rebound`，`tests/linux/run.sh` 的 `shadow-snapshot-rebound`、`shadow-snapshot-replaced`） |
+| PATH | 1 | 挂载表里的路径（`describe_file`）、偏移、打开标志，和文件的类型、设备号、inode 号 | 经挂载表重新打开（去掉 `O_CREAT`、`O_EXCL`、`O_TRUNC`），再 seek 回去；已删除的文件（` (deleted)`）拒绝。类型必须相同。设备号和 inode 号只在同一个文件系统里可比：挂载点是拍摄时那个（身份相同）时必须相同，否则拒绝（"changed identity"：文件在拍摄之后被换掉了）；挂载点被重新绑定到另一个目录时（身份不同，包括另一种宿主看到的同一个目录：Linux 的 `st_dev`、`st_ino` 和 Windows 的卷序列号、文件 ID 对每个文件都不同）不比，和 `--remap` 一样按路径找（`RestoreState.rebound`，`tests/linux/run.sh` 的 `shadow-snapshot-rebound`、`shadow-snapshot-replaced`）。第 1 版：overlay 的合并目录读到中途（位置过了第一个名字）时，偏移是名字的 cookie，不再是条目序号（14-unix-sockets.md 第 6 节“目录的位置”）；其它 PATH 记录仍写第 0 版，旧构建照样读。恢复第 0 版的合并目录时，序号（0 “.”、1 “..”、之后按名字字节序的第几个）换成同一处的 cookie（`kernel_overlayfs_position_of_entry`）：已读的名字都排在未读的之前时正好，否则拒绝（"the directory ... was open part way through its listing (entry N) in a snapshot of an earlier vmia, which counted entries: no position here goes on from that entry exactly"），而不是重复或漏掉名字。旧构建拒绝第 1 版（"newer than this worker reads (0)"） |
 | CLOSED | 2 | 没有快照钩子的 socket，包括 loopback 映射的 socket | 一个读、写、收发、`connect`、`bind`、`getsockname` 都返回 `ECONNRESET`、poll 报告出错的描述：连接不跨恢复存在（10-network.md）。`listen` 和 `accept` 得到 `EOPNOTSUPP`，因为 `core/net/socket.c` 不把它们转给内核 socket |
 | EVENTFD | 3 | 计数值、semaphore 标志、打开标志 | 同值重建 |
 | TIMERFD | 4 | 时钟、是否启动、到期时间（guest 时钟上的）、间隔 | 同值重建；因为 guest 单调时钟接得上，到期时间不需要换算 |
@@ -640,7 +661,7 @@ wine elfrun-engine-test.exe run --rootfs 'Z:\...\alpine.bin' --rootfs-upper 'Z:\
    - 宿主能不能运行某种 guest，只看它的页能否拼成 guest 的页（`guest_abi_check_host_page`：宿主页整除 guest 页，每个 guest 页由整数个宿主页组成，一起映射、取消和改权限）。所以快照能去的地方由 guest 决定：aarch64 guest（16K）在 4K 和 16K 的宿主上都能恢复；x86-64 guest（4K）在 16K 宿主（Apple Silicon）上不行。
    - 将来跨指令集翻译要在 16K 宿主上运行 x86-64 guest，必须在软件里给出 4 KiB 的语义（一个宿主页里权限不同的几个 guest 页由翻译器处理），而不是改 guest 的页大小。
    - 将来某个后端（例如虚拟化后端）能给同一指令集另一种页大小时，那是另一种 guest ABI：页大小照样写进 HEADER，恢复它的宿主给不出就拒绝。任何构建都不许在恢复时悄悄换页大小。
-6. **测试。** check_build 的 R 项运行[旧格式拒绝测试](#旧格式拒绝测试)。
+6. **测试。** check_build 的 R 项运行[旧格式拒绝测试](#旧格式拒绝测试)。跨版本的文件记录：`tests/linux/run.sh` 的 `shadow-snapshot-listing` 在包根下把一个读到中途（24 项）的 overlay 目录拍下、恢复、读完，每个名字恰好一次；设了 `VMIA_PREVIOUS`（一个旧构建的 `vmia`，如 77d2a6b9b）时，`shadow-snapshot-listing-previous-{2,24,60}` 用它拍、用本构建恢复（2 和读完时接着读完，24 时拒绝），`shadow-snapshot-listing-to-previous` 反过来（旧构建拒绝）；没设时说跳过。`tests/core/test_overlayfs.c` 的 `test_position_of_entry` 核对序号换 cookie 的正好与拒绝。
 
 改一节的格式时：在 `core/snapshot/snapshot.c` 的 `sections[]` 里升它的版本，读者保留旧版本的分支，`tests/core` 里加旧形式的读取测试，并为退役流版本添加合成的拒绝测试。改一种文件记录时同样升 `KernelSnapshotFileKind.version`。改容器层（前言、目录、块索引、编码）时同样加合成样本，并在 `tests/core/test_snapshot_format.c` 里加旧形式的读取测试。
 
@@ -765,7 +786,7 @@ aarch64 guest 用同一种流（`GuestAbi.context_encode` 的 aarch64 记录：x
 | 没有钩子的文件 | procfs 的目录列表、没有钩子的设备：拍摄失败，错误信息给出 fd 号和名字 |
 | loopback 上的连接和监听 | 都变成 CLOSED；监听的端口要 guest 自己重新绑定 |
 | 进程内管道 | PIPE 记录用于实例共享匿名管道，进程内管道暂未接入快照 |
-| 其他线程状态 | 进程的定时器（`setitimer`、POSIX 定时器，31-timers.md）不保存（robust list 的头在进程表里，随表保存和恢复）；rlimit（fd 上限除外）取新 worker 的；凭据在进程表里，随表恢复 |
+| 其他线程状态 | 进程的定时器（`setitimer`、POSIX 定时器，31-timers.md）不保存（robust list 的头在进程表里，随表保存和恢复）；资源限制随进程表恢复（第 13 版：进程设过的每个限制，软、硬；`RLIMIT_NOFILE` 截到恢复者的调用者的硬限制，见上文）；凭据在进程表里，随表恢复 |
 | aarch64 的共享翻译层 | 两个 aarch64 worker 的引擎核心各有一份，与 x86 的对照和共享计划见 16-shared-translation-layer.md |
 | 其他 worker | Linux x86-64、Windows x64 影子 worker 和 macOS 的 x86-64 worker（只编译过）互相迁移；Windows ARM64 worker 能拍和恢复（见“aarch64”，未在真机验证），固定地址程序除外；macOS worker 只有安全点和停驻，没有控制通道和 `--restore`，guest 内存要先改到 `core/mm/mm.h` 的 `MmSpace` 上（`macos/fixed_native.c`、`macos/worker.c`）才能与 Windows ARM64 互相迁移；静态配置的 x64 worker（非影子引擎）不能拍也不能恢复：它的线程在 guest 代码里时停不下来，也不能从任意指令开始 |
 | Windows：固定地址程序 | `ET_EXEC` 的映射在 arena 之外，恢复被拒绝；用 PIE |

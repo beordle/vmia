@@ -393,6 +393,10 @@ class LinuxWorker(Backend):
         out = self._build_once('linux-worker', runtime_digest(), ['sh', str(RUNTIME / 'tools/build_linux.sh'), '{out}'])
         (root / 'runner').mkdir(exist_ok=True)
         shutil.copy2(out / 'vmia', root / 'runner/vmia')
+        # The cell's user may not be the runner (a root runner's nobody), and the runner's umask
+        # may be 0077 (.github/runner/service.conf): both reachable whatever it is.
+        (root / 'runner').chmod(0o755)
+        (root / 'runner/vmia').chmod(0o755)
 
     def launch(self, root, invocation):
         # The host's own root, with the invocation's environment as the guest's.
@@ -574,15 +578,21 @@ def execute(launch, cwd, timeout, limit=1 << 20):
     """Runs a launch in a session of its own, with no standard input, and kills the session at the
     timeout, or when its processes use more than 1/MEMORY_SHARE of the host's memory
     (Completed.stopped says so). Standard streams are kept up to limit bytes each, and for at most
-    STREAMS_GRACE seconds after the launch ended (_streams). Returns the fields of
-    tests/external/bridge.py's Completed."""
+    STREAMS_GRACE seconds after the launch ended (_streams). The launch's umask is 022 whatever the
+    runner's (a runner's service may set 0077, .github/runner/service.conf), so that the native
+    results (cached and committed oracles, keyed without the umask) do not depend on which runner
+    recorded them. 022 is what vmia gives its first guest process whatever its caller's
+    (core/fd/files.c), where a native child inherits its caller's: a known difference
+    (runtime/refactor/31-cli.md, "guest 的环境变量"), which this hides from the suites rather than
+    tests. Returns the fields of tests/external/bridge.py's Completed."""
     started = time.monotonic()
     memory_limit = _memory_total() // MEMORY_SHARE
     extra = {}
     if launch.user is not None:
         extra = {'user': launch.user, 'group': launch.user, 'extra_groups': []}
     process = subprocess.Popen(launch.argv, cwd=cwd, env=launch.env, stdin=subprocess.DEVNULL,
-                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, **extra)
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
+                               umask=0o022, **extra)
     RUNNING.add(process.pid)
     timed_out, stopped = False, ''
     try:

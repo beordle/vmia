@@ -472,7 +472,10 @@ static void gather(Lift *l, unsigned op, int wide) {
     if (d->disp_size == 4) disp = (int32_t)disp;
     IrValue at = K64(l, (uint64_t)disp);
     if (!((d->sib & 7) == 5 && (d->modrm >> 6) == 0)) at = bin(l, IR_ADD, at, lift_read_reg(l, base, 8));
-    if (d->has_fs || d->has_gs) at = bin(l, IR_ADD, at, lift_get(l, IR_I64, d->has_fs ? X86_SLOT_FS_BASE : X86_SLOT_GS_BASE));
+    // In 64-bit code FS/GS's base is added to each element's offset after an address size of 32
+    // bits cut it (x86_insn_operand_address).
+    int segmented = d->has_fs || d->has_gs;
+    IrValue seg = segmented ? lift_get(l, IR_I64, d->has_fs ? X86_SLOT_FS_BASE : X86_SLOT_GS_BASE) : IR_NONE;
     // The elements' segment is the base's, as for any SIB operand: SS with RSP or RBP, where a
     // non-canonical address is #SS, not #GP (Intel SDM vol. 2, exceptions of type 12; measured
     // on Intel and AMD).
@@ -482,7 +485,9 @@ static void gather(Lift *l, unsigned op, int wide) {
     for (unsigned j = 0; j < count; ++j) {
         IrValue i = lift_sext(l, element(l, ilo, ihi, j, ni), IR_I64);
         IrValue a = bin(l, IR_ADD, at, bin(l, IR_SHL, i, K64(l, scale)));
+        if (segmented && l->compat) a = bin(l, IR_ADD, a, seg); // 32-bit code wraps the whole linear address
         if (l->asz == 4) a = lift_zext(l, lift_zext(l, a, IR_I32), IR_I64);
+        if (segmented && !l->compat) a = bin(l, IR_ADD, a, seg);
         IrValue on = top(l, element(l, mlo, mhi, j, n), n);
         IrValue x = lift_load(l, lift_type(n), sel(l, on, a, safe_address(l)), stack);
         e[j] = sel(l, on, x, element(l, dlo, dhi, j, n));

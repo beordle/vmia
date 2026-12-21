@@ -225,8 +225,15 @@ the whole of it, and what is still missing:
 - **The instruction policy** has a class of its own, `X86_TRAP_SYSTEM` (`x86_insn_system`): `INT n`,
   `INT1`, `SYSENTER`/`SYSEXIT`/`SYSRET`, far `CALL`/`JMP`, `RETF`, `IRETQ`, loads of FS and GS,
   FSGSBASE, `RDPKRU`/`WRPKRU` and `XRSTOR` end their block, and `engine/shadow/x86_64_system.c`
-  does what Linux does for a 64-bit process, precisely, in the engine both workers share. Segment
-  overrides other than an effective FS are dropped. PKRU is virtual (`X86ThreadState.pkru`).
+  does what Linux does for a 64-bit process, precisely, in the engine both workers share; with a
+  LOCK prefix each is #UD there first, and an instruction longer than 15 bytes is the engine's #GP(0),
+  one cut short by memory that cannot be executed its page fault (`X86_SYSTEM_FETCH`; 37-ir.md
+  sections 3.2 and 3.3). Segment overrides other than an effective FS are
+  dropped, with the REX bytes among them (the CPU ignores those, and they must not reach the
+  opcode), but INT3's: its trap is reported after it, and the engine finds the guest's instruction
+  only after a copy as long as the guest's. PKRU is virtual (`X86ThreadState.pkru`). MOV
+  moffs, the string instructions, XLAT, INS and OUTS with an FS or GS prefix in 64-bit code, whose
+  operand has no ModRM to rewrite, are `X86_SYSTEM_SEGMENT_STRING` (57-windows.md section 3).
 - **W^X.** A bank's code runs read-execute and is written through a second, never executable view
   of the same memory (`X86ShadowHost.writable_code`): a memfd on Linux, a section on Windows. Cells
   are read-write and never executable, `X86_BANK_CELL_GAP` apart.

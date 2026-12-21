@@ -17,6 +17,10 @@ typedef struct {
     KernelProcessTable *table;
     GuestFdTable *files;
     uint32_t id;
+    // A map or setgroups file: the procfs that made it and the path it was opened by there
+    // (kernel_proc_userns_name), or NULL and "".
+    const void *named_by;
+    char path[96];
 } NamespaceFile;
 
 static const KernelFileOps userns_file_ops;
@@ -347,4 +351,20 @@ int kernel_proc_userns_open(GuestFdTable *files, int32_t pid, uint64_t ino, Kern
     if (error) { free(handle); return error; }
     *out = (KernelOpened){.resource = file_resource(handle)};
     return 0;
+}
+
+void kernel_proc_userns_name(KernelOpened *opened, const void *fs, const char *path) {
+    GuestFdResource *file = &opened->resource;
+    if (file->ops != &userns_file_ops) return;
+    NamespaceFile *handle = file->metadata;
+    snprintf(handle->path, sizeof(handle->path), "%s", path);
+    handle->named_by = fs;
+}
+
+int kernel_proc_userns_describe(const void *fs, const GuestFdResource *file, char *out, size_t cap) {
+    if (file->ops != &userns_file_ops) return -LINUX_ENOENT;
+    const NamespaceFile *handle = file->metadata;
+    if (!handle->named_by || handle->named_by != fs) return -LINUX_ENOENT;
+    int length = snprintf(out, cap, "/%s", handle->path);
+    return length < 0 || (size_t)length >= cap ? -LINUX_ENAMETOOLONG : 0;
 }

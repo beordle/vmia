@@ -123,6 +123,10 @@ The first public development line. Everything below is new to users of this repo
 - `--debug gdb-follow-fork`: with `--debug gdb=PORT`, a fork's child serves its own GDB/LLDB
   session on a fresh loopback port it prints, so a controller can debug every process of a
   multi-process guest; an attached but idle session now runs at full speed.
+- Syscall User Dispatch (`prctl(PR_SET_SYSCALL_USER_DISPATCH)`): a guest thread can redirect its
+  own system calls to a user handler, blocking out-of-range calls with SIGSYS unless a selector
+  byte allows them. Modern Wine uses it so a Windows program's syscall stubs reach Wine's
+  dispatcher; glibc and some sandboxes use it too.
 - `vmia shell`: a login shell in an Alpine Linux 3.21.3 root that vmia downloads, checks and keeps
   itself, with packages installed by `apk` kept between runs; `vmia import` installs that root from
   a file when offline.
@@ -251,6 +255,163 @@ The first public development line. Everything below is new to users of this repo
 
 ### Fixed
 
+- `/proc/PID/fd` of another process lists every descriptor it has open: it stopped at 4096.
+- An instance can now have 65536 shared open files, 65536 files in flight in `SCM_RIGHTS` and
+  262144 holds of them on Linux and macOS (4096, 4096 and 65536 before): Wine's server, which sends
+  each section a process maps as a memfd, got `ENFILE` ("Too many open files in system") under
+  Chromium once processes could open more than 4096 descriptors. These tables take memory only as
+  they are used: an instance's start no longer clears them, which made a `busybox sleep` instance
+  take about 22 MB (proportional set size) where it now takes about 10 MB.
+- A guest process's descriptor table now grows as Linux's does, up to `fs.nr_open` (`1 << 20`),
+  and `RLIMIT_NOFILE` starts as the limits `vmia` itself was started with (soft 1024, hard 524288
+  where the host has none), so a program can raise its soft limit to the hard one and open as many
+  descriptors as on Linux: the table was a fixed 4096 with both limits at 4096, and Wine's server,
+  which keeps a memfd for each section a Windows process maps, ran out under Chromium (Bambu
+  Connect stayed on its spinner). `/proc/PID/limits` and `FDSize` say so; on macOS the Darwin
+  guest keeps 4096.
+- A process started with `posix_spawn` or `vfork` and `execve` keeps its `RLIMIT_NOFILE` soft limit,
+  and `prlimit` of another process's `RLIMIT_NOFILE` takes effect there from its next system call,
+  as on Linux, on every host (the WebAssembly worker's too): such a process could open only 1024
+  descriptors (or its old limit) while `getrlimit` said more. `prlimit` also takes the id of any
+  thread for its process, the caller's own threads included, where it said `ESRCH`, and reads and
+  sets the limits of a child that has ended but not yet been waited for, as Linux does (it said
+  `ESRCH`, or `EPERM`).
+- A restored process has the resource limits it had when the snapshot was taken, its
+  `RLIMIT_NOFILE` no higher than the restoring `vmia` itself was given, a limit another process
+  had just set with `prlimit` included: its hard limit came back as 524288 and its other limits as
+  unlimited. Older `vmia` refuses a snapshot in which a process set a limit of its own
+  (`setrlimit`, `prlimit`, or one restored so) or inherited one; a snapshot of processes that never
+  did still restores there, each process's hard `RLIMIT_NOFILE` then being that `vmia`'s.
+- A soft `RLIMIT_NOFILE` of 0 gives no descriptor, as on Linux (`open`, `dup` and `pipe` fail with
+  `EMFILE`, `F_DUPFD` with `EINVAL`, `dup2` with `EBADF`): it was read as no limit at all. A process
+  at `{0, 0}` (as OpenSSH's sandboxed preauth child sets it) or `{0, 5}` keeps those limits through a
+  snapshot: the restore refused the first as damaged and gave the second `{5, 5}`.
+- `SCM_RIGHTS` refuses a message with `ETOOMANYREFS` only when the sender's user already has more
+  files in flight than its soft `RLIMIT_NOFILE`, as on Linux: the message's own files were counted
+  too, so a process at a soft limit of 1 could not send two in one message.
+- `fork` from a `vfork` child that shares its parent's descriptors fails with `ENOMEM` when there is
+  no memory for its own copy of them, as on Linux: the new process went on with no descriptors.
+- `readlink` of `/proc/PID/fd/N` names most files vmia makes as Linux does (`/etc/hosts`,
+  `/etc/resolv.conf`, `/proc/version`, `/sys/devices/system/cpu/online`, and the files of a process's
+  directory by its pid: `/proc/PID/status`, `oom_score_adj`, `uid_map`, `fdinfo/N`): it said
+  `anon_inode:[fd-3]`, so a program that finds a file's path through `/proc/self/fd`, as Wine does,
+  could not. Files of `/proc/net` and `/sys/class/net` are still named by those directories, where
+  Linux names them by `/proc/PID/net` and `/sys/devices`, and a file another process passed or a
+  restore made again still has no name.
+- An `AF_INET6` UDP socket now takes an IPv4 address in `connect`, `sendto` and `sendmsg` as its
+  IPv4-mapped address (`::ffff:a.b.c.d`), as Linux does (`IPV6_V6ONLY` still refuses it): vmia
+  refused it with `EINVAL`, so glibc's `getaddrinfo`, which tries such a connection to sort its
+  answers, put every IPv6 address before the IPv4 ones even on a host with no IPv6 route.
+- The `/etc/hosts`, `/etc/resolv.conf` and `/etc/hostname` vmia makes for the guest (and the GPU
+  manifests it provides) can now be passed to another process with `SCM_RIGHTS`, as any open file
+  can on Linux, the two sharing its offset (as a process and its `fork` child, or the program it
+  `exec`s, now share the offset of these and of procfs's and sysfs's files): `sendmsg` refused
+  them with `EOPNOTSUPP`, and Wine's server then killed the Windows process that had opened its
+  `hosts` file (a Chromium network service).
+- `open` with `O_CREAT` (or `O_TMPFILE`) while a process has as many descriptors open as its
+  `RLIMIT_NOFILE` allows now fails with `EMFILE` and makes no file, and `open` of a missing name
+  there is `EMFILE`, not `ENOENT`, as on Linux: the file used to be made first, so each anonymous
+  mapping Wine's server failed to make for want of a descriptor left an empty temporary file behind.
+- A snapshot (`vmia snapshot`, the browser page's Save) keeps the bytes of memory that allows no
+  access: a mapping written and then `mprotect`ed `PROT_NONE`, or the part of a reservation that
+  was used and made `PROT_NONE` again, read as zeroes after the restore, where Linux keeps them.
+  Only the pages the host holds are saved, so a terabyte reservation still costs nothing to save.
+  Such a snapshot's page sections are of version 1: an earlier vmia refuses to restore it rather
+  than write into memory it cannot write.
+- `mremap` growing a private mapping of a file reads the file in the grown part, as Linux does, in
+  WebAssembly (`vmia.wasm`) and for a file of a rootfs pack on Linux: it read zeroes there, whether
+  the mapping grew in place or moved.
+- In WebAssembly (`vmia.wasm`), a process no longer runs code that another process has at the same
+  address: two programs loaded at one base, or a fork that wrote other code where its parent's
+  was, could take turns running each other's, most often with `--debug aot=off`; wineserver and
+  the Wine client died of SIGSEGV within seconds so, and `wine cmd /c ver` now runs there.
+- In `vmia.wasm` (Node and the browser page), a directory made in the in-memory root (or any
+  tmpfs) after files had been removed there no longer refuses everything inside it with
+  `No such file or directory` while `stat` of it works: `wine wineboot -i` left
+  `C:\windows\system32\drivers` so, and no driver could be installed.
+- `vmia.wasm` (Node and the browser page): the memory of the code it makes while it runs is now
+  bounded. Each batch of hot blocks was a WebAssembly module that was never let go of, and Node 22
+  kept a copy of the whole function table for each: Wine's `wineboot` grew the JavaScript heap to
+  about 3.7 GB and a program that keeps making new code ran out of heap. Code no process can reach
+  any more is let go of, and beyond a budget (`--debug jit-budget=MIB`, default 64) the oldest is
+  evicted and made again when it is hot again; `wineboot`'s heap stays under 25 MB.
+- In the threaded module for AArch64 guests (`vmia-aarch64-mt.wasm`), a thread that moved to
+  another worker no longer chains into blocks the worker it left has since freed.
+- `vmia.wasm`: `--debug jit-budget` takes only a whole decimal number of MiB from 0 to 4096; any
+  other value (`-1`, `0x10`, `64M`, one too large) is refused with status 2 and a message, where it
+  was read as another budget (`-1` as none at all, `0x10` as the default).
+- In the threaded modules (`vmia-mt.wasm`, `vmia-aarch64-mt.wasm`), a `fork`, `munmap` or `execve`
+  on one thread of a process while another thread made code no longer reads or writes the
+  process's jump table after it was freed, and no thread reads a jump table another worker let go
+  of; code made while another thread unmapped or remapped it is no longer kept, and a worker
+  without memory for its own block cache no longer shares worker 0's.
+- An unknown `--debug` switch, one without the value it takes, or one with a value not of its
+  switch's format (`gdb=abc`, `gdb=99999999`, `translation-cache-limit=abc`, `aot=bogus`,
+  `window=bogus`, `shadow-banks=abc`) ends `vmia` with status 2 (a command line it does not
+  understand), where it was 125 or the value was taken as the default or ignored. `--debug aot-jit`
+  without a value (the default threshold) is taken, where it was refused.
+- `--debug shadow-banks=COUNT[:BYTES]` out of its range (COUNT 2 to 256, BYTES 16528 to 64 MiB)
+  ends `vmia` with status 125 and says so (on Linux, macOS and Windows x64), where the engine
+  ignored it.
+- In `vmia-mt.wasm` and `vmia-aarch64-mt.wasm`, a thread that maps, protects or unmaps memory no
+  longer makes the process's other threads die of a false SIGSEGV or SIGBUS, two threads' first
+  writes to fresh memory no longer lose one of them, and such a thread no longer leaves the other
+  threads' hot code interpreted (10 to 80 times slower) for the rest of the run.
+- In `vmia-mt.wasm` and `vmia-aarch64-mt.wasm`, a thread of a process whose other thread forks
+  no longer loses what it writes to memory the fork shared with the child (seen as a call
+  returning to an earlier return address, `mmap` "returning" 0): the fork waits until the
+  process's other threads are out of guest code, keeps them out until it returns and then makes
+  them drop what they had translated; the memory is still shared copy-on-write, not copied.
+- In `vmia.wasm` and `vmia-mt.wasm`, what a process writes after a fork made with `clone3` (glibc's
+  `posix_spawn`) is no longer seen by the child.
+- In the browser page, Node and `--debug interp`, `int n` for a vector a 64-bit process may not
+  use reports the kernel's error code (`n << 3 | 2`), `int 4` is SIGSEGV after the instruction and
+  `icebp` is SIGTRAP, as on Linux. Wine reads that error code (`dlls/ntdll/unix/signal_x86_64.c`,
+  `segv_handler`): with 0 its `is_privileged_instr` made every `int n` an
+  `EXCEPTION_PRIV_INSTRUCTION`; now its `handle_interrupt` runs `int 0x2e` in 64-bit code as an NT
+  system call (from wine-12.0-rc1, Wine commit 258e93697d; wine-10.0 and wine-11.0 raise
+  `EXCEPTION_ACCESS_VIOLATION`), `int 0x29` as `__fastfail`, `int 0x2c` as an assertion failure
+  and `int 0x2d` as a debug service, as on Linux itself.
+- On every engine, a LOCK prefix before `int n`, `int3` or `icebp` is SIGILL, and an instruction
+  longer than 15 bytes SIGSEGV (#GP with error code 0), as on the CPU; the shadow engine ran a
+  locked `int n` or `icebp` as if unlocked, and a too long instruction was SIGILL. Prefixes the
+  CPU ignores no longer change anything: `int3` after two segment prefixes, one of them FS or GS,
+  no longer ends vmia with SIGTRAP, an FS prefix, a REX and another segment prefix before an
+  instruction no longer end it with "translation failed", and REX prefixes one after another are
+  one instruction's (SIGILL in the browser page, Node and `--debug interp`).
+- On every engine, an instruction is measured before it is checked, as the CPU does: one longer
+  than 15 bytes is SIGSEGV (#GP) also where its opcode is one the CPU refuses (SIGILL before), and
+  one cut short by memory that cannot be executed is the page fault at the first byte that cannot,
+  with Linux's `si_code` and error code (the shadow engine gave SIGILL, the browser page, Node and
+  `--debug interp` always `SEGV_MAPERR`). An instruction that goes on into another executable
+  mapping runs on the shadow engine (SIGILL before), and the interpreter no longer keeps faulting
+  there once that page has been made executable. `8F` followed by what would be an XOP prefix is
+  measured as the guest's CPU vendor does: POP r/m (SIGILL) on Intel's, XOP on AMD's (it was XOP
+  on both). Translations made ahead of time for the browser page by an earlier build are not used
+  (the translator's digest changed).
+- Passing a directory over an AF_UNIX socket (`SCM_RIGHTS`) no longer fails with `EOPNOTSUPP`
+  when the root is a rootfs pack, an overlay (`--upper`, as in `vmia shell`) or immutable: Wine's
+  wineserver sends one, so Wine did not start there (`Protocol error: sendmsg: Not supported`).
+  The receiver shares the sender's directory position, also for a host directory on Linux.
+  Such a directory removed or renamed before it is sent still arrives (a removed one as Linux
+  gives it: `getdents` says `ENOENT`; one renamed between the send and the receive arrives so
+  too, where Linux still gives the directory), a program `posix_spawn` starts no longer dies of
+  SIGSEGV when it inherits a removed one, `F_GETFL` and `F_SETFL` on such a directory give and
+  change what Linux's do, `O_ASYNC` included (never set: a directory has no signal-driven I/O; also
+  in `vmia.wasm`), opening one for writing, with `O_TRUNC` or `O_CREAT` is `EISDIR` and with
+  `O_DIRECT` `EINVAL` (`EISDIR` before `EROFS` on any read-only root), two processes reading one
+  such directory while names come and go read each remaining name once, none reads a name removed
+  before another read it again from the start, and several reading it from the start at once no
+  longer slow each other down many times over. `F_SETFL(O_ASYNC)` no longer sets `O_ASYNC` on an
+  eventfd, a timerfd, a signalfd, an epoll file or a file of `/proc`, and `FIOASYNC` there is
+  `ENOTTY`, as on Linux. A snapshot of a process part way through listing such a directory
+  restores in this vmia; one an earlier vmia took is refused when its position cannot be carried
+  over exactly, rather than reading names twice or not at all.
+- On Linux x86-64, a guest whose code jumps into code it mapped at an address of its own above
+  vmia's arena (`0x5000_0000_0000`), or writes and runs code there, no longer ends with vmia's own
+  SIGSEGV (or hangs): Wine 12 maps a Windows program's image there, and Bambu Connect (an Electron
+  app) ended so while it started. A jump there into memory that is not executable is now
+  the guest's SIGSEGV, as on Linux.
 - Mount namespaces go with the processes in them: before, each `unshare(CLONE_NEWNS)` of a
   process that then ended kept its namespace for ever, and after about 125 of them no process could
   make one (`ENOSPC`); Android's Zygote does one for every app it starts, so apps stopped starting.
@@ -260,14 +421,13 @@ The first public development line. Everything below is new to users of this repo
 - Linux host: a process killed while it was reaping a child (a cgroup's processes killed together)
   no longer leaves that child alive forever in the process table and in `cgroup.procs`; Android's
   init no longer waits out its 200 ms retry window after such a kill.
-
 - An overlay root (`--upper`, a rootfs pack written to): `chmod` of `/proc/self/fd/N` for an `O_PATH`
   descriptor of a directory changes the directory, as bionic's `fchmodat(AT_SYMLINK_NOFOLLOW)` does it
   (it failed with EBADF, and Android's libprocessgroup could not set up `/acct`).
 - x86-64 guests on Linux: a thread that unmaps its own stack and then exits (Android's bionic
   `pthread_exit`) no longer crashes vmia; `setpriority(PRIO_PROCESS, tid)` now sets that thread's
-  nice value, as on Linux; an FS- or GS-relative operand with a 32-bit address size (`67` prefix)
-  adds the segment base in full; `mmap` takes a free address hint below vmia's own arena;
+  nice value, as on Linux (an FS- or GS-relative operand with a 32-bit address size: below);
+  `mmap` takes a free address hint below vmia's own arena;
   `vm.mmap_rnd_bits`, `vm.mmap_rnd_compat_bits` and `kernel.randomize_va_space` are there on every
   host; a thread created without `CLONE_FILES` uses its own descriptor table for `mmap`, `fork`
   and `exec`.
@@ -276,7 +436,6 @@ The first public development line. Everything below is new to users of this repo
   Binder services of the process it dumped); without `CAP_SYS_NICE` a thread may lower its nice
   value as far as `RLIMIT_NICE` allows. With these, Android 10 (ReDroid, x86-64) boots to
   `sys.boot_completed` on the Linux shadow engine.
-
 - On Linux and macOS, a guest thread no longer starves for one of a process's kernel locks while
   another thread lets it go and takes it again in a loop (a thread that mounts and unmounts beside
   one that opens files hung on a busy many-CPU host): a waiter that keeps losing it is handed it.
@@ -291,6 +450,14 @@ The first public development line. Everything below is new to users of this repo
   worker) no longer crash now and then in vmia itself when code they run is dropped and its memory
   reclaimed while another thread is between a call and its return: a thread could return into
   translated code that had already been freed.
+- In WebAssembly (`vmia.wasm` in Node or the browser page), a large reservation of address space
+  that allows nothing (`mmap` with `PROT_NONE`, as V8's 1 TiB sandbox, Go's and Java's heaps make)
+  costs nothing until a part of it is made accessible: a 1 TiB reservation took 2.4 s and about
+  450 MiB of the module's memory, each fork of the process about 30 s, and 16 of them at once ran
+  the module out of memory (`memory access out of bounds`).
+- In WebAssembly, `mremap` that moves a mapping to another 64 MiB of address space above 4 GiB no
+  longer loses its bytes or stops vmia: a mapping of more than 4 GiB is copied a piece at a time
+  (vmia aborted), and a large reservation of which a part was used moves only that part.
 - A multithreaded native WebAssembly guest on `vmia-mt.wasm` no longer hangs after
   `pthread_cond_broadcast` wakes several waiters: `FUTEX_REQUEUE`, `FUTEX_CMP_REQUEUE` and
   `FUTEX_WAKE_OP` now reach threads that wait in their own worker.
@@ -313,6 +480,12 @@ The first public development line. Everything below is new to users of this repo
   SIGWINCH the restored terminal sends), could reach the thread before it had its registers, and
   the x86-64 engine then read the state it had not yet set up. A new program's threads had the same
   window, rarely hit.
+- x86-64 guests: an FS or GS memory operand with a 32-bit address size (the `0x67` prefix) now adds
+  the segment base to the 32-bit offset in full, as the CPU does. Windows programs built with mingw
+  read their TEB so (`mov rax, gs:[eax]`), and under Wine 12, which puts the TEB above 4 GiB, they
+  crashed with SIGSEGV. `mov` with a direct address (moffs), the string instructions (`movs`,
+  `lods`, `cmps`, ...) and `xlat` with an FS or GS prefix in 64-bit code now run instead of raising
+  SIGILL, and a fault in `mov reg, fs:[address]` is now the guest's SIGSEGV instead of ending vmia.
 - Android's Binder (`/dev/binder`) now carries every kind of file that `SCM_RIGHTS` carries:
   a transaction that passes `/dev/null`, an eventfd, an epoll or a TCP or UDP socket no longer
   fails as a whole, so Android's `cmd package list packages </dev/null` no longer ends with

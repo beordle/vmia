@@ -410,6 +410,13 @@ static _Noreturn void interp_resume(LinuxGuestThread *thread) {
         if (kind == X86_EXIT_SYSCALL) {
             system_call(it);
         } else if (kind == X86_EXIT_TRAP) {
+            if (x86_cpu_fetch_faulted(&it->s)) {
+                LinuxAddressSpace *space = it->space->space;
+                int lock = !holds_memory();
+                if (lock) linux_memory_read_lock(space);
+                x86_cpu_fetch_fault(&it->s, guest_memory_access_at(&space->memory, it->s.exit_info[2]));
+                if (lock) linux_memory_read_unlock(space);
+            }
             if (engine.print_stats && it->s.exit_info[0] == SIGILL) { // which instruction the interpreter lacks
                 unsigned char bytes[15];
                 size_t n = read_code(it->space->space, it->s.rip, bytes, sizeof bytes);

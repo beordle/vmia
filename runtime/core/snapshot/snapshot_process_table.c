@@ -37,7 +37,9 @@ static void put_record(SnapshotWriter *out, uint32_t version, const KernelPidTab
     snapshot_put_u8(out, record->state);
     snapshot_put_u8(out, record->kind);
     snapshot_put_u8(out, record->exit_signal);
-    snapshot_put_u8(out, record->flags & (uint8_t)~KERNEL_PID_HOST_GONE);
+    // The mark of a change of RLIMIT_NOFILE not yet taken is not kept: the process took it as it
+    // wrote its PROCESS section (snapshot.c, put_process), whose soft limit is the record's then.
+    snapshot_put_u8(out, record->flags & (uint8_t)~(KERNEL_PID_HOST_GONE | KERNEL_PID_NOFILE_CHANGED));
     snapshot_put_u32(out, (uint32_t)record->status);
     snapshot_put_u64(out, record->user_ns);
     snapshot_put_u64(out, record->system_ns);
@@ -96,6 +98,15 @@ static void put_record(SnapshotWriter *out, uint32_t version, const KernelPidTab
             snapshot_put_u32(out, record->personality);
         }
         if (version >= 12) snapshot_put_u8(out, record->pdeath_signal);
+        if (version >= 13) { // the limits the process set or inherited: a mask, then (soft, hard) of each
+            uint32_t set = record->rlimits_set & 0xffffu;
+            snapshot_put_u32(out, set);
+            for (unsigned resource = 0; resource < 16; ++resource) {
+                if (!(set & (1u << resource))) continue;
+                snapshot_put_u64(out, record->rlimits[resource][0]);
+                snapshot_put_u64(out, record->rlimits[resource][1]);
+            }
+        }
     } else {
         if (record->parent_tid || record->leader_exited || record->children_user_ns || record->children_system_ns) {
             snapshot_put_u32(out, (uint32_t)record->parent_tid);
@@ -193,6 +204,12 @@ static int get_user_namespace_limits(SnapshotReader *in, KernelUserNamespaces *s
 }
 
 uint32_t kernel_snapshot_process_table_version(const KernelPidTable *table) {
+    // The instance's RLIMIT_NOFILE alone (the Linux worker always gives it, from its caller) does not
+    // need version 13: each process's soft limit is in its PROCESS section and its hard one in its
+    // LIMITS section, which a restore gives it (snapshot.c, finish_nofile), and a reader of 9 that
+    // does not know LIMITS gives it its own caller's hard limit. A limit a process set does.
+    for (size_t i = 0; i < KERNEL_PID_SLOTS; ++i)
+        if (table->records[i].state != KERNEL_PID_FREE && table->records[i].rlimits_set) return 13;
     for (size_t i = 0; i < KERNEL_PID_SLOTS; ++i)
         if (table->records[i].pdeath_signal) return 12;
     if (user_namespace_limits_written(&table->user_namespaces)) return 11;
@@ -279,6 +296,11 @@ void kernel_snapshot_put_process_table(SnapshotWriter *out, const KernelPidTable
         }
     }
     if (version >= 11) put_user_namespace_limits(out, &table->user_namespaces);
+    if (version >= 13) { // the RLIMIT_NOFILE a process that set none has, the instance's, where given
+        snapshot_put_u8(out, table->nofile_given ? 1 : 0);
+        snapshot_put_u64(out, table->nofile_given ? table->nofile[0] : 0);
+        snapshot_put_u64(out, table->nofile_given ? table->nofile[1] : 0);
+    }
 }
 
 // A string of at most `capacity - 1` bytes into a fixed field of `capacity`, NUL-padded.
@@ -400,6 +422,17 @@ static void get_record(SnapshotReader *in, uint32_t version, KernelPidTable *tab
             if (version >= 12) {
                 record->pdeath_signal = snapshot_get_u8(in);
                 if (record->pdeath_signal > KERNEL_PDEATH_SIGNAL_MAX) in->error = -LINUX_EINVAL;
+            }
+            if (version >= 13) {
+                uint32_t set = snapshot_get_u32(in);
+                if (set >> 16) in->error = -LINUX_EINVAL;
+                record->rlimits_set = set & 0xffffu;
+                for (unsigned resource = 0; resource < 16 && !in->error; ++resource) {
+                    if (!(set & (1u << resource))) continue;
+                    record->rlimits[resource][0] = snapshot_get_u64(in);
+                    record->rlimits[resource][1] = snapshot_get_u64(in);
+                    if (record->rlimits[resource][0] > record->rlimits[resource][1]) in->error = -LINUX_EINVAL;
+                }
             }
         } else {
             if (snapshot_more(in)) {
@@ -732,6 +765,17 @@ int kernel_snapshot_get_process_table(SnapshotReader *in, uint32_t version, Kern
     }
     if (!error && version >= 11 && (error = get_user_namespace_limits(in, &table->user_namespaces)))
         *why = "the user namespaces' limits are damaged";
+    if (!error && version >= 13) {
+        uint8_t given = snapshot_get_u8(in);
+        table->nofile[0] = snapshot_get_u64(in);
+        table->nofile[1] = snapshot_get_u64(in);
+        table->nofile_given = given;
+        if (in->error || given > 1 || table->nofile[0] > table->nofile[1] ||
+            (!given && (table->nofile[0] || table->nofile[1]))) {
+            *why = "its RLIMIT_NOFILE is damaged";
+            return -LINUX_EINVAL;
+        }
+    }
     if (!error && snapshot_more(in)) {
         *why = "trailing bytes in process table";
         return -LINUX_EINVAL;

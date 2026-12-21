@@ -60,6 +60,58 @@ int kernel_text_after_fork(KernelGeneratedText *text, int in_child);
 void kernel_text_close(KernelGeneratedText *text);
 // The text of shared description `id`, which this process of `instance` holds.
 int kernel_text_adopt(KernelGeneratedText *text, struct Instance *instance, KernelObjectId id);
+// An open directory that its file system opens again by its path (overlayfs, indexfs: one whose
+// nodes are its process's), once a second process holds its description: the text names it (its
+// path in the file system, what must still be there, and its status for a process that cannot find
+// it there any more), and the instance's description of the text keeps its position (the text's
+// offset) and status flags. The file system keeps the directory's flags but O_PATH in `text` from
+// its open on, and its position as the text's offset, so that nothing moves when it is shared.
+//
+// KernelFileOps.share with `create` (a send, an exec's handoff): the text made of `path` and
+// `name`, or, once it is shared, written again with them (where the directory is now, for the
+// processes that open it from here on); `path` NULL keeps the text as it is (a holder that does
+// not know where the directory is). Then the description, as kernel_text_share. Adopt: the text of
+// shared description `id`, with *name and its path in `path`; -ESTALE when it is no such text.
+typedef struct {
+    uint64_t dev, ino;   // the directory's (an overlay: its bottom layer's), as it was opened
+    uint32_t path_only;  // opened with O_PATH (KOPEN_PATH, or 0), which the text's flags do not hold
+    KernelStat status;   // its fstat when the text was written (nlink 0: it was removed)
+} KernelDirectoryName;
+int kernel_text_share_directory(KernelGeneratedText *text, const char *path, const KernelDirectoryName *name,
+                                int create, KernelObjectId *id);
+int kernel_text_adopt_directory(KernelGeneratedText *text, struct Instance *instance, KernelObjectId id, char *path,
+                                size_t cap, KernelDirectoryName *name);
+// Where the description is: its position (the text's offset) and how many times any of its holders
+// read it on from position 0 (`rewinds`), which a holder that lists the directory for itself compares
+// with the count it listed at (Linux's overlayfs lists a directory again at position 0, for every
+// holder of the struct file). Read together. An unshared text's count is 0: its process is its one
+// reader.
+typedef struct {
+    int64_t position;
+    uint64_t rewinds;
+} KernelDirectoryMark;
+int kernel_text_directory_mark(KernelGeneratedText *text, KernelDirectoryMark *out);
+// The position becomes `next` if the mark is still *expected, at once for every holder of the
+// description, as getdents moves it under Linux's f_pos_lock, and a move from position 0 counts one
+// rewind more in the same step (expected->rewinds: the new count): 1; 0 with *expected the mark
+// now, where another holder moved it or read on from 0 meanwhile (the caller reads again from
+// there); or a negative errno. Of holders that read from 0 at once, one moves and the others read on
+// after it, as under f_pos_lock: none undoes another's read.
+int kernel_text_move(KernelGeneratedText *text, KernelDirectoryMark *expected, int64_t next);
+// F_SETFL of such a directory, as Linux's setfl: O_APPEND, O_NONBLOCK and O_NOATIME change, the rest
+// stays; O_DIRECT is EINVAL (a directory has no direct I/O).
+int kernel_text_directory_set_flags(KernelGeneratedText *text, unsigned flags);
+// F_GETFL's flags of a directory opened with `kflags`, as Linux's f_flags: the open's but those that
+// acted at the open alone (O_CREAT, O_EXCL, O_NOCTTY, O_TRUNC, O_CLOEXEC), O_LARGEFILE as a 64-bit
+// kernel forces it; with O_PATH, O_DIRECTORY and O_NOFOLLOW alone.
+unsigned kernel_directory_status_flags(uint64_t kflags);
+// Whether a directory may be opened with `kflags`, as Linux decides it (do_open, may_open,
+// do_dentry_open): -EISDIR to write it, truncate it (O_TRUNC asks for write access, even with
+// O_RDONLY) or create it, then -EINVAL for O_DIRECT, which no directory can do; 0 otherwise and for
+// O_PATH, which takes none of these.
+int kernel_directory_open_error(uint64_t kflags);
+// KernelFileOps.share's identity of such a directory.
+enum { KERNEL_SHARED_DIRECTORY = 1 };
 // Snapshot: the file as a generated file (KERNEL_SNAPSHOT_FILE_GENERATED): its text, read as far as
 // it is, which a restore gives back as such.
 struct SnapshotWriter;
@@ -75,6 +127,22 @@ int kernel_blob_open(const KernelFsOps *fs_ops, const void *fs, char *data, size
 // `id` whose identity is `identity` (KernelFileOps.share), for a process of `instance` that holds
 // it; `fs` is then what its directories answer kernel_generated_node_of for.
 int kernel_generated_owns(const KernelFsOps *fs_ops, const void *fs, const GuestFdResource *file);
+// A blob opened for no file system (kernel_blob_open's fs_ops NULL) that a mount at `fs` of `fs_ops`
+// serves (core/fs/filemount.h) becomes that mount's, so that it travels as its other files do. 1
+// when `file` is such a blob, now the mount's; 0 for any other file. *fs_magic: its file system's.
+int kernel_blob_claim(GuestFdResource *file, const KernelFsOps *fs_ops, const void *fs, int64_t *fs_magic);
+// The path inside its file system a blob that kernel_blob_open just made was opened by ("" for the
+// root of a file mount), which /proc/PID/fd names it by (kernel_blob_describe), as Linux's d_path
+// names a file of /proc or /sys where the path is the one Linux's would be (not under /proc/net or
+// /sys/class/net, which are directories here and symbolic links there: refactor/07-instance.md).
+// Nothing for any other file; without memory the blob has none, and /proc/PID/fd names it as a
+// file of no path.
+void kernel_blob_name(KernelOpened *opened, const char *path);
+// KernelFsOps.describe_file for a blob that file system `fs_ops` at `fs` (as kernel_generated_owns
+// takes them) made and named: "/" and its path. -ENOENT for any other file, and for a blob of no
+// path (one another process made, a restored one).
+int kernel_blob_describe(const KernelFsOps *fs_ops, const void *fs, const GuestFdResource *file, char *out,
+                         size_t cap);
 int kernel_generated_adopt(const KernelFsOps *fs_ops, const void *fs, struct Instance *instance, KernelObjectId id,
                            uint64_t identity, int64_t fs_magic, GuestFdResource *out);
 // Its snapshot kind (core/snapshot/snapshot.h): the text as it was opened, read as far as it was.

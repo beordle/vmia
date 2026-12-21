@@ -439,10 +439,13 @@ static int path_chmod_works(const char *dir) {
 }
 
 static void check_files(void) {
-    char opath[64];
-    snprintf(opath, sizeof(opath), "/tmp/smoke-opath-%d", (int)getpid());
-    report("path-chmod", mkdir(opath, 0755) == 0 && path_chmod_works(opath) && rmdir(opath) == 0,
-           "chmod /proc/self/fd/N of an O_PATH directory");
+    // A name of its own: instances that share the host's /tmp (--root /) each see their first
+    // process as pid 1, so a name made from the pid is the same in all of them.
+    char opath[] = "/tmp/smoke-opath-XXXXXX";
+    int made = mkdtemp(opath) != NULL;
+    int changed = made && path_chmod_works(opath);
+    report("path-chmod", made && changed && rmdir(opath) == 0, "chmod /proc/self/fd/N of an O_PATH directory");
+    if (made && !changed) rmdir(opath);
     int fds[2];
     report("pipe", pipe(fds) == 0, "pipe");
     char buffer[16] = {0};
@@ -2976,6 +2979,20 @@ static void check_async_io(void) {
         close(channel[0]);
         close(channel[1]);
     }
+
+    // A file without a fasync operation never has O_ASYNC (Linux's setfl leaves FASYNC to
+    // ->fasync): F_SETFL keeps it clear, and FIOASYNC to set it is ENOTTY, to clear it 0. An
+    // eventfd, an epoll file and a generated file of /proc.
+    int none[3] = {eventfd(0, 0), epoll_create1(0), open("/proc/self/status", O_RDONLY)};
+    int no_async = 1;
+    for (int index = 0; index < 3; ++index) {
+        int flags = none[index] >= 0 ? fcntl(none[index], F_GETFL) : -1;
+        no_async = no_async && flags >= 0 && fcntl(none[index], F_SETFL, flags | O_ASYNC) == 0 &&
+                   fcntl(none[index], F_GETFL) == flags && ioctl(none[index], FIOASYNC, &one) == -1 &&
+                   errno == ENOTTY && ioctl(none[index], FIOASYNC, &zero) == 0 && fcntl(none[index], F_GETFL) == flags;
+        if (none[index] >= 0) close(none[index]);
+    }
+    report("async-none", no_async, "O_ASYNC set on an eventfd, an epoll file or /proc/self/status");
 
     // A pipe a child writes to: its reader gets F_SETSIG's signal with the reader's descriptor.
     int on = fcntl(ends[0], F_SETOWN, getpid()) == 0 && fcntl(ends[0], F_SETSIG, SIGIO) == 0 &&
