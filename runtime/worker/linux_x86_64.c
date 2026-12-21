@@ -1361,7 +1361,8 @@ static int process_new(void *context, KernelTask *creator, KernelInprocessChild 
         free(child);
         return error;
     }
-    linux_memory_set_narrow(&child->space, worker_process(creator->process)->space.narrow);
+    linux_memory_set_narrow(&child->space, worker_process(creator->process)->space.narrow,
+                            worker_process(creator->process)->space.stack_top);
     child->space.memory.objects = worker_process(creator->process)->space.memory.objects;
     if (worker.engine->open(&child->space, &child->engine)) {
         linux_memory_destroy(&child->space);
@@ -1395,12 +1396,26 @@ static int thread_fork(void *context, KernelTask *parent, KernelInprocessChild *
     return worker.engine->fork(from, first, self->engine, request->stack);
 }
 
+// The ABI and auxiliary vector of the program `self` is about to install: an AArch64 process's execve
+// may start an AArch32 program, or an AArch32 one's an AArch64 one, in the same address space and
+// engine (refactor/58-aarch32.md); an x86-64 process's ABI is the same for its IA-32 programs.
+static void program_abi(WorkerProcess *self) {
+#if !defined(__aarch64__)
+    GuestMachine machine = self->current_program.program.image.machine;
+    if (self->process.machine == GUEST_AARCH64 && (machine == GUEST_ARM || machine == GUEST_AARCH64))
+        cross_aarch64_program_abi(&self->process, machine, &worker.cpu, &worker.cpu_aux);
+#else
+    (void)self;
+#endif
+}
+
 // KernelInprocessOps.load: `program`, a LinuxPreparedProgram, is the child's from now on.
 static int load_program(void *context, KernelInprocessChild *child, void *program) {
     (void)context;
     WorkerProcess *self = child->host;
     self->current_program = *(LinuxPreparedProgram *)program;
     WorkerThread *first = &self->main_thread;
+    program_abi(self);
     int error = linux_program_install(&self->space, &worker.instance.instance, &self->current_program,
                                       &worker.cpu_aux, &first->start_program);
     if (!error) {
@@ -1539,6 +1554,7 @@ static int exec_replace(void *context, KernelTask *task, KernelProgram *program)
     self->current_program = (LinuxPreparedProgram){.program = *program};
     *program = (KernelProgram){0};
     LinuxProgram start;
+    program_abi(self);
     int error = linux_program_install(&self->space, &worker.instance.instance, &self->current_program, &worker.cpu_aux,
                                       &start);
     if (error) return error;

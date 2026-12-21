@@ -135,7 +135,7 @@ static int it_or_hint(A32Lift *L, uint32_t hw) {
 
 static int misc16(A32Lift *L, uint32_t hw) {
     unsigned op = bits(hw, 11, 5);
-    if ((op >> 2) == 0) { // ADD/SUB SP, SP, #imm7 << 2
+    if ((op >> 3) == 0) { // ADD/SUB SP, SP, #imm7 << 2 (bit 7: SUB)
         IrValue imm = a32_c32(L, bits(hw, 6, 0) << 2);
         return a32_dp(L, bit(hw, 7) ? A32_SUB : A32_ADD, 0, 13, a32_rd(L, 13), imm, IR_NONE);
     }

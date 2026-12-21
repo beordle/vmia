@@ -470,7 +470,7 @@ static void g_a32_hand(void) {
 // One 16-bit instruction that may stand in an IT block (or outside: then its flags are set).
 static void t16_alu(Snip *s) {
     unsigned rd = low(), rn = low(), rm = low();
-    switch (rn_(8)) {
+    switch (rn_(9)) {
     case 0: t16(s, rn_(3) << 11 | rn_(32) << 6 | rm << 3 | rd); break;          // LSL, LSR, ASR #imm
     case 1: t16(s, 0x1800u | rn_(4) << 9 | rm << 6 | rn << 3 | rd); break;       // ADD, SUB reg/imm3
     case 2: t16(s, 0x2000u | rn_(4) << 11 | rd << 8 | rn_(256)); break;          // MOV, CMP, ADD, SUB imm8
@@ -483,6 +483,7 @@ static void t16_alu(Snip *s) {
         break;
     }
     case 6: t16(s, 0xb200u | rn_(4) << 6 | rm << 3 | rd); break;                 // SXTH, SXTB, UXTH, UXTB
+    case 7: t16(s, 0xb000u | coin() << 7 | rn_(128)); break;                    // ADD, SUB SP, SP, #imm7 << 2
     default: { // REV, REV16, REVSH
         static const unsigned o[3] = {0, 1, 3};
         t16(s, 0xba00u | o[rn_(3)] << 6 | rm << 3 | rd);

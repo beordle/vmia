@@ -60,6 +60,17 @@ static int64_t install_vdso(LinuxAddressSpace *space, GuestMachine prog_machine)
     return address;
 }
 
+// An AArch32 program's vectors page, above its stack: the kuser helpers (guest_kuser_page_build_arm32).
+static int install_kuser_page(LinuxAddressSpace *space) {
+    size_t page = space->memory.page_size;
+    if (page != 4096) return 0; // the helpers' page is 4 KiB, as arm64 Linux maps it with 4 KiB pages alone
+    int64_t address = linux_memory_reserve(space, GUEST_ARM32_VECTORS_BASE, page, 1);
+    if (address < 0) return (int)address;
+    if (guest_kuser_page_build_arm32(guest_memory_data(&space->memory, (uint64_t)address), page))
+        return -LINUX_ENOMEM;
+    return linux_memory_protect(space, (uint64_t)address, page, PROT_READ | PROT_EXEC);
+}
+
 int linux_program_install(LinuxAddressSpace *space, Instance *instance, LinuxPreparedProgram *prepared,
                           const GuestCpuAux *cpu, LinuxProgram *out) {
     KernelProgram *program = &prepared->program;
@@ -69,11 +80,17 @@ int linux_program_install(LinuxAddressSpace *space, Instance *instance, LinuxPre
     // growing above it, the interpreter and the vDSO top-down below the stack. An IA-32 program's
     // and an AArch32 program's is all in its 4 GiB (refactor/57-ia32.md, 58-aarch32.md).
     GuestMachine machine = program->image.machine;
-    linux_memory_set_narrow(space, machine == GUEST_I386  ? LINUX_IA32_TASK_SIZE
-                                   : machine == GUEST_ARM ? LINUX_ARM32_TASK_SIZE
-                                                          : 0);
+    linux_memory_set_narrow(space,
+                            machine == GUEST_I386  ? LINUX_IA32_TASK_SIZE
+                            : machine == GUEST_ARM ? LINUX_ARM32_TASK_SIZE
+                                                   : 0,
+                            machine == GUEST_ARM ? GUEST_ARM32_VECTORS_BASE : 0);
     int64_t stack = linux_memory_map_stack(space, MM_STACK_BYTES);
     if (stack < 0) return (int)stack;
+    if (machine == GUEST_ARM) {
+        int error = install_kuser_page(space);
+        if (error) return error;
+    }
     KernelImageFile file = kernel_program_image(program);
     MmSpace layout = linux_memory_view(space);
     int64_t bias = load_elf(space, instance, &file, &program->image, mm_program_hint(&layout));

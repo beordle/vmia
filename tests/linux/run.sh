@@ -311,6 +311,9 @@ for isa in arm thumb; do
     "$zig" cc -target arm-linux-musleabihf -mcpu=cortex_a53 -O2 -static -pthread -m$isa "$here/cross_aarch32.c" \
         -o "$out/cross_aarch32_hf_$isa" -lm
 done
+# One program for AArch64 and for armhf that execs the other (cross_exec_a32.c).
+"$zig" cc -target aarch64-linux-musl -O2 -static "$here/cross_exec_a32.c" -o "$out/cross_exec_a64"
+"$zig" cc -target arm-linux-musleabihf -mcpu=cortex_a53 -O2 -static "$here/cross_exec_a32.c" -o "$out/cross_exec_a32"
 # Every AArch64 FP and AdvSIMD word, run by the cross path and compared with qemu-aarch64's run.
 "$zig" cc -target aarch64-linux-musl -O2 -static -fPIE -pie "$here/cross_aarch64_simd.c" -o "$out/cross_aarch64_simd"
 # Code that changes as it runs, as a JIT compiler's.
@@ -3686,6 +3689,14 @@ for isa in arm thumb hf_arm hf_thumb; do
         selected $name && printf '%s: no qemu-arm on PATH: its output not compared\n' "$name"
     fi
 done
+# An execve from AArch64 to AArch32 and back in one process: the new program's ABI and auxiliary
+# vector from its first call (cross_exec_a32.c).
+expect irjit-exec-a64-a32 0 $run --root / "$out/cross_exec_a64" "$out/cross_exec_a32"
+expect_line irjit-exec-a64-a32 stdout 'leaf aarch32 v8l pointer bytes 4'
+expect_line irjit-exec-a64-a32 stdout 'child status 0'
+expect irjit-exec-a32-a64 0 $run --root / "$out/cross_exec_a32" "$out/cross_exec_a64"
+expect_line irjit-exec-a32-a64 stdout 'leaf aarch64 aarch64 pointer bytes 8'
+expect_line irjit-exec-a32-a64 stdout 'child status 0'
 # Each word of the SIMD and FP data-processing space and of the structure loads and stores, on ten
 # sets of inputs under the FPCR modes (cross_aarch64_simd.c): the cross path computes what
 # qemu-aarch64 -cpu cortex-a53 computes, a CPU with what the default AArch64 model advertises. Without

@@ -19,8 +19,7 @@
 # sends frames to a socket of ReDroid's, not to a display; the board is then named vmia
 # (androidboot.hardware), which has no hwcomposer module, so that the composer HAL falls back to
 # the gralloc module's framebuffer (HWC2OnFbAdapter) as on a device whose kernel gives fbdev alone,
-# and ro.hardware.gatekeeper keeps the image's gatekeeper. An arm64 image becomes a 64-bit-only device
-# (below), since vmia runs no AArch32 guest. Nothing else of the image changes.
+# and ro.hardware.gatekeeper keeps the image's gatekeeper. Nothing else of the image changes.
 # VMIA_ANDROID_STATE=DIR is a state directory that outlives the run: the partitions are copied there
 # once and kept, and so are the translations each run keeps as the script stops it
 # (runtime/refactor/30-persistent-translations.md), which the next run with the same DIR takes.
@@ -78,10 +77,11 @@ arch=x86_64
 [ "$(od -An -tx1 -j18 -N1 "$state/system/bin/init" | tr -d ' ')" = b7 ] && arch=aarch64
 "${ZIG:-zig}" cc -target $arch-linux-musl -static -fPIE -pie -O2 -Wall -Wextra -Werror \
     "$here/launch_tmpfs_init.c" -o "$state/probe/launch-tmpfs-init"
-# vmia runs no AArch32 guest (an arm64 kernel without CONFIG_COMPAT), so an arm64 image is made the
-# 64-bit-only device AOSP also builds: zygote64 alone (init.zygote64.rc is AOSP's, the primary service
-# of init.zygote64_32.rc) and no 32-bit ABI in the lists. An x86-64 image keeps its IA-32 zygote.
-python3 -I -B - "$state" "$here/../../runtime/tools" "$arch" <<'PY'
+# The image keeps both zygotes: an x86-64 one its IA-32 zygote, an arm64 one its AArch32 zygote, which
+# runs on the worker's AArch32 path (runtime/refactor/58-aarch32.md). VMIA_ANDROID_64ONLY=1 makes an
+# arm64 image the 64-bit-only device AOSP also builds: zygote64 alone (init.zygote64.rc is AOSP's, the
+# primary service of init.zygote64_32.rc) and no 32-bit ABI in the lists.
+python3 -I -B - "$state" "$here/../../runtime/tools" "$arch" "${VMIA_ANDROID_64ONLY:-0}" <<'PY'
 from pathlib import Path
 import re
 import sys
@@ -90,7 +90,7 @@ from pack_rootfs import pack_rootfs
 
 state = Path(sys.argv[1])
 root = state / 'root'
-if sys.argv[3] == 'aarch64':
+if sys.argv[3] == 'aarch64' and sys.argv[4] == '1':
     both = (root / 'init.zygote64_32.rc').read_text()
     (root / 'init.zygote64.rc').write_text(both.split('\n\nservice zygote_secondary ')[0] + '\n')
     for path in (state / 'vendor' / 'default.prop', state / 'system' / 'build.prop', state / 'vendor' / 'build.prop'):

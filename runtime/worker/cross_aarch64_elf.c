@@ -236,10 +236,15 @@ int cross_aarch64_configure_process(KernelProcess *process, GuestMachine program
         return -1;
     }
     process->machine = GUEST_AARCH64;
-    process->abi = program == GUEST_ARM ? &guest_abi_arm32 : cross_aarch64_guest_abi_4k();
     (void)kernel_signal_set_cpu(process, cpu);
-    if (out_aux) cross_aarch64_auxv(process, cpu, out_aux);
+    cross_aarch64_program_abi(process, program, cpu, out_aux);
     return 0;
+}
+
+void cross_aarch64_program_abi(KernelProcess *process, GuestMachine program, const GuestCpuModel *cpu,
+                               GuestCpuAux *out_aux) {
+    process->abi = program == GUEST_ARM ? &guest_abi_arm32 : cross_aarch64_guest_abi_4k();
+    if (out_aux) cross_aarch64_auxv(process, cpu, out_aux);
 }
 
 void cross_aarch64_auxv(const KernelProcess *process, const GuestCpuModel *cpu, GuestCpuAux *out) {

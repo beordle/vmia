@@ -3,7 +3,8 @@
 状态：已做的有 compat 层的拆分（4.1 节）、ARM EABI 的系统调用表（4.2 节）、A32/T32 的整数前端（3.4 节）、
 ABI 层与信号帧（5.1 节）、接进 Linux x86-64 worker（5.2 节），以及 VFP、NEON、ARMv8 的 AArch32 加密
 指令和 CRC32（3.5 节）：ARM 和 Thumb 的静态程序，软浮点和 armhf（硬浮点、NEON）都跑起来，输出与 qemu-arm
-一致（check L）。照 57-ia32.md 的路子来：IA-32 怎么接进
+一致（check L）；Alpine armhf 的动态 busybox 和 apk 能跑（5.3 节）；arm64 ReDroid 带着 32 位 zygote
+（`zygote64_32`）开机（5.4 节）。照 57-ia32.md 的路子来：IA-32 怎么接进
 x86-64 进程，AArch32 就怎么接进 AArch64 进程。
 
 ## 1. 为什么要做
@@ -452,9 +453,47 @@ AArch32 程序跑在 AArch64 的路上（`worker/cross_aarch64_elf.c`，IR JIT�
   处理函数经 sigpage 返回、SA_SIGINFO、SIGSEGV 的地址加 siglongjmp、4 个线程各自的 `__thread`、fork、
   cacheflush 后改写的代码、时钟。输出与 qemu-arm 逐行一致；没有 qemu-arm 时只看最后一行。另有 armhf
   （硬浮点、NEON）的两份 `irjit-aarch32-hf-arm`、`irjit-aarch32-hf-thumb`，多一节浮点和 NEON（3.5 节）。
-- **没做、没跑的**：动态链接的程序、busybox（第 2 步；VFP 和 NEON 已在第 3 步做了）；
-  ptrace 的 32 位 tracer 请求；`vmia exec` 起 ARM 程序和快照（拒绝）。只在 Linux x86-64 worker 上接了：
+- **没做、没跑的**：（动态程序、busybox 见 5.3 节）ptrace 的 32 位 tracer 请求；`vmia exec` 起 ARM 程序和快照（拒绝）。只在 Linux x86-64 worker 上接了：
   arm64 宿主的 worker（原生跑 AArch64）、macOS、Windows、WebAssembly 都没接 AArch32。
+
+### 5.3 已做：AArch64 与 AArch32 之间的 execve、kuser helpers、动态程序（第 2 步）
+
+- **execve 换 ABI**：同一进程里 execve 换程序时（`exec_replace`，也包括进程内 fork 子进程的
+  `load_program`），进程的 ABI 和辅助向量随新程序定（`cross_aarch64_program_abi`）：AArch64 进程 exec
+  一个 ARM 程序，ABI 换成 `guest_abi_arm32`，`AT_HWCAP` 换成 compat 的；反过来也一样。原来只在 worker
+  起第一个程序时定一次，于是 AArch64 进程 exec 出来的 ARM 程序仍按 AArch64 的 ABI 取栈指针（`sp` 而不是
+  r13），compat 层在那里放转换用的临时结构（`compat_scratch`）就落在映射外：`writev`、`fstat64` 这类要转换
+  结构的调用都返回 EFAULT，bionic 的 linker 一起来就报 `unable to stat ...: Bad address` 退出 127。
+  IA-32 不受影响：它和 x86-64 的栈指针是同一个寄存器。测试 `irjit-exec-a64-a32`、`irjit-exec-a32-a64`
+  （`tests/linux/cross_exec_a32.c`）：一个程序编 AArch64 和 armhf 两份，互相 fork+exec 再自己 exec 过去，
+  看 stat、writev 和 `AT_PLATFORM`（AArch32 是 `v8l`，AArch64 是 `aarch64`）。改之前两个方向都错。
+- **kuser helpers**：arm64 Linux（`CONFIG_KUSER_HELPERS`，默认开）给 compat 进程在 `0xffff0000` 映射一页
+  "vectors"，里面是旧代码直接调用的 `__kuser_cmpxchg64`（`0xffff0f60`）、`__kuser_memory_barrier`
+  （`0xffff0fa0`）、`__kuser_cmpxchg`（`0xffff0fc0`）、`__kuser_get_tls`（`0xffff0fe0`）和版本号
+  （`0xffff0ffc`，5）。ReDroid 的老 protobuf（`libmediadrmmetrics_lite.so`、`libhwui.so`）的原子操作就调
+  `__kuser_memory_barrier`：没有这一页时 mediaserver、mediadrmserver 和 32 位 zygote 一起来就在
+  `0xffff0fa0` 上 SIGSEGV。现在 `guest_kuser_page_build_arm32`（`core/task/vdso.c`）照
+  `arch/arm64/kernel/kuser32.S` 的字（已用 llvm-mc 汇编核对）建这一页，`linux_program_install` 映射在
+  `0xffff0000`（只读可执行）；栈顶相应地是 `0xffff0000`，即 arm64 的 compat `STACK_TOP`
+  （`linux_memory_set_narrow` 多了 `stack_top`，mmap 的上界随它）。`/proc/PID/maps` 里这一页还没有
+  `[vectors]` 的名字。`cross_aarch32.c` 加了一行调用五个 helper，与 qemu-arm 一致。
+- **Thumb 的 `ADD/SUB SP, SP, #imm7`**：T16 的这条在 misc 表里按 `op>>2 == 0` 认，只认了 ADD，SUB（第 7 位）
+  落到 UNDEFINED；入口就是 Thumb 的程序（`thumb-linux-musleabihf`）一进 `_start_c` 就 SIGILL，bionic 的
+  32 位程序也一样。改成 `op>>3 == 0`。差分测试原来不生成这条，现在 `t16_alu` 加了一种（只有改之前失败）。
+- **动态程序**：Alpine 3.21.3 armhf 的 minirootfs（musl 的动态 busybox、apk）：`vmia run --root ROOT`
+  跑 `busybox`、`sh -c`、`sort`、`awk`（浮点）、`tar|gzip`、`sha256sum`、`apk info`，`awk` 和 `sha256sum`
+  的结果与 qemu-arm 相同。`apk update` 连不上网络，与 x86-64 的 Alpine 在这个容器里一样（出网要走代理），
+  不是 AArch32 的问题。这一项是手工验证，check L 没有 armhf 的根文件系统。
+
+### 5.4 已做：arm64 ReDroid 带 32 位 zygote（第 5 步的一部分）
+
+`tests/android/run_redroid_shadow.sh` 不再把 arm64 镜像改成 64 位专用：`zygote64_32` 照镜像，第二个
+zygote 是 AArch32 的 `app_process32`（`VMIA_ANDROID_64ONLY=1` 仍可改回去）。在这台 4 核虚拟机上开机到
+`sys.boot_completed=1` 用了 141 秒（64 位专用时约 52 秒），20 秒后复读仍是 1；logcat 里没有 Fatal signal，
+`WebViewLoader-armeabi-v7a`（32 位应用进程）起来了，32 位的 mediaserver、cameraserver 等服务也在；
+`crash_dump32` 按 system_server 的看门狗（`WAITED_HALF`）抓了 32 位进程的栈。开机慢出来的部分没有分析：
+多了一套 32 位 zygote 的预加载，看门狗在 60 秒处只到一半，还没量。没做的：32 位 `dex2oat` 给应用做 AOT
+后冷启动快多少、`armeabi-v7a` 的第三方应用。
 
 ## 6. 分步
 
@@ -462,10 +501,10 @@ AArch32 程序跑在 AArch64 的路上（`worker/cross_aarch64_elf.c`，IR JIT�
 | --- | --- | --- |
 | 0 | 拆 compat 层：通用部分加 IA-32 的表，不改行为 | 现有 IA-32 测试全部照旧通过 |
 | 1 | ELF 加载、能力位、4 GiB 窗口、`svc` 入口（ARM EABI 的表已做，4.2 节）；A32/T32 整数指令 | 已做（5.2 节）：`arm-linux-musleabi` 的整数静态程序，ARM 和 Thumb 各一份，输出与 qemu-arm 一致 |
-| 2 | 动态链接、线程（`set_tls`、`clone`）、futex、信号帧、`cacheflush` | 线程、futex、信号帧、cacheflush 已在第 1 步的测试里；busybox（armhf）的常用命令；用 Linux 测试集里的 `park`、`exec_wait`、`spawn` 构建 arm 版，与 qemu 逐行比对 |
+| 2 | 动态链接、线程（`set_tls`、`clone`）、futex、信号帧、`cacheflush` | 已做（5.3 节）：Alpine armhf 的动态 busybox、apk；AArch64 与 AArch32 之间的 execve；kuser helpers。没做：Linux 测试集的 `park`、`exec_wait`、`spawn` 的 arm 版 |
 | 3 | VFP 和 NEON，接 advsimd 的语义 | 已做（3.5 节）：armhf 的 `cross_aarch32` 的 ARM 和 Thumb 两份（含浮点和 NEON 一节）输出与 qemu-arm 一致；`test_a32_diff.c` 扩展到 VFP、NEON、加密和 CRC32，0 处不一致 |
 | 4 | ptrace 视图、剩下的 compat 调用 | crash_dump32 能抓 32 位进程的栈 |
-| 5 | arm64 ReDroid 恢复成 `zygote64_32` | dex2oat 能预编译应用，量冷启动；`armeabi-v7a` 应用能跑 |
+| 5 | arm64 ReDroid 恢复成 `zygote64_32` | 开机已做（5.4 节）；没做：量 dex2oat 预编译后的冷启动、`armeabi-v7a` 应用 |
 
 ## 7. 不确定、要先核实的
 

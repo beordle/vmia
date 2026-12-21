@@ -48,6 +48,12 @@ int cross_aarch64_configure_process(KernelProcess *process, GuestMachine program
                                     GuestCpuModel *out_cpu, GuestCpuAux *out_aux,
                                     char *err_buf, size_t err_cap);
 
+// The ABI `process` calls the kernel by while it runs `program` (GUEST_ARM or GUEST_AARCH64), and
+// what its auxiliary vector says of `cpu` (cross_aarch64_auxv) into `out_aux`, if not NULL: set at
+// each program's start, a first one's or an execve's, which may change between the two.
+void cross_aarch64_program_abi(KernelProcess *process, GuestMachine program, const GuestCpuModel *cpu,
+                               GuestCpuAux *out_aux);
+
 // What the auxiliary vector says of `cpu` to the program `process` runs: AArch64's (guest_cpu_auxv),
 // or an AArch32 program's compat hwcaps and "v8l" (aarch32_hwcap).
 void cross_aarch64_auxv(const KernelProcess *process, const GuestCpuModel *cpu, GuestCpuAux *out);

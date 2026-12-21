@@ -329,6 +329,28 @@ int main(int argc, char **argv) {
     syscall(0xf0002, code, code + 2, 0);
     printf("cacheflush %d %d\n", first, fn());
 
+    // The kuser helpers at the top of the address space (arm64's kuser32.S), as old code calls them:
+    // its version, the thread pointer, a memory barrier, and compare-and-exchange of 32 and 64 bits.
+    // The stack lies below their page, as Linux's STACK_TOP.
+    typedef int (*kuser_cmpxchg_t)(int32_t old, int32_t new, volatile int32_t *ptr);
+    typedef int (*kuser_cmpxchg64_t)(const int64_t *old, const int64_t *new, volatile int64_t *ptr);
+    typedef void *(*kuser_get_tls_t)(void);
+    typedef void (*kuser_memory_barrier_t)(void);
+    void *thread_pointer;
+    __asm__ volatile("mrc p15, 0, %0, c13, c0, 3" : "=r"(thread_pointer));
+    volatile int32_t word = 5;
+    volatile int64_t dword = 0x100000005ll;
+    int64_t old64 = 0x100000005ll, new64 = 0x700000009ll, wrong64 = 1;
+    ((kuser_memory_barrier_t)0xffff0fa0)();
+    int swapped = ((kuser_cmpxchg_t)0xffff0fc0)(5, 6, &word);
+    int refused = ((kuser_cmpxchg_t)0xffff0fc0)(5, 7, &word);
+    int swapped64 = ((kuser_cmpxchg64_t)0xffff0f60)(&old64, &new64, &dword);
+    int refused64 = ((kuser_cmpxchg64_t)0xffff0f60)(&wrong64, &old64, &dword);
+    printf("kuser version %d tls %d cmpxchg %d %d %d cmpxchg64 %d %d %llx stack below %d\n",
+           *(volatile int32_t *)0xffff0ffc, ((kuser_get_tls_t)0xffff0fe0)() == thread_pointer, swapped == 0,
+           refused != 0, (int)word, swapped64 == 0, refused64 != 0, (unsigned long long)dword,
+           (uintptr_t)&thread_pointer < 0xffff0000u);
+
 #if defined(__ARM_PCS_VFP) && defined(__ARM_NEON)
     float_and_neon();
 #endif
