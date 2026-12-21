@@ -12,6 +12,7 @@
 // its memory is its capacity.
 
 #include "core/host_memory.h"
+#include "core/host_sync.h"
 #include "core/linux_errno.h"
 #include "host/nommu/memory_object.h"
 
@@ -23,11 +24,13 @@
 enum { GRANULE = WASM_OBJECT_ALIGN };
 
 // Every object, in order of its bytes' address: which object a window's chunk is of.
+// Guarded by objects_lock so concurrent M:N workers never corrupt the sorted list or refcounts.
+static KernelMutex objects_lock;
 static WasmObject **objects;
 static size_t object_count, object_capacity;
 
-// The index of the first object whose bytes are at `address` or above.
-static size_t find(uintptr_t address) {
+// The index of the first object whose bytes are at `address` or above. Caller holds objects_lock.
+static size_t find_locked(uintptr_t address) {
     size_t low = 0, high = object_count;
     while (low < high) {
         size_t middle = low + (high - low) / 2;
@@ -37,15 +40,22 @@ static size_t find(uintptr_t address) {
     return low;
 }
 
-WasmObject *wasm_object_at(uintptr_t address) {
-    size_t i = find(address + 1); // the first above it; the one before may hold it
+static WasmObject *wasm_object_at_locked(uintptr_t address) {
+    size_t i = find_locked(address + 1); // the first above it; the one before may hold it
     if (!i) return NULL;
     WasmObject *object = objects[i - 1];
     return address - (uintptr_t)object->bytes < object->capacity ? object : NULL;
 }
 
-// Room for one more object in the list: 0, or -1 without memory.
-static int room(void) {
+WasmObject *wasm_object_at(uintptr_t address) {
+    kernel_mutex_lock(&objects_lock);
+    WasmObject *object = wasm_object_at_locked(address);
+    kernel_mutex_unlock(&objects_lock);
+    return object;
+}
+
+// Room for one more object in the list: 0, or -1 without memory. Caller holds objects_lock.
+static int room_locked(void) {
     if (object_count < object_capacity) return 0;
     size_t capacity = object_capacity ? 2 * object_capacity : 16;
     WasmObject **grown = realloc(objects, capacity * sizeof(*grown));
@@ -54,32 +64,44 @@ static int room(void) {
     return 0;
 }
 
-static void enlist(WasmObject *object) {
-    size_t i = find((uintptr_t)object->bytes);
+static void enlist_locked(WasmObject *object) {
+    size_t i = find_locked((uintptr_t)object->bytes);
     memmove(&objects[i + 1], &objects[i], (object_count - i) * sizeof(*objects));
     objects[i] = object;
     ++object_count;
 }
 
-// Frees it when nothing holds it: no handle, view or window's chunk.
-static void release(WasmObject *object) {
+// Frees it when nothing holds it: no handle, view or window's chunk. Caller holds objects_lock.
+static void release_locked(WasmObject *object) {
     if (object->open || object->views || object->held) return;
-    size_t i = find((uintptr_t)object->bytes);
-    memmove(&objects[i], &objects[i + 1], (object_count - i - 1) * sizeof(*objects));
-    --object_count;
+    size_t i = find_locked((uintptr_t)object->bytes);
+    if (i < object_count && objects[i] == object) {
+        memmove(&objects[i], &objects[i + 1], (object_count - i - 1) * sizeof(*objects));
+        --object_count;
+    }
     free(object->bytes);
     free(object->pages);
     free(object);
 }
 
-void wasm_object_hold(WasmObject *object) { ++object->held; }
-
-void wasm_object_give(WasmObject *object) {
-    --object->held;
-    release(object);
+void wasm_object_hold(WasmObject *object) {
+    kernel_mutex_lock(&objects_lock);
+    ++object->held;
+    kernel_mutex_unlock(&objects_lock);
 }
 
-void wasm_object_open(WasmObject *object) { ++object->open; }
+void wasm_object_give(WasmObject *object) {
+    kernel_mutex_lock(&objects_lock);
+    if (object->held > 0) --object->held;
+    release_locked(object);
+    kernel_mutex_unlock(&objects_lock);
+}
+
+void wasm_object_open(WasmObject *object) {
+    kernel_mutex_lock(&objects_lock);
+    ++object->open;
+    kernel_mutex_unlock(&objects_lock);
+}
 
 uint64_t host_memory_capacity(uint64_t requested) {
     if (requested > UINT64_MAX - (GRANULE - 1)) return UINT64_MAX & ~(uint64_t)(GRANULE - 1);
@@ -93,7 +115,7 @@ int host_memory_capacity_committed(void) {
 
 int host_memory_create(uint64_t capacity, int64_t *handle) {
     capacity = host_memory_capacity(capacity);
-    if (capacity > SIZE_MAX || room()) return -LINUX_ENOSPC;
+    if (capacity > SIZE_MAX) return -LINUX_ENOSPC;
     WasmObject *object = calloc(1, sizeof(*object));
     uint64_t words = (capacity / WASM_OBJECT_PAGE + 63) / 64;
     uint64_t *pages = object ? calloc((size_t)words, sizeof(*pages)) : NULL;
@@ -105,7 +127,16 @@ int host_memory_create(uint64_t capacity, int64_t *handle) {
     }
     memset(bytes, 0, (size_t)capacity);
     *object = (WasmObject){.capacity = capacity, .bytes = bytes, .open = 1, .pages = pages};
-    enlist(object);
+    kernel_mutex_lock(&objects_lock);
+    if (room_locked()) {
+        kernel_mutex_unlock(&objects_lock);
+        free(bytes);
+        free(pages);
+        free(object);
+        return -LINUX_ENOSPC;
+    }
+    enlist_locked(object);
+    kernel_mutex_unlock(&objects_lock);
     *handle = (int64_t)(uintptr_t)object;
     return 0;
 }
@@ -153,23 +184,31 @@ int host_memory_trim(int64_t handle, uint64_t size) {
 void *host_memory_map(int64_t handle, uint64_t length) {
     WasmObject *object = wasm_object(handle);
     if (!length || length > object->capacity) return NULL;
+    kernel_mutex_lock(&objects_lock);
     object->views++;
+    kernel_mutex_unlock(&objects_lock);
     return object->bytes;
 }
 
 void host_memory_unmap(void *view, uint64_t length) {
     (void)length;
     if (!view) return;
-    WasmObject *object = wasm_object_at((uintptr_t)view);
-    object->views--;
-    release(object);
+    kernel_mutex_lock(&objects_lock);
+    WasmObject *object = wasm_object_at_locked((uintptr_t)view);
+    if (object) {
+        if (object->views > 0) object->views--;
+        release_locked(object);
+    }
+    kernel_mutex_unlock(&objects_lock);
 }
 
 void host_memory_close(int64_t handle) {
     if (!handle) return;
     WasmObject *object = wasm_object(handle);
+    kernel_mutex_lock(&objects_lock);
     if (object->open > 0) --object->open;
-    release(object);
+    release_locked(object);
+    kernel_mutex_unlock(&objects_lock);
 }
 
 // A guest's mapping is the object's bytes themselves (memory.h): nothing to bring over.

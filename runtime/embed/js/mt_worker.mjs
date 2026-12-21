@@ -22,7 +22,25 @@ const nextTurn = typeof setImmediate === 'function'
   ? () => new Promise(resolve => setImmediate(resolve))
   : () => new Promise(resolve => setTimeout(resolve, 0));
 
+let nodeFs = null;
+if (typeof process !== 'undefined' && process.versions?.node) {
+  nodeFs = await import('node:fs');
+}
+
 function makeSyncRangeReader(url, totalSize, blockBytes = 1048576, maxBlocks = 128) {
+  if (nodeFs && url.startsWith('file://')) {
+    const fd = nodeFs.openSync(new URL(url), 'r');
+    return (offset, length, dst) => {
+      let done = 0;
+      const base = Number(offset);
+      while (done < length) {
+        const n = nodeFs.readSync(fd, dst, done, length - done, base + done);
+        if (n <= 0) return -5;
+        done += n;
+      }
+      return 0;
+    };
+  }
   const cache = new Map();
   const fetchBlock = (idx) => {
     if (cache.has(idx)) {
@@ -64,7 +82,7 @@ function makeSyncRangeReader(url, totalSize, blockBytes = 1048576, maxBlocks = 1
   };
 }
 
-function makeStubs(compiled, memory, aotCall, getImageRead, nativeWasmHooks) {
+function makeStubs(compiled, memory, aotCall, getImageRead, getSnapshotRead, nativeWasmHooks) {
   const bytes = () => new Uint8Array(memory.buffer);
   const view = () => new DataView(memory.buffer);
   const wasi = {
@@ -106,6 +124,12 @@ function makeStubs(compiled, memory, aotCall, getImageRead, nativeWasmHooks) {
       const dst = bytes().subarray(dstPtr >>> 0, (dstPtr >>> 0) + (length >>> 0));
       return reader(offset, length >>> 0, dst) | 0;
     },
+    snapshot_read: (offset, length, dstPtr) => {
+      const reader = getSnapshotRead();
+      if (!reader) return -5;
+      const dst = bytes().subarray(dstPtr >>> 0, (dstPtr >>> 0) + (length >>> 0));
+      return reader(offset, length >>> 0, dst) | 0;
+    },
     native_wasm_run: (proc, tid) => nativeWasmHooks.run(proc >>> 0, tid >>> 0),
     native_wasm_resume: (proc, tid, ret) => nativeWasmHooks.resume(proc >>> 0, tid >>> 0, ret),
   };
@@ -122,6 +146,7 @@ function makeStubs(compiled, memory, aotCall, getImageRead, nativeWasmHooks) {
 
 async function runHelper({module, memory, workerId, stackTop, tlsBase}, postMsg, onMsg) {
   let imageRead = null;
+  let snapshotRead = null;
   const table = new WebAssembly.Table({element: 'anyfunc', initial: 1});
   // Synchronously, as Vmia.load makes it (vmia.mjs): WebKit may never settle an asynchronous
   // instantiate of bytes made as a worker starts.
@@ -309,7 +334,7 @@ async function runHelper({module, memory, workerId, stackTop, tlsBase}, postMsg,
 
   const instance = await WebAssembly.instantiate(
     module,
-    makeStubs(module, memory, trampoline.instance.exports.call, () => imageRead, nativeWasmHooks),
+    makeStubs(module, memory, trampoline.instance.exports.call, () => imageRead, () => snapshotRead, nativeWasmHooks),
   );
   exports = instance.exports;
   if (exports.__stack_pointer) exports.__stack_pointer.value = stackTop;
@@ -345,6 +370,8 @@ async function runHelper({module, memory, workerId, stackTop, tlsBase}, postMsg,
       poke();
     } else if (msg && msg.type === 'image_source' && msg.url && msg.size) {
       imageRead = makeSyncRangeReader(msg.url, msg.size);
+    } else if (msg && msg.type === 'snapshot_source' && msg.url && msg.size) {
+      snapshotRead = makeSyncRangeReader(msg.url, msg.size);
     } else if (msg && (msg.type === 'native_wasm_load' || msg.type === 'native_wasm_drop')) {
       pendingNativeWasm.push(msg);
       poke();

@@ -1,14 +1,135 @@
 // Tracing of system calls (--trace) and the names of the system calls it shows.
 #include "guest.h"
+#include "core/event/wake.h"
+#include "core/instance/instance.h"
 #include "core/instance/record.h"
+#include "core/task/clock.h"
 #include "core/task/task.h"
 #include "core/syscall_ia32.h"
 
 #include <stdatomic.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static _Atomic unsigned trace_active_mask;
+static _Atomic int64_t syscall_stats_period_ns;
+
+// ---- System call counts (--debug syscall-stats=SECONDS) ------------------------------------------
+//
+// What strace -c says of a thread, for the threads of an instance: which calls each makes, how
+// often and for how long (wall time inside the call, a wait included), a line per thread and
+// period, and what is left as it goes. Each thread counts its own (KernelTask.syscall_stats, made
+// at its first call), so no lock is taken; a thread that makes no call says nothing.
+
+enum { STATS_CALLS = 512, STATS_SHOWN = 8 };
+
+typedef struct KernelSyscallStats KernelSyscallStats;
+struct KernelSyscallStats {
+    int32_t pid;
+    int64_t since;
+    uint64_t total;
+    GuestMachine machine;
+    uint32_t calls[STATS_CALLS];
+    uint64_t ns[STATS_CALLS];
+    uint64_t max_ns[STATS_CALLS];
+    // Waits of the calls for the process's address-space lock (kernel_lock_acquire), from 1 us.
+    uint64_t mm_waits, mm_wait_ns;
+};
+
+void linux_syscall_stats_set(int64_t period_ns) {
+    atomic_store_explicit(&syscall_stats_period_ns, period_ns > 0 ? period_ns : 0, memory_order_relaxed);
+}
+
+int64_t linux_syscall_stats_period(void) { return atomic_load_explicit(&syscall_stats_period_ns, memory_order_relaxed); }
+
+static void stats_print(const KernelTask *task, GuestMachine machine, KernelSyscallStats *s, int64_t now) {
+    char line[1024];
+    int n = snprintf(line, sizeof(line), "vmia-syscalls: pid %d tid %d in %.2f s: %llu calls;",
+                     task->process ? (int)task->process->pid : 0, (int)task->tid, (double)(now - s->since) / 1e9,
+                     (unsigned long long)s->total);
+    unsigned shown[STATS_SHOWN];
+    size_t count = 0;
+    for (; count < STATS_SHOWN; ++count) {
+        unsigned best = STATS_CALLS;
+        for (unsigned i = 0; i < STATS_CALLS; ++i) {
+            int taken = 0;
+            for (size_t j = 0; j < count; ++j) taken |= shown[j] == i;
+            if (!taken && s->calls[i] && (best == STATS_CALLS || s->calls[i] > s->calls[best])) best = i;
+        }
+        if (best == STATS_CALLS) break;
+        shown[count] = best;
+        unsigned category;
+        if (n > 0 && (size_t)n < sizeof(line))
+            n += snprintf(line + n, sizeof(line) - (size_t)n, " %s %u %.1fms (max %.2f)",
+                          linux_syscall_name(machine, best, &category), s->calls[best], (double)s->ns[best] / 1e6,
+                          (double)s->max_ns[best] / 1e6);
+    }
+    if (s->mm_waits && n > 0 && (size_t)n < sizeof(line))
+        n += snprintf(line + n, sizeof(line) - (size_t)n, "; mm lock waits %llu %.1fms", (unsigned long long)s->mm_waits,
+                      (double)s->mm_wait_ns / 1e6);
+    // How its process was woken from other processes: by the relay (fan-outs), or directly.
+    KernelWake *wake = task->process && task->process->instance ? task->process->instance->wake : NULL;
+    int bell = wake && wake->area ? atomic_load(&wake->doorbell) : -1;
+    if (bell >= 0 && n > 0 && (size_t)n < sizeof(line))
+        n += snprintf(line + n, sizeof(line) - (size_t)n, "; doorbell rings %u fan-outs %u",
+                      atomic_load(&wake->area->doorbells[bell].ring), atomic_load(&wake->area->doorbells[bell].fanouts));
+    if (n > 0 && (size_t)n >= sizeof(line) - 1) n = (int)sizeof(line) - 2;
+    if (n > 0) {
+        line[n] = '\n';
+        line[n + 1] = 0;
+        fputs(line, stderr); // one write: the processes of an instance share stderr
+    }
+}
+
+void linux_syscall_stats_note(KernelTask *task, GuestMachine machine, uint64_t number, int64_t ns) {
+    int64_t period = linux_syscall_stats_period();
+    if (!period) return;
+    KernelSyscallStats *s = task->syscall_stats;
+    int64_t now = kernel_clock_monotonic_ns();
+    int32_t pid = task->process ? task->process->pid : 0;
+    if (!s) {
+        if (!(s = task->syscall_stats = calloc(1, sizeof(*s)))) return;
+        s->pid = pid;
+        s->since = now;
+    } else if (s->pid != pid) {
+        // A fork child inherits the parent's struct; start fresh for the child process.
+        memset(s, 0, sizeof(*s));
+        s->pid = pid;
+        s->since = now;
+    }
+    unsigned slot = number < STATS_CALLS ? (unsigned)number : STATS_CALLS - 1;
+    s->machine = machine;
+    ++s->calls[slot];
+    s->ns[slot] += ns > 0 ? (uint64_t)ns : 0;
+    if (ns > 0 && (uint64_t)ns > s->max_ns[slot]) s->max_ns[slot] = (uint64_t)ns;
+    ++s->total;
+    if (now - s->since < period) return;
+    stats_print(task, machine, s, now);
+    memset(s, 0, sizeof(*s));
+    s->pid = pid;
+    s->since = now;
+}
+
+int64_t linux_syscall_stats_mm_wait_begin(const KernelTask *task) {
+    return task && task->syscall_stats ? kernel_clock_monotonic_ns() : -1;
+}
+
+void linux_syscall_stats_mm_wait_end(KernelTask *task, int64_t began) {
+    KernelSyscallStats *s = task ? task->syscall_stats : NULL;
+    int32_t pid = task && task->process ? task->process->pid : 0;
+    int64_t ns = kernel_clock_monotonic_ns() - began;
+    if (!s || s->pid != pid || ns < 1000) return;
+    ++s->mm_waits;
+    s->mm_wait_ns += (uint64_t)ns;
+}
+
+void linux_syscall_stats_release(KernelTask *task) {
+    KernelSyscallStats *s = task->syscall_stats;
+    if (s && s->total) stats_print(task, s->machine, s, kernel_clock_monotonic_ns()); // what is left
+    free(task->syscall_stats);
+    task->syscall_stats = NULL;
+}
 
 unsigned linux_trace_parse(const char *setting) {
     // Bare "1" is preserved for legacy worker.trace format; categorized names enable [trace:<cat>].

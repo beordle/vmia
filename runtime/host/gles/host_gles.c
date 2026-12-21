@@ -312,7 +312,9 @@ static int exec_one(HostGles *g, GlesContext *c, uint32_t op, CmdReader *r) {
     case GLES_OP_DELETE_SHADER: {
         uint32_t gid;
         if (rd_u32(r, &gid)) return -LINUX_EINVAL;
-        uint32_t hid = name_map_take(&c->programs, gid);
+        // OpenGL defers shader deletion while attached to any program; keep the name mapping
+        // so subsequent glCompileShader/glGetShaderiv/glDetachShader calls still resolve.
+        uint32_t hid = name_map_get(&c->programs, gid);
         if (hid && a->delete_shader) a->delete_shader(actx, hid);
         return 0;
     }
@@ -617,6 +619,63 @@ static int exec_one(HostGles *g, GlesContext *c, uint32_t op, CmdReader *r) {
         if (rd_u32(r, &rb_gid) || rd_u32(r, &res_id)) return -LINUX_EINVAL;
         if (a->export_renderbuffer)
             a->export_renderbuffer(actx, name_map_get(&c->renderbuffers, rb_gid), res_id);
+        return 0;
+    }
+    case GLES_OP_VERTEX_ATTRIB_4F: {
+        uint32_t index;
+        float x, y, z, w;
+        if (rd_u32(r, &index) || rd_f32(r, &x) || rd_f32(r, &y) || rd_f32(r, &z) || rd_f32(r, &w))
+            return -LINUX_EINVAL;
+        if (a->vertex_attrib4f) a->vertex_attrib4f(actx, index, x, y, z, w);
+        return 0;
+    }
+    case GLES_OP_BLIT_FRAMEBUFFER: {
+        int32_t sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1;
+        uint32_t mask, filter;
+        if (rd_i32(r, &sx0) || rd_i32(r, &sy0) || rd_i32(r, &sx1) || rd_i32(r, &sy1) ||
+            rd_i32(r, &dx0) || rd_i32(r, &dy0) || rd_i32(r, &dx1) || rd_i32(r, &dy1) ||
+            rd_u32(r, &mask) || rd_u32(r, &filter))
+            return -LINUX_EINVAL;
+        if (a->blit_framebuffer)
+            a->blit_framebuffer(actx, sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, mask, filter);
+        return 0;
+    }
+    case GLES_OP_GET_UNIFORM_BLOCK_INDEX: {
+        uint32_t pgid, nlen;
+        if (rd_u32(r, &pgid) || rd_u32(r, &nlen) || nlen >= 256u) return -LINUX_EINVAL;
+        const unsigned char *s = rd_view(r, nlen);
+        if (!s) return -LINUX_EINVAL;
+        char name[256];
+        memcpy(name, s, nlen);
+        name[nlen] = 0;
+        uint32_t idx = a->get_uniform_block_index
+            ? a->get_uniform_block_index(actx, name_map_get(&c->programs, pgid), name)
+            : 0xFFFFFFFFu;
+        return write_reply(g, c, &idx, 4);
+    }
+    case GLES_OP_UNIFORM_BLOCK_BINDING: {
+        uint32_t pgid, block_idx, binding;
+        if (rd_u32(r, &pgid) || rd_u32(r, &block_idx) || rd_u32(r, &binding)) return -LINUX_EINVAL;
+        if (a->uniform_block_binding)
+            a->uniform_block_binding(actx, name_map_get(&c->programs, pgid), block_idx, binding);
+        return 0;
+    }
+    case GLES_OP_BIND_BUFFER_RANGE: {
+        uint32_t target, index, bgid;
+        uint64_t offset, size;
+        if (rd_u32(r, &target) || rd_u32(r, &index) || rd_u32(r, &bgid) ||
+            rd_u64(r, &offset) || rd_u64(r, &size))
+            return -LINUX_EINVAL;
+        if (a->bind_buffer_range)
+            a->bind_buffer_range(actx, target, index, name_map_get(&c->buffers, bgid), offset, size);
+        return 0;
+    }
+    case GLES_OP_COPY_BUFFER_SUB_DATA: {
+        uint32_t rt, wt;
+        uint64_t ro, wo, sz;
+        if (rd_u32(r, &rt) || rd_u32(r, &wt) || rd_u64(r, &ro) || rd_u64(r, &wo) || rd_u64(r, &sz))
+            return -LINUX_EINVAL;
+        if (a->copy_buffer_sub_data) a->copy_buffer_sub_data(actx, rt, wt, ro, wo, sz);
         return 0;
     }
     default:

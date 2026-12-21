@@ -182,6 +182,7 @@ enum {
     // compute the cold values before k and apply each cold PUT before k whose killer is not
     // before k (ir_op_cold_put_applies).
     IR_OP_COLD = 1,
+    IR_OP_PC_REL = 2, // IR_CONST holds a guest PC/RIP-relative address; PIC back ends add pc_delta
 };
 
 typedef enum {

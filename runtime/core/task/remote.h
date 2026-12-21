@@ -34,6 +34,7 @@ enum {
     KERNEL_REMOTE_MM_AREAS,    // its arguments' and environment's addresses (KernelMmAreas)
     KERNEL_REMOTE_STATUS,      // what thread `address` shows in /proc/PID/status (KernelTaskStatus)
     KERNEL_REMOTE_PROC_FILE,   // private /proc file (KernelProcPrivate, the input) from byte `address`
+    KERNEL_REMOTE_CPU_TIME,    // user_ns, system_ns (uint64_t[2]) of tid `address` (0: whole process)
     KERNEL_REMOTE_THREAD_OPS = 16,
 };
 
@@ -85,6 +86,8 @@ int64_t kernel_remote_fd_list(struct KernelTask *task, int32_t pid, int first, i
 // negative errno. Its relay renders the file anew for each piece.
 int64_t kernel_remote_proc_file(struct KernelTask *task, int32_t pid, unsigned what, uint64_t offset, void *out,
                                 size_t capacity);
+// The CPU time (user_ns, system_ns) of process `pid` (tid == 0) or its thread `tid`: 0 or -errno.
+int kernel_remote_cpu_time(struct KernelTask *task, int32_t pid, int32_t tid, uint64_t *user_ns, uint64_t *system_ns);
 
 // The relay of `process`'s host process (`relay`, its stand-in task, holding the locks of
 // KSYS_LOCK_MM_READ, KSYS_LOCK_PATH and KSYS_LOCK_SIGNAL, taken in that order, or the host's lock):

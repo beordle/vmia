@@ -628,6 +628,9 @@ void linux_shadow_share_keep(void) {
                                          : saved == SHADOW_CACHE_TOO_LARGE ? "too large, dropped" : "failed");
 }
 
+// X86ShadowHost.report_id: the host process's id names the engine's reports.
+static long report_id(void) { return (long)getpid(); }
+
 const DebugOptionInfo linux_shadow_debug_options[] = {
     {"shadow-stats", NULL, "print the engine's counters when a process ends"},
     {"shadow-trace", NULL, "report what the engine translates, shares and keeps"},
@@ -655,7 +658,10 @@ static int map_banks(unsigned char *base, size_t count, int code, int cells) {
     return 0;
 }
 
+static void perf_map_open(void); // --debug shadow-perfmap, below
+
 void linux_shadow_share_reserve(const char *program, const LinuxShadowShare *settings, KernelCodeShareArea *area) {
+    if (debug_option("shadow-perfmap")) perf_map_open(); // before the cage, which opens no path
     if (debug_option("shadow-no-share")) return;
     size_t count = SHARED_BANKS, size = count * X86_SHARED_BANK_BYTES;
     unsigned char *base = NULL;
@@ -1304,17 +1310,28 @@ static void shadow_kick(LinuxGuestThread *thread);
 static void shadow_kick_state(X86ThreadState *state) { shadow_kick(((ShadowThread *)state)->thread); }
 
 // --debug shadow-perfmap: perf's map of translated code (X86ShadowHost.name_code), which perf reads
-// for code that no file backs: /tmp/perf-PID.map of the worker's process, opened as the engine
-// starts. A forked child opens its own as it names code; where it cannot, its names go on to the
-// parent's map.
+// for code that no file backs: /tmp/perf-PID.map of the worker's process, opened before the worker
+// enters its cage (linux_shadow_share_reserve), and again as the engine starts where that was not
+// done (--debug no-seccomp, --unsafe). A forked child opens its own as it names code; where it
+// cannot, its names go on to the parent's map. A caged worker opens no path: the cage without
+// Landlock kills the process at the first open (syscall_filter.h), and with Landlock /tmp is not
+// the worker's to write. Its processes all write the first worker's map, which names the shared
+// banks' code at the same addresses in each of them (perf finds it by PID: link it as
+// /tmp/perf-CHILD.map).
 static struct {
     int fd;
     pid_t pid;
+    int reopen; // after a fork, in the child
 } perf_map = {.fd = -1};
 
 static void perf_map_open(void) {
-    char path[64];
     pid_t pid = getpid();
+    if (linux_broker_is_caged() && perf_map.fd >= 0) {
+        perf_map.pid = pid; // the inherited map, from now on without asking again
+        return;
+    }
+    if (linux_broker_is_caged()) return;
+    char path[64];
     snprintf(path, sizeof(path), "/tmp/perf-%d.map", (int)pid);
     int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
     if (fd < 0) return;
@@ -1324,7 +1341,12 @@ static void perf_map_open(void) {
 }
 
 static void name_code(uintptr_t start, size_t size, const char *name) {
-    if (perf_map.pid != getpid()) perf_map_open();
+    // A forked child (fork_child) opens its own: no getpid for each name, which cost as much as
+    // the write.
+    if (perf_map.reopen) {
+        perf_map.reopen = 0;
+        perf_map_open();
+    }
     if (perf_map.fd < 0) return;
     char line[128];
     int length = snprintf(line, sizeof(line), "%lx %zx %s\n", (unsigned long)start, size, name);
@@ -1346,6 +1368,7 @@ static void fork_parent(void) {
 // After a guest fork, in the child: the forking thread is the only one, in its own space, and
 // the engines' locks, which it took for the fork, are let go.
 static void fork_child(void) {
+    if (perf_map.fd >= 0) perf_map.reopen = 1;
     X86ThreadState *state = thread_state(linux_thread_current());
     for (LinuxEngineSpace *space = engine.spaces; space; space = space->next) {
         x86_shadow_thread_alone(space->shadow, state && state->engine == space->shadow ? state : NULL);
@@ -1465,6 +1488,8 @@ static const char *shadow_open(LinuxAddressSpace *space, LinuxEngineSpace **open
         .policy = engine.insn_policy,
         .insn = {.random = host_random_bytes},
         .trace = debug_option("shadow-trace") != NULL,
+        .stats = debug_option("shadow-stats") != NULL || debug_option("shadow-trap-sites") != NULL,
+        .report_id = report_id,
         .name_code = perf_map.fd >= 0 ? name_code : NULL,
         .shared = banks,
     };
@@ -1503,7 +1528,7 @@ static const char *shadow_init(const LinuxEngineConfig *config) {
     unsigned long fs_base = 0;
     if (syscall(SYS_arch_prctl, ARCH_GET_FS, &fs_base)) return "cannot read the FS base";
     x86_window_state_offset = (int32_t)((intptr_t)&window_state - (intptr_t)fs_base);
-    if (debug_option("shadow-perfmap")) perf_map_open();
+    if (debug_option("shadow-perfmap") && perf_map.pid != getpid()) perf_map_open();
     shared_banks_start(config);
     // The worker forks (guest fork): the child must not inherit the engine's lock held. Both
     // processes then share the banks' memfds (writable_code):
@@ -1681,7 +1706,12 @@ uintptr_t x86_shadow_host_syscall(X86ThreadState *state, uint64_t next_rip) {
             .regs = &regs,
         };
     }
-    if (engine.print_stats && call.number == SYS_exit_group) x86_shadow_print_stats(state->engine);
+    if (call.number == SYS_exit_group) {
+        if (engine.print_stats) x86_shadow_print_stats(state->engine); // with the trap sites
+        else x86_shadow_print_trap_sites(state->engine);
+    } else {
+        x86_shadow_trap_sites_due(state->engine); // --debug shadow-trap-sites=SECONDS
+    }
     engine.handler(thread, &call);
     engine_context(state, thread, &regs);
     return x86_shadow_continue(state);

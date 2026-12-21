@@ -3,6 +3,7 @@
 #include "core/linux_errno.h"
 #include "core/mm/mm.h"
 #include "core/util/sha256.h"
+#include "core/util/zstd_decompress.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -311,7 +312,7 @@ int snapshot_lazy_add_from(SnapshotLazy *lazy, uint8_t source_index, uint64_t st
     if (!src) return -LINUX_EINVAL;
     if (codec != SNAPSHOT_LAZY_CODEC_RAW) {
         if (!stored_length) return -LINUX_EINVAL;
-        if (codec != SNAPSHOT_LAZY_CODEC_LZ4 && (!lazy->ops || !lazy->ops->decompress)) return -LINUX_ENOTSUP;
+        if (codec != SNAPSHOT_LAZY_CODEC_LZ4 && codec != SNAPSHOT_LAZY_CODEC_ZSTD && (!lazy->ops || !lazy->ops->decompress)) return -LINUX_ENOTSUP;
     } else if (stored_length != length) {
         return -LINUX_EINVAL;
     }
@@ -462,6 +463,9 @@ static int fetch_and_fill_locked(SnapshotLazy *lazy, size_t idx, int reason, int
                 if (!err) {
                     if (snap.codec == SNAPSHOT_LAZY_CODEC_LZ4) {
                         err = snapshot_lz4_decompress(raw, (size_t)snap.stored_length, buf, (size_t)snap.length);
+                        if (err) why = "decompression failed";
+                    } else if (snap.codec == SNAPSHOT_LAZY_CODEC_ZSTD) {
+                        err = snapshot_zstd_decompress(raw, (size_t)snap.stored_length, buf, (size_t)snap.length);
                         if (err) why = "decompression failed";
                     } else if (!lazy->ops || !lazy->ops->decompress) {
                         err = -LINUX_ENOTSUP;
@@ -704,7 +708,7 @@ int snapshot_lazy_fill_from_buffer(SnapshotLazy *lazy, const unsigned char *buf,
         SnapshotLazyChunk *c = &lazy->chunks[i];
         if (c->state != SNAPSHOT_CHUNK_MISSING || c->source_index != 0) continue;
         if (c->codec != SNAPSHOT_LAZY_CODEC_RAW && c->codec != SNAPSHOT_LAZY_CODEC_LZ4 &&
-            (!lazy->ops || !lazy->ops->decompress)) continue;
+            c->codec != SNAPSHOT_LAZY_CODEC_ZSTD && (!lazy->ops || !lazy->ops->decompress)) continue;
         if (c->source_offset < range_start || c->source_offset >= range_end ||
             c->stored_length > range_end - c->source_offset) continue;
         const unsigned char *raw_payload = buf + (c->source_offset - buf_start);
@@ -715,8 +719,11 @@ int snapshot_lazy_fill_from_buffer(SnapshotLazy *lazy, const unsigned char *buf,
             if (!decoded) continue;
             int derr = (c->codec == SNAPSHOT_LAZY_CODEC_LZ4)
                            ? snapshot_lz4_decompress(raw_payload, (size_t)c->stored_length, decoded, (size_t)c->length)
-                           : lazy->ops->decompress(lazy->host, c->codec, raw_payload, (size_t)c->stored_length,
-                                                   decoded, (size_t)c->length);
+                           : (c->codec == SNAPSHOT_LAZY_CODEC_ZSTD)
+                                 ? snapshot_zstd_decompress(raw_payload, (size_t)c->stored_length, decoded,
+                                                            (size_t)c->length)
+                                 : lazy->ops->decompress(lazy->host, c->codec, raw_payload, (size_t)c->stored_length,
+                                                         decoded, (size_t)c->length);
             if (derr) {
                 free(decoded);
                 continue;
@@ -1359,4 +1366,9 @@ int snapshot_lz4_decompress(const void *src_ptr, size_t src_len, void *dst_ptr, 
         for (size_t k = 0; k < match_len; ++k) dst[op++] = dst[ref + k];
     }
     return op == dst_len ? 0 : -LINUX_EINVAL;
+}
+
+int snapshot_zstd_decompress(const void *src, size_t src_len, void *dst, size_t dst_len) {
+    if (!src || !dst || !src_len || !dst_len) return -LINUX_EINVAL;
+    return kernel_zstd_decompress(src, src_len, dst, dst_len) ? -LINUX_EIO : 0;
 }

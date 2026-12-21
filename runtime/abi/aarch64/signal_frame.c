@@ -75,6 +75,12 @@ static int64_t syscall_value(const GuestContext *regs) { return (int64_t)regs->x
 
 static void syscall_return(GuestContext *regs, int64_t value) { regs->x[0] = (uint64_t)value; }
 
+// Linux's arm64 reads the first from orig_x0, the call's first argument (x0 holds its result), which
+// args[0] holds already.
+static void syscall_arguments(const GuestContext *regs, uint64_t args[6]) {
+    for (int i = 1; i < 6; ++i) args[i] = regs->x[i];
+}
+
 // x8 still holds the number: only x0, the result, changed.
 static void syscall_restart(GuestContext *regs, uint64_t number) {
     (void)number;
@@ -242,6 +248,7 @@ const GuestAbi guest_abi_aarch64 = {
     .set_stack_pointer = set_stack_pointer,
     .syscall_value = syscall_value,
     .syscall_return = syscall_return,
+    .syscall_arguments = syscall_arguments,
     .syscall_restart = syscall_restart,
     .restart_kind = restart_kind,
     .context_save = context_save,
