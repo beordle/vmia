@@ -2671,6 +2671,11 @@ static void vkGetPhysicalDeviceFormatProperties_impl(VmiaPhysDev *pd, uint32_t f
     if (fmt == 10u || fmt == 17u || fmt == 38u || fmt == 123u || (fmt >= 131u && fmt <= 146u)) {
         img_feats &= ~0x0980u; // strip COLOR_ATTACHMENT_BIT | COLOR_ATTACHMENT_BLEND_BIT | BLIT_DST_BIT
     }
+    // WebGPU core forbids blending on 32-bit float formats (r32float/rg32float/rgba32float)
+    // without the optional float32-blendable feature.
+    if (fmt == 100u || fmt == 103u || fmt == 109u) {
+        img_feats &= ~0x0100u; // strip COLOR_ATTACHMENT_BLEND_BIT
+    }
     // Vulkan spec forbids linear filtering (0x1000) and blending (0x0100) on integer formats (*_UINT / *_SINT).
     if (fmt == 13u || fmt == 14u || fmt == 20u || fmt == 21u ||
         fmt == 41u || fmt == 42u || fmt == 68u ||
