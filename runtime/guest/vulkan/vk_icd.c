@@ -3707,22 +3707,43 @@ static VkResult vkCreateGraphicsPipelines_impl(VmiaDevice *d, VkHandle64 cache, 
                     }
                 }
             }
-            // Parse renderPass (32-bit offset 64, 64-bit offset 112) for MRT attachment formats
+            // Parse renderPass (32-bit offset 64, 64-bit offset 112) and subpass (72 / 120) for MRT attachment formats
             size_t off_rp = sizeof(void *) == 4 ? 64 : 112;
             VkHandle64 rp_h = 0;
+            uint32_t subpass = 0;
             vk_memcpy(&rp_h, ci + off_rp, 8);
+            vk_memcpy(&subpass, ci + off_rp + 8, 4);
             VmiaRenderPass *rp_obj = h64_to_ptr(rp_h);
             if (rp_obj) {
-                if (rp_obj->color_count > 0) {
-                    desc.color_count = rp_obj->color_count;
-                    desc.color_format = rp_obj->color_formats[0];
-                    for (uint32_t c = 0; c < rp_obj->color_count && c < VK_MAX_COLOR_ATTACHMENTS; ++c) {
-                        desc.color_formats[c] = rp_obj->color_formats[c];
+                if (rp_obj->subpass_count > 1u && subpass < rp_obj->subpass_count && rp_obj->att_count > 0u) {
+                    uint32_t scc = 0;
+                    for (uint32_t c = 0; c < rp_obj->sp_color_count[subpass] && scc < VK_MAX_COLOR_ATTACHMENTS; ++c) {
+                        uint32_t ai = rp_obj->sp_color_att[subpass][c];
+                        if (ai != 0xFFFFFFFFu && ai < rp_obj->att_count) {
+                            desc.color_formats[scc++] = rp_obj->att_format[ai];
+                        }
                     }
-                } else if (rp_obj->depth_format) {
-                    desc.flags |= 16u; // depth-only render pass (0 color attachments)
+                    uint32_t da = rp_obj->sp_depth_att[subpass];
+                    uint32_t dfmt = (da != 0xFFFFFFFFu && da < rp_obj->att_count) ? rp_obj->att_format[da] : 0u;
+                    if (scc > 0u) {
+                        desc.color_count = scc;
+                        desc.color_format = desc.color_formats[0];
+                    } else if (dfmt) {
+                        desc.flags |= 16u;
+                    }
+                    if (dfmt) desc.depth_format = dfmt;
+                } else {
+                    if (rp_obj->color_count > 0) {
+                        desc.color_count = rp_obj->color_count;
+                        desc.color_format = rp_obj->color_formats[0];
+                        for (uint32_t c = 0; c < rp_obj->color_count && c < VK_MAX_COLOR_ATTACHMENTS; ++c) {
+                            desc.color_formats[c] = rp_obj->color_formats[c];
+                        }
+                    } else if (rp_obj->depth_format) {
+                        desc.flags |= 16u; // depth-only render pass (0 color attachments)
+                    }
+                    if (rp_obj->depth_format) desc.depth_format = rp_obj->depth_format;
                 }
-                if (rp_obj->depth_format) desc.depth_format = rp_obj->depth_format;
             }
             // Parse pColorBlendState (32-bit offset 48, 64-bit offset 88)
             size_t off_cb = sizeof(void *) == 4 ? 48 : 88;
@@ -3873,10 +3894,17 @@ static void vkCmdBeginRenderPass_impl(VmiaCmdBuf *cb, const void *bi_raw, uint32
     const float *cvals = NULL;
     size_t off_rp = sizeof(void *) == 4 ? 8 : 16;
     size_t off_fb = sizeof(void *) == 4 ? 16 : 24;
+    size_t off_ra = sizeof(void *) == 4 ? 24 : 32;
     size_t off_cc = sizeof(void *) == 4 ? 40 : 48;
     size_t off_cv = sizeof(void *) == 4 ? 44 : 56;
+    int32_t ra_x = 0, ra_y = 0;
+    uint32_t ra_w = 0, ra_h = 0;
     vk_memcpy(&rp_h, bi + off_rp, 8);
     vk_memcpy(&fb_h, bi + off_fb, 8);
+    vk_memcpy(&ra_x, bi + off_ra + 0, 4);
+    vk_memcpy(&ra_y, bi + off_ra + 4, 4);
+    vk_memcpy(&ra_w, bi + off_ra + 8, 4);
+    vk_memcpy(&ra_h, bi + off_ra + 12, 4);
     vk_memcpy(&ccnt, bi + off_cc, 4);
     vk_memcpy(&cvals, bi + off_cv, sizeof(cvals));
     VmiaRenderPass *rp = h64_to_ptr(rp_h);
@@ -4040,6 +4068,53 @@ static void vkCmdBeginRenderPass_impl(VmiaCmdBuf *cb, const void *bi_raw, uint32
                 op->rp.clear_stencil = st;
             }
         }
+    }
+    // Vulkan LOAD_OP_CLEAR only clears pixels inside renderArea; WebGPU loadOp:'clear' clears
+    // the whole texture, so for sub-rect renderArea open with loadOp:'load' and draw an in-pass
+    // scissored clear for each cleared attachment.
+    if (fb && fb->width > 0u && fb->height > 0u && ra_w > 0u && ra_h > 0u &&
+        (ra_x > 0 || ra_y > 0 || ra_w < fb->width || ra_h < fb->height) &&
+        ((op->rp.flags & 7u) != 0u || (op->rp.color_clear_mask & 0xFu) != 0u)) {
+        VkWireRenderPassBegin base_rp = op->rp;
+        op->rp.flags &= ~7u;
+        op->rp.color_clear_mask &= ~0xFu;
+        uint32_t lcnt = (fb->layers > 0u && fb->layers < 16u) ? fb->layers : 1u;
+        for (uint32_t c = 0; c < c_cnt && c < VK_MAX_COLOR_ATTACHMENTS; ++c) {
+            if ((base_rp.color_clear_mask & (1u << c)) == 0u) continue;
+            VmiaRecordedOp *cl = cb_push_op(cb);
+            if (!cl) return;
+            cl->kind = 11;
+            cl->src_id = 0xFFFFFFFEu;
+            cl->dst_id = 1u | (c << 8);
+            if (c == 0u) {
+                vk_memcpy(&cl->blit_rect[0], &base_rp.clear_r, 4);
+                vk_memcpy(&cl->blit_rect[1], &base_rp.clear_g, 4);
+                vk_memcpy(&cl->blit_rect[2], &base_rp.clear_b, 4);
+                vk_memcpy(&cl->blit_rect[3], &base_rp.clear_a, 4);
+            } else {
+                vk_memcpy(&cl->blit_rect[0], &base_rp.extra_clear_colors[c - 1][0], 16);
+            }
+            cl->blit_rect[4] = ra_x;
+            cl->blit_rect[5] = ra_y;
+            cl->blit_rect[6] = (int32_t)ra_w;
+            cl->blit_rect[7] = (int32_t)ra_h;
+            cl->gx = (lcnt << 16);
+        }
+        if ((base_rp.flags & 6u) != 0u) {
+            VmiaRecordedOp *cl = cb_push_op(cb);
+            if (!cl) return;
+            cl->kind = 11;
+            cl->src_id = 0xFFFFFFFEu;
+            cl->dst_id = (base_rp.flags & 6u);
+            vk_memcpy(&cl->blit_rect[0], &base_rp.clear_depth, 4);
+            cl->blit_rect[1] = (int32_t)base_rp.clear_stencil;
+            cl->blit_rect[4] = ra_x;
+            cl->blit_rect[5] = ra_y;
+            cl->blit_rect[6] = (int32_t)ra_w;
+            cl->blit_rect[7] = (int32_t)ra_h;
+            cl->gx = (lcnt << 16);
+        }
+        return;
     }
     // Vulkan LOAD_OP_CLEAR clears all framebuffer layers [0 .. fb->layers - 1]; WebGPU render
     // passes bind one 2D layer at a time, so clear layers 1..layers-1 and reopen layer 0 with loadOp:'load'.
