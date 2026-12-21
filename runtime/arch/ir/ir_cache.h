@@ -74,6 +74,16 @@ void ir_cache_destroy(IrCache *cache);
 // one lifted now. NULL without memory. It stays valid until the next call, whoever makes it.
 const IrInterpCode *ir_cache_block(IrCache *cache, const IrCacheHost *host, uint64_t pc);
 
+// Before a thread follows its links (ir_interp_exec_chain) or makes one (ir_interp_link) to a block
+// `cache` gave `owner` (IrCacheHost.owner) at `generation` of its mappings, with `mode` anything
+// else of the engine's that changes what a block runs as: the links stay only if they were made
+// under all of that, `cache` the same and none of its blocks let go of since (IrCache.aged);
+// else they go (ir_interp_links_clear). A link leads into memory of the cache it was made with:
+// a thread that moves to another cache (a worker's own, in vmia-mt.wasm) or whose cache let blocks
+// go never follows one into memory that may have been freed. Every engine that links blocks of a
+// cache keys them here, with the cache it took the block from (refactor/37-ir.md, section 7).
+void ir_cache_links(IrInterp *in, const IrCache *cache, uint64_t owner, uint64_t generation, uint64_t mode);
+
 // Borrow already checked read-only IR without lifting, evicting or revalidating
 // code. The caller must finish reading before the next cache mutation.
 const IrBlock *ir_cache_readonly(const IrCache *cache, const IrCacheHost *host, uint64_t pc);

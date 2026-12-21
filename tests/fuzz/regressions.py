@@ -52,6 +52,16 @@ def pages_past_mappings(seed, kind):
     raise SystemExit(f"regressions: {seed} has no section {kind}")
 
 
+@regression("fuzz_elf")
+def ia32_header(seeds):
+    """The harness, not the parser: elf_machine has answered GUEST_I386 for an ELFCLASS32 EM_386
+    header since IA-32 programs run (core/task/elf.c), and fuzz_elf still asserted x86-64 or
+    AArch64. The input the fuzzer found, which now also plans as IA-32."""
+    del seeds
+    return bytes.fromhex(
+        "7f454c46010100000000006474 40f5520401030050 2f00000000000000 922800 12e7ededed ffffffff 0100000000000800000000 00".replace(" ", ""))
+
+
 @regression("fuzz_snapshot_restore")
 def pages_outside_mappings(seeds):
     """restore_pages (core/snapshot/snapshot.c): a run of pages that starts past the end of a

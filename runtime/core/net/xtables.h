@@ -25,7 +25,7 @@ typedef struct {
     _Atomic unsigned active;
     uint32_t generation;
     KernelXtQuota quotas[KXT_QUOTAS];
-    KernelXtFilter tables[3][2]; // filter, mangle and raw, by address family
+    KernelXtFilter tables[4][2]; // filter, mangle, raw and nat, by address family
 } KernelXtState;
 
 struct Instance;

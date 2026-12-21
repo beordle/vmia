@@ -2,6 +2,7 @@
 #include "core/snapshot/lazy.h"
 #include "core/linux_errno.h"
 
+#include <assert.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -45,14 +46,21 @@ static int add_pipe(Object *objects, unsigned *count, KernelSnapshotHostPipe *en
 int snapshot_session_write(SnapshotWriter *writer, const SnapshotMember *members, unsigned count) {
     if (!count || count > SNAPSHOT_SESSION_LIMIT) return -LINUX_EINVAL;
     Object *objects = calloc(SNAPSHOT_SESSION_OBJECT_LIMIT, sizeof(*objects));
-    uint16_t (*references)[GUEST_FD_LIMIT] = calloc(count, sizeof(*references));
-    int error = objects && references ? 0 : -LINUX_ENOMEM;
+    // Each member's file records, in their order: the session object each names. A bitmap of the
+    // descriptor numbers a member has named refuses one named twice.
+    struct References {
+        uint16_t *object;
+        size_t count, capacity;
+    } *references = calloc(count, sizeof(*references));
+    uint64_t *named = calloc(GUEST_FD_BITMAP_WORDS, sizeof(*named));
+    int error = objects && references && named ? 0 : -LINUX_ENOMEM;
     unsigned object_count = 0;
     for (unsigned i = 0; !error && i < count; ++i) {
         SnapshotReader stream, record;
         error = snapshot_reader_init(&stream, members[i].image.data, members[i].image.size);
         uint32_t type, flags;
         int next = 0;
+        if (!error) memset(named, 0, GUEST_FD_BITMAP_WORDS * sizeof(*named));
         while (!error && (next = snapshot_next(&stream, &type, &flags, &record)) > 0) {
             if (type == SNAPSHOT_TMPFS) {
                 if (i || object_count == SNAPSHOT_SESSION_OBJECT_LIMIT) { error = -LINUX_EINVAL; break; }
@@ -62,9 +70,19 @@ int snapshot_session_write(SnapshotWriter *writer, const SnapshotMember *members
             if (type != SNAPSHOT_FILE) continue;
             unsigned fd = snapshot_get_u32(&record);
             uint64_t key = snapshot_get_u64(&record);
-            if (record.error || fd >= GUEST_FD_LIMIT || references[i][fd] || record.size - record.position < 4) {
+            if (record.error || fd >= GUEST_FD_LIMIT || (named[fd / 64] & (UINT64_C(1) << (fd % 64))) ||
+                record.size - record.position < 4) {
                 error = -LINUX_EINVAL;
                 break;
+            }
+            named[fd / 64] |= UINT64_C(1) << (fd % 64);
+            struct References *own = &references[i];
+            if (own->count == own->capacity) {
+                size_t capacity = own->capacity ? own->capacity * 2 : 64;
+                uint16_t *grown = realloc(own->object, capacity * sizeof(*grown));
+                if (!grown) { error = -LINUX_ENOMEM; break; }
+                own->object = grown;
+                own->capacity = capacity;
             }
             unsigned object = 0;
             while (key && object < object_count &&
@@ -90,7 +108,7 @@ int snapshot_session_write(SnapshotWriter *writer, const SnapshotMember *members
                     break;
                 }
             }
-            references[i][fd] = (uint16_t)(object + 1);
+            references[i].object[references[i].count++] = (uint16_t)(object + 1);
         }
         if (!error && (next < 0 || snapshot_more(&stream))) error = -LINUX_EINVAL;
     }
@@ -128,12 +146,15 @@ int snapshot_session_write(SnapshotWriter *writer, const SnapshotMember *members
             snapshot_reader_init(&stream, members[i].image.data, members[i].image.size);
             uint32_t type, flags;
             unsigned tmpfs = 0;
+            size_t reference = 0;
             while (snapshot_next(&stream, &type, &flags, &record) > 0 && !member.error) {
                 if (type == SNAPSHOT_FILE) {
                     unsigned fd = snapshot_get_u32(&record);
                     snapshot_begin(&member, SNAPSHOT_FILE_REFERENCE, SNAPSHOT_REQUIRED);
                     snapshot_put_u32(&member, fd);
-                    snapshot_put_u32(&member, references[i][fd]);
+                    // The image is the one the first pass read: a reference for each of its files.
+                    assert(reference < references[i].count);
+                    snapshot_put_u32(&member, references[i].object[reference++]);
                     snapshot_end(&member);
                 } else if (type == SNAPSHOT_TMPFS) {
                     while (objects[tmpfs].object.type != SNAPSHOT_TMPFS) ++tmpfs;
@@ -158,7 +179,9 @@ int snapshot_session_write(SnapshotWriter *writer, const SnapshotMember *members
         if (!error) error = snapshot_writer_finish(writer);
     }
     free(objects);
+    for (unsigned i = 0; references && i < count; ++i) free(references[i].object);
     free(references);
+    free(named);
     return error;
 }
 
@@ -300,7 +323,7 @@ static int read_session(const SnapshotSource *source, SnapshotSessionSource *out
             if ((err = source->read(source->context, pos, sizeof(prefix), prefix))) goto fail;
             uint32_t file_kind = session_le32(prefix + 4);
             if (session_le32(prefix) != SNAPSHOT_FILE ||
-                (file_kind != KERNEL_SNAPSHOT_FILE_PATH && file_kind != KERNEL_SNAPSHOT_FILE_IMAGE))
+                (kernel_snapshot_kind_id(file_kind) != KERNEL_SNAPSHOT_FILE_PATH && file_kind != KERNEL_SNAPSHOT_FILE_IMAGE))
                 take = sizeof(prefix);
             else if (take > KERNEL_PATH_MAX + 64) { err = -LINUX_EINVAL; goto fail; }
         }

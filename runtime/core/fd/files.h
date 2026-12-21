@@ -30,7 +30,7 @@
 // Mounts in one process's table: the worker's start-up mounts and the instance's run-time ones.
 // KERNEL_MOUNT_PREFIX: bytes of the path a mount covers, its NUL included (mount(2) answers
 // ENAMETOOLONG beyond).
-enum { KERNEL_MOUNT_MAX = 48, KERNEL_MOUNT_ROOT_MAX = 192, KERNEL_MOUNT_PREFIX = 256 };
+enum { KERNEL_MOUNT_MAX = 96, KERNEL_MOUNT_ROOT_MAX = 192, KERNEL_MOUNT_PREFIX = 256 };
 
 // A single probe from the mount root for a regular file, directory or link
 // with searchable ancestors. -LINUX_ENOENT means the name was absent.
@@ -306,7 +306,8 @@ int kernel_files_set_file_flags(KernelFiles *files, int fd, const char *path, ui
 // host's copy of the file (.adopt; it takes `handle`; -LINUX_ENOENT, `handle` untouched, when this
 // process has no such mount or it adopts nothing), or of a shared description it holds
 // (.adopt_description, core/fd/shared_status.h; -LINUX_ESTALE when there is no such mount). Mounts of the worker's start-up table have the
-// same place in every process of the instance; those of the instance's mount namespace their id.
+// same mountinfo id in every process of the instance, wherever later mounts put them in its table;
+// those of the instance's mount namespace their record's id.
 uint32_t kernel_files_mount_key(const KernelFiles *files, const GuestFdResource *file);
 uint32_t kernel_files_mount_flags(const KernelFiles *files, const GuestFdResource *file);
 int kernel_files_adopt(const KernelFiles *files, uint32_t key, int64_t handle, uint64_t kflags, GuestFdResource *out);
@@ -321,6 +322,11 @@ int kernel_files_install(GuestFdTable *table, KernelOpened *opened, uint64_t kfl
 // with the process's files as the child has them. Each open file description is told once,
 // however many descriptors refer to it; in the child, the descriptors of one that fails close.
 void kernel_files_after_fork(KernelFiles *files, int in_child);
+// The same for a fork by a thread with files of its own (`also`, as kernel_files_fork_prepare_with's),
+// in the parent and in the child: the child, once it has its own pid and before the thread's files
+// become its process's (kernel_task_files_become_process), so that what only the process's held is
+// let go of as a child's copy, not as the parent's.
+void kernel_files_after_fork_with(KernelFiles *files, KernelFiles *also, int in_child);
 // A new process in the same worker retains the context with CLONE_FS. Otherwise
 // it gets private cwd, root, and umask, and reattaches runtime mounts as needed.
 int kernel_files_inherit(const KernelFiles *files, KernelFiles *child, GuestFdTable *table, int share);
@@ -331,6 +337,10 @@ void kernel_files_move(KernelFiles *to, KernelFiles *from, GuestFdTable *own_tab
 // each open file description once. With `undo`, after a fork that failed. 0, or the first
 // failure (-ENFILE: the instance's table of holders is full) with nothing left prepared.
 int kernel_files_fork_prepare(KernelFiles *files, int32_t child, int undo);
+// The same for a fork by a thread whose files are not its process's (`also`, kernel_task_files of
+// a thread made without CLONE_FILES or CLONE_FS): the child takes the thread's, and lets go of the
+// process's (kernel_task_files_become_process), so it holds each description of both until then.
+int kernel_files_fork_prepare_with(KernelFiles *files, KernelFiles *also, int32_t child, int undo);
 // Resolves `path` (a host string) relative to dirfd (KERNEL_AT_FDCWD or a descriptor), following
 // symbolic links before the last component, and in it as `flags` (KERNEL_PATH_*) say, across
 // mounts; more than KERNEL_LINKS_MAX links is ELOOP. The result names the last component, which

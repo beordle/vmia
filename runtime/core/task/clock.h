@@ -68,6 +68,41 @@ int64_t host_clock_coarse_ns(void);
 int64_t kernel_clock_offset_ns(void);
 void kernel_clock_set_offset_ns(int64_t offset);
 
+// ---- The instance's wall clock --------------------------------------------------------------------
+//
+// The instance is the guest's kernel, so the wall clock is the instance's, as Linux's is the
+// machine's: CLOCK_REALTIME (and CLOCK_REALTIME_COARSE, CLOCK_TAI, CLOCK_REALTIME_ALARM) is the
+// host's wall clock plus `realtime_offset`, zero until a guest with CAP_SYS_TIME sets the time
+// (clock_settime, settimeofday). The host's clock is never set. The instance's RTC (/dev/rtc0, the
+// RTC's sysfs directory) keeps UTC apart from the system clock, as a machine's hardware clock does:
+// the host's wall clock plus `rtc_offset`, which RTC_SET_TIME sets. The time zone settimeofday
+// sets is the kernel's sys_tz, which gettimeofday gives back. Every process of the instance reads
+// one KernelClockWall (the instance's shared memory, kernel_clock_attach); a snapshot records it
+// (refactor/11-snapshot.md, "时钟") and a restore puts it back, so a time the guest set stays as far
+// from true time on the host it moves to. `generation` counts the changes of realtime_offset: a
+// process's vDSO page (core/task/vdso.h) takes the new offset at its next system call.
+typedef struct {
+    _Atomic int64_t realtime_offset, rtc_offset;
+    _Atomic uint32_t generation;
+    _Atomic int32_t tz_minuteswest, tz_dsttime;
+    _Atomic uint32_t tz_set; // settimeofday has set the time zone (Linux's `firsttime` is no longer)
+} KernelClockWall;
+
+struct KernelTask;
+
+// The wall clock this process reads: its instance's (`wall`, in the instance's shared memory), or
+// one of its own (NULL: an instance of this process alone, a unit test).
+void kernel_clock_attach(KernelClockWall *wall);
+KernelClockWall *kernel_clock_wall(void);
+// The RTC's time, and setting it (the caller checked CAP_SYS_TIME): nanoseconds since the epoch.
+int64_t kernel_clock_rtc_ns(void);
+void kernel_clock_set_rtc_ns(int64_t ns);
+// clock_settime(clock, tp) and settimeofday(tv, tz) with Linux's semantics on the instance's wall
+// clock (above): CLOCK_REALTIME alone is set, by CAP_SYS_TIME alone; absolute timers on it follow
+// and timerfds that asked to be cancelled are.
+int64_t kernel_clock_settime_guest(struct KernelTask *task, const uint64_t args[6]);
+int64_t kernel_settimeofday_guest(struct KernelTask *task, const uint64_t args[6]);
+
 // The instance's offset, in its shared memory (KernelInstanceShared.clock), for the processes that
 // do not get it from a parent: a fork copies its parent's offset with its memory, but a process that
 // joins a restored instance by itself (`vmia exec`, Darwin's exec workers, a session's other
@@ -77,6 +112,7 @@ void kernel_clock_set_offset_ns(int64_t offset);
 typedef struct {
     _Atomic int64_t offset;
     _Atomic uint32_t state; // 0 none, 1 being published, 2 published
+    KernelClockWall wall;   // the instance's wall clock, time zone and RTC (below): the guest's state
 } KernelClockShare;
 
 // Takes the instance's offset when a restore has published one; otherwise keeps this process's.

@@ -177,7 +177,10 @@ int kernel_task_clone_files(KernelTask *child, const KernelTask *parent, uint64_
         if (!private) return -LINUX_ENOMEM;
         atomic_store(&private->refs, 1);
         guest_fd_table_init(&private->table);
-        guest_fd_table_copy(source->table, &private->table);
+        if (guest_fd_table_copy(source->table, &private->table)) {
+            free(private);
+            return -LINUX_ENOMEM;
+        }
         table = &private->table;
     }
     KernelFiles copy = {0};
@@ -214,6 +217,40 @@ void kernel_task_set_comm(KernelTask *task, const char *name) {
 KernelFiles *kernel_task_files(const KernelTask *task) {
     return task->private_files.fs && task->files_owner == task->process
                ? (KernelFiles *)&task->private_files : task->process->files;
+}
+
+static int has_own_files(const KernelTask *task) {
+    return task->private_files.fs && task->files_owner == task->process;
+}
+
+int kernel_task_fork_prepare_files(KernelTask *task, int32_t child, int undo) {
+    KernelFiles *process = task->process->files;
+    return kernel_files_fork_prepare_with(process, has_own_files(task) ? &task->private_files : NULL, child, undo);
+}
+
+void kernel_task_files_become_process(KernelTask *task, KernelFiles *files, GuestFdTable *table) {
+    if (!has_own_files(task)) return;
+    KernelFiles *mine = &task->private_files;
+    KernelTaskFdTable *own = task->private_fd_table;
+    if (own && mine->table == &own->table) {
+        // The thread's own descriptors become the process's; the process's go, letting go of the
+        // holds the parent took for them (kernel_task_fork_prepare_files).
+        if (atomic_load(&own->refs) == 1) {
+            guest_fd_table_restore(table, &own->table);
+        } else {
+            guest_fd_table_close_all(table);
+            guest_fd_table_copy(&own->table, table);
+        }
+        mine->table = table;
+    }
+    // The process's context (cwd, root, mounts) goes too, and the thread's is the process's.
+    kernel_files_move(files, mine, table);
+    task->private_files = (KernelFiles){0};
+    task->private_fd_table = NULL;
+    if (own && atomic_fetch_sub(&own->refs, 1) == 1) {
+        guest_fd_table_close_all(&own->table);
+        free(own);
+    }
 }
 
 void kernel_task_release(KernelTask *task) {

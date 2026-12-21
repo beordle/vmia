@@ -328,6 +328,47 @@ int kernel_files_stat_at(KernelFiles *files, const GuestMemory *memory, int dirf
 
 static const KernelCredentials *caller(void) { return kernel_cred_current(); }
 
+// file_remove_privs and do_truncate's ATTR_KILL_SUID and ATTR_KILL_PRIV: what a write, or a change
+// of a regular file's size, through the open file `resource` takes from it, for a file system that
+// does not do it itself in the change (KernelFileOps.removes_privs: tmpfs does, under the lock its
+// chmod takes): a host's file, whose mode the host orders and core/ cannot change in the same step,
+// and whose owner record keeps set-ID bits the host does not drop. kernel_mode_without_privs
+// takes the set-user-ID bit, and the set-group-ID bit with group execute, from a writer without
+// CAP_FSETID; security_inode_killpriv takes the file's capabilities (security.capability) from any
+// writer, root too, as Linux's commoncap does. The file system's own primitives change the file:
+// the writer needs no permission beyond its write. Linux drops them in the change itself, which no
+// owner check stands in front of: a file system that refuses this chmod leaves them, and its errors
+// are not the write's (one without attributes has no capabilities to remove).
+static void remove_privs(const GuestFdResource *resource) {
+    const KernelFileOps *ops = resource->ops;
+    // Only a description that may write: another's write or truncation fails, changing nothing.
+    int flags = guest_resource_open_flags(resource);
+    if (!ops || ops->removes_privs || flags < 0 || (flags & KOPEN_PATH) || (flags & KOPEN_ACCMODE) == KOPEN_RDONLY)
+        return;
+    KernelStat status;
+    if (!ops->stat || ops->stat(resource->metadata, &status) || (status.mode & MODE_TYPE) != MODE_REGULAR) return;
+    uint32_t mode = kernel_mode_without_privs(status.mode);
+    int changed = 0;
+    if (ops->chmod && mode != (status.mode & 07777) && !kernel_cred_capable(caller(), KERNEL_CAP_FSETID))
+        changed = !ops->chmod(resource->metadata, mode);
+    if (ops->xattr && ops->xattr(resource->metadata, KXATTR_GET, KERNEL_FCAPS_XATTR, NULL, 0, 0) >= 0)
+        changed |= !ops->xattr(resource->metadata, KXATTR_REMOVE, KERNEL_FCAPS_XATTR, NULL, 0, 0);
+    if (changed) kernel_files_file_changed(&status);
+}
+
+static int any_bytes(const GuestIOVec *vectors, size_t count) {
+    for (size_t index = 0; index < count; ++index)
+        if (vectors[index].length) return 1;
+    return 0;
+}
+
+// The same, once per open file description: its first write. A set-ID bit or a capability that
+// another description gives the file afterwards stays through this one's later writes (Linux's
+// S_NOSEC is the inode's; refactor/90-known-defects.md).
+static void remove_privs_once(GuestFileDescription *file) {
+    if (!guest_file_privileges_removed(file)) remove_privs(guest_file_resource(file));
+}
+
 int kernel_files_pipe(Instance *instance, GuestFdTable *files, const GuestMemory *memory,
                       uint64_t output, uint64_t flags) {
     if (flags & ~(uint64_t)(KOPEN_NONBLOCK | KOPEN_CLOEXEC)) return -LINUX_EINVAL;
@@ -622,8 +663,12 @@ static int64_t open_tmpfile(KernelFiles *files, const GuestMemory *memory, const
     // As Linux: O_DIRECTORY is part of it, O_CREAT may not be, and the file is opened to write.
     if ((kflags & (KOPEN_TMPFILE | KOPEN_CREAT)) != KOPEN_TMPFILE || (kflags & KOPEN_ACCMODE) == KOPEN_RDONLY)
         return -LINUX_EINVAL;
+    // The flags, the name, then the descriptor, as Linux's do_sys_openat2: EMFILE before the path.
+    char name[KERNEL_PATH_MAX];
+    int error = guest_copy_string(memory, args[1], name, sizeof(name));
+    if (!error) error = guest_fd_can_add(files->table);
     KernelPath path;
-    int error = resolve_at(files, memory, args[0], args[1], KERNEL_PATH_FOLLOW, &path);
+    if (!error) error = kernel_path_resolve(files, (int)args[0], name, KERNEL_PATH_FOLLOW, &path);
     if (error) return error;
     const KernelMount *mount = path.mount;
     KernelOpened opened;
@@ -680,6 +725,9 @@ int64_t kernel_files_openat_guarded(KernelFiles *files, const GuestMemory *memor
     char name[KERNEL_PATH_MAX];
     int error = guest_copy_string(memory, args[1], name, sizeof(name));
     if (error) return error;
+    // The descriptor before the path, as Linux's do_sys_openat2: at RLIMIT_NOFILE, EMFILE, and no
+    // file made.
+    if ((error = guest_fd_can_add(files->table))) return error;
     // An open that makes nothing may leave a deep path to its file system (KERNEL_PATH_WHOLE).
     unsigned whole = (kflags & KOPEN_CREAT) || path_flags ? 0 : KERNEL_PATH_WHOLE, links = 0;
     if (whole && !(kflags & (KOPEN_TRUNC | KOPEN_PATH)))
@@ -723,7 +771,14 @@ again:
         error = check_open(&path, open_flags, !follow || (open_flags & KOPEN_NOFOLLOW), search, &creating, &dir,
                            &have_dir);
     if (!error && read_only(&path)) {
-        if ((kflags & KOPEN_ACCMODE) != KOPEN_RDONLY || (kflags & KOPEN_TRUNC) || create_only) error = -LINUX_EROFS;
+        // A directory is refused for writing, truncating or creating as it is anywhere (EISDIR, Linux's
+        // do_open and may_open), before the mount's being read-only is asked (EROFS, for the rest).
+        KernelStat status;
+        int writes = (open_access(kflags) & KERNEL_MAY_WRITE) || (kflags & KOPEN_CREAT) || create_only;
+        if (writes && !(kflags & KOPEN_PATH) && !exclusive &&
+            !stat_resolved(&path, !follow || (kflags & KOPEN_NOFOLLOW), &status) && is_directory(&status))
+            error = -LINUX_EISDIR;
+        else if ((kflags & KOPEN_ACCMODE) != KOPEN_RDONLY || (kflags & KOPEN_TRUNC) || create_only) error = -LINUX_EROFS;
         else if (kflags & KOPEN_CREAT) {
             // Only an existing file opens; creating one would need write access.
             error = open_resolved(&path, open_flags & ~(uint64_t)(KOPEN_CREAT | KOPEN_EXCL), &opened);
@@ -769,6 +824,10 @@ again:
         kernel_opened_release(&opened);
         return error;
     }
+    // An existing file that O_TRUNC cut (handle_truncate, not for a file the open made) loses its
+    // set-ID bits and capabilities.
+    if ((kflags & KOPEN_TRUNC) && !creating)
+        remove_privs(kernel_opened_resource(&opened));
     // A session leader without a controlling terminal takes the terminal it opens. What opened
     // with O_DIRECTORY is a directory: no need to ask (a host fstat per opendir).
     if (!opened.existing && !(kflags & (KOPEN_NOCTTY | KOPEN_PATH | KOPEN_DIRECTORY)))
@@ -1405,7 +1464,7 @@ static const char *sandbox_exec_subject(const KernelFiles *files, char path[KERN
     for (unsigned i = 0; i < files->fs->mount_count; ++i) {
         const KernelMount *mount = &files->fs->mounts[i];
         if (mount->ops != &kernel_procfs_ops) continue;
-        const KernelProcFs *proc = mount->fs;
+        const KernelProcFs *proc = kernel_procfs_process(mount->fs);
         if (!proc->exe_file) break;
         const GuestFdResource *file = guest_file_resource(proc->exe_file);
         KernelStat status;
@@ -1923,9 +1982,11 @@ static int64_t sys_lseek(KernelFiles *files, const uint64_t args[6]) {
     return result;
 }
 
-int kernel_file_positioned_error(const GuestFdResource *resource, int writing) {
-    int flags = opened_file_flags(resource);
+int kernel_file_positioned_error(GuestFileDescription *file, int writing) {
+    int flags = guest_file_access(file);
     if (flags < 0) return flags;
+    if (flags & KOPEN_PATH) return -LINUX_EBADF;
+    const GuestFdResource *resource = guest_file_resource(file);
     const KernelFileOps *ops = resource->ops;
     if (!ops || (writing ? !ops->pwrite : !ops->pread)) return -LINUX_ESPIPE;
     if (ops->positioned_io) {
@@ -1941,6 +2002,7 @@ static int64_t transfer_at(const GuestMemory *memory, GuestFdResource resource, 
 
 int64_t kernel_files_transfer_at(GuestFileDescription *file, const GuestMemory *memory, const GuestIOVec *vectors,
                                  size_t count, int writing, int64_t offset) {
+    if (writing && any_bytes(vectors, count)) remove_privs_once(file);
     int atomic = guest_file_atomic_position(file) & KERNEL_POSITION_PREAD;
     if (atomic) guest_file_position_lock(file);
     int64_t result = transfer_at(memory, *guest_file_resource(file), vectors, count, writing, offset);
@@ -1956,7 +2018,8 @@ static int64_t transfer_at(const GuestMemory *memory, GuestFdResource resource, 
     int64_t held;
     if (!writing && count == 1 && guest_read_held(memory, resource, vectors[0].base, total, offset, &held))
         return held;
-    unsigned char *buffer = malloc(total < GUEST_STREAM_CHUNK ? total : GUEST_STREAM_CHUNK);
+    KernelTransfer taken = kernel_transfer_take(total < GUEST_STREAM_CHUNK ? total : GUEST_STREAM_CHUNK);
+    unsigned char *buffer = taken.bytes;
     if (!buffer) return -LINUX_ENOMEM;
     size_t done = 0;
     int64_t result = 0;
@@ -1979,7 +2042,7 @@ static int64_t transfer_at(const GuestMemory *memory, GuestFdResource resource, 
             if (result > 0) done += (size_t)result, at += (size_t)result;
         }
     }
-    free(buffer);
+    kernel_transfer_give(taken);
     return done ? (int64_t)done : result;
 }
 
@@ -1989,8 +2052,7 @@ static int64_t sys_pread_pwrite(KernelFiles *files, const GuestMemory *memory, c
     GuestFileDescription *file;
     int64_t result = use_file(files, (int)(uint32_t)args[0], &file);
     if (result) return result;
-    const GuestFdResource *resource = guest_file_resource(file);
-    result = kernel_file_positioned_error(resource, writing);
+    result = kernel_file_positioned_error(file, writing);
     if (!result) {
         size_t max_count = (size_t)INT32_MAX & ~(memory->page_size - 1);
         size_t requested = args[2] > max_count ? max_count : (size_t)args[2];
@@ -2007,23 +2069,6 @@ static int64_t sys_pread_pwrite(KernelFiles *files, const GuestMemory *memory, c
 
 static int set_open_flags(const GuestFdResource *resource, unsigned flags) {
     return resource->ops && resource->ops->set_flags ? resource->ops->set_flags(resource->metadata, flags) : 0;
-}
-
-// What a change of a regular file's size takes from it, as Linux's do_truncate does
-// (kernel_mode_without_privs), unless the caller has CAP_FSETID, for a file system that does not
-// do it itself in the change (KernelFileOps.removes_privs): a host's file, whose mode the host
-// orders and core/ cannot change in the same step. Linux drops them in the change itself, which no
-// owner check stands in front of: a file system that refuses this chmod leaves them. The file's
-// capabilities go too, whoever the caller (security_inode_killpriv, ATTR_KILL_PRIV).
-static void remove_privs(const GuestFdResource *resource) {
-    const KernelFileOps *ops = resource->ops;
-    KernelStat status;
-    if (!ops || ops->removes_privs || stat_resource(resource, &status) || (status.mode & MODE_TYPE) != MODE_REGULAR)
-        return;
-    uint32_t mode = kernel_mode_without_privs(status.mode);
-    if (ops->chmod && mode != (status.mode & 07777) && !kernel_cred_capable(caller(), KERNEL_CAP_FSETID))
-        (void)ops->chmod(resource->metadata, mode);
-    if (ops->xattr) (void)ops->xattr(resource->metadata, KXATTR_REMOVE, KERNEL_FCAPS_XATTR, NULL, 0, 0);
 }
 
 static int64_t sys_ftruncate(KernelFiles *files, const uint64_t args[6]) {
@@ -2352,6 +2397,9 @@ static int64_t fcntl_pipe_capacity(const GuestFdResource *resource, int resize, 
     return resource->ops->pipe_capacity(resource->metadata, capacity);
 }
 
+// Whether the file has no fasync operation, so that O_ASYNC is never set on it (KernelFileOps.no_fasync).
+static int no_fasync(const GuestFdResource *resource) { return resource->ops && resource->ops->no_fasync; }
+
 // File-level fcntl commands. core/syscall.c handles descriptor duplication and FD flags.
 static int64_t sys_fcntl(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
     enum { GETFL = 3, SETFL = 4, SETPIPE_SZ = 1031, GETPIPE_SZ = 1032 };
@@ -2373,9 +2421,12 @@ static int64_t sys_fcntl(KernelFiles *files, const GuestMemory *memory, const ui
     switch (args[1]) {
     case SETFL: {
         unsigned changeable = KOPEN_APPEND | KOPEN_NONBLOCK | KOPEN_FASYNC | KOPEN_DIRECT | KOPEN_NOATIME;
-        // O_ASYNC: signal-driven I/O (core/fd/fasync.h), which the file's own flags need not keep.
+        // O_ASYNC: signal-driven I/O (core/fd/fasync.h), which the file's own flags need not keep;
+        // never set on a file without it (KernelFileOps.no_fasync), as Linux's setfl ignores it.
         int async = (args[2] & KOPEN_FASYNC) != 0;
-        if (kernel_current) {
+        if (no_fasync(resource)) {
+            changeable &= ~(unsigned)KOPEN_FASYNC;
+        } else if (kernel_current) {
             int error = kernel_fasync_set(kernel_current, files->table, fd, async);
             if (error) return error;
         }
@@ -2507,6 +2558,8 @@ static int64_t sys_ioctl(KernelFiles *files, const GuestMemory *memory, const ui
     case KERNEL_FIOASYNC: { // O_ASYNC, as fcntl's F_SETFL sets it (nginx's channels to its workers)
         int32_t enable;
         if (get(memory, args[2], &enable, sizeof(enable))) return -LINUX_EFAULT;
+        // A file without fasync never has O_ASYNC: setting it is ENOTTY (Linux's ioctl_fioasync).
+        if (no_fasync(resource)) return enable ? -LINUX_ENOTTY : 0;
         if (kernel_current) {
             int error = kernel_fasync_set(kernel_current, files->table, fd, enable != 0);
             if (error) return error;
@@ -2683,10 +2736,20 @@ static int xattr_name(const GuestMemory *memory, uint64_t address, char *out) {
     return error;
 }
 
+// A setxattr or removexattr of security.capability on the file with stat `status`: CAP_SETFCAP
+// over it, and a set's value as the file system keeps it (kernel_cred_file_caps_set).
+static int fcaps_write(KernelFileCall op, const KernelStat *status, unsigned char *value, size_t *size) {
+    return op == KFILE_SETXATTR ? kernel_cred_file_caps_set(kernel_current, status, value, size)
+                                : kernel_cred_file_caps_remove(kernel_current, status);
+}
+
 // An attribute call on the file args[0] names (a descriptor, or a path with args[5]), with its
 // name and value or list already in core's memory (`buffer`, `size`).
+// `fcaps`: the call is on security.capability, whose set or removal asks CAP_SETFCAP over the file
+// and rewrites a set's value (which has room for KERNEL_FCAPS_MAX) as the file system is to keep it
+// (kernel_cred_file_caps_set), once the file is found and before it is changed.
 static int64_t xattr_at(KernelFiles *files, const GuestMemory *memory, KernelFileCall op, const uint64_t args[6],
-                        const char *name, unsigned char *buffer, size_t size) {
+                        const char *name, unsigned char *buffer, size_t size, int fcaps) {
     int64_t result;
     const int writing = op == KFILE_SETXATTR || op == KFILE_REMOVEXATTR;
     const int restricted = writing && sandbox_named_path_access(KERNEL_DARWIN_SANDBOX_WRITE_XATTR, NULL, 0, name);
@@ -2704,6 +2767,11 @@ static int64_t xattr_at(KernelFiles *files, const GuestMemory *memory, KernelFil
                                                          : KERNEL_DARWIN_SANDBOX_READ_XATTR, file, NULL, name);
         if (!result && restricted_acl)
             result = sandbox_open_file_access(files, KERNEL_DARWIN_SANDBOX_WRITE_ACL, file, NULL, NULL);
+        if (!result && fcaps && writing && file->ops && file->ops->xattr) {
+            KernelStat status;
+            result = stat_resource(file, &status);
+            if (!result) result = fcaps_write(op, &status, buffer, &size);
+        }
         if (result) return result;
         if (file->ops && file->ops->xattr) {
             KernelXattrOperation operation = op == KFILE_SETXATTR ? KXATTR_SET : op == KFILE_GETXATTR ? KXATTR_GET
@@ -2724,6 +2792,15 @@ static int64_t xattr_at(KernelFiles *files, const GuestMemory *memory, KernelFil
     }
     const KernelFsOps *ops = path.mount->ops;
     void *fs = path.mount->fs;
+    if (fcaps && writing && !read_only(&path)) {
+        KernelStat status;
+        error = stat_resolved(&path, nofollow, &status);
+        if (!error) error = fcaps_write(op, &status, buffer, &size);
+        if (error) {
+            kernel_path_release(&path);
+            return error;
+        }
+    }
     result = -LINUX_EOPNOTSUPP;
     switch (op) {
     case KFILE_SETXATTR:
@@ -2745,59 +2822,29 @@ static int64_t xattr_at(KernelFiles *files, const GuestMemory *memory, KernelFil
     return result;
 }
 
-// security.capability (core/task/cred.h), as Linux's commoncap does it around every file system:
-// a value is taken only from a caller with CAP_SETFCAP, revision 2 or 3, and kept with its root id
-// canonical (cap_convert_nscap): revision 2 as it is from the initial user namespace, otherwise
-// revision 3 with the root id the caller named (0 for revision 2) seen from the initial one. Read
-// back (cap_inode_getsecurity), a revision 3 value whose root id is the reader's root reads as
-// revision 2, one whose root id the reader sees as another id with that id, and one the reader
-// cannot see as stored. Removing it takes CAP_SETFCAP too (cap_inode_removexattr).
-static int fcaps_convert_set(unsigned char *value, size_t *size) {
-    if (!kernel_cred_capable(caller(), KERNEL_CAP_SETFCAP)) return -LINUX_EPERM;
-    KernelFileCaps caps;
-    if (kernel_fcaps_decode(value, *size, &caps)) return -LINUX_EINVAL;
-    KernelTask *task = kernel_current;
-    int namespaced = task && kernel_task_cred(task)->user_namespace;
-    if (*size == KERNEL_FCAPS_SIZE_V2 && !namespaced) return 0;
-    uint32_t rootid = task ? kernel_cred_canonical_id(task, KERNEL_UID_MAP, caps.rootid) : caps.rootid;
-    if (rootid == UINT32_MAX) return -LINUX_EINVAL;
-    *size = kernel_fcaps_encode(&caps, 0, rootid, value);
-    return 0;
-}
-
-static size_t fcaps_convert_get(unsigned char *value, size_t size) {
-    KernelFileCaps caps;
-    if (kernel_fcaps_decode(value, size, &caps) || size != KERNEL_FCAPS_SIZE_V3) return size;
-    KernelTask *task = kernel_current;
-    uint32_t root = task ? kernel_cred_canonical_id(task, KERNEL_UID_MAP, 0) : 0;
-    if (caps.rootid == root) return kernel_fcaps_encode(&caps, 1, 0, value);
-    uint32_t seen = task ? kernel_cred_guest_id(task, KERNEL_UID_MAP, caps.rootid) : caps.rootid;
-    if (seen == KERNEL_OVERFLOW_ID && kernel_cred_canonical_id(task, KERNEL_UID_MAP, seen) != caps.rootid)
-        return size; // not an id of the reader's namespace
-    return kernel_fcaps_encode(&caps, 0, seen, value);
-}
-
+// security.capability (core/task/cred.h), as Linux's commoncap does it around every file system,
+// with the rules of core/task/sys_cred.h: a value is taken only from a caller with CAP_SETFCAP over
+// the file, revision 2 or 3, and kept with its root id canonical (cap_convert_nscap); read back as
+// the reader sees it (cap_inode_getsecurity); removing it takes CAP_SETFCAP too
+// (cap_inode_removexattr).
 static int64_t fcaps_xattr(KernelFiles *files, const GuestMemory *memory, KernelFileCall op, const uint64_t args[6],
                            unsigned char *buffer, size_t size) {
-    if (op == KFILE_REMOVEXATTR)
-        return kernel_cred_capable(caller(), KERNEL_CAP_SETFCAP)
-                   ? xattr_at(files, memory, op, args, KERNEL_FCAPS_XATTR, buffer, size) : -LINUX_EPERM;
+    if (op == KFILE_REMOVEXATTR) return xattr_at(files, memory, op, args, KERNEL_FCAPS_XATTR, buffer, size, 1);
+    unsigned char value[KERNEL_FCAPS_MAX];
     if (op == KFILE_SETXATTR) {
-        unsigned char value[KERNEL_FCAPS_MAX];
-        if (size > sizeof(value)) return -LINUX_EINVAL;
+        if (size != KERNEL_FCAPS_SIZE_V2 && size != KERNEL_FCAPS_SIZE_V3) return -LINUX_EINVAL;
         memcpy(value, buffer, size);
-        int error = fcaps_convert_set(value, &size);
-        return error ? error : xattr_at(files, memory, op, args, KERNEL_FCAPS_XATTR, value, size);
+        return xattr_at(files, memory, op, args, KERNEL_FCAPS_XATTR, value, size, 1);
     }
     // Read whole, converted, then as much as the caller asked for.
-    unsigned char value[KERNEL_FCAPS_MAX];
-    int64_t got = xattr_at(files, memory, op, args, KERNEL_FCAPS_XATTR, value, sizeof(value));
+    int64_t got = xattr_at(files, memory, op, args, KERNEL_FCAPS_XATTR, value, sizeof(value), 1);
     if (got == -LINUX_ERANGE) got = -LINUX_EINVAL; // a stored value longer than any revision
     if (got < 0) return got;
-    size_t length = fcaps_convert_get(value, (size_t)got);
-    if (size && length > size) return -LINUX_ERANGE;
-    if (size) memcpy(buffer, value, length);
-    return (int64_t)length;
+    int64_t length = kernel_cred_file_caps_get(kernel_current, value, (size_t)got);
+    if (length < 0) return length;
+    if (size && (size_t)length > size) return -LINUX_ERANGE;
+    if (size) memcpy(buffer, value, (size_t)length);
+    return length;
 }
 
 static int64_t sys_xattr(KernelFiles *files, const GuestMemory *memory, KernelFileCall op, const uint64_t args[6]) {
@@ -2828,7 +2875,7 @@ static int64_t sys_xattr(KernelFiles *files, const GuestMemory *memory, KernelFi
         return -LINUX_EPERM;
     }
     int64_t result = !strcmp(name, KERNEL_FCAPS_XATTR) ? fcaps_xattr(files, memory, op, args, buffer, size)
-                                                        : xattr_at(files, memory, op, args, name, buffer, size);
+                                                        : xattr_at(files, memory, op, args, name, buffer, size, 0);
     if (result > 0 && size && (op == KFILE_GETXATTR || op == KFILE_LISTXATTR)) {
         if ((size_t)result > size) result = -LINUX_ERANGE;
         else if (put(memory, address, buffer, (size_t)result)) result = -LINUX_EFAULT;
@@ -3101,7 +3148,7 @@ static int64_t sys_sendfile(KernelFiles *files, const GuestMemory *memory, const
     if (out_flags < 0) result = out_flags;
     else if ((out_flags & KOPEN_ACCMODE) == KOPEN_RDONLY) result = -LINUX_EBADF;
     else if (out_flags & KOPEN_APPEND) result = -LINUX_EINVAL;
-    else if ((result = kernel_file_positioned_error(in, 0))) result = result == -LINUX_EBADF ? result : -LINUX_EINVAL;
+    else if ((result = kernel_file_positioned_error(in_file, 0))) result = result == -LINUX_EBADF ? result : -LINUX_EINVAL;
     else if ((int64_t)args[3] < 0) result = -LINUX_EINVAL; // rw_verify_area
     else result = copy_offset(memory, args[2], &offset, -LINUX_EINVAL);
     // A directory has nothing to splice from (no splice_read): EINVAL, not read's EISDIR.
@@ -3414,6 +3461,7 @@ int64_t kernel_files_transfer(KernelFiles *files, GuestFileDescription *file, co
     // A background group's read or write on its terminal (core/task/sys_process.h, "Terminals").
     int error = kernel_terminal_access(kernel_current, &resource, writing ? KERNEL_TERMINAL_WRITE : KERNEL_TERMINAL_READ);
     if (error) return error;
+    if (writing && any_bytes(vectors, count)) remove_privs_once(file);
     int atomic = guest_file_atomic_position(file) & KERNEL_POSITION_ATOMIC;
     if (atomic) guest_file_position_lock(file);
     int64_t result = transfer_at_position(files, resource, memory, vectors, count, writing, scalar);
@@ -3486,17 +3534,14 @@ int kernel_file_stat(const GuestFileDescription *file, KernelStat *out) {
     return resource ? stat_resource(resource, out) : -LINUX_EBADF;
 }
 
-int kernel_file_caps(const GuestFileDescription *file, KernelFileCaps *out) {
+int64_t kernel_file_caps_value(const GuestFileDescription *file, unsigned char value[KERNEL_FCAPS_MAX]) {
     const GuestFdResource *resource = guest_file_resource(file);
     if (!resource || !resource->ops) return -LINUX_EBADF;
-    unsigned char value[KERNEL_FCAPS_MAX];
-    int64_t size = resource->ops->getxattr
-                       ? resource->ops->getxattr(resource->metadata, KERNEL_FCAPS_XATTR, value, sizeof(value))
-                   : resource->ops->xattr
-                       ? resource->ops->xattr(resource->metadata, KXATTR_GET, KERNEL_FCAPS_XATTR, value, sizeof(value), 0)
-                       : -LINUX_ENODATA;
-    if (size < 0) return (int)size;
-    return kernel_fcaps_decode(value, (size_t)size, out);
+    return resource->ops->getxattr
+               ? resource->ops->getxattr(resource->metadata, KERNEL_FCAPS_XATTR, value, KERNEL_FCAPS_MAX)
+           : resource->ops->xattr
+               ? resource->ops->xattr(resource->metadata, KXATTR_GET, KERNEL_FCAPS_XATTR, value, KERNEL_FCAPS_MAX, 0)
+               : -LINUX_ENODATA;
 }
 
 int kernel_file_load(GuestFileDescription *file, KernelFileBytes *bytes) {

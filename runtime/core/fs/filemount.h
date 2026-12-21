@@ -6,7 +6,10 @@
 // a sandboxed worker's program interpreter.
 //
 // Each open opens the file anew through the host (`open`), so every open has an open file
-// description of its own. Below the file there is nothing: any longer path is ENOTDIR.
+// description of its own. Below the file there is nothing: any longer path is ENOTDIR. A file the
+// mount's `open` generates (kernel_blob_open, core/fs/kernfs.h: /etc/hosts and the other identity
+// files, the GPU's manifests) is the mount's: its description travels to another process
+// (SCM_RIGHTS, exec) as a generated file of /proc does (KernelFsOps.owns, .adopt_description).
 
 #include "core/fs/fs.h"
 

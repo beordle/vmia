@@ -81,10 +81,12 @@ int32_t kernel_vfork_parent_tid(const KernelProcess *process);
 // which kernel_vfork_join hands back. The thread goes on as the child: its stack and TLS are the
 // caller's to set. 0 or -ENOMEM, with nothing left to release.
 int kernel_vfork_start(KernelTask *task, KernelVforkChild *child, uint64_t flags, void *saved);
-// Give a child its own FD slots before exec closes FD_CLOEXEC descriptors, or while installing
-// its file state after a native fork. Returns the previously shared table, if any, for rollback
-// when exec handoff preparation fails. The descriptions keep their existing identity.
-GuestFdTable *kernel_vfork_unshare_files(KernelVforkChild *child);
+// Give a child its own FD slots before exec closes FD_CLOEXEC descriptors, or before a host fork
+// that makes a process of it (the copy is made where a failure can still be the call's). *shared
+// is the previously shared table, if any (NULL when the child had its own already), for rollback
+// (kernel_vfork_rejoin_files). The descriptions keep their existing identity. 0, or -ENOMEM with
+// the child still on the shared table.
+int kernel_vfork_unshare_files(KernelVforkChild *child, GuestFdTable **shared);
 void kernel_vfork_rejoin_files(KernelVforkChild *child, GuestFdTable *shared);
 
 // The signal whose default action ended the child `process` (core/task/sys_signal.c delivers it), 0

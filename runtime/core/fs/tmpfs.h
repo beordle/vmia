@@ -271,6 +271,17 @@ int kernel_tmpfs_is_darwin_shm(const GuestFdResource *resource);
 // errno.
 int kernel_tmpfs_text_create(struct Instance *instance, const void *text, size_t size, unsigned flags,
                              int64_t offset, GuestFdResource *out, KernelObjectId *id);
+// Such a text, `resource`, written again from byte `at` with `size` bytes of `text` (no further than
+// it reaches: its size stays), at once for every reader (a read of it whole sees the old bytes or
+// the new). 0 or a negative errno.
+int kernel_tmpfs_text_write(const GuestFdResource *resource, size_t at, const void *text, size_t size);
+// Its description's offset and the count the text holds at byte `at` (a uint64_t of the host's), read
+// together, at once for every process that holds the description. 0 or a negative errno.
+int kernel_tmpfs_text_mark(const GuestFdResource *resource, size_t at, int64_t *offset, uint64_t *count);
+// Its description's offset becomes `next` if it is still *offset and the count at `at` still *count,
+// and a move from offset 0 raises the count by one in the same step (*count: the new count): 1; 0
+// with both as they are now; or a negative errno.
+int kernel_tmpfs_text_move(const GuestFdResource *resource, size_t at, int64_t *offset, uint64_t *count, int64_t next);
 // ---- System V shared memory (core/ipc/sysvipc.h) ------------------------------------------------
 //
 // A segment's bytes are an unnamed regular file of the instance's "/dev/shm" store (Linux's shm is

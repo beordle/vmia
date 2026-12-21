@@ -5,9 +5,11 @@
 #include "x86_64_internal.h"
 #include "gdb_rsp.h"
 #include "../../abi/guest_abi.h"
+#include "../../abi/x86_64/user_desc.h"
 #include "../../arch/x86_64/decode.h"
 #include "../../arch/x86_64/insn_isa.h"
 #include "../../arch/x86_64/store_decode.h"
+#include "core/linux_errno.h"
 #include "core/task/clock.h"
 #include "core/task/exec_hooks.h"
 #include "core/task/task.h"
@@ -645,6 +647,27 @@ X86ShadowSpace *x86_shadow_init_why(const X86ShadowHost *host, const char **why)
         xsave_mask &= 7;
         if (with.policy.actions[X86_INSN_XGETBV] == X86_INSN_RUN) with.policy.actions[X86_INSN_XGETBV] = X86_INSN_EMULATE;
     }
+    // --debug shadow-banks=COUNT[:BYTES], for tests: at most COUNT banks of the engine's own (the
+    // shared banks are the instance's, and not counted; at least 2), each with at
+    // most BYTES of code, so that a test runs out of code space soon. Its format is checked as it
+    // is set (core/util/debug_options.h); its range here, before the engine's records are taken.
+    size_t bank_limit = X86_MAX_BANKS, bank_code_limit = X86_BANK_BYTES;
+    const char *limit = debug_option("shadow-banks");
+    if (limit) {
+        char *end;
+        unsigned long long count = strtoull(limit, &end, 10);
+        unsigned long long bytes = *end == ':' ? strtoull(end + 1, NULL, 0) : bank_code_limit;
+        if (count < 2 || count > X86_MAX_BANKS || bytes < X86_BANK_HEADER_BYTES + X86_MAX_BLOCK_BYTES ||
+            bytes > X86_BANK_BYTES) {
+            _Static_assert(X86_MAX_BANKS == 256 && X86_BANK_HEADER_BYTES + X86_MAX_BLOCK_BYTES == 16528 &&
+                               X86_BANK_BYTES == 64u << 20,
+                           "the numbers the message says");
+            *why = "--debug shadow-banks: COUNT is from 2 to 256, and BYTES from 16528 to 64 MiB";
+            return NULL;
+        }
+        bank_limit = (size_t)count;
+        bank_code_limit = (size_t)bytes;
+    }
     // The engine's records are zero as the host hands them out: what is not set here stays so,
     // untouched until used.
     X86ShadowSpace *engine = with.allocate_tables(sizeof(X86ShadowSpace));
@@ -657,21 +680,9 @@ X86ShadowSpace *x86_shadow_init_why(const X86ShadowHost *host, const char **why)
                                          : !(host_xsave && cpu->xsave_emulated) &&
                                                (cpu->model.words[GUEST_CPU_X86_XSAVE] & XSAVEOPT) != 0;
     engine->emulate_xsave = emulate_xsave;
-    engine->bank_limit = X86_MAX_BANKS;
-    engine->bank_code_limit = X86_BANK_BYTES;
+    engine->bank_limit = bank_limit;
+    engine->bank_code_limit = bank_code_limit;
     engine->epoch = 1;
-    // --debug shadow-banks=COUNT[:BYTES], for tests: at most COUNT banks of the engine's own (the
-    // shared banks are the instance's, and not counted; at least 2), each with at
-    // most BYTES of code, so that a test runs out of code space soon.
-    const char *limit = debug_option("shadow-banks");
-    if (limit && *limit) {
-        char *end;
-        unsigned long count = strtoul(limit, &end, 0);
-        if (count >= 2 && count < X86_MAX_BANKS) engine->bank_limit = count;
-        unsigned long bytes = *end == ':' ? strtoul(end + 1, NULL, 0) : 0;
-        if (bytes >= X86_BANK_HEADER_BYTES + X86_MAX_BLOCK_BYTES && bytes < X86_BANK_BYTES)
-            engine->bank_code_limit = bytes;
-    }
     engine->host = with;
     ShadowCodeSpaceConfig spaces = {
         .commit = commit_space,
@@ -716,6 +727,14 @@ X86ShadowSpace *x86_shadow_init_why(const X86ShadowHost *host, const char **why)
         return NULL;
     }
     return engine;
+}
+
+void x86_shadow_thread_ia32(X86ThreadState *state) {
+    state->segment_selectors[0] = X86_USER_DS;
+    state->segment_selectors[1] = X86_USER32_CS;
+    state->segment_selectors[2] = X86_USER_DS;
+    state->segment_selectors[3] = X86_USER_DS;
+    state->segment_selectors[4] = state->segment_selectors[5] = 0;
 }
 
 void x86_shadow_thread_init(X86ShadowSpace *engine, X86ThreadState *state, void *dispatch_sp, uint64_t rip,
@@ -1280,7 +1299,7 @@ static int hybrid_decode_page_from(X86ShadowSpace *engine, const unsigned char *
             continue;
         }
         X86Decoded d;
-        if (x86_decode(bytes + pos, max_scan - pos, &d)) return 0;
+        if (x86_decode_as(bytes + pos, max_scan - pos, &d, x86_shadow_decode_mode(&engine->host, 0))) return 0;
         if (d.has_gs || (d.has_fs && !engine->host.hybrid_enter_tramp)) {
             ++engine->stats.hybrid_fs_rejects;
             return 0;
@@ -1332,6 +1351,13 @@ static int hybrid_scan_page_bytes(X86ShadowSpace *engine, const unsigned char *b
 }
 
 static int hybrid_check_page_locked(X86ShadowSpace *engine, uint64_t page, uint64_t guest_rip) {
+    // Native guest code is code below hybrid_arena_end: the host's signal shells switch FS back to
+    // the worker's for a PC there (above it, only for an instruction fetch's fault), its system
+    // call filter traps only calls from there, and x86_shadow_steer knows a native thread by it.
+    // A page above (a guest may map one at an address of its own: Wine maps a Windows program's
+    // image at 0x7ff7xxxxxxxx) stays in shadow: there a kick or a fault would reach the worker's
+    // handlers with the guest's FS, which then find no guest thread (refactor/44-hybrid-native.md).
+    if (page >= engine->host.hybrid_arena_end) return 0;
     HybridPage **slot = hybrid_page_slot(engine, page);
     if (*slot) return (*slot)->state == HYBRID_STATE_NATIVE;
     if (!guest_memory_region_near(engine->host.memory, page, &engine->last_region)) return 0;
@@ -1708,21 +1734,44 @@ static X86Block *translate_locked(X86ShadowSpace *engine, X86ThreadState *state,
     // An instruction restarted after it wrote the code after it in its block: it runs alone, once.
     int single = state->single_rip == guest_rip;
     if (single) state->single_rip = 0, transient = 1;
+    // A first instruction that goes on past its region's end, into another that may be executed
+    // (a mapping of other permissions, which Linux keeps apart): the translator takes it from a
+    // copy of the bytes the CPU would fetch there, alone and transient (one that ends within its
+    // region is translated as any other, the block ending before the one that does not). Where
+    // those bytes end before the instruction does, the translation raises the page fault there
+    // (X86_SYSTEM_FETCH, which translates it again alone when the memory after it became
+    // executable since).
+    unsigned char across[X86_LONGEST_INSN];
+    size_t across_bytes = 0;
+    if (!shared && avail < X86_LONGEST_INSN) {
+        size_t reach = guest_memory_prefix(engine->host.memory, (GuestAddress){start}, sizeof(across), GUEST_EXEC);
+        if (reach > avail) {
+            guest_memory_read(engine->host.memory, start, across, reach);
+            X86Decoded first;
+            if ((x86_rip_compat(guest_rip) ? x86_decode_compat : x86_decode)(across, avail, &first) == X86_DECODE_CUT) {
+                across_bytes = reach;
+                single = transient = 1;
+            }
+        }
+    }
     X86CodeSpace *space = shared ? &state->shared_space : &state->space;
     size_t bank_idx = space->bank;
     X86TranslateRequest req = block_request(engine, bank_idx, space->code, guest_rip, avail, immutable, checked);
+    if (across_bytes) req.bytes = across, req.max_bytes = across_bytes;
     req.single_instruction = single;
     req.step = single && (state->guest_tf || state->guest_ac);
     req.cell_top = space->cells + share_shift(engine, bank_idx);
     req.max_code_bytes = space->code_end - space->code;
     unsigned char source[X86_CHECK_MAX_GUEST_BYTES];
+    // The bytes it is translated from, a copy for a checked page: those of the request, the copy
+    // across into the next region included, whose block checks them all.
     if (checked) {
-        req.max_bytes = avail < sizeof(source) ? avail : sizeof(source);
+        if (req.max_bytes > sizeof(source)) req.max_bytes = sizeof(source);
         memcpy(source, req.bytes, req.max_bytes);
         req.bytes = source;
     }
     ShadowTranslation self;
-    shadow_translation_begin(&engine->translations, &self, guest_rip, start, start + avail);
+    shadow_translation_begin(&engine->translations, &self, guest_rip, start, start + (across_bytes ? across_bytes : avail));
     kernel_mutex_unlock(&engine->lock);
     X86TranslateResult res = {0};
     int bad = x86_64_translate_block(&req, &res);
@@ -2508,12 +2557,22 @@ static void share_link_locked(X86ShadowSpace *engine, uintptr_t patch_site, cons
 // as it changed it, and nothing in the region table says so: the child, which would scan its images
 // anew, shares nothing until its next program. The engines' locks: the parent's, then the child's,
 // which no thread of the child can want yet.
+// Copies `parent`'s LDT into `child`'s (Linux's ldt_dup_context), under both locks.
+static void copy_ldt_locked(X86ShadowSpace *child, const X86ShadowSpace *parent) {
+    if (!parent->ldt) return;
+    if (!child->ldt) child->ldt = calloc(X86_LDT_ENTRIES, sizeof(uint64_t));
+    if (!child->ldt) return; // as a fork child's LDT when Linux cannot allocate it: none
+    memcpy(child->ldt, parent->ldt, X86_LDT_ENTRIES * sizeof(uint64_t));
+    child->ldt_entries = parent->ldt_entries;
+}
+
 void x86_shadow_fork_space(X86ShadowSpace *child, X86ShadowSpace *parent) {
     if (child == parent) return;
     lock_engine(parent);
     lock_engine(child);
     // Its counts are its parent's until the fork, as a host fork's child's are.
     set_counts(child, &parent->stats);
+    copy_ldt_locked(child, parent);
     if (!child->share.count) {
         kernel_mutex_unlock(&child->lock);
         kernel_mutex_unlock(&parent->lock);
@@ -2577,10 +2636,7 @@ enum {
 
 // Whether guest memory at `address` is mapped at all.
 static int guest_mapped(X86ShadowSpace *engine, uint64_t address) {
-    const GuestMemory *memory = engine->host.memory;
-    for (size_t i = 0; i < memory->region_count; ++i)
-        if (address - guest_region_at(memory, i)->start.value < guest_region_at(memory, i)->size) return 1;
-    return 0;
+    return guest_region_find(engine->host.memory, address) != NULL;
 }
 
 // Hands a synchronous signal of the guest instruction at state->saved_rip, whose registers the
@@ -2887,12 +2943,13 @@ static uintptr_t continue_learning(X86ShadowSpace *engine, X86ThreadState *state
         ++engine->stats.lookups;
         if (engine->host.safe_point && !find_block(engine, rip) &&
             !exec_region(engine, rip, &avail, &permissions)) {
-            int mapped = guest_mapped(engine, state->saved_rip);
+            int access = guest_memory_access_at(engine->host.memory, state->saved_rip);
             x86_shadow_unlock(engine);
-            // A page fault of the instruction fetch: user mode, I/D, present when mapped.
+            // A page fault of the instruction fetch: user mode, I/D, present for a mapping the guest
+            // may access somehow (x86_cpu_fetch_fault says why).
             raise_guest_signal(engine, state, (X86ShadowSignal){
-                .signal = LINUX_SIGSEGV, .code = mapped ? LINUX_SEGV_ACCERR : LINUX_SEGV_MAPERR,
-                .address = state->saved_rip, .has_trap = 1, .trapno = 14, .error = 0x14u | (mapped ? 1u : 0)});
+                .signal = LINUX_SIGSEGV, .code = access < 0 ? LINUX_SEGV_MAPERR : LINUX_SEGV_ACCERR,
+                .address = state->saved_rip, .has_trap = 1, .trapno = 14, .error = 0x14u | (access > 0 ? 1u : 0)});
             patch_site = learn_jump = 0; // the thread continues in its handler now
             continue;
         }
@@ -2952,6 +3009,8 @@ uintptr_t x86_64_shadow_handle_trap(X86ThreadState *state, uint64_t guest_rip, u
     }
     if (x86_trap_class(info) == X86_TRAP_SYSTEM) {
         x86_shadow_system(state, guest_rip, info);
+        // int $0x80 that the host answers: its system call, as SYSCALL's (the vector state is saved).
+        if (state->ia32_call) return x86_shadow_host_syscall(state, state->saved_rip);
         return continue_at(engine, state, 0);
     }
     if (x86_insn_emulate(&engine->host.policy, &engine->host.insn, info, state)) {
@@ -3057,10 +3116,31 @@ int x86_shadow_steer(X86ThreadState *state, GuestContext *regs) {
     return 1;
 }
 
+// The dispatcher's return into translated code faulted while it staged its target below the
+// guest's red zone (shadow_entry.S, restore_stage): Linux promises the guest nothing there, and
+// a thread that unmapped its own stack to exit has nothing there. The return is finished here
+// as the rest of it would have: the guest's rax, rbx and rsp from the state, and the target.
+static int finish_restore(X86ThreadState *state, GuestContext *regs) {
+    uintptr_t pc = regs->rip;
+    if (pc < (uintptr_t)x86_64_shadow_restore_stage || pc >= (uintptr_t)x86_64_shadow_restore_staged ||
+        regs->rbx != (uintptr_t)state)
+        return 0;
+    regs->rax = state->saved_rax;
+    regs->rbx = state->saved_rbx;
+    regs->rsp = state->saved_rsp;
+    regs->rip = state->scratch[3];
+    return 1;
+}
+
 int x86_shadow_catch_fault(X86ThreadState *state, GuestContext *regs, const X86ShadowSignal *signal) {
     X86ShadowSpace *engine = state->engine;
     uintptr_t pc = regs->rip;
-    if (!engine || !engine->host.safe_point || (!in_bank(engine, pc) && !(engine->host.protect_exec && pc < engine->host.hybrid_arena_end)))
+    if (signal->signal == LINUX_SIGSEGV && finish_restore(state, regs)) return 1;
+    // Native guest code: below the arena, or wherever the host's signal shell took the thread from
+    // native code (an instruction fetch's PC is its target's, which may be above the arena).
+    int native = engine && engine->host.protect_exec &&
+                 (pc < engine->host.hybrid_arena_end || state->in_native_fs == X86_NATIVE_FS_SIGNAL);
+    if (!engine || !engine->host.safe_point || (!in_bank(engine, pc) && !native))
         return 0;
     state->fault_pc = pc;
     state->fault_signal = signal->signal;
@@ -3471,13 +3551,9 @@ static void trace_fault(X86ShadowSpace *engine, const X86ThreadState *state, uin
     x86_shadow_lock(engine);
     int watch = shadow_watch_page_state(&engine->watch, page), watched = watch == 1, released = watch == 2;
     const GuestMemory *memory = engine->host.memory;
-    unsigned permissions = 0;
-    int mapped = 0;
-    for (size_t i = 0; i < memory->region_count && !mapped; ++i)
-        if (signal->address - guest_region_at(memory, i)->start.value < guest_region_at(memory, i)->size) {
-            mapped = 1;
-            permissions = guest_region_at(memory, i)->permissions;
-        }
+    const GuestRegion *holder = guest_region_find(memory, signal->address);
+    int mapped = holder != NULL;
+    unsigned permissions = holder ? holder->permissions : 0;
     x86_shadow_unlock(engine);
     fprintf(stderr,
             "vmia-x86-shadow: fault: signal %d code %d address %#llx at host PC %#llx, guest RIP %#llx%s; "
@@ -3711,7 +3787,7 @@ static void window_fault_address(X86ShadowSpace *engine, X86ThreadState *state, 
     if (length) guest_memory_read(memory, state->saved_rip, raw, length);
     if (engine->host.unlock_memory) engine->host.unlock_memory(engine->host.context);
     X86Decoded d;
-    if (!length || x86_decode(raw, length, &d)) return;
+    if (!length || x86_decode_as(raw, length, &d, x86_shadow_decode_mode(&engine->host, 0))) return;
     uint64_t address;
     if (!implicit_operand_address(engine, &d, raw, state, &address)) {
         if (!d.has_modrm || (d.modrm >> 6) == 3) return;
@@ -3769,10 +3845,10 @@ uintptr_t x86_64_shadow_safe_point(X86ThreadState *state) {
             signal.address = guest_window_guest(&engine->host.window, (uintptr_t)signal.address);
         if (by_delta && signal.signal == LINUX_SIGSEGV && signal.precise && !signal.after)
             window_fault_address(engine, state, &signal);
-        // In a guest window, what the guest has not mapped is the window's reservation, which the host
-        // reports as protected: Linux reports it as not mapped.
-        if (guest_window_active(&engine->host.window) && signal.signal == LINUX_SIGSEGV &&
-            signal.code == LINUX_SEGV_ACCERR) {
+        // What the guest has not mapped, the host may have: a guest window's reservation, or the
+        // worker's own memory above the arena, where native guest code can jump. The host reports
+        // it as protected; Linux reports it as not mapped.
+        if (signal.signal == LINUX_SIGSEGV && signal.code == LINUX_SEGV_ACCERR) {
             if (engine->host.lock_memory) engine->host.lock_memory(engine->host.context);
             int mapped = guest_mapped(engine, signal.address);
             if (engine->host.unlock_memory) engine->host.unlock_memory(engine->host.context);
@@ -3836,9 +3912,10 @@ enum { HOLDS_CODE = 1, HOLDS_FIXED_CODE = 2 };
 static unsigned holds_code(X86ShadowSpace *engine, uint64_t start, size_t size) {
     const GuestMemory *memory = engine->host.memory;
     unsigned holds = 0;
-    for (size_t i = 0; i < memory->region_count; ++i) {
-        const GuestRegion *r = guest_region_at(memory, i);
-        if ((r->permissions & GUEST_EXEC) && r->start.value < start + size && start < r->start.value + r->size) {
+    uint64_t end = start + size < start ? UINT64_MAX : start + size;
+    for (const GuestRegion *r = guest_region_overlapping(memory, start, end, NULL); r;
+         r = guest_region_overlapping(memory, start, end, r)) {
+        if (r->permissions & GUEST_EXEC) {
             holds |= HOLDS_CODE;
             if (!(r->permissions & (GUEST_WRITE | GUEST_SHARED))) return HOLDS_CODE | HOLDS_FIXED_CODE;
         }
@@ -3942,6 +4019,83 @@ void x86_shadow_reset_all(X86ShadowSpace *engine) {
     lock_engine(engine);
     reset_all_locked(engine);
     kernel_mutex_unlock(&engine->lock);
+}
+
+void x86_shadow_exec(X86ShadowSpace *engine) {
+    lock_engine(engine);
+    reset_all_locked(engine);
+    // The table stays allocated for the next program; it starts with no entries.
+    if (engine->ldt) memset(engine->ldt, 0, (size_t)engine->ldt_entries * sizeof(uint64_t));
+    engine->ldt_entries = 0;
+    kernel_mutex_unlock(&engine->lock);
+}
+
+// ---- The local descriptor table (modify_ldt) ----------------------------------------------------
+//
+// Descriptors as Linux's fill_ldt makes them from a user_desc: base and limit split as the CPU
+// reads them, type (read_exec_only ^ 1) << 1 | contents << 2 | accessed, S, DPL 3, present
+// = !seg_not_present, AVL = useable (0 in the old mode), L = lm, D = seg_32bit, G = limit_in_pages.
+
+static uint64_t ldt_descriptor(const X86TlsDescriptor *desc, int old_mode) {
+    uint32_t base = desc->base, limit = desc->limit, flags = desc->flags;
+    uint32_t type = ((flags & X86_DESC_READ_EXEC_ONLY) ? 0u : 2u) | ((flags & X86_DESC_CONTENTS) >> 1 << 2) | 1u;
+    uint32_t low = (limit & 0xffffu) | (base & 0xffffu) << 16;
+    uint32_t high = ((base >> 16) & 0xffu) | type << 8 | 1u << 12 | 3u << 13 |
+                    (uint32_t)!(flags & X86_DESC_SEG_NOT_PRESENT) << 15 | ((limit >> 16) & 0xfu) << 16 |
+                    (uint32_t)(!old_mode && (flags & X86_DESC_USEABLE)) << 20 | (uint32_t)!!(flags & X86_DESC_LM) << 21 |
+                    (uint32_t)!!(flags & X86_DESC_SEG_32BIT) << 22 | (uint32_t)!!(flags & X86_DESC_LIMIT_IN_PAGES) << 23 |
+                    (base >> 24) << 24;
+    return low | (uint64_t)high << 32;
+}
+
+int x86_shadow_ldt_base(const X86ThreadState *state, unsigned index, uint64_t *base) {
+    const X86ShadowSpace *engine = state->engine;
+    const uint64_t *table = __atomic_load_n(&engine->ldt, __ATOMIC_ACQUIRE);
+    if (!table || index >= __atomic_load_n(&engine->ldt_entries, __ATOMIC_ACQUIRE)) return -1;
+    uint64_t d = __atomic_load_n(&table[index], __ATOMIC_RELAXED);
+    uint32_t type = (uint32_t)(d >> 40) & 0xfu, present = (uint32_t)(d >> 47) & 1u, s = (uint32_t)(d >> 44) & 1u,
+             dpl = (uint32_t)(d >> 45) & 3u;
+    // A data segment, or a code segment that can be read (type bit 3 code, bit 1 readable).
+    if (!present || !s || dpl != 3 || ((type & 8u) && !(type & 2u))) return -1;
+    *base = (uint32_t)(((d >> 16) & 0xffffffu) | ((d >> 56) & 0xffu) << 24);
+    return 0;
+}
+
+int64_t x86_shadow_modify_ldt(X86ThreadState *state, const X86TlsDescriptor *desc, int old_mode, void *bytes,
+                              size_t size) {
+    X86ShadowSpace *engine = state->engine;
+    lock_engine(engine);
+    if (!desc) { // read_ldt
+        size_t have = engine->ldt ? (size_t)engine->ldt_entries * sizeof(uint64_t) : 0;
+        if (have > size) have = size;
+        if (have) memcpy(bytes, engine->ldt, have);
+        kernel_mutex_unlock(&engine->lock);
+        return (int64_t)have;
+    }
+    uint32_t flags = desc->flags, contents = (flags & X86_DESC_CONTENTS) >> 1;
+    int64_t result = 0;
+    if (desc->entry < 0 || desc->entry >= X86_LDT_ENTRIES) result = -LINUX_EINVAL;
+    // Contents 3 is a non-conforming code segment, which only the new mode may write, not present.
+    else if (contents == 3 && (old_mode || !(flags & X86_DESC_SEG_NOT_PRESENT))) result = -LINUX_EINVAL;
+    if (!result && !engine->ldt) {
+        uint64_t *table = calloc(X86_LDT_ENTRIES, sizeof(uint64_t));
+        if (!table) result = -LINUX_ENOMEM;
+        else __atomic_store_n(&engine->ldt, table, __ATOMIC_RELEASE);
+    }
+    if (result) {
+        kernel_mutex_unlock(&engine->lock);
+        return result;
+    }
+    // LDT_empty, or an old-mode write of base and limit 0: the entry is cleared.
+    int empty = (old_mode && !desc->base && !desc->limit) || x86_user_desc_empty(desc->base, desc->limit, flags);
+    uint64_t value = empty ? 0 : ldt_descriptor(desc, old_mode);
+    unsigned index = (unsigned)desc->entry;
+    __atomic_store_n(&engine->ldt[index], value, __ATOMIC_RELAXED);
+    if (index >= engine->ldt_entries) __atomic_store_n(&engine->ldt_entries, index + 1, __ATOMIC_RELEASE);
+    // FS and GS keep the base they were loaded with until they are loaded again: Linux's
+    // refresh_ldt_segments reloads DS and ES alone, whose bases the engine does not use.
+    kernel_mutex_unlock(&engine->lock);
+    return 0;
 }
 
 void x86_shadow_reset_with_polling(X86ShadowSpace *engine, int enabled) {
@@ -4156,6 +4310,7 @@ void x86_shadow_save_context(GuestContext *regs, X86ThreadState *state) {
         .rip = state->saved_rip, .rflags = state->saved_rflags | (state->guest_tf ? RFLAGS_TF : 0) | (state->guest_ac ? RFLAGS_AC : 0),
         .cs = state->segment_selectors[1], .ss = state->segment_selectors[2],
         .fs = state->segment_selectors[4], .gs = state->segment_selectors[5],
+        .ds = state->segment_selectors[3], .es = state->segment_selectors[0],
         .compat_mode = 1,
         .xsave = x86_xsave_area(state), .xsave_size = X86_XSAVE_BYTES, .xsave_features = state->xsave_mask,
     };
@@ -4188,18 +4343,38 @@ void x86_shadow_load_context(X86ThreadState *state, const GuestContext *regs) {
     state->saved_rflags = regs->rflags & ~(uint64_t)(RFLAGS_TF | RFLAGS_AC);
     if (regs->cs) state->segment_selectors[1] = regs->cs;
     if (regs->ss) state->segment_selectors[2] = regs->ss;
-    state->segment_selectors[4] = regs->fs;
-    state->segment_selectors[5] = regs->gs;
+    if (regs->ds) state->segment_selectors[3] = regs->ds;
+    if (regs->es) state->segment_selectors[0] = regs->es;
+    // As Linux's sigreturn and PTRACE_SETREGS reload FS and GS: a selector that changes brings its
+    // base (one that cannot be loaded is the null selector, as Linux's fixup leaves it).
+    for (unsigned i = 4; i <= 5; ++i) {
+        uint16_t selector = i == 4 ? regs->fs : regs->gs;
+        if (selector == state->segment_selectors[i]) continue;
+        uint64_t base;
+        if (x86_shadow_selector_base(state, selector, &base)) {
+            selector = 0;
+            base = 0;
+        }
+        state->segment_selectors[i] = selector;
+        if (i == 4) state->fs_base = base;
+        else state->gs_base = base;
+    }
     if (state->segment_selectors[1] == X86_USER32_CS) memcpy(state->compat_high, &regs->r8, sizeof(state->compat_high));
 }
 
 // The registers of a thread interrupted in translated code (regs, the host's): its general
-// registers and RFLAGS, but not its code segment, which is the host's 64-bit one there; nor, in
-// 32-bit code, r8 to r15, which hold the translation's values (compat_high keeps the guest's).
+// registers and RFLAGS, but not its segment registers, which are the host's there (the guest's
+// are the engine's: IA-32's GS names its TLS entry); nor, in 32-bit code, r8 to r15, which hold
+// the translation's values (compat_high keeps the guest's).
 static void load_host_registers(X86ThreadState *state, const GuestContext *regs) {
     uint16_t cs = state->segment_selectors[1];
     GuestContext guest = *regs;
     guest.cs = cs;
+    guest.ss = state->segment_selectors[2];
+    guest.ds = state->segment_selectors[3];
+    guest.es = state->segment_selectors[0];
+    guest.fs = state->segment_selectors[4];
+    guest.gs = state->segment_selectors[5];
     // The machine's RSP is the host's (X86ThreadState.window); in a reg window its r15 the base, the
     // guest's in its word.
     guest.rsp = state->window ? guest_window_guest(state->window, (uintptr_t)regs->rsp) : regs->rsp;

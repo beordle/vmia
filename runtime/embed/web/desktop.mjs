@@ -5,7 +5,10 @@
 // canvas has `ratio` device pixels to each.
 //
 //   const desktop = new Desktop(screen, vmia)   then vmia.screen(...) and run with --gui
-//   desktop.input(message)   a message of the page: screen, pointer, button, wheel, key, leave
+//   desktop.input(message)   a message of the page: screen, pointer, button, wheel, key, leave, touch
+//     (a finger of a touchscreen, {id, phase: 'down'|'move'|'up'|'cancel', x, y}: it goes to the window
+//     it went down on, as a finger; the guest's side makes the first one the pointer of a window that
+//     takes no fingers, display/gui.c)
 //   desktop.replaceScreen(screen)   null when the screen was lost (screen.mjs, `lost`): the desktop
 //     draws nothing until it gets the next one, which it gives every window's last frame and draws
 //
@@ -36,6 +39,8 @@ export class Desktop {
   #grab = 0;
   #drag = null; // {id, dx, dy}: a window the guest asked to move
   #focus = 0;
+  #touches = new Map(); // a finger's id -> the window it went down on
+  #firstTouch = null; // the finger down first while none was: it raises a window, and drags one
   #due = false;
   #drawn = 0; // when it last drew
   #next = 0; // where the next window goes
@@ -169,7 +174,8 @@ export class Desktop {
     if (!window) return;
     switch (what) {
     case 'move':
-      if (this.#pressed) this.#drag = {id, dx: this.#pointer.x - window.x, dy: this.#pointer.y - window.y};
+      if (this.#pressed || this.#firstTouch !== null)
+        this.#drag = {id, dx: this.#pointer.x - window.x, dy: this.#pointer.y - window.y};
       break;
     case 'maximize':
     case 'fullscreen':
@@ -328,6 +334,7 @@ export class Desktop {
       if (this.#hover && !this.#pressed) this.#vmia.leave(this.#hover), this.#hover = 0;
       break;
     case 'button': this.#button(message.button, message.pressed); break;
+    case 'touch': this.#touch(message.id, message.phase, message.x, message.y); break;
     case 'wheel': {
       const target = this.#grab || this.#hover || this.#focus;
       if (!target) break;
@@ -405,6 +412,29 @@ export class Desktop {
       const window = this.#windows.get(target);
       this.#vmia.pointer(target, x - window.x, y - window.y);
     }
+  }
+
+  #touch(id, phase, x, y) {
+    if (phase === 'down') {
+      const target = this.#under(x, y);
+      if (!target) return;
+      this.#touches.set(id, target);
+      if (this.#firstTouch === null) this.#firstTouch = id, this.#pointer = {x, y}, this.#raise(target);
+    }
+    const target = this.#touches.get(id);
+    if (!target) return;
+    const first = id === this.#firstTouch, ends = phase === 'up' || phase === 'cancel';
+    if (first) this.#pointer = {x, y};
+    if (first && this.#drag && !ends) {
+      const window = this.#windows.get(this.#drag.id);
+      if (window) window.x = x - this.#drag.dx, window.y = y - this.#drag.dy, this.#follow(window), this.#redraw();
+    } else {
+      const window = this.#windows.get(target);
+      if (window) this.#vmia.touch(target, id, phase, x - window.x, y - window.y);
+    }
+    if (!ends) return;
+    this.#touches.delete(id);
+    if (first) this.#firstTouch = null, this.#drag = null;
   }
 
   #button(button, pressed) {

@@ -237,6 +237,12 @@ WASM_EXPORT("vmia_display_gesture") void vmia_display_gesture(uint32_t id, uint3
     CALL(on_gesture, id, kind, value, mask, phase, now_ms());
 }
 
+// A finger of the page's touchscreen: `touch` names it from down to up, `phase` DISPLAY_TOUCH_*.
+WASM_EXPORT("vmia_display_touch") void vmia_display_touch(uint32_t id, uint32_t touch, uint32_t phase, double x,
+                                                          double y) {
+    CALL(on_touch, id, touch, phase, x, y, now_ms());
+}
+
 WASM_EXPORT("vmia_display_leave") void vmia_display_leave(uint32_t id) { CALL(on_pointer_leave, id); }
 
 WASM_EXPORT("vmia_display_key") void vmia_display_key(uint32_t id, uint32_t key, uint32_t pressed, uint32_t depressed,

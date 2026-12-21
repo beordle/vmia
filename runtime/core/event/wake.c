@@ -24,11 +24,13 @@ void kernel_wake_init(KernelWake *wake, KernelWakeArea *area, KernelProcessTable
     wake->context = context;
     atomic_store(&wake->doorbell, -1);
     kernel_rwlock_init(&wake->lock);
+    for (size_t i = 0; i < KERNEL_WAKE_STRIPES; ++i) kernel_rwlock_init(&wake->stripes[i].lock);
 }
 
 void kernel_wake_forked(KernelWake *wake) {
     wake->pid = 0;
     kernel_rwlock_init(&wake->lock);
+    for (size_t i = 0; i < KERNEL_WAKE_STRIPES; ++i) kernel_rwlock_init(&wake->stripes[i].lock);
     atomic_store(&wake->doorbell, -1);
     wake->relay = 0;
     wake->notify_sched = NULL;
@@ -83,12 +85,17 @@ void kernel_wake_destroy(KernelWake *wake) {
         atomic_compare_exchange_strong(&wake->area->doorbells[index].pid, &pid, 0);
     }
     kernel_rwlock_destroy(&wake->lock);
+    for (size_t i = 0; i < KERNEL_WAKE_STRIPES; ++i) kernel_rwlock_destroy(&wake->stripes[i].lock);
 }
 
 static size_t bucket(const KernelWakePoint *point) {
     uint32_t hash = (uint32_t)((uintptr_t)point >> 3) * UINT32_C(2654435769);
     return hash >> (32 - KERNEL_WAKE_BUCKET_BITS);
 }
+
+// The lock of the stripe a bucket is in.
+static KernelRwLock *stripe(KernelWake *wake, size_t index) { return &wake->stripes[index % KERNEL_WAKE_STRIPES].lock; }
+static KernelRwLock *stripe_of(KernelWake *wake, const KernelWakePoint *point) { return stripe(wake, bucket(point)); }
 
 static KernelWakeWatch *first_watch(KernelWake *wake, const KernelWakePoint *point) {
     KernelWakeWatch *watch = wake->watches[bucket(point)];
@@ -102,7 +109,7 @@ static void watch_point(KernelWake *wake, KernelWakeWatch *watch, KernelWakePoin
     watch->in_seen = atomic_load(&point->in);
     watch->out_seen = atomic_load(&point->out);
     kernel_wq_init(&watch->queue);
-    kernel_rwlock_write_lock(&wake->lock);
+    kernel_rwlock_write_lock(stripe_of(wake, point));
     // Insert before the first watch for this point, or start a new group.
     KernelWakeWatch **head = &wake->watches[bucket(point)];
     KernelWakeWatch *next = first_watch(wake, point);
@@ -112,7 +119,7 @@ static void watch_point(KernelWake *wake, KernelWakeWatch *watch, KernelWakePoin
     if (watch->prev) watch->prev->next = watch;
     else *head = watch;
     if (next) next->prev = watch;
-    kernel_rwlock_write_unlock(&wake->lock);
+    kernel_rwlock_write_unlock(stripe_of(wake, point));
 }
 
 void kernel_wake_watch(KernelWake *wake, KernelWakeWatch *watch, KernelWakePoint *point) {
@@ -124,7 +131,8 @@ void kernel_wake_watch_call(KernelWake *wake, KernelWakeWatch *watch, KernelWake
 }
 
 static void unwatch(KernelWake *wake, KernelWakeWatch *watch, int disarm_last) {
-    kernel_rwlock_write_lock(&wake->lock);
+    KernelRwLock *lock = stripe_of(wake, watch->point);
+    kernel_rwlock_write_lock(lock);
     if (watch->prev) watch->prev->next = watch->next;
     else wake->watches[bucket(watch->point)] = watch->next;
     if (watch->next) watch->next->prev = watch->prev;
@@ -135,7 +143,7 @@ static void unwatch(KernelWake *wake, KernelWakeWatch *watch, int disarm_last) {
             (!watch->next || watch->next->point != watch->point))
             kernel_wake_disarm(wake, watch->point);
     }
-    kernel_rwlock_write_unlock(&wake->lock);
+    kernel_rwlock_write_unlock(lock);
     kernel_wq_destroy(&watch->queue);
 }
 
@@ -170,10 +178,11 @@ static uint32_t notify_watch(KernelWakeWatch *watch, uint32_t *events_seen) {
 
 static uint32_t notify_local(KernelWake *wake, const KernelWakePoint *point) {
     uint32_t seen = 0, signaled = 0;
-    kernel_rwlock_read_lock(&wake->lock);
+    KernelRwLock *lock = stripe_of(wake, point);
+    kernel_rwlock_read_lock(lock);
     for (KernelWakeWatch *w = first_watch(wake, point); w && w->point == point; w = w->next)
         signaled += notify_watch(w, &seen);
-    kernel_rwlock_read_unlock(&wake->lock);
+    kernel_rwlock_read_unlock(lock);
     return signaled;
 }
 
@@ -185,6 +194,7 @@ static void fan_out(KernelWake *wake, int index) {
     uint32_t events_seen = 0, waiters_signaled = 0;
     uint64_t bit = UINT64_C(1) << (index % 64);
     kernel_rwlock_write_lock(&wake->lock);
+    for (size_t i = 0; i < KERNEL_WAKE_STRIPES; ++i) kernel_rwlock_write_lock(stripe(wake, i));
     for (size_t i = 0; i < KERNEL_WAKE_BUCKETS; ++i) {
         KernelWakeWatch *next = wake->watches[i];
         while (next) {
@@ -205,6 +215,7 @@ static void fan_out(KernelWake *wake, int index) {
             }
         }
     }
+    for (size_t i = KERNEL_WAKE_STRIPES; i--;) kernel_rwlock_write_unlock(stripe(wake, i));
     kernel_rwlock_write_unlock(&wake->lock);
     KernelWakeDoorbell *bell = &wake->area->doorbells[index];
     atomic_fetch_add(&bell->fanouts, 1);
@@ -338,11 +349,12 @@ static int doorbell(KernelWake *wake) {
     return index;
 }
 
-void kernel_wake_arm(KernelWake *wake, KernelWakePoint *point) {
+int kernel_wake_arm(KernelWake *wake, KernelWakePoint *point) {
     int index = doorbell(wake);
-    if (index < 0) return;
+    if (index < 0) return 0;
     uint64_t bit = (uint64_t)1 << (index % 64);
     if (!(atomic_load(&point->watchers[index / 64]) & bit)) atomic_fetch_or(&point->watchers[index / 64], bit);
+    return 1;
 }
 
 void kernel_wake_disarm(KernelWake *wake, KernelWakePoint *point) {

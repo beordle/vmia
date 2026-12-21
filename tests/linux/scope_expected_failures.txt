@@ -3,7 +3,5 @@
 # runtime/refactor/21-object-scope.md (section 3 names them G1, G2, ...); take a check off the list
 # in the commit that closes it: run.sh names the listed checks that pass.
 #
-# G7: no POSIX message queues (ENOSYS). (SysV IPC is the instance's: runtime/refactor/28-sysv-ipc.md.)
-mqueue
 # G10: inotify is an eventfd that never fires.
 inotify-other-process

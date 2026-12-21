@@ -222,6 +222,14 @@ int kernel_seccomp_mode(const KernelTask *task) {
     return atomic_load_explicit(&task->seccomp, memory_order_acquire) ? MODE_FILTER : 0;
 }
 
+unsigned kernel_seccomp_filters(const KernelTask *task) {
+    unsigned count = 0;
+    for (const KernelSeccompFilter *filter = atomic_load_explicit(&task->seccomp, memory_order_acquire); filter;
+         filter = filter->parent)
+        ++count;
+    return count;
+}
+
 void kernel_seccomp_sync_creds(KernelTask *task) {
     if (!atomic_load_explicit(&task->seccomp_sync_nnp, memory_order_acquire) ||
         kernel_task_cred(task)->no_new_privs) return;
@@ -301,7 +309,9 @@ int kernel_seccomp_check(KernelTask *task, GuestMachine machine, const GuestSysc
     if (look == KERNEL_PTRACE_FILTERS_PASSED) return 0;
     FilterInput input = {
         .nr = (int32_t)call->number,
-        .arch = machine == GUEST_AARCH64 ? UINT32_C(0xc00000b7) : UINT32_C(0xc000003e),
+        .arch = machine == GUEST_AARCH64 ? UINT32_C(0xc00000b7)
+                : machine == GUEST_I386   ? UINT32_C(0x40000003) // AUDIT_ARCH_I386: IA-32's numbers
+                                          : UINT32_C(0xc000003e),
     };
     if (call->regs && task->process->abi && task->process->abi->program_counter)
         input.ip = task->process->abi->program_counter(call->regs);

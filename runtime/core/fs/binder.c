@@ -5,7 +5,6 @@
 
 #include "core/event/kernel_lock.h"
 #include "core/event/park.h"
-#include "core/event/shared_pipe.h"
 #include "core/fd/fd_events.h"
 #include "core/fd/files.h"
 #include "core/host_memory.h"
@@ -15,7 +14,8 @@
 #include "core/instance/record_ring.h"
 #include "core/linux_errno.h"
 #include "core/mm/mm.h"
-#include "core/net/unix_socket.h"
+#include "core/net/file_right.h"
+#include "core/net/socket.h"
 #include "core/task/sys_cred.h"
 #include "core/task/sys_task.h"
 #include "core/task/task.h"
@@ -58,7 +58,6 @@ enum {
     BINDER_BUFFER_HAS_PARENT = 1,
     TF_ONE_WAY = 1, TF_ACCEPT_FDS = 0x10, TF_CLEAR_BUF = 0x20, FLAT_ACCEPTS_FDS = 0x100,
     TX_QUEUED = 1, TX_DELIVERED, TX_REPLIED,
-    RIGHT_TMPFS = 1, RIGHT_HOST, RIGHT_UNIX, RIGHT_FIFO,
     PROC_MAPPED = 1,
     NODE_HAS_WEAK = 1, NODE_HAS_STRONG = 2, NODE_PENDING_WEAK = 4, NODE_PENDING_STRONG = 8,
     DEATH_ARMED = 1, DEATH_QUEUED, DEATH_DELIVERED, DEATH_CLEAR_QUEUED,
@@ -117,7 +116,7 @@ typedef struct {
 const char *const kernel_binder_names[KERNEL_BINDER_DOMAINS] = {"binder", "hwbinder", "vndbinder"};
 
 static KernelBinderTransaction *pending_reply(KernelBinder *binder, uint32_t proc, int32_t tid);
-static int awaiting_reply(const KernelBinder *binder, uint32_t proc, int32_t tid);
+static int awaiting_reply(KernelBinder *binder, uint32_t proc, int32_t tid);
 static unsigned next_transaction(const KernelBinder *binder, unsigned start);
 static uint64_t buffer_size(const KernelBinderTransaction *tx);
 static uint64_t buffer_offset(KernelBinder *binder, uint32_t proc, uint64_t size, uint64_t length);
@@ -491,33 +490,173 @@ static uint32_t word_size(uint32_t command) { return (command >> 16) & 0x3fff; }
 
 static uint64_t align_buffer(uint64_t size) { return (size + 7) & ~(uint64_t)7; }
 
-static KernelBinderThread *thread_of(KernelBinder *binder, uint32_t proc, int32_t tid, int create) {
-    KernelBinderThread *free_thread = NULL;
-    for (unsigned i = 0; i < KERNEL_BINDER_THREADS; ++i) {
-        KernelBinderThread *thread = &binder->threads[i];
-        if (thread->proc == proc && thread->tid == tid) return thread;
-        if (!thread->proc && !free_thread) free_thread = thread;
+// Work lists (binder_state.h). References and list names are a kind in the top byte and a table
+// index below; neither is ever 0.
+enum { WORK_EVENT = 1, WORK_TX, WORK_NODE };
+enum { LIST_PROC = 1, LIST_PROC_ASYNC, LIST_THREAD, LIST_INCOMING, LIST_NODE_ASYNC };
+#define BINDER_REF(kind, index) ((uint32_t)(kind) << 24 | (uint32_t)(index))
+#define BINDER_REF_KIND(ref) ((ref) >> 24)
+#define BINDER_REF_INDEX(ref) ((ref) & 0xffffffu)
+_Static_assert(KERNEL_BINDER_TRANSACTIONS <= 0xffffff && KERNEL_BINDER_NODES <= 0xffffff &&
+               KERNEL_BINDER_EVENTS <= 0xffffff && KERNEL_BINDER_THREADS <= 0xffffff, "work references");
+_Static_assert((KERNEL_BINDER_THREAD_BUCKETS & (KERNEL_BINDER_THREAD_BUCKETS - 1)) == 0, "thread hash");
+
+static KernelBinderList *list_at(KernelBinder *binder, uint32_t list) {
+    unsigned index = BINDER_REF_INDEX(list);
+    switch (BINDER_REF_KIND(list)) {
+    case LIST_PROC: return &binder->procs[index].todo;
+    case LIST_PROC_ASYNC: return &binder->procs[index].async;
+    case LIST_THREAD: return &binder->threads[index].todo;
+    case LIST_INCOMING: return &binder->threads[index].incoming;
+    default:
+        assert(BINDER_REF_KIND(list) == LIST_NODE_ASYNC);
+        return &binder->nodes[index].async;
     }
-    if (create && !free_thread)
+}
+
+static KernelBinderLink *link_at(KernelBinder *binder, uint32_t ref) {
+    unsigned index = BINDER_REF_INDEX(ref);
+    switch (BINDER_REF_KIND(ref)) {
+    case WORK_EVENT: return &binder->events[index].link;
+    case WORK_TX: return &binder->transactions[index].link;
+    default:
+        assert(BINDER_REF_KIND(ref) == WORK_NODE);
+        return &binder->nodes[index].link;
+    }
+}
+
+static uint64_t work_sequence(const KernelBinder *binder, uint32_t ref) {
+    unsigned index = BINDER_REF_INDEX(ref);
+    switch (BINDER_REF_KIND(ref)) {
+    case WORK_EVENT: return binder->events[index].sequence;
+    case WORK_TX: return binder->transactions[index].sequence;
+    default: return binder->nodes[index].notice_sequence;
+    }
+}
+
+static void work_remove(KernelBinder *binder, uint32_t ref) {
+    KernelBinderLink *link = link_at(binder, ref);
+    if (!link->list) return;
+    KernelBinderList *list = list_at(binder, link->list);
+    if (link->prev) link_at(binder, link->prev)->next = link->next;
+    else list->head = link->next;
+    if (link->next) link_at(binder, link->next)->prev = link->prev;
+    else list->tail = link->prev;
+    *link = (KernelBinderLink){0};
+}
+
+// Work is appended with a sequence newer than any queued, so this is an append but where work
+// keeps the place its sequence gives it (a thread's work handed to its process when it exits).
+static void work_insert(KernelBinder *binder, uint32_t list_name, uint32_t ref) {
+    KernelBinderLink *link = link_at(binder, ref);
+    assert(!link->list);
+    KernelBinderList *list = list_at(binder, list_name);
+    uint64_t sequence = work_sequence(binder, ref);
+    uint32_t after = list->tail;
+    while (after && work_sequence(binder, after) > sequence) after = link_at(binder, after)->prev;
+    link->list = list_name;
+    link->prev = after;
+    link->next = after ? link_at(binder, after)->next : list->head;
+    if (link->next) link_at(binder, link->next)->prev = ref;
+    else list->tail = ref;
+    if (after) link_at(binder, after)->next = ref;
+    else list->head = ref;
+}
+
+static uint32_t event_ref(const KernelBinder *binder, const KernelBinderEvent *event) {
+    return BINDER_REF(WORK_EVENT, (uint32_t)(event - binder->events));
+}
+
+static uint32_t tx_ref(const KernelBinder *binder, const KernelBinderTransaction *tx) {
+    return BINDER_REF(WORK_TX, (uint32_t)(tx - binder->transactions));
+}
+
+static uint32_t node_ref(const KernelBinder *binder, const KernelBinderNode *node) {
+    return BINDER_REF(WORK_NODE, (uint32_t)(node - binder->nodes));
+}
+
+static uint32_t thread_list(const KernelBinder *binder, const KernelBinderThread *thread) {
+    return BINDER_REF(LIST_THREAD, (uint32_t)(thread - binder->threads));
+}
+
+static uint32_t proc_list(uint32_t proc) { return BINDER_REF(LIST_PROC, proc - 1); }
+
+static unsigned thread_bucket(uint32_t proc, int32_t tid) {
+    uint32_t key = (uint32_t)tid * 2654435761u ^ proc * 40503u;
+    return (key ^ key >> 16) & (KERNEL_BINDER_THREAD_BUCKETS - 1);
+}
+
+static KernelBinderThread *thread_of(KernelBinder *binder, uint32_t proc, int32_t tid, int create) {
+    unsigned bucket = thread_bucket(proc, tid);
+    for (uint32_t at = binder->thread_hash[bucket]; at; at = binder->threads[at - 1].hash_next) {
+        KernelBinderThread *thread = &binder->threads[at - 1];
+        if (thread->proc == proc && thread->tid == tid) return thread;
+    }
+    if (!create) return NULL;
+    uint32_t slot = binder->thread_free;
+    if (slot) binder->thread_free = binder->threads[slot - 1].hash_next;
+    else if (binder->threads_used < KERNEL_BINDER_THREADS) slot = ++binder->threads_used;
+    if (!slot) {
         record_limit(kernel_current, POOL_BINDER_THREADS, KERNEL_BINDER_THREADS, KERNEL_BINDER_THREADS, 1, -LINUX_ENOSPC);
-    if (!create || !free_thread) return NULL;
-    *free_thread = (KernelBinderThread){.proc = proc, .tid = tid};
-    return free_thread;
+        return NULL;
+    }
+    KernelBinderThread *thread = &binder->threads[slot - 1];
+    *thread = (KernelBinderThread){.proc = proc, .tid = tid, .hash_next = binder->thread_hash[bucket]};
+    binder->thread_hash[bucket] = slot;
+    return thread;
+}
+
+static void set_waiting(KernelBinder *binder, KernelBinderThread *thread, uint8_t waiting) {
+    if (thread->waiting == waiting) return;
+    KernelBinderProc *proc = &binder->procs[thread->proc - 1];
+    if (waiting) ++proc->waiting_threads;
+    else if (proc->waiting_threads) --proc->waiting_threads;
+    thread->waiting = waiting;
+}
+
+// The caller has emptied its lists. Transactions it sent no longer count against it.
+static void thread_release(KernelBinder *binder, KernelBinderThread *thread) {
+    assert(!thread->todo.head && !thread->incoming.head);
+    uint32_t slot = (uint32_t)(thread - binder->threads) + 1;
+    unsigned bucket = thread_bucket(thread->proc, thread->tid);
+    uint32_t *at = &binder->thread_hash[bucket];
+    while (*at != slot) at = &binder->threads[*at - 1].hash_next;
+    *at = thread->hash_next;
+    set_waiting(binder, thread, 0);
+    if (thread->outgoing)
+        for (unsigned i = 0; i < KERNEL_BINDER_TRANSACTIONS; ++i)
+            if (binder->transactions[i].from_thread == slot) binder->transactions[i].from_thread = 0;
+    *thread = (KernelBinderThread){.hash_next = binder->thread_free};
+    binder->thread_free = slot;
+}
+
+static void free_event(KernelBinder *binder, KernelBinderEvent *event) {
+    work_remove(binder, event_ref(binder, event));
+    *event = (KernelBinderEvent){.link.next = binder->event_free};
+    binder->event_free = (uint32_t)(event - binder->events) + 1;
 }
 
 static int post(KernelBinder *binder, uint32_t proc, int32_t tid, uint32_t command, uint64_t ptr, uint64_t cookie) {
-    for (unsigned i = 0; i < KERNEL_BINDER_EVENTS; ++i) {
-        if (binder->events[i].proc) continue;
-        wake_proc(binder, proc);
-        binder->events[i] = (KernelBinderEvent){
-            .proc = proc, .command = command, .tid = tid, .sequence = ++binder->sequence,
-            .pointer = ptr, .cookie = cookie,
-        };
-        return 0;
+    KernelBinderThread *thread = tid ? thread_of(binder, proc, tid, 1) : NULL;
+    uint32_t slot = 0;
+    if (!tid || thread) {
+        slot = binder->event_free;
+        if (slot) binder->event_free = binder->events[slot - 1].link.next;
+        else if (binder->events_used < KERNEL_BINDER_EVENTS) slot = ++binder->events_used;
+        else record_limit(kernel_current, POOL_BINDER_EVENTS, KERNEL_BINDER_EVENTS, KERNEL_BINDER_EVENTS, 1, -LINUX_ENOSPC);
     }
-    record_limit(kernel_current, POOL_BINDER_EVENTS, KERNEL_BINDER_EVENTS, KERNEL_BINDER_EVENTS, 1, -LINUX_ENOSPC);
-    trace_event(binder, KERNEL_BINDER_TRACE_FAIL, proc, 0, 0, command, -LINUX_ENOSPC, 0, ptr, cookie);
-    return -LINUX_ENOSPC;
+    if (!slot) {
+        trace_event(binder, KERNEL_BINDER_TRACE_FAIL, proc, 0, 0, command, -LINUX_ENOSPC, 0, ptr, cookie);
+        return -LINUX_ENOSPC;
+    }
+    KernelBinderEvent *event = &binder->events[slot - 1];
+    wake_proc(binder, proc);
+    *event = (KernelBinderEvent){
+        .proc = proc, .command = command, .tid = tid, .sequence = ++binder->sequence,
+        .pointer = ptr, .cookie = cookie,
+    };
+    work_insert(binder, thread ? thread_list(binder, thread) : proc_list(proc), event_ref(binder, event));
+    return 0;
 }
 
 static KernelBinderRef *find_ref(KernelBinder *binder, uint32_t proc, uint32_t node) {
@@ -581,29 +720,43 @@ static unsigned node_interest(const KernelBinderNode *node) {
     return interest;
 }
 
+static void notice_dequeue(KernelBinder *binder, KernelBinderNode *node) {
+    work_remove(binder, node_ref(binder, node));
+    node->notice_sequence = 0;
+    node->notice_tid = 0;
+}
+
+// A notice goes to the thread that exported the node (tid), else to its owner's process todo.
+static void notice_queue(KernelBinder *binder, KernelBinderNode *node, int32_t tid) {
+    KernelBinderThread *thread = tid ? thread_of(binder, node->owner, tid, 1) : NULL;
+    work_remove(binder, node_ref(binder, node));
+    node->notice_sequence = ++binder->sequence;
+    node->notice_tid = thread ? tid : 0; // no thread slot left: the process takes it
+    work_insert(binder, thread ? thread_list(binder, thread) : proc_list(node->owner), node_ref(binder, node));
+}
+
 static void update_node(KernelBinder *binder, KernelBinderNode *node, int32_t tid) {
-    unsigned index = (unsigned)(node - binder->nodes);
-    uint64_t bit = UINT64_C(1) << (index % 64);
     unsigned interest = node_interest(node);
-    binder->notices[index / 64] &= ~bit;
     if (!interest && (!node->owner || !node->notices)) {
+        assert(!node->async.head); // each queued one-way call holds its target node
+        notice_dequeue(binder, node);
         *node = (KernelBinderNode){0};
         return;
     }
-    if (!node->owner) return;
-    if (interest == (node->notices & (NODE_HAS_WEAK | NODE_HAS_STRONG))) {
-        node->notice_sequence = 0;
-        node->notice_tid = 0;
+    if (!node->owner) {
+        notice_dequeue(binder, node);
         return;
     }
-    binder->notices[index / 64] |= bit;
+    if (interest == (node->notices & (NODE_HAS_WEAK | NODE_HAS_STRONG))) {
+        notice_dequeue(binder, node);
+        return;
+    }
     if (!node->notice_sequence || (tid && !node->notice_tid)) {
         wake_proc(binder, node->owner);
-        node->notice_sequence = ++binder->sequence;
-        node->notice_tid = tid;
+        notice_queue(binder, node, tid);
         if (kernel_current && kernel_current->record.log)
             record_ipc(kernel_current, REC_BINDER_NOTICE_QUEUE, node->generation, node->notice_sequence,
-                       0, binder->procs[node->owner - 1].pid, tid, interest, 0, 0);
+                       0, binder->procs[node->owner - 1].pid, node->notice_tid, interest, 0, 0);
     }
 }
 
@@ -673,58 +826,39 @@ static KernelBinderNode *lookup_node(KernelBinder *binder, uint32_t owner, uint6
     return NULL;
 }
 
-static void release_right(Instance *instance, const KernelBinderFd *right) {
-    if (right->kind == RIGHT_TMPFS || right->kind == RIGHT_FIFO)
-        kernel_object_inflight_drop(instance->objects, right->description);
-    if (right->kind == RIGHT_HOST) instance->release_handle(instance, right->broker_hold);
-    if (right->kind == RIGHT_UNIX)
-        kernel_unix_drop(instance->unix_sockets, right->endpoint, KERNEL_TRANSPORT_OWNER_PID);
-}
-
 static void release_rights(Instance *instance, KernelBinderTransaction *tx) {
-    for (unsigned i = 0; i < tx->fd_count; ++i) release_right(instance, &tx->fds[i]);
+    for (unsigned i = 0; i < tx->fd_count; ++i) kernel_file_right_release(instance, &tx->fds[i].right);
     tx->fd_count = 0;
 }
 
+// The calling process's descriptors and mounts, where a file is taken from or installed.
+static KernelFilePlace file_place(Instance *instance, GuestSockets *sockets) {
+    KernelTask *task = kernel_current;
+    const GuestSockets *own = task->process->sockets;
+    *sockets = own ? *own : (GuestSockets){0};
+    sockets->files = kernel_task_files(task)->table;
+    sockets->kernel_files = kernel_task_files(task);
+    return (KernelFilePlace){.instance = instance, .sockets = sockets, .unix_view = instance->unix_sockets};
+}
+
+// A descriptor the transaction carries, as SCM_RIGHTS would carry it: the file is taken from the
+// sender now and held by the transaction (Linux's binder_translate_fd takes the struct file).
 static int hold_fd(BinderFile *file, KernelBinderTransaction *tx, uint32_t offset, int fd, int array) {
     if (tx->fd_count == KERNEL_BINDER_FDS) return -LINUX_EMFILE;
-    GuestFdTable *table = kernel_task_files(kernel_current)->table;
-    GuestFileDescription *description = guest_fd_acquire(table, fd);
-    if (!description) return -LINUX_EBADF;
-    const GuestFdResource *resource = guest_file_resource(description);
     Instance *instance = file->instance;
-    KernelBinderFd right = {.offset = offset, .array = !!array};
-    uint32_t endpoint;
-    unsigned open_flags;
-    int unix_socket = instance->unix_sockets && kernel_unix_file(resource, &endpoint, &open_flags);
-    int fifo = kernel_shared_fifo_file_id(resource, &right.description);
-    int status = unix_socket || fifo ? 0 : kernel_tmpfs_share_file(resource, NULL, 0, &right.description);
-    if (unix_socket) {
-        right.kind = RIGHT_UNIX;
-        right.endpoint = endpoint;
-        right.flags = open_flags;
-        status = kernel_unix_hold(instance->unix_sockets, endpoint, KERNEL_TRANSPORT_OWNER_PID);
-    } else if (fifo) {
-        right.kind = RIGHT_FIFO;
-        status = kernel_object_inflight_take(instance->objects, right.description);
-    } else if (status > 0) {
-        right.kind = RIGHT_TMPFS;
-        status = kernel_object_inflight_take(instance->objects, right.description);
-    } else if (!status) {
-        int64_t native = instance->unix_host_handle ? instance->unix_host_handle(resource)
-                       : resource->kind == GUEST_FILE_NATIVE ? (int64_t)resource->handle : -1;
-        if (native < 0 || !instance->hold_handle || !instance->fetch_handle || !instance->open_handle ||
-            !instance->release_handle) status = -LINUX_EOPNOTSUPP;
-        else {
-            int flags = resource->ops && resource->ops->get_flags
-                      ? resource->ops->get_flags(resource->metadata) : KOPEN_RDWR;
-            right.kind = RIGHT_HOST;
-            right.flags = flags < 0 ? KOPEN_RDWR : (unsigned)flags;
-            status = instance->hold_handle(instance, native, &right.broker_hold);
-        }
+    GuestSockets sockets;
+    const KernelFilePlace place = file_place(instance, &sockets);
+    GuestFileDescription *description = guest_fd_acquire(sockets.files, fd);
+    if (!description) return -LINUX_EBADF;
+    KernelBinderFd carried = {.offset = offset, .array = !!array};
+    int keep;
+    int status = kernel_file_right_take(&place, description, &carried.right, &keep);
+    if (!status) {
+        status = kernel_file_right_hold(instance, &carried.right);
+        if (status) kernel_file_right_untake(instance, &carried.right);
     }
     guest_file_release(description);
-    if (!status) tx->fds[tx->fd_count++] = right;
+    if (!status) tx->fds[tx->fd_count++] = carried;
     return status;
 }
 
@@ -778,16 +912,74 @@ static int translate_object(BinderFile *file, KernelBinderTransaction *tx, Binde
     return 0;
 }
 
+// The newest synchronous request delivered to the thread and not yet answered: the top of its
+// transaction stack.
 static KernelBinderTransaction *pending_reply(KernelBinder *binder, uint32_t proc, int32_t tid) {
-    KernelBinderTransaction *pending = NULL;
-    for (unsigned i = next_transaction(binder, 0); i < KERNEL_BINDER_TRANSACTIONS;
-         i = next_transaction(binder, i + 1)) {
-        KernelBinderTransaction *tx = &binder->transactions[i];
-        if (tx->state != TX_DELIVERED || tx->one_way || tx->response_to || tx->to != proc || tx->to_tid != tid)
-            continue;
-        if (!pending || pending->sequence < tx->sequence) pending = tx;
+    const KernelBinderThread *thread = thread_of(binder, proc, tid, 0);
+    if (!thread || !thread->incoming.tail) return NULL;
+    return &binder->transactions[BINDER_REF_INDEX(thread->incoming.tail)];
+}
+
+static int sync_request(const KernelBinderTransaction *tx) { return !tx->one_way && !tx->response_to; }
+
+static int in_flight(uint8_t state) { return state == TX_QUEUED || state == TX_DELIVERED; }
+
+// One-way calls to a node, or to the context manager's handle, wait in its asynchronous queue
+// while another one is queued or its buffer is live (Linux's has_async_transaction): the node's,
+// or the target process's for the context manager (tx->node 0). Chosen by tx->node, not by
+// whether a node's address is NULL, which an element of the table never is.
+static uint8_t *async_busy(KernelBinder *binder, const KernelBinderTransaction *tx) {
+    return tx->node ? &binder->nodes[tx->node - 1].async_busy : &binder->procs[tx->to - 1].async_busy;
+}
+
+static KernelBinderList *async_queue(KernelBinder *binder, const KernelBinderTransaction *tx) {
+    return tx->node ? &binder->nodes[tx->node - 1].async : &binder->procs[tx->to - 1].async;
+}
+
+static void queue_work(KernelBinder *binder, KernelBinderTransaction *tx) {
+    uint32_t ref = tx_ref(binder, tx);
+    if (tx->to_tid) {
+        KernelBinderThread *thread = thread_of(binder, tx->to, tx->to_tid, 0);
+        assert(thread); // queue_transaction made it
+        work_insert(binder, thread_list(binder, thread), ref);
+        return;
     }
-    return pending;
+    if (tx->one_way) {
+        uint8_t *busy = async_busy(binder, tx);
+        if (*busy) {
+            uint32_t list = tx->node ? BINDER_REF(LIST_NODE_ASYNC, tx->node - 1) : BINDER_REF(LIST_PROC_ASYNC, tx->to - 1);
+            work_insert(binder, list, ref);
+            return;
+        }
+        *busy = 1;
+        tx->async_holder = 1;
+    }
+    work_insert(binder, proc_list(tx->to), ref);
+}
+
+// The one-way call that kept its target's queue busy is gone: the next one goes to the end of the
+// process's todo, as binder_free_buf moves the head of async_todo.
+static void async_release(KernelBinder *binder, KernelBinderTransaction *tx) {
+    KernelBinderProc *proc = &binder->procs[tx->to - 1];
+    uint32_t next = async_queue(binder, tx)->head;
+    tx->async_holder = 0;
+    if (!next) {
+        *async_busy(binder, tx) = 0;
+        return;
+    }
+    work_remove(binder, next);
+    KernelBinderTransaction *successor = &binder->transactions[BINDER_REF_INDEX(next)];
+    successor->async_holder = 1;
+    KernelBinderLink *link = &successor->link;
+    KernelBinderList *todo = &proc->todo;
+    // Appended, not placed by its sequence: Linux's order is the order the buffers are freed.
+    link->list = proc_list(tx->to);
+    link->prev = todo->tail;
+    link->next = 0;
+    if (todo->tail) link_at(binder, todo->tail)->next = next;
+    else todo->head = next;
+    todo->tail = next;
+    wake_proc(binder, tx->to);
 }
 
 static void transaction_state(KernelBinder *binder, KernelBinderTransaction *tx, uint8_t state) {
@@ -814,20 +1006,27 @@ static void transaction_state(KernelBinder *binder, KernelBinderTransaction *tx,
             __atomic_store_n(&slot->owner, 0, __ATOMIC_RELEASE);
         }
     }
+    uint8_t old = tx->state;
+    work_remove(binder, tx_ref(binder, tx));
+    if (sync_request(tx) && tx->from_thread && in_flight(old) != in_flight(state)) {
+        KernelBinderThread *sender = &binder->threads[tx->from_thread - 1];
+        if (in_flight(state)) ++sender->outgoing;
+        else {
+            if (sender->outgoing) --sender->outgoing;
+            tx->from_thread = 0;
+        }
+    }
     tx->state = state;
     if (state) binder->transaction_live[index / 64] |= bit;
     else binder->transaction_live[index / 64] &= ~bit;
-}
-
-// Both passes over pending work see the same bitmap under the binder lock.
-// Notification order still comes from the per-work sequence number.
-static unsigned next_notice(const KernelBinder *binder, unsigned start) {
-    for (unsigned word = start / 64; word < (binder->nodes_used + 63) / 64; ++word) {
-        uint64_t bits = binder->notices[word] & (UINT64_MAX << (start & 63));
-        if (bits) return word * 64 + (unsigned)__builtin_ctzll(bits);
-        start = (word + 1) * 64;
+    if (!state && tx->async_holder) async_release(binder, tx);
+    if (state == TX_QUEUED) {
+        queue_work(binder, tx);
+    } else if (state == TX_DELIVERED && sync_request(tx)) {
+        KernelBinderThread *thread = thread_of(binder, tx->to, tx->to_tid, 0);
+        assert(thread); // the reader's own (read_available)
+        if (thread) work_insert(binder, BINDER_REF(LIST_INCOMING, (uint32_t)(thread - binder->threads)), tx_ref(binder, tx));
     }
-    return binder->nodes_used;
 }
 
 static unsigned next_transaction(const KernelBinder *binder, unsigned start) {
@@ -1148,6 +1347,12 @@ static int queue_transaction(BinderFile *file, const GuestMemory *memory, const 
         tx->target_held = 1;
         change_local_ref(binder, &binder->nodes[node - 1], 1, 1, 0);
     }
+    // The threads whose lists it joins: the receiving thread's todo, and the sender's count of
+    // requests awaiting a reply.
+    KernelBinderThread *sender = NULL;
+    if (!error && ((tx->to_tid && !thread_of(binder, to, tx->to_tid, 1)) ||
+                   (sync_request(tx) && !(sender = thread_of(binder, file->id, tid, 1)))))
+        error = -LINUX_ENOSPC;
     if (!error) error = post(binder, file->id, tid, BR_TRANSACTION_COMPLETE, 0, 0);
     if (error) {
         trace_event(binder, KERNEL_BINDER_TRACE_FAIL, file->id, to, node, tx->code,
@@ -1159,10 +1364,11 @@ static int queue_transaction(BinderFile *file, const GuestMemory *memory, const 
         if (reply) fail_pending_reply(binder, pending);
         return post(binder, file->id, tid, BR_FAILED_REPLY, 0, 0);
     }
-    transaction_state(binder, tx, TX_QUEUED);
-    wake_proc(binder, tx->to);
     tx->sequence = ++binder->sequence;
     tx->parent_sequence = pending ? pending->sequence : 0;
+    tx->from_thread = sender ? (uint32_t)(sender - binder->threads) + 1 : 0;
+    transaction_state(binder, tx, TX_QUEUED);
+    wake_proc(binder, tx->to);
     if (kernel_current->record.log)
         record_ipc(kernel_current, reply ? REC_BINDER_REPLY : REC_BINDER_QUEUE,
                    node ? binder->nodes[node - 1].generation : 0, tx->sequence, tx->parent_sequence,
@@ -1184,11 +1390,7 @@ static void free_buffer(BinderFile *file, uint64_t address) {
             memset(file->view + tx->buffer_offset, 0, (size_t)size);
             host_memory_publish(file->backing, tx->buffer_offset, size);
         }
-        if (tx->one_way) {
-            if (tx->node) --binder->nodes[tx->node - 1].async_live;
-            // The next asynchronous call to the same node can now run.
-            wake_proc(binder, tx->to);
-        }
+        // A one-way call's end (its state 0, below) lets the next one to the same node run.
         release_buffer_refs(binder, tx);
         trace_event(binder, KERNEL_BINDER_TRACE_FREE, file->id, tx->from, tx->node,
                     tx->code, 0, tx->sequence, address, 0);
@@ -1202,29 +1404,10 @@ static void free_buffer(BinderFile *file, uint64_t address) {
 
 static void thread_exit(Instance *instance, uint32_t proc, int32_t tid) {
     KernelBinder *binder = instance->binder;
-    KernelBinderThread *thread = thread_of(binder, proc, tid, 0);
-    if (thread) {
-        if (thread->registered && binder->procs[proc - 1].started_threads)
-            --binder->procs[proc - 1].started_threads;
-        *thread = (KernelBinderThread){0};
-    }
-    for (unsigned i = 0; i < binder->nodes_used; ++i) {
-        KernelBinderNode *node = &binder->nodes[i];
-        if (node->owner == proc && node->notice_tid == tid) {
-            node->notice_tid = 0;
-            wake_proc(binder, proc);
-        }
-    }
-    for (unsigned i = 0; i < KERNEL_BINDER_EVENTS; ++i)
-        if (binder->events[i].proc == proc && binder->events[i].tid == tid) {
-            if (binder->events[i].command == BR_CLEAR_DEATH_NOTIFICATION_DONE) {
-                binder->events[i].tid = 0;
-                wake_proc(binder, proc);
-            } else binder->events[i].proc = 0;
-        }
-    for (unsigned i = 0; i < KERNEL_BINDER_TRANSACTIONS; ++i) {
+    for (unsigned i = next_transaction(binder, 0); i < KERNEL_BINDER_TRANSACTIONS;
+         i = next_transaction(binder, i + 1)) {
         KernelBinderTransaction *tx = &binder->transactions[i];
-        if (!tx->state || tx->to != proc || tx->to_tid != tid) continue;
+        if (tx->to != proc || tx->to_tid != tid) continue;
         if (!tx->response_to && !tx->one_way && tx->state != TX_REPLIED && tx->from)
             post(binder, tx->from, tx->from_tid, BR_DEAD_REPLY, 0, 0);
         release_rights(instance, tx);
@@ -1235,6 +1418,30 @@ static void thread_exit(Instance *instance, uint32_t proc, int32_t tid) {
         }
         finish_request(binder, tx);
     }
+    KernelBinderThread *thread = thread_of(binder, proc, tid, 0);
+    if (!thread) return;
+    if (thread->registered && binder->procs[proc - 1].started_threads)
+        --binder->procs[proc - 1].started_threads;
+    // What is left on its todo are notices and events. The process takes the notices and a
+    // pending BR_CLEAR_DEATH_NOTIFICATION_DONE, each in the place its sequence gives it.
+    while (thread->todo.head) {
+        uint32_t work = thread->todo.head;
+        work_remove(binder, work);
+        if (BINDER_REF_KIND(work) == WORK_NODE) {
+            binder->nodes[BINDER_REF_INDEX(work)].notice_tid = 0;
+        } else {
+            assert(BINDER_REF_KIND(work) == WORK_EVENT); // its queued transactions ended above
+            KernelBinderEvent *event = &binder->events[BINDER_REF_INDEX(work)];
+            if (event->command != BR_CLEAR_DEATH_NOTIFICATION_DONE) {
+                free_event(binder, event);
+                continue;
+            }
+            event->tid = 0;
+        }
+        work_insert(binder, proc_list(proc), work);
+        wake_proc(binder, proc);
+    }
+    thread_release(binder, thread);
 }
 
 static int command(BinderFile *file, const GuestMemory *memory, uint32_t code, const void *data) {
@@ -1343,7 +1550,7 @@ static int command(BinderFile *file, const GuestMemory *memory, uint32_t code, c
             thread->registered = 1;
         }
         thread->looper = code != BC_EXIT_LOOPER;
-        if (code == BC_EXIT_LOOPER) thread->waiting = 0;
+        if (code == BC_EXIT_LOOPER) set_waiting(binder, thread, 0);
         return 0;
     }
     default:
@@ -1415,39 +1622,11 @@ static uint64_t buffer_offset(KernelBinder *binder, uint32_t proc, uint64_t size
     return UINT64_MAX;
 }
 
-static int receive_fifo(Instance *instance, GuestFdTable *table, KernelObjectId id) {
-    if (!instance->description_files) return -LINUX_EOPNOTSUPP;
-    guest_description_adopt_lock(instance->description_files);
-    GuestFileDescription *wrapper = guest_description_find(instance->description_files, id.index);
-    int fd;
-    if (wrapper) fd = guest_fd_add_file(table, wrapper, GUEST_FD_CLOEXEC);
-    else {
-        fd = kernel_object_hold(instance->objects, id, instance->processes->self, 0);
-        if (!fd) {
-            GuestFdResource resource;
-            fd = kernel_shared_fifo_adopt(instance, id, &resource);
-            if (fd) kernel_object_put(instance->objects, id);
-            else fd = guest_fd_add(table, resource, GUEST_FD_CLOEXEC);
-        }
-    }
-    guest_description_adopt_unlock(instance->description_files);
-    return fd;
-}
-
-static int receive_fd(BinderFile *file, const KernelBinderFd *right) {
-    Instance *instance = file->instance;
-    GuestFdTable *table = kernel_task_files(kernel_current)->table;
-    if (right->kind == RIGHT_TMPFS)
-        return kernel_tmpfs_install_right(instance, table, right->description, GUEST_FD_CLOEXEC);
-    if (right->kind == RIGHT_FIFO) return receive_fifo(instance, table, right->description);
-    if (right->kind == RIGHT_UNIX)
-        return kernel_unix_install_right(instance->unix_sockets, table, right->endpoint, right->flags, 1);
-    int64_t handle;
-    int error = instance->fetch_handle(instance, right->broker_hold, 0, &handle);
-    if (error) return error;
-    GuestFdResource resource;
-    error = instance->open_handle(instance, handle, right->flags, &resource);
-    return error ? error : guest_fd_add(table, resource, GUEST_FD_CLOEXEC);
+static int receive_fd(BinderFile *file, const KernelBinderFd *carried) {
+    GuestSockets sockets;
+    const KernelFilePlace place = file_place(file->instance, &sockets);
+    int hold_taken;
+    return kernel_file_right_install(&place, &carried->right, GUEST_FD_CLOEXEC, 0, &hold_taken);
 }
 
 static int32_t sender_pid(const BinderFile *file, const KernelBinderTransaction *tx) {
@@ -1554,7 +1733,6 @@ static int deliver(BinderFile *file, const GuestMemory *memory, uint64_t address
     }
     release_rights(file->instance, tx);
     tx->buffer_live = 1;
-    if (tx->one_way && tx->node) ++binder->nodes[tx->node - 1].async_live;
     tx->to_tid = tid;
     transaction_state(binder, tx, TX_DELIVERED);
     if (kernel_current->record.log)
@@ -1566,98 +1744,28 @@ static int deliver(BinderFile *file, const GuestMemory *memory, uint64_t address
     return (int)sizeof(output);
 }
 
-static int pending_oneway(const KernelBinder *binder, const KernelBinderTransaction *queued) {
-    if (queued->node) return binder->nodes[queued->node - 1].async_live != 0;
-    for (unsigned i = next_transaction(binder, 0); i < KERNEL_BINDER_TRANSACTIONS;
-         i = next_transaction(binder, i + 1)) {
-        const KernelBinderTransaction *tx = &binder->transactions[i];
-        if (tx->buffer_live && tx->one_way && tx->to == queued->to && tx->node == queued->node) return 1;
-    }
-    return 0;
+// Whether the thread waits for a reply to a synchronous request of its own.
+static int awaiting_reply(KernelBinder *binder, uint32_t proc, int32_t tid) {
+    const KernelBinderThread *thread = thread_of(binder, proc, tid, 0);
+    return thread && thread->outgoing;
 }
 
-static int awaiting_reply(const KernelBinder *binder, uint32_t proc, int32_t tid) {
-    for (unsigned i = next_transaction(binder, 0); i < KERNEL_BINDER_TRANSACTIONS;
-         i = next_transaction(binder, i + 1)) {
-        const KernelBinderTransaction *tx = &binder->transactions[i];
-        if (!tx->one_way && !tx->response_to && tx->from == proc && tx->from_tid == tid &&
-            (tx->state == TX_QUEUED || tx->state == TX_DELIVERED)) return 1;
-    }
-    return 0;
-}
-
-static void ready_work(BinderFile *file, KernelBinderEvent **event, KernelBinderTransaction **tx,
-                       KernelBinderNode **notice, int *allow_proc) {
+// The next work for the calling thread, as binder_thread_read takes it: the head of the thread's
+// todo, else, when the thread may take process work, the head of the process's. Each list is in
+// the order its work was queued, so the head is the oldest.
+static uint32_t ready_work(BinderFile *file, int *allow_proc) {
     KernelBinder *binder = file->instance->binder;
-    int32_t tid = kernel_current->tid;
-    *event = NULL;
-    *tx = NULL;
-    *notice = NULL;
-    KernelBinderThread *thread = thread_of(binder, file->id, tid, 0);
-    int looper = *allow_proc && thread && thread->looper && !pending_reply(binder, file->id, tid) &&
-                 !awaiting_reply(binder, file->id, tid);
-    // Linux drains the calling thread's todo list before the process todo
-    // list. A waiting caller cannot consume another thread's completion or
-    // process transaction while its own node acquisition is still pending.
-    uint64_t thread_sequence = UINT64_MAX;
-    for (unsigned i = 0; i < KERNEL_BINDER_EVENTS; ++i) {
-        KernelBinderEvent *candidate = &binder->events[i];
-        if (candidate->proc != file->id || (candidate->tid && candidate->tid != tid)) continue;
-        if (candidate->tid && candidate->sequence < thread_sequence) thread_sequence = candidate->sequence;
+    KernelBinderThread *thread = thread_of(binder, file->id, kernel_current->tid, 0);
+    // Linux drains the calling thread's todo list before the process todo list. A waiting caller
+    // (its transaction stack or a request of its own in flight) does not take process work.
+    if (thread && thread->todo.head) {
+        // As in binder_thread_read, draining thread work must not make this read eligible for
+        // process work. libbinder may still hold caller locks while waiting for a one-way completion.
+        *allow_proc = 0;
+        return thread->todo.head;
     }
-    for (unsigned i = next_notice(binder, 0); i < binder->nodes_used; i = next_notice(binder, i + 1)) {
-        KernelBinderNode *candidate = &binder->nodes[i];
-        if (candidate->owner == file->id && candidate->notice_tid == tid && candidate->notice_sequence &&
-            candidate->notice_sequence < thread_sequence) thread_sequence = candidate->notice_sequence;
-    }
-    for (unsigned i = next_transaction(binder, 0); i < KERNEL_BINDER_TRANSACTIONS;
-         i = next_transaction(binder, i + 1)) {
-        KernelBinderTransaction *candidate = &binder->transactions[i];
-        if (candidate->state == TX_QUEUED && candidate->to == file->id && candidate->to_tid == tid &&
-            candidate->to_tid && candidate->sequence < thread_sequence) thread_sequence = candidate->sequence;
-    }
-    if (thread_sequence != UINT64_MAX) looper = 0;
-    // As in binder_thread_read, draining thread work must not make this
-    // read eligible for process work. libbinder may still hold caller locks
-    // while waiting for a one-way completion.
-    *allow_proc = looper;
-    uint64_t sequence = UINT64_MAX;
-    for (unsigned i = 0; i < KERNEL_BINDER_EVENTS; ++i) {
-        KernelBinderEvent *candidate = &binder->events[i];
-        if (candidate->proc != file->id || (candidate->tid ? candidate->tid != tid : !looper)) continue;
-        if (thread_sequence != UINT64_MAX && (!candidate->tid || candidate->sequence != thread_sequence)) continue;
-        if (candidate->sequence < sequence) {
-            *event = candidate;
-            sequence = candidate->sequence;
-        }
-    }
-    for (unsigned i = next_transaction(binder, 0); i < KERNEL_BINDER_TRANSACTIONS;
-         i = next_transaction(binder, i + 1)) {
-        KernelBinderTransaction *candidate = &binder->transactions[i];
-        if (candidate->state != TX_QUEUED || candidate->to != file->id) continue;
-        if (candidate->to_tid ? candidate->to_tid != tid : !looper) continue;
-        if (thread_sequence != UINT64_MAX && (!candidate->to_tid || candidate->sequence != thread_sequence)) continue;
-        if (candidate->one_way && pending_oneway(binder, candidate)) continue;
-        if (candidate->sequence < sequence) {
-            *tx = candidate;
-            sequence = candidate->sequence;
-        }
-    }
-    if (*tx) *event = NULL;
-    for (unsigned i = next_notice(binder, 0); i < binder->nodes_used; i = next_notice(binder, i + 1)) {
-        KernelBinderNode *candidate = &binder->nodes[i];
-        if (candidate->owner != file->id || !candidate->notice_sequence ||
-            (candidate->notice_tid ? candidate->notice_tid != tid : !looper)) continue;
-        if (thread_sequence != UINT64_MAX && (!candidate->notice_tid || candidate->notice_sequence != thread_sequence)) continue;
-        if (candidate->notice_sequence < sequence) {
-            *notice = candidate;
-            sequence = candidate->notice_sequence;
-        }
-    }
-    if (*notice) {
-        *event = NULL;
-        *tx = NULL;
-    }
+    *allow_proc = *allow_proc && thread && thread->looper && !thread->incoming.head && !thread->outgoing;
+    return *allow_proc ? binder->procs[file->id - 1].todo.head : 0;
 }
 
 static int read_node(BinderFile *file, const GuestMemory *memory, uint64_t address, uint64_t capacity,
@@ -1707,14 +1815,15 @@ static int read_node(BinderFile *file, const GuestMemory *memory, uint64_t addre
 
 static int read_one(BinderFile *file, const GuestMemory *memory, BinderWriteRead *io,
                     int *transaction, int *allow_proc) {
-    KernelBinderEvent *event;
-    KernelBinderTransaction *tx;
-    KernelBinderNode *notice;
-    ready_work(file, &event, &tx, &notice, allow_proc);
+    KernelBinder *binder = file->instance->binder;
+    uint32_t work = ready_work(file, allow_proc);
     uint64_t address = io->read_buffer + io->read_consumed;
     uint64_t available = io->read_size - io->read_consumed;
-    if (notice) return read_node(file, memory, address, available, notice);
-    if (event) {
+    if (!work) return -LINUX_EAGAIN;
+    unsigned index = BINDER_REF_INDEX(work);
+    if (BINDER_REF_KIND(work) == WORK_NODE) return read_node(file, memory, address, available, &binder->nodes[index]);
+    if (BINDER_REF_KIND(work) == WORK_EVENT) {
+        KernelBinderEvent *event = &binder->events[index];
         unsigned char output[sizeof(uint32_t) + 2 * sizeof(uint64_t)];
         size_t size = sizeof(event->command) + word_size(event->command);
         if (available < size) return -LINUX_ENOSPC;
@@ -1736,10 +1845,10 @@ static int read_one(BinderFile *file, const GuestMemory *memory, BinderWriteRead
             }
             if (event->command == BR_DEAD_BINDER) *transaction = 1;
         }
-        event->proc = 0;
+        free_event(binder, event);
         return (int)size;
     }
-    if (!tx) return -LINUX_EAGAIN;
+    KernelBinderTransaction *tx = &binder->transactions[index];
     if (available < sizeof(uint32_t) + sizeof(BinderTransaction)) return -LINUX_ENOSPC;
     int result = deliver(file, memory, address, tx);
     if (result > 0) *transaction = 1;
@@ -1763,7 +1872,7 @@ static int read_available(BinderFile *file, const GuestMemory *memory, BinderWri
         unlock(file->instance);
         return -LINUX_ENOSPC;
     }
-    thread->waiting = 0;
+    set_waiting(binder, thread, 0);
     thread->parked = 0;
     while (io->read_size - io->read_consumed >= sizeof(uint32_t)) {
         int transaction = 0;
@@ -1776,11 +1885,8 @@ static int read_available(BinderFile *file, const GuestMemory *memory, BinderWri
     if (delivered) thread->traced_wait = 0;
     if (delivered && thread->looper) {
         KernelBinderProc *proc = &binder->procs[file->id - 1];
-        int another_waiting = 0;
-        for (unsigned i = 0; i < KERNEL_BINDER_THREADS; ++i) {
-            KernelBinderThread *candidate = &binder->threads[i];
-            if (candidate->proc == file->id && candidate->waiting) { another_waiting = 1; break; }
-        }
+        // Another of its threads waits (this one stopped waiting above).
+        int another_waiting = proc->waiting_threads != 0;
         if (!proc->requested_threads && !another_waiting && proc->started_threads < proc->max_threads) {
             uint32_t spawn = BR_SPAWN_LOOPER;
             if (guest_copy_out(memory, io->read_buffer, &spawn, sizeof(spawn))) result = -LINUX_EFAULT;
@@ -1807,7 +1913,7 @@ static int read_available(BinderFile *file, const GuestMemory *memory, BinderWri
         if (!thread->traced_wait)
             trace_event(binder, KERNEL_BINDER_TRACE_WAIT, file->id, 0, 0, 0, 0, 0, 0, 0);
         thread->traced_wait = 1;
-        thread->waiting = 1;
+        set_waiting(binder, thread, 1);
         thread->parked = armed;
     }
     unlock(file->instance);
@@ -1838,7 +1944,10 @@ static int64_t read_commands(BinderFile *file, const GuestMemory *memory, Binder
                 if (hold == KERNEL_PARK) return hold;
                 lock(file->instance);
                 KernelBinderThread *thread = thread_of(file->instance->binder, file->id, task->tid, 0);
-                if (thread) thread->waiting = thread->parked = 0;
+                if (thread) {
+                    set_waiting(file->instance->binder, thread, 0);
+                    thread->parked = 0;
+                }
                 unlock(file->instance);
                 return hold;
             }
@@ -1865,7 +1974,10 @@ static int64_t read_commands(BinderFile *file, const GuestMemory *memory, Binder
     kernel_blocker_destroy(&blocker);
     lock(file->instance);
     KernelBinderThread *thread = thread_of(file->instance->binder, file->id, task->tid, 0);
-    if (thread) thread->waiting = thread->parked = 0;
+    if (thread) {
+        set_waiting(file->instance->binder, thread, 0);
+        thread->parked = 0;
+    }
     unlock(file->instance);
     return result;
 }
@@ -1978,7 +2090,7 @@ static int64_t binder_mmap(void *object, const uint64_t args[6], KernelFileMap m
         if (!result && !view) result = -LINUX_ENOMEM;
         if (!result) {
             uint64_t shared[6] = {args[0], size, args[2], (args[3] & ~(uint64_t)0x0f) | 1, args[4], 0};
-            MmSource source = {.host_file = handle, .length = size, .shared_no_write = 1,
+            MmSource source = {.host_file = handle, .length = size, .shared_no_write = 1, .memory_object = 1,
                                .forbidden_access = GUEST_WRITE, .mapping_flags = GUEST_DONTFORK};
             int64_t address = map(context, shared, &source);
             if (address >= 0) {
@@ -2006,19 +2118,16 @@ static void close_endpoint(Instance *instance, uint32_t id) {
     trace_event(binder, KERNEL_BINDER_TRACE_CLOSE, id, 0, 0, 0, 0, 0, 0, 0);
     unsigned domain = proc->domain;
     if (binder->managers[domain] == id) binder->managers[domain] = 0;
-    for (unsigned i = 0; i < KERNEL_BINDER_EVENTS; ++i)
-        if (binder->events[i].proc == id) binder->events[i].proc = 0;
+    for (unsigned i = 0; i < binder->events_used; ++i)
+        if (binder->events[i].proc == id) free_event(binder, &binder->events[i]);
     for (unsigned i = 0; i < KERNEL_BINDER_REFS; ++i)
         if (binder->deaths[i].proc == id) binder->deaths[i] = (KernelBinderDeath){0};
-    for (unsigned i = 0; i < KERNEL_BINDER_THREADS; ++i)
-        if (binder->threads[i].proc == id) binder->threads[i].proc = 0;
     for (unsigned i = 0; i < KERNEL_BINDER_TRANSACTIONS; ++i) {
         KernelBinderTransaction *tx = &binder->transactions[i];
         if (!tx->state) continue;
         if (tx->to == id) {
             if (tx->from && tx->from != id && !tx->response_to && !tx->one_way && tx->state != TX_REPLIED)
                 post(binder, tx->from, tx->from_tid, BR_DEAD_REPLY, 0, 0);
-            if (tx->buffer_live && tx->one_way && tx->node) --binder->nodes[tx->node - 1].async_live;
             release_buffer_refs(binder, tx);
             release_rights(instance, tx);
             release_allocation(binder, tx);
@@ -2049,12 +2158,15 @@ static void close_endpoint(Instance *instance, uint32_t id) {
     for (unsigned i = 0; i < binder->nodes_used; ++i) {
         KernelBinderNode *node = &binder->nodes[i];
         if (node->owner != id) continue;
+        notice_dequeue(binder, node);
         node->owner = 0;
         node->notices = 0;
-        node->notice_sequence = 0;
-        node->notice_tid = 0;
         update_node(binder, node, 0);
     }
+    // Its threads' lists are empty now: their transactions ended, events and notices went above.
+    for (unsigned i = 0; i < binder->threads_used; ++i)
+        if (binder->threads[i].proc == id) thread_release(binder, &binder->threads[i]);
+    assert(!proc->todo.head && !proc->async.head);
     *proc = (KernelBinderProc){0};
     atomic_fetch_sub(&binder->active, 1);
 }
@@ -2089,14 +2201,11 @@ static uint32_t binder_poll(void *object) {
     BinderFile *file = object;
     if (!owned(file) || !file->id) return GUEST_EVENT_ERR;
     kernel_wake_arm(file->instance->wake, file->watch.point);
-    KernelBinderEvent *event;
-    KernelBinderTransaction *tx;
     lock(file->instance);
-    KernelBinderNode *notice;
     int allow_proc = 1;
-    ready_work(file, &event, &tx, &notice, &allow_proc);
+    uint32_t work = ready_work(file, &allow_proc);
     unlock(file->instance);
-    return event || tx || notice ? GUEST_EVENT_IN | GUEST_EVENT_RDNORM : 0;
+    return work ? GUEST_EVENT_IN | GUEST_EVENT_RDNORM : 0;
 }
 
 static KernelWaiterQueue *binder_wait_queue(void *object, int for_write) {

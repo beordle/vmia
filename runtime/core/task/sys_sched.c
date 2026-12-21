@@ -3,6 +3,7 @@
 
 #include "core/task/sys_sched.h"
 
+#include "core/fs/cgroup.h"
 #include "core/fs/kernfs.h"
 #include "core/instance/process_table.h"
 #include "core/linux_errno.h"
@@ -73,8 +74,20 @@ static int set_sched(KernelTask *task, int32_t pid, const KernelPidSched *want, 
     return table ? kernel_ptable_set_sched(table, task->tid, kernel_task_cred(task), pid, want, fields) : 0;
 }
 
-static uint64_t cpus_of(const KernelPidSched *sched) {
-    return sched->cpus ? sched->cpus & online_cpus_mask() : online_cpus_mask();
+// The online CPUs of thread `pid`'s cpuset (core/fs/cgroup.h): all of them without a cpuset.
+static uint64_t cpuset_of(KernelTask *task, int32_t pid) {
+    KernelProcessTable *table = table_of(task);
+    int32_t tid = !pid ? task->tid : table ? kernel_ptable_pid_resolve(table, task->tid, pid) : 0;
+    uint64_t allowed = table && tid > 0 ? kernel_cgroup_cpus_allowed(task->process->instance, tid) : UINT64_MAX;
+    allowed &= online_cpus_mask();
+    return allowed ? allowed : online_cpus_mask();
+}
+
+// The CPUs a thread runs on: those it asked for within those of its cpuset, or all of its cpuset's
+// when the two do not meet (Linux's cpuset fallback). KernelPidSched.cpus keeps the mask as asked.
+static uint64_t cpus_of(const KernelPidSched *sched, uint64_t cpuset) {
+    uint64_t asked = sched->cpus ? sched->cpus & online_cpus_mask() : online_cpus_mask();
+    return asked & cpuset ? asked & cpuset : cpuset;
 }
 
 // sched_getaffinity (pid, len, mask): the mask's size in bytes.
@@ -84,14 +97,15 @@ int64_t kernel_sched_getaffinity(KernelTask *task, const uint64_t args[6]) {
     KernelPidSched sched;
     int error = sched_of(task, (int32_t)args[0], &sched);
     if (error) return error;
-    uint64_t mask = cpus_of(&sched);
+    uint64_t mask = cpus_of(&sched, cpuset_of(task, (int32_t)args[0]));
     if (guest_copy_out(task->process->memory, args[2], &mask, sizeof(mask))) return -LINUX_EFAULT;
     return (int64_t)sizeof(uint64_t);
 }
 
 // sched_setaffinity (pid, len, mask): Linux's get_user_cpu_mask reads at most one mask, and a
 // shorter one as if the rest were zero; the CPUs the guest is not shown are dropped, and a mask
-// left empty is EINVAL, once the task is found and the caller may change it.
+// left empty, or that meets none of the thread's cpuset's CPUs, is EINVAL once the task is found and
+// the caller may change it.
 int64_t kernel_sched_setaffinity(KernelTask *task, const uint64_t args[6]) {
     KernelPidSched want = {0};
     size_t len = (size_t)args[1] < sizeof(want.cpus) ? (size_t)args[1] : sizeof(want.cpus);
@@ -101,7 +115,7 @@ int64_t kernel_sched_setaffinity(KernelTask *task, const uint64_t args[6]) {
     KernelPidSched now;
     int error = sched_of(task, pid, &now);
     if (error) return error;
-    if (!want.cpus) {
+    if (!(want.cpus & cpuset_of(task, pid))) {
         // EPERM comes first: try the change with the mask unchanged.
         want.cpus = now.cpus;
         error = set_sched(task, pid, &want, KERNEL_SCHED_SET_CPUS);
@@ -117,7 +131,7 @@ int64_t kernel_sched_setaffinity(KernelTask *task, const uint64_t args[6]) {
 int64_t kernel_getcpu(KernelTask *task, const uint64_t args[6]) {
     KernelPidSched sched;
     sched_of(task, 0, &sched);
-    uint32_t ids[2] = {(uint32_t)__builtin_ctzll(cpus_of(&sched)), 0};
+    uint32_t ids[2] = {(uint32_t)__builtin_ctzll(cpus_of(&sched, cpuset_of(task, 0))), 0};
     for (int i = 0; i < 2; ++i)
         if (args[i] && guest_copy_out(task->process->memory, args[i], &ids[i], sizeof(ids[i]))) return -LINUX_EFAULT;
     return 0;

@@ -12,6 +12,10 @@ extern "C" {
 
 typedef struct X11Display X11Display;
 
+// Loads libX11 and what it needs into this process and keeps it there, for a worker to call before
+// it enters its sandbox (which grants no path of the host's libraries): x11_display_create's own
+// dlopen then finds it loaded. Nothing happens when it is not there; x11_display_create says so.
+void x11_display_preload(void);
 X11Display *x11_display_create(char *why, size_t why_size);
 void x11_display_set_callbacks(X11Display *d, const HostDisplayCallbacks *cb);
 HostDisplayHal x11_display_hal(X11Display *d);

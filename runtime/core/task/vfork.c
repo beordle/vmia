@@ -90,12 +90,15 @@ static void use_descriptors(KernelVforkChild *child, GuestFdTable *table) {
     child->kernel_files.table = table;
 }
 
-GuestFdTable *kernel_vfork_unshare_files(KernelVforkChild *child) {
-    GuestFdTable *shared = child->kernel_files.table;
-    if (shared == &child->files) return NULL;
-    guest_fd_table_copy(shared, &child->files);
+int kernel_vfork_unshare_files(KernelVforkChild *child, GuestFdTable **shared) {
+    GuestFdTable *table = child->kernel_files.table;
+    *shared = NULL;
+    if (table == &child->files) return 0;
+    int error = guest_fd_table_copy(table, &child->files);
+    if (error) return error; // the child goes on with the parent's descriptors
     use_descriptors(child, &child->files);
-    return shared;
+    *shared = table;
+    return 0;
 }
 
 void kernel_vfork_rejoin_files(KernelVforkChild *child, GuestFdTable *shared) {
@@ -131,8 +134,11 @@ int kernel_vfork_start(KernelTask *task, KernelVforkChild *child, uint64_t flags
     }
     if (flags & KERNEL_CLONE_FILES) {
         table->shared_owner_pid = guest_fd_lock_owner(table, parent->pid);
-    } else {
-        guest_fd_table_copy(files->table, table);
+    } else if ((error = guest_fd_table_copy(files->table, table))) {
+        kernel_files_release(&child->kernel_files);
+        kernel_signal_unshare_actions(process);
+        release_record(record);
+        return error;
     }
     child->sockets = *parent->sockets;
     child->sockets.kernel_files = &child->kernel_files;
@@ -140,16 +146,13 @@ int kernel_vfork_start(KernelTask *task, KernelVforkChild *child, uint64_t flags
     process->files = &child->kernel_files;
     process->sockets = &child->sockets;
     // The child shares the parent's address space and retains its own process identity.
-    process->machine = parent->machine;
+    kernel_process_inherit_kind(process, parent);
     process->pid = parent->pid; // the table's own once kernel_clone_task has it
-    process->abi = parent->abi;
     process->host = parent->host;
     process->instance = parent->instance;
     process->mn_sched = parent->mn_sched;
     process->memory = parent->memory;
     process->futex_words = parent->futex_words;
-    process->vdso_sigreturn = parent->vdso_sigreturn;
-    process->signal_layout = parent->signal_layout;
     atomic_store(&process->ignored, atomic_load(&parent->ignored));
     atomic_store(&process->ignored_caught, atomic_load(&parent->ignored_caught));
     process->shared_locks = parent->shared_locks ? parent->shared_locks : &parent->locks;

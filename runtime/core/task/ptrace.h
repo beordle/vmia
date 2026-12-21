@@ -111,7 +111,7 @@ int kernel_ptrace_syscall_enter(struct KernelTask *task, uint64_t number, const 
 // The same call, once seccomp's filters let it run, as it is about to (the dispatcher, for
 // KERNEL_WORK_PTRACE): 1 when it stops first, as kernel_ptrace_syscall_enter's do: the
 // PTRACE_EVENT_EXIT of exit and exit_group (Linux's do_exit, which seccomp's look precedes).
-int kernel_ptrace_syscall_run(struct KernelTask *task, uint64_t number, const uint64_t args[6]);
+int kernel_ptrace_syscall_run(struct KernelTask *task, GuestMachine machine, uint64_t number, const uint64_t args[6]);
 // The way out of a call that did not run (KernelTraceStop.before), under the SIGNAL class's locks,
 // with the registers of its call `number`: 1 when the thread is stopped now (kernel_signal_hold
 // goes on); 0 when it took a signal instead, and runs the call again once delivery is done.

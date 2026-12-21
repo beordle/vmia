@@ -568,7 +568,8 @@ static void bm_type_unmount(struct Instance *instance, const KernelMountRecord *
 }
 
 static int bm_type_attach(struct Instance *instance, const KernelMountRecord *record, void **fs,
-                          const KernelFsOps **ops, KernelFsNode *root) {
+                          const KernelFsOps **ops, KernelFsNode *root, const struct KernelFiles *files) {
+    (void)files;
     (void)record;
     if (!instance || !instance->binfmt) return -LINUX_ENODEV;
     *fs = instance->binfmt;

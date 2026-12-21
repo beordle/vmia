@@ -493,7 +493,7 @@ static X86WindowResult emit_substituted(X86Emit *e, const unsigned char *bytes, 
     // d decodes the instruction as the guest has it; the borrowed register may need a REX bit
     // it does not have.
     X86Decoded sub;
-    if (x86_decode(bytes, d->len, &sub) || sub.len != d->len) return X86_WINDOW_UNSUPPORTED;
+    if (x86_decode_like(bytes, d->len, &sub, d) || sub.len != d->len) return X86_WINDOW_UNSUPPORTED;
     int32_t disp;
     memcpy(&disp, bytes + d->disp_pos, 4);
     emit_movabs(e, far, guest_next_rip + (uint64_t)(int64_t)disp);
@@ -513,7 +513,7 @@ static X86WindowResult emit_rsp_memory_chunked(X86Emit *e, const unsigned char *
                                                unsigned fields, unsigned tmp, uint64_t guest_next_rip) {
     if (fields != FIELD_REG) return X86_WINDOW_UNSUPPORTED;
     X86Decoded sub;
-    if (x86_decode(bytes, d->len, &sub) || sub.len != d->len) return X86_WINDOW_UNSUPPORTED;
+    if (x86_decode_like(bytes, d->len, &sub, d) || sub.len != d->len) return X86_WINDOW_UNSUPPORTED;
     Held held = {0};
     borrow(e, &held, tmp, SLOT_DEEP0, X86_WINDOW_WORD_HOLD3);
     x86_window_guest_rsp(e, tmp, 0);
@@ -1229,7 +1229,7 @@ void x86_window_r15_plan(const X86Emit *e, const unsigned char *raw, const X86De
         size_t at = d->prefix_end + (d->has_vex == 2 ? 1 : 2); // VEX's byte 1, or byte 2 of the others
         b[at] = (unsigned char)((b[at] & ~0x78u) | ((~tmp & 15u) << 3));
     }
-    if (x86_decode(b, d->len, &plan->decoded) || plan->decoded.len != d->len) return; // (never)
+    if (x86_decode_like(b, d->len, &plan->decoded, d) || plan->decoded.len != d->len) return; // (never)
     // r15 in the address alone (not an EVEX one with a disp8, which a LEA would not scale).
     plan->base_only = !(fields & ~(unsigned)(FIELD_BASE | FIELD_INDEX)) && !d->has_fs && !d->has_gs &&
                       guest_memory_operand(d) && !rsp_fields(d) && !vsib(d) && !(d->has_vex == 4 && d->disp_size == 1);

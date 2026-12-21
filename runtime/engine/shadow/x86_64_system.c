@@ -8,7 +8,14 @@
 //   INT n        n = 3: SIGTRAP; n = 4: SIGSEGV, both reported after the instruction (their IDT gates
 //                are open to user mode); n = 0x80: Linux i386 set_thread_area when the backend
 //                has compatibility mode, -ENOSYS for other i386 calls. Any other n: SIGSEGV
-//                (#GP), at the instruction. INT1 (ICEBP): SIGTRAP after it.
+//                (#GP), at the instruction, whose error code names the IDT entry. INT1 (ICEBP):
+//                SIGTRAP (TRAP_BRKPT) after it, si_addr the next instruction. Their other prefixes
+//                do nothing.
+//   LOCK         before any of these: SIGILL (#UD) at the instruction, before anything else.
+//   an instruction the CPU cannot fetch (X86_SYSTEM_FETCH), read again here, up to 15 bytes of
+//                executable memory: longer than 15 bytes, SIGSEGV (#GP, error code 0) at the
+//                instruction, whatever it is; cut short, SIGSEGV (#PF) at the first byte that
+//                cannot be executed, SEGV_MAPERR or SEGV_ACCERR as Linux finds the memory there.
 //   SYSENTER     SIGSEGV at the instruction, as on a kernel without IA32 emulation (Intel), and
 //                SYSEXIT, SYSRET (privileged): the same.
 //   far CALL, far JMP, RETF, IRET
@@ -35,6 +42,7 @@
 #include "../../arch/x86_64/bcd.h"
 #include "../../arch/x86_64/compat.h"
 #include "../../abi/guest_abi.h"
+#include "../../abi/x86_64/user_desc.h"
 
 #include <string.h>
 
@@ -86,12 +94,15 @@ static void raise_trap(Insn *insn, uint32_t trapno, int after) {
 static void general_protection(Insn *insn) { raise_at(insn, LINUX_SIGSEGV, LINUX_SI_KERNEL, 0, 0); }
 static void invalid_opcode(Insn *insn) { raise_at(insn, LINUX_SIGILL, LINUX_ILL_ILLOPN, insn->rip, 0); }
 
-// #GP for a selector the instruction may not load: its error code is the selector without its RPL.
-static void selector_fault(Insn *insn, uint16_t selector) {
+// #GP with the error code `error` in the signal frame, at the instruction.
+static void general_protection_error(Insn *insn, uint32_t error) {
     insn->state->saved_rip = insn->rip;
     x86_shadow_raise(insn->state, (X86ShadowSignal){.signal = LINUX_SIGSEGV, .code = LINUX_SI_KERNEL,
-                                                    .has_trap = 1, .trapno = 13, .error = selector & 0xfffcu});
+                                                    .has_trap = 1, .trapno = 13, .error = error});
 }
+
+// #GP for a selector the instruction may not load: its error code is the selector without its RPL.
+static void selector_fault(Insn *insn, uint16_t selector) { general_protection_error(insn, selector & 0xfffcu); }
 
 static void invalid_code_selector(Insn *insn, uint16_t selector) {
     const X86ShadowHost *host = x86_shadow_host(insn->state);
@@ -175,8 +186,9 @@ static int decode_at(Insn *insn, uint64_t rip, size_t length, X86SystemOp op) {
     if (readable) guest_memory_read(memory, rip, insn->raw, length);
     unlock_memory(insn->state);
     int compat = in_compat(insn->state);
-    if (!readable || (compat ? x86_decode_compat : x86_decode)(insn->raw, length, &insn->d) || insn->d.len != length)
-        return -1;
+    unsigned mode = x86_shadow_decode_mode(x86_shadow_host(insn->state), compat);
+    int status = readable ? x86_decode_as(insn->raw, length, &insn->d, mode) : -1;
+    if (status || insn->d.len != length) return -1;
     insn->rip = rip;
     insn->next = compat ? (uint32_t)(rip + length) : rip + length;
     if (op == X86_SYSTEM_COMPAT) {
@@ -289,6 +301,124 @@ static void segment_branch(Insn *insn) {
     state->saved_rip = target;
 }
 
+// Sets the low `width` bytes of a general register as the CPU does: 4 clears the high half.
+static void set_low(uint64_t *reg, uint64_t value, unsigned width) {
+    if (width == 8) *reg = value;
+    else if (width == 4) *reg = (uint32_t)value;
+    else *reg = (*reg & ~((UINT64_C(1) << 8 * width) - 1)) | (value & ((UINT64_C(1) << 8 * width) - 1));
+}
+
+// RFLAGS' CF, PF, AF, ZF, SF and OF of CMP a, b at `width` bytes.
+static uint64_t compare_flags(uint64_t a, uint64_t b, unsigned width) {
+    uint64_t mask = width == 8 ? ~UINT64_C(0) : (UINT64_C(1) << 8 * width) - 1, sign = UINT64_C(1) << (8 * width - 1);
+    a &= mask, b &= mask;
+    uint64_t r = (a - b) & mask, flags = 0;
+    if (a < b) flags |= 0x1;
+    if (!(__builtin_popcount((unsigned)(r & 0xffu)) & 1)) flags |= 0x4;
+    if ((a ^ b ^ r) & 0x10u) flags |= 0x10;
+    if (!r) flags |= 0x40;
+    if (r & sign) flags |= 0x80;
+    if ((a ^ b) & (a ^ r) & sign) flags |= 0x800;
+    return flags;
+}
+
+enum { STRING_BATCH = 4096 };
+
+// MOV with moffs, the string instructions, XLAT, INS and OUTS with an FS or GS prefix in 64-bit
+// code (X86_SYSTEM_SEGMENT_STRING), whose operand the translator has no ModRM to rewrite for. The
+// segment's base is added to the offset (moffs, RSI, RBX + AL), which a 32-bit address size (67)
+// first cuts to 32 bits, as x86_insn_operand_address does a ModRM operand's; STOS, SCAS and the
+// destination of MOVS and CMPS are ES:RDI, which takes no override. With 67 the instruction's
+// RSI, RDI and RCX are 32-bit registers, written zero-extended even when REP runs no iteration (as
+// an Intel CPU does). REP runs STRING_BATCH iterations at most, then the instruction again, so that
+// a signal is taken between batches as the CPU takes an interrupt between iterations; a fault
+// leaves the registers as the iterations done left them, at the instruction. INS and OUTS raise
+// #GP, as without I/O privilege; LOCK #UD. Each element is one access_guest: slow, for
+// instructions compilers do not emit with these prefixes.
+static void segment_string(Insn *insn) {
+    X86ThreadState *state = insn->state;
+    const X86Decoded *d = &insn->d;
+    unsigned op = d->opcode;
+    for (size_t i = 0; i < d->prefix_end; ++i)
+        if (insn->raw[i] == 0xf0u) {
+            invalid_opcode(insn);
+            return;
+        }
+    if (op >= 0x6cu && op <= 0x6fu) {
+        general_protection(insn);
+        return;
+    }
+    uint64_t segment = d->has_gs ? state->gs_base : state->fs_base;
+    uint64_t mask = d->has_67 ? UINT32_MAX : UINT64_MAX;
+    unsigned width = !(op & 1u) || op == 0xd7u ? 1 : d->ext & 8u ? 8 : d->has_66 ? 2 : 4;
+    uint64_t *rax = &state->saved_rax, *rcx = &state->saved_rcx, *rbx = &state->saved_rbx, *rsi = &state->saved_rsi,
+             *rdi = &state->saved_rdi;
+    uint64_t value = 0, other = 0;
+    if (op <= 0xa3u || op == 0xd7u) {
+        uint64_t offset = 0;
+        if (op == 0xd7u) offset = (*rbx + (uint8_t)*rax) & mask;
+        else memcpy(&offset, insn->raw + d->imm_pos, d->imm_size); // 4 bytes with 67, zero-extended
+        if (op == 0xa2u || op == 0xa3u) {
+            if (access_guest(insn, segment + offset, rax, width, 1)) return;
+        } else {
+            if (read_guest(insn, segment + offset, &value, width)) return;
+            set_low(rax, value, width);
+        }
+        state->saved_rip = insn->next;
+        return;
+    }
+    unsigned kind = op & ~1u; // A4 MOVS, A6 CMPS, AA STOS, AC LODS, AE SCAS
+    int source = kind == 0xa4u || kind == 0xa6u || kind == 0xacu, destination = kind != 0xacu;
+    int rep = d->pp == X86_PP_F3 || d->pp == X86_PP_F2;
+    uint64_t step = state->saved_rflags & 0x400u ? (uint64_t)0 - width : width; // DF
+    // A guest that single-steps (guest_tf) has its SIGTRAP after each iteration, at the instruction
+    // until the last, as the CPU raises #DB.
+    unsigned batch = state->guest_tf ? 1 : STRING_BATCH;
+    for (unsigned done = 0; !rep || (*rcx & mask) != 0; ++done) {
+        if (done == batch) {
+            state->saved_rip = insn->rip;
+            return;
+        }
+        uint64_t from = segment + (*rsi & mask), to = *rdi & mask;
+        if (source && read_guest(insn, from, &value, width)) return;
+        if (kind == 0xa4u && access_guest(insn, to, &value, width, 1)) return;
+        if (kind == 0xaau && access_guest(insn, to, rax, width, 1)) return;
+        if ((kind == 0xa6u || kind == 0xaeu) && read_guest(insn, to, &other, width)) return;
+        if (kind == 0xacu) set_low(rax, value, width);
+        if (kind == 0xa6u || kind == 0xaeu) {
+            uint64_t flags = kind == 0xa6u ? compare_flags(value, other, width) : compare_flags(*rax, other, width);
+            state->saved_rflags = (state->saved_rflags & ~(uint64_t)0x8d5u) | flags;
+        }
+        if (source) set_low(rsi, *rsi + step, d->has_67 ? 4 : 8);
+        if (destination) set_low(rdi, *rdi + step, d->has_67 ? 4 : 8);
+        if (!rep) break;
+        set_low(rcx, *rcx - 1, d->has_67 ? 4 : 8);
+        // REPE and REPNE of CMPS and SCAS: on while ZF is set (F3) or clear (F2).
+        if ((kind == 0xa6u || kind == 0xaeu) && !(state->saved_rflags & 0x40u) == (d->pp == X86_PP_F3)) break;
+    }
+    if (d->has_67) {
+        if (source) *rsi = (uint32_t)*rsi;
+        if (destination) *rdi = (uint32_t)*rdi;
+        if (rep) *rcx = (uint32_t)*rcx;
+    }
+    state->saved_rip = insn->next;
+}
+
+int x86_shadow_selector_base(const X86ThreadState *state, uint16_t selector, uint64_t *base) {
+    *base = 0;
+    if (!(selector & 0xfffcu)) return 0; // a null selector
+    switch (selector | 3u) { // any RPL: the segments' DPL is 3
+    case USER32_CS: case USER_DS: case USER_CS: case CPUNODE: return 0;
+    default: break;
+    }
+    // The table bit: the address space's LDT (modify_ldt); else the thread's GDT TLS entries.
+    if (selector & 4u) return x86_shadow_ldt_base(state, (unsigned)selector >> 3, base);
+    unsigned slot = (selector >> 3) - X86_TLS_FIRST;
+    if (slot >= 3 || !state->compat_tls[slot][2]) return -1;
+    *base = state->compat_tls[slot][0];
+    return 0;
+}
+
 static int load_segment(Insn *insn, uint64_t selector, unsigned index) {
     selector &= 0xffffu;
     if (index == 1 || index >= 6) {
@@ -299,22 +429,13 @@ static int load_segment(Insn *insn, uint64_t selector, unsigned index) {
         selector_fault(insn, (uint16_t)selector);
         return -1;
     }
-    if (selector & 0xfffcu) {
-        uint64_t base = 0;
-        switch (selector | 3u) { // any RPL: the segments' DPL is 3
-        case USER32_CS: case USER_DS: case USER_CS: case CPUNODE: break;
-        default: {
-            unsigned slot = (selector >> 3) - X86_TLS_FIRST;
-            if ((selector & 4u) || slot >= 3 || !insn->state->compat_tls[slot][2]) {
-                selector_fault(insn, (uint16_t)selector);
-                return -1;
-            }
-            base = insn->state->compat_tls[slot][0];
-        }
-        }
-        if (index == 4) insn->state->fs_base = base;
-        if (index == 5) insn->state->gs_base = base;
+    uint64_t base;
+    if (x86_shadow_selector_base(insn->state, (uint16_t)selector, &base)) {
+        selector_fault(insn, (uint16_t)selector);
+        return -1;
     }
+    if (index == 4) insn->state->fs_base = base;
+    if (index == 5) insn->state->gs_base = base;
     insn->state->segment_selectors[index] = (uint16_t)selector;
     return 0;
 }
@@ -702,33 +823,50 @@ static void restore_extended_state(Insn *insn) {
     state->saved_rip = insn->next;
 }
 
-// Linux's i386 set_thread_area ABI. Descriptors stay in the guest thread state.
+int64_t x86_shadow_tls_area(X86ThreadState *state, int set, X86TlsDescriptor *desc) {
+    int64_t slot = desc->entry - (int64_t)X86_TLS_FIRST;
+    if (!set) {
+        if (slot < 0 || slot >= 3) return -LINUX_EINVAL;
+        *desc = (X86TlsDescriptor){.entry = desc->entry, .base = state->compat_tls[slot][0],
+                                   .limit = state->compat_tls[slot][1],
+                                   .flags = state->compat_tls[slot][2] ? state->compat_tls[slot][2] : 0x28};
+        return 0;
+    }
+    int allocate = desc->entry == -1;
+    if (allocate) {
+        for (slot = 0; slot < 3 && state->compat_tls[slot][2]; ++slot) {}
+        if (slot == 3) return -LINUX_ESRCH;
+    }
+    int empty = x86_user_desc_empty(desc->base, desc->limit, desc->flags);
+    if (slot < 0 || slot >= 3 || !x86_user_desc_tls_okay(desc->base, desc->limit, desc->flags)) return -LINUX_EINVAL;
+    desc->entry = X86_TLS_FIRST + (int32_t)slot;
+    state->compat_tls[slot][0] = desc->base;
+    state->compat_tls[slot][1] = desc->limit;
+    // The fields alone (get_thread_area gives back no padding), and 0 for an empty entry.
+    state->compat_tls[slot][2] = empty ? 0 : desc->flags & X86_DESC_FIELDS;
+    // As Linux's set_tls_desc and its reload of the segments: an FS or GS that names the entry
+    // takes its new base now (a clone child's GS, which CLONE_SETTLS gives its own descriptor).
+    for (unsigned index = 4; index <= 5; ++index) {
+        uint16_t selector = state->segment_selectors[index];
+        if ((selector & 4u) || (selector >> 3) != (unsigned)desc->entry) continue;
+        uint64_t base = empty ? 0 : desc->base;
+        if (index == 4) state->fs_base = base;
+        else state->gs_base = base;
+    }
+    return 0;
+}
+
+// Linux's i386 set_thread_area, for a host that leaves int $0x80 to the engine
+// (X86ShadowHost.ia32_syscalls 0). Descriptors stay in the guest thread state.
 static int64_t set_thread_area(X86ThreadState *state, uint32_t address) {
     const GuestMemory *memory = x86_shadow_host(state)->memory;
-    struct { int32_t entry; uint32_t base, limit, flags; } desc;
+    X86TlsDescriptor desc;
     int64_t result = -LINUX_EFAULT;
     lock_memory(state);
     if (guest_copy_in(memory, address, &desc, sizeof(desc))) goto out;
-    int64_t slot = desc.entry - (int64_t)X86_TLS_FIRST;
     int allocate = desc.entry == -1;
-    if (allocate) {
-        for (slot = 0; slot < 3 && state->compat_tls[slot][2]; ++slot) {}
-        if (slot == 3) { result = -LINUX_ESRCH; goto out; }
-    }
-    int empty = !desc.base && !desc.limit && (desc.flags == 0 || desc.flags == 0x28);
-    if (slot < 0 || slot >= 3 ||
-        (!empty && (!(desc.flags & 1u) || (desc.flags & ~0x7fu) || (desc.flags & 0x26u)))) {
-        result = -LINUX_EINVAL;
-        goto out;
-    }
-    if (allocate) {
-        desc.entry = X86_TLS_FIRST + slot;
-        if (guest_copy_out(memory, address, &desc.entry, sizeof(desc.entry))) goto out;
-    }
-    state->compat_tls[slot][0] = desc.base;
-    state->compat_tls[slot][1] = desc.limit;
-    state->compat_tls[slot][2] = empty ? 0 : desc.flags;
-    result = 0;
+    result = x86_shadow_tls_area(state, 1, &desc);
+    if (!result && allocate && guest_copy_out(memory, address, &desc.entry, sizeof(desc.entry))) result = -LINUX_EFAULT;
 out:
     unlock_memory(state);
     return result;
@@ -782,13 +920,12 @@ static void interrupt(Insn *insn) {
     case 4: raise_trap(insn, TRAP_OF, 1); return;
     case 0x80: // as SYSCALL, no single-step trap after it (x86_64_shadow_handle_syscall)
         insn->state->step_pending = 0;
-        insn->state->saved_rax = x86_shadow_compat_syscall(insn->state);
         insn->state->saved_rip = insn->next;
+        if (insn->state->engine->host.ia32_syscalls) insn->state->ia32_call = 1; // the host's (handle_trap)
+        else insn->state->saved_rax = x86_shadow_compat_syscall(insn->state);
         return;
     default: // a gate user mode may not use: #GP whose error code names the IDT entry
-        insn->state->saved_rip = insn->rip;
-        x86_shadow_raise(insn->state, (X86ShadowSignal){.signal = LINUX_SIGSEGV, .code = LINUX_SI_KERNEL,
-                                                        .has_trap = 1, .trapno = 13, .error = (uint32_t)vector << 3 | 2u});
+        general_protection_error(insn, (uint32_t)vector << 3 | 2u);
         return;
     }
 }
@@ -1165,17 +1302,68 @@ static void push_or_pop_flags(Insn *insn, int pop) {
     state->saved_rip = insn->next;
 }
 
+// Whether the instruction has a LOCK prefix, which none of the system instructions may have.
+static int locked(const Insn *insn) { return memchr(insn->raw, 0xf0, insn->d.prefix_end) != NULL; }
+
+// X86_SYSTEM_FETCH: the instruction at `rip` as the CPU fetches it, from up to 15 bytes of
+// executable guest memory, across mappings. Longer than 15 bytes: #GP(0), before the CPU looks at
+// what the bytes are; on a CPU that fetches the 16th byte first (guest_cpu_x86_fetches_16th_byte),
+// a page fault there where it cannot be executed. Cut short: a page fault at the first byte that
+// cannot be executed, as Linux reports it (x86_cpu_fetch_fault says the same for the IR's).
+// Invalid: #UD, as the translator's ud2 would be. Else the memory after it became executable, or
+// changed, since the translation: translated again, alone, from what is there now
+// (X86ThreadState.single_rip, the engine's translate_locked), which decodes it as here (decode.h: a
+// decode does not depend on the bytes after the instruction), so that it does not come back here.
+static void fetch_instruction(Insn *insn, uint64_t rip) {
+    X86ThreadState *state = insn->state;
+    const GuestMemory *memory = x86_shadow_host(state)->memory;
+    int compat = in_compat(state);
+    size_t fetched = guest_cpu_x86_fetches_16th_byte(&x86_shadow_host(state)->policy.cpu) ? 16 : 15;
+    lock_memory(state);
+    size_t n = guest_memory_prefix(memory, (GuestAddress){rip}, fetched, GUEST_EXEC);
+    if (n) guest_memory_read(memory, rip, insn->raw, n);
+    int access = n < fetched ? guest_memory_access_at(memory, rip + n) : 0;
+    unlock_memory(state);
+    insn->rip = rip;
+    unsigned mode = x86_shadow_decode_mode(x86_shadow_host(state), compat);
+    int status = x86_decode_as(insn->raw, n < 15 ? n : 15, &insn->d, mode);
+    if (status == X86_DECODE_TOO_LONG && n < fetched) status = X86_DECODE_CUT; // the 16th byte's fault
+    if (status == X86_DECODE_TOO_LONG) {
+        general_protection_error(insn, 0);
+    } else if (status == X86_DECODE_CUT) {
+        state->saved_rip = rip;
+        x86_shadow_raise(state, (X86ShadowSignal){.signal = LINUX_SIGSEGV,
+                                                  .code = access < 0 ? LINUX_SEGV_MAPERR : LINUX_SEGV_ACCERR,
+                                                  .address = rip + n, .has_trap = 1, .trapno = 14,
+                                                  .error = 0x14u | (access > 0 ? 1u : 0u)});
+    } else if (status) {
+        invalid_opcode(insn); // what is there now is no instruction (or none the translator takes)
+    } else {
+        state->saved_rip = rip;
+        state->single_rip = compat ? x86_compat_id(rip) : rip;
+    }
+}
+
 void x86_shadow_system(X86ThreadState *state, uint64_t guest_rip, uint64_t info) {
     Insn insn = {.state = state};
     X86SystemOp op = (X86SystemOp)x86_trap_op(info);
+    if (op == X86_SYSTEM_FETCH) {
+        fetch_instruction(&insn, guest_rip);
+        return;
+    }
     if (decode_at(&insn, guest_rip, x86_trap_length(info), op)) {
         // The code changed since it was translated (or went away): start over at the instruction.
         state->saved_rip = guest_rip;
         return;
     }
+    // LOCK where it may not be: #UD, which the CPU raises when it decodes the instruction.
+    if (locked(&insn)) {
+        invalid_opcode(&insn);
+        return;
+    }
     switch (op) {
     case X86_SYSTEM_INT: interrupt(&insn); return;
-    case X86_SYSTEM_INT1: raise_at(&insn, LINUX_SIGTRAP, LINUX_TRAP_BRKPT, 0, 1); return;
+    case X86_SYSTEM_INT1: raise_at(&insn, LINUX_SIGTRAP, LINUX_TRAP_BRKPT, insn.next, 1); return; // send_sigtrap
     case X86_SYSTEM_SYSENTER: general_protection(&insn); return;
     case X86_SYSTEM_FAR_CALL: far_call_or_jump(&insn, 1); return;
     case X86_SYSTEM_FAR_JMP: far_call_or_jump(&insn, 0); return;
@@ -1185,6 +1373,7 @@ void x86_shadow_system(X86ThreadState *state, uint64_t guest_rip, uint64_t info)
     case X86_SYSTEM_RETF: far_return(&insn); return;
     case X86_SYSTEM_IRET: interrupt_return(&insn); return;
     case X86_SYSTEM_SEGMENT_BRANCH: segment_branch(&insn); return;
+    case X86_SYSTEM_SEGMENT_STRING: segment_string(&insn); return;
     case X86_SYSTEM_SEGMENT: segment(&insn); return;
     case X86_SYSTEM_FSGSBASE: invalid_opcode(&insn); return;
     case X86_SYSTEM_RDPKRU: protection_keys(&insn, 0); return;

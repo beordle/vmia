@@ -15,7 +15,8 @@
 #include <stdint.h>
 
 enum {
-    KERNEL_CRED_GROUPS = 32, // the most supplementary groups a thread has (this kernel's NGROUPS_MAX)
+    KERNEL_NGROUPS_MAX = 65536,     // the most supplementary groups a thread has (Linux's NGROUPS_MAX)
+    KERNEL_CRED_GROUPS_INLINE = 32, // the most kept in the credentials themselves; more are a list
     KERNEL_CAP_LAST = 40,    // CAP_CHECKPOINT_RESTORE
 };
 
@@ -39,11 +40,14 @@ enum {
     KERNEL_CAP_SYS_CHROOT = 18,
     KERNEL_CAP_SYS_PTRACE = 19,
     KERNEL_CAP_SYS_ADMIN = 21,
+    KERNEL_CAP_SYS_BOOT = 22,
     KERNEL_CAP_SYS_NICE = 23,
     KERNEL_CAP_SYS_RESOURCE = 24,
+    KERNEL_CAP_SYS_TIME = 25,
     KERNEL_CAP_MKNOD = 27,
     KERNEL_CAP_SETFCAP = 31,
     KERNEL_CAP_MAC_OVERRIDE = 32,
+    KERNEL_CAP_SYSLOG = 34,
     KERNEL_CAP_WAKE_ALARM = 35,
     KERNEL_CAP_BLOCK_SUSPEND = 36,
 };
@@ -79,9 +83,14 @@ typedef struct KernelCredentials {
     uint32_t securebits;
     uint8_t no_new_privs;
     uint8_t reserved[3];
-    uint32_t ngroups;
+    uint32_t ngroups; // supplementary groups, at most KERNEL_NGROUPS_MAX
     KernelUserNamespaceId user_namespace;
-    uint32_t groups[KERNEL_CRED_GROUPS]; // sorted, the first ngroups
+    // Where the groups are: up to KERNEL_CRED_GROUPS_INLINE, the first ngroups of `groups` (and
+    // group_list 0); more, the instance's list `group_list` (core/task/group_lists.h), which the
+    // process table's record holding these credentials retains (and `groups` all 0). Sorted either way.
+    uint32_t group_list;
+    uint32_t reserved2;
+    uint32_t groups[KERNEL_CRED_GROUPS_INLINE];
 } KernelCredentials;
 
 enum { KERNEL_ID_KEEP = -1 }; // an id argument that leaves the id as it is ((uid_t)-1)
@@ -115,6 +124,14 @@ KernelCredentials kernel_cred_make(uint32_t uid, uint32_t gid);
 // Existing resource checks target the initial user namespace, as Linux's capable() does.
 int kernel_cred_capable(const KernelCredentials *cred, int capability);
 int kernel_cred_effective_cap(const KernelCredentials *cred, int capability);
+// The instance's group lists, which credentials of more than KERNEL_CRED_GROUPS_INLINE groups name:
+// set by each host process as it attaches to the instance's memory (NULL: none, as without a table).
+struct KernelGroupLists;
+void kernel_cred_group_lists_attach(const struct KernelGroupLists *lists);
+// The supplementary groups, sorted: their count, and *groups. The groups of a thread's own
+// credentials, or of a copy taken under the process table's lock while that lock is held
+// (another thread's: kernel_ptable_cred_groups). 0 for a list that is not there.
+uint32_t kernel_cred_groups(const KernelCredentials *cred, const uint32_t **groups);
 // Whether `gid` is the file-system gid or a supplementary group (in_group_p).
 int kernel_cred_in_group(const KernelCredentials *cred, uint32_t gid);
 // The same for the effective gid (in_egroup_p).
@@ -132,8 +149,14 @@ int kernel_cred_setresgid(KernelCredentials *cred, uint32_t rgid, uint32_t egid,
 // setfsuid and setfsgid: return the old id, whatever happens (as Linux).
 uint32_t kernel_cred_setfsuid(KernelCredentials *cred, uint32_t fsuid, uint32_t root);
 uint32_t kernel_cred_setfsgid(KernelCredentials *cred, uint32_t fsgid);
-// setgroups: `count` groups, any order. -EPERM without CAP_SETGID, -EINVAL for too many.
+// setgroups: `count` groups, any order, kept in the credentials themselves. -EPERM without
+// CAP_SETGID, -EINVAL beyond NGROUPS_MAX, -ENOMEM beyond KERNEL_CRED_GROUPS_INLINE: those are made
+// a list of the instance first (kernel_ptable_group_list_add), which kernel_cred_set_group_list takes.
 int kernel_cred_setgroups(KernelCredentials *cred, const uint32_t *groups, size_t count);
+// setgroups of the instance's list `list` of `count` groups, more than KERNEL_CRED_GROUPS_INLINE.
+int kernel_cred_set_group_list(KernelCredentials *cred, uint32_t list, uint32_t count);
+// Sorts groups as the credentials keep them (Linux's groups_sort).
+void kernel_cred_sort_groups(uint32_t *groups, size_t count);
 // capset of the caller's own sets.
 int kernel_cred_capset(KernelCredentials *cred, uint64_t effective, uint64_t permitted, uint64_t inheritable);
 // The credential parts of prctl: PR_GET_KEEPCAPS, PR_SET_KEEPCAPS, PR_CAPBSET_READ,
@@ -144,16 +167,19 @@ int64_t kernel_cred_prctl(KernelCredentials *cred, int option, const uint64_t ar
 
 // ---- File capabilities (security.capability) ------------------------------------------------------
 //
-// The value of a file's security.capability attribute, Linux's struct vfs_cap_data (revision 2,
-// 20 bytes) or vfs_ns_cap_data (revision 3, 24 bytes, with the uid that is root for them),
+// The value of a file's security.capability attribute (refactor/15-credentials.md, section 28),
+// Linux's struct vfs_cap_data (revision 2, 20 bytes; revision 1, 12 bytes, which only a file may
+// still hold) or vfs_ns_cap_data (revision 3, 24 bytes, with the uid that is root for them),
 // little-endian. File systems keep the bytes as the kernel gives them (canonical ids); the
-// conversions are these (Linux's cap_convert_nscap and cap_inode_getsecurity), made where the
-// attribute calls are (core/fd/sys_file.c), whatever file system the file is on.
+// conversions are Linux's cap_convert_nscap and cap_inode_getsecurity (core/task/sys_cred.h),
+// made where the attribute calls are (core/fd/sys_file.c), whatever file system the file is on.
 #define KERNEL_FCAPS_XATTR "security.capability"
 enum {
+    KERNEL_FCAPS_SIZE_V1 = 12, // XATTR_CAPS_SZ_1
     KERNEL_FCAPS_SIZE_V2 = 20,
     KERNEL_FCAPS_SIZE_V3 = 24,
     KERNEL_FCAPS_MAX = 24,
+    KERNEL_FCAPS_REVISION_1 = 0x01000000,
     KERNEL_FCAPS_REVISION_2 = 0x02000000,
     KERNEL_FCAPS_REVISION_3 = 0x03000000,
     KERNEL_FCAPS_REVISION_MASK = 0xff000000,
@@ -162,23 +188,29 @@ enum {
 
 typedef struct {
     uint64_t permitted, inheritable;
-    uint32_t rootid; // canonical: 0 for a revision 2 value
+    uint32_t rootid; // canonical: 0 for a revision 1 or 2 value
     uint8_t effective;
 } KernelFileCaps;
 
-// 0 with *out for a value Linux takes (validheader: a revision 2 value of 20 bytes, a revision 3
+// 0 with *out for a value setxattr takes (validheader: a revision 2 value of 20 bytes, a revision 3
 // one of 24), -LINUX_EINVAL otherwise.
 int kernel_fcaps_decode(const void *value, size_t size, KernelFileCaps *out);
+// The same for a value an execve reads from the file (get_vfs_caps_from_disk), which takes revision
+// 1 too. The sets keep the bits Linux has.
+int kernel_fcaps_read(const void *value, size_t size, KernelFileCaps *out);
 // The bytes of `caps`: revision 2 when `v2`, else revision 3 with `rootid`. Returns their length.
 size_t kernel_fcaps_encode(const KernelFileCaps *caps, int v2, uint32_t rootid, unsigned char out[KERNEL_FCAPS_MAX]);
 
-// execve of a file with stat `file` on a mount that is `nosuid` or not: the new credentials, and
-// whether the program runs in secure mode (AT_SECURE). Set-ID bits count only when the instance
-// allows them (KernelIdentity.allow_setuid), the mount does, and no_new_privs is clear. `fcaps`
-// are the file's capabilities (NULL: none, or none that count: a nosuid mount, a root id that is
-// not root of the caller's user namespace), as cap_bprm_creds_from_file takes them.
-void kernel_cred_exec(KernelCredentials *cred, const KernelStat *file, const KernelFileCaps *fcaps, uint32_t root_uid,
-                      int nosuid, int *secure);
+// execve of a file with stat `file` and file capabilities `fcaps` (NULL: none, or none that count:
+// a root id that is not root of the caller's user namespace) on a mount that is `nosuid` or not: the
+// new credentials, and whether the program runs in secure mode (AT_SECURE), as
+// cap_bprm_creds_from_file computes them. Set-ID bits and file capabilities count only when the
+// instance allows them (KernelIdentity.allow_setuid, as Linux's nosuid governs both) and the mount
+// does; set-ID bits not under no_new_privs, which also keeps the file's capabilities from adding to
+// the permitted set. Returns 0, or -LINUX_EPERM with *cred unchanged for a file whose effective bit
+// asks for permitted capabilities the bounding set does not let it have (execve fails then).
+int kernel_cred_exec(KernelCredentials *cred, const KernelStat *file, const KernelFileCaps *fcaps, uint32_t root_uid,
+                     int nosuid, int *secure);
 
 // ---- Permissions ----------------------------------------------------------------------------------
 

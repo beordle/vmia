@@ -136,8 +136,11 @@ static void check_lifetime(void) {
     kernel_broker_end_members(&role, end, NULL);
     CHECK_EQ(ends, 1);
     CHECK_EQ(ended[0], 200);
-    CHECK_EQ(kernel_broker_gone(&role, 200, 9, 0, 0), 0);
-    CHECK_EQ(kernel_broker_gone(&role, 100, 7 << 8, 0, 0), 1);
+    int member = 9, first = 7 << 8;
+    CHECK_EQ(kernel_broker_gone(&role, 200, &member, 0, 0), 0);
+    CHECK_EQ(member, 9);
+    CHECK_EQ(kernel_broker_gone(&role, 100, &first, 0, 0), 1);
+    CHECK_EQ(first, 7 << 8); // no reboot: pid 1's own status
 }
 
 // A terminal stop of pid 1 is followed once; another kind of stop is not; a continue resets it.

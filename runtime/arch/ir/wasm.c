@@ -142,13 +142,16 @@ static const unsigned lane_shl[4] = {0x6b, 0x8b, 0xab, 0xcb};
 static const unsigned lane_shr_s[4] = {0x6c, 0x8c, 0xac, 0xcc};
 static const unsigned lane_shr_u[4] = {0x6d, 0x8d, 0xad, 0xcd};
 
-// The module's imports: functions first (so a block's function is IMPORTED_FUNCTIONS + its number).
-// After the blocks, the module's own leave, which every block shares (wasm.h): IMPORTED_FUNCTIONS + count.
+// The module's imports: functions first (so a block's function is imported_functions() + its number).
+// After the blocks, the module's own leave, which every block shares (wasm.h). A detached module
+// (IR_WASM_F_DETACHED) imports one function more, FN_JUMP, of the type after its others.
 enum {
-    FN_HELPER = 0, FN_OP = 1, FN_ACCESS = 2, IMPORTED_FUNCTIONS = 3,
+    FN_HELPER = 0, FN_OP = 1, FN_ACCESS = 2, FN_JUMP = 3, IMPORTED_FUNCTIONS = 3,
     TYPE_BLOCK = 0, TYPE_HELPER = 1, TYPE_OP = 2, TYPE_ACCESS = 3, TYPE_LEAVE = 4, TYPE_INTERNAL = 5,
     TYPE_PC_LOOKUP = 6, TYPE_FLUSH = 7,
 };
+
+static uint32_t imported_functions(int detached) { return IMPORTED_FUNCTIONS + (detached ? 1u : 0u); }
 
 // ---- A block's function --------------------------------------------------------------------------------
 
@@ -211,6 +214,7 @@ typedef struct {
     uint32_t side_op; // one-based IR_EXIT_IF index for a profiled side exit
     int access_template;
     int cross_tail; // allow cross-module return_call_indirect via shared table 0 (non-WebKit hosts)
+    int detached;   // table 0 is the module's own; other modules through FN_JUMP (IR_WASM_F_DETACHED)
     int aggressive; // opt-in offline aggressive AOT (IR_WASM_F_AGGRESSIVE)
     StateSlot state_cache[STATE_CACHE];
     uint32_t state_n;
@@ -662,12 +666,14 @@ static uint64_t exit_word(IrExitKind kind, unsigned code, unsigned hint, unsigne
 
 // Private helpers follow the public entries, then internal block bodies and PC lookup.
 enum { COMMON_HELPERS = 3, HOT_HELPERS = COMMON_HELPERS + 2, STORE_DELTA = 4 };
-static uint32_t fn_leave(const Fn *f) { return IMPORTED_FUNCTIONS + (uint32_t)f->count; }
+static uint32_t fn_leave(const Fn *f) { return imported_functions(f->detached) + (uint32_t)f->count; }
 static uint32_t fn_mem_slow(const Fn *f) { return fn_leave(f) + 1; }
 static uint32_t fn_chunk(const Fn *f) { return fn_leave(f) + 2; }
 static uint32_t fn_stack_slow(const Fn *f) { return fn_leave(f) + COMMON_HELPERS; }
 static uint32_t fn_flush(const Fn *f) { return fn_stack_slow(f) + 1; }
-static uint32_t internal_base(size_t count) { return IMPORTED_FUNCTIONS + (uint32_t)count + HOT_HELPERS; }
+static uint32_t internal_base(size_t count, int detached) {
+    return imported_functions(detached) + (uint32_t)count + HOT_HELPERS;
+}
 
 // A jump leaves, to the guest address in i64 local `target`: written in the block, not by `leave`.
 // Going to another module's block is the most frequent way out, and a call more on it slows a loop
@@ -739,7 +745,7 @@ static void lookup(Fn *f, uint32_t pc) {
     get(f, slot);
     mem(f, OP_I32_LOAD, (uint32_t)offsetof(IrWasmJump, function));
     tee(f, fn);
-    if (!f->mod_nhot && f->cross_tail) {
+    if (!f->mod_nhot && f->cross_tail && !f->detached) {
         // Same and foreign targets both use table 0 and the public ABI.
         // A zero function still falls through to the normal miss path.
         if_(f, T_EMPTY);
@@ -769,7 +775,7 @@ static void lookup(Fn *f, uint32_t pc) {
         uleb(f->b, TYPE_INTERNAL);
         uleb(f->b, 1); // private table 1: this module's internal blocks (never cross-instance)
     } else {
-        get(f, fn);
+        get(f, f->detached ? slot : fn); // a detached module's table 0 is its own, from 0
         op(f, OP_RETURN_CALL_INDIRECT);
         uleb(f->b, TYPE_BLOCK);
         uleb(f->b, 0); // table 0
@@ -782,9 +788,14 @@ static void lookup(Fn *f, uint32_t pc) {
         get(f, L_CONTEXT);
         get(f, L_FUEL);
         get(f, fn);
-        op(f, OP_RETURN_CALL_INDIRECT);
-        uleb(f->b, TYPE_BLOCK);
-        uleb(f->b, 0); // shared table 0: cross-module tail call (non-WebKit hosts)
+        if (f->detached) {
+            op(f, OP_RETURN_CALL); // the import "tail": return_call_indirect of the shared table
+            uleb(f->b, FN_JUMP);
+        } else {
+            op(f, OP_RETURN_CALL_INDIRECT);
+            uleb(f->b, TYPE_BLOCK);
+            uleb(f->b, 0); // shared table 0: cross-module tail call (non-WebKit hosts)
+        }
         op(f, OP_END);
     } else {
         // Bounded-depth non-tail cross-module call_indirect: safe on iOS WebKit/JSC (avoids
@@ -808,9 +819,14 @@ static void lookup(Fn *f, uint32_t pc) {
         get(f, L_CONTEXT);
         get(f, L_FUEL);
         get(f, fn);
-        op(f, OP_CALL_INDIRECT);
-        uleb(f->b, TYPE_BLOCK);
-        uleb(f->b, 0); // shared table 0 (non-tail: WebKit/JSC safe)
+        if (f->detached) {
+            op(f, OP_CALL); // the import "jump": call_indirect of the shared table (non-tail)
+            uleb(f->b, FN_JUMP);
+        } else {
+            op(f, OP_CALL_INDIRECT);
+            uleb(f->b, TYPE_BLOCK);
+            uleb(f->b, 0); // shared table 0 (non-tail: WebKit/JSC safe)
+        }
         set(f, fn);    // hold exit kind across depth restore
         get(f, L_CONTEXT);
         get(f, depth);
@@ -878,10 +894,10 @@ static void jump_to(Fn *f, uint64_t pc, unsigned hint, uint32_t insn) {
         if (f->mod_nhot) {
             for (uint32_t k = 0; k < f->mod_nhot; ++k) get(f, 2u + k);
             op(f, OP_RETURN_CALL);
-            uleb(f->b, internal_base(f->count) + (uint64_t)to);
+            uleb(f->b, internal_base(f->count, f->detached) + (uint64_t)to);
         } else {
             op(f, OP_RETURN_CALL);
-            uleb(f->b, IMPORTED_FUNCTIONS + (uint64_t)to);
+            uleb(f->b, imported_functions(f->detached) + (uint64_t)to);
         }
         return;
     }
@@ -921,7 +937,7 @@ enum {
     PC_LOOKUP_LEAF = 64,
 };
 
-static uint64_t fn_pc_lookup(const Fn *f) { return internal_base(f->count) + f->count; }
+static uint64_t fn_pc_lookup(const Fn *f) { return internal_base(f->count, f->detached) + f->count; }
 
 // Pushes an intra-module return address onto the 4-deep module-private Wasm Global RAS.
 static void ras_push(Fn *f, uint64_t ret_pc) {
@@ -1002,10 +1018,10 @@ static void jump_indirect(Fn *f, uint32_t target, unsigned hint, uint32_t insn) 
             if (f->mod_nhot) {
                 for (uint32_t k = 0; k < f->mod_nhot; ++k) get(f, 2u + k);
                 op(f, OP_RETURN_CALL);
-                uleb(f->b, internal_base(f->count) + (uint64_t)pred);
+                uleb(f->b, internal_base(f->count, f->detached) + (uint64_t)pred);
             } else {
                 op(f, OP_RETURN_CALL);
-                uleb(f->b, IMPORTED_FUNCTIONS + (uint64_t)pred);
+                uleb(f->b, imported_functions(f->detached) + (uint64_t)pred);
             }
             op(f, OP_END);
         }
@@ -3069,6 +3085,7 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
             .nhot = nhot, .mod_nhot = nhot, .hot_dirty = nhot ? ((1u << nhot) - 1u) : 0,
             .access_template = (flags & IR_WASM_F_ACCESS_TEMPLATE) != 0,
             .cross_tail = (flags & IR_WASM_F_CROSS_TAIL) != 0,
+            .detached = (flags & IR_WASM_F_DETACHED) != 0,
             .aggressive = (flags & IR_WASM_F_AGGRESSIVE) != 0};
     for (uint32_t k = 0; k < nhot; ++k) {
         f.hot[k] = hot[k];
@@ -3657,8 +3674,8 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
 // Entry stub for block `index` when `nhot > 0`: loads the hot guest slots into parameters and
 // tail-calls the internal block function (`internal_base(count) + index`).
 static void stub_function(size_t count, size_t index, const uint32_t *hot, const uint8_t *hot_is32, uint32_t nhot,
-                          Buffer *out) {
-    Fn f = {.b = out};
+                          int detached, Buffer *out) {
+    Fn f = {.b = out, .detached = detached};
     uleb(out, 1);
     uleb(out, 2), put(out, T_I32); // local 2: state, local 3: page_gen
     // Preserve cross-function stack/TLS/RAS caches across cross-module jumps within the same
@@ -3687,7 +3704,7 @@ static void stub_function(size_t count, size_t index, const uint32_t *hot, const
         mem(&f, hot_is32[k] ? OP_I32_LOAD : OP_I64_LOAD, hot[k]);
     }
     op(&f, OP_RETURN_CALL);
-    uleb(out, internal_base(count) + (uint64_t)index);
+    uleb(out, internal_base(count, detached) + (uint64_t)index);
     op(&f, OP_END);
 }
 
@@ -3878,10 +3895,10 @@ static void mem_slow(Buffer *out) {
 // crossing, permissions and faults at the original instruction. TABLE selects load/store.
 // In template mode the high bits carry an optional access size. Size zero
 // preserves the base-only contract for stack/TLS, loop and address caches.
-static void chunk_base(size_t count, int access_template, Buffer *out) {
+static void chunk_base(size_t count, int access_template, int detached, Buffer *out) {
     _Static_assert(offsetof(IrWasmContext, store) == offsetof(IrWasmContext, load) + STORE_DELTA &&
                    offsetof(IrWasmBand, store) == offsetof(IrWasmBand, load) + STORE_DELTA, "table offsets");
-    Fn f = {.b = out, .count = count};
+    Fn f = {.b = out, .count = count, .detached = detached};
     enum { CONTEXT = 0, ADDR = 1, TABLE = 2, SLOT = 3, BAND_PTR = 4, SIZE = 5, OFF = 6 };
     uleb(out, 1), uleb(out, access_template ? 4 : 2), put(out, T_I32);
     if (access_template) {
@@ -3939,8 +3956,8 @@ static void chunk_base(size_t count, int access_template, Buffer *out) {
 // On hit, caches (chunk, slot) into module-private globals G_STK_CHUNK / G_STK_BASE so all
 // subsequent stack accesses across every block/function hit in 0 memory loads. On miss (COW,
 // APART, unmapped, chunk crossing), tail-calls mem_slow (intra-module: Safari/JSC safe).
-static void stack_slow(size_t count, Buffer *out) {
-    Fn f = {.b = out, .count = count};
+static void stack_slow(size_t count, int detached, Buffer *out) {
+    Fn f = {.b = out, .count = count, .detached = detached};
     enum { CONTEXT = 0, ADDR = 1, FLAGS = 2, OFF = 3, SLOT = 4, SZ = 5, CHUNK = 6 };
     uleb(out, 2);
     uleb(out, 3), put(out, T_I32); // OFF, SLOT, SZ
@@ -4098,6 +4115,7 @@ int ir_wasm_module_paths(const IrBlock *const *blocks, size_t count, uint32_t fl
     uint32_t hot[HOT_REGS];
     uint8_t hot_is32[HOT_REGS];
     int compact = (flags & IR_WASM_F_COMPACT) != 0;
+    int detached = (flags & IR_WASM_F_DETACHED) != 0;
     if (!compact || count > 32) paths = NULL;
     int edges = compact && count <= 32 && ((flags & IR_WASM_F_EDGE_REGS) || (paths && paths->capacity));
     uint32_t nhot = compact && !edges ? 0 : pick_hot_regs(blocks, count, hot, hot_is32, edges);
@@ -4112,8 +4130,10 @@ int ir_wasm_module_paths(const IrBlock *const *blocks, size_t count, uint32_t fl
 
     size_t nfunctions = nhot ? 2 * count + HOT_HELPERS + nlookup : count + COMMON_HELPERS;
 
-    // Types: the block's, the helper's, the operation's, the access's, leave's[, internal, pc_lookup, flush].
-    uleb(&body, nhot ? 8 : 5);
+    // Types: the block's, the helper's, the operation's, the access's, leave's[, internal, pc_lookup,
+    // flush][, jump's].
+    uint32_t type_jump = nhot ? 8 : 5;
+    uleb(&body, type_jump + (detached ? 1u : 0u));
     put(&body, 0x60), uleb(&body, 2), put(&body, T_I32), put(&body, T_I32), uleb(&body, 1), put(&body, T_I32);
     put(&body, 0x60), uleb(&body, 5), put(&body, T_I32), put(&body, T_I32), put(&body, T_I64), put(&body, T_I64),
         put(&body, T_I64), uleb(&body, 1), put(&body, T_I64);
@@ -4132,6 +4152,9 @@ int ir_wasm_module_paths(const IrBlock *const *blocks, size_t count, uint32_t fl
         for (uint32_t k = 0; k < nhot; ++k) put(&body, hot_is32[k] ? T_I32 : T_I64);
         uleb(&body, 0);
     }
+    if (detached)
+        put(&body, 0x60), uleb(&body, 3), put(&body, T_I32), put(&body, T_I32), put(&body, T_I32), uleb(&body, 1),
+            put(&body, T_I32);
     section(&module, 1, &body);
 
     body.size = 0;
@@ -4139,13 +4162,17 @@ int ir_wasm_module_paths(const IrBlock *const *blocks, size_t count, uint32_t fl
     name(&body, "vmia"), name(&body, "helper"), put(&body, 0x00), uleb(&body, TYPE_HELPER);
     name(&body, "vmia"), name(&body, "op"), put(&body, 0x00), uleb(&body, TYPE_OP);
     name(&body, "vmia"), name(&body, "access"), put(&body, 0x00), uleb(&body, TYPE_ACCESS);
+    if (detached) // FN_JUMP; no table 0 import: the module's own table 0 holds its blocks
+        name(&body, "vmia"), name(&body, (flags & IR_WASM_F_CROSS_TAIL) ? "tail" : "jump"), put(&body, 0x00),
+            uleb(&body, type_jump);
 #ifdef __wasm_atomics__
     name(&body, "vmia"), name(&body, "memory"), put(&body, 0x02), put(&body, 0x03), uleb(&body, 0), uleb(&body, 65535);
 #else
     name(&body, "vmia"), name(&body, "memory"), put(&body, 0x02), put(&body, 0x00), uleb(&body, 0);
 #endif
-    name(&body, "vmia"), name(&body, "table"), put(&body, 0x01), put(&body, T_FUNCREF), put(&body, 0x00),
-        uleb(&body, 0);
+    if (!detached)
+        name(&body, "vmia"), name(&body, "table"), put(&body, 0x01), put(&body, T_FUNCREF), put(&body, 0x00),
+            uleb(&body, 0);
     name(&body, "vmia"), name(&body, "base"), put(&body, 0x03), put(&body, T_I32), put(&body, 0x00);
     section(&module, 2, &body);
 
@@ -4163,13 +4190,17 @@ int ir_wasm_module_paths(const IrBlock *const *blocks, size_t count, uint32_t fl
     }
     section(&module, 3, &body);
 
-    if (nhot) {
+    if (nhot || detached) {
         // Private table 1: holds this module's internal blocks so intra-module indirect jumps
         // (RET, switch tables, function pointers) tail-call directly without hot_flush/stub reload.
+        // A detached module's table 0 comes first: its blocks, from 0.
         body.size = 0;
-        uleb(&body, 1);
-        put(&body, T_FUNCREF), put(&body, 0x01), uleb(&body, count), uleb(&body, count);
+        uleb(&body, (nhot ? 1u : 0u) + (detached ? 1u : 0u));
+        if (detached) put(&body, T_FUNCREF), put(&body, 0x01), uleb(&body, count), uleb(&body, count);
+        if (nhot) put(&body, T_FUNCREF), put(&body, 0x01), uleb(&body, count), uleb(&body, count);
         section(&module, 4, &body);
+    }
+    if (nhot) {
 
         // Section 6: 17 module-private mutable globals: 4-deep RAS (pc0..3, fn0..3) +
         // cross-function stack/TLS/heap-read/heap-write chunk caches + page_gen guard.
@@ -4190,22 +4221,29 @@ int ir_wasm_module_paths(const IrBlock *const *blocks, size_t count, uint32_t fl
         put(&body, T_I32), put(&body, 0x01), put(&body, OP_I32_CONST), sleb(&body, 0), put(&body, OP_END);
         section(&module, 6, &body);
     }
+    if (detached) {
+        body.size = 0;
+        uleb(&body, 1);
+        name(&body, "t"), put(&body, 0x01), uleb(&body, 0);
+        section(&module, 7, &body);
+    }
 
-    // Elements: the blocks into table 0 from the imported global's place; and when nhot > 0,
-    // the internal blocks into private table 1 at offset 0.
+    // Elements: the blocks into table 0 from the imported global's place (a detached module's own
+    // table 0 from 0); and when nhot > 0, the internal blocks into private table 1 at offset 0.
     body.size = 0;
     uleb(&body, nhot ? 2 : 1);
     uleb(&body, 0);
-    put(&body, OP_GLOBAL_GET), uleb(&body, 0), put(&body, OP_END);
+    if (detached) put(&body, OP_I32_CONST), sleb(&body, 0), put(&body, OP_END);
+    else put(&body, OP_GLOBAL_GET), uleb(&body, 0), put(&body, OP_END);
     uleb(&body, count);
-    for (size_t i = 0; i < count; ++i) uleb(&body, IMPORTED_FUNCTIONS + i);
+    for (size_t i = 0; i < count; ++i) uleb(&body, imported_functions(detached) + i);
     if (nhot) {
         uleb(&body, 2); // active segment with explicit table index
         uleb(&body, 1); // table 1
         put(&body, OP_I32_CONST), sleb(&body, 0), put(&body, OP_END);
         put(&body, 0x00); // elemkind: funcref
         uleb(&body, count);
-        for (size_t i = 0; i < count; ++i) uleb(&body, internal_base(count) + i);
+        for (size_t i = 0; i < count; ++i) uleb(&body, internal_base(count, detached) + i);
     }
     section(&module, 9, &body);
 
@@ -4216,7 +4254,7 @@ int ir_wasm_module_paths(const IrBlock *const *blocks, size_t count, uint32_t fl
     if (nhot) {
         for (size_t i = 0; i < count; ++i) {
             fn.size = 0;
-            stub_function(count, i, hot, hot_is32, nhot, &fn);
+            stub_function(count, i, hot, hot_is32, nhot, detached, &fn);
             uleb(&body, fn.size);
             put_bytes(&body, fn.bytes, fn.size);
             if (fn.failed) failed = 1;
@@ -4249,14 +4287,14 @@ int ir_wasm_module_paths(const IrBlock *const *blocks, size_t count, uint32_t fl
     }
     if (!failed) {
         fn.size = 0;
-        chunk_base(count, (flags & IR_WASM_F_ACCESS_TEMPLATE) != 0, &fn);
+        chunk_base(count, (flags & IR_WASM_F_ACCESS_TEMPLATE) != 0, detached, &fn);
         uleb(&body, fn.size);
         put_bytes(&body, fn.bytes, fn.size);
         if (fn.failed) failed = 1;
     }
     if (nhot && !failed) {
         fn.size = 0;
-        stack_slow(count, &fn);
+        stack_slow(count, detached, &fn);
         uleb(&body, fn.size);
         put_bytes(&body, fn.bytes, fn.size);
         if (fn.failed) failed = 1;
@@ -4286,7 +4324,7 @@ int ir_wasm_module_paths(const IrBlock *const *blocks, size_t count, uint32_t fl
             put_bytes(&body, fn.bytes, fn.size);
             if (fn.failed) failed = 1;
         } else if (!failed && nchunks > 1) {
-            uint64_t leaf_base = internal_base(count) + count + 1;
+            uint64_t leaf_base = internal_base(count, detached) + count + 1;
             fn.size = 0;
             pc_lookup_top(blocks, order, count, nchunks, leaf_base, &fn);
             uleb(&body, fn.size);

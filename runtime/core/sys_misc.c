@@ -4,6 +4,7 @@
 #include "sys_misc.h"
 #include "abi/darwin/sandbox.h"
 #include "core/task/seccomp.h"
+#include "core/task/syscall_user_dispatch.h"
 #include "core/task/clock.h"
 #include "linux_errno.h"
 #include "fs/kernfs.h"
@@ -15,6 +16,7 @@
 #include "core/task/sys_process.h"
 #include "core/task/sys_task.h"
 #include "core/host_sync.h"
+#include "core/fs/cgroup.h"
 
 #include <stdatomic.h>
 #include <stdio.h>
@@ -62,6 +64,11 @@ int64_t uname_guest(KernelTask *task, GuestAddress address, const char *machine)
     const char *name = hostname[0] ? hostname : kernel_net_identity.hostname;
     snprintf(fields.nodename, sizeof(fields.nodename), "%.*s", (int)sizeof(fields.nodename) - 1, name);
     snprintf(fields.domainname, sizeof(fields.domainname), "%s", kernel_net_identity.domainname);
+    // Linux's override_architecture: PER_LINUX32 shows the 32-bit machine (COMPAT_UTS_MACHINE).
+    enum { PER_MASK = 0xff, PER_LINUX32 = 0x0008 };
+    int64_t persona = table ? kernel_ptable_personality(table, task->tid, UINT32_MAX) : 0;
+    if (persona >= 0 && (persona & PER_MASK) == PER_LINUX32)
+        machine = !strcmp(machine, "aarch64") ? "armv8l" : !strcmp(machine, "x86_64") ? "i686" : machine;
     memcpy(fields.machine, machine, strlen(machine) + 1);
     if (guest_memory_prefix(memory, address, sizeof(fields), GUEST_WRITE) != sizeof(fields))
         return -LINUX_EFAULT;
@@ -177,6 +184,8 @@ int64_t prctl_task(KernelTask *task, const uint64_t args[6]) {
         if (args[1] != 2) return -LINUX_EINVAL; // SECCOMP_MODE_FILTER
         return kernel_seccomp(task, 1, 0, args[2]);
     }
+    if (option == 59) // PR_SET_SYSCALL_USER_DISPATCH
+        return kernel_syscall_user_dispatch_set(task, args[1], args[2], args[3], args[4]);
     int64_t credentials = kernel_sys_prctl_cred(task, args);
     if (credentials != -LINUX_ENOSYS) return credentials;
     KernelProcessTable *table = kernel_process_table(task->process);

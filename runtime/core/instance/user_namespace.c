@@ -69,6 +69,16 @@ uint32_t kernel_userns_from_canonical(const KernelUserNamespaces *store, KernelU
     return UINT32_MAX;
 }
 
+int kernel_userns_root_owns(const KernelUserNamespaces *store, KernelUserNamespaceId id, uint32_t rootid) {
+    while (id) {
+        if (kernel_userns_to_canonical(store, id, KERNEL_UID_MAP, 0) == rootid) return 1;
+        const KernelUserNamespace *ns = kernel_userns_find(store, id);
+        if (!ns) return 0;
+        id = ns->parent;
+    }
+    return rootid == 0;
+}
+
 int kernel_userns_capable(const KernelUserNamespaces *store, const KernelCredentials *cred,
                           KernelUserNamespaceId target, int capability) {
     if (capability < 0 || capability > KERNEL_CAP_LAST) return 0;

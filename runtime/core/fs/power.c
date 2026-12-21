@@ -3,6 +3,7 @@
 #include "core/fs/kernfs.h"
 #include "core/fs/mount_space.h"
 #include "core/fs/power.h"
+#include "core/fs/trace.h"
 #include "core/instance/instance.h"
 #include "core/task/task.h"
 #include "core/task/clock.h"
@@ -14,7 +15,7 @@
 #include <stdio.h>
 #include <string.h>
 
-enum { POWER_ROOT = 3020, LOCK, UNLOCK, DEBUG_MAGIC = 0x64626720, MS = 1000000 };
+enum { POWER_ROOT = 3020, LOCK, UNLOCK, DEBUG_MAGIC = 0x64626720, TRACEFS_MAGIC = 0x74726163, MS = 1000000 };
 static const KernelFsOps debug_ops;
 
 static Instance *current(void) {
@@ -246,19 +247,32 @@ int kernel_power_open(const void *nodes, const char *path, uint64_t flags, Kerne
     return 0;
 }
 
+// debugfs's "tracing" is tracefs, as Linux's tracing_init_dentry makes it (an automount of tracefs
+// on the directory): what is below it, the path inside tracefs, or NULL for debugfs's own files.
+// Linux mounts tracefs there at the first lookup, and /proc/PID/mountinfo then shows the mount;
+// here the directory is tracefs's without a mount of its own.
+static const char *debug_tracing(const char *full) {
+    static const char name[] = "tracing";
+    if (strncmp(full, name, sizeof(name) - 1)) return NULL;
+    const char *rest = full + sizeof(name) - 1;
+    return !*rest ? rest : *rest == '/' ? rest + 1 : NULL;
+}
+
 static int debug_open(void *fs, KernelFsNode dir, const char *path, uint64_t flags, uint32_t mode,
                       const KernelNewOwner *owner, KernelOpened *out) {
-    (void)mode; (void)owner;
     char full[KERNEL_PATH_MAX];
     int error = kernel_generated_path(dir, path, full, sizeof(full));
     if (error) return error;
+    const char *tracing = debug_tracing(full);
+    (void)mode; (void)owner;
+    if (tracing) return kernel_tracefs_open_below(&debug_ops, fs, "tracing", tracing, flags, out);
     if (!*full) {
         const KernelDirEntry entries[] = {{".", 1, KERNEL_DT_DIR}, {"..", 1, KERNEL_DT_DIR},
-                                          {"wakeup_sources", 2, KERNEL_DT_REG}};
+                                          {"tracing", 3500, KERNEL_DT_DIR}, {"wakeup_sources", 2, KERNEL_DT_REG}};
         KernelDirEntry *copy = malloc(sizeof(entries));
         if (!copy) return -LINUX_ENOMEM;
         memcpy(copy, entries, sizeof(entries));
-        return kernel_listing_open(&debug_ops, fs, full, copy, 3, 1, DEBUG_MAGIC, flags, out);
+        return kernel_listing_open(&debug_ops, fs, full, copy, 4, 1, DEBUG_MAGIC, flags, out);
     }
     if (strcmp(full, "wakeup_sources")) return -LINUX_ENOENT;
     Instance *i = fs;
@@ -295,10 +309,12 @@ static int debug_open(void *fs, KernelFsNode dir, const char *path, uint64_t fla
 }
 
 static int debug_stat(void *fs, KernelFsNode dir, const char *path, int nofollow, KernelStat *out) {
-    (void)fs; (void)nofollow;
+    (void)fs;
     char full[KERNEL_PATH_MAX];
     int error = kernel_generated_path(dir, path, full, sizeof(full));
     if (error) return error;
+    const char *tracing = debug_tracing(full);
+    if (tracing) return kernel_tracefs_ops.stat(NULL, (KernelFsNode){0}, tracing, nofollow, out);
     if (!*full) *out = (KernelStat){.ino = 1, .mode = 0040755, .nlink = 2, .blksize = 4096};
     else if (!strcmp(full, "wakeup_sources"))
         *out = (KernelStat){.ino = 2, .mode = 0100444, .nlink = 1, .blksize = 4096};
@@ -307,17 +323,49 @@ static int debug_stat(void *fs, KernelFsNode dir, const char *path, int nofollow
 }
 
 static int debug_statfs(void *fs, KernelFsNode dir, const char *path, KernelStatfs *out) {
-    (void)fs; (void)dir; (void)path;
+    (void)fs;
+    char full[KERNEL_PATH_MAX];
+    int error = kernel_generated_path(dir, path, full, sizeof(full));
+    if (error) return error;
+    const char *tracing = debug_tracing(full);
+    if (tracing) return kernel_tracefs_ops.statfs(NULL, (KernelFsNode){0}, tracing, out);
     *out = (KernelStatfs){.f_type = DEBUG_MAGIC, .f_bsize = 4096, .f_frsize = 4096, .f_namelen = 255};
     return 0;
 }
+// chmod and chown below "tracing" are tracefs's (init's "chmod 0755 /sys/kernel/debug/tracing",
+// atrace.rc's of trace_marker); debugfs's own files keep theirs.
+static int debug_chown(void *fs, KernelFsNode dir, const char *path, uint32_t uid, uint32_t gid, uint32_t mode,
+                       int nofollow) {
+    char full[KERNEL_PATH_MAX];
+    int error = kernel_generated_path(dir, path, full, sizeof(full));
+    if (error) return error;
+    const char *tracing = debug_tracing(full);
+    if (!tracing) return -LINUX_EPERM;
+    return kernel_tracefs_ops.chown(fs, (KernelFsNode){0}, tracing, uid, gid, mode, nofollow);
+}
+static int debug_chmod(void *fs, KernelFsNode dir, const char *path, uint32_t mode, int nofollow) {
+    char full[KERNEL_PATH_MAX];
+    int error = kernel_generated_path(dir, path, full, sizeof(full));
+    if (error) return error;
+    const char *tracing = debug_tracing(full);
+    if (!tracing) return -LINUX_EPERM;
+    return kernel_tracefs_ops.chmod(fs, (KernelFsNode){0}, tracing, mode, nofollow);
+}
+static int debug_describe_file(void *fs, const GuestFdResource *file, char *out, size_t cap) {
+    int error = kernel_generated_describe_file(fs, file, out, cap);
+    return error == -LINUX_ENOENT ? kernel_trace_describe(file, 1, out, cap) : error;
+}
 static int debug_owns(void *fs, const GuestFdResource *file) { return kernel_generated_owns(&debug_ops, fs, file); }
 static int debug_adopt(void *fs, Instance *i, KernelObjectId id, uint64_t ino, GuestFdResource *out) {
-    return kernel_generated_adopt(&debug_ops, fs, i, id, ino, DEBUG_MAGIC, out);
+    enum { OWN_LAST = 2 }; // debugfs's own inode numbers are 1 and 2; those above, its "tracing"'s
+    int64_t magic = (ino & 0xffffffffu) > OWN_LAST ? TRACEFS_MAGIC : DEBUG_MAGIC;
+    return kernel_generated_adopt(&debug_ops, fs, i, id, ino, magic, out);
 }
 static const KernelFsOps debug_ops = {
     .concurrent = 1, .open = debug_open, .stat = debug_stat, .statfs = debug_statfs,
+    .chmod = debug_chmod, .chown = debug_chown,
     .owns = debug_owns, .adopt_description = debug_adopt, .describe = kernel_generated_describe,
+    .describe_file = debug_describe_file,
     .node_of = kernel_generated_node_of, .node_release = kernel_generated_node_release,
 };
 
@@ -330,7 +378,8 @@ static void debug_unmount(Instance *i, const KernelMountRecord *record, int forc
     (void)i; (void)record; (void)force;
 }
 static int debug_attach(Instance *i, const KernelMountRecord *record, void **fs,
-                        const KernelFsOps **ops, KernelFsNode *root) {
+                        const KernelFsOps **ops, KernelFsNode *root, const struct KernelFiles *files) {
+    (void)files;
     (void)record;
     *fs = i;
     *ops = &debug_ops;

@@ -59,6 +59,17 @@ void kernel_process_show(KernelProcess *process, const KernelExec *program);
 // KernelCloneArgs.pid): `task`, the thread that forked, is its only thread now.
 void kernel_process_forked(KernelTask *task, int32_t pid, int64_t host, int64_t host_thread);
 
+// RLIMIT_NOFILE's soft limit of `process`, as its record has it (kernel_ptable_process_nofile),
+// into `table`, its descriptors, which gives none at or above it: where a process starts in a
+// worker of its own (an exec record's, a restore), and when another process changed its limit
+// (prlimit: kernel_process_take_nofile). Nothing without a process table.
+void kernel_process_sync_nofile(KernelProcess *process, GuestFdTable *table);
+// As kernel_process_sync_nofile, when another process changed `process`'s limit since (prlimit
+// marks it, kernel_ptable_take_nofile_change): what a thread of it does as it looks again before its
+// next call (kernel_observe_refresh). Nothing else touches the table's soft limit, which a host may
+// keep apart from the record (the Darwin guest's).
+void kernel_process_take_nofile(KernelProcess *process, GuestFdTable *table);
+
 // A fork child that runs in the host process that forks, in an address space of its own
 // (refactor/22-single-process.md, section 15; the caller copies the memory, mm_fork_copy): `child`,
 // zeroed but for its memory, its locks and its futex words (KernelProcess.futex_words: the
@@ -219,6 +230,14 @@ int64_t kernel_futex_pi_call(KernelTask *task, const uint64_t args[6]);
 // set_robust_list(head, size) and get_robust_list(tid, head_out, size_out).
 int64_t kernel_set_robust_list(KernelTask *task, uint64_t head, uint64_t size);
 int64_t kernel_get_robust_list(KernelTask *task, int32_t tid, uint64_t head_out, uint64_t size_out);
+
+// reboot(2) (refactor/43-android-devices.md, "reboot(2)"): Linux's sys_reboot, the instance's own
+// PID namespace standing for the machine. A restart, halt or power off ends the caller's namespace:
+// its init is killed and ends as by SIGHUP (a restart) or SIGINT, as Linux's reboot_pid_ns ends a
+// namespace's; the instance's own ends the instance so. Returns KERNEL_REBOOT_EXIT then (the
+// calling thread ends, as do_exit(0)), else 0 or a negative Linux errno.
+enum { KERNEL_REBOOT_EXIT = 1 };
+int64_t kernel_reboot(KernelTask *task, const uint64_t args[4]);
 
 // The process ends now, all its threads together (exit_group, a fatal signal's default action):
 // every thread's robust list is walked. Takes no lock: callable from the host's signal handler.

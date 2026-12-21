@@ -13,6 +13,7 @@
 #include "core/task/sys_cred.h"
 
 #include <stdio.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -105,13 +106,16 @@ unsigned kernel_text_flags(const KernelGeneratedText *text) {
     return kernel_text_shared(text) ? (unsigned)text->shared.ops->get_flags(text->shared.metadata) : text->flags;
 }
 
-int kernel_text_set_flags(KernelGeneratedText *text, unsigned flags) {
-    unsigned kept = kernel_text_flags(text) & ~(unsigned)KOPEN_NONBLOCK;
-    flags = kept | (flags & KOPEN_NONBLOCK);
+// The flags `settable` of `flags`, the rest as they are.
+static int text_set_flags(KernelGeneratedText *text, unsigned flags, unsigned settable) {
+    unsigned kept = kernel_text_flags(text) & ~settable;
+    flags = kept | (flags & settable);
     if (kernel_text_shared(text)) return text->shared.ops->set_flags(text->shared.metadata, flags);
     text->flags = flags;
     return 0;
 }
+
+int kernel_text_set_flags(KernelGeneratedText *text, unsigned flags) { return text_set_flags(text, flags, KOPEN_NONBLOCK); }
 
 int kernel_text_share(KernelGeneratedText *text, int create, KernelObjectId *id) {
     if (!kernel_text_shared(text)) {
@@ -160,6 +164,116 @@ int kernel_text_adopt(KernelGeneratedText *text, struct Instance *instance, Kern
     return 0;
 }
 
+// ---- Directories opened again by path ----------------------------------------------------------
+
+// The start of such a directory's text; its path follows, with its terminating zero, in a text of
+// DIRECTORY_TEXT bytes whatever the path's length, so that a holder that sends the description on
+// writes it again in place (kernel_tmpfs_text_write, from `tag` on) and a reader reads it whole, old
+// or new. `rewinds` counts the reads from position 0 (kernel_text_directory_mark): the holders'
+// one memory of when the directory was last listed anew.
+typedef struct {
+    uint64_t rewinds;
+    uint32_t tag; // DIRECTORY_TAG
+    uint32_t path_length;
+    uint64_t dev, ino;
+    uint32_t path_only;
+    uint32_t reserved;
+    KernelStat status;
+} DirectoryHeader;
+
+enum { DIRECTORY_TAG = 0x33494456, DIRECTORY_TEXT = sizeof(DirectoryHeader) + KERNEL_PATH_MAX }; // "VDI3"
+
+int kernel_text_share_directory(KernelGeneratedText *text, const char *path, const KernelDirectoryName *name,
+                                int create, KernelObjectId *id) {
+    int shared = kernel_text_shared(text);
+    if (!create || (shared && !path)) return kernel_text_share(text, create, id);
+    if (!path) return -LINUX_ESTALE; // nothing to name it by yet
+    size_t length = strlen(path);
+    if (length >= KERNEL_PATH_MAX) return -LINUX_ENAMETOOLONG;
+    char *data = calloc(1, DIRECTORY_TEXT);
+    if (!data) return -LINUX_ENOMEM;
+    DirectoryHeader header = {.tag = DIRECTORY_TAG, .path_length = (uint32_t)length, .dev = name->dev,
+                              .ino = name->ino, .path_only = name->path_only, .status = name->status};
+    memcpy(data, &header, sizeof(header));
+    memcpy(data + sizeof(header), path, length + 1);
+    if (shared) {
+        // Where it is now, for the processes that open it again from here on.
+        const size_t kept = offsetof(DirectoryHeader, tag); // the count goes on
+        int error = kernel_tmpfs_text_write(&text->shared, kept, data + kept, DIRECTORY_TEXT - kept);
+        free(data);
+        return error ? error : kernel_text_share(text, 1, id);
+    }
+    free(text->data);
+    text->data = data;
+    text->size = DIRECTORY_TEXT;
+    shared = kernel_text_share(text, 1, id);
+    if (shared <= 0) {
+        free(text->data);
+        text->data = NULL;
+        text->size = 0;
+    }
+    return shared;
+}
+
+int kernel_text_adopt_directory(KernelGeneratedText *text, struct Instance *instance, KernelObjectId id, char *path,
+                                size_t cap, KernelDirectoryName *name) {
+    int error = kernel_text_adopt(text, instance, id);
+    if (error) return error;
+    char *data = text->size == DIRECTORY_TEXT ? malloc(DIRECTORY_TEXT) : NULL;
+    DirectoryHeader header;
+    // One read: the text as one holder wrote it last.
+    if (!data || kernel_text_pread(text, data, DIRECTORY_TEXT, 0) != (int64_t)DIRECTORY_TEXT ||
+        (memcpy(&header, data, sizeof(header)), header.tag != DIRECTORY_TAG) || header.path_length >= cap ||
+        header.path_length >= KERNEL_PATH_MAX || data[sizeof(header) + header.path_length]) {
+        free(data);
+        kernel_text_close(text);
+        return -LINUX_ESTALE;
+    }
+    memcpy(path, data + sizeof(header), header.path_length + 1);
+    free(data);
+    *name = (KernelDirectoryName){.dev = header.dev, .ino = header.ino, .path_only = header.path_only,
+                                  .status = header.status};
+    return 0;
+}
+
+int kernel_text_directory_set_flags(KernelGeneratedText *text, unsigned flags) {
+    if (flags & KOPEN_DIRECT) return -LINUX_EINVAL;
+    return text_set_flags(text, flags, KOPEN_APPEND | KOPEN_NONBLOCK | KOPEN_NOATIME);
+}
+
+unsigned kernel_directory_status_flags(uint64_t kflags) {
+    if (kflags & KOPEN_PATH) return (unsigned)(kflags & (KOPEN_PATH | KOPEN_DIRECTORY | KOPEN_NOFOLLOW));
+    const uint64_t at_open = KOPEN_CREAT | KOPEN_EXCL | KOPEN_NOCTTY | KOPEN_TRUNC | KOPEN_CLOEXEC;
+    return (unsigned)(kflags & ~at_open) | KOPEN_LARGEFILE;
+}
+
+int kernel_directory_open_error(uint64_t kflags) {
+    if (kflags & KOPEN_PATH) return 0;
+    if ((kflags & KOPEN_ACCMODE) != KOPEN_RDONLY || (kflags & (KOPEN_TRUNC | KOPEN_CREAT))) return -LINUX_EISDIR;
+    return kflags & KOPEN_DIRECT ? -LINUX_EINVAL : 0;
+}
+
+int kernel_text_directory_mark(KernelGeneratedText *text, KernelDirectoryMark *out) {
+    if (kernel_text_shared(text))
+        return kernel_tmpfs_text_mark(&text->shared, offsetof(DirectoryHeader, rewinds), &out->position,
+                                      &out->rewinds);
+    *out = (KernelDirectoryMark){.position = text->offset}; // its process's alone: nobody else lists it
+    return 0;
+}
+
+int kernel_text_move(KernelGeneratedText *text, KernelDirectoryMark *expected, int64_t next) {
+    if (kernel_text_shared(text))
+        return kernel_tmpfs_text_move(&text->shared, offsetof(DirectoryHeader, rewinds), &expected->position,
+                                      &expected->rewinds, next);
+    if (next < 0) return -LINUX_EINVAL;
+    if (text->offset != expected->position || expected->rewinds) {
+        *expected = (KernelDirectoryMark){.position = text->offset};
+        return 0;
+    }
+    text->offset = next;
+    return 1;
+}
+
 // ---- Generated files --------------------------------------------------------------------------
 
 typedef struct {
@@ -168,6 +282,7 @@ typedef struct {
     int64_t fs_magic;
     const KernelFsOps *fs_ops; // the file system that made it (KernelFsOps.owns), or NULL
     const void *fs;
+    char *path; // where in it, without the leading slash (kernel_blob_name), or NULL
 } Blob;
 
 #define BLOB_MODE 0100444u
@@ -219,6 +334,7 @@ static int blob_statfs(void *object, KernelStatfs *out) {
 static void blob_close(void *object) {
     Blob *blob = object;
     kernel_text_close(&blob->text);
+    free(blob->path);
     free(blob);
 }
 
@@ -302,6 +418,7 @@ static unsigned position_in_object(void *object) {
 }
 
 static const KernelFileOps blob_ops = {
+    .no_fasync = 1,
     .concurrent = 1,
     .atomic_position = position_in_object,
     .scope = KSCOPE_PROCESS,
@@ -528,6 +645,7 @@ static int listing_after_fork(void *object, int in_child) {
 }
 
 static const KernelFileOps listing_ops = {
+    .no_fasync = 1,
     .concurrent = 1,
     .atomic_position = position_in_object,
     .scope = KSCOPE_PROCESS,
@@ -640,6 +758,33 @@ int kernel_generated_owns(const KernelFsOps *fs_ops, const void *fs, const Guest
         return listing->fs_ops == fs_ops && (!fs || listing->fs == fs);
     }
     return 0;
+}
+
+void kernel_blob_name(KernelOpened *opened, const char *path) {
+    GuestFdResource *file = &opened->resource;
+    if (file->ops != &blob_ops) return;
+    Blob *blob = file->metadata;
+    free(blob->path);
+    blob->path = strdup(path);
+}
+
+int kernel_blob_describe(const KernelFsOps *fs_ops, const void *fs, const GuestFdResource *file, char *out,
+                         size_t cap) {
+    if (file->ops != &blob_ops || !kernel_generated_owns(fs_ops, fs, file)) return -LINUX_ENOENT;
+    const Blob *blob = file->metadata;
+    if (!blob->path) return -LINUX_ENOENT;
+    int length = snprintf(out, cap, "/%s", blob->path);
+    return length < 0 || (size_t)length >= cap ? -LINUX_ENAMETOOLONG : 0;
+}
+
+int kernel_blob_claim(GuestFdResource *file, const KernelFsOps *fs_ops, const void *fs, int64_t *fs_magic) {
+    if (file->ops != &blob_ops) return 0;
+    Blob *blob = file->metadata;
+    if (blob->fs_ops) return 0;
+    blob->fs_ops = fs_ops;
+    blob->fs = fs;
+    if (fs_magic) *fs_magic = blob->fs_magic;
+    return 1;
 }
 
 int kernel_generated_adopt(const KernelFsOps *fs_ops, const void *fs, struct Instance *instance, KernelObjectId id,
