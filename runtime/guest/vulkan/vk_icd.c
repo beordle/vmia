@@ -187,6 +187,7 @@ static unsigned char *transport_begin(VkTransport *t, uint32_t op, size_t payloa
 
 static VkTransport *g_active_transport = NULL;
 static uint32_t g_last_color_img_id = 0;
+static uint8_t g_query_written[1024];
 
 static int transport_open(VkTransport *t) {
     vk_memset(t, 0, sizeof(*t));
@@ -2311,9 +2312,16 @@ static VkResult vkQueueSubmit_impl(VmiaQueue *q, uint32_t count, const void *sub
                     if (!p) return VK_ERROR_DEVICE_LOST;
                     vk_memcpy(p, op->scissor, 16);
                 } else if (op->kind == 10) {
-                    unsigned char *p = transport_begin(t, VK_OP_SET_STENCIL_REF, 4);
-                    if (!p) return VK_ERROR_DEVICE_LOST;
-                    vk_memcpy(p, &op->gx, 4);
+                    if ((op->gx & 0x20000000u) != 0u) {
+                        uint32_t slot = op->gx & 0x3FFu;
+                        uint32_t qcnt = (op->gx >> 10) & 0x3FFu;
+                        for (uint32_t qi = 0; qi < qcnt; ++qi) g_query_written[(slot + qi) & 1023u] = 0;
+                    } else {
+                        if ((op->gx & 0x80000000u) != 0u) g_query_written[op->gx & 0x3FFu] = 1;
+                        unsigned char *p = transport_begin(t, VK_OP_SET_STENCIL_REF, 4);
+                        if (!p) return VK_ERROR_DEVICE_LOST;
+                        vk_memcpy(p, &op->gx, 4);
+                    }
                 } else if (op->kind == 17) {
                     unsigned char *p = transport_begin(t, VK_OP_SET_BLEND_CONSTANTS, 16);
                     if (!p) return VK_ERROR_DEVICE_LOST;
@@ -4287,7 +4295,15 @@ static void vkCmdEndQueryIndexedEXT_impl(VmiaCmdBuf *cb, VkHandle64 qp, uint32_t
     (void)idx;
     vkCmdEndQuery_impl(cb, qp, q);
 }
-static void vkCmdResetQueryPool_impl(VmiaCmdBuf *cb, VkHandle64 qp, uint32_t first, uint32_t cnt) { (void)cb; (void)qp; (void)first; (void)cnt; }
+static void vkCmdResetQueryPool_impl(VmiaCmdBuf *cb, VkHandle64 qp, uint32_t first, uint32_t cnt) {
+    if (!cb || !cnt) return;
+    VmiaRecordedOp *op = cb_push_op(cb);
+    if (!op) return;
+    uint32_t slot = vk_query_slot(qp, first);
+    uint32_t c = cnt > 1023u ? 1023u : cnt;
+    op->kind = 10; // sentinel: bit 29 = reset query slots in submission order
+    op->gx = 0x20000000u | (slot & 0x3FFu) | (c << 10);
+}
 static void vkCmdWriteTimestamp_impl(VmiaCmdBuf *cb, uint32_t stage, VkHandle64 qp, uint32_t q) { (void)cb; (void)stage; (void)qp; (void)q; }
 static void vkCmdCopyQueryPoolResults_impl(VmiaCmdBuf *cb, VkHandle64 qp, uint32_t first, uint32_t cnt, VkHandle64 dst_h, VkDeviceSize off, VkDeviceSize stride, uint32_t flags) {
     VmiaBuffer *dst = h64_to_ptr(dst_h);
@@ -4303,8 +4319,23 @@ static void vkCmdCopyQueryPoolResults_impl(VmiaCmdBuf *cb, VkHandle64 qp, uint32
 }
 static VkResult vkGetQueryPoolResults_impl(VmiaDevice *d, VkHandle64 qp, uint32_t first, uint32_t cnt, size_t data_sz, void *data, VkDeviceSize stride, uint32_t flags) {
     if (!d || !d->inst || !data || !data_sz || !cnt) return VK_SUCCESS;
-    vk_memset(data, 0, data_sz);
     uint32_t slot = vk_query_slot(qp, first);
+    uint32_t any_unwritten = 0;
+    for (uint32_t qi = 0; qi < cnt; ++qi) {
+        if (!g_query_written[(slot + qi) & 1023u]) { any_unwritten = 1; break; }
+    }
+    if (any_unwritten) {
+        if (flags & 4u) { // VK_QUERY_RESULT_WITH_AVAILABILITY_BIT: zero availability word only
+            uint32_t val_sz = (flags & 1u) ? 8u : 4u;
+            uint32_t str = stride ? (uint32_t)stride : (val_sz * 2u);
+            for (uint32_t qi = 0; qi < cnt; ++qi) {
+                size_t aoff = (size_t)qi * str + val_sz;
+                if (aoff + val_sz <= data_sz) vk_memset((unsigned char *)data + aoff, 0, val_sz);
+            }
+        }
+        return 1 /* VK_NOT_READY */;
+    }
+    vk_memset(data, 0, data_sz);
     uint32_t str = stride ? (uint32_t)stride : ((flags & 1u) ? 8u : 4u);
     uint32_t total = cnt * str;
     if (total > data_sz) total = (uint32_t)data_sz;
@@ -4352,7 +4383,12 @@ static VkResult vkGetQueryPoolResults_impl(VmiaDevice *d, VkHandle64 qp, uint32_
     }
     return VK_SUCCESS;
 }
-static void vkResetQueryPool_impl(VmiaDevice *d, VkHandle64 qp, uint32_t first, uint32_t cnt) { (void)d; (void)qp; (void)first; (void)cnt; }
+static void vkResetQueryPool_impl(VmiaDevice *d, VkHandle64 qp, uint32_t first, uint32_t cnt) {
+    (void)d;
+    for (uint32_t qi = 0; qi < cnt; ++qi) {
+        g_query_written[vk_query_slot(qp, first + qi)] = 0;
+    }
+}
 static void vkCmdDrawIndirect_impl(VmiaCmdBuf *cb, VkHandle64 buf_h, VkDeviceSize off, uint32_t cnt, uint32_t stride) {
     VmiaBuffer *buf = h64_to_ptr(buf_h);
     if (!cb || !cb->bound_pipe[0] || !buf || !cnt) return;
