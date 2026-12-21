@@ -500,6 +500,7 @@ static int eventfd_snapshot(void *obj, SnapshotWriter *out) {
 // eventfd and timerfd keep their state under the instance's event lock (or KernelEvent.local_lock),
 // so threads of a process read and write them beside each other (KernelFileOps.concurrent).
 static const KernelFileOps eventfd_ops = {
+    .no_fasync = 1,
     .scope = KSCOPE_INSTANCE,
     .concurrent = 1,
     .fixed_write_size = sizeof(uint64_t),
@@ -712,6 +713,7 @@ static int timerfd_snapshot(void *obj, SnapshotWriter *out) {
 }
 
 static const KernelFileOps timerfd_ops = {
+    .no_fasync = 1,
     .scope = KSCOPE_INSTANCE,
     .concurrent = 1,
     .check_empty_read = 1,
@@ -1149,6 +1151,7 @@ static int epoll_snapshot(void *obj, SnapshotWriter *out) {
 }
 
 static const KernelFileOps epoll_ops = {
+    .no_fasync = 1,
     .scope = KSCOPE_INSTANCE,
     .description_created = epoll_description_created,
     .snapshot = epoll_snapshot,

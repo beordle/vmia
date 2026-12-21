@@ -6,6 +6,9 @@
 
 const DebugOptionInfo gdb_rsp_debug_options[] = {
     {"gdb", "PORT", "serve GDB/LLDB on 127.0.0.1:PORT; the guest waits for it before its first instruction"},
+    {"gdb-follow-fork", NULL,
+     "with gdb=PORT: a fork's child serves its own session on a fresh 127.0.0.1 port it prints,\n"
+     "    and waits for a debugger there before the child's first instruction"},
     {NULL, NULL, NULL},
 };
 
@@ -16,5 +19,6 @@ const DebugOptionInfo x86_shadow_debug_options[] = {
     {"shadow-emulate-xsave", NULL,
      "save the guest's vectors with FXSAVE and emulate its XSAVE family, as on a host without XSAVE (Rosetta 2)"},
     {"shadow-host-xsave", NULL, "save the guest's vectors with the host's XSAVE even where it is emulated (measurements)"},
+    {"tsc-hz", "HZ", "tick the guest's TSC at HZ ticks/second (default 1e9); a low constant keeps cycle-timing checks believable"},
     {NULL, NULL, NULL},
 };

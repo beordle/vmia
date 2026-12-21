@@ -265,8 +265,8 @@ static void send_changes(KernelTask *task, GuestFdTable *table, KernelFasyncMatc
     Sending *sendings = NULL;
     GuestFileDescription **seen = NULL;
     size_t count = 0, capacity = 0;
-    for (int fd = 0; fd < GUEST_FD_LIMIT; ++fd) {
-        GuestFileDescription *file = table->entries[fd].file;
+    for (int fd = guest_fd_next(table, 0); fd >= 0; fd = guest_fd_next(table, fd + 1)) {
+        GuestFileDescription *file = guest_fd_file(table, fd);
         const GuestFdResource *resource = guest_file_resource(file);
         if (!resource || signals_itself(resource) || (match && !match(resource, context))) continue;
         int again = 0;
@@ -316,4 +316,45 @@ void kernel_fasync_urgent(KernelTask *task, GuestFdTable *table, KernelFasyncMat
 
 void kernel_fasync_overflow(KernelTask *task, GuestFdTable *table) {
     send_changes(task, table, NULL, NULL, OVERFLOW, 0, 0);
+}
+
+int kernel_fasync_set_up(const GuestFileAsync *async) {
+    return async->async || async->owner || async->owner_type != LINUX_F_OWNER_TID || async->signal;
+}
+
+static void put_le(uint8_t *out, uint64_t value, size_t bytes) {
+    for (size_t i = 0; i < bytes; ++i) out[i] = (uint8_t)(value >> (8 * i));
+}
+
+static uint64_t get_le(const uint8_t *in, size_t bytes) {
+    uint64_t value = 0;
+    for (size_t i = 0; i < bytes; ++i) value |= (uint64_t)in[i] << (8 * i);
+    return value;
+}
+
+void kernel_fasync_encode(const GuestFileAsync *async, uint8_t out[KERNEL_FASYNC_RECORD]) {
+    out[0] = (uint8_t)async->async;
+    out[1] = (uint8_t)async->owner_type;
+    out[2] = (uint8_t)async->signal;
+    put_le(out + 3, (uint32_t)async->owner, 4);
+    put_le(out + 7, (uint32_t)async->fd, 4);
+    put_le(out + 11, async->owner_uid, 4);
+    put_le(out + 15, async->owner_euid, 4);
+    put_le(out + 19, async->owner_identity, 8);
+}
+
+int kernel_fasync_decode(const uint8_t *in, int identity, GuestFileAsync *async) {
+    *async = (GuestFileAsync){0};
+    uint32_t owner = (uint32_t)get_le(in + 3, 4), fd = (uint32_t)get_le(in + 7, 4);
+    if (in[0] > 1 || in[1] > LINUX_F_OWNER_PGRP || in[2] > 64 || owner > INT32_MAX || fd >= GUEST_FD_LIMIT)
+        return -LINUX_EINVAL;
+    async->async = in[0];
+    async->owner_type = in[1];
+    async->signal = in[2];
+    async->owner = (int32_t)owner;
+    async->fd = (int32_t)fd;
+    async->owner_uid = (uint32_t)get_le(in + 11, 4);
+    async->owner_euid = (uint32_t)get_le(in + 15, 4);
+    if (identity) async->owner_identity = get_le(in + 19, 8);
+    return 0;
 }

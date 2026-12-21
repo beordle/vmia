@@ -202,4 +202,12 @@ int x86_cpu_run_block(X86CpuState *s, IrInterp *in, const IrBlock *b, const IrMe
 // direct path faulted on the host).
 int x86_cpu_exit(X86CpuState *s, const IrExit *exit);
 
+// An instruction that cannot be fetched whole (IR_TRAP_FETCH) is a page fault at the first byte
+// that cannot be executed, exit_info[2], which x86_cpu_exit reports as though nothing were mapped
+// there: the worker, which has the memory, says with x86_cpu_fetch_fault what is (`access`: -1
+// for nothing, else the mapping's GUEST_READ, GUEST_WRITE and GUEST_EXEC bits, core's
+// guest_memory_access_at). x86_cpu_fetch_faulted says whether the exit was one.
+int x86_cpu_fetch_faulted(const X86CpuState *s);
+void x86_cpu_fetch_fault(X86CpuState *s, int access);
+
 #endif

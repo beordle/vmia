@@ -15,6 +15,7 @@
 #include "core/instance/run_spec.h"
 #include "core/task/program.h"
 #include "../../core/fd/owner.h"
+#include "core/fd/files.h"
 #include "../posix/dir_fs.h"
 
 #include <sys/stat.h>
@@ -86,9 +87,9 @@ enum RootfsQuery {
 // upper layer: it goes over the mount before it, which has the same prefix, as an overlay
 // (core/fs/overlayfs.h).
 enum { ROOT_MOUNT = 0, ROOTFS_MOUNT_MAX = 16 };
-// The longest guest path a mount of the launcher's is at (ProxyFs.prefix, with its NUL), as long
-// as a mount table's (KernelMount.prefix).
-enum { ROOTFS_PREFIX_MAX = 64 };
+// The longest guest path a mount of the launcher's is at (ProxyFs.prefix, with its NUL): a mount
+// table's (KernelMount.prefix).
+enum { ROOTFS_PREFIX_MAX = KERNEL_MOUNT_PREFIX };
 // What a mount is (RootfsMount.flags, and the ROOTFS_MOUNTS reply).
 enum {
     ROOTFS_WRITABLE = 1u << 0,

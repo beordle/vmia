@@ -7,6 +7,8 @@ enum {
     LINUX_AF_NETLINK            = 16,
     LINUX_NETLINK_NFLOG         = 5,
     LINUX_NETLINK_ROUTE         = 0,
+    LINUX_NETLINK_SOCK_DIAG     = 4,
+    LINUX_NETLINK_GENERIC       = 16,
     LINUX_NETLINK_NETFILTER     = 12,
     LINUX_NETLINK_KOBJECT_UEVENT = 15,
 };
@@ -30,6 +32,13 @@ int kernel_netlink_adopt(struct Instance *instance, KernelObjectId id, GuestFdRe
 // The records of sockets that no process holds any more (a right that was dropped, a process that
 // ended) let go of what they keep. Making or closing a socket does it too.
 void kernel_netlink_reap(struct Instance *instance);
+// The open description of netlink socket `file` (mq_notify's SIGEV_THREAD keeps it): 0, or -EINVAL
+// for a socket of another family.
+int kernel_netlink_description(const GuestFdResource *file, KernelObjectId *id);
+// `length` bytes queued whole for the socket of description `id`, whatever its port, and its readers
+// woken, as Linux's netlink_sendskb (a POSIX message queue's notification, core/ipc/mqueue.c).
+// 0, -ESTALE (no such socket any more) or -ENOBUFS.
+int kernel_netlink_post(struct Instance *instance, KernelObjectId id, const void *bytes, size_t length);
 // The socket's immutable protocol, or -ENOPROTOOPT for a different kind of resource.
 int kernel_netlink_protocol(const GuestFdResource *file);
 // SO_PASSCRED belongs to the netlink description. With value < 0, query the existing setting.

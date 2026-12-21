@@ -23,7 +23,14 @@
 //              KERNEL_OWNER_DIR_MARKERS
 //   21 uint8[3] 0
 //
-// little-endian. A record with no type and no directory flags is written as version 1, which
+// and from version 3, 52 bytes, the file's capabilities (security.capability, core/task/cred.h),
+// which a host file's own attribute of that name does not hold, so that the guest's never act on
+// the host:
+//
+//   24 uint32  the value's length: 20 (revision 2) or 24 (revision 3)
+//   28 uint8[24] the value, as core/task/cred.h keeps it (canonical root id)
+//
+// little-endian. A record is written in the lowest version that holds it. A record with no type and no directory flags is written as version 1, which
 // workers before version 2 read. A file without the attribute, or with one this code does not read, belongs to
 // the instance's standard user (core/task/cred.h, kernel_identity).
 
@@ -38,9 +45,11 @@
 enum {
     KERNEL_OWNER_SIZE = 16,    // version 1
     KERNEL_OWNER_SIZE_V2 = 24, // version 2
-    KERNEL_OWNER_MAX = 24,     // what a reader's buffer holds
+    KERNEL_OWNER_SIZE_V3 = 52, // version 3
+    KERNEL_OWNER_MAX = 52,     // what a reader's buffer holds
     KERNEL_OWNER_VERSION = 1,
     KERNEL_OWNER_VERSION_V2 = 2,
+    KERNEL_OWNER_VERSION_V3 = 3,
     KERNEL_OWNER_FULL_MODE = 1,
     KERNEL_OWNER_SPECIAL_BITS = 07000, // set-user-ID, set-group-ID, sticky
     // A directory's flags. NONLITERAL: the directory may hold entries whose host name or type is not
@@ -59,10 +68,12 @@ typedef struct {
     uint32_t flags;     // KERNEL_OWNER_FULL_MODE
     uint32_t type;      // a marker file's guest type (S_IFIFO, S_IFSOCK, S_IFLNK), or 0
     uint32_t dir_flags; // KERNEL_OWNER_DIR_*
+    uint32_t fcaps_size; // 0, or the length of `fcaps`: the file's security.capability
+    unsigned char fcaps[24];
 } KernelOwner;
 
 // The record's bytes in `out` (KERNEL_OWNER_MAX of room): returns their length, KERNEL_OWNER_SIZE
-// (version 1) or KERNEL_OWNER_SIZE_V2.
+// (version 1), KERNEL_OWNER_SIZE_V2 or KERNEL_OWNER_SIZE_V3.
 size_t kernel_owner_encode(const KernelOwner *owner, unsigned char out[KERNEL_OWNER_MAX]);
 // 0, or -LINUX_EINVAL for bytes that are not an owner this code reads.
 int kernel_owner_decode(const void *bytes, size_t size, KernelOwner *out);
@@ -78,12 +89,16 @@ void kernel_owner_apply(KernelStat *status, const KernelOwner *owner);
 // keeps no mode (Windows).
 int kernel_owner_record(uint32_t uid, uint32_t gid, uint32_t mode, int full_mode, KernelOwner *out);
 // The same for a chown or chmod of a file whose record is `current` (NULL: none): what it is (a
-// marker's type, a directory's flags) stays, and such a file always needs its record.
+// marker's type, a directory's flags) stays, and such a file always needs its record. Its
+// capabilities do not: a chown takes them (Linux's ATTR_KILL_PRIV); kernel_owner_chmod keeps them.
+// Whether a record is needed, whatever made it: kernel_owner_needed.
 int kernel_owner_update(const KernelOwner *current, uint32_t uid, uint32_t gid, uint32_t mode, int full_mode,
                         KernelOwner *out);
 // The same for a chmod to `mode` (07777) of a file whose record is `current` (NULL: none, a file of
 // the standard user's): its owner stays.
 int kernel_owner_chmod(const KernelOwner *current, uint32_t mode, int full_mode, KernelOwner *out);
+// Whether a file whose record would be `owner` needs it at all.
+int kernel_owner_needed(const KernelOwner *owner, int full_mode);
 
 // ---- The owner cache ----------------------------------------------------------------------------
 //

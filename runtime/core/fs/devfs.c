@@ -13,17 +13,21 @@
 #include "core/gpu/virtgpu.h"
 #include "core/instance/camera.h"
 #include "core/instance/instance.h"
+#include "core/instance/screen.h"
 #include "core/task/sys_process.h"
 #include "core/task/task.h"
 #include "core/tty/pty.h"
 #include "fuse/dev.h"
+#include "kmsg.h"
+#include "rtc.h"
+#include "core/task/sys_cred.h"
 #include "vmia_ctl.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-typedef enum { DEVICE_NULL, DEVICE_ZERO, DEVICE_FULL, DEVICE_RANDOM, DEVICE_CONSOLE } DeviceKind;
+typedef enum { DEVICE_NULL, DEVICE_ZERO, DEVICE_FULL, DEVICE_RANDOM, DEVICE_CONSOLE, DEVICE_KMSG, DEVICE_RTC } DeviceKind;
 
 static const struct {
     const char *name;
@@ -33,7 +37,8 @@ static const struct {
 } devices[] = {
     {"null", DEVICE_NULL, 1, 3, 100}, {"zero", DEVICE_ZERO, 1, 5, 101}, {"full", DEVICE_FULL, 1, 7, 102},
     {"urandom", DEVICE_RANDOM, 1, 9, 103}, {"random", DEVICE_RANDOM, 1, 8, 104},
-    {"console", DEVICE_CONSOLE, 5, 1, 109},
+    {"console", DEVICE_CONSOLE, 5, 1, 109}, {"kmsg", DEVICE_KMSG, 1, 11, 112}, // the kernel's log (kmsg.h)
+    {"rtc0", DEVICE_RTC, KERNEL_RTC_MAJOR, KERNEL_RTC_MINOR, 113},              // the instance's RTC (rtc.h)
 };
 enum { DEVICE_COUNT = sizeof(devices) / sizeof(devices[0]) };
 
@@ -90,6 +95,16 @@ static int dri_path(const char *name) {
     struct Instance *instance = current_instance();
     if (!instance || !kernel_gpu_online(instance->gpu)) return 0;
     return !strcmp(name, "dri") ? 1 : !strcmp(name, KERNEL_GPU_NODE) ? 2 : 0;
+}
+
+// The instance's screen (core/instance/screen.h), while it has one: 1 for its framebuffer fb0, 2 for
+// the directory input, 3 for the touchscreen input/event0. Where devtmpfs puts them: ueventd's
+// /dev/graphics/fb0 is a name of its own making.
+enum { INPUT_DIRECTORY_INO = 521 };
+static int screen_path(const char *name) {
+    struct Instance *instance = current_instance();
+    if (!instance || !kernel_screen_present(instance, NULL, NULL)) return 0;
+    return !strcmp(name, "fb0") ? 1 : !strcmp(name, "input") ? 2 : !strcmp(name, "input/event0") ? 3 : 0;
 }
 
 static int dsp_path(const char *name) {
@@ -155,7 +170,7 @@ static int devfs_hides(void *instance, const char *path) {
 // them, are the host's devices.
 static int defines(const KernelDevFs *fs, const char *name) {
     uint32_t number;
-    return !*name || !strcmp(name, "ashmem") || binder_domain(name) >= 0 || device_index(fs, name) >= 0 || magic_link(name) != -1 || tun_path(name) || fuse_path(name) || vmia_ctl_path(name) || dri_path(name) ||
+    return !*name || !strcmp(name, "ashmem") || binder_domain(name) >= 0 || device_index(fs, name) >= 0 || magic_link(name) != -1 || tun_path(name) || fuse_path(name) || vmia_ctl_path(name) || dri_path(name) || screen_path(name) ||
            (pts_path(fs, name, &number) && pts_path(fs, name, &number) != 3);
 }
 
@@ -195,12 +210,43 @@ static int storage_path(KernelDevFs *fs, KernelFsNode *dir, const char **relativ
 // ---- Device files -----------------------------------------------------------------------------
 
 // A device file is its device and its status flags: SCM_RIGHTS and exec share its description by
-// those (core/fd/shared_status.h; the identity is the device's index).
+// those (core/fd/shared_status.h; the identity is the device's index). /dev/kmsg's also reads from
+// a position (kmsg.h): the number of its next record is the description's position, which every
+// process that holds the description shares, as Linux's file does; where that record lies in the
+// log is this process's hint.
 typedef struct {
     int index;
     const KernelDevFs *fs;
     KernelSharedStatus status;
+    struct Instance *instance; // /dev/kmsg's log: the instance the file was opened in
+    uint32_t kmsg_offset;      // the hint, under the description's position lock
+    KernelWakeWatch watch;     // what wakes its readers (watched while `instance`)
 } Device;
+
+static int is_kmsg(const Device *device) { return devices[device->index].kind == DEVICE_KMSG; }
+
+// A device file of `index` in the calling process's instance: /dev/kmsg's watches its log.
+static Device *device_new(int index, const KernelDevFs *fs) {
+    Device *device = calloc(1, sizeof(*device));
+    if (!device) return NULL;
+    device->index = index;
+    device->fs = fs;
+    struct Instance *instance = current_instance();
+    if (devices[index].kind == DEVICE_KMSG && instance && instance->kmsg) {
+        device->instance = instance;
+        kernel_wake_watch(instance->wake, &device->watch, kernel_kmsg_point(instance));
+    }
+    return device;
+}
+
+static KernelKmsgPosition kmsg_position(const Device *device) {
+    return (KernelKmsgPosition){kernel_shared_status_position(&device->status), device->kmsg_offset};
+}
+
+static void kmsg_set_position(Device *device, KernelKmsgPosition position) {
+    device->kmsg_offset = position.offset;
+    kernel_shared_status_set_position(&device->status, position.seq);
+}
 
 static unsigned device_flags(const Device *device) { return kernel_shared_status_flags(&device->status); }
 
@@ -214,6 +260,15 @@ static int64_t device_read(void *object, void *buffer, size_t length, unsigned o
     case DEVICE_NULL:
     case DEVICE_CONSOLE:
         return 0;
+    case DEVICE_KMSG: {
+        if (!device->instance) return -LINUX_ENODEV;
+        kernel_wake_arm(device->instance->wake, device->watch.point); // before looking (core/event/wake.h)
+        KernelKmsgPosition position = kmsg_position(device);
+        int64_t result = kernel_kmsg_read(device->instance, &position, buffer, length);
+        kmsg_set_position(device, position);
+        return result;
+    }
+    case DEVICE_RTC: return -LINUX_EINVAL; // a read waits for an interrupt, which the RTC has none of (rtc.h)
     case DEVICE_ZERO:
     case DEVICE_FULL:
         memset(buffer, 0, length);
@@ -233,17 +288,46 @@ static int64_t device_write(void *object, const void *buffer, size_t length, uns
     unsigned flags = device_flags(device);
     if ((flags & KOPEN_PATH) || (flags & KOPEN_ACCMODE) == KOPEN_RDONLY) return -LINUX_EBADF;
     if (devices[device->index].kind == DEVICE_CONSOLE) return device->fs->write_console(buffer, length);
+    if (is_kmsg(device)) return device->instance ? kernel_kmsg_write(device->instance, buffer, length) : -LINUX_ENODEV;
+    if (devices[device->index].kind == DEVICE_RTC) return -LINUX_EINVAL; // rtc-dev has no write
     return devices[device->index].kind == DEVICE_FULL ? -LINUX_ENOSPC : (int64_t)length;
 }
 
 static int64_t device_lseek(void *object, int64_t offset, int whence) {
-    (void)offset; (void)whence;
-    return device_flags(object) & KOPEN_PATH ? -LINUX_EBADF : 0;
+    Device *device = object;
+    if (device_flags(device) & KOPEN_PATH) return -LINUX_EBADF;
+    if (!is_kmsg(device) || !device->instance) return 0;
+    KernelKmsgPosition position = kmsg_position(device);
+    int64_t result = kernel_kmsg_seek(device->instance, &position, offset, whence);
+    kmsg_set_position(device, position);
+    return result;
 }
 
+// /dev/kmsg is readable when a record is there (and never says it is writable, as Linux's
+// devkmsg_poll); the other devices always are both.
 static uint32_t device_poll_mask(void *object) {
-    (void)object;
-    return GUEST_EVENT_DEFAULT_POLL;
+    Device *device = object;
+    if (!is_kmsg(device)) return GUEST_EVENT_DEFAULT_POLL;
+    if (!device->instance) return 0;
+    kernel_wake_arm(device->instance->wake, device->watch.point);
+    return kernel_kmsg_poll(device->instance, kmsg_position(device));
+}
+
+static KernelWaiterQueue *device_wait_queue(void *object, int for_write) {
+    Device *device = object;
+    return is_kmsg(device) && device->instance && !for_write ? &device->watch.queue : NULL;
+}
+
+// /dev/kmsg's reads and lseeks move its position one at a time, as Linux's under the file's mutex.
+static unsigned device_atomic_position(void *object) {
+    return is_kmsg(object) ? KERNEL_POSITION_ATOMIC : 0;
+}
+
+// /dev/rtc0's ioctls (rtc.h); the other devices have none.
+static int64_t device_ioctl(void *object, const GuestMemory *memory, uint32_t request, uint64_t argument) {
+    Device *device = object;
+    if (devices[device->index].kind != DEVICE_RTC) return -LINUX_ENOTTY;
+    return kernel_rtc_ioctl(kernel_cred_current(), memory, request, argument);
 }
 
 static int device_get_flags(void *object) { return (int)device_flags(object); }
@@ -258,7 +342,8 @@ static int device_set_flags(void *object, unsigned flags) {
 static void device_stat_of(int index, KernelStat *out) {
     memset(out, 0, sizeof(*out));
     out->ino = devices[index].ino;
-    out->mode = devices[index].kind == DEVICE_CONSOLE ? 0020600u : 0020666u;
+    DeviceKind kind = devices[index].kind;
+    out->mode = kind == DEVICE_CONSOLE ? 0020600u : kind == DEVICE_KMSG || kind == DEVICE_RTC ? 0020644u : 0020666u;
     out->nlink = 1;
     out->rdev_major = devices[index].major;
     out->rdev_minor = devices[index].minor;
@@ -285,21 +370,37 @@ static int device_fork_prepare(void *object, int32_t child, int undo) {
 }
 
 static void device_close(void *object) {
-    kernel_shared_status_close(&((Device *)object)->status);
+    Device *device = object;
+    if (device->instance) kernel_wake_unwatch(device->instance->wake, &device->watch);
+    kernel_shared_status_close(&device->status);
     free(object);
 }
+
+// A thread of the parent that waited on /dev/kmsg as it forked is not in the child: its waiter,
+// on that thread's stack, leaves the child's copy of the queue.
+static int device_after_fork(void *object, int in_child) {
+    Device *device = object;
+    if (in_child && device->instance) kernel_wq_forked(&device->watch.queue);
+    return 0;
+}
+static int device_maps_anonymous(void *object) { return devices[((Device *)object)->index].kind == DEVICE_ZERO; }
 
 static const KernelFileOps device_ops = {
     .concurrent = 1,
     .whole_transfers = 1,
     .scope = KSCOPE_PROCESS,
+    .after_fork = device_after_fork,
     .read = device_read,
     .write = device_write,
     .lseek = device_lseek,
+    .ioctl_guest = device_ioctl,
+    .atomic_position = device_atomic_position,
     .poll_mask = device_poll_mask,
+    .wait_queue = device_wait_queue,
     .get_flags = device_get_flags,
     .set_flags = device_set_flags,
     .stat = device_stat,
+    .maps_anonymous = device_maps_anonymous,
     .description_created = device_description_created,
     .fork_prepare = device_fork_prepare,
     .share = device_share,
@@ -308,6 +409,16 @@ static const KernelFileOps device_ops = {
 };
 
 // ---- KernelFsOps ------------------------------------------------------------------------------
+
+// The open file of `device` (device_new's).
+static void device_open(Device *device, uint64_t kflags, KernelOpened *out) {
+    kernel_shared_status_init(&device->status,
+                              (unsigned)(kflags & (kflags & KOPEN_PATH ? KOPEN_PATH | KOPEN_NOFOLLOW
+                                                                     : KOPEN_ACCMODE | KOPEN_NONBLOCK)),
+                              (uint64_t)device->index);
+    if (device->instance) kmsg_set_position(device, kernel_kmsg_first(device->instance)); // the oldest record
+    *out = (KernelOpened){.resource = {.metadata = device, .kind = GUEST_FILE_KERNEL, .ops = &device_ops}};
+}
 
 static int devfs_open(void *instance, KernelFsNode dir, const char *relative, uint64_t kflags, uint32_t mode,
                       const KernelNewOwner *owner, KernelOpened *out) {
@@ -328,7 +439,8 @@ static int devfs_open(void *instance, KernelFsNode dir, const char *relative, ui
             {"binder", KERNEL_BINDER_FIRST_INO, KERNEL_DT_CHR},
             {"hwbinder", KERNEL_BINDER_FIRST_INO + 1, KERNEL_DT_CHR},
             {"vndbinder", KERNEL_BINDER_FIRST_INO + 2, KERNEL_DT_CHR},
-            {"vmia", KERNEL_VMIA_CTL_INO, KERNEL_DT_CHR},
+            {"vmia", KERNEL_VMIA_CTL_INO, KERNEL_DT_CHR}, {"kmsg", 112, KERNEL_DT_CHR},
+            {"rtc0", 113, KERNEL_DT_CHR},
         };
         size_t count = sizeof(fixed) / sizeof(fixed[0]);
         int pts = fs->pseudo_terminals ? 2 : 0;
@@ -336,9 +448,10 @@ static int devfs_open(void *instance, KernelFsNode dir, const char *relative, ui
         for (unsigned port = 1; port <= KERNEL_SERIAL_PORTS; ++port)
             serial_count += kernel_serial_has(fs->serial.ports, port);
         bool camera = kernel_camera_generation(current_instance()) != 0, dri = dri_path("dri") != 0,
-             dsp = dsp_path(KERNEL_AUDIO_NODE) != 0;
+             dsp = dsp_path(KERNEL_AUDIO_NODE) != 0, screen = screen_path("fb0") != 0;
         KernelDirEntry *entries =
             malloc((count + serial_count + (unsigned)camera + (unsigned)dri + (unsigned)dsp + (unsigned)pts +
+                    2 * (unsigned)screen +
                     (fs->write_console != NULL)) * sizeof(*entries));
         if (!entries) return -LINUX_ENOMEM;
         memcpy(entries, fixed, sizeof(fixed));
@@ -362,6 +475,12 @@ static int devfs_open(void *instance, KernelFsNode dir, const char *relative, ui
             entries[count++] = (KernelDirEntry){"video0", info.ino, KERNEL_DT_CHR};
         }
         if (dri) entries[count++] = (KernelDirEntry){"dri", DRI_DIRECTORY_INO, KERNEL_DT_DIR};
+        if (screen) {
+            KernelStat info;
+            kernel_fb_stat(&info);
+            entries[count++] = (KernelDirEntry){"fb0", info.ino, KERNEL_DT_CHR};
+            entries[count++] = (KernelDirEntry){"input", INPUT_DIRECTORY_INO, KERNEL_DT_DIR};
+        }
         if (dsp) {
             KernelStat info;
             kernel_audio_stat(&info);
@@ -406,6 +525,26 @@ static int devfs_open(void *instance, KernelFsNode dir, const char *relative, ui
         if ((kflags & (KOPEN_CREAT | KOPEN_EXCL)) == (KOPEN_CREAT | KOPEN_EXCL)) return -LINUX_EEXIST;
         *out = (KernelOpened){0};
         return kernel_gpu_open(current_instance(), (unsigned)kflags, &out->resource);
+    }
+    switch (screen_path(name)) {
+    case 2: {
+        KernelStat node;
+        kernel_evdev_stat(&node);
+        KernelDirEntry *entries = malloc(3 * sizeof(*entries));
+        if (!entries) return -LINUX_ENOMEM;
+        entries[0] = (KernelDirEntry){".", INPUT_DIRECTORY_INO, KERNEL_DT_DIR};
+        entries[1] = (KernelDirEntry){"..", 10, KERNEL_DT_DIR};
+        entries[2] = (KernelDirEntry){"event0", node.ino, KERNEL_DT_CHR};
+        return kernel_listing_open(&kernel_devfs_ops, fs, name, entries, 3, INPUT_DIRECTORY_INO, LINUX_TMPFS_MAGIC, kflags, out);
+    }
+    case 1:
+    case 3:
+        if (kflags & KOPEN_DIRECTORY) return -LINUX_ENOTDIR;
+        if (kflags & KOPEN_PATH) return -LINUX_EOPNOTSUPP;
+        if ((kflags & (KOPEN_CREAT | KOPEN_EXCL)) == (KOPEN_CREAT | KOPEN_EXCL)) return -LINUX_EEXIST;
+        *out = (KernelOpened){0};
+        return screen_path(name) == 1 ? kernel_fb_open(current_instance(), (unsigned)kflags, &out->resource)
+                                      : kernel_evdev_open(current_instance(), (unsigned)kflags, &out->resource);
     }
     if (dsp_path(name)) {
         if (kflags & KOPEN_DIRECTORY) return -LINUX_ENOTDIR;
@@ -494,15 +633,22 @@ static int devfs_open(void *instance, KernelFsNode dir, const char *relative, ui
     int index = device_index(fs, name);
     if (index < 0) return -LINUX_ENOENT;
     if (kflags & KOPEN_DIRECTORY) return -LINUX_ENOTDIR;
-    Device *device = calloc(1, sizeof(*device));
+    Device *device = device_new(index, fs);
     if (!device) return -LINUX_ENOMEM;
-    *device = (Device){.index = index, .fs = fs};
-    kernel_shared_status_init(&device->status,
-                              (unsigned)(kflags & (kflags & KOPEN_PATH ? KOPEN_PATH | KOPEN_NOFOLLOW
-                                                                     : KOPEN_ACCMODE | KOPEN_NONBLOCK)),
-                              (uint64_t)index);
-    *out = (KernelOpened){.resource = {.metadata = device, .kind = GUEST_FILE_KERNEL, .ops = &device_ops}};
+    device_open(device, kflags, out);
     return 0;
+}
+
+int kernel_chrdev_open(uint32_t major, uint32_t minor, uint64_t kflags, KernelOpened *out) {
+    for (int index = 0; index < DEVICE_COUNT; ++index) {
+        if (devices[index].kind == DEVICE_CONSOLE || devices[index].major != major || devices[index].minor != minor)
+            continue;
+        Device *device = device_new(index, NULL);
+        if (!device) return -LINUX_ENOMEM;
+        device_open(device, kflags, out);
+        return 0;
+    }
+    return -LINUX_ENXIO;
 }
 
 static int devfs_stat(void *instance, KernelFsNode dir, const char *relative, int nofollow, KernelStat *out) {
@@ -564,6 +710,15 @@ static int devfs_stat(void *instance, KernelFsNode dir, const char *relative, in
     if (dri_path(name) == 2) {
         kernel_gpu_stat(out);
         return 0;
+    }
+    switch (screen_path(name)) {
+    case 1: kernel_fb_stat(out); return 0;
+    case 2:
+        out->ino = INPUT_DIRECTORY_INO;
+        out->mode = 0040755u;
+        out->nlink = 2;
+        return 0;
+    case 3: kernel_evdev_stat(out); return 0;
     }
     if (dsp_path(name)) {
         kernel_audio_stat(out);
@@ -646,7 +801,11 @@ static int devfs_describe_file(void *instance, const GuestFdResource *file, char
 }
 
 static int devfs_owns(void *instance, const GuestFdResource *file) {
-    return file->ops == &device_ops || kernel_generated_owns(&kernel_devfs_ops, instance, file);
+    const KernelDevFs *fs = instance;
+    // The files devfs_describe_file names: devices, its generated directories, pseudo-terminals
+    // (one TIOCGPTPEER opens with no walk) and the files of its storage (/dev/shm).
+    return file->ops == &device_ops || kernel_generated_owns(&kernel_devfs_ops, instance, file) ||
+           (fs->pseudo_terminals && kernel_pty_file(file)) || (fs->storage && kernel_tmpfs_ops.owns(fs->storage, file));
 }
 
 // A device file another process shared: the device its description names.
@@ -655,18 +814,14 @@ static int devfs_adopt_description(void *fs_instance, struct Instance *instance,
     const KernelDevFs *fs = fs_instance;
     // A directory has an identity (core/fs/kernfs.c); a device's description says which it is.
     if (identity) return kernel_generated_adopt(&kernel_devfs_ops, fs_instance, instance, id, identity, LINUX_TMPFS_MAGIC, out);
-    Device *device = calloc(1, sizeof(*device));
-    if (!device) return -LINUX_ENOMEM;
-    int error = kernel_shared_status_adopt(&device->status, instance, id);
-    uint64_t index = error ? 0 : kernel_shared_status_identity(&device->status);
+    KernelSharedStatus status = {0};
+    int error = kernel_shared_status_adopt(&status, instance, id);
+    uint64_t index = error ? 0 : kernel_shared_status_identity(&status);
     if (!error && (index >= DEVICE_COUNT || (devices[index].kind == DEVICE_CONSOLE && !fs->write_console)))
         error = -LINUX_ESTALE;
-    if (error) {
-        free(device);
-        return error;
-    }
-    device->index = (int)index;
-    device->fs = fs;
+    Device *device = error ? NULL : device_new((int)index, fs);
+    if (!device) return error ? error : -LINUX_ENOMEM;
+    device->status = status; // and with it the position of /dev/kmsg's
     *out = (GuestFdResource){.metadata = device, .kind = GUEST_FILE_KERNEL, .ops = &device_ops};
     return 0;
 }

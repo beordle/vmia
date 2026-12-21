@@ -218,7 +218,7 @@ void kernel_signal_swap_mask(KernelTask *task, uint64_t new_mask, uint64_t *old_
 
 | 操作 | 现状 | 做什么 |
 | --- | --- | --- |
-| `RLIMIT` | aarch64 先调平台，返回 `ENOSYS` 时退回 `linux.c:627` 的 `get_limit` 和 649 的 `prlimit_guest`；x86-64 完全在 `linux.c` 里（1346、1434），没有 `setrlimit`。macOS 用 `task.rlimits`（2705） | 表已在 `KernelProcess.rlimits`。`core/` 统一实现 `getrlimit`、`setrlimit`、`prlimit64`，两个架构共用。`RLIMIT_NOFILE` 的变化同步到 `guest_fd_set_limit` |
+| `RLIMIT` | aarch64 先调平台，返回 `ENOSYS` 时退回 `linux.c:627` 的 `get_limit` 和 649 的 `prlimit_guest`；x86-64 完全在 `linux.c` 里（1346、1434），没有 `setrlimit`。macOS 用 `task.rlimits`（2705） | 表已在 `KernelProcess.rlimits`。`core/` 统一实现 `getrlimit`、`setrlimit`、`prlimit64`，两个架构共用。`RLIMIT_NOFILE` 的变化同步到 `guest_fd_set_limit`（别的进程的：给它的线程加 `KERNEL_WORK_REFRESH`，下一次调用时按记录重设，33-task-observe.md 第 2.2 节；execve 之后按进程表的记录重设）；它的初值和描述符表的大小见 03-files.md“描述符表有多大” |
 | `CAPGET`、`CAPSET` | 只有 macOS（2495、2496） | 移到 `core/`，状态在 `KernelProcess.cap_*` |
 | `GETRUSAGE` | 只有 macOS（2494 → 2396） | 结构体编码移到 `core/`，新增宿主原语取 CPU 时间和最大驻留集；Windows 实现可以只填时间 |
 | `TIMERFD_*` | macOS 用 kqueue（`macos/fd_events.c:580`、`647`、`637`）；Windows 用 `core/epoll.c` 的 `kernel_timerfd_*`，另有 `windows_timerfd_settime_guest` 等做 guest 内存拷贝（`win_hal.c:93`、`108`） | guest 内存拷贝和参数校验移到 `core/`。两种后端按决策 D2 保留：`core/` 通过 `GuestFdEventOps` 之类的接口调用 |
@@ -312,6 +312,12 @@ typedef struct KernelCloneArgs {
 
 **进展。** `core/mm/mm.c` 已有 `MmSpace` 和七个系统调用（`mm_map`、`mm_unmap`、`mm_protect`、`mm_remap`、`mm_advise`、`mm_mincore`、`mm_brk`），加上给加载器的 `mm_place`：参数校验、地址选择（提示地址、`MAP_FIXED`、`MAP_FIXED_NOREPLACE`、`MAP_32BIT`、自顶向下）、区域表（合并相邻同权限区域）、失效通知都在 core；宿主只实现 `MmHost` 的 `map`、`unmap`、`protect`、`advise`，可选的 `move`（Linux 用 `mremap`，没有时 core 映射新区、拷贝、解除旧区）。`mremap` 按 Linux：原地缩小只解除尾部，其余要求旧范围在一个映射内（否则 `EFAULT`），支持 `MREMAP_DONTUNMAP`。Linux worker（`linux/memory.c`）和 Windows 两个 worker（`windows/memory.c`）用它；Windows 的保留粒度（64K）在 `windows/memory.c` 内处理：一个区域可以跨多个保留，`windows/fork.c` 的快照按区域覆盖的每个保留记录。guest 放在哪里由 core 的布局规则决定（见下一段），Windows 和 Linux worker 共用。macOS 和 Windows ARM64 的 `brk` 还没接入。`msync` 是 core 的 `mm_sync`：校验参数（未知标志、未对齐、`MS_ASYNC|MS_SYNC` 为 `EINVAL`，范围里有未映射的页为 `ENOMEM`），再对每个共享文件映射的区域调用可选的 `MmHost.sync`。共享文件映射见下面的“Windows 的共享文件映射”。单元测试在 `tests/core/test_mm.c`。
 
+**`mremap` 增长私有文件映射（`core/mm/mm.c` 的 `fill_grown`）。** Linux 上增长的部分接着映射文件（从旧部分结束处的文件偏移起），不是零。哪些宿主的增长本来就是文件，由宿主说：`MmHost.move_grows_files` 表示它的 `move` 增长一个按 `MmSource.host_file` 映射（没有 `contents` 拷贝）的私有映射时，新部分就是文件（Linux 的两个宿主：`mremap` 接着映射同一个描述符的文件）。core 在登记这样的映射时给区域打上 `GUEST_FILE_PAGES`（`mm_record_map_file`、`record_source`；跨地址空间 fork 按子进程自己的映射重新判断；不写进快照，恢复出来的区域是恢复自己的），增长时对它一个字节都不读、不写：写了这些页就成了进程自己的，`mprotect` 再把那一段 VMA 切开，之后对整个映射的 `mremap` 会 `EFAULT`。其他情况新部分是零：增长的是字节的拷贝（WebAssembly 和 ESP32 的私有文件映射全是拷贝，Linux 上镜像（pack）里的文件也是），或者宿主没有 `move`（core 映射新区拷贝）。这时 core 经客户文件的 `pread` 按 `GuestMapping` 读出新部分对应的文件字节（每次 64 KiB），把不全是零的页写进去，要写时先把新部分临时改成可读写，完了恢复原来的权限（`PROT_NONE` 的映射在 WebAssembly 上因此进表，字节留着）。原地增长和搬移都是在登记之前填：填失败（缓冲区或拷贝没有内存、宿主拒绝改权限）时映射保持原样，像 Linux 的 `mremap` 失败那样——原地增长的新部分拆掉、不再改为搬移；拷贝的目标拆掉、旧区没动；宿主搬走的映射搬回原处（`MREMAP_FIXED` 的目标留空，与 Linux 相同）；只有搬回也失败时映射留在新地址、新部分是零、`mremap` 成功。`tests/core/test_mm.c` 的 `grown_files` 用一个拒绝加写权限的宿主检查这几种失败，并检查 `move_grows_files` 的宿主不读文件。
+
+代价：`--root /` 下 Linux worker 增长按句柄映射的宿主文件，什么也不做（x86-64 容器，4 核 Intel Xeon 2.30GHz，交替 3 次，每次 3 轮取最好：4 KiB 增长到 512 MiB，原生 2 µs，`fill_grown` 不分宿主时 0.21 s，现在 3–4 µs；到 4096 MiB，原生 2–3 µs，之前 1.70 s，现在 4 µs）。pack 里的镜像文件仍要读：64 MiB 的增长 25 ms（之前逐字节比较 33 ms），与文件大小成正比，原生是按需缺页的 0。
+
+不处理：共享映射和匿名映射；设备之类非普通文件（`GuestMapping.file` 为空，快照恢复出来的映射也是）；`pread` 会挪文件位置的宿主（Windows，`KERNEL_POSITION_PREAD`，和 `is_elf_et_dyn` 一样不读，仍是零，见 90-known-defects.md）；文件结尾之后（Linux 访问那里是 `SIGBUS`，这里是零）；读不出来的文件也留零。读文件的时刻是 `mremap` 那一刻，之后文件再变，拷贝看不到（与 WebAssembly 上 `mmap` 私有映射时拷贝的语义相同，Linux 上没写过的页会看到）。测试：`tests/linux/remap_file.c`（原地增长、`MREMAP_MAYMOVE` 被迫搬走且旧部分写过、`MREMAP_FIXED`、`PROT_NONE` 增长再搬再改成可读，各对给定文件和自己写的文件），检查 L 在 `--root /` 和 pack 根上与原生输出比较（`shadow-remap-file`、`shadow-remap-file-pack`），检查 V 在 vmia.wasm 上（解释器、profile、AOT）比较。修之前 vmia.wasm 上八种情况全错（新部分第一个字节是 0），Linux worker 的 pack 根上给定文件的四种错；`--root /` 本来就对。
+
 **Darwin 工作队列。** `core/task/darwin_workqueue.c` 在挑选有状态字的工作循环请求时，按请求掩码复查入队标记（位 0）和队列角色（位 37、38）。同步执行队列的线程可能没有绑定工作循环。状态字的位 2 至 31 仍记录所有者时，保留已入队的请求，先处理其他工作。所有者释放后，单独的 QoS 变化不影响投递。检查 E 的 `test_darwin_workqueue` 覆盖占用、释放和角色变化。
 
 **Darwin `mincore`。** 系统调用 78 在 `core/task/darwin_syscall.c` 中按 Darwin 语义处理非对齐起点、跨页范围和空洞。空范围不写结果。非空范围每个覆盖页返回一个字节，映射中的页按 VMIA 的常驻模型设置 `MINCORE_INCORE`，空洞清除此位。匿名映射、栈和空洞设置 `MINCORE_ANONYMOUS`。结果只使用客体映射表，不读取被查询页，不跟踪引用、修改或换出历史。检查 I 的 `darwin_mincore.c` 在 macOS 和 Shadow 上验证页边界、空洞、保护属性和错误返回。
@@ -327,7 +333,7 @@ typedef struct KernelCloneArgs {
 
 **区域查询索引（[`region_index.h`](../core/mm/region_index.h)）。** 合并时校验区域有序、不重叠、长度非零且末端不回绕。验证通过的区域按末端严格递增。`region_bound` 一次查找首个末端大于目标地址的区域及其序号，调用方再核对起点和权限。独立栈先单独检查。重叠的加载器条目仍逐项检查，前一项权限不足时后面可能有可用映射。
 
-小表使用数组。已验证的表达到 16 项时转为 AVL 树，直到清空或显式交还批量加载器。首次建树分配失败时保留数组，对已验证的大数组仍可二分。用 `guest_region_at` 按序号查找，用 `guest_region_next` 顺序遍历。指针仅在持锁且未发生编辑时有效。需要连续存储的加载器通过 `guest_regions_reserve` 取得未验证的数组，快照和跨进程传输只复制映射内容，不传树链接。
+小表使用数组。已验证的表达到 16 项时转为 AVL 树，直到清空或显式交还批量加载器。首次建树分配失败时保留数组，对已验证的大数组仍可二分。用 `guest_region_at` 按序号查找，用 `guest_region_next` 顺序遍历。按地址找区域用 `guest_region_find`，找与一段范围相交的区域用 `guest_region_overlapping`（`core/mm/region_read.c`）：表有序时先经 `region_bound` 下降一次，之后沿后继逐项，到范围末端为止，代价是 O(log n + 命中数)；无序表（部分 Darwin 与 wasm32 空间）逐项检查，结果相同。core 之外（影子引擎的写监视、失效、故障报告）不再自己按序号扫描整个表：以前 `for (i < region_count) guest_region_at(i)` 在树上每取一项就是一次 O(log n) 下降，ReDroid 开机时（ART 进程有两千多个映射）这一项占实例 CPU 的 13.6%，主要来自每次学习共享代码块时的 `shadow_watch_arm_shared` 和每次 `mprotect`/`munmap`/`mmap` 的失效；换成上面两个查询后降到 1.2%（`perf record -a` 全系统采样，4 核共用机器）。共享代码页找对象的可写视图前，先看 core 的对象引用计数（`guest_object_refs`，哈希表）：没有可能可写的视图就不遍历。指针仅在持锁且未发生编辑时有效。需要连续存储的加载器通过 `guest_regions_reserve` 取得未验证的数组，快照和跨进程传输只复制映射内容，不传树链接。 每次 mprotect、munmap、madvise、msync 都要问"范围内有没有带某标志的区域"（`core/mm/mm.c` 的 `touches`，以及 msync 找共享文件映射），原先遍历全部区域；ART 进程有几千个映射，这一问就是每次调用约 60 µs。现在只走范围内的区域：一个有 6000 个区域的进程里 mprotect/madvise 从每次约 67 µs 降到约 2 µs（原生约 0.7 µs，本容器，x86-64 Linux 宿主）。
 
 **通用虚拟地址分配器（[`placement.h`](../core/mm/placement.h)、[`placement.c`](../core/mm/placement.c)）。** `mm_allocate` 在调用方持有的地址空间锁下读取区域表和独立栈。它只分配虚拟地址范围，物理页、页表和批量映射由后端管理。
 
@@ -336,7 +342,7 @@ typedef struct KernelCloneArgs {
 3. 提示不适用时，在自动分配区间内选最高的合法起点。普通提示可使用上方窗口，`MAP_32BIT` 和固定地址不允许借用该窗口。只有普通自动分配可以请求扩大已用尽的可增长窗口。
 4. 调用方可只查询地址，或传 `MmTake` 提交可见区间。宿主返回 `-EEXIST` 时放弃该候选，提示失败后仍然搜索它上方的空间，拒绝过的地址不会在同一次分配里重试。其他错误立即返回调用方。区域登记、回滚和对象引用由 `mm.c` 管理。`MAP_FIXED`、`MAP_FIXED_NOREPLACE` 和 `MREMAP_FIXED` 保持独立的替换及冲突检查。
 
-**区域与空洞共用的 AVL 树（[`gap_tree.c`](../core/mm/gap_tree.c)）。** 每个节点拥有一个区域、前驱和后继链接、子树项数和高度，以及紧挨区域之前的可用空洞。最高区域之后的尾部空间单独记录。每个子树缓存按客体页、共享粒度对齐后能容纳的最大长度。先扣除对齐前缀，避免向上取整回绕。
+**区域与空洞共用的 AVL 树（[`gap_tree.c`](../core/mm/gap_tree.c)）。** 每个节点拥有一个区域、前驱和后继链接、子树项数和高度，以及紧挨区域之前的可用空洞。最高区域之后的尾部空间单独记录。每个子树缓存按客体页、共享粒度对齐后能容纳的最大长度。先扣除对齐前缀，避免向上取整回绕。每个子树还缓存其区域的总字节数和其中 `GUEST_LOCKED` 的字节数，即 Linux 的 `total_vm` 和 `locked_vm` 在区域表上的部分；它们与项数一样由每次链接重算，所以 `guest_total_vm`、`guest_locked_vm` 不遍历（再加主线程栈；平坦表短，直接求和）。唯一原地改权限的是 `mlockall` 的批量标记，标完调用 `mm_refresh_sums` 自底向上重算。`RLIMIT_MEMLOCK` 的检查（`mm_lock_future_ok`）因此是常数时间，mlock 范围内已锁定部分只从范围的第一个区域走起。
 
 - 共享映射的粒度填充可能遮住多个相邻空洞。沿链表核对边界粒度中的共享视图，对空洞两端裁剪。空洞被完全遮住时按可见起点保留零长度边界，保持搜索次序。
 - 每个子树维护一个 `holes` 指针，指向查询空洞时第一个需要检查的节点。若本节点空洞为空，且只有一侧有空洞，直接使用该侧的指针。两侧都有空洞时保留分隔节点。旋转、拆分和修复边界时一并更新，无需维护第二棵树。普通页对齐提示按空洞末端定位。更强的对齐仍先定位可见区域，以区分可跳过的共享填充和不可跨过的实际映射。自动选址从高到低，跳过容量不足的子树。常用两种对齐可精确剪枝。更强的自定义对齐只用安全上界，最坏可能逐个试探。独立栈可单独变化，若最高候选撞栈，用栈底收紧上界再查。
@@ -359,8 +365,9 @@ typedef struct KernelCloneArgs {
 - 匿名共享内存和 rootfs 镜像（imagefs）里的文件映射为页文件的 section；后者是内容的拷贝（镜像里的文件不会变，拷贝与文件一致），只能只读，`PROT_WRITE` 是 `EACCES`，同 Linux 上只读打开的文件。tmpfs、overlay 上层和其他不在宿主上的文件：`ENODEV`。`O_WRONLY` 的文件 `EACCES`；`O_RDONLY` 的文件可以只读共享映射，`PROT_WRITE` 是 `EACCES`（`mprotect` 加写同样）。
 - `msync`：`MS_SYNC` 是 `FlushViewOfFile` 加 `FlushFileBuffers`；`MS_ASYNC`、`MS_INVALIDATE` 不用做事（视图和文件缓存是同一份页）。
 - 部分 `munmap`：剩下的页仍在某个视图里时，解除的页设成 `PAGE_NOACCESS`；整个粒度都不再用时，解除视图，按剩下的连续粒度各映射一个新视图（复制 section 句柄），保护恢复原样。
-- `mremap`：缩小原地进行；增长和搬移要 `MmHost.move`，Windows 没有，返回 `ENOMEM`（Linux 也可能这样回答，调用者会退回 `munmap` 加 `mmap`）。
+- `mremap`：缩小原地进行；共享映射的增长和搬移要 `MmHost.move`，Windows 没有，返回 `ENOMEM`（Linux 也可能这样回答，调用者会退回 `munmap` 加 `mmap`）。私有映射的增长和搬移由 core 映射新区、拷贝、解除旧区（`core/mm/mm.c` 的 `relocate`），能成功；增长宿主文件（`KERNEL_POSITION_PREAD`）的私有映射时新部分仍是零，见上面的“`mremap` 增长私有文件映射”和 90-known-defects.md。
 - `fork`：子进程继承 section 和文件句柄（`windows_snapshot_inherit`），在同一地址映射同一 section（`windows_allocations_adopt`），所以父子看到同一份内存；快照不再拷贝共享区域的内容（`windows/fork.c` 的 `copied`）。
+- `fork` 的私有内存只拷贝不全为零的页：可读的私有区域在映射时整片提交（`host/win32/memory.c`），原先快照逐字节拷贝整片，子进程再整片写回，于是 ART 的堆（数百 MiB 的预留，几乎没写过）在 zygote 的每个子进程里都占满工作集，ReDroid 在 wine 下 system_server 常驻 3.7 GiB，被宿主的内存上限杀掉。现在 `CONTENTS` 和 `HIDDEN` 一样是 `{offset, size}` 加字节的一串（`host/win32/fork.c` 的 `each_written`、`prepare_contents`），子进程提交整片（读为零）后只写这些。测试 `smoke fork-sparse`（L 原生与 Linux worker 检查内容；S 在 wine 下看子进程的常驻大小：旧 worker 约 565 MiB，现在约 32 MiB，界限 256 MiB）。父进程仍要读一遍整片（原先的拷贝也读）：在真正的 Windows 上读一个从未写过的已提交页会给它分配一个零页（Linux 映射共享零页，wine 因此不显示这一点），所以那里父进程自己的工作集仍会长到它的提交量，只有一次；要免掉它，得知道哪些页写过（`MEM_WRITE_WATCH`），未做。没有在真正的 Windows 上运行。
 - 文件比映射短：Windows 的视图不能越过 section，越过文件末尾的整页不映射，访问是 `SIGSEGV` 而不是 Linux 的 `SIGBUS`。文件的 section 按字节结束，视图请求的大小不能超过它（否则 `STATUS_INVALID_VIEW_SIZE`，Win32 报为 `ERROR_ACCESS_DENIED`），所以 `view_map` 只请求 section 剩下的字节（`WindowsAllocation.section_size`），Windows 把视图补满最后一页，文件末尾之后是零，同 Linux。映射之后文件变长，新的部分不会出现在已有的映射里。
 - `ftruncate`：变长可以；有 section 打开时（映射着，或 fork 出的子进程还持有句柄）缩短文件，Windows 拒绝（`ERROR_USER_MAPPED_FILE`），guest 得到 `EBUSY`。
 - 与粒度不兼容的组合是 `EINVAL`：`MAP_FIXED` 的共享映射与已有视图共用一个粒度但不在同一个视图里的位置；地址与偏移对 64K 不同余；私有映射放进有共享视图的粒度。
@@ -466,6 +473,56 @@ typedef struct KernelExecImage {
 - **fdinfo。** `/proc/self/fdinfo/N` 在通用行之后给出 `Pid:` 和 `NSpid:`（`KernelFileOps.fdinfo`，任何文件都可以用这个钩子追加自己的行）。值是读者看到的 pid（线程 pidfd 是线程的 id）：不在读者的命名空间里为 0，已回收为 -1，僵尸仍然是它的 pid。glibc 的 `pidfd_getpid` 读的就是这一行。`NSpid:` 只给出读者这一层。
 
 还没有做：`pidfd_getfd`；`NSpid:` 中更深层命名空间的 pid；线程结束后的 `PIDFD_INFO_EXIT`（Linux 也给线程留退出码，这里不留）；超过 `KERNEL_PID_EXITS` 个、或快照之前回收的进程的退出状态。
+
+### 调度属性
+
+`core/task/sys_sched.c`。guest 能看到的线程调度属性：策略和实时优先级（`sched_setscheduler`、`sched_setparam`、`sched_setattr` 及其读取）、nice（`setpriority`，按线程）、CPU 亲和性（`sched_setaffinity`、`getcpu`）和 I/O 优先级（`ioprio_set`）。它们都不到达宿主：worker 的线程由宿主调度，guest 分辨不出差别，所以这里只是 Linux 的记账，按规则检查、按值保存、读回来一致。
+
+- **在哪里。** 每个线程一份 `KernelPidSched`（`core/instance/process_table.h`）：亲和性掩码（0 表示全部 CPU）、策略、实时优先级、`SCHED_RESET_ON_FORK`、nice、ioprio，放在它的进程表记录里（实例共享内存）。实例里任何进程都按 tid 在进程表的锁下读写它，所以 `sched_setaffinity(其他进程的 tid)` 和 `/proc` 看到的是同一份；不需要别的锁，也不进进程自己的锁（这些调用的锁类是 MMR：只读写调用者的内存）。原来进程级的 `nice` 字段并入其中，`getpriority`/`setpriority` 的 `PRIO_PROCESS` 和 Linux 一样按线程。
+- **继承。** 新进程（`add_process`）和新线程（`kernel_ptable_add_thread`，`kernel_clone_task` 里 `kernel_ptable_inherit_sched` 取创建它的那个线程）都拷贝创建者的，经 `sched_forked`：带 `SCHED_RESET_ON_FORK` 时实时策略和 `SCHED_IDLE` 回到 `SCHED_OTHER`、优先级 0，负的 nice 回到 0，标志清掉，与 Linux 的 `sched_fork` 一致。
+- **权限**（`sched_permitted`，Linux 的 `__sched_setscheduler` 和 `set_one_prio`）。有 `CAP_SYS_NICE` 都可以。没有时：目标的 uid 或 euid 必须等于调用者的 euid；不能设实时策略，不能离开 `SCHED_IDLE`，不能清 `RESET_ON_FORK`，不能降低 nice。ioprio 的规则另算（`ioprio_check_cap`）：`IOPRIO_CLASS_RT` 要 `CAP_SYS_NICE` 或 `CAP_SYS_ADMIN`，BE 的级别小于 8，`NONE` 的级别必须为 0；目标要和调用者同一个 uid。
+- **sched_setattr/getattr。** 结构体按 `copy_struct_from_user` 读（`guest_copy_struct_in`；size 0 即第一版 48 字节，不认识的部分非零时写回自己的大小并 `E2BIG`），未知标志 `EINVAL`，`UTIL_CLAMP` 是 `EOPNOTSUPP`，`SCHED_DEADLINE` 参数不合法 `EINVAL`、合法时有权限 `EBUSY`（没有可接纳的带宽）无权限 `EPERM`。`getattr` 按调用者给的大小截断并写回。
+- **亲和性。** 可见的 CPU 是 `kernel_online_cpus()`（最多 64 个）；设成全集就存 0，读回全集。设的掩码与在线 CPU 无交集是 `EINVAL`；`getcpu` 报掩码里最低的那个 CPU。
+- **快照。** 进程表快照第 10 版在每条记录后追加这些字段（`core/snapshot/snapshot_process_table.c`）；全部是默认值时仍写第 9 版，旧的 worker 可以读。
+
+没有做的：真的按亲和性或优先级调度（M:N 调度器 `core/sched/` 也不看它们）；`SCHED_DEADLINE` 的带宽接纳；超过 64 个 CPU 的掩码；cgroup 的 cpuset 限制。musl 的 `sched_getparam`/`sched_getscheduler` 在库里直接返回 `ENOSYS`，gVisor 的这几个用例在原生上就失败，不算。
+
+### 别的进程的 /proc 私有文件
+
+`/proc/PID/maps`、`environ`、`auxv` 和 `cwd`、`root` 两个链接说的是目标进程自己的内存和文件表，它们在目标的 worker 里，不在实例共享的进程表里。原先只有进程读自己的才有内容。现在一处渲染（`core/fs/procfs.c` 的 `private_file`，导出为 `kernel_procfs_private`，`core/fs/kernfs.h`），两条路到它：
+
+- **自己的**：直接用本进程的 `GuestMemory` 和 `KernelFiles`。
+- **别的进程的**：先按 Linux 的 `PTRACE_MODE_READ_FSCREDS` 检查（与 `fd` 目录同一个 `may_see_descriptors`），僵尸是 `ENOENT`；然后经远程请求 `KERNEL_REMOTE_PROC_FILE`（`core/task/remote.h`）让目标进程的中继线程在目标那边渲染，按传输块（`KERNEL_TRANSFER_BLOCK`）一段段取回。目标已不在（`ESRCH`）算 `ENOENT`。
+- **锁**：中继线程答这个请求时持 `MM_READ`、`PATH`、`SIGNAL`（`kernel_signal_relay`，按 `kernel_lock.h` 的顺序取），所以渲染时目标的地址空间和文件表不会被同时改。只在进程表说有人在等远程答复时才取这些锁，平时的信号中继只取 `SIGNAL`。
+- **程序的布局**：`environ` 和 `auxv` 要知道初始栈上环境变量字符串的范围和辅助向量。`guest_initial_stack` 把它们记进 `GuestMemory.program`（`GuestProgramLayout`，最多 64 个辅助向量字），fork 拷贝，`execve` 重置后重记。`environ` 读的是那段内存的当前内容，和 Linux 一样；读不出的部分截止。
+- `root` 显示命名空间里的根路径（`kernel_files_root_name`，没有 chroot 时是 `/`）；打开 `/proc/PID/root` 本身是 `ELOOP`（还没有按它进入那个根）。
+
+### /proc/sys 的若干只读值和用户命名空间上限
+
+- `kernel/cap_last_cap`（`KERNEL_CAP_LAST`）、`kernel/overflowuid`/`overflowgid`（`KERNEL_OVERFLOW_ID`）、`kernel/randomize_va_space`（0：布局是确定的，快照要它如此）、`vm/max_map_count`（65530，**不强制**）、`vm/mmap_min_addr`、`vm/overcommit_memory`、`kernel/random/uuid`（每次读一个新的 v4 UUID），以及 `/proc/cmdline` 和 `/proc/devices`（列出实例里真有的字符设备主号）。数值用 `_Static_assert` 绑在 core 的常量上，不会各说各的。
+- **`user/max_user_namespaces`**：Linux 的 `ucounts` 上限按用户命名空间分层。每个用户命名空间（`core/instance/user_namespace.h`）存自己的 `max_user_namespaces`（新建的是 `INT32_MAX`），初始命名空间的上限在表头（默认 `KERNEL_USERNS_MAX`）。`kernel_userns_create` 沿父链向上，每一层数一遍该层之下、同一 uid 创建的活着的命名空间（`kernel_userns_charged`），任何一层到上限就是 `ENOSPC`，和 Linux 的 `inc_ucount` 一致。不存计数而是现数，所以失败、退出和快照恢复都不需要退还。写这个文件要在打开者的命名空间里有 `CAP_SYS_RESOURCE`。全在进程表的锁下。
+- **初始命名空间的链接**：`/proc/PID/ns/` 下的 `net`、`uts`、`ipc`、`cgroup`、`time`、`time_for_children` 指向初始命名空间（固定 inode，`KERNEL_INITNS_HANDLE`），`NS_GET_NSTYPE` 答对应的类型。实例还没有这些命名空间的 `unshare`。
+- **快照**：进程表第 11 版在第 10 版之后追加上限（u8 是否设过、u32 初始上限，然后每个用户命名空间一个 u32）；都是默认值时仍写旧版本。
+- **写的权限**（Linux 的 `proc_sys_permission`）：这个文件写得进去，看的是打开者在它所在的用户命名空间里有没有 `CAP_SYS_RESOURCE`（`kernel/ucount.c` 的 `set_permissions`），不看 uid 和 stat 里的 0644。所以 nobody `unshare(CLONE_NEWUSER)` 之后能写自己那层的上限。决定由 procfs 的 `KernelFsOps.access` 给出，`open` 和 `access(2)` 都先问它（15-credentials.md 第 5 节），不在打开路径里为这个文件开特例。
+
+### 多 UID：别的用户看到的 /proc
+
+gVisor 以前只以 nobody 跑（原生和 worker 两边都是），worker 里的 guest 却是 root，两边身份并不对称，要 root 的用例在两边都被跳过。现在 cell 带一个身份维度（`tests/external/README.md` 的"Identities"），以 root 跑一遍量出的差距在这里补上：
+
+- **`/proc/PID/fdinfo`**：`fdinfo` 目录是 0555（`fd` 仍是 0500），同一用户、能 ptrace 读的进程可以看别的进程的 `fdinfo/N`。内容和 `maps` 一样经 `KERNEL_REMOTE_PROC_FILE` 由目标进程渲染：请求字的低 8 位是种类（`KERNEL_PROC_PRIVATE_FDINFO`），其上是 fd 号（`kernel_proc_private_request`）；渲染和读自己的共用 `render_fdinfo`。打开时就取回内容，之后读的是这份。
+- **`/proc/PID` 下文件的属主**（Linux 的 `task_dump_owner`）：是进程的有效 uid 和 gid；进程不可 dump 时（换过身份，或 `PR_SET_DUMPABLE` 0），除 0555 的目录（`/proc/PID` 本身、`task`、`fdinfo`）外都是 root 的，即进程自己用户命名空间里的 0（id 在这里按命名空间内的值存）。统一在 `procfs_stat` 的 `dump_owner` 一处决定。原先一律是有效 uid，guest 以 root 跑时看不出来；以 65534 跑时又恰好落在 gVisor 允许的 overflow uid 上，直到 CI 的 runner 以 uid 1001 跑才暴露（`ProcPid.RootDumpableOwner`）。
+- **`/proc/PID/stat`**：第 18、19、40、41 列是调度属性给出的优先级、nice、实时优先级和策略（实时为 `-1 - priority`，否则 `20 + nice`）。
+- **`/proc/PID/oom_score`**：按 Linux 的 `oom_badness` 算：`oom_score_adj` 为 -1000 时是 0，否则 `resident + adj × total / 1000`，`total` 取 `KERNEL_RAM_KB / 4` 页，再换到 0..1000 的分数（`proc_oom_score` 的 `× 1000 / total` 再乘 2/3）。`resident` 是目标的驻留页数。
+- **`/proc/sys/fs/protected_hardlinks`** 为 1，`link` 照此检查（15-credentials.md 第 5 节）。
+- **只读的生成文件**（`kernel_blob_open`）：以写方式打开先按 0444 检查权限（非 root 是 `EACCES`），root 打开得了、写是 `EINVAL`，和 Linux 对只读 proc 文件的回答一样。
+- **管道的 `fchown`**：匿名管道和 FIFO 记着创建者的 uid、gid 和权限（快照已经存它们），`fchown` 在实例锁下改它们；tmpfs 上的 FIFO 交给 tmpfs 的 inode（`KernelFifoInodeOps.chown`，在 tmpfs 的 store 锁下）。
+
+### msync 和 ELF 头
+
+- `msync`、`mincore`、`mlock`、`madvise` 判断"范围里有没有未映射的部分"只问 VMA（`mm.c` 的 `mapped`，Linux 的 `find_vma`），不再问宿主页，所以 `PROT_NONE` 的映射算映射了（gVisor `msync_test` 全部 110 例）。
+- ELF 头的检查和 Linux 的 `load_elf_binary` 一样只看魔数、`ELFCLASS64`、小端、机器和类型（`elf_header_is_ours`）；`e_ehsize`、`e_version` 不看（gVisor 的 `exec_binary_test` 写的 `e_ehsize` 是 0）。入口不必在可执行段里，程序头不必在某个 `PT_LOAD` 里（此时 `AT_PHDR` 是装载偏移）。
+
+没有做的：`exec_binary_test` 余下的装载器边角（只有匿名段的 bss 权限、乱序段、解释器错误码 `ELIBBAD`、`MaxRecursion` 的 `ELOOP`）；`/proc/sys/fs/suid_dumpable`；`/proc/PID/task/TID/comm` 的写入；进程的 RSS 统计；快照不带 `GuestMemory.program`，恢复后读 `environ`、`auxv` 是空的（`auxv` 是缺省的 PAGESZ/CLKTCK）。
 
 ## 本阶段完成后的状态
 

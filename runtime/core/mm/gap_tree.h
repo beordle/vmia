@@ -17,6 +17,10 @@ typedef struct MmGapNode {
     unsigned height;
     MmInterval gap;
     uint64_t max_page, max_granule;
+    // Sums over the subtree's VMAs, kept by every link as the counts are: the bytes they span and
+    // those of them GUEST_LOCKED, the region list's part of Linux's total_vm and locked_vm
+    // (guest_total_vm, guest_locked_vm).
+    uint64_t bytes, locked;
 } MmGapNode;
 
 static inline size_t gap_count(const MmGapNode *node) { return node ? node->count : 0; }
@@ -56,6 +60,9 @@ void mm_edit_refs(GuestMemory *memory, const MmGapNode *removed, const MmGapNode
 // the MM write lock. The detached chain remains valid for reference drops.
 MmGapNode *mm_stage_regions(const GuestRegion *items, size_t count);
 void mm_free_regions(MmGapNode *first);
+// Recomputes the sums of every node of the tree at `root` after its VMAs' permissions were
+// changed in place (mlockall's marks), bottom-up; nothing else of the tree changes.
+void mm_refresh_sums(MmGapNode *root);
 MmGapNode *mm_splice_regions(GuestMemory *memory, size_t first, size_t after,
                              MmGapNode *items, size_t count, MmInterval dirty);
 

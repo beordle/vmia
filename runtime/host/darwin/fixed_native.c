@@ -47,6 +47,7 @@
 #include "host/posix/handoff.h"
 #include "core/instance/instance.h"
 #include "core/instance/process_table.h"
+#include "core/util/cache_budget.h"
 #include "core/util/debug_options.h"
 
 #include <errno.h>
@@ -86,7 +87,7 @@ const DebugOptionInfo fixed_native_debug_options[] = {
     {"shadow-share", "auto|dual|jit|off",
      "how the instance's engines share their translations: auto (the default) tries dual and falls back to jit"},
     {"no-translation-cache", NULL, "take and keep no translations between instances"},
-    {"translation-cache-limit", "BYTES", "the most one program's kept translations may take"},
+    {"translation-cache-limit", "BYTES", "the most the kept translations of all programs may take (default: from the disk's room)"},
     {"shadow-unchecked", NULL, "check no page of translated code against the guest's writes"},
     {"seccomp-trace", NULL, "report each system call a seccomp filter of the guest's blocks"},
     {NULL, NULL, NULL},
@@ -2227,7 +2228,7 @@ static int64_t start_inline_vfork(DarwinThread *state, GuestContext *regs, const
     KernelProcessTable *table = kernel_process_table(parent);
     unsigned options = request->flags & KERNEL_CLONE_CLEAR_SIGHAND ? KERNEL_CHILD_CLEAR_SIGHAND : 0;
     int32_t pid = kernel_ptable_add_child(table, 0, task->tid, (int)(request->flags & KERNEL_CSIGNAL), 0, options);
-    error = pid < 0 ? pid : kernel_ptable_set_cred(table, pid, kernel_task_cred(task));
+    error = pid < 0 ? pid : kernel_ptable_establish_cred(table, pid, kernel_task_cred(task));
     // The child runs on this thread, in this host process, which is its host (core/task/vfork.h).
     KernelPidRecord self;
     if (!error) error = kernel_ptable_get(table, parent->pid, &self);
@@ -3529,7 +3530,9 @@ static void darwin_shared_cache_keep(void) {
     for (uint32_t i = 0; i < area->bank_count && i < SHADOW_SHARED_MAX_BANKS; ++i)
         if (area->banks[i].code > SHADOW_SHARED_HEADER_BYTES)
             code_bytes += area->banks[i].code - SHADOW_SHARED_HEADER_BYTES;
-    const uint64_t cache_limit = UINT64_C(256) << 20;
+    // No more than any budget of the directory (core/util/cache_budget.h).
+    const char *setting = debug_option("translation-cache-limit");
+    const uint64_t cache_limit = setting ? strtoull(setting, NULL, 0) : CACHE_BUDGET_MOST;
     if (!code_bytes || code_bytes > cache_limit) {
         (void)fcntl(shared_cache_write_fd, F_SETLK, &wunlock);
         return;

@@ -51,8 +51,8 @@ static void check_allocation(void) {
     // The first process is 1 and leads a session; the next ids follow.
     CHECK_EQ(kernel_ptable_add_process(&table, 0, 0, SIGCHLD_, 500, 500, "/bin/init"), 1);
     CHECK_EQ(fork_of(&table, 1), 2);
-    CHECK_EQ(kernel_ptable_add_thread(&table, 2, 77), 3);
-    CHECK_EQ(kernel_ptable_add_thread(&table, 99, 77), -LINUX_ESRCH);
+    CHECK_EQ(kernel_ptable_add_thread(&table, 2, 0, 77), 3);
+    CHECK_EQ(kernel_ptable_add_thread(&table, 99, 0, 77), -LINUX_ESRCH);
     CHECK_EQ(fork_of(&table, 99), -LINUX_ESRCH);
     CHECK_EQ(kernel_ptable_add_process(&table, 2, 1, SIGCHLD_, 0, 0, NULL), -LINUX_EEXIST);
     KernelPidRecord record;
@@ -76,7 +76,7 @@ static void check_allocation(void) {
     CHECK_EQ(fork_of(&table, 1), 300); // nothing uses 300 now
     // The table fills up: then EAGAIN.
     int32_t last = 0;
-    while ((last = kernel_ptable_add_thread(&table, 1, 0)) > 0) {}
+    while ((last = kernel_ptable_add_thread(&table, 1, 0, 0)) > 0) {}
     CHECK_EQ(last, -LINUX_EAGAIN);
     CHECK_EQ(fork_of(&table, 1), -LINUX_EAGAIN);
     // The ids in order, for /proc: processes only, or threads too.
@@ -100,7 +100,7 @@ static void check_exit_and_wait(void) {
     CHECK_EQ(kernel_ptable_wait_once(&table, 1, -1, KERNEL_WEXITED, &got, &events), 0);
     CHECK_EQ(kernel_ptable_wait_once(&table, child, -1, KERNEL_WEXITED, &got, NULL), -LINUX_ECHILD);
     CHECK_EQ(kernel_ptable_wait_once(&table, 1, 42, KERNEL_WEXITED, &got, NULL), -LINUX_ECHILD);
-    int32_t exiting_thread = kernel_ptable_add_thread(&table, child, 600);
+    int32_t exiting_thread = kernel_ptable_add_thread(&table, child, 0, 600);
     CHECK(exiting_thread > 0);
     kernel_ptable_begin_exit(&table, child);
     KernelSignalTarget target;
@@ -145,8 +145,8 @@ static void check_exit_and_wait(void) {
     kernel_ptable_begin_exit(&table, other);
     kernel_ptable_exit_usage(&table, other, 3000000000, 500);
     CHECK_EQ(kernel_ptable_wait_once(&table, 1, other, KERNEL_WEXITED | KERNEL_WNOHANG, &got, NULL), 0);
-    CHECK_EQ(kernel_ptable_host_exited(&table, 4242, KILLED_9, 2000000000, 1000, NULL, NULL), other);
-    CHECK_EQ(kernel_ptable_host_exited(&table, 4242, KILLED_9, 0, 0, NULL, NULL), 0); // once
+    CHECK_EQ(kernel_ptable_host_exited(&table, 4242, KILLED_9, 2000000000, 1000, NULL, NULL, NULL), other);
+    CHECK_EQ(kernel_ptable_host_exited(&table, 4242, KILLED_9, 0, 0, NULL, NULL, NULL), 0); // once
     CHECK_EQ(kernel_ptable_wait_once(&table, 1, 0, KERNEL_WEXITED, &got, NULL), other);
     CHECK_EQ(got.status, KILLED_9);
     CHECK_EQ(got.code, 2); // CLD_KILLED
@@ -156,10 +156,43 @@ static void check_exit_and_wait(void) {
     int32_t third = fork_of(&table, 1);
     kernel_ptable_set_host(&table, third, 4343, 4343);
     kernel_ptable_exit(&table, third, EXITED_0);
-    CHECK_EQ(kernel_ptable_host_exited(&table, 4343, KILLED_9, 5, 6, NULL, NULL), third);
+    CHECK_EQ(kernel_ptable_host_exited(&table, 4343, KILLED_9, 5, 6, NULL, NULL, NULL), third);
     CHECK_EQ(kernel_ptable_wait_once(&table, 1, third, KERNEL_WEXITED, &got, NULL), third);
     CHECK_EQ(got.status, EXITED_0);
     CHECK_EQ(got.system_ns, 6);
+    // A reaper killed between reaping its host child and reporting it (kernel_ptable_reap_begin):
+    // the report of its own end hands out the child's, which then ends; and what the child was
+    // reaping in turn. One that reported in time hands out nothing.
+    {
+        int32_t reaper = fork_of(&table, 1), child = fork_of(&table, reaper), grandchild = fork_of(&table, child);
+        kernel_ptable_set_host(&table, reaper, 5001, 5001);
+        kernel_ptable_set_host(&table, child, 5002, 5002);
+        kernel_ptable_set_host(&table, grandchild, 5003, 5003);
+        kernel_ptable_reap_begin(&table, 5002, 5003, KILLED_9);
+        kernel_ptable_reap_begin(&table, 5001, 5002, KILLED_9);
+        KernelPidReaping unfinished;
+        CHECK_EQ(kernel_ptable_host_exited(&table, 5001, KILLED_9, 0, 0, NULL, NULL, &unfinished), reaper);
+        CHECK_EQ(unfinished.pid, child);
+        CHECK_EQ(unfinished.host, 5002);
+        KernelPidReaping next;
+        CHECK_EQ(kernel_ptable_reaped_exited(&table, &unfinished, NULL, NULL, &next), child);
+        CHECK_EQ(next.pid, grandchild);
+        CHECK_EQ(kernel_ptable_reaped_exited(&table, &unfinished, NULL, NULL, &next), 0); // once
+        CHECK_EQ(next.pid, 0);
+        CHECK_EQ(kernel_ptable_host_exited(&table, 5002, KILLED_9, 0, 0, NULL, NULL, &next), 0); // taken in
+        CHECK_EQ(kernel_ptable_ending(&table, child), KERNEL_PID_SETTLED);
+        CHECK_EQ(kernel_ptable_ending(&table, grandchild), KERNEL_PID_LIVE);
+        kernel_ptable_reap_begin(&table, 5003, 5004, EXITED_0); // a host child no guest's: nothing
+        kernel_ptable_reap_end(&table, 5003);
+        CHECK_EQ(kernel_ptable_host_exited(&table, 5003, KILLED_9, 0, 0, NULL, NULL, &next), grandchild);
+        CHECK_EQ(next.pid, 0);
+        CHECK_EQ(kernel_ptable_ending(&table, grandchild), KERNEL_PID_SETTLED);
+        CHECK_EQ(kernel_ptable_wait_once(&table, 1, reaper, KERNEL_WEXITED, &got, NULL), reaper);
+        CHECK_EQ(got.status, KILLED_9);
+        CHECK_EQ(kernel_ptable_wait_once(&table, 1, child, KERNEL_WEXITED, &got, NULL), child); // reparented
+        CHECK_EQ(got.status, KILLED_9);
+        CHECK_EQ(kernel_ptable_wait_once(&table, 1, grandchild, KERNEL_WEXITED, &got, NULL), grandchild);
+    }
     // A "clone" child (another exit signal) is seen only by __WCLONE or __WALL waits.
     int32_t clone = kernel_ptable_add_process(&table, 0, 1, 0, 0, 0, NULL);
     kernel_ptable_exit(&table, clone, EXITED_0);
@@ -218,7 +251,7 @@ static void check_clone_parent(void) {
     KernelPidTable *records = new_table(&table, &recording);
     CHECK_EQ(kernel_ptable_add_process(&table, 0, 0, SIGCHLD_, 500, 500, "init"), 1);
     CHECK_EQ(kernel_ptable_add_child(&table, 0, 1, 0, 0, KERNEL_CHILD_INHERIT_PARENT), -LINUX_EINVAL);
-    int32_t owner = kernel_ptable_add_thread(&table, 1, 0);
+    int32_t owner = kernel_ptable_add_thread(&table, 1, 0, 0);
     int32_t creator = kernel_ptable_add_process(&table, 0, owner, SIGUSR1_, 501, 0, "creator");
     int32_t group;
     CHECK_EQ(kernel_ptable_job(&table, creator, JOB_SET_SESSION, 0, 0, 0, &group), 0);
@@ -462,8 +495,8 @@ static void check_wait_owner(void) {
     KernelProcessTable table;
     KernelPidTable *records = new_table(&table, &recording);
     CHECK_EQ(kernel_ptable_add_process(&table, 0, 0, SIGCHLD_, 500, 500, NULL), 1);
-    int32_t creator = kernel_ptable_add_thread(&table, 1, 501);
-    int32_t survivor = kernel_ptable_add_thread(&table, 1, 502);
+    int32_t creator = kernel_ptable_add_thread(&table, 1, 0, 501);
+    int32_t survivor = kernel_ptable_add_thread(&table, 1, 0, 502);
     int32_t child = fork_of(&table, creator);
     CHECK_EQ(kernel_ptable_parent(&table, child), 1);
     kernel_ptable_exit(&table, child, EXITED_3);
@@ -765,7 +798,7 @@ static void check_signal_targets(void) {
     job(&table, b, JOB_SET_GROUP, 0, a);
     kernel_ptable_set_host(&table, a, 2001, 2001);
     kernel_ptable_set_host(&table, b, 2002, 2002);
-    int32_t thread = kernel_ptable_add_thread(&table, b, 3002);
+    int32_t thread = kernel_ptable_add_thread(&table, b, 0, 3002);
     KernelSignalTarget targets[KERNEL_PID_SLOTS];
     CHECK_EQ(kernel_ptable_kill_targets(&table, c, a, targets, KERNEL_PID_SLOTS), 1);
     CHECK_EQ(targets[0].host, 2001);
@@ -800,7 +833,7 @@ static void check_exec(void) {
     KernelProcessTable table;
     KernelPidTable *records = new_table(&table, NULL);
     kernel_ptable_add_process(&table, 0, 0, SIGCHLD_, 500, 500, "sh");
-    int32_t one = kernel_ptable_add_thread(&table, 1, 501), two = kernel_ptable_add_thread(&table, 1, 502);
+    int32_t one = kernel_ptable_add_thread(&table, 1, 0, 501), two = kernel_ptable_add_thread(&table, 1, 0, 502);
     CHECK_EQ(kernel_ptable_exec(&table, 1, two, "/usr/bin/env"), 1);
     KernelPidRecord record;
     CHECK_EQ(kernel_ptable_get(&table, 1, &record), 0);
@@ -822,7 +855,7 @@ static void check_programs(void) {
     CHECK_EQ(kernel_ptable_set_program(&table, 99, "x", "/x", 0, NULL, NULL), -LINUX_ESRCH);
     // A fork child runs its parent's program until it calls execve.
     int32_t child = fork_of(&table, 1);
-    int32_t thread = kernel_ptable_add_thread(&table, child, 7), other = kernel_ptable_add_thread(&table, child, 8);
+    int32_t thread = kernel_ptable_add_thread(&table, child, 0, 7), other = kernel_ptable_add_thread(&table, child, 0, 8);
     KernelPidView view;
     CHECK_EQ(kernel_ptable_view(&table, child, &view), 0);
     CHECK(!strcmp(view.task.comm, "sh") && !strcmp(view.program.exe, "/bin/busybox"));
@@ -935,7 +968,7 @@ static void check_dead_holder(void) {
     _Atomic uint32_t object_lock = 0;
     kernel_ptable_lock_word(&child, &object_lock);
     seen.dead = child.lock_host;
-    CHECK_EQ(kernel_ptable_host_exited(&table, child.lock_host, KILLED_9, 0, 0, NULL, NULL), child.self);
+    CHECK_EQ(kernel_ptable_host_exited(&table, child.lock_host, KILLED_9, 0, 0, NULL, NULL, NULL), child.self);
     KernelPidRecord gone;
     CHECK_EQ(kernel_ptable_get(&table, child.self, &gone), -LINUX_ESRCH);
     CHECK(!kernel_ptable_try_lock_word(&table, &object_lock));
@@ -1064,7 +1097,7 @@ static void check_notice_pending(void) {
     record_of(records, stuck)->flags |= KERNEL_PID_NOTICE_PENDING;
     CHECK_EQ(kernel_ptable_wait_once(&table, 1, -1, KERNEL_WEXITED | KERNEL_WNOHANG, &got, NULL), 0);
     seen.count = 0;
-    CHECK_EQ(kernel_ptable_host_exited(&table, 4444, KILLED_9, 0, 0, NULL, NULL), stuck);
+    CHECK_EQ(kernel_ptable_host_exited(&table, 4444, KILLED_9, 0, 0, NULL, NULL, NULL), stuck);
     CHECK_EQ(seen.count, 2);
     CHECK_EQ(seen.notices[0].signal, SIGCHLD_);
     CHECK_EQ(seen.notices[0].info.ssi_status, 0);
@@ -1094,7 +1127,7 @@ static void check_robust_lists(void) {
     int32_t a = fork_of(&table, 1), b = fork_of(&table, 1);
     kernel_ptable_set_host(&table, a, 600, 600);
     kernel_ptable_set_host(&table, b, 700, 700);
-    int32_t a2 = kernel_ptable_add_thread(&table, a, 601);
+    int32_t a2 = kernel_ptable_add_thread(&table, a, 0, 601);
     CHECK_EQ(kernel_ptable_set_robust_list(&table, a, 0x1000), 0);
     CHECK_EQ(kernel_ptable_set_robust_list(&table, a2, 0x2000), 0);
     CHECK_EQ(kernel_ptable_set_robust_list(&table, b, 0x3000), 0);
@@ -1151,7 +1184,7 @@ static void check_core_dumps(void) {
     CHECK_EQ(kernel_ptable_core_limit(&table, 1, limit, NULL, 0), 0);
     child = fork_of(&table, 1);
     kernel_ptable_set_host(&table, child, 4242, 4242);
-    CHECK_EQ(kernel_ptable_host_exited(&table, 4242, SIGQUIT_, 0, 0, NULL, NULL), child);
+    CHECK_EQ(kernel_ptable_host_exited(&table, 4242, SIGQUIT_, 0, 0, NULL, NULL, NULL), child);
     CHECK_EQ(kernel_ptable_wait_once(&table, 1, child, KERNEL_WEXITED, &got, NULL), child);
     CHECK_EQ(got.status, SIGQUIT_ | CORE);
     CHECK_EQ(got.code, 3); // CLD_DUMPED
@@ -1190,14 +1223,14 @@ static void check_kernel_verdict(void) {
     int32_t child = fork_of(&table, 1);
     kernel_ptable_set_host(&table, child, 4545, 4545);
     kernel_ptable_dying(&table, child, SIGABRT_);
-    CHECK_EQ(kernel_ptable_host_exited(&table, 4545, (128 + SIGABRT_) << 8, 0, 0, NULL, NULL), child);
+    CHECK_EQ(kernel_ptable_host_exited(&table, 4545, (128 + SIGABRT_) << 8, 0, 0, NULL, NULL, NULL), child);
     CHECK_EQ(kernel_ptable_wait_once(&table, 1, child, KERNEL_WEXITED, &got, NULL), child);
     CHECK_EQ(got.status, SIGABRT_ | CORE);
     CHECK_EQ(got.code, 3); // CLD_DUMPED
     // Without a verdict the host's word stands: an exit is an exit.
     child = fork_of(&table, 1);
     kernel_ptable_set_host(&table, child, 4646, 4646);
-    CHECK_EQ(kernel_ptable_host_exited(&table, 4646, (128 + SIGABRT_) << 8, 0, 0, NULL, NULL), child);
+    CHECK_EQ(kernel_ptable_host_exited(&table, 4646, (128 + SIGABRT_) << 8, 0, 0, NULL, NULL, NULL), child);
     CHECK_EQ(kernel_ptable_wait_once(&table, 1, child, KERNEL_WEXITED, &got, NULL), child);
     CHECK_EQ(got.status, (128 + SIGABRT_) << 8);
     free(records);
@@ -1219,7 +1252,7 @@ static void check_darwin_first_program(void) {
     CHECK_EQ(after.tgid, 500);
     CHECK_EQ(after.pgid, 500);
     CHECK_EQ(after.sid, 500);
-    CHECK_EQ(kernel_ptable_add_thread(&table, 500, 501), 2);
+    CHECK_EQ(kernel_ptable_add_thread(&table, 500, 0, 501), 2);
     CHECK_EQ(kernel_ptable_darwin_start_client(&table), -LINUX_EINVAL);
     free(records);
 
@@ -1461,6 +1494,39 @@ static void check_priority_and_rlimit(void) {
     CHECK_EQ(old[1], 512u);
     // Different unprivileged user cannot access child's rlimits -> EPERM.
     CHECK_EQ(kernel_ptable_rlimit(&table, 1, &other, child, 7, NULL, old, 8 << 20, 1024, 1024), -LINUX_EPERM);
+    // Its own change leaves no mark; another process's marks the target once
+    // (kernel_ptable_take_nofile_change), for its threads' next call.
+    uint64_t taken[2] = {0, 0};
+    CHECK_EQ(kernel_ptable_take_nofile_change(&table, 1, taken), 0);
+    uint64_t lower[2] = {100, 512};
+    CHECK_EQ(kernel_ptable_rlimit(&table, 1, &user, child, 7, lower, NULL, 8 << 20, 1024, 1024), 0);
+    CHECK_EQ(kernel_ptable_take_nofile_change(&table, child, taken), 1);
+    CHECK_EQ(taken[0], 100u);
+    CHECK_EQ(taken[1], 512u);
+    CHECK_EQ(kernel_ptable_take_nofile_change(&table, child, taken), 0);
+    CHECK_EQ(kernel_ptable_rlimit(&table, child, &user, 0, 7, low, NULL, 8 << 20, 1024, 1024), 0);
+    CHECK_EQ(kernel_ptable_take_nofile_change(&table, child, taken), 0);
+    // prlimit names a process by any of its threads (Linux's find_task_by_vpid).
+    int32_t member = kernel_ptable_add_thread(&table, child, 0, 0);
+    CHECK(member > child);
+    CHECK_EQ(kernel_ptable_thread_group(&table, member), child);
+    CHECK_EQ(kernel_ptable_thread_group(&table, child), child);
+    CHECK_EQ(kernel_ptable_thread_group(&table, 1), 1);
+    CHECK_EQ(kernel_ptable_thread_group(&table, 999), -LINUX_ESRCH);
+    // A zombie has its limits until it is waited for (Linux's do_prlimit on its signal_struct).
+    int32_t ended = fork_of(&table, 1);
+    CHECK(ended > 1);
+    kernel_ptable_exit(&table, ended, EXITED_0);
+    CHECK_EQ(kernel_ptable_thread_group(&table, ended), ended);
+    CHECK_EQ(kernel_ptable_rlimit(&table, 1, &user, ended, 7, NULL, old, 8 << 20, 1024, 1024), 0);
+    CHECK_EQ(old[0], 200u);
+    CHECK_EQ(kernel_ptable_rlimit(&table, 1, &user, ended, 7, lower, NULL, 8 << 20, 1024, 1024), 0);
+    CHECK_EQ(kernel_ptable_rlimit(&table, 1, &user, ended, 7, NULL, old, 8 << 20, 1024, 1024), 0);
+    CHECK_EQ(old[0], 100u);
+    KernelWaitResult got;
+    CHECK_EQ(kernel_ptable_wait_once(&table, 1, ended, KERNEL_WEXITED, &got, NULL), ended);
+    CHECK_EQ(kernel_ptable_thread_group(&table, ended), -LINUX_ESRCH);
+    CHECK_EQ(kernel_ptable_rlimit(&table, 1, &user, ended, 7, NULL, old, 8 << 20, 1024, 1024), -LINUX_ESRCH);
 
     // Cross-process setpriority / getpriority (priority-other).
     CHECK_EQ(kernel_ptable_getpriority(&table, 1, 0, child), 20); // nice 0 -> 20
@@ -1472,6 +1538,115 @@ static void check_priority_and_rlimit(void) {
     CHECK_EQ(kernel_ptable_setpriority(&table, 1, &other, 0, child, 10), -LINUX_EPERM);
     // Non-existent pid -> ESRCH.
     CHECK_EQ(kernel_ptable_getpriority(&table, 1, 0, 9999), -LINUX_ESRCH);
+    // The nice value is the thread's: a new thread starts with its creator's, PRIO_PROCESS names
+    // one thread by its tid (0: the caller's), and PRIO_PGRP sees every thread of the group.
+    int32_t thread = kernel_ptable_add_thread(&table, child, child, 0);
+    CHECK(thread > 0);
+    CHECK_EQ(kernel_ptable_getpriority(&table, 1, 0, thread), 15);
+    CHECK_EQ(kernel_ptable_setpriority(&table, thread, &user, 0, 0, 7), 0);
+    CHECK_EQ(kernel_ptable_getpriority(&table, thread, 0, 0), 13);
+    CHECK_EQ(kernel_ptable_getpriority(&table, 1, 0, child), 15);
+    CHECK_EQ(kernel_ptable_setpriority(&table, 1, &user, 0, child, 9), 0);
+    CHECK_EQ(kernel_ptable_getpriority(&table, 1, 0, thread), 13);
+    CHECK_EQ(kernel_ptable_getpriority(&table, child, 1, 0), 20); // the group (process 1 is in it) has nice 0 at best
+    CHECK_EQ(kernel_ptable_setpriority(&table, child, NULL, 1, 0, 3), 0);
+    CHECK_EQ(kernel_ptable_getpriority(&table, 1, 0, thread), 17); // every thread of the group
+    // Without CAP_SYS_NICE, as low as RLIMIT_NICE lets it: 20 - nice at most the soft limit.
+    uint64_t nice_limit[2] = {25, 25};
+    CHECK_EQ(kernel_ptable_rlimit(&table, child, NULL, 0, 13, nice_limit, NULL, 8 << 20, 1024, 1024), 0);
+    CHECK_EQ(kernel_ptable_setpriority(&table, thread, &user, 0, 0, -5), 0);
+    CHECK_EQ(kernel_ptable_setpriority(&table, thread, &user, 0, 0, -6), -LINUX_EACCES);
+    // Back to nice 5 and no RLIMIT_NICE for what follows.
+    nice_limit[0] = nice_limit[1] = 0;
+    CHECK_EQ(kernel_ptable_rlimit(&table, child, NULL, 0, 13, nice_limit, NULL, 8 << 20, 1024, 1024), 0);
+    CHECK_EQ(kernel_ptable_setpriority(&table, 1, NULL, 0, child, 5), 0);
+
+    // Scheduling (KernelPidSched): per thread, the defaults at first, changed by the same user, a
+    // thread made by another taking its creator's but for what SCHED_RESET_ON_FORK resets.
+    KernelPidSched sched = {.cpus = 1};
+    CHECK_EQ(kernel_ptable_get_sched(&table, 1, child, &sched), 0);
+    CHECK_EQ(sched.cpus, 0u);
+    CHECK_EQ(sched.nice, 5); // setpriority above
+    KernelPidSched want = {.cpus = 6, .policy = KERNEL_SCHED_BATCH, .reset_on_fork = 1, .ioprio = 3 << 13};
+    unsigned all = KERNEL_SCHED_SET_CPUS | KERNEL_SCHED_SET_POLICY | KERNEL_SCHED_SET_IOPRIO;
+    CHECK_EQ(kernel_ptable_set_sched(&table, 1, &other, child, &want, all), -LINUX_EPERM);
+    CHECK_EQ(kernel_ptable_set_sched(&table, 1, &user, child, &want, all), 0);
+    CHECK_EQ(kernel_ptable_get_sched(&table, child, 0, &sched), 0);
+    CHECK_EQ(sched.cpus, 6u);
+    CHECK_EQ(sched.policy, KERNEL_SCHED_BATCH);
+    CHECK_EQ(kernel_ptable_ioprio(&table, 1, &user, 0, child, -1), 3 << 13);
+    CHECK_EQ(kernel_ptable_get_sched(&table, 1, 9999, &sched), -LINUX_ESRCH);
+    // Unprivileged: no real-time policy, no lower nice value, no way back without the reset flag.
+    want.policy = KERNEL_SCHED_FIFO;
+    want.priority = 1;
+    CHECK_EQ(kernel_ptable_set_sched(&table, 1, &user, child, &want, KERNEL_SCHED_SET_POLICY), -LINUX_EPERM);
+    want = (KernelPidSched){.nice = 1};
+    CHECK_EQ(kernel_ptable_set_sched(&table, 1, &user, child, &want, KERNEL_SCHED_SET_NICE), -LINUX_EPERM);
+    want = (KernelPidSched){.policy = KERNEL_SCHED_OTHER};
+    CHECK_EQ(kernel_ptable_set_sched(&table, 1, &user, child, &want, KERNEL_SCHED_SET_POLICY), -LINUX_EPERM);
+    int32_t second = kernel_ptable_add_thread(&table, child, 0, 0);
+    CHECK_EQ(kernel_ptable_get_sched(&table, 1, second, &sched), 0);
+    CHECK_EQ(sched.cpus, 6u);
+    CHECK_EQ(sched.reset_on_fork, 0); // the process's, reset
+    want = (KernelPidSched){.cpus = 2, .policy = KERNEL_SCHED_IDLE, .reset_on_fork = 1, .nice = -3};
+    CHECK_EQ(kernel_ptable_set_sched(&table, 1, NULL, child, &want, KERNEL_SCHED_SET_CPUS | KERNEL_SCHED_SET_POLICY |
+                                                                   KERNEL_SCHED_SET_NICE), 0);
+    CHECK_EQ(kernel_ptable_inherit_thread(&table, second, child), 0);
+    CHECK_EQ(kernel_ptable_get_sched(&table, 1, second, &sched), 0);
+    CHECK_EQ(sched.cpus, 2u);
+    CHECK_EQ(sched.policy, KERNEL_SCHED_OTHER);
+    CHECK_EQ(sched.nice, 0);
+    CHECK_EQ(sched.reset_on_fork, 0);
+    CHECK_EQ(kernel_ptable_inherit_thread(&table, second, 9999), -LINUX_ESRCH);
+    // A nice value is a thread's: PRIO_PROCESS names a thread by its tid.
+    CHECK_EQ(kernel_ptable_getpriority(&table, 1, 0, second), 20);
+    CHECK_EQ(kernel_ptable_setpriority(&table, second, NULL, 0, 0, 7), 0);
+    CHECK_EQ(kernel_ptable_getpriority(&table, 1, 0, second), 13);
+    CHECK_EQ(kernel_ptable_getpriority(&table, 1, 0, child), 23);
+
+    free(records);
+}
+
+static void check_ptrace_step3_fixes(void) {
+    KernelProcessTable table;
+    KernelPidTable *records = new_table(&table, &recording);
+    kernel_ptable_add_process(&table, 0, 0, SIGCHLD_, 500, 500, NULL);
+    KernelCredentials root = {0};
+
+    // 1. PTRACE_O_EXITKILL: when tracer exits, tracee process receives SIGKILL (9).
+    int32_t tracer = fork_of(&table, 1);
+    int32_t victim = fork_of(&table, 1);
+    CHECK_EQ(kernel_ptable_ptrace_attach(&table, tracer, victim, KERNEL_PTRACE_SEIZE, 1u << 20, &root), 0);
+    kernel_ptable_exit(&table, tracer, EXITED_0);
+    LinuxSignalfdSiginfo info;
+    int32_t tid = 0;
+    CHECK(kernel_ptable_take_signal(&table, victim, &tid, &info));
+    CHECK_EQ(info.ssi_signo, 9u);
+    CHECK(!kernel_ptable_take_signal(&table, victim, &tid, &info)); // SIGKILL once, nothing else
+
+    // 2. Traced non-main thread exit reports its real exit(code) status to tracer.
+    int32_t t_tracer = fork_of(&table, 1);
+    int32_t proc = fork_of(&table, 1);
+    int32_t sub = kernel_ptable_add_thread(&table, proc, 0, 501);
+    CHECK(sub > 0);
+    CHECK_EQ(kernel_ptable_ptrace_attach(&table, t_tracer, sub, KERNEL_PTRACE_SEIZE, 0, &root), 0);
+    kernel_ptable_remove_thread_status(&table, sub, 42);
+    KernelWaitResult got;
+    CHECK_EQ(kernel_ptable_wait_once(&table, t_tracer, sub, KERNEL_WEXITED | KERNEL_WALL | KERNEL_WNOHANG, &got, NULL),
+             sub);
+    CHECK_EQ(got.status, 42 << 8);
+    CHECK_EQ(got.code, 1); // CLD_EXITED
+
+    // 3. Non-leader thread execve moves its ptrace record to the leader pid.
+    int32_t sub2 = kernel_ptable_add_thread(&table, proc, 0, 502);
+    CHECK(sub2 > 0);
+    CHECK_EQ(kernel_ptable_ptrace_attach(&table, t_tracer, sub2, KERNEL_PTRACE_SEIZE, 1u << 4, &root), 0);
+    CHECK_EQ(kernel_ptable_exec(&table, proc, sub2, "after_exec"), proc);
+    KernelPtraceRecord *moved = NULL;
+    CHECK_EQ(kernel_ptable_ptrace_get(&table, t_tracer, proc, 0, &moved), 0);
+    CHECK_EQ(moved->tracer, t_tracer);
+    CHECK_EQ(moved->options, 1u << 4);
+    kernel_ptable_ptrace_done(&table);
 
     free(records);
 }
@@ -1509,5 +1684,6 @@ int main(void) {
     check_darwin_coalitions();
     check_exit_drain();
     check_priority_and_rlimit();
+    check_ptrace_step3_fixes();
     return check_result();
 }

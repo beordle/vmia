@@ -12,7 +12,8 @@ static void lock(KernelObjects *view) { kernel_ptable_lock_word(view->processes,
 static void unlock(KernelObjects *view) { kernel_ptable_unlock_word(&view->table->lock); }
 
 void kernel_object_table_format(KernelObjectTable *table) {
-    memset(table, 0, sizeof(*table));
+    // Zeroed is empty (instance.h): the lists, the key chains and the records read so, and a page
+    // of them is first touched when something is put in it. memset would touch them all.
     table->records_used = 1; // record 0 is "none"
 }
 
@@ -52,7 +53,7 @@ static int unique_kind(unsigned kind) {
            kind == KERNEL_OBJECT_HOST_DESCRIPTION || kind == KERNEL_OBJECT_EVENT ||
            kind == KERNEL_OBJECT_FIFO_END || kind == KERNEL_OBJECT_TMPFS_FIFO_END ||
            kind == KERNEL_OBJECT_NETLINK || kind == KERNEL_OBJECT_HOST_FIFO_END ||
-           kind == KERNEL_OBJECT_PTY_END;
+           kind == KERNEL_OBJECT_PTY_END || kind == KERNEL_OBJECT_MQUEUE;
 }
 
 // Only stable keys enter this chain. Use slot numbers so every process

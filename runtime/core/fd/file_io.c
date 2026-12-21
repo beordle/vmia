@@ -12,7 +12,12 @@ enum { LINUX_ENOMEM = 12, LINUX_EFAULT = 14 };
 _Static_assert((size_t)GUEST_STREAM_CHUNK <= (size_t)KERNEL_TRANSFER_KEPT, "a chunk fits the task's transfer buffer");
 
 size_t guest_stream_limit(GuestFdResource resource) {
-    return resource.ops && resource.ops->transfer_limit ? resource.ops->transfer_limit : GUEST_STREAM_CHUNK;
+    const KernelFileOps *ops = resource.ops;
+    size_t limit = ops && ops->transfer_limit ? ops->transfer_limit : GUEST_STREAM_CHUNK;
+    // A pipe's read takes all it holds and a write fills what it has room for (Linux's pipe_read and
+    // pipe_write), which an F_SETPIPE_SZ beyond the chunk makes more than one chunk.
+    int64_t capacity = ops && ops->pipe_capacity ? ops->pipe_capacity(resource.metadata, 0) : 0;
+    return capacity > 0 && (size_t)capacity > limit ? (size_t)capacity : limit;
 }
 
 // A write of nothing is nothing, but to a socket that takes socket calls (an AF_UNIX socket): there it

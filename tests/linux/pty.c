@@ -199,6 +199,45 @@ static void check_modes(void) {
     close_pty(&pty);
 }
 
+// termios2 (TCGETS2, TCSETS2): the speeds a pseudo-terminal keeps, Linux's c_ispeed and c_ospeed.
+// struct termios2 and its requests are <asm/termbits.h>'s, which <termios.h> cannot sit beside.
+typedef struct {
+    tcflag_t iflag, oflag, cflag, lflag;
+    cc_t line, cc[19];
+    speed_t ispeed, ospeed;
+} Termios2;
+enum { TCGETS2_ = 0x802c542a, TCSETS2_ = 0x402c542b, BOTHER_ = 010000, IBSHIFT_ = 16 };
+
+static void check_speeds(void) {
+    Pty pty;
+    if (open_pty(&pty)) {
+        report("speeds", 0, "no pseudo-terminal");
+        return;
+    }
+    Termios2 modes;
+    char detail[128];
+    int got = !ioctl(pty.replica, TCGETS2_, &modes);
+    snprintf(detail, sizeof(detail), "ispeed %u ospeed %u", modes.ispeed, modes.ospeed);
+    report("speeds-default", got && modes.ispeed == 38400 && modes.ospeed == 38400, detail);
+    // A speed of its own (BOTHER), for both: CIBAUD's B0 gives the input the output's.
+    modes.cflag = (modes.cflag & ~(tcflag_t)CBAUD) | BOTHER_;
+    modes.ospeed = 123456, modes.ispeed = 7;
+    got = !ioctl(pty.replica, TCSETS2_, &modes) && !ioctl(pty.replica, TCGETS2_, &modes);
+    snprintf(detail, sizeof(detail), "ispeed %u ospeed %u", modes.ispeed, modes.ospeed);
+    report("speeds-own", got && modes.ospeed == 123456 && modes.ispeed == 123456, detail);
+    // TCSETS with the BOTHER code keeps them; a code of its own replaces them.
+    struct termios plain;
+    tcgetattr(pty.replica, &plain);
+    got = !tcsetattr(pty.replica, TCSANOW, &plain) && !ioctl(pty.replica, TCGETS2_, &modes);
+    report("speeds-kept", got && modes.ospeed == 123456, "TCSETS lost the speed of its own");
+    cfsetospeed(&plain, B9600);
+    cfsetispeed(&plain, B9600);
+    got = !tcsetattr(pty.replica, TCSANOW, &plain) && !ioctl(pty.master, TCGETS2_, &modes);
+    snprintf(detail, sizeof(detail), "ispeed %u ospeed %u", modes.ispeed, modes.ospeed);
+    report("speeds-code", got && modes.ospeed == 9600 && modes.ispeed == 9600, detail);
+    close_pty(&pty);
+}
+
 static void check_canonical(void) {
     type_line("canonical", "abc\n", "abc\n", "abc\r\n");
     type_line("canonical-cr", "abc\r", "abc\n", "abc\r\n");
@@ -536,6 +575,7 @@ int main(void) {
     signal(SIGPIPE, SIG_IGN);
     check_device();
     check_modes();
+    check_speeds();
     check_canonical();
     check_raw();
     check_echo();

@@ -23,9 +23,9 @@
 // Renaming a directory that a lower layer has is EXDEV, as on Linux without redirect_dir, and so
 // is exchanging one; programs such as mv then copy it. Hard links to lower files copy them up
 // first, so links made before are not shared. Opening a lower file for writing asks its own
-// permission, but ownership is not copied (the runtime has no chown): a copied-up file or directory
-// belongs to the guest's user, and later calls ask the copy's permission. statfs is the upper
-// layer's.
+// permission. A copy keeps the owner, group and mode (copy_attributes; on an upper layer that
+// keeps no owner records, the standard user's), so later calls ask the same permission. statfs is
+// the upper layer's.
 //
 // Inode numbers: a directory has the overlay's device and the inode number of the bottom layer it
 // merges, so it keeps both when it is copied up. Any other file has its
@@ -142,6 +142,18 @@ uint64_t kernel_overlayfs_root_device(const KernelOverlayFs *fs);
 
 // The immutable backing identity of an open overlay directory, if it is one.
 int kernel_overlayfs_directory_id(const GuestFdResource *file, KernelNodeId *out);
+// Whether directory `node` of overlay `fs` (a KernelFsOps instance) merges a lower layer's, and so
+// keeps its path for as long as it is there: such a directory cannot be renamed (EXDEV, as above).
+// A bind mount of it may be recorded by that path (core/fs/mount_space.h, kernel_mount_bind_record).
+int kernel_overlayfs_directory_fixed(void *fs, KernelFsNode node);
+
+// For the restore of a snapshot whose record of an open merged directory has a position of the
+// form before positions were names' cookies (its FILE record's version 0, refactor/11-snapshot.md):
+// 0 ".", 1 "..", 2 + i the i-th of the merged names in the order of the names. The position in
+// `file`, such a directory as it is now, from which the names after that one come, and no other:
+// -LINUX_ERANGE where there is none (the names before it and those after it interleave by cookie);
+// -LINUX_ENOTDIR for a file that is not such a directory.
+int64_t kernel_overlayfs_position_of_entry(const GuestFdResource *file, int64_t entry);
 
 // As getdents, with the original volume inode numbers for merged directories.
 // The caller holds the file position lock and has checked for getdents.

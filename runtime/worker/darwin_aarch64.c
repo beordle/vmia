@@ -39,6 +39,7 @@
 #include "core/task/sys_process.h"
 #include "core/task/sys_signal.h"
 #include "host/posix/errno_map.h"
+#include "host/darwin/snapshot_gate.h"
 #include "wasm32_guest.h"
 
 #include <errno.h>
@@ -86,7 +87,7 @@ static const char *const sandboxes[] = {"app-sandbox", "none", NULL};
 const RunHost instance_host = {.platform = "linux/arm64", .handoff_platform = "linux/amd64", .sandboxes = sandboxes,
                                .empty_root = true, .pack_root = true, .cache_policy = true,
                                .serial = true, .names = true, .detach = true, .exec = true, .snapshot = true,
-                               .publish = true, .gui = true, .gui_host = true, .gpu = true, .audio = true};
+                               .publish = true, .gui = true, .gui_host = true, .gui_screen = true, .gpu = true, .audio = true};
 
 // Where the process's memory is (host/darwin/window_memory.h). A guest window, an experiment
 // (refactor/22-single-process.md, sections 13 and 14), used by default for fresh HV guests: the process's memory in one
@@ -238,6 +239,12 @@ int darwin_worker_main(const WorkerStart *start) {
                           restoring && !restoring_wasm))
         return report("cannot initialize guest descriptors");
     darwin_guest_set_wasm32_runner(wasm32_guest_run);
+    static const DarwinWasm32SnapshotHooks wasm32_snap_hooks = {
+        .is_active = wasm32_guest_is_active,
+        .take = wasm32_guest_take_snapshot,
+        .resume = wasm32_guest_resume_snapshot,
+    };
+    darwin_snapshot_gate_set_wasm32_hooks(&wasm32_snap_hooks);
     if (ir_jit_x86_64 && darwin_guest_cpu()) {
         darwin_guest_show_cpu(darwin_guest_cpu());
         (void)kernel_signal_set_cpu(darwin_guest_process(), darwin_guest_cpu());
@@ -318,6 +325,9 @@ int darwin_worker_main(const WorkerStart *start) {
                     if (n <= 0) break;
                     rd += (size_t)n;
                 }
+                static const DarwinSnapshotEngine wasm32_snap_engine = {.diagnostic_fd = STDERR_FILENO};
+                if (snapshots && darwin_snapshot_gate_start(&wasm32_snap_engine))
+                    return report("cannot answer the snapshot gate");
                 worker_start_ready(start);
                 char werr[256] = {0};
                 int rc = wasm32_guest_restore(&main_thread.task, buf, rd, werr, sizeof(werr));
@@ -343,12 +353,15 @@ int darwin_worker_main(const WorkerStart *start) {
                 const char *snap_out = debug_option("wasm-snap-out");
                 const char *snap_after_s = debug_option("wasm-snap-after");
                 uint64_t snap_after = snap_after_s ? (uint64_t)strtoull(snap_after_s, NULL, 10) : 0;
+                static const DarwinSnapshotEngine wasm32_snap_engine = {.diagnostic_fd = STDERR_FILENO};
+                if (snapshots && darwin_snapshot_gate_start(&wasm32_snap_engine))
+                    return report("cannot answer the snapshot gate");
                 worker_start_ready(start);
                 char werr[256] = {0};
                 int rc = wasm32_guest_run(&main_thread.task, wexec.contents.data, wexec.contents.size,
                                           wexec.program[0] ? wexec.program : start->argv.items[0],
                                           wexec.argc, wexec.argv, wexec.envc, wexec.envp,
-                                          snap_out != NULL, snap_out, snap_after, werr, sizeof(werr));
+                                          snapshots || (snap_out != NULL), snap_out, snap_after, werr, sizeof(werr));
                 kernel_exec_release(&wexec);
                 if (rc == 125 && werr[0]) return report(werr);
                 return rc;

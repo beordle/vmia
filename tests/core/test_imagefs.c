@@ -307,7 +307,11 @@ static void test_open_flags(void) {
     CHECK_EQ(open_errno("etc/passwd", KOPEN_CREAT), 0); // nothing to create
     CHECK_EQ(open_errno("etc", KOPEN_WRONLY), -LINUX_EISDIR);
     CHECK_EQ(open_errno("etc", KOPEN_CREAT), -LINUX_EISDIR);
-    CHECK_EQ(open_errno("etc", KOPEN_RDONLY | KOPEN_TRUNC), 0);
+    // O_TRUNC asks to write, which no directory may (Linux's may_open: EISDIR, before EROFS), and
+    // no directory has direct I/O (EINVAL).
+    CHECK_EQ(open_errno("etc", KOPEN_RDONLY | KOPEN_TRUNC), -LINUX_EISDIR);
+    CHECK_EQ(open_errno("etc", KOPEN_RDONLY | KOPEN_DIRECT), -LINUX_EINVAL);
+    CHECK_EQ(open_errno("etc", KOPEN_PATH | KOPEN_TRUNC | KOPEN_DIRECT), 0);
     CHECK_EQ(open_errno("etc/passwd", KOPEN_DIRECTORY), -LINUX_ENOTDIR);
     CHECK_EQ(open_errno("etc/up", KOPEN_DIRECTORY), 0);
     CHECK_EQ(open_errno("bin/sh", KOPEN_NOFOLLOW), -LINUX_ELOOP);
@@ -375,6 +379,7 @@ static void test_mounted(void) {
     CHECK_EQ(kernel_path_resolve(&files, KERNEL_AT_FDCWD, "/usr/lib/", 0, &path), 0);
     KernelOpened opened;
     CHECK_EQ(path.mount->ops->open(path.mount->fs, path.node, path.rest, KOPEN_DIRECTORY, 0, NULL, &opened), 0);
+    kernel_path_stamp(&path, &opened.resource); // as the kernel's open does
     kernel_path_release(&path);
     int lib = kernel_files_install(&table, &opened, 0);
     CHECK(lib >= 0);

@@ -14,7 +14,6 @@ fail  capget02  -- baseline 2026-12-04: TBROK: Failed to open FILE 'pid_max' for
 fail  chmod01  -- baseline 2026-12-04: TFAIL: stat(testfile) mode=N
 fail  chmod08  -- baseline 2026-12-04: TBROK: symlink(myobject,my_symlink0) failed: EPERM (N)
 fail  chroot03  -- baseline 2026-12-04: TBROK: symlink(sym_dir1/,sym_dir2) failed: EPERM (N)
-fail  clock_nanosleep01  -- baseline 2026-12-04: TFAIL: returned -N, expected -N, expected errno: EOPNOTSUPP (N): EINVAL (N)
 fail  clock_nanosleep02  -- baseline 2026-12-04: TFAIL: clock_nanosleep() slept for too long
 fail  clone02  -- baseline 2026-12-04: TFAIL: clone() failed: TEST_ERRNO=EINVAL(N): Invalid argument
 fail  close_range02  -- baseline 2026-12-04: syscall(N) __NR_close_range not supported on your arch
@@ -100,8 +99,6 @@ fail  getcwd03  -- baseline 2026-12-04: TBROK: symlink(getcwd1.N,getcwd2.N) fail
 fail  getcwd04  -- baseline 2026-12-04: timeout
 fail  getitimer01  -- ITIMER_VIRTUAL and ITIMER_PROF are not yet (refactor/31-timers.md, 2.5): ENOSYS
 fail  getpgid02  -- baseline 2026-12-04: TBROK: Failed to open FILE 'pid_max' for reading: ENOENT (N)
-fail  getpid01  -- baseline 2026-12-04: TBROK: Failed to open FILE 'pid_max' for reading: ENOENT (N)
-fail  getppid01  -- baseline 2026-12-04: TBROK: Failed to open FILE 'pid_max' for reading: ENOENT (N)
 fail  getpriority02  -- baseline 2026-12-04: TFAIL: getpriority(-N, N) succeeds unexpectedly, returned N
 fail  getsid02  -- baseline 2026-12-04: TBROK: Failed to open FILE 'pid_max' for reading: ENOENT (N)
 fail  getsockopt02  -- baseline 2026-12-04: TBROK: bind(N, testsocket, N) failed: EPERM (N)
@@ -188,10 +185,6 @@ fail  mmap18  -- baseline 2026-12-04: TBROK: pthread_create(ADDR,ADDR,ADDR,ADDR)
 fail  mmap20  -- baseline 2026-12-04: TFAIL: mmap() is successful, but it should have failed: EACCES (N)
 fail  mmap24  -- baseline 2026-12-04: TFAIL: failed to map any chunk with MAP_32BIT
 fail  mprotect01  -- baseline 2026-12-03: TBROK: mmap failed
-fail  mq_notify01  -- baseline 2026-12-04: TBROK: mq_open(/test_mqueue_3,N,N,N) failed: ENOSYS (N)
-fail  mq_notify02  -- baseline 2026-12-04: TFAIL: mq_notify(N, &(test->sevp)) expected EINVAL: ENOSYS (N)
-fail  mq_timedreceive01  -- baseline 2026-12-04: TBROK: mq_open(/test_mqueue_3,N,N,N) failed: ENOSYS (N)
-fail  mq_timedsend01  -- baseline 2026-12-04: TBROK: mq_open(/test_mqueue_3,N,N,N) failed: ENOSYS (N)
 fail  mremap01  -- baseline 2026-12-04: TFAIL: mremap failed: ENOMEM (N)
 fail  mremap06  -- baseline 2026-12-04: TBROK: mremap() failed
 fail  mremap07  -- baseline 2026-12-04: TBROK: Cannot parse kernel .config
@@ -200,7 +193,6 @@ fail  mseal02  -- baseline 2026-12-04: syscall(N) __NR_mseal not supported on yo
 fail  munlockall01  -- baseline 2026-12-04: TBROK: Expected N conversions got N FILE 'status'
 fail  name_to_handle_at02  -- baseline 2026-12-04: TFAIL: invalid-dfd: name_to_handle_at() should fail with EBADF: ENOSYS (N)
 fail  name_to_handle_at03  -- baseline 2026-12-04: TFAIL: test-file: name_to_handle_at() failed: ENOSYS (N)
-fail  nanosleep01  -- baseline 2026-12-04: TFAIL: nanosleep() slept for too long
 fail  newuname01  -- baseline 2026-12-04: TBROK: Failed to open FILE 'osrelease' for reading: ENOENT (N)
 fail  nice02  -- baseline 2026-12-04: TFAIL: Process priority N, expected N
 fail  nice03  -- baseline 2026-12-04: TFAIL: Process priority N, expected N
@@ -235,7 +227,6 @@ fail  posix_fadvise03_64  -- baseline 2026-12-04: TBROK: open(cat,N,N) failed: E
 fail  posix_fadvise04  -- baseline 2026-12-04: TFAIL: unexpected return value - N : ENOSYS - expected N
 fail  posix_fadvise04_64  -- baseline 2026-12-04: TFAIL: unexpected return value - N : ENOSYS - expected N
 flaky  ppoll01  -- times out in about 1 run in 5 while other cases run beside it (10 of 10 pass alone): every subtest reports TPASS, then the process does not end (probably the asynchronous thread stop at exit that exit_group01 shows)
-fail  prctl01  -- baseline 2026-12-04: TFAIL: prctl(PR_GET_PDEATHSIG) failed: EINVAL (N)
 fail  prctl02  -- baseline 2026-12-04: TFAIL: prctl() succeeded unexpectedly
 fail  prctl08  -- baseline 2026-12-04: TFAIL: Min prctl(PR_GET_TIMERSLACK) expected N got N
 fail  prctl09  -- baseline 2026-12-04: TFAIL: prctl() slept for too long
@@ -286,7 +277,6 @@ flaky  select01  -- mkfifo of its file in the test directory fails EPERM in most
 fail  select04  -- baseline 2026-12-04: TFAIL: No space to write: select() should have timed out
 fail  send01  -- baseline 2026-12-04: TBROK: connect(N, N.N.N.N:N, N) failed: errno=ECONNREFUSED(N): Connection refused
 fail  send02  -- baseline 2026-12-04: TBROK: send(N, ADDR, N, N) failed: EOPNOTSUPP (N)
-fail  sendfile02  -- baseline 2026-12-04: TFAIL: sendfile() failed to return expected value, expected: N, got: -N
 fail  sendfile02_64  -- baseline 2026-12-04: TFAIL: sendfile() failed to return expected value, expected: N, got: -N
 fail  sendfile03  -- baseline 2026-12-04: TFAIL: sendfile(..) with out_fd=-N expected EBADF: ENOSYS (N)
 fail  sendfile03_64  -- baseline 2026-12-04: TFAIL: sendfile(..) with out_fd=-N expected EBADF: ENOSYS (N)
@@ -317,7 +307,6 @@ flaky  shmctl01  -- 2026-12-06: it reads shm_nattch once its children show S in 
 fail  shmctl05  -- 2026-12-06: remap_file_pages is not implemented (ENOSYS), not System V
 fail  shutdown01  -- baseline 2026-12-04: TBROK: bind(N, socket, N) failed: EPERM (N)
 fail  sigsuspend01  -- baseline 2026-12-04: timeout
-fail  socket01  -- baseline 2026-12-04: TFAIL: expected EINVAL(N): ESOCKTNOSUPPORT (N)
 fail  socketpair01  -- baseline 2026-12-04: TFAIL: expected EINVAL(N): EAFNOSUPPORT (N)
 fail  sockioctl01  -- baseline 2026-12-03: TBROK: Could not create test - errno: Operation not permitted
 fail  splice01  -- baseline 2026-12-04: TBROK: splice(fd_in, pipe) failed: EINVAL (N)
@@ -340,7 +329,6 @@ fail  sysfs02  -- baseline 2026-12-04: syscall(N) __NR_sysfs not supported on yo
 fail  sysfs03  -- baseline 2026-12-04: syscall(N) __NR_sysfs not supported on your arch
 fail  sysfs04  -- baseline 2026-12-04: syscall(N) __NR_sysfs not supported on your arch
 fail  sysfs05  -- baseline 2026-12-04: syscall(N) __NR_sysfs not supported on your arch
-fail  sysinfo01  -- baseline 2026-12-04: TFAIL: uptime: N, expected between N and N
 fail  tee01  -- baseline 2026-12-04: TBROK: splice(N, N, N, N, N, N) failed: EINVAL (N)
 fail  tgkill02  -- baseline 2026-12-04: TFAIL: tgkill() should have failed with EAGAIN: SUCCESS (N)
 fail  timer_create02  -- baseline 2026-12-04: TBROK: Cannot parse kernel .config
@@ -367,3 +355,5 @@ fail  write04  -- baseline 2026-12-04: TBROK: mknod() failed: EPERM (N)
 fail  write05  -- baseline 2026-12-04: TFAIL: sigpipe_cnt = N
 flaky  kill11  -- passes about 3 times in 4: the core dump bit is set (each signal reports "dumped core"), but the test forks a child for each of its signals and under wine may run out of time before the last
 fail  clock_gettime04  -- baseline 2026-12-04: TFAIL: CLOCK_REALTIME: Time travelled backwards (N): -N ns
+flaky  nanosleep01  -- 2026-12-19: passes 3 of 3 here and failed 3 of 3 on the loaded project runner ("slept for too long"): wine's waits oversleep past LTP's tolerance when the host is busy
+flaky  pselect01  -- 2026-12-19: as nanosleep01: passes here, "pselect() slept for too long" on the loaded project runner

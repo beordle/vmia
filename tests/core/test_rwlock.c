@@ -1,5 +1,6 @@
 // The host's read-write lock (core/host_sync.h; on Linux host/posix/host_sync_host.h's own, on the
-// host's futex): writers alone, readers together, and a writer that waits holds back new readers.
+// host's futex): writers alone, readers together, a writer that waits holds back new readers, and
+// one that lets go of it and takes it again at once starves no one who waits (the handoff).
 #include "../../runtime/core/host_sync.h"
 
 #include <assert.h>
@@ -53,6 +54,80 @@ static void *late_reader(void *argument) {
     return NULL;
 }
 
+// A writer that takes the lock again as soon as it lets go of it: the one it woke has yet to run.
+static atomic_int barging;
+static void *barger(void *argument) {
+    (void)argument;
+    while (atomic_load(&barging)) {
+        kernel_rwlock_write_lock(&lock);
+        ++written;
+        kernel_rwlock_write_unlock(&lock);
+    }
+    return NULL;
+}
+
+enum { WAITED = 300 };
+
+// Handoff, step by step: a waiter that wakes to find the lock taken again claims it (HANDOFF), and
+// then the one that barged in waits for it. `reading` picks a reader for the waiter.
+static atomic_int handed;
+static void *owed(void *argument) {
+    if (argument) kernel_rwlock_read_lock(&lock);
+    else kernel_rwlock_write_lock(&lock);
+    atomic_store(&handed, 1);
+    if (argument) kernel_rwlock_read_unlock(&lock);
+    else kernel_rwlock_write_unlock(&lock);
+    return NULL;
+}
+
+static void handoff(int reading) {
+    for (;;) {
+        atomic_store(&handed, 0);
+        kernel_rwlock_write_lock(&lock);
+        pthread_t waiter;
+        assert(!pthread_create(&waiter, NULL, owed, reading ? &lock : NULL));
+        // Let it go and take it again while the waiter sleeps for it, until it claims it.
+        while (!(atomic_load(&lock.word) & KERNEL_RWLOCK_HANDOFF) && !atomic_load(&handed)) {
+            if (!(atomic_load(&lock.word) & KERNEL_RWLOCK_SLEEPERS)) {
+                usleep(100);
+                continue;
+            }
+            kernel_rwlock_write_unlock(&lock);
+            kernel_rwlock_write_lock(&lock); // may wait, when the waiter took it first
+        }
+        if (atomic_load(&handed)) { // it won outright: again
+            kernel_rwlock_write_unlock(&lock);
+            pthread_join(waiter, NULL);
+            continue;
+        }
+        // Owed to the waiter: this writer takes it again only after the waiter has had it.
+        kernel_rwlock_write_unlock(&lock);
+        kernel_rwlock_write_lock(&lock);
+        assert(atomic_load(&handed));
+        kernel_rwlock_write_unlock(&lock);
+        pthread_join(waiter, NULL);
+        return;
+    }
+}
+
+static void *waiting_writer(void *argument) {
+    (void)argument;
+    for (int i = 0; i < WAITED; ++i) {
+        kernel_rwlock_write_lock(&lock);
+        kernel_rwlock_write_unlock(&lock);
+    }
+    return NULL;
+}
+
+static void *waiting_reader(void *argument) {
+    (void)argument;
+    for (int i = 0; i < WAITED; ++i) {
+        kernel_rwlock_read_lock(&lock);
+        kernel_rwlock_read_unlock(&lock);
+    }
+    return NULL;
+}
+
 int main(void) {
     kernel_rwlock_init(&lock);
     kernel_rwlock_read_lock(&lock);
@@ -80,6 +155,21 @@ int main(void) {
     for (uintptr_t i = 0; i < THREADS; ++i) assert(!pthread_create(&threads[i], NULL, churn, (void *)i));
     for (int i = 0; i < THREADS; ++i) pthread_join(threads[i], NULL);
     assert(written == (long)THREADS * ROUNDS / 8);
+
+    handoff(0);
+    handoff(1);
+
+    // Barging writers: a writer and a reader that wait each get the lock all the same (a hang here
+    // is the failure; check E's time limit ends it).
+    atomic_store(&barging, 1);
+    pthread_t bargers[2], waiters[2];
+    for (int i = 0; i < 2; ++i) assert(!pthread_create(&bargers[i], NULL, barger, NULL));
+    assert(!pthread_create(&waiters[0], NULL, waiting_writer, NULL));
+    assert(!pthread_create(&waiters[1], NULL, waiting_reader, NULL));
+    for (int i = 0; i < 2; ++i) pthread_join(waiters[i], NULL);
+    atomic_store(&barging, 0);
+    for (int i = 0; i < 2; ++i) pthread_join(bargers[i], NULL);
+    assert(!(atomic_load(&lock.word) & ~(uint32_t)KERNEL_RWLOCK_SLEEPERS)); // nothing held or owed
     kernel_rwlock_destroy(&lock);
     return 0;
 }

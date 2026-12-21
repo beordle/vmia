@@ -427,7 +427,8 @@ Exit status as today: 0 all as expected, 1 a regression or unexpected pass, 2 se
 
 ### Matrix dimensions and cell ids
 
-A cell is `<arch>-<backend>[-<engine>][@<cpu>]`; `@host` is the default and is omitted.
+A cell is `<arch>-<backend>[-<engine>][@<cpu>][+<identity>]`; `@host` is the default and is
+omitted, and so is the unprivileged identity ("Identities" below).
 
 | Backend | Arch | Engines | CPU baselines | Status |
 | --- | --- | --- | --- | --- |
@@ -471,12 +472,45 @@ kernel release, so a second run against the same build skips the oracle. `--orac
 native results from a JSON file instead, which is how a macOS or Windows host gets an oracle from
 a Linux machine of the same architecture.
 
-All cells run as the same unprivileged user. When the runner is root, it runs the native and
-`linux-worker` cases as uid/gid 65534 with no supplementary groups (root on the host kernel would
-let LTP's `swapon`, `settimeofday`, `mount` or `reboot` tests change the machine). The wine cell
-runs as the invoking user, since the guest's identity there is the worker's own. A later
-*privileged lane* runs the oracle and the cells as root inside a disposable VM, to validate the
-cases that need root (a large share of LTP).
+### Identities
+
+A cell's guest runs as one of two identities, and the native run it is compared with runs as the
+same one (`backends.py`, `IDENTITIES`):
+
+- **unprivileged** (no suffix): when the runner is root, the native cases run as uid/gid 65534 with
+  no supplementary groups (root on the host kernel would let LTP's `swapon`, `settimeofday`,
+  `mount` or `reboot` tests change the machine), and the worker's guest runs as the same uid and gid
+  (`vmia run --user 65534:65534`); otherwise both run as the invoking user. Before 2026-12-19 the
+  worker's guest was root here (no `--user`) while the native cases ran as nobody: a case that a
+  guest user other than root breaks passed under the worker, and the comparison did not see it.
+- **`+root`**: the guest is root with set-user-ID programs honoured (`vmia run --user 0
+  --allow-setuid`), the worker itself still runs as the unprivileged user on the host, so the guest's
+  root is the kernel's model only, never the host's. The native cell `x86_64-linux-native+root`
+  runs as real root on the host, which only a root runner can do, and only for gVisor (whose root
+  cases make files, namespaces and credentials of their own, and change no machine state LTP's do).
+  On any other runner the native results come from the committed oracle `gvisor/oracle/x86_64+root.txt`,
+  written by a full native run as root with `--update-expectations`.
+
+Whatever the identity, a case may drop to another user (gVisor's root cases do: `chown_test` to
+65534, `link_test` to its scratch uid, `proc_test`'s fdinfo children to 1000), so the run root is
+world-searchable on purpose, whatever the runner's umask (`matrix.py`, `Stage`, `open_to_all`):
+its directories are 0755 (the build, `cases/`, `cases/<cell>/` and each case's directory) and its
+files readable by all. Before 2026-12-20 only the root itself was: a runner whose service sets
+`UMask=0077` (`.github/runner/service.conf`) made `cases/` and the rest 0700, and a case that had
+dropped its capabilities failed the path lookup with `EACCES` natively and under the worker alike,
+where the oracle, recorded under umask 022, expects `EPERM` or success. Every case also
+starts with umask 022 (`backends.py`, `execute`), natively and under the worker: under the
+runner's 0077 a native `ChownFileSucceedsAsRoot` made its file 0600 and could not read it back as
+the scratch user, while the worker's guest could, since vmia gives its first guest process 022
+whatever its caller's umask. That is a difference from native Linux, where a child inherits its
+caller's umask (`runtime/refactor/31-cli.md`, "guest 的环境变量"); forcing 022 on both sides
+keeps the oracle independent of the runner and so does not test it.
+`tests/external/test_stage.py` (check A) builds a stage and runs a launch under umask 0077 and
+checks the modes and the launch's umask.
+
+The wine cell runs as the invoking user, since the guest's identity there is the worker's own, and
+takes no identity suffix. Each identity has its own native cache (`native/<suite>-<arch>+root.jsonl`)
+and its own expectation file (`expectations/<cell>.txt`, the cell id with its suffix).
 
 ### Timeouts and parallelism
 
@@ -589,7 +623,8 @@ generated reasons with real ones as failures get understood.
 #    linux-native, the Linux worker and, where wine is present, the Windows x64
 #    worker under wine, against the expectation files. Needs an x86-64 Linux host; skipped on
 #    other machines. Builds the smoke subsets for aarch64 as well. gVisor's guard subset
-#    (about 475 cases across the syscall families) runs on linux-native and the Linux worker only.
+#    (about 1200 cases across the syscall families) runs on linux-native and the Linux worker
+#    only, and its root guard (about 340) on the same two as root ("Identities").
 ```
 
 The smoke subsets (`<suite>/subsets/smoke.txt`, the same pattern syntax as expectations, one per
@@ -602,21 +637,21 @@ wine, the wine cell is reported as skipped, like `S` and `N`.
 ### The guard subset
 
 `gvisor/subsets/guard.txt` guards Linux's syscall semantics against regressions on every push to
-the main branch; it does not measure coverage. It lists 474 gVisor cases, by case id, that pass
+the main branch; it does not measure coverage. It lists 1176 gVisor cases, by case id, that pass
 natively and under the Linux worker, a few from each family:
 
 | Family | Cases | Binaries |
 | --- | --- | --- |
-| files and directories | 107 | access, chdir, fchdir, creat, mkdir, fsync, read, readv, preadv2, pwritev2, partial bad buffers, lseek, open, open_create, stat, statfs, unlink, link, rename and renameat2, truncate, fallocate, mknod, utimes, getdents, operations on an unlinked file |
-| descriptors | 98 | dup, fcntl (flags, owner and signal, POSIX and OFD locks), ioctl (FIONBIO, FIOCLEX, FIOASYNC), pipe, FIFOs, tee, select, poll, ppoll and pselect's argument checks, epoll, eventfd, timerfd, inotify |
-| memory | 45 | mmap and mprotect, munmap, mincore, mremap (of a locked mapping too), madvise, msync |
-| processes | 48 | fork and clone3, exit, wait4 and waitid, prctl, execve's failures, uname, arch_prctl, getpriority and setpriority, `/proc/self` and `/proc/PID` (thread-self, mem, fd, fdinfo, task, status) |
-| signals | 39 | sigprocmask, kill, tgkill, tkill, rt_sigqueueinfo, sigtimedwait, CPU exceptions, FP state across fork and in nested handlers, iret to a bad handler |
-| clocks | 6 | clock_gettime, clock_nanosleep's argument checks, time's bad address |
-| sockets | 66 | AF_UNIX stream, datagram and seqpacket (socketpair, unbound, filesystem and abstract names, listener close, blocking sendmsg, readv), TCP and UDP on loopback |
-| credentials and ownership | 16 | uidgid, prctl's keep-caps, chmod, chown |
-| futex and System V IPC | 31 | futex (wait, wake, wake-op, PI, robust lists), shm, semaphores |
-| terminals | 18 | pseudo-terminals: open, termios input and output flags, canonical mode, window size, controlling terminal, sessions and foreground process group |
+| files and directories | 258 | access, chdir, fchdir, creat, mkdir, fsync, read, readv, preadv, preadv2, pwritev2, fadvise64, copy_file_range, sendfile, partial bad buffers, lseek, open, open_create, openat2, stat, statfs, unlink, link, rename and renameat2, truncate, fallocate, mknod, utimes, getdents, operations on an unlinked file |
+| descriptors | 176 | dup, fcntl (flags, owner and signal, POSIX and OFD locks), ioctl (FIONBIO, FIOCLEX, FIOASYNC), pipe, FIFOs, splice and tee, readahead, select, poll, ppoll and pselect's argument checks, epoll, eventfd, timerfd, inotify |
+| memory | 193 | mmap (of a file, a pipe, `/dev/zero`, past a file's end) and mprotect, munmap, mincore, mremap (of a locked mapping too), madvise, msync, mlock, mlockall and `RLIMIT_MEMLOCK`, process_vm_readv and process_vm_writev |
+| processes | 189 | fork and clone3, exit, wait4 and waitid, prctl, execve's failures, uname, arch_prctl, personality, getpriority and setpriority, ioprio, sched_setattr and sched_getattr, CPU affinity, `/proc/self` and `/proc/PID` (thread-self, mem, fd, fdinfo, task, status, another process's environ, cwd and root, auxv, ns), `/proc/sys` and `max_user_namespaces`, `execve` of hand-written ELF files |
+| signals | 44 | sigaction, sigprocmask, kill, tgkill, tkill, rt_sigqueueinfo, sigtimedwait, CPU exceptions, FP state across fork and in nested handlers, iret to a bad handler |
+| clocks | 7 | clock_gettime, clock_nanosleep's argument checks, time's bad address |
+| sockets | 187 | AF_UNIX stream, datagram and seqpacket (socketpair, unbound, filesystem and abstract names, listener close, blocking sendmsg, readv, boolean and forced-buffer `SOL_SOCKET` options), bind and accept, signal-driven I/O, TCP and UDP on loopback, netlink route and `SIOCGIF*` |
+| credentials and ownership | 33 | uidgid, prctl's keep-caps, chmod, chown, `/proc/PID/uid_map` and `gid_map`, rlimits, oom_score |
+| futex and System V IPC | 40 | futex (wait, wake, wake-op, PI, robust lists), shm, semaphores |
+| terminals | 49 | pseudo-terminals: open, termios and termios2, input and output flags, canonical mode, window size, controlling terminal, sessions and foreground process group |
 
 It runs after the gVisor smoke subset, in the same work directory, on `x86_64-linux-native` and
 `x86_64-linux-worker-shadow` only, with its results in `OUT/U/results-guard`; `U` prints its two
@@ -636,7 +671,7 @@ and those that cost seconds (most of `futex_test`'s concurrency cases). Case ids
 five times there with the subset, and the subset alone three times at once with `--repeat 5`
 (fifteen runs of every case under load): no case failed or differed in either cell, so none was
 dropped. Families it does not have: `flock` and `signalfd` (their test binaries do not build
-against musl), rlimits (`rlimits_test` fails under the worker), `wait` (a batch of `wait_test`
+against musl), rlimits beyond two unprivileged cases (`rlimits_test`'s others need `CAP_SYS_RESOURCE`), `wait` (a batch of `wait_test`
 hangs under the worker), POSIX timers (the expectation file lists all of `timers_test` as
 failing, though some cases pass now) and itimers (most of `itimer_test` fails). What that run
 found about `wait_test`, `timers_test` and the expectation file is in `runtime/refactor/TODO.md`.
@@ -702,6 +737,99 @@ Cost, measured there with a warm zig cache: `U` with the 428 and the 474 cases, 
 48.6 s (it is longer there than on the CI's runner because `U` gives the guard a quarter of the
 CPUs: one job on 4 CPUs). The 14 binaries it adds were already compiled by the selection's runs; the
 first `U` after the change took 297 s, with LTP's smoke subset built from nothing.
+
+Grown by 154 cases on 2026-12-19, by making the kernel answer what these binaries ask rather than by
+choosing among what already passed: `openat2_test` (38, all but the `*Race*` cases, which take
+minutes under the worker), `splice_test` (18), `mmap_test` (27: `/dev/zero`, a pipe, the access
+mode's `EACCES`, `SIGBUS` and `EFAULT` past a file's end, `MAP_32BIT`), `socket_domain_test`,
+`socket_abstract_test` and `socket_filesystem_test` (9 each: the boolean `SOL_SOCKET` options and
+`SO_RCVBUFFORCE`, for stream, datagram and seqpacket), `personality_test` (9), `affinity_test` (9),
+`sched_test` (6), `priority_test` (6), `readahead_test` (6) and `wait_test` (8 more whose children
+exit at once). The expectation file listed 126 of them as failing, most with `ENOSYS`; the other
+28 (`mmap_test`'s cases at a file's end and on a pipe, two of `splice_test`'s errors and the eight
+of `wait_test`) it did not list. From full runs of these binaries and of `sendfile_test` and
+`pipe_test` (whose copies now share `splice`'s code) under the changed worker, the 385 lines of
+the expectation file whose cases now pass are removed: 207 of cases that failed there before the
+change, and 178 (AF_UNIX option cases for the other socket kinds, `sendfile_test`, `pipe_test`)
+that the run of 2026-12-14 had already found passing (`runtime/refactor/TODO.md`). Chosen on the 4-CPU development machine of the
+previous growth (as root, cases as uid 65534): the candidates once natively and three times under
+the worker, every one passed every time. Left out: `SpliceTest.FromPipeMaxFileSize` (no
+`RLIMIT_FSIZE`), `mmap_test`'s `AccessCOWInvalidatesCachedSegments`, `ExceedLimitAS` and
+`PrivateAndShared`, and `wait_test`'s cases that sleep or clone with `CLONE_VM` but not
+`CLONE_THREAD` (`EINVAL` under the worker). Not run on the CI's runner before the commit.
+
+Grown again by 222 cases on 2026-12-19, the same way: `mlock_test` (18: `RLIMIT_MEMLOCK` for
+`mlock`, `mlockall`, `MAP_LOCKED` and a growing `mremap`), `pty_test` (16: `TCGETS2` and the
+`TCSETS*2` requests), `proc_pid_uid_gid_map_test` (14: a map written without its NUL),
+`socket_unix_pair_test`, `socket_unix_unbound_stream_test` and `ioctl_test` (`FIOSETOWN`,
+`SIOCSPGRP` and `SIGIO` on AF_UNIX sockets), `epoll_test` (10), `stat_test` (7: `statx`'s
+`STATX_MNT_ID` and `STATX_ATTR_MOUNT_ROOT`), `lseek_test` and `getdents_test` (`SEEK_END` on
+`/proc`), `truncate_test` (the set-user-ID bit dropped), `open_test`, `rename_test` and
+`unlink_test` (`ENOENT` through a missing directory followed by `..`), `sendfile_test` (to a
+file's end), and a few each of socket, netlink, IPC and `/proc` cases that already passed but
+were listed as failing. The 341 lines of the expectation file whose cases pass natively and under
+the changed worker are removed; 67 others that pass in a full run stay, as they measure time,
+take minutes or fail natively. The whole-binary lines of `copy_file_range_test`, `fadvise64_test` and
+`process_vm_read_write_test` give way to one line for each case that still fails under the worker. Chosen as the previous growth was: once natively and three times
+under the worker, every one passed every time. Left out: `socket_unix_*`'s `FragmentedSendMsg`
+and `FragmentedRecvMsg` (they pass natively only for this host's large `wmem_max`), pty's
+master-side flip buffer cases, `inotify_test` (inotify is a stub), `mremap`'s copy of a shared
+mapping (`old_size` 0), `statx` of a descriptor with `AT_EMPTY_PATH`, `proc_net_test` and
+`mq_test`. Not run on the CI's runner before the commit.
+
+Grown a third time by 326 cases on 2026-12-19, the same way: `proc_test` (71: another process's
+`environ`, `maps`, `auxv`, `cwd` and `root`, rendered by that process and fetched through its relay;
+`/proc/cmdline`, `/proc/devices`, `/proc/sys/kernel/random/uuid`, `cap_last_cap`, the overflow ids,
+`randomize_va_space`, three of `/proc/sys/vm`, and `/proc/sys/user/max_user_namespaces` with its
+per-namespace charge; the initial namespaces' links in `/proc/PID/ns`; the task directory),
+`msync_test` (40: a `PROT_NONE` mapping is mapped), `exec_binary_test` (21: ELF headers without
+`e_ehsize` or `e_version`, program headers outside the loaded segments), and a few each of
+`fcntl_test`, `mmap_test`, `mremap_test`, `process_vm_read_write_test`, `open_test`, `readv_test`,
+`stat_test`, `pty_test`, `posix_acl_test`, netlink route and AF_UNIX datagram and seqpacket cases
+that the earlier fixes had made pass. The six lines of the expectation file whose cases now pass
+are removed. Chosen as before (once natively and three times under the worker, all passed every
+time); left out: `proc_test`'s files that read the host's state (`/proc/stat`, `loadavg`,
+`meminfo`, `cpuinfo`, mounts), cases whose names say they sleep, wait, race or use threads or
+signals, and `exec_binary_test`'s loader corners and `proc_test`'s cases that still fail
+(`runtime/refactor/04-kernel.md`, "msync 和 ELF 头"). Not run on the CI's runner before the commit.
+
+### The root guard
+
+`gvisor/subsets/guard-root.txt` (390 cases) runs the guest as root: `x86_64-linux-native+root`
+against `x86_64-linux-worker-shadow+root` ("Identities"). The guard above cannot see what needs
+root or another user: as nobody those cases skip themselves natively, and before the identities
+were made the same on both sides the worker's guest was root while the native cases ran as nobody.
+Its cases, chosen on 2026-12-19, are of two kinds. 95 pass natively only as root:
+`uidgid_test`'s `UidGidRootTest` (the set*id family, `setfsuid` and its capabilities, the
+parent-death signal a change of identity clears), `capabilities_test`'s ambient set,
+`chown_test` (as root, and refused to another user, pipes included), `chroot_test`,
+`priority_test` (another uid needs `CAP_SYS_NICE`), `sticky_test`, `kill_test`,
+`proc_pid_uid_gid_map_test`'s privileged maps, `proc_test`'s `fdinfo` and `mem` of another user's
+process, System V IPC ownership, `SO_MARK`. The other 240 are the same
+binaries' cases that pass as nobody too and run here as root (`access`, `chmod`, `chown`, `link`,
+`unlink`, `utimes`, `open_create`, `truncate`, `mknod`, `semaphore`, `shm`): root's path through the
+permission checks is the capability override, which the unprivileged guard never takes. Chosen as
+the guard was, from a sweep of these binaries as root: once natively, three times under the worker,
+every one passed every time; left out are names that say they race, sleep, wait or use threads,
+and `AmbientCapabilitiesTest.ClearedOnFilePriv`, which reads a child's `/proc/PID/status` once the
+child's name changes, a moment Linux's `execve` also reaches before it commits the new credentials
+(`begin_new_exec`), and failed once in a loaded run.
+
+Since then it has also `posix_acl_test`'s tmpfs cases (POSIX ACLs, runtime/refactor/15-credentials.md
+section 26), `mknod_test`'s device cases (section 27) and `statx` on tmpfs mount roots under the
+harness's long work directory (mount points of up to 255 bytes), and `mq_test` (17: POSIX message
+queues and the `mqueue` file system, runtime/refactor/28-sysv-ipc.md section 5; the guard has the
+10 that run as nobody; `ChangeIpcNamespace` needs IPC namespaces, not there). What the root sweep found and is
+not in it: `posix_acl_test` on overlays (a guest cannot mount an overlay), file capabilities (`security.capability`), the other mount cases (`statfs`'s mount flags, `stat` through bind
+and overlay mounts, `/proc/PID/mounts` after `chroot`, a user and mount namespace together in
+`clone`, overlay), sysfs `rename`, and a job-control case that needs the test to lead no session
+(`runtime/refactor/15-credentials.md`, section 11). The committed native results
+(`gvisor/oracle/x86_64+root.txt`) are a full run as root on the development machine, but for 56
+`socket_inet_loopback_test` cases that wait out their 930 s timeout there (and as nobody too): they
+are listed `not-run`, so they count as invalid, and none is in the root guard. The runner of CI is
+not root, so `U` compares the worker with them there; locally, so compared, the worker passed all
+390 (the cases added since the first 335 were each run once natively and three times under the
+worker). Not run on the CI's runner before the commit.
 
 ### Nightly full matrix
 

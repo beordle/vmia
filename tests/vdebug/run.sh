@@ -26,6 +26,9 @@
 #                     host process: a program forks and both run through a breakpoint; only the
 #                     parent stops (fork's result in rbx is the child's pid, never 0), and gdb sees
 #                     the parent, which waits for the child, exit
+#   follow-fork       with --debug gdb-follow-fork a real fork's child serves its own session on a
+#                     fresh port it prints; a second gdb attaches there and sees the child (fork's
+#                     result 0, exit 3), while the parent (result the child's pid, exit 0) waits
 # With lldb (LLDB, else lldb on PATH): step, as lldb does it.
 #
 # Exits 77 when neither is there. Prints a line per case; exits 0 when all pass.
@@ -233,6 +236,67 @@ if int(v[4], 16) not in loop or v[4] == v[2]: sys.exit("thread 2 did not step: %
         else
             expect window-fork "the parent's stop and exit" 'Breakpoint 1, 0x0000000400000082' \
                 '[Inferior 1 (Remote target) exited normally]' || :
+        fi
+    fi
+
+    # --debug gdb-follow-fork: a real host fork's child serves a session of its own on a fresh port
+    # it prints. A second gdb attaches there and sees the child (fork's result 0, which exits 3);
+    # the parent (result the child's pid, never 0) waits for it and exits 0.
+    name=follow-fork
+    pport=$(free_port)
+    "$worker" run --debug "gdb=$pport" --debug gdb-follow-fork --root "$rootfs" \
+        -v "$out/bin:/vdebug:ro" /vdebug/forks >"$out/$name.out" 2>"$out/$name.err" </dev/null &
+    pid=$!
+    i=0
+    while [ "$(grep -c 'vdebug: listening' "$out/$name.err" 2>/dev/null || true)" -lt 1 ]; do
+        i=$((i + 1))
+        if [ "$i" -gt 100 ] || ! kill -0 "$pid" 2>/dev/null; then break; fi
+        sleep 0.1
+    done
+    # the parent, in the background: its last continue waits (wait4) until the child is reaped
+    ( timeout 120 "$gdb" -batch -nx -ex "target remote 127.0.0.1:$pport" \
+        -ex 'break *0x400000082' -ex 'c' -ex 'p $rbx' -ex 'c' </dev/null \
+        >"$out/$name-parent.log" 2>&1 || : ) &
+    gparent=$!
+    i=0
+    while [ "$(grep -c 'vdebug: listening' "$out/$name.err" 2>/dev/null || true)" -lt 2 ]; do
+        i=$((i + 1))
+        if [ "$i" -gt 100 ] || ! kill -0 "$pid" 2>/dev/null; then break; fi
+        sleep 0.1
+    done
+    cport=$(grep -o '127.0.0.1:[0-9]*' "$out/$name.err" | sed 's/.*://' | grep -vx "$pport" | head -1)
+    if [ -z "$cport" ]; then
+        echo "follow-fork: FAILED (the child did not serve a session of its own)"
+        sed 's/^/    /' "$out/$name.err" | tail -n 10
+        kill -9 "$pid" 2>/dev/null || :
+        wait "$gparent" 2>/dev/null || :
+        failed=1
+    else
+        timeout 120 "$gdb" -batch -nx -ex "target remote 127.0.0.1:$cport" \
+            -ex 'break *0x400000082' -ex 'c' -ex 'p $rbx' -ex 'c' </dev/null \
+            >"$out/$name-child.log" 2>&1 || :
+        wait "$gparent" 2>/dev/null || :
+        finish
+        if values "$out/$name-parent.log" | grep -qx 0; then
+            echo "follow-fork: FAILED (the parent's fork result was 0)"
+            sed 's/^/    /' "$out/$name-parent.log" | tail -n 20
+            failed=1
+        elif ! values "$out/$name-child.log" | grep -qx 0; then
+            echo "follow-fork: FAILED (the child's fork result was not 0)"
+            sed 's/^/    /' "$out/$name-child.log" | tail -n 20
+            failed=1
+        else
+            ok=1
+            grep -qF '[Inferior 1 (Remote target) exited normally]' "$out/$name-parent.log" || ok=0
+            grep -qF '[Inferior 1 (Remote target) exited with code 03]' "$out/$name-child.log" || ok=0
+            if [ "$ok" = 1 ]; then
+                echo "follow-fork: ok"
+            else
+                echo "follow-fork: FAILED (parent exit normal / child exit 03 not both seen)"
+                sed 's/^/  parent /' "$out/$name-parent.log" | tail -n 20
+                sed 's/^/  child  /' "$out/$name-child.log" | tail -n 20
+                failed=1
+            fi
         fi
     fi
 fi

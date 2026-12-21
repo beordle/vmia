@@ -130,8 +130,8 @@ typedef struct X86ThreadState {
     uint16_t segment_selectors[6]; // ES, CS, SS, DS, FS, GS
     uint32_t compat_tls[3][3]; // Linux GDT entries 12–14: base, limit, flags
     // --debug shadow-hybrid (host/linux/shadow_x86_64.c): host TLS FS base, whether hardware FS
-    // currently holds the guest's fs_base, whether kernel-enabled wrfsbase is available, and
-    // scratch save slots for arch_prctl(ARCH_SET_FS) on kernels without FSGSBASE.
+    // currently holds the guest's fs_base (X86_NATIVE_FS_*), whether kernel-enabled wrfsbase is
+    // available, and scratch save slots for arch_prctl(ARCH_SET_FS) on kernels without FSGSBASE.
     uint64_t host_fs;
     uint32_t in_native_fs;
     uint32_t has_fsgsbase;
@@ -179,12 +179,19 @@ typedef struct X86ThreadState {
     // and the engine runs the guest's instructions one at a time while it is set, with a SIGTRAP
     // after each (step_pending: one ran since TF was set at its start).
     uint32_t guest_tf, step_pending;
+    // The block identity of the instruction step_pending was set for: a safe point that finds the
+    // thread still there was taken before it ran (x86_64_shadow_safe_point).
+    uint64_t step_from;
     // The guest's AC (RFLAGS bit 18), which saved_rflags never has either: a host CPU with AC set
     // checks the alignment of the engine's own accesses too, and Windows ends the process on the
     // first before any handler runs. The engine keeps it for PUSHF, IRET and signal frames to read
     // back and does not check the guest's alignment (Linux would, with SIGBUS); while it is set the
     // thread's instructions run one at a time, so that a PUSHF among them reads it.
     uint32_t guest_ac;
+    // An int $0x80 the host answers as Linux's IA-32 system call (X86ShadowHost.ia32_syscalls):
+    // set by the instruction, which is done (saved_rip after it), for the trap's way out to hand the
+    // call to x86_shadow_host_syscall, which clears it.
+    uint32_t ia32_call;
     // The guest window the thread runs in (arch/window.h), NULL for none: saved_rsp is then the host
     // address of the guest's stack pointer, whose guest address GuestContext has
     // (engine/shadow/x86_64.c, x86_shadow_save_context).
@@ -554,6 +561,10 @@ extern void x86_64_shadow_interrupt_trampoline(void);
 // a block entry.
 extern const unsigned char x86_64_shadow_restore_check[], x86_64_shadow_restore_guest_flags[],
     x86_64_shadow_restore_end[];
+// From restore_stage to restore_staged the return stages its target below the guest's red zone
+// with rbx still the state and every other guest register live: a fault there (no stack there)
+// is finished without it (x86_shadow_catch_fault).
+extern const unsigned char x86_64_shadow_restore_stage[], x86_64_shadow_restore_staged[];
 // Saves the guest's vector registers into `state` while they are live after the syscall
 // trampoline (X86ThreadState.vector_live), nothing otherwise: the no-vector zone's way out
 // (core/no_vector.h). Uses only what a C call may change.

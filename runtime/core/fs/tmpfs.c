@@ -28,6 +28,7 @@
 #include "core/mm/mm.h"
 #include "core/event/pipe.h"
 #include "core/snapshot/snapshot.h"
+#include "core/fs/posix_acl.h"
 #include "core/task/sys_cred.h"
 
 #include <assert.h>
@@ -42,6 +43,8 @@ enum {
     MODE_LINK = 0120000,
     MODE_REGULAR = 0100000,
     MODE_DIRECTORY = 0040000,
+    MODE_BLOCK = 0060000,
+    MODE_CHARACTER = 0020000,
     MODE_FIFO = 0010000,
     DIRENT_SIZE = 20,     // the size tmpfs gives a directory per entry (BOGO_DIRENT_SIZE)
     TOTAL_BLOCKS = 262144, // what statfs reports: 1 GiB of 4096-byte blocks
@@ -130,6 +133,7 @@ static int shm_file_policy(const TmpFile *file, enum KernelDarwinSandboxShmOp op
 
 static int is_type(const Node *node, uint32_t type) { return (node->mode & MODE_TYPE) == type; }
 static int is_directory(const Node *node) { return is_type(node, MODE_DIRECTORY); }
+static int is_device(const Node *node) { return is_type(node, MODE_CHARACTER) || is_type(node, MODE_BLOCK); }
 
 // The instance's broker holds the objects, when the store is the instance's: a node's object is
 // then the id of the broker's hold of it (Instance.hold_handle), which any process fetches.
@@ -598,6 +602,9 @@ static uint32_t entry_alloc(KernelTmpStore *store) {
 // A new node of `mode` in mount `mount` (index + 1), with the caller's reference: `owner`'s, which
 // core/ decided (KernelNewOwner), or else the calling thread's file-system ids, or the directory's
 // group when that is set-group-ID (kernel_cred_new_owner). 0 when the store is full.
+static int acl_inherit(KernelTmpFs *fs, uint32_t index, uint32_t dir, uint32_t umask);
+static void node_unref(KernelTmpFs *fs, uint32_t index);
+
 static uint32_t node_new(KernelTmpFs *fs, uint32_t mount, uint32_t mode, uint32_t dir, const KernelNewOwner *owner) {
     KernelTmpMount *super = &fs->store->mounts[mount - 1];
     if (super->max_inodes && super->inodes >= super->max_inodes) return 0;
@@ -621,6 +628,12 @@ static uint32_t node_new(KernelTmpFs *fs, uint32_t mount, uint32_t mode, uint32_
     node->next_cookie = 2;
     node->atime = node->mtime = node->ctime = now();
     ++fs->store->mounts[mount - 1].inodes;
+    // What a guest's call makes takes its permissions from the directory's default ACL, or else
+    // loses the caller's umask (KernelFsOps.posix_acl).
+    if (owner && acl_inherit(fs, index, dir, owner->umask)) {
+        node_unref(fs, index);
+        return 0;
+    }
     return index;
 }
 
@@ -660,6 +673,116 @@ static int xattr_assign(KernelTmpStore *store, KernelTmpXattr *attr, uint32_t in
     return 0;
 }
 
+static KernelTmpXattr *xattr_find(KernelTmpStore *store, uint32_t index, const char *name) {
+    for (unsigned i = 0; store->nodes[index - 1].xattrs && i < KERNEL_TMPFS_XATTRS; ++i)
+        if (store->xattrs[i].node == index && !strcmp(name, store->xattrs[i].name)) return &store->xattrs[i];
+    return NULL;
+}
+
+static KernelTmpXattr *xattr_free(KernelTmpStore *store) {
+    for (unsigned i = 0; i < KERNEL_TMPFS_XATTRS; ++i)
+        if (!store->xattrs[i].node) return &store->xattrs[i];
+    return NULL;
+}
+
+// ---- POSIX ACLs (core/fs/posix_acl.h; refactor/15-credentials.md, section 26) -----------------
+//
+// A node's ACLs are its attributes system.posix_acl_access and system.posix_acl_default, kept in
+// the store's attribute table as kernel_acl_encode writes them, so a snapshot and every process
+// that shares the store see them as they see the node's mode. Under the lock, like the mode.
+
+// Node `index`'s ACL `name` into `out`: its entries, 0 when it has none.
+static unsigned acl_of(KernelTmpFs *fs, uint32_t index, const char *name, KernelAcl *out) {
+    const KernelTmpXattr *attr = xattr_find(fs->store, index, name);
+    out->count = 0;
+    if (attr && kernel_acl_decode(fs->store->xattr_values + attr->offset, attr->size, out)) out->count = 0;
+    return out->count;
+}
+
+// Keeps `acl` as node `index`'s `name`, or takes it away when it has no entries.
+static int acl_store(KernelTmpFs *fs, uint32_t index, const char *name, const KernelAcl *acl) {
+    KernelTmpXattr *attr = xattr_find(fs->store, index, name);
+    if (!acl->count) {
+        if (attr) xattr_erase(fs->store, attr);
+        return 0;
+    }
+    unsigned char value[KERNEL_ACL_MAX_BYTES];
+    size_t size = kernel_acl_encode(acl, value);
+    return xattr_assign(fs->store, attr ? attr : xattr_free(fs->store), index, name, value, size);
+}
+
+// posix_acl_create: a new node's access ACL and permissions from directory `dir`'s default ACL,
+// which a directory also inherits as its own; without one, the permissions lose `umask`.
+static int acl_inherit(KernelTmpFs *fs, uint32_t index, uint32_t dir, uint32_t umask) {
+    Node *node = node_at(fs, index);
+    if (is_type(node, MODE_LINK)) return 0;
+    KernelAcl inherited, access;
+    if (!dir || !acl_of(fs, dir, KERNEL_ACL_DEFAULT, &inherited)) {
+        node->mode &= ~(umask & 0777);
+        return 0;
+    }
+    int error = is_directory(node) ? acl_store(fs, index, KERNEL_ACL_DEFAULT, &inherited) : 0;
+    uint32_t mode = node->mode;
+    if (!error && kernel_acl_create(&inherited, &mode, &access)) error = acl_store(fs, index, KERNEL_ACL_ACCESS, &access);
+    node->mode = mode;
+    return error;
+}
+
+// posix_acl_chmod: a change of node `index`'s permissions changes its access ACL with them.
+static void acl_chmod(KernelTmpFs *fs, uint32_t index) {
+    KernelAcl acl;
+    if (!acl_of(fs, index, KERNEL_ACL_ACCESS, &acl)) return;
+    kernel_acl_chmod(&acl, node_at(fs, index)->mode);
+    (void)acl_store(fs, index, KERNEL_ACL_ACCESS, &acl); // the same size: it has its room
+}
+
+// The permission node `index` gives the calling thread for `access` (KERNEL_MAY_*), its access ACL
+// included (generic_permission).
+static int node_permission(KernelTmpFs *fs, uint32_t index, unsigned access) {
+    const KernelCredentials *cred = kernel_cred_current();
+    if (!cred) return 0;
+    const Node *node = node_at(fs, index);
+    KernelAcl acl;
+    (void)acl_of(fs, index, KERNEL_ACL_ACCESS, &acl);
+    return kernel_cred_permission_acl(cred, node->mode, node->uid, node->gid, &acl, access);
+}
+
+// get, set and remove of an ACL attribute (vfs_get_acl, vfs_set_acl, vfs_remove_acl and
+// simple_set_acl): no permission of the file's is asked to read one; to change one the caller
+// must own the file or have CAP_FOWNER; an access ACL that says no more than a mode is the mode.
+static int64_t acl_xattr(KernelTmpFs *fs, uint32_t index, KernelXattrOperation op, const char *name, void *value,
+                         size_t size) {
+    KernelTmpStore *store = fs->store;
+    Node *node = node_at(fs, index);
+    if (is_type(node, MODE_LINK)) return -LINUX_EOPNOTSUPP;
+    int access = kernel_acl_kind(name) == 1;
+    if (op == KXATTR_GET) {
+        const KernelTmpXattr *attr = xattr_find(store, index, name);
+        if (!attr) return -LINUX_ENODATA;
+        if (size && size < attr->size) return -LINUX_ERANGE;
+        if (size) memcpy(value, store->xattr_values + attr->offset, attr->size);
+        return attr->size;
+    }
+    KernelAcl acl = {0};
+    int error = op == KXATTR_SET ? kernel_acl_decode(value, size, &acl) : 0;
+    if (error) return error;
+    if (!access && !is_directory(node)) return acl.count ? -LINUX_EACCES : 0;
+    const KernelCredentials *cred = kernel_cred_current();
+    if (cred && !kernel_cred_owns(cred, node->uid)) return -LINUX_EPERM;
+    if (acl.count && (error = kernel_acl_valid(&acl))) return error;
+    uint32_t mode = node->mode;
+    if (access) {
+        // posix_acl_update_mode
+        if (acl.count && !kernel_acl_equiv_mode(&acl, &mode)) acl.count = 0;
+        if (cred && !kernel_cred_in_group(cred, node->gid) && !kernel_cred_capable(cred, KERNEL_CAP_FSETID))
+            mode &= ~02000u; // S_ISGID
+    }
+    if ((error = acl_store(fs, index, name, &acl))) return error;
+    node->mode = mode;
+    node->ctime = now();
+    return 0;
+}
+
 static int64_t xattr_node(KernelTmpFs *fs, uint32_t index, KernelXattrOperation op,
                           const char *name, void *value, size_t size, unsigned flags) {
     KernelTmpStore *store = fs->store;
@@ -680,19 +803,25 @@ static int64_t xattr_node(KernelTmpFs *fs, uint32_t index, KernelXattrOperation 
         }
         return (int64_t)total;
     }
+    if (kernel_acl_kind(name)) return acl_xattr(fs, index, op, name, value, size);
+    // xattr_permission: only a user attribute asks the file's permission; the VFS leaves trusted.*
+    // to CAP_SYS_ADMIN and security.* to the file system.
+    int error = 0;
     if (!strncmp(name, "user.", 5) && name[5]) {
         if (!is_type(node, MODE_REGULAR) && !is_directory(node)) return write ? -LINUX_EPERM : -LINUX_ENODATA;
         if (write && is_directory(node) && (node->mode & 01000) && cred && cred->fsuid != node->uid &&
             !kernel_cred_capable(cred, KERNEL_CAP_FOWNER)) return -LINUX_EPERM;
+        error = node_permission(fs, index, write ? KERNEL_MAY_WRITE : KERNEL_MAY_READ);
     } else if (!strncmp(name, "trusted.", 8) && name[8]) {
         if (!privileged) return write ? -LINUX_EPERM : -LINUX_ENODATA;
+    } else if (!strcmp(name, KERNEL_FCAPS_XATTR)) {
+        // Checked and converted where the call is (core/fd/sys_file.c); kept as given.
     } else if (!strcmp(name, "security.selinux")) {
         // Without an LSM these labels are inode metadata. No policy decisions use their contents.
         if (write && !privileged) return -LINUX_EPERM;
     } else {
         return -LINUX_EOPNOTSUPP;
     }
-    int error = kernel_cred_permission(cred, node->mode, node->uid, node->gid, write ? KERNEL_ACCESS_WRITE : KERNEL_ACCESS_READ);
     if (error) return error;
     KernelTmpXattr *attr = NULL, *free_slot = NULL;
     for (unsigned i = 0; i < KERNEL_TMPFS_XATTRS; ++i) {
@@ -910,8 +1039,11 @@ static uint32_t directory(const KernelTmpFs *fs, KernelFsNode handle) {
     return node->mount == fs->mount + 1 && node->generation == (uint32_t)(handle.handle >> 32) ? index : 0;
 }
 
+// The handle is 64 bits on every host (KernelFsNode): never through uintptr_t, which on a 32-bit
+// one (wasm32) would drop the generation, and a directory whose node was used before (a removed
+// file's) would then lead nowhere.
 static KernelFsNode handle_of_node(const KernelTmpFs *fs, uint32_t index) {
-    return (KernelFsNode){.handle = (uintptr_t)((uint64_t)node_at(fs, index)->generation << 32 | index)};
+    return (KernelFsNode){.handle = (uint64_t)node_at(fs, index)->generation << 32 | index};
 }
 
 // ---- Lookup -----------------------------------------------------------------------------------
@@ -1037,6 +1169,8 @@ static void fill_stat(KernelTmpFs *fs, uint32_t index, KernelStat *out) {
         out->nlink = node->links;
         out->size = (int64_t)node->size;
     }
+    if (is_device(node)) kernel_stat_set_rdev(out, node->rdev_major, node->rdev_minor);
+    if (node->xattrs && xattr_find(fs->store, index, KERNEL_ACL_ACCESS)) out->file_flags |= KERNEL_FILE_ACL;
     out->blksize = 4096;
     // The pages its object holds below its size, as Linux counts a sparse file's: the host's
     // answer, a guest's shared mapping's writes included.
@@ -1072,13 +1206,42 @@ static int set_mode(Node *node, uint32_t mode) {
     return 0;
 }
 
+// A write or a change of size by a caller without CAP_FSETID takes a regular file's privileges
+// (kernel_mode_without_privs), in the same change, under the lock chmod takes: Linux's
+// file_remove_privs and ATTR_KILL_SUID. Under the lock, from the guest's calls only (file_pwrite,
+// file_write, file_ftruncate, an O_TRUNC open): a file core/ fills for itself (kernfs text, a restored unlinked
+// file) keeps its mode.
+// The file capabilities go too, whoever the caller (Linux's ATTR_KILL_PRIV: security_inode_killpriv),
+// as they do with a chown of anything but a directory (set_owner).
+static void remove_fcaps(KernelTmpFs *fs, uint32_t index) {
+    if (!node_at(fs, index)->xattrs) return;
+    for (unsigned i = 0; i < KERNEL_TMPFS_XATTRS; ++i) {
+        KernelTmpXattr *attr = &fs->store->xattrs[i];
+        if (attr->node == index && !strcmp(attr->name, KERNEL_FCAPS_XATTR)) {
+            xattr_erase(fs->store, attr);
+            return;
+        }
+    }
+}
+
+static void remove_privs(KernelTmpFs *fs, uint32_t index) {
+    Node *node = node_at(fs, index);
+    const KernelCredentials *cred = kernel_cred_current();
+    if (!is_type(node, MODE_REGULAR) || !cred) return;
+    remove_fcaps(fs, index);
+    uint32_t mode = kernel_mode_without_privs(node->mode);
+    if (mode != (node->mode & 07777) && !kernel_cred_capable(cred, KERNEL_CAP_FSETID)) (void)set_mode(node, mode);
+}
+
 static void set_times(Node *node, const KernelTimespec times[2]) {
     if (times[0].nsec != KERNEL_UTIME_OMIT) node->atime = times[0];
     if (times[1].nsec != KERNEL_UTIME_OMIT) node->mtime = times[1];
     node->ctime = now();
 }
 
-static void set_owner(Node *node, uint32_t uid, uint32_t gid, uint32_t mode) {
+static void set_owner(KernelTmpFs *fs, uint32_t index, uint32_t uid, uint32_t gid, uint32_t mode) {
+    Node *node = node_at(fs, index);
+    if (!is_directory(node)) remove_fcaps(fs, index);
     node->uid = uid;
     node->gid = gid;
     node->mode = (node->mode & MODE_TYPE) | (mode & 07777);
@@ -1125,8 +1288,17 @@ static int fifo_inode_chmod(Instance *instance, KernelObjectId id, uint32_t mode
     return error;
 }
 
+static int fifo_inode_chown(Instance *instance, KernelObjectId id, uint32_t uid, uint32_t gid, uint32_t mode) {
+    KernelTmpFs fs = fifo_store_view(instance);
+    lock(&fs);
+    uint32_t node = fifo_inode_locked(&fs, id);
+    if (node) set_owner(&fs, node, uid, gid, mode);
+    unlock(&fs);
+    return node ? 0 : -LINUX_ESTALE;
+}
+
 const KernelFifoInodeOps kernel_tmpfs_fifo_inodes = {
-    .stat = fifo_inode_stat, .statfs = fifo_inode_statfs, .chmod = fifo_inode_chmod,
+    .stat = fifo_inode_stat, .statfs = fifo_inode_statfs, .chmod = fifo_inode_chmod, .chown = fifo_inode_chown,
 };
 
 // ---- Open files -------------------------------------------------------------------------------
@@ -1205,6 +1377,7 @@ static int64_t file_pwrite(void *object, const void *buffer, size_t length, int6
     if (offset < 0) return -LINUX_EINVAL;
     lock(file->fs);
     int64_t result = file_pwrite_locked(file, buffer, length, offset);
+    if (result > 0) remove_privs(file->fs, file->node);
     unlock(file->fs);
     return result;
 }
@@ -1230,7 +1403,10 @@ static int64_t file_write(void *object, const void *buffer, size_t length, unsig
     KernelTmpFileState *state = file_state(file);
     int64_t position = (state->flags & KOPEN_APPEND) ? (int64_t)node_at(file->fs, file->node)->size : state->offset;
     int64_t count = file_pwrite_locked(file, buffer, length, position);
-    if (count > 0) state->offset = position + count;
+    if (count > 0) {
+        state->offset = position + count;
+        remove_privs(file->fs, file->node);
+    }
     unlock(file->fs);
     return count;
 }
@@ -1343,6 +1519,7 @@ static int file_ftruncate(void *object, int64_t length) {
                 : (((uint64_t)length < node->size && (node->seals & SEAL_SHRINK)) ||
                    ((uint64_t)length > node->size && (node->seals & SEAL_GROW))) ? -LINUX_EPERM
                 : resize(file->fs, file->node, (uint64_t)length);
+    if (!error && !shm) remove_privs(file->fs, file->node);
     if (!error) changed(node);
     unlock(file->fs);
     return error;
@@ -1384,6 +1561,7 @@ static int file_chmod(void *object, uint32_t mode) {
     lock(fs);
     Node *node = node_at(fs, file->node);
     int error = node_mount(fs, node)->flags & KERNEL_MOUNT_READ_ONLY ? -LINUX_EROFS : set_mode(node, mode);
+    if (!error) acl_chmod(fs, file->node);
     unlock(fs);
     return error;
 }
@@ -1392,7 +1570,7 @@ static int file_chown(void *object, uint32_t uid, uint32_t gid, uint32_t mode) {
     TmpFile *file = object;
     if (is_darwin_shm(file->fs)) return -LINUX_EINVAL;
     lock(file->fs);
-    set_owner(node_at(file->fs, file->node), uid, gid, mode);
+    set_owner(file->fs, file->node, uid, gid, mode);
     unlock(file->fs);
     return 0;
 }
@@ -1414,10 +1592,13 @@ static int file_get_flags(void *object) {
     return (int)flags;
 }
 
+// F_SETFL: what it can change, as Linux's setfl; the rest stays as the open left it.
 static int file_set_flags(void *object, unsigned flags) {
     TmpFile *file = object;
+    const unsigned settable = KOPEN_NONBLOCK | KOPEN_APPEND | KOPEN_NOATIME;
     lock(file->fs);
-    file_state(file)->flags = file->access_flags | (flags & (KOPEN_NONBLOCK | KOPEN_APPEND));
+    KernelTmpFileState *state = file_state(file);
+    state->flags = file->access_flags | (state->flags & ~settable) | (flags & settable);
     unlock(file->fs);
     return 0;
 }
@@ -1802,6 +1983,8 @@ enum {
     ASHMEM_SET_PROT = 0x40087705, ASHMEM_GET_PROT = 0x7706,
     ASHMEM_PIN = 0x40087707, ASHMEM_UNPIN = 0x40087708,
     ASHMEM_GET_PIN_STATUS = 0x7709, ASHMEM_PURGE = 0x770a,
+    // A 32-bit process's numbers for the two whose size is a long (Linux's compat_ashmem_ioctl).
+    ASHMEM_SET_SIZE_COMPAT = 0x40047703, ASHMEM_SET_PROT_COMPAT = 0x40047705,
 };
 
 void kernel_ashmem_stat(KernelStat *out) {
@@ -1886,6 +2069,9 @@ int64_t kernel_ashmem_ioctl(const GuestFdResource *resource, const GuestMemory *
                             uint32_t request, uint64_t argument) {
     TmpFile *file = resource->metadata;
     KernelTmpFs *fs = file->fs;
+    if (kernel_compat_call(kernel_current))
+        request = request == ASHMEM_SET_SIZE_COMPAT ? ASHMEM_SET_SIZE
+                : request == ASHMEM_SET_PROT_COMPAT ? ASHMEM_SET_PROT : request;
     // Guest memory is copied before the lock is taken and after it is let go, never under it: a page
     // of a shared mapping of a tmpfs file may be one that is held only once touched, whose fault
     // takes this lock (kernel_tmpfs_touch).
@@ -1981,6 +2167,7 @@ static const KernelFileOps file_ops = {
     .lseek = file_lseek,
     .getdents = file_getdents,
     .ftruncate = file_ftruncate,
+    .removes_privs = 1,
     .get_flags = file_get_flags,
     .reopen = file_reopen,
     .set_flags = file_set_flags,
@@ -2134,7 +2321,7 @@ static int file_reopen(void *object, uint64_t flags, GuestFdResource *out) {
                 kernel_cred_permission(kernel_cred_current(), node->mode, node->uid, node->gid, access);
         if (!error && (flags & KOPEN_TRUNC)) {
             error = node->size && (node->seals & SEAL_SHRINK) ? -LINUX_EPERM : resize(fs, file->node, 0);
-            if (!error) changed(node);
+            if (!error) remove_privs(fs, file->node), changed(node); // do_truncate's ATTR_KILL_*
         }
         if (!error) {
             KernelOpened opened;
@@ -2228,8 +2415,11 @@ static int open_locked(KernelTmpFs *fs, KernelFsNode dir, const char *path, uint
         if (is_directory(node) && (access != KOPEN_RDONLY || create)) return -LINUX_EISDIR;
         if (is_type(node, MODE_SOCKET)) return -LINUX_ENXIO;
         if (is_type(node, MODE_FIFO)) return prepare_fifo_open(fs, index, entry, fifo);
+        // A device node opens its device's driver (init_special_inode); no block device has one.
+        if (is_type(node, MODE_CHARACTER)) return kernel_chrdev_open(node->rdev_major, node->rdev_minor, kflags, out);
+        if (is_type(node, MODE_BLOCK)) return -LINUX_ENXIO;
         if (truncates && (error = resize(fs, index, 0))) return error;
-        if (truncates) changed(node);
+        if (truncates) remove_privs(fs, index), changed(node); // do_truncate's ATTR_KILL_*
     }
     return file_new(fs, index, entry, kflags, out);
 }
@@ -2352,12 +2542,16 @@ done:
 // Makes a node of `mode` (type and permissions) named by the last component of `path`, a
 // symbolic link to `target` when it is one.
 static int make(KernelTmpFs *fs, KernelFsNode dir, const char *path, uint32_t mode, const char *target,
-                const KernelNewOwner *owner) {
+                uint64_t device, const KernelNewOwner *owner) {
     lock(fs);
     TmpLookup found;
     int error = lookup_new(fs, dir, path, &found);
     uint32_t index = error ? 0 : node_new(fs, fs->mount + 1, mode, found.dir, owner);
     if (!error && !index) error = -LINUX_ENOSPC;
+    if (!error && is_device(node_at(fs, index))) {
+        node_at(fs, index)->rdev_major = kernel_dev_major(device);
+        node_at(fs, index)->rdev_minor = kernel_dev_minor(device);
+    }
     if (!error && target && *target) {
         size_t length = strlen(target);
         unsigned char *view;
@@ -2372,19 +2566,19 @@ static int make(KernelTmpFs *fs, KernelFsNode dir, const char *path, uint32_t mo
 }
 
 static int tmpfs_mkdir(void *instance, KernelFsNode dir, const char *path, uint32_t mode, const KernelNewOwner *owner) {
-    return make(instance, dir, path, MODE_DIRECTORY | (mode & 01777), NULL, owner);
+    return make(instance, dir, path, MODE_DIRECTORY | (mode & 01777), NULL, 0, owner);
 }
 
 static int tmpfs_mknod(void *instance, KernelFsNode dir, const char *path, uint32_t mode, uint64_t device,
                  const KernelNewOwner *owner) {
-    (void)device;
     uint32_t type = mode & MODE_TYPE;
-    if (type != MODE_FIFO && type != MODE_SOCKET && type != MODE_REGULAR) return -LINUX_EPERM;
-    return make(instance, dir, path, type | (mode & 07777), NULL, owner);
+    if (type != MODE_FIFO && type != MODE_SOCKET && type != MODE_REGULAR && type != MODE_CHARACTER && type != MODE_BLOCK)
+        return -LINUX_EPERM;
+    return make(instance, dir, path, type | (mode & 07777), NULL, device, owner);
 }
 
 static int tmpfs_symlink(void *instance, const char *target, KernelFsNode dir, const char *path, const KernelNewOwner *owner) {
-    return make(instance, dir, path, MODE_LINK | 0777, target, owner);
+    return make(instance, dir, path, MODE_LINK | 0777, target, 0, owner);
 }
 
 static int tmpfs_unlink(void *instance, KernelFsNode dir, const char *path, int remove_directory) {
@@ -2508,6 +2702,7 @@ static int tmpfs_chmod(void *instance, KernelFsNode dir, const char *path, uint3
     // Linux has no mode for a symbolic link to change.
     if (!error && is_type(node_at(fs, found.node), MODE_LINK)) error = -LINUX_EOPNOTSUPP;
     if (!error) error = set_mode(node_at(fs, found.node), mode);
+    if (!error) acl_chmod(fs, found.node);
     unlock(fs);
     return error;
 }
@@ -2520,7 +2715,7 @@ static int tmpfs_chown(void *instance, KernelFsNode dir, const char *path, uint3
     int error = lookup(fs, dir, path, !nofollow, &found);
     if (!error) {
         Node *node = node_at(fs, found.node);
-        set_owner(node, uid, gid, is_type(node, MODE_LINK) ? 0777 : mode);
+        set_owner(fs, found.node, uid, gid, is_type(node, MODE_LINK) ? 0777 : mode);
     }
     unlock(fs);
     return error;
@@ -2617,6 +2812,11 @@ static int tmpfs_node_of(void *instance, const GuestFdResource *resource, Kernel
 
 static void tmpfs_node_release(void *instance, KernelFsNode node) { (void)instance, (void)node; }
 
+// A file of this tmpfs, however it came to the process: opened here, or received from another
+// process through the instance's view of the store (kernel_tmpfs_adopt_description), which no
+// mount of this process opened (GuestFdResource.mount_id).
+static int tmpfs_owns(void *instance, const GuestFdResource *resource) { return own_file(instance, resource) != NULL; }
+
 // A tmpfs is what its store's mount of its name holds, which a snapshot saves (kernel_tmpfs_snapshot_save):
 // its kind and name are what the restoring worker must mount at the same place.
 static int tmpfs_snapshot(void *instance, KernelFsSnapshot *out) {
@@ -2657,6 +2857,7 @@ static int tmpfs_removexattr(void *fs, KernelFsNode dir, const char *path, int n
 
 const KernelFsOps kernel_tmpfs_ops = {
     .concurrent = 1,
+    .posix_acl = 1,
     .open = tmpfs_open,
     .open_exclusive = tmpfs_open,
     .stat = tmpfs_stat,
@@ -2680,6 +2881,7 @@ const KernelFsOps kernel_tmpfs_ops = {
     .lookup = tmpfs_lookup,
     .cache_policy = tmpfs_cache_policy,
     .node_of = tmpfs_node_of,
+    .owns = tmpfs_owns,
     .node_release = tmpfs_node_release,
     .describe_file = tmpfs_describe_file,
     .tmpfile = tmpfs_tmpfile,
@@ -2887,7 +3089,8 @@ static int tmp_type_busy(Instance *instance, const KernelMountRecord *record) {
 }
 
 static int tmp_type_attach(Instance *instance, const KernelMountRecord *record, void **out,
-                           const KernelFsOps **ops, KernelFsNode *root) {
+                           const KernelFsOps **ops, KernelFsNode *root, const struct KernelFiles *files) {
+    (void)files;
     KernelTmpFs view = {.store = instance->tmpfs, .table = instance->processes, .instance = instance};
     lock(&view);
     int error = -LINUX_ESTALE;
@@ -2925,7 +3128,7 @@ int kernel_tmpfs_bind(KernelTmpFs *fs, KernelFsNode start, const char *path, uin
 int kernel_tmpfs_attach_bind(Instance *instance, uint32_t slot, uint64_t handle, void **out, KernelFsNode *root) {
     if (slot >= KERNEL_TMPFS_MOUNTS) return -LINUX_ESTALE;
     KernelTmpFs view = {.store = instance->tmpfs, .table = instance->processes, .instance = instance, .mount = slot};
-    KernelFsNode node = {.handle = (uintptr_t)handle};
+    KernelFsNode node = {.handle = handle};
     lock(&view);
     uint32_t inode = directory(&view, node);
     if (inode) {
@@ -2958,7 +3161,7 @@ void kernel_tmpfs_bind_reference(void *object, KernelFsNode root, int retain) {
 
 void kernel_tmpfs_release_bind(Instance *instance, uint32_t slot, uint64_t handle) {
     KernelTmpFs view = {.store = instance->tmpfs, .table = instance->processes, .instance = instance, .mount = slot};
-    kernel_tmpfs_bind_reference(&view, (KernelFsNode){.handle = (uintptr_t)handle}, 0);
+    kernel_tmpfs_bind_reference(&view, (KernelFsNode){.handle = handle}, 0);
 }
 
 static int tmp_type_keep_detached(void *object, KernelFsNode root) {
@@ -3143,7 +3346,9 @@ int kernel_tmpfs_text_create(Instance *instance, const void *text, size_t size, 
     if (file && !error) {
         // The text is in it: the file is the one the caller had, its access and position.
         node_at(fs, file->node)->seals |= SEAL_WRITE | SEAL_GROW | SEAL_SHRINK;
-        file->access_flags = flags & (KOPEN_ACCMODE | KOPEN_PATH);
+        // O_DIRECTORY stays, as in file_new: F_SETFL keeps what access_flags holds, and a shared
+        // directory's text (kernel_text_share_directory) answers its F_GETFL.
+        file->access_flags = flags & (KOPEN_ACCMODE | KOPEN_DIRECTORY | KOPEN_PATH);
         file->state.flags = flags;
         file->state.offset = offset;
         error = promote_file(file);
@@ -3155,6 +3360,67 @@ int kernel_tmpfs_text_create(Instance *instance, const void *text, size_t size, 
     if (error) return error;
     *out = resource;
     return 1;
+}
+
+// A write of a text's bytes from `at`, under the lock: its seals are against the guest, which never
+// holds it; its size stays.
+static int text_write_locked(TmpFile *file, size_t at, const void *bytes, size_t size) {
+    Node *node = node_at(file->fs, file->node);
+    if (!node->memfd || at > node->size || size > node->size - at) return -LINUX_EINVAL;
+    unsigned seals = node->seals;
+    node->seals &= ~(unsigned)(SEAL_WRITE | SEAL_FUTURE_WRITE);
+    int64_t written = file_pwrite_locked(file, bytes, size, (int64_t)at);
+    node->seals = seals;
+    return written < 0 ? (int)written : 0;
+}
+
+int kernel_tmpfs_text_write(const GuestFdResource *resource, size_t at, const void *text, size_t size) {
+    if (resource->ops != &file_ops) return -LINUX_EINVAL;
+    TmpFile *file = resource->metadata;
+    lock(file->fs);
+    int error = text_write_locked(file, at, text, size);
+    unlock(file->fs);
+    return error;
+}
+
+// The count at byte `at` of the text, under the lock.
+static int text_count_locked(TmpFile *file, size_t at, uint64_t *count) {
+    int64_t read = file_pread_locked(file, count, sizeof(*count), (int64_t)at);
+    return read == (int64_t)sizeof(*count) ? 0 : read < 0 ? (int)read : -LINUX_EINVAL;
+}
+
+int kernel_tmpfs_text_mark(const GuestFdResource *resource, size_t at, int64_t *offset, uint64_t *count) {
+    if (resource->ops != &file_ops) return -LINUX_EINVAL;
+    TmpFile *file = resource->metadata;
+    lock(file->fs);
+    int error = text_count_locked(file, at, count);
+    *offset = file_state(file)->offset;
+    unlock(file->fs);
+    return error;
+}
+
+int kernel_tmpfs_text_move(const GuestFdResource *resource, size_t at, int64_t *offset, uint64_t *count, int64_t next) {
+    if (resource->ops != &file_ops || next < 0) return -LINUX_EINVAL;
+    TmpFile *file = resource->metadata;
+    lock(file->fs);
+    KernelTmpFileState *state = file_state(file);
+    uint64_t now = 0; // read whole or not at all (text_count_locked)
+    int moved = text_count_locked(file, at, &now);
+    if (!moved) {
+        moved = state->offset == *offset && now == *count;
+        if (!moved) {
+            *offset = state->offset, *count = now;
+        } else if (*offset == 0) {
+            // A move from the start counts, in the same step: no two holders' moves both do.
+            ++now;
+            moved = text_write_locked(file, at, &now, sizeof(now));
+            if (!moved) state->offset = next, *count = now, moved = 1;
+        } else {
+            state->offset = next;
+        }
+    }
+    unlock(file->fs);
+    return moved;
 }
 
 int kernel_tmpfs_unlinked_create(Instance *instance, const void *bytes, size_t size, uint32_t mode,
@@ -3423,7 +3689,10 @@ static int put_node(KernelTmpFs *fs, SnapshotWriter *out, uint32_t index) {
     put_time(out, node->atime);
     put_time(out, node->mtime);
     put_time(out, node->ctime);
-    snapshot_put_u64(out, is_type(node, MODE_REGULAR) || is_type(node, MODE_LINK) ? node->size : 0);
+    // The size of a file or a link; a device node's number (major high, minor low); 0 otherwise.
+    snapshot_put_u64(out, is_type(node, MODE_REGULAR) || is_type(node, MODE_LINK) ? node->size
+                          : is_device(node) ? (uint64_t)node->rdev_major << 32 | node->rdev_minor
+                                            : 0);
     if (node->memfd) {
         snapshot_put_u32(out, node->seals);
         snapshot_put_string(out, entry_at(fs, node->entry)->name);
@@ -3635,6 +3904,10 @@ static int restore_locked(KernelTmpFs *fs, SnapshotReader *in) {
         node->gid = gid;
         node->ino = ino;
         if (ino > fs->store->next_ino) fs->store->next_ino = ino;
+        if (is_device(node)) {
+            node->rdev_major = (uint32_t)(size >> 32);
+            node->rdev_minor = (uint32_t)size;
+        }
         if (xattrs) error = restore_xattrs(fs, in, index);
         if (!error && (is_type(node, MODE_REGULAR) || is_type(node, MODE_LINK)))
             error = restore_contents(fs, index, size, in);

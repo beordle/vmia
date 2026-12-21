@@ -130,7 +130,8 @@ int main(void) {
     int messages = read_dump(route);
     CHECK(messages >= 2);
     char byte;
-    CHECK_EQ(at(route)->ops->read(at(route)->metadata, &byte, 1, 0), -LINUX_EAGAIN);
+    // Empty: a nonblocking read is EAGAIN (a blocking one waits, as Linux's).
+    CHECK_EQ(at(route)->ops->read(at(route)->metadata, &byte, 1, KOPEN_NONBLOCK), -LINUX_EAGAIN);
 
     // Ports are unique per protocol: a second socket gets another; a taken one is refused; a bound
     // socket keeps its port.

@@ -9,7 +9,8 @@
 #include "core/fd/fd_table.h"
 #include "core/fd/fd_events.h"
 
-// A region's permissions. Recorded in snapshots (core/snapshot/snapshot.h, SNAPSHOT_REGION): never renumber them.
+// A region's permissions. Recorded in snapshots (core/snapshot/snapshot.h, SNAPSHOT_REGION), but
+// GUEST_FILE_PAGES: never renumber them.
 enum { GUEST_EXEC = 1, GUEST_WRITE = 2, GUEST_READ = 4 };
 // GUEST_SHARED: a shared mapping (MAP_SHARED), which takes the whole granules it touches (core/mm/mm.h).
 // GUEST_LOCKED: locked memory (MAP_LOCKED, mlock, mlockall; Linux's VM_LOCKED), which
@@ -25,6 +26,11 @@ enum {
     GUEST_MAY_NOT_SHIFT = 12,   // shifted GUEST_READ/WRITE/EXEC that mprotect cannot add
     GUEST_IMAGE_COPY = 32768,   // shared, immutable image bytes with no external backing to reopen
     GUEST_PERMANENT = 65536,    // permanent kernel-owned mapping (commpage/vDSO): immutable and non-unmappable
+    // A private mapping the host maps from the file itself (MmSource.host_file, no copy of its bytes),
+    // on a host whose MmHost.move grows such a mapping in the file (MmHost.move_grows_files): what
+    // mremap's growth adds reads the file already (core/mm/mm.c, fill_grown). Core's own: never
+    // written to a snapshot, never read from one (a restored mapping is the restore's own).
+    GUEST_FILE_PAGES = 131072,
 };
 
 // Guest file identity and byte position at the start of a VMA. Independent of the
@@ -33,9 +39,12 @@ typedef struct {
     GuestFileDescription *file;
     uint64_t offset, dev, ino;
     // Where `file` ends now (its size), UINT64_MAX when it cannot say: what the file layer that made
-    // the mapping (mm_file_mapping) gives, so that guest memory's checks stop a shared mapping at the
-    // end of its file without knowing files (guest_memory.c, within_file). NULL with no file.
+    // the mapping (mm_file_mapping) gives, so that guest memory's checks stop a mapping at the end of
+    // its file without knowing files (guest_memory.c, within_file). NULL with no file.
     uint64_t (*end)(const GuestFileDescription *file);
+    // Its size when it was mapped: below it, a private mapping's pages were the file's, and a copy
+    // from them asks `end` nothing.
+    uint64_t mapped_size;
 } GuestMapping;
 
 typedef struct {
@@ -64,6 +73,17 @@ struct KernelObjects;
 struct ExecHooks;
 struct SnapshotLazy;
 
+// What Linux's mm_struct keeps of the program its loader started, for /proc/PID: where its
+// argument and environment strings lie on its stack (arg_start .. arg_end, env_start .. env_end,
+// what /proc/PID/environ reads), and the auxiliary vector it was given, AT_NULL included (saved_auxv,
+// what /proc/PID/auxv reads). A fork child has its parent's; a new program its own; none before.
+enum { GUEST_SAVED_AUXV_WORDS = 64 };
+typedef struct {
+    uint64_t arg_start, arg_end, env_start, env_end;
+    uint32_t auxv_words;
+    uint64_t auxv[GUEST_SAVED_AUXV_WORDS];
+} GuestProgramLayout;
+
 typedef struct GuestMemory {
     // The instance's objects (core/instance/object.h), which the shared mappings of this memory hold; NULL
     // where the instance keeps none: its mappings then name no object.
@@ -73,6 +93,7 @@ typedef struct GuestMemory {
     GuestRegion stack;
     GuestAddress start_stack; // the stack pointer published at exec, for /proc/PID/stat
     uint64_t start_stack_size; // usable size established by the loader
+    GuestProgramLayout program; // set with start_stack
     size_t page_size;
     // Fixed-address ELF pages share one reserved host span at a different address.
     // Other mappings use the same address on both sides.
@@ -118,6 +139,17 @@ static inline const GuestRegion *guest_region_at(const GuestMemory *memory, size
 // Start with NULL. Do not keep a cursor across an edit.
 const GuestRegion *guest_region_next(const GuestMemory *memory, const GuestRegion *current);
 
+// The regions that meet [start, end), one after another: start with NULL, pass the last one back,
+// NULL when there are no more. Where MM keeps the regions ordered (every Linux and Windows worker)
+// they come in address order, the first found by a descent of the tree (or a binary search of the
+// flat list) and each next one in a step, so a range costs its own regions and a logarithm, not the
+// whole list; an unordered list (some Darwin and wasm32 spaces) is walked whole. Under the MM
+// lock, as guest_region_next; do not keep a cursor across an edit.
+const GuestRegion *guest_region_overlapping(const GuestMemory *memory, uint64_t start, uint64_t end,
+                                            const GuestRegion *current);
+// The region that holds `address`, or NULL (guest_region_overlapping of its byte).
+const GuestRegion *guest_region_find(const GuestMemory *memory, uint64_t address);
+
 // VMA counts, not process holds. An inherited writable view must
 // satisfy both conditions on the same mapping.
 typedef struct {
@@ -132,6 +164,11 @@ int guest_next_object(const GuestMemory *memory, size_t *cursor, GuestObjectRefs
 // Legacy bulk loaders can request a writable flat table with room to append.
 void guest_regions_dispose(GuestMemory *memory);
 void guest_regions_copy(const GuestMemory *memory, GuestRegion *out);
+// Linux's total_vm and locked_vm: the bytes mapped, the main thread's stack included, and of them
+// those GUEST_LOCKED. A tree keeps both as sums of its subtrees (MmGapNode), so either costs no
+// walk there; a flat list (short, or a loader's) is summed.
+uint64_t guest_total_vm(const GuestMemory *memory);
+uint64_t guest_locked_vm(const GuestMemory *memory);
 GuestRegion *guest_regions_reserve(GuestMemory *memory, size_t capacity);
 
 typedef struct GuestSwapOps {
@@ -141,6 +178,7 @@ typedef struct GuestSwapOps {
 } GuestSwapOps;
 
 typedef struct {
+    GuestMachine machine; // the file's e_machine: GUEST_I386 for an ELFCLASS32 IA-32 file
     GuestAddress entry;
     GuestAddress phdr;
     uint64_t load_alignment;
@@ -189,6 +227,9 @@ int guest_initial_stack_in(GuestMemory *memory, const ElfImage *image,
 typedef struct {
     uint64_t number;
     uint64_t args[6];
+    // GUEST_I386 for an IA-32 system call (int $0x80), whose number and arguments are IA-32's
+    // (refactor/57-ia32.md); 0 for one of the process's own ABI.
+    GuestMachine abi;
     // The guest's registers, where the engine hands them over for the call (abi/guest_abi.h):
     // what the call returns, restarts and signal delivery change there. NULL otherwise.
     struct GuestContext *regs;
@@ -321,9 +362,19 @@ void guest_memory_fill(const GuestMemory *memory, uint64_t address, int byte, si
 // near the last one again and again (an engine translating code, block after block of one library)
 // and keeps *index between calls. 1 with *index the region's, or 0 when no region covers it.
 int guest_memory_region_near(const GuestMemory *memory, uint64_t address, size_t *index);
+// What a page fault at `address` finds there, as Linux tells the guest: -1 when no mapping covers
+// it (SEGV_MAPERR), else the mapping's GUEST_READ, GUEST_WRITE and GUEST_EXEC bits (SEGV_ACCERR;
+// 0 for PROT_NONE). An engine's instruction fetch that runs into memory the guest cannot execute
+// asks it for the signal (arch/x86_64/cpu_state.h, x86_cpu_fetch_fault).
+int guest_memory_access_at(const GuestMemory *memory, uint64_t address);
 // `size` bytes from or to guest memory, all of them readable or writable. 0 or -EFAULT.
 int guest_copy_in(const GuestMemory *memory, uint64_t address, void *out, size_t size);
 int guest_copy_out(const GuestMemory *memory, uint64_t address, const void *data, size_t size);
+// An extensible structure (clone3's, openat2's, sched_setattr's) of `size` bytes the guest gave,
+// into `out` of `known` bytes, as Linux's copy_struct_from_user: a shorter one is zero past its
+// end; of a longer one, what the kernel does not know must be zero (else -E2BIG). The bounds of
+// `size` are the system call's. 0, -EFAULT or -E2BIG.
+int guest_copy_struct_in(const GuestMemory *memory, uint64_t address, uint64_t size, void *out, size_t known);
 // Copy the writable prefix under the process lock, informing the execution backend of each write.
 size_t guest_copy_out_prefix(const GuestMemory *memory, GuestAddress start, const void *data, size_t size);
 // Whether the host may store into writable guest memory as it is, without the execution backend's
@@ -335,8 +386,9 @@ int guest_memory_plain_stores(const GuestMemory *memory);
 // region. For an engine that shares the code of images (refactor/27-shared-translations.md).
 int guest_region_image(const GuestMemory *memory, const GuestRegion *region, uint64_t key[2]);
 int guest_copy_string(const GuestMemory *memory, uint64_t address, char *out, size_t capacity);
-int guest_copy_string_vector(const GuestMemory *memory, uint64_t address, char **vector, size_t slots,
-                             char **cursor, size_t *remaining, size_t *count);
+// A NULL-terminated vector of `pointer_bytes`-wide pointers (8, or IA-32's 4) to strings.
+int guest_copy_string_vector(const GuestMemory *memory, uint64_t address, size_t pointer_bytes, char **vector,
+                             size_t slots, char **cursor, size_t *remaining, size_t *count);
 // The categories of a --trace setting ("all", or a list of fs, net, mem, proc, sig, sync, sys, binder),
 // which the worker gives linux_trace_set_mask before any guest thread runs; no trace until then.
 unsigned linux_trace_parse(const char *setting);
@@ -359,5 +411,7 @@ GuestSyscallResult linux_trace_syscall(GuestMachine machine, const GuestSyscall 
 // thread next.
 GuestSyscallResult linux_aarch64_syscall(struct KernelTask *task, const GuestSyscall *call);
 GuestSyscallResult linux_x86_64_syscall(struct KernelTask *task, const GuestSyscall *call);
+// IA-32's int $0x80 in an x86-64 process that runs IA-32 code (GuestSyscall.abi GUEST_I386).
+GuestSyscallResult linux_ia32_syscall(struct KernelTask *task, const GuestSyscall *call);
 
 #endif

@@ -50,8 +50,20 @@ if [ -z "$node" ] || ! "$node" --version >/dev/null 2>&1; then
     printf '%s\n' 'ir_diff: no Node (NODE): built ir_wasm_diff.wasm, ran nothing'
     exit 0
 fi
-run() {
-    "$node" --no-warnings "$repo/tests/wasm/ir_wasm_diff.mjs" "$out/ir_wasm_diff.wasm" "$@"
+# Each run ends within a limit far above its time (tests/wasm/bounded.py, as tests/wasm/run.sh's runs):
+# one that has not ended by then is ended and fails by name.
+limit=1800
+run() { # mode seed cases [file]
+    rm -f "$out/.ended"
+    status=0
+    python3 "$repo/tests/wasm/bounded.py" "$limit" "$out/.ended" \
+        "$node" --no-warnings "$repo/tests/wasm/ir_wasm_diff.mjs" "$out/ir_wasm_diff.wasm" "$@" || status=$?
+    if [ -e "$out/.ended" ]; then
+        rm -f "$out/.ended"
+        printf 'ir_diff: %s, seed %s: did not end in %s s, ended\n' "$1" "$2" "$limit"
+        exit 1
+    fi
+    return "$status"
 }
 seed=1
 while [ "$seed" -le "$seeds" ]; do

@@ -11,7 +11,10 @@ typedef struct { int32_t value; } GuestPid;
 typedef struct { uint32_t value; } GuestUid;
 typedef struct { uint32_t value; } GuestGid;
 
-typedef enum { GUEST_ANY = 0, GUEST_X86_64 = 62, GUEST_AARCH64 = 183 } GuestMachine;
+// A guest's ELF machine (e_machine). GUEST_I386 is the ABI of a 32-bit x86 program, which runs on the
+// x86-64 guest CPU as Linux's IA-32 emulation runs one (refactor/57-ia32.md): a process of it has
+// the x86-64 machine (KernelProcess.machine) and the IA-32 ABI (KernelProcess.abi, guest_abi_ia32).
+typedef enum { GUEST_ANY = 0, GUEST_I386 = 3, GUEST_X86_64 = 62, GUEST_AARCH64 = 183 } GuestMachine;
 
 // A kernel object's number in its instance's object table (core/instance/object.h), the same in every
 // process: `index` names a record, `generation` the use of it. {0, 0}: no object.
@@ -29,6 +32,11 @@ enum {
     KERNEL_TCSETS = 0x5402u,
     KERNEL_TCSETSW = 0x5403u,
     KERNEL_TCSETSF = 0x5404u,
+    // The same with struct termios2 (its speeds after it): _IOR('T', 0x2A) and _IOW('T', 0x2B..0x2D).
+    KERNEL_TCGETS2 = 0x802c542au,
+    KERNEL_TCSETS2 = 0x402c542bu,
+    KERNEL_TCSETSW2 = 0x402c542cu,
+    KERNEL_TCSETSF2 = 0x402c542du,
     KERNEL_TCSBRK = 0x5409u,
     KERNEL_TCXONC = 0x540Au,
     KERNEL_TCFLSH = 0x540Bu,
@@ -63,6 +71,11 @@ enum {
     KERNEL_FIONCLEX = 0x5450u,
     KERNEL_FIOCLEX = 0x5451u,
     KERNEL_FIOASYNC = 0x5452u,
+    // A socket's owner, the process or group its SIGIO and SIGURG go to (Linux's sock_ioctl).
+    KERNEL_FIOSETOWN = 0x8901u,
+    KERNEL_SIOCSPGRP = 0x8902u,
+    KERNEL_FIOGETOWN = 0x8903u,
+    KERNEL_SIOCGPGRP = 0x8904u,
     KERNEL_TIOCGPTN = 0x80045430u,
     KERNEL_TIOCSPTLCK = 0x40045431u,
     KERNEL_TIOCGPKT = 0x80045438u,
@@ -201,7 +214,21 @@ typedef struct {
     uint64_t backing_dev, backing_ino;
 } KernelStat;
 
-enum { KERNEL_FILE_NOUNLINK = 1, KERNEL_FILE_DATAVAULT = 2, KERNEL_FILE_BACKING_ID = 4 };
+// KERNEL_FILE_ACL: the file has an access ACL, which its file system gives as the attribute
+// system.posix_acl_access (core/fs/posix_acl.h; kernel_fs_permission asks for it).
+enum { KERNEL_FILE_NOUNLINK = 1, KERNEL_FILE_DATAVAULT = 2, KERNEL_FILE_BACKING_ID = 4, KERNEL_FILE_ACL = 8 };
+
+// A device number as mknod(2) takes it, Linux's 32-bit encoding (new_decode_dev): 12 bits of
+// major, 20 of minor.
+static inline uint32_t kernel_dev_major(uint64_t dev) { return (uint32_t)((dev >> 8) & 0xfffu); }
+static inline uint32_t kernel_dev_minor(uint64_t dev) { return (uint32_t)((dev & 0xffu) | ((dev >> 12) & 0xfff00u)); }
+
+// The device a special file is: st_rdev (huge_encode_dev) and statx's pair.
+static inline void kernel_stat_set_rdev(KernelStat *out, uint32_t major, uint32_t minor) {
+    out->rdev_major = major;
+    out->rdev_minor = minor;
+    out->rdev = (uint64_t)(minor & 0xffu) | ((uint64_t)major << 8) | ((uint64_t)(minor & ~0xffu) << 12);
+}
 
 typedef struct {
     int64_t f_type;

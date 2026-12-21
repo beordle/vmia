@@ -63,6 +63,7 @@ static int64_t try_open(const char *path, int dir_required, uint64_t kflags, uin
     const KernelMount *mount = resolved.mount;
     error = mount->ops->open ? mount->ops->open(mount->fs, resolved.node, resolved.rest, kflags, mode, NULL, &opened)
                              : -LINUX_EPERM;
+    if (!error) kernel_path_stamp(&resolved, &opened.resource); // as the kernel's open does
     kernel_path_release(&resolved);
     return error ? error : kernel_files_install(files.table, &opened, kflags);
 }
@@ -227,7 +228,19 @@ static void check_procfs(GuestFdTable *table) {
     CHECK(length > 0);
     buffer[length > 0 ? length : 0] = 0;
     CHECK(strstr(buffer, "Name:\tapp\n") && strstr(buffer, "Pid:\t42\n"));
-    CHECK_EQ(try_open("/proc/self/status", 0, KOPEN_WRONLY, 0), -LINUX_EACCES);
+    // Root's 0444 file: CAP_DAC_OVERRIDE lets root open it for writing, as Linux does, and the
+    // write is EINVAL; another user's open is EACCES.
+    int writer = (int)try_open("/proc/self/status", 0, KOPEN_WRONLY, 0);
+    CHECK(writer >= 0);
+    CHECK_EQ(write_fd(table, writer, "x"), -LINUX_EINVAL);
+    guest_fd_close(table, writer);
+    {
+        KernelTask *self = kernel_current;
+        KernelTask user = {.process = self->process, .has_cred = 1, .cred = kernel_cred_make(1000, 1000)};
+        kernel_current = &user;
+        CHECK_EQ(try_open("/proc/self/status", 0, KOPEN_WRONLY, 0), -LINUX_EACCES);
+        kernel_current = self;
+    }
 
     int cmdline = (int)try_open("/proc/self/cmdline", 0, KOPEN_RDONLY, 0);
     CHECK_EQ(read_fd(table, cmdline, buffer, sizeof(buffer)), 9);
@@ -318,7 +331,7 @@ static void check_procfs_processes(KernelBuiltinMounts *vfs, GuestFdTable *table
     CHECK_EQ(kernel_ptable_add_process(&processes, 43, 42, 17, 0, 0, NULL), 43);
     char *argv[] = {"sleep", "30", NULL};
     CHECK_EQ(kernel_ptable_set_program(&processes, 43, "/bin/sleep", "/bin/busybox", 2, argv, NULL), 0);
-    int32_t thread = kernel_ptable_add_thread(&processes, 43, 0);
+    int32_t thread = kernel_ptable_add_thread(&processes, 43, 0, 0);
     CHECK(thread > 0);
     CHECK_EQ(kernel_ptable_add_process(&processes, 45, 42, 17, 0, 0, NULL), 45);
     kernel_ptable_exit(&processes, 45, 3 << 8);
@@ -348,12 +361,9 @@ static void check_procfs_processes(KernelBuiltinMounts *vfs, GuestFdTable *table
     CHECK(!strcmp(buffer, "sleep\n"));
     CHECK_EQ(try_readlink("/proc/43/exe", buffer, sizeof(buffer)), 12);
     CHECK(!memcmp(buffer, "/bin/busybox", 12));
-    // What lives in the other process's memory: EACCES, as for a process that is not dumpable.
-    read_path(table, "/proc/43/environ", buffer, sizeof(buffer), &error);
-    CHECK_EQ(error, -LINUX_EACCES);
-    read_path(table, "/proc/43/maps", buffer, sizeof(buffer), &error);
-    CHECK_EQ(error, -LINUX_EACCES);
-    CHECK_EQ(try_readlink("/proc/43/cwd", buffer, sizeof(buffer)), -LINUX_EACCES);
+    // What lives in the other process's memory and file table that process renders itself, asked
+    // through its relay (kernel_remote_proc_file): there is none here (gVisor's proc_test covers
+    // it, check U). Before asking, ptrace's READ_FSCREDS check, below for another user.
     // Its descriptors are shown to a process ptrace lets look (READ_FSCREDS), by asking it; not to
     // another user's process without CAP_SYS_PTRACE (check L's proc-other-fd lists a live one's).
     KernelCredentials other_user = kernel_cred_make(4000, 4000);
@@ -363,6 +373,11 @@ static void check_procfs_processes(KernelBuiltinMounts *vfs, GuestFdTable *table
     kernel_current = &stranger;
     CHECK_EQ(try_open("/proc/43/fd", 1, KOPEN_RDONLY, 0), -LINUX_EACCES);
     CHECK_EQ(try_readlink("/proc/43/fd/0", buffer, sizeof(buffer)), -LINUX_EACCES);
+    read_path(table, "/proc/43/environ", buffer, sizeof(buffer), &error);
+    CHECK_EQ(error, -LINUX_EACCES);
+    read_path(table, "/proc/43/maps", buffer, sizeof(buffer), &error);
+    CHECK_EQ(error, -LINUX_EACCES);
+    CHECK_EQ(try_readlink("/proc/43/cwd", buffer, sizeof(buffer)), -LINUX_EACCES);
     kernel_current = caller;
     KernelStat status = {0}; // read below even when the call failed
     CHECK_EQ(try_stat("/proc/43/cwd", 1, &status), 0); // the link is there to see

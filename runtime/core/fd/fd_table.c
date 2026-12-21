@@ -7,6 +7,7 @@
 #include "core/instance/object.h"
 #include "core/task/task.h"
 
+#include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,31 +22,63 @@ struct GuestFileDescription {
     // guest_file_atomic_position: 0 not asked yet, else POSITION_KNOWN and the file's answer. Every
     // thread that asks computes the same, so a race only asks twice.
     uint8_t atomic_position; // atomic
+    // guest_file_access: 0 not asked yet, else ACCESS_KNOWN and its KOPEN_ACCMODE and KOPEN_PATH,
+    // which an open file description never changes (Linux's f_mode), alike asked once.
+    uint8_t access; // atomic
     // A guarded open cannot be duplicated. Keep its immutable guard with that file description.
     uint8_t guard_flags;
     uint8_t nosigpipe; // atomic: Darwin SO_NOSIGPIPE / F_SETNOSIGPIPE
+    uint8_t privileges_removed; // atomic: guest_file_privileges_removed
     uint64_t guard;
     const struct KernelProcess *lease_holder; // atomic; guest_file_lease_holder
 };
 
-enum { POSITION_KNOWN = 0x80 };
+enum { POSITION_KNOWN = 0x80, ACCESS_KNOWN = 0x80, ACCESS_PATH = 0x40 };
+_Static_assert(!(KOPEN_ACCMODE & (ACCESS_KNOWN | ACCESS_PATH)), "the access byte holds KOPEN_ACCMODE beside them");
 
 static inline int in_range(int fd) {
     return fd >= 0 && fd < GUEST_FD_LIMIT;
 }
 
+// Chunk `c` of the table, NULL while none of its descriptors was used (fd_table.h, "Locking").
+static inline GuestFdChunk *chunk_at(const GuestFdTable *table, unsigned c) {
+    assert(table); // chunk 0 is the table's own: never NULL
+    return c ? __atomic_load_n(&table->more[c], __ATOMIC_ACQUIRE) : (GuestFdChunk *)&table->first;
+}
+
+static inline GuestFdChunk *chunk_of(const GuestFdTable *table, int fd) {
+    return chunk_at(table, (unsigned)fd >> GUEST_FD_CHUNK_SHIFT);
+}
+
+// The entry of `fd`, whose chunk exists.
+static inline GuestFdEntry *entry_of(const GuestFdTable *table, int fd) {
+    return &chunk_of(table, fd)->entries[(unsigned)fd & (GUEST_FD_CHUNK - 1u)];
+}
+
+// What `fd` names, NULL where its chunk was never made.
+static inline GuestFileDescription *file_at(const GuestFdTable *table, int fd) {
+    GuestFdChunk *chunk = chunk_of(table, fd);
+    return chunk ? chunk->entries[(unsigned)fd & (GUEST_FD_CHUNK - 1u)].file : NULL;
+}
+
+static inline unsigned chunks_end(const GuestFdTable *table) {
+    unsigned end = __atomic_load_n(&table->chunks_end, __ATOMIC_ACQUIRE);
+    return end ? end : 1;
+}
+
 // Under `lock`; readers load the words without it.
 static inline void bitmap_set(GuestFdTable *table, int fd) {
-    __atomic_fetch_or(&table->used_bitmap[(unsigned)fd >> 6], UINT64_C(1) << ((unsigned)fd & 63u), __ATOMIC_RELAXED);
+    uint64_t *word = &chunk_of(table, fd)->used[((unsigned)fd & (GUEST_FD_CHUNK - 1u)) >> 6];
+    __atomic_fetch_or(word, UINT64_C(1) << ((unsigned)fd & 63u), __ATOMIC_RELAXED);
 }
 
 static inline void bitmap_clear(GuestFdTable *table, int fd) {
-    __atomic_fetch_and(&table->used_bitmap[(unsigned)fd >> 6], ~(UINT64_C(1) << ((unsigned)fd & 63u)),
-                       __ATOMIC_RELAXED);
+    uint64_t *word = &chunk_of(table, fd)->used[((unsigned)fd & (GUEST_FD_CHUNK - 1u)) >> 6];
+    __atomic_fetch_and(word, ~(UINT64_C(1) << ((unsigned)fd & 63u)), __ATOMIC_RELAXED);
 }
 
-static inline uint64_t bitmap_word(const GuestFdTable *table, unsigned word) {
-    return __atomic_load_n(&table->used_bitmap[word], __ATOMIC_RELAXED);
+static inline uint64_t chunk_word(const GuestFdChunk *chunk, unsigned word) {
+    return __atomic_load_n(&chunk->used[word], __ATOMIC_RELAXED);
 }
 
 // The table's lock among the calls that hold KernelLocks.files for reading (fd_table.h, "Locking"):
@@ -64,38 +97,67 @@ static void table_lock(GuestFdTable *table) {
 
 static void table_unlock(GuestFdTable *table) { __atomic_store_n(&table->lock, 0, __ATOMIC_RELEASE); }
 
+// The soft limit is stored by whichever thread of the process sets it (setrlimit, or the first to
+// call after another process's prlimit: kernel_observe_refresh) while the others allocate, as
+// Linux's rlimit(): a word, read without a lock. 0 is a limit like any other, under which no
+// descriptor is given (Linux's alloc_fd); guest_fd_set_limit keeps it within [0, GUEST_FD_LIMIT].
 static inline int effective_limit(const GuestFdTable *table) {
-    return (table->soft_limit > 0 && table->soft_limit < GUEST_FD_LIMIT)
-               ? table->soft_limit
-               : GUEST_FD_LIMIT;
+    return __atomic_load_n(&table->soft_limit, __ATOMIC_RELAXED);
 }
 
-// O(1) lowest-free FD scan via 64-bit bitmap + CTZ, respecting RLIMIT_NOFILE.
+// Under `lock`: publishes a new chunk `c`.
+static void chunk_publish(GuestFdTable *table, unsigned c, GuestFdChunk *chunk) {
+    __atomic_store_n(&table->more[c], chunk, __ATOMIC_RELEASE);
+    if (c + 1 > chunks_end(table)) __atomic_store_n(&table->chunks_end, c + 1, __ATOMIC_RELEASE);
+}
+
+// Makes the chunk of `fd` unless it is there: outside `lock`, since it allocates. 0 or -ENOMEM.
+static int chunk_ensure(GuestFdTable *table, int fd) {
+    unsigned c = (unsigned)fd >> GUEST_FD_CHUNK_SHIFT;
+    if (chunk_at(table, c)) return 0;
+    GuestFdChunk *chunk = calloc(1, sizeof(*chunk));
+    if (!chunk) return -LINUX_ENOMEM;
+    table_lock(table);
+    int made = !table->more[c];
+    if (made) chunk_publish(table, c, chunk);
+    table_unlock(table);
+    if (!made) free(chunk);
+    return 0;
+}
+
+// The lowest free descriptor that is `first` or above and below RLIMIT_NOFILE, under `lock`; its
+// chunk may not be made yet. A chunk that is not there is free throughout.
 static int find_free(const GuestFdTable *table, int first) {
     int limit = effective_limit(table);
     if (first < 0) first = 0;
-    if (first >= limit) return -LINUX_EMFILE;
-    unsigned word = (unsigned)first >> 6;
-    unsigned bit  = (unsigned)first & 63u;
-    uint64_t avail = ~bitmap_word(table, word) & (~UINT64_C(0) << bit);
-    if (avail) {
-        int fd = (int)(word * 64u + (unsigned)__builtin_ctzll(avail));
-        return fd < limit ? fd : -LINUX_EMFILE;
-    }
-    unsigned max_word = (unsigned)(limit + 63) >> 6;
-    for (++word; word < max_word; ++word) {
-        avail = ~bitmap_word(table, word);
-        if (avail) {
-            int fd = (int)(word * 64u + (unsigned)__builtin_ctzll(avail));
-            return fd < limit ? fd : -LINUX_EMFILE;
+    for (int at = first; at < limit;) {
+        unsigned c = (unsigned)at >> GUEST_FD_CHUNK_SHIFT;
+        const GuestFdChunk *chunk = chunk_at(table, c);
+        if (!chunk) return at;
+        unsigned slot = (unsigned)at & (GUEST_FD_CHUNK - 1u);
+        for (unsigned word = slot >> 6; word < GUEST_FD_CHUNK_WORDS; ++word) {
+            uint64_t avail = ~chunk_word(chunk, word);
+            if (word == slot >> 6) avail &= ~UINT64_C(0) << (slot & 63u);
+            if (avail) {
+                int fd = (int)((c << GUEST_FD_CHUNK_SHIFT) + word * 64u + (unsigned)__builtin_ctzll(avail));
+                return fd < limit ? fd : -LINUX_EMFILE;
+            }
         }
+        at = (int)((c + 1) << GUEST_FD_CHUNK_SHIFT);
     }
     return -LINUX_EMFILE;
 }
 
 void guest_fd_table_init(GuestFdTable *table) {
     memset(table, 0, sizeof(*table));
-    table->soft_limit = GUEST_FD_LIMIT;
+    table->chunks_end = 1;
+    table->soft_limit = GUEST_FD_DEFAULT_SOFT;
+}
+
+int guest_fd_soft_limit(const GuestFdTable *table) { return effective_limit(table); }
+
+int guest_fd_table_end(const GuestFdTable *table) {
+    return (int)(chunks_end(table) << GUEST_FD_CHUNK_SHIFT);
 }
 
 void guest_fd_table_after_fork(GuestFdTable *table) {
@@ -107,11 +169,14 @@ void guest_fd_table_after_fork(GuestFdTable *table) {
 void guest_fd_set_limit(GuestFdTable *table, int limit) {
     if (limit < 0) limit = 0;
     if (limit > GUEST_FD_LIMIT) limit = GUEST_FD_LIMIT;
-    table->soft_limit = limit;
+    __atomic_store_n(&table->soft_limit, limit, __ATOMIC_RELAXED);
 }
 
 GuestFileDescription *guest_fd_file(const GuestFdTable *table, int fd) {
-    return in_range(fd) ? __atomic_load_n(&table->entries[fd].file, __ATOMIC_ACQUIRE) : NULL;
+    if (!in_range(fd)) return NULL;
+    GuestFdChunk *chunk = chunk_of(table, fd);
+    return chunk ? __atomic_load_n(&chunk->entries[(unsigned)fd & (GUEST_FD_CHUNK - 1u)].file, __ATOMIC_ACQUIRE)
+                 : NULL;
 }
 
 void guest_file_position_lock(GuestFileDescription *file) {
@@ -130,6 +195,17 @@ unsigned guest_file_atomic_position(GuestFileDescription *file) {
     unsigned rules = ops && ops->atomic_position ? ops->atomic_position(file->resource.metadata) : 0;
     __atomic_store_n(&file->atomic_position, (uint8_t)(rules | POSITION_KNOWN), __ATOMIC_RELAXED);
     return rules;
+}
+
+int guest_file_access(GuestFileDescription *file) {
+    unsigned known = __atomic_load_n(&file->access, __ATOMIC_RELAXED);
+    if (!known) {
+        int flags = guest_resource_open_flags(&file->resource);
+        if (flags < 0) return flags; // asked again next time
+        known = ACCESS_KNOWN | ((unsigned)flags & KOPEN_ACCMODE) | (flags & KOPEN_PATH ? ACCESS_PATH : 0);
+        __atomic_store_n(&file->access, (uint8_t)known, __ATOMIC_RELAXED);
+    }
+    return (int)(known & KOPEN_ACCMODE) | (known & ACCESS_PATH ? KOPEN_PATH : 0);
 }
 
 const GuestFdResource *guest_file_resource(const GuestFileDescription *file) {
@@ -161,6 +237,10 @@ void guest_file_set_nosigpipe(GuestFileDescription *file, int enabled) {
 
 GuestFileAsync *guest_file_async(GuestFileDescription *file) { return &file->async; }
 
+int guest_file_privileges_removed(GuestFileDescription *file) {
+    return __atomic_exchange_n(&file->privileges_removed, 1, __ATOMIC_RELAXED);
+}
+
 const struct KernelProcess *guest_file_lease_holder(const GuestFileDescription *file) {
     return __atomic_load_n(&file->lease_holder, __ATOMIC_ACQUIRE);
 }
@@ -186,7 +266,7 @@ GuestFileDescription *guest_fd_acquire(const GuestFdTable *table, int fd) {
     // Under the lock, so that a close beside it (see "Locking") cannot let the file go first.
     GuestFdTable *locked = (GuestFdTable *)table;
     table_lock(locked);
-    GuestFileDescription *file = table->entries[fd].file;
+    GuestFileDescription *file = file_at(table, fd);
     if (file) __atomic_fetch_add(&file->references, 1, __ATOMIC_RELAXED);
     table_unlock(locked);
     return file;
@@ -370,11 +450,18 @@ static void release_file(GuestFileDescription *file, void (*final_close)(GuestFd
 
 void guest_file_release(GuestFileDescription *file) { release_file(file, NULL); }
 
+// A descriptor of `resource` is closed (or replaced), whatever others still name it: the process's
+// record locks on its file go (Linux's locks_remove_posix), and the file hears of it (its flush).
+static void descriptor_closed(GuestFdTable *table, const GuestFdResource *resource) {
+    if (table->posix_lock_pid) kernel_file_locks_close_fd(table, resource);
+    if (resource->kind == GUEST_FILE_KERNEL && resource->ops && resource->ops->flush) resource->ops->flush(resource->metadata);
+}
+
 static int close_where(GuestFdTable *table, int fd, int concurrent_only, void (*final_close)(GuestFdResource),
                        int user, const uint64_t *guard) {
     if (!in_range(fd)) return -LINUX_EBADF;
     table_lock(table);
-    GuestFileDescription *file = table->entries[fd].file;
+    GuestFileDescription *file = file_at(table, fd);
     if (file && user) {
         int denied = guard ? (!file->guard_flags ? -LINUX_EINVAL : *guard != file->guard ? -LINUX_EPERM : 0)
                            : (file->guard_flags & GUEST_FD_GUARD_CLOSE) ? -LINUX_EPERM : 0;
@@ -388,13 +475,14 @@ static int close_where(GuestFdTable *table, int fd, int concurrent_only, void (*
         return 1;
     }
     if (file) {
-        __atomic_store_n(&table->entries[fd].file, NULL, __ATOMIC_RELAXED);
-        table->entries[fd].flags = 0;
+        GuestFdEntry *entry = entry_of(table, fd);
+        __atomic_store_n(&entry->file, NULL, __ATOMIC_RELAXED);
+        entry->flags = 0;
         bitmap_clear(table, fd);
     }
     table_unlock(table);
     if (!file) return -LINUX_EBADF;
-    if (table->posix_lock_pid) kernel_file_locks_close_fd(table, &file->resource);
+    descriptor_closed(table, &file->resource);
     release_file(file, final_close);
     return 0;
 }
@@ -411,19 +499,24 @@ int guest_fd_close_with(GuestFdTable *table, int fd, void (*final_close)(GuestFd
 
 int guest_fd_close_concurrent(GuestFdTable *table, int fd) { return close_where(table, fd, 1, NULL, 1, NULL); }
 
-// Under `lock`: descriptor `fd` names `file` from now on; what it named before, for the caller to
-// let go of.
+// Under `lock`, with the chunk of `fd` made: descriptor `fd` names `file` from now on; what it
+// named before, for the caller to let go of.
 static GuestFileDescription *publish(GuestFdTable *table, int fd, GuestFileDescription *file, unsigned flags) {
-    GuestFileDescription *before = table->entries[fd].file;
-    table->entries[fd].flags = flags & GUEST_FD_CLOEXEC;
-    __atomic_store_n(&table->entries[fd].file, file, __ATOMIC_RELEASE);
+    GuestFdEntry *entry = entry_of(table, fd);
+    GuestFileDescription *before = entry->file;
+    entry->flags = flags & GUEST_FD_CLOEXEC;
+    __atomic_store_n(&entry->file, file, __ATOMIC_RELEASE);
     bitmap_set(table, fd);
     return before;
 }
 
 static int install(GuestFdTable *table, int fd, GuestFileDescription *file, unsigned flags) {
+    if (chunk_ensure(table, fd)) {
+        guest_file_release(file);
+        return -LINUX_ENOMEM;
+    }
     table_lock(table);
-    if (guest_file_guard_flags(table->entries[fd].file) & GUEST_FD_GUARD_CLOSE) {
+    if (guest_file_guard_flags(file_at(table, fd)) & GUEST_FD_GUARD_CLOSE) {
         table_unlock(table);
         guest_file_release(file);
         return -LINUX_EPERM;
@@ -431,7 +524,7 @@ static int install(GuestFdTable *table, int fd, GuestFileDescription *file, unsi
     GuestFileDescription *before = publish(table, fd, file, flags);
     table_unlock(table);
     if (before) {
-        if (table->posix_lock_pid) kernel_file_locks_close_fd(table, &before->resource);
+        descriptor_closed(table, &before->resource);
         guest_file_release(before);
     }
     return fd;
@@ -440,12 +533,24 @@ static int install(GuestFdTable *table, int fd, GuestFileDescription *file, unsi
 // `file` at the lowest free descriptor that is `first` or above, found and taken as one step; the
 // caller's reference goes on failure.
 static int install_free(GuestFdTable *table, int first, GuestFileDescription *file, unsigned flags) {
-    table_lock(table);
-    int fd = find_free(table, first);
-    if (fd >= 0) publish(table, fd, file, flags);
-    table_unlock(table);
-    if (fd < 0) guest_file_release(file);
-    return fd;
+    for (;;) {
+        table_lock(table);
+        int fd = find_free(table, first);
+        if (fd >= 0 && !chunk_of(table, fd)) {
+            // Its chunk first, outside the lock; then the search again, as another thread may
+            // have taken the descriptor meanwhile.
+            table_unlock(table);
+            if (chunk_ensure(table, fd)) {
+                guest_file_release(file);
+                return -LINUX_ENOMEM;
+            }
+            continue;
+        }
+        if (fd >= 0) publish(table, fd, file, flags);
+        table_unlock(table);
+        if (fd < 0) guest_file_release(file);
+        return fd;
+    }
 }
 
 int guest_fd_install(GuestFdTable *table, int fd, GuestFdResource resource, unsigned flags) {
@@ -455,6 +560,13 @@ int guest_fd_install(GuestFdTable *table, int fd, GuestFdResource resource, unsi
     }
     GuestFileDescription *file = guest_file_create(table, resource);
     return file ? install(table, fd, file, flags) : -LINUX_ENOMEM;
+}
+
+int guest_fd_can_add(GuestFdTable *table) {
+    table_lock(table);
+    int fd = find_free(table, 0);
+    table_unlock(table);
+    return fd < 0 ? fd : 0;
 }
 
 int guest_fd_add(GuestFdTable *table, GuestFdResource resource, unsigned flags) {
@@ -478,7 +590,7 @@ int guest_fd_replace(GuestFdTable *table, int fd, GuestFdResource resource) {
     GuestFileDescription *file = guest_file_create(table, resource);
     if (!file) return -LINUX_ENOMEM;
     table_lock(table);
-    GuestFileDescription *before = table->entries[fd].file;
+    GuestFileDescription *before = file_at(table, fd);
     if (!before) {
         table_unlock(table);
         guest_file_release(file);
@@ -487,7 +599,7 @@ int guest_fd_replace(GuestFdTable *table, int fd, GuestFdResource resource) {
     file->guard = before->guard;
     file->guard_flags = before->guard_flags;
     file->nosigpipe = before->nosigpipe;
-    __atomic_store_n(&table->entries[fd].file, file, __ATOMIC_RELEASE);
+    __atomic_store_n(&entry_of(table, fd)->file, file, __ATOMIC_RELEASE);
     table_unlock(table);
     guest_file_release(before);
     return 0;
@@ -511,68 +623,120 @@ int guest_fd_install_file(GuestFdTable *table, int fd, GuestFileDescription *fil
 
 int guest_fd_next(const GuestFdTable *table, int fd) {
     if (fd < 0) fd = 0;
-    for (unsigned word = (unsigned)fd >> 6; word < GUEST_FD_BITMAP_WORDS; ++word) {
-        uint64_t bits = bitmap_word(table, word);
-        if (word == (unsigned)fd >> 6) bits &= ~UINT64_C(0) << ((unsigned)fd & 63u);
-        if (bits) return (int)(word * 64u + (unsigned)__builtin_ctzll(bits));
+    unsigned end = chunks_end(table);
+    for (unsigned c = (unsigned)fd >> GUEST_FD_CHUNK_SHIFT; c < end; ++c) {
+        const GuestFdChunk *chunk = chunk_at(table, c);
+        if (!chunk) continue;
+        unsigned slot = c == (unsigned)fd >> GUEST_FD_CHUNK_SHIFT ? (unsigned)fd & (GUEST_FD_CHUNK - 1u) : 0;
+        for (unsigned word = slot >> 6; word < GUEST_FD_CHUNK_WORDS; ++word) {
+            uint64_t bits = chunk_word(chunk, word);
+            if (word == slot >> 6) bits &= ~UINT64_C(0) << (slot & 63u);
+            if (bits) return (int)((c << GUEST_FD_CHUNK_SHIFT) + word * 64u + (unsigned)__builtin_ctzll(bits));
+        }
     }
     return -1;
 }
 
-// These touch the entries in use only, through the bitmap: a table is 64 KiB, of which a process
-// uses the first few slots, and a vfork parent's table is written while the pages of the process
-// that the host just forked from it are shared and each write copies one (core/task/vfork.h).
+// These touch the entries in use only, through the bitmaps: a process uses the first few slots of
+// its first chunk, and a vfork parent's table is written while the pages of the process that the
+// host just forked from it are shared and each write copies one (core/task/vfork.h).
 
-void guest_fd_table_copy(const GuestFdTable *table, GuestFdTable *copy) {
-    memcpy(copy->used_bitmap, table->used_bitmap, sizeof(copy->used_bitmap));
+// Frees the chunks the table made and forgets them: its descriptors are gone, or moved elsewhere.
+static void chunks_free(GuestFdTable *table) {
+    unsigned end = chunks_end(table);
+    for (unsigned c = 1; c < end; ++c) {
+        free(table->more[c]);
+        table->more[c] = NULL;
+    }
+    table->chunks_end = 1;
+}
+
+int guest_fd_table_copy(const GuestFdTable *table, GuestFdTable *copy) {
     copy->soft_limit = table->soft_limit;
     guest_fd_table_after_fork(copy);
     copy->epolls = table->epolls;
     copy->on_file_destroy = table->on_file_destroy;
-    for (int fd = guest_fd_next(table, 0); fd >= 0; fd = guest_fd_next(table, fd + 1)) {
-        copy->entries[fd] = table->entries[fd];
-        guest_file_retain(copy->entries[fd].file);
+    copy->chunks_end = 1;
+    unsigned end = chunks_end(table);
+    for (unsigned c = 0; c < end; ++c) {
+        const GuestFdChunk *chunk = chunk_at(table, c);
+        if (!chunk) continue;
+        int used = 0;
+        for (unsigned word = 0; word < GUEST_FD_CHUNK_WORDS && !used; ++word) used = chunk_word(chunk, word) != 0;
+        if (!used) continue;
+        GuestFdChunk *into = c ? calloc(1, sizeof(*into)) : &copy->first;
+        if (!into) {
+            guest_fd_table_close_all(copy);
+            return -LINUX_ENOMEM;
+        }
+        memcpy(into->used, chunk->used, sizeof(into->used));
+        for (unsigned word = 0; word < GUEST_FD_CHUNK_WORDS; ++word) {
+            for (uint64_t bits = into->used[word]; bits; bits &= bits - 1) {
+                unsigned slot = word * 64u + (unsigned)__builtin_ctzll(bits);
+                into->entries[slot] = chunk->entries[slot];
+                guest_file_retain(into->entries[slot].file);
+            }
+        }
+        if (c) chunk_publish(copy, c, into);
     }
+    return 0;
 }
 
 void guest_fd_table_forked(GuestFdTable *table) {
     __atomic_store_n(&table->lock, 0, __ATOMIC_RELAXED);
     for (int fd = guest_fd_next(table, 0); fd >= 0; fd = guest_fd_next(table, fd + 1))
-        kernel_mutex_init(&table->entries[fd].file->position);
+        kernel_mutex_init(&entry_of(table, fd)->file->position);
 }
 
 void guest_fd_table_close_all(GuestFdTable *table) {
     for (int fd = guest_fd_next(table, 0); fd >= 0; fd = guest_fd_next(table, fd + 1)) guest_fd_close(table, fd);
+    chunks_free(table);
 }
 
-void guest_fd_table_commit_copy(GuestFdTable *table, GuestFdTable *copy,
-                                const uint64_t replaced[GUEST_FD_BITMAP_WORDS]) {
+void guest_fd_table_commit_copy(GuestFdTable *table, GuestFdTable *copy, const uint64_t *replaced) {
     for (int fd = guest_fd_next(table, 0); fd >= 0; fd = guest_fd_next(table, fd + 1))
-        if (!copy->entries[fd].file || (replaced[fd / 64] & (UINT64_C(1) << (fd % 64))))
+        if (!guest_fd_file(copy, fd) || (replaced[fd / 64] & (UINT64_C(1) << (fd % 64))))
             guest_fd_close(table, fd);
     for (int fd = guest_fd_next(copy, 0); fd >= 0; fd = guest_fd_next(copy, fd + 1)) {
-        GuestFdEntry next = copy->entries[fd];
-        copy->entries[fd] = (GuestFdEntry){0};
+        GuestFdEntry *entry = entry_of(copy, fd);
+        GuestFdEntry next = *entry;
+        *entry = (GuestFdEntry){0};
+        bitmap_clear(copy, fd);
+        if (chunk_ensure(table, fd)) { // the descriptor is lost, as a failed dup2's would be
+            guest_file_release(next.file);
+            continue;
+        }
         table_lock(table);
         GuestFileDescription *before = publish(table, fd, next.file, next.flags);
         table_unlock(table);
         if (before) {
-            if (before != next.file && table->posix_lock_pid)
-                kernel_file_locks_close_fd(table, &before->resource);
+            if (before != next.file) descriptor_closed(table, &before->resource);
             guest_file_release(before);
         }
     }
-    memset(copy->used_bitmap, 0, sizeof(copy->used_bitmap));
+    memset(copy->first.used, 0, sizeof(copy->first.used));
+    chunks_free(copy);
 }
 
 void guest_fd_table_restore(GuestFdTable *table, GuestFdTable *saved) {
     guest_fd_table_close_all(table);
-    for (int fd = guest_fd_next(saved, 0); fd >= 0; fd = guest_fd_next(saved, fd + 1)) {
-        table->entries[fd] = saved->entries[fd];
-        saved->entries[fd] = (GuestFdEntry){0};
+    for (unsigned word = 0; word < GUEST_FD_CHUNK_WORDS; ++word) {
+        for (uint64_t bits = saved->first.used[word]; bits; bits &= bits - 1) {
+            unsigned slot = word * 64u + (unsigned)__builtin_ctzll(bits);
+            table->first.entries[slot] = saved->first.entries[slot];
+            saved->first.entries[slot] = (GuestFdEntry){0};
+        }
     }
-    memcpy(table->used_bitmap, saved->used_bitmap, sizeof(table->used_bitmap));
-    memset(saved->used_bitmap, 0, sizeof(saved->used_bitmap));
+    memcpy(table->first.used, saved->first.used, sizeof(table->first.used));
+    memset(saved->first.used, 0, sizeof(saved->first.used));
+    // The other chunks move whole.
+    unsigned end = chunks_end(saved);
+    for (unsigned c = 1; c < end; ++c) {
+        table->more[c] = saved->more[c];
+        saved->more[c] = NULL;
+    }
+    table->chunks_end = end;
+    saved->chunks_end = 1;
     table->soft_limit = saved->soft_limit;
     table->posix_lock_pid = saved->posix_lock_pid;
     table->shared_owner_pid = saved->shared_owner_pid;
@@ -581,16 +745,8 @@ void guest_fd_table_restore(GuestFdTable *table, GuestFdTable *saved) {
 }
 
 void guest_fd_close_on_exec(GuestFdTable *table) {
-    for (unsigned word = 0; word < GUEST_FD_BITMAP_WORDS; ++word) {
-        uint64_t bits = table->used_bitmap[word];
-        while (bits) {
-            unsigned bit = (unsigned)__builtin_ctzll(bits);
-            bits &= bits - 1;
-            int fd = (int)(word * 64u + bit);
-            if (table->entries[fd].flags & GUEST_FD_CLOEXEC)
-                guest_fd_close(table, fd);
-        }
-    }
+    for (int fd = guest_fd_next(table, 0); fd >= 0; fd = guest_fd_next(table, fd + 1))
+        if (entry_of(table, fd)->flags & GUEST_FD_CLOEXEC) guest_fd_close(table, fd);
 }
 
 void guest_fd_close_on_fork(GuestFdTable *table) {
@@ -602,7 +758,7 @@ int guest_fd_get_flags(const GuestFdTable *table, int fd) {
     if (!in_range(fd)) return -LINUX_EBADF;
     GuestFdTable *locked = (GuestFdTable *)table;
     table_lock(locked);
-    int flags = table->entries[fd].file ? (int)table->entries[fd].flags : -LINUX_EBADF;
+    int flags = file_at(table, fd) ? (int)entry_of(table, fd)->flags : -LINUX_EBADF;
     table_unlock(locked);
     return flags;
 }
@@ -610,9 +766,9 @@ int guest_fd_get_flags(const GuestFdTable *table, int fd) {
 int guest_fd_set_flags(GuestFdTable *table, int fd, unsigned flags) {
     if (!in_range(fd)) return -LINUX_EBADF;
     table_lock(table);
-    GuestFileDescription *file = table->entries[fd].file;
+    GuestFileDescription *file = file_at(table, fd);
     int error = !file ? -LINUX_EBADF : file->guard_flags && !(flags & GUEST_FD_CLOEXEC) ? -LINUX_EPERM : 0;
-    if (!error) table->entries[fd].flags = flags & GUEST_FD_CLOEXEC;
+    if (!error) entry_of(table, fd)->flags = flags & GUEST_FD_CLOEXEC;
     table_unlock(table);
     return error;
 }
@@ -628,7 +784,7 @@ int guest_fd_change_guard(GuestFdTable *table, int fd,
         (!has_new && new_flags))
         return -LINUX_EINVAL;
     table_lock(table);
-    GuestFileDescription *file = table->entries[fd].file;
+    GuestFileDescription *file = file_at(table, fd);
     int error = 0;
     if (!file) {
         error = -LINUX_EBADF;
@@ -642,17 +798,17 @@ int guest_fd_change_guard(GuestFdTable *table, int fd,
         if (has_new) {
             file->guard = new_guard;
             file->guard_flags = new_flags;
-            table->entries[fd].flags |= GUEST_FD_CLOEXEC;
+            entry_of(table, fd)->flags |= GUEST_FD_CLOEXEC;
         } else {
             file->guard = 0;
             file->guard_flags = 0;
         }
         if (has_fdflags && fdflags) {
             if (!has_new) {
-                if (*fdflags & 1) table->entries[fd].flags |= GUEST_FD_CLOEXEC;
-                else table->entries[fd].flags &= ~GUEST_FD_CLOEXEC;
+                if (*fdflags & 1) entry_of(table, fd)->flags |= GUEST_FD_CLOEXEC;
+                else entry_of(table, fd)->flags &= ~GUEST_FD_CLOEXEC;
             }
-            *fdflags = (table->entries[fd].flags & GUEST_FD_CLOEXEC) ? 1 : 0;
+            *fdflags = (entry_of(table, fd)->flags & GUEST_FD_CLOEXEC) ? 1 : 0;
         }
     }
     table_unlock(table);
@@ -661,7 +817,7 @@ int guest_fd_change_guard(GuestFdTable *table, int fd,
 
 int guest_fd_dup(GuestFdTable *table, int fd, int first, unsigned flags) {
     if (!guest_fd_file(table, fd)) return -LINUX_EBADF;
-    if (first < 0 || first >= effective_limit(table)) return -LINUX_EINVAL;
+    if (first < 0) return -LINUX_EINVAL;
     GuestFileDescription *file = guest_fd_acquire(table, fd);
     if (guest_file_guard_flags(file) & GUEST_FD_GUARD_DUP) {
         guest_file_release(file);

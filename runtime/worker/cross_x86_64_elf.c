@@ -21,6 +21,7 @@
 #include "core/task/sys_signal.h"
 #include "core/task/sys_task.h"
 #include "core/task/vfork.h"
+#include "core/util/cache_budget.h"
 #include "core/util/debug_options.h"
 
 #if defined(__APPLE__) && defined(__aarch64__)
@@ -365,11 +366,7 @@ int cross_x86_64_elf_run_task(KernelTask *task, GuestMemory *memory, uint64_t en
 
         if (ex.kind == IR_EXIT_FAULT || ex.kind == IR_EXIT_TRAP) {
             x86_cpu_exit(&st, &ex);
-            if (ex.kind == IR_EXIT_TRAP && ex.trap == IR_TRAP_FETCH &&
-                guest_fault_kind(memory, ex.info, 1, GUEST_EXEC) == IR_FAULT_ACCERR) {
-                st.exit_info[1] = 2;             // SEGV_ACCERR
-                st.exit_info[3] |= UINT64_C(1) << 32; // PF_PROT
-            }
+            if (x86_cpu_fetch_faulted(&st)) x86_cpu_fetch_fault(&st, guest_memory_access_at(memory, st.exit_info[2]));
             int sig = (int)st.exit_info[0];
             if (sig > 0 && kernel_signal_delivers(task->process)) {
                 GuestContext regs;
@@ -723,7 +720,7 @@ static void cross_x64_save_cache(void) {
         size_t mused = 0, cused = 0;
         ir_jit_share_stats(&g_x64.share, &pub, NULL, &mused, &cused);
         const char *lim_opt = debug_option("translation-cache-limit");
-        uint64_t limit = lim_opt ? strtoull(lim_opt, NULL, 0) : (UINT64_C(32) * 1024u * 1024u);
+        uint64_t limit = lim_opt ? strtoull(lim_opt, NULL, 0) : CACHE_BUDGET_MOST;
         int grown = (loaded == 0 && pub > 0) || (pub > loaded && (pub - loaded) >= 8u);
         if (grown && (uint64_t)mused + (uint64_t)cused <= limit) {
             if (ftruncate(wfd, 0) == 0 && lseek(wfd, 0, SEEK_SET) == 0 &&
@@ -981,11 +978,8 @@ static void cross_x64_run_loop(CrossX64Thread *t) {
 
         if (ex.kind == IR_EXIT_FAULT || ex.kind == IR_EXIT_TRAP) {
             x86_cpu_exit(&t->st, &ex);
-            if (ex.kind == IR_EXIT_TRAP && ex.trap == IR_TRAP_FETCH &&
-                guest_fault_kind(memory, ex.info, 1, GUEST_EXEC) == IR_FAULT_ACCERR) {
-                t->st.exit_info[1] = 2;                  // SEGV_ACCERR
-                t->st.exit_info[3] |= UINT64_C(1) << 32; // PF_PROT
-            }
+            if (x86_cpu_fetch_faulted(&t->st))
+                x86_cpu_fetch_fault(&t->st, guest_memory_access_at(memory, t->st.exit_info[2]));
             int sig = (int)t->st.exit_info[0];
             GuestContext regs;
             save_x64_context(&t->st, &g_x64.cpu, t->xsave, &regs);

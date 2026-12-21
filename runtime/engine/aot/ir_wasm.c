@@ -29,7 +29,10 @@ void x86_64_wasm_fingerprint(const GuestIsaPolicy *isa, ShadowShareFingerprint *
 
 // Code of every kind the front end lifts (memory, flags, branches, calls and returns, division, SSE
 // through its helper, the x87, string instructions, CPUID, system calls, locked instructions,
-// indirect jumps), its blocks lifted from every byte.
+// indirect jumps, INT n, prefixes the CPU ignores or refuses, an instruction longer than 15 bytes
+// and one cut short by the end of what can be fetched), its blocks lifted from every byte. What the
+// front end decides of an encoding, the digest has only if an encoding of its kind is here: a
+// change to how the decoder or the front end takes one adds it.
 static const unsigned char probe_code[] = {
     0x55,                         // push rbp
     0x48, 0x89, 0xe5,             // mov rbp, rsp
@@ -60,6 +63,19 @@ static const unsigned char probe_code[] = {
     0xc3,                         // ret
     0xff, 0xe0,                   // jmp rax
     0xcc,                         // int3
+    0xcd, 0x2e,                   // int 0x2e
+    0xf0, 0xcd, 0x80,             // lock int 0x80: #UD
+    0xce,                         // into: #UD in 64-bit mode
+    0x41, 0x48, 0xb8, 0x05, 0, 0, 0, 0, 0, 0, 0, // rex.b (ignored) mov rax, 5
+    0x64, 0x48, 0x26, 0xb8, 0x01, 0, 0, 0,        // fs rex.w (ignored) es mov eax, 1
+    0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
+    0xd4, 0x0a,                   // 14 x 66, aam 10: 16 bytes, #GP(0) before #UD
+    0x2e, 0x2e, 0x2e, 0x2e, 0x2e, 0x2e, 0x2e, 0x2e, 0x2e, 0x2e, 0x2e, 0x2e, 0x2e,
+    0xc4, 0xe0,                   // 13 x cs, VEX map 0: 15 bytes, #UD
+    0x2e, 0x2e, 0x2e, 0x2e, 0x2e, 0x2e, 0x2e,
+    0x66, 0x48, 0x9a, 0, 0, 0, 0, 0, 0, // 7 x cs, call ptr16:32 (REX.W over 66): 16 bytes, #GP(0)
+    0x48, 0xb8, 0x00,             // mov rax, imm64 cut short: a page fault after it
+    0x8f, 0xe8,                   // 8F with an XOP map, at the end: POP r/m /5, #UD (the IR has no XOP)
 };
 #define PROBE_PC UINT64_C(0x400000)
 
@@ -281,12 +297,13 @@ static int whole(const IrBlock *block, const AotRegion *region) {
 
 // Recursively filters `blocks[l..r)` into `kept` (and `kept_regions`), refusing only blocks the backend rejects.
 static void filter_supported(const IrBlock *const *blocks, const uint32_t *block_regions, size_t l, size_t r,
-                             const IrBlock **kept, uint32_t *kept_regions, size_t *nkept, AotStats *stats) {
+                             uint32_t wasm_flags, const IrBlock **kept, uint32_t *kept_regions, size_t *nkept,
+                             AotStats *stats) {
     if (l >= r) return;
     unsigned char *bytes = NULL;
     size_t size = 0;
     const char *refused = NULL;
-    if (!ir_wasm_module(blocks + l, r - l, &bytes, &size, &refused)) {
+    if (!ir_wasm_module_flags(blocks + l, r - l, wasm_flags, &bytes, &size, &refused)) {
         free(bytes);
         for (size_t i = l; i < r; ++i) {
             kept[*nkept] = blocks[i];
@@ -300,12 +317,13 @@ static void filter_supported(const IrBlock *const *blocks, const uint32_t *block
         return;
     }
     size_t mid = l + (r - l) / 2;
-    filter_supported(blocks, block_regions, l, mid, kept, kept_regions, nkept, stats);
-    filter_supported(blocks, block_regions, mid, r, kept, kept_regions, nkept, stats);
+    filter_supported(blocks, block_regions, l, mid, wasm_flags, kept, kept_regions, nkept, stats);
+    filter_supported(blocks, block_regions, mid, r, wasm_flags, kept, kept_regions, nkept, stats);
 }
 
 // The module of `count` blocks (with per-block region numbers `block_regions`), into the writer and *out.
-static int add_module(ShadowAotWriter *writer, uint32_t fingerprint, const uint32_t *block_regions,
+static int add_module(ShadowAotWriter *writer, uint32_t fingerprint, uint32_t wasm_flags,
+                      const AotOptions *options, const uint32_t *block_regions,
                       const IrBlock *const *blocks, size_t count, AotOutput *out, AotStats *stats, const char **why) {
     unsigned char *bytes = NULL;
     size_t size = 0;
@@ -313,14 +331,21 @@ static int add_module(ShadowAotWriter *writer, uint32_t fingerprint, const uint3
     const uint32_t *emit_regions = block_regions;
     const IrBlock *filtered[IR_WASM_MODULE_BLOCKS];
     uint32_t filtered_regions[IR_WASM_MODULE_BLOCKS];
-    if (ir_wasm_module(blocks, count, &bytes, &size, why)) {
+    if (ir_wasm_module_flags(blocks, count, wasm_flags, &bytes, &size, why)) {
         size_t nkept = 0;
-        filter_supported(blocks, block_regions, 0, count, filtered, filtered_regions, &nkept, stats);
+        filter_supported(blocks, block_regions, 0, count, wasm_flags, filtered, filtered_regions, &nkept, stats);
         if (!nkept) return 0;
         emit_blocks = filtered;
         emit_regions = filtered_regions;
         count = nkept;
-        if (ir_wasm_module(emit_blocks, count, &bytes, &size, why)) return -1;
+        if (ir_wasm_module_flags(emit_blocks, count, wasm_flags, &bytes, &size, why)) return -1;
+    }
+    if (options && options->optimize_module) {
+        if (options->optimize_module(&bytes, &size, options->optimize_ctx)) {
+            free(bytes);
+            *why = "module post-optimizer failed";
+            return -1;
+        }
     }
     AotModule *grown = realloc(out->modules, (out->module_count + 1) * sizeof(*grown));
     if (!grown) {
@@ -414,6 +439,7 @@ static int build(const AotOptions *options, const AotRegion *regions, size_t reg
     shadow_aot_writer_init(&writer, X86_64_WASM_AOT_ID, translator);
     ShadowShareFingerprint fingerprint;
     x86_64_wasm_fingerprint(&isa, &fingerprint);
+    uint32_t wasm_flags = options->aggressive ? IR_WASM_F_AGGRESSIVE : 0u;
     uint32_t fingerprint_number = shadow_aot_writer_fingerprint(&writer, &fingerprint);
     X86LiftOptions lift = {.policy = &isa, .inline_float = 1}; // compiled: SSE floating point inline (lift.h)
     IrBlock *blocks = malloc(IR_WASM_MODULE_BLOCKS * sizeof(*blocks));
@@ -540,7 +566,8 @@ static int build(const AotOptions *options, const AotRegion *regions, size_t reg
         }
         if (held && !failed) {
             for (size_t k = 0; k < held; ++k) list[k] = &blocks[k];
-            if (add_module(&writer, fingerprint_number, block_regions, list, held, out, stats, why)) failed = 1;
+            if (add_module(&writer, fingerprint_number, wasm_flags, options, block_regions, list, held, out, stats, why))
+                failed = 1;
         }
     }
     // Persist any read-only data regions (.rodata / RELRO .got / PE .rdata) that were actually folded

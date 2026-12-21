@@ -92,6 +92,7 @@ struct Instance;
 // an overlay's own entries), whose files are the file system's default owner's.
 typedef struct {
     uint32_t uid, gid;
+    uint32_t umask; // the caller's, for a file system with KernelFsOps.posix_acl; 0 for another
 } KernelNewOwner;
 
 typedef struct KernelFsOps {
@@ -175,15 +176,20 @@ typedef struct KernelFsOps {
     int (*set_dir_attribute)(void *fs, KernelFsNode dir, unsigned attribute, uint32_t value, const char *label);
     // Set BSD/Darwin file flags (KERNEL_FILE_*) on a path (directory, regular file, or symlink).
     int (*set_file_flags)(void *fs, KernelFsNode dir, const char *path, uint32_t value, int nofollow);
-    // The path of `node` inside this file system: "/" for its root, else "/a/b".
+    // The path of `node` inside this file system: "/" for its root, else "/a/b". A directory whose
+    // name was removed may answer -LINUX_ENOENT (tmpfs) or its last path (a host directory, whose
+    // path may then end in the host's " (deleted)"): callers resolve ".." from it (core/fd/files.c)
+    // and must not take either answer as its being removed; its status (nlink 0) says that.
     int (*describe)(void *fs, KernelFsNode node, char *out, size_t cap);
     // The directory that `file`, an open file of this file system, is; for openat(dirfd) and
-    // fchdir. Returns 0 with an owned node, or -LINUX_ENOTDIR.
+    // fchdir. Returns 0 with an owned node, -LINUX_ENOTDIR, or another negative errno for a directory
+    // it opened that it has no node for any more (overlayfs's removed one: -LINUX_ENOENT).
     int (*node_of)(void *fs, const GuestFdResource *file, KernelFsNode *out);
     void (*node_release)(void *fs, KernelFsNode node);
+    // `owns` says whether this file system opened `file`: what a file that no walk of this
+    // process opened (one received from another process) is claimed by (kernel_files_file_mount).
     // A file of this file system that travels between processes of the instance as a host
-    // handle (SCM_RIGHTS, core/net/unix_socket.c): `owns` says whether this file system opened
-    // `file`, and `adopt` makes `handle`, the host's copy of such a file another process sent,
+    // handle (SCM_RIGHTS, core/net/unix_socket.c) is one, and `adopt` makes `handle`, the host's copy of such a file another process sent,
     // this process's open file of the same file system again (it takes `handle`), so that it is
     // the directory, path and file it was there: fchdir, openat and /proc/self/fd answer for it
     // as Linux does. NULL: the file arrives as a plain host file.
@@ -215,10 +221,12 @@ typedef struct KernelFsOps {
                     size_t size, int flags);
     int64_t (*listxattr)(void *fs, KernelFsNode dir, const char *path, int nofollow, char *out, size_t cap);
     int (*removexattr)(void *fs, KernelFsNode dir, const char *path, int nofollow, const char *name);
-    // access(2) of the file at `path` for `mode` (KERNEL_ACCESS_*, not 0), for a file system that
-    // decides it itself (FUSE without default_permissions asks its daemon): 0 or a negative errno,
-    // or KERNEL_FS_ACCESS_BY_MODE to leave it to core/, which decides from what stat says, as it
-    // does for every file system without this slot. A read-only mount was checked already.
+    // The permission of the file at `path` for `mode` (KERNEL_ACCESS_*, not 0), Linux's
+    // inode_operations.permission, for a file system that decides it itself: FUSE without
+    // default_permissions asks its daemon, procfs's sysctls answer by capability (proc_sys_permission).
+    // access(2) and open ask it; 0 or a negative errno, or KERNEL_FS_ACCESS_BY_MODE to leave it to
+    // core/, which decides from what stat says, as it does for every file system without this slot.
+    // A read-only mount was checked already.
     int (*access)(void *fs, KernelFsNode dir, const char *path, int nofollow, unsigned mode);
     // Whether this mount decides every permission itself (FUSE without default_permissions):
     // core/ then checks none of open, create, remove, chmod, chown and utimes for it. NULL: no.
@@ -237,6 +245,11 @@ typedef struct KernelFsOps {
     // about an open file) runs again holding the tables alone (core/fd/files.h,
     // kernel_files_may_use); the calls that do not reach it are not affected.
     uint8_t concurrent;
+    // Nonzero: its files may have POSIX ACLs (Linux's SB_POSIXACL; core/fs/posix_acl.h). core/
+    // then gives a call that makes a file the mode without the caller's umask, and the umask in
+    // KernelNewOwner: the file system takes it off unless the directory's default ACL decides the
+    // new file's permissions (posix_acl_create).
+    uint8_t posix_acl;
 } KernelFsOps;
 
 // A file system with the node of the directory that stands for its root: a layer of an overlay
@@ -287,6 +300,14 @@ const char *kernel_path_below(const char *path, const char *prefix);
 // the thread's file-system ids, groups and capabilities (core/task/cred.h). Returns 0 or -LINUX_EACCES.
 enum { KERNEL_ACCESS_EXECUTE = 1, KERNEL_ACCESS_WRITE = 2, KERNEL_ACCESS_READ = 4 };
 int kernel_fs_permitted(uint32_t mode, uint32_t uid, uint32_t gid, unsigned access);
+
+// generic_permission for core/: whether `status`, the stat of `path` under `dir` of the file system
+// `ops` and `fs`, grants `cred` every access in `access` (KERNEL_MAY_*), by its mode or, where the
+// file system reports an access ACL (KERNEL_FILE_ACL), by the ACL it gives as getxattr's
+// system.posix_acl_access, which it is asked for only then. 0 or -LINUX_EACCES.
+struct KernelCredentials;
+int kernel_fs_permission(const struct KernelCredentials *cred, const KernelFsOps *ops, void *fs, KernelFsNode dir,
+                         const char *path, int nofollow, const KernelStat *status, unsigned access);
 
 // Walking a path inside a file system, the part every file system that follows symbolic links
 // shares (KernelFsOps: links are the file system's to follow). The walk hands out the

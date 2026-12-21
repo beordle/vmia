@@ -171,22 +171,62 @@ int64_t kernel_pipe_put(KernelPipeData *data, const KernelPipeStorage *storage, 
     return moved ? (int64_t)moved : error;
 }
 
-static void pipe_copy(const KernelPipeData *data, const uint8_t *bytes, void *dst, size_t count) {
+// Copies `count` bytes of the queue, from `skip` bytes into it.
+static void pipe_copy(const KernelPipeData *data, const uint8_t *bytes, void *dst, size_t count, size_t skip) {
     uint8_t *out = dst;
     for (unsigned i = 0; count; ++i) {
         const KernelPipeBuffer *buf = &data->buffers[pipe_buffer_at(data, i)];
         size_t chunk = buf->end - buf->begin;
+        if (skip >= chunk) {
+            skip -= chunk;
+            continue;
+        }
+        chunk -= skip;
         if (chunk > count) chunk = count;
-        memcpy(out, bytes + buf->page * KERNEL_PIPE_BUF + buf->begin, chunk);
+        memcpy(out, bytes + buf->page * KERNEL_PIPE_BUF + buf->begin + skip, chunk);
+        skip = 0;
         out += chunk;
         count -= chunk;
     }
 }
 
+int64_t kernel_pipe_peek(const KernelPipeData *data, const KernelPipeStorage *storage, int writers, void *dst,
+                         size_t size, size_t skip) {
+    if (data->used <= skip) return writers ? -LINUX_EAGAIN : 0;
+    size_t count = data->used - skip < size ? data->used - skip : size;
+    pipe_copy(data, storage->bytes, dst, count, skip);
+    return (int64_t)count;
+}
+
+int64_t kernel_pipe_room(const KernelPipeData *data, int readers) {
+    if (!readers) return -LINUX_EPIPE;
+    if (kernel_pipe_data_full(data)) return -LINUX_EAGAIN;
+    return (int64_t)(kernel_pipe_data_capacity(data) / KERNEL_PIPE_BUF - data->count) * KERNEL_PIPE_BUF;
+}
+
+int64_t kernel_pipe_link(KernelPipeData *from, const KernelPipeStorage *from_storage, int writers, KernelPipeData *to,
+                         const KernelPipeStorage *to_storage, int readers, size_t size, int move) {
+    if (!readers) return -LINUX_EPIPE;
+    if (!from->used) return writers ? -LINUX_EAGAIN : 0;
+    size_t linked = 0;
+    int error = -LINUX_EAGAIN;
+    for (unsigned i = 0; i < from->count && linked < size && !kernel_pipe_data_full(to); ++i) {
+        const KernelPipeBuffer *buf = &from->buffers[pipe_buffer_at(from, i)];
+        size_t chunk = buf->end - buf->begin;
+        if (chunk > size - linked) chunk = size - linked;
+        error = kernel_pipe_append_buffer(to, to_storage, buf->begin, (uint16_t)(buf->begin + chunk),
+                                          from_storage->bytes + (size_t)buf->page * KERNEL_PIPE_BUF + buf->begin);
+        if (error) break;
+        linked += chunk;
+    }
+    if (move && linked) kernel_pipe_take(from, from_storage, writers, NULL, linked);
+    return linked ? (int64_t)linked : error;
+}
+
 int64_t kernel_pipe_take(KernelPipeData *data, const KernelPipeStorage *storage, int writers, void *dst, size_t size) {
     if (!data->used) return writers ? -LINUX_EAGAIN : 0;
     size_t count = data->used < size ? data->used : size;
-    if (dst) pipe_copy(data, storage->bytes, dst, count);
+    if (dst) pipe_copy(data, storage->bytes, dst, count, 0);
     size_t left = count;
     while (left) {
         KernelPipeBuffer *buf = &data->buffers[data->first];
@@ -229,6 +269,21 @@ static int64_t ring_try_write(PipeRing *r, const void *buf, size_t len) {
     return put;
 }
 
+static int64_t ring_peek(PipeRing *r, void *buf, size_t len, size_t skip) {
+    kernel_mutex_lock(&r->lock);
+    const KernelPipeStorage storage = ring_storage(r);
+    int64_t got = kernel_pipe_peek(&r->data, &storage, r->writers, buf, len, skip);
+    kernel_mutex_unlock(&r->lock);
+    return got;
+}
+
+static int64_t ring_room(PipeRing *r) {
+    kernel_mutex_lock(&r->lock);
+    int64_t room = kernel_pipe_room(&r->data, r->readers);
+    kernel_mutex_unlock(&r->lock);
+    return room;
+}
+
 static uint32_t ring_poll_read(PipeRing *r, const PipeEnd *end) {
     kernel_mutex_lock(&r->lock);
     int saw_writer = end->had_writer || r->writer_opens != end->writer_opens;
@@ -266,6 +321,45 @@ static int64_t pipe_write(void *obj, const void *buf, size_t len, unsigned open_
     int64_t result = ring_try_write(end->ring, buf, len);
     if (result == -LINUX_EPIPE) kernel_signal_broken_pipe(kernel_current);
     return result;
+}
+
+static int64_t pipe_peek(void *obj, void *buf, size_t len, size_t skip) {
+    PipeEnd *end = obj;
+    if (end->is_write == 1) return -LINUX_EBADF;
+    return len ? ring_peek(end->ring, buf, len, skip) : 0;
+}
+
+static int64_t pipe_drop(void *obj, size_t len) { return pipe_read(obj, NULL, len, 0); }
+
+// Two rings' locks are taken in the order of their addresses: no other path holds two (Level 5).
+static int64_t pipe_link(void *obj, void *target, size_t size, int move) {
+    PipeEnd *from = obj, *to = target;
+    if (from->is_write == 1 || to->is_write == 0) return -LINUX_EBADF;
+    PipeRing *source = from->ring, *sink = to->ring;
+    if (source == sink) return -LINUX_EINVAL;
+    PipeRing *first = (uintptr_t)source < (uintptr_t)sink ? source : sink;
+    PipeRing *second = first == source ? sink : source;
+    kernel_mutex_lock(&first->lock);
+    kernel_mutex_lock(&second->lock);
+    const KernelPipeStorage from_storage = ring_storage(source), to_storage = ring_storage(sink);
+    int was_full = kernel_pipe_data_full(&source->data);
+    int64_t linked = kernel_pipe_link(&source->data, &from_storage, source->writers, &sink->data, &to_storage,
+                                      sink->readers, size, move);
+    int wake_writer = was_full && !kernel_pipe_data_full(&source->data);
+    kernel_mutex_unlock(&second->lock);
+    kernel_mutex_unlock(&first->lock);
+    if (linked > 0) kernel_wq_notify(&sink->waiters, GUEST_EVENT_IN);
+    if (wake_writer) kernel_wq_notify(&source->waiters, GUEST_EVENT_OUT);
+    if (linked == -LINUX_EPIPE) kernel_signal_broken_pipe(kernel_current);
+    return linked;
+}
+
+static int64_t pipe_room(void *obj) {
+    PipeEnd *end = obj;
+    if (end->is_write == 0) return -LINUX_EBADF;
+    int64_t room = ring_room(end->ring);
+    if (room == -LINUX_EPIPE) kernel_signal_broken_pipe(kernel_current);
+    return room;
 }
 
 static int64_t pipe_ioctl(void *obj, uint32_t req, void *arg) {
@@ -408,6 +502,10 @@ static const KernelFileOps pipe_ops = {
     .after_fork = pipe_after_fork,
     .read = pipe_read,
     .write = pipe_write,
+    .pipe_peek = pipe_peek,
+    .pipe_drop = pipe_drop,
+    .pipe_link = pipe_link,
+    .pipe_room = pipe_room,
     .ioctl = pipe_ioctl,
     .poll_mask = pipe_poll_mask,
     .wait_queue = pipe_wait_queue,
@@ -610,29 +708,33 @@ int kernel_fifo_open(KernelFifo *fifo, unsigned open_flags, const KernelBlockHoo
 
 // ---- Unified blocking/nonblocking read & write over KernelFileOps + WaiterQueue ----
 
-// One attempt of a read or write: its result, and whether the file does not block.
-static int64_t attempt(GuestFdResource resource, void *buf, size_t len, int writing, int *nonblock) {
+// One attempt of a transfer: its result, and whether the file does not block.
+static int64_t attempt(GuestFdResource resource, KernelFileTransfer how, void *buf, size_t len, int *nonblock) {
     unsigned flags = resource.ops->get_flags ? (unsigned)resource.ops->get_flags(resource.metadata) : 0;
     *nonblock = (flags & KOPEN_NONBLOCK) != 0;
-    return writing ? resource.ops->write(resource.metadata, buf, len, flags)
-                   : resource.ops->read(resource.metadata, buf, len, flags);
+    switch (how) {
+    case KERNEL_FILE_WRITE: return resource.ops->write(resource.metadata, buf, len, flags);
+    case KERNEL_FILE_PEEK: return resource.ops->pipe_peek(resource.metadata, buf, len, 0);
+    case KERNEL_FILE_ROOM: return resource.ops->pipe_room(resource.metadata);
+    default: return resource.ops->read(resource.metadata, buf, len, flags);
+    }
 }
 
-// A read or write that blocks until the file's queue says it may go on. Where the current call may
+// A transfer that blocks until the file's queue says it may go on. Where the current call may
 // park (core/event/park.h), it leaves the thread's waiter on the queue and returns KERNEL_PARK;
 // else it sleeps here, letting go of the locks `hooks` names meanwhile.
-static int64_t blocking_transfer(GuestFdResource resource, void *buf, size_t len, int writing,
+static int64_t blocking_transfer(GuestFdResource resource, KernelFileTransfer how, void *buf, size_t len,
                                  const KernelBlockHooks *hooks) {
-    int nonblock;
-    int64_t res = attempt(resource, buf, len, writing, &nonblock);
+    int nonblock, writing = how == KERNEL_FILE_WRITE || how == KERNEL_FILE_ROOM;
+    int64_t res = attempt(resource, how, buf, len, &nonblock);
     if (res != -LINUX_EAGAIN || nonblock) return res;
     KernelWaiterQueue *wq = resource.ops->wait_queue ? resource.ops->wait_queue(resource.metadata, writing) : NULL;
     if (!wq) return -LINUX_EAGAIN;
     uint32_t interest = writing ? GUEST_EVENT_OUT | GUEST_EVENT_ERR | GUEST_EVENT_HUP
                                 : GUEST_EVENT_IN | GUEST_EVENT_HUP | GUEST_EVENT_RDHUP | GUEST_EVENT_ERR;
     // A timer file's read ends at its next expiry, which the wait then counts as a wake-up.
-    int64_t deadline = !writing && resource.ops->next_deadline_ns
-                           ? resource.ops->next_deadline_ns(resource.metadata, GUEST_EVENT_IN) : -1;
+    int timer = how == KERNEL_FILE_READ && resource.ops->next_deadline_ns;
+    int64_t deadline = timer ? resource.ops->next_deadline_ns(resource.metadata, GUEST_EVENT_IN) : -1;
 
     KernelTask *task = kernel_current;
     if (kernel_park_may(task)) {
@@ -641,7 +743,7 @@ static int64_t blocking_transfer(GuestFdResource resource, void *buf, size_t len
         wait->waiter.interest_mask = interest;
         wait->queue = wq;
         kernel_wq_add(wq, &wait->waiter);
-        res = attempt(resource, buf, len, writing, &nonblock);
+        res = attempt(resource, how, buf, len, &nonblock);
         if (res != -LINUX_EAGAIN || nonblock) {
             kernel_park_drop(wait, 1);
             return res;
@@ -655,12 +757,12 @@ static int64_t blocking_transfer(GuestFdResource resource, void *buf, size_t len
         KernelWaiter w = {.blocker = &blocker, .interest_mask = interest};
         kernel_blocker_reset(&blocker);
         kernel_wq_add(wq, &w);
-        res = attempt(resource, buf, len, writing, &nonblock);
+        res = attempt(resource, how, buf, len, &nonblock);
         if (res != -LINUX_EAGAIN || nonblock) {
             kernel_wq_remove(wq, &w);
             break;
         }
-        if (!writing && resource.ops->next_deadline_ns)
+        if (timer)
             deadline = resource.ops->next_deadline_ns(resource.metadata, GUEST_EVENT_IN);
         if (hooks && hooks->unlock_before_sleep) hooks->unlock_before_sleep(hooks->ctx);
         int wait_rc = kernel_blocker_wait_interruptible(&blocker, deadline);
@@ -676,14 +778,36 @@ static int64_t blocking_transfer(GuestFdResource resource, void *buf, size_t len
 }
 
 int64_t kernel_file_read(GuestFdResource resource, void *buf, size_t len, const KernelBlockHooks *hooks) {
-    if (!resource.ops || !resource.ops->read) return -LINUX_EBADF;
-    if (resource.ops->waits) return resource.ops->read(resource.metadata, buf, len, 0);
-    return blocking_transfer(resource, buf, len, 0, hooks);
+    return kernel_file_transfer(resource, KERNEL_FILE_READ, buf, len, 1, hooks);
 }
 
 int64_t kernel_file_write(GuestFdResource resource, const void *buf, size_t len, const KernelBlockHooks *hooks) {
-    if (resource.ops && resource.ops->no_stream_write) return -LINUX_EINVAL;
-    if (!resource.ops || !resource.ops->write) return -LINUX_EBADF;
-    if (resource.ops->waits) return resource.ops->write(resource.metadata, buf, len, 0);
-    return blocking_transfer(resource, (void *)buf, len, 1, hooks);
+    return kernel_file_transfer(resource, KERNEL_FILE_WRITE, (void *)buf, len, 1, hooks);
+}
+
+int64_t kernel_file_transfer(GuestFdResource resource, KernelFileTransfer how, void *buf, size_t len, int wait,
+                             const KernelBlockHooks *hooks) {
+    const KernelFileOps *ops = resource.ops;
+    switch (how) {
+    case KERNEL_FILE_WRITE:
+        if (ops && ops->no_stream_write) return -LINUX_EINVAL;
+        if (!ops || !ops->write) return -LINUX_EBADF;
+        break;
+    case KERNEL_FILE_PEEK:
+    case KERNEL_FILE_ROOM:
+        if (!ops || !ops->pipe_peek || !ops->pipe_room) return -LINUX_EINVAL;
+        break;
+    default:
+        if (!ops || !ops->read) return -LINUX_EBADF;
+        break;
+    }
+    if (ops->waits && (how == KERNEL_FILE_READ || how == KERNEL_FILE_WRITE)) {
+        // A file that waits in its own operation reads its own flags, and is told by these not to.
+        unsigned flags = wait ? 0 : KOPEN_NONBLOCK;
+        return how == KERNEL_FILE_WRITE ? ops->write(resource.metadata, buf, len, flags)
+                                            : ops->read(resource.metadata, buf, len, flags);
+    }
+    int nonblock;
+    if (!wait) return attempt(resource, how, buf, len, &nonblock);
+    return blocking_transfer(resource, how, buf, len, hooks);
 }

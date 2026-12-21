@@ -286,11 +286,19 @@ static int64_t pty_ioctl(void *object, uint32_t request, void *argument) {
     case KERNEL_TCGETS:
         memcpy(argument, &line->termios, sizeof(line->termios));
         break;
-    case KERNEL_TCSETS: case KERNEL_TCSETSW: case KERNEL_TCSETSF: {
-        KernelTermios termios;
-        memcpy(&termios, argument, sizeof(termios));
-        if (request == KERNEL_TCSETSF) kernel_tty_flush(line, 1, 0);
-        kernel_tty_set_termios(line, &termios);
+    case KERNEL_TCGETS2: {
+        KernelTermios2 termios2;
+        kernel_tty_termios2(line, &termios2);
+        memcpy(argument, &termios2, sizeof(termios2));
+        break;
+    }
+    case KERNEL_TCSETS: case KERNEL_TCSETSW: case KERNEL_TCSETSF:
+    case KERNEL_TCSETS2: case KERNEL_TCSETSW2: case KERNEL_TCSETSF2: {
+        int two = request == KERNEL_TCSETS2 || request == KERNEL_TCSETSW2 || request == KERNEL_TCSETSF2;
+        KernelTermios2 termios = {.ispeed = line->ispeed, .ospeed = line->ospeed};
+        memcpy(&termios, argument, two ? sizeof(termios) : sizeof(termios.termios));
+        if (request == KERNEL_TCSETSF || request == KERNEL_TCSETSF2) kernel_tty_flush(line, 1, 0);
+        kernel_tty_set_termios2(line, &termios);
         wake = GUEST_EVENT_IN | GUEST_EVENT_OUT;
         break;
     }
@@ -764,6 +772,9 @@ int kernel_pty_stat(struct Instance *instance, uint32_t number, KernelStat *out)
 
 // ---- Snapshot and restore -----------------------------------------------------------------------
 
+// The record's versions: 1 keeps the line's speeds (termios2's c_ispeed and c_ospeed).
+enum { PTY_SNAPSHOT_SPEEDS = 1 };
+
 static uint64_t pty_snapshot_key(uint32_t number) {
     return (UINT64_C(0x50545900) << 32) | (uint64_t)number;
 }
@@ -776,22 +787,17 @@ static int pty_snapshot(void *object, SnapshotWriter *out) {
     const KernelPtyEnd *end = end_of(file);
     const KernelTtyLine *line = &pty->line;
     const GuestFileAsync *async = &end->async;
-    int has_async = async->async || async->owner || async->owner_type != LINUX_F_OWNER_TID || async->signal;
+    int has_async = kernel_fasync_set_up(async);
 
-    snapshot_put_u32(out, KERNEL_SNAPSHOT_KIND(KERNEL_SNAPSHOT_FILE_PTY, 0));
+    snapshot_put_u32(out, KERNEL_SNAPSHOT_KIND(KERNEL_SNAPSHOT_FILE_PTY, PTY_SNAPSHOT_SPEEDS));
     snapshot_put_u32(out, file->index);
     snapshot_put_u8(out, (uint8_t)(file->master ? 1 : 0));
     snapshot_put_u32(out, end->flags);
     snapshot_put_u8(out, (uint8_t)(has_async ? 1 : 0));
     if (has_async) {
-        snapshot_put_u8(out, (uint8_t)async->async);
-        snapshot_put_u8(out, (uint8_t)async->owner_type);
-        snapshot_put_u8(out, (uint8_t)async->signal);
-        snapshot_put_u32(out, (uint32_t)async->owner);
-        snapshot_put_u32(out, (uint32_t)async->fd);
-        snapshot_put_u32(out, async->owner_uid);
-        snapshot_put_u32(out, async->owner_euid);
-        snapshot_put_u64(out, async->owner_identity);
+        uint8_t record[KERNEL_FASYNC_RECORD];
+        kernel_fasync_encode(async, record);
+        snapshot_put_bytes(out, record, sizeof(record));
     }
     snapshot_put_u8(out, pty->locked);
     snapshot_put_u8(out, pty->master_closed);
@@ -806,6 +812,8 @@ static int pty_snapshot(void *object, SnapshotWriter *out) {
     snapshot_put_u32(out, line->termios.lflag);
     snapshot_put_u8(out, line->termios.line);
     snapshot_put_bytes(out, line->termios.cc, sizeof(line->termios.cc));
+    snapshot_put_u32(out, line->ispeed);
+    snapshot_put_u32(out, line->ospeed);
 
     // KernelWinsize
     snapshot_put_u16(out, line->size.rows);
@@ -874,18 +882,10 @@ static int read_pty_header(SnapshotReader *in, PtySnapshotHeader *h) {
     h->flags = snapshot_get_u32(in);
     h->has_async = snapshot_get_u8(in) != 0;
     if (h->has_async) {
-        h->async.async = snapshot_get_u8(in);
-        h->async.owner_type = snapshot_get_u8(in);
-        h->async.signal = snapshot_get_u8(in);
-        uint32_t owner = snapshot_get_u32(in), fd = snapshot_get_u32(in);
-        h->async.owner_uid = snapshot_get_u32(in);
-        h->async.owner_euid = snapshot_get_u32(in);
-        h->async.owner_identity = snapshot_get_u64(in);
-        if (h->async.async > 1 || h->async.owner_type > LINUX_F_OWNER_PGRP || h->async.signal > 64 ||
-            owner > INT32_MAX || fd >= GUEST_FD_LIMIT)
-            return -LINUX_EINVAL;
-        h->async.owner = (int32_t)owner;
-        h->async.fd = (int32_t)fd;
+        uint8_t record[KERNEL_FASYNC_RECORD];
+        snapshot_get_bytes(in, record, sizeof(record));
+        int error = in->error ? in->error : kernel_fasync_decode(record, 1, &h->async);
+        if (error) return error;
     }
     h->locked = snapshot_get_u8(in) != 0;
     h->master_closed = snapshot_get_u8(in) != 0;
@@ -896,7 +896,7 @@ static int read_pty_header(SnapshotReader *in, PtySnapshotHeader *h) {
     return 0;
 }
 
-static int read_pty_line(SnapshotReader *in, KernelTtyLine *line) {
+static int read_pty_line(SnapshotReader *in, uint32_t version, KernelTtyLine *line) {
     memset(line, 0, sizeof(*line));
     line->termios.iflag = snapshot_get_u32(in);
     line->termios.oflag = snapshot_get_u32(in);
@@ -904,6 +904,14 @@ static int read_pty_line(SnapshotReader *in, KernelTtyLine *line) {
     line->termios.lflag = snapshot_get_u32(in);
     line->termios.line = snapshot_get_u8(in);
     snapshot_get_bytes(in, line->termios.cc, sizeof(line->termios.cc));
+    if (version >= PTY_SNAPSHOT_SPEEDS) {
+        line->ispeed = snapshot_get_u32(in);
+        line->ospeed = snapshot_get_u32(in);
+    } else {
+        // A record from before the speeds were kept: what its codes say (TCSETS keeps them).
+        KernelTermios modes = line->termios;
+        kernel_tty_set_termios2(line, &(KernelTermios2){modes, 0, 0});
+    }
 
     line->size.rows = snapshot_get_u16(in);
     line->size.cols = snapshot_get_u16(in);
@@ -946,12 +954,11 @@ static int read_pty_line(SnapshotReader *in, KernelTtyLine *line) {
 
 static int pty_snapshot_restore(KernelSnapshotRestore *restore, uint32_t version, SnapshotReader *in,
                                 GuestFdResource *out) {
-    (void)version;
     PtySnapshotHeader h;
     if (read_pty_header(in, &h)) return -LINUX_EINVAL;
     KernelTtyLine *line_buf = malloc(sizeof(*line_buf));
     if (!line_buf) return -LINUX_ENOMEM;
-    int line_err = read_pty_line(in, line_buf);
+    int line_err = read_pty_line(in, version, line_buf);
     if (line_err) {
         free(line_buf);
         return line_err;
@@ -1069,7 +1076,7 @@ static int pty_snapshot_restore(KernelSnapshotRestore *restore, uint32_t version
 }
 
 static int pty_snapshot_link(KernelSnapshotRestore *restore, uint32_t version, SnapshotReader *in, int fd) {
-    (void)version;
+    (void)version; // the header, which reads the same in every version
     PtySnapshotHeader h;
     if (read_pty_header(in, &h)) return -LINUX_EINVAL;
     if (!h.has_async) return 0;
@@ -1082,7 +1089,7 @@ static int pty_snapshot_link(KernelSnapshotRestore *restore, uint32_t version, S
 }
 
 const KernelSnapshotFileKind kernel_pty_snapshot_kind = {
-    KERNEL_SNAPSHOT_FILE_PTY, 0, pty_snapshot_restore, pty_snapshot_link,
+    KERNEL_SNAPSHOT_FILE_PTY, PTY_SNAPSHOT_SPEEDS, pty_snapshot_restore, pty_snapshot_link,
 };
 
 int kernel_pty_attach_console(struct Instance *instance, GuestFdTable *table, GuestFileDescription **master) {

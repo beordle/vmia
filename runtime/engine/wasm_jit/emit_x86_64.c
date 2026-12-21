@@ -300,9 +300,75 @@ typedef struct {
 #define XVSTK_MAX 32
 static const uint8_t k_xvregs[4] = {X64_R8, X64_R9, X64_RDI, X64_RSI};
 
+enum {
+    XHLP_CALL_FUNC = 0,
+    XHLP_CALL_INDIRECT = 1,
+    XHLP_MEM_GROW = 2,
+    XHLP_MEM_COPY = 3,
+    XHLP_MEM_FILL = 4,
+    XHLP_ATOMIC_OP = 5,
+    XHLP_FP_UNOP = 6,
+    XHLP_FP_BINOP = 7,
+    XHLP_U2FP = 8,
+    XHLP_TRUNC_TRAP = 9,
+    XHLP_TRUNC_SAT = 10,
+    XHLP_CLZ32 = 11,
+    XHLP_CTZ32 = 12,
+    XHLP_POP32 = 13,
+    XHLP_CLZ64 = 14,
+    XHLP_CTZ64 = 15,
+    XHLP_POP64 = 16,
+    XHLP_COUNT = 17,
+};
+
+const uintptr_t *wasm_jit_x64_helpers(void) {
+    static const uintptr_t tbl[XHLP_COUNT] = {
+        [XHLP_CALL_FUNC] = (uintptr_t)&x64_helper_call_func,
+        [XHLP_CALL_INDIRECT] = (uintptr_t)&x64_helper_call_indirect,
+        [XHLP_MEM_GROW] = (uintptr_t)&x64_helper_mem_grow,
+        [XHLP_MEM_COPY] = (uintptr_t)&x64_helper_mem_copy,
+        [XHLP_MEM_FILL] = (uintptr_t)&x64_helper_mem_fill,
+        [XHLP_ATOMIC_OP] = (uintptr_t)&x64_helper_atomic_op,
+        [XHLP_FP_UNOP] = (uintptr_t)&x64_helper_fp_unop,
+        [XHLP_FP_BINOP] = (uintptr_t)&x64_helper_fp_binop,
+        [XHLP_U2FP] = (uintptr_t)&x64_helper_u2fp,
+        [XHLP_TRUNC_TRAP] = (uintptr_t)&x64_helper_trunc_trap,
+        [XHLP_TRUNC_SAT] = (uintptr_t)&x64_helper_trunc_sat,
+        [XHLP_CLZ32] = (uintptr_t)&x64_helper_clz32,
+        [XHLP_CTZ32] = (uintptr_t)&x64_helper_ctz32,
+        [XHLP_POP32] = (uintptr_t)&x64_helper_pop32,
+        [XHLP_CLZ64] = (uintptr_t)&x64_helper_clz64,
+        [XHLP_CTZ64] = (uintptr_t)&x64_helper_ctz64,
+        [XHLP_POP64] = (uintptr_t)&x64_helper_pop64,
+    };
+    return tbl;
+}
+
+typedef struct {
+    size_t call_pos; // byte offset of 0xE8 (call rel32)
+    uint32_t target_def_idx;
+} XAotCallSite;
+
+typedef struct {
+    XAotCallSite *sites;
+    size_t len, cap;
+} XAotCallList;
+
+static void xaot_call_push(XAotCallList *cl, size_t call_pos, uint32_t target_def_idx, int *err) {
+    if (*err || !cl) return;
+    if (cl->len == cl->cap) {
+        size_t nc = cl->cap ? cl->cap * 2 : 64;
+        XAotCallSite *p = (XAotCallSite *)realloc(cl->sites, nc * sizeof(*p));
+        if (!p) { *err = 1; return; }
+        cl->sites = p; cl->cap = nc;
+    }
+    cl->sites[cl->len++] = (XAotCallSite){call_pos, target_def_idx};
+}
+
 typedef struct {
     const WasmJitModule *mod;
     X64Buf *b;
+    XAotCallList *aot_calls;
     uint32_t nlocals, result_count, depth;
     XVSlot vstk[XVSTK_MAX];
     uint32_t vlen;
@@ -605,7 +671,30 @@ static int xparse_block_type(const WasmJitModule *mod, XBc *r, uint32_t *pa, uin
     return 0;
 }
 
-static int xcompile_function(const WasmJitModule *mod, uint32_t def_idx, X64Buf *b) {
+static uint32_t x64_type_param_slots(const WasmFuncType *t) {
+    uint32_t s = 0;
+    for (uint32_t i = 0; i < t->param_count; ++i) s += (t->params[i] == 0x7bu) ? 2u : 1u;
+    return s;
+}
+
+static uint32_t x64_type_result_slots(const WasmFuncType *t) {
+    uint32_t s = 0;
+    for (uint32_t i = 0; i < t->result_count; ++i) s += (t->results[i] == 0x7bu) ? 2u : 1u;
+    return s;
+}
+
+static void xemit_call_helper(XFnComp *fc, uint32_t slot, uintptr_t fn_ptr) {
+    if (fc->mod->aot_pic) {
+        x64_load_disp(fc->b, 3, X64_RAX, WX_INST, (int32_t)offsetof(WasmJitInstance, helpers));
+        x64_load_disp(fc->b, 3, X64_RAX, X64_RAX, (int32_t)(slot * 8u));
+        x64_call_reg(fc->b, X64_RAX);
+    } else {
+        x64_mov_ri64(fc->b, X64_RAX, (uint64_t)fn_ptr);
+        x64_call_reg(fc->b, X64_RAX);
+    }
+}
+
+static int xcompile_function(const WasmJitModule *mod, uint32_t def_idx, X64Buf *b, XAotCallList *aot_calls) {
     const WasmFuncDef *fdef = &mod->funcs[def_idx];
     const WasmFuncType *ftype = &mod->types[fdef->type_idx];
     XBc r = {fdef->body, fdef->body + fdef->body_len};
@@ -641,16 +730,11 @@ static int xcompile_function(const WasmJitModule *mod, uint32_t def_idx, X64Buf 
         local_slots[i] = total_local_slots;
         total_local_slots += (local_types[i] == 0x7bu) ? 2u : 1u;
     }
-    for (uint32_t p = 0; p < ftype->param_count; ++p) {
-        if (ftype->params[p] == 0x7bu) { free(local_types); free(local_slots); return -1; }
-    }
-    for (uint32_t k = 0; k < ftype->result_count; ++k) {
-        if (ftype->results[k] == 0x7bu) { free(local_types); free(local_slots); return -1; }
-    }
+    uint32_t res_slots = x64_type_result_slots(ftype);
 
     XFnComp fc;
     memset(&fc, 0, sizeof(fc));
-    fc.mod = mod; fc.b = b; fc.nlocals = total_local_slots; fc.result_count = ftype->result_count;
+    fc.mod = mod; fc.b = b; fc.aot_calls = aot_calls; fc.nlocals = total_local_slots; fc.result_count = res_slots;
 
     // Prologue: 16-byte aligned RSP before calls (+ 32B shadow space & RDI/RSI save on Win64)
     x64_push(b, X64_RBP);
@@ -680,9 +764,14 @@ static int xcompile_function(const WasmJitModule *mod, uint32_t def_idx, X64Buf 
     xemit_trap(&fc, WASM_TRAP_STACK_OVERFLOW);
     x64_patch_fixup(b, stk_ok, x64_pos(b));
 
+    uint32_t arg_slot = 0;
     for (uint32_t p = 0; p < ftype->param_count; ++p) {
-        x64_load_disp(b, 3, X64_RAX, WX_ARGS, (int32_t)(p * 8u));
-        x64_store_disp(b, 3, WX_LOC, (int32_t)(local_slots[p] * 8u), X64_RAX);
+        uint32_t wslots = (local_types[p] == 0x7bu) ? 2u : 1u;
+        for (uint32_t s = 0; s < wslots; ++s) {
+            x64_load_disp(b, 3, X64_RAX, WX_ARGS, (int32_t)((arg_slot + s) * 8u));
+            x64_store_disp(b, 3, WX_LOC, (int32_t)((local_slots[p] + s) * 8u), X64_RAX);
+        }
+        arg_slot += wslots;
     }
     if (extra > 0) {
         x64_mov_ri32(b, X64_RAX, 0);
@@ -693,7 +782,7 @@ static int xcompile_function(const WasmJitModule *mod, uint32_t def_idx, X64Buf 
         }
     }
 
-    if (!xctrl_push(&fc, XCTRL_FUNC, 0, ftype->result_count)) goto fail;
+    if (!xctrl_push(&fc, XCTRL_FUNC, 0, res_slots)) goto fail;
 
     while (r.p < r.end && !fc.err && x64_ok(b)) {
         uint8_t op;
@@ -873,10 +962,18 @@ static int xcompile_function(const WasmJitModule *mod, uint32_t def_idx, X64Buf 
             }
             if (tidx == UINT32_MAX) { fc.err = 1; break; }
             const WasmFuncType *ct = &mod->types[tidx];
-            uint32_t np = ct->param_count, nr = ct->result_count, slots = np > nr ? np : nr;
+            uint32_t np = x64_type_param_slots(ct), nr = x64_type_result_slots(ct), slots = np > nr ? np : nr;
             x64_lea_disp(b, X64_RAX, WX_VSP, (int32_t)((slots - np) * 8u));
             x64_store_disp(b, 3, WX_INST, (int32_t)offsetof(WasmJitInstance, sp), X64_RAX);
-            if (fidx >= mod->import_func_count) {
+            if (fidx >= mod->import_func_count && mod->aot_pic && fc.aot_calls) {
+                // Offline AOT: direct RIP-relative CALL rel32 (patched in pass 2; trampoline if uncompiled)
+                x64_mov_rr(b, 1, X64_ARG0, WX_INST);
+                x64_lea_disp(b, X64_ARG1, WX_VSP, -(int32_t)(np * 8u));
+                size_t call_pos = x64_pos(b);
+                x64_u8(b, 0xe8u);
+                x64_u32(b, 0u);
+                xaot_call_push(fc.aot_calls, call_pos, fidx - mod->import_func_count, &fc.err);
+            } else if (fidx >= mod->import_func_count) {
                 // Direct intra-module JIT -> JIT fast path via inst->fn_ptrs[fidx]
                 x64_load_disp(b, 3, X64_RAX, WX_INST, (int32_t)offsetof(WasmJitInstance, fn_ptrs));
                 x64_test_rr(b, 1, X64_RAX, X64_RAX);
@@ -894,15 +991,13 @@ static int xcompile_function(const WasmJitModule *mod, uint32_t def_idx, X64Buf 
                 x64_lea_disp(b, X64_ARG2, WX_VSP, -(int32_t)(np * 8u));
                 x64_mov_rr(b, 1, X64_ARG0, WX_INST);
                 x64_mov_ri32(b, X64_ARG1, fidx);
-                x64_mov_ri64(b, X64_RAX, (uint64_t)(uintptr_t)&x64_helper_call_func);
-                x64_call_reg(b, X64_RAX);
+                xemit_call_helper(&fc, XHLP_CALL_FUNC, (uintptr_t)&x64_helper_call_func);
                 x64_patch_fixup(b, done_fast, x64_pos(b));
             } else {
                 x64_lea_disp(b, X64_ARG2, WX_VSP, -(int32_t)(np * 8u));
                 x64_mov_rr(b, 1, X64_ARG0, WX_INST);
                 x64_mov_ri32(b, X64_ARG1, fidx);
-                x64_mov_ri64(b, X64_RAX, (uint64_t)(uintptr_t)&x64_helper_call_func);
-                x64_call_reg(b, X64_RAX);
+                xemit_call_helper(&fc, XHLP_CALL_FUNC, (uintptr_t)&x64_helper_call_func);
             }
             x64_test_rr(b, 0, X64_RAX, X64_RAX);
             xfx_push(&fc.trap_fxs, &fc.trap_len, &fc.trap_cap, x64_jcc_placeholder(b, X64_NE), &fc.err);
@@ -917,15 +1012,14 @@ static int xcompile_function(const WasmJitModule *mod, uint32_t def_idx, X64Buf 
             if (xbc_u32(&r, &tidx) != 0 || xbc_u32(&r, &tbl) != 0 || tidx >= mod->type_count) { fc.err = 1; break; }
             xvflush_all(&fc);
             const WasmFuncType *ct = &mod->types[tidx];
-            uint32_t np = ct->param_count, nr = ct->result_count, slots = np > nr ? np : nr;
+            uint32_t np = x64_type_param_slots(ct), nr = x64_type_result_slots(ct), slots = np > nr ? np : nr;
             xemit_pop(&fc, X64_ARG2); // elem_idx
             x64_lea_disp(b, X64_RAX, WX_VSP, (int32_t)((slots - np) * 8u));
             x64_store_disp(b, 3, WX_INST, (int32_t)offsetof(WasmJitInstance, sp), X64_RAX);
             x64_lea_disp(b, X64_ARG3, WX_VSP, -(int32_t)(np * 8u));
             x64_mov_rr(b, 1, X64_ARG0, WX_INST);
             x64_mov_ri32(b, X64_ARG1, tidx);
-            x64_mov_ri64(b, X64_RAX, (uint64_t)(uintptr_t)&x64_helper_call_indirect);
-            x64_call_reg(b, X64_RAX);
+            xemit_call_helper(&fc, XHLP_CALL_INDIRECT, (uintptr_t)&x64_helper_call_indirect);
             x64_test_rr(b, 0, X64_RAX, X64_RAX);
             xfx_push(&fc.trap_fxs, &fc.trap_len, &fc.trap_cap, x64_jcc_placeholder(b, X64_NE), &fc.err);
             int32_t ds = (int32_t)nr - (int32_t)np;
@@ -1042,8 +1136,7 @@ static int xcompile_function(const WasmJitModule *mod, uint32_t def_idx, X64Buf 
             xvflush_all(&fc);
             xemit_pop(&fc, X64_ARG1);
             x64_mov_rr(b, 1, X64_ARG0, WX_INST);
-            x64_mov_ri64(b, X64_RAX, (uint64_t)(uintptr_t)&x64_helper_mem_grow);
-            x64_call_reg(b, X64_RAX);
+            xemit_call_helper(&fc, XHLP_MEM_GROW, (uintptr_t)&x64_helper_mem_grow);
             xemit_reload_mem(&fc);
             xemit_push(&fc, X64_RAX);
             break;
@@ -1189,13 +1282,15 @@ static int xcompile_function(const WasmJitModule *mod, uint32_t def_idx, X64Buf 
             break;
         }
         case 0x67: case 0x68: case 0x69: case 0x79: case 0x7a: case 0x7b: {
+            uint32_t hslot =
+                op == 0x67 ? XHLP_CLZ32 : op == 0x68 ? XHLP_CTZ32 : op == 0x69 ? XHLP_POP32 :
+                op == 0x79 ? XHLP_CLZ64 : op == 0x7a ? XHLP_CTZ64 : XHLP_POP64;
             uint64_t (*fn)(uint64_t) =
                 op == 0x67 ? x64_helper_clz32 : op == 0x68 ? x64_helper_ctz32 : op == 0x69 ? x64_helper_pop32 :
                 op == 0x79 ? x64_helper_clz64 : op == 0x7a ? x64_helper_ctz64 : x64_helper_pop64;
             xvflush_all(&fc);
             xemit_pop(&fc, X64_ARG0);
-            x64_mov_ri64(b, X64_RAX, (uint64_t)(uintptr_t)fn);
-            x64_call_reg(b, X64_RAX);
+            xemit_call_helper(&fc, hslot, (uintptr_t)fn);
             xemit_push(&fc, X64_RAX);
             break;
         }
@@ -1300,8 +1395,7 @@ static int xcompile_function(const WasmJitModule *mod, uint32_t def_idx, X64Buf 
             xvflush_all(&fc);
             xemit_pop(&fc, X64_ARG1);
             x64_mov_ri32(b, X64_ARG0, op);
-            x64_mov_ri64(b, X64_RAX, (uint64_t)(uintptr_t)&x64_helper_fp_unop);
-            x64_call_reg(b, X64_RAX);
+            xemit_call_helper(&fc, XHLP_FP_UNOP, (uintptr_t)&x64_helper_fp_unop);
             xemit_push(&fc, X64_RAX);
             break;
         case 0x92: case 0x93: case 0x94: case 0x95:
@@ -1325,8 +1419,7 @@ static int xcompile_function(const WasmJitModule *mod, uint32_t def_idx, X64Buf 
             xemit_pop(&fc, X64_ARG2);
             xemit_pop(&fc, X64_ARG1);
             x64_mov_ri32(b, X64_ARG0, op);
-            x64_mov_ri64(b, X64_RAX, (uint64_t)(uintptr_t)&x64_helper_fp_binop);
-            x64_call_reg(b, X64_RAX);
+            xemit_call_helper(&fc, XHLP_FP_BINOP, (uintptr_t)&x64_helper_fp_binop);
             xemit_push(&fc, X64_RAX);
             break;
         case 0xa7: case 0xad:
@@ -1345,8 +1438,7 @@ static int xcompile_function(const WasmJitModule *mod, uint32_t def_idx, X64Buf 
             xemit_pop(&fc, X64_ARG1);
             x64_mov_ri32(b, X64_ARG0, op);
             x64_mov_rr(b, 1, X64_ARG2, WX_VSP);
-            x64_mov_ri64(b, X64_RAX, (uint64_t)(uintptr_t)&x64_helper_trunc_trap);
-            x64_call_reg(b, X64_RAX);
+            xemit_call_helper(&fc, XHLP_TRUNC_TRAP, (uintptr_t)&x64_helper_trunc_trap);
             x64_test_rr(b, 0, X64_RAX, X64_RAX);
             X64Fixup ok = x64_jcc_placeholder(b, X64_E);
             x64_store_disp(b, 2, WX_INST, (int32_t)offsetof(WasmJitInstance, last_trap), X64_RAX);
@@ -1368,8 +1460,7 @@ static int xcompile_function(const WasmJitModule *mod, uint32_t def_idx, X64Buf 
             xvflush_all(&fc);
             xemit_pop(&fc, X64_ARG1);
             x64_mov_ri32(b, X64_ARG0, op);
-            x64_mov_ri64(b, X64_RAX, (uint64_t)(uintptr_t)&x64_helper_u2fp);
-            x64_call_reg(b, X64_RAX);
+            xemit_call_helper(&fc, XHLP_U2FP, (uintptr_t)&x64_helper_u2fp);
             xemit_push(&fc, X64_RAX);
             break;
         case 0xb6:
@@ -1398,8 +1489,7 @@ static int xcompile_function(const WasmJitModule *mod, uint32_t def_idx, X64Buf 
             if (sub <= 7) {
                 xemit_pop(&fc, X64_ARG1);
                 x64_mov_ri32(b, X64_ARG0, sub);
-                x64_mov_ri64(b, X64_RAX, (uint64_t)(uintptr_t)&x64_helper_trunc_sat);
-                x64_call_reg(b, X64_RAX);
+                xemit_call_helper(&fc, XHLP_TRUNC_SAT, (uintptr_t)&x64_helper_trunc_sat);
                 xemit_push(&fc, X64_RAX);
             } else if (sub == 10 || sub == 11) {
                 uint8_t m1, m2;
@@ -1408,9 +1498,8 @@ static int xcompile_function(const WasmJitModule *mod, uint32_t def_idx, X64Buf 
                 xemit_pop(&fc, X64_ARG2);
                 xemit_pop(&fc, X64_ARG1);
                 x64_mov_rr(b, 1, X64_ARG0, WX_INST);
-                x64_mov_ri64(b, X64_RAX,
-                             (uint64_t)(uintptr_t)(sub == 10 ? &x64_helper_mem_copy : &x64_helper_mem_fill));
-                x64_call_reg(b, X64_RAX);
+                xemit_call_helper(&fc, sub == 10 ? XHLP_MEM_COPY : XHLP_MEM_FILL,
+                                  (uintptr_t)(sub == 10 ? &x64_helper_mem_copy : &x64_helper_mem_fill));
                 x64_test_rr(b, 0, X64_RAX, X64_RAX);
                 xfx_push(&fc.trap_fxs, &fc.trap_len, &fc.trap_cap, x64_jcc_placeholder(b, X64_NE), &fc.err);
             } else {
@@ -1641,8 +1730,7 @@ static int xcompile_function(const WasmJitModule *mod, uint32_t def_idx, X64Buf 
                 x64_mov_rr(b, 1, X64_ARG0, WX_INST);
                 x64_mov_ri32(b, X64_ARG1, sub);
                 x64_mov_rr(b, 1, X64_ARG3, WX_VSP);
-                x64_mov_ri64(b, X64_RAX, (uint64_t)(uintptr_t)&x64_helper_atomic_op);
-                x64_call_reg(b, X64_RAX);
+                xemit_call_helper(&fc, XHLP_ATOMIC_OP, (uintptr_t)&x64_helper_atomic_op);
                 x64_add_ri(b, 1, WX_VSP, 8);
                 fc.depth++;
                 break;
@@ -1756,7 +1844,7 @@ done_body:
     {
         size_t rp = x64_pos(b);
         for (size_t k = 0; k < fc.ret_len; ++k) x64_patch_fixup(b, fc.ret_fxs[k], rp);
-        for (uint32_t k = ftype->result_count; k > 0; --k) {
+        for (uint32_t k = res_slots; k > 0; --k) {
             x64_sub_ri(b, 1, WX_VSP, 8);
             x64_load_disp(b, 3, X64_RAX, WX_VSP, 0);
             x64_store_disp(b, 3, WX_ARGS, (int32_t)((k - 1u) * 8u), X64_RAX);
@@ -1795,6 +1883,41 @@ fail:
     return -1;
 }
 
+static int xaot_patch_direct_calls(const WasmJitModule *mod, X64Buf *b, const WasmJitCompiled *out,
+                                   const XAotCallList *cl) {
+    if (!cl || cl->len == 0) return 0;
+    size_t *tramp_off = (size_t *)malloc(mod->func_count * sizeof(size_t));
+    if (!tramp_off) return -1;
+    for (uint32_t i = 0; i < mod->func_count; ++i) tramp_off[i] = SIZE_MAX;
+
+    for (size_t i = 0; i < cl->len; ++i) {
+        size_t cp = cl->sites[i].call_pos;
+        uint32_t di = cl->sites[i].target_def_idx;
+        size_t target_off = out->func_offsets[di];
+        if (target_off == SIZE_MAX) {
+            if (tramp_off[di] == SIZE_MAX) {
+                tramp_off[di] = x64_pos(b);
+                // Tail-call trampoline: ARG0=inst, ARG1=args_res -> x64_helper_call_func(ARG0=inst, ARG1=fidx, ARG2=args_res)
+                x64_mov_rr(b, 1, X64_ARG2, X64_ARG1);
+                x64_mov_ri32(b, X64_ARG1, mod->import_func_count + di);
+                x64_load_disp(b, 3, X64_RAX, WX_INST, (int32_t)offsetof(WasmJitInstance, helpers));
+                x64_load_disp(b, 3, X64_RAX, X64_RAX, (int32_t)(XHLP_CALL_FUNC * 8u));
+                x64_jmp_reg(b, X64_RAX);
+            }
+            target_off = tramp_off[di];
+        }
+        int64_t rel = (int64_t)target_off - (int64_t)(cp + 5u);
+        if (rel < INT32_MIN || rel > INT32_MAX) {
+            free(tramp_off);
+            return -1;
+        }
+        int32_t rel32 = (int32_t)rel;
+        memcpy(b->out + cp + 1u, &rel32, 4);
+    }
+    free(tramp_off);
+    return x64_ok(b) ? 0 : -1;
+}
+
 int wasm_jit_compile_x64(const WasmJitModule *mod, uint8_t *code_buf, size_t cap_bytes, WasmJitCompiled *out) {
     memset(out, 0, sizeof(*out));
     if (!mod || !code_buf || cap_bytes == 0) return -1;
@@ -1807,13 +1930,21 @@ int wasm_jit_compile_x64(const WasmJitModule *mod, uint8_t *code_buf, size_t cap
     }
     X64Buf b;
     x64_buf_init(&b, code_buf, cap_bytes);
+    XAotCallList aot_calls = {0};
     for (uint32_t i = 0; i < mod->func_count; ++i) {
         out->func_offsets[i] = x64_pos(&b);
-        if (xcompile_function(mod, i, &b) != 0) {
+        if (xcompile_function(mod, i, &b, mod->aot_pic ? &aot_calls : NULL) != 0) {
+            free(aot_calls.sites);
             wasm_jit_compiled_destroy(out);
             return -1;
         }
     }
+    if (mod->aot_pic && xaot_patch_direct_calls(mod, &b, out, &aot_calls) != 0) {
+        free(aot_calls.sites);
+        wasm_jit_compiled_destroy(out);
+        return -1;
+    }
+    free(aot_calls.sites);
     out->code_bytes = x64_pos(&b);
     return 0;
 }
@@ -1835,11 +1966,13 @@ int wasm_jit_compile_x64_partial(const WasmJitModule *mod, uint8_t *code_buf, si
 
     X64Buf b;
     x64_buf_init(&b, code_buf, cap_bytes);
+    XAotCallList aot_calls = {0};
     uint32_t compiled = 0;
     for (uint32_t i = 0; i < mod->func_count; ++i) {
         size_t saved_len = b.len;
+        size_t saved_calls = aot_calls.len;
         size_t off = x64_pos(&b);
-        if (xcompile_function(mod, i, &b) == 0 && x64_ok(&b)) {
+        if (xcompile_function(mod, i, &b, mod->aot_pic ? &aot_calls : NULL) == 0 && x64_ok(&b)) {
             out->func_offsets[i] = off;
             ++compiled;
         } else {
@@ -1847,10 +1980,17 @@ int wasm_jit_compile_x64_partial(const WasmJitModule *mod, uint8_t *code_buf, si
             b.len = saved_len;
             b.overflow = 0;
             b.error = 0;
+            aot_calls.len = saved_calls;
             out->func_offsets[i] = SIZE_MAX;
             if (full) break;
         }
     }
+    if (mod->aot_pic && xaot_patch_direct_calls(mod, &b, out, &aot_calls) != 0) {
+        free(aot_calls.sites);
+        wasm_jit_compiled_destroy(out);
+        return -1;
+    }
+    free(aot_calls.sites);
     out->code_bytes = x64_pos(&b);
     if (out_compiled_count) *out_compiled_count = compiled;
     return 0;

@@ -5,6 +5,7 @@
 #include "core/linux_errno.h"
 
 #include <assert.h>
+#include <stdlib.h>
 #include <string.h>
 
 enum {
@@ -38,7 +39,10 @@ void guest_paged_init(GuestPaged *window, const GuestPagedHost *host, unsigned s
                  .apart = guest_paged_apart_view},
         .host = host, .slot = slot, .load = load, .store = store, .pages = pages, .chunks = chunks,
     };
+    kernel_mutex_init(&window->own_lock);
 }
+
+void guest_paged_destroy(GuestPaged *window) { kernel_mutex_destroy(&window->own_lock); }
 
 // Whether chunk `chunk` (one the window has) is not the window's alone: the chunk of zeroes, bytes the
 // host lent, or a chunk another window holds too.
@@ -137,13 +141,15 @@ uint64_t guest_paged_own(GuestPaged *window, uint64_t start, uint64_t size) {
         }
         return done;
     }
-    uint64_t shift = window->view.shift;
+    uint64_t shift = window->view.shift, owned = size;
+    kernel_mutex_lock(&window->own_lock); // what another thread makes its own meanwhile is looked at after
     for (uint64_t chunk = start >> shift; size && chunk <= (start + size - 1) >> shift; ++chunk)
         if (needs_own(window, chunk) && own(window, chunk)) {
-            uint64_t owned = (chunk << shift) - start;
-            return chunk << shift > start ? owned : 0;
+            owned = chunk << shift > start ? (chunk << shift) - start : 0;
+            break;
         }
-    return size;
+    kernel_mutex_unlock(&window->own_lock);
+    return owned;
 }
 
 // The first two steps of making [start, start + size) (whole pages, mapped) read as zeroes: a chunk
@@ -260,6 +266,49 @@ int guest_paged_map(GuestPaged *window, uint64_t start, uint64_t size, unsigned 
     }
     if (error) guest_paged_unmap(window, start, size);
     return error;
+}
+
+int guest_paged_map_unmapped(GuestPaged *window, uint64_t start, uint64_t size, unsigned access) {
+    uint64_t first = start / PAGE, end = (start + size) / PAGE;
+    uint8_t *was = NULL; // which pages it mapped, to unmap again where one run fails
+    for (uint64_t page = first; page < end;) {
+        if (window->pages[page]) {
+            ++page;
+            continue;
+        }
+        uint64_t run = page;
+        while (run < end && !window->pages[run]) ++run;
+        if (!was) {
+            was = calloc((size_t)((end - first + 7) / 8), 1);
+            if (!was) return -LINUX_ENOMEM;
+        }
+        int error = guest_paged_map(window, page * PAGE, (run - page) * PAGE, access);
+        if (error) {
+            for (uint64_t back = first; back < page;) {
+                if (!(was[(back - first) / 8] & (1u << ((back - first) % 8)))) {
+                    ++back;
+                    continue;
+                }
+                uint64_t stop = back;
+                while (stop < page && (was[(stop - first) / 8] & (1u << ((stop - first) % 8)))) ++stop;
+                guest_paged_unmap(window, back * PAGE, (stop - back) * PAGE);
+                back = stop;
+            }
+            free(was);
+            return error;
+        }
+        for (uint64_t i = page; i < run; ++i) was[(i - first) / 8] |= (uint8_t)(1u << ((i - first) % 8));
+        page = run;
+    }
+    free(was);
+    return 0;
+}
+
+int guest_paged_empty(const GuestPaged *window) {
+    if (window->apart) return 0;
+    for (uint64_t chunk = 0; chunk < window->chunks; ++chunk)
+        if (window->slot[chunk]) return 0;
+    return 1;
 }
 
 void guest_paged_protect(GuestPaged *window, uint64_t start, uint64_t size, unsigned access) {
@@ -413,7 +462,7 @@ static int copy_piece(GuestPaged *window, uint64_t from, uint64_t to, uint64_t s
 
 // The pages of [start, start + size) of `window` (whole pages of one chunk), whose shared memory went
 // elsewhere, are its own memory from now on, as they allowed (what is there the caller replaces).
-static void unshare(GuestPaged *window, uint64_t start, uint64_t size) {
+static void unshare_pages(GuestPaged *window, uint64_t start, uint64_t size) {
     for (uint64_t page = start / PAGE; page < (start + size) / PAGE; ++page) {
         unsigned bits = window->pages[page] & ACCESS;
         if (window->pages[page] & APART) guest_paged_apart_drop(window, page, page + 1);
@@ -446,7 +495,7 @@ int guest_paged_move(GuestPaged *window, uint64_t from, uint64_t to, uint64_t si
             int error = guest_paged_apart_take(window, b, window, a, piece, 0);
             settle(window, ours);
             if (error) return error;
-            unshare(window, a, piece);
+            unshare_pages(window, a, piece);
         } else {
             int error = copy_piece(window, a, b, piece);
             if (error) return error;

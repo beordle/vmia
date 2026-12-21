@@ -56,7 +56,9 @@ void linux_keeper_forked(void);
 // Reaps a child of this host process that ended, stopped or continued (as wait4 with WNOHANG,
 // WUNTRACED, WCONTINUED and __WALL), one that ended once its keeper is done
 // (kernel_instance_process_ending). Its pid, with its wait status and resource usage, or 0 when no
-// child is ready.
+// child is ready. Of one that ended it first tells the instance it is reaping it
+// (kernel_instance_reap_begin): the caller ends that with kernel_instance_reap_end once it has
+// reported the end (kernel_instance_process_gone).
 pid_t linux_reap_child(Instance *instance, int *status, struct rusage *usage);
 
 #endif

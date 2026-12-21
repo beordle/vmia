@@ -58,7 +58,8 @@
 //     module's memory (B, G, R, A bytes; A is 255 without `alpha`), valid only during the call
 //
 // Input goes back with pointer(id, x, y), button(id, code, pressed), axis(id, axis, value),
-// leave(id), key(id, code, pressed, modifiers, locked), focus(id, focused), configure(id, width,
+// touch(id, touch, phase, x, y) (a finger of a touchscreen, `touch` its id, `phase` 'down', 'move',
+// 'up' or 'cancel'), leave(id), key(id, code, pressed, modifiers, locked), focus(id, focused), configure(id, width,
 // height, maximized, resizing), close(id) and clipboard(text): coordinates in the window's logical
 // pixels, codes Linux's evdev ones (BTN_LEFT 0x110, KEY_A 30), modifiers display_hal.h's bits.
 // screen(width, height, scale), before run, is the size of the screen the guest is told of.
@@ -73,6 +74,8 @@ import {
 } from './wasm_stream_instrument.mjs';
 import {parseDylinkSection, WasmDylinkContext} from './wasm_dylink.mjs';
 import {handleSharedFutex} from './native_wasm_mt_worker.mjs';
+
+const TOUCH_PHASES = {down: 0, move: 1, up: 2, cancel: 3}; // display_hal.h's DISPLAY_TOUCH_*
 
 function parseImportedMemoryLimits(bytes) {
   const buf = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
@@ -126,6 +129,23 @@ const AOT_TRAMPOLINE = new Uint8Array([
   0x03, 0x02, 0x01, 0x01, // one function of type 1
   0x07, 0x08, 0x01, 0x04, 0x63, 0x61, 0x6c, 0x6c, 0x00, 0x00, // export "call"
   0x0a, 0x0d, 0x01, 0x0b, 0x00, 0x20, 0x01, 0x20, 0x02, 0x20, 0x00, 0x11, 0x00, 0x00, 0x0b, // its code
+]);
+
+// The module through which a block of the live JIT goes on in another module (arch/ir/wasm.h,
+// IR_WASM_F_DETACHED): tail(context, fuel, function) is return_call_indirect of the blocks' table,
+// jump(...) call_indirect (WebKit's, refactor/39-aot.md section 10.7). Only it and the modules made
+// ahead of time import the table, so a module of the live JIT goes once the table no longer holds
+// its blocks, even where an engine keeps every instance that imports a table as long as the table
+// (V8 12.4, Node 22; section 10.14).
+export const JIT_GATE = new Uint8Array([
+  0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+  0x01, 0x0e, 0x02, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f, 0x60, 0x03, 0x7f, 0x7f, 0x7f, 0x01, 0x7f, // types
+  0x02, 0x10, 0x01, 0x04, 0x76, 0x6d, 0x69, 0x61, 0x05, 0x74, 0x61, 0x62, 0x6c, 0x65, 0x01, 0x70, 0x00, 0x00, // import
+  0x03, 0x03, 0x02, 0x01, 0x01, // two functions of type 1
+  0x07, 0x0f, 0x02, 0x04, 0x74, 0x61, 0x69, 0x6c, 0x00, 0x00, 0x04, 0x6a, 0x75, 0x6d, 0x70, 0x00, 0x01, // exports
+  0x0a, 0x19, 0x02,
+  0x0b, 0x00, 0x20, 0x00, 0x20, 0x01, 0x20, 0x02, 0x13, 0x00, 0x00, 0x0b, // tail
+  0x0b, 0x00, 0x20, 0x00, 0x20, 0x01, 0x20, 0x02, 0x11, 0x00, 0x00, 0x0b, // jump
 ]);
 
 // The module "gl" of an embedder without a GL: no context can be made (host/wasm/gl.c), and no
@@ -346,10 +366,12 @@ export class Vmia {
     // section 6.5), and the page then waits for ever. The module is 71 bytes: no browser limits a
     // synchronous compile of it, on the main thread or off it.
     const trampoline = {instance: new WebAssembly.Instance(new WebAssembly.Module(AOT_TRAMPOLINE), {vmia: {table: vmia.#table}})};
+    vmia.#jitGate = new WebAssembly.Instance(new WebAssembly.Module(JIT_GATE), {vmia: {table: vmia.#table}}).exports;
     const imports = {wasi_snapshot_preview1: vmia.#wasi(), vmia: {
       aot_load: (number, sha256, functions, image) => vmia.#aotLoad(number, sha256, functions, image),
       aot_call: trampoline.instance.exports.call,
       aot_jit: (ptr, len, functions) => vmia.#aotJit(ptr, len, functions),
+      aot_jit_free: (base, functions) => vmia.#aotJitFree(base >>> 0, functions >>> 0),
       snapshot_size: () => vmia.#snapshotSize,
       snapshot_read: (offset, length, dstPtr) => vmia.#onSnapshotRead(offset, length, dstPtr),
       snapshot_base_open: (urlPtr, urlLen, etagPtr, etagLen, sizeOutPtr) =>
@@ -399,7 +421,9 @@ export class Vmia {
   #workers = [];  // M:N helper workers (Node worker_threads or browser Web Workers)
   #workerAotAcks = new Map(); // module number -> {remaining, resolve}
   #output;
-  #table; // the blocks of the modules made ahead of time
+  #table; // the blocks of the modules made ahead of time and of the live JIT's
+  #jitGate; // JIT_GATE's exports
+  #jitFree = []; // [base, count]: runs of #table the live JIT let go of, by base, none adjacent
   #aotLoaders = []; // aot()'s loads, by image
   #regionCache = new Map(); // region header -> {ptr, size} kept in translator Wasm linear memory
   #regionCacheBytes = 0;
@@ -2627,10 +2651,100 @@ export class Vmia {
     });
   }
 
+  static #insertFileIntoPack(baseBytes, guestPath, dataBytes) {
+    const enc = new TextEncoder();
+    const dec = new TextDecoder();
+    const pathBytes = enc.encode(guestPath);
+    const pathLen = pathBytes.length + 1;
+    // Detect existing ELFROOT1/2/3 pack so we preserve every file/dir/symlink in the target rootfs.
+    let recSz = 0;
+    if (baseBytes && baseBytes.length >= 24) {
+      const m = dec.decode(baseBytes.subarray(0, 8));
+      if (m === 'ELFROOT3') recSz = 40;
+      else if (m === 'ELFROOT2') recSz = 32;
+      else if (m === 'ELFROOT1') recSz = 24;
+    }
+    if (!recSz) {
+      const poolStart = 24 + 40;
+      const poolEnd = poolStart + pathLen;
+      const out = new Uint8Array(poolEnd + dataBytes.length);
+      const dv = new DataView(out.buffer);
+      out.set([0x45, 0x4c, 0x46, 0x52, 0x4f, 0x4f, 0x54, 0x33], 0);
+      dv.setBigUint64(8, 1n, true);
+      dv.setBigUint64(16, BigInt(poolEnd), true);
+      dv.setBigUint64(24, BigInt(poolStart), true);
+      dv.setBigUint64(32, BigInt(poolEnd), true);
+      dv.setBigUint64(40, BigInt(dataBytes.length), true);
+      dv.setUint32(48, 0o100755, true);
+      out.set(pathBytes, poolStart);
+      out[poolStart + pathBytes.length] = 0;
+      out.set(dataBytes, poolEnd);
+      return out;
+    }
+    const bdv = new DataView(baseBytes.buffer, baseBytes.byteOffset, baseBytes.byteLength);
+    const oldCount = Number(bdv.getBigUint64(8, true));
+    const oldPoolEnd = Number(bdv.getBigUint64(16, true));
+    const oldRecEnd = 24 + oldCount * recSz;
+    const oldPoolLen = oldPoolEnd - oldRecEnd;
+    const oldDataLen = baseBytes.length - oldPoolEnd;
+    // Find sorted insertion index (imagefs uses binary search over record paths).
+    let ins = oldCount;
+    for (let i = 0; i < oldCount; ++i) {
+      const pOff = Number(bdv.getBigUint64(24 + i * recSz, true));
+      let pEnd = pOff;
+      while (pEnd < oldPoolEnd && baseBytes[pEnd] !== 0) pEnd++;
+      const existing = dec.decode(baseBytes.subarray(pOff, pEnd));
+      if (guestPath <= existing) { ins = i; break; }
+    }
+    const newPoolStart = oldRecEnd + recSz;
+    const newPoolEnd = oldPoolEnd + recSz + pathLen;
+    const out = new Uint8Array(newPoolEnd + oldDataLen + dataBytes.length);
+    const dv = new DataView(out.buffer);
+    out.set(baseBytes.subarray(0, 8), 0);
+    dv.setBigUint64(8, BigInt(oldCount + 1), true);
+    dv.setBigUint64(16, BigInt(newPoolEnd), true);
+    // Copy records before `ins`, insert new record, then records from `ins`..oldCount-1
+    const shiftRec = (srcIdx, dstIdx) => {
+      const sOff = 24 + srcIdx * recSz;
+      const dOff = 24 + dstIdx * recSz;
+      out.set(baseBytes.subarray(sOff, sOff + recSz), dOff);
+      const oldP = bdv.getBigUint64(sOff, true);
+      const oldD = bdv.getBigUint64(sOff + 8, true);
+      dv.setBigUint64(dOff, oldP + BigInt(recSz), true);
+      // Symlinks store target inside string pool (< oldPoolEnd), regular files in data (>= oldPoolEnd)
+      const shiftD = Number(oldD) < oldPoolEnd ? BigInt(recSz) : BigInt(recSz + pathLen);
+      dv.setBigUint64(dOff + 8, oldD + shiftD, true);
+    };
+    for (let i = 0; i < ins; ++i) shiftRec(i, i);
+    const insOff = 24 + ins * recSz;
+    dv.setBigUint64(insOff, BigInt(newPoolStart + oldPoolLen), true);
+    dv.setBigUint64(insOff + 8, BigInt(newPoolEnd + oldDataLen), true);
+    dv.setBigUint64(insOff + 16, BigInt(dataBytes.length), true);
+    if (recSz >= 32) dv.setUint32(insOff + 24, 0o100755, true);
+    for (let i = ins; i < oldCount; ++i) shiftRec(i, i + 1);
+    // String pool + appended path
+    out.set(baseBytes.subarray(oldRecEnd, oldPoolEnd), newPoolStart);
+    out.set(pathBytes, newPoolStart + oldPoolLen);
+    out[newPoolStart + oldPoolLen + pathBytes.length] = 0;
+    // Original file data + appended wasm binary
+    out.set(baseBytes.subarray(oldPoolEnd), newPoolEnd);
+    out.set(dataBytes, newPoolEnd + oldDataLen);
+    return out;
+  }
+
   // Restore a portable VMIAWASM snapshot in a fresh Vmia instance and resume execution!
+  // If `progPath` is null/empty, injects snap.rawBytes into the mounted rootfs pack at
+  // /.vmia_snap.wasm so snapshots from any host restore cleanly even on a bare rootfs.
   async restoreNativeWasm(snapBytes, rootName, progPath, options = {}) {
     const snap = Vmia.decodeNativeWasmSnapshot(snapBytes);
     this.#nativeSnapRestore = snap;
+    if (!progPath) {
+      const packInfo = this.#packs.get(rootName);
+      const basePack = packInfo ? this.#bytes().slice(packInfo.at, packInfo.at + packInfo.size) : null;
+      const merged = Vmia.#insertFileIntoPack(basePack, '/.vmia_snap.wasm', snap.rawBytes);
+      this.image('__vmia_snap_root', merged);
+      return this.run(['run', '--root', '__vmia_snap_root', '/.vmia_snap.wasm'], options);
+    }
     return this.run(['run', '--root', rootName, progPath], options);
   }
 
@@ -3147,6 +3261,10 @@ export class Vmia {
   // prepare only for a snapshot/restore, never during ordinary startup or for a range-backed root.
   // `options.blob`: the snapshot as snapshotBlob gives it.
   async snapshotAsync(name, options = {}) {
+    if (this.#nativeWasm.size > 0) {
+      const snap = await this.snapshotNativeWasm({exit: Boolean(options.stop)});
+      return options.blob ? new Blob([snap]) : snap;
+    }
     while (this.#capture) await this.#capture;
     this.#capture = this.#prepareImageDigest(name);
     try {
@@ -3578,7 +3696,7 @@ export class Vmia {
         return 0;
       }
       this.#jitBinding = entry;
-      if (!this.#exports.vmia_jit_replay(ptr, entry.receipt.length, entry.functions)) {
+      if (!this.#exports.vmia_jit_replay(ptr, entry.receipt.length, entry.functions, entry.encoded.length)) {
         ++stats.rejected;
         return 0;
       }
@@ -3685,19 +3803,60 @@ export class Vmia {
       memory: this.#memory ?? this.#exports.memory, table: this.#table,
       base: new WebAssembly.Global({value: 'i32', mutable: false}, base),
       helper: this.#exports.vmia_aot_helper, op: this.#exports.vmia_aot_op, access: this.#exports.vmia_aot_access,
+      tail: this.#jitGate.tail, jump: this.#jitGate.jump,
     }});
+    let base = 0;
     try {
       const encoded = binding?.encoded ?? this.#bytes().slice(ptr >>> 0, (ptr >>> 0) + (len >>> 0));
       const compiled = binding?.compiled ?? new WebAssembly.Module(encoded);
-      const base = this.#table.grow(functions);
-      new WebAssembly.Instance(compiled, imports(base));
+      base = this.#jitPlace(functions);
+      const own = new WebAssembly.Instance(compiled, imports(base)).exports.t;
+      // A detached module's blocks into the table; one that imports the table put them there.
+      if (own) {
+        if (own.length !== functions) throw new RangeError('module of another size');
+        for (let i = 0; i < functions; ++i) this.#table.set(base + i, own.get(i));
+      }
       const entry = this.#jitRecording ? this.#recordJit(encoded, functions) : binding;
       if (entry && this.#jitCandidates) this.#jitCandidates.push({entry, compiled, base});
       return base;
     } catch {
-      if (actionPtr) this.#exports.vmia_free(actionPtr);
-      if (childPtr) this.#exports.vmia_free(childPtr);
+      if (base) this.#aotJitFree(base, functions);
       return 0;
+    }
+  }
+
+  // Where `functions` slots of the table for the live JIT are: the first run let go of that is
+  // long enough, else the table's end.
+  #jitPlace(functions) {
+    const free = this.#jitFree;
+    for (let i = 0; i < free.length; ++i) {
+      const run = free[i];
+      if (run[1] < functions) continue;
+      const base = run[0];
+      if (run[1] === functions) free.splice(i, 1);
+      else run[0] += functions, run[1] -= functions;
+      return base;
+    }
+    return this.#table.grow(functions);
+  }
+
+  // The import "aot_jit_free": the live JIT let go of a module (39-aot.md section 10.14). Nothing
+  // calls its slots again; the table no longer holds its functions, so its instance can go.
+  #aotJitFree(base, functions) {
+    if (!base || !functions || base + functions > this.#table.length) return;
+    for (let i = 0; i < functions; ++i) this.#table.set(base + i, null);
+    if (this.#jitCandidates) this.#jitCandidates = this.#jitCandidates.filter(c => c.base !== base);
+    const free = this.#jitFree;
+    let at = 0;
+    while (at < free.length && free[at][0] < base) ++at;
+    free.splice(at, 0, [base, functions]);
+    if (at + 1 < free.length && base + functions === free[at + 1][0]) {
+      free[at][1] += free[at + 1][1];
+      free.splice(at + 1, 1);
+    }
+    if (at > 0 && free[at - 1][0] + free[at - 1][1] === base) {
+      free[at - 1][1] += free[at][1];
+      free.splice(at, 1);
     }
   }
 
@@ -3805,6 +3964,8 @@ export class Vmia {
   button(id, code, pressed) { this.#display('button', id, code, pressed ? 1 : 0); }
   axis(id, axis, value) { this.#display('axis', id, axis, value); }
   leave(id) { this.#display('leave', id); }
+  // A finger of the page's touchscreen: `touch` its id from 'down' to 'up' or 'cancel'.
+  touch(id, touch, phase, x, y) { this.#display('touch', id, touch, TOUCH_PHASES[phase] ?? 3, x, y); }
   key(id, code, pressed, modifiers = 0, locked = 0) { this.#display('key', id, code, pressed ? 1 : 0, modifiers, locked); }
   focus(id, focused) { this.#display('focus', id, focused ? 1 : 0); }
   configure(id, width, height, maximized = false, resizing = false) {

@@ -12,7 +12,7 @@
 
 static GuestIsaRequirement requirement_of(const unsigned char *insn, size_t len) {
     X86Decoded d;
-    CHECK_EQ(x86_decode(insn, len, &d), 0);
+    CHECK_EQ(x86_decode_as(insn, len, &d, X86_DECODE_AS_AMD), 0); // XOP's, as an AMD CPU has it
     CHECK_EQ(d.len, len);
     return x86_isa_requirement(&d);
 }

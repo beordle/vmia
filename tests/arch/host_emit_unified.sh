@@ -434,9 +434,9 @@ EOF
         test "$mt_a64_out" = "$mt_x64_out"
     fi
 
-    if [ "$run_a64" = 1 ]; then
-        printf '==> [8/8] Zero-JIT AArch64 PIC AOT + NEON SIMD128 + cross-arch VMIAWASM migration\n'
-        aot_srcs=$(runtime_sources runtime wasm32-aot-tool wasm-jit-aarch64)
+    if [ "$run_a64" = 1 ] || [ "$run_x64" = 1 ]; then
+        printf '==> [8/8] Zero-JIT AArch64+x86-64 PIC AOT + v128 ABI + rootfs/pack bundle + cross-arch migration\n'
+        aot_srcs=$(runtime_sources runtime wasm32-aot-tool)
         # shellcheck disable=SC2086
         cc -std=c11 -O2 -Wall -Wextra -Werror -I runtime $aot_srcs -lm -o "$out/wasm32_aot"
 
@@ -450,6 +450,13 @@ extern int64_t __vmia_syscall(int64_t nr, int64_t a0, int64_t a1, int64_t a2,
 
 static int32_t g_a[64];
 static int32_t g_b[64];
+
+__attribute__((noinline))
+static v128_t vec_fma_step(v128_t acc, v128_t a, v128_t b, int32_t bias) {
+    v128_t prod = wasm_i32x4_mul(a, b);
+    v128_t bv = wasm_i32x4_splat(bias);
+    return wasm_i32x4_add(wasm_i32x4_add(acc, prod), bv);
+}
 
 __attribute__((noinline))
 static uint32_t fib(uint32_t n) {
@@ -474,7 +481,7 @@ void _start(void) {
     for (int i = 0; i < 64; i += 4) {
         v128_t va = wasm_v128_load(&g_a[i]);
         v128_t vb = wasm_v128_load(&g_b[i]);
-        acc = wasm_i32x4_add(acc, wasm_i32x4_mul(va, vb));
+        acc = vec_fma_step(acc, va, vb, i + 7);
     }
     uint64_t s1 = (uint64_t)(uint32_t)(wasm_i32x4_extract_lane(acc, 0) + wasm_i32x4_extract_lane(acc, 1) +
                                        wasm_i32x4_extract_lane(acc, 2) + wasm_i32x4_extract_lane(acc, 3));
@@ -487,11 +494,8 @@ EOF
         "$zig" cc -target wasm32-freestanding -O2 -msimd128 -nostdlib \
             -Wl,--entry=_start -Wl,--export=_start \
             "$out/aot_guest.c" -o "$out/aot_guest.wasm"
-        "$out/wasm32_aot" --guard-pages "$out/aot_guest.wasm" "$out/aot_guest.S" aot_guest
-        cc -c "$out/aot_guest.S" -o "$out/aot_guest.o"
-        if command -v otool >/dev/null 2>&1; then
-            otool -l "$out/aot_guest.o" | grep -A 8 "sectname __text" | grep -q "nreloc 0"
-        fi
+        "$out/wasm32_aot" --arch aarch64 --guard-pages "$out/aot_guest.wasm" "$out/aot_guest_a64.S" aot_guest
+        "$out/wasm32_aot" --arch x86_64 --guard-pages "$out/aot_guest.wasm" "$out/aot_guest_x64.S" aot_guest
 
         cat >"$out/aot_vm_runner.c" <<'EOF'
 #include "engine/wasm32/wasm32_vm.h"
@@ -501,7 +505,9 @@ EOF
 #include <sys/mman.h>
 #include <unistd.h>
 
-#ifdef USE_AOT_MODULE
+#ifdef USE_AOT_BUNDLE
+extern const Wasm32AotBundle w32root_aot_bundle;
+#elif defined(USE_AOT_MODULE)
 extern const Wasm32AotModule aot_guest_aot_module;
 #endif
 
@@ -551,7 +557,7 @@ static void on_snap(void *c, const uint8_t *b, size_t n) {
     FILE *f = fopen(g->snap_out, "wb");
     if (f) { fwrite(b, 1, n, f); fclose(f); }
 }
-#ifndef USE_AOT_MODULE
+#if !defined(USE_AOT_MODULE) && !defined(USE_AOT_BUNDLE)
 static void wb(void *c) { Ctx *g = (Ctx *)c; mprotect(g->arena, g->arena_cap, PROT_READ | PROT_WRITE); }
 static void we(void *c, void *p, size_t l) { Ctx *g = (Ctx *)c; (void)p; (void)l; mprotect(g->arena, g->arena_cap, PROT_READ | PROT_EXEC); }
 #endif
@@ -571,8 +577,11 @@ int main(int argc, char **argv) {
     if (argc < 3) return 2;
     const char *mode = argv[1];
     size_t sz = 0;
-    uint8_t *buf = rd_all(argv[2], &sz);
-    if (!buf) return 2;
+    uint8_t *buf = NULL;
+    if (strcmp(argv[2], "-") != 0) {
+        buf = rd_all(argv[2], &sz);
+        if (!buf) return 2;
+    }
     Ctx ctx = {0};
     if (strcmp(mode, "snap") == 0 && argc >= 4) ctx.snap_out = argv[3];
     Wasm32HostOps ops = {
@@ -582,7 +591,7 @@ int main(int argc, char **argv) {
         .check_snapshot = ctx.snap_out ? chk_snap : NULL,
         .on_snapshot = ctx.snap_out ? on_snap : NULL,
     };
-#ifndef USE_AOT_MODULE
+#if !defined(USE_AOT_MODULE) && !defined(USE_AOT_BUNDLE)
     ctx.arena_cap = 8u << 20;
     ctx.arena = (uint8_t *)mmap(NULL, ctx.arena_cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     ops.jit_code_base = ctx.arena;
@@ -591,7 +600,10 @@ int main(int argc, char **argv) {
     ops.jit_write_end = we;
 #endif
     Wasm32Vm *vm = wasm32_vm_create(&ops);
-#ifdef USE_AOT_MODULE
+#ifdef USE_AOT_BUNDLE
+    if (wasm32_vm_register_aot_bundle(vm, &w32root_aot_bundle) != 0) return 3;
+    wasm32_vm_set_main_path(vm, "/bin/app");
+#elif defined(USE_AOT_MODULE)
     if (wasm32_vm_register_aot_named(vm, "extra.so", &aot_guest_aot_module) != 0) return 3;
     if (wasm32_vm_register_aot_named(vm, "main", &aot_guest_aot_module) != 0) return 3;
 #endif
@@ -607,31 +619,93 @@ int main(int argc, char **argv) {
 }
 EOF
         ew32=$(runtime_sources runtime engine-wasm32-core)
-        w32_a64=$(runtime_sources runtime wasm32-jit-aarch64)
-        # shellcheck disable=SC2086
-        cc -std=c11 -D_GNU_SOURCE -DUSE_AOT_MODULE -O2 -I runtime \
-            "$out/aot_vm_runner.c" "$out/aot_guest.o" $ew32 $w32_a64 -lm -o "$out/aot_runner_a64"
-        aot_ref=$("$out/aot_runner_a64" run "$out/aot_guest.wasm" | tr '\n' ' ')
-        printf '  AArch64 Zero-JIT AOT (nreloc=0): %s\n' "$aot_ref"
+        aot_a64_ref=""
+        aot_x64_ref=""
+        if [ "$run_a64" = 1 ]; then
+            cc -c "$out/aot_guest_a64.S" -o "$out/aot_guest_a64.o"
+            if command -v otool >/dev/null 2>&1; then
+                otool -l "$out/aot_guest_a64.o" | grep -A 8 "sectname __text" | grep -q "nreloc 0"
+            fi
+            w32_a64=$(runtime_sources runtime wasm32-jit-aarch64)
+            # shellcheck disable=SC2086
+            cc -std=c11 -D_GNU_SOURCE -DUSE_AOT_MODULE -O2 -I runtime \
+                "$out/aot_vm_runner.c" "$out/aot_guest_a64.o" $ew32 $w32_a64 -lm -o "$out/aot_runner_a64"
+            aot_a64_ref=$("$out/aot_runner_a64" run "$out/aot_guest.wasm" | tr '\n' ' ')
+            printf '  AArch64 Zero-JIT AOT (v128 ABI, nreloc=0): %s\n' "$aot_a64_ref"
+        fi
         if [ "$run_x64" = 1 ]; then
+            # shellcheck disable=SC2086
+            cc $x64_cc_flags -c "$out/aot_guest_x64.S" -o "$out/aot_guest_x64.o"
+            if command -v otool >/dev/null 2>&1; then
+                otool -l "$out/aot_guest_x64.o" | grep -A 8 "sectname __text" | grep -q "nreloc 0"
+            elif command -v readelf >/dev/null 2>&1; then
+                ! readelf -r "$out/aot_guest_x64.o" | grep -q "Relocation section '.rela.text'"
+            fi
             w32_x64=$(runtime_sources runtime wasm32-jit-x86_64)
             # shellcheck disable=SC2086
-            cc $x64_cc_flags -std=c11 -D_GNU_SOURCE -O2 -I runtime \
-                "$out/aot_vm_runner.c" $ew32 $w32_x64 -lm -o "$out/jit_runner_x64"
-            # Forward: AArch64 Zero-JIT AOT -> x86-64 JIT
+            cc $x64_cc_flags -std=c11 -D_GNU_SOURCE -DUSE_AOT_MODULE -O2 -I runtime \
+                "$out/aot_vm_runner.c" "$out/aot_guest_x64.o" $ew32 $w32_x64 -lm -o "$out/aot_runner_x64"
+            # shellcheck disable=SC2086
+            aot_x64_ref=$($x64_runner "$out/aot_runner_x64" run "$out/aot_guest.wasm" | tr '\n' ' ')
+            printf '  x86-64  Zero-JIT AOT (v128 ABI, nreloc=0): %s\n' "$aot_x64_ref"
+        fi
+        if [ -n "$aot_a64_ref" ] && [ -n "$aot_x64_ref" ]; then
+            test "$aot_a64_ref" = "$aot_x64_ref"
+            # Bidirectional Zero-JIT AArch64 AOT <-> Zero-JIT x86-64 AOT live migration!
             p1=$("$out/aot_runner_a64" snap "$out/aot_guest.wasm" "$out/aot_fwd.snap")
             # shellcheck disable=SC2086
-            p2=$($x64_runner "$out/jit_runner_x64" restore "$out/aot_fwd.snap")
+            p2=$($x64_runner "$out/aot_runner_x64" restore "$out/aot_fwd.snap")
             fwd_out=$(printf '%s %s ' "$p1" "$p2")
-            test "$fwd_out" = "$aot_ref"
-            # Reverse: x86-64 JIT -> AArch64 Zero-JIT AOT
+            test "$fwd_out" = "$aot_a64_ref"
             # shellcheck disable=SC2086
-            q1=$($x64_runner "$out/jit_runner_x64" snap "$out/aot_guest.wasm" "$out/aot_rev.snap")
+            q1=$($x64_runner "$out/aot_runner_x64" snap "$out/aot_guest.wasm" "$out/aot_rev.snap")
             q2=$("$out/aot_runner_a64" restore "$out/aot_rev.snap")
             rev_out=$(printf '%s %s ' "$q1" "$q2")
-            test "$rev_out" = "$aot_ref"
-            printf '  Cross-arch AOT <-> x86-64 JIT live migration: EXACT MATCH (%s)\n' "$aot_ref"
+            test "$rev_out" = "$aot_a64_ref"
+            printf '  Cross-arch Zero-JIT AArch64 AOT <-> x86-64 AOT migration: EXACT MATCH (%s)\n' "$aot_a64_ref"
         fi
+
+        # Rootfs directory & ELFROOT3 pack batch AOT bundle test
+        mkdir -p "$out/w32_root/bin" "$out/w32_root/lib" "$out/w32_root/etc"
+        cp "$out/aot_guest.wasm" "$out/w32_root/bin/app"
+        cp "$out/mt_simd.wasm" "$out/w32_root/lib/libmt.wasm"
+        printf 'vmia-wasm32-rootfs\n' >"$out/w32_root/etc/motd"
+        bundle_arch="x86_64"
+        bundle_cc_flags="$x64_cc_flags"
+        bundle_runner="$x64_runner"
+        bundle_w32=$(runtime_sources runtime wasm32-jit-x86_64)
+        bundle_ref="$aot_x64_ref"
+        if [ "$run_a64" = 1 ]; then
+            bundle_arch="aarch64"
+            bundle_cc_flags=""
+            bundle_runner=""
+            bundle_w32=$(runtime_sources runtime wasm32-jit-aarch64)
+            bundle_ref="$aot_a64_ref"
+        fi
+        "$out/wasm32_aot" --arch "$bundle_arch" --guard-pages --rootfs "$out/w32_root" "$out/rootfs_dir.S" w32root
+        if command -v python3 >/dev/null 2>&1; then
+            python3 runtime/tools/pack_rootfs.py "$out/w32_root" "$out/w32_root.pack"
+            "$out/wasm32_aot" --arch "$bundle_arch" --guard-pages --pack "$out/w32_root.pack" "$out/rootfs_pack.S" w32root
+            bundle_s="$out/rootfs_pack.S"
+            bundle_kind="ELFROOT3 pack"
+        else
+            bundle_s="$out/rootfs_dir.S"
+            bundle_kind="rootfs dir"
+        fi
+        # shellcheck disable=SC2086
+        cc $bundle_cc_flags -c "$bundle_s" -o "$out/rootfs_bundle.o"
+        # shellcheck disable=SC2086
+        cc $bundle_cc_flags -std=c11 -D_GNU_SOURCE -DUSE_AOT_BUNDLE -O2 -I runtime \
+            "$out/aot_vm_runner.c" "$out/rootfs_bundle.o" $ew32 $bundle_w32 -lm -o "$out/aot_bundle_runner"
+        # Run directly from bundle (raw_wasm = NULL, zero JIT!)
+        # shellcheck disable=SC2086
+        bundle_out=$($bundle_runner "$out/aot_bundle_runner" run - | tr '\n' ' ')
+        test "$bundle_out" = "$bundle_ref"
+        printf '  Rootfs %s batch AOT bundle (%s, 2 modules, zero-JIT): EXACT MATCH (%s)\n' \
+            "$bundle_kind" "$bundle_arch" "$bundle_out"
+
+        printf '==> [9/9] Real-world C libraries (Mbed TLS + Zstd, 67 funcs) rootfs.pack AOT + live migration\n'
+        sh tests/arch/wasm32_realworld_aot_ci.sh "$out/realworld"
     fi
 else
     printf '==> [6/7] B1/B2 Cross-arch ELF IR JIT skipped (zig not found)\n'

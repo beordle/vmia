@@ -192,6 +192,60 @@ static void test_ignored_rex(void) {
     }
 }
 
+// A REX among the prefixes the translator drops (here before es:) goes with them: the CPU ignores
+// it there, and kept, it would be the instruction's. mov eax, 1, not mov rax, imm64 (which would
+// need 4 bytes more than the guest's instruction has: the block did not translate at all). With a
+// REX after it, both are ignored (a REX followed by another REX is not right before the opcode).
+static void test_rex_before_dropped_prefix(void) {
+    reset();
+    test_regs_in.gpr[RAX] = 0x1234567890abcdefu;
+    if (translate_and_run(BYTES(0x64, 0x48, 0x26, 0xb8, 0x01, 0x00, 0x00, 0x00), GUEST_RIP,
+                          BYTES(0x64, 0xb8, 0x01, 0x00, 0x00, 0x00), 1)) {
+        CHECK_EQ(test_regs_out.gpr[RAX], 1);
+        check_others_kept(1u << RAX);
+    }
+    reset();
+    if (translate_and_run(BYTES(0x64, 0x43, 0x4d, 0x26, 0xb8, 0x01, 0x00, 0x00, 0x00), GUEST_RIP,
+                          BYTES(0x64, 0xb8, 0x01, 0x00, 0x00, 0x00), 1)) {
+        CHECK_EQ(test_regs_out.gpr[RAX], 1);
+        check_others_kept(1u << RAX);
+    }
+}
+
+// INT3 is copied with its prefixes, segment overrides too: the engine finds where its trap is
+// reported (after it) only past a copy as long as the guest's (tests/linux/int_gates.c). A block
+// that starts with an instruction longer than 15 bytes, or one the bytes there are end before
+// (tests/linux/insn_fetch.c), is a trap to the engine (X86_SYSTEM_FETCH), not the translator's ud2.
+static void test_int3_and_too_long(void) {
+    static const unsigned char int3[] = {0x64, 0x65, 0x2e, 0xcc};
+    X86TranslateResult result;
+    unsigned char *entry = translate(int3, sizeof int3, GUEST_RIP, &result);
+    CHECK(entry != NULL);
+    if (entry) {
+        CHECK(memcmp(entry, int3, sizeof int3) == 0);
+        free(result.code);
+    }
+    unsigned char long_insn[17];
+    memset(long_insn, 0x66, 15);
+    long_insn[15] = 0xcc;
+    long_insn[16] = 0x90;
+    entry = translate(long_insn, sizeof long_insn, GUEST_RIP, &result);
+    CHECK(entry != NULL);
+    if (entry) {
+        CHECK(!(entry[0] == 0x0f && entry[1] == 0x0b));
+        CHECK_EQ(result.guest_bytes, 15);
+        free(result.code);
+    }
+    static const unsigned char cut[] = {0x48, 0xb8, 0x11, 0x22}; // mov rax, imm64: 6 bytes short
+    entry = translate(cut, sizeof cut, GUEST_RIP, &result);
+    CHECK(entry != NULL);
+    if (entry) {
+        CHECK(!(entry[0] == 0x0f && entry[1] == 0x0b));
+        CHECK_EQ(result.guest_bytes, sizeof cut);
+        free(result.code);
+    }
+}
+
 // An fs prefix on an instruction without a memory operand does nothing.
 static void test_no_memory_operand(void) {
     reset();
@@ -212,15 +266,65 @@ static void check_rejected(const unsigned char *insn, size_t len) {
 }
 
 static void test_rejected(void) {
-    check_rejected(BYTES(0x64, 0xa4));                                                       // movsb with fs:[rsi]
-    check_rejected(BYTES(0x64, 0x48, 0xa1, 0x28, 0, 0, 0, 0, 0, 0, 0));                      // movabs rax, fs:[0x28]
     check_rejected(BYTES(0x64, 0x66, 0x0f, 0xf7, 0xc1));                                     // maskmovdqu, fs:[rdi]
     check_rejected(BYTES(0x48, 0xc5, 0xf8, 0x77));                                           // REX, then VEX: #UD
     check_rejected(BYTES(0x41, 0x62, 0xf1, 0x7e, 0x08, 0x7a, 0xca));                         // REX, then EVEX: #UD
 }
 
+// A 32-bit address size (67) with fs: the offset, eax + 0x20 here, is cut to 32 bits (the base's
+// high half and the carry out of bit 31 dropped), then the fs base added whole: mov rax, fs:[eax +
+// 0x20] with eax 0xfffffff0 reads fs:[0x10]. The instruction runs on [r11] (with REX, else [rsi]),
+// which holds both.
+static void test_address_size(void) {
+    reset();
+    test_regs_in.gpr[RAX] = 0xdeadbeeffffffff0u;
+    if (translate_and_run(BYTES(0x64, 0x67, 0x48, 0x8b, 0x40, 0x20), GUEST_RIP, BYTES(0x49, 0x8b, 0x03), 1)) {
+        CHECK_EQ(test_regs_out.gpr[RAX], fs_u64(0x10));
+        check_others_kept(1u << RAX);
+    }
+    // mov edx, fs:[eax + ecx*4]: the index is part of the 32-bit offset too.
+    reset();
+    test_regs_in.gpr[RAX] = 0x1111111100000010u;
+    test_regs_in.gpr[RCX] = 0x2222222200000004u;
+    if (translate_and_run(BYTES(0x64, 0x67, 0x8b, 0x14, 0x88), GUEST_RIP, BYTES(0x8b, 0x16), 1)) {
+        CHECK_EQ(test_regs_out.gpr[RDX], fs_u32(0x20));
+        check_others_kept(1u << RDX);
+    }
+}
+
+// MOV moffs, the string instructions, XLAT, INS and OUTS with fs: or gs: in 64-bit code have no
+// ModRM operand to rewrite: they are the engine's (X86_SYSTEM_SEGMENT_STRING). 32-bit code's fs:
+// string instructions are still refused, and its fs: moffs is lowered to a ModRM operand.
+static void test_segment_strings(void) {
+    static const struct { unsigned char bytes[12]; size_t len; } cases[] = {
+        {{0x64, 0xa4}, 2},                                         // movsb, fs:[rsi]
+        {{0x64, 0x48, 0xa1, 0x28, 0, 0, 0, 0, 0, 0, 0}, 11},        // movabs rax, fs:[0x28]
+        {{0x65, 0x67, 0x48, 0xa1, 0x30, 0, 0, 0}, 8},               // mov rax, gs:[0x30] (moffs32)
+        {{0xf3, 0x65, 0x67, 0x48, 0xad}, 5},                        // rep lodsq, gs:[esi]
+        {{0x65, 0xd7}, 2},                                          // xlat, gs:[rbx + al]
+        {{0x64, 0x6e}, 2},                                          // outsb, fs:[rsi]
+    };
+    X86Decoded d;
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
+        CHECK_EQ(x86_decode(cases[i].bytes, cases[i].len, &d), 0);
+        CHECK_EQ(d.len, cases[i].len);
+        CHECK_EQ(x86_insn_system(&d), X86_SYSTEM_SEGMENT_STRING);
+        X86TranslateResult result;
+        unsigned char *entry = translate(cases[i].bytes, cases[i].len, GUEST_RIP, &result);
+        CHECK(entry != NULL);
+        if (!entry) continue;
+        CHECK(!(entry[0] == 0x0f && entry[1] == 0x0b)); // not refused: a trap to the engine
+        free(result.code);
+    }
+    static const unsigned char movsb[] = {0x64, 0xa4}, teb[] = {0x64, 0xa1, 0x18, 0, 0, 0};
+    CHECK(x86_decode_compat(movsb, sizeof movsb, &d) != 0);
+    CHECK_EQ(x86_decode_compat(teb, sizeof teb, &d), 0);
+    CHECK_EQ(x86_insn_system(&d), X86_SYSTEM_NONE);
+}
+
 // Bytes the translator only has to copy, as one instruction each: XOP (8F with a map of 8 or
-// more, not POP), and EVEX 0F 7A, which has a ModRM. Followed by a nop, they translate whole.
+// more, not POP, for a guest of AMD's), and EVEX 0F 7A, which has a ModRM. Followed by a nop, they
+// translate whole.
 static void check_copied(const unsigned char *insns, size_t len) {
     X86TranslateResult result;
     unsigned char *entry = translate(insns, len, GUEST_RIP, &result);
@@ -232,17 +336,33 @@ static void check_copied(const unsigned char *insns, size_t len) {
     free(result.code);
 }
 
+// Bytes an Intel CPU refuses as the block's first instruction: ud2, of the guest's one.
+static void check_refused(const unsigned char *insns, size_t len) {
+    X86TranslateResult result;
+    unsigned char *entry = translate(insns, len, GUEST_RIP, &result);
+    CHECK(entry != NULL);
+    if (!entry) return;
+    CHECK(entry[0] == 0x0f && entry[1] == 0x0b);
+    free(result.code);
+}
+
 static void test_decoded_lengths(void) {
+    test_vendor_amd = 1;
     check_copied(BYTES(0x8f, 0xe8, 0x78, 0xc0, 0xca, 0xc3, 0x90));       // vprotb xmm1, xmm2, 0xc3
+    test_vendor_amd = 0;
+    check_refused(BYTES(0x8f, 0xe8, 0x78, 0xc0, 0xca, 0xc3, 0x90));      // pop r/m /5 on Intel's CPUs
     check_copied(BYTES(0x62, 0xf1, 0x7e, 0x08, 0x7a, 0xca, 0x90));       // vcvtudq2pd xmm1, xmm2
 }
 
 // Byte checks only: no host this runs on needs to have XOP or 3DNow!.
-// vpcmov xmm1, xmm2, fs:[rbx + r10*2 + 0x10], xmm4: XOP's B bit names the scratch register r11.
+// vpcmov xmm1, xmm2, fs:[rbx + r10*2 + 0x10], xmm4 for a guest of AMD's: XOP's B bit names the
+// scratch register r11, and the rewritten instruction is decoded as AMD's still (x86_decode_like).
 // pfadd mm0, fs:[rsi]: the 3DNow! opcode is an immediate after the operand, which stays.
 static void test_xop_and_3dnow(void) {
+    test_vendor_amd = 1;
     translate_and_run(BYTES(0x64, 0x8f, 0xa8, 0x68, 0xa2, 0x4c, 0x53, 0x10, 0x40), GUEST_RIP,
                       BYTES(0x8f, 0x88, 0x68, 0xa2, 0x4c, 0x53, 0x10, 0x40), 0);
+    test_vendor_amd = 0;
     translate_and_run(BYTES(0x64, 0x0f, 0x0f, 0x06, 0x9e), GUEST_RIP, BYTES(0x0f, 0x0f, 0x07, 0x9e), 0);
 }
 
@@ -330,8 +450,12 @@ int main(void) {
     test_implicit_registers();
     test_rip_relative();
     test_ignored_rex();
+    test_rex_before_dropped_prefix();
+    test_int3_and_too_long();
     test_no_memory_operand();
     test_rejected();
+    test_address_size();
+    test_segment_strings();
     test_decoded_lengths();
     test_xop_and_3dnow();
     test_far_rip_relative();

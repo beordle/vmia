@@ -29,7 +29,7 @@ of their host names) until it had the instance's shared memory; they are gone, a
         v
  core/net/transport.c     the instance's local transport (38-loopback.md): endpoints, queues of
         |                 messages in chunks, accounting, holders, release, a dead process
-        |                 (pointer-free; every operation under the area's lock word)
+        |                 (pointer-free; the area's lock word, and each endpoint's for the data path)
         +------------------------------+
         v                              v
  core/wake.c              one cross-process wait/wake primitive: wake points in shared memory,
@@ -48,7 +48,8 @@ of their host names) until it had the instance's shared memory; they are gone, a
 | `core/wake.{h,c}` | `KernelWakePoint`, `KernelWakeArea` (doorbells), `KernelWake` (a process's view: its doorbell, its relay, its local watches) | sockets, files |
 | `core/net/transport.{h,c}` | `KernelTransportArea` and `KernelTransportData` (`KernelUnixArea`, `KernelUnixData` by AF_UNIX's names): endpoints, messages, chunks, holds, the lock and the wakes; `KernelTransport` (`KernelUnix`), a process's view | names, rights, guest memory |
 | `core/net/unix.{h,c}` | AF_UNIX on the transport: names, listeners, rights, credentials, the collector | guest memory, descriptors, the broker's wire |
-| `core/net/unix_socket.c` | the open file (`UnixFile`), the socket calls, control messages, the kinds of files that travel | how queues are stored |
+| `core/net/unix_socket.c` | the open file (`UnixFile`), the socket calls, control messages | how queues are stored |
+| `core/net/file_right.{h,c}` | a file in flight (`KernelFileRight`): taking a descriptor's file as one and installing one as a descriptor, for every kind of file; shared by `SCM_RIGHTS` and Binder (`core/fs/binder.c`) | what keeps it alive in flight (the carrier's) |
 | `core/broker.c`, workers | the broker's hold table and its three operations | sockets |
 
 `core/net/socket.c` keeps internet and netlink sockets. For `AF_UNIX` it calls
@@ -67,17 +68,41 @@ it is now the same Windows worker as x64, with its instance: refactor/06-hosts.m
 Two members of `KernelInstanceShared`: the records `KernelUnixArea` (before the transient
 channel payloads) and the bytes `KernelUnixData` (last). Both are pointer-free; every reference
 is an index, and every endpoint reference carries a generation (`index | generation << 16`) so
-that a stale reference never reaches a reused slot. One lock word guards the area
-(`kernel_ptable_lock_word`, recovered from a dead holder). It is held while records change and
-while bytes are copied between a queue and the caller's memory (a copy is a `memcpy` of at most
-the socket's buffer), never across a sleep, a broker call or a notification.
+that a stale reference never reaches a reused slot. Lock words (`kernel_ptable_lock_word`,
+recovered from a dead holder) guard it, held while records change and while bytes are copied
+between a queue and the caller's memory (a copy is a `memcpy` of at most the socket's buffer),
+never across a sleep, a broker call or a notification:
+
+- the area's lock: the structure (endpoints made and freed, names, connect, listen, accept,
+  shutdown, holds, files in flight, the collector) and every call but the data path below;
+- each endpoint's lock: its receive queue and the messages and chunks on it, its pending error,
+  and what a send or a receive checks (state, shutdown, peer, buffer sizes, SO_PASSCRED, the
+  SIGIO owner). A send or a receive of bytes alone on a connected stream (the data path,
+  `stream_send_one` and `stream_receive_one`, Linux's `unix_stream_sendmsg` and
+  `unix_stream_read_generic`) takes no area lock: the sender's lock to check, then the peer's to
+  queue; the receiver's own to read. Anything else it meets (files in flight, an error to report,
+  a gone peer) it leaves, untouched, to the area's lock. A call under the area's lock takes the
+  lock of each endpoint whose queue or error it touches or whose checked fields it changes
+  (`kernel_transport_grab`), in any order: only one such call grabs at a time, and the data path,
+  which holds one endpoint's lock at a time, waits for nothing but the pool while it does;
+- the pool's lock, innermost: the free lists of messages and chunks. Each endpoint keeps up to 4 of
+  each its data path freed (its spares) for its queue's next messages, so a stream's ping-pong
+  takes no shared lock at all; when a pool runs dry it takes the spares back from every endpoint
+  whose lock is free (a try).
+
+A sender's `sent` and `charged` are atomics: its message's receiver uncharges it under the
+receiver's lock. A closed sender is freed by whichever of its release and its last message's
+receiver sees the other (sequentially consistent: release closes then looks at `charged`, the
+receiver uncharges then looks at the state); the data path leaves that to the area's lock at its
+end. A name is set once and published with its kind last, so the receiver reads its sender's name
+without the sender's lock (`refactor/perf-locks.md`, "AF_UNIX 按端点加锁").
 
 | Record | Count (`core/instance_limits.h`) | Exhausted |
 | --- | --- | --- |
 | endpoint: type, state, flags, peer, peer credentials, own credentials (listen), name, receive queue (head, tail, bytes, messages), accept queue, backlog, `sndbuf`, `rcvbuf`, bytes in flight it sent, pending error, shutdown bits, holder count, in-flight count, wake point | `KERNEL_UNIX_ENDPOINTS` = 1024 | `socket`, `socketpair`, `accept`: `ENFILE`; `connect` (its server end): `ENOBUFS` |
 | message: next, length, read offset, first and last chunk, sender endpoint and its charge, credentials (pid, uid, gid), first right and count | `KERNEL_UNIX_MESSAGES` = 8192 | `ENOBUFS` |
 | chunk: 1 KiB of data, chained by an index array | `KERNEL_UNIX_CHUNKS` = 16384 (16 MiB in `KernelUnixData`) | `ENOBUFS` |
-| right (a file in flight): kind, open flags, endpoint or broker hold, next | `KERNEL_UNIX_RIGHTS` = 4096 | `ENOBUFS`; per user beyond `RLIMIT_NOFILE`: `ETOOMANYREFS`; more than 253 in one message: `EINVAL` (`SCM_MAX_FD`) |
+| right (a file in flight): kind, open flags, endpoint or broker hold, next | `KERNEL_UNIX_RIGHTS` = 65536 on Linux and macOS (4096 elsewhere; Wine's server has thousands of memfds in flight under Chromium) | `ENOBUFS`; per user beyond `RLIMIT_NOFILE`: `ETOOMANYREFS`; more than 253 in one message: `EINVAL` (`SCM_MAX_FD`) |
 | hold: (endpoint, guest pid, count) | `KERNEL_UNIX_HOLDS` = 4096 | `ENFILE`; at fork the child's descriptors of that socket close |
 | in-flight count per user (uid) | `KERNEL_UNIX_USERS` = 16 | `ETOOMANYREFS` |
 | name index (abstract names, and path names by node identity) | `KERNEL_UNIX_NAME_BUCKETS` = 256 hash heads, chained through the endpoints | none |
@@ -89,6 +114,17 @@ pagefile-backed and its commit is charged once.
 Per socket, as Linux: `SO_SNDBUF`/`SO_RCVBUF` default to 212992 and are set to twice the value
 given (at least 4608 and 2304, at most twice 212992). A message is charged 256 bytes plus its
 chunks (1 KiB each) to its sender's bytes in flight until it is read or dropped.
+`SO_SNDBUFFORCE`/`SO_RCVBUFFORCE` set the same sizes past that ceiling (twice the value, at most
+`INT32_MAX`) and need `CAP_NET_ADMIN` in the initial user namespace (`kernel_cred_capable`), else
+`EPERM`.
+
+The boolean `SOL_SOCKET` options an AF_UNIX socket only keeps and reports back (`SO_DEBUG`,
+`SO_REUSEADDR`, `SO_DONTROUTE`, `SO_BROADCAST`, `SO_KEEPALIVE`, `SO_OOBINLINE`, `SO_NO_CHECK`:
+`KERNEL_UNIX_SOCK_FLAGS`, option n as bit n) are bits of
+`KernelTransportEndpoint.sock_flags`, in the endpoint's shared record, so every process holding
+the socket reads what one set. `kernel_unix_sock_flag` reads and sets one under the endpoint's
+lock, as every other field of the record. Setting `SO_DEBUG` to nonzero without `CAP_NET_ADMIN`
+is `EACCES`, as Linux. `SO_REUSEPORT` and `SO_PRIORITY` are accepted and not kept.
 
 `TIOCOUTQ` reports this send-buffer charge. `FIONREAD` reports all queued payload bytes on stream
 and seqpacket sockets, and the next packet's length on datagram sockets. A listening socket
@@ -190,19 +226,96 @@ a sender claims. (Until the credentials work merged, uid and gid were the proces
 
 A right is a reference to an open file description, moved into the queue at send and out of it
 at receive.
+
+What a right is, and how each kind of file is taken from the sender and installed in the
+receiver, is `core/net/file_right.{h,c}` (`KernelFileRight`, `kernel_file_right_take`,
+`kernel_file_right_install`), not AF_UNIX's: Binder's `BINDER_TYPE_FD` and `BINDER_TYPE_FDA`
+carry the same rights (refactor/43-android-devices.md), as Linux's binder and `SCM_RIGHTS` both
+carry a `struct file`. What keeps a right alive while it travels stays the carrier's. Here it is
+the queue: the endpoint's in-flight count and the collector, `kernel_object_inflight_take` of the
+description at send, the receiver's receipt while it installs (`kernel_unix_right_drop` lets go
+of it, and of the broker's hold unless the install's fetch took it). A Binder transaction holds
+each right by itself from the send to the delivery (`kernel_file_right_hold`: the endpoint for
+`KERNEL_TRANSPORT_OWNER_PID`, the description in flight), installs it while that hold stands and
+then lets go (`kernel_file_right_release`, which reaps a description that ended in flight as a
+dropped queue does).
 An `SCM_RIGHTS` header with fewer bytes than one descriptor contributes an empty list. The
 payload is sent normally and an empty list does not end a stream read.
 
 | Kind of file | How it travels |
 | --- | --- |
 | an `AF_UNIX` socket | by reference: the endpoint's in-flight count rises at send; at receive it becomes a hold of the receiving process, under the lock, so it never drops to zero in between |
-| a host file (`GUEST_FILE_NATIVE`: host files, host pipes, host directories) | through the broker: at send the broker takes a copy (`HOLD`) and the right records the hold; at receive the receiver takes its own copy (`FETCH`, with release unless `MSG_PEEK`) and wraps it as an open file (`Instance.open_handle`). The sender may have exited meanwhile |
+| a host file (`GUEST_FILE_NATIVE`: host files, host pipes, host directories) | through the broker: at send the broker takes a copy (`HOLD`) and the right records the hold; at receive the receiver takes its own copy (`FETCH`, with release unless `MSG_PEEK`) and wraps it as an open file (`Instance.open_handle`). The sender may have exited meanwhile. A host directory's position is the host descriptor's, which both copies share: on a Linux host the listing reads no further ahead than the guest asks (`KernelListingSource.tell`, `core/fs/listing.h`), so that it stays the guest's; macOS and Windows still read ahead, and a receiver starts where the host's position is, past what the sender was given |
+| a directory of an overlay (the root of `--root PACK`, of `--upper DIR`) or of an index (`--root PACK:ro`, `DIR:immutable`, `-v ...:immutable`) | 它没有宿主描述符（层可能在内存里：包、实例的 tmpfs），节点归各自进程所有：作为共享的打开文件描述传递（`KERNEL_REMADE_BY_MOUNT`，`core/task/shared_file.h`）。第一次共享时，位置和状态标志移入实例 tmpfs 的一段生成文本（`kernel_text_share_directory`，`core/fs/kernfs.h`），文本里写着这个目录：它在文件系统里的路径、最底层的设备号和 inode、O_PATH，以及它当时的 `fstat`（已删除时 nlink 为 0）。之后每次发送（`SCM_RIGHTS`、exec 的移交）发送方都把这段文本就地重写为目录**现在**的路径和状态：overlay 里能移动的目录都有上层，上层知道它现在在哪（`path_now`）：上层的 `describe` 给出它现在的名字（实例 tmpfs 对已删除的给 `ENOENT`，主机目录给最后的名字加宿主的 " (deleted)"），是否已删除则问上层的 `stat`（nlink 为 0），不从名字字符串猜：名字本身以 " (deleted)" 结尾的活目录照常按名字找到。`KernelFsOps.describe` 本身的约定不变：`core/fd/files.c` 从已删除的目录（工作目录、dirfd）解析 ".." 时也用它，已删除的主机目录仍有它最后的路径，".." 照常回到父目录（同 Linux；`rights` 的 `removed-dotdot`）。不必等本进程的目录项缓存听说改名。接收方同一文件系统的挂载（`KernelFsOps.owns`、`.adopt_description`）按路径重新打开并核对身份；找不到时仍然交付一个“已不在原处”的目录：`fstat` 给发送时的状态（nlink 0），`getdents` 和 `*at` 调用给 `ENOENT`（同 Linux 的 `IS_DEADDIR`），位置和标志照常共享；所以 exec 移交过了不归点之后也不会因它失败。已删除的目录这样交付，同 Linux。**在途中被改名的目录不同于 Linux**：发送之后、接收之前（或 exec 移交之后、新程序取用之前）被改名，接收方按发送时的路径找不到，收到的也是这样一个“已删除”的目录，而 Linux 上它仍是那个目录，可以列表和查找（90-known-defects.md，“Directories in flight: what is left”）。位置的含义见下文“目录的位置” |
 | regular files on the instance tmpfs, including memfd | the right names the same open description used by fork. It keeps the inode and its original name alive and shares offset and status flags across all holders |
 | Internet sockets on macOS | the broker holds the data handle together with a reference to the instance socket description. The receiver reuses its existing wrapper or adopts the handle with that description. Marks, UID/tag bindings and guest names stay shared even if the socket was created after fork |
 | TCP listeners, established TCP and UDP on Windows x64 | the right names the instance's socket description. The broker pins a Winsock data socket under that ID and duplicates it for an authenticated receiving worker. UDP control socket pins are separate |
 | eventfd, timerfd and tmpfs FIFO ends | the right owns an instance open description reference. The receiver sees the existing counter, timer or pipe end and its readiness |
 | epoll with instance-backed watches | the right owns the epoll description. The interest list and edge or one-shot state stay in the instance, so the receiver can wait using the epoll FD alone. An epoll with process-local watches returns `EOPNOTSUPP` |
-| signalfd, inotify, `core/pipe.c` pipes, procfs and sysfs files, `/dev/fuse`, FUSE files and netlink sockets | refused with `EOPNOTSUPP` (the whole message is refused, nothing is sent) |
+| generated files and directories (`core/fs/kernfs.c`, "Generated text"): procfs's, sysfs's and tracefs's, `/etc/hosts`, `/etc/resolv.conf` and `/etc/hostname` (`KERNEL_BUILTIN_IDENTITY`), the GPU's manifests | as their open file description (`KERNEL_REMADE_BY_MOUNT`, `core/task/shared_file.h`): the right carries the key of the mount that made the file and its identity, the text moves into the instance the first time a second process holds the description, and the receiver's mount of that key makes the file again around it (`KernelFsOps.adopt_description`), so offset and flags are shared. The identity files and the manifests are files a file mount serves (`core/fs/filemount.h`) through a generator that knows no mount: the mount claims the file at open (`kernel_blob_claim`), so that it answers `owns` and `adopt_description` for it as procfs does for its own. Before that claim `sendmsg` refused them with `EOPNOTSUPP`, and Wine's server killed the process that had opened `/etc/hosts` (`tests/linux/scm_files.c`, check L) |
+| `core/pipe.c` pipes, procfs's writable files (the `/proc/sys` settings of `proc_sysctl_ops`: `vm/mmap_rnd_bits`, `net/ipv4/tcp_rmem`, eth0's `disable_ipv6` and the rest of `sysctl_names` in `core/fs/procfs.c`; `/proc/PID/oom_score_adj`; `uid_map`, `gid_map` and `setgroups`), `/dev/fuse` and FUSE files | refused with `EOPNOTSUPP` (the whole message is refused, nothing is sent). signalfd travels as a file of shared status (`core/fd/shared_status.h`), netlink sockets as the instance's records (`core/net/netlink.c`), and inotify's stand-in is an eventfd (`core/sys_misc.c`), which travels as one |
+
+### 目录的位置
+
+一个打开目录的描述被多个进程持有时，位置只有一个（Linux 的 `f_pos`），每次 `getdents` 都在
+Linux 的 `f_pos_lock` 下读完再移动它。这里：
+
+- 主机目录：位置就是宿主描述符的偏移，宿主内核串行化；Linux 宿主上列表不超前于 guest 的请求
+  （`KernelListingSource.tell`）。macOS 和 Windows 仍一次读一批、超前（`core/fs/listing.c`），
+  接收方从宿主位置开始，跳过发送方已预读但未交给 guest 的名字：已知缺陷，见
+  90-known-defects.md。
+- overlay 和 index 的目录：位置是生成文本的偏移。`getdents` 读出位置、生成记录，再用
+  `kernel_text_move`（tmpfs 描述偏移上的比较并交换，`kernel_tmpfs_text_move`）把它从读到的值
+  移到新值；期间别的进程动过就从新位置重来。`lseek` 是描述上的一步。这样两个进程同时读，每个
+  名字只被其中一个读到一次。
+- index 的内容不可变，位置是条目序号，每个进程的列表一样。
+- overlay 的合并目录：每个进程各自列表（节点归进程所有，没有共同的内存放 Linux 那样挂在
+  struct file 上的 `od->cache`）。所以位置不能是“列表里的第几个”：另一个进程的列表早于或晚于
+  一次增删，序号就指向别的名字，未动过的名字会被跳过或读两遍。位置因此是名字的 cookie
+  （`name_cookie`：名字的 64 位散列映到 2 到 2^62+1，同 ext4 的散列 `d_off`）：列表按 cookie
+  排序，位置 p 表示“cookie 不小于 p 的第一个名字”，条目的 `d_off` 是 cookie + 1。不论两次读
+  之间增删了什么，每个进程里同一位置指同一处，未动过的名字只读到一次。两个名字 cookie 相同时，
+  一次 `getdents` 不会在它们之间结束，除非这组名字从该次调用的第一条开始且装不下（同 ext4 的
+  冲突，概率约 n²/2^63）。
+- 倒回：Linux 的 overlayfs 在位置 0 上重新列表（`ovl_iterate`），之后每个持有者读到的都不早于
+  这次倒回。这里生成文本的头部有一个倒回计数（`DirectoryHeader.rewinds`，`core/fs/kernfs.c`）：
+  任何持有者从位置 0 读都重新列表，它把位置从 0 移走的那一步在实例 tmpfs 的锁下同时把计数加一
+  （`kernel_text_move`，`kernel_tmpfs_text_move`）；每个进程记下自己的列表是在哪个计数时取的，
+  读时计数不同就先重新列表。`kernel_text_move` 把位置和计数一起比较并交换，所以一次读不会把
+  位置移过别人的倒回。几个持有者同时从位置 0 读时，只有一个的移动成功，其余的从它留下的位置
+  接着读（同 Linux 的 `f_pos_lock` 下依次读），互不作废：早先每次从 0 读都先把计数加一，同时从
+  0 读的持有者互相作废对方的列表，2000 个名字的目录、每个进程 200 次 `lseek(0)` 加一次
+  `getdents64`，8 个进程要 26 秒（4 核）；现在随进程数线性增长。于是一个持有者倒回后，另一个持有者不会再从倒回之前的列表
+  读出已删除的名字。只是接着另一个持有者留下的位置读时不重新列表（保留的名字仍在原 cookie
+  处）：这期间新建的名字可能读不到，POSIX 对 opendir/rewinddir 之后增删的名字不作规定。
+  `lseek` 到 0 只丢掉本进程的列表，计数在接下来从 0 读时加。
+- 状态标志：`F_GETFL` 给 Linux 的 `f_flags`：打开时的访问方式和标志，去掉 `O_CREAT`、`O_EXCL`、
+  `O_NOCTTY`、`O_TRUNC`、`O_CLOEXEC`，加上 64 位 Linux 的 `O_LARGEFILE`；`O_DIRECTORY` 只在
+  打开时给了才有；`O_PATH` 打开的只留 `O_PATH`、`O_DIRECTORY`、`O_NOFOLLOW`
+  （`kernel_directory_status_flags`，`core/fs/kernfs.c`）。`F_SETFL` 同 Linux 的 `setfl`，只改
+  `O_APPEND`、`O_NONBLOCK`、`O_NOATIME`，目录上的 `O_DIRECT` 为 `EINVAL`
+  （`kernel_text_directory_set_flags`）；实例 tmpfs 的文件上同样只改这三个
+  （`core/fs/tmpfs.c` 的 `file_set_flags`）。`O_ASYNC` 从不设上：Linux 的 `setfl` 把 `FASYNC`
+  留给文件的 `->fasync`，目录没有，所以这样的目录（以及生成文件、eventfd、timerfd、signalfd、
+  epoll）标 `KernelFileOps.no_fasync`，`F_SETFL` 不设它，`FIOASYNC` 设它为 `ENOTTY`
+  （`core/fd/sys_file.c`、`core/fd/fasync.h`）。打开时同 Linux 的 `do_open`、`may_open`、
+  `do_dentry_open`：写、`O_TRUNC`（即使 `O_RDONLY`）、`O_CREAT` 为 `EISDIR`，再是 `O_DIRECT` 为
+  `EINVAL`（`kernel_directory_open_error`）；只读挂载上目录也先是 `EISDIR`，其余才是 `EROFS`
+  （`core/fd/sys_file.c` 的 openat，对所有只读挂载）。check L 在 `--upper`、`:immutable`、包、
+  包加 `--upper`、包 `:ro` 下把 `rights` 打印的 `root-flags`（含这些打开方式和 `O_ASYNC`、
+  `O_SYNC` 的 `F_SETFL`）、`directory-flags` 行与本机输出逐字比较。主机目录的标志还有不同
+  （90-known-defects.md）。
+
+**快照。** 读到中途的 overlay 目录的位置是 cookie，记录的版本为 1（11-snapshot.md，
+“打开的文件”）：早先的 vmia 写的版本 0 记录里是序号，恢复时换成同一处的 cookie，换不准就拒绝，
+早先的 vmia 拒绝版本 1 的记录。
+
+**macOS。** `KernelFsOps.owns` 现在认出 overlay 和 index 的目录，所以 `core/task/darwin_syscall.c`
+的 `darwin_file_mount`（`fstat`、`fstatfs`、`fgetattrlist`、`getattrlistbulk` 的设备号、卷和 FSID）对这样的目录
+直接找到它的挂载，不再先调 `kernel_files_describe_file_mount`。按代码，两条路找到同一个挂载：
+overlay 和 index 对自己的目录的 `describe_file` 总是成功（已删除的给 “… (deleted)”），而且都按
+`bind_mount_id` 选挂载；只是 `darwin_file_mount` 跳过已分离（`umount -l`）的挂载，那时调用方仍
+回到 `describe_file_mount`，同以前。只编译过，没有在 macOS 上运行。
 
 Receive installs the files in order while `msg_controllen` has room for their descriptors
 (after `SCM_CREDENTIALS` when that is delivered); the rest are released and `MSG_CTRUNC` is set.
@@ -242,8 +355,34 @@ description or opens a local wrapper by ID. After the last open, queued or tempo
 goes, the broker releases a socket's pins, epoll frees the description's interest slots, or
 tmpfs reaps a regular description's inode and directory entry references on its next operation.
 
-**Limits.** Per user, as Linux: rights in flight beyond the sender's `RLIMIT_NOFILE` are
-`ETOOMANYREFS`.
+**Limits.** Per user, as Linux's `too_many_unix_fds`: an unprivileged sender whose user already has
+more rights in flight than its soft `RLIMIT_NOFILE` gets `ETOOMANYREFS`. The message's own rights
+are counted after the check, so a sender at a soft limit of 0 still sends one message, and one at 1
+sends two rights in one message (`attach_rights`). The count is per user within the instance
+(`users` of the area), and falls when a message is received (`take_rights`), as Linux's falls in
+`recvmsg` (`unix_detach_fds`), not when the receiver closes what it got. Linux's is per user on the
+whole machine: every process of the user shares it, and others of the user's (a CI runner's other
+jobs, check L's other tests such as `memfd_many`) move it by thousands within a millisecond, so
+`tests/linux/nofile_inherit.c` (`rights`) checks the boundary only where the count is its own.
+Natively that is as root: a child takes a uid no process has (47731 on, found free in `/proc` once
+it has it), and senders at `{0, 0}` and `{1, 1}` must get exactly Linux's answers (at `{0, 0}` one
+goes and the next is refused; at `{1, 1}` two go, in one message or two, and the next is refused;
+a descriptor another process of the user left in flight before it ended counts against the next
+sender; after a message of two is received a sender at `{0, 0}` sends one again), while the
+receiver keeps everything it got open. Linux's count is the kernel's uid's, and `/proc` shows only
+its PID namespace's processes and those below it, so the uid is proved free only in the initial
+PID namespace (`/proc/self/ns/pid` is `PROC_PID_INIT_INO`'s; `NSpid` and `/proc/1/ns/pid` are seen
+from the namespace `/proc` was mounted for and do not tell), with `/proc` that namespace's and not
+hiding other users' processes. Where the uid cannot be taken (unprivileged, or unmapped in a user
+namespace) or proved free (in a container), the native run says that it skipped the boundary and
+why (an earlier form measured the user's count and checked relative to it, in up to 8 attempts:
+interference comes in bursts of about a millisecond, which fail all 8 together). Under vmia
+(`alone`: check L's `shadow-nofile_inherit`, check V) it is checked always, as a uid of its own
+where the guest is root (root is not bounded), else as the caller. A count refused at the limit
+rather than above it, one refused only one above, one never lowered at receipt, one lowered only
+when the receiver closes what it got, one lowered once a message rather than once a descriptor and
+one kept per sending process each fail it. The exact boundary is also pinned by
+`tests/core/test_unix.c`.
 
 **Cycles.** An endpoint with no holder and rights in flight is a candidate. Whenever an
 endpoint's last holder goes while any endpoint right is in flight, the area is collected as
@@ -384,16 +523,34 @@ open fetches it (`open_backing` in core/fs/fuse/fusefs.c, without release). The 
 its descriptor, or exit, after registering (`tests/linux/fuse.c` closes it at once), which
 removes the defect that the daemon's descriptor was the backing file.
 
+### Signal-driven I/O
+
+`F_SETOWN`, `F_SETSIG` and `O_ASYNC` (`fcntl`, or `FIOSETOWN`/`SIOCSPGRP` and `FIOASYNC` through
+`ioctl`) are kept in the shared endpoint (`KernelTransportEndpoint.async`, for every domain the
+transport carries, AF_UNIX and inet-local alike), changed atomically under the area's lock through
+the file's `async_state` (`kernel_transport_async_state`): the record is the one every holder of
+the socket reads. The signals go out at the end of the transport operation that caused them
+(`kernel_transport_signal` collects, `kernel_transport_end` sends, outside the lock), as Linux's
+`sk_wake_async`: `POLL_IN` to a receiver a message is queued to and to a listener a connection
+comes to, `POLL_IN` to a peer whose reading side the other end shut, `POLL_HUP` to the peer of a
+stream or seqpacket socket that is closed or shut both ways. Not sent: `POLL_OUT` when room comes
+back, which Linux sends only to a writer that found none (`SOCK_NOSPACE`), which is not tracked here.
+
 ## 10. Snapshot
 
 A single-process snapshot saves each `AF_UNIX` socket the process holds (`unix_snapshot`,
 core/net/unix_socket.c, since 274880a9): its endpoint (type, state, shutdown, peer, credentials,
-buffer sizes, timeouts, its name) and the messages queued to it, and the restore makes them anew in
-the instance's area. It refuses, with a message naming the descriptor, what it cannot carry: a
+buffer sizes, timeouts, its name, and from record version 1 the `SOL_SOCKET` flags kept in
+`KernelTransportEndpoint.sock_flags`) and the messages queued to it, and the restore makes them anew in
+the instance's area. The version is in the kind word (`KERNEL_SNAPSHOT_KIND`) and in
+`kernel_unix_snapshot_kind`, which the restore checks first; a version 0 record restores with no
+flags set. It refuses, with a message naming the descriptor, what it cannot carry: a
 message that holds descriptors in flight, a listening socket with connections not yet accepted, and
 an endpoint in any other state than unconnected, listening or connected. check L `snapshot-unix`:
 a `socketpair` with bytes queued in it, restored under the Linux worker, reads them (run on Linux
-6.18 x86-64, 2026-12-11). Not covered by a check: datagram and seqpacket sockets, a pair whose two
+6.18 x86-64, 2026-12-11). Record version 2 adds the endpoint's signal-driven I/O state after the
+flags (a u8, then `kernel_fasync_snapshot`'s record, `core/fd/fasync.h`, the same one the shared
+pipe and the pseudo-terminal write), its owner found again by `kernel_fasync_restore_owner`. Not covered by a check: datagram and seqpacket sockets, a pair whose two
 ends are both held, path bindings.
 
 ## 11. Tests
@@ -409,6 +566,28 @@ ends are both held, path bindings.
   accept across fork; `SCM_RIGHTS` of a host file, a socket and a pipe; the sender exiting
   before the receive; `MSG_CTRUNC`; `SO_PEERCRED`; `SO_PASSCRED`; poll and epoll woken from
   another process; `ECONNRESET` and `EPIPE`; a ping-pong timing.
+- `tests/linux/rights.c`, run by `tests/linux/run.sh` natively and under the worker with a host
+  directory, a pack, a pack `:ro` (with a host directory `-v`), `--upper` over a host directory
+  and over a pack, and an immutable host directory as the root, and by `tests/wasm/run.sh` (check
+  V) on vmia.wasm: a child that inherited none of them receives a regular file of the root's own
+  file system (twice, over a socketpair and over a pathname socket), a read-only file, a directory
+  of the root (and once more with O_PATH), `/` read one entry into, both ends of a pipe, a socket,
+  a memfd and an eventfd; reads, writes, `fstat`, `lseek` and `F_SETFL` through them and checks
+  that the offset, the directory position and the status flags are one. 第二部分（另一个子进程）
+  测在途中变化的目录：两个进程轮流各读几项、每轮之间删多建少（每个保留的名字恰好读到一次，
+  所有名字至多一次），两个进程同时从同一位置读到底（并集恰为目录内容、无重复），在接收方和创建方
+  各做一次 `F_SETFL` 并打印双方看到的 `F_GETFL`（`directory-flags` 行，与本机逐字比较），删除后
+  再发送的目录（`fstat` 的 nlink 为 0、`getdents` 和 `openat` 为 `ENOENT`），接收方第一次收到后
+  改名、再次发送的目录（按新位置找到，`fstatat` 其中的文件），读到中途后删掉未读的名字、由另一个
+  持有者倒回并读几项、再接着读的目录（`rewound-elsewhere`：读不到已删除的名字），名字以
+  " (deleted)" 结尾的活目录（`deleted-in-name`：接收方得到的是它，nlink 不为 0、能查找其中的
+  名字），以及 `posix_spawn` 的程序继承一个已删除的目录和一个读到中途的目录（exec 的移交；位置
+  相同，并接着移动），最后删掉工作目录（同时用一个 fd 打开着它）再 `chdir("..")`、
+  `openat(fd, "..")`、`fstatat(fd, "..")`（`removed-dotdot`：都回到父目录）。两部分之间，
+  `root-flags` 行打印以各种方式打开 `/.` 的 `F_GETFL`（写、`O_TRUNC`、`O_CREAT` 的 `EISDIR`，
+  `O_DIRECT` 的 `EINVAL`），以及 `F_SETFL` 之后的结果（`O_ASYNC` 不设上）和 `O_DIRECT` 的
+  `EINVAL`。`tests/linux/smoke.c` 的 `async-none`：eventfd、epoll 文件和 `/proc/self/status`
+  上 `F_SETFL(O_ASYNC)` 不设上，`FIOASYNC` 设它为 `ENOTTY`。
 - A real program: python3 from an Alpine rootfs (`tests/linux/unix_demo.py`, run by
   `tests/linux/run.sh` when `VMIA_TEST_PYROOTFS` names one): a server on a path and a forked
   client, `SO_PEERCRED`, `socket.send_fds`/`recv_fds` of a pipe, and `socketserver`.
@@ -417,7 +596,7 @@ ends are both held, path bindings.
 
 | Host | What works |
 | --- | --- |
-| Linux worker (both engines) | everything in sections 2 to 9: stream, seqpacket and dgram; pathname names on tmpfs, overlay and host directory mounts (the host's `mknod(S_IFSOCK)`), abstract names and autobind; connect and accept across fork; `SCM_RIGHTS` of host files, host pipes and sockets, the sender gone before the receive; `MSG_CTRUNC`, `MSG_PEEK`, `MSG_CMSG_CLOEXEC`; `SO_PEERCRED`, `SO_PASSCRED`/`SCM_CREDENTIALS`; cycles collected; `poll`, `select` and `epoll` woken from another process (`tests/linux/unix.c`; python3's `socket`, `send_fds`/`recv_fds` and `socketserver` with `tests/linux/unix_demo.py`) |
+| Linux worker (both engines) | everything in sections 2 to 9: stream, seqpacket and dgram; pathname names on tmpfs, overlay and host directory mounts (the host's `mknod(S_IFSOCK)`), abstract names and autobind; connect and accept across fork; `SCM_RIGHTS` of host files, host pipes and sockets, the sender gone before the receive, and of every kind of file whatever the root is (`tests/linux/rights.c`: an overlay's and an index's directories, a pack's files, memfd, eventfd); `MSG_CTRUNC`, `MSG_PEEK`, `MSG_CMSG_CLOEXEC`; `SO_PEERCRED`, `SO_PASSCRED`/`SCM_CREDENTIALS`; cycles collected; `poll`, `select` and `epoll` woken from another process (`tests/linux/unix.c`; python3's `socket`, `send_fds`/`recv_fds` and `socketserver` with `tests/linux/unix_demo.py`) |
 | Windows x64 worker (wine) | the same, but pathname sockets only in a file system that can hold a socket node: the process's own tmpfs (`/tmp`), not a host directory mount (`windows/dir_fs.c` has no `mknod`; `bind` there is `EPERM`). Abstract names work across processes. `wine_smoke.sh` runs `tests/linux/unix.c` with its pathname sockets in `/tmp` and `tests/linux/scope.c --inet-rights` for TCP and UDP socket transfer |
 | Windows ARM64 worker | the same worker as x64 (06-hosts.md 6.5): linked only, never run |
 | macOS | the same module on the instance's shared memory, its doorbells and its broker holds (`host/darwin/instance_shared.c`); pathname sockets in host directories are hostfs marker files (29-host-files.md 7.4). Compiled only: no Mac has run `tests/linux/unix.c` |

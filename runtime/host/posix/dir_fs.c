@@ -528,11 +528,14 @@ static int fs_open(void *opaque, KernelFsNode dir, const char *path, uint64_t kf
     int exclusive = (kflags & (KOPEN_CREAT | KOPEN_EXCL)) == (KOPEN_CREAT | KOPEN_EXCL);
     Walk walk;
     int follow = !(kflags & KOPEN_NOFOLLOW) && !exclusive;
+    // Opening a FIFO waits for the other end, without the process's locks (block_begin): only an
+    // open that may wait lets go of them, since what the caller resolved under them may change
+    // meanwhile (core/fd/files.h, KernelPath).
+    int waits = OPEN_WAITS(flags);
     if (!follow && !(kflags & KOPEN_CREAT) && fs->confined && strchr(path, '/')) {
-        // Opening a FIFO waits for the other end.
-        block_begin(fs);
+        if (waits) block_begin(fs);
         int fd = open_whole(fs, (int)dir.handle, path, flags);
-        block_end(fs);
+        if (waits) block_end(fs);
         if (fd >= 0) return open_host(fs, fd, &out->resource);
     }
     // O_PATH with O_NOFOLLOW opens a link itself instead of failing: that one walks at once.
@@ -547,11 +550,10 @@ static int fs_open(void *opaque, KernelFsNode dir, const char *path, uint64_t kf
             flags &= ~O_NOFOLLOW;
         }
 #endif
-        // Opening a FIFO waits for the other end.
-        block_begin(fs);
+        if (waits) block_begin(fs);
         int fd = open_at(walk_top(&walk), walk.name, flags | nofollow, (mode_t)(mode & HOST_FILE_PERMISSIONS));
         error = fd < 0 ? failure() : 0;
-        block_end(fs);
+        if (waits) block_end(fs);
         if (error == -LINUX_EACCES && !(kflags & KOPEN_PATH)) {
             fd = open_lent(walk_top(&walk), walk.name, flags & ~(O_CREAT | O_EXCL), walk.nofollow);
             error = fd < 0 ? failure() : 0;
@@ -1114,73 +1116,36 @@ static int fs_set_file_flags(void *opaque, KernelFsNode dir, const char *path, u
 #endif
 }
 
-static int is_vmia_xattr(const char *name) {
-    return !strncmp(name, "user.vmia.", sizeof("user.vmia.") - 1);
-}
-
-static int xattr_target_path(int dir_fd, const char *name, int nofollow,
-                             char *out, size_t cap, int *out_nofollow) {
-    *out_nofollow = nofollow;
-#ifdef __linux__
-    int length = strcmp(name, ".") ? snprintf(out, cap, "/proc/self/fd/%d/%s", dir_fd, name)
-                                   : snprintf(out, cap, "/proc/self/fd/%d", dir_fd);
-    if (!strcmp(name, ".")) *out_nofollow = 0;
-#else
-    char directory[PATH_MAX];
-    if (fcntl(dir_fd, F_GETPATH, directory) < 0) return failure();
-    int length = strcmp(name, ".") ? snprintf(out, cap, "%s/%s", directory, name)
-                                   : snprintf(out, cap, "%s", directory);
-#endif
-    if (length < 0 || (size_t)length >= cap) return -LINUX_ENAMETOOLONG;
-    return 0;
+// A guest's attribute call on the file the walk of `path` ends at, made by host_file_xattr_at: by
+// this process, or by the broker for a caged worker, which has no attribute calls.
+static int64_t walked_xattr(DirFs *fs, KernelFsNode dir, const char *path, int nofollow, KernelXattrOperation op,
+                            const char *attr, void *value, size_t size, unsigned flags) {
+    Walk walk;
+    int error = walk_path(fs, dir, path, !nofollow, &walk);
+    if (error) return error;
+    // File capabilities are a field of the owner record (core/fd/owner.h), not a host attribute:
+    // the host's own security.capability would act on the host's exec.
+    int64_t result = !strcmp(attr, KERNEL_FCAPS_XATTR)
+                         ? host_owner_fcaps_at(walk_top(&walk), walk.name, walk.nofollow, op, value, size, flags)
+                         : host_file_xattr_at(walk_top(&walk), walk.name, walk.nofollow, op, attr, value, size, flags);
+    walk_close(&walk);
+    return result;
 }
 
 static int64_t fs_getxattr(void *opaque, KernelFsNode dir, const char *path, int nofollow,
                            const char *attr, void *out, size_t cap) {
     if (!attr || !*attr) return -LINUX_EINVAL;
-    if (is_vmia_xattr(attr)) return -LINUX_ENODATA;
-    DirFs *fs = opaque;
-    Walk walk;
-    int error = walk_path(fs, dir, path, !nofollow, &walk);
-    if (error) return error;
-    char target[KERNEL_PATH_MAX + 64];
-    int nf = 0;
-    error = xattr_target_path(walk_top(&walk), walk.name, walk.nofollow, target, sizeof(target), &nf);
-    walk_close(&walk);
-    if (error) return error;
-#ifdef __APPLE__
-    ssize_t got = getxattr(target, attr, cap ? out : NULL, cap, 0, nf ? XATTR_NOFOLLOW : 0);
-#else
-    ssize_t got = nf ? lgetxattr(target, attr, cap ? out : NULL, cap)
-                     : getxattr(target, attr, cap ? out : NULL, cap);
-#endif
-    return got < 0 ? failure() : (int64_t)got;
+    if (host_xattr_is_internal(attr)) return -LINUX_ENODATA;
+    return walked_xattr(opaque, dir, path, nofollow, KXATTR_GET, attr, out, cap, 0);
 }
 
 static int fs_setxattr(void *opaque, KernelFsNode dir, const char *path, int nofollow,
                        const char *attr, const void *value, size_t size, int flags) {
     if (!attr || !*attr) return -LINUX_EINVAL;
-    if (is_vmia_xattr(attr)) return -LINUX_EPERM;
-    if (flags & ~3) return -LINUX_EINVAL;
-    DirFs *fs = opaque;
-    Walk walk;
-    int error = walk_path(fs, dir, path, !nofollow, &walk);
-    if (error) return error;
-    char target[KERNEL_PATH_MAX + 64];
-    int nf = 0;
-    error = xattr_target_path(walk_top(&walk), walk.name, walk.nofollow, target, sizeof(target), &nf);
-    walk_close(&walk);
-    if (error) return error;
-#ifdef __APPLE__
-    int options = nf ? XATTR_NOFOLLOW : 0;
-    if (flags & 1) options |= XATTR_CREATE;
-    if (flags & 2) options |= XATTR_REPLACE;
-    int res = setxattr(target, attr, value ? value : "", size, 0, options);
-#else
-    int res = nf ? lsetxattr(target, attr, value ? value : "", size, flags)
-                 : setxattr(target, attr, value ? value : "", size, flags);
-#endif
-    return res < 0 ? failure() : 0;
+    if (host_xattr_is_internal(attr)) return -LINUX_EPERM;
+    if (flags & ~(KXATTR_CREATE | KXATTR_REPLACE)) return -LINUX_EINVAL;
+    return (int)walked_xattr(opaque, dir, path, nofollow, KXATTR_SET, attr, (void *)(uintptr_t)value, size,
+                             (unsigned)flags);
 }
 
 static int64_t fs_listxattr(void *opaque, KernelFsNode dir, const char *path, int nofollow,
@@ -1189,43 +1154,35 @@ static int64_t fs_listxattr(void *opaque, KernelFsNode dir, const char *path, in
     Walk walk;
     int error = walk_path(fs, dir, path, !nofollow, &walk);
     if (error) return error;
-    char target[KERNEL_PATH_MAX + 64];
-    int nf = 0;
-    error = xattr_target_path(walk_top(&walk), walk.name, walk.nofollow, target, sizeof(target), &nf);
+    int top = walk_top(&walk);
+    int64_t raw_len = host_file_xattr_at(top, walk.name, walk.nofollow, KXATTR_LIST, NULL, NULL, 0, 0);
+    char *raw = NULL;
+    int64_t got = raw_len;
+    if (raw_len > 65536) got = -LINUX_E2BIG;
+    else if (raw_len > 0 && !(raw = malloc((size_t)raw_len))) got = -LINUX_ENOMEM;
+    else if (raw_len > 0) got = host_file_xattr_at(top, walk.name, walk.nofollow, KXATTR_LIST, NULL, raw, (size_t)raw_len, 0);
+    int fcaps = got >= 0 && host_owner_has_fcaps_at(top, walk.name, walk.nofollow) > 0;
     walk_close(&walk);
-    if (error) return error;
-#ifdef __APPLE__
-    int options = nf ? XATTR_NOFOLLOW : 0;
-    ssize_t raw_len = listxattr(target, NULL, 0, options);
-#else
-    ssize_t raw_len = nf ? llistxattr(target, NULL, 0) : listxattr(target, NULL, 0);
-#endif
-    if (raw_len < 0) return failure();
-    if (raw_len == 0) return 0;
-    if ((size_t)raw_len > 65536) return -LINUX_E2BIG;
-    char *raw = malloc((size_t)raw_len);
-    if (!raw) return -LINUX_ENOMEM;
-#ifdef __APPLE__
-    ssize_t got = listxattr(target, raw, (size_t)raw_len, options);
-#else
-    ssize_t got = nf ? llistxattr(target, raw, (size_t)raw_len) : listxattr(target, raw, (size_t)raw_len);
-#endif
-    if (got < 0) {
-        int err = failure();
+    if (got < 0 || (got == 0 && !fcaps)) {
         free(raw);
-        return err;
+        return got;
     }
     size_t filtered = 0;
     for (size_t i = 0; i < (size_t)got;) {
         size_t nlen = strnlen(raw + i, (size_t)got - i) + 1;
         if (i + nlen > (size_t)got) break;
-        if (!is_vmia_xattr(raw + i)) {
+        if (!host_xattr_is_internal(raw + i) && strcmp(raw + i, KERNEL_FCAPS_XATTR)) {
             if (cap && filtered + nlen <= cap) memcpy(out + filtered, raw + i, nlen);
             filtered += nlen;
         }
         i += nlen;
     }
     free(raw);
+    if (fcaps) {
+        if (cap && filtered + sizeof(KERNEL_FCAPS_XATTR) <= cap)
+            memcpy(out + filtered, KERNEL_FCAPS_XATTR, sizeof(KERNEL_FCAPS_XATTR));
+        filtered += sizeof(KERNEL_FCAPS_XATTR);
+    }
     if (cap && filtered > cap) return -LINUX_ERANGE;
     return (int64_t)filtered;
 }
@@ -1233,22 +1190,8 @@ static int64_t fs_listxattr(void *opaque, KernelFsNode dir, const char *path, in
 static int fs_removexattr(void *opaque, KernelFsNode dir, const char *path, int nofollow,
                           const char *attr) {
     if (!attr || !*attr) return -LINUX_EINVAL;
-    if (is_vmia_xattr(attr)) return -LINUX_ENODATA;
-    DirFs *fs = opaque;
-    Walk walk;
-    int error = walk_path(fs, dir, path, !nofollow, &walk);
-    if (error) return error;
-    char target[KERNEL_PATH_MAX + 64];
-    int nf = 0;
-    error = xattr_target_path(walk_top(&walk), walk.name, walk.nofollow, target, sizeof(target), &nf);
-    walk_close(&walk);
-    if (error) return error;
-#ifdef __APPLE__
-    int res = removexattr(target, attr, nf ? XATTR_NOFOLLOW : 0);
-#else
-    int res = nf ? lremovexattr(target, attr) : removexattr(target, attr);
-#endif
-    return res < 0 ? failure() : 0;
+    if (host_xattr_is_internal(attr)) return -LINUX_ENODATA;
+    return (int)walked_xattr(opaque, dir, path, nofollow, KXATTR_REMOVE, attr, NULL, 0, 0);
 }
 
 const KernelFsOps dir_fs_ops = {

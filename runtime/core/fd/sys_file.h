@@ -11,6 +11,7 @@
 #include "core/fd/file_lock.h"
 #include "core/fd/files.h"
 #include "core/guest.h"
+#include "core/task/cred.h"
 
 // The calls, by what kernel_files_operation does.
 typedef enum {
@@ -27,6 +28,12 @@ typedef enum {
     KFILE_SETXATTR, KFILE_GETXATTR, KFILE_LISTXATTR, KFILE_REMOVEXATTR,
     // sendfile(2), copy_file_range(2) and fadvise64(2), with Linux's arguments.
     KFILE_SENDFILE, KFILE_COPY_FILE_RANGE, KFILE_FADVISE,
+    // openat2(2), with Linux's arguments: struct open_how in the guest's encoding of O_* flags.
+    KFILE_OPENAT2,
+    // splice(2) and tee(2), with Linux's arguments.
+    KFILE_SPLICE, KFILE_TEE,
+    // readahead(2), with Linux's arguments.
+    KFILE_READAHEAD,
 } KernelFileCall;
 
 enum { KFILE_XATTR_PATH, KFILE_XATTR_LINK, KFILE_XATTR_FD };
@@ -53,6 +60,11 @@ int64_t kernel_files_unlinkat(KernelFiles *files, const GuestMemory *memory, con
 
 // Checks the guest's policy before making a new executable mapping of an open file.
 int kernel_files_check_exec_map(const KernelFiles *files, int fd);
+// What mmap(2) asks of the open file `fd` before it maps it, as Linux's do_mmap: EBADF; EACCES for
+// a file not open for reading, or for writing where a shared mapping may write; EINVAL for an
+// unknown mapping type. 1 where the mapping is anonymous memory instead (KernelFileOps.
+// maps_anonymous: /dev/zero), else 0: the host maps the file, or answers ENODEV.
+int kernel_files_map_check(const KernelFiles *files, int fd, uint64_t prot, uint64_t flags);
 // Checks execution of the retained program or a script's retained interpreter.
 int kernel_files_check_exec(const KernelFiles *files, const GuestFileDescription *file, int interpreter,
                             uint16_t *release_policy);
@@ -72,9 +84,23 @@ int kernel_files_pipe(struct Instance *instance, GuestFdTable *files, const Gues
 // dropped while the file waits (KernelFiles.block).
 int64_t kernel_files_transfer(KernelFiles *files, GuestFileDescription *file, const GuestMemory *memory,
                               const GuestIOVec *vectors, size_t count, int writing, int scalar);
+// The open file a system call on descriptor `fd` works on (a reference given back with
+// guest_file_release). A call that parked (core/event/park.h) runs again on the file its first run
+// found, as Linux's fdget holds that file for the whole call: a close or dup2 of the descriptor
+// while the call waits changes nothing for it. `which` tells a call's files apart: 0 for its only
+// one or a copy's source, 1 for a copy's target.
+struct KernelTask;
+int kernel_call_file_use(struct KernelTask *task, GuestFdTable *table, int fd, unsigned which,
+                         GuestFileDescription **out);
+// Has the park keep `file` as the call's file `which`, for its run again.
+int kernel_call_file_keep(struct KernelTask *task, unsigned which, GuestFileDescription *file);
+// After the call ran on its one `file` with the park open since `was_open` (kernel_park_open): a
+// call that parks keeps `file`; `result` back, or an errno if it cannot.
+int64_t kernel_call_file_park(struct KernelTask *task, int was_open, GuestFileDescription *file, int64_t result);
+
 // pread, pwrite, preadv, pwritev and their v2 forms at an offset: the same, at file offset
 // `offset` (not negative), the file's own offset untouched. Check the description before the buffers.
-int kernel_file_positioned_error(const GuestFdResource *resource, int writing);
+int kernel_file_positioned_error(GuestFileDescription *file, int writing);
 int64_t kernel_files_transfer_at(GuestFileDescription *file, const GuestMemory *memory, const GuestIOVec *vectors,
                                  size_t count, int writing, int64_t offset);
 
@@ -99,10 +125,12 @@ int64_t kernel_files_chroot(KernelFiles *files, const GuestMemory *memory, uint6
 int kernel_files_chroot_path(KernelFiles *files, const char *name);
 
 // Create a special inode at an already resolved entry, applying the guest's permissions and owner.
-int kernel_files_mknod(const KernelPath *path, uint32_t mode, uint64_t device);
-// A directory at an already resolved entry, of permissions `mode` (the umask applied), owned as
-// mkdir(2) makes it.
-int kernel_files_mkdir(const KernelPath *path, uint32_t mode);
+// `mode` is as the call asked; `umask` is taken off it, or by a file system that keeps POSIX ACLs
+// only where the directory has no default ACL (vfs_prepare_mode).
+int kernel_files_mknod(const KernelPath *path, uint32_t mode, uint64_t device, uint32_t umask);
+// A directory at an already resolved entry, of permissions `mode` less `umask` as for mknod,
+// owned as mkdir(2) makes it.
+int kernel_files_mkdir(const KernelPath *path, uint32_t mode, uint32_t umask);
 
 // Opens guest path `path` (a host string) for the host itself, with open flags `kflags`: the open
 // file, with a reference, in *file. Returns 0 or a negative errno.
@@ -131,6 +159,10 @@ int kernel_file_load(GuestFileDescription *file, KernelFileBytes *bytes);
 void kernel_file_bytes_release(KernelFileBytes *bytes);
 // The stat of an open file, as fstat reports it.
 int kernel_file_stat(const GuestFileDescription *file, KernelStat *out);
+// The file capabilities of `file` (security.capability, core/task/cred.h) as its file system keeps
+// them: their size in `value`, or a negative Linux errno (-LINUX_ENODATA: none, -LINUX_ERANGE: a
+// value larger than any revision).
+int64_t kernel_file_caps_value(const GuestFileDescription *file, unsigned char value[KERNEL_FCAPS_MAX]);
 // As stat_at, with a writable path buffer for whole-path retries. Optionally return
 // the absolute name reached by the same walk (including symlink resolution).
 int kernel_files_stat_named(KernelFiles *files, int dirfd, char name[KERNEL_PATH_MAX], unsigned flags,

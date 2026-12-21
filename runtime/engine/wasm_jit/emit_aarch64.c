@@ -348,8 +348,12 @@ typedef struct {
 
     VSlot vstk[VSTK_MAX];
     uint32_t vlen;
-    uint32_t vreg_used; // bitmask over k_vregs[0..8]
-    uint32_t qreg_used; // bitmask over k_qregs[0..7]
+    uint32_t vreg_used;       // bitmask over k_vregs[0..8]
+    uint32_t vreg_avail_mask; // bitmask of k_vregs[0..8] not claimed by pinned locals
+    uint32_t qreg_used;       // bitmask over k_qregs[0..7]
+    uint8_t caller_pin_reg[10];
+    uint32_t caller_pin_slot[10];
+    uint32_t caller_pin_count;
 
     CtrlFrame *ctrl;
     size_t ctrl_len;
@@ -402,7 +406,31 @@ const uintptr_t *wasm_jit_a64_helpers(void) {
     return tbl;
 }
 
-static void emit_call_helper(FnComp *fc, unsigned slot, uintptr_t fn_ptr) {
+static void emit_save_caller_pinned(FnComp *fc) {
+    for (uint32_t i = 0; i < fc->caller_pin_count; ++i) {
+        uint64_t off = (uint64_t)fc->caller_pin_slot[i] * 8u;
+        if (off <= 0xfffu * 8u) {
+            a64_str_uimm(fc->b, 3, fc->caller_pin_reg[i], R_LOC, (uint32_t)off);
+        } else {
+            a64_mov_imm64(fc->b, 16, off);
+            a64_str_reg(fc->b, 3, fc->caller_pin_reg[i], R_LOC, 16);
+        }
+    }
+}
+
+static void emit_reload_caller_pinned(FnComp *fc) {
+    for (uint32_t i = 0; i < fc->caller_pin_count; ++i) {
+        uint64_t off = (uint64_t)fc->caller_pin_slot[i] * 8u;
+        if (off <= 0xfffu * 8u) {
+            a64_ldr_uimm(fc->b, 3, fc->caller_pin_reg[i], R_LOC, (uint32_t)off);
+        } else {
+            a64_mov_imm64(fc->b, 16, off);
+            a64_ldr_reg(fc->b, 3, fc->caller_pin_reg[i], R_LOC, 16);
+        }
+    }
+}
+
+static void emit_call_helper_raw(FnComp *fc, unsigned slot, uintptr_t fn_ptr) {
     if (fc->mod->aot_pic) {
         a64_ldr_uimm(fc->b, 3, 16, R_INST, (uint32_t)offsetof(WasmJitInstance, helpers));
         a64_ldr_uimm(fc->b, 3, 16, 16, slot * 8u);
@@ -410,6 +438,12 @@ static void emit_call_helper(FnComp *fc, unsigned slot, uintptr_t fn_ptr) {
         a64_mov_imm64(fc->b, 16, (uint64_t)fn_ptr);
     }
     a64_blr(fc->b, 16);
+}
+
+static void emit_call_helper(FnComp *fc, unsigned slot, uintptr_t fn_ptr) {
+    emit_save_caller_pinned(fc);
+    emit_call_helper_raw(fc, slot, fn_ptr);
+    emit_reload_caller_pinned(fc);
 }
 
 static void fx_push(A64Fixup **arr, size_t *len, size_t *cap, A64Fixup fx, int *err) {
@@ -581,7 +615,7 @@ static unsigned vpop_q(FnComp *fc, unsigned fallback) {
 static unsigned valloc_reg(FnComp *fc) {
     for (;;) {
         for (uint32_t i = 0; i < 9u; ++i) {
-            if ((fc->vreg_used & (1u << i)) == 0) {
+            if ((fc->vreg_avail_mask & (1u << i)) != 0 && (fc->vreg_used & (1u << i)) == 0) {
                 fc->vreg_used |= (1u << i);
                 return k_vregs[i];
             }
@@ -740,11 +774,11 @@ static void emit_branch_to(FnComp *fc, uint32_t rel_depth) {
     } else {
         // Multi-value unwind: copy `arity` slots down to base_depth
         uint64_t bytes = (uint64_t)arity * 8u;
-        a64_mov_imm64(fc->b, 15, bytes);
-        a64_sub_reg(fc->b, 1, 14, R_VSP, 15); // src = R_VSP - arity*8
+        a64_mov_imm64(fc->b, 11, bytes);
+        a64_sub_reg(fc->b, 1, 10, R_VSP, 11); // src = R_VSP - arity*8
         emit_set_vsp_depth(fc, t->base_depth);
         for (uint32_t k = 0; k < arity; ++k) {
-            a64_ldr_uimm(fc->b, 3, 9, 14, k * 8u);
+            a64_ldr_uimm(fc->b, 3, 9, 10, k * 8u);
             a64_str_uimm(fc->b, 3, 9, R_VSP, 0);
             a64_add_imm(fc->b, 1, R_VSP, R_VSP, 8, 0);
         }
@@ -832,6 +866,7 @@ static void prescan_func(const uint8_t *body_start, const uint8_t *body_end, uin
     uint64_t *score = (uint64_t *)calloc(nlocals ? nlocals : 1, sizeof(uint64_t));
     int has_mem = 0;
     int has_calls = 0;
+    int has_x12_ops = 0;
     int scan_ok = (score != NULL);
     uint32_t loop_depth = 0;
     uint8_t ctrl_is_loop[256];
@@ -873,6 +908,7 @@ static void prescan_func(const uint8_t *body_start, const uint8_t *body_end, uin
         }
         case 0x0e: { // br_table
             uint32_t n, u;
+            has_x12_ops = 1;
             if (bc_u32(&r, &n) != 0) { scan_ok = 0; break; }
             for (uint32_t i = 0; i <= n; ++i) {
                 if (bc_u32(&r, &u) != 0) { scan_ok = 0; break; }
@@ -937,6 +973,7 @@ static void prescan_func(const uint8_t *body_start, const uint8_t *body_end, uin
         }
         case 0xfd: {
             uint32_t sub;
+            has_x12_ops = 1;
             if (bc_u32(&r, &sub) != 0) { scan_ok = 0; break; }
             if (sub <= 0x0bu || sub == 0x5cu || sub == 0x5du) {
                 uint32_t a, o;
@@ -960,12 +997,17 @@ static void prescan_func(const uint8_t *body_start, const uint8_t *body_end, uin
         case 0xfe:
             has_mem = 1;
             has_calls = 1;
+            has_x12_ops = 1;
             scan_ok = 0;
             break;
         default:
             if (op >= 0x45 && op <= 0xc4) {
-                if (op == 0x69 || op == 0x7b || (op >= 0x8b && op <= 0x9e) || (op >= 0xa8 && op <= 0xaf)) {
+                if (op == 0x69 || op == 0x7b || (op >= 0x8b && op <= 0x9e) ||
+                    (op >= 0xa4 && op <= 0xab) || (op >= 0xae && op <= 0xb1)) {
                     has_calls = 1;
+                }
+                if (op == 0x6d || op == 0x6f || op == 0x7f || op == 0x81) {
+                    has_x12_ops = 1;
                 }
                 break;
             }
@@ -974,13 +1016,26 @@ static void prescan_func(const uint8_t *body_start, const uint8_t *body_end, uin
         }
     }
 
-    if (!scan_ok) { has_mem = 1; has_calls = 1; }
+    if (!scan_ok) { has_mem = 1; has_calls = 1; has_x12_ops = 1; }
     *out_has_mem_ops = has_mem;
 
     for (uint32_t i = 0; i < nlocals; ++i) local_pin_reg[i] = -1;
 
-    uint8_t pool[7];
+    // Pin up to 14-15 scalar locals:
+    // - Leaf functions put zero-save caller-saved GPRs first (avoiding prologue stp/ldp).
+    // - Non-leaf functions put callee-saved GPRs first, then spill-around-call caller-saved GPRs
+    //   so hot loops in functions with a cold call (e.g., zeroize/memcpy) keep all 14+ locals in regs!
+    uint8_t pool[16];
     uint32_t npool = 0;
+    if (!has_calls) {
+        pool[npool++] = 14;
+        pool[npool++] = 15;
+        if (!has_x12_ops) pool[npool++] = 12;
+        pool[npool++] = 13;
+        pool[npool++] = 8;
+        pool[npool++] = 7;
+        pool[npool++] = 6;
+    }
     pool[npool++] = 25;
     pool[npool++] = 26;
     pool[npool++] = 27;
@@ -988,6 +1043,18 @@ static void prescan_func(const uint8_t *body_start, const uint8_t *body_end, uin
     pool[npool++] = 24; // R_ARGS is spilled to [sp, #args_sp_off]
     if (use_guard_pages) pool[npool++] = 21; // R_MSZ unused with guard pages
     if (!has_mem) pool[npool++] = 20;        // R_MEM unused in pure-compute functions
+    if (!has_calls) {
+        pool[npool++] = 5; // leaves 4 expression vregs {x1, x2, x3, x4}
+    } else if (scan_ok) {
+        pool[npool++] = 14;
+        pool[npool++] = 15;
+        if (!has_x12_ops) pool[npool++] = 12;
+        pool[npool++] = 13;
+        pool[npool++] = 8;
+        pool[npool++] = 7;
+        pool[npool++] = 6;
+        pool[npool++] = 5;
+    }
 
     if (scan_ok && score) {
         for (uint32_t k = 0; k < npool; ++k) {
@@ -1026,6 +1093,39 @@ static void prescan_func(const uint8_t *body_start, const uint8_t *body_end, uin
         }
     }
     free(score);
+}
+
+static uint32_t a64_type_param_slots(const WasmFuncType *t) {
+    uint32_t s = 0;
+    for (uint32_t i = 0; i < t->param_count; ++i) s += (t->params[i] == 0x7bu) ? 2u : 1u;
+    return s;
+}
+
+static uint32_t a64_type_result_slots(const WasmFuncType *t) {
+    uint32_t s = 0;
+    for (uint32_t i = 0; i < t->result_count; ++i) s += (t->results[i] == 0x7bu) ? 2u : 1u;
+    return s;
+}
+
+static int try_fuse_local_dest(const FnComp *fc, Bc *r, const int8_t *local_pin_reg,
+                               const uint8_t *local_types, uint32_t nlocals,
+                               unsigned *out_rd, int *out_is_tee) {
+    if (r->p < r->end && (*r->p == 0x21u || *r->p == 0x22u)) {
+        Bc pr = {r->p + 1, r->end};
+        uint32_t lidx;
+        if (bc_u32(&pr, &lidx) == 0 && lidx < nlocals &&
+            local_pin_reg[lidx] >= 0 && local_types[lidx] != 0x7bu) {
+            unsigned lr = (unsigned)local_pin_reg[lidx];
+            for (uint32_t k = 0; k < fc->vlen; ++k) {
+                if (fc->vstk[k].kind == VS_LOCAL && fc->vstk[k].reg == lr) return 0;
+            }
+            *out_rd = lr;
+            *out_is_tee = (*r->p == 0x22u);
+            r->p = pr.p;
+            return 1;
+        }
+    }
+    return 0;
 }
 
 static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *b,
@@ -1071,21 +1171,16 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
         local_slots[i] = total_local_slots;
         total_local_slots += (local_types[i] == 0x7bu) ? 2u : 1u;
     }
-    // Reject functions with v128 params/results for now (v128 ABI across call boundary uses 1-slot args_res)
-    for (uint32_t p = 0; p < ftype->param_count; ++p) {
-        if (ftype->params[p] == 0x7bu) { free(local_types); free(local_slots); return -1; }
-    }
-    for (uint32_t k = 0; k < ftype->result_count; ++k) {
-        if (ftype->results[k] == 0x7bu) { free(local_types); free(local_slots); return -1; }
-    }
+    uint32_t res_slots = a64_type_result_slots(ftype);
 
     FnComp fc;
     memset(&fc, 0, sizeof(fc));
     fc.mod = mod;
     fc.b = b;
     fc.nlocals = total_local_slots;
-    fc.result_count = ftype->result_count;
+    fc.result_count = res_slots;
     fc.aot_calls = aot_calls;
+    fc.vreg_avail_mask = (1u << 9) - 1u;
 
     int8_t *local_pin_reg = (int8_t *)malloc(nlocals ? nlocals : 1);
     if (!local_pin_reg) {
@@ -1102,14 +1197,26 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
         if (!mod->use_guard_pages) save_mask |= (1u << R_MSZ);
     }
     for (uint32_t i = 0; i < nlocals; ++i) {
-        if (local_pin_reg[i] >= 0 && local_types[i] != 0x7bu) save_mask |= (1u << (unsigned)local_pin_reg[i]);
+        if (local_pin_reg[i] >= 0 && local_types[i] != 0x7bu) {
+            unsigned rno = (unsigned)local_pin_reg[i];
+            if (rno >= 19u && rno <= 28u) {
+                save_mask |= (1u << rno);
+            } else if (fc.caller_pin_count < 10u) {
+                fc.caller_pin_reg[fc.caller_pin_count] = (uint8_t)rno;
+                fc.caller_pin_slot[fc.caller_pin_count] = local_slots[i];
+                fc.caller_pin_count++;
+            }
+            for (uint32_t k = 0; k < 9u; ++k) {
+                if (k_vregs[k] == rno) fc.vreg_avail_mask &= ~(1u << k);
+            }
+        }
     }
     uint8_t saved_regs[12];
     uint32_t nsaved = 0;
     for (unsigned rno = 19; rno <= 28; ++rno) {
         if (save_mask & (1u << rno)) saved_regs[nsaved++] = (uint8_t)rno;
     }
-    int need_args_slot = (ftype->result_count > 0);
+    int need_args_slot = (res_slots > 0);
     uint32_t total_slots = nsaved + (need_args_slot ? 1u : 0u);
     uint32_t frame_bytes = 16u + ((total_slots + 1u) / 2u) * 16u;
     uint32_t args_sp_off = 16u + nsaved * 8u;
@@ -1144,19 +1251,45 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
     emit_trap(&fc, WASM_TRAP_STACK_OVERFLOW);
     a64_patch_fixup(b, stk_ok, a64_pos(b));
 
-    // Copy parameters from x1 (args_res) into pinned reg or locals[p]
+    // Copy parameters from x1 (args_res) into pinned reg or locals[p] (v128 occupies 2 contiguous slots)
+    uint32_t arg_slot = 0;
     for (uint32_t p = 0; p < ftype->param_count; ++p) {
-        if (local_pin_reg[p] >= 0) {
-            a64_ldr_uimm(b, 3, (unsigned)local_pin_reg[p], 1, p * 8u);
-        } else {
-            a64_ldr_uimm(b, 3, 9, 1, p * 8u);
-            uint32_t off = local_slots[p] * 8u;
-            if (off <= 0xfffu * 8u) {
-                a64_str_uimm(b, 3, 9, R_LOC, off);
+        if (local_types[p] == 0x7bu) {
+            if (local_pin_reg[p] >= 0) {
+                uint32_t aoff = arg_slot * 8u;
+                if ((aoff & 15u) == 0 && aoff <= 0xfffu * 16u) {
+                    a64_ldr_q_uimm(b, (unsigned)local_pin_reg[p], 1, aoff);
+                } else {
+                    a64_mov_imm64(b, 16, aoff);
+                    a64_ldr_q_reg(b, (unsigned)local_pin_reg[p], 1, 16);
+                }
             } else {
-                a64_mov_imm64(b, 16, off);
-                a64_str_reg(b, 3, 9, R_LOC, 16);
+                for (uint32_t s = 0; s < 2u; ++s) {
+                    a64_ldr_uimm(b, 3, 9, 1, (arg_slot + s) * 8u);
+                    uint32_t off = (local_slots[p] + s) * 8u;
+                    if (off <= 0xfffu * 8u) {
+                        a64_str_uimm(b, 3, 9, R_LOC, off);
+                    } else {
+                        a64_mov_imm64(b, 16, off);
+                        a64_str_reg(b, 3, 9, R_LOC, 16);
+                    }
+                }
             }
+            arg_slot += 2u;
+        } else {
+            if (local_pin_reg[p] >= 0) {
+                a64_ldr_uimm(b, 3, (unsigned)local_pin_reg[p], 1, arg_slot * 8u);
+            } else {
+                a64_ldr_uimm(b, 3, 9, 1, arg_slot * 8u);
+                uint32_t off = local_slots[p] * 8u;
+                if (off <= 0xfffu * 8u) {
+                    a64_str_uimm(b, 3, 9, R_LOC, off);
+                } else {
+                    a64_mov_imm64(b, 16, off);
+                    a64_str_reg(b, 3, 9, R_LOC, 16);
+                }
+            }
+            arg_slot += 1u;
         }
     }
     // Zero-initialize extra locals
@@ -1182,7 +1315,7 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
         }
     }
 
-    if (!ctrl_push(&fc, CTRL_FUNC, 0, ftype->result_count)) goto fail;
+    if (!ctrl_push(&fc, CTRL_FUNC, 0, res_slots)) goto fail;
     int fast_ret_done = 0;
 
     while (r.p < r.end && !fc.err && a64_ok(b)) {
@@ -1349,11 +1482,23 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
         }
 
         case 0x0b: { // end
-            if (fc.ctrl_len == 1 && ftype->result_count == 1 && fc.vlen == 1 && fc.ret_len == 0 &&
+            int top_is_v128 = (fc.vlen == 1 && (fc.vstk[0].kind == VS_V128_REG || fc.vstk[0].kind == VS_V128_LOCAL));
+            if (fc.ctrl_len == 1 && res_slots == 1 && fc.vlen == 1 && !top_is_v128 && fc.ret_len == 0 &&
                 !top->unreachable) {
                 unsigned rv = vpop_any(&fc, 9);
                 a64_ldr_uimm(b, 3, 10, A64_SP, args_sp_off);
                 a64_str_uimm(b, 3, rv, 10, 0);
+                a64_mov_imm32(b, 0, 0);
+                free(top->end_fxs);
+                fc.ctrl_len--;
+                fast_ret_done = 1;
+                goto done_body;
+            }
+            if (fc.ctrl_len == 1 && res_slots == 2 && fc.vlen == 1 && top_is_v128 && fc.ret_len == 0 &&
+                !top->unreachable) {
+                unsigned qv = vpop_q(&fc, 0);
+                a64_ldr_uimm(b, 3, 10, A64_SP, args_sp_off);
+                a64_str_q_uimm(b, qv, 10, 0);
                 a64_mov_imm32(b, 0, 0);
                 free(top->end_fxs);
                 fc.ctrl_len--;
@@ -1489,8 +1634,8 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
                 tidx = mod->func_type_indices[di];
             }
             const WasmFuncType *ct = &mod->types[tidx];
-            // Callee reads args directly from [R_VSP - np*8] and writes results there!
-            uint32_t np = ct->param_count, nr = ct->result_count;
+            // Callee reads args directly from [R_VSP - np*8] and writes results there (v128 = 2 slots)!
+            uint32_t np = a64_type_param_slots(ct), nr = a64_type_result_slots(ct);
             uint32_t slots = np > nr ? np : nr;
             // Save inst->sp = R_VSP + (slots - np)*8 so callee's frame sits above our args/results
             if (slots > np) {
@@ -1512,6 +1657,7 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
             } else {
                 a64_mov_reg(b, 1, 2, R_VSP);
             }
+            emit_save_caller_pinned(&fc);
             if (fidx >= mod->import_func_count && mod->aot_pic && fc.aot_calls) {
                 // Offline AOT: direct PC-relative BL (patched in pass 2; trampoline if callee uncompiled)
                 a64_mov_reg(b, 1, 0, R_INST);
@@ -1540,15 +1686,16 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
                 a64_patch_fixup(b, no_fn, slow_pos);
                 a64_mov_reg(b, 1, 0, R_INST);
                 a64_mov_imm32(b, 1, fidx);
-                emit_call_helper(&fc, HLP_CALL_FUNC, (uintptr_t)&helper_call_func);
+                emit_call_helper_raw(&fc, HLP_CALL_FUNC, (uintptr_t)&helper_call_func);
                 a64_patch_fixup(b, done_fast, a64_pos(b));
             } else {
                 a64_mov_reg(b, 1, 0, R_INST);
                 a64_mov_imm32(b, 1, fidx);
-                emit_call_helper(&fc, HLP_CALL_FUNC, (uintptr_t)&helper_call_func);
+                emit_call_helper_raw(&fc, HLP_CALL_FUNC, (uintptr_t)&helper_call_func);
             }
             // Propagate trap if return != 0
             fx_push(&fc.trap_fxs, &fc.trap_len, &fc.trap_cap, a64_cbnz_placeholder(b, 0, 0), &fc.err);
+            emit_reload_caller_pinned(&fc);
             // Adjust R_VSP by (nr - np)*8 and reload cached mem/mem_size
             int64_t delta_slots = (int64_t)nr - (int64_t)np;
             if (delta_slots > 0) {
@@ -1571,7 +1718,7 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
                 break;
             }
             const WasmFuncType *ct = &mod->types[tidx];
-            uint32_t np = ct->param_count, nr = ct->result_count;
+            uint32_t np = a64_type_param_slots(ct), nr = a64_type_result_slots(ct);
             uint32_t slots = np > nr ? np : nr;
             emit_pop(&fc, 2); // elem_idx in w2
             if (slots > np) {
@@ -1774,9 +1921,33 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
             else if (op == 0x33) sz = 1;                       // i64.load16_u
             else if (op == 0x34) sz = 2, sext = 1, sext64 = 1; // i64.load32_s
             else if (op == 0x35) sz = 2;                       // i64.load32_u
+            uint64_t caddr = 0;
+            if (mod->use_guard_pages && vpeek_const(&fc, &caddr)) {
+                uint64_t ea = (uint64_t)(uint32_t)caddr + (uint64_t)offset;
+                if ((ea & ((1u << sz) - 1u)) == 0 && (ea >> sz) <= 0xfffu) {
+                    vdrop_top(&fc);
+                    unsigned rd = 0;
+                    int is_tee = 0;
+                    int fused_loc = try_fuse_local_dest(&fc, &r, local_pin_reg, local_types, nlocals, &rd, &is_tee);
+                    if (!fused_loc) rd = valloc_reg(&fc);
+                    if (!sext) {
+                        a64_ldr_uimm(b, sz, rd, R_MEM, (uint32_t)ea);
+                    } else {
+                        unsigned opc = sext64 ? 2u : 3u;
+                        a64_emit(b, (sz << 30) | 0x39000000u | (opc << 22) | (((uint32_t)(ea >> sz) & 0xfffu) << 10) |
+                                    ((R_MEM & 31u) << 5) | (rd & 31u));
+                    }
+                    if (fused_loc) { if (is_tee) vpush_local(&fc, rd); }
+                    else vpush_reg(&fc, rd);
+                    break;
+                }
+            }
             if (mod->use_guard_pages && offset == 0) {
                 unsigned ra = vpop_any(&fc, 9);
-                unsigned rd = valloc_reg(&fc);
+                unsigned rd = 0;
+                int is_tee = 0;
+                int fused_loc = try_fuse_local_dest(&fc, &r, local_pin_reg, local_types, nlocals, &rd, &is_tee);
+                if (!fused_loc) rd = valloc_reg(&fc);
                 if (!sext) {
                     // LDR[B/H/W/X] rd, [R_MEM, wa, UXTW]
                     a64_emit(b, (sz << 30) | 0x38604800u | ((ra & 31u) << 16) | ((R_MEM & 31u) << 5) | (rd & 31u));
@@ -1786,10 +1957,31 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
                     a64_emit(b, (sz << 30) | 0x38204800u | (opc << 22) | ((ra & 31u) << 16) |
                                 ((R_MEM & 31u) << 5) | (rd & 31u));
                 }
-                vpush_reg(&fc, rd);
+                if (fused_loc) { if (is_tee) vpush_local(&fc, rd); }
+                else vpush_reg(&fc, rd);
+            } else if (mod->use_guard_pages && (offset & ((1u << sz) - 1u)) == 0 && (offset >> sz) <= 0xfffu) {
+                unsigned ra = vpop_any(&fc, 9);
+                unsigned rd = 0;
+                int is_tee = 0;
+                int fused_loc = try_fuse_local_dest(&fc, &r, local_pin_reg, local_types, nlocals, &rd, &is_tee);
+                if (!fused_loc) rd = valloc_reg(&fc);
+                // ADD x9, R_MEM, wa, UXTW
+                a64_emit(b, 0x8b204000u | ((ra & 31u) << 16) | ((R_MEM & 31u) << 5) | 9u);
+                if (!sext) {
+                    a64_ldr_uimm(b, sz, rd, 9, offset);
+                } else {
+                    unsigned opc = sext64 ? 2u : 3u;
+                    a64_emit(b, (sz << 30) | 0x39000000u | (opc << 22) | (((offset >> sz) & 0xfffu) << 10) |
+                                (9u << 5) | (rd & 31u));
+                }
+                if (fused_loc) { if (is_tee) vpush_local(&fc, rd); }
+                else vpush_reg(&fc, rd);
             } else {
                 emit_mem_ea_check(&fc, offset, 1u << sz);
-                unsigned rd = valloc_reg(&fc);
+                unsigned rd = 0;
+                int is_tee = 0;
+                int fused_loc = try_fuse_local_dest(&fc, &r, local_pin_reg, local_types, nlocals, &rd, &is_tee);
+                if (!fused_loc) rd = valloc_reg(&fc);
                 if (!sext) {
                     a64_ldr_reg(b, sz, rd, R_MEM, 9);
                 } else {
@@ -1797,7 +1989,8 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
                     a64_emit(b, (sz << 30) | 0x38206800u | (opc << 22) | (9u << 16) |
                                 ((R_MEM & 31u) << 5) | (rd & 31u));
                 }
-                vpush_reg(&fc, rd);
+                if (fused_loc) { if (is_tee) vpush_local(&fc, rd); }
+                else vpush_reg(&fc, rd);
             }
             break;
         }
@@ -1824,10 +2017,24 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
             } else {
                 rv = vpop_any(&fc, 11);
             }
+            uint64_t caddr = 0;
+            if (mod->use_guard_pages && vpeek_const(&fc, &caddr)) {
+                uint64_t ea = (uint64_t)(uint32_t)caddr + (uint64_t)offset;
+                if ((ea & ((1u << sz) - 1u)) == 0 && (ea >> sz) <= 0xfffu) {
+                    vdrop_top(&fc);
+                    a64_str_uimm(b, sz, rv, R_MEM, (uint32_t)ea);
+                    break;
+                }
+            }
             if (mod->use_guard_pages && offset == 0) {
                 unsigned ra = vpop_any(&fc, 9);
                 // STR[B/H/W/X] rv, [R_MEM, wa, UXTW]
                 a64_emit(b, (sz << 30) | 0x38204800u | ((ra & 31u) << 16) | ((R_MEM & 31u) << 5) | (rv & 31u));
+            } else if (mod->use_guard_pages && (offset & ((1u << sz) - 1u)) == 0 && (offset >> sz) <= 0xfffu) {
+                unsigned ra = vpop_any(&fc, 9);
+                // ADD x9, R_MEM, wa, UXTW
+                a64_emit(b, 0x8b204000u | ((ra & 31u) << 16) | ((R_MEM & 31u) << 5) | 9u);
+                a64_str_uimm(b, sz, rv, 9, offset);
             } else {
                 emit_mem_ea_check(&fc, offset, 1u << sz);
                 a64_str_reg(b, sz, rv, R_MEM, 9);
@@ -2098,25 +2305,9 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
                 if (matched) {
                     vdrop_top(&fc);
                     unsigned ra = vpop_any(&fc, 9);
-                    int fused_loc = 0, is_tee = 0;
                     unsigned rd = 0;
-                    if (r.p < r.end && (*r.p == 0x21u || *r.p == 0x22u)) {
-                        Bc pr = {r.p + 1, r.end};
-                        uint32_t lidx;
-                        if (bc_u32(&pr, &lidx) == 0 && lidx < nlocals && local_pin_reg[lidx] >= 0) {
-                            unsigned lr = (unsigned)local_pin_reg[lidx];
-                            int aliased = 0;
-                            for (uint32_t k = 0; k < fc.vlen; ++k) {
-                                if (fc.vstk[k].kind == VS_LOCAL && fc.vstk[k].reg == lr) { aliased = 1; break; }
-                            }
-                            if (!aliased) {
-                                fused_loc = 1;
-                                is_tee = (*r.p == 0x22u);
-                                rd = lr;
-                                r.p = pr.p;
-                            }
-                        }
-                    }
+                    int is_tee = 0;
+                    int fused_loc = try_fuse_local_dest(&fc, &r, local_pin_reg, local_types, nlocals, &rd, &is_tee);
                     if (!fused_loc) rd = valloc_reg(&fc);
                     int do_add = (base == 0x6a) ^ flip;
                     if (do_add) a64_add_imm(b, is64, rd, ra, imm12, shift12);
@@ -2129,15 +2320,39 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
                     break;
                 }
             }
+            if (base == 0x71 && vpeek_const(&fc, &cimm)) {
+                // Single-instruction AND rd, ra, #((1<<N)-1) for low-bit masks (0xff, 0xffff, 0x3ffffff, ...)
+                uint64_t uv = is64 ? cimm : (uint64_t)(uint32_t)cimm;
+                uint64_t all_ones = is64 ? UINT64_MAX : UINT32_MAX;
+                if (uv != 0 && uv != all_ones && (uv & (uv + 1u)) == 0) {
+                    unsigned ones = 0;
+                    for (uint64_t t = uv; t; t >>= 1) ones++;
+                    vdrop_top(&fc);
+                    unsigned ra = vpop_any(&fc, 9);
+                    unsigned rd = 0;
+                    int is_tee = 0;
+                    int fused_loc = try_fuse_local_dest(&fc, &r, local_pin_reg, local_types, nlocals, &rd, &is_tee);
+                    if (!fused_loc) rd = valloc_reg(&fc);
+                    a64_emit(b, ((uint32_t)is64 << 31) | 0x12000000u | ((uint32_t)is64 << 22) |
+                                (((ones - 1u) & 63u) << 10) | ((ra & 31u) << 5) | (rd & 31u));
+                    if (fused_loc) { if (is_tee) vpush_local(&fc, rd); }
+                    else vpush_reg(&fc, rd);
+                    break;
+                }
+            }
             if ((base == 0x74 || base == 0x75 || base == 0x76 || base == 0x77 || base == 0x78) &&
                 vpeek_const(&fc, &cimm)) {
                 vdrop_top(&fc);
                 unsigned mask = is64 ? 63u : 31u;
                 unsigned sh = (unsigned)(cimm & mask);
                 unsigned ra = vpop_any(&fc, 9);
-                unsigned rd = valloc_reg(&fc);
-                if (sh == 0) a64_mov_reg(b, is64, rd, ra);
-                else if (base == 0x74) a64_lsl_imm(b, is64, rd, ra, sh);
+                unsigned rd = 0;
+                int is_tee = 0;
+                int fused_loc = try_fuse_local_dest(&fc, &r, local_pin_reg, local_types, nlocals, &rd, &is_tee);
+                if (!fused_loc) rd = valloc_reg(&fc);
+                if (sh == 0) {
+                    if (rd != ra) a64_mov_reg(b, is64, rd, ra);
+                } else if (base == 0x74) a64_lsl_imm(b, is64, rd, ra, sh);
                 else if (base == 0x75) a64_asr_imm(b, is64, rd, ra, sh);
                 else if (base == 0x76) a64_lsr_imm(b, is64, rd, ra, sh);
                 else {
@@ -2146,7 +2361,8 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
                     a64_emit(b, ((uint32_t)is64 << 31) | 0x13800000u | ((uint32_t)is64 << 22) |
                                 ((ra & 31u) << 16) | ((ror_amt & 63u) << 10) | ((ra & 31u) << 5) | (rd & 31u));
                 }
-                vpush_reg(&fc, rd);
+                if (fused_loc) { if (is_tee) vpush_local(&fc, rd); }
+                else vpush_reg(&fc, rd);
                 break;
             }
             if ((base == 0x6c) && r.p < r.end && *r.p == (is64 ? 0x7cu : 0x6au) && fc.depth >= 3) {
@@ -2155,25 +2371,9 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
                 unsigned rb = vpop_any(&fc, 10);
                 unsigned ra = vpop_any(&fc, 9);
                 unsigned racc = vpop_any(&fc, 11);
-                int fused_loc = 0, is_tee = 0;
                 unsigned rd = 0;
-                if (r.p < r.end && (*r.p == 0x21u || *r.p == 0x22u)) {
-                    Bc pr = {r.p + 1, r.end};
-                    uint32_t lidx;
-                    if (bc_u32(&pr, &lidx) == 0 && lidx < nlocals && local_pin_reg[lidx] >= 0) {
-                        unsigned lr = (unsigned)local_pin_reg[lidx];
-                        int aliased = 0;
-                        for (uint32_t k = 0; k < fc.vlen; ++k) {
-                            if (fc.vstk[k].kind == VS_LOCAL && fc.vstk[k].reg == lr) { aliased = 1; break; }
-                        }
-                        if (!aliased) {
-                            fused_loc = 1;
-                            is_tee = (*r.p == 0x22u);
-                            rd = lr;
-                            r.p = pr.p;
-                        }
-                    }
-                }
+                int is_tee = 0;
+                int fused_loc = try_fuse_local_dest(&fc, &r, local_pin_reg, local_types, nlocals, &rd, &is_tee);
                 if (!fused_loc) rd = valloc_reg(&fc);
                 a64_emit(b, ((uint32_t)is64 << 31) | 0x1b000000u | ((rb & 31u) << 16) |
                             ((racc & 31u) << 10) | ((ra & 31u) << 5) | (rd & 31u));
@@ -2186,25 +2386,9 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
             }
             unsigned rb = vpop_any(&fc, 10);
             unsigned ra = vpop_any(&fc, 9);
-            int fused_loc = 0, is_tee = 0;
             unsigned rd = 0;
-            if (r.p < r.end && (*r.p == 0x21u || *r.p == 0x22u)) {
-                Bc pr = {r.p + 1, r.end};
-                uint32_t lidx;
-                if (bc_u32(&pr, &lidx) == 0 && lidx < nlocals && local_pin_reg[lidx] >= 0) {
-                    unsigned lr = (unsigned)local_pin_reg[lidx];
-                    int aliased = 0;
-                    for (uint32_t k = 0; k < fc.vlen; ++k) {
-                        if (fc.vstk[k].kind == VS_LOCAL && fc.vstk[k].reg == lr) { aliased = 1; break; }
-                    }
-                    if (!aliased) {
-                        fused_loc = 1;
-                        is_tee = (*r.p == 0x22u);
-                        rd = lr;
-                        r.p = pr.p;
-                    }
-                }
-            }
+            int is_tee = 0;
+            int fused_loc = try_fuse_local_dest(&fc, &r, local_pin_reg, local_types, nlocals, &rd, &is_tee);
             if (!fused_loc) rd = valloc_reg(&fc);
             switch (base) {
             case 0x6a: a64_add_reg(b, is64, rd, ra, rb); break;
@@ -2859,9 +3043,9 @@ done_body:
     if (!fast_ret_done) {
         size_t ret_pos = a64_pos(b);
         for (size_t k = 0; k < fc.ret_len; ++k) a64_patch_fixup(b, fc.ret_fxs[k], ret_pos);
-        if (ftype->result_count > 0) {
+        if (res_slots > 0) {
             a64_ldr_uimm(b, 3, 10, A64_SP, args_sp_off);
-            for (uint32_t k = ftype->result_count; k > 0; --k) {
+            for (uint32_t k = res_slots; k > 0; --k) {
                 a64_sub_imm(b, 1, R_VSP, R_VSP, 8, 0);
                 a64_ldr_uimm(b, 3, 9, R_VSP, 0);
                 a64_str_uimm(b, 3, 9, 10, (k - 1u) * 8u);

@@ -246,6 +246,78 @@ static int64_t file_write(void *object, const void *in, size_t size, unsigned fl
     return put;
 }
 
+static int64_t file_peek(void *object, void *out, size_t size, size_t skip) {
+    FifoFile *file = object;
+    Instance *instance = file->instance;
+    if (!size) return 0;
+    lock(instance);
+    const KernelSharedFifo *pipe = pipe_of(file);
+    int64_t got = -LINUX_EBADF;
+    if ((end_of(file)->flags & KOPEN_ACCMODE) != KOPEN_WRONLY) {
+        const KernelPipeStorage storage = pipe_storage(instance);
+        got = kernel_pipe_peek(&pipe->data, &storage, pipe->writers != 0, out, size, skip);
+        if (got == -LINUX_EAGAIN) arm(file);
+    }
+    unlock(instance);
+    return got;
+}
+
+static int64_t file_drop(void *object, size_t size) { return file_read(object, NULL, size, 0); }
+
+// Every shared pipe of the instance is under its one FIFO lock: both queues are held at once. What
+// each side tells its waiters, pollers and O_ASYNC owners is a read's (the source, where `move`) and
+// a write's (the target).
+static int64_t file_link(void *object, void *target, size_t size, int move) {
+    FifoFile *file = object, *other = target;
+    Instance *instance = file->instance;
+    if (other->instance != instance) return -LINUX_EINVAL;
+    lock(instance);
+    KernelSharedFifo *source = pipe_of(file), *sink = pipe_of(other);
+    KernelObjectId from = pipe_source(instance->fifos, source), to = pipe_source(instance->fifos, sink);
+    int64_t linked = -LINUX_EBADF;
+    int wake_writer = 0, notify_writer = 0, notify_reader = 0;
+    if ((end_of(file)->flags & KOPEN_ACCMODE) != KOPEN_WRONLY && (end_of(other)->flags & KOPEN_ACCMODE) != KOPEN_RDONLY) {
+        const KernelPipeStorage storage = pipe_storage(instance);
+        int was_full = kernel_pipe_data_full(&source->data);
+        linked = source == sink ? -LINUX_EINVAL
+                                : kernel_pipe_link(&source->data, &storage, source->writers != 0, &sink->data, &storage,
+                                                   sink->readers != 0, size, move);
+        if (linked > 0) {
+            ++sink->read_generation;
+            notify_reader = sink->async_head != 0;
+            notify_writer = move && source->async_head;
+            wake_writer = move && was_full && !kernel_pipe_data_full(&source->data);
+            if (wake_writer) ++source->write_generation;
+        }
+    }
+    unlock(instance);
+    if (linked > 0) {
+        if (move) kernel_shared_epoll_fifo_changed(instance, from, wake_writer ? GUEST_EVENT_OUT : 0, 0);
+        kernel_shared_epoll_fifo_changed(instance, to, GUEST_EVENT_IN, 0);
+        changed(instance, to, GUEST_EVENT_IN);
+    }
+    if (wake_writer) changed(instance, from, GUEST_EVENT_OUT);
+    if (notify_writer) notify_async(instance, from, 0);
+    if (notify_reader) notify_async(instance, to, 1);
+    if (linked == -LINUX_EPIPE) kernel_signal_broken_pipe(kernel_current);
+    return linked;
+}
+
+static int64_t file_room(void *object) {
+    FifoFile *file = object;
+    Instance *instance = file->instance;
+    lock(instance);
+    const KernelSharedFifo *pipe = pipe_of(file);
+    int64_t room = -LINUX_EBADF;
+    if ((end_of(file)->flags & KOPEN_ACCMODE) != KOPEN_RDONLY) {
+        room = kernel_pipe_room(&pipe->data, pipe->readers != 0);
+        if (room == -LINUX_EAGAIN) arm(file);
+    }
+    unlock(instance);
+    if (room == -LINUX_EPIPE) kernel_signal_broken_pipe(kernel_current);
+    return room;
+}
+
 static uint32_t fifo_read_mask(const KernelSharedFifo *pipe, const KernelSharedFifoEnd *end) {
     int saw_writer = end ? (end->had_writer || pipe->writer_opens != end->writer_opens)
                          : (pipe->anonymous || pipe->writer_opens != 0);
@@ -403,6 +475,20 @@ static int file_chmod(void *object, uint32_t mode) {
     return 0;
 }
 
+// A pipe's inode is pipefs's, owned by its creator's fsuid and fsgid (KernelSharedFifo.uid, .gid);
+// sys_fchown has checked CAP_CHOWN or ownership. A named FIFO's owner is its file system's.
+static int file_chown(void *object, uint32_t uid, uint32_t gid, uint32_t mode) {
+    FifoFile *file = object;
+    if (file->named == FIFO_TMPFS) return file->instance->fifo_inodes->chown(file->instance, file->id, uid, gid, mode);
+    lock(file->instance);
+    KernelSharedFifo *pipe = pipe_of(file);
+    pipe->uid = uid;
+    pipe->gid = gid;
+    pipe->mode = (uint16_t)(mode & 07777u);
+    unlock(file->instance);
+    return 0;
+}
+
 static int file_fork_prepare(void *object, int32_t child, int undo) {
     FifoFile *file = object;
     return kernel_object_hold(file->instance->objects, file->id, child, undo);
@@ -472,7 +558,7 @@ static int file_snapshot(void *object, SnapshotWriter *out) {
     unsigned flags = end->flags;
     uint16_t count = (flags & KOPEN_ACCMODE) == KOPEN_WRONLY ? 0 : pipe->data.count;
     const GuestFileAsync *async = &end->async;
-    int has_async = async->async || async->owner || async->owner_type != LINUX_F_OWNER_TID || async->signal;
+    int has_async = kernel_fasync_set_up(async);
     unsigned version = has_async ? PIPE_SNAPSHOT_ASYNC_ID : PIPE_SNAPSHOT_REOPEN;
     snapshot_put_u32(out, KERNEL_SNAPSHOT_KIND(KERNEL_SNAPSHOT_FILE_PIPE, version));
     snapshot_put_u64(out, pipe->inode);
@@ -482,14 +568,9 @@ static int file_snapshot(void *object, SnapshotWriter *out) {
     snapshot_put_u32(out, pipe->gid);
     snapshot_put_u16(out, pipe->mode);
     if (has_async) {
-        snapshot_put_u8(out, (uint8_t)async->async);
-        snapshot_put_u8(out, (uint8_t)async->owner_type);
-        snapshot_put_u8(out, (uint8_t)async->signal);
-        snapshot_put_u32(out, (uint32_t)async->owner);
-        snapshot_put_u32(out, (uint32_t)async->fd);
-        snapshot_put_u32(out, async->owner_uid);
-        snapshot_put_u32(out, async->owner_euid);
-        snapshot_put_u64(out, async->owner_identity);
+        uint8_t record[KERNEL_FASYNC_RECORD];
+        kernel_fasync_encode(async, record);
+        snapshot_put_bytes(out, record, sizeof(record));
     }
     snapshot_put_u16(out, count);
     const uint8_t *bytes = file->instance->pipe_payloads->bytes;
@@ -510,8 +591,9 @@ static const KernelFileOps fifo_ops = {
     // Under the instance's FIFO lock: threads of a process use one end at once.
     .scope = KSCOPE_INSTANCE, .concurrent = 1, .description_created = file_description_created,
     .fork_prepare = file_fork_prepare, .read = file_read, .write = file_write,
+    .pipe_peek = file_peek, .pipe_drop = file_drop, .pipe_link = file_link, .pipe_room = file_room,
     .ioctl = file_ioctl, .poll_mask = file_poll, .wait_queue = file_wait_queue, .set_flags = file_set_flags,
-    .get_flags = file_get_flags, .stat = file_stat, .statfs = file_statfs, .chmod = file_chmod,
+    .get_flags = file_get_flags, .stat = file_stat, .statfs = file_statfs, .chmod = file_chmod, .chown = file_chown,
     .describe = file_describe, .close = file_close,
     .pipe_capacity = file_capacity, .snapshot = file_snapshot, .reopen = reopen_pipe,
     .async_state = file_async_state, .lock_description = file_lock_description,
@@ -761,18 +843,11 @@ static int read_pipe_record(SnapshotReader *in, uint32_t version, SharedPipeReco
     record->gid = snapshot_get_u32(in);
     record->mode = version >= PIPE_SNAPSHOT_MODE ? snapshot_get_u16(in) : KERNEL_PIPE_DEFAULT_MODE;
     if (version >= PIPE_SNAPSHOT_ASYNC) {
-        GuestFileAsync *async = &record->async;
-        async->async = snapshot_get_u8(in);
-        async->owner_type = snapshot_get_u8(in);
-        async->signal = snapshot_get_u8(in);
-        uint32_t owner = snapshot_get_u32(in), fd = snapshot_get_u32(in);
-        async->owner_uid = snapshot_get_u32(in);
-        async->owner_euid = snapshot_get_u32(in);
-        if (version >= PIPE_SNAPSHOT_ASYNC_ID) async->owner_identity = snapshot_get_u64(in);
-        if (async->async > 1 || async->owner_type > LINUX_F_OWNER_PGRP || async->signal > 64 ||
-            owner > INT32_MAX || fd >= GUEST_FD_LIMIT) return -LINUX_EINVAL;
-        async->owner = (int32_t)owner;
-        async->fd = (int32_t)fd;
+        int identity = version >= PIPE_SNAPSHOT_ASYNC_ID;
+        uint8_t bytes[KERNEL_FASYNC_RECORD];
+        snapshot_get_bytes(in, bytes, identity ? KERNEL_FASYNC_RECORD : KERNEL_FASYNC_RECORD_OLD);
+        int error = in->error ? in->error : kernel_fasync_decode(bytes, identity, &record->async);
+        if (error) return error;
     }
     return in->error;
 }

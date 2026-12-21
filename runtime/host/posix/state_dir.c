@@ -5,6 +5,10 @@
 
 #include "core/instance/launch.h"
 
+#include "core/fd/owner.h"
+#include "core/linux_errno.h"
+#include "host/posix/host_file.h"
+
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -27,6 +31,16 @@ InstancePathKind instance_path_kind(const char *path) {
     struct stat status;
     if (stat(path, &status)) return INSTANCE_PATH_NONE;
     return S_ISDIR(status.st_mode) ? INSTANCE_PATH_DIRECTORY : INSTANCE_PATH_FILE;
+}
+
+int instance_make_guest_root(const char *path) {
+    if (instance_make_directory(path)) return INSTANCE_FAILED;
+    struct stat status;
+    if (stat(path, &status) || ((status.st_mode & 07777) == 0700 && chmod(path, 0755))) {
+        fprintf(stderr, "vmia: cannot open %s to the guest's users: %s\n", path, strerror(errno));
+        return INSTANCE_FAILED;
+    }
+    return 0;
 }
 
 int instance_make_directory(const char *path) {
@@ -142,7 +156,8 @@ static void remove_tree(const char *path) {
 // written into).
 typedef struct {
     char *path;
-    uint32_t mode;
+    uint32_t mode; // 07777, as the archive has it
+    uint32_t uid, gid;
     int64_t mtime;
 } Later;
 
@@ -151,7 +166,8 @@ struct InstanceTree {
     int root;      // the partial directory, which every path is opened under
     int file;      // the file being written, or -1
     char *file_path;
-    uint32_t file_mode;
+    uint32_t file_mode; // 07777, as the archive has it
+    uint32_t file_uid, file_gid;
     int64_t file_mtime;
     Later *later;
     size_t later_count, later_capacity;
@@ -195,6 +211,22 @@ static int clear(int parent, const char *leaf, int keep_directory) {
     return unlinkat(parent, leaf, 0);
 }
 
+// An image's files are root's unless the archive says otherwise: the owner, the group and the
+// set-user-ID, set-group-ID and sticky bits that are not root's and plain go into the record every
+// host directory keeps them in (core/fd/owner.h; refactor/15-credentials.md, section 4), written
+// on the open file `fd` before its mode can forbid it. The host file keeps only the permission
+// bits. A host file system without records keeps the files the standard user's, as before: tar
+// run by a user who cannot chown unpacks the same way.
+static int record_owner(const InstanceTree *tree, int fd, const char *path, uint32_t uid, uint32_t gid, uint32_t mode) {
+    if (!uid && !gid && !(mode & KERNEL_OWNER_SPECIAL_BITS)) return 0;
+    KernelOwner record = {.uid = uid, .gid = gid, .mode = mode & KERNEL_OWNER_SPECIAL_BITS};
+    int error = host_owner_write_fd(fd, &record);
+    if (!error || error == -LINUX_EPERM || error == -LINUX_EOPNOTSUPP) return 0;
+    fprintf(stderr, "vmia: cannot record the owner of %s in %s: Linux error %d\n", *path ? path : "/", tree->directory,
+            -error);
+    return INSTANCE_FAILED;
+}
+
 static void times_of(int64_t mtime, struct timespec times[2]) {
     times[0] = (struct timespec){.tv_sec = (time_t)mtime};
     times[1] = times[0];
@@ -234,13 +266,28 @@ static int remember_directory(InstanceTree *tree, const TarEntry *entry) {
     }
     char *path = strdup(entry->path);
     if (!path) return tree_failed(tree, "make", entry->path, ENOMEM);
-    tree->later[tree->later_count++] = (Later){path, entry->mode, entry->mtime};
+    tree->later[tree->later_count++] = (Later){path, entry->mode & 07777, entry->uid, entry->gid, entry->mtime};
     return 0;
 }
 
+// A directory the archive names again (or one made on the way to a file before its own entry):
+// its last entry is the one that holds, as tar has it. The search runs only for those.
+static int redo_directory(InstanceTree *tree, const TarEntry *entry) {
+    for (size_t i = tree->later_count; i-- > 0;) {
+        Later *later = &tree->later[i];
+        if (strcmp(later->path, entry->path)) continue;
+        later->mode = entry->mode & 07777;
+        later->uid = entry->uid;
+        later->gid = entry->gid;
+        later->mtime = entry->mtime;
+        return 0;
+    }
+    return remember_directory(tree, entry);
+}
+
 int instance_tree_add(InstanceTree *tree, const TarEntry *entry) {
-    // Neither set-user-ID nor set-group-ID: the files are the caller's, and nothing runs them as
-    // another user. The sticky bit (of /tmp) stays.
+    // The host file has the permission bits and the sticky bit (of /tmp), never set-user-ID or
+    // set-group-ID: those, with the owner, are the record's (record_owner).
     uint32_t mode = entry->mode & 01777;
     if (entry->type == TAR_CHARACTER || entry->type == TAR_BLOCK) return 0;
     if (entry->type == TAR_DIRECTORY && !*entry->path) return remember_directory(tree, entry);
@@ -257,7 +304,7 @@ int instance_tree_add(InstanceTree *tree, const TarEntry *entry) {
         int kept = clear(parent, leaf, 1);
         if (kept < 0 || (!kept && mkdirat(parent, leaf, 0700)))
             status = tree_failed(tree, "make the directory", entry->path, errno);
-        else status = remember_directory(tree, entry);
+        else status = kept ? redo_directory(tree, entry) : remember_directory(tree, entry);
     } else if (clear(parent, leaf, 0)) {
         status = tree_failed(tree, "replace", entry->path, errno);
     } else if (entry->type == TAR_FILE) {
@@ -266,7 +313,9 @@ int instance_tree_add(InstanceTree *tree, const TarEntry *entry) {
             status = tree_failed(tree, "make", entry->path, errno);
         } else {
             tree->file_path = path;
-            tree->file_mode = mode;
+            tree->file_mode = entry->mode & 07777;
+            tree->file_uid = entry->uid;
+            tree->file_gid = entry->gid;
             tree->file_mtime = entry->mtime;
             path = NULL;
         }
@@ -306,7 +355,8 @@ int instance_tree_end_file(InstanceTree *tree) {
     struct timespec times[2];
     times_of(tree->file_mtime, times);
     int status = 0;
-    if (fchmod(tree->file, tree->file_mode) || futimens(tree->file, times))
+    status = record_owner(tree, tree->file, tree->file_path, tree->file_uid, tree->file_gid, tree->file_mode);
+    if (!status && (fchmod(tree->file, tree->file_mode & 01777) || futimens(tree->file, times)))
         status = tree_failed(tree, "finish", tree->file_path, errno);
     if (close(tree->file) && !status) status = tree_failed(tree, "write", tree->file_path, errno);
     tree->file = -1;
@@ -343,7 +393,9 @@ int instance_tree_commit(InstanceTree *tree) {
         }
         struct timespec times[2];
         times_of(later->mtime, times);
-        if (directory < 0 || fchmod(directory, later->mode & 01777) || futimens(directory, times))
+        if (directory < 0) status = tree_failed(tree, "finish the directory", later->path, errno);
+        else status = record_owner(tree, directory, later->path, later->uid, later->gid, later->mode);
+        if (!status && (fchmod(directory, later->mode & 01777) || futimens(directory, times)))
             status = tree_failed(tree, "finish the directory", later->path, errno);
         if (directory >= 0) close(directory);
     }

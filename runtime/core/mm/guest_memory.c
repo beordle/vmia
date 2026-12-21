@@ -27,22 +27,28 @@ size_t guest_memory_piece(const GuestMemory *memory, uint64_t address, size_t re
     return requested;
 }
 
-// No more of `bytes` from `address` of `region`, a shared mapping of a file, than lies below the end
-// of the file, its last page whole: past it, Linux's page fault finds no page of the file, which is
-// SIGBUS to the guest's instructions and EFAULT to a system call's copy (tests/linux/smoke.c,
-// memfd-sparse-map-efault). There the host's mapping is the file's own object, which faults past its
-// end (a POSIX host's mmap of a memfd or file) or would hold a page the file does not (a Windows
-// section's capacity), where a copy cannot take the fault: the copy stops here instead. Only shared
-// mappings ask the file (GuestMapping.end, a stat): a private one is the process's own memory on the
-// hosts that copy it (Windows) and is left as it was, so that a system call's copy from a mapped
-// library's pages asks nothing.
+// No more of `bytes` from `address` of `region`, a mapping of a file, than lies below the end of the
+// file, its last page whole: past it, Linux's page fault finds no page of the file, which is SIGBUS
+// to the guest's instructions and EFAULT to a system call's copy (tests/linux/smoke.c,
+// memfd-sparse-map-efault; gVisor's MMapFileTest.InternalSigBus). There the host's mapping is the
+// file's own object, which faults past its end (a POSIX host's mmap of a memfd or file, shared or
+// private) or would hold a page the file does not (a Windows section's capacity, a private copy),
+// where a copy cannot take the fault: the copy stops here instead. A private mapping asks the file
+// (GuestMapping.end, a stat) only past the size the file had when it was mapped, so that a system
+// call's copy from a mapped library's pages asks nothing. (A private page the process wrote before
+// the file was cut short is its own, and Linux reads it; here the copy stops at the file's end.)
 static uint64_t within_file(const GuestMemory *memory, const GuestRegion *region, uint64_t address, uint64_t bytes) {
-    if (!bytes || !(region->permissions & GUEST_SHARED) || !region->mapping.file || !region->mapping.end) return bytes;
+    if (!bytes || !region->mapping.file || !region->mapping.end) return bytes;
+    uint64_t page = memory->page_size ? memory->page_size : 4096;
+    uint64_t at = region->mapping.offset + (address - region->start.value);
+    if (!(region->permissions & GUEST_SHARED)) {
+        uint64_t mapped = region->mapping.mapped_size;
+        mapped = mapped > UINT64_MAX - (page - 1) ? UINT64_MAX : (mapped + page - 1) & ~(page - 1);
+        if (at < mapped && bytes <= mapped - at) return bytes;
+    }
     uint64_t size = region->mapping.end(region->mapping.file);
     if (size == UINT64_MAX) return bytes;
-    uint64_t page = memory->page_size ? memory->page_size : 4096;
     uint64_t end = size > UINT64_MAX - (page - 1) ? UINT64_MAX : (size + page - 1) & ~(page - 1);
-    uint64_t at = region->mapping.offset + (address - region->start.value);
     if (at >= end) return 0;
     return bytes < end - at ? bytes : end - at;
 }
@@ -69,6 +75,14 @@ static uint64_t accessible(const GuestMemory *memory, uint64_t address, unsigned
     bytes = within_file(memory, *region, address, bytes);
     mm_measure(MM_ACCESS, memory->region_count, index, !bytes);
     return bytes;
+}
+
+int guest_memory_access_at(const GuestMemory *memory, uint64_t address) {
+    const unsigned access = GUEST_READ | GUEST_WRITE | GUEST_EXEC;
+    if (available(memory->stack, address, 0)) return (int)(memory->stack.permissions & access);
+    size_t index = 0;
+    if (!guest_memory_region_near(memory, address, &index)) return -1;
+    return (int)(guest_region_at(memory, index)->permissions & access);
 }
 
 int guest_memory_region_near(const GuestMemory *memory, uint64_t address, size_t *index) {
@@ -177,6 +191,20 @@ int guest_copy_in(const GuestMemory *memory, uint64_t address, void *out, size_t
     return 0;
 }
 
+int guest_copy_struct_in(const GuestMemory *memory, uint64_t address, uint64_t size, void *out, size_t known) {
+    if (size > UINT64_MAX - address) return -LINUX_EFAULT;
+    memset(out, 0, known);
+    for (uint64_t offset = known; offset < size;) {
+        unsigned char tail[64];
+        static const unsigned char zero[sizeof(tail)];
+        size_t count = size - offset < sizeof(tail) ? (size_t)(size - offset) : sizeof(tail);
+        if (guest_copy_in(memory, address + offset, tail, count)) return -LINUX_EFAULT;
+        if (memcmp(tail, zero, count)) return -LINUX_E2BIG;
+        offset += count;
+    }
+    return guest_copy_in(memory, address, out, size < known ? (size_t)size : known);
+}
+
 int guest_copy_out(const GuestMemory *memory, uint64_t address, const void *data, size_t size) {
     if (guest_memory_prefix(memory, (GuestAddress){address}, size, GUEST_WRITE) != size) return -LINUX_EFAULT;
     guest_memory_write(memory, address, data, size);
@@ -214,17 +242,17 @@ int guest_copy_string(const GuestMemory *memory, uint64_t address, char *out, si
     return size == capacity ? -LINUX_ENAMETOOLONG : -LINUX_EFAULT;
 }
 
-int guest_copy_string_vector(const GuestMemory *memory, uint64_t address, char **vector, size_t slots,
-                             char **cursor, size_t *remaining, size_t *count) {
+int guest_copy_string_vector(const GuestMemory *memory, uint64_t address, size_t pointer_bytes, char **vector,
+                             size_t slots, char **cursor, size_t *remaining, size_t *count) {
     *count = 0;
     if (!address) return 0;
     for (size_t index = 0; index < slots; ++index) {
-        uint64_t pointer;
-        GuestAddress item = {address + index * sizeof(pointer)};
+        uint64_t pointer = 0; // little-endian: a 4-byte pointer is its low half
+        GuestAddress item = {address + index * pointer_bytes};
         if (item.value < address ||
-            guest_memory_prefix(memory, item, sizeof(pointer), GUEST_READ) != sizeof(pointer))
+            guest_memory_prefix(memory, item, pointer_bytes, GUEST_READ) != pointer_bytes)
             return -LINUX_EFAULT;
-        guest_memory_read(memory, item.value, &pointer, sizeof(pointer));
+        guest_memory_read(memory, item.value, &pointer, pointer_bytes);
         if (!pointer) {
             *count = index;
             return 0;

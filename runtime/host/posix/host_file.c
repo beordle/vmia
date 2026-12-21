@@ -10,6 +10,7 @@
 #include "../../core/guest.h"
 #include "../../core/host_unnamed.h"
 #include "core/fd/owner.h"
+#include "core/task/cred.h"
 #include "core/instance/instance.h"
 #include "core/snapshot/snapshot.h"
 #include "core/task/sys_signal.h"
@@ -244,6 +245,8 @@ static int64_t listing_read(void *object, void *buffer, size_t cap) {
 static int listing_seek(void *object, int64_t cookie) {
     return lseek(((HostFile *)object)->fd, (off_t)cookie, SEEK_SET) < 0 ? (int)result_of(-1) : 0;
 }
+
+static int64_t listing_tell(void *object) { return result_of(lseek(((HostFile *)object)->fd, 0, SEEK_CUR)); }
 #else
 // Darwin's telldir allocates a bookmark in libc. Keep one every 128 entries and
 // use entry positions as guest cookies. A seek replays at most one interval.
@@ -349,6 +352,9 @@ static const KernelListingSource listing_source = {
     .read = listing_read_entries,
 #endif
     .seek = listing_seek,
+#ifdef __linux__
+    .tell = listing_tell,
+#endif
 };
 
 static int64_t file_lseek(void *object, int64_t offset, int whence) {
@@ -461,8 +467,10 @@ static int file_get_flags(void *object) {
                                (flags & O_NOFOLLOW ? KOPEN_NOFOLLOW : 0);
 #endif
     int access = flags & O_ACCMODE;
-    unsigned largefile = 0;
+    unsigned largefile = 0, directory = 0;
 #ifdef __linux__
+    // Linux's F_GETFL keeps O_DIRECTORY of the open, as the host's does.
+    if (flags & O_DIRECTORY) directory = KOPEN_DIRECTORY;
     // A path opened by a Linux filesystem keeps the kernel's large-file bit.
     // The libc's O_LARGEFILE macro may be zero on a 64-bit host.
 #ifdef __x86_64__
@@ -472,7 +480,7 @@ static int file_get_flags(void *object) {
 #endif
 #endif
     return (access == O_WRONLY ? KOPEN_WRONLY : access == O_RDWR ? KOPEN_RDWR : KOPEN_RDONLY) |
-           largefile | (flags & O_APPEND ? KOPEN_APPEND : 0) | (flags & O_NONBLOCK ? KOPEN_NONBLOCK : 0);
+           largefile | directory | (flags & O_APPEND ? KOPEN_APPEND : 0) | (flags & O_NONBLOCK ? KOPEN_NONBLOCK : 0);
 }
 
 static int file_set_flags(void *object, unsigned open_flags) {
@@ -552,13 +560,19 @@ static int host_file_caged;
 static int (*fchmod_broker)(int fd, unsigned mode);
 static int (*fchmodat_broker)(int dir, const char *name, unsigned mode);
 static HostOwnerBroker owner_broker;
+static HostXattrBroker xattr_broker;
 static int (*futimens_broker)(int fd, const struct timespec times[2]);
 static ssize_t (*fd_locks_broker)(int fd, char *out, size_t cap);
 
 void host_file_set_caged(int caged) { host_file_caged = caged; }
+// A cage whose worker opens no host path itself (Linux without Landlock): its broker opens a
+// descriptor's file again for it (reopen_file).
+static int (*reopen_broker)(int fd, int host_flags);
+void host_file_set_reopen_broker(int (*fn)(int fd, int host_flags)) { reopen_broker = fn; }
 void host_file_set_fchmod_broker(int (*fn)(int fd, unsigned mode)) { fchmod_broker = fn; }
 void host_file_set_fchmodat_broker(int (*fn)(int dir, const char *name, unsigned mode)) { fchmodat_broker = fn; }
 void host_file_set_owner_broker(HostOwnerBroker broker) { owner_broker = broker; }
+void host_file_set_xattr_broker(HostXattrBroker broker) { xattr_broker = broker; }
 void host_file_set_futimens_broker(int (*fn)(int fd, const struct timespec times[2])) { futimens_broker = fn; }
 void host_file_set_fd_locks_broker(ssize_t (*fn)(int fd, char *out, size_t cap)) { fd_locks_broker = fn; }
 
@@ -769,6 +783,83 @@ ssize_t host_owner_attribute(int dir, const char *name, int nofollow, HostOwnerO
     return result;
 }
 
+// ---- A guest's extended attributes (host_xattr_at) ------------------------------------------------
+
+static ssize_t fd_xattr(int fd, KernelXattrOperation op, const char *attribute, void *value, size_t size, int flags) {
+#ifdef __APPLE__
+    if (op == KXATTR_GET) return fgetxattr(fd, attribute, size ? value : NULL, size, 0, 0);
+    if (op == KXATTR_SET) return fsetxattr(fd, attribute, size ? value : "", size, 0, flags);
+    if (op == KXATTR_LIST) return flistxattr(fd, size ? value : NULL, size, 0);
+    return fremovexattr(fd, attribute, 0);
+#else
+    if (op == KXATTR_GET) return fgetxattr(fd, attribute, size ? value : NULL, size);
+    if (op == KXATTR_SET) return fsetxattr(fd, attribute, size ? value : "", size, flags);
+    if (op == KXATTR_LIST) return flistxattr(fd, size ? value : NULL, size);
+    return fremovexattr(fd, attribute);
+#endif
+}
+
+static ssize_t path_xattr(const OwnerName *file, KernelXattrOperation op, const char *attribute, void *value,
+                          size_t size, int flags) {
+    void *out = size ? value : NULL;
+#ifdef __APPLE__
+    int options = (file->nofollow ? XATTR_NOFOLLOW : 0) | flags;
+    if (op == KXATTR_GET) return getxattr(file->path, attribute, out, size, 0, options);
+    if (op == KXATTR_SET) return setxattr(file->path, attribute, size ? value : "", size, 0, options);
+    if (op == KXATTR_LIST) return listxattr(file->path, out, size, options);
+    return removexattr(file->path, attribute, options);
+#else
+    int link = file->nofollow;
+    if (op == KXATTR_GET)
+        return link ? lgetxattr(file->path, attribute, out, size) : getxattr(file->path, attribute, out, size);
+    if (op == KXATTR_SET)
+        return link ? lsetxattr(file->path, attribute, size ? value : "", size, flags)
+                    : setxattr(file->path, attribute, size ? value : "", size, flags);
+    if (op == KXATTR_LIST) return link ? llistxattr(file->path, out, size) : listxattr(file->path, out, size);
+    return link ? lremovexattr(file->path, attribute) : removexattr(file->path, attribute);
+#endif
+}
+
+ssize_t host_xattr_at(int dir, const char *name, int nofollow, KernelXattrOperation op, const char *attribute,
+                      void *value, size_t size, unsigned flags) {
+    if (op != KXATTR_GET && op != KXATTR_SET && op != KXATTR_LIST && op != KXATTR_REMOVE) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (op != KXATTR_LIST && (!attribute || !*attribute)) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (op == KXATTR_SET && (flags & ~(unsigned)(KXATTR_CREATE | KXATTR_REPLACE))) {
+        errno = EINVAL;
+        return -1;
+    }
+    int host_flags = op == KXATTR_SET ? ((flags & KXATTR_CREATE) ? XATTR_CREATE : 0) |
+                                            ((flags & KXATTR_REPLACE) ? XATTR_REPLACE : 0)
+                                      : 0;
+    if (!name) {
+        ssize_t result = fd_xattr(dir, op, attribute, value, size, host_flags);
+        return op == KXATTR_SET || op == KXATTR_REMOVE ? (result ? -1 : 0) : result;
+    }
+    if (!strcmp(name, ".")) {
+        // An O_PATH descriptor (EBADF) takes the path way below.
+        ssize_t result = fd_xattr(dir, op, attribute, value, size, host_flags);
+        if (result >= 0 || errno != EBADF) return op == KXATTR_SET || op == KXATTR_REMOVE ? (result ? -1 : 0) : result;
+    }
+    OwnerName file;
+    if (owner_name(dir, name, nofollow, &file)) return -1;
+    ssize_t result = path_xattr(&file, op, attribute, value, size, host_flags);
+    return op == KXATTR_SET || op == KXATTR_REMOVE ? (result ? -1 : 0) : result;
+}
+
+int64_t host_file_xattr_at(int dir, const char *name, int nofollow, KernelXattrOperation op, const char *attribute,
+                           void *value, size_t size, unsigned flags) {
+    if (host_file_caged && !xattr_broker) return -LINUX_EOPNOTSUPP;
+    ssize_t result = host_file_caged ? xattr_broker(dir, name, nofollow, op, attribute, value, size, flags)
+                                     : host_xattr_at(dir, name, nofollow, op, attribute, value, size, flags);
+    return result < 0 ? -linux_errno_from_posix(errno) : (int64_t)result;
+}
+
 // The owner calls, made where this process may: by itself, or by the broker for a caged worker,
 // which has no attribute calls and, without Landlock, no path calls. An open file's own stat is
 // always its own.
@@ -785,6 +876,7 @@ static int owner_stat(int dir, const char *name, int nofollow, struct stat *stat
 
 // The record of the file: 1 with *out, 0 when it has none, or a negative Linux errno.
 static int read_owner(int dir, const char *name, int nofollow, KernelOwner *out) {
+    *out = (KernelOwner){0}; // no record: an empty one, whatever the answer
     if (owner_unsupported()) return 0;
     unsigned char bytes[KERNEL_OWNER_MAX];
     ssize_t size = owner_call(dir, name, nofollow, HOST_OWNER_GET, bytes, sizeof(bytes));
@@ -847,7 +939,14 @@ int host_owner_chown_at(int dir, const char *name, int nofollow, uint32_t uid, u
     if (S_ISLNK(status.st_mode)) return 0;
     if (!keeps_owner(status.st_mode)) return needed ? -LINUX_EPERM : 0;
     KernelOwner current;
-    needed = kernel_owner_update(read_owner(dir, name, nofollow, &current) > 0 ? &current : NULL, uid, gid, mode, 0, &owner);
+    int has = read_owner(dir, name, nofollow, &current) > 0;
+    needed = kernel_owner_update(has ? &current : NULL, uid, gid, mode, 0, &owner);
+    // A chown takes the file's capabilities but a directory's (Linux's ATTR_KILL_PRIV).
+    if (has && current.fcaps_size && S_ISDIR(status.st_mode)) {
+        owner.fcaps_size = current.fcaps_size;
+        memcpy(owner.fcaps, current.fcaps, current.fcaps_size);
+        needed = 1;
+    }
     error = write_owner(dir, name, nofollow, needed ? &owner : NULL);
     kernel_owner_forget((uint64_t)status.st_dev, (uint64_t)status.st_ino);
     // The host's bits: the permissions alone, which also takes away set-ID bits a file made before
@@ -856,6 +955,50 @@ int host_owner_chown_at(int dir, const char *name, int nofollow, uint32_t uid, u
         chmod_at(dir, name, nofollow, (mode_t)mode))
         error = -linux_errno_from_posix(errno);
     return error;
+}
+
+int64_t host_owner_fcaps_at(int dir, const char *name, int nofollow, KernelXattrOperation op, void *value, size_t size,
+                            unsigned flags) {
+    if (owner_unsupported()) return op == KXATTR_GET ? -LINUX_ENODATA : -LINUX_EOPNOTSUPP;
+    struct stat status;
+    int error = owner_stat(dir, name, nofollow, &status);
+    if (error) return error;
+    if (!keeps_owner(status.st_mode)) return op == KXATTR_GET ? -LINUX_ENODATA : -LINUX_EPERM;
+    KernelOwner current;
+    int has = read_owner(dir, name, nofollow, &current);
+    if (has < 0) return has;
+    int present = has && current.fcaps_size;
+    if (op == KXATTR_GET) {
+        if (!present) return -LINUX_ENODATA;
+        if (size && size < current.fcaps_size) return -LINUX_ERANGE;
+        if (size) memcpy(value, current.fcaps, current.fcaps_size);
+        return current.fcaps_size;
+    }
+    KernelOwner owner;
+    if (op == KXATTR_SET) {
+        if (present && (flags & KXATTR_CREATE)) return -LINUX_EEXIST;
+        if (!present && (flags & KXATTR_REPLACE)) return -LINUX_ENODATA;
+        if (size != 20 && size != 24) return -LINUX_EINVAL;
+        // A file without a record is the standard user's, with no special bits.
+        (void)kernel_owner_chmod(has ? &current : NULL, has ? current.mode : (uint32_t)status.st_mode & 0777, 0, &owner);
+        owner.fcaps_size = (uint32_t)size;
+        memcpy(owner.fcaps, value, size);
+    } else if (op == KXATTR_REMOVE) {
+        if (!present) return -LINUX_ENODATA;
+        owner = current;
+        owner.fcaps_size = 0;
+        memset(owner.fcaps, 0, sizeof(owner.fcaps));
+    } else {
+        return -LINUX_EINVAL;
+    }
+    error = write_owner(dir, name, nofollow, kernel_owner_needed(&owner, 0) ? &owner : NULL);
+    kernel_owner_forget((uint64_t)status.st_dev, (uint64_t)status.st_ino);
+    return error;
+}
+
+int host_owner_has_fcaps_at(int dir, const char *name, int nofollow) {
+    KernelOwner current;
+    return read_owner(dir, name, nofollow, &current) > 0 && current.fcaps_size;
 }
 
 int host_owner_write_fd(int fd, const KernelOwner *record) {
@@ -948,28 +1091,38 @@ static int file_is_anon_pipe(const HostFile *file) {
     return !file->owner && !fstatfs(file->fd, &filesystem) && filesystem.f_type == KERNEL_PIPEFS_MAGIC;
 }
 
-// Only pipefs inodes can be opened without a rendezvous. The source is a live
-// host FD owned by the resource, and the guest pathname never reaches here.
-static int reopen_pipe_fd(int source, uint64_t flags) {
+// The host's open of its own descriptor's file. The source is a live host FD owned by the
+// resource, and the guest pathname never reaches here: a pipe needs no rendezvous so.
+static int reopen_fd(int source, uint64_t flags) {
+    if (reopen_broker) return reopen_broker(source, host_open_flags(flags));
     char path[48];
     snprintf(path, sizeof(path), "/proc/self/fd/%d", source);
     return open(path, host_open_flags(flags));
 }
 
-static int reopen_pipe(void *object, uint64_t flags, GuestFdResource *out) {
-    if (host_file_caged) return -LINUX_ENOSYS;
+// A new open file description of the same file, as Linux's open of a magic link
+// (/proc/PID/fd/N, /proc/PID/exe) makes one: an anonymous pipe's other end of the same pipe, or a
+// regular file opened again with these flags at offset 0. The host names its descriptor's file
+// itself (/proc/self/fd), so a rename or unlink since the open changes nothing; Landlock lets a
+// caged worker open it as it opened the file, and a worker whose broker opens its paths asks the
+// broker (host_file_set_reopen_broker), which opens the file it is sent the same way.
+static int reopen_file(void *object, uint64_t flags, GuestFdResource *out) {
     if (flags & KOPEN_PATH) return -LINUX_ENOSYS;
     const HostFile *source = object;
-    if (!file_is_anon_pipe(source)) return -LINUX_ENOSYS;
+    struct stat status;
+    int pipe = file_is_anon_pipe(source);
+    if (!pipe && (fstat(source->fd, &status) || !S_ISREG(status.st_mode))) return -LINUX_ENOSYS;
     if (flags & KOPEN_NOFOLLOW) return -LINUX_ELOOP;
-    int fd = reopen_pipe_fd(source->fd, flags);
+    int fd = reopen_fd(source->fd, pipe ? flags : flags & ~(uint64_t)(KOPEN_CREAT | KOPEN_EXCL));
     if (fd < 0) return (int)result_of(-1);
-    int error = host_file_open(fd, NULL, source->block, out);
+    int error = host_file_open(fd, pipe ? NULL : source->owner, source->block, out);
     if (!error) {
         HostFile *reopened = out->metadata;
         reopened->has_pipe_owner = source->has_pipe_owner;
         reopened->pipe_uid = source->pipe_uid;
         reopened->pipe_gid = source->pipe_gid;
+        reopened->read_owner = source->read_owner;
+        reopened->hostfs = source->hostfs;
     }
     return error;
 }
@@ -1526,7 +1679,7 @@ static int pipe_restore(KernelSnapshotRestore *restore, uint32_t version, Snapsh
     int independent = pipe->taken[end] || access == KOPEN_RDWR;
     if (independent) {
 #ifdef __linux__
-        fd = reopen_pipe_fd(pipe->fds[0], record.flags & (KOPEN_ACCMODE | KOPEN_NONBLOCK | KOPEN_APPEND));
+        fd = reopen_fd(pipe->fds[0], record.flags & (KOPEN_ACCMODE | KOPEN_NONBLOCK | KOPEN_APPEND));
 #else
         return -LINUX_EOPNOTSUPP;
 #endif
@@ -1569,29 +1722,21 @@ static int file_backing(void *obj, int64_t *host_file, uint64_t *offset, uint64_
 static const char ROOTLESS_XATTR[] = "com.apple.rootless";
 static const char INTERNAL_ROOTLESS_XATTR[] = "user.vmia.rootless";
 
-static int xattr_is_internal(const char *name) {
-    return !strncmp(name, "user.vmia.", sizeof("user.vmia.") - 1);
+int host_xattr_is_internal(const char *name) {
+    return !strncmp(name, HOST_INTERNAL_XATTR_PREFIX, sizeof(HOST_INTERNAL_XATTR_PREFIX) - 1);
 }
 
 static int64_t list_fd_xattrs(int fd, char *out, size_t size) {
-#ifdef __APPLE__
-    ssize_t total = flistxattr(fd, NULL, 0, 0);
-#else
-    ssize_t total = flistxattr(fd, NULL, 0);
-#endif
-    if (total < 0) return -linux_errno_from_posix(errno);
-    if (!total) return 0;
-    char *raw = malloc((size_t)total);
+    // The host's names may be none at all (a broker leaves out vmia's own) while the owner record
+    // still holds a file capability, listed after them.
+    int64_t total = host_file_xattr_at(fd, NULL, 0, KXATTR_LIST, NULL, NULL, 0, 0);
+    if (total < 0) return total;
+    char *raw = malloc((size_t)total + 1);
     if (!raw) return -LINUX_ENOMEM;
-#ifdef __APPLE__
-    ssize_t got = flistxattr(fd, raw, (size_t)total, 0);
-#else
-    ssize_t got = flistxattr(fd, raw, (size_t)total);
-#endif
+    int64_t got = total ? host_file_xattr_at(fd, NULL, 0, KXATTR_LIST, NULL, raw, (size_t)total, 0) : 0;
     if (got < 0) {
-        int error = -linux_errno_from_posix(errno);
         free(raw);
-        return error;
+        return got;
     }
     int has_rootless = 0;
     for (ssize_t at = 0; at < got;) {
@@ -1612,7 +1757,8 @@ static int64_t list_fd_xattrs(int fd, char *out, size_t size) {
                 emit = ROOTLESS_XATTR;
                 emit_len = sizeof(ROOTLESS_XATTR);
             }
-        } else if (!xattr_is_internal(raw + at)) {
+        } else if (!host_xattr_is_internal(raw + at) && strcmp(raw + at, KERNEL_FCAPS_XATTR)) {
+            // The host's own security.capability is the host's; the guest's is in the owner record.
             emit = raw + at;
             emit_len = entry;
         }
@@ -1629,6 +1775,11 @@ static int64_t list_fd_xattrs(int fd, char *out, size_t size) {
         at += (ssize_t)entry;
     }
     free(raw);
+    if (host_owner_has_fcaps_at(fd, ".", 0)) {
+        if (out && size && kept + sizeof(KERNEL_FCAPS_XATTR) > size) return -LINUX_ERANGE;
+        if (out && size) memcpy(out + kept, KERNEL_FCAPS_XATTR, sizeof(KERNEL_FCAPS_XATTR));
+        kept += sizeof(KERNEL_FCAPS_XATTR);
+    }
     return (int64_t)kept;
 }
 
@@ -1636,48 +1787,18 @@ int64_t host_file_fd_xattr(int fd, KernelXattrOperation op, const char *name, vo
     if (fd < 0) return -LINUX_EBADF;
     if (op == KXATTR_LIST) return list_fd_xattrs(fd, value, size);
     if (!name || !*name) return -LINUX_EINVAL;
-    if (xattr_is_internal(name)) return op == KXATTR_SET ? -LINUX_EPERM : -LINUX_ENODATA;
+    if (!strcmp(name, KERNEL_FCAPS_XATTR)) return host_owner_fcaps_at(fd, ".", 0, op, value, size, flags);
+    if (host_xattr_is_internal(name)) return op == KXATTR_SET ? -LINUX_EPERM : -LINUX_ENODATA;
     if (!strcmp(name, ROOTLESS_XATTR)) {
         if (op == KXATTR_SET || op == KXATTR_REMOVE) return -LINUX_EPERM;
         if (op == KXATTR_GET) {
-#ifdef __APPLE__
-            ssize_t got = fgetxattr(fd, INTERNAL_ROOTLESS_XATTR, size ? value : NULL, size, 0, 0);
-#else
-            ssize_t got = fgetxattr(fd, INTERNAL_ROOTLESS_XATTR, size ? value : NULL, size);
-#endif
-            if (got >= 0) return (int64_t)got;
-            int error = -linux_errno_from_posix(errno);
-            if (error != -LINUX_ENODATA) return error;
+            // A caged worker's broker answers no internal attribute: ENODATA, and the name itself below.
+            int64_t got = host_file_xattr_at(fd, NULL, 0, KXATTR_GET, INTERNAL_ROOTLESS_XATTR, value, size, 0);
+            if (got != -LINUX_ENODATA) return got;
         }
     }
-    if (op == KXATTR_GET) {
-#ifdef __APPLE__
-        ssize_t got = fgetxattr(fd, name, size ? value : NULL, size, 0, 0);
-#else
-        ssize_t got = fgetxattr(fd, name, size ? value : NULL, size);
-#endif
-        return got < 0 ? -linux_errno_from_posix(errno) : (int64_t)got;
-    }
-    if (op == KXATTR_SET) {
-        if (flags & ~(unsigned)(KXATTR_CREATE | KXATTR_REPLACE)) return -LINUX_EINVAL;
-        int host_flags = ((flags & KXATTR_CREATE) ? XATTR_CREATE : 0) |
-                         ((flags & KXATTR_REPLACE) ? XATTR_REPLACE : 0);
-#ifdef __APPLE__
-        int rc = fsetxattr(fd, name, size ? value : "", size, 0, host_flags);
-#else
-        int rc = fsetxattr(fd, name, size ? value : "", size, host_flags);
-#endif
-        return rc ? -linux_errno_from_posix(errno) : 0;
-    }
-    if (op == KXATTR_REMOVE) {
-#ifdef __APPLE__
-        int rc = fremovexattr(fd, name, 0);
-#else
-        int rc = fremovexattr(fd, name);
-#endif
-        return rc ? -linux_errno_from_posix(errno) : 0;
-    }
-    return -LINUX_EINVAL;
+    if (op != KXATTR_GET && op != KXATTR_SET && op != KXATTR_REMOVE) return -LINUX_EINVAL;
+    return host_file_xattr_at(fd, NULL, 0, op, name, value, size, flags);
 }
 
 static int64_t file_getxattr(void *obj, const char *name, void *out, size_t size) {
@@ -1691,7 +1812,7 @@ static int64_t file_xattr(void *obj, KernelXattrOperation op, const char *name, 
 
 const KernelFileOps host_file_ops = {
 #ifdef __linux__
-    .reopen = reopen_pipe,
+    .reopen = reopen_file,
 #endif
     .concurrent = 1,
     .host_identity = 1,
