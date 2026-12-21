@@ -19,6 +19,7 @@
 #include "ir_cache.h"
 #include "ir_jit_fast.h"
 
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -45,6 +46,12 @@ typedef struct IrJitShareExecOps {
     void *ctx;
     void (*begin_write)(void *ptr, size_t len, void *ctx);
     void (*end_write)(void *ptr, size_t used, void *ctx);
+    // Optional: the writers' lock, a word of the cache that every process sharing it sees. A host
+    // whose sharing processes can end while one holds it (killed) gives a lock that takes over a
+    // word its holder left (the Linux worker: kernel_ptable_lock_word); without one, a writer
+    // spins a while and then publishes nothing, and a holder that ended stops every publish.
+    void (*lock)(void *ctx, _Atomic uint32_t *word);
+    void (*unlock)(void *ctx, _Atomic uint32_t *word);
 } IrJitShareExecOps;
 
 typedef struct IrJitShareKey {

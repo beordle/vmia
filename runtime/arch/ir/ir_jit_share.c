@@ -115,7 +115,11 @@ static inline uint32_t key_set_index(const IrJitShareHeader *hdr, const IrJitSha
     return (uint32_t)(h & hdr->set_mask);
 }
 
-static int try_lock_writer(IrJitShareHeader *hdr) {
+static int try_lock_writer(const IrJitShare *share, IrJitShareHeader *hdr) {
+    if (share->exec_ops.lock) {
+        share->exec_ops.lock(share->exec_ops.ctx, &hdr->writer_lock);
+        return 1;
+    }
     for (unsigned spin = 0; spin < IR_JIT_SHARE_SPIN_LIMIT; ++spin) {
         uint32_t expected = 0;
         if (atomic_compare_exchange_weak_explicit(&hdr->writer_lock, &expected, 1u,
@@ -127,8 +131,9 @@ static int try_lock_writer(IrJitShareHeader *hdr) {
     return 0;
 }
 
-static void unlock_writer(IrJitShareHeader *hdr) {
-    atomic_store_explicit(&hdr->writer_lock, 0u, memory_order_release);
+static void unlock_writer(const IrJitShare *share, IrJitShareHeader *hdr) {
+    if (share->exec_ops.unlock) share->exec_ops.unlock(share->exec_ops.ctx, &hdr->writer_lock);
+    else atomic_store_explicit(&hdr->writer_lock, 0u, memory_order_release);
 }
 
 static void bucket_insert_locked(IrJitShareHeader *hdr, uint32_t set, uint32_t meta_off) {
@@ -279,7 +284,7 @@ const IrJitSharedEntry *ir_jit_share_publish(IrJitShare *share,
     size_t base_meta = entry_sz + insns_sz + ops_sz + code_copy_sz;
     if (base_meta > share->meta_cap) return NULL;
 
-    if (!try_lock_writer(hdr)) return NULL;
+    if (!try_lock_writer(share, hdr)) return NULL;
 
     uint32_t set = key_set_index(hdr, key0);
     for (unsigned way = 0; way < IR_JIT_SHARE_WAYS; ++way) {
@@ -287,7 +292,7 @@ const IrJitSharedEntry *ir_jit_share_publish(IrJitShare *share,
         if (off == 0 || (size_t)off + sizeof(IrJitSharedEntry) > share->meta_cap) continue;
         const IrJitSharedEntry *existing = (const IrJitSharedEntry *)(const void *)(share->meta_buf + off);
         if (memcmp(&existing->key, key0, sizeof(*key0)) == 0 && entry_bytes_match_host(existing, host)) {
-            unlock_writer(hdr);
+            unlock_writer(share, hdr);
             atomic_fetch_add_explicit(&hdr->hits, 1u, memory_order_relaxed);
             return existing;
         }
@@ -299,7 +304,7 @@ const IrJitSharedEntry *ir_jit_share_publish(IrJitShare *share,
     if (meta_at > UINT32_MAX || meta_at > share->meta_cap || min_total_meta > share->meta_cap - meta_at ||
         code_at > UINT32_MAX || code_at > share->code_cap ||
         share->code_cap - code_at < IR_JIT_SHARE_MIN_CODE_ROOM) {
-        unlock_writer(hdr);
+        unlock_writer(share, hdr);
         return NULL;
     }
 
@@ -340,14 +345,14 @@ const IrJitSharedEntry *ir_jit_share_publish(IrJitShare *share,
     }
     if (erc != 0 || emitted == 0 || emitted > code_rem || emitted > UINT32_MAX ||
         nrelocs > IR_JIT_SHARE_MAX_RELOCS) {
-        unlock_writer(hdr);
+        unlock_writer(share, hdr);
         return NULL;
     }
 
     size_t relocs_sz = align_up(nrelocs * sizeof(IrJitReloc), 8u);
     size_t total_meta = align_up(base_meta + relocs_sz, 16u);
     if (total_meta > share->meta_cap - meta_at || total_meta > UINT32_MAX) {
-        unlock_writer(hdr);
+        unlock_writer(share, hdr);
         return NULL;
     }
     if (nrelocs > 0) memcpy(base + base_meta, relocs_tmp, nrelocs * sizeof(IrJitReloc));
@@ -365,7 +370,7 @@ const IrJitSharedEntry *ir_jit_share_publish(IrJitShare *share,
     atomic_fetch_add_explicit(&hdr->published, 1u, memory_order_relaxed);
 
     bucket_insert_locked(hdr, set, (uint32_t)meta_at);
-    unlock_writer(hdr);
+    unlock_writer(share, hdr);
     return e;
 }
 
@@ -418,7 +423,7 @@ int ir_jit_share_save(IrJitShare *share,
 
     IrJitShareHeader *hdr = (IrJitShareHeader *)(void *)share->meta_buf;
     if (hdr->magic != IR_JIT_SHARE_MAGIC) return -1;
-    if (!try_lock_writer(hdr)) return -1;
+    if (!try_lock_writer(share, hdr)) return -1;
 
     size_t hdr_bytes = header_bytes(share->meta_cap);
     size_t meta_used = atomic_load_explicit(&hdr->meta_used, memory_order_relaxed);
@@ -426,7 +431,7 @@ int ir_jit_share_save(IrJitShare *share,
     uint32_t reloc_all = atomic_load_explicit(&hdr->reloc_all, memory_order_relaxed);
     if (!reloc_all || meta_used <= hdr_bytes || meta_used > share->meta_cap ||
         ((meta_used - hdr_bytes) & 15u) != 0 || code_used == 0 || code_used > share->code_cap) {
-        unlock_writer(hdr);
+        unlock_writer(share, hdr);
         return -1;
     }
 
@@ -469,7 +474,7 @@ int ir_jit_share_save(IrJitShare *share,
             off += chunk;
         }
     }
-    unlock_writer(hdr);
+    unlock_writer(share, hdr);
     return rc == 0 ? 0 : -1;
 }
 

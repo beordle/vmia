@@ -2267,6 +2267,15 @@ static void a64_jit_dump_stats_atexit(void) {
     a64_jit_on_root_exit();
 }
 
+// The shared pool's writers' lock is a lock word of the instance's process table, so that one a
+// writer's host process left held when it was killed (an Android Watchdog's SIGKILL) is taken over
+// rather than stopping every publish after it (arch/ir/ir_jit_share.h, IrJitShareExecOps.lock).
+static void a64_share_lock(void *ctx, _Atomic uint32_t *word) { kernel_ptable_lock_word(ctx, word); }
+static void a64_share_unlock(void *ctx, _Atomic uint32_t *word) {
+    (void)ctx;
+    kernel_ptable_unlock_word(word);
+}
+
 static const char *a64_jit_init(const LinuxEngineConfig *config) {
     a64_jit.handler = config->handler;
     a64_jit.safe_point = config->safe_point;
@@ -2288,7 +2297,9 @@ static const char *a64_jit_init(const LinuxEngineConfig *config) {
                           MAP_SHARED | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         if (mbuf != MAP_FAILED && cbuf != MAP_FAILED &&
             ir_jit_share_init(&a64_jit.share, (uint8_t *)mbuf, A64_SHARED_META_BYTES,
-                              (uint8_t *)cbuf, A64_SHARED_CODE_BYTES, NULL) == 0) {
+                              (uint8_t *)cbuf, A64_SHARED_CODE_BYTES,
+                              &(IrJitShareExecOps){.ctx = processes(), .lock = a64_share_lock,
+                                                   .unlock = a64_share_unlock}) == 0) {
             ir_jit_share_set_reloc_emitter(&a64_jit.share, ir_x64_emit_jit_reloc);
             a64_jit.share_meta_buf = mbuf;
             a64_jit.share_code_buf = cbuf;
