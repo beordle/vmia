@@ -3595,76 +3595,127 @@ static VkResult vkCreateGraphicsPipelines_impl(VmiaDevice *d, VkHandle64 cache, 
                         }
                     }
                 }
-                if (!dyn_vp || !dyn_sc) {
-                    size_t off_vp = sizeof(void *) == 4 ? 32 : 56;
-                    const unsigned char *vp_st = NULL;
-                    vk_memcpy(&vp_st, ci + off_vp, sizeof(vp_st));
-                    if (vp_st) {
-                        if (!dyn_vp) {
-                            size_t off_vc = sizeof(void *) == 4 ? 12 : 20;
-                            size_t off_vp_arr = sizeof(void *) == 4 ? 16 : 24;
-                            uint32_t vcnt = 0; const float *vps = NULL;
-                            vk_memcpy(&vcnt, vp_st + off_vc, 4);
-                            vk_memcpy(&vps, vp_st + off_vp_arr, sizeof(vps));
-                            if (vcnt >= 1u && vps) {
-                                pl->has_static_vp = 1;
-                                vk_memcpy(pl->static_vp, vps, 24);
-                            }
+            }
+            // Parse pRasterizationState (32-bit offset 36, 64-bit offset 64) first so rasterizerDiscardEnable
+            // can guard unused pViewportState / pMultisampleState / pDepthStencilState / pColorBlendState pointers
+            // (Vulkan 1.1 spec allows non-NULL invalid pointers for unused pipeline state structs).
+            uint32_t rdiscard = 0;
+            {
+                size_t off_rs = sizeof(void *) == 4 ? 36 : 64;
+                const unsigned char *rs_st = NULL;
+                vk_memcpy(&rs_st, ci + off_rs, sizeof(rs_st));
+                if (rs_st) {
+                    size_t off_cm = sizeof(void *) == 4 ? 24 : 32;
+                    uint32_t dclamp = 0, pm = 0, cm = 0, ff = 0, db_en = 0;
+                    vk_memcpy(&dclamp, rs_st + off_cm - 12, 4);
+                    vk_memcpy(&rdiscard, rs_st + off_cm - 8, 4);
+                    vk_memcpy(&pm, rs_st + off_cm - 4, 4);
+                    vk_memcpy(&cm, rs_st + off_cm + 0, 4);
+                    vk_memcpy(&ff, rs_st + off_cm + 4, 4);
+                    vk_memcpy(&db_en, rs_st + off_cm + 8, 4);
+                    if (pm == 1u) desc.flags |= 512u;     // bit9 = VK_POLYGON_MODE_LINE
+                    if (dclamp)   desc.flags |= 1024u;    // bit10 = depthClampEnable
+                    desc.cull_mode = rdiscard ? 3u : cm;
+                    desc.front_face = ff;
+                    if (db_en) {
+                        vk_memcpy(&desc.depth_bias_const, rs_st + off_cm + 12, 4);
+                        vk_memcpy(&desc.depth_bias_slope, rs_st + off_cm + 20, 4);
+                    }
+                    const unsigned char *rs_pnext = NULL;
+                    vk_memcpy(&rs_pnext, rs_st + (sizeof(void *) == 4 ? 4 : 8), sizeof(rs_pnext));
+                    while (rs_pnext) {
+                        uint32_t stype = 0;
+                        vk_memcpy(&stype, rs_pnext, 4);
+                        if (stype == 1000254001u) { // VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT
+                            uint32_t pv_mode = 0;
+                            vk_memcpy(&pv_mode, rs_pnext + (sizeof(void *) == 4 ? 8 : 16), 4);
+                            if (pv_mode == 1u) desc.flags |= 65536u; // bit16 = VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT
+                            break;
                         }
-                        if (!dyn_sc) {
-                            size_t off_sc_cnt = sizeof(void *) == 4 ? 20 : 32;
-                            size_t off_sc_arr = sizeof(void *) == 4 ? 24 : 40;
-                            uint32_t scnt = 0; const int32_t *scs = NULL;
-                            vk_memcpy(&scnt, vp_st + off_sc_cnt, 4);
-                            vk_memcpy(&scs, vp_st + off_sc_arr, sizeof(scs));
-                            if (scnt >= 1u && scs) {
-                                pl->has_static_sc = 1;
-                                vk_memcpy(pl->static_sc, scs, 16);
-                            }
-                        }
+                        vk_memcpy(&rs_pnext, rs_pnext + (sizeof(void *) == 4 ? 4 : 8), sizeof(rs_pnext));
                     }
                 }
             }
-            // Parse pRasterizationState (32-bit offset 36, 64-bit offset 64)
-            size_t off_rs = sizeof(void *) == 4 ? 36 : 64;
-            const unsigned char *rs_st = NULL;
-            vk_memcpy(&rs_st, ci + off_rs, sizeof(rs_st));
-            if (rs_st) {
-                size_t off_cm = sizeof(void *) == 4 ? 24 : 32;
-                uint32_t dclamp = 0, rdiscard = 0, pm = 0, cm = 0, ff = 0, db_en = 0;
-                vk_memcpy(&dclamp, rs_st + off_cm - 12, 4);
-                vk_memcpy(&rdiscard, rs_st + off_cm - 8, 4);
-                vk_memcpy(&pm, rs_st + off_cm - 4, 4);
-                vk_memcpy(&cm, rs_st + off_cm + 0, 4);
-                vk_memcpy(&ff, rs_st + off_cm + 4, 4);
-                vk_memcpy(&db_en, rs_st + off_cm + 8, 4);
-                if (pm == 1u) desc.flags |= 512u;     // bit9 = VK_POLYGON_MODE_LINE
-                if (dclamp)   desc.flags |= 1024u;    // bit10 = depthClampEnable
-                desc.cull_mode = rdiscard ? 3u : cm;
-                desc.front_face = ff;
-                if (db_en) {
-                    vk_memcpy(&desc.depth_bias_const, rs_st + off_cm + 12, 4);
-                    vk_memcpy(&desc.depth_bias_slope, rs_st + off_cm + 20, 4);
-                }
-                const unsigned char *rs_pnext = NULL;
-                vk_memcpy(&rs_pnext, rs_st + (sizeof(void *) == 4 ? 4 : 8), sizeof(rs_pnext));
-                while (rs_pnext) {
-                    uint32_t stype = 0;
-                    vk_memcpy(&stype, rs_pnext, 4);
-                    if (stype == 1000254001u) { // VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT
-                        uint32_t pv_mode = 0;
-                        vk_memcpy(&pv_mode, rs_pnext + (sizeof(void *) == 4 ? 8 : 16), 4);
-                        if (pv_mode == 1u) desc.flags |= 65536u; // bit16 = VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT
-                        break;
+            // Parse renderPass (32-bit offset 64, 64-bit offset 112) and subpass (72 / 120) before
+            // pDepthStencilState / pColorBlendState so unused state pointers are ignored per spec.
+            int rp_has_color = 1, rp_has_depth = 1;
+            {
+                size_t off_rp = sizeof(void *) == 4 ? 64 : 112;
+                VkHandle64 rp_h = 0;
+                uint32_t subpass = 0;
+                vk_memcpy(&rp_h, ci + off_rp, 8);
+                vk_memcpy(&subpass, ci + off_rp + 8, 4);
+                VmiaRenderPass *rp_obj = h64_to_ptr(rp_h);
+                if (rp_obj) {
+                    if (rp_obj->subpass_count > 1u && subpass < rp_obj->subpass_count && rp_obj->att_count > 0u) {
+                        uint32_t scc = 0;
+                        for (uint32_t c = 0; c < rp_obj->sp_color_count[subpass] && scc < VK_MAX_COLOR_ATTACHMENTS; ++c) {
+                            uint32_t ai = rp_obj->sp_color_att[subpass][c];
+                            if (ai != 0xFFFFFFFFu && ai < rp_obj->att_count) {
+                                desc.color_formats[scc++] = rp_obj->att_format[ai];
+                            }
+                        }
+                        uint32_t da = rp_obj->sp_depth_att[subpass];
+                        uint32_t dfmt = (da != 0xFFFFFFFFu && da < rp_obj->att_count) ? rp_obj->att_format[da] : 0u;
+                        rp_has_color = scc > 0u;
+                        rp_has_depth = dfmt != 0u;
+                        if (scc > 0u) {
+                            desc.color_count = scc;
+                            desc.color_format = desc.color_formats[0];
+                        } else if (dfmt) {
+                            desc.flags |= 16u;
+                        }
+                        if (dfmt) desc.depth_format = dfmt;
+                    } else {
+                        rp_has_color = rp_obj->color_count > 0u;
+                        rp_has_depth = rp_obj->depth_format != 0u;
+                        if (rp_obj->color_count > 0) {
+                            desc.color_count = rp_obj->color_count;
+                            desc.color_format = rp_obj->color_formats[0];
+                            for (uint32_t c = 0; c < rp_obj->color_count && c < VK_MAX_COLOR_ATTACHMENTS; ++c) {
+                                desc.color_formats[c] = rp_obj->color_formats[c];
+                            }
+                        } else if (rp_obj->depth_format) {
+                            desc.flags |= 16u; // depth-only render pass (0 color attachments)
+                        }
+                        if (rp_obj->depth_format) desc.depth_format = rp_obj->depth_format;
                     }
-                    vk_memcpy(&rs_pnext, rs_pnext + (sizeof(void *) == 4 ? 4 : 8), sizeof(rs_pnext));
+                }
+            }
+            if (!rdiscard && (!dyn_vp || !dyn_sc)) {
+                size_t off_vp = sizeof(void *) == 4 ? 32 : 56;
+                const unsigned char *vp_st = NULL;
+                vk_memcpy(&vp_st, ci + off_vp, sizeof(vp_st));
+                if (vp_st) {
+                    if (!dyn_vp) {
+                        size_t off_vc = sizeof(void *) == 4 ? 12 : 20;
+                        size_t off_vp_arr = sizeof(void *) == 4 ? 16 : 24;
+                        uint32_t vcnt = 0; const float *vps = NULL;
+                        vk_memcpy(&vcnt, vp_st + off_vc, 4);
+                        vk_memcpy(&vps, vp_st + off_vp_arr, sizeof(vps));
+                        if (vcnt >= 1u && vps) {
+                            pl->has_static_vp = 1;
+                            vk_memcpy(pl->static_vp, vps, 24);
+                        }
+                    }
+                    if (!dyn_sc) {
+                        size_t off_sc_cnt = sizeof(void *) == 4 ? 20 : 32;
+                        size_t off_sc_arr = sizeof(void *) == 4 ? 24 : 40;
+                        uint32_t scnt = 0; const int32_t *scs = NULL;
+                        vk_memcpy(&scnt, vp_st + off_sc_cnt, 4);
+                        vk_memcpy(&scs, vp_st + off_sc_arr, sizeof(scs));
+                        if (scnt >= 1u && scs) {
+                            pl->has_static_sc = 1;
+                            vk_memcpy(pl->static_sc, scs, 16);
+                        }
+                    }
                 }
             }
             // Parse pMultisampleState (32-bit offset 40, 64-bit offset 72)
             size_t off_ms = sizeof(void *) == 4 ? 40 : 72;
             const unsigned char *ms_st = NULL;
             vk_memcpy(&ms_st, ci + off_ms, sizeof(ms_st));
-            if (ms_st) {
+            if (ms_st && !rdiscard) {
                 uint32_t samples = 1, a2c = 0;
                 size_t off_samp = sizeof(void *) == 4 ? 12 : 20;
                 size_t off_psm  = sizeof(void *) == 4 ? 24 : 32;
@@ -3687,7 +3738,7 @@ static VkResult vkCreateGraphicsPipelines_impl(VmiaDevice *d, VkHandle64 cache, 
             size_t off_ds = sizeof(void *) == 4 ? 44 : 80;
             const unsigned char *ds_st = NULL;
             vk_memcpy(&ds_st, ci + off_ds, sizeof(ds_st));
-            if (ds_st) {
+            if (ds_st && !rdiscard && rp_has_depth) {
                 uint32_t dtest = 0, dwrite = 0, dcmp = 3, st_en = 0;
                 size_t off_dt = sizeof(void *) == 4 ? 12 : 20;
                 vk_memcpy(&dtest, ds_st + off_dt + 0, 4);
@@ -3696,13 +3747,13 @@ static VkResult vkCreateGraphicsPipelines_impl(VmiaDevice *d, VkHandle64 cache, 
                 vk_memcpy(&st_en, ds_st + off_dt + 16, 4);
                 if (dtest) {
                     desc.flags |= 2u;
-                    desc.depth_format = 129; // VK_FORMAT_D24_UNORM_S8_UINT
+                    if (!desc.depth_format) desc.depth_format = 129; // VK_FORMAT_D24_UNORM_S8_UINT
                 }
                 if (dwrite) desc.flags |= 4u;
                 desc.depth_compare_op = dcmp;
                 desc.stencil_enable = st_en ? 1u : 0u;
                 if (st_en) {
-                    desc.depth_format = 129;
+                    if (!desc.depth_format) desc.depth_format = 129;
                     size_t off_fr = off_dt + 20; // VkStencilOpState front (28B)
                     size_t off_bk = off_fr + 28; // VkStencilOpState back (28B)
                     uint32_t fr[7], bk[7];
@@ -3725,49 +3776,11 @@ static VkResult vkCreateGraphicsPipelines_impl(VmiaDevice *d, VkHandle64 cache, 
                     }
                 }
             }
-            // Parse renderPass (32-bit offset 64, 64-bit offset 112) and subpass (72 / 120) for MRT attachment formats
-            size_t off_rp = sizeof(void *) == 4 ? 64 : 112;
-            VkHandle64 rp_h = 0;
-            uint32_t subpass = 0;
-            vk_memcpy(&rp_h, ci + off_rp, 8);
-            vk_memcpy(&subpass, ci + off_rp + 8, 4);
-            VmiaRenderPass *rp_obj = h64_to_ptr(rp_h);
-            if (rp_obj) {
-                if (rp_obj->subpass_count > 1u && subpass < rp_obj->subpass_count && rp_obj->att_count > 0u) {
-                    uint32_t scc = 0;
-                    for (uint32_t c = 0; c < rp_obj->sp_color_count[subpass] && scc < VK_MAX_COLOR_ATTACHMENTS; ++c) {
-                        uint32_t ai = rp_obj->sp_color_att[subpass][c];
-                        if (ai != 0xFFFFFFFFu && ai < rp_obj->att_count) {
-                            desc.color_formats[scc++] = rp_obj->att_format[ai];
-                        }
-                    }
-                    uint32_t da = rp_obj->sp_depth_att[subpass];
-                    uint32_t dfmt = (da != 0xFFFFFFFFu && da < rp_obj->att_count) ? rp_obj->att_format[da] : 0u;
-                    if (scc > 0u) {
-                        desc.color_count = scc;
-                        desc.color_format = desc.color_formats[0];
-                    } else if (dfmt) {
-                        desc.flags |= 16u;
-                    }
-                    if (dfmt) desc.depth_format = dfmt;
-                } else {
-                    if (rp_obj->color_count > 0) {
-                        desc.color_count = rp_obj->color_count;
-                        desc.color_format = rp_obj->color_formats[0];
-                        for (uint32_t c = 0; c < rp_obj->color_count && c < VK_MAX_COLOR_ATTACHMENTS; ++c) {
-                            desc.color_formats[c] = rp_obj->color_formats[c];
-                        }
-                    } else if (rp_obj->depth_format) {
-                        desc.flags |= 16u; // depth-only render pass (0 color attachments)
-                    }
-                    if (rp_obj->depth_format) desc.depth_format = rp_obj->depth_format;
-                }
-            }
             // Parse pColorBlendState (32-bit offset 48, 64-bit offset 88)
             size_t off_cb = sizeof(void *) == 4 ? 48 : 88;
             const unsigned char *cb_st = NULL;
             vk_memcpy(&cb_st, ci + off_cb, sizeof(cb_st));
-            if (cb_st) {
+            if (cb_st && !rdiscard && rp_has_color) {
                 uint32_t acnt = 0;
                 const unsigned char *atts = NULL;
                 size_t off_ac = sizeof(void *) == 4 ? 20 : 28;

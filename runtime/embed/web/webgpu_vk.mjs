@@ -489,6 +489,7 @@ export class WebGPUVk {
   #activeColorImgIds = new Set();
   #inputAttachmentCopies = null;
   #tboUnpackPipe = null;
+  #dummyFsMod = null;
   #activeDepthFormat = null;
   #activeSampleCount = 1;
   #occlusionQuerySet = null;
@@ -922,12 +923,15 @@ export class WebGPUVk {
           : (GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING |
              GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST | storageBit);
     const w = Math.max(1, width), h = is1D ? 1 : Math.max(1, height);
+    const isBc = format.startsWith('bc');
+    const texW = isBc ? ((w + 3) & ~3) : w;
+    const texH = isBc ? ((h + 3) & ~3) : h;
     const isCube = ((usageBits & (1 << 26)) !== 0) && !is1D && !is3D && sampleCount === 1;
     const reqLayers = is1D ? 1 : Math.max(isCube ? 6 : 1, ((usageBits >>> 12) & 0xFF) + 1);
     const isMsaaArray = sampleCount > 1 && reqLayers > 1;
     const arrayLayers = reqLayers;
     const reqMips = ((usageBits >>> 20) & 0xF) + 1;
-    const maxMips = is1D || sampleCount > 1 ? 1 : (Math.floor(Math.log2(Math.max(w, h, is3D ? arrayLayers : 1))) + 1);
+    const maxMips = is1D || sampleCount > 1 ? 1 : (Math.floor(Math.log2(Math.max(texW, texH, is3D ? arrayLayers : 1))) + 1);
     const mipLevelCount = Math.max(1, Math.min(reqMips, maxMips));
     const viewFormats = (format === 'rgba8unorm') ? ['rgba8unorm-srgb']
       : (format === 'rgba8unorm-srgb') ? ['rgba8unorm']
@@ -936,7 +940,7 @@ export class WebGPUVk {
       : undefined;
     const texDesc = {
       dimension: is3D ? '3d' : (is1D ? '1d' : '2d'),
-      size: is1D ? [w] : ((is3D || (!isMsaaArray && arrayLayers > 1)) ? [w, h, arrayLayers] : [w, h]),
+      size: is1D ? [texW] : ((is3D || (!isMsaaArray && arrayLayers > 1)) ? [texW, texH, arrayLayers] : [texW, texH]),
       mipLevelCount,
       format,
       ...(viewFormats ? {viewFormats} : {}),
@@ -2258,6 +2262,13 @@ export class WebGPUVk {
       : flatLastMode === 'line-strip' ? 'line-list'
       : rawTopology;
     const isStrip = topology === 'line-strip' || topology === 'triangle-strip';
+    if (!fsMod && !depthStencil) {
+      if (!this.#dummyFsMod) {
+        this.#dummyFsMod = this.#device.createShaderModule({code: '@fragment fn main() -> @location(0) vec4<f32> { return vec4<f32>(0.0); }'});
+      }
+      fsMod = this.#dummyFsMod;
+      if (targets.length === 0) targets.push({format: 'rgba8unorm', writeMask: 0});
+    }
     const pipeDesc = {
       layout: 'auto',
       vertex: {
