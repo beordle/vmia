@@ -23,7 +23,7 @@ static inline void *shadow_slab_alloc(ShadowSlab *slab, size_t elem_size) {
         slab->free_list = *(void **)p;
         return p;
     }
-    if (slab->cur + elem_size > slab->end) {
+    if (!slab->cur || (size_t)(slab->end - slab->cur) < elem_size) {
         char *chunk = malloc(SHADOW_SLAB_CHUNK_BYTES);
         if (!chunk) return NULL;
         *(void **)chunk = slab->chunks;
