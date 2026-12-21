@@ -918,6 +918,7 @@ export class WebGPUVk {
       'r32uint', 'r32sint', 'r32float',
       'rg32uint', 'rg32sint', 'rg32float',
       'rgba32uint', 'rgba32sint', 'rgba32float',
+      ...(this.#device.features?.has('bgra8unorm-storage') ? ['bgra8unorm'] : []),
     ]);
     const isNonRenderable = format.startsWith('bc') || format.endsWith('snorm') || format === 'rgb9e5ufloat';
     const canStorage = sampleCount === 1 && STORAGE_FORMATS.has(format);
@@ -2394,6 +2395,7 @@ export class WebGPUVk {
     const arrayLenStorageBindings = new Set();
     const writableStorageBindings = new Set();
     const storageTexBindings = new Set();
+    const storageTexFormats = new Map();
     const fsTexVars = new Map(); // "g:b" -> { name, scalar: 'f32'|'u32'|'i32' }
     for (const src of [vsCode || vs.wgsl, fsWgsl]) {
       if (!src) continue;
@@ -2406,7 +2408,11 @@ export class WebGPUVk {
         usedBindings.set(`${m[1]}:${m[2]}`, kind);
         if (kind === 'storage' && space.includes('read_write')) writableStorageBindings.add(`${m[1]}:${m[2]}`);
         if (kind === 'texture') {
-          if (ty.startsWith('texture_storage_')) storageTexBindings.add(`${m[1]}:${m[2]}`);
+          if (ty.startsWith('texture_storage_')) {
+            storageTexBindings.add(`${m[1]}:${m[2]}`);
+            const fm = ty.match(/<\s*([a-z0-9_]+)\s*,/);
+            if (fm) storageTexFormats.set(`${m[1]}:${m[2]}`, fm[1]);
+          }
           if (ty.startsWith('texture_depth_')) depthTexBindings.add(`${m[1]}:${m[2]}`);
           if (new RegExp(`textureSample(?:Level|Bias|Grad)?\\(\\s*${m[4]}\\b`).test(src)) sampledFloatTexBindings.add(`${m[1]}:${m[2]}`);
           if (ty.includes('<u32>') || ty.includes('uint,')) uintTexBindings.add(`${m[1]}:${m[2]}`);
@@ -2438,7 +2444,7 @@ export class WebGPUVk {
     const constAlphaColor = Boolean(desc.blendStates && desc.blendStates.some(bs => bs && bs.blendEnable &&
       (bs.srcColorFactor === 12 || bs.srcColorFactor === 13 || bs.dstColorFactor === 12 || bs.dstColorFactor === 13)));
     this.#pipelines.set(id, {
-      id, gen: ++this.#pipeGen, pipeline, backFacePipeline, splitStencilBack, kind: 'graphics', usedBindings, texDims, depthTexBindings, sampledFloatTexBindings, uintTexBindings, sintTexBindings, cmpSampBindings, arrayLenStorageBindings, writableStorageBindings, storageTexBindings,
+      id, gen: ++this.#pipeGen, pipeline, backFacePipeline, splitStencilBack, kind: 'graphics', usedBindings, texDims, depthTexBindings, sampledFloatTexBindings, uintTexBindings, sintTexBindings, cmpSampBindings, arrayLenStorageBindings, writableStorageBindings, storageTexBindings, storageTexFormats,
       strictBindings: Boolean(vs.fromSpirv || (fs && fs.fromSpirv)),
       isTriangleFan,
       flatLastMode,
@@ -4356,7 +4362,17 @@ export class WebGPUVk {
           const isFloatImg = Boolean(img.format && !img.format.startsWith('depth') && img.format !== 'stencil8' && !isUintImg && !isSintImg);
           const wantFloatTex = !wantUintTex && !wantSintTex && !wantDepthTex;
           const need2DOf3D = Boolean(img.is3D && (wantDim === '2d' || wantDim === '2d-array'));
-          const needFmtReinterp = (
+          const wantStorageFmtRaw = pipeObj.storageTexFormats?.get(`${g}:${slot}`) || null;
+          const STORAGE_REINTERP_FMTS = new Set([
+            'rgba8unorm', 'rgba8snorm', 'rgba8uint', 'rgba8sint',
+            'rgba16uint', 'rgba16sint', 'rgba16float',
+            'r32uint', 'r32sint', 'r32float',
+            'rg32uint', 'rg32sint', 'rg32float',
+            'rgba32uint', 'rgba32sint', 'rgba32float',
+          ]);
+          const wantStorageFmt = (wantStorageFmtRaw && STORAGE_REINTERP_FMTS.has(wantStorageFmtRaw)) ? wantStorageFmtRaw : null;
+          const needStorageFmtReinterp = Boolean(wantStorageFmt && img.format && wantStorageFmt !== img.format);
+          const needFmtReinterp = needStorageFmtReinterp || (
             (isFloatImg && (wantUintTex || wantSintTex)) ||
             (isUintImg && (wantFloatTex || wantSintTex)) ||
             (isSintImg && (wantFloatTex || wantUintTex))
@@ -4365,7 +4381,9 @@ export class WebGPUVk {
           if (needReinterp) {
             const suf = wantUintTex ? 'uint' : (wantSintTex ? 'sint' : 'float');
             const f = img.format;
-            const reInfo = !needFmtReinterp
+            const reInfo = needStorageFmtReinterp
+              ? {fmt: wantStorageFmt, bpp: webgpuFormatBytesPerPixel(wantStorageFmt)}
+              : !needFmtReinterp
               ? {fmt: f, bpp: webgpuFormatBytesPerPixel(f)}
               : (f.startsWith('rgba8') || f.startsWith('bgra8')) ? {fmt: suf === 'float' ? 'rgba8unorm' : `rgba8${suf}`, bpp: 4}
               : f.startsWith('rg8') ? {fmt: suf === 'float' ? 'rg8unorm' : `rg8${suf}`, bpp: 2}
@@ -5763,6 +5781,7 @@ export class WebGPUVk {
     const sintTexBindings = new Set();
     const arrayLenStorageBindings = new Set();
     const storageTexBindings = new Set();
+    const storageTexFormats = new Map();
     if (csWgsl) {
       for (const m of csWgsl.matchAll(/@group\((\d+)\)\s+@binding\((\d+)\)\s+var(?:<([^>]+)>)?\s+(\w+)\s*:\s*([^;]+);/g)) {
         const refs = csWgsl.match(new RegExp(`\\b${m[4]}\\b`, 'g'));
@@ -5772,7 +5791,11 @@ export class WebGPUVk {
         const kind = ty.startsWith('texture_') ? 'texture' : ty.startsWith('sampler') ? 'sampler' : space.startsWith('uniform') ? 'uniform' : 'storage';
         usedBindings.set(`${m[1]}:${m[2]}`, kind);
         if (kind === 'texture') {
-          if (ty.startsWith('texture_storage_')) storageTexBindings.add(`${m[1]}:${m[2]}`);
+          if (ty.startsWith('texture_storage_')) {
+            storageTexBindings.add(`${m[1]}:${m[2]}`);
+            const fm = ty.match(/<\s*([a-z0-9_]+)\s*,/);
+            if (fm) storageTexFormats.set(`${m[1]}:${m[2]}`, fm[1]);
+          }
           if (ty.includes('<u32>') || ty.includes('uint,')) uintTexBindings.add(`${m[1]}:${m[2]}`);
           if (ty.includes('<i32>') || ty.includes('sint,')) sintTexBindings.add(`${m[1]}:${m[2]}`);
           const dm = ty.match(/^texture_(?:depth_|multisampled_|storage_)?(2d_array|cube_array|cube|3d|2d|1d)\b/);
@@ -5782,7 +5805,7 @@ export class WebGPUVk {
         }
       }
     }
-    this.#pipelines.set(id, {id, gen: ++this.#pipeGen, pipeline, kind: 'compute', usedBindings, texDims, uintTexBindings, sintTexBindings, arrayLenStorageBindings, storageTexBindings, bindingRemap: hiRemap.remap, strictBindings: Boolean(sh.fromSpirv)});
+    this.#pipelines.set(id, {id, gen: ++this.#pipeGen, pipeline, kind: 'compute', usedBindings, texDims, uintTexBindings, sintTexBindings, arrayLenStorageBindings, storageTexBindings, storageTexFormats, bindingRemap: hiRemap.remap, strictBindings: Boolean(sh.fromSpirv)});
     return 0;
   }
 
