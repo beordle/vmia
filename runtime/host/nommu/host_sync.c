@@ -140,8 +140,8 @@ void host_thread_faults(uint64_t *minor, uint64_t *major) { *minor = 0, *major =
 
 #ifdef __wasm_atomics__
 // Thread-safe segregated-freelist allocator for vmia-mt.wasm (wasi-libc's emmalloc is unlocked).
-// Also defines __libc_malloc / __libc_calloc / __libc_free so libc.a never pulls in emmalloc.o
-// and mixes incompatible allocator headers with free().
+// Strong malloc/calloc/realloc/free/aligned_alloc/posix_memalign override emmalloc's weak exports.
+// Magic tags guard against freeing pointers from libc's internal __libc_malloc (atexit/__tz/locale).
 #include <string.h>
 
 enum {
@@ -344,8 +344,4 @@ int posix_memalign(void **memptr, size_t alignment, size_t size) {
     *memptr = p;
     return 0;
 }
-
-void *__libc_malloc(size_t size) { return malloc(size); }
-void *__libc_calloc(size_t nmemb, size_t size) { return calloc(nmemb, size); }
-void __libc_free(void *ptr) { free(ptr); }
 #endif
