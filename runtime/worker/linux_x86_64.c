@@ -2319,9 +2319,9 @@ static void a64_jit_dump_stats_atexit(void) {
     a64_jit_on_root_exit();
 }
 
-// The shared pool's writers' lock is a lock word of the instance's process table, so that one a
-// writer's host process left held when it was killed (an Android Watchdog's SIGKILL) is taken over
-// rather than stopping every publish after it (arch/ir/ir_jit_share.h, IrJitShareExecOps.lock).
+// The shared pool's savers' lock is a lock word of the instance's process table, so that one a
+// saver's host process left held when it was killed is taken over rather than stopping every save
+// after it (arch/ir/ir_jit_share.h, IrJitShareExecOps.lock; a publish takes no lock).
 static void a64_share_lock(void *ctx, _Atomic uint32_t *word) { kernel_ptable_lock_word(ctx, word); }
 static void a64_share_unlock(void *ctx, _Atomic uint32_t *word) {
     (void)ctx;

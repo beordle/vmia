@@ -25,7 +25,6 @@
 
 typedef void (*IrJitShareBlockFn)(void *state, const IrMemory *mem, IrExit *exit,
                                   uint64_t *values, IrJitFastCtx *fast);
-typedef int (*IrJitShareEmitFn)(const IrBlock *block, uint8_t *out, size_t cap_bytes, size_t *out_bytes);
 typedef int (*IrJitShareEmitRelocFn)(const IrBlock *block, uint8_t *out, size_t cap_bytes, size_t *out_bytes,
                                      IrJitReloc *relocs, size_t max_relocs, size_t *out_nrelocs);
 
@@ -46,10 +45,11 @@ typedef struct IrJitShareExecOps {
     void *ctx;
     void (*begin_write)(void *ptr, size_t len, void *ctx);
     void (*end_write)(void *ptr, size_t used, void *ctx);
-    // Optional: the writers' lock, a word of the cache that every process sharing it sees. A host
-    // whose sharing processes can end while one holds it (killed) gives a lock that takes over a
-    // word its holder left (the Linux worker: kernel_ptable_lock_word); without one, a writer
-    // spins a while and then publishes nothing, and a holder that ended stops every publish.
+    // Optional: the savers' lock, a word of the cache that every process sharing it sees (a
+    // publish takes none). A host whose sharing processes can end while one holds it (killed)
+    // gives a lock that takes over a word its holder left (the Linux worker:
+    // kernel_ptable_lock_word); without one, a saver spins a while and then saves nothing, and a
+    // holder that ended stops every save.
     void (*lock)(void *ctx, _Atomic uint32_t *word);
     void (*unlock)(void *ctx, _Atomic uint32_t *word);
 } IrJitShareExecOps;
@@ -122,17 +122,16 @@ void ir_jit_share_stage_destroy(IrJitShareStage *stage);
 // Validates that every range of `src_block` belongs to the same read-only file mapping
 // as `key0`, packs a self-contained copy of `src_block` + `orig_code` into `meta_buf`,
 // emits native code into `code_buf` using `&entry->block`, and atomically publishes it.
-// With a relocation emitter and a `stage`, the code is generated in the stage and only copied
-// under the writers' lock. Returns the published entry on success, or NULL if ineligible /
-// contended / full.
+// The code is generated in `stage` with the relocation emitter (ir_jit_share_set_reloc_emitter:
+// without one nothing is published) and copied into the slab without a lock. Returns the published
+// entry on success, or NULL if ineligible / full.
 const IrJitSharedEntry *ir_jit_share_publish(IrJitShare *share,
                                              IrJitShareStage *stage,
                                              const IrCacheHost *host,
                                              IrJitShareKeyFn key_fn, void *key_ctx,
                                              const IrJitShareKey *key0,
                                              const IrBlock *src_block,
-                                             const uint8_t *orig_code, size_t orig_len,
-                                             IrJitShareEmitFn emit_fn);
+                                             const uint8_t *orig_code, size_t orig_len);
 
 // Serializes all entries in `share` (must have been emitted with a relocation emitter) with
 // `build` identity and FNV-1a integrity checksum. Returns 0 on success, -1 if empty/ineligible/I/O error.

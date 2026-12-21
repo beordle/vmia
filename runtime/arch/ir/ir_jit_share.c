@@ -16,9 +16,12 @@ enum {
     IR_JIT_SHARE_MIN_CODE_ROOM = 4096u,
     IR_JIT_SHARE_SPIN_LIMIT = 131072u,
     IR_JIT_SHARE_MAX_RELOCS = 512u,
-    // The room a block's code is generated in before it is published (publish_staged); a block
-    // that needs more is generated in the slab, under the writers' lock.
+    // The room a block's code is generated in before it is published (stage_block), at first and
+    // at most: a block that needs more than the most is not published.
     IR_JIT_SHARE_STAGE_CODE = 64u * 1024u,
+    IR_JIT_SHARE_STAGE_CODE_MAX = 1024u * 1024u,
+    // How long a save waits for the publishes under way, in spins (about a second).
+    IR_JIT_SHARE_SAVE_WAIT = 1u << 26,
     IR_JIT_SHARE_HOST_AARCH64 = 1u,
     IR_JIT_SHARE_HOST_X86_64 = 2u,
 };
@@ -31,8 +34,12 @@ typedef struct IrJitShareHeader {
     _Atomic uint64_t published;
     _Atomic uint64_t hits;
     _Atomic uint64_t loaded_published;
-    uint32_t replace_clock;
+    _Atomic uint32_t replace_clock;
     _Atomic uint32_t reloc_all;
+    // Publishes under way (ir_jit_share_publish), and a save under way, which takes no new ones
+    // and waits a while for those to end (ir_jit_share_save): a save writes what does not change.
+    _Atomic uint32_t filling;
+    _Atomic uint32_t saving;
     uint32_t set_mask; // sets - 1; the sets follow the header
 } IrJitShareHeader;
 
@@ -140,18 +147,32 @@ static void unlock_writer(const IrJitShare *share, IrJitShareHeader *hdr) {
     else atomic_store_explicit(&hdr->writer_lock, 0u, memory_order_release);
 }
 
-static void bucket_insert_locked(IrJitShareHeader *hdr, uint32_t set, uint32_t meta_off) {
-    unsigned target_way = IR_JIT_SHARE_WAYS;
+// Hangs the record at `meta_off` in its set: in an empty way, else over the way the clock names.
+// Without a lock: publishers insert at once, and a reader sees the record whole (it was written
+// before the release that hangs it).
+static void bucket_insert(IrJitShareHeader *hdr, uint32_t set, uint32_t meta_off) {
+    _Atomic uint32_t *slots = set_slots(hdr, set);
     for (unsigned way = 0; way < IR_JIT_SHARE_WAYS; ++way) {
-        if (atomic_load_explicit(&set_slots(hdr, set)[way], memory_order_relaxed) == 0) {
-            target_way = way;
-            break;
-        }
+        uint32_t expected = 0;
+        if (atomic_compare_exchange_strong_explicit(&slots[way], &expected, meta_off, memory_order_release,
+                                                    memory_order_relaxed))
+            return;
     }
-    if (target_way == IR_JIT_SHARE_WAYS) {
-        target_way = (hdr->replace_clock++) & (IR_JIT_SHARE_WAYS - 1u);
+    uint32_t way = atomic_fetch_add_explicit(&hdr->replace_clock, 1u, memory_order_relaxed) & (IR_JIT_SHARE_WAYS - 1u);
+    atomic_store_explicit(&slots[way], meta_off, memory_order_release);
+}
+
+// Takes `size` bytes, 16-aligned, of the slab whose use `used` counts and whose size is `cap`: the
+// offset they start at, or SIZE_MAX where the slab has no room.
+static size_t reserve(_Atomic size_t *used, size_t cap, size_t size) {
+    size_t now = atomic_load_explicit(used, memory_order_relaxed);
+    for (;;) {
+        size_t at = align_up(now, 16u);
+        if (at > cap || size > cap - at) return SIZE_MAX;
+        if (atomic_compare_exchange_weak_explicit(used, &now, at + size, memory_order_relaxed,
+                                                  memory_order_relaxed))
+            return at;
     }
-    atomic_store_explicit(&set_slots(hdr, set)[target_way], meta_off, memory_order_release);
 }
 
 static int entry_bytes_match_host(const IrJitSharedEntry *e, const IrCacheHost *host) {
@@ -244,7 +265,7 @@ static int patch_meta_relocs(uint8_t *code, uint32_t code_bytes, const IrJitRelo
                              uint64_t delta, uint64_t expected);
 
 // The record of a block (its entry, ops, instruction addresses and guest code) laid out at
-// `base`, its relocations after them: what publish and publish_staged write in the slab.
+// `base`, its relocations after them: what a publish writes in its stage and then in the slab.
 static IrJitSharedEntry *lay_record(uint8_t *base, const IrJitShareKey *key0, const IrBlock *src_block,
                                     const uint8_t *orig_code, size_t orig_len, size_t entry_sz, size_t insns_sz,
                                     size_t ops_sz) {
@@ -267,29 +288,6 @@ static IrJitSharedEntry *lay_record(uint8_t *base, const IrJitShareKey *key0, co
     return e;
 }
 
-// The entry already published for `key0` whose guest code is the host's, or NULL. Under the
-// writers' lock.
-static const IrJitSharedEntry *published_locked(const IrJitShare *share, IrJitShareHeader *hdr, uint32_t set,
-                                                const IrJitShareKey *key0, const IrCacheHost *host) {
-    for (unsigned way = 0; way < IR_JIT_SHARE_WAYS; ++way) {
-        uint32_t off = atomic_load_explicit(&set_slots(hdr, set)[way], memory_order_relaxed);
-        if (off == 0 || (size_t)off + sizeof(IrJitSharedEntry) > share->meta_cap) continue;
-        const IrJitSharedEntry *existing = (const IrJitSharedEntry *)(const void *)(share->meta_buf + off);
-        if (memcmp(&existing->key, key0, sizeof(*key0)) == 0 && entry_bytes_match_host(existing, host))
-            return existing;
-    }
-    return NULL;
-}
-
-// Publishes a block whose code is made outside the writers' lock: the record is laid out and its
-// code generated in memory of this thread's, and only the copy into the slab, at the place then
-// taken, is made under the lock. Every process of an instance publishes through the one lock, and
-// generating the code is most of a publish: under the lock, the instance's processes waited for one
-// another's (on 4 cores, a tenth of an Android boot went to that wait). The code needs nothing of
-// where it lies but what its relocations name (a pointer to its block, IR_JIT_RELOC_META_*, which
-// the copy moves; the worker's own addresses, which stay), as a cache loaded into a slab elsewhere.
-// Returns 1 having published (*out the entry, or NULL where the slab is full), 0 to have the
-// caller generate the code under the lock (a block too large for the stage).
 void ir_jit_share_stage_destroy(IrJitShareStage *stage) {
     if (!stage) return;
     free(stage->buf);
@@ -297,92 +295,57 @@ void ir_jit_share_stage_destroy(IrJitShareStage *stage) {
     stage->cap = 0;
 }
 
-static int publish_staged(IrJitShare *share, IrJitShareStage *stage_mem, IrJitShareHeader *hdr,
-                          const IrCacheHost *host, const IrJitShareKey *key0, const IrBlock *src_block,
-                          const uint8_t *orig_code, size_t orig_len, size_t entry_sz, size_t insns_sz, size_t ops_sz,
-                          size_t base_meta, const IrJitSharedEntry **out) {
-    *out = NULL;
+// Lays out the record and generates the code of a block in `stage`, which grows for it: the
+// staged entry, its code (*code, *emitted bytes) and relocations (*relocs, *nrelocs), or NULL.
+static IrJitSharedEntry *stage_block(const IrJitShare *share, IrJitShareStage *stage, const IrJitShareKey *key0,
+                                     const IrBlock *src_block, const uint8_t *orig_code, size_t orig_len,
+                                     size_t entry_sz, size_t insns_sz, size_t ops_sz, size_t base_meta, uint8_t **code,
+                                     size_t *emitted, IrJitReloc **relocs, size_t *nrelocs) {
     size_t stage_meta = align_up(base_meta, 16u);
-    size_t need = stage_meta + IR_JIT_SHARE_STAGE_CODE + IR_JIT_SHARE_MAX_RELOCS * sizeof(IrJitReloc);
-    if (stage_mem->cap < need) {
-        uint8_t *grown = realloc(stage_mem->buf, need);
-        if (!grown) return 0;
-        stage_mem->buf = grown;
-        stage_mem->cap = need;
+    for (size_t code_cap = IR_JIT_SHARE_STAGE_CODE; code_cap <= IR_JIT_SHARE_STAGE_CODE_MAX; code_cap *= 4u) {
+        size_t need = stage_meta + code_cap + IR_JIT_SHARE_MAX_RELOCS * sizeof(IrJitReloc);
+        if (stage->cap < need) {
+            uint8_t *grown = realloc(stage->buf, need);
+            if (!grown) return NULL;
+            stage->buf = grown;
+            stage->cap = need;
+        }
+        IrJitSharedEntry *staged =
+            lay_record(stage->buf, key0, src_block, orig_code, orig_len, entry_sz, insns_sz, ops_sz);
+        *code = stage->buf + stage_meta;
+        *relocs = (IrJitReloc *)(void *)(*code + code_cap);
+        *emitted = *nrelocs = 0;
+        if (share->emit_reloc(&staged->block, *code, code_cap, emitted, *relocs, IR_JIT_SHARE_MAX_RELOCS,
+                              nrelocs) == 0 &&
+            *emitted != 0 && *emitted <= code_cap && *nrelocs <= IR_JIT_SHARE_MAX_RELOCS)
+            return staged;
     }
-    uint8_t *stage = stage_mem->buf;
-    IrJitSharedEntry *staged = lay_record(stage, key0, src_block, orig_code, orig_len, entry_sz, insns_sz, ops_sz);
-    uint8_t *stage_code = stage + stage_meta;
-    IrJitReloc *relocs = (IrJitReloc *)(void *)(stage_code + IR_JIT_SHARE_STAGE_CODE);
-    size_t emitted = 0, nrelocs = 0;
-    if (share->emit_reloc(&staged->block, stage_code, IR_JIT_SHARE_STAGE_CODE, &emitted, relocs,
-                          IR_JIT_SHARE_MAX_RELOCS, &nrelocs) != 0 ||
-        emitted == 0 || emitted > IR_JIT_SHARE_STAGE_CODE || nrelocs > IR_JIT_SHARE_MAX_RELOCS) {
-        return 0;
-    }
-    size_t relocs_sz = align_up(nrelocs * sizeof(IrJitReloc), 8u);
-    size_t total_meta = align_up(base_meta + relocs_sz, 16u);
-
-    if (!try_lock_writer(share, hdr)) {
-        return 1;
-    }
-    uint32_t set = key_set_index(hdr, key0);
-    const IrJitSharedEntry *existing = published_locked(share, hdr, set, key0, host);
-    if (existing) {
-        unlock_writer(share, hdr);
-        atomic_fetch_add_explicit(&hdr->hits, 1u, memory_order_relaxed);
-        *out = existing;
-        return 1;
-    }
-    size_t meta_at = align_up(atomic_load_explicit(&hdr->meta_used, memory_order_relaxed), 16u);
-    size_t code_at = align_up(atomic_load_explicit(&hdr->code_used, memory_order_relaxed), 16u);
-    if (meta_at > UINT32_MAX || meta_at > share->meta_cap || total_meta > share->meta_cap - meta_at ||
-        total_meta > UINT32_MAX || code_at > UINT32_MAX || code_at > share->code_cap ||
-        emitted > share->code_cap - code_at) {
-        unlock_writer(share, hdr);
-        return 1;
-    }
-    uint8_t *base = share->meta_buf + meta_at;
-    IrJitSharedEntry *e = lay_record(base, key0, src_block, orig_code, orig_len, entry_sz, insns_sz, ops_sz);
-    if (nrelocs > 0) memcpy(base + base_meta, relocs, nrelocs * sizeof(IrJitReloc));
-    uint8_t *code_dst = share->code_buf + code_at;
-    if (share->exec_ops.begin_write) share->exec_ops.begin_write(code_dst, emitted, share->exec_ops.ctx);
-    memcpy(code_dst, stage_code, emitted);
-    int patched = patch_meta_relocs(code_dst, (uint32_t)emitted, relocs, (uint32_t)nrelocs,
-                                    (uint64_t)(uintptr_t)&e->block - (uint64_t)(uintptr_t)&staged->block,
-                                    (uint64_t)(uintptr_t)&e->block);
-    if (share->exec_ops.end_write)
-        share->exec_ops.end_write(code_dst, patched == 0 ? emitted : 0, share->exec_ops.ctx);
-    if (patched != 0) {
-        unlock_writer(share, hdr);
-        return 1;
-    }
-    e->fn = (IrJitShareBlockFn)(uintptr_t)code_dst;
-    e->code_off = (uint32_t)code_at;
-    e->code_bytes = (uint32_t)emitted;
-    e->nrelocs = (uint32_t)nrelocs;
-    e->relocs_off = (uint32_t)base_meta;
-    e->record_bytes = (uint32_t)total_meta;
-    atomic_store_explicit(&hdr->meta_used, meta_at + total_meta, memory_order_relaxed);
-    atomic_store_explicit(&hdr->code_used, code_at + emitted, memory_order_relaxed);
-    atomic_fetch_add_explicit(&hdr->published, 1u, memory_order_relaxed);
-    bucket_insert_locked(hdr, set, (uint32_t)meta_at);
-    unlock_writer(share, hdr);
-    *out = e;
-    return 1;
+    return NULL;
 }
 
+// Publishes without a lock. The block's record is laid out and its code generated in the
+// publisher's own stage; then the record's room and the code's are taken in the slabs (reserve, a
+// compare-and-swap of meta_used and code_used), the two copied there, the pointers to the block in
+// the code (IR_JIT_RELOC_META_*) moved to its new place, as a loaded cache's are, and the record
+// hung in its set (bucket_insert). The code needs nothing of where it lies but what its
+// relocations name. Under a lock the instance's processes queued for one another's publishes (on 4
+// cores, a tenth of an arm64 Android boot went to that wait and to the pages of the slab first
+// touched while it was held).
+//
+// A record is whole once its code_bytes is set (a release, after every other field): a save
+// stops at a record with no size yet and keeps one without code as a hole that a load skips, so
+// that a publisher killed half way (Android's Watchdog SIGKILLs system_server) costs at most what
+// is after it in that save. Two publishers of one block both publish it; the later hides the
+// earlier in its set.
 const IrJitSharedEntry *ir_jit_share_publish(IrJitShare *share,
                                              IrJitShareStage *stage,
                                              const IrCacheHost *host,
                                              IrJitShareKeyFn key_fn, void *key_ctx,
                                              const IrJitShareKey *key0,
                                              const IrBlock *src_block,
-                                             const uint8_t *orig_code, size_t orig_len,
-                                             IrJitShareEmitFn emit_fn) {
-    if (!share || !share->meta_buf || !share->code_buf || !host || !key_fn || !key0 ||
-        !src_block || !orig_code || orig_len == 0 || orig_len > UINT32_MAX ||
-        (!emit_fn && !share->emit_reloc) ||
+                                             const uint8_t *orig_code, size_t orig_len) {
+    if (!share || !share->meta_buf || !share->code_buf || !share->emit_reloc || !stage || !host || !key_fn ||
+        !key0 || !src_block || !orig_code || orig_len == 0 || orig_len > UINT32_MAX ||
         src_block->nranges == 0 || src_block->nranges > IR_BLOCK_RANGES) {
         return NULL;
     }
@@ -421,81 +384,49 @@ const IrJitSharedEntry *ir_jit_share_publish(IrJitShare *share,
     size_t base_meta = entry_sz + insns_sz + ops_sz + code_copy_sz;
     if (base_meta > share->meta_cap) return NULL;
 
-    if (share->emit_reloc && stage) {
-        const IrJitSharedEntry *staged = NULL;
-        if (publish_staged(share, stage, hdr, host, key0, src_block, orig_code, orig_len, entry_sz, insns_sz, ops_sz,
-                           base_meta, &staged))
-            return staged;
+    uint8_t *code;
+    size_t emitted, nrelocs;
+    IrJitReloc *relocs;
+    IrJitSharedEntry *staged = stage_block(share, stage, key0, src_block, orig_code, orig_len, entry_sz, insns_sz,
+                                           ops_sz, base_meta, &code, &emitted, &relocs, &nrelocs);
+    if (!staged) return NULL;
+    size_t total_meta = align_up(base_meta + align_up(nrelocs * sizeof(IrJitReloc), 8u), 16u);
+    if (total_meta > UINT32_MAX || emitted > UINT32_MAX) return NULL;
+
+    // Against a save: it says it is saving and then looks for publishes, a publish says it is
+    // filling and then looks for a save (both sequentially consistent), so one of them sees the other.
+    atomic_fetch_add(&hdr->filling, 1u);
+    const IrJitSharedEntry *published = NULL;
+    size_t meta_at = atomic_load(&hdr->saving) ? SIZE_MAX : reserve(&hdr->meta_used, share->meta_cap, total_meta);
+    if (meta_at != SIZE_MAX && meta_at <= UINT32_MAX) {
+        uint8_t *base = share->meta_buf + meta_at;
+        IrJitSharedEntry *e = lay_record(base, key0, src_block, orig_code, orig_len, entry_sz, insns_sz, ops_sz);
+        if (nrelocs > 0) memcpy(base + base_meta, relocs, nrelocs * sizeof(IrJitReloc));
+        e->nrelocs = (uint32_t)nrelocs;
+        e->relocs_off = (uint32_t)base_meta;
+        __atomic_store_n(&e->record_bytes, (uint32_t)total_meta, __ATOMIC_RELEASE);
+        size_t code_at = reserve(&hdr->code_used, share->code_cap, emitted);
+        if (code_at != SIZE_MAX && code_at <= UINT32_MAX) {
+            uint8_t *code_dst = share->code_buf + code_at;
+            if (share->exec_ops.begin_write) share->exec_ops.begin_write(code_dst, emitted, share->exec_ops.ctx);
+            memcpy(code_dst, code, emitted);
+            int patched = patch_meta_relocs(code_dst, (uint32_t)emitted, relocs, (uint32_t)nrelocs,
+                                            (uint64_t)(uintptr_t)&e->block - (uint64_t)(uintptr_t)&staged->block,
+                                            (uint64_t)(uintptr_t)&e->block);
+            if (share->exec_ops.end_write)
+                share->exec_ops.end_write(code_dst, patched == 0 ? emitted : 0, share->exec_ops.ctx);
+            if (patched == 0) {
+                e->fn = (IrJitShareBlockFn)(uintptr_t)code_dst;
+                e->code_off = (uint32_t)code_at;
+                __atomic_store_n(&e->code_bytes, (uint32_t)emitted, __ATOMIC_RELEASE);
+                bucket_insert(hdr, key_set_index(hdr, key0), (uint32_t)meta_at);
+                atomic_fetch_add_explicit(&hdr->published, 1u, memory_order_relaxed);
+                published = e;
+            }
+        }
     }
-
-    if (!try_lock_writer(share, hdr)) return NULL;
-
-    uint32_t set = key_set_index(hdr, key0);
-    const IrJitSharedEntry *existing = published_locked(share, hdr, set, key0, host);
-    if (existing) {
-        unlock_writer(share, hdr);
-        atomic_fetch_add_explicit(&hdr->hits, 1u, memory_order_relaxed);
-        return existing;
-    }
-
-    size_t meta_at = align_up(atomic_load_explicit(&hdr->meta_used, memory_order_relaxed), 16u);
-    size_t code_at = align_up(atomic_load_explicit(&hdr->code_used, memory_order_relaxed), 16u);
-    size_t min_total_meta = align_up(base_meta, 16u);
-    if (meta_at > UINT32_MAX || meta_at > share->meta_cap || min_total_meta > share->meta_cap - meta_at ||
-        code_at > UINT32_MAX || code_at > share->code_cap ||
-        share->code_cap - code_at < IR_JIT_SHARE_MIN_CODE_ROOM) {
-        unlock_writer(share, hdr);
-        return NULL;
-    }
-
-    uint8_t *base = share->meta_buf + meta_at;
-    IrJitSharedEntry *e = lay_record(base, key0, src_block, orig_code, orig_len, entry_sz, insns_sz, ops_sz);
-
-    uint8_t *code_dst = share->code_buf + code_at;
-    size_t code_rem = share->code_cap - code_at;
-    size_t emitted = 0;
-    IrJitReloc relocs_tmp[IR_JIT_SHARE_MAX_RELOCS];
-    size_t nrelocs = 0;
-    int erc;
-    if (share->exec_ops.begin_write) share->exec_ops.begin_write(code_dst, code_rem, share->exec_ops.ctx);
-    if (share->emit_reloc) {
-        erc = share->emit_reloc(&e->block, code_dst, code_rem, &emitted,
-                                relocs_tmp, IR_JIT_SHARE_MAX_RELOCS, &nrelocs);
-    } else {
-        erc = emit_fn(&e->block, code_dst, code_rem, &emitted);
-    }
-    if (share->exec_ops.end_write) {
-        share->exec_ops.end_write(code_dst, erc == 0 ? emitted : 0, share->exec_ops.ctx);
-    }
-    if (erc != 0 || emitted == 0 || emitted > code_rem || emitted > UINT32_MAX ||
-        nrelocs > IR_JIT_SHARE_MAX_RELOCS) {
-        unlock_writer(share, hdr);
-        return NULL;
-    }
-
-    size_t relocs_sz = align_up(nrelocs * sizeof(IrJitReloc), 8u);
-    size_t total_meta = align_up(base_meta + relocs_sz, 16u);
-    if (total_meta > share->meta_cap - meta_at || total_meta > UINT32_MAX) {
-        unlock_writer(share, hdr);
-        return NULL;
-    }
-    if (nrelocs > 0) memcpy(base + base_meta, relocs_tmp, nrelocs * sizeof(IrJitReloc));
-    if (!share->emit_reloc) atomic_store_explicit(&hdr->reloc_all, 0u, memory_order_relaxed);
-
-    e->fn = (IrJitShareBlockFn)(uintptr_t)code_dst;
-    e->code_off = (uint32_t)code_at;
-    e->code_bytes = (uint32_t)emitted;
-    e->nrelocs = (uint32_t)nrelocs;
-    e->relocs_off = (uint32_t)base_meta;
-    e->record_bytes = (uint32_t)total_meta;
-
-    atomic_store_explicit(&hdr->meta_used, meta_at + total_meta, memory_order_relaxed);
-    atomic_store_explicit(&hdr->code_used, code_at + emitted, memory_order_relaxed);
-    atomic_fetch_add_explicit(&hdr->published, 1u, memory_order_relaxed);
-
-    bucket_insert_locked(hdr, set, (uint32_t)meta_at);
-    unlock_writer(share, hdr);
-    return e;
+    atomic_fetch_sub(&hdr->filling, 1u);
+    return published;
 }
 
 static int patch_a64_mov64(uint8_t *code, uint32_t code_bytes, uint32_t off,
@@ -577,18 +508,33 @@ int ir_jit_share_save(IrJitShare *share,
     IrJitShareHeader *hdr = (IrJitShareHeader *)(void *)share->meta_buf;
     if (hdr->magic != IR_JIT_SHARE_MAGIC) return -1;
     if (!try_lock_writer(share, hdr)) return -1;
+    // No publish starts from now on, and those under way end, but for one whose process was killed
+    // half way: its record is a hole or ends what is saved (ir_jit_share_publish).
+    atomic_store(&hdr->saving, 1u);
+    for (unsigned spin = 0; atomic_load(&hdr->filling) != 0 && spin < IR_JIT_SHARE_SAVE_WAIT; ++spin)
+        cpu_spin_relax();
 
     size_t hdr_bytes = header_bytes(share->meta_cap);
-    size_t meta_used = atomic_load_explicit(&hdr->meta_used, memory_order_relaxed);
-    size_t code_used = atomic_load_explicit(&hdr->code_used, memory_order_relaxed);
+    size_t meta_used = atomic_load_explicit(&hdr->meta_used, memory_order_acquire);
+    size_t code_used = atomic_load_explicit(&hdr->code_used, memory_order_acquire);
     uint32_t reloc_all = atomic_load_explicit(&hdr->reloc_all, memory_order_relaxed);
-    if (!reloc_all || meta_used <= hdr_bytes || meta_used > share->meta_cap ||
-        ((meta_used - hdr_bytes) & 15u) != 0 || code_used == 0 || code_used > share->code_cap) {
+    // The records, one after another from the header: up to the first that has no size yet.
+    size_t meta_end = hdr_bytes;
+    while (meta_used > meta_end && meta_used - meta_end >= align_up(sizeof(IrJitSharedEntry), 16u)) {
+        const IrJitSharedEntry *e = (const IrJitSharedEntry *)(const void *)(share->meta_buf + meta_end);
+        uint32_t bytes = __atomic_load_n(&e->record_bytes, __ATOMIC_ACQUIRE);
+        if (bytes < align_up(sizeof(IrJitSharedEntry), 16u) || (bytes & 15u) != 0 || bytes > meta_used - meta_end)
+            break;
+        meta_end += bytes;
+    }
+    if (!reloc_all || meta_end <= hdr_bytes || meta_used > share->meta_cap || code_used == 0 ||
+        code_used > share->code_cap) {
+        atomic_store(&hdr->saving, 0u);
         unlock_writer(share, hdr);
         return -1;
     }
 
-    size_t meta_payload = meta_used - hdr_bytes;
+    size_t meta_payload = meta_end - hdr_bytes;
     uint64_t csum = UINT64_C(0xcbf29ce484222325);
     csum = fnv1a_update(csum, share->meta_buf + hdr_bytes, meta_payload);
     csum = fnv1a_update(csum, share->code_buf, code_used);
@@ -627,6 +573,7 @@ int ir_jit_share_save(IrJitShare *share,
             off += chunk;
         }
     }
+    atomic_store(&hdr->saving, 0u);
     unlock_writer(share, hdr);
     return rc == 0 ? 0 : -1;
 }
@@ -716,6 +663,10 @@ int ir_jit_share_load(IrJitShare *share,
             (size_t)e->record_bytes > meta_end - off) {
             goto fail_unlock;
         }
+        if (e->code_bytes == 0) { // a publish that did not end: a hole
+            off += (size_t)e->record_bytes;
+            continue;
+        }
         if (e->block.nranges == 0 || e->block.nranges > IR_BLOCK_RANGES ||
             e->block.ninsns > 4096u || e->block.nops > 65536u ||
             e->orig_len == 0 || e->orig_len > 65536u ||
@@ -800,7 +751,7 @@ int ir_jit_share_load(IrJitShare *share,
         e->block.op_cap = e->block.nops;
         e->block.term.ic_target = 0;
 
-        bucket_insert_locked(hdr, key_set_index(hdr, &e->key), (uint32_t)off);
+        bucket_insert(hdr, key_set_index(hdr, &e->key), (uint32_t)off);
         loaded_blocks++;
         off += (size_t)e->record_bytes;
     }
