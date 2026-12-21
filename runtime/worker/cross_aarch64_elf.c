@@ -2,6 +2,7 @@
 
 #include "arch/aarch64/cpu_state.h"
 #include "arch/aarch64/lift.h"
+#include "arch/aarch32/lift.h"
 #include "core/event/kernel_lock.h"
 #include "core/fd/sys_file.h"
 #include "core/linux_errno.h"
@@ -192,6 +193,13 @@ static int guest_lift_a64(void *ctx, IrBlock *b, uint64_t pc) {
     return aarch64_lift_block(b, pc, &src, &opt);
 }
 
+// An AArch32 thread's blocks (refactor/58-aarch32.md): `pc` is a key, the T bit and ITSTATE in it.
+static int guest_lift_a32(void *ctx, IrBlock *b, uint64_t pc) {
+    AArch64LiftSource src = {.ctx = ctx, .fetch = guest_read_code};
+    AArch64LiftOptions opt = {.max_insns = 64};
+    return aarch32_lift_block(b, pc, &src, &opt);
+}
+
 static int is_mm_syscall(uint64_t nr) {
     // AArch64 asm-generic: shmat(196), shmdt(197), brk(214), munmap(215), mremap(216),
     // mmap(222), mprotect(226), madvise(233).
@@ -206,7 +214,7 @@ static void save_a64_context(const AArch64CpuState *st, unsigned char vbuf[32][1
     if (for_syscall) regs->orig_x0 = regs->x[0];
 }
 
-int cross_aarch64_configure_process(KernelProcess *process, const char *cpu_name,
+int cross_aarch64_configure_process(KernelProcess *process, GuestMachine program, const char *cpu_name,
                                     GuestCpuModel *out_cpu, GuestCpuAux *out_aux,
                                     char *err_buf, size_t err_cap) {
     if (!process) {
@@ -228,10 +236,17 @@ int cross_aarch64_configure_process(KernelProcess *process, const char *cpu_name
         return -1;
     }
     process->machine = GUEST_AARCH64;
-    process->abi = cross_aarch64_guest_abi_4k();
+    process->abi = program == GUEST_ARM ? &guest_abi_arm32 : cross_aarch64_guest_abi_4k();
     (void)kernel_signal_set_cpu(process, cpu);
-    if (out_aux) guest_cpu_auxv(cpu, out_aux);
+    if (out_aux) cross_aarch64_auxv(process, cpu, out_aux);
     return 0;
+}
+
+void cross_aarch64_auxv(const KernelProcess *process, const GuestCpuModel *cpu, GuestCpuAux *out) {
+    if (process->abi && process->abi->machine == GUEST_ARM)
+        *out = (GuestCpuAux){.hwcap = aarch32_hwcap(), .platform = AARCH32_PLATFORM};
+    else
+        guest_cpu_auxv(cpu, out);
 }
 
 CrossAArch64Thread *cross_aarch64_thread_new(GuestMemory *memory, _Atomic uint64_t *map_gen,
@@ -262,6 +277,13 @@ CrossAArch64Thread *cross_aarch64_thread_new(GuestMemory *memory, _Atomic uint64
     return t;
 }
 
+// The thread's TLS register, the one CLONE_SETTLS sets: TPIDR_EL0, or an AArch32 thread's
+// TPIDRURO (TPIDRRO_EL0, arm64's compat clone and its set_tls). TPIDRURW (TPIDR_EL0) an AArch32
+// program sets itself.
+static uint64_t *thread_tls(AArch64CpuState *st) {
+    return st->aarch32 ? &st->tpidrro_el0 : &st->tpidr_el0;
+}
+
 CrossAArch64Thread *cross_aarch64_thread_clone(const CrossAArch64Thread *parent,
                                                const void *parent_opaque_regs,
                                                GuestMemory *memory, _Atomic uint64_t *map_gen,
@@ -284,8 +306,13 @@ CrossAArch64Thread *cross_aarch64_thread_clone(const CrossAArch64Thread *parent,
     t->st.excl_size = 0;
     t->st.sync_nlo = t->st.sync_hi = 0; // the parent's, taken by the parent
     t->st.x[0] = 0; // clone / fork returns 0 in child
-    if (stack) t->st.sp = stack;
-    t->st.tpidr_el0 = tls;
+    if (t->st.aarch32) {
+        if (stack) t->st.x[13] = (uint32_t)stack; // an AArch32 child's stack is r13
+        tls = (uint32_t)tls;
+    } else if (stack) {
+        t->st.sp = stack;
+    }
+    *thread_tls(&t->st) = tls;
     return t;
 }
 
@@ -339,7 +366,7 @@ static int cross_aarch64_share_key(void *ctx, uint64_t pc, size_t len, IrJitShar
         .ctime_ns = hit->ctime_ns,
         .file_offset = r->mapping.offset + (pc - r->start.value),
         .pc = pc,
-        .flavor = ((uint64_t)GUEST_AARCH64 << 32) | (uint64_t)baseline,
+        .flavor = ((uint64_t)(t->st.aarch32 ? GUEST_ARM : GUEST_AARCH64) << 32) | (uint64_t)baseline,
     };
     return 1;
 }
@@ -360,24 +387,37 @@ void cross_aarch64_thread_free(CrossAArch64Thread *t) {
 }
 
 void cross_aarch64_thread_start(CrossAArch64Thread *t, uint64_t entry, uint64_t sp,
-                                uint64_t tls, void *opaque_regs) {
+                                uint64_t tls, void *opaque_regs, int aarch32) {
     if (!t) return;
     memset(t->share_memo, 0, sizeof(t->share_memo));
     if (t->jit_inited) ir_jit_flush(&t->jit);
     aarch64_cpu_state_init(&t->st, &t->env);
-    t->st.pc = entry;
-    t->st.sp = sp;
-    t->st.tpidr_el0 = tls;
+    if (aarch32) {
+        // An AArch32 program starts in the instruction set its entry names (bit 0: Thumb), r13 its
+        // stack, its registers 0 (arm64's compat start_thread).
+        t->st.aarch32 = 1;
+        t->st.pc = aarch32_key((uint32_t)entry, (int)(entry & 1u), 0);
+        t->st.x[13] = (uint32_t)sp;
+        tls = (uint32_t)tls;
+    } else {
+        t->st.pc = entry;
+        t->st.sp = sp;
+    }
+    *thread_tls(&t->st) = tls;
     memset(t->vbuf, 0, sizeof(t->vbuf));
     if (opaque_regs) save_a64_context(&t->st, t->vbuf, (GuestContext *)opaque_regs, 0);
 }
 
 uint64_t cross_aarch64_thread_get_tls(const CrossAArch64Thread *t) {
-    return t ? t->st.tpidr_el0 : 0;
+    return !t ? 0 : t->st.aarch32 ? t->st.tpidrro_el0 : t->st.tpidr_el0;
 }
 
 void cross_aarch64_thread_set_tls(CrossAArch64Thread *t, uint64_t tls) {
-    if (t) t->st.tpidr_el0 = tls;
+    if (t) *thread_tls(&t->st) = t->st.aarch32 ? (uint32_t)tls : tls;
+}
+
+int cross_aarch64_thread_aarch32(const CrossAArch64Thread *t) {
+    return t && t->st.aarch32;
 }
 
 void cross_aarch64_thread_save_regs(CrossAArch64Thread *t, void *opaque_regs, int for_syscall) {
@@ -388,7 +428,7 @@ void cross_aarch64_thread_save_regs(CrossAArch64Thread *t, void *opaque_regs, in
 void cross_aarch64_thread_load_regs(CrossAArch64Thread *t, const void *opaque_regs, uint64_t tls) {
     if (!t || !opaque_regs) return;
     aarch64_cpu_state_load(&t->st, (const GuestContext *)opaque_regs);
-    t->st.tpidr_el0 = tls;
+    *thread_tls(&t->st) = t->st.aarch32 ? (uint32_t)tls : tls;
 }
 
 int cross_aarch64_thread_run_slice(CrossAArch64Thread *t, uint64_t max_blocks, IrExit *out_ex,
@@ -403,12 +443,13 @@ int cross_aarch64_thread_run_slice(CrossAArch64Thread *t, uint64_t max_blocks, I
         .write = guest_ir_write,
         .paged = NULL,
     };
+    int a32 = t->st.aarch32 != 0;
     IrCacheHost host = {
         .ctx = t->memory,
-        .guest = &aarch64_ir_guest,
+        .guest = a32 ? &aarch32_ir_guest : &aarch64_ir_guest,
         .read_code = guest_read_code,
         .same_code = NULL,
-        .lift = guest_lift_a64,
+        .lift = a32 ? guest_lift_a32 : guest_lift_a64,
         .generation = t->map_gen,
         .writable = guest_code_writable,
         .owner = (uint64_t)(uintptr_t)t,
@@ -421,12 +462,14 @@ int cross_aarch64_thread_run_slice(CrossAArch64Thread *t, uint64_t max_blocks, I
         t->st.excl_size = 0;
     }
     if (out_ex->kind == IR_EXIT_SYSCALL) {
-        if (out_nr) *out_nr = t->st.x[8];
+        // AArch32's number is r7 (svc #0, EABI), AArch64's x8.
+        if (out_nr) *out_nr = a32 ? (uint32_t)t->st.x[7] : t->st.x[8];
         if (out_args) {
             for (int i = 0; i < 6; ++i) out_args[i] = t->st.x[i];
         }
     } else if (out_ex->kind == IR_EXIT_FAULT || out_ex->kind == IR_EXIT_TRAP) {
-        aarch64_cpu_exit(&t->st, out_ex);
+        if (a32) aarch32_cpu_exit(&t->st, out_ex);
+        else aarch64_cpu_exit(&t->st, out_ex);
         if (out_ex->kind == IR_EXIT_TRAP && out_ex->trap == IR_TRAP_FETCH &&
             guest_fault_kind(t->memory, out_ex->info, 1, GUEST_EXEC) == IR_FAULT_ACCERR) {
             t->st.exit_info[1] = 2; // SEGV_ACCERR

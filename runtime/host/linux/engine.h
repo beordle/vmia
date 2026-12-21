@@ -125,7 +125,9 @@ typedef struct {
 // A program loaded into guest memory, ready to start (worker.c, and execve).
 typedef struct {
     uint64_t entry, sp, vdso;
-    int ia32; // an IA-32 program, which starts in compatibility mode (refactor/57-ia32.md)
+    // The program's machine: an IA-32 one starts in compatibility mode (refactor/57-ia32.md), an
+    // AArch32 one in AArch32 (58-aarch32.md); GUEST_X86_64 or GUEST_AARCH64 otherwise.
+    GuestMachine machine;
 } LinuxProgram;
 
 // The engine of one guest address space (LinuxEngine.open): what it made of the code in that

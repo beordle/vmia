@@ -28,12 +28,22 @@ struct KernelStopWait;
 struct KernelThreadBlocker;
 struct KernelSignalDispositions;
 
+// KernelProcess.compat: the 32-bit ABIs a worker runs beside its own.
+enum { KERNEL_COMPAT_I386 = 1u << 0, KERNEL_COMPAT_ARM = 1u << 1 };
+
+// The bit of KernelProcess.compat that `machine` needs, or 0 for a machine that is not a 32-bit one.
+static inline unsigned kernel_compat_bit(GuestMachine machine) {
+    return machine == GUEST_I386 ? KERNEL_COMPAT_I386 : machine == GUEST_ARM ? KERNEL_COMPAT_ARM : 0;
+}
+
 typedef struct KernelProcess {
     GuestMachine machine;
     uint8_t dual_isa; // 1 when the worker can execute both GUEST_X86_64 and GUEST_AARCH64 ELFs
-    // 1 when the worker runs IA-32 programs too on its x86-64 CPU, as Linux's IA32_EMULATION
-    // (refactor/57-ia32.md): an IA-32 ELF is prepared as GUEST_I386 (kernel_program_machine).
-    uint8_t ia32;
+    // The 32-bit ABIs the worker runs beside its own (KERNEL_COMPAT_*): IA-32 programs on its x86-64
+    // CPU, as Linux's IA32_EMULATION (refactor/57-ia32.md), AArch32 ones in an AArch64 process, as
+    // arm64's CONFIG_COMPAT (refactor/58-aarch32.md). A file of such a machine is prepared as that
+    // machine (kernel_program_machine).
+    uint8_t compat;
     // The guest's pid: what getpid returns, and the sender of the signals it sends. It comes from
     // the instance's process table (core/task/sys_process.h).
     int32_t pid;
@@ -373,7 +383,7 @@ static inline void kernel_process_inherit_kind(KernelProcess *child, const Kerne
     child->machine = parent->machine;
     child->abi = parent->abi;
     child->dual_isa = parent->dual_isa;
-    child->ia32 = parent->ia32;
+    child->compat = parent->compat;
     child->vdso_sigreturn = parent->vdso_sigreturn;
     child->vdso_sigreturn_legacy = parent->vdso_sigreturn_legacy;
     child->signal_layout = parent->signal_layout;

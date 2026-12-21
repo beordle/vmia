@@ -164,3 +164,30 @@ const IrGuest aarch32_ir_guest = {
     .stack_offset_count = 1,
     .code_sync_offset = AARCH64_SLOT_SYNC_NLO,
 };
+
+// ---- What an exit means to the guest --------------------------------------------------------------
+//
+// As aarch64_cpu_exit, with what AArch32 differs in: an alignment fault (a misaligned LDRD, STRD,
+// LDM, STM, or a BX to an A32 address with bit 1 set) is SIGBUS with BUS_ADRALN, as arm64 Linux
+// reports a compat task's (do_alignment_fault), and the address of an instruction a signal names is
+// the key's address, without its T bit and ITSTATE.
+int aarch32_cpu_exit(AArch64CpuState *s, const IrExit *e) {
+    enum { SIGBUS_ = 7, BUS_ADRALN_ = 1 };
+    int kind = aarch64_cpu_exit(s, e);
+    if ((e->kind == IR_EXIT_FAULT && e->fault == IR_FAULT_GENERAL) ||
+        (e->kind == IR_EXIT_TRAP && e->trap == IR_TRAP_GENERAL)) {
+        s->exit_info[0] = SIGBUS_;
+        s->exit_info[1] = BUS_ADRALN_;
+        s->exit_info[2] = (uint32_t)e->info;
+    } else if (e->kind == IR_EXIT_TRAP && e->trap != IR_TRAP_FETCH) {
+        s->exit_info[2] = aarch32_key_address(s->pc);
+    }
+    return kind;
+}
+
+uint64_t aarch32_hwcap(void) {
+    // HALF, THUMB, FAST_MULT, EDSP, TLS, IDIVA, IDIVT, LPAE: arm64's COMPAT_ELF_HWCAP_DEFAULT.
+    enum { HALF = 1u << 1, THUMB = 1u << 2, FAST_MULT = 1u << 4, EDSP = 1u << 7, TLS = 1u << 15,
+           IDIVA = 1u << 17, IDIVT = 1u << 18, LPAE = 1u << 20 };
+    return HALF | THUMB | FAST_MULT | EDSP | TLS | IDIVA | IDIVT | LPAE;
+}

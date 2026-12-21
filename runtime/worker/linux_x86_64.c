@@ -1361,7 +1361,7 @@ static int process_new(void *context, KernelTask *creator, KernelInprocessChild 
         free(child);
         return error;
     }
-    linux_memory_set_ia32(&child->space, worker_process(creator->process)->space.ia32);
+    linux_memory_set_narrow(&child->space, worker_process(creator->process)->space.narrow);
     child->space.memory.objects = worker_process(creator->process)->space.memory.objects;
     if (worker.engine->open(&child->space, &child->engine)) {
         linux_memory_destroy(&child->space);
@@ -1634,6 +1634,16 @@ static void task_thread_bases(KernelTask *task, int set, uint64_t bases[2]) {
     worker.engine->thread_bases(&task_thread(task)->guest, set, bases);
 }
 
+// AArch32's set_tls (refactor/58-aarch32.md): TPIDRURO, an AArch32 thread's first base
+// (cross_aarch64_thread_set_tls).
+static int64_t task_arm_set_tls(KernelTask *task, uint64_t value) {
+    uint64_t bases[2];
+    task_thread_bases(task, 0, bases);
+    bases[0] = value;
+    task_thread_bases(task, 1, bases);
+    return 0;
+}
+
 static const HostMem host_mem = {
     .map = mem_map, .unmap = mem_unmap, .protect = mem_protect, .remap = mem_remap, .advise = mem_advise,
     .mincore = mem_mincore, .sync = mem_sync, .brk = mem_brk, .map_file = map_file,
@@ -1645,6 +1655,7 @@ static const HostTask host_task = {
     .tls_area = task_tls_area,
     .modify_ldt = task_modify_ldt,
 #endif
+    .arm_set_tls = task_arm_set_tls,
     .usage = usage, .test_handle = test_handle, .clone_fs_vfork = 1,
 };
 
@@ -1655,9 +1666,10 @@ static void handle_syscall(LinuxGuestThread *thread, GuestSyscall *call) {
     KernelTask *task = &worker_thread(thread)->task;
     guest_vdso_clock_tick(); // the vDSO's clocks kept current, before the call takes any lock
 #if !defined(__aarch64__)
-    GuestSyscallResult result = task->process->machine == GUEST_AARCH64 ? linux_aarch64_syscall(task, call)
-                                : call->abi == GUEST_I386             ? linux_ia32_syscall(task, call)
-                                                                      : LINUX_GUEST_SYSCALL(task, call);
+    GuestSyscallResult result = call->abi == GUEST_ARM                    ? linux_arm32_syscall(task, call)
+                                : task->process->machine == GUEST_AARCH64 ? linux_aarch64_syscall(task, call)
+                                : call->abi == GUEST_I386                 ? linux_ia32_syscall(task, call)
+                                                                          : LINUX_GUEST_SYSCALL(task, call);
 #else
     GuestSyscallResult result = LINUX_GUEST_SYSCALL(task, call);
 #endif
@@ -2182,9 +2194,17 @@ static void a64_jit_shared_view(void *backend, uint64_t start, size_t size) {
 
 static void a64_jit_noop(void *backend) { (void)backend; }
 
+// What a guest said it changed in code it may run, without an instruction to say it with: AArch32's
+// cacheflush (core/syscall_arm32.c), told as an AArch64 thread's IC IVAU is.
+static void a64_jit_code_sync(void *backend, uint64_t start, size_t size) {
+    A64JitSpace *esp = backend;
+    ir_code_sync_note(&esp->code_sync, start, size > UINT64_MAX - start ? UINT64_MAX : start + size);
+}
+
 static const ExecHooks a64_jit_exec_hooks = {
     .invalidate = a64_jit_invalidate,
     .shared_view = a64_jit_shared_view,
+    .code_sync = a64_jit_code_sync,
     .host_block = a64_jit_noop,
     .host_unblock = a64_jit_noop,
 };
@@ -2441,7 +2461,8 @@ static void a64_jit_exec(LinuxEngineSpace *engine_space) {
 
 static void a64_jit_start(LinuxGuestThread *thread, const LinuxProgram *program, GuestContext *regs) {
     A64JitThread *jt = a64_jit_of(thread);
-    cross_aarch64_thread_start(jt->core, program->entry, program->sp, thread->guest_fs, regs);
+    cross_aarch64_thread_start(jt->core, program->entry, program->sp, thread->guest_fs, regs,
+                               program->machine == GUEST_ARM);
 }
 
 static int a64_jit_copy_thread(LinuxGuestThread *parent, LinuxGuestThread *child,
@@ -2512,6 +2533,8 @@ static _Noreturn void a64_jit_resume(LinuxGuestThread *thread) {
                 .args = {call_args[0], call_args[1], call_args[2],
                          call_args[3], call_args[4], call_args[5]},
                 .regs = (GuestContext *)(void *)regs_buf,
+                // An AArch32 thread's svc is ARM EABI's (core/syscall_arm32.c, refactor/58-aarch32.md).
+                .abi = cross_aarch64_thread_aarch32(jt->core) ? GUEST_ARM : 0,
             };
             a64_jit.handler(thread, &call);
             cross_aarch64_thread_load_regs(jt->core, regs_buf, thread->guest_fs);
@@ -2628,7 +2651,11 @@ static const LinuxEngine *start_engine(WorkerProcess *self, const LinuxEngineCon
 // What the auxiliary vector, /proc/cpuinfo and the signal frames show of worker.cpu.
 static void show_cpu(KernelProcess *process) {
     if (kernel_signal_set_cpu(process, &worker.cpu)) fail("the guest's CPU has no signal frame layout");
-    guest_cpu_auxv(&worker.cpu, &worker.cpu_aux);
+#if !defined(__aarch64__)
+    if (process->machine == GUEST_AARCH64) cross_aarch64_auxv(process, &worker.cpu, &worker.cpu_aux);
+    else
+#endif
+        guest_cpu_auxv(&worker.cpu, &worker.cpu_aux);
     guest_cpu_features_text(&worker.cpu, worker.cpu_features, sizeof(worker.cpu_features));
     worker.mounts.vfs.proc.cpu_features = worker.cpu_features;
     worker.mounts.vfs.proc.cpu = &worker.cpu;
@@ -3431,24 +3458,29 @@ static void start_restored_threads(WorkerProcess *self) {
 }
 
 #if !defined(__aarch64__)
-// Whether this worker runs IA-32 programs (KernelProcess.ia32, refactor/57-ia32.md): the shadow
+// Whether this worker runs IA-32 programs (KernelProcess.compat, refactor/57-ia32.md): the shadow
 // engine does, with the process's memory in the host's own address space (not a guest window).
 static int runs_ia32(void) {
     return chosen_engine()->tls_area && worker.window.kind == WINDOW_SETTING_NONE;
 }
 
+// What this worker runs as compat programs (KernelProcess.compat): IA-32 ones on the shadow engine
+// (runs_ia32), and AArch32 ones (refactor/58-aarch32.md) beside AArch64's, on the IR.
 static GuestMachine detect_and_configure_guest_arch(WorkerProcess *self, const KernelExec *exec) {
-    self->process.ia32 = (uint8_t)runs_ia32();
-    if (exec && kernel_program_machine(&self->process, exec) == GUEST_I386) return GUEST_I386;
+    self->process.compat = (runs_ia32() ? KERNEL_COMPAT_I386 : 0) | KERNEL_COMPAT_ARM;
+    GuestMachine program = exec ? kernel_program_machine(&self->process, exec) : GUEST_ANY;
+    if (program == GUEST_I386) return GUEST_I386;
     GuestMachine elf_mach = GUEST_ANY;
-    if (exec && elf_machine(exec->contents.data, exec->contents.size, &elf_mach) == 0 && elf_mach == GUEST_AARCH64) {
+    if (program == GUEST_ARM ||
+        (exec && elf_machine(exec->contents.data, exec->contents.size, &elf_mach) == 0 && elf_mach == GUEST_AARCH64)) {
         char cpu_err[256] = {0};
-        if (cross_aarch64_configure_process(&self->process, worker.spec ? worker.spec->cpu : NULL,
-                                            &worker.cpu, &worker.cpu_aux, cpu_err, sizeof(cpu_err)) != 0)
+        if (cross_aarch64_configure_process(&self->process, program == GUEST_ARM ? GUEST_ARM : GUEST_AARCH64,
+                                            worker.spec ? worker.spec->cpu : NULL, &worker.cpu, &worker.cpu_aux,
+                                            cpu_err, sizeof(cpu_err)) != 0)
             fail(cpu_err[0] ? cpu_err : "cannot configure AArch64 guest CPU");
         self->kernel_files.machine = GUEST_AARCH64;
         show_cpu(&self->process);
-        return GUEST_AARCH64;
+        return program == GUEST_ARM ? GUEST_ARM : GUEST_AARCH64; // the machine the program is loaded as
     }
     if (worker.spec && worker.spec->cpu && strcmp(worker.spec->cpu, "host") != 0 &&
         guest_cpu_baseline_parse(GUEST_X86_64, worker.spec->cpu) < 0) {
@@ -3568,14 +3600,19 @@ static void receive_child_signals(LinuxSignals *signals) {
 static void program_installed(WorkerProcess *self, const LinuxProgram *start) {
 #if !defined(__aarch64__)
     if (self->process.machine == GUEST_X86_64) {
-        self->process.abi = start->ia32 ? &guest_abi_ia32 : &guest_abi_x86_64;
+        int ia32 = start->machine == GUEST_I386;
+        self->process.abi = ia32 ? &guest_abi_ia32 : &guest_abi_x86_64;
         GuestAddress vdso = {start->vdso};
-        self->process.vdso_sigreturn = start->ia32 ? guest_vdso_ia32_rt_sigreturn(vdso).value : 0;
-        self->process.vdso_sigreturn_legacy = start->ia32 ? guest_vdso_ia32_sigreturn(vdso).value : 0;
+        self->process.vdso_sigreturn = ia32 ? guest_vdso_ia32_rt_sigreturn(vdso).value : 0;
+        self->process.vdso_sigreturn_legacy = ia32 ? guest_vdso_ia32_sigreturn(vdso).value : 0;
         return;
     }
 #endif
-    if (self->process.machine == GUEST_AARCH64)
+    // An AArch32 program's handlers return through its sigpage (guest_sigpage_build_arm32), whose
+    // code for each kind of frame the ABI picks (abi/aarch64/aarch32.c).
+    if (self->process.machine == GUEST_AARCH64 && start->machine == GUEST_ARM)
+        self->process.vdso_sigreturn = start->vdso;
+    else if (self->process.machine == GUEST_AARCH64)
         self->process.vdso_sigreturn = start->vdso ? guest_vdso_arm64_sigreturn((GuestAddress){start->vdso}).value : 0;
 }
 

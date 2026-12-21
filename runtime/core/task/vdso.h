@@ -59,6 +59,10 @@ GuestAddress guest_vdso_ia32_entry(GuestAddress base);
 // The restorers of IA-32's signal frames, in the page at `base`.
 GuestAddress guest_vdso_ia32_sigreturn(GuestAddress base);
 GuestAddress guest_vdso_ia32_rt_sigreturn(GuestAddress base);
+// AArch32's sigpage (refactor/58-aarch32.md): arm64 Linux gives a compat process no vDSO, only this
+// page, where a handler without SA_RESTORER returns (arch/arm64/kernel/sigreturn32.S): sigreturn
+// in ARM at word 0 and Thumb at word 2, rt_sigreturn in ARM at word 3 and Thumb at word 5.
+int guest_sigpage_build_arm32(void *page, size_t page_size);
 int guest_vdso_trap(GuestAddress base, GuestMachine machine, uintptr_t pc);
 GuestAddress guest_vdso_arm64_sigreturn(GuestAddress base);
 

@@ -26,16 +26,17 @@ void linux_memory_init(LinuxAddressSpace *space, size_t page_size, uint64_t low,
                                  .shared_low = shared_low, .lock = lock};
 }
 
-void linux_memory_set_ia32(LinuxAddressSpace *space, int ia32) {
-    if (!ia32 == !space->ia32) return;
-    if (ia32) {
+void linux_memory_set_narrow(LinuxAddressSpace *space, uint64_t task_size) {
+    if (task_size == space->narrow) return;
+    if (task_size && space->narrow) linux_memory_set_narrow(space, 0);
+    if (task_size) {
         space->wide.high = space->high;
         space->wide.arena_low = space->arena_low;
         space->wide.arena_end = space->arena_end;
         space->wide.lib_hint_low = space->lib_hint_low;
         space->wide.lib_hint_high = space->lib_hint_high;
-        space->high = LINUX_IA32_TASK_SIZE;
-        space->arena_end = LINUX_IA32_TASK_SIZE - LINUX_IA32_STACK_GAP;
+        space->high = task_size;
+        space->arena_end = task_size - LINUX_IA32_STACK_GAP;
         space->arena_low = space->low;
         space->lib_hint_low = space->lib_hint_high = 0;
     } else {
@@ -45,7 +46,7 @@ void linux_memory_set_ia32(LinuxAddressSpace *space, int ia32) {
         space->lib_hint_low = space->wide.lib_hint_low;
         space->lib_hint_high = space->wide.lib_hint_high;
     }
-    space->ia32 = ia32;
+    space->narrow = task_size;
 }
 
 void linux_memory_read_lock(LinuxAddressSpace *space) { kernel_rwlock_read_lock(space->lock); }
@@ -349,10 +350,10 @@ int64_t linux_memory_map_stack(LinuxAddressSpace *space, uint64_t size) {
     change_begin(space);
     MmSpace memory = view(space);
     const unsigned permissions = GUEST_READ | GUEST_WRITE;
-    // An IA-32 program's at the top of its 4 GiB, in the gap above the arena (linux_memory_set_ia32),
+    // A 32-bit program's at the top of its 4 GiB, in the gap above the arena (linux_memory_set_narrow),
     // as Linux's STACK_TOP; others' at the top of the arena.
-    int ia32 = space->ia32 && space->high - space->arena_end >= size;
-    int64_t address = mm_place(&memory, ia32 ? space->high - size : 0, size, permissions, ia32);
+    int narrow = space->narrow && space->high - space->arena_end >= size;
+    int64_t address = mm_place(&memory, narrow ? space->high - size : 0, size, permissions, narrow);
     // GuestMemory keeps the stack apart from the region list.
     int error = address < 0 ? 0 : mm_record_unmap(&space->memory, (uint64_t)address, size);
     if (error) address = error;

@@ -41,10 +41,16 @@ const GuestAbi *cross_aarch64_guest_abi_4k(void);
 const IrGuest *cross_aarch64_ir_guest(void);
 
 // Configures `process` (`machine = GUEST_AARCH64`, `abi`, `signal_layout`) and writes AArch64
-// auxiliary vector CPU info (`AT_PLATFORM = "aarch64"`, `AT_HWCAP`, `AT_MINSIGSTKSZ`) to `out_aux`.
-int cross_aarch64_configure_process(KernelProcess *process, const char *cpu_name,
+// auxiliary vector CPU info (`AT_PLATFORM = "aarch64"`, `AT_HWCAP`, `AT_MINSIGSTKSZ`) to `out_aux`;
+// for an AArch32 `program` (GUEST_ARM, refactor/58-aarch32.md), the AArch32 ABI (guest_abi_arm32)
+// and AArch32's (aarch32_hwcap, "v8l").
+int cross_aarch64_configure_process(KernelProcess *process, GuestMachine program, const char *cpu_name,
                                     GuestCpuModel *out_cpu, GuestCpuAux *out_aux,
                                     char *err_buf, size_t err_cap);
+
+// What the auxiliary vector says of `cpu` to the program `process` runs: AArch64's (guest_cpu_auxv),
+// or an AArch32 program's compat hwcaps and "v8l" (aarch32_hwcap).
+void cross_aarch64_auxv(const KernelProcess *process, const GuestCpuModel *cpu, GuestCpuAux *out);
 
 // Per-thread AArch64 CPU + IR JIT state for multi-process / multi-thread workers (`linux_x86_64.c`).
 CrossAArch64Thread *cross_aarch64_thread_new(GuestMemory *memory, _Atomic uint64_t *map_gen,
@@ -64,11 +70,15 @@ void cross_aarch64_thread_free(CrossAArch64Thread *t);
 
 void cross_aarch64_thread_attach_share(CrossAArch64Thread *t, IrJitShare *share);
 
+// Starts the program at `entry`: an AArch32 one (refactor/58-aarch32.md) when `aarch32`, whose
+// entry's bit 0 says Thumb.
 void cross_aarch64_thread_start(CrossAArch64Thread *t, uint64_t entry, uint64_t sp,
-                                uint64_t tls, void *opaque_regs);
+                                uint64_t tls, void *opaque_regs, int aarch32);
 
 uint64_t cross_aarch64_thread_get_tls(const CrossAArch64Thread *t);
 void cross_aarch64_thread_set_tls(CrossAArch64Thread *t, uint64_t tls);
+// Whether the thread runs AArch32 code: its system calls are ARM EABI's (GUEST_ARM).
+int cross_aarch64_thread_aarch32(const CrossAArch64Thread *t);
 
 void cross_aarch64_thread_save_regs(CrossAArch64Thread *t, void *opaque_regs, int for_syscall);
 void cross_aarch64_thread_load_regs(CrossAArch64Thread *t, const void *opaque_regs, uint64_t tls);

@@ -28,13 +28,16 @@ static uint64_t image_end(const LinuxAddressSpace *space, const ElfImage *image,
     return (last.start.value + last.size + bias + mask) & ~mask;
 }
 
-// The vDSO, a one-page image built for the guest binary's architecture (`prog_machine`).
+// The vDSO, a one-page image built for the guest binary's architecture (`prog_machine`); an AArch32
+// program's sigpage, which is all arm64 Linux maps for one (no AT_SYSINFO_EHDR then).
 static int64_t install_vdso(LinuxAddressSpace *space, GuestMachine prog_machine) {
     size_t page = space->memory.page_size;
     int64_t address = linux_memory_reserve(space, 0, page, 0);
     if (address < 0) return address;
     void *vdso = guest_memory_data(&space->memory, (uint64_t)address);
-    if (prog_machine == GUEST_I386) {
+    if (prog_machine == GUEST_ARM) {
+        if (guest_sigpage_build_arm32(vdso, page)) return -LINUX_ENOMEM;
+    } else if (prog_machine == GUEST_I386) {
         if (guest_vdso_build_ia32(vdso, page)) return -LINUX_ENOMEM;
     } else if (prog_machine == GUEST_AARCH64) {
         if (guest_vdso_build(vdso, page, GUEST_AARCH64, 0xd4000001u)) return -LINUX_ENOMEM;
@@ -64,16 +67,18 @@ int linux_program_install(LinuxAddressSpace *space, Instance *instance, LinuxPre
     // The layout every worker uses (core/mm/mm.h), in its order: the stack at the top of the arena, a
     // position-independent program where the layout puts one (mm_program_hint) with the heap (brk)
     // growing above it, the interpreter and the vDSO top-down below the stack. An IA-32 program's
-    // is all in its 4 GiB (refactor/57-ia32.md).
-    int ia32 = program->image.machine == GUEST_I386;
-    linux_memory_set_ia32(space, ia32);
+    // and an AArch32 program's is all in its 4 GiB (refactor/57-ia32.md, 58-aarch32.md).
+    GuestMachine machine = program->image.machine;
+    linux_memory_set_narrow(space, machine == GUEST_I386  ? LINUX_IA32_TASK_SIZE
+                                   : machine == GUEST_ARM ? LINUX_ARM32_TASK_SIZE
+                                                          : 0);
     int64_t stack = linux_memory_map_stack(space, MM_STACK_BYTES);
     if (stack < 0) return (int)stack;
     KernelImageFile file = kernel_program_image(program);
     MmSpace layout = linux_memory_view(space);
     int64_t bias = load_elf(space, instance, &file, &program->image, mm_program_hint(&layout));
     if (bias < 0) return (int)bias;
-    *out = (LinuxProgram){.entry = program->image.entry.value, .ia32 = ia32};
+    *out = (LinuxProgram){.entry = program->image.entry.value, .machine = machine};
     space->brk_start = space->brk = image_end(space, &program->image, (uint64_t)bias);
 
     // A dynamically linked program starts in its interpreter, which loads the rest.
@@ -94,7 +99,7 @@ int linux_program_install(LinuxAddressSpace *space, Instance *instance, LinuxPre
     if (getrandom(random, sizeof(random), 0) != sizeof(random)) return -LINUX_EIO;
     GuestAddress sp;
     if (guest_initial_stack(&program->image, &space->memory, guest_memory_data(&space->memory, (uint64_t)stack),
-                            interpreter_base, (GuestAddress){(uint64_t)vdso},
+                            interpreter_base, (GuestAddress){machine == GUEST_ARM ? 0 : (uint64_t)vdso},
                             cpu, random, exec->path, exec->argc, exec->argv, exec->envc, exec->envp,
                             &sp))
         return -LINUX_E2BIG;

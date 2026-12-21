@@ -42,6 +42,18 @@ enum {
 extern const IrHelper *const aarch32_ir_helpers[AARCH32_HELPER_COUNT];
 extern const IrGuest aarch32_ir_guest;
 
+struct AArch64CpuState;
+struct IrExit;
+// What the exit `e` of an AArch32 block means for the thread, as aarch64_cpu_exit (the signal, its
+// code and address in exit_info), with AArch32's alignment faults and instruction addresses.
+int aarch32_cpu_exit(struct AArch64CpuState *s, const struct IrExit *e);
+
+// AT_HWCAP of an AArch32 program (arm64's compat hwcaps): what this front end executes. Not VFP or
+// NEON (they are SIGILL yet), so a program takes its soft-float or integer paths. AT_HWCAP2 is 0
+// (no AES, SHA, CRC32 yet). AT_PLATFORM is AARCH32_PLATFORM, arm64's COMPAT_ELF_PLATFORM.
+#define AARCH32_PLATFORM "v8l"
+uint64_t aarch32_hwcap(void);
+
 // Lifts the block at key `pc`. Bytes come from `src` by address (no T bit). Options as AArch64's:
 // max_insns (0: AARCH64_LIFT_MAX_INSNS) and no_optimize; superblock and stop_at_call are ignored.
 // 0, or -1 without memory.

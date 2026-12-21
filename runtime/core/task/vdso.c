@@ -400,6 +400,17 @@ _Static_assert(sizeof(Ia32Header) == 52 && sizeof(Ia32Program) == 32 && sizeof(I
 _Static_assert(sizeof(VdsoIa32) <= 4096, "the IA-32 vDSO fits a page");
 enum { IA32_VSYSCALL, IA32_SIGRETURN, IA32_RT_SIGRETURN };
 
+int guest_sigpage_build_arm32(void *page, size_t page_size) {
+    if (page_size < 6 * sizeof(uint32_t)) return -1;
+    memset(page, 0, page_size);
+    // ARM: mov r7, #119 (sigreturn); svc #0. Thumb: movs r7, #119; svc #0. Then the same with 173
+    // (rt_sigreturn). Little-endian words, a Thumb pair's first halfword in the low half.
+    static const uint32_t code[6] = {0xe3a07077u, 0xef000000u, 0xdf002777u,
+                                     0xe3a070adu, 0xef000000u, 0xdf0027adu};
+    memcpy(page, code, sizeof(code));
+    return 0;
+}
+
 int guest_vdso_build_ia32(void *page, size_t page_size) {
     if (page_size < sizeof(VdsoIa32)) return -1;
     memset(page, 0, sizeof(VdsoIa32));

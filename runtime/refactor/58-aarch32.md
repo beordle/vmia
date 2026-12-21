@@ -1,7 +1,8 @@
 # 58. AArch32 程序：AArch64 进程里的 32 位 ARM Linux ABI
 
 状态：已做的有 compat 层的拆分（4.1 节）、ARM EABI 的系统调用表（4.2 节）、A32/T32 的整数前端（3.4 节）、
-ABI 层与信号帧（5.1 节）；还没接进 worker，VFP/NEON 没有做。照 57-ia32.md 的路子来：IA-32 怎么接进
+ABI 层与信号帧（5.1 节），以及接进 Linux x86-64 worker（5.2 节）：只用整数指令的 ARM 和 Thumb 静态程序
+跑起来，输出与 qemu-arm 一致（check L）。VFP/NEON 没有做，所以 armhf 的 musl、bionic 还跑不起来。照 57-ia32.md 的路子来：IA-32 怎么接进
 x86-64 进程，AArch32 就怎么接进 AArch64 进程。
 
 ## 1. 为什么要做
@@ -344,16 +345,54 @@ AArch32 不能直接复用这个文件：
   Thumb 处理函数的入口状态、帧里每个字段的位置、VFP 记录、sigreturn 复原整个 CPSR 和向量、sigpage 四个
   返回入口、Thumb 的 SVC 退回 2 字节、伪造特权 CPSR 被压回 USR、坏的 VFP 记录与不对齐的 sp 得 SIGSEGV。
   改坏 Thumb 返回地址的第 0 位，测试失败。没有 AArch32 程序真正跑过这些帧，也没有和 qemu 比对过。
-- **还没有的**：sigpage 本身（映射一页，放 `mov r7,#119; svc 0` 等返回代码，设 `vdso_sigreturn`）在接
-  worker 时做。
+- **sigpage**：见 5.2 节。
+
+### 5.2 已做：接进 Linux x86-64 worker
+
+AArch32 程序跑在 AArch64 的路上（`worker/cross_aarch64_elf.c`，IR JIT），进程仍是 `GUEST_AARCH64`，ABI 是
+`guest_abi_arm32`；哪个前端由线程的状态决定（`AArch64CpuState.aarch32`），翻译的共享键带 `GUEST_ARM`，
+不和 AArch64 的混。
+
+- **认程序**：`KernelProcess.compat` 由 IA-32 一个标志改成位集（`KERNEL_COMPAT_I386`、`KERNEL_COMPAT_ARM`，
+  `kernel_compat_bit`），fork 继承。`kernel_program_machine` 对位集里有的 compat 机器返回文件本身的机器；
+  `elf.c` 认 `ELFCLASS32` 的 `EM_ARM`，要求 EABI 版本非零（老 ABI 不认）。worker 的
+  `detect_and_configure_guest_arch` 给每个进程开 `KERNEL_COMPAT_ARM`：AArch64 进程里 execve 一个 ARM 程序，
+  和 arm64 Linux 一样直接跑。
+- **地址空间**：`linux_memory_set_narrow` 由 IA-32 专用改成按 `TASK_SIZE` 收窄（IA-32 是 `0xffffe000`，
+  ARM 是 4 GiB，`LINUX_ARM32_TASK_SIZE`），栈在 4 GiB 顶上，mmap 从栈下 128 MiB 往下放。
+- **辅助向量**：指针 4 字节；`AT_HWCAP` 是前端执行得了的 compat 能力位（`aarch32_hwcap`：HALF、THUMB、
+  FAST_MULT、EDSP、TLS、IDIVA、IDIVT、LPAE，即 arm64 的 `COMPAT_ELF_HWCAP_DEFAULT`，没有 VFP、NEON），
+  `AT_HWCAP2` 为 0，`AT_PLATFORM` 是 `v8l`；没有 `AT_SYSINFO_EHDR`（arm64 不给 compat 进程 vDSO）。
+  决定在 `cross_aarch64_auxv`，配置进程和 `show_cpu` 都走它。`/proc/cpuinfo` 仍是 AArch64 的（Linux 对
+  compat 读者会改写 Features 行，没做）。
+- **sigpage**：`guest_sigpage_build_arm32`（`core/task/vdso.c`）一页，六个字：ARM 的 sigreturn、Thumb 的
+  sigreturn、ARM 的 rt_sigreturn、Thumb 的 rt_sigreturn（`arch/arm64/kernel/sigreturn32.S`）。装在 vDSO
+  的位置，`vdso_sigreturn` 指向页首，帧选哪个字由 ABI 决定（5.1 节）。
+- **起点**：入口地址第 0 位定 ARM 或 Thumb，r13 是栈；`AT_ENTRY` 的地址照文件。
+- **系统调用**：AArch32 线程的 `svc` 编号在 r7，`GuestSyscall.abi = GUEST_ARM`，`handle_syscall` 先认它，
+  交给 `linux_arm32_syscall`。
+- **TLS**：线程的"TLS 寄存器"随状态：AArch64 是 TPIDR_EL0，AArch32 是 TPIDRURO（TPIDRRO_EL0）。
+  `cross_aarch64_thread_get_tls`/`set_tls`、启动、clone 的 `CLONE_SETTLS` 都按它；ARM 的 `set_tls`
+  （`HostTask.arm_set_tls`）就是设线程的第一个 base。TPIDRURW 由程序自己 `mcr` 写，clone 照抄父线程。
+- **cacheflush**：`ExecHooks.code_sync` 记一次 `ir_code_sync_note`，和 AArch64 线程的 `IC IVAU` 一样。
+- **故障**：`aarch32_cpu_exit` 把对齐故障（不对齐的 LDRD/LDM/STRD/STM、ARM 状态下 BX 到第 1 位为 1 的
+  地址）报成 SIGBUS `BUS_ADRALN`，其余照 AArch64 的。
+- **测试**：`tests/linux/cross_aarch32.c`（check L 的 `irjit-aarch32-arm`、`irjit-aarch32-thumb`），
+  `-mcpu=generic+v7a` 软浮点，ARM 和 Thumb 各编一份：64 位除法、3 MiB 堆、64 MiB 的 mmap 在 4 GiB 内、
+  mremap、5 GiB 处的 pwrite64/pread64/ftruncate64（寄存器对）、stat64、`_llseek`、ARM 和 Thumb 两种
+  处理函数经 sigpage 返回、SA_SIGINFO、SIGSEGV 的地址加 siglongjmp、4 个线程各自的 `__thread`、fork、
+  cacheflush 后改写的代码、时钟。输出与 qemu-arm 逐行一致；没有 qemu-arm 时只看最后一行。
+- **没做、没跑的**：VFP 和 NEON（第 3 步）；动态链接的程序、busybox（armhf 的 libc 用 VFP，要等第 3 步）；
+  ptrace 的 32 位 tracer 请求；`vmia exec` 起 ARM 程序和快照（拒绝）。只在 Linux x86-64 worker 上接了：
+  arm64 宿主的 worker（原生跑 AArch64）、macOS、Windows、WebAssembly 都没接 AArch32。
 
 ## 6. 分步
 
 | 步 | 内容 | 能看到的结果 |
 | --- | --- | --- |
 | 0 | 拆 compat 层：通用部分加 IA-32 的表，不改行为 | 现有 IA-32 测试全部照旧通过 |
-| 1 | ELF 加载、能力位、4 GiB 窗口、`svc` 入口（ARM EABI 的表已做，4.2 节）；A32/T32 整数指令 | zig 编译的 `arm-linux-musleabihf` 静态 hello，ARM 和 Thumb 各一份，输出与 qemu-arm 一致 |
-| 2 | 动态链接、线程（`set_tls`、`clone`）、futex、信号帧、`cacheflush` | busybox（armhf）的常用命令；用 Linux 测试集里的 `park`、`exec_wait`、`spawn` 构建 arm 版，与 qemu 逐行比对 |
+| 1 | ELF 加载、能力位、4 GiB 窗口、`svc` 入口（ARM EABI 的表已做，4.2 节）；A32/T32 整数指令 | 已做（5.2 节）：`arm-linux-musleabi` 的整数静态程序，ARM 和 Thumb 各一份，输出与 qemu-arm 一致 |
+| 2 | 动态链接、线程（`set_tls`、`clone`）、futex、信号帧、`cacheflush` | 线程、futex、信号帧、cacheflush 已在第 1 步的测试里；busybox（armhf）的常用命令；用 Linux 测试集里的 `park`、`exec_wait`、`spawn` 构建 arm 版，与 qemu 逐行比对 |
 | 3 | VFP 和 NEON，接 advsimd 的语义 | `simd` 测试的 arm 版和 qemu 一致；`tests/arch/aarch32/test_a32_diff.c`（已有，整数部分）扩展到 VFP/NEON |
 | 4 | ptrace 视图、剩下的 compat 调用 | crash_dump32 能抓 32 位进程的栈 |
 | 5 | arm64 ReDroid 恢复成 `zygote64_32` | dex2oat 能预编译应用，量冷启动；`armeabi-v7a` 应用能跑 |
